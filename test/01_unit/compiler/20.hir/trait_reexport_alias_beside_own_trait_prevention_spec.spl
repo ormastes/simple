@@ -1,0 +1,137 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: trait_through_reexport_alias_beside_own_trait_unresolved_2026-12-24
+# @tag:unix
+"""
+# Trait re-export aliases across spellings, globs, multi-hop chains, and colliding deps (prevention)
+
+Prevents regressions when a trait is re-exported under an alias beside an own
+trait of the original name across all export spellings, glob imports, multi-hop
+re-exports, own-trait alias exports, and colliding signature dependencies.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn src_file(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+fn run_checked(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "err:" + lowering.errors[0].message
+        for w in lowering.warnings:
+            if w.message.contains("[W-IMPORT-UNLISTED]"):
+                return "warn:" + w.message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "interp:" + e.message
+
+val VLIB =
+    "trait Namer:\n" +
+    "    fn id(self) -> i64\n" +
+    "    fn who(self) -> i64: self.id() + 10\n"
+
+val MID_OWN =
+    "trait Namer:\n" +
+    "    fn id(self) -> i64\n" +
+    "    fn who(self) -> i64: self.id() + 20\n"
+
+val MAIN_N2 =
+    "use mid.\{N2\}\n" +
+    "struct Mine:\n" +
+    "    v: i64\n" +
+    "impl N2 for Mine:\n" +
+    "    fn id(self) -> i64: self.v\n" +
+    "fn main() -> i64:\n" +
+    "    Mine(v: 4).who()\n"
+
+describe "trait_through_reexport_alias_beside_own_trait_unresolved_2026-12-24 prevention":
+    it "resolves every re-export spelling beside mid's own trait Namer":
+        for spelling in [
+            "export use vlib.\{Namer as N2\}\n",
+            "export use vlib.Namer as N2\n",
+            "export Namer as N2 from vlib\n",
+            "use vlib.\{Namer as N2\}\nexport N2\n"
+        ]:
+            expect(run_checked([src_file("main", MAIN_N2), src_file("mid", spelling + MID_OWN), src_file("vlib", VLIB)])).to_equal("int:14")
+
+    it "keeps both N2 (vlib.Namer) and Namer (mid.Namer) distinct under selective and glob imports":
+        val mid_src = "export use vlib.\{Namer as N2\}\n" + MID_OWN
+        val body =
+            "struct A:\n" +
+            "    v: i64\n" +
+            "struct B:\n" +
+            "    v: i64\n" +
+            "impl N2 for A:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "impl Namer for B:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "fn main() -> i64:\n" +
+            "    A(v: 4).who() * 100 + B(v: 5).who()\n"
+        expect(run_checked([src_file("main", "use mid.\{N2, Namer\}\n" + body), src_file("mid", mid_src), src_file("vlib", VLIB)])).to_equal("int:1425")
+        expect(run_checked([src_file("main", "use mid.*\n" + body), src_file("mid", mid_src), src_file("vlib", VLIB)])).to_equal("int:1425")
+
+    it "resolves two-hop aliased re-export chains beside own traits at every hop":
+        val mid1 = "export use vlib.\{Namer as N2\}\n" + MID_OWN
+        val mid2 =
+            "export use mid1.\{N2 as N3\}\n" +
+            "trait N2:\n" +
+            "    fn id(self) -> i64\n" +
+            "    fn who(self) -> i64: self.id() + 30\n"
+        val main_src =
+            "use mid2.\{N3\}\n" +
+            "struct Mine:\n" +
+            "    v: i64\n" +
+            "impl N3 for Mine:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "fn main() -> i64:\n" +
+            "    Mine(v: 4).who()\n"
+        expect(run_checked([src_file("main", main_src), src_file("mid2", mid2), src_file("mid1", mid1), src_file("vlib", VLIB)])).to_equal("int:14")
+
+    it "still offers mid's own trait under an alias when no other module is named":
+        val mid_own_alias = MID_OWN + "export Namer as N2\n"
+        expect(run_checked([src_file("main", MAIN_N2), src_file("mid", mid_own_alias)])).to_equal("int:24")
+
+    it "resolves signature dependency types from vlib even when mid declares a same-named struct":
+        val vlib_dep =
+            "struct Tag:\n" +
+            "    k: i64\n" +
+            "trait Namer:\n" +
+            "    fn id(self) -> i64\n" +
+            "    fn tag(self) -> Tag: Tag(k: self.id())\n"
+        val mid_dep =
+            "export use vlib.\{Namer as N2\}\n" +
+            "struct Tag:\n" +
+            "    k: i64\n" +
+            "trait Namer:\n" +
+            "    fn id(self) -> i64\n"
+        val main_dep =
+            "use mid.\{N2\}\n" +
+            "struct Mine:\n" +
+            "    v: i64\n" +
+            "impl N2 for Mine:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "fn main() -> i64:\n" +
+            "    Mine(v: 7).tag().k\n"
+        expect(run_checked([src_file("main", main_dep), src_file("mid", mid_dep), src_file("vlib", vlib_dep)])).to_equal("int:7")

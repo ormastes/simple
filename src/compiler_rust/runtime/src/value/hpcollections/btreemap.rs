@@ -40,10 +40,7 @@ pub extern "C" fn rt_btreemap_new() -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeBTreeMap;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("btree map", layout) as *mut RuntimeBTreeMap;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::BTreeMap, size as u32);
         (*ptr).registry_id = registry_id;

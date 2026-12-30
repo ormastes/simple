@@ -1,0 +1,38 @@
+"""
+# arm64 user range checks ask the program's page tables
+
+**Feature:** arm64 syscall user-buffer range validation
+
+Purpose: user_range_readable and user_range_writable previously fell into the
+x86 page-table walker on arm64, refusing every program range. On baremetal/
+simpleos arm64 they must query rt_arm64_user_range_accessible, while
+caller_range_readable and caller_range_writable keep in-place access refused
+because arm64 handles calls with the MMU off.
+"""
+# @cover src/os/kernel/memory/user_copy.spl 80%
+# @cover examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c 80%
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+describe "arm64 user range check contract":
+    it "exports rt_arm64_user_range_accessible from the arm64 runtime":
+        val stubs = file_read("examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c")
+        expect(stubs).to_contain("int64_t rt_arm64_user_range_accessible(uint64_t ptr, uint64_t len, int64_t write)")
+        expect(stubs).to_contain("return arm64_user_range_accessible(ptr, len, write != 0);")
+
+    it "dispatches user_range_readable and user_range_writable through TTBR0 on arm64":
+        val copy = file_read("src/os/kernel/memory/user_copy.spl")
+        expect(copy).to_contain("extern fn rt_arm64_user_range_accessible(ptr: u64, len: u64, write: i64) -> i64")
+        expect(copy).to_contain("rt_arm64_user_range_accessible(ptr, len, 0) == 1")
+        expect(copy).to_contain("rt_arm64_user_range_accessible(ptr, len, 1) == 1")
+        expect(copy.contains("@cfg(not(riscv64))")).to_equal(false)
+        expect(copy).to_contain("export caller_copyin_bytes, caller_range_readable, caller_range_writable, user_range_readable, user_range_writable")
+
+    it "keeps in-place caller range checks refused on baremetal arm64":
+        val copy = file_read("src/os/kernel/memory/user_copy.spl")
+        expect(copy).to_contain("(_user_buffers_in_reach() and user_range_readable(ptr, len)) or (ptr != 0 and syscall_caller_is_kernel())")
+        expect(copy).to_contain("(_user_buffers_in_reach() and user_range_writable(ptr, len)) or (ptr != 0 and syscall_caller_is_kernel())")
+        expect(copy).to_contain("fn _user_buffers_in_reach() -> bool:")
+        val arm64_reach = copy.split("fn _user_buffers_in_reach() -> bool:")[1].split("@cfg(not(arm64))")[0]
+        expect(arm64_reach).to_contain("false")

@@ -134,7 +134,8 @@ fn compile_source_inventory_publication_readback_owned_v1(
         # or malformed captured pointer; never adopt another writer's owner.
         admitted = compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
     compile_source_inventory_publication_readback_result_v1(
-        admitted, pointer_content, published_digest, expected_pointer_digest)
+        admitted, pointer_content, published_digest, expected_pointer_digest,
+        inventory.generation)
 
 # The raw immutable blob and SHA scratch never escape this scalar predicate.
 # A refused nested begin leaves the caller's active/paused scope untouched.
@@ -157,6 +158,24 @@ fn compile_source_inventory_admitted_bytes_match_v1(cache_root: text, digest: te
     compile_source_inventory_publication_bytes_match_v1(
         compile_source_inventory_storage_v1(cache_root), digest)
 
+# sha256 of an admitted generation without its `generation=` line. The counter
+# rises at every refresh, also when no source changed; a comparison of two
+# builds needs the rows only. "" when the bytes are not the admitted ones.
+@allow(primitive_api)  # reason: digest text in, digest text out, like every inventory digest here
+pub fn compile_source_inventory_content_digest_v1(cache_root: text, digest: text) -> text:
+    if not compile_source_inventory_cache_root_valid_v1(cache_root) or
+            not compile_source_inventory_digest_valid_v1(digest):
+        return ""
+    val content = compile_source_inventory_read_text_v1(
+        "{compile_source_inventory_storage_v1(cache_root)}/generations/{digest}.inventory") ?? ""
+    val counter = "simple-compile-source-inventory-v1\ngeneration="
+    if not content.starts_with(counter): return ""
+    scv_admission_telemetry_record_hash_v1(2)
+    if sha256_text(content) != digest: return ""
+    val rows = content.index_of("\ncount=")
+    if rows < 0: return ""
+    sha256_text(content.substring(rows, content.byte_len()))
+
 fn compile_source_inventory_publication_readback_v1(
     cache_root: text, published_digest: text, expected_pointer_digest: text
 ) -> CompileSourceInventoryReadV1:
@@ -173,21 +192,48 @@ fn compile_source_inventory_publication_readback_v1(
 
 fn compile_source_inventory_publication_readback_result_v1(
     admitted: CompileSourceInventoryReadV1, pointer_content: text,
-    published_digest: text, expected_pointer_digest: text
+    published_digest: text, expected_pointer_digest: text,
+    published_generation: i64 = -1
 ) -> CompileSourceInventoryReadV1:
+    val pointer_sha = sha256_text(pointer_content)
     if not admitted.valid:
         return CompileSourceInventoryReadV1(false,
             "inventory-publication-readback-invalid:{admitted.reason}" +
             ";published_inventory_sha256={published_digest}" +
             ";expected_pointer_sha256={expected_pointer_digest}" +
-            ";readback_pointer_sha256={sha256_text(pointer_content)}" +
+            ";readback_pointer_sha256={pointer_sha}" +
             ";readback_inventory_sha256={admitted.digest}", "", nil)
     if admitted.digest != published_digest:
+        # Lockless publication can let a peer that observed the same prior
+        # pointer atomically replace CURRENT between our write and readback.
+        # Only a fully verified same- or newer-generation inventory at a
+        # changed pointer is retryable as superseded; invalid blobs, tampered
+        # pointers, unchanged pointers, direct readback callers, and older
+        # rollbacks still fail closed.
+        val pointer_changed = expected_pointer_digest == "" or pointer_sha != expected_pointer_digest
+        if published_generation >= 0 and pointer_changed:
+            if val readback_inv = admitted.inventory:
+                val readback_generation = readback_inv.generation
+                if readback_generation >= published_generation:
+                    val superseded = if readback_generation > published_generation:
+                        "publish-superseded-by-newer-generation"
+                    else:
+                        "publish-cursor-superseded"
+                    scv_admission_telemetry_record_retry_v1(1)
+                    return CompileSourceInventoryReadV1(false,
+                        "inventory-publication-digest-mismatch" +
+                        ";published_inventory_sha256={published_digest}" +
+                        ";expected_pointer_sha256={expected_pointer_digest}" +
+                        ";readback_pointer_sha256={pointer_sha}" +
+                        ";readback_inventory_sha256={admitted.digest}" +
+                        ";published_generation={published_generation}" +
+                        ";readback_generation={readback_generation}" +
+                        ";{superseded}", "", None)
         return CompileSourceInventoryReadV1(false,
             "inventory-publication-digest-mismatch" +
             ";published_inventory_sha256={published_digest}" +
             ";expected_pointer_sha256={expected_pointer_digest}" +
-            ";readback_pointer_sha256={sha256_text(pointer_content)}" +
+            ";readback_pointer_sha256={pointer_sha}" +
             ";readback_inventory_sha256={admitted.digest}", "", nil)
     admitted
 
@@ -645,6 +691,23 @@ fn _compile_source_inventory_dir_selected_v1(
         dir_verdicts[passed] = selected
     selected
 
+fn _compile_source_inventory_line_identity_v1(line: text) -> text:
+    val bar = line.index_of("|")
+    if bar < 0: line else: line.substring(0, bar)
+
+fn _compile_source_inventory_lower_bound_v1(lines: [text], target: text) -> i64:
+    var lo: i64 = 3
+    var hi: i64 = lines.len()
+    while lo < hi:
+        val mid = lo + (hi - lo) / 2
+        _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+        val mid_id = _compile_source_inventory_line_identity_v1(lines[mid])
+        if compile_source_inventory_identity_cmp_v1(mid_id, target) < 0:
+            lo = mid + 1
+        else:
+            hi = mid
+    lo
+
 # Selector/prefix-projected decoder: validates the immutable generation header
 # and SHA-256 digest once, then decodes ONLY rows matching the explicit
 # `--source` / manifest prefix(es) in O(selected rows) rather than decoding all
@@ -657,7 +720,6 @@ pub fn compile_source_inventory_decode_projected_v1(
     if match_all:
         return compile_source_inventory_decode_content_v1(content, verified_digest)
     scv_admission_telemetry_record_decode_v1(1)
-    var dir_verdicts: Dict<text, bool> = {}
     val lines = content.split("\n")
     if lines.len() < 3 or lines[0] != "simple-compile-source-inventory-v1" or
             not lines[1].starts_with("generation=") or
@@ -672,27 +734,91 @@ pub fn compile_source_inventory_decode_projected_v1(
     var entries: [CompileSourceInventoryEntryV1] = []
     var previous = ""
     var canonical = true
-    var index = 3
-    while index < lines.len():
-        val line = lines[index]
-        # A row without a separator keeps its place in the selection so a
-        # malformed row below a selected directory still fails the read.
-        val bar = line.index_of("|")
-        val identity = if bar < 0: line else: line.substring(0, bar)
-        if _compile_source_inventory_identity_selected_v1(identity, members, dir_verdicts):
-            val decoded = compile_source_inventory_decode_row_v1(line)
-            if val entry = decoded:
-                if not compile_source_inventory_entry_valid_unscoped_v1(entry):
-                    if line.split("|").len() != 7:
-                        return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
-                    canonical = false
-                elif compile_source_inventory_identity_cmp_v1(previous, entry.source_identity) >= 0:
-                    canonical = false
-                previous = entry.source_identity
-                entries.push(entry)
-            else:
-                return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
-        index = index + 1
+    # Fast O(k log N + selected) binary-search projection on verified canonical
+    # large inventories when projecting a narrow prefix set (<= 32 prefixes):
+    # avoids scanning & allocating identities for all ~58k unrelated repo rows.
+    if verified_digest != "" and normalized.len() > 0 and normalized.len() <= 32 and count >= 256:
+        var range_starts: [i64] = []
+        var range_ends: [i64] = []
+        for pref in normalized:
+            val exact_idx = _compile_source_inventory_lower_bound_v1(lines, pref)
+            if exact_idx < lines.len():
+                _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+                if _compile_source_inventory_line_identity_v1(lines[exact_idx]) == pref:
+                    range_starts.push(exact_idx)
+                    range_ends.push(exact_idx + 1)
+            val dir_prefix = pref + "/"
+            val dir_lo = _compile_source_inventory_lower_bound_v1(lines, dir_prefix)
+            var dir_hi = dir_lo
+            while dir_hi < lines.len():
+                _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+                if _compile_source_inventory_line_identity_v1(lines[dir_hi]).starts_with(dir_prefix):
+                    dir_hi = dir_hi + 1
+                else:
+                    break
+            if dir_hi > dir_lo:
+                range_starts.push(dir_lo)
+                range_ends.push(dir_hi)
+        # Insertion-sort the <= 64 matched ranges by start index so rows decode
+        # once in strictly ascending canonical order even for overlapping prefixes.
+        var ri = 1
+        while ri < range_starts.len():
+            val key_s = range_starts[ri]
+            val key_e = range_ends[ri]
+            var rj = ri - 1
+            while rj >= 0 and range_starts[rj] > key_s:
+                range_starts[rj + 1] = range_starts[rj]
+                range_ends[rj + 1] = range_ends[rj]
+                rj = rj - 1
+            range_starts[rj + 1] = key_s
+            range_ends[rj + 1] = key_e
+            ri = ri + 1
+        var cursor: i64 = 3
+        var r_idx = 0
+        while r_idx < range_starts.len():
+            val r_start = range_starts[r_idx]
+            val r_end = range_ends[r_idx]
+            var idx = if r_start > cursor: r_start else: cursor
+            while idx < r_end:
+                val line = lines[idx]
+                val decoded = compile_source_inventory_decode_row_v1(line)
+                if val entry = decoded:
+                    if not compile_source_inventory_entry_valid_unscoped_v1(entry):
+                        if line.split("|").len() != 7:
+                            return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+                        canonical = false
+                    elif compile_source_inventory_identity_cmp_v1(previous, entry.source_identity) >= 0:
+                        canonical = false
+                    previous = entry.source_identity
+                    entries.push(entry)
+                else:
+                    return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+                idx = idx + 1
+            if r_end > cursor:
+                cursor = r_end
+            r_idx = r_idx + 1
+    else:
+        var dir_verdicts: Dict<text, bool> = {}
+        var index = 3
+        while index < lines.len():
+            val line = lines[index]
+            # A row without a separator keeps its place in the selection so a
+            # malformed row below a selected directory still fails the read.
+            val identity = _compile_source_inventory_line_identity_v1(line)
+            if _compile_source_inventory_identity_selected_v1(identity, members, dir_verdicts):
+                val decoded = compile_source_inventory_decode_row_v1(line)
+                if val entry = decoded:
+                    if not compile_source_inventory_entry_valid_unscoped_v1(entry):
+                        if line.split("|").len() != 7:
+                            return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+                        canonical = false
+                    elif compile_source_inventory_identity_cmp_v1(previous, entry.source_identity) >= 0:
+                        canonical = false
+                    previous = entry.source_identity
+                    entries.push(entry)
+                else:
+                    return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+            index = index + 1
     if not canonical:
         return CompileSourceInventoryReadV1(false, "inventory-noncanonical", "", None)
     val digest = if verified_digest == "":
@@ -927,11 +1053,62 @@ fn compile_source_inventory_publish_blob_v1(final_path: text, content: text) -> 
     val raced = compile_source_inventory_read_text_v1(final_path)
     raced.is_some() and raced! == content
 
+fn compile_source_inventory_generation_pin_path_v1(
+    cache_root: text, digest: text, pid: i64
+) -> text:
+    "{compile_source_inventory_storage_v1(cache_root)}/pins/{digest}.pin.{pid}"
+
+@allow(primitive_api) # reason: lock-free pin file keyed by cache root path and SHA-256 inventory digest
+pub fn compile_source_inventory_generation_pin_acquire_v1(
+    cache_root: text, digest: text
+) -> bool:
+    if (not compile_source_inventory_cache_root_valid_v1(cache_root) or
+            not compile_source_inventory_digest_valid_v1(digest)):
+        return false
+    val pins_dir = "{compile_source_inventory_storage_v1(cache_root)}/pins"
+    if not dir_create_all(pins_dir):
+        return false
+    val pid = getpid()
+    file_atomic_write(
+        compile_source_inventory_generation_pin_path_v1(cache_root, digest, pid),
+        "{pid}\n")
+
+@allow(primitive_api) # reason: lock-free pin release keyed by cache root path and SHA-256 inventory digest
+pub fn compile_source_inventory_generation_pin_release_v1(
+    cache_root: text, digest: text
+) -> bool:
+    if (not compile_source_inventory_cache_root_valid_v1(cache_root) or
+            not compile_source_inventory_digest_valid_v1(digest)):
+        return false
+    val path = compile_source_inventory_generation_pin_path_v1(cache_root, digest, getpid())
+    if file_exists(path):
+        return file_delete(path)
+    true
+
+@allow(primitive_api) # reason: live-PID pin probe keyed by cache root path and SHA-256 inventory digest
+pub fn compile_source_inventory_generation_has_live_pin_v1(
+    cache_root: text, digest: text
+) -> bool:
+    if (not compile_source_inventory_cache_root_valid_v1(cache_root) or
+            not compile_source_inventory_digest_valid_v1(digest)):
+        return false
+    val pins_dir = "{compile_source_inventory_storage_v1(cache_root)}/pins"
+    val prefix = "{digest}.pin."
+    val self_pid = getpid()
+    for entry in dir_list_or_empty(pins_dir):
+        if not entry.starts_with(prefix):
+            continue
+        val owner_text = entry.substring(prefix.byte_len())
+        val owner_pid = compile_source_inventory_decimal_v1(owner_text) ?? -1
+        if owner_pid == self_pid or (owner_pid > 0 and process_is_running(owner_pid)):
+            return true
+        val _reaped = file_delete("{pins_dir}/{entry}")
+    false
+
 # Age-based, reference-tolerant reclamation of unreferenced generation blobs.
-# Lock-free: the only referenced blob is the one CURRENT names at this instant;
+# Lock-free: skips CURRENT and any generation pinned by a live process;
 # every other blob older than `min_age_s` is deleted, and a delete that loses
-# to a concurrent sweep is not an error. Shard children re-read their admitted
-# generation by digest hours into a build, so callers pass a day-scale age.
+# to a concurrent sweep is not an error.
 fn compile_source_inventory_gc_generations_v1(cache_root: text, min_age_s: i64) -> i64:
     if not compile_source_inventory_cache_root_valid_v1(cache_root) or min_age_s <= 0:
         return 0
@@ -947,15 +1124,19 @@ fn compile_source_inventory_gc_generations_v1(cache_root: text, min_age_s: i64) 
         val digest = name[:name.len() - ".inventory".len()]
         if digest == referenced or not compile_source_inventory_digest_valid_v1(digest):
             continue
+        if compile_source_inventory_generation_has_live_pin_v1(cache_root, digest):
+            continue
         val path = "{root}/generations/{name}"
         val modified = file_modified_time(path)
         if modified <= 0 or now - modified < min_age_s:
             continue
-        # Re-read the pointer immediately before the unlink: a publisher may
-        # have named this blob since the listing (and touched it on reuse).
+        # Re-read the pointer and live pins immediately before the unlink: a
+        # publisher may have named or pinned this blob since the listing.
         val latest = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
         val latest_separator = latest.index_of("\n")
         if digest == (if latest_separator < 0: latest else: latest[:latest_separator]):
+            continue
+        if compile_source_inventory_generation_has_live_pin_v1(cache_root, digest):
             continue
         val recheck = file_modified_time(path)
         if recheck <= 0 or now - recheck < min_age_s:
@@ -1007,7 +1188,8 @@ fn compile_source_inventory_prune_generations_v1(
             continue
         val digest = name.substring(0, name.byte_len() - 10)
         if (digest == referenced or digest == keep_digest or
-                not compile_source_inventory_digest_valid_v1(digest)):
+                not compile_source_inventory_digest_valid_v1(digest) or
+                compile_source_inventory_generation_has_live_pin_v1(cache_root, digest)):
             continue
         val path = "{root}/generations/{name}"
         digests.push(digest)
@@ -1054,6 +1236,8 @@ fn compile_source_inventory_prune_generations_v1(
         val latest = _compile_source_inventory_pointer_digest_v1(
             compile_source_inventory_read_pointer_content_v1(cache_root) ?? "")
         if digests[oldest] == latest or digests[oldest] == keep_digest:
+            continue
+        if compile_source_inventory_generation_has_live_pin_v1(cache_root, digests[oldest]):
             continue
         val recheck_mtime = file_modified_time(paths[oldest])
         if recheck_mtime <= 0 or (min_age_s > 0 and now - recheck_mtime < min_age_s):
@@ -1428,6 +1612,13 @@ fn compile_source_inventory_recover_v1(cache_root: text) -> i64:
             if owner > 0 and not process_is_running(owner) and
                     file_delete("{root}/generations/{name}"):
                 removed = removed + 1
+    for name in dir_list_or_empty("{root}/pins"):
+        val pin_pos = name.index_of(".pin.")
+        if pin_pos > 0:
+            val owner = compile_source_inventory_decimal_v1(name.substring(pin_pos + 5)) ?? -1
+            if owner > 0 and not process_is_running(owner) and
+                    file_delete("{root}/pins/{name}"):
+                removed = removed + 1
     removed
 
 fn compile_source_inventory_snapshot_rows_v1(
@@ -1677,6 +1868,7 @@ export compile_source_inventory_decode_projected_v1
 export compile_source_inventory_read_projected_v1
 export compile_source_inventory_read_admitted_projected_v1
 export compile_source_inventory_prefix_probe_count_v1
+export compile_source_inventory_content_digest_v1
 export compile_source_inventory_admitted_handle_reset_v1
 export compile_source_inventory_tool_manifest_memo_reset_v1
 export compile_source_inventory_handle_normalize_path_v1
@@ -1709,3 +1901,4 @@ export compile_source_inventory_snapshot_rows_v1
 
 export compile_source_inventory_revalidate_verified_pointer_v1
 export compile_source_inventory_revalidate_pointer_content_v1
+export compile_source_inventory_generation_pin_acquire_v1, compile_source_inventory_generation_pin_release_v1, compile_source_inventory_generation_has_live_pin_v1

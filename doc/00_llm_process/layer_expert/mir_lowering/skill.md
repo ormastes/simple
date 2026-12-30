@@ -433,6 +433,14 @@ in MIR to "fix" a dropped write. Escape: `SIMPLE_CAPTURE_WRITE_CHECK=warning|off
   `self.match_guards_expected` with a comment.** Guide:
   `doc/07_guide/compiler/robustness/match-guard-invariant.md`.
 
+**2026-12-23:** the flat check knows no types, so it sees only `n = v`. Writes
+through a captured value (`xs[0] = v`, `p.x = v`, `xs.push(v)`, a `me` call) are
+refused in HIR lowering (`flag_captured_value_write`, `statements.spl`), which
+stops at a class object. `Expr.colon_block` marks the lambda of a trailing block:
+a write out of it only warns until the sites are migrated. A script's top-level
+`var` looks like a local of the synthetic `main`; `script_binding_scope_id` keeps
+it a module variable. Spec: `20.hir/closure_captured_write_spec.spl`.
+
 ## 2026-10-19 — JIT array copies are never freed; `array_move.rs` moves instead
 
 - On the seed JIT lane every `rt_array_copy` lives forever: `Drop` is a no-op, nothing
@@ -2108,3 +2116,253 @@ static only, with no refcount and no struct header:
 
 - **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).
 - **Fresh text loop accum & returned-struct wrapper release (`array_move/text_accum_release_v1.spl`, `_MirLowering/returned_struct_free_v1.spl`):** Creation-time ownership tokens guard transient-scope struct/text releases before `mir_lowering_stmts.spl` cleanup.
+
+## Narrow integer results (2026-12-22)
+
+- `narrow_int_result_code` (`20.hir/hir_operators.spl`) is the one rule for which `left op right` is narrow. HIR lowering types the node with it and MIR picks the destination type with it, so the HIR interpreter and native code wrap the same results. Change it there, not in one lane.
+- `+ - * **` run at the narrow type. Division, remainder, bit operations and shifts run in 64 bits and are cast afterwards, which also covers MIN / -1 and over-wide shift counts.
+- A comparison of different widths widens the narrow side. Casting the wide side down made `5i32 < 4294967296` false.
+- LLVM `nsw` is for `i64` only.
+- `x = x + y` with a name on the right reaches HIR as `x.__plus_merge__(y)`, and a block tail loses its HIR type. Both need their own handling when a rule depends on a node's type.
+- Bug: `selfhosted_signed_narrow_int_no_wrap_2026-12-22`. Spec: `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`.
+- A store narrows too. The HIR interpreter asks `check_narrow_slot` at each slot (it also raises E1003) and then calls `interp_narrow_init`; a new kind of slot needs both. HIR lowering gives an assignment target its narrow type (`narrow_typed_assign_target`), which is how the interpreter knows the slot of an inferred name.
+- `[0 as u8]` and `[0 as u8; n]` are `[u8]` (`binding_narrow_cast_array_type`). A literal that does not fit is E1003 in a declared or inferred slot and as an arithmetic compound operand, stricter than the seed; a bit pattern or shift count is not checked.
+- An array or tuple narrows only where it is built: `interp_builds_wide_elements` names the expressions that build one (literal, repeat, comprehension, `map`). A new builder of an array must be added there, or its elements stay wide. A tuple type is a narrow slot when any of its slots is.
+- A literal added by `push`/`append`/`insert`/`extend` is checked by `validate_added_element_literals` (HIR lowering, all lanes).
+- Bug: `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. Spec: `test/01_unit/compiler/backend/interpreter_narrow_cast_store_spec.spl`.
+
+### Two generic call results under one operator (2026-12-22)
+
+- A free generic `-> T` result is a tagged word and stays `T`-typed; its consumer decodes it. An operator decodes an erased operand to the type of the plain operand beside it (`decode_erased_binop_operands`).
+- Two erased operands have no plain side. `erased_scalar_result_types` holds, per result local, the scalar type the call bound `T` to from its arguments (`remember_erased_scalar_call_result`); both operands are decoded only when both have a record. Unary `-` and `~` read the same record. A `val` binding copies it, a `var` does not.
+- A new per-local table needs: the field, `module_lowering.spl` init, the reset in `function_lowering.spl`, both `saved_N` blocks (`expr_dispatch.spl`, `enum_payload_structural_eq_v1.spl`) and `native_trait_thunks.spl`.
+- Still open: an operator inside a generic body (`a + b` with `a, b: T`) computes on the boxes.
+- Bug: `native_generic_result_pair_arithmetic_on_tagged_words_2026-12-22`. Spec: `test/01_unit/compiler/mir/generic_result_arithmetic_spec.spl`.
+
+### u64 results keep the type (2026-12-22)
+
+- Both native backends and the HIR interpreter read the sign of `>>` from the type of the left operand; LLVM reads `/ %` and ordering from either operand.
+- `+ - * / % ** & | ^` of two u64 and `<< >>` of a u64 have MIR type u64 (they were i64, so `(a + b) >> n` was an arithmetic shift). An i64 initializer of a declared u64 binding is cast.
+- HIR puts the u64 type on those expressions and on the left operand of a u64 shift; a bare name carries no type in HIR.
+- Still open: `/ %` and ordering of two u64 on the HIR interpreter are signed.
+- Bug: `selfhosted_u64_shift_right_sign_fills_2026-12-22`. Spec: `test/01_unit/compiler/mir/u64_shift_right_unsigned_spec.spl`.
+
+### Operators on a bare `T` are chosen at run time (2026-12-23)
+
+- In a generic body a `T` value is a tagged word. `+ - * / %`, unary `-` and `< <= > >=` with a bare `T` operand call `rt_any_*` (`lower_erased_dynamic_binop_v1`), as the Rust seed does; the inline operator computed on the boxes (`sum(5, 7)` = 96). A plain int or float beside the `T` is boxed first, and the arithmetic result stays a tagged `T`, so the return does not box it again.
+- "Bare `T`" is `local_is_unbound_type_param_word`: HIR type `TypeParam` and no entry in `erased_scalar_result_types`. A generic call result that bound `T` to a scalar keeps the decode path.
+- An `if` whose arms are all a bare `T` joins to that `T` (`remember_join_of_type_param_words_v1`). `x += rhs` decodes a tagged `rhs` of known scalar type and combines a bare `T` place at run time.
+- Limits: `rt_any_add` adds integers as raw words, so `+` is wrong outside -2^60..2^60; a generic struct's getter returns a raw i64 field that the caller decodes as tagged (`native_generic_struct_getter_int_field_zero_2026-12-23`).
+- To run generated IR against the real C runtime in a probe, link a `libsimple_rt.a` with `-Wl,--allow-multiple-definition`; the spec's C entry only stands in for the integer lane.
+- Bug: `native_generic_body_operator_on_tagged_words_2026-12-23`. Spec: `test/01_unit/compiler/mir/generic_body_operators_spec.spl`.
+
+### u64 `/ % < <= > >=` (2026-12-23)
+
+- The HIR interpreter reads signedness from the operand expression's type, and a bare name has none. HIR lowering stamps the operands (`int_typed_operand_v1`) when one side is `u64`; `eval_binop_values` then divides unsigned (`interp_u64_div`) and orders by value (`interp_mixed_order`).
+- Native code was already unsigned for two `u64` operands. A signed operand against a `u64` is lowered as "signed side negative" joined with the unsigned compare; a single unsigned compare made `-1 < 5u64` false.
+- `==` and `!=` follow the same by-value rule. `/` and `%` of a signed value and a `u64` are refused in HIR lowering (`E-HIR-MIXED-SIGN-DIV`): no result is right for a negative value.
+- Interpreter cost: test `has_type_` before `interp_hir_expr_unsigned`. Asking for both operands of every integer operator cost 12% on an i64 loop.
+- To time the HIR interpreter on a loaded host, compare user CPU seconds over alternated runs, not wall time.
+- Bug: `selfhosted_u64_divide_and_order_signed_2026-12-23`. Spec: `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl`.
+
+### A bare `T` in generic code (2026-12-23)
+
+- A bare `T` field of a generic **struct** always holds the tagged word: the constructor boxes, a read through a known scalar instance decodes, a write boxes. A generic **class** keeps raw words in fields and methods (`is_class_erased_container_owner_v1`); free generic code over a class field is still wrong (`native_generic_class_field_raw_word_in_generic_code_2026-12-23`).
+- `+` on two `T` words calls `rt_tagged_add`, not `rt_any_add`: the C `rt_any_add` adds the words, which is wrong for a heap box and past ±2^60.
+- A join of `T` arms (`if`, `match`) must be recorded as a `T` word (`remember_join_of_type_param_words_v1`), or the return boxes it twice.
+- `~` on a `T` is an integer operator (decode, complement, box). `**` on a `T` is refused (`E-MIR-GENERIC-POW`).
+- A generic result whose call bound `T` to a narrow integer is decoded by that type before a cast (`erased_scalar_result_types`).
+- Probe f64, text and struct results with `~/.claude/handover/rel100-bugfix-c21f/bin/irprobe.sh <file> <n>`: it runs `answer(k)` on the HIR interpreter and as LLVM IR linked against the C runtime. The spec harness with a C stand-in runtime covers integers only.
+
+### `~` and `-` keep the operand's type (2026-12-22)
+
+- HIR types `-x` and `~x` with the type of a narrow operand, signed or unsigned, and with `u64` for a `u64`; the interpreter wraps, and native code already lowered at the operand's type. `~0u32` is 4294967295 on both self-hosted lanes.
+- The Rust seed differs (-1) and its two lanes disagree with each other on a following shift, so it is not the reference here.
+- Bug: `selfhosted_unsigned_bitnot_lanes_disagree_2026-12-22`. Spec: `test/01_unit/compiler/mir/unsigned_bitnot_width_spec.spl`.
+
+### Named nested functions that call themselves (2026-12-22)
+
+- `fn NAME(...)` in statement position is `val NAME = <lambda>` with `Stmt.binds_named_fn`; HIR defines NAME before the body, so the body reads the binding's own symbol. Ask `hir_local_fn_calls_itself(symbol, init)`; do not infer it from names.
+- Such a binding never enters `lambda_bindings`: inline expansion would not end. In the lifted body the name is the hidden environment argument, or the code pointer without captures (`self_symbol_id` in `lower_lambda_value_for_type`), and never a capture.
+- Specs: `test/01_unit/compiler/mir/nested_fn_self_call_spec.spl` (HIR interpreter, and LLVM IR built with clang and run).
+
+### Top-level statements of a module (2026-12-23)
+
+- A file without `fn main` keeps its statements in a synthetic `main` (zero span). For an imported module `lower_parser_module_unstub(module, false)` turns them into `_expr_` initializers of type Unit, in source order; before that they were lost without an error. A direct `lower_module` call does not do this. An assignment is lowered in a block of its own (`lower_hir_const_decl`) and writes the symbol of the module variable; MIR refuses it for a `val`.
+- Order between modules: `hir_module_initializations_in_order` (`20.hir/module_initialization_order.spl`): imports first, depth first, once each, as the Rust seed; a `use` inside a function counts, after the module-level ones; a module that no `use` names binds its variables and runs no statement. It reads `HirModule.initialization_imports`: the module names as import resolution found them. `HirModule.imports` has the module-level lines only; about twenty readers bind or digest them, so a `use` inside a function must not go there. The interpreter uses the order; when nothing else makes progress, a `val` of literals and of numbers, bools and texts in bound `val`s may be bound before an earlier statement (`is_free_of_statements`); any other stays an error. Statements keep their order. Native code still sorts the initializers by symbol name, which can give a wrong value: `native_module_initializers_sorted_by_name_2026-12-23`.
+- An imported file that ends with `main()` or `exit(main())` therefore runs on import. Guard such a line on the program arguments, or keep it out of files that others import.
+- Specs: `test/01_unit/compiler/backend/imported_module_statements_run_spec.spl`, `test/01_unit/compiler/50.mir/module_statement_initializers_spec.spl`.
+
+### Script bindings have one copy, set at their place (2026-12-23)
+
+A script (a file with a non-declaration top-level statement and no `main`) gets a
+synthetic `main` that replays every top-level statement. Its top-level
+`val`/`var` are module constants too. Until 2026-12-23 HIR gave each replayed
+binding a second symbol, a local of `main`: a function and the statements
+changed different copies, and every initializer ran twice.
+
+- HIR (`statements.spl`, `replayed_module_symbol`) binds the replay to the module
+  symbol. It matches by name **and** declaration span (`module_const_spans`); the
+  symbol's own span is empty. A lambda-valued `val` stays a local.
+- MIR (`_MirLowering/script_main_v1.spl`) sorts the replayed bindings of the
+  entry module. One that no function and no closure names leaves
+  `module.constants` and is a plain local, with the metadata and speed of a
+  local. Each other one gets a function `__script_step_<module>_<id>`, called at
+  its `Let`, and is left out of the startup initializer.
+- A folded constant keeps its compile-time storage and gets no step.
+- An imported module keeps the startup initializer. Its own `main` never runs
+  (`script_main_never_runs`); its statements are initializers (see above).
+- A second assignment to a top-level `val` is refused, as inside a function.
+
+Spec: `test/01_unit/compiler/mir/script_module_var_one_copy_spec.spl` runs the
+emitted LLVM IR through clang. Its C stand-ins must define `rt_alloc`, and the
+emitted entry is `__simple_main`.
+
+## An element that leaves an array (2026-12-23)
+
+- An array slot holds a tagged word, a `[u8]` slot holds the raw byte. `rt_array_get` gives the slot as it is stored;
+  `rt_array_remove` and `rt_array_pop` give a tagged word for every storage. Decode a tagged word where it leaves the array
+  (`decode_runtime_value` with the element type, `struct_value_syms` for a record); `mark_runtime_value_local` alone let
+  `xs.remove(0)` read as eight times the value (`native_array_remove_returns_tagged_word_2026-12-23`).
+- Read a slot for a decode with `emit_array_slot_word_v1`, never with a bare `rt_array_get`: it is right for `[u8]`, and for a
+  `list` or `[T]` that holds one at run time (`rt_index_get`). An element of `[T]` keeps its tagged word, it is not decoded.
+- A `[char]` slot holds a text handle while the type `char` is a 32-bit code point
+  (`native_char_value_is_text_handle_2026-12-23`): decode the element as text.
+- An element of a `list` is a tagged word: HIR type `Any` plus `is_runtime_value_local`. `local_is_unbound_type_param_word` is true for
+  it, so the operators of a bare `T` serve it. A place with a declared scalar calls `decode_erased_word_v1(local, target)`; a `match`
+  key calls `decode_match_word_v1`; arms of a join call `adapt_join_arm_v1`. Never mark a decoded integer as a runtime value while
+  its type is `Any`: the next consumer decodes it again (`native_list_element_untagged_twice_2026-12-23`,
+  `native_option_of_any_payload_2026-12-23`).
+- A new local that copies an old one needs both facts, the HIR type and the runtime-value mark. `copy_local_hir_type_metadata` copies
+  the type only; `snapshot_lambda_capture` lost the mark that way. The fixtures `list_copies` and `list_closures` send an element
+  through every such place.
+- New use of an element: add a function to `test/fixtures/compiler/array_element_reads/list_table.spl` and its line to
+  `list_table.txt`. Take the line from the seed with `SIMPLE_EXECUTION_MODE=interpreter`; `simple run` uses the JIT, which is wrong.
+- To see ownership in a native harness set `free_returned_structs = true` on the lowering and `SIMPLE_NATIVE_TEXT_RC=3`;
+  without the first nothing is ever released.
+- Test with a multiple of eight and with a number that is not one: `rt_array_set` untags only words whose low three bits are
+  zero, so 100 and 7 stay right by luck. An own native harness must call `prescan_module_struct_names`, or every
+  omitted default argument reads 0. Spec: `array_element_native_reads_spec`.
+
+## A new field of `MirLowering` or `MirBuilder` (2026-12-23)
+
+- Add it to `promote_transient_owner` (`_MirLowering/transient_owner.spl`), also when it is a per-function table. `transient_owner_promotes_every_field_spec` checks the list.
+- A table keyed by `LocalId` must also be emptied in `reset_function_local_tracking`.
+
+## Elements of a `[T?]` of numbers or bools (2026-12-23)
+
+- A slot holds one of three words: nil (3), the tagged value of a bare element
+  (`7` in a literal, `xs.push(7)`), or an option handle (`Some(7)` in a literal,
+  an element of type `i64?`). A read must accept all three:
+  `optional_slot_value_v1(word, element)`, with `scalar_optional_element_type(arr)`
+  to find `element`. Decoding the word as `T` gave 56 for 7.
+- Index, `for`, `map`, `filter`, `any`, `all` and `fold`, `enumerate` and
+  comprehensions use it, and `first`, `last`, `get`, `pop` and `remove`.
+- Never compare slots by word. `contains`, `index_of`, `==` and `!=` go through
+  `optional_array_scan_v1`: same presence, and absent or same payload. Storing
+  bare words instead does not help: `d.values()` and generic code write handles.
+  The runtime still compares by word for a `[T?]` inside a list, struct or enum
+  (`native_optional_list_copy_unequal_inside_containers_2026-12-23`).
+- 3 is also the nil word. A needle not known to be optional is boxed as a plain value, never
+  sent through `ensure_option_handle`; `x.?` of a number asks `rt_is_some`, not `rt_is_present`.
+- A kept `x.?` (`kept_exists_int_locals`) as a condition is bit AND payload != 0, in a `bool` parameter the bit.
+  A bare `T?` condition still asks only for presence. A copy of a presence word needs its own bit;
+  `bind_local` drops the bit of a `var`. A `u64?` handle holds a boxed payload (`rt_value_as_u64` to read).
+- A kept integer `x.?` is `T?` with a presence bit. The binder of `if val v = x.?` is the number:
+  HIR gives its unknown type `Infer(0, 1)`, and the Let drops the `T?` (`binds_exists_payload_v1`).
+  Every reader of a Let type must take level 1 as "no annotation" like level 0: both use variable 0.
+- Do not turn elements into handles in the literal: text, `contains`, `==` and
+  generic code take the word as the runtime has it, and all of them broke.
+- `??` after a slice takes the type of the container; HIR types it as one element.
+
+## Index rules (2026-12-23)
+
+- `xs[-1]` is the last element, for a read and for a write. `remove(i)` and `insert(i, v)` do not count from the end: a negative
+  index stops. `insert` at the length appends (`emit_insert_index_check_v1`).
+- One text in every lane: "array index out of bounds: index is I but length is N". The C runtime functions ignore a bad index, so
+  lowering has to emit the check before the call.
+
+## Tuples are raw aggregates (2026-12-23)
+
+A native tuple has no header: `rt_native_eq`, `rt_array_len` and `rt_contains`
+cannot read one. `==` therefore compares member by member
+(`lower_tuple_eq_v1`), and a constant member read emits no bounds check. An
+optional tuple is an option: test it with `rt_is_some`, then recover the tuple
+with `recover_optional_tuple_payload`; its word is not the tuple. The reverse trap: an
+optional value (`i64?`, `P?`) can carry the MIR type `(bool, payload)`, so MIR
+`Tuple` alone does not prove a tuple; ask the declared type first
+(`tuple_eq_arity_v1`). Structs and
+tuples in arrays compare per element (`element_equality_v1.spl`) when both sides are
+proven to hold that type; an `any` is a tagged word, so without proof the runtime compares.
+Tuple and record keys and a bare `T` still compare addresses
+(`native_container_struct_tuple_equality_by_address_2026-12-23`).
+
+## Trait values compare by the concrete value (2026-12-24)
+
+A trait object is `(data, table)` and every conversion makes a new one, so never compare its address or give it to
+`rt_native_eq`. Table words: copy function, reference flag, methods, cast function, `==` function, type id. New words go
+after the methods. `lower_native_trait_eq_v1` compares the type ids, then calls the `==` function of the concrete type:
+the same object for a class, equal contents for a struct. `lower_trait_operands_eq_v1` takes a plain class or struct value on
+one side. The function is emitted for every converted type, compared or not: an error in it must not stop the build.
+Row: `native_trait_list_equality_by_address_2026-12-24`.
+
+## Enum payloads compare by type (2026-12-25)
+
+`rt_native_eq` sees a payload word without a type. `enum_eq_slot_needs_structural_v1` decides whether a payload needs the
+typed comparison and `enum_eq_slot_compare_v1` writes it; a new kind of type needs a case in both, else it is compared by
+address without an error. Pass `visiting` on: an enum that holds a list of itself never ends otherwise. The function of a
+generic enum is named by `enum_eq_instance_key_v1`, not by the key of the render function, which gives `Box<(i64, text)>`
+and `Box<(i64, P)>` one name. Row: `native_container_struct_tuple_equality_by_address_2026-12-23`.
+
+## A list literal must not retype a struct field (2026-12-25)
+
+`try_register_local_struct_type` (`20.hir/hir_lowering/statements.spl`) learns field types from every `val x = S(...)` of a
+struct. It may type a field `[i64]` from a list literal only when the declared type is not fully known: overwriting a known
+one made each element of a `[i64?]` field an `i64`, and `case None` was refused.
+Row: `native_match_none_on_optional_field_element_refused_2026-12-24`.
+
+`xs[a..b]` has the type of a list of the same elements when the type of `xs` is known (`expression_core.spl`). Untyped, a text list slice was taken for a
+text: `contains`, `index_of` and `len` gave wrong values. A changing method on a slice stores nothing back
+(`receiver_is_range_slice`): the slice is a new list. Test: `list_field_literal_element_type_native_spec`.
+
+## An `if` or `match` with an absent arm is a `T?`, made by each arm (2026-12-24)
+
+A bare 3 and nil are the same word, so a join of bare words cannot be repaired after the merge. HIR types the node
+(`optional_join_type_v1`, numbers, bool, char) and `lower_block_expected` hands the type to every arm. A `match` on a bool
+or tuple is a `Block` around the `if` chain: every place that passes an expected type to `If`/`MatchCase` needs the `Block`
+case too, and `hir_block_tail_value` drops the type of a block tail unless it is named there. `x.?` in a bool place is
+the presence (`hir_exists_places_v1.spl`); a binder `if val v = b.?` over a `bool?` looks the same in MIR, the node type
+bool tells them apart. Row: `dotq_match_arm_value_compiled_reads_true_2026-12-24`.
+
+## A join of unequal arms: refuse, never convert a word (2026-12-25)
+
+An i64 slot can hold a number, an option handle or a tagged word, and `mir_merge_arm_types` sees only MIR types.
+`check_float_join_words_v1` looks at the HIR type of each arm: option, `T` and `any` beside a float are refused, a word
+without a type is converted and counted (`W-JOIN-UNTYPED-WORD`). Do not refuse "unknown": `d.len()` was such a word.
+Beside nil `join_untyped_optional_arms` gives the same warning. The one classifier of arm types is HIR `join_arm_value_type_v1`; add a missing form there, not a second classifier in MIR.
+A declared f64 place puts its type on the join node (`hir_float_slot_part_v1`), so MIR sees it as declared.
+A builtin that returns an integer needs its type in two places: HIR `builtin_call_int_type_v1`, and MIR
+`remember_local_hir_type` on the result, else its 3 is read as nil in an `i64?` place (`val n: i64? = s.len()` gave nil).
+Row: `native_undeclared_optional_arm_beside_other_number_is_garbage_2026-12-25`.
+
+## `Some(p)` with a `p: T?` in a `T?` place stores `p` (2026-12-25)
+
+One level: an absent `p` stays absent. `some_of_optional_v1` runs in the slot hook, the wrapper slots and the function tail,
+where the type of a local is known only after the statements (`late_slot`). A written `T??`, an untyped binding and the `T?`
+of a generic keep both levels. Interim until `[W-SOME-OF-OPTIONAL]` is an error.
+Row: `native_some_of_optional_into_optional_slot_is_address_2026-12-25`.
+
+## A `char` slot uses unboxed `i32` / boxed `RT_CHAR` (2026-12-26)
+
+With `SIMPLE_CHAR_LITERAL_LEXER` kept **OFF**, a one-scalar literal `'x'` still parses as `StringLit`, so MIR lowering converts
+it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_for_char_slot_v1` / `coerce_local_to_char_v1`
+(`_MirLoweringExpr/expr_dispatch.spl`). Untyped and text-typed literals stay `text`.
+- **Unboxed:** `MirTypeKind.Char` (`i32` in LLVM and Cranelift). Unannotated `Let` (`mir_lowering_stmts.spl`) must preserve
+  `local_is_char_v1(init_local)` or it widens `Char` to `i64` (printing decimal code points).
+- **Boxed:** `RT_CHAR(cp) = (((1<<40) | (cp & 0x1FFFFF)) << 3) | 3` (`TAG_SPECIAL`, never `TAG_INT`). `decode_runtime_value`
+  checks `SPECIAL_CHAR_BASE` (bit 43) first, cold-path heap text (`tag == 1 && raw > 0x1FFFFF`) second, and raw unboxed scalars
+  (`0..=0x10FFFF`, from `Option<char>` constructors) last — checking only `tag == 3` mis-decodes `'c'` (99) and `'a'` (97).
+- **HOFs:** `hof_elem_needs_type_v1` includes `MirTypeKind.Char` so `filter`/`any`/`all` inline callbacks with the `Char` type.
+- **Overlap:** `work/rel100-native-list-print-20261225` rewrites `HirTypeKind.Char` to `Str` in
+  `render_enum_payload_array_elements_v1`; after this fix `[char?]` stores `RT_CHAR` and must keep `Char`.
+- Row: `native_char_value_is_text_handle_2026-12-23` (kept open pending Stage 2/3 rebuild and Cranelift native run).

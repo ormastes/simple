@@ -1,6 +1,6 @@
 # `.unwrap()` on an optional scalar returns the box ADDRESS under baremetal Cranelift (2026-08-31)
 
-Status: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
+Status: CLOSED — 2026-12-22 (Wave 3A verified on thor)
 
 STATUS: OPEN (compiler bug). Routed around at one call site; NOT fixed.
 Addendum 2026-11-11 (lane ne18): confirmed STILL OPEN — workaround intact at

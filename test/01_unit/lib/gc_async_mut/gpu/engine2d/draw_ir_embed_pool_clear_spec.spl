@@ -1,0 +1,136 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 80%
+"""Reusing the single-slot embedded offscreen pool must clear stale pixels."""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    engine2d_draw_ir_adv_batch_owner_with_images
+}
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    draw_ir_batch, draw_ir_box_with_style, draw_ir_embedding_config,
+    draw_ir_rect, draw_ir_rect_bounds, draw_ir_style_prop
+}
+
+fn _render_batch(bg: u32, fg: u32, draw_fg: bool) -> [u32]:
+    var engine = Engine2D.create_with_backend(64, 48, "cpu")
+    engine.clear(bg)
+    val emb = draw_ir_embedding_config("layer", "layer", 8, 8, 32, 24, 0, 930, true)
+    var cmds = [draw_ir_rect("top", 0, 0, 16, 12, 0xFF102030u32)]
+    if draw_fg:
+        cmds.push(draw_ir_rect("spot", 20, 14, 6, 6, fg))
+    val batch = draw_ir_batch("layer", DRAW_IR_BACKEND_CPU, emb, cmds)
+    val out = engine2d_draw_ir_adv_batch_owner_with_images(engine, batch, false, [])
+    val px = out.engine.read_pixels_with_source().pixels
+    out.engine.shutdown()
+    px
+
+fn _render_rounded(bg: u32) -> [u32]:
+    var engine = Engine2D.create_with_backend(160, 120, "cpu")
+    engine.clear(bg)
+    val emb = draw_ir_embedding_config("win", "win", 10, 10, 135, 116, 0, 930, true)
+    val box_r = draw_ir_rect_bounds(0, 0, 130, 110)
+    val style = [
+        draw_ir_style_prop("border-radius", "6px"),
+        draw_ir_style_prop("border-top-width", "1px"),
+        draw_ir_style_prop("border-top-color", "0xFF33476B")
+    ]
+    val cmd = draw_ir_box_with_style("body", 0, 0, 130, 110, 0xFF0F1522u32, box_r, box_r, box_r, box_r, style)
+    val dot_r = draw_ir_rect_bounds(8, 10, 7, 7)
+    val dot_style = [draw_ir_style_prop("border-radius", "2px")]
+    val dot = draw_ir_box_with_style("dot", 8, 10, 7, 7, 0xFFF59E0Bu32, dot_r, dot_r, dot_r, dot_r, dot_style)
+    val batch = draw_ir_batch("win", DRAW_IR_BACKEND_CPU, emb, [cmd, dot])
+    val out = engine2d_draw_ir_adv_batch_owner_with_images(engine, batch, false, [])
+    val px = out.engine.read_pixels_with_source().pixels
+    out.engine.shutdown()
+    px
+
+describe "embedded offscreen pool reuse":
+    it "clears the previous translucent batch before painting the next":
+        # Prime the pool with an opaque bright pixel at (30, 24) (local 22, 16).
+        val _first = _render_batch(0xFF000000u32, 0xFFFF0000u32, true)
+        # Render a second same-size translucent batch leaving (30, 24) transparent.
+        val second = _render_batch(0xFF203050u32, 0xFF00FF00u32, false)
+        val idx = 24 * 64 + 30
+        expect(second[idx]).to_equal(0xFF203050u32)
+
+    it "produces identical pixels when repeated on the same background":
+        val a = _render_batch(0xFF101828u32, 0xFF33476Bu32, true)
+        val b = _render_batch(0xFF101828u32, 0xFF33476Bu32, true)
+        var diffs = 0
+        var i = 0
+        while i < a.len():
+            if a[i] != b[i]:
+                diffs = diffs + 1
+            i = i + 1
+        expect(diffs).to_equal(0)
+
+    it "produces identical pixels for rounded translucent boxes when repeated":
+        val a = _render_rounded(0xFF203050u32)
+        val b = _render_rounded(0xFF203050u32)
+        var diffs = 0
+        var i = 0
+        var sample = ""
+        while i < a.len():
+            if a[i] != b[i]:
+                if diffs < 4:
+                    val x = i % 160
+                    val y = i / 160
+                    sample = sample + " ({x},{y}:a={a[i]},b={b[i]})"
+                diffs = diffs + 1
+            i = i + 1
+        if diffs > 0:
+            print("[POOL-DIAG] diffs={diffs}{sample}")
+        expect(diffs).to_equal(0)
+
+    it "preserves draw_image pixels outside draw_image_blend on offscreen and software engines":
+        for mode in ["offscreen", "software"]:
+            var eng = if mode == "offscreen": Engine2D.create_offscreen(16, 16) else: Engine2D.create_with_backend(16, 16, "software")
+            eng.clear(0xFF102030u32)
+            val img: [u32] = [0xFF22AA44u32; 64]
+            eng.draw_image(2, 2, 8, 8, img)
+            val patch: [u32] = [0x80FF0000u32; 4]
+            eng.draw_image_blend(4, 4, 2, 2, patch)
+            val px = eng.read_pixels()
+            # Outside blended rect but inside draw_image rect must stay green.
+            expect(px[2 * 16 + 2]).to_equal(0xFF22AA44u32)
+            expect(px[9 * 16 + 9]).to_equal(0xFF22AA44u32)
+            # Outside draw_image rect must stay cleared background.
+            expect(px[0]).to_equal(0xFF102030u32)
+            # Inside blended rect must differ from pure green.
+            expect(px[4 * 16 + 4] != 0xFF22AA44u32).to_equal(true)
+            eng.shutdown()
+
+    it "does not restore pre-clear pixels or wipe draw_rect_filled on subsequent draw_image_blend":
+        for mode in ["offscreen", "software"]:
+            var eng = if mode == "offscreen": Engine2D.create_offscreen(16, 16) else: Engine2D.create_with_backend(16, 16, "software")
+            eng.clear(0xFF000000u32)
+            val old_dot: [u32] = [0xFF00FF00u32; 4]
+            eng.draw_image_blend(0, 0, 2, 2, old_dot)
+            eng.clear(0xFF203050u32)
+            eng.draw_rect_filled(4, 4, 6, 6, 0xFFE0E0DFu32)
+            val new_dot: [u32] = [0x80FF0000u32; 4]
+            eng.draw_image_blend(12, 12, 2, 2, new_dot)
+            val px = eng.read_pixels()
+            expect(px[0]).to_equal(0xFF203050u32)
+            expect(px[5 * 16 + 5]).to_equal(0xFFE0E0DFu32)
+            eng.shutdown()
+
+    it "read_pixels_region_raw matches read_pixels after draw_image_blend and draw_rect_filled":
+        for mode in ["offscreen", "software"]:
+            var eng = if mode == "offscreen": Engine2D.create_offscreen(16, 16) else: Engine2D.create_with_backend(16, 16, "software")
+            eng.clear(0xFF112233u32)
+            val dot: [u32] = [0x80AABBCCu32; 4]
+            eng.draw_image_blend(2, 2, 2, 2, dot)
+            eng.draw_rect_filled(6, 6, 4, 4, 0xFF445566u32)
+            val full = eng.read_pixels()
+            val reg = eng.read_pixels_region_raw(0, 0, 16, 16)
+            expect(reg.len()).to_equal(full.len())
+            var diffs = 0
+            var i = 0
+            while i < full.len():
+                if full[i] != reg[i]:
+                    diffs = diffs + 1
+                i = i + 1
+            expect(diffs).to_equal(0)
+            eng.shutdown()

@@ -55,11 +55,15 @@ SECTIONS {
         __simple_sandbox_end = .;
     } > RAM :constants
 
-    /* Initialized read-write data + GOT (must precede NOLOAD .bss so the flat
-     * binary image does not materialize hundreds of megabytes of .bss zeros) */
+    /* Initialized read-write data */
     .data : ALIGN(4K) {
         __arm64_data_start = .;
         *(.data*)
+    } > RAM :storage
+
+    /* The GOT must precede NOLOAD .bss: crt0.S copies only the image below
+     * _kernel_load_end, and a later GOT would put .bss in the file as zeros. */
+    .got : ALIGN(8) {
         *(.got*)
     } > RAM :storage
 
@@ -67,9 +71,18 @@ SECTIONS {
      * crt0.S's self-relocation stub moves exactly [_start, _kernel_load_end)
      * when a real bootloader placed the image away from its link address. */
     _kernel_load_end = .;
+    _bss_vma = ALIGN(4K);
 
-    /* Zero-initialized data */
-    .bss (NOLOAD) : ALIGN(4K) {
+    /* Keep _heap above the early-boot VirtIO queue (0x50000000) and
+     * VirtIO-BLK DMA window (0x51000000..0x52000000). Must precede .bss
+     * so *(.bss*) does not pull .bss.arm64_heap back under 0x50000000. */
+    .arm64_heap 0x52000000 (NOLOAD) : ALIGN(4K) {
+        *(.bss.arm64_heap*)
+    } > RAM :storage
+
+    /* Zero-initialized data — anchored at _bss_vma right after
+     * _kernel_load_end so .bss and .stack stay below 0x50000000. */
+    .bss _bss_vma (NOLOAD) : ALIGN(4K) {
         _sbss = .;
         *(.bss*)
         *(COMMON)
@@ -77,14 +90,14 @@ SECTIONS {
     } > RAM :storage
 
     /* Kernel stack (grows downward, _stack_top is initial SP) */
-    .stack (NOLOAD) : ALIGN(16) {
+    .stack ALIGN(_ebss, 16) (NOLOAD) : ALIGN(16) {
         _stack_bottom = .;
         . += 8M;
         _stack_top = .;
     } > RAM :storage
 
     /* Kernel heap */
-    .heap (NOLOAD) : ALIGN(4K) {
+    .heap ALIGN(ADDR(.arm64_heap) + SIZEOF(.arm64_heap), 4K) (NOLOAD) : ALIGN(4K) {
         __heap_start = .;
         . += 64M;
         __heap_end = .;

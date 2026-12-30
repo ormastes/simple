@@ -66,7 +66,7 @@ fn make_strict_ctx(backend: InterpreterBackendImpl, strict_mem: bool) -> EvalCon
     var names: Dict<i64, text> = {}
     names[1] = "x"
     names[2] = "y"
-    val mod = HirModule(name: "cli_interp_opt_fixture", path: "cli_interp_opt_fixture.spl", symbols: SymbolTable.new())
+    val mod = HirModule(name: "cli_interp_opt_fixture", path: "cli_interp_opt_fixture.spl", symbols: SymbolTable.new(), constants: {})
     EvalContext(env: Environment.new(), module: mod, backend: backend, names: names, fn_by_name: {}, has_fn_index: false, strict_mem: strict_mem)
 
 describe "CLI interpreter performance optimizations":
@@ -256,7 +256,13 @@ fn main() -> i64:
             expect(val_get_int(res)).to_equal(82)
 
         it "reports bounds and type errors for invalid array indices":
-            val neg_res = core_interpret("fn main() -> i64:\n    val a = [1, 2]\n    a[-1]\n", "arr_neg_idx.spl")
+            # Negative indexing wraps from the end (a[-1] == 2 since 8e11cb8cf8b);
+            # an index past -len is out of bounds.
+            val neg_valid = core_interpret("fn main() -> i64:\n    val a = [1, 2]\n    a[-1]\n", "arr_neg_valid_idx.spl")
+            expect(eval_has_error()).to_equal(false)
+            expect(val_get_int(neg_valid)).to_equal(2)
+
+            val neg_res = core_interpret("fn main() -> i64:\n    val a = [1, 2]\n    a[-3]\n", "arr_neg_idx.spl")
             expect(neg_res).to_equal(-1)
             expect(eval_has_error()).to_equal(true)
             expect(eval_get_error()).to_contain("out of bounds")
@@ -275,9 +281,11 @@ fn main() -> i64:
         it "traps uninit reads when strict_mem=true, succeeds for initialized vars, and allows NamedVar fallback":
             val backend = InterpreterBackendImpl.new()
             val sp = Span.default()
+            val infer_ty = HirType(kind: HirTypeKind.Infer(0, 0), span: sp)
+            val int_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
             val uninit_expr = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp, is_uninit_marker: true)
-            val let_uninit = HirStmt(kind: HirStmtKind.Let(SymbolId.new(1), nil, uninit_expr), span: sp)
-            val let_init = HirStmt(kind: HirStmtKind.Let(SymbolId.new(2), nil, HirExpr(kind: HirExprKind.IntLit(42, nil), type_: nil, span: sp)), span: sp)
+            val let_uninit = HirStmt(kind: HirStmtKind.Let(SymbolId.new(1), infer_ty, uninit_expr), span: sp)
+            val let_init = HirStmt(kind: HirStmtKind.Let(SymbolId.new(2), int_ty, HirExpr(kind: HirExprKind.IntLit(42, nil), type_: int_ty, span: sp)), span: sp)
             val read_var_x = HirExpr(kind: HirExprKind.Var(SymbolId.new(1)), type_: nil, span: sp)
             val read_var_y = HirExpr(kind: HirExprKind.Var(SymbolId.new(2)), type_: nil, span: sp)
             val read_named_x = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "x"), type_: nil, span: sp)

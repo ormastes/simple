@@ -1,0 +1,322 @@
+# Purpose and audience: compiler engineers owning MIR `.?` (`ExistsCheck`), optional HOF predicates, and force-unwrap lowering.
+# @req REQ-SSPEC-COMPILER
+"""
+## Purpose and audience
+Purpose: Pin MIR + LLVM IR lowering for three cohesive `.?` (`ExistsCheck`) bugs:
+1. `native_exists_value_or_none_loses_three_2026-12-24`: `val c = if x.?: x.? else: None`
+   promotes the presence-bit `x.?` arm to a canonical Option handle before the branch
+   merge so a present `3` (matching `RT_NIL`) is preserved across `c ?? 100`.
+2. `native_exists_filter_lambda_counts_absent_2026-12-24`: `filter`, `any`, `all`,
+   `count`, and `find` lower predicate lambdas returning `x.?` (both inlined and
+   lifted, including explicit `return x.?`) in condition position (`rt_is_some` /
+   `rt_is_present` -> `zext i1 to i64`) rather than comparing raw `RT_NIL` (3) != 0,
+   and `filter`/`find` normalize `[T?]` flat runtime elements like `any`/`all`.
+3. `native_exists_value_float_bool_unwrap_2026-12-24`:
+   - Direct and let-bound `.?` of `[f64]`/`[bool]` (`get`, `first`, `last`) and
+     generic `first_of<T>` render via presence-branched `rt_raw_f64_to_string` /
+     `rt_raw_bool_to_string` / `rt_raw_i64_to_string` / `rt_raw_u64_to_string`
+     (never raw IEEE-754 bits or raw `3`).
+   - Explicit `first_of(n).?` does not re-box a decoded concrete scalar payload.
+   - `y!` and `y.unwrap()` on a kept `.?` binding branch on `y`'s presence bit
+     instead of calling `rt_is_some` on raw payload `3`.
+Audience: Compiler MIR maintainers verifying C52 bugs on `release/1.0.0`.
+"""
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+use std.spec
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn lower_user_llvm_ir(label: text, source: text) -> text:
+    val file = "app/{label}.spl"
+    val mod_name = "app.{label}"
+    val ast = parse_full_frontend(source, file, mod_name, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: file, content: source, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(mod_name, surfaces)
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir, [])
+    expect(ml.errors.len()).to_equal(0)
+    val ir = MirToLlvm.create(mod_name, CodegenTarget.X86_64, nil).translate_module(mir)
+    var out: [text] = []
+    var in_user = false
+    for line in ir.split("\n"):
+        if line.starts_with("define ") and not line.starts_with("define private "):
+            in_user = true
+            out = out.push(line)
+        elif in_user and line == "}":
+            in_user = false
+            out = out.push(line)
+        elif in_user:
+            out = out.push(line)
+    out.join("\n")
+
+fn extract_fn_ir(ir: text, fn_header_fragment: text) -> text:
+    var out: [text] = []
+    var in_fn = false
+    for line in ir.split("\n"):
+        if line.starts_with("define ") and line.contains(fn_header_fragment):
+            in_fn = true
+            out = out.push(line)
+        elif in_fn and line == "}":
+            in_fn = false
+            out = out.push(line)
+        elif in_fn:
+            out = out.push(line)
+    out.join("\n")
+
+fn count_lines_containing(haystack: text, needle: text) -> i64:
+    var count = 0
+    for line in haystack.split("\n"):
+        if line.contains(needle):
+            count = count + 1
+    count
+
+describe "MIR ExistsCheck (.?) value join, HOF predicates, and float/bool/generic/unwrap lowering":
+    it "promotes x.? to a canonical Option handle in `val c = if x.?: x.? else: None` so present 3 survives `c ?? 100`":
+        step("exact reproducer fixture: exists_value_or_none_loses_three.spl")
+        val source = (
+            "fn main():\n" +
+            "    val xs: [i64] = [3]\n" +
+            "    val x = xs.first()\n" +
+            "    val c = if x.?: x.? else: None\n" +
+            "    print c ?? 100\n"
+        )
+        val ir = lower_user_llvm_ir("exists_value_or_none_repro", source)
+        # 4 rt_enum_new calls: first() Some + first() None + presence_handle_some(3) + else None
+        expect(count_lines_containing(ir, "@rt_enum_new(")).to_equal(4)
+        expect(count_lines_containing(ir, "@rt_is_some(")).to_equal(3)
+        expect(count_lines_containing(ir, "@rt_unwrap_or_self(")).to_equal(2)
+        expect(count_lines_containing(ir, "@rt_raw_i64_to_string(")).to_equal(1)
+
+    it "promotes x.? consistently across nil else-arms, match arms, and float/bool optionals":
+        step("sibling join shapes: else nil, match arm, f64?, bool?, and values 0/3/7/None")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn check_joins(flag: bool, a: [i64], f: [f64], b: [bool]):\n" +
+            "    val x = a.first()\n" +
+            "    val c_nil = if x.?: x.? else: nil\n" +
+            "    val c_match = match flag:\n" +
+            "        case true: x.?\n" +
+            "        case false: None\n" +
+            "    val xf = f.first()\n" +
+            "    val cf = if xf.?: xf.? else: None\n" +
+            "    val xb = b.first()\n" +
+            "    val cb = if xb.?: xb.? else: None\n" +
+            "    val r1 = c_nil ?? 100\n" +
+            "    val r2 = c_match ?? 200\n" +
+            "    val r3 = cf ?? 9.5\n" +
+            "    val r4 = cb ?? true\n" +
+            "    print \"" + lb + "r1" + rb + " " + lb + "r2" + rb + " " + lb + "r3" + rb + " " + lb + "r4" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("exists_join_siblings", source)
+        # Each of the 4 x.? join arms promotes via rt_enum_new on its presence bit
+        expect(count_lines_containing(ir, "@rt_enum_new(") >= 10).to_equal(true)
+        expect(count_lines_containing(ir, "@rt_raw_i64_to_string(")).to_equal(2)
+        expect(count_lines_containing(ir, "@rt_raw_f64_to_string(")).to_equal(1)
+        expect(count_lines_containing(ir, "@rt_raw_bool_to_string(")).to_equal(1)
+
+    it "lowers filter/any/all lambdas returning x.? in condition position (exact reproducer)":
+        step("exact reproducer fixture: exists_filter_lambda_counts_absent.spl")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn main():\n" +
+            "    val o: [i64?] = [3, None]\n" +
+            "    print \"" + lb + "o.filter(\\x: x.?).len()" + rb + " " + lb + "o.any(\\x: x.?)" + rb + " " + lb + "o.all(\\x: x.?)" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("exists_filter_repro", source)
+        # All 3 HOF loops normalize optional array elements via rt_enum_id
+        expect(count_lines_containing(ir, "@rt_enum_id(")).to_equal(3)
+        # All 3 predicates lower x.? directly via rt_is_some -> zext i1 to i64 (no RT_NIL=3 word!)
+        expect(count_lines_containing(ir, "@rt_is_some(")).to_equal(3)
+        expect(count_lines_containing(ir, "@rt_unwrap_or_self(")).to_equal(0)
+
+    it "lowers count/find and [bool?]/[f64?]/[i64?]/[text] predicates returning x.? without RT_NIL truthiness":
+        step("sibling HOFs (count, find) and element types ([i64?], [bool?], [f64?], [text]) with x.? lambda")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn check_hofs():\n" +
+            "    val ints: [i64?] = [0, 3, None]\n" +
+            "    val bools: [bool?] = [false, None]\n" +
+            "    val floats: [f64?] = [0.0, None]\n" +
+            "    val texts: [text] = [\"\", \"hi\"]\n" +
+            "    val c = ints.count(\\x: x.?)\n" +
+            "    val f = texts.find(\\x: x.?)\n" +
+            "    val bf = bools.filter(\\x: x.?).len()\n" +
+            "    val ba = bools.all(\\x: x.?)\n" +
+            "    val ff = floats.filter(\\x: x.?).len()\n" +
+            "    val fa = floats.any(\\x: x.?)\n" +
+            "    print \"" + lb + "c" + rb + " " + lb + "f.is_some()" + rb + " " + lb + "bf" + rb + " " + lb + "ba" + rb + " " + lb + "ff" + rb + " " + lb + "fa" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("exists_hof_siblings", source)
+        # 5 optional-scalar predicates + 1 f.is_some() = 6 rt_is_some; 1 text.find(\x: x.?) = 1 rt_is_present;
+        # zero ExistsCheck payload unwrap in any predicate
+        expect(count_lines_containing(ir, "@rt_is_some(")).to_equal(6)
+        expect(count_lines_containing(ir, "@rt_is_present(")).to_equal(1)
+        expect(count_lines_containing(ir, "@rt_unwrap_or_self(")).to_equal(0)
+
+    it "lowers lifted predicate lambdas (text filter and explicit return x.?) in condition position":
+        step("lifted lambda predicates: [text].filter(\\x: x.?) and [i64?].filter(\\x: return x.?)")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn check_lifted():\n" +
+            "    val ts: [text] = [\"\", \"hi\"]\n" +
+            "    val o: [i64?] = [3, None]\n" +
+            "    val n1 = ts.filter(\\x: x.?).len()\n" +
+            "    val n2 = ts.any(\\x: x.?)\n" +
+            "    val n3 = ts.all(\\x: x.?)\n" +
+            "    val n4 = ts.count(\\x: x.?)\n" +
+            "    val n5 = o.filter(\\x: return x.?).len()\n" +
+            "    print \"" + lb + "n1" + rb + " " + lb + "n2" + rb + " " + lb + "n3" + rb + " " + lb + "n4" + rb + " " + lb + "n5" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("exists_lifted_predicates", source)
+        # 4 lifted text lambdas use rt_is_present; 1 lifted [i64?] return-lambda uses rt_is_some
+        expect(count_lines_containing(ir, "@rt_is_present(")).to_equal(4)
+        expect(count_lines_containing(ir, "@rt_is_some(")).to_equal(1)
+        expect(count_lines_containing(ir, "@rt_unwrap_or_self(")).to_equal(0)
+
+    it "keeps plain scalar comparison predicates untouched in filter (non-vacuity)":
+        step("non-vacuity: [i64].filter(\\x: x > 1) emits icmp sgt and zero rt_is_some")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn plain_filter(xs: [i64]):\n" +
+            "    print \"" + lb + "xs.filter(\\x: x > 1).len()" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("exists_filter_non_vacuity", source)
+        expect(count_lines_containing(ir, "icmp sgt ")).to_equal(1)
+        expect(count_lines_containing(ir, "@rt_is_some(")).to_equal(0)
+
+    it "renders float/bool/generic .? properly and uses presence bit for y! (exact reproducer)":
+        step("exact reproducer fixture: exists_value_float_bool_unwrap.spl")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn first_of<T>(xs: [T]) -> T?:\n" +
+            "    xs.first()\n" +
+            "fn main():\n" +
+            "    val f: [f64] = [1.5]\n" +
+            "    val b: [bool] = [false]\n" +
+            "    print \"" + lb + "f.get(3).?" + rb + " " + lb + "f.get(0).?" + rb + "\"\n" +
+            "    print \"" + lb + "b.get(3).?" + rb + " " + lb + "b.get(0).?" + rb + "\"\n" +
+            "    val n: [i64] = [3]\n" +
+            "    print \"" + lb + "first_of(n).?" + rb + "\"\n" +
+            "    val y = n.first().?\n" +
+            "    print \"" + lb + "y! + 2" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("exists_float_bool_unwrap_repro", source)
+        val main_ir = extract_fn_ir(ir, "@__simple_main(")
+        # f.get(3).? and f.get(0).? render as f64 or nil
+        expect(count_lines_containing(main_ir, "@rt_raw_f64_to_string(")).to_equal(2)
+        # b.get(3).? and b.get(0).? render as bool or nil
+        expect(count_lines_containing(main_ir, "@rt_raw_bool_to_string(")).to_equal(2)
+        # first_of(n).? does NOT re-box decoded i64 (only 1 rt_value_int_wide for `[3]`)
+        expect(count_lines_containing(main_ir, "@rt_value_int_wide(")).to_equal(1)
+        # 2 rt_raw_i64_to_string calls: first_of(n).? present arm + (y! + 2)
+        expect(count_lines_containing(main_ir, "@rt_raw_i64_to_string(")).to_equal(2)
+        # 3 rt_is_some calls in main: generic decode + first_of(n).? + n.first().?;
+        # ZERO 4th rt_is_some for `y!` because `y!` branches directly on y's presence bit!
+        expect(count_lines_containing(main_ir, "@rt_is_some(")).to_equal(3)
+
+    it "renders let-bound float/bool .? (get/first/last) and generic first_of(f/b/u).? without raw words":
+        step("bound val z = f.get(0).? / b.first().? / first_of(f).? / first_of(b).? / first_of(u).?")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn first_of<T>(xs: [T]) -> T?:\n" +
+            "    xs.first()\n" +
+            "fn main():\n" +
+            "    val f: [f64] = [1.5]\n" +
+            "    val b: [bool] = [false]\n" +
+            "    val u: [u64] = [3u64]\n" +
+            "    val zf3 = f.get(3).?\n" +
+            "    val zf0 = f.get(0).?\n" +
+            "    val zff = f.first().?\n" +
+            "    val zfl = f.last().?\n" +
+            "    val zb3 = b.get(3).?\n" +
+            "    val zb0 = b.get(0).?\n" +
+            "    val zbf = b.first().?\n" +
+            "    val zbl = b.last().?\n" +
+            "    print \"" + lb + "zf3" + rb + " " + lb + "zf0" + rb + " " + lb + "zff" + rb + " " + lb + "zfl" + rb + "\"\n" +
+            "    print \"" + lb + "zb3" + rb + " " + lb + "zb0" + rb + " " + lb + "zbf" + rb + " " + lb + "zbl" + rb + "\"\n" +
+            "    print \"" + lb + "first_of(f).?" + rb + " " + lb + "first_of(b).?" + rb + " " + lb + "first_of(u).?" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("exists_bound_and_generic_scalars", source)
+        val main_ir = extract_fn_ir(ir, "@__simple_main(")
+        expect(count_lines_containing(main_ir, "@rt_raw_f64_to_string(")).to_equal(5)
+        expect(count_lines_containing(main_ir, "@rt_raw_bool_to_string(")).to_equal(5)
+        expect(count_lines_containing(main_ir, "@rt_raw_u64_to_string(")).to_equal(1)
+        expect(count_lines_containing(main_ir, "@rt_raw_i64_to_string(")).to_equal(0)
+
+    it "uses presence bits cleanly for y! and y.unwrap() across kept i64/u64/f64/bool/generic .? bindings":
+        step("y! and y.unwrap() on kept .? across scalar types without rt_is_some(3) or double u64 unbox")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn first_of<T>(xs: [T]) -> T?:\n" +
+            "    xs.first()\n" +
+            "fn main():\n" +
+            "    val n: [i64] = [3]\n" +
+            "    val u: [u64] = [3u64]\n" +
+            "    val f: [f64] = [1.5]\n" +
+            "    val b: [bool] = [false]\n" +
+            "    val yn = n.first().?\n" +
+            "    val yu = u.first().?\n" +
+            "    val yf = f.first().?\n" +
+            "    val yb = b.first().?\n" +
+            "    val yg = first_of(n).?\n" +
+            "    print \"" + lb + "yn! + 2" + rb + " " + lb + "yu!" + rb + " " + lb + "yf!" + rb + " " + lb + "yb!" + rb + " " + lb + "yg! + 1" + rb + "\"\n" +
+            "    print \"" + lb + "yn.unwrap()" + rb + " " + lb + "yu.unwrap()" + rb + " " + lb + "yf.unwrap()" + rb + " " + lb + "yb.unwrap()" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("exists_unwrap_and_bang_scalars", source)
+        val main_ir = extract_fn_ir(ir, "@__simple_main(")
+        # 7 rt_is_some calls: 5 ExistsCheck producers + 1 first_of generic decode +
+        # 1 yg! on the canonical Option handle promoted for yg;
+        # ZERO extra rt_is_some calls from yn!/yu!/yf!/yb! or yn/yu/yf/yb.unwrap()!
+        expect(count_lines_containing(main_ir, "@rt_is_some(")).to_equal(7)
+        # 2 rt_value_as_u64 calls (u.first() + u.first().?); neither yu! nor yu.unwrap() double-unboxes!
+        expect(count_lines_containing(main_ir, "@rt_value_as_u64(")).to_equal(2)
+        expect(count_lines_containing(main_ir, "@rt_raw_i64_to_string(")).to_equal(3)
+        expect(count_lines_containing(main_ir, "@rt_raw_u64_to_string(")).to_equal(2)
+        expect(count_lines_containing(main_ir, "@rt_raw_f64_to_string(")).to_equal(2)
+        expect(count_lines_containing(main_ir, "@rt_raw_bool_to_string(")).to_equal(2)
+
+    it "keeps `if val x = first_of(n):` implicit binding intact (non-vacuity)":
+        step("non-vacuity: implicit_option_binding for generic first_of(n) lowers cleanly")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn first_of<T>(xs: [T]) -> T?:\n" +
+            "    xs.first()\n" +
+            "fn main():\n" +
+            "    val n: [i64] = [3]\n" +
+            "    if val x = first_of(n):\n" +
+            "        print \"" + lb + "x" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("exists_implicit_generic_if_val", source)
+        val main_ir = extract_fn_ir(ir, "@__simple_main(")
+        expect(count_lines_containing(main_ir, "@rt_value_to_string(")).to_equal(1)

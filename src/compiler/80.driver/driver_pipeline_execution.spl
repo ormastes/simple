@@ -1,13 +1,23 @@
 # CompilerDriver JIT and SMF execution methods.
 #
-# Both routes go through the K1 JIT lane slot (static_jit_lane.spl): the
-# driver never imports compiler.backend.codegen (Cranelift over
+# `jit_compile_and_run` goes through the K1 JIT lane slot (static_jit_lane.spl):
+# the driver never imports compiler.backend.codegen (Cranelift over
 # std.sffi.codegen), so a kernel composition without a JIT backend links with
 # no rt_cranelift_* reference and answers with a nameable refusal.
+# `execute_smf` delegates to `compiler.loader.runtime.moduleloader_execute_smf`,
+# which executes compiled SMF images via the loader (smf_image_execute_main_v1
+# in full builds, core_host_slim overlay in slim builds) and returns
+# RuntimeError("SMF execution failed: ...") on load/exec failure so
+# smf_cached_result_falls_back_v1 triggers a clean pre-entry source fallback.
 
 use compiler.backend.static_jit_lane.{
-    k1_jit_lane_run_modules_v1, k1_jit_lane_execute_smf_v1}
+    k1_jit_lane_run_modules_v1}
+use compiler.loader.runtime.{moduleloader_execute_smf}
+use compiler.backend.jit_extern_resolution.{
+    jit_spec_entry_requested_v1, jit_synthesize_spec_main_v1,
+    strict_jit_module_closure_error_v1}
 use compiler.mir.mir_instructions.{MirModule}
+use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_pipeline_lowering.*
@@ -73,17 +83,23 @@ impl CompilerDriver:
             return CompileResult.BorrowError(self.ctx.errors)
 
         val _async_state_machines = self.process_async()
-        self.optimize_mir_level(self.ctx.options.opt_level ?? 0)
         self.weave_aop()
+        self.optimize_mir_level(self.ctx.options.opt_level ?? 0)
         self.apply_debug_trace()
         if self.ctx.has_errors():
             return CompileResult.CodegenError(self.ctx.error_message_at(0))
 
-        val modules = ordered_jit_mir_modules_v1(
+        var modules = ordered_jit_mir_modules_v1(
             self.ctx.mir_modules, self.ctx.source_module_names_owner)
+        if modules.len() > 0 and jit_spec_entry_requested_v1(sosix_env_get_nullable("SIMPLE_JIT_SPEC_ENTRY")):
+            val entry_idx = modules.len() - 1
+            val (wrapped_entry, _synthesized) = jit_synthesize_spec_main_v1(modules[entry_idx])
+            modules[entry_idx] = wrapped_entry
         if self.ctx.options.require_single_module_jit_entry:
-            if modules.len() != 1 or self.ctx.source_module_names_owner.len() != 1:
-                return CompileResult.CodegenError("strict JIT requires exactly one source and MIR module")
+            val closure_err = strict_jit_module_closure_error_v1(
+                modules, self.ctx.source_module_names_owner)
+            if closure_err != "":
+                return CompileResult.CodegenError(closure_err)
             val execution = k1_jit_lane_run_modules_v1(modules)
             match execution:
                 case CompileResult.Success(Some(value)):
@@ -97,10 +113,10 @@ impl CompilerDriver:
         val smf_path = self.ctx.options.input_files[0]
         log_debug("execute_smf: loading {smf_path}")
 
-        val result = k1_jit_lane_execute_smf_v1(smf_path)
-        match result:
-            case RuntimeError(message):
+        match moduleloader_execute_smf(smf_path, self.ctx.options.program_args):
+            case Ok(exit_code):
+                val result_text: text = "{exit_code}"
+                CompileResult.Success(result_text)
+            case Err(message):
                 log_warn("SMF exec failed: {message}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
-                result
-            case _:
-                result
+                CompileResult.RuntimeError("SMF execution failed: {message}")

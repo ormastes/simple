@@ -535,7 +535,8 @@ general mute button.
   don't know why" is not in-development; it is an unfiled bug.
 - **Never** for environmental unavailability — no GPU, no board, no network.
   That is `skip(name, reason)` / `pending(name)` (`src/lib/gc_async_mut/spec/__init__.spl:40-43`)
-  or the host-aware `skip:` / `blocked:` wording, not this tag.
+  followed by `return`, not this tag. Do not return or only print a `skip: ...` text: no runner
+  sees it and the example counts as passed (`check-spec-vacuity.shs` refuses the returned form).
 - **Never** as a substitute for deleting a spec that describes behaviour nobody
   intends to build. Delete it.
 
@@ -1113,7 +1114,7 @@ Six critical operational facts for reliable test execution:
 
 Shared UI contract testing across the **web backend** and **TUI-web proxy** surfaces. Both backends implement the same HTTP-based test API protocol (Protocol Version 1), allowing a single test suite to verify identical semantic behavior on both surfaces.
 
-**Contract reference:** [`doc/04_architecture/ui/shared_ui_contract.md`](../../04_architecture/shared_ui_contract.md)
+**Contract reference:** [`doc/04_architecture/ui/shared_ui_contract.md`](../../04_architecture/ui/shared_ui_contract.md)
 
 **Supported shared surfaces:** web backend (`ui.web`), TUI-web proxy (`ui.tui_web`).
 **Not part of shared claim:** native TUI, Electron, Tauri, headless (different transport/protocol).
@@ -1134,14 +1135,11 @@ System Test (SPipe)
 ### Starting UI Servers
 
 ```bash
-# Web backend (test API on localhost by default)
-bin/simple ui web app.ui.sdn --port 9001
+# Web backend (test API off by default; --test-api turns it on and it then needs the session token)
+bin/simple ui web app.ui.sdn --port 9001 --test-api
 
 # TUI over web (headless-friendly terminal emulator view)
 bin/simple ui tui_web app.ui.sdn --port 9000
-
-# Allow external access to test API
-bin/simple ui web app.ui.sdn --port 9001 --test-api-external
 ```
 
 ### UITestClient
@@ -1272,9 +1270,9 @@ bin/simple test test/03_system/gui/ui/shared_ui_contract_spec.spl --tag slow
 
 ### Security
 
-- Test API binds to `127.0.0.1` (localhost) by default on both backends
-- Use `--test-api-external` flag to bind to `0.0.0.0` for remote access
-- No authentication — intended for local/CI testing only
+- `simple ui web` and the TUI web proxy listen on 127.0.0.1; `simple ui web --host <address>` chooses another address. Their test API refuses a request whose Host is not a loopback name, and any request that carries an Origin header.
+- The test API is for local and CI testing only. On ui.web the test API is off unless --test-api is given, and then needs the session bearer (SIMPLE_UI_TOKEN for simple ui and UITestClient).
+- With --host the ui.web test API also answers the configured address, still only with the bearer.
 
 ---
 
@@ -1316,6 +1314,9 @@ sdoctest:
 - `exclude` (default): only markdown under `<path>` is discovered.
 - `include`: files under `<path>` plus every configured source, deduplicated.
 - An explicit `--sdoctest` run or a `.md` target always stays narrow.
+- `SIMPLE_SDOCTEST_SPL=1 bin/simple test <file.spl>` runs the comment doctests of
+  that one source file, like `--spl-doctest`. A file without a doctest fence still
+  runs as a spec.
 - Per-file `ignore:` paths/tags in the same config still apply.
 
 ## Best Practices

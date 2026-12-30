@@ -1,0 +1,37 @@
+# @tag:unit
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler_rust/parser/src/stmt_parsing/var_decl.rs
+"""
+# Prevention spec: `if val` / `elif var` / `while var` bound-value logic guard
+
+Companion prevention spec for
+doc/08_tracking/bug/db/if_val_and_condition_binds_truth_value_2026-12-25.sdn.
+Covers additional `elif var`, `while var`, parenthesised fallback after `??`,
+and parenthesised `or` boundary forms so both parsers stay aligned.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_get_errors}
+
+val OPT_PREV = "fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i) else: None\n\nfn g(i: i64) -> i64:\n"
+
+fn prev_errors_of(body: text) -> text:
+    val _module = parse_full_frontend(OPT_PREV + body, "ifand_prev.spl", "ifand_prev", Logger(level: 0))
+    parser_get_errors().join("\n")
+
+describe "if val / while val top-level and/or guard prevention":
+    for row in [
+        ("elif var with or", "    if i > 9: 2\n    elif var x = opt(i) or i > 0: x\n    else: 1\n"),
+        ("while var with or", "    while var x = opt(i) or i > 0:\n        return x\n    1\n"),
+        ("chained and/or", "    if val x = opt(i) and i > 0 or i == 2: x\n    else: 1\n")]:
+        it "refuses: " + row.0:
+            expect(prev_errors_of(row.1)).to_contain("binds a truth value, not the payload; write `if val x = a:` and test b inside, or `val hit = a and b`")
+
+    for row in [
+        ("parenthesised or around whole value", "    if val x = (opt(i) or i > 0): 2\n    else: 1\n"),
+        ("parenthesised fallback after ??", "    if val x = opt(i) ?? (opt(2) and i > 0): 2\n    else: 1\n")]:
+        it "allows: " + row.0:
+            expect(prev_errors_of(row.1)).to_equal("")

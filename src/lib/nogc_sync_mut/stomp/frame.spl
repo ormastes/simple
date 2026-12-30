@@ -4,17 +4,22 @@
 # Frame Parsing
 # ============================================================================
 
+fn _stomp_strip_ctrl(value: text) -> text:
+    value.replace("\r", "").replace("\n", "").replace("\0", "")
+
 # Parse complete STOMP frame from text
-# Returns: (command, headers, body) tuple or nil on error
+# Returns: (command, headers, body) tuple or None on error
 # headers is list of (name, value) tuples
 fn parse_stomp_frame(text: text):
     val lines = text.split("\n")
 
     if lines.len() < 1:
-        return nil
+        return None
 
     # First line is command
     val command = lines[0].trim()
+    if command == "" or command.contains("\0"):
+        return None
 
     # Find empty line separating headers from body
     var header_end = 1
@@ -22,7 +27,7 @@ fn parse_stomp_frame(text: text):
     while i < lines.len():
         val line = lines[i]
         val trimmed = line.trim()
-        if trimmed == "":
+        if trimmed == "" or line.contains("\0"):
             header_end = i
             break
         i = i + 1
@@ -58,15 +63,17 @@ fn parse_stomp_frame(text: text):
 # Parse single header line
 # Example: "destination:/queue/test" -> ("destination", "/queue/test")
 fn parse_stomp_header_line(line: text):
-    val sep_idx = line.index_of(":")
+    val clean = if line.ends_with("\r"): line.substring(0, line.byte_len() - 1) else: line
+    val sep_idx = clean.index_of(":")
     if sep_idx < 0:
-        return nil
+        return None
 
-    val name = line.substring(0, sep_idx)
+    val name = clean.substring(0, sep_idx)
     var value = ""
     val value_start = sep_idx + 1
-    if value_start < line.len():
-        value = line.substring(value_start, line.byte_len())
+    val clean_len = clean.byte_len()
+    if value_start < clean_len:
+        value = clean.substring(value_start, clean_len)
 
     # Decode header value
     val decoded_name = decode_stomp_header_value(name)
@@ -82,7 +89,7 @@ fn parse_stomp_header_line(line: text):
 # headers: list of (name, value) tuples
 fn build_stomp_frame(command: text, headers: list, body: text) -> text:
     var parts: [text] = []
-    parts.push(command)
+    parts.push(_stomp_strip_ctrl(command))
     parts.push("\n")
 
     # Add headers
@@ -160,7 +167,7 @@ fn create_send_frame_with_content_type(destination: text, body: text, content_ty
     headers.push((stomp_header_destination(), destination))
     headers.push((stomp_header_content_type(), content_type))
 
-    val body_len = body.len().to_text()
+    val body_len = body.byte_len().to_text()
     headers.push((stomp_header_content_length(), body_len))
 
     return build_stomp_frame(command: stomp_cmd_send(), headers: headers, body: body)
@@ -257,7 +264,7 @@ fn create_message_frame(destination: text, message_id: text, subscription: text,
     headers.push((stomp_header_message_id(), message_id))
     headers.push((stomp_header_subscription(), subscription))
 
-    val body_len = body.len().to_text()
+    val body_len = body.byte_len().to_text()
     headers.push((stomp_header_content_length(), body_len))
 
     return build_stomp_frame(command: stomp_cmd_message(), headers: headers, body: body)
@@ -367,7 +374,7 @@ fn validate_frame(frame: tuple) -> bool:
         return false
 
     val command = get_frame_command(frame)
-    if command == "":
+    if command == "" or command.contains("\r") or command.contains("\n") or command.contains("\0"):
         return false
 
     val headers = get_frame_headers(frame)

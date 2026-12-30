@@ -1,0 +1,124 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `x op= y` gives the same as `x = x op y`
+
+`/=` and `%=` chose their own sign rule. With a narrow unsigned operand
+(`i64 /= u32`) a negative value was divided as a huge unsigned one, and a
+signed value beside a u64 was accepted although `x / y` is refused.
+
+Each case prints `compound|binary`. The self-hosted interpreter and native code
+run the same program.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+fn pair_fn(name: text, x: text, y: text, op: text) -> text:
+    "fn " + name + "(a: " + x + ", b: " + y + ") -> text:\n    var x: " + x + " = a\n    x " + op + "= b\n    var z: " + x + " = a\n    z = z " + op + " b\n    \"{{x}}|{{z}}\"\n"
+
+val FUNCTIONS: text =
+    pair_fn("div_iu", "i64", "u32", "/") + pair_fn("mod_iu", "i64", "u32", "%") +
+    pair_fn("div_nn", "i32", "u32", "/") + pair_fn("div_ui", "u32", "i64", "/") +
+    pair_fn("mod_ui", "u32", "i64", "%") + pair_fn("div_uu", "u64", "u64", "/") +
+    pair_fn("mod_uu", "u64", "u64", "%") + pair_fn("div_ub", "u64", "u8", "/") +
+    pair_fn("div_bu", "u8", "u64", "/") + pair_fn("div_bi", "u8", "i64", "/") +
+    pair_fn("div_ii", "i64", "i64", "/") + r"""
+struct Box:
+    n: i64
+
+fn seven() -> u32:
+    7
+
+fn places(c: i64) -> text:
+    var x: i64 = c
+    x /= seven()
+    var box = Box(n: c)
+    box.n /= seven()
+    var xs: [i64] = [c]
+    xs[0] /= seven()
+    var wide: u64 = 16000000000000000000
+    wide /= 7
+    "{x} {box.n} {xs[0]} {wide}"
+
+fn all() -> text:
+    val neg: i64 = 0 - 100
+    val low: i64 = 0 - 7
+    val neg32: i32 = 0 - 100
+    val minus: i64 = 0 - 1
+    val big: u64 = 16000000000000000000
+    val l1 = "iu {div_iu(neg, 7u32)} {mod_iu(neg, 7u32)} {div_nn(neg32, 7u32)}"
+    val l2 = "ui {div_ui(100u32, low)} {mod_ui(100u32, low)} {div_ui(4000000000u32, 7)} {div_bi(200u8, minus)}"
+    val l3 = "uu {div_uu(big, 7u64)} {mod_uu(big, 7u64)} {div_ub(big, 7u8)} {div_bu(100u8, 7u64)}"
+    l1 + "\n" + l2 + "\n" + l3 + "\nii {div_ii(neg, low)}\nat {places(neg)}\n"
+"""
+
+val EXPECTED: text =
+    "iu -14|-14 -2|-2 -14|-14\n" +
+    "ui 4294967282|4294967282 2|2 571428571|571428571 56|56\n" +
+    "uu 2285714285714285714|2285714285714285714 2|2 2285714285714285714|2285714285714285714 14|14\n" +
+    "ii 14|14\n" +
+    "at -14 -14 -14 2285714285714285714\n"
+
+fn lower_errors(source: text) -> text:
+    val ast = parse_full_frontend(source, "compound.spl", "compound", Logger(level: 0))
+    var lowering = HirLowering.with_filename("compound.spl")
+    lowering.lower_module(ast)
+    var out = ""
+    for error in lowering.errors:
+        if not error.message.starts_with("[W-"):
+            out = out + error.message + "\n"
+    out
+
+fn refused(target: text, value: text, statement: text) -> bool:
+    lower_errors("fn f(a: " + target + ", b: " + value + "):\n    var x: " + target + " = a\n    " + statement + "\n").contains("E-HIR-MIXED-SIGN-DIV")
+
+fn run_hir_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "compound.spl", "compound", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("compound.spl")
+    val hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        if not error.message.starts_with("[W-"):
+            return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "x op= y gives the same as x = x op y":
+    it "on the self-hosted interpreter":
+        expect(run_hir_interp(FUNCTIONS + "\nfn main() -> text:\n    all()\n")).to_equal(EXPECTED)
+
+    if host_os() != "linux":
+        skip("in native code", "the link line uses Linux linker flags")
+    else:
+        it "in native code":
+            expect(native_program_output(FUNCTIONS + "\nfn main() -> i64:\n    print all()\n    0\n", "compound_same_as_binary")).to_equal(EXPECTED + "\n")
+
+    it "refuses /= and %= of a signed value and a u64 like / and %":
+        expect(refused("i64", "u64", "x = x / b")).to_equal(true)
+        expect(refused("i64", "u64", "x /= b")).to_equal(true)
+        expect(refused("i64", "u64", "x %= b")).to_equal(true)
+        expect(refused("u64", "i64", "x /= b")).to_equal(true)
+        expect(refused("u64", "i32", "x %= b")).to_equal(true)
+
+    it "accepts one sign, a plain literal, a cast and the other operators":
+        expect(refused("u64", "u64", "x /= b")).to_equal(false)
+        expect(refused("i64", "i64", "x %= b")).to_equal(false)
+        expect(refused("u64", "i64", "x /= 7")).to_equal(false)
+        expect(refused("u64", "i64", "x /= b as u64")).to_equal(false)
+        expect(refused("u64", "i64", "x += b")).to_equal(false)
+        expect(refused("f64", "u64", "x /= b")).to_equal(false)

@@ -103,6 +103,11 @@ class Render2dRiscv:
         Returns true when at least one rendering path is available.
         Returns false only for riscv32 (sets diagnostic).
         """
+        if width <= 0 or height <= 0 or width.to_i64() * height.to_i64() > 67108864:
+            self.active_backend = "unavailable"
+            self.diagnostic = "Invalid framebuffer dimensions"
+            self.initialized = false
+            return false
         self.width = width
         self.height = height
 
@@ -142,10 +147,13 @@ class Render2dRiscv:
         """
         if not session.is_valid():
             return false
+        val total64 = width.to_i64() * height.to_i64()
+        if width <= 0 or height <= 0 or total64 <= 0 or total64 > 67108864:
+            return false
         self.width = width
         self.height = height
         self.cpu_session = session.retain()
-        val total = width * height
+        val total = total64.to_i32()
         self.cpu_buf = [0u32; total]
         val policy = BackendSessionPolicy.default_for(BackendSessionKind.Cpu)
         self.session_handle = backend_session_create(BackendSessionKind.Cpu, policy)
@@ -225,10 +233,13 @@ class Render2dRiscv:
 
     me _init_cpu_scalar(width: i32, height: i32) -> bool:
         """Initialise CPU scalar session and allocate pixel buffer."""
+        val total64 = width.to_i64() * height.to_i64()
+        if width <= 0 or height <= 0 or total64 <= 0 or total64 > 67108864:
+            return false
         val rc = self.cpu_session.init()
         if rc != 0:
             return false
-        val total = width * height
+        val total = total64.to_i32()
         self.cpu_buf = [0u32; total]
         val policy = BackendSessionPolicy.default_for(BackendSessionKind.Cpu)
         self.session_handle = backend_session_create(BackendSessionKind.Cpu, policy)
@@ -236,25 +247,31 @@ class Render2dRiscv:
 
     me _scalar_clear(color: u32):
         """Fill cpu_buf with color (scalar loop)."""
-        val total = self.width * self.height
-        var i = 0
+        val total = self.cpu_buf.len()
+        var i: i64 = 0
         while i < total:
             self.cpu_buf[i] = color
             i = i + 1
 
     me _scalar_fill_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
         """Scalar rect fill into cpu_buf with bounds clamping."""
-        val x0 = x
-        val y0 = y
-        val x1 = x + w
-        val y1 = y + h
+        if w <= 0 or h <= 0 or self.width <= 0 or self.height <= 0:
+            return
+        val buf_len = self.cpu_buf.len().to_i64()
+        val w64 = self.width.to_i64()
+        val h64 = self.height.to_i64()
+        val x0 = if x.to_i64() < 0: 0 else: x.to_i64()
+        val y0 = if y.to_i64() < 0: 0 else: y.to_i64()
+        val x1_raw = x.to_i64() + w.to_i64()
+        val y1_raw = y.to_i64() + h.to_i64()
+        val x1 = if x1_raw > w64: w64 else: x1_raw
+        val y1 = if y1_raw > h64: h64 else: y1_raw
         var row = y0
         while row < y1:
-            if row >= 0 and row < self.height:
-                var col = x0
-                while col < x1:
-                    if col >= 0 and col < self.width:
-                        val idx = row * self.width + col
-                        self.cpu_buf[idx] = color
-                    col = col + 1
+            var col = x0
+            while col < x1:
+                val idx = row * w64 + col
+                if idx >= 0 and idx < buf_len:
+                    self.cpu_buf[idx] = color
+                col = col + 1
             row = row + 1

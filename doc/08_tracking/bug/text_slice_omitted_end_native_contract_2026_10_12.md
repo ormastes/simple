@@ -1,6 +1,6 @@
 # OPEN: colon slice omitted end disagrees with native legacy provider
 
-Status: fix-implemented-verification-pending. Severity: P1.
+Status: closed. Severity: P1.
 
 Core colon parser emits -1 for omitted end and cg_slice_expr forwards it unchanged to spl_str_slice. Core colon interpreter treats negative end as text length. The actual linked runtime_legacy_core.o instead clamps negative end to start, returning empty. The Phase4 process-limit validator consequently accepts an overflow input incorrectly. Original object/probe/GDB evidence: /mnt/c/Temp/simple-process-limit-native-probe-20261012/omitted-end-baseline; producer d3563806c3babfe69358380aa752a0b90b65f7119a7b83cb441a97a969ca9791.
 
@@ -38,3 +38,11 @@ Verify: with a stage3 binary run that spec; then native-build `s[1:]` and check 
 - **Interpreter specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):**
   - `reproducer=test/01_unit/compiler/codegen/text_slice_omitted_end_codegen_spec.spl`: `3/3` PASS (`exit=0`).
   - `prevention=test/01_unit/compiler/codegen/text_slice_explicit_negative_and_bounds_prevention_spec.spl`: `3/3` PASS (`exit=0`).
+
+## Verification & Closure 2026-12-22 (Wave 3 Lane 1 — `rc.78` aarch64)
+
+- **Status:** `closed` (`9e86f3a1f377cf847b353e6b6d0589b11ddd8e01`).
+- **Workaround retired:** `src/app/test_runner/nogc_sync_mut/resource_policy.spl:18` now uses `val significant = value[first_digit:]` with no workaround marker.
+- **Native `rc.78` ARM64 Cranelift ELF probe** (`--format=native --backend=cranelift`, `rc.78` sha256 `737153014fed8853d82bcb003a9786ddc26317362cd1adb2531edc4f75829a08`): `omitted_mid=bcd`, `omitted_zero=abcd`, `omitted_end=`, `explicit_neg=bc`, `empty_omitted=`, `sig=12345`, exit `0`.
+- **Interpreter specs** (local seed `8fa24ec3f70f...`): `text_slice_omitted_end_codegen_spec.spl` `3/3` PASS, `text_slice_explicit_negative_and_bounds_prevention_spec.spl` `3/3` PASS.
+- **Evidence:** `doc/08_tracking/evidence/vp_close_wave3_lane1_2026-12-22.md`.

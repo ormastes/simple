@@ -7,6 +7,7 @@
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
 use std.common.base_encoding.{base_encoding_facade_bytes_to_text_lossy}
+use std.common.net.http_core.{request_path_form, request_authority_error}
 use std.nogc_sync_mut.http_server.types.{
     HttpRequest, HttpMethod, http_method_from_text
 }
@@ -16,7 +17,7 @@ use std.nogc_sync_mut.http_server.types.{
 # constants and content_length_from_text at their historical path.
 export use std.common.net.http_core.{
     MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE,
-    content_length_from_text, body_decision
+    content_length_from_text, body_decision, header_field_line_decision
 }
 
 # The native C `rt_io_tcp_read_line` uses a 4096-byte buffer and silently
@@ -164,10 +165,24 @@ fn request_body_is_textual(content_type: text) -> bool:
 fn request_body_binary_allowed(content_type: text) -> bool:
     not request_body_is_textual(content_type)
 
+fn _parser_ascii_eq_lower(s: text, lower: text) -> bool:
+    val n = s.byte_len()
+    if n != lower.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var b = s.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != (lower.byte_at(i) as i64):
+            return false
+        i = i + 1
+    true
+
 # First Content-Type header wins, in both the scalar and the vector parser.
 fn request_content_type(headers: [(text, text)]) -> text:
     for header in headers:
-        if header.0.to_lower() == "content-type":
+        if _parser_ascii_eq_lower(header.0, "content-type"):
             return header.1
     ""
 
@@ -193,7 +208,8 @@ fn request_body_decode(bytes: [u8], content_type: text, lossy_text: bool) -> Res
 val OVERSIZED_DRAIN_CAP: i64 = 262144
 
 fn _drain_oversized_input(stream: TcpStream):
-    val _t = stream.set_read_timeout(Some(10))
+    # Total, not per read: a dripping peer must not outlive the request bound.
+    stream.set_read_deadline(100)
     var drained: i64 = 0
     while drained < OVERSIZED_DRAIN_CAP:
         match stream.read(SCALAR_READ_CHUNK):
@@ -203,6 +219,7 @@ fn _drain_oversized_input(stream: TcpStream):
                 if chunk.len() == 0:
                     break
                 drained = drained + chunk.len()
+    stream.set_read_deadline(0)
     val _r = stream.set_read_timeout(nil)
 
 # =============================================================================
@@ -222,6 +239,8 @@ fn parse_request_with_limits(stream: TcpStream, max_request_line: i32, max_heade
     return parse_request_with_policy_limits(stream, max_request_line, max_header_count, max_header_line, max_body, max_header_count + 1)
 
 fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, max_header_count: i32, max_header_line: i32, max_body: i32, max_read_iters: i32) -> Result<HttpRequest, text>:
+    if max_request_line <= 0 or max_header_count < 0 or max_header_line <= 0 or max_body < 0 or max_read_iters <= 0:
+        return Err("400 Invalid parser limits")
     var ahead = HttpScalarReadAheadV1(chunk: [], cursor: 0, chunk_text: "", chunk_text_ok: false)
     val first = _scalar_read_line(stream, ahead, (max_request_line as i64) + 2)
     ahead = first.ahead
@@ -241,11 +260,11 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
     if line == "":
         return Err("Empty request line")
 
-    # Count the request-line payload exactly. Trimming first would let
+    # Count the request-line payload exactly in bytes. Trimming first would let
     # leading/trailing whitespace evade the configured byte bound.
-    if line.len() > max_request_line:
+    if line.byte_len() > max_request_line:
         _drain_oversized_input(stream)
-        return Err("431 Request line too long: {line.len()} bytes")
+        return Err("431 Request line too long: {line.byte_len()} bytes")
 
     val parsed = parse_request_line(line)
     val method_str = parsed.0
@@ -265,6 +284,7 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
     if qmark >= 0:
         path = raw_path.slice(0, qmark)
         query = raw_path.slice(qmark + 1, raw_path.byte_len())
+    path = request_path_form(path)
 
     var headers: [(text, text)] = []
     var header_count: i32 = 0
@@ -291,29 +311,20 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
         if not header_line.ends_with("\n"):
             return Err("400 Incomplete request headers")
         val header_payload = request_line_without_terminator(header_line)
-        if header_payload.len() > max_header_line:
+        if header_payload.byte_len() > max_header_line:
             _drain_oversized_input(stream)
-            return Err("431 Header line too long: {header_payload.len()} bytes")
+            return Err("431 Header line too long: {header_payload.byte_len()} bytes")
         if header_payload == "":
             break
-        if header_payload.starts_with(" ") or header_payload.starts_with("\t"):
-            return Err("400 Obsolete folded header is not supported")
-        val hl = header_payload.trim()
-        if hl == "":
-            return Err("400 Malformed whitespace-only header line")
         # AC-1 / finding 2: header count limit
         header_count = header_count + 1
         if header_count > max_header_count:
             _drain_oversized_input(stream)
             return Err("431 Too many headers: {header_count}")
-        val colon = hl.index_of(":")
-        if colon <= 0:
-            return Err("400 Malformed header line")
-        val name = hl.slice(0, colon).trim()
-        val value = hl.slice(colon + 1, hl.byte_len()).trim()
-        if name == "" or name.contains(" ") or name.contains("\t"):
-            return Err("400 Invalid header name")
-        headers.push((name, value))
+        val field = sync_header_field_line_decision(header_payload)
+        if field.0 != "":
+            return Err(field.0)
+        headers.push((field.1, field.2))
 
     val decision = headers_decision(headers, max_body)
     if decision.0 != "":
@@ -321,6 +332,9 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
     val host_error = request_host_error(headers, version)
     if host_error != "":
         return Err(host_error)
+    val authority_error = request_authority_error(headers, version, raw_path)
+    if authority_error != "":
+        return Err(authority_error)
     val content_length = decision.1
 
     var body = ""
@@ -345,6 +359,14 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
         body_bytes: body_bytes
     ))
 
+# sync_header_field_line_decision parses one header line (terminator removed)
+# for the scalar and the vector parser: obsolete line folding is refused, then
+# the shared lexical rule decides. The raw line goes in, never a trimmed one.
+fn sync_header_field_line_decision(line: text) -> (text, text, text):
+    if line.starts_with(" ") or line.starts_with("\t"):
+        return ("400 Obsolete folded header is not supported", "", "")
+    header_field_line_decision(line)
+
 # headers_decision inspects parsed headers and decides how the body must be
 # handled. Returns (err, content_length): err is "" when the request is
 # acceptable, otherwise a status-prefixed message (400/413/501).
@@ -356,7 +378,7 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
 # implements none.
 fn headers_decision(headers: [(text, text)], max_body: i32) -> (text, i32):
     for header in headers:
-        if header.0.to_lower() == "transfer-encoding":
+        if _parser_ascii_eq_lower(header.0, "transfer-encoding"):
             return ("501 Transfer-Encoding is not supported", 0)
     val d = body_decision(headers, max_body, false)
     (d.0, d.1)
@@ -371,7 +393,7 @@ fn request_host_error(headers: [(text, text)], version: text) -> text:
     var host_count: i32 = 0
     var host_value = ""
     for header in headers:
-        if header.0.to_lower() == "host":
+        if _parser_ascii_eq_lower(header.0, "host"):
             host_count = host_count + 1
             host_value = header.1.trim()
     if host_count == 0:
@@ -384,19 +406,30 @@ fn request_host_error(headers: [(text, text)], version: text) -> text:
 
 fn parse_request_line(line: text) -> (text, text, text):
     # HTTP/1 request-line is exactly method SP request-target SP version.
-    # Empty components, tabs, leading/trailing SP, and extra tokens reject.
-    if line.contains("\t") or line.starts_with(" ") or line.ends_with(" "):
+    # Empty components, tabs, controls (including bare CR/LF/NUL), leading/trailing SP,
+    # and extra tokens reject.
+    if line.starts_with(" ") or line.ends_with(" "):
         return ("", "", "")
+    val n = line.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = line.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return ("", "", "")
+        i = i + 1
     val parts = line.split(" ")
     if parts.len() != 3 or parts[0] == "" or parts[1] == "" or parts[2] == "":
         return ("", "", "")
     (parts[0], parts[1], parts[2])
 
 fn request_line_without_terminator(raw: text) -> text:
-    if raw == "":
+    val n = raw.byte_len()
+    if n == 0:
         return ""
-    var end = raw.byte_len() - 1
-    if end > 0 and raw.char_at(end - 1) == "\r":
+    if raw.byte_at(n - 1) != 10:
+        return raw
+    var end = n - 1
+    if end > 0 and raw.byte_at(end - 1) == 13:
         end = end - 1
     raw.slice(0, end)
 
@@ -417,6 +450,6 @@ fn to_i32_safe(s: text) -> i32:
 
 export parse_request, parse_request_with_limits, parse_request_with_policy_limits, parse_request_line
 export request_line_without_terminator
-export to_i32_safe, headers_decision
+export to_i32_safe, headers_decision, sync_header_field_line_decision
 export request_host_error, request_body_decode, request_body_binary_allowed, request_body_is_textual, request_content_type
 export RUNTIME_READ_LINE_CAP

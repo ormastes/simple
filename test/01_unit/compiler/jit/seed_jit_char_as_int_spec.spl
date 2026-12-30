@@ -1,0 +1,63 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs
+"""Regression guard for seed_jit_char_as_int_gives_address_2026-12-25.
+
+In the seed, `val ch: char = 'A'` holds a heap one-character string while
+`65 as char` holds a raw Unicode scalar code point. Casting `ch` to an
+integer returned the string's heap address in the seed JIT instead of 65.
+Runs the same program under the interpreter and strict JIT.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+val PROGRAM = """fn code_of(c: char) -> i64:
+    c as i64
+
+fn main():
+    val a: char = 'A'
+    val e: char = 'é'
+    val h: char = '한'
+    val m: char = '😀'
+    val z: char = "\0"
+    val ra: char = 65 as char
+    val re: char = 233 as char
+    val rz: char = 0 as char
+    val rm: char = 0x10FFFF as char
+    print "{a as i64} {a as u64} {a as i32} {a as u32} {a as u8} {e as i64} {e as u8} {h as i64} {m as i64} {z as i64}"
+    print "{ra as i64} {ra as u8} {ra as i32} {ra as u32} {re as i64} {rz as i64} {rm as i64}"
+    print "{code_of(a)} {code_of(ra)} {code_of(e)} {code_of(re)} {code_of('A' as char)}"
+"""
+val EXPECTED = "65 65 65 65 65 233 233 54620 128512 0\n65 65 65 65 233 0 1114111\n65 65 233 233 65"
+
+fn _with_env(name: text, value: text, body: fn() -> (text, text, i64)) -> (text, text, i64):
+    val prev = env_get(name) ?? ""
+    env_set(name, value)
+    val result = body()
+    if prev == "":
+        val _ = env_remove_process(name)
+    else:
+        env_set(name, prev)
+    result
+
+fn _fixture(tag: text) -> text:
+    val dir = get_temp_dir() + "/seed_char_as_int_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val _ = file_write(dir + "/main.spl", PROGRAM)
+    dir
+
+describe "char cast to integer in seed JIT":
+    it "returns the Unicode scalar value for literals, raw casts, and parameters":
+        val dir = _fixture("jit")
+        val path = dir + "/main.spl"
+        val (iout, ierr, irc) = run_under_engine(path, "interpret")
+        val (jout, jerr, jrc) = _with_env("SIMPLE_JIT_STRICT", "1", \: run_under_engine(path, "jit"))
+        val _ = dir_remove_all(dir)
+        if irc != 0: print "interpret failed rc={irc} err={ierr}"
+        if jrc != 0: print "jit failed rc={jrc} err={jerr}"
+        expect(irc).to_equal(0)
+        expect(iout.trim()).to_equal(EXPECTED)
+        expect(jrc).to_equal(0)
+        expect(jout.trim()).to_equal(EXPECTED)

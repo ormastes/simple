@@ -1,0 +1,75 @@
+"""Prevention spec: `E-OPTION-BOOL-COND` is a hard error in every severity.
+
+Decision 9 (bug `optional_bool_condition_is_presence_when_compiled_2026-12-23`):
+a `bool?` in condition position or as an operand of `and`, `or`, or `not` must
+be refused as an error (not merely a warning) even under `Advisory` or `Warn`,
+and the live `if not path_exists(path):` sites in `lockfile.spl` use `?? false`.
+@req: REQ-SSPEC-COMPILER
+"""
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+fn check_counts(source: text, severity: TypecheckPassSeverity) -> (i64, i64):
+    var lowering = HirLowering.with_filename("obc_err.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source, "obc_err.spl", "obc_err.spl", Logger(level: 0)))
+    val receipt = collect_module_typecheck_receipt_v1("obc_err", hir, severity)
+    var err_n = 0
+    for line in receipt.errors:
+        if line.contains("E-OPTION-BOOL-COND"):
+            err_n = err_n + 1
+    var warn_n = 0
+    for line in receipt.warnings:
+        if line.contains("E-OPTION-BOOL-COND"):
+            warn_n = warn_n + 1
+    (err_n, warn_n)
+
+fn wrap(body: text) -> text:
+    "fn maybe_ok(p: text) -> bool?: Some(p.len() > 0)\nfn probe(p: bool?, x: i64) -> i64:\n    " + body.replace("|", "\n    ") + "\n    0\n"
+
+describe "bool? condition hard-error enforcement":
+    it "reports E-OPTION-BOOL-COND in errors under Advisory, Warn, and Deny":
+        val src = wrap("if p: return 1")
+        val adv = check_counts(src, TypecheckPassSeverity.Advisory)
+        expect(adv.0).to_equal(1)
+        expect(adv.1).to_equal(0)
+        val wrn = check_counts(src, TypecheckPassSeverity.Warn)
+        expect(wrn.0).to_equal(1)
+        expect(wrn.1).to_equal(0)
+        val dny = check_counts(src, TypecheckPassSeverity.Deny)
+        expect(dny.0).to_equal(1)
+        expect(dny.1).to_equal(0)
+
+    it "errors on match guards, ternary conditions, nested logical ops, and bare -> bool? calls":
+        val cases = [
+            "val v = if p: 1 else: 2",
+            "match x:|    case _ if p: return 1|    case _: pass_dn",
+            "val r = not (p and true)",
+            "val r = (true or p)",
+            "if not maybe_ok(\"a\"): return 1",
+            "if p != None and p: return 1"
+        ]
+        for body in cases:
+            val counts = check_counts(wrap(body), TypecheckPassSeverity.Advisory)
+            expect(body + " err=" + counts.0.to_text() + " warn=" + counts.1.to_text()).to_equal(body + " err=1 warn=0")
+
+    it "accepts coalesced and presence-checked forms with zero errors and keeps lockfile.spl safe":
+        val ok_cases = [
+            "if not (maybe_ok(\"a\") ?? false): return 1",
+            "if p ?? false: return 1",
+            "if val v = p:|    if v: return 1",
+            "if p.?: return 1",
+            "if p != None: return 1"
+        ]
+        for body in ok_cases:
+            val counts = check_counts(wrap(body), TypecheckPassSeverity.Deny)
+            expect(body + " err=" + counts.0.to_text() + " warn=" + counts.1.to_text()).to_equal(body + " err=0 warn=0")
+        for path in ["src/lib/gc_async_mut/package/lockfile.spl", "src/lib/nogc_async_mut/package/lockfile.spl"]:
+            val content = file_read(path)
+            expect(content).to_contain("if not (path_exists(path) ?? false):")
+            expect(content.contains("if not path_exists(path):")).to_equal(false)

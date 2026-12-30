@@ -1,0 +1,42 @@
+# Reproducer spec for seed_jit_is_some_on_unwrapped_optional_enum_element_2026-12-25
+#
+# Verifies that `var os: [Node?] = [Some(Node.A(1))]; val o = os.pop().unwrap(); o.is_some()`
+# keeps `o` typed as `Node?` and evaluates `o.is_some()` to `true` in both
+# interpreter and strict seed JIT instead of failing with SPL-PAT-001.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed JIT is_some on unwrapped optional enum element reproducer":
+    it "preserves the optional element type on slot-yielding array accessor unwrap":
+        val expr_mod = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+        expect(expr_mod).to_contain("seed_jit_is_some_on_unwrapped_optional_enum_element_2026-12-25")
+        expect(expr_mod).to_contain("let is_optional_array_accessor = self.is_slot_yielding_array_accessor(&receiver)")
+
+    it "evaluates os.pop().unwrap().is_some() to true in interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "enum Node:\n    A(v: i64)\n    B\nfn main():\n    var os: [Node?] = [Some(Node.A(1))]\n    val o = os.pop().unwrap()\n    print(o.is_some())\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _i_err, i_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("true")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("true")
+            expect(j_err.contains("SPL-PAT-001")).to_equal(false)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_opt_list_p2.rs")
+            expect(test_rs).to_contain("fn b3_is_some_on_unwrapped_optional_enum_and_other_optional_elements()")

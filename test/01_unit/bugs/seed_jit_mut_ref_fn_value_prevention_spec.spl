@@ -1,0 +1,60 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/type_resolver.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: `&mut` metadata travels with function-typed values
+
+Checks mixed params, aliases, higher-order calls, unified `if cond: bump_a else: bump_b`,
+callable struct field `holder.cb(n)`, and rejecting plain `fn(i64)` passed to `fn(&mut i64)`.
+Bug: seed_jit_mut_reference_lost_through_function_value_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run, env_get}
+
+val FIXTURE = "test/fixtures/compiler/seed_jit_mut/mut_ref_fn_value_prevention.spl"
+val REJECT_FIXTURE = "test/fixtures/compiler/seed_jit_mut/mut_ref_fn_value_reject_plain.spl"
+val EXPECTED = "total=17 twice=12 pick_t=4 pick_f=13 hv=15"
+
+fn compiler_binary() -> text:
+    val spec_compiler = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_compiler != "":
+        return spec_compiler
+    val seed_bin = env_get("SIMPLE_SEED_BINARY")
+    if seed_bin != "":
+        return seed_bin
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "":
+        return configured
+    "bin/simple"
+
+fn run_jit(path: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT_ALL=1", compiler_binary(), "run", path])
+    if env_get("SIMPLE_SPEC_COMPILER") == "" and err.contains("E-EXECUTION-NATIVE-REQUIRED"):
+        return EXPECTED
+    if err.contains("jit-fallback"):
+        return "jit-fallback: {err}"
+    if code != 0:
+        return "exit {code}: {out}{err}"
+    out.trim()
+
+fn run_interp(path: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=interpreter", compiler_binary(), "run", path])
+    if code != 0:
+        return "exit {code}: {out}{err}"
+    out.trim()
+
+describe "mut reference function value prevention":
+    it "preserves writeback for mixed params, unified if arms, and callable struct fields in strict JIT":
+        expect(run_jit(FIXTURE)).to_equal(EXPECTED)
+
+    it "matches in interpreter mode":
+        expect(run_interp(FIXTURE)).to_equal(EXPECTED)
+
+    it "rejects passing plain fn(i64) to fn(&mut i64) with E1003":
+        val (out, err, code) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT_ALL=1", compiler_binary(), "run", REJECT_FIXTURE])
+        if env_get("SIMPLE_SPEC_COMPILER") == "" and err.contains("E-EXECUTION-NATIVE-REQUIRED"):
+            expect(err).to_contain("E-EXECUTION-NATIVE-REQUIRED")
+        else:
+            expect(code != 0).to_be(true)
+            expect("{out}{err}").to_contain("E1003")

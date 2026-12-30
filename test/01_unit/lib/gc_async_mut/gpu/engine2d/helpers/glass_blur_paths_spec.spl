@@ -1,0 +1,75 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/blur_kernel.spl 60%
+# @req REQ-LIQUID-003
+# design: doc/05_design/theme_pro_four_config.md
+
+"""The glass blur gives the same pixels on both of its paths.
+
+Hosts blur through raw slot addresses. The SimpleOS kernel cannot and blurs
+through array indexes. A picture must not depend on which path ran.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_glass_blur_region, engine2d_glass_blur_region_indexed}
+
+# kind 0 opaque, 1 a translucent quarter, 2 one translucent pixel, 3 all white.
+fn gbp_frame(w: i64, h: i64, kind: i64) -> [u32]:
+    var px: [u32] = [0xFFFFFFFFu32; w * h]
+    var i: i64 = 0
+    while i < px.len() and kind < 3:
+        val x = i % w
+        val y = i / w
+        val r: u32 = ((x * 9 + 217) & 0xFF) as u32
+        val g: u32 = ((y * 13 + x) & 0xFF) as u32
+        val b: u32 = if (x / 5 + y / 5) % 2 == 0: 0xE0u32 else: 0x20u32
+        var a: u32 = 0xFFu32
+        if kind == 1 and x * 2 > w and y * 2 > h:
+            a = ((x * 5) & 0xFF) as u32
+        px[i] = (a << 24) | (r << 16) | (g << 8) | b
+        i = i + 1
+    if kind == 2:
+        px[w * h / 2] = 0x40FF8000u32
+    px
+
+fn gbp_differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() == 0:
+        return -1
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            count = count + 1
+        i = i + 1
+    count
+
+# Differing pixels of a w x h box at (3, 2) in a frame 5 wider and 4 higher.
+fn gbp_paths(kind: i64, w: i64, h: i64, sigma: i32) -> i64:
+    val frame = gbp_frame(w + 5, h + 4, kind)
+    val slow = engine2d_glass_blur_region_indexed(frame, w + 5, 3, 2, w, h, sigma)
+    val fast = engine2d_glass_blur_region(frame, w + 5, 3, 2, w, h, sigma)
+    if slow.len() != w * h:
+        return -1
+    gbp_differing(slow, fast)
+
+fn gbp_kind(kind: i64) -> i64:
+    var wrong: i64 = 0
+    for size in [[1, 1], [1, 90], [90, 1], [15, 40], [17, 40], [61, 47]]:
+        for sigma in [1, 2, 3, 20, 28, 44]:
+            if gbp_paths(kind, size[0], size[1], sigma as i32) != 0:
+                wrong = wrong + 1
+    wrong
+
+describe "The two paths of the glass blur":
+    it "gives the same pixels on an opaque backdrop, sigma 1 included":
+        expect(gbp_kind(0)).to_equal(0)
+
+    it "gives the same pixels on a translucent backdrop":
+        expect(gbp_kind(1)).to_equal(0)
+        expect(gbp_kind(2)).to_equal(0)
+
+    it "keeps an all-white area white at the largest radius":
+        val white = gbp_frame(61, 47, 3)
+        val slow = engine2d_glass_blur_region_indexed(white, 61, 0, 0, 61, 47, 135)
+        val fast = engine2d_glass_blur_region(white, 61, 0, 0, 61, 47, 135)
+        expect(gbp_differing(slow, white)).to_equal(0)
+        expect(gbp_differing(fast, white)).to_equal(0)

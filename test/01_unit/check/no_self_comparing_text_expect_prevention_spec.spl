@@ -1,0 +1,129 @@
+# Prevention spec for specs_compare_a_text_with_itself_2026-12-23.
+#
+# Verifies that self-comparing text literal assertions of the form
+# `expect("A").to_equal("A")` and `expect("A").to_contain("B")` (where B is
+# already a literal substring of A) are detected by a pure line scanner and
+# have been eliminated across all repaired spec files cited by the bug.
+
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn _extract_quoted_at(line: text, start_quote: i64) -> (text, i64):
+    val n = line.len()
+    if start_quote < 0 or start_quote >= n:
+        return ("", -1)
+    var i = start_quote + 1
+    var out = ""
+    while i < n:
+        val ch = line.substring(i, i + 1)
+        if ch == "\\" and i + 1 < n:
+            out = out + line.substring(i, i + 2)
+            i = i + 2
+        elif ch == "\"":
+            return (out, i)
+        else:
+            out = out + ch
+            i = i + 1
+    ("", -1)
+
+fn _strip_interpolations(s: text) -> text:
+    var out = ""
+    var depth: i64 = 0
+    var i: i64 = 0
+    val n = s.len()
+    while i < n:
+        val ch = s.substring(i, i + 1)
+        if ch == "{":
+            depth = depth + 1
+        elif ch == "}" and depth > 0:
+            depth = depth - 1
+        elif depth == 0:
+            out = out + ch
+        i = i + 1
+    out
+
+fn line_has_self_comparing_text_expect(raw_line: text) -> bool:
+    val trimmed = raw_line.trim()
+    if trimmed.starts_with("#"):
+        return false
+    val marker = "expect(\""
+    val idx = trimmed.index_of(marker) ?? -1
+    if idx < 0:
+        return false
+    val first = _extract_quoted_at(trimmed, idx + 7)
+    if first.1 < 0:
+        return false
+    val after_first = trimmed.substring(first.1 + 1, trimmed.len())
+    if after_first.starts_with(").to_equal(\""):
+        val second = _extract_quoted_at(after_first, 11)
+        if second.1 >= 0 and first.0 == second.0:
+            return true
+    if after_first.starts_with(").to_contain(\""):
+        val second = _extract_quoted_at(after_first, 13)
+        if second.1 >= 0:
+            val lit_lhs = _strip_interpolations(first.0)
+            if second.0 == "" or lit_lhs.contains(second.0):
+                return true
+    false
+
+fn count_self_comparing_lines(path: text) -> i64:
+    val content = rt_file_read_text(path) ?? ""
+    if content == "":
+        return -1
+    var count: i64 = 0
+    for line in content.split("\n"):
+        if line_has_self_comparing_text_expect(line):
+            count = count + 1
+    count
+
+describe "Prevention of self-comparing text literal expectations (specs_compare_a_text_with_itself_2026-12-23)":
+    it "flags self-comparing literal to_equal and to_contain lines and accepts computed subjects":
+        step("Positive controls: literal-to-same-literal and literal-to-literal-substring must flag")
+        expect(line_has_self_comparing_text_expect("    expect(\"ok\").to_equal(\"ok\")")).to_equal(true)
+        expect(line_has_self_comparing_text_expect("    expect(\"not available\").to_contain(\"available\")")).to_equal(true)
+        val interp_sample = "    expect(\"eval failed: " + "{" + "e}\").to_contain(\"eval\")"
+        expect(line_has_self_comparing_text_expect(interp_sample)).to_equal(true)
+
+        step("Negative controls: computed variables, mismatching sentinel fails, and comments must not flag")
+        expect(line_has_self_comparing_text_expect("    expect(actual).to_equal(\"ok\")")).to_equal(false)
+        expect(line_has_self_comparing_text_expect("    expect(\"unavailable\").to_equal(\"count\")")).to_equal(false)
+        expect(line_has_self_comparing_text_expect("    # expect(\"ok\").to_equal(\"ok\")")).to_equal(false)
+
+    it "confirms zero self-comparing text literal expectations remain in repaired spec files":
+        val repaired_specs = [
+            "test/01_unit/app/cli/query_source_mask_shared_lexer_spec.spl",
+            "test/01_unit/app/test_runner_new/example_count_regression_spec.spl",
+            "test/01_unit/bugs/parser_const_pointer_spec.spl",
+            "test/01_unit/compiler/async/async_mir_interpreter_spec.spl",
+            "test/01_unit/compiler/codegen/method_dispatch_uncovered_gaps_spec.spl",
+            "test/01_unit/compiler/mir/nested_same_named_value_copy_spread_spec.spl",
+            "test/01_unit/compiler/parser/paren_call_block_spec.spl",
+            "test/01_unit/compiler/semantics/preprocessor_when_cfg_spec.spl",
+            "test/01_unit/lib/common/incident_outbox_github_spec.spl",
+            "test/01_unit/lib/common/contracts/new_contracts_spec.spl",
+            "test/01_unit/lib/common/contracts/execution/simple_ring_async_v1_spec.spl",
+            "test/01_unit/lib/common/web/browser_session_wasm_host_spec.spl",
+            "test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_processing_spec.spl",
+            "test/01_unit/lib/hardware/debug/dm_auth_gate_spec.spl",
+            "test/01_unit/lib/hardware/debug/jtag_idcode_gate_not_self_referential_spec.spl",
+            "test/01_unit/lib/nogc_sync_mut/composition/environment_variants/session_callable_adapter_v1_spec.spl",
+            "test/01_unit/std/module_import_spec.spl",
+            "test/01_unit/tools/shell/test_spec.spl",
+            "test/02_integration/rendering/engine2d_backend_provenance_matrix_spec.spl",
+            "test/02_integration/sffi/callback_roundtrip_spec.spl",
+            "test/03_system/check/simple_2d_renderdoc_backend_equivalence_aggregate_spec.spl",
+            "test/03_system/check/simple_2d_renderdoc_manual_and_contract_audit_spec.spl",
+            "test/03_system/e2e/unit_system_integration_spec.spl",
+            "test/03_system/feature/usage/aop_architecture_rules_spec.spl",
+            "test/03_system/os/simpleos_physical_board_render_evidence_spec.spl",
+            "test/03_system/tools/watcher/watcher_shb_wiring_compiled_spec.spl",
+            "test/03_system/tools/watcher/watcher_shb_wiring_system_spec.spl",
+            "test/05_perf/io_parity/io_parity_coverage_spec.spl"
+        ]
+        var bad_specs: [text] = []
+        for path in repaired_specs:
+            val hits = count_self_comparing_lines(path)
+            if hits != 0:
+                bad_specs.push(path + ":" + str(hits))
+        expect(bad_specs.len()).to_equal(0)

@@ -1,0 +1,42 @@
+"""A presence check narrows an optional only inside the function that makes it.
+
+An early-return guard on a module global (`if pending.is_none(): return`)
+narrowed the global for every function checked after it. A legal
+`pending = saved.pending` was then rejected with E-OPTION-UNGUARDED-ASSIGN, and
+an unguarded use of the global in another function was accepted.
+"""
+
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+fn scope_errors(body: text) -> [text]:
+    val src = "struct Item:\n    n: i64\n\nstruct Saved:\n    pending: Item?\n\nfn detail(it: Item) -> i64:\n    it.n\n\n" + body
+    val module = parse_full_frontend(src, "nfs.spl", "nfs", Logger(level: 0))
+    var lowering = HirLowering.with_filename("nfs.spl")
+    val hir = lowering.lower_module(module)
+    expect(lowering.errors.len()).to_equal(0)
+    collect_module_typecheck_receipt_v1("nfs", hir, TypecheckPassSeverity.Deny).errors
+
+describe "presence facts end with the function that proved them":
+    it "accepts an optional assigned to an optional global after another function's guard":
+        for guard in ["pending.is_none()", "pending == None", "not pending.?"]:
+            val errors = scope_errors("var pending: Item? = None\n\nfn has_pending() -> i64:\n    if {guard}:\n        return 0\n    1\n\nfn install(saved: Saved):\n    pending = saved.pending\n")
+            expect(errors).to_equal([])
+
+    it "accepts the same assignment when the guard's other branch returns":
+        val errors = scope_errors("var pending: Item? = None\n\nfn has_pending() -> i64:\n    if pending.is_some():\n        val seen = 1\n    else:\n        return 0\n    1\n\nfn install(saved: Saved):\n    pending = saved.pending\n")
+        expect(errors).to_equal([])
+
+    it "still rejects an unguarded use in a function after the guarded one":
+        val errors = scope_errors("val start: Item? = None\n\nfn guarded() -> i64:\n    if start.is_none():\n        return 0\n    detail(start)\n\nfn unguarded() -> i64:\n    detail(start)\n")
+        expect(errors.len()).to_equal(1)
+        expect(errors[0]).to_contain("E-OPTION-ARG")
+
+    it "keeps narrowing after a guard inside one function":
+        val errors = scope_errors("fn walk(start: Item?) -> i64:\n    if start.is_none():\n        return 0\n    detail(start)\n")
+        expect(errors).to_equal([])

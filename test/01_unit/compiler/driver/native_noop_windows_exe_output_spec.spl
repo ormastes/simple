@@ -13,10 +13,11 @@ output-missing` (Stage 2 compiler-test matrix row test_runner_build, pin
 
 use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
-use std.io_runtime.{file_write_exact}
+use std.io_runtime.{file_read, file_write_exact}
 use compiler.driver.cache.native_noop_admission.{
     native_noop_request_v1, native_noop_admit_v1, native_noop_publish_built_v1,
-    native_noop_admission_hit_v1, native_noop_built_output_v1
+    native_noop_admission_hit_v1, native_noop_admission_reason_v1,
+    native_noop_built_output_v1
 }
 
 extern fn rt_dir_create_all(path: text) -> bool
@@ -61,3 +62,25 @@ describe "Zero-work native receipt Windows .exe output":
         expect(native_noop_built_output_v1(missing)).to_equal(missing)
         val request = exe_output_request(root, missing)
         expect(native_noop_publish_built_v1(request, [source], missing)).to_equal("output-missing")
+
+    it "refuses a digest-valid receipt whose input count disagrees with its rows":
+        # @req REQ-SSPEC-COMPILER
+        val root = fresh_root("count-mismatch")
+        val source = "{root}/main.spl"
+        val output = "{root}/app"
+        expect(file_write_exact(source, "fn main():\n    print 1\n")).to_be(true)
+        expect(file_write_exact("{output}.exe", "pe-image-v1")).to_be(true)
+        val request = exe_output_request(root, output)
+        expect(native_noop_publish_built_v1(request, [source], output)).to_equal("ok")
+        val store = "{root}/{request.identity}"
+        val published = file_read("{store}/CURRENT")
+        val lines = file_read("{store}/generations/{published}.receipt").split("\n")
+        expect(lines[7]).to_equal("inputs=1")
+        val body = lines.slice(3).join("\n").replace("inputs=1\n", "inputs=2\n")
+        val digest = sha256_text(body)
+        val forged = sha256_text("{lines[0]}||{digest}")
+        expect(file_write_exact(
+            "{store}/generations/{forged}.receipt",
+            [lines[0], "generation={forged}", "content-digest={digest}", body].join("\n"))).to_be(true)
+        expect(file_write_exact("{store}/CURRENT", forged)).to_be(true)
+        expect(native_noop_admission_reason_v1(native_noop_admit_v1(request))).to_equal("input-count-invalid")

@@ -193,6 +193,17 @@ fn val_literal(l: &LetStmt) -> Option<Expr> {
     inlinable_literal(l.value.as_ref()?, ty)
 }
 
+/// Census of every module-global declaration's owning module(s), colliding or
+/// not. Must run BEFORE `module_with_owner_qualified_globals` renames
+/// colliding declarations.
+pub(crate) fn all_global_owners(items: &[Node]) -> FlattenGlobalOwners {
+    let mut owners: FlattenGlobalOwners = HashMap::new();
+    for (_, name, owner) in declaration_owners(items) {
+        owners.entry(name.to_string()).or_default().push(owner);
+    }
+    owners
+}
+
 /// Census of literal consts per owner. Must run on the module BEFORE
 /// `module_with_owner_qualified_globals` renames colliding declarations.
 pub(crate) fn const_literal_census(items: &[Node]) -> ConstLiteralCensus {

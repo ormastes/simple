@@ -1,0 +1,53 @@
+"""App-only bounded tail read checks for task_daemon."""
+
+use std.spec
+use std.fs.{file_write_text, file_exists}
+use std.nogc_sync_mut.io_runtime.{file_delete, getpid}
+use app.task_daemon.main.{task_read_output_tail}
+
+fn _make_temp_log(tag: text, content: text) -> text:
+    val path = "/tmp/simple_task_daemon_tail_{getpid()}_{tag}.out"
+    file_write_text(path, content)
+    path
+
+describe "task_daemon bounded output tail read":
+    it "returns empty string for missing or empty files":
+        expect(task_read_output_tail("/tmp/simple_task_daemon_nonexistent_xyz.out", 2000)).to_equal("")
+        val empty_path = _make_temp_log("empty", "")
+        expect(task_read_output_tail(empty_path, 2000)).to_equal("")
+        if file_exists(empty_path):
+            file_delete(empty_path)
+
+    it "returns full content when file fits within cap":
+        val path = _make_temp_log("small", "hello world\n")
+        expect(task_read_output_tail(path, 2000)).to_equal("hello world\n")
+        if file_exists(path):
+            file_delete(path)
+
+    it "reads only the bounded tail window of a larger file":
+        var buf = ""
+        var i = 0
+        while i < 400:
+            buf = buf + "0123456789"
+            i = i + 1
+        buf = buf + "END_MARKER!"
+        val path = _make_temp_log("large", buf)
+        val tail = task_read_output_tail(path, 64)
+        expect(tail.byte_len()).to_be_less_than(65)
+        expect(tail).to_end_with("END_MARKER!")
+        if file_exists(path):
+            file_delete(path)
+
+    it "skips a split leading UTF-8 continuation sequence at the tail boundary":
+        # 199 bytes of ASCII + 2-byte 'é' (0xC3 0xA9) + "TAIL" (4 bytes) = 205 bytes.
+        # Reading the last 5 bytes lands on 0xA9 followed by "TAIL".
+        var pad = ""
+        var i = 0
+        while i < 199:
+            pad = pad + "a"
+            i = i + 1
+        val path = _make_temp_log("utf8", pad + "éTAIL")
+        val tail = task_read_output_tail(path, 5)
+        expect(tail).to_equal("TAIL")
+        if file_exists(path):
+            file_delete(path)

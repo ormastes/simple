@@ -1,0 +1,39 @@
+# Programs that use an optional number as a number: the value of an if with a nil
+# arm, a declared `T?`, a parameter `T?`. The native spec and the interpreter spec
+# run the same text. `j(c, go, k)` uses k when c holds, no value otherwise.
+
+val PO_HELPERS = "fn ut(n) -> text: \"\{n\}\"\nfn same<T>(n: T) -> T: n\n"
+
+pub val PO_FORMS = ["join", "declared", "parameter"]
+
+# name, the body under `if go:`, the text for 3, 0 and 5, the text without a value
+# ("stop": it stops; "no entry": or it stops, an absent key is refused later, decision 32)
+pub val PO_POINTS = [
+    ("untyped parameter and generic call", "return ut(x) + \" \{same(x)\}\"", "3 3|0 0|5 5", "nil nil"),
+    ("dictionary key", "return d.get(x) ?? \"no entry\"", "three|zero|no entry", "no entry"),
+    ("list element", "val l = [x, 1]\n        return \"\{l[0]\} \{l[1]\} \{l.len()\}\"", "3 1 2|0 1 2|5 1 2", "nil 1 2"),
+    ("list element, second", "val l = [1, x]\n        return \"\{l[1]\} \{l[0] + 1\} \{l[1] ?? 9\}\"", "3 2 3|0 2 0|5 2 5", "nil 2 9"),
+    ("range end", "for i in 0..x: n = n + 1\n        return \"\{n\}\"", "3|0|5", "stop"),
+    ("range start", "for i in x..=6: n = n + 1\n        return \"\{n\}\"", "4|7|2", "stop"),
+    ("right side of +=", "n += x\n        return \"\{n\}\"", "3|0|5", "stop"),
+    ("minus", "return \"\{-x\} \{1 + -x\}\"", "-3 -2|0 1|-5 -4", "stop"),
+    ("bit complement", "return \"\{~x\}\"", "-4|-1|-6", "stop"),
+    ("method of the number", "return x.to_string() + \"!\"", "3!|0!|5!", "stop")]
+
+fn po_function(form: text, use_: text) -> text:
+    val rest = "    var n = 0\n    val d: Dict<i64, text> = \{3: \"three\", 0: \"zero\"\}\n    if go:\n        " + use_ + "\n    \"-\"\n"
+    if form == "join": return "fn j(c: bool, go: bool, k: i64) -> text:\n    val x = if c: k else: nil\n" + rest
+    if form == "declared": return "fn j(c: bool, go: bool, k: i64) -> text:\n    val x: i64? = if c: k else: nil\n" + rest
+    "fn p(x: i64?, go: bool) -> text:\n" + rest + "fn j(c: bool, go: bool, k: i64) -> text:\n    if c: p(Some(k), go) else: p(None, go)\n"
+
+# `all()` gives the texts for 3, 0 and 5.
+pub fn po_present(form: text, use_: text) -> text:
+    PO_HELPERS + po_function(form, use_) + "fn all() -> text: j(true, true, 3) + \"|\" + j(true, true, 0) + \"|\" + j(true, true, 5)\n"
+
+# `all()` uses the option without a value; without `go` it is not touched.
+pub fn po_absent(form: text, use_: text) -> text:
+    PO_HELPERS + po_function(form, use_) + "fn all() -> text: j(false, false, 5) + \"|\" + j(false, true, 5)\n"
+
+# Other places and types, one program: every line is the name and the values.
+pub val PO_OTHERS = "struct H:\n    n: i64?\n    xs: [i64?]\nvar hits: i64 = 0\nfn mk(n: i64) -> i64?:\n    hits = hits + 1\n    Some(n)\nfn count(h: H, a: [i64], d: Dict<text, i64>) -> text:\n    var c = 0\n    for i in 0..h.n: c = c + 1\n    for i in 0..h.xs[0]: c = c + 1\n    for i in 0..mk(5): c = c + 1\n    for i in 0..d.get(\"a\"): c = c + 1\n    for i in 0..a.last(): c = c + 1\n    val l = [i * 2 for i in 0..h.n]\n    \"\{c\} \{l.len()\}\"\nfn floats(x: f64?) -> text:\n    val l = [x, 1.5]\n    val m = [0.5, x]\n    \"\{-x\} \{x.floor()\} \{l[0]\} \{l[1] + 1.0\} \{m[1]\}\"\nfn other(b: bool?, t: text?) -> text:\n    val l = [b, true]\n    val m = [t, \"b\"]\n    \"\{l[0]\} \{l[1]\} \{m[0]\} \{m[1]\}\"\nfn sum(x: i64?) -> text:\n    val k = 7\n    val l = [x, k, k + 1]\n    var s = 0\n    for v in l: s = s + v\n    \"\{s\} \{l.first()\} \{l.last()\} \{l.contains(7)\}\"\nfn narrow(x: i32?) -> text:\n    var n = 0\n    for i in 0..x: n = n + 1\n    \"\{n\} \{-x\} \{~x\}\"\nfn guarded(x: i64?) -> text:\n    if x.?: return \"\{-x\} \{x.to_string()\}\"\n    \"none\"\nfn both<T>(a: T, b: T) -> bool: a == b\nfn shared(k: i64) -> text:\n    val b = [2, 1]\n    val m = b.min()\n    val f = b.first()\n    val g = b.last()\n    \"\{both(m, 1)\} \{both(1, f)\} \{both(g, k)\}\"\nfn arms(c: bool, xs: [i64], i: i64, t: [text]) -> text:\n    val p = xs.get(i)\n    val h = p.is_some()\n    val w = t.last()\n    if w.is_none(): return \"none\"\n    val q = if c: p else: 0\n    val r = if c: p else: nil\n    val s = if c: w else: \"z\"\n    val u: i64 = if h: p else: 7\n    val v = match i:\n        case 1: p\n        case _: 0\n    \"\{h\} \{q\} \{r\} \{s\} \{u\} \{v\}\"\nfn all() -> text:\n    val h = H(n: Some(3), xs: [Some(4), None])\n    val d: Dict<text, i64> = \{\"a\": 3\}\n    [\"count \" + count(h, [1, 2], d), \"field \{-h.n\} \{-h.xs[0]\} \{h.n.to_string()\} \{h.xs[0].abs()\} \{-d.get(\"a\")\}\", \"floats \" + floats(2.5), \"other \" + other(false, \"a\") + \" \" + other(None, None), \"sum \" + sum(3), \"narrow \" + narrow(3), \"guarded \" + guarded(3) + \" \" + guarded(None), \"arms \" + arms(true, [5, 3], 1, [\"b\"]) + \", \" + arms(true, [5, 3], 9, [\"b\"]) + \", \" + arms(false, [5, 3], 9, [\"b\"]), \"shared \" + shared(1), \"once \{mk(3).to_string()\} \{-mk(4)\} \{hits\}\"].join(\"|\")\n"
+pub val PO_OTHERS_TEXT = "count 17 3|field -3 -4 3 4 -3|floats -2.5 2.0 2.5 2.5 2.5|other false true a b nil true nil b|sum 18 3 8 true|narrow 3 -3 -4|guarded -3 3 none|arms true 3 3 b 3 3, false nil nil b 7 0, false 0 nil z 7 0|shared true false true|once 3 -4 3"

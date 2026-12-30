@@ -1,0 +1,91 @@
+# Strict SDN codec for the separate server-machine-policy document.
+# Kept independent of servers.sdn so existing strict context decoding stays unchanged.
+use std.common.config_core.server_policy_types_v1.*
+use std.common.sdn.value.{SdnValue, SdnSpan}
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.common.sdn.strict_v1.sdn_parse_strict_v1
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.contracts.orchestration.resource_v1.{
+    RejectionV1, as_dict, as_text, as_int, only_known, require, reject}
+
+fn server_policy_optional_bool_v1(fields: Dict<text, SdnValue>, key: text) -> Result<bool, text>:
+    if not fields.contains_key(key):
+        return Ok(false)
+    match fields[key]:
+        case SdnValue.Bool(value): Ok(value)
+        case _: Err("server-policy-bool-required:" + key)
+
+pub fn server_policy_encode_v1(policy: ServerMachinePolicyV1) -> text:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("server-machine-policy"),
+        "allowOutboundScv": SdnValue.Bool(policy.allow_outbound_scv),
+        "allowOutboundOrchestrator": SdnValue.Bool(policy.allow_outbound_orchestrator),
+        "allowOutboundLanInference": SdnValue.Bool(policy.allow_outbound_lan_inference),
+        "allowOutboundUsageSync": SdnValue.Bool(policy.allow_outbound_usage_sync),
+        "allowInboundScv": SdnValue.Bool(policy.allow_inbound_scv),
+        "allowInboundController": SdnValue.Bool(policy.allow_inbound_controller),
+        "allowInboundInference": SdnValue.Bool(policy.allow_inbound_inference),
+        "allowWorkerAutoJoin": SdnValue.Bool(policy.allow_worker_auto_join),
+        "allowGithubPublish": SdnValue.Bool(policy.allow_github_publish)
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+pub fn server_policy_decode_v1(source: text) -> Result<ServerMachinePolicyV1, text>:
+    if source.byte_len() == 0 or source.byte_len() > 16384:
+        return Err("server-policy-source-limit")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 3,
+        max_nodes: 64, max_rows: 0, max_cells: 0, max_columns: 16)
+    val parsed = match sdn_parse_strict_v1(source, limits):
+        case Err(issue):
+            return Err("server-policy-sdn:" + issue.code + ":" + issue.line.to_text() + ":" + issue.column.to_text())
+        case Ok(doc): doc
+    val spans: Dict<text, SdnSpan> = {}
+    val fields = match as_dict(parsed.value, "document", spans):
+        case Err(r): return Err("server-policy-schema:" + r.path + ":" + r.message)
+        case Ok(f): f
+    val allowed = [
+        "version",
+        "kind",
+        "allowOutboundScv",
+        "allowOutboundOrchestrator",
+        "allowOutboundLanInference",
+        "allowOutboundUsageSync",
+        "allowInboundScv",
+        "allowInboundController",
+        "allowInboundInference",
+        "allowWorkerAutoJoin",
+        "allowGithubPublish"
+    ]
+    match only_known(fields, allowed, "document", spans):
+        case Err(r): return Err("server-policy-schema:" + r.path + ":" + r.message)
+        case Ok(_): pass
+    val version_val = match require(fields, "version", "document", spans):
+        case Err(r): return Err("server-policy-schema:" + r.path + ":" + r.message)
+        case Ok(v): v
+    val version = match as_int(version_val, "version", spans):
+        case Err(r): return Err("server-policy-schema:" + r.path + ":" + r.message)
+        case Ok(n): n
+    if version != 1:
+        return Err("server-policy-version-unsupported")
+    val kind_val = match require(fields, "kind", "document", spans):
+        case Err(r): return Err("server-policy-schema:" + r.path + ":" + r.message)
+        case Ok(v): v
+    val kind = match as_text(kind_val, "kind", spans):
+        case Err(r): return Err("server-policy-schema:" + r.path + ":" + r.message)
+        case Ok(s): s
+    if kind != "server-machine-policy":
+        return Err("server-policy-kind-invalid")
+    Ok(ServerMachinePolicyV1(
+        allow_outbound_scv: server_policy_optional_bool_v1(fields, "allowOutboundScv")?,
+        allow_outbound_orchestrator: server_policy_optional_bool_v1(fields, "allowOutboundOrchestrator")?,
+        allow_outbound_lan_inference: server_policy_optional_bool_v1(fields, "allowOutboundLanInference")?,
+        allow_outbound_usage_sync: server_policy_optional_bool_v1(fields, "allowOutboundUsageSync")?,
+        allow_inbound_scv: server_policy_optional_bool_v1(fields, "allowInboundScv")?,
+        allow_inbound_controller: server_policy_optional_bool_v1(fields, "allowInboundController")?,
+        allow_inbound_inference: server_policy_optional_bool_v1(fields, "allowInboundInference")?,
+        allow_worker_auto_join: server_policy_optional_bool_v1(fields, "allowWorkerAutoJoin")?,
+        allow_github_publish: server_policy_optional_bool_v1(fields, "allowGithubPublish")?
+    ))
+
+export server_policy_encode_v1, server_policy_decode_v1

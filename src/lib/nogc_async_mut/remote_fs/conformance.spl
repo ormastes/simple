@@ -1,0 +1,174 @@
+# Conformance suite every RemoteFs implementation runs against a real peer.
+
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of, ENOTSUP, ENOENT}
+use std.nogc_sync_mut.fs_driver.types.{DirEntry}
+use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs, remote_stat_is_dir}
+
+val _READ_BYTES: i64 = 40000
+
+# Position-dependent bytes, so a shifted or repeated block is noticed.
+fn _pattern(size: i64) -> [u8]:
+    var data: [u8] = []
+    var i = 0
+    while i < size:
+        data.push(((i * 31 + i / 251) % 256).to_u8())
+        i = i + 1
+    data
+
+fn _same_bytes(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+# "" on success, else the reason.
+fn _failure(what: text, result: Result<(), FsError>) -> text:
+    match result:
+        case Ok(_): ""
+        case Err(error): "{what}: errno {errno_of(error)}"
+
+fn _put(fs: RemoteFs, path: text, data: [u8], chunk: i64) -> text:
+    match fs.write_begin(path, 0, true):
+        case Err(error): "write_begin {path}: errno {errno_of(error)}"
+        case Ok(transfer):
+            var at = 0
+            while at < data.len():
+                val end = if at + chunk < data.len(): at + chunk else: data.len()
+                val failed = _failure("write_chunk {path}", fs.write_chunk(transfer, data[at:end]))
+                if failed != "":
+                    return failed
+                at = end
+            _failure("write_end {path}", fs.write_end(transfer, true))
+
+fn _get(fs: RemoteFs, path: text, wanted: [u8]) -> text:
+    var seen: [u8] = []
+    while seen.len() <= wanted.len():
+        match fs.read_range(path, seen.len(), _READ_BYTES):
+            case Err(error): return "read_range {path} at {seen.len()}: errno {errno_of(error)}"
+            case Ok(part):
+                if part.len() == 0:
+                    return if _same_bytes(seen, wanted): "" else: "read_range {path}: content differs"
+                for b in part:
+                    seen.push(b)
+    "read_range {path}: more bytes than written"
+
+# Size of the listed entry; -1 when absent, -2 for a directory.
+fn _listed(entries: [DirEntry], name: text) -> i64:
+    for entry in entries:
+        if entry.name == name:
+            return if entry.is_dir: -2 else: entry.size
+    -1
+
+fn _errno_of_stat(fs: RemoteFs, path: text) -> i64:
+    match fs.stat(path):
+        case Ok(_): 0
+        case Err(error): errno_of(error) as i64
+
+pub fn remote_fs_conformance(fs: RemoteFs, scratch_dir: text) -> [text]:
+    """Run the suite in `scratch_dir`, which must not exist yet and is removed
+    again. Returns the failures; empty means conforming."""
+    var found: [text] = []
+    val dir = scratch_dir
+    if not fs.is_connected():
+        return ["not connected"]
+    val made = _failure("mkdir", fs.mkdir(dir))
+    if made != "":
+        return [made]
+    match fs.stat(dir):
+        case Ok(stat):
+            if not remote_stat_is_dir(stat):
+                found.push("stat: directory is not reported as one")
+        case Err(error): found.push("stat directory: errno {errno_of(error)}")
+
+    val large = _pattern(150001)
+    found.push(_put(fs, "{dir}/empty", [], 1))
+    found.push(_put(fs, "{dir}/one", _pattern(1), 1))
+    found.push(_put(fs, "{dir}/a b.bin", large, 65536))
+    found.push(_get(fs, "{dir}/empty", []))
+    found.push(_get(fs, "{dir}/one", _pattern(1)))
+    found.push(_get(fs, "{dir}/a b.bin", large))
+    found.push(_failure("mkdir child", fs.mkdir("{dir}/child")))
+    match fs.list(dir):
+        case Err(error): found.push("list: errno {errno_of(error)}")
+        case Ok(listing):
+            val entries = listing.entries
+            if listing.skipped != 0:
+                found.push("list: {listing.skipped} entries left out")
+            if entries.len() != 4:
+                found.push("list: {entries.len()} entries instead of 4")
+            if _listed(entries, "empty") != 0 or _listed(entries, "one") != 1:
+                found.push("list: wrong size of a small file")
+            if _listed(entries, "a b.bin") != large.len():
+                found.push("list: wrong size or name with a space")
+            if _listed(entries, "child") != -2:
+                found.push("list: directory is not reported as one")
+    match fs.stat("{dir}/a b.bin"):
+        case Ok(stat):
+            if remote_stat_is_dir(stat) or stat.size.to_i64() != large.len():
+                found.push("stat: wrong file kind or size")
+        case Err(error): found.push("stat file: errno {errno_of(error)}")
+
+    # A read that is given up must not disturb the next operation.
+    match fs.read_range("{dir}/a b.bin", 0, 10):
+        case Ok(part):
+            if part.len() == 0 or part.len() > 10:
+                found.push("read_range: returned {part.len()} bytes for 10")
+        case Err(error): found.push("read_range prefix: errno {errno_of(error)}")
+    found.push(_get(fs, "{dir}/one", _pattern(1)))
+    match fs.read_range("{dir}/a b.bin", 100000, 7):
+        case Ok(part):
+            if part.len() == 0 or not _same_bytes(part, large[100000:100000 + part.len()]):
+                found.push("read_range at 100000: content differs")
+        case Err(error):
+            if errno_of(error) != ENOTSUP:
+                found.push("read_range at 100000: errno {errno_of(error)}")
+
+    # An abandoned upload must leave no file.
+    match fs.write_begin("{dir}/dropped", 0, true):
+        case Err(error): found.push("write_begin dropped: errno {errno_of(error)}")
+        case Ok(transfer):
+            found.push(_failure("write_chunk dropped", fs.write_chunk(transfer, _pattern(1000))))
+            found.push(_failure("write_end dropped", fs.write_end(transfer, false)))
+    if _errno_of_stat(fs, "{dir}/dropped") != ENOENT as i64:
+        found.push("abandoned upload left a file")
+    # Nor may one that was to replace a file touch what is there.
+    match fs.write_begin("{dir}/one", 0, true):
+        case Err(error): found.push("write_begin over a file: errno {errno_of(error)}")
+        case Ok(transfer):
+            found.push(_failure("write_chunk over a file", fs.write_chunk(transfer, _pattern(1000))))
+            found.push(_failure("write_end over a file", fs.write_end(transfer, false)))
+    if _get(fs, "{dir}/one", _pattern(1)) != "":
+        found.push("abandoned replacement damaged the old file")
+
+    found.push(_put(fs, "{dir}/one", _pattern(3), 2))
+    found.push(_get(fs, "{dir}/one", _pattern(3)))
+    found.push(_failure("rename", fs.rename("{dir}/one", "{dir}/two")))
+    if _errno_of_stat(fs, "{dir}/one") != ENOENT as i64:
+        found.push("rename left the old name")
+    found.push(_get(fs, "{dir}/two", _pattern(3)))
+    match fs.read_range("{dir}/missing", 0, 10):
+        case Ok(_): found.push("read_range of a missing file succeeded")
+        case Err(error):
+            if errno_of(error) != ENOENT:
+                found.push("read_range of a missing file: errno {errno_of(error)}")
+
+    for name in ["empty", "two", "a b.bin"]:
+        found.push(_failure("remove {name}", fs.remove("{dir}/{name}", false)))
+    found.push(_failure("remove child", fs.remove("{dir}/child", true)))
+    match fs.list(dir):
+        case Ok(listing):
+            if listing.entries.len() != 0:
+                found.push("list: {listing.entries.len()} entries left after removal")
+        case Err(error): found.push("list empty: errno {errno_of(error)}")
+    found.push(_failure("remove directory", fs.remove(dir, true)))
+    if _errno_of_stat(fs, dir) != ENOENT as i64:
+        found.push("removed directory still exists")
+    var failures: [text] = []
+    for reason in found:
+        if reason != "":
+            failures.push(reason)
+    failures

@@ -6,9 +6,9 @@
 use app.ui.web.tls_serve_loop.{ConnStream}
 use app.ui.web.origin_guard.{OriginGuard, AuthError}
 use app.ui.web.auth_params.{ui_web_extract_bearer, ui_web_ws_response_protocol}
-use app.ui.web.session_token.{verify}
-use std.nogc_sync_mut.websocket.handshake.{compute_websocket_accept}
-use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use app.ui.web.ui_session.{ui_web_ws_admit, ui_web_ws_handle_client_frame}
+use std.nogc_async_mut.websocket.handshake.{compute_websocket_accept}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.common.string_core.{text_to_bytes}
 
 fn ui_web_ws_time_ms() -> u64:
@@ -21,14 +21,37 @@ fn ui_web_ws_text_to_bytes(s: text) -> [u8]:
 # WebSocket Upgrade
 # =========================================================================
 
+fn _has_control_or_crlf(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 fn _header_value(headers: text, name: text) -> text:
     val target = "{name.lower()}:"
     val lines = headers.split("\n")
-    for line in lines:
+    var found = ""
+    var seen = false
+    for raw_line in lines:
+        val line = if raw_line.ends_with("\r"): raw_line.slice(0, raw_line.byte_len() - 1) else: raw_line
+        if line == "":
+            break
+        # Reject obs-fold lines and bare CR/control bytes inside header lines.
+        val first_b = line.byte_at(0).to_i64()
+        if first_b == 32 or first_b == 9 or _has_control_or_crlf(line):
+            return ""
         val trimmed = line.trim()
         if trimmed.lower().starts_with(target):
-            return trimmed.slice(target.byte_len(), trimmed.byte_len()).trim()
-    return ""
+            if seen:
+                # Ambiguous duplicate header (e.g. duplicate Sec-WebSocket-Key).
+                return ""
+            seen = true
+            found = trimmed.slice(target.byte_len(), trimmed.byte_len()).trim()
+    return found
 
 fn _connection_has_upgrade(headers: text) -> bool:
     val value = _header_value(headers, "connection")
@@ -37,13 +60,21 @@ fn _connection_has_upgrade(headers: text) -> bool:
             return true
     return false
 
+fn _ws_version_valid(headers: text) -> bool:
+    val version = _header_value(headers, "sec-websocket-version")
+    if version == "":
+        return true
+    return version == "13"
+
 fn is_ws_upgrade_request(headers: text) -> bool:
-    return _header_value(headers, "upgrade").lower() == "websocket" and _connection_has_upgrade(headers)
+    return _header_value(headers, "upgrade").lower() == "websocket" and _connection_has_upgrade(headers) and _ws_version_valid(headers)
 
 fn ui_web_ws_upgrade_method_allowed(method: text) -> bool:
     return method == "GET"
 
 fn ui_web_ws_upgrade_path_allowed(path: text) -> bool:
+    if _has_control_or_crlf(path):
+        return false
     var route = path
     val query_idx = path.find("?")
     if query_idx >= 0:
@@ -55,35 +86,35 @@ fn handle_ws_upgrade(stream: ConnStream, path: text, headers: text, guard: Origi
 
     Checks Origin header against the allowlist and verifies the bearer token
     before completing the WebSocket handshake. On failure writes 403 and returns."""
-    # --- Security gate ---
-    val origin_result = guard.check(headers)
-    match origin_result:
+    if not ui_web_ws_upgrade_path_allowed(path) or not is_ws_upgrade_request(headers):
+        val version = _header_value(headers, "sec-websocket-version")
+        if version != "" and version != "13":
+            stream.write_all("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n")
+        else:
+            stream.write_all("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        return
+
+    # --- Security gate (Origin allowlist + HMAC bearer via ui_web_ws_admit) ---
+    val now = ui_web_ws_time_ms()
+    match ui_web_ws_admit(path, headers, guard, secret, now):
         Err(_):
             stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             return
-        Ok(origin):
-            # Extract bearer token from header/subprotocol first; query tokens require explicit compatibility opt-in.
-            val bearer = _extract_bearer(headers, path)
-            if bearer == "":
-                stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                return
-            val now = ui_web_ws_time_ms()
-            val tok_result = verify(bearer, origin, secret, now)
-            match tok_result:
-                Err(_):
-                    stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                    return
-                Ok(_):
-                    pass_do_nothing("token verified; continue with WebSocket handshake")
+        Ok(_):
+            pass_do_nothing("origin and bearer verified; continue with WebSocket handshake")
 
     # --- Proceed with handshake ---
-    # Extract Sec-WebSocket-Key from headers
+    # Extract Sec-WebSocket-Key from headers (rejects missing, duplicate, or invalid keys)
     val key = extract_ws_key(headers)
     if key == "":
+        stream.write_all("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
         return
 
     # Compute accept hash
     val accept = compute_ws_accept(key)
+    if accept == "" or _has_control_or_crlf(accept):
+        stream.write_all("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+        return
 
     # Send upgrade response
     var response = "HTTP/1.1 101 Switching Protocols\r\n"
@@ -91,22 +122,25 @@ fn handle_ws_upgrade(stream: ConnStream, path: text, headers: text, guard: Origi
     response = "{response}Connection: Upgrade\r\n"
     response = "{response}Sec-WebSocket-Accept: {accept}\r\n"
     val protocol = ui_web_ws_response_protocol(headers)
-    if protocol != "":
+    if protocol != "" and not _has_control_or_crlf(protocol):
         response = "{response}Sec-WebSocket-Protocol: {protocol}\r\n"
     response = "{response}\r\n"
     stream.write_all(response)
     # The WebRuntimeAdapter sends the initial snapshot via send_snapshot()
 
-fn handle_ws_wm_upgrade(stream: ConnStream, path: text, headers: text, guard: OriginGuard, secret: text):
-    """Compatibility WM upgrade entrypoint.
-
-    WM mode now shares the guarded WebSocket upgrade flow, but callers still
-    import `handle_ws_wm_upgrade` as the stable entrypoint name."""
-    handle_ws_upgrade(stream, path, headers, guard, secret)
-
 fn extract_ws_key(headers: text) -> text:
-    """Extract the Sec-WebSocket-Key from headers."""
-    return _header_value(headers, "sec-websocket-key")
+    """Extract the Sec-WebSocket-Key from headers.
+    Rejects missing, duplicate, whitespace-containing, or control-char keys."""
+    val key = _header_value(headers, "sec-websocket-key")
+    if key == "" or key.byte_len() > 128:
+        return ""
+    var i = 0
+    while i < key.byte_len():
+        val b = key.byte_at(i).to_i64()
+        if b <= 32 or b >= 127:
+            return ""
+        i = i + 1
+    return key
 
 fn compute_ws_accept(key: text) -> text:
     """Compute the Sec-WebSocket-Accept value.
@@ -126,34 +160,51 @@ fn send_ws_text(stream: ConnStream, message: text) -> bool:
     """
     val payload = ui_web_ws_text_to_bytes(message)
     val len = payload.len()
+    if len < 0:
+        return false
     var frame: [u8] = [0x81u8]
 
     if len < 126:
         frame.push(len.to_u8())
     elif len < 65536:
         frame.push(126u8)
-        frame.push(((len / 256) & 0xFF).to_u8())
+        frame.push(((len >> 8) & 0xFF).to_u8())
         frame.push((len & 0xFF).to_u8())
     else:
         frame.push(127u8)
-        frame.push(0u8)
-        frame.push(0u8)
-        frame.push(0u8)
-        frame.push(0u8)
-        frame.push(((len / 16777216) & 0xFF).to_u8())
-        frame.push(((len / 65536) & 0xFF).to_u8())
-        frame.push(((len / 256) & 0xFF).to_u8())
+        frame.push(((len >> 56) & 0x7F).to_u8())
+        frame.push(((len >> 48) & 0xFF).to_u8())
+        frame.push(((len >> 40) & 0xFF).to_u8())
+        frame.push(((len >> 32) & 0xFF).to_u8())
+        frame.push(((len >> 24) & 0xFF).to_u8())
+        frame.push(((len >> 16) & 0xFF).to_u8())
+        frame.push(((len >> 8) & 0xFF).to_u8())
         frame.push((len & 0xFF).to_u8())
 
-    frame = frame + payload
+    var p = 0
+    while p < len:
+        frame.push(payload[p])
+        p = p + 1
     match stream.write_all_bytes(frame):
         Err(_):
             return false
         Ok(()):
             return true
 
+fn _ws_close_code_sendable(code: i64) -> bool:
+    """RFC 6455 section 7.4.1: reserved codes 1004/1005/1006/1015 must not be sent."""
+    if code >= 1000 and code <= 1003:
+        return true
+    if code >= 1007 and code <= 1014:
+        return true
+    if code >= 3000 and code <= 4999:
+        return true
+    false
+
 fn send_ws_close(stream: ConnStream, code: i64, reason: text) -> bool:
     """Send a WebSocket close frame with status code and reason."""
+    if not _ws_close_code_sendable(code):
+        return false
     val raw_reason_bytes = ui_web_ws_text_to_bytes(reason)
     var max_reason_len = raw_reason_bytes.len()
     if max_reason_len > 123:
@@ -162,16 +213,14 @@ fn send_ws_close(stream: ConnStream, code: i64, reason: text) -> bool:
         # (2-byte status code + at most 123 reason bytes); avoid cutting mid-UTF-8.
         while max_reason_len > 0 and (raw_reason_bytes[max_reason_len].to_i64() & 0xC0) == 0x80:
             max_reason_len = max_reason_len - 1
-    var reason_bytes: [u8] = []
+    val payload_len = 2 + max_reason_len
+    var frame: [u8] = [0x88u8, payload_len.to_u8()]
+    frame.push(((code >> 8) & 0xFF).to_u8())
+    frame.push((code & 0xFF).to_u8())
     var i = 0
     while i < max_reason_len:
-        reason_bytes.push(raw_reason_bytes[i])
+        frame.push(raw_reason_bytes[i])
         i = i + 1
-    val payload_len = 2 + reason_bytes.len()
-    var frame: [u8] = [0x88u8, payload_len.to_u8()]
-    frame.push(((code / 256) & 0xFF).to_u8())
-    frame.push((code & 0xFF).to_u8())
-    frame = frame + reason_bytes
     match stream.write_all_bytes(frame):
         Err(_):
             return false
@@ -179,23 +228,30 @@ fn send_ws_close(stream: ConnStream, code: i64, reason: text) -> bool:
             return true
 
 fn escape_json_string(value: text) -> text:
-    var result = ""
-    for ch in value.split(""):
-        if ch == "":
-            pass_dn
-        elif ch == "\\":
-            result = result + "\\\\"
-        elif ch == "\"":
-            result = result + "\\\""
-        elif ch == "\n":
-            result = result + "\\n"
-        elif ch == "\r":
-            result = result + "\\r"
-        elif ch == "\t":
-            result = result + "\\t"
-        else:
-            result = result + ch
-    result
+    val n = value.byte_len()
+    var parts: [text] = []
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i).to_i64()
+        var repl = ""
+        if b == 92: repl = "\\\\"
+        elif b == 34: repl = "\\\""
+        elif b == 10: repl = "\\n"
+        elif b == 13: repl = "\\r"
+        elif b == 9: repl = "\\t"
+        elif b < 32 or b == 127: repl = " "
+        if repl != "":
+            if i > span_start:
+                parts.push(value.slice(span_start, i))
+            parts.push(repl)
+            span_start = i + 1
+        i = i + 1
+    if span_start == 0:
+        return value
+    if span_start < n:
+        parts.push(value.slice(span_start, n))
+    parts.join("")
 
 # =========================================================================
 # Bearer Token Extraction Helper
@@ -206,3 +262,4 @@ fn _extract_bearer(headers: text, path: text) -> text:
     return ui_web_extract_bearer(headers, path)
 
 export extract_ws_key, compute_ws_accept, send_ws_text, send_ws_close, escape_json_string
+export ui_web_ws_admit, ui_web_ws_handle_client_frame

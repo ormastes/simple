@@ -49,6 +49,8 @@ pub enum HeapObjectType {
     /// Deliberately NOT `UInt`: that variant formats via `u64::to_string`, which
     /// would print every wide NEGATIVE i64 as a huge positive number.
     Int = 0x1E,
+    /// [S6] Heap-boxed unit/newtype wrapper at dynamic `Any` boundaries (24B).
+    Unit = 0x1F,
 }
 
 /// Header for all heap-allocated objects
@@ -87,14 +89,31 @@ impl HeapFloat {
 }
 
 pub(crate) fn is_fresh_releasable_float(ptr: *mut HeapHeader) -> bool {
-    let addr = ptr as usize;
-    heap_registry_shard(addr).set.lock().is_ok_and(|registry| {
-        registry.contains(&addr) && unsafe { HeapFloat::allows_fresh_release(&*ptr) }
-    })
+    is_fresh_releasable_boxed_number(ptr, HeapObjectType::Float)
 }
 
 pub(crate) fn unregister_fresh_float(ptr: *mut HeapHeader) -> bool {
-    unregister_heap_ptr_if(ptr, HeapFloat::allows_fresh_release)
+    unregister_fresh_boxed_number(ptr, HeapObjectType::Float)
+}
+
+pub(crate) fn is_fresh_releasable_boxed_number(ptr: *mut HeapHeader, expected: HeapObjectType) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let addr = ptr as usize;
+    heap_registry_shard(addr).set.lock().is_ok_and(|registry| {
+        registry.contains(&addr)
+            && unsafe {
+                let h = &*ptr;
+                h.object_type == expected && (h.reserved & HeapFloat::FRESH_RELEASE_ALLOWED) != 0
+            }
+    })
+}
+
+pub(crate) fn unregister_fresh_boxed_number(ptr: *mut HeapHeader, expected: HeapObjectType) -> bool {
+    unregister_heap_ptr_if(ptr, |h| {
+        h.object_type == expected && (h.reserved & HeapFloat::FRESH_RELEASE_ALLOWED) != 0
+    })
 }
 
 /// Heap-boxed u64. This is a leaf object, like `HeapFloat`.
@@ -110,6 +129,19 @@ pub struct HeapUInt {
 pub struct HeapInt {
     pub header: HeapHeader,
     pub value: i64,
+}
+
+/// Bit 62 of `HeapUnit::unit_type_id`: set when the unit wraps a non-scalar
+/// underlying type so dynamic numeric `as` casts reject cleanly.
+pub const UNIT_TYPE_ID_NONSCALAR_BIT: u64 = 1u64 << 62;
+
+/// [S6] 24-byte boxed unit/newtype wrapper for dynamic `Any` boundaries,
+/// mirroring C `RtCoreUnit` (`RT_VALUE_HEAP_UNIT = 0x554E5431U`).
+#[repr(C)]
+pub struct HeapUnit {
+    pub header: HeapHeader,
+    pub unit_type_id: u64,
+    pub inner_tagged_val: crate::value::core::RuntimeValue,
 }
 
 /// GC flag bits stored in HeapHeader::gc_flags
@@ -788,20 +820,48 @@ pub extern "C" fn rt_heap_set_external_ptr_checker(checker: usize) {
     EXTERNAL_HEAP_PTR_CHECKER.store(checker, std::sync::atomic::Ordering::Release);
 }
 
-pub(super) fn try_read_registered_object_meta(addr: usize, expected_kind: HeapObjectType) -> Option<u32> {
+pub(super) enum HeapMetaRead {
+    Found(u32),
+    NotFound,
+    Busy,
+}
+
+const HEAP_META_TRY_LOCK_ATTEMPTS: usize = 64;
+
+pub(super) fn try_read_registered_object_meta_v2(addr: usize, expected_kind: HeapObjectType) -> HeapMetaRead {
     if addr < MIN_VALID_HEAP_ADDR || addr & 0x7 != 0 {
-        return None;
+        return HeapMetaRead::NotFound;
     }
     let shard = heap_registry_shard(addr);
-    let registry = shard.set.try_lock().ok()?;
-    if !registry.contains(&addr) {
-        return None;
+    for attempt in 0..HEAP_META_TRY_LOCK_ATTEMPTS {
+        match shard.set.try_lock() {
+            Ok(registry) => {
+                if !registry.contains(&addr) {
+                    return HeapMetaRead::NotFound;
+                }
+                let header = unsafe { &*(addr as *const HeapHeader) };
+                if header.object_type != expected_kind {
+                    return HeapMetaRead::NotFound;
+                }
+                return HeapMetaRead::Found(header.size);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::hint::spin_loop();
+                if (attempt & 7) == 7 {
+                    std::thread::yield_now();
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return HeapMetaRead::NotFound,
+        }
     }
-    let header = unsafe { &*(addr as *const HeapHeader) };
-    if header.object_type != expected_kind {
-        return None;
+    HeapMetaRead::Busy
+}
+
+pub(super) fn try_read_registered_object_meta(addr: usize, expected_kind: HeapObjectType) -> Option<u32> {
+    match try_read_registered_object_meta_v2(addr, expected_kind) {
+        HeapMetaRead::Found(size) => Some(size),
+        HeapMetaRead::NotFound | HeapMetaRead::Busy => None,
     }
-    Some(header.size)
 }
 
 #[inline]
@@ -952,12 +1012,14 @@ pub fn clear_heap_allocation_registry() {
 /// Live heap HEADER bytes currently registered (excludes container backing
 /// buffers — see the accounting comment above).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_heap_live_bytes() -> i64 {
     heap_counter_sum(|stripe| &stripe.live_bytes) as i64
 }
 
 /// High-water mark of `rt_heap_live_bytes` for this process.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_heap_peak_bytes() -> i64 {
     heap_refresh_peak();
     HEAP_PEAK_BYTES.load(Ordering::Relaxed) as i64
@@ -1170,6 +1232,7 @@ impl From<HeapObjectType> for ValueKind {
             // Heap-boxed float presents as a plain float to the value system.
             HeapObjectType::Float => ValueKind::Float,
             HeapObjectType::UInt | HeapObjectType::Int => ValueKind::Int,
+            HeapObjectType::Unit => ValueKind::Object,
         }
     }
 }
@@ -1212,6 +1275,7 @@ pub fn note_aux_free(kind: u8, bytes: u64) {
 /// Live container backing-buffer bytes across all kinds (excludes header
 /// bytes — see `rt_heap_live_bytes` for those).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_heap_aux_live_bytes() -> i64 {
     AUX_LIVE_BYTES.load(Ordering::Relaxed) as i64
 }

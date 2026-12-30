@@ -3,7 +3,7 @@
 # Captures a real rendered frame from the running macOS host Simple Web WM
 # (`bin/simple run examples/06_io/ui/web_wm.spl` on localhost:3333) by:
 #
-#   1. curl-ing `http://localhost:3333/` to a temp HTML file
+#   1. logging in with the start URL and curl-ing the page to a temp HTML file
 #   2. invoking `tools/electron-shell/screenshot.js` (Electron headless) at
 #      160x120 (devicePixelRatio=2 yields 320x240 PPM directly — no resize)
 #   3. reading the resulting PPM bytes
@@ -17,12 +17,15 @@
 # The Web WM must already be running before this module is invoked.
 # Boot it with:
 #   SIMPLE_TIMEOUT_SECONDS=600 bin/simple run examples/06_io/ui/web_wm.spl &
+# and pass the URL that it prints last in SIMPLE_WM_START_URL (it works once).
 #
 # Why 160x120 and not 320x240? Electron on a Retina display uses
 # devicePixelRatio=2, so a 160x120 BrowserWindow yields a 320x240 bitmap.
 # screenshot.js writes the PPM at the bitmap's actual size, so we get the
 # exact target resolution with no scaling step.
 
+use std.io_runtime.{env_get}
+use std.common.json.serializer.{json_escape_string}
 use app.wm_compare_host.io_runtime.{process_run}
 use app.wm_compare_host.sffi_io.{file_read_bytes, file_write_bytes, dir_create_all, file_exists}
 
@@ -32,7 +35,6 @@ use app.wm_compare_host.sffi_io.{file_read_bytes, file_write_bytes, dir_create_a
 
 val LIVE_HTML_TMP = "/tmp/wm_compare_live.html"
 val LIVE_PPM_TMP = "/tmp/wm_compare_live.ppm"
-val LIVE_WM_HOST = "http://localhost:3333/"
 val ELECTRON_SHELL_DIR = "tools/electron-shell"
 val ELECTRON_SCREENSHOT_JS = "tools/electron-shell/screenshot.js"
 
@@ -63,21 +65,45 @@ fn _failure(msg: text) -> LiveCaptureResult:
 # Steps
 # ============================================================================
 
-fn _check_wm_alive() -> bool:
-    """Probe localhost:3333 with curl to confirm the WM is up.
+fn _contains_url_ctrl(value: text) -> bool:
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 0 or b == 10 or b == 13:
+            return true
+        i = i + 1
+    false
 
-    Returns true on curl exit 0, false on connection refused.
-    Uses --fail so non-2xx HTTP responses also yield non-zero exit.
-    """
-    val r = process_run("curl", ["-sf", "-o", "/dev/null", LIVE_WM_HOST])
-    r.2 == 0
+fn _build_fetch_live_html_args(start_url: text) -> [text]:
+    """Build curl argv to log in with start_url and save the page to LIVE_HTML_TMP.
 
-fn _fetch_live_html() -> bool:
-    """curl the live WM HTML page to LIVE_HTML_TMP."""
-    val r = process_run("curl", ["-s", "-o", LIVE_HTML_TMP, LIVE_WM_HOST])
-    if r.2 != 0:
+    Returns an empty list on invalid input."""
+    val parts = start_url.trim().split("/#login=")
+    if parts.len() != 2:
+        return []
+    val origin = parts[0]
+    val grant = parts[1]
+    if _contains_url_ctrl(origin) or _contains_url_ctrl(grant):
+        return []
+    if not origin.starts_with("http://") and not origin.starts_with("https://"):
+        return []
+    [
+        "-sf", "-b", "", "-o", "/dev/null", "-H", "Origin: {origin}",
+        "-d", "{\"capability_grant\":\"" + json_escape_string(grant) + "\"}",
+        "--url", origin + "/ui/login",
+        "--next", "-sf", "-b", "", "-o", LIVE_HTML_TMP, "--url", origin + "/"
+    ]
+
+fn _fetch_live_html(start_url: text) -> bool:
+    """Log in with the start URL and save the page to LIVE_HTML_TMP.
+
+    One curl process does both, so the session cookie stays in memory."""
+    val args = _build_fetch_live_html_args(start_url)
+    if args.len() == 0:
         return false
-    file_exists(LIVE_HTML_TMP)
+    val r = process_run("curl", args)
+    r.2 == 0 and file_exists(LIVE_HTML_TMP)
 
 fn _run_electron_screenshot(width: i32, height: i32) -> (bool, text):
     """Invoke `npx electron tools/electron-shell/screenshot.js <html> <out> <w> <h>`.
@@ -111,13 +137,20 @@ fn _read_ppm_dims_from_header(data: [u8]) -> (i32, i32):
     var i: i32 = 0
     var nl_count: i32 = 0
     val n_i64 = data.len()
+    if n_i64 > 2147483647:
+        return (0, 0)
     val n: i32 = n_i64 as i32
     while i < n and nl_count < 1:
         if data[i] == 10:
             nl_count = nl_count + 1
         i = i + 1
 
-    # Now read up to next newline as dim_line
+    # Now read up to next newline as dim_line (skip comment lines)
+    while i < n and data[i] == 35:
+        while i < n and data[i] != 10:
+            i = i + 1
+        if i < n:
+            i = i + 1
     var dim_start = i
     while i < n and data[i] != 10:
         i = i + 1
@@ -125,23 +158,32 @@ fn _read_ppm_dims_from_header(data: [u8]) -> (i32, i32):
     if dim_start >= dim_end:
         return (0, 0)
 
-    # Parse two integers separated by whitespace
+    # Parse two integers separated by whitespace with overflow guards
     var w: i32 = 0
     var h: i32 = 0
     var k = dim_start
     var have_w = false
+    var have_h = false
     while k < dim_end and (data[k] == 32 or data[k] == 9):
         k = k + 1
     while k < dim_end and data[k] >= 48 and data[k] <= 57:
         val dw: i32 = (data[k] - 48) as i32
+        if w > (2147483647 - dw) / 10:
+            return (0, 0)
         w = w * 10 + dw
+        have_w = true
         k = k + 1
     while k < dim_end and (data[k] == 32 or data[k] == 9):
         k = k + 1
     while k < dim_end and data[k] >= 48 and data[k] <= 57:
         val dh: i32 = (data[k] - 48) as i32
+        if h > (2147483647 - dh) / 10:
+            return (0, 0)
         h = h * 10 + dh
+        have_h = true
         k = k + 1
+    if not have_w or not have_h or w <= 0 or h <= 0:
+        return (0, 0)
     (w, h)
 
 # ============================================================================
@@ -152,7 +194,7 @@ fn capture_live_source_b(target_width: i32, target_height: i32, out_path: text) 
     """Capture the running Simple Web WM at exactly target_width x target_height.
 
     Steps:
-      1. Verify WM is up on localhost:3333
+      1. Log in with SIMPLE_WM_START_URL
       2. curl live HTML to /tmp/wm_compare_live.html
       3. Run electron screenshot.js at half-size to produce a PPM at target size
          (Retina devicePixelRatio=2 doubles the bitmap)
@@ -161,11 +203,10 @@ fn capture_live_source_b(target_width: i32, target_height: i32, out_path: text) 
     Returns LiveCaptureResult with success=true if a PPM was written and the
     parsed dimensions match the target.
     """
-    if not _check_wm_alive():
-        return _failure("Web WM not reachable on " + LIVE_WM_HOST + " — boot it with: SIMPLE_TIMEOUT_SECONDS=600 bin/simple run examples/06_io/ui/web_wm.spl &")
-
-    if not _fetch_live_html():
-        return _failure("curl failed to fetch " + LIVE_WM_HOST)
+    if target_width <= 0 or target_height <= 0:
+        return _failure("invalid target dimensions: {target_width}x{target_height}")
+    if not _fetch_live_html(env_get("SIMPLE_WM_START_URL") ?? ""):
+        return _failure("no page from the Web WM: boot it with: SIMPLE_TIMEOUT_SECONDS=600 bin/simple run examples/06_io/ui/web_wm.spl & and set SIMPLE_WM_START_URL to the URL that it prints last")
 
     # When invoked via process_run (no parent terminal/display context),
     # Electron uses devicePixelRatio=1, so we pass full target dims and the

@@ -1,0 +1,74 @@
+# @req REQ-LIB-CRYPTO-001
+# Purpose: two secrets must compare unequal for EVERY byte difference. The
+# barrier was declared `-> i64?` while the runtime returns a plain integer, so
+# the seed read 19 (the tagged word for `false`) as 0, and any two secrets
+# whose byte differences OR to 19 compared equal: "password" == "prssword".
+use std.spec.{describe, it, expect}
+use std.io.{process_run, env_get}
+use std.common.crypto.constant_time.{black_box, constant_time_compare, constant_time_compare_bytes}
+use std.common.crypto.constant_time.{black_box_is_zero, ct_barrier_says_zero}
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "": configured else: "bin/simple"
+
+describe "constant-time comparison over every difference":
+    it "returns every accumulator value unchanged from the barrier":
+        var changed: [i64] = []
+        for value in 0..512:
+            if black_box(value) != value:
+                changed.push(value)
+        expect(changed).to_equal([])
+
+    it "treats only an identity barrier's answers for zero as zero":
+        expect(ct_barrier_says_zero(1, 2)).to_equal(true)
+        # a stub that returns any one constant
+        for stub in [0, 1, 2, 3, 19, -1, 255, 9223372036854775807]:
+            expect(ct_barrier_says_zero(stub, stub)).to_equal(false)
+        var accepted: [i64] = []
+        for diff in 0..256:
+            if ct_barrier_says_zero(diff + 1, diff + 2) or black_box_is_zero(diff):
+                accepted.push(diff)
+        expect(accepted).to_equal([0])
+
+    it "rejects every single-byte difference in byte arrays":
+        var accepted: [i64] = []
+        for diff in 1..256:
+            if constant_time_compare_bytes([90u8, 7u8], [(90 ^ diff).to_u8(), 7u8]):
+                accepted.push(diff)
+        expect(accepted).to_equal([])
+
+    it "rejects every two-byte difference in byte arrays":
+        var accepted: [i64] = []
+        for first in 0..256:
+            for second in 0..256:
+                if constant_time_compare_bytes([90u8, 165u8], [(90 ^ first).to_u8(), (165 ^ second).to_u8()]):
+                    accepted.push(first * 256 + second)
+        # only (0, 0), the equal pair
+        expect(accepted).to_equal([0])
+
+    it "rejects every one- and two-byte difference between ASCII texts":
+        val alphabet = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz|~"
+        val count = alphabet.byte_len()
+        var accepted = 0
+        for i in 0..count:
+            for j in 0..count:
+                val left = "p" + alphabet[i:i + 1]
+                val right = "p" + alphabet[j:j + 1]
+                if constant_time_compare(left, right) != (i == j):
+                    accepted = accepted + 1
+                if constant_time_compare(left + left, right + left) != (i == j):
+                    accepted = accepted + 1
+        expect(accepted).to_equal(0)
+
+    it "rejects the reported passwords":
+        expect(constant_time_compare("password", "prssword")).to_equal(false)
+        expect(constant_time_compare("password", "password")).to_equal(true)
+
+    # The defect was in compiled calls only: the interpreter that runs this
+    # file was right all along, `simple run` was not.
+    it "gives the same answers when `simple run` compiles the calls":
+        val program = "test/02_integration/lib/crypto/constant_time_all_differences.spl"
+        val (stdout, _stderr, code) = process_run(simple_binary(), ["run", program])
+        expect(stdout).to_contain("constant time differences: 0 wrong")
+        expect(code).to_equal(0)

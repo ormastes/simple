@@ -1,0 +1,501 @@
+#![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)]
+# Arabic Contextual Shaping, UAX #9 BiDi Layout & RTL Selection
+#
+# Provides:
+# - Full Arabic/Persian/Urdu contextual letter joining (all 36 standard Arabic letters
+#   + 7 Persian/Urdu letters + all 4 mandatory Lam-Alef ligatures + transparent Harakat)
+# - UAX #9 BiDi visual-to-logical cluster mapping via std.nogc_sync_mut.text_layout.text_bidi
+# - Exact RTL/BiDi hit-testing, caret X positioning, visual ArrowLeft/ArrowRight stepping,
+#   Harakat-peeling Backspace, and multi-rectangle split BiDi selection highlights.
+
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.skia.feature.shaper.selected_complex.{
+    selected_arabic_presentation_codepoint,
+    selected_arabic_lam_alef_ligature
+}
+use std.nogc_sync_mut.text_layout.text_bidi.{
+    text_bidi_paragraph_level,
+    text_bidi_resolve_levels,
+    text_bidi_line_visual_order,
+    text_bidi_cp_is_rtl
+}
+use std.nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_prefix_advances_px,
+    studio_select_font_for_codepoint,
+    studio_text_width_px
+}
+
+pub val JOIN_NONE: i64 = 0
+pub val JOIN_RIGHT_ONLY: i64 = 1
+pub val JOIN_DUAL: i64 = 2
+pub val JOIN_TRANSPARENT: i64 = 3
+
+struct StudioVisualCluster:
+    logical_start: i64
+    logical_end: i64
+    shaped_text: text
+    x0_px: i64
+    x1_px: i64
+    is_rtl: bool
+    bidi_level: i64
+
+struct StudioBidiLineLayout:
+    para_is_rtl: bool
+    visual_text: text
+    total_w_px: i64
+    clusters: [StudioVisualCluster]
+
+struct StudioSelectionRect:
+    x0_px: i64
+    x1_px: i64
+
+struct _LogicalCluster:
+    logical_start: i64
+    logical_end: i64
+    base_logical_idx: i64
+    shaped_cps: [i64]
+
+pub fn arabic_is_harakat_cp(cp: i64) -> bool:
+    (cp >= 0x0610 and cp <= 0x061A) or (cp >= 0x064B and cp <= 0x065F) or cp == 0x0670
+
+fn _is_transparent_cp(cp: i64) -> bool:
+    arabic_is_harakat_cp(cp) or (cp >= 0x06D6 and cp <= 0x06ED)
+
+fn _is_ligature_alef(cp: i64) -> bool:
+    cp == 0x0622 or cp == 0x0623 or cp == 0x0625 or cp == 0x0627
+
+pub fn arabic_joining_class(cp: i64) -> i64:
+    if _is_transparent_cp(cp):
+        return JOIN_TRANSPARENT
+    if (cp == 0x0622 or cp == 0x0623 or cp == 0x0624 or cp == 0x0625 or
+        cp == 0x0627 or cp == 0x0629 or cp == 0x062F or cp == 0x0630 or
+        cp == 0x0631 or cp == 0x0632 or cp == 0x0648 or cp == 0x0649 or
+        cp == 0x0698 or cp == 0x06D2):
+        return JOIN_RIGHT_ONLY
+    if (cp == 0x0640 or cp == 0x200D or cp == 0x0626 or cp == 0x0628 or
+        (cp >= 0x062A and cp <= 0x062E) or
+        (cp >= 0x0633 and cp <= 0x063A) or
+        (cp >= 0x0641 and cp <= 0x0647) or
+        cp == 0x064A or cp == 0x067E or cp == 0x0686 or
+        cp == 0x06A9 or cp == 0x06AF or cp == 0x06CC):
+        return JOIN_DUAL
+    JOIN_NONE
+
+fn _prev_non_transparent_class(cps: [i64], idx: i64) -> i64:
+    var p = idx - 1
+    while p >= 0:
+        val cls = arabic_joining_class(cps[p])
+        if cls != JOIN_TRANSPARENT:
+            return cls
+        p = p - 1
+    JOIN_NONE
+
+fn _next_non_transparent_index(cps: [i64], idx: i64) -> i64:
+    val n = cps.len()
+    var q = idx + 1
+    while q < n:
+        if arabic_joining_class(cps[q]) != JOIN_TRANSPARENT:
+            return q
+        q = q + 1
+    -1
+
+pub fn arabic_shape_logical_cps(cps: [i64]) -> ([i64], [i64], [i64]):
+    val n = cps.len()
+    var out_cps: [i64] = []
+    var out_starts: [i64] = []
+    var out_ends: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        val cp = cps[i]
+        # Strip ZWJ / ZWNJ from visible output while preserving their joining effect via cps lookup
+        if cp == 0x200C or cp == 0x200D:
+            i = i + 1
+            continue
+        # Mandatory Lam + optional transparent Harakat + Alef ligature
+        if cp == 0x0644:
+            val next_idx = _next_non_transparent_index(cps, i)
+            if next_idx >= 0 and _is_ligature_alef(cps[next_idx]):
+                val prev_cls = _prev_non_transparent_class(cps, i)
+                val joined_prev = prev_cls == JOIN_DUAL
+                val lig_cp = selected_arabic_lam_alef_ligature(cps[next_idx] as u32, joined_prev) as i64
+                val span_end = next_idx + 1
+                out_cps.push(lig_cp)
+                out_starts.push(i)
+                out_ends.push(span_end)
+                # Preserve any interleaved Harakat after the ligature with the same logical span
+                var k = i + 1
+                while k < next_idx:
+                    out_cps.push(cps[k])
+                    out_starts.push(i)
+                    out_ends.push(span_end)
+                    k = k + 1
+                i = span_end
+                continue
+        val cls = arabic_joining_class(cp)
+        if cls == JOIN_DUAL or cls == JOIN_RIGHT_ONLY or cp == 0x0621:
+            val prev_cls = _prev_non_transparent_class(cps, i)
+            val next_idx = _next_non_transparent_index(cps, i)
+            val next_cls = if next_idx >= 0: arabic_joining_class(cps[next_idx]) else: JOIN_NONE
+            val joins_prev = (cls == JOIN_DUAL or cls == JOIN_RIGHT_ONLY) and prev_cls == JOIN_DUAL
+            val joins_next = cls == JOIN_DUAL and (next_cls == JOIN_DUAL or next_cls == JOIN_RIGHT_ONLY)
+            var form: i32 = 0i32
+            if joins_prev and joins_next:
+                form = 2i32
+            elif joins_prev:
+                form = 3i32
+            elif joins_next:
+                form = 1i32
+            val mapped = selected_arabic_presentation_codepoint(cp as u32, form) as i64
+            val emitted = if mapped != 0: mapped else: cp
+            out_cps.push(emitted)
+            out_starts.push(i)
+            out_ends.push(i + 1)
+            i = i + 1
+            continue
+        out_cps.push(cp)
+        out_starts.push(i)
+        out_ends.push(i + 1)
+        i = i + 1
+    (out_cps, out_starts, out_ends)
+
+pub fn arabic_shape_text(logical: text) -> text:
+    if logical == "":
+        return ""
+    val cps = text_codepoints(logical)
+    val (shaped_cps, _, _) = arabic_shape_logical_cps(cps)
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < shaped_cps.len():
+        parts.push(char_from_codepoint(shaped_cps[i]))
+        i = i + 1
+    parts.join("")
+
+fn _select_font_for_shaped_cp(cp: i64, fonts: StudioMultiScriptFonts) -> text:
+    if (cp >= 0xFB50 and cp <= 0xFDFF) or (cp >= 0xFE70 and cp <= 0xFEFF):
+        return fonts.arabic
+    studio_select_font_for_codepoint(cp, fonts)
+
+fn _measure_cluster_width_px(cluster_cps: [i64], fonts: StudioMultiScriptFonts, size_px: i64) -> i64:
+    if size_px <= 0 or cluster_cps.len() == 0:
+        return 0
+    var base_cps: [i64] = []
+    var base_parts: [text] = []
+    var i: i64 = 0
+    while i < cluster_cps.len():
+        val cp = cluster_cps[i]
+        # Zero-advance Harakat and transparent Quranic marks do not contribute horizontal advance
+        if not _is_transparent_cp(cp):
+            base_cps.push(cp)
+            base_parts.push(char_from_codepoint(cp))
+        i = i + 1
+    if base_cps.len() == 0:
+        return 0
+    val font_path = _select_font_for_shaped_cp(base_cps[0], fonts)
+    if font_path == "":
+        return (base_cps.len() * size_px * 55) / 100
+    val measure_txt = base_parts.join("")
+    studio_text_width_px(measure_txt, font_path, size_px)
+
+fn _cps_to_text(cps: [i64]) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < cps.len():
+        parts.push(char_from_codepoint(cps[i]))
+        i = i + 1
+    parts.join("")
+
+fn _layout_line_end_cp(layout: StudioBidiLineLayout) -> i64:
+    var max_end: i64 = 0
+    var i: i64 = 0
+    while i < layout.clusters.len():
+        if layout.clusters[i].logical_end > max_end:
+            max_end = layout.clusters[i].logical_end
+        i = i + 1
+    max_end
+
+pub fn studio_bidi_layout_line(logical: text, fonts: StudioMultiScriptFonts, size_px: i64, forced_dir: i64 = -1) -> StudioBidiLineLayout:
+    val forced_rtl = forced_dir >= 0 and (forced_dir % 2 == 1)
+    if logical == "":
+        return StudioBidiLineLayout(
+            para_is_rtl: forced_rtl,
+            visual_text: "",
+            total_w_px: 0,
+            clusters: []
+        )
+    val cps = text_codepoints(logical)
+    val n = cps.len()
+    var has_rtl = false
+    var i: i64 = 0
+    while i < n:
+        if text_bidi_cp_is_rtl(cps[i]):
+            has_rtl = true
+            break
+        i = i + 1
+    # Fast-path: pure LTR with no RTL codepoints and no forced RTL direction
+    if not has_rtl and forced_dir <= 0:
+        val advs = studio_prefix_advances_px(logical, fonts, size_px)
+        var ltr_clusters: [StudioVisualCluster] = []
+        var k: i64 = 0
+        while k < n:
+            val x0 = if k < advs.len(): advs[k] else: 0
+            val x1 = if k + 1 < advs.len(): advs[k + 1] else: x0
+            ltr_clusters.push(StudioVisualCluster(
+                logical_start: k,
+                logical_end: k + 1,
+                shaped_text: char_from_codepoint(cps[k]),
+                x0_px: x0,
+                x1_px: x1,
+                is_rtl: false,
+                bidi_level: 0
+            ))
+            k = k + 1
+        val total_w = if advs.len() > 0: advs[advs.len() - 1] else: 0
+        return StudioBidiLineLayout(
+            para_is_rtl: false,
+            visual_text: logical,
+            total_w_px: total_w,
+            clusters: ltr_clusters
+        )
+    # Full UAX #9 BiDi + Arabic contextual shaping path
+    val para_level = if forced_dir >= 0: forced_dir % 2 else: text_bidi_paragraph_level(cps)
+    val para_is_rtl = (para_level % 2) == 1
+    val levels = text_bidi_resolve_levels(cps, para_level)
+    val (shaped_cps, starts, ends) = arabic_shape_logical_cps(cps)
+    # Group shaped codepoints into logical clusters (Lam-Alef ligature + trailing Harakat attached to base)
+    var logical_clusters: [_LogicalCluster] = []
+    var s_idx: i64 = 0
+    while s_idx < shaped_cps.len():
+        val sc = shaped_cps[s_idx]
+        val ls = starts[s_idx]
+        val le = ends[s_idx]
+        val lc_len = logical_clusters.len()
+        val attaches_to_prev = lc_len > 0 and (
+            _is_transparent_cp(sc) or
+            (logical_clusters[lc_len - 1].logical_start == ls and logical_clusters[lc_len - 1].logical_end == le)
+        )
+        if attaches_to_prev:
+            var prev = logical_clusters[lc_len - 1]
+            prev.shaped_cps.push(sc)
+            if le > prev.logical_end:
+                prev.logical_end = le
+            logical_clusters[lc_len - 1] = prev
+        else:
+            logical_clusters.push(_LogicalCluster(
+                logical_start: ls,
+                logical_end: le,
+                base_logical_idx: ls,
+                shaped_cps: [sc]
+            ))
+        s_idx = s_idx + 1
+    # Map every logical codepoint index in cps -> logical cluster index
+    var cp_to_cluster: [i64] = [-1i64; n]
+    var ci: i64 = 0
+    while ci < logical_clusters.len():
+        val lc = logical_clusters[ci]
+        var p = lc.logical_start
+        while p < lc.logical_end and p < n:
+            cp_to_cluster[p] = ci
+            p = p + 1
+        ci = ci + 1
+    # Visual reordering via UAX #9 L1/L2, emitting each logical cluster once left-to-right
+    val vis_order = text_bidi_line_visual_order(cps, levels, para_level, 0, n)
+    val num_lc = logical_clusters.len()
+    var emitted: [bool] = [false; num_lc]
+    var vis_clusters: [StudioVisualCluster] = []
+    var vis_parts: [text] = []
+    var pen_x: i64 = 0
+    var vo_idx: i64 = 0
+    while vo_idx < vis_order.len():
+        val logical_idx = vis_order[vo_idx]
+        if logical_idx >= 0 and logical_idx < n:
+            val cl_idx = cp_to_cluster[logical_idx]
+            if cl_idx >= 0 and not emitted[cl_idx]:
+                emitted[cl_idx] = true
+                val lc = logical_clusters[cl_idx]
+                val seg_text = _cps_to_text(lc.shaped_cps)
+                val seg_w = _measure_cluster_width_px(lc.shaped_cps, fonts, size_px)
+                val lv = if lc.base_logical_idx >= 0 and lc.base_logical_idx < levels.len(): levels[lc.base_logical_idx] else: para_level
+                val c_is_rtl = (lv % 2) == 1
+                vis_clusters.push(StudioVisualCluster(
+                    logical_start: lc.logical_start,
+                    logical_end: lc.logical_end,
+                    shaped_text: seg_text,
+                    x0_px: pen_x,
+                    x1_px: pen_x + seg_w,
+                    is_rtl: c_is_rtl,
+                    bidi_level: lv
+                ))
+                vis_parts.push(seg_text)
+                pen_x = pen_x + seg_w
+        vo_idx = vo_idx + 1
+    val vis_str = vis_parts.join("")
+    val vis_advs = studio_prefix_advances_px(vis_str, fonts, size_px)
+    val actual_w = if vis_advs.len() > 0: vis_advs[vis_advs.len() - 1] else: pen_x
+    val final_w = if actual_w > pen_x: actual_w else: pen_x
+    StudioBidiLineLayout(
+        para_is_rtl: para_is_rtl,
+        visual_text: vis_str,
+        total_w_px: final_w,
+        clusters: vis_clusters
+    )
+
+pub fn studio_bidi_hit_test_x(layout: StudioBidiLineLayout, rel_x_px: i64, origin_x_px: i64) -> i64:
+    val m = layout.clusters.len()
+    if m == 0:
+        return 0
+    val line_end = _layout_line_end_cp(layout)
+    val local_x = rel_x_px - origin_x_px
+    if local_x <= 0:
+        if layout.para_is_rtl:
+            return line_end
+        return 0
+    if local_x >= layout.total_w_px:
+        if layout.para_is_rtl:
+            return 0
+        return line_end
+    var i: i64 = 0
+    while i < m:
+        val c = layout.clusters[i]
+        if local_x >= c.x0_px and local_x < c.x1_px:
+            val mid_x = c.x0_px + (c.x1_px - c.x0_px) / 2
+            if c.is_rtl:
+                if local_x >= mid_x:
+                    return c.logical_start
+                return c.logical_end
+            else:
+                if local_x < mid_x:
+                    return c.logical_start
+                return c.logical_end
+        i = i + 1
+    val last = layout.clusters[m - 1]
+    if last.is_rtl:
+        return last.logical_start
+    last.logical_end
+
+pub fn studio_bidi_caret_x(layout: StudioBidiLineLayout, logical_cp: i64, origin_x_px: i64) -> i64:
+    val m = layout.clusters.len()
+    if m == 0:
+        return origin_x_px
+    val line_end = _layout_line_end_cp(layout)
+    if logical_cp <= 0:
+        if layout.para_is_rtl:
+            return origin_x_px + layout.total_w_px
+        return origin_x_px
+    if logical_cp >= line_end:
+        if layout.para_is_rtl:
+            return origin_x_px
+        return origin_x_px + layout.total_w_px
+    # Locate cluster containing logical_cp
+    var i: i64 = 0
+    while i < m:
+        val c = layout.clusters[i]
+        if logical_cp >= c.logical_start and logical_cp < c.logical_end:
+            val span = c.logical_end - c.logical_start
+            if logical_cp == c.logical_start or span <= 1:
+                if c.is_rtl:
+                    return origin_x_px + c.x1_px
+                return origin_x_px + c.x0_px
+            val offset = logical_cp - c.logical_start
+            val w = c.x1_px - c.x0_px
+            if c.is_rtl:
+                return origin_x_px + c.x1_px - (w * offset) / span
+            return origin_x_px + c.x0_px + (w * offset) / span
+        i = i + 1
+    # Fallback when logical_cp sits on a stripped ZWJ/ZWNJ boundary: match trailing edge
+    i = 0
+    while i < m:
+        val c = layout.clusters[i]
+        if c.logical_end == logical_cp:
+            if c.is_rtl:
+                return origin_x_px + c.x0_px
+            return origin_x_px + c.x1_px
+        i = i + 1
+    if layout.para_is_rtl:
+        return origin_x_px
+    origin_x_px + layout.total_w_px
+
+pub fn studio_bidi_selection_rects(layout: StudioBidiLineLayout, sel_start_cp: i64, sel_end_cp: i64, origin_x_px: i64) -> [StudioSelectionRect]:
+    val lo = if sel_start_cp <= sel_end_cp: sel_start_cp else: sel_end_cp
+    val hi = if sel_start_cp <= sel_end_cp: sel_end_cp else: sel_start_cp
+    if lo == hi or layout.clusters.len() == 0:
+        return []
+    var rects: [StudioSelectionRect] = []
+    var i: i64 = 0
+    while i < layout.clusters.len():
+        val c = layout.clusters[i]
+        if c.logical_start < hi and c.logical_end > lo:
+            val rx0 = origin_x_px + c.x0_px
+            val rx1 = origin_x_px + c.x1_px
+            if rx1 > rx0:
+                val n_rects = rects.len()
+                if n_rects > 0 and rx0 <= rects[n_rects - 1].x1_px:
+                    val prev = rects[n_rects - 1]
+                    val merged_x1 = if rx1 > prev.x1_px: rx1 else: prev.x1_px
+                    rects[n_rects - 1] = StudioSelectionRect(x0_px: prev.x0_px, x1_px: merged_x1)
+                else:
+                    rects.push(StudioSelectionRect(x0_px: rx0, x1_px: rx1))
+        i = i + 1
+    rects
+
+pub fn studio_bidi_visual_step(layout: StudioBidiLineLayout, logical_cp: i64, dir_right: bool) -> i64:
+    val m = layout.clusters.len()
+    if m == 0:
+        return 0
+    val line_end = _layout_line_end_cp(layout)
+    val cur_x = studio_bidi_caret_x(layout, logical_cp, 0)
+    # Collect all valid cluster boundary codepoint positions (never landing inside a ligature/Harakat cluster)
+    var cands: [i64] = [0, line_end]
+    var ci: i64 = 0
+    while ci < m:
+        val c = layout.clusters[ci]
+        cands.push(c.logical_start)
+        cands.push(c.logical_end)
+        ci = ci + 1
+    if dir_right:
+        val end_pref = if layout.para_is_rtl: 0 else: line_end
+        var found = false
+        var best_x: i64 = 0
+        var best_cp = end_pref
+        var i: i64 = 0
+        while i < cands.len():
+            val cand = cands[i]
+            val cx = studio_bidi_caret_x(layout, cand, 0)
+            if cx > cur_x:
+                if not found or cx < best_x or (cx == best_x and cand == end_pref):
+                    found = true
+                    best_x = cx
+                    best_cp = cand
+            i = i + 1
+        return if found: best_cp else: end_pref
+    else:
+        val start_pref = if layout.para_is_rtl: line_end else: 0
+        var found = false
+        var best_x: i64 = 0
+        var best_cp = start_pref
+        var i: i64 = 0
+        while i < cands.len():
+            val cand = cands[i]
+            val cx = studio_bidi_caret_x(layout, cand, 0)
+            if cx < cur_x:
+                if not found or cx > best_x or (cx == best_x and cand == start_pref):
+                    found = true
+                    best_x = cx
+                    best_cp = cand
+            i = i + 1
+        return if found: best_cp else: start_pref
+
+pub fn studio_bidi_backspace_range(logical: text, cursor_cp: i64) -> (i64, i64):
+    val cps = text_codepoints(logical)
+    val n = cps.len()
+    val pos = if cursor_cp < 0: 0 elif cursor_cp > n: n else: cursor_cp
+    if pos <= 0:
+        return (0, 0)
+    (pos - 1, pos)
+
+export JOIN_NONE, JOIN_RIGHT_ONLY, JOIN_DUAL, JOIN_TRANSPARENT
+export StudioVisualCluster, StudioBidiLineLayout, StudioSelectionRect
+export arabic_is_harakat_cp, arabic_joining_class, arabic_shape_logical_cps, arabic_shape_text
+export studio_bidi_layout_line, studio_bidi_hit_test_x, studio_bidi_caret_x
+export studio_bidi_selection_rects, studio_bidi_visual_step, studio_bidi_backspace_range

@@ -1,0 +1,51 @@
+# @tag: unit, runtime, native
+# @cover src/runtime/runtime_native.c
+"""Prevention guard for native_matcher_float_to_equal_always_fails_2026-12-22.
+
+Complements native_matcher_float_equality_spec.spl by checking negative floats,
+zero, and unequal-sign comparisons in a Cranelift native spec so rt_bdd_expect_eq_rv
+cannot regress to comparing float box addresses.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use app.io.process_ops.{process_run_timeout}
+
+val PROGRAM = """use std.spec.{describe, it, expect}
+
+fn negate(x: f64) -> f64:
+    0.0 - x
+
+describe "float matcher edge values":
+    it "negative equal":
+        expect(negate(2.5)).to_equal(-2.5)
+    it "zero equal":
+        expect(negate(-0.0)).to_equal(0.0)
+    it "opposite sign fails":
+        expect(negate(2.5)).to_equal(2.5)
+"""
+
+describe "to_equal on float edge values in a native spec":
+    it "compares values across signs and zero":
+        val dir = get_temp_dir() + "/float_matcher_prev_{getpid()}_{time_now_unix_micros()}"
+        val _ = dir_create_all(dir)
+        val _ = file_write(dir + "/main.spl", PROGRAM)
+        val binary = dir + "/main.bin"
+        val prev = env_get("SIMPLE_NATIVE_BUILD_RUST") ?? ""
+        env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+        val args = ["native-build", "--entry", dir + "/main.spl", "--entry-closure", "--backend", "cranelift", "-o", binary]
+        val (bout, berr, brc) = process_run_timeout(simple_binary(), args, 300000)
+        if prev == "":
+            val _ = env_remove_process("SIMPLE_NATIVE_BUILD_RUST")
+        else:
+            env_set("SIMPLE_NATIVE_BUILD_RUST", prev)
+        if brc != 0: print "build failed rc={brc} out={bout} err={berr}"
+        expect(brc).to_equal(0)
+        val (out, _err, _rc) = process_run_timeout(binary, [], 60000)
+        val _ = dir_remove_all(dir)
+        expect(out).to_contain("negative equal pass")
+        expect(out).to_contain("zero equal pass")
+        expect(out).to_contain("opposite sign fails fail")
+        expect(out).to_contain("3 examples, 1 failures")

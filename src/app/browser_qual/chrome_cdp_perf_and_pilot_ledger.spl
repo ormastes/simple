@@ -21,7 +21,9 @@ use app.browser_qual.vulkan_live_qual_gate.{
     synthesize_pilot_twin_fixture_html, evaluate_country_slot_ledger
 }
 use app.io.process_ops.{process_run_timeout}
-use std.io_runtime.{file_exists, file_read, file_write, remove_file_if_exists, time_now_unix_micros}
+use std.io_runtime.{file_exists, file_read, file_write, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.common.crypto.sha256.{sha256_text}
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixel_array}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
@@ -34,7 +36,7 @@ pub val SPEEDOMETER_PERF_SCHEMA: text = "simple.browser-speedometer-paired-perf/
 pub val VULKAN_MOTION_NYQUIST_SCHEMA: text = "simple.browser-vulkan-motion-nyquist/v1"
 pub val M1_SLOT_LEDGER_SCHEMA: text = "simple.browser-m1-slot-ledger/v1"
 
-val CDP_TMP_HTML: text = "/tmp/simple_cdp_dom_pixel_fixture.html"
+val CDP_TMP_HTML_NAME: text = "fixture.html"
 val CDP_VIEWPORT_W: i32 = 320
 val CDP_VIEWPORT_H: i32 = 200
 val MOTION_FRAME_W: i32 = 64
@@ -85,7 +87,11 @@ fn _count_nonblank(pixels: [u32]) -> i64:
     count
 
 fn _compare_layout_region(vk_px: [u32], cpu_px: [u32], w: i32, h: i32) -> (i64, i64):
-    val expected_len = (w * h).to_i64()
+    val w64 = w.to_i64()
+    val h64 = h.to_i64()
+    if w64 <= 0 or h64 <= 0:
+        return (0, 0)
+    val expected_len = w64 * h64
     if vk_px.len() != expected_len or cpu_px.len() != expected_len:
         return (0, 0)
     var matched: i64 = 0
@@ -127,16 +133,22 @@ pub fn run_standalone_chrome_dom_and_pixel_pair() -> ChromeDomPixelPairReport:
         "<script>var s=document.getElementById('status');if(s){s.textContent='hydrated-cdp-ok';s.setAttribute('data-done','1');}</script>" +
         "</body></html>"
 
-    if not file_write(CDP_TMP_HTML, html):
+    val tmp_dir = match secure_temp_dir("/tmp", "simple-cdp-pair-"):
+        Ok(d): d
+        Err(reason):
+            return _err_chrome_pair("FAIL_IO", "failed to create secure temp dir: {reason}", chrome_bin, gpu_name)
+    val tmp_html = tmp_dir + "/" + CDP_TMP_HTML_NAME
+    if not file_write(tmp_html, html):
+        val _ = dir_remove(tmp_dir, true)
         return _err_chrome_pair("FAIL_IO", "failed to write tmp html", chrome_bin, gpu_name)
 
     val t0 = time_now_unix_micros()
     val (chrome_out, chrome_err, chrome_rc) = process_run_timeout(chrome_bin, [
         "--headless=new", "--no-sandbox", "--disable-gpu",
-        "--virtual-time-budget=200", "--dump-dom", "file://" + CDP_TMP_HTML
+        "--virtual-time-budget=200", "--dump-dom", "file://" + tmp_html
     ], 30000)
     val t1 = time_now_unix_micros()
-    val _rm = remove_file_if_exists(CDP_TMP_HTML)
+    val _ = dir_remove(tmp_dir, true)
     val chrome_ms = (t1 - t0) / 1000
     val chrome_dom_ok = chrome_rc == 0 and chrome_out.contains("hydrated-cdp-ok") and chrome_out.contains("data-done=\"1\"")
 
@@ -494,9 +506,10 @@ pub fn run_m1_eighty_five_slot_pilot_ledger() -> M1PilotLedgerReport:
         journey_count = journey_count + 1
         gj = gj + 1
 
-    var fam_divs = ""
+    var fam_div_parts: [text] = []
     for fam in families:
-        fam_divs = fam_divs + "<div id=\"fam-" + fam + "\">init</div>"
+        fam_div_parts.push("<div id=\"fam-" + fam + "\">init</div>")
+    val fam_divs = fam_div_parts.join("")
     var js_sess = BrowserSession.new()
     val fam_opened = js_sess.open_html("https://twin.local/repo-families", "<!DOCTYPE html><html><head><title>Repo Families</title></head><body>" + fam_divs + "</body></html>").is_ok()
     for fam in families:
@@ -511,16 +524,20 @@ pub fn run_m1_eighty_five_slot_pilot_ledger() -> M1PilotLedgerReport:
     var g_fail: i64 = 0
     var g_non_eval: i64 = 0
     var country_ids: [text] = []
+    var country_idx: Dict<text, i64> = {}
     var c_pass: [i64] = []
     var c_fail: [i64] = []
     var c_zeros: [i64] = []
     var c_non_eval: [i64] = []
+    var ci: i64 = 0
     for c in countries:
         country_ids.push(c.0)
+        country_idx[c.0] = ci
         c_pass.push(0)
         c_fail.push(0)
         c_zeros.push(0)
         c_non_eval.push(0)
+        ci = ci + 1
 
     var total_eval: i64 = 0
     var total_pass: i64 = 0
@@ -534,14 +551,13 @@ pub fn run_m1_eighty_five_slot_pilot_ledger() -> M1PilotLedgerReport:
             elif obs.is_pass: g_pass = g_pass + 1
             else: g_fail = g_fail + 1
         else:
-            var idx: i64 = 0
-            while idx < 15:
-                if country_ids[idx] == obs.market_id:
+            match country_idx.get(obs.market_id):
+                Some(idx):
                     if not obs.is_evaluable: c_non_eval[idx] = c_non_eval[idx] + 1
                     elif obs.is_pass: c_pass[idx] = c_pass[idx] + 1
                     else: c_fail[idx] = c_fail[idx] + 1
-                    break
-                idx = idx + 1
+                None:
+                    pass_do_nothing
 
     val raw_ledger = evaluate_country_slot_ledger(g_pass, g_fail, 0, 0, g_non_eval, country_ids, c_pass, c_fail, c_zeros, c_zeros, c_non_eval)
     val total_all = observations.len().to_i64()

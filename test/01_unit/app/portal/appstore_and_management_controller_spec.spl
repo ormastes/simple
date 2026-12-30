@@ -1,0 +1,116 @@
+use std.spec.{describe, it, expect}
+use app.portal.controllers.api.packages_controller.{
+    action_api_packages_index,
+    action_api_packages_show
+}
+use app.portal.controllers.management_controller.{
+    action_management_capabilities,
+    action_management_operations_create,
+    action_management_plans_create,
+    action_management_services_index,
+    action_management_services_show,
+    action_management_sites_index,
+    redact_secret_text
+}
+use app.portal.controllers.packages_controller.{
+    action_api_appstore_catalog,
+    action_appstore_index,
+    action_packages_index,
+    action_packages_show
+}
+use app.spm.builtin_catalog.{builtin_catalog_find}
+use app.spm.service_installer.{service_register}
+use app.spm.web_mount_installer.{web_mount_install}
+use std.http_server.types.{HttpMethod, HttpRequestData}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.web_framework.controller.{ControllerContext, make_context}
+
+fn _ctx(path: text, params: Dict<text, text>, headers: [(text, text)], body: text) -> ControllerContext:
+    val req = HttpRequestData(
+        method: HttpMethod.Get,
+        path: path,
+        version: "HTTP/1.1",
+        headers: headers,
+        body: body,
+        query: ""
+    )
+    make_context(req, {}, [], params, None)
+
+fn _hdr(headers: [(text, text)], name: text) -> text:
+    for h in headers:
+        if h.0 == name:
+            return h.1
+    ""
+
+describe "portal appstore and management v1 controllers":
+    it "serves live catalog data and escapes HTML query parameters":
+        var params: Dict<text, text> = {}
+        params["q"] = "<script>alert(1)</script>"
+        val res = action_packages_index(_ctx("/packages", params, [], ""))
+        expect(res.status).to_equal(200)
+        expect(res.body).to_contain("&lt;script&gt;")
+        expect(res.body.contains("<script>alert(1)</script>")).to_be(false)
+
+        val api_res = action_api_packages_index(_ctx("/api/v1/packages", {"per_page": "999"}, [], ""))
+        expect(api_res.status).to_equal(200)
+        expect(api_res.body).to_contain("\"per_page\":100")
+        expect(api_res.body).to_contain("simple-web-server")
+
+        val show_res = action_api_packages_show(_ctx("/api/v1/packages/redis-server", {"name": "redis-server"}, [], ""))
+        expect(show_res.status).to_equal(200)
+        expect(show_res.body).to_contain("simple-redis")
+
+        val appstore_res = action_api_appstore_catalog(_ctx("/api/v1/appstore/catalog", {"kind": "lib"}, [], ""))
+        expect(appstore_res.status).to_equal(200)
+        expect(appstore_res.body).to_contain("std-core")
+
+        val html_res = action_appstore_index(_ctx("/appstore", {}, [], ""))
+        expect(html_res.status).to_equal(200)
+        expect(html_res.body).to_contain("Simple Web Server")
+
+        val detail_res = action_packages_show(_ctx("/packages/redis-server", {"name": "redis-server"}, [], ""))
+        expect(detail_res.status).to_equal(200)
+        expect(detail_res.body).to_contain("redis-server")
+        expect(detail_res.body).to_contain("RESP-compatible")
+
+    it "enforces ETag If-Match, Idempotency-Key 409, bounded limit, and secret redaction":
+        val root = secure_temp_dir("/tmp", "portal-mgmt-test-").unwrap()
+        val svc_dir = "{root}/services"
+        val sites_dir = "{root}/sites"
+        service_register(svc_dir, builtin_catalog_find("redis-server").unwrap(), "/bin/redis", "redis-server").unwrap()
+        web_mount_install(sites_dir, builtin_catalog_find("simple-web-server").unwrap(), "simple-web-server").unwrap()
+
+        expect(redact_secret_text("Bearer super-secret-token")).to_equal("[REDACTED]")
+        expect(action_management_capabilities(_ctx("/management/v1/capabilities", {}, [], "")).status).to_equal(200)
+
+        val list_res = action_management_services_index(_ctx("/management/v1/services", {"services_dir": svc_dir, "limit": "500"}, [], ""))
+        expect(list_res.status).to_equal(200)
+        expect(list_res.body).to_contain("\"limit\":100")
+
+        val show_res = action_management_services_show(_ctx("/management/v1/services/simple-redis", {"services_dir": svc_dir, "key": "simple-redis"}, [], ""))
+        expect(show_res.status).to_equal(200)
+        val etag = _hdr(show_res.headers, "ETag")
+        expect(etag.len() > 2).to_be(true)
+
+        # Stale If-Match rejected with 412
+        val stale_plan = action_management_plans_create(_ctx("/management/v1/plans", {"services_dir": svc_dir, "key": "simple-redis", "action": "restart"}, [("If-Match", "\"stale\"")], ""))
+        expect(stale_plan.status).to_equal(412)
+
+        # Matching If-Match succeeds
+        val ok_plan = action_management_plans_create(_ctx("/management/v1/plans", {"services_dir": svc_dir, "key": "simple-redis", "action": "restart"}, [("If-Match", etag)], ""))
+        expect(ok_plan.status).to_equal(200)
+
+        # Idempotency-Key replay vs conflict 409
+        val op1 = action_management_operations_create(_ctx("/management/v1/operations", {"services_dir": svc_dir, "plan_digest": "d1"}, [("Idempotency-Key", "k1")], "body-a"))
+        expect(op1.status).to_equal(202)
+        val op1_replay = action_management_operations_create(_ctx("/management/v1/operations", {"services_dir": svc_dir, "plan_digest": "d1"}, [("Idempotency-Key", "k1")], "body-a"))
+        expect(op1_replay.status).to_equal(202)
+        expect(op1_replay.body).to_contain("\"replayed\":true")
+        val op1_conflict = action_management_operations_create(_ctx("/management/v1/operations", {"services_dir": svc_dir, "plan_digest": "d2"}, [("Idempotency-Key", "k1")], "body-b"))
+        expect(op1_conflict.status).to_equal(409)
+
+        val sites_res = action_management_sites_index(_ctx("/management/v1/sites", {"sites_dir": sites_dir}, [], ""))
+        expect(sites_res.status).to_equal(200)
+        expect(sites_res.body).to_contain("simple-web-server")
+        dir_remove_all(root)

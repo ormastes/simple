@@ -69,7 +69,6 @@ fn _count_leading_spaces(line: text) -> i64:
 
 fn _split_comment_outside_quotes(raw: text) -> (text, text):
     var in_double = false
-    var in_single = false
     var escaped = false
     var i: i64 = 0
     val n = raw.byte_len()
@@ -86,15 +85,8 @@ fn _split_comment_outside_quotes(raw: text) -> (text, text):
                 in_double = false
             i = i + 1
             continue
-        if in_single:
-            if b == 39:
-                in_single = false
-            i = i + 1
-            continue
         if b == 34:
             in_double = true
-        elif b == 39:
-            in_single = true
         elif b == 35:
             val before = raw.slice(0, i)
             val comment = raw.slice(i, n)
@@ -104,7 +96,6 @@ fn _split_comment_outside_quotes(raw: text) -> (text, text):
 
 fn _find_colon_outside_quotes(raw: text) -> i64:
     var in_double = false
-    var in_single = false
     var escaped = false
     var i: i64 = 0
     val n = raw.byte_len()
@@ -121,15 +112,8 @@ fn _find_colon_outside_quotes(raw: text) -> i64:
                 in_double = false
             i = i + 1
             continue
-        if in_single:
-            if b == 39:
-                in_single = false
-            i = i + 1
-            continue
         if b == 34:
             in_double = true
-        elif b == 39:
-            in_single = true
         elif b == 58:
             return i
         i = i + 1
@@ -198,7 +182,54 @@ pub fn sdn_lossless_index_lines_v1(source: text) -> Result<[SdnSpanLineV1], text
         idx = idx + 1
     Ok(out)
 
+fn _contains_crlf(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 10 or b == 13:
+            return true
+        i = i + 1
+    false
+
+fn _is_valid_patch_key(key: text) -> bool:
+    val n = key.byte_len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = key.byte_at(i) & 0xFF
+        if b <= 32 or b == 127 or b == 34 or b == 35 or b == 44 or b == 58 or b == 61 or b == 91 or b == 93 or b == 123 or b == 124 or b == 125:
+            return false
+        i = i + 1
+    true
+
+fn _is_valid_patch_scalar(scalar: text) -> bool:
+    if _contains_crlf(scalar):
+        return false
+    val (body, comment) = _split_comment_outside_quotes(scalar)
+    if comment != "":
+        return false
+    val n = body.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = body.byte_at(i) & 0xFF
+        if (b < 32 and b != 9) or b == 127:
+            return false
+        i = i + 1
+    true
+
+fn _spaces(n: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < n:
+        parts.push(" ")
+        i = i + 1
+    parts.join("")
+
 fn _apply_set_scalar(lines: [text], indexed: [SdnSpanLineV1], path: text, rendered_scalar: text) -> Result<([text], bool), text>:
+    if not _is_valid_patch_scalar(rendered_scalar):
+        return Err("SDN_PATCH_INVALID_SCALAR:control or comment char not allowed")
     for item in indexed:
         if item.path == path:
             if item.raw_value == rendered_scalar:
@@ -222,6 +253,10 @@ fn _apply_set_scalar(lines: [text], indexed: [SdnSpanLineV1], path: text, render
     Err("SDN_PATCH_PATH_NOT_FOUND:" + path)
 
 fn _apply_insert_child(lines: [text], indexed: [SdnSpanLineV1], parent_path: text, key: text, rendered_scalar: text) -> Result<([text], bool), text>:
+    if not _is_valid_patch_key(key):
+        return Err("SDN_PATCH_INVALID_KEY:" + key)
+    if not _is_valid_patch_scalar(rendered_scalar):
+        return Err("SDN_PATCH_INVALID_SCALAR:control or comment char not allowed")
     val target_path = if parent_path == "": key else: parent_path + "." + key
     for existing in indexed:
         if existing.path == target_path:
@@ -253,11 +288,7 @@ fn _apply_insert_child(lines: [text], indexed: [SdnSpanLineV1], parent_path: tex
                 insert_after = line_idx
             if item.indent > parent_indent and child_indent == parent_indent + 2:
                 child_indent = item.indent
-    var pad = ""
-    var p: i64 = 0
-    while p < child_indent:
-        pad = pad + " "
-        p = p + 1
+    val pad = _spaces(child_indent)
     val new_line = pad + key + ": " + rendered_scalar
     var next_lines: [text] = []
     var li: i64 = 0
@@ -294,16 +325,46 @@ fn _apply_remove_key(lines: [text], indexed: [SdnSpanLineV1], path: text) -> Res
         li = li + 1
     Ok((next_lines, true))
 
+fn _index_lines_unchecked_v1(lines: [text]) -> [SdnSpanLineV1]:
+    var result: [SdnSpanLineV1] = []
+    var stack_indent: [i64] = []
+    var stack_keys: [text] = []
+    var li: i64 = 0
+    while li < lines.len():
+        val raw_line = lines[li]
+        val (body, _comment) = _split_comment_outside_quotes(raw_line)
+        val trimmed = body.trim()
+        if trimmed != "":
+            val indent = _count_leading_spaces(body)
+            val colon = _find_colon_outside_quotes(body)
+            if colon > 0:
+                val key = body.slice(0, colon).trim()
+                val raw_value = body.slice(colon + 1, body.byte_len()).trim()
+                while stack_indent.len() > 0 and stack_indent[stack_indent.len() - 1] >= indent:
+                    stack_indent.pop()
+                    stack_keys.pop()
+                stack_indent.push(indent)
+                stack_keys.push(key)
+                result.push(SdnSpanLineV1(
+                    path: stack_keys.join("."),
+                    line_no: li + 1,
+                    indent: indent,
+                    key: key,
+                    raw_value: raw_value
+                ))
+        li = li + 1
+    result
+
 pub fn sdn_lossless_preview_v1(source: text, ops: [SdnLosslessPatchOpV1]) -> Result<text, text>:
-    val _init_index = sdn_lossless_index_lines_v1(source)?
+    if ops.len() > 4096:
+        return Err("SDN_PATCH_TOO_MANY_OPS:limit=4096")
+    var indexed = sdn_lossless_index_lines_v1(source)?
     if ops.len() == 0:
         return Ok(source)
     val (orig_lines, eol, had_trailing) = _split_lines_preserve_eol(source)
     var cur_lines = orig_lines
     var any_changed = false
     for op in ops:
-        val cur_text = _join_lines_preserve_eol(cur_lines, eol, had_trailing)
-        val indexed = sdn_lossless_index_lines_v1(cur_text)?
         val step_res = match op.kind:
             case SdnPatchKindV1.SetScalar:
                 _apply_set_scalar(cur_lines, indexed, op.path, op.rendered_scalar)?
@@ -314,6 +375,7 @@ pub fn sdn_lossless_preview_v1(source: text, ops: [SdnLosslessPatchOpV1]) -> Res
         cur_lines = step_res.0
         if step_res.1:
             any_changed = true
+            indexed = _index_lines_unchecked_v1(cur_lines)
     if not any_changed:
         return Ok(source)
     val final_text = _join_lines_preserve_eol(cur_lines, eol, had_trailing)

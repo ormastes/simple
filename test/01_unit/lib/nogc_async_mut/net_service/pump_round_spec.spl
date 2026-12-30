@@ -1,0 +1,208 @@
+"""
+## Purpose and audience
+Purpose: Prove what one round of the service pump takes from its listener and when its login entries are stored.
+Audience: maintainers of net_service.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.io_runtime.{file_delete, file_read}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit, svc_audit_lost, svc_audit_open, svc_audit_sync, svc_audit_waiting}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcSession}
+use std.nogc_async_mut.security.audit_chain.{audit_chain_init, audit_chain_verify}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+
+# Appending to it succeeds and fsync answers EINVAL.
+val NO_SYNC: text = "/dev/null"
+
+var _ends: [text] = []
+var _log: text = ""
+
+# "L" logs in, anything else is only answered.
+fn answer(data: [u8]) -> [SvcAction]:
+    if data[0] == 76u8: [SvcAction.Authenticated("alice"), SvcAction.Send(data)] else: [SvcAction.Send(data)]
+
+fn new_session(slot: i64) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: [],
+        on_bytes: \data, now: answer(data),
+        on_sent: \bytes, queued, now: [],
+        on_deadline: \why, now: [],
+        on_child: \event, now: [],
+        on_password: \job, answer, now: [],
+        on_close: \reason, now: _ends.push(reason),
+        pending_frame_bytes: \: 0
+    )
+
+fn pump_with(limits: SvcLimits) -> ServicePump:
+    _log = "/tmp/net_service_round_{time_now_unix_micros()}.log"
+    _ends.clear()
+    expect(svc_audit_open(_log, true).is_ok()).to_equal(true)
+    var pump = ServicePump.new("round", limits,
+        server_lifecycle_v1_new("round", server_lifecycle_default_quota()), new_session)
+    expect(pump.listen("127.0.0.1:0", 0).is_ok()).to_equal(true)
+    pump
+
+fn limits_of(all: i64, one_address: i64) -> SvcLimits:
+    var limits = svc_limits_default()
+    limits.max_connections = all
+    limits.max_connections_per_peer = one_address
+    limits
+
+fn clients(pump: ServicePump, count: i64) -> [TcpStream]:
+    var out: [TcpStream] = []
+    for i in 0..count:
+        match TcpStream.connect(pump.listener_addr(1)):
+            case Ok(stream): out.push(stream)
+            case Err(e): panic("no connection: {e.message}")
+    out
+
+# What the client gets: its bytes, or "" when the server closed.
+fn reply(stream: TcpStream) -> [u8]:
+    match stream.read(16):
+        case Ok(bytes): bytes
+        case Err(_): []
+
+fn event(action: text) -> SvcAuditEvent:
+    SvcAuditEvent(service: "s", peer_addr: "", principal: "", action: action, target: "", outcome: "ok", reason: "")
+
+describe "one round of the pump":
+    it "takes every waiting connection, up to 64":
+        val pump = pump_with(limits_of(200, 200))
+        val some = clients(pump, 70)
+        pump.run_once(64, 1000)
+        expect(pump.core.active).to_equal(64)
+        pump.run_once(64, 1000)
+        expect(pump.core.active).to_equal(70)
+        file_delete(_log)
+
+    it "takes no more connections than it may process results":
+        val pump = pump_with(limits_of(200, 200))
+        val some = clients(pump, 12)
+        pump.run_once(5, 1000)
+        expect(pump.core.active).to_equal(5)
+        file_delete(_log)
+
+    it "keeps max_connections and refuses one waiting client per round, as before":
+        val pump = pump_with(limits_of(4, 200))
+        val some = clients(pump, 8)
+        pump.run_once(64, 1000)
+        expect(pump.core.active).to_equal(4)
+        expect(file_read(_log)).to_equal("")
+        pump.run_once(64, 1000)
+        expect(pump.core.active).to_equal(4)
+        expect(file_read(_log).split("max_connections").len()).to_equal(2)
+        # One leaves: the next in the queue gets its place.
+        some[0].close()
+        pump.run_once(1, 1000)
+        for i in 0..3:
+            pump.run_once(64, 100)
+        expect(pump.core.active <= 4).to_equal(true)
+        file_delete(_log)
+
+    it "keeps the limit of one address within a round":
+        val pump = pump_with(limits_of(200, 3))
+        val some = clients(pump, 6)
+        pump.run_once(64, 1000)
+        expect(pump.core.active).to_equal(3)
+        expect(file_read(_log).split("max_connections_per_peer").len()).to_equal(2)
+        file_delete(_log)
+
+describe "login entries":
+    it "are stored in the round of the login, before the answer":
+        val pump = pump_with(limits_of(200, 200))
+        val some = clients(pump, 5)
+        for stream in some:
+            expect(stream.write([76u8]).is_ok()).to_equal(true)
+        pump.run_once(64, 1000)
+        pump.run_once(64, 1000)
+        expect(audit_chain_verify(_log)).to_equal(5)
+        pump.run_once(64, 1000)
+        for stream in some:
+            expect(reply(stream)).to_equal([76u8])
+        file_delete(_log)
+
+    it "that cannot be synced end their connections without an answer, and only those":
+        val pump = pump_with(limits_of(200, 200))
+        val some = clients(pump, 5)
+        pump.run_once(64, 1000)
+        expect(audit_chain_init(NO_SYNC, true).is_ok()).to_equal(true)
+        for i in 0..5:
+            expect(some[i].write([if i == 4: 69u8 else: 76u8]).is_ok()).to_equal(true)
+        # Not a failed round: a stranger's login must not end the server.
+        expect(pump.run_once(64, 1000).is_ok()).to_equal(true)
+        expect(pump.audit_trouble()).to_contain("fsync failed")
+        expect(pump.audit_trouble()).to_equal("")
+        expect(_ends).to_equal(["audit_failed", "audit_failed", "audit_failed", "audit_failed"])
+        expect(pump.run_once(64, 1000).is_ok()).to_equal(true)
+        for i in 0..4:
+            expect(reply(some[i])).to_equal([])
+        expect(reply(some[4])).to_equal([69u8])
+        # Still failing: closed again, but told once.
+        val another = clients(pump, 1)[0]
+        pump.run_once(64, 1000)
+        expect(another.write([76u8]).is_ok()).to_equal(true)
+        expect(pump.run_once(64, 1000).is_ok()).to_equal(true)
+        expect(pump.audit_trouble()).to_equal("")
+        expect(_ends.len()).to_equal(5)
+        # The server goes on when the disk does.
+        expect(audit_chain_init(_log, true).is_ok()).to_equal(true)
+        val next = clients(pump, 1)[0]
+        pump.run_once(64, 1000)
+        expect(next.write([76u8]).is_ok()).to_equal(true)
+        expect(pump.run_once(64, 1000).is_ok()).to_equal(true)
+        pump.run_once(64, 1000)
+        expect(reply(next)).to_equal([76u8])
+        file_delete(_log)
+
+    it "about refused strangers that cannot be stored do not fail the round, and are counted in the log later":
+        var pump = pump_with(limits_of(1, 5))
+        val taken = clients(pump, 1)[0]
+        expect(pump.run_once(64, 1000).is_ok()).to_equal(true)
+        audit_chain_init(NO_SYNC, true)
+        val refused = clients(pump, 2)
+        for _ in 0..3:
+            expect(pump.run_once(64, 200).is_ok()).to_equal(true)
+        expect(svc_audit_lost()).to_equal(2)
+        expect(pump.audit_trouble()).to_contain("fsync failed")
+        expect(pump.audit_trouble()).to_equal("")
+        # The log works again: the next entry follows the one about the lost.
+        expect(audit_chain_init(_log, true).is_ok()).to_equal(true)
+        val another = clients(pump, 1)
+        expect(pump.run_once(64, 1000).is_ok()).to_equal(true)
+        expect(svc_audit_lost()).to_equal(0)
+        val log = file_read(_log)
+        expect(log).to_contain("reason=lost:2%20since:")
+        expect(log.index_of("lost:2") < log.index_of("max_connections")).to_equal(true)
+        expect(audit_chain_verify(_log)).to_equal(2)
+        expect(_ends).to_equal([])
+        file_delete(_log)
+
+describe "svc_audit_waiting":
+    it "keeps the order of the chain, and svc_audit takes the waiting entries to the disk with it":
+        val path = "/tmp/net_service_waiting_{time_now_unix_micros()}.log"
+        expect(svc_audit_open(path, true).is_ok()).to_equal(true)
+        expect(svc_audit_waiting(event("one"), 1).is_ok()).to_equal(true)
+        expect(svc_audit(event("two"), 2).is_ok()).to_equal(true)
+        # Nothing waits: no sync is made, so the missing file is not noticed.
+        val log = file_read(path)
+        file_delete(path)
+        expect(svc_audit_sync(3).is_ok()).to_equal(true)
+        expect(log.index_of("one") < log.index_of("two")).to_equal(true)
+
+    it "is not forgotten when the sync of a later entry failed":
+        val path = "/tmp/net_service_lost_{time_now_unix_micros()}.log"
+        expect(svc_audit_open(path, true).is_ok()).to_equal(true)
+        audit_chain_init(NO_SYNC, true)
+        expect(svc_audit_waiting(event("one"), 1).is_ok()).to_equal(true)
+        expect(svc_audit(event("two"), 2).is_err()).to_equal(true)
+        expect(svc_audit_sync(3).is_err()).to_equal(true)
+        expect(svc_audit_lost()).to_equal(2)
+        # Told once: what comes later is not blamed for it.
+        expect(svc_audit_sync(3).is_ok()).to_equal(true)
+        file_delete(path)

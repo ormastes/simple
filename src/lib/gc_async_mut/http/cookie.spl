@@ -2,23 +2,48 @@
 #
 # Provides cookie parsing and building functionality.
 
-use std.gc_async_mut.http.common
-
 # ============================================================================
 # Cookie Parsing
 # ============================================================================
 
+fn _has_cookie_ctl_or_semi(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = (s.byte_at(i) as i64) & 0xff
+        # Reject NUL, CR, LF, ';'
+        if b == 0 or b == 10 or b == 13 or b == 59:
+            return true
+        i = i + 1
+    false
+
+fn _is_invalid_cookie_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return true
+    var i = 0
+    while i < n:
+        val b = (name.byte_at(i) as i64) & 0xff
+        # Reject NUL, HTAB, CR, LF, SP, ';', '='
+        if b == 0 or b == 9 or b == 10 or b == 13 or b == 32 or b == 59 or b == 61:
+            return true
+        i = i + 1
+    false
+
 # Parse Cookie header into list of (name, value) tuples
 # Example: "session=abc123; user=alice" -> [("session", "abc123"), ("user", "alice")]
 pub fn parse_cookie_header(header: text) -> list:
-    val pairs = header.split("; ")
+    if header.trim().byte_len() == 0:
+        return []
+    val pairs = header.split(";")
     var cookies = []
 
     var i = 0
     while i < pairs.length():
-        val pair = pairs[i]
-        val cookie = parse_cookie_pair(pair)
-        cookies.push(cookie)
+        val pair = pairs[i].trim()
+        if pair.byte_len() > 0:
+            val cookie = parse_cookie_pair(pair)
+            cookies.push(cookie)
         i = i + 1
 
     return cookies
@@ -38,6 +63,8 @@ pub fn parse_cookie_pair(pair: text) -> tuple:
 # Build cookie string with options
 # options: (max_age, path, domain, secure, http_only, same_site)
 pub fn build_cookie(name: text, value: text, options: tuple) -> text:
+    if _is_invalid_cookie_name(name) or _has_cookie_ctl_or_semi(value):
+        return ""
     var parts: [text] = [name + "=" + value]
 
     # Add Max-Age if specified
@@ -48,12 +75,14 @@ pub fn build_cookie(name: text, value: text, options: tuple) -> text:
     # Add Path if specified
     val path = options[1]
     if path != nil:
-        parts.push("Path=" + path)
+        if not _has_cookie_ctl_or_semi(path):
+            parts.push("Path=" + path)
 
     # Add Domain if specified
     val domain = options[2]
     if domain != nil:
-        parts.push("Domain=" + domain)
+        if not _has_cookie_ctl_or_semi(domain):
+            parts.push("Domain=" + domain)
 
     # Add Secure if true
     val secure = options[3]
@@ -68,26 +97,27 @@ pub fn build_cookie(name: text, value: text, options: tuple) -> text:
     # Add SameSite if specified
     val same_site = options[5]
     if same_site != nil:
-        parts.push("SameSite=" + same_site)
+        if not _has_cookie_ctl_or_semi(same_site):
+            parts.push("SameSite=" + same_site)
 
     return parts.join("; ")
 
 # Parse Set-Cookie header into tuple
 # Returns: (name, value, options)
 pub fn parse_set_cookie(header: text) -> tuple:
-    val parts = header.split("; ")
+    val parts = header.split(";")
 
     if parts.length() == 0:
         return ("", "", nil)
 
     # First part is name=value
-    val first = parts[0]
+    val first = parts[0].trim()
     val cookie = parse_cookie_pair(first)
     val name = cookie[0]
     val value = cookie[1]
 
     # Parse options
-    var max_age = nil
+    var max_age: i64? = nil
     var path = nil
     var domain = nil
     var secure = false
@@ -96,7 +126,7 @@ pub fn parse_set_cookie(header: text) -> tuple:
 
     var i = 1
     while i < parts.length():
-        val part = parts[i]
+        val part = parts[i].trim()
 
         if part == "Secure":
             secure = true
@@ -110,7 +140,8 @@ pub fn parse_set_cookie(header: text) -> tuple:
                     val opt_value = part.substring(eq_pos + 1, part.byte_len())
 
                     if opt_name == "Max-Age":
-                        max_age = common.parse_int(opt_value)
+                        if val seconds = opt_value.parse_int():
+                            max_age = seconds
                     else:
                         if opt_name == "Path":
                             path = opt_value

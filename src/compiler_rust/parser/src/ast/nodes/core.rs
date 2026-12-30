@@ -614,12 +614,14 @@ pub enum Expr {
         callee: Box<Expr>,
         args: Vec<Argument>,
     },
-    /// CUDA kernel launch: kernel<<<grid: (gx,gy,gz), block: (bx,by,bz)>>>(args)
+    /// CUDA kernel launch: kernel<<<grid: (gx,gy,gz), block: (bx,by,bz)[, stream: s][, shared: n]>>>(args)
     /// Desugars to a regular Call in interpreter mode.
     KernelLaunch {
         kernel: Box<Expr>,
         grid: Box<Expr>,
         block: Box<Expr>,
+        stream: Option<Box<Expr>>,
+        shared: Option<Box<Expr>>,
         args: Vec<Argument>,
     },
     MethodCall {
@@ -996,9 +998,8 @@ impl Argument {
 pub enum FStringPart {
     Literal(String),
     Expr(Expr),
-    /// Expression with format specifier: {expr:spec}
-    /// e.g., {pi:.2f}, {count:05d}, {name:>20}
-    ExprWithFormat(Expr, String),
+    /// Debug interpolation `{expr:?}` (Simple's only supported format spec).
+    DebugExpr(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq)]

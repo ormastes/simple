@@ -9,7 +9,7 @@ use compiler.core.interpreter.eval.{eval_block, eval_expr, eval_set_error}
 use compiler.core.interpreter.eval.{eval_caller_file, type_check_value, val_is_boxed_enum}
 use compiler.core.interpreter.eval_units.{eval_unit_method, val_is_unit}
 use compiler.core.interpreter.eval_stmts.{eval_stmt}
-use compiler.core.interpreter.eval_tables.{enum_table_lookup, func_module_namespace_lookup, func_resolve_module_member_for_caller, func_table_lookup, struct_table_lookup}
+use compiler.core.interpreter.eval_tables.{enum_table_lookup_in, func_module_namespace_lookup, func_resolve_module_member_for_caller, func_table_lookup, struct_table_lookup}
 use compiler.core.interpreter.eval_tables.{func_table_lookup_owned, struct_decl_is_shared_name, struct_decl_owner, struct_resolve_for_caller, struct_resolve_module_member_for_caller, struct_member_decl, struct_decl_name_for}
 use compiler.core.types.{TYPE_I16, TYPE_I32, TYPE_I8, TYPE_U16, TYPE_U32}
 use compiler.core.types.{TYPE_U64, TYPE_U8, TYPE_NAMED_BASE, named_generic_instance_index, named_generic_instance_base, named_generic_instance_arg_tags, type_tag_name, is_array_generic_tag, array_generic_tag_to_id, array_generic_type_get_elem}
@@ -55,53 +55,48 @@ pub fn parse_float_text(s: text) -> f64:
     var result: f64 = 0.0
     var negative = false
     var i = 0
+    val n = s.byte_len()
     # Handle sign
-    if s.len() > 0 and s[0] == "-":
+    if n > 0 and s.byte_at(0) == 45:
         negative = true
         i = 1
-    elif s.len() > 0 and s[0] == "+":
+    elif n > 0 and s.byte_at(0) == 43:
         i = 1
     # Parse integer part
-    while i < s.len():
-        val c = s[i]
-        if c == ".": break
-        if c == "e" or c == "E": break
-        if c != "_":
-            val d = char_digit(c)
-            if d >= 0.0:
-                result = result * 10.0 + d
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 46: break
+        if b == 101 or b == 69: break
+        if b != 95 and b >= 48 and b <= 57:
+            result = result * 10.0 + ((b - 48) as f64)
         i = i + 1
     # Parse fractional part
-    if i < s.len() and s[i] == ".":
+    if i < n and s.byte_at(i) == 46:
         i = i + 1
         var frac: f64 = 0.0
         var frac_div: f64 = 1.0
-        while i < s.len():
-            val c = s[i]
-            if c == "e" or c == "E": break
-            if c != "_":
-                val d = char_digit(c)
-                if d >= 0.0:
-                    frac = frac * 10.0 + d
-                    frac_div = frac_div * 10.0
+        while i < n:
+            val b = s.byte_at(i)
+            if b == 101 or b == 69: break
+            if b != 95 and b >= 48 and b <= 57:
+                frac = frac * 10.0 + ((b - 48) as f64)
+                frac_div = frac_div * 10.0
             i = i + 1
         result = result + frac / frac_div
     # Parse exponent
-    if i < s.len() and (s[i] == "e" or s[i] == "E"):
+    if i < n and (s.byte_at(i) == 101 or s.byte_at(i) == 69):
         i = i + 1
         var exp_neg = false
-        if i < s.len() and s[i] == "-":
+        if i < n and s.byte_at(i) == 45:
             exp_neg = true
             i = i + 1
-        elif i < s.len() and s[i] == "+":
+        elif i < n and s.byte_at(i) == 43:
             i = i + 1
         var exp_val: f64 = 0.0
-        while i < s.len():
-            val c = s[i]
-            if c != "_":
-                val d = char_digit(c)
-                if d >= 0.0:
-                    exp_val = exp_val * 10.0 + d
+        while i < n:
+            val b = s.byte_at(i)
+            if b != 95 and b >= 48 and b <= 57:
+                exp_val = exp_val * 10.0 + ((b - 48) as f64)
             i = i + 1
         var power: f64 = 1.0
         var ei = 0
@@ -627,7 +622,7 @@ pub fn eval_method_call(eid: i64) -> i64:
                 return ns_ctor_res
             eval_set_error("undefined namespace member: " + type_name + "." + method_name)
             return -1
-        val enum_variants = enum_table_lookup(type_name)
+        val enum_variants = enum_table_lookup_in(eval_caller_file(), type_name)
         if enum_variants != "":
             val variant_list = enum_variants.split(",")
             var is_variant = false
@@ -1322,6 +1317,24 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
                 return val_make_bool(true)
         return val_make_bool(true)
 
+    if method_name == "count":
+        if arg_eids.len() != 1:
+            eval_set_error("type error: count takes a predicate function; pass a function such as `\\x: x == value`")
+            return -1
+        val fn_vid = eval_expr(arg_eids[0])
+        if eval_post_call_trap_active(): return -1
+        if not val_is_function(fn_vid):
+            eval_set_error("type error: count takes a predicate function, not a value; pass a function such as `\\x: x == value`")
+            return -1
+        val fn_decl = val_get_func_decl(fn_vid)
+        var count_acc: i64 = 0
+        for item in elements:
+            val ok = eval_method_with_args(fn_decl, [item], [], [])
+            if eval_post_call_trap_active(): return -1
+            if val_is_truthy(ok):
+                count_acc = count_acc + 1
+        return val_make_int(count_acc)
+
     if method_name == "enumerate":
         var enum_result: [i64] = []
         var enum_i: i64 = 0
@@ -1418,6 +1431,28 @@ fn eval_forward_struct_field_write(base_place: InterpreterValuePlace, base_val: 
         return -1
     store_val
 
-export eval_forward_struct_field_read, eval_forward_struct_field_read_at_place, eval_forward_struct_field_write
+fn eval_struct_eq_dunder(op: i64, left: i64, right: i64) -> i64:
+    if op != 80 and op != 81:
+        return -2
+    if val_is_nil(right):
+        return -2
+    if _struct_accessor_owner_type(left) == "":
+        return -2
+    if op == 81:
+        val ne_decl = _find_struct_accessor_decl(left, "__ne__", 2)
+        if ne_decl >= 0:
+            val ne_res = eval_method_with_args(ne_decl, [left, right], [], [])
+            if eval_post_call_trap_active(): return -1
+            return ne_res
+    val eq_decl = _find_struct_accessor_decl(left, "__eq__", 2)
+    if eq_decl < 0:
+        return -2
+    val eq_res = eval_method_with_args(eq_decl, [left, right], [], [])
+    if eval_post_call_trap_active(): return -1
+    if op == 81:
+        return val_make_bool(not val_is_truthy(eq_res))
+    eq_res
+
+export eval_forward_struct_field_read, eval_forward_struct_field_read_at_place, eval_forward_struct_field_write, eval_struct_eq_dunder
 
 # ===== Text Methods =====

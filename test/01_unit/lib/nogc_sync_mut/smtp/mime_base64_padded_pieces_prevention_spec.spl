@@ -1,0 +1,54 @@
+# @cover src/lib/nogc_sync_mut/smtp/mime_decode.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: mime_base64_of_several_padded_pieces_keeps_only_the_first_2026-12-25
+"""
+# MIME multi-piece padded base64 decoding (prevention)
+
+Guards single-pad, double-pad, mixed padded/unpadded pieces, whitespace within
+padding, multi-byte UTF-8 and ISO-8859-1 split across padded pieces, multipart
+attachments, and normal single-piece base64 payloads.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.smtp.mime_decode.{
+    mime_decode_header, mime_parse_message, mime_message_text
+}
+
+describe "mime_base64_of_several_padded_pieces_keeps_only_the_first_2026-12-25 prevention":
+    it "decodes single-pad, double-pad, and trailing unpadded pieces in encoded words":
+        # "AB" = QUI=, "CD" = Q0Q=, "E" = RQ==, "FGH" = RkdI
+        expect(mime_decode_header("=?utf-8?B?QUI=Q0Q=?=")).to_equal("ABCD")
+        expect(mime_decode_header("=?utf-8?B?QQ==QUI=Q0RF?=")).to_equal("AABCDE")
+        expect(mime_decode_header("=?utf-8?B?QQ= =QQ==?=")).to_equal("AA")
+
+    it "preserves multi-byte UTF-8 and ISO-8859-1 characters split across padded pieces":
+        # UTF-8 for U+00E9 ('é') is [0xC3, 0xA9] -> "ww==" + "qQ=="
+        expect(mime_decode_header("=?utf-8?B?ww==qQ==?=")).to_equal("é")
+        # ISO-8859-1 0xE9 -> "6Q=="
+        expect(mime_decode_header("=?iso-8859-1?B?6Q==6Q==?=")).to_equal("éé")
+
+    it "decodes multipart base64 bodies with mixed padded lines and normal single-piece bodies":
+        val raw =
+            "MIME-Version: 1.0\r\n" +
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n" +
+            "\r\n" +
+            "--b1\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Transfer-Encoding: base64\r\n" +
+            "\r\n" +
+            "QUI=\r\n" +
+            "Q0Q=\r\n" +
+            "RUZH\r\n" +
+            "--b1\r\n" +
+            "Content-Type: text/html; charset=utf-8\r\n" +
+            "Content-Transfer-Encoding: base64\r\n" +
+            "\r\n" +
+            "PHA+b2s8L3A+\r\n" +
+            "--b1--\r\n"
+        val msg = mime_parse_message(raw)
+        expect(mime_message_text(msg, "text/plain")).to_equal("ABCDEFG")
+        expect(mime_message_text(msg, "text/html")).to_equal("<p>ok</p>")
+
+    it "handles empty and padding-only base64 payloads without losing surrounding text":
+        expect(mime_decode_header("pre =?utf-8?B?====?= post")).to_equal("pre  post")
+        expect(mime_decode_header("=?utf-8?B?SGVsbG8=?=")).to_equal("Hello")

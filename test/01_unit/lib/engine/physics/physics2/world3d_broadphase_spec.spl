@@ -1,0 +1,157 @@
+# Purpose and audience: executable evidence for physics maintainers that the 3D
+# broadphase only removes pairs that cannot touch.
+# @req REQ-SSPEC-LIB
+"""
+# PhysicsWorld3D — sort-and-sweep broadphase
+
+`detect_contacts` tests only pairs whose rotation-aware bounds overlap.
+`detect_contacts_bruteforce` tests every pair and is the oracle: both must emit
+the same contacts in the same order, because the solver is order dependent.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_async_mut.engine.physics.broadphase.sweep3d.{SweepBroadphase3D}
+
+val BODIES: i64 = 30
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+# A small linear congruential generator; the state is held in a class so that
+# helpers can advance it.
+class Seeded:
+    state: i64
+
+    me unit() -> f64:
+        self.state = (self.state * 1103515245 + 12345) % 2147483648
+        (self.state as f64) / 2147483648.0
+
+    me range(lo: f64, hi: f64) -> f64:
+        lo + (hi - lo) * self.unit()
+
+# Every third body is static. Shapes cycle box, box, sphere, capsule, and each
+# body gets a random rotation, so all rotated-box pairings occur.
+fn seeded_world(mut rng: Seeded) -> PhysicsWorld3D:
+    var world = PhysicsWorld3D.create(default_physics_config_3d())
+    var i = 0
+    while i < BODIES:
+        val n = node(i + 1)
+        val x = rng.range(-2.5, 2.5)
+        val y = rng.range(-2.5, 2.5)
+        val z = rng.range(-2.5, 2.5)
+        if i % 3 == 0:
+            val _ = world.add_static_body(n, x, y, z)
+        else:
+            val _ = world.add_dynamic_body(n, x, y, z, 1.0)
+        val shape = i % 4
+        if shape < 2:
+            val _ = world.add_box_collider(n, rng.range(0.1, 2.5), rng.range(0.1, 0.8), rng.range(0.1, 0.8))
+        elif shape == 2:
+            val _ = world.add_sphere_collider(n, rng.range(0.2, 1.0))
+        else:
+            val _ = world.add_capsule_collider(n, rng.range(0.2, 0.5), rng.range(0.3, 1.0))
+        world.set_body_rotation_quat(n, rng.range(0.1, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0))
+        i = i + 1
+    world
+
+# Ordered text form of the current contacts, detailed enough to catch a swapped,
+# missing, extra or reordered pair.
+fn contact_log(world: PhysicsWorld3D) -> text:
+    var log = ""
+    var i = 0
+    while i < world.constraints.count:
+        val a = world.constraints.body_a[i]
+        val b = world.constraints.body_b[i]
+        val depth = world.constraints.penetration[i]
+        log = "{log}{a}-{b}:{depth};"
+        i = i + 1
+    log
+
+describe "PhysicsWorld3D broadphase":
+    it "emits the brute-force contacts in the brute-force order while the scene moves":
+        # @req REQ-SSPEC-LIB
+        step("Compare five random layouts of 30 mixed bodies")
+        var rng = Seeded(state: 20261229)
+        var world = seeded_world(rng)
+        var frame = 0
+        while frame < 5:
+            world.detect_contacts_bruteforce()
+            val expected = contact_log(world)
+            val expected_count = world.constraints.count
+            world.detect_contacts()
+            expect(contact_log(world)).to_equal(expected)
+            # control: a scene without contacts would prove nothing
+            expect(expected_count).to_be_greater_than(5)
+            val candidates = world.broadphase_candidate_count()
+            val all_pairs = BODIES * (BODIES - 1) / 2
+            print "frame {frame}: {candidates} candidates, {expected_count} contacts, {all_pairs} pairs"
+            expect(candidates >= expected_count).to_equal(true)
+            # oracle: 30 * 29 / 2 = 435; bounds must remove more than half
+            expect(candidates * 2 < 435).to_equal(true)
+            var i = 0
+            while i < BODIES:
+                world.set_body_position(node(i + 1), rng.range(-2.5, 2.5), rng.range(-2.5, 2.5), rng.range(-2.5, 2.5))
+                i = i + 1
+            frame = frame + 1
+
+    it "counts exactly the overlapping bounds and skips static pairs":
+        # @req REQ-SSPEC-LIB
+        step("Two touching static slabs, one ball on the first, one ball far away")
+        var world = PhysicsWorld3D.create(default_physics_config_3d())
+        val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+        val _ = world.add_box_collider(node(1), 1.0, 0.5, 1.0)
+        val _ = world.add_static_body(node(2), 1.5, 0.0, 0.0)
+        val _ = world.add_box_collider(node(2), 1.0, 0.5, 1.0)
+        val _ = world.add_dynamic_body(node(3), -0.5, 0.9, 0.0, 1.0)
+        val _ = world.add_sphere_collider(node(3), 0.5)
+        val _ = world.add_dynamic_body(node(4), 50.0, 0.0, 0.0, 1.0)
+        val _ = world.add_sphere_collider(node(4), 0.5)
+        world.detect_contacts()
+        # oracle: only slab 1 and ball 3 have overlapping bounds (ball x spans
+        # -1..0, slab 2 starts at 0.5); static-static is filtered out
+        expect(world.broadphase_candidate_count()).to_equal(1)
+        expect(world.constraints.count).to_equal(1)
+        expect(world.constraints.body_a[0]).to_equal(0)
+        expect(world.constraints.body_b[0]).to_equal(2)
+
+    it "bounds a beam by its rotated extent":
+        # @req REQ-SSPEC-LIB
+        step("Turn a 10 m beam upright and put a ball next to its raised end")
+        var world = PhysicsWorld3D.create(default_physics_config_3d())
+        val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+        val _ = world.add_box_collider(node(1), 5.0, 0.25, 0.25)
+        world.set_body_rotation_quat(node(1), 0.7071067811865476, 0.0, 0.0, 0.7071067811865476)
+        val _ = world.add_dynamic_body(node(2), 0.6, 4.5, 0.0, 1.0)
+        val _ = world.add_sphere_collider(node(2), 0.5)
+        world.detect_contacts()
+        # oracle: the beam now spans y -5..5 at x -0.25..0.25; 0.5 - 0.35 = 0.15 deep
+        expect(world.constraints.count).to_equal(1)
+        expect(world.constraints.penetration[0] > 0.1499999).to_equal(true)
+        expect(world.constraints.penetration[0] < 0.1500001).to_equal(true)
+        step("Move the ball beside the end the beam had before turning")
+        world.set_body_position(node(2), 4.5, 0.6, 0.0)
+        world.detect_contacts()
+        expect(world.broadphase_candidate_count()).to_equal(0)
+        expect(world.constraints.count).to_equal(0)
+
+describe "SweepBroadphase3D":
+    it "forgets bounds that were not pushed again":
+        # @req REQ-SSPEC-LIB
+        step("Sweep three overlapping bounds, then only two, then three again")
+        var sweep = SweepBroadphase3D.create()
+        for x in [2.0, 1.0, 0.0]:
+            sweep.push_bounds(true, x, 0.0, 0.0, 1.5, 1.0, 1.0)
+        # oracle: x ranges 0.5..3.5, -0.5..2.5 and -1.5..1.5 all overlap
+        expect(sweep.candidate_pairs().len()).to_equal(3)
+        sweep.clear_bounds()
+        for x in [2.0, 1.0]:
+            sweep.push_bounds(true, x, 0.0, 0.0, 1.5, 1.0, 1.0)
+        val two = sweep.candidate_pairs()
+        expect(two.len()).to_equal(1)
+        expect(two[0].0).to_equal(0)
+        expect(two[0].1).to_equal(1)
+        sweep.clear_bounds()
+        expect(sweep.candidate_pairs().len()).to_equal(0)

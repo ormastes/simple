@@ -2,6 +2,12 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 void* rt_struct_alloc(int64_t size);
 int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width);
@@ -40,8 +46,24 @@ static void* concurrent_free_worker(void* opaque) {
     return NULL;
 }
 
+#if !defined(_WIN32)
+/* An allocation that cannot be served stops the process with status 1. */
+static int struct_alloc_stops(int64_t size) {
+    pid_t child = fork();
+    if (child == 0) {
+        (void)!freopen("/dev/null", "w", stderr);
+        rt_struct_alloc(size);
+        _exit(3);
+    }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1;
+}
+#endif
+
 int main(void) {
-    assert(rt_struct_alloc(-1) == NULL);
+#if !defined(_WIN32)
+    assert(struct_alloc_stops(-1));
+#endif
     int64_t* empty = (int64_t*)rt_struct_alloc(0);
     assert(empty == NULL);
 

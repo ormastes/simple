@@ -1,6 +1,6 @@
 # #9247's origin check false-positives on the stage2 sanity SCV snapshot: "source declaration origin mismatches the symbol owner" poisons compiler.bootstrap_admission.p2_add (2026-11-17)
 
-**Status:** OPEN (metadata lane follow-up: #9247's declaration-origin check is
+Status: CLOSED (2026-12-27)
 over-strict for the sanity SCV snapshot, or the snapshot genuinely violates
 the new invariant)
 **Area:** stage2 candidate HIR lowering, declaration-origin tracking (#9247)

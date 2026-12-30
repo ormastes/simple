@@ -1,5 +1,3 @@
-# @tag:in-development
-# Tracks: doc/08_tracking/bug/local_skip_on_interpreter_shadow_discards_block_false_green_2026-08-17.md (helper now runs its block; failures are counted in-development skips, never green)
 # @cover src/lib/nogc_async_mut/async.spl 0%
 """
 ## Purpose and audience
@@ -15,7 +13,9 @@ Purpose: the behavior asserted in this spec  Audience: engineers reading this sp
 
 Covers the behavior asserted here; platform-specific behavior is out of scope.
 """
-use std.spec.step
+use std.spec.{describe, it, expect, step}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
 
 # doc-path: doc/01_research/local/async_driver_echo_spec.md
 # doc-path: doc/03_plan/sys_test/async_driver_echo_spec.md
@@ -41,26 +41,65 @@ driver correctly processes bidirectional data streams without data loss.
 # **Category:** Runtime
 # **Status:** In Progress
 # **Design:** doc/05_design/async_io_nginx_perf_optimization.md
-#
-# NOTE: IoDriver requires rt_driver_create FFI function which is not
-# available in interpreter mode. Tests skip in interpreter mode.
 
+fn echo_wait(driver: IoDriver, ops: [i64]) -> [i64]:
+    """The result of each operation in `ops`; -1 for one that never completed."""
+    var results: [i64] = []
+    for op in ops:
+        results.push(-1)
+    var round = 0
+    while round < 50 and results.contains(-1):
+        for done in driver.poll(8, 100):
+            val at = ops.index_of(done.id)
+            if at >= 0:
+                results[at] = done.result
+        round = round + 1
+    results
 
-fn skip_on_interpreter(name: text, block: fn()):
-    block()
+fn echo_receive(driver: IoDriver, fd: i64) -> text:
+    """The text of one receive on `fd`; "" when none completes."""
+    val op = driver.submit_recv(fd, 64)
+    var round = 0
+    while round < 50:
+        val count = driver.poll_count(8, 100)
+        var i = 0
+        while i < count:
+            if driver.poll_id(i) == op:
+                return driver.poll_data(i)
+            i = i + 1
+        round = round + 1
+    ""
 
 describe "IoDriver Echo Integration":
-    it "skips echo tests in interpreter mode":
-        step("Verify: skips echo tests in interpreter mode")
+    it "driver can be created for network use":
+        step("Create a driver for sockets")
         # @req: REQ-SSPEC-LOCAL-001
-        var compiled_block_ran = false
-        skip_on_interpreter "driver can be created for network use":
-            compiled_block_ran = true
-            print "Would test IoDriver.with_depth(512)"
-        skip_on_interpreter "submit_accept returns valid op_id":
-            compiled_block_ran = true
-            print "Would test driver.submit_accept()"
-        skip_on_interpreter "submit_connect returns valid op_id":
-            compiled_block_ran = true
-            print "Would test driver.submit_connect()"
-        expect(compiled_block_ran).to_equal(false)
+        var driver = IoDriver.with_depth(512)
+        expect(driver.flush()).to_equal(0)
+        driver.close()
+
+    it "submits an accept and a connect and completes both":
+        step("Connect to a loopback listener through the driver")
+        # @req: REQ-SSPEC-LOCAL-001
+        var listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val address = listener.local_addr().unwrap()
+        var driver = IoDriver.with_depth(512)
+        val accept_op = driver.submit_accept(listener.fd)
+        val connect_op = driver.submit_connect(0, address, 0)
+        expect(accept_op).to_equal(1)
+        expect(connect_op).to_equal(2)
+        val fds = echo_wait(driver, [accept_op, connect_op])
+        expect(fds[0]).to_be_greater_than(0)
+        expect(fds[1]).to_be_greater_than(0)
+
+        step("Send a request, echo it, and read the reply")
+        driver.submit_send(fds[1], "ping")
+        val request = echo_receive(driver, fds[0])
+        expect(request).to_equal("ping")
+        driver.submit_send(fds[0], request)
+        expect(echo_receive(driver, fds[1])).to_equal("ping")
+        driver.submit_close(fds[0])
+        driver.submit_close(fds[1])
+        driver.poll_count(8, 200)
+        driver.close()
+        listener.close().unwrap()

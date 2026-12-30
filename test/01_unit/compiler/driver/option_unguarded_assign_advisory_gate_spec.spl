@@ -1,0 +1,90 @@
+# Regression spec for doc/08_tracking/bug/option_narrow_trait_field_assign_empty_owner_2026-11-29.md
+#
+# Verifies that the default Advisory-profile gate (collect_module_fn_value_receipt_v1)
+# promotes E-OPTION-UNGUARDED-ASSIGN to receipt.errors on unguarded T? -> T
+# assignments while keeping guarded assignments error-free.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_fn_value_receipt_v1}
+use compiler.common.config.{Logger}
+
+fn check_fixture(name: text) -> HirTypecheckReceiptV1:
+    val path = "test/01_unit/compiler/codegen/fixtures/option_narrow_var_trait_field_{name}.spl"
+    val src = file_read(path)
+    val mod_name = "opt_narrow_{name}"
+    val mod_path = "{mod_name}.spl"
+    val parsed = parse_full_frontend(src, mod_path, mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(mod_path)
+    val hir: HirModule = lowering.lower_module(parsed)
+    collect_module_fn_value_receipt_v1(mod_name, hir)
+
+fn check_source(src: text) -> HirTypecheckReceiptV1:
+    val parsed = parse_full_frontend(src, "slot.spl", "slot", Logger(level: 0))
+    var lowering = HirLowering.with_filename("slot.spl")
+    collect_module_fn_value_receipt_v1("slot", lowering.lower_module(parsed))
+
+val SLOT_DECL = "class Bat:\n    n: i64\n\nvar cur: Bat? = None\n\nfn other() -> Bat?:\n    None\n\n"
+
+fn count_unguarded_errors(receipt: HirTypecheckReceiptV1) -> i64:
+    var count = 0
+    for err in receipt.errors:
+        if err.contains("E-OPTION-UNGUARDED-ASSIGN"):
+            count = count + 1
+    count
+
+describe "Advisory gate E-OPTION-UNGUARDED-ASSIGN enforcement":
+    it "rejects unguarded option_narrow_var_trait_field_none_traps.spl":
+        val receipt = check_fixture("none_traps")
+        expect(count_unguarded_errors(receipt)).to_be_greater_than(0)
+
+    it "accepts guarded var binding after is_none() early return":
+        val receipt = check_fixture("var")
+        expect(count_unguarded_errors(receipt)).to_equal(0)
+
+    it "accepts guarded val binding after is_none() early return":
+        val receipt = check_fixture("val")
+        expect(count_unguarded_errors(receipt)).to_equal(0)
+
+    it "accepts guarded None early-return path":
+        val receipt = check_fixture("guarded_none")
+        expect(count_unguarded_errors(receipt)).to_equal(0)
+
+    it "accepts narrowed Trait? var alias after is_none() early return":
+        val receipt = check_fixture("trait_opt")
+        expect(count_unguarded_errors(receipt)).to_equal(0)
+
+    it "accepts explicitly unwrapped Trait? call result":
+        val receipt = check_fixture("trait_opt_call")
+        expect(count_unguarded_errors(receipt)).to_equal(0)
+
+    it "still rejects an unguarded Trait? method-call assignment":
+        val unguarded_call_src =
+            "trait Backend:\n" +
+            "    fn tag() -> i64\n" +
+            "class Eng:\n" +
+            "    backend: Backend\n" +
+            "    alt: Backend?\n" +
+            "    me pick_alt() -> Backend?:\n" +
+            "        self.alt\n" +
+            "    me swap() -> i64:\n" +
+            "        if self.alt.is_none():\n" +
+            "            return -1\n" +
+            "        self.backend = self.pick_alt()\n" +
+            "        self.backend.tag()\n"
+        val receipt = check_source(unguarded_call_src)
+        expect(count_unguarded_errors(receipt)).to_equal(1)
+
+    it "accepts a new optional for a module variable that a nil check narrowed":
+        # doc/08_tracking/bug/typecheck_assign_to_narrowed_module_optional_rejected_2026-12-24.md
+        val stored = check_source(SLOT_DECL + "fn seal() -> bool:\n    if cur.is_none():\n        return false\n    val b: Bat = cur.unwrap()\n    cur = Some(b)\n    true\n")
+        expect(stored.errors.join("|")).to_equal("")
+        val called = check_source(SLOT_DECL + "fn seal():\n    if cur == nil:\n        return\n    cur = other()\n")
+        expect(called.errors.join("|")).to_equal("")
+
+    it "still rejects an optional for a variable declared without one":
+        val receipt = check_source(SLOT_DECL + "fn seal(b: Bat):\n    var held: Bat = b\n    held = other()\n")
+        expect(count_unguarded_errors(receipt)).to_equal(1)

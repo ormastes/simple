@@ -30,11 +30,11 @@ This specification verifies real image pixel decoding (`Image.load`), rotated
 
 ## Purpose and Audience
 This specification verifies real image pixel decoding (`Image.load`), rotated
-sprite rasterization (`Canvas.draw` with `Transform2D`), and real 48 kHz PCM
+sprite rasterization (`Canvas.draw_transformed` with `Transform2D`), and real 48 kHz PCM
 audio playback (`Sound.new` + `play`) for 2D authors and engine maintainers.
 
 ## Scope, Assumptions and Preconditions
-- **Scope:** `Image.load`, `RenderError`, `Canvas.draw(..., Transform2D)`, `Sound.new`, `play`, and package root `std.game2d.{vec2, image, sound}`.
+- **Scope:** `Image.load`, `RenderError`, `Canvas.draw_transformed(..., Transform2D)`, `Sound.new`, `play`, and package root `std.game2d.{vec2, image, sound}`.
 - **Preconditions:** Writable temporary `/tmp` directory, `std.common.image.png_encode`, and `std.common.audio.wav_encode`.
 
 ## Overview

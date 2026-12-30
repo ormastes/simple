@@ -1,0 +1,46 @@
+# @tag:unix
+# Prevention spec for signal_trap_without_exit_goes_on_2026-12-23:
+# ensures none of the 101 manifest check scripts, build-carbon-libs.shs, or
+# check-push-must-pass.shs regresses to a cleanup-only signal trap without exit,
+# and every listed script passes sh -n syntax verification.
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+describe "Manifest check scripts signal-trap prevention":
+    it "has zero non-exiting cleanup traps on HUP/INT/TERM across all 101 manifest scripts":
+        val res = shell("""python3 - <<'PY'
+import re, subprocess
+
+with open("doc/08_tracking/bug/signal_trap_without_exit_goes_on_2026-12-23.md") as f:
+    count_sec = f.read().split("## Count", 1)[1]
+paths = sorted(set(re.findall(r'- `(scripts/[^`]+)`', count_sec)))
+for extra in ["scripts/build/build-carbon-libs.shs", "scripts/check/check-push-must-pass.shs"]:
+    if extra not in paths:
+        paths.append(extra)
+
+bad_traps = []
+bad_syntax = []
+for p in paths:
+    r = subprocess.run(["sh", "-n", p], capture_output=True, text=True)
+    if r.returncode != 0:
+        bad_syntax.append(f"{p}: {r.stderr.strip()}")
+    for idx, line in enumerate(open(p).read().splitlines(), 1):
+        s = line.strip()
+        if s.startswith("#"):
+            continue
+        if re.search(r'\btrap\b', s) and re.search(r'\b(EXIT|0)\b', s) and re.search(r'\b(HUP|INT|TERM)\b', s):
+            if "trap - " in s or "trap '' " in s or re.search(r'\bexit\b', s):
+                continue
+            bad_traps.append(f"{p}:{idx}: {s}")
+
+print(f"checked={len(paths)} bad_traps={len(bad_traps)} bad_syntax={len(bad_syntax)}")
+for b in bad_traps:
+    print("BAD_TRAP", b)
+for b in bad_syntax:
+    print("BAD_SYNTAX", b)
+PY
+""")
+        val out = res.stdout + res.stderr
+        expect(res.exit_code).to_equal(0)
+        expect(out).to_contain("checked=103 bad_traps=0 bad_syntax=0")

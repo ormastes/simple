@@ -1,0 +1,49 @@
+# Prevention for cranelift_f32_value_demoted_again_verifier_error_2026-12-25.
+# @req REQ-SSPEC-COMPILER
+# Ensures all f32/f64 mixed arithmetic compound assignments (+=, -=, *=, /=)
+# on struct fields, class fields, and locals pass Cranelift verification and
+# produce exact numeric results.
+use std.spec.*
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use compiler.backend.static_jit_lane.{k1_jit_lane_run_modules_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, CompileResult}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+fn _cl_jit_run(src: text) -> text:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    match k1_jit_lane_run_modules_v1([mir]):
+        case Success(v): "success:{v ?? "<nil>"}"
+        case CodegenError(m): "codegen-error:{m}"
+        case RuntimeError(m): "runtime-error:{m}"
+        case _: "other"
+
+describe "cranelift_f32_value_demoted_again_verifier_error_2026-12-25 prevention":
+    it "handles +=, -=, *=, /= on f32 and f64 fields with integer literals":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val src = "struct Pair:\n    a: f32\n    b: f64\n\nfn main() -> i64:\n    var p = Pair(a: 4, b: 10)\n    p.a += 2\n    p.a -= 1\n    p.a *= 3\n    p.a /= 5\n    p.b += 5\n    p.b -= 3\n    p.b /= 4\n    ((p.a * 10.0) as i64) * 100 + ((p.b * 10.0) as i64)\n"
+        expect(_cl_jit_run(src)).to_equal("success:3030")
+
+    it "handles mixed f32 and f64 arithmetic without double fdemote":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val src = "fn widen_sum(x: f32, y: f64) -> f64:\n    x + y\n\nfn narrow_back(x: f32) -> f32:\n    val z: f64 = x + 2\n    z as f32\n\nfn main() -> i64:\n    val a: f32 = 3\n    val s = widen_sum(a, 1.5)\n    val n = narrow_back(a)\n    ((s * 10.0) as i64) * 100 + ((n * 10.0) as i64)\n"
+        expect(_cl_jit_run(src)).to_equal("success:4550")

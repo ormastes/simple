@@ -1,0 +1,1799 @@
+# MIR expression lowering: call return provenance, erased generic method ABI/decoding, and function-value return tracking.
+# Split from expr_dispatch.spl to keep Stage-2 per-module RSS bounded.
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.hir.presence_tested_symbols_v1.{hir_is_list_accessor_v1, hir_operator_reads_value_v1, hir_option_method_name_v1}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1, custom_primitive_bound_or_key_v1}
+use compiler.frontend.core.unit_constraint.{unit_mark_method_v1, unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
+use std.common.text.{parse_i64}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirBinOp, MirOperand, MirOperandKind, MirUnaryOp}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, LocalId}
+use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use std.nogc_async_mut.io.env_ops.{env_get_nullable}
+use compiler.semantics.match_exhaustiveness.{match_coverage_profile_is_critical}
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringStmts.assignments_v1.*
+use compiler.mir._MirLoweringStmts.call_args_v1.*
+use compiler.mir._MirLoweringStmts.typed_slots_v1.*
+use compiler.mir._MirLoweringStmts.arm_joins_v1.*
+use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
+use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.mir._MirLoweringExpr.optional_collection_receiver_v1.*
+use compiler.mir._MirLoweringExpr.generic_method_result_args_v1.*
+use compiler.mir._MirLoweringExpr.tuple_projection_types.*
+use compiler.mir._MirLoweringExpr.struct_literal_order.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir._MirLoweringExpr.static_enum_receiver_owner.*
+use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.provider_globals.mir_global_storage_name
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_nominal_owner_matches}
+use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.mir._MirLoweringExpr.text_index_ranges.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_symbol_free, enum_payload_nominal_kind}
+use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
+use compiler.mir._MirLoweringExpr.element_equality_v1.*
+use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
+use compiler.mir.mir_data.*
+use compiler.mir._MirLoweringExpr.function_signature_owner.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_definitions.{hir_plain_int_literal, hir_is_plain_int_literal}
+use compiler.hir.hir_operators.{narrow_int_result_code}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.blocks.value.BlockValue
+use compiler.mir.mir_instructions.{MirPlace}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, mir_type_map_without, i64_map_without}
+use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
+use compiler.frontend.resource_registry.{resource_is_declared, resource_method_symbol}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
+
+# Scalar-only tracking of the last resolved call local and callee symbol id
+# (module globals so MirLowering retains its exact transient-owner field layout).
+var _mir_last_call_result_local_v1: i64 = -1
+var _mir_last_call_symbol_id_v1: i64 = -1
+
+# Calls whose value a place needs, while that place is lowered: the span of the
+# call and the words for the place. A call that turns out to give nothing is
+# reported (unit_value_settle_v1). Module globals, so MirLowering keeps its
+# field layout.
+var _mir_value_call_keys_v1: [text] = []
+var _mir_value_call_places_v1: [text] = []
+
+fn _mir_value_call_key_v1(expr: HirExpr) -> text:
+    match expr.kind:
+        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _): "{expr.span.start}:{expr.span.end}"
+        case _: ""
+
+fn _lookup_qualified_param_hir_types_v1(provider_name: text, owner_mod: text, sym_name: text) -> [HirType]?:
+    if provider_name != "" and provider_name != sym_name:
+        if val reg = bootstrap_fn_param_hir_types_lookup(provider_name):
+            return Some(reg)
+        val p_dotted = provider_name.replace("::", ".")
+        if p_dotted != provider_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(p_dotted):
+                return Some(reg)
+        val p_san = p_dotted.replace("-", "_")
+        if p_san != p_dotted and p_san != provider_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(p_san):
+                return Some(reg)
+    if owner_mod != "":
+        val canon_owner = mir_layout_canonical_module_name(owner_mod)
+        val dotted_sym = sym_name.replace("::", ".")
+        val qual_key = if dotted_sym.starts_with(canon_owner + "."): dotted_sym else: "{canon_owner}.{dotted_sym}"
+        if qual_key != provider_name and qual_key != sym_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(qual_key):
+                return Some(reg)
+        val qual_san = qual_key.replace("-", "_")
+        if qual_san != qual_key and qual_san != provider_name and qual_san != sym_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(qual_san):
+                return Some(reg)
+        val raw_owner = owner_mod.replace("/", ".").replace("\\", ".")
+        if raw_owner != "" and raw_owner != canon_owner:
+            val raw_key = if dotted_sym.starts_with(raw_owner + "."): dotted_sym else: "{raw_owner}.{dotted_sym}"
+            if raw_key != qual_key and raw_key != provider_name and raw_key != sym_name:
+                if val reg = bootstrap_fn_param_hir_types_lookup(raw_key):
+                    return Some(reg)
+            val raw_san = raw_key.replace("-", "_")
+            if raw_san != raw_key and raw_san != qual_san:
+                if val reg = bootstrap_fn_param_hir_types_lookup(raw_san):
+                    return Some(reg)
+    if sym_name.contains(".") or sym_name.contains("::"):
+        if val reg = bootstrap_fn_param_hir_types_lookup(sym_name):
+            return Some(reg)
+        val s_dotted = sym_name.replace("::", ".")
+        if s_dotted != sym_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(s_dotted):
+                return Some(reg)
+        val s_san = s_dotted.replace("-", "_")
+        if s_san != s_dotted and s_san != sym_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(s_san):
+                return Some(reg)
+    None
+
+fn _lookup_qualified_ret_hir_type_v1(provider_name: text, owner_mod: text, sym_name: text) -> HirType?:
+    if provider_name != "" and provider_name != sym_name:
+        if val reg = bootstrap_fn_ret_hir_type_lookup(provider_name):
+            return Some(reg)
+        val p_dotted = provider_name.replace("::", ".")
+        if p_dotted != provider_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(p_dotted):
+                return Some(reg)
+        val p_san = p_dotted.replace("-", "_")
+        if p_san != p_dotted and p_san != provider_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(p_san):
+                return Some(reg)
+    if owner_mod != "":
+        val canon_owner = mir_layout_canonical_module_name(owner_mod)
+        val dotted_sym = sym_name.replace("::", ".")
+        val qual_key = if dotted_sym.starts_with(canon_owner + "."): dotted_sym else: "{canon_owner}.{dotted_sym}"
+        if qual_key != provider_name and qual_key != sym_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(qual_key):
+                return Some(reg)
+        val qual_san = qual_key.replace("-", "_")
+        if qual_san != qual_key and qual_san != provider_name and qual_san != sym_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(qual_san):
+                return Some(reg)
+        val raw_owner = owner_mod.replace("/", ".").replace("\\", ".")
+        if raw_owner != "" and raw_owner != canon_owner:
+            val raw_key = if dotted_sym.starts_with(raw_owner + "."): dotted_sym else: "{raw_owner}.{dotted_sym}"
+            if raw_key != qual_key and raw_key != provider_name and raw_key != sym_name:
+                if val reg = bootstrap_fn_ret_hir_type_lookup(raw_key):
+                    return Some(reg)
+            val raw_san = raw_key.replace("-", "_")
+            if raw_san != raw_key and raw_san != qual_san:
+                if val reg = bootstrap_fn_ret_hir_type_lookup(raw_san):
+                    return Some(reg)
+    if sym_name.contains(".") or sym_name.contains("::"):
+        if val reg = bootstrap_fn_ret_hir_type_lookup(sym_name):
+            return Some(reg)
+        val s_dotted = sym_name.replace("::", ".")
+        if s_dotted != sym_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(s_dotted):
+                return Some(reg)
+        val s_san = s_dotted.replace("-", "_")
+        if s_san != s_dotted and s_san != sym_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(s_san):
+                return Some(reg)
+    None
+
+impl MirLowering:
+    me unit_value_expect_v1(expr: HirExpr, place: text) -> i64:
+        """`place` needs the value of `expr`. Returns the count to hand to
+        `unit_value_done_v1` once `expr` is lowered."""
+        val open = _mir_value_call_keys_v1.len()
+        val key = _mir_value_call_key_v1(expr)
+        if key != "":
+            _mir_value_call_keys_v1 = _mir_value_call_keys_v1.push(key)
+            _mir_value_call_places_v1 = _mir_value_call_places_v1.push(place)
+        open
+
+    me unit_value_expect_return_v1(expr: HirExpr, declared: HirType?) -> i64:
+        if val slot = declared:
+            if not hir_type_can_hold_unit_v1(slot): return self.unit_value_expect_v1(expr, "a return")
+        _mir_value_call_keys_v1.len()
+
+    me unit_value_expect_let_v1(symbol_id: i64, init: HirExpr, untyped: bool, declared: HirType) -> i64:
+        """`val _x = f()` says that the value is not wanted. HIR writes the type
+        of the call on a val without a type, so Unit here is no declaration."""
+        if _mir_value_call_key_v1(init) != "" and (untyped or declared.kind == HirTypeKind.Unit or not hir_type_can_hold_unit_v1(declared)):
+            if val sym = self.symbols.get_symbol_raw(symbol_id):
+                if not sym.name.starts_with("_"): return self.unit_value_expect_v1(init, "`{sym.name}`")
+        _mir_value_call_keys_v1.len()
+
+    me unit_value_done_v1(open: i64):
+        val target = if open < 0: 0 else: open
+        while _mir_value_call_keys_v1.len() > target:
+            val _ = _mir_value_call_keys_v1.pop()
+        while _mir_value_call_places_v1.len() > target:
+            val _ = _mir_value_call_places_v1.pop()
+
+    me unit_value_expect_parts_v1(expr: HirExpr) -> i64:
+        """The arguments and elements of `expr` need a value."""
+        val open = _mir_value_call_keys_v1.len()
+        match expr.kind:
+            case HirExprKind.Call(callee, args, _):
+                if not self.ctor_payload_can_hold_unit_v1(callee):
+                    for arg in args: val _ = self.unit_value_expect_v1(arg.value, "an argument")
+            case HirExprKind.MethodCall(_, _, args, _):
+                for arg in args: val _ = self.unit_value_expect_v1(arg.value, "an argument")
+            case HirExprKind.StructLit(_, fields):
+                for field in fields: val _ = self.unit_value_expect_v1(field.1, "an argument")
+            case HirExprKind.ArrayLit(elements, _):
+                for element in elements: val _ = self.unit_value_expect_v1(element, "a list element")
+            case _: ()
+        open
+
+    me ctor_payload_can_hold_unit_v1(callee: HirExpr) -> bool:
+        """`Ok(run())` is right in a function that returns `Result<(), E>`."""
+        val name = match callee.kind:
+            case HirExprKind.NamedVar(_, found): found
+            case _: ""
+        if name != "Ok" and name != "Err" and name != "Some": return false
+        match self.builder.current_function:
+            case Some(active):
+                if val declared = self.resolved_call_hir_return_type(active.symbol):
+                    match declared.kind:
+                        case HirTypeKind.Result(ok, err): return hir_type_can_hold_unit_v1(if name == "Err": err else: ok)
+                        case HirTypeKind.Optional(inner): return hir_type_can_hold_unit_v1(inner)
+                        case _: ()
+            case None: ()
+        true
+
+    me method_call_gave_nothing_v1(result: LocalId) -> bool:
+        """A method that returns nothing leaves its call without a result and a
+        constant 0 in its place."""
+        val last = self.builder.instructions.len() - 1
+        if last < 1: return false
+        val zero: MirInst = self.builder.instructions[last]
+        val placeholder = match zero.kind:
+            case MirInstKind.Const(dest, MirConstValue.Int(number), _): dest.id == result.id and number == 0
+            case _: false
+        if not placeholder: return false
+        val before: MirInst = self.builder.instructions[last - 1]
+        match before.kind:
+            case MirInstKind.Call(dest, func, _): dest.is_none() and func.call_origin != MirCallOrigin.Runtime
+            case _: false
+
+    me emitted_method_gives_nothing_v1(name: text) -> bool:
+        """Whether the call just emitted is to the method `name` and its module
+        made it a function without a result. An importer sees no return type on
+        a method declared without one, so the prescanned type decides. The call
+        is among the last few instructions; no walk over the whole block."""
+        var i = self.builder.instructions.len() - 1
+        val oldest = i - 8
+        while i >= 0 and i > oldest:
+            val inst: MirInst = self.builder.instructions[i]
+            match inst.kind:
+                case MirInstKind.Call(_, func, _):
+                    if func.call_origin != MirCallOrigin.Runtime:
+                        val called = match func.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(link), _): link
+                            case _: ""
+                        if called != name and not called.ends_with("." + name): return false
+                        if val given = bootstrap_fn_ret_hir_type_lookup(called): return given.kind == HirTypeKind.Unit
+                        return false
+                case _: ()
+            i = i - 1
+        false
+
+    me unit_value_settle_v1(expr: HirExpr, result: LocalId):
+        """Report `expr` when a place needs its value and it gave nothing
+        (native_undeclared_return_call_tail_is_unit_2026-12-30)."""
+        val key = _mir_value_call_key_v1(expr)
+        if key == "": return
+        var place = ""
+        var i = _mir_value_call_keys_v1.len() - 1
+        while i >= 0:
+            if _mir_value_call_keys_v1[i] == key:
+                place = _mir_value_call_places_v1[i]
+                break
+            i = i - 1
+        if place == "": return
+        val is_method = match expr.kind:
+            case HirExprKind.MethodCall(_, _, _, _): true
+            case _: false
+        val name = match expr.kind:
+            case HirExprKind.MethodCall(_, method, _, _): method
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, found): found.split(".").last() ?? found
+                    case HirExprKind.Var(symbol):
+                        if val sym = self.symbols.get_symbol_raw(symbol.id): sym.name else: ""
+                    case _: ""
+            case _: ""
+        # `panic` and `exit` do not return, so their value is never read.
+        if name == "" or name == "panic" or name == "exit": return
+        val gave_nothing = if val got = self.local_mir_type_of(result): got.kind == MirTypeKind.Unit else: false
+        if not gave_nothing and not (is_method and (self.method_call_gave_nothing_v1(result) or self.emitted_method_gives_nothing_v1(name))): return
+        self.advisory("W-UNIT-VALUE-USED", "{place} uses the value of `{name}`, but `{name}` returns nothing; write its return type (`fn {name}(..) -> T`) or do not use the value", Some(expr.span))
+
+    me resolved_call_hir_return_type(symbol: SymbolId) -> HirType?:
+        # Bare-lift accumulator + explicit tail: explicit Some(...) on return
+        # and mixed return/implicit-tail are both miscompiled on the stage4
+        # native lane (bug doc 2026-07-23).
+        # Primary source: declared return types recorded in the lower_module
+        # pre-pass (fn_return_types, mir_lowering_types.spl) — the symbol
+        # table's fn type_ is NOT reliably Function(...)-kind on this lane
+        # (unresolved infer var observed). Bare-lift assign, no Some().
+        if self.fn_return_types.contains(symbol.id):
+            return self.fn_return_types[symbol.id]
+        val sym = self.symbols.get_symbol_raw(symbol.id)
+        if val found_sym = sym:
+            if val sym_type = found_sym.type_:
+                match sym_type.kind:
+                    case HirTypeKind.Function(_, ret, _):
+                        return ret
+                    case _:
+                        ()
+            # Same-module declaration (incl. a generic class method whose
+            # symbol carries no Function type): its declared return type,
+            # keyed by this module's own ids
+            # (simple_ring_result_payload_provenance_2026-11-06).
+            if self.module_fn_declared_returns.contains(symbol.id):
+                val declared_ret = self.module_fn_declared_returns[symbol.id]
+                match declared_ret.kind:
+                    case HirTypeKind.Infer(_, _): ()
+                    case HirTypeKind.Error: ()
+                    case _: return Some(declared_ret)
+            # Shared fallback carries symbol-free shapes only; Named return
+            # types must come from the consumer's relocated signature above.
+            # Prefer canonical module-qualified keys so an unrelated batch-mate
+            # with the same bare name cannot supply this symbol's return type.
+            val ret_owner_mod = found_sym.defining_module ?? ""
+            val ret_has_link = self.provider_callable_has_link(symbol)
+            val ret_provider_name = self.provider_callable_symbol_name(symbol, found_sym.name)
+            if val qual_ret = _lookup_qualified_ret_hir_type_v1(ret_provider_name, ret_owner_mod, found_sym.name):
+                return qual_ret
+            if ret_owner_mod == "" and not ret_has_link and not found_sym.name.contains(".") and not found_sym.name.contains("::"):
+                if val reg_ret = bootstrap_fn_ret_hir_type_lookup(found_sym.name):
+                    return reg_ret
+        None
+
+    me resolved_call_result_ok_shape(symbol: SymbolId) -> text?:
+        """Cross-module-safe Ok-payload struct/class NAME for a `Result<T,E>`-
+        returning callee, keyed by NAME (bootstrap_fn_ret_ok_shape_*) rather
+        than the callee's per-module-table SymbolId.
+
+        `resolved_call_hir_return_type` above already solves this for the
+        OUTER declared return type via a name-keyed registry, but the HirType
+        it returns for a Result-kind callee still carries the Ok payload as
+        `HirTypeKind.Named(SymbolId)` verbatim, exactly as it was captured in
+        the DEFINING module's own SymbolTable. Entry-closure lowering replaces
+        the active SymbolTable per module, so that inner SymbolId is only
+        valid there — dereferencing it against `self.symbols` while lowering
+        a DIFFERENT (importing) module can coincidentally land on an
+        unrelated symbol that happens to share the same numeric id (e.g. a
+        sibling Method), silently mis-resolving the payload's struct name.
+        See native_build_cross_module_result_payload_struct_name_collision_
+        2026-08-09 (6th/7th layer)."""
+        val sym = self.symbols.get_symbol_raw(symbol.id)
+        if val found_sym = sym:
+            val provider_name = self.provider_callable_symbol_name(symbol, found_sym.name)
+            if val provider_shape = bootstrap_fn_ret_ok_shape_lookup(provider_name):
+                return Some(self.record_shape_layout_key(provider_shape))
+            if val shape = bootstrap_fn_ret_ok_shape_lookup(found_sym.name):
+                return Some(self.record_shape_layout_key(shape))
+        None
+
+    me resolved_call_result_opt_shape(symbol: SymbolId) -> text?:
+        """Cross-module-safe payload struct/class NAME for an `Optional<T>`-
+        returning callee. Exact sibling of `resolved_call_result_ok_shape`
+        above, over the `bootstrap_fn_ret_opt_shape_*` registry the prescan
+        fills at the same point and for the same reason."""
+        val sym = self.symbols.get_symbol_raw(symbol.id)
+        if val found_sym = sym:
+            val provider_name = self.provider_callable_symbol_name(symbol, found_sym.name)
+            if val provider_shape = bootstrap_fn_ret_opt_shape_lookup(provider_name):
+                return Some(self.record_shape_layout_key(provider_shape))
+            if val shape = bootstrap_fn_ret_opt_shape_lookup(found_sym.name):
+                return Some(self.record_shape_layout_key(shape))
+        None
+
+    me resolved_call_payload_shape(symbol: SymbolId, variant: text) -> text?:
+        """Route a matched variant to the registry that owns its payload name.
+
+        `Ok` -> the Result registry, `Some` -> the Optional registry; anything
+        else answers nil rather than guessing, so a variant this lowering does
+        not model can never borrow another one's payload layout."""
+        if variant == "Ok":
+            return self.resolved_call_result_ok_shape(symbol)
+        if variant == "Some":
+            return self.resolved_call_result_opt_shape(symbol)
+        None
+
+    me field_array_element_override(struct_name: text, field_idx: i64) -> HirType?:
+        if self.struct_field_array_elem_type.contains(struct_name):
+            if val element_types = self.struct_field_array_elem_type.get(struct_name):
+                if field_idx >= 0 and field_idx < element_types.len():
+                    val element_type = element_types[field_idx]
+                    match element_type.kind:
+                        case HirTypeKind.Error: return None
+                        case _: return self.declared_record_array_element(struct_name, field_idx, element_type)
+        None
+
+    me independent_call_hir_param_types_v1(symbol: SymbolId) -> [HirType]?:
+        if val declaration = self.symbols.get_symbol_raw(symbol.id):
+            val symbol_row: HirSymbol = declaration
+            if not symbol_row.type_.?:
+                return symbol_row.declared_param_types_v1
+        None
+
+    fn hir_dict_key_value_types_v1(ty: HirType) -> [HirType]:
+        match ty.kind:
+            case HirTypeKind.Dict(dk, dv):
+                return [dk, dv]
+            case HirTypeKind.Named(sym, args):
+                if args.len() == 2:
+                    if val info = self.symbols.get_symbol_raw(sym.id):
+                        if info.name == "Dict" or info.name.ends_with(".Dict") or info.name.ends_with("::Dict"):
+                            return [args[0], args[1]]
+            case _: ()
+        []
+
+    fn class_owner_lookup_candidates_v1(owner: text) -> [text]:
+        """Candidate metadata keys for an owner name, resolving bare names to
+        their module-qualified class/layout key and qualified names to bare."""
+        var candidates: [text] = [owner]
+        val dot = owner.rfind(".")
+        if dot >= 0:
+            candidates.push(owner.substring(dot + 1, owner.byte_len()))
+        else:
+            val sym = self.symbols.lookup_or_invalid(owner)
+            if sym.is_valid():
+                val ident = mir_class_identity_raw(self.symbols, sym.id)
+                if ident != "" and ident != owner:
+                    candidates.push(ident)
+            if self.struct_bare_layout_owner.has(owner):
+                val bare_owner = self.struct_bare_layout_owner[owner]
+                if bare_owner != "" and bare_owner != owner:
+                    candidates.push(bare_owner)
+        candidates
+
+    fn hir_field_fn_mentions_type_param_v1(ty: HirType) -> bool:
+        match ty.kind:
+            case HirTypeKind.Function(params, ret, _):
+                for p in params:
+                    if self.hir_type_mentions_type_param(p, self.symbols) or self.hir_field_fn_mentions_type_param_v1(p):
+                        return true
+                return self.hir_type_mentions_type_param(ret, self.symbols) or self.hir_field_fn_mentions_type_param_v1(ret)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+                return self.hir_field_fn_mentions_type_param_v1(inner)
+            case HirTypeKind.Dict(k, v) | HirTypeKind.Result(k, v):
+                return self.hir_field_fn_mentions_type_param_v1(k) or self.hir_field_fn_mentions_type_param_v1(v)
+            case _: return false
+
+    fn owner_is_erased_dict_class_v1(owner: text) -> bool:
+        if owner == "":
+            return false
+        val candidates = self.class_owner_lookup_candidates_v1(owner)
+        for cand in candidates:
+            val field_keys = self.struct_field_hir_type.get(cand)
+            if val fields = field_keys:
+                var has_dict_t = false
+                var has_other_t = false
+                for f in fields:
+                    if self.hir_field_fn_mentions_type_param_v1(f):
+                        has_other_t = true
+                        continue
+                    val kv = self.hir_dict_key_value_types_v1(f)
+                    if kv.len() == 2:
+                        val dk = kv[0]
+                        val dv = kv[1]
+                        if self.hir_type_mentions_type_param(dk, self.symbols):
+                            has_other_t = true
+                        elif self.hir_type_mentions_type_param(dv, self.symbols):
+                            has_dict_t = true
+                    elif self.hir_type_mentions_type_param(f, self.symbols):
+                        has_other_t = true
+                return has_dict_t and not has_other_t
+        false
+
+    fn owner_is_class_in_lowering_v1(owner: text) -> bool:
+        if owner == "":
+            return false
+        if self.class_type_names.has(owner):
+            return true
+        val dot = owner.rfind(".")
+        if dot >= 0:
+            val bare = owner.substring(dot + 1, owner.byte_len())
+            if self.class_type_names.has(bare):
+                return true
+        val sym = self.symbols.lookup_or_invalid(owner)
+        if sym.is_valid():
+            if val info = self.symbols.get_symbol_raw(sym.id):
+                if info.kind == SymbolKind.Class:
+                    return true
+        false
+
+    fn hir_field_is_trait_only_type_v1(ty: HirType) -> bool:
+        match ty.kind:
+            case HirTypeKind.DynTrait(_): return true
+            case HirTypeKind.Optional(inner): return self.hir_field_is_trait_only_type_v1(inner)
+            case HirTypeKind.Named(sym, _):
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if info.kind == SymbolKind.Trait:
+                        return true
+            case _: ()
+        false
+
+    fn hir_field_uses_boxed_erased_abi_v1(ty: HirType, over_tp: bool, owner_key: text) -> bool:
+        match ty.kind:
+            case HirTypeKind.Function(_, _, _):
+                return over_tp or owner_key.contains("!type_param:") or self.hir_type_mentions_type_param(ty, self.symbols)
+            case HirTypeKind.Tuple(_):
+                return over_tp or self.hir_type_mentions_type_param(ty, self.symbols)
+            case HirTypeKind.Optional(inner):
+                return self.hir_field_uses_boxed_erased_abi_v1(inner, over_tp, owner_key)
+            case HirTypeKind.Named(sym_id, args):
+                if args.len() > 0 and (over_tp or self.hir_type_mentions_type_param(ty, self.symbols)):
+                    if owner_key != "" and owner_key != "__no_struct_element__" and not owner_key.starts_with("function-signature-v1\n"):
+                        return self.struct_field_order.has(owner_key) and not self.owner_is_class_in_lowering_v1(owner_key)
+                    if val sym = self.symbols.get_symbol_raw(sym_id.id):
+                        if sym.kind == SymbolKind.Struct:
+                            return true
+                return false
+            case _:
+                return false
+
+    fn class_owner_has_bare_type_param_field_v1(owner: text) -> bool:
+        """True when a generic class declares at least one bare `T` field
+        (using the tagged-word ABI matching generic structs)."""
+        if owner == "":
+            return false
+        if not self.owner_is_class_in_lowering_v1(owner):
+            return false
+        if self.owner_is_erased_dict_class_v1(owner):
+            return false
+        val candidates = self.class_owner_lookup_candidates_v1(owner)
+        var has_type_params = false
+        for cand in candidates:
+            if self.struct_type_param_names.has(cand) and self.struct_type_param_names[cand].len() > 0:
+                has_type_params = true
+        if not has_type_params:
+            return false
+        for cand in candidates:
+            if self.struct_field_hir_type.has(cand):
+                if val fields = self.struct_field_hir_type.get(cand):
+                    for f in fields:
+                        if self.hir_type_is_bare_type_param(f):
+                            return true
+                    return false
+        false
+
+    fn method_owner_has_bare_type_param_field_v1(method_id: SymbolId) -> bool:
+        if not method_id.is_valid():
+            return false
+        if val m_raw = self.symbols.get_symbol_raw(method_id.id):
+            val m_sym: HirSymbol = m_raw
+            val owner_key = self.erased_method_owner_name_v1(m_sym.name)
+            if owner_key != "" and self.class_owner_has_bare_type_param_field_v1(owner_key):
+                return true
+            if val mod_path = m_sym.defining_module:
+                if owner_key != "":
+                    val mod_dotted = mod_path.replace("/", ".").replace("\\", ".")
+                    if self.class_owner_has_bare_type_param_field_v1(mod_dotted + "." + owner_key):
+                        return true
+        false
+
+    fn is_class_erased_container_owner_v1(owner: text) -> bool:
+        if owner == "":
+            return false
+        if not self.owner_is_class_in_lowering_v1(owner):
+            return false
+        if self.owner_is_erased_dict_class_v1(owner):
+            return false
+        val candidates = self.class_owner_lookup_candidates_v1(owner)
+        var has_type_params = false
+        for cand in candidates:
+            if self.struct_type_param_names.has(cand) and self.struct_type_param_names[cand].len() > 0:
+                has_type_params = true
+        if not has_type_params:
+            return false
+        for cand in candidates:
+            if self.struct_field_hir_type.has(cand):
+                if val fields = self.struct_field_hir_type.get(cand):
+                    var has_raw_t = false
+                    var has_boxed_container_t = false
+                    var fi = 0
+                    while fi < fields.len():
+                        val f = fields[fi]
+                        val over_tp = self.struct_field_over_type_param.has(cand) and fi < self.struct_field_over_type_param[cand].len() and self.struct_field_over_type_param[cand][fi]
+                        val owner_key = self.struct_field_ownership_key_at(cand, fi)
+                        val kv = self.hir_dict_key_value_types_v1(f)
+                        if kv.len() == 2:
+                            val dk = kv[0]
+                            val dv = kv[1]
+                            if self.hir_type_is_bare_type_param(dk) or self.hir_type_is_bare_type_param(dv):
+                                has_boxed_container_t = true
+                            elif self.hir_type_mentions_type_param(f, self.symbols) and not self.hir_field_is_trait_only_type_v1(f):
+                                has_raw_t = true
+                        else:
+                            match f.kind:
+                                case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                                    if self.hir_type_is_bare_type_param(elem):
+                                        has_boxed_container_t = true
+                                    elif self.hir_type_mentions_type_param(f, self.symbols) and not self.hir_field_is_trait_only_type_v1(f):
+                                        has_raw_t = true
+                                case _:
+                                    # A bare `T` field of a generic class holds the
+                                    # tagged word, matching generic structs and free
+                                    # generic functions (`native_generic_class_field_
+                                    # raw_word_in_generic_code_2026-12-23`).
+                                    if self.hir_type_is_bare_type_param(f):
+                                        has_boxed_container_t = true
+                                    elif self.hir_field_uses_boxed_erased_abi_v1(f, over_tp, owner_key):
+                                        has_boxed_container_t = true
+                                    elif self.hir_type_mentions_type_param(f, self.symbols) and not self.hir_field_is_trait_only_type_v1(f):
+                                        has_raw_t = true
+                        fi = fi + 1
+                    return has_raw_t and not has_boxed_container_t
+        false
+
+    me tag_param_field_value_v1(value: LocalId) -> LocalId:
+        """The tagged word of `value` for a bare `T` field of a generic
+        struct; a value that is already a tagged word goes in as it is.
+        Bug: native_generic_struct_getter_int_field_zero_2026-12-23"""
+        if self.is_runtime_value_local(value.id):
+            return value
+        if val value_hir = self.find_local_hir_type(value.id):
+            if self.local_needs_erased_decode(value.id, value_hir):
+                return value
+        val unit_boxed = self.box_unit_for_any_v1(value)
+        if unit_boxed.id != value.id:
+            return unit_boxed
+        self.box_runtime_value(value)
+
+    me tag_any_field_value_v1(value: LocalId) -> LocalId:
+        """The word a field declared `any` holds: a number, a bool, a text or a
+        unit/newtype is tagged, as a reader of the field expects; an object or a
+        function goes in as it is.
+        Bug: imported_untyped_param_receives_untagged_word_2026-12-24"""
+        val unit_boxed = self.box_unit_for_any_v1(value)
+        if unit_boxed.id != value.id:
+            return unit_boxed
+        val tuple_boxed = self.box_tuple_for_any_v1(value, false)
+        if tuple_boxed.id != value.id:
+            return tuple_boxed
+        if self.nil_locals.contains(value.id) or self.local_is_str(value):
+            return self.tag_param_field_value_v1(value)
+        if val value_type = self.local_mir_type_of(value):
+            if self.mir_type_is_scalar_numeric(Some(value_type)) or self.mir_type_is_bool_or_char_v1(value_type):
+                return self.tag_param_field_value_v1(value)
+        value
+
+    me field_is_declared_any_v1(base: HirExpr, receiver: LocalId, field_index: i64) -> bool:
+        if val owner_name = self.resolve_base_struct_name(base, receiver):
+            if self.struct_field_hir_type.contains(owner_name):
+                val field_types: [HirType] = self.struct_field_hir_type[owner_name]
+                if field_index >= 0 and field_index < field_types.len():
+                    return field_types[field_index].kind == HirTypeKind.Any
+        false
+
+    me field_holds_tagged_param_word_v1(base: HirExpr, receiver: LocalId, field_index: i64) -> bool:
+        """True for a field declared as a bare `T` on a generic struct (not a
+        class-erased owner, whose `T` fields are raw words)."""
+        if val owner_name = self.resolve_base_struct_name(base, receiver):
+            if self.struct_field_hir_type.contains(owner_name):
+                val field_types: [HirType] = self.struct_field_hir_type[owner_name]
+                if field_index >= 0 and field_index < field_types.len():
+                    return self.hir_type_is_bare_type_param(field_types[field_index]) and not self.is_class_erased_container_owner_v1(owner_name)
+        false
+
+    fn is_class_erased_container_fn_v1(is_method: bool, fn_sym: SymbolId) -> bool:
+        if not is_method or not fn_sym.is_valid():
+            return false
+        if val sym = self.symbols.get_symbol_raw(fn_sym.id):
+            if sym.generic_param_count == 0:
+                val owner = self.erased_method_owner_name_v1(sym.name)
+                if owner != "" and self.is_class_erased_container_owner_v1(owner):
+                    return true
+        false
+
+    fn current_fn_is_class_erased_container_method_v1() -> bool:
+        var active_sym: SymbolId = SymbolId(id: -1)
+        val b_cur = self.builder
+        match b_cur.current_function:
+            case Some(cf): active_sym = cf.symbol
+            case None: ()
+        self.is_class_erased_container_fn_v1(self.current_fn_is_method, active_sym)
+
+    fn current_fn_is_erased_dict_class_method_v1() -> bool:
+        if not self.current_fn_is_method:
+            return false
+        var active_sym: SymbolId = SymbolId(id: -1)
+        val b_cur = self.builder
+        match b_cur.current_function:
+            case Some(cf): active_sym = cf.symbol
+            case None: ()
+        self.method_owner_is_erased_dict_class_v1(active_sym)
+
+    fn current_fn_uses_tagged_type_param_v1() -> bool:
+        """True when bare `T` values in the current function use the tagged
+        RuntimeValue ABI (free generic functions, static generic functions, and
+        methods of `#erased-dict-class` generic classes)."""
+        not self.current_fn_is_method or self.current_fn_is_erased_dict_class_method_v1()
+
+    me decode_class_erased_raw_value_v1(raw: LocalId, concrete_type: HirType) -> LocalId:
+        """Inverse of adapt_class_erased_raw_operands_v1 for class-erased bare `T`
+        method/field results: bitcast f64/f32 bits, decode bool/text handles,
+        preserve raw i64/u64 words, and cast pointers/records cleanly."""
+        val target_mir = self.lower_type(concrete_type)
+        match concrete_type.kind:
+            case HirTypeKind.Float(bits):
+                if bits == 32:
+                    return self.enum_payload_value(raw, MirType.f32())
+                return self.enum_payload_value(raw, MirType.f64())
+            case HirTypeKind.Bool:
+                var b_bool = self.builder
+                val raw_true = b_bool.emit_const_int(1)
+                val tagged_true = b_bool.emit_const_int(11)
+                val is_raw = b_bool.emit_binop(MirBinOp.Eq, mir_operand_copy(raw), mir_operand_copy(raw_true), MirType.bool())
+                val is_tagged = b_bool.emit_binop(MirBinOp.Eq, mir_operand_copy(raw), mir_operand_copy(tagged_true), MirType.bool())
+                val flag = b_bool.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_raw), mir_operand_copy(is_tagged), MirType.bool())
+                self.builder = b_bool
+                return flag
+            case HirTypeKind.Str:
+                return self.decode_runtime_value(raw, self.bootstrap_text_type())
+            case HirTypeKind.Int(bits, signed):
+                if bits == 64 and not signed:
+                    if val raw_mt = self.local_mir_type_of(raw):
+                        if raw_mt.kind == MirTypeKind.U64:
+                            return raw
+                    return self.decode_runtime_value(raw, MirType(kind: MirTypeKind.U64))
+                if bits == 64:
+                    return raw
+                var b_int = self.builder
+                val cast_int = b_int.emit_cast(mir_operand_copy(raw), target_mir)
+                self.builder = b_int
+                return cast_int
+            case HirTypeKind.Named(sym, _):
+                val info = self.symbols.get_symbol_raw(sym.id)
+                if val present = info:
+                    if present.kind == SymbolKind.Struct or present.kind == SymbolKind.Class:
+                        var b_rec = self.builder
+                        val cast_rec = b_rec.emit_cast(mir_operand_copy(raw), target_mir)
+                        self.builder = b_rec
+                        val prov = if present.kind == SymbolKind.Class: mir_class_identity_raw(self.symbols, sym.id) else: self.struct_value_provenance_key(present)
+                        if prov != "":
+                            self.struct_value_syms[cast_rec.id] = prov
+                        return cast_rec
+                return raw
+            case _:
+                return raw
+
+    me adapt_class_erased_field_store_v1(owner_name: text, value_local: LocalId, base: HirExpr, receiver: LocalId, declared_field_type: HirType) -> LocalId:
+        """Mirror adapt_class_erased_raw_operands_v1 when concrete code writes
+        a bare `T` field of a generic class (e.g. `c.v = 2.5` on `Cell<f64>`)."""
+        if not self.is_class_erased_container_owner_v1(owner_name):
+            return value_local
+        # Sequential probes, not `??`: both operands are HirType?, and native
+        # MIR rejects an Optional fallback for a record payload.
+        var base_hir: HirType? = self.enum_match_expr_type(base)
+        if base_hir.is_none():
+            base_hir = self.find_local_hir_type(receiver.id)
+        if val present_base = base_hir:
+            if self.hir_type_mentions_type_param(present_base, self.symbols):
+                return value_local
+        if self.nil_locals.contains(value_local.id) or self.local_is_str(value_local):
+            return self.box_runtime_value(value_local)
+        if val present_mt = self.local_mir_type_of(value_local):
+            match present_mt.kind:
+                case MirTypeKind.F64 | MirTypeKind.F32:
+                    return self.bitcast_float_enum_payload(value_local)
+                case MirTypeKind.U64:
+                    return self.box_u64_runtime_value(value_local)
+                case _: ()
+        if val present_base = base_hir:
+            match present_base.kind:
+                case HirTypeKind.Named(_, base_args):
+                    match declared_field_type.kind:
+                        case HirTypeKind.TypeParam(tp_name, _):
+                            val tp_names = self.struct_type_param_names_for_receiver_v1(receiver, present_base)
+                            var tp_idx = 0
+                            while tp_idx < tp_names.len() and tp_idx < base_args.len():
+                                if tp_names[tp_idx] == tp_name:
+                                    match base_args[tp_idx].kind:
+                                        case HirTypeKind.Int(64, false):
+                                            return self.box_u64_runtime_value(value_local)
+                                        case _: ()
+                                tp_idx = tp_idx + 1
+                        case _: ()
+                case _: ()
+        value_local
+
+    me erased_method_param_types_v1(symbol: SymbolId, args: [HirCallArg]) -> [HirType]:
+        """Param list of a generic-class method whose bare `T` params are
+        invisible to the registries (TypeParam is not symbol-free): the
+        `__erased_scalar_slot__` marker at each erased slot (lower_method_call_arg
+        encodes an integer argument there), `Error` elsewhere (untouched).
+        [] for an ordinary or non-Dict method, or when any argument is named."""
+        for arg in args:
+            if arg.has_name:
+                return []
+        val sym = self.symbols.get_symbol_raw(symbol.id)
+        if val found_sym = sym:
+            val owner = self.erased_method_owner_name_v1(found_sym.name)
+            if owner == "": return []
+            val dotted = found_sym.name.replace("::", ".")
+            var flags = bootstrap_fn_ret_err_shape_lookup(mir_method_erased_params_key_v1(found_sym.name)) ?? ""
+            if flags == "":
+                flags = bootstrap_fn_ret_err_shape_lookup(mir_method_erased_params_key_v1(dotted)) ?? ""
+            if flags != "":
+                var types: [HirType] = []
+                var index = 0
+                while index < flags.byte_len():
+                    val ch = flags.substring(index, index + 1)
+                    val kind = if ch == "1":
+                        HirTypeKind.TypeParam("__erased_scalar_slot__", [])
+                    elif ch == "2":
+                        HirTypeKind.Optional(HirType(kind: HirTypeKind.TypeParam("__erased_scalar_slot__", []), span: found_sym.span))
+                    else:
+                        HirTypeKind.Error
+                    types.push(HirType(kind: kind, span: found_sym.span))
+                    index = index + 1
+                return types
+        []
+
+    me lookup_bootstrap_generic_method_params_v1(found_sym: HirSymbol) -> [HirType]:
+        """Recover parameter HIR types for returnless generic-class methods (e.g.
+        `Box.put`, `Cell.set`) from the prescanned param defaults registry so
+        PR #11844's class-erased raw/bitcast adaptation fires even without `->`."""
+        val owner = self.erased_method_owner_name_v1(found_sym.name)
+        if owner == "":
+            return []
+        if self.owner_is_erased_dict_class_v1(owner):
+            return []
+        val dotted = found_sym.name.replace("::", ".")
+        var candidates: [text] = []
+        if val mod_path = found_sym.defining_module:
+            val mod_dotted = mod_path.replace("/", ".").replace("\\", ".")
+            val q = mod_dotted + "." + dotted
+            candidates.push(q)
+            candidates.push(q.replace("-", "_"))
+        candidates.push(found_sym.name)
+        candidates.push(dotted)
+        candidates.push(dotted.replace("-", "_"))
+        for key in candidates:
+            if val reg_params = bootstrap_fn_param_defaults_lookup(key):
+                var has_tp = false
+                var types: [HirType] = []
+                var pi = 0
+                for p in reg_params:
+                    val param_item: HirParam = p
+                    if pi == 0 and param_item.name == "self":
+                        types.push(HirType(kind: HirTypeKind.Error, span: found_sym.span))
+                    else:
+                        if self.hir_type_mentions_type_param(param_item.type_, self.symbols):
+                            has_tp = true
+                        types.push(param_item.type_)
+                    pi = pi + 1
+                if has_tp:
+                    return types
+        []
+
+    me box_erased_scalar_arg_v1(local: LocalId) -> LocalId:
+        """Encode any argument bound to an erased `#erased-dict-class` `T` slot
+        into the tagged RuntimeValue ABI shared with free generic calls."""
+        self.box_runtime_generic_argument_v1(local)
+
+    me resolved_call_hir_param_types(symbol: SymbolId) -> [HirType]:
+        val sym = self.symbols.get_symbol_raw(symbol.id)
+        if val found_sym = sym:
+            # 1. Consumer-local / imported module-surface callable type is
+            # authoritative for this exact symbol regardless of worker batch
+            # composition or same-named functions in other modules.
+            if val sym_type = found_sym.type_:
+                match sym_type.kind:
+                    case HirTypeKind.Function(params, ret, _):
+                        # Same erased-generic ABI the free callee's own
+                        # lowering applies (with_native_bounded_params).
+                        if found_sym.kind == SymbolKind.Function:
+                            return self.native_bounded_param_types(params, ret)
+                        return params
+                    case _:
+                        ()
+            # 2. Imported declarations without a return annotation retain exact
+            # importer-local parameter identities independently of type_.
+            if not found_sym.type_.?:
+                if val declared_params = found_sym.declared_param_types_v1:
+                    return declared_params
+            # 3. Canonical module-qualified prescan lookup resolves the exact
+            # provider callable without cross-module bare-name collisions.
+            val owner_mod = found_sym.defining_module ?? ""
+            val has_link = self.provider_callable_has_link(symbol)
+            val provider_name = self.provider_callable_symbol_name(symbol, found_sym.name)
+            if val qual_params = _lookup_qualified_param_hir_types_v1(provider_name, owner_mod, found_sym.name):
+                if qual_params.len() > 0:
+                    return qual_params
+            # 4. Bare-name prescan fallback only for unowned, unlinked symbols
+            # (never borrow another module's bare-named entry for an owned
+            # imported symbol or an extern declaration).
+            if owner_mod == "" and not has_link and not found_sym.name.contains(".") and not found_sym.name.contains("::"):
+                val sym_is_extern = if self.extern_fn_symbols_alt < 0: self.extern_fn_symbols.contains(symbol.id) else: site_alt_i64_bool_has_v1(self.extern_fn_symbols_alt, symbol.id)
+                if not sym_is_extern:
+                    if val reg_params = bootstrap_fn_param_hir_types_lookup(found_sym.name):
+                        if reg_params.len() > 0:
+                            return reg_params
+            val generic_params = self.lookup_bootstrap_generic_method_params_v1(found_sym)
+            if generic_params.len() > 0:
+                return generic_params
+        []
+
+    fn lookup_owner_type_param_names_v1(owner_sym: SymbolId) -> [text]:
+        val canonical = mir_class_identity_raw(self.symbols, owner_sym.id)
+        if canonical != "" and self.struct_type_param_names.has(canonical):
+            return self.struct_type_param_names[canonical]
+        if val sym_raw = self.symbols.get_symbol_raw(owner_sym.id):
+            val sym: HirSymbol = sym_raw
+            val layout_key = self.composite_layout_key(sym)
+            if layout_key != "" and self.struct_type_param_names.has(layout_key):
+                return self.struct_type_param_names[layout_key]
+            if self.struct_type_param_names.has(sym.name):
+                return self.struct_type_param_names[sym.name]
+            if sym.name.contains("::"):
+                val parts = sym.name.split("::")
+                if parts.len() > 0:
+                    val bare = parts[parts.len() - 1]
+                    if self.struct_type_param_names.has(bare):
+                        return self.struct_type_param_names[bare]
+        []
+
+    fn owner_names_for_symbol_v1(owner_sym_id: SymbolId) -> (text, text):
+        var owner_name = ""
+        var owner_qual = ""
+        if owner_sym_id.is_valid():
+            if val o_sym_raw = self.symbols.get_symbol_raw(owner_sym_id.id):
+                val o_sym: HirSymbol = o_sym_raw
+                owner_name = o_sym.name
+                val owner_ident = mir_class_identity_raw(self.symbols, owner_sym_id.id)
+                owner_qual = owner_name
+                if owner_ident != "":
+                    owner_qual = owner_ident
+                elif val omod = o_sym.defining_module:
+                    owner_qual = omod.replace("/", ".").replace("\\", ".") + "." + owner_name
+        (owner_qual, owner_name)
+
+    fn method_owner_is_erased_dict_class_v1(method_id: SymbolId) -> bool:
+        if not method_id.is_valid():
+            return false
+        if val m_raw = self.symbols.get_symbol_raw(method_id.id):
+            val m_sym: HirSymbol = m_raw
+            val owner_key = self.erased_method_owner_name_v1(m_sym.name)
+            if owner_key != "" and self.owner_is_erased_dict_class_v1(owner_key):
+                return true
+            if val mod_path = m_sym.defining_module:
+                if owner_key != "":
+                    val mod_dotted = mod_path.replace("/", ".").replace("\\", ".")
+                    if self.owner_is_erased_dict_class_v1(mod_dotted + "." + owner_key):
+                        return true
+        false
+
+    me semantic_call_hir_return_type_v1(symbol: SymbolId, owner_key: text, owner_name: text, method: text) -> HirType?:
+        var fallback: HirType? = None
+        if symbol.id >= 0 and self.module_fn_declared_returns.contains(symbol.id):
+            val declared_ret = self.module_fn_declared_returns[symbol.id]
+            match declared_ret.kind:
+                case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                case _:
+                    if self.hir_type_mentions_type_param(declared_ret, self.symbols):
+                        return Some(declared_ret)
+                    fallback = Some(declared_ret)
+        var row_candidates: [text] = []
+        if owner_key != "" and method != "":
+            row_candidates.push("{owner_key}::{method}")
+            row_candidates.push("static::{owner_key}::{method}")
+        if owner_name != "" and method != "" and owner_name != owner_key:
+            row_candidates.push("{owner_name}::{method}")
+            row_candidates.push("static::{owner_name}::{method}")
+        val sym = if symbol.id >= 0: self.symbols.get_symbol_raw(symbol.id) else: None
+        var consumer_owner_mod = ""
+        if val found_sym = sym:
+            consumer_owner_mod = hir_symbol_owner_module(found_sym.defining_module ?? "")
+            if val sym_type = found_sym.type_:
+                match sym_type.kind:
+                    case HirTypeKind.Function(_, ret, _):
+                        match ret.kind:
+                            case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                            case _:
+                                if self.hir_type_mentions_type_param(ret, self.symbols):
+                                    return Some(ret)
+                                if fallback == None:
+                                    fallback = Some(ret)
+                    case _: ()
+        var bootstrap_candidates: [text] = []
+        if owner_key != "" and method != "":
+            bootstrap_candidates.push("{owner_key}.{method}")
+            bootstrap_candidates.push("{owner_key}::{method}")
+        if owner_name != "" and method != "":
+            bootstrap_candidates.push("{owner_name}.{method}")
+            bootstrap_candidates.push("{owner_name}::{method}")
+        if val found_sym = sym:
+            val dotted = found_sym.name.replace("::", ".")
+            row_candidates.push(found_sym.name)
+            row_candidates.push(dotted)
+            bootstrap_candidates.push(found_sym.name)
+            bootstrap_candidates.push(dotted)
+            if val mod_path = found_sym.defining_module:
+                val mod_dotted = mod_path.replace("/", ".").replace("\\", ".")
+                if method != "":
+                    row_candidates.push("{mod_dotted}.{owner_name}::{method}")
+                    row_candidates.push("{mod_dotted}.{dotted}")
+                bootstrap_candidates.push("{mod_dotted}.{dotted}")
+        for rkey in row_candidates:
+            if not self.provider_method_row_keys.has(rkey):
+                continue
+            val static_key = rkey.starts_with("static::")
+            val rows: [i64] = self.provider_method_row_keys[rkey]
+            for row in rows:
+                if row < 0 or row >= self.provider_method_row_provider.len() or row >= self.provider_method_row_kind.len() or row >= self.provider_method_row_symbol.len():
+                    continue
+                if self.provider_method_row_kind[row] != 1 or not self.provider_method_row_return_type.has(row):
+                    continue
+                val provider_index: i64 = self.provider_method_row_provider[row]
+                if provider_index < 0 or provider_index >= self.provider_method_modules.len():
+                    continue
+                if self.provider_method_modules[provider_index].name == self.provider_method_consumer:
+                    continue
+                # See provider_links_at_v1: never bind the HirModule per row.
+                val provider_symbols: SymbolTable = self.provider_method_modules[provider_index].symbols
+                val method_symbol = SymbolId(id: self.provider_method_row_symbol[row])
+                val dispatch_key = self.provider_method_dispatch_key_v1(method_symbol, provider_symbols)
+                if dispatch_key == "":
+                    continue
+                val row_key = if static_key: "static::{dispatch_key}" else: dispatch_key
+                if row_key != rkey:
+                    continue
+                if consumer_owner_mod != "":
+                    val prov_owner = hir_symbol_owner_module(provider_symbols.symbol_defining_module_scalar_raw(method_symbol.id))
+                    if prov_owner != "" and prov_owner != consumer_owner_mod:
+                        continue
+                val raw_row_ret: HirType = self.provider_method_row_return_type[row]
+                val row_ret = self.relocate_provider_type(raw_row_ret, provider_symbols)
+                match row_ret.kind:
+                    case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                    case _:
+                        if self.hir_type_mentions_type_param(row_ret, self.symbols):
+                            return Some(row_ret)
+                        if fallback == None:
+                            fallback = Some(row_ret)
+        if val _ = sym:
+            for bkey in bootstrap_candidates:
+                if val reg_ret = bootstrap_fn_ret_hir_type_lookup(bkey):
+                    if self.hir_type_mentions_type_param(reg_ret, self.symbols):
+                        return Some(reg_ret)
+                    if fallback == None:
+                        fallback = Some(reg_ret)
+        if symbol.id >= 0 and self.fn_return_types.contains(symbol.id):
+            val fn_ret = self.fn_return_types[symbol.id]
+            if self.hir_type_mentions_type_param(fn_ret, self.symbols):
+                return Some(fn_ret)
+            if fallback == None:
+                return Some(fn_ret)
+        fallback
+
+    me method_raw_return_hir_for_receiver_v1(method_id: SymbolId, receiver_type: HirType?) -> HirType?:
+        val raw_ret = self.resolved_call_hir_return_type(method_id)
+        if val present_raw = raw_ret:
+            if self.hir_type_mentions_type_param(present_raw, self.symbols):
+                return raw_ret
+        if val recv_ty = receiver_type:
+            match recv_ty.kind:
+                case HirTypeKind.Named(owner_sym, type_args):
+                    if type_args.len() > 0:
+                        val (owner_qual, owner_name) = self.owner_names_for_symbol_v1(owner_sym)
+                        var m_name = ""
+                        if method_id.is_valid():
+                            if val m_raw = self.symbols.get_symbol_raw(method_id.id):
+                                val m_sym: HirSymbol = m_raw
+                                if m_sym.name.contains("::"):
+                                    val parts = m_sym.name.split("::")
+                                    m_name = parts[parts.len() - 1]
+                                elif m_sym.name.contains("."):
+                                    val dot = m_sym.name.rfind(".")
+                                    m_name = m_sym.name.substring(dot + 1, m_sym.name.byte_len())
+                                else:
+                                    m_name = m_sym.name
+                        if m_name != "":
+                            val sem_ret = self.semantic_call_hir_return_type_v1(method_id, owner_qual, owner_name, m_name)
+                            if val sr = sem_ret:
+                                if self.hir_type_mentions_type_param(sr, self.symbols):
+                                    return Some(sr)
+                                if raw_ret == None:
+                                    return Some(sr)
+                case _: ()
+        raw_ret
+
+    me instantiate_method_return_hir_v1(method_id: SymbolId, raw_return: HirType, receiver_type: HirType?) -> HirType:
+        if receiver_type == None:
+            return raw_return
+        if not self.hir_type_mentions_type_param(raw_return, self.symbols):
+            return raw_return
+        val recv_ty: HirType = receiver_type.unwrap()
+        var owner_sym = SymbolId(id: -1)
+        var type_args: [HirType] = []
+        match recv_ty.kind:
+            case HirTypeKind.Named(sym, args):
+                owner_sym = sym
+                type_args = args
+            case _: return raw_return
+        if type_args.len() == 0:
+            return raw_return
+        var names = self.lookup_owner_type_param_names_v1(owner_sym)
+        if names.len() == 0:
+            names = self.hir_type_param_names_into(raw_return, self.symbols, [])
+        if names.len() != type_args.len() or names.len() == 0:
+            return raw_return
+        self.substitute_struct_type_params(raw_return, names, type_args)
+
+    me resolved_method_return_hir_type_v1(method_id: SymbolId, receiver_type: HirType?) -> HirType?:
+        val raw_ret = self.method_raw_return_hir_for_receiver_v1(method_id, receiver_type)
+        if val ret_ty = raw_ret:
+            return Some(self.instantiate_method_return_hir_v1(method_id, ret_ty, receiver_type))
+        None
+
+    me resolve_method_receiver_hir_type_v1(receiver_local: LocalId?, receiver_expr: HirExpr?) -> HirType?:
+        var fallback: HirType? = None
+        if val rl = receiver_local:
+            if val local_ty = self.find_local_hir_type(rl.id):
+                match local_ty.kind:
+                    case HirTypeKind.Named(_, args):
+                        if args.len() > 0:
+                            return Some(local_ty)
+                    case _: ()
+                fallback = Some(local_ty)
+        if val re = receiver_expr:
+            if val expr_ty = self.enum_match_expr_type(re):
+                match expr_ty.kind:
+                    case HirTypeKind.Named(_, args):
+                        if args.len() > 0:
+                            return Some(expr_ty)
+                    case _: ()
+                if fallback == None:
+                    fallback = Some(expr_ty)
+        fallback
+
+    me decode_erased_tagged_bare_result_v1(local: LocalId, inst_return: HirType) -> LocalId:
+        """Decode a tagged RuntimeValue returned from an erased bare `-> T`
+        method or static function into its instantiated concrete type."""
+        match inst_return.kind:
+            case HirTypeKind.Named(sym, _):
+                if val present = self.symbols.get_symbol_raw(sym.id):
+                    if present.kind == SymbolKind.Struct or present.kind == SymbolKind.Class:
+                        return self.decode_class_erased_raw_value_v1(local, inst_return)
+            case _: ()
+        self.decode_runtime_value(local, self.lower_type(inst_return))
+
+    me coerce_erased_bare_method_result_v1(local: LocalId, method_id: SymbolId, raw_return: HirType, inst_return: HirType) -> LocalId:
+        var was_bare_param = false
+        match raw_return.kind:
+            case HirTypeKind.TypeParam(_, _): was_bare_param = true
+            case _: ()
+        if not was_bare_param:
+            return local
+        if self.hir_type_mentions_type_param(inst_return, self.symbols):
+            return local
+        if self.method_owner_is_erased_dict_class_v1(method_id):
+            # Dict-backed `#erased-dict-class` bare `-> T` methods (e.g.
+            # `Bag<T>.take -> T`, `Opt<T>.at -> T`) return a tagged RuntimeValue
+            # word; decode once at the concrete call site.
+            return self.decode_erased_tagged_bare_result_v1(local, inst_return)
+        if self.is_runtime_value_local(local.id):
+            return local
+        val mir_ty = self.local_mir_type_of(local) ?? MirType.unit()
+        if mir_ty.kind != MirTypeKind.I64:
+            return local
+        if not self.is_class_erased_container_fn_v1(true, method_id):
+            return self.decode_runtime_value(local, self.lower_type(inst_return))
+        self.decode_class_erased_raw_value_v1(local, inst_return)
+
+    me decode_erased_tagged_opt_result_v1(local: LocalId, inst_return: HirType) -> LocalId:
+        """Decode an Option handle whose Some payload is a tagged RuntimeValue
+        into the canonical concrete Option layout for `inst_return`."""
+        var payload = inst_return
+        match inst_return.kind:
+            case HirTypeKind.Optional(inner): payload = inner
+            case _: return local
+        if self.hir_type_mentions_type_param(payload, self.symbols):
+            return local
+        var decode_type = MirType.i64()
+        var is_float = false
+        var is_bool = false
+        val effective_payload = self.unwrap_unit_hir_type_v1(payload)
+        match effective_payload.kind:
+            case HirTypeKind.Int(64, false):
+                # Canonical Option<u64> keeps its boxed HeapUInt RuntimeValue.
+                self.option_value_locals[local.id] = true
+                self.mark_runtime_value_local(local.id)
+                return local
+            case HirTypeKind.Str:
+                self.option_value_locals[local.id] = true
+                self.mark_runtime_value_local(local.id)
+                return local
+            case HirTypeKind.Named(named_sym, _):
+                val rec_layout = self.optional_payload_struct_name(effective_payload)
+                if not self.bitfield_map.has(named_sym.id) and (rec_layout != "" or self.enum_constructor_symbol_owner(named_sym) != ""):
+                    if rec_layout != "" and not self.struct_value_syms.contains(local.id):
+                        self.struct_value_syms[local.id] = rec_layout
+                    self.option_value_locals[local.id] = true
+                    self.mark_runtime_value_local(local.id)
+                    return local
+                return local
+            case HirTypeKind.Int(_, _):
+                decode_type = self.lower_type(effective_payload)
+            case HirTypeKind.Float(_):
+                decode_type = MirType.f64()
+                is_float = true
+            case HirTypeKind.Bool:
+                decode_type = MirType.bool()
+                is_bool = true
+            case HirTypeKind.Char:
+                decode_type = MirType(kind: MirTypeKind.Char)
+            case _:
+                return local
+        val is_some_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val unwrap_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val ctor_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val slot = b.emit_alloc(MirType.i64())
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(local))
+        val is_some_res = b.emit_call(is_some_op, [mir_operand_copy(local)], MirType.bool())
+        if is_some_res == None:
+            self.builder = b
+            return local
+        val some_block = b.new_block(Some("erased_dict_opt_decode_some"))
+        val merge_block = b.new_block(Some("erased_dict_opt_decode_merge"))
+        b.terminate_if(mir_operand_copy(is_some_res.unwrap()), some_block, merge_block)
+        b.switch_to_block(some_block)
+        val tagged_res = b.emit_call(unwrap_op, [mir_operand_copy(local)], MirType.i64())
+        self.builder = b
+        if tagged_res == None:
+            var b_abort = self.builder
+            b_abort.terminate_goto(merge_block)
+            b_abort.switch_to_block(merge_block)
+            self.builder = b_abort
+            return local
+        var decoded = if is_bool:
+            self.enum_payload_value(tagged_res.unwrap(), decode_type)
+        else:
+            self.decode_runtime_value(tagged_res.unwrap(), decode_type)
+        var d = self.builder
+        if is_float:
+            decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
+        elif decode_type.kind != MirTypeKind.I64 and decode_type.kind != MirTypeKind.U64:
+            decoded = d.emit_cast(mir_operand_copy(decoded), MirType.i64())
+        val enum_id_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+        d.emit_const(enum_id_i32, MirConstValue.Int(1), MirType(kind: MirTypeKind.I32))
+        val disc_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+        d.emit_const(disc_i32, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
+        val rebuilt = d.emit_call(ctor_op, [mir_operand_copy(enum_id_i32), mir_operand_copy(disc_i32), mir_operand_copy(decoded)], MirType.i64())
+        if val rebuilt_local = rebuilt:
+            d.emit_store(mir_operand_copy(slot), mir_operand_copy(rebuilt_local))
+        d.terminate_goto(merge_block)
+        d.switch_to_block(merge_block)
+        val merged = d.emit_load(mir_operand_copy(slot), MirType.i64())
+        self.builder = d
+        self.option_value_locals[merged.id] = true
+        self.mark_runtime_value_local(merged.id)
+        merged
+
+    me decode_erased_dict_result_v1(local: LocalId, method_id: SymbolId, raw_return: HirType, inst_return: HirType, receiver_type: HirType?) -> LocalId:
+        """A result with a `T` inside (`T?`, `Result<T, E>`, `(i64, T)`, ..) of
+        an `#erased-dict-class` method: every `T` is a tagged RuntimeValue word
+        (from dict.get, dict[k], dict.values(), or a tagged `T`/`T?`
+        parameter). Decode it here once `T` is concrete.
+        native_dict_class_method_result_pair_and_cell_times_eight_2026-12-26,
+        native_generic_class_method_some_of_local_times_eight_2026-12-25,
+        native_generic_class_dict_get_float_or_record_2026-12-25"""
+        if self.hir_type_is_bare_type_param(raw_return): return local
+        var stored_word = false
+        if val method_sym = self.symbols.get_symbol_raw(method_id.id):
+            val sym_name = method_sym.name
+            stored_word = (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name)) ?? "") == "1" or (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name.replace("::", "."))) ?? "") == "1"
+        if not stored_word:
+            # Generic classes with bare `T` fields use the tagged-word ABI
+            # (matching generic structs), so any `T` inside `T?`,
+            # `Result<T, E>`, `Poll<T>`, etc. is a tagged RuntimeValue word
+            # that the concrete caller must decode.
+            if not self.method_owner_has_bare_type_param_field_v1(method_id):
+                return local
+        match raw_return.kind:
+            case HirTypeKind.Optional(raw_inner):
+                if self.hir_type_is_bare_type_param(raw_inner):
+                    return self.decode_erased_tagged_opt_result_v1(local, inst_return)
+            case _: ()
+        if self.hir_type_mentions_type_param(inst_return, self.symbols): return local
+        if val receiver = receiver_type:
+            return self.decode_erased_method_result_v1(local, raw_return, inst_return, self.erased_class_bindings_v1(receiver, {}))
+        local
+
+    me remember_static_method_call_hir_return_v1(local: LocalId, method_id: SymbolId, args: [HirCallArg], param_types: [HirType], arg_operands: [MirOperand]) -> LocalId:
+        val raw_ret_opt = self.resolved_call_hir_return_type(method_id)
+        if val raw_ret = raw_ret_opt:
+            var is_bare_tp = false
+            var is_opt_tp = false
+            match raw_ret.kind:
+                case HirTypeKind.TypeParam(_, _): is_bare_tp = true
+                case HirTypeKind.Optional(opt_inner):
+                    is_opt_tp = self.hir_type_is_bare_type_param(opt_inner)
+                case _: ()
+            if (is_bare_tp or is_opt_tp) and param_types.len() > 0:
+                val tp_names = self.hir_type_param_names_into(raw_ret, self.symbols, [])
+                if tp_names.len() > 0:
+                    var bindings: Dict<text, HirType> = {}
+                    var idx = 0
+                    while idx < args.len() and idx < param_types.len():
+                        val call_arg: HirCallArg = args[idx]
+                        var actual_opt = self.enum_match_expr_type(call_arg.value)
+                        if actual_opt == None and call_arg.value.has_type_ and call_arg.value.type_ != None:
+                            match call_arg.value.type_.kind:
+                                case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                                case _: actual_opt = Some(call_arg.value.type_)
+                        if actual_opt == None:
+                            # Recover literal HIR types before inspecting
+                            # `arg_operands[idx]`: `adapt_class_erased_raw_operands_v1`
+                            # and tagged-ABI boxing replace float/bool/text
+                            # carriers with `i64`, so falling back to the
+                            # adapted local misbound `T = i64` for float args.
+                            var lit_arg: HirExpr = call_arg.value
+                            match lit_arg.kind:
+                                case HirExprKind.Unary(uop, inner_u):
+                                    if uop == HirUnaryOp.Neg:
+                                        lit_arg = inner_u
+                                case _: ()
+                            match lit_arg.kind:
+                                case HirExprKind.FloatLit(_, fsuf) | HirExprKind.FloatLexeme(_, fsuf):
+                                    if val fs = fsuf:
+                                        actual_opt = self.mir_unit_float_suffix_type_v1(fs, call_arg.value.span)
+                                    if actual_opt == None:
+                                        actual_opt = Some(HirType(kind: HirTypeKind.Float(64), span: call_arg.value.span))
+                                case HirExprKind.IntLit(_, isuf):
+                                    if val is_ = isuf:
+                                        actual_opt = self.mir_unit_int_suffix_type_v1(is_, call_arg.value.span)
+                                    if actual_opt == None:
+                                        actual_opt = Some(HirType(kind: HirTypeKind.Int(64, true), span: call_arg.value.span))
+                                case HirExprKind.BoolLit(_):
+                                    actual_opt = Some(HirType(kind: HirTypeKind.Bool, span: call_arg.value.span))
+                                case HirExprKind.CharLit(_):
+                                    actual_opt = Some(HirType(kind: HirTypeKind.Char, span: call_arg.value.span))
+                                case HirExprKind.StringLit(_, _):
+                                    actual_opt = Some(HirType(kind: HirTypeKind.Str, span: call_arg.value.span))
+                                case _: ()
+                        if actual_opt == None and idx < arg_operands.len():
+                            match arg_operands[idx].kind:
+                                case MirOperandKind.Copy(al) | MirOperandKind.Move(al):
+                                    val from_local = self.construct_field_source_hir_type(call_arg.value, al, call_arg.value.span)
+                                    match from_local.kind:
+                                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                                        case _: actual_opt = Some(from_local)
+                                case _: ()
+                        if val actual_ty = actual_opt:
+                            bindings = self.bind_struct_type_params(param_types[idx], actual_ty, tp_names, bindings)
+                        idx = idx + 1
+                    var bound_args: [HirType] = []
+                    var all_bound = true
+                    for tp_name in tp_names:
+                        if bindings.has(tp_name):
+                            bound_args.push(bindings[tp_name])
+                        else:
+                            all_bound = false
+                    if all_bound:
+                        val inst_ret = self.substitute_struct_type_params(raw_ret, tp_names, bound_args)
+                        if not self.hir_type_mentions_type_param(inst_ret, self.symbols):
+                            # Class-erased static methods (e.g. `Box<T>.pick` on a
+                            # non-Dict generic class) receive raw/bitcast words via
+                            # `adapt_class_erased_raw_operands_v1` and return them
+                            # raw; decoding them as tagged RuntimeValues divided
+                            # i64 results by 8 and corrupted f64 bits.
+                            # Bug: native_generic_class_static_method_argument_divided_by_eight_2026-12-26
+                            val uses_class_erased_raw = self.is_class_erased_container_fn_v1(true, method_id) and self.class_erased_raw_slot_flags_v1(method_id, param_types, args, 0).len() > 0
+                            val decoded = if is_bare_tp:
+                                if uses_class_erased_raw:
+                                    self.decode_class_erased_raw_value_v1(local, inst_ret)
+                                else:
+                                    self.decode_erased_tagged_bare_result_v1(local, inst_ret)
+                            else:
+                                self.decode_erased_tagged_opt_result_v1(local, inst_ret)
+                            self.remember_call_hir_return_with_override_v1(decoded, method_id, Some(inst_ret), false)
+                            return decoded
+        self.remember_call_hir_return(local, method_id)
+        self.bind_method_result_owner_args_v1(local, method_id, None, args, param_types, arg_operands, 0)
+        local
+
+    me remember_method_call_hir_return_operands_v1(local: LocalId, symbol: SymbolId, operands: [MirOperand], receiver_expr: HirExpr?) -> LocalId:
+        var recv_local: LocalId? = None
+        if operands.len() > 0:
+            match operands[0].kind:
+                case MirOperandKind.Copy(rl) | MirOperandKind.Move(rl):
+                    recv_local = Some(rl)
+                case _: ()
+        self.remember_method_call_hir_return_v1(local, symbol, recv_local, receiver_expr)
+
+    me remember_method_call_hir_return_v1(local: LocalId, symbol: SymbolId, receiver_local: LocalId?, receiver_expr: HirExpr?) -> LocalId:
+        val recv_ty = self.resolve_method_receiver_hir_type_v1(receiver_local, receiver_expr)
+        val raw_ret = self.method_raw_return_hir_for_receiver_v1(symbol, recv_ty)
+        if val ret_ty = raw_ret:
+            val inst_ty = self.instantiate_method_return_hir_v1(symbol, ret_ty, recv_ty)
+            val bare = self.coerce_erased_bare_method_result_v1(local, symbol, ret_ty, inst_ty)
+            val coerced = self.decode_erased_dict_result_v1(bare, symbol, ret_ty, inst_ty, recv_ty)
+            var suppress_raw_tp_override = false
+            match ret_ty.kind:
+                case HirTypeKind.TypeParam(_, _):
+                    if self.hir_type_mentions_type_param(inst_ty, self.symbols) and self.is_class_erased_container_fn_v1(true, symbol):
+                        suppress_raw_tp_override = true
+                case _: ()
+            if suppress_raw_tp_override:
+                self.remember_call_hir_return_with_override_v1(coerced, symbol, None, true)
+            else:
+                self.remember_call_hir_return_with_override_v1(coerced, symbol, Some(inst_ty), false)
+            match ret_ty.kind:
+                case HirTypeKind.Optional(_):
+                    if not self.method_owner_is_erased_dict_class_v1(symbol) and not self.hir_type_mentions_type_param(inst_ty, self.symbols):
+                        self.native_trait_concrete_option_locals[coerced.id] = true
+                case _: ()
+            if not self.hir_type_mentions_type_param(inst_ty, self.symbols):
+                _mir_last_call_result_local_v1 = -1
+                _mir_last_call_symbol_id_v1 = -1
+            return coerced
+        self.remember_call_hir_return_with_override_v1(local, symbol, None)
+        local
+
+    me finish_erased_generic_method_call_v1(result: LocalId, receiver: HirExpr, method: text, args: [HirCallArg], expr_value: HirExpr) -> LocalId:
+        if _mir_last_call_result_local_v1 != result.id or _mir_last_call_symbol_id_v1 < 0:
+            return result
+        var method_sym_id: i64 = -1
+        val candidate_id = _mir_last_call_symbol_id_v1
+        _mir_last_call_result_local_v1 = -1
+        _mir_last_call_symbol_id_v1 = -1
+        if val cand_sym = self.symbols.get_symbol_raw(candidate_id):
+            if cand_sym.name == method or cand_sym.name.ends_with("::" + method) or cand_sym.name.ends_with("." + method):
+                method_sym_id = candidate_id
+        if expr_value.has_type_ and expr_value.type_ != None:
+            val expr_t: HirType = expr_value.type_
+            var is_settled = not self.hir_type_mentions_type_param(expr_t, self.symbols)
+            match expr_t.kind:
+                case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Unit: is_settled = false
+                case _: ()
+            if is_settled:
+                val existing = self.find_local_hir_type(result.id)
+                if existing == None or self.hir_type_mentions_type_param(existing ?? expr_t, self.symbols):
+                    self.remember_local_hir_type(result.id, expr_t, 0, 0)
+        var receiver_hir = self.enum_match_expr_type(receiver)
+        if receiver_hir == None and receiver.has_type_ and receiver.type_ != None:
+            receiver_hir = Some(receiver.type_)
+        var owner_id = SymbolId(id: -1)
+        var actual_args: [HirType] = []
+        if val present_rec = receiver_hir:
+            match present_rec.kind:
+                case HirTypeKind.Named(o_sym, o_args):
+                    owner_id = o_sym
+                    actual_args = o_args
+                case _: ()
+        if not owner_id.is_valid() or actual_args.len() == 0:
+            if expr_value.has_type_ and expr_value.type_ != None:
+                match expr_value.type_.kind:
+                    case HirTypeKind.Named(e_sym, e_args):
+                        if e_args.len() > 0:
+                            owner_id = e_sym
+                            actual_args = e_args
+                    case _: ()
+        if method_sym_id < 0 and owner_id.is_valid():
+            if val inst_sym = self.symbols.lookup_method_in_type_raw(owner_id.id, method):
+                method_sym_id = inst_sym.id
+            elif val st_sym = self.symbols.lookup_static_method_raw(owner_id.id, method):
+                method_sym_id = st_sym.id
+        if not owner_id.is_valid() or actual_args.len() == 0:
+            return result
+        val (owner_qual, owner_name) = self.owner_names_for_symbol_v1(owner_id)
+        if owner_name == "":
+            return result
+        if not self.owner_is_class_in_lowering_v1(owner_qual) and not self.owner_is_class_in_lowering_v1(owner_name):
+            return result
+        if self.owner_is_erased_dict_class_v1(owner_qual) or self.owner_is_erased_dict_class_v1(owner_name):
+            return result
+        val sem_ret_opt = self.semantic_call_hir_return_type_v1(SymbolId(id: method_sym_id), owner_qual, owner_name, method)
+        if sem_ret_opt == None:
+            return result
+        val sem_ret: HirType = sem_ret_opt ?? HirType(kind: HirTypeKind.Error, span: expr_value.span)
+        if not self.hir_type_mentions_type_param(sem_ret, self.symbols):
+            return result
+        var tp_names = self.lookup_owner_type_param_names_v1(owner_id)
+        if tp_names.len() == 0:
+            tp_names = self.hir_type_param_names_into(sem_ret, self.symbols, [])
+        if tp_names.len() != actual_args.len() or tp_names.len() == 0:
+            return result
+        val concrete_ret = self.substitute_struct_type_params(sem_ret, tp_names, actual_args)
+        if self.hir_type_mentions_type_param(concrete_ret, self.symbols):
+            return result
+        match concrete_ret.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Unit: return result
+            case _: ()
+        self.remember_local_hir_type(result.id, concrete_ret, 0, 0)
+        match sem_ret.kind:
+            case HirTypeKind.Optional(_):
+                self.option_value_locals[result.id] = true
+                self.native_trait_concrete_option_locals[result.id] = true
+                return result
+            case HirTypeKind.TypeParam(_, _):
+                val coerced_fb = self.coerce_erased_bare_method_result_v1(result, SymbolId(id: method_sym_id), sem_ret, concrete_ret)
+                if coerced_fb.id != result.id:
+                    self.remember_local_hir_type(coerced_fb.id, concrete_ret, 0, 0)
+                return coerced_fb
+            case _:
+                return result
+
+    fn callee_registry_name_v1(symbol: SymbolId, name: text) -> text:
+        """The name of the function `symbol` calls in the return registries: its
+        link name, which has its module, or `name` when no link is known."""
+        if self.provider_callable_has_link(symbol): self.provider_callable_symbol_name(symbol, name) else: name
+
+    fn callee_return_shape_v1(symbol: SymbolId, name: text) -> text?:
+        """The registered shape of the result of a call of `symbol`. A list is
+        registered under the bare name too, so that row can belong to a function
+        of this name in another module: the callee's own row must agree."""
+        val shape = bootstrap_fn_ret_shape_lookup(name)
+        if (shape ?? "") == "__runtime_array__":
+            if (bootstrap_fn_ret_shape_lookup(self.callee_registry_name_v1(symbol, name)) ?? "") != "__runtime_array__":
+                return None
+            if self.callee_declares_no_list_v1(symbol):
+                return None
+        shape
+
+    fn callee_declares_no_list_v1(symbol: SymbolId) -> bool:
+        """True when the declaration of `symbol` itself has a result that is no
+        list. An `extern` or `@export("C")` function links under its bare name,
+        so the row of a list function of that name is found as its own."""
+        if val present_callee = self.symbols.get_symbol_raw(symbol.id):
+            val callee: HirSymbol = present_callee
+            if val present_type = callee.type_:
+                val callee_type: HirType = present_type
+                match callee_type.kind:
+                    case HirTypeKind.Function(_, result, _):
+                        return match result.kind:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit: true
+                            case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Dict(_, _): true
+                            case _: false
+                    case _: ()
+        false
+
+    me remember_call_hir_return(local: LocalId, symbol: SymbolId):
+        _mir_last_call_result_local_v1 = local.id
+        _mir_last_call_symbol_id_v1 = symbol.id
+        self.remember_call_hir_return_with_override_v1(local, symbol, None)
+
+    me remember_call_hir_return_with_override_v1(local: LocalId, symbol: SymbolId, override_return: HirType?, suppress_hir_type: bool = false):
+        self.remember_result_err_record_owner(local.id, symbol)
+        val optional_call_symbol: HirSymbol? = self.symbols.get_symbol_raw(symbol.id)
+        if optional_call_symbol != None:
+            if val present_call_symbol = optional_call_symbol:
+                val call_symbol: HirSymbol = present_call_symbol
+                val return_shape = self.callee_return_shape_v1(symbol, call_symbol.name)
+                if return_shape != None:
+                    # A callee returning a struct it IMPORTS registered the import
+                    # symbol's dotted-owner key; the layout lives under the key the
+                    # declaring module registered. Fold onto that one, else
+                    # resolve_field_index finds no field list and reads index 0.
+                    val raw_shape = return_shape ?? ""
+                    if raw_shape == "__runtime_array__":
+                        self.runtime_array_locals[local.id] = true
+                        self.remember_direct_array_return_element(local, self.callee_registry_name_v1(symbol, call_symbol.name))
+                    elif self.mir_layout_or_runtime_key_is_enum(raw_shape):
+                        self.struct_value_syms[local.id] = raw_shape
+                    else:
+                        if raw_shape != "":
+                            self.provider_layout_demand_v1(raw_shape)
+                        val shape = self.declared_struct_layout_key(raw_shape)
+                        if shape != "":
+                            self.struct_value_syms[local.id] = shape
+        val return_type = if suppress_hir_type: None elif override_return != None: override_return else: self.resolved_call_hir_return_type(symbol)
+        val callee_is_extern = if self.extern_fn_symbols_alt < 0: self.extern_fn_symbols.contains(symbol.id) else: site_alt_i64_bool_has_v1(self.extern_fn_symbols_alt, symbol.id)
+        if callee_is_extern:
+            self.extern_result_locals[local.id] = true
+        if val found_type = return_type:
+            self.remember_local_hir_type(local.id, found_type, 0, 0)
+            match found_type.kind:
+                case HirTypeKind.Array(element, size):
+                    # A declared `-> [T]` result is a runtime array handle,
+                    # exactly as the stamped-callee path marks a free call
+                    # (lower_call). Instance-method calls reach MIR only
+                    # through here: under SIMPLE_BOOTSTRAP=1 the method's
+                    # HirFunction return is erased to i64, so neither the
+                    # name-keyed shape registry nor struct_method_return_is_array
+                    # carries the array, and `self.raw().slice(..)` fell to the
+                    # runtime fallback.
+                    self.runtime_array_locals[local.id] = true
+                    self.mark_runtime_value_local(local.id)
+                    if val present_call_symbol = optional_call_symbol:
+                        val call_symbol: HirSymbol = present_call_symbol
+                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(self.callee_registry_name_v1(symbol, call_symbol.name)):
+                            val rebound = self.rebind_record_element_owner(element, shape)
+                            self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Array(rebound, size), span: found_type.span), 0, 0)
+                    # Same recovery as the Named arm below: the name-keyed
+                    # element registry can miss, and then the untyped
+                    # `val lines = make_lines(s)` binding inherited no
+                    # array_element_struct_syms row from this temp.
+                    if not self.array_element_struct_syms.contains(local.id):
+                        val array_return_elem_owner = self.optional_payload_struct_name(element)
+                        if array_return_elem_owner != "":
+                            self.array_element_struct_syms[local.id] = array_return_elem_owner
+                case HirTypeKind.Slice(element):
+                    self.runtime_array_locals[local.id] = true
+                    self.mark_runtime_value_local(local.id)
+                    if val present_call_symbol = optional_call_symbol:
+                        val call_symbol: HirSymbol = present_call_symbol
+                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(self.callee_registry_name_v1(symbol, call_symbol.name)):
+                            val rebound = self.rebind_record_element_owner(element, shape)
+                            self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Slice(rebound), span: found_type.span), 0, 0)
+                case HirTypeKind.Dict(_, _):
+                    # A declared `-> Dict<K, V>` call result (e.g. `Opt<T>.dict()`)
+                    # is a runtime dictionary handle, matching remember_function_value_return.
+                    self.runtime_dict_locals[local.id] = true
+                    self.mark_runtime_value_local(local.id)
+                case HirTypeKind.Optional(optional_inner):
+                    self.option_value_locals[local.id] = true
+                    self.mark_runtime_value_local(local.id)
+                    # Optional payload provenance (BOOT-11). A callee declared
+                    # `-> T` gets T's layout key and a callee declared
+                    # `-> Result<T, E>` additionally gets the Ok payload's NAME
+                    # (bootstrap_fn_ret_ok_shape_register, module_lowering.spl
+                    # prescan). A callee declared `-> T?` gets NEITHER: that
+                    # prescan's match has Named/Array/Slice/Result arms and no
+                    # Optional arm, and trait_impl_lowering.spl's
+                    # method_return_struct_names sets "" for `case Optional(_)`.
+                    # So `bootstrap_fn_ret_shape_lookup` above leaves this local
+                    # with no struct_value_syms entry, `if val fp = <that call>`
+                    # ALIASES the same local (maybe_copy_struct_value returns nil
+                    # unless the local's MirType is Struct(...), which an
+                    # optional's never is), and `fp.size` then reaches
+                    # resolve_field_index with its name-keyed tier empty --
+                    # falling through to the numeric-SymbolId `field_map` tier,
+                    # which collides across modules in an entry-closure build,
+                    # and finally to a silent index 0. That is
+                    # `field=310824753:runtime=1080` in
+                    # stage2_capsule_receipt_size_canary_blocks_linux_admission
+                    # _2026-09-13.md and `920329169` in
+                    # native_optional_unwrap_field_index_by_name_collision
+                    # _2026-09-12.md.
+                    val registered_payload = self.resolved_call_payload_shape(symbol, "Some")
+                    var optional_payload_name: text = ""
+                    if val registered = registered_payload:
+                        optional_payload_name = self.declared_struct_layout_key(registered)
+                    else:
+                        optional_payload_name = self.optional_payload_struct_name(optional_inner)
+                    if val registered = registered_payload:
+                        val rebound: HirType = self.rebind_record_element_owner(optional_inner, registered)
+                        self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Optional(rebound), span: found_type.span), 0, 0)
+                    if optional_payload_name != "":
+                        if not self.struct_value_syms.contains(local.id):
+                            self.struct_value_syms[local.id] = optional_payload_name
+                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                    # The callee's return boundary guarantees a tagged word
+                    # (`-> Any` and erased `-> T` alike); retain that fact
+                    # after the slot erases to MIR i64.
+                    self.mark_runtime_value_local(local.id)
+                case HirTypeKind.Named(_, _):
+                    # The name-keyed shape registry above answers nothing for
+                    # a free-fn name defined in two closure modules (e.g.
+                    # `run_spl_doctests_same_file` / `extract_skip_feature_info`
+                    # exist in both src/lib and src/app/test_runner_new), so
+                    # the call result lost its struct identity and
+                    # `info.status.lower()` / `for b in r.blocks:` failed.
+                    # The callee's signature relocated into THIS module's
+                    # table still names the struct; recover it with the same
+                    # fail-closed Struct/Class + known-layout gate.
+                    if not self.struct_value_syms.contains(local.id):
+                        val named_return_struct = self.optional_payload_struct_name(found_type)
+                        if named_return_struct != "":
+                            self.struct_value_syms[local.id] = named_return_struct
+                case _:
+                    ()
+
+    me optional_payload_struct_name(inner: HirType) -> text:
+        """Declaration-qualified struct/class layout carried by an Optional return.
+
+        The symbol must resolve to a Class/Struct with a registered layout. A
+        missing declaration or layout is discarded rather than guessed.
+        """
+        if inner == None:
+            return ""
+        match inner.kind:
+            case HirTypeKind.Named(optional_payload_sym, _):
+                val raw_symbol: HirSymbol? = self.symbols.get_symbol_raw(optional_payload_sym.id)
+                if val present_payload_symbol = raw_symbol:
+                    val optional_payload_symbol: HirSymbol = present_payload_symbol
+                    if optional_payload_symbol.kind == SymbolKind.Class or optional_payload_symbol.kind == SymbolKind.Struct:
+                        self.provider_layout_demand_v1(optional_payload_symbol.name)
+                    var payload_key = ""
+                    match optional_payload_symbol.kind:
+                        case SymbolKind.Class:
+                            payload_key = mir_class_identity_raw(self.symbols, optional_payload_sym.id)
+                        case SymbolKind.Struct:
+                            payload_key = self.struct_value_provenance_key(optional_payload_symbol)
+                        case _:
+                            return ""
+                    if not self.struct_field_order.contains(payload_key) or self.layout_is_unit_v1(payload_key):
+                        return ""
+                    return payload_key
+            case _:
+                ()
+        ""
+
+    me remember_function_value_return(local: LocalId, type_: HirType):
+        self.remember_local_hir_type(local.id, type_, 0, 0)
+        match type_.kind:
+            case HirTypeKind.Named(owner, _):
+                if val declaration = self.symbols.get_symbol_raw(owner.id):
+                    if declaration.kind == SymbolKind.Class or declaration.kind == SymbolKind.Struct:
+                        self.provider_layout_demand_v1(declaration.name)
+                    var layout = ""
+                    match declaration.kind:
+                        case SymbolKind.Struct:
+                            layout = self.declared_struct_layout_key(self.composite_layout_key(declaration))
+                        case SymbolKind.Class:
+                            layout = mir_class_identity_raw(self.symbols, owner.id)
+                        case _: return
+                    if layout != "" and self.struct_field_order.has(layout):
+                        self.struct_value_syms[local.id] = layout
+                    else:
+                        self.error_fatal("indirect call return record has no declared owner layout", Some(type_.span))
+                else:
+                    self.error_fatal("indirect call return type has no declaration", Some(type_.span))
+            case HirTypeKind.Optional(_):
+                self.option_value_locals[local.id] = true
+                self.mark_runtime_value_local(local.id)
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                self.runtime_array_locals[local.id] = true
+                self.mark_runtime_value_local(local.id)
+            case HirTypeKind.Dict(_, _):
+                self.runtime_dict_locals[local.id] = true
+                self.mark_runtime_value_local(local.id)
+            case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                self.mark_runtime_value_local(local.id)
+            case _: ()
+
+    me resolved_call_return_type(symbol: SymbolId) -> MirType:
+        val hir_return_type = self.resolved_call_hir_return_type(symbol)
+        if val found_type = hir_return_type:
+            match found_type.kind:
+                case HirTypeKind.Str:
+                    # Call results carry runtime text HANDLES — same repr as
+                    # literals (Opaque("str"), see bootstrap_text_type), NOT
+                    # lower_type(Str)'s (ptr,len) fat-pointer Tuple. The Tuple
+                    # typing sent user-fn text returns down the aggregate
+                    # path and print rendered them as decimals.
+                    return self.bootstrap_text_type()
+                case _:
+                    return self.lower_type(found_type)
+        MirType.i64()
+

@@ -1,0 +1,26 @@
+use std.spec.*
+use app.io.mod.{env_get, dir_remove_all}
+use app.llm_caret.hook_launch_checkpoint.{hook_launch_waiting, hook_launch_publish}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes_under_root}
+
+describe "launch-scoped hook checkpoint ordering":
+    it "retains a newer clear, rejects stale approvals, and does not recreate retired directories":
+        var parent = env_get("TMPDIR") ?? ""
+        if parent == "": parent = "/tmp"
+        val directory = secure_temp_dir(parent, "cs-pane-").unwrap()
+        val marker = file_write_bytes_under_root(directory, "checkpoint.lock", text_to_bytes_linear("cs-hook-lock-v1\n"))
+        val approval = hook_launch_publish(directory, 5, "approval")
+        val waiting = hook_launch_waiting(directory)
+        val cleared = hook_launch_publish(directory, 7, "clear")
+        val delayed = hook_launch_publish(directory, 6, "approval")
+        val tied = hook_launch_publish(directory, 7, "approval")
+        val ignored = not hook_launch_waiting(directory)
+        val corrupt = file_write_bytes_under_root(directory, "checkpoint.sdn", text_to_bytes_linear("state: approval"))
+        val malformed_ignored = not hook_launch_waiting(directory)
+        val retired = dir_remove_all(directory)
+        val late = hook_launch_publish(directory, 9, "approval")
+        expect(marker and approval and waiting).to_equal(true)
+        expect(cleared and delayed and tied and ignored).to_equal(true)
+        expect(corrupt and malformed_ignored and retired).to_equal(true)
+        expect(late).to_equal(false)

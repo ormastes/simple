@@ -1,0 +1,103 @@
+# @req REQ-SSPEC-APP
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_unset}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable, getpid}
+use std.nogc_sync_mut.io.process_ops.{SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, SIMPLE_TEST_CHILD_ENV_SCRUB_ENV}
+use std.nogc_sync_mut.test_runner.sdoctest.extractor.{extract_sdoctest_blocks}
+use std.nogc_sync_mut.test_runner.sdoctest.types.{BlockStatus, SdoctestEnv}
+use app.test_runner.nogc_sync_mut.sdoctest.config.{load_sdoctest_config}
+use app.test_runner.nogc_sync_mut.sdoctest.runner.{run_sdoctest_block}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+
+val PROFILE_FIXTURE = "test/fixtures/sdoctest/environment_profiles.md"
+val PROFILE_KEY = "SIMPLE_TEST_MODE"
+
+fn set_profile_fixture_env(key: text, wanted: text?) -> bool:
+    if env_get_nullable(key) == wanted:
+        return true
+    if val value = wanted:
+        return env_set(key, value)
+    env_unset(key)
+
+describe "SDoctest environment profiles":
+    it "keeps the CI override within its fence and restores the inherited value":
+        val blocks = extract_sdoctest_blocks(PROFILE_FIXTURE)
+        expect(blocks.len()).to_equal(2)
+        val config = load_sdoctest_config("config/sdoctest.sdn")
+        val options = parse_test_args(["--mode=interpreter", "--no-db"])
+        val inherited = env_get_nullable(PROFILE_KEY)
+        val configured = set_profile_fixture_env(PROFILE_KEY, Some("interpreter"))
+        val ci = run_sdoctest_block(blocks[0], config, "default", options, "")
+        val after_ci = env_get_nullable(PROFILE_KEY)
+        val slow = run_sdoctest_block(blocks[1], config, "default", options, "")
+        val after_slow = env_get_nullable(PROFILE_KEY)
+        val restored = set_profile_fixture_env(PROFILE_KEY, inherited)
+
+        expect(configured).to_equal(true)
+        expect(restored).to_equal(true)
+        expect(ci.status).to_equal(BlockStatus.Passed)
+        expect(ci.stdout.trim()).to_equal("ci")
+        expect(after_ci).to_equal(Some("interpreter"))
+        expect(slow.status).to_equal(BlockStatus.Passed)
+        expect(slow.stdout.trim()).to_equal("interpreter")
+        expect(after_slow).to_equal(Some("interpreter"))
+
+    it "restores the pre-launch environment on a compiler admission error":
+        val blocks = extract_sdoctest_blocks(PROFILE_FIXTURE)
+        expect(blocks.len()).to_equal(2)
+        val config = load_sdoctest_config("config/sdoctest.sdn")
+        var options = parse_test_args(["--mode=interpreter", "--no-db"])
+        options.compiler = "invalid-profile-test-selector"
+        val inherited = env_get_nullable(PROFILE_KEY)
+        val baselines: [text?] = [None, Some("")]
+        for baseline in baselines:
+            val configured = set_profile_fixture_env(PROFILE_KEY, baseline)
+            val observed_baseline = env_get_nullable(PROFILE_KEY)
+            val refused = run_sdoctest_block(blocks[0], config, "default", options, "")
+            val after = env_get_nullable(PROFILE_KEY)
+            val restored = set_profile_fixture_env(PROFILE_KEY, inherited)
+
+            expect(configured).to_equal(true)
+            expect(restored).to_equal(true)
+            expect(refused.status).to_equal(BlockStatus.Error)
+            expect(refused.error).to_contain("unknown --compiler value")
+            expect(observed_baseline).to_equal(baseline)
+            expect(after).to_equal(baseline)
+
+    it "restores the caller's mode pin and its explicit-child record":
+        val blocks = extract_sdoctest_blocks(PROFILE_FIXTURE)
+        expect(blocks.len()).to_equal(2)
+        var config = load_sdoctest_config("config/sdoctest.sdn")
+        config.environments = [SdoctestEnv(name: "ci", timeout: 5000, run_config: "",
+            env_vars: {"SIMPLE_EXECUTION_MODE": "jit", "simple_execution_mode": "jit"})]
+        var options = parse_test_args(["--mode=interpreter", "--no-db"])
+        options.compiler = "invalid-profile-test-selector"
+        val script_keys = ["SIMPLE_EXECUTION_MODE", "simple_execution_mode", "SIMPLE_RUNTIME_MODE",
+            SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV]
+        var inherited: [(text, text?)] = []
+        for key in script_keys:
+            inherited.push((key, env_get_nullable(key)))
+
+        val mode_set = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+        val scrub_set = env_set(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, "1")
+        val record_cleared = set_profile_fixture_env(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, None)
+        val runtime_set = env_set("SIMPLE_RUNTIME_MODE", "interpreter")
+        val expected_record = Some("{getpid()}:SIMPLE_RUNTIME_MODE")
+        val record_before = env_get_nullable(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV)
+        val lower_mode_before = env_get_nullable("simple_execution_mode")
+        val refused = run_sdoctest_block(blocks[0], config, "default", options, "")
+        val mode_after = env_get_nullable("SIMPLE_EXECUTION_MODE")
+        val lower_mode_after = env_get_nullable("simple_execution_mode")
+        val record_after = env_get_nullable(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV)
+        var restored = true
+        for (key, value) in inherited:
+            if not set_profile_fixture_env(key, value):
+                restored = false
+
+        expect(mode_set and scrub_set and record_cleared and runtime_set and restored).to_equal(true)
+        expect(record_before).to_equal(expected_record)
+        expect(refused.status).to_equal(BlockStatus.Error)
+        expect(refused.error).to_contain("unknown --compiler value")
+        expect(mode_after).to_equal(Some("interpret"))
+        expect(lower_mode_after).to_equal(lower_mode_before)
+        expect(record_after).to_equal(expected_record)

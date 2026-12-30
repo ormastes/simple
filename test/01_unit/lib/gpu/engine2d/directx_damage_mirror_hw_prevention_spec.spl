@@ -1,0 +1,146 @@
+"""DirectX 11 Hardware Prevention Spec — Kept Host Mirror Damaged Readback
+
+@tag: gpu, engine2d, directx, damage, present, hardware
+@cover src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl 10%
+
+Exercises DirectXBackend end-to-end on live Windows DirectX 11 hardware:
+initializes a real D3D11 device via spl_directx.dll, renders a background,
+renders tracked and staged damaged sub-rects, calls read_pixels_damaged, and
+verifies the kept damage_mirror preserves prior pixels outside the damaged
+rects, retains updates across repeated damaged reads, and matches full GPU
+readback pixel-for-pixel.
+"""
+# @req: REQ-GPU-DX11-PARITY
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.backend_directx.{DirectXBackend}
+
+val HW_W: i32 = 64
+val HW_H: i32 = 32
+val HW_PIXELS: i64 = 2048
+val BG_COLOR: u32 = 0xff102030u32
+val RECT1_COLOR: u32 = 0xffff2244u32
+val RECT2_COLOR: u32 = 0xff22cc66u32
+val RECT3_COLOR: u32 = 0xff3388ffu32
+val RECT4_COLOR: u32 = 0xffeecc11u32
+val RECT5_COLOR: u32 = 0xffaa44eeu32
+
+fn count_color(pixels: [u32], colour: u32) -> i64:
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < pixels.len().to_i64():
+        if pixels[i] == colour:
+            n = n + 1
+        i = i + 1
+    n
+
+fn rect_all_equal(pixels: [u32], x0: i32, y0: i32, rw: i32, rh: i32, colour: u32) -> bool:
+    var y = y0
+    while y < y0 + rh:
+        var x = x0
+        while x < x0 + rw:
+            val idx = y.to_i64() * HW_W.to_i64() + x.to_i64()
+            if pixels[idx] != colour:
+                return false
+            x = x + 1
+        y = y + 1
+    true
+
+fn arrays_equal(a: [u32], b: [u32]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len().to_i64():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+describe "DirectX 11 live hardware damaged readback into the kept host mirror":
+    it "updates damaged sub-rects and preserves unchanged background and prior rects":
+        var b = DirectXBackend.create()
+        val ok = b.init(HW_W, HW_H)
+        expect(ok).to_equal(true)
+        expect(b.device_handle > 0).to_equal(true)
+        expect(b.device_identity > 0).to_equal(true)
+        expect(b.d_framebuffer > 0).to_equal(true)
+        expect(b.cpu_fallback_used).to_equal(false)
+        expect(b.leaf).to_equal("leaf=native-d3d11")
+
+        # Initial background clear + full mirror fill.
+        b.clear(BG_COLOR)
+        val initial = b.read_pixels_damaged(16)
+        expect(initial.len().to_i64()).to_equal(HW_PIXELS)
+        expect(b.present_readback_bytes).to_equal(HW_PIXELS * 4)
+        expect(count_color(initial, BG_COLOR)).to_equal(HW_PIXELS)
+        expect(count_color(b.damage_mirror, BG_COLOR)).to_equal(HW_PIXELS)
+
+        # Clean reuse: no draws, zero bytes read back.
+        val clean = b.read_pixels_damaged(16)
+        expect(b.present_readback_bytes).to_equal(0)
+        expect(clean.len().to_i64()).to_equal(HW_PIXELS)
+        expect(count_color(clean, BG_COLOR)).to_equal(HW_PIXELS)
+
+        # Damaged sub-rect 1 (tracked damage): 12x6 at (8, 4).
+        b.draw_rect_filled(8, 4, 12, 6, RECT1_COLOR)
+        val after_r1 = b.read_pixels_damaged(16)
+        expect(b.cpu_fallback_used).to_equal(false)
+        expect(b.present_readback_bytes).to_equal(12 * 6 * 4)
+        expect(after_r1.len().to_i64()).to_equal(HW_PIXELS)
+        expect(rect_all_equal(b.damage_mirror, 8, 4, 12, 6, RECT1_COLOR)).to_equal(true)
+        expect(rect_all_equal(after_r1, 8, 4, 12, 6, RECT1_COLOR)).to_equal(true)
+        expect(count_color(b.damage_mirror, RECT1_COLOR)).to_equal(72)
+        expect(count_color(b.damage_mirror, BG_COLOR)).to_equal(HW_PIXELS - 72)
+
+        # Repeated damaged sub-rect 2 (tracked damage): 10x8 at (40, 18).
+        b.draw_rect_filled(40, 18, 10, 8, RECT2_COLOR)
+        val after_r2 = b.read_pixels_damaged(16)
+        expect(b.cpu_fallback_used).to_equal(false)
+        expect(b.present_readback_bytes).to_equal(10 * 8 * 4)
+        expect(rect_all_equal(b.damage_mirror, 40, 18, 10, 8, RECT2_COLOR)).to_equal(true)
+        expect(rect_all_equal(b.damage_mirror, 8, 4, 12, 6, RECT1_COLOR)).to_equal(true)
+        expect(rect_all_equal(after_r2, 40, 18, 10, 8, RECT2_COLOR)).to_equal(true)
+        expect(rect_all_equal(after_r2, 8, 4, 12, 6, RECT1_COLOR)).to_equal(true)
+        expect(count_color(b.damage_mirror, RECT1_COLOR)).to_equal(72)
+        expect(count_color(b.damage_mirror, RECT2_COLOR)).to_equal(80)
+        expect(count_color(b.damage_mirror, BG_COLOR)).to_equal(HW_PIXELS - 152)
+
+        # Overlapping damaged sub-rect 3 (tracked damage): 12x6 at (12, 6),
+        # overlapping 8x4 = 32 pixels of rect 1.
+        b.draw_rect_filled(12, 6, 12, 6, RECT3_COLOR)
+        val after_r3 = b.read_pixels_damaged(16)
+        expect(b.cpu_fallback_used).to_equal(false)
+        expect(b.present_readback_bytes).to_equal(12 * 6 * 4)
+        expect(rect_all_equal(b.damage_mirror, 12, 6, 12, 6, RECT3_COLOR)).to_equal(true)
+        expect(rect_all_equal(after_r3, 12, 6, 12, 6, RECT3_COLOR)).to_equal(true)
+        expect(count_color(b.damage_mirror, RECT3_COLOR)).to_equal(72)
+        expect(count_color(b.damage_mirror, RECT1_COLOR)).to_equal(40)
+        expect(count_color(b.damage_mirror, RECT2_COLOR)).to_equal(80)
+        expect(count_color(b.damage_mirror, BG_COLOR)).to_equal(HW_PIXELS - 192)
+
+        # Staged multi-rect damage: two disjoint rects updated in one call.
+        b.draw_rect_filled(2, 20, 4, 4, RECT4_COLOR)
+        b.draw_rect_filled(52, 2, 6, 5, RECT5_COLOR)
+        val staged_ok = b.stage_present_damage([2, 20, 4, 4, 52, 2, 6, 5])
+        expect(staged_ok).to_equal(true)
+        val after_staged = b.read_pixels_damaged(16)
+        expect(b.cpu_fallback_used).to_equal(false)
+        expect(b.present_readback_bytes).to_equal((16 + 30) * 4)
+        expect(rect_all_equal(b.damage_mirror, 2, 20, 4, 4, RECT4_COLOR)).to_equal(true)
+        expect(rect_all_equal(b.damage_mirror, 52, 2, 6, 5, RECT5_COLOR)).to_equal(true)
+        expect(rect_all_equal(b.damage_mirror, 40, 18, 10, 8, RECT2_COLOR)).to_equal(true)
+        expect(rect_all_equal(b.damage_mirror, 12, 6, 12, 6, RECT3_COLOR)).to_equal(true)
+        expect(count_color(b.damage_mirror, RECT4_COLOR)).to_equal(16)
+        expect(count_color(b.damage_mirror, RECT5_COLOR)).to_equal(30)
+        expect(count_color(b.damage_mirror, RECT1_COLOR)).to_equal(40)
+        expect(count_color(b.damage_mirror, RECT2_COLOR)).to_equal(80)
+        expect(count_color(b.damage_mirror, RECT3_COLOR)).to_equal(72)
+        expect(count_color(b.damage_mirror, BG_COLOR)).to_equal(HW_PIXELS - 238)
+
+        # Full GPU readback must match the kept host mirror pixel-for-pixel.
+        val full_gpu = b.read_pixels()
+        expect(full_gpu.len().to_i64()).to_equal(HW_PIXELS)
+        expect(arrays_equal(after_staged, full_gpu)).to_equal(true)
+        expect(arrays_equal(b.damage_mirror, full_gpu)).to_equal(true)
+
+        b.shutdown()

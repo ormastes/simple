@@ -5,11 +5,11 @@
 use std::sync::Arc;
 use crate::error::{codes, CompileError, ErrorContext};
 use crate::interpreter::interpreter_helpers::{
-    eval_option_and_then, eval_option_filter, eval_option_map, eval_option_or_else, eval_result_and_then,
-    eval_result_map, eval_result_map_err, eval_result_or_else, OptionResultEvalContext,
+    call_callable, eval_option_and_then, eval_option_filter, eval_option_map, eval_option_or_else,
+    eval_result_and_then, eval_result_map, eval_result_map_err, eval_result_or_else, OptionResultEvalContext,
 };
 use crate::interpreter::{
-    eval_arg, evaluate_expr, exec_block_fn, Control, Enums, ImplMethods, UNIT_FAMILY_CONVERSIONS, UNIT_SUFFIX_TO_FAMILY,
+    eval_arg, exec_block_fn, Control, Enums, ImplMethods, UNIT_FAMILY_CONVERSIONS, UNIT_SUFFIX_TO_FAMILY,
 };
 use crate::interpreter_unit::decompose_si_prefix;
 use crate::value::{Env, OptionVariant, ResultVariant, SpecialEnumType, Value};
@@ -304,24 +304,14 @@ pub fn handle_option_methods(
             }
             // Call the function to get default value
             let func_arg = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            if let Value::Lambda {
-                params: _,
-                body,
-                env: captured,
-            } = func_arg
-            {
-                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                let mut local_env = Env::clone(&captured);
-                return Ok(Some(evaluate_expr(
-                    &body,
-                    &mut local_env,
-                    functions,
-                    classes,
-                    enums,
-                    impl_methods,
-                )?));
-            }
-            return Ok(Some(Value::Nil));
+            return Ok(Some(call_callable(
+                func_arg,
+                &[],
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?));
         }
         "or" => {
             // Returns self if Some, otherwise returns the other Option
@@ -513,26 +503,15 @@ pub fn handle_result_methods(
             // Call the function with error value to get default
             if let Some(err_val) = payload {
                 let func_arg = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
-                if let Value::Lambda {
-                    params,
-                    body,
-                    env: captured,
-                } = func_arg
-                {
-                    let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), err_val.as_ref().clone());
-                    }
-                    return Ok(Some(evaluate_expr(
-                        &body,
-                        &mut local_env,
-                        functions,
-                        classes,
-                        enums,
-                        impl_methods,
-                    )?));
-                }
+                let err = std::slice::from_ref(err_val.as_ref());
+                return Ok(Some(call_callable(
+                    func_arg,
+                    err,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?));
             }
             Ok(Some(Value::Nil))
         }

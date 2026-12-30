@@ -9,8 +9,9 @@ use crate::codegen::common_backend::{enum_runtime_module_name_from_path, module_
 use crate::incremental::SourceInfo;
 use crate::pipeline::execution::runtime_bundle_env_lock_for_tests as runtime_bundle_env_lock;
 use super::linker::{
-    add_extra_link_objects, freestanding_boot_dir, is_boot_c_translation_unit, minimal_boot_asm_source_allowed,
-    minimal_boot_source_allowed, split_extra_link_objects, validate_extra_link_objects,
+    add_extra_link_objects, boot_c_optimisation_flags, freestanding_boot_dir, is_boot_c_translation_unit,
+    minimal_boot_asm_source_allowed, minimal_boot_source_allowed, split_extra_link_objects,
+    validate_extra_link_objects,
 };
 use super::tools::{find_compiler_rt_builtins, find_hosted_runtime_rlib};
 use simple_simd::{host_cpu_config, reset_host_cpu_config_cache_for_tests, HostCpuConfig, SimdTier};
@@ -147,6 +148,26 @@ fn source_defines_callable(path: &Path, name: &str) -> bool {
 }
 
 #[test]
+fn x86_64_boot_c_is_optimised_without_trusting_undefined_behaviour() {
+    use simple_common::target::TargetArch;
+    let flags = boot_c_optimisation_flags(TargetArch::X86_64);
+    assert_eq!(
+        flags,
+        [
+            "-O2",
+            "-fno-builtin",
+            "-fno-strict-aliasing",
+            "-fwrapv",
+            "-fno-delete-null-pointer-checks"
+        ]
+    );
+    // The other kernels' boot C has not been checked at any other level.
+    for arch in [TargetArch::Aarch64, TargetArch::Riscv64, TargetArch::Riscv32, TargetArch::X86] {
+        assert!(boot_c_optimisation_flags(arch).is_empty());
+    }
+}
+
+#[test]
 fn boot_source_discovery_keeps_required_core_and_skips_fragments() {
     assert!(is_boot_c_translation_unit(Path::new("boot_entry.c")));
     // This legacy file is intentionally still a standalone TU: it owns unique
@@ -154,6 +175,7 @@ fn boot_source_discovery_keeps_required_core_and_skips_fragments() {
     assert!(is_boot_c_translation_unit(Path::new("baremetal_runtime_core.inc.c")));
     assert!(!is_boot_c_translation_unit(Path::new("runtime_tail.inc.c")));
     assert!(!is_boot_c_translation_unit(Path::new("crt0.S")));
+    assert!(!is_boot_c_translation_unit(Path::new("up2_dci_uefi_loader.c")));
 }
 
 #[test]
@@ -448,8 +470,8 @@ fn simpleos_entry_closure_compatibility_owners_are_explicit() {
 
 #[test]
 fn pure_simple_lambda_inline_helper_has_both_callers() {
-    let lowering = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl");
-    let methods = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl");
+    let lowering = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl");
+    let methods = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl");
     assert!(lowering.contains("me lower_inline_lambda_with_locals("));
     assert!(lowering.contains("self.lower_inline_lambda_with_locals(params, body, arg_locals)"));
     assert!(methods.contains("self.lower_inline_lambda_with_locals(map_params, map_body, [some_val_map])"));
@@ -457,7 +479,7 @@ fn pure_simple_lambda_inline_helper_has_both_callers() {
 
 #[test]
 fn folded_global_scalar_type_calls_keep_mir_lowering_receiver_ownership() {
-    let dispatch = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl");
+    let dispatch = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/expr_field_provenance_v1.spl");
     assert!(dispatch.contains("fn folded_global_scalar_type(constant: MirConstant) -> MirType:"));
     // The helper is module-level (8e84e2fa086): callers resolve it directly,
     // and a `self.` call would look for a method that does not exist.
@@ -960,8 +982,12 @@ fn native_project_extra_provider_resolves_symbol_and_suppresses_stub() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -3173,6 +3199,77 @@ fn test_runtime_inputs_fingerprint_tracks_names_and_content() {
     assert_ne!(changed_content, changed_names);
 }
 
+/// A listed source includes files that the list does not name. A change in one
+/// of them, in a subdirectory too, must not leave the old archive in the cache.
+#[test]
+fn test_runtime_inputs_fingerprint_tracks_unlisted_runtime_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("src").join("runtime");
+    let abi = temp.path().join("src/compiler/70.backend/backend_plugin/abi");
+    std::fs::create_dir_all(root.join("platform")).unwrap();
+    std::fs::create_dir_all(&abi).unwrap();
+    std::fs::write(root.join("a.c"), b"#include \"b.h\"\n").unwrap();
+    let unlisted = [
+        root.join("b.h"),
+        root.join("included.c"),
+        root.join("platform").join("p.h"),
+        abi.join("simple_backend_plugin_v1.h"),
+    ];
+    for path in &unlisted {
+        std::fs::write(path, b"one").unwrap();
+    }
+    std::fs::write(root.join("notes.md"), b"one").unwrap();
+
+    let mut last = runtime_inputs_fingerprint(&root, &["a.c"]).unwrap();
+    for path in &unlisted {
+        std::fs::write(path, b"two").unwrap();
+        let next = runtime_inputs_fingerprint(&root, &["a.c"]).unwrap();
+        assert_ne!(last, next, "a change in {} was not seen", path.display());
+        last = next;
+    }
+    std::fs::write(root.join("notes.md"), b"two").unwrap();
+    assert_eq!(last, runtime_inputs_fingerprint(&root, &["a.c"]).unwrap());
+    std::fs::remove_file(&unlisted[3]).unwrap();
+    assert_ne!(last, runtime_inputs_fingerprint(&root, &["a.c"]).unwrap());
+}
+
+/// Two edits of the same length must not cancel. A digest that only multiplies
+/// keeps a change in the last byte of a word in its top byte, and one value of
+/// the last byte of the next word then restores the old digest.
+#[test]
+fn test_runtime_inputs_fingerprint_sees_two_edits_in_one_unlisted_file() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("a.c"), b"int a;\n").unwrap();
+    let header = temp.path().join("b.h");
+    let original = *b"#define A 0\n#define B 0\n";
+    std::fs::write(&header, original).unwrap();
+    let first = runtime_inputs_fingerprint(temp.path(), &["a.c"]).unwrap();
+
+    let mut edited = original;
+    edited[7] = b'4';
+    for last in 0..=255_u8 {
+        edited[15] = last;
+        std::fs::write(&header, edited).unwrap();
+        let next = runtime_inputs_fingerprint(temp.path(), &["a.c"]).unwrap();
+        assert_ne!(first, next, "byte 7 changed and byte 15 set to {last} gave the first digest");
+    }
+}
+
+/// An unlisted file that cannot be read does not stop the build; its name is
+/// still part of the digest.
+#[cfg(unix)]
+#[test]
+fn test_runtime_inputs_fingerprint_survives_a_dangling_link() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("a.c"), b"int a;\n").unwrap();
+    let first = runtime_inputs_fingerprint(temp.path(), &["a.c"]).unwrap();
+
+    std::os::unix::fs::symlink("user@host.1234:1", temp.path().join(".#a.c")).unwrap();
+    let linked = runtime_inputs_fingerprint(temp.path(), &["a.c"]).expect("a dangling link is not an error");
+    assert_ne!(first, linked);
+    assert!(runtime_inputs_fingerprint(temp.path(), &["a.c", "gone.c"]).is_none());
+}
+
 #[test]
 fn test_core_c_runtime_target_flags_cover_aarch64_atomics_and_riscv_vectors() {
     use simple_common::target::{Target, TargetArch, TargetOS};
@@ -3352,7 +3449,7 @@ fn test_windows_gnu_target_compiler_prefers_arch_llvm_mingw_and_rejects_msvc_cla
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_required_abi_probe(repo_root: &Path, temp_root: &Path, runtime: &Path, label: &str) {
     let source = temp_root.join(format!("{label}_abi_probe.c"));
     let exe = temp_root.join(format!("{label}_abi_probe"));
@@ -3361,10 +3458,21 @@ fn run_required_abi_probe(repo_root: &Path, temp_root: &Path, runtime: &Path, la
         &source,
         r#"
 #include <stdint.h>
+#include <string.h>
 #include "runtime.h"
 
-int main(void) {
+int main(int argc, char** argv) {
     __simple_runtime_init();
+    if (argc > 1 && strcmp(argv[1], "--oom-array") == 0) {
+        if (rt_array_new(100000001LL) != NULL) return 42;
+        __simple_runtime_shutdown();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--oom-string") == 0) {
+        if (rt_string_new((const uint8_t*)"x", UINT64_MAX) != rt_value_nil()) return 58;
+        __simple_runtime_shutdown();
+        return 0;
+    }
     if (rt_value_as_int(rt_value_int(-7)) != -7) return 9;
     SplArray* values = rt_array_new(2);
     if (!values) return 10;
@@ -3410,8 +3518,10 @@ int main(void) {
     if (!words_joined || rt_array_len(words_joined) != 2) return 39;
     if (rt_typed_words_u64_at(words_joined, 0) != 0x100000000LL ||
         rt_typed_words_u64_at(words_joined, 1) != -1LL) return 40;
-    if (rt_array_concat(words_left, tail) != NULL) return 41;
-    if (rt_array_new(100000001LL) != NULL) return 42;
+    SplArray* mixed_words = rt_array_concat(words_left, tail);
+    if (!mixed_words || rt_array_len(mixed_words) != 2) return 41;
+    if (rt_value_as_int(rt_array_get(mixed_words, 0)) != 0x100000000LL ||
+        rt_array_get(mixed_words, 1) != rt_value_int(30)) return 73;
     int64_t abc = rt_string_new((const uint8_t*)"abc", 3);
     SplArray* bytes = (SplArray*)(uintptr_t)rt_string_bytes(abc);
     if (rt_array_len(bytes) != 3) return 43;
@@ -3456,7 +3566,6 @@ int main(void) {
     int64_t single_separator_path = rt_path_join((const uint8_t*)"/tmp/cache/", 11, (const uint8_t*)"object", 6);
     if (rt_string_len(single_separator_path) != 17 ||
         memcmp(rt_string_data(single_separator_path), "/tmp/cache/object", 17) != 0) return 57;
-    if (rt_string_new((const uint8_t*)"x", UINT64_MAX) != rt_value_nil()) return 58;
     int64_t out = rt_string_new((const uint8_t*)"out:", 4);
     int64_t err = rt_string_new((const uint8_t*)"err", 3);
     rt_stdout_write(out);
@@ -3506,9 +3615,56 @@ int main(void) {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "out:Z7true");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "err");
+
+    // Since commit c32843cb55, the hosted C runtime (`core_c`) stops with
+    // exit code 1 and `panic: out of memory: ...` on over-capacity array and
+    // string allocations rather than returning NULL/nil. Verify those bounds
+    // in separate child processes so the main ABI probe completes cleanly.
+    for (flag, expected_stderr) in [
+        ("--oom-array", "panic: out of memory: array: 100000001 x 8 bytes"),
+        ("--oom-string", "panic: out of memory: text:"),
+    ] {
+        let oom_out = std::process::Command::new(&exe)
+            .arg(flag)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&oom_out.stdout);
+        let stderr = String::from_utf8_lossy(&oom_out.stderr);
+        if label == "core_c" {
+            assert_eq!(
+                oom_out.status.code(),
+                Some(1),
+                "{label} ABI probe {flag} should stop with exit 1: status={} stdout={:?} stderr={:?}",
+                oom_out.status,
+                stdout,
+                stderr
+            );
+            assert!(
+                stdout.is_empty(),
+                "{label} ABI probe {flag} should emit empty stdout, got {:?}",
+                stdout
+            );
+            assert!(
+                stderr.contains(expected_stderr),
+                "{label} ABI probe {flag} stderr missing {:?}: got {:?}",
+                expected_stderr,
+                stderr
+            );
+        } else {
+            let returned_sentinel = oom_out.status.success();
+            let stopped_oom = oom_out.status.code() == Some(1) && stderr.contains("panic: out of memory:");
+            assert!(
+                returned_sentinel || stopped_oom,
+                "{label} ABI probe {flag} neither returned sentinel nor stopped with OOM: status={} stdout={:?} stderr={:?}",
+                oom_out.status,
+                stdout,
+                stderr
+            );
+        }
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_core_lane_runtime_required_abi_stdout_stderr_and_values() {
     let _guard = runtime_bundle_env_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -6832,6 +6988,52 @@ fn test_global_enum_payload_keeps_nested_enum_owner() {
 }
 
 #[test]
+fn test_llvm_mangle_keeps_result_types_of_imported_callees() {
+    use crate::hir::TypeId;
+    use crate::mir::{CallTarget, MirInst, VReg};
+    let mut mir = crate::mir::MirModule::new();
+    let mut func = crate::mir::MirFunction::new("main".to_string(), TypeId::VOID, simple_parser::Visibility::Private);
+    for (dest, name) in [(0, "unknown"), (1, "widen"), (2, "wide")] {
+        func.blocks[0].instructions.push(MirInst::ConstInt { dest: VReg(9), value: 1 });
+        func.blocks[0].instructions.push(MirInst::Call {
+            dest: Some(VReg(dest)),
+            target: CallTarget::Pure(name.to_string()),
+            args: vec![],
+        });
+    }
+    func.blocks[0].terminator = crate::mir::Terminator::Return(None);
+    mir.functions.push(func);
+    let source_types = std::collections::HashMap::from([
+        ("widen".to_string(), TypeId::F64),
+        ("wide".to_string(), TypeId::U64),
+        ("not_called".to_string(), TypeId::F32),
+    ]);
+    let use_map = std::collections::HashMap::from([
+        ("widen".to_string(), "conv__widen".to_string()),
+        ("wide".to_string(), "conv__wide".to_string()),
+    ]);
+
+    let result_types = super::mangle::callee_result_types(&mir, &source_types);
+    super::mangle::mangle_mir(
+        &mut mir,
+        "app__entry",
+        true,
+        &std::collections::HashMap::new(),
+        &std::collections::HashSet::new(),
+        &use_map,
+        &std::collections::HashMap::new(),
+    );
+
+    assert_eq!(
+        super::mangle::result_types_by_callee(&mir, result_types),
+        std::collections::HashMap::from([
+            ("conv__widen".to_string(), TypeId::F64),
+            ("conv__wide".to_string(), TypeId::U64),
+        ])
+    );
+}
+
+#[test]
 fn test_llvm_mangle_renames_imported_global_declarations_with_uses() {
     let mut mir = crate::mir::MirModule::new();
     mir.globals
@@ -7329,8 +7531,12 @@ int main(void) { app_call(); return 0; }
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -7450,8 +7656,12 @@ void __module_init_security_registry(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -7763,8 +7973,12 @@ int main(int argc, char** argv) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -7907,8 +8121,12 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -7986,8 +8204,12 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -8059,8 +8281,12 @@ int main(void) { return (int)run_check(); }
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -8347,7 +8573,7 @@ int main(void) {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_simple_core_source_tree_emits_partial_runtime_archive() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -8388,9 +8614,14 @@ fn test_simple_core_source_tree_emits_partial_runtime_archive() {
     let missing = simple_common::CORE_REQUIRED_RUNTIME_SYMBOLS
         .iter()
         .filter(|symbol| {
-            !stdout
-                .lines()
-                .any(|line| line.split_whitespace().last() == Some(**symbol))
+            !stdout.lines().any(|line| {
+                let Some(sym) = line.split_whitespace().last() else {
+                    return false;
+                };
+                #[cfg(target_os = "macos")]
+                let sym = sym.strip_prefix('_').unwrap_or(sym);
+                sym == **symbol
+            })
         })
         .copied()
         .collect::<Vec<_>>();
@@ -8673,6 +8904,54 @@ int main(void) {
     );
 }
 
+/// Regression for `seed_test_simple_core_archive_rt_alloc_not_declared_2026-12-23`:
+/// when a runtime-provider module (such as `src/runtime/simple_core/core_memory.spl`
+/// on `linux_aarch64`) both defines `pub fn rt_alloc` locally and initializes a
+/// function-valued or struct-valued module global, `ensure_runtime_functions_declared`
+/// keeps `rt_alloc` in `func_ids` rather than `runtime_funcs`. `compile_module_init`
+/// must resolve `rt_alloc` from `func_ids` instead of failing with `rt_alloc not declared`.
+#[test]
+fn test_module_init_resolves_locally_defined_rt_alloc_for_fn_global() {
+    let temp = tempfile::tempdir().unwrap();
+    let src_dir = temp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("local_alloc_provider.spl"),
+        concat!(
+            "struct Pair:\n",
+            "    a: i64\n",
+            "    b: i64\n",
+            "\n",
+            "pub fn rt_alloc(size: i64) -> i64:\n",
+            "    size\n",
+            "\n",
+            "fn default_hook(kind: i64, ptr: i64, generation: i64) -> i8:\n",
+            "    0\n",
+            "\n",
+            "var g_hook: fn(i64, i64, i64) -> i8 = default_hook\n",
+            "var g_pair: Pair = Pair(a: 1, b: 2)\n",
+            "\n",
+            "pub fn read_pair_sum() -> i64:\n",
+            "    g_pair.a + g_pair.b\n",
+        ),
+    )
+    .unwrap();
+    let archive = temp.path().join("liblocal_alloc_provider.a");
+    let result = NativeProjectBuilder::new(temp.path().to_path_buf(), archive.clone())
+        .config(NativeBuildConfig {
+            emit_archive: true,
+            clean: true,
+            incremental: false,
+            no_mangle: true,
+            ..NativeBuildConfig::default()
+        })
+        .source_dir(src_dir)
+        .build()
+        .unwrap();
+    assert_eq!(result.output, archive);
+    assert!(archive.exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn test_simple_lsp_mcp_reduced_closure_avoids_broad_runtime_facades() {
@@ -8708,7 +8987,7 @@ fn test_simple_lsp_mcp_reduced_closure_avoids_broad_runtime_facades() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_core_c_lane_simple_lsp_mcp_startup_initialize_reduced_source() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -8720,9 +8999,8 @@ fn test_core_c_lane_simple_lsp_mcp_startup_initialize_reduced_source() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let output_dir = PathBuf::from("/tmp/simple-lsp-mcp-core-c-startup");
-    let _ = std::fs::create_dir_all(&output_dir);
-    let output = output_dir.join("simple_lsp_mcp_startup");
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("simple_lsp_mcp_startup");
 
     let result = NativeProjectBuilder::new(repo_root.clone(), output.clone())
         .config(NativeBuildConfig {
@@ -8738,8 +9016,13 @@ fn test_core_c_lane_simple_lsp_mcp_startup_initialize_reduced_source() {
         .build()
         .unwrap();
 
+    // Reduced-closure core-c simple_lsp_mcp now statically includes in-process
+    // lsp_query, saml, query_visibility, code_mode, and parent_watch (~1.17 MB
+    // stripped on Linux ELF, ~1.80 MB stripped on macOS Mach-O), staying an
+    // order of magnitude smaller than a full native_all link while catching
+    // accidental broad-runtime bloat.
     assert!(
-        result.binary_size < 512_000,
+        result.binary_size < 3_000_000,
         "startup-only simple_lsp_mcp too large: {}",
         result.binary_size
     );
@@ -8849,8 +9132,12 @@ fn test_freestanding_weak_boot_alias_uses_strong_simple_suffix_match() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -9778,8 +10065,12 @@ fn empty_import_map_result() -> imports::ImportMapResult {
         enum_runtime_collision: None,
         data_exports: std::collections::HashSet::new(),
         data_literals: std::collections::HashMap::new(),
+        free_fn_symbols: std::collections::HashSet::new(),
+        public_fn_symbols: std::collections::HashSet::new(),
         fn_arities: std::collections::HashMap::new(),
         fn_return_types: std::collections::HashMap::new(),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::collections::HashMap::new(),
         interface_param_defaults: std::collections::HashMap::new(),
         interface_decls: Vec::new(),
@@ -10047,8 +10338,12 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -10084,6 +10379,102 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         err.contains("SIMPLE_ALLOW_UNRESOLVED_RUNTIME"),
         "the verdict must state the escape hatch; got: {err}"
     );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn test_generate_stub_object_rejects_undefined_user_symbol_not_in_imports() {
+    let _guard = no_stub_fallback_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    if std::process::Command::new(&cc).arg("--version").output().is_err() {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let main_c = temp.path().join("missing_name.c");
+    let main_o = temp.path().join("missing_name.o");
+    std::fs::write(
+        &main_c,
+        r#"
+extern long _sffi_env_get(void);
+extern long missing_answer(long x);
+int main(void) {
+    return (int)(_sffi_env_get() + missing_answer(5));
+}
+"#,
+    )
+    .unwrap();
+    assert!(std::process::Command::new(&cc)
+        .args(["-c", "-ffunction-sections", "-fdata-sections"])
+        .arg(&main_c)
+        .arg("-o")
+        .arg(&main_o)
+        .status()
+        .unwrap()
+        .success());
+
+    let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        import_map: std::sync::Arc::new(std::collections::HashMap::new()),
+        ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
+        all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
+        re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
+        trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
+        trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
+        vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
+        struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
+        unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
+        struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
+        duplicate_struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
+        enum_defs: std::sync::Arc::new(std::collections::HashMap::new()),
+        duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
+        data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
+        fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
+        method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
+        struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
+        populate_global_struct_defs: false,
+        populate_global_enum_defs: false,
+    };
+
+    let saved = [
+        ("SIMPLE_NO_STUB_FALLBACK", std::env::var_os("SIMPLE_NO_STUB_FALLBACK")),
+        ("SIMPLE_ALLOW_INTERNAL_STUBS", std::env::var_os("SIMPLE_ALLOW_INTERNAL_STUBS")),
+        ("SIMPLE_BOOTSTRAP", std::env::var_os("SIMPLE_BOOTSTRAP")),
+    ];
+    std::env::remove_var("SIMPLE_NO_STUB_FALLBACK");
+    std::env::remove_var("SIMPLE_ALLOW_INTERNAL_STUBS");
+    std::env::remove_var("SIMPLE_BOOTSTRAP");
+
+    let err_default = super::stubs::generate_stub_object(temp.path(), &[], &main_o, &[], &imports)
+        .expect_err("undefined non-runtime symbols must not be fabricated as nil stubs");
+    assert!(err_default.contains("_sffi_env_get"), "got: {err_default}");
+    assert!(err_default.contains("missing_answer"), "got: {err_default}");
+
+    std::env::set_var("SIMPLE_BOOTSTRAP", "1");
+    let err_bootstrap = super::stubs::generate_stub_object(temp.path(), &[], &main_o, &[], &imports)
+        .expect_err("undefined non-runtime user symbols must fail closed even under SIMPLE_BOOTSTRAP=1");
+    assert!(err_bootstrap.contains("_sffi_env_get"), "got: {err_bootstrap}");
+    assert!(err_bootstrap.contains("missing_answer"), "got: {err_bootstrap}");
+
+    std::env::set_var("SIMPLE_ALLOW_INTERNAL_STUBS", "1");
+    let allowed = super::stubs::generate_stub_object(temp.path(), &[], &main_o, &[], &imports);
+    assert!(allowed.is_ok(), "SIMPLE_ALLOW_INTERNAL_STUBS=1 escape hatch failed: {allowed:?}");
+
+    for (k, v) in saved {
+        match v {
+            Some(val) => std::env::set_var(k, val),
+            None => std::env::remove_var(k),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10811,6 +11202,257 @@ fn test_jitalias_module_alias_resolves_qualified_call() {
     assert_eq!(result.ty, crate::hir::TypeId::I64);
 }
 
+/// `use shapes as g` then `g.Thing(b: 2, a: 1)`: the use map binds a class of
+/// the aliased module under `g.Thing` like a free function, and the lowerer
+/// emitted a call to the class symbol (Cranelift: "resolved to data/type
+/// export"; LLVM: a binary that segfaults). The constructor must lower to the
+/// same StructInit as `use shapes.{Thing}`, for the aliased module's own class
+/// and not a same-named one elsewhere in the project.
+/// doc/08_tracking/bug/seed_native_module_alias_constructor_2026-12-22.md
+#[test]
+fn native_module_alias_constructor_lowers_to_struct_init() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    // `false`: no project struct tables (plain native-build); `true`: the
+    // tables an `--entry-closure` build hands the lowerer.
+    for with_struct_tables in [false, true] {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let entry = "use shapes as g\n\nfn build() -> i64:\n    val t = g.Thing(b: 2, a: 1)\n    t.a + g.run(41)\n";
+        let sources: Vec<_> = [
+            ("main.spl", entry),
+            ("shapes.spl", "class Thing:\n    a: i64\n    b: i64\n\npub fn run(value: i64) -> i64:\n    value + 1\n"),
+            ("decoy.spl", "class Thing:\n    z: text\n\npub fn run(value: i64) -> i64:\n    -1\n"),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::write(&path, source).unwrap();
+            (path, source.to_string())
+        })
+        .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        assert_eq!(use_map.get("g.Thing").map(String::as_str), Some("shapes__Thing"));
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        if with_struct_tables {
+            lowerer.set_global_struct_defs(Arc::new(imports.struct_defs.clone()));
+            lowerer.set_unique_global_struct_owners(Arc::new(imports.unique_struct_owners.clone()));
+            lowerer.set_struct_module_owners(Arc::new(imports.struct_module_owners.clone()));
+            lowerer.set_duplicate_global_struct_defs(Arc::new(imports.duplicate_struct_defs.clone()));
+        }
+        lowerer.set_qualified_import_functions(Arc::new(use_map.clone()));
+        let hir = lowerer.lower_module(&ast).expect("alias constructor must lower");
+        let mut mir = crate::mir::lower_to_mir(&hir).expect("lower alias constructor to MIR");
+        super::mangle::mangle_mir(
+            &mut mir,
+            "main",
+            false,
+            &imports.map,
+            &imports.ambiguous,
+            &use_map,
+            &std::collections::HashMap::new(),
+        );
+        let build = mir.functions.iter().find(|function| function.name == "main__build").unwrap();
+        let instructions: Vec<_> = build.blocks.iter().flat_map(|block| &block.instructions).collect();
+        let field_counts: Vec<_> = instructions
+            .iter()
+            .filter_map(|inst| match inst {
+                crate::mir::MirInst::StructInit { field_values, .. } => Some(field_values.len()),
+                _ => None,
+            })
+            .collect();
+        let targets: Vec<_> = instructions
+            .iter()
+            .filter_map(|inst| match inst {
+                crate::mir::MirInst::Call { target, .. } => Some(target.name()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            field_counts,
+            [2],
+            "g.Thing(..) must build shapes.Thing (2 fields) (struct tables: {with_struct_tables}); calls: {targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|target| target.contains("Thing")),
+            "constructor lowered to a call of the class symbol (struct tables: {with_struct_tables}): {targets:?}"
+        );
+        assert!(targets.contains(&"shapes__run"), "g.run lost its owner: {targets:?}");
+    }
+}
+
+/// `use shapes as g` then `g.Thing.make(5)`: `g.Thing` was lowered as a value
+/// and became the receiver of a `MethodCallStatic`, so the static function got
+/// that word as its first argument (LLVM printed a pointer-sized number for
+/// the field `make` filled from `n`). It must lower to the same plain call as
+/// `use shapes.{Thing}` then `Thing.make(5)`.
+/// doc/08_tracking/bug/seed_llvm_module_alias_static_call_wrong_value_2026-12-23.md
+#[test]
+fn native_module_alias_static_call_lowers_as_a_plain_call() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    const SHAPES: &str = "class Thing:\n    a: i64\n    b: i64\n\nimpl Thing:\n    static fn make(n: i64) -> Thing:\n        Thing(a: n, b: 0)\n";
+    // (static calls, plain calls of `make` with their argument counts)
+    let lower = |entry: &str| {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let sources: Vec<_> = [("main.spl", entry), ("shapes.spl", SHAPES)]
+            .into_iter()
+            .map(|(name, source)| {
+                let path = root.join(name);
+                fs::write(&path, source).unwrap();
+                (path, source.to_string())
+            })
+            .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map.clone()));
+        let hir = lowerer.lower_module(&ast).expect("static call must lower");
+        let mir = crate::mir::lower_to_mir(&hir).expect("lower static call to MIR");
+        let build = mir.functions.iter().find(|function| function.name == "build").unwrap();
+        let mut static_calls = Vec::new();
+        let mut plain_calls = Vec::new();
+        for inst in build.blocks.iter().flat_map(|block| &block.instructions) {
+            match inst {
+                crate::mir::MirInst::MethodCallStatic { func_name, .. } if func_name.contains("make") => {
+                    static_calls.push(func_name.clone())
+                }
+                crate::mir::MirInst::Call { target, args, .. } if target.name().contains("make") => {
+                    plain_calls.push(args.len())
+                }
+                _ => {}
+            }
+        }
+        (static_calls, plain_calls)
+    };
+    let direct = lower("use shapes.{Thing}\n\nfn build() -> i64:\n    val t = Thing.make(5)\n    t.a\n");
+    assert_eq!(direct, (Vec::new(), vec![1]), "control: the selective import is a plain one-argument call");
+    let aliased = lower("use shapes as g\n\nfn build() -> i64:\n    val t = g.Thing.make(5)\n    t.a\n");
+    assert_eq!(aliased, direct, "g.Thing.make(5) must lower like Thing.make(5)");
+}
+
+/// Shadowed `alias.Type.static_fn(...)` when bare `Type` is bound to another
+/// class must refuse the call instead of falling through to `MethodCallStatic`
+/// (which hands the receiver word as the first parameter on LLVM).
+/// doc/08_tracking/bug/seed_llvm_module_alias_static_call_wrong_value_2026-12-23.md
+#[test]
+fn native_module_alias_static_call_refuses_shadowed_bare_name() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    const LOCAL: &str = "class Thing:\n    z: text\n    w: i64\n\n";
+    const REMOTE: &str = "class Thing:\n    a: i64\n    b: i64\n\nimpl Thing:\n    static fn make(n: i64) -> Thing:\n        Thing(a: n, b: 0)\n";
+    let lower = |entry: &str| {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let sources: Vec<_> = [
+            ("main.spl", entry),
+            ("a/shapes.spl", REMOTE),
+            ("b/shapes.spl", LOCAL),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, source).unwrap();
+            (path, source.to_string())
+        })
+        .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map));
+        lowerer.lower_module(&ast)
+    };
+
+    for entry in [
+        "use b.shapes.{Thing}\nuse a.shapes as g\n\nfn build() -> i64:\n    val t = g.Thing.make(5)\n    t.a\n".to_string(),
+        format!("use a.shapes as g\n\n{LOCAL}fn build() -> i64:\n    val t = g.Thing.make(5)\n    t.a\n"),
+    ] {
+        let error = format!("{:?}", lower(&entry).err().expect("a bound bare name must refuse alias.Type.static_fn"));
+        assert!(error.contains("already names another type"), "{error}");
+    }
+}
+
+/// `alias.Type(...)` must never change what a bare `Type` means in the
+/// module: a same-named class bound there (imported from a module with the
+/// same file stem, or declared locally) refuses the construction, and a plain
+/// `alias.fn(...)` call loads nothing.
+#[test]
+fn native_module_alias_constructor_never_rebinds_a_bare_name() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    const LOCAL: &str = "class Thing:\n    z: text\n    w: i64\n    v: i64\n\n";
+    let lower = |entry: &str| {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let sources: Vec<_> = [
+            ("main.spl", entry),
+            ("a/util.spl", "class Thing:\n    a: i64\n    b: i64\n\npub fn run(value: i64) -> i64:\n    value + 1\n"),
+            ("b/util.spl", LOCAL),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, source).unwrap();
+            (path, source.to_string())
+        })
+        .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map));
+        lowerer.lower_module(&ast)
+    };
+
+    for entry in [
+        "use b.util.{Thing}\nuse a.util as g\n\nfn build() -> i64:\n    val t = g.Thing(1, 2)\n    t.a\n".to_string(),
+        format!("use a.util as g\n\n{LOCAL}fn build() -> i64:\n    val t = g.Thing(1, 2)\n    t.a\n"),
+    ] {
+        let error = format!("{:?}", lower(&entry).err().expect("a bound bare name must refuse the alias constructor"));
+        assert!(error.contains("already names another type"), "{error}");
+    }
+
+    let hir = lower(&format!(
+        "use a.util as g\n\n{LOCAL}fn build() -> i64:\n    val n = g.run(1)\n    val t = Thing(\"x\", 3, 4)\n    t.v + n\n"
+    ))
+    .expect("alias function call beside a local class");
+    let mir = crate::mir::lower_to_mir(&hir).expect("lower to MIR");
+    let build = mir.functions.iter().find(|function| function.name == "build").unwrap();
+    let field_counts: Vec<_> = build
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|inst| match inst {
+            crate::mir::MirInst::StructInit { field_values, .. } => Some(field_values.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(field_counts, [3], "the local Thing has three fields");
+}
+
 #[test]
 fn text_opt_kept_when_source_parses() {
     let src = "fn f(s: text?) -> i64:\n    match s:\n        case Some(v): 1\n        case None: 0\n";
@@ -11472,4 +12114,315 @@ int main(void) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// The core-C archive is reused while its listed inputs are unchanged, so a
+/// crypto header missing from the list keeps old cipher code in a warm cache.
+/// Only the crypto headers are pinned: about 100 other headers the runtime
+/// includes are not in the list either.
+#[test]
+fn core_c_cache_inputs_cover_the_crypto_headers() {
+    let source = include_str!("tools.rs");
+    let start = source.find("fn build_c_runtime_library(").unwrap();
+    let list = &source[start..start + source[start..].find("\n    ];").unwrap()];
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let mut pending = vec!["runtime_crypto_sffi_v2_impl.h".to_string()];
+    let mut seen = Vec::new();
+    while let Some(header) = pending.pop() {
+        assert!(list.contains(&format!("\"{header}\",")), "{header} is not a cache input");
+        for line in fs::read_to_string(runtime.join(&header)).unwrap().lines() {
+            if let Some(rest) = line.trim().strip_prefix("#include \"") {
+                let name = rest.split('"').next().unwrap().to_string();
+                if !seen.contains(&name) && name != header {
+                    pending.push(name);
+                }
+            }
+        }
+        seen.push(header);
+    }
+    assert!(seen.len() >= 2, "only {seen:?} checked");
+}
+
+/// Bug: `seed_native_mut_reference_to_aliased_struct_stops_2026-12-25`
+/// The import map decides each `&mut` parameter's kind in the callee's own
+/// module, so type aliases (including chained aliases, array aliases, and
+/// imported/re-exported aliases) and colliding struct/class names across
+/// modules resolve accurately without relying on a flat bare-name table.
+#[test]
+fn build_import_map_resolves_borrowed_param_kind_in_callee_module() {
+    use crate::hir::lower::BorrowedParam;
+
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let mod_a = src.join("mod_a.spl");
+    let mod_b = src.join("mod_b.spl");
+    let mod_c = src.join("mod_c.spl");
+    let facade = src.join("facade.spl");
+
+    let mod_a_src = r#"
+pub struct Slot:
+    n: i64
+
+pub struct Item:
+    v: i64
+
+pub type P = Slot
+pub type Q = P
+pub type IntList = [i64]
+
+pub fn turn_alias(s: &mut P):
+    s = Slot(n: s.n + 1)
+
+pub fn turn_chain(s: &mut Q):
+    s = Slot(n: s.n + 2)
+
+pub fn push_alias(xs: &mut IntList):
+    xs.push(1)
+
+pub fn turn_item_struct(it: &mut Item):
+    it = Item(v: it.v + 1)
+"#;
+    let mod_b_src = r#"
+pub class Item:
+    v: i64
+
+pub type C = Item
+
+pub fn turn_item_class(it: &mut Item):
+    it = Item(v: it.v + 1)
+
+pub fn turn_class_alias(it: &mut C):
+    it = Item(v: it.v + 1)
+"#;
+    let facade_src = "export use mod_a.{P}\n";
+    let mod_c_src = r#"
+use mod_a.{Slot as LocalSlot}
+use facade.{P}
+
+pub fn turn_imported_alias(s: &mut LocalSlot):
+    s.n = s.n + 1
+
+pub fn turn_facade_alias(s: &mut P):
+    s.n = s.n + 1
+"#;
+
+    fs::write(&mod_a, mod_a_src).unwrap();
+    fs::write(&mod_b, mod_b_src).unwrap();
+    fs::write(&facade, facade_src).unwrap();
+    fs::write(&mod_c, mod_c_src).unwrap();
+
+    let file_sources = vec![
+        (mod_a, mod_a_src.to_string()),
+        (mod_b, mod_b_src.to_string()),
+        (facade, facade_src.to_string()),
+        (mod_c, mod_c_src.to_string()),
+    ];
+    let result = super::imports::build_import_map(&file_sources, &[src.clone()], &src);
+
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_a__turn_alias"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_a__turn_chain"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_a__push_alias"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_a__turn_item_struct"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_b__turn_item_class"),
+        Some(&vec![Some(BorrowedParam::WriteBack)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_b__turn_class_alias"),
+        Some(&vec![Some(BorrowedParam::WriteBack)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_c__turn_imported_alias"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_c__turn_facade_alias"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+}
+
+#[test]
+fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path().join("proj");
+    let src = project_root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let nodes_path = src.join("nodes.spl");
+    let other_path = src.join("other.spl");
+    let plain_path = src.join("plain.spl");
+    let facade_path = src.join("nodes_facade.spl");
+
+    let nodes_src = "pub fn owner_len() -> i64:\n    10\npub fn only_nodes() -> i64:\n    7\n";
+    let other_src = "pub fn owner_len() -> i64:\n    20\n";
+    let plain_src = "fn owner_len() -> i64:\n    30\n";
+    let facade_src = "export use nodes.{owner_len}\n";
+
+    fs::write(&nodes_path, nodes_src).unwrap();
+    fs::write(&other_path, other_src).unwrap();
+    fs::write(&plain_path, plain_src).unwrap();
+    fs::write(&facade_path, facade_src).unwrap();
+
+    let file_sources = vec![
+        (nodes_path.clone(), nodes_src.to_string()),
+        (other_path.clone(), other_src.to_string()),
+        (plain_path.clone(), plain_src.to_string()),
+        (facade_path.clone(), facade_src.to_string()),
+    ];
+    let imports = super::imports::build_import_map(&file_sources, &[src.clone()], &src);
+    let mod_imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(imports.inherited_default_symbols.clone()),
+        import_map: std::sync::Arc::new(imports.map.clone()),
+        ambiguous_names: std::sync::Arc::new(imports.ambiguous.clone()),
+        runtime_shadow_exports: std::sync::Arc::new(imports.runtime_shadow_exports.clone()),
+        all_mangled: std::sync::Arc::new(imports.all_mangled.clone()),
+        re_exports: std::sync::Arc::new(imports.re_exports.clone()),
+        trait_impls: std::sync::Arc::new(imports.trait_impls.clone()),
+        trait_method_names: std::sync::Arc::new(imports.trait_method_names.clone()),
+        vtable_type_owners: std::sync::Arc::new(imports.vtable_type_owners.clone()),
+        vtable_symbols: std::sync::Arc::new(imports.vtable_symbols.clone()),
+        vtable_trait_redirects: std::sync::Arc::new(imports.vtable_trait_redirects.clone()),
+        struct_defs: std::sync::Arc::new(imports.struct_defs.clone()),
+        unique_struct_owners: std::sync::Arc::new(imports.unique_struct_owners.clone()),
+        struct_module_owners: std::sync::Arc::new(imports.struct_module_owners.clone()),
+        duplicate_struct_defs: std::sync::Arc::new(imports.duplicate_struct_defs.clone()),
+        enum_defs: std::sync::Arc::new(imports.enum_defs.clone()),
+        duplicate_enum_names: std::sync::Arc::new(imports.duplicate_enum_names.clone()),
+        enum_runtime_names: std::sync::Arc::new(imports.enum_runtime_names.clone()),
+        data_exports: std::sync::Arc::new(imports.data_exports.clone()),
+        free_fn_symbols: std::sync::Arc::new(imports.free_fn_symbols.clone()),
+        public_fn_symbols: std::sync::Arc::new(imports.public_fn_symbols.clone()),
+        fn_arities: std::sync::Arc::new(imports.fn_arities.clone()),
+        fn_return_types: std::sync::Arc::new(imports.fn_return_types.clone()),
+        borrowed_params: std::sync::Arc::new(imports.borrowed_params),
+        readonly_params: std::sync::Arc::new(imports.readonly_params.clone()),
+        method_param_defaults: std::sync::Arc::new(imports.method_param_defaults.clone()),
+        struct_field_defaults: std::sync::Arc::new(imports.struct_field_defaults.clone()),
+        populate_global_struct_defs: true,
+        populate_global_enum_defs: true,
+    };
+
+    let compile_case = |filename: &str, body: &str| -> Result<Vec<u8>, String> {
+        let path = src.join(filename);
+        fs::write(&path, body).unwrap();
+        super::compiler::compile_file_to_object(
+            body,
+            &path,
+            &project_root,
+            &src,
+            &src,
+            &[src.clone()],
+            false,
+            "cranelift",
+            crate::optimizations::NativeOptimizationLevel::None,
+            true,
+            &mod_imports,
+            &None,
+            &None,
+        )
+    };
+
+    // 1. Two star imports bringing distinct definitions of `owner_len`: refused in BOTH orders.
+    for (idx, order) in [
+        "use nodes.*\nuse other.*\nfn main() -> i64:\n    owner_len()\n",
+        "use other.*\nuse nodes.*\nfn main() -> i64:\n    owner_len()\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let err = compile_case(&format!("ambig_{idx}.spl"), order)
+            .expect_err("two star imports of distinct `owner_len` must be refused");
+        assert!(err.contains("ambiguous call to `owner_len`"), "got: {err}");
+    }
+
+    // 2. Unused ambiguous name is allowed.
+    compile_case(
+        "unused_ok.spl",
+        "use nodes.*\nuse other.*\nfn main() -> i64:\n    only_nodes()\n",
+    )
+    .expect("unused ambiguous glob function must compile");
+
+    // 3. Caller's own function takes precedence over both star imports.
+    compile_case(
+        "own_wins.spl",
+        "use nodes.*\nuse other.*\nfn owner_len() -> i64:\n    99\nfn main() -> i64:\n    owner_len()\n",
+    )
+    .expect("own function must beat ambiguous star imports");
+
+    // 4. Explicit named import beats star imports regardless of order.
+    for (idx, body) in [
+        "use nodes.{owner_len}\nuse other.*\nfn main() -> i64:\n    owner_len()\n",
+        "use other.*\nuse nodes.{owner_len}\nfn main() -> i64:\n    owner_len()\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ast = simple_parser::Parser::new(body).parse().unwrap();
+        let (use_map, ambig) = super::imports::build_use_map_with_glob_ambiguities(
+            &ast,
+            &imports.all_mangled,
+            &imports.re_exports,
+            &imports.free_fn_symbols,
+            &imports.public_fn_symbols,
+        );
+        assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
+        assert!(!ambig.contains_key("owner_len"));
+        compile_case(&format!("explicit_wins_{idx}.spl"), body).expect("explicit import must resolve ambiguity");
+    }
+
+    // 5. Two routes to the same definition (direct + re-export facade) are not ambiguous.
+    for (idx, body) in [
+        "use nodes.*\nuse nodes_facade.*\nfn main() -> i64:\n    owner_len()\n",
+        "use nodes_facade.*\nuse nodes.*\nfn main() -> i64:\n    owner_len()\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ast = simple_parser::Parser::new(body).parse().unwrap();
+        let (use_map, ambig) = super::imports::build_use_map_with_glob_ambiguities(
+            &ast,
+            &imports.all_mangled,
+            &imports.re_exports,
+            &imports.free_fn_symbols,
+            &imports.public_fn_symbols,
+        );
+        assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
+        assert!(!ambig.contains_key("owner_len"));
+        compile_case(&format!("same_def_{idx}.spl"), body).expect("same definition via two routes must compile");
+    }
+
+    // 6. `pub fn` beats non-`pub fn` across two star imports in either order.
+    for (idx, body) in [
+        "use nodes.*\nuse plain.*\nfn main() -> i64:\n    owner_len()\n",
+        "use plain.*\nuse nodes.*\nfn main() -> i64:\n    owner_len()\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ast = simple_parser::Parser::new(body).parse().unwrap();
+        let (use_map, ambig) = super::imports::build_use_map_with_glob_ambiguities(
+            &ast,
+            &imports.all_mangled,
+            &imports.re_exports,
+            &imports.free_fn_symbols,
+            &imports.public_fn_symbols,
+        );
+        assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
+        assert!(!ambig.contains_key("owner_len"));
+        compile_case(&format!("pub_wins_{idx}.spl"), body).expect("pub fn must beat non-pub fn");
+    }
 }

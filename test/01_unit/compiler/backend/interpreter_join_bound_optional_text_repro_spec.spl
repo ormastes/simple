@@ -1,0 +1,68 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# Bug: interpreter_join_accepts_bound_optional_text_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Reproducer for `interpreter_join_accepts_bound_optional_text_2026-12-24`:
+Decision 39: an element of declared type `text?` is not a plain `text`, so
+`join` over an array containing a `text?` parameter or a `text?` struct field
+holding a plain text must stop with `"join needs text elements"`.
+Meanwhile, an untested `xs.last()` on `[text]` is a plain `text` by decision 21
+rule 3 and must still join cleanly.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_join_repro(src: text) -> text:
+    val module = parse_full_frontend(src, "join_opt_repro.spl", "join_opt_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("join_opt_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Reproducer: HIR interpreter join rejects bound optional text (decision 39)":
+    it "stops when joining an array containing a text? parameter holding plain text":
+        val src = """fn f(w: text?) -> text:
+    [w, "p"].join(",")
+fn main() -> text:
+    f("x")
+"""
+        expect(run_join_repro(src)).to_equal("err:join needs text elements")
+
+    it "stops when joining an array containing a local bound from a text? struct field holding plain text":
+        val src = """struct S:
+    o: text?
+fn main() -> text:
+    val s = S(o: "so")
+    val w = s.o
+    [w, "b"].join(",")
+"""
+        expect(run_join_repro(src)).to_equal("err:join needs text elements")
+
+    it "stops when joining an array containing the result of a function returning text?":
+        val src = """fn opt(b: bool) -> text?:
+    if b: "x" else: None
+fn main() -> text:
+    val w = opt(true)
+    [w, "b"].join(",")
+"""
+        expect(run_join_repro(src)).to_equal("err:join needs text elements")
+
+    it "still allows joining an untested xs.last() over [text] (decision 21 rule 3)":
+        val src = """fn main() -> text:
+    val xs: [text] = ["q"]
+    val w = xs.last()
+    [w, "b"].join(",")
+"""
+        expect(run_join_repro(src)).to_equal("str:q,b")

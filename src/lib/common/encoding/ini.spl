@@ -42,26 +42,42 @@ fn _ini_entry_value(entry: list) -> text:
 fn _ini_line_is_comment(line: text) -> bool:
     """Return true if line is a comment (; or #)."""
     val t = line.trim()
-    if t.len() == 0:
-        return false
-    val first = t.substring(0, 1)
-    first == ";" or first == "#"
+    t.starts_with(";") or t.starts_with("#")
 
 fn _ini_line_is_section(line: text) -> bool:
     """Return true if line is a section header [...]."""
     val t = line.trim()
     if t.byte_len() < 3:
         return false
-    t.starts_with("[") and t.substring(t.byte_len() - 1, t.byte_len()) == "]"
+    t.starts_with("[") and t.ends_with("]") and _ini_parse_section(t) != ""
 
 fn _ini_parse_section(line: text) -> text:
     """Extract section name from [SectionName] line."""
     val t = line.trim()
-    val open_idx = t.index_of("[")
-    val close_idx = t.index_of("]")
-    if open_idx < 0 or close_idx <= open_idx:
+    val tlen = t.byte_len()
+    if tlen < 3 or not t.starts_with("[") or not t.ends_with("]"):
         return ""
-    t.substring(open_idx + 1, close_idx).trim()
+    val inner = t.substring(1, tlen - 1)
+    if inner.contains("[") or inner.contains("]") or inner.contains("\n") or inner.contains("\r"):
+        return ""
+    inner.trim()
+
+fn _ini_has_ctl_break(s: text) -> bool:
+    s.contains("\n") or s.contains("\r") or s.contains("\0")
+
+fn _ini_valid_section_name(s: text) -> bool:
+    if _ini_has_ctl_break(s):
+        return false
+    if s.contains("[") or s.contains("]"):
+        return false
+    true
+
+fn _ini_valid_key(s: text) -> bool:
+    if s.byte_len() == 0 or _ini_has_ctl_break(s):
+        return false
+    if s.contains("=") or s.starts_with("[") or s.starts_with(";") or s.starts_with("#"):
+        return false
+    true
 
 fn _ini_line_is_kv(line: text) -> bool:
     """Return true if line contains a key=value pair."""
@@ -90,7 +106,15 @@ fn _ini_parse_value(line: text) -> text:
     val eq_idx = t.index_of("=")
     if eq_idx < 0:
         return ""
-    t.substring(eq_idx + 1, t.byte_len()).trim()
+    val parts = t.split("=")
+    if parts.len() < 2:
+        return ""
+    var tail: [text] = []
+    var i = 1
+    while i < parts.len():
+        tail.push(parts[i])
+        i = i + 1
+    tail.join("=").trim()
 
 # ============================================================================
 # Public API
@@ -229,23 +253,36 @@ fn ini_encode(entries: list) -> text:
     val sc = section_order.len()
     while si < sc:
         val sect = section_order[si]
-        if sect != "":
-            if has_output:
-                parts.push("\n")
-            parts.push("[")
-            parts.push(sect)
-            parts.push("]\n")
-            has_output = true
+        if sect != "" and not _ini_valid_section_name(sect):
+            si = si + 1
+            continue
         val idxs = section_buckets[si]
-        var bi = 0
-        val bn = idxs.len()
-        while bi < bn:
-            val entry = entries.get(idxs[bi])
-            parts.push(_ini_entry_key(entry))
-            parts.push(" = ")
-            parts.push(_ini_entry_value(entry))
-            parts.push("\n")
-            has_output = true
-            bi = bi + 1
+        var valid_idxs: [i64] = []
+        var vi = 0
+        while vi < idxs.len():
+            val cand = entries.get(idxs[vi])
+            val ck = _ini_entry_key(cand)
+            val cv = _ini_entry_value(cand)
+            if _ini_valid_key(ck) and not _ini_has_ctl_break(cv):
+                valid_idxs.push(idxs[vi])
+            vi = vi + 1
+        if valid_idxs.len() > 0:
+            if sect != "":
+                if has_output:
+                    parts.push("\n")
+                parts.push("[")
+                parts.push(sect)
+                parts.push("]\n")
+                has_output = true
+            var bi = 0
+            val bn = valid_idxs.len()
+            while bi < bn:
+                val entry = entries.get(valid_idxs[bi])
+                parts.push(_ini_entry_key(entry))
+                parts.push(" = ")
+                parts.push(_ini_entry_value(entry))
+                parts.push("\n")
+                has_output = true
+                bi = bi + 1
         si = si + 1
     parts.join("")

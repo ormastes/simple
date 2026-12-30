@@ -1,0 +1,62 @@
+# Purpose and audience: compiler engineers who own type inference diagnostics.
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# `result ?? d` hides the error value (W-RESULT-COALESCE, warning stage)
+
+`??` is for a value that may be absent. On a Result it gives the Ok payload or
+the default, and the error is lost without a word. An Ok(None) takes the
+default too, so the expression has the type of the opened payload.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:type_infer
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, HirTypecheckReceiptV1}
+
+val decls = "fn plain() -> Result<i64, text>: Ok(1)\n\nfn maybe() -> Result<i64?, text>: Ok(None)\n\nfn opt() -> i64?: Some(1)\n\n"
+
+fn receipt(source: text) -> HirTypecheckReceiptV1:
+    val parsed = parse_full_frontend(decls + source, "result_coalesce.spl", "result_coalesce", Logger(level: 0))
+    var lowering = HirLowering.with_filename("result_coalesce.spl")
+    val module = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    collect_module_fn_value_receipt_v1("result_coalesce", module)
+
+fn warned(source: text) -> i64:
+    """How often a default build warns; it must never stop on these."""
+    val result = receipt(source)
+    expect(result.errors).to_equal([])
+    result.warnings.filter(\m: m.contains("[W-RESULT-COALESCE]")).len()
+
+describe "`??` on a Result":
+    it "is reported once for a call, a parameter and a local":
+        expect(warned("fn probe() -> i64:\n    plain() ?? 2\n")).to_equal(1)
+        expect(warned("fn probe(r: Result<i64, text>) -> i64:\n    val v = r ?? 2\n    v\n")).to_equal(1)
+        expect(warned("fn probe() -> i64:\n    val r = plain()\n    return r ?? 2\n")).to_equal(1)
+
+    it "has the type of the payload":
+        expect(warned("fn probe() -> i64:\n    val v: i64 = plain() ?? 2\n    v + 1\n")).to_equal(1)
+        expect(warned("fn probe() -> i64?:\n    maybe() ?? None\n")).to_equal(1)
+        expect(warned("fn probe() -> i64?:\n    plain() ?? None\n")).to_equal(1)
+
+    it "opens an optional payload too: an Ok without a value takes the default":
+        expect(warned("fn probe() -> i64:\n    maybe() ?? 2\n")).to_equal(1)
+        expect(warned("fn probe() -> i64:\n    val v: i64 = maybe() ?? 2\n    v + 1\n")).to_equal(1)
+        val result = receipt("fn probe() -> i64:\n    plain() ?? None\n")
+        expect(result.errors.len()).to_equal(1)
+        expect(result.errors[0]).to_contain("non-optional")
+
+describe "what is not reported":
+    it "is an optional value and `.ok`":
+        expect(warned("fn probe() -> i64:\n    opt() ?? 2\n")).to_equal(0)
+        expect(warned("fn probe(r: Result<i64, text>) -> i64:\n    r.ok ?? 2\n")).to_equal(0)
+
+    it "is a value of an open type":
+        expect(warned("fn probe<T>(o: T, d: T) -> T:\n    o ?? d\n")).to_equal(0)

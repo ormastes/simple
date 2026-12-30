@@ -22,6 +22,17 @@ struct GeminiApiResponse:
     is_error: bool
     raw: text
 
+fn _has_crlf_or_nul(s: text) -> bool:
+    for b in s.bytes():
+        if b == 0 or b == 10 or b == 13:
+            return true
+    false
+
+fn _is_valid_http_base_url(url: text) -> bool:
+    if url == "" or _has_crlf_or_nul(url):
+        return false
+    url.starts_with("https://") or url.starts_with("http://")
+
 # ============================================================================
 # Pure Function: build Gemini contents array from role/content pairs
 # ============================================================================
@@ -33,14 +44,17 @@ fn build_gemini_messages_json(roles: [text], contents: [text]) -> text:
         var role = roles[i]
         if role == "assistant":
             role = "model"
-        var msg_parts = []
+        var content = ""
+        if i < contents.len():
+            content = contents[i]
+        var msg_parts: [text] = []
         msg_parts.append(LB())
-        msg_parts.append(Q() + "role" + Q() + ":" + Q() + role + Q() + ",")
-        msg_parts.append(Q() + "parts" + Q() + ":[" + LB() + Q() + "text" + Q() + ":" + Q() + escape_json(contents[i]) + Q() + RB() + "]")
+        msg_parts.append(Q() + "role" + Q() + ":" + Q() + escape_json(role) + Q() + ",")
+        msg_parts.append(Q() + "parts" + Q() + ":[" + LB() + Q() + "text" + Q() + ":" + Q() + escape_json(content) + Q() + RB() + "]")
         msg_parts.append(RB())
-        items = items + [msg_parts.join("")]
+        items.push(msg_parts.join(""))
         i = i + 1
-    var parts = []
+    var parts: [text] = []
     parts.append("[")
     var j = 0
     for item in items:
@@ -58,17 +72,17 @@ fn build_gemini_messages_json(roles: [text], contents: [text]) -> text:
 fn build_gemini_api_body(messages_json: text, system_prompt: text, max_tokens: i64) -> text:
     var parts: [text] = []
     # Contents (messages in Gemini format)
-    parts = parts + [Q() + "contents" + Q() + ":" + messages_json]
+    parts.push(Q() + "contents" + Q() + ":" + messages_json)
     # System instruction
     if system_prompt != "":
-        parts = parts + [Q() + "systemInstruction" + Q() + ":" + LB() + Q() + "parts" + Q() + ":[" + LB() + Q() + "text" + Q() + ":" + Q() + escape_json(system_prompt) + Q() + RB() + "]" + RB()]
+        parts.push(Q() + "systemInstruction" + Q() + ":" + LB() + Q() + "parts" + Q() + ":[" + LB() + Q() + "text" + Q() + ":" + Q() + escape_json(system_prompt) + Q() + RB() + "]" + RB())
     # Generation config
     var tokens = max_tokens
     if tokens <= 0:
         tokens = 4096
-    parts = parts + [Q() + "generationConfig" + Q() + ":" + LB() + Q() + "maxOutputTokens" + Q() + ":" + tokens.to_text() + RB()]
+    parts.push(Q() + "generationConfig" + Q() + ":" + LB() + Q() + "maxOutputTokens" + Q() + ":" + tokens.to_text() + RB())
     # Join parts
-    var body_parts = []
+    var body_parts: [text] = []
     body_parts.append(LB())
     var i = 0
     for part in parts:
@@ -92,8 +106,8 @@ fn build_gemini_vision_messages_json(image_base64: text, mime_type: text, prompt
     # Inline image part
     parts.append(LB())
     parts.append(Q() + "inlineData" + Q() + ":" + LB())
-    parts.append(Q() + "mimeType" + Q() + ":" + Q() + mime_type + Q() + ",")
-    parts.append(Q() + "data" + Q() + ":" + Q() + image_base64 + Q())
+    parts.append(Q() + "mimeType" + Q() + ":" + Q() + escape_json(mime_type) + Q() + ",")
+    parts.append(Q() + "data" + Q() + ":" + Q() + escape_json(image_base64) + Q())
     parts.append(RB() + RB() + ",")
     # Text prompt part
     parts.append(LB() + Q() + "text" + Q() + ":" + Q() + escape_json(prompt) + Q() + RB())
@@ -173,6 +187,17 @@ fn gemini_api_send(api_key: text, base_url: text, model: text, messages_json: te
     var model_val = model
     if model_val == "":
         model_val = "gemini-2.5-flash"
+    if _has_crlf_or_nul(api_key) or _has_crlf_or_nul(model_val) or not _is_valid_http_base_url(base):
+        return GeminiApiResponse(
+            content: "",
+            model: "",
+            finish_reason: "error",
+            prompt_tokens: 0,
+            candidates_tokens: 0,
+            error: "invalid request parameters",
+            is_error: true,
+            raw: ""
+        )
     val url = base + "/v1beta/models/" + model_val + ":generateContent?key=" + api_key
     val headers = "Content-Type: application/json"
     val body = build_gemini_api_body(messages_json: messages_json, system_prompt: system_prompt, max_tokens: max_tokens)

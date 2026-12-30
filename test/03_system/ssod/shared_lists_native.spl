@@ -1,0 +1,67 @@
+# Does anything change that was handed out before? (native)
+#
+#   shared_lists_native
+#
+# Compiled code shares a list that is put into a record or returned; the seed
+# copies it, so a spec there cannot see the difference. Checks that a published
+# revocation list, a certificate, a CA key and a registered client keep what they
+# had, and that an answer of the database and a rollback do not see a later write
+# to the same row.
+use std.common.contracts.security.authority_descriptor_v1.{KrlSnapshotV1}
+use std.database.pure_sql.{PureDatabase}
+use std.database.sql.types.{DbValue}
+use std.nogc_sync_mut.security.ssod.ssh_ca_service_v1.{CaKeyPairV1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodServerV1}
+
+fn _check(name: text, ok: bool) -> i64:
+    print "{name}: {ok}"
+    if ok: 0 else: 1
+
+fn _revoked(mut server: SsodServerV1, serial: i64) -> KrlSnapshotV1:
+    server.ssh_ca.revoke_certificate_and_publish_krl(server.store, serial, 1800000000).unwrap()
+
+fn _value(mut db: PureDatabase) -> text:
+    match db.query("SELECT v FROM t WHERE k = 'a'", []).unwrap()[0].values[0]:
+        case DbValue.Text(value): value
+        case _: "no text"
+
+fn main() -> i64:
+    var wrong = 0
+    var server = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    server.store.next_serial = 10
+    server.store.revoked_fingerprints = ["fp-1"]
+    val older = _revoked(server, 1)
+    val newer = _revoked(server, 2)
+    server.store.revoked_fingerprints.push("fp-2")
+    wrong = wrong + _check("an older revocation list keeps its serials", older.revoked_serials.len() == 1 and newer.revoked_serials.len() == 2)
+    wrong = wrong + _check("and its fingerprints", older.revoked_key_fingerprints.len() == 1)
+    var hosts = ["one"]
+    val cert = server.ssh_ca.issue_host_certificate(server.store, [9u8; 32], hosts, 1800000000, 60).unwrap()
+    hosts[0] = "two"
+    hosts.push("three")
+    wrong = wrong + _check("a certificate keeps its names", cert.principals.len() == 1 and cert.principals[0] == "one")
+    var seed = [7u8; 32]
+    val pair = CaKeyPairV1.from_seed("id", "tag", seed).unwrap()
+    seed[0] = 0u8
+    wrong = wrong + _check("a CA key keeps its seed", pair.seed_32[0] == 7u8)
+    var scopes = ["openid"]
+    server.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: "http://127.0.0.1:1/cb", allowed_scopes: scopes, is_public_client: true))
+    scopes.push("ssod.admin")
+    wrong = wrong + _check("a client keeps its scopes", server.clients["cli"].allowed_scopes.len() == 1)
+
+    var db = PureDatabase.memory().unwrap()
+    db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+    db.exec("INSERT INTO t VALUES ('a', 'old')", []).unwrap()
+    val answer = db.query("SELECT v FROM t WHERE k = 'a'", []).unwrap()
+    db.exec("BEGIN", []).unwrap()
+    db.exec("UPDATE t SET v = 'new' WHERE k = 'a'", []).unwrap()
+    wrong = wrong + _check("an update is seen", _value(db) == "new")
+    val kept = match answer[0].values[0]:
+        case DbValue.Text(value): value
+        case _: "no text"
+    wrong = wrong + _check("an answer before it is not changed", kept == "old")
+    db.exec("ROLLBACK", []).unwrap()
+    wrong = wrong + _check("a rollback finds the row as it was", _value(db) == "old")
+    print "wrong={wrong}"
+    if wrong == 0: 0 else: 1

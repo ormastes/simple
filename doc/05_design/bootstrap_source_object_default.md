@@ -1,5 +1,8 @@
 # Bootstrap default source-to-object scheduling
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Status: implementation plan; no default capability or successful build claimed.
 
 The user selected cached source-to-object work per ready unit as the default

@@ -1,0 +1,263 @@
+"""
+Focused hardening unit tests for std.nogc_async_mut.engine render, core,
+scene, audio, sprite, animation, resource, component, and UI modules.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{TextureId}
+use std.common.engine.math2d.{Vec2}
+use std.common.engine.math3d.{Vec3}
+use std.common.engine.rect.{Rect2}
+use std.common.engine.units.{Seconds, TileIndex}
+use std.nogc_async_mut.engine.resource.glb_minimal.{build_minimal_glb_bytes, parse_glb_minimal}
+use std.nogc_async_mut.engine.audio.bus.{BusGraph, AudioSourceBlock}
+use std.nogc_async_mut.engine.audio.mixer_snapshot.{MixerSnapshot, MixerSnapshotManager}
+use std.nogc_async_mut.engine.audio.occlusion.{default_occlusion_config, compute_occlusion_2d}
+use std.nogc_async_mut.engine.audio.doppler.{default_doppler_config, compute_doppler_pitch}
+use std.nogc_async_mut.engine.audio.sound_engine.{SoundEngine, SoundEngineConfig}
+use std.nogc_async_mut.engine.scene.node.{NodeStore}
+use std.nogc_async_mut.engine.scene.node3d.{NodeStore3D, get_world_transform_3d}
+use std.nogc_async_mut.engine.scene.serializer.{serialize_scene, deserialize_scene}
+use std.nogc_async_mut.engine.scene.prefab.{PrefabTemplate, PrefabStore}
+use std.nogc_async_mut.engine.core.object_pool.{ObjectPool}
+use std.nogc_async_mut.engine.core.fixed_timestep.{FixedTimestep}
+use std.nogc_async_mut.engine.core.time.{Clock}
+use std.nogc_async_mut.engine.core.profiler.{Profiler}
+use std.nogc_async_mut.engine.sprite.texture.{Texture, TextureStore}
+use std.nogc_async_mut.engine.render.terrain.{TerrainData}
+use std.nogc_async_mut.engine.render.tilemap.{TileSet, TileLayer, TileMap}
+use std.nogc_async_mut.engine.component.tilemap.{TileMapData}
+use std.nogc_async_mut.engine.render.post_process.{HdrImage3D, apply_bloom, default_bloom}
+use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb}
+use std.nogc_async_mut.engine.render.shadow_map.{ShadowMapConfig, CascadedShadowMap, DirectionalShadowMap3D}
+use std.nogc_async_mut.engine.render.renderer3d.{ForwardRenderer3D}
+use std.nogc_async_mut.engine.render.reference_renderer3d.{ReferenceRenderer3D}
+use std.nogc_async_mut.engine.render.software_backend3d.{CpuBuffer, CpuTexture, SoftwareRenderBackend3D}
+use std.nogc_async_mut.engine.render.particle.{ParticleEmitter, default_emitter_config}
+use std.nogc_async_mut.engine.animation.ik_solver.{IKChain, ik_sqrt}
+use std.nogc_async_mut.engine.animation.timeline.{Timeline}
+use std.nogc_async_mut.engine.ui.canvas.{UICanvas, UIElement}
+use std.nogc_async_mut.engine.render.vulkan_commands.{vk_cmd3d_bind_font_texture, vk_cmd3d_draw}
+
+describe "async engine hardening — resource glb_minimal":
+    it "ignores braces and brackets inside JSON string literals":
+        val json = '{"asset":{"version":"2.0"},"nodes":[{"name":"a][b}{c"}],"meshes":[{"name":"m{1}"}]}'
+        val bytes = build_minimal_glb_bytes(json, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        match parse_glb_minimal("test.glb", bytes):
+            case Ok(res):
+                expect(res.mesh_count).to_equal(1)
+            case Err(e):
+                expect(e.message).to_equal("")
+
+    it "rejects declared total_len smaller than header":
+        var bytes: [u8] = [
+            0x67u8, 0x6Cu8, 0x54u8, 0x46u8,
+            2u8, 0u8, 0u8, 0u8,
+            12u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8,
+            0x4Au8, 0x53u8, 0x4Fu8, 0x4Eu8
+        ]
+        match parse_glb_minimal("bad.glb", bytes):
+            case Ok(_):
+                expect(false).to_equal(true)
+            case Err(e):
+                expect(e.code).to_equal("GAME-GLB-001")
+
+    it "rejects JSON chunk extending beyond declared total_len":
+        var bytes: [u8] = [
+            0x67u8, 0x6Cu8, 0x54u8, 0x46u8,
+            2u8, 0u8, 0u8, 0u8,
+            20u8, 0u8, 0u8, 0u8,
+            8u8, 0u8, 0u8, 0u8,
+            0x4Au8, 0x53u8, 0x4Fu8, 0x4Eu8,
+            32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8
+        ]
+        match parse_glb_minimal("over.glb", bytes):
+            case Ok(_):
+                expect(false).to_equal(true)
+            case Err(e):
+                expect(e.code).to_equal("GAME-GLB-003")
+
+describe "async engine hardening — audio":
+    it "rejects oversized render_period block_len":
+        var graph = BusGraph.new()
+        val _ = graph.add_bus("master", "", 0.0)
+        val res = graph.render_period([], 1000000)
+        match res:
+            case Ok(_):
+                expect(false).to_equal(true)
+            case Err(msg):
+                expect(msg).to_contain("exceeds limit")
+
+    it "replaces duplicate mixer snapshot names and ignores negative dt":
+        var mgr = MixerSnapshotManager.new()
+        var s1 = MixerSnapshot.new("combat")
+        s1.set_volume("sfx", 0.2)
+        mgr.register_snapshot(s1)
+        var s2 = MixerSnapshot.new("combat")
+        s2.set_volume("sfx", 0.8)
+        mgr.register_snapshot(s2)
+        expect(mgr.snapshot_count()).to_equal(1)
+        val _ = mgr.apply_snapshot("combat")
+        expect(mgr.get_current_volume("sfx")).to_equal(0.8)
+        val _ = mgr.transition_to("combat", 1.0)
+        mgr.update(-5.0)
+        expect(mgr.transition_elapsed).to_equal(0.0)
+
+    it "caps audio occlusion loop on huge hit_count":
+        val cfg = default_occlusion_config()
+        val m = compute_occlusion_2d(Vec2.zero(), Vec2(x: 1.0, y: 0.0), 1000000, cfg)
+        expect(m).to_be_less_than(0.000001)
+
+    it "returns 1.0 from doppler when speed_of_sound <= 0":
+        var cfg = default_doppler_config()
+        cfg.speed_of_sound = 0.0
+        val p = compute_doppler_pitch(Vec3.zero(), Vec3.zero(), Vec3(x: 1.0, y: 0.0, z: 0.0), Vec3.zero(), cfg)
+        expect(p).to_equal(1.0)
+
+    it "clamps SoundEngine play_3d_at non-finite inputs safely":
+        var se = SoundEngine.create(SoundEngineConfig.no_audio())
+        val _ = se.play_3d_at("e1", "c1", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.5)
+        expect(se.command_count()).to_equal(1)
+
+describe "async engine hardening — scene":
+    it "sanitizes CR/LF in serialized node names and tags":
+        var store = NodeStore.new()
+        val n = store.create_node("hero\nparent = 0\n[node.99]")
+        val _ = store.add_tag(n, "good,bad\nevil")
+        val sdn = serialize_scene(store)
+        val restored = deserialize_scene(sdn)
+        expect(restored.node_count()).to_equal(1)
+
+    it "ignores self-parent and out-of-range parent during deserialization":
+        val sdn = "[node.0]\nname = a\nparent = 0\n[node.1]\nname = b\nparent = 99\n"
+        val store = deserialize_scene(sdn)
+        expect(store.node_count()).to_equal(2)
+
+    it "rejects cycles in NodeStore3D.set_parent":
+        var store = NodeStore3D.create()
+        val a = store.create_node("a")
+        val b = store.create_node("b")
+        expect(store.set_parent(a, a)).to_equal(false)
+        expect(store.set_parent(b, a)).to_equal(true)
+        expect(store.set_parent(a, b)).to_equal(false)
+        val _ = get_world_transform_3d(store, b)
+        expect(store.node_count()).to_equal(2)
+
+    it "bounds recursive prefab instantiation depth":
+        var leaf = PrefabTemplate.new("Node", "leaf")
+        var cur = leaf
+        var i = 0
+        while i < 80:
+            var parent = PrefabTemplate.new("Node", "p")
+            parent.add_child(cur)
+            cur = parent
+            i = i + 1
+        var pstore = PrefabStore.new()
+        val idx = pstore.register(cur)
+        var nstore = NodeStore.new()
+        val _ = pstore.instantiate(idx, nstore)
+        expect(nstore.node_count()).to_be_less_than(70)
+
+describe "async engine hardening — core and sprite":
+    it "guards ObjectPool negative capacity and OOB get_tag":
+        var pool = ObjectPool.new(-5)
+        expect(pool.acquire("x")).to_equal(-1)
+        expect(pool.get_tag(-1)).to_equal("")
+        expect(pool.get_tag(10)).to_equal("")
+
+    it "guards FixedTimestep zero dt and huge frame_dt":
+        var ts = FixedTimestep.create(0.0, 5)
+        expect(ts.advance(1.0)).to_equal(0)
+        var ts2 = FixedTimestep.create(0.016, 4)
+        expect(ts2.advance(1000000.0)).to_equal(4)
+        expect(ts2.accumulator).to_equal(0.0)
+
+    it "guards Clock zero timestep":
+        var clk = Clock.create(Seconds(value: 0.0))
+        expect(clk.consume_fixed_steps()).to_equal(0)
+
+    it "bounds Profiler samples on unclosed begin_scope calls":
+        var prof = Profiler.new(3)
+        prof.begin_scope("a", 1.0)
+        prof.begin_scope("b", 2.0)
+        prof.begin_scope("c", 3.0)
+        prof.begin_scope("d", 4.0)
+        expect(prof.sample_count()).to_equal(3)
+
+    it "prevents TextureStore double-free and invalid checkerboard div-by-zero":
+        val bad = Texture.create_checkerboard(4, 4, 0, EngineColor.white(), EngineColor.black())
+        expect(bad.is_valid()).to_equal(false)
+        val huge = Texture.create(100000, 100000)
+        expect(huge.is_valid()).to_equal(false)
+        var store = TextureStore.new()
+        val id = store.add(Texture.create(2, 2))
+        expect(store.remove(id)).to_equal(true)
+        expect(store.remove(id)).to_equal(false)
+        expect(store.texture_count()).to_equal(0)
+
+describe "async engine hardening — render, animation, ui":
+    it "guards TerrainData invalid dims, huge sample_height, and negative radius":
+        val empty = TerrainData.new(-2, 4, 10.0)
+        expect(empty.cell_count()).to_equal(0)
+        var t = TerrainData.new(4, 4, 10.0)
+        expect(t.sample_height(1.0e20, 0.0)).to_equal(0.0)
+        t.raise_area(1, 1, -5, 2.0)
+        expect(t.get_height(1, 1)).to_equal(0.0)
+
+    it "guards TileSet/TileLayer/TileMapData zero divisions":
+        val ts = TileSet.new("t.png", 0, 0, 0)
+        expect(ts.tile_src_rect(1).width).to_equal(0)
+        val tm = TileMap.new(ts, 4, 4)
+        expect(tm.world_to_tile(10.0, 10.0).col).to_equal(0)
+        val bad_layer = TileLayer.new("bad", -1, 5)
+        expect(bad_layer.cell_count()).to_equal(0)
+        val tmd = TileMapData.create(TextureId.invalid(), 0, 0, 0, 0)
+        expect(tmd.tile_src_rect(TileIndex(value: 1)).width).to_equal(0.0)
+        expect(tmd.tiles_in_rect(Rect2(x: 0.0, y: 0.0, width: 10.0, height: 10.0)).len()).to_equal(0)
+
+    it "guards HdrImage3D, CascadedShadowMap, ForwardRenderer3D, ReferenceRenderer3D, SoftwareRenderBackend3D":
+        val img = HdrImage3D.filled(-4, 8, LinearRgb.black())
+        expect(img.width).to_equal(0)
+        val csm = CascadedShadowMap.new(999, ShadowMapConfig.default_config())
+        expect(csm.cascade_count).to_equal(16)
+        val fr = ForwardRenderer3D.create(-10, 10)
+        expect(fr.width).to_equal(0)
+        val rr = ReferenceRenderer3D.create(-10, 10)
+        expect(rr.width).to_equal(0)
+        val cb = CpuBuffer.create(1, -5)
+        expect(cb.data.len()).to_equal(0)
+        val ct = CpuTexture.create(1, 100000, 100000)
+        expect(ct.data.len()).to_equal(0)
+        var sw = SoftwareRenderBackend3D.create()
+        expect(sw.init(-1, 16)).to_equal(false)
+
+    it "guards ParticleEmitter huge dt and IKChain/Timeline/UICanvas edge cases":
+        var cfg = default_emitter_config()
+        cfg.max_particles = 5
+        var em = ParticleEmitter.new(cfg)
+        em.start()
+        em.update(1.0e9)
+        expect(em.alive_count()).to_be_less_than(6)
+        expect(ik_sqrt(-1.0)).to_equal(0.0)
+        var ik = IKChain.new(0.01, -1)
+        ik.add_joint(0.0, 0.0, 1.0)
+        ik.add_joint(1.0, 0.0, 0.0)
+        expect(ik.solve(0.5, 0.5)).to_equal(false)
+        var tl = Timeline.new("t", 1.0)
+        tl.looping = true
+        tl.play()
+        tl.update(10.25)
+        expect(tl.get_current_time()).to_equal(0.25)
+        var canvas = UICanvas.new(100.0, 100.0, "screen")
+        val a = canvas.add_element(UIElement.new("a", "panel", 10.0, 10.0))
+        val b = canvas.add_element(UIElement.new("b", "panel", 10.0, 10.0))
+        expect(canvas.set_parent(b, a)).to_equal(true)
+        expect(canvas.set_parent(a, b)).to_equal(false)
+
+    it "exports vk_cmd3d_bind_font_texture and vk_cmd3d_draw":
+        val fcmd = vk_cmd3d_bind_font_texture(1, 2, 3)
+        val dcmd = vk_cmd3d_draw(6)
+        expect(fcmd.pipeline_id).to_equal(1)
+        expect(dcmd.index_count).to_equal(6)

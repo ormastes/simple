@@ -46,13 +46,15 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("Lower the canonical RV32 typed module and inspect its origins and ports")
         val result = strict_rv32_result()
         check(result.is_success())
+        var summary_name = "module-missing"
         if val module = result.module:
-            expect(module.node_id.value).to_equal("gen2_and:module")
+            summary_name = module.node_id.value
             expect(module.origins[0].node_id.value).to_equal("gen2_and:and")
             expect(module.ports.len()).to_equal(3)
             expect(module.shape_diagnostic()).to_equal("")
         else:
-            expect(false).to_equal(true)
+            summary_name = "module-missing"
+        expect(summary_name).to_equal("gen2_and:module")
 
         # @req REQ-SSPEC-COMPILER
     it "should bind strict artifact provenance to the canonical typed graph":
@@ -61,8 +63,10 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("Lower the same typed graph twice and mutate one operation for identity comparison")
         val first = strict_rv32_result()
         val second = strict_rv32_result()
+        var identity = "first-missing"
         if val first_module = first.module:
             if val second_module = second.module:
+                identity = "both-present"
                 expect(first_module.structural_sha256().len()).to_equal(64)
                 expect(first_module.structural_sha256()).to_equal(second_module.structural_sha256())
                 val mutated_op = second_module.comb_ops[0]
@@ -70,9 +74,10 @@ describe "RISC-V Gen2 strict HWIR foundation":
                 second_module.comb_ops[0] = mutated_op
                 expect(first_module.structural_sha256() == second_module.structural_sha256()).to_equal(false)
             else:
-                expect(false).to_equal(true)
+                identity = "second-missing"
         else:
-            expect(false).to_equal(true)
+            identity = "first-missing"
+        expect(identity).to_equal("both-present")
 
         # @req REQ-SSPEC-COMPILER
     it "should use length-prefixed graph fields to prevent delimiter hash ambiguity":
@@ -88,8 +93,10 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("Assign distinct delimiter-bearing origin fields to two typed graphs")
         val first = strict_rv32_result()
         val second = strict_rv32_result()
+        var lineage = "first-missing"
         if val first_module = first.module:
             if val second_module = second.module:
+                lineage = "both-present"
                 val first_origin = first_module.origins[0]
                 first_origin.node_id.value = "origin|part"
                 first_origin.source_name = "tail"
@@ -102,9 +109,10 @@ describe "RISC-V Gen2 strict HWIR foundation":
                 expect(second_module.shape_diagnostic()).to_equal("")
                 expect(first_module.structural_sha256() == second_module.structural_sha256()).to_equal(false)
             else:
-                expect(false).to_equal(true)
+                lineage = "second-missing"
         else:
-            expect(false).to_equal(true)
+            lineage = "first-missing"
+        expect(lineage).to_equal("both-present")
 
         # @req REQ-SSPEC-COMPILER
     it "should specialize RV32 and RV64 at elaboration time":
@@ -113,15 +121,19 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("Lower concrete RV32 and RV64 configurations and inspect their selected widths")
         val rv32 = strict_rv32_result()
         val rv64 = lower_strict_hwir_and_module(HwirLowerInput.hardware("gen2_and64", 2, 1, 0, 0), CoreConfig.rv64())
+        var rv32_width = -1
         if val module32 = rv32.module:
-            expect(module32.ports[0].bit_width).to_equal(32)
+            rv32_width = module32.ports[0].bit_width
         else:
-            expect(false).to_equal(true)
+            rv32_width = -1
+        expect(rv32_width).to_equal(32)
+        var rv64_width = -1
         if val module64 = rv64.module:
-            expect(module64.ports[0].bit_width).to_equal(64)
+            rv64_width = module64.ports[0].bit_width
             expect(module64.config.xlen).to_equal(64)
         else:
-            expect(false).to_equal(true)
+            rv64_width = -1
+        expect(rv64_width).to_equal(64)
 
         # @req REQ-SSPEC-COMPILER
     it "should reject invalid elaboration configuration":
@@ -164,11 +176,13 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should reject VHDL reserved words before strict text emission")
         step("Replace the typed module name with a VHDL reserved word")
         val result = strict_rv32_result()
+        var diagnostic = "module-missing"
         if val module = result.module:
             module.summary.name = "entity"
-            expect(module.shape_diagnostic()).to_equal("HWIR-E-VHDL-IDENTIFIER: module name is not a stable VHDL identifier")
+            diagnostic = module.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            diagnostic = "module-missing"
+        expect(diagnostic).to_equal("HWIR-E-VHDL-IDENTIFIER: module name is not a stable VHDL identifier")
 
         # @req REQ-SSPEC-COMPILER
     it "should reject VHDL reserved port names before strict text emission":
@@ -176,13 +190,15 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should reject VHDL reserved port names before strict text emission")
         step("Replace a typed port name with a VHDL reserved word")
         val result = strict_rv32_result()
+        var diagnostic = "module-missing"
         if val module = result.module:
             val reserved_port = module.ports[0]
             reserved_port.name = "signal"
             module.ports[0] = reserved_port
-            expect(module.shape_diagnostic()).to_equal("HWIR-E-PORT: ports must be unique typed Bits in an existing clock domain")
+            diagnostic = module.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            diagnostic = "module-missing"
+        expect(diagnostic).to_equal("HWIR-E-PORT: ports must be unique typed Bits in an existing clock domain")
 
         # @req REQ-SSPEC-COMPILER
     it "should reject case-only VHDL declaration collisions while preserving stored spellings":
@@ -241,11 +257,13 @@ describe "RISC-V Gen2 strict HWIR foundation":
         expect(CoreConfig.is_supported_critical_target("rv64-zca-critical")).to_equal(true)
         expect(CoreConfig.is_supported_critical_target("rv64-zca")).to_equal(false)
         val resolved = CoreConfig.from_critical_target("rv32-zca-critical")
+        var profile = "resolve-failed"
         if val config = resolved.ok():
+            profile = config.compressed_decode_profile
             expect(config.xlen).to_equal(32)
-            expect(config.compressed_decode_profile).to_equal("zca-common-critical")
         else:
-            expect(false).to_equal(true)
+            profile = "resolve-failed"
+        expect(profile).to_equal("zca-common-critical")
         val rejected = CoreConfig.from_critical_target("rv128")
         expect(rejected.is_err()).to_equal(true)
 
@@ -267,6 +285,7 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should emit deterministic non-empty VHDL for the typed and module")
         step("Render the canonical typed module twice through the strict VHDL owner")
         val lower = strict_rv32_result()
+        var rendered = "module-missing"
         if val module = lower.module:
             val first = render_strict_hwir_vhdl(module)
             val second = render_strict_hwir_vhdl(module)
@@ -276,8 +295,10 @@ describe "RISC-V Gen2 strict HWIR foundation":
             check(first.vhdl.contains("in_a : in std_logic_vector(31 downto 0)"))
             check(first.vhdl.contains("out <= in_a and in_b;"))
             expect(first.uses_legacy_fallback()).to_equal(false)
+            rendered = "stable"
         else:
-            expect(false).to_equal(true)
+            rendered = "module-missing"
+        expect(rendered).to_equal("stable")
 
         # @req REQ-SSPEC-COMPILER
     it "should reject malformed typed modules before emission":
@@ -296,15 +317,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should fail closed when a stateful product leaves a public output unbound")
         step("Remove one public output binding from the typed stateful frontend")
         val built = strict_zca_single_outstanding_frontend_hwir("strict_stateful_unbound", CoreConfig.rv32_zca_mission_critical())
+        var diagnostic = "frontend-missing"
         if val frontend = built.ok():
             var retained = []
             for output in frontend.sequential.outputs:
                 if output.result != "protocol_fault":
                     retained.push(output)
             frontend.sequential.outputs = retained
-            expect(frontend.shape_diagnostic()).to_equal("HWIR-E-SEQUENTIAL-OUTPUT: every public output requires exactly one typed binding")
+            diagnostic = frontend.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            diagnostic = "frontend-missing"
+        expect(diagnostic).to_equal("HWIR-E-SEQUENTIAL-OUTPUT: every public output requires exactly one typed binding")
 
         # @req REQ-SSPEC-COMPILER
     it "should emit stable sequential HWIR lineage anchors with the stateful product":
@@ -324,13 +347,15 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should fail closed when the fixed frontend decoder pin map is altered")
         step("Alter one selected frontend decoder pin before typed-plan validation")
         val built = strict_zca_single_outstanding_frontend_hwir("strict_stateful_pins", CoreConfig.rv64_zca_mission_critical())
+        var diagnostic = "frontend-missing"
         if val frontend = built.ok():
             val pin0 = frontend.sequential.decoder_pins[0]
             pin0.signal_name = "fetch_parcel"
             frontend.sequential.decoder_pins[0] = pin0
-            expect(frontend.shape_diagnostic()).to_equal("HWIR-E-PARCEL-FRONTEND-SEQUENTIAL-TEMPLATE: frontend sequential plan must exactly match the selected fixed critical product")
+            diagnostic = frontend.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            diagnostic = "frontend-missing"
+        expect(diagnostic).to_equal("HWIR-E-PARCEL-FRONTEND-SEQUENTIAL-TEMPLATE: frontend sequential plan must exactly match the selected fixed critical product")
 
         # @req REQ-SSPEC-COMPILER
     it "should reject line-control injection through sequential provenance IDs":
@@ -338,11 +363,13 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should reject line-control injection through sequential provenance IDs")
         step("Inject a line-control character into the sequential owner identity")
         val built = strict_zca_single_outstanding_frontend_hwir("strict_stateful_id", CoreConfig.rv32_zca_mission_critical())
+        var diagnostic = "frontend-missing"
         if val frontend = built.ok():
             frontend.sequential.owner_id.value = "safe:sequential\nunsafe"
-            expect(frontend.shape_diagnostic()).to_equal("HWIR-E-SEQUENTIAL-ID: sequential plan requires a stable owner node ID")
+            diagnostic = frontend.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            diagnostic = "frontend-missing"
+        expect(diagnostic).to_equal("HWIR-E-SEQUENTIAL-ID: sequential plan requires a stable owner node ID")
 
         # @req REQ-SSPEC-COMPILER
     it "should reject serializer-unsafe identifiers before strict VHDL emission":
@@ -404,13 +431,15 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_cli_row_hwir("strict_cli", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_cli_row_hwir("strict_cli", CoreConfig.rv32_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.li")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(18)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.li")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct the compiler-owned C.EBREAK row only for a critical product":
@@ -420,14 +449,16 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_cebreak_row_hwir("strict_cebreak", CoreConfig.rv64())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_cebreak_row_hwir("strict_cebreak", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.ebreak")
+            row_source = module.origins[0].source_name
             expect(module.config.xlen).to_equal(64)
             expect(module.select_ops[0].when_true).to_equal("canonical_ebreak")
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.ebreak")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct the compiler-owned C.ADDI4SPN row only for a critical product":
@@ -437,14 +468,16 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_addi4spn_row_hwir("strict_addi4spn", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_addi4spn_row_hwir("strict_addi4spn", CoreConfig.rv32_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.addi4spn")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(29)
             expect(module.select_ops[1].condition).to_equal("is_c_addi4spn")
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.addi4spn")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct the compiler-owned C.LW row only for a critical product":
@@ -454,15 +487,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_lw_row_hwir("strict_lw", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_lw_row_hwir("strict_lw", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.lw")
+            row_source = module.origins[0].source_name
             expect(module.config.xlen).to_equal(64)
             expect(module.summary.comb_op_count).to_equal(28)
             expect(module.select_ops[0].condition).to_equal("is_c_lw")
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.lw")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct the compiler-owned C.SW row only for a critical product":
@@ -472,15 +507,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_sw_row_hwir("strict_sw", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_sw_row_hwir("strict_sw", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.sw")
+            row_source = module.origins[0].source_name
             expect(module.config.xlen).to_equal(64)
             expect(module.summary.comb_op_count).to_equal(32)
             expect(module.select_ops[0].condition).to_equal("is_c_sw")
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.sw")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct the compiler-owned C.LWSP row only for a critical product":
@@ -490,15 +527,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_lwsp_row_hwir("strict_lwsp", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_lwsp_row_hwir("strict_lwsp", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.lwsp")
+            row_source = module.origins[0].source_name
             expect(module.config.xlen).to_equal(64)
             expect(module.summary.comb_op_count).to_equal(26)
             expect(module.select_ops[1].condition).to_equal("is_c_lwsp")
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.lwsp")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct the compiler-owned C.SWSP row only for a critical product":
@@ -508,15 +547,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_swsp_row_hwir("strict_swsp", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_swsp_row_hwir("strict_swsp", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.swsp")
+            row_source = module.origins[0].source_name
             expect(module.config.xlen).to_equal(64)
             expect(module.summary.comb_op_count).to_equal(23)
             expect(module.select_ops[0].condition).to_equal("is_c_swsp")
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.swsp")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct the five-bit C.SLLI row only for a critical product":
@@ -526,14 +567,16 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_slli_low_row_hwir("strict_slli", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_slli_low_row_hwir("strict_slli", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.slli.low")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(15)
             expect(module.select_ops[0].condition).to_equal("is_c_slli_low")
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.slli.low")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct the five-bit C.SRLI row only for a critical product":
@@ -543,15 +586,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_srli_low_row_hwir("strict_srli", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_srli_low_row_hwir("strict_srli", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.srli.low")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(16)
             expect(module.select_ops[0].condition).to_equal("is_c_srli_low")
             expect(module.constants[1].value).to_equal(64515)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.srli.low")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct the five-bit C.SRAI row only for a critical product":
@@ -561,15 +606,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_srai_low_row_hwir("strict_srai", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_srai_low_row_hwir("strict_srai", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.srai.low")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(17)
             expect(module.select_ops[0].condition).to_equal("is_c_srai_low")
             expect(module.constants[1].value).to_equal(64515)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.srai.low")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct signed-immediate C.ANDI only for a critical product":
@@ -579,15 +626,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_candi_row_hwir("strict_candi", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_candi_row_hwir("strict_candi", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.andi")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(22)
             expect(module.select_ops[1].condition).to_equal("is_c_andi")
             expect(module.constants[1].value).to_equal(60419)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.andi")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct compact-register C.SUB only for a critical product":
@@ -597,15 +646,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_csub_row_hwir("strict_csub", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_csub_row_hwir("strict_csub", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.sub")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(18)
             expect(module.select_ops[0].condition).to_equal("is_c_sub")
             expect(module.constants[1].value).to_equal(64611)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.sub")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct compact-register C.XOR through the same critical elaborator":
@@ -615,15 +666,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_cxor_row_hwir("strict_cxor", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_cxor_row_hwir("strict_cxor", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.xor")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(18)
             expect(module.select_ops[0].condition).to_equal("is_c_xor")
             expect(module.constants[1].value).to_equal(64611)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.xor")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct compact-register C.OR through the same critical elaborator":
@@ -633,15 +686,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_cor_row_hwir("strict_cor", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_cor_row_hwir("strict_cor", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.or")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(18)
             expect(module.select_ops[0].condition).to_equal("is_c_or")
             expect(module.constants[1].value).to_equal(64611)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.or")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct compact-register C.AND through the same critical elaborator":
@@ -651,15 +706,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_cand_row_hwir("strict_cand", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_cand_row_hwir("strict_cand", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.and")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(18)
             expect(module.select_ops[0].condition).to_equal("is_c_and")
             expect(module.constants[1].value).to_equal(64611)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.and")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct C.JR with a reserved-register rejection path":
@@ -669,15 +726,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_cjr_row_hwir("strict_cjr", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_cjr_row_hwir("strict_cjr", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.jr")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(10)
             expect(module.select_ops[1].condition).to_equal("rd_is_zero")
             expect(module.constants[1].value).to_equal(61567)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.jr")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct C.MV with hint normalization and C.JR exclusion":
@@ -687,16 +746,18 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_cmv_row_hwir("strict_cmv", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_cmv_row_hwir("strict_cmv", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.mv")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(16)
             expect(module.select_ops[1].condition).to_equal("rd_is_zero")
             expect(module.select_ops[2].condition).to_equal("rs2_is_zero")
             expect(module.constants[1].value).to_equal(61443)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.mv")
 
         # @req REQ-SSPEC-COMPILER
     it "should construct C.JALR with a reserved-register rejection path":
@@ -706,15 +767,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val rejected = strict_zca_cjalr_row_hwir("strict_cjalr", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
         val built = strict_zca_cjalr_row_hwir("strict_cjalr", CoreConfig.rv64_zca_mission_critical())
+        var row_source = "build-failed"
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.origins[0].source_name).to_equal("zca.c.jalr")
+            row_source = module.origins[0].source_name
             expect(module.summary.comb_op_count).to_equal(11)
             expect(module.select_ops[1].condition).to_equal("rd_is_zero")
             expect(module.constants[1].value).to_equal(61567)
             expect(render_strict_hwir_vhdl(module).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            row_source = "build-failed"
+        expect(row_source).to_equal("zca.c.jalr")
 
         # @req REQ-SSPEC-COMPILER
     it "should specialize C.ADD x0 hint behavior before RTL emission":
@@ -725,21 +788,25 @@ describe "RISC-V Gen2 strict HWIR foundation":
         expect(rejected.is_err()).to_equal(true)
         val rv32 = strict_zca_cadd_row_hwir("strict_cadd32", CoreConfig.rv32_zca_mission_critical())
         val rv64 = strict_zca_cadd_row_hwir("strict_cadd64", CoreConfig.rv64_zca_mission_critical())
+        var add32_source = "build-failed"
         if val module32 = rv32.ok():
             expect(module32.shape_diagnostic()).to_equal("")
-            expect(module32.origins[0].source_name).to_equal("zca.c.add")
+            add32_source = module32.origins[0].source_name
             expect(module32.summary.comb_op_count).to_equal(18)
             expect(module32.select_ops[1].condition).to_equal("rd_is_zero")
             expect(render_strict_hwir_vhdl(module32).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            add32_source = "build-failed"
+        expect(add32_source).to_equal("zca.c.add")
+        var add64_ops = -1
         if val module64 = rv64.ok():
             expect(module64.shape_diagnostic()).to_equal("")
-            expect(module64.summary.comb_op_count).to_equal(16)
+            add64_ops = module64.summary.comb_op_count
             expect(module64.signals.len()).to_equal(15)
             expect(render_strict_hwir_vhdl(module64).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            add64_ops = -1
+        expect(add64_ops).to_equal(16)
 
         # @req REQ-SSPEC-COMPILER
     it "should reject output operands and duplicate origin identities at the critical boundary":
@@ -747,11 +814,13 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should reject output operands and duplicate origin identities at the critical boundary")
         step("Construct critical typed graphs with invalid output operands and duplicate origins")
         val lower = strict_rv32_result()
+        var diagnostic = "module-missing"
         if val module = lower.module:
             module.comb_ops = [HwCombOp.binary("and", "out_c", "out_c", "in_b", 32)]
-            expect(module.shape_diagnostic()).to_equal("HWIR-E-OP-OPERAND-DIRECTION: operation operands must be input ports")
+            diagnostic = module.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            diagnostic = "module-missing"
+        expect(diagnostic).to_equal("HWIR-E-OP-OPERAND-DIRECTION: operation operands must be input ports")
 
         # @req REQ-SSPEC-COMPILER
     it "should reject a second combinational driver for one result at the critical boundary":
@@ -775,11 +844,13 @@ describe "RISC-V Gen2 strict HWIR foundation":
             clock_domains: [HwClockDomain.default_domain()])
         expect(module.shape_diagnostic()).to_equal("HWIR-E-MULTIPLE-DRIVER: each strict combinational result must have one driver")
         val fresh = strict_rv32_result()
+        var diagnostic = "module-missing"
         if val module = fresh.module:
             module.origins = [HwOrigin(node_id: module.node_id, source_name: "duplicate")]
-            expect(module.shape_diagnostic()).to_equal("HWIR-E-DUPLICATE-ORIGIN: origin IDs must be distinct from the module and each other")
+            diagnostic = module.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            diagnostic = "module-missing"
+        expect(diagnostic).to_equal("HWIR-E-DUPLICATE-ORIGIN: origin IDs must be distinct from the module and each other")
 
         # @req REQ-SSPEC-COMPILER
     it "should reject a non-bit predicate before select emission at the critical boundary":
@@ -810,13 +881,15 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should reject names that would need VHDL sanitization at the critical boundary")
         step("Assign a non-serializable identifier before strict VHDL rendering")
         val lower = strict_rv32_result()
+        var render_diagnostic = "module-missing"
         if val module = lower.module:
             module.summary.name = "not a vhdl entity"
             val emitted = render_strict_hwir_vhdl(module)
             expect(emitted.is_success()).to_equal(false)
-            expect(emitted.diagnostic).to_equal("HWIR-E-VHDL-IDENTIFIER: module name is not a stable VHDL identifier")
+            render_diagnostic = emitted.diagnostic
         else:
-            expect(false).to_equal(true)
+            render_diagnostic = "module-missing"
+        expect(render_diagnostic).to_equal("HWIR-E-VHDL-IDENTIFIER: module name is not a stable VHDL identifier")
 
         # @req REQ-SSPEC-COMPILER
     it "should emit stateful products only from typed sequential HWIR plans":
@@ -847,14 +920,16 @@ describe "RISC-V Gen2 strict HWIR foundation":
         val built = strict_zca_single_outstanding_retirement_composition(
             "riscv_gen2_closed_retirement_rv32", CoreConfig.rv32_zca_mission_critical(),
             "riscv_gen2_retire_receipt_child_rv32")
+        var composition_diagnostic = "composition-missing"
         if val composition = built.ok():
             val frontend = compile_strict_zca_single_outstanding_frontend_product(composition.config)
             val forged = HwirStrictVhdlResult.rejected("unproven producer")
             val result = render_strict_retirement_composition_vhdl(composition, frontend, forged)
             expect(result.is_success()).to_equal(false)
-            expect(result.diagnostic).to_equal("HWIR-E-RETIRE-COMPOSITION-UNSUPPORTED: closed retirement composition requires a typed architectural producer emission receipt")
+            composition_diagnostic = result.diagnostic
         else:
-            expect(false).to_equal(true)
+            composition_diagnostic = "composition-missing"
+        expect(composition_diagnostic).to_equal("HWIR-E-RETIRE-COMPOSITION-UNSUPPORTED: closed retirement composition requires a typed architectural producer emission receipt")
 
         # @req REQ-SSPEC-COMPILER
     it "should reject a sequential plan whose assignment width no longer matches state":
@@ -862,15 +937,17 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should reject a sequential plan whose assignment width no longer matches state")
         step("Change a sequential assignment width after building the typed frontend")
         val built = strict_zca_single_outstanding_frontend_hwir("bad_state_plan", CoreConfig.rv32_zca_mission_critical())
+        var diagnostic = "frontend-missing"
         if val frontend = built.ok():
             val rule0 = frontend.sequential.rules[0]
             val rule0_assign = rule0.assignments[0]
             rule0_assign.value.bit_width = 2
             rule0.assignments[0] = rule0_assign
             frontend.sequential.rules[0] = rule0
-            expect(frontend.shape_diagnostic()).to_equal("HWIR-E-SEQUENTIAL-ASSIGNMENT: sequential assignment value width must match its register")
+            diagnostic = frontend.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            diagnostic = "frontend-missing"
+        expect(diagnostic).to_equal("HWIR-E-SEQUENTIAL-ASSIGNMENT: sequential assignment value width must match its register")
 
         # @req REQ-SSPEC-COMPILER
     it "should reject unsafe sequential identifiers before VHDL serialization":
@@ -878,10 +955,12 @@ describe "RISC-V Gen2 strict HWIR foundation":
         step("should reject unsafe sequential identifiers before VHDL serialization")
         step("Assign an unsafe register identifier before sequential VHDL serialization")
         val built = strict_zca_single_outstanding_frontend_hwir("bad_identifier_plan", CoreConfig.rv32_zca_mission_critical())
+        var diagnostic = "frontend-missing"
         if val frontend = built.ok():
             val reg0 = frontend.sequential.registers[0]
             reg0.name = "bad state"
             frontend.sequential.registers[0] = reg0
-            expect(frontend.shape_diagnostic()).to_equal("HWIR-E-SEQUENTIAL-REGISTER: sequential registers must be unique and valid")
+            diagnostic = frontend.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            diagnostic = "frontend-missing"
+        expect(diagnostic).to_equal("HWIR-E-SEQUENTIAL-REGISTER: sequential registers must be unique and valid")

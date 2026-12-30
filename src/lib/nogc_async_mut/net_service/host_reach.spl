@@ -1,0 +1,63 @@
+# net_service/host_reach.spl — is a host up, and a packet to wake it. For callers
+# that may block. client.spl can connect too, but it brings the TLS engine into
+# the program, and a native build with TLS functions needs OpenSSL
+# (doc/08_tracking/bug/native_default_link_has_no_tls_functions_2026-12-30.md).
+
+use std.io.types.{IoError, IoErrorKind}
+use std.common.types.{DurationMs, PortNumber}
+use std.nogc_sync_mut.io.host_dns.{host_dns_lookup}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+pub enum HostPort:
+    Open
+    Closed
+    # The name has no IPv4 address; the sockets take nothing else.
+    NoAddress
+
+pub fn host_port_state(host: text, port: PortNumber, timeout: DurationMs) -> HostPort:
+    """Connect to a port and close the connection again. The timeout covers all
+    addresses of the name together, but not the name lookup."""
+    var addresses: [text] = []
+    for address in host_dns_lookup(host).split(","):
+        if address != "" and not address.contains(":"):
+            addresses.push("{address}:{port.value}")
+    addresses_port_state(addresses, timeout)
+
+pub fn addresses_port_state(addresses: [text], timeout: DurationMs) -> HostPort:
+    """Open when one of the "ipv4:port" addresses accepts a connection, Closed
+    when none does. Each address gets an equal share of the time that is left,
+    so one that never answers does not use up the time of the others."""
+    if addresses.len() == 0:
+        return HostPort.NoAddress
+    val deadline = time_now_monotonic_ms() + timeout.value.to_i64()
+    var waiting = addresses.len()
+    for address in addresses:
+        val share = (deadline - time_now_monotonic_ms()) / waiting
+        waiting = waiting - 1
+        # A timeout below 1 ms means "no limit" to some systems.
+        match TcpStream.connect_timeout(address, if share < 1: 1 else: share):
+            case Ok(connected):
+                var stream = connected
+                val _ = stream.close()
+                return HostPort.Open
+            case Err(_): ()
+    HostPort.Closed
+
+pub fn broadcast_datagram(packet: [u8], address: text) -> Result<(), IoError>:
+    """Send one datagram to "ipv4:port", which may be a broadcast address. Ok
+    when the network took all of it."""
+    var socket = UdpSocket.bind("0.0.0.0:0")?
+    val result = _send_broadcast(socket, packet, address)
+    val _ = socket.close()
+    result
+
+fn _send_broadcast(socket: UdpSocket, packet: [u8], address: text) -> Result<(), IoError>:
+    socket.set_broadcast(true)?
+    val count = socket.send_to(packet, address)?
+    if count != packet.len():
+        return Err(IoError(kind: IoErrorKind.Other, message: "datagram was cut short: {address}", source: None))
+    Ok(())
+
+export HostPort, host_port_state, addresses_port_state, broadcast_datagram

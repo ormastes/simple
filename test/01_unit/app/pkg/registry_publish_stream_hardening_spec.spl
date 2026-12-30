@@ -1,0 +1,162 @@
+use std.spec.*
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.registry_bundle_provider.{_bundle_safe_component}
+use app.pkg.registry_trust_v2.{trust_floor_v2_from_sdn}
+use app.pkg.requires_range.{resolve_requires_ranges}
+use app.pkg.resolver.{_validate_git_ref_input, _validate_git_url}
+use app.pkg.sdk_install.{_sdk_is_safe_rel_path}
+use app.pkg.tools_gh.{
+    SplitRepoReleaseRequest,
+    _github_release_by_tag,
+    _is_safe_noarch_rel_path,
+    compute_file_sha256,
+    download_and_install_split_repo_release,
+    validate_tar_listing
+}
+use app.pkg.version.{SemVer}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use compiler.common.assurance.package_pins.{DepEdge}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists, file_write, secure_temp_dir}
+
+fn _edge(name: text, provides: [text], requires: [text]) -> DepEdge:
+    DepEdge(project_path: "", package_name: name, provided_ifaces: provides,
+        required_ifaces: requires, link: "static")
+
+describe "S31 pkg registry, publish, and stream hardening":
+    it "rejects drive-prefix tar members and unsafe split-repo identifiers":
+        expect(validate_tar_listing("pkg-1.0/bin/tool\n").is_ok()).to_equal(true)
+        expect(validate_tar_listing("C:/Windows/System32/cmd.exe\n").is_err()).to_equal(true)
+        expect(validate_tar_listing("c:evil\n").is_err()).to_equal(true)
+        expect(_is_safe_noarch_rel_path("C:/evil")).to_equal(false)
+        expect(_is_safe_noarch_rel_path("src/main.spl")).to_equal(true)
+        expect(_github_release_by_tag("ormastes/simple", "../bad", "").is_err()).to_equal(true)
+        expect(_github_release_by_tag("ormastes/simple", "-flag", "").is_err()).to_equal(true)
+
+        val bad_pkg_id = download_and_install_split_repo_release(SplitRepoReleaseRequest(
+            repo: "ormastes/simple",
+            package_id: "../escape",
+            archive_prefix: "demo",
+            supports_noarch_spk: true,
+            tag: "",
+            version: "",
+            platform: "linux-x86_64",
+            variant: "release",
+            tool_names: [],
+            install_dir: "build/test-tmp/s31-bad-pkg",
+            package_install_dir: "",
+            cache_dir: "build/test-tmp/s31-cache",
+            github_cli: "",
+            local_archive: "",
+            local_sha256_file: "",
+            dry_run: true,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(bad_pkg_id.is_err()).to_equal(true)
+
+        val bad_prefix = download_and_install_split_repo_release(SplitRepoReleaseRequest(
+            repo: "ormastes/simple",
+            package_id: "demo",
+            archive_prefix: "../../evil",
+            supports_noarch_spk: true,
+            tag: "",
+            version: "",
+            platform: "linux-x86_64",
+            variant: "release",
+            tool_names: [],
+            install_dir: "build/test-tmp/s31-bad-prefix",
+            package_install_dir: "",
+            cache_dir: "build/test-tmp/s31-cache",
+            github_cli: "",
+            local_archive: "",
+            local_sha256_file: "",
+            dry_run: true,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(bad_prefix.is_err()).to_equal(true)
+
+    it "hashes dash-prefixed filenames safely via -- option terminator":
+        dir_create_all("build/test-tmp")
+        val tmp = secure_temp_dir("build/test-tmp", "s31-sha-").unwrap()
+        val dash_file = tmp + "/-sample.txt"
+        val normal_file = tmp + "/sample.txt"
+        file_write(dash_file, "hello-hardening\n")
+        file_write(normal_file, "hello-hardening\n")
+        val dash_sha = compute_file_sha256(dash_file).unwrap()
+        val normal_sha = compute_file_sha256(normal_file).unwrap()
+        expect(dash_sha).to_equal(normal_sha)
+        dir_remove_all(tmp)
+
+    it "rejects unsafe SDK inventory relative paths":
+        expect(_sdk_is_safe_rel_path("bin/scv")).to_equal(true)
+        expect(_sdk_is_safe_rel_path("../../../bin/sh")).to_equal(false)
+        expect(_sdk_is_safe_rel_path("/bin/sh")).to_equal(false)
+        expect(_sdk_is_safe_rel_path("bin\\scv")).to_equal(false)
+        expect(_sdk_is_safe_rel_path("C:/Windows/cmd.exe")).to_equal(false)
+        expect(_sdk_is_safe_rel_path("bin/./scv")).to_equal(false)
+        expect(_sdk_is_safe_rel_path("bin\nscv")).to_equal(false)
+
+    it "rejects dangerous git URLs and ref inputs in resolver":
+        expect(_validate_git_url("https://github.com/ormastes/simple.git").is_ok()).to_equal(true)
+        expect(_validate_git_url("git@github.com:ormastes/simple.git").is_ok()).to_equal(true)
+        expect(_validate_git_url("file:///tmp/repo").is_ok()).to_equal(true)
+        expect(_validate_git_url("/tmp/local-repo").is_ok()).to_equal(true)
+        expect(_validate_git_url("").is_err()).to_equal(true)
+        expect(_validate_git_url("-u/bin/sh").is_err()).to_equal(true)
+        expect(_validate_git_url("ext::sh -c id").is_err()).to_equal(true)
+        expect(_validate_git_url("fd::3").is_err()).to_equal(true)
+        expect(_validate_git_url("https://example.com/a\nb").is_err()).to_equal(true)
+        expect(_validate_git_ref_input("main", "branch").is_ok()).to_equal(true)
+        expect(_validate_git_ref_input("-q", "revision").is_err()).to_equal(true)
+        expect(_validate_git_ref_input("v1\n0", "tag").is_err()).to_equal(true)
+
+    it "confines publish_package_bytes_noreplace to a single safe filename":
+        dir_create_all("build/test-tmp")
+        val tmp = secure_temp_dir("build/test-tmp", "s31-pub-").unwrap()
+        val payload = text_to_bytes_linear("ok")
+        expect(publish_package_bytes_noreplace(tmp, "", payload).is_err()).to_equal(true)
+        expect(publish_package_bytes_noreplace(tmp, ".", payload).is_err()).to_equal(true)
+        expect(publish_package_bytes_noreplace(tmp, "..", payload).is_err()).to_equal(true)
+        expect(publish_package_bytes_noreplace(tmp, "sub/file.sdn", payload).is_err()).to_equal(true)
+        expect(publish_package_bytes_noreplace(tmp, "sub\\file.sdn", payload).is_err()).to_equal(true)
+        expect(publish_package_bytes_noreplace(tmp, "bad\nname.sdn", payload).is_err()).to_equal(true)
+        expect(publish_package_bytes_noreplace(tmp, "good.sdn", payload).unwrap()).to_equal(true)
+        expect(file_exists(tmp + "/good.sdn")).to_equal(true)
+        file_delete(tmp + "/good.sdn")
+        dir_remove_all(tmp)
+
+    it "guards SemVer.parse against i64 overflow":
+        expect(SemVer.parse("1.2.3").unwrap().to_text()).to_equal("1.2.3")
+        expect(SemVer.parse("99999999999999999999.0.0").?).to_equal(false)
+        expect(SemVer.parse("1.99999999999999999999.0").?).to_equal(false)
+
+    it "splits UTF-8 interface names cleanly in requires_range":
+        val res = resolve_requires_ranges([
+            _edge("provider", ["pkg.π.Api@1.2.0"], []),
+            _edge("consumer", [], ["pkg.π.Api@^1.0.0"])
+        ])
+        expect(res.errors.len()).to_equal(0)
+        expect(res.resolutions.len()).to_equal(1)
+        expect(res.resolutions[0].interface_name).to_equal("pkg.π.Api")
+        expect(res.resolutions[0].version_text).to_equal("1.2.0")
+
+    it "rejects invalid trust floor bounds and suites in registry_trust_v2":
+        val bad_schema = text_to_bytes_linear("schema: simple-pkg-trust-floor/2\nmin_schema_version: 0\nrequired_sig_suite: ml-dsa-87\nmin_snapshot_generation: 1\nmin_rollback_epoch: 1\n")
+        expect(trust_floor_v2_from_sdn(bad_schema).is_err()).to_equal(true)
+        val bad_gen = text_to_bytes_linear("schema: simple-pkg-trust-floor/2\nmin_schema_version: 2\nrequired_sig_suite: ml-dsa-87\nmin_snapshot_generation: -1\nmin_rollback_epoch: 1\n")
+        expect(trust_floor_v2_from_sdn(bad_gen).is_err()).to_equal(true)
+        val bad_suite = text_to_bytes_linear("schema: simple-pkg-trust-floor/2\nmin_schema_version: 2\nrequired_sig_suite: none\nmin_snapshot_generation: 1\nmin_rollback_epoch: 1\n")
+        expect(trust_floor_v2_from_sdn(bad_suite).is_err()).to_equal(true)
+
+    it "validates bundle store path components":
+        expect(_bundle_safe_component("alice_sdk")).to_equal(true)
+        expect(_bundle_safe_component("1.0.0")).to_equal(true)
+        expect(_bundle_safe_component("")).to_equal(false)
+        expect(_bundle_safe_component("..")).to_equal(false)
+        expect(_bundle_safe_component("../evil")).to_equal(false)
+        expect(_bundle_safe_component("a/b")).to_equal(false)
+        expect(_bundle_safe_component("a\\b")).to_equal(false)
+        expect(_bundle_safe_component("C:foo")).to_equal(false)

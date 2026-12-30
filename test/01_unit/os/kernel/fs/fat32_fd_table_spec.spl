@@ -47,6 +47,7 @@ pure-Simple Stage-4 runtime.
 """
 
 use std.spec.{describe, it, expect, step, assert_true, assert_false}
+use std.fs_driver.block_device.{BlockDevice}
 use os.kernel.fs.fat32.{
     Fat32Filesystem, FileHandle,
     fat32_mount_publish, fat32_mount_clear
@@ -54,7 +55,7 @@ use os.kernel.fs.fat32.{
 use os.kernel.fs.fat32_fd_table.{
     fat32_fd_register, fat32_fd_alias, fat32_fd_is_registered,
     fat32_fd_object_id, fat32_fd_clear, fat32_fd_clear_task,
-    fat32_fd_read_into, fat32_fd_write_from,
+    fat32_fd_read_into, fat32_fd_write_from, fat32_fd_unread_bytes,
     fat32_fd_read_object_at_into, fat32_fd_write_object_at_from,
     fat32_fd_sync, fat32_fd_sync_object, fat32_fd_clear_for_test
 }
@@ -95,7 +96,8 @@ impl FdtMockDev:
         self.sectors.push(FdtMockSector(lba: lba, data: data))
         self
 
-    me read_sector(lba: u64) -> Result<[u8], text>:
+impl BlockDevice for FdtMockDev:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
         var i = 0
         while i < self.sectors.len():
             if self.sectors[i].lba == lba:
@@ -103,7 +105,7 @@ impl FdtMockDev:
             i = i + 1
         Ok(_fdt_poison_sector())
 
-    me write_sector(lba: u64, data: [u8]) -> Result<(), text>:
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
         if self.observe_sync and lba == 64u64:
             g_fdt_sync_trace = g_fdt_sync_trace + "W"
             if g_fdt_fail_next_dirent:
@@ -113,18 +115,21 @@ impl FdtMockDev:
         while i < self.sectors.len():
             if self.sectors[i].lba == lba:
                 self.sectors[i] = FdtMockSector(lba: lba, data: data)
-                return Ok(())
+                return Ok(true)
             i = i + 1
         self.sectors.push(FdtMockSector(lba: lba, data: data))
-        Ok(())
+        Ok(true)
 
-    me flush() -> Result<bool, text>:
+    me fn flush() -> Result<bool, text>:
         if self.observe_sync:
             g_fdt_sync_trace = g_fdt_sync_trace + "F"
             if g_fdt_fail_next_flush:
                 g_fdt_fail_next_flush = false
                 return Err("injected device flush failure")
         Ok(self.flush_acknowledged)
+
+    fn sector_size() -> u32:
+        512u32
 
 fn _fdt_zero_sector() -> [u8]:
     var b: [u8] = []
@@ -408,6 +413,19 @@ describe "fat32_fd_table: positioned operations preserve the shared cursor":
         expect(sequential_r.unwrap()).to_equal(1u64)
         expect(sequential[0]).to_equal(3u8)
         fat32_mount_clear()
+
+    it "tells how many bytes lie between the cursor and the end of the file":
+        # @req: REQ-OS-KERNEL-001
+        step("Verify: tells how many bytes lie between the cursor and the end of the file")
+        fat32_fd_clear_for_test()
+        fat32_fd_register(20u64, 6, _fdt_handle(15u32, 2u64, 11u64))
+        fat32_fd_register(20u64, 7, _fdt_handle(15u32, 11u64, 11u64))
+        fat32_fd_register(20u64, 8, _fdt_handle(15u32, 40u64, 11u64))
+        expect(fat32_fd_unread_bytes(20u64, 6)).to_equal(9u64)
+        expect(fat32_fd_unread_bytes(20u64, 7)).to_equal(0u64)
+        expect(fat32_fd_unread_bytes(20u64, 8)).to_equal(0u64)
+        expect(fat32_fd_unread_bytes(20u64, 9)).to_equal(0u64)
+        fat32_fd_clear_for_test()
 
     it "positioned write commits extended metadata but does not advance the cursor":
         # @req: REQ-OS-KERNEL-001

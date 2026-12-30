@@ -1,6 +1,8 @@
 # DrawIR 8K Native Evidence Blocked — 2026-08-12
 
-Status: VERIFICATION_PENDING (P2) — 2026-12-20 wave-c2a: trimmed 8K bench to 4-module CPU DrawIR leaf closure (unit specs 25/25 PASS); Dec-18 Stage-2 hit 8 GiB cgroup cap on unit 2/4 (draw_ir.spl), awaiting post-PR-#18687 Stage-2/Stage-4 native build
+Status: VERIFICATION_PENDING (held 2026-12-23, vpclean-l1). The native 8K row exists on Stage 2: 20 frames, 0 mismatches. Missing: the three CLI and damage specs on a current Stage 4; the Stage 4 receipts are of 2026-12-16. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+Previous status: VERIFICATION_PENDING (P2) — 2026-12-20 wave-c2a: trimmed 8K bench to 4-module CPU DrawIR leaf closure (unit specs 25/25 PASS); Dec-18 Stage-2 hit 8 GiB cgroup cap on unit 2/4 (draw_ir.spl), awaiting post-PR-#18687 Stage-2/Stage-4 native build
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 The canonical retained-damage benchmark is

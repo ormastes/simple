@@ -271,8 +271,9 @@ impl TransientHeapScope {
         }
     }
 
-    fn sync_index(&mut self) {
-        while self.indexed < self.objects.len() {
+    fn sync_index_up_to(&mut self, limit: usize) {
+        let target = limit.min(self.objects.len());
+        while self.indexed < target {
             let object = self.objects[self.indexed];
             if object.is_heap() {
                 let ptr = object.as_heap_ptr() as usize;
@@ -282,6 +283,11 @@ impl TransientHeapScope {
             }
             self.indexed += 1;
         }
+    }
+
+    fn sync_index(&mut self) {
+        let len = self.objects.len();
+        self.sync_index_up_to(len);
     }
 
     fn owns_heap_ptr(&mut self, root_ptr: *mut super::heap::HeapHeader) -> bool {
@@ -390,7 +396,29 @@ const TRANSIENT_UNTRACK_WINDOW: usize = 64;
 /// `join_point_attr_dirty_fn_names` header, which scope end then freed).
 #[inline]
 pub(crate) fn transient_untrack_freed_addr(addr: usize) {
+    super::objects::heap_pin_unorphan(addr);
     transient_untrack_freed(RuntimeValue(addr as u64 | super::tags::TAG_HEAP));
+}
+
+/// Hand the orphans among a joined worker's `inputs` to this thread's scope or
+/// session (or, without one, to the process), when its `result` may refer to
+/// them: the joiner reads it after their pins are gone. The result is never
+/// walked, because other threads may still be writing to it. A leaf refers to
+/// nothing but itself; any other heap object may refer to every input.
+pub(crate) fn adopt_joined_orphans(result: RuntimeValue, inputs: &[RuntimeValue]) {
+    let leaf = match super::heap::registered_heap_type(result) {
+        // Not a heap object, or a raw i64 result that only looks like one.
+        None => return,
+        Some(kind) => matches!(
+            kind,
+            HeapObjectType::String | HeapObjectType::Float | HeapObjectType::UInt | HeapObjectType::Int
+        ),
+    };
+    for input in inputs.iter().filter(|input| !leaf || input.0 == result.0) {
+        if super::objects::heap_pin_unorphan(input.as_heap_ptr() as usize) {
+            track_transient_heap(*input);
+        }
+    }
 }
 
 /// Hot free path: one thread-local access per slot, inlined; the scope work
@@ -450,20 +478,28 @@ fn transient_untrack_in_scope(scope: &mut TransientHeapScope, value: RuntimeValu
             scope.objects[pos] = RuntimeValue::NIL;
         }
     }
+    // Reclaim trailing NIL tombstones in the unindexed tail so short-lived
+    // temporary allocations do not force monotonic Vec growth or index churn.
+    while scope.objects.len() > scope.indexed && scope.objects.last() == Some(&RuntimeValue::NIL) {
+        scope.objects.pop();
+    }
     // Every entry for this address must go, not just the newest: an
     // older duplicate left behind would be freed at scope end once
-    // `promoted` no longer filters it.
-    if window_start > 0 {
-        scope.sync_index();
+    // `promoted` no longer filters it. Only entries below `window_start`
+    // remain unchecked, so cap index sync at `older_end` instead of indexing
+    // the live unindexed tail.
+    let older_end = window_start.min(scope.objects.len());
+    if older_end > 0 {
+        scope.sync_index_up_to(older_end);
         if scope.index_ambiguous {
-            for object in scope.objects[..window_start].iter_mut() {
+            for object in scope.objects[..older_end].iter_mut() {
                 if same(object) {
                     *object = RuntimeValue::NIL;
                 }
             }
             scope.by_ptr.remove(&addr);
         } else if let Some(pos) = scope.by_ptr.remove(&addr) {
-            if same(&scope.objects[pos]) {
+            if pos < scope.objects.len() && same(&scope.objects[pos]) {
                 scope.objects[pos] = RuntimeValue::NIL;
             }
         }
@@ -688,10 +724,17 @@ unsafe fn pack_tagged_words_in_place(arr: *mut RuntimeArray) -> bool {
 ///
 /// # Safety
 /// `arr` must point to a live `RuntimeArray`.
+#[inline(always)]
 pub(crate) unsafe fn unpack_lazy_words(arr: *mut RuntimeArray) {
-    if (*arr).header.gc_flags & gc_flags::LAZY_WORDS == 0 {
-        return;
+    if (*arr).header.gc_flags & gc_flags::LAZY_WORDS != 0 {
+        unpack_lazy_words_slow(arr);
     }
+}
+
+/// Out of line: every push checks the flag, few arrays carry it.
+#[cold]
+#[inline(never)]
+unsafe fn unpack_lazy_words_slow(arr: *mut RuntimeArray) {
     let len = (*arr).len as usize;
     for i in 0..len {
         let word = *((*arr).data as *const i64).add(i);
@@ -722,11 +765,24 @@ unsafe fn packed_store_word(arr: *mut RuntimeArray, value: RuntimeValue) -> u64 
     if (*arr).is_f64_packed() {
         return f64_store_bits(value);
     }
-    if slot_is_int_like(value) {
-        slot_word(value) as u64
-    } else {
-        value.as_int() as u64
+    int_store_word(value) as u64
+}
+
+/// The word an integer-packed array stores for `value`; a byte array keeps its
+/// low byte. A non-integer (nil, float, text, bool, object, ...) is a runtime
+/// type error with the same message and exit status (70) as `extend`.
+#[inline]
+fn int_store_word(value: RuntimeValue) -> i64 {
+    if value.is_int() {
+        return value.as_int();
     }
+    if let Some(wide) = value.as_heap_i64() {
+        return wide;
+    }
+    if let Some(wide) = value.as_heap_u64() {
+        return wide as i64;
+    }
+    int_list_extend_trap()
 }
 
 /// The double a generic (type-erased) store may put into a packed `[f64]`
@@ -1207,16 +1263,13 @@ pub(crate) fn utf8_valid_prefix(bytes: &[u8]) -> &str {
 }
 
 /// Allocate a RuntimeString with given length (no data copied).
-/// Returns None if allocation fails.
+/// Always `Some`: a failed allocation stops the process.
 /// # Safety
 /// The caller must initialize the string data and hash.
 pub(crate) unsafe fn alloc_runtime_string(len: u64) -> Option<*mut RuntimeString> {
     let layout = crate::sandbox_exit::checked_layout(std::mem::size_of::<RuntimeString>().checked_add(len as usize), 8);
     let size = layout.size();
-    let ptr = std::alloc::alloc(layout) as *mut RuntimeString;
-    if ptr.is_null() {
-        return None;
-    }
+    let ptr = crate::oom::alloc("text", layout) as *mut RuntimeString;
     (*ptr).header = HeapHeader::new(HeapObjectType::String, size as u32);
     (*ptr).len = len;
     std::ptr::addr_of_mut!((*ptr).cp_len).write(std::sync::atomic::AtomicI64::new(STRING_CP_LEN_UNCOMPUTED));
@@ -1401,11 +1454,25 @@ impl RuntimeArray {
         std::slice::from_raw_parts(self.data, self.len as usize)
     }
 
+    /// Convert a raw word from a word-packed array into a tagged RuntimeValue.
+    /// A `LAZY_WORDS` array came from `[i64]` (signed words); every other
+    /// integer word-packed array is `[u64]` (unsigned words, so `>= 2^60`
+    /// stays a lossless `HeapUInt` instead of wrapping negative).
+    #[inline]
+    fn word_to_value(&self, word: u64) -> RuntimeValue {
+        if self.is_lazy_words() {
+            RuntimeValue::from_int(word as i64)
+        } else {
+            encode_unpacked_u64_slot(word as i64)
+        }
+    }
+
     /// Element `i` (caller guarantees `i < len`) as a tagged RuntimeValue,
     /// exactly as `rt_array_get` hands it out. A BYTES (`[u8]`) or U64_PACKED
     /// (`[u64]`) array holds RAW 1-/8-byte elements, which `as_slice()` would
     /// read as 8-byte tagged slots (past a byte buffer); they are read at
-    /// their own width (byte-order independent) and tagged with `from_int`.
+    /// their own width (byte-order independent) and tagged with `from_int`
+    /// (or `from_u64` for unsigned words >= 2^60).
     ///
     /// # Safety
     /// The caller must ensure the RuntimeArray was properly allocated and
@@ -1419,7 +1486,7 @@ impl RuntimeArray {
             return RuntimeValue::from_float(self.f64_at(i));
         }
         if self.is_u64_packed() {
-            return RuntimeValue::from_int(*(self.data as *const u64).add(i) as i64);
+            return self.word_to_value(*(self.data as *const u64).add(i));
         }
         *self.data.add(i)
     }
@@ -1512,21 +1579,76 @@ pub(crate) fn word_array_le_bytes(value: RuntimeValue) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Validate a `RuntimeValue` as a live registered `RuntimeArray` (either
+/// `TAG_HEAP`-tagged or an untagged native C-owned `SplArray*` pointer when
+/// the C runtime's external heap checker is installed), leaving packed layouts
+/// unpacked.
+#[inline]
+fn registered_array_ptr_packed(value: RuntimeValue) -> Option<*const RuntimeArray> {
+    if let Some(ptr) = get_typed_ptr_packed::<RuntimeArray>(value, HeapObjectType::Array) {
+        return Some(ptr);
+    }
+    let raw = value.to_raw();
+    if raw != 0 && raw & super::tags::TAG_MASK == 0 {
+        let tagged = RuntimeValue::from_raw(raw | super::tags::TAG_HEAP);
+        return get_typed_ptr_packed::<RuntimeArray>(tagged, HeapObjectType::Array);
+    }
+    None
+}
+
 /// Copy bytes from either native representation of Simple `[u8]`.
+///
+/// Handles Rust-owned arrays (byte-packed, u64-packed, boxed) directly and
+/// falls back to the C owner's bytes-basis / validated-copy accessors in a
+/// mixed link when no external heap checker is installed.
 pub(crate) fn byte_array_bytes(value: RuntimeValue) -> Option<Vec<u8>> {
-    let array = get_typed_ptr::<RuntimeArray>(value, HeapObjectType::Array)?;
-    let array = unsafe { &*array };
-    if array.len > array.capacity || array.data.is_null() {
-        return None;
+    if let Some(array) = registered_array_ptr_packed(value) {
+        let array = unsafe { &*array };
+        if array.len > array.capacity {
+            return None;
+        }
+        let len = usize::try_from(array.len).ok()?;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        if array.data.is_null() {
+            return None;
+        }
+        if array.is_byte_packed() {
+            return Some(unsafe { std::slice::from_raw_parts(array.data.cast::<u8>(), len) }.to_vec());
+        }
+        if array.is_f64_packed() {
+            return None;
+        }
+        if array.is_u64_packed() {
+            let words = unsafe { std::slice::from_raw_parts(array.data.cast::<u64>(), len) };
+            return Some(words.iter().map(|&word| (word & 0xff) as u8).collect());
+        }
+        return unsafe { array.as_slice() }
+            .iter()
+            .map(|value| value.is_int().then(|| (value.as_int() & 0xff) as u8))
+            .collect();
     }
-    let len = usize::try_from(array.len).ok()?;
-    if array.is_byte_packed() {
-        return Some(unsafe { std::slice::from_raw_parts(array.data.cast::<u8>(), len) }.to_vec());
+    let raw = value.to_raw() as i64;
+    if let Ok(len) = usize::try_from(rt_array_bytes_basis_len(raw)) {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let bytes = rt_array_bytes_basis_ptr(raw) as *const u8;
+        if bytes.is_null() {
+            return None;
+        }
+        return Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec());
     }
-    unsafe { array.as_slice() }
-        .iter()
-        .map(|value| value.is_int().then(|| (value.as_int() & 0xff) as u8))
-        .collect()
+    if let Ok(len) = usize::try_from(rt_array_bytes_validate(raw)) {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = vec![0u8; len];
+        let copied = unsafe { rt_array_bytes_copy_checked(raw, out.as_mut_ptr(), len as i64) };
+        return (copied == len as i64).then_some(out);
+    }
+    None
 }
 
 /// Raw bytes of a `[u8]` that is stored in the PACKED representation, or
@@ -1648,32 +1770,49 @@ impl PackedWords<'_> {
     }
 }
 
-/// Bytes of a `[u8]` under the exact contract of the per-element loop
-/// `rt_array_get(i)` + `is_int()` + `0..=255` (`None` = rejected), read
-/// through ONE validated borrow instead of a registry-checked call per byte.
+/// Bytes of a `[u8]` under the exact contract of `0..=255` integer elements
+/// (`None` = rejected), read through ONE validated borrow instead of a
+/// registry-checked call per byte.
 ///
-/// The outer `None` means "not decided here" and the caller must keep its
-/// per-element loop: non-arrays, corrupt headers and `u64`-packed arrays
-/// (whose `rt_array_get` re-tags each word) are left to that loop verbatim.
-/// Packed byte arrays are `u8` by construction; boxed-element arrays yield the
-/// same slots `rt_array_get` reads, checked identically.
+/// The outer `None` means "not registered with Rust / external heap checker"
+/// so the caller asks the C owner via `rt_array_bytes_basis_*` /
+/// `rt_array_bytes_validate` in a mixed link. Packed byte arrays are `u8` by
+/// construction; u64-packed integer arrays read raw `u64` words directly
+/// (never decoding raw words as tagged ints); f64-packed arrays are rejected;
+/// boxed-element arrays check `is_int()` and `0..=255`.
 pub(crate) fn checked_byte_array_bytes(value: RuntimeValue) -> Option<Option<Vec<u8>>> {
-    let array = get_typed_ptr::<RuntimeArray>(value, HeapObjectType::Array)?;
+    let array = registered_array_ptr_packed(value)?;
     let array = unsafe { &*array };
-    if array.len > array.capacity || array.is_u64_packed() {
-        return None;
+    if array.len > array.capacity {
+        return Some(None);
     }
-    let len = usize::try_from(array.len).ok()?;
+    let Ok(len) = usize::try_from(array.len) else {
+        return Some(None);
+    };
     if len == 0 {
         return Some(Some(Vec::new()));
     }
     if array.data.is_null() {
-        return None;
+        return Some(None);
     }
     if array.is_byte_packed() {
         return Some(Some(
             unsafe { std::slice::from_raw_parts(array.data.cast::<u8>(), len) }.to_vec(),
         ));
+    }
+    if array.is_f64_packed() {
+        return Some(None);
+    }
+    if array.is_u64_packed() {
+        let words = unsafe { std::slice::from_raw_parts(array.data.cast::<u64>(), len) };
+        let mut out = Vec::with_capacity(len);
+        for &word in words {
+            if word > 255 {
+                return Some(None);
+            }
+            out.push(word as u8);
+        }
+        return Some(Some(out));
     }
     let mut out = Vec::with_capacity(len);
     for value in unsafe { array.as_slice() } {
@@ -1687,6 +1826,55 @@ pub(crate) fn checked_byte_array_bytes(value: RuntimeValue) -> Option<Option<Vec
         out.push(byte as u8);
     }
     Some(Some(out))
+}
+
+/// Bytes of a `[u8]`, or `None` when `data` is not an array of byte values.
+///
+/// In a mixed link the C runtime owns the arrays: when `checked_byte_array_bytes`
+/// does not recognize `data` (no external heap checker), the owner is asked
+/// through `rt_array_bytes_basis_len`/`_ptr` (packed byte span) and then
+/// `rt_array_bytes_validate`/`rt_array_bytes_copy_checked` (boxed byte arrays;
+/// C refuses u64-packed/f64-packed/non-arrays with `-22`). We never fall back
+/// to decoding `rt_array_get` as a tagged int, because C's `rt_array_get`
+/// returns raw words for both byte-packed and u64-packed arrays.
+pub(crate) fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
+    if let Some(decided) = checked_byte_array_bytes(data) {
+        return decided;
+    }
+    let raw = data.to_raw() as i64;
+    // -1 means "not byte-packed": a boxed or word-packed array, or no array.
+    if let Ok(len) = usize::try_from(rt_array_bytes_basis_len(raw)) {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let bytes = rt_array_bytes_basis_ptr(raw) as *const u8;
+        if bytes.is_null() {
+            return None;
+        }
+        return Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec());
+    }
+    if let Ok(len) = usize::try_from(rt_array_bytes_validate(raw)) {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = vec![0u8; len];
+        let copied = unsafe { rt_array_bytes_copy_checked(raw, out.as_mut_ptr(), len as i64) };
+        return (copied == len as i64).then_some(out);
+    }
+    // Nil reads as an empty array; any other value must be an owned byte array.
+    if data.to_raw() & !7 == 0 {
+        return Some(Vec::new());
+    }
+    None
+}
+
+/// Whether the runtime that owns the arrays knows `data` as one. The length
+/// alone does not tell: C's `rt_array_len` answers 0 for a value that is none.
+pub(crate) fn is_owned_array(data: RuntimeValue) -> bool {
+    get_typed_ptr_packed::<RuntimeArray>(data, HeapObjectType::Array).is_some()
+        || rt_array_len(data) > 0
+        || rt_array_bytes_basis_len(data.to_raw() as i64) >= 0
+        || rt_array_data_ptr(data) != 0
 }
 
 /// Write bytes into either native representation of Simple `[u8]`.
@@ -1712,6 +1900,7 @@ pub(crate) fn byte_array_write(value: RuntimeValue, bytes: &[u8]) -> bool {
 /// This is the Rust-owned provider used by the C owned-process adapter when
 /// runtime_native.c is deliberately absent from the Rust seed composition.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_bytes_validate(raw: i64) -> i64 {
     let value = RuntimeValue(raw as u64);
     let Some(array) = get_typed_ptr_packed::<RuntimeArray>(value, HeapObjectType::Array) else {
@@ -1741,6 +1930,7 @@ pub extern "C" fn rt_array_bytes_validate(raw: i64) -> i64 {
 
 /// Copy a validated `[u8]` into caller-owned storage without truncation.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_array_bytes_copy_checked(raw: i64, out: *mut u8, capacity: i64) -> i64 {
     let length = rt_array_bytes_validate(raw);
     if length < 0 || capacity < length || (length > 0 && out.is_null()) {
@@ -1761,6 +1951,7 @@ pub unsafe extern "C" fn rt_array_bytes_copy_checked(raw: i64, out: *mut u8, cap
 /// Bytes-basis length (Rust twin of runtime_native.c): the logical byte count
 /// of a byte-packed `[u8]`, or -1 when the backing is not a contiguous byte span.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_bytes_basis_len(raw: i64) -> i64 {
     let Some(array) = get_typed_ptr::<RuntimeArray>(RuntimeValue(raw as u64), HeapObjectType::Array) else {
         return -1;
@@ -1775,6 +1966,7 @@ pub extern "C" fn rt_array_bytes_basis_len(raw: i64) -> i64 {
 /// Bytes-basis address (Rust twin of runtime_native.c): the data pointer of a
 /// byte-packed `[u8]`, or 0 for non-packed or unallocated storage.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_bytes_basis_ptr(raw: i64) -> i64 {
     let Some(array) = get_typed_ptr::<RuntimeArray>(RuntimeValue(raw as u64), HeapObjectType::Array) else {
         return 0;
@@ -1852,23 +2044,17 @@ impl RuntimeTuple {
 /// The element buffer is allocated separately from the header, so later
 /// growths do not move the header — callers' pointers stay valid.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_new(capacity: u64) -> RuntimeValue {
     let capacity = capacity.max(4);
     let header_size = std::mem::size_of::<RuntimeArray>();
     let header_layout = std::alloc::Layout::from_size_align(header_size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(header_layout) as *mut RuntimeArray;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("array", header_layout) as *mut RuntimeArray;
 
         let data_layout = array_data_layout(capacity);
-        let data = std::alloc::alloc_zeroed(data_layout) as *mut RuntimeValue;
-        if data.is_null() {
-            std::alloc::dealloc(ptr as *mut u8, header_layout);
-            return RuntimeValue::NIL;
-        }
+        let data = crate::oom::alloc_zeroed("array", data_layout) as *mut RuntimeValue;
         note_aux_alloc(HeapObjectType::Array as u8, data_layout.size() as u64);
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Array, header_size as u32);
@@ -1890,17 +2076,10 @@ pub(crate) fn rt_array_new_uninit(capacity: u64) -> RuntimeValue {
     let header_layout = std::alloc::Layout::from_size_align(header_size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc(header_layout) as *mut RuntimeArray;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc("array", header_layout) as *mut RuntimeArray;
 
         let data_layout = array_data_layout(capacity);
-        let data = std::alloc::alloc(data_layout) as *mut RuntimeValue;
-        if data.is_null() {
-            std::alloc::dealloc(ptr as *mut u8, header_layout);
-            return RuntimeValue::NIL;
-        }
+        let data = crate::oom::alloc("array", data_layout) as *mut RuntimeValue;
         note_aux_alloc(HeapObjectType::Array as u8, data_layout.size() as u64);
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Array, header_size as u32);
@@ -1943,23 +2122,17 @@ fn rt_array_new_uninit_u64(capacity: u64) -> RuntimeValue {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_byte_array_new(capacity: u64) -> RuntimeValue {
     let capacity = capacity.max(4);
     let header_size = std::mem::size_of::<RuntimeArray>();
     let header_layout = std::alloc::Layout::from_size_align(header_size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(header_layout) as *mut RuntimeArray;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("array", header_layout) as *mut RuntimeArray;
 
         let data_layout = byte_array_data_layout(capacity);
-        let data = std::alloc::alloc_zeroed(data_layout) as *mut RuntimeValue;
-        if data.is_null() {
-            std::alloc::dealloc(ptr as *mut u8, header_layout);
-            return RuntimeValue::NIL;
-        }
+        let data = crate::oom::alloc_zeroed("array", data_layout) as *mut RuntimeValue;
         debug_assert_eq!(data as usize % BYTE_ARRAY_DATA_ALIGN, 0, "packed byte data must be 8-aligned");
         note_aux_alloc(HeapObjectType::Array as u8, data_layout.size() as u64);
 
@@ -1974,6 +2147,7 @@ pub extern "C" fn rt_byte_array_new(capacity: u64) -> RuntimeValue {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_byte_array_new_len(len: u64) -> RuntimeValue {
     let array = rt_byte_array_new(len);
     if array.is_nil() {
@@ -1982,6 +2156,78 @@ pub extern "C" fn rt_byte_array_new_len(len: u64) -> RuntimeValue {
     let ptr = as_typed_ptr!(mut array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
         (*ptr).len = len;
+    }
+    array
+}
+
+/// Construct a packed `[u8]` array directly from an even-length ASCII hex string.
+/// Used by MIR lowering for large constant byte-array literals (e.g. SPIR-V blobs)
+/// so Cranelift compiles 2 instructions instead of tens of thousands of per-byte pushes.
+#[no_mangle]
+pub extern "C" fn rt_byte_array_from_hex(hex: RuntimeValue) -> RuntimeValue {
+    let str_ptr = as_typed_ptr!(hex, HeapObjectType::String, RuntimeString, RuntimeValue::NIL);
+    let src = unsafe {
+        let len = (*str_ptr).len as usize;
+        let data = (str_ptr as *const u8).add(std::mem::size_of::<RuntimeString>());
+        std::slice::from_raw_parts(data, len)
+    };
+    let byte_len = src.len() / 2;
+    let array = rt_byte_array_new_len(byte_len as u64);
+    if array.is_nil() || byte_len == 0 {
+        return array;
+    }
+    let arr_ptr = as_typed_ptr!(mut array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
+    #[inline(always)]
+    fn hex_nibble(b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0,
+        }
+    }
+    unsafe {
+        let dst = (*arr_ptr).data as *mut u8;
+        for i in 0..byte_len {
+            *dst.add(i) = (hex_nibble(src[i * 2]) << 4) | hex_nibble(src[i * 2 + 1]);
+        }
+    }
+    array
+}
+
+/// Construct a boxed `[i64]`/`[u8]` RuntimeArray whose elements are `RuntimeValue::from_int(b)`
+/// decoded from an even-length ASCII hex string. Mirrors `MirInst::ArrayLit` of boxed 0..=255
+/// integer literals without emitting 2*N MIR instructions into a single Cranelift basic block.
+#[no_mangle]
+pub extern "C" fn rt_array_from_hex_bytes(hex: RuntimeValue) -> RuntimeValue {
+    let str_ptr = as_typed_ptr!(hex, HeapObjectType::String, RuntimeString, RuntimeValue::NIL);
+    let src = unsafe {
+        let len = (*str_ptr).len as usize;
+        let data = (str_ptr as *const u8).add(std::mem::size_of::<RuntimeString>());
+        std::slice::from_raw_parts(data, len)
+    };
+    let byte_len = src.len() / 2;
+    let array = rt_array_new(byte_len as u64);
+    if array.is_nil() || byte_len == 0 {
+        return array;
+    }
+    let arr_ptr = as_typed_ptr!(mut array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
+    #[inline(always)]
+    fn hex_nibble(b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0,
+        }
+    }
+    unsafe {
+        let dst = (*arr_ptr).data;
+        for i in 0..byte_len {
+            let b = (hex_nibble(src[i * 2]) << 4) | hex_nibble(src[i * 2 + 1]);
+            *dst.add(i) = RuntimeValue::from_int(b as i64);
+        }
+        (*arr_ptr).len = byte_len as u64;
     }
     array
 }
@@ -2029,6 +2275,7 @@ pub extern "C" fn rt_i64_array_alloc(len: i64) -> RuntimeValue {
 
 /// Get the length of an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_len(array: RuntimeValue) -> i64 {
     if array.to_raw() & !7 == 0 {
         return 0;
@@ -2038,6 +2285,7 @@ pub extern "C" fn rt_array_len(array: RuntimeValue) -> i64 {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_len_safe(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe { (*arr).len as i64 }
@@ -2077,6 +2325,7 @@ pub extern "C" fn rt_arm_array_get_byte_u32(array: RuntimeValue, index: i64) -> 
 
 /// Get an element from an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_get(array: RuntimeValue, index: i64) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
@@ -2092,7 +2341,7 @@ pub extern "C" fn rt_array_get(array: RuntimeValue, index: i64) -> RuntimeValue 
             return RuntimeValue::from_float((*arr).f64_at(idx as usize));
         }
         if (*arr).is_u64_packed() {
-            return RuntimeValue::from_int(*((*arr).data as *const u64).add(idx as usize) as i64);
+            return (*arr).word_to_value(*((*arr).data as *const u64).add(idx as usize));
         }
         (*arr).as_slice()[idx as usize]
     }
@@ -2139,6 +2388,7 @@ pub extern "C" fn rt_array_get_text(array: RuntimeValue, index: i64) -> RuntimeV
 /// what the `Pattern::Literal(Expr::Nil)` -> `rt_is_none` lowering in
 /// `stmt_lowering.rs` provides. `case None:` already used `rt_is_none`.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_at(array: RuntimeValue, index: i64) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, rt_option_none());
     unsafe {
@@ -2151,7 +2401,7 @@ pub extern "C" fn rt_array_at(array: RuntimeValue, index: i64) -> RuntimeValue {
         } else if (*arr).is_f64_packed() {
             RuntimeValue::from_float((*arr).f64_at(index as usize))
         } else if (*arr).is_u64_packed() {
-            RuntimeValue::from_int(*((*arr).data as *const u64).add(index as usize) as i64)
+            (*arr).word_to_value(*((*arr).data as *const u64).add(index as usize))
         } else {
             (*arr).as_slice()[index as usize]
         };
@@ -2185,6 +2435,7 @@ pub extern "C" fn rt_at(receiver: RuntimeValue, index: i64) -> RuntimeValue {
 
 /// Set an element in an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_set(array: RuntimeValue, index: i64, value: RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -2195,7 +2446,7 @@ pub extern "C" fn rt_array_set(array: RuntimeValue, index: i64, value: RuntimeVa
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add(idx as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add(idx as usize) = int_store_word(value) as u8;
             return true;
         }
         if (*arr).is_u64_packed() {
@@ -2216,7 +2467,7 @@ pub extern "C" fn rt_array_set_text(array: RuntimeValue, index: i64, value: Runt
 /// Read a single byte from a `[u8]`-style runtime array.
 #[no_mangle]
 pub extern "C" fn rt_bytes_u8_at(array: RuntimeValue, index: i64) -> i64 {
-    let arr = as_typed_ptr!(array, HeapObjectType::Array, RuntimeArray, 0);
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe {
         let len = (*arr).len as i64;
         let idx = normalize_index(index, len);
@@ -2226,7 +2477,43 @@ pub extern "C" fn rt_bytes_u8_at(array: RuntimeValue, index: i64) -> i64 {
         if (*arr).is_byte_packed() {
             return *((*arr).data as *const u8).add(idx as usize) as i64;
         }
+        if (*arr).is_u64_packed() {
+            return (*((*arr).data as *const u64).add(idx as usize) & 0xFF) as i64;
+        }
+        slot_word((*arr).as_slice()[idx as usize]) & 0xFF
+    }
+}
+
+/// Decision 36 checked `[u8]` element read: `-len..-1` counts from the end,
+/// while `index < -len`, `index >= len`, empty arrays, or invalid handles trap
+/// via `report_index_oob` with the original un-normalized index.
+#[no_mangle]
+pub extern "C" fn rt_array_u8_index_checked(array: RuntimeValue, index: i64) -> i64 {
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, {
+        report_index_oob(index, 0)
+    });
+    unsafe {
+        let len = (*arr).len as i64;
+        if len <= 0 || (*arr).data.is_null() {
+            report_index_oob(index, len);
+        }
+        let idx = normalize_index(index, len);
+        if idx < 0 || idx >= len {
+            report_index_oob(index, len);
+        }
+        if (*arr).is_byte_packed() {
+            return *((*arr).data as *const u8).add(idx as usize) as i64;
+        }
+        if (*arr).is_u64_packed() {
+            return (*((*arr).data as *const u64).add(idx as usize) & 0xFF) as i64;
+        }
         let value = (*arr).as_slice()[idx as usize];
+        if let Some(u) = value.as_heap_u64() {
+            return (u & 0xFF) as i64;
+        }
+        if let Some(i) = value.as_heap_i64() {
+            return i & 0xFF;
+        }
         if value.is_int() {
             return value.as_int() & 0xFF;
         }
@@ -2236,6 +2523,7 @@ pub extern "C" fn rt_bytes_u8_at(array: RuntimeValue, index: i64) -> i64 {
 
 /// Read a u32 element from a `[u32]`-style runtime array without generic index dispatch.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_typed_words_u32_at(array: RuntimeValue, index: i64) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe {
@@ -2269,20 +2557,20 @@ pub extern "C" fn rt_typed_words_u32_at(array: RuntimeValue, index: i64) -> i64 
 /// Read a u32 element when the caller has already proved `0 <= index < len`.
 #[no_mangle]
 pub extern "C" fn rt_typed_words_u32_unchecked(array: RuntimeValue, index: i64) -> i64 {
-    let arr = as_typed_ptr!(array, HeapObjectType::Array, RuntimeArray, 0);
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe {
         if (*arr).is_byte_packed() {
             return *((*arr).data as *const u8).add(index as usize) as i64;
         }
-        let raw = (*arr).as_slice()[index as usize];
-        if raw.is_int() {
-            return raw.as_int() & 0xFFFF_FFFF;
+        if (*arr).is_u64_packed() {
+            return (*((*arr).data as *const u64).add(index as usize) & 0xFFFF_FFFF) as i64;
         }
-        (raw.to_raw() as i64) & 0xFFFF_FFFF
+        slot_word((*arr).as_slice()[index as usize]) & 0xFFFF_FFFF
     }
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_data_ptr(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe { (*arr).data as i64 }
@@ -2295,6 +2583,7 @@ pub extern "C" fn rt_array_data_ptr_text(array: RuntimeValue) -> i64 {
 
 /// Return the stable array header pointer for proven native fast paths.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_header_ptr(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     arr as i64
@@ -2302,6 +2591,7 @@ pub extern "C" fn rt_array_header_ptr(array: RuntimeValue) -> i64 {
 
 /// Set array length through a caller-proven stable header pointer.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_set_len_known(header_ptr: i64, len: i64) -> bool {
     if header_ptr == 0 || len < 0 {
         return false;
@@ -2324,6 +2614,7 @@ pub extern "C" fn rt_array_set_len_known_text(header_ptr: i64, len: i64) -> bool
 /// Twin of `rt_array_is_byte_packed` in `src/runtime/runtime_native.c`:
 /// 1 when the array stores packed bytes, else 0 (also for non-arrays).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_is_byte_packed(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe { (*arr).is_byte_packed() as i64 }
@@ -2336,10 +2627,7 @@ pub extern "C" fn rt_typed_bytes_u8_data_at(data_ptr: i64, index: i64) -> i64 {
     let base = data_ptr & !1;
     if data_ptr & 1 != 0 {
         let raw = unsafe { *((base as *const RuntimeValue).add(index as usize)) };
-        if raw.is_int() {
-            return raw.as_int() & 0xFF;
-        }
-        return (raw.to_raw() as i64) & 0xFF;
+        return slot_word(raw) & 0xFF;
     }
     unsafe { *((base as *const u8).add(index as usize)) as i64 }
 }
@@ -2353,10 +2641,7 @@ pub extern "C" fn rt_typed_words_u32_data_at(data_ptr: i64, index: i64) -> i64 {
     }
     unsafe {
         let raw = *((data_ptr as *const RuntimeValue).add(index as usize));
-        if raw.is_int() {
-            return raw.as_int() & 0xFFFF_FFFF;
-        }
-        (raw.to_raw() as i64) & 0xFFFF_FFFF
+        slot_word(raw) & 0xFFFF_FFFF
     }
 }
 
@@ -2378,10 +2663,11 @@ fn decode_typed_u64_slot(raw: RuntimeValue) -> i64 {
 /// Encode a `u64` word for an unpacked `[u64]` RuntimeValue slot, preserving bits 60..63 via `HeapUInt`.
 #[inline]
 fn encode_unpacked_u64_slot(value: i64) -> RuntimeValue {
-    if RuntimeValue::fits_inline_int(value) {
+    let raw = value as u64;
+    if raw <= (i64::MAX as u64 >> 3) {
         RuntimeValue::from_int(value)
     } else {
-        RuntimeValue::from_u64(value as u64)
+        RuntimeValue::from_u64(raw)
     }
 }
 
@@ -2483,11 +2769,7 @@ pub extern "C" fn rt_bytes_u32_le_at(array: RuntimeValue, index: i64) -> i64 {
         let mut value = 0u64;
         for offset in 0..4 {
             let raw = (*arr).as_slice()[(idx + offset) as usize];
-            let byte = if raw.is_int() {
-                raw.as_int()
-            } else {
-                raw.to_raw() as i64
-            } & 0xff;
+            let byte = slot_word(raw) & 0xff;
             value |= (byte as u64) << (offset * 8);
         }
         value as i64
@@ -2519,11 +2801,7 @@ pub extern "C" fn rt_bytes_u64_le_at(array: RuntimeValue, index: i64) -> i64 {
         let mut value = 0u64;
         for offset in 0..8 {
             let raw = (*arr).as_slice()[(idx + offset) as usize];
-            let byte = if raw.is_int() {
-                raw.as_int()
-            } else {
-                raw.to_raw() as i64
-            } & 0xff;
+            let byte = slot_word(raw) & 0xff;
             value |= (byte as u64) << (offset * 8);
         }
         value as i64
@@ -2579,6 +2857,7 @@ pub extern "C" fn rt_typed_words_byte_write_trap() {
 /// and the program ran on.
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_trap_index_oob(array: RuntimeValue, index: i64) {
     report_index_oob(index, rt_array_len_safe(array));
 }
@@ -2589,7 +2868,8 @@ pub(super) fn report_index_oob(index: i64, len: i64) -> ! {
     std::process::exit(1);
 }
 
-/// Out-of-line `a[i]` readers (`rt_index_get` on an array, `rt_typed_f64_at`)
+/// Out-of-line `a[i]` readers (`rt_index_get` on an array, `rt_typed_f64_at`),
+/// `rt_array_remove` and `rt_array_insert`
 /// report the same error while seed-JIT code runs (`rt_is_jit_runtime`); every
 /// other lane keeps the reader's absent value.
 #[cold]
@@ -2626,6 +2906,7 @@ fn report_div_zero_under_jit(is_modulo: i64) {
 /// to answer 0 (aarch64 `sdiv`) or die on SIGILL/SIGFPE.
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_trap_div_zero(is_modulo: i64) {
     crate::sandbox_exit::before_fatal_div_zero();
     if is_modulo != 0 {
@@ -2786,9 +3067,22 @@ fn typed_f64_store_type_trap() -> ! {
     std::process::exit(70);
 }
 
-/// Checked conversion at a statically floating array assignment boundary.
+/// Checked float extraction at a statically floating array assignment boundary.
+/// Decided 2026-12-25 (Fable): `any` never converts an integer implicitly; only
+/// a runtime float value is accepted (`v as f64` is required for erased ints).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_float_array_numeric_input(value: RuntimeValue, bits: i64) -> f64 {
+    if value.is_float() {
+        let f = value.as_float();
+        return if bits == 32 { f64::from(f as f32) } else { f };
+    }
+    typed_f64_store_type_trap();
+}
+
+/// Checked integer-or-float widening for statically typed integer arrays
+/// (`word_hint != 0`) extended into a `[f32]` / `[f64]` array.
+fn float_array_typed_int_input(value: RuntimeValue, bits: i64) -> f64 {
     if value.is_float() {
         let f = value.as_float();
         return if bits == 32 { f64::from(f as f32) } else { f };
@@ -2799,9 +3093,7 @@ pub extern "C" fn rt_float_array_numeric_input(value: RuntimeValue, bits: i64) -
     if let Some(i) = value.as_heap_i64().or_else(|| value.is_int().then(|| value.as_int())) {
         return if bits == 32 { f64::from(i as f32) } else { i as f64 };
     }
-    eprintln!("Runtime error: expected a numeric value for a floating array element.");
-    crate::sandbox_exit::before_fatal();
-    std::process::exit(70);
+    typed_f64_store_type_trap();
 }
 
 /// A packed `[f64]` source extended into a `[u64]` destination (reachable
@@ -2811,6 +3103,20 @@ fn f64_into_words_trap() -> ! {
     eprintln!(
         "Runtime error: array extend: a packed [f64] array cannot be copied into a [u64] array (a float is not converted). Refusing to copy."
     );
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
+/// An element that is no integer, stored or extended into a packed list of integers.
+fn int_list_extend_trap() -> ! {
+    eprintln!("Runtime error: array extend: a list of integers takes only integers. Refusing to copy.");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
+/// `extend` called with a source or destination that is not an array.
+fn array_extend_non_array_trap() -> ! {
+    eprintln!("Runtime error: array extend expects an array argument.");
     crate::sandbox_exit::before_fatal();
     std::process::exit(70);
 }
@@ -2830,21 +3136,22 @@ pub extern "C" fn rt_array_new_with_cap_f64(cap: i64) -> RuntimeValue {
 }
 
 /// Read element `index` (raw i64, negative counts from the end) of an
-/// `[f64]`-typed array as a raw double. A packed array answers from `data`
-/// (0.0 out of bounds); any other value takes the boxed path
-/// `rt_value_as_float(rt_array_get(..))`, since the static type does not prove
-/// the representation.
+/// `[f64]`-typed array as a raw double. Out of bounds is the index error under
+/// the JIT and 0.0 elsewhere. A packed array answers from `data`; any other
+/// value takes the boxed path `rt_value_as_float(rt_array_get(..))`, since the
+/// static type does not prove the representation.
 #[no_mangle]
 pub extern "C" fn rt_typed_f64_at(array: RuntimeValue, index: i64) -> f64 {
     if let Some(arr) = get_typed_ptr_packed::<RuntimeArray>(array, HeapObjectType::Array) {
         unsafe {
+            // Checked before the layout: a boxed `[f64]` has the same range.
+            let len = (*arr).len as i64;
+            let idx = normalize_index(index, len);
+            if idx < 0 || idx >= len {
+                report_index_oob_under_jit(array, index);
+                return 0.0;
+            }
             if (*arr).is_f64_packed() {
-                let len = (*arr).len as i64;
-                let idx = normalize_index(index, len);
-                if idx < 0 || idx >= len {
-                    report_index_oob_under_jit(array, index);
-                    return 0.0;
-                }
                 return (*arr).f64_at(idx as usize);
             }
         }
@@ -2884,6 +3191,7 @@ pub extern "C" fn rt_typed_f64_push(array: RuntimeValue, value: f64) -> bool {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_push(array: RuntimeValue, value: RuntimeValue) -> bool {
     rt_array_push_grow(array, value)
 }
@@ -2916,13 +3224,10 @@ pub extern "C" fn rt_typed_bytes_u8_push(array: RuntimeValue, value: i64) -> boo
             };
             let new_size = new_layout.size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(new_layout) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", new_layout) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let old_bytes = if (*arr).is_byte_packed() {
                 old_cap as usize
             } else {
@@ -2948,6 +3253,7 @@ pub extern "C" fn rt_typed_bytes_u8_push(array: RuntimeValue, value: i64) -> boo
 
 /// Push a raw u32 into a `[u32]`-style runtime array without RuntimeValue boxing.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_typed_words_u32_push(array: RuntimeValue, value: i64) -> bool {
     let arr = as_typed_ptr!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -2963,13 +3269,10 @@ pub extern "C" fn rt_typed_words_u32_push(array: RuntimeValue, value: i64) -> bo
             let old_layout = array_data_layout(old_cap);
             let new_size = array_data_layout(new_cap).size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
             if new_size > old_len_bytes {
                 std::ptr::write_bytes((new_data as *mut u8).add(old_len_bytes), 0, new_size - old_len_bytes);
@@ -3007,13 +3310,10 @@ fn push_raw_word(array: RuntimeValue, value: i64, encode_unpacked: fn(i64) -> Ru
             let old_layout = array_data_layout(old_cap);
             let new_size = array_data_layout(new_cap).size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
             if new_size > old_len_bytes {
                 std::ptr::write_bytes((new_data as *mut u8).add(old_len_bytes), 0, new_size - old_len_bytes);
@@ -3203,19 +3503,18 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
     unsafe {
         unpack_for_foreign_value(arr, value);
         if (*arr).is_byte_packed() {
+            // Validate before growing so a trapped push leaves the array untouched.
+            let byte = int_store_word(value) as u8;
             if (*arr).len >= (*arr).capacity {
                 let old_cap = (*arr).capacity;
                 let new_cap = (old_cap * 2).max(4);
                 let old_layout = byte_array_data_layout(old_cap);
                 let new_size = byte_array_data_layout(new_cap).size();
                 let new_data = if (*arr).data.is_null() {
-                    std::alloc::alloc_zeroed(byte_array_data_layout(new_cap)) as *mut RuntimeValue
+                    crate::oom::alloc_zeroed("array growth", byte_array_data_layout(new_cap)) as *mut RuntimeValue
                 } else {
-                    std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                    crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
                 };
-                if new_data.is_null() {
-                    return false;
-                }
                 let new_tail_bytes = new_size - old_cap as usize;
                 if new_tail_bytes > 0 {
                     std::ptr::write_bytes((new_data as *mut u8).add(old_cap as usize), 0, new_tail_bytes);
@@ -3224,25 +3523,24 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 (*arr).data = new_data;
                 (*arr).capacity = new_cap;
             }
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = byte;
             (*arr).len += 1;
             return true;
         }
 
         if (*arr).is_u64_packed() {
+            // Validate before growing so a trapped push leaves the array untouched.
+            let word = packed_store_word(arr, value);
             if (*arr).len >= (*arr).capacity {
                 let old_cap = (*arr).capacity;
                 let new_cap = (old_cap * 2).max(4);
                 let old_layout = array_data_layout(old_cap);
                 let new_size = array_data_layout(new_cap).size();
                 let new_data = if (*arr).data.is_null() {
-                    std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                    crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
                 } else {
-                    std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                    crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
                 };
-                if new_data.is_null() {
-                    return false;
-                }
                 let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
                 if new_size > old_len_bytes {
                     std::ptr::write_bytes((new_data as *mut u8).add(old_len_bytes), 0, new_size - old_len_bytes);
@@ -3251,7 +3549,7 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 (*arr).data = new_data;
                 (*arr).capacity = new_cap;
             }
-            *((*arr).data as *mut u64).add((*arr).len as usize) = packed_store_word(arr, value);
+            *((*arr).data as *mut u64).add((*arr).len as usize) = word;
             (*arr).len += 1;
             return true;
         }
@@ -3262,13 +3560,10 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
             let old_layout = array_data_layout(old_cap);
             let new_size = array_data_layout(new_cap).size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             // Zero-init the newly grown tail so later reads of unwritten slots
             // return NIL instead of leaked memory.
             let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
@@ -3294,33 +3589,70 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
 /// limitation for SIMD packed-byte bulk copy (bug_simd_bulk_copy_blocked_by_spl_array_layout
 /// workaround Option B).
 ///
+/// Negative count sentinel for `rt_array_extend_i64`: like any `count < 0` it
+/// appends all elements of `src`, and when `dst` is empty, distinct from `src`,
+/// layouts match, neither array is lazy-packed/pinned, and `src` is not
+/// RC-rooted, moves `src`'s backing buffer into `dst` in O(1) by swapping
+/// `(data, capacity, len)` without copying elements.
+pub const RT_ARRAY_EXTEND_STEAL_EMPTY_DST: i64 = -2147483647;
+
 /// Returns `false` if either pointer is invalid or allocation fails.
 #[no_mangle]
 pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, count: i64) -> bool {
-    if count <= 0 {
+    let Some(dst_arr) = get_typed_ptr_mut::<RuntimeArray>(dst, HeapObjectType::Array) else {
+        array_extend_non_array_trap()
+    };
+    let Some(src_arr) = get_typed_ptr_mut::<RuntimeArray>(src, HeapObjectType::Array) else {
+        array_extend_non_array_trap()
+    };
+    if count == 0 {
         return true;
     }
-    let n = count as u64;
-    let dst_arr = as_typed_ptr!(mut dst, HeapObjectType::Array, RuntimeArray, false);
-    let src_arr = as_typed_ptr!(src, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
         let src_len = (*src_arr).len;
+        let n = if count < 0 { src_len } else { count as u64 };
+        if n == 0 {
+            return true;
+        }
         if n > src_len {
             return false;
         }
-        let dst_f64 = (*dst_arr).is_f64_packed();
-        if dst_f64 != (*src_arr).is_f64_packed() && (dst_f64 || !(*dst_arr).is_byte_packed()) {
-            // Exactly one side holds raw doubles: copy element by element
-            // through the generic accessors. A packed destination checks every
-            // source element first, so a non-float leaves it unchanged.
-            // A packed f64 source into a `[u64]` destination is a type error:
-            // no float is converted into an integer word.
-            if !dst_f64 && (*dst_arr).is_u64_packed() {
+        let layout =
+            |arr: *const RuntimeArray| ((*arr).is_byte_packed(), (*arr).is_u64_packed(), (*arr).is_f64_packed());
+        if count == RT_ARRAY_EXTEND_STEAL_EMPTY_DST
+            && dst_arr != src_arr
+            && (*dst_arr).len == 0
+            && src_len > 0
+            && !(*src_arr).data.is_null()
+            && layout(dst_arr) == layout(src_arr)
+            && (((*dst_arr).header.gc_flags | (*src_arr).header.gc_flags)
+                & (gc_flags::LAZY_WORDS | gc_flags::PINNED))
+                == 0
+            && !super::rc_graph::rc_is_rooted(src)
+        {
+            std::mem::swap(&mut (*dst_arr).data, &mut (*src_arr).data);
+            std::mem::swap(&mut (*dst_arr).capacity, &mut (*src_arr).capacity);
+            (*dst_arr).len = src_len;
+            (*src_arr).len = 0;
+            return true;
+        }
+        if layout(dst_arr) != layout(src_arr) {
+            // `[1u8]` holds raw bytes, a typed `[u64]` raw words, `text.bytes()`
+            // or a mapped list tagged values: re-encode element by element, as
+            // the C runtime does. A packed destination checks every element
+            // first, so a refusal leaves it unchanged; it stops the program,
+            // because no caller looks at a `false`.
+            let src_f64 = (*src_arr).is_f64_packed();
+            if src_f64 && (*dst_arr).is_int_word_packed() {
                 f64_into_words_trap();
             }
-            if dst_f64 {
-                for i in 0..n as usize {
+            for i in 0..n as usize {
+                if (*dst_arr).is_f64_packed() {
                     f64_store_bits((*src_arr).element_at(i));
+                } else if ((*dst_arr).is_byte_packed() || (*dst_arr).is_u64_packed())
+                    && !slot_is_int_like((*src_arr).element_at(i))
+                {
+                    int_list_extend_trap();
                 }
             }
             for i in 0..n as usize {
@@ -3330,10 +3662,7 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
             }
             return true;
         }
-        if (*dst_arr).is_byte_packed() || (*src_arr).is_byte_packed() {
-            if !(*dst_arr).is_byte_packed() || !(*src_arr).is_byte_packed() {
-                return false;
-            }
+        if (*dst_arr).is_byte_packed() {
             let needed = (*dst_arr).len + n;
             if needed > (*dst_arr).capacity {
                 let old_cap = (*dst_arr).capacity;
@@ -3341,13 +3670,10 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
                 let old_layout = byte_array_data_layout(old_cap);
                 let new_size = byte_array_data_layout(new_cap).size();
                 let new_data = if (*dst_arr).data.is_null() {
-                    std::alloc::alloc_zeroed(byte_array_data_layout(new_cap)) as *mut RuntimeValue
+                    crate::oom::alloc_zeroed("array growth", byte_array_data_layout(new_cap)) as *mut RuntimeValue
                 } else {
-                    std::alloc::realloc((*dst_arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                    crate::oom::realloc("array growth", (*dst_arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
                 };
-                if new_data.is_null() {
-                    return false;
-                }
                 let new_tail_bytes = new_size - old_cap as usize;
                 if new_tail_bytes > 0 {
                     std::ptr::write_bytes((new_data as *mut u8).add(old_cap as usize), 0, new_tail_bytes);
@@ -3372,13 +3698,10 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
             let old_layout = array_data_layout(old_cap);
             let new_size = array_data_layout(new_cap).size();
             let new_data = if (*dst_arr).data.is_null() {
-                std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*dst_arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*dst_arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
             let new_tail_bytes = new_size - old_len_bytes;
             if new_tail_bytes > 0 {
@@ -3423,10 +3746,20 @@ pub extern "C" fn rt_float_array_extend(
         let floats = (*src_arr).is_f64_packed();
         let words = (*src_arr).is_int_word_packed();
         let bytes = (*src_arr).is_byte_packed();
-        let signed = word_hint < 0 || (word_hint == 0 && (*src_arr).is_lazy_words());
+        // An erased (`any` / `[any]`) source has `word_hint == 0`: only
+        // runtime float elements are accepted; integer lists behind `any` trap.
+        if (words || bytes) && word_hint == 0 {
+            typed_f64_store_type_trap();
+        }
+        let signed = word_hint < 0;
         if !floats && !words && !bytes {
             for i in 0..n as usize {
-                rt_float_array_numeric_input(*(*src_arr).data.add(i), bits);
+                let elem = *(*src_arr).data.add(i);
+                if word_hint != 0 {
+                    float_array_typed_int_input(elem, bits);
+                } else {
+                    rt_float_array_numeric_input(elem, bits);
+                }
             }
         }
         if !rt_array_reserve(dst, n as i64) { return false; }
@@ -3449,6 +3782,8 @@ pub extern "C" fn rt_float_array_extend(
                 } else if words {
                     let word = *src_data.cast::<u64>().add(i);
                     if bits == 32 { (word as f32) as f64 } else { word as f64 }
+                } else if word_hint != 0 {
+                    float_array_typed_int_input(*src_data.add(i), bits)
                 } else {
                     rt_float_array_numeric_input(*src_data.add(i), bits)
                 };
@@ -3474,7 +3809,7 @@ pub extern "C" fn rt_array_push_no_grow(array: RuntimeValue, value: RuntimeValue
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
             (*arr).len += 1;
             return true;
         }
@@ -3495,6 +3830,7 @@ pub extern "C" fn rt_array_new_with_cap_i64(cap: i64) -> RuntimeValue {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_new_with_cap(cap: i64) -> RuntimeValue {
     rt_array_new_uninit(cap as u64)
 }
@@ -3521,6 +3857,7 @@ pub extern "C" fn rt_array_new_with_cap_bool(cap: i64) -> RuntimeValue {
 
 /// Pop an element from an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
@@ -3535,7 +3872,7 @@ pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
             return RuntimeValue::from_float((*arr).f64_at((*arr).len as usize));
         }
         if (*arr).is_u64_packed() {
-            return RuntimeValue::from_int(*((*arr).data as *const u64).add((*arr).len as usize) as i64);
+            return (*arr).word_to_value(*((*arr).data as *const u64).add((*arr).len as usize));
         }
         *(*arr).data.add((*arr).len as usize)
     }
@@ -3561,8 +3898,11 @@ pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
 /// interpreter used to do — had no runtime implementation, no HIR type, and no
 /// spec behind it.
 ///
-/// An out-of-range index is a NO-OP returning NIL, mirroring `rt_array_pop` on
-/// an empty array. It must never panic: this is `extern "C"` and unwinding
+/// An index outside the array removes nothing: while seed-JIT code runs it is
+/// the runtime error of `a[i]` (exit 1); every other lane gets NIL. A negative
+/// index does not count from the end.
+/// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+/// It must never panic: this is `extern "C"` and unwinding
 /// across the FFI boundary from JIT-compiled code is undefined behaviour.
 ///
 /// All three storage layouts are handled, exactly as `rt_array_pop` does. Byte-
@@ -3571,11 +3911,13 @@ pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
 /// re-tagged with `from_int`; reading a packed array as `RuntimeValue` would
 /// hand back a raw, untagged integer that the caller then misdecodes.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
         let len = (*arr).len;
         if (*arr).data.is_null() || index < 0 || (index as u64) >= len {
+            report_index_oob_under_jit(array, index);
             return RuntimeValue::NIL;
         }
         let idx = index as usize;
@@ -3592,13 +3934,13 @@ pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeVal
         }
         if (*arr).is_u64_packed() {
             let base = (*arr).data as *mut u64;
-            let removed = *base.add(idx) as i64;
+            let removed = *base.add(idx);
             std::ptr::copy(base.add(idx + 1), base.add(idx), last - idx);
             (*arr).len -= 1;
             if (*arr).is_f64_packed() {
-                return RuntimeValue::from_float(f64::from_bits(removed as u64));
+                return RuntimeValue::from_float(f64::from_bits(removed));
             }
-            return RuntimeValue::from_int(removed);
+            return (*arr).word_to_value(removed);
         }
         let base = (*arr).data;
         let removed = *base.add(idx);
@@ -3609,10 +3951,11 @@ pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeVal
 }
 
 /// Insert `value` BEFORE `index` IN PLACE (`index == len` appends). Returns
-/// true when inserted. A non-array receiver, a negative index or
-/// `index > len` is a NO-OP returning false — matching the interpreter's
-/// `insert` arm (interpreter_method/collections.rs), which leaves the array
-/// unchanged for `idx > len`. Never panics (extern "C").
+/// true when inserted. A negative index or `index > len` inserts nothing: while
+/// seed-JIT code runs it is the runtime error of `a[i]` (exit 1), as in the
+/// interpreter; every other lane gets false, and so does a non-array receiver.
+/// Never panics (extern "C").
+/// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
 ///
 /// Built on `rt_array_push` + `rt_array_get`/`rt_array_set` so growth and all
 /// three storage layouts (tagged, byte-packed, u64-packed) are handled by the
@@ -3620,7 +3963,11 @@ pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeVal
 #[no_mangle]
 pub extern "C" fn rt_array_insert(array: RuntimeValue, index: i64, value: RuntimeValue) -> bool {
     let len = rt_array_len(array);
-    if len < 0 || index < 0 || index > len {
+    if len < 0 {
+        return false;
+    }
+    if index < 0 || index > len {
+        report_index_oob_under_jit(array, index);
         return false;
     }
     if !rt_array_push(array, value) {
@@ -3863,6 +4210,7 @@ mod collection_set_tests {
 
 /// Clear all elements from an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_clear(array: RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -3878,9 +4226,9 @@ pub extern "C" fn rt_array_clear(array: RuntimeValue) -> bool {
 /// changes `len` or any element; it only reallocates the backing buffer when
 /// the current capacity is insufficient. The `RuntimeArray` header stays at a
 /// stable address across the grow (only `data` may move), so callers holding
-/// the array handle need no rebind. Returns false only when the grow
-/// allocation fails.
+/// the array handle need no rebind. A grow that fails stops the process.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -3898,13 +4246,10 @@ pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool
             let old_layout = byte_array_data_layout(old_cap);
             let new_size = byte_array_data_layout(new_cap).size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(byte_array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", byte_array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let new_tail_bytes = new_size - old_cap as usize;
             if new_tail_bytes > 0 {
                 std::ptr::write_bytes((new_data as *mut u8).add(old_cap as usize), 0, new_tail_bytes);
@@ -3917,13 +4262,10 @@ pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool
         let old_layout = array_data_layout(old_cap);
         let new_size = array_data_layout(new_cap).size();
         let new_data = if (*arr).data.is_null() {
-            std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+            crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
         } else {
-            std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+            crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
         };
-        if new_data.is_null() {
-            return false;
-        }
         // Zero-init the newly grown tail so later reads of unwritten slots
         // return NIL instead of leaked memory.
         let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
@@ -4039,6 +4381,7 @@ pub(crate) fn transient_scope_force_index_ambiguous() {
 
 /// Read this thread's actual scope; no mutation, allocation or lease grant.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_transient_array_scope_state_v1() -> i64 {
     TRANSIENT_HEAP_SCOPE.with(|slot| match slot.borrow().as_ref() {
         None => 0,
@@ -4061,12 +4404,14 @@ fn next_transient_scope_identity(counter: &std::sync::atomic::AtomicU32) -> Opti
 
 /// Current-thread allocator identity; observing it never opens or claims a scope.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_transient_array_scope_identity_v1() -> i64 {
     TRANSIENT_HEAP_SCOPE.with(|slot| slot.borrow().as_ref().map_or(0, |scope| i64::from(scope.id)))
 }
 
 /// Actual new-object owner, with disjoint signed domains; observation only.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_allocation_owner_identity_v1() -> i64 {
     TRANSIENT_HEAP_SCOPE.with(|scope| {
         let scope = scope.borrow();
@@ -4197,11 +4542,18 @@ fn transient_heap_children(value: RuntimeValue) -> Option<Vec<RuntimeValue>> {
             let ptr = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum)?;
             unsafe { Some(vec![(*ptr).payload]) }
         }
+        HeapObjectType::Unit => {
+            let ptr = get_typed_ptr::<super::heap::HeapUnit>(value, HeapObjectType::Unit)?;
+            unsafe { Some(vec![(*ptr).inner_tagged_val]) }
+        }
         _ => Some(Vec::new()),
     }
 }
 
-fn free_transient_heap(value: RuntimeValue) {
+pub(crate) fn free_transient_heap(value: RuntimeValue) {
+    if value.is_heap() && super::objects::heap_pin_defer_free(value.as_heap_ptr() as usize) {
+        return; // pinned by a pending consumer; its last release frees it
+    }
     match value.heap_type() {
         Some(HeapObjectType::String) => {
             let _ = rt_string_free(value);
@@ -4213,16 +4565,12 @@ fn free_transient_heap(value: RuntimeValue) {
             HeapObjectType::Object
             | HeapObjectType::Closure
             | HeapObjectType::Enum
+            | HeapObjectType::Unit
             | HeapObjectType::Float
             | HeapObjectType::UInt
             | HeapObjectType::Int,
         ) => unsafe {
             let ptr = value.as_heap_ptr();
-            if value.heap_type() == Some(HeapObjectType::Closure)
-                && super::objects::closure_pin_defer_free(ptr as usize)
-            {
-                return; // pinned by a pending consumer; its last release frees it
-            }
             let size = (*ptr).size as usize;
             if let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) {
                 if unregister_heap_ptr_checked(ptr) {
@@ -4483,23 +4831,31 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
     // validation always missed its cache and probed the process-wide set cold.
     // Exactly the objects `free_transient_heap` would free are erased here;
     // shared strings stay registered, as `rt_string_free` leaves them, and
-    // closures take the per-object path below so a pinned one is orphaned
-    // (`closure_pin_defer_free`) rather than freed.
+    // closures and pinned objects take the per-object path below, where a
+    // pinned one is orphaned (`heap_pin_defer_free`) rather than freed. An
+    // isolated thread's argument copies are pinned by the thread that owns
+    // this scope, so none can become pinned while the sweep runs.
     let mut erased = Vec::with_capacity(objects.len());
-    let mut closures = Vec::new();
+    let mut single = Vec::new();
+    let pinned = super::objects::heap_pinned_addrs();
     super::heap::unregister_heap_ptrs_batch(
         objects,
         |value, ptr| unsafe {
+            if pinned.as_ref().is_some_and(|addrs| addrs.contains(&(ptr as usize))) {
+                single.push(value);
+                return false;
+            }
             match (*ptr).object_type {
                 HeapObjectType::String => (*ptr).reserved & RT_STRING_FLAG_SHARED == 0,
                 HeapObjectType::Array | HeapObjectType::Tuple | HeapObjectType::Dict => true,
                 HeapObjectType::Object
                 | HeapObjectType::Enum
+                | HeapObjectType::Unit
                 | HeapObjectType::Float
                 | HeapObjectType::UInt
                 | HeapObjectType::Int => std::alloc::Layout::from_size_align((*ptr).size as usize, 8).is_ok(),
                 HeapObjectType::Closure => {
-                    closures.push(value);
+                    single.push(value);
                     false
                 }
                 _ => false,
@@ -4511,8 +4867,8 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
     for (ptr, kind) in erased {
         unsafe { dealloc_erased_transient(ptr, kind) };
     }
-    for closure in closures {
-        free_transient_heap(closure);
+    for value in single {
+        free_transient_heap(value);
     }
 }
 
@@ -4625,6 +4981,7 @@ pub extern "C" fn rt_session_alloc_end() -> bool {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_session_heap_id() -> u32 {
     SESSION_HEAP.with(|slot| slot.borrow().as_ref().map_or(0, |session| session.id))
 }
@@ -4684,6 +5041,23 @@ pub fn sandbox_heap_free(heap: SandboxHeap) {
     let objects = heap.take_owned_objects();
     free_transient_objects(&objects);
     drop(heap);
+}
+
+/// Set or clear `RT_STRING_FLAG_SHARED` on a per-sandbox-instance cached literal
+/// string so `rt_string_free` refuses to drop it while the instance lives, while
+/// `rt_jit_sandbox_cleanup` can clear the flag right before `sandbox_heap_free`
+/// sweeps and reclaims all instance-owned objects.
+pub fn sandbox_string_set_shared(value: RuntimeValue, shared: bool) {
+    let Some(ptr) = get_typed_ptr_mut::<RuntimeString>(value, HeapObjectType::String) else {
+        return;
+    };
+    unsafe {
+        if shared {
+            (*ptr).header.reserved |= RT_STRING_FLAG_SHARED;
+        } else {
+            (*ptr).header.reserved &= !RT_STRING_FLAG_SHARED;
+        }
+    }
 }
 
 /// Move the module-owned part of `value`'s graph to the live session: nodes
@@ -4808,7 +5182,7 @@ unsafe fn dealloc_erased_transient(ptr: *mut HeapHeader, kind: HeapObjectType) {
         }
         HeapObjectType::Dict => {
             let dict = ptr as *mut RuntimeDict;
-            super::dict::dict_free_slots((*dict).data, (*dict).capacity);
+            super::dict::dict_free_slots_and_release((*dict).data, (*dict).capacity);
             let layout = std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeDict>(), 8).unwrap();
             std::alloc::dealloc(ptr as *mut u8, layout);
         }
@@ -4844,6 +5218,7 @@ pub fn rt_array_create_from_slice(values: &[RuntimeValue]) -> RuntimeValue {
 
 /// Free a heap-allocated array.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 #[allow(clippy::unused_unit)]
 pub extern "C" fn rt_array_free(array: RuntimeValue) {
     // Native code carries arrays as untagged registered pointers; C twin
@@ -4948,10 +5323,57 @@ fn deep_free_classify(value: RuntimeValue) -> DeepFreeClass {
         return DeepFreeClass::Node(ptr as *mut HeapHeader, DeepFreeKind::String);
     }
     // Heap-tagged but neither a registered array nor a freeable registered
-    // string: dicts, tuples, objects, closures, enums, foreign pointers,
-    // already-freed pointers, and raw i64 payloads that alias the tag bits.
-    // Freeing the holding buffer would strand them irreversibly, so refuse.
+    // string: dicts, tuples, objects, closures, enums, boxed numbers, foreign
+    // pointers, already-freed pointers, and raw i64 payloads that alias the tag
+    // bits. Freeing the holding buffer would strand them irreversibly, so refuse.
     DeepFreeClass::Refuse
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeepFreeNumberKind {
+    Float,
+    Int,
+    UInt,
+    NumRc,
+}
+
+enum DeepFreeNumberClass {
+    Leaf,
+    Refuse,
+    Node(*mut HeapHeader, DeepFreeNumberKind),
+}
+
+/// Classify one element slot for `rt_array_free_deep_numbers`: accepts ONLY
+/// immediate leaves and non-scoped (`FRESH_RELEASE_ALLOWED`), non-generic-RC
+/// boxed numeric leaves (`Float`, `Int`, `UInt`), verified under the registry
+/// shard lock. Distinguishes Wave 5C num-RC-rooted boxes (`NumRc`, releasing
+/// one array-owned reference via `rt_num_box_rc_release` in phase 2) from
+/// unrooted fresh boxes. Refuses strings, nested arrays, dicts, enums,
+/// closures, generic RC-rooted boxes, and unregistered pointers.
+fn deep_free_classify_number_leaf(value: RuntimeValue) -> DeepFreeNumberClass {
+    if !value.is_heap() {
+        return DeepFreeNumberClass::Leaf;
+    }
+    let ptr = value.as_heap_ptr();
+    if super::rc_graph::rc_is_rooted(value) {
+        return DeepFreeNumberClass::Refuse;
+    }
+    let fresh_kind = if super::heap::is_fresh_releasable_boxed_number(ptr, HeapObjectType::Float) {
+        Some(DeepFreeNumberKind::Float)
+    } else if super::heap::is_fresh_releasable_boxed_number(ptr, HeapObjectType::Int) {
+        Some(DeepFreeNumberKind::Int)
+    } else if super::heap::is_fresh_releasable_boxed_number(ptr, HeapObjectType::UInt) {
+        Some(DeepFreeNumberKind::UInt)
+    } else {
+        None
+    };
+    let Some(kind) = fresh_kind else {
+        return DeepFreeNumberClass::Refuse;
+    };
+    if super::rc_graph::num_rc_is_rooted(value) {
+        return DeepFreeNumberClass::Node(ptr, DeepFreeNumberKind::NumRc);
+    }
+    DeepFreeNumberClass::Node(ptr, kind)
 }
 
 /// Deep (recursive) array free. Returns 1 only if the ENTIRE reachable
@@ -5092,6 +5514,112 @@ pub extern "C" fn rt_array_free_deep(value: RuntimeValue) -> i64 {
     1
 }
 
+/// Opt-in deep array free for sole-owner lists of immediates and non-scoped,
+/// non-rc-rooted boxed numeric leaves (`HeapFloat`, `HeapInt`, `HeapUInt`).
+/// Rust-side twin of `rt_array_free_deep_numbers` in `src/runtime/runtime_native.c`.
+/// Two-phase all-or-nothing: returns 1 only when the entire array + numeric
+/// leaves were reclaimed; returns 0 having freed NOTHING on any non-numeric
+/// heap element (strings, nested arrays, dicts, enums, closures), duplicate
+/// alias, rc-rooted box, or scoped box.
+#[no_mangle]
+pub extern "C" fn rt_array_free_deep_numbers(value: RuntimeValue) -> i64 {
+    let Some(root) = get_typed_ptr_mut_packed::<RuntimeArray>(value, HeapObjectType::Array) else {
+        return 0;
+    };
+    if super::rc_graph::rc_is_rooted(value) {
+        return 0;
+    }
+
+    let mut leaves: Vec<(*mut HeapHeader, DeepFreeNumberKind)> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
+    seen.insert(root as usize);
+
+    let slots: Option<Vec<RuntimeValue>> = unsafe {
+        if (*root).is_byte_packed() || (*root).is_u64_packed() || (*root).data.is_null() {
+            None
+        } else {
+            Some((*root).as_slice().to_vec())
+        }
+    };
+
+    if let Some(slots) = slots {
+        for slot in slots {
+            match deep_free_classify_number_leaf(slot) {
+                DeepFreeNumberClass::Leaf => continue,
+                DeepFreeNumberClass::Refuse => return 0,
+                DeepFreeNumberClass::Node(child, child_kind) => {
+                    if !seen.insert(child as usize) {
+                        return 0;
+                    }
+                    if leaves.len() >= RT_DEEP_FREE_MAX_NODES {
+                        return 0;
+                    }
+                    leaves.push((child, child_kind));
+                }
+            }
+        }
+    }
+
+    unsafe {
+        if unregister_heap_ptr_checked(root as *mut HeapHeader) {
+            if !(*root).data.is_null() {
+                let data_layout = if (*root).is_byte_packed() {
+                    byte_array_data_layout((*root).capacity)
+                } else {
+                    array_data_layout((*root).capacity)
+                };
+                note_aux_free(HeapObjectType::Array as u8, data_layout.size() as u64);
+                std::alloc::dealloc((*root).data as *mut u8, data_layout);
+                (*root).data = std::ptr::null_mut();
+            }
+            let header_layout =
+                std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeArray>(), 8).unwrap();
+            std::alloc::dealloc(root as *mut u8, header_layout);
+        }
+        for (ptr, kind) in leaves {
+            match kind {
+                DeepFreeNumberKind::Float => {
+                    if !super::heap::unregister_fresh_boxed_number(ptr, HeapObjectType::Float) {
+                        continue;
+                    }
+                    let layout = std::alloc::Layout::from_size_align(
+                        std::mem::size_of::<super::heap::HeapFloat>(),
+                        8,
+                    )
+                    .unwrap();
+                    std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+                DeepFreeNumberKind::Int => {
+                    if !super::heap::unregister_fresh_boxed_number(ptr, HeapObjectType::Int) {
+                        continue;
+                    }
+                    let layout = std::alloc::Layout::from_size_align(
+                        std::mem::size_of::<super::heap::HeapInt>(),
+                        8,
+                    )
+                    .unwrap();
+                    std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+                DeepFreeNumberKind::UInt => {
+                    if !super::heap::unregister_fresh_boxed_number(ptr, HeapObjectType::UInt) {
+                        continue;
+                    }
+                    let layout = std::alloc::Layout::from_size_align(
+                        std::mem::size_of::<super::heap::HeapUInt>(),
+                        8,
+                    )
+                    .unwrap();
+                    std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+                DeepFreeNumberKind::NumRc => {
+                    let _ = super::rc_graph::rt_num_box_rc_release(RuntimeValue::from_heap_ptr(ptr));
+                }
+            }
+        }
+    }
+    1
+}
+
 /// Free a heap string. Returns 1 if the object was reclaimed, 0 if refused.
 ///
 /// Rust-side twin of `rt_string_free` in src/runtime/runtime_native.c, matching
@@ -5112,6 +5640,7 @@ pub extern "C" fn rt_array_free_deep(value: RuntimeValue) -> i64 {
 /// A refusal leaks; a wrong free corrupts every other holder. The bias toward
 /// refusing is deliberate.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_free(value: RuntimeValue) -> i64 {
     let ptr = as_typed_ptr!(mut value, HeapObjectType::String, RuntimeString, 0);
     unsafe {
@@ -5164,17 +5693,19 @@ pub extern "C" fn rt_object_unscoped(value: RuntimeValue) -> i64 {
     if value.0 & TAG_MASK != TAG_HEAP {
         return 0;
     }
-    // No scope or session live: nothing can own the object (a raw scope is
-    // only ever opened with the transient heap scope). The common case.
+    let raw_owner = unsafe { spl_raw_block_scope_owner_v1((value.0 & !TAG_MASK) as usize) };
+    // No scope or session live: nothing can own a live registered object.
+    // Unregistered / already-freed pointers fail closed with 0.
     if !transient_or_session_heap_live() {
-        return 1;
+        return i64::from(raw_owner >= 0 || super::heap::is_registered_heap_ptr(value.as_heap_ptr()));
     }
     let scope_token = || -rt_transient_array_scope_identity_v1();
-    match unsafe { spl_raw_block_scope_owner_v1((value.0 & !TAG_MASK) as usize) } {
+    match raw_owner {
         1 => scope_token(),
         0 => 1,
         _ if rc_graph_scope_owns(value) => scope_token(),
-        _ => i64::from(!session_heap_owns(value)),
+        _ if super::heap::is_registered_heap_ptr(value.as_heap_ptr()) => i64::from(!session_heap_owns(value)),
+        _ => 0,
     }
 }
 
@@ -5270,10 +5801,7 @@ fn canonical_unit_tuple() -> RuntimeValue {
     let mut addr = UNIT_TUPLE.load(Acquire);
     if addr == 0 {
         unsafe {
-            let ptr = std::alloc::alloc_zeroed(unit_tuple_layout()) as *mut RuntimeTuple;
-            if ptr.is_null() {
-                return RuntimeValue::NIL;
-            }
+            let ptr = crate::oom::alloc_zeroed("tuple", unit_tuple_layout()) as *mut RuntimeTuple;
             (*ptr).header = HeapHeader::new(HeapObjectType::Tuple, std::mem::size_of::<RuntimeTuple>() as u32);
             (*ptr).len = 0;
             match UNIT_TUPLE.compare_exchange(0, ptr as usize, AcqRel, Acquire) {
@@ -5303,6 +5831,7 @@ pub(crate) fn is_canonical_unit_tuple(value: RuntimeValue) -> bool {
 /// Allocate a new tuple with the given length. A zero-length tuple is the
 /// unit value: the shared immortal unit tuple, no allocation.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tuple_new(len: u64) -> RuntimeValue {
     if len == 0 {
         tuple_new_census_note(0, false);
@@ -5313,10 +5842,7 @@ pub extern "C" fn rt_tuple_new(len: u64) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeTuple;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("tuple", layout) as *mut RuntimeTuple;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Tuple, size as u32);
         (*ptr).len = len;
@@ -5327,6 +5853,7 @@ pub extern "C" fn rt_tuple_new(len: u64) -> RuntimeValue {
 
 /// Get an element from a tuple
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tuple_get(tuple: RuntimeValue, index: u64) -> RuntimeValue {
     // Lenient typing lets array literals flow into tuple-typed slots
     // (e.g. `return [a, b, c]` from a function declared `-> (A, B, C)`),
@@ -5348,6 +5875,7 @@ pub extern "C" fn rt_tuple_get(tuple: RuntimeValue, index: u64) -> RuntimeValue 
 
 /// Set an element in a tuple (used during construction)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tuple_set(tuple: RuntimeValue, index: u64, value: RuntimeValue) -> bool {
     let tup = as_typed_ptr!(mut tuple, HeapObjectType::Tuple, RuntimeTuple, false);
     unsafe {
@@ -5362,6 +5890,7 @@ pub extern "C" fn rt_tuple_set(tuple: RuntimeValue, index: u64, value: RuntimeVa
 
 /// Get the length of a tuple
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tuple_len(tuple: RuntimeValue) -> i64 {
     let tup = as_typed_ptr!(tuple, HeapObjectType::Tuple, RuntimeTuple, -1);
     unsafe { (*tup).len as i64 }
@@ -5429,6 +5958,7 @@ pub extern "C" fn rt_string_new_literal(bytes: *const u8, len: u64) -> RuntimeVa
 /// # Safety
 /// The bytes must be valid UTF-8.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_new(bytes: *const u8, len: u64) -> RuntimeValue {
     if bytes.is_null() && len > 0 {
         return RuntimeValue::NIL;
@@ -5470,6 +6000,7 @@ pub(crate) fn rt_string_new_with_len_hash(bytes: *const u8, len: u64) -> Runtime
 
 /// Get the length of a string in bytes
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_len(string: RuntimeValue) -> i64 {
     let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, -1);
     unsafe { (*str_ptr).len as i64 }
@@ -5492,7 +6023,14 @@ pub extern "C" fn rt_len(value: RuntimeValue) -> i64 {
 
 /// Get a pointer to the string data
 #[no_mangle]
-pub extern "C" fn rt_string_data(string: RuntimeValue) -> *const u8 {
+#[inline(never)] // a mixed link redirects this symbol to the C owner
+pub extern "C" fn rt_string_data(mut string: RuntimeValue) -> *const u8 {
+    for _ in 0..32 {
+        let Some((_, inner)) = string.as_heap_unit() else {
+            break;
+        };
+        string = inner;
+    }
     let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, std::ptr::null());
     unsafe { str_ptr.add(1) as *const u8 }
 }
@@ -5510,7 +6048,14 @@ pub extern "C" fn rt_string_data(string: RuntimeValue) -> *const u8 {
 /// sites, GPU entry names, interpreter extern shims) reads it immediately.
 /// See doc/08_tracking/bug/rt_interp_cstr_built_name_unterminated_runtime_path_2026-11-26.md
 #[no_mangle]
-pub extern "C" fn rt_interp_cstr(value: RuntimeValue) -> *const u8 {
+#[inline(never)] // a mixed link redirects this symbol to the C owner
+pub extern "C" fn rt_interp_cstr(mut value: RuntimeValue) -> *const u8 {
+    for _ in 0..32 {
+        let Some((_, inner)) = value.as_heap_unit() else {
+            break;
+        };
+        value = inner;
+    }
     let Some(str_ptr) = get_typed_ptr::<RuntimeString>(value, HeapObjectType::String) else {
         return value.to_raw() as usize as *const u8;
     };
@@ -5554,6 +6099,7 @@ mod interp_cstr_tests {
 
 /// Concatenate two strings
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeValue {
     let Some(ptr_a) = get_typed_ptr::<RuntimeString>(a, HeapObjectType::String) else {
         return RuntimeValue::NIL;
@@ -5609,19 +6155,31 @@ pub extern "C" fn rt_any_add(left: RuntimeValue, right: RuntimeValue) -> Runtime
     {
         return rt_string_concat(rt_to_string(left), rt_to_string(right));
     }
+    if matches!(left.heap_type(), Some(HeapObjectType::Array))
+        && matches!(right.heap_type(), Some(HeapObjectType::Array))
+    {
+        return rt_array_concat(left, right);
+    }
     // Float lane, as in rt_any_sub/mul/div: without it two tagged floats
     // were added as integers (their shifted heap pointers).
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) + any_as_f64(right));
     }
+    let left_u = left.as_heap_u64();
+    let right_u = right.as_heap_u64();
+    if left_u.is_some() || right_u.is_some() {
+        let ul = left_u.unwrap_or_else(|| left.as_int() as u64);
+        let ur = right_u.unwrap_or_else(|| right.as_int() as u64);
+        return RuntimeValue::from_u64(ul.wrapping_add(ur));
+    }
 
-    RuntimeValue::from_int(left.as_int() + right.as_int())
+    RuntimeValue::from_int(left.as_int().wrapping_add(right.as_int()))
 }
 
 /// Proven tagged-value addition, independent of the legacy rt_any_add ABI.
-/// heap_type/as_heap_i64 validate this lane's registry before dereferencing.
-/// Heap headers belong to their selected runtime; C and Rust pointers must
-/// never be exchanged merely because their low tag bits agree.
+/// heap_type/as_heap_i64/as_heap_u64 validate this lane's registry before
+/// dereferencing. Heap headers belong to their selected runtime; C and Rust
+/// pointers must never be exchanged merely because their low tag bits agree.
 #[no_mangle]
 pub extern "C" fn rt_tagged_add(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
     if left.heap_type() == Some(HeapObjectType::String)
@@ -5642,18 +6200,44 @@ pub extern "C" fn rt_tagged_add(left: RuntimeValue, right: RuntimeValue) -> Runt
     };
     let lhs = signed(left);
     let rhs = signed(right);
-    if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
-        let sum = lhs.wrapping_add(rhs);
+    let left_u = left.as_heap_u64();
+    let right_u = right.as_heap_u64();
+    let left_int = lhs.is_some() || left_u.is_some();
+    let right_int = rhs.is_some() || right_u.is_some();
+    if left_int && right_int {
+        if left_u.is_some() || right_u.is_some() {
+            let ul = left_u.unwrap_or_else(|| lhs.unwrap() as u64);
+            let ur = right_u.unwrap_or_else(|| rhs.unwrap() as u64);
+            let sum_u = ul.wrapping_add(ur);
+            let boxed = RuntimeValue::from_u64(sum_u);
+            if boxed.as_heap_u64() == Some(sum_u) {
+                return boxed;
+            }
+            tagged_add_fail("rt_tagged_add: lossless unsigned integer boxing failed");
+        }
+        let sum = lhs.unwrap().wrapping_add(rhs.unwrap());
         let boxed = RuntimeValue::from_int(sum);
         if signed(boxed) == Some(sum) {
             return boxed;
         }
         tagged_add_fail("rt_tagged_add: lossless integer boxing failed");
     }
-    if (lhs.is_some() || left.is_float()) && (rhs.is_some() || right.is_float()) {
-        let lhs = if left.is_float() { left.as_float() } else { lhs.unwrap() as f64 };
-        let rhs = if right.is_float() { right.as_float() } else { rhs.unwrap() as f64 };
-        let sum = lhs + rhs;
+    if (left_int || left.is_float()) && (right_int || right.is_float()) {
+        let lhs_f = if left.is_float() {
+            left.as_float()
+        } else if let Some(u) = left_u {
+            u as f64
+        } else {
+            lhs.unwrap() as f64
+        };
+        let rhs_f = if right.is_float() {
+            right.as_float()
+        } else if let Some(u) = right_u {
+            u as f64
+        } else {
+            rhs.unwrap() as f64
+        };
+        let sum = lhs_f + rhs_f;
         let boxed = RuntimeValue::from_float(sum);
         if boxed.is_float() && boxed.as_float().to_bits() == sum.to_bits() {
             return boxed;
@@ -5681,13 +6265,34 @@ fn any_binop_is_float(left: RuntimeValue, right: RuntimeValue) -> bool {
 }
 
 /// Decode an ANY operand numerically for the float lane: floats as-is,
-/// tagged ints promoted to f64.
+/// unsigned `HeapUInt` promoted with full unsigned magnitude, signed ints as f64.
 #[inline]
 fn any_as_f64(v: RuntimeValue) -> f64 {
     if v.is_float() {
         v.as_float()
+    } else if let Some(u) = v.as_heap_u64() {
+        u as f64
     } else {
         v.as_int() as f64
+    }
+}
+
+#[inline]
+fn any_is_u64_operand_pair(left: RuntimeValue, right: RuntimeValue) -> bool {
+    left.as_heap_u64().is_some() || right.as_heap_u64().is_some()
+}
+
+#[inline]
+fn any_as_u64(v: RuntimeValue) -> u64 {
+    v.as_heap_u64().unwrap_or_else(|| v.as_int() as u64)
+}
+
+#[inline]
+fn any_box_u64(v: u64) -> RuntimeValue {
+    if v <= (i64::MAX >> 3) as u64 {
+        RuntimeValue::from_int(v as i64)
+    } else {
+        RuntimeValue::from_u64(v)
     }
 }
 
@@ -5702,6 +6307,9 @@ pub extern "C" fn rt_any_sub(left: RuntimeValue, right: RuntimeValue) -> Runtime
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) - any_as_f64(right));
     }
+    if any_is_u64_operand_pair(left, right) {
+        return any_box_u64(any_as_u64(left).wrapping_sub(any_as_u64(right)));
+    }
     RuntimeValue::from_int(left.as_int().wrapping_sub(right.as_int()))
 }
 
@@ -5713,6 +6321,9 @@ pub extern "C" fn rt_any_mul(left: RuntimeValue, right: RuntimeValue) -> Runtime
     }
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) * any_as_f64(right));
+    }
+    if any_is_u64_operand_pair(left, right) {
+        return any_box_u64(any_as_u64(left).wrapping_mul(any_as_u64(right)));
     }
     RuntimeValue::from_int(left.as_int().wrapping_mul(right.as_int()))
 }
@@ -5727,6 +6338,14 @@ pub extern "C" fn rt_any_div(left: RuntimeValue, right: RuntimeValue) -> Runtime
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) / any_as_f64(right));
     }
+    if any_is_u64_operand_pair(left, right) {
+        let r = any_as_u64(right);
+        if r == 0 {
+            report_div_zero_under_jit(0);
+            return RuntimeValue::from_int(0);
+        }
+        return any_box_u64(any_as_u64(left) / r);
+    }
     if right.as_int() == 0 {
         report_div_zero_under_jit(0);
     }
@@ -5739,10 +6358,43 @@ pub extern "C" fn rt_any_mod(left: RuntimeValue, right: RuntimeValue) -> Runtime
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) % any_as_f64(right));
     }
+    if any_is_u64_operand_pair(left, right) {
+        let r = any_as_u64(right);
+        if r == 0 {
+            report_div_zero_under_jit(1);
+            return RuntimeValue::from_int(0);
+        }
+        return any_box_u64(any_as_u64(left) % r);
+    }
     if right.as_int() == 0 {
         report_div_zero_under_jit(1);
     }
     RuntimeValue::from_int(left.as_int().checked_rem(right.as_int()).unwrap_or(0))
+}
+
+#[inline]
+fn any_ordered_cmp(left: RuntimeValue, right: RuntimeValue) -> Option<std::cmp::Ordering> {
+    if ((left.to_raw() | right.to_raw()) & super::tags::TAG_MASK) != 0
+        && left.heap_type() == Some(HeapObjectType::String)
+        && right.heap_type() == Some(HeapObjectType::String)
+    {
+        return Some(super::sffi::rt_value_compare(left, right).cmp(&0));
+    }
+    if any_binop_is_float(left, right) {
+        return any_as_f64(left).partial_cmp(&any_as_f64(right));
+    }
+    let left_u = left.as_heap_u64().is_some();
+    let right_u = right.as_heap_u64().is_some();
+    if left_u || right_u {
+        if !left_u && left.as_int() < 0 {
+            return Some(std::cmp::Ordering::Less);
+        }
+        if !right_u && right.as_int() < 0 {
+            return Some(std::cmp::Ordering::Greater);
+        }
+        return Some(any_as_u64(left).cmp(&any_as_u64(right)));
+    }
+    Some(left.as_int().cmp(&right.as_int()))
 }
 
 /// Ordered comparisons for `any OP any`. Return raw i64 0/1 (NOT tag-boxed):
@@ -5750,34 +6402,28 @@ pub extern "C" fn rt_any_mod(left: RuntimeValue, right: RuntimeValue) -> Runtime
 /// matching every other comparison lowering.
 #[no_mangle]
 pub extern "C" fn rt_any_lt(left: RuntimeValue, right: RuntimeValue) -> i64 {
-    if any_binop_is_float(left, right) {
-        return i64::from(any_as_f64(left) < any_as_f64(right));
-    }
-    i64::from(left.as_int() < right.as_int())
+    i64::from(matches!(any_ordered_cmp(left, right), Some(std::cmp::Ordering::Less)))
 }
 
 #[no_mangle]
 pub extern "C" fn rt_any_gt(left: RuntimeValue, right: RuntimeValue) -> i64 {
-    if any_binop_is_float(left, right) {
-        return i64::from(any_as_f64(left) > any_as_f64(right));
-    }
-    i64::from(left.as_int() > right.as_int())
+    i64::from(matches!(any_ordered_cmp(left, right), Some(std::cmp::Ordering::Greater)))
 }
 
 #[no_mangle]
 pub extern "C" fn rt_any_le(left: RuntimeValue, right: RuntimeValue) -> i64 {
-    if any_binop_is_float(left, right) {
-        return i64::from(any_as_f64(left) <= any_as_f64(right));
-    }
-    i64::from(left.as_int() <= right.as_int())
+    i64::from(matches!(
+        any_ordered_cmp(left, right),
+        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+    ))
 }
 
 #[no_mangle]
 pub extern "C" fn rt_any_ge(left: RuntimeValue, right: RuntimeValue) -> i64 {
-    if any_binop_is_float(left, right) {
-        return i64::from(any_as_f64(left) >= any_as_f64(right));
-    }
-    i64::from(left.as_int() >= right.as_int())
+    i64::from(matches!(
+        any_ordered_cmp(left, right),
+        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+    ))
 }
 
 /// Shared body for the `is_*` character-class predicates.
@@ -6013,6 +6659,7 @@ pub(crate) fn text_cp_len_memo(string: RuntimeValue, bytes: &[u8]) -> usize {
 /// `(data, len)` text extern ABI, every internal caller). Returns -1 for a
 /// non-text receiver, matching `rt_string_len` and `rt_len`.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_char_count(string: RuntimeValue) -> i64 {
     let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, -1);
     unsafe {
@@ -6049,6 +6696,12 @@ pub extern "C" fn rt_string_char_count(string: RuntimeValue) -> i64 {
 /// never a silent 0.
 #[no_mangle]
 pub extern "C" fn rt_string_to_digit(string: RuntimeValue) -> RuntimeValue {
+    if let Some(ch) = string.as_char() {
+        return match ch.to_digit(10) {
+            Some(d) => rt_option_some(RuntimeValue::from_int(d as i64)),
+            None => rt_option_none(),
+        };
+    }
     let Some(s) = string_as_str(string) else {
         return rt_option_none();
     };
@@ -6861,9 +7514,14 @@ pub extern "C" fn rt_string_ends_with(string: RuntimeValue, suffix: RuntimeValue
 #[no_mangle]
 pub extern "C" fn rt_string_eq(string1: RuntimeValue, string2: RuntimeValue) -> i64 {
     let len1 = rt_string_len(string1);
+    if len1 < 0 {
+        return 0;
+    }
+    if string1 == string2 {
+        return 1;
+    }
     let len2 = rt_string_len(string2);
-
-    if len1 < 0 || len2 < 0 {
+    if len2 < 0 {
         return 0;
     }
 
@@ -7001,6 +7659,7 @@ mod text_eq_any_tests {
 /// Returns the character as a new single-character string (RuntimeValue).
 /// Returns nil (TAG_SPECIAL 3) if index is out of bounds.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_char_at(string: RuntimeValue, index: i64) -> RuntimeValue {
     let len = rt_string_len(string);
     if len < 0 {
@@ -7296,6 +7955,7 @@ pub extern "C" fn text_dot_from_char_code(code: i64) -> RuntimeValue {
 /// Keep it on the same scalar-validation and UTF-8 allocation path as the
 /// legacy Text method symbol so the seed JIT can retain compiled execution.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_char_from_code(code: i64) -> RuntimeValue {
     text_dot_from_char_code(code)
 }
@@ -7361,6 +8021,7 @@ pub unsafe extern "C" fn rt_cstring_to_text(cstr: *const std::os::raw::c_char) -
 
 /// Split a string by a delimiter, returning an array of strings
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_split(string: RuntimeValue, delimiter: RuntimeValue) -> RuntimeValue {
     let str_len = rt_string_len(string);
     let del_len = rt_string_len(delimiter);
@@ -7511,6 +8172,7 @@ pub extern "C" fn rt_string_split_limit(string: RuntimeValue, delimiter: Runtime
 /// Mirrors the interpreter's `text.bytes()` (`interpreter_method/string.rs`)
 /// so JIT/native code can call `.bytes()` instead of only the interpreter.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_bytes(string: RuntimeValue) -> RuntimeValue {
     let str_len = rt_string_len(string);
     if str_len <= 0 {
@@ -7741,12 +8403,10 @@ pub extern "C" fn rt_string_trim_end(string: RuntimeValue) -> RuntimeValue {
     trim_string_with(string, str::trim_end)
 }
 
-/// Join an array of strings with a separator
+/// Join an array of strings with a separator (Decision 39: text elements only)
 /// Called as array.join(separator) so array is first arg
 #[no_mangle]
 pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -> RuntimeValue {
-    use super::sffi::rt_value_to_string;
-
     let arr_len = rt_array_len(array);
     if arr_len <= 0 {
         return rt_string_new(std::ptr::null(), 0);
@@ -7761,28 +8421,18 @@ pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -
         if i > 0 && !sep_bytes.is_empty() {
             result.extend_from_slice(sep_bytes);
         }
-        // Elements are not guaranteed to already be String RuntimeValues (they
-        // may be tag-boxed ints/floats/bools/etc.). Render each element via
-        // the same display formatter the print path uses (rt_value_to_string
-        // wraps value_to_display_string) before reading it as bytes, so
-        // `[1,2,3].join(",")` renders bare ints instead of empty strings.
-        //
-        // PERF (2026-09-06): an element that is ALREADY a heap String needs no
-        // rendering at all — its bytes are appended directly (also keeping raw
-        // mid-codepoint fragments byte-transparent without UTF-8 UB).
+        // Decision 39: `join` takes text elements only. A non-text element
+        // stops with the same message as the self-hosted interpreter and
+        // native lowering instead of silently formatting ints/options/nil.
         let elem = rt_array_get(array, i);
-        if elem.heap_type() == Some(HeapObjectType::String) {
-            let elem_len = rt_string_len(elem);
-            if elem_len > 0 {
-                let elem_data = rt_string_data(elem);
-                result.extend_from_slice(unsafe { raw_bytes_slice(elem_data, elem_len) });
-            }
-            continue;
+        if elem.heap_type() != Some(HeapObjectType::String) {
+            crate::sandbox_exit::before_fatal();
+            eprintln!("error: runtime: join needs text elements");
+            std::process::exit(1);
         }
-        let elem_str = rt_value_to_string(elem);
-        let elem_len = rt_string_len(elem_str);
+        let elem_len = rt_string_len(elem);
         if elem_len > 0 {
-            let elem_data = rt_string_data(elem_str);
+            let elem_data = rt_string_data(elem);
             result.extend_from_slice(unsafe { raw_bytes_slice(elem_data, elem_len) });
         }
     }
@@ -7843,6 +8493,7 @@ pub extern "C" fn rt_string_to_lower(string: RuntimeValue) -> RuntimeValue {
 /// interpreter. Bug row:
 /// jit_to_i32_returns_zero_and_leaks_mistagged_value_2026-08-26.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_to_int(string: RuntimeValue) -> i64 {
     let len = rt_string_len(string);
     if len <= 0 {
@@ -7902,7 +8553,19 @@ pub extern "C" fn rt_to_int_dynamic(value: RuntimeValue) -> i64 {
 /// PNG. Only valid for a value KNOWN to be tagged (a raw i64 with low bits 0
 /// would be shifted). Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
-pub extern "C" fn rt_any_to_int(value: RuntimeValue) -> i64 {
+#[inline(never)] // a mixed link redirects this symbol to the C owner
+pub extern "C" fn rt_any_to_int(mut value: RuntimeValue) -> i64 {
+    for depth in 0..32 {
+        let Some((uid, inner)) = value.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31 {
+            crate::sandbox_exit::before_fatal();
+            eprintln!("error: semantic: type mismatch: cannot cast unit to i64");
+            std::process::exit(1);
+        }
+        value = inner;
+    }
     if value.heap_type() == Some(HeapObjectType::String) {
         return rt_string_to_int(value);
     }
@@ -7941,6 +8604,233 @@ pub extern "C" fn rt_any_cast_int(value: RuntimeValue) -> i64 {
     rt_any_to_int(value)
 }
 
+/// `v as <int>` where `v` is text or `any`. Text must be exactly one character
+/// and gives its code point; other text and `nil` are the interpreter's type
+/// error. `target` is the width of the integer type, negative for an unsigned
+/// one.
+/// Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
+/// Bug: doc/08_tracking/bug/db/nil_as_int_does_not_stop_in_compiled_lanes_2026-12-25.sdn
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_any_cast_int_checked(mut value: RuntimeValue, target: i64) -> i64 {
+    for depth in 0..32 {
+        let Some((uid, inner)) = value.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31 {
+            crate::sandbox_exit::before_fatal();
+            eprintln!(
+                "error: semantic: type mismatch: cannot cast unit to {}{}",
+                if target < 0 { 'u' } else { 'i' },
+                target.unsigned_abs()
+            );
+            std::process::exit(1);
+        }
+        value = inner;
+    }
+    if value.is_nil() {
+        crate::sandbox_exit::before_fatal();
+        eprintln!(
+            "error: semantic: type mismatch: cannot cast nil to {}{}",
+            if target < 0 { 'u' } else { 'i' },
+            target.unsigned_abs()
+        );
+        std::process::exit(1);
+    }
+    if let Some(ch) = value.as_char() {
+        return ch as i64;
+    }
+    if value.heap_type() == Some(HeapObjectType::Enum) {
+        let eid = crate::value::rt_enum_id(value);
+        if eid == crate::value::objects::OPTION_ENUM_ID as i64 {
+            crate::sandbox_exit::before_fatal();
+            eprintln!(
+                "error: semantic: type mismatch: cannot cast an optional `T?` to {}{}",
+                if target < 0 { 'u' } else { 'i' },
+                target.unsigned_abs()
+            );
+            std::process::exit(1);
+        }
+        return crate::value::rt_enum_discriminant(value);
+    }
+    if target == -64 && value.is_float() {
+        let f = value.as_float();
+        return if f >= 0.0 { f as u64 as i64 } else { f as i64 };
+    }
+    if value.heap_type() != Some(HeapObjectType::String) {
+        return rt_any_to_int(value);
+    }
+    let (data, len) = (rt_string_data(value), rt_string_len(value));
+    if len > 0 && !data.is_null() {
+        let bytes = unsafe { raw_bytes_slice(data, len) };
+        let mut chars = std::str::from_utf8(bytes).unwrap_or("").chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return c as i64;
+        }
+    }
+    crate::sandbox_exit::before_fatal();
+    eprintln!(
+        "error: semantic: type mismatch: cannot cast str to {}{}",
+        if target < 0 { 'u' } else { 'i' },
+        target.unsigned_abs()
+    );
+    std::process::exit(1);
+}
+
+/// `v as f64` / `v as f32` where `v` is `any`:
+/// - `bits > 0` (`32`/`64`, explicit cast): accepts float, signed/unsigned int
+///   (including heap-boxed wide u64), and bool (`1.0`/`0.0`); stops on text/nil.
+/// - `bits < 0` (`-32`/`-64`, implicit scalar slot conversion): accepts float,
+///   signed/unsigned int (including wide u64); stops on bool/text/nil.
+/// Bugs:
+/// - doc/08_tracking/bug/db/seed_any_cast_to_f64_accepts_text_and_nil_2026-12-25.sdn
+/// - doc/08_tracking/bug/db/seed_jit_any_into_f64_scalar_reads_zero_2026-12-25.sdn
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_any_cast_float_checked(mut value: RuntimeValue, bits: i64) -> RuntimeValue {
+    let allow_bool = bits > 0;
+    for depth in 0..32 {
+        let Some((uid, inner)) = value.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31 {
+            let verb = if allow_bool { "cast" } else { "convert" };
+            crate::sandbox_exit::before_fatal();
+            eprintln!(
+                "error: semantic: type mismatch: cannot {} unit to f{}",
+                verb,
+                bits.unsigned_abs()
+            );
+            std::process::exit(1);
+        }
+        value = inner;
+    }
+    if value.is_float() {
+        return value;
+    }
+    if let Some(u) = value.as_heap_u64() {
+        return RuntimeValue::from_float(u as f64);
+    }
+    if let Some(i) = value.as_heap_i64() {
+        return RuntimeValue::from_float(i as f64);
+    }
+    if value.is_int() {
+        return RuntimeValue::from_float(value.as_int() as f64);
+    }
+    if allow_bool && value.is_bool() {
+        return RuntimeValue::from_float(if value.as_bool() { 1.0 } else { 0.0 });
+    }
+    let kind = if value.is_nil() {
+        "nil"
+    } else if value.is_bool() {
+        "bool"
+    } else if value.heap_type() == Some(HeapObjectType::String) {
+        "str"
+    } else {
+        "any"
+    };
+    let verb = if allow_bool { "cast" } else { "convert" };
+    crate::sandbox_exit::before_fatal();
+    eprintln!(
+        "error: semantic: type mismatch: cannot {} {} to f{}",
+        verb,
+        kind,
+        bits.unsigned_abs()
+    );
+    std::process::exit(1);
+}
+
+/// Convert a `char`-typed runtime value to a single-character UTF-8 string.
+/// Accepts the current seed representation (1-char heap string), an ADR-005
+/// `TAG_SPECIAL` char box, or a raw Unicode scalar value.
+/// Bug: doc/08_tracking/bug/db/seed_jit_char_result_and_conversions_wrong_2026-12-25.sdn
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_char_to_string(value: RuntimeValue) -> RuntimeValue {
+    if value.is_nil() {
+        return RuntimeValue::NIL;
+    }
+    if value.heap_type() == Some(HeapObjectType::String) {
+        // Always return an owned handle (shared cache for len <= 1, fresh
+        // allocation for multi-byte UTF-8) so callers such as `is_string_add`
+        // may safely Drop the result without freeing a live char binding.
+        return unsafe { rt_string_new(rt_string_data(value), rt_string_len(value) as u64) };
+    }
+    if let Some(ch) = value.as_char() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        return unsafe { rt_string_new(s.as_ptr(), s.len() as u64) };
+    }
+    let raw = value.to_raw();
+    if value.is_int() && raw <= 0x10FFFF {
+        return rt_char_from_code(raw as i64);
+    }
+    if (value.tag() == super::tags::TAG_FLOAT || value.tag() == super::tags::TAG_HEAP)
+        && value.heap_type().is_none()
+        && raw <= 0x10FFFF
+    {
+        // Defensive fallback for an untagged raw Unicode scalar code point.
+        return rt_char_from_code(raw as i64);
+    }
+    RuntimeValue::NIL
+}
+thread_local! {
+    /// Final values of `&mut` parameters, by parameter position.
+    static MUT_PARAM_VALUES: std::cell::RefCell<Vec<Option<RuntimeValue>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The callee leaves the final value of its `&mut` parameter `index`, right
+/// before it returns. The caller takes it before any other call.
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_mut_param_set(index: i64, value: RuntimeValue) {
+    MUT_PARAM_VALUES.with(|cell| {
+        let mut values = cell.borrow_mut();
+        let index = index as usize;
+        if values.len() <= index {
+            values.resize(index + 1, None);
+        }
+        values[index] = Some(value);
+    });
+}
+
+/// The value left by `rt_mut_param_set`, once. No value means that the callee
+/// wrote in the caller's own block and the caller did not know it: stop, the
+/// value of an earlier call must never be stored.
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_mut_param_take(index: i64) -> RuntimeValue {
+    if let Some(value) = take_mut_param(index) {
+        return value;
+    }
+    crate::sandbox_exit::before_fatal();
+    eprintln!(
+        "Runtime error: the called function left no new value for `&mut` parameter {}.",
+        index + 1
+    );
+    std::process::exit(70);
+}
+
+fn take_mut_param(index: i64) -> Option<RuntimeValue> {
+    MUT_PARAM_VALUES.with(|cell| cell.borrow_mut().get_mut(index as usize).and_then(Option::take))
+}
+
+#[cfg(test)]
+mod mut_param_tests {
+    use super::{rt_mut_param_set, rt_mut_param_take, take_mut_param, RuntimeValue};
+
+    #[test]
+    fn a_value_is_taken_only_once() {
+        assert!(take_mut_param(2).is_none());
+        rt_mut_param_set(2, RuntimeValue::from_int(5));
+        rt_mut_param_set(0, RuntimeValue::NIL);
+        assert_eq!(rt_mut_param_take(2).as_int(), 5);
+        assert!(take_mut_param(2).is_none());
+        assert!(rt_mut_param_take(0).is_nil());
+        assert!(take_mut_param(0).is_none());
+    }
+}
+
 /// Task #118 canonical `int(text)` semantics: a TOTAL, non-erroring,
 /// leading-numeric-prefix parse — never fails. Skips leading whitespace, an
 /// optional `+`/`-` sign, then reads the longest run of leading ASCII
@@ -7960,6 +8850,7 @@ pub extern "C" fn rt_any_cast_int(value: RuntimeValue) -> i64 {
 /// doc/07_guide/quick_reference/syntax_quick_reference.md "int(text)
 /// Semantics" for the full matrix.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_to_int_lenient(string: RuntimeValue) -> i64 {
     let len = rt_string_len(string);
     if len <= 0 {
@@ -8039,6 +8930,7 @@ pub extern "C" fn rt_string_to_float(string: RuntimeValue) -> RuntimeValue {
 ///
 /// See doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_parse_int(string: RuntimeValue) -> RuntimeValue {
     let len = rt_string_len(string);
     if len <= 0 {
@@ -8061,6 +8953,7 @@ pub extern "C" fn rt_string_parse_int(string: RuntimeValue) -> RuntimeValue {
 /// Find first occurrence of needle in string
 /// Returns the byte index, or -1 if not found
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_find(string: RuntimeValue, needle: RuntimeValue) -> i64 {
     let str_len = rt_string_len(string);
     let needle_len = rt_string_len(needle);
@@ -8106,6 +8999,7 @@ pub extern "C" fn rt_string_contains(string: RuntimeValue, needle: RuntimeValue)
 /// Find last occurrence of needle in string
 /// Returns the byte index, or -1 if not found
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_rfind(string: RuntimeValue, needle: RuntimeValue) -> i64 {
     // Seed objects share this ABI for text rfind and array last_index_of.
     if string.heap_type() == Some(HeapObjectType::Array) {
@@ -8274,6 +9168,7 @@ pub extern "C" fn rt_string_index_of(string: RuntimeValue, needle: RuntimeValue)
 /// DJB2, which silently diverged from the C oracle — see
 /// doc/08_tracking/bug/rt_hash_text_cross_lane_disagreement_2026-09-07.md.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_hash_text(string: RuntimeValue) -> i64 {
     let len = rt_string_len(string);
     if len < 0 {
@@ -8300,6 +9195,7 @@ pub extern "C" fn rt_str_hash(string: RuntimeValue) -> i64 {
 
 /// Convert any value to a string representation
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_to_string(value: RuntimeValue) -> RuntimeValue {
     use super::sffi::io_print::rt_value_to_string;
     rt_value_to_string(value)
@@ -8326,6 +9222,7 @@ pub extern "C" fn rt_for_iterable(collection: RuntimeValue) -> RuntimeValue {
 /// Index into a collection (array, tuple, string, dict)
 /// Returns NIL if out of bounds or wrong type
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_index_get(collection: RuntimeValue, index: RuntimeValue) -> RuntimeValue {
     match collection.heap_type() {
         Some(HeapObjectType::Array) => match index.as_index_i64() {
@@ -8431,6 +9328,7 @@ mod rt_get_optional_tests {
 /// Set a value in a collection (array, dict)
 /// Returns true on success, false on error
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_index_set(collection: RuntimeValue, index: RuntimeValue, value: RuntimeValue) -> bool {
     match collection.heap_type() {
         Some(HeapObjectType::Array) => match index.as_index_i64() {
@@ -8445,6 +9343,7 @@ pub extern "C" fn rt_index_set(collection: RuntimeValue, index: RuntimeValue, va
 /// Slice a collection (array, tuple, string)
 /// Returns a new collection with elements from start to end (exclusive)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step: i64) -> RuntimeValue {
     if step == 0 {
         return RuntimeValue::NIL;
@@ -8646,6 +9545,7 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
 /// `spl_str_slice` in the C runtime: no snapping and no U+FFFD. Every other
 /// receiver (array, tuple) is `rt_slice`.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_slice_text_bytes(collection: RuntimeValue, start: i64, end: i64, step: i64) -> RuntimeValue {
     let Some(str_ptr) = get_typed_ptr::<RuntimeString>(collection, HeapObjectType::String) else {
         return rt_slice(collection, start, end, step);
@@ -8792,6 +9692,7 @@ pub extern "C" fn rt_array_reversed(array: RuntimeValue) -> RuntimeValue {
 /// per-element accessors so no new unsafe raw-buffer reinterpretation is
 /// introduced.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -8846,16 +9747,11 @@ pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
         }
         if (*arr).is_u64_packed() {
             let len = (*arr).len as usize;
-            let mut words: Vec<u64> = (0..len)
-                .map(|i| rt_array_get(array, i as i64).as_int() as u64)
-                .collect();
+            let words = std::slice::from_raw_parts_mut((*arr).data as *mut u64, len);
             if polled {
-                sandbox_polled_sort(&mut words, rt_sorted_u64_cmp);
+                sandbox_polled_sort(words, rt_sorted_u64_cmp);
             } else {
                 words.sort_by(rt_sorted_u64_cmp);
-            }
-            for (i, w) in words.into_iter().enumerate() {
-                rt_array_set(array, i as i64, RuntimeValue::from_int(w as i64));
             }
             return true;
         }
@@ -9019,6 +9915,7 @@ fn is_packed_f64_array(array: RuntimeValue) -> bool {
 
 /// Return the first element for which the closure predicate is truthy.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_find(array: RuntimeValue, closure: RuntimeValue) -> RuntimeValue {
     let arr = as_typed_ptr!(array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     let func_ptr = rt_closure_func_ptr(closure);
@@ -9106,6 +10003,7 @@ pub extern "C" fn rt_find(receiver: RuntimeValue, arg: RuntimeValue) -> i64 {
 /// each call and returns NIL past the end, so a shrinking receiver terminates
 /// instead of reading freed memory.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_map(array: RuntimeValue, closure: RuntimeValue) -> RuntimeValue {
     let _ = as_typed_ptr!(array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     let result = rt_array_new(0);
@@ -9262,12 +10160,41 @@ pub extern "C" fn rt_array_reduce(array: RuntimeValue, init: RuntimeValue, closu
     acc
 }
 
+/// Element equality for tagged `rt_array_index_of` / `contains`:
+/// bridges `nil` <-> `Option::None` and bare `x` <-> `Option::Some(x)` (one
+/// layer, including `RT_ENUM_FLAG_RAW_F64_PAYLOAD`) while keeping `rt_value_eq`
+/// strict between unwrapped values (so `Int(1) != Float(1.0)` and
+/// `Some(None) != None`).
+fn array_index_elem_eq(a: RuntimeValue, b: RuntimeValue) -> bool {
+    use super::objects::{
+        rt_is_none, rt_option_float_tagged, rt_unwrap_or_self, RuntimeEnum, OPTION_ENUM_ID,
+        RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+    };
+    use super::sffi::rt_value_eq;
+
+    let is_nil_like = |v: RuntimeValue| v.is_nil() || rt_is_none(v);
+    if is_nil_like(a) || is_nil_like(b) {
+        return is_nil_like(a) && is_nil_like(b);
+    }
+    let unwrap_one_some = |v: RuntimeValue| -> RuntimeValue {
+        if let Some(p) = get_typed_ptr::<RuntimeEnum>(v, HeapObjectType::Enum) {
+            if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
+                if (unsafe { (*p).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                    return rt_option_float_tagged(v);
+                }
+                return rt_unwrap_or_self(v);
+            }
+        }
+        v
+    };
+    rt_value_eq(unwrap_one_some(a), unwrap_one_some(b)) != 0
+}
+
 /// Find the index of a value in an array
 /// Returns -1 if not found
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_index_of(array: RuntimeValue, value: RuntimeValue) -> i64 {
-    use super::sffi::rt_value_eq;
-
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, -1);
     unsafe {
         if let Some(doubles) = (*arr).packed_f64s() {
@@ -9281,7 +10208,7 @@ pub extern "C" fn rt_array_index_of(array: RuntimeValue, value: RuntimeValue) ->
         let view = (*arr).tagged_view();
         let slice = &view[..];
         for (i, item) in slice.iter().enumerate() {
-            if rt_value_eq(*item, value) != 0 {
+            if array_index_elem_eq(*item, value) {
                 return i as i64;
             }
         }
@@ -9317,6 +10244,7 @@ pub extern "C" fn rt_index_of(haystack: RuntimeValue, needle: RuntimeValue) -> i
 /// Find the last index of a value in an array
 /// Returns -1 if not found
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_last_index_of(array: RuntimeValue, value: RuntimeValue) -> i64 {
     use super::sffi::rt_value_eq;
 
@@ -9343,6 +10271,7 @@ pub extern "C" fn rt_array_last_index_of(array: RuntimeValue, value: RuntimeValu
 
 /// Concatenate two arrays into a new array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeValue {
     let arr_a = as_typed_ptr_packed!(a, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     let arr_b = as_typed_ptr_packed!(b, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
@@ -9382,9 +10311,14 @@ pub extern "C" fn rt_array_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeVa
             (*dst).len = total;
             return result;
         }
-        // Two word arrays share a raw copy only when both hold integers or both
+        // Two word arrays share a raw copy only when both hold integers of the
+        // same signedness (`LAZY_WORDS` `[i64]` vs unsigned `[u64]`) or both
         // hold doubles; a mix is rebuilt element by element below.
-        if a_words && b_words && (*arr_a).is_f64_packed() == (*arr_b).is_f64_packed() {
+        if a_words
+            && b_words
+            && (*arr_a).is_f64_packed() == (*arr_b).is_f64_packed()
+            && (*arr_a).is_lazy_words() == (*arr_b).is_lazy_words()
+        {
             let total = len_a + len_b;
             let result = array_new_uninit_u64_like(total.max(1), (*arr_a).header.gc_flags | (*arr_b).header.gc_flags);
             if result.is_nil() {
@@ -9431,8 +10365,33 @@ pub extern "C" fn rt_array_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeVa
     }
 }
 
+/// `left.concat(right)` where the compiler does not know that `right` is an
+/// array, or knows that the result is a list of floats (`floats != 0`). Another
+/// argument, or a non-float for a list of floats, is a runtime type error;
+/// `rt_array_concat` answers nil for the one and a mixed list for the other.
+#[no_mangle]
+pub extern "C" fn rt_array_concat_checked(left: RuntimeValue, right: RuntimeValue, floats: i64) -> RuntimeValue {
+    let (Some(a), Some(b)) = (
+        get_typed_ptr_packed::<RuntimeArray>(left, HeapObjectType::Array),
+        get_typed_ptr_packed::<RuntimeArray>(right, HeapObjectType::Array),
+    ) else {
+        eprintln!("Runtime error: array concat expects an array argument.");
+        crate::sandbox_exit::before_fatal();
+        std::process::exit(70);
+    };
+    unsafe {
+        if (floats != 0 || (*a).is_f64_packed()) && !(*b).is_f64_packed() {
+            for i in 0..(*b).len as usize {
+                f64_store_bits((*b).element_at(i));
+            }
+        }
+    }
+    rt_array_concat(left, right)
+}
+
 /// Create a shallow copy of an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_copy(array: RuntimeValue) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
@@ -9591,7 +10550,7 @@ pub extern "C" fn rt_array_min(array: RuntimeValue) -> RuntimeValue {
             } else {
                 std::slice::from_raw_parts((*arr).data as *const u64, len).iter().copied().min()
             };
-            return best.map_or(RuntimeValue::NIL, |w| RuntimeValue::from_int(w as i64));
+            return best.map_or(RuntimeValue::NIL, |w| (*arr).word_to_value(w));
         }
         let view = (*arr).tagged_view();
         let slice = &view[..];
@@ -9649,7 +10608,7 @@ pub extern "C" fn rt_array_max(array: RuntimeValue) -> RuntimeValue {
             } else {
                 std::slice::from_raw_parts((*arr).data as *const u64, len).iter().copied().max()
             };
-            return best.map_or(RuntimeValue::NIL, |w| RuntimeValue::from_int(w as i64));
+            return best.map_or(RuntimeValue::NIL, |w| (*arr).word_to_value(w));
         }
         let view = (*arr).tagged_view();
         let slice = &view[..];
@@ -9917,6 +10876,7 @@ pub extern "C" fn rt_array_join(array: RuntimeValue, separator: RuntimeValue) ->
 /// Check if all elements satisfy a condition (all non-falsy)
 /// Returns 1 if all elements are truthy, 0 otherwise
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_all_truthy(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
 
@@ -10021,6 +10981,7 @@ fn call_predicate_releasing(
 /// Check if any element is truthy
 /// Returns 1 if any element is truthy, 0 otherwise
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_any_truthy(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
 
@@ -11936,6 +12897,100 @@ mod array_free_deep_contract_tests {
         assert_eq!(rt_array_free_deep(a), 0, "double deep-free refused");
         assert_eq!(rt_heap_registry_count(), after_first, "refusal does not decrement");
     }
+
+    #[test]
+    fn boxed_numeric_leaves_refused_by_deep_free_and_reclaimed_by_deep_numbers() {
+        let _g = GUARD.lock().unwrap();
+        let before = rt_heap_registry_count();
+        let a = rt_array_new(4);
+        let bf = RuntimeValue::from_float(3.141592653589793);
+        let bw = RuntimeValue::from_int(4_000_000_000_000_000_123i64);
+        let bu = RuntimeValue::from_u64(0x9000_0000_0000_0042u64);
+        assert!(rt_array_push(a, bf));
+        assert!(rt_array_push(a, bw));
+        assert!(rt_array_push(a, bu));
+        assert_eq!(rt_heap_registry_count(), before + 4);
+        // Existing rt_array_free_deep MUST continue refusing boxed numeric leaves
+        // so M6 shallow-copied container callers never UAF.
+        assert_eq!(rt_array_free_deep(a), 0, "rt_array_free_deep refuses boxed numeric leaves");
+        assert_eq!(rt_heap_registry_count(), before + 4, "refusal freed nothing");
+        // Dedicated opt-in rt_array_free_deep_numbers reclaims them cleanly.
+        assert_eq!(
+            super::rt_array_free_deep_numbers(a),
+            1,
+            "rt_array_free_deep_numbers reclaims boxed float/wide-int/uint leaves"
+        );
+        assert_eq!(rt_heap_registry_count(), before);
+
+        // Non-numeric heap element (string) must refuse rt_array_free_deep_numbers.
+        let with_str = rt_array_new(4);
+        let owned_s = mkstr("non-numeric sibling must refuse deep_numbers, unique");
+        assert!(rt_array_push(with_str, owned_s));
+        assert!(rt_array_push(with_str, RuntimeValue::from_float(1.5)));
+        let peak_str = rt_heap_registry_count();
+        assert_eq!(
+            super::rt_array_free_deep_numbers(with_str),
+            0,
+            "deep_numbers refuses arrays holding strings"
+        );
+        assert_eq!(rt_heap_registry_count(), peak_str, "refusal freed nothing");
+        assert!(rt_string_len(owned_s) > 0);
+
+        // Internal alias of a boxed float must refuse all-or-nothing.
+        let dup = rt_array_new(4);
+        let f = RuntimeValue::from_float(2.718281828459045);
+        assert!(rt_array_push(dup, f));
+        assert!(rt_array_push(dup, f));
+        let peak = rt_heap_registry_count();
+        assert_eq!(super::rt_array_free_deep_numbers(dup), 0, "duplicated boxed float refuses");
+        assert_eq!(rt_heap_registry_count(), peak, "nothing freed on refusal");
+        assert_eq!(f.as_float(), 2.718281828459045);
+        super::rt_array_set(dup, 1, RuntimeValue::NIL);
+        assert_eq!(super::rt_array_free_deep_numbers(dup), 1);
+        assert_eq!(rt_heap_registry_count(), peak - 2);
+
+        // Wave 5C num-RC rc==1 sole-owner array: reclaimed completely.
+        let base_nrc1 = rt_heap_registry_count();
+        let nrc1_holder = rt_array_new(4);
+        let nrc1_f = RuntimeValue::from_float(8.5);
+        let nrc1_w = RuntimeValue::from_int(5_000_000_000_000_000_888i64);
+        let nrc1_u = RuntimeValue::from_u64(0xa000_0000_0000_00aau64);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_share_fresh(nrc1_f), 1);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_share_fresh(nrc1_w), 1);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_share_fresh(nrc1_u), 1);
+        assert!(rt_array_push(nrc1_holder, nrc1_f));
+        assert!(rt_array_push(nrc1_holder, nrc1_w));
+        assert!(rt_array_push(nrc1_holder, nrc1_u));
+        assert_eq!(
+            super::rt_array_free_deep_numbers(nrc1_holder),
+            1,
+            "num-rc rc==1 sole-owner array reclaimed by deep_numbers"
+        );
+        assert_eq!(rt_heap_registry_count(), base_nrc1, "all rc==1 boxes reclaimed");
+        assert!(!crate::value::rc_graph::num_rc_is_rooted(nrc1_f));
+        assert!(!crate::value::rc_graph::num_rc_is_rooted(nrc1_w));
+        assert!(!crate::value::rc_graph::num_rc_is_rooted(nrc1_u));
+
+        // Wave 5C num-RC rc==2 shared with live caller: decrements rc to 1, stays alive.
+        let base_nrc2 = rt_heap_registry_count();
+        let nrc2_holder = rt_array_new(4);
+        let nrc2_f = RuntimeValue::from_float(12.25);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_share_fresh(nrc2_f), 1);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_retain(nrc2_f), 1);
+        assert!(rt_array_push(nrc2_holder, RuntimeValue::from_float(2.25)));
+        assert!(rt_array_push(nrc2_holder, nrc2_f));
+        assert_eq!(
+            super::rt_array_free_deep_numbers(nrc2_holder),
+            1,
+            "num-rc rc==2 array frees array+fresh sibling and decrements shared box"
+        );
+        assert_eq!(rt_heap_registry_count(), base_nrc2 + 1, "shared rc==2 box still live");
+        assert!(crate::value::rc_graph::num_rc_is_rooted(nrc2_f));
+        assert_eq!(nrc2_f.as_float(), 12.25);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_release(nrc2_f), 1);
+        assert_eq!(rt_heap_registry_count(), base_nrc2, "caller final release reclaims box");
+        assert!(!crate::value::rc_graph::num_rc_is_rooted(nrc2_f));
+    }
 }
 
 #[cfg(test)]
@@ -12096,6 +13151,53 @@ pub(crate) fn string_index_checked(string: RuntimeValue, index: i64) -> Option<R
     let mut buf = [0u8; 4];
     let cs = c.encode_utf8(&mut buf);
     Some(rt_string_new(cs.as_ptr(), cs.len() as u64))
+}
+
+/// `s[i]` code-point lookup returning a `char` without heap allocation (ADR-005).
+pub(crate) fn string_index_char_checked(string: RuntimeValue, index: i64) -> Option<char> {
+    let len = rt_string_len(string);
+    if len <= 0 {
+        return None;
+    }
+    let data = rt_string_data(string);
+    if data.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    if text_is_ascii_memo(string, bytes) {
+        let want = if index < 0 { len + index } else { index };
+        if want < 0 || want >= len {
+            return None;
+        }
+        return Some(bytes[want as usize] as char);
+    }
+    let s = String::from_utf8_lossy(bytes);
+    if index >= 0 {
+        s.chars().nth(index as usize)
+    } else {
+        let adjusted = s.chars().count() as i64 + index;
+        if adjusted < 0 {
+            return None;
+        }
+        s.chars().nth(adjusted as usize)
+    }
+}
+
+/// ADR-005 / Decision 2026-12-23: dedicated per-code-point text indexing entry
+/// returning a `TAG_SPECIAL` char box (`RuntimeValue::from_char`). Negative
+/// indices count from the end in code points; out-of-range indices raise the
+/// same runtime index-out-of-bounds panic as `rt_index_get`.
+#[no_mangle]
+pub extern "C" fn rt_string_index_char(string: RuntimeValue, index: i64) -> RuntimeValue {
+    match string_index_char_checked(string, index) {
+        Some(ch) => RuntimeValue::from_char(ch),
+        None => {
+            let msg = format!("error: string index {index} out of bounds");
+            unsafe { super::sffi::contracts::rt_panic(msg.as_ptr(), msg.len() as u64) };
+            crate::sandbox_exit::before_fatal();
+            std::process::abort();
+        }
+    }
 }
 
 /// ADR-005 item 5 on the native/JIT lane: user-facing text length, slicing and

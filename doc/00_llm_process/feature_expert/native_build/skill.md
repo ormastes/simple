@@ -381,7 +381,7 @@ admit Stage 4, build the render carrier, or prove 8K execution.
 
 ## Default build mode (2026-11-04)
 
-- Default build mode (user policy 2026-11-04): unset `SIMPLE_FILE_WORKERS` resolves to `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"` (`native_file_worker_v1.spl`): file-based src → obj, one process per file (parse → HIR → MIR → obj), then link. Supersedes the 2026-10-26 opt-in. Opt-outs are per invocation only: `SIMPLE_FILE_WORKERS=0` (two-pass shard route), `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` (whole-program route), `SIMPLE_MIR_SHARDING=0`. Never flip a shared default (config, script-global env, constant) to suit one build; pass the option at the call site with a why-comment. Gap: per-package library archives are not yet the default link input. Runtime proof pending a stage3 binary: `sh scripts/check/check-per-file-overlap-receipt.shs <receipt dir>`. See `doc/07_guide/tooling/bootstrap_options.md` § Default build mode.
+- Default build mode (user policy 2026-11-04): unset `SIMPLE_FILE_WORKERS` resolves to `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"` (`native_file_worker_v1.spl`): file-based src → obj, one process per file (parse → HIR → MIR → obj), then link. Supersedes the 2026-10-26 opt-in. Phased HIR/MIR/OBJ (`--build-mode=phased`, `--compile-mode=shard`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`, `SIMPLE_MIR_SHARD_COUNT`, or unguarded `SIMPLE_FILE_WORKERS=0`) is **forbidden on both pure-Simple and Rust seed unless explicitly approved by the user** with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. Direct single-unit `cc1` emit (no shard pools) requires `SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0`. `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` is an explicit single-process opt-out. Never flip a shared default (config, script-global env, constant) to suit one build; pass the option at the call site with a why-comment. Gap: per-package library archives are not yet the default link input. Runtime proof pending a stage3 binary: `sh scripts/check/check-per-file-overlap-receipt.shs <receipt dir>`. See `doc/07_guide/tooling/bootstrap_options.md` § Default build mode.
 
 ## Single-file `compile` is an AOT input (2026-11-14)
 
@@ -500,7 +500,7 @@ A HIR pool worker's peak is a per-module spike, not a slope: it sits at a floor 
 - Single-worker replay recipe: stop a full-CLI capture run after a few HIR terminals, reuse its `hirchild.*.{cmdline,environ}`, ledger snapshot and HOME (the package index snapshot lives in `$HOME/.cache/simple`), pre-publish foreign claim+terminal rows for every inventory path but the targets, empty HIR cache. The closure request identity binds the binary: capture once per binary.
 - A pool worker's relayed stdout is capped at 1 MiB, so per-module phase marks never reach the coordinator log; read them from a replay.
 - HIR cache entries differ between two runs by lane and frontend exe (line 1 header, line 2 checksum, line 4 parser binding = sha256 over the header). Compare with those three lines removed.
-- On `cc69c198833` the default `--entry-closure` route (unified file-worker pool) fails before HIR with `file not found: --target`; measure the HIR pool with `SIMPLE_FILE_WORKERS=0`.
+- Historical note (`cc69c198833`): the default `--entry-closure` route once failed before HIR with `file not found: --target`; do **not** pass `SIMPLE_FILE_WORKERS=0` for phased HIR/MIR without explicit user approval (`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`).
 - Record: `doc/08_tracking/bug/hir_pool_worker_store_stacked_on_lowering_scope_2026-12-09.md`.
 
 ## HIR loop scratch leaves (2026-12-07)
@@ -538,6 +538,20 @@ Phase 1 skip-fresh (follow-up to #9479): with `SIMPLE_UNIT_ORDER_SKIP_FRESH=1` (
 - phase 1 reads every source;
 - line 271's advice scan runs over all contents;
 - `worker_unit_pick_v1` stats a `.pick`/`.claim` file for each entry that is already taken.
+
+## Cross-job unit resume (2026-12-23, default ON; `SIMPLE_UNIT_RESUME=0` is the kill switch)
+
+Bug `unit_rerun_refronts_cached_units_2026-12-23` (verification pending: no CI rerun yet). A rerun over a restored cache ran the whole frontend for every unit whose objects were already cached, because the object-cache check sits after the frontend and skip-fresh above reads the per-pid `queue-*` ledger that the workflow cache step deletes. `driver_build/unit_resume_record_v1.spl`:
+
+- **Record:** `<ledger root>/unit-resume-v1/<producer>/<key>.done`, one per module, filed by the worker (`native_file_unit_loop_v1.spl`, round finish) only after the unit exited 0 and the module's HIR and MIR rows are PASS. Temp file + rename, no lock. The ledger root is the parent of the `queue-*` directories, so the existing cache save keeps it and no workflow changes.
+- **Key** (`unit_action_key_v1` encoding): producer (`file_worker_inc_producer_v1`: cache scope key + native-build arguments), module path, source digest, the unit-order full-content stamp of every loaded source, and `native_sources_fingerprint` (closure interfaces, also the MIR ledger identity). Any edit in the closure is a miss by design; the pick has no per-module dependency facts to narrow it.
+- **Adoption:** the first unit child sweeps once per HIR ledger before its pick (`driver_source_parse_streaming.spl`). A row is adopted when its record parses, repeats the key, and its object passes `native_mir_shard_sidecar_reason_v1` (capsule receipt) or, without a capsule, hashes to the recorded digest. MIR row first (owner `resume`), then the HIR row. Everything else is picked normally.
+- **All rows complete:** the last row in pick order is left to a normal unit, because only a unit's MIR phase publishes the MIR inventory the link reads.
+- **SMF parts (OutputFormat.Both):** the record holds the part's sha256. The part is stored beside the record only when it is more than the cached object behind its 8-byte header (a manifest, or no object); otherwise adoption re-encodes it from the object and checks the digest. A record is adopted only when it has a part exactly when the build needs one.
+- **Producer directory:** `unit_resume_producer_v1` = frontend/compiler scope + argv without `--threads`/`--jobs`/`-j` + `native_build_object_producer_identity` + the module environment fingerprint (minus `SIMPLE_SCV_INVENTORY_GENERATION`, `SIMPLE_SCV_SOURCE_INVENTORY_DIGEST`, `SIMPLE_NATIVE_BUILD_THREADS`, `SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY`). So `SIMPLE_NATIVE_CPU`, `SIMPLE_BOOTSTRAP_SKIP_MIR_OPT` and the other codegen variables miss. If any part is unavailable, resume is off for that build. Host CPU is not a part, so resume is off for the two builds that depend on it: `SIMPLE_NATIVE_CPU=native`, and a CPU set without `SIMPLE_NATIVE_BUILD_TARGET` (host AVX2 path). The coordinator prints `[file-worker] unit resume on producer=… scope=… object=… environment=…` or `unit resume off (<reason>)` once per pool; compare the digests between two jobs to find which part moved.
+- **Race rule:** the sweep takes a row's `.pick` lease (under the sweeping unit's owner, `worker_unit_pick_take_v1`) before any claim, and releases it if the row stays unadopted. A row another unit holds is never adopted.
+- **Not carried:** TLDR summaries and the parser-bound `.hirkey` row (a later unit treats an adopted import like any import without them).
+- Spec: `test/01_unit/compiler/driver/unit_resume_record_spec.spl`. It runs on the interpreter; the compiled path needs a compiler built from the change (not yet done, see the bug record).
 
 ## Tuple-returning runtime externs (2026-11-15)
 
@@ -708,3 +722,25 @@ Traps:
   348 in boot-s6 were `untyped-fn` (return type inferred from the body; not closable with a `pass` stub).
 - Bug: `doc/08_tracking/bug/compiler_cli_native_build_interface_load_2026-12-17.md`. Probe:
   `test/01_unit/compiler/driver/hir_interface_load_probe.spl` (modes full/split/measure/diff/import).
+
+## Type inference registers facts: scope it with a module batch (2026-12-24)
+
+- The trait solver writes reverse-reference facts into process-wide lists. A transient scope around type
+  inference needs `reverse_reference_module_begin_v1`, seal before scope end, publish after, abort on rerun.
+  Without it the cache save read freed texts: simple-p3 crashed in 10 of 20 one-module builds.
+- `[reverse-reference] WARNING registration inside a transient scope` prints family, source and the last named
+  scope (`reverse_reference_note_scope_v1`; an unnamed scope shows the one before it). That scope lacks the batch.
+  The build stays correct, but every family counts as incomplete and more is rebuilt.
+- Never fill a module-level list or dictionary while a transient scope may be open. A new array, `push` and an
+  index store all allocate in that scope. `remove` is safe: it only moves slots. Otherwise pause and promote. Record: `doc/08_tracking/bug/db/typecheck_scope_leaves_freed_unit_queues_2026-12-24.sdn`.
+- Record: `doc/08_tracking/bug/db/native_build_reverse_reference_facts_freed_with_typecheck_scope_2026-12-24.sdn`.
+
+## Neither `push` nor an index store promotes (2026-12-24)
+
+- Native code makes a new text object for the slot of a list or dictionary, also when a stored text is written
+  back. In an open transient scope that object belongs to the scope, even if the container lives as long as the
+  process. `remove` only moves slots.
+- A process-wide table therefore takes entries only outside a scope (`span_intern_v1.spl`), or its owner
+  promotes it after pause. A paused scope cannot be resumed.
+- A freed key is not just a miss: a new copy of the same text can get its address, and the lookup then succeeds.
+- Record: `doc/08_tracking/bug/db/span_intern_path_freed_with_transient_scope_2026-12-24.sdn`.

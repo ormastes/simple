@@ -1,0 +1,31 @@
+# @cover src/compiler_rust/compiler/src/interpreter_extern/posix_abi.rs
+# @cover src/compiler_rust/compiler/src/interpreter_extern/file_io.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: Linux mkdirat extern and empty-leaf file_lock work in seed interpreter
+
+Bug: seed_interp_mkdirat_extern_missing_2026-12-23
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_lock, file_unlock, file_read_under_root_bytes}
+use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+@when(os="linux"):
+describe "seed interpreter mkdirat extern reproducer":
+    it "stages private subdirectories via mkdirat and keeps .publication.lock empty under file_lock":
+        val root = secure_temp_dir(get_temp_dir().replace("\\", "/"), ".simple-mkdirat-repro-").unwrap()
+        var anchor = retained_directory_open_trusted_v1(root).unwrap()
+        var public_owner = anchor.stage_directory_v1("public", true).unwrap()
+        expect(public_owner.stage_file_identified_v1(".publication.lock", []).is_ok()).to_be(true)
+        val lock_path = root + "/public/.publication.lock"
+        val first = file_lock(lock_path, 0)
+        expect(first >= 0).to_be(true)
+        val contended = file_lock(lock_path, 0)
+        expect(contended).to_equal(-1)
+        expect(file_unlock(first)).to_be(true)
+        val lock_bytes = file_read_under_root_bytes(root + "/public", ".publication.lock", 1024).unwrap()
+        expect(lock_bytes.len()).to_equal(0)
+        expect(public_owner.close()).to_be(true)
+        expect(anchor.close()).to_be(true)
+@end

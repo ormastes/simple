@@ -1,0 +1,190 @@
+"""
+Purpose: Pin which styled boxes take the plain colour path, and that the path
+paints what the general box path paints.
+
+The browser emits about 170 properties per box, nearly all at their initial
+value. The general path looks up some 40 keys, one scan each, so a list page
+spent 147 ms of an 8K frame on 258 boxes that only fill a colour. One pass
+over the properties now recognises such a box.
+Audience: Engine2D / Draw IR maintainers.
+"""
+
+"""
+Traceability: REQ-ENGINE2D-PLAIN-COLOUR-BOX-001 — a box is filled directly only when no property can paint anything else, and its pixels equal the general path's.
+"""
+# @tag: unit, ui, draw_ir, engine2d
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects.spl 1%
+use std.spec.*
+use common.ui.draw_ir.{DrawIrRect, DrawIrStyleProp, draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, draw_ir_no_rect, draw_ir_rect, draw_ir_rect_bounds}
+use common.ui.draw_ir_device_scale.{draw_ir_composition_at_device_scale}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition_with_images}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_draw_ir_box_is_plain_colour}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val W: i32 = 40
+val H: i32 = 24
+val PAPER: u32 = 0xfff4f6fbu32
+
+fn prop(key: text, value: text) -> DrawIrStyleProp:
+    DrawIrStyleProp(key: key, value: value)
+
+# What the browser emits for an undecorated list item, less repeats of a kind.
+fn list_item_style() -> [DrawIrStyleProp]:
+    [prop("background-gradient-stop-count", "0"), prop("background-gradient-stops", ""),
+     prop("background-gradient-angle-deg", "180"), prop("background-gradient-is-radial", "0"),
+     prop("tag", "li"), prop("display", "block"), prop("background-clip", "border-box"),
+     prop("background-attachment", "scroll"), prop("background-repeat", "repeat"),
+     prop("background-size-width", "0"), prop("background-position-x", "-1000"),
+     prop("background-position-y", "-1000"), prop("background-color", "4292929535"),
+     prop("background-image", "none"), prop("background-origin", "padding-box"),
+     prop("box-shadow", "none"), prop("box-shadow-layer-count", "0"),
+     prop("box-shadow-blur-radius", "0"), prop("backdrop-filter", "none"),
+     prop("backdrop-filter-capability", "not-requested"), prop("color", "4278190080"),
+     prop("font-size", "16"), prop("right", "-1"), prop("bottom", "-1"),
+     prop("border-collapse", "separate"), prop("border-spacing", "0px"),
+     prop("transform-box", "border-box"), prop("box-geometry-unresolved", "false"),
+     prop("padding-left", "0"), prop("border-left-width", "0"), prop("border-left-style", "none"),
+     prop("border-radius", "0"), prop("border-top-left-radius", "0"),
+     prop("border-top-right-radius", "0"), prop("border-bottom-right-radius", "0"),
+     prop("border-bottom-left-radius", "0"), prop("border-top-width", "0"),
+     prop("border-right-width", "0"), prop("border-bottom-width", "0"),
+     prop("border-top-color", "0"), prop("outline-width", "0"), prop("outline-color", "0"),
+     prop("outline-offset", "0"), prop("box-shadow-layer-schema", "web-box-shadow-layers-v1")]
+
+fn with_prop(style: [DrawIrStyleProp], key: text, value: text) -> [DrawIrStyleProp]:
+    var out: [DrawIrStyleProp] = []
+    for p in style:
+        if p.key != key:
+            out.push(p)
+    out.push(prop(key, value))
+    out
+
+fn painted(style: [DrawIrStyleProp], x: i32, y: i32, w: i32, h: i32, color: u32) -> [u32]:
+    painted_clipped(style, x, y, w, h, color, draw_ir_no_rect(), 1)
+
+# A surface of W x H device px at any scale: the page is W/scale x H/scale.
+fn painted_clipped(style: [DrawIrStyleProp], x: i32, y: i32, w: i32, h: i32, color: u32, clip: DrawIrRect, scale: i32) -> [u32]:
+    val pw = W / scale
+    val ph = H / scale
+    var box = draw_ir_rect("box", x, y, w, h, color)
+    box.computed_style = style
+    box.clip_rect = clip
+    val page = draw_ir_composition("plain-box", "plain-box-scene", "cpu", [
+        draw_ir_batch("root", "cpu", draw_ir_embedding_config("s", "root", 0, 0, pw, ph, 0, 1000, true), [
+            draw_ir_rect("paper", 0, 0, pw, ph, PAPER), box])])
+    val scene = if scale == 1: page else: draw_ir_composition_at_device_scale(page, scale)
+    var engine = Engine2D.create_with_backend(W, H, "software")
+    val result = engine2d_draw_ir_adv_composition_with_images(engine, scene, false, [])
+    expect(result.skipped_command_count).to_equal(0)
+    result.pixels
+
+fn different(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() != (W * H).to_i64():
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+fn ink(px: [u32]) -> i64:
+    var n: i64 = 0
+    for p in px:
+        if p != PAPER:
+            n = n + 1
+    n
+
+describe "A styled Draw IR box":
+    it "is a plain colour when every property is at its initial value":
+        expect(engine2d_draw_ir_box_is_plain_colour(list_item_style())).to_equal(true)
+
+    it "is not a plain colour once any painting property is set":
+        val active = [
+            ["dash-runs", "0,0,4,4278190080"], ["text-clip-key", "k1"],
+            ["wm-material-request", "window-surface-glass"],
+            ["background-clip", "padding-box"], ["background-clip", "content-box"],
+            ["background-image", "linear-gradient(4294901760,4278190335)"],
+            ["background-gradient-stop-count", "2"],
+            ["background-gradient-stops", "4294901760,4278190335,0,1000"],
+            ["background-gradient-layer-geometry", "0,0,1024,1024"],
+            ["background-gradient-layer-geometry", "0"], ["background-gradient-layer-geometry", "none"],
+            ["background-gradient-layer-clip-radii", "0"], ["background-gradient-layer-clip-radii", "none"],
+            ["dash-runs", "0"], ["text-clip-key", "none"],
+            ["background-gradient-layer-stops", "L:1,2:0,1000"],
+            ["background-gradient-layer-clip-radii", "4,4,4,4"],
+            ["background-gradient-radial-geometry", "1,1,1,1,0,0,1,1"],
+            ["border-top-width", "1"], ["border-right-width", "1"],
+            ["border-bottom-width", "1"], ["border-left-width", "1"],
+            ["border-radius", "4"], ["border-top-left-radius", "4"],
+            ["border-top-right-radius", "4"], ["border-bottom-right-radius", "4"],
+            ["border-bottom-left-radius", "4"], ["outline-width", "2"],
+            ["box-shadow", "2px 2px 4278190080"], ["box-shadow-blur-radius", "3"],
+            ["box-shadow-layer-count", "1"], ["box-shadow-layer-0-kind", "outer"],
+            ["box-shadow-layer-schema", "other"], ["backdrop-filter", "blur(4px)"],
+            ["backdrop-filter-blur-milli", "4000"],
+            ["backdrop-filter-capability", "engine2d-cpu-composited-material-v1"],
+            ["border-unknown-future-key", "1"], ["background-unknown-future-key", "1"]]
+        var accepted = ""
+        for pair in active:
+            if engine2d_draw_ir_box_is_plain_colour(with_prop(list_item_style(), pair[0], pair[1])):
+                accepted = accepted + " " + pair[0]
+        expect(accepted).to_equal("")
+
+    it "paints the pixels of the general path":
+        # The general path reads no such key, so it only turns the plain path off.
+        val general = with_prop(list_item_style(), "wm-general-path", "1")
+        expect(engine2d_draw_ir_box_is_plain_colour(general)).to_equal(false)
+        for color in [0xffe0e7ffu32, 0x80ff0000u32, 0x01ff0000u32, 0x00ff0000u32]:
+            for r in [[3, 2, 30, 9], [-5, -4, 20, 12], [30, 18, 25, 20], [6, 6, 0, 5], [0, 0, 40, 24]]:
+                val plain = painted(list_item_style(), r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32, color)
+                val full = painted(general, r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32, color)
+                expect(different(plain, full)).to_equal(0)
+
+        step("and those pixels are the colour over the box only")
+        val px = painted(list_item_style(), 3, 2, 30, 9, 0xffe0e7ffu32)
+        expect(px[2 * 40 + 3]).to_equal(0xffe0e7ffu32)
+        expect(px[10 * 40 + 32]).to_equal(0xffe0e7ffu32)
+        expect(px[2 * 40 + 2]).to_equal(PAPER)
+        expect(px[11 * 40 + 3]).to_equal(PAPER)
+
+    it "paints the pixels of the general path for negative sizes, clips and device scales":
+        val general = with_prop(list_item_style(), "wm-general-path", "1")
+        for color in [0xffe0e7ffu32, 0x80ff0000u32]:
+            step("a box of negative size paints nothing")
+            for r in [[10, 8, -6, 5], [10, 8, 6, -5], [10, 8, -6, -5]]:
+                val plain = painted(list_item_style(), r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32, color)
+                val full = painted(general, r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32, color)
+                expect(different(plain, full)).to_equal(0)
+                expect(ink(plain)).to_equal(0)
+            step("a clip_rect cuts the fill, or removes it")
+            for c in [[8, 4, 10, 3, 30], [0, 0, 12, 24, 81], [35, 20, 5, 4, 0]]:
+                val clip = draw_ir_rect_bounds(c[0] as i32, c[1] as i32, c[2] as i32, c[3] as i32)
+                val plain = painted_clipped(list_item_style(), 3, 2, 30, 9, color, clip, 1)
+                val full = painted_clipped(general, 3, 2, 30, 9, color, clip, 1)
+                expect(different(plain, full)).to_equal(0)
+                expect(ink(plain)).to_equal(c[4])
+            step("device scale 2 and 4")
+            for k in [2, 4]:
+                val clip = draw_ir_rect_bounds(2, 1, 5, 3)
+                val plain = painted_clipped(list_item_style(), 1, 1, 7, 4, color, draw_ir_no_rect(), k as i32)
+                val full = painted_clipped(general, 1, 1, 7, 4, color, draw_ir_no_rect(), k as i32)
+                expect(different(plain, full)).to_equal(0)
+                expect(ink(plain)).to_equal(28 * k * k)
+                val plain_cut = painted_clipped(list_item_style(), 1, 1, 7, 4, color, clip, k as i32)
+                val full_cut = painted_clipped(general, 1, 1, 7, 4, color, clip, k as i32)
+                expect(different(plain_cut, full_cut)).to_equal(0)
+                expect(ink(plain_cut)).to_equal(15 * k * k)
+
+    it "still paints a border and a rounded corner":
+        val plain = painted(list_item_style(), 3, 2, 30, 9, 0xffe0e7ffu32)
+        val bordered = with_prop(with_prop(list_item_style(), "border-top-width", "2"), "border-top-color", "4278190080")
+        expect(painted(bordered, 3, 2, 30, 9, 0xffe0e7ffu32)[2 * 40 + 10]).to_equal(0xff000000u32)
+        var rounded = list_item_style()
+        for corner in ["border-radius", "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]:
+            rounded = with_prop(rounded, corner, "4")
+        val round_px = painted(rounded, 3, 2, 30, 9, 0xffe0e7ffu32)
+        expect(round_px[2 * 40 + 3]).to_equal(PAPER)
+        expect(round_px[6 * 40 + 10]).to_equal(0xffe0e7ffu32)
+        expect(different(round_px, plain) > 0).to_equal(true)

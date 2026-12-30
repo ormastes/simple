@@ -66,7 +66,6 @@ jobs:
               {"platform": "linux-aarch64", "os": "ubuntu-24.04-arm", "threads": 4, "selfhost_threads": 2, "mem_reserve_bytes": 1073741824},
               {"platform": "linux-riscv64", "os": "ubuntu-24.04", "threads": 4, "selfhost_threads": 1, "mem_reserve_bytes": 1073741824},
               {"platform": "darwin-arm64", "os": "macos-15", "threads": 3, "selfhost_threads": 1, "mem_reserve_bytes": 536870912},
-              {"platform": "darwin-x86_64", "os": "macos-15-intel", "threads": 4, "selfhost_threads": 2, "mem_reserve_bytes": 1073741824},
               {"platform": "windows-x86_64", "os": "windows-2025", "threads": 4, "selfhost_threads": 2, "mem_reserve_bytes": 1073741824},
               {"platform": "windows-x86_64-msvc", "os": "windows-2025", "threads": 4, "selfhost_threads": 1, "mem_reserve_bytes": 1073741824},
           ]
@@ -102,7 +101,7 @@ jobs:
     # Whole-platform CI tier policy (config/ci_platform_tiers.sdn):
     # Stable (blocking): linux-x86_64, linux-aarch64, darwin-arm64,
     # windows-x86_64, windows-x86_64-msvc.
-    # Experimental (continue-on-error: true): linux-riscv64, darwin-x86_64.
+    # Experimental (continue-on-error: true): linux-riscv64.
     continue-on-error: ${{ !(matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64' || matrix.platform == 'darwin-arm64' || matrix.platform == 'windows-x86_64' || matrix.platform == 'windows-x86_64-msvc') }}
     strategy:
       fail-fast: false
@@ -391,8 +390,9 @@ jobs:
           echo 0 | sudo tee /proc/sys/kernel/core_uses_pid
       - name: Install LLVM (macOS)
         if: steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'darwin-')
+        timeout-minutes: 20
         run: |
-          brew install llvm
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
           prefix=$(brew --prefix llvm)
           echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
           echo "$prefix/bin" >> "$GITHUB_PATH"
@@ -487,8 +487,12 @@ jobs:
           SIMPLE_HOST_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: ${{ matrix.mem_reserve_bytes }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: ${{ matrix.os != 'macos-15' && '12582912' || '' }}
           SIMPLE_CACHE_MAX_BYTES: 12884901888
           SIMPLE_NATIVE_FILE_TIMING: 1
+          # fresh rebuilds phase 1 from this commit. The MSVC lane may not use
+          # the seed, so it keeps climbing from its published RC.
+          PHASE_LADDER_FIRST_COMPILER: ${{ inputs.fresh && matrix.platform != 'windows-x86_64-msvc' && 'seed' || 'auto' }}
           WINDOWS_CRASH_CAPTURE_REQUESTED: ${{ inputs.windows_crash_capture }}
         run: |
           if [ "${{ matrix.platform }}" = windows-x86_64 ]; then
@@ -530,6 +534,8 @@ jobs:
             # supervisor reaps them and retains a receipt on timeout.
             # The existing host memory/disk floors still request early cleanup.
             mem_log=build/ladder/evidence/mem.log
+            progress_window_bytes=2097152
+            hir_progress_pattern='done=[0-9]* total=[0-9]*'
             floor_kb=${LADDER_MEM_FLOOR_KB:-1572864}
             # Root fs floor: leaves room for the artifact steps to stage uploads.
             disk_floor_kb=${LADDER_DISK_FLOOR_KB:-2097152}
@@ -631,8 +637,13 @@ jobs:
                 memp60=$(awk '/^full/{print $3}' /proc/pressure/memory 2>/dev/null | cut -d= -f2)
                 psi60=${memp60%%.*}; psi60=${psi60:-0}
                 swap_used=$((stotal - sfree))
-                unit=$(tail -c 2097152 build/ladder/evidence/step.log 2>/dev/null | grep -ao '^\[unit-tldr\] unit=[^ ]*' | tail -1 | cut -d= -f2)
-                line="$(date -u +%H:%M:%S) root_free_kb=$root_free mnt_free_kb=${mnt_free:-0} swap_used_kb=$swap_used load=$load io_full_avg10=$iop cpu_some_avg10=$cpup mem_full_avg10=$memp10 mem_full_avg60=$memp60 unit=$unit avail_kb=$avail swapfree_kb=$sfree build_rss_kb=$rss build_swap_kb=$swp peak_rss_kb=$peak_rss peak_swap_kb=$peak_swap min_headroom_kb=$min_avail top=[$top] hir=$(grep -o 'done=[0-9]* total=[0-9]*' build/ladder/evidence/step.log 2>/dev/null | tail -1)"
+                unit=$(tail -c "$progress_window_bytes" build/ladder/evidence/step.log 2>/dev/null | grep -ao '^\[unit-tldr\] unit=[^ ]*' | tail -1 | cut -d= -f2)
+                sample_time=$(date -u +%H:%M:%S)
+                # Quiet phases can leave the last HIR progress token before the suffix.
+                if ! hir=$(tail -c "$progress_window_bytes" build/ladder/evidence/step.log 2>/dev/null | grep -o "$hir_progress_pattern" 2>/dev/null | tail -1) || [ -z "$hir" ]; then
+                  hir=$(grep -o "$hir_progress_pattern" build/ladder/evidence/step.log 2>/dev/null | tail -1)
+                fi
+                line="$sample_time root_free_kb=$root_free mnt_free_kb=${mnt_free:-0} swap_used_kb=$swap_used load=$load io_full_avg10=$iop cpu_some_avg10=$cpup mem_full_avg10=$memp10 mem_full_avg60=$memp60 unit=$unit avail_kb=$avail swapfree_kb=$sfree build_rss_kb=$rss build_swap_kb=$swp peak_rss_kb=$peak_rss peak_swap_kb=$peak_swap min_headroom_kb=$min_avail top=[$top] hir=$hir"
                 echo "$line" >> "$mem_log"
                 { echo "=== $(date -u +%H:%M:%S)"; cat /proc/meminfo; df -h / /mnt 2>/dev/null || df -h /; } >> build/ladder/evidence/meminfo.log
                 echo "[mem] $line"
@@ -931,13 +942,13 @@ jobs:
         id: handoffs
         if: always() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_safe != 'false' && (!startsWith(matrix.platform, 'windows-') || steps.climb.outcome == 'success')
         env:
-          PLATFORM: ${{ matrix.platform }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
         run: |
           available=false
           exe=
-          case "$PLATFORM" in windows-*) exe=.exe ;; esac
+          case "$TARGET_PLATFORM" in windows-*) exe=.exe ;; esac
           for phase in 1 2 3 4; do
-            dir="build/ladder/out/$PLATFORM-p$phase"
+            dir="build/ladder/out/$TARGET_PLATFORM-p$phase"
             if [ -f "$dir/PHASE" ] && [ "$(cat "$dir/PHASE")" = "$phase" ] && [ -s "$dir/simple$exe" ]; then
               available=true
             fi
@@ -1013,10 +1024,11 @@ jobs:
           SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: 536870912
           SIMPLE_NATIVE_FILE_TIMING: 1
+          PHASE_LADDER_FIRST_COMPILER: ${{ inputs.fresh && 'seed' || 'auto' }}
         with:
           usesh: true
           mem: 12288
-          envs: GH_TOKEN BUILD_JOBS PHASE_LADDER_SELFHOST_THREADS CARGO_BUILD_JOBS SIMPLE_HOST_MAX_THREADS SIMPLE_HOST_MAX_BUILD_JOBS SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS SIMPLE_BUILD_MEMORY_RESERVE_BYTES SIMPLE_NATIVE_FILE_TIMING
+          envs: GH_TOKEN BUILD_JOBS PHASE_LADDER_SELFHOST_THREADS CARGO_BUILD_JOBS SIMPLE_HOST_MAX_THREADS SIMPLE_HOST_MAX_BUILD_JOBS SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS SIMPLE_BUILD_MEMORY_RESERVE_BYTES SIMPLE_NATIVE_FILE_TIMING PHASE_LADDER_FIRST_COMPILER
           prepare: |
             pkg install -y bash curl git gmake pkgconf zstd llvm gh
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none

@@ -327,43 +327,50 @@ describe "native typed bool? / f64? Optional interpolation (TODO 889)":
 
 val PT = "struct Pt:\n    x: i64\n    y: i64\nclass Bx:\n    v: i64\n"
 
-fn renders_nominal_option(src: text, label: text, bare: bool) -> bool:
-    """A struct / class Optional (TODO 889 P1): presence from rt_is_none (the
-    `== None` predicate), and the Some arm renders the constant nominal label
-    (`<Pt>` / `<object>`, the interpreter's text) without ever reading the
-    payload. The tuple render read fields off the Option word: `(false, )`
-    when present, SIGSEGV when absent."""
+fn record_helper_calls(lst: [text], prefix: text) -> i64:
+    """Calls to a shared `__record_to_text_<Name>_*` render function."""
+    var n = 0
+    for x in lst:
+        if x.starts_with(prefix):
+            n = n + 1
+    n
+
+fn renders_nominal_option(src: text, prefix: text, bare: bool) -> bool:
+    """A struct / class Optional (Decision 2026-12-26): presence from
+    rt_is_none (the `== None` predicate), and the Some arm unwraps and calls
+    the shared `__record_to_text_<Name>_*` value formatter without touching
+    the payload when None."""
     val s = shape_of(src)
     if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
         return false
     if count_of(s.callees, "rt_is_none") != 1 or count_of(s.callees, "rt_raw_bool_to_string") != 0:
         return false
-    if count_of(s.strings, label) != 1 or count_of(s.strings, "(") != 0:
+    if record_helper_calls(s.callees, prefix) != 1:
         return false
     if bare: renders_bare(s) else: renders_option_form(s)
 
 describe "native struct / class Optional interpolation (TODO 889 P1)":
     it "renders a Pt? parameter bare by presence":
-        expect(renders_nominal_option(PT + "fn f(p: Pt?) -> text:\n    \"x={{p}}\"\n", "<Pt>", true)).to_equal(true)
+        expect(renders_nominal_option(PT + "fn f(p: Pt?) -> text:\n    \"x={{p}}\"\n", "__record_to_text_Pt_", true)).to_equal(true)
 
     it "renders a Pt? parameter in the Option form":
-        expect(renders_nominal_option(PT + "fn f(p: Pt?) -> text:\n    \"x={{p:?}}\"\n", "<Pt>", false)).to_equal(true)
+        expect(renders_nominal_option(PT + "fn f(p: Pt?) -> text:\n    \"x={{p:?}}\"\n", "__record_to_text_Pt_", false)).to_equal(true)
 
     it "renders an absent Bx? local without reading its payload":
-        expect(renders_nominal_option(PT + "fn f(a: text) -> text:\n    val c: Bx? = None\n    \"x={{c}}\"\n", "<object>", true)).to_equal(true)
+        expect(renders_nominal_option(PT + "fn f(a: text) -> text:\n    val c: Bx? = None\n    \"x={{c}}\"\n", "__record_to_text_Bx_", true)).to_equal(true)
 
     it "renders a d.get(k) over a struct by presence":
-        expect(renders_nominal_option(PT + "fn f(a: text) -> text:\n    var d: Dict<text, Pt> = {}\n    \"x={{d.get(a):?}}\"\n", "<Pt>", false)).to_equal(true)
+        expect(renders_nominal_option(PT + "fn f(a: text) -> text:\n    var d: Dict<text, Pt> = {}\n    \"x={{d.get(a):?}}\"\n", "__record_to_text_Pt_", false)).to_equal(true)
 
-    it "renders a generic struct as its bare name":
+    it "renders a generic struct via its shared value formatter":
         val s = shape_of("struct Gb<T>:\n    v: T\nfn f(g: Gb<i64>) -> text:\n    \"x={{g}}\"\n")
         expect(s.errors).to_equal(0)
-        expect(count_of(s.strings, "<Gb>")).to_equal(1)
+        expect(record_helper_calls(s.callees, "__record_to_text_Gb_")).to_equal(1)
 
-    it "renders a plain struct as its label, like the interpreter":
+    it "renders a plain struct via its shared value formatter":
         val s = shape_of(PT + "fn f(p: Pt) -> text:\n    \"x={{p}}\"\n")
         expect(s.errors).to_equal(0)
-        expect(count_of(s.strings, "<Pt>")).to_equal(1)
+        expect(record_helper_calls(s.callees, "__record_to_text_Pt_")).to_equal(1)
 
 val EN = "enum Color:\n    Red\n    Green\nenum Shape:\n    Circle(r: i64)\n    Dot\n"
 
@@ -499,9 +506,11 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(count_of(s.helper_callees, "rt_char_from_code")).to_equal(1)
         expect(count_of(s.helper_callees, "rt_is_none")).to_equal(1)
         expect(count_of(s.helper_strings, "Option::None")).to_equal(1)
-        expect(count_of(s.helper_callees, "rt_to_string")).to_equal(2)
-        expect(count_of(s.helper_strings, "<tuple>")).to_equal(1)
-        expect(count_of(s.helper_strings, "<dict>")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_to_string")).to_equal(3)
+        expect(count_of(s.helper_strings, "<tuple>")).to_equal(0)
+        expect(count_of(s.helper_strings, "<dict>")).to_equal(0)
+        expect(count_of(s.helper_strings, "(")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_be_greater_than(1)
 
     it "renders f64 / bool / narrow int / nested / byte array payload slots":
         val s = shape_of(ARRS + "fn f(a: Arrs) -> text:\n    \"x={{a}}\"\n")
@@ -526,7 +535,7 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(count_of(s.helper_callees, "rt_raw_f32_to_string")).to_equal(1)
         expect(count_of(s.helper_callees, "rt_typed_words_u64_at")).to_equal(1)
         expect(count_of(s.helper_callees, "rt_raw_u64_to_string")).to_equal(1)
-        expect(count_of(s.helper_strings, "<Pt>")).to_equal(1)
+        expect(record_helper_calls(s.helper_callees, "__record_to_text_Pt_")).to_equal(1)
         expect(count_of(s.helper_strings, "Option::None")).to_equal(1)
 
     it "renders a nested [[char]] slot through nested element loops":
@@ -542,11 +551,13 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(count_of(s.helper_strings, "<?>")).to_equal(1)
         expect(count_of(s.helper_callees, "rt_array_len")).to_equal(0)
 
-    it "renders a Result payload slot as the interpreter's <result> label":
+    it "renders a Result payload slot by its variant and payload (Decision 2026-12-26)":
         val s = shape_of("enum Rs:\n    R(r: Result<i64, text>)\nfn f(x: Rs) -> text:\n    \"{{x}}\"\n")
         expect(s.errors).to_equal(0)
         expect(count_of(s.helper_strings, "<?>")).to_equal(0)
-        expect(count_of(s.helper_strings, "<result>")).to_equal(1)
+        expect(count_of(s.helper_strings, "<result>")).to_equal(0)
+        expect(count_of(s.helper_strings, "Result::Ok(")).to_equal(1)
+        expect(count_of(s.helper_strings, "Result::Err(")).to_equal(1)
 
     it "keeps a wider-than-64-bit int array slot on <?> (no lossless box)":
         expect(array_slot_self_describing(HirTypeKind.Int(64, true))).to_equal(true)
@@ -656,13 +667,13 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(count_of(s.helper_callees, "rt_to_string")).to_equal(1)
         expect(count_of(s.helper_strings, "Poly::Of(")).to_equal(1)
         expect(count_of(s.helper_strings, "<?>")).to_equal(0)
-        # A record element has no runtime name: rendered element by element
-        # as its `<Pt>` label, nothing registered.
+        # A record element renders element by element through its shared
+        # `__record_to_text_Pt_*` value formatter, nothing registered.
         val r = shape_of(PT + "enum Bag:\n    Of(ps: [Pt])\nfn f(b: Bag) -> text:\n    \"{{b}}\"\n")
         expect(r.errors).to_equal(0)
         expect(count_of(r.helper_callees, "rt_enum_register_renderer")).to_equal(0)
         expect(count_of(r.helper_strings, "<?>")).to_equal(0)
-        expect(count_of(r.helper_strings, "<Pt>")).to_equal(1)
+        expect(record_helper_calls(r.helper_callees, "__record_to_text_Pt_")).to_equal(1)
 
     it "renders self-describing array, dict, and tuple T instantiations (TODO 1007 a)":
         val arr_s = shape_of(HOLD + "fn f(h: Hold<[i64]>) -> text:\n    \"{{h}}\"\n")
@@ -672,17 +683,20 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(count_of(arr_s.helper_callees, "rt_to_string")).to_equal(1)
         val dict_s = shape_of(HOLD + "fn f(h: Hold<Dict<text, i64>>) -> text:\n    \"{{h}}\"\n")
         expect(dict_s.errors).to_equal(0)
-        expect(count_of(dict_s.helper_strings, "<dict>")).to_equal(1)
+        expect(count_of(dict_s.helper_strings, "<dict>")).to_equal(0)
+        expect(count_of(dict_s.helper_callees, "rt_to_string")).to_equal(1)
         expect(count_of(dict_s.helper_strings, "<?>")).to_equal(0)
         val tup_s = shape_of(HOLD + "fn f(h: Hold<(i64, i64)>) -> text:\n    \"{{h}}\"\n")
         expect(tup_s.errors).to_equal(0)
-        expect(count_of(tup_s.helper_strings, "<tuple>")).to_equal(1)
+        expect(count_of(tup_s.helper_strings, "<tuple>")).to_equal(0)
+        expect(count_of(tup_s.helper_strings, "(")).to_equal(1)
+        expect(count_of(tup_s.helper_callees, "rt_raw_i64_to_string")).to_equal(2)
         expect(count_of(tup_s.helper_strings, "<?>")).to_equal(0)
         # A record-array instantiation renders element by element.
         val rec_s = shape_of(HOLD + PT + "fn f(h: Hold<[Pt]>) -> text:\n    \"{{h}}\"\n")
         expect(rec_s.errors).to_equal(0)
         expect(count_of(rec_s.helper_strings, "<?>")).to_equal(0)
-        expect(count_of(rec_s.helper_strings, "<Pt>")).to_equal(1)
+        expect(record_helper_calls(rec_s.helper_callees, "__record_to_text_Pt_")).to_equal(1)
         expect(count_of(rec_s.helper_callees, "rt_array_len")).to_equal(1)
 
     it "renders an i64? T instantiation in its Option form (TODO 1007 a)":
@@ -699,11 +713,13 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(count_of(txt_s.helper_strings, "<?>")).to_equal(0)
         expect(count_of(txt_s.helper_strings, "Option::None")).to_equal(1)
 
-    it "renders a Result T instantiation as the <result> label (TODO 1007 a)":
+    it "renders a Result T instantiation by its variant and payload (Decision 2026-12-26)":
         val res_s = shape_of(HOLD + "fn f(h: Hold<Result<i64, text>>) -> text:\n    \"{{h}}\"\n")
         expect(res_s.errors).to_equal(0)
         expect(count_of(res_s.helper_strings, "<?>")).to_equal(0)
-        expect(count_of(res_s.helper_strings, "<result>")).to_equal(1)
+        expect(count_of(res_s.helper_strings, "<result>")).to_equal(0)
+        expect(count_of(res_s.helper_strings, "Result::Ok(")).to_equal(1)
+        expect(count_of(res_s.helper_strings, "Result::Err(")).to_equal(1)
 
     it "renders a [char] T instantiation element by element (TODO 1007 a)":
         val arr_s = shape_of(HOLD + "fn f(h: Hold<[char]>) -> text:\n    \"{{h}}\"\n")
@@ -736,11 +752,14 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(s.errors).to_equal(0)
         expect(count_of(s.strings, "<Result>")).to_equal(0)
 
-    it "leaves a plain Result on its previous lowering":
+    it "renders a plain Result by its variant and payload":
         val s = shape_of("fn f(r: Result<i64, text>) -> text:\n    \"x={{r}}\"\n")
         expect(s.errors).to_equal(0)
         expect(count_of(s.strings, "<Result>")).to_equal(0)
-        expect(s.callees.join(" ")).to_equal(TEXT_PLAIN)
+        expect(count_of(s.labels, "interp_result_ok")).to_equal(1)
+        expect(count_of(s.labels, "interp_result_err")).to_equal(1)
+        expect(count_of(s.callees, "rt_enum_discriminant")).to_equal(1)
+        expect(count_of(s.callees, "rt_raw_i64_to_string")).to_equal(1)
 
 describe "non-Optional interpolation keeps its lowering":
     it "an if-val binder renders as the plain int":
@@ -840,7 +859,7 @@ describe "interpreter interpolation of an Optional":
 
     it "prints char / Optional / array / tuple / dict enum payloads (the native oracle)":
         expect(interp_run_src(PAY + "fn main() -> text:\n    val a = Pay.Ch('z')\n    val b = Pay.Opt(Some(3))\n    val c = Pay.Opt(None)\n    val d = Pay.Arr([1, 2])\n    val e = Pay.Txs([\"p\", \"q\"])\n    \"{{a}} {{b}} {{c}} {{d}} {{e}}\"\n")).to_equal("Pay::Ch(z) Pay::Opt(Option::Some(3)) Pay::Opt(Option::None) Pay::Arr([1, 2]) Pay::Txs([p, q])")
-        expect(interp_run_src(PAY + "fn main() -> text:\n    var m: Dict<text, i64> = {}\n    m[\"k\"] = 1\n    val t = Pay.Tup((1, 2))\n    val d = Pay.Dct(m)\n    \"{{t}} {{d}}\"\n")).to_equal("Pay::Tup(<tuple>) Pay::Dct(<dict>)")
+        expect(interp_run_src(PAY + "fn main() -> text:\n    var m: Dict<text, i64> = {}\n    m[\"k\"] = 1\n    val t = Pay.Tup((1, 2))\n    val d = Pay.Dct(m)\n    \"{{t}} {{d}}\"\n")).to_equal("Pay::Tup(<tuple>) Pay::Dct({{k: 1}})")
 
     it "prints f64 / bool / narrow int / nested / byte array enum payloads (the native oracle)":
         expect(interp_run_src(ARRS + "fn main() -> text:\n    val f = Arrs.F([1.5, 2.0])\n    val b = Arrs.B([true, false])\n    val i = Arrs.I([3, 4])\n    val n = Arrs.N([[1], [2, 3]])\n    val u = Arrs.U([7, 8])\n    \"{{f}} {{b}} {{i}} {{n}} {{u}}\"\n")).to_equal("Arrs::F([1.5, 2.0]) Arrs::B([true, false]) Arrs::I([3, 4]) Arrs::N([[1], [2, 3]]) Arrs::U([7, 8])")

@@ -1,0 +1,58 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native `for x in r` snapshots the list when the body shrinks or replaces it
+
+Reproducer for `native_for_over_list_shrunk_in_body_reads_past_end_2026-12-25`:
+`var r = [1, 2, 3]` with `for x in r: r = [x * 10]` or `r.clear()` in the body
+(and the same over a `mut` parameter) must iterate `1 2 3` rather than reading
+past the end (`1 0 0`).
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_SRC =
+    "fn clear_mut(mut xs: [i64]) -> text:\n" +
+    "    var out: [i64] = []\n" +
+    "    for x in xs:\n" +
+    "        out.push(x)\n" +
+    "        xs.clear()\n" +
+    "    \"\{out[0]\} \{out[1]\} \{out[2]\} len=\{xs.len()\}\"\n" +
+    "fn replace_mut(mut xs: [i64]) -> text:\n" +
+    "    var out: [i64] = []\n" +
+    "    for x in xs:\n" +
+    "        out.push(x)\n" +
+    "        xs = [x * 10]\n" +
+    "    \"\{out[0]\} \{out[1]\} \{out[2]\} final=\{xs[0]\}\"\n" +
+    "fn main() -> i64:\n" +
+    "    var r1 = [1, 2, 3]\n" +
+    "    var s1: [i64] = []\n" +
+    "    for x in r1:\n" +
+    "        s1.push(x)\n" +
+    "        r1 = [x * 10]\n" +
+    "    var r2 = [1, 2, 3]\n" +
+    "    var s2: [i64] = []\n" +
+    "    for x in r2:\n" +
+    "        s2.push(x)\n" +
+    "        r2.clear()\n" +
+    "    var m1 = [1, 2, 3]\n" +
+    "    var m2 = [1, 2, 3]\n" +
+    "    print(\"rebind \{s1[0]\} \{s1[1]\} \{s1[2]\} final=\{r1[0]\}\")\n" +
+    "    print(\"clear \{s2[0]\} \{s2[1]\} \{s2[2]\} len=\{r2.len()\}\")\n" +
+    "    print(\"mut_clear \{clear_mut(m1)\} caller=\{m1.len()\}\")\n" +
+    "    print(\"mut_rebind \{replace_mut(m2)\} caller=\{m2[0]\}\")\n" +
+    "    0\n"
+
+describe "for loop over list shrunk or replaced in body":
+    if host_os() != "linux":
+        skip("iterates snapshot 1 2 3 natively for rebind, clear, and mut params", "the link line uses Linux linker flags")
+    else:
+        it "iterates snapshot 1 2 3 natively for rebind, clear, and mut params":
+            val expected =
+                "rebind 1 2 3 final=30\n" +
+                "clear 1 2 3 len=0\n" +
+                "mut_clear 1 2 3 len=0 caller=0\n" +
+                "mut_rebind 1 2 3 final=30 caller=30\n"
+            expect(native_program_output(REPRO_SRC, "c8_for_shrunk_list_repro")).to_equal(expected)

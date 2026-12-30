@@ -1,0 +1,64 @@
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter rejects assignment to a top-level `val`
+
+Reproducer and prevention for `hir_interpreter_accepts_assignment_to_toplevel_val_2026-12-23`.
+Assigning to an immutable module global (`val`) must fail with
+`cannot assign to immutable module global`, matching MIR lowering and the seed
+interpreter, while preserving assignment to top-level `var`, shadowing locals,
+and in-place container mutation.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_interp(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    val perrs = parser_get_errors()
+    if perrs.len() > 0:
+        return "parse: " + perrs.join("; ")
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(ast)
+    if lowering.errors.len() > 0:
+        return "hir: " + lowering.diagnostic_messages.join("; ")
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "ok:{n}"
+        case Ok(_): "ok:other"
+        case Err(e): "err: " + e.message
+
+describe "HIR interpreter top-level val immutability":
+    it "rejects direct assignment to a top-level val":
+        val src = "val fixed = 1\nfixed = 2\nfixed\n"
+        expect(run_interp(src, "itv_direct")).to_contain("cannot assign to immutable module global 'fixed'")
+
+    it "rejects compound assignment to a top-level val":
+        val src = "val fixed = 1\nfixed += 2\nfixed\n"
+        expect(run_interp(src, "itv_compound")).to_contain("cannot assign to immutable module global 'fixed'")
+
+    it "rejects assignment to a top-level val inside a function":
+        val src = "val fixed = 1\nfn bump():\n    fixed = 2\nbump()\nfixed\n"
+        expect(run_interp(src, "itv_in_fn")).to_contain("cannot assign to immutable module global 'fixed'")
+
+    it "rejects assignment to a top-level val inside a simple while loop":
+        val src = "val fixed = 0\nvar i = 0\nwhile i < 3:\n    fixed += 1\n    i = i + 1\nfixed\n"
+        expect(run_interp(src, "itv_in_loop")).to_contain("cannot assign to immutable module global 'fixed'")
+
+    it "allows assignment and compound assignment to a top-level var":
+        val src = "var count = 1\ncount = 2\ncount += 3\ncount\n"
+        expect(run_interp(src, "itv_var")).to_equal("ok:5")
+
+    it "allows a local var to shadow a top-level val":
+        val src = "val fixed = 1\nfn local_work() -> i64:\n    var fixed = 10\n    fixed = 20\n    fixed\nval total: i64 = local_work() + fixed\ntotal\n"
+        expect(run_interp(src, "itv_shadow")).to_equal("ok:21")
+
+    it "allows in-place element mutation on a top-level val array":
+        val src = "val xs = [1, 2]\nxs[0] = 9\nval first: i64 = xs[0]\nfirst\n"
+        expect(run_interp(src, "itv_array_elem")).to_equal("ok:9")

@@ -11,6 +11,24 @@ use super::memory_warning::{MemoryWarningCode, MemoryWarningCollector};
 /// `jit_failure_must_propagate`), so `simple run` exits non-zero.
 pub const LOWERING_TYPE_ERROR_TAG: &str = "error[E1003]";
 
+/// Shared diagnostic text for unresolved `.is_nil()` calls on ordinary
+/// receivers. Matches pure-Simple `35.semantics/resolve_strategies.spl` and
+/// `50.mir/_MirLoweringExpr/method_calls_literals.spl`.
+pub const IS_NIL_BUILTIN_DIAGNOSTIC: &str =
+    "'is_nil' is not a language builtin; use '== nil' or '.?' instead";
+
+/// Format the compile-time/pre-check error for an unresolved `.is_nil()` call.
+pub fn is_nil_method_error_message(type_name: Option<&str>) -> String {
+    match type_name {
+        Some(ty) => format!(
+            "{LOWERING_TYPE_ERROR_TAG}: unresolved method call: is_nil for type '{ty}' ({IS_NIL_BUILTIN_DIAGNOSTIC})"
+        ),
+        None => format!(
+            "{LOWERING_TYPE_ERROR_TAG}: unresolved method call: is_nil ({IS_NIL_BUILTIN_DIAGNOSTIC})"
+        ),
+    }
+}
+
 /// Explicit type arguments on a value callee: `IDENT<types>(` is always a
 /// generic call, so a comparison chain `a < xs[i] > (c)` reaches the call
 /// path as a generic call on `a`. Shared by HIR lowering and the interpreter
@@ -57,6 +75,11 @@ pub fn value_named_type_arg<'a>(args: &'a [simple_parser::ast::Type], is_value: 
 /// statements that only the interpreter runs (exec_core.rs
 /// `reject_option_vs_bare_eq_in_interpreted_code`).
 pub const OPTION_VS_BARE_EQ_MARKER: &str = "cannot compare an optional `";
+
+/// Marker on the E1003 diagnostic when a primitive scalar value is bound to a
+/// class or struct slot. Shared with `driver/src/exec_core.rs` so the
+/// interpreter pre-check rejects the exact same calls and bindings as the JIT.
+pub const SCALAR_FOR_STRUCT_SLOT_MARKER: &str = "E-SCALAR-FOR-CLASS-ARG";
 
 /// Render the declared-field hint for `CannotInferFieldType`.
 ///
@@ -122,6 +145,15 @@ pub enum LowerError {
         "SIMPLE_JIT_STRICT: no method `{method}` on `Result<..>`; unwrap or match the Result first (e.g. `r.unwrap().{method}(..)` or `match r: Ok(v): ... Err(e): ...`)"
     )]
     ResultMethodNotFound { method: String },
+
+    /// `len(o)` / `o.len()` / `o.length()` directly on an optional `T?` or
+    /// `Option<T>` receiver. Without this check compiled lowering yields silent
+    /// wrong values (raw counts decoded as tagged words or `-1`).
+    /// doc/08_tracking/bug/compiled_optional_len_wrong_value_2026-12-22.md
+    #[error(
+        "SIMPLE_JIT_STRICT: no method `{method}` on `Option<..>`; unwrap or match the Option first (e.g. `o.unwrap().{method}(..)` or `o!.{method}(..)`)"
+    )]
+    OptionMethodNotFound { method: String },
 
     /// An untyped value (unannotated parameter or return) reached a typed use
     /// outside `unsafe` / script mode. A warning by default; an error under

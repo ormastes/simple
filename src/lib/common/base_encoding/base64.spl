@@ -70,7 +70,9 @@ fn _base64_encode_raw(bytes: [u8]) -> [u8]:
     val n = bytes.len()
     if n == 0:
         return []
-    val out_len = ((n + 2) / 3) * 4
+    val groups = n / 3
+    val tail = n % 3
+    val out_len = groups * 4 + (if tail == 0: 0 else: 4)
     var out_bytes: [u8] = [0u8; out_len]
     var i = 0
     var o = 0
@@ -148,7 +150,6 @@ fn _base64_decode_bytes_impl(encoded: text, url_safe: bool) -> [u8]:
     var c2 = 0
     var c3 = 0
     var chunk_len = 0
-    var pad_count = 0
     var i = 0
     while i < n:
         # Iterate BYTES, not codepoints. `n` is byte count, while char_at(i) is
@@ -161,38 +162,17 @@ fn _base64_decode_bytes_impl(encoded: text, url_safe: bool) -> [u8]:
         # Skip whitespace (space, tab, LF, CR)
         if raw == 32 or raw == 9 or raw == 10 or raw == 13:
             pass_dn
-        else if raw == 61:  # '=' padding
-            if chunk_len < 2:
-                chunk_len = 0
-                c0 = 0
-                c1 = 0
-                c2 = 0
-                c3 = 0
-                pad_count = 0
-            else:
-                pad_count = pad_count + 1
-                chunk_len = chunk_len + 1
-                if chunk_len == 4:
-                    out_bytes.push(((c0 << 2) | (c1 >> 4)) as u8)
-                    if pad_count < 2:
-                        out_bytes.push((((c1 & 15) << 4) | (c2 >> 2)) as u8)
-                    chunk_len = 0
-                    c0 = 0
-                    c1 = 0
-                    c2 = 0
-                    c3 = 0
-                    pad_count = 0
+        else if raw == 61:  # '=' padding ends the base64 stream
+            if chunk_len >= 2:
+                out_bytes.push(((c0 << 2) | (c1 >> 4)) as u8)
+                if chunk_len >= 3:
+                    out_bytes.push((((c1 & 15) << 4) | (c2 >> 2)) as u8)
+            chunk_len = 0
+            break
         else:
             val v = _decode_char(raw, url_safe)
             if v != 255:
-                if pad_count > 0:
-                    chunk_len = 0
-                    c0 = 0
-                    c1 = 0
-                    c2 = 0
-                    c3 = 0
-                    pad_count = 0
-                else if chunk_len == 0:
+                if chunk_len == 0:
                     c0 = v
                 else if chunk_len == 1:
                     c1 = v
@@ -219,13 +199,67 @@ fn _base64_decode_bytes_impl(encoded: text, url_safe: bool) -> [u8]:
 
     out_bytes
 
+pub fn base64_decode_bytes_strict(encoded: text) -> Result<[u8], text>:
+    """Decode standard padded base64 (RFC 4648 §4) to raw bytes, rejecting malformed input.
+
+    Rejects:
+      - any character outside [A-Za-z0-9+/=] (including whitespace)
+      - length not divisible by 4
+      - '=' padding before the final 2 positions or data following '='
+      - non-zero canonical padding bits
+    """
+    val enc_bytes = encoded.bytes()
+    val n = enc_bytes.len()
+    if n == 0:
+        return Ok([])
+    if n % 4 != 0:
+        return Err("invalid base64 length {n}: must be a multiple of 4")
+    var out_bytes: [u8] = []
+    var i = 0
+    while i < n:
+        val r0 = enc_bytes[i] as i64
+        val r1 = enc_bytes[i + 1] as i64
+        val r2 = enc_bytes[i + 2] as i64
+        val r3 = enc_bytes[i + 3] as i64
+        val v0 = _decode_char(r0, false)
+        val v1 = _decode_char(r1, false)
+        if v0 == 255 or v1 == 255:
+            return Err("invalid base64 character at offset {i}")
+        val is_last = (i + 4 == n)
+        if r2 == 61:
+            if not is_last or r3 != 61:
+                return Err("invalid base64 padding at offset {i + 2}")
+            if (v1 & 15) != 0:
+                return Err("non-canonical base64 padding bits at offset {i + 1}")
+            out_bytes.push(((v0 << 2) | (v1 >> 4)) as u8)
+        elif r3 == 61:
+            if not is_last:
+                return Err("invalid base64 padding at offset {i + 3}")
+            val v2 = _decode_char(r2, false)
+            if v2 == 255:
+                return Err("invalid base64 character at offset {i + 2}")
+            if (v2 & 3) != 0:
+                return Err("non-canonical base64 padding bits at offset {i + 2}")
+            out_bytes.push(((v0 << 2) | (v1 >> 4)) as u8)
+            out_bytes.push((((v1 & 15) << 4) | (v2 >> 2)) as u8)
+        else:
+            val v2 = _decode_char(r2, false)
+            val v3 = _decode_char(r3, false)
+            if v2 == 255 or v3 == 255:
+                return Err("invalid base64 character at offset {i + 2}")
+            out_bytes.push(((v0 << 2) | (v1 >> 4)) as u8)
+            out_bytes.push((((v1 & 15) << 4) | (v2 >> 2)) as u8)
+            out_bytes.push((((v2 & 3) << 6) | v3) as u8)
+        i = i + 4
+    Ok(out_bytes)
+
 # ============================================================================
 # Base64url variants (RFC 4648 §5): replaces +→-, /→_; no padding
 # ============================================================================
 
 pub fn base64url_encode(data: text) -> text:
     """Encode text as URL-safe base64 (RFC 4648 §5, no padding)."""
-    _bytes_to_text(_base64url_encode_raw(data.bytes()))
+    base_encoding_bytes_to_text(_base64url_encode_raw(data.bytes()))
 
 pub fn base64url_encode_bytes(data: [u8]) -> text:
     """Encode arbitrary BINARY as URL-safe base64 (RFC 4648 §5, no padding).
@@ -237,7 +271,7 @@ pub fn base64url_encode_bytes(data: [u8]) -> text:
     to be valid text the two produce byte-identical output by construction,
     not by coincidence.
     """
-    _bytes_to_text(_base64url_encode_raw(data))
+    base_encoding_bytes_to_text(_base64url_encode_raw(data))
 
 pub fn base64url_encode_i64_bytes(data: [i64]) -> text:
     """`base64url_encode_bytes` for callers whose byte arrays are `[i64]`.
@@ -249,10 +283,10 @@ pub fn base64url_encode_i64_bytes(data: [i64]) -> text:
     cannot silently corrupt neighbouring output sextets.
     """
     val n = data.len()
-    var bytes: [u8] = []
+    var bytes: [u8] = [0u8; n]
     var i = 0
     while i < n:
-        bytes.push((data[i] & 255) as u8)
+        bytes[i] = (data[i] & 255) as u8
         i = i + 1
     base64url_encode_bytes(bytes)
 
@@ -347,20 +381,66 @@ pub fn base64url_decode_strict(encoded: text) -> Result<text, Base64UrlError>:
     """
     val enc_bytes = encoded.bytes()
     val n = enc_bytes.len()
-    if n % 4 == 1:
+    if n == 0:
+        return Ok("")
+    val tail = n % 4
+    if tail == 1:
         return Err(Base64UrlError.InvalidLength(n))
+    val groups = n / 4
+    val out_len = groups * 3 + (if tail == 2: 1 elif tail == 3: 2 else: 0)
+    var out_bytes: [u8] = [0u8; out_len]
     var i = 0
-    while i < n:
-        val b = enc_bytes[i] as i64
-        val ok = ((b >= 65 and b <= 90)      # A-Z
-            or (b >= 97 and b <= 122)        # a-z
-            or (b >= 48 and b <= 57)         # 0-9
-            or b == 45                       # '-'
-            or b == 95)                      # '_'
-        if not ok:
-            return Err(Base64UrlError.InvalidChar(i))
-        i = i + 1
-    Ok(base64url_decode(encoded))
+    var o = 0
+    val full_end = groups * 4
+    while i < full_end:
+        val r0 = enc_bytes[i] as i64
+        val r1 = enc_bytes[i + 1] as i64
+        val r2 = enc_bytes[i + 2] as i64
+        val r3 = enc_bytes[i + 3] as i64
+        val v0 = _decode_char_url_only(r0)
+        if v0 == 255: return Err(Base64UrlError.InvalidChar(i))
+        val v1 = _decode_char_url_only(r1)
+        if v1 == 255: return Err(Base64UrlError.InvalidChar(i + 1))
+        val v2 = _decode_char_url_only(r2)
+        if v2 == 255: return Err(Base64UrlError.InvalidChar(i + 2))
+        val v3 = _decode_char_url_only(r3)
+        if v3 == 255: return Err(Base64UrlError.InvalidChar(i + 3))
+        out_bytes[o] = ((v0 << 2) | (v1 >> 4)) as u8
+        out_bytes[o + 1] = (((v1 & 15) << 4) | (v2 >> 2)) as u8
+        out_bytes[o + 2] = (((v2 & 3) << 6) | v3) as u8
+        i = i + 4
+        o = o + 3
+    if tail == 2:
+        val v0 = _decode_char_url_only(enc_bytes[i] as i64)
+        if v0 == 255: return Err(Base64UrlError.InvalidChar(i))
+        val v1 = _decode_char_url_only(enc_bytes[i + 1] as i64)
+        if v1 == 255 or (v1 & 15) != 0: return Err(Base64UrlError.InvalidChar(i + 1))
+        out_bytes[o] = ((v0 << 2) | (v1 >> 4)) as u8
+    elif tail == 3:
+        val v0 = _decode_char_url_only(enc_bytes[i] as i64)
+        if v0 == 255: return Err(Base64UrlError.InvalidChar(i))
+        val v1 = _decode_char_url_only(enc_bytes[i + 1] as i64)
+        if v1 == 255: return Err(Base64UrlError.InvalidChar(i + 1))
+        val v2 = _decode_char_url_only(enc_bytes[i + 2] as i64)
+        if v2 == 255 or (v2 & 3) != 0: return Err(Base64UrlError.InvalidChar(i + 2))
+        out_bytes[o] = ((v0 << 2) | (v1 >> 4)) as u8
+        out_bytes[o + 1] = (((v1 & 15) << 4) | (v2 >> 2)) as u8
+    Ok(_bytes_to_text(out_bytes))
+
+fn _decode_char_url_only(c: i64) -> i64:
+    """Return 6-bit value for RFC 4648 §5 unpadded URL-safe base64 char, or 255."""
+    if c >= 65 and c <= 90:
+        c - 65
+    elif c >= 97 and c <= 122:
+        c - 97 + 26
+    elif c >= 48 and c <= 57:
+        c - 48 + 52
+    elif c == 45:
+        62
+    elif c == 95:
+        63
+    else:
+        255
 
 # ============================================================================
 # Internal: convert a raw byte array to text (UTF-8 interpretation)
@@ -443,7 +523,7 @@ fn _bytes_to_text(data: [u8]) -> text:
                 i = i + 1
     base_encoding_bytes_to_text(out)
 
-fn _push_text_bytes(out: [u8], part: text):
+fn _push_text_bytes(mut out: [u8], part: text):
     """Append `part`'s UTF-8 bytes to `out`.
 
     Used by `_bytes_to_text` for the multi-byte branches, where the byte

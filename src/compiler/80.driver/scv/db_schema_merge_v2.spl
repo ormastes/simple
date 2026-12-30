@@ -53,7 +53,11 @@ fn db_schema_apply_v2(schema: DbSchemaV2, operation: DbSchemaOperationV2) -> Res
     val target = db_schema_operation_target_v2(operation.change)
     val target_checked = db_schema_uid_validate_v2(target, "column", schema.table_uid.database_namespace)?
     val index = db_schema_column_index_v2(schema, target)
+    # The declarations copy the lists. A push through `next` would reach the
+    # input in native code, where a copied record shares its lists.
     var next = schema
+    var columns = schema.columns
+    var receipts = schema.applied_operations
     match operation.change:
         AddColumn(column):
             if index >= 0: return Err("SCVDB_SCHEMA_UID_COLLISION")
@@ -66,10 +70,11 @@ fn db_schema_apply_v2(schema: DbSchemaV2, operation: DbSchemaOperationV2) -> Res
                 match column.default_rule:
                     NoDefault: return Err("SCVDB_SCHEMA_BACKFILL_REQUIRED")
                     Constant(_): ()
-            next.columns.push(column)
+            columns.push(column)
         _:
             if index < 0: return Err("SCVDB_SCHEMA_COLUMN_MISSING")
-            var column = schema.columns[index]
+            var constraints = schema.columns[index].constraints
+            var column = DbColumnDefinitionV2(..schema.columns[index], constraints: constraints)
             if column.tombstone: return Err("SCVDB_SCHEMA_COLUMN_TOMBSTONED")
             if operation.expected_definition != db_schema_column_digest_v2(column)?: return Err("SCVDB_SCHEMA_DEFINITION_PRECONDITION")
             match operation.change:
@@ -84,7 +89,9 @@ fn db_schema_apply_v2(schema: DbSchemaV2, operation: DbSchemaOperationV2) -> Res
                     column.nullable = nullable
                 SetMergePolicy(_, policy):
                     if policy != column.merge_policy: return Err("SCVDB_SCHEMA_POLICY_MIGRATION_REQUIRED")
-                AddConstraint(_, constraint): column.constraints.push(constraint)
+                AddConstraint(_, constraint):
+                    constraints.push(constraint)
+                    column.constraints = constraints
                 DropConstraint(_, constraint_uid):
                     var retained: [DbConstraintDefinitionV2] = []
                     var found = false
@@ -96,10 +103,12 @@ fn db_schema_apply_v2(schema: DbSchemaV2, operation: DbSchemaOperationV2) -> Res
                     if not found: return Err("SCVDB_SCHEMA_CONSTRAINT_MISSING")
                     column.constraints = retained
                 AddColumn(_): return Err("SCVDB_SCHEMA_OPERATION_SHAPE")
-            next.columns[index] = column
+            columns[index] = column
     next.parent_revision = schema.revision
     next.merge_parent_revision = ""
-    next.applied_operations.push(DbSchemaOperationReceiptV2(operation_uid: operation.operation_uid, payload_digest: digest))
+    receipts.push(DbSchemaOperationReceiptV2(operation_uid: operation.operation_uid, payload_digest: digest))
+    next.columns = columns
+    next.applied_operations = receipts
     db_schema_seal_v2(next)
 
 fn db_schema_conflict_v2(code: text, uid: EntityUid?, detail: text) -> DbSchemaConflictV2:
@@ -198,7 +207,8 @@ fn db_schema_merge_v2(base: DbSchemaV2, left: DbSchemaV2, right: DbSchemaV2) -> 
                 var code = "SCVDB_SCHEMA_DEFINITION_CONFLICT"
                 if lc.tombstone != rc.tombstone: code = "SCVDB_SCHEMA_DROP_EDIT_CONFLICT"
                 conflicts.push(db_schema_conflict_v2(code, Some(uid), "Concurrent incompatible definitions retain both drafts"))
-    candidate.applied_operations = base.applied_operations
+    var receipts = base.applied_operations
+    candidate.applied_operations = receipts
     for side in [left, right]:
         for receipt in base.applied_operations:
             val index = db_schema_receipt_index_v2(side, receipt.operation_uid)
@@ -209,7 +219,8 @@ fn db_schema_merge_v2(base: DbSchemaV2, left: DbSchemaV2, right: DbSchemaV2) -> 
         for receipt in side.applied_operations:
             val index = db_schema_receipt_index_v2(candidate, receipt.operation_uid)
             if index < 0:
-                candidate.applied_operations.push(receipt)
+                receipts.push(receipt)
+                candidate.applied_operations = receipts
             elif candidate.applied_operations[index].payload_digest != receipt.payload_digest:
                 conflicts.push(db_schema_conflict_v2("SCVDB_SCHEMA_OPERATION_DIVERGENCE", nil, "Same operation UID carries different canonical payloads"))
     # This also checks cross-column name collisions and constraint reference closure.

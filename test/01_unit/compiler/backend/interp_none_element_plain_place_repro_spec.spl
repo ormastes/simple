@@ -1,0 +1,54 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# Bug: interp_none_element_into_plain_place_says_last_on_empty_array_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Reproducer for `interp_none_element_into_plain_place_says_last_on_empty_array_2026-12-24`:
+With `xs: [i64?]` whose last element is `None` (or `nil`), casting `xs.last()`
+or placing `xs.last()` into a plain `i64` place must report that the element is
+`None`, not `'last on empty array'` or an opaque unwrap/cast message.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_none_elem_repro(body: text) -> text:
+    val src = "fn main() -> text:\n" + body + "\n"
+    val module = parse_full_frontend(src, "none_elem_repro.spl", "none_elem_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("none_elem_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Reproducer: HIR interpreter reports None element on xs.last() into plain place or cast":
+    it "reports element is None when putting xs.last() of [Some(1), None] into a plain i64 binding":
+        val got = run_none_elem_repro("""    val xs: [i64?] = [Some(1), None]
+    val p: i64 = xs.last()
+    "{p}" """)
+        expect(got).to_equal("err:last: element is None")
+
+    it "reports element is None when casting xs.last() of [Some(1), None] to i64":
+        val got = run_none_elem_repro("""    val xs: [i64?] = [Some(1), None]
+    val p = xs.last() as i64
+    "{p}" """)
+        expect(got).to_equal("err:last: element is None")
+
+    it "reports element is None for stored nil in [i64?] into plain place and cast":
+        val got_place = run_none_elem_repro("""    val xs: [i64?] = [Some(1), nil]
+    val p: i64 = xs.last()
+    "{p}" """)
+        val got_cast = run_none_elem_repro("""    val xs: [i64?] = [Some(1), nil]
+    val p = xs.last() as i64
+    "{p}" """)
+        expect(got_place).to_equal("err:last: element is None")
+        expect(got_cast).to_equal("err:last: element is None")

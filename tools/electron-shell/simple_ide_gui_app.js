@@ -130,7 +130,7 @@ const IS_SMOKE_INTERACTIVE = hasFlag("--smoke-interactive");
 const IS_OFFSCREEN = IS_SMOKE || IS_SMOKE_INTERACTIVE;
 const CAPTURES_DIR = resolveCapturesDir();
 const WORKSPACE_DIR = path.resolve(argValue("--workspace", path.resolve(__dirname, "../..")));
-const DEFAULT_THEME = argValue("--theme", "fluid_dark");
+const DEFAULT_THEME = argValue("--theme", "liquid_light");
 const DEFAULT_PROFILE = argValue("--profile", "editor");
 const OVERLAY_SAVE_DIR = path.join(CAPTURES_DIR, "workspace_overlay");
 const RUNNER = resolveSimpleRunner(CAPTURES_DIR, WORKSPACE_DIR);
@@ -171,7 +171,7 @@ function startIdeDaemon() {
       launchDaemonSpl = stagedDaemon;
     }
   }
-  ideDaemonProc = spawn(RUNNER.bin, [launchDaemonSpl, "--mode=interpreter", "--memory-limit=2G"], {
+  ideDaemonProc = spawn(RUNNER.bin, [launchDaemonSpl, "--mode=interpreter"], {
     cwd: RUNNER.overlayRoot,
     env,
     stdio: ["ignore", "pipe", "pipe"],
@@ -359,7 +359,7 @@ ipcMain.handle("ide-run-file", async (_ev, payload) => {
   const t0 = Date.now();
   const env = Object.assign({}, process.env);
   if (RUNNER.simpleLib) env.SIMPLE_LIB = RUNNER.simpleLib;
-  const args = [tmpFile, "--mode=interpreter", "--memory-limit=1G"];
+  const args = [tmpFile, "--mode=interpreter"];
   return new Promise((resolve) => {
     execFile(RUNNER.bin, args, { cwd: runDir, env, timeout: 25000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       try { fs.unlinkSync(tmpFile); } catch (_) {}

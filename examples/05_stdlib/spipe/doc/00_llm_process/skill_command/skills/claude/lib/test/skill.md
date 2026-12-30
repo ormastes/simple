@@ -93,7 +93,7 @@ client.click("action_btn")?
 client.check_text("status_label", "Saved")?
 ```
 
-Start servers: `bin/simple ui web app.ui.sdn --port 9001`
+Start servers: `bin/simple ui web app.ui.sdn --port 9001 --test-api` (prints `SIMPLE_UI_TOKEN=...`; export it for the client)
 
 Key files: `src/lib/nogc_sync_mut/ui_test/client.spl`, `src/app/ui.test_api/handler.spl`, `test/03_system/ui/helpers/ui_test_helpers.spl`
 

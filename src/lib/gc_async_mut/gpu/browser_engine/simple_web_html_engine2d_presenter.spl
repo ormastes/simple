@@ -91,9 +91,9 @@ fn _backend_is_gpu_paint_candidate(normalized_backend: text) -> bool:
         normalized_backend == "hip" or normalized_backend == "amd-hip" or normalized_backend == "amd_hip" or
         normalized_backend == "vulkan" or normalized_backend == "opencl" or normalized_backend == "webgpu" or
         normalized_backend == "qualcomm" or normalized_backend == "directx" or
-        normalized_backend == "d3d11" or normalized_backend == "dx11" or
-        normalized_backend == "dx12" or normalized_backend == "opengl" or
-        normalized_backend == "intel"
+        normalized_backend == "d3d11" or normalized_backend == "d3d12" or
+        normalized_backend == "dx11" or normalized_backend == "dx12" or
+        normalized_backend == "opengl" or normalized_backend == "intel"
 
 pub fn web_gpu_paint_backend_verdict(backend_name: text) -> text:
     val normalized_backend = backend_name.trim().lower()
@@ -187,7 +187,10 @@ pub fn web_gpu_paint_last_dispatch_receipt_reset():
 # read back), the whole frame is treated as dirty so the residual blit still
 # yields a bit-exact frame.
 fn _dirty_bounds(truth: [u32], gpu: [u32], width: i32, height: i32) -> _DirtyRect:
-    if gpu.len() != width * height or truth.len() != width * height:
+    if width <= 0 or height <= 0:
+        return _DirtyRect(valid: false, x: 0, y: 0, w: 0, h: 0)
+    val expected_pixels = width.to_i64() * height.to_i64()
+    if gpu.len().to_i64() != expected_pixels or truth.len().to_i64() != expected_pixels:
         return _DirtyRect(valid: true, x: 0, y: 0, w: width, h: height)
     var min_x: i32 = width
     var min_y: i32 = height
@@ -255,13 +258,18 @@ fn _clip_end(v: i32, max_value: i32) -> i32:
     if v > max_value: max_value else: v
 
 fn _fill_op_clipped_pixels(op_x: i32, op_y: i32, op_w: i32, op_h: i32, width: i32, height: i32) -> i32:
-    val x0 = _clip_start(op_x)
-    val y0 = _clip_start(op_y)
-    val x1 = _clip_end(op_x + op_w, width)
-    val y1 = _clip_end(op_y + op_h, height)
+    if op_w <= 0 or op_h <= 0 or width <= 0 or height <= 0:
+        return 0
+    val x0 = _clip_start(op_x).to_i64()
+    val y0 = _clip_start(op_y).to_i64()
+    val ex = op_x.to_i64() + op_w.to_i64()
+    val ey = op_y.to_i64() + op_h.to_i64()
+    val x1 = if ex > width.to_i64(): width.to_i64() else: ex
+    val y1 = if ey > height.to_i64(): height.to_i64() else: ey
     if x1 <= x0 or y1 <= y0:
         return 0
-    (x1 - x0) * (y1 - y0)
+    val area = (x1 - x0) * (y1 - y0)
+    if area > 2147483647: 2147483647 else: area.to_i32()
 
 fn _fill_op_pixels(frame: WebGpuPaintFrame) -> i32:
     var total: i32 = 0
@@ -276,15 +284,25 @@ fn _fill_op_pixels(frame: WebGpuPaintFrame) -> i32:
 fn _simulate_fill_ops(frame: WebGpuPaintFrame, base: u32) -> [u32]:
     val width = frame.width
     val height = frame.height
-    var out: [u32] = [base; width * height]
+    if width <= 0 or height <= 0:
+        return []
+    val area_i64 = width.to_i64() * height.to_i64()
+    if area_i64 > 67108864:
+        return []
+    var out: [u32] = [base; area_i64.to_i32()]
     var oi: i32 = 0
     val op_count = frame.fill_ops.len()
     while oi < op_count:
         val op = frame.fill_ops[oi]
+        if op.width <= 0 or op.height <= 0:
+            oi = oi + 1
+            continue
         val x0 = _clip_start(op.x)
         val y0 = _clip_start(op.y)
-        val x1 = _clip_end(op.x + op.width, width)
-        val y1 = _clip_end(op.y + op.height, height)
+        val ex = op.x.to_i64() + op.width.to_i64()
+        val ey = op.y.to_i64() + op.height.to_i64()
+        val x1 = if ex > width.to_i64(): width else: ex.to_i32()
+        val y1 = if ey > height.to_i64(): height else: ey.to_i32()
         var y = y0
         while y < y1:
             val row = y * width

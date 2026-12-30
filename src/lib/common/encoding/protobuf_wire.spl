@@ -18,6 +18,7 @@ Reference: https://protobuf.dev/programming-guides/encoding/
 """
 
 use std.common.encoding.utf8.{text_codepoints}
+use std.common.text_bytes.{bytes_to_text}
 
 # ============================================================================
 # BYTE HELPERS
@@ -49,7 +50,7 @@ fn pb_bytes_slice(bytes: [i64], start: i64, length: i64) -> [i64]:
     var result = []
     if start < 0 or length < 0:
         return result
-    if start + length > bytes.len():
+    if length > bytes.len() - start:
         return result
     var i = 0
     while i < length:
@@ -93,20 +94,22 @@ fn pb_text_to_bytes(s: text) -> [i64]:
     result
 
 fn pb_bytes_to_text(bytes: [i64], offset: i64, length: i64) -> text:
-    """Convert a slice of bytes back to text (ASCII/UTF-8 chars)."""
+    """Convert a slice of UTF-8 bytes back to text."""
     if offset < 0 or length < 0:
         return ""
-    if offset + length > bytes.len():
+    if length > bytes.len() - offset:
         return ""
-    var result = ""
+    if length == 0:
+        return ""
+    var out: [u8] = [0u8; length]
     var i = 0
     while i < length:
         val b = pb_byte_at(bytes, offset + i)
         if b < 0 or b > 255:
             return ""
-        result = result + b.chr()
+        out[i] = b.to_u8()
         i = i + 1
-    result
+    bytes_to_text(out)
 
 # ============================================================================
 # VARINT ENCODING
@@ -328,11 +331,15 @@ fn pb_read_varint(bytes: [i64], offset: i64) -> (i64, i64):
         val data_bits = b & 127
         if count == 9 and data_bits > 1:
             return (0, offset)
-        # Shift and OR — for high shifts (>=63) use multiplication to avoid overflow
+        # Shift and OR — avoid signed i64 overflow at shift == 63
         if shift < 56:
             value = value | (data_bits << shift)
+        elif shift == 63:
+            if data_bits == 1:
+                val sign_bit: i64 = -9223372036854775807 - 1
+                value = value | sign_bit
         else:
-            # shift == 56 or 63: hand-expand to avoid i64 overflow in shift
+            # shift == 56: 2^56 fits in signed i64
             var multiplier = 1
             var j = 0
             while j < shift:
@@ -393,7 +400,7 @@ fn pb_read_field(bytes: [i64], offset: i64) -> (i64, i64, [i64], i64):
 
     # Wire type 1: 64-bit little-endian
     if wire_type == pb_wire_i64():
-        if after_tag + 8 > bytes.len():
+        if 8 > bytes.len() - after_tag:
             return (0, 0, [], offset)
         val payload = pb_bytes_slice(bytes, after_tag, 8)
         if payload.len() != 8:
@@ -407,7 +414,7 @@ fn pb_read_field(bytes: [i64], offset: i64) -> (i64, i64, [i64], i64):
         val after_len = lr.1
         if after_len == after_tag:
             return (0, 0, [], offset)
-        if after_len + data_len > bytes.len():
+        if data_len < 0 or data_len > bytes.len() - after_len:
             return (0, 0, [], offset)
         val payload = pb_bytes_slice(bytes, after_len, data_len)
         if payload.len() != data_len:
@@ -416,7 +423,7 @@ fn pb_read_field(bytes: [i64], offset: i64) -> (i64, i64, [i64], i64):
 
     # Wire type 5: 32-bit little-endian
     if wire_type == pb_wire_i32():
-        if after_tag + 4 > bytes.len():
+        if 4 > bytes.len() - after_tag:
             return (0, 0, [], offset)
         val payload = pb_bytes_slice(bytes, after_tag, 4)
         if payload.len() != 4:

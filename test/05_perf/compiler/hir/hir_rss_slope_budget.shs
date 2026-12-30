@@ -31,11 +31,15 @@
 # index over the LATER half only (first-touch spikes dominate the early half).
 # The verdict is the steepest process with >= 40 HIR modules.
 #   sh test/05_perf/compiler/hir/hir_rss_slope_budget.shs --phase-log <build.log> [budget_kib_per_module]
+#   sh test/05_perf/compiler/hir/hir_rss_slope_budget.shs --worker-batch-log <build.log> [budget_kib_per_module] [min_modules]
 # Budget default 1600 KiB/module. Measured 2026-12-07, base stage2
 # 319a8bba5961da1f (release 90be48998a8), src/app/test_runner_new/main.spl
 # (260 modules, 8 shards): 2080-2104 KiB/module on every child (FAIL); with the
 # MIR shard interface-only HIR armed: 1003-1221 (PASS). See
 # doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md.
+# --worker-batch-log mode scores per-worker batch processes (default >= 20 HIR
+# modules, e.g. 20-module shard workers) alongside single-process logs, using
+# the same deduplication and later-half least-squares fit plus observed peak RSS.
 # Verdict line is last on stdout: PASS exit 0 / FAIL exit 1 / ERROR exit 2.
 
 fit_slope() {
@@ -73,36 +77,54 @@ fixture() {
 }
 
 fit_phase_log() {
-  # stdin: build log; stdout: one "<modules> <later_half_slope_kib>" per process
-  # with >= 40 HIR modules, then one "skip <seg> <modules>" per shorter process.
+  # $1 (optional): minimum HIR lines per process to fit (default 40).
+  # stdin: build log; stdout: one "<modules> <later_half_slope_kib> <peak_kib>"
+  # per process with >= min_modules HIR modules, then one "skip <seg> <modules>"
+  # per shorter process.
   # Phase lines are printed twice (stderr + stdout twin) and a buffered stdout
   # need not keep the twin adjacent, so a HIR line whose text (elapsed stamp
   # removed) was already seen in this process is dropped, and a seeded line
   # opens a new process only once the current one has a HIR line. A seeded twin
   # that lags behind HIR lines can at worst repeat a process's own lines as a
   # second, identical-slope process; it never halves a slope.
-  tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk '
+  min_m=${1:-40}
+  tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk -v min_m="$min_m" '
     { line = $0; sub(/\+[0-9]+ms /, "", line) }
     /phase1:load_sources:seeded/ { if (seg == 0 || n[seg] > 0) seg++; next }
     /phase3:hir:file:start / && seg > 0 {
       if ((seg, line) in seen) next
       seen[seg, line] = 1
-      if (match(line, / rss_kib=[0-9]+/)) { n[seg]++; r[seg, n[seg]] = substr(line, RSTART + 9, RLENGTH - 9) } }
-    END { for (s = 1; s <= seg; s++) { c = n[s]; if (c < 40) { printf "skip %d %d\n", s, c; continue }
+      if (match(line, / rss_kib=[0-9]+/)) {
+        val = substr(line, RSTART + 9, RLENGTH - 9) + 0
+        n[seg]++; r[seg, n[seg]] = val
+        if (val > peak[seg]) peak[seg] = val
+      }
+    }
+    END { for (s = 1; s <= seg; s++) { c = n[s]; if (c < min_m) { printf "skip %d %d\n", s, c; continue }
             k = 0; sx = sy = sxx = sxy = 0
             for (i = int(c / 2) + 1; i <= c; i++) { k++; sx += i; sy += r[s, i]; sxx += i * i; sxy += i * r[s, i] }
-            printf "%d %.0f\n", c, (k * sxy - sx * sy) / (k * sxx - sx * sx) } }'
+            printf "%d %.0f %d\n", c, (k * sxy - sx * sy) / (k * sxx - sx * sx), peak[s] } }'
 }
 
 verdict_phase_log() {
   # $1 log, $2 budget -> prints verdict, returns 0/1/2
   case "$2" in ''|*[!0-9]*|0*) echo "ERROR — nothing was checked (budget '$2' is not a positive integer KiB/module)"; return 2;; esac
   [ -r "$1" ] || { echo "ERROR — nothing was checked (unreadable log $1)"; return 2; }
-  fits=$(fit_phase_log < "$1")
+  fits=$(fit_phase_log 40 < "$1")
   skipped=$(printf '%s\n' "$fits" | awk '$1 == "skip" { printf "#%s(%s lines) ", $2, $3 }')
   [ -z "$skipped" ] || echo "NOTE — process(es) with < 40 HIR lines not fitted: $skipped"
-  set -- "$1" "$2" $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 2' | sort -k2 -n | tail -1) \
-    $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 2' | wc -l)
+  batch_summary=$(fit_phase_log 20 < "$1" | awk '$1 != "skip" && NF == 3 {
+    procs++; if ($3 > mp) mp = $3
+    if (!have || $2 > ms) { ms = $2; mn = $1; have = 1 }
+  } END { if (procs > 0) printf "%d %.0f %d %d", procs, ms, mn, mp }')
+  if [ -n "$batch_summary" ]; then
+    set -- "$1" "$2" $batch_summary
+    echo "NOTE — worker-batch(>=20): $3 process(es), steepest HIR RSS slope $4 KiB/module ($5 modules, peak $6 KiB)"
+    set -- "$1" "$2"
+  fi
+  steepest=$(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 3 { print $1, $2 }' | sort -k2 -n | tail -1)
+  procs=$(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 3' | wc -l | tr -d ' ')
+  set -- "$1" "$2" $steepest "$procs"
   if [ $# -lt 5 ]; then
     echo "ERROR — nothing was checked (no process with >= 40 phase3:hir:file:start lines carrying rss_kib=; run with SIMPLE_PHASE_RSS=1)"
     return 2
@@ -114,6 +136,38 @@ verdict_phase_log() {
     return 1
   fi
   echo "PASS — $procs process(es) checked, steepest HIR RSS slope ${slope} KiB/module (${n} modules) <= budget $2 KiB/module"
+  return 0
+}
+
+verdict_worker_batch_log() {
+  # $1 log, $2 budget (KiB/module), $3 min_modules (default 20, must be >= 4)
+  min_m=${3:-20}
+  case "$2" in ''|*[!0-9]*|0*) echo "ERROR — nothing was checked (budget '$2' is not a positive integer KiB/module)"; return 2;; esac
+  case "$min_m" in ''|*[!0-9]*|0*) echo "ERROR — nothing was checked (min_modules '$min_m' is not an integer >= 4)"; return 2;; esac
+  if [ "$min_m" -lt 4 ]; then
+    echo "ERROR — nothing was checked (min_modules '$min_m' must be >= 4 so later half has >= 2 samples)"
+    return 2
+  fi
+  [ -r "$1" ] || { echo "ERROR — nothing was checked (unreadable log $1)"; return 2; }
+  fits=$(fit_phase_log "$min_m" < "$1")
+  skipped=$(printf '%s\n' "$fits" | awk '$1 == "skip" { printf "#%s(%s lines) ", $2, $3 }')
+  [ -z "$skipped" ] || echo "NOTE — worker batch(es) with < $min_m HIR lines not fitted: $skipped"
+  summary=$(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 3 {
+    procs++; if ($3 > mp) mp = $3
+    if (!have || $2 > ms) { ms = $2; mn = $1; have = 1 }
+  } END { if (procs > 0) printf "%d %.0f %d %d", procs, ms, mn, mp }')
+  if [ -z "$summary" ]; then
+    echo "ERROR — nothing was checked (no worker batch with >= $min_m phase3:hir:file:start lines carrying rss_kib=; run with SIMPLE_PHASE_RSS=1)"
+    return 2
+  fi
+  set -- "$1" "$2" $summary
+  procs=$3 slope=$4 n=$5 peak=$6
+  case "$slope" in ''|-|*[!0-9-]*) echo "ERROR — nothing was checked (unparsable slope '$slope')"; return 2;; esac
+  if [ "$slope" -gt "$2" ]; then
+    echo "FAIL — $procs worker batch(es) checked, steepest HIR RSS slope ${slope} KiB/module (${n} modules, peak ${peak} KiB) > budget $2 KiB/module"
+    return 1
+  fi
+  echo "PASS — $procs worker batch(es) checked, steepest HIR RSS slope ${slope} KiB/module (${n} modules, peak ${peak} KiB) <= budget $2 KiB/module"
   return 0
 }
 
@@ -154,8 +208,35 @@ selftest_phase_log() {
   echo "selftest FAIL (phase-log) — fail=$f pass=$p short=$s spike=$k mixed=$x nul=$z missing=$m badbudget=$b lag=$g zerobudget=$zb"; return 2
 }
 
+selftest_worker_batch_log() {
+  d=$(mktemp -d) || return 2
+  log_fixture 1601 20 2 > "$d/fail"; log_fixture 1600 20 3 > "$d/pass"; log_fixture 100 19 2 > "$d/short"
+  # Early-half 2 GiB spike in a 20-module worker batch must not decide the later half (11..20).
+  log_fixture 1000 20 1 | awk '/m3 / { sub(/rss_kib=[0-9]+/, "rss_kib=2900000") } { print }' > "$d/spike"
+  # Per-worker reset: one flat 20-module batch after a steep one still FAILs.
+  { log_fixture 2080 20 1; log_fixture 0 20 1; } > "$d/mixed"
+  log_fixture 2080 20 1 | tr '\n' '\000' > "$d/nul"
+  # Non-adjacent twins in 20-module batches must still FAIL at true slope 2104.
+  log_fixture 2104 20 2 | awk '{ q[NR % 4] = $0 } NR % 4 == 0 { print q[1]; print q[3]; print q[2]; print q[0] }' > "$d/lag"
+  verdict_worker_batch_log "$d/lag" 1600 20 >/dev/null; g=$?
+  verdict_worker_batch_log "$d/pass" 0 20 >/dev/null; zb=$?
+  verdict_worker_batch_log "$d/pass" 1600 3 >/dev/null; bm=$?
+  verdict_worker_batch_log "$d/fail" 1600 20 >/dev/null; f=$?
+  verdict_worker_batch_log "$d/pass" 1600 20 >/dev/null; p=$?
+  verdict_worker_batch_log "$d/short" 1600 20 >/dev/null; s=$?
+  verdict_worker_batch_log "$d/spike" 1600 20 >/dev/null; k=$?
+  verdict_worker_batch_log "$d/mixed" 1600 20 >/dev/null; x=$?
+  verdict_worker_batch_log "$d/nul" 1600 20 >/dev/null; z=$?
+  verdict_worker_batch_log "$d/missing" 1600 20 >/dev/null; m=$?
+  verdict_worker_batch_log "$d/pass" 1.6k 20 >/dev/null; b=$?
+  rm -rf "$d"
+  [ $f -eq 1 ] && [ $p -eq 0 ] && [ $s -eq 2 ] && [ $k -eq 0 ] && [ $x -eq 1 ] && [ $z -eq 1 ] && [ $m -eq 2 ] && [ $b -eq 2 ] && [ $g -eq 1 ] && [ $zb -eq 2 ] && [ $bm -eq 2 ] && return 0
+  echo "selftest FAIL (worker-batch-log) — fail=$f pass=$p short=$s spike=$k mixed=$x nul=$z missing=$m badbudget=$b lag=$g zerobudget=$zb badmin=$bm"; return 2
+}
+
 selftest() {
   selftest_phase_log || return 2
+  selftest_worker_batch_log || return 2
   d=$(mktemp -d) || return 2
   fixture 2201 60 > "$d/fail"; fixture 2200 60 > "$d/pass"; fixture 1000 5 > "$d/short"
   # NUL-separated records, as the real binary snapshot is written
@@ -171,7 +252,7 @@ selftest() {
   verdict "$d/pass" 2.2k >/dev/null; b=$?
   rm -rf "$d"
   if [ $f -eq 1 ] && [ $p -eq 0 ] && [ $s -eq 2 ] && [ $m -eq 2 ] && [ $z -eq 1 ] && [ $o -eq 2 ] && [ $b -eq 2 ]; then
-    echo "selftest PASS — 17 fixture(s)"; return 0
+    echo "selftest PASS — 28 fixture(s)"; return 0
   fi
   echo "selftest FAIL — fail=$f pass=$p short=$s missing=$m nul=$z order=$o badbudget=$b"; return 2
 }
@@ -181,6 +262,11 @@ selftest || exit 2
 if [ "${1:-}" = --phase-log ]; then
   [ -n "${2:-}" ] || { echo "ERROR — nothing was checked (no build log given)"; exit 2; }
   verdict_phase_log "$2" "${3:-1600}"
+  exit $?
+fi
+if [ "${1:-}" = --worker-batch-log ]; then
+  [ -n "${2:-}" ] || { echo "ERROR — nothing was checked (no build log given)"; exit 2; }
+  verdict_worker_batch_log "$2" "${3:-1600}" "${4:-20}"
   exit $?
 fi
 [ -n "${1:-}" ] || { echo "ERROR — nothing was checked (no snapshot given)"; exit 2; }

@@ -62,7 +62,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Node, ParseError> {
         // Each fn starts with only its own bindings; the outer list is restored.
         let saved_bound = std::mem::take(&mut self.bound_value_names);
-        let result = self.parse_function_with_attrs_inner(decorators, attributes);
+        let result = self.in_name_scope(|p| p.parse_function_with_attrs_inner(decorators, attributes));
         self.bound_value_names = saved_bound;
         result
     }
@@ -105,10 +105,49 @@ impl<'a> Parser<'a> {
 
         // Allow keywords like 'new', 'type', etc. as function names
         let name = self.expect_method_name()?;
+
+        // Function alias: `fn new_name = target_name` (also `pub fn ... = ...`, `@deprecated fn ... = ...`).
+        if !is_me_method && !is_generator && !is_kernel && self.check(&TokenKind::Assign) {
+            let assign_line = self.current.span.line;
+            self.advance();
+            if self.check(&TokenKind::Newline)
+                || self.check(&TokenKind::Dedent)
+                || self.check(&TokenKind::Eof)
+                || self.current.span.line != assign_line
+            {
+                return Err(ParseError::unexpected_token(
+                    "target function name after '=' in function alias",
+                    format!("{:?}", self.current.kind),
+                    self.current.span,
+                ));
+            }
+            let target = self.expect_method_name()?;
+            if self.check(&TokenKind::Dot) {
+                return Err(ParseError::syntax_error_with_span(
+                    "function alias target must be a simple identifier (import the function first with `use mod.{name}`)",
+                    self.current.span,
+                ));
+            }
+            return Ok(Node::FunctionAlias(FunctionAliasDef {
+                span: Span::new(
+                    start_span.start,
+                    self.previous.span.end,
+                    start_span.line,
+                    start_span.column,
+                ),
+                name,
+                target,
+                visibility: Visibility::Private,
+                decorators,
+                doc_comment: None,
+            }));
+        }
+
         // Parse optional generic parameters: fn foo<T, U>(...)
         let (generic_params, inline_where_bounds) = self.parse_generic_params_with_where_bounds()?;
         let params = self.parse_parameters()?;
         self.bound_value_names.extend(params.iter().map(|p| p.name.clone()));
+        self.skip_is_name |= params.iter().any(|p| p.name == "skip");
 
         // Skip newlines/indents for multi-line function signatures:
         //   fn name(params)
@@ -743,6 +782,14 @@ impl<'a> Parser<'a> {
             return self.parse_impl();
         }
 
+        if self.check(&TokenKind::Alias) {
+            let mut node = self.parse_class_alias_with_decorators(decorators)?;
+            if let Node::ClassAlias(ref mut c) = node {
+                c.visibility = visibility;
+            }
+            return Ok(node);
+        }
+
         // Handle decorated non-function items:
         // @cfg(...) export ..., @cfg(...) use ..., @cfg(...) var ..., etc.
         // @section("...") val ..., @align(N) val ..., @cfg(...) const ..., etc.
@@ -783,6 +830,8 @@ impl<'a> Parser<'a> {
         if let Node::Function(ref mut f) = node {
             f.effects = effects;
             f.visibility = visibility;
+        } else if let Node::FunctionAlias(ref mut fa) = node {
+            fa.visibility = visibility;
         }
 
         Ok(node)

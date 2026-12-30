@@ -30,6 +30,29 @@ use std.editor.view.dock_zone.{dock_pixel_drop_target, dock_pixel_tab_at, dock_p
 use app.editor.editor_controller.{EditorController}
 use app.editor.profile_plan.{profile_apply, profile_sync_context, shell_view_ids}
 use app.editor.commands.{editor_dispatch_session}
+use app.editor.desktop_commands.{editor_clipboard_copy, editor_clipboard_paste}
+use nogc_sync_mut.ui.gui_renderer.{gui_ime_preedit_cp_range}
+use nogc_sync_mut.ui.studio_text_buffer.{StudioTextBuffer, stb_clamp, stb_cp_len, stb_normalize_newlines}
+use app.editor.gui_shell_types.{
+    DragState,
+    GuiShellUndoEntry,
+    GuiShellState,
+    GuiShellEventResult,
+    GuiTableCellPayload,
+    MouseCoords
+}
+use app.editor.gui_shell_render.{
+    gui_shell_render_frame,
+    gui_shell_present_frame,
+    gui_shell_present_frame_sdl,
+    gui_handle_mouse_down,
+    gui_handle_mouse_move,
+    gui_handle_mouse_up,
+    gui_shell_poll_event,
+    gui_shell_poll_event_sdl,
+    gui_shell_dock_sections,
+    gui_shell_dock_zone_style
+}
 use app.editor.ide_a2ui_shell_render.{
     ide_a2ui_resolve_view_id,
     ide_a2ui_render_panel_html,
@@ -40,29 +63,7 @@ use std.io_runtime.{time_now_monotonic_ms}
 
 use std.nogc_sync_mut.ui.html_gui_sffi.*
 
-struct DragState:
-    active: bool
-    source_panel_id: text
-    source_zone: i64
-    mouse_x: i64
-    mouse_y: i64
-    drop_target_zone: i64
-
-struct GuiShellState:
-    ctrl: EditorController
-    config: GuiBackendConfig
-    platform_config: PlatformConfig
-    extension_host: ExtensionHost
-
-struct GuiShellEventResult:
-    state: GuiShellState
-    drag: DragState
-
-struct GuiTableCellPayload:
-    ok: bool
-    line: i64
-    col: i64
-    value: text
+val GUI_SHELL_UNDO_MAX: i64 = 64
 
 fn gui_shell_new(session: EditSession) -> GuiShellState:
     val ctrl = EditorController.new(session)
@@ -153,27 +154,389 @@ fn _gui_shell_handle_polled_event(state: GuiShellState, drag: DragState, event: 
         val coords = _parse_mouse_coords(event.data)
         return GuiShellEventResult(state: state, drag: gui_handle_mouse_move(state, drag, coords.x, coords.y))
     if event.kind == "mouse-up":
-        return GuiShellEventResult(state: state, drag: gui_handle_mouse_up(state, drag))
+        var next_state_up = state
+        next_state_up.editor_dragging = false
+        return GuiShellEventResult(state: next_state_up, drag: gui_handle_mouse_up(next_state_up, drag))
     val next_state = gui_shell_handle_event(state, event.kind, event.data)
     GuiShellEventResult(state: next_state, drag: drag)
+
+fn _gui_shell_ordered_pair(r0: i64, c0: i64, r1: i64, c1: i64) -> (i64, i64, i64, i64):
+    if r0 < r1 or (r0 == r1 and c0 <= c1):
+        (r0, c0, r1, c1)
+    else:
+        (r1, c1, r0, c0)
+
+fn _gui_shell_flush_ime_preedit(state: GuiShellState) -> GuiShellState:
+    var s = state
+    if s.ime_preedit == "":
+        return s
+    val committed = s.ime_preedit
+    s.ime_preedit = ""
+    s.ime_cursor_start = 0
+    s.ime_cursor_end = 0
+    s = _gui_shell_insert_utf8(s, committed)
+    s
+
+fn _gui_shell_trim_undo(stack: [GuiShellUndoEntry]) -> [GuiShellUndoEntry]:
+    val n = stack.len()
+    if n < GUI_SHELL_UNDO_MAX:
+        return stack
+    val drop = n - GUI_SHELL_UNDO_MAX + 1
+    var out: [GuiShellUndoEntry] = []
+    var i = drop
+    while i < n:
+        out.push(stack[i])
+        i = i + 1
+    out
+
+fn _gui_shell_remove_undo_at(stack: [GuiShellUndoEntry], idx: i64) -> [GuiShellUndoEntry]:
+    var out: [GuiShellUndoEntry] = []
+    var i: i64 = 0
+    while i < stack.len():
+        if i != idx:
+            out.push(stack[i])
+        i = i + 1
+    out
+
+fn _gui_shell_find_last_undo(stack: [GuiShellUndoEntry], doc_index: i64) -> i64:
+    var i = stack.len() - 1
+    while i >= 0:
+        if stack[i].doc_index == doc_index:
+            return i
+        i = i - 1
+    -1
+
+fn _gui_shell_push_undo(state: GuiShellState) -> GuiShellState:
+    var s = state
+    val buffer = s.ctrl.session.active_buffer()
+    if buffer == None:
+        return s
+    var ustack = _gui_shell_trim_undo(s.undo_stack)
+    ustack.push(GuiShellUndoEntry(
+        doc_index: s.ctrl.session.active_index,
+        text: buffer.to_text(),
+        cursor_row: buffer.cursor_row,
+        cursor_col: buffer.cursor_col
+    ))
+    s.undo_stack = ustack
+    s.redo_stack = []
+    s
+
+fn _gui_shell_undo(state: GuiShellState) -> GuiShellState:
+    var s = _gui_shell_flush_ime_preedit(state)
+    var ctrl = s.ctrl
+    var buffer = ctrl.session.active_buffer()
+    if buffer == None:
+        return s
+    val cur_doc = ctrl.session.active_index
+    val idx = _gui_shell_find_last_undo(s.undo_stack, cur_doc)
+    if idx < 0:
+        if buffer.undo_available:
+            var rstack_fb = _gui_shell_trim_undo(s.redo_stack)
+            rstack_fb.push(GuiShellUndoEntry(
+                doc_index: cur_doc,
+                text: buffer.to_text(),
+                cursor_row: buffer.cursor_row,
+                cursor_col: buffer.cursor_col
+            ))
+            s.redo_stack = rstack_fb
+            buffer.undo()
+            s.sel_anchor_row = buffer.cursor_row
+            s.sel_anchor_col = buffer.cursor_col
+            ctrl.session.update_active_buffer(buffer)
+            ctrl.status_msg = "undone"
+            s.ctrl = ctrl
+        return s
+    val entry = s.undo_stack[idx]
+    s.undo_stack = _gui_shell_remove_undo_at(s.undo_stack, idx)
+    var rstack = _gui_shell_trim_undo(s.redo_stack)
+    rstack.push(GuiShellUndoEntry(
+        doc_index: cur_doc,
+        text: buffer.to_text(),
+        cursor_row: buffer.cursor_row,
+        cursor_col: buffer.cursor_col
+    ))
+    s.redo_stack = rstack
+    buffer.clear_selection_range()
+    buffer.replace_content(entry.text)
+    buffer.cursor_row = entry.cursor_row
+    buffer.cursor_col = entry.cursor_col
+    buffer.dirty = true
+    s.sel_anchor_row = entry.cursor_row
+    s.sel_anchor_col = entry.cursor_col
+    ctrl.session.update_active_buffer(buffer)
+    ctrl.status_msg = "undone"
+    s.ctrl = ctrl
+    s
+
+fn _gui_shell_redo(state: GuiShellState) -> GuiShellState:
+    var s = _gui_shell_flush_ime_preedit(state)
+    var ctrl = s.ctrl
+    var buffer = ctrl.session.active_buffer()
+    if buffer == None:
+        return s
+    val cur_doc = ctrl.session.active_index
+    val idx = _gui_shell_find_last_undo(s.redo_stack, cur_doc)
+    if idx < 0:
+        return s
+    val entry = s.redo_stack[idx]
+    s.redo_stack = _gui_shell_remove_undo_at(s.redo_stack, idx)
+    var ustack = _gui_shell_trim_undo(s.undo_stack)
+    ustack.push(GuiShellUndoEntry(
+        doc_index: cur_doc,
+        text: buffer.to_text(),
+        cursor_row: buffer.cursor_row,
+        cursor_col: buffer.cursor_col
+    ))
+    s.undo_stack = ustack
+    buffer.clear_selection_range()
+    buffer.replace_content(entry.text)
+    buffer.cursor_row = entry.cursor_row
+    buffer.cursor_col = entry.cursor_col
+    buffer.dirty = true
+    s.sel_anchor_row = entry.cursor_row
+    s.sel_anchor_col = entry.cursor_col
+    ctrl.session.update_active_buffer(buffer)
+    ctrl.status_msg = "redone"
+    s.ctrl = ctrl
+    s
+
+fn _gui_shell_insert_utf8(state: GuiShellState, text_data: text) -> GuiShellState:
+    var s = state
+    if text_data == "":
+        return s
+    s = _gui_shell_push_undo(s)
+    var ctrl = s.ctrl
+    var buffer = ctrl.session.active_buffer()
+    if buffer == None:
+        return s
+    val norm = stb_normalize_newlines(text_data)
+    var stb = StudioTextBuffer.create(buffer.to_text())
+    var s0: i64 = 0
+    var s1: i64 = 0
+    if buffer.has_active_selection_range():
+        val sel = buffer.selection_range
+        val p0 = stb.cp_for_line_col(sel.start_row, sel.start_col)
+        val p1 = stb.cp_for_line_col(sel.end_row, sel.end_col)
+        s0 = if p0 <= p1: p0 else: p1
+        s1 = if p0 <= p1: p1 else: p0
+    else:
+        s0 = stb.cp_for_line_col(buffer.cursor_row, buffer.cursor_col)
+        s1 = s0
+    buffer.push_undo_snapshot()
+    val after_cp = stb.replace_cp_range(s0, s1, norm)
+    val lc = stb.line_col_for_cp(after_cp)
+    buffer.clear_selection_range()
+    buffer.replace_content(stb.text)
+    buffer.cursor_row = lc.0
+    buffer.cursor_col = lc.1
+    buffer.dirty = true
+    ctrl.session.update_active_buffer(buffer)
+    s.sel_anchor_row = lc.0
+    s.sel_anchor_col = lc.1
+    s.ctrl = ctrl
+    s
+
+fn _gui_shell_delete_region_or_char(state: GuiShellState, forward: bool) -> GuiShellState:
+    var s = _gui_shell_flush_ime_preedit(state)
+    var ctrl = s.ctrl
+    var buffer = ctrl.session.active_buffer()
+    if buffer == None:
+        return s
+    var stb = StudioTextBuffer.create(buffer.to_text())
+    var d0: i64 = 0
+    var d1: i64 = 0
+    if buffer.has_active_selection_range():
+        val sel = buffer.selection_range
+        val p0 = stb.cp_for_line_col(sel.start_row, sel.start_col)
+        val p1 = stb.cp_for_line_col(sel.end_row, sel.end_col)
+        d0 = if p0 <= p1: p0 else: p1
+        d1 = if p0 <= p1: p1 else: p0
+    else:
+        val cur_cp = stb.cp_for_line_col(buffer.cursor_row, buffer.cursor_col)
+        if forward:
+            d0 = cur_cp
+            d1 = stb.next_grapheme_cp(cur_cp)
+        else:
+            d0 = stb.prev_grapheme_cp(cur_cp)
+            d1 = cur_cp
+    if d1 <= d0:
+        buffer.clear_selection_range()
+        ctrl.session.update_active_buffer(buffer)
+        s.ctrl = ctrl
+        return s
+    s = _gui_shell_push_undo(s)
+    ctrl = s.ctrl
+    buffer = ctrl.session.active_buffer()
+    buffer.push_undo_snapshot()
+    val after_cp = stb.replace_cp_range(d0, d1, "")
+    val lc = stb.line_col_for_cp(after_cp)
+    buffer.clear_selection_range()
+    buffer.replace_content(stb.text)
+    buffer.cursor_row = lc.0
+    buffer.cursor_col = lc.1
+    buffer.dirty = true
+    ctrl.session.update_active_buffer(buffer)
+    s.sel_anchor_row = lc.0
+    s.sel_anchor_col = lc.1
+    s.ctrl = ctrl
+    s
+
+pub fn gui_shell_selected_text(state: GuiShellState) -> text:
+    val buffer = state.ctrl.session.active_buffer()
+    if buffer == None or not buffer.has_active_selection_range():
+        return ""
+    val stb = StudioTextBuffer.create(buffer.to_text())
+    val sel = buffer.selection_range
+    val p0 = stb.cp_for_line_col(sel.start_row, sel.start_col)
+    val p1 = stb.cp_for_line_col(sel.end_row, sel.end_col)
+    val lo = if p0 <= p1: p0 else: p1
+    val hi = if p0 <= p1: p1 else: p0
+    if hi <= lo:
+        return ""
+    stb.slice_cp(lo, hi)
+
+# reason: computes caret pixel rect (x, y, w, h) for OS IME candidate popup positioning
+@allow(primitive_api)
+pub fn gui_shell_ime_cursor_area(state: GuiShellState) -> (i64, i64, i64, i64):
+    val buffer = state.ctrl.session.active_buffer()
+    val pre_adv = if state.ime_preedit != "":
+        val pc = stb_cp_len(state.ime_preedit)
+        val ce = if state.ime_cursor_end > 0: stb_clamp(state.ime_cursor_end, 0, pc) else: pc
+        ce * 8
+    else:
+        0
+    if buffer == None:
+        return (320 + pre_adv, 50, 2, 24)
+    val cx = 320 + buffer.cursor_col * 8 + pre_adv
+    val cy = 50 + buffer.cursor_row * 24
+    (cx, cy, 2, 24)
+
+fn _gui_shell_apply_ime_preedit(state: GuiShellState, data: text) -> GuiShellState:
+    var s = state
+    val p1 = data.index_of("|")
+    var pre_txt = data
+    var b_start: i64 = -1
+    var b_end: i64 = -1
+    if p1 >= 0:
+        pre_txt = data.slice(0, p1)
+        val rest = data.slice(p1 + 1, data.byte_len())
+        val p2 = rest.index_of("|")
+        if p2 >= 0:
+            b_start = rest.slice(0, p2).to_i64()
+            b_end = rest.slice(p2 + 1, rest.byte_len()).to_i64()
+    val rng = gui_ime_preedit_cp_range(pre_txt, b_start, b_end)
+    val plen = stb_cp_len(pre_txt)
+    s.ime_preedit = pre_txt
+    s.ime_cursor_start = if rng.0 < 0: 0 else: stb_clamp(rng.0, 0, plen)
+    s.ime_cursor_end = if rng.1 < 0: plen else: stb_clamp(rng.1, s.ime_cursor_start, plen)
+    s.ctrl.status_msg = if pre_txt != "": "ime-preedit" else: "ime-cleared"
+    s
+
+fn _gui_shell_editor_mouse_down(state: GuiShellState, data: text) -> GuiShellState:
+    var s = _gui_shell_flush_ime_preedit(state)
+    val parts = data.split(",")
+    if parts.len() < 2:
+        return s
+    val row = parts[0].to_i64()
+    val col = parts[1].to_i64()
+    val extend = parts.len() >= 3 and (parts[2] == "1" or parts[2] == "true" or parts[2] == "shift")
+    var ctrl = s.ctrl
+    var buffer = ctrl.session.active_buffer()
+    if buffer == None:
+        return s
+    val stb = StudioTextBuffer.create(buffer.to_text())
+    val max_r = if stb.line_count() > 0: stb.line_count() - 1 else: 0
+    val r = stb_clamp(row, 0, max_r)
+    val c = stb_clamp(col, 0, stb_cp_len(stb.line_text(r)))
+    buffer.cursor_row = r
+    buffer.cursor_col = c
+    if extend:
+        val ord = _gui_shell_ordered_pair(s.sel_anchor_row, s.sel_anchor_col, r, c)
+        if ord.0 != ord.2 or ord.1 != ord.3:
+            buffer.set_selection_range(ord.0, ord.1, ord.2, ord.3)
+        else:
+            buffer.clear_selection_range()
+    else:
+        s.sel_anchor_row = r
+        s.sel_anchor_col = c
+        buffer.clear_selection_range()
+    ctrl.session.update_active_buffer(buffer)
+    s.editor_dragging = true
+    s.ctrl = ctrl
+    s
+
+fn _gui_shell_editor_mouse_move(state: GuiShellState, data: text) -> GuiShellState:
+    var s = state
+    if not s.editor_dragging:
+        return s
+    val parts = data.split(",")
+    if parts.len() < 2:
+        return s
+    val row = parts[0].to_i64()
+    val col = parts[1].to_i64()
+    var ctrl = s.ctrl
+    var buffer = ctrl.session.active_buffer()
+    if buffer == None:
+        return s
+    val stb = StudioTextBuffer.create(buffer.to_text())
+    val max_r = if stb.line_count() > 0: stb.line_count() - 1 else: 0
+    val r = stb_clamp(row, 0, max_r)
+    val c = stb_clamp(col, 0, stb_cp_len(stb.line_text(r)))
+    buffer.cursor_row = r
+    buffer.cursor_col = c
+    val ord = _gui_shell_ordered_pair(s.sel_anchor_row, s.sel_anchor_col, r, c)
+    if ord.0 != ord.2 or ord.1 != ord.3:
+        buffer.set_selection_range(ord.0, ord.1, ord.2, ord.3)
+    else:
+        buffer.clear_selection_range()
+    ctrl.session.update_active_buffer(buffer)
+    s.ctrl = ctrl
+    s
 
 fn gui_shell_handle_event(state: GuiShellState, event_kind: text, event_data: text) -> GuiShellState:
     var state = state
     if event_kind == "key":
-        _gui_handle_key(state, event_data)
+        state = _gui_handle_key_state(state, event_data)
     elif event_kind == "text":
-        _gui_handle_text(state, event_data)
+        state = _gui_shell_flush_ime_preedit(state)
+        state = _gui_shell_insert_utf8(state, event_data)
+    elif event_kind == "ime-preedit":
+        state = _gui_shell_apply_ime_preedit(state, event_data)
+    elif event_kind == "ime-commit":
+        state.ime_preedit = ""
+        state.ime_cursor_start = 0
+        state.ime_cursor_end = 0
+        state = _gui_shell_insert_utf8(state, event_data)
+    elif event_kind == "editor-mouse-down":
+        state = _gui_shell_editor_mouse_down(state, event_data)
+    elif event_kind == "editor-mouse-move":
+        state = _gui_shell_editor_mouse_move(state, event_data)
+    elif event_kind == "editor-mouse-up":
+        state.editor_dragging = false
     elif event_kind == "resize":
         _gui_handle_resize(state, event_data)
     elif event_kind == "close":
+        state = _gui_shell_flush_ime_preedit(state)
+        state.editor_dragging = false
         state.ctrl.running = false
     elif event_kind == "focus":
         state.ctrl.status_msg = "focused"
-    elif event_kind == "blur":
+    elif event_kind == "blur" or event_kind == "unfocused":
+        state = _gui_shell_flush_ime_preedit(state)
+        state.editor_dragging = false
         state.ctrl.status_msg = "unfocused"
+    elif event_kind == "input-overflow":
+        state = _gui_shell_flush_ime_preedit(state)
+        state.editor_dragging = false
+        state.ctrl.status_msg = "input-overflow"
     elif event_kind == "file-tree-select":
+        state = _gui_shell_flush_ime_preedit(state)
+        state.editor_dragging = false
         _gui_handle_file_tree_select(state, event_data)
     elif event_kind == "tab-select":
+        state = _gui_shell_flush_ime_preedit(state)
+        state.editor_dragging = false
         _gui_handle_tab_select(state, event_data)
     elif event_kind == "settings-change":
         _gui_handle_settings_change(state, event_data)
@@ -329,7 +692,7 @@ fn _gui_fold_toggle_state(state: GuiShellState, data: text) -> GuiShellState:
     var state = state
     var ctrl = state.ctrl
     var buffer = ctrl.session.active_buffer()
-    if buffer == nil:
+    if buffer == None:
         ctrl.status_msg = "no file open"
         state.ctrl = ctrl
         return state
@@ -409,7 +772,7 @@ fn _gui_inlay_hint_click_state(state: GuiShellState, data: text) -> GuiShellStat
     val line = line_text.to_i64()
     val col = col_text.to_i64()
     var buffer = ctrl.session.active_buffer()
-    if buffer == nil:
+    if buffer == None:
         ctrl.status_msg = "no file open"
         state.ctrl = ctrl
         return state
@@ -443,7 +806,7 @@ fn _gui_editor_hover_state(state: GuiShellState, data: text) -> GuiShellState:
         state.ctrl = ctrl
         return state
     var buffer = ctrl.session.active_buffer()
-    if buffer == nil:
+    if buffer == None:
         ctrl.status_msg = "no file open"
         state.ctrl = ctrl
         return state
@@ -676,6 +1039,78 @@ fn _gui_task_toggle_state(state: GuiShellState, data: text) -> GuiShellState:
     state.ctrl = ctrl
     state
 
+fn _gui_handle_key_state(state: GuiShellState, key: text) -> GuiShellState:
+    var s = state
+    if key == "Enter" and s.ime_preedit != "":
+        s = _gui_shell_flush_ime_preedit(s)
+        s.ctrl.status_msg = "ime-committed"
+        return s
+    if key == "Escape" and s.ime_preedit != "":
+        s.ime_preedit = ""
+        s.ime_cursor_start = 0
+        s.ime_cursor_end = 0
+        s.ctrl.status_msg = "ime-cancelled"
+        return s
+    if key == "Backspace":
+        return _gui_shell_delete_region_or_char(s, false)
+    if key == "Delete":
+        return _gui_shell_delete_region_or_char(s, true)
+    if key == "Ctrl+Z" or key == "Cmd+Z" or key == "Ctrl+z" or key == "Cmd+z":
+        return _gui_shell_undo(s)
+    if key == "Ctrl+Shift+Z" or key == "Cmd+Shift+Z" or key == "Shift+Ctrl+Z" or key == "Shift+Cmd+Z" or key == "Ctrl+Y" or key == "Cmd+Y" or key == "Ctrl+y" or key == "Cmd+y":
+        return _gui_shell_redo(s)
+    if key == "Ctrl+A" or key == "Cmd+A":
+        s = _gui_shell_flush_ime_preedit(s)
+        var ctrl = s.ctrl
+        var buffer = ctrl.session.active_buffer()
+        if buffer != None:
+            val stb = StudioTextBuffer.create(buffer.to_text())
+            val last_r = if stb.line_count() > 0: stb.line_count() - 1 else: 0
+            val last_c = stb_cp_len(stb.line_text(last_r))
+            s.sel_anchor_row = 0
+            s.sel_anchor_col = 0
+            buffer.cursor_row = last_r
+            buffer.cursor_col = last_c
+            if last_r > 0 or last_c > 0:
+                buffer.set_selection_range(0, 0, last_r, last_c)
+            ctrl.session.update_active_buffer(buffer)
+            ctrl.status_msg = "selected all"
+            s.ctrl = ctrl
+        return s
+    if key == "Ctrl+C" or key == "Cmd+C":
+        val selected = gui_shell_selected_text(s)
+        var copied = selected
+        if copied == "":
+            val buffer_cc = s.ctrl.session.active_buffer()
+            if buffer_cc != None:
+                copied = buffer_cc.line_at(buffer_cc.cursor_row_value())
+        if copied != "":
+            s.clipboard_text = copied
+            _ = editor_clipboard_copy(copied)
+            s.ctrl.status_msg = "copied"
+        return s
+    if key == "Ctrl+X" or key == "Cmd+X":
+        s = _gui_shell_flush_ime_preedit(s)
+        val cut = gui_shell_selected_text(s)
+        if cut != "":
+            s.clipboard_text = cut
+            _ = editor_clipboard_copy(cut)
+            s = _gui_shell_delete_region_or_char(s, false)
+            s.ctrl.status_msg = "cut"
+        return s
+    if key == "Ctrl+V" or key == "Cmd+V":
+        s = _gui_shell_flush_ime_preedit(s)
+        val os_clip = editor_clipboard_paste()
+        val clip = if os_clip != "": os_clip else: s.clipboard_text
+        if clip != "":
+            s.clipboard_text = clip
+            s = _gui_shell_insert_utf8(s, clip)
+            s.ctrl.status_msg = "pasted"
+        return s
+    s = _gui_shell_flush_ime_preedit(s)
+    _gui_handle_key(s, key)
+    s
+
 fn _gui_handle_key(mut state: GuiShellState, key: text):
     val gui_key = _gui_translate_key(key)
     if gui_key == "":
@@ -807,7 +1242,7 @@ fn _gui_editor_ctrl_click_state(state: GuiShellState, data: text) -> GuiShellSta
     val col = col_text.to_i64()
     var ctrl = next.ctrl
     var buffer = ctrl.session.active_buffer()
-    if buffer == nil:
+    if buffer == None:
         ctrl.status_msg = "no active buffer"
         next.ctrl = ctrl
         return next
@@ -841,36 +1276,6 @@ fn _gui_activate_active_language(state: GuiShellState):
 fn _drag_state_new() -> DragState:
     DragState(active: false, source_panel_id: "", source_zone: -1, mouse_x: 0, mouse_y: 0, drop_target_zone: -1)
 
-fn gui_handle_mouse_down(state: GuiShellState, drag: DragState, x: i64, y: i64) -> DragState:
-    val dock = state.ctrl.session.dock_layout
-    val zones: [i64] = [DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM]
-    var zi = 0
-    while zi < zones.len():
-        val zone = zones[zi]
-        val panels: [DockPanel] = dock.visible_panels_in(zone)
-        if panels.len() > 0:
-            val hit = _drag_hit_zone_tab(state, zone, x, y)
-            if hit != "":
-                return DragState(active: true, source_panel_id: hit, source_zone: zone, mouse_x: x, mouse_y: y, drop_target_zone: -1)
-        zi = zi + 1
-    drag
-
-fn gui_handle_mouse_move(state: GuiShellState, drag: DragState, x: i64, y: i64) -> DragState:
-    if not drag.active:
-        return drag
-    val target = gui_compute_drop_zone(state, x, y)
-    DragState(active: true, source_panel_id: drag.source_panel_id, source_zone: drag.source_zone, mouse_x: x, mouse_y: y, drop_target_zone: target)
-
-fn gui_handle_mouse_up(state: GuiShellState, drag: DragState) -> DragState:
-    if not drag.active:
-        return drag
-    if drag.drop_target_zone >= 0 and drag.drop_target_zone != drag.source_zone:
-        val dock = state.ctrl.session.dock_layout
-        dock.move_panel(drag.source_panel_id, drag.drop_target_zone)
-    else:
-        state.ctrl.session.dock_layout.set_active(drag.source_zone, drag.source_panel_id)
-    _drag_state_new()
-
 fn gui_compute_drop_zone(state: GuiShellState, x: i64, y: i64) -> i64:
     dock_pixel_drop_target(state.ctrl.session.dock_layout, state.config.initial_width, state.config.initial_height, x, y)
 
@@ -884,79 +1289,6 @@ fn gui_render_drop_overlay(state: GuiShellState, drag: DragState, width: i64, he
 
 fn _drag_hit_zone_tab(state: GuiShellState, zone: i64, x: i64, y: i64) -> text:
     dock_pixel_tab_at(state.ctrl.session.dock_layout, zone, state.config.initial_width, state.config.initial_height, x, y)
-
-
-
-fn gui_shell_render_frame(state: GuiShellState, spatial_dock: bool = false) -> GuiFrame:
-    val buffer = state.ctrl.active_buffer()
-    var tab_bar = gui_render_tab_bar_html(state.ctrl.session)
-    if tab_bar == "<div class=\"tab-bar\"></div>" and state.ctrl.session.documents.len() > 0:
-        var fallback_tabs = "<div class=\"tab-bar\">"
-        var dti: i64 = 0
-        while dti < state.ctrl.session.documents.len():
-            val doc_item = state.ctrl.session.documents[dti]
-            val active_cls = if dti == state.ctrl.session.active_index or (state.ctrl.session.active_index < 0 and dti == 0) then " active" else: ""
-            fallback_tabs = fallback_tabs + "<div class=\"tab" + active_cls + "\" data-event=\"tab-select\" data-value=\"" + dti.to_text() + "\">" + _gui_shell_escape_html(doc_item.display_name()) + "</div>"
-            dti = dti + 1
-        tab_bar = fallback_tabs + "</div>"
-    var file_tree_html = ""
-    if state.ctrl.file_tree_visible:
-        file_tree_html = gui_render_file_tree_html(state.ctrl.file_tree)
-        if not file_tree_html.contains("tree-node file") and state.ctrl.session.documents.len() > 0:
-            var doc_tree = "<div class=\"file-tree\"><div class=\"tree-node folder selected\">.</div>"
-            var fti: i64 = 0
-            while fti < state.ctrl.session.documents.len():
-                val doc_item = state.ctrl.session.documents[fti]
-                val sel_cls = if fti == state.ctrl.session.active_index or (state.ctrl.session.active_index < 0 and fti == 0) then " selected" else: ""
-                doc_tree = doc_tree + "<div class=\"tree-node file" + sel_cls + "\" data-event=\"file-tree-select\" data-value=\"" + _gui_shell_escape_html(doc_item.path()) + "\">" + _gui_shell_escape_html(doc_item.display_name()) + "</div>"
-                fti = fti + 1
-            file_tree_html = doc_tree + "</div>"
-    var editor_html = ""
-    if state.ctrl.settings_view.is_some():
-        editor_html = gui_render_settings_html(state.ctrl.settings_view, state.ctrl.config)
-    elif buffer != nil:
-        val doc = state.ctrl.session.active_document()
-        var lang = "text"
-        var path = buffer.path
-        var diagnostics: [EditorDiagnostic] = []
-        if doc != nil:
-            lang = doc.language_id
-            path = doc.path()
-            diagnostics = state.ctrl.diagnostic_store.diagnostics_for(path)
-        editor_html = gui_render_editor_area_with_diagnostics_and_hover_delay(buffer, lang, buffer.viewport, path, diagnostics, state.ctrl.config.hover_delay_ms)
-    else:
-        editor_html = "<div class=\"empty\">No file open</div>"
-    val doc_frame = state.ctrl.session.active_document()
-    val mode_str = editor_mode_name(state.ctrl.session.mode)
-    var status_extra = ""
-    if doc_frame != nil and doc_frame.language_id == "markdown" and doc_frame.cached_md_stats != nil:
-        status_extra = " | " + md_stats_to_status_bar(doc_frame.cached_md_stats)
-    if state.ctrl.session.documents.len() > 0 and doc_frame.custom_editor_id != "":
-        status_extra = status_extra + " | custom-editor:" + doc_frame.custom_editor_id
-    val hover_html = gui_render_lsp_hover_popup_html(state.ctrl.lsp_hover_popup)
-    val signature_html = gui_render_lsp_signature_popup_html(state.ctrl.lsp_signature_popup)
-    val view_ids = gui_shell_view_ids(state)
-    val views_extra = if view_ids.len() > 0 then " | views: " + view_ids.join(" ") else: ""
-    val status_html = "<div class=\"status\">" + mode_str + " | " + state.ctrl.status_msg + status_extra + views_extra + "</div>"
-    val legacy_panel_html = if state.ctrl.session.dock_layout.panel_zone(state.ctrl.session.dock_layout.active_right) < 0 then gui_render_side_panel_html(state, state.ctrl.session.dock_layout.active_right) else: ""
-    if spatial_dock:
-        return GuiFrame(
-            tab_bar_html: tab_bar,
-            file_tree_html: "",
-            editor_html: editor_html + hover_html + signature_html + legacy_panel_html,
-            status_html: status_html,
-            dock_sections: gui_shell_dock_sections(state, file_tree_html),
-            spatial_dock: true
-        )
-    val left_dock_html = gui_render_dock_zone_html(state, DOCK_LEFT, file_tree_html)
-    val right_dock_html = gui_render_dock_zone_html(state, DOCK_RIGHT, file_tree_html)
-    val bottom_dock_html = gui_render_dock_zone_html(state, DOCK_BOTTOM, file_tree_html)
-    GuiFrame(
-        tab_bar_html: tab_bar,
-        file_tree_html: left_dock_html,
-        editor_html: editor_html + hover_html + signature_html + right_dock_html + bottom_dock_html + legacy_panel_html,
-        status_html: status_html
-    )
 
 fn gui_render_side_panel_html(state: GuiShellState, panel_id: text) -> text:
     val a2ui_view_id = ide_a2ui_resolve_view_id(panel_id)
@@ -1050,31 +1382,6 @@ fn gui_render_side_panel_html(state: GuiShellState, panel_id: text) -> text:
                 oli = oli + 1
             right_panel_html = "<div class=\"outline-pane\">" + outline_content + "</div>"
     right_panel_html
-
-fn gui_shell_dock_zone_style(state: GuiShellState, zone: i64, width: i64, height: i64) -> text:
-    val rect = dock_pixel_layout_rect(state.ctrl.session.dock_layout, zone, width, height)
-    if zone == DOCK_BOTTOM:
-        val bottom = height - rect.y - rect.height
-        return "left:0;right:0;bottom:{bottom}px;height:{rect.height}px"
-    "left:{rect.x}px;top:{rect.y}px;width:{rect.width}px;height:{rect.height}px"
-
-fn gui_shell_dock_sections(state: GuiShellState, file_tree_html: text) -> [GuiDockSection]:
-    val dock = state.ctrl.session.dock_layout
-    var sections: [GuiDockSection] = []
-    for zone in [DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM]:
-        val panels = dock.visible_panels_in(zone)
-        if panels.len() > 0:
-            val selected = dock.active_in(zone)
-            var active = panels[0].id
-            var tabs: [GuiDockTab] = []
-            for panel in panels:
-                tabs.push(GuiDockTab(id: panel.id, label: panel.label))
-                if panel.id == selected:
-                    active = selected
-            val body = if active == "file-tree" then file_tree_html else: gui_render_side_panel_html(state, active)
-            val size = dock_pixel_zone_size(dock, zone)
-            sections.push(GuiDockSection(zone: zone, size: size, tabs: tabs, active: active, body_html: body))
-    sections
 
 fn gui_render_dock_zone_html(state: GuiShellState, zone: i64, file_tree_html: text) -> text:
     val dock = state.ctrl.session.dock_layout
@@ -1181,8 +1488,8 @@ fn _gui_payload_part(payload: text, index: i64) -> text:
     var current = 0
     var start = 0
     var i = 0
-    while i < payload.len():
-        if payload.char_at(i) == "|":
+    while i < payload.byte_len():
+        if payload.substring(i, i + 1) == "|":
             if current == index:
                 return payload.slice(start, i)
             current = current + 1
@@ -1204,10 +1511,6 @@ fn _gui_shell_escape_attr_token(value: text) -> text:
     if result == "":
         return "item"
     result
-
-fn gui_shell_present_frame(frame: GuiFrame):
-    val html = "<html><body>" + frame.tab_bar_html + frame.file_tree_html + frame.editor_html + frame.status_html + "</body></html>"
-    html_gui_present(html)
 
 fn gui_render_diagnostics_tools_html() -> text:
     "<div class=\"diagnostics-tools\"><button type=\"button\" data-event=\"diagnostics-filter\" data-filter=\"|\">All</button><button type=\"button\" data-event=\"diagnostics-filter\" data-filter=\"error|\">Errors</button><button type=\"button\" data-event=\"diagnostics-filter\" data-filter=\"warning|\">Warnings</button><button type=\"button\" data-event=\"diagnostics-sort\" data-sort=\"severity\">Sort severity</button><button type=\"button\" data-event=\"diagnostics-sort\" data-sort=\"path\">Sort path</button><button type=\"button\" data-event=\"diagnostics-group\" data-group=\"severity\">Group severity</button><button type=\"button\" data-event=\"diagnostics-group\" data-group=\"source\">Group source</button></div>"
@@ -1277,25 +1580,6 @@ fn _gui_workspace_edit_selection_label(detail: text) -> text:
         return detail
     detail.slice(0, idx)
 
-# SDL-backed presentation path.
-# Delegates to gui_sdl_present_frame from gui_sdl_bridge.spl.
-# The caller is responsible for creating the window via gui_sdl_init.
-fn gui_shell_present_frame_sdl(window: i64, frame: GuiFrame):
-    gui_sdl_present_frame(window, frame)
-
-
-
-fn gui_shell_poll_event() -> GuiEvent:
-    val event = html_gui_poll_event()
-    GuiEvent(kind: event.kind, data: event.data)
-
-fn gui_shell_poll_event_sdl() -> GuiEvent:
-    gui_sdl_poll()
-
-struct MouseCoords:
-    x: i64
-    y: i64
-
 fn _parse_mouse_coords(data: text) -> MouseCoords:
     val comma_idx = data.index_of(",")
     if comma_idx < 0:
@@ -1304,5 +1588,5 @@ fn _parse_mouse_coords(data: text) -> MouseCoords:
     val y_str = data.slice(comma_idx + 1, data.byte_len())
     MouseCoords(x: x_str.to_i64(), y: y_str.to_i64())
 
-export gui_shell_dock_sections, gui_shell_dock_zone_style
+export gui_shell_dock_sections, gui_shell_dock_zone_style, gui_shell_ime_cursor_area, gui_shell_selected_text
 export GuiFrame, GuiEvent, GuiShellState, DragState, MouseCoords, GuiShellEventResult, GuiTableCellPayload, gui_shell_new, gui_shell_apply_profile, gui_shell_render_frame, gui_shell_view_ids, gui_shell_run, gui_shell_run_sdl, gui_shell_run_profile, gui_shell_run_sdl_profile, gui_handle_mouse_down, gui_handle_mouse_move, gui_handle_mouse_up, gui_shell_handle_event, gui_render_diagnostics_table_html, gui_render_lsp_signature_popup_html, gui_render_lsp_hover_popup_html, gui_render_dock_zone_html, gui_render_side_panel_html

@@ -6,7 +6,8 @@
 #
 # Feature ID: #RJE-008
 
-use std.io_runtime.{shell}
+use std.io.{thread_sleep_ms}
+use std.io_runtime.{process_run, process_spawn_async, process_kill}
 use std.nogc_sync_mut.debug.remote.exec.types.{
     MemoryMap, Architecture, arm_reg_name
 }
@@ -15,6 +16,12 @@ use std.nogc_sync_mut.debug.remote.protocol.gdb_mi.{GdbMiClient}
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig, Architecture}
 use std.nogc_sync_mut.debug.remote.exec.capability_report.{CapabilityReport, probe_qemu_arm}
 use app.debug.nogc_sync_mut.remote.replay.hardware_replay_controller.{HardwareReplayController}
+
+val QEMU_ARM_MAX_READ_BYTES: i64 = 16777216
+val QEMU_ARM_MAX_WAIT_MS: i64 = 600000
+
+fn _qemu_arm_valid_port(port: i32) -> bool:
+    port > 0 and port <= 65535
 
 fn default_qemu_arm_gdb_port() -> i32:
     1235
@@ -37,9 +44,10 @@ pub class QemuArmAdapter:
         )
 
     fn is_available() -> bool:
-        val qemu = shell("command -v qemu-system-arm >/dev/null 2>&1")
-        val gdb = shell("command -v gdb-multiarch >/dev/null 2>&1 || command -v arm-none-eabi-gdb >/dev/null 2>&1")
-        qemu.exit_code == 0 and gdb.exit_code == 0
+        val (_, _, qemu_code) = process_run("which", ["qemu-system-arm"])
+        val (_, _, gdb1_code) = process_run("which", ["gdb-multiarch"])
+        val (_, _, gdb2_code) = process_run("which", ["arm-none-eabi-gdb"])
+        qemu_code == 0 and (gdb1_code == 0 or gdb2_code == 0)
 
     fn capability_report() -> CapabilityReport:
         probe_qemu_arm()
@@ -47,16 +55,21 @@ pub class QemuArmAdapter:
     me connect() -> Result<text, text>:
         if not self.is_available():
             return Err("qemu-system-arm or target-aware GDB not available")
+        if not _qemu_arm_valid_port(self.port):
+            return Err("invalid QEMU ARM GDB port")
 
-        val cmd = "qemu-system-arm -machine lm3s6965evb -nographic -no-reboot -gdb tcp::{self.port} -S >/dev/null 2>&1 & echo $!"
-        val start = shell(cmd)
-        val pid_text = start.stdout.trim()
-        self.qemu_pid = if pid_text.len() > 0: pid_text.to_i64() else: -1
+        self.qemu_pid = process_spawn_async("qemu-system-arm", [
+            "-machine", "lm3s6965evb",
+            "-nographic",
+            "-no-reboot",
+            "-gdb", "tcp::{self.port}",
+            "-S",
+        ])
 
         if self.qemu_pid <= 0:
             return Err("failed to launch QEMU")
 
-        shell("sleep 0.5")
+        thread_sleep_ms(500)
 
         val config = DebugConfig(
             host: "localhost",
@@ -79,15 +92,15 @@ pub class QemuArmAdapter:
         match self.gdb:
             Some(g): g.disconnect()
             nil: pass_dn
-        self.gdb = nil
+        self.gdb = None
         self.stop_qemu()
         self.connected = false
 
     me stop_qemu():
         if self.qemu_pid > 0:
-            shell("kill {self.qemu_pid} >/dev/null 2>&1 || true")
-            shell("sleep 0.1")
-            shell("kill -9 {self.qemu_pid} >/dev/null 2>&1 || true")
+            process_kill(self.qemu_pid)
+            thread_sleep_ms(100)
+            process_kill(self.qemu_pid)
             self.qemu_pid = 0
 
     fn write_code(addr: i64, bytes: [i32]) -> Result<text, text>:
@@ -96,6 +109,8 @@ pub class QemuArmAdapter:
             nil: Err("not connected")
 
     fn read_code(addr: i64, size: i64) -> Result<[i32], text>:
+        if size <= 0 or size > QEMU_ARM_MAX_READ_BYTES:
+            return Err("invalid read size")
         match self.gdb:
             Some(g): g.read_memory(addr, size as i32)
             nil: Err("not connected")
@@ -122,10 +137,8 @@ pub class QemuArmAdapter:
     fn wait_halt(timeout_ms: i64) -> Result<text, text>:
         match self.gdb:
             Some(g):
-                val secs = if timeout_ms <= 0: 1 else:
-                    val whole = timeout_ms / 1000
-                    if whole < 1: 1 else: whole
-                shell("sleep {secs}")
+                val wait_ms = if timeout_ms <= 0: 1000 else: (if timeout_ms > QEMU_ARM_MAX_WAIT_MS: QEMU_ARM_MAX_WAIT_MS else: timeout_ms)
+                thread_sleep_ms(wait_ms)
                 g.halt()
             nil: Err("not connected")
 
@@ -149,7 +162,7 @@ pub class QemuArmAdapter:
         val self_ref = self
         HardwareReplayController.create(
             16,
-            self_ref.read_register(_1 as i64),
+            \reg: self_ref.read_register(reg as i64),
             \reg, val_: self_ref.write_register(reg as i64, val_),
             \addr, size: self_ref.read_code(addr, size as i64),
             \addr, bytes: self_ref.write_code(addr, bytes))

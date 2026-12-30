@@ -1,7 +1,8 @@
 #!/bin/sh
 # Regression contract for scripts/resource/process-tree-rss-watchdog.pl:
 # extracts parse_proc_stat_record and verifies Linux detached-zombie /proc/<pid>/stat
-# handling (state=Z, ppid=0, pgid=-1, sid=-1, rss=0) while keeping live tasks,
+# handling (state=Z, ppid=0, pgid=-1, sid=-1, rss=0; and the same triple on an
+# auto-reaped S/D/R task with vsize=0, rss=0) while keeping live tasks,
 # nonzero-RSS zombies, nonzero-parent zombies, and partial negative IDs fail-closed.
 # Usage: sh check-watchdog-proc-stat-detached-zombie.shs [watchdog.pl]
 # Verdict convention (guard-soundness wave 4): em-dash PASS —/FAIL —/ERROR —
@@ -23,9 +24,12 @@ my $code = "use strict; use warnings;\n$fn\n1;\n";
 eval $code or gate_fail("failed to load parse_proc_stat_record: $@");
 
 sub mkstat {
-    my ($pid, $comm, $state, $ppid, $pgrp, $sid, $start, $rss) = @_;
+    my ($pid, $comm, $state, $ppid, $pgrp, $sid, $start, $rss, $vsize, $threads) = @_;
+    $vsize = 0 unless defined $vsize;
+    $threads = 0 unless defined $threads;
     my @mid = (0) x 15;
-    return "$pid ($comm) $state $ppid $pgrp $sid @mid $start 0 $rss 0\n";
+    $mid[13] = $threads;
+    return "$pid ($comm) $state $ppid $pgrp $sid @mid $start $vsize $rss 0\n";
 }
 
 # 1. Exact observed detached zombie (Linux do_task_stat !pid_alive)
@@ -53,9 +57,16 @@ gate_fail("zombie with ppid=1 and negative ids must die") unless $@ && $@ =~ /ma
 eval { parse_proc_stat_record(13, mkstat(13, "sh", "Z", 0, -1, 100, 100, 0), 4) };
 gate_fail("zombie with partial negative ids must die") unless $@ && $@ =~ /malformed \/proc\/13\/stat/;
 
-# 6. Live sleeping task with ppid=0, pgid=-1, sid=-1 -> fail-closed
-eval { parse_proc_stat_record(14, mkstat(14, "sh", "S", 0, -1, -1, 100, 0), 4) };
-gate_fail("live S task with negative ids must die") unless $@ && $@ =~ /malformed \/proc\/14\/stat/;
+# 6. Exact observed auto-reaped S task (!pid_alive triple, vsize=0, rss=0) -> undef;
+#    the same triple with any memory (rss or vsize) -> fail-closed
+my $obs_s = "2925382 (sleep) S 0 -1 -1 0 -1 4227084 63 0 0 0 0 0 0 0 20 0 0 0 176843083 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 3 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+my $rs = eval { parse_proc_stat_record(2925382, $obs_s, 4) };
+gate_fail("observed dead S task threw: $@") if $@;
+gate_fail("observed dead S task must return undef") if defined $rs;
+eval { parse_proc_stat_record(14, mkstat(14, "sh", "S", 0, -1, -1, 100, 1), 4) };
+gate_fail("S task with negative ids and rss=1 must die") unless $@ && $@ =~ /malformed \/proc\/14\/stat/;
+eval { parse_proc_stat_record(17, mkstat(17, "sh", "S", 0, -1, -1, 100, 0, 4096), 4) };
+gate_fail("S task with negative ids and vsize>0 must die") unless $@ && $@ =~ /malformed \/proc\/17\/stat/;
 
 # 7. Normal attached zombie -> record with zombie=1, rss=0
 my $az = eval { parse_proc_stat_record(15, mkstat(15, "sh", "Z", 1234, 1234, 1234, 555, 0), 4) };
@@ -67,5 +78,90 @@ my $lt = eval { parse_proc_stat_record(16, mkstat(16, "simple", "R", 1234, 1234,
 gate_fail("live task threw: $@") if $@;
 gate_fail("live task mismatch") unless defined($lt) && $lt->{zombie} == 0 && $lt->{rss} == 40 && $lt->{parent} == 1234 && $lt->{group} == 1234 && $lt->{session} == 1234 && $lt->{identity} eq "t777";
 
-print "PASS — 8 parse_proc_stat_record detached-zombie cases verified\n";
+# 9. A task released between the kernel reading its memory and its IDs still shows
+# memory (exact Stage 2 record). Reading again decides: gone, a new task, or malformed.
+my ($ob) = $s =~ /^(sub observe_proc_task \{.*?\n\})/ms or gate_fail("observe_proc_task not found in $p");
+my @reads;
+sub read_proc_stat_record { return shift @reads }
+eval "use strict; use warnings; use Errno qw(ESRCH ENOENT);\n$ob\n1;\n" or gate_fail("failed to load observe_proc_task: $@");
+my $released = "2272885 (clang-23) R 0 -1 -1 0 -1 4227084 7909 0 0 0 35 0 0 0 30 10 0 0 180542928 287113216 24773 0\n";
+@reads = ($released, undef);
+my $gone = eval { observe_proc_task($p, 2272885, 4) };
+gate_fail("released task with memory threw: $@") if $@;
+gate_fail("released task with memory must be undef") if defined($gone);
+@reads = ($released, mkstat(2272885, "simple", "R", 1234, 1234, 1234, 888, 10));
+my $reused = eval { observe_proc_task($p, 2272885, 4) };
+gate_fail("reused pid lost: $@") unless defined($reused) && $reused->{identity} eq "t888" && $reused->{rss} == 40;
+@reads = ($released) x 5;
+eval { observe_proc_task($p, 2272885, 4) };
+gate_fail("a released shape that stays must die") unless $@ && $@ =~ /malformed \/proc\/2272885\/stat/;
+gate_fail("reads must stop after 3 attempts") unless @reads == 2;
+@reads = (mkstat(18, "sh", "S", 5, -1, 5, 100, 1), undef);
+eval { observe_proc_task($p, 18, 4) };
+gate_fail("a partly negative id must die on the first read") unless $@ && @reads == 1;
+
+# 10. The cap confirmation asks the same question about the same record.
+my ($ex) = $s =~ /^(sub proc_task_exited \{.*?\n\})/ms or gate_fail("proc_task_exited not found in $p");
+my $small;
+sub read_small_file { return $small }
+eval "use strict; use warnings;\n$ex\n1;\n" or gate_fail("failed to load proc_task_exited: $@");
+$small = $released;
+gate_fail("released task must count as exited") unless proc_task_exited(2272885);
+$small = mkstat(19, "a) R 5 6 7 (b", "R", 5, 6, 7, 100, 1);
+gate_fail("live task must not count as exited") if proc_task_exited(19);
+$small = mkstat(20, "worker", "Z", 5, 6, 7, 100, 0, 0, 2);
+gate_fail("zombie leader with num_threads=2 must not count as exited") if proc_task_exited(20);
+$small = mkstat(21, "worker", "Z", 5, 6, 7, 100, 0, 0, 1);
+gate_fail("single-threaded zombie must count as exited") unless proc_task_exited(21);
+
+# 11. Exited thread-group leader (state=Z, num_threads>1, rss=0) reads a live
+# sibling under task/<tid>/stat so shared mm RSS and liveness are preserved.
+use File::Temp qw(tempdir);
+my $fake_root = tempdir(CLEANUP => 1);
+my $pdir = "$fake_root/500";
+mkdir $pdir or gate_error("mkdir $pdir: $!");
+mkdir "$pdir/task" or gate_error("mkdir task: $!");
+mkdir "$pdir/task/500" or gate_error("mkdir task/500: $!");
+mkdir "$pdir/task/501" or gate_error("mkdir task/501: $!");
+mkdir "$pdir/task/502" or gate_error("mkdir task/502: $!");
+mkdir "$pdir/task/503" or gate_error("mkdir task/503: $!");
+my $write_file = sub {
+    my ($path, $content) = @_;
+    open(my $wf, ">", $path) or gate_error("write $path: $!");
+    print $wf $content;
+    close $wf;
+};
+$write_file->("$pdir/stat", mkstat(500, "leader", "Z", 1234, 1234, 1234, 900, 0, 0, 4));
+$write_file->("$pdir/task/500/stat", mkstat(500, "leader", "Z", 1234, 1234, 1234, 900, 0, 0, 4));
+$write_file->("$pdir/task/501/stat", mkstat(501, "exited", "Z", 1234, 1234, 1234, 901, 0, 0, 4));
+$write_file->("$pdir/task/502/stat", mkstat(502, "live1", "S", 1234, 1234, 1234, 902, 51200, 209715200, 4));
+$write_file->("$pdir/task/503/stat", mkstat(503, "live2", "S", 1234, 1234, 1234, 903, 51200, 209715200, 4));
+
+my $mt_pkg = "RealStatReader";
+my ($rr) = $s =~ /^(sub read_proc_stat_record \{.*?\n\})/ms or gate_fail("read_proc_stat_record not found in $p");
+eval "package $mt_pkg; use strict; use warnings; use Errno qw(ESRCH ENOENT);\n$fn\n$rr\n$ob\n1;\n"
+    or gate_fail("failed to load real stat reader helpers: $@");
+my $mt = eval { RealStatReader::observe_proc_task("$pdir/stat", 500, 4) };
+gate_fail("exited leader with live siblings threw: $@") if $@;
+gate_fail("exited leader must report live sibling rss=204800 and zombie=0")
+    unless defined($mt) && $mt->{zombie} == 0 && $mt->{rss} == 204800 && $mt->{threads} == 4 && $mt->{identity} eq "t900" && $mt->{parent} == 1234;
+
+# 12. Exited leader whose task directory vanished returns undef.
+my $pdir_gone = "$fake_root/600";
+mkdir $pdir_gone or gate_error("mkdir $pdir_gone: $!");
+$write_file->("$pdir_gone/stat", mkstat(600, "leader", "Z", 1234, 1234, 1234, 910, 0, 0, 2));
+my $mt_gone = eval { RealStatReader::observe_proc_task("$pdir_gone/stat", 600, 4) };
+gate_fail("exited leader without task dir threw: $@") if $@;
+gate_fail("exited leader without task dir must return undef") if defined($mt_gone);
+
+# 13. Single-threaded attached zombie stays zombie=1, rss=0 even without task/.
+my $pdir_z1 = "$fake_root/700";
+mkdir $pdir_z1 or gate_error("mkdir $pdir_z1: $!");
+$write_file->("$pdir_z1/stat", mkstat(700, "child", "Z", 1234, 1234, 1234, 920, 0, 0, 1));
+my $mt_z1 = eval { RealStatReader::observe_proc_task("$pdir_z1/stat", 700, 4) };
+gate_fail("single-threaded zombie threw: $@") if $@;
+gate_fail("single-threaded zombie must stay zombie=1 rss=0")
+    unless defined($mt_z1) && $mt_z1->{zombie} == 1 && $mt_z1->{rss} == 0;
+
+print "PASS — 21 detached-task and exited-leader cases verified\n";
 '

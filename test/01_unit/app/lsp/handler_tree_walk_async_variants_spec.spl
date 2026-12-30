@@ -1,0 +1,99 @@
+# @cover src/app/lsp/gc_async_mut/handlers/references.spl
+# @cover src/app/lsp/gc_async_mut/handlers/completion.spl
+# @cover src/app/lsp/nogc_async_mut/handlers/verification.spl
+# @cover src/app/lsp/nogc_async_mut/handlers/diagnostics.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/tree_walk.spl
+# @req REQ-SSPEC-UNIT
+"""
+# The async copies of the LSP tree handlers return what they find
+
+Prevention for `lsp_tree_handlers_drop_nodes_found_in_closure_2026-12-23`.
+`handler_tree_walk_spec.spl` covers the `nogc_sync_mut` handlers; the same
+fault was written in the `gc_async_mut` and `nogc_async_mut` copies. The tree
+here is deeper, so a walk that stops below the first level also fails.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.lsp.gc_async_mut.handlers.references.{find_all_references}
+use app.lsp.gc_async_mut.handlers.completion.{collect_symbols}
+use app.lsp.nogc_async_mut.handlers.verification.{VerifiedSymbol, find_io_calls_in_symbol, find_verified_symbols}
+use app.lsp.nogc_async_mut.handlers.diagnostics.{find_error_nodes}
+use app.lsp.nogc_sync_mut.handlers.tree_walk.{tree_node_ids}
+
+struct Span:
+    start_line: i64
+    start_column: i64
+    end_line: i64
+    end_column: i64
+
+struct Node:
+    kind: text
+    text: text
+    span: Span
+    children: [i64]
+    fields: Dict<text, i64>
+    has_error: bool
+
+struct Tree:
+    arena: Dict<i64, Node>
+    root_node: i64
+
+fn tw_node(line: i64, kind: text, name: text, children: [i64], fields: Dict<text, i64>) -> Node:
+    Node(kind: kind, text: name, span: Span(start_line: line, start_column: 0, end_line: line, end_column: 9), children: children, fields: fields, has_error: false)
+
+fn tw_deep_tree() -> Tree:
+    """`fn outer` holds `fn inner`, which calls `print` and has an ERROR; then `@verify class Late`."""
+    var arena: Dict<i64, Node> = {}
+    arena[0] = tw_node(0, "module", "", [1, 9], {})
+    arena[1] = tw_node(1, "function_def", "", [2, 3], {"name": 2})
+    arena[2] = tw_node(1, "identifier", "outer", [], {})
+    arena[3] = tw_node(2, "block", "", [4], {})
+    arena[4] = tw_node(3, "function_def", "", [5, 6, 8], {"name": 5})
+    arena[5] = tw_node(3, "identifier", "inner", [], {})
+    arena[6] = tw_node(4, "call", "", [7], {"function": 7})
+    arena[7] = tw_node(4, "identifier", "print", [], {})
+    arena[8] = tw_node(5, "ERROR", "", [], {})
+    arena[9] = tw_node(6, "class_def", "", [10, 11], {"name": 10})
+    arena[10] = tw_node(6, "identifier", "Late", [], {})
+    arena[11] = tw_node(6, "decorator", "@verify", [], {})
+    Tree(arena: arena, root_node: 0)
+
+describe "LSP tree handlers of the async variants":
+    it "walks every level in source order":
+        step("List the ids of a tree with five levels")
+        expect(tree_node_ids(tw_deep_tree())).to_equal([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+
+    it "skips an id that the tree does not hold":
+        step("Point the module at a node that is missing")
+        var tree = tw_deep_tree()
+        tree.arena[0] = tw_node(0, "module", "", [99, 9], {})
+        expect(tree_node_ids(tree)).to_equal([0, 9, 10, 11])
+
+    it "finds a reference below the first level":
+        step("Find `inner`")
+        val references = find_all_references(tw_deep_tree(), "inner", true)
+        expect(references.len()).to_equal(1)
+        expect(references[0].span.start_line).to_equal(3)
+
+    it "offers the nested function too":
+        step("Collect completion symbols")
+        var labels = ""
+        for item in collect_symbols(tw_deep_tree()):
+            labels = labels + item.label + " "
+        expect(labels).to_equal("outer inner Late ")
+
+    it "reports the nested error node":
+        step("Find ERROR nodes")
+        val errors = find_error_nodes(tw_deep_tree())
+        expect(errors.len()).to_equal(1)
+        expect(errors[0].span.start_line).to_equal(5)
+
+    it "finds the nested IO call and the verified class":
+        step("Look inside `outer`, then for @verify")
+        val symbol = VerifiedSymbol.new("outer", "function", Span(start_line: 1, start_column: 0, end_line: 5, end_column: 9))
+        val calls = find_io_calls_in_symbol(tw_deep_tree(), symbol)
+        expect(calls.len()).to_equal(1)
+        expect(calls[0].span.start_line).to_equal(4)
+        val symbols = find_verified_symbols(tw_deep_tree())
+        expect(symbols.len()).to_equal(1)
+        expect(symbols[0].name).to_equal("Late")

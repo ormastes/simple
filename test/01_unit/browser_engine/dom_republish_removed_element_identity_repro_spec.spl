@@ -1,0 +1,103 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+# Tracks: doc/08_tracking/bug/db/dom_republish_reuses_removed_element_js_object_2026-12-23.sdn
+"""
+Reproducer for dom_republish_reuses_removed_element_js_object_2026-12-23:
+1. Removing element a and appending a newly created div d in the same script
+   must keep d's JS object identity (getElementById('d') === d) and never reuse
+   a's JS object or a's forwards-filled animation.
+2. Removing a in one script and re-appending a in a later script must keep a's
+   JS object identity (getElementById('a') === a), render style writes to a,
+   and keep a running animation of a painting.
+"""
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.*
+use std.gc_async_mut.web.browser_session.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+fn _val_str(v: JsValue) -> text:
+    match v:
+        JsValue.String(s): s
+        JsValue.Number(n): "{n}"
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Undefined: "undefined"
+        _: "[object]"
+
+fn run_steps(html: text, steps: [text]) -> text:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://dom-id.test/index.html", html):
+        return "OpenError: {e}"
+    var last = ""
+    var now: i64 = 0
+    for step_src in steps:
+        if step_src.starts_with("adv:"):
+            val target = now + (step_src.slice(4, step_src.len()).to_int() ?? 0)
+            while now < target:
+                now = now + 16
+                session.advance_time(now)
+        elif step_src.starts_with("rendered:"):
+            last = "{session.render_html_document().contains(step_src.slice(9, step_src.len()))}"
+        else:
+            match session.eval_script(step_src):
+                Ok(v): last = _val_str(v)
+                Err(e): return "Error: {e}"
+    last
+
+describe "DOM republish preserves element JS identity across remove and append":
+    it "keeps new element d identity when a is removed and d is appended in the same script":
+        val got = run_steps(r"<div id='a' style='opacity:1'>x</div>", [
+            r"var a = document.getElementById('a'); a.remove(); var d = document.createElement('div'); d.id = 'd'; document.body.appendChild(d); 'done'",
+            r"var found = document.getElementById('d'); [found === d, found === a].join(',')"
+        ])
+        expect(got).to_equal("true,false")
+
+    it "does not map removed a's JS object id onto newly appended d in dom_route_index_by_object_id":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://dom-id.test/index.html", r"<div id='a' style='opacity:1'>x</div>").is_ok()).to_equal(true)
+        val a_id_str = match session.eval_script(r"var a = document.getElementById('a'); String(a.__simple_id)"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(a_id_str != "" and a_id_str != "undefined").to_equal(true)
+        expect(session.eval_script(r"a.remove(); var d = document.createElement('div'); d.id = 'd'; d.style.width = '64px'; document.body.appendChild(d); 'swapped'").is_ok()).to_equal(true)
+        val check = match session.eval_script(r"[document.getElementById('d') === d, document.getElementById('d') === a, String(d.__simple_id) !== String(a.__simple_id)].join(',')"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(check).to_equal("true,false,true")
+        val d_id_str = match session.eval_script(r"String(d.__simple_id)"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(d_id_str != a_id_str).to_equal(true)
+        val state = session.runtime_state.unwrap()
+        # Removed a's JS object must NOT remain mapped to a live DOM route (prevents WAAPI fill leakage),
+        # while d's own JS object must be bound to d's live route.
+        expect(state.dom_route_index_by_object_id.get(a_id_str).is_none()).to_equal(true)
+        expect(state.dom_route_index_by_object_id.get(d_id_str).is_some()).to_equal(true)
+        expect(session.eval_script(r"d.style.width = '91px'; 'styled'").is_ok()).to_equal(true)
+        expect(session.render_html_document().contains("91px")).to_equal(true)
+
+    it "keeps identity, route binding, and style writes when a is removed in one script and re-appended in a later script":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://dom-id.test/index.html", r"<div id='a' style='opacity:1;width:10px'>x</div>").is_ok()).to_equal(true)
+        val a_id_str = match session.eval_script(r"var a = document.getElementById('a'); String(a.__simple_id)"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(session.eval_script(r"a.remove(); 'removed'").is_ok()).to_equal(true)
+        # While detached, a has no live DOM route yet retains its JS properties
+        val detached_state = session.runtime_state.unwrap()
+        expect(detached_state.dom_route_index_by_object_id.get(a_id_str).is_none()).to_equal(true)
+        val detached_props = match session.eval_script(r"[a.tagName, a.id].join(',')"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(detached_props).to_equal("DIV,a")
+        # Later script re-inserts a and writes a style property
+        expect(session.eval_script(r"document.body.appendChild(a); a.style.width = '77px'; 'reinserted'").is_ok()).to_equal(true)
+        val same = match session.eval_script(r"String(document.getElementById('a') === a)"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(same).to_equal("true")
+        expect(session.render_html_document().contains("77px")).to_equal(true)
+        # Re-inserted a's original JS object id is bound back to a live DOM route
+        val rebound_state = session.runtime_state.unwrap()
+        expect(rebound_state.dom_route_index_by_object_id.get(a_id_str).is_some()).to_equal(true)

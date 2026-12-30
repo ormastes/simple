@@ -1,0 +1,78 @@
+"""
+# x86_32 boot runtime executes real text join, compare, and UTF-8 char count
+
+Prevention & execution test for simpleos_x86_32_text_join_compare_length_not_linked_2026-12-25.
+Extracts the real _x86_32_cstr_len_bounded, _x86_32_text_view, rt_strcat_tagged,
+rt_string_char_count, and rt_text_eq_any bodies from x86_32/boot/baremetal_stubs.c
+and runs them on host against raw literals and heap strings.
+"""
+# @tag:unix
+# @cover examples/09_embedded/simple_os/arch/x86_32/boot/baremetal_stubs.c
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+describe "x86_32 boot runtime text execution contract":
+    it "joins 'a' + 'b', compares equal to 'ab', and counts UTF-8 code points":
+        val (out, err, code) = process_run("sh", ["-c", """
+set -eu
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+src=examples/09_embedded/simple_os/arch/x86_32/boot/baremetal_stubs.c
+awk '/^static size_t _x86_32_cstr_len_bounded/ { on = 1 } on { print } /^void rt_array_free\(/ { exit }' "$src" > "$work/text.inc"
+cat > "$work/test.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int64_t RuntimeValue;
+#define TAG_MASK 0x7ULL
+#define TAG_HEAP 0x1ULL
+#define TAG_SPECIAL 0x3ULL
+#define NIL_VALUE ((RuntimeValue)TAG_SPECIAL)
+#define IS_NIL(v) ((v) == NIL_VALUE)
+#define IS_HEAP(v) (((uint64_t)(v) & TAG_MASK) == TAG_HEAP)
+#define ENCODE_PTR(p) ((RuntimeValue)((uint64_t)(uintptr_t)(p) | TAG_HEAP))
+#define DECODE_PTR(v) ((void*)((uint64_t)(v) & ~TAG_MASK))
+#define HEAP_STRING 1
+typedef struct { uint32_t type; uint32_t size; } HeapHeader;
+typedef struct { HeapHeader hdr; uint32_t len; char data[]; } RuntimeString;
+static char _heap[65536] __attribute__((aligned(16)));
+static size_t _heap_off = 0;
+static void *test_malloc(size_t n) {
+    size_t aligned = (n + 15u) & ~(size_t)15u;
+    if (_heap_off + aligned > sizeof(_heap)) return NULL;
+    void *p = _heap + _heap_off;
+    _heap_off += aligned;
+    return p;
+}
+#define malloc test_malloc
+static RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b) { return a == b ? 1 : 0; }
+#include "text.inc"
+int main(void) {
+    int fails = 0;
+    /* Place "a" and "b" with byte alignment so one may sit at addr%8==1 (matching TAG_HEAP). */
+    static const char raw_buf[] = "xa\0b\0ab\0ac\0\xC3\xA9!";
+    RuntimeValue a = (RuntimeValue)(uintptr_t)(raw_buf + 1);
+    RuntimeValue b = (RuntimeValue)(uintptr_t)(raw_buf + 3);
+    RuntimeValue ab = rt_strcat_tagged(a, b);
+    if (!IS_HEAP(ab)) { printf("FAIL ab not heap\n"); return 1; }
+    RuntimeString *s = (RuntimeString *)DECODE_PTR(ab);
+    if (s->len != 2 || memcmp(s->data, "ab", 2) != 0) { printf("FAIL joined len=%u data='%.*s'\n", s->len, (int)s->len, s->data); fails++; }
+    if (rt_text_eq_any(ab, (RuntimeValue)(uintptr_t)(raw_buf + 5)) != 1) { printf("FAIL eq ab\n"); fails++; }
+    if (rt_text_eq_any(ab, (RuntimeValue)(uintptr_t)(raw_buf + 8)) != 0) { printf("FAIL neq ac\n"); fails++; }
+    if (rt_string_char_count(ab) != 2) { printf("FAIL len(ab) != 2\n"); fails++; }
+    /* UTF-8 2-byte code point 'é' + '!' => 3 bytes, 2 code points. */
+    if (rt_string_char_count((RuntimeValue)(uintptr_t)(raw_buf + 11)) != 2) { printf("FAIL utf8 count\n"); fails++; }
+    if (!fails) printf("PASS x86_32 text runtime execution\n");
+    return fails ? 1 : 0;
+}
+EOF
+/usr/lib/llvm-23/bin/clang -std=gnu11 -Wall -Wno-unused-function -I"$work" "$work/test.c" -o "$work/test"
+"$work/test"
+"""])
+        val report = "exit={code} " + out + err
+        if code != 0:
+            print report
+        expect(report).to_start_with("exit=0 ")
+        expect(report).to_contain("PASS x86_32 text runtime execution")

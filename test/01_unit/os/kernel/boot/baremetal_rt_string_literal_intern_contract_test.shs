@@ -1,0 +1,67 @@
+#!/bin/sh
+# Usage: ... [x86_64|x86_32]
+# x86 freestanding text constructor contract: an empty text and a repeated
+# evaluation of one literal must not allocate again. This heap never reclaims
+# text, so a poll loop that evaluates a literal exhausts it while idle.
+# bug=simpleos_engine2d_entry_idle_loop_empty_string_heap_exhaustion_2026-12-22
+#
+# The REAL bodies are extracted from the boot source: a hosted .spl spec cannot
+# see this defect, because the hosted runtime already shares these objects.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
+cd "$root"
+work=$(mktemp -d "${TMPDIR:-/tmp}/x86-literal-intern.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+arch=${1:-x86_64}
+case "$arch" in x86_64|x86_32) ;; *) echo "usage: $0 [x86_64|x86_32]" >&2; exit 2 ;; esac
+runtime=examples/09_embedded/simple_os/arch/$arch/boot/baremetal_stubs.c
+cache=examples/09_embedded/simple_os/arch/common/boot/baremetal_text_literal_cache.h
+harness=test/01_unit/os/kernel/boot/baremetal_rt_string_literal_intern_contract_test.c
+out="$work/literal_intern_test.c"
+
+# fn NAME: one top-level definition, signature line to closing brace.
+fn() {
+    awk -v n="$1" '
+        !on && $0 ~ ("^[A-Za-z_].*[ *]" n "\\(") && $0 !~ /;[ \t]*$/ { on = 1 }
+        on { print }
+        on && /^}/ { exit }
+    ' "$runtime" > "$work/fn"
+    if ! [ -s "$work/fn" ]; then
+        echo "FAIL $1 has no definition in $runtime" >&2
+        exit 1
+    fi
+    cat "$work/fn"
+}
+
+{
+    printf '#include <stddef.h>\n#include <stdint.h>\n#include "x86_64_array_layout.h"\n#include <stdio.h>\n#include <string.h>\ntypedef int64_t RuntimeValue;\n'
+    printf 'static _Alignas(16) char _heap[1 << 22];\nstatic void *test_malloc(size_t n);\n#define malloc test_malloc\n'
+    # The stop of the kernel: back to the case that expects it, else the test ends.
+    printf '#include <setjmp.h>\nstatic jmp_buf stopped;\nstatic int expect_stop;\n'
+    printf '__attribute__((noreturn)) static void rt_heap_exhausted(size_t n) { (void)n; if (!expect_stop) __builtin_trap(); expect_stop = 0; longjmp(stopped, 1); }\n'
+    # Types and tag macros, up to the allocator.
+    awk '/^#define TAG_MASK/ { on = 1 } /^void \*malloc\(size_t sz\);/ || /^static char +_heap\[/ { exit } on { print }' "$runtime"
+    if [ "$arch" = x86_64 ]; then
+        printf 'static RuntimeValue _shared_empty_string = 0;\nstatic void free(void *p) { (void)p; }\n'
+        fn _is_in_baremetal_heap
+        fn _is_heap_string_val
+    else
+        printf 'static int _is_heap_string_val(RuntimeValue v) { return IS_HEAP(v) && ((HeapHeader *)DECODE_PTR(v))->type == HEAP_STRING; }\n'
+    fi
+    if [ "$arch" = x86_64 ]; then fn decode_string; fi
+    fn rt_string_new
+    fn rt_string_from_cstr
+    fn rt_string_concat
+    # The literal constructor is the shared one when the boot source uses it.
+    if [ "$arch" = x86_64 ]; then echo '#define DESKTOP_KERNEL 1'; else echo '#define DESKTOP_KERNEL 0'; fi
+    # With the slot count the boot source gives it.
+    grep '^#define TEXT_LITERAL_CACHE_SIZE' "$runtime" || :
+    if grep -q 'baremetal_text_literal_cache\.h"' "$runtime"; then cat "$cache"; else fn rt_string_new_literal; fi
+    cat "$harness"
+} > "$out"
+
+"${CC:-clang}" -std=gnu11 -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Werror -Iexamples/09_embedded/simple_os/arch/common -Iexamples/09_embedded/simple_os/arch/x86_64/boot "$out" -o "$work/literal_intern_test"
+"$work/literal_intern_test"
+echo "PASS $arch freestanding text literal interning"

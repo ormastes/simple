@@ -1,0 +1,380 @@
+"""Large or many HTTP/2 answers wait for the client without filling the memory of
+the worker, and not for ever: worker and client on a real socket."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.h2_connection.{H2_MAX_ANSWER_BYTES, H2_MAX_WORKER_HELD_BYTES}
+use std.http_server.send_queue.{SEND_PIECE_BYTES}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, Phase, PhaseResult, default_response_data, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write_bytes}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val ROOT = "build/test-artifacts/h2_held_answers"
+val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+val SETTINGS = [0, 0, 0, 4, 0, 0, 0, 0, 0]
+val PING = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+val LARGE = 3 * SEND_PIECE_BYTES + 5
+
+class Seen:
+    """The requests that the handler and the log phase were called with."""
+    handled: [text]
+    logged: [text]
+
+class Peer:
+    """A worker and one client of it."""
+    worker: Worker
+    client: TcpStream
+    address: text
+
+fn bytes_of(values: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for value in values:
+        bytes.push(value as u8)
+    bytes
+
+fn request(stream_id: i64, path: text) -> [i64]:
+    """GET, http, the path, authority "a", accept-encoding: gzip, deflate."""
+    var block = [130, 134, 4, path.byte_len()]
+    for byte in path.bytes():
+        block.push(byte.to_i64())
+    block = block + [1, 1, 97, 144]
+    [0, 0, block.len(), 1, 5, 0, 0, 0, stream_id] + block
+
+fn window_update(stream_id: i64, increment: i64) -> [i64]:
+    [0, 0, 4, 8, 0, 0, 0, 0, stream_id, increment / 16777216, increment / 65536 % 256, increment / 256 % 256, increment % 256]
+
+fn turn(worker: Worker):
+    """One pass of the worker's loop."""
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    for i in 0..count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+
+fn received(peer: Peer) -> [u8]:
+    """What the client gets until nothing more comes."""
+    var got: [u8] = []
+    var quiet = 0
+    while quiet < 10:
+        turn(peer.worker)
+        match peer.client.read(65536):
+            Ok(chunk):
+                quiet = if chunk.len() == 0: 10 else: 0
+                got = got + chunk
+            Err(_): quiet = quiet + 1
+    got
+
+fn sent(peer: Peer, values: [i64]) -> [u8]:
+    peer.client.write_all(bytes_of(values))
+    received(peer)
+
+fn frames(wire: [u8], kind: i64) -> [text]:
+    """"stream payload" for each frame of the kind, its first 400 bytes."""
+    var seen: [text] = []
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = (wire[at].to_i64() * 256 + wire[at + 1].to_i64()) * 256 + wire[at + 2].to_i64()
+        if wire[at + 3].to_i64() == kind:
+            var shown = ""
+            for index in at + 9..at + 9 + (if length < 400: length else: 400):
+                if wire[index] >= 32u8 and wire[index] < 127u8:
+                    shown = shown + text.from_bytes([wire[index]])
+            seen.push("{wire[at + 8]} {shown}")
+        at = at + 9 + length
+    seen
+
+fn data_bytes(wire: [u8]) -> i64:
+    var count = 0
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = (wire[at].to_i64() * 256 + wire[at + 1].to_i64()) * 256 + wire[at + 2].to_i64()
+        if wire[at + 3] == 0u8:
+            count = count + length
+        at = at + 9 + length
+    count
+
+fn app(req: HttpRequestData, seen: Seen) -> HttpResponseData:
+    var log = seen
+    log.handled.push(req.path)
+    val body = if req.path == "/app/huge": "x".repeat(H2_MAX_ANSWER_BYTES + 1) else: "{req.method} {req.path}?{req.query}"
+    var resp = default_response_data(201, "Created", body)
+    resp.headers = [("Content-Type", if req.path == "/app/huge": "application/octet-stream" else: "text/plain")]
+    resp
+
+fn log_to(req: HttpRequestData, seen: Seen) -> PhaseResult:
+    var log = seen
+    log.logged.push(req.path)
+    PhaseResult.Continue
+
+fn location(pattern: text, kind: text) -> LocationConfig:
+    LocationConfig(pattern: pattern, match_type: "prefix", handler_type: kind, root: ROOT, proxy_pass: "", middlewares: [])
+
+fn with_peer(seen: Seen, use_peer: fn(Peer)):
+    dir_create_all(ROOT)
+    file_write_bytes(ROOT + "/large", "x".repeat(LARGE).bytes())
+    file_write_bytes(ROOT + "/small", "small".bytes())
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.http2 = true
+    config.idle_timeout_ms = 60000
+    config.write_timeout_ms = 30000
+    var pipeline = MiddlewarePipeline.new()
+    pipeline.add(Phase.Log, 100, "log", \req, cfg: log_to(req, seen))
+    var registry = HandlerRegistry.new()
+    registry.register("app", \req, at: app(req, seen))
+    val router = AsyncRouter.new([location("/app", "app"), location("/", "static")])
+    var worker = Worker.create(0, config, router, pipeline, registry, channel_new(), None).unwrap()
+    worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+    val client = TcpStream.connect(config.listen_addr).unwrap()
+    client.set_read_timeout(20)
+    use_peer(Peer(worker: worker, client: client, address: config.listen_addr))
+    client.close()
+    worker.abort_start()
+
+fn no_requests() -> Seen:
+    Seen(handled: [], logged: [])
+
+fn started(peer: Peer):
+    peer.client.write_all(PREFACE.bytes())
+    sent(peer, SETTINGS)
+
+fn held(peer: Peer) -> i64:
+    """Answer bytes that the worker holds for its HTTP/2 connection, or -1 without one."""
+    for fd in peer.worker.h2_connections.keys():
+        return peer.worker.h2_connections[fd].held_answer_bytes()
+    -1
+
+fn taken_slowly(peer: Peer, began: i64):
+    """130 seconds go by, and the client takes 120000 bytes in them."""
+    taken(peer, began, 120000)
+
+fn taken(peer: Peer, began: i64, count: i64):
+    peer.worker.reap_expired(began)
+    for fd in peer.worker.h2_connections.keys():
+        var conn = peer.worker.h2_connections[fd]
+        conn.taken_bytes = conn.taken_bytes + count
+        conn.taken_at = began + 130000
+        conn.progress_at = began + 130000
+        peer.worker.h2_connections[fd] = conn
+    peer.worker.reap_expired(began + 130000)
+
+describe "the answers that an HTTP/2 connection waits for":
+    it "come all, 8 in a turn, without another frame of the client":
+        val seen = no_requests()
+        with_peer(seen, \peer:
+            started(peer)
+            var wire: [i64] = []
+            var expected: [text] = []
+            for index in 0..20:
+                wire = wire + request(2 * index + 1, "/app/{index}")
+                expected.push("{2 * index + 1} GET /app/{index}?")
+            peer.client.write_all(bytes_of(wire))
+            for pass_index in 0..200:
+                if seen.handled.len() == 0:
+                    turn(peer.worker)
+            expect(seen.handled.len()).to_equal(8)
+            expect(frames(received(peer), 0)).to_equal(expected)
+        )
+
+    it "come all when the connection then ends for a fault":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            var wire: [i64] = []
+            for index in 0..20:
+                wire = wire + request(2 * index + 1, "/app/{index}")
+            # DATA for stream 0.
+            peer.client.write_all(bytes_of(wire + [0, 0, 1, 0, 0, 0, 0, 0, 0, 1]))
+            val answers = received(peer)
+            expect(frames(answers, 0).len()).to_equal(20)
+            expect(frames(answers, 7).len()).to_equal(1)
+            expect(peer.worker.h2_connections.len()).to_equal(0)
+        )
+
+    it "hold one piece of a large file, and the client gets it whole":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            var count = data_bytes(sent(peer, request(1, "/large")))
+            expect(count).to_equal(65535)
+            expect(held(peer)).to_equal(SEND_PIECE_BYTES)
+            count = count + data_bytes(sent(peer, window_update(0, 1000000) + window_update(1, 400000)))
+            expect(count).to_equal(465535)
+            expect(held(peer)).to_equal(SEND_PIECE_BYTES)
+            count = count + data_bytes(sent(peer, window_update(1, 1000000)))
+            expect(count).to_equal(LARGE)
+            expect(held(peer)).to_equal(0)
+            expect(frames(sent(peer, request(3, "/small")), 0)).to_equal(["3 small"])
+        )
+
+    it "end with their stream when the file has changed":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            sent(peer, request(1, "/large"))
+            file_write_bytes(ROOT + "/large", "y".bytes())
+            val wire = sent(peer, window_update(0, 1000000) + window_update(1, 1000000) + request(3, "/small"))
+            expect(frames(wire, 3).len()).to_equal(1)
+            expect(frames(wire, 0).contains("3 small")).to_equal(true)
+        )
+
+    it "are not started while 8 MiB wait":
+        val seen = no_requests()
+        with_peer(seen, \peer:
+            started(peer)
+            var wire: [i64] = []
+            for index in 0..40:
+                wire = wire + request(2 * index + 1, "/large")
+            sent(peer, wire)
+            expect(held(peer)).to_equal(8388608)
+            expect(seen.logged.len()).to_equal(32)
+        )
+
+    it "end the connection when the client takes nothing, also while it sends PING":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            sent(peer, request(1, "/large"))
+            val began = current_time_ms()
+            peer.worker.reap_expired(began + 20000)
+            expect(held(peer)).to_equal(SEND_PIECE_BYTES)
+            for fd in peer.worker.h2_connections.keys():
+                peer.worker.handle_h2_recv(fd, bytes_of(PING), began + 25000)
+            expect(frames(received(peer), 6).len()).to_equal(1)
+            peer.worker.reap_expired(began + 31000)
+            expect(held(peer)).to_equal(-1)
+            expect(peer.worker.h2_held.stalled).to_equal(1)
+            expect(peer.worker.h2_held.share.used).to_equal(0)
+        )
+
+    it "count for all connections of the worker, and a new one gets 503 above the limit":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES)
+            expect(frames(sent(peer, request(1, "/app/a")), 0)[0]).to_contain("503")
+            expect(peer.worker.h2_held.refused).to_equal(1)
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", 0)
+            expect(frames(sent(peer, request(3, "/app/b")), 0)).to_equal(["3 GET /app/b?"])
+            sent(peer, request(5, "/large"))
+            expect(peer.worker.h2_held.share.used).to_equal(SEND_PIECE_BYTES)
+        )
+
+    it "of one client are refused above its share, those of others are not":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            peer.worker.h2_held.hold(-1, "127.0.0.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            expect(frames(sent(peer, request(1, "/app/a")), 0)[0]).to_contain("503")
+            peer.worker.h2_held.hold(-1, "127.0.0.1:1", 0)
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            expect(frames(sent(peer, request(3, "/app/b")), 0)).to_equal(["3 GET /app/b?"])
+        )
+
+    it "of a slow client may wait while another one makes the limit scarce":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            sent(peer, request(1, "/large"))
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            taken_slowly(peer, current_time_ms())
+            expect(held(peer)).to_equal(SEND_PIECE_BYTES)
+        )
+
+    it "have to be taken faster by a client that holds much, from the time the limit is scarce":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            sent(peer, request(1, "/large"))
+            peer.worker.h2_held.hold(-1, "127.0.0.1:1", H2_MAX_WORKER_HELD_BYTES / 4)
+            val began = current_time_ms()
+            taken_slowly(peer, began)
+            peer.worker.h2_held.hold(-2, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 4)
+            peer.worker.reap_expired(began + 130000)
+            expect(held(peer)).to_equal(SEND_PIECE_BYTES)
+            for fd in peer.worker.h2_connections.keys():
+                expect(peer.worker.h2_connections[fd].hurried_since).to_equal(began + 130000)
+            taken_slowly(peer, began + 130000)
+            expect(peer.worker.h2_held.stalled).to_equal(1)
+        )
+
+    it "of a trusted proxy may fill the limit, but have to be taken as fast as those of others":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            peer.worker.h2_held.share.trusted_proxies = ["127.0.0.1"]
+            peer.worker.h2_held.hold(-1, "127.0.0.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            expect(frames(sent(peer, request(1, "/app/a")), 0)).to_equal(["1 GET /app/a?"])
+            sent(peer, request(3, "/large"))
+            val began = current_time_ms()
+            taken(peer, began, 1300000)
+            expect(peer.worker.h2_held.stalled).to_equal(0)
+            taken_slowly(peer, began + 130000)
+            expect(peer.worker.h2_held.stalled).to_equal(1)
+        )
+
+    it "are started one by one on a connection while the limit is scarce":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            sent(peer, request(1, "/large") + request(3, "/large"))
+            expect(held(peer)).to_equal(SEND_PIECE_BYTES)
+        )
+
+describe "a large answer of a handler":
+    it "is replaced by an error when it is above the limit":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            expect(frames(sent(peer, request(1, "/app/huge")), 0)[0]).to_contain("500")
+            expect(held(peer)).to_equal(0)
+            expect(peer.worker.h2_held.too_large).to_equal(1)
+        )
+
+    it "is refused when the connection or the client holds too much with it":
+        with_peer(no_requests(), \peer:
+            var w = peer.worker
+            val asked = HttpRequestData(method: "GET", path: "/app", query: "", version: "HTTP/2",
+                headers: [], body: "", params: {}, peer_addr: "192.0.2.1:1")
+            val answer = default_response_data(200, "OK", "x".repeat(1000))
+            expect(w._bounded_answer(H2_MAX_ANSWER_BYTES - 1000, asked.peer_addr, answer).status).to_equal(200)
+            expect(w._bounded_answer(H2_MAX_ANSWER_BYTES - 999, asked.peer_addr, answer).status).to_equal(503)
+            w.h2_held.hold(-1, "192.0.2.2:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            w.h2_held.hold(-2, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 8 - 999)
+            expect(w._bounded_answer(0, asked.peer_addr, answer).status).to_equal(503)
+        )
+
+    it "of an async handler is refused when the connection holds too much by then":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            sent(peer, request(1, "/large"))
+            val waiting = "x".repeat(H2_MAX_ANSWER_BYTES).bytes()
+            for fd in peer.worker.h2_connections.keys():
+                var conn = peer.worker.h2_connections[fd]
+                var stream = conn.streams[1]
+                stream.answer = waiting
+                conn.streams[1] = stream
+                peer.worker.h2_connections[fd] = conn
+                peer.worker.deliver_h2_async_response(fd, 3, HttpRequestData(method: "GET", path: "/app", query: "", version: "HTTP/2",
+                    headers: [], body: "", params: {}, peer_addr: "192.0.2.1:1"), default_response_data(200, "OK", "late"), current_time_ms())
+            expect(peer.worker.h2_held.refused).to_equal(1)
+        )
+
+describe "an HTTP/2 connection without a request":
+    it "ends after the idle time although the client sends PING":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            sent(peer, request(1, "/small"))
+            val began = current_time_ms()
+            for fd in peer.worker.h2_connections.keys():
+                peer.worker.handle_h2_recv(fd, bytes_of(PING), began + 50000)
+            received(peer)
+            peer.worker.reap_expired(began + 55000)
+            expect(peer.worker.h2_connections.len()).to_equal(1)
+            peer.worker.reap_expired(began + 61000)
+            expect(peer.worker.h2_connections.len()).to_equal(0)
+            expect(peer.worker.h2_held.stalled).to_equal(0)
+        )

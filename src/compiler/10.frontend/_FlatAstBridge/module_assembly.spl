@@ -1,8 +1,9 @@
 use compiler.common.dependency.manifest_visibility_v1.{ParserManifestVisibilityV1}
-use compiler.core.ast.{decl_get_manifest_role_v1, decl_manifest_roles_refuse_v1}
+use compiler.core.ast.{decl_get_manifest_role_v1, decl_manifest_roles_refuse_v1, decl_get_impl_target_concrete_v1}
 use compiler.frontend.core.parser_preprocessor.{preprocess_conditionals}
 # Flat AST Bridge: module assembly (flat_ast_to_module, parse_and_build_module).
 use compiler.frontend.flat_ast_bridge.*
+use compiler.frontend.flat_ast_bridge.{convert_flat_type}
 use compiler.frontend._FlatAstBridge.declaration_intent_v1.{flat_project_declaration_intents_v1}
 use compiler.frontend.core._ParserDecls.enum_module_body.{
     parser_top_level_visibility_source_digest_v1,
@@ -20,10 +21,10 @@ use compiler.frontend.trace_policy.{
 # ParserModule shape expected by HIR lowering. This is used as the bootstrap-safe
 # frontend path when the newer parser surface is unavailable.
 
-use compiler.core.parser.{parser_has_errors, parser_get_errors, parser_init_with_path, parser_error, parser_error_at, parser_promote_transient_owners, parser_warnings_get}
+use compiler.core.parser.{parser_has_errors, parser_get_errors, parser_init_with_path, parser_error, parser_error_at, parser_promote_transient_owners, parser_warnings_get, parser_diagnostics_suppressed_get}
 use compiler.frontend.core.parser_warning_report.{parser_warning_report_file}
 use compiler.frontend.core.string_interpolation_expand.{expand_string_interpolations_with_placeholder_receipt}
-use compiler.frontend.core.string_interpolation_expand.{si_stats_reset, si_stats_report, interp_brace_warnings_promote_transient_owner}
+use compiler.frontend.core.string_interpolation_expand.{si_stats_reset, si_stats_report, interp_brace_warnings_promote_transient_owner, interp_expr_hole_warnings_reset_module, interp_expr_hole_warnings_get, interp_expr_hole_warnings_emit}
 use compiler.frontend.desugar.placeholder_lambda.{transform_placeholder_call_args_after_interpolation_known_present}
 use compiler.semantics.layer_dag_checker.{LayerDagRegistry, check_layer_dag}
 use compiler.core.parser_decls.{parse_module_body, parser_enum_attributes_for, parser_class_attributes_for, parser_struct_attributes_for}
@@ -35,7 +36,7 @@ use compiler.common.dynamic_identity.closure.{Closure}
 use compiler.core.ast.*
 use compiler.core.ast.{decl_get_body, decl_get_field_bits, decl_get_field_defaults, decl_get_field_types, decl_get_fields, decl_get_field_visibility, decl_get_field_array_sizes}
 use compiler.core.unit_scope.{unit_scope_reset_from, unit_scope_record_use, unit_scope_save, unit_scope_restore, unit_scope_restore_keeping_constraints}
-use compiler.core.ast.{decl_enum_payload_unnamed_marker,decl_get_imports, decl_get_is_comptime, decl_get_is_lazy, decl_get_name, decl_get_param_names}
+use compiler.core.ast.{decl_enum_payload_unnamed_marker,decl_get_imports, decl_get_is_comptime, decl_get_is_lazy, decl_get_name, decl_get_param_names, decl_get_asm_placement}
 use compiler.core.ast.{decl_get_param_types, decl_get_ret_type, decl_get_visibility_text, module_decl_at, module_decl_count_get}
 use compiler.core.ast.{decl_is_packed_at, decl_is_packed_len, decl_get_is_value_type}
 use compiler.core.ast_expr.*
@@ -56,7 +57,7 @@ use compiler.frontend.parser_types.{ParserFunction}  # explicit: a glob is not a
 use compiler.frontend.parser_types_expr.*
 use compiler.common.attributes.{parse_function_attrs}
 use compiler.frontend.parser_types_expr.{ComprehensionClause, ComprehensionKind, GpuLaunchConfig}
-use compiler.frontend.desugar.collection_desugar.{desugar_collections}
+use compiler.frontend.desugar.collection_desugar.{desugar_collections, list_sum_copy_warnings, list_sum_copy_warnings_printed}
 use compiler.frontend.core.string_interpolation_expand.{expand_interpolated_placeholder_call_args}
 use compiler.common.diagnostics.span.{Span}
 use compiler.frontend.core.lexer.{lexer_release_parse_source_globals, lex_tokenize_all}
@@ -171,6 +172,96 @@ fn flat_capture_write_level() -> text:
         eprint(note)
     "error"
 
+# SIMPLE_DUPLICATE_FUNCTION_CHECK=error|warning|off.
+# Both same-signature duplicates (`twin >= 0`) and different-signature
+# overloads are errors by default unless set to `warning` or `off`:
+# duplicate_top_level_function_lane_divergence_2026-12-22,
+# selfhosted_top_level_overload_runs_last_definition_2026-12-23.
+fn flat_duplicate_function_level() -> text:
+    flat_module_env_get("SIMPLE_DUPLICATE_FUNCTION_CHECK")
+
+fn flat_duplicate_function_is_error() -> bool:
+    val level = flat_duplicate_function_level()
+    level != "warning" and level != "off"
+
+# Written parameter types of a flat fn decl; "_" for a parameter without one.
+# Generic type parameters are numbered in declaration order so `f<T>(x: T)` and
+# `f<U>(x: U)` compare equal instead of masquerading as an overload.
+fn flat_type_signature_alpha_text(type_: Type, type_params: [text]) -> text:
+    match type_.kind:
+        case TypeKind.Named(name, arguments):
+            if arguments.len() == 0:
+                var tp_i = 0
+                while tp_i < type_params.len():
+                    if type_params[tp_i] == name:
+                        return "$" + int_to_str(tp_i)
+                    tp_i = tp_i + 1
+                return name
+            var named_text = name + "<"
+            for argument in arguments:
+                named_text = named_text + flat_type_signature_alpha_text(argument, type_params) + ","
+            named_text + ">"
+        case TypeKind.Tuple(elements):
+            var tuple_text = "("
+            for element in elements:
+                tuple_text = tuple_text + flat_type_signature_alpha_text(element, type_params) + ","
+            tuple_text + ")"
+        case TypeKind.Union(elements):
+            var union_text = "union("
+            for element in elements:
+                union_text = union_text + flat_type_signature_alpha_text(element, type_params) + "|"
+            union_text + ")"
+        case TypeKind.Function(parameters, result):
+            var function_text = "fn("
+            for parameter in parameters:
+                function_text = function_text + flat_type_signature_alpha_text(parameter, type_params) + ","
+            function_text + ")->" + flat_type_signature_alpha_text(result, type_params)
+        case TypeKind.Array(inner, size):
+            "[" + flat_type_signature_alpha_text(inner, type_params) + (if size.is_some(): ";n]" else: "]")
+        case TypeKind.Optional(inner): flat_type_signature_alpha_text(inner, type_params) + "?"
+        case TypeKind.Reference(inner, mutable): (if mutable: "&mut " else: "&ref ") + flat_type_signature_alpha_text(inner, type_params)
+        case TypeKind.Pointer(inner, mutable): (if mutable: "*mut " else: "*const ") + flat_type_signature_alpha_text(inner, type_params)
+        case TypeKind.Atomic(inner): "@" + flat_type_signature_alpha_text(inner, type_params)
+        case TypeKind.Isolated(inner): "iso " + flat_type_signature_alpha_text(inner, type_params)
+        case TypeKind.Projection(inner, member): flat_type_signature_alpha_text(inner, type_params) + "." + member
+        case TypeKind.Weak(inner): "-" + flat_type_signature_alpha_text(inner, type_params)
+        case TypeKind.Unique(inner): "&" + flat_type_signature_alpha_text(inner, type_params)
+        case TypeKind.Shared(inner): "*" + flat_type_signature_alpha_text(inner, type_params)
+        case TypeKind.Infer: "_"
+        case TypeKind.Error: "!"
+
+fn flat_function_param_types_text(idx: i64) -> text:
+    var types_text = ""
+    val type_tags = decl_get_param_types(idx)
+    val type_params = decl_get_type_params(idx)
+    val has_type_params = type_params.len() > 0
+    for i in 0..decl_get_param_names(idx).len():
+        val tag = if i < type_tags.len(): type_tags[i] else: 0
+        if tag > 0:
+            val ty = convert_flat_type(tag)
+            val part = if has_type_params: flat_type_signature_alpha_text(ty, type_params) else: parser_type_signature_text_v1(ty)
+            types_text = types_text + part + ","
+        else:
+            types_text = types_text + "_,"
+    types_text
+
+# The first definition before module decl `di` with the same name, or -1; with
+# `same_types` only one with the same parameter types. A declaration without a
+# body is a forward declaration and an `extern fn` has its own tag; neither is a
+# second definition.
+fn flat_earlier_function_definition(di: i64, same_types: bool) -> i64:
+    val idx = module_decl_at(di)
+    if decl_get_body(idx).len() == 0:
+        return -1
+    val name = decl_get_name(idx)
+    var earlier_di = 0
+    while earlier_di < di:
+        val earlier = module_decl_at(earlier_di)
+        if decl_get_tag(earlier) == 1 and decl_get_name(earlier) == name and decl_get_body(earlier).len() > 0 and (not same_types or flat_function_param_types_text(earlier) == flat_function_param_types_text(idx)):
+            return earlier
+        earlier_di = earlier_di + 1
+    -1
+
 fn flat_decl_tag_text(idx: i64) -> text:
     val tag = decl_get_tag(idx)
     if tag > 0:
@@ -183,7 +274,7 @@ fn flat_decl_field_text(idx: i64, field: text) -> text:
 fn flat_bootstrap_enabled() -> bool:
     flat_bridge_bootstrap_enabled()
 
-fn flat_bridge_trace_enabled() -> bool:
+fn _ma_flat_bridge_trace_enabled() -> bool:
     frontend_compiler_trace_enabled()
 
 fn flat_module_trace_function(stage: text, fn_: ParserFunction) -> ():
@@ -387,13 +478,13 @@ pub fn flat_ast_to_module(path: text) -> ParserModule:
 
 fn flat_ast_to_module_body(path: text) -> ParserModule:
     val saved_compiler_trace_scope = frontend_compiler_trace_scope_enter()
-    if flat_bridge_trace_enabled():
+    if _ma_flat_bridge_trace_enabled():
         print "[flat-bridge] path={path}"
     if flat_bootstrap_enabled() and not flat_is_bootstrap_entry_path(path):
         val empty_module = flat_empty_module(path)
         frontend_compiler_trace_scope_exit(saved_compiler_trace_scope)
         return empty_module
-    if flat_bootstrap_enabled() and flat_bridge_trace_enabled():
+    if flat_bootstrap_enabled() and _ma_flat_bridge_trace_enabled():
         eprint("[flat-bridge] bootstrap real entry:start")
     val raw_decl_count = module_decl_count_get()
     val decl_count = raw_decl_count
@@ -405,9 +496,10 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
     # session-store helpers; symptom "unresolved name" storms with a clean
     # parse). The flat arena itself handles arbitrary counts (the same file
     # parses all 88 decls); never truncate here.
-    if flat_bootstrap_enabled() and flat_bridge_trace_enabled():
+    if flat_bootstrap_enabled() and _ma_flat_bridge_trace_enabled():
         eprint("[flat-bridge] decl_count {decl_count}")
     var declaration_target_ids: Dict<text, i64> = {}
+    var dup_first_lines: Dict<text, i64> = {}
     var functions: Dict<text, ParserFunction> = {}
     var function_headers: Dict<text, ParserFunctionHeader> = {}
     var function_order: [text] = []
@@ -436,6 +528,15 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
     var manifest_facts = ParserManifestVisibilityV1()
     var manifest_child_ids: [i64] = []
     var impls: [Impl] = []
+    # Definition key of every method seen in this file -> its line. A second
+    # definition under one key is an error; the name-keyed tables below would
+    # otherwise keep the later one and drop the earlier silently.
+    var method_definition_lines: Dict<text, i64> = {}
+    # The same without the parameter types: calls find a method by name, so an
+    # overload would run one body for every call. Interim rule until overloads
+    # are supported or ruled out:
+    # selfhosted_method_overload_runs_last_definition_2026-12-23.
+    var method_name_lines: Dict<text, i64> = {}
     var aop_advices: [AopAdvice] = []
     var di_bindings: [DiBinding] = []
     var arch_rules: [ArchRule] = []
@@ -445,10 +546,13 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
     # through into module.type_aliases instead of the old hardcoded `{}` --
     # pure plumbing, no semantic alias registry consumes this yet.
     var type_aliases: Dict<text, ParserTypeAlias> = {}
+    var function_aliases: Dict<text, ParserFunctionAlias> = {}
+    var function_alias_decl_ids: Dict<text, i64> = {}
     # Bare top-level statements (parsed as `_expr_N` val bindings). Collected in
     # source order so they can be wrapped into a synthetic `fn main` when the
     # module defines none (e.g. `-c "print(1+1)"` snippets / script-style files).
     var top_level_stmt_names: [text] = []
+    var top_assign_before_decl_lines: Dict<text, i64> = {}
     var top_level_stmt_consts: [ParserConst] = []
     var top_level_stmts: [Stmt] = []
     # M0 wiring (doc/03_plan/compiler/forwarding/
@@ -484,30 +588,91 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             unit_scope_record_use(decl_get_name(use_idx), decl_get_imports(use_idx))
         usi = usi + 1
 
+    # Pre-scan mixin declarations so `class/struct ... with Mixin` and body
+    # `use Mixin` resolve regardless of declaration order in the file.
+    var mixin_decls: Dict<text, i64> = {}
+    var mi_scan = 0
+    while mi_scan < decl_count:
+        val m_idx = module_decl_at(mi_scan)
+        if flat_decl_tag_text(m_idx) == "3" and decl_get_is_mixin(m_idx) != 0:
+            val m_name = decl_get_name(m_idx)
+            val m_flat_span = decl_get_span(m_idx)
+            val m_line = if span_is_valid(m_flat_span): span_line(m_flat_span) else: span.line
+            val m_col = if span_is_valid(m_flat_span): span_col(m_flat_span) else: span.col
+            val m_dup_key = "mixin:" + m_name
+            if dup_first_lines.contains(m_dup_key):
+                parser_error_at(m_line, m_col, "duplicate mixin `" + m_name + "`: defined at line " + dup_first_lines[m_dup_key].to_text() + " and again at line " + m_line.to_text())
+            else:
+                dup_first_lines[m_dup_key] = m_line
+                mixin_decls[m_name] = m_idx
+        mi_scan = mi_scan + 1
+    var pending_mixin_methods: Dict<text, Dict<text, ParserFunction>> = {}
+    var pending_mixin_type_params: Dict<text, [ParserTypeParam]> = {}
+    var pending_mixin_owners: [text] = []
+    var merged_mixin_owners: Dict<text, bool> = {}
+
     var di = 0
     while di < decl_count:
         val idx = module_decl_at(di)
         val tag_text = flat_decl_tag_text(idx)
-        if flat_bootstrap_enabled() and flat_bridge_trace_enabled():
+        if flat_bootstrap_enabled() and _ma_flat_bridge_trace_enabled():
             eprint("[flat-bridge] decl:start {di} tag {tag_text}")
         if tag_text == "1":
             val fn_: ParserFunction = convert_decl_fn(idx)
-            flat_module_trace_function("before", fn_)
-            declaration_target_ids["function:" + fn_.name] = idx
-            functions[fn_.name] = fn_
-            function_headers[fn_.name] = parser_function_header(fn_)
-            function_order.push(fn_.name)
-            val stored_fn: ParserFunction = functions[fn_.name]
-            flat_module_trace_function("after", stored_fn)
+            # Only a repeated name costs a second look at the declarations.
+            if functions.contains(fn_.name):
+                val twin = flat_earlier_function_definition(di, true)
+                val earlier = if twin >= 0: twin else: flat_earlier_function_definition(di, false)
+                if earlier >= 0:
+                    val places = path + ":" + decl_span_for(earlier).line.to_text() + " and " + path + ":" + fn_.span.line.to_text()
+                    # The tables below are keyed by name, so an overload runs one
+                    # body for every call:
+                    # selfhosted_top_level_overload_runs_last_definition_2026-12-23.
+                    val duplicate_text = if twin >= 0:
+                        "function `" + fn_.name + "` is defined twice with the same parameter types: " + places + "; remove or rename one"
+                    else:
+                        "function `" + fn_.name + "` is overloaded: " + places + " have other parameters; a module has one function per name, so give each its own name"
+                    val level = flat_duplicate_function_level()
+                    if level == "warning":
+                        eprint("warning: " + duplicate_text)
+                    elif level != "off":
+                        parser_error_at(fn_.span.line, fn_.span.col, duplicate_text)
+            # Keep an existing definition with a body when a trailing bodyless
+            # forward declaration repeats the name (duplicate_function_bodyless.spl).
+            val fn_key = "function:" + fn_.name
+            val skip_bodyless_redecl = (
+                decl_get_body(idx).len() == 0 and
+                declaration_target_ids.contains(fn_key) and
+                decl_get_tag(declaration_target_ids[fn_key]) == 1 and
+                decl_get_body(declaration_target_ids[fn_key]).len() > 0
+            )
+            if not skip_bodyless_redecl:
+                flat_module_trace_function("before", fn_)
+                declaration_target_ids[fn_key] = idx
+                functions[fn_.name] = fn_
+                function_headers[fn_.name] = parser_function_header(fn_)
+                function_order.push(fn_.name)
+                val stored_fn: ParserFunction = functions[fn_.name]
+                flat_module_trace_function("after", stored_fn)
         elif tag_text == "2":
             val fn_: ParserFunction = convert_decl_extern_fn(idx)
-            flat_module_trace_function("before", fn_)
-            declaration_target_ids["function:" + fn_.name] = idx
-            functions[fn_.name] = fn_
-            function_headers[fn_.name] = parser_function_header(fn_)
-            function_order.push(fn_.name)
-            val stored_fn: ParserFunction = functions[fn_.name]
-            flat_module_trace_function("after", stored_fn)
+            # Keep an existing definition with a body when a trailing bodyless
+            # forward declaration repeats the name (duplicate_function_bodyless.spl).
+            val fn_key = "function:" + fn_.name
+            val skip_bodyless_redecl = (
+                decl_get_body(idx).len() == 0 and
+                declaration_target_ids.contains(fn_key) and
+                decl_get_tag(declaration_target_ids[fn_key]) == 1 and
+                decl_get_body(declaration_target_ids[fn_key]).len() > 0
+            )
+            if not skip_bodyless_redecl:
+                flat_module_trace_function("before", fn_)
+                declaration_target_ids[fn_key] = idx
+                functions[fn_.name] = fn_
+                function_headers[fn_.name] = parser_function_header(fn_)
+                function_order.push(fn_.name)
+                val stored_fn: ParserFunction = functions[fn_.name]
+                flat_module_trace_function("after", stored_fn)
         elif tag_text == "3":
             val s_name = decl_get_name(idx)
             # #157: a `trait` decl arrives here (parsed via the struct-body path)
@@ -519,7 +684,15 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 var t_methods: [ParserFunction] = []
                 for t_method_id in decl_get_body(idx):
                     t_methods.push(convert_decl_method_fn(t_method_id, s_name))
-                declaration_target_ids["trait:" + s_name] = idx
+                val t_dup_key = "trait:" + s_name
+                val t_flat_span = decl_get_span(idx)
+                val t_line = if span_is_valid(t_flat_span): span_line(t_flat_span) else: span.line
+                val t_col = if span_is_valid(t_flat_span): span_col(t_flat_span) else: span.col
+                if dup_first_lines.contains(t_dup_key):
+                    parser_error_at(t_line, t_col, "duplicate trait `" + s_name + "`: defined at line " + dup_first_lines[t_dup_key].to_text() + " and again at line " + t_line.to_text())
+                else:
+                    dup_first_lines[t_dup_key] = t_line
+                declaration_target_ids[t_dup_key] = idx
                 traits[s_name] = ParserTrait(
                     name: s_name,
                     type_params: convert_decl_function_type_params(idx, span),
@@ -533,6 +706,9 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                     doc_comment: "",
                     span: span
                 )
+                di = di + 1
+                continue
+            if decl_get_is_mixin(idx) != 0:
                 di = di + 1
                 continue
             val f_names = decl_get_fields(idx)
@@ -645,6 +821,21 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                     val s_start = span_start(s_flat_span)
                     val s_end = span_end(s_flat_span)
                     s_span = flat_bridge_apply_span_origin(Span(start: s_start, end: s_end, line: span_line(s_flat_span), col: span_col(s_flat_span), file: path, length: s_end - s_start))
+                val applied_mixin_refs = decl_get_mixins(idx)
+                if applied_mixin_refs.len() > 0:
+                    var expanded_fields: [ParserField] = fields
+                    var expanded_methods: Dict<text, ParserFunction> = {}
+                    var visited_mixins: Dict<text, bool> = {}
+                    val expanded = collect_mixin_members_v1(
+                        applied_mixin_refs, mixin_decls, s_name, s_type_params, s_span,
+                        expanded_fields, expanded_methods, visited_mixins
+                    )
+                    fields = expanded.0
+                    expanded_methods = expanded.1
+                    if expanded_methods.len() > 0:
+                        pending_mixin_methods[s_name] = expanded_methods
+                        pending_mixin_type_params[s_name] = s_type_params
+                        pending_mixin_owners.push(s_name)
                 if decl_get_is_value_type(idx) == 0:
                     # `class` decl (parse_struct_decl(is_class: true) ->
                     # decl_set_is_value_type(struct_d, 0)) -- route into the
@@ -654,7 +845,12 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                     # `methods` stays empty: class methods are carried via the
                     # synthesized `impl` block (tag_text == "9" below), the
                     # same mechanism plain structs already use.
-                    declaration_target_ids["class:" + s_name] = idx
+                    val c_dup_key = "class:" + s_name
+                    if dup_first_lines.contains(c_dup_key):
+                        parser_error_at(s_span.line, s_span.col, "duplicate class `" + s_name + "`: defined at line " + dup_first_lines[c_dup_key].to_text() + " and again at line " + s_span.line.to_text())
+                    else:
+                        dup_first_lines[c_dup_key] = s_span.line
+                    declaration_target_ids[c_dup_key] = idx
                     classes[s_name] = ParserClass(
                         name: s_name,
                         type_params: s_type_params,
@@ -668,7 +864,12 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                         span: s_span
                     )
                 else:
-                    declaration_target_ids["struct:" + s_name] = idx
+                    val st_dup_key = "struct:" + s_name
+                    if dup_first_lines.contains(st_dup_key):
+                        parser_error_at(s_span.line, s_span.col, "duplicate struct `" + s_name + "`: defined at line " + dup_first_lines[st_dup_key].to_text() + " and again at line " + s_span.line.to_text())
+                    else:
+                        dup_first_lines[st_dup_key] = s_span.line
+                    declaration_target_ids[st_dup_key] = idx
                     structs[s_name] = ParserStruct(
                         name: s_name,
                         type_params: s_type_params,
@@ -808,7 +1009,15 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             # before default fragments are parsed by that conversion.
             val e_span = make_span()
             val e_type_params = convert_decl_function_type_params(idx, e_span)
-            declaration_target_ids["enum:" + e_name] = idx
+            val e_dup_key = "enum:" + e_name
+            val e_flat_span = decl_get_span(idx)
+            val e_line = if span_is_valid(e_flat_span): span_line(e_flat_span) else: e_span.line
+            val e_col = if span_is_valid(e_flat_span): span_col(e_flat_span) else: e_span.col
+            if dup_first_lines.contains(e_dup_key):
+                parser_error_at(e_line, e_col, "duplicate enum `" + e_name + "`: defined at line " + dup_first_lines[e_dup_key].to_text() + " and again at line " + e_line.to_text())
+            else:
+                dup_first_lines[e_dup_key] = e_line
+            declaration_target_ids[e_dup_key] = idx
             enums[e_name] = ParserEnum(
                 name: e_name,
                 type_params: e_type_params,
@@ -826,12 +1035,62 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             val target_name = decl_get_name(idx)
             val method_ids = decl_get_body(idx)
             var methods: Dict<text, ParserFunction> = {}
+            var seen_method_keys: [text] = []
+            var seen_method_name_keys: [text] = []
+            var seen_method_names: [text] = []
+            var seen_method_lines: [i64] = []
+            var seen_method_cols: [i64] = []
             var mi = 0
+            var method_alias_ids: [i64] = []
             while mi < method_ids.len():
                 val method_id = method_ids[mi]
+                if flat_decl_tag_text(method_id) == "18":
+                    method_alias_ids.push(method_id)
+                    mi = mi + 1
+                    continue
                 val fn_: ParserFunction = convert_decl_method_fn(method_id, target_name)
+                seen_method_keys.push(parser_callable_definition_key_v1("", fn_))
+                seen_method_name_keys.push((if fn_.is_static: "|static|" else: "|instance|") + fn_.name)
+                seen_method_names.push(fn_.name)
+                seen_method_lines.push(fn_.span.line)
+                seen_method_cols.push(fn_.span.col)
                 methods[fn_.name] = fn_
                 mi = mi + 1
+            if method_alias_ids.len() > 0:
+                var ma_map: Dict<text, text> = {}
+                for ma_id in method_alias_ids:
+                    val ma_name = decl_get_name(ma_id)
+                    val ma_imports = decl_get_imports(ma_id)
+                    val ma_target = if ma_imports.len() > 0: ma_imports[0] else: ""
+                    val ma_span = decl_span_for(ma_id)
+                    if ma_map.contains(ma_name):
+                        parser_error_at(ma_span.line, ma_span.col, "duplicate method alias `" + ma_name + "` in `" + target_name + "`")
+                    elif methods.contains(ma_name):
+                        parser_error_at(ma_span.line, ma_span.col, "method alias `" + ma_name + "` conflicts with existing method `" + ma_name + "` in `" + target_name + "`")
+                    else:
+                        ma_map[ma_name] = ma_target
+                for ma_id in method_alias_ids:
+                    val ma_name = decl_get_name(ma_id)
+                    if not ma_map.contains(ma_name):
+                        continue
+                    val ma_span = decl_span_for(ma_id)
+                    var ma_cur = ma_map[ma_name]
+                    var ma_seen: [text] = [ma_name]
+                    var ma_cyclic = false
+                    while ma_map.contains(ma_cur):
+                        if ma_seen.contains(ma_cur):
+                            ma_cyclic = true
+                            break
+                        ma_seen.push(ma_cur)
+                        ma_cur = ma_map[ma_cur]
+                    if ma_cyclic:
+                        parser_error_at(ma_span.line, ma_span.col, "cyclic method alias `" + ma_name + "` in `" + target_name + "`")
+                    elif methods.contains(ma_cur):
+                        val target_m: ParserFunction = methods[ma_cur]
+                        val fwd_m = flat_synthesize_method_alias_fn(ma_id, target_name, ma_name, ma_cur, target_m)
+                        methods[ma_name] = fwd_m
+                    else:
+                        parser_error_at(ma_span.line, ma_span.col, "unresolved method alias target `" + ma_cur + "` for `" + ma_name + "` in `" + target_name + "`")
             # decl_get_type_params(idx) here reads the type params threaded by
             # parse_struct_decl / parse_impl_decl; reuse convert_decl_function_type_params
             # so bounds, defaults, and const-generic markers survive on impl headers too.
@@ -844,7 +1103,13 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             val impl_has_trait = impl_trait_name != ""
             # `class X with Trait:` candidate (decl_set_impl_with_trait).
             val impl_with_trait_name = decl_get_impl_with_trait(idx)
-            val impl_with_candidate = impl_with_trait_name != ""
+            val impl_with_candidate = impl_with_trait_name != "" and not mixin_decls.contains(impl_with_trait_name)
+            if not impl_has_trait and pending_mixin_methods.contains(target_name) and not merged_mixin_owners.contains(target_name):
+                val mixin_map = pending_mixin_methods[target_name]
+                for mx_m_name in mixin_map.keys():
+                    if not methods.contains(mx_m_name):
+                        methods[mx_m_name] = mixin_map[mx_m_name]
+                merged_mixin_owners[target_name] = true
             val impl_target_tag = decl_get_ret_type(idx)
             val impl_target_type = if impl_target_tag >= 0:
                 convert_flat_type(impl_target_tag)
@@ -867,6 +1132,31 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 Type(kind: TypeKind.Named(impl_with_trait_name, []), span: impl_span)
             else:
                 Type(kind: TypeKind.Infer, span: impl_span)
+            # The owner is the written target type and, for a trait impl, the
+            # written trait with its arguments: `impl Show for Box<i64>` and
+            # `impl Show for Box<text>`, or `impl Into<A> for Q` and
+            # `impl Into<B> for Q`, are different owners.
+            val definition_owner = parser_type_signature_text_v1(impl_target_type) + " as " +
+                (if impl_has_trait: parser_type_signature_text_v1(impl_trait_type) else: "")
+            # A target with concrete arguments (`Box<i64>`) lost them in the
+            # parser, so its methods are not compared.
+            var seen_index = if decl_get_impl_target_concrete_v1(idx): seen_method_keys.len() else: 0
+            while seen_index < seen_method_keys.len():
+                val definition_key = definition_owner + seen_method_keys[seen_index]
+                val name_key = definition_owner + seen_method_name_keys[seen_index]
+                if method_definition_lines.contains(definition_key):
+                    parser_error_at(seen_method_lines[seen_index], seen_method_cols[seen_index], "duplicate method `" + seen_method_names[seen_index] + "` of `" + target_name +
+                        "`: defined at line " + method_definition_lines[definition_key].to_text() + " and again at line " + seen_method_lines[seen_index].to_text() +
+                        " with the same parameter types")
+                else:
+                    method_definition_lines[definition_key] = seen_method_lines[seen_index]
+                    if method_name_lines.contains(name_key):
+                        parser_error_at(seen_method_lines[seen_index], seen_method_cols[seen_index], "method `" + seen_method_names[seen_index] + "` of `" + target_name +
+                            "` is overloaded: defined at line " + method_name_lines[name_key].to_text() + " and again at line " + seen_method_lines[seen_index].to_text() +
+                            " with other parameters; the self-hosted compiler does not support method overloads yet, so give each its own name")
+                    else:
+                        method_name_lines[name_key] = seen_method_lines[seen_index]
+                seen_index = seen_index + 1
             impls.push(Impl(
                 type_: impl_target_type,
                 has_trait_: impl_has_trait,
@@ -1197,12 +1487,44 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 # Bare top-level statement: defer. If the module has no `fn main`
                 # these become a synthetic main body; otherwise they are restored
                 # as constants (previous behavior).
+                match init.kind:
+                    case ExprKind.Assign(a_target, _, _):
+                        match a_target.kind:
+                            case ExprKind.Ident(a_name):
+                                if a_name != "_" and not constants.contains(a_name) and not top_assign_before_decl_lines.contains(a_name):
+                                    val a_flat_span = decl_get_span(idx)
+                                    val a_line = if span_is_valid(a_flat_span): span_line(a_flat_span) else: 0
+                                    top_assign_before_decl_lines[a_name] = a_line
+                            case _:
+                                pass
+                    case _:
+                        pass
                 top_level_stmt_names.push(c_name)
                 top_level_stmt_consts.push(decl_const)
                 top_level_stmts.push(Stmt(kind: StmtKind.Expr(init), span: span))
             else:
-                declaration_target_ids["constant:" + c_name] = idx
+                val k_dup_key = "constant:" + c_name
+                if c_name != "_":
+                    val k_flat_span = decl_get_span(idx)
+                    val k_line = if span_is_valid(k_flat_span): span_line(k_flat_span) else: span.line
+                    val k_col = if span_is_valid(k_flat_span): span_col(k_flat_span) else: span.col
+                    if dup_first_lines.contains(k_dup_key):
+                        val k_kind = if tag_text == "5": "var" else: "val"
+                        parser_error_at(k_line, k_col, "duplicate module-level " + k_kind + " `" + c_name + "`: defined at line " + dup_first_lines[k_dup_key].to_text() + " and again at line " + k_line.to_text())
+                    else:
+                        dup_first_lines[k_dup_key] = k_line
+                declaration_target_ids[k_dup_key] = idx
                 constants[c_name] = decl_const
+                if c_name != "_" and top_assign_before_decl_lines.contains(c_name):
+                    val d_flat_span = decl_get_span(idx)
+                    val d_line = if span_is_valid(d_flat_span): span_line(d_flat_span) else: 0
+                    val d_col = if span_is_valid(d_flat_span): span_col(d_flat_span) else: 0
+                    val prev_line = top_assign_before_decl_lines[c_name]
+                    val ab_msg = if prev_line > 0 and d_line > 0:
+                        "top-level assignment to `" + c_name + "` at line " + prev_line.to_text() + " appears before its declaration at line " + d_line.to_text()
+                    else:
+                        "top-level assignment to `" + c_name + "` appears before its declaration"
+                    parser_error_at(d_line, d_col, ab_msg)
                 # If this file is later recognized as a script (it has bare
                 # expressions and no explicit main), replay its bindings in
                 # the synthetic main too. That preserves source order and
@@ -1315,15 +1637,53 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             # conversion used by other generic declarations.
             val ta_name = decl_get_name(idx)
             val ta_type = convert_flat_type(decl_get_ret_type(idx))
-            declaration_target_ids["type_alias:" + ta_name] = idx
+            val ta_dup_key = "type_alias:" + ta_name
+            val ta_flat_span = decl_get_span(idx)
+            val ta_line = if span_is_valid(ta_flat_span): span_line(ta_flat_span) else: span.line
+            val ta_col = if span_is_valid(ta_flat_span): span_col(ta_flat_span) else: span.col
+            if dup_first_lines.contains(ta_dup_key):
+                val ta_prev = dup_first_lines[ta_dup_key]
+                val ta_msg = if ta_prev > 0 and ta_line > 0: "duplicate type alias `" + ta_name + "`: defined at line " + ta_prev.to_text() + " and again at line " + ta_line.to_text() else: "duplicate type alias `" + ta_name + "`"
+                parser_error_at(ta_line, ta_col, ta_msg)
+            else:
+                dup_first_lines[ta_dup_key] = ta_line
+            declaration_target_ids[ta_dup_key] = idx
+            val ta_dep = flat_extract_deprecated_info(idx)
             type_aliases[ta_name] = ParserTypeAlias(
                 name: ta_name,
                 type_params: convert_decl_function_type_params(idx, span),
                 type_: ta_type,
                 visibility: convert_decl_visibility(idx),
                 is_public: decl_get_visibility_text(idx) == "public",
-                span: span
+                span: decl_span_for(idx),
+                is_deprecated: ta_dep.0,
+                deprecated_message: ta_dep.1
             )
+        elif tag_text == "18":
+            val fa_name = decl_get_name(idx)
+            val fa_imports = decl_get_imports(idx)
+            val fa_target = if fa_imports.len() > 0: fa_imports[0] else: ""
+            val fa_span = decl_span_for(idx)
+            val fa_line = fa_span.line
+            val fa_col = fa_span.col
+            val fa_dup_key = "function_alias:" + fa_name
+            if dup_first_lines.contains(fa_dup_key):
+                val fa_prev = dup_first_lines[fa_dup_key]
+                val fa_msg = if fa_prev > 0 and fa_line > 0: "duplicate function alias `" + fa_name + "`: defined at line " + fa_prev.to_text() + " and again at line " + fa_line.to_text() else: "duplicate function alias `" + fa_name + "`"
+                parser_error_at(fa_line, fa_col, fa_msg)
+            else:
+                dup_first_lines[fa_dup_key] = fa_line
+                val fa_dep = flat_extract_deprecated_info(idx)
+                function_alias_decl_ids[fa_name] = idx
+                function_aliases[fa_name] = ParserFunctionAlias(
+                    name: fa_name,
+                    target: fa_target,
+                    visibility: convert_decl_visibility(idx),
+                    is_public: decl_get_visibility_text(idx) == "public",
+                    is_deprecated: fa_dep.0,
+                    deprecated_message: fa_dep.1,
+                    span: fa_span
+                )
         else:
             # Lane C2 (flat-bridge transition census). Until this arm existed
             # the decl dispatch chain above simply RAN OFF THE END for any tag
@@ -1345,7 +1705,7 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 "module_assembly.spl's flat_ast_to_module decl loop (see " +
                 "doc/08_tracking/bug/spawn_call_expr_silently_becomes_nillit_2026-07-29.md)")
         di = di + 1
-        if flat_bootstrap_enabled() and flat_bridge_trace_enabled():
+        if flat_bootstrap_enabled() and _ma_flat_bridge_trace_enabled():
             eprint("[flat-bridge] decl:done {di}")
 
     # M0 layer-DAG validation: run once, after every `layer` decl in this
@@ -1420,7 +1780,7 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 constants[top_level_stmt_names[tsi]] = top_level_stmt_consts[tsi]
                 tsi = tsi + 1
 
-    if flat_bridge_trace_enabled():
+    if _ma_flat_bridge_trace_enabled():
         print "[flat-bridge] building frontend module path={path}"
     # A typed parser decision, not a source scan: only modules whose retained
     # FunctionAttr contains @rt(hal, c|rust) acquire the runtime boundary dependency.
@@ -1443,6 +1803,26 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             module: "app.io.env_access_host",
             items: [], is_lazy: false, span: make_span()
         ))
+    # Synthesize inherent impl blocks for classes/structs that received methods
+    # exclusively from mixins (no direct methods in their own bodies).
+    for mx_owner in pending_mixin_owners:
+        if not merged_mixin_owners.contains(mx_owner):
+            val mx_span = make_span()
+            val mx_tparams = if pending_mixin_type_params.contains(mx_owner):
+                pending_mixin_type_params[mx_owner]
+            else:
+                []
+            impls.push(Impl(
+                type_: Type(kind: TypeKind.Named(mx_owner, []), span: mx_span),
+                has_trait_: false,
+                trait_: Type(kind: TypeKind.Infer, span: mx_span),
+                with_trait_candidate: false,
+                type_params: mx_tparams,
+                where_clause: [],
+                methods: pending_mixin_methods[mx_owner],
+                assoc_types: [],
+                span: mx_span
+            ))
     # `class X with T:` plus an explicit `impl T for X:` -- the explicit block
     # is the implementation, so the candidate stays an inherent impl (the
     # seed's #3981 rule); otherwise two trait impls of (T, X) would each
@@ -1460,6 +1840,49 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 candidate_row.with_trait_candidate = false
                 impls[candidate_index] = candidate_row
         candidate_index = candidate_index + 1
+    # Resolve top-level function aliases: detect conflicts with existing
+    # functions, detect cycles (direct or transitive), and synthesize
+    # forwarding ParserFunctions for same-module targets so calls, callbacks,
+    # generics, default/named args, pub exports, and native-build work uniformly.
+    # External/imported/builtin targets stay in built_module.function_aliases
+    # for HirLowering to bind against imports and builtins.
+    var fa_names = function_aliases.keys()
+    fa_names.sort()
+    for fa_name in fa_names:
+        val fa: ParserFunctionAlias = function_aliases[fa_name]
+        if functions.contains(fa_name):
+            parser_error_at(fa.span.line, fa.span.col, "function alias `" + fa_name + "` conflicts with existing function `" + fa_name + "`")
+            continue
+        if fa.target == "":
+            continue
+        var fa_cur = fa.target
+        var fa_visited: [text] = [fa_name]
+        var fa_cyclic = false
+        while function_aliases.contains(fa_cur):
+            if fa_visited.contains(fa_cur):
+                fa_cyclic = true
+                break
+            fa_visited.push(fa_cur)
+            val fa_next: ParserFunctionAlias = function_aliases[fa_cur]
+            fa_cur = fa_next.target
+        if fa_cyclic:
+            parser_error_at(fa.span.line, fa.span.col, "cyclic function alias `" + fa_name + "`")
+            continue
+        if functions.contains(fa_cur):
+            val target_fn: ParserFunction = functions[fa_cur]
+            val fwd_fn = flat_synthesize_function_alias_fn(fa, fa_cur, target_fn)
+            functions[fa_name] = fwd_fn
+            function_order.push(fa_name)
+            function_headers[fa_name] = parser_function_header(fwd_fn)
+            if function_alias_decl_ids.contains(fa_name):
+                declaration_target_ids["function:" + fa_name] = function_alias_decl_ids[fa_name]
+        elif fa.is_public and not flat_is_builtin_fn_alias_target(fa_cur):
+            # Public alias to an imported function: expose as a ModuleSurface
+            # re-export route (`source:alias`) so downstream importers resolve it.
+            # Builtin targets (`print`, `len`, ...) are not module items and
+            # must not emit a dangling export route.
+            exports.push(Export(items: [fa_cur + ":" + fa_name], span: fa.span))
+
     var built_module = parser_module_new(
         name: path,
         imports: imports,
@@ -1520,10 +1943,135 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
         if not matched: manifest_facts.valid = false
         manifest_facts.child_modifiers.push(modifier)
     built_module.manifest_visibility_v1 = manifest_facts
-    if flat_bridge_trace_enabled():
+    built_module.function_aliases = function_aliases
+    if _ma_flat_bridge_trace_enabled():
         print "[flat-bridge] built frontend module path={path}"
     frontend_compiler_trace_scope_exit(saved_compiler_trace_scope)
     built_module
+
+fn flat_extract_deprecated_info(idx: i64) -> (bool, text):
+    val placement = decl_get_asm_placement(idx)
+    if placement == "":
+        return (false, "")
+    val parts = placement.split("|")
+    for spelling in parts:
+        if spelling == "deprecated":
+            return (true, "")
+        if spelling.starts_with("deprecated(") and spelling.ends_with(")"):
+            var msg = spelling[11:spelling.len() - 1].trim()
+            if msg.len() >= 2 and msg.starts_with("\"") and msg.ends_with("\""):
+                msg = msg[1:msg.len() - 1]
+            return (true, msg)
+    (false, "")
+
+fn flat_is_builtin_fn_alias_target(name: text) -> bool:
+    name == "print" or name == "eprint" or name == "len" or name == "sqrt" or name == "floor" or name == "ceil" or name == "abs" or name == "exit" or name == "panic" or name == "str" or name == "int" or name == "float" or name == "bool" or name == "assert"
+
+fn flat_synthesize_function_alias_fn(fa: ParserFunctionAlias, target_name: text, target_fn: ParserFunction) -> ParserFunction:
+    val span = fa.span
+    var call_args: [CallArg] = []
+    for param in target_fn.params:
+        val p_t: Param = param
+        call_args.push(CallArg(
+            has_name: false,
+            name: "",
+            value: Expr(kind: ExprKind.Ident(p_t.name), span: span),
+            span: span
+        ))
+    var explicit_types: [Type] = []
+    for tp in target_fn.type_params:
+        val tp_t: ParserTypeParam = tp
+        explicit_types.push(Type(kind: TypeKind.Named(tp_t.name, []), span: span))
+    val callee_expr = Expr(kind: ExprKind.Ident(target_name), span: span)
+    var call_expr = Expr(kind: ExprKind.Call(callee_expr, call_args), span: span, explicit_call_types: explicit_types)
+    if target_fn.is_async:
+        call_expr = Expr(kind: ExprKind.Await(call_expr), span: span)
+    val body_stmt = Stmt(kind: StmtKind.Expr(call_expr), span: span)
+    val body_block = Block(stmts: [body_stmt], span: span)
+    var attrs: [Attribute] = []
+    if fa.is_deprecated:
+        if fa.deprecated_message != "":
+            attrs.push(Attribute(name: "deprecated", args: [Expr(kind: ExprKind.StringLit(fa.deprecated_message, None), span: span)], span: span))
+        else:
+            attrs.push(Attribute(name: "deprecated", args: [], span: span))
+    parser_function_new(
+        fa.name,
+        target_fn.type_params,
+        target_fn.params,
+        target_fn.has_return_type,
+        target_fn.return_type,
+        body_block,
+        fa.visibility,
+        target_fn.is_async,
+        target_fn.is_static,
+        fa.is_public,
+        target_fn.is_method,
+        target_fn.is_mutable,
+        target_fn.is_const,
+        target_fn.is_kernel,
+        false,
+        attrs,
+        false,
+        "",
+        target_fn.contract,
+        span
+    )
+
+fn flat_synthesize_method_alias_fn(ma_id: i64, owner_name: text, alias_name: text, target_name: text, target_fn: ParserFunction) -> ParserFunction:
+    val span = decl_span_for(ma_id)
+    val alias_vis = convert_decl_visibility(ma_id)
+    val alias_is_pub = decl_get_visibility_text(ma_id) == "public"
+    val ma_dep = flat_extract_deprecated_info(ma_id)
+    var attrs: [Attribute] = []
+    if ma_dep.0:
+        if ma_dep.1 != "":
+            attrs.push(Attribute(name: "deprecated", args: [Expr(kind: ExprKind.StringLit(ma_dep.1, None), span: span)], span: span))
+        else:
+            attrs.push(Attribute(name: "deprecated", args: [], span: span))
+    var call_args: [CallArg] = []
+    for param in target_fn.params:
+        val p_t: Param = param
+        if p_t.name == "self":
+            continue
+        call_args.push(CallArg(
+            has_name: false,
+            name: "",
+            value: Expr(kind: ExprKind.Ident(p_t.name), span: span),
+            span: span
+        ))
+    var explicit_types: [Type] = []
+    for tp in target_fn.type_params:
+        val tp_t: ParserTypeParam = tp
+        explicit_types.push(Type(kind: TypeKind.Named(tp_t.name, []), span: span))
+    val recv_name = if target_fn.is_static: owner_name else: "self"
+    val recv_expr = Expr(kind: ExprKind.Ident(recv_name), span: span)
+    var call_expr = Expr(kind: ExprKind.MethodCall(recv_expr, target_name, call_args), span: span, explicit_call_types: explicit_types)
+    if target_fn.is_async:
+        call_expr = Expr(kind: ExprKind.Await(call_expr), span: span)
+    val body_stmt = Stmt(kind: StmtKind.Expr(call_expr), span: span)
+    val body_block = Block(stmts: [body_stmt], span: span)
+    parser_function_new(
+        alias_name,
+        target_fn.type_params,
+        target_fn.params,
+        target_fn.has_return_type,
+        target_fn.return_type,
+        body_block,
+        alias_vis,
+        target_fn.is_async,
+        target_fn.is_static,
+        alias_is_pub,
+        target_fn.is_method,
+        target_fn.is_mutable,
+        target_fn.is_const,
+        target_fn.is_kernel,
+        false,
+        attrs,
+        false,
+        "",
+        target_fn.contract,
+        span
+    )
 
 
 # ===== Flat-AST pool snapshot: whole-parse dump/restore ======================
@@ -1564,23 +2112,23 @@ pub fn flat_pools_dump_all() -> text:
     # cache these modules rather than silently dropping reviewer authority.
     if representation_parser_has_metadata_v1():
         return ""
-    var out = FLAT_POOL_CODEC_VERSION + "\n"
+    var parts: [text] = [FLAT_POOL_CODEC_VERSION + "\n"]
     flat_pool_type_trace_family_v1(1)
-    out = out + flat_decl_pools_dump()
+    parts.push(flat_decl_pools_dump())
     flat_pool_type_trace_family_v1(2)
-    out = out + flat_expr_pools_dump()
+    parts.push(flat_expr_pools_dump())
     flat_pool_type_trace_family_v1(3)
-    out = out + flat_stmt_pools_dump()
+    parts.push(flat_stmt_pools_dump())
     flat_pool_type_trace_family_v1(4)
-    out = out + flat_type_pools_dump()
+    parts.push(flat_type_pools_dump())
     flat_pool_type_trace_family_v1(5)
-    out = out + flat_parser_state_dump()
+    parts.push(flat_parser_state_dump())
     flat_pool_type_trace_family_v1(6)
-    out = out + flat_extend_pools_dump()
+    parts.push(flat_extend_pools_dump())
     flat_pool_type_trace_family_v1(7)
-    out = out + flat_pending_pools_dump()
-    out = out + flat_lock_level_pools_dump()
-    out
+    parts.push(flat_pending_pools_dump())
+    parts.push(flat_lock_level_pools_dump())
+    parts.join("")
 
 # Live line chunks of every CLEAR pool, in dump order (flat_pool_packed_v1.spl
 # renders them in place of the process-local values it never stores).
@@ -1758,6 +2306,12 @@ pub fn flat_pool_capture_registry_promote_transient_owner_v1() -> bool:
     val ok = transient_promote(_fab_captured_paths) and transient_promote(_fab_captured_keys)
     if ok: _fab_captured_registry_dirty_v1 = false
     ok
+
+# Reset per-parse capture scratch globals after a transient scope ends so
+# process-lifetime globals never retain freed scope-owned arrays.
+pub fn flat_pool_capture_release_parse_scratch_v1() -> ():
+    _fab_captured_trace = []
+    _fab_captured_refs = []
 
 var _fab_capture_arm_tag: text = ""
 
@@ -1938,6 +2492,7 @@ pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
     # body. Reapply placeholder shorthand at that point so `{_}` / `{_1}` in a
     # call argument produces its enclosing callback lambda before the bridge
     # converts flat nodes into ParserModule expressions.
+    interp_expr_hole_warnings_reset_module()
     val module_has_placeholder = expand_string_interpolations_with_placeholder_receipt(0)
     val _pp_t2 = if fab_phase_prof_enabled(): _sffi_time_now_unix_micros() else: 0
     if module_has_placeholder:
@@ -1977,6 +2532,11 @@ pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
     if lock_error != "":
         parser_error_at(lock_level_error_line(), lock_level_error_col(), lock_error)
     desugar_collections(0, 0)
+    for copy_warning in list_sum_copy_warnings_printed(path, list_sum_copy_warnings()):
+        eprint(copy_warning)
+    val brace_warned = interp_expr_hole_warnings_get().len() > 0
+    if not reference_checked and not parser_diagnostics_suppressed_get() and brace_warned:
+        val _ = interp_expr_hole_warnings_emit(path)
     val _pp_t4 = if fab_phase_prof_enabled(): _sffi_time_now_unix_micros() else: 0
     compiler_coverage_inventory_record_module(path)
     val _pp_t5 = if fab_phase_prof_enabled(): _sffi_time_now_unix_micros() else: 0
@@ -2000,7 +2560,7 @@ pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
     # cache-hit re-check, and a warm hit would drop the warning.
     if (_sffi_env_get("SIMPLE_CAPTURE_TRACE") ?? "") == "1":
         eprint("[capture-trace] dump-gate path={path} armed={_fab_capture_pools} stream={streaming_scope} borrowed={borrowed_scope} refchk={reference_checked} errors={parser_has_errors()}\n")
-    if _fab_capture_pools == 1 and not reference_checked and not parser_has_errors() and not capture_write_warned:
+    if _fab_capture_pools == 1 and not reference_checked and not parser_has_errors() and not capture_write_warned and not brace_warned:
         val dump_t0 = if fab_cache_boundary_prof_enabled(): _sffi_time_now_unix_micros() else: 0
         # A parser-owned or caller-owned scope already contains the temporary
         # encoder objects. Its owner controls promotion and reclamation.
@@ -2026,6 +2586,10 @@ pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
             val dump_t1 = _sffi_time_now_unix_micros()
             print("PARSECACHE\tdump_ms={(dump_t1 - dump_t0) / 1000}\tbytes={_fab_captured_blob.len()}\tpath={path}")
     val built_module = flat_ast_to_module(path)
+    if interp_expr_hole_warnings_get().len() > 0:
+        _fab_captured_blob = ""
+        if not reference_checked and not parser_diagnostics_suppressed_get():
+            val _ = interp_expr_hole_warnings_emit(path)
     # Capture the bridge result while this parse owns the error state. The
     # next parse/lexer cleanup cannot turn a recovered tree into admission.
     val reference_had_errors = if reference_checked: parser_has_errors() else: false
@@ -2323,3 +2887,203 @@ fn bridge_node_tree_attributes(spellings: [text], span: Span) -> [Attribute]:
         elif val async_attr = bridge_scalar_or_call_attr(spelling, "support_async_immutable", span):
             out.push(async_attr)
     out
+
+fn substitute_mixin_type_list_v1(types: [Type], subst: Dict<text, Type>) -> [Type]:
+    var out: [Type] = []
+    for t in types:
+        out.push(substitute_mixin_type_v1(t, subst))
+    out
+
+fn substitute_mixin_type_v1(ty: Type, subst: Dict<text, Type>) -> Type:
+    if subst.len() == 0:
+        return ty
+    match ty.kind:
+        case TypeKind.Named(name, args):
+            if args.len() == 0 and subst.contains(name):
+                return subst[name]
+            if args.len() == 0:
+                return ty
+            Type(kind: TypeKind.Named(name, substitute_mixin_type_list_v1(args, subst)), span: ty.span)
+        case TypeKind.Tuple(elems):
+            Type(kind: TypeKind.Tuple(substitute_mixin_type_list_v1(elems, subst)), span: ty.span)
+        case TypeKind.Array(elem, size_opt):
+            Type(kind: TypeKind.Array(substitute_mixin_type_v1(elem, subst), size_opt), span: ty.span)
+        case TypeKind.Function(params, ret):
+            Type(kind: TypeKind.Function(substitute_mixin_type_list_v1(params, subst), substitute_mixin_type_v1(ret, subst)), span: ty.span)
+        case TypeKind.Optional(inner):
+            Type(kind: TypeKind.Optional(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Reference(inner, is_mut):
+            Type(kind: TypeKind.Reference(substitute_mixin_type_v1(inner, subst), is_mut), span: ty.span)
+        case TypeKind.Pointer(inner, is_mut):
+            Type(kind: TypeKind.Pointer(substitute_mixin_type_v1(inner, subst), is_mut), span: ty.span)
+        case TypeKind.Atomic(inner):
+            Type(kind: TypeKind.Atomic(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Isolated(inner):
+            Type(kind: TypeKind.Isolated(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Weak(inner):
+            Type(kind: TypeKind.Weak(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Unique(inner):
+            Type(kind: TypeKind.Unique(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Shared(inner):
+            Type(kind: TypeKind.Shared(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Union(members):
+            Type(kind: TypeKind.Union(substitute_mixin_type_list_v1(members, subst)), span: ty.span)
+        case TypeKind.Projection(base, member):
+            Type(kind: TypeKind.Projection(substitute_mixin_type_v1(base, subst), member), span: ty.span)
+        case _:
+            ty
+
+fn adapt_mixin_method_for_target_v1(
+    method_fn: ParserFunction,
+    target_name: text,
+    target_type_params: [ParserTypeParam],
+    subst: Dict<text, Type>
+) -> ParserFunction:
+    var target_type_args: [Type] = []
+    for tp in target_type_params:
+        target_type_args.push(Type(kind: TypeKind.Named(tp.name, []), span: method_fn.span))
+    var new_params: [Param] = []
+    var pi = 0
+    while pi < method_fn.params.len():
+        val p = method_fn.params[pi]
+        var p_type = p.type_
+        var p_has_type = p.has_type_
+        if pi == 0 and not method_fn.is_static and (p.name == "self" or p.name == "me"):
+            p_type = Type(kind: TypeKind.Named(target_name, target_type_args), span: p.span)
+            p_has_type = true
+        elif p_has_type and subst.len() > 0:
+            p_type = substitute_mixin_type_v1(p_type, subst)
+        new_params.push(Param(
+            name: p.name,
+            has_type_: p_has_type,
+            type_: p_type,
+            has_default: p.has_default,
+            default: p.default,
+            span: p.span,
+            is_mutable: p.is_mutable
+        ))
+        pi = pi + 1
+    val new_ret = if method_fn.has_return_type and subst.len() > 0:
+        substitute_mixin_type_v1(method_fn.return_type, subst)
+    else:
+        method_fn.return_type
+    parser_function_new(
+        method_fn.name,
+        method_fn.type_params,
+        new_params,
+        method_fn.has_return_type,
+        new_ret,
+        method_fn.body,
+        method_fn.visibility,
+        method_fn.is_async,
+        method_fn.is_static,
+        method_fn.is_public,
+        method_fn.is_method,
+        method_fn.is_mutable,
+        method_fn.is_const,
+        method_fn.is_kernel,
+        method_fn.is_extern,
+        method_fn.attributes,
+        method_fn.has_doc_comment,
+        method_fn.doc_comment,
+        method_fn.contract,
+        method_fn.span
+    )
+
+fn parse_mixin_ref_v1(raw_ref: text) -> (text, text, [i64]):
+    var origin = "with"
+    var rest = raw_ref
+    if raw_ref.starts_with("use:"):
+        origin = "use"
+        rest = raw_ref.substring(4, raw_ref.byte_len())
+    elif raw_ref.starts_with("with:"):
+        origin = "with"
+        rest = raw_ref.substring(5, raw_ref.byte_len())
+    val hash_pos = rest.find("#")
+    if hash_pos < 0:
+        return (origin, rest, [])
+    val m_name = rest.substring(0, hash_pos)
+    val tags_raw = rest.substring(hash_pos + 1, rest.byte_len())
+    val arg_tags = if tags_raw == "": [] else: ast_i64_list_split(tags_raw)
+    (origin, m_name, arg_tags)
+
+fn field_list_has_name_v1(fields: [ParserField], name: text) -> bool:
+    for f in fields:
+        if f.name == name:
+            return true
+    false
+
+fn collect_mixin_members_v1(
+    refs: [text],
+    mixin_decls: Dict<text, i64>,
+    target_name: text,
+    target_type_params: [ParserTypeParam],
+    target_span: Span,
+    fields_in: [ParserField],
+    methods_in: Dict<text, ParserFunction>,
+    visited_in: Dict<text, bool>
+) -> ([ParserField], Dict<text, ParserFunction>):
+    var fields = fields_in
+    var methods = methods_in
+    var visited = visited_in
+    for raw_ref in refs:
+        val parsed = parse_mixin_ref_v1(raw_ref)
+        val origin = parsed.0
+        val m_name = parsed.1
+        val arg_tags = parsed.2
+        if not mixin_decls.contains(m_name):
+            if origin == "use":
+                parser_error_at(target_span.line, target_span.col, "unknown mixin `" + m_name + "` used by `" + target_name + "`")
+            continue
+        if visited.contains(m_name):
+            continue
+        visited[m_name] = true
+        val m_idx = mixin_decls[m_name]
+        # Build generic parameter substitution map: mixin Box<T> + use Box<i64> -> {T: i64}
+        var subst: Dict<text, Type> = {}
+        val m_type_params = decl_get_type_params(m_idx)
+        var tpi = 0
+        while tpi < m_type_params.len() and tpi < arg_tags.len():
+            subst[m_type_params[tpi]] = convert_flat_type(arg_tags[tpi])
+            tpi = tpi + 1
+        # Expand any nested/transitive mixins first
+        val nested_refs = decl_get_mixins(m_idx)
+        if nested_refs.len() > 0:
+            val nested = collect_mixin_members_v1(
+                nested_refs, mixin_decls, target_name, target_type_params, target_span,
+                fields, methods, visited
+            )
+            fields = nested.0
+            methods = nested.1
+        # Append non-conflicting mixin fields
+        val mf_names = decl_get_fields(m_idx)
+        val mf_types = decl_get_field_types(m_idx)
+        val mf_bits = decl_get_field_bits(m_idx)
+        val mf_defaults = decl_get_field_defaults(m_idx)
+        val mf_vis = decl_get_field_visibility(m_idx)
+        val mf_sizes = decl_get_field_array_sizes(m_idx)
+        var fi = 0
+        while fi < mf_names.len():
+            val fname = mf_names[fi]
+            if not field_list_has_name_v1(fields, fname):
+                val fd_id = if fi < mf_defaults.len(): mf_defaults[fi] else: -1
+                val fb = if fi < mf_bits.len(): mf_bits[fi] else: -1
+                val ftype_node = if fi < mf_types.len(): mf_types[fi] else: -1
+                val fsize = if fi < mf_sizes.len(): mf_sizes[fi] else: -1
+                var mf = flat_parser_field_from_nodes(
+                    fname, fi < mf_types.len(), ftype_node, fd_id, fb, field_vis_text_at(mf_vis, fi), fsize
+                )
+                if subst.len() > 0:
+                    mf.type_ = substitute_mixin_type_v1(mf.type_, subst)
+                fields.push(mf)
+            fi = fi + 1
+        # Collect non-abstract mixin methods adapted to target_name
+        for m_method_id in decl_get_body(m_idx):
+            val raw_method = convert_decl_method_fn(m_method_id, m_name)
+            if raw_method.body.stmts.len() == 0:
+                continue
+            if not methods.contains(raw_method.name):
+                methods[raw_method.name] = adapt_mixin_method_for_target_v1(
+                    raw_method, target_name, target_type_params, subst
+                )
+    (fields, methods)

@@ -1,0 +1,103 @@
+# Prevention spec for enum_match_unknown_variant_diagnostic_spec_red_2026-12-25.
+# Verifies that the full parse->HIR->MIR pipeline reports unknown enum variants
+# (both qualified and bare) with diagnostics naming the bad variant, the enum,
+# and all real variants, while staying silent on valid enum matches.
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+fn pipeline_any_contains(messages: [text], needle: text) -> bool:
+    for m in messages:
+        if m.contains(needle):
+            return true
+    false
+
+describe "enum match unknown variant full HIR+MIR pipeline prevention":
+    it "reports qualified unknown variant Bloo with Color's real variants during lowering":
+        val src = "enum Color:\n" +
+            "    Red\n" +
+            "    Green\n" +
+            "    Blue\n" +
+            "\n" +
+            "fn describe(c: Color) -> text:\n" +
+            "    match c:\n" +
+            "        case Color.Red: \"red\"\n" +
+            "        case Color.Bloo: \"blue-typo\"\n" +
+            "        case _: \"other\"\n"
+        val parsed = parse_full_frontend(src, "testdata/prev_qualified_bad.spl", "prev_qualified_bad", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/prev_qualified_bad.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        val target_context = driver_mir_target_context(driver_core_compile_options_default())
+        var mir_lowering = MirLowering.new_for_target(hir.symbols, target_context)
+        val _mir = mir_lowering.lower_module(hir)
+        var messages: [text] = []
+        for e in hir_lowering.errors:
+            messages = messages.push(e.message)
+        for e in mir_lowering.errors:
+            messages = messages.push(e.message)
+        expect(messages.len() > 0).to_equal(true)
+        expect(pipeline_any_contains(messages, "Bloo")).to_equal(true)
+        expect(pipeline_any_contains(messages, "Color")).to_equal(true)
+        expect(pipeline_any_contains(messages, "Red")).to_equal(true)
+        expect(pipeline_any_contains(messages, "Green")).to_equal(true)
+        expect(pipeline_any_contains(messages, "Blue")).to_equal(true)
+
+    it "reports bare unknown variant Bloo with Color's real variants during lowering":
+        val src = "enum Color:\n" +
+            "    Red\n" +
+            "    Green\n" +
+            "    Blue\n" +
+            "\n" +
+            "fn describe(c: Color) -> text:\n" +
+            "    match c:\n" +
+            "        case Red: \"red\"\n" +
+            "        case Bloo: \"blue-typo\"\n" +
+            "        case _: \"other\"\n"
+        val parsed = parse_full_frontend(src, "testdata/prev_bare_bad.spl", "prev_bare_bad", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/prev_bare_bad.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        val target_context = driver_mir_target_context(driver_core_compile_options_default())
+        var mir_lowering = MirLowering.new_for_target(hir.symbols, target_context)
+        val _mir = mir_lowering.lower_module(hir)
+        var messages: [text] = []
+        for e in hir_lowering.errors:
+            messages = messages.push(e.message)
+        for e in mir_lowering.errors:
+            messages = messages.push(e.message)
+        expect(messages.len() > 0).to_equal(true)
+        expect(pipeline_any_contains(messages, "Bloo")).to_equal(true)
+        expect(pipeline_any_contains(messages, "Color")).to_equal(true)
+        expect(pipeline_any_contains(messages, "Red")).to_equal(true)
+        expect(pipeline_any_contains(messages, "Green")).to_equal(true)
+        expect(pipeline_any_contains(messages, "Blue")).to_equal(true)
+
+    it "emits zero HIR or MIR variant errors when all arms name declared variants":
+        val src = "enum Color:\n" +
+            "    Red\n" +
+            "    Green\n" +
+            "    Blue\n" +
+            "\n" +
+            "fn describe(c: Color) -> text:\n" +
+            "    match c:\n" +
+            "        case Color.Red: \"red\"\n" +
+            "        case Color.Green: \"green\"\n" +
+            "        case Color.Blue: \"blue\"\n"
+        val parsed = parse_full_frontend(src, "testdata/prev_all_good.spl", "prev_all_good", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/prev_all_good.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        val target_context = driver_mir_target_context(driver_core_compile_options_default())
+        var mir_lowering = MirLowering.new_for_target(hir.symbols, target_context)
+        val _mir = mir_lowering.lower_module(hir)
+        var messages: [text] = []
+        for e in hir_lowering.errors:
+            messages = messages.push(e.message)
+        for e in mir_lowering.errors:
+            messages = messages.push(e.message)
+        expect(pipeline_any_contains(messages, "not a variant")).to_equal(false)
+        expect(pipeline_any_contains(messages, "has no variant")).to_equal(false)

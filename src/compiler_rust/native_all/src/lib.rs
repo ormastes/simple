@@ -653,6 +653,8 @@ pub extern "C" fn spl_to_string(val: i64) -> i64 {
 // These are kept temporarily for compatibility with older compiled objects.
 // Codegen now emits spl_ prefixed names; these can be removed once all
 // compiled objects are regenerated.
+// Never add a name of libm or libc: the linker then uses this function for every
+// caller in the program. An integer `pow` here made `2.0 ** 3.0` answer 1.0.
 
 #[no_mangle]
 pub extern "C" fn print(val: i64) -> i64 {
@@ -691,32 +693,12 @@ pub extern "C" fn panic(msg: i64) -> i64 {
     spl_panic(msg)
 }
 #[no_mangle]
-pub extern "C" fn abs(val: i64) -> i64 {
-    spl_abs(val)
-}
-#[no_mangle]
 pub extern "C" fn min(a: i64, b: i64) -> i64 {
     spl_min(a, b)
 }
 #[no_mangle]
 pub extern "C" fn max(a: i64, b: i64) -> i64 {
     spl_max(a, b)
-}
-#[no_mangle]
-pub extern "C" fn pow(base: i64, exp: i64) -> i64 {
-    spl_pow(base, exp)
-}
-#[no_mangle]
-pub extern "C" fn sqrt(val: i64) -> i64 {
-    spl_sqrt(val)
-}
-#[no_mangle]
-pub extern "C" fn ceil(val: i64) -> i64 {
-    spl_ceil(val)
-}
-#[no_mangle]
-pub extern "C" fn floor(val: i64) -> i64 {
-    spl_floor(val)
 }
 #[no_mangle]
 pub extern "C" fn to_int(val: i64) -> i64 {

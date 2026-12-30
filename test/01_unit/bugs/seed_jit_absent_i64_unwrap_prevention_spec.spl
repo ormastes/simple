@@ -1,0 +1,56 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# Tracks: doc/08_tracking/bug/db/seed_jit_absent_i64_optional_unwrap_does_not_stop_2026-12-24.sdn
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, file_exists, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+fn mk_i32(ok: bool) -> i32?:
+    if ok:
+        return Some(-9i32)
+    None
+
+fn mk_bool(ok: bool) -> bool?:
+    if ok:
+        return Some(false)
+    None
+
+fn mk_f64(ok: bool) -> f64?:
+    if ok:
+        return Some(2.5)
+    None
+
+fn mk_opt_i64(ok: bool) -> Option<i64>:
+    if ok:
+        return Some(19)
+    None
+
+describe "scalar optional unwrap and unwrap_or prevention across JIT and native":
+    it "preserves present values and defaults across i32?, bool?, f64?, and Option<i64>":
+        expect(mk_i32(true).unwrap()).to_equal(-9i32)
+        expect(mk_i32(false).unwrap_or(5i32)).to_equal(5i32)
+        expect(mk_bool(true).unwrap()).to_equal(false)
+        expect(mk_bool(false).unwrap_or(true)).to_equal(true)
+        expect(mk_f64(true).unwrap()).to_equal(2.5)
+        expect(mk_f64(false).unwrap_or(7.5)).to_equal(7.5)
+        expect(mk_opt_i64(true).unwrap()).to_equal(19)
+        expect(mk_opt_i64(false).unwrap_or(11)).to_equal(11)
+
+    it "stops on absent i64? unwrap and preserves unwrap_or(7) in compile --native":
+        val bin = env_get("SIMPLE_BINARY") ?? ""
+        expect(bin).to_not_equal("")
+        expect(file_exists(bin)).to_equal(true)
+        val root = "build/tmp/absent_i64_native_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val exe = root + "/probe"
+        val fixture = "test/fixtures/repro/boot_seed/jit_absent_i64_optional_unwrap_does_not_stop.spl"
+        val (_cout, _cerr, ccode) = process_run_timeout("sh", ["-c",
+            "SIMPLE_LIB=src '{bin}' compile --native '{fixture}' -o '{exe}'"], 120000)
+        expect(ccode).to_equal(0)
+        val (rout, rerr, rcode) = process_run_timeout(exe, [], 30000)
+        val combined = rout + rerr
+        expect(combined).to_contain("or 7 0")
+        expect(combined).to_contain("before")
+        expect(combined.contains("bad nil")).to_equal(false)
+        expect(rcode != 0).to_equal(true)

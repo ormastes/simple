@@ -1,0 +1,318 @@
+use std.spec.*
+use common.ui.access.{UiAccessEvent, ui_access_empty_snapshot}
+use common.ui.design_tokens.{Spacing}
+use common.ui.patch.{UIPatch, PatchKind}
+use common.ui.patch_stream.{patches_since}
+use common.ui.patch_wire.{encode_patch, decode_patch, decode_envelope}
+use common.ui.render_surface_widget.{
+    RENDER_SURFACE_FIT_CONTAIN,
+    render_surface,
+    render_surface_pointer_target
+}
+use common.ui.rendering_parity.{
+    PIXEL_ALPHA_STRAIGHT,
+    PIXEL_COLOR_SPACE_SRGB,
+    PIXEL_FORMAT_ARGB_U32,
+    PIXEL_FORMAT_RGBA8,
+    PIXEL_ORIGIN_TOP_LEFT,
+    argb_u32_to_straight_rgba8,
+    byte_pixels_to_straight_rgba8,
+    canonical_render_output,
+    pixel_format_descriptor
+}
+use common.ui.scroll_surface.{FrameBuffer, ScrollModel, content_height, thumb_geom}
+use common.ui.snapshot_wire.{decode_snapshot}
+use common.ui.spreadsheet_grid.{
+    spreadsheet_grid_column_label,
+    spreadsheet_grid_metrics,
+    spreadsheet_grid_width
+}
+use common.ui.taskbar_pin_wire.{
+    taskbar_pin_wire_field_valid,
+    taskbar_pin_wire_line,
+    taskbar_pin_wire_line_valid
+}
+use common.ui.theme_registry.{ThemeId, theme_registry}
+use common.ui.theme_sync_sdn.{
+    ParsedStitchDesignSystem,
+    ParsedStitchMd3Colors,
+    ParsedStitchMetadata,
+    emit_push_payload_sdn,
+    parse_stitch_design_system_sdn
+}
+use common.ui.ui_cache_policy.{
+    UiCacheArtifactKind,
+    UiCacheTargetProfile,
+    UiLruCachePolicy
+}
+use common.ui.widget.{WidgetKind, WidgetNode, default_widget_record}
+use common.ui.widget_draw_cmds.{widget_tree_to_draw_cmds}
+use common.ui.widget_interact_model.{InteractState, interact_state_new, on_tick, on_wheel, text_char_slice}
+use common.ui.widget_store.{new_widget_store}
+use common.ui.window_scene.{SharedWmRect}
+use common.ui.wm_app_process_contract.{
+    wm_fs_app_event,
+    wm_fs_app_event_decode,
+    wm_fs_app_event_encode,
+    wm_fs_bridge_decode,
+    wm_fs_bridge_encode,
+    wm_fs_frame_receipt,
+    wm_fs_frame_receipt_decode,
+    wm_fs_frame_receipt_encode,
+    wm_fs_frame_receipt_valid,
+    wm_widget_showcase_bridge_request
+}
+use common.ui.wm_gesture.{
+    wm_arrange_rects,
+    wm_gesture_drag_rect,
+    wm_gesture_resize_rect
+}
+use common.ui.wm_gui_content_frame.{
+    child_gpu_frame_import_bounds_valid,
+    child_gpu_frame_import_contract,
+    wm_gui_content_frame_from_pixels
+}
+use common.ui.wm_theme_css.{wm_theme_tokens_from_css, wm_theme_tokens_from_html}
+
+describe "common.ui n-z hardening":
+    it "escapes control characters and rejects unterminated patch_wire strings":
+        val p = UIPatch(
+            kind: PatchKind.UpdateProp,
+            target_id: "s#w",
+            parent_id: "",
+            prop_key: "text",
+            prop_value: "a\tb\nc\\d",
+            node: None
+        )
+        val encoded = encode_patch(p)
+        expect(encoded).to_contain("\\t")
+        expect(encoded).to_contain("\\n")
+        expect(encoded).to_contain("\\\\")
+        val decoded = decode_patch(encoded)
+        expect(decoded.is_ok()).to_equal(true)
+
+        val bad_trailing = r"""{"op":"update_prop","id":"abc\"""
+        val bad_res = decode_patch(bad_trailing)
+        expect(bad_res.is_ok()).to_equal(true)
+        val bad_patch = bad_res.unwrap()
+        expect(bad_patch.target_id).to_equal("")
+
+        val env_json = "{" + "\"session_id\":\"s1\",\"snapshot_revision\":99999999999999999999999999,\"from_sequence\":-99999999999999999999999999,\"to_sequence\":99999999999999999999999999" + "}"
+        val env_res = decode_envelope(env_json)
+        expect(env_res.is_ok()).to_equal(true)
+        val env = env_res.unwrap()
+        expect(env.snapshot_revision).to_equal(18446744073709551615u64)
+        expect(env.to_sequence).to_equal(9223372036854775807)
+        expect(env.from_sequence).to_equal(-9223372036854775807 - 1)
+
+    it "rejects unterminated snapshot_wire strings and clamps numeric overflow":
+        val unterminated = "{" + "\"mode\":\"cli\",\"active_surface\":\"surf\\"
+        val decoded = decode_snapshot(unterminated)
+        expect(decoded.is_ok()).to_equal(true)
+        expect(decoded.unwrap().snapshot.active_surface).to_equal("")
+
+        val overflow_json = "{" + "\"mode\":\"cli\",\"protocol_version\":99999999999999,\"snapshot_revision\":99999999999999999999999999" + "}"
+        val overflow = decode_snapshot(overflow_json)
+        expect(overflow.is_ok()).to_equal(true)
+        expect(overflow.unwrap().snapshot.protocol_version).to_equal(2147483647)
+        expect(overflow.unwrap().revision).to_equal(18446744073709551615u64)
+
+    it "handles i64 max from_sequence in patch_stream without overflow":
+        val snap = ui_access_empty_snapshot("cli", "s1", [])
+        val ev = UiAccessEvent(
+            surface_id: "s1",
+            widget_id: "w1",
+            canonical_id: "s1#w1",
+            event_kind: "focus",
+            payload: "",
+            sequence: 10
+        )
+        val res = patches_since(snap, [ev], 9223372036854775807)
+        expect(res.snapshot.is_none()).to_equal(true)
+        expect(res.patches.len()).to_equal(0)
+
+    it "guards spreadsheet_grid width and column label overflow":
+        expect(spreadsheet_grid_column_label(0)).to_equal("A")
+        expect(spreadsheet_grid_column_label(26)).to_equal("AA")
+        expect(spreadsheet_grid_column_label(-1)).to_equal("")
+        val huge_label = spreadsheet_grid_column_label(2147483647)
+        expect(huge_label.len() > 0).to_equal(true)
+        val huge_metrics = spreadsheet_grid_metrics(200000, 10, 200000, 10)
+        expect(spreadsheet_grid_width(huge_metrics)).to_equal(2147483647)
+        val neg_metrics = spreadsheet_grid_metrics(-5, 10, 6, 4)
+        expect(spreadsheet_grid_width(neg_metrics)).to_equal(4)
+
+    it "rejects control bytes and oversized lines in taskbar_pin_wire":
+        expect(taskbar_pin_wire_field_valid("ok_app")).to_equal(true)
+        expect(taskbar_pin_wire_field_valid("bad\tapp")).to_equal(false)
+        expect(taskbar_pin_wire_field_valid("bad\napp")).to_equal(false)
+        expect(taskbar_pin_wire_line("bad\tapp", "App", "icon")).to_equal("")
+        val valid_line = taskbar_pin_wire_line("term", "Terminal", "icon_term")
+        expect(taskbar_pin_wire_line_valid(valid_line)).to_equal(true)
+        var long_part = "a"
+        var i = 0
+        while i < 10:
+            long_part = long_part + long_part
+            i = i + 1
+        expect(taskbar_pin_wire_line_valid(long_part)).to_equal(false)
+
+    it "guards wm_gesture arithmetic against extreme deltas and caps arrange count":
+        val origin = SharedWmRect(x: 100, y: 100, width: 300, height: 200)
+        val dragged = wm_gesture_drag_rect(origin, 2147483647, -2147483647, 1280, 720)
+        expect(dragged.width).to_equal(300)
+        expect(dragged.height).to_equal(200)
+        val resized = wm_gesture_resize_rect(origin, "se", 2147483647, 2147483647, 1280, 720)
+        expect(resized.width >= 200).to_equal(true)
+        expect(resized.height >= 120).to_equal(true)
+        val arranged = wm_arrange_rects(5000, "tile_grid", 1280, 720)
+        expect(arranged.len()).to_equal(1024)
+
+    it "fails closed on wm_gui_content_frame pixel overflow and large max_pixels":
+        val frame = wm_gui_content_frame_from_pixels("w1", "", 0, 0, 65536, 65536, [], 1, 1, "default")
+        expect(frame.checksum).to_equal(0u64)
+        expect(frame.pixels.len()).to_equal(0)
+        val contract = child_gpu_frame_import_contract("c1", 1u64, 1, 0, 0, 100, 100, 400, 1, 1, 1u64, true)
+        expect(child_gpu_frame_import_bounds_valid(contract, 200, 200, 9223372036854775807)).to_equal(true)
+
+    it "handles css ident boundaries, comment stripping, and style tag delimiters":
+        val css = "/* --wm-bg: #000000; */ --my-wm-bg: #111111; --wm-bg: #223344;"
+        val tokens = wm_theme_tokens_from_css(css)
+        expect(tokens.wtc_bg).to_equal("#223344")
+        val html = "<styleguide>--wm-bg: #ff0000;</styleguide><style>--wm-accent: #00aa55;</style>"
+        val htokens = wm_theme_tokens_from_html(html)
+        expect(htokens.wtc_bg).to_equal("")
+        expect(htokens.wtc_accent).to_equal("#00aa55")
+
+    it "sanitizes newlines and rejects non-positive receipts in wm_app_process_contract":
+        var req = wm_widget_showcase_bridge_request(42, "frame.ppm")
+        req.title = "safe\npid=999\r\n"
+        val decoded_req = wm_fs_bridge_decode(wm_fs_bridge_encode(req))
+        expect(decoded_req.pid).to_equal(42)
+        expect(decoded_req.title).to_equal("safepid=999")
+
+        val ev = wm_fs_app_event(5, "down\nseq=99", 10, 20, 0, true)
+        val decoded_ev = wm_fs_app_event_decode(wm_fs_app_event_encode(ev))
+        expect(decoded_ev.seq).to_equal(5)
+        expect(decoded_ev.kind).to_equal("downseq=99")
+
+        val zero_receipt = wm_fs_frame_receipt(1, 1, "cpu_simd", "cpu_mirror", 0, 0, 0, 123)
+        expect(wm_fs_frame_receipt_valid(zero_receipt, 1, 1, "cpu_simd", 0)).to_equal(false)
+
+        val bad_backend_receipt = wm_fs_frame_receipt(1, 1, "cpu\nchecksum=999", "cpu_mirror", 0, 0, 4, 123)
+        val decoded_rc = wm_fs_frame_receipt_decode(wm_fs_frame_receipt_encode(bad_backend_receipt))
+        expect(decoded_rc.checksum).to_equal(123)
+
+    it "guards widget_interact_model slice and extreme wheel/tick deltas":
+        expect(text_char_slice("abcdef", 1, 4)).to_equal("bcd")
+        expect(text_char_slice("abc", -5, 10)).to_equal("abc")
+        val st = interact_state_new()
+        val st_down = InteractState(counter: st.counter, text: st.text, caret: st.caret, sel_anchor: st.sel_anchor, scroll_offset: 1, anim_x: st.anim_x, anim_dx: st.anim_dx)
+        val w_st = on_wheel(st_down, -2147483647)
+        expect(w_st.scroll_offset).to_equal(8)
+        val fast = InteractState(counter: 0, text: "", caret: 0, sel_anchor: -1, scroll_offset: 0, anim_x: 100, anim_dx: 2147483647)
+        val ticked = on_tick(fast)
+        expect(ticked.anim_x).to_equal(232)
+
+    it "escapes SDN quotes/newlines and strips bare-field linebreaks in theme_sync_sdn":
+        val meta = ParsedStitchMetadata(
+            display_name: "My \"Theme\"\nevil: true",
+            pulled_from: "src",
+            pulled_at: "2026-12-29",
+            color_mode: "DARK\ninjected: 1",
+            color_variant: "TONAL",
+            custom_color: "#112233",
+            roundness: "ROUND_EIGHT",
+            spacing_scale: "1.0",
+            font: "Inter",
+            headline_font: "Inter",
+            body_font: "Inter",
+            label_font: "Inter",
+            override_primary_color: "",
+            override_secondary_color: "",
+            override_tertiary_color: "",
+            override_neutral_color: ""
+        )
+        val ds = ParsedStitchDesignSystem(metadata: meta, md3: ParsedStitchMd3Colors.empty())
+        val sdn = emit_push_payload_sdn(ds, "p1", "d1", "2026-12-29", "line1\nline2")
+        expect(sdn).to_contain("\\\"Theme\\\"")
+        expect(sdn).to_contain("\\nevil: true")
+        expect(sdn).to_contain("color_mode: DARKinjected: 1\n")
+        val parsed = parse_stitch_design_system_sdn(sdn)
+        expect(parsed.metadata.display_name).to_contain("Theme")
+
+    it "falls back cleanly when theme_registry spacing scale is too short":
+        val reg = theme_registry()
+        val tid = ThemeId.Custom(name: "short_scale_test")
+        reg.register_spacing_scale(tid, [2, 4])
+        expect(reg.resolve_spacing(tid, Spacing.Xl)).to_equal(32)
+        expect(reg.resolve_spacing(tid, Spacing.Xs)).to_equal(4)
+
+    it "guards ui_cache_policy overflow math and sanitizes SDN index fields":
+        var policy = UiLruCachePolicy.with_custom_cap(UiCacheTargetProfile.Desktop, 9223372036854775807, -50, 100)
+        expect(policy.available_free_bytes).to_equal(0)
+        expect(policy.writes_disabled_low_space).to_equal(true)
+        expect(policy.trim_target_bytes() > 0).to_equal(true)
+
+        var ok_policy = UiLruCachePolicy.with_custom_cap(UiCacheTargetProfile.Desktop, 1000, 10000, 100)
+        val wr = ok_policy.put("k\ninjected", UiCacheArtifactKind.Thumbnail, "v1\nline2", 100)
+        expect(wr.stored).to_equal(true)
+        val sdn = ok_policy.serialize_atomic_index_sdn()
+        expect(sdn).to_contain("key: kinjected\n")
+        expect(sdn).to_contain("version: v1line2\n")
+
+    it "rejects overflowing strides and dimensions in rendering_parity":
+        val bad_desc = pixel_format_descriptor(
+            PIXEL_FORMAT_ARGB_U32, PIXEL_ALPHA_STRAIGHT, PIXEL_ORIGIN_TOP_LEFT, PIXEL_COLOR_SPACE_SRGB, -4, 1
+        )
+        expect(bad_desc.is_err()).to_equal(true)
+        val ok_argb = pixel_format_descriptor(
+            PIXEL_FORMAT_ARGB_U32, PIXEL_ALPHA_STRAIGHT, PIXEL_ORIGIN_TOP_LEFT, PIXEL_COLOR_SPACE_SRGB, 8, 2
+        )
+        expect(ok_argb.is_ok()).to_equal(true)
+        val argb_err = argb_u32_to_straight_rgba8([], 100000, 100000, ok_argb.unwrap())
+        expect(argb_err.is_err()).to_equal(true)
+        val ok_rgba = pixel_format_descriptor(
+            PIXEL_FORMAT_RGBA8, PIXEL_ALPHA_STRAIGHT, PIXEL_ORIGIN_TOP_LEFT, PIXEL_COLOR_SPACE_SRGB, 8, 2
+        )
+        expect(ok_rgba.is_ok()).to_equal(true)
+        val byte_err = byte_pixels_to_straight_rgba8([], 100000, 100000, ok_rgba.unwrap())
+        expect(byte_err.is_err()).to_equal(true)
+        val canon_err = canonical_render_output("c1", "b1", 100000, 100000, [], 0u64)
+        expect(canon_err.is_err()).to_equal(true)
+
+    it "rejects out-of-range child dimensions in render_surface_widget":
+        val root = render_surface("rs_bad", 7, 10, 10, RENDER_SURFACE_FIT_CONTAIN)
+        val t_ok = render_surface_pointer_target(root, 100, 100, "rs_bad", 50, 50)
+        expect(t_ok.found).to_equal(true)
+        val oversized = root.set_prop("child_width", "999999999999")
+        val t_bad = render_surface_pointer_target(oversized, 100, 100, "rs_bad", 50, 50)
+        expect(t_bad.found).to_equal(false)
+
+    it "guards scroll_surface FrameBuffer bounds, blit cols/delta, and height overflow":
+        val bad_fb = FrameBuffer.create(65536, 65536)
+        expect(bad_fb.w).to_equal(0)
+        expect(bad_fb.buf.len()).to_equal(0)
+        var fb = FrameBuffer.create(8, 8)
+        expect(fb.fill_rect(0, 0, 2147483647, 2147483647, 0x112233)).to_equal(64)
+        expect(fb.blit_vertical(999, 2)).to_equal(48)
+        expect(fb.blit_vertical(8, 999)).to_equal(0)
+        expect(fb.blit_vertical(8, -999)).to_equal(0)
+        val big_model = ScrollModel(total_rows: 100000000, view_w: 800, view_h: 600)
+        expect(content_height(big_model)).to_equal(2147483647)
+        val tg = thumb_geom(big_model, 100000000)
+        expect(tg.h >= 24).to_equal(true)
+
+    it "caps recursion depth on cyclic graphs in widget_store and widget_draw_cmds":
+        var store = new_widget_store()
+        store.upsert_record(default_widget_record("cyc_a", "panel"))
+        store.upsert_record(default_widget_record("cyc_b", "panel"))
+        store.register_child("cyc_a", "cyc_b")
+        store.register_child("cyc_b", "cyc_a")
+        val a = WidgetNode(id: "cyc_a")
+        expect(a.find_by_id_in(store, "missing").is_none()).to_equal(true)
+        val ids = a.collect_ids_from(store)
+        expect(ids.len() <= 257).to_equal(true)
+
+        val droot = WidgetNode.new("dc_root", WidgetKind.Panel.to_wire())
+        val cmds = widget_tree_to_draw_cmds(droot, 200, 100)
+        expect(cmds.len() > 0).to_equal(true)

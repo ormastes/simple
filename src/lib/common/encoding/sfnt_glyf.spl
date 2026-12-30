@@ -3,7 +3,7 @@ use std.common.encoding.sfnt_cff.{SfntCffRawCmd, parse_sfnt_cff_outline_commands
 use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id, sfnt_cmap_glyph_ids_into}
 use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_size_milli_px, SFNT_RASTER_MAX_SIZE_PX}
 use std.common.encoding.sfnt_af_latin.{
-    AF_STYLE_LATN, AF_STYLE_CYRL, AF_STYLE_GREK, AF_STYLE_DEVA, AF_STYLE_NONE,
+    AF_STYLE_LATN, AF_STYLE_LATB, AF_STYLE_LATP, AF_STYLE_CYRL, AF_STYLE_GREK, AF_STYLE_DEVA, AF_STYLE_NONE,
     AF_STYLE_ARAB,
     af_style_for_codepoint, af_style_is_nonbase, af_style_standard_chars,
     af_style_blue_codepoints, af_style_face_metrics, af_latin_scaled_metrics,
@@ -102,13 +102,15 @@ fn _append_transformed_points(mut dst: [i64], src: [i64], xx: f64, xy: f64, yx: 
         i = i + 3
 
 # `points` receives x, y, tag per point (see SfntGlyfOutline.sgo_points).
-fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut points: [i64]) -> Option<[SfntGlyfCommand]>:
-    if contour_count < 0 or start + 10 > end or contour_count > (end - start - 10) / 2:
+# Takes `font: OtFont` rather than `blob: [u8]` so compiled callers pass the
+# class handle instead of triggering a whole-font `rt_array_copy` on `font.blob`.
+fn _parse_simple_slice(font: OtFont, start: i64, end: i64, contour_count: i64, mut points: [i64]) -> Option<[SfntGlyfCommand]>:
+    if contour_count < 0 or start < 0 or end > font.blob.len() or end - start < 10 or contour_count > (end - start - 10) / 2:
         return None
     if contour_count == 0:
         if start + 12 > end:
             return None
-        val instruction_length = read_u16_be(blob, start + 10) as i64
+        val instruction_length = read_u16_be(font.blob, start + 10) as i64
         if instruction_length > end - start - 12:
             return None
         return Some([])
@@ -116,7 +118,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
     var previous: i32 = -1
     var i: i64 = 0
     while i < contour_count:
-        val endpoint = read_u16_be(blob, start + 10 + i * 2) as i32
+        val endpoint = read_u16_be(font.blob, start + 10 + i * 2) as i32
         if endpoint <= previous:
             return None
         endpoints.append(endpoint)
@@ -126,7 +128,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
     val instruction_offset = start + 10 + contour_count * 2
     if instruction_offset + 2 > end:
         return None
-    val instruction_length = read_u16_be(blob, instruction_offset) as i64
+    val instruction_length = read_u16_be(font.blob, instruction_offset) as i64
     var pos = instruction_offset + 2
     if instruction_length > end - pos:
         return None
@@ -136,7 +138,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
     while flags.len() < point_count:
         if pos >= end:
             return None
-        val flag = blob[pos]
+        val flag = font.blob[pos]
         pos = pos + 1
         if (flag & 128) != 0:
             return None
@@ -144,7 +146,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
         if (flag & 8) != 0:
             if pos >= end:
                 return None
-            val repeat_count = blob[pos] as i64
+            val repeat_count = font.blob[pos] as i64
             pos = pos + 1
             if repeat_count > point_count - flags.len():
                 return None
@@ -161,7 +163,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
         if (flag & 2) != 0:
             if pos >= end:
                 return None
-            val delta = blob[pos] as i32
+            val delta = font.blob[pos] as i32
             pos = pos + 1
             if (flag & 16) != 0:
                 current = current + delta
@@ -171,7 +173,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
             if (flag & 16) == 0:
                 if pos + 2 > end:
                     return None
-                current = current + read_i16_be(blob, pos)
+                current = current + read_i16_be(font.blob, pos)
                 pos = pos + 2
         xs.append(current)
         i = i + 1
@@ -184,7 +186,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
         if (flag & 4) != 0:
             if pos >= end:
                 return None
-            val delta = blob[pos] as i32
+            val delta = font.blob[pos] as i32
             pos = pos + 1
             if (flag & 32) != 0:
                 current = current + delta
@@ -194,7 +196,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
             if (flag & 32) == 0:
                 if pos + 2 > end:
                     return None
-                current = current + read_i16_be(blob, pos)
+                current = current + read_i16_be(font.blob, pos)
                 pos = pos + 2
         ys.append(current)
         i = i + 1
@@ -265,7 +267,11 @@ fn _parse_glyph(font: OtFont, glyf: OtTable, loca: OtTable, glyph_id: u32, num_g
     if depth > 8 or glyph_id as i64 >= num_glyphs or _active_has(active, glyph_id):
         return None
     val entry_size: i64 = if long_loca: 4 else: 2
-    val loca_pos = loca.offset as i64 + glyph_id as i64 * entry_size
+    val loca_start = loca.offset as i64
+    val loca_end = loca_start + loca.length as i64
+    if glyph_id as i64 < 0 or loca_start < 0 or loca_end > font.blob.len() or (glyph_id as i64) * entry_size > loca.length as i64 - entry_size * 2:
+        return None
+    val loca_pos = loca_start + glyph_id as i64 * entry_size
     var relative_start: i64 = 0
     var relative_end: i64 = 0
     if long_loca:
@@ -289,7 +295,7 @@ fn _parse_glyph(font: OtFont, glyf: OtTable, loca: OtTable, glyph_id: u32, num_g
         # chain); match Some/None is the kernel-proven form (applies to every
         # conversion in this file).
         var simple_points: [i64] = []
-        val simple = _parse_simple_slice(font.blob, start, end, contour_count, simple_points)
+        val simple = _parse_simple_slice(font, start, end, contour_count, simple_points)
         match simple:
             Some(simple_commands):
                 return Some(SfntGlyfOutline(commands: simple_commands, components: components, sgo_points: simple_points))
@@ -391,16 +397,18 @@ fn _parse_glyph(font: OtFont, glyf: OtTable, loca: OtTable, glyph_id: u32, num_g
     Some(SfntGlyfOutline(commands: commands, components: total, sgo_points: points))
 
 fn blob_u32(blob: [u8], offset: i64) -> u32:
+    if offset < 0 or blob.len() - offset < 4:
+        return 0
     ((blob[offset] as u32) << 24) | ((blob[offset + 1] as u32) << 16) | ((blob[offset + 2] as u32) << 8) | (blob[offset + 3] as u32)
 
 # Parse memo for the glyph entry points below. A cold text glyph used to parse
 # the same font directory and glyph outline three times (measure, ink
 # receipt, LCD outline); each directory parse is ~0.8 ms on the interpreter
-# lane. The memo keeps the last blob and serves only a byte-equal blob
-# (native array `==`, ~5 us for 277 KB), so another font or an edited blob
-# parses afresh and clears the outlines. Values are stored bare and wrapped
-# on return. Outlines are immutable after parse.
-var _sfnt_memo_blob: [u8] = []
+# lane. The memo keeps the last parsed `OtFont` directly (no duplicate global
+# `_sfnt_memo_blob` copy) and serves only a byte-equal blob (native array `==`,
+# ~5 us for 277 KB), so another font or an edited blob parses afresh and clears
+# the outlines. Values are stored bare and wrapped on return. Outlines are
+# immutable after parse.
 var _sfnt_memo_fonts: [OtFont] = []
 var _sfnt_memo_outlines: Dict<i64, SfntGlyfOutline> = {}
 var _sfnt_memo_outline_count: i64 = 0
@@ -409,37 +417,26 @@ var _sfnt_memo_lcd_outlines: Dict<i64, SfntLcdOutline> = {}
 val _SFNT_MEMO_OUTLINE_LIMIT: i64 = 4096
 val _SFNT_MEMO_LCD_LIMIT: i64 = 1024
 
-fn _sfnt_memo_holds(blob: [u8]) -> bool:
+# Takes `font: OtFont` directly so `_sfnt_outline_memo` never passes `font.blob`
+# across a call boundary (which lowered to a whole-font `rt_array_copy` per
+# glyph under compiled code).
+fn _sfnt_memo_holds_font(font: OtFont) -> bool:
     if _sfnt_memo_fonts.len() != 1:
         return false
-    val n = blob.len()
-    if n != _sfnt_memo_blob.len():
-        return false
-    if n <= 4096:
-        return blob == _sfnt_memo_blob
-    # O(1) 32-point fingerprint check for large font blobs (e.g. 20MB Noto CJK)
-    # so cache hits never scan 20 million bytes on every glyph lookup.
-    var s = 0
-    while s < 16:
-        if blob[s] != _sfnt_memo_blob[s]:
-            return false
-        s = s + 1
-    val step = n / 16
-    var k = 1
-    while k < 16:
-        val idx = k * step
-        if blob[idx] != _sfnt_memo_blob[idx]:
-            return false
-        k = k + 1
-    blob[n - 1] == _sfnt_memo_blob[n - 1] and blob[n - 2] == _sfnt_memo_blob[n - 2]
+    val cached = _sfnt_memo_fonts[0]
+    font.blob.len() == cached.blob.len() and font.blob == cached.blob
 
+# The blob comparison stands in place here rather than in a `[u8]` helper: the
+# seed copies an array passed to a helper that compares it whole, costing one
+# whole-font copy per glyph lookup.
 fn _sfnt_font_memo(blob: [u8]) -> Option<OtFont>:
-    if _sfnt_memo_holds(blob):
-        return Some(_sfnt_memo_fonts[0])
+    if _sfnt_memo_fonts.len() == 1:
+        val cached = _sfnt_memo_fonts[0]
+        if blob.len() == cached.blob.len() and blob == cached.blob:
+            return Some(cached)
     val font = match parse_offset_table(blob):
         Some(value): value
         None: return None
-    _sfnt_memo_blob = blob
     _sfnt_memo_fonts = [font]
     _sfnt_memo_outlines = {}
     _sfnt_memo_outline_count = 0
@@ -448,7 +445,7 @@ fn _sfnt_font_memo(blob: [u8]) -> Option<OtFont>:
     Some(font)
 
 fn _sfnt_outline_memo(font: OtFont, glyph_id: u32) -> Option<SfntGlyfOutline>:
-    if not _sfnt_memo_holds(font.blob):
+    if not _sfnt_memo_holds_font(font):
         return parse_sfnt_glyf_outline(font, glyph_id)
     val key = glyph_id as i64
     if val Some(hit) = _sfnt_memo_outlines.get(key):
@@ -522,11 +519,11 @@ fn parse_sfnt_glyf_simple_at(font: OtFont, glyph_offset: u32) -> Option<SfntGlyf
     val start = glyph_offset as i64
     var end = table.offset as i64 + table.length as i64
     if end > font.blob.len(): end = font.blob.len()
-    if start < table.offset as i64 or start + 10 > end: return None
+    if start < table.offset as i64 or start >= end or end - start < 10: return None
     val contour_count = read_i16_be(font.blob, start) as i64
     if contour_count < 0: return None
     var points: [i64] = []
-    val commands = match _parse_simple_slice(font.blob, start, end, contour_count, points):
+    val commands = match _parse_simple_slice(font, start, end, contour_count, points):
         Some(value): value
         None: return None
     Some(SfntGlyfOutline(commands: commands, components: 0, sgo_points: points))
@@ -695,6 +692,8 @@ fn _outline_edges_band(commands: [SfntGlyfCommand], scale: f64, left: f64, top: 
 # the insertion sort's tie order, so every coverage value is unchanged.
 fn _edge_row_index(edges: [_SfntEdge], height: i64) -> [i64]:
     val count = edges.len()
+    if count > 262144:
+        return []
     var firsts: [i64] = [0; count]
     var lasts: [i64] = [0; count]
     var cursor: [i64] = [0; height + 1]
@@ -710,6 +709,8 @@ fn _edge_row_index(edges: [_SfntEdge], height: i64) -> [i64]:
         lasts[i] = last
         var span = first
         while span <= last:
+            if total >= 16777216:
+                return []
             cursor[span] = cursor[span] + 1
             total = total + 1
             span = span + 1
@@ -760,7 +761,13 @@ fn _glyf_raster_alpha(edges: [_SfntEdge], width: i64, height: i64) -> [u8]:
 
 # Rows row_from .. row_end - 1 of `_glyf_raster_alpha`; the other rows stay 0.
 fn _glyf_raster_alpha_rows(edges: [_SfntEdge], width: i64, height: i64, row_from: i64, row_end: i64) -> [u8]:
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096 or width > 16777216 / height:
+        return []
+    val y_start = if row_from < 0: 0 else: row_from
+    val y_stop = if row_end > height: height else: row_end
     var out: [u8] = [0u8; width * height]
+    if y_start >= y_stop:
+        return out
     var hits: [i64] = [0; width + 1]
     var full: [i64] = [0; width + 1]
     # Four crossing lists (one per sample scanline), `stride` apart.
@@ -772,8 +779,10 @@ fn _glyf_raster_alpha_rows(edges: [_SfntEdge], width: i64, height: i64, row_from
     val samples = width * 4
     val last_sample = (samples - 1) as f64
     val rows = _edge_row_index(edges, height)
-    var y: i64 = row_from
-    while y < row_end:
+    if rows.len() <= height:
+        return out
+    var y: i64 = y_start
+    while y < y_stop:
         val row_end = rows[y + 1]
         var sample_y: i64 = 0
         while sample_y < 4:
@@ -858,11 +867,16 @@ fn _hmtx(font: OtFont, long_metrics: i64, glyph_id: u32) -> Option<[i64]>:
         Some(value): value
         None: return None
     val gid = glyph_id as i64
+    if gid < 0: return None
+    val table_start = table.offset as i64
+    val table_len = table.length as i64
+    if table_start < 0 or table_len < 4 or table_start > font.blob.len() or table_len > font.blob.len() - table_start:
+        return None
     val advance_index = if gid < long_metrics: gid else: long_metrics - 1
-    val advance_pos = table.offset as i64 + advance_index * 4
-    val bearing_pos = if gid < long_metrics: advance_pos + 2 else: table.offset as i64 + long_metrics * 4 + (gid - long_metrics) * 2
-    val limit = table.offset as i64 + table.length as i64
-    if advance_pos + 2 > limit or bearing_pos + 2 > limit: return None
+    val advance_pos = table_start + advance_index * 4
+    val bearing_pos = if gid < long_metrics: advance_pos + 2 else: table_start + long_metrics * 4 + (gid - long_metrics) * 2
+    val limit = table_start + table_len
+    if advance_pos < table_start or bearing_pos < table_start or advance_pos > limit - 2 or bearing_pos > limit - 2: return None
     Some([read_u16_be(font.blob, advance_pos) as i64, read_i16_be(font.blob, bearing_pos) as i64])
 
 fn rasterize_sfnt_glyf(font: OtFont, glyph_id: u32, size_px: i64) -> Option<SfntGlyfBitmap>:
@@ -1015,7 +1029,8 @@ fn sfnt_glyph_advance_into(blob: [u8], selector_kind: i64, selector_value: i64, 
     meta[7] = 310031
 
 # Caller-owned metadata: width, height, advance, bearings, count, glyph, cookies, alpha.
-fn sfnt_measure_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64]):
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn sfnt_measure_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64]):
     if meta.len() > 7:
         meta[7] = 0
     if meta.len() > 8:
@@ -1127,7 +1142,8 @@ fn sfnt_measure_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, 
         meta[19] = _round_glyf_metric(bounds.left * scale)
     meta[7] = 310031
 
-fn sfnt_render_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64], mut pixels: [u8]):
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn sfnt_render_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64], mut pixels: [u8]):
     # Clear every available receipt even when the metadata array is truncated.
     # A nine-slot destination still contains the render completion cookie.
     if meta.len() > 8:
@@ -1159,6 +1175,8 @@ fn sfnt_render_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, s
     val hhea_table = match find_table(font, 1751672161):
         Some(value): value
         None: return
+    if not _table_is_bounded(font, head_table, 54) or not _table_is_bounded(font, hhea_table, 36):
+        return
     val units_per_em = read_u16_be(font.blob, head_table.offset as i64 + 18) as i64
     val long_metrics = read_u16_be(font.blob, hhea_table.offset as i64 + 34) as i64
     if units_per_em == 0 or long_metrics == 0:
@@ -1213,6 +1231,8 @@ pub fn sfnt_glyph_gray_row_has_ink(blob: [u8], glyph_id: i64, size_px: i64) -> b
     val head_table = match find_table(font, 1751474532):
         Some(value): value
         None: return false
+    if not _table_is_bounded(font, head_table, 54):
+        return false
     val units_per_em = read_u16_be(font.blob, head_table.offset as i64 + 18) as i64
     if units_per_em == 0:
         return false
@@ -1227,11 +1247,13 @@ pub fn sfnt_glyph_gray_row_has_ink(blob: [u8], glyph_id: i64, size_px: i64) -> b
     val width = _ceil_glyf_dimension((bounds.right - bounds.left) * scale)
     val frame = _gray_frame(bounds, scale, size_px)
     val height = frame.height
-    if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096 or width > 16777216 / height:
         return false
     val row = height / 2
     val edges = _outline_edges_band(commands, scale, bounds.left * scale, 0.0 - frame.top, row as f64, (row + 1) as f64)
     val alpha = _glyf_raster_alpha_rows(edges, width, height, row, row + 1)
+    if alpha.len() < (row + 1) * width:
+        return false
     var x: i64 = 0
     while x < width:
         if alpha[row * width + x] > 0:
@@ -1688,15 +1710,20 @@ fn _af_gsub_coverage_gids(blob: [u8], cov_off: i64, gend: i64, num_glyphs: i64) 
     elif fmt == 2:
         val rcnt = read_u16_be(blob, cov_off + 2) as i64
         var i: i64 = 0
-        while i < rcnt and cov_off + 4 + (i + 1) * 6 <= gend:
+        var prev_eg: i64 = -1
+        while i < rcnt and cov_off + 4 + (i + 1) * 6 <= gend and out.len() < num_glyphs:
             val sg = read_u16_be(blob, cov_off + 4 + i * 6) as i64
             var eg = read_u16_be(blob, cov_off + 4 + i * 6 + 2) as i64
             if eg >= num_glyphs:
                 eg = num_glyphs - 1
-            var g = sg
-            while g <= eg:
+            var g = if sg <= prev_eg: prev_eg + 1 else: sg
+            if g < 0:
+                g = 0
+            while g <= eg and out.len() < num_glyphs:
                 out.push(g)
                 g = g + 1
+            if eg > prev_eg:
+                prev_eg = eg
             i = i + 1
     out
 
@@ -1998,114 +2025,113 @@ fn _af_propagate_gsub_meta(font: OtFont, mut meta_arr: [i64], num_glyphs: i64):
         None: return
     if not _table_is_bounded(font, gsub, 10):
         return
-    val blob = font.blob
     val base = gsub.offset as i64
     val gend = base + (gsub.length as i64)
-    val lu_rel = read_u16_be(blob, base + 8) as i64
+    val lu_rel = read_u16_be(font.blob, base + 8) as i64
     if lu_rel <= 0 or base + lu_rel + 2 > gend:
         return
     val lu_list = base + lu_rel
-    val total_lu = read_u16_be(blob, lu_list) as i64
+    val total_lu = read_u16_be(font.blob, lu_list) as i64
     if lu_list + 2 + total_lu * 2 > gend:
         return
     val gdef_cd = _af_gdef_glyph_class_def(font)
-    _af_gsub_claim_style_coverage(blob, base, gend, lu_list, total_lu, gdef_cd, meta_arr, num_glyphs)
+    _af_gsub_claim_style_coverage(font.blob, base, gend, lu_list, total_lu, gdef_cd, meta_arr, num_glyphs)
     var round_i: i64 = 0
     while round_i < 4:
         var changed = false
         var li: i64 = 0
         while li < total_lu:
-            val lu_off = lu_list + (read_u16_be(blob, lu_list + 2 + li * 2) as i64)
+            val lu_off = lu_list + (read_u16_be(font.blob, lu_list + 2 + li * 2) as i64)
             if lu_off + 6 <= gend:
-                val ltype = read_u16_be(blob, lu_off) as i64
-                val scnt = read_u16_be(blob, lu_off + 4) as i64
+                val ltype = read_u16_be(font.blob, lu_off) as i64
+                val scnt = read_u16_be(font.blob, lu_off + 4) as i64
                 var s: i64 = 0
                 while s < scnt and lu_off + 8 + s * 2 <= gend:
-                    var st_off = lu_off + (read_u16_be(blob, lu_off + 6 + s * 2) as i64)
+                    var st_off = lu_off + (read_u16_be(font.blob, lu_off + 6 + s * 2) as i64)
                     var etype = ltype
                     if etype == 7 and st_off + 8 <= gend:
-                        etype = read_u16_be(blob, st_off + 2) as i64
-                        st_off = st_off + (read_u32_be(blob, st_off + 4) as i64)
+                        etype = read_u16_be(font.blob, st_off + 2) as i64
+                        st_off = st_off + (read_u32_be(font.blob, st_off + 4) as i64)
                     if st_off + 6 <= gend and (etype == 1 or etype == 2 or etype == 3 or etype == 4 or etype == 8):
-                        val cov_rel = read_u16_be(blob, st_off + 2) as i64
-                        val cov_gids = _af_gsub_coverage_gids(blob, st_off + cov_rel, gend, num_glyphs)
+                        val cov_rel = read_u16_be(font.blob, st_off + 2) as i64
+                        val cov_gids = _af_gsub_coverage_gids(font.blob, st_off + cov_rel, gend, num_glyphs)
                         if etype == 1:
-                            val fmt = read_u16_be(blob, st_off) as i64
+                            val fmt = read_u16_be(font.blob, st_off) as i64
                             if fmt == 1:
-                                val delta = read_i16_be(blob, st_off + 4) as i64
+                                val delta = read_i16_be(font.blob, st_off + 4) as i64
                                 for in_g in cov_gids:
                                     if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
                                         val og = (in_g + delta) & 65535
                                         if og > 0 and og < num_glyphs and meta_arr[og] < 0:
-                                            val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                            val nb = if _af_gdef_is_mark(font.blob, gdef_cd, og): 1 else: 0
                                             meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
                                             changed = true
                             elif fmt == 2:
-                                val gcnt = read_u16_be(blob, st_off + 4) as i64
+                                val gcnt = read_u16_be(font.blob, st_off + 4) as i64
                                 var gi: i64 = 0
                                 while gi < gcnt and gi < cov_gids.len() and st_off + 8 + gi * 2 <= gend:
                                     val in_g = cov_gids[gi]
                                     if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
-                                        val og = read_u16_be(blob, st_off + 6 + gi * 2) as i64
+                                        val og = read_u16_be(font.blob, st_off + 6 + gi * 2) as i64
                                         if og > 0 and og < num_glyphs and meta_arr[og] < 0:
-                                            val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                            val nb = if _af_gdef_is_mark(font.blob, gdef_cd, og): 1 else: 0
                                             meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
                                             changed = true
                                     gi = gi + 1
                         elif etype == 2 or etype == 3:
-                            val cnt = read_u16_be(blob, st_off + 4) as i64
+                            val cnt = read_u16_be(font.blob, st_off + 4) as i64
                             var k: i64 = 0
                             while k < cnt and k < cov_gids.len() and st_off + 8 + k * 2 <= gend:
                                 val in_g = cov_gids[k]
                                 if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
-                                    val seq = st_off + (read_u16_be(blob, st_off + 6 + k * 2) as i64)
+                                    val seq = st_off + (read_u16_be(font.blob, st_off + 6 + k * 2) as i64)
                                     if seq + 2 <= gend:
-                                        val gcnt = read_u16_be(blob, seq) as i64
+                                        val gcnt = read_u16_be(font.blob, seq) as i64
                                         var gi: i64 = 0
                                         while gi < gcnt and seq + 4 + gi * 2 <= gend:
-                                            val og = read_u16_be(blob, seq + 2 + gi * 2) as i64
+                                            val og = read_u16_be(font.blob, seq + 2 + gi * 2) as i64
                                             if og > 0 and og < num_glyphs and meta_arr[og] < 0:
-                                                val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                                val nb = if _af_gdef_is_mark(font.blob, gdef_cd, og): 1 else: 0
                                                 meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
                                                 changed = true
                                             gi = gi + 1
                                 k = k + 1
                         elif etype == 4:
-                            val lscnt = read_u16_be(blob, st_off + 4) as i64
+                            val lscnt = read_u16_be(font.blob, st_off + 4) as i64
                             var k: i64 = 0
                             while k < lscnt and k < cov_gids.len() and st_off + 8 + k * 2 <= gend:
                                 val in_g = cov_gids[k]
                                 if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
-                                    val lset = st_off + (read_u16_be(blob, st_off + 6 + k * 2) as i64)
+                                    val lset = st_off + (read_u16_be(font.blob, st_off + 6 + k * 2) as i64)
                                     if lset + 2 <= gend:
-                                        val lcnt = read_u16_be(blob, lset) as i64
+                                        val lcnt = read_u16_be(font.blob, lset) as i64
                                         var j: i64 = 0
                                         while j < lcnt and lset + 4 + j * 2 <= gend:
-                                            val lig = lset + (read_u16_be(blob, lset + 2 + j * 2) as i64)
+                                            val lig = lset + (read_u16_be(font.blob, lset + 2 + j * 2) as i64)
                                             if lig + 2 <= gend:
-                                                val og = read_u16_be(blob, lig) as i64
+                                                val og = read_u16_be(font.blob, lig) as i64
                                                 if og > 0 and og < num_glyphs and meta_arr[og] < 0:
-                                                    val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                                    val nb = if _af_gdef_is_mark(font.blob, gdef_cd, og): 1 else: 0
                                                     meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
                                                     changed = true
                                             j = j + 1
                                 k = k + 1
                         elif etype == 8:
-                            val bcnt = read_u16_be(blob, st_off + 4) as i64
+                            val bcnt = read_u16_be(font.blob, st_off + 4) as i64
                             var pos = st_off + 6 + bcnt * 2
                             if pos + 2 <= gend:
-                                val lcnt = read_u16_be(blob, pos) as i64
+                                val lcnt = read_u16_be(font.blob, pos) as i64
                                 pos = pos + 2 + lcnt * 2
                                 if pos + 2 <= gend:
-                                    val gcnt = read_u16_be(blob, pos) as i64
+                                    val gcnt = read_u16_be(font.blob, pos) as i64
                                     pos = pos + 2
                                     var gi: i64 = 0
                                     while gi < gcnt and gi < cov_gids.len() and pos + gi * 2 + 2 <= gend:
                                         val in_g = cov_gids[gi]
                                         if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
-                                            val og = read_u16_be(blob, pos + gi * 2) as i64
+                                            val og = read_u16_be(font.blob, pos + gi * 2) as i64
                                             if og > 0 and og < num_glyphs and meta_arr[og] < 0:
-                                                val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                                val nb = if _af_gdef_is_mark(font.blob, gdef_cd, og): 1 else: 0
                                                 meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
                                                 changed = true
                                         gi = gi + 1
@@ -2485,6 +2511,7 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
     # 26.6 size, routed by script style (`latn`, `latb`, `latp`, `cyrl`,
     # `grek`, `deva`, or neutral `none`).
     val area = false
+    var style_suffix = ""
     var lcd_cache_key: i64 = -1
     if not gray and parsed_outline.sgo_points.len() > 0:
         var style = AF_STYLE_LATN
@@ -2496,9 +2523,10 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
             val meta = _af_glyph_meta(font, fmap, glyph_id as i64)
             style = meta >> 1
             nonbase = (meta & 1) != 0
+        val nb_bit = if nonbase: 1 else: 0
+        style_suffix = "|s{style}|n{nb_bit}"
         val gid_i = glyph_id as i64
         if not anchor_all and not lcd_ft26 and gid_i > 0 and gid_i < 65536 and size_px < 1024 and x_milli < 1048576 and style >= 0 and style < 8:
-            val nb_bit = if nonbase: 1 else: 0
             lcd_cache_key = (gid_i << 34) | (size_px << 24) | (x_milli << 4) | (style << 1) | nb_bit
             if val Some(cached_outline) = _sfnt_memo_lcd_outlines.get(lcd_cache_key):
                 return Some(cached_outline)
@@ -2541,7 +2569,7 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
         slo_height: height, slo_raster_top: raster_top, slo_bearing_y: bearing_y,
         slo_advance: _round_glyf_metric(horizontal[0] as f64 * scale * x_ratio), slo_area: area,
         slo_ft26: lcd_ft26,
-        slo_key: "{fmap.fid}|{glyph_id}|{size_px}|{x_milli}|{gray}{key_suffix}")
+        slo_key: "{fmap.fid}|{glyph_id}|{size_px}|{x_milli}|{gray}{style_suffix}{key_suffix}")
     if lcd_cache_key >= 0:
         if _sfnt_memo_lcd_outlines.len() >= _SFNT_MEMO_LCD_LIMIT:
             _sfnt_memo_lcd_outlines = {}
@@ -3829,7 +3857,9 @@ fn _aaa_cross(e: [i64], c: i64, ny: i64, nn: i64, fwd: bool) -> i64:
     if guard >= 0 and e[a] + e[a + 1] > e[b] + e[b + 1]: ny + 16384 else: nn
 
 # aaa_walk_edges (non-convex, nonzero winding).
-fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, right_clip: i64, skip_cross: bool, rec: [i64]):
+fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, right_clip: i64, skip_cross: bool, rec: [i64], force_rle: bool):
+    # `force_rle`: Skia's forceRLE (the fill goes through an antialiased clip);
+    # every row is accumulated and snapped, none written straight through.
     # `rec` non-empty: record every trapezoid row (gray phase replay).
     # The count stays in a local and is written once at the end: `rec[0]` is
     # read nowhere inside the walk, and each recorded row is one store.
@@ -3896,7 +3926,7 @@ fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, righ
                     if e[nxt + 4] < next_y:
                         val ndx = if e[nxt + 1] < 0: 0 - e[nxt + 1] else: e[nxt + 1]
                         if nx_x + 65536 >= e[nxt] - ndx: nbb = 1
-                val nrb = nba == 1 or nbb == 1
+                val nrb = force_rle or nba == 1 or nbb == 1
                 if rec_on:
                     # Phase replay record (see `_gray_aaa_replay`): raw, unclamped
                     # x, so another quarter phase re-derives the clamps and `nrb`.
@@ -3969,8 +3999,8 @@ fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, righ
             curr = nxt
         if inside:
             val lx = e[left_e]
-            var nrb = false
-            if full == 255:
+            var nrb = force_rle
+            if full == 255 and not force_rle:
                 val p = e[left_e + 20]
                 if p >= 0 and e[left_e + 4] < next_y:
                     val ldx = if e[left_e + 1] < 0: 0 - e[left_e + 1] else: e[left_e + 1]
@@ -4419,10 +4449,10 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
     o[6] = -1
     o[7] = 24 + aw
     if np == 0: return o
-    val irl = _floor_glyf(px.min())
-    val irt = _floor_glyf(py.min())
-    val irr = _ceil_glyf(px.max())
-    val irb = _ceil_glyf(py.max())
+    val irl = _floor_glyf(px.min() ?? 0.0)
+    val irt = _floor_glyf(py.min() ?? 0.0)
+    val irr = _ceil_glyf(px.max() ?? 0.0)
+    val irb = _ceil_glyf(py.max() ?? 0.0)
     val irw = irr - irl
     val use_mask = irw <= 32 and ((irw + 3) / 4 * 4) * (irb - irt) <= 1024
     val convex = moves == 1 and _aaa_convex(px, py, np)
@@ -4504,7 +4534,10 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
         var bi = 0
         while bi < n:
             val b = (bi + 2) * 24
-            cnt[(e[b + 4] >> 16) - row_lo + 1] = cnt[(e[b + 4] >> 16) - row_lo + 1] + 1
+            var bucket = (e[b + 4] >> 16) - row_lo + 1
+            if bucket < 0: bucket = 0
+            if bucket > rows_sz: bucket = rows_sz
+            cnt[bucket] = cnt[bucket] + 1
             bi = bi + 1
         var ci = 1
         var running: i64 = 0
@@ -4589,14 +4622,18 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
         # plane, a direct fill draws it with `_aaa_fat_rect`, not the walk.
         if convex or rec.len() == 0 or (moves == 1 and _aaa_rect(pv, px, py, np).len() == 4):
             val no_rec: [i64] = []
-            _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, no_rec)
+            _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, no_rec, false)
         else:
             # Path sample bounds in 16.16 and the row count, for the replay's
             # own ir and blitter choice.
-            rec[1] = _floor_glyf(px.min() * 65536.0)
-            rec[2] = _ceil_glyf(px.max() * 65536.0)
+            val pmin = px.min() ?? 0.0
+            val pmax = px.max() ?? 0.0
+            val cmin = if pmin < -32768.0: -32768.0 elif pmin > 32768.0: 32768.0 else: pmin
+            val cmax = if pmax < -32768.0: -32768.0 elif pmax > 32768.0: 32768.0 else: pmax
+            rec[1] = _floor_glyf(cmin * 65536.0)
+            rec[2] = _ceil_glyf(cmax * 65536.0)
             rec[3] = irb - irt
-            _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, rec)
+            _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, rec, false)
     _aaa_flush(o)
     o
 
@@ -4613,7 +4650,7 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
 # browser_engine/media_control_chrome.spl.
 # @allow(primitive_api)
 pub fn sfnt_aaa_fill_path_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64) -> [i64]:
-    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, -1, -1, -1, [])
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, -1, -1, -1, [], false)
 
 # The same fill of one closed PART of a larger non-convex path (e.g. one
 # corner block of a stroked rrect, closed along integer block edges), with
@@ -4624,7 +4661,7 @@ pub fn sfnt_aaa_fill_path_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h
 # engine2d/draw_ir_box_effects.spl (stroked rounded borders).
 # @allow(primitive_api)
 pub fn sfnt_aaa_fill_path_part_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_mask: bool, whole_skip_cross: bool) -> [i64]:
-    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, -1, [])
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, -1, [], false)
 
 # The fill of a path whose edges were clipped to one raster tile
 # (SkEdgeClipper pieces, verb 4), with every choice Skia makes from the WHOLE
@@ -4637,7 +4674,16 @@ pub fn sfnt_aaa_fill_path_part_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i
 # engine2d/draw_ir_box_effects.spl (the tiled `path-fill`).
 # @allow(primitive_api)
 pub fn sfnt_aaa_fill_clipped_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_mask: bool, whole_convex: bool, whole_skip_cross: bool, box: [i64]) -> [i64]:
-    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, if whole_convex: 1 else: 0, box)
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, if whole_convex: 1 else: 0, box, false)
+
+# The general (non-convex) fill under an antialiased clip such as a rounded
+# rect: Skia then forces the run-length blitter (forceRLE), which accumulates
+# every row and snaps alphas below 8 to 0 and above 247 to 255. `box` as above.
+# reason: device-px path coordinates and a coverage grid; consumed by
+# engine2d/helpers/inset_shadow.spl (sharp inset box shadows).
+# @allow(primitive_api)
+pub fn sfnt_aaa_fill_clipped_rle_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_skip_cross: bool, box: [i64]) -> [i64]:
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, 0, if whole_skip_cross: 1 else: 0, 0, box, true)
 
 # Whether Skia takes the convex AAA walk for this WHOLE path (one contour and
 # convex), decided before any tile clip, the same test `_sfnt_aaa_fill_path`
@@ -4668,10 +4714,10 @@ pub fn sfnt_aaa_path_is_convex(verbs: [i64], xs: [f64], ys: [f64]) -> bool:
 # convex / general walk as the whole path decided (edges clipped to a tile).
 # box: [] or [left, top, right, bottom] replacing this path's own integer
 # bounds (a tile part: the whole path's bounds intersected with the clip).
-fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_mode: i64, skip_mode: i64, convex_mode: i64, box: [i64]) -> [i64]:
+fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_mode: i64, skip_mode: i64, convex_mode: i64, box: [i64], force_rle: bool) -> [i64]:
+    if w <= 0 or h <= 0 or w > 4096 or h > 4096 or w > 16777216 / h or xs.len() != ys.len():
+        return []
     var out: [i64] = [0; w * h]
-    if w <= 0 or h <= 0 or xs.len() != ys.len():
-        return out
     # Point kinds as `_lcd_aaa_mask` records them (0 move, 1 line end,
     # 2 control) so `_aaa_convex` / `_aaa_rect` read the same lists.
     var pv: [i64] = []
@@ -4716,10 +4762,10 @@ fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_
     o[5] = aw
     o[6] = -1
     o[7] = 24 + aw
-    val irl = _floor_glyf(px.min())
-    val irt = _floor_glyf(py.min())
-    val irr = _ceil_glyf(px.max())
-    val irb = _ceil_glyf(py.max())
+    val irl = _floor_glyf(px.min() ?? 0.0)
+    val irt = _floor_glyf(py.min() ?? 0.0)
+    val irr = _ceil_glyf(px.max() ?? 0.0)
+    val irb = _ceil_glyf(py.max() ?? 0.0)
     val irw = irr - irl
     val use_mask = if mask_mode >= 0: mask_mode == 1 else: irw <= 32 and ((irw + 3) / 4 * 4) * (irb - irt) <= 1024
     val convex = convex_mode == 1 or (mask_mode < 0 and moves == 1 and _aaa_convex(px, py, np))
@@ -4829,7 +4875,7 @@ fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_
             else:
                 val no_rec: [i64] = []
                 val skip_cross = if skip_mode >= 0: skip_mode == 1 else: np > (irb - irt) * 2
-                _aaa_walk(e, o, start_y, stop_y, left_b, right_b, skip_cross, no_rec)
+                _aaa_walk(e, o, start_y, stop_y, left_b, right_b, skip_cross, no_rec, force_rle)
     _aaa_flush(o)
     val base = o[7]
     var y: i64 = 0
@@ -4856,7 +4902,7 @@ pub fn sfnt_lcd_outline_frame(outline: SfntLcdOutline, phase_q: i64) -> [i64]:
     val x1 = _ceil_glyf(outline.slo_right * outline.slo_scale + phase) + 1
     val width = x1 - x0
     val height = outline.slo_height
-    if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096 or width > 4194304 / height:
         return []
     [width, height, x0, outline.slo_bearing_y]
 
@@ -4869,8 +4915,11 @@ var _lcd_aaa_memo: Dict<text, [i64]> = {}
 fn _lcd_aaa_phase0(outline: SfntLcdOutline) -> [i64]:
     val key = outline.slo_key
     if val Some(hit) = _lcd_aaa_memo.get(key):
-        return hit
+        if hit.len() > 1 and hit[1] == outline.slo_height:
+            return hit
     val frame = sfnt_lcd_outline_frame(outline, 0)
+    if frame.len() != 4:
+        return []
     val scale = if outline.slo_ft26: outline.slo_ft_scale else: outline.slo_scale
     var mask = _lcd_aaa_mask(outline.slo_commands, scale, 0.0, frame[2], 0.0 - outline.slo_raster_top, frame[0] * 4 - 8, frame[1], 4, [], outline.slo_ft26)
     mask.push(frame[2])
@@ -4986,6 +5035,9 @@ fn _lcd_area_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option<Sfn
         slg_bearing_y: outline.slo_bearing_y,
         slg_gray: gray, slg_rgb: rgb))
 
+fn _sfnt_lcd_mask_at(mask: [i64], idx: i64) -> i64:
+    if idx >= 0 and idx < mask.len(): mask[idx] else: 0
+
 # reason: the phase is Skia's quarter-pixel index; consumed by
 # text_layout/font_renderer.spl, so it must be public.
 # @allow(primitive_api)
@@ -4999,12 +5051,16 @@ pub fn sfnt_lcd_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option<
     val x0 = frame[2]
     val subpixels = width * 3
     val mask = _lcd_aaa_phase0(outline)
+    if mask.len() < 7:
+        return None
     val aw0 = mask[0]
     # Phase q moves the path by exactly q A8 samples (all four quarter phases
     # verified byte-identical to a direct raster, incl. fractional sizes), so
     # mask sample k0 of phase 0 lands on sample k0 + shift of this frame.
     val shift = phase_q - 4 * (x0 - mask[mask.len() - 1])
     val stride = aw0 + 32
+    val mask_len = mask.len()
+    val y_limit = if mask_len > 1 and mask[1] < height: mask[1] else: height
     # Ink lies inside the path's sample bounds (mask[4]..mask[5]); one sample
     # of margin each side keeps the scan conservative.
     val lo0 = if mask[4] > 1: mask[4] - 1 else: 0
@@ -5012,22 +5068,23 @@ pub fn sfnt_lcd_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option<
     var gray: [u8] = [0u8; width * height]
     var rgb: [u8] = [0u8; width * height * 3]
     var y: i64 = 0
-    while y < height:
+    while y < y_limit:
         # The mask row is read in place: the filter's row a8 is Skia's 4W-8
         # sample mask row padded by 8 zeros each side, so a8[j] = mask sample
         # j - 8 - shift; the 16
         # zero samples padding each mask row cover every tap below. Inked
         # extent: first/last nonzero sample, in a8 - 4 units.
         val row = mask[7] + y * stride
+        val row_hi_cap = if row + hi0 <= mask_len: hi0 else: (mask_len - row)
         var lo: i64 = lo0
-        while lo < hi0 and mask[row + lo] == 0:
+        while lo < row_hi_cap and mask[row + lo] == 0:
             lo = lo + 1
         # Skia pack4xHToMask: output pixel x reads A8 samples 4x-4 .. 4x+7
         # (one pixel each side), so pixels more than one pixel away from any
         # coverage stay the 0 they were allocated as.
-        if lo < hi0:
-            var hi: i64 = hi0 - 1
-            while mask[row + hi] == 0:
+        if lo < row_hi_cap:
+            var hi: i64 = row_hi_cap - 1
+            while hi > lo and mask[row + hi] == 0:
                 hi = hi - 1
             val first = lo + shift + 4
             val last = hi + shift + 5
@@ -5039,21 +5096,22 @@ pub fn sfnt_lcd_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option<
             # The 12-sample window slides by 4: eight taps carry over, four
             # are read; g is symmetric, so its pairs are summed first.
             var b = row - 8 - shift + x * _SFNT_LCD_A8_PER_PX
-            var s0 = mask[b]
-            var s1 = mask[b + 1]
-            var s2 = mask[b + 2]
-            var s3 = mask[b + 3]
-            var s4 = mask[b + 4]
-            var s5 = mask[b + 5]
-            var s6 = mask[b + 6]
-            var s7 = mask[b + 7]
+            val in_bounds = b >= 0 and b + (x_end - x) * _SFNT_LCD_A8_PER_PX + 8 <= mask_len
+            var s0 = if in_bounds: mask[b] else: _sfnt_lcd_mask_at(mask, b)
+            var s1 = if in_bounds: mask[b + 1] else: _sfnt_lcd_mask_at(mask, b + 1)
+            var s2 = if in_bounds: mask[b + 2] else: _sfnt_lcd_mask_at(mask, b + 2)
+            var s3 = if in_bounds: mask[b + 3] else: _sfnt_lcd_mask_at(mask, b + 3)
+            var s4 = if in_bounds: mask[b + 4] else: _sfnt_lcd_mask_at(mask, b + 4)
+            var s5 = if in_bounds: mask[b + 5] else: _sfnt_lcd_mask_at(mask, b + 5)
+            var s6 = if in_bounds: mask[b + 6] else: _sfnt_lcd_mask_at(mask, b + 6)
+            var s7 = if in_bounds: mask[b + 7] else: _sfnt_lcd_mask_at(mask, b + 7)
             var o = y * subpixels + x * 3
             var gi = y * width + x
             while x < x_end:
-                val s8 = mask[b + 8]
-                val s9 = mask[b + 9]
-                val s10 = mask[b + 10]
-                val s11 = mask[b + 11]
+                val s8 = if in_bounds: mask[b + 8] else: _sfnt_lcd_mask_at(mask, b + 8)
+                val s9 = if in_bounds: mask[b + 9] else: _sfnt_lcd_mask_at(mask, b + 9)
+                val s10 = if in_bounds: mask[b + 10] else: _sfnt_lcd_mask_at(mask, b + 10)
+                val s11 = if in_bounds: mask[b + 11] else: _sfnt_lcd_mask_at(mask, b + 11)
                 var r = (3 * s0 + 11 * s1 + 28 * s2 + 51 * s3 + 64 * s4 + 57 * s5 + 36 * s6 + 16 * s7 + 5 * s8 + s9) / 256
                 var g = (2 * (s1 + s10) + 8 * (s2 + s9) + 22 * (s3 + s8) + 43 * (s4 + s7) + 61 * (s5 + s6)) / 256
                 var bl = (s2 + 5 * s3 + 16 * s4 + 36 * s5 + 57 * s6 + 64 * s7 + 51 * s8 + 28 * s9 + 11 * s10 + 3 * s11) / 256
@@ -5107,7 +5165,7 @@ pub fn sfnt_gray_outline_frame(outline: SfntLcdOutline, phase_q: i64) -> [i64]:
     val x0 = _floor_glyf(outline.slo_left * outline.slo_scale + phase)
     val width = _ceil_glyf(outline.slo_right * outline.slo_scale + phase) - x0
     val height = outline.slo_height
-    if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096 or width > 16777216 / height:
         return []
     [width, height, x0, outline.slo_bearing_y]
 
@@ -5313,7 +5371,8 @@ pub fn sfnt_gray_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option
 
 # Blob-level batch glyph-id resolution: one table-directory parse and one cmap
 # parse for the whole `codepoints` array. See `sfnt_cmap_glyph_ids_into`.
-fn sfnt_blob_glyph_ids_into(blob: [u8], codepoints: [i64], mut out: [i64]):
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn sfnt_blob_glyph_ids_into(blob: [u8], codepoints: [i64], mut out: [i64]):
     var i: i64 = 0
     while i < out.len():
         out[i] = 0
@@ -5351,7 +5410,8 @@ fn sfnt_blob_glyph_ids_into(blob: [u8], codepoints: [i64], mut out: [i64]):
 # (dividing the milli value by 1000 is NOT the same number -- both are rounded
 # independently from the unrounded scale, exactly as the per-glyph function
 # does it).
-fn sfnt_blob_glyph_advances_into(blob: [u8], glyph_ids: [i64], size_px: i64, mut out: [i64], mut out_px: [i64]):
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn sfnt_blob_glyph_advances_into(blob: [u8], glyph_ids: [i64], size_px: i64, mut out: [i64], mut out_px: [i64]):
     var z: i64 = 0
     while z < out.len():
         out[z] = 0

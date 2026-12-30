@@ -1,0 +1,82 @@
+# @tag:native
+# Assigning `Err(B(..))` into a field, array element, or dict value declared with
+# `Result<i64, A>` must fail at compile time instead of reading B's layout as A
+# (native_result_of_another_record_through_field_list_arg_return_2026-12-25).
+use std.spec.*
+use test.helpers.native_program_run.{native_program_output}
+
+val TYPES = """struct A:
+    x: i64
+
+struct B:
+    s: text
+
+trait ErrLike:
+    fn msg() -> text
+
+class E1:
+    label: text
+
+impl ErrLike for E1:
+    fn msg() -> text:
+        self.label
+
+class Box:
+    r: Result<i64, A>
+
+impl Box:
+    me set_right():
+        self.r = Err(A(x: 42))
+
+"""
+
+val BOX_SET_WRONG = """impl Box:
+    me set_wrong():
+        self.r = Err(B(s: "bad"))
+
+"""
+
+val SHOW_A = "fn show_res(r: Result<i64, A>) -> text:\n    match r:\n        case Ok(n): \"ok:\{n\}\"\n        case Err(e): \"err:\{e.x\}\"\n\n"
+
+describe "wrong record in a declared Result slot":
+    it "refuses Err(B) assigned to a Result<i64, A> field":
+        val src = TYPES + BOX_SET_WRONG + "fn main() -> i64:\n    var b = Box(r: Ok(1))\n    b.set_wrong()\n    0\n"
+        expect(native_program_output(src, "rslot_field_bad")).to_contain("cannot assign Err(B) to a Result field whose Err type is A")
+
+    it "allows Err(A) assigned to a Result<i64, A> field":
+        val src = TYPES + SHOW_A + "fn main() -> i64:\n    var b = Box(r: Ok(1))\n    b.set_right()\n    print(show_res(b.r))\n    0\n"
+        expect(native_program_output(src, "rslot_field_ok")).to_equal("err:42\n")
+
+    it "refuses Err(B) assigned to a [Result<i64, A>] element":
+        val src = TYPES + "fn main() -> i64:\n    var rs: [Result<i64, A>] = [Ok(1)]\n    rs[0] = Err(B(s: \"bad\"))\n    0\n"
+        expect(native_program_output(src, "rslot_arr_bad")).to_contain("cannot assign Err(B) to a Result array element whose Err type is A")
+
+    it "allows Err(A) assigned to a [Result<i64, A>] element":
+        val src = TYPES + SHOW_A + "fn main() -> i64:\n    var rs: [Result<i64, A>] = [Ok(1)]\n    rs[0] = Err(A(x: 9))\n    print(show_res(rs[0]))\n    0\n"
+        expect(native_program_output(src, "rslot_arr_ok")).to_equal("err:9\n")
+
+    it "refuses Err(B) assigned to a Dict<text, Result<i64, A>> value":
+        val src = TYPES + "fn main() -> i64:\n    var d: Dict<text, Result<i64, A>> = {}\n    d[\"k\"] = Err(B(s: \"bad\"))\n    0\n"
+        expect(native_program_output(src, "rslot_dict_bad")).to_contain("cannot assign Err(B) to a Result dict value whose Err type is A")
+
+    it "allows Err(A) assigned to a Dict<text, Result<i64, A>> value":
+        val src = TYPES + SHOW_A + "fn main() -> i64:\n    var d: Dict<text, Result<i64, A>> = {}\n    d[\"k\"] = Err(A(x: 7))\n    print(show_res(d[\"k\"]))\n    0\n"
+        expect(native_program_output(src, "rslot_dict_ok")).to_equal("err:7\n")
+
+    it "allows a concrete class behind a trait error type in field and array slots":
+        val src = TYPES + """class TraitBox:
+    r: Result<i64, ErrLike>
+
+impl TraitBox:
+    me set_err(e: E1):
+        self.r = Err(e)
+
+fn main() -> i64:
+    var tb = TraitBox(r: Ok(1))
+    tb.set_err(E1(label: "t"))
+    var rs: [Result<i64, ErrLike>] = [Ok(1)]
+    rs[0] = Err(E1(label: "a"))
+    print("ok")
+    0
+"""
+        expect(native_program_output(src, "rslot_trait_ok")).to_equal("ok\n")

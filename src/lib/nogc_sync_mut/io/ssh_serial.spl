@@ -38,6 +38,31 @@ struct SshSerialExecResult:
 # socat path (ProxyCommand = socat)
 # ============================================================================
 
+fn _ssh_serial_is_safe_token(value: text, reject_leading_dash: bool, reject_comma: bool) -> bool:
+    val n = value.byte_len()
+    if n == 0:
+        return false
+    if reject_leading_dash and value.byte_at(0) == 45:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i)
+        # Reject NUL, control chars, DEL, and ASCII whitespace.
+        if b <= 32 or b == 127:
+            return false
+        # Reject shell metacharacters (ProxyCommand is evaluated by /bin/sh).
+        if (b == 34 or b == 36 or b == 38 or b == 39 or b == 40 or b == 41 or
+            b == 42 or b == 59 or b == 60 or b == 62 or b == 63 or b == 91 or
+            b == 92 or b == 93 or b == 96 or b == 123 or b == 124 or b == 125):
+            return false
+        if reject_comma and b == 44:
+            return false
+        i = i + 1
+    true
+
+fn _ssh_serial_valid_session(device: text, baud: i64, user: text) -> bool:
+    baud > 0 and _ssh_serial_is_safe_token(device, true, true) and _ssh_serial_is_safe_token(user, true, false)
+
 fn ssh_serial_connect(device: text, baud: i64, user: text) -> SshSerialSession:
     """Create a session for SSH over serial via socat.
 
@@ -55,7 +80,7 @@ fn ssh_serial_connect(device: text, baud: i64, user: text) -> SshSerialSession:
         val res  = ssh_serial_exec(sess, "uname -a")
         print(res.stdout)
     """
-    val valid = device.len() > 0 and user.len() > 0
+    val valid = _ssh_serial_valid_session(device, baud, user)
     SshSerialSession(device: device, baud: baud, user: user, is_valid: valid)
 
 fn ssh_serial_exec(session: SshSerialSession, cmd: text) -> SshSerialExecResult:
@@ -65,8 +90,10 @@ fn ssh_serial_exec(session: SshSerialSession, cmd: text) -> SshSerialExecResult:
                 -o ProxyCommand="socat - DEVICE,bBAUD,raw,echo=0"
                 -l USER localhost -- CMD
     """
-    if not session.is_valid:
+    if not session.is_valid or not _ssh_serial_valid_session(session.device, session.baud, session.user):
         return SshSerialExecResult(exit_code: -1, stdout: "", stderr: "Invalid session")
+    if cmd.contains("\0"):
+        return SshSerialExecResult(exit_code: -1, stdout: "", stderr: "Invalid command")
 
     val proxy = "socat - " + session.device + ",b" + str(session.baud) + ",raw,echo=0"
     val result = process_run("ssh", [
@@ -106,7 +133,7 @@ fn ssh_serial_connect_native(device: text, baud: i64, user: text) -> SshSerialSe
         val sess = ssh_serial_connect_native("/dev/ttyUSB0", 115200, "root")
         val res  = ssh_serial_exec_native(sess, "cat /proc/version", "bin/simple")
     """
-    val valid = device.len() > 0 and user.len() > 0
+    val valid = _ssh_serial_valid_session(device, baud, user)
     SshSerialSession(device: device, baud: baud, user: user, is_valid: valid)
 
 fn ssh_serial_exec_native(session: SshSerialSession, cmd: text, simple_bin: text) -> SshSerialExecResult:
@@ -115,8 +142,10 @@ fn ssh_serial_exec_native(session: SshSerialSession, cmd: text, simple_bin: text
     Spawns: ssh -o ProxyCommand="BIN serial-proxy DEVICE BAUD" -l USER localhost -- CMD
     where BIN is simple_bin, the Simple binary path supplied by the caller.
     """
-    if not session.is_valid:
+    if not session.is_valid or not _ssh_serial_valid_session(session.device, session.baud, session.user):
         return SshSerialExecResult(exit_code: -1, stdout: "", stderr: "Invalid session")
+    if not _ssh_serial_is_safe_token(simple_bin, true, false) or cmd.contains("\0"):
+        return SshSerialExecResult(exit_code: -1, stdout: "", stderr: "Invalid session command")
 
     val proxy = simple_bin + " serial-proxy " + session.device + " " + str(session.baud)
     val result = process_run("ssh", [

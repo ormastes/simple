@@ -1,0 +1,46 @@
+"""
+# Seed interpreter: closure binds private fns, imports, and globals in its writer module (prevention)
+
+Bug: doc/08_tracking/bug/db/seed_closure_runs_names_of_the_module_that_calls_it_2026-12-24.sdn
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, file_write, dir_create_all, dir_remove_all, getpid}
+
+fn resolve_compiler() -> text:
+    val spec_c = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_c != "":
+        return spec_c
+    val seed_c = env_get("SIMPLE_SEED_BINARY")
+    if seed_c != "":
+        return seed_c
+    val bin_c = env_get("SIMPLE_BINARY")
+    if bin_c != "":
+        return bin_c
+    "bin/simple"
+
+fn temp_dir(tag: text) -> text:
+    val tmp = env_get("TMPDIR")
+    val root = if tmp != "": tmp else: "/tmp"
+    val dir = "{root}/simple-closure-owner-{tag}-{getpid()}"
+    dir_create_all(dir)
+    dir
+
+describe "seed_closure_runs_names_of_the_module_that_calls_it_2026-12-24 prevention":
+    it "binds private fn, import, and module var read/write in the writer module":
+        val dir = temp_dir("prev")
+        val one = "pub fn pick() -> i64:\n    1\n"
+        val two = "pub fn pick() -> i64:\n    2\n"
+        val lib_src = "use one.\{pick}\nvar _base: i64 = 900\nfn _part(s: text) -> i64:\n    100 + s.len()\npub fn lib_all() -> i64:\n    val s = \"ab\"\n    _part(s) + _base + pick()\npub fn apply(f: fn() -> i64) -> i64:\n    f()\n"
+        val mid_src = "use wlib.\{apply}\nfn _part(s: text) -> i64:\n    3000\npub fn through(f: fn() -> i64) -> i64:\n    apply(f)\n"
+        val main_src = "use wlib.\{lib_all, apply}\nuse mid.\{through}\nuse two.\{pick}\nvar _base: i64 = 10\nfn _part(t: text) -> i64:\n    t.len()\nfn main():\n    val s = \"ab\"\n    val r1 = through(\\: _part(s) + _base + pick())\n    val ignored = apply(\\:\n        _base = _base + 5\n        0)\n    val r3 = lib_all()\n    print \"\{r1} \{_base} \{r3}\"\n"
+        val ok = file_write("{dir}/one.spl", one) and file_write("{dir}/two.spl", two) and file_write("{dir}/wlib.spl", lib_src) and file_write("{dir}/mid.spl", mid_src) and file_write("{dir}/main.spl", main_src)
+        val compiler = resolve_compiler()
+        val (out, err, code) = process_run_timeout(
+            "env",
+            ["SIMPLE_EXECUTION_MODE=interpreter", compiler, "run", "{dir}/main.spl"],
+            60000
+        )
+        dir_remove_all(dir)
+        expect(ok).to_equal(true)
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal("14 15 1003")

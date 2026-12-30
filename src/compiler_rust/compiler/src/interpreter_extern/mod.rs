@@ -127,6 +127,7 @@ pub mod collections;
 pub mod lexer_sffi;
 pub mod tls13;
 pub mod net_tls_client;
+pub mod net_tls_engine;
 mod win_https_stream;
 pub mod i18n;
 pub mod native_sffi;
@@ -292,6 +293,18 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
             );
         };
     }
+    // A refused owned-process entry names itself, so the caller can see which
+    // operation needs the native provider.
+    macro_rules! insert_owned_v3_unavailable {
+        ($name:literal) => {
+            m.insert(
+                $name,
+                (|_evaluated, _env, _functions, _classes, _enums, _impl_methods| {
+                    system::rt_process_owned_v3_adapter_unavailable($name)
+                }) as ExternHandler,
+            );
+        };
+    }
     insert_simple!("abs", math::abs);
     insert_simple!("rt_bdd_executed_total", crate::interpreter::interpreter_call::bdd::rt_bdd_executed_total);
     insert_simple!("rt_bdd_failed_total", crate::interpreter::interpreter_call::bdd::rt_bdd_failed_total);
@@ -387,6 +400,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_enum_payload", enum_sffi::rt_enum_payload_fn);
     insert_simple!("rt_enum_id", enum_sffi::rt_enum_id_fn);
     insert_simple!("rt_enum_new", enum_sffi::rt_enum_new_fn);
+    insert_simple!("rt_unwrap_or_self", enum_sffi::rt_unwrap_or_self_fn);
     insert_simple!("dprint", io::print::dprint);
     insert_simple!("eprintln", io::print::eprintln);
     insert_simple!("exit", process::exit);
@@ -733,6 +747,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_array_extend_i64", sffi_array::rt_array_extend_i64_fn);
     insert_simple!("rt_array_free", sffi_array::rt_array_free_fn);
     insert_simple!("rt_array_free_deep", sffi_array::rt_array_free_deep_fn);
+    insert_simple!("rt_array_free_deep_numbers", sffi_array::rt_array_free_deep_numbers_fn);
     insert_simple!("rt_array_get", sffi_array::rt_array_get_fn);
     insert_simple!("rt_array_get_text", sffi_array::rt_array_get_fn);
     insert_simple!("rt_array_len", sffi_array::rt_array_len_fn);
@@ -857,6 +872,8 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("__rt_btreeset_union", collections::__rt_btreeset_union);
     insert_simple!("rt_byte_array_new", sffi_array::rt_byte_array_new_fn);
     insert_simple!("rt_byte_array_new_len", sffi_array::rt_byte_array_new_len_fn);
+    insert_simple!("rt_byte_array_from_hex", sffi_array::rt_byte_array_from_hex_fn);
+    insert_simple!("rt_array_from_hex_bytes", sffi_array::rt_array_from_hex_bytes_fn);
     insert_simple!("rt_byte_char", conversion::rt_byte_char_fn);
     insert_simple!("rt_tls_wire_from_bytes", conversion::rt_tls_wire_from_bytes_fn);
     insert_simple!("rt_char_from_code", conversion::rt_char_from_code_fn);
@@ -1484,6 +1501,18 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_list_dir_recursive", file_io::rt_list_dir_recursive);
     insert_simple!("rt_dns_lookup", interpreter_native_net::rt_dns_lookup_interp);
     insert_simple!(
+        "rt_dns_lookup_cancel",
+        interpreter_native_net::rt_dns_lookup_cancel_interp
+    );
+    insert_simple!(
+        "rt_dns_lookup_poll",
+        interpreter_native_net::rt_dns_lookup_poll_interp
+    );
+    insert_simple!(
+        "rt_dns_lookup_start",
+        interpreter_native_net::rt_dns_lookup_start_interp
+    );
+    insert_simple!(
         "rt_dyn_torch_tensor_from_bits_1d",
         torch::rt_dyn_torch_tensor_from_bits_1d
     );
@@ -1679,6 +1708,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         "rt_file_open_under_root_read_v1",
         file_io::rt_file_open_under_root_read_v1
     );
+    insert_simple!("rt_fd_stat_snapshot_v1", file_io::rt_fd_stat_snapshot_v1);
     insert_simple!(
         "rt_file_read_regular_no_follow_bounded_bytes",
         file_io::rt_file_read_regular_no_follow_bounded_bytes
@@ -1770,6 +1800,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_privspawn_run_v1", privdrop_v1::rt_privspawn_run_v1);
     insert_simple!("rt_privspawn_free_v1", privdrop_v1::rt_privspawn_free_v1);
     insert_simple!("rt_privspawn_wait_v1", privdrop_v1::rt_privspawn_wait_v1);
+    insert_simple!("rt_privspawn_stop_v1", privdrop_v1::rt_privspawn_stop_v1);
+    insert_simple!("rt_privspawn_worker_v1", privdrop_v1::rt_privspawn_worker_v1);
+    insert_simple!("rt_privspawn_socket_v1", privdrop_v1::rt_privspawn_socket_v1);
+    insert_simple!("rt_privdrop_jail_v1", privdrop_v1::rt_privdrop_jail_v1);
     insert_simple!("rt_file_write_bytes", file_io::rt_file_write_bytes);
     insert_simple!("rt_file_write_bytes_array", file_io::rt_file_write_bytes);
     insert_simple!("rt_file_wrap_smf_dynlib", file_io::rt_file_wrap_smf_dynlib);
@@ -1944,6 +1978,14 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_io_tcp_close", interpreter_native_net::rt_io_tcp_close_interp);
     insert_simple!("rt_io_tcp_connect", interpreter_native_net::rt_io_tcp_connect_interp);
     insert_simple!(
+        "rt_io_tcp_connect_poll",
+        interpreter_native_net::rt_io_tcp_connect_poll_interp
+    );
+    insert_simple!(
+        "rt_io_tcp_connect_start",
+        interpreter_native_net::rt_io_tcp_connect_start_interp
+    );
+    insert_simple!(
         "rt_io_tcp_connect_timeout",
         interpreter_native_net::rt_io_tcp_connect_timeout_interp
     );
@@ -2086,6 +2128,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_math_exp", math::rt_math_exp_fn);
     insert_simple!("rt_math_floor", math::rt_math_floor_fn);
     insert_simple!("rt_math_fma", math::rt_math_fma_fn);
+    insert_simple!("rt_math_hypot", math::rt_math_hypot_fn);
     insert_simple!("rt_math_inf", math::rt_math_inf_fn);
     insert_simple!("rt_math_is_finite", math::rt_math_is_finite_fn);
     insert_simple!("rt_math_is_inf", math::rt_math_is_inf_fn);
@@ -2161,11 +2204,14 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_path_basename", file_io::rt_path_basename);
     insert_simple!("rt_path_dirname", file_io::rt_path_dirname);
     insert_simple!("rt_path_ext", file_io::rt_path_ext);
+    insert_simple!("rt_path_extension", file_io::rt_path_extension);
+    insert_simple!("rt_path_filename", file_io::rt_path_filename);
     insert_simple!("rt_path_join", file_io::rt_path_join);
     insert_simple!("rt_path_normalize", file_io::rt_path_normalize);
     insert_simple!("rt_path_relative", file_io::rt_path_relative);
     insert_simple!("rt_path_separator", file_io::rt_path_separator);
     insert_simple!("rt_path_stem", file_io::rt_path_stem);
+    insert_simple!("rt_package_host_evidence", system::rt_package_host_evidence);
     insert_simple!("rt_platform_name", system::rt_platform_name);
     insert_simple!("rt_process_execute", system::rt_process_execute);
     insert_simple!("rt_process_exists", file_io::rt_process_exists);
@@ -2241,37 +2287,16 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         "rt_process_owned_v3_capabilities_value",
         system::rt_process_owned_v3_capabilities_unavailable
     );
-    insert_simple!(
-        "rt_process_owned_v3_set_capture_limits_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
-    insert_simple!(
-        "rt_process_owned_v3_observation_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
+    insert_owned_v3_unavailable!("rt_process_owned_v3_set_capture_limits_value");
+    insert_owned_v3_unavailable!("rt_process_owned_v3_observation_value");
 #[cfg(not(target_os = "macos"))]
 {
-    insert_simple!(
-        "rt_process_pin_executable_owned_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
-    insert_simple!(
-        "rt_process_close_pinned_executable_owned_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
-    insert_simple!(
-        "rt_process_pinned_executable_sha256_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
-    insert_simple!(
-        "rt_process_pinned_executable_producer_sha256_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
+    insert_owned_v3_unavailable!("rt_process_pin_executable_owned_value");
+    insert_owned_v3_unavailable!("rt_process_close_pinned_executable_owned_value");
+    insert_owned_v3_unavailable!("rt_process_pinned_executable_sha256_value");
+    insert_owned_v3_unavailable!("rt_process_pinned_executable_producer_sha256_value");
 }
-    insert_simple!(
-        "rt_process_owned_v3_start_pinned_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
+    insert_owned_v3_unavailable!("rt_process_owned_v3_start_pinned_value");
     insert_simple!("rt_sosix_darwin_snapshot_v1_capabilities_value", system::rt_sosix_darwin_snapshot_v1_capabilities_unavailable);
     insert_simple!("rt_sosix_darwin_snapshot_v1_start_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
     insert_simple!("rt_sosix_darwin_snapshot_v1_poll_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
@@ -2641,6 +2666,14 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_simd_copy_row_u32", simd::rt_simd_copy_row_u32);
     insert_simple!("rt_simd_engine2d_neon_hits", simd::rt_simd_engine2d_neon_hits);
     insert_simple!("rt_simd_engine2d_neon_reset", simd::rt_simd_engine2d_neon_reset);
+    insert_simple!("rt_mlkem_ntt_simd_backend", simd::rt_mlkem_ntt_simd_backend);
+    insert_simple!("rt_mlkem_ntt_simd_batch", simd::rt_mlkem_ntt_simd_batch);
+    insert_simple!("rt_mlkem_ntt_simd_hits", simd::rt_mlkem_ntt_simd_hits);
+    insert_simple!(
+        "rt_mlkem_ntt_simd_observed_rvv_vlen_bits",
+        simd::rt_mlkem_ntt_simd_observed_rvv_vlen_bits
+    );
+    insert_simple!("rt_mlkem_ntt_simd_reset", simd::rt_mlkem_ntt_simd_reset);
     insert_simple!("rt_simd_fill_row_u32", simd::rt_simd_fill_row_u32);
     insert_simple!("rt_engine2d_simd_fill_row_u32", simd::rt_engine2d_simd_fill_row_u32);
     insert_simple!("rt_engine2d_simd_fill_rows_u32", simd::rt_engine2d_simd_fill_rows_u32);
@@ -2875,6 +2908,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_thread_free", concurrency::rt_thread_free);
     insert_simple!("rt_thread_id", concurrency::rt_thread_id);
     insert_simple!("rt_thread_is_done", concurrency::rt_thread_is_done);
+    insert_simple!("rt_thread_error", concurrency::rt_thread_error);
     insert_simple!("rt_thread_join", concurrency::rt_thread_join);
     insert_simple!("rt_thread_local_free", concurrency::rt_thread_local_free);
     insert_simple!("rt_thread_local_get", concurrency::rt_thread_local_get);
@@ -3069,6 +3103,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_value_as_bool", sffi_value::rt_value_as_bool_fn);
     insert_simple!("rt_value_as_float", sffi_value::rt_value_as_float_fn);
     insert_simple!("rt_value_as_int", sffi_value::rt_value_as_int_fn);
+    insert_simple!("rt_value_as_int_wide", sffi_value::rt_value_as_int_wide_fn);
     insert_simple!("rt_value_unbox_int", sffi_value::rt_value_unbox_int_fn);
     insert_simple!("rt_value_bool", sffi_value::rt_value_bool_fn);
     insert_simple!("rt_value_float", sffi_value::rt_value_float_fn);
@@ -3612,6 +3647,18 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_win_https_stream_open_v1", win_https_stream::open);
     insert_simple!("rt_win_https_stream_read_v1", win_https_stream::read);
     insert_simple!("rt_win_https_stream_close_v1", win_https_stream::close);
+    insert_simple!("rt_tls_engine_config_client", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_config_server", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_feed", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_new", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_number", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_write", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_config_free", net_tls_engine::refuse_flag);
+    insert_simple!("rt_tls_engine_finish", net_tls_engine::refuse_flag);
+    insert_simple!("rt_tls_engine_free", net_tls_engine::refuse_flag);
+    insert_simple!("rt_tls_engine_name", net_tls_engine::refuse_value);
+    insert_simple!("rt_tls_engine_read", net_tls_engine::refuse_value);
+    insert_simple!("rt_tls_engine_take", net_tls_engine::refuse_value);
     insert_simple!("rt_tls_client_connect", net_tls_client::rt_tls_client_connect);
     insert_simple!(
         "rt_tls_client_connect_with_sni",
@@ -3707,6 +3754,25 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     // with "unknown extern function".
     insert_simple!("rt_print_err", io::stderr_write);
     insert_simple!("rt_debug_exit_success", system::rt_debug_exit_success);
+    // Descriptor-pinned file-view family backed by simple_runtime::file_view
+    // via cache_host::dispatch. Explicit EXTERN_DISPATCH rows keep the O(1)
+    // interpreter fast path and static registry-gap gate aligned.
+    insert_simple!("rt_file_view_open_beneath_no_follow_v1", cache_host::rt_file_view_open_beneath_no_follow_v1);
+    insert_simple!("rt_file_view_mapping_supported_v1", cache_host::rt_file_view_mapping_supported_v1);
+    insert_simple!("rt_file_view_map_copy_v1", cache_host::rt_file_view_map_copy_v1);
+    insert_simple!("rt_file_view_prefetch_v1", cache_host::rt_file_view_prefetch_v1);
+    insert_simple!("rt_file_view_close_v1", cache_host::rt_file_view_close_v1);
+    insert_simple!("rt_file_view_pread_exact_v1", cache_host::rt_file_view_pread_exact_v1);
+    insert_simple!("rt_file_view_device_v1", cache_host::rt_file_view_device_v1);
+    insert_simple!("rt_file_view_inode_v1", cache_host::rt_file_view_inode_v1);
+    insert_simple!("rt_file_view_size_v1", cache_host::rt_file_view_size_v1);
+    insert_simple!("rt_file_view_map_ro_open_v1", cache_host::rt_file_view_map_ro_open_v1);
+    insert_simple!("rt_file_view_map_ro_size_v1", cache_host::rt_file_view_map_ro_size_v1);
+    insert_simple!("rt_file_view_map_ro_read_slice_v1", cache_host::rt_file_view_map_ro_read_slice_v1);
+    insert_simple!("rt_file_view_map_ro_read_u32_le_v1", cache_host::rt_file_view_map_ro_read_u32_le_v1);
+    insert_simple!("rt_file_view_map_ro_read_u64_le_v1", cache_host::rt_file_view_map_ro_read_u64_le_v1);
+    insert_simple!("rt_file_view_map_ro_read_utf8_v1", cache_host::rt_file_view_map_ro_read_utf8_v1);
+    insert_simple!("rt_file_view_map_ro_close_v1", cache_host::rt_file_view_map_ro_close_v1);
 
     m.insert(
         "compiler__driver__driver__compiler_driver_create",

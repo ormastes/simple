@@ -1,0 +1,36 @@
+# @covers .github/workflows/windows-build.yml
+"""
+# The Windows failure bundle for other trees
+
+Prevention for windows_bootstrap_failure_bundle_collects_zero_files_2026-12-21:
+stage 3 logs, more than one pinned copy, the old place, a large file and an
+empty tree.
+"""
+use std.spec.{describe, it, expect}
+use std.io.{process_run}
+
+val STEP = "awk '/name: Stage strict bootstrap failure logs/\{s=1\} s&&/^        run: \\|/\{r=1;next\} r&&/^      - name:/\{exit\} r\{sub(/^          /,\"\");print\}' .github/workflows/windows-build.yml | sed 's/[$][\{][\{][^\}]*[\}][\}]/x/g'"
+
+fn collected(files: text) -> text:
+    val script = "set -eu; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; {STEP} > \"$d/step.sh\"; cd \"$d\"; {files}; bash step.sh >/dev/null; grep collected_count build/bootstrap/logs/staged-failure-bundle/failure-log-manifest.sdn"
+    val (out, err, code) = process_run("bash", ["-c", script])
+    if code != 0: return "failed: {err}"
+    out.trim()
+
+fn pinned(pin: text, name: text) -> text:
+    val dir = "build/bootstrap/pinned-src/{pin}/.simple/storage/build/bootstrap/stage3/x"
+    "mkdir -p {dir}; echo e > {dir}/{name}"
+
+describe "failure bundle layouts":
+    it "collects stage 3 logs of two pinned copies":
+        expect(collected(pinned("a", "one.log") + "; " + pinned("b", "two.transcript"))).to_equal("collected_count: 2")
+
+    it "still collects logs outside pinned-src":
+        expect(collected("mkdir -p build/bootstrap/stage2/x; echo e > build/bootstrap/stage2/x/s.log; " + pinned("a", "one.log"))).to_equal("collected_count: 2")
+
+    it "leaves out a file above 20 MB":
+        val dir = "build/bootstrap/pinned-src/a/.simple/storage/build/bootstrap"
+        expect(collected(pinned("a", "one.log") + "; truncate -s 21M {dir}/big.log")).to_equal("collected_count: 1")
+
+    it "reports zero for an empty tree and does not fail":
+        expect(collected("true")).to_equal("collected_count: 0")

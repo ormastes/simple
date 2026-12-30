@@ -1,0 +1,83 @@
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler/10.frontend/core/parser.spl
+# @cover src/compiler/10.frontend/core/parser_lexical_bindings.spl
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for `selfhosted_bare_skip_statement_unresolved_name_2026-12-25`.
+
+Guards contextual soft-keyword boundaries so bare `skip` works in single-line,
+match, and semicolon-delimited statements while `skip` remains usable as a
+parameter, local variable, struct field, call callee, and expression operand.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_to_text}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+use test.helpers.native_program_run.{native_program_output}
+
+val SKIP_BOUNDARIES_HELPERS: text = """
+struct Config:
+    skip: i64
+
+fn skip_fn(n: i64) -> i64:
+    n + 10
+
+fn return_param(skip: i64) -> i64:
+    skip
+
+fn local_binding() -> i64:
+    var skip = 3
+    skip = skip + 4
+    skip
+
+fn inline_and_match(k: i64) -> i64:
+    match k:
+        case 0: skip
+        case 1:
+            skip; return 11
+        case _:
+            skip
+    if k == 0: skip
+    val c = Config(skip: 5)
+    c.skip + skip_fn(2)
+"""
+
+val SKIP_BOUNDARIES_PROGRAM: text = SKIP_BOUNDARIES_HELPERS + """
+
+fn main():
+    val a = return_param(8)
+    val b = local_binding()
+    val c = inline_and_match(0)
+    val d = inline_and_match(1)
+    print "{a} {b} {c} {d}"
+"""
+
+describe "bare skip soft-keyword boundaries (prevention)":
+    it "preserves skip as parameter, local variable, struct field, and callee in core interpreter":
+        val expr_prog = SKIP_BOUNDARIES_HELPERS + "\nfn call_skip(skip: i64) -> i64:\n    skip + 1\n\nfn run_checks() -> i64:\n    return_param(8) * 10000 + local_binding() * 1000 + inline_and_match(0) * 10 + call_skip(4)\n\nrun_checks()\n"
+        val res = core_interpret(expr_prog, "bare_skip_prev_core.spl")
+        expect(eval_get_error()).to_equal("")
+        expect(val_to_text(res)).to_equal("87175")
+
+    it "does not leak skip lexical binding across sibling functions in HIR":
+        val ast = parse_full_frontend(SKIP_BOUNDARIES_PROGRAM, "bare_skip_prev_hir.spl", "bare_skip_prev_hir", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        var hl = HirLowering.with_filename("bare_skip_prev_hir.spl")
+        val _hir = hl.lower_module(ast)
+        var hard_errors: [text] = []
+        for err in hl.errors:
+            if not err.message.starts_with("[W-"):
+                hard_errors.push(err.message)
+        expect(hard_errors.len()).to_equal(0)
+
+    if host_os() != "linux":
+        skip("builds and runs skip soft-keyword boundaries natively via LLVM", "the link line uses Linux linker flags")
+    else:
+        it "builds and runs skip soft-keyword boundaries natively via LLVM":
+            expect(native_program_output(SKIP_BOUNDARIES_PROGRAM, "bare_skip_statement_prev")).to_equal("8 7 17 11\n")

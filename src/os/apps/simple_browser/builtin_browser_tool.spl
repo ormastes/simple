@@ -1,0 +1,812 @@
+# Built-in Interactive Simple Browser Tool for SimpleOS Desktop
+#
+# Pure-Simple WEB_DOCUMENT tool matching TerminalApp / Calculator / TextEditor /
+# FinderApp. Uses shared browser toolbar geometry from
+# common.ui.window_scene_draw_ir (WM_BROWSER_TOOLBAR_HEIGHT = 44,
+# WM_BROWSER_CONTROL_SLOT_WIDTH = 44, WM_BROWSER_CONTROL_DRAW_WIDTH = 40,
+# WM_BROWSER_ADDRESS_X = 312) so rendered HTML controls align 1:1 with
+# shared_wm_browser_toolbar_control_at().
+#
+# Networking honesty:
+# - Live TLS 1.3 is NOT implemented on ARM64 baremetal yet (os.kernel.net.tls_shim
+#   stubs all rt_tls_* externs as fail-closed no-ops).
+# - DNS resolution is NOT implemented in os.services.netstack yet.
+# - When virtio-net MMIO is initialized (net_boot_init_arm64_mmio()), this tool
+#   performs REAL raw IPv4 TCP HTTP/1.1 GET requests via os.services.netstack:
+#     * Direct IPv4 http://<A.B.C.D>[:<port>]<path>
+#     * All https:// and hostname URLs routed through the transparent host-side
+#       SLIRP HTTP-to-HTTPS forwarding proxy at 10.0.2.2:8080:
+#         GET /fetch?url=<encoded_url> HTTP/1.1\r\nHost: 10.0.2.2\r\nConnection: close\r\n\r\n
+# - ZERO fabricated HTML bodies: upstream errors, 403/429/CAPTCHA challenge
+#   responses (X-SimpleOS-External-Block: 1), and offline states are shown honestly.
+
+use common.ui.window_scene_draw_ir.{
+    WM_BROWSER_TOOLBAR_HEIGHT,
+    WM_BROWSER_CONTROL_SLOT_WIDTH,
+    WM_BROWSER_CONTROL_DRAW_WIDTH,
+    WM_BROWSER_ADDRESS_X
+}
+use os.services.netstack.netstack_init.{
+    net_tcp_available,
+    net_tcp_connect,
+    net_tcp_write,
+    net_tcp_receive,
+    net_tcp_close
+}
+
+@unsafe(reason: "raw UTF-8 text to byte array ABI for TCP HTTP request", capabilities: [ffi])
+extern fn rt_text_to_bytes(s: text) -> [u8]
+@unsafe(reason: "raw byte array to UTF-8 text ABI for TCP HTTP response", capabilities: [ffi])
+extern fn rt_bytes_to_text(bytes: [u8]) -> text
+@unsafe(reason: "raw runtime ABI freeing temporary byte buffer after TCP write", capabilities: [ffi])
+extern fn rt_array_free(array: [u8])
+
+val BROWSER_HOME_URL: text = "about:network"
+val SLIRP_PROXY_IP_U32: u32 = 0x0A000202u32   # 10.0.2.2
+val SLIRP_PROXY_PORT: u16 = 8080u16
+val HTTP_TIMEOUT_MS: i64 = 15000
+val HTTP_READ_CHUNK_BYTES: u64 = 8192u64
+val HTTP_MAX_RESPONSE_BYTES: i64 = 524288     # 512 KiB
+val HTTP_RENDER_MAX_BYTES: i64 = 65536        # keep simple_web layout bounded on baremetal
+
+fn _escape_html(s: text) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < s.len():
+        val ch = s.slice(i, i + 1)
+        if ch == "&":
+            out = out + "&amp;"
+        elif ch == "<":
+            out = out + "&lt;"
+        elif ch == ">":
+            out = out + "&gt;"
+        elif ch == "\"":
+            out = out + "&quot;"
+        else:
+            out = out + ch
+        i = i + 1
+    out
+
+fn _hex_digit_upper(n: i64) -> text:
+    val digits = "0123456789ABCDEF"
+    digits.slice(n, n + 1)
+
+fn _url_encode(s: text) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < s.len():
+        val b = s.byte_at(i).to_i64()
+        val unreserved = (
+            (b >= 65 and b <= 90) or
+            (b >= 97 and b <= 122) or
+            (b >= 48 and b <= 57) or
+            b == 45 or b == 95 or b == 46 or b == 126
+        )
+        if unreserved:
+            out = out + s.slice(i, i + 1)
+        else:
+            val hi = (b >> 4) & 15
+            val lo = b & 15
+            out = out + "%" + _hex_digit_upper(hi) + _hex_digit_upper(lo)
+        i = i + 1
+    out
+
+fn _parse_ipv4_u32(host: text) -> u32:
+    """Parse dotted-quad A.B.C.D to big-endian u32, or 0 if not an IPv4 literal."""
+    if host == "":
+        return 0u32
+    var ip: i64 = 0
+    var parts: i64 = 0
+    var value: i64 = 0
+    var digits: i64 = 0
+    var i: i64 = 0
+    while i < host.len():
+        val c = host.byte_at(i).to_i64()
+        if c >= 48 and c <= 57:
+            value = value * 10 + (c - 48)
+            digits = digits + 1
+            if value > 255:
+                return 0u32
+        elif c == 46:
+            if digits == 0 or parts >= 3:
+                return 0u32
+            ip = ip * 256 + value
+            parts = parts + 1
+            value = 0
+            digits = 0
+        else:
+            return 0u32
+        i = i + 1
+    if parts != 3 or digits == 0:
+        return 0u32
+    ((ip * 256) + value).to_u32()
+
+fn _parse_uint(s: text) -> i64:
+    if s == "":
+        return -1
+    var val_acc: i64 = 0
+    var i: i64 = 0
+    while i < s.len():
+        val c = s.byte_at(i).to_i64()
+        if c < 48 or c > 57:
+            return -1
+        val_acc = val_acc * 10 + (c - 48)
+        if val_acc > 65535:
+            return -1
+        i = i + 1
+    val_acc
+
+fn _parse_http_ipv4_target(url: text) -> (u32, u16, text, text):
+    """Parse http://<A.B.C.D>[:<port>]<path>; returns (0, 0, "", "") if non-IPv4."""
+    if not url.starts_with("http://"):
+        return (0u32, 0u16, "", "")
+    val rest = url.slice(7, url.len())
+    var slash_idx: i64 = rest.len()
+    var i: i64 = 0
+    while i < rest.len():
+        if rest.byte_at(i).to_i64() == 47:
+            slash_idx = i
+            break
+        i = i + 1
+    val authority = rest.slice(0, slash_idx)
+    val path = if slash_idx < rest.len(): rest.slice(slash_idx, rest.len()) else: "/"
+    var colon_idx: i64 = -1
+    i = 0
+    while i < authority.len():
+        if authority.byte_at(i).to_i64() == 58:
+            colon_idx = i
+            break
+        i = i + 1
+    val host_str = if colon_idx >= 0: authority.slice(0, colon_idx) else: authority
+    val port_num = if colon_idx >= 0:
+        _parse_uint(authority.slice(colon_idx + 1, authority.len()))
+    else:
+        80
+    val ip = _parse_ipv4_u32(host_str)
+    if ip == 0u32 or port_num <= 0 or port_num > 65535:
+        return (0u32, 0u16, "", "")
+    (ip, port_num.to_u16(), authority, path)
+
+fn _find_substr(hay: text, needle: text, start: i64) -> i64:
+    if needle == "" or start >= hay.len():
+        return -1
+    val limit = hay.len() - needle.len()
+    var i = start
+    while i <= limit:
+        if hay.slice(i, i + needle.len()) == needle:
+            return i
+        i = i + 1
+    -1
+
+fn _parse_hex(s: text) -> i64:
+    var out: i64 = 0
+    var saw = false
+    var i: i64 = 0
+    while i < s.len():
+        val c = s.byte_at(i).to_i64()
+        if c >= 48 and c <= 57:
+            out = out * 16 + (c - 48)
+            saw = true
+        elif c >= 65 and c <= 70:
+            out = out * 16 + (c - 55)
+            saw = true
+        elif c >= 97 and c <= 102:
+            out = out * 16 + (c - 87)
+            saw = true
+        elif c == 59 or c == 32 or c == 13:
+            break
+        else:
+            break
+        i = i + 1
+    if saw: out else: -1
+
+fn _decode_chunked_body(raw: text) -> text:
+    var out = ""
+    var pos: i64 = 0
+    while pos < raw.len():
+        val crlf = _find_substr(raw, "\r\n", pos)
+        if crlf < 0:
+            break
+        val size = _parse_hex(raw.slice(pos, crlf).trim())
+        if size <= 0:
+            break
+        val data_start = crlf + 2
+        val data_end = data_start + size
+        if data_end > raw.len():
+            out = out + raw.slice(data_start, raw.len())
+            break
+        out = out + raw.slice(data_start, data_end)
+        pos = data_end + 2
+    out
+
+fn _extract_header_value(headers: text, name_lower: text) -> text:
+    val lines = headers.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        val colon = _find_substr(trimmed, ":", 0)
+        if colon > 0:
+            val key = trimmed.slice(0, colon).trim().lower()
+            if key == name_lower:
+                return trimmed.slice(colon + 1, trimmed.len()).trim()
+    ""
+
+fn _parse_status_code(headers: text) -> i64:
+    val nl = _find_substr(headers, "\n", 0)
+    val first = if nl >= 0: headers.slice(0, nl).trim() else: headers.trim()
+    val sp1 = _find_substr(first, " ", 0)
+    if sp1 < 0:
+        return 0
+    var p = sp1 + 1
+    while p < first.len() and first.byte_at(p).to_i64() == 32:
+        p = p + 1
+    var code: i64 = 0
+    var digits: i64 = 0
+    while p < first.len() and digits < 3:
+        val c = first.byte_at(p).to_i64()
+        if c >= 48 and c <= 57:
+            code = code * 10 + (c - 48)
+            digits = digits + 1
+        else:
+            break
+        p = p + 1
+    if digits == 3: code else: 0
+
+fn _extract_html_title(html: text) -> text:
+    val lower = html.lower()
+    val open_idx = _find_substr(lower, "<title", 0)
+    if open_idx < 0:
+        return ""
+    val gt_idx = _find_substr(lower, ">", open_idx)
+    if gt_idx < 0:
+        return ""
+    val close_idx = _find_substr(lower, "</title>", gt_idx + 1)
+    if close_idx < 0:
+        return ""
+    html.slice(gt_idx + 1, close_idx).trim()
+
+fn _extract_renderable_html(body: text) -> text:
+    val lower = body.lower()
+    val body_open = _find_substr(lower, "<body", 0)
+    var inner = body
+    if body_open >= 0:
+        val gt = _find_substr(lower, ">", body_open)
+        if gt >= 0:
+            val body_close = _find_substr(lower, "</body>", gt + 1)
+            if body_close > gt:
+                inner = body.slice(gt + 1, body_close)
+            else:
+                inner = body.slice(gt + 1, body.len())
+    if inner.len() > HTTP_RENDER_MAX_BYTES:
+        return inner.slice(0, HTTP_RENDER_MAX_BYTES)
+    inner
+
+struct BrowserHttpResult:
+    ok: bool
+    status_code: i64
+    external_block: bool
+    via_proxy: bool
+    bytes_received: i64
+    title: text
+    body_html: text
+    error_msg: text
+
+fn _http_fetch_raw_tcp(target_url: text) -> BrowserHttpResult:
+    if not net_tcp_available():
+        return BrowserHttpResult(
+            ok: false, status_code: 0, external_block: false, via_proxy: false,
+            bytes_received: 0, title: "", body_html: "",
+            error_msg: "virtio-net unavailable"
+        )
+    val direct = _parse_http_ipv4_target(target_url)
+    val direct_ip = direct.0
+    var connect_ip: u32 = SLIRP_PROXY_IP_U32
+    var connect_port: u16 = SLIRP_PROXY_PORT
+    var req_text = ""
+    var via_proxy = true
+    if direct_ip != 0u32:
+        connect_ip = direct_ip
+        connect_port = direct.1
+        via_proxy = false
+        req_text = "GET " + direct.3 + " HTTP/1.1\r\nHost: " + direct.2 + "\r\nUser-Agent: SimpleOS-Browser/0.1\r\nConnection: close\r\n\r\n"
+    else:
+        val encoded = _url_encode(target_url)
+        req_text = "GET /fetch?url=" + encoded + " HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: SimpleOS-Browser/0.1\r\nConnection: close\r\n\r\n"
+
+    val fd = net_tcp_connect(connect_ip, connect_port, HTTP_TIMEOUT_MS.to_u64())
+    if fd < 0:
+        val endpoint = if via_proxy: "10.0.2.2:8080 (SLIRP proxy)" else: direct.2
+        return BrowserHttpResult(
+            ok: false, status_code: 0, external_block: false, via_proxy: via_proxy,
+            bytes_received: 0, title: "", body_html: "",
+            error_msg: "TCP connect failed to " + endpoint
+        )
+
+    val req_bytes = unsafe(capabilities: [ffi]): rt_text_to_bytes(req_text)
+    val wrote = net_tcp_write(fd, req_bytes)
+    unsafe(capabilities: [ffi]): rt_array_free(req_bytes)
+    if wrote <= 0:
+        val _c = net_tcp_close(fd)
+        return BrowserHttpResult(
+            ok: false, status_code: 0, external_block: false, via_proxy: via_proxy,
+            bytes_received: 0, title: "", body_html: "",
+            error_msg: "TCP write failed"
+        )
+
+    var all_bytes: [u8] = []
+    var read_err = ""
+    var max_total = HTTP_MAX_RESPONSE_BYTES + 16384
+    while all_bytes.len() < max_total:
+        val res = net_tcp_receive(fd, HTTP_READ_CHUNK_BYTES, HTTP_TIMEOUT_MS)
+        match res:
+            Ok(chunk):
+                if chunk.len() == 0:
+                    break
+                var j: i64 = 0
+                while j < chunk.len() and all_bytes.len() < max_total:
+                    all_bytes.push(chunk[j])
+                    j = j + 1
+            Err(why):
+                if all_bytes.len() == 0:
+                    read_err = why
+                break
+    val _c = net_tcp_close(fd)
+
+    val total_bytes = all_bytes.len()
+    if total_bytes == 0:
+        val rx_err = if read_err != "": "TCP receive failed: " + read_err else: "Empty HTTP response"
+        return BrowserHttpResult(
+            ok: false, status_code: 0, external_block: false, via_proxy: via_proxy,
+            bytes_received: 0, title: "", body_html: "",
+            error_msg: rx_err
+        )
+
+    val raw_resp = unsafe(capabilities: [ffi]): rt_bytes_to_text(all_bytes)
+    var sep_idx = _find_substr(raw_resp, "\r\n\r\n", 0)
+    var sep_len: i64 = 4
+    if sep_idx < 0:
+        sep_idx = _find_substr(raw_resp, "\n\n", 0)
+        sep_len = 2
+    val headers = if sep_idx >= 0: raw_resp.slice(0, sep_idx) else: ""
+    var body = if sep_idx >= 0: raw_resp.slice(sep_idx + sep_len, raw_resp.len()) else: raw_resp
+    val status_code = _parse_status_code(headers)
+    val te = _extract_header_value(headers, "transfer-encoding").lower()
+    if te.contains("chunked"):
+        body = _decode_chunked_body(body)
+    val ext_block_hdr = _extract_header_value(headers, "x-simpleos-external-block")
+    val external_block = ext_block_hdr == "1" or status_code == 403 or status_code == 429
+    val title = _extract_html_title(body)
+    BrowserHttpResult(
+        ok: status_code >= 200 and status_code < 400 and not external_block,
+        status_code: status_code,
+        external_block: external_block,
+        via_proxy: via_proxy,
+        bytes_received: body.len(),
+        title: title,
+        body_html: _extract_renderable_html(body),
+        error_msg: ""
+    )
+
+fn _browser_directory_urls() -> [text]:
+    [
+        "https://www.google.com",
+        "https://www.youtube.com",
+        "https://www.facebook.com",
+        "https://www.wikipedia.org",
+        "https://www.reddit.com",
+        "https://www.amazon.com",
+        "https://www.instagram.com",
+        "https://x.com",
+        "https://github.com",
+        "https://news.ycombinator.com"
+    ]
+
+fn _browser_directory_labels() -> [text]:
+    [
+        "1. Google",
+        "2. YouTube",
+        "3. Facebook",
+        "4. Wikipedia",
+        "5. Reddit",
+        "6. Amazon",
+        "7. Instagram",
+        "8. X",
+        "9. GitHub",
+        "10. Hacker News"
+    ]
+
+class BuiltinBrowserTool:
+    url: text
+    url_input: text
+    url_focused: bool
+    history: [text]
+    history_index: i64
+    status_text: text
+    favorite_urls: [text]
+    search_query: text
+    search_focused: bool
+    page_clicks: i64
+    net_ready: bool
+    page_title: text
+    page_body_html: text
+    last_fetch_receipt: text
+
+impl BuiltinBrowserTool:
+    static fn new() -> BuiltinBrowserTool:
+        var tool = BuiltinBrowserTool(
+            url: BROWSER_HOME_URL,
+            url_input: BROWSER_HOME_URL,
+            url_focused: false,
+            history: [BROWSER_HOME_URL],
+            history_index: 0,
+            status_text: "Ready (local; TLS/DNS via SLIRP 10.0.2.2:8080)",
+            favorite_urls: [],
+            search_query: "",
+            search_focused: false,
+            page_clicks: 0,
+            net_ready: false,
+            page_title: "SimpleOS Network Status",
+            page_body_html: "",
+            last_fetch_receipt: ""
+        )
+        tool._load_url(BROWSER_HOME_URL, false)
+        tool
+
+    me set_network_ready(ready: bool):
+        self.net_ready = ready
+        if self.url == BROWSER_HOME_URL:
+            self._load_url(BROWSER_HOME_URL, false)
+
+    fn _is_favorite(target: text) -> bool:
+        for item in self.favorite_urls:
+            if item == target:
+                return true
+        false
+
+    me _load_url(raw_target: text, push_history: bool):
+        val trimmed = raw_target.trim()
+        val target = if trimmed == "": BROWSER_HOME_URL else: trimmed
+        self.url = target
+        self.url_input = target
+        self.last_fetch_receipt = ""
+        if push_history:
+            var next_hist: [text] = []
+            var idx: i64 = 0
+            while idx <= self.history_index and idx < self.history.len():
+                next_hist.push(self.history[idx])
+                idx = idx + 1
+            if next_hist.len() == 0 or next_hist[next_hist.len() - 1] != target:
+                next_hist.push(target)
+            self.history = next_hist
+            self.history_index = self.history.len() - 1
+
+        if target == "about:network" or target == "about:home":
+            self.page_title = "SimpleOS Network Status"
+            self.status_text = if self.net_ready:
+                "virtio-net ready (SLIRP proxy 10.0.2.2:8080)"
+            else:
+                "Local page (virtio-net offline; TLS/DNS unavailable)"
+            val net_badge = if self.net_ready: "READY (ARM64 VirtIO-MMIO IPv4 TCP)" else: "UNAVAILABLE (-net none or init failed)"
+            self.page_body_html = (
+                "<h2>SimpleOS Network &amp; Browser</h2>" +
+                "<p>virtio-net: <b>" + net_badge + "</b> | Guest DNS: <b>unavailable</b> | Guest TLS 1.3: <b>stubbed (fail-closed)</b></p>" +
+                "<p>External <code>https://</code> fetches use transparent SLIRP host proxy <code>10.0.2.2:8080</code> over real guest TCP.</p>" +
+                "<p>Interactive controls above share <code>WM_BROWSER_TOOLBAR_HEIGHT=44</code> geometry.</p>" +
+                "<p>Page button clicks: <b>" + "{self.page_clicks}" + "</b> | History: " +
+                "{self.history_index + 1}/{self.history.len()}</p>"
+            )
+        elif target == "about:sites":
+            self.page_title = "Top-10 Site Directory"
+            self.status_text = if self.net_ready:
+                "Directory (live fetch via SLIRP 10.0.2.2:8080)"
+            else:
+                "Directory (virtio-net unavailable)"
+            val urls = _browser_directory_urls()
+            val labels = _browser_directory_labels()
+            var rows = ""
+            var i: i64 = 0
+            while i < urls.len() and i < labels.len():
+                rows = rows + (
+                    "<div style='padding:4px 8px;border-bottom:1px solid #cbd5e1;background:#ffffff;'>" +
+                    "<a href='" + _escape_html(urls[i]) + "' style='color:#0369a1;'>" +
+                    _escape_html(labels[i]) + " — " + _escape_html(urls[i]) +
+                    "</a></div>"
+                )
+                i = i + 1
+            self.page_body_html = (
+                "<h2>Top-10 Site Directory</h2>" +
+                "<p>Selecting an entry performs a real TCP GET through SLIRP <code>10.0.2.2:8080</code> (no fake HTML).</p>" +
+                rows
+            )
+        elif target == "about:scroll":
+            self.page_title = "Scroll Test Document"
+            self.status_text = "Tall semantic document (use mouse wheel)"
+            var blocks = ""
+            var row: i64 = 1
+            while row <= 24:
+                val bg = if row % 2 == 0: "#e0f2fe" else: "#f8fafc"
+                blocks = blocks + (
+                    "<div style='padding:10px 12px;margin:4px 0;background:" + bg +
+                    ";border:1px solid #cbd5e1;'>" +
+                    "<b>Section " + "{row}" + "</b> — SimpleOS simple_web scroll verification row " +
+                    "(offset ~" + "{row * 44}" + "px)." +
+                    "</div>"
+                )
+                row = row + 1
+            self.page_body_html = "<h2>Scroll Verification Document</h2>" + blocks
+        elif target == "about:help":
+            self.page_title = "Simple Browser Help"
+            self.status_text = "Help page"
+            self.page_body_html = (
+                "<h2>Simple Browser Controls</h2>" +
+                "<p><b>Toolbar:</b> Back (&lt;), Forward (&gt;), Stop (X), Reload (R), Home (H), Favorite (*), Go, URL field.</p>" +
+                "<p><b>Keyboard:</b> Click URL field, type URL, Backspace deletes, Escape reverts, Enter navigates.</p>" +
+                "<p><b>Mouse:</b> Click toolbar buttons, in-page input/button/links, and scroll with mouse wheel.</p>"
+            )
+        elif target.starts_with("about:search?q="):
+            val query = target.slice(15, target.len())
+            self.page_title = "Search: " + query
+            self.status_text = "Local search echo"
+            self.page_body_html = (
+                "<h2>Local Search Query</h2>" +
+                "<p>Query submitted: <b>" + _escape_html(query) + "</b></p>" +
+                "<p>Enter a full <code>https://</code> or <code>http://</code> URL in the address bar to fetch over SLIRP TCP.</p>" +
+                "<p>Page button clicks: <b>" + "{self.page_clicks}" + "</b></p>"
+            )
+        elif target.starts_with("https://") or target.starts_with("http://"):
+            if not self.net_ready or not net_tcp_available():
+                self.page_title = "Network Unavailable"
+                self.status_text = "virtio-net unavailable"
+                self.last_fetch_receipt = "[simple-browser] fetch url={target} status=0 bytes=0 external_block=0 error=virtio-net-unavailable"
+                self.page_body_html = (
+                    "<h2>Network Unavailable</h2>" +
+                    "<p>Target: <b>" + _escape_html(target) + "</b></p>" +
+                    "<p><b>Honest guest status:</b> <code>virtio-net</code> is not initialized " +
+                    "(booted with <code>-net none</code> or MMIO probe failed). " +
+                    "Guest TLS 1.3 (<code>tls_shim</code>) and DNS are also unimplemented.</p>" +
+                    "<p>No fake page HTML is rendered.</p>"
+                )
+            else:
+                val fetched = _http_fetch_raw_tcp(target)
+                val ext_flag = if fetched.external_block: "1" else: "0"
+                val proxy_flag = if fetched.via_proxy: "1" else: "0"
+                val err_suffix = if fetched.error_msg != "": " error=" + fetched.error_msg else: ""
+                self.last_fetch_receipt = (
+                    "[simple-browser] fetch url=" + target +
+                    " proxy=" + proxy_flag +
+                    " status=" + "{fetched.status_code}" +
+                    " bytes=" + "{fetched.bytes_received}" +
+                    " external_block=" + ext_flag +
+                    " title=" + _escape_html(fetched.title) +
+                    err_suffix
+                )
+                if fetched.error_msg != "":
+                    self.page_title = "Fetch Error"
+                    self.status_text = fetched.error_msg
+                    self.page_body_html = (
+                        "<h2>HTTP Fetch Failed</h2>" +
+                        "<p>Target: <b>" + _escape_html(target) + "</b></p>" +
+                        "<p>Error: <b>" + _escape_html(fetched.error_msg) + "</b></p>" +
+                        "<p>Ensure host SLIRP proxy is running on <code>127.0.0.1:8080</code> (guest <code>10.0.2.2:8080</code>).</p>"
+                    )
+                elif fetched.external_block:
+                    self.page_title = if fetched.title != "": fetched.title else: "EXTERNAL_BLOCK ({fetched.status_code})"
+                    self.status_text = "EXTERNAL_BLOCK HTTP {fetched.status_code} ({fetched.bytes_received}B)"
+                    val banner = (
+                        "<div style='padding:8px 12px;margin-bottom:8px;background:#fef3c7;border:1px solid #d97706;color:#78350f;'>" +
+                        "<b>EXTERNAL_BLOCK (HTTP " + "{fetched.status_code}" + ")</b> — " +
+                        "Upstream returned a block/challenge page (forwarded transparently, never bypassed). " +
+                        "Real body bytes: " + "{fetched.bytes_received}" + "</div>"
+                    )
+                    self.page_body_html = banner + fetched.body_html
+                else:
+                    self.page_title = if fetched.title != "": fetched.title else: target
+                    val route_lbl = if fetched.via_proxy: "via 10.0.2.2:8080" else: "direct IPv4 TCP"
+                    self.status_text = "HTTP {fetched.status_code} ({fetched.bytes_received}B, {route_lbl})"
+                    val banner = (
+                        "<div style='padding:6px 12px;margin-bottom:8px;background:#e0f2fe;border:1px solid #0284c7;color:#0c4a6e;'>" +
+                        "<b>HTTP " + "{fetched.status_code}" + "</b> (" + route_lbl + ", " +
+                        "{fetched.bytes_received}" + "B real body)</div>"
+                    )
+                    self.page_body_html = banner + fetched.body_html
+        else:
+            self.page_title = "Local Address"
+            self.status_text = "Loaded local address: " + target
+            self.page_body_html = (
+                "<h2>Address Entered</h2>" +
+                "<p>Value: <b>" + _escape_html(target) + "</b></p>" +
+                "<p>Supported: <code>about:network</code>, <code>about:sites</code>, " +
+                "<code>about:scroll</code>, <code>about:help</code>, <code>http://...</code>, <code>https://...</code>.</p>"
+            )
+
+    me handle_action(action: text) -> bool:
+        if action == "browser.back":
+            if self.history_index > 0:
+                self.history_index = self.history_index - 1
+                self._load_url(self.history[self.history_index], false)
+            else:
+                self.status_text = "At start of history"
+            self.url_focused = false
+            self.search_focused = false
+            return true
+        if action == "browser.forward":
+            if self.history_index + 1 < self.history.len():
+                self.history_index = self.history_index + 1
+                self._load_url(self.history[self.history_index], false)
+            else:
+                self.status_text = "At end of history"
+            self.url_focused = false
+            self.search_focused = false
+            return true
+        if action == "browser.stop":
+            self.status_text = "Stopped"
+            return true
+        if action == "browser.reload":
+            self._load_url(self.url, false)
+            self.url_focused = false
+            self.search_focused = false
+            return true
+        if action == "browser.home":
+            self.url_focused = false
+            self.search_focused = false
+            self._load_url(BROWSER_HOME_URL, true)
+            return true
+        if action == "browser.favorite":
+            if self._is_favorite(self.url):
+                var next_favs: [text] = []
+                for f in self.favorite_urls:
+                    if f != self.url:
+                        next_favs.push(f)
+                self.favorite_urls = next_favs
+                self.status_text = "Removed bookmark: " + self.url
+            else:
+                self.favorite_urls.push(self.url)
+                self.status_text = "Bookmarked: " + self.url
+            return true
+        if action == "browser.address":
+            self.url_focused = true
+            self.search_focused = false
+            self.status_text = "Editing URL (Enter=Go, Esc=Revert)"
+            return true
+        if action == "browser.go":
+            self.url_focused = false
+            self.search_focused = false
+            self._load_url(self.url_input, true)
+            return true
+        if action == "browser.page.input":
+            self.search_focused = true
+            self.url_focused = false
+            self.status_text = "Editing page input (Enter=Search)"
+            return true
+        if action == "browser.page.button":
+            self.page_clicks = self.page_clicks + 1
+            self.url_focused = false
+            self.search_focused = false
+            val q = self.search_query.trim()
+            if q != "":
+                self._load_url("about:search?q=" + q, true)
+            else:
+                self._load_url(self.url, false)
+                self.status_text = "Button clicked (" + "{self.page_clicks}" + ")"
+            return true
+        if action.starts_with("browser.page.link."):
+            val target = action.slice(18, action.len())
+            self.url_focused = false
+            self.search_focused = false
+            self._load_url(target, true)
+            return true
+        false
+
+    me handle_key(ch: text) -> bool:
+        if ch == "":
+            return false
+        if self.url_focused:
+            if ch == "\n" or ch == "\r":
+                self.url_focused = false
+                self._load_url(self.url_input, true)
+                return true
+            if ch == "\b":
+                if self.url_input.len() > 0:
+                    self.url_input = self.url_input.slice(0, self.url_input.len() - 1)
+                return true
+            if ch == "\x1b":
+                self.url_input = self.url
+                self.url_focused = false
+                self.status_text = "URL reverted"
+                return true
+            if ch == "\t":
+                return false
+            self.url_input = self.url_input + ch
+            return true
+        if self.search_focused:
+            if ch == "\n" or ch == "\r":
+                self.search_focused = false
+                self.page_clicks = self.page_clicks + 1
+                self._load_url("about:search?q=" + self.search_query.trim(), true)
+                return true
+            if ch == "\b":
+                if self.search_query.len() > 0:
+                    self.search_query = self.search_query.slice(0, self.search_query.len() - 1)
+                return true
+            if ch == "\x1b":
+                self.search_focused = false
+                self.status_text = "Search unfocused"
+                return true
+            if ch == "\t":
+                return false
+            self.search_query = self.search_query + ch
+            return true
+        false
+
+    fn link_action_at(client_x: i32, client_y: i32, client_w: i32) -> text:
+        """Map below-toolbar clicks to in-page input, button, and link actions."""
+        if client_y < WM_BROWSER_TOOLBAR_HEIGHT:
+            return ""
+        if client_y >= 84 and client_y < 126:
+            if client_x < 420:
+                return "browser.page.input"
+            if client_x < 560:
+                return "browser.page.button"
+            return ""
+        if client_y >= 126 and client_y < 168:
+            val w = if client_w > 0: client_w else: 1
+            val col = (client_x * 5) / w
+            if col <= 0: return "browser.page.link.about:network"
+            if col == 1: return "browser.page.link.about:sites"
+            if col == 2: return "browser.page.link.about:scroll"
+            if col == 3: return "browser.page.link.about:help"
+            return "browser.page.link.http://10.0.2.2:8080/health"
+        if self.url == "about:sites" and client_y >= 220:
+            val row = (client_y - 220) / 24
+            val urls = _browser_directory_urls()
+            if row >= 0 and row < urls.len().to_i32():
+                return "browser.page.link." + urls[row.to_i64()]
+        ""
+
+    fn render_html() -> text:
+        val btn_w = WM_BROWSER_CONTROL_DRAW_WIDTH
+        val gap = WM_BROWSER_CONTROL_SLOT_WIDTH - WM_BROWSER_CONTROL_DRAW_WIDTH
+        val addr_bg = if self.url_focused: "#e0f2fe" else: "#ffffff"
+        val addr_border = if self.url_focused: "#0284c7" else: "#94a3b8"
+        val addr_text = _escape_html(self.url_input)
+        val input_bg = if self.search_focused: "#e0f2fe" else: "#ffffff"
+        val input_border = if self.search_focused: "#0284c7" else: "#94a3b8"
+        val input_text = if self.search_query != "": _escape_html(self.search_query) else: "Search or enter query..."
+        val fav_mark = if self._is_favorite(self.url): "★" else: "*"
+        val slot_style = "display:inline-block;width:{btn_w}px;height:36px;margin-right:{gap}px;background:#e2e8f0;color:#0f172a;text-align:center;line-height:36px;border:1px solid #94a3b8;"
+        val toolbar = (
+            "<div style='height:{WM_BROWSER_TOOLBAR_HEIGHT}px;padding:4px 4px;background:#f1f5f9;border-bottom:1px solid #cbd5e1;white-space:nowrap;'>" +
+            "<span style='" + slot_style + "'>&lt;</span>" +
+            "<span style='" + slot_style + "'>&gt;</span>" +
+            "<span style='" + slot_style + "'>X</span>" +
+            "<span style='" + slot_style + "'>R</span>" +
+            "<span style='" + slot_style + "'>H</span>" +
+            "<span style='" + slot_style + "'>" + fav_mark + "</span>" +
+            "<span style='" + slot_style + "background:#0284c7;color:#ffffff;'>Go</span>" +
+            "<span style='display:inline-block;min-width:160px;width:320px;height:36px;line-height:36px;padding:0 8px;background:" +
+            addr_bg + ";color:#0f172a;border:1px solid " + addr_border + ";'>" + addr_text + "</span>" +
+            "</div>"
+        )
+        val status_bar = (
+            "<div style='height:34px;line-height:34px;padding:0 12px;background:#e2e8f0;color:#334155;border-bottom:1px solid #cbd5e1;'>" +
+            "<b>" + _escape_html(self.page_title) + "</b> — " + _escape_html(self.status_text) +
+            "</div>"
+        )
+        val controls_row = (
+            "<div style='height:42px;padding:6px 12px;background:#f8fafc;border-bottom:1px solid #cbd5e1;'>" +
+            "<span style='display:inline-block;width:396px;height:28px;line-height:28px;padding:0 8px;background:" +
+            input_bg + ";color:#0f172a;border:1px solid " + input_border + ";'>" + input_text + "</span>" +
+            "<span style='display:inline-block;width:110px;height:28px;line-height:28px;margin-left:12px;background:#0369a1;color:#ffffff;text-align:center;'>Search</span>" +
+            "</div>"
+        )
+        val links_row = (
+            "<div style='height:38px;line-height:38px;padding:0 8px;background:#f1f5f9;border-bottom:1px solid #cbd5e1;'>" +
+            "<a href='about:network' style='margin:0 10px;color:#0369a1;'>about:network</a> | " +
+            "<a href='about:sites' style='margin:0 10px;color:#0369a1;'>about:sites</a> | " +
+            "<a href='about:scroll' style='margin:0 10px;color:#0369a1;'>about:scroll</a> | " +
+            "<a href='about:help' style='margin:0 10px;color:#0369a1;'>about:help</a> | " +
+            "<a href='http://10.0.2.2:8080/health' style='margin:0 10px;color:#0369a1;'>10.0.2.2/health</a>" +
+            "</div>"
+        )
+        "<div style='background:#ffffff;color:#0f172a;min-height:100%;' data-addr-x='{WM_BROWSER_ADDRESS_X}'>" +
+        toolbar + status_bar + controls_row + links_row +
+        "<div style='padding:12px 16px;'>" + self.page_body_html + "</div></div>"

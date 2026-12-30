@@ -79,6 +79,7 @@ fn pixel_vec(array: RuntimeValue) -> Vec<u32> {
 
 /// Rust-hosted ABI for native `[u32]` row construction.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_engine2d_simd_fill_row_u32(count: i64, color: i64) -> RuntimeValue {
     pixel_array(&fill_row_u32(count.max(0) as usize, color as u32))
 }
@@ -105,6 +106,7 @@ pub extern "C" fn rt_engine2d_simd_fill_rows_u32(
 
 /// Rust-hosted ABI for native `[u32]` row copies.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_engine2d_simd_copy_row_u32(src: RuntimeValue) -> RuntimeValue {
     pixel_array(&copy_row_u32(&pixel_vec(src)))
 }

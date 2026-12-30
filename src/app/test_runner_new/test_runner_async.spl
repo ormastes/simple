@@ -3,9 +3,9 @@
 # Implements parallel test execution using process_spawn_async + process_wait.
 # Manages worker pool, stdout/stderr capture via temp files, and result collection.
 
-use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait, process_poll_exit_v1, process_kill, process_is_running}
-use std.nogc_sync_mut.io.process_ops.{shell_int, shell_output_default}
-use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_delete, file_exists}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_spawn_redirected, process_wait, process_poll_exit_v1, process_kill, process_is_running, process_run_bounded}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded, file_delete, file_exists}
+use app.io.env_ops.{env_get, host_os}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestOptions}
@@ -54,6 +54,35 @@ var _child_exit_wait_init: bool = false
 # Longest single park when the waiter is live: the probe pass still runs for
 # the timeout / governor bookkeeping, just 4x less often than the 25 ms pause.
 val _WAIT_PARK_MAX_MS = 100
+val _ASYNC_MAX_TIMEOUT_SECS: i64 = 86400
+val _ASYNC_MAX_OUTPUT_BYTES: i64 = 16777216
+val _POSIX_REDIRECT_EXEC = "out=\"$1\"; err=\"$2\"; shift 2; exec \"$@\" >\"$out\" 2>\"$err\""
+var _cached_os: text = ""
+
+fn _async_timeout_ms(timeout_secs: i64) -> i64:
+    if timeout_secs <= 0:
+        return 0
+    if timeout_secs > _ASYNC_MAX_TIMEOUT_SECS:
+        return _ASYNC_MAX_TIMEOUT_SECS * 1000
+    timeout_secs * 1000
+
+fn _parse_positive_int(raw: text, default_val: i64) -> i64:
+    val trimmed = raw.trim()
+    val n = trimmed.byte_len()
+    if n == 0:
+        return default_val
+    var i = 0
+    var acc: i64 = 0
+    while i < n:
+        val b = trimmed.byte_at(i)
+        if b < 48 or b > 57:
+            return default_val
+        val digit = b - 48
+        if acc > 922337203685477580:
+            return default_val
+        acc = acc * 10 + digit
+        i = i + 1
+    if acc > 0: acc else: default_val
 
 # ============================================================================
 # Temp File Management
@@ -61,22 +90,26 @@ val _WAIT_PARK_MAX_MS = 100
 
 fn _get_temp_dir() -> text:
     """Get platform-appropriate temp directory"""
-    val os = _detect_os()
-    if os == "windows":
-        val temp_env = shell_output_default("echo %TEMP%", "")
-        if temp_env != "" and temp_env.trim() != "%TEMP%":
-            return temp_env.trim()
+    val tmpdir = env_get("TMPDIR")
+    if tmpdir != "":
+        return tmpdir
+    val tmp = env_get("TMP")
+    if tmp != "":
+        return tmp
+    val temp = env_get("TEMP")
+    if temp != "":
+        return temp
+    if _detect_os() == "windows":
         return "C:/Temp"
     "/tmp"
 
 fn create_temp_files(file_path: text) -> (text, text):
     """
-    Create temp files for stdout/stderr capture.
+    Create unique temp files for stdout/stderr capture without following symlinks.
 
     Returns: (stdout_file, stderr_file)
     """
     val timestamp = time_now_unix_micros()
-    _async_temp_seq = _async_temp_seq + 1
     val pid = getpid()
 
     # Replace path separators (sequential single-pass replace avoids per-char array allocs)
@@ -90,15 +123,20 @@ fn create_temp_files(file_path: text) -> (text, text):
     var sep = "/"
     if os == "windows":
         sep = "\\"
-    val stamp = "{pid}_{timestamp}_{_async_temp_seq}"
-    val stdout_file = "{tmp_dir}{sep}simple_test_{base}_{stamp}_out.txt"
-    val stderr_file = "{tmp_dir}{sep}simple_test_{base}_{stamp}_err.txt"
 
-    # Initialize empty files
-    file_write(stdout_file, "")
-    file_write(stderr_file, "")
+    var attempt = 0
+    while attempt < 16:
+        _async_temp_seq = _async_temp_seq + 1
+        val stamp = "{pid}_{timestamp}_{_async_temp_seq}"
+        val stdout_file = "{tmp_dir}{sep}simple_test_{base}_{stamp}_out.txt"
+        val stderr_file = "{tmp_dir}{sep}simple_test_{base}_{stamp}_err.txt"
+        if file_create_exclusive(stdout_file, ""):
+            if file_create_exclusive(stderr_file, ""):
+                return (stdout_file, stderr_file)
+            val _ = file_delete(stdout_file)
+        attempt = attempt + 1
 
-    (stdout_file, stderr_file)
+    ("", "")
 
 fn cleanup_temp_files(stdout_file: text, stderr_file: text):
     """Delete temp files after result collection"""
@@ -214,23 +252,31 @@ fn spawn_async_test(file_path: text, options: TestOptions) -> AsyncTestRun:
     """
     val binary = find_simple_binary()
     val child_args = build_child_args(file_path, options)
-    val timeout_ms = options.timeout * 1000
+    val timeout_ms = _async_timeout_ms(options.timeout)
 
-    # Create temp files for stdout/stderr
+    # Create unique temp files for stdout/stderr without following symlinks
     val (stdout_file, stderr_file) = create_temp_files(file_path)
+    if stdout_file == "" or stderr_file == "":
+        return AsyncTestRun(
+            pid: -1,
+            file_path: file_path,
+            start_time: time_now_unix_micros(),
+            stdout_file: "",
+            stderr_file: "",
+            timeout_ms: timeout_ms
+        )
 
-    # Build redirected command (shell wrapper)
-    # NOTE: process_spawn_async doesn't support redirection directly,
-    # so we wrap in shell command
-    val args_str = child_args.join(" ")
-
-    val shell_cmd = "{binary} {args_str} > {stdout_file} 2> {stderr_file}"
-
-    # Spawn via platform-appropriate shell.
-    # Route through spawn_tracked_process so the PID is registered for
-    # cleanup on crash/Ctrl-C (process_spawn_async bypasses the tracker).
     val os = _detect_os()
-    val pid = if os == "windows" then spawn_tracked_process("cmd.exe", ["/c", shell_cmd]) else spawn_tracked_process("/bin/sh", ["-c", shell_cmd])
+    # Spawn without interpolating binary, args, or temp paths into a shell string.
+    # Route POSIX through spawn_tracked_process with positional argv (`exec "$@"`)
+    # so spaces, quotes, $, ;, backticks, and newlines remain literal arguments.
+    val pid = if os == "windows":
+        process_spawn_redirected(binary, child_args, stdout_file, stderr_file, timeout_ms, _ASYNC_MAX_OUTPUT_BYTES)
+    else:
+        var sh_args: [text] = ["-c", _POSIX_REDIRECT_EXEC, "sh", stdout_file, stderr_file, binary]
+        for arg in child_args:
+            sh_args.push(arg)
+        spawn_tracked_process("/bin/sh", sh_args)
 
     val start_time = time_now_unix_micros()
     _child_exit_track(pid)
@@ -257,13 +303,18 @@ fn _build_collected_result(run: AsyncTestRun, exit_code: i64) -> TestFileResult:
     var stdout = ""
     var stderr = ""
 
-    if file_exists(run.stdout_file):
-        stdout = file_read(run.stdout_file)
+    if run.stdout_file != "" and file_exists(run.stdout_file):
+        match file_read_regular_no_follow_bounded(run.stdout_file, _ASYNC_MAX_OUTPUT_BYTES):
+            case Ok(content): stdout = content
+            case Err(_): stdout = ""
 
-    if file_exists(run.stderr_file):
-        stderr = file_read(run.stderr_file)
+    if run.stderr_file != "" and file_exists(run.stderr_file):
+        match file_read_regular_no_follow_bounded(run.stderr_file, _ASYNC_MAX_OUTPUT_BYTES):
+            case Ok(content): stderr = content
+            case Err(_): stderr = ""
 
-    cleanup_temp_files(stdout_file: run.stdout_file, stderr_file: run.stderr_file)
+    if run.stdout_file != "" or run.stderr_file != "":
+        cleanup_temp_files(stdout_file: run.stdout_file, stderr_file: run.stderr_file)
 
     make_result_from_output(
         run.file_path,
@@ -373,7 +424,8 @@ fn run_tests_parallel(
     var results: [TestFileResult] = []
     var active_runs: [AsyncTestRun] = []
     var next_file_idx = 0
-    val resolved_max = if max_workers > 0: max_workers else: get_cpu_count()
+    val requested_max = if max_workers > 0: max_workers else: get_cpu_count()
+    val resolved_max = if requested_max > 0: requested_max else: 1
 
     while next_file_idx < files.len() or active_runs.len() > 0:
         # Spawn new tests up to resolved_max
@@ -534,38 +586,46 @@ fn get_cpu_count() -> i64:
         return host_capacity_effective_cpus_v1(cap)
     val os = _detect_os()
     if os == "windows":
-        # Windows: use NUMBER_OF_PROCESSORS env var or wmic
-        val env_count = shell_int("echo %NUMBER_OF_PROCESSORS%", 0)
+        val env_count = _parse_positive_int(env_get("NUMBER_OF_PROCESSORS"), 0)
         if env_count > 0:
             return env_count
-        val wmic_out = shell_output_default("wmic cpu get NumberOfLogicalProcessors", "")
-        if wmic_out != "":
+        val (wmic_out, _wmic_err, wmic_code) = process_run_bounded("wmic", ["cpu", "get", "NumberOfLogicalProcessors"], 5000, 4096)
+        if wmic_code == 0 and wmic_out != "":
             val lines = wmic_out.split("\n")
             if lines.len() >= 2:
-                val count = shell_int("echo {lines[1].trim()}", 0)
+                val count = _parse_positive_int(lines[1], 0)
                 if count > 0:
                     return count
         return 4
     # Linux: nproc; macOS/FreeBSD: sysctl -n hw.ncpu
-    val count = shell_int("nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null", 4)
-    if count > 0:
-        count
-    else:
-        4
+    val (nproc_out, _nproc_err, nproc_code) = process_run_bounded("nproc", [], 5000, 1024)
+    if nproc_code == 0:
+        val nproc_count = _parse_positive_int(nproc_out, 0)
+        if nproc_count > 0:
+            return nproc_count
+    val (sysctl_out, _sysctl_err, sysctl_code) = process_run_bounded("sysctl", ["-n", "hw.ncpu"], 5000, 1024)
+    if sysctl_code == 0:
+        val sysctl_count = _parse_positive_int(sysctl_out, 0)
+        if sysctl_count > 0:
+            return sysctl_count
+    4
 
 fn _detect_os() -> text:
-    """Detect current OS for platform-specific logic"""
-    val uname = shell_output_default("uname -s 2>/dev/null", "")
-    if uname == "":
-        return "windows"
-    val trimmed = uname.trim()
-    if trimmed == "Linux":
-        return "linux"
-    if trimmed == "Darwin":
-        return "macos"
-    if trimmed == "FreeBSD":
-        return "freebsd"
-    trimmed.lower()
+    """Detect current OS for platform-specific logic (cached via host_os)."""
+    if _cached_os != "":
+        return _cached_os
+    val os = host_os().trim().lower()
+    if os.contains("windows") or os.starts_with("mingw") or os.starts_with("msys") or os.starts_with("cygwin") or os.contains("msvc"):
+        _cached_os = "windows"
+    elif os.contains("darwin") or os.contains("macos") or os.contains("osx"):
+        _cached_os = "macos"
+    elif os.contains("freebsd"):
+        _cached_os = "freebsd"
+    elif os.contains("linux"):
+        _cached_os = "linux"
+    else:
+        _cached_os = os
+    _cached_os
 
 # ============================================================================
 # Exports

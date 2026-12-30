@@ -18,7 +18,7 @@ use compiler.driver.scv.compile_cost_v1.{
     scv_admission_telemetry_record_generation_reuse_hit_v1,
     scv_admission_telemetry_record_stat_v1
 }
-use app.compiler_entrypoint.inventory_families.{compiler_inventory_family_v1}
+use compiler.common.source_inventory_families_v1.{compiler_inventory_family_v1}
 use app.compiler_entrypoint.inventory_root_cache.{
     compiler_inventory_subscope_selected_v1,
     compiler_inventory_subscopes_simplify_v1
@@ -41,6 +41,7 @@ use compiler.driver.scv.compile_source_inventory.{CompileSourceInventoryReadV1,
     compile_source_inventory_read_admitted_digest_v1,
     compile_source_inventory_read_admitted_projected_v1,
     compile_source_inventory_seed_admitted_digest_v1, compile_source_inventory_admitted_bytes_match_v1,
+    compile_source_inventory_content_digest_v1,
     compile_source_inventory_plain_checkout_v1, compile_source_inventory_checkout_cache_root_v1,
     compile_source_inventory_snapshot_cache_root_v1}
 
@@ -305,6 +306,18 @@ pub fn compiler_source_authority_selected_scope_v1(root: text,
     Ok((selected, selected_digests, authority.snapshot.inventory_digest,
         authority.source_inventory_digest))
 
+# The identity under which a later start may reuse this build's objects. For the
+# admitted inventory it is the digest of the rows without the counter; "" (no
+# reuse) when that cannot be proven. A scope that was resolved without the
+# inventory has a digest of its sources already.
+@allow(primitive_api)  # reason: digest text in, digest text out, as compiler_source_authority_selected_scope_v1
+pub fn compiler_source_authority_reuse_digest_v1(root: text, authority: CompilerSourceAuthorityV1,
+        inventory_digest: text) -> text:
+    if not authority.valid or inventory_digest != authority.source_inventory_digest:
+        return inventory_digest
+    compile_source_inventory_content_digest_v1(compile_source_inventory_snapshot_cache_root_v1(
+        root, authority.snapshot.snapshot_root, authority.snapshot.revision_id), inventory_digest)
+
 fn compiler_source_authority_invalid_v1(reason: text) -> CompilerSourceAuthorityV1:
     val snapshot = ScvCompileSnapshotV1(
         valid: false, reason: reason, revision_id: "", commit_id: "", tree_id: "",
@@ -551,7 +564,8 @@ pub fn compiler_source_authority_acquire_v1(
         return compiler_source_authority_invalid_v1(
             "source-inventory-root-empty: requested --source root '" + uncovered +
             "' has no .spl/simple.sdn rows in the frozen snapshot (root has no " +
-            "compilable files, or the inventory listing was truncated/stale; for " +
+            "compilable files, symlinked directories below a root are not followed, " +
+            "or the inventory listing was truncated/stale; for " +
             "the latter delete build/scv/source-inventory and build/scv/snapshots and rerun)")
     val result = compiler_source_authority_validate_scoped_v1(root, cache_root, snapshot,
         refresh.inventory_digest, refresh.inventory_generation, true)
@@ -610,7 +624,7 @@ fn compiler_source_authority_inventory_roots_v1(root: text, source_roots: [text]
 fn compiler_source_authority_extra_root_valid_v1(root: text, relative: text) -> bool:
     # An auto-admitted selector must name an existing real file or directory
     # inside the checkout, never SCV/VCS state.
-    if relative == "" or relative.contains("|") or relative.contains("\n"): return false
+    if relative == "" or relative.contains("|") or relative.contains("\n") or relative.contains("\r") or relative.contains("\0"): return false
     for owned in ["build/scv", ".simple", ".git", ".scv", ".jj"]:
         # Reject the state itself, anything inside it, and any ancestor of it.
         if relative == owned or relative.starts_with(owned + "/") or
@@ -666,7 +680,7 @@ fn compiler_source_authority_resolve_checkout_root_from_v1(
         return Err("source-inventory-root-not-git: SIMPLE_PROJECT_ROOT '" + resolved + "' is not a git repository")
     Ok(resolved)
 
-fn compiler_source_authority_resolve_checkout_root_v1() -> Result<text, text>:
+pub fn compiler_source_authority_resolve_checkout_root_v1() -> Result<text, text>:
     compiler_source_authority_resolve_checkout_root_from_v1(
         path_absolute("."), env_get("SIMPLE_PROJECT_ROOT") ?? "")
 

@@ -1,0 +1,90 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# `case None:` before `case Some(...)` over the payload of `T??` matches absent only
+
+Reproducer for `case_none_first_over_payload_of_nested_optional_binds_all_2026-12-24`:
+matching the payload binding `inner` of `o: i64??` with `case None:` before
+`case Some(w):` previously lowered `None` as a catch-all variable binding
+(`HirPatternKind.Binding`) because `inner` had no static optional type and the
+untyped-subject rule did not recognize built-in `None` as a unit variant.
+The interpreter took the `None` arm for `Some(9)` and native MIR rejected the
+following `case Some(w):` arm as unreachable.
+"""
+
+# @tag: unit, compiler, hir
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.{HirBlock, HirExpr, HirExprKind, HirFunction, HirMatchArm, HirPattern, HirPatternKind, HirStmt, HirStmtKind}
+use compiler.backend.backend_types.{BackendError, BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val OB = "{"
+val CB = "}"
+
+val REPRO_SRC = "fn classify(o: i64??) -> text:\n" +
+    "    match o:\n" +
+    "        case Some(inner):\n" +
+    "            match inner:\n" +
+    "                case None: \"none\"\n" +
+    "                case Some(w): \"some:" + OB + "w" + CB + "\"\n" +
+    "        case None: \"outer-none\"\n"
+
+fn interp_run(src: text) -> text:
+    val module = parse_full_frontend(src, "nested_opt_none_repro.spl", "nested_opt_none_repro", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("nested_opt_none_repro.spl")
+    val hir = lowering.lower_module(module)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+fn inner_first_arm_pattern_tag(src: text) -> text:
+    val module = parse_full_frontend(src, "nested_opt_none_repro.spl", "nested_opt_none_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("nested_opt_none_repro.spl")
+    val hir = lowering.lower_module(module)
+    for fk in hir.functions.keys():
+        val f: HirFunction = hir.functions[fk]
+        if f.name == "classify":
+            if val outer_expr = f.body.value:
+                match outer_expr.kind:
+                    case HirExprKind.MatchCase(_, outer_arms):
+                        val arm0: HirMatchArm = outer_arms[0]
+                        if val inner_expr = arm0.body.value:
+                            match inner_expr.kind:
+                                case HirExprKind.MatchCase(_, inner_arms):
+                                    val iarm0: HirMatchArm = inner_arms[0]
+                                    match iarm0.pattern.kind:
+                                        case HirPatternKind.Enum(_, v, _): return "Enum:" + v
+                                        case HirPatternKind.Binding(_, _): return "Binding"
+                                        case _: return "Other"
+                                case _: ()
+                    case _: ()
+    "not-found"
+
+describe "Reproducer: case None first over payload of nested optional T??":
+    it "lowers inner case None as HirPatternKind.Enum(None), not a catch-all Binding":
+        expect(inner_first_arm_pattern_tag(REPRO_SRC)).to_equal("Enum:None")
+
+    it "evaluates Some(Some(9)), Some(None), and None identically in interpreter and native":
+        val interp_main = REPRO_SRC +
+            "fn main() -> text:\n" +
+            "    classify(Some(Some(9))) + \"|\" + classify(Some(None)) + \"|\" + classify(None)\n"
+        expect(interp_run(interp_main)).to_equal("some:9|none|outer-none")
+        if host_os() == "linux":
+            val native_main = REPRO_SRC +
+                "fn main():\n" +
+                "    print classify(Some(Some(9))) + \"|\" + classify(Some(None)) + \"|\" + classify(None)\n"
+            expect(ae_run(native_main, "case_none_first_nested_opt_repro")).to_equal("some:9|none|outer-none\n")

@@ -33,8 +33,7 @@ SimpleOS ships with 30 desktop applications located under `src/os/apps/`. Each a
 | App | Directory | Description |
 |-----|-----------|-------------|
 | Terminal | `src/os/apps/terminal/` | Command-line terminal emulator |
-| File Manager | `src/os/apps/file_manager/` | File browsing and management |
-| File Explorer | `src/os/apps/file_explorer/` | Tree-based file navigation |
+| File Explorer | `src/os/apps/file_explorer/` | File browsing: the desktop's file window ("File Manager", "Finder", Meta+F) |
 | Settings | `src/os/apps/settings/` | System settings and preferences |
 | System Monitor | `src/os/apps/system_monitor/` | CPU, memory, and process monitoring |
 | Disk Manager | `src/os/apps/disk_manager/` | Disk partitions and storage management |
@@ -218,7 +217,7 @@ use os.apps.terminal.terminal.{Terminal}
 
 ## See Also
 
-- [UI Stack Guide](ui_stack_guide.md) -- full UI rendering stack
-- [SimpleOS Dev Guide](platform/simpleos_dev_guide.md) -- SimpleOS tooling, bootstrap, build and run
-- [Library UI Guide](library/ui.md) -- UI framework (.sui files)
-- [Stitch SimpleOS Theme](theme/stitch_simple_os_theme.md) -- theme design tokens
+- [UI Stack Guide](../../ui/ui_stack_guide.md) -- full UI rendering stack
+- [SimpleOS Dev Guide](../../platform/simpleos/simpleos_dev_guide.md) -- SimpleOS tooling, bootstrap, build and run
+- [Library UI Guide](../../lib/misc/ui.md) -- UI framework (.sui files)
+- [Stitch SimpleOS Theme](../../ui/stitch_simple_os_theme.md) -- theme design tokens

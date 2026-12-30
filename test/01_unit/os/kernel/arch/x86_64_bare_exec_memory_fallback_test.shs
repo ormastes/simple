@@ -1,0 +1,152 @@
+#!/bin/sh
+set -eu
+root=$(git rev-parse --show-toplevel)
+work=$(mktemp -d "${TMPDIR:-/tmp}/x86-bare-exec-mem.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+source_c="$root/examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c"
+out="$work/bare_exec_mem_test.c"
+
+fail() {
+    echo "FAIL x86_64 bare-exec memory fallback: $1" >&2
+    exit 1
+}
+
+require_once() {
+    n=$(grep -cF -- "$2" "$1" || true)
+    [ "$n" = 1 ] || fail "marker occurs $n times, expected 1: $2"
+}
+
+section() {
+    require_once "$1" "$2"
+    require_once "$1" "$3"
+    awk -v start="$2" -v stop="$3" '
+        on && index($0, stop) { exit }
+        !on && index($0, start) == 1 { on = 1 }
+        on { print }
+    ' "$1" > "$work/section.c"
+    [ -s "$work/section.c" ] || fail "empty section: $2"
+    cat "$work/section.c" >> "$out"
+}
+
+cat > "$out" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+struct bare_file {
+    int used;
+    int is_output;
+    int no_read;
+    const uint8_t *data;
+    uint64_t size;
+};
+
+static uint64_t _user_heap_base = 0;
+static uint64_t _user_heap_cur  = 0;
+static uint64_t _user_heap_end  = 0;
+static struct bare_file _mock_file;
+static int _mock_fd_enabled = 0;
+static int _mock_fd_no_read = 0;
+static uint8_t _mock_heap[16384];
+static uint8_t _mock_data[8] = {'S', 'i', 'm', 'p', 'l', 'e', 'O', 'S'};
+
+static struct bare_file *_bare_fd_lookup(uint64_t fd) {
+    if (_mock_fd_enabled && fd == 3) {
+        _mock_file.used = 1;
+        _mock_file.is_output = 0;
+        _mock_file.no_read = _mock_fd_no_read;
+        _mock_file.data = _mock_data;
+        _mock_file.size = sizeof(_mock_data);
+        return &_mock_file;
+    }
+    return 0;
+}
+static int _bare_user_ok(uint64_t addr, uint64_t len, int write) {
+    (void)write;
+    return addr >= (uint64_t)(uintptr_t)_mock_heap &&
+           len <= sizeof(_mock_heap) &&
+           addr - (uint64_t)(uintptr_t)_mock_heap <= sizeof(_mock_heap) - len;
+}
+static void serial_puts(const char *s) { (void)s; }
+static void serial_put_dec(int64_t v) { (void)v; }
+static void serial_put_hex(uint64_t v) { (void)v; }
+static uint64_t _user_heap_bump(uint64_t len);
+
+static int _dispatch_mem_case(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                              uint64_t a3, uint64_t a4, uint64_t a5, int64_t *out) {
+    (void)a2; (void)a3;
+    switch (num) {
+EOF
+
+section "$source_c" '        case 10: {  /* mmap:' '        case 30: {'
+
+cat >> "$out" << 'EOF'
+        default:
+            return -1;
+    }
+}
+EOF
+
+section "$source_c" 'static uint64_t _user_heap_bump(uint64_t len) {' ' * Stage D: build the SysV AMD64 initial process stack'
+# Drop trailing comment opener if present
+sed -i '$ { /^\/\* -/d; }' "$out"
+
+cat >> "$out" << 'EOF'
+int main(void) {
+    int64_t out = 999;
+
+    /* No bare heap initialized: anonymous 10/11/12/15/103/104 MUST return 0
+     * so rt_syscall_dispatch falls through to spl_handle_* / handle_program_memory
+     * (per-program page table). */
+    _user_heap_base = _user_heap_cur = _user_heap_end = 0;
+    _mock_fd_enabled = 0;
+    assert(_dispatch_mem_case(10, 0, 4096, 3, 0, 0, 0, &out) == 0);
+    assert(_dispatch_mem_case(11, 0x40000000, 4096, 0, 0, 0, 0, &out) == 0);
+    assert(_dispatch_mem_case(12, 0x40000000, 4096, 1, 0, 0, 0, &out) == 0);
+    assert(_dispatch_mem_case(15, 0, 0, 0, 0, 0, 0, &out) == 0);
+    assert(_dispatch_mem_case(15, 0x40000000, 0, 0, 0, 0, 0, &out) == 0);
+    assert(_dispatch_mem_case(103, 0, 4096, 3, 0, 0, 0, &out) == 0);
+    assert(_dispatch_mem_case(104, 0x40000000, 4096, 0, 0, 0, 0, &out) == 0);
+
+    /* Bare file-backed mmap without a bare heap must stay handled (-12 or -13)
+     * rather than passing a bare fd into the kernel VFS shim. */
+    _mock_fd_enabled = 1;
+    _mock_fd_no_read = 0;
+    out = 999;
+    assert(_dispatch_mem_case(10, 0, 8, 1, 0, 3, 0, &out) == 1 && out == -12);
+    _mock_fd_no_read = 1;
+    out = 999;
+    assert(_dispatch_mem_case(10, 0, 8, 1, 0, 3, 0, &out) == 1 && out == -13);
+
+    /* With a bare heap initialized: preserve bump-allocator behavior. */
+    _mock_fd_enabled = 0;
+    _user_heap_base = (uint64_t)(uintptr_t)_mock_heap;
+    _user_heap_cur  = _user_heap_base;
+    _user_heap_end  = _user_heap_base + sizeof(_mock_heap);
+
+    out = 0;
+    assert(_dispatch_mem_case(10, 0, 4096, 3, 0, 0, 0, &out) == 1);
+    assert((uint64_t)out == _user_heap_base);
+    assert(_dispatch_mem_case(15, 0, 0, 0, 0, 0, 0, &out) == 1);
+    assert((uint64_t)out == _user_heap_base + 4096);
+    assert(_dispatch_mem_case(15, _user_heap_base + 8192, 0, 0, 0, 0, 0, &out) == 1);
+    assert((uint64_t)out == _user_heap_base + 8192);
+    assert(_dispatch_mem_case(11, _user_heap_base, 4096, 0, 0, 0, 0, &out) == 1 && out == 0);
+    assert(_dispatch_mem_case(12, _user_heap_base, 4096, 1, 0, 0, 0, &out) == 1 && out == 0);
+    assert(_dispatch_mem_case(103, 0, 4096, 3, 0, 0, 0, &out) == 1 && out == -38);
+    assert(_dispatch_mem_case(104, _user_heap_base, 4096, 0, 0, 0, 0, &out) == 1 && out == -38);
+
+    /* File-backed bare mmap with heap copies bytes cleanly. */
+    _mock_fd_enabled = 1;
+    _mock_fd_no_read = 0;
+    assert(_dispatch_mem_case(10, 0, sizeof(_mock_data), 1, 0, 3, 0, &out) == 1);
+    assert((uint64_t)out == _user_heap_base + 8192);
+    assert(memcmp((void *)(uintptr_t)out, _mock_data, sizeof(_mock_data)) == 0);
+
+    return 0;
+}
+EOF
+
+"${CC:-clang}" -std=c11 -Wall -Wextra -Werror "$out" -o "$work/bare_exec_mem_test"
+"$work/bare_exec_mem_test"
+echo 'PASS x86_64 bare-exec memory fallback (per-program page table handoff + heap reset)'

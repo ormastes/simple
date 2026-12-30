@@ -20,7 +20,7 @@ with value-struct parameters keep value semantics without penalizing read-only l
 
 use std.spec.*
 use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.frontend.parser_types.{Module}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
@@ -44,6 +44,28 @@ class Box:
     v: i64
 
 var STASH: [Memo] = []
+val BASE: i64 = 9
+var MOD_VAR: i64 = 4
+
+fn apply_i64(f: fn(i64) -> i64, x: i64) -> i64:
+    f(x)
+
+fn reads_module() -> i64:
+    val g = \y: y + BASE
+    g(1)
+
+fn reads_module_var() -> i64:
+    val g = \y: y + MOD_VAR
+    g(1)
+
+fn reads_local_and_module() -> i64:
+    val a = 1
+    val g = \y: y + a + BASE
+    g(2)
+
+fn reads_module_in_slot() -> i64:
+    val g = \y: y + BASE
+    apply_i64(g, 1)
 
 fn mk(n: i64) -> Memo:
     Memo(length: n, inner: Inner(v: n))
@@ -91,7 +113,7 @@ fn mut_class(b: Box) -> i64:
 
 fn lambda_mir_with(free_enabled: bool) -> MirModule:
     val ast = parse_full_frontend(LAMBDA_BYVAL_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
-    var modules: Dict<text, Module> = {}
+    var modules: Dict<text, ParserModule> = {}
     modules["app.main"] = ast
     val sources = [SourceFile(path: "app/main.spl", content: LAMBDA_BYVAL_SOURCE, module_name: "app.main")]
     val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
@@ -179,6 +201,19 @@ describe "lambda value-struct parameter by-value semantics (todo 900)":
         val mir = lambda_mir_on()
         expect(struct_copy_aggregates_in(mir, "mut_class")).to_equal(0)
         expect(runtime_calls_in(mir, "mut_class", "rt_free")).to_equal(0)
+
+    it "lowers a named lambda whose only captured value belongs to the module":
+        # The value has no local, so nothing is bound for it. A Stage 2 crashed
+        # here (selfhosted_lambda_reading_module_value_segfaults_2026-12-23); an
+        # interpreted run cannot show that fault, it checks the lowering only.
+        val mir = lambda_mir_on()
+        expect(runtime_calls_in(mir, "reads_module", "rt_free")).to_equal(0)
+
+    it "lowers named lambdas reading a module var, local plus module val, or lifted into a slot":
+        val mir = lambda_mir_on()
+        expect(runtime_calls_in(mir, "reads_module_var", "rt_free")).to_equal(0)
+        expect(runtime_calls_in(mir, "reads_local_and_module", "rt_free")).to_equal(0)
+        expect(runtime_calls_in(mir, "reads_module_in_slot", "rt_free")).to_equal(0)
 
     it "does not emit lambda exit frees when free_param_struct_copies is disabled":
         val mir = lambda_mir_off()

@@ -6,10 +6,25 @@
 use std.nogc_sync_mut.file_system.file_ops.{file_write_text, file_exists, file_delete}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable}
 use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.env.{env_get}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
 use app.itf.config.{ItfConfig, resolve_editor}
 use app.itf.adapter_confluence.{confluence_get_page, confluence_update_page, PageContent}
 use app.itf.convert_storage.{storage_to_markdown, markdown_to_storage}
 use app.itf.output.{print_error, print_success}
+
+fn _editor_safe_page_id(page_id: text) -> bool:
+    if page_id == "" or page_id.starts_with("-") or page_id.starts_with("."):
+        return false
+    not (page_id.contains("/") or page_id.contains("\\") or page_id.contains("..") or
+        page_id.contains("\0") or page_id.contains("\r") or page_id.contains("\n"))
+
+fn _editor_temp_dir() -> text:
+    val td = env_get("TMPDIR").trim()
+    if td != "" and not td.contains("\0") and not td.contains("\r") and not td.contains("\n"):
+        return td
+    "/tmp"
 
 
 fn edit_page(config: ItfConfig, page_id: text, mode: text, message: text) -> i64:
@@ -23,6 +38,10 @@ fn edit_page(config: ItfConfig, page_id: text, mode: text, message: text) -> i64
 
     Returns: exit code (0=success, 1=error, 2=cancelled)
     """
+    if not _editor_safe_page_id(page_id):
+        print_error("invalid page ID: {page_id}")
+        return 1
+
     # 1. Fetch current page
     val (ok, content, raw) = confluence_get_page(config, page_id)
     if not ok:
@@ -42,20 +61,24 @@ fn edit_page(config: ItfConfig, page_id: text, mode: text, message: text) -> i64
         edit_text = content.body_storage
         file_ext = ".html"
 
-    # 3. Write to temp file
-    val tmp_path = "/tmp/itf_edit_{page_id}{file_ext}"
-    file_write_text(tmp_path, edit_text)
+    # 3. Write to unique temp file
+    val tmp_path = "{_editor_temp_dir()}/itf_edit_{page_id}.{getpid()}.{time_now_nanos()}{file_ext}"
+    if not file_write_text(tmp_path, edit_text):
+        print_error("failed to write temporary edit file")
+        return 1
 
     # 4. Open editor
     val editor = resolve_editor(config)
     val (_, _, editor_code) = process_run(editor, [tmp_path])
     if editor_code != 0:
+        file_delete(tmp_path)
         print_error("editor exited with code {editor_code}")
         return 2
 
     # 5. Read edited content
     val edited = file_read_nullable(tmp_path)
     if edited.is_none():
+        file_delete(tmp_path)
         print_error("could not read edited file")
         return 1
 

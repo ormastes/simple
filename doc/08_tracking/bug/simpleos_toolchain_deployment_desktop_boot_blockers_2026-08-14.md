@@ -1,6 +1,6 @@
 # SimpleOS Toolchain Deployment/Desktop Boot Blockers
 
-Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P2) — 2026-12-26 o6-qemu-ci-fw-fpga: selftest 16/16 and receipt contract test 16/16 PASS on thor; R1-R5 await Stage-4 target ELF/guest ld.lld/manifest/same-run desktop interface; R6 awaits physical UP Squared board
 
 Owner plan:
 `doc/03_plan/os/simpleos/hw_qemu/x86_64_native_hello_world_plan.md`.

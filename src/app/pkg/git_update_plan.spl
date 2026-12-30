@@ -8,6 +8,7 @@ use app.pkg.storage.{resolve_package_storage_root, resolve_package_storage}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_remove}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.common.string_core.{str_to_lower}
 
 pub enum GitUpdateDevSelection:
     Include
@@ -36,6 +37,28 @@ pub struct GitUpdateResolutionPlan:
     merged_entries: [LockEntry]
     proposed_lock_source: text
     retained_scratch: [text]
+
+fn _require_safe_update_git_url(url: text) -> Result<(), text>:
+    if url == "" or url.starts_with("-"):
+        return Err("Git update URL cannot be empty or start with '-'")
+    val lower = str_to_lower(url)
+    if lower.starts_with("ext::") or lower.starts_with("fd::"):
+        return Err("Git update refuses unsupported Git transport helper")
+    Ok(())
+
+fn _require_safe_update_git_branch(branch: text) -> Result<(), text>:
+    if branch == "" or branch.starts_with("-") or branch.starts_with("/") or
+            branch.ends_with("/") or branch.ends_with(".") or branch.ends_with(".lock") or
+            branch.contains("..") or branch.contains("//") or branch.contains("@{"):
+        return Err("Invalid Git update branch name")
+    var i: i64 = 0
+    val n = branch.byte_len()
+    while i < n:
+        val b = branch.byte_at(i)
+        if b < 33 or b == 127 or b == 42 or b == 58 or b == 63 or b == 91 or b == 92 or b == 94 or b == 126:
+            return Err("Invalid byte in Git update branch name")
+        i = i + 1
+    Ok(())
 
 # Reject invalid requests before storage lookup, Git invocation or filesystem IO.
 pub fn prepare_git_update_inputs(manifest_source: text, lock_source: text,
@@ -78,12 +101,16 @@ pub fn prepare_git_update_inputs(manifest_source: text, lock_source: text,
         if not valid_package_view_name(name): return Err("Invalid Git update view alias: " + name)
         if not dep.is_git() or dep.is_path() or dep.git_tag != "" or dep.git_rev != "" or dep.git_branch == "":
             return Err("Only explicit branch-tracking Git dependencies may be updated: " + name)
+        _require_safe_update_git_url(dep.git_url)?
+        _require_safe_update_git_branch(dep.git_branch)?
         selected.push(dep)
     Ok(GitUpdateInputs(manifest_source: manifest_source, lock_source: lock_source, dev_selection: dev_selection,
         targets: targets, prior_lock: lock, dependencies: selected))
 
 fn _git_update_checked(args: [text]) -> Result<(), text>:
-    val (_, _, status) = process_run_bounded("git", args, 60000, 1048576)
+    val guarded_args = ["-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never",
+        "-c", "core.fsmonitor=false"] + args
+    val (_, _, status) = process_run_bounded("git", guarded_args, 60000, 1048576)
     if status != 0: return Err("Isolated Git update operation failed; prior view and lock are unchanged")
     Ok(())
 
@@ -142,14 +169,16 @@ pub fn resolve_git_update_plan(inputs: GitUpdateInputs) -> Result<GitUpdateResol
             case Some(value): value
             case None: return Err("Validated prior Git lock entry disappeared")
         replacements.push(GitUpdateReplacement(prior: prior, candidate: candidate))
+    var replacements_by_name: Dict<text, GitUpdateReplacement> = {}
+    for replacement in replacements:
+        replacements_by_name[replacement.prior.name] = replacement
     var merged: [LockEntry] = []
     for prior in checked.prior_lock.entries:
         var next = prior
-        for replacement in replacements:
-            if replacement.prior.name == prior.name:
-                val candidate = replacement.candidate
-                next = LockEntry(name: prior.name, version: candidate.version, source_type: "git", git_url: prior.git_url,
-                    git_commit: candidate.git_commit, path: "")
+        if replacements_by_name.contains_key(prior.name):
+            val candidate = replacements_by_name[prior.name].candidate
+            next = LockEntry(name: prior.name, version: candidate.version, source_type: "git", git_url: prior.git_url,
+                git_commit: candidate.git_commit, path: "")
         merged.push(next)
     Ok(GitUpdateResolutionPlan(inputs: checked, replacements: replacements, merged_entries: merged,
         proposed_lock_source: generate_lock_content(merged, checked.prior_lock.input_source), retained_scratch: retained))

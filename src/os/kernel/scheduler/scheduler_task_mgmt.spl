@@ -20,7 +20,7 @@ use os.kernel.types.task_types.{
 }
 use os.kernel.types.capability_types.{CapabilitySet}
 use os.kernel.hal.arch_context.{Architecture}
-use os.kernel.memory.user_address_space.{create_user_address_space, destroy_user_address_space}
+use os.kernel.memory.user_address_space.{create_user_address_space, destroy_user_address_space, destroy_ended_user_address_space}
 use os.kernel.memory.vmm.{vmm_cow_clone_pages}
 use os.kernel.loader.segment_mapper.{verify_direct_load_entry}
 use os.kernel.loader.executable_source.{resolve_executable_bytes}
@@ -37,6 +37,7 @@ use os.kernel.scheduler.scheduler_types.{
 }
 use os.kernel.scheduler.capability_bridge.{cap_init_task_record}
 use os.kernel.scheduler.kernel_stack_pool.{kstack_alloc_for_task, kstack_release_for_task}
+use os.kernel.ipc.capability.{forget_task_vmspace, end_task_grants}
 use os.kernel.types.arm32_mapping_handle_v1.{
     scheduler_arm32_mapping_handle_absent_v1
 }
@@ -184,12 +185,6 @@ pub fn sched_create_task_impl(
     val identity = maybe_identity.unwrap()
     val id = TaskId(id: identity.task_id)
 
-    val maybe_identity = scheduler_next_task_lifecycle_identity_take_v1()
-    if maybe_identity == nil:
-        return (TaskId(id: 0u64), tasks)
-    val identity = maybe_identity.unwrap()
-    val id = TaskId(id: identity.task_id)
-
     var kstack_top: u64 = 0u64
     match kstack_alloc_for_task(id.id):
         case Ok(top): kstack_top = top
@@ -244,42 +239,6 @@ pub fn sched_create_task_impl(
 # Task Exit
 # ============================================================================
 
-pub fn sched_exit_task_by_id_impl(
-    tasks: [TaskControlBlock?],
-    id: TaskId
-) -> ([TaskControlBlock?], TaskId):
-    """Mark a task as Zombie. Returns updated tasks and the id for use in wake_exit_waiters."""
-    val slot = _find_slot_in(tasks, id)
-    if slot < 0:
-        return (tasks, id)
-    val tcb = tasks[slot]
-    if tcb == nil:
-        return (tasks, id)
-    var task = tcb
-    val already_terminal = match task.state:
-        case TaskState.Zombie: true
-        case _: false
-    if already_terminal:
-        return (tasks, id)
-    # Close admission before invoking cleanup owners. PreparingExit is also
-    # accepted here so a caller that published the fence can finish teardown.
-    task.state = TaskState.PreparingExit
-    var new_tasks = tasks
-    new_tasks[slot] = task
-    posix_close_task_fds_with_backends(id.id, task.lifecycle_generation)
-    _ = server_data_launch_grant_revoke_task_lifecycle_v1(
-        task.id.id, task.lifecycle_generation)
-    _ = _sched_arm32_retry_adoption_cleanup_v1(task)
-    _ = _sched_retry_executable_source_cleanup_v1(task)
-    if (not _sched_arm32_mark_terminal_v1(task) or
-        not _sched_x86_32_mark_terminal_v1(task)):
-        new_tasks[slot] = task
-        return (new_tasks, id)
-    task.state = TaskState.Zombie
-    task.exit_code = 0
-    new_tasks[slot] = task
-    (new_tasks, id)
-
 pub fn sched_exit_task_by_id_with_code_impl(
     tasks: [TaskControlBlock?],
     id: TaskId,
@@ -300,7 +259,7 @@ pub fn sched_prepare_exit_task_by_id_impl(
     val tcb = tasks[slot]
     if tcb == nil:
         return tasks
-    var task = tcb
+    var task = tcb.unwrap()
     val already_terminal = match task.state:
         case TaskState.Zombie: true
         case _: false
@@ -323,7 +282,7 @@ pub fn sched_finalize_exit_task_by_id_with_code_impl(
     val tcb = tasks[slot]
     if tcb == nil:
         return tasks
-    var task = tcb
+    var task = tcb.unwrap()
     val can_finalize = match task.state:
         case TaskState.PreparingExit: true
         case _: false
@@ -332,6 +291,7 @@ pub fn sched_finalize_exit_task_by_id_with_code_impl(
     # Cleanup keys remain captured from the TCB published by the scheduler
     # owner; task IDs alone never authorize resources from another lifetime.
     posix_close_task_fds_with_backends(id.id, task.lifecycle_generation)
+    end_task_grants(task.id.id.to_u32())
     _ = server_data_launch_grant_revoke_task_lifecycle_v1(
         task.id.id, task.lifecycle_generation)
     _ = _sched_arm32_retry_adoption_cleanup_v1(task)
@@ -343,59 +303,6 @@ pub fn sched_finalize_exit_task_by_id_with_code_impl(
         return new_tasks
     task.state = TaskState.Zombie
     task.exit_code = code
-    new_tasks[slot] = task
-    new_tasks
-
-# ============================================================================
-# Task Block / Unblock
-# ============================================================================
-
-pub fn sched_block_task_impl(
-    tasks: [TaskControlBlock?],
-    id: TaskId,
-    reason: BlockReason
-) -> [TaskControlBlock?]:
-    """Set a task to Blocked state."""
-    val slot = _find_slot_in(tasks, id)
-    if slot < 0:
-        return tasks
-    val tcb = tasks[slot]
-    if tcb == nil:
-        return tasks
-    val admits_block = match tcb.state:
-        case TaskState.Ready: true
-        case TaskState.Running: true
-        case TaskState.Blocked(reason): true
-        case TaskState.PreparingExit: false
-        case TaskState.Zombie: false
-    if not admits_block:
-        return tasks
-    var task = tcb
-    task.state = TaskState.Blocked(reason: reason)
-    var new_tasks = tasks
-    new_tasks[slot] = task
-    new_tasks
-
-pub fn sched_unblock_task_impl(
-    tasks: [TaskControlBlock?],
-    id: TaskId
-) -> [TaskControlBlock?]:
-    """Set a blocked task back to Ready."""
-    val slot = _find_slot_in(tasks, id)
-    if slot < 0:
-        return tasks
-    val tcb = tasks[slot]
-    if tcb == nil:
-        return tasks
-    val was_blocked = match tcb.state:
-        case TaskState.Blocked(reason): true
-        case _: false
-    if not was_blocked:
-        return tasks
-    var task = tcb
-    task.state = TaskState.Ready
-    task.ticks_remaining = TIME_SLICE_TICKS
-    var new_tasks = tasks
     new_tasks[slot] = task
     new_tasks
 
@@ -450,40 +357,6 @@ pub fn sched_set_task_name_impl(tasks: [TaskControlBlock?], id: TaskId, name: te
     (new_tasks, true)
 
 # ============================================================================
-# Isolation
-# ============================================================================
-
-pub fn sched_restrict_isolation_impl(
-    tasks: [TaskControlBlock?],
-    id: TaskId,
-    allow_network: bool,
-    max_memory_pages: u64,
-    max_threads: u32
-) -> ([TaskControlBlock?], bool):
-    val slot = _find_slot_in(tasks, id)
-    if slot < 0:
-        return (tasks, false)
-    val tcb = tasks[slot]
-    if tcb == nil:
-        return (tasks, false)
-    var task = tcb
-    var profile = task.isolation
-    profile.sandboxed = true
-    if not allow_network:
-        profile.allow_network = false
-    if max_memory_pages > 0:
-        if profile.max_memory_pages == 0 or max_memory_pages < profile.max_memory_pages:
-            profile.max_memory_pages = max_memory_pages
-    if max_threads > 0u32:
-        if profile.max_threads == 0u32 or max_threads < profile.max_threads:
-            profile.max_threads = max_threads
-    profile.capability_generation = profile.capability_generation + 1
-    task.isolation = profile
-    var new_tasks = tasks
-    new_tasks[slot] = task
-    (new_tasks, true)
-
-# ============================================================================
 # Wait / Collect
 # ============================================================================
 
@@ -505,26 +378,24 @@ pub fn sched_wait_for_collect_impl(
 
     val any_child = child_id.id == 0 or child_id.id == 0xFFFFFFFFFFFFFFFF
     var found_live_child = false
-    var new_tasks = tasks
     var i = 0
     while i < MAX_TASKS:
-        val tcb = new_tasks[i]
-        if tcb != nil:
-            val task = tcb
+        if tasks[i] != nil:
+            # Read in place; only a child that is collected is copied.
             var parent_matches = false
-            if task.parent.is_some():
-                val parent = task.parent.unwrap()
-                parent_matches = parent.id == parent_id.id
-            val child_matches = any_child or task.id.id == child_id.id
+            if tasks[i].unwrap().parent.is_some():
+                parent_matches = tasks[i].unwrap().parent.unwrap().id == parent_id.id
+            val child_matches = any_child or tasks[i].unwrap().id.id == child_id.id
             # Bootstrap-created user tasks deliberately have no materialized
             # parent TCB. Treat only the exact named child as owned by the
             # synthetic PID 0; never turn parentless tasks into wildcard
             # children and never unwrap a value TaskId on this ABI path.
-            if synthetic_bootstrap_collect and task.parent.is_none() and task.is_user and child_matches:
+            if synthetic_bootstrap_collect and tasks[i].unwrap().parent.is_none() and tasks[i].unwrap().is_user and child_matches:
                 parent_matches = true
             if parent_matches and child_matches:
-                match task.state:
+                match tasks[i].unwrap().state:
                     case TaskState.Zombie:
+                        val task = tasks[i].unwrap()
                         val status = task.exit_code
                         val pid = task.id.id
                         # Reap is the final lifecycle retention point. Keep the
@@ -532,28 +403,32 @@ pub fn sched_wait_for_collect_impl(
                         # a terminal owner receipt.
                         if not _sched_arm32_retry_adoption_cleanup_v1(task):
                             return (WaitCollectResult(
-                                pid: 0, status: 0, error: -5), new_tasks, false)
+                                pid: 0, status: 0, error: -5), tasks, false)
                         if not _sched_retry_executable_source_cleanup_v1(task):
                             return (WaitCollectResult(
-                                pid: 0, status: 0, error: -5), new_tasks, false)
+                                pid: 0, status: 0, error: -5), tasks, false)
                         val arm32_reap = _sched_arm32_reap_mapping_v1(task)
                         if arm32_reap < 0:
                             return (WaitCollectResult(
-                                pid: 0, status: 0, error: -5), new_tasks, false)
+                                pid: 0, status: 0, error: -5), tasks, false)
                         val riscv32_reap = _sched_riscv32_reap_mapping_v1(task)
                         if riscv32_reap < 0:
                             return (WaitCollectResult(
-                                pid: 0, status: 0, error: -5), new_tasks, false)
+                                pid: 0, status: 0, error: -5), tasks, false)
                         val x86_32_reap = _sched_x86_32_reap_mapping_v1(task)
                         if x86_32_reap < 0:
                             return (WaitCollectResult(
-                                pid: 0, status: 0, error: -5), new_tasks, false)
+                                pid: 0, status: 0, error: -5), tasks, false)
                         posix_close_task_fds_with_backends(
                             task.id.id, task.lifecycle_generation)
+                        # Forget the tables before they are given back.
+                        if task.is_user:
+                            forget_task_vmspace(task.id.id.to_u32())
                         if (arm32_reap == 0 and riscv32_reap == 0 and
                             x86_32_reap == 0):
-                            sched_release_task_address_space(task)
-                        _ = kstack_release_for_task(task.id.id)
+                            _sched_give_back_address_space(task, true)
+                        sched_release_task_kernel_stack(task)
+                        var new_tasks = tasks
                         new_tasks[i] = nil
                         return (WaitCollectResult(pid: pid, status: status, error: 0), new_tasks, false)
                     case _:
@@ -561,8 +436,8 @@ pub fn sched_wait_for_collect_impl(
         i = i + 1
 
     if found_live_child:
-        return (WaitCollectResult(pid: 0, status: 0, error: -11), new_tasks, block_parent)
-    (WaitCollectResult(pid: 0, status: 0, error: -10), new_tasks, false)
+        return (WaitCollectResult(pid: 0, status: 0, error: -11), tasks, block_parent)
+    (WaitCollectResult(pid: 0, status: 0, error: -10), tasks, false)
 
 # ============================================================================
 # Release address space
@@ -591,8 +466,24 @@ fn _release_riscv32_task_mapping_v1(_task: TaskControlBlock) -> bool: false
 @cfg(x86)
 fn _release_riscv32_task_mapping_v1(_task: TaskControlBlock) -> bool: false
 
+@cfg(riscv64)
+pub fn sched_release_task_kernel_stack(task: TaskControlBlock):
+    """Retain a reaped RV64 trap stack until reset."""
+    val _task = task
+
+@cfg(not(riscv64))
+pub fn sched_release_task_kernel_stack(task: TaskControlBlock):
+    """Release a reaped task's kernel stack back to the pool."""
+    _ = kstack_release_for_task(task.id.id)
+
 pub fn sched_release_task_address_space(task: TaskControlBlock):
-    """Release the user address space held by a task.
+    """Release the page tables of a task whose image is replaced. Its pages stay
+    lost on x86_64: the task may still run on them."""
+    _sched_give_back_address_space(task, false)
+
+fn _sched_give_back_address_space(task: TaskControlBlock, ended: bool):
+    """Release the user address space held by a task, and once the task has ended
+    also the pages of its image and stack.
 
     `destroy_user_address_space` owns only the physical root.  Reaping must
     not read nested isolation metadata merely to reconstruct an otherwise
@@ -616,23 +507,23 @@ pub fn sched_release_task_address_space(task: TaskControlBlock):
             return
         if task.address_space == 0u64 or task.address_space == 1u64:
             return
-        destroy_user_address_space(AddressSpace(
-            phys_root: task.address_space,
-            id: 0
-        ))
+        val space = AddressSpace(phys_root: task.address_space, id: 0)
+        if ended:
+            destroy_ended_user_address_space(space)
+        else:
+            destroy_user_address_space(space)
 
 # ============================================================================
 # Slot-scan helpers (shared by both task_mgmt and scheduler hub)
 # ============================================================================
 
+# The record is read in place. A name for it (`val task = tasks[i]`) would copy it with all
+# its parts, and the kernel never gets a copy back.
 pub fn _find_slot_in(tasks: [TaskControlBlock?], id: TaskId) -> i32:
     var i = 0
     while i < MAX_TASKS:
-        val tcb = tasks[i]
-        if tcb != nil:
-            val task = tcb
-            if task.id.id == id.id:
-                return i
+        if tasks[i] != nil and tasks[i].unwrap().id.id == id.id:
+            return i
         i = i + 1
     -1
 

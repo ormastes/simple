@@ -117,22 +117,36 @@ fn sf_cart_line(store: EnterpriseStore, tenant_id: text, cart_id: text, sku: tex
     (ev, qty, price)
 
 # sf_cart_count returns the number of currently-present lines (SKUs whose latest
-# event is an add).
+# event is an add). Single-pass fold over sf_cart_events.
 fn sf_cart_count(store: EnterpriseStore, tenant_id: text, cart_id: text) -> i64:
+    var latest_ev: Dict<text, text> = {}
+    val rows = store_rows(store, "sf_cart_events", "id, tenant_id, cart_id, event, sku, qty, price")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "cart_id") == cart_id:
+            latest_ev[sqlite_row_get(row, "sku")] = sqlite_row_get(row, "event")
     var n: i64 = 0
-    for sku in sf_cart_skus(store, tenant_id, cart_id):
-        if sf_cart_line(store, tenant_id, cart_id, sku).0 == "add":
+    for sku in latest_ev.keys():
+        if latest_ev[sku] == "add":
             n = n + 1
     n
 
 # sf_cart_total folds the current cart to its total in minor units:
-# sum of qty*price over present lines.
+# sum of qty*price over present lines. Single-pass fold over sf_cart_events.
 fn sf_cart_total(store: EnterpriseStore, tenant_id: text, cart_id: text) -> i64:
+    var latest_ev: Dict<text, text> = {}
+    var latest_qty: Dict<text, i64> = {}
+    var latest_price: Dict<text, i64> = {}
+    val rows = store_rows(store, "sf_cart_events", "id, tenant_id, cart_id, event, sku, qty, price")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "cart_id") == cart_id:
+            val sku = sqlite_row_get(row, "sku")
+            latest_ev[sku] = sqlite_row_get(row, "event")
+            latest_qty[sku] = int(sqlite_row_get(row, "qty"))
+            latest_price[sku] = int(sqlite_row_get(row, "price"))
     var total: i64 = 0
-    for sku in sf_cart_skus(store, tenant_id, cart_id):
-        val line = sf_cart_line(store, tenant_id, cart_id, sku)
-        if line.0 == "add":
-            total = total + line.1 * line.2
+    for sku in latest_ev.keys():
+        if latest_ev[sku] == "add":
+            total = total + latest_qty[sku] * latest_price[sku]
     total
 
 # sf_order_id_of returns the order id emitted for a cart (checkout mints

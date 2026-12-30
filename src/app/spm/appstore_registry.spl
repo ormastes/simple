@@ -1,0 +1,89 @@
+# reason: AppStore pagination exposes bounded page/per_page/total integers and optional prerelease CLI toggle
+#![allow(primitive_api)]
+# AppStore Registry & Catalog Projection.
+#
+# Shared backend powering `spm appstore`, Portal `/packages`, `/appstore`,
+# `/api/v1/packages`, and `/api/v1/appstore/catalog`. Merges built-in ecosystem
+# descriptors with registered durable store entries and enforces bounded
+# pagination (`<= 100`) and prerelease filtering.
+
+use app.spm.install_descriptor.{
+    SpmInstallDescriptor,
+    descriptor_to_json_value,
+    install_kind_to_text
+}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use app.spm.store_manager.{store_info, store_search}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+
+pub val APPSTORE_MAX_PAGE_SIZE: i64 = 100
+pub val APPSTORE_DEFAULT_PAGE_SIZE: i64 = 20
+
+pub struct AppStorePage:
+    items: [SpmInstallDescriptor]
+    total: i64
+    page: i64
+    per_page: i64
+
+pub fn clamp_page_size(per_page: i64) -> i64:
+    if per_page <= 0:
+        return APPSTORE_DEFAULT_PAGE_SIZE
+    if per_page > APPSTORE_MAX_PAGE_SIZE:
+        return APPSTORE_MAX_PAGE_SIZE
+    per_page
+
+pub fn appstore_search(
+    store_dir: text,
+    query: text,
+    kind_filter: text,
+    category_filter: text,
+    cli_pre_mode: SpmPrereleaseModeV1,
+    page: i64,
+    per_page: i64
+) -> AppStorePage:
+    val all = store_search(store_dir, query, kind_filter, category_filter, cli_pre_mode)
+    val eff_page = if page > 0: page else: 1
+    val eff_size = clamp_page_size(per_page)
+    val start = (eff_page - 1) * eff_size
+    var slice: [SpmInstallDescriptor] = []
+    if start < all.len():
+        val stop = if start + eff_size < all.len(): start + eff_size else: all.len()
+        var i = start
+        while i < stop:
+            slice.push(all[i])
+            i = i + 1
+    AppStorePage(items: slice, total: all.len(), page: eff_page, per_page: eff_size)
+
+pub fn appstore_get(store_dir: text, pkg_id: text) -> SpmInstallDescriptor?:
+    store_info(store_dir, pkg_id)
+
+pub fn appstore_catalog_json(result: AppStorePage) -> text:
+    var items_json: [JsonValue] = []
+    for d in result.items:
+        items_json.push(descriptor_to_json_value(d))
+    json_value_serialize(json_value_object_from([
+        ("schema", JsonValue.Str("simple-appstore-catalog/1")),
+        ("packages", JsonValue.Array(items_json)),
+        ("total", JsonValue.Int(result.total)),
+        ("page", JsonValue.Int(result.page)),
+        ("per_page", JsonValue.Int(result.per_page))
+    ]))
+
+pub fn appstore_package_json(desc: SpmInstallDescriptor) -> text:
+    json_value_serialize(descriptor_to_json_value(desc))
+
+pub fn appstore_catalog_sdn(result: AppStorePage) -> text:
+    var lines: [text] = [
+        "schema: simple-appstore-catalog/1",
+        "total: {result.total}",
+        "page: {result.page}",
+        "per_page: {result.per_page}",
+        "packages |pkg_id, version, kind, category, channel, display_name, install_hint|"
+    ]
+    for d in result.items:
+        lines.push("    {d.pkg_id}, {d.version}, {install_kind_to_text(d.kind)}, {d.appstore.category}, {d.channel}, \"{d.appstore.display_name}\", \"{d.appstore.install_hint}\"")
+    lines.join("\n") + "\n"
+
+export APPSTORE_MAX_PAGE_SIZE, APPSTORE_DEFAULT_PAGE_SIZE, AppStorePage
+export clamp_page_size, appstore_search, appstore_get
+export appstore_catalog_json, appstore_package_json, appstore_catalog_sdn

@@ -1,0 +1,45 @@
+# As a user running a program on the self-hosted command line, I expect its
+# words to reach rt_cli_get_args and its exit status to become the command's.
+#
+# @cover src/app/io/_CliCommands/run_commands.spl
+# @cover src/compiler/80.driver/driver_interpret_pipeline_v1.spl
+# doc/08_tracking/bug/interpreter_program_args_and_exit_unbound_2026-12-25.md
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set, file_write, file_delete}
+use app.io._CliCommands.run_commands.{cli_run_file, cli_run_code}
+use app.io._CliCommands.handler_commands.{cli_handle_run}
+
+# The run lane under test is the in-process one: no delegation to a seed.
+fn in_process():
+    env_set("SIMPLE_NO_BOOTSTRAP_DELEGATE", "1")
+    env_set("SIMPLE_MCDC_MODE", "off")
+
+describe "self-hosted run of a program that exits":
+    it "gives the program its words and returns its status":
+        in_process()
+        val path = "build/interpreted_program_exit_status_fixture.spl"
+        val src = "extern fn rt_cli_get_args() -> [text]\nextern fn rt_exit(code: i64)\nfn main():\n    val words = rt_cli_get_args()\n    if words.len() == 3 and words[1] == \"a\" and words[2] == \"b\":\n        rt_exit(42)\n    rt_exit(1)\n"
+        expect(file_write(path, src)).to_equal(true)
+        val status = cli_run_file(path, ["a", "b"], false, false)
+        file_delete(path)
+        expect(status).to_equal(42)
+
+    it "returns the status of a -c snippet":
+        in_process()
+        expect(cli_run_code("exit(5)", false, false)).to_equal(5)
+
+    it "keeps status 0 for a -c snippet that ends in an integer":
+        in_process()
+        expect(cli_run_code("3", false, false)).to_equal(0)
+        expect(cli_run_code("val x = 7\nx", false, false)).to_equal(0)
+        expect(cli_run_code("[1, 2, 3, 4].len()", false, false)).to_equal(0)
+
+    it "hands over a word with a space, an empty word and words that look like options":
+        in_process()
+        val path = "build/interpreted_program_words_fixture.spl"
+        val src = "extern fn rt_cli_get_args() -> [text]\nextern fn rt_exit(code: i64)\nfn main():\n    val words = rt_cli_get_args()\n    if words.len() != 5: rt_exit(100 + words.len())\n    if words[1] != \"two words\": rt_exit(1)\n    if words[2] != \"\": rt_exit(2)\n    if words[3] != \"--opt=1\": rt_exit(3)\n    if words[4] != \"--help\": rt_exit(4)\n    rt_exit(42)\n"
+        expect(file_write(path, src)).to_equal(true)
+        val status = cli_handle_run([path, "two words", "", "--opt=1", "--help"], false, false)
+        file_delete(path)
+        expect(status).to_equal(42)

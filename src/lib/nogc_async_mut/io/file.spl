@@ -66,6 +66,10 @@ struct FileStat:
 # ============================================================================
 
 fn errno_to_io_error(errno_neg: i64) -> IoError:
+    # The driver knows no errno for -1; it is not errno 1.
+    # Guard non-negative values and i64::MIN before negating.
+    if errno_neg == -1 or errno_neg >= 0 or errno_neg == -9223372036854775807 - 1:
+        return IoError(kind: IoErrorKind.Other, message: "the operation failed")
     val code = 0 - errno_neg
     if code == 2:
         IoError(kind: IoErrorKind.NotFound, message: "file not found")
@@ -110,6 +114,8 @@ class AsyncFile:
     fn read(driver: IoDriver, buf_size: i64, offset: i64) -> Result<text, IoError>:
         if self.fd < 0:
             return Err(IoError(kind: IoErrorKind.InvalidInput, message: "invalid file handle"))
+        if buf_size < 0 or offset < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "read size and offset must be non-negative"))
         val op_id = driver.submit_read(self.fd, buf_size, offset)
         driver.flush()
         val completions = driver.poll(64, 30000)
@@ -128,6 +134,8 @@ class AsyncFile:
     fn write(driver: IoDriver, data: text, offset: i64) -> Result<i64, IoError>:
         if self.fd < 0:
             return Err(IoError(kind: IoErrorKind.InvalidInput, message: "invalid file handle"))
+        if offset < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "write offset must be non-negative"))
         val op_id = driver.submit_write(self.fd, data, offset)
         complete_one(driver, op_id, 30000)
 
@@ -150,18 +158,38 @@ class AsyncFile:
 
     static fn read_all(driver: IoDriver, path: text) -> Result<text, IoError>:
         val file = AsyncFile.open(driver, path, O_RDONLY, 0)?
-        val stat_info: FileStat = stat(path)?
-        val data_result = file.read(driver, stat_info.size, 0)
         var f = file
-        f.close(driver)?
-        data_result
+        match stat(path):
+            case Err(e):
+                val _close_ignored = f.close(driver)
+                Err(e)
+            case Ok(stat_info):
+                if stat_info.is_dir:
+                    val _close_ignored = f.close(driver)
+                    return Err(IoError(kind: IoErrorKind.InvalidInput, message: "is a directory"))
+                if stat_info.size < 0:
+                    val _close_ignored = f.close(driver)
+                    return Err(IoError(kind: IoErrorKind.Other, message: "invalid file size"))
+                val data_result = f.read(driver, stat_info.size, 0)
+                val close_result = f.close(driver)
+                match data_result:
+                    case Err(e): Err(e)
+                    case Ok(data):
+                        match close_result:
+                            case Err(ce): Err(ce)
+                            case Ok(_): Ok(data)
 
     static fn write_all(driver: IoDriver, path: text, data: text) -> Result<i64, IoError>:
         val file = AsyncFile.open(driver, path, O_WRONLY + O_CREAT + O_TRUNC, DEFAULT_MODE)?
-        val write_result = file.write(driver, data, 0)
         var f = file
-        f.close(driver)?
-        write_result
+        val write_result = f.write(driver, data, 0)
+        val close_result = f.close(driver)
+        match write_result:
+            case Err(e): Err(e)
+            case Ok(written):
+                match close_result:
+                    case Err(ce): Err(ce)
+                    case Ok(_): Ok(written)
 
 # ============================================================================
 # stat (portable metadata subset)

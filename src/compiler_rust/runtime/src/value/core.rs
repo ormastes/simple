@@ -269,11 +269,11 @@ impl RuntimeValue {
             return Self((i as u64) << 3);
         };
         unsafe {
-            let ptr = std::alloc::alloc(layout) as *mut super::heap::HeapInt;
-            if ptr.is_null() {
-                return Self((i as u64) << 3);
-            }
+            let ptr = crate::oom::alloc("boxed integer", layout) as *mut super::heap::HeapInt;
             (*ptr).header = HeapHeader::new(HeapObjectType::Int, size as u32);
+            if !track_in_scope || super::collections::rt_allocation_owner_identity_v1() == 0 {
+                (*ptr).header.reserved |= super::heap::HeapFloat::FRESH_RELEASE_ALLOWED;
+            }
             (*ptr).value = i;
             let boxed = Self::from_heap_ptr(ptr as *mut HeapHeader);
             if track_in_scope {
@@ -321,13 +321,21 @@ impl RuntimeValue {
     /// Get the integer value (undefined behavior if not an int)
     #[inline]
     pub fn as_int(self) -> i64 {
-        // A wide value produced by `from_int` lives in a `HeapInt` leaf and
-        // carries TAG_HEAP, so the inline sign-extension below would return a
+        // Wide signed/unsigned values live in `HeapInt`/`HeapUInt` leaves and
+        // carry TAG_HEAP, so the inline sign-extension below would return a
         // raw POINTER. `heap_type()` is an O(1) registry lookup performed
         // BEFORE any dereference, so a stray i64 that happens to alias
         // TAG_HEAP is never dereferenced.
-        if let Some(value) = self.as_heap_i64() {
-            return value;
+        if self.tag() == tags::TAG_HEAP {
+            match self.heap_type() {
+                Some(HeapObjectType::Int) => {
+                    return unsafe { (*(self.as_heap_ptr() as *const super::heap::HeapInt)).value };
+                }
+                Some(HeapObjectType::UInt) => {
+                    return unsafe { (*(self.as_heap_ptr() as *const super::heap::HeapUInt)).value as i64 };
+                }
+                _ => {}
+            }
         }
         // Sign-extend from 61 bits
         (self.0 as i64) >> 3
@@ -356,12 +364,7 @@ impl RuntimeValue {
             }
         };
         unsafe {
-            let ptr = std::alloc::alloc(layout) as *mut super::heap::HeapFloat;
-            if ptr.is_null() {
-                // OOM: fall back to the legacy lossy inline form rather than crash.
-                let bits = f.to_bits();
-                return Self::from_tag_payload(tags::TAG_FLOAT, bits >> 3);
-            }
+            let ptr = crate::oom::alloc("boxed float", layout) as *mut super::heap::HeapFloat;
             (*ptr).header = super::heap::HeapHeader::new(HeapObjectType::Float, size as u32);
             if super::collections::rt_allocation_owner_identity_v1() == 0 {
                 (*ptr).header.reserved |= super::heap::HeapFloat::FRESH_RELEASE_ALLOWED;
@@ -400,6 +403,22 @@ impl RuntimeValue {
         if let Some(ptr) = self.as_heap_float_ptr() {
             return unsafe { (*ptr).value };
         }
+        let mut cur = self;
+        for _ in 0..32 {
+            let Some((uid, inner)) = cur.as_heap_unit() else {
+                break;
+            };
+            if (uid & super::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 {
+                break;
+            }
+            cur = inner;
+            if cur.tag() == tags::TAG_FLOAT {
+                return f64::from_bits(cur.payload() << 3);
+            }
+            if let Some(ptr) = cur.as_heap_float_ptr() {
+                return unsafe { (*ptr).value };
+            }
+        }
         // Defensive: not a float. Preserve the old inline interpretation.
         f64::from_bits(self.payload() << 3)
     }
@@ -413,11 +432,11 @@ impl RuntimeValue {
             return Self::NIL;
         };
         unsafe {
-            let ptr = std::alloc::alloc(layout) as *mut super::heap::HeapUInt;
-            if ptr.is_null() {
-                return Self::NIL;
-            }
+            let ptr = crate::oom::alloc("boxed integer", layout) as *mut super::heap::HeapUInt;
             (*ptr).header = HeapHeader::new(HeapObjectType::UInt, size as u32);
+            if super::collections::rt_allocation_owner_identity_v1() == 0 {
+                (*ptr).header.reserved |= super::heap::HeapFloat::FRESH_RELEASE_ALLOWED;
+            }
             (*ptr).value = value;
             super::collections::track_transient_heap(Self::from_heap_ptr(ptr as *mut HeapHeader))
         }
@@ -427,6 +446,30 @@ impl RuntimeValue {
     pub fn as_heap_u64(self) -> Option<u64> {
         if matches!(self.heap_type(), Some(HeapObjectType::UInt)) {
             Some(unsafe { (*(self.as_heap_ptr() as *const super::heap::HeapUInt)).value })
+        } else {
+            None
+        }
+    }
+
+    pub fn from_unit(unit_type_id: u64, inner_tagged_val: Self) -> Self {
+        let size = std::mem::size_of::<super::heap::HeapUnit>();
+        let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) else {
+            return Self::NIL;
+        };
+        unsafe {
+            let ptr = crate::oom::alloc("boxed unit", layout) as *mut super::heap::HeapUnit;
+            (*ptr).header = HeapHeader::new(HeapObjectType::Unit, size as u32);
+            (*ptr).unit_type_id = unit_type_id;
+            (*ptr).inner_tagged_val = inner_tagged_val;
+            super::collections::track_transient_heap(Self::from_heap_ptr(ptr as *mut HeapHeader))
+        }
+    }
+
+    #[inline]
+    pub fn as_heap_unit(self) -> Option<(u64, Self)> {
+        if matches!(self.heap_type(), Some(HeapObjectType::Unit)) {
+            let ptr = self.as_heap_ptr() as *const super::heap::HeapUnit;
+            Some(unsafe { ((*ptr).unit_type_id, (*ptr).inner_tagged_val) })
         } else {
             None
         }
@@ -625,13 +668,24 @@ impl RuntimeValue {
         if let Some(value) = self.as_heap_u64() {
             return value != 0;
         }
+        if let Some(value) = self.as_heap_i64() {
+            return value != 0;
+        }
         match self.tag() {
             tags::TAG_INT => self.as_int() != 0,
             tags::TAG_FLOAT => self.as_float() != 0.0,
             tags::TAG_SPECIAL => self.payload() == tags::SPECIAL_TRUE,
             tags::TAG_HEAP => {
+                if self.heap_type() == Some(HeapObjectType::String) {
+                    return super::collections::rt_string_len(self) > 0;
+                }
+                if let Some((uid, inner)) = self.as_heap_unit() {
+                    if (uid & super::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 {
+                        return true;
+                    }
+                    return inner.truthy();
+                }
                 // Heap objects are truthy if they exist
-                // For arrays/strings, should check if empty
                 !self.as_heap_ptr().is_null()
             }
             _ => false,
@@ -663,49 +717,69 @@ impl RuntimeValue {
     /// handle, or owned-region move is available. `Option` preserves the
     /// distinction between a valid NIL input and rejection.
     pub fn clone_for_isolated_thread(self) -> Option<Self> {
-        self.clone_for_isolated_thread_depth(0)
+        self.clone_for_isolated_thread_into(&mut Vec::new())
+    }
+
+    /// [`Self::clone_for_isolated_thread`], appending every heap object it
+    /// allocated to `created`. A refused copy frees its own partial graph.
+    pub(crate) fn clone_for_isolated_thread_into(self, created: &mut Vec<Self>) -> Option<Self> {
+        let first = created.len();
+        let copy = self.clone_for_isolated_thread_depth(0, created);
+        if copy.is_none() {
+            created.drain(first..).for_each(super::collections::free_transient_heap);
+        }
+        copy
     }
 
     /// Depth-bounded worker for [`Self::clone_for_isolated_thread`]: object
     /// graphs may contain reference cycles, and an unbounded recursive copy
     /// would overflow the stack. The bound is generous for real configs and
     /// far below any stack danger; exceeding it fails the spawn closed.
-    fn clone_for_isolated_thread_depth(self, depth: u32) -> Option<Self> {
+    fn clone_for_isolated_thread_depth(self, depth: u32, created: &mut Vec<Self>) -> Option<Self> {
         const MAX_ISOLATED_CLONE_DEPTH: u32 = 64;
         if depth > MAX_ISOLATED_CLONE_DEPTH {
             return None;
         }
-        match self.tag() {
-            tags::TAG_INT | tags::TAG_FLOAT | tags::TAG_SPECIAL => Some(self),
+        let copy = match self.tag() {
+            tags::TAG_INT | tags::TAG_FLOAT | tags::TAG_SPECIAL => return Some(self),
             tags::TAG_HEAP => match super::heap::registered_heap_type(self) {
-                Some(HeapObjectType::Channel) => Some(self),
+                Some(HeapObjectType::Channel) => return Some(self),
                 // Immutable leaves: copy the bytes/value into a fresh heap
                 // object so the child's copy outlives the parent's original.
+                // Allocate only AFTER with_typed_ptr returns: it holds the
+                // registry shard lock, and registering a copy that hashes to
+                // the same shard would deadlock on it.
                 Some(HeapObjectType::String) => {
                     super::heap::with_typed_ptr::<super::collections::RuntimeString, _>(
                         self,
                         HeapObjectType::String,
-                        |ptr| unsafe {
-                            let bytes = (*ptr).as_bytes();
-                            super::collections::rt_string_new(bytes.as_ptr(), bytes.len() as u64)
-                        },
+                        |ptr| unsafe { (*ptr).as_bytes().to_vec() },
                     )
+                    .map(|bytes| super::collections::rt_string_new(bytes.as_ptr(), bytes.len() as u64))
                 }
                 Some(HeapObjectType::Float) => super::heap::with_typed_ptr::<super::heap::HeapFloat, _>(
                     self,
                     HeapObjectType::Float,
-                    |ptr| unsafe { RuntimeValue::from_float((*ptr).value) },
-                ),
+                    |ptr| unsafe { (*ptr).value },
+                )
+                .map(RuntimeValue::from_float),
                 Some(HeapObjectType::UInt) => super::heap::with_typed_ptr::<super::heap::HeapUInt, _>(
                     self,
                     HeapObjectType::UInt,
-                    |ptr| unsafe { RuntimeValue::from_u64((*ptr).value) },
-                ),
+                    |ptr| unsafe { (*ptr).value },
+                )
+                .map(RuntimeValue::from_u64),
                 Some(HeapObjectType::Int) => super::heap::with_typed_ptr::<super::heap::HeapInt, _>(
                     self,
                     HeapObjectType::Int,
-                    |ptr| unsafe { RuntimeValue::from_int((*ptr).value) },
-                ),
+                    |ptr| unsafe { (*ptr).value },
+                )
+                .map(RuntimeValue::from_int),
+                Some(HeapObjectType::Unit) => {
+                    let (uid, inner) = self.as_heap_unit()?;
+                    let cloned_inner = inner.clone_for_isolated_thread_depth(depth + 1, created)?;
+                    Some(RuntimeValue::from_unit(uid, cloned_inner))
+                }
                 // Class/struct instances: a fresh object with the same class
                 // identity and every field independently cloned. A field that
                 // cannot be cloned (mutable container, cycle past the depth
@@ -727,8 +801,10 @@ impl RuntimeValue {
                     if !copy.is_heap() {
                         return None;
                     }
+                    // Listed before its fields: one of them may be refused.
+                    created.push(copy);
                     for (index, field) in fields.into_iter().enumerate() {
-                        let Some(cloned_field) = field.clone_for_isolated_thread_depth(depth + 1)
+                        let Some(cloned_field) = field.clone_for_isolated_thread_depth(depth + 1, created)
                         else {
                             return None;
                         };
@@ -736,7 +812,7 @@ impl RuntimeValue {
                             return None;
                         }
                     }
-                    Some(copy)
+                    return Some(copy);
                 }
                 // Enum values: same enum identity, payload cloned recursively.
                 Some(HeapObjectType::Enum) => {
@@ -748,7 +824,7 @@ impl RuntimeValue {
                                 ((*ptr).enum_id, (*ptr).discriminant, (*ptr).payload, (*ptr).header.reserved)
                             },
                         )?;
-                    let cloned_payload = payload.clone_for_isolated_thread_depth(depth + 1)?;
+                    let cloned_payload = payload.clone_for_isolated_thread_depth(depth + 1, created)?;
                     Some(super::objects::enum_new_with_flags(
                         enum_id,
                         discriminant,
@@ -759,7 +835,11 @@ impl RuntimeValue {
                 _ => None,
             },
             _ => None,
+        }?;
+        if copy.is_heap() {
+            created.push(copy);
         }
+        Some(copy)
     }
 
     /// Get a string representation of this value's type
@@ -813,6 +893,7 @@ impl RuntimeValue {
                 Some(HeapObjectType::Float) => "float",
                 Some(HeapObjectType::UInt) => "int",
                 Some(HeapObjectType::Int) => "int",
+                Some(HeapObjectType::Unit) => "unit",
                 None => "null",
             },
             _ => "unknown",
@@ -872,6 +953,7 @@ impl RuntimeValue {
                 Some(HeapObjectType::Float) => ValueKind::Float,
                 Some(HeapObjectType::UInt) => ValueKind::Int,
                 Some(HeapObjectType::Int) => ValueKind::Int,
+                Some(HeapObjectType::Unit) => ValueKind::Object,
                 None => ValueKind::Nil,
             },
             _ => ValueKind::Nil,

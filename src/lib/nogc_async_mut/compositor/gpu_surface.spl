@@ -28,6 +28,16 @@ fn bytes_per_pixel(format: SurfaceFormat) -> i64:
         SurfaceFormat.RGBA8: 4
         SurfaceFormat.RGB565: 2
 
+val COMPOSITOR_MAX_SURFACE_DIM: i64 = 16384
+val COMPOSITOR_MAX_SURFACE_PIXELS: i64 = 67108864
+
+fn _valid_surface_dims(width: i64, height: i64) -> bool:
+    if width <= 0 or height <= 0:
+        return false
+    if width > COMPOSITOR_MAX_SURFACE_DIM or height > COMPOSITOR_MAX_SURFACE_DIM:
+        return false
+    width <= COMPOSITOR_MAX_SURFACE_PIXELS / height
+
 # ---------------------------------------------------------------------------
 # GpuSurface — a single GPU-backed render target.
 # ---------------------------------------------------------------------------
@@ -43,7 +53,9 @@ class GpuSurface:
     pixels: List<i64>
 
     static fn create(id: i64, width: i64, height: i64, format: SurfaceFormat) -> GpuSurface:
-        val size = width * height
+        val safe_w = if _valid_surface_dims(width, height): width else: 0
+        val safe_h = if _valid_surface_dims(width, height): height else: 0
+        val size = safe_w * safe_h
         var px = List<i64>.new()
         var i = 0
         while i < size:
@@ -51,11 +63,11 @@ class GpuSurface:
             i = i + 1
         GpuSurface(
             id: id,
-            width: width,
-            height: height,
+            width: safe_w,
+            height: safe_h,
             format: format,
             texture_id: id,
-            is_valid: true,
+            is_valid: safe_w > 0 and safe_h > 0,
             generation: 0,
             pixels: px
         )
@@ -92,19 +104,20 @@ class SurfacePool:
     max_surfaces: i64
 
     static fn new(max_surfaces: i64) -> SurfacePool:
+        val cap = if max_surfaces < 0: 0 else: max_surfaces
         SurfacePool(
             surfaces: List<GpuSurface>.new(),
             next_id: 1,
-            max_surfaces: max_surfaces
+            max_surfaces: cap
         )
 
     # Create a new GPU surface with the given dimensions and format.
-    # Returns nil if pool is exhausted or dimensions are invalid.
+    # Returns None if pool is exhausted or dimensions are invalid.
     me create_surface(width: i64, height: i64, format: SurfaceFormat) -> GpuSurface?:
         if self.surfaces.len() >= self.max_surfaces:
             return None
 
-        if width <= 0 or height <= 0:
+        if not _valid_surface_dims(width, height):
             return None
 
         val id = self.next_id
@@ -117,7 +130,7 @@ class SurfacePool:
     # Resize an existing surface by ID. Invalidates old content.
     # Returns true on success, false if surface not found or invalid dimensions.
     me resize_surface(surface_id: i64, width: i64, height: i64) -> bool:
-        if width <= 0 or height <= 0:
+        if not _valid_surface_dims(width, height):
             return false
 
         for surface in self.surfaces:
@@ -153,7 +166,7 @@ class SurfacePool:
             if surface.id == surface_id:
                 if surface.is_valid:
                     return surface
-        nil
+        None
 
     # Reclaim surfaces that are no longer valid.
     me reclaim_unused():
@@ -189,13 +202,15 @@ class SurfacePool:
         true
 
     # Create a new swapchain with front and back surfaces.
-    # Returns nil if surface creation fails.
+    # Returns None if surface creation fails. Releases front if back fails.
     me create_swapchain(width: i64, height: i64) -> Swapchain?:
         val front = self.create_surface(width, height, SurfaceFormat.BGRA8)
         if not front.?:
             return None
         val back = self.create_surface(width, height, SurfaceFormat.BGRA8)
         if not back.?:
+            if val f = front:
+                self.destroy_surface(f.id)
             return None
 
         if val f = front:
@@ -207,7 +222,7 @@ class SurfacePool:
                     height: height
                 )
                 return sc
-        nil
+        None
 
 # ---------------------------------------------------------------------------
 # Swapchain — double-buffered presentation surface.
@@ -232,8 +247,11 @@ fn calculate_surface_memory(width: i64, height: i64, format: SurfaceFormat) -> i
 
 # Check if a surface fits within a maximum memory budget (in bytes).
 fn surface_fits_budget(width: i64, height: i64, format: SurfaceFormat, budget_bytes: i64) -> bool:
-    val needed = calculate_surface_memory(width, height, format)
-    needed <= budget_bytes
+    if width <= 0 or height <= 0 or budget_bytes < 0:
+        return false
+    val bpp = bytes_per_pixel(format)
+    val max_pixels = budget_bytes / bpp
+    width <= max_pixels / height
 
 # Format a surface description as text.
 fn describe_surface(surface: GpuSurface) -> text:

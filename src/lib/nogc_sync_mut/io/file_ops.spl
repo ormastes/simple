@@ -32,6 +32,8 @@ use std.nogc_sync_mut.io.secure_temp_dir.{
 # definitions and re-exporting keeps every historical caller working.
 export use std.nogc_async_mut.io.file_meta.{file_exists, file_size, file_size_raw, file_modified_time}
 export use std.nogc_sync_mut.sffi.file_hash.{file_hash_sha256}
+export use std.nogc_sync_mut.io_runtime.{file_write, file_rename}
+export use std.nogc_sync_mut.sffi.io.{dir_create_all, file_remove, file_lock, file_unlock, file_mmap_read_bytes}
 @unsafe(reason: "legacy UTF-8 replacement provider owns create mode and empty-write semantics", capabilities: [ffi])
 extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
 @unsafe(reason: "raw nullable mmap byte-array ABI; nil means mapping or read failure", capabilities: [ffi])
@@ -94,17 +96,20 @@ pub fn file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> Result
     val bytes = file_read_regular_no_follow_bounded_bytes(path, max_bytes)?
     io_legacy_utf8(bytes)
 
-@representation_boundary(kind: "ffi", reason: "Decode bounded no-follow byte-array return using the last-failure arm code", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _finish_bounded_no_follow_bytes(content: [u8]?, label: text) -> Result<[u8], text>:
-    if content.?:
-        val value = content.unwrap()
-        if value.len() < 0:
-            if _read_no_follow_failure_code() == 100:
-                return Ok([])
-            return Err("{label} returned nil ({_read_no_follow_failure_name()})")
-        return Ok(value)
+@representation_boundary(kind: "ffi", reason: "Decode bounded no-follow byte-array failure using the last-failure arm code without copying secret byte buffers", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _finish_bounded_no_follow_bytes_nil(label: text) -> Result<[u8], text>:
     if _read_no_follow_failure_code() == 100:
-        return Ok([])
+        # Bind to a typed [u8] slot so native codegen emits a packed byte array
+        # (RT_CORE_ARRAY_FLAG_BYTES) rather than an untyped rt_array_new(0).
+        val empty_bytes: [u8] = []
+        return Ok(empty_bytes)
+    Err("{label} returned nil ({_read_no_follow_failure_name()})")
+
+@representation_boundary(kind: "ffi", reason: "Decode bounded no-follow byte-array error using the last-failure arm code", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _finish_bounded_no_follow_bytes_err(label: text) -> Result<[u8], text>:
+    if _read_no_follow_failure_code() == 100:
+        val empty_bytes: [u8] = []
+        return Ok(empty_bytes)
     Err("{label} failed ({_read_no_follow_failure_name()})")
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_read_regular_no_follow_bounded_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -115,7 +120,13 @@ pub fn file_read_regular_no_follow_bounded_bytes(path: text, max_bytes: i64) -> 
     var content: [u8]? = None
     unsafe(capabilities: [ffi]):
         content = rt_file_read_regular_no_follow_bounded_bytes(host_path_native(path), max_bytes)
-    _finish_bounded_no_follow_bytes(content, "regular no-follow bounded file read ({path})")
+    # Use is_some(), not `.?`: rt_is_present is false for a valid 0-byte [u8],
+    # which would discard the runtime-born packed byte array for empty files.
+    if content.is_some():
+        if content.unwrap().len() < 0:
+            return _finish_bounded_no_follow_bytes_nil("regular no-follow bounded file read ({path})")
+        return Ok(content.unwrap())
+    _finish_bounded_no_follow_bytes_err("regular no-follow bounded file read ({path})")
 
 @unsafe(reason: "tagged-text root-owned no-follow directory authority check; contract: 1 valid, 0 refused", capabilities: [ffi])
 extern fn rt_dir_is_root_owned_no_follow_tagged_v1(path: text) -> i64
@@ -141,7 +152,11 @@ pub fn file_read_root_owned_no_follow_bounded_bytes(path: text, max_bytes: i64) 
     var content: [u8]? = None
     unsafe(capabilities: [ffi]):
         content = rt_file_read_root_owned_no_follow_bounded_tagged_v1(host_path_native(path), max_bytes)
-    _finish_bounded_no_follow_bytes(content, "root-owned no-follow bounded file read ({path})")
+    if content.is_some():
+        if content.unwrap().len() < 0:
+            return _finish_bounded_no_follow_bytes_nil("root-owned no-follow bounded file read ({path})")
+        return Ok(content.unwrap())
+    _finish_bounded_no_follow_bytes_err("root-owned no-follow bounded file read ({path})")
 
 @representation_boundary(kind: "ffi", reason: "Root-owned no-follow bounded UTF-8 text read", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 # @allow(primitive_api) reason: explicit byte ceiling on a root-owned POSIX record read
@@ -184,22 +199,6 @@ fn _read_no_follow_failure_name() -> text:
     elif code == 9: "read failed"
     elif code == 10: "content is not valid utf-8"
     else: "arm {code}"
-
-# reason positional io file_ops API
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_write", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn file_write(path: text, content: text) -> bool:
-    # Preserve unlink/create, 0644-with-umask, partial-count, and empty-write
-    # semantics of this legacy UTF-8 provider. Admission precedes unlink.
-    val codec = match file_default_text_codec():
-        case Ok(item): item
-        case Err(_): return false
-    match file_session_encode(content, codec, 0):
-        case Err(_): return false
-        case Ok(_): ()
-    file_delete(path)
-    unsafe(capabilities: [ffi]):
-        rt_file_write_text_at(host_path_native(path), 0, content) >= 0
-
 
 # Index of the last path separator, or -1. `\` separates only on a Windows
 # host or in a Windows-shaped path (drive letter `X:` or a `\\` prefix); on
@@ -316,6 +315,19 @@ fn _atomic_write_text_target(target: text, content: text) -> Result<(), TextIoEr
             return Ok(())
     written
 
+# Durable atomic text write: stage beside the target (resolving symlinks via
+# _atomic_write_target and refusing dangling/looping links), fsync the staged
+# file, and atomically rename over the target. NEVER falls back to an in-place
+# non-atomic rewrite when staging or rename is refused (EPERM/EACCES/EROFS/
+# EBUSY/EXDEV): crash-safe callers such as PureDatabase checkpoints must see
+# failure rather than an unsynced in-place overwrite.
+pub fn file_atomic_write_text_durable(link_path: text, content: text) -> Result<(), TextIoError>:
+    _atomic_fallback_word = 0
+    val resolved = _atomic_write_target(link_path)
+    if resolved.is_none():
+        return Err(TextIoError.Io("atomic file write refused unresolved link target: {link_path}"))
+    file_atomic_write_encoded_text(resolved.unwrap(), content, utf8_format())
+
 # Durable variant of the atomic byte write: stage beside the target, fsync the
 # staged bytes, then rename over the target. A rename failure (target is a
 # directory, cross-device link, busy replacement) reports false and removes
@@ -401,6 +413,8 @@ extern fn rt_file_apply_under_root_mode_tagged_v1(root: text, rel: text, mode: i
 @representation_boundary(kind: "ffi", reason: "Root-relative staging permission verification", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 # @allow(primitive_api) reason: The rooted permission provider receives the validated numeric archive mode bits.
 pub fn file_apply_staged_mode_under_root(root: text, rel: text, mode: i64) -> Result<StagedFileMode, text>:
+    if root == "" or rel == "" or root.contains("\0") or rel.contains("\0"):
+        return Err("Staged file mode requires non-empty NUL-free paths")
     if mode < 0 or mode > 511:
         return Err("Staged file mode requires ordinary permission bits")
     val status = unsafe(capabilities: [ffi]):
@@ -640,7 +654,9 @@ pub fn package_chmod(path: text, mode: i32) -> i32:
         rt_package_chmod(host_path_native(path), mode)
 
 fn secure_temp_dir(parent: text, prefix: text) -> Result<text, text>:
-    if parent == "" or prefix == "" or prefix.contains("/") or prefix.contains("\\"):
+    if (parent == "" or prefix == "" or prefix == "." or prefix == ".." or
+            parent.contains("\0") or prefix.contains("\0") or
+            prefix.contains("/") or prefix.contains("\\")):
         return Err("secure temporary directory requires a parent and a leaf-name prefix")
     val path = secure_temp_dir_raw(parent, prefix)
     # `.len() <= 0`, not `== ""`. rt_secure_temp_dir signals every failure by
@@ -692,10 +708,7 @@ fn file_stat(path: text) -> i64:
     unsafe(capabilities: [ffi]):
         rt_file_stat(host_path_native(path))
 
-fn file_remove(path: text) -> bool:
-    file_delete(path)
-
-fn file_read_lines(path: text) -> Result<[text], text>:
+pub fn file_read_lines(path: text) -> Result<[text], text>:
     match read_file_text_result(path):
         Ok(content):
             if content.len() == 0:
@@ -703,20 +716,6 @@ fn file_read_lines(path: text) -> Result<[text], text>:
             else:
                 Ok(content.split("\n"))
         Err(error): Err(error)
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_lock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn file_lock(path: text, timeout_secs: i64) -> i64:
-    var handle: i64 = -1
-    unsafe(capabilities: [ffi]):
-        handle = rt_file_lock(host_path_native(path), timeout_secs)
-    handle
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_unlock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn file_unlock(handle: i64) -> bool:
-    var released = false
-    unsafe(capabilities: [ffi]):
-        released = rt_file_unlock(handle)
-    released
 
 # --- Memory-Mapped File I/O (SFFI wrappers) ---
 
@@ -731,27 +730,6 @@ fn file_mmap_read_text(path: text) -> text:
     # Legacy UTF-8 contract uses the authoritative byte ingress. The existing
     # byte provider is read-backed too; no raw text mmap bypass remains here.
     read_file_text(path)
-
-# `rt_file_mmap_read_bytes` is declared `[i64]?`: nil means mapping or read
-# failure (missing/unreadable path). The seed interpreter returns nil too (it
-# no longer raises), so the provider's nullable failure state is preserved as
-# Result.Err in every lane. A valid empty mapping remains Ok([]). The empty-path
-# and file_exists checks below are an early fail-closed rejection through the
-# typed `file_exists` alias (not a fresh raw `rt_*` call site); they do not
-# fabricate bytes, and a path that exists still goes to the provider.
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_mmap_read_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn file_mmap_read_bytes(path: text) -> Result<[i64], text>:
-    if path == "":
-        return Err("file mmap read requires a non-empty path")
-    if not file_exists(path):
-        return Err("file mmap read failed: {path}")
-    var bytes: [i64]? = None
-    unsafe(capabilities: [ffi]):
-        bytes = rt_file_mmap_read_bytes(host_path_native(path))
-    if bytes.is_none():
-        Err("file mmap read failed: {path}")
-    else:
-        Ok(bytes ?? [])
 
 # --- Offset-based File I/O ---
 
@@ -770,7 +748,8 @@ fn file_read_text_at(path: text, offset: i64, size: i64) -> Result<text, text>:
         case Err(error): Err(io_text_error_message(error))
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_write_text_at", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn file_write_text_at(path: text, offset: i64, data: text) -> i64:
+@allow(primitive_api)  # reason: byte offset and byte count of the positioned-write ABI
+pub fn file_write_text_at(path: text, offset: i64, data: text) -> i64:
     # The old provider opens O_WRONLY|O_CREAT with mode 0644 (subject to
     # umask), preserves existing contents outside the write, and returns 0
     # before open for empty payloads. Retain that exact compatibility contract
@@ -785,14 +764,16 @@ fn file_write_text_at(path: text, offset: i64, data: text) -> i64:
         rt_file_write_text_at(host_path_native(path), offset, data)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_fsync", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn file_fsync(path: text) -> bool:
+@allow(primitive_api)  # success flag, like the other file operations of this module
+pub fn file_fsync(path: text) -> bool:
     var synced = false
     unsafe(capabilities: [ffi]):
         synced = rt_file_fsync(host_path_native(path))
     synced
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in directory_fsync", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn directory_fsync(path: text) -> bool:
+@allow(primitive_api)  # success flag, like the other file operations of this module
+pub fn directory_fsync(path: text) -> bool:
     # A successful regular-file flush is not a directory-entry barrier. Reject
     # static symlinks/junctions too. This predicate plus open still requires a
     # trusted directory tree; it does not promise race-proof handle-relative IO.
@@ -832,6 +813,8 @@ fn file_mmap(path: text, size: i64, offset: i64, readonly: bool) -> i64:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_munmap", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
 fn file_munmap(addr: i64, size: i64) -> bool:
     # Unmap a memory-mapped file region.
+    if addr == 0 or size <= 0:
+        return false
     unsafe(capabilities: [ffi, raw_ptr]):
         rt_munmap(addr, size)
 
@@ -839,6 +822,8 @@ fn file_munmap(addr: i64, size: i64) -> bool:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_madvise", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
 fn file_madvise(addr: i64, size: i64, advice: i64) -> bool:
     # Give advice about memory access patterns.
+    if addr == 0 or size <= 0:
+        return false
     unsafe(capabilities: [ffi, raw_ptr]):
         rt_madvise(addr, size, advice)
 
@@ -846,18 +831,10 @@ fn file_madvise(addr: i64, size: i64, advice: i64) -> bool:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_msync", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
 fn file_msync(addr: i64, size: i64) -> bool:
     # Synchronize mapped memory with file on disk.
+    if addr == 0 or size <= 0:
+        return false
     unsafe(capabilities: [ffi, raw_ptr]):
         rt_msync(addr, size)
-
-# --- Additional File Functions ---
-
-use std.nogc_sync_mut.io_runtime.{rename_path}
-
-fn file_rename(src: text, dst: text) -> bool:
-    # rename-only contract via a uniquely-named forwarder: dodges the
-    # flattened-unit `file_rename` alias collision that left
-    # `runtime_file_rename` undefined under the seed compile lane.
-    rename_path(src, dst)
 
 # --- Internal helpers (need extern fns) ---
 

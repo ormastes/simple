@@ -6,7 +6,7 @@
 
 use std.spec.*
 use std.spec.step
-use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1, OptionShapeSeverityVerdictV1, option_shape_severity_verdict_v1}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1, collect_module_fn_value_receipt_v1, OptionShapeSeverityVerdictV1, option_shape_severity_verdict_v1}
 use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
 use compiler.hir.hir.*
 use compiler.common.diagnostics.span.{Span}
@@ -257,3 +257,50 @@ describe "driver typecheck escalates the unguarded Option assignment class":
         # @req REQ-SSPEC-UNIT
         step("verify the unguarded T? -> T assignment diagnostic is never downgraded by Advisory")
         expect(is_mandatory_verdict(option_shape_severity_verdict_v1("[typecheck] m: E-OPTION-UNGUARDED-ASSIGN: optional value assigned without a guard"))).to_equal(true)
+
+describe "default Advisory fn-value gate escalates Option method and default mismatches":
+    it "collect_module_fn_value_receipt_v1 rejects non-optional unwrap_or and mismatched Option/Result defaults":
+        # @req REQ-SSPEC-UNIT
+        step("drive non-optional unwrap_or, mismatched Option.unwrap_or, mismatched Result.unwrap_or, and valid Option.unwrap_or through collect_module_fn_value_receipt_v1")
+        val sp = Span.empty()
+        val i_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val opt_ty = HirType(kind: HirTypeKind.Optional(i_ty), span: sp)
+        val str_ty = HirType(kind: HirTypeKind.Str, span: sp)
+        val res_ty = HirType(kind: HirTypeKind.Result(i_ty, str_ty), span: sp)
+        val int6 = HirExpr(kind: HirExprKind.IntLit(6, None), has_type_: true, type_: i_ty, span: sp)
+        val opt6 = HirExpr(kind: HirExprKind.ExistsCheck(int6), has_type_: false, type_: opt_ty, span: sp)
+        val int_arg = HirCallArg(name: nil, value: HirExpr(kind: HirExprKind.IntLit(9, None), has_type_: true, type_: i_ty, span: sp), span: sp)
+        val str_arg = HirCallArg(name: nil, value: HirExpr(kind: HirExprKind.StringLit("bad", nil), has_type_: true, type_: str_ty, span: sp), span: sp)
+
+        val bad_recv_expr = HirExpr(kind: HirExprKind.MethodCall(int6, "unwrap_or", [int_arg], MethodResolution.Unresolved), has_type_: false, type_: i_ty, span: sp)
+        val bad_recv_rec = collect_module_fn_value_receipt_v1("fn_val_bad_recv", opt_driver_mod_single("f1", i_ty, bad_recv_expr, sp))
+        expect(bad_recv_rec.errors.len()).to_equal(1)
+        expect(bad_recv_rec.errors[0]).to_contain("Option method 'unwrap_or' requires an optional receiver; found 'i64'")
+
+        val bad_def_expr = HirExpr(kind: HirExprKind.MethodCall(opt6, "unwrap_or", [str_arg], MethodResolution.Unresolved), has_type_: false, type_: i_ty, span: sp)
+        val bad_def_rec = collect_module_fn_value_receipt_v1("fn_val_bad_def", opt_driver_mod_single("f2", i_ty, bad_def_expr, sp))
+        expect(bad_def_rec.errors.len()).to_equal(1)
+        expect(bad_def_rec.errors[0]).to_contain("Option method 'unwrap_or' default argument type mismatch")
+
+        val ok_expr = HirExpr(kind: HirExprKind.MethodCall(opt6, "unwrap_or", [int_arg], MethodResolution.Unresolved), has_type_: false, type_: i_ty, span: sp)
+        val ok_rec = collect_module_fn_value_receipt_v1("fn_val_ok_opt", opt_driver_mod_single("f3", i_ty, ok_expr, sp))
+        expect(ok_rec.errors.len()).to_equal(0)
+
+        var s_res = SymbolTable.new()
+        val r_sym = s_res.define("r", SymbolKind.Parameter, Some(res_ty), sp, Visibility.Private, false, Some("res_mod"))
+        val rf_sym = s_res.define("use_res", SymbolKind.Function, Some(i_ty), sp, Visibility.Public, false, Some("res_mod"))
+        val r_ref = HirExpr(kind: HirExprKind.NamedVar(r_sym, "r"), has_type_: true, type_: res_ty, span: sp)
+        val bad_res_call = HirExpr(kind: HirExprKind.MethodCall(r_ref, "unwrap_or", [str_arg], MethodResolution.Unresolved), has_type_: false, type_: i_ty, span: sp)
+        val nil_expr = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: i_ty, span: sp)
+        var res_funcs: Dict<SymbolId, HirFunction> = {}
+        res_funcs[rf_sym] = opt_driver_fn(rf_sym, "use_res", [HirParam(symbol: r_sym, name: "r", type_: res_ty, has_default: false, default: nil_expr, span: sp, is_mutable: false)], i_ty, bad_res_call, sp)
+        val res_mod = HirModule(name: "res_mod", path: "res_mod.spl", imports: [],
+            exports: [], domain_blocks: [], symbols: s_res,
+            functions: res_funcs, gpu_function_targets: {},
+            gpu_function_backend_orders: {}, classes: {}, structs: {}, enums: {},
+            bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [],
+            aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [],
+            types: [], extend_enums: [])
+        val bad_res_rec = collect_module_fn_value_receipt_v1("res_mod", res_mod)
+        expect(bad_res_rec.errors.len()).to_equal(1)
+        expect(bad_res_rec.errors[0]).to_contain("Result method 'unwrap_or' default argument type mismatch")

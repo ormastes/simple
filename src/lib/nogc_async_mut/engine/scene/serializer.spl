@@ -28,11 +28,28 @@ fn serialize_scene(store: NodeStore) -> text:
         i = i + 1
     parts.join("\n")
 
+val MAX_SCENE_NODES: i64 = 65536
+
+fn _sanitize_sdn_field(s: text, strip_comma: bool) -> text:
+    """Strip CR/LF (and optionally commas) to prevent SDN line/section injection."""
+    var parts: [text] = []
+    var i = 0
+    while i < s.len():
+        val ch = s.char_at(i)
+        if ch == "\n" or ch == "\r":
+            pass_dn
+        elif strip_comma and ch == ",":
+            pass_dn
+        else:
+            parts.push(ch)
+        i = i + 1
+    parts.join("")
+
 fn _serialize_node(node: Node2D, slot: i64) -> text:
     """Serialize a single Node2D to SDN section text."""
     var parts: [text] = []
     parts.push("[node.{slot}]")
-    parts.push("name = {node.name}")
+    parts.push("name = {_sanitize_sdn_field(node.name, false)}")
     # Parent: use raw index, -1 for no parent
     var parent_idx = -1
     if node.parent.is_valid():
@@ -53,7 +70,12 @@ fn _serialize_node(node: Node2D, slot: i64) -> text:
     else:
         parts.push("active = false")
     # Tags as comma-separated
-    val tags_str = node.tags.join(",")
+    var safe_tags: [text] = []
+    var ti = 0
+    while ti < node.tags.len():
+        safe_tags.push(_sanitize_sdn_field(node.tags[ti], true))
+        ti = ti + 1
+    val tags_str = safe_tags.join(",")
     parts.push("tags = {tags_str}")
     # Children as comma-separated indices
     var child_strs: [text] = []
@@ -74,16 +96,17 @@ fn deserialize_scene(sdn: text) -> NodeStore:
     """Parse SDN text and reconstruct a NodeStore with all nodes."""
     var store = NodeStore.new()
     val sections = _split_sections(sdn)
+    val node_count = if sections.len() > MAX_SCENE_NODES: MAX_SCENE_NODES else: sections.len()
     # First pass: create all nodes in order so slots match
     var si = 0
-    while si < sections.len():
+    while si < node_count:
         val section = sections[si]
         val name = _get_value(section, "name")
         val node_id = store.create_node(name)
         si = si + 1
     # Second pass: set properties and relationships
     var si2 = 0
-    while si2 < sections.len():
+    while si2 < node_count:
         val section = sections[si2]
         val raw = RawHandle.new(si2, 1)
         val node_id = NodeId(raw: raw)
@@ -118,7 +141,7 @@ fn deserialize_scene(sdn: text) -> NodeStore:
         # Parent
         val parent_str = _get_value(section, "parent")
         val parent_idx = _parse_i64(parent_str)
-        if parent_idx >= 0:
+        if parent_idx >= 0 and parent_idx < node_count and parent_idx != si2:
             val parent_raw = RawHandle.new(parent_idx, 1)
             val parent_id = NodeId(raw: parent_raw)
             store.set_parent(node_id, parent_id)
@@ -165,19 +188,19 @@ fn _get_value(section: text, key: text) -> text:
     ""
 
 fn _split_lines(s: text) -> [text]:
-    """Split text by newline characters."""
+    """Split text by newline characters (stripping CR from CRLF)."""
     var lines: [text] = []
     var current_chars: [text] = []
     var i = 0
     while i < s.len():
-        val ch = s[i]
+        val ch = s.char_at(i)
         if ch == "\n":
             lines.push(current_chars.join(""))
             current_chars = []
-        else:
+        elif ch != "\r":
             current_chars.push(ch)
         i = i + 1
-    if current_chars.length() > 0:
+    if current_chars.len() > 0:
         lines.push(current_chars.join(""))
     lines
 
@@ -187,14 +210,14 @@ fn _split_comma(s: text) -> [text]:
     var current_chars: [text] = []
     var i = 0
     while i < s.len():
-        val ch = s[i]
+        val ch = s.char_at(i)
         if ch == ",":
             parts.push(current_chars.join(""))
             current_chars = []
         else:
             current_chars.push(ch)
         i = i + 1
-    if current_chars.length() > 0:
+    if current_chars.len() > 0:
         parts.push(current_chars.join(""))
     parts
 
@@ -204,17 +227,19 @@ fn _starts_with(s: text, prefix: text) -> bool:
         return false
     var i = 0
     while i < prefix.len():
-        if s[i] != prefix[i]:
+        if s.char_at(i) != prefix.char_at(i):
             return false
         i = i + 1
     true
 
 fn _substring_from(s: text, start: i64) -> text:
     """Extract substring from start index to end."""
+    if start >= s.len():
+        return ""
     var parts: [text] = []
-    var i = start
+    var i = if start < 0: 0 else: start
     while i < s.len():
-        parts.push(s[i])
+        parts.push(s.char_at(i))
         i = i + 1
     parts.join("")
 

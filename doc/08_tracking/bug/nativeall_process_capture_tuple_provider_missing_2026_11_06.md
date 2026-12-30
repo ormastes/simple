@@ -1,6 +1,6 @@
 # Native-all lacks the unbounded process result-block provider
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED (2026-12-27) — verified PASS on `windows_x86_64` (`DESKTOP-VMF96U6`); see `doc/08_tracking/evidence/win_b2_process_capture_2026-12-27.md`.
 
 Canonical ID: `nativeall_process_capture_tuple_provider_missing_2026_11_06`.
 Severity: P1. Status: source repair implemented; awaiting-verification;
@@ -167,3 +167,23 @@ artifacts were preserved byte-identically with a hash manifest before reuse.
 - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib unbounded_tuple_facade_`: `2 passed; 0 failed` (`exit 0`).
 - `test/01_unit/lib/nogc_sync_mut/process_capture_owned_result_spec.spl --mode=interpreter` on tip Rust seed (`f42cbb8e6bfcac00`): `5 total, 3 passed, 2 failed` (the 2 `only-compiled` examples lack `rt_process_run_tuple` in interp; `simple_test_runner.exe` hit `E1034`).
 - `native-build` of `test/fixtures/compiler/process_capture_owned_block/main.spl` on tip Rust seed (without `SIMPLE_NATIVE_BUILD_RUST=1`): `TIMEOUT` (>50m, PID 36068 terminated). Kept `verification_pending` per `blk_windows_nativeall_and_p2_compiled`.
+
+## 2026-12-22 Wave Q3 verification & false-close hole fix (`linux_aarch64`)
+
+- Base commit: `6cf648788ca05b658d01734fd5a251a34648fc90`, frozen bootstrap seed SHA-256 `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`.
+- `test/01_unit/lib/nogc_sync_mut/process_capture_owned_result_spec.spl` (`--mode=interpreter --no-session-daemon`): `5 total, 3 passed, 2 failed` (`306ms`, `rc=1`; the 2 `only-compiled` examples fail with `semantic: unknown extern function: rt_process_run_tuple`).
+- `sh scripts/check/check-process-tuple-owner-free.shs`: `ERROR — nothing was checked (test is macOS-only: malloc_zone_statistics)` (`rc=2`).
+- **False-close hole plugged:** `tracking close bug nativeall_process_capture_tuple_provider_missing_2026_11_06 --dry-run` previously returned `allowed_route_complete` (`rc=0`) because the `cargo test` receipt (`qsw_w3_20261218_win_unbounded_facade`, 2/2) satisfied the combined criterion despite unrun P2 compiled SSpec and timed-out Windows native-all `proc_owned` link/run. Added explicit `bug_scope_selectors`, 2 unmet acceptance criteria (`process_capture_p2_compiled_sspec`, `process_capture_windows_nativeall_link_run`) with `not_run` receipts, and matching `bug_blockers` rows (`blk_windows_nativeall_link_run`, `blk_p2_compiled_sspec`).
+- Remains `verification_pending` (`tracking close` now refuses: `verification_pending`, `rc=1`). Evidence: `doc/08_tracking/evidence/wave_q3_vp_bug_drain_2026-12-22.md`.
+
+## 2026-12-27 Lane B2 Windows x86_64 Closure
+
+- **Status:** **CLOSED** (`fixed`).
+- **Source SHA:** `e80f9d00b97d4268f4c0b7b234ab0438d0afa170`
+- **Stage-2 MSVC compiler:** `stage2-admitted/simple.exe` (`70,815,232 B`, `sha256: 54e02ebe664a968b99a186831863d879b38fc7b324897c793ed52c45e7fbd088`, pinned `56e6b9de0c24`).
+- **Step 1 — Windows `native-all` link & run (`process_capture_owned_block/main.spl`):** `B2_BUILD_RC=0` against pre-ceded `simple_native_all.lib` + sealed `LLVM-C.lib` (`build/b2/proc_owned.exe`, `6,137,344 B`, `sha256: b05c1e1e5fef3d611436bef5a4b4d99b4c593905ca9f06177fac05cab66b01e1`). `SIMPLE_MEM_HARDEN=1` prints `process capture owned block OK` (`RC=0`); without harden exits `RC=10`.
+- **Step 2 — Compiled native SSpec (`process_capture_owned_result_spec.spl`):** `SPEC1_BUILD_RC=0` (`build/b2/proc_owned_spec.exe`, `6,758,400 B`, `sha256: 5c50cd46d859457ba96b8b22b6bbb99fd48c43d138f90f891c32f177d2ef253d`), `SPEC1_RUN_RC=0`, **5/5 PASS**.
+- **Step 3 — Cargo runtime owner (`unbounded_tuple_facade_`):** **2/2 PASS** (`0.18s`, `B2_CARGO_RC=0`).
+- **Step 4 — Distinct prevention spec (`process_capture_evidence_v1_spec.spl`, Rust seed interp):** **6/6 PASS** (`1093ms`, `PREV_EV1_RC=0`).
+- Prior `win_lane1_20261224_s3_proc_owned_fail` marked `stale` in-place (superseded by `winb2_20261227_win_nativeall_link_run`).
+- Evidence: `doc/08_tracking/evidence/win_b2_process_capture_2026-12-27.md`.

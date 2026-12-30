@@ -1,0 +1,58 @@
+"""
+Every native build compiles from build/scv/snapshots/scv-revision-<digest of the
+whole tree>/, so that folder changes with any edit. No part of an object's key,
+name or debug info may hold it, or a one-line edit rebuilds every module.
+Bug: native_object_key_holds_scv_snapshot_path_2026-12-24.
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.module_path_naming.{module_logical_name_from_path, module_source_relative_path}
+use compiler.backend._MirToLlvm.core_codegen.{debug_info_prefix_map_path}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface_registry_index.{module_surface_stable_resolution_generation_v1}
+use compiler.mir.mir_enum_semantic_types.{MirEnumPatternKindV1, MirEnumPatternNodeV1}
+use compiler.mir.mir_json.{serialize_mir_enum_pattern_v1}
+use compiler.mir.mir_types.{MirType}
+
+val ONE = "/w/repo/build/scv/snapshots/scv-revision-v2-aaaa/"
+val TWO = "/w/repo/build/scv/snapshots/scv-revision-v2-bbbb/"
+
+fn generation_of(path: text) -> text:
+    var surface = ModuleSurface.empty("app.main")
+    surface.canonical_path = path
+    module_surface_stable_resolution_generation_v1(ModuleSurfacesByName(surfaces: [surface], index_by_name: {},
+        ordered_names: ["app.main"], ordered_indices: [0], generation: 0, frozen: false))
+
+fn pattern_of(path: text) -> text:
+    serialize_mir_enum_pattern_v1(MirEnumPatternNodeV1(kind: MirEnumPatternKindV1.Wildcard,
+        expected_type: MirType.i64(),
+        source_span: Span(start: 3, end: 9, line: 2, col: 4, file: path, length: 6)))
+
+describe "identities without the snapshot folder":
+    it "keeps the import resolution part of every module's key":
+        expect(generation_of(ONE + "src/app/main.spl")).to_equal(generation_of(TWO + "src/app/main.spl"))
+        # oracle: another file under the same module name is another resolution
+        expect(generation_of(ONE + "src/app/main.spl") == generation_of(ONE + "src/app/other.spl")).to_equal(false)
+
+    it "keeps the MIR identity of a function with a match on an enum":
+        expect(pattern_of(ONE + "src/app/main.spl")).to_equal(pattern_of(TWO + "src/app/main.spl"))
+        expect(pattern_of(ONE + "src/app/main.spl")).to_contain("\"file\":\"src/app/main.spl\"")
+
+    it "names a module outside src, examples and test by its place in the checkout":
+        expect(module_source_relative_path(ONE + "tools/fix/a.spl")).to_equal("tools/fix/a.spl")
+        expect(module_logical_name_from_path(ONE + "tools/fix/a.spl")).to_equal(module_logical_name_from_path("tools/fix/a.spl"))
+        # oracle: a checkout that lies below a folder named src
+        expect(module_source_relative_path("/home/u/src/repo/build/scv/snapshots/scv-revision-v2-aaaa/src/lib/a.spl")).to_equal("src/lib/a.spl")
+
+        # Two files of one checkout keep two names.
+        expect(module_logical_name_from_path(ONE + "tools/a/x.spl") == module_logical_name_from_path(ONE + "tools/b/x.spl")).to_equal(false)
+        # oracle: a project with its own src folder keeps the name its imports use
+        expect(module_source_relative_path(ONE + "examples/p/src/a.spl")).to_equal("src/a.spl")
+
+    it "writes the checkout path into debug info":
+        expect(debug_info_prefix_map_path(ONE + "src/app/main.spl", "/w/repo")).to_equal("src/app/main.spl")
+
+    it "leaves other paths alone":
+        expect(module_source_relative_path("/w/repo/src/scv-revision-v2-x/a.spl")).to_equal("src/scv-revision-v2-x/a.spl")
+        expect(debug_info_prefix_map_path("/w/other/src/a.spl", "/w/repo")).to_equal("/w/other/src/a.spl")

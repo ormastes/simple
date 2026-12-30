@@ -527,7 +527,9 @@ int main(int argc, char **argv)
     if (simple_root_cluster)
         put_dir_entry(root, &root_n, "SIMPLE  ELF", simple_root_cluster, simple_payload.len, 0x20);
     put_dir_entry(root, &root_n, "KERNEL  ELF", kernel_cluster, kernel.len, 0x20);
-    put_dir_entry(root, &root_n, "LIMINE  CNF", limine_cluster, limine.len, 0x20);
+    /* Limine opens /limine.conf by its long name; the 8.3 alias is not enough. */
+    put_named_dir_entry(root, &root_n, "LIMINE  CNF", "limine.conf",
+                        limine_cluster, limine.len, 0x20);
     put_dir_entry(root, &root_n, "HELLO   TXT", hello_txt_cluster, hello_txt.len, 0x20);
     put_dir_entry(root, &root_n, "QEMUNONCTXT", qemu_nonce_cluster, qemu_nonce_slot.len, 0x20);
     put_dir_entry(root, &root_n, "SOSIXNONTXT", collector_nonce_cluster,

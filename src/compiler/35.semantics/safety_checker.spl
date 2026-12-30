@@ -82,9 +82,14 @@ struct SafetyContext:
     """Tracks whether we're currently in an unsafe context."""
     unsafe_depth: i64
     errors: [SafetyError]
+    warnings: [SafetyError]
+    lenient_mode: bool  # E1052 lenient bypass/warning flag (mirrors seed Lowerer.lenient_types)
     extern_symbol_ids: Dict<i64, bool>  # resolved raw-call identities (FFI rule)
     static_mutability: Dict<i64, bool>  # module/import static symbol -> mutable
     class_symbol_ids: [i64] # module-local `class` symbol ids (E1047 s19 gate)
+    struct_symbol_ids: Dict<i64, bool>  # E1052: `struct` receiver symbol ids
+    immutable_self_symbol_id: i64  # E1052: active plain `fn` struct receiver `self` symbol id, else -1
+    current_fn_name: text  # E1052: enclosing function/method name for diagnostic formatting
     params: [SafetyParamTrack]  # current function's trackable non-mut params
     iter_tracks: [SafetyIterTrack]  # E1048: stack of collections currently being for-iterated
     place_class_ids: Dict<i64, bool>
@@ -102,7 +107,7 @@ struct SafetyContext:
 # ============================================================================
 
 fn safetycontext_new() -> SafetyContext:
-        SafetyContext(unsafe_depth: 0, errors: [], extern_symbol_ids: {}, static_mutability: {}, class_symbol_ids: [], params: [], iter_tracks: [], place_class_ids: {}, place_owner_fields: {}, class_aliases: {}, collection_places: [], place_unmodeled_sites: [], place_written_bindings: {}, place_loop_depth: 0, expr_depth: 0)
+        SafetyContext(unsafe_depth: 0, errors: [], warnings: [], lenient_mode: false, extern_symbol_ids: {}, static_mutability: {}, class_symbol_ids: [], struct_symbol_ids: {}, immutable_self_symbol_id: -1, current_fn_name: "", params: [], iter_tracks: [], place_class_ids: {}, place_owner_fields: {}, class_aliases: {}, collection_places: [], place_unmodeled_sites: [], place_written_bindings: {}, place_loop_depth: 0, expr_depth: 0)
 
 
 fn safetychecker_static_mutability(self: SafetyChecker, expr: HirExpr) -> bool?:
@@ -324,6 +329,83 @@ fn safetychecker_flag_iter_method_call(self: SafetyChecker, receiver: HirExpr, m
 
 
 # ============================================================================
+# E1052: fn-method-self-mutation-semantic (Fable ruling 2026-12-14)
+# ============================================================================
+#
+# Semantic (typed-HIR) mirror of seed `memory_check.rs::check_self_mutation_in_fn_method`
+# and lint `W-FN-SELF-STORE` (`35.semantics/lint/fn_self_mutation.spl`):
+# a plain `fn` method on a `struct` receives `self` as an immutable value copy;
+# direct stores (`self.f = v`, `self[i] = v`, `self.inner.f = v`, compound `+=`)
+# are rejected with E1052 in strict mode. `me` methods, `class` methods
+# (reference receivers, tracked separately under todo 1456), local `var c = self`
+# copies, and mutator calls (`self.xs.push(...)`) are not flagged here.
+# When `lenient_mode` is enabled (or the driver runs at Advisory/Warn severity),
+# E1052 does not block unmigrated corpus tests (recorded in `context.warnings`).
+
+fn safety_is_self_store_target(target: HirExpr, self_symbol_id: i64) -> bool:
+    if self_symbol_id < 0:
+        return false
+    var cur = target
+    var steps = 0
+    var depth = 0
+    while depth < 32:
+        var next_base = cur
+        var stepped = false
+        match cur.kind:
+            case Field(base, _, _):
+                next_base = base
+                stepped = true
+            case Index(base, _):
+                next_base = base
+                stepped = true
+            case TupleIndex(base, _):
+                next_base = base
+                stepped = true
+            case Var(symbol):
+                return steps > 0 and symbol.id == self_symbol_id
+            case NamedVar(symbol, _):
+                return steps > 0 and symbol.id == self_symbol_id
+            case _:
+                return false
+        if stepped:
+            steps = steps + 1
+            cur = next_base
+        depth = depth + 1
+    false
+
+
+fn safetychecker_immutable_struct_self_id(self: SafetyChecker, func: HirFunction) -> i64:
+    if not func.is_method or func.is_static or func.is_mutable:
+        return -1
+    if func.params.len() == 0:
+        return -1
+    val receiver_param: HirParam = func.params[0]
+    if receiver_param.is_mutable or receiver_param.name != "self":
+        return -1
+    match receiver_param.type_.kind:
+        case Named(owner_sym, _):
+            if self.context.place_class_ids.contains_key(owner_sym.id):
+                return -1
+            if self.context.struct_symbol_ids.contains_key(owner_sym.id):
+                return receiver_param.symbol.id
+            -1
+        case _:
+            -1
+
+
+fn safetychecker_flag_self_assign(self: SafetyChecker, target: HirExpr):
+    if not safety_is_self_store_target(target, self.context.immutable_self_symbol_id):
+        return
+    val fn_name = if self.context.current_fn_name != "": self.context.current_fn_name else: "<unknown>"
+    val msg = "E1052: cannot modify self in immutable fn method '{fn_name}'. Use `me` instead of `fn` to allow self mutation"
+    val diag = SafetyError.Other(msg, target.span)
+    if self.context.lenient_mode:
+        self.context.warnings = self.context.warnings.push(diag)
+    else:
+        self.context.errors = self.context.errors.push(diag)
+
+
+# ============================================================================
 # Safety Checker
 # ============================================================================
 
@@ -351,6 +433,15 @@ impl SafetyChecker:
     static fn create() -> SafetyChecker:
         SafetyChecker(context: safetycontext_new())
 
+    static fn with_lenient_mode() -> SafetyChecker:
+        var ctx = safetycontext_new()
+        ctx.lenient_mode = true
+        SafetyChecker(context: ctx)
+
+
+pub fn safetychecker_warnings(self: SafetyChecker) -> [SafetyError]:
+    self.context.warnings
+
 
 fn safetychecker_check_module(self: SafetyChecker, module: HirModule) -> [SafetyError]:
     """Check an entire module for safety violations."""
@@ -363,6 +454,9 @@ fn safetychecker_check_module(self: SafetyChecker, module: HirModule) -> [Safety
     self.context.extern_symbol_ids = {}
     self.context.static_mutability = {}
     self.context.class_symbol_ids = []
+    self.context.struct_symbol_ids = {}
+    self.context.immutable_self_symbol_id = -1
+    self.context.current_fn_name = ""
     self.context.place_class_ids = {}
     self.context.place_owner_fields = {}
     self.context.place_unmodeled_sites = []
@@ -378,12 +472,20 @@ fn safetychecker_check_module(self: SafetyChecker, module: HirModule) -> [Safety
             self.context.extern_symbol_ids[symbol.id.id] = true
         if symbol.kind == SymbolKind.Const:
             self.context.static_mutability[symbol.id.id] = symbol.is_mutable
+        if symbol.kind == SymbolKind.Struct:
+            self.context.struct_symbol_ids[symbol.id.id] = true
+        if symbol.kind == SymbolKind.Class:
+            self.context.place_class_ids[symbol.id.id] = true
     # Local HIR constants are authoritative even when a frontend path did not
     # retain mutability on its symbol-table row. Imported constants are covered
     # by the SymbolKind.Const rows registered from ModuleSurfaceConst below.
     for constant_entry in module.constants:
         val constant: HirConst = constant_entry[1]
         self.context.static_mutability[constant.symbol.id] = constant.is_mutable
+
+    for _for_item_st in module.structs:
+        val st_: HirStruct = _for_item_st[1]
+        self.context.struct_symbol_ids[st_.symbol.id] = true
 
     # Collect module-local `class` symbol ids (E1047 s19 gate): a param typed
     # Named(sym, _) whose sym is in this set is a reference type and must NOT
@@ -448,6 +550,10 @@ fn safetychecker_check_function(self: SafetyChecker, func: HirFunction):
     # Defensive function boundary: malformed prior HIR must not leak unsafe
     # authority into the next function checked by the shared module owner.
     self.context.unsafe_depth = 0
+    val saved_immutable_self = self.context.immutable_self_symbol_id
+    val saved_fn_name = self.context.current_fn_name
+    self.context.immutable_self_symbol_id = safetychecker_immutable_struct_self_id(self, func)
+    self.context.current_fn_name = func.name
     self.context.params = safetychecker_build_param_tracks(self, func.params)
     self.context.class_aliases = {}
     self.context.place_written_bindings = {}
@@ -462,6 +568,8 @@ fn safetychecker_check_function(self: SafetyChecker, func: HirFunction):
             self.context.class_aliases[param.symbol.id] = SafetyClassAlias(owner_id: owner, roots: {param.symbol.id: true})
             self.context.place_unmodeled_sites = self.context.place_unmodeled_sites.push(param.type_.span)
     safetychecker_check_block(self, func.body)
+    self.context.immutable_self_symbol_id = saved_immutable_self
+    self.context.current_fn_name = saved_fn_name
     self.context.unsafe_depth = 0
 
 
@@ -502,6 +610,7 @@ fn safetychecker_check_stmt(self: SafetyChecker, stmt: HirStmt):
         case Assign(target, _, value):
             safetychecker_check_expr(self, target)
             safetychecker_check_expr(self, value)
+            safetychecker_flag_self_assign(self, target)
             safetychecker_flag_param_assign(self, target)
             safetychecker_flag_iter_assign(self, target)
             match target.kind:

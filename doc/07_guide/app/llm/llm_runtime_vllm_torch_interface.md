@@ -147,8 +147,8 @@ Strict-host unblock checklist:
 3. svLLM native: produce a non-default native capability artifact with matching
    `SVLLM_NATIVE_CAPABILITY_SOURCE` and
    `SVLLM_NATIVE_CAPABILITY_EVIDENCE_PATH`, then run
-   `scripts/check/check-llm-runtime-svllm-native-streaming-evidence.shs` and
-   `SVLLM_NATIVE_EVIDENCE_ENV=build/llm_runtime_svllm_native_streaming/evidence.env sh scripts/check/check-llm-runtime-svllm-local-readiness.shs --strict-native`.
+   `scripts/check/check-llm-runtime-slang-native-streaming-evidence.shs` and
+   `SLANG_NATIVE_EVIDENCE_ENV=build/llm_runtime_slang_native_streaming/evidence.env sh scripts/check/check-llm-runtime-slang-local-readiness.shs --strict-native`.
 4. Torch/libtorch: run
    `scripts/setup/setup-llm-runtime-torch-sffi-bridge.shs` to build
    `libspl_torch.so` from the local Python Torch package, export the reported
@@ -255,7 +255,7 @@ fail the lane.
 
 Latest svLLM local readiness evidence:
 `doc/09_report/2026/06/llm_runtime_svllm_local_readiness_2026-06-29.md`
-records `scripts/check/check-llm-runtime-svllm-local-readiness.shs` passing the
+records `scripts/check/check-llm-runtime-slang-local-readiness.shs` passing the
 pack CLI, manifest, tensor-byte, stream-plan, std_fs local-read, and
 streaming-readiness contracts with per-spec timeout handling through
 `SVLLM_READINESS_SPEC_TIMEOUT_SECONDS` (default `120`). It also records a
@@ -275,7 +275,7 @@ Keep
 `FR-LLM-RUNTIME-0002` open because that wrapper proves only local file-backed
 readiness; native NVFS async scheduling, pinned buffer registration, device
 staging, and true streaming model loads still need live evidence. Run
-`scripts/check/check-llm-runtime-svllm-native-streaming-evidence.shs` to produce
+`scripts/check/check-llm-runtime-slang-native-streaming-evidence.shs` to produce
 the native evidence env. It records concrete blockers such as
 `native_read_range_unavailable` and only passes when native read_range, pinned
 buffer registration, and device staging are all ready. Native evidence records
@@ -302,7 +302,7 @@ Configured native hosts provide those native capability results through
 `unsupported`, `unavailable`, or `unchecked`; omitted values default to
 `unsupported`. When callers do not provide `SVLLM_NATIVE_CAPABILITY_SOURCE` or
 `SVLLM_NATIVE_CAPABILITY_EVIDENCE_PATH`, the native streaming wrapper runs
-`scripts/check/check-llm-runtime-svllm-native-capability-probe.shs` and consumes
+`scripts/check/check-llm-runtime-slang-native-capability-probe.shs` and consumes
 its schema-v1 artifact. That local probe is fail-closed: it records
 `unsupported` for read-range, pinned-buffer, and device-staging support with
 `svllm_native_capability_source=local_simple_svllm_capability_probe`, so reports
@@ -716,12 +716,12 @@ Use strict native mode on hosts or CI lanes that are supposed to prove real
 svLLM streaming:
 
 ```bash
-sh scripts/check/check-llm-runtime-svllm-native-streaming-evidence.shs
+sh scripts/check/check-llm-runtime-slang-native-streaming-evidence.shs
 SVLLM_NATIVE_EVIDENCE_ENV=build/llm_runtime_svllm_native_streaming/evidence.env \
-  sh scripts/check/check-llm-runtime-svllm-local-readiness.shs --strict-native
+  sh scripts/check/check-llm-runtime-slang-local-readiness.shs --strict-native
 ```
 
-`scripts/check/check-llm-runtime-svllm-setup-contract.shs` is the focused
+`scripts/check/check-llm-runtime-slang-setup-contract.shs` is the focused
 diagnostic contract for this lane. It runs the default native streaming wrapper
 and local readiness wrapper, then verifies local-readiness proof, native
 read-range/pinned-buffer/device-staging blocker diagnostics, capability

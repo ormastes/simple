@@ -38,6 +38,7 @@ After each stage the lead agent must:
 - append or refresh links in the affected `layer_expert/<layer>/skill.md`
 - update the next-step plan status and handoff notes
 - update `skill_command/` only when reusable, project-neutral process knowledge changed
+- keep `doc/08_tracking/` mutations aligned with [`llm_wiki.md`](llm_wiki.md) §"Tracking DBs (bug / todo / feature) & split-repo ownership": mutate/reseal per-bug shards `doc/08_tracking/bug/db/<bug_id>.sdn` (never edit frozen `bug_db.sdn`), never renumber or delete `todo_db.sdn` / `feature_db.sdn` IDs, keep compiler/toolchain/bootstrap/runtime/shared `src/lib/`/P5 CI items in `ormastes/simple`, and migrate product-only items to their canonical satellite repo via `simple tracking migrate-repo` ([`repo_split_db_migration.md`](../07_guide/infra/tracking/repo_split_db_migration.md))
 
 There is also an explicit doc/wiki refactor checkpoint during SPipe Refactor
 before final verification. The checkpoint uses
@@ -75,6 +76,9 @@ driven turn-by-turn, with `bin/simple test` / `bin/simple build check` as the me
 
 ## see also
 
+- [`llm_wiki.md`](llm_wiki.md) — operational knowledge base (including §"Tracking DBs (bug / todo / feature) & split-repo ownership")
+- [`../08_tracking/README.md`](../08_tracking/README.md) — live tracking DB overview (sharded bug DB, sealed TODO DB, feature DB)
+- [`../07_guide/infra/tracking/repo_split_db_migration.md`](../07_guide/infra/tracking/repo_split_db_migration.md) — split-repo DB migration workflow & `superseded` provenance
 - [`pipeline_next_step_plan.md`](pipeline_next_step_plan.md) — lead-agent loop and knowledge-update step
 - [`README.md`](README.md) — knowledge model, generator tool, drift alerts
 - Karpathy LLM Wiki spec: https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f

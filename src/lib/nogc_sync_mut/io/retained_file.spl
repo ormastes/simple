@@ -21,7 +21,7 @@ pub use std.nogc_sync_mut.io.retained_private_credential_types_v1.*
 use std.nogc_sync_mut.io.retained_file_abi.*
 @else:
 use std.nogc_sync_mut.io.retained_file_abi.*
-use std.nogc_sync_mut.io.retained_file_abi.{read as retained_native_read, write as retained_native_write, close as retained_native_close}
+use std.nogc_sync_mut.io.retained_file_abi.{open as retained_native_open, read as retained_native_read, write as retained_native_write, close as retained_native_close}
 @end
 
 # Bulk buffer marshalling. Copying a 1 MiB chunk one volatile byte at a time
@@ -603,9 +603,9 @@ pub fn retained_file_open_under_root_v1(root: text, relative: text, maximum: u64
     @when(os="linux"):
     val supported = true
     @elif(os="macos"):
-    # The interpreter/JIT may not back the native descriptor-stat wire ABI.
-    # Do not acquire a descriptor before refusing an unsupported execution lane.
-    val supported = not rt_is_interpreter_runtime() and not rt_is_jit_runtime()
+    # Native AOT, JIT, and the Rust seed interpreter all back rt_fd_stat_snapshot_v1
+    # and rt_file_open_under_root_read_v1; only the pure-HIR interpreter lacks raw fd SFFI.
+    val supported = not is_pure_hir_interpreter_runtime()
     @else:
     val supported = false
     @end
@@ -648,8 +648,9 @@ fn retained_file_open(path: text, maximum: u64, create: bool = false) -> Result<
     @when(os="linux"):
     val supported = true
     @elif(os="macos"):
-    # Native AOT only: descriptor_stat_snapshot_into_v1 requires native metadata ABI.
-    val supported = not rt_is_interpreter_runtime() and not rt_is_jit_runtime()
+    # Native AOT, JIT, and the Rust seed interpreter all back descriptor_stat_snapshot_into_v1
+    # and POSIX open/read/pread/write/fsync/close; refuse only pure-HIR interpreter.
+    val supported = not is_pure_hir_interpreter_runtime()
     @else:
     val supported = false
     @end
@@ -681,7 +682,7 @@ fn retained_file_open(path: text, maximum: u64, create: bool = false) -> Result<
     # O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC = 0x01000104 (16777476)
     # O_WRONLY|O_CREAT|O_EXCL|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC = 0x01000B05 (16780037)
     val flags = if create: 16780037 else: 16777476
-    handle = open(ptr, flags, 384u32) as i64
+    handle = retained_native_open(ptr, flags, 384u32) as i64
     @end
     @end
     _retained_free(ptr)
@@ -698,6 +699,34 @@ fn retained_file_open(path: text, maximum: u64, create: bool = false) -> Result<
             file.size = size
             file.identity = identity
     Ok(file)
+
+# Whether retained_existing_file_fd_v1 works on this system and architecture.
+fn retained_existing_file_fd_supported_v1() -> bool:
+    _retained_linux_file_flags_v1() != 0
+
+# A descriptor for an existing regular file, for FileHandle: one open that never
+# follows a final link and never creates. The caller owns and closes it.
+@unsafe(reason: "opens one existing no-follow regular file and transfers its descriptor", capabilities: [ffi, raw_ptr])
+@allow(primitive_api) # a FileHandle holds the same raw descriptor
+fn retained_existing_file_fd_v1(path: text, writable: bool) -> Result<i64, text>:
+    @when(os="linux"):
+    val base = _retained_linux_file_flags_v1()
+    if base == 0: return Err("this Linux architecture has no no-follow open")
+    if path.ends_with("/") or path.contains("\0"): return Err("not a regular file: {path}")
+    val ptr = _retained_path(path)
+    if ptr == 0: return Err("not a usable path: {path}")
+    # O_RDWR is O_RDONLY + 2 on every Linux ABI.
+    val fd = openat(-100, ptr, if writable: base + 2 else: base, 0u32) as i64
+    _retained_free(ptr)
+    if fd < 0: return Err("failed to open: {path}")
+    match _retained_metadata(fd):
+        case Err(_):
+            val _ = retained_native_close(fd as i32)
+            Err("not a regular file: {path}")
+        case Ok(_): Ok(fd)
+    @else:
+    Err("no-follow open is not supported on this system: {path}")
+    @end
 
 # Snapshot of the final directory entry only; ancestors must be trusted against
 # replacement, just as for retained_file_open. Strip terminal separators so a
@@ -744,15 +773,15 @@ fn retained_directory_is_real_no_follow(path: text) -> bool:
     val handle = openat(-100, ptr, directory_flags, 0u32)
     _retained_free(ptr)
     if handle < 0: return false
-    close(handle) == 0
+    retained_native_close(handle) == 0
     @elif(os="macos"):
     val ptr = _retained_path(directory)
     if ptr == 0: return false
     # O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC|O_DIRECTORY = 0x01100104 (17826052)
-    val handle = open(ptr, 17826052, 0u32)
+    val handle = retained_native_open(ptr, 17826052, 0u32)
     _retained_free(ptr)
     if handle < 0: return false
-    close(handle) == 0
+    retained_native_close(handle) == 0
     @else:
     false
     @end
@@ -839,7 +868,7 @@ export RetainedFile, RetainedFileSecurityMetadataV1, retained_file_open
 export RetainedDirectoryOwnerV1, retained_directory_open_trusted_v1
 export retained_file_unchanged, retained_file_sync
 export retained_file_read_at, retained_file_read_exact_at, retained_file_identity_unchanged
-export retained_directory_is_real_no_follow
+export retained_directory_is_real_no_follow, retained_existing_file_fd_v1, retained_existing_file_fd_supported_v1
 
 # Credential lifecycle is native-authoritative even when this value is copied.
 @unsafe(reason: "queries opaque native credential token, never a descriptor", capabilities: [ffi])

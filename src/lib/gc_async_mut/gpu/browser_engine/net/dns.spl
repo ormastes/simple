@@ -14,6 +14,8 @@ use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
 use std.io_runtime.{time_now_unix_micros}
 use std.nogc_sync_mut.io.browser_net_runtime.{browser_dns_lookup, browser_runtime_string_free}
 
+val MAX_DNS_CACHE_ENTRIES: i64 = 1024
+
 class DnsCacheEntry:
     hostname: text
     addresses: [text]
@@ -29,14 +31,14 @@ class DnsCacheEntry:
         )
 
     fn is_expired(now: i64) -> bool:
-        now - self.created_at > self.ttl
+        now < self.created_at or now - self.created_at > self.ttl
 
 class DnsCache:
     entries: [DnsCacheEntry]
     max_ttl: i64
 
     static fn create(max_ttl: i64) -> DnsCache:
-        DnsCache(entries: [], max_ttl: max_ttl)
+        DnsCache(entries: [], max_ttl: if max_ttl < 0: 0 else: max_ttl)
 
     me lookup(hostname: text, now: i64) -> [text]?:
         val index = self.find_index(normalize_hostname(hostname))
@@ -49,14 +51,18 @@ class DnsCache:
         None
 
     me store(hostname: text, addresses: [text], now: i64, ttl: i64):
-        val effective_ttl = if ttl > self.max_ttl: self.max_ttl else: ttl
+        var effective_ttl = if ttl < 0: 0 else: ttl
+        if effective_ttl > self.max_ttl:
+            effective_ttl = self.max_ttl
         val key = normalize_hostname(hostname)
         val entry = DnsCacheEntry.create(key, addresses, now, effective_ttl)
         val index = self.find_index(key)
         if index >= 0:
             self.entries[index] = entry
         else:
-            self.entries = self.entries + [entry]
+            if self.entries.len() >= MAX_DNS_CACHE_ENTRIES:
+                self.remove_at(0)
+            self.entries.push(entry)
 
     me invalidate(hostname: text):
         val index = self.find_index(normalize_hostname(hostname))
@@ -225,7 +231,7 @@ pub class DnsResolver:
         while i < parts.len():
             val part = parts[i]
             i = i + 1
-            if part.is_empty():
+            if part.is_empty() or part.byte_len() > 3:
                 valid = false
             var j = 0
             val part_blen = part.byte_len()
@@ -261,28 +267,34 @@ pub class DnsResolver:
         numeric
 
     fn is_valid_hostname(hostname: text) -> bool:
-        if hostname.is_empty():
-            return false
-        if hostname.len() > 253:
-            return false
-        if hostname.contains(" "):
+        val host_blen = hostname.byte_len()
+        if host_blen == 0 or host_blen > 253:
             return false
         val labels = hostname.split(".")
         var i = 0
         while i < labels.len():
             val label = labels[i]
             i = i + 1
-            if label.is_empty():
+            val label_blen = label.byte_len()
+            if label_blen == 0 or label_blen > 63:
                 return false
-            if label.len() > 63:
+            if label.starts_with("-") or label.ends_with("-"):
                 return false
+            var j = 0
+            while j < label_blen:
+                val code = label.byte_at(j)
+                val is_alpha = (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+                val is_digit = code >= 48 and code <= 57
+                if not is_alpha and not is_digit and code != 45:
+                    return false
+                j = j + 1
         true
 
     fn current_time() -> i64:
         time_now_unix_micros() / 1_000_000
 
 fn normalize_hostname(hostname: text) -> text:
-    var h = hostname.to_lower()
+    var h = hostname.trim().to_lower()
     while h.ends_with(".") and h.byte_len() > 1:
         h = h.slice(0, h.byte_len() - 1)
     h
@@ -295,7 +307,7 @@ fn parse_system_dns_addresses(raw: text) -> [text]:
         val addr = parts[i].trim()
         i = i + 1
         if not addr.is_empty() and not text_array_contains(result, addr):
-            result = result + [addr]
+            result.push(addr)
     result
 
 fn text_array_contains(items: [text], needle: text) -> bool:

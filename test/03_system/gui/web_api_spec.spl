@@ -11,6 +11,7 @@
 use std.spec.step
 
 use app.ui.web.html.{generate_html_page, generate_wm_html_page, generate_css, generate_js, generate_wm_js}
+use app.ui.web.server.{web_server_retained_renderer_response}
 use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use common.ui.state.{init_state}
 use app.io.mod.{file_read_text}
@@ -67,10 +68,10 @@ describe "generate_css":
         step("dark theme contains dark background color")
         val css = generate_css("dark")
         expect(css.len()).to_be_greater_than(0)
-        # Dark theme uses #1e1e2e background
-        expect(css).to_contain("#1e1e2e")
-        # Dark theme text color
-        expect(css).to_contain("#cdd6f4")
+        # dark aliases to aetheric_dark (config/themes/aetheric_dark/base.css)
+        expect(css).to_contain("--ui-bg: #0e0e10")
+        expect(css).to_contain("--ui-fg: #e4e2e4")
+        expect(css).to_contain("--ui-accent: #adc6ff")
         # Must contain widget classes
         expect(css).to_contain(".widget-panel")
         expect(css).to_contain(".widget-statusbar")
@@ -80,10 +81,10 @@ describe "generate_css":
         step("light theme contains light background color")
         val css = generate_css("light")
         expect(css.len()).to_be_greater_than(0)
-        # Light theme uses #ffffff background
-        expect(css).to_contain("#ffffff")
-        # Light theme text color
-        expect(css).to_contain("#333333")
+        # light aliases to fluid_light (config/themes/fluid_light/base.css)
+        expect(css).to_contain("--ui-bg: #f4f3f8")
+        expect(css).to_contain("--ui-fg: #1a1b1f")
+        expect(css).to_contain("--app-bg: #faf9fe")
 
     slow_it "dark and light themes produce different output":
         # @req REQ-SSPEC-SYSTEM
@@ -98,7 +99,7 @@ describe "generate_css":
         val css = generate_css("glass_obsidian_dark")
         expect(css).to_contain("--ui-bg: #060612")
         expect(css).to_contain("--ui-text: #E3E0F3")
-        expect(css).to_contain("--glass-accent: #C6C6C8")
+        expect(css).to_contain("--glass-accent: rgba(173,198,255,0.40)")
         expect(css.contains("Object { class")).to_equal(false)
         expect(css.contains("+ WM_TRAFFIC")).to_equal(false)
 
@@ -125,21 +126,19 @@ describe "generate_wm_js":
     slow_it "boots immediately when the document is already loaded":
         # @req REQ-SSPEC-SYSTEM
         step("boots immediately when the document is already loaded")
-        val js = generate_wm_js(3333)
+        val js = generate_wm_js()
         expect(js).to_contain("document.readyState === 'complete'")
         expect(js).to_contain("bootWMAfterLoad();")
         expect(js).to_contain("new SimpleWindowManager()")
 
-    slow_it "retries stalled or errored websocket connections":
+    slow_it "reconnects closed or errored websocket connections":
         # @req REQ-SSPEC-SYSTEM
-        step("retries stalled or errored websocket connections")
-        val js = generate_wm_js(3333)
-        expect(js).to_contain("let reconnectTimer = null")
-        expect(js).to_contain("let connectDeadline = null")
-        expect(js).to_contain("ws.readyState === 0")
-        expect(js).to_contain("WM WebSocket still connecting after startup grace period")
-        expect(js).to_contain("ws.onerror")
-        expect(js).to_contain("scheduleReconnect()")
+        step("reconnects closed or errored websocket connections")
+        val js = file_read_text("src/app/ui.web/wm.js")
+        expect(js).to_contain("this.ws.onerror")
+        expect(js).to_contain("this.ws.onclose")
+        expect(js).to_contain("this._scheduleReconnect()")
+        expect(js).to_contain("this._authenticate(() => this._reconnect())")
 
 describe "generate_wm_html_page":
 
@@ -151,8 +150,8 @@ describe "generate_wm_html_page":
         expect(html).to_contain("<title>SimpleOS Web WM</title>")
         expect(html).to_contain("<div id=\"wm-desktop\"></div>")
         expect(html).to_contain("<div id=\"wm-taskbar\"></div>")
-        expect(html).to_contain("WM WebSocket connected")
-        expect(html).to_contain("scheduleReconnect()")
+        expect(html).to_contain("new SimpleWindowManager()")
+        expect(html).to_contain("_scheduleReconnect()")
 
     slow_it "sets root WM token attributes on live pages":
         # @req REQ-SSPEC-SYSTEM
@@ -171,7 +170,11 @@ describe "web WM runtime assets":
         val server = file_read_text("src/app/ui.web/server.spl")
         expect(server).to_contain("\"/retained_renderer.js\"")
         expect(server).to_contain("src/app/ui.web/retained_renderer.js")
-        expect(server).to_contain("Content-Type: application/javascript")
+        val response = web_server_retained_renderer_response()
+        expect(response).to_start_with("HTTP/1.1 200 OK\r\n")
+        expect(response).to_contain("Content-Type: application/javascript\r\n")
+        expect(response).to_contain("Content-Length: ")
+        expect(response).to_contain("surface.icon || surface.app_icon")
 
     slow_it "boot script can call the WM message handler":
         # @req REQ-SSPEC-SYSTEM
@@ -180,14 +183,15 @@ describe "web WM runtime assets":
         expect(wm).to_contain("handleMessage(frame)")
         expect(wm).to_contain("this.receiveFrame(frame)")
 
-    slow_it "MDI drag and resize update real browser windows immediately":
+    slow_it "MDI drag and resize paint server geometry on real browser windows":
         # @req REQ-SSPEC-SYSTEM
-        step("MDI drag and resize update real browser windows immediately")
+        step("MDI drag and resize paint server geometry on real browser windows")
         val wm = file_read_text("src/app/ui.web/wm.js")
-        expect(wm).to_contain("ds.winEl.style.left")
-        expect(wm).to_contain("ds.winEl.style.top")
-        expect(wm).to_contain("rs.winEl.style.width")
-        expect(wm).to_contain("rs.winEl.style.height")
+        expect(wm).to_contain("for (const el of [winEl, ghost])")
+        expect(wm).to_contain("el.style.left = `${{geo.x}}px`")
+        expect(wm).to_contain("el.style.top = `${{geo.y}}px`")
+        expect(wm).to_contain("el.style.width = `${{geo.w}}px`")
+        expect(wm).to_contain("el.style.height = `${{geo.h}}px`")
 
     slow_it "retained renderer applies root props and icons":
         # @req REQ-SSPEC-SYSTEM

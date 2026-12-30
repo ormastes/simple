@@ -1,0 +1,67 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for `native_dict_index_read_of_missing_key_answers_present_2026-12-25`.
+
+Verifies that direct presence questions on `d[key]` emit the counted advisory
+`W-DICT-INDEX-PRESENCE` in MIR lowering, and that ordinary `d[key]` value
+equality (e.g. `d["z"] == 0`, `d["m"] == 0`) is unaffected.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val ADV_SRC = """
+class BoxMap:
+    m: Dict<text, i64>
+    fn has_missing() -> bool:
+        self.m["missing"] == nil
+
+fn main() -> i64:
+    val d: Dict<text, i64> = {"a": 1}
+    val eq_n = d["missing"] == nil
+    val ex = d["missing"].?
+    val bm = BoxMap(m: {"a": 1})
+    if eq_n and ex == nil and bm.has_missing():
+        return 0
+    1
+"""
+
+val VALUE_EQ_SRC = """
+class BoxMap:
+    m: Dict<text, i64>
+    fn missing_is_nil() -> bool:
+        self.m["missing"] == nil
+    fn present_is_nil() -> bool:
+        self.m["a"] == nil
+
+fn main():
+    val d: Dict<text, i64> = {"a": 1, "z": 0}
+    val bm = BoxMap(m: {"a": 1})
+    print "{d["a"] == 1} {d["z"] == 0} {d["m"] == 0} {d["m"] ?? 42} {bm.missing_is_nil()} {bm.present_is_nil()}"
+"""
+
+describe "direct dict index presence warning and value-eq preservation (prevention)":
+    it "emits W-DICT-INDEX-PRESENCE advisory for direct d[k] == nil, d[k].?, and self.m[k] == nil":
+        val ast = parse_full_frontend(ADV_SRC, "dict_idx_adv.spl", "dict_idx_adv", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("dict_idx_adv.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val _mir = mir_lowering.lower_module(hir)
+        var count = 0
+        for adv in mir_lowering.mir_advisories:
+            if adv.message.contains("W-DICT-INDEX-PRESENCE"):
+                count = count + 1
+        expect(count >= 3).to_equal(true)
+
+    if host_os() != "linux":
+        skip("keeps plain dict index value comparisons and ?? working", "the link line uses Linux linker flags")
+    else:
+        it "keeps plain dict index value comparisons and ?? working":
+            expect(native_program_output(VALUE_EQ_SRC, "dict_index_presence_value_eq")).to_equal("true true true 42 true false\n")

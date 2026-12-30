@@ -1,0 +1,100 @@
+# ForwardRenderer3D legacy output pin
+
+"""
+## Purpose and audience
+Pins the exact Phong, Unlit and PBR-as-Phong pixels of ForwardRenderer3D, so
+the reference PBR path can be added without changing existing output.
+Audience: engineers changing the 3D render path.
+
+## Compatibility and limitations
+Every vertex here lies well off the mirror direction, so no fixture shows a
+Phong highlight. renderer3d_phong_highlight_spec covers those.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.math3d.{Vec3}
+use std.nogc_sync_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_sync_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_sync_mut.engine.component.mesh.{Vertex3D, MeshData, LightData, directional_light, point_light, spot_light}
+use std.nogc_sync_mut.engine.render.material3d.{Material3D, pbr_material, phong_material, unlit_material}
+use std.nogc_sync_mut.engine.render.renderer3d.{ForwardRenderer3D}
+use std.nogc_sync_mut.engine.scene.node3d.{NodeStore3D}
+
+# A 2x2 quad at z = 2 facing the camera (normal -Z). The camera sits at the
+# origin, looks along +Z and has an orthographic half height of 1, so the quad
+# covers the whole target.
+fn facing_quad() -> MeshData:
+    val n = Vec3(x: 0.0, y: 0.0, z: -1.0)
+    MeshData(
+        vertices: [
+            Vertex3D.create(Vec3(x: -1.0, y: -1.0, z: 2.0), n, 0.0, 1.0),
+            Vertex3D.create(Vec3(x: 1.0, y: -1.0, z: 2.0), n, 1.0, 1.0),
+            Vertex3D.create(Vec3(x: 1.0, y: 1.0, z: 2.0), n, 1.0, 0.0),
+            Vertex3D.create(Vec3(x: -1.0, y: 1.0, z: 2.0), n, 0.0, 0.0)
+        ],
+        indices: [0, 1, 2, 0, 2, 3],
+        aabb_min: Vec3(x: -1.0, y: -1.0, z: 2.0),
+        aabb_max: Vec3(x: 1.0, y: 1.0, z: 2.0)
+    )
+
+fn render_quad(material: Material3D, light: LightData) -> ForwardRenderer3D:
+    var nodes = NodeStore3D.create()
+    var reg = ComponentRegistry3D.create()
+    val cam_id = nodes.create_node("camera")
+    reg.attach(cam_id, Component3D.Camera(data: Camera3DData.orthographic(1.0, 1.0, 0.1, 10.0)))
+    val light_id = nodes.create_node("light")
+    reg.attach(light_id, Component3D.Light(data: light))
+    val quad_id = nodes.create_node("quad")
+    reg.attach(quad_id, Component3D.Mesh(mesh: facing_quad(), material: material))
+    var renderer = ForwardRenderer3D.create(4, 4)
+    renderer.clear()
+    renderer.render_scene(nodes, reg, cam_id)
+    renderer
+
+# Every pixel as "r,g,b,a", or "mixed" when the target is not uniform.
+fn uniform_pixel(renderer: ForwardRenderer3D) -> text:
+    val px = renderer.get_pixels()
+    val first = px[0]
+    for p in px:
+        if p != first:
+            return "mixed"
+    "{(first >> 24) & 255},{(first >> 16) & 255},{(first >> 8) & 255},{first & 255}"
+
+val _BASE = EngineColor(r: 0.6, g: 0.25, b: 0.0, a: 1.0)
+val _TOWARD_QUAD = Vec3(x: 0.0, y: 0.0, z: 1.0)
+
+# @req: REQ-ENGINE-Renderer3d-001
+describe "ForwardRenderer3D legacy output":
+    it "keeps unlit colour as the raw albedo":
+        step("Render an unlit quad")
+        val sun = directional_light(_TOWARD_QUAD, EngineColor.white(), 0.5)
+        # oracle: floor(0.5*255)=127, floor(0.25*255)=63
+        val r = render_quad(unlit_material(EngineColor(r: 0.5, g: 0.25, b: 0.0, a: 1.0)), sun)
+        expect(uniform_pixel(r)).to_equal("127,63,0,255")
+
+    it "keeps directional Phong shading":
+        step("Light the quad head on at half intensity")
+        # oracle: albedo * (0.1 ambient + 0.5 * NdotL 1) = 0.36, 0.15 -> 91, 38
+        val sun = directional_light(_TOWARD_QUAD, EngineColor.white(), 0.5)
+        expect(uniform_pixel(render_quad(phong_material(_BASE, 32.0), sun))).to_equal("91,38,0,255")
+
+    it "keeps PBR materials on the Phong path":
+        step("Render a PBR quad through the legacy renderer")
+        val sun = directional_light(_TOWARD_QUAD, EngineColor.white(), 0.5)
+        expect(uniform_pixel(render_quad(pbr_material(_BASE, 0.0, 0.5), sun))).to_equal("91,38,0,255")
+
+    it "keeps point light range falloff":
+        step("Light the quad from the camera position with range 2")
+        # oracle: every corner has d^2 = 6, NdotL = 2/sqrt(6) = 0.816497,
+        # attenuation 1/(1 + 6/4) = 0.4, so albedo * (0.1 + 0.326599)
+        # = 0.255959, 0.106650 -> 65, 27
+        val lamp = point_light(EngineColor.white(), 1.0, 2.0)
+        expect(uniform_pixel(render_quad(phong_material(_BASE, 32.0), lamp))).to_equal("65,27,0,255")
+
+    it "keeps spot light cone falloff":
+        step("Narrow the lamp to a cone with cos inner 0.9 and outer 0.7")
+        # oracle: cone (0.816497 - 0.7) / 0.2001 = 0.582192, so
+        # albedo * (0.1 + 0.326599 * 0.582192) = 0.174086, 0.072536 -> 44, 18
+        val spot = spot_light(_TOWARD_QUAD, EngineColor.white(), 1.0, 2.0, 0.9, 0.7)
+        expect(uniform_pixel(render_quad(phong_material(_BASE, 32.0), spot))).to_equal("44,18,0,255")

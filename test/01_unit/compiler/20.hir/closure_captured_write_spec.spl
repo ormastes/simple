@@ -1,0 +1,132 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A closure must not write into a captured value
+
+A closure captures enclosing locals by value, so `xs[0] = v`, `p.x = v` or
+`xs.push(v)` on a captured array, dict, tuple or struct changes only the copy.
+HIR lowering refuses the write, as the parser stage refuses `n = v`. A class
+object is shared, so a write through it is allowed. In a trailing colon block
+(`it "x":`) the same write only warns until those sites are migrated.
+"""
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.core.parser.{parse_module_silent}
+use compiler.core.capture_write_check.{capture_write_check_module, capture_write_warnings}
+
+val HEAD = "struct P:\n    x: i64\n    xs: [i64]\n    me bump():\n        self.x = self.x + 1\nstruct R:\n    x: i64\n    c: C\nclass C:\n    x: i64\n    xs: [i64]\n    p: P\nvar g: [i64] = []\nfn mk() -> P:\n    P(x: 1, xs: [])\nfn run(name: text, body: fn()):\n    body()\nfn outer(q: P, c: C):\n    var xs = [1]\n    var d: Dict<text, i64> = \{\}\n    var p = P(x: 1, xs: [1])\n    var t = (1, 2)\n    var cs = [c]\n    var ps = [P(x: 1, xs: [])]\n    var r = R(x: 1, c: c)\n    val u = mk()\n"
+
+# "error:NAME@LINE " or "warning:NAME@LINE " for each captured write.
+fn findings(source: text) -> text:
+    val ast = parse_full_frontend(source, "cap.spl", "cap", Logger(level: 0))
+    var lowering = HirLowering.with_filename("cap.spl")
+    lowering.lower_module(ast)
+    var out = ""
+    var i = 0
+    while i < lowering.diagnostic_messages.len():
+        val message = lowering.diagnostic_messages[i]
+        if message.contains("captured variable"):
+            val level = if lowering.diagnostic_recovered[i]: "warning" else: "error"
+            val name = message.split("captured variable `")[1].split("`")[0]
+            val line = message.split("(line ")[1].split(")")[0]
+            out = out + "{level}:{name}@{line} "
+        i = i + 1
+    out
+
+fn in_closure(body: text) -> text:
+    findings(HEAD + "    val f = \\v:\n        " + body + "\n        v\n    f(1)\n")
+
+fn in_block(body: text) -> text:
+    findings(HEAD + "    run \"b\":\n        " + body + "\n")
+
+describe "write into a captured value":
+    it "is refused through an index, a field and a method":
+        for body in ["xs[0] = v", "xs[0] += v", "xs.push(v)", "xs.sort()", "xs.reverse()", "if v > 0: xs.push(v)"]:
+            step(body)
+            expect(in_closure(body)).to_equal("error:xs@28 ")
+        for body in ["p.x = v", "p.xs[0] = v", "p.xs.push(v)", "p.bump()"]:
+            step(body)
+            expect(in_closure(body)).to_equal("error:p@28 ")
+        expect(in_closure("d[\"k\"] = v")).to_equal("error:d@28 ")
+        expect(in_closure("d.remove(\"k\")")).to_equal("error:d@28 ")
+        expect(in_closure("t[0] = v")).to_equal("error:t@28 ")
+        expect(in_closure("q.x = v")).to_equal("error:q@28 ")
+        expect(in_closure("u.x = v")).to_equal("error:u@28 ")
+        expect(in_closure("ps[0].x = v")).to_equal("error:ps@28 ")
+        expect(in_closure("r.x = v")).to_equal("error:r@28 ")
+
+    it "is refused in a nested fn and in a lambda inside a lambda":
+        expect(findings(HEAD + "    fn inner(v: i64) -> i64:\n        xs.push(v)\n        v\n    inner(1)\n")).to_equal("error:xs@28 ")
+        expect(in_closure("[1].each(\\w: xs.push(w))")).to_equal("error:xs@28 ")
+
+    it "is allowed through a class object":
+        for body in ["c.x = v", "c.xs[0] = v", "c.xs.push(v)", "c.p.x = v", "cs[0].x = v", "r.c.x = v"]:
+            step(body)
+            expect(in_closure(body)).to_equal("")
+
+    it "leaves own locals, module variables and reads alone":
+        expect(in_closure("var ys = [1]\n        ys[0] = v\n        ys.push(v)")).to_equal("")
+        expect(in_closure("g.push(v)")).to_equal("")
+        expect(in_closure("xs.len()")).to_equal("")
+        step("The enclosing function may still write after the closure")
+        expect(findings(HEAD + "    val f = \\v: v\n    xs[0] = 2\n    xs.push(1)\n")).to_equal("")
+
+    it "leaves a copy of the captured value alone":
+        expect(in_closure("var ys = xs\n        ys.push(v)")).to_equal("")
+
+    it "uses one list of writing methods in both stages":
+        for method in ["push", "append", "extend", "insert", "remove", "pop", "clear", "set", "sort", "reverse", "map", "len"]:
+            step(method)
+            parse_module_silent("fn outer():\n    var xs = [1]\n    val f = \\v: xs.{method}(v)\n    f(1)\n", "cap.spl")
+            val flat = capture_write_check_module() == "" and capture_write_warnings().len() == 1
+            expect(flat).to_equal(in_closure("xs.{method}(v)") == "error:xs@28 ")
+
+    it "tells a struct self from a class self":
+        val body = " P:\n    x: i64\n    me go():\n        val f = \\v:\n            self.x = v\n            v\n        f(1)\n"
+        expect(findings("struct" + body)).to_equal("error:self@5 ")
+        expect(findings("class" + body)).to_equal("")
+
+    it "treats a script's top-level var as a module variable":
+        val run = "fn run(name: text, body: fn()):\n    body()\nvar seen = [1]\nval f = \\v:\n    seen.push(v)\n    v\nf(1)\nrun \"b\":\n    seen.push(2)\n"
+        expect(findings(run)).to_equal("")
+        step("A local with the same name is still a local")
+        expect(findings(run + "run \"c\":\n    var seen = [2]\n    val h = \\v:\n        seen.push(v)\n        v\n    h(1)\n")).to_equal("error:seen@13 ")
+
+    it "names the class object as the replacement":
+        val ast = parse_full_frontend(HEAD + "    val f = \\v:\n        xs.push(v)\n        v\n    f(1)\n", "cap.spl", "cap", Logger(level: 0))
+        var lowering = HirLowering.with_filename("cap.spl")
+        lowering.lower_module(ast)
+        expect(lowering.diagnostic_messages.join("\n")).to_contain("cannot assign to captured variable `xs` inside a closure through `push` (line 28): closures capture enclosing locals by value and are read-only; return the new value or write to a field of a class object instead")
+
+describe "the same write in a colon block":
+    it "warns":
+        expect(in_block("xs.push(1)")).to_equal("warning:xs@28 ")
+        expect(in_block("p.x = 1")).to_equal("warning:p@28 ")
+        expect(in_block("c.x = 1")).to_equal("")
+
+    it "is refused when a closure stands between the block and the local":
+        expect(in_block("val f = \\v:\n            xs.push(v)\n            v\n        f(1)")).to_equal("error:xs@29 ")
+
+    it "warns for a closure's own block and refuses nothing of the closure":
+        expect(findings(HEAD + "    val f = \\v:\n        var ys = [1]\n        run \"b\":\n            ys.push(v)\n        v\n    f(1)\n")).to_equal("warning:ys@30 ")
+
+    it "warns for a plain assignment too":
+        parse_module_silent("fn run(name: text, body: fn()):\n    body()\nfn outer():\n    var n = 0\n    run \"b\":\n        n = n + 1\n", "cap.spl")
+        expect(capture_write_check_module()).to_equal("")
+        val warnings = capture_write_warnings()
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0]).to_start_with("warning[W-CAPTURED-WRITE]: cannot assign to captured variable `n` inside a colon block (line 6)")
+        expect(warnings[0]).to_contain("write to a field of a class object")
+
+    it "checks the blocks and closures of a top-level statement":
+        val head = "var g = 0\nfn run(name: text, body: fn()):\n    body()\nrun \"a\":\n    var n = 0\n"
+        parse_module_silent(head + "    run \"b\":\n        n = 1\n        g = 1\n", "cap.spl")
+        expect(capture_write_check_module()).to_equal("")
+        val warnings = capture_write_warnings()
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0]).to_contain("captured variable `n` inside a colon block (line 7)")
+        step("A plain assignment in a closure there is refused")
+        parse_module_silent(head + "    val f = \\v:\n        g = v\n        n = v\n        v\n    f(1)\n", "cap.spl")
+        expect(capture_write_check_module()).to_start_with("cannot assign to captured variable `n`")

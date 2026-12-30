@@ -89,6 +89,12 @@ pub(crate) struct ImportMapResult {
     /// global's interface-slice row, so a literal-only edit reaches every
     /// caller whose slice names the global.
     pub data_literals: std::collections::HashMap<String, simple_parser::ast::Expr>,
+    /// Mangled symbols of free functions (`fn` and `extern fn`, never types,
+    /// methods, or data). Used to detect ambiguous bare calls across star imports.
+    pub free_fn_symbols: std::collections::HashSet<String>,
+    /// Mangled symbols of `pub` free functions (`pub fn` / `pub extern fn`), so
+    /// a `pub` definition beats a non-`pub` one across two star imports.
+    pub public_fn_symbols: std::collections::HashSet<String>,
     /// Mangled function name → declared parameter count. Used by the codegen
     /// backend to strip the spurious nil receiver that HIR→MIR lowering adds
     /// to module-qualified free function calls (`mod.func(args)` → MIR args
@@ -97,6 +103,11 @@ pub(crate) struct ImportMapResult {
     /// to receive nil in its first register instead of the real argument.
     pub fn_arities: std::collections::HashMap<String, usize>,
     pub fn_return_types: std::collections::HashMap<String, simple_parser::Type>,
+    pub borrowed_params: crate::hir::lower::BorrowedParams,
+    /// Mangled free function name -> per-parameter read-only/non-retaining
+    /// summary (only entries with at least one `true` flag are retained).
+    /// Hashed into `InterfaceSliceIndex` so body flips invalidate callers.
+    pub readonly_params: std::collections::HashMap<String, Vec<bool>>,
     /// Defaults for uniquely resolved Owner.method symbols, excluding self.
     pub method_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
     /// Every declared parameter default in the closure, keyed by the
@@ -911,6 +922,8 @@ pub(crate) fn build_import_map(
     let mut duplicate_enum_defs: HashSet<String> = HashSet::new();
     let mut data_exports: HashSet<String> = HashSet::new();
     let mut data_literals: HashMap<String, simple_parser::ast::Expr> = HashMap::new();
+    let mut free_fn_symbols: HashSet<String> = HashSet::new();
+    let mut public_fn_symbols: HashSet<String> = HashSet::new();
     let mut fn_arities: HashMap<String, usize> = HashMap::new();
     let mut trait_impls: HashMap<String, Vec<String>> = HashMap::new();
     let mut vtable_type_owners: HashSet<String> = HashSet::new();
@@ -939,6 +952,16 @@ pub(crate) fn build_import_map(
     // returns: losing `u64` here turns native comparisons into mixed ANY/scalar
     // operations whose tagged ABI differs from raw machine integers.
     let mut fn_return_types: HashMap<String, simple_parser::Type> = HashMap::new();
+    let mut borrowed_params = crate::hir::lower::BorrowedParams::default();
+    let mut readonly_params: HashMap<String, Vec<bool>> = HashMap::new();
+    let mut value_kinds: HashMap<String, Option<bool>> = HashMap::new();
+    let mut owned_value_kinds: HashMap<(String, String), bool> = HashMap::new();
+    let mut type_aliases: HashMap<(String, String), simple_parser::Type> = HashMap::new();
+    let mut type_raw_to_mangled: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pending_borrowed_functions: Vec<(String, String, Vec<Option<crate::hir::lower::BorrowedParam>>)> =
+        Vec::new();
+    let mut pending_borrowed_methods: Vec<(String, String, Vec<Option<crate::hir::lower::BorrowedParam>>)> =
+        Vec::new();
     let mut mangled_method_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
     let mut interface_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
     let mut interface_decls: Vec<InterfaceDeclRow> = Vec::new();
@@ -964,19 +987,24 @@ pub(crate) fn build_import_map(
         arity: usize,
         defaults: Option<Vec<Option<simple_parser::ast::Expr>>>,
         return_type: Option<simple_parser::Type>,
+        borrowed: Vec<Option<crate::hir::lower::BorrowedParam>>,
     }
 
     enum ItemSummary {
         Function {
             bodied_runtime: bool,
+            public: bool,
             name: String,
             mangled: String,
             arity: usize,
             interface_defaults: Option<(String, Vec<Option<simple_parser::ast::Expr>>)>,
             return_type: Option<simple_parser::Type>,
+            borrowed: Vec<Option<crate::hir::lower::BorrowedParam>>,
+            readonly: Vec<bool>,
         },
         Class {
             name: String,
+            is_value_type: bool,
             type_mangled: String,
             fields: Vec<(String, simple_parser::Type)>,
             field_defaults: Vec<(String, simple_parser::ast::Expr)>,
@@ -1033,6 +1061,10 @@ pub(crate) fn build_import_map(
         Extend {
             methods: Vec<CallableSummary>,
         },
+        TypeAlias {
+            name: String,
+            ty: simple_parser::Type,
+        },
     }
 
     struct ModuleSummary {
@@ -1068,6 +1100,15 @@ pub(crate) fn build_import_map(
 
     fn extract_callable_return_type(f: &simple_parser::ast::FunctionDef) -> Option<simple_parser::Type> {
         f.return_type.clone()
+    }
+
+    fn extract_method_borrowed(f: &simple_parser::ast::FunctionDef) -> Vec<Option<crate::hir::lower::BorrowedParam>> {
+        let user_params = if f.params.first().is_some_and(|p| p.name == "self") {
+            &f.params[1..]
+        } else {
+            &f.params[..]
+        };
+        crate::hir::Lowerer::borrowed_param_row(user_params, &f.generic_params)
     }
 
     let target_arch = super::effective_target().arch;
@@ -1123,6 +1164,7 @@ pub(crate) fn build_import_map(
                     .then(|| format!("{prefix}__{}", f.name))
             }).collect();
             let own_consts = crate::hir::lower::module_lowering::const_literal_census(&ast.items);
+            let readonly_index = crate::hir::lower::FileReadonlyIndex::from_items(&ast.items);
             let mut items = Vec::new();
             let mut decl_rows: Vec<InterfaceDeclRow> = Vec::new();
             let mut item_metadata = ExportMetadata {
@@ -1166,6 +1208,7 @@ pub(crate) fn build_import_map(
                             None
                         };
                         let abi_override = crate::hir::lower::module_lowering::ast_function_abi_override(f);
+                        let has_abi_override = abi_override.is_some();
                         if matches!(
                             abi_override,
                             Some(crate::hir::lower::module_lowering::AstFnAbiOverride::ExternRuntime(_))
@@ -1180,20 +1223,30 @@ pub(crate) fn build_import_map(
                             };
                             items.push(ItemSummary::Function {
                                 bodied_runtime,
+                                public: f.visibility.is_public(),
                                 name: f.name.clone(),
                                 mangled,
                                 arity: f.params.len(),
                                 interface_defaults,
                                 return_type: f.return_type.clone(),
+                                borrowed: crate::hir::Lowerer::borrowed_param_row(&f.params, &f.generic_params),
+                                readonly: if !has_abi_override {
+                                    readonly_index.function_readonly_params(f)
+                                } else {
+                                    Vec::new()
+                                },
                             });
                         } else if let Some((k, v)) = interface_defaults {
                             items.push(ItemSummary::Function {
                                 bodied_runtime: false,
+                                public: false,
                                 name: String::new(),
                                 mangled: String::new(),
                                 arity: 0,
                                 interface_defaults: Some((k, v)),
                                 return_type: None,
+                                borrowed: Vec::new(),
+                                readonly: Vec::new(),
                             });
                         }
                     }
@@ -1222,10 +1275,12 @@ pub(crate) fn build_import_map(
                                 arity: method_arity(m),
                                 defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: extract_callable_return_type(m),
+                                borrowed: extract_method_borrowed(m),
                             })
                             .collect();
                         items.push(ItemSummary::Class {
                             name: c.name.clone(),
+                            is_value_type: c.is_value_type,
                             type_mangled,
                             fields,
                             field_defaults,
@@ -1309,6 +1364,7 @@ pub(crate) fn build_import_map(
                                 arity: method_arity(m),
                                 defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: extract_callable_return_type(m),
+                                borrowed: extract_method_borrowed(m),
                             })
                             .collect();
                         items.push(ItemSummary::Struct {
@@ -1350,6 +1406,7 @@ pub(crate) fn build_import_map(
                                 arity: method_arity(m),
                                 defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: None,
+                                borrowed: extract_method_borrowed(m),
                             })
                             .collect();
                         let mut named_variant_fields = Vec::new();
@@ -1396,6 +1453,7 @@ pub(crate) fn build_import_map(
                                 arity: method_arity(m),
                                 defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: None,
+                                borrowed: extract_method_borrowed(m),
                             })
                             .collect();
                         items.push(ItemSummary::Trait {
@@ -1418,6 +1476,7 @@ pub(crate) fn build_import_map(
                                     arity: method_arity(m),
                                     defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                     return_type: extract_callable_return_type(m),
+                                    borrowed: extract_method_borrowed(m),
                                 })
                                 .collect();
                             items.push(ItemSummary::Impl {
@@ -1440,9 +1499,16 @@ pub(crate) fn build_import_map(
                                 arity: method_arity(m),
                                 defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: extract_callable_return_type(m),
+                                borrowed: extract_method_borrowed(m),
                             })
                             .collect();
                         items.push(ItemSummary::Extend { methods });
+                    }
+                    simple_parser::ast::Node::TypeAlias(ta) => {
+                        items.push(ItemSummary::TypeAlias {
+                            name: ta.name.clone(),
+                            ty: ta.ty.clone(),
+                        });
                     }
                     _ => {}
                 }
@@ -1491,14 +1557,19 @@ pub(crate) fn build_import_map(
             }
         };
     let merge_callables = |callables: Vec<CallableSummary>,
+                           owner_prefix: &str,
                            fn_arities: &mut HashMap<String, usize>,
                            mangled_method_defaults: &mut HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
                            raw_to_mangled: &mut HashMap<String, Vec<String>>,
-                           fn_return_types: &mut HashMap<String, simple_parser::Type>| {
+                           fn_return_types: &mut HashMap<String, simple_parser::Type>,
+                           pending_borrowed_methods: &mut Vec<(String, String, Vec<Option<crate::hir::lower::BorrowedParam>>)>| {
         for c in callables {
             fn_arities.insert(c.mangled.clone(), c.arity);
             if let Some(defaults) = c.defaults {
                 mangled_method_defaults.insert(c.mangled.clone(), defaults);
+            }
+            if c.borrowed.iter().any(Option::is_some) {
+                pending_borrowed_methods.push((owner_prefix.to_string(), c.mangled.clone(), c.borrowed));
             }
             raw_to_mangled.entry(c.bare).or_default().push(c.mangled.clone());
             raw_to_mangled.entry(c.raw.clone()).or_default().push(c.mangled);
@@ -1520,11 +1591,14 @@ pub(crate) fn build_import_map(
             match item {
                 ItemSummary::Function {
                     bodied_runtime,
+                    public,
                     name,
                     mangled,
                     arity,
                     interface_defaults,
                     return_type,
+                    borrowed,
+                    readonly,
                 } => {
                     if bodied_runtime {
                         // A bare C symbol has no module segment. Preserve the
@@ -1536,8 +1610,25 @@ pub(crate) fn build_import_map(
                         interface_param_defaults.insert(key, defaults);
                     }
                     if !mangled.is_empty() {
+                        free_fn_symbols.insert(mangled.clone());
+                        if public {
+                            public_fn_symbols.insert(mangled.clone());
+                        }
                         fn_arities.insert(mangled.clone(), arity);
                         raw_to_mangled.entry(name.clone()).or_default().push(mangled.clone());
+                        if borrowed.iter().any(Option::is_some) {
+                            pending_borrowed_functions.push((prefix.clone(), mangled.clone(), borrowed));
+                        }
+                        if readonly.iter().any(|&b| b) {
+                            match readonly_params.get_mut(&mangled) {
+                                Some(existing) => existing.clear(),
+                                None => {
+                                    readonly_params.insert(mangled.clone(), readonly);
+                                }
+                            }
+                        } else {
+                            readonly_params.insert(mangled.clone(), Vec::new());
+                        }
                         if let Some(cap) = return_type {
                             fn_return_types.insert(mangled, cap.clone());
                             merge_return_type(&mut fn_return_types, name, Some(cap));
@@ -1546,6 +1637,7 @@ pub(crate) fn build_import_map(
                 }
                 ItemSummary::Class {
                     name,
+                    is_value_type,
                     type_mangled,
                     fields,
                     field_defaults,
@@ -1553,6 +1645,12 @@ pub(crate) fn build_import_map(
                     own_methods,
                     methods,
                 } => {
+                    record_value_kind(&mut value_kinds, &name, is_value_type);
+                    owned_value_kinds.insert((prefix.clone(), name.clone()), is_value_type);
+                    type_raw_to_mangled
+                        .entry(name.clone())
+                        .or_default()
+                        .push(type_mangled.clone());
                     raw_to_mangled.entry(name.clone()).or_default().push(type_mangled.clone());
                     data_exports.insert(type_mangled);
                     if !fields.is_empty() {
@@ -1579,13 +1677,19 @@ pub(crate) fn build_import_map(
                     }
                     merge_callables(
                         methods,
+                        &prefix,
                         &mut fn_arities,
                         &mut mangled_method_defaults,
                         &mut raw_to_mangled,
                         &mut fn_return_types,
+                        &mut pending_borrowed_methods,
                     );
                 }
                 ItemSummary::Extern { name, public, link } => {
+                    free_fn_symbols.insert(link.clone());
+                    if public {
+                        public_fn_symbols.insert(link.clone());
+                    }
                     if link == name {
                         raw_to_mangled.entry(name).or_default().push(link);
                     } else if public {
@@ -1618,6 +1722,12 @@ pub(crate) fn build_import_map(
                     field_defaults,
                     methods,
                 } => {
+                    record_value_kind(&mut value_kinds, &name, true);
+                    owned_value_kinds.insert((prefix.clone(), name.clone()), true);
+                    type_raw_to_mangled
+                        .entry(name.clone())
+                        .or_default()
+                        .push(type_mangled.clone());
                     type_method_sources.push((prefix.clone(), name.clone(), methods.iter().map(|m| m.bare.clone()).collect()));
                     if let Some(trait_name) = implements_trait {
                         let own_names = methods.iter().map(|m| m.bare.clone()).collect();
@@ -1646,10 +1756,12 @@ pub(crate) fn build_import_map(
                     }
                     merge_callables(
                         methods,
+                        &prefix,
                         &mut fn_arities,
                         &mut mangled_method_defaults,
                         &mut raw_to_mangled,
                         &mut fn_return_types,
+                        &mut pending_borrowed_methods,
                     );
                 }
                 ItemSummary::Enum {
@@ -1672,6 +1784,11 @@ pub(crate) fn build_import_map(
                         enum_runtime_id_names.insert(runtime_id, runtime_name.clone());
                     }
                     enum_runtime_names.insert(type_mangled.clone(), runtime_name);
+                    owned_value_kinds.insert((prefix.clone(), name.clone()), false);
+                    type_raw_to_mangled
+                        .entry(name.clone())
+                        .or_default()
+                        .push(type_mangled.clone());
                     raw_to_mangled.entry(name.clone()).or_default().push(type_mangled.clone());
                     data_exports.insert(type_mangled);
                     if enum_defs.contains_key(&name) {
@@ -1712,6 +1829,9 @@ pub(crate) fn build_import_map(
                         if let Some(defaults) = c.defaults {
                             mangled_method_defaults.entry(c.mangled.clone()).or_insert(defaults);
                         }
+                        if c.borrowed.iter().any(Option::is_some) {
+                            pending_borrowed_methods.push((prefix.clone(), c.mangled.clone(), c.borrowed));
+                        }
                         raw_to_mangled.entry(c.bare).or_default().push(c.mangled.clone());
                         raw_to_mangled.entry(c.raw).or_default().push(c.mangled);
                     }
@@ -1736,6 +1856,11 @@ pub(crate) fn build_import_map(
                     concrete_methods,
                 } => {
                     trait_def_names.insert(name.clone());
+                    owned_value_kinds.insert((prefix.clone(), name.clone()), false);
+                    type_raw_to_mangled
+                        .entry(name.clone())
+                        .or_default()
+                        .push(format!("{prefix}__{name}"));
                     trait_method_names.extend(method_names);
                     trait_default_methods
                         .entry(name.clone())
@@ -1746,6 +1871,9 @@ pub(crate) fn build_import_map(
                         fn_arities.insert(c.mangled.clone(), c.arity);
                         if let Some(defaults) = c.defaults {
                             mangled_method_defaults.entry(c.mangled.clone()).or_insert(defaults);
+                        }
+                        if c.borrowed.iter().any(Option::is_some) {
+                            pending_borrowed_methods.push((prefix.clone(), c.mangled.clone(), c.borrowed));
                         }
                         raw_to_mangled.entry(c.bare).or_default().push(c.mangled.clone());
                         raw_to_mangled.entry(c.raw).or_default().push(c.mangled);
@@ -1768,20 +1896,31 @@ pub(crate) fn build_import_map(
                     }
                     merge_callables(
                         methods,
+                        &prefix,
                         &mut fn_arities,
                         &mut mangled_method_defaults,
                         &mut raw_to_mangled,
                         &mut fn_return_types,
+                        &mut pending_borrowed_methods,
                     );
                 }
                 ItemSummary::Extend { methods } => {
                     merge_callables(
                         methods,
+                        &prefix,
                         &mut fn_arities,
                         &mut mangled_method_defaults,
                         &mut raw_to_mangled,
                         &mut fn_return_types,
+                        &mut pending_borrowed_methods,
                     );
+                }
+                ItemSummary::TypeAlias { name, ty } => {
+                    type_raw_to_mangled
+                        .entry(name.clone())
+                        .or_default()
+                        .push(format!("{prefix}__{name}"));
+                    type_aliases.insert((prefix.clone(), name), ty);
                 }
             }
         }
@@ -2130,6 +2269,51 @@ pub(crate) fn build_import_map(
     map.entry("get_errors".to_string())
         .or_insert_with(|| compile_result_get_errors.clone());
 
+    borrowed_params.value_kinds = value_kinds.into_iter().filter_map(|(name, kind)| Some((name, kind?))).collect();
+    let module_public_imports: HashMap<String, Vec<(Vec<String>, simple_parser::ast::ImportTarget)>> = metadata
+        .iter()
+        .map(|item| {
+            let rows = item
+                .public_imports
+                .iter()
+                .map(|(segments, target, _)| (segments.clone(), target.clone()))
+                .collect();
+            (item.prefix.clone(), rows)
+        })
+        .collect();
+    let resolve_borrowed_row = |callee_prefix: &str, row: Vec<Option<crate::hir::lower::BorrowedParam>>| {
+        row.into_iter()
+            .map(|slot| {
+                slot.map(|param| match param {
+                    crate::hir::lower::BorrowedParam::Named(name) => resolve_borrowed_param_in_module(
+                        callee_prefix,
+                        &name,
+                        &name,
+                        &owned_value_kinds,
+                        &type_aliases,
+                        &module_uses,
+                        &module_public_imports,
+                        &type_raw_to_mangled,
+                        &re_exports,
+                        &borrowed_params.value_kinds,
+                        &mut HashSet::new(),
+                    ),
+                    other => other,
+                })
+            })
+            .collect()
+    };
+    for (callee_prefix, mangled, row) in pending_borrowed_functions {
+        borrowed_params
+            .functions
+            .insert(mangled, resolve_borrowed_row(&callee_prefix, row));
+    }
+    for (callee_prefix, mangled, row) in pending_borrowed_methods {
+        borrowed_params
+            .methods
+            .insert(mangled, resolve_borrowed_row(&callee_prefix, row));
+    }
+
     // A bare payload owner that has multiple definitions is not safe to
     // resolve through the global name table. Erase the whole field, including
     // nested wrappers, so discovery order cannot invent an owner.
@@ -2150,6 +2334,7 @@ pub(crate) fn build_import_map(
 
     // Drop ambiguous (empty-name sentinel) entries before returning.
     fn_return_types.retain(|_, ty| !matches!(ty, simple_parser::Type::Simple(s) if s.is_empty()));
+    readonly_params.retain(|_, row| !row.is_empty());
     // Match the same unique symbol selected for native linkage. Never borrow
     // defaults from another type with the same bare owner/method name.
     let method_param_defaults = raw_to_mangled.iter().filter_map(|(raw, owners)| {
@@ -2183,8 +2368,12 @@ pub(crate) fn build_import_map(
         enum_runtime_collision,
         data_exports,
         data_literals,
+        free_fn_symbols,
+        public_fn_symbols,
         fn_arities,
         fn_return_types,
+        borrowed_params,
+        readonly_params,
     }
 }
 
@@ -2246,6 +2435,213 @@ fn record_struct_field_defaults<'a>(
     }
 }
 
+/// Two kinds under one name leave `None`.
+fn record_value_kind(kinds: &mut std::collections::HashMap<String, Option<bool>>, name: &str, is_value: bool) {
+    let kind = kinds.entry(name.to_string()).or_insert(Some(is_value));
+    if *kind != Some(is_value) {
+        *kind = None;
+    }
+}
+
+/// Resolve a callee's `&mut Named` parameter in the callee's own module,
+/// following local structs/classes/enums/type aliases and imported types/aliases
+/// (including `as` renames and facade re-exports) instead of relying on a flat
+/// project-wide bare-name map.
+/// Bug: `seed_native_mut_reference_to_aliased_struct_stops_2026-12-25`
+#[allow(clippy::too_many_arguments)]
+fn resolve_borrowed_param_in_module(
+    module_prefix: &str,
+    name: &str,
+    original_name: &str,
+    owned_value_kinds: &std::collections::HashMap<(String, String), bool>,
+    type_aliases: &std::collections::HashMap<(String, String), simple_parser::Type>,
+    module_uses: &std::collections::HashMap<String, Vec<(Vec<String>, simple_parser::ast::ImportTarget)>>,
+    module_public_imports: &std::collections::HashMap<String, Vec<(Vec<String>, simple_parser::ast::ImportTarget)>>,
+    type_raw_to_mangled: &std::collections::HashMap<String, Vec<String>>,
+    re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    fallback_value_kinds: &std::collections::HashMap<String, bool>,
+    visited: &mut std::collections::HashSet<(String, String)>,
+) -> crate::hir::lower::BorrowedParam {
+    use crate::hir::lower::BorrowedParam;
+    use simple_parser::Type;
+
+    if !visited.insert((module_prefix.to_string(), name.to_string())) {
+        return BorrowedParam::Named(original_name.to_string());
+    }
+    if let Some(&is_value) = owned_value_kinds.get(&(module_prefix.to_string(), name.to_string())) {
+        return if is_value {
+            BorrowedParam::InPlace
+        } else {
+            BorrowedParam::WriteBack
+        };
+    }
+    if let Some(target_ty) = type_aliases.get(&(module_prefix.to_string(), name.to_string())) {
+        return match target_ty {
+            Type::Array { .. } => BorrowedParam::InPlace,
+            Type::Simple(next) | Type::Generic { name: next, .. } => resolve_borrowed_param_in_module(
+                module_prefix,
+                next,
+                original_name,
+                owned_value_kinds,
+                type_aliases,
+                module_uses,
+                module_public_imports,
+                type_raw_to_mangled,
+                re_exports,
+                fallback_value_kinds,
+                visited,
+            ),
+            Type::Optional(_)
+            | Type::Tuple(_)
+            | Type::Function { .. }
+            | Type::Pointer { .. }
+            | Type::Capability { .. }
+            | Type::Union(_)
+            | Type::DynTrait(_)
+            | Type::UnitWithRepr { .. }
+            | Type::SelfType
+            | Type::Simd { .. } => BorrowedParam::WriteBack,
+            _ => BorrowedParam::Other,
+        };
+    }
+    if matches!(
+        name,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "int"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "uint"
+            | "f32"
+            | "f64"
+            | "float"
+            | "bool"
+            | "text"
+            | "str"
+            | "String"
+            | "char"
+            | "byte"
+            | "nil"
+            | "void"
+            | "usize"
+            | "isize"
+            | "Option"
+            | "Result"
+            | "Dict"
+            | "Map"
+            | "Set"
+    ) {
+        return BorrowedParam::WriteBack;
+    }
+
+    fn collect_imported_source_names<'a>(
+        target: &'a simple_parser::ast::ImportTarget,
+        local: &str,
+        explicit: &mut Vec<&'a str>,
+        has_glob: &mut bool,
+    ) {
+        match target {
+            simple_parser::ast::ImportTarget::Single(n) if n == local => explicit.push(n.as_str()),
+            simple_parser::ast::ImportTarget::Aliased { name, alias } if alias == local => {
+                explicit.push(name.as_str())
+            }
+            simple_parser::ast::ImportTarget::Group(items) => {
+                for item in items {
+                    collect_imported_source_names(item, local, explicit, has_glob);
+                }
+            }
+            simple_parser::ast::ImportTarget::Glob => *has_glob = true,
+            _ => {}
+        }
+    }
+
+    let find_target_module = |source_name: &str, segments: &[String]| -> Option<(String, String)> {
+        let norm_segments: Vec<&str> = segments
+            .iter()
+            .map(|s| if s == "std" { "lib" } else { s.as_str() })
+            .collect();
+        if let Some(mangled) = resolve_import_name_strict(source_name, &norm_segments, type_raw_to_mangled, re_exports)
+        {
+            if let Some(prefix) = mangled.strip_suffix(&format!("__{source_name}")) {
+                return Some((prefix.to_string(), source_name.to_string()));
+            }
+            if let Some((prefix, sym)) = mangled.rsplit_once("__") {
+                return Some((prefix.to_string(), sym.to_string()));
+            }
+        }
+        // Fallback for a facade module that re-exports a type alias (which is
+        // not registered in `re_exports`, only in `module_public_imports`).
+        let expected_prefix = norm_segments.join("__");
+        let stripped_prefix = (norm_segments.len() > 1).then(|| norm_segments[1..].join("__"));
+        for candidate_prefix in std::iter::once(expected_prefix).chain(stripped_prefix) {
+            if module_public_imports.contains_key(&candidate_prefix)
+                || owned_value_kinds.contains_key(&(candidate_prefix.clone(), source_name.to_string()))
+                || type_aliases.contains_key(&(candidate_prefix.clone(), source_name.to_string()))
+            {
+                return Some((candidate_prefix, source_name.to_string()));
+            }
+        }
+        None
+    };
+
+    let mut explicit_targets: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut glob_targets: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for (segments, target) in module_uses
+        .get(module_prefix)
+        .into_iter()
+        .flatten()
+        .chain(module_public_imports.get(module_prefix).into_iter().flatten())
+    {
+        let mut explicit = Vec::new();
+        let mut has_glob = false;
+        collect_imported_source_names(target, name, &mut explicit, &mut has_glob);
+        for source_name in explicit {
+            if let Some(found) = find_target_module(source_name, segments) {
+                explicit_targets.insert(found);
+            }
+        }
+        if has_glob {
+            if let Some(found) = find_target_module(name, segments) {
+                glob_targets.insert(found);
+            }
+        }
+    }
+    let chosen = if explicit_targets.len() == 1 {
+        explicit_targets.into_iter().next()
+    } else if explicit_targets.is_empty() && glob_targets.len() == 1 {
+        glob_targets.into_iter().next()
+    } else {
+        None
+    };
+    if let Some((target_prefix, target_name)) = chosen {
+        return resolve_borrowed_param_in_module(
+            &target_prefix,
+            &target_name,
+            original_name,
+            owned_value_kinds,
+            type_aliases,
+            module_uses,
+            module_public_imports,
+            type_raw_to_mangled,
+            re_exports,
+            fallback_value_kinds,
+            visited,
+        );
+    }
+
+    if let Some(&is_value) = fallback_value_kinds.get(name) {
+        return if is_value {
+            BorrowedParam::InPlace
+        } else {
+            BorrowedParam::WriteBack
+        };
+    }
+    BorrowedParam::Named(original_name.to_string())
+}
+
 fn record_struct_fields(
     struct_defs: &mut std::collections::HashMap<String, Vec<(String, simple_parser::Type)>>,
     unique_struct_owners: &mut std::collections::HashMap<String, String>,
@@ -2289,7 +2685,38 @@ pub(crate) fn build_use_map_from_ast(
     all_mangled: &std::collections::HashMap<String, Vec<String>>,
     re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
 ) -> std::collections::HashMap<String, String> {
+    let empty = std::collections::HashSet::new();
+    build_use_map_with_glob_ambiguities(ast, all_mangled, re_exports, &empty, &empty).0
+}
+
+/// Build a per-module use map and report bare free functions brought in by two
+/// or more star imports (`use a.*` + `use b.*`) with distinct definitions.
+///
+/// Precedence matches the seed interpreter, seed JIT, core interpreter, and
+/// self-hosted HIR (Decision 31 / bug
+/// `two_star_imports_of_one_name_pick_one_silently_2026-12-26`):
+/// 1. Explicit named/aliased import (`use m.{f}` / `use m.{f as g}`) always
+///    beats star imports regardless of statement order.
+/// 2. Two star-import routes to the same definition (e.g. a re-export facade)
+///    collapse to that single definition.
+/// 3. Among multiple star-import providers, `pub fn` beats non-`pub fn`
+///    regardless of import order.
+/// 4. Remaining multi-provider free functions are excluded from `use_map` and
+///    recorded in the returned ambiguity map so any actual reference fails
+///    compilation instead of silently taking the last import.
+pub(crate) fn build_use_map_with_glob_ambiguities(
+    ast: &simple_parser::ast::Module,
+    all_mangled: &std::collections::HashMap<String, Vec<String>>,
+    re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    free_fn_symbols: &std::collections::HashSet<String>,
+    public_fn_symbols: &std::collections::HashSet<String>,
+) -> (
+    std::collections::HashMap<String, String>,
+    std::collections::HashMap<String, Vec<String>>,
+) {
     let mut use_map = std::collections::HashMap::new();
+    let mut explicit_names = std::collections::HashSet::new();
+    let mut glob_fn_providers: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let mut scan = UseMapScan::default();
 
     super::discovery::visit_ast_nodes(&ast.items, &mut |item| match item {
@@ -2299,7 +2726,10 @@ pub(crate) fn build_use_map_from_ast(
                 &use_stmt.target,
                 all_mangled,
                 re_exports,
+                free_fn_symbols,
                 &mut use_map,
+                &mut explicit_names,
+                &mut glob_fn_providers,
                 &mut scan,
             );
         }
@@ -2309,19 +2739,56 @@ pub(crate) fn build_use_map_from_ast(
                 &export_use.target,
                 all_mangled,
                 re_exports,
+                free_fn_symbols,
                 &mut use_map,
+                &mut explicit_names,
+                &mut glob_fn_providers,
                 &mut scan,
             );
         }
         simple_parser::ast::Node::MultiUse(multi_use) => {
             for (path, target) in &multi_use.imports {
-                collect_use_imports(&path.segments, target, all_mangled, re_exports, &mut use_map, &mut scan);
+                collect_use_imports(
+                    &path.segments,
+                    target,
+                    all_mangled,
+                    re_exports,
+                    free_fn_symbols,
+                    &mut use_map,
+                    &mut explicit_names,
+                    &mut glob_fn_providers,
+                    &mut scan,
+                );
             }
         }
         _ => {}
     });
 
-    use_map
+    let mut glob_ambiguous: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for (raw_name, mut providers) in glob_fn_providers {
+        if explicit_names.contains(&raw_name) {
+            continue;
+        }
+        if providers.len() > 1 {
+            let public_only: Vec<String> = providers
+                .iter()
+                .filter(|mangled| public_fn_symbols.contains(*mangled))
+                .cloned()
+                .collect();
+            if !public_only.is_empty() {
+                providers = public_only;
+            }
+        }
+        if providers.len() == 1 {
+            use_map.insert(raw_name, providers.into_iter().next().unwrap());
+        } else if providers.len() > 1 {
+            use_map.remove(&raw_name);
+            providers.sort();
+            glob_ambiguous.insert(raw_name, providers);
+        }
+    }
+
+    (use_map, glob_ambiguous)
 }
 
 fn collect_use_imports(
@@ -2329,7 +2796,10 @@ fn collect_use_imports(
     target: &simple_parser::ast::ImportTarget,
     all_mangled: &std::collections::HashMap<String, Vec<String>>,
     re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    free_fn_symbols: &std::collections::HashSet<String>,
     use_map: &mut std::collections::HashMap<String, String>,
+    explicit_names: &mut std::collections::HashSet<String>,
+    glob_fn_providers: &mut std::collections::HashMap<String, Vec<String>>,
     scan: &mut UseMapScan,
 ) {
     let segments: Vec<&str> = path_segments
@@ -2341,6 +2811,7 @@ fn collect_use_imports(
         simple_parser::ast::ImportTarget::Single(name) => {
             if let Some(mangled) = resolve_import_name(name, &segments, all_mangled, re_exports) {
                 use_map.insert(name.clone(), mangled);
+                explicit_names.insert(name.clone());
             }
             // A module-only import (`import std.env.variables`) is encoded as
             // path `std.env` plus Single(`variables`). Preserve collision-safe
@@ -2381,6 +2852,15 @@ fn collect_use_imports(
                 if raw_name.contains('.') || use_map.contains_key(raw_name) {
                     continue;
                 }
+                // Private (`_`-prefixed) helpers must never leak through an
+                // unrelated selective import's bare multi-candidate scan
+                // (`use other.{other_value}` must not bind `other`'s private
+                // `_sffi_env_get`; mirroring `Glob`, private names must be
+                // imported explicitly by name).
+                // seed_native_private_helper_of_other_module_called_2026-12-24
+                if raw_name.starts_with('_') {
+                    continue;
+                }
                 // This scan brings in names the `use` did not write. A
                 // text-only builtin must be imported BY NAME to shadow the
                 // builtin: with a free `byte_len` in the imported module and
@@ -2404,6 +2884,7 @@ fn collect_use_imports(
         simple_parser::ast::ImportTarget::Aliased { name, alias } => {
             if let Some(mangled) = resolve_import_name(name, &segments, all_mangled, re_exports) {
                 use_map.insert(alias.clone(), mangled);
+                explicit_names.insert(alias.clone());
             }
             // Whole-module alias (`use std.game2d as g`): key the module's
             // free functions as `g.<fn>` so `g.run(...)` resolves exactly as
@@ -2421,14 +2902,31 @@ fn collect_use_imports(
         }
         simple_parser::ast::ImportTarget::Group(items) => {
             for item in items {
-                collect_use_imports(path_segments, item, all_mangled, re_exports, use_map, scan);
+                collect_use_imports(
+                    path_segments,
+                    item,
+                    all_mangled,
+                    re_exports,
+                    free_fn_symbols,
+                    use_map,
+                    explicit_names,
+                    glob_fn_providers,
+                    scan,
+                );
             }
         }
         simple_parser::ast::ImportTarget::Glob => {
             let glob_scope = StrictImportScope::new(&segments, re_exports);
             for raw_name in all_mangled.keys().filter(|name| !name.starts_with('_')) {
                 if let Some(mangled) = glob_scope.resolve(raw_name, all_mangled) {
-                    use_map.insert(raw_name.clone(), mangled);
+                    if !raw_name.contains('.') && free_fn_symbols.contains(&mangled) {
+                        let providers = glob_fn_providers.entry(raw_name.clone()).or_default();
+                        if !providers.contains(&mangled) {
+                            providers.push(mangled);
+                        }
+                    } else if !explicit_names.contains(raw_name) {
+                        use_map.insert(raw_name.clone(), mangled);
+                    }
                 }
             }
         }
@@ -2577,8 +3075,8 @@ impl<'s, 'r> StrictImportScope<'s, 'r> {
 
 const FAMILY_ROOTS: [&str; 5] = [
     "common",
-    "nogc_sync_mut",
     "nogc_async_mut",
+    "nogc_sync_mut",
     "gc_async_mut",
     "nogc_async_mut_noalloc",
 ];

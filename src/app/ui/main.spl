@@ -10,12 +10,22 @@
 use app.ui.tui.app.{run_tui}
 use app.ui.web.server.{run_web, run_web_with_access_store}
 use app.ui.electron.app.{run_electron}
-use app.ui.tauri.app.{run_tauri}
+use app.ui.tauri.app.{run_tauri, run_tauri_mobile}
+use app.ui.ios_metal.main.{run_ios_metal_with_args}
+use std.nogc_sync_mut.package.mobile.app_catalog.{mobile_app_catalog_lookup, mobile_app_catalog_format_table}
 use app.ui.browser.app.{run_browser_gui, run_browser_gui_with_access_store}
 use app.ui.none.app.{run_headless, run_headless_with_access_store}
 use app.ui.tui_web.app.{run_tui_web, run_tui_web_with_access_store}
 use app.ui.cli.{run_cli_observer, run_cli_observer_with_access_store}
 use app.ui.detect.{detect_gui_backend}
+use app.ui.presentation_switch.{
+    CMD_TUI_PRESENTATION_SWITCH,
+    CMD_GUI_VIEW_SWITCH_PRESENTATION,
+    detect_presentation_host_environment,
+    probe_presentation_target,
+    format_presentation_targets_sdn
+}
+use app.ui.backend_loader.{HandoffPlanRequest, plan_backend_handoff, run_ui_backend_handoff}
 use app.ui.render.types.{RenderConfig, RenderResult}
 use app.ui.render.parser.{parse_render_args}
 use app.ui.render.config.{resolve_config}
@@ -24,7 +34,7 @@ use app.ui.render.core.{execute_render}
 use app.ui.render.export.{export_text, export_html, export_to_file}
 use app.ui.backend_entry_args.{parse_ui_port_or_default}
 use app.io.cli_ops.{cli_get_args}
-use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_async_mut.io.file_ops.{file_exists}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
 
@@ -74,6 +84,46 @@ fn main() -> i64:
             val file_path = cli_args[1]
             val port = parse_port(cli_args)
             return run_tauri(file_path, port)
+
+        "mobile" =>
+            if cli_args.len() >= 2 and cli_args[1] == "--list-apps":
+                print mobile_app_catalog_format_table()
+                return 0
+            var file_path = "examples/06_io/ui/mobile_apps/simple_hub.ui.sdn"
+            if cli_args.len() >= 3 and cli_args[1] == "--app":
+                match mobile_app_catalog_lookup(cli_args[2]):
+                    case Some(found):
+                        file_path = found.entry_path
+                    case None:
+                        print "Error: Unknown mobile app '{cli_args[2]}' (use --list-apps)"
+                        return 1
+            elif cli_args.len() >= 2 and cli_args[1].starts_with("--app="):
+                val app_q = cli_args[1][6:]
+                match mobile_app_catalog_lookup(app_q):
+                    case Some(found):
+                        file_path = found.entry_path
+                    case None:
+                        print "Error: Unknown mobile app '{app_q}' (use --list-apps)"
+                        return 1
+            elif cli_args.len() >= 2 and not cli_args[1].starts_with("-"):
+                if not file_exists(cli_args[1]):
+                    match mobile_app_catalog_lookup(cli_args[1]):
+                        case Some(maybe_app):
+                            file_path = maybe_app.entry_path
+                        case None:
+                            file_path = cli_args[1]
+                else:
+                    file_path = cli_args[1]
+            val port = parse_port(cli_args)
+            return run_tauri_mobile(file_path, port)
+
+        "ios" | "ios_metal" =>
+            var sub_args: [text] = []
+            var j = 1
+            while j < cli_args.len():
+                sub_args.push(cli_args[j])
+                j = j + 1
+            return run_ios_metal_with_args(sub_args)
 
         "electron" =>
             if cli_args.len() < 2:
@@ -147,6 +197,45 @@ fn main() -> i64:
             val file_path = cli_args[1]
             return run_headless_with_access_store(file_path: file_path, access_db_path: access_db_path)
 
+        "presentations" | "presentation.switch" | "view.switch_presentation" | "switch" =>
+            val env = detect_presentation_host_environment()
+            if cli_args.len() < 3:
+                val current = if cli_args.len() == 2: cli_args[1] else: "none"
+                print format_presentation_targets_sdn(env, current)
+                return 0
+            val file_path = cli_args[1]
+            val target_mode = cli_args[2]
+            val port = parse_port(cli_args)
+            val cap = probe_presentation_target(env, target_mode)
+            if not cap.available:
+                print "Error: presentation target '{target_mode}' unavailable ({cap.reason})"
+                return 1
+            val handoff_secret = "local-cli-switch-key"
+            val desc = plan_backend_handoff(HandoffPlanRequest(
+                source_backend: "cli",
+                target_backend: cap.backend,
+                session_id: "cli-switch",
+                generation: 1,
+                command_owner_id: "cli-owner",
+                file_path: file_path,
+                port: port,
+                access_db_path: access_db_path,
+                restore_focus_id: "",
+                restore_scroll_anchor: "",
+                live_in_process_available: cap.backend == "tui",
+                live_ipc_available: false,
+                secret: handoff_secret
+            ))
+            if desc.mode == "in_process_live" and desc.target_backend == "tui":
+                return run_tui(file_path)
+            val handoff_res = run_ui_backend_handoff(desc, handoff_secret)
+            match handoff_res:
+                Ok(code):
+                    return code
+                Err(err):
+                    print "Error: presentation handoff failed ({err})"
+                    return 1
+
         "-h" | "--help" =>
             val progress = render_progress(log_opts.progress, 0, 1, "usage")
             if progress != "":
@@ -199,6 +288,9 @@ fn print_usage():
     print "  simple ui <file.ui.sdn>                      Auto-detect backend (default)"
     print "  simple ui tui <file.ui.sdn>                  TUI mode (terminal)"
     print "  simple ui tauri <file.ui.sdn> [--port N]     Tauri desktop mode"
+    print "  simple ui mobile <file.ui.sdn> [--port N]    Tauri mobile touch mode (iOS/Android)"
+    print "  simple ui ios <file.ui.sdn> [--device iphone|ipad] [--orientation portrait|landscape]"
+    print "                                               iOS Metal responsive phone/tablet runner"
     print "  simple ui web <file.ui.sdn> [--port N]       Web GUI mode"
     print "  simple ui electron <file.ui.sdn> [--port N]  Electron desktop mode"
     print "  simple ui browser <file.ui.sdn> [--port N]   Browser engine mode (GPU/software)"
@@ -207,6 +299,8 @@ fn print_usage():
     print "  simple ui tui_web <file.ui.sdn> [--port N]   TUI + web hybrid mode"
     print "  simple ui headless <file.ui.sdn>             Headless mode (testing/CI)"
     print "  simple ui none <file.ui.sdn>                 Alias for headless"
+    print "  simple ui presentations [active_backend]     Probe available presentation targets & reasons"
+    print "  simple ui switch <file.ui.sdn> <target>      Switch/launch target presentation ({CMD_TUI_PRESENTATION_SWITCH} / {CMD_GUI_VIEW_SWITCH_PRESENTATION})"
     print "  simple ui render [file] [options]             Export render (text/html)"
     print ""
     print "Render options:"
@@ -222,6 +316,8 @@ fn print_usage():
     print ""
     print "Options:"
     print "  --port N       Port for web/tauri/electron server (default: 3000)"
+    print "  --host ADDR    Address the web server listens on (default: 127.0.0.1)"
+    print "  --test-api     Mount /api/test/ on the web server; it needs the printed SIMPLE_UI_TOKEN"
     print "  --backend X    GPU backend for browser mode: cuda|vulkan|cpu|software|auto (default: auto)"
     print "  -h, --help     Show this help"
     print ""

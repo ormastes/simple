@@ -17,7 +17,9 @@ use app.io.cli_commands.{cli_run_lex}
 use app.io.cli_ops.{fault_set_stack_overflow_detection, fault_set_max_recursion_depth, fault_set_timeout, fault_set_execution_limit}
 use app.io.cli_ops.{_cli_eprint}
 use app.io.cli_commands.{cli_handle_linkers, cli_run_file}
+use app.cli.llm_dashboard_options.{llm_dashboard_refuses}
 use app.cli.cli_helpers.{print_cli_help, read_sdn_run_config}
+use app.cli._CliMain.startup_policy.{cli_test_command_prefix}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 
 # `dashboard` is a deprecated alias for the real LLM agent dashboard (`agents`).
@@ -32,13 +34,16 @@ fn run_dashboard(args: [text]) -> i64:
 # @allow(primitive_api)
 # reason: CLI subcommand entry; argv text list and exit code are the CLI contract
 pub fn run_llm_dashboard(args: [text]) -> i64:
+    # Checked before the dashboard and its server are loaded.
+    if llm_dashboard_refuses(args): return 2
     cli_run_file("src/app/llm_dashboard/main.spl", args, false, false)
 
 # True only when arg is the CLI entry script itself (interpreted mode:
 # `bin/simple src/app/cli/main.spl args...`). A bare ends_with("main.spl")
 # check misroutes user files like build/h_main.spl or xmain.spl to the REPL
 # when this CLI runs as a compiled (stage4) binary.
-fn arg_is_cli_entry_script(arg: text) -> bool:
+@allow(primitive_api)  # reason: one raw argv word in, a yes or no out; re-exported by the CLI entry file
+pub fn arg_is_cli_entry_script(arg: text) -> bool:
     if arg.ends_with("/app/cli/main.spl"):
         return true
     if arg == "src/app/cli/main.spl":
@@ -62,7 +67,7 @@ fn copy_cli_args_from(raw_args: [text], start_idx: i64) -> [text]:
         i = i + 1
     args
 
-fn get_cli_args() -> [text]:
+pub fn get_cli_args() -> [text]:
     val raw_args = cli_get_args()
     if raw_args == nil:
         return []
@@ -74,8 +79,8 @@ fn get_cli_args() -> [text]:
 # =========================================================================
 # Version and Help - implemented in Simple
 # =========================================================================
-fn get_version() -> text:
-    "1.0.0-rc.1"
+pub fn get_version() -> text:
+    "1.0.2"
 
 fn print_version():
     val v = get_version()
@@ -309,7 +314,8 @@ fn _cli_mode_from_flag(mode_val: text, cur_force: bool, cur_interp_mode: text, c
 fn _cli_is_build_output_mode(mode_val: text) -> bool:
     mode_val == "dynload" or mode_val == "one-binary"
 
-fn parse_global_flags(args: [text]) -> GlobalFlags:
+fn parse_global_flags(args: [text], test_command_index: i64? = None) -> GlobalFlags:
+    val test_at = if val index = test_command_index: index else: cli_test_command_prefix(args).0
     var gc_log = false
     var gc_off = false
     var use_notui = false
@@ -376,20 +382,23 @@ fn parse_global_flags(args: [text]) -> GlobalFlags:
             i = i + 1
             backend = args[i]
         elif arg.starts_with("--mode=") and not _cli_is_build_output_mode(arg[7:]):
-            explicit_mode = arg[7:]
-            val mode_res = _cli_mode_from_flag(explicit_mode, force_interpret, interpreter_mode, backend)
-            force_interpret = mode_res.0
-            interpreter_mode = mode_res.1
-            backend = mode_res.2
+            if test_at < 0 or i < test_at:
+                explicit_mode = arg[7:]
+                val mode_res = _cli_mode_from_flag(explicit_mode, force_interpret, interpreter_mode, backend)
+                force_interpret = mode_res.0
+                interpreter_mode = mode_res.1
+                backend = mode_res.2
         elif arg == "--mode" and i + 1 < flags_end and _cli_is_build_output_mode(args[i + 1]):
             i = i + 1
         elif arg == "--mode" and i + 1 < flags_end:
+            val global_mode = test_at < 0 or i < test_at
             i = i + 1
-            explicit_mode = args[i]
-            val mode_res = _cli_mode_from_flag(explicit_mode, force_interpret, interpreter_mode, backend)
-            force_interpret = mode_res.0
-            interpreter_mode = mode_res.1
-            backend = mode_res.2
+            if global_mode:
+                explicit_mode = args[i]
+                val mode_res = _cli_mode_from_flag(explicit_mode, force_interpret, interpreter_mode, backend)
+                force_interpret = mode_res.0
+                interpreter_mode = mode_res.1
+                backend = mode_res.2
         elif arg == "--fixed-be":
             backend = "llvm"
         elif arg.starts_with("--fixed-be="):

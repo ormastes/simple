@@ -258,3 +258,61 @@ Complete request and reply frames with invalid UTF-8 must follow the existing em
 A malformed suffix after /sys/apps/ now yields None before normalization. The HTTP response decoder reports invalid UTF-8 before header parsing and preserves empty bodies and headerless text.
 
 `test/01_unit/os/tools/pkg/pkg_repo_spec.spl` passed 10/10 and test/01_unit/os/kernel/loader/app_registry_spec.spl passed 26/26 via interpreter library harness after reproducing nil index_of and ends_with.
+
+## 2026-12-22 scan
+
+The scan targets the typecheck class that broke Stage 2 full-CLI builds:
+`optional value of type ... cannot satisfy the non-optional return type`.
+It is raised in `infer_return_expr` (`inference_expr.spl`) and at the
+implicit tail (`inference_control.spl`) when the returned expression
+resolves to `T?` and the declared return type is concrete.
+
+The method is a two-pass static scan of `src/**/*.spl`. Pass 1 collects
+optional and non-optional return types of `fn`, `me` and `extern fn`, both
+type-qualified and per file, and optional fields. Pass 2 flags a `return` or
+tail that is a `T?` binding, an optional field, an optional call, or a
+binding that was nil-checked earlier. Multi-line signatures are joined
+before the scan. On the pre-fix sources of 9 files from `cfb8402cde0` and
+`359abf03e61`, the scan finds all 22 sites that were fixed there.
+
+The class (c) leg of `check-non-optional-nil-return.shs` (hand-written
+`return nil` or a nil tail) has 0 new sites.
+
+Fixed:
+
+- `src/app/ui.web/wm_bridge.spl` `_resolve_surface_id` (2 returns)
+- `src/app/dashboard/assistant_collectors_text_json.spl` `json_text_at`
+- `src/app/release/self_review_policy.spl` `_json_bool`
+- `src/app/simple_lab/lab_debug.spl` `lab_dbg_json_text`
+- `src/lib/nogc_async_immut/ref/__init__.spl` `Ref.unvalidated`
+
+Listed, not fixed:
+
+- `src/lib/nogc_async_immut/ref/__init__.spl:146` `Ref.of -> Ref<T>`
+  returns `Ref.new` (`Ref<T>?`). One spec expects nil; another calls
+  `.deref()` on the result without a guard.
+- `src/app/simple_lab/lab_debug.spl:218` `_lab_ref_acquire -> DebugProfiler`
+  returns `ref_debug_profiler` (`Option<DebugProfiler>`). The file documents
+  the nil as intentional, and `LabDebugEntry.dp` is non-optional.
+- Frozen `src/os` sites:
+  - `kernel/ipc/capability.spl:659`
+  - `services/nvfs/core/reflink.spl:158` and `:268` (`.get` tails, unverified candidates)
+  - `services/vfs/nvme_boot_runtime_owner.spl:167`
+- `Dict.get` is not resolved by the scan. Only `Dict.get` is typed `V?`
+  (`inference_expr_calls.spl:476`); an array `.get(i)` is not this class.
+  The `.get` tails on user types that were read (`AttrStore`,
+  `ReactiveStore`, `ByteSpan`, `GpuDevice`, `HttpClient`) are method calls,
+  not this class.
+
+The scan has blind spots:
+
+- receivers other than `self` or `me` whose field type is optional;
+- `match` arm tails and `if`/`else` expression tails;
+- callee names declared optional in one place and non-optional in another
+  (the ambiguous bucket). 71 of these fall in logged Stage 2 modules; a
+  sample resolved to non-optional producers. 263 more fall outside the
+  logged modules and were not triaged.
+
+No Stage 2 log is a full census. Diagnostics stream per module, and the
+logged runs stopped early: s2w3 stopped at hir 162/4591. "Closure"
+therefore means a module named in a logged run (4623 names).

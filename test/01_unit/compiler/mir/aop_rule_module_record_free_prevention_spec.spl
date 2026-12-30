@@ -1,0 +1,200 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/mir_aop_injection.spl
+# @req REQ-AOP-MIRINJ-003
+"""
+# Prevention: returned-record freeing across matched rules, same-module field denials, and mock stand-down
+
+Prevention spec for `module_with_aspect_rule_never_frees_records_2026-12-24`:
+1. In a module with an active `before` rule matching one function, BOTH the matched function
+   and an unmatched sibling function emit `@rt_free` and run natively with correct results.
+2. In a module with a `get(Safe.key)` denying rule in the same module, BOTH the normal exit
+   and the mid-body denial exit emit `@rt_free` (`aop_deny_rel_*` + `rt_free`), so neither path leaks.
+3. A module with a `mock` declaration STILL conservatively keeps its returned-struct stand-down.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_arch, host_os}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.core.aop.{WeavingConfig, WeavingRule, WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir.mir_aop_injection.{
+    apply_weaving_result_checked_v1,
+    weave_mir_field_markers_v1,
+    aop_function_facts_v1,
+    AopAdviceErrorV1,
+    AopFunctionFactsV1
+}
+use compiler.mir_opt.bounds_check_elim.{BoundsCheckElimination, bounds_check_elim_run_on_function}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.array_element_program.{ae_link_run}
+
+fn is_fn(full: text, short: text) -> bool:
+    full == short or full.ends_with("." + short)
+
+fn find_fn_name(mir: MirModule, short: text) -> text:
+    for func in mir.functions.values():
+        if is_fn(func.name, short):
+            return func.name
+    ""
+
+fn extract_fn_ir(ir: text, fn_name: text) -> text:
+    var inside = false
+    var lines: [text] = []
+    for line in ir.split("\n"):
+        if line.starts_with("define ") and (line.contains("@" + fn_name + "(") or line.contains("." + fn_name + "(")):
+            inside = true
+        if inside:
+            lines.push(line)
+            if line == "}":
+                break
+    lines.join("\n")
+
+fn lower_and_weave_ir(source: text, mark_fields: bool, weave: fn(MirModule, Dict<i64, AopFunctionFactsV1>) -> MirModule) -> (MirModule?, text):
+    val ast = parse_full_frontend(source, "rm_prev.spl", "rm_prev", Logger(level: 0))
+    if parser_has_errors():
+        return (None, "parse: " + parser_get_errors().join("; "))
+    var hir_lowering = HirLowering.with_filename("rm_prev.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return (None, "hir: " + error.message)
+    val facts = aop_function_facts_v1(hir)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    mir_lowering.free_returned_structs = true
+    mir_lowering.mark_field_access = mark_fields
+    mir_lowering.prescan_module_struct_names({"rm_prev": hir}, "rm_prev")
+    val lowered = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
+        return (None, "mir: " + error.message)
+    val mir = weave(lowered, facts)
+    var checked = mir
+    for key in mir.functions.keys():
+        checked.functions[key] = bounds_check_elim_run_on_function(BoundsCheckElimination.new(), mir.functions[key])
+    var llvm = MirToLlvm.create("rm_prev", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(checked)
+    if llvm.codegen_errors.len() > 0:
+        return (Some(checked), "llvm: " + llvm.codegen_errors[0])
+    (Some(checked), ir)
+
+val MATCHED_AND_UNMATCHED_SRC = """struct Row:
+    a: i64
+    b: i64
+
+var HITS = 0
+
+fn note():
+    HITS = HITS + 1
+
+on pc{ execution(* advised(..)) } use note before priority 50
+
+fn row(i: i64) -> Row:
+    Row(a: i, b: i + 1)
+
+fn advised(i: i64) -> i64:
+    val r = row(i)
+    r.a + r.b
+
+fn plain(i: i64) -> i64:
+    val r = row(i)
+    r.a + r.b
+
+fn main():
+    var s1 = 0
+    var s2 = 0
+    for i in 0..100:
+        s1 = s1 + advised(i)
+        s2 = s2 + plain(i)
+    print "{s1}|{s2}|{HITS}"
+"""
+
+val SAME_MODULE_FIELD_DENY_SRC = """struct Row:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+
+class Safe:
+    key: i64
+
+var CALLS = 0
+
+fn deny() -> Result<i64, text>:
+    CALLS = CALLS + 1
+    if CALLS % 2 == 0:
+        return Err("no")
+    Ok(1)
+
+on pc{ get(Safe.key) } use deny before priority 50
+
+fn row(i: i64) -> Row:
+    Row(a: i, b: i, c: i, d: i)
+
+fn guarded(s: Safe, i: i64) -> Result<i64, text>:
+    val r = row(i)
+    val k = s.key
+    Ok(k + r.a + r.b)
+
+fn main():
+    val s = Safe(key: 5)
+    var ok_sum = 0
+    var errs = 0
+    for i in 0..200:
+        match guarded(s, i):
+            case Ok(v): ok_sum = ok_sum + v
+            case Err(_): errs = errs + 1
+    print "{ok_sum}|{errs}"
+"""
+
+describe "Prevention: returned-record freeing in aspect-rule modules":
+    if host_os() != "linux":
+        skip("native aspect-rule record-free prevention checks", "the link line uses Linux linker flags")
+    else:
+        it "frees returned records in both matched and unmatched functions of a module with an active rule":
+            step("Lower and weave matched before rule, inspect LLVM IR for rt_free in both functions")
+            val (_, ir) = lower_and_weave_ir(MATCHED_AND_UNMATCHED_SRC, false, \mir, facts:
+                val advice = find_fn_name(mir, "note")
+                var woven = mir
+                for key in mir.functions.keys():
+                    val func: MirFunction = mir.functions[key]
+                    if is_fn(func.name, "advised"):
+                        val call = AdviceCallInfo(join_point_kind: JoinPointKind.Execution, advice_function: advice, form: AdviceForm.Before, block_id: func.entry_block.id, instruction_index: 0)
+                        woven.functions[key] = apply_weaving_result_checked_v1(func,
+                            WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: [call], diagnostics: [])).unwrap()
+                woven)
+            expect(extract_fn_ir(ir, "advised").contains("@rt_free(")).to_equal(true)
+            expect(extract_fn_ir(ir, "plain").contains("@rt_free(")).to_equal(true)
+            val out = ae_link_run(ir, "aop_rule_matched_and_plain")
+            # sum_{i=0}^{99} (2*i + 1) = 100^2 = 10000
+            expect(out).to_equal("10000|10000|100\n")
+
+        it "frees returned records on both normal and denied exits when the field-deny rule is in the same module":
+            step("Lower and weave same-module get(Safe.key) denial, verify both paths release Row")
+            val (mir_opt, ir) = lower_and_weave_ir(SAME_MODULE_FIELD_DENY_SRC, true, \mir, facts:
+                val advice = find_fn_name(mir, "deny")
+                val rule = WeavingRule(predicate_text: "get(Safe.key)", advice_function: advice, form: AdviceForm.Before, priority: 50)
+                val errors: Dict<text, AopAdviceErrorV1> = {advice: AopAdviceErrorV1(error_type: "text", makes_result: true)}
+                weave_mir_field_markers_v1(mir, WeavingConfig.from_rules([rule]), "rm_prev", errors, {"rm_prev": facts}).0)
+            var deny_rel_blocks = 0
+            if val woven_mir = mir_opt:
+                for func in woven_mir.functions.values():
+                    if is_fn(func.name, "guarded"):
+                        for blk in func.blocks:
+                            if (blk.label ?? "").starts_with("aop_deny_rel_"):
+                                deny_rel_blocks = deny_rel_blocks + 1
+            expect(deny_rel_blocks > 0).to_equal(true)
+            val guarded_ir = extract_fn_ir(ir, "guarded")
+            # At least two @rt_free calls in guarded(): normal exit + denied exit
+            val free_parts = guarded_ir.split("@rt_free(")
+            expect(free_parts.len() >= 3).to_equal(true)
+            val out = ae_link_run(ir, "aop_rule_same_mod_field_deny")
+            # 100 even i (0,2,...,198): sum(5 + 2*i) = 100*5 + 2*(99*100) = 500 + 19800 = 20300
+            expect(out).to_equal("20300|100\n")

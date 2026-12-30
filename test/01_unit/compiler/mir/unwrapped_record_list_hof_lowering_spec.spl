@@ -1,0 +1,414 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_optional_coalesce_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+"""
+# MIR lowering: unwrapped record list HOFs preserve element record type and owner
+
+Unwrapping `Result<[Row], text>` or `Option<[Row]>` via `.unwrap()`,
+`.expect(...)`, `.unwrap_or(...)`, or `??` (including `Dict<K, [Row]>.get(k)`)
+must record array element metadata (`array_element_struct_syms`,
+`runtime_elem_value_type`, and HIR element type) on the unwrapped list local so
+`hof_elem_type_v1` returns the record element type instead of falling back to
+`i64`, and downstream `.map(...)`, `.filter(...)`, `.any(...)`, `.all(...)`,
+`.count(...)`, `.fold(...)`, and `.enumerate()` pass record pointers verbatim
+without emitting `rt_value_as_int_wide` (`ptr >> 3` -> SIGSEGV).
+"""
+
+# @tag: unit, compiler, mir, unwrap, array, hof
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.mir.mir.*
+use compiler.mir.mir_types.{MirType, MirTypeKind, MirSignature}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct UnwrappedHofLowered:
+    fatal: [text]
+    rt_calls: [text]
+    host_fields: [i64]
+    lifted_fields: [i64]
+
+fn lower_unwrapped_hof(src: text, target_fn_substr: text) -> UnwrappedHofLowered:
+    val file = "testdata/fixture_unwrapped_record_list_hof.spl"
+    val parsed = parse_full_frontend(src, file, "fixture_unwrapped_record_list_hof", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var fatal: [text] = []
+    for e in hir_lowering.errors:
+        fatal = fatal.push("hir: " + e.message)
+    for e in lowering.errors:
+        if e.fatal:
+            fatal = fatal.push("mir: " + e.message)
+    var rt_calls: [text] = []
+    var host_fields: [i64] = []
+    var lifted_fields: [i64] = []
+    for function in mir.functions.values():
+        val is_lifted = function.name.contains("__lambda_lift_")
+        val is_target = function.name == target_fn_substr or function.name.ends_with("." + target_fn_substr)
+        if not is_target and not is_lifted:
+            continue
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(cv, _):
+                                match cv:
+                                    case MirConstValue.Str(callee_name):
+                                        if callee_name.starts_with("rt_"):
+                                            rt_calls = rt_calls.push(callee_name)
+                                    case _: ()
+                            case _: ()
+                    case MirInstKind.GetField(_, _, field_index):
+                        if is_lifted:
+                            lifted_fields = lifted_fields.push(field_index)
+                        else:
+                            host_fields = host_fields.push(field_index)
+                    case _: ()
+    UnwrappedHofLowered(fatal: fatal, rt_calls: rt_calls, host_fields: host_fields, lifted_fields: lifted_fields)
+
+fn mir_type_is_record_ptr_kind(ty: MirType) -> bool:
+    match ty.kind:
+        case MirTypeKind.Struct(_): true
+        case MirTypeKind.Opaque(name): name != "" and name != "str" and name != "__runtime_array__"
+        case _: false
+
+fn mir_type_is_i64_kind(ty: MirType) -> bool:
+    match ty.kind:
+        case MirTypeKind.I64: true
+        case _: false
+
+describe "unwrapped record list array HOF lowering":
+    it "exact reproducer: Result<[Row], text>.unwrap().map(num) does not emit rt_value_as_int_wide":
+        val src = """
+class Row:
+    n: i64
+
+fn rows() -> Result<[Row], text>:
+    Ok([Row(n: 1), Row(n: 2)])
+
+fn num(r: Row) -> i64:
+    r.n
+
+fn go_repro() -> text:
+    rows().unwrap().map(\r: num(r).to_text()).join(" ")
+"""
+        val low = lower_unwrapped_hof(src, "go_repro")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_array_get")).to_equal(true)
+        expect(low.rt_calls.contains("rt_enum_payload")).to_equal(true)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "lower_result_unwrap_core records array_element_struct_syms, noted elem type, and hof_elem_type_v1 for class and struct lists":
+        val src = """
+class Row:
+    a: i64
+    b: i64
+
+struct SRow:
+    a: i64
+    b: i64
+
+fn dummy() -> i64:
+    0
+"""
+        val file = "testdata/fixture_unwrap_core_meta.spl"
+        val parsed = parse_full_frontend(src, file, "fixture_unwrap_core_meta", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename(file)
+        val hir = hir_lowering.lower_module(parsed)
+        var row_sym = SymbolId(id: -1)
+        var srow_sym = SymbolId(id: -1)
+        for sym in hir.symbols.symbols.values():
+            if sym.name == "Row" and sym.kind == SymbolKind.Class:
+                row_sym = sym.id
+            if sym.name == "SRow" and sym.kind == SymbolKind.Struct:
+                srow_sym = sym.id
+        expect(row_sym.id >= 0).to_equal(true)
+        expect(srow_sym.id >= 0).to_equal(true)
+
+        var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+        var b = lowering.builder
+        b.begin_function(SymbolId(id: 9001), "probe_result_unwrap_array_meta",
+            MirSignature(params: [], return_type: MirType.unit(), is_variadic: false), Span.empty())
+        val pre_cls = b.emit_const_int(1)
+        val pre_str = b.emit_const_int(2)
+        val bare_i64 = b.new_temp(MirType.i64())
+        lowering.builder = b
+
+        val row_hir = HirType(kind: HirTypeKind.Named(row_sym, []), span: Span.empty())
+        val srow_hir = HirType(kind: HirTypeKind.Named(srow_sym, []), span: Span.empty())
+        val row_arr_hir = HirType(kind: HirTypeKind.Array(row_hir, None), span: Span.empty())
+        val srow_arr_hir = HirType(kind: HirTypeKind.Array(srow_hir, None), span: Span.empty())
+        val text_hir = HirType(kind: HirTypeKind.Str, span: Span.empty())
+
+        val cls_recv = HirExpr(kind: HirExprKind.Error, has_type_: true,
+            type_: HirType(kind: HirTypeKind.Result(row_arr_hir, text_hir), span: Span.empty()), span: Span.empty())
+        val cls_out = lowering.lower_result_unwrap_core(cls_recv, row_arr_hir, None, false, pre_cls, true)
+        val cls_owner = lowering.array_element_struct_syms.get(cls_out.id) ?? ""
+        val cls_noted = lowering.noted_runtime_elem_type(cls_out)
+        val cls_hof_ty = lowering.hof_elem_type_v1(cls_recv, cls_out)
+
+        val str_recv = HirExpr(kind: HirExprKind.Error, has_type_: true,
+            type_: HirType(kind: HirTypeKind.Result(srow_arr_hir, text_hir), span: Span.empty()), span: Span.empty())
+        val str_out = lowering.lower_result_unwrap_core(str_recv, srow_arr_hir, None, false, pre_str, true)
+        val str_owner = lowering.array_element_struct_syms.get(str_out.id) ?? ""
+        val str_noted = lowering.noted_runtime_elem_type(str_out)
+        val str_hof_ty = lowering.hof_elem_type_v1(str_recv, str_out)
+
+        # Direct hof_elem_type_v1 fallback check: even if a producer only set
+        # local_hir_types on an i64 local (no runtime_elem_value_type),
+        # hof_elem_type_v1 must still resolve the record type, never I64.
+        lowering.remember_local_hir_type(bare_i64.id, row_arr_hir, 0, 0)
+        val bare_hof_ty = lowering.hof_elem_type_v1(
+            HirExpr(kind: HirExprKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: Span.empty()), span: Span.empty()),
+            bare_i64)
+
+        var b_end = lowering.builder
+        b_end.terminate_return(None)
+        val _ = b_end.end_function()
+        lowering.builder = b_end
+
+        expect(cls_owner.contains("Row")).to_equal(true)
+        expect(cls_noted.is_some()).to_equal(true)
+        expect(mir_type_is_record_ptr_kind(cls_noted.unwrap())).to_equal(true)
+        expect(mir_type_is_record_ptr_kind(cls_hof_ty)).to_equal(true)
+        expect(mir_type_is_i64_kind(cls_hof_ty)).to_equal(false)
+
+        expect(str_owner.contains("SRow")).to_equal(true)
+        expect(str_noted.is_some()).to_equal(true)
+        expect(mir_type_is_record_ptr_kind(str_noted.unwrap())).to_equal(true)
+        expect(mir_type_is_record_ptr_kind(str_hof_ty)).to_equal(true)
+        expect(mir_type_is_i64_kind(str_hof_ty)).to_equal(false)
+
+        expect(mir_type_is_record_ptr_kind(bare_hof_ty)).to_equal(true)
+        expect(mir_type_is_i64_kind(bare_hof_ty)).to_equal(false)
+
+    it "Result<[Row], text>.expect and .unwrap_or map over class and struct lists without rt_value_as_int_wide":
+        val src = """
+class Row:
+    a: i64
+    b: i64
+
+struct SRow:
+    a: i64
+    b: i64
+
+fn rows() -> Result<[Row], text>:
+    Ok([Row(a: 10, b: 1), Row(a: 20, b: 2)])
+
+fn srows() -> Result<[SRow], text>:
+    Ok([SRow(a: 10, b: 1), SRow(a: 20, b: 2)])
+
+fn num(r: Row) -> i64:
+    r.b
+
+fn snum(r: SRow) -> i64:
+    r.b
+
+fn go_res_expect() -> text:
+    rows().expect("missing rows").map(\r: num(r).to_text()).join(" ")
+
+fn go_res_expect_field() -> text:
+    srows().expect("missing srows").map(\r: r.b.to_text()).join(" ")
+
+fn go_res_expect_generic_err<E>(r: Result<[Row], E>) -> text:
+    r.expect("missing generic rows").map(\x: num(x).to_text()).join(" ")
+
+fn go_res_unwrap_or() -> text:
+    rows().unwrap_or([]).map(\r: num(r).to_text()).join(" ")
+"""
+        val low_exp = lower_unwrapped_hof(src, "go_res_expect")
+        expect(low_exp.fatal.len()).to_equal(0)
+        expect(low_exp.rt_calls.contains("rt_panic")).to_equal(true)
+        expect(low_exp.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        var exp_disc_count = 0
+        for c in low_exp.rt_calls:
+            if c == "rt_enum_discriminant":
+                exp_disc_count = exp_disc_count + 1
+        expect(exp_disc_count).to_equal(1)
+
+        val low_exp_f = lower_unwrapped_hof(src, "go_res_expect_field")
+        expect(low_exp_f.fatal.len()).to_equal(0)
+        expect(low_exp_f.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low_exp_f.host_fields).to_equal([1])
+
+        val low_exp_ge = lower_unwrapped_hof(src, "go_res_expect_generic_err")
+        expect(low_exp_ge.fatal.len()).to_equal(0)
+        expect(low_exp_ge.rt_calls.contains("rt_panic")).to_equal(true)
+        expect(low_exp_ge.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        var ge_disc_count = 0
+        for c in low_exp_ge.rt_calls:
+            if c == "rt_enum_discriminant":
+                ge_disc_count = ge_disc_count + 1
+        expect(ge_disc_count).to_equal(1)
+
+        val low_uo = lower_unwrapped_hof(src, "go_res_unwrap_or")
+        expect(low_uo.fatal.len()).to_equal(0)
+        expect(low_uo.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "Option<[Row]>.unwrap, .expect, .unwrap_or, and ?? map over record lists without rt_value_as_int_wide":
+        val src = """
+class Row:
+    a: i64
+    b: i64
+
+fn rows_opt() -> [Row]?:
+    Some([Row(a: 10, b: 1), Row(a: 20, b: 2)])
+
+fn num(r: Row) -> i64:
+    r.b
+
+fn go_opt_unwrap() -> text:
+    rows_opt().unwrap().map(\r: num(r).to_text()).join(" ")
+
+fn go_opt_expect() -> text:
+    rows_opt().expect("absent").map(\r: r.b.to_text()).join(" ")
+
+fn go_opt_unwrap_or() -> text:
+    rows_opt().unwrap_or([]).map(\r: r.b.to_text()).join(" ")
+
+fn go_opt_coalesce() -> text:
+    (rows_opt() ?? []).map(\r: r.b.to_text()).join(" ")
+"""
+        val low_uw = lower_unwrapped_hof(src, "go_opt_unwrap")
+        expect(low_uw.fatal.len()).to_equal(0)
+        expect(low_uw.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+        val low_exp = lower_unwrapped_hof(src, "go_opt_expect")
+        expect(low_exp.fatal.len()).to_equal(0)
+        expect(low_exp.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low_exp.host_fields).to_equal([1])
+
+        val low_uo = lower_unwrapped_hof(src, "go_opt_unwrap_or")
+        expect(low_uo.fatal.len()).to_equal(0)
+        expect(low_uo.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low_uo.host_fields).to_equal([1])
+
+        val low_nc = lower_unwrapped_hof(src, "go_opt_coalesce")
+        expect(low_nc.fatal.len()).to_equal(0)
+        expect(low_nc.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low_nc.host_fields).to_equal([1])
+
+    it "Dict<text, [Row]>.get(k).unwrap_or([]).map lowers cleanly without rt_value_as_int_wide":
+        val src = """
+class Row:
+    a: i64
+    b: i64
+
+fn num(r: Row) -> i64:
+    r.b
+
+fn go_dict_get_unwrap_or(d: Dict<text, [Row]>) -> text:
+    d.get("k").unwrap_or([]).map(\r: num(r).to_text()).join(" ")
+
+fn go_dict_get_unwrap_or_field(d: Dict<text, [Row]>) -> text:
+    d.get("k").unwrap_or([]).map(\r: r.b.to_text()).join(" ")
+"""
+        val low = lower_unwrapped_hof(src, "go_dict_get_unwrap_or")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_array_get")).to_equal(true)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+        val low_f = lower_unwrapped_hof(src, "go_dict_get_unwrap_or_field")
+        expect(low_f.fatal.len()).to_equal(0)
+        expect(low_f.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low_f.host_fields).to_equal([1])
+
+    it "enumerate on unwrapped Result and Option record lists unboxes only index i64 and resolves field index 1":
+        val src = """
+class Row:
+    a: i64
+    b: i64
+
+fn rows() -> Result<[Row], text>:
+    Ok([Row(a: 10, b: 1), Row(a: 20, b: 2)])
+
+fn rows_opt() -> [Row]?:
+    Some([Row(a: 10, b: 1), Row(a: 20, b: 2)])
+
+fn go_enum_res() -> i64:
+    var total = 0
+    for (i, r) in rows().unwrap().enumerate():
+        total = total + i + r.b
+    total
+
+fn go_enum_opt() -> i64:
+    var total = 0
+    for (i, r) in rows_opt().unwrap_or([]).enumerate():
+        total = total + i + r.b
+    total
+"""
+        val low_r = lower_unwrapped_hof(src, "go_enum_res")
+        expect(low_r.fatal.len()).to_equal(0)
+        expect(low_r.rt_calls.contains("rt_array_enumerate")).to_equal(true)
+        var r_unbox_count = 0
+        for c in low_r.rt_calls:
+            if c == "rt_value_as_int_wide":
+                r_unbox_count = r_unbox_count + 1
+        expect(r_unbox_count).to_equal(1)
+        expect(low_r.host_fields.contains(1)).to_equal(true)
+
+        val low_o = lower_unwrapped_hof(src, "go_enum_opt")
+        expect(low_o.fatal.len()).to_equal(0)
+        expect(low_o.rt_calls.contains("rt_array_enumerate")).to_equal(true)
+        var o_unbox_count = 0
+        for c in low_o.rt_calls:
+            if c == "rt_value_as_int_wide":
+                o_unbox_count = o_unbox_count + 1
+        expect(o_unbox_count).to_equal(1)
+        expect(low_o.host_fields.contains(1)).to_equal(true)
+
+    it "chained filter.map, any, all, count, fold on unwrapped record list preserve field offsets and avoid rt_value_as_int_wide":
+        val src = """
+class Row:
+    a: i64
+    b: i64
+
+fn rows() -> Result<[Row], text>:
+    Ok([Row(a: 10, b: 1), Row(a: 20, b: 2)])
+
+fn num(r: Row) -> i64:
+    r.b
+
+fn go_filter_map() -> text:
+    rows().unwrap().filter(\r: r.b > 1).map(\r: num(r).to_text()).join(" ")
+
+fn go_hof_family() -> i64:
+    val xs = rows().unwrap()
+    val has_two = xs.any(\r: r.b == 2)
+    val all_pos = xs.all(\r: r.b > 0)
+    val cnt = xs.count(\r: r.b > 0)
+    val sum = xs.fold(0, \acc, r: acc + r.b)
+    if has_two and all_pos: cnt + sum else: 0
+"""
+        val low_fm = lower_unwrapped_hof(src, "go_filter_map")
+        expect(low_fm.fatal.len()).to_equal(0)
+        expect(low_fm.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low_fm.lifted_fields.contains(1)).to_equal(true)
+
+        val low_fam = lower_unwrapped_hof(src, "go_hof_family")
+        expect(low_fam.fatal.len()).to_equal(0)
+        expect(low_fam.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low_fam.lifted_fields.contains(1)).to_equal(true)
+
+    it "negative control: Result<[i64], text>.unwrap().map still unboxes i64 via rt_value_as_int_wide":
+        val src = """
+fn nums() -> Result<[i64], text>:
+    Ok([1, 2])
+
+fn go_ints() -> [i64]:
+    nums().unwrap().map(\n: n + 1)
+"""
+        val low = lower_unwrapped_hof(src, "go_ints")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(true)

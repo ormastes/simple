@@ -1,0 +1,82 @@
+# Purpose and audience: compiler engineers verifying Decision 31 error promotion for ambiguous imports.
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Reproducer: conflicting import definitions are hard HIR errors (Decision 31)
+
+Covers `import_name_with_two_definitions_is_only_warned_2026-12-24`:
+- `[E-HIR-IMPORT-NAME-001]` two explicit imports defining one local name differently -> HIR error
+- `[E-HIR-IMPORT-NAME-002]` two glob imports defining one used name differently -> HIR error
+- `[E-HIR-IMPORT-NAME-003]` extern imported with two differing signatures -> HIR error
+- `[E-HIR-IMPORT-NAME-004]` missing explicit import beside a colliding glob -> HIR error
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# @tag:imports
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+
+fn lib_src(tag: text) -> text:
+    "pub struct Box:\n    {tag}: i64\n\npub fn pick() -> i64:\n    1\n\npub val LIMIT: i64 = 1\n"
+
+fn lower_errors_and_warnings(main_src: text) -> ([text], [text]):
+    val log = Logger(level: 0)
+    val texts = [
+        lib_src("a"),
+        lib_src("b"),
+        "extern fn rt_diff(x: i64) -> i64\n",
+        "extern fn rt_diff(x: text) -> i64\n",
+        "pub fn other() -> i64:\n    1\n",
+        main_src
+    ]
+    val mods = ["lib.a", "lib.b", "lib.ext_a", "lib.ext_b", "lib.bare", "app.main"]
+    var builder = ModuleSurfaceBuilder.new()
+    var i = 0
+    while i < texts.len():
+        val path = "src/" + mods[i].replace(".", "/") + ".spl"
+        val source = SourceFile(path: path, content: texts[i], module_name: mods[i])
+        val parsed = parse_full_frontend(texts[i], path, mods[i], log)
+        expect(builder.add_parsed_canonical(parsed, source, i, path).is_ok()).to_equal(true)
+        i = i + 1
+    var lowering = hirlowering_for_module("app.main", builder.finish().unwrap())
+    val _ = lowering.lower_module(parse_full_frontend(main_src, "src/app/main.spl", "app.main", log))
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs = errs.push(e.message)
+    var warns: [text] = []
+    for w in lowering.warnings:
+        warns = warns.push(w.message)
+    (errs, warns)
+
+describe "Decision 31: import name conflicts are HIR errors":
+    it "refuses two explicit imports of different definitions with E-HIR-IMPORT-NAME-001":
+        val (errs, warns) = lower_errors_and_warnings("use lib.a.\{pick, Box\}\nuse lib.b.\{pick, Box\}\n\nfn probe() -> i64:\n    pick()\n")
+        val joined = errs.join("\n")
+        expect(joined).to_contain("[E-HIR-IMPORT-NAME-001] `pick` is imported explicitly from `lib.a` and from `lib.b`")
+        expect(joined).to_contain("[E-HIR-IMPORT-NAME-001] `Box` is imported explicitly from `lib.a` and from `lib.b`")
+        expect(warns.join("\n").contains("IMPORT-NAME")).to_equal(false)
+
+    it "refuses two glob imports of a used conflicting name with E-HIR-IMPORT-NAME-002":
+        val (errs, warns) = lower_errors_and_warnings("use lib.a.*\nuse lib.b.*\n\nfn probe(b: Box) -> i64:\n    pick() + LIMIT\n")
+        val joined = errs.join("\n")
+        expect(joined).to_contain("[E-HIR-IMPORT-NAME-002] `pick` is used here and two glob imports give it: `lib.a` and `lib.b`")
+        expect(joined).to_contain("[E-HIR-IMPORT-NAME-002] `Box` is used here and two glob imports give it: `lib.a` and `lib.b`")
+        expect(joined).to_contain("[E-HIR-IMPORT-NAME-002] `LIMIT` is used here and two glob imports give it: `lib.a` and `lib.b`")
+        expect(warns.join("\n").contains("IMPORT-NAME")).to_equal(false)
+
+    it "refuses an extern imported with two differing signatures with E-HIR-IMPORT-NAME-003":
+        val (errs, warns) = lower_errors_and_warnings("use lib.ext_a.*\nuse lib.ext_b.*\n\nfn probe() -> i64:\n    1\n")
+        expect(errs.join("\n")).to_contain("[E-HIR-IMPORT-NAME-003] extern `rt_diff` is imported with two signatures: (i64,) -> i64 from `lib.ext_a` and (text,) -> i64 from `lib.ext_b`")
+        expect(warns.join("\n").contains("IMPORT-NAME")).to_equal(false)
+
+    it "refuses a missing explicit import falling back to a glob with E-HIR-IMPORT-NAME-004":
+        val (errs, _) = lower_errors_and_warnings("use lib.bare.\{pick\}\nuse lib.a.*\n\nfn probe() -> i64:\n    pick()\n")
+        expect(errs.join("\n")).to_contain("[E-HIR-IMPORT-NAME-004] `lib.bare.pick` does not exist; explicit import of `pick` cannot fall back to glob `lib.a`")

@@ -1,0 +1,142 @@
+# @bug compiled_for_loop_sees_write_through_second_holder_2026-12-26
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @req REQ-SSPEC-UNIT
+"""
+## Purpose and audience
+Reproducer for `compiled_for_loop_sees_write_through_second_holder_2026-12-26`.
+For compiler maintainers.
+
+Pins all three documented forms where a `for` loop over a class field array
+(`for q in h.ps` / `for x in h.xs`) previously saw writes performed through a
+second holder of the same instance in the Rust seed's JIT and native builds,
+while the interpreter preserved the loop-entry snapshot:
+1. Write to a struct element field through `other` (`other.ps[0].x = 7`): 1 (not 7).
+2. Write inside a method of a third object holding `h`, two turns: 11 (not 51).
+3. `for x in h.xs` over numbers with `other.xs[1] = 9`: 12 (not 19).
+
+## Operator workflow
+bin/simple test test/01_unit/compiler/50.mir/for_loop_alias_second_holder_repro_spec.spl
+
+Set `SIMPLE_EVIDENCE_COMPILER_BIN` to test a specific Rust seed binary on
+JIT and native (`compile --native`) lanes.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+use std.io_runtime.{getpid, time_now_unix_micros}
+use std.env.variables.{env_get}
+
+val RUN_TIMEOUT_MS: i64 = 120000
+val RUN_MAX_OUT: i64 = 1048576
+
+val PROGRAM_SRC = "struct P:\n"
+    + "    x: i64\n"
+    + "\n"
+    + "class H:\n"
+    + "    ps: [P]\n"
+    + "    xs: [i64]\n"
+    + "\n"
+    + "class W:\n"
+    + "    h: H\n"
+    + "    me touch():\n"
+    + "        self.h.ps[0].x = 5\n"
+    + "\n"
+    + "fn form1(h: H, other: H) -> i64:\n"
+    + "    var n = 0\n"
+    + "    for q in h.ps:\n"
+    + "        other.ps[0].x = 7\n"
+    + "        n = n * 10 + q.x\n"
+    + "    n\n"
+    + "\n"
+    + "fn form2(h: H, w: W) -> i64:\n"
+    + "    var n = 0\n"
+    + "    for q in h.ps:\n"
+    + "        w.touch()\n"
+    + "        n = n * 10 + q.x\n"
+    + "    n\n"
+    + "\n"
+    + "fn form3(h: H, other: H) -> i64:\n"
+    + "    var n = 0\n"
+    + "    for x in h.xs:\n"
+    + "        other.xs[1] = 9\n"
+    + "        n = n * 10 + x\n"
+    + "    n\n"
+    + "\n"
+    + "fn main() -> i64:\n"
+    + "    val h1 = H(ps: [P(x: 1)], xs: [1, 2])\n"
+    + "    val r1 = form1(h1, h1)\n"
+    + "    val h2 = H(ps: [P(x: 1), P(x: 1)], xs: [1, 2])\n"
+    + "    val w2 = W(h: h2)\n"
+    + "    val r2 = form2(h2, w2)\n"
+    + "    val h3 = H(ps: [P(x: 1)], xs: [1, 2])\n"
+    + "    val r3 = form3(h3, h3)\n"
+    + "    print \"\{r1\} \{r2\} \{r3\} \{h1.ps[0].x\} \{h2.ps[0].x\} \{h3.xs[1]\}\"\n"
+    + "    0\n"
+
+fn compiler_bin() -> text:
+    val chosen = env_get("SIMPLE_EVIDENCE_COMPILER_BIN") ?? ""
+    if chosen.len() > 0:
+        return chosen
+    self_exe_path() ?? ""
+
+fn make_temp_dir(tag: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    "{base}/simple_for_alias_repro_{tag}_{getpid()}_{time_now_unix_micros()}"
+
+fn run_jit(source: text) -> (text, i64):
+    val dir = make_temp_dir("jit")
+    val path = "{dir}/main.spl"
+    if not dir_create_all(dir):
+        return ("dir_create_failed", -1001)
+    if not file_create_exclusive(path, source):
+        val _rm = dir_remove_all(dir)
+        return ("file_create_failed", -1002)
+    val (out, err, code) = process_run_bounded(compiler_bin(), [path], RUN_TIMEOUT_MS, RUN_MAX_OUT)
+    val _rm = dir_remove_all(dir)
+    if code != 0:
+        return ("{out}{err}", code)
+    (out.trim(), code)
+
+fn run_native(source: text) -> (text, i64):
+    val dir = make_temp_dir("native")
+    val path = "{dir}/main.spl"
+    val bin = "{dir}/repro_bin"
+    if not dir_create_all(dir):
+        return ("dir_create_failed", -1001)
+    if not file_create_exclusive(path, source):
+        val _rm = dir_remove_all(dir)
+        return ("file_create_failed", -1002)
+    val (bout, berr, bcode) = process_run_bounded(
+        compiler_bin(),
+        ["compile", path, "--native", "-o", bin],
+        RUN_TIMEOUT_MS,
+        RUN_MAX_OUT,
+    )
+    if bcode != 0:
+        val _rm = dir_remove_all(dir)
+        return ("compile --native failed: {bout}{berr}", bcode)
+    val (out, err, code) = process_run_bounded(bin, [], RUN_TIMEOUT_MS, RUN_MAX_OUT)
+    val _rm = dir_remove_all(dir)
+    if code != 0:
+        return ("{out}{err}", code)
+    (out.trim(), code)
+
+# @manual_section: primary
+describe "for loop alias snapshot across second holders (reproducer)":
+    it "keeps loop-entry values for all three forms on the JIT lane":
+        step("Verify compiler binary is available")
+        expect(compiler_bin().len() > 0).to_equal(true)
+        step("Run all three documented alias-write forms through the JIT lane")
+        val (out, code) = run_jit(PROGRAM_SRC)
+        expect(code).to_equal(0)
+        expect(out).to_equal("1 11 12 7 5 9")
+
+    it "keeps loop-entry values for all three forms on the native lane":
+        step("Compile and execute all three documented alias-write forms natively")
+        val (out, code) = run_native(PROGRAM_SRC)
+        expect(code).to_equal(0)
+        expect(out).to_equal("1 11 12 7 5 9")

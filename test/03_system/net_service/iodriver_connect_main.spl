@@ -1,0 +1,171 @@
+# Native checks of IoDriver's connect: it must not stop the other operations
+# of the same driver. Usage: iodriver_connect_main   (exit 0 = all passed)
+#
+# The address that does not answer is local: a listener with a backlog of 0
+# whose queue is full drops every further connection request (Linux).
+# @req: REQ-NET-SERVICE-BASE-001
+
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_local_addr, tcp_backend_close}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.nogc_sync_mut.sffi.tcp.{io_tcp_socket_create, io_tcp_bind_fd, io_tcp_listen, io_tcp_local_addr}
+use std.io_runtime.{list_dir}
+
+var failed = 0
+var checked = 0
+
+fn item(ok: bool, name: text, detail: text):
+    checked = checked + 1
+    if ok:
+        print "ok   {name} ({detail})"
+    else:
+        failed = failed + 1
+        print "FAIL {name} ({detail})"
+
+fn now_ms() -> i64:
+    time_now_nanos() / 1000000
+
+fn open_fds() -> i64:
+    list_dir("/proc/self/fd").len()
+
+# Polls until operation `op` completed or `limit_ms` passed; -100: not completed.
+fn wait_for(driver: IoDriver, op: i64, limit_ms: i64) -> i64:
+    val end = now_ms() + limit_ms
+    while now_ms() < end:
+        val n = driver.poll_count(8, 50)
+        var i = 0
+        while i < n:
+            if driver.poll_id(i) == op:
+                return driver.poll_result(i)
+            i = i + 1
+    -100
+
+fn main() -> i64:
+    var driver = IoDriver.new()
+    val live = tcp_backend_bind("127.0.0.1:0")
+    val live_addr = tcp_backend_local_addr(live) ?? ""
+
+    # A full listener: two connections fill the queue of a backlog of 0.
+    val deaf = io_tcp_socket_create(0)
+    io_tcp_bind_fd(deaf, "127.0.0.1:0")
+    io_tcp_listen(deaf, 0)
+    val deaf_addr = io_tcp_local_addr(deaf) ?? ""
+    var fill: [i64] = []
+    var last = 0
+    while last >= 0 and fill.len() < 8:
+        last = wait_for(driver, driver.submit_connect_timeout(deaf_addr, 300), 2000)
+        if last >= 0:
+            fill.push(last)
+    item(last == -1, "the full listener does not answer", "{fill.len()} accepted before")
+
+    # A first connect makes the parts of the driver that stay open.
+    val c0 = wait_for(driver, driver.submit_connect_timeout(live_addr, 1000), 2000)
+    item(c0 >= 0, "a connect to a listener completes with a descriptor", "{c0}")
+    val a0 = wait_for(driver, driver.submit_accept(live), 2000)
+    val sent = wait_for(driver, driver.submit_send_bytes(c0, "hello".bytes()), 2000)
+    val got = wait_for(driver, driver.submit_recv(a0, 64), 2000)
+    item(sent == 5 and got == 5, "bytes pass over the new connection", "sent {sent}, received {got}")
+    val back = driver.submit_recv(c0, 64)
+    driver.submit_send_bytes(a0, "back".bytes())
+    item(wait_for(driver, back, 2000) == 4, "and back", "4 bytes")
+    val base = open_fds()
+
+    # 1. Another operation is not held up by an unanswered connect.
+    var t0 = now_ms()
+    val slow = driver.submit_connect_timeout(deaf_addr, 1500)
+    val submit_took = now_ms() - t0
+    val timer = driver.submit_timeout(20)
+    val echo = driver.submit_recv(c0, 64)
+    driver.submit_send_bytes(a0, "x".bytes())
+    val echoed = wait_for(driver, echo, 1000)
+    var took = now_ms() - t0
+    item(echoed == 1 and took < 300 and submit_took < 100, "a receive completes while a connect is unanswered", "{took} ms of 1500")
+    val res = wait_for(driver, slow, 4000)
+    took = now_ms() - t0
+    item(res == -1 and took >= 1400 and took < 2200, "the unanswered connect ends at its own timeout", "result {res} after {took} ms")
+    item(open_fds() == base, "and leaves no descriptor", "{open_fds()} of {base}")
+
+    # 2. wait_ready sleeps until the timeout of the connect, not longer, and does not spin.
+    t0 = now_ms()
+    val slow2 = driver.submit_connect_timeout(deaf_addr, 400)
+    var turns = 0
+    var ended = false
+    while not ended and turns < 1000:
+        driver.wait_ready(5000)
+        turns = turns + 1
+        val n = driver.poll_count(8, 0)
+        var i = 0
+        while i < n:
+            if driver.poll_id(i) == slow2:
+                ended = true
+            i = i + 1
+    took = now_ms() - t0
+    item(ended and took >= 350 and took < 900 and turns <= 10, "wait_ready wakes for the timeout of a connect", "{turns} turns, {took} ms")
+
+    # 3. Refused, and an address that is none.
+    val gone = tcp_backend_bind("127.0.0.1:0")
+    val gone_addr = tcp_backend_local_addr(gone) ?? ""
+    tcp_backend_close(gone)
+    t0 = now_ms()
+    val refused = wait_for(driver, driver.submit_connect_timeout(gone_addr, 1500), 3000)
+    took = now_ms() - t0
+    item(refused == -1 and took < 500, "a refused connect fails at once", "result {refused} after {took} ms")
+    val bad = wait_for(driver, driver.submit_connect_timeout("no address", 1500), 3000)
+    val bad2 = wait_for(driver, driver.submit_connect_timeout("127.0.0.1:x", 1500), 3000)
+    item(bad == -1 and bad2 == -1, "a bad address fails", "{bad} {bad2}")
+    item(open_fds() == base, "failed connects leave no descriptor", "{open_fds()} of {base}")
+
+    # 4. Cancel.
+    val dropped = driver.submit_connect_timeout(deaf_addr, 500)
+    driver.poll_count(8, 0)
+    val was = driver.cancel(dropped)
+    item(was and wait_for(driver, dropped, 800) == -100, "a cancelled connect never completes", "cancel {was}")
+    item(driver.flush() == 0, "and leaves no waiting operation", "{driver.flush()}")
+    item(open_fds() == base, "and no descriptor", "{open_fds()} of {base}")
+
+    # 5. Many at once, answered and unanswered mixed; 3 rounds.
+    var round = 0
+    var good = 0
+    while round < 3:
+        var ops: [i64] = []
+        while ops.len() < 40:
+            ops.push(driver.submit_connect_timeout(live_addr, 2000))
+        val deaf_op = driver.submit_connect_timeout(deaf_addr, 600)
+        var open: [i64] = []
+        var left = 41
+        val end = now_ms() + 5000
+        while left > 0 and now_ms() < end:
+            val n = driver.poll_count(7, 100)
+            var i = 0
+            while i < n:
+                left = left - 1
+                if driver.poll_id(i) != deaf_op and driver.poll_result(i) >= 0:
+                    open.push(driver.poll_result(i))
+                i = i + 1
+        good = good + open.len()
+        for fd in open:
+            tcp_backend_close(fd)
+        # The listener's side of the 40.
+        var k = 0
+        while k < 40:
+            val peer = wait_for(driver, driver.submit_accept(live), 1000)
+            if peer >= 0:
+                tcp_backend_close(peer)
+            k = k + 1
+        round = round + 1
+    item(good == 120, "40 connects at once beside an unanswered one, three rounds", "{good} of 120")
+    item(open_fds() == base, "no descriptor left after them", "{open_fds()} of {base}")
+
+    # 6. Closing the driver ends what is under way.
+    var second = IoDriver.new()
+    val before = open_fds()
+    second.submit_connect_timeout(deaf_addr, 60000)
+    second.poll_count(8, 0)
+    second.close()
+    item(open_fds() == before, "closing the driver leaves no descriptor of a connect under way", "{open_fds()} of {before}")
+
+    if failed > 0:
+        print "FAIL — {checked} item(s) checked, {failed} failed"
+        return 1
+    print "PASS — {checked} item(s) checked"
+    0

@@ -11,8 +11,16 @@ use compiler.backend.linker.smf_writer.{
     SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation,
     RelocationType, SECTION_FLAG_READ, SECTION_FLAG_WRITE, SECTION_FLAG_EXEC
 }
-use std.common.string_core.{bytes_to_text}
 use std.common.encoding.external_text.{bytes_to_text_checked}
+
+# Total bytes, zero-fill and alignment padding included, that one object's
+# sections may expand to.
+# SMF stores zero-fill inline and the group loader refuses an SMF above this
+# size (smf_group_batch_load.spl), so a larger object could never be loaded.
+val GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES: i64 = 134217728
+
+# Code bytes of one object laid out in .text, alignment padding included.
+val GROUP_OBJECT_MAX_CODE_BYTES: i64 = 67108864
 
 # kind: 0=ignored, 1=code, 2=writable data, 3=read-only data.
 struct GroupObjectSectionV1:
@@ -49,6 +57,12 @@ fn group_object_in_bounds(bytes: [u8], offset: i64, size: i64) -> bool:
     offset >= 0 and size >= 0 and offset <= bytes.len()
         and size <= bytes.len() - offset
 
+# Sums header sizes before any section is materialized.
+fn group_object_add_section_size(total: i64, size: i64) -> Result<i64, text>:
+    if size < 0 or size > GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES - total:
+        return Err("object sections exceed total size bound")
+    Ok(total + size)
+
 fn group_object_u16(bytes: [u8], at: i64) -> i64:
     (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8)
 
@@ -83,12 +97,45 @@ fn group_object_align(value: i64, alignment: i64) -> Result<i64, text>:
         return Err("object code layout exceeds bound")
     Ok(value + padding)
 
+# Lays sections out as group_object_writer and SmfWriter.write do (all code,
+# then each data section aligned after it), without writing the padding.
+fn group_object_check_layout(sections: [GroupObjectSectionV1]) -> Result<i64, text>:
+    var end = 0
+    for section in sections:
+        if section.kind == 1:
+            end = group_object_align(end, section.alignment)? + section.data.len()
+            if end > GROUP_OBJECT_MAX_CODE_BYTES:
+                return Err("object has no bounded machine code")
+    for section in sections:
+        if section.kind == 2 or section.kind == 3:
+            end = group_object_align(end, section.alignment)? + section.data.len()
+            if end > GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES:
+                return Err("object sections exceed total size bound")
+    Ok(end)
+
 fn group_object_empty_symbol() -> GroupObjectSymbolV1:
     GroupObjectSymbolV1("", -1, 0, 0, 0, 0, false)
 
-fn group_object_reloc_kind_elf(kind: i64, e_machine: i64) -> Result<i64, text>:
-    # SMF wire values: Abs64=1, Rel32=2, PltRel32=3, GotRel32=4, Abs32=5.
+fn group_object_reloc_kind_elf(kind: i64, e_machine: i64, whole_image: bool) -> Result<i64, text>:
+    # SMF wire values: Abs64=1, Rel32=2, PltRel32=3, GotRel32=4, Abs32=5,
+    # and for whole-object AArch64 images: Page21=6, AddLo12=7, GotPage21=8,
+    # GotLo12=9, Branch26=10, Ldst8Lo12=11, Ldst16Lo12=12, Ldst32Lo12=13,
+    # Ldst64Lo12=14, Ldst128Lo12=15.
     if e_machine == 183:
+        if whole_image:
+            if kind == 257: return Ok(1)   # R_AARCH64_ABS64
+            if kind == 261: return Ok(2)   # R_AARCH64_PREL32
+            if kind == 275 or kind == 276: return Ok(6)  # ADR_PREL_PG_HI21[_NC]
+            if kind == 277: return Ok(7)   # R_AARCH64_ADD_ABS_LO12_NC
+            if kind == 311: return Ok(8)   # R_AARCH64_ADR_GOT_PAGE
+            if kind == 312: return Ok(9)   # R_AARCH64_LD64_GOT_LO12_NC
+            if kind == 282 or kind == 283: return Ok(10) # JUMP26 / CALL26
+            if kind == 278: return Ok(11)  # R_AARCH64_LDST8_ABS_LO12_NC
+            if kind == 284: return Ok(12)  # R_AARCH64_LDST16_ABS_LO12_NC
+            if kind == 285: return Ok(13)  # R_AARCH64_LDST32_ABS_LO12_NC
+            if kind == 286: return Ok(14)  # R_AARCH64_LDST64_ABS_LO12_NC
+            if kind == 299: return Ok(15)  # R_AARCH64_LDST128_ABS_LO12_NC
+            return Err("unsupported aarch64 ELF relocation type {kind}")
         if kind == 257: return Ok(1)
         if kind == 261 or kind == 275 or kind == 276: return Ok(2)
         if kind == 282 or kind == 283: return Ok(3)
@@ -100,7 +147,9 @@ fn group_object_reloc_kind_elf(kind: i64, e_machine: i64) -> Result<i64, text>:
     if kind == 1: return Ok(1)
     if kind == 2: return Ok(2)
     if kind == 4: return Ok(3)
-    if kind == 9: return Ok(4)
+    # GOTPCRELX (41) and REX_GOTPCRELX (42) compute the same value as GOTPCREL;
+    # they only permit a linker relaxation, which is not applied.
+    if kind == 9 or kind == 41 or kind == 42: return Ok(4)
     if kind == 10: return Ok(5)
     Err("unsupported x86_64 ELF relocation type {kind}")
 
@@ -109,6 +158,16 @@ fn group_object_reloc_type(kind: i64) -> RelocationType:
     if kind == 2: return RelocationType.Rel32
     if kind == 3: return RelocationType.PltRel32
     if kind == 4: return RelocationType.GotRel32
+    if kind == 6: return RelocationType.Arm64Page21
+    if kind == 7: return RelocationType.Arm64AddLo12
+    if kind == 8: return RelocationType.Arm64GotPage21
+    if kind == 9: return RelocationType.Arm64GotLo12
+    if kind == 10: return RelocationType.Arm64Branch26
+    if kind == 11: return RelocationType.Arm64Ldst8Lo12
+    if kind == 12: return RelocationType.Arm64Ldst16Lo12
+    if kind == 13: return RelocationType.Arm64Ldst32Lo12
+    if kind == 14: return RelocationType.Arm64Ldst64Lo12
+    if kind == 15: return RelocationType.Arm64Ldst128Lo12
     RelocationType.Abs32
 
 fn group_object_target(target_os: text, target_arch: text) ->
@@ -127,7 +186,51 @@ fn group_object_target(target_os: text, target_arch: text) ->
         else: Arch.X86_64
     Ok((platform, arch))
 
-fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjectV1, text>:
+# AArch64 ELF mapping symbol: `$x` (code from here) or `$d` (data from here),
+# plain or with a `.suffix`, NOTYPE, LOCAL, size 0. It names no program entity.
+# Other machines have other forms (ARM `$a` `$t` `$d`, RISC-V `$x<isa>`), and
+# x86_64 has none.
+fn group_object_is_mapping_symbol(symbol: ElfSymbol, e_machine: i64) -> bool:
+    if e_machine != 183 or symbol.st_info != 0 or symbol.st_size != 0:
+        return false
+    symbol.name == "$x" or symbol.name == "$d" or
+        symbol.name.starts_with("$x.") or symbol.name.starts_with("$d.")
+
+# The group path maps code per function, so `$d` data in a code section is
+# carried only where one function's extent covers it. The code reaches such
+# data without a relocation, so nothing later would report its loss.
+fn group_object_check_code_data(object: ElfObject, image: GroupObjectV1,
+        e_machine: i64) -> Result<bool, text>:
+    for mark in object.symbols:
+        val section = mark.st_shndx
+        if section <= 0 or section >= image.sections.len() or
+                image.sections[section].kind != 1 or
+                not group_object_is_mapping_symbol(mark, e_machine) or
+                not mark.name.starts_with("$d"):
+            continue
+        var end = image.sections[section].data.len()
+        for next in object.symbols:
+            if next.st_shndx == section and next.st_value > mark.st_value and
+                    next.st_value < end and
+                    group_object_is_mapping_symbol(next, e_machine):
+                end = next.st_value
+        var covered = mark.st_value == end
+        for owner in image.symbols:
+            if owner.valid and owner.section == section and owner.kind == 2 and
+                    owner.value <= mark.st_value and
+                    owner.value + group_object_symbol_size(image, owner)? >= end:
+                covered = true
+        if not covered:
+            return Err("ELF code section {image.sections[section].name} has data outside a function (offset {mark.st_value})")
+    Ok(true)
+
+# whole_image: the object is one module of a whole-object image. Code section
+# symbols and relocations against them are kept (a jump table in read-only
+# data points at `.text.f + offset`; the image lays each code section out as
+# one block, so the anchor has a base), and a module without symbols or
+# without code (types or constants only) is accepted. The group path maps code
+# per function and refuses all three.
+fn group_object_parse_elf(bytes: [u8], expected_arch: Arch, whole_image: bool) -> Result<GroupObjectV1, text>:
     val expected_machine = match expected_arch:
         case Arch.X86_64: 62
         case Arch.Aarch64: 183
@@ -142,9 +245,16 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
         val arch_name = expected_arch.name()
         return Err("expected little-endian {arch_name} ELF64 relocatable object")
     val object = elf_parse_object(bytes)?
+    if whole_image and object.symbols.len() == 0 and object.sections.len() <= 65534:
+        return Ok(GroupObjectV1([], [], []))
     if object.sections.len() == 0 or object.sections.len() > 65534 or
             object.symbols.len() == 0 or object.symbols.len() > 1000000:
         return Err("ELF section or symbol inventory is empty or too large")
+    var total_size = 0
+    for section in object.sections:
+        if (section.sh_flags & 2) != 0:
+            total_size = group_object_add_section_size(total_size,
+                section.sh_size)?
     var sections: [GroupObjectSectionV1] = []
     var code_count = 0
     var index = 0
@@ -186,8 +296,9 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
             _ = group_object_align(0, align)?
         sections.push(GroupObjectSectionV1(name, kind, align, data))
         index = index + 1
-    if code_count == 0:
+    if code_count == 0 and not whole_image:
         return Err("ELF object has no allocated code section")
+    _ = group_object_check_layout(sections)?
     var symbols: [GroupObjectSymbolV1] = []
     index = 0
     for symbol in object.symbols:
@@ -208,7 +319,10 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
             return Err("ELF symbol has unsupported section index")
         elif sections[source_section].kind == 0:
             symbols.push(group_object_empty_symbol())
-        elif sections[source_section].kind == 1 and sym_kind == 3:
+        elif group_object_is_mapping_symbol(symbol, e_machine):
+            # A relocation that names it is refused below: no valid symbol.
+            symbols.push(group_object_empty_symbol())
+        elif sections[source_section].kind == 1 and sym_kind == 3 and not whole_image:
             # Code is mapped per function; a section anchor has no one base.
             symbols.push(group_object_empty_symbol())
         else:
@@ -227,6 +341,9 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
                 symbols.push(GroupObjectSymbolV1(name, source_section,
                     symbol.st_value, symbol.st_size, binding, sym_kind, true))
         index = index + 1
+    if not whole_image:
+        _ = group_object_check_code_data(object,
+            GroupObjectV1(sections, symbols, []), e_machine)?
     var relocations: [GroupObjectRelocationV1] = []
     for reloc in object.relocations:
         val source = reloc.target_section_idx
@@ -241,10 +358,12 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
         if sym_index < 0 or sym_index >= symbols.len() or
                 not symbols[sym_index].valid:
             return Err("ELF relocation symbol is missing")
-        if symbols[sym_index].kind == 3 and
+        if symbols[sym_index].kind == 3 and not whole_image and
                 sections[symbols[sym_index].section].kind == 1:
-            return Err("ELF code section-anchor relocation is unsupported")
-        val kind = group_object_reloc_kind_elf(elf_reloc_type(reloc), e_machine)?
+            return Err("ELF code section-anchor relocation is unsupported (section {sections[source].name}, offset {reloc.r_offset})")
+        val kind = match group_object_reloc_kind_elf(elf_reloc_type(reloc), e_machine, whole_image):
+            case Ok(value): value
+            case Err(message): return Err("{message} against symbol {symbols[sym_index].name} (section {sections[source].name}, offset {reloc.r_offset})")
         val width = if kind == 1: 8 else: 4
         if not group_object_in_bounds(sections[source].data,
                 reloc.r_offset, width):
@@ -260,11 +379,13 @@ fn group_object_coff_string(bytes: [u8], string_base: i64,
     group_object_cstring(bytes, string_base + relative,
         string_base + string_size)
 
-fn group_object_coff_short_name(bytes: [u8], at: i64) -> text:
+fn group_object_coff_short_name(bytes: [u8], at: i64) -> Result<text, text>:
     var end = at
     while end < at + 8 and bytes[end] != 0:
         end = end + 1
-    bytes_to_text(bytes[at:end])
+    match bytes_to_text_checked(bytes[at:end]):
+        case Ok(text_value): Ok(text_value)
+        case Err(_): Err("object string is not valid UTF-8")
 
 fn group_object_coff_name(bytes: [u8], at: i64,
         string_base: i64, string_size: i64,
@@ -274,20 +395,49 @@ fn group_object_coff_name(bytes: [u8], at: i64,
     if not section_name and group_object_u32(bytes, at) == 0:
         return group_object_coff_string(bytes, string_base,
             string_size, group_object_u32(bytes, at + 4))
-    val short = group_object_coff_short_name(bytes, at)
+    val short = group_object_coff_short_name(bytes, at)?
     if section_name and short.starts_with("/") and short.byte_len() > 1:
-        val relative = short.substring(1).parse_i64()
-        if relative.is_none():
-            return Err("COFF long section name offset is invalid")
+        # Read the "/<decimal>" digits from the bytes: chained
+        # `.substring(1).parse_i64()` is refused by the seed interpreter and
+        # misbound in Stage 2 (text_parse_i64_method_binds_free_fn_in_stage2_2026-12-01).
+        var relative = 0
+        var digit_at = at + 1
+        while digit_at < at + short.byte_len():
+            val digit = (bytes[digit_at] as i64) - 48
+            if digit < 0 or digit > 9:
+                return Err("COFF long section name offset is invalid")
+            relative = relative * 10 + digit
+            digit_at = digit_at + 1
         return group_object_coff_string(bytes, string_base,
-            string_size, relative!)
+            string_size, relative)
     Ok(short)
+
+# Bytes a section header declares. In an object file the size is SizeOfRawData,
+# for uninitialized data too (clang writes .bss with VirtualSize 0 and raw
+# pointer 0); VirtualSize counts only when an uninitialized section has no
+# SizeOfRawData.
+fn group_object_coff_section_size(bytes: [u8], at: i64) -> i64:
+    val raw_size = group_object_u32(bytes, at + 16)
+    if raw_size == 0 and (group_object_u32(bytes, at + 36) & 0x80) != 0:
+        group_object_u32(bytes, at + 8)
+    else: raw_size
 
 fn group_object_reloc_kind_coff(kind: i64) -> Result<i64, text>:
     if kind == 1: return Ok(1)  # IMAGE_REL_AMD64_ADDR64
     if kind == 2: return Ok(5)  # IMAGE_REL_AMD64_ADDR32
     if kind >= 4 and kind <= 9: return Ok(2) # REL32 .. REL32_5
     Err("unsupported x86_64 COFF relocation type {kind}")
+
+fn group_object_coff_section_skipped(name: text, characteristics: i64) -> bool:
+    # Non-loadable/metadata COFF sections outside the SMF loader ABI:
+    # unwind tables (.pdata*/.xdata*), debug info (.debug*), linker directives
+    # (.drectve), and discardable/info/remove sections.
+    val discardable = (characteristics & 0x02000000) != 0 # IMAGE_SCN_MEM_DISCARDABLE
+    val lnk_info = (characteristics & 0x00000200) != 0    # IMAGE_SCN_LNK_INFO
+    val lnk_remove = (characteristics & 0x00000800) != 0  # IMAGE_SCN_LNK_REMOVE
+    name.starts_with(".pdata") or name.starts_with(".xdata") or
+        name.starts_with(".debug") or name == ".drectve" or
+        discardable or lnk_info or lnk_remove
 
 fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
     if not group_object_in_bounds(bytes, 0, 20) or
@@ -312,10 +462,23 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
     if string_size < 4 or not group_object_in_bounds(bytes,
             string_base, string_size):
         return Err("COFF string table extends beyond object")
+    var total_size = 0
+    var i = 0
+    while i < section_count:
+        val at = section_base + i * 40
+        val name = group_object_coff_name(bytes, at,
+            string_base, string_size, true)?
+        val characteristics = group_object_u32(bytes, at + 36)
+        # Code, initialized or uninitialized data: the kinds loaded below.
+        if (characteristics & 0x200000E0) != 0 and
+                not group_object_coff_section_skipped(name, characteristics):
+            total_size = group_object_add_section_size(total_size,
+                group_object_coff_section_size(bytes, at))?
+        i = i + 1
     var sections: [GroupObjectSectionV1] = [
         GroupObjectSectionV1("", 0, 1, [])]
     var code_count = 0
-    var i = 0
+    i = 0
     while i < section_count:
         val at = section_base + i * 40
         val name = group_object_coff_name(bytes, at,
@@ -328,8 +491,8 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
         val initialized = (characteristics & 0x40) != 0
         val uninitialized = (characteristics & 0x80) != 0
         var kind = 0
-        if name.starts_with(".pdata") or name.starts_with(".xdata"):
-            kind = 0 # Windows unwind metadata is outside the SMF loader ABI.
+        if group_object_coff_section_skipped(name, characteristics):
+            kind = 0 # Non-loadable/metadata sections are outside the SMF loader ABI.
         elif code:
             kind = 1
             code_count = code_count + 1
@@ -342,12 +505,15 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
         if kind != 0:
             if name == "" or raw_size > 67108864:
                 return Err("COFF allocated section has invalid name or size")
-            if uninitialized and raw_size == 0:
-                val virtual_size = group_object_u32(bytes, at + 8)
-                if virtual_size > 67108864:
+            if uninitialized and (code or initialized):
+                return Err("COFF section combines uninitialized with code or initialized flags")
+            if uninitialized:
+                # No file bytes, whatever PointerToRawData says.
+                val zero_size = group_object_coff_section_size(bytes, at)
+                if zero_size > 67108864:
                     return Err("COFF uninitialized section exceeds bound")
                 var z = 0
-                while z < virtual_size:
+                while z < zero_size:
                     data.push(0)
                     z = z + 1
             else:
@@ -365,6 +531,7 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
         i = i + 1
     if code_count == 0:
         return Err("COFF object has no executable section")
+    _ = group_object_check_layout(sections)?
     var symbols: [GroupObjectSymbolV1] = []
     i = 0
     while i < sym_count:
@@ -425,6 +592,9 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
     i = 0
     while i < section_count:
         val source = i + 1
+        if sections[source].kind == 0:
+            i = i + 1
+            continue
         val at = section_base + i * 40
         val reloc_at = group_object_u32(bytes, at + 24)
         val reloc_count = group_object_u16(bytes, at + 32)
@@ -439,29 +609,28 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
             val patch = group_object_u32(bytes, r_at)
             val sym_index = group_object_u32(bytes, r_at + 4)
             val coff_type = group_object_u16(bytes, r_at + 8)
-            if sections[source].kind != 0:
-                if sym_index >= symbols.len() or not symbols[sym_index].valid:
-                    return Err("COFF relocation symbol is missing")
-                if symbols[sym_index].kind == 3 and
-                        sections[symbols[sym_index].section].kind == 1:
-                    return Err("COFF code section-anchor relocation is unsupported")
-                if symbols[sym_index].section >= 0 and
-                        sections[symbols[sym_index].section].kind == 1 and
-                        symbols[sym_index].kind != 2 and symbols[sym_index].kind != 3:
-                    return Err("COFF code-label relocation is unsupported")
-                val kind = group_object_reloc_kind_coff(coff_type)?
-                val width = if kind == 1: 8 else: 4
-                if not group_object_in_bounds(sections[source].data,
-                        patch, width):
-                    return Err("COFF relocation patch extends beyond allocated section")
-                var addend = if width == 8:
-                    group_object_u64(sections[source].data, patch)
-                else:
-                    group_object_i32(sections[source].data, patch)
-                if coff_type >= 4 and coff_type <= 9:
-                    addend = addend - 4 - (coff_type - 4)
-                relocations.push(GroupObjectRelocationV1(source,
-                    patch, sym_index, kind, addend))
+            if sym_index >= symbols.len() or not symbols[sym_index].valid:
+                return Err("COFF relocation symbol is missing")
+            if symbols[sym_index].kind == 3 and
+                    sections[symbols[sym_index].section].kind == 1:
+                return Err("COFF code section-anchor relocation is unsupported")
+            if symbols[sym_index].section >= 0 and
+                    sections[symbols[sym_index].section].kind == 1 and
+                    symbols[sym_index].kind != 2 and symbols[sym_index].kind != 3:
+                return Err("COFF code-label relocation is unsupported")
+            val kind = group_object_reloc_kind_coff(coff_type)?
+            val width = if kind == 1: 8 else: 4
+            if not group_object_in_bounds(sections[source].data,
+                    patch, width):
+                return Err("COFF relocation patch extends beyond allocated section")
+            var addend = if width == 8:
+                group_object_u64(sections[source].data, patch)
+            else:
+                group_object_i32(sections[source].data, patch)
+            if coff_type >= 4 and coff_type <= 9:
+                addend = addend - 4 - (coff_type - 4)
+            relocations.push(GroupObjectRelocationV1(source,
+                patch, sym_index, kind, addend))
             j = j + 1
         i = i + 1
     Ok(GroupObjectV1(sections, symbols, relocations))
@@ -523,7 +692,7 @@ fn group_object_writer(image: GroupObjectV1,
                 code.push(byte as i64)
             if section.alignment > max_code_alignment:
                 max_code_alignment = section.alignment
-    if code.len() == 0 or code.len() > 67108864:
+    if code.len() == 0 or code.len() > GROUP_OBJECT_MAX_CODE_BYTES:
         return Err("object has no bounded machine code")
     writer.sections.push(SmfSection(".text", SectionType.Code,
         SECTION_FLAG_READ + SECTION_FLAG_EXEC, code, max_code_alignment))
@@ -630,7 +799,7 @@ pub fn smf_group_object_from_bytes_v1(
         return Err("Windows group object requires COFF")
     if not elf and target_os != "windows":
         return Err("non-Windows group object requires ELF64")
-    val image = if elf: group_object_parse_elf(object_bytes, arch)?
+    val image = if elf: group_object_parse_elf(object_bytes, arch, false)?
         else: group_object_parse_coff(object_bytes)?
     var writer = group_object_writer(image, platform, arch)?
     val wire = match writer.write():
@@ -644,3 +813,229 @@ pub fn smf_group_object_from_bytes_v1(
             return Err("SMF writer returned an invalid byte")
         bytes.push(byte as u8)
     Ok(bytes)
+
+
+# ---------------------------------------------------------------------------
+# Whole-object image: the default `compile -o x.smf` payload.
+#
+# Unlike the grouped route above, nothing is cut to fit per-function mappings:
+# every allocated object section becomes one SMF section, every symbol and
+# every relocation is kept, and the loader (99.loader/smf_image_exec.spl) maps
+# the lot as one contiguous image. What the object holds and SMF cannot carry
+# is an error naming the module and the symbol.
+# ---------------------------------------------------------------------------
+
+# Metadata sections every cache reader of a compiled SMF checks.
+struct SmfObjectImageNotesV1:
+    source_hash: i64
+    deps_bytes: [u8]
+    meta_bytes: [u8]
+    driver_manifest_bytes: [u8]
+    launch_metadata_bytes: [u8]
+
+fn smf_object_image_widen(bytes: [u8]) -> [i64]:
+    var out: [i64] = []
+    for byte in bytes:
+        out.push(byte as i64)
+    out
+
+# The compiled entry is `__simple_main` in a hosted object; the loader looks
+# the entry up as `main`.
+fn smf_object_image_entry_name(image: GroupObjectV1) -> Result<text, text>:
+    var found = ""
+    for candidate in ["__simple_main", "spl_main", "main"]:
+        if found == "":
+            for symbol in image.symbols:
+                if symbol.valid and symbol.name == candidate and symbol.section >= 0 and
+                        image.sections[symbol.section].kind == 1 and symbol.kind == 2:
+                    found = candidate
+    # No entry: a library module. The image is written with its symbols and
+    # the loader refuses to RUN it.
+    if found != "" and found != "main":
+        for symbol in image.symbols:
+            if symbol.valid and symbol.name == "main":
+                return Err("symbol main is taken while the entry function is {found}")
+    Ok(found)
+
+fn smf_object_image_writer(image: GroupObjectV1, platform: Platform,
+        arch: Arch, notes: SmfObjectImageNotesV1) -> Result<SmfWriter, text>:
+    val entry = smf_object_image_entry_name(image)?
+    var writer = SmfWriter.create_target(platform, arch)
+    writer.source_hash = notes.source_hash
+    var section_indices: [i64] = []
+    for section in image.sections:
+        if section.kind == 0:
+            section_indices.push(-1)
+        else:
+            val ty = if section.kind == 1: SectionType.Code
+                elif section.kind == 2: SectionType.Data
+                else: SectionType.RoData
+            val flags = if section.kind == 1: SECTION_FLAG_READ + SECTION_FLAG_EXEC
+                elif section.kind == 2: SECTION_FLAG_READ + SECTION_FLAG_WRITE
+                else: SECTION_FLAG_READ
+            section_indices.push(writer.sections.len())
+            writer.sections.push(SmfSection(section.name, ty, flags,
+                smf_object_image_widen(section.data), section.alignment))
+    var symbol_indices: [i64] = []
+    for symbol in image.symbols:
+        if not symbol.valid:
+            symbol_indices.push(-1)
+            continue
+        var smf_section = -1
+        var source_kind = 0
+        if symbol.section >= 0:
+            if symbol.section >= image.sections.len() or section_indices[symbol.section] < 0:
+                return Err("symbol {symbol.name} is in a section the image does not carry")
+            smf_section = section_indices[symbol.section]
+            source_kind = image.sections[symbol.section].kind
+        val size = match group_object_symbol_size(image, symbol):
+            case Ok(value): value
+            case Err(message): return Err("symbol {symbol.name}: {message}")
+        val name = if entry != "" and symbol.name == entry: "main" else: symbol.name
+        symbol_indices.push(writer.add_symbol(SmfWriterSymbol(
+            name, group_object_binding(symbol.binding),
+            group_object_symbol_type(symbol, source_kind),
+            smf_section, symbol.value, size, 0, false, false)))
+    for reloc in image.relocations:
+        if reloc.symbol < 0 or reloc.symbol >= symbol_indices.len() or
+                symbol_indices[reloc.symbol] < 0:
+            return Err("a relocation in section {image.sections[reloc.section].name} at offset {reloc.offset} targets a symbol the image does not carry")
+        writer.add_relocation(SmfRelocation(reloc.offset,
+            symbol_indices[reloc.symbol], group_object_reloc_type(reloc.kind),
+            reloc.addend, section_indices[reloc.section]))
+    # Marks a whole-object image. The loader runs nothing without it: a
+    # code-only SMF looks the same once its relocations are gone.
+    _ = writer.add_note_section("note.image", [1])
+    if notes.deps_bytes.len() > 0:
+        _ = writer.add_note_section("note.deps", smf_object_image_widen(notes.deps_bytes))
+    if notes.driver_manifest_bytes.len() > 0:
+        _ = writer.add_driver_manifest_section(notes.driver_manifest_bytes)
+    if notes.launch_metadata_bytes.len() > 0:
+        _ = writer.add_launch_metadata_section(notes.launch_metadata_bytes)
+    if notes.meta_bytes.len() > 0:
+        _ = writer.add_note_section(".simple_meta", smf_object_image_widen(notes.meta_bytes))
+    Ok(writer)
+
+fn smf_object_image_parse(module_name: text, object_bytes: [u8],
+        target_os: text, arch: Arch) -> Result<GroupObjectV1, text>:
+    val prefix = "SMF module {module_name}: "
+    if object_bytes.len() < 20 or object_bytes.len() > 134217728:
+        return Err(prefix + "object byte size {object_bytes.len()} is outside 20..134217728")
+    val elf = object_bytes[0] == 0x7f and object_bytes[1] == 0x45 and
+        object_bytes[2] == 0x4c and object_bytes[3] == 0x46
+    if not elf and target_os != "windows":
+        return Err(prefix + "the object is not ELF64; Mach-O objects cannot be packaged as a loadable SMF image yet")
+    if elf and target_os == "windows":
+        return Err(prefix + "Windows SMF image requires a COFF object")
+    val parsed = if elf: group_object_parse_elf(object_bytes, arch, true)
+        else: group_object_parse_coff(object_bytes)
+    match parsed:
+        case Ok(value): Ok(value)
+        case Err(message): Err(prefix + message)
+
+# Static link of several module objects into one: sections are appended,
+# local symbols stay per module, a global name binds every reference to its
+# one definition (a weak one yields to a strong one), and what stays undefined
+# is left for the loader's runtime table. Two strong definitions are an error
+# naming the symbol and both modules.
+class SmfObjectImageLinkV1:
+    sections: [GroupObjectSectionV1]
+    symbols: [GroupObjectSymbolV1]
+    relocations: [GroupObjectRelocationV1]
+    # Global name -> index in `symbols` (defined, or the shared undefined entry).
+    globals: Dict<text, i64>
+    owners: Dict<text, text>
+
+    static fn create() -> SmfObjectImageLinkV1:
+        SmfObjectImageLinkV1(sections: [], symbols: [], relocations: [], globals: {}, owners: {})
+
+    me add(module_name: text, part: GroupObjectV1) -> Result<bool, text>:
+        val section_base = self.sections.len()
+        for section in part.sections:
+            self.sections.push(section)
+        var remap: [i64] = []
+        for symbol in part.symbols:
+            if not symbol.valid:
+                remap.push(-1)
+                continue
+            val section = if symbol.section >= 0: symbol.section + section_base else: -1
+            val moved = GroupObjectSymbolV1(symbol.name, section, symbol.value,
+                symbol.size, symbol.binding, symbol.kind, true)
+            if symbol.binding == 0 or symbol.name == "":
+                remap.push(self.symbols.len())
+                self.symbols.push(moved)
+                continue
+            if not self.globals.contains_key(symbol.name):
+                self.globals[symbol.name] = self.symbols.len()
+                if section >= 0:
+                    self.owners[symbol.name] = module_name
+                remap.push(self.symbols.len())
+                self.symbols.push(moved)
+                continue
+            val known = self.globals[symbol.name]
+            val existing = self.symbols[known]
+            if section >= 0 and existing.section >= 0 and existing.binding == 1 and symbol.binding == 1:
+                return Err("symbol {symbol.name} is defined in module {self.owners[symbol.name]} and in module {module_name}")
+            if section >= 0 and (existing.section < 0 or (existing.binding == 2 and symbol.binding == 1)):
+                # The definition replaces an earlier reference or weak copy in
+                # place, so every index already handed out now names it.
+                self.symbols[known] = moved
+                self.owners[symbol.name] = module_name
+            remap.push(known)
+        for reloc in part.relocations:
+            if reloc.symbol < 0 or reloc.symbol >= remap.len() or remap[reloc.symbol] < 0:
+                return Err("SMF module {module_name}: a relocation at offset {reloc.offset} targets a symbol the object does not carry")
+            self.relocations.push(GroupObjectRelocationV1(reloc.section + section_base,
+                reloc.offset, remap[reloc.symbol], reloc.kind, reloc.addend))
+        Ok(true)
+
+    fn image() -> GroupObjectV1:
+        GroupObjectV1(self.sections, self.symbols, self.relocations)
+
+# reason: module names, object bytes and target names in, SMF bytes or a diagnostic out
+@allow(primitive_api)
+pub fn smf_object_image_from_parts_v1(
+    module_names: [text], objects: [[u8]], target_os: text, target_arch: text,
+    notes: SmfObjectImageNotesV1
+) -> Result<[u8], text>:
+    """Convert the relocatable ELF64/COFF objects of one program to a loadable
+    SMF image.
+
+    Sections, symbols and relocations are carried whole and references
+    between modules are bound. Anything SMF cannot represent (TLS, an unknown
+    relocation type, a COFF code section-anchor relocation, Mach-O) fails here with
+    the module named; nothing is dropped.
+    """
+    if module_names.len() == 0 or module_names.len() != objects.len():
+        return Err("SMF image needs one object per module name")
+    val label = if module_names.len() == 1: "SMF module {module_names[0]}: "
+        else: "SMF image of {module_names.len()} modules: "
+    val (platform, arch) = match group_object_target(target_os, target_arch):
+        case Ok(value): value
+        case Err(message): return Err(label + message)
+    var link = SmfObjectImageLinkV1.create()
+    var index = 0
+    while index < module_names.len():
+        val part = smf_object_image_parse(module_names[index], objects[index], target_os, arch)?
+        match link.add(module_names[index], part):
+            case Ok(_): pass
+            case Err(message): return Err(if message.starts_with("SMF module "): message else: label + message)
+        index = index + 1
+    var writer = match smf_object_image_writer(link.image(), platform, arch, notes):
+        case Ok(value): value
+        case Err(message): return Err(label + message)
+    val wire = match writer.write():
+        case Ok(value): value
+        case Err(error): return Err(label + "SMF writer rejected the object: {error.message()}")
+    var bytes: [u8] = []
+    for byte in wire:
+        bytes.push(byte as u8)
+    Ok(bytes)
+
+# reason: object bytes and target names in, SMF bytes or a diagnostic out
+@allow(primitive_api)
+pub fn smf_object_image_from_bytes_v1(
+    module_name: text, object_bytes: [u8], target_os: text, target_arch: text,
+    notes: SmfObjectImageNotesV1
+) -> Result<[u8], text>:
+    smf_object_image_from_parts_v1([module_name], [object_bytes], target_os, target_arch, notes)

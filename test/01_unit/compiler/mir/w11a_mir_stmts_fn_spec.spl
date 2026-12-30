@@ -1,0 +1,80 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# W11-A MIR stmts & function lowering pinpointed fixes (native)
+
+Reproducer and prevention specs for:
+- `native_generic_class_local_of_field_times_eight_2026-12-26`
+- `native_declared_float_option_takes_integer_option_as_bits_2026-12-25`
+- `native_dict_index_read_of_missing_key_answers_present_2026-12-25`
+  (`Dict<text, bool>` `if val` residual)
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "W11-A MIR stmts & function lowering fixes (native)":
+    if host_os() != "linux":
+        skip("verifies native LLVM lowering for W11-A bugs", "the link line uses Linux linker flags")
+    else:
+        it "does not box TypeParam locals inside plain generic class methods":
+            val src =
+                "class Cell<T>:\n" +
+                "    held: T\n" +
+                "    fn a() -> T?:\n" +
+                "        val v = self.held\n" +
+                "        Some(v)\n" +
+                "    fn b() -> T?:\n" +
+                "        val v = self.held\n" +
+                "        v as T?\n" +
+                "    fn c() -> T:\n" +
+                "        val v = self.held\n" +
+                "        v as T\n" +
+                "    fn d(x: T) -> T?:\n" +
+                "        val v = x\n" +
+                "        Some(v)\n" +
+                "    fn e() -> T?:\n" +
+                "        Some(self.held)\n" +
+                "    fn f(x: T) -> T?:\n" +
+                "        Some(x)\n" +
+                "fn main():\n" +
+                "    val ci = Cell(held: 8)\n" +
+                "    print \"i:\{ci.a() ?? -1} \{ci.b() ?? -1} \{ci.c()} \{ci.d(5) ?? -1} \{ci.e() ?? -1} \{ci.f(5) ?? -1}\"\n" +
+                "    val ct = Cell(held: \"ok\")\n" +
+                "    print \"t:\{ct.a() ?? \"x\"} \{ct.b() ?? \"x\"} \{ct.c()} \{ct.d(\"hi\") ?? \"x\"} \{ct.e() ?? \"x\"} \{ct.f(\"hi\") ?? \"x\"}\"\n"
+            expect(native_program_output(src, "w11a_b1_cell")).to_equal("i:8 8 8 5 8 5\nt:ok ok ok hi ok hi\n")
+
+        it "converts bare return tail i64? to f64?":
+            val src =
+                "fn passthrough(x: i64?) -> f64?:\n" +
+                "    x\n" +
+                "fn take_f64_opt(o: f64?) -> text:\n" +
+                "    if val v = o:\n" +
+                "        \"\{v}\"\n" +
+                "    else:\n" +
+                "        \"none\"\n" +
+                "fn main():\n" +
+                "    val x: i64? = 4\n" +
+                "    val n: i64? = None\n" +
+                "    val i32x: i32? = 7\n" +
+                "    print \"\{take_f64_opt(passthrough(x))}|\{take_f64_opt(passthrough(n))}|\{take_f64_opt(passthrough(i32x))}\"\n"
+            expect(native_program_output(src, "w11a_b3_passthrough")).to_equal("4.0|none|7.0\n")
+
+        it "answers absent for missing key in Dict<text, bool> if val":
+            val src =
+                "fn main():\n" +
+                "    val db: Dict<text, bool> = {\"t\": true, \"f\": false}\n" +
+                "    var r1 = \"none\"\n" +
+                "    if val v = db[\"m\"]:\n" +
+                "        r1 = \"some:\{v}\"\n" +
+                "    var r2 = \"none\"\n" +
+                "    if val v = db[\"t\"]:\n" +
+                "        r2 = \"some:\{v}\"\n" +
+                "    var r3 = \"none\"\n" +
+                "    if val v = db[\"f\"]:\n" +
+                "        r3 = \"some:\{v}\"\n" +
+                "    print \"\{r1}|\{r2}|\{r3}\"\n"
+            expect(native_program_output(src, "w11a_b4_dict_bool")).to_equal("none|some:true|some:false\n")

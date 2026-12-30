@@ -1,0 +1,400 @@
+# Live Presentation Switching (UI-03) & Outer Window Frame Policy (UI-04) Unit Spec
+#
+# Covers Lane A1 + A2 of:
+#   doc/03_plan/ui/simple_ui_across_terminals_desktop_mobile_simpleos_2026-12-27.md
+
+use std.spec.{describe, it, expect}
+use common.ui.widget.{UITree, UIEvent}
+use common.ui.builder.{column, text_field, button}
+use common.ui.chrome_layout.{
+    WindowFrameMode,
+    ChromeStyle,
+    HeaderSlot,
+    HeaderItem,
+    default_host_chrome_reservations,
+    notes_pilot_header_spec,
+    compute_chrome_layout,
+    resolve_window_frame_mode
+}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.nogc_sync_mut.ui.gui_renderer.{GuiRenderer, gui_pack_chrome_hit_rects}
+use app.liquid_showcase.wm_desktop_live.{wm_outer_csd_enabled_from_flag}
+use app.ui.presentation_switch.{
+    CMD_TUI_PRESENTATION_SWITCH,
+    CMD_GUI_VIEW_SWITCH_PRESENTATION,
+    SWITCH_REASON_OK,
+    SWITCH_REASON_NO_TERMINAL,
+    SWITCH_REASON_NO_DISPLAY,
+    SWITCH_REASON_SOFTWARE_FALLBACK,
+    SWITCH_REASON_MISSING_SHELL,
+    SWITCH_REASON_FIRST_PRESENT_FAILED,
+    SWITCH_REASON_INVALID_COMMAND,
+    SWITCH_REASON_UNKNOWN_TARGET,
+    ANSI_ENTER_TUI_MODES,
+    ANSI_RESTORE_TUI_MODES,
+    PresentationHostEnvironment,
+    TerminalModeSnapshot,
+    PresentationSwitchController,
+    is_presentation_switch_command,
+    parse_presentation_switch_invocation,
+    probe_presentation_target,
+    list_presentation_targets,
+    build_presentation_menu_items,
+    format_presentation_targets_sdn
+}
+use app.ui.backend_loader.{
+    HANDOFF_MODE_IN_PROCESS_LIVE,
+    HANDOFF_MODE_AUTHENTICATED_IPC,
+    HANDOFF_MODE_RESTART_WITH_RESTORE,
+    HandoffPlanRequest,
+    mint_handoff_session_token,
+    verify_handoff_session_token,
+    authorize_handoff_command_owner,
+    plan_backend_handoff,
+    build_handoff_child_args
+}
+
+fn _fixture_env(
+    has_terminal: bool,
+    has_display: bool,
+    has_gpu_accel: bool,
+    has_tauri: bool,
+    has_electron: bool
+) -> PresentationHostEnvironment:
+    PresentationHostEnvironment(
+        has_terminal: has_terminal,
+        has_display: has_display,
+        has_gpu_accel: has_gpu_accel,
+        has_tauri_shell: has_tauri,
+        has_electron_shell: has_electron,
+        bundled_terminal_view: false,
+        is_mobile: false,
+        terminal_cols: 120,
+        terminal_rows: 36,
+        gui_width: 1440,
+        gui_height: 900
+    )
+
+fn _notes_session(initial_backend: text) -> UISession:
+    val find_field = text_field("notes_find", "서울 메모", "Find")
+    val new_btn = button("notes_new", "New", "note.new")
+    val root = column("notes_root", [find_field, new_btn])
+    var sess = UISession.new(UITree.new(root))
+    if initial_backend == "tui":
+        sess.set_active_backend_with_size("tui", 120, 36)
+    else:
+        sess.set_active_backend_with_size(initial_backend, 1440, 900)
+    sess.state.focused_id = "notes_find"
+    sess
+
+describe "UI-03 Canonical presentation.switch and view.switch_presentation commands & target probing":
+    it "exposes canonical TUI palette and GUI View menu command IDs and parses invocations":
+        expect(CMD_TUI_PRESENTATION_SWITCH).to_equal("presentation.switch")
+        expect(CMD_GUI_VIEW_SWITCH_PRESENTATION).to_equal("view.switch_presentation")
+        expect(is_presentation_switch_command("presentation.switch")).to_equal(true)
+        expect(is_presentation_switch_command("view.switch_presentation")).to_equal(true)
+        expect(is_presentation_switch_command("view.other")).to_equal(false)
+
+        val p1 = parse_presentation_switch_invocation(":presentation.switch browser")
+        expect(p1.0).to_equal(true)
+        expect(p1.1).to_equal("presentation.switch")
+        expect(p1.2).to_equal("browser")
+
+        val p2 = parse_presentation_switch_invocation("view.switch_presentation tui")
+        expect(p2.0).to_equal(true)
+        expect(p2.1).to_equal("view.switch_presentation")
+        expect(p2.2).to_equal("tui")
+
+    it "reports explicit NoTerminal, NoDisplay, SoftwareFallback, MissingShell, and UnknownTarget reasons":
+        # Daemon / GUI-only host with no physical terminal and software rendering
+        val gui_sw_env = _fixture_env(false, true, false, false, false)
+        val tui_probe = probe_presentation_target(gui_sw_env, "tui")
+        expect(tui_probe.available).to_equal(false)
+        expect(tui_probe.reason).to_equal(SWITCH_REASON_NO_TERMINAL)
+
+        val browser_sw = probe_presentation_target(gui_sw_env, "browser")
+        expect(browser_sw.available).to_equal(true)
+        expect(browser_sw.software_fallback).to_equal(true)
+        expect(browser_sw.reason).to_equal(SWITCH_REASON_SOFTWARE_FALLBACK)
+
+        val tauri_missing = probe_presentation_target(gui_sw_env, "tauri")
+        expect(tauri_missing.available).to_equal(false)
+        expect(tauri_missing.reason).to_equal(SWITCH_REASON_MISSING_SHELL)
+
+        # SSH / TUI-only host with no display server
+        val tui_only_env = _fixture_env(true, false, false, false, false)
+        val gui_no_disp = probe_presentation_target(tui_only_env, "gui")
+        expect(gui_no_disp.available).to_equal(false)
+        expect(gui_no_disp.reason).to_equal(SWITCH_REASON_NO_DISPLAY)
+
+        val unknown = probe_presentation_target(tui_only_env, "quantum_hologram")
+        expect(unknown.available).to_equal(false)
+        expect(unknown.reason).to_equal(SWITCH_REASON_UNKNOWN_TARGET)
+
+        # Menu items and SDN listing include reasons and active marker
+        val gui_menu = build_presentation_menu_items(CMD_GUI_VIEW_SWITCH_PRESENTATION, gui_sw_env, "browser")
+        expect(gui_menu.len()).to_equal(list_presentation_targets(gui_sw_env).len())
+        expect(gui_menu[0].command_id).to_equal("view.switch_presentation")
+        expect(gui_menu[0].menu_label).to_contain("NoTerminal")
+        expect(gui_menu[1].is_active).to_equal(true)
+        expect(gui_menu[1].menu_label).to_contain("SoftwareFallback")
+
+        val sdn = format_presentation_targets_sdn(tui_only_env, "tui")
+        expect(sdn).to_contain("tui_command_id: presentation.switch")
+        expect(sdn).to_contain("gui_command_id: view.switch_presentation")
+        expect(sdn).to_contain("NoDisplay")
+
+    it "offers bundled terminal-style view on mobile even without a physical terminal":
+        val mobile_env = PresentationHostEnvironment(
+            has_terminal: false,
+            has_display: true,
+            has_gpu_accel: true,
+            has_tauri_shell: false,
+            has_electron_shell: false,
+            bundled_terminal_view: true,
+            is_mobile: true,
+            terminal_cols: 60,
+            terminal_rows: 24,
+            gui_width: 390,
+            gui_height: 844
+        )
+        val mob_tui = probe_presentation_target(mobile_env, "tui")
+        expect(mob_tui.available).to_equal(true)
+        expect(mob_tui.reason).to_equal(SWITCH_REASON_OK)
+
+describe "UI-03 Transactional live switching, IME preedit cancellation, rollback, and terminal restoration":
+    it "leaves current host, IME, generation, and terminal modes undisturbed when target probe fails":
+        var sess = _notes_session("tui")
+        var ctrl = PresentationSwitchController.for_backend("tui")
+        ctrl.set_surface_anchors("note_42", 18, 5, 5)
+        sess.dispatch(UIEvent.CompositionUpdate("한"))
+        expect(sess.ime_preedit_active).to_equal(true)
+        expect(ctrl.terminal_modes.any_mode_active()).to_equal(true)
+
+        val ssh_env = _fixture_env(true, false, false, false, false)
+        val out = ctrl.execute_switch(sess, CMD_TUI_PRESENTATION_SWITCH, "browser", ssh_env, true)
+        expect(out.committed).to_equal(false)
+        expect(out.reason).to_equal(SWITCH_REASON_NO_DISPLAY)
+        expect(sess.active_backend()).to_equal("tui")
+        expect(sess.presentation_generation).to_equal(1)
+        # Pre-switch capability probe did NOT disturb active IME composition or TUI terminal modes
+        expect(sess.ime_preedit_active).to_equal(true)
+        expect(ctrl.terminal_modes.any_mode_active()).to_equal(true)
+        expect(ctrl.terminal_modes.restored_count).to_equal(0)
+
+    it "cancels IME preedit without committing it, rolls back on first-frame failure, and preserves terminal modes":
+        var sess = _notes_session("tui")
+        var ctrl = PresentationSwitchController.for_backend("tui")
+        ctrl.set_surface_anchors("note_42", 24, 3, 5)
+        sess.dispatch(UIEvent.CompositionUpdate("글"))
+        expect(sess.ime_preedit_active).to_equal(true)
+
+        val desktop_env = _fixture_env(true, true, true, false, false)
+        val failed = ctrl.execute_switch(sess, CMD_TUI_PRESENTATION_SWITCH, "browser", desktop_env, false)
+        expect(failed.committed).to_equal(false)
+        expect(failed.rollback_performed).to_equal(true)
+        expect(failed.reason).to_equal(SWITCH_REASON_FIRST_PRESENT_FAILED)
+        expect(failed.ime_cancelled).to_equal(true)
+        expect(sess.ime_preedit_active).to_equal(false)
+        # Provisional IME preedit must NEVER be replayed as committed text
+        val find_node = sess.current_tree().find_widget("notes_find")
+        expect(find_node.is_some()).to_equal(true)
+        expect(find_node.unwrap().get_prop("value")).to_equal("서울 메모")
+        # Old TUI host stays active and its terminal modes were NOT torn down prematurely
+        expect(sess.active_backend()).to_equal("tui")
+        expect(sess.presentation_generation).to_equal(1)
+        expect(failed.preserved_focus_id).to_equal("notes_find")
+        expect(ctrl.terminal_modes.any_mode_active()).to_equal(true)
+
+    it "commits TUI <-> GUI switches, restores terminal cursor/echo/screen/mouse modes, rejects stale callbacks, and completes pending commands at most once":
+        var sess = _notes_session("tui")
+        var ctrl = PresentationSwitchController.for_backend("tui")
+        ctrl.set_surface_anchors("doc_section_3", 42, 2, 5)
+        expect(ctrl.stage_command("note.save_draft")).to_equal(true)
+        # Duplicate staging before drain is deduplicated
+        expect(ctrl.stage_command("note.save_draft")).to_equal(false)
+
+        val sw_desktop_env = _fixture_env(true, true, false, false, false)
+        val to_gui = ctrl.execute_switch(sess, CMD_TUI_PRESENTATION_SWITCH, "browser", sw_desktop_env, true)
+        expect(to_gui.committed).to_equal(true)
+        expect(to_gui.active_backend).to_equal("browser")
+        expect(to_gui.generation).to_equal(2)
+        expect(to_gui.software_fallback).to_equal(true)
+        expect(to_gui.reason).to_equal(SWITCH_REASON_SOFTWARE_FALLBACK)
+        expect(to_gui.terminal_restored).to_equal(true)
+        expect(to_gui.terminal_modes.any_mode_active()).to_equal(false)
+        expect(to_gui.terminal_modes.restored_count).to_equal(1)
+        expect(to_gui.terminal_modes.last_ansi_sequence).to_equal(ANSI_RESTORE_TUI_MODES)
+        expect(to_gui.preserved_focus_id).to_equal("notes_find")
+        expect(to_gui.preserved_scroll_anchor_id).to_equal("doc_section_3")
+        expect(to_gui.preserved_scroll_offset).to_equal(42)
+        expect(to_gui.preserved_caret_offset).to_equal(2)
+
+        # Stale generation 1 callback rejected; generation 2 accepted
+        expect(ctrl.accept_host_callback(sess, 1)).to_equal(false)
+        expect(ctrl.accept_host_callback(sess, 2)).to_equal(true)
+
+        # Pending command completes at most once
+        val run_once = ctrl.drain_pending_commands_once()
+        expect(run_once.len()).to_equal(1)
+        expect(run_once[0]).to_equal("note.save_draft")
+        expect(ctrl.drain_pending_commands_once().len()).to_equal(0)
+        expect(ctrl.stage_command("note.save_draft")).to_equal(false)
+
+        # Switch back GUI -> TUI via View menu command ID
+        val to_tui = ctrl.execute_switch(sess, CMD_GUI_VIEW_SWITCH_PRESENTATION, "tui", sw_desktop_env, true)
+        expect(to_tui.committed).to_equal(true)
+        expect(to_tui.active_backend).to_equal("tui")
+        expect(to_tui.generation).to_equal(3)
+        expect(to_tui.terminal_modes.any_mode_active()).to_equal(true)
+        expect(to_tui.terminal_modes.last_ansi_sequence).to_equal(ANSI_ENTER_TUI_MODES)
+
+        # Detach / exception cleanup restores terminal modes idempotently
+        val exit_snap = ctrl.restore_on_detach_or_exit(sess)
+        expect(exit_snap.any_mode_active()).to_equal(false)
+        expect(exit_snap.restored_count).to_equal(2)
+        val second_cleanup = ctrl.restore_on_detach_or_exit(sess)
+        expect(second_cleanup.restored_count).to_equal(2)
+
+        # Invalid command ID fails closed
+        val bad_cmd = ctrl.execute_switch(sess, "unknown.command", "browser", sw_desktop_env, true)
+        expect(bad_cmd.committed).to_equal(false)
+        expect(bad_cmd.reason).to_equal(SWITCH_REASON_INVALID_COMMAND)
+
+describe "UI-03 Process-based launcher HandoffDescriptor, HMAC session token, and single command owner":
+    it "labels process launches restart_with_restore when live attach is unavailable and enforces single command owner":
+        val secret = "test-local-handoff-hmac-secret-2026"
+        val desc_restart = plan_backend_handoff(HandoffPlanRequest(
+            source_backend: "tui",
+            target_backend: "browser",
+            session_id: "sess-notes-01",
+            generation: 4,
+            command_owner_id: "owner-browser-4",
+            file_path: "examples/notes.ui.sdn",
+            port: 3123,
+            access_db_path: "",
+            restore_focus_id: "notes_find",
+            restore_scroll_anchor: "doc_section_3",
+            live_in_process_available: false,
+            live_ipc_available: false,
+            secret: secret
+        ))
+        expect(desc_restart.mode).to_equal(HANDOFF_MODE_RESTART_WITH_RESTORE)
+        expect(desc_restart.single_command_owner).to_equal(true)
+        expect(desc_restart.session_token.len() > 32).to_equal(true)
+        expect(authorize_handoff_command_owner(desc_restart, "owner-browser-4", secret)).to_equal(true)
+        # Competing owner or wrong secret or older generation requirement is rejected
+        expect(authorize_handoff_command_owner(desc_restart, "rogue-owner", secret)).to_equal(false)
+        expect(authorize_handoff_command_owner(desc_restart, "owner-browser-4", "wrong-secret")).to_equal(false)
+        expect(verify_handoff_session_token(desc_restart.session_token, "sess-notes-01", "owner-browser-4", 5, "browser", secret)).to_equal(false)
+
+        val argv = build_handoff_child_args(desc_restart)
+        expect(argv.contains("--handoff-mode=restart_with_restore")).to_equal(true)
+        expect(argv.contains("--restore-focus=notes_find")).to_equal(true)
+        expect(argv.contains("--restore-scroll=doc_section_3")).to_equal(true)
+
+        # Authenticated IPC mode requires live IPC + access store + valid token
+        val desc_ipc = plan_backend_handoff(HandoffPlanRequest(
+            source_backend: "browser",
+            target_backend: "web",
+            session_id: "sess-notes-01",
+            generation: 5,
+            command_owner_id: "owner-web-5",
+            file_path: "examples/notes.ui.sdn",
+            port: 3124,
+            access_db_path: "/tmp/notes_access.db",
+            restore_focus_id: "notes_find",
+            restore_scroll_anchor: "",
+            live_in_process_available: false,
+            live_ipc_available: true,
+            secret: secret
+        ))
+        expect(desc_ipc.mode).to_equal(HANDOFF_MODE_AUTHENTICATED_IPC)
+        expect(authorize_handoff_command_owner(desc_ipc, "owner-web-5", secret)).to_equal(true)
+
+        # In-process live attach
+        val desc_live = plan_backend_handoff(HandoffPlanRequest(
+            source_backend: "browser",
+            target_backend: "tui",
+            session_id: "sess-notes-01",
+            generation: 6,
+            command_owner_id: "owner-tui-6",
+            file_path: "examples/notes.ui.sdn",
+            port: 3000,
+            access_db_path: "",
+            restore_focus_id: "notes_find",
+            restore_scroll_anchor: "",
+            live_in_process_available: true,
+            live_ipc_available: false,
+            secret: secret
+        ))
+        expect(desc_live.mode).to_equal(HANDOFF_MODE_IN_PROCESS_LIVE)
+
+        # Malformed token minting inputs fail closed
+        expect(mint_handoff_session_token("", "owner", 1, "tui", secret)).to_equal("")
+        expect(mint_handoff_session_token("bad.dot", "owner", 1, "tui", secret)).to_equal("")
+        expect(mint_handoff_session_token("sess", "owner", 0, "tui", secret)).to_equal("")
+
+describe "UI-04 Outer frame policy, legacy caller opt-in, and GuiRenderer ChromeHitMap packing":
+    it "defaults wm_desktop_live outer window to native decorations and honors SIMPLE_GUI_CSD=1 opt-in":
+        expect(wm_outer_csd_enabled_from_flag("")).to_equal(false)
+        expect(wm_outer_csd_enabled_from_flag("0")).to_equal(false)
+        expect(wm_outer_csd_enabled_from_flag("false")).to_equal(false)
+        expect(wm_outer_csd_enabled_from_flag("off")).to_equal(false)
+        expect(wm_outer_csd_enabled_from_flag("1")).to_equal(true)
+        expect(wm_outer_csd_enabled_from_flag("true")).to_equal(true)
+        expect(wm_outer_csd_enabled_from_flag("on")).to_equal(true)
+
+        val empty_renderer = GuiRenderer.empty()
+        val caps = empty_renderer.query_host_frame_capabilities(WindowFrameMode.Auto, false)
+        expect(caps.api_version).to_equal(1)
+        expect(resolve_window_frame_mode(WindowFrameMode.Integrated, true, false, false, "")).to_equal(WindowFrameMode.Native)
+
+    it "packs ChromeLayout caption buttons, interactive/disabled widgets, resize edges, and drag rects for spl_winit":
+        var spec = notes_pilot_header_spec(false, false, "linux", false)
+        spec.items.push(HeaderItem(
+            id: "share_disabled",
+            slot: HeaderSlot.TrailingAction,
+            label: "Share",
+            action: "note.share",
+            preferred_width: 48,
+            min_width: 32,
+            compact_width: 32,
+            priority: 10,
+            collapsible: true,
+            interactive: true,
+            disabled: true,
+            focused: false,
+            aria_label: "Share"
+        ))
+        val res = default_host_chrome_reservations(0, 0, 38, true, true)
+        var lay = compute_chrome_layout(1000, 600, WindowFrameMode.Client, ChromeStyle.Studio, spec, res, 1000, 5)
+        val packed = gui_pack_chrome_hit_rects(lay)
+        expect(packed.len() > 0).to_equal(true)
+        expect(packed.len() % 5).to_equal(0)
+
+        var has_close = false
+        var has_widget = false
+        var has_resize = false
+        var has_drag = false
+        var idx = 0
+        while idx < packed.len():
+            val zc = packed[idx]
+            if zc == 2: has_close = true
+            elif zc == 5: has_widget = true
+            elif zc >= 101 and zc <= 108: has_resize = true
+            elif zc == 1: has_drag = true
+            idx = idx + 5
+        expect(has_close).to_equal(true)
+        expect(has_widget).to_equal(true)
+        expect(has_resize).to_equal(true)
+        expect(has_drag).to_equal(true)
+
+        # Monotonic revision check on GuiRenderer.publish_chrome_geometry
+        var g = GuiRenderer.empty()
+        expect(g.publish_chrome_geometry(lay)).to_equal(true)
+        expect(g.published_chrome_revision).to_equal(5)
+        expect(g.confirmed_frame_mode).to_equal("client")
+        val stale_lay = compute_chrome_layout(1000, 600, WindowFrameMode.Native, ChromeStyle.Host, spec, res, 1000, 4)
+        expect(g.publish_chrome_geometry(stale_lay)).to_equal(false)
+        expect(g.published_chrome_revision).to_equal(5)

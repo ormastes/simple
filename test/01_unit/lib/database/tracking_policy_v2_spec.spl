@@ -16,10 +16,11 @@ use std.common.database.tracking_taxonomy.{
 use std.common.database.tracking_policy_v2.{
     TrackingAcceptancePolicy, TrackingReceiptOutcome, TrackingDispositionKind,
     TrackingClosureVerdictV2, TrackingAcceptanceCriterion, TrackingAcceptanceReceipt,
-    TrackingClosureEvaluationV2,
+    TrackingBlockerRecord, TrackingClosureEvaluationV2,
     tracking_verdict_to_text, tracking_verdict_is_allowed,
     tracking_policy_classify, tracking_policy_validate_scope,
     tracking_policy_estimate_remaining, tracking_policy_evaluate_acceptance,
+    tracking_policy_evaluate_acceptance_with_blockers,
     tracking_policy_explain_decision
 }
 
@@ -229,6 +230,66 @@ describe "tracking policy v2 closure matrix":
             Ok(_): "<ok>"
             Err(why): why
         expect(wild_sel_msg).to_contain("cannot use unknown or wildcard")
+
+    it "refuses dangling non-empty route_ref with no matching scope selector across policies":
+        val cls = make_cls("bug_dangling", TrackingApplicability.Common, TrackingScopeConfidence.Reviewed, "rev-dang", "src/compiler/70.backend/llvm.spl")
+        val sels = [sel("bug_dangling", "other_group", TrackingSelectorDim.Backend, "llvm")]
+        val rec = make_receipt("bug_dangling", "c1", "r1", TrackingReceiptOutcome.Pass, 3, "linux-aarch64", "compiled", "llvm", "sha_d", "ev_d")
+        for pol in [TrackingAcceptancePolicy.OneEligible, TrackingAcceptancePolicy.AllRequiredRoutes, TrackingAcceptancePolicy.SpecificEnv]:
+            val crit = make_crit("bug_dangling", "c1", "missing_group", pol)
+            val ev = tracking_policy_evaluate_acceptance(cls, sels, [crit], [rec], TrackingDispositionKind.Fixed)
+            expect(verdict_text(ev)).to_equal("refused_wrong_route")
+            expect(tracking_verdict_is_allowed(ev.verdict)).to_equal(false)
+            expect(ev.summary).to_contain("wrong_route: no scope selector matches route_ref 'missing_group'")
+            expect(ev.missing_criteria).to_contain("c1")
+
+    it "refuses fix closure when active blockers exist while preserving §9 refusal precedence and allowing non-fix terminal dispositions":
+        val cls = make_cls("bug_blk", TrackingApplicability.Common, TrackingScopeConfidence.Reviewed, "rev-blk", "src/app/tracking/cli_verify_close.spl")
+        val crit = make_crit("bug_blk", "c1", "", TrackingAcceptancePolicy.OneEligible)
+        val rec = make_receipt("bug_blk", "c1", "r1", TrackingReceiptOutcome.Pass, 2, "linux-aarch64", "compiled", "llvm", "sha_b", "ev_b")
+        val blk = TrackingBlockerRecord(
+            item_id: "bug_blk",
+            blocker_id: "blk_release_asset",
+            kind: "release_asset",
+            target_ref: "scripts/release/package-phase1-spk.shs",
+            resume_condition: "publish asset",
+            recorded_at: "2026-12-22"
+        )
+        for disp in [TrackingDispositionKind.Fixed, TrackingDispositionKind.Completed, TrackingDispositionKind.Verified]:
+            val ev_fix = tracking_policy_evaluate_acceptance_with_blockers(cls, [], [crit], [rec], [blk], disp)
+            expect(verdict_text(ev_fix)).to_equal("verification_pending")
+            expect(tracking_verdict_is_allowed(ev_fix.verdict)).to_equal(false)
+            expect(ev_fix.missing_criteria).to_contain("blocker:blk_release_asset")
+            expect(ev_fix.summary).to_contain("Active blocker(s) prevent fix closure: blocker:blk_release_asset")
+
+        val ev_both = tracking_policy_evaluate_acceptance_with_blockers(cls, [], [crit], [], [blk], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev_both)).to_equal("verification_pending")
+        expect(ev_both.missing_criteria).to_contain("c1")
+        expect(ev_both.missing_criteria).to_contain("blocker:blk_release_asset")
+        expect(ev_both.summary).to_contain("missing passing receipt(s) and active blocker(s)")
+
+        val r_fail = make_receipt("bug_blk", "c1", "r_fail", TrackingReceiptOutcome.Fail, 1, "linux-aarch64", "compiled", "llvm", "sha_b", "ev_fail")
+        val ev_fail = tracking_policy_evaluate_acceptance_with_blockers(cls, [], [crit], [rec, r_fail], [blk], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev_fail)).to_equal("refused_contradictory_failure")
+
+        val unk_cls = make_cls("bug_blk", TrackingApplicability.Unknown, TrackingScopeConfidence.Reviewed, "rev-blk", "src/app/tracking/cli_verify_close.spl")
+        val ev_unk = tracking_policy_evaluate_acceptance_with_blockers(unk_cls, [], [crit], [rec], [blk], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev_unk)).to_equal("needs_triage")
+
+        val unrev_cls = make_cls("bug_blk", TrackingApplicability.Common, TrackingScopeConfidence.Unreviewed, "", "src/app/tracking/cli_verify_close.spl")
+        val ev_unrev = tracking_policy_evaluate_acceptance_with_blockers(unrev_cls, [], [crit], [rec], [blk], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev_unrev)).to_equal("refused_unreviewed_scope")
+
+        val dang_crit = make_crit("bug_blk", "c1", "missing_group", TrackingAcceptancePolicy.OneEligible)
+        val ev_dang = tracking_policy_evaluate_acceptance_with_blockers(cls, [], [dang_crit], [rec], [blk], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev_dang)).to_equal("refused_wrong_route")
+        expect(ev_dang.missing_criteria).to_contain("c1")
+        expect(ev_dang.missing_criteria).to_contain("blocker:blk_release_asset")
+
+        for disp in [TrackingDispositionKind.Duplicate, TrackingDispositionKind.Obsolete, TrackingDispositionKind.Invalid, TrackingDispositionKind.Wontfix, TrackingDispositionKind.Superseded]:
+            val ev_nf = tracking_policy_evaluate_acceptance_with_blockers(cls, [], [crit], [rec], [blk], disp)
+            expect(verdict_text(ev_nf)).to_equal("allowed_non_fix_terminal")
+            expect(tracking_verdict_is_allowed(ev_nf.verdict)).to_equal(true)
 
     it "rolls up known minute ranges while counting unknown and blocked-lead items separately without zero coercion":
         val ests: [TrackingEffortEstimate] = [

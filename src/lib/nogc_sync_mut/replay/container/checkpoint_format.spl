@@ -169,20 +169,22 @@ fn decode_text(data: [i32], offset: i32) -> text:
     val length = data[offset]
     if length < 0 or offset + length >= data.len():
         return ""
-    var result = ""
+    if data.len() - 1 - offset < length:
+        return ""
+    var parts: [text] = []
     var i: i32 = 0
     while i < length:
         val ch_code = data[offset + 1 + i]
-        result = result + char_from_code(ch_code as i64)
+        parts.push(char_from_code(ch_code as i64))
         i = i + 1
-    result
+    parts.join("")
 
 fn char_from_code(code: i64) -> text:
     if code >= 32 and code <= 126:
         val chars = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
         val index = code - 32
         if index >= 0 and index < chars.length():
-            return chars[index]
+            return chars.char_at(index)
     "?"
 
 fn text_encoded_len(s: text) -> i32:
@@ -291,6 +293,8 @@ fn decode_checkpoint(data: [i32]) -> Result<ContainerCheckpoint, text>:
     # Processes
     val proc_count = data[pos]
     pos = pos + 1
+    if proc_count < 0 or proc_count > (data.len() - pos) / 4:
+        return Err("invalid process count in checkpoint: {proc_count}")
 
     var pi: i32 = 0
     while pi < proc_count:
@@ -309,6 +313,8 @@ fn decode_checkpoint(data: [i32]) -> Result<ContainerCheckpoint, text>:
 
     val ipc_count = data[pos]
     pos = pos + 1
+    if ipc_count < 0 or ipc_count > (data.len() - pos) / 3:
+        return Err("invalid ipc count in checkpoint: {ipc_count}")
 
     var ii: i32 = 0
     while ii < ipc_count:
@@ -353,6 +359,8 @@ fn decode_process(data: [i32], start: i32) -> Result<ProcessDecodePair, text>:
     # Registers
     val reg_count = data[pos]
     pos = pos + 1
+    if reg_count < 0 or reg_count > (data.len() - pos) / 2:
+        return Err("invalid register count in process snapshot: {reg_count}")
 
     var ri: i32 = 0
     while ri < reg_count:
@@ -362,8 +370,12 @@ fn decode_process(data: [i32], start: i32) -> Result<ProcessDecodePair, text>:
         ri = ri + 1
 
     # Memory pages
+    if pos >= data.len():
+        return Err("unexpected end before page count")
     val page_count = data[pos]
     pos = pos + 1
+    if page_count < 0 or page_count > (data.len() - pos) / 5:
+        return Err("invalid page count in process snapshot: {page_count}")
 
     var mi: i32 = 0
     while mi < page_count:
@@ -377,15 +389,28 @@ fn decode_process(data: [i32], start: i32) -> Result<ProcessDecodePair, text>:
         mi = mi + 1
 
     # FD table
+    if pos >= data.len():
+        return Err("unexpected end before fd table count")
     val fd_table_count = data[pos]
     pos = pos + 1
+    if fd_table_count < 0 or fd_table_count > (data.len() - pos) / 5:
+        return Err("invalid fd table count in process snapshot: {fd_table_count}")
 
     var fi: i32 = 0
     while fi < fd_table_count:
+        if pos >= data.len():
+            return Err("unexpected end in fd entry")
         val fd = data[pos]
         pos = pos + 1
+        if pos >= data.len():
+            return Err("unexpected end before fd path length")
+        val path_len = data[pos]
+        if path_len < 0 or data.len() - 1 - pos < path_len:
+            return Err("invalid fd path length: {path_len}")
         val path = decode_text(data, pos)
-        pos = pos + 1 + data[pos]   # 1 for length + N chars
+        pos = pos + 1 + path_len   # 1 for length + N chars
+        if data.len() - pos < 3:
+            return Err("unexpected end in fd entry metadata")
         val offset = decode_i64(data, pos)
         pos = pos + 2
         val flags = data[pos]
@@ -408,6 +433,8 @@ fn decode_ipc_snapshot(data: [i32], start: i32) -> Result<IpcDecodePair, text>:
 
     val msg_count = data[pos]
     pos = pos + 1
+    if msg_count < 0 or msg_count > (data.len() - pos) / 5:
+        return Err("invalid ipc message count: {msg_count}")
 
     var mi: i32 = 0
     while mi < msg_count:

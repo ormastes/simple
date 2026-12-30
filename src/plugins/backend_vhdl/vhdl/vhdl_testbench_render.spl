@@ -122,9 +122,23 @@ class RenderOutput:
         )
 
 
+val MAX_VHDL_ENTITY_NAME_LEN: i64 = 128
+
+fn _is_safe_vhdl_entity_name(name: text) -> bool:
+    """Reject empty, oversized, path-traversal, or control-bearing entity names."""
+    if name.len() == 0 or name.len() > MAX_VHDL_ENTITY_NAME_LEN:
+        return false
+    if name.contains("/") or name.contains("\\") or name.contains("..") or name.contains("\0"):
+        return false
+    if name.contains("\n") or name.contains("\r") or name.contains("\t") or name.contains(" "):
+        return false
+    if name.starts_with("-"):
+        return false
+    true
+
 fn _ghdl_available() -> bool:
     """Return true if ghdl is on PATH; false otherwise."""
-    val (out, err, code) = process_run("/bin/sh", ["-c", "command -v ghdl 2>/dev/null"])
+    val (out, err, code) = process_run("ghdl", ["--version"])
     return code == 0
 
 fn _ghdl_run_phase(phase: text, phase_args: [text]) -> GhdlResult:
@@ -155,6 +169,10 @@ fn run_vhdl_testbench_with_ghdl(vhdl_path: text, entity_name: text) -> GhdlResul
     run-phase result on full success. Returns an analyze-phase failure
     if GHDL is not installed.
     """
+    if vhdl_path == "" or vhdl_path.contains("\0"):
+        return GhdlResult.fail("analyze", "invalid VHDL path", 1i64)
+    if not _is_safe_vhdl_entity_name(entity_name):
+        return GhdlResult.fail("analyze", "invalid VHDL entity name", 1i64)
     if not _ghdl_available():
         return GhdlResult.fail("analyze", "ghdl not found on PATH", 127i64)
 
@@ -181,6 +199,10 @@ fn run_vhdl_testbench_artifact_with_ghdl(artifact_entity: text, vhdl_text: text,
     before delegating to run_vhdl_testbench_with_ghdl. GHDL library files
     are scoped to work_dir via --workdir so CWD is never polluted.
     """
+    if work_dir == "" or work_dir.contains("\0"):
+        return GhdlResult.fail("analyze", "invalid work directory", 1i64)
+    if not _is_safe_vhdl_entity_name(artifact_entity):
+        return GhdlResult.fail("analyze", "invalid VHDL artifact entity name", 1i64)
     val vhdl_path = work_dir + "/" + artifact_entity + ".vhd"
     val wrote = file_write_exact(vhdl_path, vhdl_text)
     if not wrote:

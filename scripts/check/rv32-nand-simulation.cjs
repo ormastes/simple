@@ -19,7 +19,7 @@ const NAND_MARKERS = [
 ];
 const LANES = [
     {
-        id: 'exact-bram', script: 'ghdl_rv32_nvme_fw.shs', args: ['--full-nand'],
+        id: 'exact-bram', script: 'ghdl_rv32_nvme_fw.shs', args: ['--full-nand'], helper: 'rv32-bram-elf.shs',
         rtl: ['rv32_exec_core.vhd', 'tb_rv32_nvme_fw_smoke.vhd', 'nvme_fw_rv32_bram.ld'],
         log: 'build/ghdl/rv32_nvme_fw/sim.log', status: 'build/ghdl/rv32_nvme_fw/sim.status',
         pass: /^STATUS: PASS ghdl-rv32-nvme-fw /m,
@@ -40,6 +40,12 @@ const LANES = [
         pass: /^STATUS: PASS ghdl-rv32-nvme-bram-soc /m,
     })),
 ];
+const SERVICE_LANE = {
+    id: 'resident-service', script: 'ghdl_rv32_nvme_fw_in_loop.shs', helper: 'rv32-bram-elf.shs',
+    rtl: ['rv32_exec_core_axi.vhd', 'rv32_axi4_mem_adapter.vhd', 'rv32_nvme_axi.vhd', 'tb_rv32_nvme_fw_in_loop.vhd'],
+    log: 'build/ghdl/rv32_nvme_fw_in_loop/sim.log', status: 'build/ghdl/rv32_nvme_fw_in_loop/sim.status',
+    pass: /^STATUS: PASS rv32-nvme-fw-in-loop firmware=real transport=axi-ram$/m,
+};
 
 function requireThat(condition, message) {
     if (!condition) throw new Error(message);
@@ -62,11 +68,16 @@ function lines(text) {
 }
 
 function inventory(lane) {
-    return [FPGA + lane.script, ...(lane.child ? [FPGA + lane.child] : []), ...lane.rtl.map(name => RTL + name)];
+    return [FPGA + lane.script, ...(lane.child ? [FPGA + lane.child] : []),
+        ...(lane.helper ? [FPGA + lane.helper] : []), ...lane.rtl.map(name => RTL + name)];
 }
 
 function simulationInputs() {
     return [...new Set([SCRIPT, ...LANES.flatMap(inventory)])].sort();
+}
+
+function residentServiceInputs() {
+    return [SCRIPT, ...inventory(SERVICE_LANE)].sort();
 }
 
 function createFreshLane(root, id) {
@@ -114,7 +125,7 @@ function shellQuote(value) {
     return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-function prepareToolSearch(directory, tools) {
+function prepareToolSearch(directory, tools, phaseVariable) {
     requireThat(!/\s/.test(tools.shell) && tools.shell.length < 120, 'pinned shell path is not usable as a launcher interpreter');
     fs.mkdirSync(directory, { mode: 0o700 });
     const aliases = { sh: 'shell', sed: 'sed', awk: 'awk', 'llvm-readobj': 'readobj', 'llvm-objcopy': 'objcopy',
@@ -126,7 +137,7 @@ function prepareToolSearch(directory, tools) {
         'case "$1" in -a|-e|-r) ;; *) exit 125 ;; esac',
         'rc=0',
         shellQuote(tools.ghdl) + ' "$@" || rc=$?',
-        'printf "%s %s\\n" "$1" "$rc" >> "$NAND_GHDL_PHASES" || exit 125',
+        'printf "%s %s\\n" "$1" "$rc" >> "$' + phaseVariable + '" || exit 125',
         'exit "$rc"',
         '',
     ].join('\n'), { mode: 0o500, flag: 'wx' });
@@ -169,8 +180,8 @@ function verifyAxiCheckpoints(log) {
     return { reads: readCount, writes: writeCount };
 }
 
-function verifyLaneEvidence(lane, directory, wrapperExit, expectedAxiTraceBase) {
-    requireThat(wrapperExit === 0, 'NAND simulation wrapper returned nonzero: ' + lane.id);
+function verifyLaneEvidence(lane, directory, wrapperExit, expectedAxiTraceBase, expectedElfSha256) {
+    requireThat(wrapperExit === 0, 'GHDL simulation wrapper returned nonzero: ' + lane.id);
     const wrapperPath = path.join(directory, 'wrapper.log');
     const phasesPath = path.join(directory, 'ghdl-phases.txt');
     const logPath = path.join(directory, lane.log);
@@ -187,6 +198,16 @@ function verifyLaneEvidence(lane, directory, wrapperExit, expectedAxiTraceBase) 
         const status = path.join(directory, lane.status);
         requireThat(readEvidence(status) === '0\n', 'nonzero or malformed simulator status: ' + lane.id);
         files.push(status);
+    }
+    if (lane.id === SERVICE_LANE.id) {
+        requireThat(lines(wrapper).filter(line => lane.pass.test(line)).length === 1,
+            'missing or repeated resident-service wrapper result');
+        const location = path.dirname(logPath);
+        const staged = pinSimulationElf(path.join(location, 'firmware.elf'), expectedElfSha256);
+        const digestPath = path.join(location, 'firmware.sha256');
+        requireThat(readEvidence(digestPath) === expectedElfSha256 + '  ' + staged + '\n',
+            'resident-service wrapper did not bind the staged firmware');
+        files.push(digestPath);
     }
     if (lane.id === 'exact-bram') {
         requireThat(lines(wrapper).filter(line => line.trim() === 'Full NAND testbench watchdog: 15 ms').length === 1,
@@ -222,10 +243,46 @@ function pinSimulationElf(filename, expected) {
     return pin(filename, expected);
 }
 
-function runNandSimulations({ authority, work, executable, expectedElfSha256, expectedAxiTraceBase, toolAuthority, ghdlRuntime }) {
-    requireThat(process.platform === 'linux', 'managed NAND simulation requires Linux');
+function verifyManagedDirectHandoff({ authority, qualification, qualificationSha256, executable, expectedElfSha256 },
+    profile, startupDefines) {
+    requireThat(/^[a-f0-9]{40}$/.test(authority.revision) && /^[a-f0-9]{40}$/.test(authority.tree),
+        profile + ' source identity is invalid');
+    const records = lines(fs.readFileSync(pin(qualification, qualificationSha256), 'utf8'));
+    const fields = {
+        recipe_source_sha: authority.revision, recipe_tree_sha: authority.tree,
+        profile, entry: 'src/firmware/nvme_fw_direct_entry.spl',
+        target: 'riscv32-unknown-none', backend: 'llvm', startup_defines: startupDefines,
+        linked_elf_sha256: expectedElfSha256,
+    };
+    for (const [name, value] of Object.entries(fields)) {
+        const matching = records.filter(line => line.startsWith(name + ':'));
+        requireThat(matching.length === 1 && matching[0] === name + ': ' + JSON.stringify(value),
+            profile + ' qualification mismatch: ' + name);
+    }
     requireThat(createHash('sha256').update(executable).digest('hex') === expectedElfSha256,
+        profile + ' simulation ELF differs from the verified BuildRunner result');
+}
+
+function verifyResidentServiceHandoff(args) {
+    verifyManagedDirectHandoff(args, SERVICE_LANE.id, '-DNVME_RV32_SERVICE=1');
+    return SERVICE_LANE;
+}
+
+function runNandSimulations(args) {
+    requireThat(process.platform === 'linux', 'managed NAND simulation requires Linux');
+    requireThat(createHash('sha256').update(args.executable).digest('hex') === args.expectedElfSha256,
         'NAND simulation ELF differs from the verified BuildRunner result');
+    return runGhdlLanes(args, LANES, 'NAND_GHDL_PHASES');
+}
+
+function runResidentServiceSimulation(args) {
+    requireThat(process.platform === 'linux', 'managed resident-service simulation requires Linux');
+    const lane = verifyResidentServiceHandoff(args);
+    return runGhdlLanes(args, [lane], 'RV32_SERVICE_GHDL_PHASES');
+}
+
+function runGhdlLanes({ authority, work, executable, expectedElfSha256, expectedAxiTraceBase, toolAuthority, ghdlRuntime },
+    lanes, phaseVariable) {
     const tools = pinSimulationTools(toolAuthority);
     const root = path.join(work, 'simulation');
     fs.mkdirSync(root, { mode: 0o700 });
@@ -233,7 +290,7 @@ function runNandSimulations({ authority, work, executable, expectedElfSha256, ex
     fs.writeFileSync(firmware, executable, { mode: 0o400, flag: 'wx' });
     pinSimulationElf(firmware, expectedElfSha256);
     const search = path.join(root, 'tools');
-    const launcher = prepareToolSearch(search, tools);
+    const launcher = prepareToolSearch(search, tools, phaseVariable);
     const env = { PATH: search + ':/usr/bin:/bin', LC_ALL: 'C' };
     const version = spawnSync(tools['timeout-tool'], ['-k', '5s', '10s', tools.ghdl, '--version'],
         { env, encoding: 'utf8', maxBuffer: 1024 * 1024 });
@@ -248,7 +305,7 @@ function runNandSimulations({ authority, work, executable, expectedElfSha256, ex
     fs.writeFileSync(configPath, config.stdout, { flag: 'wx' });
     fs.writeFileSync(path.join(root, 'ghdl-runtime.tsv'), pinGhdlRuntime(ghdlRuntime.path, ghdlRuntime.digest), { flag: 'wx' });
     const rows = [];
-    for (const lane of LANES) {
+    for (const lane of lanes) {
         const directory = createFreshLane(root, lane.id);
         const sources = inventory(lane);
         for (const name of sources) {
@@ -262,8 +319,9 @@ function runNandSimulations({ authority, work, executable, expectedElfSha256, ex
         const tmp = path.join(directory, 'tmp');
         fs.mkdirSync(tmp, { mode: 0o700 });
         fs.writeFileSync(phasePath, '', { flag: 'wx' });
-        const controls = { FW_ELF: firmware, GARBAGE_FILL: lane.garbage || '0',
-            NM: tools.nm, OBJCOPY: tools.objcopy, TMPDIR: tmp, NAND_GHDL_PHASES: phasePath };
+        const controls = { FW_ELF: firmware,
+            ...(lane.id === SERVICE_LANE.id ? {} : { GARBAGE_FILL: lane.garbage || '0' }),
+            NM: tools.nm, OBJCOPY: tools.objcopy, TMPDIR: tmp, [phaseVariable]: phasePath };
         const command = [tools['timeout-tool'], '-k', '5s', String(TIMEOUT_SECONDS) + 's',
             tools.shell, FPGA + lane.script, ...(lane.args || [])];
         const output = fs.openSync(path.join(directory, 'wrapper.log'), 'wx');
@@ -288,7 +346,7 @@ function runNandSimulations({ authority, work, executable, expectedElfSha256, ex
             verifyGitInputs({ ...authority, stage: directory, inventory: sources });
         }
         if (result.error) throw result.error;
-        const checkedLane = verifyLaneEvidence(lane, directory, result.status, expectedAxiTraceBase);
+        const checkedLane = verifyLaneEvidence(lane, directory, result.status, expectedAxiTraceBase, expectedElfSha256);
         if (lane.id === 'exact-bram') {
             pinSimulationElf(path.join(directory, 'build/ghdl/rv32_nvme_fw/nvme_fw_rv32_bram.elf'), expectedElfSha256);
         }
@@ -304,13 +362,25 @@ function encodeSimulationReceipt(revision, elfSha256, tools, producer, result) {
     requireThat(result.rows.length === LANES.length && result.rows.every((lane, index) =>
         lane.lane === LANES[index].id && lane.wrapper_exit === 0 && lane.elf_sha256 === elfSha256),
     'simulation receipt requires all four verified NAND lanes');
+    return encodeGhdlReceipt(revision, elfSha256, tools, producer, result, 'rv32-nand-ghdl-simulation-v1', 'nand-direct');
+}
+
+function encodeResidentServiceReceipt(revision, elfSha256, tools, producer, result) {
+    requireThat(result.rows.length === 1 && result.rows[0].lane === SERVICE_LANE.id &&
+        result.rows[0].wrapper_exit === 0 && result.rows[0].elf_sha256 === elfSha256,
+    'simulation receipt requires one verified resident-service lane');
+    return encodeGhdlReceipt(revision, elfSha256, tools, producer, result,
+        'rv32-resident-service-ghdl-simulation-v1', SERVICE_LANE.id);
+}
+
+function encodeGhdlReceipt(revision, elfSha256, tools, producer, result, format, profile) {
     const string = JSON.stringify;
     const rows = [
-        'format: "rv32-nand-ghdl-simulation-v1"',
+        'format: ' + string(format),
         'result: "pass"',
         'executed_count: ' + result.rows.length,
         'source_sha: ' + string(revision),
-        'profile: "nand-direct"',
+        'profile: ' + string(profile),
         'target: "riscv32-unknown-none"',
         'compiler_backend: "llvm"',
         'simulator: ' + string(result.backend),
@@ -353,4 +423,6 @@ function encodeSimulationReceipt(revision, elfSha256, tools, producer, result) {
 
 module.exports = {
     RUNNER_PINS, simulationInputs, pinSimulationTools, pinSimulationElf, createFreshLane, verifyAxiCheckpoints, verifyLaneEvidence, runNandSimulations, encodeSimulationReceipt, ghdlRuntimeInventory, pinGhdlRuntime, LANES,
+    SERVICE_LANE, residentServiceInputs, verifyResidentServiceHandoff, runResidentServiceSimulation, encodeResidentServiceReceipt,
+    verifyManagedDirectHandoff,
 };

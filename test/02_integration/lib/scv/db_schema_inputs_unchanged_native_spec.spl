@@ -1,0 +1,32 @@
+"""
+# Applying a schema operation or merging leaves the inputs as they were
+
+db_schema_apply_v2 promises never to mutate its input. In native code a copied
+record shares its lists, so the second case builds the program.
+Set SIMPLE_NATIVE_COMPILER to a self-hosted compiler for it.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+use test.fixtures.scv.db_schema_inputs_unchanged.{inputs_report}
+
+val PROGRAM = "test/fixtures/scv/db_schema_inputs_unchanged.spl"
+val EXPECTED = "empty:  receipts 0\nrenamed: summary:0 receipts 2 base: title:0 receipts 1\nconstrained: title:1 receipts 2 base: title:0 receipts 1\nleft: title:0,labels:0 receipts 2 right: title:0,priority:0 receipts 2 base: title:0 receipts 1\nmerged: conflicts 0 base: title:0 receipts 1 left: title:0,labels:0 receipts 2 right: title:0,priority:0 receipts 2\ncandidate: title:0,labels:0,priority:0 receipts 3\n"
+
+fn native_output() -> text:
+    val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+    if compiler == "": return "SIMPLE_NATIVE_COMPILER is not set"
+    val directory = "build/test/db_schema_inputs_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(directory)
+    val program = directory + "/probe"
+    val (out, err, code) = process_run_timeout("env", ["-u", "SIMPLE_MCDC_MODE", "SIMPLE_BOOTSTRAP=1", "SIMPLE_LIB=src", "SIMPLE_BINARY=" + compiler, compiler, "native-build", "--entry", PROGRAM, "--entry-closure", "--backend", "llvm", "-o", program], 2400000)
+    if code != 0: return "build exit={code}\n{out}{err}"
+    val (shown, problem, run_code) = process_run_timeout(program, [], 60000)
+    if run_code != 0: return "run exit={run_code}\n{shown}{problem}"
+    shown
+
+describe "Schema operations leave the base, both sides and the empty schema unchanged":
+    it "in the lane that runs this spec":
+        expect(inputs_report()).to_equal(EXPECTED)
+
+    it "in native code":
+        expect(native_output()).to_equal(EXPECTED)

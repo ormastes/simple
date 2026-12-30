@@ -3,8 +3,10 @@
 #
 # Checks:
 #   1. Neither platform-wide-rc.yml nor platform-wide-tools-rc.yml hardcodes `--file-workers 0`
-#   2. Both workflows expose `file_workers` (default `auto`) and `library_units` (default `0`)
-#   3. platform-wide-rc.yml forwards `build_threads`, `file_workers`, `library_units` to tools workflow
+#      or exposes removed phased/shard/whole-program inputs (`file_workers`, `mir_sharding`,
+#      `whole_program`, `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM`)
+#   2. Both workflows expose `library_units` (default `0`)
+#   3. platform-wide-rc.yml forwards `build_threads` and `library_units` to tools workflow
 #   4. Runs `--selftest` on release/manifest scripts when `--root` is the repo
 #   5. Validates YAML syntax of both workflow files when PyYAML is available
 #
@@ -31,13 +33,13 @@ check_repo_contracts() {
       echo "FAIL — $_wf hardcodes --file-workers 0" >&2
       return 1
     fi
-    grep -Fq 'file_workers:' "$_wf" || { echo "FAIL — $_wf missing file_workers input" >&2; return 1; }
+    for _removed in 'file_workers:' 'mir_sharding:' 'whole_program:' 'SIMPLE_BOOTSTRAP_WHOLE_PROGRAM'; do
+      if grep -Fq "$_removed" "$_wf"; then
+        echo "FAIL — $_wf must not contain removed phased/whole-program setting $_removed" >&2
+        return 1
+      fi
+    done
     grep -Fq 'library_units:' "$_wf" || { echo "FAIL — $_wf missing library_units input" >&2; return 1; }
-    grep -Fq "default: 'auto'" "$_wf" || { echo "FAIL — $_wf missing default: 'auto'" >&2; return 1; }
-    grep -Fq 'if [ "$FILE_WORKERS" != "auto" ]; then' "$_wf" || {
-      echo "FAIL — $_wf missing conditional FILE_WORKERS != auto guard" >&2
-      return 1
-    }
     grep -Fq 'if [ "$LIBRARY_UNITS" = "1" ]; then' "$_wf" || {
       echo "FAIL — $_wf missing conditional LIBRARY_UNITS = 1 guard" >&2
       return 1
@@ -46,10 +48,6 @@ check_repo_contracts() {
 
   grep -Fq -- '-f "build_threads=' "$_rc_yml" || {
     echo "FAIL — $_rc_yml does not forward build_threads to platform-wide-tools-rc.yml" >&2
-    return 1
-  }
-  grep -Fq -- '-f "file_workers=' "$_rc_yml" || {
-    echo "FAIL — $_rc_yml does not forward file_workers to platform-wide-tools-rc.yml" >&2
     return 1
   }
   grep -Fq -- '-f "library_units=' "$_rc_yml" || {
@@ -86,6 +84,31 @@ check_repo_contracts() {
     return 1
   }
 
+  _p3_block=$(awk '/^  linux-phase3-build:/{f=1;next} /^  [a-zA-Z0-9_-]+:/{if(f)exit} f{print}' "$_rc_yml")
+  if printf '%s\n' "$_p3_block" | grep -Fq -- '--runtime-path'; then
+    printf '%s\n' "$_p3_block" | grep -Fq -- '-p simple-compiler-backfill' || {
+      echo "FAIL — $_rc_yml linux-phase3-build passes --runtime-path without building simple-compiler-backfill" >&2
+      return 1
+    }
+    printf '%s\n' "$_p3_block" | grep -Fq 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang' || {
+      echo "FAIL — $_rc_yml linux-phase3-build missing clang linker pin for x86_64-unknown-linux-gnu" >&2
+      return 1
+    }
+    printf '%s\n' "$_p3_block" | grep -Fq 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang' || {
+      echo "FAIL — $_rc_yml linux-phase3-build missing clang linker pin for aarch64-unknown-linux-gnu" >&2
+      return 1
+    }
+  fi
+
+  # The host-compiler artifact holds one binary, named host-compiler. Phase 3 must
+  # look for that name, or it silently falls back to an old RC producer.
+  if printf '%s\n' "$_p3_block" | grep -Fq 'name: platform-rc-host-compiler'; then
+    printf '%s\n' "$_p3_block" | grep -Fq '[ -s build/platform-rc/host/host-compiler ]' || {
+      echo "FAIL — $_rc_yml linux-phase3-build downloads platform-rc-host-compiler but does not test build/platform-rc/host/host-compiler" >&2
+      return 1
+    }
+  fi
+
   if [ "$RUN_SELFTESTS" -eq 1 ]; then
     sh "$_cr_root/scripts/release/cross-compile-platform-rc.shs" --selftest
     sh "$_cr_root/scripts/release/native-platform-rc.shs" --selftest
@@ -94,6 +117,9 @@ check_repo_contracts() {
     sh "$_cr_root/scripts/release/platform-wide-tools-manifest.shs" --selftest
     if [ -f "$_cr_root/scripts/release/package-libs-rc.shs" ]; then
       sh "$_cr_root/scripts/release/package-libs-rc.shs" --selftest
+    fi
+    if [ -f "$_cr_root/scripts/release/select-highest-phase-rc.shs" ]; then
+      sh "$_cr_root/scripts/release/select-highest-phase-rc.shs" --selftest
     fi
   fi
 
@@ -130,14 +156,14 @@ run_self_tests() {
     "$_st_tmp/bad/.github/workflows" "$_st_tmp/bad/scripts/release" \
     "$_st_tmp/badflag/.github/workflows" "$_st_tmp/badflag/scripts/release" \
     "$_st_tmp/badcdev/.github/workflows" "$_st_tmp/badcdev/scripts/release" \
-    "$_st_tmp/badcdev_shs/.github/workflows" "$_st_tmp/badcdev_shs/scripts/release"
+    "$_st_tmp/badcdev_shs/.github/workflows" "$_st_tmp/badcdev_shs/scripts/release" \
+    "$_st_tmp/badp3backfill/.github/workflows" "$_st_tmp/badp3backfill/scripts/release" \
+    "$_st_tmp/badp3host/.github/workflows" "$_st_tmp/badp3host/scripts/release"
 
   cat > "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" <<'EOF'
 on:
   workflow_dispatch:
     inputs:
-      file_workers:
-        default: 'auto'
       library_units:
         default: '0'
 jobs:
@@ -146,9 +172,21 @@ jobs:
     steps:
       - if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
         run: |
-          if [ "$FILE_WORKERS" != "auto" ]; then set -- "$@" --file-workers "$FILE_WORKERS"; fi
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
-          gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "file_workers=auto" -f "library_units=0"
+          gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "library_units=0"
+  linux-phase3-build:
+    steps:
+      - with:
+          name: platform-rc-host-compiler
+          path: build/platform-rc/host
+      - run: |
+          if [ -s build/platform-rc/host/host-compiler ]; then echo host; fi
+      - env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
+        run: |
+          cargo build --locked -j 4 --profile bootstrap --target x86_64-unknown-linux-gnu -p simple-compiler-backfill
+          sh scripts/release/cross-compile-platform-rc.shs --runtime-path src/compiler_rust/target/x86_64-unknown-linux-gnu/bootstrap
 EOF
   cat > "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" <<'EOF'
 on:
@@ -156,15 +194,12 @@ on:
     inputs:
       tools:
         description: "Tool set: all, core, mcp, caret, devhub, caret_devhub (Wave 1: caret, cs, devhub), or comma-separated tool names"
-      file_workers:
-        default: 'auto'
       library_units:
         default: '0'
 jobs:
   build:
     steps:
       - run: |
-          if [ "$FILE_WORKERS" != "auto" ]; then set -- "$@" --file-workers "$FILE_WORKERS"; fi
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
 EOF
   for _sf in cross-compile-platform-rc.shs native-platform-rc.shs cross-compile-platform-tools.shs; do
@@ -176,6 +211,8 @@ EOF
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badflag/scripts/release/$_sf"
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badcdev/scripts/release/$_sf"
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badcdev_shs/scripts/release/$_sf"
+    cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badp3backfill/scripts/release/$_sf"
+    cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badp3host/scripts/release/$_sf"
   done
 
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/bad/.github/workflows/platform-wide-tools-rc.yml"
@@ -191,6 +228,12 @@ EOF
   cp "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" "$_st_tmp/badcdev_shs/.github/workflows/platform-wide-rc.yml"
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badcdev_shs/.github/workflows/platform-wide-tools-rc.yml"
   printf 'LIBRARY_UNITS_FLAG=""\n' > "$_st_tmp/badcdev_shs/scripts/release/cross-compile-platform-tools.shs"
+
+  cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badp3backfill/.github/workflows/platform-wide-tools-rc.yml"
+  grep -v -- '-p simple-compiler-backfill' "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" > "$_st_tmp/badp3backfill/.github/workflows/platform-wide-rc.yml"
+
+  cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badp3host/.github/workflows/platform-wide-tools-rc.yml"
+  sed 's#host/host-compiler#host/simple#' "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" > "$_st_tmp/badp3host/.github/workflows/platform-wide-rc.yml"
 
   RUN_SELFTESTS=0
   check_repo_contracts "$_st_tmp/good" >/dev/null || { echo "SELFTEST FAIL: good fixture failed" >&2; exit 1; }
@@ -210,7 +253,15 @@ EOF
     echo "SELFTEST FAIL: badcdev_shs fixture missing CARET_DEVHUB_TOOLS passed unexpectedly" >&2
     exit 1
   fi
-  echo "PASS — check-platform-wide-rc-contracts selftest (5 fixtures)"
+  if check_repo_contracts "$_st_tmp/badp3backfill" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: badp3backfill fixture missing simple-compiler-backfill build passed unexpectedly" >&2
+    exit 1
+  fi
+  if check_repo_contracts "$_st_tmp/badp3host" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: badp3host fixture testing host/simple passed unexpectedly" >&2
+    exit 1
+  fi
+  echo "PASS — check-platform-wide-rc-contracts selftest (7 fixtures)"
 }
 
 case "${1:-}" in

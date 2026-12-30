@@ -1,0 +1,128 @@
+"""
+# Page text drawn from registered font bytes
+
+**Category:** Browser engine / Text
+
+A kernel has no font files: its faces are registered from memory at boot. Page
+text must be drawn from those bytes, by both text painters of the browser
+engine, and must not try to read a file. Without this the painters find no face
+and fall back to the 5x7 block letters.
+"""
+
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_gradients_text.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_primitives.spl 1%
+# @tag: unit, browser_engine, font
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{ClipRect, ttf_available, ttf_ascent_px_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{fb_text_ttf_available, fb_text_ttf_ascent_px, fb_text_ttf_aa_clip_range}
+use std.nogc_sync_mut.text_layout.font_renderer.{
+    font_renderer_register_font_fixture_bytes,
+    font_renderer_register_selected_bytes,
+    font_renderer_registered_face_bytes,
+    font_renderer_use_registered_selected_bytes_only,
+    _font_renderer_reset_registered_selected_bytes_for_test
+}
+use test.fixtures.fonts.simple_2d_vector.font_fixture.{simple_2d_ascii_font_bytes}
+
+fn _register(path: text) -> bool:
+    _font_renderer_reset_registered_selected_bytes_for_test()
+    val registered = font_renderer_register_font_fixture_bytes(path, "Registered Fixture", simple_2d_ascii_font_bytes())
+    font_renderer_use_registered_selected_bytes_only()
+    registered.valid
+
+# Rows of a 48x48 picture that hold ink after drawing "A" at 40 px.
+fn _ink_rows(path: text) -> i64:
+    var fb: [u32] = []
+    var i = 0
+    while i < 48 * 48:
+        fb.push(0xFFFFFFFFu32)
+        i = i + 1
+    val clip = ClipRect(x0: 0, y0: 0, x1: 48, y1: 48)
+    val drawn = fb_text_ttf_aa_clip_range(fb, 48, 48, 4, 40, "A", 0, 1, 0xFF000000u32, 40, path, "no-such-family", false, false, clip)
+    var rows: i64 = 0
+    var y = 0
+    while y < 48:
+        var ink = false
+        var x = 0
+        while x < 48:
+            if drawn[y * 48 + x] != 0xFFFFFFFFu32:
+                ink = true
+            x = x + 1
+        if ink:
+            rows = rows + 1
+        y = y + 1
+    rows
+
+fn _nunito_file() -> text:
+    "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+
+# The painters keep faces by name, so the two halves of the test name the file
+# differently: "" is the registered name, "./" is only on the disk.
+fn _nunito(folder: text, weight: text) -> text:
+    val at = if weight == "": "" else: "@wght=" + weight
+    "unmanaged=" + folder + _nunito_file() + at + ";"
+
+# Darkness of "Settings" at 40 px, summed over the picture: thicker strokes
+# give a larger number.
+fn _ink(identity: text) -> i64:
+    var fb: [u32] = []
+    var i = 0
+    while i < 200 * 56:
+        fb.push(0xFFFFFFFFu32)
+        i = i + 1
+    val clip = ClipRect(x0: 0, y0: 0, x1: 200, y1: 56)
+    val drawn = fb_text_ttf_aa_clip_range(fb, 200, 56, 4, 44, "Settings", 0, 8, 0xFF000000u32, 40, identity, "no-such-family", false, false, clip)
+    var ink: i64 = 0
+    i = 0
+    while i < 200 * 56:
+        ink = ink + 255 - ((drawn[i] >> 8u32) & 0xFFu32).to_i64()
+        i = i + 1
+    ink
+
+# 400 is clearly heavier than the file's default of 200, and 700 than 400.
+fn _weights_differ(folder: text) -> bool:
+    val light = _ink(_nunito(folder, ""))
+    val normal = _ink(_nunito(folder, "400"))
+    val strong = _ink(_nunito(folder, "700"))
+    val again = _ink(_nunito(folder, "400"))
+    print "ink default={light} 400={normal} 700={strong} 400-again={again}"
+    light > 0 and normal * 100 > light * 115 and strong * 100 > normal * 115 and again == normal
+
+describe "page text from registered font bytes":
+    it "finds a registered face that has no file, in both painters":
+        val path = "registered-only/found.ttf"
+        expect(_register(path)).to_be(true)
+        expect(ttf_available(path, "no-such-family", false, false)).to_be(true)
+        expect(fb_text_ttf_available(path, "no-such-family", false, false)).to_be(true)
+        expect(fb_text_ttf_ascent_px(40, path, "no-such-family", false, false)).to_equal(ttf_ascent_px_milli(40, 40000, path, "no-such-family", false, false))
+        _font_renderer_reset_registered_selected_bytes_for_test()
+
+    it "draws the outline of the registered face, not the block letter":
+        step("the fixture's A is 0.656 em high: 26 or 27 rows at 40 px; the block letter has 7 * 5 = 35")
+        val path = "registered-only/drawn.ttf"
+        expect(_register(path)).to_be(true)
+        val rows = _ink_rows(path)
+        expect(rows >= 25 and rows <= 28).to_be(true)
+        _font_renderer_reset_registered_selected_bytes_for_test()
+
+    it "never reads a font file when only registered bytes are allowed":
+        val path = "registered-only/other.ttf"
+        val on_disk = "assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf"
+        expect(_register(path)).to_be(true)
+        expect(font_renderer_registered_face_bytes(path).len()).to_equal(400)
+        expect(font_renderer_registered_face_bytes(on_disk).len()).to_equal(0)
+        expect(ttf_available(on_disk, "never-read-family", false, false)).to_be(false)
+        expect(fb_text_ttf_available(on_disk, "never-read-family", false, false)).to_be(false)
+        _font_renderer_reset_registered_selected_bytes_for_test()
+
+    it "keeps the CSS weight of a variable font, from a file and from registered bytes":
+        step("draw the same word with the default, 400, 700 and 400 again")
+        _font_renderer_reset_registered_selected_bytes_for_test()
+        expect(_weights_differ("./")).to_be(true)
+        val file = file_read_bytes(_nunito_file())
+        expect(font_renderer_register_selected_bytes(_nunito_file(), file)).to_be(true)
+        font_renderer_use_registered_selected_bytes_only()
+        expect(_weights_differ("")).to_be(true)
+        _font_renderer_reset_registered_selected_bytes_for_test()

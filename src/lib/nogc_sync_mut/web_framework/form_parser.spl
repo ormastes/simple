@@ -80,7 +80,7 @@ fn parse_multipart(body: text, boundary: text) -> Dict<text, text>:
     """
     var result: Dict<text, text> = {}
 
-    if body.len() == 0 or boundary.len() == 0:
+    if body.byte_len() == 0 or boundary.byte_len() == 0:
         return result
 
     val delim = "--{boundary}"
@@ -102,6 +102,16 @@ fn parse_multipart(body: text, boundary: text) -> Dict<text, text>:
 
     result
 
+fn _is_valid_boundary(boundary: text) -> bool:
+    val n = boundary.byte_len()
+    if n == 0 or n > 70:
+        return false
+    for raw in boundary.bytes():
+        val b = raw as i64
+        if b < 32 or b >= 127:
+            return false
+    true
+
 fn extract_boundary(content_type: text) -> text?:
     """Extract boundary string from Content-Type header.
 
@@ -110,7 +120,7 @@ fn extract_boundary(content_type: text) -> text?:
             e.g., "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW"
 
     Returns:
-        Boundary string or nil if not found
+        Boundary string or None if not found
     """
     val lower = content_type.lower()
     if not lower.starts_with("multipart/"):
@@ -120,14 +130,16 @@ fn extract_boundary(content_type: text) -> text?:
     for part in parts:
         val trimmed = part.trim()
         if trimmed.lower().starts_with("boundary="):
-            val boundary = trimmed[9:]
+            var boundary = trimmed[9:]
             # Remove surrounding quotes if present
-            if boundary.len() >= 2:
+            if boundary.byte_len() >= 2:
                 if boundary.starts_with("\"") and boundary.ends_with("\""):
-                    return Some(boundary[1:boundary.len() - 1])
+                    boundary = boundary.slice(1, boundary.byte_len() - 1)
+            if not _is_valid_boundary(boundary):
+                return None
             return Some(boundary)
 
-    nil
+    None
 
 fn detect_content_type(content_type: text) -> text:
     """Detect form content type from Content-Type header.
@@ -210,21 +222,52 @@ fn parse_multipart_part(part: text) -> MultipartField:
     MultipartField(name: name, value: value, filename: filename, content_type: ct)
 
 fn extract_header_param(header: text, param_name: text) -> text:
-    """Extract a named parameter from a header value at semicolon boundaries.
+    """Extract a named parameter from a header value, honoring quoted strings and escapes.
 
     e.g., extract_header_param('form-data; filename="a.jpg"; name="field"', "name") -> "field"
     """
     val target = param_name.to_lower()
-    for seg in header.split(";"):
-        val trimmed = seg.trim()
-        val eq_pos = trimmed.index_of("=")
-        if eq_pos > 0:
-            val key = trimmed.slice(0, eq_pos).trim().to_lower()
-            if key == target:
-                var value = trimmed.slice(eq_pos + 1, trimmed.byte_len()).trim()
-                if value.byte_len() >= 2 and value.starts_with("\"") and value.ends_with("\""):
-                    value = value.slice(1, value.byte_len() - 1)
-                return value
+    val bytes = header.bytes()
+    val n = bytes.len()
+    var i = 0
+    while i < n:
+        while i < n and ((bytes[i] as i64) == 32 or (bytes[i] as i64) == 9 or (bytes[i] as i64) == 59):
+            i = i + 1
+        val name_start = i
+        while i < n and (bytes[i] as i64) != 61 and (bytes[i] as i64) != 59:
+            i = i + 1
+        if i >= n or (bytes[i] as i64) == 59:
+            i = i + 1
+            continue
+        val key = header.slice(name_start, i).trim().to_lower()
+        i = i + 1
+        while i < n and ((bytes[i] as i64) == 32 or (bytes[i] as i64) == 9):
+            i = i + 1
+        var value = ""
+        if i < n and (bytes[i] as i64) == 34:
+            var parts: [text] = []
+            i = i + 1
+            var run_start = i
+            while i < n and (bytes[i] as i64) != 34:
+                if (bytes[i] as i64) == 92 and i + 1 < n:
+                    if i > run_start:
+                        parts.push(header.slice(run_start, i))
+                    i = i + 1
+                    run_start = i
+                i = i + 1
+            if i > run_start:
+                parts.push(header.slice(run_start, i))
+            value = parts.join("")
+            while i < n and (bytes[i] as i64) != 59:
+                i = i + 1
+        else:
+            val val_start = i
+            while i < n and (bytes[i] as i64) != 59:
+                i = i + 1
+            value = header.slice(val_start, i).trim()
+        if key == target:
+            return value
+        i = i + 1
     ""
 
 # ============================================================================
@@ -258,42 +301,9 @@ fn parse_request_body(body: text, content_type: text) -> Dict<text, text>:
 # UTF-8 Safe URL-Encoded & Binary [u8] Multipart Parsing
 # ============================================================================
 
-fn _fp_hex_val(b: i64) -> i64:
-    if b >= 48 and b <= 57: return b - 48
-    if b >= 65 and b <= 70: return b - 55
-    if b >= 97 and b <= 102: return b - 87
-    return -1
-
 fn url_decode_utf8(encoded: text) -> text:
     """Percent-decode a URL/form component preserving multi-byte UTF-8."""
-    if encoded == "":
-        return ""
-    val bs = encoded.bytes()
-    var out: [u8] = []
-    var i: i64 = 0
-    val n = bs.len()
-    while i < n:
-        val b = bs[i] as i64
-        if b == 43:
-            out.push(32u8)
-            i = i + 1
-        elif b == 37 and i + 2 < n:
-            val h1 = _fp_hex_val(bs[i + 1] as i64)
-            val h2 = _fp_hex_val(bs[i + 2] as i64)
-            if h1 >= 0 and h2 >= 0:
-                out.push(((h1 << 4) | h2).to_u8())
-                i = i + 3
-            else:
-                out.push(bs[i])
-                i = i + 1
-        else:
-            out.push(bs[i])
-            i = i + 1
-    if out.len() == 0:
-        return ""
-    match io_legacy_utf8(out):
-        Ok(decoded): decoded
-        Err(_): ""
+    url_decode(encoded)
 
 fn parse_url_encoded_utf8(body: text) -> Dict<text, text>:
     """Parse application/x-www-form-urlencoded body using UTF-8 percent-decoding."""

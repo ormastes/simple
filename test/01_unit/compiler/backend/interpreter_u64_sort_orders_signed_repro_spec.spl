@@ -1,0 +1,66 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# Bug: interp_u64_sort_orders_signed_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Reproducer for `interp_u64_sort_orders_signed_2026-12-24`:
+`sort()` and `sorted()` on `[u64]` ordered values >= 2^63 as signed negative
+i64 values in the HIR interpreter because `_interp_sorted_values` compared
+`Value.Int` bit-patterns with signed `<`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_u64_sort_repro(src: text) -> text:
+    val module = parse_full_frontend(src, "u64_sort_repro.spl", "u64_sort_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("u64_sort_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Reproducer: HIR interpreter sort()/sorted() unsigned ordering on [u64]":
+    it "sorts [u64] in-place in ascending unsigned order including values >= 2^63":
+        val src = """fn main() -> text:
+    var s: [u64] = [18446744073709551615, 5u64, 9223372036854775808, 1152921504606846976]
+    s.sort()
+    val a = s[0].to_text()
+    val b = s[1].to_text()
+    val c = s[2].to_text()
+    val d = s[3].to_text()
+    a + "," + b + "," + c + "," + d + "|" + "{s}"
+"""
+        expect(run_u64_sort_repro(src)).to_equal("str:5,1152921504606846976,9223372036854775808,18446744073709551615|[5, 1152921504606846976, 9223372036854775808, 18446744073709551615]")
+
+    it "orders [18446744073709551615u64, 5u64].sorted() unsigned":
+        val src = """fn main() -> text:
+    val out = [18446744073709551615u64, 5u64].sorted()
+    "{out}"
+"""
+        expect(run_u64_sort_repro(src)).to_equal("str:[5, 18446744073709551615]")
+
+    it "orders u64 boundary values 0, 1, 2^63 - 1, 2^63, u64_max ascending":
+        val src = """fn main() -> text:
+    var xs: [u64] = [18446744073709551615, 9223372036854775808, 1, 9223372036854775807, 0]
+    xs.sort()
+    "{xs}"
+"""
+        expect(run_u64_sort_repro(src)).to_equal("str:[0, 1, 9223372036854775807, 9223372036854775808, 18446744073709551615]")
+
+    it "keeps signed [i64] ordering intact with negative values before positive":
+        val src = """fn main() -> text:
+    var xs: [i64] = [5, -1, -9223372036854775808, 0, 9223372036854775807, -100]
+    xs.sort()
+    "{xs}"
+"""
+        expect(run_u64_sort_repro(src)).to_equal("str:[-9223372036854775808, -100, -1, 0, 5, 9223372036854775807]")

@@ -44,11 +44,37 @@ pub val WS_OP_PONG = 0xA
 # URL parsing
 # ============================================================================
 
+val _MAX_CDP_FRAME_BYTES: i64 = 67108864
+val _MAX_CDP_BUFFER_BYTES: i64 = 67108864
+val _MAX_CDP_HANDSHAKE_BYTES: i64 = 65536
+val _MAX_CDP_EVENTS: i64 = 4096
+val _MAX_CDP_MESSAGE_LOG: i64 = 4096
+val _MAX_CDP_TIMEOUT_MS: i64 = 600000
+
+fn _cdp_clamp_timeout(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return 0
+    if timeout_ms > _MAX_CDP_TIMEOUT_MS:
+        return _MAX_CDP_TIMEOUT_MS
+    timeout_ms
+
+fn _cdp_has_ctrl_or_ws(s: text) -> bool:
+    var i: i64 = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i)
+        if b <= 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 fn cdp_parse_ws_url(url: text) -> (text, i64, text, bool):
     """Parse a ws:// or wss:// URL into (host, port, path, is_secure).
 
     Returns ("", 0, "", false) on malformed input.
     """
+    if _cdp_has_ctrl_or_ws(url):
+        return ("", 0, "", false)
     var rest = url
     var secure = false
     if rest.starts_with("wss://"):
@@ -62,19 +88,39 @@ fn cdp_parse_ws_url(url: text) -> (text, i64, text, bool):
 
     var host_port = rest
     var path = "/"
-    val slash_idx = rest.index_of("/")
+    val slash_idx = rest.find("/")
     if slash_idx >= 0:
         host_port = rest.substring(0, slash_idx)
         path = rest.substring(slash_idx)
+    if not path.starts_with("/"):
+        return ("", 0, "", false)
 
     var host = host_port
     var port = if secure: 443 else: 80
-    val colon_idx = host_port.index_of(":")
-    if colon_idx >= 0:
-        host = host_port.substring(0, colon_idx)
-        val port_str = host_port.substring(colon_idx + 1)
-        port = int(port_str)
+    if host_port.starts_with("["):
+        val close_idx = host_port.find("]")
+        if close_idx < 0:
+            return ("", 0, "", false)
+        host = host_port.substring(0, close_idx + 1)
+        val tail = host_port.substring(close_idx + 1)
+        if tail != "":
+            if not tail.starts_with(":"):
+                return ("", 0, "", false)
+            val port_str = tail.substring(1)
+            if not _cdp_is_uint(port_str):
+                return ("", 0, "", false)
+            port = int(port_str)
+    else:
+        val colon_idx = host_port.find(":")
+        if colon_idx >= 0:
+            host = host_port.substring(0, colon_idx)
+            val port_str = host_port.substring(colon_idx + 1)
+            if not _cdp_is_uint(port_str):
+                return ("", 0, "", false)
+            port = int(port_str)
 
+    if host == "" or port < 1 or port > 65535:
+        return ("", 0, "", false)
     (host, port, path, secure)
 
 # ============================================================================
@@ -86,14 +132,7 @@ fn cdp_text_to_bytes(s: text) -> [i64]:
     s.bytes()
 
 fn cdp_bytes_to_text(bytes: [i64]) -> text:
-    var parts: [text] = []
-    val n = bytes.len()
-    var i = 0
-    while i < n:
-        val b = bytes[i] & 0xFF
-        parts.push(char_from_code(b))
-        i = i + 1
-    parts.join("")
+    bytes_to_string(cdp_i64_array_to_u8(bytes))
 
 fn cdp_i64_array_to_u8(bytes: [i64]) -> [u8]:
     """Convert [i64] byte values to [u8] for tcp_stream_write."""
@@ -181,9 +220,14 @@ fn cdp_parse_frame(buf: [i64]) -> CdpParsedFrame:
     else:
         if plen == 127:
             if n < 10: return CdpParsedFrame(parsed: false, fin: 0, opcode: 0, payload: [], consumed: 0)
-            # We only support 32-bit sizes
+            # Reject lengths with non-zero upper 32 bits or MSB set (RFC 6455)
+            if buf[2] != 0 or buf[3] != 0 or buf[4] != 0 or buf[5] != 0 or (buf[6] & 0x80) != 0:
+                return CdpParsedFrame(parsed: false, fin: 0, opcode: 0, payload: [], consumed: 0)
             plen = (buf[6] << 24) | (buf[7] << 16) | (buf[8] << 8) | buf[9]
             header = 10
+
+    if plen < 0 or plen > _MAX_CDP_FRAME_BYTES:
+        return CdpParsedFrame(parsed: false, fin: 0, opcode: 0, payload: [], consumed: 0)
 
     var mask_key: [i64] = []
     if masked:
@@ -297,11 +341,14 @@ class CdpClient:
         while not header_done and iters < 200:
             match stream.read_line():
                 case Ok(line):
+                    if resp_text.byte_len() + line.byte_len() > _MAX_CDP_HANDSHAKE_BYTES:
+                        val _c = stream.close()
+                        return Err(play_error(ERR_CDP_PROTOCOL, "websocket handshake response too large"))
                     resp_text = resp_text + line
+                    if iters == 0 and (line.starts_with("HTTP/1.1 101") or line.starts_with("HTTP/1.0 101")):
+                        got_101 = true
                     if line == "\r\n" or line == "\n" or line == "":
                         header_done = true
-                    if line.contains("101"):
-                        got_101 = true
                 case Err(e):
                     val _c = stream.close()
                     return Err(play_error(ERR_CDP_TRANSPORT, "websocket handshake read failed"))
@@ -336,6 +383,10 @@ class CdpClient:
                 if n == 0:
                     return false
                 val extra = cdp_u8_to_i64_array(bytes)
+                if self.buffer.len() + extra.len() > _MAX_CDP_BUFFER_BYTES:
+                    self.closed = true
+                    val _c = self.stream.close()
+                    return false
                 var i = 0
                 while i < extra.len():
                     self.buffer.push(extra[i])
@@ -358,11 +409,22 @@ class CdpClient:
     me _handle_frame(opcode: i64, payload: [i64]) -> bool:
         if opcode == WS_OP_TEXT:
             val msg = cdp_bytes_to_text(payload)
+            if self.message_log.len() >= _MAX_CDP_MESSAGE_LOG:
+                var trimmed: [text] = []
+                var mi = 1
+                while mi < self.message_log.len():
+                    trimmed.push(self.message_log[mi])
+                    mi = mi + 1
+                self.message_log = trimmed
             self.message_log.push(msg)
             self._dispatch_json(msg)
             true
         else:
             if opcode == WS_OP_PING:
+                if payload.len() > 125:
+                    self.closed = true
+                    val _c = self.stream.close()
+                    return false
                 val pong = match cdp_build_pong_frame(payload):
                     case Ok(frame): frame
                     case Err(message):
@@ -383,7 +445,7 @@ class CdpClient:
         """CDP messages are either {id,result} / {id,error} responses or
         {method,params,sessionId} events. Extract id or method via json_parse."""
         val parsed = json_parse(msg)
-        if parsed == nil:
+        if parsed == None:
             return false
 
         # Simple's json_parse returns `any`. We use quick text scan as a
@@ -418,7 +480,8 @@ class CdpClient:
             var sid = ""
             if msg.contains("\"sessionId\":"):
                 sid = _extract_json_string(msg, "sessionId")
-            self.events.push(CdpEvent(method: method, params_json: msg, session_id: sid))
+            if self.events.len() < _MAX_CDP_EVENTS:
+                self.events.push(CdpEvent(method: method, params_json: msg, session_id: sid))
             return true
 
         false
@@ -451,17 +514,35 @@ class CdpClient:
             id: id, body: "", resolved: false, is_error: false, error_message: ""
         ))
 
-        val deadline = time_now_unix_micros() + (timeout_ms * 1000)
+        val deadline = time_now_unix_micros() + (_cdp_clamp_timeout(timeout_ms) * 1000)
         while time_now_unix_micros() < deadline:
             self._pump_once()
             if self.closed:
                 return Err(play_error(ERR_CDP_TRANSPORT, "cdp connection closed while receiving"))
-            for p in self.pending:
-                if p.id == id and p.resolved:
-                    if p.is_error:
-                        return Err(play_error_with_detail(ERR_CDP_PROTOCOL, p.error_message, p.body))
-                    return Ok(p.body)
+            var found_idx = -1
+            var pi = 0
+            while pi < self.pending.len():
+                if self.pending[pi].id == id and self.pending[pi].resolved:
+                    found_idx = pi
+                pi = pi + 1
+            if found_idx >= 0:
+                val hit = self.pending[found_idx]
+                var keep_pending: [CdpPending] = []
+                var ki = 0
+                while ki < self.pending.len():
+                    if ki != found_idx:
+                        keep_pending.push(self.pending[ki])
+                    ki = ki + 1
+                self.pending = keep_pending
+                if hit.is_error:
+                    return Err(play_error_with_detail(ERR_CDP_PROTOCOL, hit.error_message, hit.body))
+                return Ok(hit.body)
 
+        var drop_pending: [CdpPending] = []
+        for p in self.pending:
+            if p.id != id:
+                drop_pending.push(p)
+        self.pending = drop_pending
         Err(play_error(ERR_TIMEOUT, "cdp send timed out after {timeout_ms}ms: {method}"))
 
     me send_on_session(session_id: text, method: text, params_json: text, timeout_ms: i64) -> Result<text, PlayError>:
@@ -493,17 +574,35 @@ class CdpClient:
             id: id, body: "", resolved: false, is_error: false, error_message: ""
         ))
 
-        val deadline = time_now_unix_micros() + (timeout_ms * 1000)
+        val deadline = time_now_unix_micros() + (_cdp_clamp_timeout(timeout_ms) * 1000)
         while time_now_unix_micros() < deadline:
             self._pump_once()
             if self.closed:
                 return Err(play_error(ERR_CDP_TRANSPORT, "cdp connection closed while receiving"))
-            for p in self.pending:
-                if p.id == id and p.resolved:
-                    if p.is_error:
-                        return Err(play_error_with_detail(ERR_CDP_PROTOCOL, p.error_message, p.body))
-                    return Ok(p.body)
+            var found_idx = -1
+            var pi = 0
+            while pi < self.pending.len():
+                if self.pending[pi].id == id and self.pending[pi].resolved:
+                    found_idx = pi
+                pi = pi + 1
+            if found_idx >= 0:
+                val hit = self.pending[found_idx]
+                var keep_pending: [CdpPending] = []
+                var ki = 0
+                while ki < self.pending.len():
+                    if ki != found_idx:
+                        keep_pending.push(self.pending[ki])
+                    ki = ki + 1
+                self.pending = keep_pending
+                if hit.is_error:
+                    return Err(play_error_with_detail(ERR_CDP_PROTOCOL, hit.error_message, hit.body))
+                return Ok(hit.body)
 
+        var drop_pending: [CdpPending] = []
+        for p in self.pending:
+            if p.id != id:
+                drop_pending.push(p)
+        self.pending = drop_pending
         Err(play_error(ERR_TIMEOUT, "cdp send timed out after {timeout_ms}ms: {method}"))
 
     me drain_events() -> Result<[CdpEvent], PlayError>:
@@ -516,7 +615,7 @@ class CdpClient:
         Ok(out)
 
     me wait_for_event(method: text, timeout_ms: i64) -> Result<CdpEvent, PlayError>:
-        val deadline = time_now_unix_micros() + (timeout_ms * 1000)
+        val deadline = time_now_unix_micros() + (_cdp_clamp_timeout(timeout_ms) * 1000)
         while time_now_unix_micros() < deadline:
             self._pump_once()
             if self.closed:

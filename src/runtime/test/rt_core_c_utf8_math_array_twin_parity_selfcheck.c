@@ -109,7 +109,16 @@ static void check_sqrt(void) {
      * immediately preceding binary64 value (0x1.5bf0a8b145768p+1). */
     expect_f64_exact("rt_math_exp(1.0)", rt_math_exp(1.0), 0x1.5bf0a8b145769p+1);
     expect_f64_exact("rt_math_cbrt(8.0)", rt_math_cbrt(8.0), 2.0);
-    expect_f64_exact("rt_math_cbrt(-27.0)", rt_math_cbrt(-27.0), -3.0);
+    expect_f64_exact("rt_math_cbrt(-8.0)", rt_math_cbrt(-8.0), -2.0);
+    /* glibc libm cbrt(-27.0) is within 1 ULP (-3.0000000000000004) on x86_64. */
+    checks++;
+    {
+        double got_cbrt = rt_math_cbrt(-27.0);
+        if (!(fabs(got_cbrt - (-3.0)) <= 1e-15)) {
+            failures++;
+            printf("FAIL rt_math_cbrt(-27.0): expected -3 (+/- 1e-15), got %.17g\n", got_cbrt);
+        }
+    }
     expect_f64_exact("rt_math_sin(0.0)", rt_math_sin(0.0), 0.0);
     expect_f64_exact("rt_math_cos(0.0)", rt_math_cos(0.0), 1.0);
     expect_f64_exact("rt_math_tan(0.0)", rt_math_tan(0.0), 0.0);
@@ -263,9 +272,9 @@ static void check_sum_and_sorted(void) {
     expect_i64("original[1] unchanged", rt_array_get((SplArray*)(uintptr_t)original, 1), rt_value_int(1));
 
     SplArray* bytes = rt_byte_array_new(3);
-    rt_array_push(bytes, 3);
-    rt_array_push(bytes, 1);
-    rt_array_push(bytes, 2);
+    rt_array_push(bytes, rt_value_int(3));
+    rt_array_push(bytes, rt_value_int(1));
+    rt_array_push(bytes, rt_value_int(2));
     int64_t sorted_bytes = rt_array_sorted((int64_t)(uintptr_t)bytes);
     checks++;
     if (!rt_array_is_byte_packed((SplArray*)(uintptr_t)sorted_bytes)) {

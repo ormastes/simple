@@ -1,0 +1,194 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @timeout_secs 900
+"""A `unit` or `newtype` value is a record in every place, and is never equal to another type.
+
+The MIR type of a unit over i64, f64 or bool was the bare number, while every value of it is a record
+with the one field `value`. A typed read decoded the record pointer as a number: a dictionary value
+(`native_dict_value_of_unit_type_crashes_2026-12-25`), the payload of an optional unit over f64.
+
+`==` and `!=` of a unit with a number, a bool, a text or another unit are `false` and `true`
+(decision 48), each site counted by the advisory `W-UNIT-EQ-MIXED`; `<` and the other order operators
+with such an operand are refused when compiling. Native code read the number as a record address
+(`native_unit_compared_with_number_ends_program_2026-12-24`) and compared the fields of two different
+units (`native_two_different_units_compare_equal_2026-12-24`).
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_get_int}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case, native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val FIXTURE: text = "test/fixtures/compiler/unit_values/every_place.spl"
+
+# One line per case of the fixture, as the seed interpreter prints it; the two
+# lines of mixed comparisons are the decision, which that interpreter refuses.
+val EXPECTED: [text] = [
+    "3 4 1.5 ab 6 3",
+    "1 two false",
+    "2 3 6 0.5 y true false",
+    "5 absent 2.5 true true",
+    "1 1 2 0.25",
+    "4 1.25 up 4",
+    "3 1.5 11 8 9 6 0.5",
+    "true false false true true false true false true true false",
+    "false true false true true false true",
+    "false true false false true false false false true",
+    "false true false true false",
+    "five ab 5",
+    "true true true true false false",
+    "true true true",
+    "101",
+    "7 1.5",
+    "1 true 3",
+    "1.5 1.5 4 absent",
+    "10",
+    "10 5 1 9",
+    "true true true"]
+
+val MORE: text = "test/fixtures/compiler/unit_values/more_places.spl"
+
+val MORE_EXPECTED: [text] = [
+    "1 3 3 0.5 1.5 2",
+    "3 absent",
+    "4 absent 0.5",
+    "6 2.5",
+    "-5 300 65535 4000000000 4000000000 300 true true false",
+    "false true",
+    "0 1",
+    "five"]
+
+val UNITS: text = "unit Dist: i64\nunit Wide: i64\nunit Ratio: f64\nnewtype Mark = i64\nnewtype Name = text\n"
+
+val MIXED: text = r"""
+fn mixed(a: Mark, w: Wide, r: Ratio, name: Name, n: i64) -> text:
+    val table: Dict<text, Dist> = {"d": Dist(value: 3)}
+    val maybe: Ratio? = Some(r)
+    var held = "absent"
+    if val present = maybe:
+        held = "{present.value}"
+    "{table["d"].value} {held} {a == 5} {a != n} {a == w} {w != a} {r == 2.5} {name == "ab"}"
+"""
+
+val MIXED_EXPECTED: text = "3 2.5 false true false true false false"
+
+fn lowered(source: text) -> MirLowering:
+    val module = parse_full_frontend(source, "unit_values.spl", "unit_values", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("unit_values.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val _mir = mir_lowering.lower_module(hir)
+    mir_lowering
+
+fn mixed_sites(source: text) -> [text]:
+    """The W-UNIT-EQ-MIXED advisories of `source`, one per site."""
+    var sites: [text] = []
+    for advisory in lowered(source).mir_advisories:
+        if advisory.message.starts_with("W-UNIT-EQ-MIXED"):
+            sites.push(advisory.message)
+    sites
+
+fn refusal(source: text) -> text:
+    """The first fatal lowering error of `source`, "" when it compiles."""
+    for error in lowered(source).errors:
+        if error.fatal:
+            return error.message
+    ""
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source, "unit_values.spl", "unit_values", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_values.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn core_interpreted(source: text) -> text:
+    val result = core_interpret(source, "unit_values_core.spl")
+    val problem = eval_get_error()
+    if problem != "": problem else: val_get_int(result).to_text()
+
+fn ordered_with(operands: text) -> text:
+    UNITS + "\nfn main() -> i64:\n    val a = Mark(5)\n    val w = Wide(value: 5)\n    val r = Ratio(value: 1.5)\n    print \"\{" + operands + "\}\"\n    0\n"
+
+describe "a unit or newtype compared with another type":
+    it "counts each `==` and `!=` with a number, a bool, a text or another unit":
+        val sites = mixed_sites(file_read(FIXTURE))
+        # with_number 9, two_units 5, over_bool 1, mixed_in_conditions 5
+        expect(sites.len()).to_equal(20)
+        expect(sites[0]).to_contain("is always false: different types; compare `.value`")
+        expect(sites[1]).to_contain("`!=` of unit")
+        expect(sites[1]).to_contain("is always true")
+
+    it "counts nothing for two values of one unit, an optional or nil":
+        expect(mixed_sites(UNITS + "\nfn same(a: Dist, b: Dist, o: Dist?) -> bool:\n    a == b or a != b or o == nil or o == Some(a) or o != None\n").len()).to_equal(0)
+
+    it "counts no site whose operand type is only known when the program runs":
+        # `x == 5` in `fn is_five<T>(x: T)` and `d == 5` in an untyped lambda
+        expect(mixed_sites(file_read(MORE)).len()).to_equal(0)
+
+    it "counts `==` and `!=` between a unit and a char, and leaves char == char alone":
+        val char_src = UNITS + "\nfn with_char(a: Mark, ch: char, ch2: char) -> bool:\n    (a == ch) or (ch == a) or (a != ch) or (ch != a) or (ch == ch2) or (ch != ch2)\n"
+        val sites = mixed_sites(char_src)
+        expect(sites.len()).to_equal(4)
+        expect(sites[0]).to_contain("is always false: different types; compare `.value`")
+        expect(sites[2]).to_contain("is always true")
+        expect(mixed_sites("\nfn same_char(ch: char, ch2: char) -> bool:\n    ch == ch2 or ch != ch2\n").len()).to_equal(0)
+        expect(refusal(UNITS + "\nfn main() -> i64:\n    val a = Mark(5)\n    val ch: char = 120 as char\n    print \"\{a < ch\}\"\n    0\n")).to_contain("a unit has no `__lt__` with this operand; use `.value`")
+
+    it "refuses the order of a unit and a number, and of two units":
+        expect(refusal(ordered_with("a < 6"))).to_contain("a unit has no `__lt__` with this operand; use `.value`")
+        expect(refusal(ordered_with("6 >= a"))).to_contain("a unit has no `__ge__` with this operand; use `.value`")
+        expect(refusal(ordered_with("r > 1.0"))).to_contain("a unit has no `__gt__` with this operand; use `.value`")
+        expect(refusal(ordered_with("a <= w"))).to_contain("a unit has no `__le__` with this operand; use `.value`")
+        expect(refusal(ordered_with("a == 6"))).to_equal("")
+
+    it "is false in the interpreter as well":
+        expect(interpreted(UNITS + MIXED + "\nfn main() -> text:\n    mixed(Mark(5), Wide(value: 5), Ratio(value: 2.5), Name(\"ab\"), 5)\n")).to_equal(MIXED_EXPECTED)
+
+    it "refuses the order in the interpreter as well":
+        expect(interpreted(UNITS + "\nfn main() -> text:\n    val a = Mark(5)\n    \"\{a < 6\}\"\n")).to_start_with("error: ")
+
+    it "is false in the core interpreter as well":
+        expect(core_interpreted("newtype Mark = i64\nunit Wide: i64\nval a = Mark(5)\nvar hits = 0\nif a == 5:\n    hits = hits + 1\nif a != 5:\n    hits = hits + 10\nif a == Wide(value: 5):\n    hits = hits + 100\nhits\n")).to_equal("10")
+
+describe "a unit or newtype value in native code":
+    if host_os() != "linux":
+        skip("is a record in every place", "the link line uses Linux linker flags")
+    else:
+        it "builds the fixture":
+            expect(native_program_build(file_read(FIXTURE), "unit_values")).to_equal("")
+
+        it "is a record in every place and never equal to another type":
+            for case_ in 0..EXPECTED.len():
+                expect("{case_}: " + native_program_run_case("unit_values", case_)).to_equal("{case_}: " + EXPECTED[case_] + "\n")
+
+        it "builds the fixture of further places":
+            expect(native_program_build(file_read(MORE), "unit_values_more")).to_equal("")
+
+        it "is a record at list ends, in optional values, generics, narrow widths and match":
+            for case_ in 0..MORE_EXPECTED.len():
+                expect("{case_}: " + native_program_run_case("unit_values_more", case_)).to_equal("{case_}: " + MORE_EXPECTED[case_] + "\n")
+
+        it "is the same for a unit of another module":
+            expect(native_modules_output(["distances", "mixed_user"], [UNITS,
+                "use distances.\{Dist, Wide, Ratio, Mark, Name\}\n" + MIXED + "\nfn main() -> i64:\n    print mixed(Mark(5), Wide(value: 5), Ratio(value: 2.5), Name(\"ab\"), 5)\n    0\n"], "unit_values_imported")).to_equal(MIXED_EXPECTED + "\n")
+
+        it "treats unit == char and char == unit as never equal without breaking char == char":
+            val prog = UNITS + "\nfn main() -> i64:\n    val a = Mark(120)\n    val ch: char = 120 as char\n    val ch2: char = 121 as char\n    print \"\{a == ch\} \{ch == a\} \{a != ch\} \{ch != a\} \{ch == 120 as char\} \{ch == ch2\}\"\n    0\n"
+            expect(native_program_output(prog, "unit_values_char")).to_equal("false false true true true false\n")

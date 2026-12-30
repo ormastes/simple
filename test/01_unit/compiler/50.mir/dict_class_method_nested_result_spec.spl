@@ -1,0 +1,298 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A `T` inside the result of a method of a generic class over a dictionary
+
+Reproducer for `native_dict_class_method_result_pair_and_cell_times_eight_2026-12-26`:
+the body of such a method keeps a `T` as a tagged word. The caller has to
+decode every `T` its declared result names: inside `Result`, a tuple, a list,
+`T?`, and an object of another generic class. The stored `40` came out as
+`320`, and an `f64` as a tiny number.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val OPT_DEF = r"""class Cell<T>:
+    held: T
+    fn get() -> T: self.held
+struct Box<T>:
+    v: T
+    n: i64
+class Opt<T>:
+    hash: Dict<i64, T>
+    fn res(k: i64) -> Result<T, text>:
+        if self.hash.has(k): Ok(self.hash[k]) else: Err("no")
+    fn er(k: i64) -> Result<i64, T>:
+        if k == 1: Ok(k) else: Err(self.hash[k])
+    fn pair(k: i64) -> (i64, T): (k, self.hash[k])
+    fn two(d: T) -> (T, T): (d, self.hash[2])
+    fn nest(k: i64) -> ((i64, T), T): ((k, self.hash[k]), self.hash[k])
+    fn popt(k: i64) -> (i64, T?): (k, self.hash.get(k))
+    fn list() -> [T]: self.hash.values()
+    fn pairs() -> [(i64, T)]:
+        var out: [(i64, T)] = []
+        for k in self.hash.keys(): out.push((k, self.hash[k]))
+        out
+    fn opair(k: i64) -> (i64, T)?:
+        if self.hash.has(k): Some((k, self.hash[k])) else: None
+    fn rpair(k: i64) -> Result<(i64, T), text>:
+        if self.hash.has(k): Ok((k, self.hash[k])) else: Err("no")
+    fn lres(k: i64) -> Result<[T], text>: Ok([self.hash[k]])
+    fn cell(k: i64) -> Cell<T>: Cell(held: self.hash[k])
+    fn boxed(k: i64) -> Box<T>: Box(v: self.hash[k], n: 5)
+    fn find(f: fn(i64) -> bool) -> T?:
+        for k in self.hash.keys():
+            if f(k): return self.hash.get(k)
+        None
+    fn again(k: i64) -> (i64, T): self.pair(k)
+    fn sum1(k: i64) -> T:
+        val p = self.pair(k)
+        p.1
+    fn psame(p: (i64, T)) -> (i64, T): p
+    fn csame(c: Cell<T>) -> Cell<T>: c
+"""
+
+fn program(t: text, a: text, b: text) -> text:
+    OPT_DEF + MAIN.replace("@T", t).replace("@A", a).replace("@B", b)
+
+fn wanted(a: text, b: text) -> text:
+    WANTED.replace("@A", a).replace("@B", b)
+
+val MAIN = r"""fn main():
+    val h: Dict<i64, @T> = {2: @A, 4: @B}
+    val o = Opt<@T>(hash: h)
+    val d: @T = @B
+    match o.res(2):
+        case Ok(v): print "res {v}"
+        case Err(e): print "err {e}"
+    match o.res(9):
+        case Ok(v): print "res {v}"
+        case Err(e): print "err {e}"
+    match o.er(2):
+        case Ok(v): print "ok {v}"
+        case Err(e): print "er {e}"
+    print "resu {o.res(4).unwrap()}"
+    val p = o.pair(2)
+    print "pair {p.0} {p.1} {o.pair(4).1}"
+    val (a, b) = o.two(d)
+    print "two {a} {b}"
+    val n = o.nest(2)
+    print "nest {n.0.1} {n.1}"
+    val po = o.popt(2)
+    if val pv = po.1: print "popt {pv}"
+    print "list {o.list()[0]}"
+    for (k, w) in o.pairs(): print "in {k} {w}"
+    if val op = o.opair(2): print "opair {op.1}"
+    match o.rpair(2):
+        case Ok(q): print "rpair {q.1}"
+        case Err(e): print "err {e}"
+    match o.lres(2):
+        case Ok(q): print "lres {q[0]}"
+        case Err(e): print "err {e}"
+    val c = o.cell(2)
+    print "cell {c.held} {c.get()} {c.held}"
+    val bx = o.boxed(2)
+    print "boxed {bx.v} {bx.n}"
+    print "find {o.find(\k: k == 4) ?? @A}"
+    print "again {o.again(2).1} {o.sum1(2)}"
+    print "same {o.psame((1, d)).1} {o.csame(Cell<@T>(held: d)).held}"
+"""
+
+val WANTED = r"""res @A
+err no
+er @A
+resu @B
+pair 2 @A @B
+two @B @A
+nest @A @A
+popt @A
+list @A
+in 2 @A
+in 4 @B
+opair @A
+rpair @A
+lres @A
+cell @A @A @A
+boxed @A 5
+find @B
+again @A @A
+same @B @B
+"""
+
+val NEST = r"""class Cell<T>:
+    held: T
+enum Nest<T>:
+    Leaf(v: T)
+    More(n: Nest<T>)
+    Fork(a: Nest<T>, b: Nest<T>?, n: i64)
+    Kids(xs: [Nest<T>])
+    InCell(c: Cell<T>)
+class Opt<T>:
+    hash: Dict<i64, T>
+    fn nest(k: i64) -> Nest<T>:
+        if k == 1: return Nest.More(Nest.More(Nest.Leaf(self.hash[2])))
+        if k == 2: return Nest.Fork(Nest.Leaf(self.hash[2]), Some(Nest.Leaf(self.hash[3])), 7)
+        if k == 3: return Nest.Kids([Nest.Leaf(self.hash[2]), Nest.More(Nest.Leaf(self.hash[3]))])
+        Nest.InCell(Cell(held: self.hash[2]))
+fn mk<T>(x: T) -> Nest<T>: Nest.More(Nest.More(Nest.Leaf(x)))
+fn show(n: Nest<f64>):
+    match n:
+        case Leaf(v): print "leaf {v + 1.0}"
+        case More(m): show(m)
+        case Fork(a, b, k):
+            show(a)
+            if val bb = b: show(bb)
+            print "{k}"
+        case Kids(xs):
+            for x in xs: show(x)
+        case InCell(c): print "cell {c.held + 1.0}"
+fn main():
+    val o = Opt<f64>(hash: {2: 1.5, 3: 2.25})
+    for k in 1..5: show(o.nest(k))
+    show(mk(4.5))
+"""
+
+val SLOTS = r"""enum Many<T>:
+    List(xs: [T])
+    Opt(o: T?)
+    Pair(p: (i64, T))
+    Both(a: T, b: i64)
+    BothO(a: T?, b: i64)
+class Opt<T>:
+    hash: Dict<i64, T>
+    fn many(k: i64) -> Many<T>:
+        if k == 1: return Many.List([self.hash[2]])
+        if k == 2: return Many.Opt(self.hash.get(2))
+        if k == 3: return Many.Pair((k, self.hash[2]))
+        if k == 4: return Many.Both(self.hash[2], k)
+        Many.BothO(self.hash.get(2), k)
+fn main():
+    val o = Opt<i64>(hash: {2: 40})
+    for k in 1..6:
+        match o.many(k):
+            case List(xs): print "list {xs[0]}"
+            case Opt(v): print "opt {v ?? 0}"
+            case Pair(p): print "pair {p.1}"
+            case Both(a, b): print "both {a} {b}"
+            case BothO(a, b): print "botho {a ?? 0} {b}"
+"""
+
+val RECORDS = r"""struct P:
+    x: i64
+    s: text
+class Cell<T>:
+    held: T
+class Opt<T>:
+    hash: Dict<i64, T>
+    label: text
+    fn res(k: i64) -> Result<T, text>:
+        if self.hash.has(k): Ok(self.hash[k]) else: Err("no")
+    fn pair(k: i64) -> (i64, T): (k, self.hash[k])
+    fn cell(k: i64) -> Cell<T>: Cell(held: self.hash[k])
+    fn byk(k: i64) -> Dict<i64, (i64, T)>: {k: (k, self.hash[k])}
+    fn fixed(k: i64) -> Cell<i64>: Cell(held: k)
+    fn fixp(k: i64) -> (i64, i64): (k, 7)
+    fn cells(k: i64) -> [Cell<T>]:
+        val c = Cell(held: self.hash[k])
+        [c, c]
+fn main():
+    val o = Opt<P>(hash: {2: P(x: 40, s: "ab")}, label: "l")
+    match o.res(2):
+        case Ok(p): print "{p.x} {p.s}"
+        case Err(e): print e
+    val q = o.pair(2)
+    print "{q.0} {q.1.x} {q.1.s}"
+    print "{o.cell(2).held.x}"
+    val l = Opt<[i64]>(hash: {2: [3, 40]}, label: "l")
+    match l.res(2):
+        case Ok(p): print "{p[1]}"
+        case Err(e): print e
+    print "{l.pair(2).1[1]} {l.cell(2).held[0]}"
+    val i = Opt<i64>(hash: {2: -40}, label: "l")
+    print "{i.byk(2)[2].1} {i.fixed(9).held} {i.fixp(9).0} {i.pair(2).1 + 1}"
+    val cs = i.cells(2)
+    print "{cs[0].held} {cs[1].held}"
+"""
+
+val TWO = r"""class Duo<T>:
+    p: (i64, T)
+    o: T?
+    v: T
+class Two<A, B>:
+    a: Dict<i64, A>
+    b: Dict<i64, B>
+    fn both(k: i64) -> (A, B): (self.a[k], self.b[k])
+    fn rb(k: i64, f: bool) -> Result<A, B>:
+        if f: Ok(self.a[k]) else: Err(self.b[k])
+    fn duo(k: i64) -> Duo<B>: Duo(p: (k, self.b[k]), o: self.b.get(k), v: self.b[k])
+fn main():
+    val t = Two<i64, text>(a: {1: 5}, b: {1: "x"})
+    val r = t.both(1)
+    print "{r.0} {r.1}"
+    match t.rb(1, true):
+        case Ok(v): print "{v}"
+        case Err(e): print e
+    match t.rb(1, false):
+        case Ok(v): print "{v}"
+        case Err(e): print e
+    val u = Two<f64, i64>(a: {1: 1.5}, b: {1: 40})
+    val s = u.both(1)
+    print "{s.0} {s.1}"
+    val d = u.duo(1)
+    print "{d.v}"
+    print "{d.o ?? 0}"
+    print "{d.p.1}"
+"""
+
+val NODE = r"""class Node<T>:
+    v: T
+    next: Node<T>?
+class Opt<T>:
+    hash: Dict<i64, T>
+    fn chain(a: i64, b: i64) -> Node<T>: Node(v: self.hash[a], next: Some(Node(v: self.hash[b], next: None)))
+    fn cb(f: fn(T) -> bool) -> (i64, T)?:
+        for k in self.hash.keys():
+            if f(self.hash[k]): return Some((k, self.hash[k]))
+        None
+fn main():
+    val o = Opt<i64>(hash: {1: 3, 2: 40})
+    val n = o.chain(1, 2)
+    print "{n.v}"
+    if val m = n.next: print "{m.v}"
+    if val c = o.cb(\v: v > 9): print "cb {c.0} {c.1}"
+"""
+
+describe "a T inside the result of a dictionary class method":
+    if host_os() != "linux":
+        skip("natively gives the stored values", "the link line uses Linux linker flags")
+    else:
+        it "gives the stored i64 natively":
+            expect(native_program_output(program("i64", "3", "40"), "dict_class_result_i64")).to_equal(wanted("3", "40"))
+        it "gives the stored f64 natively":
+            expect(native_program_output(program("f64", "1.5", "2.25"), "dict_class_result_f64")).to_equal(wanted("1.5", "2.25"))
+        it "gives the stored bool natively":
+            expect(native_program_output(program("bool", "true", "false"), "dict_class_result_bool")).to_equal(wanted("true", "false"))
+        it "gives the stored text natively":
+            expect(native_program_output(program("text", "\"ab\"", "\"cd\""), "dict_class_result_text")).to_equal(wanted("ab", "cd"))
+        it "gives the stored u8 natively":
+            expect(native_program_output(program("u8", "200", "7"), "dict_class_result_u8")).to_equal(wanted("200", "7"))
+        it "gives the stored u64 natively":
+            expect(native_program_output(program("u64", "9000000000000000000", "7"), "dict_class_result_u64")).to_equal(wanted("9000000000000000000", "7"))
+        it "decodes each slot of a generic enum, and an enum inside its own":
+            expect(native_program_output(NEST, "dict_class_nest")).to_equal("leaf 2.5\nleaf 2.5\nleaf 3.25\n7\nleaf 2.5\nleaf 3.25\ncell 2.5\nleaf 5.5\n")
+        it "decodes a T? slot and keeps a list and a tuple slot of a generic enum":
+            expect(native_program_output(SLOTS, "dict_class_slots")).to_equal("list 40\nopt 40\npair 40\nboth 40 4\nbotho 40 5\n")
+        it "gives a record, a list, and one object put twice into the result":
+            expect(native_program_output(RECORDS, "dict_class_records")).to_equal("40 ab\n2 40 ab\n40\n40\n40 3\n-40 9 9 -39\n-40 -40\n")
+        it "takes each of two type parameters for itself":
+            expect(native_program_output(TWO, "dict_class_two")).to_equal("5 x\n5\nx\n1.5 40\n40\n40\n40\n")
+        it "decodes a class inside its own, and with a function parameter":
+            expect(native_program_output(NODE, "dict_class_node")).to_equal("3\n40\ncb 2 40\n")
+        it "decodes for a class of another module":
+            val user = "use tmp.opts.\{Opt, Cell\}\n" + MAIN.replace("@T", "f64").replace("@A", "1.5").replace("@B", "2.25").replace("Cell<f64>", "Cell").replace("Opt<f64>(hash: h)", "Opt(hash: h)")
+            expect(native_modules_output(["tmp.opts", "tmp.user"], [OPT_DEF, user], "dict_class_imported")).to_equal(wanted("1.5", "2.25"))

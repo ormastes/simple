@@ -1,0 +1,108 @@
+#!/bin/sh
+# Read two exact queue feature declaration blobs from a trusted source-only
+# collector run. This advisory does not assign a typed or SCV gate verdict.
+set -eu
+
+refuse() {
+    printf 'release PR queue path observation incomplete: %s\n' "$1" >&2
+    exit 2
+}
+
+[ "$#" -eq 2 ] || refuse 'expected collector ready directory and private scratch parent'
+ready=$(CDPATH= cd -- "$1" && pwd -P) || refuse 'collector data missing'
+scratch=$(CDPATH= cd -- "$2" && pwd -P) || refuse 'private scratch parent missing'
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+for name in source.pack snapshot.sdn source.sdn; do
+    [ -f "$ready/$name" ] && [ -s "$ready/$name" ] && [ ! -L "$ready/$name" ] ||
+        refuse 'missing regular collector data'
+done
+[ "$(wc -c < "$ready/source.sdn")" -le 65536 ] || refuse 'source receipt exceeds its bound'
+unset GH_TOKEN GITHUB_TOKEN GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH GIT_NAMESPACE \
+    GIT_CONFIG GIT_CONFIG_SYSTEM GIT_CONFIG_GLOBAL GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS \
+    HOST_SHS_LOADED SIMPLE_HOST_FIXTURE _host_dry SIMPLE_HOST_FIXTURE_UNAME_S \
+    SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_UNAME_P SIMPLE_HOST_FIXTURE_MSYSTEM SIMPLE_HOST_FIXTURE_HAVE
+export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+. "$script_dir/../lib/host.shs"
+git_bin=$(command -v git) || refuse 'Git reader unavailable'
+if [ "$(host_os)" = windows ] && [ -f "$git_bin.exe" ]; then git_bin="$git_bin.exe"; fi
+git_pin=$(host_sha256_file "$git_bin") || refuse 'cannot identify Git reader'
+
+# Read only the canonical receipt emitted by pack-release-pr-source.cjs.
+identities=$(awk '
+    function digest(key, width,    prefix, value) {
+        prefix = "  " key ": \""
+        if (index($0, prefix) != 1 || substr($0, length($0), 1) != "\"") exit 2
+        value = substr($0, length(prefix) + 1, length($0) - length(prefix) - 1)
+        if (length(value) != width || value !~ /^[0-9a-f]+$/) exit 2
+        return value
+    }
+    NR == 1 && $0 != "release_pr_source:" { exit 2 }
+    NR == 2 && $0 != "  schema: simple-release-pr-source-v1" { exit 2 }
+    NR == 3 && $0 != "  scope: git-data-only" { exit 2 }
+    NR == 4 && $0 != "  execution: none" { exit 2 }
+    NR == 5 { print digest("candidate_sha", 40) }
+    NR == 6 { print digest("tree_sha", 40) }
+    NR == 7 { print digest("base_sha", 40) }
+    NR == 8 { print digest("head_sha", 40) }
+    NR == 9 { print digest("snapshot_sha256", 64) }
+    NR == 10 { print digest("pack_sha256", 64) }
+    NR == 11 { print digest("git_sha256", 64) }
+    END { if (NR != 11) exit 2 }
+' "$ready/source.sdn") || refuse 'invalid collector source receipt'
+# Each parsed word is a fixed-width lowercase hex digest.
+set -- $identities
+[ "$#" -eq 7 ] && [ "$7" = "$git_pin" ] || refuse 'collector Git identity differs from the reader'
+candidate=$1 candidate_tree=$2 base=$3 head=$4
+
+work=$(mktemp -d "$scratch/queue-path-observation.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+node "$script_dir/materialize-release-pr-source.cjs" \
+    --git "$git_bin" --git-sha256 "$git_pin" \
+    --snapshot "$ready/snapshot.sdn" --snapshot-sha256 "$5" \
+    --pack "$ready/source.pack" --pack-sha256 "$6" \
+    --parent-boundary "$base" --parent-boundary "$head" --output "$work/imported" >&2 ||
+    refuse 'collector data could not be materialized'
+repo="$work/imported/ready/repo.git"
+workspace_pin=$(host_sha256_file "$work/imported/ready/workspace.sdn") ||
+    refuse 'could not pin the materializer receipt'
+
+read_git() {
+    "$git_bin" --git-dir="$repo" -c protocol.allow=never "$@"
+}
+registry_path=config/traceability/namespaces.sdn
+base_registry=$(read_git ls-tree "$base" -- "$registry_path") || refuse 'cannot read BASE namespace registry'
+case "$base_registry" in '100644 blob '*|'100755 blob '*) ;; *) refuse 'BASE namespace registry is not regular' ;; esac
+candidate_registry=$(read_git ls-tree "$candidate" -- "$registry_path") ||
+    refuse 'cannot read candidate namespace registry'
+[ "$base_registry" = "$candidate_registry" ] || refuse 'candidate namespace registry differs from BASE'
+
+# Restrict this advisory to the one preexisting queue namespace and its
+# current declaration. Candidate policy may not widen the read scope.
+registry_size=$(read_git cat-file -s "$base:$registry_path") || refuse 'cannot read BASE namespace size'
+[ "$registry_size" -le 65536 ] || refuse 'BASE namespace registry exceeds its bound'
+read_git show "$base:$registry_path" > "$work/namespaces.sdn" || refuse 'cannot read BASE namespace bytes'
+. "$script_dir/trace-queue-anchors.shs"
+declaration=$(awk -F ',' -v expected="$queue_decl" '
+    function trim(s) { sub(/^[[:blank:]]+/, "", s); sub(/[[:blank:]]+$/, "", s); return s }
+    $0 == "schema: \"simple.trace-namespaces/v1\"" { schema++ }
+    $0 == "namespaces |namespace_id, feature_key, owner, declaration_path, prefix_code, delegated_roots|" { header++; next }
+    trim($1) == "queue_ctrl" {
+        if (header != 1 || NF != 6 || trim($2) != "queue_ctrl_pilot" ||
+            trim($3) != "queue-ctrl-team" || trim($4) != expected || trim($5) != "QUEUE") exit 2
+        rows++; print trim($4)
+    }
+    END { if (schema != 1 || header != 1 || rows != 1) exit 2 }
+' "$work/namespaces.sdn") || refuse 'BASE queue declaration scope is unavailable'
+base_tree=$(read_git rev-parse --verify --end-of-options "$base^{tree}") || refuse 'cannot freeze BASE tree'
+observe() {
+    sh "$script_dir/trace-enforce-gate.shs" --repo "$repo" \
+        --workspace-receipt-sha256 "$workspace_pin" --reader-git-sha256 "$git_pin" \
+        --feature-path-references "$1" "$2" "$declaration"
+}
+observe "$base" "$base_tree" > "$work/base.sdn" || refuse 'BASE queue observation failed'
+observe "$candidate" "$candidate_tree" > "$work/candidate.sdn" || refuse 'candidate queue observation failed'
+printf 'Queue feature paths in protected BASE (data only)\n'
+cat "$work/base.sdn"
+printf 'Queue feature paths in the official PR candidate (data only)\n'
+cat "$work/candidate.sdn"

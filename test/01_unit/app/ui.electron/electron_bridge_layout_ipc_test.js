@@ -5,7 +5,6 @@ const path = require('path');
 const vm = require('vm');
 
 const { electronWmInitScript } = require('../../../../src/app/ui.electron/bridge.js');
-const { renderEnvelopeScript } = require('../../../../src/app/ui.electron/bridge_envelopes.js');
 
 // 1. bridge.js: #wm-desktop must allow pointer pass-through while .wm-window accepts events.
 {
@@ -20,117 +19,7 @@ const { renderEnvelopeScript } = require('../../../../src/app/ui.electron/bridge
   );
 }
 
-// 2. bridge_envelopes.js: renderEnvelopeScript preserves focus, selection, window scroll, and per-id scrollTop.
-{
-  const script = renderEnvelopeScript({
-    target: 'electron',
-    surface_id: 'main',
-    width: 1280,
-    height: 720,
-    css: '.widget-tabs{display:flex}',
-    body_html: '<div id="scroll_area"></div><input id="search_input" value="hello" />'
-  });
-
-  let focusCalls = [];
-  let selectionCalls = [];
-  let windowScrollCalls = [];
-  let dispatchedEvents = [];
-
-  const oldInput = {
-    id: 'search_input',
-    tagName: 'INPUT',
-    selectionStart: 2,
-    selectionEnd: 5
-  };
-  const oldScroll = {
-    id: 'scroll_area',
-    scrollTop: 140
-  };
-  const newInput = {
-    id: 'search_input',
-    tagName: 'INPUT',
-    focus() {
-      focusCalls.push(this.id);
-    },
-    setSelectionRange(start, end) {
-      selectionCalls.push([start, end]);
-    }
-  };
-  const newScroll = {
-    id: 'scroll_area',
-    scrollTop: 0
-  };
-
-  let innerHtmlAssigned = false;
-  const appEl = {
-    id: 'app',
-    scrollTop: 48,
-    querySelectorAll(selector) {
-      assert.strictEqual(selector, '[id]');
-      return innerHtmlAssigned ? [] : [oldScroll, oldInput];
-    },
-    set innerHTML(val) {
-      innerHtmlAssigned = true;
-      this._html = val;
-    },
-    get innerHTML() {
-      return this._html || '';
-    }
-  };
-
-  const styleEl = { id: 'simple-server-css', textContent: '' };
-  let styleAttached = false;
-
-  const sandbox = {
-    JSON,
-    Object,
-    CustomEvent: function CustomEvent(name, opts) {
-      this.type = name;
-      this.detail = opts ? opts.detail : undefined;
-    },
-    document: {
-      activeElement: oldInput,
-      head: {
-        appendChild(node) {
-          if (node === styleEl) styleAttached = true;
-        }
-      },
-      body: { innerHTML: '' },
-      createElement(tag) {
-        assert.strictEqual(tag, 'style');
-        return styleEl;
-      },
-      getElementById(id) {
-        if (id === 'simple-server-css') return styleAttached ? styleEl : null;
-        if (id === 'app') return appEl;
-        if (id === 'search_input') return innerHtmlAssigned ? newInput : oldInput;
-        if (id === 'scroll_area') return innerHtmlAssigned ? newScroll : oldScroll;
-        return null;
-      }
-    },
-    window: {
-      scrollX: 12,
-      scrollY: 220,
-      scrollTo(x, y) {
-        windowScrollCalls.push([x, y]);
-      },
-      dispatchEvent(ev) {
-        dispatchedEvents.push(ev);
-      }
-    }
-  };
-
-  vm.runInNewContext(script, sandbox);
-
-  assert.strictEqual(innerHtmlAssigned, true);
-  assert.strictEqual(appEl.scrollTop, 48);
-  assert.strictEqual(newScroll.scrollTop, 140);
-  assert.deepStrictEqual(windowScrollCalls, [[12, 220]]);
-  assert.deepStrictEqual(focusCalls, ['search_input']);
-  assert.deepStrictEqual(selectionCalls, [[2, 5]]);
-  assert.strictEqual(dispatchedEvents.length, 1);
-  assert.strictEqual(dispatchedEvents[0].type, 'simple-render');
-}
+// 2. Focus, selection and scroll across renders: electron_page_morph_test.js (real page).
 
 // 3. preload.js: action/list/select/input/focusin/keydown routing.
 {

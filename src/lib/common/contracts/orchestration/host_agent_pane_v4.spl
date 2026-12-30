@@ -73,12 +73,20 @@ pub fn host_agent_pane_lease_v4(operation_id: text, epoch: i64, attach_digest: t
 
 # Shape bounds of a pane Write before it reaches the native leaf (H-37): 1 <= maximum <= 4096 bytes taken from
 # `data` at `offset` (0 <= offset < data length), attempt >= 1. Partial accept is decided natively.
+fn pane_write_token_valid_v4(value: text) -> bool:
+    if value.byte_len() == 0 or value.byte_len() > 256: return false
+    for idx in 0..value.byte_len():
+        val byte = value.byte_at(idx) as i64
+        if byte < 32 or byte == 127: return false
+    true
+
 pub fn host_agent_pane_write_check_v4(write: HostAgentPaneWriteV4) -> Result<HostAgentPaneWriteV4, text>:
     if write.maximum < 1 or write.maximum > HOST_AGENT_PANE_WRITE_MAX_V4: return Err("attach-pane-write-maximum")
+    if write.data.byte_len() > HOST_AGENT_PANE_WRITE_MAX_V4 * 16: return Err("attach-pane-write-data-bound")
     if write.offset < 0 or write.offset >= write.data.byte_len(): return Err("attach-pane-write-offset")
     if write.attempt < 1: return Err("attach-pane-write-attempt")
     if write.write_id < 1: return Err("attach-pane-write-id")
-    if write.principal.byte_len() == 0 or write.nonce.byte_len() == 0:
+    if not pane_write_token_valid_v4(write.principal) or not pane_write_token_valid_v4(write.nonce):
         return Err("attach-pane-write-principal")
     Ok(write)
 
@@ -134,6 +142,11 @@ pub fn host_agent_pane_write_replay_v4(record: HostAgentPaneWriteRecordV4) -> Ho
 # Appends the outcome of a Write whose native write was attempted; the record with the smallest id is evicted past the bound.
 pub fn host_agent_pane_write_record_v4(ledger: HostAgentPaneWriteLedgerV4, write: HostAgentPaneWriteV4,
         result: HostAgentPaneIoResultV4) -> HostAgentPaneWriteLedgerV4:
+    if ledger.floor < 0 or write.write_id < 1 or write.write_id <= ledger.floor:
+        return ledger
+    for existing in ledger.records:
+        if existing.write_id == write.write_id:
+            return ledger
     var records = ledger.records
     var floor = ledger.floor
     records.push(HostAgentPaneWriteRecordV4(write_id: write.write_id, digest: host_agent_pane_write_digest_v4(write),

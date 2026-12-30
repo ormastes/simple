@@ -1,0 +1,94 @@
+use std.spec.{describe, it, expect}
+use app.llm_runtime.control_cli.{llm_runtime_control_cli_options, llm_runtime_control_cli_response}
+use app.llm_runtime.manifest.{LlmRuntimeAdapter, llm_runtime_manifest, llm_runtime_manifest_from_file, llm_runtime_manifest_with_backend}
+use app.llm_runtime.probe.{llm_runtime_probe_manifest_with_torch_status}
+use app.llm_runtime.live_chat_probe.{llm_runtime_probe_vllm_chat_response}
+use app.llm_runtime.live_models_probe.{llm_runtime_probe_vllm_models_response}
+use app.llm_runtime.live_request_plan.{llm_runtime_vllm_models_request_plan}
+use app.llm_runtime.serve_plan.{llm_runtime_static_serve_plan}
+use app.llm_runtime.serve_lifecycle.{llm_runtime_start_vllm_serve, llm_runtime_vllm_serve_lifecycle_from_pid}
+use app.llm_runtime.serve_readiness.{LlmRuntimeServeReadinessPolicy, llm_runtime_vllm_serve_readiness_from_sequences}
+use app.llm_runtime.live_transport.{LlmRuntimeLiveTransportResult}
+
+describe "llm_runtime hardening":
+    it "strips only leading option prefix in control_cli":
+        val opts = llm_runtime_control_cli_options([
+            "llm-runtime-control",
+            "--action=action=probe",
+            "--endpoint=https://example.com/?endpoint=v1",
+            "--base-model=base-model=1"
+        ])
+        expect(opts.action).to_equal("action=probe")
+        expect(opts.endpoint).to_equal("https://example.com/?endpoint=v1")
+        expect(opts.base_model).to_equal("base-model=1")
+
+    it "rejects CRLF, control chars, and empty host in endpoints":
+        val r_crlf = llm_runtime_control_cli_response([
+            "llm-runtime-control", "--action", "preflight",
+            "--base-model", "m", "--endpoint", "http://127.0.0.1:8000\r\nX-Injected: 1",
+            "--vllm-available", "--gpu-available"
+        ])
+        expect(r_crlf).to_contain("\"reason\":\"invalid_endpoint\"")
+        val r_empty = llm_runtime_control_cli_response([
+            "llm-runtime-control", "--action", "preflight",
+            "--base-model", "m", "--endpoint", "http:///v1",
+            "--vllm-available", "--gpu-available"
+        ])
+        expect(r_empty).to_contain("\"reason\":\"invalid_endpoint\"")
+
+    it "parses escaped quotes and JSON whitespace in chat and models probes":
+        val manifest = llm_runtime_manifest("base-model", "http://127.0.0.1:8000/v1", "", [], "disabled")
+        val lb = r"{"
+        val rb = r"}"
+        val chat_body = lb + "\"choices\":[" + lb + "\"message\":" + lb + "\"role\":\"assistant\",\"content\":\"hi \\\"world\\\"\"" + rb + ",\"finish_reason\":\"stop\"" + rb + "]" + rb
+        val chat_res = llm_runtime_probe_vllm_chat_response(manifest, 200, chat_body)
+        expect(chat_res.status).to_equal("ready")
+        expect(chat_res.content_status).to_equal("present")
+        expect(chat_res.finish_reason_status).to_equal("stop")
+        val models_body = lb + "\"data\":[" + lb + "\"id\":\"other\\\"x\"" + rb + "," + lb + "\"id\":\"base-model\"" + rb + "]" + rb
+        val models_res = llm_runtime_probe_vllm_models_response(manifest, 200, models_body)
+        expect(models_res.status).to_equal("ready")
+        expect(models_res.model_count).to_equal(2)
+
+    it "redacts only authority userinfo in request plan url preview":
+        val m_pw_at = llm_runtime_manifest("m", "http://user:p@ss@127.0.0.1:8000/v1", "", [], "disabled")
+        val p1 = llm_runtime_vllm_models_request_plan(m_pw_at)
+        expect(p1.url_preview).to_equal("http://127.0.0.1:8000/v1/models")
+        val m_path_at = llm_runtime_manifest("m", "https://example.com/@org/v1", "", [], "disabled")
+        val p2 = llm_runtime_vllm_models_request_plan(m_path_at)
+        expect(p2.url_preview).to_equal("https://example.com/@org/v1/models")
+
+    it "rejects unsafe serve arguments and NUL paths":
+        val m_flag = llm_runtime_manifest("--bad-flag", "http://127.0.0.1:8000/v1", "", [], "disabled")
+        val sp = llm_runtime_static_serve_plan(m_flag)
+        expect(sp.status).to_equal("missing")
+        expect(sp.reason).to_equal("invalid_base_model")
+        val started = llm_runtime_start_vllm_serve(m_flag)
+        expect(started.status).to_equal("not_started")
+        val m_adapter = llm_runtime_manifest("base-model", "http://127.0.0.1:8000/v1", "", [LlmRuntimeAdapter(name: "a,b=c", path: "Cargo.toml")], "disabled")
+        val ap = llm_runtime_static_serve_plan(m_adapter)
+        expect(ap.status).to_equal("missing")
+        expect(ap.reason).to_equal("invalid_adapter_entry")
+        val m_mem = llm_runtime_manifest_with_backend("sglang", "base-model", "http://127.0.0.1:8000/v1", "", [], "disabled", 0, 0, "--inject")
+        val mp = llm_runtime_static_serve_plan(m_mem)
+        expect(mp.status).to_equal("missing")
+        expect(mp.reason).to_equal("invalid_memory_fraction")
+        val m_nul = llm_runtime_manifest_from_file("bad\0path")
+        expect(m_nul.base_model).to_equal("")
+        val m_probe_nul = llm_runtime_manifest("base-model", "http://127.0.0.1:8000/v1", "bad\0tpl", [], "disabled")
+        val pr = llm_runtime_probe_manifest_with_torch_status(m_probe_nul, "ready")
+        expect(pr.chat_template_status).to_equal("missing")
+
+    it "caps readiness polling attempts to upper bound":
+        val manifest = llm_runtime_manifest("base-model", "http://127.0.0.1:8000/v1", "", [], "disabled")
+        val lifecycle = llm_runtime_vllm_serve_lifecycle_from_pid(123, "vllm serve redacted")
+        val policy = LlmRuntimeServeReadinessPolicy(
+            max_attempts: 999999999,
+            poll_interval_ms: 0,
+            stop_on_timeout: false,
+            stop_on_terminal_probe: false,
+            require_process_running_before_probe: true
+        )
+        val run = llm_runtime_vllm_serve_readiness_from_sequences(manifest, lifecycle, [], [], policy)
+        expect(run.attempts).to_equal(1000)
+        expect(run.reason).to_equal("readiness_timeout")

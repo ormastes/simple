@@ -1,5 +1,7 @@
 /* Real core-C provider regression for Draw IR allocation evidence.
  * Link against the canonical core-C runtime sources/defines, with no stubs. */
+#include <sys/wait.h>
+#include <unistd.h>
 #include "runtime.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +13,13 @@
         return 1; \
     } \
 } while (0)
+
+static int array_new_max_stops(void) {
+    pid_t child = fork();
+    if (child == 0) { rt_array_new(INT64_MAX); _exit(3); }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1;
+}
 
 int main(void) {
     int checks = 0;
@@ -55,7 +64,7 @@ int main(void) {
     for (int i = 0; i < 512; i++) rt_array_free(many[i]);
     CHECK(rt_heap_alloc_count() == before + 514);
     CHECK(rt_heap_array_capacity_bytes() == capacity);
-    CHECK(rt_array_new(INT64_MAX) == NULL); /* Invalid capacity is rejected before allocation. */
+    CHECK(array_new_max_stops()); /* No allocator can serve it. */
     CHECK(rt_heap_alloc_count() == before + 514);
     CHECK(rt_heap_array_capacity_bytes() == capacity);
     if (checks != 745) {

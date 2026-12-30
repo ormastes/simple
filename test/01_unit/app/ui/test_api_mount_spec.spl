@@ -19,7 +19,7 @@ use std.spec.{describe, it, expect}
 use common.ui.builder.{column, text_widget, build_tree}
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.widget.{UIEvent}
-use app.ui.test_api.mount.{TEST_API_PREFIX, test_api_matches, dispatch_test_api, format_http_response, dispatch_and_format}
+use app.ui.test_api.mount.{TEST_API_PREFIX, test_api_matches, dispatch_test_api, format_http_response, dispatch_and_format, test_api_request_refusal, test_api_open_refusal, test_api_refused_response}
 
 
 fn _trivial_session() -> UISession:
@@ -114,3 +114,26 @@ describe "test_api_mount":
         )
         expect(encoded).to_start_with("HTTP/1.1 200 OK")
         expect(encoded).to_contain("\"ready\":true")
+
+describe "test API guard in front of the handler":
+    it "answers loopback names only, with or without a port":
+        for host in ["127.0.0.1", "127.0.0.1:3000", "localhost:8080", "LOCALHOST", "[::1]", "[::1]:3000"]:
+            expect("{host} {test_api_request_refusal(\"Host: \" + host + \"\\n\", [])}").to_equal("{host} ")
+        for host in ["evil.example", "127.0.0.1.evil.example:3000", "192.0.2.10:3000", "localhost:80@evil.example:80", ""]:
+            expect("{host} {test_api_request_refusal(\"Host: \" + host + \"\\n\", [])}").to_equal("{host} forbidden_host")
+        expect(test_api_request_refusal("Accept: */*\n", [])).to_equal("forbidden_host")
+        expect(test_api_request_refusal("Host: localhost\nHost: localhost\n", [])).to_equal("forbidden_host")
+        expect(test_api_request_refusal("Host: 192.0.2.10:3000\n", ["192.0.2.10:3000"])).to_equal("")
+
+    it "refuses whatever a web page sends":
+        expect(test_api_request_refusal("Host: localhost\nOrigin: http://localhost\n", [])).to_equal("forbidden_origin")
+        expect(test_api_request_refusal("Host: localhost\norigin: null\n", [])).to_equal("forbidden_origin")
+        for site in ["cross-site", "same-site", "Same-Site", "other"]:
+            expect("{site} {test_api_request_refusal(\"Host: localhost\\nSec-Fetch-Site: \" + site + \"\\n\", [])}").to_equal("{site} forbidden_origin")
+        for site in ["none", "same-origin"]:
+            expect("{site} {test_api_request_refusal(\"Host: localhost\\nSec-Fetch-Site: \" + site + \"\\n\", [])}").to_equal("{site} ")
+
+    it "stays off on a host without a login that listens on the network":
+        expect(test_api_open_refusal("Host: localhost\n", "0.0.0.0:3000")).to_equal("test_api_needs_loopback")
+        expect(test_api_open_refusal("Host: localhost\n", "127.0.0.1:3000")).to_equal("")
+        expect(test_api_refused_response("forbidden_host")).to_start_with("HTTP/1.1 403 Forbidden")

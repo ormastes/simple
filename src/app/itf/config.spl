@@ -4,7 +4,10 @@
 # Auth:   ~/.config/devhub/auth.sdn
 
 use std.nogc_sync_mut.env.{env_get, env_has}
-use std.nogc_sync_mut.file_system.file_ops.{file_write_text, file_exists}
+use std.nogc_sync_mut.file_system.file_ops.{file_write_text, file_exists, file_rename, file_delete}
+use std.nogc_sync_mut.file_system.permissions.{file_set_mode}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable}
 use std.json.{json_parse, json_object_get, json_serialize}
 use app.itf.errors.{ItfError}
@@ -113,24 +116,42 @@ fn _apply_config_value(config: ItfConfig, section: text, key: text, value: text)
             config
 
 
+fn _itf_cfg_has_ctl(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _itf_cfg_write_atomic(path: text, content: text, private_mode: bool) -> bool:
+    val tmp_path = "{path}.tmp.{getpid()}.{time_now_nanos()}"
+    if not file_write_text(tmp_path, content):
+        return false
+    if private_mode:
+        if not file_set_mode(tmp_path, 384):
+            file_delete(tmp_path)
+            return false
+    if not file_rename(tmp_path, path):
+        file_delete(tmp_path)
+        return false
+    true
+
 fn save_config(config: ItfConfig) -> bool:
-    """Save config to SDN file."""
-    val dir = config_dir()
+    """Save config to SDN file atomically."""
+    if (_itf_cfg_has_ctl(config.confluence_url) or _itf_cfg_has_ctl(config.confluence_user) or
+        _itf_cfg_has_ctl(config.confluence_default_space) or _itf_cfg_has_ctl(config.jira_url) or
+        _itf_cfg_has_ctl(config.jira_acli_path) or _itf_cfg_has_ctl(config.default_output) or
+        _itf_cfg_has_ctl(config.color_mode) or _itf_cfg_has_ctl(config.editor_override) or
+        _itf_cfg_has_ctl(config.pager_override)):
+        return false
     val content = "# ITF Configuration\n\nconfluence:\n    url: {config.confluence_url}\n    user: {config.confluence_user}\n    default_space: {config.confluence_default_space}\n\njira:\n    url: {config.jira_url}\n    acli_path: {config.jira_acli_path}\n\noutput:\n    format: {config.default_output}\n    color: {config.color_mode}\n\neditor: {config.editor_override}\npager: {config.pager_override}\n"
-    file_write_text(config_path(), content)
+    _itf_cfg_write_atomic(config_path(), content, false)
 
 
-fn load_auth_token(provider: text) -> text:
-    """Load auth token for a provider (confluence, jira, bitbucket, minio, outlook)."""
+fn _load_all_auth_tokens() -> Dict<text, text>:
+    var tokens: Dict<text, text> = {}
     val path = auth_path()
     if not file_exists(path):
-        return ""
-
+        return tokens
     val content = file_read_nullable(path)
     if content.is_none():
-        return ""
-
-    # Simple SDN parsing for auth tokens
+        return tokens
     var section = ""
     val lines = content.split("\n")
     for line in lines:
@@ -139,14 +160,19 @@ fn load_auth_token(provider: text) -> text:
             pass_dn
         else if trimmed.ends_with(":") and not trimmed.contains(" "):
             section = trimmed.replace(":", "")
-        else if section == provider and trimmed.starts_with("token:"):
+        else if section != "" and trimmed.starts_with("token:"):
             val token = trimmed.split(":", 2)[1].trim()
-            # Strip surrounding quotes if present
-            if token.starts_with("\"") and token.ends_with("\""):
-                return token[1:token.len() - 1]
-            return token
+            if token.starts_with("\"") and token.ends_with("\"") and token.len() >= 2:
+                tokens[section] = token[1:token.len() - 1]
+            else:
+                tokens[section] = token
+    tokens
 
-    ""
+
+fn load_auth_token(provider: text) -> text:
+    """Load auth token for a provider (confluence, jira, bitbucket, minio, outlook)."""
+    val tokens = _load_all_auth_tokens()
+    tokens.get(provider) ?? ""
 
 
 fn save_auth_token(provider: text, token: text) -> bool:
@@ -154,14 +180,19 @@ fn save_auth_token(provider: text, token: text) -> bool:
 
     Known providers: confluence, jira, bitbucket, minio, outlook.
     """
+    if _itf_cfg_has_ctl(provider) or provider.contains(":") or provider.contains(" "):
+        return false
+    if _itf_cfg_has_ctl(token) or token.contains("\""):
+        return false
     val path = auth_path()
+    val existing = _load_all_auth_tokens()
     val known = ["confluence", "jira", "bitbucket", "minio", "outlook"]
-    var content = "# ITF Auth Tokens (do not share)\n\n"
+    var fragments: [text] = ["# ITF Auth Tokens (do not share)\n\n"]
     for p in known:
-        val tok = if p == provider: token else: load_auth_token(p)
+        val tok = if p == provider: token else: (existing.get(p) ?? "")
         if tok != "":
-            content = content + "{p}:\n    token: \"{tok}\"\n\n"
-    file_write_text(path, content)
+            fragments.push("{p}:\n    token: \"{tok}\"\n\n")
+    _itf_cfg_write_atomic(path, fragments.join(""), true)
 
 
 fn resolve_editor(config: ItfConfig) -> text:

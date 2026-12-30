@@ -2,7 +2,9 @@
 
 Date: 2026-08-23
 Lane: spectriage-1
-Status: OPEN — reclassification recorded; no spec deleted, no spec weakened
+Status: OPEN (reopened 2026-12-23, vpclean-l1). resolve_flat_methods does not exist; the owner-mutation spec passes again. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+Previous status: OPEN — reclassification recorded; no spec deleted, no spec weakened
 Engine: Rust seed `bin/release/x86_64-unknown-linux-gnu/simple`, 60650360 bytes, 2026-08-23 04:47
 
 ## The claim being refuted

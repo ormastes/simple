@@ -1,0 +1,40 @@
+# Purpose and audience: unit spec for device approval route semantics (D2 step g).
+# @req REQ-SSOD-D2-DEVICE-APPROVE
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.security.sso.device_flow_v1.{DeviceFlowStoreV1}
+use app.ssod.service.{
+    SSOD_DEVICE_APPROVE_PATH_V1, ssod_device_approve_throttle_v1, ssod_device_approve_key_v1,
+    ssod_device_approve_code_valid
+}
+
+describe "ssod device approval helpers (D2 step g)":
+    it "exposes POST /ssod/v1/device/approve and validates user_code length":
+        expect(SSOD_DEVICE_APPROVE_PATH_V1).to_equal("/ssod/v1/device/approve")
+        expect(ssod_device_approve_code_valid("")).to_equal(false)
+        expect(ssod_device_approve_code_valid("ABCD-EFGH")).to_equal(true)
+        expect(ssod_device_approve_code_valid("A".repeat(40))).to_equal(false)
+
+    it "throttles repeated wrong user codes per principal and peer":
+        var throttle = ssod_device_approve_throttle_v1()
+        val key = ssod_device_approve_key_v1("alice", "203.0.113.5:1234")
+        expect(throttle.delay_ms(key, key, 1000)).to_equal(0)
+        throttle.record(key, key, false, 1000)
+        expect(throttle.delay_ms(key, key, 1100) != 0).to_equal(true)
+        # Another principal is unaffected.
+        val bob_key = ssod_device_approve_key_v1("bob", "203.0.113.5:1234")
+        expect(throttle.delay_ms(bob_key, bob_key, 1100)).to_equal(0)
+        # After 5 failures, locked out for the window.
+        var t: i64 = 2000
+        for _i in 0..5:
+            throttle.record(key, key, false, t)
+            t = t + 1000
+        expect(throttle.delay_ms(key, key, t) != 0).to_equal(true)
+
+    it "approves a valid pending user code and refuses reuse":
+        var flow = DeviceFlowStoreV1.new()
+        val opened = flow.begin_device_authorization("cli", "openid", "https://sso.local.lan", 1000, 600, "203.0.113.5").unwrap()
+        expect(flow.approve_user_code("BAD0-CODE", "alice", 1001).is_err()).to_equal(true)
+        expect(flow.approve_user_code(opened.user_code, "alice", 1002).is_ok()).to_equal(true)
+        expect(flow.approve_user_code(opened.user_code, "alice", 1003).is_err()).to_equal(true)
+        expect(flow.poll_device_code(opened.device_code, "cli", 1004).unwrap()).to_equal("alice")

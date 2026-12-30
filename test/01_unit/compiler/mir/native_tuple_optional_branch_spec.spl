@@ -1,0 +1,78 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# Reproducer and prevention spec for:
+# doc/08_tracking/bug/db/native_tuple_optional_member_from_branch_is_address_2026-12-25.sdn
+# Tuple literals carrying an Optional member alongside a non-literal scalar
+# expression (e.g. `o.1 + 1`) dropped their remembered HirTypeKind.Tuple, so
+# `o.0 ?? "none"` printed a raw text address instead of the string.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val LOOP_BRANCH_OPT = """fn main() -> i64:
+    val none_text: text? = None
+    var o = (none_text, 0)
+    for x in ["a", "b"]:
+        o = (if o.0 == None: Some(x) else: o.0, o.1 + 1)
+    print "looptupopt {o.0 ?? "none"} {o.1}"
+    val t = (none_text, 1)
+    print "plain {t.0 ?? "none"}"
+    val u = (Some("q"), 1)
+    print "some {u.0 ?? "none"}"
+    0
+"""
+
+val FOLD_BRANCH_OPT = """fn main() -> i64:
+    val none_text: text? = None
+    val r = ["a", "b"].fold((none_text, 0), \a, x: (if a.0 == None: Some(x) else: a.0, a.1 + 1))
+    print "foldtupopt {r.0 ?? "none"} {r.1}"
+    0
+"""
+
+val LET_OPT_BINOP = """fn main() -> i64:
+    val none_text: text? = None
+    var o = (none_text, 0)
+    for x in ["a", "b"]:
+        val opt: text? = if o.0 == None: Some(x) else: o.0
+        o = (opt, o.1 + 1)
+    print "letopt {o.0 ?? "none"} {o.1}"
+    0
+"""
+
+val PLAIN_INT_TUPLE = """fn main() -> i64:
+    var p = (1, 2)
+    for i in [3, 4]:
+        p = (p.0 + i, p.1 * i)
+    print "ints {p.0} {p.1}"
+    0
+"""
+
+val OPT_AND_NIL_TUPLE = """fn main() -> i64:
+    val t = (Some("a"), nil)
+    val is_nil = if t.1 == nil: "yes" else: "no"
+    val f: fn(i64) -> i64 = \x: x + 1
+    val c = (Some("a"), f)
+    print "nilcheck {is_nil} {c.1(41)}"
+    0
+"""
+
+describe "native tuple with optional member and sibling expression":
+    if host_os() == "linux":
+        it "prints text instead of address for optional member from if expression in loop":
+            val out = native_program_output(LOOP_BRANCH_OPT, "tuple_opt_branch_loop")
+            expect(out).to_equal("looptupopt a 2\nplain none\nsome q\n")
+
+        it "preserves optional member type across let binding with sibling binary op":
+            val out = native_program_output(LET_OPT_BINOP, "tuple_opt_branch_let")
+            expect(out).to_equal("letopt a 2\n")
+
+        it "preserves optional member type in fold accumulator tuple":
+            val out = native_program_output(FOLD_BRANCH_OPT, "tuple_opt_branch_fold")
+            expect(out).to_equal("foldtupopt a 2\n")
+
+        it "keeps plain integer tuples working unchanged":
+            val out = native_program_output(PLAIN_INT_TUPLE, "tuple_opt_branch_ints")
+            expect(out).to_equal("ints 8 24\n")
+
+        it "does not mis-type sibling nil or closure as i64 alongside an optional member":
+            val out = native_program_output(OPT_AND_NIL_TUPLE, "tuple_opt_branch_nil")
+            expect(out).to_equal("nilcheck yes 42\n")

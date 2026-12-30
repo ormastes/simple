@@ -1,0 +1,132 @@
+#!/bin/sh
+# A reused object must follow what ANOTHER module put into it.
+#
+# native-build reuses the object of a module whose key did not change. An aspect
+# rule in module a is woven into module b, which does not import a; the generic
+# body, the default argument, the small function and the constant of module d end
+# up in its importer e. b and e are never edited here: when they are reused
+# wrongly, the program prints the old text. Module f has nothing to do with the
+# edits: while the program has a rule it must stay cached, or the check has proven
+# nothing. (The first rule and the removal of the last one change every key.)
+#
+# Usage: sh scripts/check/check-native-object-rules.shs [--selftest]
+#   SIMPLE_NATIVE_BUILD  the command, default "bin/simple native-build"; see
+#                        check-native-object-reuse.shs for the seed (about 60 min)
+#   REUSE_ROUTES=1       one route (0 worker per file, 1 in process)
+#   SIMPLE_NATIVE_BUILD_CACHE_DIR  is followed as the compiler follows it
+# Who runs it: the session that finishes a Phase 3 build, once per binary, with
+# SIMPLE_NATIVE_BUILD set to that binary (it is in the after-Phase-3 list of the
+# release handover, stage3-plan.md). No workflow does: a run takes minutes and
+# needs a self-hosted compiler. Pushes run only --selftest.
+# Exit: 0 PASS, 1 FAIL, 2 ERROR (a build failed, no route, no objects seen)
+set -u
+nap=1
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+
+# rule <function pattern> <advice name> <form> <advice text>; no argument, no rule
+rule() {
+    printf 'pub fn touch():\n    pass_dn\n' > "$src/a.spl"
+    [ $# -eq 0 ] || printf '\npub fn %s():\n    print "%s"\n\non pc{ execution(* %s(..)) } use %s %s priority 50\n' \
+        "$2" "$4" "$1" "$2" "$3" >> "$src/a.spl"
+}
+
+# imported <generic text> <default> <small function> <constant>
+imported() {
+    printf 'pub val LIMIT: i64 = %s\n\npub fn pick<T>(x: T) -> text:\n    "%s{x}"\n\npub fn scaled(x: i64, k: i64 = %s) -> i64:\n    x * k\n\npub fn tiny(x: i64) -> i64:\n    x + %s\n' \
+        "$4" "$1" "$2" "$3" > "$src/d.spl"
+}
+
+# build <step> <expected output, lines joined by a blank> [cached: module f must not be compiled]
+build() {
+    rm -f "$out/main"; : > "$out/stamp"; sleep "$nap"
+    $cmd --mode one-binary --entry-closure --source "$src" --entry "$src/main.spl" \
+        --backend llvm --threads 2 -o "$out/main" > "$out/log" 2>&1 ||
+        { tail -5 "$out/log" >&2; echo "ERROR — nothing was checked (route $route: build $1 failed)"; return 2; }
+    got=$("$out/main" | tr '\n' ' ')
+    if [ "$got" = "$2 " ]; then echo "route $route: $1 ok"
+    else echo "route $route: $1 printed '$got', expected '$2 '"; bad="$bad route $route $1"; fi
+    if [ "${3:-}" = cached ] && f_objects -newer "$out/stamp"; then
+        bad="$bad route $route $1 compiled the untouched module"
+    fi
+}
+
+# Is there an object of module f? Found by the text only that module holds.
+f_objects() {
+    find "$cache" -name 'aot-*.o' "$@" -exec grep -l "$mark" {} + | grep -q .
+}
+
+measure() {
+    src=tools/zz_native_object_rules; out=$(mktemp -d) || { echo "ERROR — nothing was checked (no temporary directory)"; return 2; }
+    cache=${SIMPLE_NATIVE_BUILD_CACHE_DIR:-build/native_cache}
+    trap 'rm -rf "$src" "$out"' EXIT; trap 'exit 2' HUP INT TERM
+    mkdir -p "$src" "$cache"
+    checked=0; bad=""
+    for route in ${REUSE_ROUTES:-0 1}; do
+        export SIMPLE_DIRECT_FAST_PATH="$route"; mark="still$$r$route"
+        printf 'use .a.{touch}\nuse .b.{alpha, beta}\nuse .e.{use_d}\nuse .f.{still}\n\nfn main():\n    touch()\n    still()\n    alpha()\n    beta()\n    print use_d()\n' > "$src/main.spl"
+        printf 'pub fn alpha() -> i64:\n    print "alpha"\n    1\n\npub fn beta() -> i64:\n    print "beta"\n    2\n' > "$src/b.spl"
+        printf 'use .d.{pick, scaled, tiny, LIMIT}\n\npub fn use_d() -> text:\n    "{pick(3)} {scaled(10)} {tiny(1)} {LIMIT}"\n' > "$src/e.spl"
+        printf 'pub fn still() -> i64:\n    print "%s"\n    3\n' "$mark" > "$src/f.spl"
+        rule; imported p 2 1 9
+        build no-rule "$mark alpha beta p3 20 2 9" || return 2
+        f_objects || { echo "ERROR — nothing was checked (route $route: no object of the untouched module under $cache)"; return 2; }
+        rule 'alpha' note before one
+        build rule-added "$mark one alpha beta p3 20 2 9" || return 2
+        rule 'alpha' note before two; imported p 2 7 9
+        build advice-body-and-small-function "$mark two alpha beta p3 20 8 9" cached || return 2
+        rule '*a' mark after_success two; imported q 5 7 9
+        build rule-widened-renamed-after-and-default-and-generic "$mark alpha two beta two q3 50 8 9" cached || return 2
+        rule; imported q 5 7 4
+        build rule-removed-and-constant "$mark alpha beta q3 50 8 4" || return 2
+        checked=$((checked + 1))
+    done
+    [ "$checked" -gt 0 ] || { echo "ERROR — nothing was checked (REUSE_ROUTES names no route)"; return 2; }
+    [ -z "$bad" ] || { echo "FAIL — $checked route(s) checked, wrong output or needless compilation:$bad"; return 1; }
+    echo "PASS — $checked route(s) checked, reused objects follow the rules and imports of other modules"
+}
+
+# A compiler of fifteen lines: right, deaf to rules, deaf to imports, reusing
+# nothing, keeping its objects elsewhere, or broken. The object of b holds the rule, that of e the values of d.
+selftest() {
+    nap=0; unset SIMPLE_NATIVE_BUILD_CACHE_DIR REUSE_ROUTES
+    tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (no temporary directory)"; exit 2; }
+    trap 'rm -rf "$tmp"' EXIT
+    cat > "$tmp/cc" <<'EOF'
+#!/bin/sh
+kind=$1; shift; [ "$kind" = broken ] && exit 1
+while [ $# -gt 0 ]; do case $1 in --source) s=$2 ;; -o) o=$2 ;; esac; shift; done
+c=${SIMPLE_NATIVE_BUILD_CACHE_DIR:-build/native_cache}; all=
+[ "$kind" = hidden ] && c=elsewhere && mkdir -p "$c"
+ [ "$kind" = never ] && all=$(cat "$s"/*.spl | cksum | tr ' ' -)
+rule=$(sed -n 's/^on pc{ execution(\* \(.*\)(..)) } use [a-z]* \([a-z_]*\) .*/\1 \2/p' "$s/a.spl")
+vals=$(sed -n 's/.*LIMIT: i64 = //p; s/^    "\(.\){x}"/\1/p; s/.*k: i64 = \(.*\)) ->.*/\1/p; s/^    x + //p' "$s/d.spl" | tr '\n' ' ')
+key=$(echo "$rule" | cksum | tr ' ' -); [ "$kind" = deafrule ] && key=
+[ -f "$c/aot-b$key.o" ] || echo "$rule" > "$c/aot-b$key.o"
+key2=$(echo "$vals" | cksum | tr ' ' -); [ "$kind" = deafimport ] && key2=
+[ -f "$c/aot-e$key2.o" ] || echo "$vals" > "$c/aot-e$key2.o"
+f=$c/aot-f$(cksum < "$s/f.spl" | tr ' ' -)$all.o; [ -f "$f" ] || cp "$s/f.spl" "$f"
+read -r pat form < "$c/aot-b$key.o"; read -r lim gen def small < "$c/aot-e$key2.o"
+adv=$(sed -n 's/^    print "\(.*\)"/\1/p' "$s/a.spl")
+{ echo '#!/bin/sh'; sed -n 's/^    print "\(.*\)"/echo \1/p' "$s/f.spl"
+for n in alpha beta; do
+    hit=; case $pat in "$n") hit=1 ;; '*a') hit=1 ;; esac
+    [ "$hit$form" = 1before ] && echo "echo $adv"; echo "echo $n"
+    [ "$hit$form" = 1after_success ] && echo "echo $adv"
+done; echo "echo ${gen}3 $((10 * def)) $((1 + small)) $lim"; } > "$o"; chmod +x "$o"
+EOF
+    cases=0
+    # <compiler>:<exit>:<setting>
+    for row in right:0:A= deafrule:1:A= deafimport:1:A= never:1:A= broken:2:A= hidden:2:A= \
+        "right:2:REUSE_ROUTES= " right:0:SIMPLE_NATIVE_BUILD_CACHE_DIR=own never:1:SIMPLE_NATIVE_BUILD_CACHE_DIR=own; do
+        cases=$((cases + 1)); kind=${row%%:*}; want=${row#*:}; mkdir -p "$tmp/$cases"
+        (cd "$tmp/$cases" && export "${want#*:}" && cmd="sh $tmp/cc $kind" && measure) > "$tmp/out" 2>&1; rc=$?
+        [ "$rc" -eq "${want%%:*}" ] || { cat "$tmp/out"; echo "FAIL — selftest: $row gave exit $rc"; exit 1; }
+    done
+    echo "PASS — $cases selftest fixture(s) checked"
+}
+
+case "${1:-}" in
+    --selftest) selftest ;;
+    "") cd "$root" || exit 2; cmd=${SIMPLE_NATIVE_BUILD:-bin/simple native-build}; measure ;;
+    *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
+esac

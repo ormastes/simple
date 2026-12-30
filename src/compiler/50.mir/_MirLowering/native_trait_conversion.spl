@@ -10,26 +10,71 @@ use compiler.mir.native_trait_metadata.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.native_trait_dispatch.*
 use compiler.mir._MirLowering.native_trait_thunks.*
+use compiler.mir._MirLowering.native_trait_diverge_v1.{mir_builder_is_diverged_v1, mir_builder_emit_dead_trait_object_v1, mir_builder_emit_dead_optional_trait_nil_v1}
 use compiler.mir._MirLowering.provider_metadata.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
+use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
+use compiler.core.interpreter.hashmap.{hm_hash_text}
 use std.common.crypto.sha256.{sha256_text}
 
 impl MirLowering:
+    me native_trait_dead_placeholder_v1(local: LocalId, expected: HirType) -> LocalId:
+        """Placeholder value when a native trait coercion sits in an already
+        terminated or unreachable post-diverge block (`panic(...)` / `exit(...)`).
+        Never searches for a concrete trait implementation with an empty owner;
+        emits a type-matching null/nil carrier in an open dead block so any
+        unreachable downstream instruction stays well-typed."""
+        if self.builder.current_block_has_explicit_terminator():
+            return local
+        if self.native_trait_owner_for_type(expected) != "":
+            val (next_builder, object) = mir_builder_emit_dead_trait_object_v1(self.builder)
+            self.builder = next_builder
+            self.remember_local_hir_type(object.id, expected, 0, 0)
+            return object
+        match expected.kind:
+            case HirTypeKind.Optional(inner):
+                if self.native_trait_owner_for_type(inner) != "":
+                    val (next_builder, nil_word) = mir_builder_emit_dead_optional_trait_nil_v1(self.builder)
+                    self.builder = next_builder
+                    self.option_none_locals[nil_word.id] = true
+                    self.remember_local_hir_type(nil_word.id, expected, 0, 0)
+                    return nil_word
+            case _: ()
+        local
+
     me coerce_native_trait_assignment(local: LocalId, kind: HirExprKind,
             expected: HirType, span: Span) -> LocalId:
+        if mir_builder_is_diverged_v1(self.builder):
+            return self.native_trait_dead_placeholder_v1(local, expected)
         val source_type = self.find_local_hir_type(local.id)
         val value = HirExpr(kind: kind, has_type_: source_type != None,
             type_: source_type ?? HirType(kind: HirTypeKind.Unit, span: span), span: span)
-        var converted = self.coerce_native_trait_object(local, value, expected)
-        if self.native_trait_value_type(expected) and mir_expr_kind_is_place(kind):
+        val want_copy = self.native_trait_value_type(expected) and mir_expr_kind_is_place(kind)
+        val direct_trait = self.native_trait_owner_for_type(expected) != ""
+        var converted = self.coerce_native_trait_object(local, value, expected, want_copy and direct_trait)
+        if want_copy and (not direct_trait or converted.id == local.id):
             converted = self.copy_native_trait_value(converted, expected)
         converted
 
-    me coerce_native_trait_object(local: LocalId, value: HirExpr, expected: HirType) -> LocalId:
+    me coerce_native_trait_object(local: LocalId, value: HirExpr, expected: HirType, copy_concrete_place: bool = false) -> LocalId:
+        # Diverging sources (`panic(...)`, `exit(...)`, or already-terminated
+        # blocks) never produce a concrete value at runtime; do not search for
+        # a trait implementation with an empty concrete owner.
+        if mir_builder_is_diverged_v1(self.builder):
+            return self.native_trait_dead_placeholder_v1(local, expected)
         match expected.kind:
             case HirTypeKind.Isolated(inner):
                 if self.native_trait_owner_for_type(inner) != "":
@@ -169,8 +214,19 @@ impl MirLowering:
         # trait-to-trait cast thunk is emitted (see native_trait_cast_thunk).
         val cast_name = self.native_trait_cast_thunk(concrete_owner)
         var builder = self.builder
-        val data = builder.emit_bitcast(mir_operand_copy(local), native_trait_data_pointer_type())
+        var data = builder.emit_bitcast(mir_operand_copy(local), native_trait_data_pointer_type())
         self.builder = builder
+        if copy_concrete_place and self.native_trait_impl_copies_heap_struct_v1(implementation):
+            val copy_name = self.native_trait_copy_thunk(implementation)
+            val copy_sig = MirSignature(params: [native_trait_data_pointer_type()],
+                return_type: native_trait_data_pointer_type(), is_variadic: false, params_known: true)
+            val copy_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str(copy_name), MirType(kind: MirTypeKind.FuncPtr(copy_sig))),
+                call_origin: MirCallOrigin.Source)
+            var b_copy = self.builder
+            if val copied_data = b_copy.emit_call(copy_fn, [mir_operand_copy(data)], copy_sig.return_type):
+                data = copied_data
+            self.builder = b_copy
         val object = self.emit_native_trait_object_for(implementation, layout, data, cast_name)
         val isolation_state = self.local_hir_type_isolation_state(local.id)
         val resource_state = self.local_hir_type_resource_state(local.id)
@@ -262,6 +318,8 @@ impl MirLowering:
         val owner = self.native_trait_owner_for_type(expected)
         if owner == "":
             return self.coerce_native_trait_assignment(local, kind, expected, span)
+        if mir_builder_is_diverged_v1(self.builder):
+            return self.native_trait_dead_placeholder_v1(local, expected)
         val source_type = self.find_local_hir_type(local.id)
         val value = HirExpr(kind: kind, has_type_: source_type != None,
             type_: source_type ?? HirType(kind: HirTypeKind.Unit, span: span), span: span)
@@ -455,7 +513,41 @@ impl MirLowering:
             case _: ()
         if val declared = self.receiver_declared_type(value):
             return Some(declared)
+        if val tuple_element = self.native_trait_tuple_element_type(value):
+            return Some(tuple_element)
         self.declared_container_read_type(value)
+
+    fn native_trait_tuple_has_slot(type_: HirType) -> bool:
+        """True when `type_` is a tuple holding a trait object (or optional
+        trait object), directly or inside a nested tuple."""
+        match type_.kind:
+            case HirTypeKind.Tuple(members):
+                for member in members:
+                    if self.native_trait_value_type(member) or self.native_trait_tuple_has_slot(member):
+                        return true
+                false
+            case _: false
+
+    me native_trait_tuple_element_type(expr: HirExpr) -> HirType?:
+        """Declared element type of a constant tuple index (`t.0`, `val (a, n) = t`,
+        `for (k, v) in d` -> `pair[1]`)."""
+        match expr.kind:
+            case HirExprKind.Index(index_base, index_expr):
+                val slot = match index_expr.kind:
+                    case HirExprKind.IntLit(i, _): i
+                    case _: -1
+                if slot < 0: return None
+                var base_type = self.method_call_receiver_declared_type_v1(index_base)
+                if base_type == None:
+                    base_type = self.native_trait_tuple_element_type(index_base)
+                if val found = base_type:
+                    match found.kind:
+                        case HirTypeKind.Tuple(members):
+                            if slot < members.len():
+                                return Some(members[slot])
+                        case _: ()
+            case _: ()
+        None
 
     me native_trait_declared_binding_type(symbol: SymbolId) -> HirType?:
         val bound = self.find_local(symbol.id)
@@ -468,18 +560,87 @@ impl MirLowering:
             return declaration.type_
         None
 
-    me emit_native_trait_object_for(implementation: NativeTraitImplementation,
-            layout: NativeTraitLayout, data: LocalId, cast_name: text) -> LocalId:
-        """Build `(data, table)` on self.builder. Table slots: copy thunk,
-        reference semantics, the layout's method thunks in canonical order,
-        then the concrete type's cast thunk. The cast slot is LAST so every
-        method slot keeps its `index + 2` position (emit_native_trait_slot_call)."""
+    me native_trait_vtable_static_v1(implementation: NativeTraitImplementation,
+            layout: NativeTraitLayout, cast_name: text) -> MirStatic:
+        """Module-level constant vtable for `(implementation.trait_owner,
+        implementation.concrete_owner)`. Slots: copy thunk, reference semantics,
+        the layout's method thunks in canonical order, then the concrete type's
+        cast thunk, `==` function and type id (lower_native_trait_eq_v1). All
+        words are compile-time constants, so one static table per (concrete,
+        trait) pair is emitted and every conversion takes its address via
+        GlobalAddr instead of allocating a fresh table on the heap."""
+        val table_name = "__simple_trait_table_" + sha256_text(
+            self.current_module_id + "\n" + implementation.trait_owner + "\n" + implementation.concrete_owner)
+        for existing in self.native_trait_tables:
+            if existing.name == table_name:
+                return existing
         val copy_name = self.native_trait_copy_thunk(implementation)
         val copy_signature = MirSignature(params: [native_trait_data_pointer_type()],
             return_type: native_trait_data_pointer_type(), is_variadic: false, params_known: true)
         var table_types: [MirType] = [MirType(kind: MirTypeKind.FuncPtr(copy_signature)), MirType.bool()]
+        val skip_data_free = not self.native_trait_impl_copies_heap_struct_v1(implementation)
+        var table_consts: [MirConstValue] = [
+            MirConstValue.Str(copy_name),
+            MirConstValue.Bool(skip_data_free)]
+        var index = 0
+        while index < layout.methods.len():
+            val signature = self.native_trait_slot_signature(layout.methods[index])
+            val name = self.native_trait_method_thunk(implementation, layout.methods[index], index)
+            val type_ = MirType(kind: MirTypeKind.FuncPtr(signature))
+            table_types.push(type_)
+            table_consts.push(MirConstValue.Str(name))
+            index = index + 1
+        val cast_type = MirType(kind: MirTypeKind.FuncPtr(native_trait_cast_signature()))
+        table_types.push(cast_type)
+        table_consts.push(MirConstValue.Str(cast_name))
+        val eq_type = MirType(kind: MirTypeKind.FuncPtr(word_eq_signature_v1()))
+        val eq_name = self.native_trait_eq_function_v1(implementation)
+        table_types.push(eq_type)
+        table_consts.push(MirConstValue.Str(eq_name))
+        table_types.push(MirType.i64())
+        table_consts.push(MirConstValue.Int(hm_hash_text(implementation.concrete_owner)))
+        val table_type = MirType(kind: MirTypeKind.Tuple(table_types))
+        val table_symbol = self.symbols.define(table_name, SymbolKind.Const, None,
+            Span.empty(), Visibility.Private, false, None)
+        self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "trait_conversion_writes", table_name, table_symbol.id)
+        val table_init = MirConstant(symbol: table_symbol, name: table_name,
+            type_: table_type, value: MirConstValue.Tuple(table_consts))
+        val table_static = MirStatic(symbol: table_symbol, name: table_name,
+            type_: table_type, init: Some(table_init), is_mutable: false,
+            alignment: 8, visibility: Visibility.Private, is_external: false)
+        self.native_trait_tables.push(table_static)
+        self.global_statics_by_id[table_symbol.id] = table_static
+        table_static
+
+    fn native_trait_uses_constant_table_static_v1() -> bool:
+        """True when the target backend emits initialized read-only word-tuple
+        `MirStatic` tables (LLVM backend family). Backends that reject
+        initialized non-scalar statics (Cranelift JIT, direct native ISel)
+        keep the fallback per-conversion tuple aggregate."""
+        val backend = self.target_context.backend.lower()
+        backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib"
+
+    me emit_native_trait_object_for(implementation: NativeTraitImplementation,
+            layout: NativeTraitLayout, data: LocalId, cast_name: text) -> LocalId:
+        """Build `(data, table)` on self.builder. On LLVM backends this
+        allocates only the 2-word trait object and points its table slot at
+        the module-level constant vtable static (`native_trait_vtable_static_v1`);
+        other backends fall back to a per-conversion tuple table."""
+        if self.native_trait_uses_constant_table_static_v1():
+            val table_static = self.native_trait_vtable_static_v1(implementation, layout, cast_name)
+            var builder = self.builder
+            val table = builder.emit_global_addr(table_static.symbol, table_static.type_, false)
+            val object = builder.emit_aggregate(AggregateKind.Tuple,
+                [mir_operand_copy(data), mir_operand_copy(table)], native_trait_object_type())
+            self.builder = builder
+            return object
+        val copy_name = self.native_trait_copy_thunk(implementation)
+        val copy_signature = MirSignature(params: [native_trait_data_pointer_type()],
+            return_type: native_trait_data_pointer_type(), is_variadic: false, params_known: true)
+        var table_types: [MirType] = [MirType(kind: MirTypeKind.FuncPtr(copy_signature)), MirType.bool()]
+        val skip_data_free_fb = not self.native_trait_impl_copies_heap_struct_v1(implementation)
         var table_values: [MirOperand] = [MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(copy_name), table_types[0])),
-            MirOperand(kind: MirOperandKind.Const(MirConstValue.Bool(implementation.reference_semantics), MirType.bool()))]
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Bool(skip_data_free_fb), MirType.bool()))]
         var index = 0
         while index < layout.methods.len():
             val signature = self.native_trait_slot_signature(layout.methods[index])
@@ -491,6 +652,11 @@ impl MirLowering:
         val cast_type = MirType(kind: MirTypeKind.FuncPtr(native_trait_cast_signature()))
         table_types.push(cast_type)
         table_values.push(MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(cast_name), cast_type)))
+        val eq_type = MirType(kind: MirTypeKind.FuncPtr(word_eq_signature_v1()))
+        table_types.push(eq_type)
+        table_values.push(MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(self.native_trait_eq_function_v1(implementation)), eq_type)))
+        table_types.push(MirType.i64())
+        table_values.push(MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(hm_hash_text(implementation.concrete_owner)), MirType.i64())))
         var builder = self.builder
         val table = builder.emit_aggregate(AggregateKind.Tuple, table_values,
             MirType(kind: MirTypeKind.Tuple(table_types)))
@@ -651,6 +817,8 @@ impl MirLowering:
             self.error_fatal("native trait cast thunk lacks its required result", Some(span))
             return local
         val word = word_result ?? LocalId(id: -1)
+        if word.id >= 0:
+            self.m6_trait_cast_dests[word.id] = true
         val object = builder.emit_bitcast(mir_operand_copy(word), native_trait_object_type())
         self.builder = builder
         self.remember_local_hir_type(object.id, target, 0, 0)
@@ -730,7 +898,8 @@ impl MirLowering:
         local
 
     me native_trait_conditional_arms_already_trait(value: HirExpr, inner: HirType) -> bool:
-        """A value-position `if`/`else` whose every arm is `nil` or `Some(x)`
+        """A value-position `if`/`else` whose every arm is empty (`None`, or
+        `nil` in unsafe) or `Some(x)`
         with `x` already declared as the target trait (or `Trait?`, narrowed
         by `if val Some(x) = ...`). The arms were lowered individually, so the
         joined Option handle already holds trait objects: converting it again
@@ -771,6 +940,8 @@ impl MirLowering:
             return false
         match block.value.kind:
             case HirExprKind.NilLit: return true
+            # A bare `None`, the only empty value safe code may write.
+            case HirExprKind.NamedVar(_, name) if name == "None": return true
             case _: ()
         val argument = self.native_trait_some_argument(block.value)
         if argument == None:

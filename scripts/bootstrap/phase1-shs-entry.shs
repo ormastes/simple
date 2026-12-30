@@ -36,7 +36,7 @@ print_usage() {
   echo "  --profile=<debug|release>  Phase 1 seed build profile (default release)"
   echo "  --output=<dir>             Output root directory (default build/bootstrap)"
   echo "  --backend=<llvm|cranelift> Compiler backend (default llvm)"
-  echo "  --build-mode=<file|phased> Phase 4 build mode (default file)"
+  echo "  --build-mode=file          Phase 4 build mode (file -> obj only)"
   echo "  --p4-link-mode=<mode>      one-binary|dynload (default one-binary)"
   echo "  --seed-bundle=<dir>        Verified local seed bundle path"
   echo "  --trust-anchor=<sha256>    Verified 64-hex trust anchor digest"
@@ -72,7 +72,7 @@ is_backend() {
 
 is_build_mode() {
   case "$1" in
-    file|phased) return 0 ;;
+    file) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -113,7 +113,7 @@ do
     --with-p7)
       with_p7="1"
       ;;
-    --from|--to|--product|--profile|--output|--backend|--build-mode|--p4-link-mode|--seed-bundle|--trust-anchor)
+    --from|--to|--product|--profile|--output|--backend|--build-mode|--compile-mode|--file-workers|--p4-link-mode|--seed-bundle|--trust-anchor)
       pending_opt="$arg"
       ;;
     --from=*)
@@ -172,12 +172,37 @@ do
       ;;
     --build-mode=*)
       build_mode=${arg#*=}
-      if is_build_mode "$build_mode"; then
+      if [ "$build_mode" = "phased" ]; then
+        echo "error: phase1-shs-entry.shs: only file -> obj build mode is allowed; phased/shard/whole-program mode is removed"
+        exit 64
+      elif is_build_mode "$build_mode"; then
         true
       else
-        echo "error: phase1-shs-entry.shs: --build-mode must be file or phased (got $build_mode)"
+        echo "error: phase1-shs-entry.shs: --build-mode must be file (got $build_mode)"
         exit 2
       fi
+      ;;
+    --compile-mode=*)
+      _cm=${arg#*=}
+      case "$_cm" in
+        file) build_mode="file" ;;
+        shard|phase)
+          echo "error: phase1-shs-entry.shs: only file -> obj build mode is allowed; phased/shard/whole-program mode is removed"
+          exit 64 ;;
+        *)
+          echo "error: phase1-shs-entry.shs: --compile-mode must be file (got $_cm)"
+          exit 2 ;;
+      esac
+      ;;
+    --file-workers=0|--no-file-workers|--parse-sharding|--parse-sharding=1)
+      echo "error: phase1-shs-entry.shs: only file -> obj build mode is allowed; phased/shard/whole-program mode is removed"
+      exit 64
+      ;;
+    --file-workers=1)
+      ;;
+    --file-workers=*)
+      echo "error: phase1-shs-entry.shs: --file-workers must be 1 (got ${arg#*=})"
+      exit 2
       ;;
     --p4-link-mode=*)
       p4_link_mode=${arg#*=}
@@ -215,6 +240,25 @@ if [ -n "$pending_opt" ]; then
   echo "error: phase1-shs-entry.shs: $pending_opt requires a value"
   exit 2
 fi
+
+if [ "${SIMPLE_FILE_WORKERS:-}" = "0" ] || [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "0" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "error: phase1-shs-entry.shs: only file -> obj build mode is allowed; phased/shard/whole-program env override is removed"
+  exit 64
+fi
+case "${SIMPLE_MIR_SHARD_COUNT:-}" in
+  ""|0) ;;
+  *)
+    echo "error: phase1-shs-entry.shs: only file -> obj build mode is allowed; SIMPLE_MIR_SHARD_COUNT is removed"
+    exit 64 ;;
+esac
+case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
+  ""|0) ;;
+  *)
+    echo "error: phase1-shs-entry.shs: only file -> obj build mode is allowed; SIMPLE_BOOTSTRAP_WHOLE_PROGRAM is removed"
+    exit 64 ;;
+esac
+unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR SIMPLE_BOOTSTRAP_WHOLE_PROGRAM
+export SIMPLE_FILE_WORKERS="1"
 
 if [ "$from" -gt "$to" ]; then
   echo "error: phase1-shs-entry.shs: --from=$from is after --to=$to"

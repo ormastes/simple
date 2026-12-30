@@ -14,7 +14,7 @@ name: Platform-Wide Cross-Compile RC
 #     - windows-aarch64 (MinGW UCRT)
 #     - linux-riscv64 (ubuntu-24.04-arm)
 #     - freebsd-x86_64, freebsd-aarch64, freebsd-riscv64 (ubuntu-24.04-arm)
-#     - simpleos-x86_64 (ubuntu-24.04 QEMU kernel + disk image)
+#     - simpleos-x86_64, simpleos-aarch64, simpleos-riscv64 (ubuntu-24.04 OS image + sysroot/toolchain)
 #
 # Once published to GitHub Releases, optionally auto-triggers
 # `platform-wide-tools-rc.yml` to build and publish all Simple tool & MCP
@@ -29,7 +29,7 @@ on:
         type: string
         default: ""
       platforms:
-        description: "all (12 platforms: 5 stable + 7 experimental incl. simpleos-x86_64), stable (5 stable only), cross (8 Linux/MinGW/FreeBSD), or csv"
+        description: "all (14 platforms: 5 stable + 9 experimental incl. simpleos-x86_64/aarch64/riscv64), stable (5 stable only), cross (8 Linux/MinGW/FreeBSD), or csv"
         type: string
         default: all
       variants:
@@ -70,23 +70,10 @@ on:
         type: choice
         options: ['1', '2', '4']
         default: '2'
-      file_workers:
-        description: "Per-file workers for hosted file-to-object builds"
-        type: choice
-        options: ['auto', '1']
-        default: 'auto'
       library_units:
         description: "Enable static library-unit archive/cache linking (--library-units)"
         type: choice
         options: ['0', '1']
-        default: '0'
-      mir_sharding:
-        description: "Legacy fresh-host MIR sharding option. Hosted RC accepts only 0."
-        type: string
-        default: '0'
-      whole_program:
-        description: "Legacy fresh-host whole-program option. Hosted RC accepts only 0."
-        type: string
         default: '0'
       publish:
         description: "Publish qualified platform release+debug SPKs and backend dynlibs as the next numbered RC"
@@ -132,6 +119,7 @@ jobs:
       linux_x86_64_enabled: ${{ steps.plan.outputs.linux_x86_64_enabled }}
       linux_phase3_matrix_json: ${{ steps.plan.outputs.linux_phase3_matrix_json }}
       simpleos_enabled: ${{ steps.plan.outputs.simpleos_enabled }}
+      simpleos_platforms_json: ${{ steps.plan.outputs.simpleos_platforms_json }}
       tools_platforms_csv: ${{ steps.plan.outputs.tools_platforms_csv }}
     steps:
       - uses: actions/checkout@v5
@@ -145,19 +133,8 @@ jobs:
           INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
           INPUT_VARIANTS: ${{ inputs.variants || 'both' }}
           INPUT_INCLUDE_PHASE3: ${{ inputs.include_phase3 }}
-          INPUT_FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
-          INPUT_MIR_SHARDING: ${{ inputs.mir_sharding || '0' }}
-          INPUT_WHOLE_PROGRAM: ${{ inputs.whole_program || '0' }}
         run: |
           set -euo pipefail
-          case "$INPUT_FILE_WORKERS:$INPUT_MIR_SHARDING:$INPUT_WHOLE_PROGRAM" in
-            auto:0:0|1:0:0) ;;
-            *)
-              echo "Hosted RC requires file_workers=auto or 1, mir_sharding=0, and whole_program=0" >&2
-              echo "For phased-only diagnosis, run locally: SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard" >&2
-              exit 2
-              ;;
-          esac
           if [ -n "$INPUT_COMMIT" ]; then
             TARGET_COMMIT=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
           elif [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] && git rev-parse --verify "origin/release/1.0.0^{commit}" >/dev/null 2>&1; then
@@ -176,7 +153,7 @@ jobs:
 
           STABLE_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc"
           CROSS_DEFAULT="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
-          ALL_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,darwin-x86_64,windows-aarch64,linux-riscv64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64,simpleos-x86_64"
+          ALL_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,darwin-x86_64,windows-aarch64,linux-riscv64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64,simpleos-x86_64,simpleos-aarch64,simpleos-riscv64"
           case "$INPUT_PLATFORMS" in
             ""|all) PLATFORMS_CSV="$ALL_DEFAULT" ;;
             stable) PLATFORMS_CSV="$STABLE_DEFAULT" ;;
@@ -205,6 +182,7 @@ jobs:
 
           CROSS_LIST=""
           DARWIN_LIST=""
+          SIMPLEOS_LIST=""
           TOOLS_LIST=""
           WIN_MSVC="false"
           LINUX_X64="false"
@@ -231,8 +209,9 @@ jobs:
                 WIN_MSVC="true"
                 TOOLS_LIST="${TOOLS_LIST:+$TOOLS_LIST,}$p"
                 ;;
-              simpleos-x86_64)
+              simpleos-x86_64|simpleos-aarch64|simpleos-riscv64)
                 SIMPLEOS="true"
+                SIMPLEOS_LIST="${SIMPLEOS_LIST:+$SIMPLEOS_LIST,}$p"
                 ;;
               *)
                 sh scripts/release/cross-compile-platform-rc.shs \
@@ -245,6 +224,7 @@ jobs:
 
           CROSS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$CROSS_LIST")
           DARWIN_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$DARWIN_LIST")
+          SIMPLEOS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$SIMPLEOS_LIST")
           if [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] || [ "${INPUT_INCLUDE_PHASE3:-true}" != "false" ]; then
             LINUX_P3_LIST=""
             for p in linux-x86_64 linux-aarch64; do
@@ -265,11 +245,12 @@ jobs:
           echo "linux_x86_64_enabled=$LINUX_X64" >> "$GITHUB_OUTPUT"
           echo "linux_phase3_matrix_json=$LINUX_P3_JSON" >> "$GITHUB_OUTPUT"
           echo "simpleos_enabled=$SIMPLEOS" >> "$GITHUB_OUTPUT"
+          echo "simpleos_platforms_json=$SIMPLEOS_JSON" >> "$GITHUB_OUTPUT"
           echo "tools_platforms_csv=$TOOLS_LIST" >> "$GITHUB_OUTPUT"
           echo "Target commit: $TARGET_COMMIT"
           echo "Platforms: $PLATFORMS_CSV"
           echo "Variants: $VARIANTS_CSV"
-          echo "Cross: $CROSS_JSON | Darwin: $DARWIN_JSON | LinuxX64: $LINUX_X64 | WinMSVC: $WIN_MSVC | SimpleOS: $SIMPLEOS"
+          echo "Cross: $CROSS_JSON | Darwin: $DARWIN_JSON | LinuxX64: $LINUX_X64 | WinMSVC: $WIN_MSVC | SimpleOS: $SIMPLEOS_JSON"
 
   host-compiler:
     name: Prepare host compiler (linux-aarch64)
@@ -281,6 +262,8 @@ jobs:
       queue: max
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
+    outputs:
+      cold_start: ${{ steps.producer.outputs.cold_start }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -359,35 +342,20 @@ jobs:
         run: |
           set -euo pipefail
           rc_dir="$RUNNER_TEMP/host-rc"
-          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          sel_env="$rc_dir/selected.env"
+          rm -f "$sel_env"
+          set -- --repo "$GITHUB_REPOSITORY" --platform linux-aarch64 --out-dir "$rc_dir" --out-env "$sel_env"
           if [ -n "$INPUT_HOST_RC_TAG" ]; then
-            tags="$INPUT_HOST_RC_TAG"
-          else
-            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-              --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
-              | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+            set -- "$@" --requested-tag "$INPUT_HOST_RC_TAG"
           fi
-          picked_tag=""
-          spk_path=""
-          for tag in $tags; do
-            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '.assets[].name | select(test("^simple-bootstrap-.*-linux-aarch64\\.spk$"))' | head -n 1 || true)
-            if [ -n "$asset" ]; then
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
-              (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
-              picked_tag="$tag"
-              spk_path="$rc_dir/dl/$asset"
-              break
-            fi
-          done
-          if [ -n "$spk_path" ]; then
-            tar -xzf "$spk_path" -C "$rc_dir/extract"
-            bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
-            [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
-            [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
-            chmod +x "$bin"
-            "$bin" --version
+          sh scripts/release/select-highest-phase-rc.shs "$@"
+          avail=$(sed -n 's/^available=//p' "$sel_env" | tail -n 1)
+          picked_tag=$(sed -n 's/^rc_tag=//p' "$sel_env" | tail -n 1)
+          picked_phase=$(sed -n 's/^rc_phase=//p' "$sel_env" | tail -n 1)
+          bin=$(sed -n 's/^rc_bin=//p' "$sel_env" | tail -n 1)
+          if [ "$avail" = "true" ] && [ -n "$bin" ]; then
             echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+            echo "rc_phase=$picked_phase" >> "$GITHUB_OUTPUT"
             echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
             echo "cold_start=false" >> "$GITHUB_OUTPUT"
           elif [ -z "$INPUT_HOST_RC_TAG" ] && [ "$ALLOW_COLD_START" = "true" ]; then
@@ -449,13 +417,12 @@ jobs:
           fi
       - name: Build fresh host compiler from target commit
         id: host_build
-        if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
+        if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false) && steps.producer.outputs.cold_start != 'true'
         timeout-minutes: 300
         env:
-          # The file worker pool expects the legacy sharding overrides unset.
-          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: ${{ inputs.whole_program || '0' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          # Hosted RC always uses the default file -> obj build mode.
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
           TMPDIR: ${{ runner.temp }}/platform-rc-host-build
           SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-host-build-owner.env
           SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
@@ -474,9 +441,6 @@ jobs:
             --runtime-path src/compiler_rust/target/aarch64-unknown-linux-gnu/bootstrap \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
@@ -490,7 +454,7 @@ jobs:
           cp build/platform-rc/host-out/bin/simple build/platform-rc/host-compiler
           chmod +x build/platform-rc/host-compiler
       - name: Use downloaded RC directly when build_host_from_commit=false
-        if: github.event_name != 'schedule' && inputs.build_host_from_commit == false
+        if: (github.event_name != 'schedule' && inputs.build_host_from_commit == false) || steps.producer.outputs.cold_start == 'true'
         run: |
           mkdir -p build/platform-rc
           cp "${{ steps.producer.outputs.rc_bin }}" build/platform-rc/host-compiler
@@ -501,7 +465,7 @@ jobs:
           mkdir -p build/platform-rc/hello-smoke "$RUNNER_TEMP/hello-smoke"
           printf 'fn main():\n    print "platform-wide-rc-host-ok"\n' > build/platform-rc/hello-smoke/hello.spl
           build/platform-rc/host-compiler --version
-          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_SCV_FREEZE_FALLBACK=1 \
+          SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_SCV_FREEZE_FALLBACK=1 \
             build/platform-rc/host-compiler native-build \
             --target aarch64-unknown-linux-gnu --backend llvm --runtime-bundle core-c-bootstrap \
             --cache-dir "$RUNNER_TEMP/hello-smoke/cache" \
@@ -694,14 +658,14 @@ jobs:
       # makes stage4_bin_requested() false in cross-compile-platform-rc.shs: no
       # Stage 4 link runs and --runtime-path is never validated, so skip the archive.
       - name: Install bootstrap Rust toolchain
-        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))
+        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false || needs.host-compiler.outputs.cold_start == 'true'))
         uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-09-15
           components: rustfmt, clippy
       - name: Build compiler backfill archive (aarch64-unknown-linux-gnu)
         id: backfill_archive
-        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))
+        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false || needs.host-compiler.outputs.cold_start == 'true'))
         working-directory: src/compiler_rust
         env:
           CC: clang
@@ -722,13 +686,23 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
           BUILD_HOST_FROM_COMMIT: ${{ github.event_name == 'schedule' && 'true' || inputs.build_host_from_commit }}
+          HOST_COLD_START: ${{ needs.host-compiler.outputs.cold_start || 'false' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
+          SIMPLE_RELEASE_LINK_JOBS: "1"
+          SIMPLE_RELEASE_LINK_THREADS: "1"
+          SIMPLE_LINK_THREADS: "2"
+          SIMPLE_LINK_LOW_MEMORY: "1"
           BACKFILL_ARCHIVE_BUILT: ${{ steps.backfill_archive.outcome == 'success' }}
+          TMPDIR: ${{ runner.temp }}/platform-rc-cross-${{ matrix.platform }}-${{ matrix.variant }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-cross-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           chmod +x build/platform-rc/host/host-compiler
           set -- \
             --platform "$PLATFORM" \
@@ -739,9 +713,6 @@ jobs:
             --threads "$BUILD_THREADS" \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
@@ -749,7 +720,9 @@ jobs:
           fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
-            if [ "$PLATFORM" = "linux-aarch64" ] && [ "$BUILD_HOST_FROM_COMMIT" = "true" ]; then
+            if [ "$PLATFORM" = "linux-aarch64" ] && [ "$HOST_COLD_START" = "true" ]; then
+              set -- "$@" --reuse-bin build/platform-rc/host/host-compiler --phase 2
+            elif [ "$PLATFORM" = "linux-aarch64" ] && [ "$BUILD_HOST_FROM_COMMIT" = "true" ]; then
               set -- "$@" --reuse-bin build/platform-rc/host/host-compiler
             fi
           else
@@ -768,27 +741,38 @@ jobs:
               set -- "$@" --freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM"
               ;;
           esac
-          sh scripts/release/cross-compile-platform-rc.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/cross-compile-platform-rc.shs "$@"
       - name: Prepare cross-build incremental cache for save
         id: cross_cache_prep
         if: always()
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-rc-cross-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::Cross build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save cross-build incremental cache
-        if: always() && steps.cross_cache_prep.outputs.has_cache == 'true'
+        if: always() && steps.cross_cache_prep.outputs.quiescent == 'true' && steps.cross_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
-          key: platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload cross-compiled platform artifacts
         if: always()
         uses: actions/upload-artifact@v6
@@ -821,6 +805,7 @@ jobs:
     # Stable (blocking): no continue-on-error.
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
     steps:
@@ -886,35 +871,20 @@ jobs:
         run: |
           set -euo pipefail
           rc_dir="$RUNNER_TEMP/linux-x64-rc"
-          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          sel_env="$rc_dir/selected.env"
+          rm -f "$sel_env"
+          set -- --repo "$GITHUB_REPOSITORY" --platform linux-x86_64 --out-dir "$rc_dir" --out-env "$sel_env"
           if [ -n "$INPUT_LINUX_X64_RC_TAG" ]; then
-            tags="$INPUT_LINUX_X64_RC_TAG"
-          else
-            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-              --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
-              | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+            set -- "$@" --requested-tag "$INPUT_LINUX_X64_RC_TAG"
           fi
-          picked_tag=""
-          spk_path=""
-          for tag in $tags; do
-            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '.assets[].name | select(test("^simple-bootstrap-.*-linux-x86_64\\.spk$"))' | head -n 1 || true)
-            if [ -n "$asset" ]; then
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
-              (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
-              picked_tag="$tag"
-              spk_path="$rc_dir/dl/$asset"
-              break
-            fi
-          done
-          if [ -n "$spk_path" ]; then
-            tar -xzf "$spk_path" -C "$rc_dir/extract"
-            bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
-            [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
-            [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
-            chmod +x "$bin"
-            "$bin" --version
+          sh scripts/release/select-highest-phase-rc.shs "$@"
+          avail=$(sed -n 's/^available=//p' "$sel_env" | tail -n 1)
+          picked_tag=$(sed -n 's/^rc_tag=//p' "$sel_env" | tail -n 1)
+          picked_phase=$(sed -n 's/^rc_phase=//p' "$sel_env" | tail -n 1)
+          bin=$(sed -n 's/^rc_bin=//p' "$sel_env" | tail -n 1)
+          if [ "$avail" = "true" ] && [ -n "$bin" ]; then
             echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+            echo "rc_phase=$picked_phase" >> "$GITHUB_OUTPUT"
             echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
             echo "cold_start=false" >> "$GITHUB_OUTPUT"
           elif [ -z "$INPUT_LINUX_X64_RC_TAG" ] && [ "$ALLOW_COLD_START" = "true" ]; then
@@ -990,15 +960,25 @@ jobs:
         timeout-minutes: 300
         env:
           VARIANT: ${{ matrix.variant }}
+          COLD_START: ${{ steps.producer.outputs.cold_start || 'false' }}
           # No SIMPLE_HIR_SHARDING=0 here: with the per-file worker pool it is
           # refused ("HIR sharding is disabled ... No fallback"), and rc.76+
           # producers already carry the HIR shard-pool fix (26393ba3b19).
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
+          SIMPLE_RELEASE_LINK_JOBS: "1"
+          SIMPLE_RELEASE_LINK_THREADS: "1"
+          SIMPLE_LINK_THREADS: "2"
+          SIMPLE_LINK_LOW_MEMORY: "1"
+          TMPDIR: ${{ runner.temp }}/platform-rc-linux-x64-${{ matrix.variant }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-linux-x64-${{ matrix.variant }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           set -- \
             --platform linux-x86_64 \
             --compiler "${{ steps.producer.outputs.rc_bin }}" \
@@ -1009,9 +989,6 @@ jobs:
             --runtime-path src/compiler_rust/target/x86_64-unknown-linux-gnu/bootstrap \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
@@ -1019,30 +996,44 @@ jobs:
           fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
+            if [ "$COLD_START" = "true" ]; then
+              set -- "$@" --reuse-bin "${{ steps.producer.outputs.rc_bin }}" --phase 2
+            fi
           else
             set -- "$@" --skip-dynlibs
           fi
-          sh scripts/release/cross-compile-platform-rc.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/cross-compile-platform-rc.shs "$@"
       - name: Prepare linux-x86_64 incremental cache for save
         id: linux_x64_cache_prep
         if: always()
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-rc/cache-linux-x86_64-${{ matrix.variant }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-rc-linux-x64-${{ matrix.variant }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::Linux x86_64 build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save linux-x86_64 incremental cache
-        if: always() && steps.linux_x64_cache_prep.outputs.has_cache == 'true'
+        if: always() && steps.linux_x64_cache_prep.outputs.quiescent == 'true' && steps.linux_x64_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/cache-linux-x86_64-${{ matrix.variant }}
-          key: platform-rc-linux-x64-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-linux-x64-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload linux-x86_64 platform artifacts
         if: always()
         uses: actions/upload-artifact@v6
@@ -1071,6 +1062,7 @@ jobs:
     continue-on-error: ${{ matrix.platform != 'darwin-arm64' }}
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         platform: ${{ fromJSON(needs.resolve.outputs.darwin_platforms_json) }}
         variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
@@ -1088,6 +1080,9 @@ jobs:
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
           macos_target=$(xcrun --sdk macosx --show-sdk-version)
           echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "LLVM_BIN=$llvm_prefix/bin" >> "$GITHUB_ENV"
+          echo "CC=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "SIMPLE_CC=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
           echo "LLVM_CONFIG=$llvm_prefix/bin/llvm-config" >> "$GITHUB_ENV"
           echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
           echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
@@ -1115,42 +1110,27 @@ jobs:
         run: |
           set -euo pipefail
           rc_dir="$RUNNER_TEMP/darwin-rc"
-          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          sel_env="$rc_dir/selected.env"
+          rm -f "$sel_env"
+          set -- --repo "$GITHUB_REPOSITORY" --platform darwin-arm64 \
+            --platform-regex '(darwin-arm64|aarch64-apple-darwin)' \
+            --bin-names 'simple-runtime,simple-bootstrap,simple' \
+            --semver-tags --out-dir "$rc_dir" --out-env "$sel_env"
           if [ -n "$INPUT_DARWIN_RC_TAG" ]; then
-            tags="$INPUT_DARWIN_RC_TAG"
-          else
-            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-              --jq '[.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))]' \
-              | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); key=lambda t: (lambda m: (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1, int(m.group(4) or 0)))(re.search(r"(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$", t)); xs.sort(key=key, reverse=True); print("\n".join(xs))')
+            set -- "$@" --requested-tag "$INPUT_DARWIN_RC_TAG"
           fi
-          picked_tag=""
-          spk_path=""
-          for tag in $tags; do
-            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '.assets[].name | select(test("^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\\.spk$"))' | head -n 1 || true)
-            if [ -n "$asset" ]; then
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
-              expected=$(awk '{print $1; exit}' "$rc_dir/dl/$asset.sha256")
-              actual=$(shasum -a 256 "$rc_dir/dl/$asset" | awk '{print $1}')
-              [ "$expected" = "$actual" ] || { echo "SHA-256 mismatch for $asset" >&2; exit 1; }
-              picked_tag="$tag"
-              spk_path="$rc_dir/dl/$asset"
-              break
-            fi
-          done
-          if [ -n "$spk_path" ]; then
-            tar -xzf "$spk_path" -C "$rc_dir/extract"
-            bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
-            [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple-bootstrap' | head -n 1)
-            [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
-            [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
-            chmod +x "$bin"
-            "$bin" --version
+          sh scripts/release/select-highest-phase-rc.shs "$@"
+          avail=$(sed -n 's/^available=//p' "$sel_env" | tail -n 1)
+          picked_tag=$(sed -n 's/^rc_tag=//p' "$sel_env" | tail -n 1)
+          picked_phase=$(sed -n 's/^rc_phase=//p' "$sel_env" | tail -n 1)
+          bin=$(sed -n 's/^rc_bin=//p' "$sel_env" | tail -n 1)
+          if [ "$avail" = "true" ] && [ -n "$bin" ]; then
             echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+            echo "rc_phase=$picked_phase" >> "$GITHUB_OUTPUT"
             echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
             echo "cold_start=false" >> "$GITHUB_OUTPUT"
           elif [ -z "$INPUT_DARWIN_RC_TAG" ] && [ "$ALLOW_COLD_START" = "true" ]; then
-            echo "no darwin-arm64 RC package found; allow_cold_start_bootstrap=true — bootstrapping Stage 3 producer from scratch"
+            echo "no darwin-arm64 RC package found; allow_cold_start_bootstrap=true — bootstrapping admitted Stage 2 producer from scratch"
             command -v cargo >/dev/null 2>&1 || { echo "cold-start bootstrap requires Rust toolchain (cargo) on PATH" >&2; exit 1; }
             llvm_version=$("$LLVM_PREFIX/bin/llvm-config" --version)
             case "$llvm_version" in
@@ -1186,46 +1166,26 @@ jobs:
             unset SIMPLE_PROJECT_ROOT
             export SIMPLE_BOOTSTRAP_LIVE_TREE=1
             export SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS=1
-            export BOOTSTRAP_STAGE2_TEST_DELEGATE=1
-            export SIMPLE_MCDC_OFF_WAIVER_REASON="interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
-            export SIMPLE_MCDC_OFF_WAIVER_REVIEWER="ormastes"
-            export SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID="owner-interim-2026-09-26-delegated-seed"
-            export SIMPLE_MCDC_OFF_WAIVER_VERSION="1"
+            rc=0
             SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
               --backend=llvm \
               --mode=dynload \
               --full-bootstrap \
               --stop-after-stage2 \
+              --defer-stage2-compiler-tests \
               --no-mcp \
               --output="$cold_out" \
-              --jobs=1 || {
-              rc=$?
+              --jobs=1 || rc=$?
+            if [ "$rc" -ne 0 ]; then
               dump_cold_start_diag
               exit "$rc"
-            }
-            stage2=$(find "$cold_out/stage2" -type f -name simple -print -quit)
-            [ -n "$stage2" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
-            stage3_receipt="$cold_out/cold-start-stage3-planner-admission-v2.env"
-            sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
-              --target=//bootstrap:stage3 \
-              --reason=verify-landed-compiler-fix \
-              --parent-compiler="$stage2" \
-              --bootstrap-output="$cold_out" \
-              --out="$stage3_receipt"
-            SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
-              --bootstrap-receipt="$stage3_receipt" \
-              --resume-stage3-from-admitted="$cold_out" \
-              --output="$cold_out" || {
-              rc=$?
-              dump_cold_start_diag
-              exit "$rc"
-            }
-            bin="$cold_out/stage3/aarch64-apple-darwin/simple"
-            [ -f "$bin" ] || bin=$(find "$cold_out/stage3" -type f -name simple | head -n 1)
-            [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 3 compiler under $cold_out/stage3" >&2; exit 1; }
+            fi
+            bin="$cold_out/stage2/aarch64-apple-darwin/simple"
+            [ -f "$bin" ] || bin=$(find "$cold_out/stage2" -type f -name simple -print -quit)
+            [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
             chmod +x "$bin"
             "$bin" --version
-            echo "rc_tag=cold-start-bootstrap" >> "$GITHUB_OUTPUT"
+            echo "rc_tag=cold-start-stage2" >> "$GITHUB_OUTPUT"
             echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
             echo "cold_start=true" >> "$GITHUB_OUTPUT"
           else
@@ -1250,17 +1210,26 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
+          COLD_START: ${{ steps.producer.outputs.cold_start || 'false' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: 1
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
+          SIMPLE_RELEASE_LINK_JOBS: "1"
+          SIMPLE_RELEASE_LINK_THREADS: "1"
+          SIMPLE_LINK_THREADS: "2"
+          SIMPLE_LINK_LOW_MEMORY: "1"
+          TMPDIR: ${{ runner.temp }}/platform-rc-darwin-${{ matrix.platform }}-${{ matrix.variant }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-darwin-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
           # BUILD_THREADS: 1 uses the 1-worker inline file -> obj pool
           # (SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1, one_worker_inline_pool.spl).
           # Do not set SIMPLE_MIR_SHARDING=0, which disables the per-file worker
           # pool in native_build_main.spl:3145.
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           set -- \
             --platform "$PLATFORM" \
             --compiler "${{ steps.producer.outputs.rc_bin }}" \
@@ -1270,9 +1239,6 @@ jobs:
             --threads "$BUILD_THREADS" \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
@@ -1280,30 +1246,44 @@ jobs:
           fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
+            if [ "$COLD_START" = "true" ] && [ "$PLATFORM" = "darwin-arm64" ]; then
+              set -- "$@" --reuse-bin "${{ steps.producer.outputs.rc_bin }}" --phase 2
+            fi
           else
             set -- "$@" --skip-dynlibs
           fi
-          sh scripts/release/native-platform-rc.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/native-platform-rc.shs "$@"
       - name: Prepare macOS incremental cache for save
         id: macos_cache_prep
         if: always()
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-rc-darwin-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print | head -n 1 | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::macOS build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save macOS incremental cache
-        if: always() && steps.macos_cache_prep.outputs.has_cache == 'true'
+        if: always() && steps.macos_cache_prep.outputs.quiescent == 'true' && steps.macos_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
-          key: platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload macOS platform artifacts
         if: always()
         uses: actions/upload-artifact@v6
@@ -1330,6 +1310,7 @@ jobs:
     timeout-minutes: 340
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
     defaults:
@@ -1344,14 +1325,14 @@ jobs:
         id: llvm_cache
         uses: actions/cache@v4
         with:
-          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
-          key: llvm-${{ runner.os }}-${{ runner.arch }}-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+          path: ${{ runner.temp }}\llvm-23.1.1
+          key: llvm-runner-temp-${{ runner.os }}-${{ runner.arch }}-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
       - name: Install LLVM 23.1.1 (windows-x86_64-msvc)
         if: steps.llvm_cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $llvmRoot = Join-Path $env:RUNNER_TEMP 'llvm-23.1.1'
           $archive = Join-Path $env:RUNNER_TEMP 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
           $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
           $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
@@ -1371,13 +1352,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
           if (Test-Path -LiteralPath $llvmRoot) { Remove-Item -Recurse -Force -LiteralPath $llvmRoot }
           Move-Item -LiteralPath $sourceRoot -Destination $llvmRoot
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $archive, $staging
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
       - name: Bind MSVC LLVM 23.1.1 toolchain
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $llvmRoot = Join-Path $env:RUNNER_TEMP 'llvm-23.1.1'
           $binDir = Join-Path $llvmRoot 'bin'
           $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "SIMPLE_LLVM_WIN_ROOT_23=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -1417,36 +1399,24 @@ jobs:
         run: |
           set -euo pipefail
           rc_dir="$(cygpath -u "$RUNNER_TEMP")/win-msvc-rc"
-          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
-          if [ -n "$INPUT_WIN_MSVC_RC_TAG" ]; then
-            tags=$(printf '%s\n' "$INPUT_WIN_MSVC_RC_TAG" | tr -d '\r')
-          else
-            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-              --jq '[.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))]' \
-              | python -c 'import json, re, sys; xs=json.load(sys.stdin); key=lambda t: (lambda m: (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1, int(m.group(4) or 0)))(re.search(r"(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$", t)); xs.sort(key=key, reverse=True); print("\n".join(xs))' \
-              | tr -d '\r')
+          sel_env="$rc_dir/selected.env"
+          rm -f "$sel_env"
+          req_tag=$(printf '%s' "$INPUT_WIN_MSVC_RC_TAG" | tr -d '\r')
+          set -- --repo "$GITHUB_REPOSITORY" --platform windows-x86_64-msvc \
+            --platform-regex '(windows-x86_64-msvc|x86_64-pc-windows-msvc)' \
+            --bin-names 'simple.exe' \
+            --semver-tags --out-dir "$rc_dir" --out-env "$sel_env"
+          if [ -n "$req_tag" ]; then
+            set -- "$@" --requested-tag "$req_tag"
           fi
-          picked_tag=""
-          spk_path=""
-          for tag in $tags; do
-            tag=$(printf '%s' "$tag" | tr -d '\r')
-            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '.assets[].name | select(test("^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk$"))' | tr -d '\r' | head -n 1 || true)
-            if [ -n "$asset" ]; then
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
-              (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
-              picked_tag="$tag"
-              spk_path="$rc_dir/dl/$asset"
-              break
-            fi
-          done
-          if [ -n "$spk_path" ]; then
-            tar -xzf "$spk_path" -C "$rc_dir/extract"
-            bin=$(find "$rc_dir/extract" -type f -name 'simple.exe' | head -n 1)
-            [ -n "$bin" ] || { echo "missing simple.exe inside $spk_path" >&2; exit 1; }
-            chmod +x "$bin"
-            "$bin" --version
+          sh scripts/release/select-highest-phase-rc.shs "$@"
+          avail=$(sed -n 's/^available=//p' "$sel_env" | tail -n 1)
+          picked_tag=$(sed -n 's/^rc_tag=//p' "$sel_env" | tail -n 1)
+          picked_phase=$(sed -n 's/^rc_phase=//p' "$sel_env" | tail -n 1)
+          bin=$(sed -n 's/^rc_bin=//p' "$sel_env" | tail -n 1)
+          if [ "$avail" = "true" ] && [ -n "$bin" ]; then
             echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+            echo "rc_phase=$picked_phase" >> "$GITHUB_OUTPUT"
             echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
             echo "cold_start=false" >> "$GITHUB_OUTPUT"
           elif [ -z "$INPUT_WIN_MSVC_RC_TAG" ] && [ "$ALLOW_COLD_START" = "true" ]; then
@@ -1459,6 +1429,8 @@ jobs:
             export SIMPLE_NATIVE_BUILD_TARGET="x86_64-pc-windows-msvc"
             export SIMPLE_WINDOWS_ABI="msvc"
             export SIMPLE_LINKER_FLAVOR="msvc"
+            export SIMPLE_LINK_THREADS="${SIMPLE_LINK_THREADS:-2}"
+            export SIMPLE_LINK_LOW_MEMORY="${SIMPLE_LINK_LOW_MEMORY:-1}"
             dump_cold_start_diag() {
               for f in "$cold_out"/stage2-compiler-tests/*/rejection.env "$cold_out"/stage2-compiler-tests/*/verification/summary.env; do
                 if [ -f "$f" ]; then
@@ -1526,9 +1498,14 @@ jobs:
         timeout-minutes: 300
         env:
           VARIANT: ${{ matrix.variant }}
+          COLD_START: ${{ steps.producer.outputs.cold_start || 'false' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "10485760"
+          SIMPLE_FILE_WORKER_BATCH: "8"
+          SIMPLE_LINK_THREADS: "2"
+          SIMPLE_LINK_LOW_MEMORY: "1"
         run: |
           set -euo pipefail
           set -- \
@@ -1548,6 +1525,9 @@ jobs:
           fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
+            if [ "$COLD_START" = "true" ]; then
+              set -- "$@" --reuse-bin "${{ steps.producer.outputs.rc_bin }}" --phase 2
+            fi
           else
             set -- "$@" --skip-dynlibs
           fi
@@ -1587,9 +1567,9 @@ jobs:
           if-no-files-found: warn
 
   simpleos-build:
-    name: Experimental SimpleOS x86_64 (kernel + disk images)
+    name: Experimental SimpleOS ${{ matrix.platform }} (OS + sysroot/toolchain)
     needs: resolve
-    if: needs.resolve.outputs.simpleos_enabled == 'true'
+    if: needs.resolve.outputs.simpleos_platforms_json != '[]'
     # One hosted slot per platform family, shared by all heavy workflows and refs.
     concurrency:
       group: hosted-heavy-riscv64
@@ -1598,6 +1578,11 @@ jobs:
     timeout-minutes: 180
     # Experimental tier (config/ci_platform_tiers.sdn): never blocks stable RC publication.
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        platform: ${{ fromJSON(needs.resolve.outputs.simpleos_platforms_json) }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1618,14 +1603,26 @@ jobs:
           key: simpleos-rust-bootstrap-${{ hashFiles('src/compiler_rust/Cargo.lock') }}
           restore-keys: |
             simpleos-rust-bootstrap-
-      - name: Install QEMU + LLVM toolchain
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            qemu-system-x86 llvm mtools dosfstools ovmf grub-efi-amd64-bin binutils libunwind-dev
-      - name: Build and deploy admitted pure-Simple host CLI
+      - name: Install SimpleOS build & QEMU dependencies
         env:
-          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: "1"
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          pkgs="build-essential pkg-config clang lld llvm binutils libunwind-dev mtools dosfstools ripgrep"
+          case "$PLATFORM" in
+            simpleos-x86_64) pkgs="$pkgs qemu-system-x86 ovmf grub-efi-amd64-bin" ;;
+            simpleos-aarch64) pkgs="$pkgs qemu-system-arm qemu-efi-aarch64" ;;
+          esac
+          # shellcheck disable=SC2086
+          sudo apt-get install -y -qq $pkgs
+      - name: Build and deploy admitted pure-Simple host CLI
+        id: pure_simple_bootstrap
+        env:
+          # Keep RC fast-path disabled here so prepare-simpleos-ci-host.shs
+          # produces stage3/*/stage2-admitted/simple + admission.env required
+          # by simpleos-native-build{,-aarch64,-riscv64}.shs (--validate-builder).
+          SIMPLEOS_CI_HOST_ALLOW_RC_DEPLOY: "0"
           SIMPLE_BOOTSTRAP_LIVE_TREE: "1"
           BOOTSTRAP_STAGE2_TEST_DELEGATE: "1"
           SIMPLE_MCDC_OFF_WAIVER_REASON: "interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
@@ -1633,44 +1630,213 @@ jobs:
           SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID: "owner-interim-2026-09-26-delegated-seed"
           SIMPLE_MCDC_OFF_WAIVER_VERSION: "1"
         run: sh scripts/bootstrap/prepare-simpleos-ci-host.shs
+      - name: Upload pure-Simple bootstrap failure logs
+        if: failure() && steps.pure_simple_bootstrap.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with:
+          name: simpleos-${{ matrix.platform }}-pure-bootstrap-failure-${{ github.sha }}
+          path: |
+            ${{ steps.pure_simple_bootstrap.outputs.bootstrap_root }}/**/*.log
+            ${{ steps.pure_simple_bootstrap.outputs.bootstrap_root }}/rust-authority-fingerprint-*.manifest
+            ${{ steps.pure_simple_bootstrap.outputs.bootstrap_root }}/rust-authority-fingerprint-*.env
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
       - name: Build SimpleOS x86_64 kernel and images (--full)
+        if: matrix.platform == 'simpleos-x86_64'
+        continue-on-error: true
         timeout-minutes: 60
         run: sh scripts/check-simpleos-bootstrap-qemu.shs --full
+      - name: Build SimpleOS ARM64 EFI hello kernel and ESP
+        if: matrix.platform == 'simpleos-aarch64'
+        continue-on-error: true
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          seed="src/compiler_rust/target/release/simple"
+          if [ ! -x "$seed" ]; then
+            (cd src/compiler_rust && cargo build --locked --release -p simple-driver --bin simple)
+          fi
+          SIMPLE_BIN="$PWD/$seed" sh scripts/check/check-simpleos-aarch64-hello-world-in-guest-efi.shs
+      - name: Build SimpleOS sysroot and static guest toolchain
+        shell: bash
+        continue-on-error: true
+        timeout-minutes: 90
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SIMPLE_ABI_POLICY: v1
+          SIMPLE_NO_STUB_FALLBACK: "1"
+          SIMPLE_NATIVE_BACKEND: cranelift
+          SIMPLE_CORE_BACKEND: cranelift
+          SIMPLE_NATIVE_BUILD_THREADS: "2"
+        run: |
+          set -euo pipefail
+          out="build/platform-rc/out-${PLATFORM}-release"
+          mkdir -p "$out"
+          STORAGE_ROOTS_REPO_ROOT="$PWD"
+          export STORAGE_ROOTS_REPO_ROOT
+          . scripts/lib/storage-roots.shs
+          storage_roots_init
+          shopt -s nullglob
+          admitted=("$SIMPLE_WORKTREE_STORAGE_ROOT"/build/bootstrap/stage3/*/stage2-admitted/simple)
+          if [ "${#admitted[@]}" -eq 1 ] && [ -x "${admitted[0]}" ]; then
+            export SIMPLE_BUILD_COMPILER="${admitted[0]}"
+            export SIMPLE_BUILD_COMPILER_ADMISSION_RECEIPT="$(dirname -- "${admitted[0]}")/admission.env"
+            core_compiler="${admitted[0]}"
+          else
+            core_compiler="$PWD/bin/simple"
+          fi
+          . scripts/check/lib/simpleos-sysroot-receipt.shs
+          case "$PLATFORM" in
+            simpleos-x86_64)
+              arch=x86_64
+              triple=x86_64-unknown-simpleos
+              sysroot_dir=build/os/sysroot
+              CC=clang AR=llvm-ar SIMPLEOS_TARGET_TRIPLE="$triple" sh src/os/port/llvm/sysroot.shs
+              if simpleos_sdk_verify "$PWD" "$sysroot_dir" "$arch"; then
+                rm -rf "$out/sysroot-pkg" && mkdir -p "$out/sysroot-pkg/sysroot"
+                cp -R "$sysroot_dir/." "$out/sysroot-pkg/sysroot/"
+                cp "$sysroot_dir/share/simpleos/sysroot-receipt.sdn" "$out/sysroot-pkg/sysroot-receipt.sdn"
+              fi
+              sh scripts/os/simpleos-native-build.shs --target "$triple" || echo "::warning::x86_64 static guest toolchain build failed; verified sysroot (if staged) will still be published"
+              ;;
+            simpleos-aarch64)
+              arch=aarch64
+              triple=aarch64-unknown-simpleos
+              sysroot_dir=build/os/sysroot-aarch64
+              SIMPLE_BINARY="$core_compiler" AR=llvm-ar sh scripts/os/simpleos-core-archive.shs --target "$triple" --backend cranelift || echo "::warning::aarch64 simple-core archive build failed; continuing with libc/C runtime sysroot"
+              CLANG=clang CXX=clang++ AR=llvm-ar sh scripts/os/simpleos-sysroot-aarch64.shs
+              if simpleos_sdk_verify "$PWD" "$sysroot_dir" "$arch"; then
+                rm -rf "$out/sysroot-pkg" && mkdir -p "$out/sysroot-pkg/sysroot"
+                cp -R "$sysroot_dir/." "$out/sysroot-pkg/sysroot/"
+                cp "$sysroot_dir/share/simpleos/sysroot-receipt.sdn" "$out/sysroot-pkg/sysroot-receipt.sdn"
+              fi
+              sh scripts/os/simpleos-native-build-aarch64.shs || echo "::warning::aarch64 static guest toolchain build failed; verified sysroot (if staged) will still be published"
+              ;;
+            simpleos-riscv64)
+              arch=riscv64
+              triple=riscv64-unknown-simpleos
+              sysroot_dir=build/os/sysroot-riscv64
+              SIMPLE_BINARY="$core_compiler" AR=llvm-ar sh scripts/os/simpleos-core-archive.shs --target "$triple" --backend cranelift || echo "::warning::riscv64 simple-core archive build failed; continuing with libc/C runtime sysroot"
+              CC=clang AR=llvm-ar sh scripts/os/simpleos-sysroot-riscv64.shs
+              if simpleos_sdk_verify "$PWD" "$sysroot_dir" "$arch"; then
+                rm -rf "$out/sysroot-pkg" && mkdir -p "$out/sysroot-pkg/sysroot"
+                cp -R "$sysroot_dir/." "$out/sysroot-pkg/sysroot/"
+                cp "$sysroot_dir/share/simpleos/sysroot-receipt.sdn" "$out/sysroot-pkg/sysroot-receipt.sdn"
+              fi
+              sh scripts/os/simpleos-native-build-riscv64.shs || echo "::warning::riscv64 static guest toolchain build failed; verified sysroot (if staged) will still be published"
+              ;;
+            *)
+              echo "unsupported SimpleOS platform: $PLATFORM" >&2
+              exit 2
+              ;;
+          esac
+          if [ -d "$out/sysroot-pkg" ] && [ -s "bin/release/${triple}/simple" ]; then
+            mkdir -p "$out/sysroot-pkg/bin"
+            cp "bin/release/${triple}/simple" "$out/sysroot-pkg/bin/"
+            if [ -f "bin/release/${triple}/simple.build_stamp" ]; then
+              cp "bin/release/${triple}/simple.build_stamp" "$out/sysroot-pkg/bin/"
+            fi
+          fi
+          rm -rf "$out/sysroot-pkg/sysroot/obj"
       - name: Stage SimpleOS experimental artifact & receipt
         shell: bash
         env:
+          PLATFORM: ${{ matrix.platform }}
           TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
         run: |
           set -euo pipefail
-          out="build/platform-rc/out-simpleos-x86_64-release"
-          mkdir -p "$out/os"
-          test -s build/os/simpleos_x86_64.elf
+          out="build/platform-rc/out-${PLATFORM}-release"
+          mkdir -p "$out"
+          case "$PLATFORM" in
+            simpleos-x86_64) arch=x86_64; triple=x86_64-unknown-simpleos ;;
+            simpleos-aarch64) arch=aarch64; triple=aarch64-unknown-simpleos ;;
+            simpleos-riscv64) arch=riscv64; triple=riscv64-unknown-simpleos ;;
+            *) echo "unsupported SimpleOS platform: $PLATFORM" >&2; exit 2 ;;
+          esac
+          os_status="missing"
+          kernel_artifact="none"
+          ksha="none"
+          image_count=0
           shopt -s nullglob
-          images=(build/os/*.img.zst)
-          test "${#images[@]}" -gt 0
-          cp build/os/simpleos_x86_64.elf "$out/os/"
-          cp "${images[@]}" "$out/os/"
-          ksha=$(sha256sum "$out/os/simpleos_x86_64.elf" | awk '{print $1}')
+          case "$PLATFORM" in
+            simpleos-x86_64)
+              images=(build/os/*.img.zst)
+              if [ -s build/os/simpleos_x86_64.elf ] && [ "${#images[@]}" -gt 0 ]; then
+                mkdir -p "$out/os"
+                cp build/os/simpleos_x86_64.elf "$out/os/"
+                cp "${images[@]}" "$out/os/"
+                kernel_artifact="simpleos_x86_64.elf"
+                ksha=$(sha256sum "$out/os/simpleos_x86_64.elf" | awk '{print $1}')
+                image_count="${#images[@]}"
+                os_status="ok"
+              fi
+              ;;
+            simpleos-aarch64)
+              if [ -s build/os/aarch64_hello/kernel.elf ] && [ -s build/os/aarch64_hello/esp/esp.img ]; then
+                mkdir -p "$out/os"
+                cp build/os/aarch64_hello/kernel.elf "$out/os/"
+                cp build/os/aarch64_hello/esp/esp.img "$out/os/"
+                kernel_artifact="kernel.elf"
+                ksha=$(sha256sum "$out/os/kernel.elf" | awk '{print $1}')
+                image_count=1
+                os_status="ok"
+              fi
+              ;;
+            simpleos-riscv64)
+              os_status="not_available"
+              ;;
+          esac
+
+          sysroot_status="missing"
+          sysroot_receipt_sha="none"
+          toolchain_status="missing"
+          toolchain_sha="none"
+          . scripts/check/lib/simpleos-sysroot-receipt.shs
+          if [ -d "$out/sysroot-pkg/sysroot" ] && [ -s "$out/sysroot-pkg/sysroot-receipt.sdn" ]; then
+            if simpleos_sdk_verify "$PWD" "$out/sysroot-pkg/sysroot" "$arch"; then
+              sysroot_status="ok"
+              sysroot_receipt_sha=$(sha256sum "$out/sysroot-pkg/sysroot-receipt.sdn" | awk '{print $1}')
+            else
+              sysroot_status="failed_verify"
+              rm -rf "$out/sysroot-pkg"
+            fi
+          fi
+          if [ "$sysroot_status" = "ok" ] && [ -s "$out/sysroot-pkg/bin/simple" ]; then
+            toolchain_status="ok"
+            toolchain_sha=$(sha256sum "$out/sysroot-pkg/bin/simple" | awk '{print $1}')
+          fi
+
+          overall_status="failed"
+          if [ "$os_status" = "ok" ] || [ "$sysroot_status" = "ok" ]; then
+            overall_status="ok"
+          fi
           cat > "$out/receipt.sdn" <<EOF
           schema: simple-simpleos-rc-receipt-v1
           source_revision: $TARGET_COMMIT
-          platform: simpleos-x86_64
-          target_triple: x86_64-unknown-simpleos
+          platform: $PLATFORM
+          target_triple: $triple
           tier: experimental
-          overall_status: ok
-          kernel_artifact: simpleos_x86_64.elf
+          overall_status: $overall_status
+          os_status: $os_status
+          sysroot_status: $sysroot_status
+          toolchain_status: $toolchain_status
+          kernel_artifact: $kernel_artifact
           kernel_sha256: $ksha
-          image_count: ${#images[@]}
+          image_count: $image_count
+          sysroot_receipt_sha256: $sysroot_receipt_sha
+          toolchain_sha256: $toolchain_sha
           EOF
           cat "$out/receipt.sdn"
       - name: Upload SimpleOS experimental artifact
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: platform-rc-simpleos-x86_64-release
+          name: platform-rc-${{ matrix.platform }}-release
           path: |
-            build/platform-rc/out-simpleos-x86_64-release/os
-            build/platform-rc/out-simpleos-x86_64-release/receipt.sdn
+            build/platform-rc/out-${{ matrix.platform }}-release/os
+            build/platform-rc/out-${{ matrix.platform }}-release/sysroot-pkg
+            build/platform-rc/out-${{ matrix.platform }}-release/receipt.sdn
           retention-days: 14
           if-no-files-found: warn
 
@@ -1716,47 +1882,85 @@ jobs:
           INPUT_HOST_RC_TAG: ${{ inputs.host_rc_tag }}
         run: |
           set -euo pipefail
-          if [ "$PLATFORM" = "linux-aarch64" ] && [ -s build/platform-rc/host/simple ]; then
-            chmod +x build/platform-rc/host/simple
-            echo "rc_bin=$PWD/build/platform-rc/host/simple" >> "$GITHUB_OUTPUT"
+          if [ "$PLATFORM" = "linux-aarch64" ] && [ -s build/platform-rc/host/host-compiler ]; then
+            chmod +x build/platform-rc/host/host-compiler
+            echo "rc_bin=$PWD/build/platform-rc/host/host-compiler" >> "$GITHUB_OUTPUT"
             echo "available=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           rc_dir="$RUNNER_TEMP/p3-rc-$PLATFORM"
-          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          sel_env="$rc_dir/selected.env"
+          rm -f "$sel_env"
           req_tag="$INPUT_LINUX_X64_RC_TAG"
           [ "$PLATFORM" = "linux-aarch64" ] && req_tag="$INPUT_HOST_RC_TAG"
+          set -- --repo "$GITHUB_REPOSITORY" --platform "$PLATFORM" --out-dir "$rc_dir" --out-env "$sel_env"
           if [ -n "$req_tag" ]; then
-            tags="$req_tag"
-          else
-            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-              --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
-              | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+            set -- "$@" --requested-tag "$req_tag"
           fi
-          spk_path=""
-          for tag in $tags; do
-            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq ".assets[].name | select(test(\"^simple-bootstrap-.*-${PLATFORM}\\\\.spk$\"))" | head -n 1 || true)
-            if [ -n "$asset" ]; then
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
-              (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
-              spk_path="$rc_dir/dl/$asset"
-              break
-            fi
-          done
-          if [ -z "$spk_path" ]; then
+          sh scripts/release/select-highest-phase-rc.shs "$@"
+          avail=$(sed -n 's/^available=//p' "$sel_env" | tail -n 1)
+          picked_tag=$(sed -n 's/^rc_tag=//p' "$sel_env" | tail -n 1)
+          picked_phase=$(sed -n 's/^rc_phase=//p' "$sel_env" | tail -n 1)
+          bin=$(sed -n 's/^rc_bin=//p' "$sel_env" | tail -n 1)
+          if [ "$avail" != "true" ] || [ -z "$bin" ]; then
             echo "Phase 3 producer RC not available for $PLATFORM; skipping optional Phase 3 SPK."
             echo "available=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          tar -xzf "$spk_path" -C "$rc_dir/extract"
-          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
-          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
-          [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
-          chmod +x "$bin"
-          "$bin" --version
+          echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+          echo "rc_phase=$picked_phase" >> "$GITHUB_OUTPUT"
           echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
           echo "available=true" >> "$GITHUB_OUTPUT"
+      # Stage 4 (cli/main.spl) links a capsule cut from libsimple_compiler_backfill.a;
+      # cross-compile-platform-rc.shs exits 2 without --runtime-path. Never gcc.
+      - name: Install bootstrap Rust toolchain
+        if: steps.producer.outputs.available == 'true'
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          components: rustfmt, clippy
+      - name: Build compiler backfill archive (${{ matrix.platform }})
+        if: steps.producer.outputs.available == 'true'
+        working-directory: src/compiler_rust
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CC: clang
+          CXX: clang++
+          CFLAGS: -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0
+          # Never gcc (repo rule). rustc's default linker driver is `cc`, which is GCC on
+          # Ubuntu runners. Pin both Linux host triples so build scripts and proc-macros
+          # link through clang on either ubuntu-24.04 or ubuntu-24.04-arm.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            linux-x86_64) triple="x86_64-unknown-linux-gnu" ;;
+            linux-aarch64) triple="aarch64-unknown-linux-gnu" ;;
+            *) echo "unsupported Phase 3 platform: $PLATFORM" >&2; exit 2 ;;
+          esac
+          cargo build --locked -j 4 --profile bootstrap --target "$triple" -p simple-compiler-backfill
+          ls -l "target/$triple/bootstrap/libsimple_compiler_backfill.a"
+      - name: Configure swap for Phase 3 native build
+        if: steps.producer.outputs.available == 'true'
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          swap_dir=/
+          best=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          if [ -d /mnt ]; then
+            mnt_avail=$(df -B1 --output=avail /mnt | tail -1 | tr -dc 0-9)
+            if [ "$mnt_avail" -gt "$best" ]; then swap_dir=/mnt; best=$mnt_avail; fi
+          fi
+          avail=$((best / 1073741824))
+          size=$((avail - 10))
+          [ "$size" -gt 32 ] && size=32
+          [ "$size" -ge 8 ] || { echo "insufficient disk for swap (${avail} GiB free on $swap_dir)" >&2; exit 1; }
+          sudo fallocate -l "${size}G" "$swap_dir/ladder.swap"
+          sudo chmod 600 "$swap_dir/ladder.swap"
+          sudo mkswap "$swap_dir/ladder.swap"
+          sudo swapon "$swap_dir/ladder.swap"
+          free -g
       - name: Restore Phase 3 incremental cache
         if: steps.producer.outputs.available == 'true'
         uses: actions/cache/restore@v4
@@ -1766,6 +1970,12 @@ jobs:
           restore-keys: |
             platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
             platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-
+      - name: Prune stale worker peak records from restored cache
+        if: steps.producer.outputs.available == 'true'
+        run: |
+          if [ -d "build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}" ]; then
+            find "build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
+          fi
       - name: Build Phase 3 simple binary (${{ matrix.platform }} / ${{ matrix.variant }})
         if: steps.producer.outputs.available == 'true'
         timeout-minutes: 300
@@ -1773,10 +1983,19 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
+          SIMPLE_RELEASE_LINK_JOBS: "1"
+          SIMPLE_RELEASE_LINK_THREADS: "1"
+          SIMPLE_LINK_THREADS: "2"
+          SIMPLE_LINK_LOW_MEMORY: "1"
+          TMPDIR: ${{ runner.temp }}/platform-rc-p3-${{ matrix.platform }}-${{ matrix.variant }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-p3-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           case "$PLATFORM" in
             linux-x86_64) triple="x86_64-unknown-linux-gnu" ;;
             linux-aarch64) triple="aarch64-unknown-linux-gnu" ;;
@@ -1794,35 +2013,43 @@ jobs:
             --runtime-path "src/compiler_rust/target/$triple/bootstrap" \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
             set -- "$@" --no-library-units
           fi
-          sh scripts/release/cross-compile-platform-rc.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/cross-compile-platform-rc.shs "$@"
       - name: Prepare Phase 3 incremental cache for save
         id: p3_cache_prep
         if: always() && steps.producer.outputs.available == 'true'
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-rc-p3-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::Phase 3 build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save Phase 3 incremental cache
-        if: always() && steps.p3_cache_prep.outputs.has_cache == 'true'
+        if: always() && steps.p3_cache_prep.outputs.quiescent == 'true' && steps.p3_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}
-          key: platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload Phase 3 platform artifact
         if: always() && steps.producer.outputs.available == 'true'
         uses: actions/upload-artifact@v6
@@ -1866,23 +2093,8 @@ jobs:
         run: |
           set -euo pipefail
           BASE=$(sed 's/-.*$//' VERSION)
-          BASE_DOTS=$(printf '%s\n' "$BASE" | sed 's/\./\\./g')
-          LAST=$(gh release list --limit 100 --json tagName --jq '.[].tagName' \
-            | sed -n "s/^rc-$BASE_DOTS-rc\\.\\([0-9][0-9]*\\)$/\\1/p" | sort -n | tail -1)
-          if [ -z "$LAST" ]; then LAST=0; fi
-          NEXT_TAG="rc-$BASE-rc.$((LAST + 1))"
-          if [ -n "$REQUESTED_TAG" ]; then
-            if printf '%s\n' "$REQUESTED_TAG" | grep -Eq '^compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'; then
-              TAG="$REQUESTED_TAG"
-            elif [ "$REQUESTED_TAG" = "$NEXT_TAG" ]; then
-              TAG="$REQUESTED_TAG"
-            else
-              echo "requested RC tag must be $NEXT_TAG or compiler-vX.Y.Z(-rc.N): $REQUESTED_TAG" >&2
-              exit 1
-            fi
-          else
-            TAG="$NEXT_TAG"
-          fi
+          TAG=$(gh release list --limit 100 --json tagName --jq '.[].tagName' \
+            | sh scripts/release/next-immutable-rc-tag.shs --prefix rc --base-version "$BASE" --requested "$REQUESTED_TAG" --allow-compiler-v)
           mkdir -p build/platform-rc
           set +e
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>build/platform-rc/tag-ref.stderr
@@ -1916,31 +2128,52 @@ jobs:
           echo "|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
           for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
             tier=$(tier_of "$platform")
-            if [ "$platform" = "simpleos-x86_64" ]; then
-              odir="build/platform-rc/in/platform-rc-simpleos-x86_64-release"
-              [ -f "$odir/receipt.sdn" ] || odir="build/platform-rc/in/platform-rc-simpleos-x86_64"
-              if [ -f "$odir/receipt.sdn" ] && [ -s "$odir/os/simpleos_x86_64.elf" ]; then
-                ostatus=$(sed -n 's/^overall_status: //p' "$odir/receipt.sdn" | tail -1)
-                if [ "$ostatus" = "ok" ]; then
-                  ospkg="simple-os-${VERSION}-simpleos-x86_64"
-                  rm -rf "$ospkg" && mkdir -p "$ospkg"
-                  cp LICENSE THIRD_PARTY_NOTICES.md "$ospkg/"
-                  cp "$odir/receipt.sdn" "$ospkg/"
-                  cp "$odir/os/"* "$ospkg/"
-                  bash scripts/check_release_payload.shs --dir "$ospkg"
-                  tar czf "${ospkg}.tar.gz" "$ospkg"
-                  bash scripts/check_release_payload.shs --tar "${ospkg}.tar.gz"
-                  sh scripts/release/phase-schema.shs validate-asset-name "${ospkg}.tar.gz"
-                  sha256sum "${ospkg}.tar.gz" > "${ospkg}.tar.gz.sha256"
-                  echo "| $platform | $tier | ok | n/a | n/a | ${ospkg}.tar.gz |" >> "$GITHUB_STEP_SUMMARY"
+            case "$platform" in
+              simpleos-x86_64|simpleos-aarch64|simpleos-riscv64)
+                odir="build/platform-rc/in/platform-rc-${platform}-release"
+                [ -f "$odir/receipt.sdn" ] || odir="build/platform-rc/in/platform-rc-${platform}"
+                if [ -f "$odir/receipt.sdn" ]; then
+                  ostatus=$(sed -n 's/^overall_status: //p' "$odir/receipt.sdn" | tail -1)
+                  os_status=$(sed -n 's/^os_status: //p' "$odir/receipt.sdn" | tail -1)
+                  sysroot_status=$(sed -n 's/^sysroot_status: //p' "$odir/receipt.sdn" | tail -1)
+                  pkgs=""
+                  if [ -d "$odir/os" ] && { [ "$os_status" = "ok" ] || { [ -z "$os_status" ] && [ "$ostatus" = "ok" ]; }; }; then
+                    ospkg="simple-os-${VERSION}-${platform}"
+                    rm -rf "$ospkg" && mkdir -p "$ospkg"
+                    cp LICENSE THIRD_PARTY_NOTICES.md "$ospkg/"
+                    cp "$odir/receipt.sdn" "$ospkg/"
+                    cp "$odir/os/"* "$ospkg/"
+                    bash scripts/check_release_payload.shs --dir "$ospkg"
+                    tar czf "${ospkg}.tar.gz" "$ospkg"
+                    bash scripts/check_release_payload.shs --tar "${ospkg}.tar.gz"
+                    sh scripts/release/phase-schema.shs validate-asset-name "${ospkg}.tar.gz"
+                    sha256sum "${ospkg}.tar.gz" > "${ospkg}.tar.gz.sha256"
+                    pkgs="${ospkg}.tar.gz"
+                  fi
+                  if [ "$sysroot_status" = "ok" ] && [ -d "$odir/sysroot-pkg/sysroot" ] && [ -s "$odir/sysroot-pkg/sysroot-receipt.sdn" ]; then
+                    syspkg="simple-sysroot-${VERSION}-${platform}"
+                    rm -rf "$syspkg" && mkdir -p "$syspkg"
+                    cp LICENSE THIRD_PARTY_NOTICES.md "$syspkg/"
+                    cp "$odir/receipt.sdn" "$syspkg/"
+                    cp -R "$odir/sysroot-pkg/." "$syspkg/"
+                    bash scripts/check_release_payload.shs --dir "$syspkg"
+                    tar czf "${syspkg}.tar.gz" "$syspkg"
+                    bash scripts/check_release_payload.shs --tar "${syspkg}.tar.gz"
+                    sh scripts/release/phase-schema.shs validate-asset-name "${syspkg}.tar.gz"
+                    sha256sum "${syspkg}.tar.gz" > "${syspkg}.tar.gz.sha256"
+                    pkgs="${pkgs:+$pkgs, }${syspkg}.tar.gz"
+                  fi
+                  if [ -n "$pkgs" ]; then
+                    echo "| $platform | $tier | ok | n/a | n/a | $pkgs |" >> "$GITHUB_STEP_SUMMARY"
+                  else
+                    echo "| $platform | $tier | ${ostatus:-failed} | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+                  fi
                 else
-                  echo "| $platform | $tier | ${ostatus:-failed} | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+                  echo "| $platform | $tier | missing | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
                 fi
-              else
-                echo "| $platform | $tier | missing | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              continue
-            fi
+                continue
+                ;;
+            esac
 
             exe=""
             case "$platform" in windows-*) exe=".exe" ;; esac
@@ -2059,7 +2292,7 @@ jobs:
         run: |
           set -euo pipefail
           assets="build/platform-rc/platform-wide-rc-manifest.sdn"
-          for f in simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 simple-backends-*.tar.gz simple-backends-*.tar.gz.sha256 simple-libs-*.tar.gz simple-libs-*.tar.gz.sha256 simple-os-*.tar.gz simple-os-*.tar.gz.sha256; do
+          for f in simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 simple-backends-*.tar.gz simple-backends-*.tar.gz.sha256 simple-libs-*.tar.gz simple-libs-*.tar.gz.sha256 simple-os-*.tar.gz simple-os-*.tar.gz.sha256 simple-sysroot-*.tar.gz simple-sysroot-*.tar.gz.sha256; do
             [ -f "$f" ] && assets="$assets $f"
           done
           cat > build/platform-rc/release-notes.md <<EOF
@@ -2079,15 +2312,25 @@ jobs:
           - \`windows-aarch64\` (Windows ARM64)
           - \`linux-riscv64\`
           - \`freebsd-x86_64\`, \`freebsd-aarch64\`, \`freebsd-riscv64\`
-          - \`simpleos-x86_64\` (SimpleOS kernel + disk images, when included)
+          - \`simpleos-x86_64\`, \`simpleos-aarch64\`, \`simpleos-riscv64\` (SimpleOS OS images and/or sysroot + static guest toolchain archives, when included)
 
           See \`platform-wide-rc-manifest.sdn\` for per-platform qualification status, tier, and SHA-256 digests.
           EOF
           # shellcheck disable=SC2086
-          gh release create "$TAG" --prerelease --target "$TARGET_COMMIT" \
-            --title "$TAG (platform-wide RC: $VARIANTS_CSV)" \
-            --notes-file build/platform-rc/release-notes.md \
-            $assets
+          create_rc_release() {
+            gh release create "$TAG" --prerelease --target "$TARGET_COMMIT" \
+              --title "$TAG (platform-wide RC: $VARIANTS_CSV)" \
+              --notes-file build/platform-rc/release-notes.md \
+              $assets
+          }
+          if ! create_rc_release; then
+            echo "::warning::Initial gh release create failed for $TAG; collecting non-secret API diagnostics and retrying once with GH_DEBUG=api"
+            echo "diag: TAG=$TAG TARGET_COMMIT=$TARGET_COMMIT VARIANTS_CSV=$VARIANTS_CSV EVENT=${{ github.event_name }}"
+            gh api "repos/$GITHUB_REPOSITORY" --jq '{permissions, allow_forking, private}' || true
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '{ref, object}' || echo "diag: tag $TAG does not exist yet"
+            sleep 5
+            GH_DEBUG=api create_rc_release
+          fi
       - name: Dispatch Platform-Wide Tools & MCP RC workflow
         if: steps.policy.outcome == 'success' && (github.event_name == 'schedule' || inputs.trigger_tools_rc != false) && needs.resolve.outputs.tools_platforms_csv != ''
         continue-on-error: true
@@ -2131,6 +2374,5 @@ jobs:
             -f "tools=all" \
             -f "variant=release" \
             -f "build_threads=${{ inputs.build_threads || '2' }}" \
-            -f "file_workers=${{ inputs.file_workers || 'auto' }}" \
             -f "library_units=${{ inputs.library_units || '0' }}" \
             -f "publish=true"

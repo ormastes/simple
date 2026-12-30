@@ -320,7 +320,7 @@ expect(sha256_chunk(a)).to_equal(sha256_chunk(b))
 |-------|-------|
 | Category | Standard Library |
 | Status | Active |
-| Source | `test/01_unit/lib/gc_async_mut/svllm/model_executor/model_loader/tensor_pack_spec.spl` |
+| Source | `test/01_unit/lib/gc_async_mut/slang/model_executor/model_loader/tensor_pack_spec.spl` |
 | Updated | 2026-06-01 |
 | Generator | `simple spipe-docgen` (Simple) |
 

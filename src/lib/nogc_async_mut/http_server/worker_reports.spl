@@ -1,0 +1,77 @@
+"""
+# What a worker tells the server about its sockets
+
+A runtime error ends the thread of a worker, and nothing of the worker runs
+after it. The server then closes the sockets, so it has to know them. The
+worker sends "open n" after an accept and "shut n" before a close.
+
+The server says "read N", all lines read since the start, and the worker counts
+what waits. When nobody reads, it sends "incomplete" and no further sockets
+until "read N" comes; then "reset" and every socket it has.
+"""
+
+class SocketReports:
+    """The side of the worker."""
+    sent: i64
+    read: i64
+    most: i64
+    incomplete: bool
+
+    static fn new(max_connections: i64) -> SocketReports:
+        SocketReports(sent: 0, read: 0, most: 2 * max_connections + 64, incomplete: false)
+
+    me about_socket(line: text) -> text:
+        """The line to send for this one, "" for none."""
+        if self.incomplete:
+            return ""
+        self.sent = self.sent + 1
+        if self.sent - self.read > self.most:
+            self.incomplete = true
+            return "incomplete"
+        line
+
+    me were_read(command: text) -> bool:
+        """Takes "read N"; true when the worker has to send "reset". A number
+        that goes back or was never sent says nothing."""
+        val total = command.slice(5, command.byte_len()).to_int() ?? -1
+        if total <= self.read or total > self.sent:
+            return false
+        self.read = total
+        if not self.incomplete or self.sent - self.read >= self.most:
+            return false
+        self.incomplete = false
+        true
+
+class WorkerWatch:
+    """The side of the server: what it needs when the worker fails."""
+    slot: i64
+    listener_fd: i64
+    event_loop: i64
+    sockets: Dict<i64, bool>
+    incomplete: bool
+    lines_read: i64
+    lines_acknowledged: i64
+    # The worker came to its end and closed everything itself
+    ended: bool
+    # It failed, and no other was started yet
+    wanted: bool
+
+    static fn new(slot: i64, listener_fd: i64) -> WorkerWatch:
+        WorkerWatch(slot: slot, listener_fd: listener_fd, event_loop: -1, sockets: {}, incomplete: false,
+            lines_read: 0, lines_acknowledged: 0, ended: false, wanted: false)
+
+    me take(line: text):
+        self.lines_read = self.lines_read + 1
+        if line == "ended":
+            self.ended = true
+        elif line == "incomplete":
+            self.incomplete = true
+        elif line.starts_with("loop "):
+            self.event_loop = line.slice(5, line.byte_len()).to_int() ?? -1
+        elif line == "reset":
+            self.sockets = {}
+            self.incomplete = false
+        elif line.starts_with("open "):
+            self.sockets[line.slice(5, line.byte_len()).to_int() ?? -1] = true
+        elif line.starts_with("shut "):
+            self.sockets.remove(line.slice(5, line.byte_len()).to_int() ?? -1)

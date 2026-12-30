@@ -1,7 +1,7 @@
 # Caret JIT run splices 392 externs through the interpreter (unregistered JIT symbols)
 
 - **Filed:** 2026-11-13
-- **Status:** verification_pending (2026-12-17 linux_aarch64: fixed all 4 `getpid` HIR collisions, manifest check 0 missing / 2441 names, `extern_drift_tests` 3/3; live `llm_caret --help` clears `getpid` with 0 `hybrid-interp-splice` / 0 `[jit-fallback]` but exits 1 on seed HIR `E1003` cross-module `Result` TypeId mismatch).
+- **Status:** open (reopened 2026-12-23: `llm_caret --help` under the strict seed JIT exits 0 but still reports `reason=hybrid-interp-splice` for about 55 names; see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`)
 - **Related:** `doc/05_design/compiler/jit/jit_trait_dispatch_and_cross_module_link.md` (row 5)
 
 ## Symptom

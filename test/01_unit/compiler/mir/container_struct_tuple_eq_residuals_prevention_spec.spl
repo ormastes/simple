@@ -1,0 +1,109 @@
+# @cover src/compiler/50.mir/_MirLowering/generic_struct_spec_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/element_equality_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_payload_structural_eq_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_projection_types.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# MIR structural equality residuals prevention: negative controls, mixed scalar/record two-type-param calls, and multi-slot tuple payloads (native)
+
+Prevention for `native_container_struct_tuple_equality_by_address_2026-12-23`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val PREVENTION_SINGLE_MOD = r"""struct P:
+    x: i64
+    s: text
+
+struct Q:
+    k: i64
+
+struct ComplexField:
+    pair_dict: (i64, Dict<i64, P>)
+    opt_pair_dict: (i64, Dict<i64, P>)?
+
+enum MultiPayload:
+    Entry(tag: text, pair: (i64, Dict<i64, P>), items: [i64?])
+    Empty
+
+fn both_eq<T, U>(a1: T, a2: T, b1: U, b2: U) -> bool:
+    a1 == a2 and b1 == b2
+
+fn pair_both_eq<T, U>(p1: (T, U), p2: (T, U)) -> bool:
+    p1 == p2
+
+fn pick_first_if_eq<T, U>(p1: (T, U), p2: (T, U), fallback: T) -> T:
+    if p1 == p2: p1.0 else: fallback
+
+fn p(n: i64) -> P: P(x: n, s: "s{n}")
+
+fn main() -> i64:
+    print "mix_scalar {both_eq(p(1), p(1), 42, 42)} {both_eq(p(1), p(1), 42, 99)} {both_eq(42, 42, p(2), p(2))} {both_eq("hi", "hi", Q(k: 3), Q(k: 4))}"
+    print "pair_neg {pair_both_eq((p(1), Q(k: 2)), (p(1), Q(k: 3)))} {pair_both_eq((p(1), 7), (p(1), 7))} {pair_both_eq((p(1), 7), (p(2), 7))}"
+    val picked1 = pick_first_if_eq((p(5), Q(k: 1)), (p(5), Q(k: 1)), p(9))
+    val picked2 = pick_first_if_eq((p(5), Q(k: 1)), (p(5), Q(k: 2)), p(9))
+    print "picked {picked1.x} {picked2.x}"
+
+    val cf1 = ComplexField(pair_dict: (1, {2: p(3)}), opt_pair_dict: Some((4, {5: p(6)})))
+    val cf2 = ComplexField(pair_dict: (1, {2: p(3)}), opt_pair_dict: Some((4, {5: p(6)})))
+    val cf3 = ComplexField(pair_dict: (1, {2: p(9)}), opt_pair_dict: Some((4, {5: p(6)})))
+    val cf4 = ComplexField(pair_dict: (1, {2: p(3)}), opt_pair_dict: None)
+    print "cfield {cf1 == cf2} {cf1 != cf2} {cf1 == cf3} {cf1 == cf4}"
+
+    val a: [i64?] = [3, None]
+    var c: [i64?] = []
+    for x in a:
+        c.push(x)
+    val mp1 = MultiPayload.Entry(tag: "t", pair: (1, {8: p(4)}), items: a)
+    val mp2 = MultiPayload.Entry(tag: "t", pair: (1, {8: p(4)}), items: c)
+    val mp3 = MultiPayload.Entry(tag: "t", pair: (1, {8: p(5)}), items: c)
+    print "multi {mp1 == mp2} {mp1 != mp2} {mp1 == mp3} {mp1 == MultiPayload.Empty}"
+    0
+"""
+
+val PREV_MOD_A = r"""pub fn pair_both_eq<T, U>(p1: (T, U), p2: (T, U)) -> bool:
+    p1 == p2
+
+pub fn keep_when_eq<T>(a: T, b: T, fallback: T) -> T:
+    if a == b: a else: fallback
+"""
+
+val PREV_MOD_B = r"""use pkg.a.{pair_both_eq, keep_when_eq}
+
+struct Item:
+    id: i64
+    label: text
+
+fn main() -> i64:
+    val i1 = Item(id: 1, label: "one")
+    val i2 = Item(id: 1, label: "one")
+    val i3 = Item(id: 2, label: "two")
+    val kept1 = keep_when_eq(i1, i2, i3)
+    val kept2 = keep_when_eq(i1, i3, i3)
+    print "xmod_prev {pair_both_eq((i1, [1, 2]), (i2, [1, 2]))} {pair_both_eq((i1, [1, 2]), (i2, [1, 3]))} {kept1.id} {kept2.id}"
+    0
+"""
+
+describe "Container, struct, tuple, and generic equality residuals (prevention, native)":
+    if host_os() != "linux":
+        skip("distinguishes equal and unequal values across two-type-param generics and non-scalar tuple payloads", "the link line uses Linux linker flags")
+    else:
+        it "distinguishes equal and unequal values in mixed two-type-param generics, record tuple-dict fields, and multi-slot enum payloads":
+            step("Compile and run prevention program natively")
+            val out = native_program_output(PREVENTION_SINGLE_MOD, "mir_eq_residuals_prev_single")
+            val expected = "mix_scalar true false true false\n" +
+                "pair_neg false true false\n" +
+                "picked 5 9\n" +
+                "cfield true false false false\n" +
+                "multi true false false false\n"
+            expect(out).to_equal(expected)
+
+        it "supports cross-module two-type-param tuple equality and value-returning generic specialization":
+            step("Compile and link cross-module prevention program natively")
+            val out = native_modules_output(["pkg.a", "pkg.b"], [PREV_MOD_A, PREV_MOD_B], "mir_eq_residuals_prev_xmod")
+            expect(out).to_equal("xmod_prev true false 1 2\n")

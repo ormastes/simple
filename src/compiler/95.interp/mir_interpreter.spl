@@ -351,7 +351,7 @@ impl MirInterpreter:
         # ponytail: undefined locals fail closed instead of masquerading as zero.
         # Ordinary register reads keep one lookup; virtual heap lookup is only
         # needed when the current frame has no local with this address.
-        if val local_value = self.locals[lid]: return local_value
+        if val local_value = self.locals.get(lid): return local_value
         if self.array_slots.contains(lid):
             val slot = self.array_slots[lid]
             val elements = self.runtime_arrays[slot[0]]
@@ -781,6 +781,11 @@ impl MirInterpreter:
                 # Handled here (not in _execute_intrinsic) because lowering may
                 # discard the dest, so a returned value would be silently lost.
                 if name == "bounds_check":
+                    return self._execute_bounds_check_at(inst.span, dest, args)
+                if name == "index_check":
+                    # -len..-1 names an element from the end; the getter reads it.
+                    val from_end = self.get_operand(args[0])
+                    if from_end < 0 and from_end + self.get_operand(args[1]) >= 0: return None
                     return self._execute_bounds_check_at(inst.span, dest, args)
                 # abort as an *instruction* was a silent 0-return no-op; the
                 # Abort terminator already errors — keep instruction parity.
@@ -1539,7 +1544,7 @@ impl MirInterpreter:
         self.frame_locals_pool.pop()
         if d.len() > 0:
             d.clear()
-        d
+        if d.len() == 0: d else: {}
 
     me _take_frame_blocks() -> {i64: MirBlock}:
         """Take a blocks dict for an inner call frame: pooled (cleared) or fresh."""
@@ -1550,7 +1555,7 @@ impl MirInterpreter:
         self.frame_blocks_pool.pop()
         if d.len() > 0:
             d.clear()
-        d
+        if d.len() == 0: d else: {}
 
     me _take_frame_dense_locals() -> [i64]:
         val n = self.frame_dense_locals_pool.len()
@@ -1600,12 +1605,13 @@ impl MirInterpreter:
             var ld = locals_dict
             if ld.len() > 0:
                 ld.clear()
-            self.frame_locals_pool.push(ld)
+            # Seeds before b5432743bec compile Dict.clear() to nothing (see env.spl).
+            if ld.len() == 0: self.frame_locals_pool.push(ld)
         if self.frame_blocks_pool.len() < 128 and blocks_dict.len() <= 128:
             var bd = blocks_dict
             if bd.len() > 0:
                 bd.clear()
-            self.frame_blocks_pool.push(bd)
+            if bd.len() == 0: self.frame_blocks_pool.push(bd)
 
     me _release_frame_dense(dl: [i64], dls: [bool], dbs: [i64], dbl: [MirBlock]):
         """Return finished inner dense-frame arrays to the bounded pool (max 128 each).

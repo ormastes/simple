@@ -9,11 +9,19 @@ use std.convert (try_parse_int)
 # =============================================================================
 # normalize_path, join_path imported from std.platform
 
-# Check if path is safe (no directory traversal)
+# Check if path is safe (no directory traversal or prefix confusion)
 fn is_safe_path(path: text, base_dir: text) -> bool:
-    var normalized = normalize_path(path)
-    var safe = normalized.starts_with(base_dir)
-    safe
+    if base_dir == "" or path.contains("\0") or base_dir.contains("\0"):
+        return false
+    if path.to_lower().contains("%00"):
+        return false
+    val normalized = normalize_path(path)
+    var norm_base = normalize_path(base_dir)
+    if norm_base == "/":
+        return normalized.starts_with("/")
+    if norm_base.ends_with("/"):
+        norm_base = norm_base.slice(0, norm_base.byte_len() - 1)
+    normalized == norm_base or normalized.starts_with(norm_base + "/")
 
 # Compatibility alias (platform.spl uses singular join_path)
 fn join_paths(base: text, segment: text) -> text:
@@ -105,7 +113,7 @@ fn parse_range_header(range: text) -> (i64, i64):
                 if parsed_end == nil:
                     return (0, -1)
                 val pe: i64 = parsed_end ?? -1
-                if pe < 0:
+                if pe < 0 or pe < start:
                     return (0, -1)
                 end = pe
 
@@ -120,9 +128,16 @@ fn create_content_range(start: i64, end: i64, total: i64) -> text:
 # Logging Utilities
 # =============================================================================
 
-# Format request log entry
+# Format request log entry (sanitizes CR/LF to prevent log injection)
+fn _sanitize_log_field(s: text) -> text:
+    if not s.contains("\r") and not s.contains("\n"):
+        return s
+    s.replace("\r", " ").replace("\n", " ")
+
 fn format_request_log(method: text, path: text, status: i64, duration_ms: i64) -> text:
-    "{method} {path} - {status} ({duration_ms}ms)"
+    val safe_method = _sanitize_log_field(method)
+    val safe_path = _sanitize_log_field(path)
+    "{safe_method} {safe_path} - {status} ({duration_ms}ms)"
 
 # Create access log entry
 fn create_access_log(request: (text, text, list, text, list, list), response: (i64, text, list, text), duration_ms: i64) -> text:

@@ -74,9 +74,11 @@ pub fn elf_image_header_v1(bytes: [u8]) -> ElfImageHeaderV1?:
 # absent or runs past the image.
 pub fn elf_image_sections_v1(bytes: [u8], header: ElfImageHeaderV1) -> [ElfImageSectionV1]:
     var sections: [ElfImageSectionV1] = []
-    if header.e_shnum == 0: return sections
+    if header.e_shnum <= 0: return sections
     val shoff = header.e_shoff
-    if shoff < 0 or shoff + header.e_shnum * ELF_IMAGE_SHDR_BYTES_V1 > bytes.len(): return sections
+    val total = bytes.len()
+    if shoff < 0 or shoff > total: return sections
+    if header.e_shnum > (total - shoff) / ELF_IMAGE_SHDR_BYTES_V1: return sections
     for index in 0..header.e_shnum:
         val base = shoff + index * ELF_IMAGE_SHDR_BYTES_V1
         sections.push(ElfImageSectionV1(
@@ -98,17 +100,21 @@ pub fn elf_image_section_by_name_v1(bytes: [u8], name: text) -> ElfImageSectionV
     val header = match elf_image_header_v1(bytes):
         case Some(found): found
         case None: return None
-    if header.e_shentsize != ELF_IMAGE_SHDR_BYTES_V1 or header.e_shoff <= 0 or header.e_shstrndx >= header.e_shnum:
+    if header.e_shentsize != ELF_IMAGE_SHDR_BYTES_V1 or header.e_shoff <= 0 or header.e_shstrndx < 0 or header.e_shstrndx >= header.e_shnum:
         return None
     val sections = elf_image_sections_v1(bytes, header)
-    if sections.len() == 0: return None
+    if header.e_shstrndx >= sections.len(): return None
     val strtab = sections[header.e_shstrndx].sh_offset
+    val total = bytes.len()
+    if strtab < 0 or strtab >= total: return None
     val wanted = name.bytes()
+    val wlen = wanted.len()
     for section in sections:
+        if section.sh_name < 0 or section.sh_name >= total - strtab: continue
         val at = strtab + section.sh_name
-        if at + wanted.len() >= bytes.len(): continue
-        var same = bytes[at + wanted.len()] == 0u8
-        for k in 0..wanted.len():
+        if wlen >= total - at: continue
+        var same = bytes[at + wlen] == 0u8
+        for k in 0..wlen:
             if bytes[at + k] != wanted[k]: same = false
         if same: return Some(section)
     None
@@ -116,7 +122,9 @@ pub fn elf_image_section_by_name_v1(bytes: [u8], name: text) -> ElfImageSectionV
 # The section's file bytes; None when [sh_offset, sh_offset + sh_size) runs
 # past the image.
 pub fn elf_image_section_bytes_v1(bytes: [u8], section: ElfImageSectionV1) -> [u8]?:
-    if section.sh_offset < 0 or section.sh_offset + section.sh_size > bytes.len(): return None
+    val total = bytes.len()
+    if section.sh_offset < 0 or section.sh_size < 0 or section.sh_offset > total or section.sh_size > total - section.sh_offset:
+        return None
     var out: [u8] = []
     for k in 0..section.sh_size:
         out.push(bytes[section.sh_offset + k])
@@ -128,7 +136,8 @@ pub fn elf_image_first_load_vaddr_v1(bytes: [u8]) -> i64?:
         case Some(found): found
         case None: return None
     val phoff = header.e_phoff
-    if header.e_phentsize != ELF_IMAGE_PHDR_BYTES_V1 or phoff <= 0 or phoff + header.e_phnum * ELF_IMAGE_PHDR_BYTES_V1 > bytes.len():
+    val total = bytes.len()
+    if header.e_phentsize != ELF_IMAGE_PHDR_BYTES_V1 or header.e_phnum <= 0 or phoff <= 0 or phoff > total or header.e_phnum > (total - phoff) / ELF_IMAGE_PHDR_BYTES_V1:
         return None
     for index in 0..header.e_phnum:
         val base = phoff + index * ELF_IMAGE_PHDR_BYTES_V1

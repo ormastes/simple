@@ -1,0 +1,73 @@
+# Purpose and audience: contract spec pinning ARM64 EL1 identity-mapped WB MMU + I/D-cache boot setup in crt0.S.
+# @req REQ-SSPEC-OS
+# @cover examples/09_embedded/simple_os/arch/arm64/boot/crt0.S 100%
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+describe "ARM64 EL1 identity-mapped WB MMU and I/D-cache boot contract":
+    it "configures MAIR, 4-level TCR with dynamic IPS, .bss.boot_pt, and RES1 bits":
+        val crt0 = file_read("examples/09_embedded/simple_os/arch/arm64/boot/crt0.S")
+        expect(crt0.len()).to_be_greater_than(0)
+
+        # Preserve ARMv8.0 SCTLR_EL1 RES1 bits on EL2 -> EL1 drop.
+        expect(crt0.contains("movz    x0, #0x0800")).to_be(true)
+        expect(crt0.contains("movk    x0, #0x30d0, lsl #16")).to_be(true)
+
+        # 4-level 48-bit identity map placed in 4 KiB-aligned .bss.boot_pt.
+        expect(crt0.contains(".section .bss.boot_pt, \"aw\", %nobits")).to_be(true)
+        expect(crt0.contains(".balign 4096")).to_be(true)
+        expect(crt0.contains(".Lboot_l0:")).to_be(true)
+        expect(crt0.contains(".Lboot_l1_0:")).to_be(true)
+        expect(crt0.contains(".Lboot_l1_1:")).to_be(true)
+
+        # MAIR_EL1 = 0x00FF (Attr0=Normal WB-RA-WA, Attr1=Device-nGnRnE) matching ARM64_MAIR_VALUE.
+        expect(crt0.contains("movz    x3, #0x00FF")).to_be(true)
+        expect(crt0.contains("msr     mair_el1, x3")).to_be(true)
+
+        # TCR_EL1 = 4-level T0SZ=16 WBWA IS TG0=4K EPD1=1 with dynamic PARange IPS clamp.
+        expect(crt0.contains("mrs     x1, id_aa64mmfr0_el1")).to_be(true)
+        expect(crt0.contains("movz    x3, #0x3510")).to_be(true)
+        expect(crt0.contains("movk    x3, #0x0080, lsl #16")).to_be(true)
+        expect(crt0.contains("msr     tcr_el1, x3")).to_be(true)
+
+        # Enables M, C, I while clearing A and WXN, and emits additive boot marker.
+        expect(crt0.contains("tlbi    vmalle1")).to_be(true)
+        expect(crt0.contains("ic      iallu")).to_be(true)
+        expect(crt0.contains("orr     x3, x3, #(1 << 0)")).to_be(true)
+        expect(crt0.contains("orr     x3, x3, #(1 << 2)")).to_be(true)
+        expect(crt0.contains("orr     x3, x3, #(1 << 12)")).to_be(true)
+        expect(crt0.contains("bic     x3, x3, #(1 << 19)")).to_be(true)
+        expect(crt0.contains("[BOOT] ARM64 mmu ok")).to_be(true)
+
+        # Keeps M=1, C=1, I=1 continuously via TTBR0_EL1 switching and invalidates I-cache on EL0 entry.
+        expect(crt0.contains("mov     x11, x9")).to_be(true)
+        expect(crt0.contains("orr     x9, x11, #1")).to_be(true)
+        expect(crt0.contains(".Lenter_user_mmu_off:")).to_be(true)
+        expect(crt0.contains(".Lexit_user_mmu_off:")).to_be(true)
+        expect(crt0.contains(".Larm64_svc_caller_ttbr0:")).to_be(true)
+        expect(crt0.contains("rt_arm64_svc_caller_ttbr0:")).to_be(true)
+        expect(crt0.contains("rt_arm64_set_svc_caller_ttbr0:")).to_be(true)
+        val enter_fn = crt0.split("arm64_enter_user_virtual:")[1].split("arm64_user_exit_resume:")[0]
+        expect(enter_fn.contains("ic      iallu")).to_be(true)
+        val svc_fn = crt0.split("_lower_el_aarch64_sync_handler:")[1].split("_fault_handler:")[0]
+        expect(svc_fn.contains("msr     ttbr0_el1, x11")).to_be(true)
+        expect(svc_fn.contains("bic     x11, x10, #1")).to_be(false)
+
+        # Tags boot block descriptors non-global (nG=1, ASID=0) and user TTBR0_EL1 with ASID=1.
+        expect(crt0.contains("movz    x4, #0x0C05")).to_be(true)
+        expect(crt0.contains("movz    x5, #0x0F01")).to_be(true)
+        expect(crt0.contains("orr     x10, x10, #(1 << 48)")).to_be(true)
+
+        val stubs = file_read("examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c")
+        expect(stubs.contains("ARM64_PTE_NG")).to_be(true)
+        expect(stubs.contains("arm64_tcr_el1_value(void)")).to_be(true)
+        expect(stubs.contains("0x00803510ULL | (ips << 32)")).to_be(true)
+
+    it "preserves kernel MMU/TTBR0 state in arm64_fat32_preopen test fixture":
+        val preopen = file_read("test/fixtures/os/arm64_fat32_preopen.c")
+        expect(preopen.len()).to_be_greater_than(0)
+        expect(preopen.contains("call_as_begin(")).to_be(true)
+        expect(preopen.contains("call_as_end(")).to_be(true)
+        expect(preopen.contains("rt_arm64_set_svc_caller_ttbr0(")).to_be(true)
+        expect(preopen.contains("MMU_STATE_DRIFT")).to_be(true)

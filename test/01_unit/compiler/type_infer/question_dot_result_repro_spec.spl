@@ -1,0 +1,100 @@
+# Reproducer spec for question_dot_drops_result_err_2026-12-23
+# On a Result receiver `f(x)?.g()` and `r?.field` are `(f(x)?).g()` and
+# `(r?).field` (owner decision 2026-12-29): accepted with the type of the member,
+# and the Err returns from the function instead of being dropped.
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, HirTypecheckReceiptV1}
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+
+fn qdot_module(source: text) -> HirModule:
+    val parsed = parse_full_frontend(source, "qdot_result_repro.spl", "qdot_result_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("qdot_result_repro.spl")
+    val module = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    module
+
+fn qdot_receipt(source: text) -> HirTypecheckReceiptV1:
+    collect_module_fn_value_receipt_v1("qdot_result_repro", qdot_module(source))
+
+fn qdot_type_errors(source: text) -> i64:
+    var ctx = HmInferContext.with_builtins()
+    ctx.infer_module(qdot_module(source))
+    ctx.errors.len()
+
+val DECLS = """
+struct Entry:
+    label: text
+
+fn fetch() -> Result<Entry, text>:
+    Ok(Entry(label: "ok"))
+
+"""
+
+struct Entry:
+    label: text
+
+fn fetch(ok: bool) -> Result<Entry, text>:
+    if ok: Ok(Entry(label: " a ")) else: Err("lost")
+
+fn word(ok: bool) -> Result<text, text>:
+    if ok: Ok(" a ") else: Err("lost")
+
+fn read_field(ok: bool) -> Result<text, text>:
+    val s = fetch(ok)?.label
+    Ok(s)
+
+fn call_method(r: Result<text, text>) -> Result<text, text>:
+    val s = r?.trim()
+    Ok(s)
+
+describe "Reproducer: question_dot_drops_result_err_2026-12-23":
+    it "accepts parse_word(raw)?.trim() in the question_dot_result fixture":
+        val fixture = file_read("test/fixtures/compiler/question_dot_result/main.spl")
+        expect(qdot_receipt(fixture).errors).to_equal([])
+
+        val sem = simple_semantic_check_source(fixture, "test/fixtures/compiler/question_dot_result/main.spl")
+        expect(sem.diagnostics.filter(\m: m.contains("error["))).to_equal([])
+
+    it "accepts a direct Result method and field with the type of the member":
+        val src = DECLS + """
+fn field() -> Result<text, text>:
+    val s: text = fetch()?.label
+    Ok("done")
+
+fn param(r: Result<text, text>) -> Result<text, text>:
+    val s: text = r?.trim()
+    Ok("done")
+"""
+        expect(qdot_receipt(src).errors).to_equal([])
+        expect(qdot_type_errors(src)).to_equal(0)
+        val wrong = DECLS + "fn field() -> Result<text, text>:\n    val s: i64 = fetch()?.label\n    Ok(\"done\")\n"
+        expect(qdot_type_errors(wrong)).to_equal(1)
+
+    it "returns the Err of the receiver":
+        expect(read_field(true)).to_equal(Ok(" a "))
+        expect(read_field(false)).to_equal(Err("lost"))
+        expect(call_method(word(true))).to_equal(Ok("a"))
+        expect(call_method(word(false))).to_equal(Err("lost"))
+
+    it "gives the compile error of (f()?).x where the function cannot return the Err":
+        for head in ["fn f() -> i64:", "fn f() -> Result<i64, i64>:"]:
+            val tail = if head.contains("Result"): "Ok(1)" else: "1"
+            val chained = qdot_receipt(DECLS + head + "\n    val s = fetch()?.label\n    " + tail + "\n").errors
+            val bound = qdot_receipt(DECLS + head + "\n    val s = (fetch()?).label\n    " + tail + "\n").errors
+            expect(chained.len()).to_equal(1)
+            expect(chained[0]).to_contain("[E-RETURN-TYPE] (?)")
+            # The same text; the column differs by the parenthesis.
+            expect(chained[0].split("error[E1003]")[1]).to_equal(bound[0].split("error[E1003]")[1])

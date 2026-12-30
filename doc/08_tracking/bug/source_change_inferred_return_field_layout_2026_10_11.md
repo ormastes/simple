@@ -1,6 +1,6 @@
 # SourceChangeShape returned text field is corrupted under the retained native producer
 
-Status: OPEN. Inference-only causation is not established; the explicit nominal control also fails.
+**Status:** CLOSED (2026-12-22; verified on linux_x86_64, see the last section)
 
 Producer: admitted historical Stage 2 SHA-256 `a4e44d0999f5cb0a50882c0e3b828e65e98351a541bef81c93892de0cfd1b5c6`. Source base: `7f445e481c2e2ebdff3ef7e1b0aa70a49beca45b` plus the owned contracts/cases. Three native builds succeeded with no stub fallback, closed process-tree receipts, and preserved producer/entry caches.
 
@@ -67,3 +67,9 @@ inspection above concluded. A fresh build on a sparse worktree additionally need
 - **Classification:** `ROOT-FIXED+RETIRED` (stale `# @workaround` tag on `test/fixtures/compiler/source_change_contract_native.spl:1`).
 - `source_change_contract_native.spl` already asserts `val inferred = source_contract_case_v1(0)` unconditionally alongside the `SourceChangeShapeV1` typed control, and `#7142` (`e61eb9c4a48` / `b6b3c251caa`) landed in `src/compiler`.
 - Retired the stale `# @workaround` marker on line 1 while preserving `SourceChangeShapeV1`, `SOURCE_CONTRACT_RETURN_INFERRED_OK`, and the paired inferred-vs-explicit contract checks (`n88b_native_workaround_shapes_spec.spl` compatibility preserved); verified clean HIR/MIR/LLVM lowering (`hir=0 mir=0 llvm=0 void=0`) on inferred two-module `source_contract_case_v1` and `b05_d.spl`.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Closed. SOURCE_CONTRACT_RETURN_INFERRED_OK, 16 SOURCE_CONTRACT_CASE_PASS, SOURCE_CONTRACT_RESULTS_PASS_16, exit 0; contracts_v1_spec.spl 5/5, n88b_native_workaround_shapes_spec.spl 8/8 PASS. This is the native re-qualification the 2026-11-04 note asked for.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

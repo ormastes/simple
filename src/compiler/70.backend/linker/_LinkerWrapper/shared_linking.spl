@@ -47,7 +47,7 @@ use compiler.backend.linker.crt_discovery.*
 
 # Import helpers (SMF linking, self-contained, binary utils)
 use compiler.backend.linker.linker_wrapper_helpers.{SelfContainedConfig}
-use compiler.backend.linker.msvc.{MsvcConfig, MsvcLinker, find_visual_studio, find_link_exe, find_msvc_crt_paths, find_msvc_crt_paths_for_arch, msvc_lib_arch_dir, msvc_strip_unix_rpath_args, msvc_opt_noref_flags}
+use compiler.backend.linker.msvc.{MsvcConfig, MsvcLinker, find_visual_studio, find_link_exe, find_msvc_crt_paths, find_msvc_crt_paths_for_arch, msvc_lib_arch_dir, msvc_strip_unix_rpath_args, msvc_has_opt_flag, msvc_link_low_memory_enabled}
 use compiler.backend.linker.linker_wrapper_helpers.{SMFE_MAGIC, SMFE_TRAILER_SIZE, SMFE_VERSION}
 use compiler.backend.linker.linker_wrapper_helpers.{link_to_smf, link_to_self_contained}
 use compiler.backend.linker.linker_wrapper_helpers.{detect_self_contained, find_runtime_binary, find_runtime_lib_dir}
@@ -183,8 +183,10 @@ fn _link_native_mingw(object_files: [text], output: text, config: NativeLinkConf
         if cc == "":
             return Err(mingw_link_driver_error(env_cc, discovered_cc))
     var args: [text] = []
+    var strict_linker: text = ""
     if native_tool_strict_requested_v1():
-        args.push("-fuse-ld=" + native_tool_strict_resolve_v1("linker")?)
+        strict_linker = native_tool_strict_resolve_v1("linker")?
+        args.push("-fuse-ld=" + strict_linker)
         val argument_error = managed_native_extra_args_error_v1(config.extra_flags)
         if argument_error != "": return Err(argument_error)
         val path_argument_error = managed_native_input_args_error_v1(object_files + [output] + config.library_paths + config.libraries)
@@ -192,6 +194,12 @@ fn _link_native_mingw(object_files: [text], output: text, config: NativeLinkConf
     args = args.push("--target=" + hosted_mingw_clang_target(config.target_triple))
     # Keep relinks of immutable inputs reproducible. Caller flags follow this default.
     args = args.push("-Wl,--no-insert-timestamp")
+    if (strict_linker == "" or _shared_is_lld_selector_v1(strict_linker)) and not _shared_has_threads_flag_v1(config.extra_flags):
+        val mingw_exe_lt = _shared_configured_link_threads_v1()
+        if mingw_exe_lt > 0:
+            args = args.push("-Wl,--threads={mingw_exe_lt}")
+        elif mingw_exe_lt < 0 and object_files.len() > 64:
+            args = args.push("-Wl,--threads=2")
     for flag in native_retained_symbol_cc_args_for_target(config.retained_symbols, "windows-mingw", config.target_triple):
         args = args.push(flag)
     for obj in object_files:
@@ -377,6 +385,15 @@ pub fn shared_unix_link_args(object_files: [text], output: text, config: NativeL
         else:
             args = args.push("-Wl,-s")
 
+    # Mach-O ld64 requires explicit `-U` for optional `__attribute__((weak_import))`
+    # / `__attribute__((weak))` runtime hooks so they resolve to NULL when the
+    # corresponding Simple or Rust provider is outside the shared-library closure
+    # (matching native_linking.spl).
+    if os == "macos" or os == "darwin":
+        for weak_sym in ["_worker_loop_entry", "_simple_note_user_threads_started",
+                "_spl_immortal_registry_freeze_for_fork_child_v1", "_rt_heap_set_external_ptr_checker"]:
+            args = args.push("-Wl,-U," + weak_sym)
+
     # Extra flags
     for flag in config.extra_flags:
         args = args.push(flag)
@@ -391,6 +408,39 @@ fn _shared_has_fuse_ld(flags: [text]) -> bool:
             return true
     false
 
+fn _shared_configured_link_threads_v1() -> i64:
+    val raw = (env_get("SIMPLE_LINK_THREADS") ?? "").trim()
+    if raw == "":
+        return -1
+    if raw == "0":
+        return 0
+    val n = raw.to_int() ?? -1
+    if n > 0: n else: -1
+
+fn _shared_has_threads_flag_v1(flags: [text]) -> bool:
+    for f in flags:
+        val low = f.lower()
+        if low.contains("--threads") or low.contains("--thread-count") or low.starts_with("/threads:") or low.starts_with("-threads:"):
+            return true
+    false
+
+fn _shared_is_lld_selector_v1(selector: text) -> bool:
+    var raw = selector.trim()
+    if raw.starts_with("-fuse-ld="):
+        raw = raw.slice(9, raw.len())
+    val norm = raw.replace("\\", "/").lower()
+    val parts = norm.split("/")
+    var exe = if parts.len() > 0: parts[parts.len() - 1] else: norm
+    if exe.ends_with(".exe"):
+        exe = exe.slice(0, exe.len() - 4)
+    exe == "lld" or exe == "ld.lld" or exe.starts_with("lld-") or exe.starts_with("ld.lld-")
+
+fn _shared_extra_uses_lld_v1(flags: [text]) -> bool:
+    for f in flags:
+        if f.starts_with("-fuse-ld=") and _shared_is_lld_selector_v1(f):
+            return true
+    false
+
 fn _link_shared_unix(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
     """Link a shared library on Unix-like systems using the target's C compiler driver."""
     val host = host_os()
@@ -399,7 +449,7 @@ fn _link_shared_unix(object_files: [text], output: text, config: NativeLinkConfi
     val target = if config.target_triple != "": config.target_triple else: env_target
     val link_os = native_effective_link_os(host, target, config.linker_abi)
     val brew_prefix = if link_os == "macos" or link_os == "darwin":
-        macos_homebrew_prefix(env_get("HOMEBREW_PREFIX") ?? "", arch)
+        detect_macos_homebrew_prefix(arch)
     else:
         ""
     val compiler_plan = hosted_c_compiler_plan(target, host, arch)
@@ -421,14 +471,30 @@ fn _link_shared_unix(object_files: [text], output: text, config: NativeLinkConfi
     var args: [text] = []
     for target_arg in hosted_cross_c_target_args(target, host, arch):
         args = args.push(target_arg)
-    if link_os != "macos" and link_os != "darwin" and cc.lower().contains("clang") and not _shared_has_fuse_ld(config.extra_flags):
-        args = args.push("-fuse-ld=lld")
+    var unix_using_lld = false
+    if link_os != "macos" and link_os != "darwin" and cc.lower().contains("clang"):
+        if not _shared_has_fuse_ld(config.extra_flags):
+            args = args.push("-fuse-ld=lld")
+            unix_using_lld = true
+        elif _shared_extra_uses_lld_v1(config.extra_flags):
+            unix_using_lld = true
+    if unix_using_lld and not _shared_has_threads_flag_v1(config.extra_flags):
+        val shared_lt = _shared_configured_link_threads_v1()
+        if shared_lt > 0:
+            args = args.push("-Wl,--threads={shared_lt}")
+        elif shared_lt < 0 and object_files.len() > 64:
+            args = args.push("-Wl,--threads=2")
     for a in shared_unix_link_args(object_files, output, config, link_os, brew_prefix):
         args = args.push(a)
 
     val cmd_text = record_link_command(output, cc, args, config.verbose)
     if config.verbose:
         print "[linker-wrapper] shared library command: {cmd_text}"
+
+    if (host == "macos" or host == "darwin") and (link_os == "macos" or link_os == "darwin"):
+        val tool_identity_error = publish_darwin_link_tool_identity(cc)
+        if tool_identity_error != "":
+            return Err("Darwin shared-link tool identity failed: " + tool_identity_error)
 
     val (stdout, stderr, code) = process_run_bounded(cc, args, 0, 67108864)
     if code == 0:
@@ -534,8 +600,12 @@ pub fn shared_msvc_link_config(object_files: [text], config: NativeLinkConfig) -
         msvc_config.extra_args.push(flag)
 
     # Size optimization: remove unreferenced data + fold identical COMDATs
-    if not config.debug and msvc_opt_noref_flags(filtered_extra).len() == 0:
-        msvc_config.extra_args.push("/OPT:REF,ICF")
+    # (skip ICF when memory-bounded; explicit /OPT: or -OPT: always wins).
+    if not config.debug and not msvc_has_opt_flag(filtered_extra):
+        if msvc_link_low_memory_enabled():
+            msvc_config.extra_args.push("/OPT:REF,NOICF")
+        else:
+            msvc_config.extra_args.push("/OPT:REF,ICF")
     if config.strip_output:
         msvc_config.extra_args.push("/DEBUG:NONE")
     msvc_config
@@ -547,6 +617,12 @@ fn _link_shared_msvc(object_files: [text], output: text, config: NativeLinkConfi
     var msvc_config: MsvcConfig = shared_msvc_link_config(object_files, config)
     if native_tool_strict_requested_v1():
         msvc_config.link_exe = native_tool_strict_resolve_v1("linker")?
+    if (msvc_config.link_exe == "" or msvc_config.link_exe.lower().contains("lld-link")) and not _shared_has_threads_flag_v1(msvc_config.extra_args):
+        val msvc_lt = _shared_configured_link_threads_v1()
+        if msvc_lt > 0:
+            msvc_config.extra_args.push("/threads:{msvc_lt}")
+        elif msvc_lt < 0 and object_files.len() > 64:
+            msvc_config.extra_args.push("/threads:2")
 
     if config.verbose:
         print "[linker-wrapper] MSVC DLL linking: {object_files.len()} objects -> {output}"
@@ -562,10 +638,20 @@ fn _link_shared_msvc(object_files: [text], output: text, config: NativeLinkConfi
 fn _build_shared_mingw_args(object_files: [text], output: text, config: NativeLinkConfig, strict_linker: text) -> [text]:
     var args: [text] = []
     args = args.push("--target=" + hosted_mingw_clang_target(config.target_triple))
+    var using_lld = false
     if strict_linker != "":
         args = args.push("-fuse-ld=" + strict_linker)
+        if _shared_is_lld_selector_v1(strict_linker):
+            using_lld = true
     else:
         args = args.push("-fuse-ld=lld")
+        using_lld = true
+    if using_lld and not _shared_has_threads_flag_v1(config.extra_flags):
+        val mingw_lt = _shared_configured_link_threads_v1()
+        if mingw_lt > 0:
+            args = args.push("-Wl,--threads={mingw_lt}")
+        elif mingw_lt < 0 and object_files.len() > 64:
+            args = args.push("-Wl,--threads=2")
     args = args.push("-shared")
     for flag in native_retained_symbol_cc_args_for_target(config.retained_symbols, "windows-mingw", config.target_triple):
         args = args.push(flag)
@@ -880,11 +966,12 @@ pub fn shared_msvc_hardened_dso_config_v1(
     msvc_cfg.extra_args.push("/DEF:" + def_path)
     msvc_cfg.extra_args.push("/NXCOMPAT")
     msvc_cfg.extra_args.push("/DYNAMICBASE")
-    val has_opt_pair = msvc_cfg.extra_args.contains("/OPT:REF,ICF")
-    if not has_opt_pair and not msvc_cfg.extra_args.contains("/OPT:REF"):
-        msvc_cfg.extra_args.push("/OPT:REF")
-    if not has_opt_pair and not msvc_cfg.extra_args.contains("/OPT:ICF"):
-        msvc_cfg.extra_args.push("/OPT:ICF")
+    if not msvc_has_opt_flag(msvc_cfg.extra_args):
+        if msvc_link_low_memory_enabled():
+            msvc_cfg.extra_args.push("/OPT:REF,NOICF")
+        else:
+            msvc_cfg.extra_args.push("/OPT:REF")
+            msvc_cfg.extra_args.push("/OPT:ICF")
     if dso_cfg.rt_core_import_lib != "" and not msvc_cfg.libs.contains(dso_cfg.rt_core_import_lib):
         msvc_cfg.libs.push(dso_cfg.rt_core_import_lib)
     msvc_cfg

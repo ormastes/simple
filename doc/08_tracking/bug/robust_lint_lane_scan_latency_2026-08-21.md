@@ -1,6 +1,6 @@
 # Robust lint lane scan exceeds bounded verification time
 
-Status: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
+Status: OPEN (2026-12-24, vpclean-l2). Not written: phase timings, and a latency and RSS gate for a directory; see blk_vpl2_lint_dir_stage4_latency. Earlier: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
 
 After repairing split profile parsing and lint admission, running robust lint
 over `src/lib/nogc_async_mut` produced no terminal verdict or filtered SFFI

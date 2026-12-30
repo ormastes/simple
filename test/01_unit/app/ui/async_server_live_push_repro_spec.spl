@@ -1,0 +1,178 @@
+# @req REQ-SSPEC-APP
+# Reproducer spec for ui_web_async_server_has_no_live_push_2026-12-25:
+# Starts AsyncWebServer (--test-api), connects TWO concurrent /ui/ws clients,
+# modifies the .ui.sdn file on disk without either client sending a frame, and
+# verifies BOTH open pages receive the pushed snapshot update and /api/clients
+# tracks live connected count (2 -> 0).
+
+use std.spec
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.io_runtime.{file_delete, file_write, getpid, read_file}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_is_running, process_kill, process_spawn_session}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use ui_web_login_fixture.{request_text, ws_request, cookie_of, json_text}
+
+val LP_WAIT_MS = 30000
+
+class LpServer:
+    port: text
+    pid: i64
+    ui_path: text
+    log: text
+    cookie: text
+    token: text
+    raw_token: text
+
+    fn request(method: text, path: text, extra: text, body: text) -> text:
+        request_text(method, path, extra, body).replace(":18999", ":{self.port}")
+
+    fn origin() -> text:
+        "Origin: http://127.0.0.1:{self.port}\r\n"
+
+    fn login(extra: text, body: text) -> text:
+        lp_answer_of(self.port, self.request("POST", "/ui/login", "{self.origin()}{extra}", body))
+
+    fn upgrade(protocols: text) -> text:
+        ws_request("{self.origin()}Cookie: {self.cookie}\r\nSec-WebSocket-Protocol: {protocols}\r\n").replace(":18999", ":{self.port}")
+
+val lp_srv = LpServer(port: "", pid: 0, ui_path: "", log: "", cookie: "", token: "", raw_token: "")
+
+fn lp_free_port() -> text:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val address = listener.local_addr().unwrap()
+    val _closed = listener.close()
+    address.split(":")[1]
+
+fn lp_simple_binary() -> text:
+    for name in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
+        val configured = env_get(name) ?? ""
+        if configured != "": return configured
+    "/proc/{getpid()}/exe"
+
+fn lp_head_end(bytes: [u8]) -> i64:
+    var i = 0
+    while i + 3 < bytes.len():
+        if bytes[i] == 13u8 and bytes[i + 1] == 10u8 and bytes[i + 2] == 13u8 and bytes[i + 3] == 10u8:
+            return i
+        i = i + 1
+    -1
+
+fn lp_content_length(head: text) -> i64:
+    for line in head.split("\r\n"):
+        if line.lower().starts_with("content-length:"):
+            return line.slice(15, line.byte_len()).trim().to_int() ?? -1
+    -1
+
+fn lp_answer_of(port: text, request: text) -> text:
+    val client = TcpStream.connect("127.0.0.1:{port}").unwrap()
+    val _timed = client.set_read_timeout_status(LP_WAIT_MS)
+    val _sent = client.write_text(request)
+    var bytes: [u8] = []
+    var end = -1
+    var head = ""
+    var length = -1
+    var reading = true
+    while reading:
+        match client.read(65536):
+            Err(_): reading = false
+            Ok(chunk):
+                if chunk.len() == 0: reading = false
+                for b in chunk: bytes.push(b)
+                if end < 0:
+                    end = lp_head_end(bytes)
+                    if end >= 0:
+                        head = bytes_to_text_checked(bytes.slice(0, end)) ?? ""
+                        length = lp_content_length(head)
+                if end >= 0 and bytes.len() >= end + 4 + length: reading = false
+    val _closed = client.close()
+    if end < 0: return "no answer"
+    val body = bytes_to_text_checked(bytes.slice(end + 4, bytes.len())) ?? ""
+    "{head}\r\n\r\n{body}"
+
+fn lp_read_until(client: TcpStream, mark: text) -> text:
+    var seen = ""
+    while not seen.contains(mark):
+        match client.read(65536):
+            Err(_): return "{seen} (no {mark})"
+            Ok(chunk):
+                if chunk.len() == 0: return "{seen} (closed before {mark})"
+                var ascii: [u8] = []
+                for b in chunk: ascii.push(if b < 128u8: b else: 63u8)
+                seen = seen + (bytes_to_text_checked(ascii) ?? "?")
+    seen
+
+fn lp_open_ws() -> TcpStream:
+    val client = TcpStream.connect("127.0.0.1:{lp_srv.port}").unwrap()
+    val _timed = client.set_read_timeout_status(LP_WAIT_MS)
+    val _sent = client.write_text(lp_srv.upgrade("simple-ui, bearer.{lp_srv.token}"))
+    val opened = lp_read_until(client, "Before Live Push")
+    expect(opened).to_start_with("HTTP/1.1 101")
+    expect(opened).to_contain("\"snapshot\"")
+    client
+
+fn lp_ui_doc(title: text, banner: text) -> text:
+    "app:\n    title: \"{title}\"\n    theme: glass_dark\n\nlayout:\n    type: vbox\n    children:\n        banner:\n            type: text\n            content: \"{banner}\"\n"
+
+describe "AsyncWebServer live push to multiple clients":
+    it "starts AsyncWebServer and authenticates":
+        lp_srv.port = lp_free_port()
+        lp_srv.ui_path = "/tmp/simple_async_live_push_{lp_srv.port}.ui.sdn"
+        lp_srv.log = "/tmp/simple_async_live_push_{lp_srv.port}.log"
+        val _w = file_write(lp_srv.ui_path, lp_ui_doc("Initial", "Before Live Push"))
+        lp_srv.pid = process_spawn_session("sh", ["-c", "ulimit -t 900; exec env SIMPLE_LIB=src SIMPLE_UI_WEB_ALLOWED_ORIGINS= SIMPLE_UI_WEB_TOKEN_SECRET=spec-secret-0123456789abcdef \"$0\" run src/app/ui/backend_entry_web.spl --file {lp_srv.ui_path} --port {lp_srv.port} --test-api > {lp_srv.log} 2>&1", lp_simple_binary()]).unwrap()
+        expect(lp_srv.pid > 0).to_equal(true)
+        var printed = ""
+        var tries = 0
+        while tries < 600 and not printed.contains("Press Ctrl+C") and not printed.contains("\nerror"):
+            sleep_ms(200)
+            printed = read_file(lp_srv.log)
+            tries = tries + 1
+        val url = "http://127.0.0.1:{lp_srv.port}/#login="
+        val at = printed.index_of(url)
+        if at < 0:
+            expect("no start URL: {printed}").to_equal("")
+        val grant = printed.slice(at + url.byte_len(), printed.byte_len()).split(" ")[0]
+        val grant_body = "{" + "\"capability_grant\":\"{grant}\"" + "}"
+        val login = lp_srv.login("", grant_body)
+        expect(login).to_start_with("HTTP/1.1 200")
+        lp_srv.cookie = cookie_of(login)
+        val token_login = lp_srv.login("Cookie: {lp_srv.cookie}\r\n", "{}")
+        expect(token_login).to_start_with("HTTP/1.1 200")
+        lp_srv.raw_token = json_text(token_login, "token")
+        lp_srv.token = lp_srv.raw_token.replace("%", "%25").replace(":", "%3A").replace("/", "%2F")
+        expect(lp_srv.token != "").to_equal(true)
+
+    it "pushes a UI file change to two connected WebSocket clients without either sending a frame":
+        val ws1 = lp_open_ws()
+        val ws2 = lp_open_ws()
+
+        val clients_2 = lp_answer_of(lp_srv.port, lp_srv.request("GET", "/api/clients", "{lp_srv.origin()}Authorization: Bearer {lp_srv.raw_token}\r\n", ""))
+        expect(clients_2).to_start_with("HTTP/1.1 200")
+        expect(clients_2).to_contain("\"connected\": 2")
+
+        # Modify the UI file on disk with a different length; neither ws1 nor ws2 sends anything.
+        val _w2 = file_write(lp_srv.ui_path, lp_ui_doc("Updated Live Push Title", "After Live Push Broadcast Value"))
+        val pushed1 = lp_read_until(ws1, "After Live Push Broadcast Value")
+        val pushed2 = lp_read_until(ws2, "After Live Push Broadcast Value")
+        expect(pushed1).to_contain("\"snapshot\"")
+        expect(pushed2).to_contain("\"snapshot\"")
+
+        val _c1 = ws1.close()
+        val _c2 = ws2.close()
+        var clients_0 = ""
+        var wait_i = 0
+        while wait_i < 40 and not clients_0.contains("\"connected\": 0"):
+            sleep_ms(50)
+            clients_0 = lp_answer_of(lp_srv.port, lp_srv.request("GET", "/api/clients", "{lp_srv.origin()}Authorization: Bearer {lp_srv.raw_token}\r\n", ""))
+            wait_i = wait_i + 1
+        expect(clients_0).to_contain("\"connected\": 0")
+
+    it "stops cleanly":
+        val ran = process_is_running(lp_srv.pid)
+        val killed = process_kill(lp_srv.pid)
+        val _d1 = file_delete(lp_srv.log)
+        val _d2 = file_delete(lp_srv.ui_path)
+        expect(ran).to_equal(true)
+        expect(killed).to_equal(true)

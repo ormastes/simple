@@ -299,9 +299,17 @@ impl SiteWalker {
                 kernel,
                 grid,
                 block,
+                stream,
+                shared,
                 args,
             } => {
                 self.exprs([kernel.as_ref(), grid.as_ref(), block.as_ref()]);
+                if let Some(s) = stream {
+                    self.expr(s);
+                }
+                if let Some(sh) = shared {
+                    self.expr(sh);
+                }
                 self.exprs(args.iter().map(|a| &a.value));
             }
             Expr::MethodCall { receiver, args, .. } | Expr::OptionalMethodCall { receiver, args, .. } => {
@@ -400,7 +408,7 @@ impl SiteWalker {
             Expr::FString { parts, .. } => {
                 for p in parts {
                     match p {
-                        FStringPart::Expr(x) | FStringPart::ExprWithFormat(x, _) => self.expr(x),
+                        FStringPart::Expr(x) | FStringPart::DebugExpr(x) => self.expr(x),
                         FStringPart::Literal(_) => {}
                     }
                 }

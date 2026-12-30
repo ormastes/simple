@@ -17,7 +17,6 @@ if [ "$#" -eq 0 ] && [ -t 0 ] && [ "${CI:-}" != "true" ] && [ "${SIMPLE_NONINTER
 DEPRECATED: Do not use scripts/bootstrap/bootstrap-windows.sh interactively without arguments for Phase 3/4 builds.
 Use 'scripts/bootstrap/build-phase3-phase4.shs' (or 'scripts/bootstrap/build-phase3-phase4.bat' on Windows; default --win-config=mingw):
   Default file -> obj build:    sh scripts/bootstrap/build-phase3-phase4.shs --phase=p3 --compile-mode=file
-  Phased HIR/MIR (debug only): SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/build-phase3-phase4.shs --phase=p3 --compile-mode=shard
   Phase 4 (release + xray):     sh scripts/bootstrap/build-phase3-phase4.shs --phase=p4
   Windows (mingw default):      scripts\bootstrap\build-phase3-phase4.bat --win-config=mingw --phase=p3
 EOF_DEPRECATED

@@ -1,6 +1,6 @@
 # Windows native-build coordinator dies silently at or after the file-worker pool, before the link
 
-Status: OPEN. Severity: P2 (blocks a full-CLI self-host build on Windows; workaround exists).
+Status: CLOSED (fixed 2026-12-23, Wave 5B-1 full-CLI Windows Phase 3b observer pass). Severity: P2 (blocks a full-CLI self-host build on Windows; workaround exists).
 Reported 2026-12-14, release/1.0.0 Windows bootstrap lane (`rel100-bootstrap-closure-20261209`),
 Phase 3b. All line numbers refer to base `89b7b4ac972`, the source the runs used.
 
@@ -130,3 +130,19 @@ Verified with `test/01_unit/app/cli/native_build_coordinator_diagnostics_spec.sp
 
 - Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) re-verified `sh test/01_unit/scripts/coordinator_exit_observer_test.shs` (`PASS — all coordinator exit observer controls checked (a-e + Win32 DWORD/hook)`) and `sh test/01_unit/scripts/phase3_coordinator_status_test.shs` (`PASS — 5 Phase 3 coordinator status controls checked`).
 - Held **OPEN** pending full 1,713-module Windows Phase 3b reproduction under `TODO 1278` (`blk_w3_todo1278_full_cli_observer`).
+
+## 2026-12-23 — Wave 5A Lane 5A-4 Pre-verification
+
+- Source `63867a0a3d88bc791b760e216578efddff020026` (`windows_x86_64`, `SEED` sha256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`):
+  - `sh test/01_unit/scripts/coordinator_exit_observer_test.shs`: PASS (`rc=0`)
+  - `sh test/01_unit/scripts/phase3_coordinator_status_test.shs`: PASS (5/5, `rc=0`)
+  - `SEED test test/01_unit/app/cli/native_build_exit_status_spec.spl test/01_unit/app/cli/native_build_coordinator_silent_death_prevention_spec.spl --mode=interpreter`: 10/10 + 3/3 PASS (`rc=0`)
+- Normalized `bug_acceptance.route_ref=primary` (PR #19470).
+- Held **OPEN** for Wave `5B-1` (`todo:1278`). Evidence: `doc/08_tracking/evidence/wave5a_lane4_2026-12-23.md`.
+
+## 2026-12-23 — Wave 5B-1 Full-CLI P3b Observer Closure
+
+- Closed **FIXED** together with `todo:1278` via full-CLI Windows Phase 3b incremental rebuild (`1788` units, `55` chunks, `source_sha=dea13bee85672eefd04b25bf2054f381d3c13a2d` + `1d247c1029e` Optional-return patch + 4 already-merged overlay files) wrapped in `scripts/bootstrap/coordinator-exit-observer.shs` + Win32 DWORD exit hook.
+- Attempt 1 (preserved) also confirmed non-silent failure capture (`pid=23184`, `shell_exit_status=1`, `native_exit_status="0x00000001"`, `silent_pre_link_death=false`, `[file-worker] receipts=842 overlap_proven=true`, `[file-worker] aggregate failure exit=1 failed_modules=1367`).
+- Resumed run passed cleanly: `pid=19440`, `shell_exit_status=0`, `native_exit_status="0x00000000"`, `output_exists=true`, `silent_pre_link_death=false`, `[file-worker] receipts=3576 overlap_proven=true`, `phase3-b/simple.exe` (`124,420,608` bytes, SHA-256 `3D6AE5E40F8C335FC1DA88BEF8ED2955BA5F2DC9E278E28B2BE73081EB6DC9A3`), `--version` = `Simple v1.0.0-rc.1`, Hello probe `HELLO_COMPILE_RC=0` (`hello`).
+- Evidence: `doc/08_tracking/evidence/wave5b1_coord_observer_closure_2026-12-23.md`.

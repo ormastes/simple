@@ -154,7 +154,7 @@ impl McdcDynamicAspect:
             # The only full recorder allocation is deliberately cold and
             # happens after every admission check succeeds.
             self.recorder = Some(McdcRecorder.create(self.owner_id, self.policy))
-            if self.generation >= 0x7fffffffffffffff:
+            if self.generation >= (0x7fffffffffffffff / (self.policy.max_nesting + 1)) - 1:
                 self.generation = 1
             else:
                 self.generation = self.generation + 1
@@ -184,7 +184,7 @@ impl McdcDynamicAspect:
         self.enabled = false
         # Return the bounded recording storage when the aspect becomes
         # dormant. Reactivation reserves a fresh ring on its cold path.
-        self.recorder = nil
+        self.recorder = None
         self.barrier_generation = barrier_generation
         self.last_error = ""
         true
@@ -200,7 +200,7 @@ impl McdcDynamicAspect:
             self.last_error = "MCDC-E-DYNAMIC-NOT-QUIESCENT"
             return false
         self.enabled = false
-        self.recorder = nil
+        self.recorder = None
         self.barrier_generation = barrier_generation
         self.last_error = ""
         true
@@ -220,6 +220,8 @@ impl McdcDynamicAspect:
     # and bounded nesting slot, so nested instrumented calls cannot overwrite
     # their caller's partially evaluated masks.
     me begin_evaluation(owner_id: i64, decision_id: i64) -> i64:
+        if owner_id != self.owner_id:
+            return 0
         if self.active_regions >= self.policy.max_nesting:
             self.last_error = "MCDC-E-DYNAMIC-NESTING"
             return 0
@@ -273,7 +275,7 @@ impl McdcDynamicAspect:
         val slot = (token % stride) - 1
         if slot < 0 or slot >= self.active_regions or token / stride != self.generation:
             return false
-        var ordinal = start
+        var ordinal = if start < 0: 0 else: start
         while ordinal < end and ordinal < self.policy.max_conditions:
             val bit = 1 << (ordinal % 64)
             match ordinal / 64:
@@ -313,10 +315,10 @@ impl McdcDynamicAspect:
         if self.active_regions <= 0:
             self.last_error = "MCDC-E-DYNAMIC-PIN"
             return false
-        self.active_regions = self.active_regions - 1
         if token != self.generation:
             self.last_error = "MCDC-E-DYNAMIC-GENERATION"
             return false
+        self.active_regions = self.active_regions - 1
         self.last_error = ""
         true
 
@@ -338,35 +340,34 @@ impl McdcDynamicAspect:
         if self.active_regions <= 0:
             self.last_error = "MCDC-E-DYNAMIC-PIN"
             return false
-        self.active_regions = self.active_regions - 1
         if not self.enabled or token != self.generation:
             self.last_error = "MCDC-E-DYNAMIC-GENERATION"
             return false
-        if self.recorder.is_none():
-            self.last_error = "MCDC-E-DYNAMIC-RECORDER"
-            return false
-        # Annotated unwrap: unannotated self.recorder.? loses method
-        # provenance on the strict native lane (unresolved method call:
-        # record).
-        val rec: McdcRecorder = self.recorder.?
-        rec.record(
-            decision_id, outcome,
-            evaluated_mask0, evaluated_mask1, evaluated_mask2, evaluated_mask3,
-            true_mask0, true_mask1, true_mask2, true_mask3,
-            masked_mask0, masked_mask1, masked_mask2, masked_mask3)
+        self.active_regions = self.active_regions - 1
+        if val rec = self.recorder:
+            val recorder: McdcRecorder = rec
+            return recorder.record(
+                decision_id, outcome,
+                evaluated_mask0, evaluated_mask1, evaluated_mask2, evaluated_mask3,
+                true_mask0, true_mask1, true_mask2, true_mask3,
+                masked_mask0, masked_mask1, masked_mask2, masked_mask3)
+        self.last_error = "MCDC-E-DYNAMIC-RECORDER"
+        false
 
     fn recorded_count() -> i64:
-        if self.recorder.is_none():
-            return 0
-        self.recorder.?.count
+        if val rec = self.recorder:
+            return rec.count
+        0
 
     fn dropped_count() -> i64:
-        if self.recorder.is_none(): return 0
-        self.recorder.?.dropped
+        if val rec = self.recorder:
+            return rec.dropped
+        0
 
     fn overwritten_count() -> i64:
-        if self.recorder.is_none(): return 0
-        self.recorder.?.overwritten
+        if val rec = self.recorder:
+            return rec.overwritten
+        0
 
     fn has_recorder_storage() -> bool:
         self.recorder.is_some()

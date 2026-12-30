@@ -51,11 +51,11 @@ Refuse $source $junction 'publication.destination-not-regular'
 Assert-Bytes "$directory/sentinel" 'directory preserved'; Assert-Bytes $source 'refused snapshot'
 # A source on C is opened read-only (with rename permission) but is never
 # renamed: the volume predicate must refuse before the kernel operation.
-$crossSource="$env:SystemDrive/Users/$env:USERNAME/dev/simple/AGENTS.md"
+$crossSource=[IO.Path]::GetFullPath((Join-Path $env:SystemDrive "Users\$env:USERNAME\dev\simple\AGENTS.md"))
 if ((Test-Path -LiteralPath $crossSource) -and [IO.Path]::GetPathRoot($crossSource) -ne [IO.Path]::GetPathRoot($EvidenceRoot)) {
     $before=(Get-FileHash -LiteralPath $crossSource).Hash
-    Refuse $crossSource "$EvidenceRoot/cross-volume.env" 'publication.parent-or-volume'
-    if ((Get-FileHash -LiteralPath $crossSource).Hash -ne $before -or (Test-Path -LiteralPath "$EvidenceRoot/cross-volume.env")) { throw 'cross-volume refusal changed files' }
+    Refuse $crossSource (Join-Path $EvidenceRoot 'cross-volume.env') 'publication.parent-or-volume'
+    if ((Get-FileHash -LiteralPath $crossSource).Hash -ne $before -or (Test-Path -LiteralPath (Join-Path $EvidenceRoot 'cross-volume.env'))) { throw 'cross-volume refusal changed files' }
 }
 Write-Output 'publisher: absent/replacement/locked/hardlink/directory/reparse preservation PASS'
 }
@@ -82,7 +82,7 @@ Git-Fixture @('add','--','scripts','target')|Out-Null
 $oid=(Git-Fixture @('hash-object','-w','--','alias')).Trim()
 Git-Fixture @('update-index','--add','--cacheinfo',"120000,$oid,alias")|Out-Null
 Git-Fixture @('-c','user.name=Snapshot Test','-c','user.email=snapshot-test@example.invalid','commit','-qm','snapshot fixture')|Out-Null
-$receipt="$EvidenceRoot/materialized.receipt"
+$receipt=[IO.Path]::GetFullPath((Join-Path $EvidenceRoot 'materialized.receipt'))
 $msysFixture=$fixture.Replace('\','/').Replace('D:','/d')
 $msysReceipt=$receipt.Replace('\','/').Replace('D:','/d')
 $start=[Diagnostics.ProcessStartInfo]::new('C:/msys64/usr/bin/bash.exe')
@@ -97,16 +97,18 @@ if (!$p.WaitForExit(120000)) { $p.Kill(); throw 'materializer timeout' }
 [IO.File]::WriteAllText("$EvidenceRoot/materializer.stderr.log",$stderr.Result)
 if ($p.ExitCode) { throw "materializer failed: $($stderr.Result)" }
 if (!(Test-Path -LiteralPath $receipt)) { throw 'canonical receipt missing' }
-$api="$EvidenceRoot/consumer.ps1"
+$api=[IO.Path]::GetFullPath((Join-Path $EvidenceRoot 'consumer.ps1'))
 [IO.File]::WriteAllText($api,$helper.Groups[1].Value,$utf8)
-$consumerOutput="$EvidenceRoot/consumer-snapshot.env"
+$consumerOutput=[IO.Path]::GetFullPath((Join-Path $EvidenceRoot 'consumer-snapshot.env'))
+$consumerPending=[IO.Path]::GetFullPath((Join-Path $EvidenceRoot 'consumer-pending'))
 function Run-Consumer($inputReceipt,$expectedExit) {
+    $normalizedReceipt=[IO.Path]::GetFullPath($inputReceipt)
     $si=[Diagnostics.ProcessStartInfo]::new('powershell.exe',"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$api`"")
     $si.UseShellExecute=$false; $si.CreateNoWindow=$true; $si.RedirectStandardOutput=$true; $si.RedirectStandardError=$true
     $si.EnvironmentVariables['STAGE3_ROOT']=$fixture
     $si.EnvironmentVariables['STAGE3_ROOT_B64']=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($msysFixture))
-    $si.EnvironmentVariables['STAGE3_RECEIPT']=$inputReceipt
-    $si.EnvironmentVariables['STAGE3_RESULT']="$EvidenceRoot/consumer-pending"
+    $si.EnvironmentVariables['STAGE3_RECEIPT']=$normalizedReceipt
+    $si.EnvironmentVariables['STAGE3_RESULT']=$consumerPending
     $si.EnvironmentVariables['STAGE3_OUTPUT']=$consumerOutput
     $si.EnvironmentVariables['STAGE3_GIT']=(Get-Command git).Source
     $si.EnvironmentVariables['STAGE3_SH']='C:/msys64/usr/bin/sh.exe'
@@ -120,7 +122,7 @@ Run-Consumer $receipt 0
 $original=[IO.File]::ReadAllText($consumerOutput)
 Run-Consumer $receipt 0
 Assert-Bytes $consumerOutput $original
-$bad="$EvidenceRoot/refused.receipt"
+$bad=[IO.Path]::GetFullPath((Join-Path $EvidenceRoot 'refused.receipt'))
 Write-Bytes $bad ([IO.File]::ReadAllText($receipt).Replace('result=complete','result=refused'))
 Run-Consumer $bad 1
 Assert-Bytes $consumerOutput $original

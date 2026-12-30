@@ -29,6 +29,7 @@ use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_pro
 # resolves doc/08_tracking/bug/compiler_native_link_direct_runtime_facade_2026-07-12.md.
 use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_remove_all}
 use compiler.backend.aot_target_normalization.{backend_aot_simpleos_target_triple}
+use compiler.backend.baremetal_native_link.{baremetal_explicit_linker_script_v1}
 fn is_simpleos_riscv64_link(user_objects: [text], output: text) -> bool:
     val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
     if is_simpleos_riscv64_target(target):
@@ -106,6 +107,75 @@ fn is_simpleos_riscv32_link_for_target(target: text, user_objects: [text], outpu
 
 fn is_simpleos_riscv32_target(target: text) -> bool:
     target == "riscv32imac-simpleos" or target == "riscv32imac-unknown-simpleos" or target == "riscv32imac-unknown-simpleos-elf" or target == "riscv32imac-unknown-none" or target == "riscv32imac-unknown-none-elf" or target == "riscv32-unknown-none" or target == "riscv32-unknown-none-elf"
+
+fn is_simpleos_x86_32_target(target: text) -> bool:
+    target == "i686-unknown-none" or target == "i686-unknown-none-elf" or target == "i386-unknown-none" or target == "i386-unknown-none-elf" or target == "x86_32-unknown-none" or target == "x86_32-unknown-none-elf"
+
+fn simpleos_x86_32_effective_linker_script_v1(linker_flags: [text] = []) -> text:
+    val from_flags = baremetal_explicit_linker_script_v1(linker_flags)
+    if from_flags != "":
+        return from_flags
+    val from_native = env_get("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT") ?? ""
+    if from_native != "":
+        return from_native
+    val from_simple = env_get("SIMPLE_LINKER_SCRIPT") ?? ""
+    if from_simple != "":
+        return from_simple
+    env_get("SIMPLE_BAREMETAL_LINKER_SCRIPT") ?? ""
+
+fn _simpleos_x86_32_boot_dir_complete_v1(boot_dir: text) -> bool:
+    boot_dir != "" and
+        file_exists("{boot_dir}/crt0.s") and
+        file_exists("{boot_dir}/enter_user_first.s") and
+        file_exists("{boot_dir}/baremetal_stubs.c")
+
+fn simpleos_x86_32_boot_dir_v1(linker_script: text) -> text:
+    """Resolve the SimpleOS x86_32 boot directory (`crt0.s`, `enter_user_first.s`,
+    `baremetal_stubs.c`) adjacent to `linker_script`, or the in-tree default
+    when `linker_script` names an `arch/x86_32/linker.ld` layout."""
+    if linker_script != "":
+        val norm = linker_script.replace("\\", "/")
+        val slash = norm.last_index_of("/")
+        val parent = if slash > 0: norm.substring(0, slash) elif slash == 0: "/" else: "."
+        val sibling_boot = if parent == "/": "/boot" else: "{parent}/boot"
+        if _simpleos_x86_32_boot_dir_complete_v1(sibling_boot):
+            return sibling_boot
+        if norm.ends_with("arch/x86_32/linker.ld"):
+            val fallback_boot = "examples/09_embedded/simple_os/arch/x86_32/boot"
+            if _simpleos_x86_32_boot_dir_complete_v1(fallback_boot):
+                return fallback_boot
+        return ""
+    val default_boot = "examples/09_embedded/simple_os/arch/x86_32/boot"
+    if _simpleos_x86_32_boot_dir_complete_v1(default_boot):
+        return default_boot
+    ""
+
+fn is_simpleos_x86_32_link(user_objects: [text], output: text, linker_flags: [text] = []) -> bool:
+    """True when a bare i686/x86_32 link targets a SimpleOS x86_32 kernel
+    (either by SimpleOS x86_32 output name or by a `--linker-script` whose
+    directory provides the x86_32 SimpleOS boot files)."""
+    if output.contains("simpleos_x86_32") or output.contains("simpleos_i686"):
+        return true
+    val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    if not is_simpleos_x86_32_target(target):
+        return false
+    val script = simpleos_x86_32_effective_linker_script_v1(linker_flags)
+    if script == "":
+        return false
+    simpleos_x86_32_boot_dir_v1(script) != ""
+
+fn simpleos_x86_32_clang_flags(opt_level: i64, boot_dir: text) -> [text]:
+    var opt = "-O2"
+    if opt_level <= 0:
+        opt = "-O0"
+    elif opt_level == 1:
+        opt = "-Os"
+    [
+        "--target=i686-unknown-none-elf", "-march=i686", "-mno-sse", "-mno-mmx",
+        "-DSIMPLEOS_ARCH_X86_32=1", "-Qunused-arguments",
+        "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-pic",
+        "-ffunction-sections", opt, "-I", boot_dir, "-c"
+    ]
 
 # Canonical `*-simpleos` triple -> user-process arch. `*-none*` and
 # filename-selected builds return "" and keep their kernel link lanes.
@@ -211,6 +281,8 @@ pub fn simpleos_user_link_inputs_for_arch(arch: text, sysroot: text) -> [text]:
         inputs.push("{sysroot}/lib/crt0.o")
     inputs
 
+# The boot C was written against -O0: the three -f flags keep what strict C leaves
+# undefined. The seed has the same list (boot_c_optimisation_flags in linker.rs).
 pub fn simpleos_x86_64_c_flags(opt_level: i64) -> [text]:
     var opt = "-O2"
     if opt_level <= 0:
@@ -218,6 +290,7 @@ pub fn simpleos_x86_64_c_flags(opt_level: i64) -> [text]:
     elif opt_level == 1:
         opt = "-Os"
     ["--target=x86_64-unknown-none-elf", "-c", "-m64", "-ffreestanding", "-nostdlib", "-fno-builtin", "-fno-pic", "-fno-pie", "-mno-red-zone",
+        "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer-checks",
         "-ffunction-sections", "-fdata-sections", opt,
         "-I", "examples/09_embedded/simple_os/arch/x86_64/boot"]
 
@@ -239,7 +312,9 @@ fn compile_simpleos_x86_64_c(src: text, obj: text, opt_level: i64) -> Result<tex
     args.push(src)
     val (_out, err, code) = process_run(cc, args)
     if code != 0:
-        return Err("SimpleOS x86_64 C compile failed for {src}: {err}")
+        val detail = err.trim()
+        val reason = if detail != "": ": {detail}" elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("SimpleOS x86_64 C compile failed for {src} ('{cc}' exit code {code}){reason}")
     Ok(obj)
 
 fn compile_simpleos_arm64(src: text, obj: text, opt_level: i64) -> Result<text, text>:
@@ -256,7 +331,9 @@ fn compile_simpleos_arm64(src: text, obj: text, opt_level: i64) -> Result<text, 
         "-o", obj, src
     ])
     if code != 0:
-        return Err("SimpleOS ARM64 boot compile failed for {src}: {err}")
+        val detail = err.trim()
+        val reason = if detail != "": ": {detail}" elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("SimpleOS ARM64 boot compile failed for {src} ('clang' exit code {code}){reason}")
     Ok(obj)
 
 fn simpleos_spl_start_symbol(user_objects: [text]) -> text:
@@ -265,6 +342,27 @@ fn simpleos_spl_start_symbol(user_objects: [text]) -> text:
             if symbol.name.ends_with("__spl_start") or symbol.name.ends_with(".spl_start"):
                 return symbol.name
     ""
+
+# The x86_64 boot files call the bare name `spl_start`; a kernel entry module
+# defines `<module>.spl_start` or `<module>._start`. The general qualified-to-bare
+# bridge leaves this name out, so the alias is chosen here: spl_start first, then
+# _start, as the seed does. The seed also prefers the entry file's own symbol;
+# this step does not know the entry file, so it refuses two candidates instead of
+# booting the wrong one. No candidate gives "" and the linker reports the symbol.
+pub fn simpleos_x86_64_entry_defsym_v1(user_objects: [text]) -> Result<text, text>:
+    var named: [text] = []
+    var raw: [text] = []
+    for symbol in simpleos_defined_symbols_with_nm(find_nm_portable(), user_objects):
+        if symbol == "spl_start": return Ok("")
+        if symbol.ends_with("__spl_start") or symbol.ends_with(".spl_start"):
+            named.push(symbol)
+        elif symbol.ends_with("___start") or symbol.ends_with("._start"):
+            raw.push(symbol)
+    val candidates = if named.len() > 0: named else: raw
+    if candidates.len() == 0: return Ok("")
+    if candidates.len() > 1:
+        return Err("ambiguous kernel entry: " + candidates.join(", "))
+    Ok("--defsym=spl_start=" + candidates[0])
 
 fn simpleos_rt_symbol_is_optional_backend(name: text) -> bool:
     """Freestanding-optional families -- the `RT_KEEP` counterpart from the
@@ -305,6 +403,8 @@ fn simpleos_rt_symbol_is_optional_backend(name: text) -> bool:
     `_sector_bytes`, `_status_u8`, `_wait_completion`, `_read_prefix`,
     `_read_hello_smf`. arm32/arm64 supply real bodies for all of them; any other
     arch that starts linking this driver is meant to fail closed here."""
+    if status_zero_refused_rt_symbol_v1(name):
+        return false
     if (name.starts_with("rt_vulkan_") or name.starts_with("rt_metal_") or
             name.starts_with("rt_cuda_") or name.starts_with("rt_rocm_") or
             name.starts_with("rt_oneapi_") or name.starts_with("rt_opencl_") or
@@ -322,6 +422,76 @@ fn simpleos_rt_symbol_is_optional_backend(name: text) -> bool:
         name == "rt_simd_engine2d_neon_hits" or
         name == "rt_simd_engine2d_neon_reset")
 
+pub fn status_zero_refused_rt_symbols_v1() -> [text]:
+    """Runtime symbols whose C ABI uses 0 as success (or mode fallback), so a
+    fabricated zero-returning stub would silently report success or corrupt
+    file permissions (status_zero_callers_left_alone_2026-12-23). Linkers must
+    refuse to build whenever any of these is missing instead of stubbing it."""
+    [
+        # io/snapshot_links.spl
+        "rt_snapshot_symlink_create_nofollow_v1",
+        "rt_snapshot_symlink_match_nofollow_v1",
+        "rt_snapshot_readonly_nofollow_v1",
+        # io/linux_process_owner.spl
+        "rt_linux_group_cancel_v1",
+        "rt_linux_group_parent_release_v1",
+        "rt_linux_group_stream_admit_v2",
+        "rt_linux_group_stream_release_inherited_v2",
+        "rt_linux_group_stream_collect_no_child_v2",
+        "rt_linux_group_stream_admit_profiled_v3",
+        "rt_linux_group_stream_verify_broker_profiled_v3",
+        # io/process_ops.spl
+        "rt_process_validate_piped_ref_v1",
+        "rt_process_validate_piped_owned_v2",
+        # io/piped_byte_endpoint_v1.spl
+        "rt_process_validate_byte_endpoint_v1",
+        # io/windows_private_file_v1.spl
+        "rt_windows_private_publish_v1",
+        "rt_windows_private_file_write_v1",
+        # io/directory_roots_v1.spl
+        "rt_sosix_directory_pair_revalidate_v1",
+        "rt_sosix_directory_pair_check_v1",
+        "rt_sosix_directory_pair_close_v1",
+        "rt_sosix_directory_pair_snapshot_v1",
+        # terminal/credential/config_parser.spl
+        "rt_file_mode"
+    ]
+
+# reason: bool predicate over runtime symbol name for linker stub-refusal guard
+@allow(primitive_api)
+pub fn status_zero_refused_rt_symbol_v1(name: text) -> bool:
+    """True when `name` (with optional Mach-O leading underscore) is a
+    status-zero-is-success runtime symbol that linkers must never stub."""
+    var bare = name
+    while bare.starts_with("_"):
+        bare = bare.substring(1)
+    for refused in status_zero_refused_rt_symbols_v1():
+        if bare == refused:
+            return true
+    false
+
+fn simpleos_parse_nm_def_line(line: text) -> (text, text):
+    val trimmed = line.trim()
+    if trimmed == "" or trimmed.ends_with(":"):
+        return ("", "")
+    val last_sp = trimmed.last_index_of(" ")
+    if last_sp < 0:
+        return ("", "")
+    val sym_name = trimmed.substring(last_sp + 1)
+    val before = trimmed.substring(0, last_sp).trim()
+    if before == "":
+        return ("", "")
+    val prev_sp = before.last_index_of(" ")
+    val type_code = if prev_sp >= 0: before.substring(prev_sp + 1) else: before
+    (type_code, sym_name)
+
+fn simpleos_parse_nm_undef_line(line: text) -> text:
+    val trimmed = line.trim()
+    if trimmed == "" or trimmed.ends_with(":"):
+        return ""
+    val last_sp = trimmed.last_index_of(" ")
+    if last_sp >= 0: trimmed.substring(last_sp + 1) else: trimmed
+
 fn simpleos_undefined_rt_symbols(objects: [text]) -> [text]:
     """Undefined `rt_*` references across the user's objects, deduped.
 
@@ -334,10 +504,10 @@ fn simpleos_undefined_rt_symbols(objects: [text]) -> [text]:
         if nm_code != 0:
             continue
         for line in nm_out.split("\n"):
-            for part in line.split(" "):
-                if part.starts_with("rt_") and not seen.has(part):
-                    seen[part] = true
-                    names.push(part)
+            val sym = simpleos_parse_nm_undef_line(line)
+            if sym.starts_with("rt_") and not seen.has(sym):
+                seen[sym] = true
+                names.push(sym)
     names
 
 fn simpleos_undefined_simple_module_symbols(objects: [text]) -> [text]:
@@ -368,12 +538,12 @@ fn simpleos_undefined_simple_module_symbols(objects: [text]) -> [text]:
         if nm_code != 0:
             continue
         for line in nm_out.split("\n"):
-            for part in line.split(" "):
-                if not (part.starts_with("lib__") or part.starts_with("os__")):
-                    continue
-                if not seen.has(part):
-                    seen[part] = true
-                    names.push(part)
+            val sym = simpleos_parse_nm_undef_line(line)
+            if not (sym.starts_with("lib__") or sym.starts_with("os__")):
+                continue
+            if not seen.has(sym):
+                seen[sym] = true
+                names.push(sym)
     names
 
 fn simpleos_defined_symbols_any_binding(objects: [text]) -> [text]:
@@ -408,22 +578,8 @@ fn simpleos_defined_symbols_any_binding(objects: [text]) -> [text]:
         if nm_code != 0:
             continue
         for line in nm_out.split("\n"):
-            var parts: [text] = []
-            for p in line.split(" "):
-                if p != "":
-                    parts.push(p)
-            val plen = parts.len()
-            if plen < 2:
-                continue
-            var type_code = ""
-            var sym_name = ""
-            if plen >= 3:
-                type_code = parts[1]
-                sym_name = parts[2]
-            else:
-                type_code = parts[0]
-                sym_name = parts[1]
-            if type_code == "U" or type_code == "u":
+            val (type_code, sym_name) = simpleos_parse_nm_def_line(line)
+            if type_code == "" or type_code == "U" or type_code == "u":
                 continue
             if sym_name == "" or seen.has(sym_name):
                 continue
@@ -447,21 +603,7 @@ fn simpleos_defined_symbols_with_nm(nm_tool: text, objects: [text]) -> [text]:
         if nm_code != 0:
             continue
         for line in nm_out.split("\n"):
-            var parts: [text] = []
-            for p in line.split(" "):
-                if p != "":
-                    parts.push(p)
-            val plen = parts.len()
-            if plen < 2:
-                continue
-            var type_code = ""
-            var sym_name = ""
-            if plen >= 3:
-                type_code = parts[1]
-                sym_name = parts[2]
-            else:
-                type_code = parts[0]
-                sym_name = parts[1]
+            val (type_code, sym_name) = simpleos_parse_nm_def_line(line)
             if not simpleos_nm_type_is_global_defined(type_code) or sym_name == "" or seen.has(sym_name):
                 continue
             seen[sym_name] = true
@@ -478,18 +620,8 @@ fn simpleos_undefined_symbols_with_nm(nm_tool: text, objects: [text]) -> [text]:
         if nm_code != 0:
             continue
         for line in nm_out.split("\n"):
-            val trimmed = line.trim()
-            if trimmed == "" or trimmed.ends_with(":"):
-                continue
-            var parts: [text] = []
-            for p in trimmed.split(" "):
-                if p != "":
-                    parts.push(p)
-            val plen = parts.len()
-            if plen == 0:
-                continue
-            val sym = parts[plen - 1]
-            if sym == "U" or sym == "u" or sym.contains(":") or sym.contains("@"):
+            val sym = simpleos_parse_nm_undef_line(line)
+            if sym == "" or sym == "U" or sym == "u" or sym.contains(":") or sym.contains("@"):
                 continue
             if not seen.has(sym):
                 seen[sym] = true

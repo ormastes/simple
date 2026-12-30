@@ -280,11 +280,15 @@ pub(super) fn eval_call_expr(
             kernel,
             grid,
             block,
+            stream,
+            shared,
             args,
         } => Ok(Some(eval_kernel_launch(
             kernel,
             grid,
             block,
+            stream.as_deref(),
+            shared.as_deref(),
             args,
             env,
             functions,
@@ -329,6 +333,12 @@ pub(super) fn eval_call_expr(
             if let Some(root_name) = receiver_root_identifier(receiver) {
                 refresh_stale_module_global_receiver(env, root_name);
             }
+            // Note: globals publication for builtin higher-order methods
+            // (`xs.map(f)`, `xs.filter(h.f)`, `xs.map(fs[0])`, etc.) happens
+            // in `interpreter_helpers::args::eval_arg` only when the evaluated
+            // argument is actually a callable Value, avoiding unnecessary
+            // global-table writes for non-callable field/index arguments like
+            // `xs.contains(row.key)`.
             if let Some(presence) = crate::interpreter::interpreter_method::try_declared_optional_presence(
                 receiver,
                 method,
@@ -340,6 +350,45 @@ pub(super) fn eval_call_expr(
                 impl_methods,
             )? {
                 return Ok(Some(presence));
+            }
+            if matches!(receiver.as_ref(), Expr::MethodCall { .. })
+                && crate::interpreter::interpreter_helpers::patterns::ARRAY_MUTATING_METHODS
+                    .contains(&method.as_str())
+            {
+                if let Some(place_base) =
+                    crate::interpreter::interpreter_helpers::patterns::chained_array_mutator_place(receiver)
+                {
+                    let mut root = place_base;
+                    while let Expr::FieldAccess { receiver: inner, .. } = root {
+                        root = inner.as_ref();
+                    }
+                    if let Expr::Identifier(root_name) = root {
+                        let root_val = env.get(root_name).cloned().or_else(|| {
+                            crate::interpreter::MODULE_GLOBALS
+                                .with(|cell| cell.borrow().get(root_name).cloned())
+                        });
+                        let is_target = if matches!(place_base, Expr::FieldAccess { .. }) {
+                            matches!(root_val, Some(Value::Object { .. } | Value::ClassInstance(_)))
+                        } else {
+                            matches!(root_val, Some(Value::Array(_) | Value::ByteArray(_)))
+                        };
+                        if is_target {
+                            let (result, updated_self) =
+                                crate::interpreter::interpreter_helpers::patterns::handle_method_call_with_self_update(
+                                    expr,
+                                    env,
+                                    functions,
+                                    classes,
+                                    enums,
+                                    impl_methods,
+                                )?;
+                            if let Some((name, new_val)) = updated_self {
+                                env.insert(name, new_val);
+                            }
+                            return Ok(Some(result));
+                        }
+                    }
+                }
             }
             if let Expr::Identifier(var_name) = receiver.as_ref() {
                 // MECALL-OWNED (2026-08-22): expression-context twin of the
@@ -354,7 +403,7 @@ pub(super) fn eval_call_expr(
                     _ => None,
                 };
                 if let Some(resolved) = owned_call {
-                    let arg_vals = evaluate_call_args(args, env, functions, classes, enums, impl_methods)?;
+                    let arg_vals = evaluate_call_args(&resolved, args, env, functions, classes, enums, impl_methods)?;
                     if let Some(Value::Object { class, fields }) = env.remove(var_name) {
                         let (result, new_self) = exec_resolved_method_with_self_owned_values(
                             &resolved,
@@ -396,11 +445,11 @@ pub(super) fn eval_call_expr(
                 // `evaluate_expr`, which lands back here, so routing Dict
                 // through the same call would recurse forever too.
                 // doc/08_tracking/bug/interpreter_identifier_array_mutator_in_expression_clones_2026-09-12.md
-                if matches!(env.get(var_name), Some(Value::Array(_)))
+                if matches!(env.get(var_name), Some(Value::Array(_) | Value::ByteArray(_)))
                     && crate::interpreter::interpreter_helpers::patterns::ARRAY_MUTATING_METHODS
                         .contains(&method.as_str())
                 {
-                    let (result, _updated_self) =
+                    let (result, updated_self) =
                         crate::interpreter::interpreter_helpers::patterns::handle_method_call_with_self_update(
                             expr,
                             env,
@@ -409,12 +458,9 @@ pub(super) fn eval_call_expr(
                             enums,
                             impl_methods,
                         )?;
-                    // No further write-back needed: the kernel above already
-                    // mutated the env slot's Arc in place (local receiver) or
-                    // synced MODULE_GLOBALS itself (non-local receiver) —
-                    // exactly like its statement-context callers
-                    // (interpreter/node_exec.rs, interpreter/block_exec.rs)
-                    // consume it.
+                    if let Some((name, new_val)) = updated_self {
+                        env.insert(name, new_val);
+                    }
                     return Ok(Some(result));
                 }
                 // Use the self-update variant to get both result and updated self
@@ -442,6 +488,23 @@ pub(super) fn eval_call_expr(
                 field,
             } = receiver.as_ref()
             {
+                // `obj.floats.concat(ys)` must see the declared element type, which
+                // the temporary binding below does not have.
+                if method == "concat"
+                    && crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                        .is_some_and(|kind| kind.float_element().is_some())
+                {
+                    return Ok(Some(evaluate_method_call(
+                        receiver,
+                        method,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?));
+                }
                 // Handle nested field access like self.instructions.push()
                 // where self.instructions needs to be updated after a mutating method call
                 if let Expr::Identifier(var_name) = outer_receiver.as_ref() {
@@ -481,7 +544,7 @@ pub(super) fn eval_call_expr(
                         _ => None,
                     };
                     if let Some(resolved) = owned_field_call {
-                        let arg_vals = evaluate_call_args(args, env, functions, classes, enums, impl_methods)?;
+                        let arg_vals = evaluate_call_args(&resolved, args, env, functions, classes, enums, impl_methods)?;
                         let taken = match env.get_mut(var_name) {
                             Some(Value::Object {
                                 fields: parent_fields, ..
@@ -815,7 +878,10 @@ pub(super) fn eval_call_expr(
                         // Similar issue - Result variants need arguments, so field access doesn't work
                     }
 
-                    let shortcut_func = functions.get(field).cloned();
+                    let shortcut_func =
+                        crate::interpreter::interpreter_call::module_functions(module_name, field, functions)
+                            .map(|found| Arc::clone(&found[0]))
+                            .or_else(|| functions.get(field).cloned());
                     if shortcut_func.is_some() || classes.contains_key(field) {
                         // `Enum.Variant` is never a module path: when the
                         // receiver names an enum that declares `field` as a
@@ -1737,6 +1803,8 @@ fn eval_kernel_launch(
     kernel: &Expr,
     grid: &Expr,
     block: &Expr,
+    stream: Option<&Expr>,
+    shared: Option<&Expr>,
     args: &[Argument],
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -1763,6 +1831,36 @@ fn eval_kernel_launch(
         evaluate_expr(block, env, functions, classes, enums, impl_methods)?,
         "block",
     )?;
+    if let Some(shared_expr) = shared {
+        let shared_v = evaluate_expr(shared_expr, env, functions, classes, enums, impl_methods)?;
+        match shared_v {
+            Value::Int(n) if n >= 0 => {}
+            other => {
+                return Err(CompileError::semantic_with_context(
+                    format!(
+                        "kernel launch `<<<>>>` shared slot must be a non-negative int byte count, got {other:?}"
+                    ),
+                    ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+                ));
+            }
+        }
+    }
+    if let Some(stream_expr) = stream {
+        let stream_v = evaluate_expr(stream_expr, env, functions, classes, enums, impl_methods)?;
+        let valid_stream = match &stream_v {
+            Value::Int(n) => *n >= 0,
+            Value::Object { fields, .. } => matches!(fields.get("handle"), Some(Value::Int(n)) if *n >= 0),
+            _ => false,
+        };
+        if !valid_stream {
+            return Err(CompileError::semantic_with_context(
+                format!(
+                    "kernel launch `<<<>>>` stream slot must be a non-negative int handle or CudaStream, got {stream_v:?}"
+                ),
+                ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+            ));
+        }
+    }
     let closure_expr = Expr::Lambda {
         params: Vec::new(),
         body: Box::new(Expr::Call {

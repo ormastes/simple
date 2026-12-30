@@ -1,0 +1,124 @@
+# @cover src/compiler_rust/compiler/src/runtime_bridge.rs
+# @cover src/compiler_rust/compiler/src/pipeline/execution.rs
+# @cover src/compiler_rust/compiler/src/codegen/common_backend.rs
+# @cover src/compiler_rust/runtime/src/loader/module.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: SMF struct/class/trait crossings across nested structs, tuples, dicts, Results, enums, and virtual dispatch
+
+Bug: seed_smf_struct_crossing_corrupts_memory_2026-12-23
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+
+fn runner() -> text:
+    "SIMPLE_RUST_SEED_WARNING=0 \"" + (self_exe_path() ?? "missing") + "\""
+
+val PROGRAM = r"""
+struct Inner:
+    a: i64
+    b: f64
+    c: bool
+    label: text
+
+struct Outer:
+    inner: Inner
+    score: f32
+    items: [Inner]
+
+class Boxed:
+    v: i64
+    tag: text
+
+trait Adder:
+    fn sum() -> i64
+
+impl Adder for Inner:
+    fn sum() -> i64: self.a + 10
+
+enum Wrap:
+    One(Inner)
+    Empty
+
+fn round_outer(o: Outer, seen: i64?) -> Outer:
+    if seen.?:
+        Outer(
+            inner: Inner(a: o.inner.a + 10, b: o.inner.b + 0.5, c: not o.inner.c, label: o.inner.label + "!"),
+            score: o.score,
+            items: o.items
+        )
+    else: o
+
+fn round_tuple(t: (Inner, i64), seen: i64?) -> (Inner, i64):
+    if seen.?: (Inner(a: t.0.a + t.1, b: t.0.b, c: t.0.c, label: t.0.label), t.1 + 1)
+    else: t
+
+fn round_dict(d: Dict<text, Inner>, seen: i64?) -> Dict<text, Inner>:
+    if seen.?:
+        val p = d["k"] ?? Inner(a: 0, b: 0.0, c: false, label: "")
+        {"k": Inner(a: p.a + 5, b: p.b, c: p.c, label: p.label)}
+    else: d
+
+fn round_result(r: Result<Inner, text>, seen: i64?) -> Result<Inner, text>:
+    if seen.?:
+        match r:
+            case Ok(p): Ok(Inner(a: p.a + 1, b: p.b, c: p.c, label: p.label))
+            case Err(e): Err(e)
+    else: r
+
+fn round_enum(w: Wrap, seen: i64?) -> Wrap:
+    if seen.?:
+        match w:
+            case Wrap.One(p): Wrap.One(Inner(a: p.a * 3, b: p.b, c: p.c, label: p.label))
+            case Wrap.Empty: Wrap.Empty
+    else: w
+
+fn read_class(b: Boxed, seen: i64?) -> i64:
+    if seen.?: b.v + b.tag.len()
+    else: -1
+
+fn make_adder(n: i64, seen: i64?) -> Adder:
+    if seen.?: Inner(a: n, b: 0.0, c: true, label: "t")
+    else: Inner(a: 0, b: 0.0, c: false, label: "")
+
+fn main():
+    val o = Outer(
+        inner: Inner(a: 3, b: 1.5, c: true, label: "ok"),
+        score: 2.5 as f32,
+        items: [Inner(a: 7, b: 0.25, c: false, label: "i")]
+    )
+    val o2 = round_outer(o, 1)
+    print "outer {o2.inner.a} {o2.inner.b} {o2.inner.c} {o2.inner.label} {o2.score} {o2.items[0].a} {o2.items[0].label}"
+    val t = round_tuple((Inner(a: 2, b: 1.0, c: true, label: "u"), 5), 1)
+    print "tuple {t.0.a} {t.1}"
+    val d = round_dict({"k": Inner(a: 1, b: 1.0, c: true, label: "d")}, 1)
+    val dp = d["k"] ?? Inner(a: 0, b: 0.0, c: false, label: "")
+    print "dict {dp.a} {dp.label}"
+    val r = round_result(Ok(Inner(a: 4, b: 1.0, c: true, label: "r")), 1)
+    match r:
+        case Ok(p): print "res {p.a} {p.label}"
+        case Err(e): print "err {e}"
+    val w = round_enum(Wrap.One(Inner(a: 2, b: 1.0, c: true, label: "e")), 1)
+    match w:
+        case Wrap.One(p): print "enum {p.a} {p.label}"
+        case Wrap.Empty: print "empty"
+    print "class {read_class(Boxed(v: 10, tag: "abc"), 1)}"
+    val tr = make_adder(7, 1)
+    print "trait {tr.sum()}"
+"""
+
+describe "SMF struct crossing prevention":
+    it "matches interpreter across nested structs, tuples, dicts, Results, enums, classes, and returned trait objects":
+        val src_path = "build/test/smf_struct_prevention.spl"
+        val smf_path = "build/test/smf_struct_prevention.smf"
+        shell("mkdir -p build/test && rm -f " + smf_path)
+        file_write(src_path, PROGRAM)
+        val interp_out = shell(runner() + " run --mode=interpreter " + src_path + " 2>&1; echo \"exit=$?\"").stdout
+        val build_out = shell(runner() + " compile " + src_path + " -o " + smf_path + " 2>&1; echo \"exit=$?\"").stdout
+        expect(build_out).to_contain("exit=0")
+        val smf_out = shell(runner() + " run " + smf_path + " 2>&1; echo \"exit=$?\"").stdout
+        expect(interp_out).to_contain("outer 13 2.0 false ok! 2.5 7 i")
+        expect(interp_out).to_contain("trait 17")
+        expect(smf_out).to_equal(interp_out)

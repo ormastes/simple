@@ -1,0 +1,67 @@
+# Prevention spec for seed_optional_array_some_element_not_equal_2026-12-23
+#
+# Prevents regressions across optional_list_copy_equality.spl,
+# optional_list_copy_contains.spl, push/set/insert/index-assign/repeat on
+# [i64?], [text?], [bool?], and [f64?], while preserving strict int != float
+# in [any].
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed optional array Some(x) element prevention":
+    it "matches native contract on optional_list_copy_equality and optional_list_copy_contains in both engines":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (eq_i_out, _e1, eq_i_code) = process_run_bounded(
+                seed_bin,
+                ["run", "--mode=interpreter", "test/fixtures/repro/bugclose_o1/optional_list_copy_equality.spl"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (eq_j_out, _e2, eq_j_code) = process_run_bounded(
+                seed_bin,
+                ["run", "--mode=jit", "test/fixtures/repro/bugclose_o1/optional_list_copy_equality.spl"],
+                30000,
+                65536
+            )
+            expect(eq_i_code).to_equal(0)
+            expect(eq_i_out.trim()).to_equal("true true\ntrue true")
+            expect(eq_j_code).to_equal(0)
+            expect(eq_j_out.trim()).to_equal("true true\ntrue true")
+
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (ct_i_out, _e3, ct_i_code) = process_run_bounded(
+                seed_bin,
+                ["run", "--mode=interpreter", "test/fixtures/repro/bugclose_o1/optional_list_copy_contains.spl"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (ct_j_out, _e4, ct_j_code) = process_run_bounded(
+                seed_bin,
+                ["run", "--mode=jit", "test/fixtures/repro/bugclose_o1/optional_list_copy_contains.spl"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(ct_i_code).to_equal(0)
+            expect(ct_i_out.trim()).to_equal("true true true true true true\ntrue true 0\ntrue true\ntrue true\ntrue true")
+            expect(ct_j_code).to_equal(0)
+            expect(ct_j_out.trim()).to_equal("true true true true true true\ntrue true 0\ntrue true\ntrue true\ntrue true")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_cb_f64_opt_p2.rs")
+            expect(test_rs).to_contain("fn b3_optional_list_copy_equality_and_contains_both_engines()")

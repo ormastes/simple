@@ -40,26 +40,24 @@ is a deliberate, spec-visible decision rather than a silent one.
 ## Pinned facts
 
 1. `create_with_backend(w, h, "cpu")` reports `selected_backend_name == "cpu"`
-   and leaves `software_backend` **nil**. The CPU lane never populates the
-   field at all.
+   and populates `software_backend` (`Some(sw_cpu)`), matching `"cpu_simd"` and
+   `"software"` so `Engine2D.shutdown()` releases private framebuffers uniformly.
 2. `create_offscreen(w, h)` reports `selected_backend_name == "software"` and
    populates `software_backend`, because that constructor passes the same local
    `sw` to both `backend:` and `software_backend:` (`engine.spl:584`).
 3. Both lanes render `clear` and `draw_rect_filled` correctly through the
    terminal `else self.backend` rung — correct pixels are NOT evidence of a
    software rung, they are evidence the fallthrough works.
-4. **After the `ClassInstance`/copy-on-write fixes, reads from `software_backend`
-   observe the engine's own pixels**, while an explicit local value copy
-   (`var detached = sw`) stays isolated from the engine.
+4. `software_backend` is the engine's own rasterizer, one object with `backend:`,
+   on the cpu, software and offscreen lanes, interpreted and compiled. What is
+   drawn through either is seen through the other.
 
-## Resolved defect (todo 312)
+## Resolved defects
 
-Previously, unwrapping `self.software_backend` via `if val Some(sw) =` handed
-back a stale copy whose pixels remained at the initial fill. `Engine2D`
-`create_offscreen` passes one `sw` to both `backend:` and `software_backend:`
-(`engine.spl:2184`), and reads through `engine.software_backend` now observe the
-rendered framebuffer (`RED` / `TEAL`) while `var detached = sw` preserves
-value-copy isolation.
+`create_offscreen` stored a bare `sw` in the optional field. The interpreter made
+a second rasterizer of it, so a method that drew on one of the two lost what
+another method had drawn on the other. It stores `Some(sw)`, as the other
+constructors do.
 
 ## Device-free
 
@@ -82,7 +80,7 @@ fn _px(pixels: [u32], x: i32, y: i32) -> u32:
 
 describe "Engine2D software lane — which backend actually dispatches":
 
-    it "the cpu lane names itself cpu and leaves software_backend unset":
+    it "the cpu lane names itself cpu and populates software_backend":
         step("Construct the CPU engine and inspect its backend bookkeeping")
         # @req: REQ-LIB-GPU-SWLANE-001
         var engine = Engine2D.create_with_backend(W, H, "cpu")
@@ -90,7 +88,7 @@ describe "Engine2D software lane — which backend actually dispatches":
         var populated = false
         if val Some(sw) = engine.software_backend:
             populated = true
-        assert_false(populated)  # oracle: engine.spl has no software_backend init on the cpu path
+        assert_true(populated)  # oracle: engine.spl populates software_backend: Some(sw_cpu) on the cpu path
 
     it "the offscreen lane names itself software and does populate software_backend":
         step("Construct the offscreen engine and inspect the same bookkeeping")
@@ -156,7 +154,7 @@ describe "Engine2D software lane — pixels through the terminal else rung":
         expect(_px(pixels, 0, 0)).to_equal(TEAL)  # oracle: outside, cleared
         expect(_px(pixels, 15, 7)).to_equal(TEAL)  # oracle: outside, cleared
 
-describe "Engine2D software_backend observation and copy isolation":
+describe "Engine2D software_backend observation":
 
     it "engine draws are visible through the unwrapped software_backend":
         step("Draw through the engine, then read the rasterizer out of the field")
@@ -175,14 +173,20 @@ describe "Engine2D software_backend observation and copy isolation":
         val engine_pixels = engine.read_pixels()
         expect(_px(engine_pixels, 3, 3)).to_equal(RED)  # oracle: the engine's own copy matches
 
-    it "draws through a value-copied software_backend are isolated from the engine":
-        step("Copy the field's rasterizer, draw on the copy, then read the engine back")
+    it "the software_backend field is the engine's own rasterizer on every software lane":
+        step("Draw on the rasterizer in the field, then read the engine back")
         # @req: REQ-LIB-GPU-SWLANE-001
-        var engine = Engine2D.create_offscreen(W, H)
-        if val Some(sw) = engine.software_backend:
-            var detached = sw
-            detached.clear(RED)
-            val own = detached.read_pixels()
-            expect(_px(own, 0, 0)).to_equal(RED)  # oracle: the local copy did change
-        val engine_pixels = engine.read_pixels()
-        expect(_px(engine_pixels, 0, 0)).to_equal(TRANSPARENT)  # oracle: engine unaffected
+        # One object, as in compiled code. A second copy loses the drawings of
+        # every method that knows only one of the two.
+        for engine in [Engine2D.create_offscreen(W, H), Engine2D.create_with_backend(W, H, "cpu"), Engine2D.create_with_backend(W, H, "software")]:
+            var e = engine
+            e.clear(TEAL)
+            var drawn = false
+            if val Some(sw) = e.software_backend:
+                var rasterizer = sw
+                rasterizer.draw_rect_filled(2, 2, 4, 4, RED)
+                drawn = true
+            expect(drawn).to_equal(true)
+            val engine_pixels = e.read_pixels()
+            expect(_px(engine_pixels, 3, 3)).to_equal(RED)
+            expect(_px(engine_pixels, 0, 0)).to_equal(TEAL)

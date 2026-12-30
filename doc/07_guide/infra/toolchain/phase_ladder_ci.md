@@ -5,7 +5,7 @@ Two workflows implement the first slice of
 
 | Workflow | What it does | Triggers |
 |---|---|---|
-| `phase-ladder.yml` | Climbs every bootstrap lane to phase 4, one phase per rung (darwin-x86_64, the slow Intel macOS runner, climbs in its own chain so it never holds the other lanes back), then publishes what each lane reached as the next numbered RC | push to `release/**` and `release_phase3` (bootstrap-relevant paths), nightly 04:17 KST, manual |
+| `phase-ladder.yml` | Climbs every bootstrap lane to phase 4, one phase per rung, then publishes what each lane reached as the next numbered RC | push to `release_phase3` (bootstrap-relevant paths), nightly 04:17 KST, manual |
 | `component-build.yml` | Builds only the kernels, plugins, providers and SIMD variants a change touches, using an already-proven compiler | push and PR on `main`, `release/**`, `release_phase3`; manual |
 
 ## Phase ladder
@@ -18,7 +18,7 @@ Two workflows implement the first slice of
 | linux-aarch64 | `ubuntu-24.04-arm` | native |
 | linux-riscv64 | `ubuntu-24.04` | cross-built by the previous rung's linux-x86_64 compiler; sanity under qemu-user |
 | darwin-arm64 | `macos-15` | native, 3 seed threads, 1 self-host thread (7 GB runner) |
-| darwin-x86_64 | `macos-15-intel` | native |
+| darwin-x86_64 | none | targeted by `platform-wide-rc.yml` on `macos-15`; Homebrew has no Intel LLVM bottle |
 | windows-x86_64 | `windows-2025` | native |
 | freebsd-x86_64 | `ubuntu-24.04` + FreeBSD VM | native inside `vmactions/freebsd-vm` |
 | freebsd-riscv64 | none hosted | local QEMU guest; see below |
@@ -29,7 +29,7 @@ and Windows builds, so a rung can wait for one of them. See `pr_landing_timing_r
 
 ### Limited-CI memory policy and cross-build boundaries
 
-Hosted GitHub Actions runners carry 7–16 GB RAM, so `phase-ladder.yml` defaults `build_jobs` to `0` (automatic lane defaults in `phase-ladder-rung.yml`: `selfhost_threads: 1` on `linux-x86_64`, `linux-riscv64`, `macos-15`, `windows-x86_64-msvc`, and FreeBSD VM lanes; `2` on `linux-aarch64` (`ubuntu-24.04-arm`, verified at `peak_rss=13.24 GiB, swap=479 MiB` with 64 GiB swap headroom), `macos-15-intel`, and `windows-2025`) rather than forcing a high worker count across all lanes:
+Hosted GitHub Actions runners carry 7–16 GB RAM, so `phase-ladder.yml` defaults `build_jobs` to `0` (automatic lane defaults in `phase-ladder-rung.yml`: `selfhost_threads: 1` on `linux-x86_64`, `linux-riscv64`, `macos-15`, `windows-x86_64-msvc`, and FreeBSD VM lanes; `2` on `linux-aarch64` (`ubuntu-24.04-arm`, verified at `peak_rss=13.24 GiB, swap=479 MiB` with 64 GiB swap headroom), and `windows-2025`) rather than forcing a high worker count across all lanes:
 
 - `SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1`: automatically exported by `build-next-phase-ci.shs` and `phase-ladder-step.shs` (`build_essentials` and `linux-riscv64` cross-builds) when `--threads 1` is selected and the variable is unset, so the per-file worker pool stays in single-worker low-memory mode instead of falling back to whole-program HIR/MIR. Explicit caller overrides are preserved.
 - `SIMPLE_BUILD_MEMORY_RESERVE_BYTES`: set per lane in `phase-ladder-rung.yml` (`1073741824` on 14–16 GB lanes, `536870912` on `macos-15` and the 12 GB FreeBSD VM) and defaults to `268435456` (256 MiB) for the `phase-ladder-step.shs` and `resolve-bootstrap-compiler.shs` Hello probes when unset. Explicit caller overrides are preserved.
@@ -39,7 +39,7 @@ Hosted GitHub Actions runners carry 7–16 GB RAM, so `phase-ladder.yml` default
 Cross-build boundaries on hosted CI:
 
 - Linux x86_64 / ARM64 runners can cross-build Linux targets (such as `linux-riscv64` and `linux-aarch64`), Windows GNU targets via `llvm-mingw`, FreeBSD targets with a FreeBSD sysroot (`FREEBSD_CROSS_CC` / `FREEBSD_SYSROOT`), and WASI targets.
-- macOS targets (`darwin-arm64`, `darwin-x86_64`) require the Apple SDK on hosted `macos-15*` runners (`macos-15`, `macos-15-intel`).
+- macOS targets (`darwin-arm64`, `darwin-x86_64`) require the Apple SDK on hosted `macos-15` runners.
 - Windows MSVC targets require the Windows SDK and UCRT on hosted `windows-2025` runners (the default `windows-x86_64` ladder lane builds MinGW UCRT natively on `windows-2025` via `llvm-mingw`).
 
 ### One rung
@@ -51,6 +51,8 @@ Cross-build boundaries on hosted CI:
    (`resolve-bootstrap-compiler.shs`, `config/bootstrap.sdn` `compiler: auto`) picks it.
    Rung 1 has no handoff, so the resolver takes the newest RC instead; when no RC
    package qualifies, the step builds phase 1 with the Rust seed (the `release.yml` commands).
+   A `fresh=true` dispatch never takes an RC: it builds phase 1 from the commit with the
+   Rust seed, except on `windows-x86_64-msvc`, where the seed is not allowed.
 3. Builds phase N+1 with `build-next-phase-ci.shs` (capped at 4).
 4. Requires the new compiler to build and run a hello world. `--version` alone is not enough.
 5. Writes `<out-dir>/<platform>-p<N+1>/{simple,PHASE}` as the next rung's input.
@@ -206,6 +208,8 @@ Registry: `config/ci/components.sdn`. Each component lists:
 
 `scripts/ci/plan-components.shs` maps `git diff --name-only base..head` to
 components. An unreachable base selects everything, never nothing.
+A run is green without a build only when it says `0 selected`. A selected component
+that is not built is red: no proven compiler, no output, or an unknown name.
 `--selftest` runs first in CI.
 
 Current components:
@@ -214,12 +218,24 @@ Current components:
 - provider: `provider-cli-native`
 - SIMD: `simd-x86_64-avx512` (`--cpu x86-64-v4`, i.e. AVX-512) and
   `simd-aarch64-cross`
+- programs on the shared service base: `ftpd`, `pump-echo`
+
+`ftpd` and `pump-echo` list their own sources, `net_service`, `common/net` and
+`nogc_async_mut/io`, not all of `src/lib/`: a build can take an hour, and nearly
+every push touches the library. No nightly run covers the rest. After another
+library change that they use, start them by hand:
+`gh workflow run component-build.yml --ref <branch> -f components=ftpd,pump-echo`.
+
+To build components by hand, from the repository root:
+`SIMPLE_BIN=<compiler> sh scripts/ci/plan-components.shs --build ftpd,pump-echo`.
+It stops at the first one that fails; `$SIMPLE_BIN` has to be the program itself
+(`bin/simple-runtime` of a release package), not its launcher.
 
 Building an AVX-512 variant does not need an AVX-512 CI host. Running it does:
 dispatch to a host that reports `avx512f` in `/proc/cpuinfo`.
 
-To add a component, add one `component <name>:` block. No workflow edit is
-needed.
+To add a component, add one `component <name>:` block. The workflow needs an
+edit only when its `paths` do not yet cover the component's own sources.
 
 ### Cache rules
 

@@ -1,0 +1,58 @@
+#!/bin/sh
+# record.sh <out dir>: record programs in an 80x24 tmux pane.
+#   <name>.raw       bytes the program wrote to its terminal
+#   <name>.<n>.txt   "offset cols rows cursor_x cursor_y" then the 24 rows as tmux draws them after `offset` bytes
+#   <name>.<n>.sgr   the same rows with colours (capture-pane -e -N)
+set -eu
+O=$1; W=$O/work; rm -rf "$W"; mkdir -p "$W"; cd "$W"
+T="tmux -L l11rec -f /dev/null"
+i=1; while [ $i -le 200 ]; do printf 'line %03d: the quick brown fox jumps over %d lazy dogs\n' $i $((i*7)); i=$((i+1)); done > notes.txt
+cat > prog.c <<'C'
+#include <stdio.h>
+/* wide and combining: 漢字 かな é ñ */
+int main(void) {
+	int i, sum = 0;
+	for (i = 0; i < 10; i++) {
+		sum += i;
+	}
+	printf("%d\n", sum);
+	return 0;
+}
+C
+snap() { # name n
+  last=-1; k=0; while :; do sleep 0.4; s=$(stat -c %s "$O/$1.raw"); [ "$s" = "$last" ] && break; last=$s; k=$((k+1)); [ $k -gt 20 ] && break; done
+  $T display-message -p -t r "$s #{pane_width} #{pane_height} #{cursor_x} #{cursor_y}" > "$O/$1.$2.txt"
+  $T capture-pane -p -t r >> "$O/$1.$2.txt"
+  $T capture-pane -p -e -N -t r > "$O/$1.$2.sgr"
+}
+start() { # name command
+  : > "$O/$1.raw"
+  $T kill-server 2>/dev/null || true; sleep 0.7
+  $T new-session -d -s r -x 80 -y 24 "sleep 0.7; exec env TERM=xterm-256color LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME=$W PS1='\$ ' $2"
+  $T set -g status off; $T resize-window -t r -x 80 -y 24
+  $T pipe-pane -t r "cat >> $O/$1.raw"
+  sleep 1
+}
+k() { $T send-keys -t r "$@"; sleep 0.25; }
+start bash 'bash --norc --noprofile -i'
+k "PS1='\\[\\e[1;32m\\]demo\\[\\e[0m\\]:\\[\\e[34m\\]\\w\\[\\e[0m\\]\\$ '" Enter; k 'ls --color=always /etc/ssl' Enter; k 'echo abc defghi' C-a Right Right C-k C-y ' x' BSpace Enter
+k "printf 'x\\ty\\tz\\n漢字 e\\u0301 ok\\n'" Enter; k "grep --color=always fox notes.txt | head -5" Enter; snap bash 1
+k 'clear' Enter; k 'seq 1 40' Enter; k 'echo a long line that has to wrap because it is much longer than the eighty columns of this terminal window, twice over if possible' ; k C-a; snap bash 2; k C-c C-l; k 'exit'; snap bash 3
+start vim 'vim -u NONE -N --cmd "set ttymouse= nomodeline noswapfile viminfo=" prog.c'
+k ':syntax on' Enter; k ':set number ruler hlsearch laststatus=2' Enter; snap vim 1
+k '5Gojunk line' Escape 'yyppkdd' 'ggOtop' Escape 'Gdd3k' 'wcwword' Escape '/sum' Enter; snap vim 2
+k ':e! notes.txt' Enter; k C-f C-f C-e C-e C-y C-u '20dd' 'u' '10zt'; k ':split' Enter 'G'; snap vim 3
+k ':vsplit prog.c' Enter; k ':set termguicolors' Enter; k ':colorscheme desert' Enter; snap vim 4
+start less 'less -R notes.txt'
+k Space Space b '/dogs' Enter n n; k -l k k k; k u; snap less 1; k G; snap less 2; k g j j; snap less 3
+start top 'top -d 60 -p 1'
+k z x; sleep 2; snap top 1
+start htop 'htop -d 1000 -p 1'
+sleep 2; k F2; snap htop 1; k Escape; k Down; sleep 1; snap htop 2
+printf 'set -g default-command "bash --norc --noprofile"\nset -g status-right "right"\nset -g default-terminal tmux-256color\n' > in.conf
+start tmux 'tmux -L l11in -f in.conf new-session'
+k 'seq 1 30' Enter; k C-b '"'; k 'echo lower; printf "\033[48;2;10;200;30mtrue\033[38;5;208mcolor\033[0m\n"' Enter; k C-b '%'; k 'seq 100 130' Enter; snap tmux 1
+k C-b Up; k 'clear; ls -la --color /etc/ssl' Enter; k C-b '['; k Up Up Up; snap tmux 2
+tmux -L l11in kill-server 2>/dev/null || true
+$T kill-server 2>/dev/null || true
+rm -rf "$W"

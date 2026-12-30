@@ -1,0 +1,325 @@
+# Native measurement and proof for ServicePump.new_with_keep + preallocate_slots.
+#
+#   pump_keep_walk_main <audit.log>
+#
+# Proves on rc.78 native (including under MALLOC_PERTURB_=165):
+#   1. A service keeps its store (0 and 4,096 login rows) completely outside
+#      session closures: sessions hold only a small per-slot box.
+#   2. `preallocate_slots` proves the event-scope root and allocates all slots
+#      before serving, so steady-state batches never hit `core.grew`, first-event
+#      proof, or `full_keep`.
+#   3. `keep_hook` runs between `event_end_start` and `event_end_finish`,
+#      allocates 0 objects and 0 aux bytes, and keeps replaced delta objects
+#      alive across event scopes.
+#   4. `_end_scope()` CPU time at 4,096 logins stays well under 5 ms (5,000 us),
+#      and a `full_keep = true` control at 4,096 logins shows the walk cost that
+#      the hook avoids.
+# Linux only: CPU time is read from /proc/self/stat and /proc/self/schedstat.
+
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.io_runtime.{file_read}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcSession}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end_keep}
+use std.nogc_sync_mut.io.sysinfo_ops.{process_rss_kb}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.sffi.host_heap.{heap_aux_live_bytes, heap_registry_count}
+use std.sffi.cli_args.{cli_get_args}
+
+val _MAX_CONNS: i64 = 16
+val _ROUNDS: i64 = 15
+val _LIMIT_US: i64 = 5000
+
+fn _cpu_us() -> i64:
+    if file_read("/proc/self/stat") == "":
+        return -1
+    match file_read("/proc/self/schedstat").split(" ")[0].to_int():
+        case Some(ns): ns / 1000
+        case None: -1
+
+fn _median(values: [i64]) -> i64:
+    val count = values.len()
+    for at in 0..count:
+        var below = 0
+        var same = 0
+        for other in 0..count:
+            if values[other] < values[at]: below = below + 1
+            if values[other] == values[at]: same = same + 1
+        if below <= count / 2 and below + same > count / 2:
+            return values[at]
+    -1
+
+fn _filled(count: i64, byte_val: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(byte_val.to_u8())
+        i = i + 1
+    out
+
+# Realistic multi-object login entry (session, refresh family, browser metadata).
+class _LoginRow:
+    id: i64
+    user: [u8]
+    session_hash: [u8]
+    refresh_hash: [u8]
+    device_tag: [u8]
+    expires_ms: i64
+
+class _DeltaMarker:
+    seq: i64
+    payload: [u8]
+
+class _SlotBox:
+    req: [u8]
+    res: [u8]
+    pending: bool
+
+# External store: NEVER captured by any session closure.
+class _ExternalStore:
+    rows: [_LoginRow]
+    changed: [i64]
+    marker: _DeltaMarker
+    hook_calls: i64
+    hook_max_alloc_objs: i64
+    hook_max_alloc_bytes: i64
+
+fn _make_login_row(n: i64) -> _LoginRow:
+    _LoginRow(
+        id: n,
+        user: "user-{n}".bytes(),
+        session_hash: _filled(32, n % 251),
+        refresh_hash: _filled(32, (n + 7) % 251),
+        device_tag: "dev-{n % 64}".bytes(),
+        expires_ms: 1800000000000 + n
+    )
+
+fn _make_box_session(boxes: [_SlotBox], slot: i64) -> SvcSession:
+    val box = boxes[slot]
+    SvcSession(
+        on_open: \_peer, _now:
+            box.req.clear()
+            box.res.clear()
+            box.pending = false
+            [],
+        on_bytes: \data, _now:
+            box.req.clear()
+            for b in data:
+                box.req.push(b)
+            box.pending = true
+            [SvcAction.Send(data)],
+        on_sent: \_bytes, _queued, _now: [],
+        on_deadline: \_why, _now: [],
+        on_child: \_event, _now: [],
+        on_password: \_job, _answer, _now: [],
+        on_close: \_reason, _now:
+            box.req.clear()
+            box.res.clear()
+            box.pending = false,
+        pending_frame_bytes: \: box.req.len()
+    )
+
+fn _keep_store(reclaim: EventReclaim, store: _ExternalStore):
+    val o0 = heap_registry_count()
+    val b0 = heap_aux_live_bytes()
+    store.hook_calls = store.hook_calls + 1
+    event_end_keep(reclaim, store.changed)
+    event_end_keep(reclaim, store.marker)
+    val delta_objs = heap_registry_count() - o0
+    val delta_bytes = heap_aux_live_bytes() - b0
+    if delta_objs > store.hook_max_alloc_objs:
+        store.hook_max_alloc_objs = delta_objs
+    if delta_bytes > store.hook_max_alloc_bytes:
+        store.hook_max_alloc_bytes = delta_bytes
+
+fn _limits() -> SvcLimits:
+    var limits = svc_limits_default()
+    limits.max_connections = _MAX_CONNS
+    limits.max_connections_per_peer = _MAX_CONNS
+    limits.max_send_queue_bytes = 65536
+    limits.preauth_deadline_ms = 600000
+    limits.idle_timeout_ms = 600000
+    limits
+
+fn _make_garbage(count: i64) -> i64:
+    var sum = 0
+    var i = 0
+    while i < count:
+        val tmp = _filled(32, i % 251)
+        sum = sum + tmp[0].to_i64()
+        i = i + 1
+    sum
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 2:
+        print "usage: pump_keep_walk_main <audit.log>"
+        return 2
+    if _cpu_us() < 0:
+        print "ERROR: /proc/self/schedstat unavailable"
+        return 2
+    match svc_audit_open(args[1], false):
+        case Ok(_): pass_do_nothing
+        case Err(msg):
+            print "ERROR: audit open failed: {msg}"
+            return 2
+
+    var boxes: [_SlotBox] = []
+    for _i in 0.._MAX_CONNS:
+        boxes.push(_SlotBox(req: [], res: [], pending: false))
+
+    var store = _ExternalStore(
+        rows: [],
+        changed: [],
+        marker: _DeltaMarker(seq: 0, payload: _filled(256, 0)),
+        hook_calls: 0,
+        hook_max_alloc_objs: 0,
+        hook_max_alloc_bytes: 0
+    )
+
+    var pump = ServicePump.new_with_keep(
+        "keep_walk",
+        _limits(),
+        server_lifecycle_v1_new("keep_walk", server_lifecycle_default_quota()),
+        \slot: _make_box_session(boxes, slot),
+        \reclaim: _keep_store(reclaim, store)
+    )
+
+    if not pump.reclaim.functional:
+        print "ERROR: event reclaim is not functional on this runtime"
+        return 2
+
+    pump.preallocate_slots(_MAX_CONNS)
+    val proven_at_start = pump.reclaim.root_proven
+    val grew_after_prealloc = pump.core.grew
+    val full_keep_at_start = pump.full_keep
+    print "prealloc: slots={pump.core.conns.len()} root_proven={proven_at_start} grew={grew_after_prealloc} full_keep={full_keep_at_start}"
+
+    match pump.listen("127.0.0.1:0", 0):
+        case Ok(_): pass_do_nothing
+        case Err(msg):
+            print "ERROR: listen failed: {msg}"
+            return 2
+
+    val client = match TcpStream.connect(pump.listener_addr(1)):
+        case Ok(s): s
+        case Err(e):
+            print "ERROR: connect failed: {e.message}"
+            return 2
+    pump.run_once(16, 100)
+
+    var failed = 0
+    if not proven_at_start or grew_after_prealloc or full_keep_at_start:
+        print "FAIL: prealloc invariant violated"
+        failed = failed + 1
+
+    var grew_during_ops = false
+    var corrupted = 0
+    var seq = 1
+    var end_cpu_at_0 = 0
+    var end_cpu_at_4096 = 0
+    var freed_at_0 = 0
+    var freed_at_4096 = 0
+    var base_retained_objs = 0
+
+    for wanted in [0, 4096]:
+        while store.rows.len() < wanted:
+            store.rows.push(_make_login_row(store.rows.len()))
+        # Warm 2 rounds before timing.
+        for _w in 0..2:
+            if client.write("hi".bytes()).is_err():
+                failed = failed + 1
+            pump.run_once(16, 50)
+            if pump.core.grew:
+                grew_during_ops = true
+
+        val retained_objs = pump.reclaim.retained_objects()
+        if wanted == 0:
+            base_retained_objs = retained_objs
+
+        var end_cpus: [i64] = []
+        var freed_objs: [i64] = []
+        for _r in 0.._ROUNDS:
+            val began = event_begin(pump.reclaim)
+            pump.batch_began = began
+            # Simulate a replaced delta object and request garbage inside the event.
+            store.marker = _DeltaMarker(seq: seq, payload: _filled(256, seq % 251))
+            store.changed.push(seq)
+            if store.changed.len() > 8:
+                store.changed.clear()
+            val _sink = _make_garbage(200)
+            # Mark slot 0 touched to include a real active connection slot walk.
+            pump.core.slot_of(pump.core.conns[0].conn_id)
+            val objs_before = heap_registry_count()
+            val c0 = _cpu_us()
+            pump._end_scope()
+            val c1 = _cpu_us()
+            val objs_after = heap_registry_count()
+            end_cpus.push(c1 - c0)
+            freed_objs.push(objs_before - objs_after)
+            # Verify the kept marker survived event_end (catches missing keep under MALLOC_PERTURB_).
+            if store.marker.seq != seq or store.marker.payload.len() != 256 or
+                    store.marker.payload[0].to_i64() != seq % 251 or
+                    store.marker.payload[255].to_i64() != seq % 251:
+                corrupted = corrupted + 1
+            seq = seq + 1
+
+        # Also run one real socket round trip per size with the hook active.
+        if client.write("ok".bytes()).is_err():
+            failed = failed + 1
+        pump.run_once(16, 50)
+        if pump.core.grew:
+            grew_during_ops = true
+
+        val med_cpu = _median(end_cpus)
+        val med_freed = _median(freed_objs)
+        if wanted == 0:
+            end_cpu_at_0 = med_cpu
+            freed_at_0 = med_freed
+        else:
+            end_cpu_at_4096 = med_cpu
+            freed_at_4096 = med_freed
+        print "rows={wanted}: end_scope_cpu_median_us={med_cpu} freed_objs_median={med_freed} retained_objs={retained_objs} (+{retained_objs - base_retained_objs}) rss_kb={process_rss_kb()} samples={end_cpus}"
+        if med_cpu > _LIMIT_US:
+            print "FAIL: rows={wanted} end_scope CPU {med_cpu} us > limit {_LIMIT_US} us"
+            failed = failed + 1
+
+    # Control: force full_keep=true at 4,096 rows to confirm the walk detector sees the store.
+    pump.full_keep = true
+    var ctrl_cpus: [i64] = []
+    for _c in 0..5:
+        pump.batch_began = event_begin(pump.reclaim)
+        val _sink = _make_garbage(200)
+        val c0 = _cpu_us()
+        pump._end_scope()
+        val c1 = _cpu_us()
+        ctrl_cpus.push(c1 - c0)
+    pump.full_keep = false
+    val ctrl_med = _median(ctrl_cpus)
+    print "control full_keep=true rows=4096: end_scope_cpu_median_us={ctrl_med} samples={ctrl_cpus}"
+
+    client.close()
+    print "checks: hook_calls={store.hook_calls} hook_max_alloc_objs={store.hook_max_alloc_objs} hook_max_alloc_bytes={store.hook_max_alloc_bytes} grew_during_ops={grew_during_ops} full_keep_after={pump.full_keep} corrupted={corrupted} healthy={pump.memory_healthy()}"
+    print "summary: cpu_0_us={end_cpu_at_0} cpu_4096_us={end_cpu_at_4096} ctrl_full_keep_us={ctrl_med} freed_0={freed_at_0} freed_4096={freed_at_4096}"
+
+    if store.hook_calls == 0:
+        print "FAIL: keep_hook never called"
+        failed = failed + 1
+    if store.hook_max_alloc_objs != 0 or store.hook_max_alloc_bytes != 0:
+        print "FAIL: keep_hook allocated memory"
+        failed = failed + 1
+    if grew_during_ops:
+        print "FAIL: core.grew became true during steady-state operation"
+        failed = failed + 1
+    if corrupted != 0:
+        print "FAIL: delta marker corrupted across event scope"
+        failed = failed + 1
+    if not pump.memory_healthy():
+        print "FAIL: pump memory unhealthy"
+        failed = failed + 1
+    if failed == 0:
+        print "PASS"
+        return 0
+    1

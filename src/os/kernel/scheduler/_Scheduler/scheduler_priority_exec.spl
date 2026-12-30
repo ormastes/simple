@@ -31,6 +31,7 @@ use os.kernel.hal.arch_context.{Architecture}
 use os.kernel.loader.executable_source.{resolve_executable_bytes}
 use os.kernel.loader.process_image.{build_user_process_image}
 use os.kernel.fd_io.{posix_close_task_fds_with_backends}
+use os.kernel.ipc.ipc_queue.{ipc_queue_task_ended}
 use os.kernel.ipc.notif_global.{notification_clear_waiter_global}
 use os.kernel.replay.hooks.{replay_hook_schedule}
 
@@ -62,10 +63,8 @@ use os.kernel.scheduler.scheduler_types.{
 use os.kernel.scheduler.scheduler_task_mgmt.{
     sched_create_task_impl,
     sched_exit_task_by_id_with_code_impl,
-    sched_block_task_impl, sched_unblock_task_impl,
     sched_wake_expired_sleepers_impl,
     sched_set_task_name_impl,
-    sched_restrict_isolation_impl,
     sched_wait_for_collect_impl,
     sched_release_task_address_space,
     _find_slot_in, _find_empty_slot_in
@@ -76,7 +75,7 @@ use os.kernel.scheduler.scheduler_algorithm.{
     sched_class_rank, sched_wakeup_preemption_decision,
     sched_replenish_rt, sched_rt_budget_available,
     sched_replenish_deadline_slot, sched_deadline_cpu_util,
-    sched_normalize_cpu, sched_select_wake_cpu, sched_least_loaded_allowed_cpu,
+    sched_normalize_cpu, sched_select_wake_cpu, sched_select_wake_cpu_for, sched_least_loaded_allowed_cpu,
     sched_load_spread, sched_select_cpu_for_config,
     sched_scan_migration_queue, sched_pick_migration_candidate,
     sched_select_deadline_cpu,
@@ -87,7 +86,7 @@ use os.kernel.scheduler.scheduler_algorithm.{
 use os.kernel.scheduler.scheduler_exec.{
     sched_new_with_topology_impl,
     sched_create_user_task_pid_impl,
-    sched_create_user_task_from_bytes_pid_impl,
+    sched_create_user_task_from_bytes_with_args_pid_impl,
     sched_create_bootstrap_user_task_pid_impl,
     sched_clone_task_impl,
     sched_exec_image_impl
@@ -204,9 +203,20 @@ impl Scheduler:
         out
 
     me restrict_isolation(id: TaskId, allow_network: bool, max_memory_pages: u64, max_threads: u32) -> bool:
-        val (new_tasks, ok) = sched_restrict_isolation_impl(self.tasks, id, allow_network, max_memory_pages, max_threads)
-        self.tasks = new_tasks
-        ok
+        val slot = self._find_slot(id)
+        if slot < 0:
+            return false
+        self.tasks[slot]!.isolation.sandboxed = true
+        if not allow_network:
+            self.tasks[slot]!.isolation.allow_network = false
+        val pages = self.tasks[slot].unwrap().isolation.max_memory_pages
+        if max_memory_pages > 0 and (pages == 0 or max_memory_pages < pages):
+            self.tasks[slot]!.isolation.max_memory_pages = max_memory_pages
+        val threads = self.tasks[slot].unwrap().isolation.max_threads
+        if max_threads > 0u32 and (threads == 0u32 or max_threads < threads):
+            self.tasks[slot]!.isolation.max_threads = max_threads
+        self.tasks[slot]!.isolation.capability_generation = self.tasks[slot].unwrap().isolation.capability_generation + 1
+        true
 
     me rebalance_once() -> bool:
         var busiest = 0u32
@@ -245,7 +255,67 @@ impl Scheduler:
         self._enqueue_ready(task_id)
         true
 
+    fn _started_current(id: u64) -> bool:
+        """Is this task the running one, or one that it descends from? A starter
+        that waits in the kernel for its program goes on with its page table."""
+        var up = self.current.id
+        var steps = 0
+        while up != 0 and steps <= self.tasks.len():
+            if up == id: return true
+            val slot = self._find_slot(TaskId(id: up))
+            if slot < 0 or self.tasks[slot].unwrap().parent.is_none(): return false
+            up = self.tasks[slot].unwrap().parent.unwrap().id
+            steps = steps + 1
+        false
+
+    fn _is_uncollected_orphan(slot: i32) -> bool:
+        """Has the task of this slot ended after its starter, so that nobody
+        collects it? The leader of a job with limits is left to the owner of the
+        job, a container or the service catalog. A program that a managed one
+        started leads a job without limits, which nobody watches. And a task that
+        a processor runs on or returns to keeps its page table."""
+        # Read in place: a name for the record would copy it for good.
+        if self.tasks[slot].is_none(): return false
+        val ended = match self.tasks[slot].unwrap().state:
+            case TaskState.Zombie: true
+            case _: false
+        if not ended or self.tasks[slot].unwrap().parent.is_none(): return false
+        val id = self.tasks[slot].unwrap().id.id
+        val parent = self.tasks[slot].unwrap().parent.unwrap()
+        if parent.id == 0 or self._started_current(id): return false
+        for running in self.current_by_cpu:
+            if running.id == id: return false
+        if (self.tasks[slot].unwrap().security.resource_limits_bound and
+            self.tasks[slot].unwrap().security.job_id == id): return false
+        val parent_slot = self._find_slot(parent)
+        if parent_slot < 0: return true
+        match self.tasks[parent_slot].unwrap().state:
+            case TaskState.Zombie: true
+            case _: false
+
+    me collect_orphans():
+        """Give back what ended programs hold whose starter ended before them.
+        Runs before a program starts and when one is collected, not at the end of
+        a task: the kernel still takes devices from it then."""
+        var slot = 0
+        while slot < self.tasks.len():
+            if self._is_uncollected_orphan(slot):
+                # The kernel takes the place of the starter.
+                val left = self.tasks[slot]
+                var orphan = left.unwrap()
+                orphan.parent = Some(TaskId(id: 0))
+                self.tasks[slot] = orphan
+                val (result, new_tasks, _) = sched_wait_for_collect_impl(
+                    self.tasks, TaskId(id: 0), orphan.id, false)
+                self.tasks = new_tasks
+                if result.error == 0:
+                    _ = scheduler_execution_observe_reap_v1(result.pid)
+                else:
+                    self.tasks[slot] = left
+            slot = slot + 1
+
     me clone_task(parent_id: TaskId) -> TaskId:
+        self.collect_orphans()
         val (child_id, new_tasks, child_slot) = sched_clone_task_impl(self.tasks, parent_id)
         self.tasks = new_tasks
         if child_id.id != 0 and child_slot >= 0:
@@ -260,7 +330,8 @@ impl Scheduler:
             self._remove_ready(task_id)
         val (code, new_tasks) = sched_exec_image_impl(self.tasks, task_id, image)
         self.tasks = new_tasks
-        if was_ready and code == 0:
+        # A refused exec leaves the old image, and the old image goes on.
+        if was_ready:
             self._enqueue_ready(task_id)
         code
 
@@ -280,9 +351,11 @@ impl Scheduler:
 
     me wait_for_collect(parent_id: TaskId, child_id: TaskId, block_parent: bool) -> WaitCollectResult:
         val (result, new_tasks, should_block) = sched_wait_for_collect_impl(self.tasks, parent_id, child_id, block_parent)
-        self.tasks = new_tasks
+        # Only a collected child changes the list.
         if result.error == 0:
+            self.tasks = new_tasks
             _ = scheduler_execution_observe_reap_v1(result.pid)
+            self.collect_orphans()
         if should_block:
             self.block_task(parent_id, BlockReason.Exit)
         result
@@ -338,6 +411,7 @@ impl Scheduler:
         task
 
     me _replenish_deadline_slot(slot: i32):
+        val missed_before = self.deadline_miss_count_by_slot[slot]
         val (new_remaining, new_start, new_miss) = sched_replenish_deadline_slot(
             self.tasks, self.deadline_remaining_ns_by_slot,
             self.deadline_period_start_ns_by_slot, self.deadline_miss_count_by_slot,
@@ -354,7 +428,7 @@ impl Scheduler:
             if replenished:
                 self._trace(SchedulerTraceKind.DeadlineReplenish, task.id, task.assigned_cpu,
                     self.deadline_remaining_ns_by_slot[slot])
-            if new_miss[slot] > self.deadline_miss_count_by_slot[slot]:
+            if new_miss[slot] > missed_before:
                 self._trace(SchedulerTraceKind.DeadlineMiss, task.id, task.assigned_cpu, new_miss[slot])
 
     me _account_deadline_tick(task: TaskControlBlock, slot: i32, cpu_id: u32) -> TaskControlBlock:
@@ -374,54 +448,51 @@ impl Scheduler:
             self._trace(SchedulerTraceKind.DeadlineOverrun, task.id, cpu, self.deadline_overrun_count_by_slot[slot])
         task
 
-    me _enqueue_ready(id: TaskId):
-        val slot = self._find_slot(id)
+    me _enqueue_ready_at(slot: i32, raw_id: u64):
         if slot < 0:
             return
-        val tcb = self.tasks[slot]
-        if tcb == nil:
+        val queue_idx = _priority_to_index(self.tasks[slot].unwrap().priority)
+        self.ready_queues[queue_idx].enqueue_id(raw_id)
+        val cpu = self._normalize_cpu(self.tasks[slot].unwrap().assigned_cpu)
+        self.cpu_runqueues[cpu as i64].enqueue_id(
+            raw_id,
+            self.tasks[slot].unwrap().schedule.policy,
+            self.tasks[slot].unwrap().schedule.weight
+        )
+
+    me _enqueue_ready(id: TaskId):
+        self._enqueue_ready_at(self._find_slot(id), id.id)
+
+    me _enqueue_woken_ready_at(slot: i32, raw_id: u64, waker_cpu: u32):
+        if slot < 0:
             return
-        val task = tcb
-        val queue_idx = _priority_to_index(task.priority)
-        self.ready_queues[queue_idx].enqueue(id)
-        val cpu = self._normalize_cpu(task.assigned_cpu)
-        var rq = self.cpu_runqueues[cpu as i64]
-        rq.enqueue(id, task.schedule)
-        self.cpu_runqueues[cpu as i64] = rq
+        val threshold = if self.topology.domains.len() == 0: 1 else: self.topology.domains[0].wake_affine_threshold
+        val selected_cpu = sched_select_wake_cpu_for(
+            self.cpu_runqueues,
+            self.tasks[slot].unwrap().schedule.home_cpu,
+            self.tasks[slot].unwrap().schedule.affinity_mask,
+            waker_cpu,
+            threshold
+        )
+        self.tasks[slot]!.schedule.home_cpu = selected_cpu
+        self.tasks[slot]!.assigned_cpu = selected_cpu
+        self._enqueue_ready_at(slot, raw_id)
 
     me _enqueue_woken_ready(id: TaskId, waker_cpu: u32):
-        val slot = self._find_slot(id)
-        if slot < 0:
-            return
-        val tcb = self.tasks[slot]
-        if tcb == nil:
-            return
-        var task = tcb
-        val threshold = if self.topology.domains.len() == 0: 1 else: self.topology.domains[0].wake_affine_threshold
-        val selected_cpu = sched_select_wake_cpu(self.tasks, self.cpu_runqueues, task, waker_cpu, threshold)
-        var config = task.schedule
-        config.home_cpu = selected_cpu
-        task.schedule = config
-        task.assigned_cpu = selected_cpu
-        self.tasks[slot] = task
-        self._enqueue_ready(id)
+        self._enqueue_woken_ready_at(self._find_slot(id), id.id, waker_cpu)
 
-    me _remove_ready(id: TaskId):
-        val slot = self._find_slot(id)
+    me _remove_ready_at(slot: i32, raw_id: u64):
         if slot < 0:
             return
-        val tcb = self.tasks[slot]
-        if tcb == nil:
-            return
-        val task = tcb
         var p = 0
         while p < PRIORITY_LEVELS:
-            self.ready_queues[p].remove(id)
+            self.ready_queues[p].remove_id(raw_id)
             p = p + 1
-        val cpu = self._normalize_cpu(task.assigned_cpu)
-        var rq = self.cpu_runqueues[cpu as i64]
-        rq.remove(id, task.schedule)
-        self.cpu_runqueues[cpu as i64] = rq
+        val cpu = self._normalize_cpu(self.tasks[slot].unwrap().assigned_cpu)
+        self.cpu_runqueues[cpu as i64].remove_id(raw_id, self.tasks[slot].unwrap().schedule.weight)
+
+    me _remove_ready(id: TaskId):
+        self._remove_ready_at(self._find_slot(id), id.id)
 
     fn _current_cpu_hint() -> u32:
         val slot = self._find_slot(self.current)
@@ -444,6 +515,7 @@ impl Scheduler:
         sched_release_task_address_space(task)
 
     me _wake_exit_waiters(child_id: TaskId):
+        ipc_queue_task_ended()
         var i = 0
         while i < MAX_TASKS:
             val tcb = self.tasks[i]

@@ -165,3 +165,84 @@ describe "package-sibling placeholder verdict memo":
         expect(lowering.symbols.lookup_or_invalid("bad_unique_fn").is_valid()).to_be(false)
         expect(lowering.symbols.lookup_or_invalid("bad_direct_unique_fn").is_valid()).to_be(false)
         expect(lowering.symbols.lookup_or_invalid("ok_unique_fn").is_valid()).to_be(true)
+
+    it "terminates in linear time across a dense 12-module mutual glob-import clique":
+        # Regression: _hir_sibling_surface_item_targets_placeholder_v1 and
+        # _msri_resolve_const_export_route previously walked glob imports and
+        # glob export routes up to depth 8 without a visited set, blowing up to
+        # O(k^8) on mutually glob-importing sibling splits (e.g.
+        # compiler.mir._MirLoweringExpr).
+        val log = Logger(level: 0)
+        var modules: Dict<text, ParserModule> = {}
+        var sources: [SourceFile] = []
+        val placeholder_src = "\n"
+        val placeholder_mod = parse_full_frontend(placeholder_src, "src/ext/ghost.spl", "ext.ghost", log)
+        modules["ext.ghost"] = placeholder_mod
+        sources.push(SourceFile(path: "src/ext/ghost.spl", content: placeholder_src, module_name: "ext.ghost"))
+
+        var i = 0
+        while i < 12:
+            var src = ""
+            var j = 0
+            while j < 12:
+                if j != i:
+                    src = src + "use clique.m{j}.*\n"
+                j = j + 1
+            val next1 = (i + 1) % 12
+            val next2 = (i + 2) % 12
+            src = src + "export use clique.m{next1}.*\n"
+            src = src + "export use clique.m{next2}.*\n"
+            if i == 0:
+                src = src + "pub val DERIVED_CONST = [CLIQUE_CONST]\npub val UNRESOLVED_CONST = [NO_SUCH_CONST]\npub fn clique_ok(x: i64) -> i64:\n    x\n"
+            elif i == 1:
+                src = src + "pub fn clique_uses_real(x: RealItem) -> i64:\n    x.v\n"
+            elif i == 2:
+                src = src + "use ext.ghost.{{GhostType}}\npub fn clique_with_placeholder(x: GhostType) -> i64:\n    2\n"
+            elif i == 11:
+                src = src + "pub struct RealItem:\n    v: i64\npub val CLIQUE_CONST: i64 = 77\npub fn helper_11(x: i64) -> i64:\n    x\n"
+            else:
+                src = src + "use clique.m0.{{GhostType}}\npub fn helper_{i}(x: i64) -> i64:\n    x\n"
+            val mod_name = "clique.m{i}"
+            val mod_path = "src/clique/m{i}.spl"
+            val parsed = parse_full_frontend(src, mod_path, mod_name, log)
+            modules[mod_name] = parsed
+            sources.push(SourceFile(path: mod_path, content: src, module_name: mod_name))
+            i = i + 1
+
+        val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("src/clique/m0.spl", surfaces)
+        lowering.resolve_package_sibling_symbols(modules["clique.m0"])
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.symbols.lookup_or_invalid("helper_11").is_valid()).to_be(true)
+        expect(lowering.symbols.lookup_or_invalid("clique_uses_real").is_valid()).to_be(true)
+        expect(lowering.symbols.lookup_or_invalid("clique_with_placeholder").is_valid()).to_be(false)
+
+    it "does not let a glob sibling private import veto a sibling placeholder hop":
+        val log = Logger(level: 0)
+        val leaf_src = "pub fn leaf_fn() -> i64:\n    1\n"
+        val helper_src = "pub struct Other:\n    x: i64\n"
+        val sub_ok_src = "use internal.helper.{{Other as GhostType}}\npub fn ok_sub() -> i64:\n    1\n"
+        val facade_src = "export use mid.sub_ok.*\nexport use ext.ghost.*\n"
+        val sib_src = "use mid.facade.{{GhostType}}\npub fn bad_ghost_fn(x: GhostType) -> i64:\n    0\npub fn good_sib_fn(x: i64) -> i64:\n    x\n"
+        val placeholder_src = "\n"
+        var modules: Dict<text, ParserModule> = {}
+        modules["lib.leaf"] = parse_full_frontend(leaf_src, "src/lib/leaf.spl", "lib.leaf", log)
+        modules["internal.helper"] = parse_full_frontend(helper_src, "src/internal/helper.spl", "internal.helper", log)
+        modules["mid.sub_ok"] = parse_full_frontend(sub_ok_src, "src/mid/sub_ok.spl", "mid.sub_ok", log)
+        modules["mid.facade"] = parse_full_frontend(facade_src, "src/mid/facade.spl", "mid.facade", log)
+        modules["lib.sib"] = parse_full_frontend(sib_src, "src/lib/sib.spl", "lib.sib", log)
+        modules["ext.ghost"] = parse_full_frontend(placeholder_src, "src/ext/ghost.spl", "ext.ghost", log)
+        val sources = [
+            SourceFile(path: "src/lib/leaf.spl", content: leaf_src, module_name: "lib.leaf"),
+            SourceFile(path: "src/internal/helper.spl", content: helper_src, module_name: "internal.helper"),
+            SourceFile(path: "src/mid/sub_ok.spl", content: sub_ok_src, module_name: "mid.sub_ok"),
+            SourceFile(path: "src/mid/facade.spl", content: facade_src, module_name: "mid.facade"),
+            SourceFile(path: "src/lib/sib.spl", content: sib_src, module_name: "lib.sib"),
+            SourceFile(path: "src/ext/ghost.spl", content: placeholder_src, module_name: "ext.ghost")
+        ]
+        val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("src/lib/leaf.spl", surfaces)
+        lowering.resolve_package_sibling_symbols(modules["lib.leaf"])
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.symbols.lookup_or_invalid("good_sib_fn").is_valid()).to_be(true)
+        expect(lowering.symbols.lookup_or_invalid("bad_ghost_fn").is_valid()).to_be(false)

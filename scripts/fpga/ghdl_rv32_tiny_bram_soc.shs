@@ -16,6 +16,8 @@
 #   RAM_WORDS    (default 131072 = 512 KB;   65536 = 256 KB shrunk budget)
 #   RDISK_WORDS  (default 262144 = 1 MiB;    81920 = 320 KB shrunk budget)
 #   STOP_TIME    (default 400ms)
+#   OBJCOPY      (default riscv64-unknown-elf-objcopy)
+#   WORK_DIR     (default build/ghdl/rv32_tiny_bram_soc)
 #
 # NO Vivado. GHDL simulation only.
 set -e
@@ -23,7 +25,8 @@ ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 RTL_DIR="$ROOT_DIR/examples/09_embedded/fpga_riscv/rtl"
-WORK_DIR="$ROOT_DIR/build/ghdl/rv32_tiny_bram_soc"
+WORK_DIR="${WORK_DIR:-$ROOT_DIR/build/ghdl/rv32_tiny_bram_soc}"
+OBJCOPY="${OBJCOPY:-riscv64-unknown-elf-objcopy}"
 KERNEL_ELF="${KERNEL_ELF:-$ROOT_DIR/build/os/simpleos_riscv32_smf_fs_tiny.elf}"
 FAT32_IMG="${FAT32_IMG:-$ROOT_DIR/build/os/fat32-riscv32.img}"
 RAM_WORDS="${RAM_WORDS:-131072}"
@@ -36,6 +39,10 @@ command -v ghdl >/dev/null 2>&1 || { echo "ERROR: ghdl not found in PATH"; exit 
 [ -f "$FAT32_IMG" ] || { echo "ERROR: FAT32 ramdisk image missing: $FAT32_IMG"; exit 1; }
 
 mkdir -p "$WORK_DIR"
+WORK_DIR=$(CDPATH= cd -- "$WORK_DIR" && pwd -P)
+SIM_LOG="$WORK_DIR/sim.log"
+SIM_STATUS="$WORK_DIR/sim.status"
+rm -f "$SIM_LOG" "$SIM_STATUS"
 echo "=== GHDL rv32 BRAM-SoC rehearsal (synth RTL, ${RAM_BYTES}B RAM + ${RAMDISK_BYTES}B ramdisk) ==="
 echo "  Kernel ELF: $KERNEL_ELF"
 echo "  Ramdisk img: $FAT32_IMG (first $RAMDISK_BYTES bytes -> 0x88000000)"
@@ -56,8 +63,9 @@ fi
 
 # Flatten kernel + ramdisk to the .mem format (same as the tiny lane; this is
 # also EXACTLY what the Vivado build feeds the BRAM INIT impure functions).
-riscv64-unknown-elf-objcopy -O binary "$KERNEL_ELF" "$WORK_DIR/kernel.bin"
-od -An -v -tx4 -w4 "$WORK_DIR/kernel.bin" | awk 'NF{print $1}' > "$WORK_DIR/rv32_flat.mem"
+"$OBJCOPY" -O binary "$KERNEL_ELF" "$WORK_DIR/kernel.bin"
+od -An -v -tx4 -w4 "$WORK_DIR/kernel.bin" > "$WORK_DIR/kernel.hex"
+awk 'NF{print $1}' "$WORK_DIR/kernel.hex" > "$WORK_DIR/rv32_flat.mem"
 # GARBAGE_FILL=1: pad the .mem image with deterministic nonzero pseudo-random
 # words out to the full BRAM depth. Real BRAM powers up from the INIT file
 # (zeros) so silicon is safe, but this knob unmasks any reliance on implicit
@@ -80,36 +88,73 @@ if [ "${GARBAGE_FILL:-0}" = "1" ]; then
 fi
 echo "  Kernel image: $(wc -l < "$WORK_DIR/rv32_flat.mem") words (rv32_flat.mem)"
 head -c "$RAMDISK_BYTES" "$FAT32_IMG" > "$WORK_DIR/rv32_ramdisk.img"
-od -An -v -tx4 -w4 "$WORK_DIR/rv32_ramdisk.img" | awk 'NF{print $1}' > "$WORK_DIR/rv32_ramdisk.mem"
+od -An -v -tx4 -w4 "$WORK_DIR/rv32_ramdisk.img" > "$WORK_DIR/rv32_ramdisk.hex"
+awk 'NF{print $1}' "$WORK_DIR/rv32_ramdisk.hex" > "$WORK_DIR/rv32_ramdisk.mem"
 echo "  Ramdisk image: $(wc -l < "$WORK_DIR/rv32_ramdisk.mem") words (rv32_ramdisk.mem)"
 
 printf "  Analysing synth SoC + rehearsal tb ... "
-out="$(ghdl -a --std=08 --workdir="$WORK_DIR" \
+if ghdl -a --std=08 --workdir="$WORK_DIR" \
   "$RTL_DIR/rv32_exec_core_axi.vhd" \
   "$RTL_DIR/rv32_bram_soc.vhd" \
-  "$RTL_DIR/tb_rv32_tiny_bram_soc.vhd" 2>&1)" || true
-if echo "$out" | grep -q ":error:"; then
-  echo "FAIL"; echo "$out" | tail -40; exit 1
+  "$RTL_DIR/tb_rv32_tiny_bram_soc.vhd" > "$WORK_DIR/analyse.log" 2>&1; then
+  echo "OK"
+else
+  status=$?
+  echo "FAIL (ghdl exited $status)"
+  tail -40 "$WORK_DIR/analyse.log"
+  exit "$status"
 fi
-echo "OK"
 
 printf "  Elaborating ... "
-out="$(cd "$WORK_DIR" && ghdl -e --std=08 --workdir="$WORK_DIR" tb_rv32_tiny_bram_soc 2>&1)" || true
-if echo "$out" | grep -qi "error"; then
-  echo "FAIL"; echo "$out" | tail -40; exit 1
+if (cd "$WORK_DIR" && ghdl -e --std=08 --workdir="$WORK_DIR" tb_rv32_tiny_bram_soc) \
+  > "$WORK_DIR/elaborate.log" 2>&1; then
+  echo "OK"
+else
+  status=$?
+  echo "FAIL (ghdl exited $status)"
+  tail -40 "$WORK_DIR/elaborate.log"
+  exit "$status"
 fi
-echo "OK"
 
 STOP_TIME="${STOP_TIME:-400ms}"
 printf "  Running simulation (stop-time=%s, RAM_WORDS=%s, RDISK_WORDS=%s) ...\n" \
   "$STOP_TIME" "$RAM_WORDS" "$RDISK_WORDS"
-sim="$(cd "$WORK_DIR" && ghdl -r --std=08 --workdir="$WORK_DIR" tb_rv32_tiny_bram_soc \
+status=0
+(cd "$WORK_DIR" && ghdl -r --std=08 --workdir="$WORK_DIR" tb_rv32_tiny_bram_soc \
   -gTINY_RAM_WORDS="$RAM_WORDS" -gTINY_RDISK_WORDS="$RDISK_WORDS" \
-  --stop-time="$STOP_TIME" 2>&1)" || true
-echo "$sim" | grep -E "RV32_BRAMSOC_BUDGET" | tail -1
-echo "----- UART transcript (live tap) -----"
-echo "$sim" | grep -E "RV32_BRAMSOC_UART_LINE:" | sed 's/.*RV32_BRAMSOC_UART_LINE: //'
-echo "--------------------------------------"
-# NOTE: only these timestamped testbench `(report note)` lines are evidence.
-# Grepping the build dir for "TEST PASSED" also matches the BINARY kernel image.
-echo "$sim" | grep -E "RV32_BRAMSOC_(BOOT_DONE|BOOT_STUCK|OBS_)" | tail -12
+  --assert-level=error --stop-time="$STOP_TIME") > "$SIM_LOG" 2>&1 || status=$?
+printf '%s\n' "$status" > "$SIM_STATUS"
+if [ "$status" -ne 0 ]; then
+  echo "STATUS: FAIL rv32-tiny-bram-soc simulator-exit=$status (see $SIM_LOG)"
+  exit "$status"
+fi
+
+# Keep the UART transcript visible, but use only testbench checkpoint records
+# (not UART_LINE content) to decide whether boot and full readback completed.
+awk '/RV32_BRAMSOC_/ { print }' "$SIM_LOG"
+if awk '
+    BEGIN {
+      expected[1] = "RV32_BRAMSOC_BOOT_DONE reached=TEST_PASSED"
+      expected[2] = "RV32_BRAMSOC_OBS_MAGIC_OK"
+      expected[3] = "RV32_BRAMSOC_OBS_STATUS_OK"
+      expected[4] = "RV32_BRAMSOC_OBS_UART_MATCH"
+    }
+    tolower($0) ~ /:error:|\((assertion|report) (error|failure)\)/ { bad = 1 }
+    /tb_rv32_tiny_bram_soc\.vhd:[0-9]+:[0-9]+:@[^:]+:\(report note\): RV32_BRAMSOC_/ {
+      record = $0
+      sub(/^.*\(report note\): /, "", record)
+      if (record ~ /^RV32_BRAMSOC_(BOOT_DONE reached=TEST_FAILED|BOOT_STUCK|OBS_(BAD_|MAGIC_BAD|UART_MISMATCH))/)
+        bad = 1
+      if (record == expected[1] || record == expected[2] || record == expected[3] ||
+          record ~ /^RV32_BRAMSOC_OBS_UART_MATCH bytes=[1-9][0-9]*$/) {
+        sub(/ bytes=[1-9][0-9]*$/, "", record)
+        if (record != expected[++matched]) bad = 1
+      }
+    }
+    END { exit (bad || matched != 4) }
+  ' "$SIM_LOG"; then
+  echo "STATUS: PASS rv32-tiny-bram-soc (boot marker and UART observation readback)"
+  exit 0
+fi
+echo "STATUS: FAIL rv32-tiny-bram-soc (missing, unordered or invalid checkpoints; see $SIM_LOG)"
+exit 1

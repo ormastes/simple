@@ -24,6 +24,9 @@ struct MobileGuiSpec:
     renderer: text
     gpu: text
     adaptive: bool
+    # Folder of the app's own shell project; its scripts/package.shs builds the
+    # artifact. Empty: the project files are generated.
+    project: text
 
 struct MobileAndroidSpec:
     min_sdk: i64
@@ -42,6 +45,7 @@ struct MobileIosSpec:
     package_format: text
     development_team: text
     signing_identity: text
+    device_family: text
 
 struct MobileRuntimeSpec:
     execution: text
@@ -69,7 +73,8 @@ pub fn default_mobile_manifest() -> MobilePackageManifest:
         gui: MobileGuiSpec(
             renderer: "native",
             gpu: "auto",
-            adaptive: true
+            adaptive: true,
+            project: ""
         ),
         android: MobileAndroidSpec(
             min_sdk: 24,
@@ -87,7 +92,8 @@ pub fn default_mobile_manifest() -> MobilePackageManifest:
             architectures: ["arm64"],
             package_format: "ipa",
             development_team: "",
-            signing_identity: ""
+            signing_identity: "",
+            device_family: "universal"
         ),
         runtime: MobileRuntimeSpec(
             execution: "aot",
@@ -122,6 +128,7 @@ pub fn parse_mobile_manifest_string(content: text) -> Result<MobilePackageManife
     var gui_renderer = defaults.gui.renderer
     var gui_gpu = defaults.gui.gpu
     var gui_adaptive = defaults.gui.adaptive
+    var gui_project = defaults.gui.project
 
     var android_min_sdk = defaults.android.min_sdk
     var android_target_sdk = defaults.android.target_sdk
@@ -138,6 +145,7 @@ pub fn parse_mobile_manifest_string(content: text) -> Result<MobilePackageManife
     var ios_package = defaults.ios.package_format
     var ios_team = defaults.ios.development_team
     var ios_identity = defaults.ios.signing_identity
+    var ios_device_family = defaults.ios.device_family
 
     var rt_execution = defaults.runtime.execution
     var rt_linkage = defaults.runtime.linkage
@@ -198,6 +206,10 @@ pub fn parse_mobile_manifest_string(content: text) -> Result<MobilePackageManife
                 if not ok:
                     return Err("Invalid boolean for gui.adaptive: {raw_val}")
                 gui_adaptive = bval
+            elif key == "project":
+                if not _is_inside_path(val_unquoted):
+                    return Err("Invalid gui.project '{val_unquoted}'; expected a folder inside the source tree")
+                gui_project = val_unquoted
             else:
                 return Err("Unknown key '{key}' in section 'gui'")
         elif section == "android":
@@ -253,6 +265,11 @@ pub fn parse_mobile_manifest_string(content: text) -> Result<MobilePackageManife
                 ios_team = val_unquoted
             elif key == "signing_identity":
                 ios_identity = val_unquoted
+            elif key == "device_family":
+                val fam_low = val_unquoted.trim().lower()
+                if fam_low != "universal" and fam_low != "phone" and fam_low != "tablet":
+                    return Err("Invalid ios.device_family '{val_unquoted}'; expected 'phone', 'tablet', or 'universal'")
+                ios_device_family = fam_low
             else:
                 return Err("Unknown key '{key}' in section 'ios'")
         elif section == "runtime":
@@ -304,7 +321,8 @@ pub fn parse_mobile_manifest_string(content: text) -> Result<MobilePackageManife
         gui: MobileGuiSpec(
             renderer: gui_renderer,
             gpu: gui_gpu,
-            adaptive: gui_adaptive
+            adaptive: gui_adaptive,
+            project: gui_project
         ),
         android: MobileAndroidSpec(
             min_sdk: android_min_sdk,
@@ -322,7 +340,8 @@ pub fn parse_mobile_manifest_string(content: text) -> Result<MobilePackageManife
             architectures: ios_archs,
             package_format: ios_package,
             development_team: ios_team,
-            signing_identity: ios_identity
+            signing_identity: ios_identity,
+            device_family: ios_device_family
         ),
         runtime: MobileRuntimeSpec(
             execution: rt_execution,
@@ -346,6 +365,8 @@ pub fn serialize_mobile_manifest(manifest: MobilePackageManifest) -> text:
     lines.push("    renderer: {manifest.gui.renderer}")
     lines.push("    gpu: {manifest.gui.gpu}")
     lines.push("    adaptive: {_bool_text(manifest.gui.adaptive)}")
+    if manifest.gui.project != "":
+        lines.push("    project: {manifest.gui.project}")
     lines.push("")
     lines.push("android:")
     lines.push("    min_sdk: {manifest.android.min_sdk}")
@@ -368,6 +389,8 @@ pub fn serialize_mobile_manifest(manifest: MobilePackageManifest) -> text:
         lines.push("    development_team: {manifest.ios.development_team}")
     if manifest.ios.signing_identity != "":
         lines.push("    signing_identity: \"{manifest.ios.signing_identity}\"")
+    if manifest.ios.device_family != "":
+        lines.push("    device_family: {manifest.ios.device_family}")
     lines.push("")
     lines.push("runtime:")
     lines.push("    execution: {manifest.runtime.execution}")
@@ -381,6 +404,11 @@ pub fn serialize_mobile_manifest(manifest: MobilePackageManifest) -> text:
         lines.push("    paths: {_format_inline_array(manifest.assets)}")
 
     lines.join("\n") + "\n"
+
+fn _is_inside_path(path: text) -> bool:
+    if path == "" or path.starts_with("/") or path.starts_with("-") or path.contains("\\") or path.contains(":"):
+        return false
+    not path.split("/").contains("..")
 
 fn _bool_text(v: bool) -> text:
     if v: "true" else: "false"

@@ -1,0 +1,59 @@
+# A limit that all clients of a worker share.
+#
+# Below half of it nobody is asked who they are. Above that a client address gets
+# no more than an eighth, so the rest stays free for the others. A trusted proxy
+# is many clients with one address: only the limit itself holds for it.
+
+use std.common.net.peer_address.{peer_limit_key}
+use std.http_server.trusted_proxies.{is_trusted_proxy}
+
+# A limit is scarce when 1/SCARCE_FROM of it is in use; a client then gets 1/CLIENT_PART.
+val SCARCE_FROM: i64 = 2
+val CLIENT_PART: i64 = 8
+# From 1/LARGE_PART on a client is a large one.
+val LARGE_PART: i64 = 64
+
+class ClientShare:
+    limit: i64
+    used: i64
+    by_client: Dict<text, i64>
+    trusted_proxies: [text]
+
+    static fn of(limit: i64, trusted_proxies: [text]) -> ClientShare:
+        ClientShare(limit: limit, used: 0, by_client: {}, trusted_proxies: trusted_proxies)
+
+    fn is_scarce() -> bool:
+        self.used >= self.limit / SCARCE_FROM
+
+    fn admits(peer_addr: text, added: i64) -> bool:
+        """True when the client may take `added` more."""
+        if self.used + added > self.limit:
+            return false
+        if not self.is_scarce() or is_trusted_proxy(self.trusted_proxies, peer_addr):
+            return true
+        self._used_by(peer_addr) + added <= self.limit / CLIENT_PART
+
+    fn is_scarce_and_large(peer_addr: text) -> bool:
+        """The limit is scarce, and this address, also a proxy, has a large part of it."""
+        self.is_scarce() and self._used_by(peer_addr) >= self.limit / LARGE_PART
+
+    fn _used_by(peer_addr: text) -> i64:
+        val client = peer_limit_key(peer_addr)
+        if self.by_client.contains_key(client): self.by_client[client] else: 0
+
+    me change(peer_addr: text, count: i64):
+        """The client takes `count` more, or gives them back when negative."""
+        val client = peer_limit_key(peer_addr)
+        var has = count
+        if self.by_client.contains_key(client):
+            has = has + self.by_client[client]
+            self.by_client.remove(client)
+        if has > 0:
+            self.by_client[client] = has
+        self.used = self.used + count
+
+fn takes_too_slowly(waited_ms: i64, taken_bytes: i64, timeout_ms: i64) -> bool:
+    """10000 bytes a second are asked of a client that is_scarce_and_large."""
+    waited_ms > 2 * timeout_ms + taken_bytes / 10
+
+export ClientShare, takes_too_slowly

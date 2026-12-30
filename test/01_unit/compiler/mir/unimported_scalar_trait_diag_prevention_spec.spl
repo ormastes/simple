@@ -1,0 +1,127 @@
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for native_named_spec_import_misses_matcher_trait_2026-12-24:
+Covers all Decision A diagnostic cases:
+- several fitting traits (module-name order, `help: import the one you mean`)
+- package-private trait (private note, no `help` line)
+- no fitting trait (empty diagnostic -> preserves plain unresolved method error)
+- traits from modules NOT imported by the consumer are never suggested
+- already-imported traits are never reported as unimported
+- scalar type display names (`i64`, `f64`, `bool`, `char`, `text`, `()`)
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind, SymbolTable}
+use compiler.hir.hir_definitions.{HirImpl, HirModule}
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.mir._MirLowering.provider_metadata.{
+    mir_scalar_trait_type_display_v1,
+    mir_unimported_scalar_trait_error_from_providers_v1
+}
+
+fn build_provider(
+    mod_name: text,
+    trait_name: text,
+    trait_vis: Visibility,
+    scalar_kind: HirTypeKind,
+    method_name: text
+) -> HirModule:
+    val symbols = SymbolTable.new()
+    val trait_sym = symbols.define(trait_name, SymbolKind.Trait, None,
+        Span.empty(), trait_vis, false, Some(mod_name))
+    val fn_sym = symbols.define(method_name, SymbolKind.Function, None,
+        Span.empty(), Visibility.Public, false, Some(mod_name))
+    val trait_ty = HirType(kind: HirTypeKind.Named(trait_sym, []), span: Span.empty())
+    val recv_ty = HirType(kind: scalar_kind, span: Span.empty())
+    var methods: Dict<text, SymbolId> = {}
+    methods[method_name] = fn_sym
+    val impl_def = HirImpl(
+        type_: recv_ty,
+        trait_: trait_ty,
+        type_params: [],
+        methods: methods,
+        span: Span.empty(),
+        has_trait_: true
+    )
+    HirModule(
+        name: mod_name,
+        path: mod_name + ".spl",
+        imports: [],
+        exports: [],
+        symbols: symbols,
+        functions: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [impl_def],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: []
+    )
+
+describe "unimported scalar trait diagnostic cases (prevention)":
+    it "orders multiple fitting traits by module name and emits generic help":
+        val zeta = build_provider("zeta", "ZetaMeter", Visibility.Public, HirTypeKind.Int(64, true), "doubled")
+        val alpha = build_provider("alpha", "AlphaMeter", Visibility.Public, HirTypeKind.Int(64, true), "doubled")
+        val consumer_symbols = SymbolTable.new()
+        val _z = consumer_symbols.define("z_fn", SymbolKind.Function, None, Span.empty(), Visibility.Public, false, Some("zeta"))
+        val _a = consumer_symbols.define("a_fn", SymbolKind.Function, None, Span.empty(), Visibility.Public, false, Some("alpha"))
+        val recv_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val diag = mir_unimported_scalar_trait_error_from_providers_v1(
+            consumer_symbols, "main", [zeta, alpha], recv_ty, "doubled")
+        val expected = "no method `doubled` on `i64` in this module\n" +
+            "  note: trait `AlphaMeter` of module `alpha` gives `i64` a method `doubled`, but `AlphaMeter` is not imported here\n" +
+            "  note: trait `ZetaMeter` of module `zeta` gives `i64` a method `doubled`, but `ZetaMeter` is not imported here\n" +
+            "  help: import the one you mean"
+        expect(diag).to_equal(expected)
+
+    it "reports a package-private trait without a help line":
+        val priv_provider = build_provider("meter", "HiddenMeter", Visibility.Package, HirTypeKind.Int(64, true), "doubled")
+        val consumer_symbols = SymbolTable.new()
+        val _m = consumer_symbols.define("make", SymbolKind.Function, None, Span.empty(), Visibility.Public, false, Some("meter"))
+        val recv_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val diag = mir_unimported_scalar_trait_error_from_providers_v1(
+            consumer_symbols, "main", [priv_provider], recv_ty, "doubled")
+        val expected = "no method `doubled` on `i64` in this module\n" +
+            "  note: trait `HiddenMeter` of module `meter` is private to its package"
+        expect(diag).to_equal(expected)
+        expect(diag.contains("help:")).to_equal(false)
+
+    it "returns empty when no trait fits, when the module is not imported, or when the trait is already imported":
+        val provider = build_provider("meter", "Meter", Visibility.Public, HirTypeKind.Int(64, true), "doubled")
+        val recv_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+
+        # No method fits -> empty (falls back to plain unresolved error).
+        val imported_make_syms = SymbolTable.new()
+        val _mk = imported_make_syms.define("make", SymbolKind.Function, None, Span.empty(), Visibility.Public, false, Some("meter"))
+        expect(mir_unimported_scalar_trait_error_from_providers_v1(
+            imported_make_syms, "main", [provider], recv_ty, "nonexistent")).to_equal("")
+
+        # Module NOT imported by consumer -> empty.
+        val unrelated_syms = SymbolTable.new()
+        val _u = unrelated_syms.define("other", SymbolKind.Function, None, Span.empty(), Visibility.Public, false, Some("unrelated"))
+        expect(mir_unimported_scalar_trait_error_from_providers_v1(
+            unrelated_syms, "main", [provider], recv_ty, "doubled")).to_equal("")
+
+        # Trait IS already imported -> empty.
+        val with_trait_syms = SymbolTable.new()
+        val _mk2 = with_trait_syms.define("make", SymbolKind.Function, None, Span.empty(), Visibility.Public, false, Some("meter"))
+        val _tr = with_trait_syms.define("Meter", SymbolKind.Trait, None, Span.empty(), Visibility.Public, false, Some("meter"))
+        expect(mir_unimported_scalar_trait_error_from_providers_v1(
+            with_trait_syms, "main", [provider], recv_ty, "doubled")).to_equal("")
+
+    it "renders canonical display names for all builtin scalar receiver types":
+        expect(mir_scalar_trait_type_display_v1(HirTypeKind.Int(64, true))).to_equal("i64")
+        expect(mir_scalar_trait_type_display_v1(HirTypeKind.Int(32, false))).to_equal("u32")
+        expect(mir_scalar_trait_type_display_v1(HirTypeKind.Float(64))).to_equal("f64")
+        expect(mir_scalar_trait_type_display_v1(HirTypeKind.Bool)).to_equal("bool")
+        expect(mir_scalar_trait_type_display_v1(HirTypeKind.Char)).to_equal("char")
+        expect(mir_scalar_trait_type_display_v1(HirTypeKind.Str)).to_equal("text")
+        expect(mir_scalar_trait_type_display_v1(HirTypeKind.Unit)).to_equal("()")

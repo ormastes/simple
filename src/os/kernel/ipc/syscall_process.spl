@@ -15,8 +15,8 @@ use std.common.contracts.sosix.time_v1.{
 # NOTE: `spawn_full()` is no longer called directly here — every ambient grant
 # now goes through `spawn_authority_ambient_caps()`, which returns `spawn_full()`
 # for authorized callers and the pledged deny-all set for everyone else.
-use os.kernel.loader.spawn_authority.{spawn_authority_ambient_caps, spawn_authority_bootstrap_sealed, spawn_authority_check_spawn, spawn_authority_spawn_caps, spawn_authority_current_recipe}
-use os.kernel.loader.spawn_recipes.{spawn_recipe_is_migrated, spawn_recipe_seed_parent_caps}
+use os.kernel.loader.spawn_authority.{spawn_authority_ambient_caps, spawn_authority_bootstrap_sealed, spawn_authority_check_spawn, spawn_authority_spawn_caps}
+use os.kernel.loader.spawn_recipes.{SPAWN_RECIPE_NONE, SPAWN_RECIPE_BOOT_EVERY_RIGHT, spawn_recipe_is_migrated, spawn_recipe_seed_parent_caps}
 use os.kernel.loader.authenticated_fs_exec_submission_service_v1.{
     authenticated_fs_exec_user_submit_syscall_v1
 }
@@ -26,35 +26,33 @@ use os.kernel.scheduler.scheduler.{Scheduler, wait_collect_result_pid, wait_coll
 use os.kernel.scheduler.scheduler_security_types.{task_security_binding_managed_child}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.ipc.notif_global.{g_notification_table}
+use os.kernel.ipc.syscall_notif.{notification_unblock_woken}
 use os.kernel.ipc.notification.{notification_wait_any, notification_register_multi_waiter}
 use os.kernel.log.klog.{KernelLog, klog_write}
 use os.kernel.log.klog_api.{log_raw_println}
 use os.kernel.loader.executable_source.{canonical_seeded_path_from_bytes, resolve_executable_bytes}
-use os.kernel.loader.app_registry.{app_registry_lookup, app_registry_cached_boot_app_id}
+use os.kernel.loader.app_registry.{app_registry_lookup}
 use os.kernel.loader.builtin_binary_registry.{resolve_builtin_binary}
 use os.kernel.loader.process_image.{build_user_process_image}
 use os.kernel.loader.loader_api.{loader_dynopen_bytes, loader_dynsym, loader_dynclose}
 use os.kernel.hal.arch_context.{Architecture}
-use os.kernel.memory.vmm.{vmm_new_process_space, vmm_teardown_user_space, vmm_verify_user_write, vmm_copyin_string_vector, vmm_copyin_packed_string_vector, vmm_copyin_bytes_from_space, vmm_copy_string_vector_result_ok, vmm_copy_string_vector_result_errno, vmm_copy_string_vector_result_values}
+use os.kernel.memory.vmm.{vmm_verify_user_write, vmm_copyin_string_vector, vmm_copyin_packed_string_vector, vmm_copyin_bytes_from_space, vmm_copy_string_vector_result_ok, vmm_copy_string_vector_result_errno, vmm_copy_string_vector_result_values}
+use os.kernel.memory.vmm.{PAGE_SIZE}
+use os.kernel.memory.user_copy.{caller_copyin_bytes}
 use os.kernel.boot.mmio.{mmio_read16, mmio_read32, mmio_write16, mmio_write32}
-use os.kernel.ipc.capability.{register_task_vmspace, task_vmspace_of}
 use os.kernel.pipe_compat.{posix_pipe}
 use os.kernel.fd_io.{posix_close, posix_dup, posix_dup2, posix_lseek}
-use os.kernel.fd_table.{fd_prepare_fork_to_task, fd_dup_from, fd_is_valid, fd_get_cloexec, fd_set_cloexec, fd_get_status_flags, fd_set_status_flags, fd_get_object_id, fd_poll_ready, fd_poll_notification, fd_current_task, MAX_FDS}
+use os.kernel.fd_table.{fd_prepare_fork_to_task, fd_table_is_free, fd_dup_from, fd_is_valid, fd_get_cloexec, fd_set_cloexec, fd_get_status_flags, fd_set_status_flags, fd_get_object_id, fd_poll_ready, fd_poll_notification, fd_current_task, fd_activate_task, MAX_FDS}
 use os.kernel.fs.fat32_fd_table.{fat32_fd_alias, fat32_fd_is_registered, fat32_fd_object_id, fat32_fd_clear, fat32_fd_clear_task}
 use os.kernel.errno.{EACCES, EFAULT, EINVAL, ENAMETOOLONG}
 use os.kernel.text_checked.{kernel_text_checked}
 use os.kernel.ipc.syscall_shared.{_u64_to_priority, CURRENT_EXEC_ARCH, MAX_BINARY_PATH_LEN, MAX_EXEC_ARG_COUNT, MAX_EXEC_ENV_COUNT, MAX_EXEC_STRING_LEN, MAX_EXEC_TOTAL_STRING_BYTES, _is_userspace_ptr, _is_userspace_range, _use_x86_64_direct_spawn_handoff, _alloc_x86_64_direct_spawn_pid}
-use os.kernel.ipc.syscall_spm.{g_current_vmspace}
-use os.kernel.ipc.syscall_device.{_dma_release_task_allocs}
-use os.kernel.lifecycle.task_cleanup.{task_cleanup}
-use os.kernel.ipc.capability.{_vma_range_readable}
+use os.kernel.lifecycle.task_exit_teardown.{release_task_devices}
 use os.kernel.types.task_types.{TaskState}
 use os.kernel.ipc.syscall_ipc.{IpcSyscallState}
 use os.ai_cli_js_node_contract.{AiCliManifest, ai_cli_process_spawn_decision}
 use os.tools.simplebox.simplebox_artifact_contract.{simplebox_resolve_canonical_path_v1}
 
-extern fn rt_copy_user_byte(ptr_addr: u64) -> u8
 
 # ============================================================================
 # Process Syscall Handlers
@@ -117,12 +115,13 @@ fn clear_ai_cli_process_manifest_for_test():
     g_ai_cli_process_manifest = nil
 
 fn _process_grant_denial_reason_for_path(path: text) -> text:
-    if val manifest = g_ai_cli_process_manifest:
-        val decision = ai_cli_process_spawn_decision(manifest, "spawn", path)
-        if decision.allowed:
-            return ""
-        return decision.reason
-    ""
+    val manifest = match g_ai_cli_process_manifest:
+        case Some(present): present
+        case None: return ""
+    val decision = ai_cli_process_spawn_decision(manifest, "spawn", path)
+    if decision.allowed:
+        return ""
+    decision.reason
 
 fn _process_grant_errno_for_path(path: text, klog: KernelLog) -> i64:
     val reason = _process_grant_denial_reason_for_path(path)
@@ -189,7 +188,7 @@ fn _ambient_spawn_caller(scheduler: Scheduler) -> i64:
     `cap_exec_gate` both use, so the boot path stays allowed."""
     scheduler.get_current().id.to_i64()
 
-fn _ambient_spawn_denied(caller: i64) -> bool:
+fn _ambient_spawn_denied(caller: i64, recipe: i64) -> bool:
     """True when the ambient full-authority spawn path is refused for `caller`.
 
     Refusal is only possible after `spawn_authority_seal_bootstrap()`; while the
@@ -197,11 +196,11 @@ fn _ambient_spawn_denied(caller: i64) -> bool:
     afterwards). The redundant `bootstrap_sealed()` re-check keeps that invariant
     explicit at the call site rather than implicit in the guard.
 
-    A caller that declared a MIGRATED recipe (master plan §5.4) is never refused
+    A start under a MIGRATED recipe (master plan §5.4) is never refused
     here: it is not asking for ambient authority at all, and
     `_spawn_caps_for` mints it an attenuated pouch instead. That is what makes
     arming the boot seal a no-op for legitimate userland spawns."""
-    if spawn_authority_check_spawn(caller, _declared_spawn_recipe()) == 0:
+    if spawn_authority_check_spawn(caller, recipe) == 0:
         return false
     if not spawn_authority_bootstrap_sealed():
         return false
@@ -210,27 +209,16 @@ fn _ambient_spawn_denied(caller: i64) -> bool:
     val _refused_caps = spawn_authority_ambient_caps(caller)
     true
 
-fn _declared_spawn_recipe() -> i64:
-    """The SpawnSpec recipe declared by the caller for the spawn in flight.
-
-    Read from the same scalar the fs-exec bridge uses (`spawn_authority.spl`
-    "Caller propagation"), because syscall 13's ABI has no recipe argument.
-
-    TODO(boot-seal): carry the recipe id as an explicit syscall argument so a
-    genuine ring-3 caller can declare it across the privilege boundary. The
-    scalar only propagates for in-image callers (launcher, boot services), which
-    is every migrated caller today."""
-    spawn_authority_current_recipe()
-
-fn _spawn_caps_for(caller: i64) -> CapabilitySet:
+fn _spawn_caps_for(caller: i64, recipe: i64) -> CapabilitySet:
     """The capability set to install for the spawn in flight.
 
-    No declared recipe -> the unchanged ambient path, bit-for-bit as before.
+    No declared recipe -> no right at all. The boot names the recipe for every right.
     Declared migrated recipe -> a `spawn_with_cspace` mint bounded by the
     caller's seeded root grant (see `spawn_recipe_seed_parent_caps`)."""
-    val recipe = _declared_spawn_recipe()
-    if not spawn_recipe_is_migrated(recipe):
+    if recipe == SPAWN_RECIPE_BOOT_EVERY_RIGHT:
         return spawn_authority_ambient_caps(caller)
+    if not spawn_recipe_is_migrated(recipe):
+        return CapabilitySet.empty()
     val owner = if caller < 0: 0u64 else: caller.to_u64()
     spawn_authority_spawn_caps(caller, recipe, spawn_recipe_seed_parent_caps(recipe, owner))
 
@@ -259,20 +247,20 @@ fn _handle_exit_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
     var sched = scheduler
     val exiting_task = sched.get_current()
 
-    # Step 1: Release DMA records first so the ownership table cannot retain
-    # stale live entries after task_cleanup unmaps resources.
-    _dma_release_task_allocs(exiting_task)
+    # Step 1: Close the descriptors of the task that exits, while its record, its
+    # table and its rights are whole. The loop below closes those of the active
+    # table, which may be another task's.
+    fd_activate_task(exiting_task.id)
+    _close_all_live_fds_with_backends()
+    notification_unblock_woken(sched)
+    fat32_fd_clear_task(exiting_task.id)
 
-    # Step 2: Clean up remaining kernel resources tracked by task_cleanup
-    task_cleanup(exiting_task.id)
+    # Step 2: device mappings, IRQ routes, notifications; DMA buffers are lost
+    release_task_devices(exiting_task)
 
     # Step 3: Revoke all capabilities held by this task
     var ipc_mgr = ipc
     ipc_mgr.cap_manager.revoke_all_for_task(exiting_task)
-
-    # Step 4: Close process descriptors for the current process lifecycle.
-    _close_all_live_fds_with_backends()
-    fat32_fd_clear_task(exiting_task.id)
 
     # Step 4: Mark as zombie in scheduler
     sched.exit_task(code.to_i32())
@@ -285,9 +273,10 @@ fn _handle_exit(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> Sys
     """Exit the current task with the given exit code.
 
     Performs full resource cleanup before marking the task as zombie:
-      1. Clean up kernel resources (notifications, IRQ routes, DMA, BAR mappings)
-      2. Revoke all capabilities granted to the task
-      3. Mark the task as zombie in the scheduler
+      1. Close the task's descriptors
+      2. Clean up kernel resources (notifications, IRQ routes, DMA, BAR mappings)
+      3. Revoke all capabilities granted to the task
+      4. Mark the task as zombie in the scheduler
 
     Legacy result-only wrapper: callers that need the scheduler/ipc mutations
     to survive the call must use _handle_exit_state instead."""
@@ -317,9 +306,9 @@ fn _handle_spawn_state(args: SyscallArgs, scheduler: Scheduler) -> ProcessSyscal
     if not scheduler.resource_process_admits(caller_task):
         return ProcessSyscallState(result: SyscallResult(value: -11), scheduler: scheduler)
     val caller = _ambient_spawn_caller(scheduler)
-    if _ambient_spawn_denied(caller):
+    if _ambient_spawn_denied(caller, SPAWN_RECIPE_NONE):
         return ProcessSyscallState(result: SyscallResult(value: 0 - EACCES as i64), scheduler: scheduler)
-    val caps = _spawn_caps_for(caller)
+    val caps = _spawn_caps_for(caller, SPAWN_RECIPE_NONE)
 
     var sched = scheduler
     val caller_tcb = sched.get_task(caller_task)
@@ -379,6 +368,9 @@ fn _handle_fork_state(args: SyscallArgs, scheduler: Scheduler) -> ProcessSyscall
     var sched = scheduler
     val parent = sched.get_current()
     if not sched.resource_process_admits(parent):
+        return ProcessSyscallState(result: SyscallResult(value: -11), scheduler: sched)
+    # Without a table of its own the child would lose the files and pipes of its parent.
+    if not fd_table_is_free():
         return ProcessSyscallState(result: SyscallResult(value: -11), scheduler: sched)
     val child = sched.clone_task(parent)
     if child.id == 0:
@@ -457,11 +449,7 @@ fn _handle_exec_state(args: SyscallArgs, scheduler: Scheduler) -> ProcessSyscall
     val result = sched.exec_image(current, image_result.unwrap())
     if result == 0:
         _close_cloexec_fds_with_backends()
-        val old_space = task_vmspace_of(current.id.to_u32())
-        if old_space != nil:
-            _ = vmm_teardown_user_space(old_space.unwrap())
-        val exec_space = vmm_new_process_space(0, 0)
-        register_task_vmspace(current.id.to_u32(), exec_space)
+        notification_unblock_woken(sched)
     ProcessSyscallState(result: SyscallResult(value: result.to_i64()), scheduler: sched)
 
 fn _handle_exec(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
@@ -545,10 +533,11 @@ fn _handle_pipe(args: SyscallArgs) -> SyscallResult:
         return SyscallResult(value: -14)
     SyscallResult(value: posix_pipe(args.arg0, args.arg0 + 4) as i64)
 
-fn _handle_dup2(args: SyscallArgs) -> SyscallResult:
+fn _handle_dup2(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
     """Duplicate oldfd onto newfd using POSIX dup2 replacement semantics."""
     val task_id = fd_current_task()
     val duplicated = posix_dup2(args.arg0 as i32, args.arg1 as i32)
+    notification_unblock_woken(scheduler)
     SyscallResult(value: _publish_fat32_dup_alias(
         task_id, args.arg0 as i32, duplicated) as i64)
 
@@ -762,12 +751,9 @@ fn _copy_user_bytes(ptr_addr: u64, len: u64) -> Result<[u8], text>:
         return Err("path too long")
     if ptr_addr + len < ptr_addr:
         return Err("path pointer overflow")
-    var bytes: [u8] = []
-    var i: u64 = 0
-    while i < len:
-        bytes.push(rt_copy_user_byte(ptr_addr + i))
-        i = i + 1
-    Ok(bytes)
+    if val bytes = caller_copyin_bytes(ptr_addr, len):
+        return Ok(bytes)
+    Err("bad path pointer")
 
 fn _copy_user_text(ptr_addr: u64, len: u64) -> Result<text, text>:
     log_raw_println("[syscall13] copy_user_text enter")
@@ -781,27 +767,20 @@ fn _copy_user_text(ptr_addr: u64, len: u64) -> Result<text, text>:
     Ok(s)
 
 fn _is_user_read_range(ptr: u64, len: u64) -> bool:
-    if not _is_userspace_range(ptr, len):
-        return false
-    if g_current_vmspace.vma_count > 0 as u64:
-        return _vma_range_readable(g_current_vmspace, ptr, len)
-    true
+    # The copy itself asks the page tables of the calling program.
+    _is_userspace_range(ptr, len)
 
 fn _copy_user_u64(ptr_addr: u64) -> Result<u64, text>:
     if not _is_user_read_range(ptr_addr, 8):
         return Err("bad user pointer")
-    var value: u64 = 0
-    var i: u64 = 0
-    while i < 8:
-        val current = ptr_addr + i
-        if current < ptr_addr:
-            return Err("u64 pointer overflow")
-        if not _is_user_read_range(current, 1):
-            return Err("bad user pointer")
-        val b = rt_copy_user_byte(current)
-        value = value | (b.to_u64() << (i * 8))
-        i = i + 1
-    Ok(value)
+    if val bytes = caller_copyin_bytes(ptr_addr, 8):
+        var value: u64 = 0
+        var i: u64 = 0
+        while i < 8:
+            value = value | (bytes[i].to_u64() << (i * 8))
+            i = i + 1
+        return Ok(value)
+    Err("bad user pointer")
 
 fn _copy_user_cstr(ptr_addr: u64, max_len: u64) -> Result<text, text>:
     if ptr_addr == 0:
@@ -812,16 +791,24 @@ fn _copy_user_cstr(ptr_addr: u64, max_len: u64) -> Result<text, text>:
         val current = ptr_addr + i
         if current < ptr_addr:
             return Err("string pointer overflow")
-        if not _is_user_read_range(current, 1):
+        # The terminator's page is the last one the string may touch, so copy
+        # no further than the current page before looking for it.
+        var chunk_len = PAGE_SIZE - (current % PAGE_SIZE)
+        if chunk_len > max_len - i:
+            chunk_len = max_len - i
+        if not _is_user_read_range(current, chunk_len):
             return Err("bad string pointer")
-        val b = rt_copy_user_byte(current)
-        if b == 0u8:
-            val s: text = match kernel_text_checked(bytes):
-                case Ok(v): v
-                case Err(_): return Err("invalid utf-8 string")
-            return Ok(s)
-        bytes.push(b)
-        i = i + 1
+        val copied = caller_copyin_bytes(current, chunk_len)
+        if copied.is_none():
+            return Err("bad string pointer")
+        for b in copied.unwrap():
+            if b == 0u8:
+                val s: text = match kernel_text_checked(bytes):
+                    case Ok(v): v
+                    case Err(_): return Err("invalid utf-8 string")
+                return Ok(s)
+            bytes.push(b)
+        i = i + chunk_len
     Err("unterminated string")
 
 fn _copy_user_string_vector(vec_ptr: u64, max_count: u64) -> Result<[text], text>:
@@ -907,11 +894,15 @@ fn _copy_authenticated_packed_argv_v1(
         i = i + 1u64
     Err("argv count exceeds limit")
 
-fn _handle_spawn_binary_state(args: SyscallArgs, scheduler: Scheduler, klog: KernelLog) -> ProcessSyscallState:
+fn _handle_spawn_binary_state(args: SyscallArgs, scheduler: Scheduler, klog: KernelLog, recipe: i64) -> ProcessSyscallState:
     """State-threading variant of _handle_spawn_binary (mirrors
     ProcessSyscallState and dispatch_spawn_binary_direct_state). Callers must
     adopt the returned `scheduler` — the newly created task only exists in
-    the callee's copy otherwise."""
+    the callee's copy otherwise.
+
+    `recipe` names the rights of the new program. Only the kernel's own start has
+    one (kernel/loader/kernel_start.spl); every entry for programs passes
+    SPAWN_RECIPE_NONE."""
     log_raw_println("[syscall13] handle_spawn_binary enter")
     if args.arg0 == 0 or args.arg1 == 0:
         return ProcessSyscallState(result: SyscallResult(value: -22), scheduler: scheduler)
@@ -1028,9 +1019,9 @@ fn _handle_spawn_binary_state(args: SyscallArgs, scheduler: Scheduler, klog: Ker
         # SpawnSpec pouch once the injection ABI is wired at boot.
         # Gate 2/3: sealed bootstrap -> non-root callers get EACCES, not caps.
         val caller = _ambient_spawn_caller(scheduler)
-        if _ambient_spawn_denied(caller):
+        if _ambient_spawn_denied(caller, recipe):
             return ProcessSyscallState(result: SyscallResult(value: 0 - EACCES as i64), scheduler: scheduler)
-        val caps = _spawn_caps_for(caller)
+        val caps = _spawn_caps_for(caller, recipe)
         var sched = scheduler
         # A reservation may consume an identity and still fail publication;
         # another CPU may also advance the global identity counter. Only the
@@ -1079,7 +1070,7 @@ fn _handle_spawn_binary(args: SyscallArgs, scheduler: Scheduler, klog: KernelLog
 
     Legacy result-only wrapper: callers that need the newly created task to
     be visible afterward must use _handle_spawn_binary_state instead."""
-    _handle_spawn_binary_state(args, scheduler, klog).result
+    _handle_spawn_binary_state(args, scheduler, klog, SPAWN_RECIPE_NONE).result
 
 fn _direct_spawn_app_id_path(app_id: u64) -> text?:
     val canonical = _legacy_app_id_to_name(app_id)
@@ -1134,9 +1125,9 @@ fn _spawn_from_resolved_bytes_for_arch_state(path: text, path_bytes: [u8], bytes
     # SpawnSpec pouch once the injection ABI is wired at boot.
     # Gate 3/3: sealed bootstrap -> non-root callers get EACCES, not caps.
     val caller = _ambient_spawn_caller(scheduler)
-    if _ambient_spawn_denied(caller):
+    if _ambient_spawn_denied(caller, SPAWN_RECIPE_NONE):
         return SpawnBinaryDirectState(pid: 0 - EACCES as i64, scheduler: scheduler)
-    val caps = _spawn_caps_for(caller)
+    val caps = _spawn_caps_for(caller, SPAWN_RECIPE_NONE)
     var sched = scheduler
     log_raw_println("[syscall13] staged create_user_task begin")
     val pid = sched.create_user_task_from_bytes_pid(path, bytes, arch, priority, caps)
@@ -1196,9 +1187,6 @@ pub fn dispatch_spawn_binary_direct_state(path_ptr: u64, path_len: u64, priority
         val grant_errno = _process_grant_errno_for_resolved_artifact(path, klog)
         if grant_errno < 0:
             return SpawnBinaryDirectState(pid: grant_errno, scheduler: scheduler)
-        val boot_bytes = app_registry_cached_boot_app_id(path_ptr)
-        if boot_bytes.len() > 4:
-            return _spawn_from_resolved_bytes_state(path, [], boot_bytes, priority_raw, scheduler, klog)
         val bytes_result = resolve_executable_bytes(path, CURRENT_EXEC_ARCH)
         if bytes_result.is_ok():
             return _spawn_from_resolved_bytes_state(path, [], bytes_result.unwrap(), priority_raw, scheduler, klog)
@@ -1248,7 +1236,7 @@ pub fn dispatch_spawn_binary_direct_state(path_ptr: u64, path_len: u64, priority
 pub fn dispatch_spawn_binary_syscall_state(args: SyscallArgs, scheduler: Scheduler, klog: KernelLog) -> SpawnBinaryDirectState:
     """Route the installed architecture bridges without losing argv or state."""
     if args.arg4 == SYSCALL13_SPAWN_ARGV_ABI_V1:
-        val state = _handle_spawn_binary_state(args, scheduler, klog)
+        val state = _handle_spawn_binary_state(args, scheduler, klog, SPAWN_RECIPE_NONE)
         return SpawnBinaryDirectState(pid: state.result.value, scheduler: state.scheduler)
     dispatch_spawn_binary_direct_state(args.arg0, args.arg1, args.arg2, scheduler, klog)
 
@@ -1268,3 +1256,4 @@ export _handle_dup, _handle_dlopen, _handle_dlsym, _handle_dlclose
 export _handle_poll, _handle_fcntl, _handle_getpid, _handle_spawn_binary
 export _handle_spawn_binary_state, dispatch_spawn_binary_direct
 export dispatch_spawn_binary_direct_state, SpawnBinaryDirectState
+export _process_grant_errno_for_resolved_artifact

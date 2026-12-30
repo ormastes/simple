@@ -1,0 +1,109 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+"""HTTP/1 connection policy: limits, head deadline, bodyless answers, headers."""
+
+use std.spec
+use std.http_server.connection.{Connection}
+use std.http_server.response.{serialize_response_bytes, with_default_security_headers}
+use std.common.text_bytes.{bytes_to_text}
+use std.http_server.types.{ConnectionAction, HttpResponseData, default_response_data}
+
+fn status_of(action: ConnectionAction) -> i64:
+    match action:
+        ConnectionAction.Error(status, _): status
+        _: 0
+
+fn rejected_with(request: text) -> i64:
+    var connection = Connection.new(7, "127.0.0.1:1", 100)
+    connection.set_max_body(2000)
+    status_of(connection.on_data_received(request, 100))
+
+fn connection_wire(resp: HttpResponseData) -> text:
+    var connection = Connection.new(7, "127.0.0.1:1", 100)
+    connection.on_data_received("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 100)
+    connection.set_response(resp, 5)
+    connection.get_response_bytes()
+
+fn wire_for(method: text, status: i64) -> text:
+    var connection = Connection.new(7, "127.0.0.1:1", 100)
+    connection.on_data_received("{method} / HTTP/1.1\r\nHost: a\r\n\r\n", 100)
+    connection.set_response(default_response_data(status, "X", "body-bytes"), 5)
+    connection.get_response_bytes()
+
+describe "HTTP/1 request limits":
+    it "answers 413 from the declared length, before any body byte":
+        expect(rejected_with("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5000000\r\n\r\n")).to_equal(413)
+
+    it "answers 431, 501 and 400 with their own status":
+        val long_value = "b".repeat(20000)
+        expect(rejected_with("GET / HTTP/1.1\r\nHost: a\r\nX: {long_value}\r\n\r\n")).to_equal(431)
+        expect(rejected_with("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n")).to_equal(501)
+        expect(rejected_with("BROKEN\r\n\r\n")).to_equal(400)
+
+    it "rejects a length past 64 bits instead of reading the body as a request":
+        # 2^64 wrapped to 0, 2^64 + 4 to 4.
+        for length in ["18446744073709551616", "18446744073709551620", "99999999999999999999"]:
+            expect(rejected_with("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n")).to_equal(400)
+        expect(rejected_with("POST /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n\r\n")).to_equal(400)
+
+    it "accepts only METHOD SP target SP HTTP/1.0 or HTTP/1.1":
+        for line in ["GET / HTTP/9.x", "GET / HTTP/2.0", "GET / HTTP/1.1 HTTP/1.1", "GET  / HTTP/1.1", "GET / HTTP/1.1 ", "GET /\tHTTP/1.1"]:
+            expect(rejected_with("{line}\r\nHost: a\r\n\r\n")).to_equal(400)
+        expect(rejected_with("GET / HTTP/1.1\r\nHost: a\r\n\r\n")).to_equal(0)
+        expect(rejected_with("GET / HTTP/1.0\r\n\r\n")).to_equal(0)
+
+    it "times out a head that keeps dripping, but not a flowing body":
+        var drip = Connection.new(7, "127.0.0.1:1", 0)
+        drip.on_data_received("GET / HTTP/1.1\r\n", 0)
+        drip.on_data_received("A: 1\r\n", 900)
+        expect(drip.is_read_timeout(950, 1000)).to_equal(false)
+        drip.on_data_received("B: 1\r\n", 1050)
+        expect(drip.is_read_timeout(1100, 1000)).to_equal(true)
+        var upload = Connection.new(8, "127.0.0.1:1", 0)
+        upload.on_data_received("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc", 0)
+        upload.on_data_received("def", 1050)
+        expect(upload.is_read_timeout(1100, 1000)).to_equal(false)
+
+describe "HTTP/1 response framing":
+    it "sends no body for HEAD, 204 and 304":
+        val head = wire_for("HEAD", 200)
+        expect(head).to_contain("Content-Length: 10\r\n")
+        expect(head).to_end_with("\r\n\r\n")
+        expect(wire_for("GET", 204)).to_end_with("\r\n\r\n")
+        expect(wire_for("GET", 304)).to_end_with("\r\n\r\n")
+        expect(wire_for("GET", 200)).to_end_with("body-bytes")
+
+    it "omits Content-Length on a 304 whose representation is unknown":
+        expect(connection_wire(default_response_data(304, "Not Modified", "")).contains("Content-Length")).to_equal(false)
+        var known = default_response_data(304, "Not Modified", "")
+        known.headers = [("Content-Length", "321")]
+        expect(connection_wire(known)).to_contain("Content-Length: 321\r\n")
+
+    it "answers 500 instead of a header that would split the response":
+        for field in [("Location", "/x\r\nSet-Cookie: sid=evil"), ("X-A", "a\nb"), ("X-A", "a\0b"), ("X-A\r\nX-B", "c")]:
+            var resp = default_response_data(302, "Found", "secret-body")
+            resp.headers = [field]
+            val wire = connection_wire(resp)
+            expect(wire).to_start_with("HTTP/1.1 500 ")
+            expect(wire.contains("evil")).to_equal(false)
+            expect(wire.contains("secret-body")).to_equal(false)
+            expect(bytes_to_text(serialize_response_bytes(resp))).to_start_with("HTTP/1.1 500 ")
+
+    it "counts bytes, not characters, in the binary serializer":
+        val wire = serialize_response_bytes(default_response_data(200, "OK", "héllo"))
+        val expected = "Content-Length: 6\r\n"
+        expect(bytes_to_text(wire)).to_contain(expected)
+
+    it "adds default security headers without overriding the handler":
+        var resp = default_response_data(200, "OK", "x")
+        resp.headers = [("x-frame-options", "SAMEORIGIN")]
+        val out = with_default_security_headers(resp, false)
+        var names: [text] = []
+        for header in out.headers:
+            names.push("{header.0}={header.1}")
+        expect(names).to_contain("x-frame-options=SAMEORIGIN")
+        expect(names).to_contain("X-Content-Type-Options=nosniff")
+        expect(out.headers.len()).to_equal(3)
+        # A default policy would stop the inline scripts of an existing page.
+        for name in names:
+            expect(name.contains("Content-Security-Policy")).to_equal(false)

@@ -12,7 +12,7 @@
 # manifest and sparse language/category matrix below; there is no parallel
 # recommendation catalog.
 
-use std.common.encoding.sfnt.{parse_offset_table, parse_fvar_axes, validate_default_glyf_font, validate_glyf_font_instance, sfnt_manifest_tables_match, sfnt_manifest_names_match}
+use std.common.encoding.sfnt.{font_face_spec_path, font_face_spec_weight, font_face_spec_with_weight, parse_offset_table, parse_fvar_axes, validate_default_glyf_font, validate_glyf_font_instance, sfnt_manifest_tables_match, sfnt_manifest_names_match}
 use std.common.string_core.{char_from_code}
 use std.common.crypto.sha256.{sha256_bytes, sha256_u8_hex, sha256_u8_native_hex_or_empty}
 use std.common.binary_inspect.{bytes_to_hex}
@@ -249,7 +249,7 @@ fn _google_font_candidate(family: text, category: text, upstream_path: text,
                           byte_len: i64, sha256: text, sfnt_tables: text,
                           metadata_scripts: text) -> FontAssetCandidate:
     val slash = upstream_path.last_index_of("/")
-    val metadata_path = upstream_path.substring(0, slash) + "/METADATA.pb"
+    val metadata_path = if slash >= 0: upstream_path.substring(0, slash) + "/METADATA.pb" else: "METADATA.pb"
     FontAssetCandidate(
         family: family, category: category,
         upstream_repository: "https://github.com/google/fonts",
@@ -363,6 +363,15 @@ pub fn clear_registered_selected_font_fixtures():
     """Clear test-registered font fixture candidates between unit scenarios."""
     _registered_font_fixture_candidates = []
 
+fn _valid_fixture_local_path(path: text) -> bool:
+    if path == "" or path.starts_with("/") or path.contains("\0") or path.contains("\n") or path.contains("\r"):
+        return false
+    val segs = path.split("/")
+    for seg in segs:
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
 pub fn register_selected_font_fixture_with_env(
     local_path: text,
     family: text,
@@ -373,7 +382,7 @@ pub fn register_selected_font_fixture_with_env(
     """Register deterministic test-fixture bytes without modifying the 16-asset production catalog."""
     val normalized_path = local_path.replace("\\", "/").trim()
     val family_name = if family.trim() != "": family.trim() else: "Simple Test Font Fixture"
-    if normalized_path == "" or blob.len() == 0:
+    if not _valid_fixture_local_path(normalized_path) or blob.len() == 0:
         return _font_asset_validation(false, false, family_name, "invalid-fixture")
     if _selected_font_asset_candidate_index_for_path_with_root(normalized_path, asset_root) >= 0:
         return _font_asset_validation(true, false, family_name, "reserved-selected-path")
@@ -398,7 +407,7 @@ pub fn register_selected_font_fixture_with_env(
     _registered_font_fixture_candidates = updated
     _font_asset_validation(true, true, family_name, "valid")
 
-fn selected_font_asset_candidates() -> [FontAssetCandidate]:
+pub fn selected_font_asset_candidates() -> [FontAssetCandidate]:
     """Return the pinned 16-file C1/F1/P1 candidate catalog."""
     if _selected_font_asset_candidates_cache.len() > 0:
         return _selected_font_asset_candidates_cache
@@ -470,7 +479,7 @@ fn _font_asset_normalized_root(root: text) -> text:
     if root == nil: return ""
     val trimmed: text = root.trim()
     var normalized: text = trimmed.replace("\\", "/")
-    while normalized.len() > 1 and normalized.ends_with("/"):
+    while normalized.byte_len() > 1 and normalized.ends_with("/"):
         normalized = normalized.slice(0, normalized.byte_len() - 1)
     normalized
 
@@ -484,7 +493,9 @@ fn _selected_font_candidate_index_in_list_with_root(
     root: text
 ) -> i64:
     val base = _font_asset_normalized_root(root)
-    val normalized_path = path.replace("\\", "/")
+    # A weight is a property of the face, not of the file: any weight of an
+    # asset is that asset.
+    val normalized_path = font_face_spec_path(path.replace("\\", "/"))
     var index: i64 = 0
     while index < candidates.len():
         val candidate = candidates[index]
@@ -494,6 +505,60 @@ fn _selected_font_candidate_index_in_list_with_root(
             return index
         index = index + 1
     -1
+
+# Bundled families whose `wght` axis is applied. Static fonts (`Bungee`,
+# `UnifrakturCook`) have no weight axis. On freestanding SimpleOS
+# (`_font_digest_native_route_forced`) nothing is freed, so whole-font
+# instancing the multi-megabyte CJK families (`Noto Sans SC`, `Noto Serif SC`)
+# stays off there while hosted lanes apply `wght` to every bundled variable font.
+fn _selected_font_weight_applies(family: text) -> bool:
+    if family == "Bungee" or family == "UnifrakturCook":
+        return false
+    if _font_digest_native_route_forced:
+        if family == "Noto Sans SC" or family == "Noto Serif SC":
+            return false
+    (family == "Nunito" or family == "Caveat" or family == "Roboto Slab" or
+     family == "Pixelify Sans" or family == "Noto Sans Mono" or family == "Noto Emoji" or
+     family == "Noto Sans SC" or family == "Noto Serif SC" or
+     family == "Noto Sans Devanagari" or family == "Noto Serif Devanagari" or
+     family == "Noto Sans Arabic" or family == "Noto Naskh Arabic" or
+     family == "Noto Sans Bengali" or family == "Noto Serif Bengali")
+
+# `wght=200` at weight 400 is `wght=400`; other axes keep their value.
+fn _selected_font_axes_at_weight(axes: text, weight: i64) -> text:
+    val at = axes.index_of("wght=")
+    if at < 0 or weight <= 0: return axes
+    var end = at + 5
+    while end < axes.byte_len() and axes.byte_at(end) != 44:
+        end = end + 1
+    axes.slice(0, at + 5) + weight.to_text() + axes.slice(end, axes.byte_len())
+
+# The face spec of the asset at `path` (logical or physical) at a CSS weight:
+# `path` itself when the asset has no weight to apply.
+# reason: a face spec is text and a CSS weight a plain number.
+@allow(primitive_api)
+pub fn selected_font_asset_face_spec_with_root(path: text, weight: i64, asset_root: text) -> text:
+    if weight < 1 or weight > 1000: return path
+    val index = _selected_font_asset_candidate_index_for_path_with_root(path, asset_root)
+    if index < 0: return path
+    val candidates = selected_font_asset_candidates()
+    val candidate = candidates[index]
+    val family: text = candidate.family
+    if not _selected_font_weight_applies(family): return path
+    font_face_spec_with_weight(path, weight)
+
+# The identity a run in `candidate` has at normal weight (CSS 400).
+fn selected_font_asset_normal_identity(candidate: FontAssetCandidate) -> text:
+    val cand_sha: text = candidate.sha256
+    val cand_axes: text = candidate.default_axes
+    val family: text = candidate.family
+    val axes = if _selected_font_weight_applies(family): _selected_font_axes_at_weight(cand_axes, 400) else: cand_axes
+    "sha256={cand_sha};axes={axes}"
+
+# Whether `identity` names the asset, at whatever weight.
+fn selected_font_identity_is_asset(identity: text, candidate: FontAssetCandidate) -> bool:
+    val cand_sha: text = candidate.sha256
+    cand_sha != "" and identity.starts_with("sha256=" + cand_sha + ";axes=")
 
 fn _selected_font_asset_candidate_index_for_path_with_root(path: text, root: text) -> i64:
     _selected_font_candidate_index_in_list_with_root(selected_font_asset_candidates(), path, root)
@@ -528,7 +593,9 @@ fn _selected_font_asset_physical_path_from_root(path: text, root: text) -> text:
     # and registered-font lookup helpers below.
     val candidate = candidates[candidate_index]
     val local_path: text = candidate.local_path
-    _font_asset_path_beneath_root(base, local_path)
+    val physical = _font_asset_path_beneath_root(base, local_path)
+    val weight = font_face_spec_weight(path)
+    if weight > 0: font_face_spec_with_weight(physical, weight) else: physical
 
 pub fn selected_font_asset_physical_path_with_root(path: text, asset_root: text) -> text:
     """Resolve a selected asset beneath an explicit asset root."""
@@ -551,7 +618,7 @@ pub fn selected_font_bundle_asset_physical_path_with_root(path: text, asset_root
     """Resolve an immutable font resource or root notice below an explicit package root."""
     _selected_font_bundle_asset_physical_path_from_root(path, asset_root)
 
-fn simpleos_default_font_asset_candidate() -> FontAssetCandidate:
+pub fn simpleos_default_font_asset_candidate() -> FontAssetCandidate:
     """Pinned monospace face staged into SimpleOS images."""
     _selected_font_asset_candidate_for_path_with_root(
         "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf",
@@ -610,7 +677,8 @@ pub fn selected_font_asset_identity_for_path_with_root(path: text, asset_root: t
     if candidate_index >= 0:
         val candidate = candidates[candidate_index]
         val cand_sha: text = candidate.sha256
-        val cand_axes: text = candidate.default_axes
+        val default_axes: text = candidate.default_axes
+        val cand_axes = _selected_font_axes_at_weight(default_axes, font_face_spec_weight(path))
         return "sha256={cand_sha};axes={cand_axes}"
     val fixture_index = _selected_font_fixture_candidate_index_for_path_with_root(path, asset_root)
     if fixture_index < 0: return ""
@@ -626,7 +694,20 @@ fn selected_font_asset_candidate_for_identity(identity: text) -> FontAssetCandid
         if selected_font_asset_identity(fixture_candidate) == identity: return fixture_candidate
     nil
 
-fn selected_font_asset_local_path_for_identity(identity: text) -> text:
+# The `wght` value in a face identity, 0 when it has none or a fractional one.
+fn _font_identity_weight(identity: text) -> i64:
+    val at = identity.index_of("wght=")
+    if at < 0: return 0
+    var pos = at + 5
+    var value: i64 = 0
+    while pos < identity.byte_len() and identity.byte_at(pos) != 44:
+        val ch = identity.byte_at(pos)
+        if ch < 48 or ch > 57 or value > 1000: return 0
+        value = value * 10 + (ch - 48)
+        pos = pos + 1
+    if value > 1000: 0 else: value
+
+pub fn selected_font_asset_local_path_for_identity(identity: text) -> text:
     """local_path for the candidate matching identity, or "" when none.
     Field access happens on a direct array-element struct (kernel-proven);
     baremetal callers must not use `candidate.?.local_path` (faults)."""
@@ -637,6 +718,14 @@ fn selected_font_asset_local_path_for_identity(identity: text) -> text:
         if selected_font_asset_identity(candidate) == identity:
             val lp: text = candidate.local_path
             return lp
+        # The same file at another weight: `...;axes=wght=700` gives back the
+        # spec that identity was made from.
+        if selected_font_identity_is_asset(identity, candidate):
+            val cand_axes: text = candidate.default_axes
+            val weight = _font_identity_weight(identity)
+            if weight > 0 and identity.ends_with(";axes=" + _selected_font_axes_at_weight(cand_axes, weight)):
+                val lp: text = candidate.local_path
+                return font_face_spec_with_weight(lp, weight)
         i = i + 1
     var fi: i64 = 0
     while fi < _registered_font_fixture_candidates.len():
@@ -648,10 +737,12 @@ fn selected_font_asset_local_path_for_identity(identity: text) -> text:
     ""
 
 fn _font_sha256_hex_valid(value: text) -> bool:
-    if value.len() != 64: return false
+    if value.byte_len() != 64: return false
     var index: i64 = 0
-    while index < value.len():
-        if not "0123456789abcdef".contains(value[index]): return false
+    while index < 64:
+        val code = value.byte_at(index)
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
+            return false
         index = index + 1
     true
 
@@ -920,4 +1011,4 @@ fn selected_font_asset_for_language_category(language: text, category: text) -> 
             return candidate
     nil
 
-export font_registry_force_native_digest_route, selected_font_simple_tuple_accepted, selected_font_asset_for_language_category, register_selected_font_fixture_with_env, clear_registered_selected_font_fixtures, selected_font_asset_candidate_for_path_with_root, selected_font_asset_physical_path_with_root, selected_font_bundle_asset_physical_path_with_root, selected_font_asset_identity_for_path_with_root, validate_selected_font_asset_with_env, font_registry_debug_expected_names_with_root
+export selected_font_asset_face_spec_with_root, selected_font_asset_normal_identity, selected_font_identity_is_asset, font_registry_force_native_digest_route, selected_font_simple_tuple_accepted, selected_font_asset_for_language_category, register_selected_font_fixture_with_env, clear_registered_selected_font_fixtures, selected_font_asset_candidate_for_path_with_root, selected_font_asset_physical_path_with_root, selected_font_bundle_asset_physical_path_with_root, selected_font_asset_identity_for_path_with_root, validate_selected_font_asset_with_env, font_registry_debug_expected_names_with_root

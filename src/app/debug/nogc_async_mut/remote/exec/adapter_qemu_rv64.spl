@@ -6,7 +6,8 @@
 #
 # Feature ID: #RJE-019
 
-use std.io_runtime.{shell}
+use std.io.{thread_sleep_ms}
+use std.nogc_async_mut.io.process_ops.{process_run, process_spawn_async, process_kill}
 use std.nogc_async_mut.debug.remote.exec.types.{
     MemoryMap, Architecture, rv32_reg_name
 }
@@ -14,6 +15,15 @@ use app.debug.nogc_async_mut.remote.exec.manager.{RemoteExecutionManager}
 use app.debug.nogc_async_mut.remote.protocol.gdb_mi.{GdbMiClient}
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig, Architecture}
 use app.debug.nogc_async_mut.remote.exec.capability_report.{CapabilityReport, probe_qemu_rv64}
+
+val QEMU_RV64_MAX_SLEEP_MS: i64 = 600000
+
+fn _qrv64_valid_port(port: i32) -> bool:
+    port > 0 and port <= 65535
+
+fn _qrv64_has_cmd(cmd: text) -> bool:
+    val (_, _, exit_code) = process_run("which", [cmd])
+    exit_code == 0
 
 fn default_qemu_rv64_gdb_port() -> i32:
     1235
@@ -36,9 +46,9 @@ pub class QemuRv64Adapter:
         )
 
     fn is_available() -> bool:
-        val qemu = shell("command -v qemu-system-riscv64 >/dev/null 2>&1")
-        val gdb = shell("command -v riscv64-unknown-elf-gdb >/dev/null 2>&1 || command -v gdb-multiarch >/dev/null 2>&1")
-        qemu.exit_code == 0 and gdb.exit_code == 0
+        val has_qemu = _qrv64_has_cmd("qemu-system-riscv64")
+        val has_gdb = _qrv64_has_cmd("riscv64-unknown-elf-gdb") or _qrv64_has_cmd("gdb-multiarch")
+        has_qemu and has_gdb
 
     fn capability_report() -> CapabilityReport:
         probe_qemu_rv64()
@@ -46,16 +56,18 @@ pub class QemuRv64Adapter:
     me connect() -> Result<text, text>:
         if not self.is_available():
             return Err("qemu-system-riscv64 or target-aware GDB not available")
+        if not _qrv64_valid_port(self.port):
+            return Err("invalid QEMU GDB port: {self.port}")
 
-        val cmd = "qemu-system-riscv64 -machine virt -cpu rv64 -bios none -nographic -no-reboot -gdb tcp::{self.port} -S >/dev/null 2>&1 & echo $!"
-        val start = shell(cmd)
-        val pid_text = start.stdout.trim()
-        self.qemu_pid = if pid_text.len() > 0: pid_text.to_i64() else: -1
+        self.qemu_pid = process_spawn_async(
+            "qemu-system-riscv64",
+            ["-machine", "virt", "-cpu", "rv64", "-bios", "none", "-nographic", "-no-reboot", "-gdb", "tcp::{self.port}", "-S"]
+        )
 
         if self.qemu_pid <= 0:
             return Err("failed to launch QEMU")
 
-        shell("sleep 0.5")
+        thread_sleep_ms(500)
 
         val config = DebugConfig(
             host: "localhost",
@@ -77,16 +89,16 @@ pub class QemuRv64Adapter:
     me disconnect():
         match self.gdb:
             Some(g): g.disconnect()
-            nil: pass_dn
-        self.gdb = nil
+            None: pass_dn
+        self.gdb = None
         self.stop_qemu()
         self.connected = false
 
     me stop_qemu():
         if self.qemu_pid > 0:
-            shell("kill {self.qemu_pid} >/dev/null 2>&1 || true")
-            shell("sleep 0.1")
-            shell("kill -9 {self.qemu_pid} >/dev/null 2>&1 || true")
+            process_kill(self.qemu_pid)
+            thread_sleep_ms(100)
+            process_kill(self.qemu_pid)
             self.qemu_pid = 0
 
     fn write_code(addr: i64, bytes: [i32]) -> Result<text, text>:
@@ -121,10 +133,10 @@ pub class QemuRv64Adapter:
     fn wait_halt(timeout_ms: i64) -> Result<text, text>:
         match self.gdb:
             Some(g):
-                val secs = if timeout_ms <= 0: 1 else:
-                    val whole = timeout_ms / 1000
-                    if whole < 1: 1 else: whole
-                shell("sleep {secs}")
+                var sleep_ms = if timeout_ms <= 0: 1000 else: timeout_ms
+                if sleep_ms > QEMU_RV64_MAX_SLEEP_MS:
+                    sleep_ms = QEMU_RV64_MAX_SLEEP_MS
+                thread_sleep_ms(sleep_ms)
                 g.halt()
             nil: Err("not connected")
 

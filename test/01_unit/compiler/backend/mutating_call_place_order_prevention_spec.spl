@@ -1,0 +1,367 @@
+"""
+Prevention spec for P1 bug `mutating_call_place_then_args_then_content_order_broken_2026-12-24`.
+
+Covers the full Decision 49 matrix across pure-Simple HIR interpreter and
+pure-Simple MIR lowering:
+  - Dict key pinning (`d[K].push(bump())`) and dict mutating methods (`set`/`remove`)
+  - Other mutating array methods (`insert`, `remove`, `extend`) on field/index places
+  - Compound assignments (`rows[G] += bump()`, `d[K] += bump()`, `h.n += replace_n(h)`,
+    `ROWS[1] += drop_last()`)
+  - Nested places (`h.rows[G].push(...)`) and bare module globals (`XS.push(...)`)
+  - Zero-arg mutating methods on out-of-bounds indices (`ROWS[99].pop()`)
+  - Mutating user `me` methods on field/index places (`h.child.inc(replace_child(h))`)
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+struct PrevMirAudit:
+    errors: [text]
+    events: [text]
+
+fn run_prev_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "prev_order_interp.spl", "prev_order_interp", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("prev_order_interp.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+fn prev_mir_audit(source: text, target_fn: text) -> PrevMirAudit:
+    val filename = "mutating_call_place_order_prev.spl"
+    val ast = parse_full_frontend(source, filename, "mutating_call_place_order_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(ast)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for err in hir_lowering.errors:
+        errors.push("HIR: " + err.message)
+    for err in lowering.errors:
+        errors.push("MIR: " + err.message)
+    var events: [text] = []
+    for func in mir.functions.values():
+        if func.name != target_fn and not func.name.ends_with("." + target_fn):
+            continue
+        for block in func.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.GetField(_, _, field_idx):
+                        events.push("get_field:" + field_idx.to_text())
+                    case MirInstKind.SetField(_, field_idx, _):
+                        events.push("set_field:" + field_idx.to_text())
+                    case MirInstKind.Intrinsic(_, name, _):
+                        events.push("intrinsic:" + name)
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                events.push("call:" + cname)
+                            case _:
+                                events.push("call:other")
+                    case _: ()
+    PrevMirAudit(errors: errors, events: events)
+
+fn prev_find_idx(events: [text], needle: text) -> i64:
+    var i = 0
+    while i < events.len():
+        if events[i] == needle or (needle.starts_with("call:") and events[i].starts_with("call:") and events[i].ends_with(needle.substring(5, needle.byte_len()))):
+            return i
+        i = i + 1
+    -1
+
+fn prev_find_after(events: [text], needle: text, start_after: i64) -> i64:
+    var i = start_after + 1
+    while i < events.len():
+        if events[i] == needle or (needle.starts_with("call:") and events[i].starts_with("call:") and events[i].ends_with(needle.substring(5, needle.byte_len()))):
+            return i
+        i = i + 1
+    -1
+
+fn prev_has_before(events: [text], needle: text, limit_idx: i64) -> bool:
+    var i = 0
+    while i < limit_idx and i < events.len():
+        if events[i] == needle:
+            return true
+        i = i + 1
+    false
+
+describe "Decision 49 prevention: dict keys, compound ops, and sibling mutating methods":
+    it "pins module-level dict key K before argument runs in interpreter and MIR":
+        val src = """var K = "a"
+fn bump_key(d: i64) -> i64:
+    K = "b"
+    d + 10
+pub fn answer(k: i64) -> i64:
+    K = "a"
+    var m: Dict<text, [i64]> = {"a": [1], "b": [2]}
+    m[K].push(bump_key(k))
+    m["a"].len() * 100 + m["b"].len() * 10 + (if K == "b": 1 else: 0)
+fn main() -> i64:
+    answer(0)
+"""
+        expect(run_prev_interp(src)).to_equal("int:211")
+        val audit = prev_mir_audit(src, "answer")
+        expect(audit.errors.join("; ")).to_equal("")
+        val call_bump = prev_find_idx(audit.events, "call:bump_key")
+        val dget_after = prev_find_after(audit.events, "call:rt_dict_get", call_bump)
+        val push_after = prev_find_after(audit.events, "call:rt_array_push", dget_after)
+        val dset_after = prev_find_after(audit.events, "call:rt_dict_set", push_after)
+        expect(call_bump >= 0).to_equal(true)
+        expect(prev_has_before(audit.events, "call:rt_dict_get", call_bump)).to_equal(false)
+        expect(dget_after > call_bump).to_equal(true)
+        expect(push_after > dget_after).to_equal(true)
+        expect(dset_after > push_after).to_equal(true)
+
+    it "keeps dict replacement on h.d.remove(replace_dict(h)) in interpreter and MIR":
+        val src = """class Holder:
+    d: Dict<text, i64>
+fn replace_dict(h: Holder) -> text:
+    h.d = {"a": 1, "b": 2, "c": 3}
+    "a"
+pub fn answer() -> i64:
+    val h = Holder(d: {"a": 1})
+    h.d.remove(replace_dict(h))
+    h.d.len() * 10 + h.d["b"]
+fn main() -> i64:
+    answer()
+"""
+        expect(run_prev_interp(src)).to_equal("int:22")
+        val audit = prev_mir_audit(src, "answer")
+        expect(audit.errors.join("; ")).to_equal("")
+        val call_rep = prev_find_idx(audit.events, "call:replace_dict")
+        val get_after = prev_find_after(audit.events, "get_field:0", call_rep)
+        val rm_after = prev_find_after(audit.events, "call:rt_dict_remove", get_after)
+        expect(call_rep >= 0).to_equal(true)
+        expect(prev_has_before(audit.events, "get_field:0", call_rep)).to_equal(false)
+        expect(get_after > call_rep).to_equal(true)
+        expect(rm_after > get_after).to_equal(true)
+
+    it "keeps h.xs replacement on insert, remove, and extend in interpreter and MIR":
+        val src_insert = """class Holder:
+    xs: [i64]
+fn rep_ins(h: Holder) -> i64:
+    h.xs = [40, 41]
+    9
+pub fn answer() -> i64:
+    val h = Holder(xs: [1])
+    h.xs.insert(0, rep_ins(h))
+    h.xs.len() * 100 + h.xs[0] * 10 + h.xs[1]
+fn main() -> i64:
+    answer()
+"""
+        expect(run_prev_interp(src_insert)).to_equal("int:430")
+        val audit_ins = prev_mir_audit(src_insert, "answer")
+        expect(audit_ins.errors.join("; ")).to_equal("")
+        val call_ins = prev_find_idx(audit_ins.events, "call:rep_ins")
+        val get_ins = prev_find_after(audit_ins.events, "get_field:0", call_ins)
+        expect(call_ins >= 0).to_equal(true)
+        expect(prev_has_before(audit_ins.events, "get_field:0", call_ins)).to_equal(false)
+        expect(get_ins > call_ins).to_equal(true)
+
+        val src_remove = """class Holder:
+    xs: [i64]
+fn rep_rm(h: Holder) -> i64:
+    h.xs = [40, 41, 42]
+    1
+pub fn answer() -> i64:
+    val h = Holder(xs: [1, 2])
+    val gone = h.xs.remove(rep_rm(h))
+    h.xs.len() * 100 + gone
+fn main() -> i64:
+    answer()
+"""
+        expect(run_prev_interp(src_remove)).to_equal("int:241")
+        val audit_rm = prev_mir_audit(src_remove, "answer")
+        expect(audit_rm.errors.join("; ")).to_equal("")
+        val call_rm = prev_find_idx(audit_rm.events, "call:rep_rm")
+        val get_rm = prev_find_after(audit_rm.events, "get_field:0", call_rm)
+        val rt_rm = prev_find_after(audit_rm.events, "call:rt_array_remove", get_rm)
+        expect(call_rm >= 0).to_equal(true)
+        expect(prev_has_before(audit_rm.events, "get_field:0", call_rm)).to_equal(false)
+        expect(get_rm > call_rm).to_equal(true)
+        expect(rt_rm > get_rm).to_equal(true)
+
+        val src_extend = """class Holder:
+    xs: [i64]
+fn rep_ext(h: Holder) -> [i64]:
+    h.xs = [40, 41]
+    [42]
+pub fn answer() -> i64:
+    val h = Holder(xs: [1])
+    h.xs.extend(rep_ext(h))
+    h.xs.len() * 1000 + h.xs[0] + h.xs[1] + h.xs[2]
+fn main() -> i64:
+    answer()
+"""
+        expect(run_prev_interp(src_extend)).to_equal("int:3123")
+        val audit_ext = prev_mir_audit(src_extend, "answer")
+        expect(audit_ext.errors.join("; ")).to_equal("")
+        val call_ext = prev_find_idx(audit_ext.events, "call:rep_ext")
+        val get_ext = prev_find_after(audit_ext.events, "get_field:0", call_ext)
+        val rt_ext = prev_find_after(audit_ext.events, "call:rt_array_extend_i64", get_ext)
+        expect(call_ext >= 0).to_equal(true)
+        expect(prev_has_before(audit_ext.events, "get_field:0", call_ext)).to_equal(false)
+        expect(get_ext > call_ext).to_equal(true)
+        expect(rt_ext > get_ext).to_equal(true)
+
+    it "applies Decision 49 to compound assignments PLACE op= value in interpreter and MIR":
+        val src_idx = """var G = 0
+fn bump() -> i64:
+    G = G + 1
+    10
+pub fn answer() -> i64:
+    G = 0
+    var xs: [i64] = [1, 2]
+    xs[G] += bump()
+    xs[0] * 100 + xs[1] * 10 + G
+fn main() -> i64:
+    answer()
+"""
+        expect(run_prev_interp(src_idx)).to_equal("int:1121")
+        val audit_idx = prev_mir_audit(src_idx, "answer")
+        expect(audit_idx.errors.join("; ")).to_equal("")
+        val call_bump = prev_find_idx(audit_idx.events, "call:bump")
+        val check_after = prev_find_after(audit_idx.events, "intrinsic:index_check", call_bump)
+        val get_after = prev_find_after(audit_idx.events, "call:rt_array_get", check_after)
+        val set_after = prev_find_after(audit_idx.events, "call:rt_array_set", get_after)
+        expect(call_bump >= 0).to_equal(true)
+        expect(prev_has_before(audit_idx.events, "call:rt_array_get", call_bump)).to_equal(false)
+        expect(check_after > call_bump).to_equal(true)
+        expect(get_after > check_after).to_equal(true)
+        expect(set_after > get_after).to_equal(true)
+
+        val src_dict = """var K = "a"
+fn bump_k() -> i64:
+    K = "b"
+    10
+pub fn answer() -> i64:
+    K = "a"
+    var d: Dict<text, i64> = {"a": 1, "b": 2}
+    d[K] += bump_k()
+    d["a"] * 100 + d["b"] * 10 + (if K == "b": 1 else: 0)
+fn main() -> i64:
+    answer()
+"""
+        expect(run_prev_interp(src_dict)).to_equal("int:1121")
+
+        val src_field = """class Box:
+    n: i64
+fn replace_n(b: Box) -> i64:
+    b.n = 40
+    2
+pub fn answer() -> i64:
+    val b = Box(n: 1)
+    b.n += replace_n(b)
+    b.n
+fn main() -> i64:
+    answer()
+"""
+        expect(run_prev_interp(src_field)).to_equal("int:42")
+        val audit_f = prev_mir_audit(src_field, "answer")
+        expect(audit_f.errors.join("; ")).to_equal("")
+        val call_rn = prev_find_idx(audit_f.events, "call:replace_n")
+        val gf_after = prev_find_after(audit_f.events, "get_field:0", call_rn)
+        val sf_after = prev_find_after(audit_f.events, "set_field:0", gf_after)
+        expect(call_rn >= 0).to_equal(true)
+        expect(prev_has_before(audit_f.events, "get_field:0", call_rn)).to_equal(false)
+        expect(gf_after > call_rn).to_equal(true)
+        expect(sf_after > gf_after).to_equal(true)
+
+        val src_oob = """var ROWS: [i64] = []
+fn drop_last() -> i64:
+    ROWS.pop()
+    10
+pub fn answer() -> i64:
+    ROWS = [1, 2]
+    ROWS[1] += drop_last()
+    ROWS[0]
+fn main() -> i64:
+    answer()
+"""
+        val oob_res = run_prev_interp(src_oob)
+        expect(oob_res).to_contain("err:")
+        expect(oob_res).to_contain("out of bounds")
+
+    it "handles nested place h.rows[G].push(...) and zero-arg OOB pop bounds check":
+        val src_nested = """var G = 0
+class Grid:
+    rows: [[i64]]
+fn replace_and_bump(g: Grid) -> i64:
+    g.rows = [[40, 41], [50]]
+    G = 1
+    2
+pub fn answer() -> i64:
+    G = 0
+    val g = Grid(rows: [[1], [2]])
+    g.rows[G].push(replace_and_bump(g))
+    g.rows[0].len() * 1000 + g.rows[0][0] + g.rows[0][1] + g.rows[0][2] + G * 10000
+fn main() -> i64:
+    answer()
+"""
+        expect(run_prev_interp(src_nested)).to_equal("int:13083")
+        val audit_nested = prev_mir_audit(src_nested, "answer")
+        expect(audit_nested.errors.join("; ")).to_equal("")
+        val call_rab = prev_find_idx(audit_nested.events, "call:replace_and_bump")
+        val check_after = prev_find_after(audit_nested.events, "intrinsic:index_check", call_rab)
+        val get_after = prev_find_after(audit_nested.events, "call:rt_array_get", check_after)
+        val push_after = prev_find_after(audit_nested.events, "call:rt_array_push", get_after)
+        expect(call_rab >= 0).to_equal(true)
+        expect(prev_has_before(audit_nested.events, "call:rt_array_get", call_rab)).to_equal(false)
+        expect(check_after > call_rab).to_equal(true)
+        expect(get_after > check_after).to_equal(true)
+        expect(push_after > get_after).to_equal(true)
+
+        val src_pop_oob = """var ROWS: [[i64]] = []
+pub fn answer() -> i64:
+    ROWS = [[1]]
+    ROWS[99].pop()
+    ROWS.len()
+fn main() -> i64:
+    answer()
+"""
+        val pop_res = run_prev_interp(src_pop_oob)
+        expect(pop_res).to_contain("err:")
+        expect(pop_res).to_contain("out of bounds")
+        val audit_pop = prev_mir_audit(src_pop_oob, "answer")
+        expect(audit_pop.errors.join("; ")).to_equal("")
+        val pop_check = prev_find_idx(audit_pop.events, "intrinsic:index_check")
+        val pop_get = prev_find_after(audit_pop.events, "call:rt_array_get", pop_check)
+        expect(pop_check >= 0).to_equal(true)
+        expect(pop_get > pop_check).to_equal(true)
+
+    it "reads mutated field target after arg for user me method h.child.inc(replace_child(h))":
+        val src_user = """class Counter:
+    n: i64
+    me inc(d: i64) -> i64:
+        self.n = self.n + d
+        self.n
+class Wrap:
+    child: Counter
+fn replace_child(w: Wrap) -> i64:
+    w.child = Counter(n: 40)
+    2
+pub fn answer() -> i64:
+    val w = Wrap(child: Counter(n: 1))
+    w.child.inc(replace_child(w))
+    w.child.n
+fn main() -> i64:
+    answer()
+"""
+        expect(run_prev_interp(src_user)).to_equal("int:42")
+        val audit_user = prev_mir_audit(src_user, "answer")
+        expect(audit_user.errors.join("; ")).to_equal("")
+        val call_rc = prev_find_idx(audit_user.events, "call:replace_child")
+        val get_after = prev_find_after(audit_user.events, "get_field:0", call_rc)
+        expect(call_rc >= 0).to_equal(true)
+        expect(prev_has_before(audit_user.events, "get_field:0", call_rc)).to_equal(false)
+        expect(get_after > call_rc).to_equal(true)

@@ -87,7 +87,7 @@ pub fn windows_credman_available_v1() -> bool:
 # Store an ASCII secret payload as a generic credential in Windows Credential Manager.
 @allow(primitive_api)  # reason: Win64 CredMan ABI shim taking target/user/secret text
 pub fn windows_credman_store_generic_v1(target: text, username: text, secret: text) -> bool:
-    if target == "" or secret == "":
+    if target == "" or secret == "" or target.contains("\0") or username.contains("\0"):
         return false
     var secret_bytes = crypto_text_to_bytes(secret)
     val blob_len = secret_bytes.len() as i64
@@ -139,7 +139,7 @@ pub fn windows_credman_store_generic_v1(target: text, username: text, secret: te
 # Read a generic credential secret from Windows Credential Manager.
 @allow(primitive_api)  # reason: Win64 CredMan ABI shim returning stored secret text or error
 pub fn windows_credman_load_generic_v1(target: text) -> Result<text, text>:
-    if target == "":
+    if target == "" or target.contains("\0"):
         return Err("target must not be empty")
     val lib = _credman_open_advapi32()
     if lib == 0:
@@ -166,7 +166,7 @@ pub fn windows_credman_load_generic_v1(target: text) -> Result<text, text>:
             val blob_size = sec_u32_v1(cred_ptr + 32)
             val blob_ptr = sec_read_ptr_v1(cred_ptr + 40)
             if blob_size > 0 and blob_size <= CRED_MAX_SECRET_BYTES_V1 and blob_ptr != 0:
-                var decoded = ""
+                var parts: [text] = []
                 var valid_ascii = true
                 var i: i64 = 0
                 while i < blob_size:
@@ -174,11 +174,11 @@ pub fn windows_credman_load_generic_v1(target: text) -> Result<text, text>:
                     if b <= 0 or b > 127:
                         valid_ascii = false
                         break
-                    decoded = decoded + char_from_code(b)
+                    parts.push(char_from_code(b))
                     i = i + 1
                 _credman_zero_raw(blob_ptr, blob_size)
                 if valid_ascii:
-                    result = Ok(decoded)
+                    result = Ok(parts.join(""))
                 else:
                     result = Err("stored Windows credential payload is not valid ASCII")
             else:
@@ -193,7 +193,7 @@ pub fn windows_credman_load_generic_v1(target: text) -> Result<text, text>:
 # Delete a generic credential entry from Windows Credential Manager.
 @allow(primitive_api)  # reason: Win64 CredMan ABI shim returning deletion status bool
 pub fn windows_credman_delete_generic_v1(target: text) -> bool:
-    if target == "":
+    if target == "" or target.contains("\0"):
         return false
     val lib = _credman_open_advapi32()
     if lib == 0:

@@ -11,23 +11,32 @@ use os.kernel.types.task_types.{TaskId}
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.security.execution_context.{kernel_call_context_from_task, kernel_call_context_translate_filesystem_path}
 use os.kernel.ipc.ipc.{IpcManager}
-use os.kernel.memory.user_copy.{user_copyout_bytes, user_copyin_bytes_validated}
+use os.kernel.memory.user_copy.{user_copyout_bytes, user_copyin_bytes_validated, caller_range_readable, caller_range_writable}
+use os.kernel.memory.vmm_copy.{USER_COPYIN_MAX_BYTES}
 use os.kernel.text_checked.{kernel_text_checked, kernel_utf8_valid}
 # TEMP DIAG (lane-C1 bring-up): stage markers in _handle_file_stat.
 extern fn serial_println(msg: text)
 use os.kernel.fd_io.{posix_close, posix_read, posix_write, posix_lseek, posix_write_for_task_observation_v1}
+use os.kernel.ipc.fs_error_number.{fs_error_number}
 use os.kernel.ipc.syscall_shared.{MAX_BINARY_PATH_LEN, _is_userspace_range}
+use os.kernel.ipc.syscall_notif.{notification_unblock_woken, notification_wait_and_retry}
+use os.kernel.errno.{ERESTART}
 use os.kernel.fd_table.{
-    fd_alloc, fd_set, fd_get_type, fd_activate_task,
-    O_WRONLY, O_RDWR, O_CREAT, O_EXCL, FD_TYPE_FAT32
+    fd_alloc, fd_can_open, fd_close, fd_set, fd_get_type, fd_activate_task, fd_poll_notification, fd_is_valid, fd_may_read, fd_may_write,
+    O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, FD_TYPE_FAT32,
+    FD_TYPE_PIPE_READ, FD_TYPE_PIPE_WRITE, FD_TYPE_SOCKET, FD_TYPE_DEVICE, FD_TYPE_SERIAL
 }
 use os.kernel.fs.fat32.{
     fat32_mount_ready, fat32_mount_fs, fat32_mount_dev
 }
 use os.kernel.fs.fat32_atomic_replace.{fat32_atomic_replace_path_allowed}
 use os.kernel.fs.fat32_fd_table.{
-    fat32_fd_register, fat32_fd_clear, fat32_fd_read_into, fat32_fd_write_from, fat32_fd_sync
+    fat32_fd_register, fat32_fd_clear, fat32_fd_unlink, fat32_fd_rename, fat32_fd_atomic_replace,
+    fat32_fd_read_into, fat32_fd_write_from, fat32_fd_sync,
+    fat32_fd_unread_bytes, fat32_fd_is_registered, fat32_fd_file_size, fat32_fd_start_cluster,
+    fat32_fd_forget_contents
 }
+use os.kernel.types.capability_types.{path_is_reserved, path_listing_hides}
 use os.kernel.scheduler.server_data_namespace_owner.{
     ServerDataNamespaceOperationV1,
     server_data_namespace_path_is_managed_v1
@@ -39,6 +48,7 @@ use os.kernel.scheduler.server_data_namespace_owner.{
 
 val _FS_EPERM: i64 = -1
 val _FS_ENOENT: i64 = -2
+val _FS_EIO: i64 = -5
 val _FS_EBADF: i64 = -9
 val _FS_EACCES: i64 = -13
 val _FS_EFAULT: i64 = -14
@@ -48,20 +58,6 @@ val _FS_ENOMEM: i64 = -12
 val _FS_ENOSYS: i64 = -38
 val _FS_ENAMETOOLONG: i64 = -36
 val _FS_EILSEQ: i64 = -84
-
-fn _fs_clamp_errno(e: i32) -> i64:
-    """Normalize an errno extracted from a Result payload for the SVC return.
-
-    aarch64 freestanding note (run-20260926_041028): the errno payload
-    extraction degrades on this lane (Err(-2) surfaced as +22 — a positive
-    value the guest's syscall wrappers read as "success", after which the
-    guest consumed uninitialized output and spun). is_err() is reliable;
-    pass an in-range negative value through untouched and fall back to
-    ENOENT (the dominant probe outcome) for anything else.
-    """
-    if e <= 0 and e >= -4095:
-        return e as i64
-    _FS_ENOENT
 
 pub enum ServerDataManagedGateDispositionV1:
     Unmanaged
@@ -248,9 +244,16 @@ pub fn path_resolve(task_id: u64, raw: [u8]) -> [u8]:
     """Resolve a user-supplied path against the task's cwd, then normalise."""
     if _path_is_absolute(raw):
         return _path_normalize(raw)
-    var joined = cwd_get(task_id)
-    joined.push(47u8)
+    # A list of its own: compiled code may share the one cwd_get returns with the
+    # table, and appending to it would change the task's working directory.
+    val cwd = cwd_get(task_id)
+    var joined: [u8] = []
     var i: u64 = 0
+    while i < cwd.len():
+        joined.push(cwd[i])
+        i = i + 1
+    joined.push(47u8)
+    i = 0
     while i < raw.len():
         joined.push(raw[i])
         i = i + 1
@@ -372,9 +375,19 @@ pub fn container_resolve_fs_path_for_task(
 fn _open_flags_want_create(flags: u32) -> bool:
     (flags & O_CREAT) != 0
 
-fn _open_permissions(flags: u32) -> text:
+pub fn _open_permissions(flags: u32) -> text:
+    """Permissions an open with these flags needs.
+
+    An exclusive create refuses a file that exists, so the program can read
+    back only what it wrote itself: that needs no read permission. LLVM opens
+    its temporary output files this way.
+    """
     val access = flags & 3u32
+    if access == O_RDWR and (flags & O_CREAT) != 0u32 and (flags & O_EXCL) != 0u32:
+        return "wc"
     var perms = if access == O_WRONLY: "w" else if access == O_RDWR: "rw" else: "r"
+    if (flags & O_TRUNC) != 0u32 and access != O_WRONLY and access != O_RDWR:
+        perms = perms + "w"
     if (flags & O_CREAT) != 0u32:
         perms = perms + "c"
     perms
@@ -383,7 +396,7 @@ fn _server_data_open_operation_v1(flags: u32) -> ServerDataNamespaceOperationV1:
     if (flags & O_CREAT) != 0u32:
         return ServerDataNamespaceOperationV1.Create
     val access = flags & 3u32
-    if access == O_WRONLY or access == O_RDWR:
+    if access == O_WRONLY or access == O_RDWR or (flags & O_TRUNC) != 0u32:
         return ServerDataNamespaceOperationV1.Write
     ServerDataNamespaceOperationV1.Read
 
@@ -412,33 +425,13 @@ fn _handle_file_open(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
     `fat32_fd_read_into`/`fat32_fd_write_from` — closing the gap this
     docstring used to describe.
     """
-    val path_ptr = args.arg0 as u64
-    val path_len = args.arg1 as u64
     val flags = args.arg2 as u32
-    if path_ptr == 0 or path_len == 0:
-        return SyscallResult(value: _FS_EINVAL)
-    if path_len > MAX_BINARY_PATH_LEN:
-        return SyscallResult(value: _FS_ENAMETOOLONG)
-    if not _is_userspace_range(path_ptr, path_len):
-        return SyscallResult(value: _FS_EFAULT)
     var sched = scheduler
     val current = sched.get_current()
-    val raw_copy = _fs_copy_user_bytes(path_ptr, path_len)
-    if raw_copy == nil:
-        return SyscallResult(value: _FS_EFAULT)
-    val raw = raw_copy.unwrap()
-    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
-        case Ok(p): p
-        case Err(_): return SyscallResult(value: _FS_EILSEQ)
-    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+    val resolved_path: text = match file_path_authorize_v1(
+        args.arg0 as u64, args.arg1 as u64, _open_permissions(flags), scheduler, ipc):
         case Ok(p): p
         case Err(e): return SyscallResult(value: e)
-    # Authorization and filesystem lookup consume this one kernel-owned
-    # canonical value. Never re-read the mutable userspace path between them.
-    var ipc_mgr = ipc
-    if not ipc_mgr.cap_manager.check_file_access(
-        current, resolved_path, _open_permissions(flags)):
-        return SyscallResult(value: _FS_EPERM)
     val managed = server_data_namespace_path_is_managed_v1(resolved_path)
     val namespace_authorized = managed and
         sched.server_data_namespace_authorize_current_managed_path_v1(
@@ -456,6 +449,8 @@ fn _handle_file_open(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
         # Honest: no boot path has published a mounted filesystem yet. Never
         # fabricate fd 0 (stdin) as a fake success.
         return SyscallResult(value: _FS_ENOSYS)
+    if not fd_can_open():
+        return SyscallResult(value: -24)            # before a new file is created
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
     var open_r = fs.open_at(dev, resolved_path)
@@ -469,8 +464,8 @@ fn _handle_file_open(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
         if _open_flags_want_create(flags):
             open_r = fs.create_at(dev, resolved_path)
         if open_r.is_err():
-            return SyscallResult(value: _fs_clamp_errno(open_r.unwrap_err()))
-    val handle = open_r.unwrap()
+            return SyscallResult(value: fs_error_number("open", open_r.unwrap_err(), _FS_ENOENT))
+    var handle = open_r.unwrap()
     val fd = fd_alloc()
     if fd < 0:
         return SyscallResult(value: fd as i64)
@@ -481,8 +476,125 @@ fn _handle_file_open(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
     val set_r = fd_set(fd, FD_TYPE_FAT32, flags, handle.start_cluster as u64)
     if set_r < 0:
         return SyscallResult(value: set_r as i64)
+    # After the last check that can refuse: a failed open changes nothing.
+    if (flags & O_TRUNC) != 0u32 and handle.start_cluster != 0u32:
+        val emptied = fs.truncate_empty(dev, handle)
+        if emptied.is_err():
+            fd_close(fd)
+            return SyscallResult(value: fs_error_number("truncate", emptied.unwrap_err(), _FS_EIO))
+        handle = emptied.unwrap()
+        fat32_fd_forget_contents(handle)
     fat32_fd_register(current.id, fd, handle)
     SyscallResult(value: fd as i64)
+
+fn _fs_copy_user_path_v1(path_ptr: u64, path_len: u64) -> Result<[u8], i64>:
+    """Copy a user path once, or say why it cannot be a path."""
+    if path_ptr == 0 or path_len == 0:
+        return Err(_FS_EINVAL)
+    if path_len > MAX_BINARY_PATH_LEN:
+        return Err(_FS_ENAMETOOLONG)
+    if not _is_userspace_range(path_ptr, path_len):
+        return Err(_FS_EFAULT)
+    val raw_copy = _fs_copy_user_bytes(path_ptr, path_len)
+    if raw_copy.is_none():
+        return Err(_FS_EFAULT)
+    Ok(raw_copy.unwrap())
+
+fn _fs_resolve_path_v1(raw: [u8], scheduler: Scheduler) -> Result<text, i64>:
+    """Return the canonical path that a kernel-owned copy names."""
+    var sched = scheduler
+    val current = sched.get_current()
+    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
+        case Ok(p): p
+        case Err(_): return Err(_FS_EILSEQ)
+    _container_enforce_fs_path(sched, current, raw, logical_path)
+
+pub fn file_path_authorize_v1(
+    path_ptr: u64, path_len: u64, perms: text, scheduler: Scheduler, ipc: IpcManager
+) -> Result<text, i64>:
+    """Copy a user path once and decide whether the calling task has `perms` on it.
+
+    Ok holds the canonical path that was authorized. Callers must look up that
+    path, never the user's string: a relative name resolves against the cwd.
+    Protected /srv/data paths still need their own namespace decision.
+    """
+    match _fs_copy_user_path_v1(path_ptr, path_len):
+        case Ok(raw): file_path_authorize_raw_v1(raw, perms, scheduler, ipc)
+        case Err(e): Err(e)
+
+pub fn file_path_authorize_raw_v1(
+    raw: [u8], perms: text, scheduler: Scheduler, ipc: IpcManager
+) -> Result<text, i64>:
+    """`file_path_authorize_v1` for a path the kernel has already copied."""
+    val resolved_path: text = match _fs_resolve_path_v1(raw, scheduler):
+        case Ok(p): p
+        case Err(e): return Err(e)
+    # Authorization and filesystem lookup consume this one kernel-owned
+    # canonical value. Never re-read the mutable userspace path between them.
+    var ipc_mgr = ipc
+    if not ipc_mgr.cap_manager.check_file_access(scheduler.get_current(), resolved_path, perms):
+        # In the secret tree every answer is "missing": nobody learns what is there.
+        return Err(if path_is_reserved(resolved_path): _FS_ENOENT else: _FS_EPERM)
+    Ok(resolved_path)
+
+pub fn file_path_inspect_v1(
+    path_ptr: u64, path_len: u64, scheduler: Scheduler, ipc: IpcManager
+) -> Result<text, i64>:
+    """Copy a user path once and decide whether the calling task may stat it.
+
+    A refusal is ENOENT, not EPERM: it does not reveal that the file exists,
+    and compilers read any other error as "exists but broken". /srv/data has no
+    namespace dispatcher for stat, so it is refused for everyone.
+    """
+    match _fs_copy_user_path_v1(path_ptr, path_len):
+        case Ok(raw): file_path_inspect_raw_v1(raw, scheduler, ipc)
+        case Err(e): Err(e)
+
+pub fn file_path_inspect_raw_v1(
+    raw: [u8], scheduler: Scheduler, ipc: IpcManager
+) -> Result<text, i64>:
+    """`file_path_inspect_v1` for a path the kernel has already copied."""
+    val resolved_path: text = match _fs_resolve_path_v1(raw, scheduler):
+        case Ok(p): p
+        case Err(e): return Err(e)
+    if server_data_namespace_path_is_managed_v1(resolved_path):
+        return Err(_FS_ENOENT)
+    var ipc_mgr = ipc
+    if not ipc_mgr.cap_manager.check_file_inspect(scheduler.get_current(), resolved_path):
+        return Err(_FS_ENOENT)
+    Ok(resolved_path)
+
+fn _fs_authorize_unmanaged_v1(
+    args: SyscallArgs, perms: text, scheduler: Scheduler, ipc: IpcManager
+) -> Result<text, i64>:
+    """Authorize arg0/arg1 for a call that no /srv/data dispatcher serves."""
+    val resolved_path: text = match file_path_authorize_v1(
+        args.arg0 as u64, args.arg1 as u64, perms, scheduler, ipc):
+        case Ok(p): p
+        case Err(e): return Err(e)
+    if server_data_namespace_path_is_managed_v1(resolved_path):
+        return Err(_FS_EPERM)
+    Ok(resolved_path)
+
+pub fn file_transfer_bytes_v1(count: u64, available: u64) -> u64:
+    """The bytes one read or write moves; more is a short count, not an error.
+
+    The kernel allocates this many bytes, so `count` alone, which is a number
+    of the user program, never decides it.
+    """
+    var bytes = count
+    if bytes > USER_COPYIN_MAX_BYTES:
+        bytes = USER_COPYIN_MAX_BYTES
+    if bytes > available:
+        bytes = available
+    bytes
+
+fn _finish_transfer(result: i64, fd: i32, events: i16, scheduler: Scheduler) -> SyscallResult:
+    """Wake the tasks this transfer made ready; block the caller if it must wait."""
+    notification_unblock_woken(scheduler)
+    if result == 0 - ERESTART as i64:
+        notification_wait_and_retry(scheduler, fd_poll_notification(fd, events))
+    SyscallResult(value: result)
 
 fn _handle_file_read(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
     """Read from a file descriptor through the active POSIX fd backend.
@@ -490,7 +602,7 @@ fn _handle_file_read(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
     Args:
       arg0: file descriptor
       arg1: buffer pointer (userspace)
-      arg2: byte count to read
+      arg2: byte count to read; at most 1 MiB is read in one call
 
     UPDATE 2026-08-06 (this lane): a FD_TYPE_FAT32 fd (allocated by
     _handle_file_open above) is routed to
@@ -507,16 +619,19 @@ fn _handle_file_read(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
     if not _is_userspace_range(buf_ptr, count):
         return SyscallResult(value: -14)
     if fd_get_type(fd) == FD_TYPE_FAT32:
+        if not fd_may_read(fd):
+            return SyscallResult(value: -9)
         var sched = scheduler
         val current = sched.get_current()
+        val wanted = file_transfer_bytes_v1(count, fat32_fd_unread_bytes(current.id, fd))
         var buf: [u8] = []
         var i: u64 = 0
-        while i < count:
+        while i < wanted:
             buf.push(0u8)
             i = i + 1
         val read_r = fat32_fd_read_into(current.id, fd, buf)
         if read_r.is_err():
-            return SyscallResult(value: _fs_clamp_errno(read_r.unwrap_err()))
+            return SyscallResult(value: fs_error_number("read", read_r.unwrap_err(), _FS_ENOENT))
         val n = read_r.unwrap()
         var output: [u8] = []
         var w: u64 = 0
@@ -526,7 +641,9 @@ fn _handle_file_read(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
         if not _fs_copyout_exact(buf_ptr, output):
             return SyscallResult(value: _FS_EFAULT)
         return SyscallResult(value: n as i64)
-    SyscallResult(value: posix_read(fd, buf_ptr, count))
+    if not caller_range_writable(buf_ptr, count):
+        return SyscallResult(value: _FS_EFAULT)
+    _finish_transfer(posix_read(fd, buf_ptr, count), fd, 1, scheduler)  # POLLIN
 
 fn _handle_file_write(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
     """Write to a file descriptor through the active POSIX fd backend.
@@ -534,7 +651,7 @@ fn _handle_file_write(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
     Args:
       arg0: file descriptor
       arg1: buffer pointer (userspace)
-      arg2: byte count to write
+      arg2: byte count to write; at most 1 MiB is written in one call
 
     UPDATE 2026-08-06 (this lane): a FD_TYPE_FAT32 fd is routed to
     `os.kernel.fs.fat32_fd_table.fat32_fd_write_from` — see
@@ -549,23 +666,27 @@ fn _handle_file_write(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
     if count == 0:
         return SyscallResult(value: 0)
     if fd_get_type(fd) == FD_TYPE_FAT32:
+        if not fd_may_write(fd):
+            return SyscallResult(value: -9)
         if not _is_userspace_range(buf_ptr, count):
             return SyscallResult(value: -14)
         var sched = scheduler
         val current = sched.get_current()
-        val copied = _fs_copy_user_bytes(buf_ptr, count)
+        val copied = _fs_copy_user_bytes(buf_ptr, file_transfer_bytes_v1(count, count))
         if copied == nil:
             return SyscallResult(value: _FS_EFAULT)
         val bytes = copied.unwrap()
         val write_r = fat32_fd_write_from(current.id, fd, bytes)
         if write_r.is_err():
-            return SyscallResult(value: _fs_clamp_errno(write_r.unwrap_err()))
+            return SyscallResult(value: fs_error_number("write", write_r.unwrap_err(), _FS_ENOENT))
         return SyscallResult(value: write_r.unwrap() as i64)
     if not _is_userspace_range(buf_ptr, count):
         return SyscallResult(value: -14)
+    if not caller_range_readable(buf_ptr, count):
+        return SyscallResult(value: _FS_EFAULT)
     var sched = scheduler
     val current = sched.get_current()
-    SyscallResult(value: posix_write_for_task_observation_v1(fd, buf_ptr, count, current.id))
+    _finish_transfer(posix_write_for_task_observation_v1(fd, buf_ptr, count, current.id), fd, 4, scheduler)  # POLLOUT
 
 fn _handle_file_close(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
     """Close a file descriptor through the POSIX fd owner.
@@ -583,7 +704,9 @@ fn _handle_file_close(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
     val current = sched.get_current()
     fd_activate_task(current.id)
     fat32_fd_clear(current.id, fd)
-    SyscallResult(value: posix_close(fd) as i64)
+    val closed = posix_close(fd)
+    notification_unblock_woken(scheduler)
+    SyscallResult(value: closed as i64)
 
 fn _handle_file_sync(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
     """Flush a caller-owned FAT32 descriptor through the block-device cache."""
@@ -594,7 +717,7 @@ fn _handle_file_sync(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
     val current = sched.get_current()
     val synced = fat32_fd_sync(current.id, fd)
     if synced.is_err():
-        return SyscallResult(value: synced.unwrap_err() as i64)
+        return SyscallResult(value: fs_error_number("fsync", synced.unwrap_err(), _FS_EIO))
     SyscallResult(value: 0)
 
 # -- struct stat layout (src/os/libc/include/sys/stat.h, natural x86_64
@@ -603,6 +726,7 @@ fn _handle_file_sync(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
 #    blksize_t/blkcnt_t i64 @56/@64, then POSIX.1-2008 timespec
 #    st_atim/st_mtim/st_ctim {tv_sec i64, tv_nsec i64} @72/@88/@104.
 #    120 bytes total, inside the 128-byte caller buffer. tv_nsec stays 0.
+val _STAT_OFF_INO: u64 = 8
 val _STAT_OFF_MODE: u64 = 16
 val _STAT_OFF_NLINK: u64 = 24
 val _STAT_OFF_SIZE: u64 = 48
@@ -612,6 +736,9 @@ val _S_IFDIR: u32 = 0x4000  # 0040000 octal
 val _S_IFREG: u32 = 0x8000  # 0100000 octal
 val _MODE_DIR: u32 = _S_IFDIR | 0x1EDu32   # S_IFDIR | 0755
 val _MODE_REG: u32 = _S_IFREG | 0x1A4u32   # S_IFREG | 0644
+val _MODE_CHR: u32 = 0x2000u32 | 0x1B6u32  # S_IFCHR | 0666
+val _MODE_FIFO: u32 = 0x1000u32 | 0x180u32 # S_IFIFO | 0600
+val _MODE_SOCK: u32 = 0xC000u32 | 0x1B6u32 # S_IFSOCK | 0666
 
 fn _stat_patch_u32(mut buf: [u8], off: u64, v: u32):
     buf[off]     = (v & 0xFFu32).to_u8()
@@ -651,37 +778,24 @@ fn _handle_file_stat(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
     """Stat a file against the kernel-global mounted Fat32Filesystem.
 
     Args:
-      arg0: path pointer (userspace)
+      arg0: path pointer (userspace), or a file descriptor when arg3 is 1
       arg1: path length
       arg2: stat buffer pointer (userspace, ~128 bytes)
+      arg3: 1 for the descriptor form (fstat), 0 for the path form
 
     UPDATE 2026-08-06: real. Calls `Fat32Filesystem.stat_at`, builds a real
     `struct stat` byte image (mode/nlink/size/mtime; see layout note above),
     and publishes it through the architecture-selected user-copy owner.
     """
-    val path_ptr = args.arg0 as u64
-    val path_len = args.arg1 as u64
+    if args.arg3 == 1:
+        return _handle_descriptor_stat(args, scheduler)
     val stat_buf = args.arg2 as u64
-    if path_ptr == 0 or path_len == 0:
-        return SyscallResult(value: _FS_EINVAL)
-    if path_len > MAX_BINARY_PATH_LEN:
-        return SyscallResult(value: _FS_ENAMETOOLONG)
-    if not fat32_mount_ready():
-        return SyscallResult(value: _FS_ENOSYS)
-    var sched = scheduler
-    val current = sched.get_current()
-    val raw_copy = _fs_copy_user_bytes(path_ptr, path_len)
-    if raw_copy == nil:
-        serial_println("[kstat] copyin-nil")
-        return SyscallResult(value: _FS_EFAULT)
-    serial_println("[kstat] copyin-ok")
-    val raw = raw_copy.unwrap()
-    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
-        case Ok(p): p
-        case Err(_): return SyscallResult(value: _FS_EILSEQ)
-    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+    val resolved_path: text = match file_path_inspect_v1(
+        args.arg0 as u64, args.arg1 as u64, scheduler, ipc):
         case Ok(p): p
         case Err(e): return SyscallResult(value: e)
+    if not fat32_mount_ready():
+        return SyscallResult(value: _FS_ENOSYS)
     serial_println("[kstat] path-ok")
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
@@ -689,7 +803,7 @@ fn _handle_file_stat(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
     if stat_r.is_err():
         val raw_errno = stat_r.unwrap_err()
         serial_println("[kstat] errno={raw_errno} enoent={_FS_ENOENT}")
-        return SyscallResult(value: _fs_clamp_errno(raw_errno))
+        return SyscallResult(value: fs_error_number("stat", raw_errno, _FS_ENOENT))
     serial_println("[kstat] stat_at-ok")
     val st = stat_r.unwrap()
     val bytes = _stat_bytes(st.is_dir, st.size, st.mtime)
@@ -698,6 +812,44 @@ fn _handle_file_stat(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
         serial_println("[kstat] copyout-fail")
         return SyscallResult(value: _FS_EFAULT)
     serial_println("[kstat] done")
+    SyscallResult(value: 0)
+
+fn _handle_descriptor_stat(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """fstat(): describe a descriptor of the caller's own table.
+
+    The access mode does not matter. A FAT32 file reports its size and, as its
+    inode, its first cluster; its times are 0.
+    """
+    val fd = args.arg0 as i32
+    val stat_buf = args.arg2 as u64
+    if not _is_userspace_range(stat_buf, _STAT_SIZE):
+        return SyscallResult(value: _FS_EFAULT)
+    if not fd_is_valid(fd):
+        return SyscallResult(value: _FS_EBADF)
+    var mode = _MODE_REG
+    var size: u64 = 0
+    var ino: u64 = 0
+    val kind = fd_get_type(fd)
+    if kind == FD_TYPE_FAT32:
+        var sched = scheduler
+        val current = sched.get_current()
+        if not fat32_fd_is_registered(current.id, fd):
+            return SyscallResult(value: _FS_EBADF)
+        size = fat32_fd_file_size(current.id, fd)
+        ino = fat32_fd_start_cluster(current.id, fd)
+    elif kind == FD_TYPE_SERIAL or kind == FD_TYPE_DEVICE:
+        mode = _MODE_CHR
+    elif kind == FD_TYPE_PIPE_READ or kind == FD_TYPE_PIPE_WRITE:
+        mode = _MODE_FIFO
+    elif kind == FD_TYPE_SOCKET:
+        mode = _MODE_SOCK
+    else:
+        return SyscallResult(value: _FS_ENOSYS)
+    var bytes = _stat_bytes(false, size, 0)
+    _stat_patch_u32(bytes, _STAT_OFF_MODE, mode)
+    _stat_patch_u64(bytes, _STAT_OFF_INO, ino)
+    if not _fs_copyout_exact(stat_buf, bytes):
+        return SyscallResult(value: _FS_EFAULT)
     SyscallResult(value: 0)
 
 fn _handle_file_mkdir(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
@@ -712,31 +864,16 @@ fn _handle_file_mkdir(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
     UPDATE 2026-08-06: real, no longer ENOSYS-only. Calls
     `Fat32Filesystem.mkdir_at` (real cluster allocation + "." / ".." entries).
     """
-    val path_ptr = args.arg0 as u64
-    val path_len = args.arg1 as u64
-    if path_ptr == 0 or path_len == 0:
-        return SyscallResult(value: _FS_EINVAL)
-    if path_len > MAX_BINARY_PATH_LEN:
-        return SyscallResult(value: _FS_ENAMETOOLONG)
-    if not fat32_mount_ready():
-        return SyscallResult(value: _FS_ENOSYS)
-    var sched = scheduler
-    val current = sched.get_current()
-    val raw_copy = _fs_copy_user_bytes(path_ptr, path_len)
-    if raw_copy == nil:
-        return SyscallResult(value: _FS_EFAULT)
-    val raw = raw_copy.unwrap()
-    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
-        case Ok(p): p
-        case Err(_): return SyscallResult(value: _FS_EILSEQ)
-    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+    val resolved_path: text = match _fs_authorize_unmanaged_v1(args, "c", scheduler, ipc):
         case Ok(p): p
         case Err(e): return SyscallResult(value: e)
+    if not fat32_mount_ready():
+        return SyscallResult(value: _FS_ENOSYS)
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
     val mkdir_r = fs.mkdir_at(dev, resolved_path)
     if mkdir_r.is_err():
-        return SyscallResult(value: mkdir_r.unwrap_err() as i64)
+        return SyscallResult(value: fs_error_number("mkdir", mkdir_r.unwrap_err(), _FS_EIO))
     SyscallResult(value: 0)
 
 fn _readdir_names_to_nul_bytes(names: [text]) -> [u8]:
@@ -746,7 +883,7 @@ fn _readdir_names_to_nul_bytes(names: [text]) -> [u8]:
     while ni < names.len():
         val name = names[ni]
         var ci: u64 = 0
-        while ci < name.len():
+        while ci < name.byte_len():
             out.push(name.byte_at(ci))
             ci = ci + 1
         out.push(0u8)
@@ -772,34 +909,24 @@ fn _handle_file_readdir(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager
     Returns -ERANGE, not a silent truncation, when the encoded names do not
     fit in the caller's buffer.
     """
-    val path_ptr = args.arg0 as u64
-    val path_len = args.arg1 as u64
     val buf_ptr = args.arg2 as u64
     val buf_size = args.arg3 as u64
-    if path_ptr == 0 or path_len == 0 or buf_ptr == 0 or buf_size == 0:
+    if buf_ptr == 0 or buf_size == 0:
         return SyscallResult(value: _FS_EINVAL)
-    if path_len > MAX_BINARY_PATH_LEN:
-        return SyscallResult(value: _FS_ENAMETOOLONG)
-    if not fat32_mount_ready():
-        return SyscallResult(value: _FS_ENOSYS)
-    var sched = scheduler
-    val current = sched.get_current()
-    val raw_copy = _fs_copy_user_bytes(path_ptr, path_len)
-    if raw_copy == nil:
-        return SyscallResult(value: _FS_EFAULT)
-    val raw = raw_copy.unwrap()
-    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
-        case Ok(p): p
-        case Err(_): return SyscallResult(value: _FS_EILSEQ)
-    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+    val resolved_path: text = match _fs_authorize_unmanaged_v1(args, "r", scheduler, ipc):
         case Ok(p): p
         case Err(e): return SyscallResult(value: e)
+    if not fat32_mount_ready():
+        return SyscallResult(value: _FS_ENOSYS)
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
     val list_r = fs.readdir_at(dev, resolved_path)
     if list_r.is_err():
-        return SyscallResult(value: list_r.unwrap_err() as i64)
-    val names = list_r.unwrap()
+        return SyscallResult(value: fs_error_number("readdir", list_r.unwrap_err(), _FS_EIO))
+    var names: [text] = []
+    for name in list_r.unwrap():
+        if not path_listing_hides(resolved_path, name):
+            names.push(name)
     val encoded = _readdir_names_to_nul_bytes(names)
     if encoded.len() as u64 > buf_size:
         return SyscallResult(value: _FS_ERANGE)
@@ -811,34 +938,17 @@ fn _handle_file_unlink(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager)
     """Remove a file against the kernel-global mounted Fat32Filesystem.
 
     UPDATE 2026-08-06: real, no longer ENOSYS-only. Calls
-    `Fat32Filesystem.unlink_at`, which frees the file's whole FAT cluster
+    `fat32_fd_unlink`, which frees the file's whole FAT cluster
     chain before marking its directory entry 0xE5-deleted. Rejects a
     directory with -EISDIR (use rmdir for those)."""
-    val path_ptr = args.arg0 as u64
-    val path_len = args.arg1 as u64
-    if path_ptr == 0 or path_len == 0:
-        return SyscallResult(value: _FS_EINVAL)
-    if path_len > MAX_BINARY_PATH_LEN:
-        return SyscallResult(value: _FS_ENAMETOOLONG)
-    if not fat32_mount_ready():
-        return SyscallResult(value: _FS_ENOSYS)
-    var sched = scheduler
-    val current = sched.get_current()
-    val raw_copy = _fs_copy_user_bytes(path_ptr, path_len)
-    if raw_copy == nil:
-        return SyscallResult(value: _FS_EFAULT)
-    val raw = raw_copy.unwrap()
-    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
-        case Ok(p): p
-        case Err(_): return SyscallResult(value: _FS_EILSEQ)
-    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+    val resolved_path: text = match _fs_authorize_unmanaged_v1(args, "w", scheduler, ipc):
         case Ok(p): p
         case Err(e): return SyscallResult(value: e)
-    var fs = fat32_mount_fs()
-    val dev = fat32_mount_dev()
-    val unlink_r = fs.unlink_at(dev, resolved_path)
+    if not fat32_mount_ready():
+        return SyscallResult(value: _FS_ENOSYS)
+    val unlink_r = fat32_fd_unlink(resolved_path)
     if unlink_r.is_err():
-        return SyscallResult(value: unlink_r.unwrap_err() as i64)
+        return SyscallResult(value: fs_error_number("unlink", unlink_r.unwrap_err(), _FS_EIO))
     SyscallResult(value: 0)
 
 fn _handle_file_rename(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
@@ -852,42 +962,19 @@ fn _handle_file_rename(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager)
       arg3: new-path length
 
     UPDATE 2026-08-06: real, no longer ENOSYS-only. Calls
-    `Fat32Filesystem.rename_at`, which links a new directory entry (copying
-    only start_cluster/size — never the file's data) then marks the old
-    entry deleted; see that method's docstring for the honest, documented
-    non-atomicity of the two-step and the destination-exists (EEXIST, no
-    atomic replace) policy.
+    `fat32_fd_rename`. A file that has the new name is replaced,
+    and its data is freed when the last descriptor to it closes. What a power
+    cut can leave is in kernel/fs/_Fat32Filesystem/rename_transaction.spl.
     """
-    val old_ptr = args.arg0 as u64
-    val old_len = args.arg1 as u64
-    val new_ptr = args.arg2 as u64
-    val new_len = args.arg3 as u64
-    if old_ptr == 0 or old_len == 0 or new_ptr == 0 or new_len == 0:
-        return SyscallResult(value: _FS_EINVAL)
-    if old_len > MAX_BINARY_PATH_LEN or new_len > MAX_BINARY_PATH_LEN:
-        return SyscallResult(value: _FS_ENAMETOOLONG)
-    if not _is_userspace_range(old_ptr, old_len) or not _is_userspace_range(new_ptr, new_len):
-        return SyscallResult(value: _FS_EFAULT)
+    val old_resolved: text = match file_path_authorize_v1(
+        args.arg0 as u64, args.arg1 as u64, "w", scheduler, ipc):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
+    val new_resolved: text = match file_path_authorize_v1(
+        args.arg2 as u64, args.arg3 as u64, "wc", scheduler, ipc):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
     var sched = scheduler
-    val current = sched.get_current()
-    val old_copy = _fs_copy_user_bytes(old_ptr, old_len)
-    val new_copy = _fs_copy_user_bytes(new_ptr, new_len)
-    if old_copy == nil or new_copy == nil:
-        return SyscallResult(value: _FS_EFAULT)
-    val old_raw = old_copy.unwrap()
-    val new_raw = new_copy.unwrap()
-    val old_logical: text = match kernel_text_checked(path_resolve(current.id, old_raw)):
-        case Ok(p): p
-        case Err(_): return SyscallResult(value: _FS_EILSEQ)
-    val new_logical: text = match kernel_text_checked(path_resolve(current.id, new_raw)):
-        case Ok(p): p
-        case Err(_): return SyscallResult(value: _FS_EILSEQ)
-    val old_resolved: text = match _container_enforce_fs_path(sched, current, old_raw, old_logical):
-        case Ok(p): p
-        case Err(e): return SyscallResult(value: e)
-    val new_resolved: text = match _container_enforce_fs_path(sched, current, new_raw, new_logical):
-        case Ok(p): p
-        case Err(e): return SyscallResult(value: e)
     val managed = server_data_namespace_path_is_managed_v1(old_resolved) or
         server_data_namespace_path_is_managed_v1(new_resolved)
     val namespace_authorized = managed and
@@ -905,19 +992,17 @@ fn _handle_file_rename(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager)
         return SyscallResult(value: _FS_ENOSYS)
     if not fat32_mount_ready():
         return SyscallResult(value: _FS_ENOSYS)
-    var fs = fat32_mount_fs()
-    val dev = fat32_mount_dev()
     if fat32_atomic_replace_path_allowed(new_resolved):
         # The canonical database runtime performs temp write -> file sync ->
         # rename. Exact allowlisted destinations consume RecoverableReplaceV1;
         # there is no delete+rename or ordinary-rename fallback on failure.
-        val replace_r = fs.atomic_replace_at(dev, old_resolved, new_resolved)
+        val replace_r = fat32_fd_atomic_replace(old_resolved, new_resolved)
         if replace_r.is_err():
-            return SyscallResult(value: replace_r.unwrap_err() as i64)
+            return SyscallResult(value: fs_error_number("replace", replace_r.unwrap_err(), _FS_EIO))
     else:
-        val rename_r = fs.rename_at(dev, old_resolved, new_resolved)
+        val rename_r = fat32_fd_rename(old_resolved, new_resolved)
         if rename_r.is_err():
-            return SyscallResult(value: rename_r.unwrap_err() as i64)
+            return SyscallResult(value: fs_error_number("rename", rename_r.unwrap_err(), _FS_EIO))
     SyscallResult(value: 0)
 
 fn _handle_file_rmdir(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
@@ -926,31 +1011,16 @@ fn _handle_file_rmdir(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
     UPDATE 2026-08-06: real, no longer ENOSYS-only. Calls
     `Fat32Filesystem.rmdir_at`, which returns -ENOTEMPTY unless the directory
     holds only "." and ".." and -ENOTDIR on a file."""
-    val path_ptr = args.arg0 as u64
-    val path_len = args.arg1 as u64
-    if path_ptr == 0 or path_len == 0:
-        return SyscallResult(value: _FS_EINVAL)
-    if path_len > MAX_BINARY_PATH_LEN:
-        return SyscallResult(value: _FS_ENAMETOOLONG)
-    if not fat32_mount_ready():
-        return SyscallResult(value: _FS_ENOSYS)
-    var sched = scheduler
-    val current = sched.get_current()
-    val raw_copy = _fs_copy_user_bytes(path_ptr, path_len)
-    if raw_copy == nil:
-        return SyscallResult(value: _FS_EFAULT)
-    val raw = raw_copy.unwrap()
-    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
-        case Ok(p): p
-        case Err(_): return SyscallResult(value: _FS_EILSEQ)
-    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+    val resolved_path: text = match _fs_authorize_unmanaged_v1(args, "w", scheduler, ipc):
         case Ok(p): p
         case Err(e): return SyscallResult(value: e)
+    if not fat32_mount_ready():
+        return SyscallResult(value: _FS_ENOSYS)
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
     val rmdir_r = fs.rmdir_at(dev, resolved_path)
     if rmdir_r.is_err():
-        return SyscallResult(value: rmdir_r.unwrap_err() as i64)
+        return SyscallResult(value: fs_error_number("rmdir", rmdir_r.unwrap_err(), _FS_EIO))
     SyscallResult(value: 0)
 
 fn _handle_lseek(args: SyscallArgs) -> SyscallResult:

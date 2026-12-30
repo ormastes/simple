@@ -1,0 +1,35 @@
+# @covers src/lib/nogc_sync_mut/io/native_tool_authority_v1.spl
+"""
+# A self-hosted compiler builds with a tool list that names mold
+
+Reproducer for stage2_matrix_cg_modules_managed_tool_projection_invalid_2026_10_20.
+The Stage 2 tests hand the compiler a list of tools with path and digest. The
+linker in it resolves to mold, and seven src/app/_cg modules were refused. This
+spec writes such a list from the tools of the host and builds one of them.
+Set SIMPLE_NATIVE_COMPILER to a self-hosted compiler. The host needs mold and
+the LLVM tools on PATH.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+
+# Prints the exit code of the build, then its output. linker: a tool on PATH.
+fn build_with_linker(linker: text) -> text:
+    val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+    if compiler == "": return "SIMPLE_NATIVE_COMPILER is not set"
+    val script = "set -eu; unset SIMPLE_BINARY SIMPLE_MCDC_MODE; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; l=$d/tools; echo managed-native-tools-format=1 > $l; " +
+        "for n in INCLUDE LIB LIBPATH LIBRARY_PATH SIMPLE_WINDOWS_ABI SIMPLE_LINKER_FLAVOR; do echo \"managed-tool-env=$n|value=\" >> $l; export $n=; done; " +
+        "pin() \{ p=$(readlink -f \"$(command -v $2)\"); h=$(sha256sum $p); echo \"managed-tool=$1|path=$p|sha256=$\{h%% *\}\" >> $l; \}; " +
+        "pin cc clang; pin linker $2; pin ar llvm-ar; pin ranlib ranlib; pin llc llc; pin llvm-as llvm-as; pin opt opt; pin nm llvm-nm; " +
+        "h=$(sha256sum $l); r=0; SIMPLE_MANAGED_NATIVE_TOOLS=1 SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH=$l SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256=$\{h%% *\} " +
+        "$1 native-build --emit-object --backend llvm --source src/lib --entry-closure --entry src/app/_cg/f08/main.spl --cache-dir $d/cache --output $d/out.o > $d/log 2>&1 || r=$?; echo \"exit=$r\"; cat $d/log"
+    val (out, err, _) = process_run_timeout("sh", ["-c", script, "sh", compiler, linker], 900000)
+    out + err
+
+describe "native build with a sealed tool list":
+    it "accepts mold as the linker":
+        expect(build_with_linker("mold").starts_with("exit=0\n")).to_equal(true)
+
+    it "refuses a compiler in the place of the linker":
+        val result = build_with_linker("clang")
+        expect(result.starts_with("exit=1\n")).to_equal(true)
+        expect(result).to_contain("strict tool resolution failed")

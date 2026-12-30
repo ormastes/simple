@@ -320,3 +320,30 @@ describe "CSRF header and cookie helpers":
         val headers = [("Content-Type", "application/json")]
         val result = get_cookie_value(headers, "csrf_token")
         expect(result).to_equal("")
+
+describe "csrf_handler accepts only tokens it issued":
+    fn post_status(token: text, session_id: text) -> i64:
+        val request = _test_request("POST", "/transfer",
+            [("X-CSRF-Token", token), ("Cookie", "sid={session_id}; csrf_token={token}")])
+        match csrf_handler(request, _test_server_config(), _test_config()):
+            PhaseResult.Error(status, _): status
+            _: 0
+
+    it "rejects a matching header and cookie pair the server never minted":
+        # @req REQ-SSPEC-LIB
+        step("rejects a matching header and cookie pair the server never minted")
+        expect(post_status("x", "sess1")).to_equal(403)
+        expect(post_status("1000000.deadbeef", "sess1")).to_equal(403)
+
+    it "accepts a minted token for its own session only":
+        # @req REQ-SSPEC-LIB
+        step("accepts a minted token for its own session only")
+        val token = generate_csrf_token(_test_config(), "sess1")
+        expect(post_status(token, "sess1")).to_equal(0)
+        expect(post_status(token, "sess2")).to_equal(403)
+
+    it "signs with HMAC-SHA256 (openssl oracle)":
+        # @req REQ-SSPEC-LIB
+        step("signs with HMAC-SHA256 (openssl oracle)")
+        # printf '%s' "sess1|1000000" | openssl dgst -sha256 -hmac "test-secret-key-32bytes-min!!!!"
+        expect(generate_csrf_token_with_timestamp(_test_config(), "sess1", 1000000)).to_equal("1000000.7b2408feebdbcc44778154acb87597d7a01f272ff40ec999fe70d90e23014e08")

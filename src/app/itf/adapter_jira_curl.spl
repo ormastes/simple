@@ -55,6 +55,17 @@ fn _normalize_base(url: text) -> text:
 # argv builders (pure functions, exposed for unit tests)
 # ---------------------------------------------------------------------------
 
+fn _jira_has_ctl(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _jira_safe_segment(s: text) -> bool:
+    if s == "" or s.starts_with("-") or s.starts_with("."):
+        return false
+    if _jira_has_ctl(s):
+        return false
+    not (s.contains("/") or s.contains("\\") or s.contains("..") or
+        s.contains("?") or s.contains("#"))
+
 fn _build_curl_argv_get(auth: text, url: text) -> [text]:
     """Build argv for an authenticated GET that appends the HTTP status code."""
     [
@@ -62,6 +73,7 @@ fn _build_curl_argv_get(auth: text, url: text) -> [text]:
         "-H", "Authorization: {auth}",
         "-H", "Accept: application/json",
         "-w", "\n%\{http_code\}",
+        "--",
         url,
     ]
 
@@ -76,6 +88,7 @@ fn _build_curl_argv_post(auth: text, url: text, body: text) -> [text]:
         "-H", "Content-Type: application/json",
         "-d", body,
         "-w", "\n%\{http_code\}",
+        "--",
         url,
     ]
 
@@ -89,6 +102,7 @@ fn _build_curl_argv_download(auth: text, url: text, dest_path: text) -> [text]:
         "-H", "Accept: application/octet-stream",
         "-o", dest_path,
         "-w", "%\{http_code\}",
+        "--",
         url,
     ]
 
@@ -240,9 +254,13 @@ fn jira_curl_view_issue(client: JiraClient, issue_key: text) -> (bool, JiraIssue
     Returns: (success, issue, raw_body).
     """
     val empty = JiraIssue(key: "", summary: "", status: "", assignee: "", issue_type: "", priority: "", description: "")
+    if not _jira_safe_segment(issue_key):
+        return (false, empty, "invalid issue key")
     val auth = client.auth_header()
     if auth == "":
         return (false, empty, "missing email or api_token")
+    if _jira_has_ctl(auth) or _jira_has_ctl(client.base_url):
+        return (false, empty, "invalid control character in request")
 
     val base = _normalize_base(client.base_url)
     val fields = "summary,status,issuetype,priority,assignee,description"
@@ -274,6 +292,8 @@ fn jira_curl_search(client: JiraClient, jql: text, fields: text, limit: i64) -> 
     val auth = client.auth_header()
     if auth == "":
         return (false, [], "missing email or api_token")
+    if _jira_has_ctl(auth) or _jira_has_ctl(client.base_url):
+        return (false, [], "invalid control character in request")
 
     val base = _normalize_base(client.base_url)
     val url = "{base}/rest/api/3/search/jql"
@@ -341,6 +361,8 @@ fn jira_curl_create_issue(
     val auth = client.auth_header()
     if auth == "":
         return (false, empty, "missing email or api_token")
+    if _jira_has_ctl(auth) or _jira_has_ctl(client.base_url):
+        return (false, empty, "invalid control character in request")
 
     val base = _normalize_base(client.base_url)
     val url = "{base}/rest/api/3/issue"
@@ -389,6 +411,10 @@ fn jira_curl_get_attachment(client: JiraClient, attachment_id: text, dest_path: 
     val auth = client.auth_header()
     if auth == "":
         return (false, "missing email or api_token")
+    if not _jira_safe_segment(attachment_id):
+        return (false, "invalid attachment id")
+    if dest_path == "" or _jira_has_ctl(dest_path) or _jira_has_ctl(auth) or _jira_has_ctl(client.base_url):
+        return (false, "invalid download argument")
 
     val base = _normalize_base(client.base_url)
     val url = "{base}/rest/api/3/attachment/content/{attachment_id}"

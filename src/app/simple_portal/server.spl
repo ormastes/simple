@@ -1,11 +1,15 @@
 # simple_portal hosted/filesystem server
 
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.common.net.http_core.{body_decision}
 use std.http_server.response.{
     build_html, build_json, build_text, serialize_response
 }
 use std.http_server.types.{HttpResponseData}
+use std.common.web.html_escape.{html_escape}
+use std.common.text_bytes.{text_to_bytes}
 use std.json.builder.{escape_json}
+use std.common.crypto.constant_time.{constant_time_compare}
 use std.common.crypto.sha256.{sha256_text}
 use app.simple_portal.content_db.{
     PortalContentDb, PortalPageRecord, PortalExampleRecord,
@@ -16,10 +20,18 @@ use app.simple_portal.content_db.{
 }
 
 use std.io_runtime.{file_exists, read_file_text_result}
-use std.io_runtime.{file_write}
+use std.io_runtime.{env_get, file_write}
 use std.nogc_sync_mut.io.dir_ops.{dir_create}
 
+val SIMPLE_PORTAL_MAX_HEADERS: i64 = 128
+val SIMPLE_PORTAL_MAX_HEADER_BYTES: i64 = 65536
+
 var g_simple_portal_run_seq: i64 = 0
+
+# This machine only, unless the operator names another address.
+fn _listen_host() -> text:
+    val configured = env_get("SIMPLE_PORTAL_HOST") ?? ""
+    if configured == "": "127.0.0.1" else: configured
 
 class SimplePortalServer:
     port: i32
@@ -49,7 +61,7 @@ class SimplePortalServer:
     fn start():
         print "Starting simple_portal on port {self.port}"
         print "Content root: {self.app_root}"
-        match TcpListener.bind("0.0.0.0:{self.port}"):
+        match TcpListener.bind("{_listen_host()}:{self.port}"):
             Err(e):
                 print "Failed to bind simple_portal: {e}"
             Ok(listener):
@@ -61,6 +73,9 @@ class SimplePortalServer:
                             print "Accept error: {e}"
 
     fn handle_connection(stream: TcpStream):
+        if stream.set_read_timeout(Some(15000)).is_err() or stream.set_write_timeout(Some(15000)).is_err():
+            val _ = stream.close()
+            return
         match stream.read_line_bounded(8192):
             Err(_):
                 val _ = stream.close()
@@ -69,22 +84,34 @@ class SimplePortalServer:
                 val method = parsed.0
                 val path = parsed.1
                 var headers = ""
-                var content_length = 0
+                var fields: [(text, text)] = []
+                var header_count: i64 = 0
+                var header_bytes: i64 = 0
                 loop:
                     match stream.read_line_bounded(8192):
                         Ok(header_line):
                             if header_line.trim() == "":
                                 break
+                            header_count = header_count + 1
+                            header_bytes = header_bytes + text_to_bytes(header_line).len() + 1
+                            if header_count > SIMPLE_PORTAL_MAX_HEADERS or header_bytes > SIMPLE_PORTAL_MAX_HEADER_BYTES:
+                                val _ = stream.write_text(self._error("Request headers too large", 431))
+                                val _ = stream.close()
+                                return
                             headers = headers + header_line + "\n"
-                            if header_line.lower().starts_with("content-length:"):
-                                val raw_len = header_line.split(":")
-                                if raw_len.length() >= 2:
-                                    content_length = (raw_len[1].trim().to_int() ?? 0)
+                            val colon = header_line.index_of(":")
+                            if colon > 0:
+                                fields.push((header_line.slice(0, colon), header_line.slice(colon + 1, header_line.byte_len()).trim()))
                         Err(_):
                             break
+                val framing = body_decision(fields, self.max_body_bytes.to_i32(), false)
+                if framing.0 != "":
+                    val _ = stream.write_text(self._error("The request body was refused.", framing.0.slice(0, 3).to_int() ?? 400))
+                    val _ = stream.close()
+                    return
                 var body = ""
-                if content_length > 0 and content_length <= self.max_body_bytes:
-                    match stream.read_bytes(content_length):
+                if framing.1 > 0:
+                    match stream.read_bytes(framing.1):
                         Ok(data):
                             body = data
                         Err(_):
@@ -107,7 +134,7 @@ class SimplePortalServer:
         if method != "GET" and method != "HEAD" and method != "POST":
             return self._method_not_allowed(clean_path)
 
-        if body.length() > self.max_body_bytes:
+        if body.byte_len() > self.max_body_bytes:
             return self._finalize(_build_error(413, "Request entity too large"), false, true)
 
         if clean_path.starts_with("/static/"):
@@ -336,7 +363,7 @@ fn _add_response_header(resp: HttpResponseData, name: text, value: text) -> Http
 fn _build_error(status: i64, message: text) -> HttpResponseData:
     val reason = _status_reason(status)
     val body = "<html><head><title>{status} {reason}</title></head>" +
-               "<body><h1>{status} {reason}</h1><p>{message}</p>" +
+               "<body><h1>{status} {reason}</h1><p>{html_escape(message)}</p>" +
                "<hr><p>SimpleServer</p></body></html>"
     HttpResponseData(
         status: status,
@@ -364,7 +391,9 @@ fn _status_reason(status: i64) -> text:
         404: "Not Found"
         405: "Method Not Allowed"
         413: "Request Entity Too Large"
+        431: "Request Header Fields Too Large"
         500: "Internal Server Error"
+        501: "Not Implemented"
         _: "Error"
 
 fn _parse_request_line(request_line: text) -> (text, text):
@@ -441,7 +470,7 @@ fn _authorized_run(headers: text, port: i32, run_token: text) -> bool:
     val origin_ok = origin == localhost_origin or origin == "app://simple_portal"
     if not origin_ok:
         return false
-    if token == "" or token != run_token:
+    if token == "" or not constant_time_compare(token, run_token):
         return false
     capability == "playground.run"
 
@@ -455,7 +484,8 @@ fn _body_kind(body: text) -> text:
 fn _execution_envelope(body: text, body_kind: text, audit_id: text) -> text:
     var runner = "client"
     if body.contains("\"mode\":\"sandbox\""):
-        runner = "simple run --sandbox"
+        # No sandboxed runner exists: nothing is run for this request.
+        runner = "none"
     var envelope = "{"
     envelope = envelope + "\"audit_id\":\"" + escape_json(audit_id) + "\","
     envelope = envelope + "\"accepted\":true,"

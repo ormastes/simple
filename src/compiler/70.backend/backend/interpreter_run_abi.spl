@@ -1,6 +1,6 @@
 # Narrow adapters for canonical runtime externs used by source run capture.
 use compiler.backend.interpreter_mapped_memory.{interp_map_rw, interp_unmap_rw, interp_mapped_write, interp_mapped_read}
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1, backend_value_tuple_v1, backend_dict_key_encode_v1}
+use compiler.backend.backend_types.{BackendError, BackendErrorKind, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1, backend_value_tuple_v1, backend_dict_key_encode_v1}
 use compiler.backend.interpreter_linked_sffi.{interpreter_try_call_linked_library}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use std.nogc_sync_mut.sffi.collection_capture.{
@@ -10,7 +10,10 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 }
 
 use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
-use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close, io_file_seek, io_file_read_all_binary}
+use std.nogc_sync_mut.sffi.bounded_bytes.{FOREIGN_BYTES_LIMIT, foreign_bytes_allocate, foreign_bytes_copy_in,
+    foreign_bytes_copy_out, foreign_bytes_release}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_atomic_write_mode, file_close, file_pread_fd, file_pwrite_fd, file_canonicalize, io_file_open, io_file_close, io_file_flush, io_file_seek, io_file_read_all_binary}
+use std.nogc_sync_mut.sffi.descriptor_write.{io_file_write, io_file_write_all}
 use std.sffi.system_env_core.{env_remove}
 use std.nogc_sync_mut.sffi.host_target_code.{get_host_target_code}
 use std.sffi.platform.{package_host_evidence_raw, platform_name_raw}
@@ -18,7 +21,8 @@ use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_walk_native}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
     dir_is_root_owned_no_follow, file_read_root_owned_no_follow_bounded_bytes,
     file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code,
-    file_publish_noreplace_raw}
+    file_publish_noreplace_raw, file_fsync, file_read_under_root_bytes,
+    file_hardlink as sffi_io_file_hardlink, file_clone_extents as sffi_io_file_clone_extents}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_raw, _process_run_bounded_raw, _process_run_timeout_raw,
     _process_is_running_raw, _process_kill_raw, _process_wait_raw,
     _process_spawn_async_direct_raw, _process_spawn_async_env_direct_raw,
@@ -36,10 +40,22 @@ use std.nogc_sync_mut.io.process_governor.{
     rt_atomic_int_new, rt_atomic_int_load, rt_atomic_int_compare_exchange,
     spl_thread_cpu_count
 }
+use std.nogc_sync_mut.sffi.host_heap.{heap_alloc_count, heap_array_capacity_bytes}
 use std.nogc_sync_mut.sffi.math.{random_i64_raw}
-use std.nogc_sync_mut.io.thread.{thread_native_current_id}
+use std.nogc_sync_mut.sffi.tcp.{
+    io_dns_lookup, io_dns_lookup_start, io_dns_lookup_poll, io_dns_lookup_cancel,
+    io_tcp_socket_create, io_tcp_bind, io_tcp_bind_fd, io_tcp_listen,
+    io_tcp_accept, io_tcp_accept_timeout, io_tcp_connect, io_tcp_connect_timeout,
+    io_tcp_connect_start, io_tcp_connect_poll,
+    io_tcp_read, io_tcp_read_line, io_tcp_drain_line, io_tcp_write,
+    io_tcp_write_text, io_tcp_flush, io_tcp_probe_peer, io_tcp_close,
+    io_tcp_local_addr, io_tcp_peer_addr, io_tcp_set_nodelay,
+    io_tcp_set_nonblocking, io_tcp_set_reuseaddr, io_tcp_set_reuseport,
+    io_tcp_set_read_timeout, io_tcp_set_write_timeout, io_tcp_shutdown
+}
+use std.nogc_sync_mut.io.thread.{thread_native_current_id, thread_native_yield}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
-use std.nogc_sync_mut.sffi.diag.{stdin_read_byte as diag_stdin_read_byte, stdin_read_char_raw as diag_stdin_read_char}
+use std.nogc_sync_mut.sffi.diag.{diag_print_raw, stdin_read_byte as diag_stdin_read_byte, stdin_read_char_raw as diag_stdin_read_char}
 use std.nogc_async_mut.io.time_ops.{time_sample_unix_micros_or_failure, time_sample_monotonic_nanos_or_failure, time_now_micros}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid_checked}
 use std.nogc_sync_mut.sffi.allocation_owner.{allocation_owner_key_v1}
@@ -55,10 +71,10 @@ use std.nogc_sync_mut.sffi.io.{file_size as sffi_io_file_size, file_delete as sf
     path_filename as sffi_io_path_filename, path_extension as sffi_io_path_extension,
     path_normalize as sffi_io_path_normalize}
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native, file_atomic_write_bytes_tagged_native}
-use std.nogc_sync_mut.io.file_bytes.{file_create_excl_raw, file_read_borrowed_bytes}
+use std.nogc_sync_mut.io.file_bytes.{file_atomic_write_last_error_raw, file_create_excl_raw, file_read_borrowed_bytes}
 use std.nogc_sync_mut.io_runtime.{rename_path as io_rename_path, thread_sleep as io_thread_sleep,
-    time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text,
-    host_path_native as io_host_path_native}
+    time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text}
+use std.nogc_sync_mut.fs.host_path.{host_path_native as io_host_path_native}
 use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw, env_get_unchecked, env_set_cwd_raw}
 use std.sffi.system_env_core.{env_get_i64 as sffi_env_get_i64}
 use std.common.crypto.crc32.{crc32}
@@ -236,9 +252,23 @@ fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?
         match args[1]:
             case Value.Int(v): open_mode = v
             case _: return Some(Err(BackendError.type_error("rt_io_file_open mode must be integer", None)))
-        if open_mode < 0 or open_mode > 3:
+        if open_mode < 0 or open_mode > 5:
             return Some(Err(BackendError.runtime_error("rt_io_file_open: invalid mode {open_mode}", None)))
-        return Some(Ok(Value.Int(io_file_open(open_path, open_mode))))
+        return Some(Ok(Value.Int(io_file_open(open_path + "", open_mode))))
+    if name == "rt_file_open":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_file_open takes (path, mode)", None)))
+        var open_path = ""
+        var open_mode: i64 = -1
+        match args[0]:
+            case Value.String(v): open_path = v
+            case _: return Some(Err(BackendError.type_error("rt_file_open path must be text", None)))
+        match args[1]:
+            case Value.Int(v): open_mode = v
+            case _: return Some(Err(BackendError.type_error("rt_file_open mode must be integer", None)))
+        if open_mode < 0 or open_mode > 3:
+            return Some(Ok(Value.Int(-1)))
+        return Some(Ok(Value.Int(file_open(open_path + "", open_mode as i32) as i64)))
     if name == "rt_io_file_seek":
         val ints = match interp_abi_ints(name, args, 3):
             case Ok(v): v
@@ -270,6 +300,12 @@ fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?
         if data_opt.is_none():
             return Some(Ok(backend_value_option_v1(None)))
         return Some(Ok(_interp_abi_byte_array(data_opt.unwrap())))
+    if name == "rt_io_file_flush":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error(name)
+        return Some(Ok(Value.Bool(io_file_flush(ints[0]))))
     if name == "rt_io_file_close":
         val ints = match interp_abi_ints(name, args, 1):
             case Ok(v): v
@@ -544,6 +580,135 @@ fn _interp_abi_bytes(v: Value) -> [u8]?:
                     case _: return None
         case _: return None
     Some(bytes)
+
+# `sffi/descriptor_write` copies a generic [u8] into an rt_alloc scratch buffer
+# and passes (fd, pointer, length) to the descriptor write. Interpreted arrays
+# have no native bytes, so its pointers are opaque handles into this table.
+# Only that owner is bound: other rt_alloc callers hand the address to native
+# code. Handles are never reused, so a stale one is reported.
+class InterpWriteScratch:
+    handle: i64
+    capacity: i64
+    bytes: [u8]
+
+var interp_write_scratch: [InterpWriteScratch] = []
+var interp_write_scratch_next: i64 = 4194304
+
+fn _interp_write_scratch_index(handle: i64) -> i64:
+    for i in 0..interp_write_scratch.len():
+        if interp_write_scratch[i].handle == handle: return i
+    -1
+
+# `rt_alloc` hands interpreted code a handle, not an address. These two let the
+# raw byte calls reach that buffer; both refuse what lies outside its capacity.
+fn _interp_scratch_store(handle: i64, offset: i64, value: i64) -> bool:
+    val index = _interp_write_scratch_index(handle)
+    if index < 0 or offset < 0 or offset >= interp_write_scratch[index].capacity:
+        return false
+    val target = interp_write_scratch[index]
+    while target.bytes.len() <= offset:
+        target.bytes.push(0u8)
+    target.bytes[offset] = (value & 255) as u8
+    true
+
+fn _interp_scratch_load(handle: i64, length: i64) -> [u8]?:
+    val index = _interp_write_scratch_index(handle)
+    if index < 0 or length < 0 or length > interp_write_scratch[index].bytes.len():
+        return None
+    Some(interp_write_scratch[index].bytes[0..length])
+
+fn _interp_fd_pwrite(fd: i64, handle: i64, length: i64, offset: i64) -> Result<i64, BackendError>:
+    """pwrite from a scratch buffer: bytes written, or a negative errno."""
+    if length == 0: return Ok(0)
+    if length > FOREIGN_BYTES_LIMIT: return Ok(-22)
+    val data = _interp_scratch_load(handle, length)
+    if data.is_none():
+        return Err(BackendError.runtime_error("rt_fd_pwrite: byte span (pointer {handle}, length {length}) is outside a live scratch buffer", None))
+    val address = foreign_bytes_copy_in(data.unwrap())
+    if address == 0: return Ok(-12)
+    val written = file_pwrite_fd(fd as i32, address, length, offset)
+    foreign_bytes_release(address)
+    Ok(written)
+
+fn _interp_fd_pread(fd: i64, handle: i64, length: i64, offset: i64) -> Result<i64, BackendError>:
+    """pread into a scratch buffer: bytes read, or a negative errno."""
+    if length == 0: return Ok(0)
+    if length > FOREIGN_BYTES_LIMIT: return Ok(-22)
+    val index = _interp_write_scratch_index(handle)
+    if index < 0 or length < 0 or length > interp_write_scratch[index].capacity:
+        return Err(BackendError.runtime_error("rt_fd_pread: byte span (pointer {handle}, length {length}) is outside a live scratch buffer", None))
+    val address = foreign_bytes_allocate(length)
+    if address == 0: return Ok(-12)
+    val received = file_pread_fd(fd as i32, address, length, offset)
+    val bytes = foreign_bytes_copy_out(address, received)
+    foreign_bytes_release(address)
+    var at: i64 = 0
+    for byte in bytes:
+        if not _interp_scratch_store(handle, at, byte as i64):
+            return Err(BackendError.runtime_error("rt_fd_pread: the scratch buffer is gone", None))
+        at = at + 1
+    Ok(received)
+
+fn interpreter_descriptor_write_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_array_bytes_basis_len":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_array_bytes_basis_len takes one argument", None)))
+        return Some(Ok(Value.Int(-1)))
+    if name == "rt_array_bytes_basis_ptr":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_array_bytes_basis_ptr takes one argument", None)))
+        return Some(Ok(Value.Int(0)))
+    if name == "rt_alloc":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] <= 0: return Some(Ok(Value.Int(0)))
+        val handle = interp_write_scratch_next
+        interp_write_scratch_next = handle + 1
+        interp_write_scratch.push(InterpWriteScratch(handle: handle, capacity: ints[0], bytes: []))
+        return Some(Ok(Value.Int(handle)))
+    if name == "rt_free":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] == 0: return Some(Ok(Value.Unit))
+        val index = _interp_write_scratch_index(ints[0])
+        if index < 0:
+            return Some(Err(BackendError.runtime_error("rt_free: {ints[0]} is not a live scratch buffer", None)))
+        interp_write_scratch.remove(index)
+        return Some(Ok(Value.Unit))
+    if name == "rt_array_bytes_copy_checked":
+        if args.len() != 3: return Some(Err(BackendError.runtime_error("rt_array_bytes_copy_checked takes 3 argument(s)", None)))
+        val ints = match interp_abi_ints(name, [args[1], args[2]], 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        # -22 (-EINVAL) is the runtime's own rejection value.
+        val bytes = _interp_abi_bytes(args[0]) ?? return Some(Ok(Value.Int(-22)))
+        if ints[1] < bytes.len(): return Some(Ok(Value.Int(-22)))
+        if bytes.len() == 0: return Some(Ok(Value.Int(0)))
+        val index = _interp_write_scratch_index(ints[0])
+        if index < 0 or bytes.len() > interp_write_scratch[index].capacity: return Some(Ok(Value.Int(-22)))
+        val target = interp_write_scratch[index]
+        interp_write_scratch[index] = InterpWriteScratch(handle: target.handle, capacity: target.capacity, bytes: bytes)
+        return Some(Ok(Value.Int(bytes.len())))
+    if name == "rt_io_file_write" or name == "rt_io_file_write_all":
+        val ints = match interp_abi_ints(name, args, 3):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error(name)
+        val address = ints[1]
+        val length = ints[2]
+        if length < 0 or (length > 0 and address == 0):
+            return Some(Err(BackendError.runtime_error("{name}: invalid byte span (pointer {address}, length {length})", None)))
+        var data: [u8] = []
+        if length > 0:
+            val index = _interp_write_scratch_index(address)
+            if index < 0 or length > interp_write_scratch[index].bytes.len():
+                return Some(Err(BackendError.runtime_error("{name}: byte span (pointer {address}, length {length}) is outside a live scratch buffer", None)))
+            data = interp_write_scratch[index].bytes
+            if length < data.len(): data = data[0..length]
+        if name == "rt_io_file_write":
+            return Some(Ok(Value.Int(io_file_write(ints[0], data))))
+        return Some(Ok(Value.Bool(io_file_write_all(ints[0], data))))
+    None
 
 # The runtime consumes real byte arrays. Interpreted array elements must be
 # unboxed and checked before crossing the runtime boundary.
@@ -919,7 +1084,9 @@ fn interpreter_payload_root_open_abi(args: [Value]) -> Result<Value, BackendErro
         rt_file_open_under_root_read_v1(values[0], values[1], values[2], values[3])
     Ok(Value.Int(handle))
 
+@unsafe(reason: "runtime-engine probe without arguments; true on the interpreters", capabilities: [ffi])
 extern fn rt_is_interpreter_runtime() -> bool
+@unsafe(reason: "runtime-engine probe without arguments; true on the JIT lane", capabilities: [ffi])
 extern fn rt_is_jit_runtime() -> bool
 
 @unsafe(reason: "open a regular file beneath an admitted immutable snapshot without following links; contract: 0 means the operation failed", capabilities: [ffi])
@@ -1135,7 +1302,7 @@ fn interpreter_file_view_abi(name: text, args: [Value]) -> Result<Value, Backend
         val ok = unsafe(capabilities: [ffi]):
             rt_file_view_prefetch_v1(desc.unwrap(), o.to_u64(), l.to_u64())
         return Some(Ok(Value.Bool(ok)))
-    val hosted_seed = rt_is_interpreter_runtime() or rt_is_jit_runtime()
+    val hosted_seed = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime() or rt_is_jit_runtime()
     if name == "rt_file_view_map_ro_open_v1":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error("rt_file_view_map_ro_open_v1 takes one argument", None)))
@@ -1303,12 +1470,429 @@ fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendErr
             case _: return Some(Err(BackendError.type_error("rt_env_set requires string key", None)))
     None
 
+# Monotonic, non-reused TCP socket handle table for interpreted programs.
+# Raw OS / host-runtime descriptors are never returned to interpreted code and
+# unowned descriptors (such as 0/1/2, stale handles, or 64-bit truncated values
+# like `(1 << 32) + 1`) are never forwarded to socket syscalls or `close(2)`.
+val INTERP_TCP_HANDLE_BASE: i64 = 6291456
+val INTERP_TCP_TIMEOUT_MAX_MS: i64 = 2147483647
+var _interp_tcp_os_fds: [i64] = []
+var _interp_tcp_open_flags: [bool] = []
+
+fn _interp_tcp_alloc_handle(os_fd: i64) -> i64:
+    if os_fd < 0:
+        return -1
+    val handle = INTERP_TCP_HANDLE_BASE + _interp_tcp_os_fds.len()
+    _interp_tcp_os_fds.push(os_fd)
+    _interp_tcp_open_flags.push(true)
+    handle
+
+fn _interp_tcp_slot(handle: i64) -> i64:
+    val idx = handle - INTERP_TCP_HANDLE_BASE
+    if idx < 0 or idx >= _interp_tcp_open_flags.len():
+        return -1
+    if not _interp_tcp_open_flags[idx]:
+        return -1
+    idx
+
+fn _interp_tcp_live_fd(handle: i64) -> i64:
+    val idx = _interp_tcp_slot(handle)
+    if idx < 0:
+        return -1
+    _interp_tcp_os_fds[idx]
+
+fn _interp_tcp_close_handle(handle: i64) -> bool:
+    val idx = _interp_tcp_slot(handle)
+    if idx < 0:
+        return false
+    val os_fd = _interp_tcp_os_fds[idx]
+    _interp_tcp_open_flags[idx] = false
+    _interp_tcp_os_fds[idx] = -1
+    io_tcp_close(os_fd)
+
+fn _interp_tcp_clamp_timeout_ms(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return 0
+    if timeout_ms > INTERP_TCP_TIMEOUT_MAX_MS:
+        return INTERP_TCP_TIMEOUT_MAX_MS
+    timeout_ms
+
+fn _interp_tcp_valid_port(port_str: text) -> bool:
+    val n = port_str.byte_len()
+    if n < 1 or n > 5:
+        return false
+    var port: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val ch = port_str.byte_at(i)
+        if ch < 48 or ch > 57:
+            return false
+        port = port * 10 + (ch as i64) - 48
+        i = i + 1
+    port >= 0 and port <= 65535
+
+fn _interp_tcp_valid_ipv4(ip: text) -> bool:
+    val parts = ip.split(".")
+    if parts.len() != 4:
+        return false
+    for part in parts:
+        val n = part.byte_len()
+        if n < 1 or n > 3:
+            return false
+        if n > 1 and part.byte_at(0) == 48:
+            return false
+        var octet: i64 = 0
+        var i: i64 = 0
+        while i < n:
+            val ch = part.byte_at(i)
+            if ch < 48 or ch > 57:
+                return false
+            octet = octet * 10 + (ch as i64) - 48
+            i = i + 1
+        if octet > 255:
+            return false
+    true
+
+fn _interp_tcp_valid_hex_group(group: text) -> bool:
+    val n = group.byte_len()
+    if n < 1 or n > 4:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val ch = group.byte_at(i)
+        val is_digit = ch >= 48 and ch <= 57
+        val is_upper = ch >= 65 and ch <= 70
+        val is_lower = ch >= 97 and ch <= 102
+        if not (is_digit or is_upper or is_lower):
+            return false
+        i = i + 1
+    true
+
+fn _interp_tcp_ipv6_side_weight(side: text, allow_trailing_ipv4: bool) -> i64:
+    if side == "":
+        return 0
+    val groups = side.split(":")
+    var weight: i64 = 0
+    var i: i64 = 0
+    val count = groups.len()
+    while i < count:
+        val g = groups[i]
+        if allow_trailing_ipv4 and i == count - 1 and g.contains("."):
+            if not _interp_tcp_valid_ipv4(g):
+                return -1
+            weight = weight + 2
+        else:
+            if not _interp_tcp_valid_hex_group(g):
+                return -1
+            weight = weight + 1
+        i = i + 1
+    weight
+
+fn _interp_tcp_valid_ipv6(host6: text) -> bool:
+    if host6 == "" or host6.byte_len() > 64:
+        return false
+    val halves = host6.split("::")
+    if halves.len() == 1:
+        val w = _interp_tcp_ipv6_side_weight(halves[0], true)
+        return w == 8
+    if halves.len() == 2:
+        val left_w = _interp_tcp_ipv6_side_weight(halves[0], false)
+        if left_w < 0:
+            return false
+        val right_w = _interp_tcp_ipv6_side_weight(halves[1], true)
+        if right_w < 0:
+            return false
+        return left_w + right_w <= 7
+    false
+
+fn _interp_tcp_valid_socket_addr(addr: text) -> bool:
+    val n = addr.byte_len()
+    if n < 3 or n > 255:
+        return false
+    if addr.starts_with("["):
+        val close_idx = addr.index_of("]:")
+        if close_idx <= 1:
+            return false
+        val host6 = addr.substring(1, close_idx)
+        val port_str = addr.substring(close_idx + 2)
+        return _interp_tcp_valid_ipv6(host6) and _interp_tcp_valid_port(port_str)
+    val parts = addr.split(":")
+    if parts.len() != 2:
+        return false
+    _interp_tcp_valid_ipv4(parts[0]) and _interp_tcp_valid_port(parts[1])
+
+fn _interp_tcp_write_bytes(name: text, v: Value) -> Result<[u8], BackendError>:
+    match v:
+        case Value.Array(items):
+            var bytes: [u8] = []
+            for item in items:
+                match item:
+                    case Value.Int(byte):
+                        if byte < 0 or byte > 255:
+                            return Err(BackendError.type_error(name + " data must be [u8] (byte value " + byte.to_text() + " out of range 0..255)", None))
+                        bytes.push(byte as u8)
+                    case _:
+                        return Err(BackendError.type_error(name + " data must be [u8] (byte elements must be integer)", None))
+            Ok(bytes)
+        case _:
+            Err(BackendError.type_error(name + " data must be [u8] byte array", None))
+
+fn interpreter_tcp_abi(name: text, args: [Value], optional_return: bool) -> Result<Value, BackendError>?:
+    """Bind `extern fn rt_io_tcp_*` declarations for the pure-Simple HIR interpreter."""
+    if not name.starts_with("rt_io_tcp_"):
+        return None
+    if name == "rt_io_tcp_socket_create":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_socket_create takes one argument", None)))
+        val family = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if family != 0 and family != 1:
+            return Some(Ok(Value.Int(-1)))
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_socket_create(family)))))
+    if name == "rt_io_tcp_bind" or name == "rt_io_tcp_connect" or name == "rt_io_tcp_connect_start":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        val addr = match _io_rt_text(name, args, 0):
+            case Ok(s): s
+            case Err(e): return Some(Err(e))
+        if not _interp_tcp_valid_socket_addr(addr):
+            return Some(Ok(Value.Int(-1)))
+        if name == "rt_io_tcp_bind":
+            return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_bind(addr + "")))))
+        if name == "rt_io_tcp_connect_start":
+            return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_connect_start(addr + "")))))
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_connect(addr + "")))))
+    if name == "rt_io_tcp_connect_poll":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_connect_poll takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Int(-1)))
+        return Some(Ok(Value.Int(io_tcp_connect_poll(os_fd))))
+    if name == "rt_io_tcp_connect_timeout":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_connect_timeout takes two arguments", None)))
+        val addr = match _io_rt_text(name, args, 0):
+            case Ok(s): s
+            case Err(e): return Some(Err(e))
+        val timeout_ms = match _io_rt_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if timeout_ms <= 0 or not _interp_tcp_valid_socket_addr(addr):
+            return Some(Ok(Value.Int(-1)))
+        val bounded_ms = _interp_tcp_clamp_timeout_ms(timeout_ms)
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_connect_timeout(addr + "", bounded_ms)))))
+    if name == "rt_io_tcp_bind_fd":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_bind_fd takes two arguments", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val addr = match _io_rt_text(name, args, 1):
+            case Ok(s): s
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0 or not _interp_tcp_valid_socket_addr(addr):
+            return Some(Ok(Value.Bool(false)))
+        return Some(Ok(Value.Bool(io_tcp_bind_fd(os_fd, addr + ""))))
+    if name == "rt_io_tcp_listen":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_listen takes two arguments", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val backlog = match _io_rt_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Bool(false)))
+        val bounded_backlog = if backlog < 0: 0 elif backlog > INTERP_TCP_TIMEOUT_MAX_MS: INTERP_TCP_TIMEOUT_MAX_MS else: backlog
+        return Some(Ok(Value.Bool(io_tcp_listen(os_fd, bounded_backlog))))
+    if name == "rt_io_tcp_accept":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_accept takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Int(-1)))
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_accept(os_fd)))))
+    if name == "rt_io_tcp_accept_timeout":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_accept_timeout takes two arguments", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val timeout_ms = match _io_rt_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0 or timeout_ms <= 0:
+            return Some(Ok(Value.Int(-1)))
+        val bounded_ms = _interp_tcp_clamp_timeout_ms(timeout_ms)
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_accept_timeout(os_fd, bounded_ms)))))
+    if name == "rt_io_tcp_read":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_read takes two arguments", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val size = match _io_rt_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0 or size < 0:
+            return Some(_interp_opt_value(None, optional_return))
+        if val data_bytes = io_tcp_read(os_fd, size):
+            var out: [Value] = []
+            for b in data_bytes:
+                out.push(Value.Int((b as i64) & 255))
+            return Some(_interp_opt_value(Some(backend_value_array_v1(out)), optional_return))
+        return Some(_interp_opt_value(None, optional_return))
+    if name == "rt_io_tcp_read_line" or name == "rt_io_tcp_local_addr" or name == "rt_io_tcp_peer_addr":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(_interp_opt_value(None, optional_return))
+        val text_opt: text? = if name == "rt_io_tcp_read_line":
+            io_tcp_read_line(os_fd)
+        elif name == "rt_io_tcp_local_addr":
+            io_tcp_local_addr(os_fd)
+        else:
+            io_tcp_peer_addr(os_fd)
+        if val text_val = text_opt:
+            return Some(_interp_opt_value(Some(Value.String(text_val)), optional_return))
+        return Some(_interp_opt_value(None, optional_return))
+    if name == "rt_io_tcp_drain_line":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_drain_line takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Int(-1)))
+        return Some(Ok(Value.Int(io_tcp_drain_line(os_fd))))
+    if name == "rt_io_tcp_write" or name == "rt_io_tcp_write_bytes":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error(name + " takes two arguments", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val bytes = match _interp_tcp_write_bytes(name, args[1]):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Int(-1)))
+        if bytes.len() == 0:
+            return Some(Ok(Value.Int(0)))
+        return Some(Ok(Value.Int(io_tcp_write(os_fd, bytes))))
+    if name == "rt_io_tcp_write_text":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_write_text takes two arguments", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val data = match _io_rt_text(name, args, 1):
+            case Ok(s): s
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Int(-1)))
+        if data.byte_len() == 0:
+            return Some(Ok(Value.Int(0)))
+        return Some(Ok(Value.Int(io_tcp_write_text(os_fd, data + ""))))
+    if name == "rt_io_tcp_flush" or name == "rt_io_tcp_close":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if name == "rt_io_tcp_close":
+            return Some(Ok(Value.Bool(_interp_tcp_close_handle(handle))))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Bool(false)))
+        return Some(Ok(Value.Bool(io_tcp_flush(os_fd))))
+    if name == "rt_io_tcp_probe_peer":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_probe_peer takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Int(3)))
+        return Some(Ok(Value.Int(io_tcp_probe_peer(os_fd))))
+    if (name == "rt_io_tcp_set_nodelay" or name == "rt_io_tcp_set_nonblocking" or
+            name == "rt_io_tcp_set_reuseaddr" or name == "rt_io_tcp_set_reuseport"):
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error(name + " takes two arguments", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val enabled = match _io_rt_bool(name, args, 1):
+            case Ok(b): b
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Bool(false)))
+        if name == "rt_io_tcp_set_nodelay":
+            return Some(Ok(Value.Bool(io_tcp_set_nodelay(os_fd, enabled))))
+        if name == "rt_io_tcp_set_nonblocking":
+            return Some(Ok(Value.Bool(io_tcp_set_nonblocking(os_fd, enabled))))
+        if name == "rt_io_tcp_set_reuseaddr":
+            return Some(Ok(Value.Bool(io_tcp_set_reuseaddr(os_fd, enabled))))
+        return Some(Ok(Value.Bool(io_tcp_set_reuseport(os_fd, enabled))))
+    if name == "rt_io_tcp_set_read_timeout" or name == "rt_io_tcp_set_write_timeout":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error(name + " takes two arguments", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val timeout_ms = match _io_rt_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Bool(false)))
+        val bounded_ms = _interp_tcp_clamp_timeout_ms(timeout_ms)
+        if name == "rt_io_tcp_set_read_timeout":
+            return Some(Ok(Value.Bool(io_tcp_set_read_timeout(os_fd, bounded_ms))))
+        return Some(Ok(Value.Bool(io_tcp_set_write_timeout(os_fd, bounded_ms))))
+    if name == "rt_io_tcp_shutdown":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_shutdown takes two arguments", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val how = match _io_rt_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0 or how < 0 or how > 2:
+            return Some(Ok(Value.Bool(false)))
+        return Some(Ok(Value.Bool(io_tcp_shutdown(os_fd, how))))
+    None
+
 # io_runtime externs (file/dir/env/time/process) had no arm, so each ran its
 # empty body and read as nil; the failure surfaced one call later as a type
 # error (unbound extern census, p4_interpreter_orchestrator_rows bug doc).
 # Each arm passes through to the compiled std raw facade for the same runtime
 # symbol: no path rewriting, no new runtime code. Not bound here: rt_exit
-# (would end the interpreter host) and rt_file_is_char_device.
+# (never a pass-through, it would end the interpreter host; see
+# interpreter_program_exit_status) and rt_file_is_char_device.
 # Async/session process externs route through their direct pass-through helpers.
 var _io_rt_arity_map: Dict<text, i64> = {}
 var _io_rt_arity_ready: i64 = 0
@@ -1341,12 +1925,15 @@ fn _io_rt_arity(name: text) -> i64:
         _io_rt_arity_map["rt_process_close_stdin_v1"] = 1
         _io_rt_arity_map["rt_process_close_piped"] = 1
         _io_rt_arity_map["rt_path_absolute"] = 1
+        _io_rt_arity_map["rt_file_canonicalize"] = 1
         _io_rt_arity_map["rt_path_basename"] = 1
         _io_rt_arity_map["rt_path_parent"] = 1
         _io_rt_arity_map["rt_path_filename"] = 1
         _io_rt_arity_map["rt_path_extension"] = 1
         _io_rt_arity_map["rt_path_normalize"] = 1
         _io_rt_arity_map["rt_file_copy"] = 2
+        _io_rt_arity_map["rt_file_link_create_excl_no_follow"] = 2
+        _io_rt_arity_map["rt_file_clone_extents"] = 2
         _io_rt_arity_map["rt_file_move"] = 2
         _io_rt_arity_map["rt_file_rename"] = 2
         _io_rt_arity_map["rt_file_create_excl"] = 2
@@ -1365,6 +1952,11 @@ fn _io_rt_arity(name: text) -> i64:
         _io_rt_arity_map["rt_munmap_raw"] = 2
         _io_rt_arity_map["rt_bytes_from_raw"] = 2
         _io_rt_arity_map["rt_ptr_write_u8"] = 3
+        _io_rt_arity_map["rt_file_fsync"] = 1
+        _io_rt_arity_map["rt_file_close"] = 1
+        _io_rt_arity_map["rt_file_read_under_root_bytes"] = 3
+        _io_rt_arity_map["rt_fd_pread"] = 4
+        _io_rt_arity_map["rt_fd_pwrite"] = 4
         _io_rt_arity_map["rt_ptr_write_i32"] = 3
         _io_rt_arity_map["rt_ptr_write_i64"] = 3
         _io_rt_arity_ready = 1
@@ -1657,6 +2249,20 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
         return Ok(Value.Int(interp_map_rw(addr, size, prot, flags, fd, offset)))
     if name == "rt_munmap_raw":
         return Ok(Value.Int(interp_unmap_rw(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)))
+    if name == "rt_file_close":
+        return Ok(Value.Bool(file_close(_io_rt_int(name, args, 0)? as i32)))
+    if name == "rt_fd_pwrite" or name == "rt_fd_pread":
+        val fd = _io_rt_int(name, args, 0)?
+        val buffer = _io_rt_int(name, args, 1)?
+        val length = _io_rt_int(name, args, 2)?
+        val position = _io_rt_int(name, args, 3)?
+        val moved = if name == "rt_fd_pwrite": _interp_fd_pwrite(fd, buffer, length, position)? else: _interp_fd_pread(fd, buffer, length, position)?
+        return Ok(Value.Int(moved))
+    if name == "rt_bytes_from_raw" and _interp_write_scratch_index(_io_rt_int(name, args, 0)?) >= 0:
+        val loaded = _interp_scratch_load(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)
+        if loaded.is_none():
+            return Err(BackendError.runtime_error(name + " outside a live scratch buffer", None))
+        return Ok(_interp_abi_u8_array_value(loaded.unwrap()))
     if name == "rt_bytes_from_raw":
         val bytes = interp_mapped_read(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)
         if bytes.is_none():
@@ -1669,6 +2275,8 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
         var width = 1
         if name == "rt_ptr_write_i32": width = 4
         if name == "rt_ptr_write_i64": width = 8
+        if width == 1 and _interp_scratch_store(addr, offset, value):
+            return Ok(Value.Unit)
         if not interp_mapped_write(addr, offset, value, width):
             return Err(BackendError.runtime_error(name + " outside live interpreter mapping", None))
         return Ok(Value.Unit)
@@ -1706,6 +2314,11 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
         return Ok(Value.Bool(unlocked))
     val a = _io_rt_text(name, args, 0)?
     if name == "rt_file_size": return Ok(Value.Int(sffi_io_file_size(a)))
+    if name == "rt_file_fsync": return Ok(Value.Bool(file_fsync(a)))
+    if name == "rt_file_read_under_root_bytes":
+        match file_read_under_root_bytes(a, _io_rt_text(name, args, 1)?, _io_rt_int(name, args, 2)?):
+            case Ok(found): return Ok(backend_value_option_v1(Some(_interp_abi_u8_array_value(found))))
+            case Err(_): return Ok(backend_value_option_v1(None))
     if name == "rt_file_delete" or name == "rt_file_remove": return Ok(Value.Bool(sffi_io_file_delete(a)))
     if name == "rt_file_hash_sha256": return Ok(_io_rt_opt_text(sffi_io_file_hash_sha256(a)))
     if name == "rt_dir_exists": return Ok(Value.Bool(sffi_io_dir_exists(a)))
@@ -1714,6 +2327,7 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
     if name == "rt_set_current_dir": return Ok(Value.Bool(env_set_cwd_raw(a)))
     if name == "rt_hash_text": return Ok(Value.Int(io_hash_text(a)))
     if name == "rt_shell_exec": return Ok(Value.String(io_shell_exec(a)))
+    if name == "rt_file_canonicalize": return Ok(_io_rt_opt_text(file_canonicalize(a)))
     if name == "rt_path_absolute":
         val abs_res = unsafe(capabilities: [ffi]): sffi_io_path_absolute_nullable(a)
         return Ok(_io_rt_opt_text(abs_res))
@@ -1752,6 +2366,10 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
         val joined = unsafe(capabilities: [ffi]): sffi_io_path_join_raw(a, b)
         return Ok(Value.String(joined))
     if name == "rt_file_copy": return Ok(Value.Bool(sffi_io_file_copy(a, b)))
+    if name == "rt_file_link_create_excl_no_follow":
+        return Ok(Value.Bool(sffi_io_file_hardlink(a, b)))
+    if name == "rt_file_clone_extents":
+        return Ok(Value.Bool(sffi_io_file_clone_extents(a, b)))
     if name == "rt_file_move": return Ok(Value.Bool(sffi_io_file_move(a, b)))
     if name == "rt_file_create_excl": return Ok(Value.Bool(file_create_excl_raw(a, b)))
     Ok(Value.Bool(io_rename_path(a, b)))
@@ -2465,6 +3083,26 @@ fn interpreter_core_host_abi(name: text, args: [Value]) -> Result<Value, Backend
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("spl_thread_current_id takes no arguments", None)))
         return Some(Ok(Value.Int(thread_native_current_id())))
+    if name == "rt_thread_available_parallelism":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_thread_available_parallelism takes no arguments", None)))
+        val count: i64 = unsafe(capabilities: [ffi]):
+            spl_thread_cpu_count()
+        return Some(Ok(Value.Int(if count > 0: count else: 1)))
+    if name == "rt_thread_yield" or name == "spl_thread_yield":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        thread_native_yield()
+        return Some(Ok(Value.Nil))
+    if name == "spl_thread_sleep":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("spl_thread_sleep takes one argument", None)))
+        val ms = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ms > 0:
+            io_thread_sleep(ms)
+        return Some(Ok(Value.Nil))
     if name == "rt_string_len" or name == "rt_stderr_write":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
@@ -2481,6 +3119,14 @@ fn interpreter_core_host_abi(name: text, args: [Value]) -> Result<Value, Backend
                 if name == "rt_stderr_write":
                     return Some(Err(BackendError.type_error("rt_stderr_write argument must be text or [u8]", None)))
                 return Some(Err(BackendError.type_error(name + " argument must be text", None)))
+    # Text without a newline; `print` always adds one.
+    if name == "rt_print" or name == "print_raw":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        match args[0]:
+            case Value.String(s): diag_print_raw(s)
+            case _: return Some(Err(BackendError.type_error(name + " argument must be text", None)))
+        return Some(Ok(Value.Nil))
     if name == "rt_stderr_flush":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("rt_stderr_flush takes no arguments", None)))
@@ -2492,6 +3138,40 @@ fn interpreter_abi_owner_module(owner: text) -> text:
     if owner.ends_with(".spl"): return hir_symbol_owner_module(owner)
     if owner.starts_with("std."): return "lib." + owner.substring(4)
     owner
+
+# rt_exit of an interpreted program ends that program, not the process that
+# hosts the interpreter (a spec run, the CLI). It travels as a ControlFlow error
+# named "exit" that no loop, call or closure consumes; deferred work is spliced
+# as ordinary statements, so it is skipped as the native exit skips it.
+@allow(primitive_api)  # reason: the process exit status is a raw integer
+pub fn interpreter_program_exit_status(err: BackendError) -> i64?:
+    """The program's exit status when `err` is its rt_exit, else None."""
+    if err.kind != BackendErrorKind.ControlFlow or err.message != "exit":
+        return None
+    match err.ctl_value:
+        case Some(Value.Int(code)): Some(code)
+        case _: None
+
+fn _interp_program_args(name: text, args: [Value], program_args: [text]) -> Result<Value, BackendError>:
+    if args.len() != 0:
+        return Err(BackendError.runtime_error(name + " takes no arguments", None))
+    var values: [Value] = []
+    for arg in program_args: values.push(Value.String(arg))
+    Ok(Value.Array(values))
+
+var _interp_program_exited: bool = false
+
+@allow(primitive_api)  # reason: one flag of the last interpreted run
+pub fn interpreter_note_program_exit(exited: bool):
+    _interp_program_exited = exited
+
+# Whether the last program ended through rt_exit; reading clears it. Such a run
+# did not reach the end of its file, so it gets no spec verdict.
+@allow(primitive_api)  # reason: one flag of the last interpreted run
+pub fn interpreter_take_program_exit() -> bool:
+    val exited = _interp_program_exited
+    _interp_program_exited = false
+    exited
 
 fn _interp_is_rt_get_args_owner(module_name: text) -> bool:
     module_name == "lib.nogc_sync_mut.sffi.system" or
@@ -2518,6 +3198,24 @@ fn _interp_norm_array_index(index: i64, length: i64) -> i64:
     if idx < 0 or idx >= length:
         return -1
     idx
+
+fn _interp_array_u8_index_checked_abi(args: [Value]) -> Result<Value, BackendError>:
+    """Decision 36 checked [u8] element read: wrap -len..-1, trap outside."""
+    if args.len() != 2:
+        return Err(BackendError.runtime_error("rt_array_u8_index_checked expects 2 arguments", None))
+    val idx = match args[1]:
+        case Value.Int(v): v
+        case _: return Err(BackendError.type_error("rt_array_u8_index_checked index must be integer", None))
+    match args[0]:
+        case Value.Array(items):
+            val start = _interp_norm_array_index(idx, items.len())
+            if start < 0 or start >= items.len():
+                return Err(BackendError.runtime_error("array index out of bounds: index is {idx} but length is {items.len()}", None))
+            match items[start]:
+                case Value.Int(b): Ok(Value.Int(b & 255))
+                case _: Ok(Value.Int(0))
+        case _:
+            Err(BackendError.type_error("rt_array_u8_index_checked expects an array", None))
 
 fn _interp_typed_bytes_le_abi(name: text, args: [Value], width: i64) -> Result<Value, BackendError>:
     """Read a 1-, 4-, or 8-byte little-endian integer from a byte array."""
@@ -2824,6 +3522,45 @@ fn _interp_posix_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
         val raw32 = raw & 4294967295
         val signed32 = if raw32 >= 2147483648: raw32 - 4294967296 else: raw32
         return Some(Ok(Value.Int(signed32)))
+    if name == "proc_listallpids" and host == "macos":
+        val ints = match interp_abi_ints(name, args, 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val buf_ptr = ints[0]
+        val bufsize = ints[1]
+        if bufsize < 0:
+            return Some(Err(BackendError.runtime_error("proc_listallpids: negative buffersize", None)))
+        if buf_ptr == 0 and bufsize > 0:
+            return Some(Err(BackendError.runtime_error("proc_listallpids: null buffer with non-zero buffersize", None)))
+        if buf_ptr != 0 and bufsize > 0 and _posix_alloc_index(buf_ptr, bufsize) < 0:
+            return Some(Err(BackendError.runtime_error("proc_listallpids: buffer outside live malloc allocation", None)))
+        val fp = _posix_sym("proc_listallpids")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("proc_listallpids symbol unavailable", None)))
+        val raw = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [buf_ptr, bufsize], 2)
+        val raw32 = raw & 4294967295
+        val signed32 = if raw32 >= 2147483648: raw32 - 4294967296 else: raw32
+        return Some(Ok(Value.Int(signed32)))
+    if name == "proc_pidinfo" and host == "macos":
+        val ints = match interp_abi_ints(name, args, 5):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val pid = ints[0]
+        val flavor = ints[1]
+        val arg = ints[2]
+        val buf_ptr = ints[3]
+        val bufsize = ints[4]
+        if bufsize < 0:
+            return Some(Err(BackendError.runtime_error("proc_pidinfo: negative buffersize", None)))
+        if buf_ptr == 0 or bufsize == 0 or _posix_alloc_index(buf_ptr, bufsize) < 0:
+            return Some(Err(BackendError.runtime_error("proc_pidinfo: buffer outside live malloc allocation", None)))
+        val fp = _posix_sym("proc_pidinfo")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("proc_pidinfo symbol unavailable", None)))
+        val raw = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [pid, flavor, arg, buf_ptr, bufsize], 5)
+        val raw32 = raw & 4294967295
+        val signed32 = if raw32 >= 2147483648: raw32 - 4294967296 else: raw32
+        return Some(Ok(Value.Int(signed32)))
     if (name == "__error" and (host == "macos" or host == "freebsd")) or (name == "__errno_location" and host == "linux"):
         val _ = match interp_abi_ints(name, args, 0):
             case Ok(v): v
@@ -2901,17 +3638,69 @@ fn _interp_volatile_abi(name: text, args: [Value]) -> Result<Value, BackendError
         return Some(Ok(Value.Unit))
     None
 
+fn interpreter_dns_abi(name: text, args: [Value], optional_return: bool) -> Result<Value, BackendError>?:
+    """Bind `extern fn rt_dns_lookup*` declarations for the pure-Simple HIR interpreter."""
+    if not name.starts_with("rt_dns_lookup"):
+        return None
+    if name == "rt_dns_lookup":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dns_lookup takes one argument", None)))
+        val host = match _io_rt_text(name, args, 0):
+            case Ok(s): s
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.String(io_dns_lookup(host + ""))))
+    if name == "rt_dns_lookup_start":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dns_lookup_start takes one argument", None)))
+        val host = match _io_rt_text(name, args, 0):
+            case Ok(s): s
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(io_dns_lookup_start(host + ""))))
+    if name == "rt_dns_lookup_poll":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dns_lookup_poll takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val text_opt: text? = io_dns_lookup_poll(handle)
+        if val text_val = text_opt:
+            return Some(_interp_opt_value(Some(Value.String(text_val)), optional_return))
+        return Some(_interp_opt_value(None, optional_return))
+    if name == "rt_dns_lookup_cancel":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dns_lookup_cancel takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Bool(io_dns_lookup_cancel(handle))))
+    None
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     interpreter_run_abi_typed(name, owner, external, args, program_args, false)
 
 fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Value], program_args: [text], optional_return: bool) -> Result<Value, BackendError>?:
     if not external: return None
+    # Before the linked libraries: one that exports `rt_exit` would end the host.
+    if name == "rt_exit" or name == "rt_cli_exit" or name == "exit":
+        if args.len() == 1:
+            match args[0]:
+                # The process exit status is the low byte.
+                case Value.Int(code): return Some(Err(BackendError.control_flow("exit", Some(Value.Int(code & 255)))))
+                case _: ()
+        return Some(Err(BackendError.type_error(name + " takes one integer status", None)))
+    # One vector, the script path and then its words, under each native name.
+    if name == "rt_cli_get_args" or name == "sys_get_args":
+        return Some(_interp_program_args(name, args, program_args))
     if val linked_res = interpreter_try_call_linked_library(name, args):
         return Some(linked_res)
     if val fv_res = interpreter_file_view_abi(name, args):
         return Some(fv_res)
     if val fs_env_res = interpreter_fs_env_abi(name, args):
         return Some(fs_env_res)
+    if val tcp_res = interpreter_tcp_abi(name, args, optional_return):
+        return Some(tcp_res)
+    if val dns_res = interpreter_dns_abi(name, args, optional_return):
+        return Some(dns_res)
     if val memtrack_res = interpreter_memtrack_abi(name, args):
         return Some(memtrack_res)
     # A registered extern handles errors too. Dispatch by arity so that
@@ -2979,6 +3768,7 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
     if name.starts_with("rt_mutex_"): return interpreter_mutex_abi(name, args)
     if name.starts_with("rt_thread_local_"): return interpreter_thread_local_abi(name, args)
     if name.starts_with("rt_atomic_bool_"): return interpreter_atomic_bool_abi(name, args)
+    if name == "rt_file_open": return interpreter_io_abi(name, args)
     # Bitcasts must not pass through numeric argument conversion.
     if name == "spl_f64_to_bits" or name == "spl_bits_to_f64":
         if args.len() != 1:
@@ -3101,6 +3891,11 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
             return Some(Err(BackendError.runtime_error("rt_current_time_ms takes no arguments", None)))
         val us = time_sample_unix_micros_or_failure()
         return Some(Ok(Value.Int(if us < 0: us else: us / 1000)))
+    # Process-wide counters: they include the interpreter's own allocations.
+    if name == "rt_heap_alloc_count" or name == "rt_heap_array_capacity_bytes":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("{name} takes no arguments", None)))
+        return Some(Ok(Value.Int(if name == "rt_heap_alloc_count": heap_alloc_count() else: heap_array_capacity_bytes())))
     # Stdin primitives for interpreted NDJSON stdio servers (e.g. the
     # .spipe/spipe spipe-mcp source leg): unbound they aborted the server at
     # its first read. Preserve the native one-byte tagged-text ABI: callers
@@ -3223,6 +4018,18 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
                 return Some(Ok(Value.Bool(file_atomic_write_bytes_tagged_native(path, text_to_utf8_bytes(content)))))
             case _:
                 return Some(Ok(Value.Bool(false)))
+    if name == "rt_file_atomic_write_mode":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_file_atomic_write_mode takes three arguments", None)))
+        match (args[0], args[1], args[2]):
+            case (Value.String(path), Value.String(content), Value.Int(mode)):
+                return Some(Ok(Value.Bool(file_atomic_write_mode(path, content, mode as i32))))
+            case _:
+                return Some(Ok(Value.Bool(false)))
+    if name == "rt_file_atomic_write_last_error":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_file_atomic_write_last_error takes no arguments", None)))
+        return Some(Ok(Value.Int(file_atomic_write_last_error_raw())))
     if name == "rt_transient_array_scope_state_v1" or name == "rt_transient_array_scope_identity_v1":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
@@ -3291,6 +4098,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         match args[0]:
             case Value.Array(_): return Some(Ok(Value.Unit))
             case _: return Some(Err(BackendError.runtime_error("rt_array_free expects an array, got " + args[0].type_name(), None)))
+    if name == "rt_array_u8_index_checked":
+        return Some(_interp_array_u8_index_checked_abi(args))
     if (name == "rt_bytes_u8_at" or name == "rt_typed_bytes_u8_at" or
             name == "rt_typed_bytes_u8_unchecked"):
         return Some(_interp_typed_bytes_le_abi(name, args, 1))
@@ -3424,6 +4233,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         match args[0]:
             case Value.String(path): return Some(Ok(Value.Bool(dir_is_real_no_follow(path))))
             case _: return Some(Err(BackendError.type_error("No-follow directory probe path must be text", None)))
+    if module_name == "lib.nogc_sync_mut.sffi.descriptor_write" or module_name == "lib.nogc_sync_mut.sffi.bounded_bytes":
+        if val written = interpreter_descriptor_write_abi(name, args): return Some(written)
     if name == "rt_process_run_bounded_bytes" or name.starts_with("rt_io_file_"):
         if val r = interpreter_process_abi(name, args): return Some(r)
         return interpreter_io_abi(name, args)
@@ -3469,15 +4280,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
                 return Some(Ok(Value.Int(unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fptr, wffi_args, nargs))))
             case _:
                 return Some(Err(BackendError.type_error("spl_wffi_call_i64 expects (int, array, int)", None)))
-    # sys_get_args (cli_args, io_runtime) had no arm: cli_get_args returned nil
-    # and the test-db side lane stopped at its args loop under P4. It is the
-    # same argument vector as rt_get_args, for every declaring module.
-    if name == "sys_get_args" or (name == "rt_get_args" and _interp_is_rt_get_args_owner(module_name)):
-        if args.len() != 0:
-            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
-        var values: [Value] = []
-        for arg in program_args: values.push(Value.String(arg))
-        return Some(Ok(Value.Array(values)))
+    if name == "rt_get_args" and _interp_is_rt_get_args_owner(module_name):
+        return Some(_interp_program_args(name, args, program_args))
     if module_name != "lib.nogc_sync_mut.sffi.collection_capture": return None
     var expected = 0
     if name == "spl_collection_capture_note_materialization": expected = 2
@@ -3524,3 +4328,4 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
     Some(Ok(Value.Int(if accepted: 1 else: 0)))
 
 export interpreter_run_abi, interpreter_run_abi_typed
+export interpreter_program_exit_status, interpreter_note_program_exit, interpreter_take_program_exit

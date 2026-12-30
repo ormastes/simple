@@ -111,6 +111,17 @@ describe "ui.web production auth hardening":
             "http://127.0.0.1:999999999999999999999"
         )).to_be(false)
 
+    it "refuses a public host behind user info that looks like a loopback port":
+        # @req REQ-SSPEC-UNIT
+        val guard = OriginGuard(allowed: ["https://localhost", "http://localhost"])
+        for origin in ["http://localhost:80@evil.example:80", "http://127.0.0.1:x@evil.example:443", "https://[::1]:1@evil.example:1",
+                "http://localhost.evil.example:80", "http://localhost:80:80"]:
+            step("Send a request from {origin}")
+            expect(guard.check("Origin: {origin}\n").is_err()).to_be(true)
+        for origin in ["http://localhost", "http://localhost:3000", "https://127.0.0.1:8443", "http://127.0.0.1", "http://[::1]", "https://[::1]:8443"]:
+            step("Send a request from {origin}")
+            expect(guard.check("Origin: {origin}\n").is_ok()).to_be(true)
+
     it "parses explicit origin allowlists as trimmed exact entries":
         # @req REQ-SSPEC-APP
         step("parses explicit origin allowlists as trimmed exact entries")
@@ -169,26 +180,25 @@ describe "ui.web production auth hardening":
         expect(legacy_js.contains("legacyWsUrl")).to_be(false)
         expect(legacy_js.contains("/ws?token=")).to_be(false)
         expect(legacy_js.contains("'/ws'")).to_be(false)
-        val wm_js = generate_wm_js(8080)
-        expect(wm_js).to_contain("fetch('/ui/login'")
-        expect(wm_js).to_contain("new WebSocket(wsProto + '://' + wsHost + '/ui/ws', ['simple-ui', 'bearer.' + encodeURIComponent(authToken)])")
-        expect(wm_js.contains("/ui/ws?token=")).to_be(false)
+        # The boot script of the window manager leaves both to wm.js.
+        val wm_boot_js = generate_wm_js()
+        expect(wm_boot_js.contains("fetch(")).to_be(false)
+        expect(wm_boot_js.contains("WebSocket(")).to_be(false)
         val static_wm_js = rt_file_read_text("src/app/ui.web/wm.js") ?? ""
+        expect(static_wm_js).to_contain("fetch('/ui/login'")
         expect(static_wm_js).to_contain("new WebSocket(url, ['simple-ui', 'bearer.' + encodeURIComponent(this.token)])")
         expect(static_wm_js.contains("/ui/ws?token=")).to_be(false)
 
-    it "publishes and accepts only the exact server-owned bootstrap grant":
+    it "accepts only the exact server-owned login grant":
         # @req REQ-SSPEC-APP
-        step("publishes and accepts only the exact server-owned bootstrap grant")
+        step("accepts only the exact server-owned login grant")
         val grant = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         val attacker_grant = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
         val token_grant_id = "1111111111111111111111111111111111111111111111111111111111111111"
-        val page = ui_web_with_login_grant("<html><head>\n<title>Simple</title></head></html>", grant)
         val serialized_opt = SessionToken.issue(token_grant_id, "http://localhost:8080", 3600000u64, "secret")
         expect(serialized_opt.is_some()).to_equal(true)
         val serialized = if val t = serialized_opt: t.serialize() else: ""
-        expect(page).to_contain("<meta name=\"simple-ui-login-grant\" content=\"{grant}\">")
-        expect(ui_web_with_login_grant("<html><head></head></html>", "not-hex")).to_equal("<html><head></head></html>")
+        expect(ui_web_login_grant_status(grant, "not-hex")).to_equal("forbidden")
         expect(ui_web_login_grant_status("", grant)).to_equal("forbidden")
         expect(ui_web_login_grant_status(attacker_grant, grant)).to_equal("forbidden")
         expect(ui_web_login_grant_status(token_grant_id, grant)).to_equal("forbidden")
@@ -223,11 +233,24 @@ describe "ui.web production auth hardening":
         # @req REQ-SSPEC-APP
         step("adds browser document security headers to html responses")
         val headers = ui_web_html_security_headers("text/html")
+        expect(headers).to_contain("Cache-Control: no-store")
+        expect(headers).to_contain("Pragma: no-cache")
+        expect(headers).to_contain("Expires: 0")
         expect(headers).to_contain("X-Content-Type-Options: nosniff")
         expect(headers).to_contain("X-Frame-Options: DENY")
         expect(headers).to_contain("Referrer-Policy: no-referrer")
-        expect(headers).to_contain("Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()")
+        expect(headers).to_contain("X-DNS-Prefetch-Control: off")
+        expect(headers).to_contain("X-Permitted-Cross-Domain-Policies: none")
+        expect(headers).to_contain("Origin-Agent-Cluster: ?1")
+        expect(headers).to_contain("Cross-Origin-Embedder-Policy: require-corp")
+        expect(headers.split("Permissions-Policy:").len()).to_equal(2)
+        for feature in ["camera", "microphone", "geolocation", "payment", "usb", "serial", "bluetooth",
+                "clipboard-read", "display-capture", "screen-wake-lock", "xr-spatial-tracking"]:
+            expect(headers).to_contain(feature + "=()")
+        # The window manager copies titles and reports itself; only other origins are refused.
+        expect(headers).to_contain(" clipboard-write=(self),")
         expect(headers).to_contain("Content-Security-Policy: default-src 'self'")
+        expect(headers).to_contain("object-src 'none'")
         expect(headers).to_contain("frame-ancestors 'none'")
         expect(ui_web_html_security_headers("application/json")).to_equal("")
 

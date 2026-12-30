@@ -1,0 +1,62 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/nogc_sync_mut/http/cookie.spl
+# @cover src/lib/nogc_async_mut/http/cookie.spl
+# @cover src/lib/gc_async_mut/http/cookie.spl
+"""
+# The Max-Age of a Set-Cookie header is the number that was sent
+
+3600, 0, a negative number, a missing attribute and a value that is no number are
+read as they were sent in the interpreter, the JIT and a program built by the seed,
+for each copy of the cookie module.
+
+`SIMPLE_BINARY` is the compiler under test; `simple test` sets it.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, env_set_process, dir_create_all, file_read, file_write}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+val FIXTURE = "test/fixtures/lib/cookie_max_age"
+
+fn binary() -> text: env_get("SIMPLE_BINARY") ?? ""
+
+fn tier_dir(tier: text) -> text: "build/tmp/cookie_max_age_{getpid()}_" + tier
+
+fn tier_main(tier: text) -> text:
+    expect(dir_create_all(tier_dir(tier))).to_equal(true)
+    val main = tier_dir(tier) + "/main.spl"
+    expect(file_write(main, file_read(FIXTURE + "/main.spl").replace("nogc_sync_mut", tier))).to_equal(true)
+    main
+
+fn run_in(lane: text, main: text) -> text:
+    expect(env_set_process("SIMPLE_EXECUTION_MODE", lane)).to_equal(true)
+    val (out, err, code) = process_run_timeout(binary(), ["run", main], 120000)
+    if code == 0: out.trim() else: "exit {code} {err}"
+
+fn native(tier: text, main: text) -> text:
+    val root = tier_dir(tier)
+    if (env_get("SIMPLE_NATIVE_BUILD_RUST") ?? "") == "":
+        expect(env_set_process("SIMPLE_NATIVE_BUILD_RUST", "1")).to_equal(true)
+    val (out, err, code) = process_run_timeout(binary(), ["native-build", "--source", root,
+        "--source", "src/lib", "--entry-closure", "--entry", main, "--cache-dir", root + "/cache", "-o", root + "/probe"], 900000)
+    if code != 0:
+        return "refused: " + out + err
+    val (run_out, _run_err, run_code) = process_run_timeout(root + "/probe", [], 30000)
+    if run_code == 0: run_out.trim() else: "exit {run_code}"
+
+fn check_tier(tier: text):
+    val wanted = file_read(FIXTURE + "/expected.txt").trim()
+    val main = tier_main(tier)
+    expect(run_in("interpret", main)).to_equal(wanted)
+    expect(run_in("jit", main)).to_equal(wanted)
+    expect(native(tier, main)).to_equal(wanted)
+
+describe "Max-Age of a parsed cookie":
+    it "is right in every lane with the nogc_sync_mut copy":
+        check_tier("nogc_sync_mut")
+
+    it "is right in every lane with the nogc_async_mut copy":
+        check_tier("nogc_async_mut")
+
+    it "is right in every lane with the gc_async_mut copy":
+        check_tier("gc_async_mut")

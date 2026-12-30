@@ -302,27 +302,36 @@ fn parse_assistant_store_session(path: text, now_secs: i64) -> AssistantSession:
 
 fn link_assistant_sessions(sessions: [AssistantSession]) -> [AssistantSession]:
     var linked: [AssistantSession] = []
+    var id_to_idx: Dict<text, i64> = {}
+    var tool_to_session: Dict<text, text> = {}
     for session in sessions:
         var copy = session
         copy.children = []
+        val idx = linked.len() as i64
         linked.push(copy)
+        if copy.session_id != "":
+            id_to_idx[copy.session_id] = idx
+        for tool_id in copy.tool_use_ids:
+            if tool_id != "" and not tool_to_session.contains_key(tool_id):
+                tool_to_session[tool_id] = copy.session_id
 
     var child_idx = 0
     while child_idx < linked.len():
         var parent_id = linked[child_idx].parent_session_id
         if parent_id == "":
             val child_parent = linked[child_idx].parent_tool_use_id
-            if child_parent != "":
-                parent_id = assistant_find_parent_session_id(linked, child_parent)
+            if child_parent != "" and tool_to_session.contains_key(child_parent):
+                parent_id = tool_to_session[child_parent]
         if parent_id != "":
             var child_session = linked[child_idx]
             child_session.parent_session_id = parent_id
             linked[child_idx] = child_session
-            val parent_idx = assistant_session_index(linked, parent_id)
-            if parent_idx >= 0 and not text_list_contains(linked[parent_idx].children, child_session.session_id):
-                var parent_session = linked[parent_idx]
-                parent_session.children.push(child_session.session_id)
-                linked[parent_idx] = parent_session
+            if id_to_idx.contains_key(parent_id):
+                val parent_idx = id_to_idx[parent_id]
+                if not text_list_contains(linked[parent_idx].children, child_session.session_id):
+                    var parent_session = linked[parent_idx]
+                    parent_session.children.push(child_session.session_id)
+                    linked[parent_idx] = parent_session
         child_idx = child_idx + 1
     linked
 
@@ -409,6 +418,8 @@ fn text_list_contains(items: [text], value: text) -> bool:
     return false
 
 fn build_session_timeline(snapshot: AssistantDashboardSnapshot, session_id: text, max_events: i64) -> [AssistantTimelineEvent]:
+    if max_events <= 0:
+        return []
     val session = match assistant_session_by_id(snapshot.sessions, session_id):
         case Some(found): found
         case None: return []

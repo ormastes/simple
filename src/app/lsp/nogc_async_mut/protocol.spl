@@ -3,6 +3,22 @@
 # Based on LSP Specification 3.17
 
 
+val _LSP_PROTO_MAX_URI_BYTES: i64 = 4096
+
+fn _lsp_proto_is_safe_uri(uri: text) -> bool:
+    val n = uri.byte_len()
+    if n == 0 or n > _LSP_PROTO_MAX_URI_BYTES:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = uri.byte_at(i)
+        if b == 0 or b == 10 or b == 13:
+            return false
+        if b == 37 and i + 2 < n and uri.byte_at(i + 1) == 48 and uri.byte_at(i + 2) == 48:
+            return false
+        i = i + 1
+    true
+
 # LSP Message Types
 enum MessageType:
     Request
@@ -24,8 +40,14 @@ class Position:
         }
 
     fn from_json(data: Dict) -> Result<Position, String>:
-        val line = data.get("line")?
-        val character = data.get("character")?
+        if not data.has("line"):
+            return Err("Missing field: line")
+        if not data.has("character"):
+            return Err("Missing field: character")
+        val line = data["line"]
+        val character = data["character"]
+        if line < 0 or character < 0:
+            return Err("Invalid position: line and character must be >= 0")
         Ok(Position(line: line, character: character))
 
 # Range in a text document
@@ -43,10 +65,14 @@ class Range:
         }
 
     fn from_json(data: Dict) -> Result<Range, String>:
-        val start_data = data.get("start")?
-        val end_data = data.get("end")?
-        val start = Position.from_json(start_data)?
-        val end = Position.from_json(end_data)?
+        if not data.has("start"):
+            return Err("Missing field: start")
+        if not data.has("end"):
+            return Err("Missing field: end")
+        val start = Position.from_json(data["start"])?
+        val end = Position.from_json(data["end"])?
+        if end.line < start.line or (end.line == start.line and end.character < start.character):
+            return Err("Invalid range: end precedes start")
         Ok(Range(start: start, end: end))
 
 # Diagnostic severity
@@ -112,7 +138,11 @@ class TextDocumentIdentifier:
         TextDocumentIdentifier(uri: uri)
 
     fn from_json(data: Dict) -> Result<TextDocumentIdentifier, String>:
-        val uri = data.get("uri")?
+        if not data.has("uri"):
+            return Err("Missing field: uri")
+        val uri = data["uri"]
+        if not _lsp_proto_is_safe_uri(uri):
+            return Err("Invalid document URI")
         Ok(TextDocumentIdentifier(uri: uri))
 
 # Versioned text document identifier
@@ -124,8 +154,14 @@ class VersionedTextDocumentIdentifier:
         VersionedTextDocumentIdentifier(uri: uri, version: version)
 
     fn from_json(data: Dict) -> Result<VersionedTextDocumentIdentifier, String>:
-        val uri = data.get("uri")?
-        val version = data.get("version")?
+        if not data.has("uri"):
+            return Err("Missing field: uri")
+        if not data.has("version"):
+            return Err("Missing field: version")
+        val uri = data["uri"]
+        if not _lsp_proto_is_safe_uri(uri):
+            return Err("Invalid document URI")
+        val version = data["version"]
         Ok(VersionedTextDocumentIdentifier(uri: uri, version: version))
 
 # Text document item
@@ -144,10 +180,20 @@ class TextDocumentItem:
         )
 
     fn from_json(data: Dict) -> Result<TextDocumentItem, String>:
-        val uri = data.get("uri")?
-        val language_id = data.get("languageId")?
-        val version = data.get("version")?
-        val text = data.get("text")?
+        if not data.has("uri"):
+            return Err("Missing field: uri")
+        if not data.has("languageId"):
+            return Err("Missing field: languageId")
+        if not data.has("version"):
+            return Err("Missing field: version")
+        if not data.has("text"):
+            return Err("Missing field: text")
+        val uri = data["uri"]
+        if not _lsp_proto_is_safe_uri(uri):
+            return Err("Invalid document URI")
+        val language_id = data["languageId"]
+        val version = data["version"]
+        val text = data["text"]
         Ok(TextDocumentItem(uri: uri, language_id: language_id, version: version, text: text))
 
 # Text document content change event
@@ -158,7 +204,9 @@ class TextDocumentContentChangeEvent:
         TextDocumentContentChangeEvent(text: text)
 
     fn from_json(data: Dict) -> Result<TextDocumentContentChangeEvent, String>:
-        val text = data.get("text")?
+        if not data.has("text"):
+            return Err("Missing field: text")
+        val text = data["text"]
         Ok(TextDocumentContentChangeEvent(text: text))
 
 # Server capabilities
@@ -264,9 +312,17 @@ class JsonRpcRequest:
         JsonRpcRequest(id: id, method: method, params: params)
 
     fn from_json(data: Dict) -> Result<JsonRpcRequest, String>:
-        val id = data.get("id")?
-        val method = data.get("method")?
-        val params = data.get_optional("params")
+        if data.has("jsonrpc") and data["jsonrpc"] != "2.0":
+            return Err("Invalid jsonrpc version")
+        if not data.has("id"):
+            return Err("Missing field: id")
+        if not data.has("method"):
+            return Err("Missing field: method")
+        val id = data["id"]
+        val method = data["method"]
+        if method == "":
+            return Err("Empty method")
+        val params = if data.has("params"): Some(data["params"]) else: None
         Ok(JsonRpcRequest(id: id, method: method, params: params))
 
 # JSON-RPC Response
@@ -314,8 +370,14 @@ class JsonRpcNotification:
         JsonRpcNotification(method: method, params: params)
 
     fn from_json(data: Dict) -> Result<JsonRpcNotification, String>:
-        val method = data.get("method")?
-        val params = data.get_optional("params")
+        if data.has("jsonrpc") and data["jsonrpc"] != "2.0":
+            return Err("Invalid jsonrpc version")
+        if not data.has("method"):
+            return Err("Missing field: method")
+        val method = data["method"]
+        if method == "":
+            return Err("Empty method")
+        val params = if data.has("params"): Some(data["params"]) else: None
         Ok(JsonRpcNotification(method: method, params: params))
 
     fn to_json() -> Dict:

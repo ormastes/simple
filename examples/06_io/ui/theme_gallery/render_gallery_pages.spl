@@ -1,0 +1,66 @@
+# Batch variant of ../render_mobile_page.spl for the theme gallery: render many
+# .ui.sdn files to standalone HTML in one process (source scan is slow).
+# Jobs come from examples/06_io/ui/theme_gallery/.work/render_jobs.txt, one per line:
+#   page|<page.ui.sdn>|<page.html>
+#   css|<theme>|<out.css>       production CSS (app.ui.web.html generate_css)
+#   adapter|<theme>|<out.css>   package-authoritative CSS for reference themes
+# A file is used because std.sffi.cli.cli_get_args evaluated to nil under
+# `simple run` on 2026-12-22.
+
+use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
+use common.ui.state.{init_state}
+use app.ui.render.html_widgets.{render_html_tree}
+use app.ui.web.html.{generate_css, generate_package_css}
+use common.ui.web_render_api.{WEB_RENDER_TARGET_TAURI, WebRenderRequest, web_render_to_artifact}
+use std.io_runtime.{file_read, write_file}
+
+fn render_full_page(sdn_path: text) -> Result<text, text>:
+    val tree_result = parse_ui_to_tree(sdn_path)
+    match tree_result:
+        Err(e):
+            return Err(e)
+        Ok(tree):
+            val state = init_state(tree)
+            val css = generate_css(state.tree.theme_name())
+            val body_html = render_html_tree(state.tree.root_node(), state)
+            val req = WebRenderRequest.html(WEB_RENDER_TARGET_TAURI, "", body_html, css, "", 1440, 900).with_surface("main")
+            return Ok(web_render_to_artifact(req).html)
+
+fn render_one(sdn: text, out: text) -> i64:
+    match render_full_page(sdn):
+        Err(e):
+            print "Error: {sdn}: {e}"
+            return 1
+        Ok(html):
+            if write_file(out, html):
+                print "Wrote {html.len()} bytes to {out}"
+                return 0
+            print "Error: failed to write {out}"
+            return 1
+
+fn main() -> i64:
+    var failures = 0
+    var done = 0
+    for line in file_read("examples/06_io/ui/theme_gallery/.work/render_jobs.txt").split("\n"):
+        val parts = line.trim().split("|")
+        if parts.len() != 3:
+            continue
+        done = done + 1
+        if parts[0] == "css":
+            if write_file(parts[2], generate_css(parts[1])):
+                print "Wrote css {parts[2]}"
+            else:
+                print "Error: failed to write {parts[2]}"
+                failures = failures + 1
+        elif parts[0] == "adapter":
+            if write_file(parts[2], generate_package_css(parts[1])):
+                print "Wrote adapter css {parts[2]}"
+            else:
+                print "Error: failed to write {parts[2]}"
+                failures = failures + 1
+        else:
+            failures = failures + render_one(parts[1], parts[2])
+    print "gallery pages done, jobs={done} failures={failures}"
+    if done == 0:
+        return 1
+    return failures

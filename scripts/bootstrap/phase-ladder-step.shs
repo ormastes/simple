@@ -59,6 +59,16 @@ record_ladder_exit() {
 trap record_ladder_exit 0
 exe=
 case $platform in windows-*) exe=.exe ;; esac
+case $platform in
+  darwin-*)
+    if command -v xcrun >/dev/null 2>&1; then
+      SDKROOT=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)}
+      MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)}
+      [ -n "$SDKROOT" ] && export SDKROOT
+      [ -n "$MACOSX_DEPLOYMENT_TARGET" ] && export MACOSX_DEPLOYMENT_TARGET
+    fi
+    ;;
+esac
 
 # Highest handed-over phase of <platform> in <in-dir>: prints "<phase> <dir>".
 best_handoff() {
@@ -79,14 +89,40 @@ have=$1 have_dir=${2:-}
 # seed: hosted runners were OOM-killed at the seed thread count (run
 # 40075571655, phase 2). Builds by a handed-over phase use this count.
 selfhost_threads=${PHASE_LADDER_SELFHOST_THREADS:-2}
+# <binary> [<source-dir>...]: call before running a binary for the first time.
+place_libunwind() {
+  [ "$platform" != windows-x86_64 ] || sh scripts/bootstrap/lib/place-libunwind.shs "$@"
+}
 emit() { # <phase> <binary> <climbed>
   dest=$out_dir/$platform-p$1
   mkdir -p "$dest"
   cp "$2" "$dest/simple$exe"
   chmod +x "$dest/simple$exe"
+  # The DLL this binary was checked with, or came with, is next to it.
+  place_libunwind "$dest/simple$exe" "$(dirname "$2")" || { rm -rf "$dest"; exit 1; }
   echo "$1" > "$dest/PHASE"
   { echo "phase=$1"; echo "climbed=$3"; } >> "${GITHUB_OUTPUT:-/dev/null}"
   echo "phase-ladder: $platform phase $1 (climbed=$3) -> $dest"
+}
+
+# Efficient directory copy for essentials carry-forward: CoW clone (APFS /
+# Btrfs / XFS), then same-FS ext4 hardlinks, falling back to cp -r.
+copy_essentials_tree_efficient() {
+  _cete_src=$1
+  _cete_dst=$2
+  if cp -cR "$_cete_src" "$_cete_dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -rf "$_cete_dst" 2>/dev/null || true
+  if cp --reflink=always -a "$_cete_src" "$_cete_dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -rf "$_cete_dst" 2>/dev/null || true
+  if cp -al "$_cete_src" "$_cete_dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -rf "$_cete_dst" 2>/dev/null || true
+  cp -r "$_cete_src" "$_cete_dst"
 }
 
 # <compiler> <handoff-dir>: build the essential binaries with that compiler.
@@ -96,6 +132,9 @@ build_essentials() {
   ess=$(cd "$2" && pwd)/essentials
   mkdir -p "$ess"
   : > "$ess/STATUS"
+  # The essentials are linked by the same toolchain as the compiler.
+  dll=$(dirname "$compiler_bin")/libunwind.dll
+  [ ! -f "$dll" ] || cp "$dll" "$ess/"
   ok=0 total=0
   for spec in simple_cli:src/app/cli/main.spl \
               simple_test_runner:src/app/test_runner_new/main.spl \
@@ -127,14 +166,18 @@ build_essentials() {
       # because essentials pull in compiler/driver symbols (rt_cache_host_*,
       # rt_cranelift_*, rt_path_normalize, rt_process_exists) absent from ordinary.
       set -- "$@" --runtime-bundle "${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}"
-      echo "[bootstrap] build-mode=file (essential file -> obj build; pass --build-mode=phased with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debug troubleshooting)" >&2
+      echo "[bootstrap] build-mode=file (essential file -> obj ONLY; phased HIR/MIR/OBJ is permanently disabled)" >&2
+      _ess_cache_root="${cache_root:-$(pwd)/build/ladder/cache}/essentials"
+      mkdir -p "$_ess_cache_root/frontend"
       RUST_LOG=error SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_FILE_WORKERS=1 \
+        SIMPLE_FRONTEND_CACHE_DIR="${SIMPLE_FRONTEND_CACHE_DIR:-$_ess_cache_root/frontend}" \
         SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
         "$compiler_bin" native-build \
         --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
         --source src/compositions/core_host_slim \
         --source src/compiler --source src/app --source src/lib \
         --entry-closure --entry "$entry" --mode dynload --low-memory --threads "$selfhost_threads" \
+        --cache-dir "$_ess_cache_root" \
         "$@" \
         --output "$out"
     ) > "$ess/$name.log" 2>&1 || rc=$?
@@ -155,7 +198,7 @@ if [ "$have" -ge 4 ]; then
   emit 4 "$have_dir/simple$exe" false
   # Carry the phase-4 essentials forward; build them if an earlier rung did not.
   if [ -f "$have_dir/essentials/STATUS" ]; then
-    cp -r "$have_dir/essentials" "$out_dir/$platform-p4/"
+    copy_essentials_tree_efficient "$have_dir/essentials" "$out_dir/$platform-p4/essentials"
   elif [ "$platform" != linux-riscv64 ]; then
     build_essentials "$(cd "$have_dir" && pwd)/simple$exe" "$out_dir/$platform-p4"
   fi
@@ -217,11 +260,16 @@ if [ "$have" -gt 0 ]; then
   mkdir -p "build/bootstrap/stage$have"
   cp "$have_dir/simple$exe" "build/bootstrap/stage$have/simple$exe"
   chmod +x "build/bootstrap/stage$have/simple$exe"
+  place_libunwind "build/bootstrap/stage$have/simple$exe" "$have_dir"
 fi
 # build-next-phase-ci.shs only runs a pure-Simple compiler (local handoff or
 # released RC), never the Rust seed, so always pass the memory-sized
 # selfhost_threads count rather than the Rust seed thread count.
-if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs "$platform" "$selfhost_threads"; then
+# With no handoff, PHASE_LADDER_FIRST_COMPILER=seed (a fresh=true dispatch)
+# builds phase 1 from this commit instead of climbing from a published RC.
+ladder_compiler=auto
+[ "$have" -gt 0 ] || ladder_compiler=${PHASE_LADDER_FIRST_COMPILER:-auto}
+if ! SIMPLE_BOOTSTRAP_COMPILER=$ladder_compiler sh scripts/bootstrap/build-next-phase-ci.shs "$platform" "$selfhost_threads"; then
   if [ -e "$in_dir/.resume-evidence/$platform.incomplete.sdn" ]; then
     echo "phase-ladder: $platform parent attempt failed after incomplete discovery; refusing cold seed fallback" >&2
     exit 1
@@ -272,6 +320,7 @@ if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs
   esac
   git rev-parse HEAD > "$evidence_root/source-revision.txt"
   git show HEAD:config/bootstrap.sdn > "$evidence_root/bootstrap.sdn"
+  place_libunwind "src/compiler_rust/target/bootstrap/simple$exe"
   # The seed was just built above. Run the canonical readiness owner before
   # compiling Simple sources; report the redundant Cargo check as skipped.
   # This receipt is bootstrap preflight evidence, not phase admission.
@@ -300,7 +349,7 @@ if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs
   # closure pruning. The umbrella src root admits unrelated freestanding OS
   # modules (and their port-I/O externs) into this hosted compiler build.
   printf '%s\n' "native-build --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compositions/core_host_slim --source src/compiler --source src/app --source src/lib --entry-closure --entry src/app/cli/main.spl --mode dynload --threads $threads --cache-dir $cache_root/seed-phase1 --timeout $seed_file_timeout --verbose $* --output build/bootstrap/stage1/simple$exe" > "$evidence_root/seed-argv-display.txt"
-  echo "[bootstrap] build-mode=file (seed-native file -> obj build; pass --build-mode=phased with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debug troubleshooting)" >&2
+  echo "[bootstrap] build-mode=file (seed-native file -> obj ONLY; phased HIR/MIR/OBJ is permanently disabled)" >&2
   RUST_LOG=error SIMPLE_BOOTSTRAP=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_FILE_WORKERS=1 \
     "src/compiler_rust/target/bootstrap/simple$exe" native-build \
     --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
@@ -333,13 +382,13 @@ retain_rejected_candidate() {
 }
 rm -rf "$probe" && mkdir -p "$probe"
 printf 'fn main():\n    print "phase-ladder-%s-ok"\n' "$next" > "$probe/hello.spl"
+place_libunwind "$bin"
 "./$bin" --version
-# SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 (call site only): Hello proves the new compiler builds
+# Direct single-unit route (call site only): Hello proves the new compiler builds
 # and runs a program, not the per-file pool. The pool admits >= 2 workers at a
 # 9 GB estimate each, which a 16 GB hosted runner refuses even for one file
-# (Linux rung 2, run 43138682296: "per-file worker pool refused"); the
-# refusal names this variable as the explicit single-process build.
-if ! SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
+# (Linux rung 2, run 43138682296: "per-file worker pool refused").
+if ! SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 \
      SIMPLE_SCV_INVENTORY_COLD_INIT="${SIMPLE_SCV_INVENTORY_COLD_INIT:-1}" \
      SIMPLE_SCV_FREEZE_FALLBACK="${SIMPLE_SCV_FREEZE_FALLBACK:-1}" \
      SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
@@ -347,10 +396,10 @@ if ! SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
   # A crashing compiler leaves no core on hosted runners: replay under lldb
   # (macOS) or gdb for a backtrace, then fail.
   if command -v lldb >/dev/null 2>&1; then
-    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
+    SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
       lldb --batch -o run -o "bt 40" -o "register read" -- "./$bin" native-build "$probe/hello.spl" -o "$probe/hello$exe" || :
   elif command -v gdb >/dev/null 2>&1; then
-    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
+    SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
       gdb -q -batch -ex run -ex "bt 40" --args "./$bin" native-build "$probe/hello.spl" -o "$probe/hello$exe" || :
   fi
   # Keep the rejected compiler for offline analysis; no PHASE file, so no
@@ -359,6 +408,7 @@ if ! SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
   echo "phase-ladder: phase $next hello build failed" >&2
   exit 1
 fi
+place_libunwind "$probe/hello$exe"
 # POSIX sh has no pipefail: piping Hello to grep would hide its native exit
 # status and admit a program which prints the marker before failing. Preserve
 # the run independently and accept only the complete expected line.

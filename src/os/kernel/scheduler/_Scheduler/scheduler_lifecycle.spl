@@ -30,7 +30,7 @@ use os.kernel.types.task_types.{
     user_process_image_initial_stack_bytes
 }
 use os.kernel.types.capability_types.{CapabilitySet}
-use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.hal.arch_context.{Architecture, Riscv64Context}
 use os.kernel.loader.executable_source.{resolve_executable_bytes}
 use os.kernel.loader.process_image.{build_user_process_image}
 use os.kernel.fd_io.{posix_close_task_fds_with_backends}
@@ -67,10 +67,8 @@ use os.kernel.scheduler.scheduler_task_mgmt.{
     sched_create_task_impl,
     sched_prepare_exit_task_by_id_impl,
     sched_finalize_exit_task_by_id_with_code_impl,
-    sched_block_task_impl, sched_unblock_task_impl,
     sched_wake_expired_sleepers_impl,
     sched_set_task_name_impl,
-    sched_restrict_isolation_impl,
     sched_wait_for_collect_impl,
     sched_release_task_address_space,
     _find_slot_in, _find_empty_slot_in
@@ -92,7 +90,7 @@ use os.kernel.scheduler.scheduler_algorithm.{
 use os.kernel.scheduler.scheduler_exec.{
     sched_new_with_topology_impl,
     sched_create_user_task_pid_impl,
-    sched_create_user_task_from_bytes_pid_impl,
+    sched_create_user_task_from_bytes_with_args_pid_impl,
     sched_create_bootstrap_user_task_pid_impl,
     sched_adopt_mapped_user_task_and_run_impl,
     sched_prepare_reap_adopted_user_task_v1,
@@ -100,6 +98,13 @@ use os.kernel.scheduler.scheduler_exec.{
     sched_clone_task_impl,
     sched_exec_image_impl
 }
+
+# Bounded per-task RV64 trap-frame ownership table (keeps @repr(C)
+# TaskControlBlock offsets unchanged across architectures).
+var g_rv64_user_frame_owner_id: [u64; 256] = [0; 256]
+var g_rv64_user_frame_stack_top: [u64; 256] = [0; 256]
+var g_rv64_user_frame_stack_pages: [u64; 256] = [0; 256]
+var g_rv64_user_frames: [Riscv64Context?; 256] = [None; 256]
 use os.kernel.scheduler.green_carrier.{
     GreenCarrierSchedulerIntent, GreenCarrierExecutionResult, GreenCarrierParallelismState,
     GreenCarrierRunQueueState, GreenCarrierRebalanceResult, GreenCarrierRebalancePassResult,
@@ -166,6 +171,7 @@ impl Scheduler:
         id
 
     me create_user_task_pid(image: UserProcessImage, priority: TaskPriority, caps: CapabilitySet) -> u64:
+        self.collect_orphans()
         val (pid, new_tasks, slot) = sched_create_user_task_pid_impl(self.tasks, self.current, image, priority, caps)
         self.tasks = new_tasks
         if pid != 0 and slot >= 0:
@@ -173,7 +179,11 @@ impl Scheduler:
         pid
 
     me create_user_task_from_bytes_pid(path: text, bytes: [u8], arch: Architecture, priority: TaskPriority, caps: CapabilitySet) -> u64:
-        val (pid, new_tasks, slot) = sched_create_user_task_from_bytes_pid_impl(self.tasks, self.current, path, bytes, arch, priority, caps)
+        self.create_user_task_from_bytes_with_args_pid(path, bytes, arch, [], [], priority, caps)
+
+    me create_user_task_from_bytes_with_args_pid(path: text, bytes: [u8], arch: Architecture, argv: [text], envp: [text], priority: TaskPriority, caps: CapabilitySet) -> u64:
+        self.collect_orphans()
+        val (pid, new_tasks, slot) = sched_create_user_task_from_bytes_with_args_pid_impl(self.tasks, self.current, path, bytes, arch, argv, envp, priority, caps)
         self.tasks = new_tasks
         if pid != 0 and slot >= 0:
             self._enqueue_ready_at_slot(TaskId(id: pid), slot)
@@ -268,8 +278,8 @@ impl Scheduler:
 
         This does not allocate or map memory. It exists so freestanding probe
         entries can provide their own minimal page-table root without changing
-        the production `create_user_task_pid` API. The probe context gets IOPL
-        and clears IF because the minimal probe CR3 does not install a user
+        the production `create_user_task_pid` API. The probe context
+        clears IF because the minimal probe CR3 does not install a user
         interrupt IDT mapping before the ring-3 marker payload runs.
         """
         if pid == 0 or cr3_phys == 0 or cr3_phys == 1:
@@ -285,10 +295,10 @@ impl Scheduler:
             return false
         task.address_space = cr3_phys
         var ctx = task.context
-        ctx.rflags = (ctx.rflags | 0x3000) & ~0x200
+        ctx.rflags = ctx.rflags & ~0x200
         task.context = ctx
         var uctx = task.user_context.unwrap()
-        uctx.rflags = (uctx.rflags | 0x3000) & ~0x200
+        uctx.rflags = uctx.rflags & ~0x200
         task.user_context = Some(uctx)
         var isolation = task.isolation
         isolation.address_space_id = cr3_phys
@@ -347,29 +357,39 @@ impl Scheduler:
         self._enqueue_ready(self.current)
 
     me block_task(id: TaskId, reason: BlockReason):
-        val new_tasks = sched_block_task_impl(self.tasks, id, reason)
-        self.tasks = new_tasks
-        self._remove_ready(id)
+        val slot = self._find_slot(id)
+        if slot < 0:
+            return
+        val may_block = match self.tasks[slot].unwrap().state:
+            case TaskState.PreparingExit: false
+            case TaskState.Zombie: false
+            case _: true
+        # Records are changed in place here and in the ready queues: a copy of a task or
+        # of a queue would stay on the kernel's heap.
+        if may_block:
+            self.tasks[slot]!.state = TaskState.Blocked(reason: reason)
+        self._remove_ready_at(slot, id.id)
 
     me unblock_task(id: TaskId):
         self.unblock_task_on_cpu(id, self._current_cpu_hint())
 
     me unblock_task_on_cpu(id: TaskId, waker_cpu: u32) -> SchedulerPreemptionDecision:
-        val new_tasks = sched_unblock_task_impl(self.tasks, id)
-        val slot = _find_slot_in(new_tasks, id)
-        if slot < 0:
+        val slot = self._find_slot(id)
+        val was_blocked = if slot < 0: false else: match self.tasks[slot].unwrap().state:
+            case TaskState.Blocked(reason): true
+            case _: false
+        # One that is ready already stands in the queues, and must not stand there twice.
+        if not was_blocked:
             return SchedulerPreemptionDecision(
                 should_preempt: false, cpu: self._normalize_cpu(waker_cpu),
                 task: id, reason: SchedulerPreemptionReason.None
             )
-        self.tasks = new_tasks
+        self.tasks[slot]!.state = TaskState.Ready
+        self.tasks[slot]!.ticks_remaining = TIME_SLICE_TICKS
         val wake_cpu = self._normalize_cpu(waker_cpu)
-        self._enqueue_woken_ready(id, wake_cpu)
+        self._enqueue_woken_ready_at(slot, id.id, wake_cpu)
         self._maybe_rebalance_after_wake(wake_cpu)
-        var selected_cpu = wake_cpu
-        val updated = self.get_task(id)
-        if updated != nil:
-            selected_cpu = updated.unwrap().assigned_cpu
+        val selected_cpu = self.tasks[slot].unwrap().assigned_cpu
         val decision = sched_wakeup_preemption_decision(self.tasks, self.current_by_cpu, id, selected_cpu)
         if decision.should_preempt:
             self.preempt_pending_by_cpu[selected_cpu as i64] = Some(id)
@@ -450,7 +470,7 @@ impl Scheduler:
         val tcb = self.tasks[current_slot]
         if tcb == nil:
             return self.schedule()
-        var task = tcb
+        var task = tcb.unwrap()
         task.context = ctx
         task = _account_task_tick(task)
         task = self._account_realtime_tick(task, 0u32)
@@ -477,6 +497,19 @@ impl Scheduler:
 
     fn get_current() -> TaskId:
         self.current
+
+    fn has_task(id: TaskId) -> bool:
+        self._find_slot(id) >= 0
+
+    fn parent_pid(id: TaskId) -> u64:
+        """0 for a task without a parent or that does not exist. get_task and
+        task_control_parent_pid would leave a copy of the whole task on the kernel's heap."""
+        val slot = self._find_slot(id)
+        if slot < 0:
+            return 0
+        if self.tasks[slot].unwrap().parent.is_none():
+            return 0
+        self.tasks[slot].unwrap().parent.unwrap().id
 
     fn get_task(id: TaskId) -> TaskControlBlock?:
         val slot = self._find_slot(id)
@@ -665,3 +698,48 @@ impl Scheduler:
             self.topology.cpu_count as i64
         )
         true
+
+    me rv64_install_user_execution_state(
+        task_id: TaskId,
+        frame: Riscv64Context,
+        trap_stack_top: u64,
+        trap_stack_pages: u64
+    ) -> bool:
+        """Bind an RV64 user task's initial trap frame and owned supervisor trap stack."""
+        if task_id.id == 0u64 or trap_stack_top == 0u64 or trap_stack_pages == 0u64:
+            return false
+        if frame.fp_pad != trap_stack_top:
+            return false
+        val slot = self._find_slot(task_id)
+        if slot < 0 or slot >= MAX_TASKS:
+            return false
+        g_rv64_user_frame_owner_id[slot] = task_id.id
+        g_rv64_user_frame_stack_top[slot] = trap_stack_top
+        g_rv64_user_frame_stack_pages[slot] = trap_stack_pages
+        g_rv64_user_frames[slot] = Some(frame)
+        true
+
+    me rv64_save_user_trap_frame(task_id: TaskId, frame: Riscv64Context) -> bool:
+        """Persist a stopped RV64 user trap frame only if its stack matches ownership."""
+        if task_id.id == 0u64:
+            return false
+        val slot = self._find_slot(task_id)
+        if slot < 0 or slot >= MAX_TASKS:
+            return false
+        if g_rv64_user_frame_owner_id[slot] != task_id.id:
+            return false
+        if frame.fp_pad != g_rv64_user_frame_stack_top[slot]:
+            return false
+        g_rv64_user_frames[slot] = Some(frame)
+        true
+
+    fn rv64_user_trap_frame(self, task_id: TaskId) -> Riscv64Context?:
+        """Return the saved RV64 user trap frame for `task_id`, if owned."""
+        if task_id.id == 0u64:
+            return None
+        val slot = self._find_slot(task_id)
+        if slot < 0 or slot >= MAX_TASKS:
+            return None
+        if g_rv64_user_frame_owner_id[slot] != task_id.id:
+            return None
+        g_rv64_user_frames[slot]

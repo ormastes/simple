@@ -1,0 +1,48 @@
+# Reproducer spec for jit_method_name_as_callback_gives_wrong_result_2026-12-25
+#
+# Verifies that `a.map(c.twice)` / `a.filter(c.big)` (a method requiring an
+# argument given without parentheses) is rejected in both the Rust seed
+# interpreter and seed JIT with an error naming the missing parameter `x`,
+# never returning `map []` / `any true` with exit code 0.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed JIT method name as callback reproducer":
+    it "routes no-paren method fallback through lower_method_call_on_hir_receiver with arity checking":
+        val access_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/access.rs")
+        expect(access_rs).to_contain("self.lower_method_call_on_hir_receiver(*recv_hir, field, &[], &[], None, ctx)")
+        expect(access_rs).to_contain("Self::check_positional_call_arity")
+
+    it "rejects method_name_as_callback.spl and method_name_as_filter.spl naming missing parameter x":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            for fixture in [
+                "test/fixtures/repro/vpclean_r2d/method_name_as_callback.spl",
+                "test/fixtures/repro/vpclean_r2d/method_name_as_filter.spl",
+            ]:
+                env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+                env_set("SIMPLE_JIT_STRICT_ALL", "")
+                val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["run", "--mode=interpreter", fixture], 30000, 65536)
+                env_set("SIMPLE_EXECUTION_MODE", "jit")
+                env_set("SIMPLE_JIT_STRICT_ALL", "1")
+                val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["run", "--mode=jit", fixture], 30000, 65536)
+                expect(i_code != 0).to_equal(true)
+                expect(i_out + i_err).to_contain("x")
+                expect(j_code != 0).to_equal(true)
+                expect(j_out + j_err).to_contain("x")
+                expect(j_out.contains("map []")).to_equal(false)
+                expect(j_out.contains("any true")).to_equal(false)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_cb_f64_opt_p2.rs")
+            expect(test_rs).to_contain("fn b1_method_name_as_callback_rejected_naming_missing_param()")

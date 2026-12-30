@@ -1,0 +1,102 @@
+# @tag:linux
+# Reason: Builds temporary ELF/Mach-O C fixtures with cc/clang -shared -fPIC for check-no-unresolved-runtime-symbols.shs.
+"""
+## Purpose and audience
+Reproducer spec for stage4_full_cli_unlinkable_579_unresolved_runtime_symbols_2026-09-01.
+Maintainers of `scripts/check/check-no-unresolved-runtime-symbols.shs` and the Stage 4 CLI link path.
+
+Exercises the real ELF undefined-runtime-symbol detection path of
+`scripts/check/check-no-unresolved-runtime-symbols.shs --bin <elf>` with
+self-contained C fixtures built in a temporary directory:
+- A clean ELF executable defining its own `rt_*` symbol passes (`rc == 0`, `PASS`).
+- An ELF shared object carrying an undefined `rt_*` reference (the NULL-GOT
+  defect class) fails closed (`rc == 1`, `FAIL`, names the missing symbol).
+- A clean libc-only ELF executable passes (`rc == 0`, `PASS`).
+
+No hardcoded host artifact paths are used.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn run_script_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+fn _last_line(out: text) -> text:
+    var last = ""
+    for line in out.split("\n"):
+        if line.trim() != "":
+            last = line.trim()
+    last
+
+describe "unresolved runtime symbol guard reproduces Stage 4 ELF link defect class":
+    it "has a POSIX shell and C compiler available":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+        val (cc_out, _cc_err, cc_rc) = run_script_sh("command -v cc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1")
+        expect(cc_rc).to_equal(0)
+
+    it "passes a clean ELF binary whose runtime symbols are all defined":
+        step("Compile a self-contained ELF defining rt_repro_present and run the guard")
+        val cmd = r"""
+d=$(mktemp -d) || exit 9
+trap 'rm -rf "$d"' EXIT
+CC=$(command -v cc || command -v clang) || exit 9
+cat > "$d/clean.c" <<'EOF'
+#include <stdio.h>
+long rt_repro_present(long x) { return x + 41; }
+int main(void) { printf("%ld\n", rt_repro_present(1)); return 0; }
+EOF
+"$CC" -o "$d/clean.bin" "$d/clean.c" || exit 9
+sh scripts/check/check-no-unresolved-runtime-symbols.shs --bin "$d/clean.bin"
+"""
+        val (out, _err, code) = run_script_sh(cmd)
+        expect(code).to_equal(0)
+        expect(out.contains("binaries=checked(1 binary(ies))")).to_equal(true)
+        expect(_last_line(out).starts_with("PASS")).to_equal(true)
+        expect(_last_line(out).contains("0 unresolved")).to_equal(true)
+
+    it "fails closed and names an undefined rt_* symbol in an ELF artifact":
+        step("Build an ELF shared object with an unresolved rt_repro_missing reference and run the guard")
+        val cmd = r"""
+d=$(mktemp -d) || exit 9
+trap 'rm -rf "$d"' EXIT
+CC=$(command -v cc || command -v clang) || exit 9
+cat > "$d/missing.c" <<'EOF'
+long rt_repro_missing(long x);
+long repro_entry(void) { return rt_repro_missing(1); }
+EOF
+case "$(uname -s)" in
+    Darwin) flag="-Wl,-undefined,dynamic_lookup" ;;
+    *)      flag="-Wl,--unresolved-symbols=ignore-all" ;;
+esac
+"$CC" -shared -fPIC -o "$d/missing.so" "$d/missing.c" $flag || exit 9
+sh scripts/check/check-no-unresolved-runtime-symbols.shs --bin "$d/missing.so"
+"""
+        val (out, _err, code) = run_script_sh(cmd)
+        expect(code).to_equal(1)
+        expect(out.contains("PASS")).to_equal(false)
+        val last = _last_line(out)
+        expect(last.starts_with("FAIL")).to_equal(true)
+        expect(last.contains("rt_repro_missing")).to_equal(true)
+
+    it "passes a libc-only ELF binary with zero runtime-prefixed undefined symbols":
+        step("Compile a libc-only ELF and confirm 0 symbol(s) checked passes non-vacuously")
+        val cmd = r"""
+d=$(mktemp -d) || exit 9
+trap 'rm -rf "$d"' EXIT
+CC=$(command -v cc || command -v clang) || exit 9
+cat > "$d/libc.c" <<'EOF'
+#include <stdio.h>
+int main(void) { puts("ok"); return 0; }
+EOF
+"$CC" -o "$d/libc.bin" "$d/libc.c" || exit 9
+sh scripts/check/check-no-unresolved-runtime-symbols.shs --bin "$d/libc.bin"
+"""
+        val (out, _err, code) = run_script_sh(cmd)
+        expect(code).to_equal(0)
+        expect(_last_line(out).starts_with("PASS")).to_equal(true)
+        expect(_last_line(out).contains("0 unresolved")).to_equal(true)

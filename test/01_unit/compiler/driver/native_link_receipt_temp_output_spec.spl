@@ -1,0 +1,94 @@
+# @cover src/compiler/80.driver/driver_build/native_link_receipt_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native link receipt normalizes temporary native-build output paths
+
+Regression for `native_build_link_receipt_never_hits_2026-12-23`:
+`native-build` links into `<output>.simple-native-build-<pid>-<micros>.tmp`
+before renaming onto `<output>`. Both the link key and `<output>.link-receipt`
+path must use `<output>`, and a cache hit must stage `<output>` at the
+requested temporary path without writing any `.tmp.link-receipt` file.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists, file_read, file_rename, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set}
+use compiler.common.cache_contract.native_initializer_result_v2.{NativeLinkedArtifactV2}
+use compiler.backend.backend.backend_types.{NativeLinkOptions}
+use compiler.backend.backend.llvm_native_link.{llvm_native_prefers_size_linker_v1}
+use compiler.driver.driver_build.native_link_receipt_v1.{
+    native_executable_link_with_runner_v1,
+    native_link_input_digest_v1,
+    native_link_options_text_v1,
+    native_link_with_receipt_v2,
+    _observed_link_key_v1,
+    _file_digest_v1
+}
+
+fn _dummy_link_opts() -> NativeLinkOptions:
+    NativeLinkOptions.default()
+
+fn _fake_write_binary(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    if not file_write(output, "fake-linked-binary"):
+        return Err("failed to write fake linked output")
+    Ok(NativeLinkedArtifactV2(output_path: output, startup: None))
+
+describe "native link receipt with temporary native-build output paths":
+    it "publishes receipt under final output path and keeps identical key across temp paths":
+        val root = secure_temp_dir(get_temp_dir(), "link-receipt-tmp-").unwrap()
+        val obj = root + "/unit.o"
+        expect(file_write(obj, "object-bytes")).to_equal(true)
+        val obj_digest = native_link_input_digest_v1(obj)
+        val opts = _dummy_link_opts()
+        val user_out = root + "/prog"
+        val tmp1 = user_out + ".simple-native-build-111-222.tmp"
+        val tmp2 = user_out + ".simple-native-build-333-444.tmp"
+        val prefer_size = llvm_native_prefers_size_linker_v1(opts, 1)
+        val expected_key = _observed_link_key_v1([obj_digest], user_out, native_link_options_text_v1(opts),
+            opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size)
+        expect(expected_key.len()).to_equal(64)
+
+        val r1 = native_executable_link_with_runner_v1([obj], tmp1, opts, [obj_digest], expected_key, "", _fake_write_binary)
+        expect(r1.is_ok()).to_equal(true)
+        expect(file_exists(user_out + ".link-receipt")).to_equal(true)
+        expect(file_exists(tmp1 + ".link-receipt")).to_equal(false)
+        val receipt1 = file_read(user_out + ".link-receipt")
+        expect(receipt1).to_contain("key: " + expected_key)
+        expect(file_rename(tmp1, user_out)).to_equal(true)
+
+        val r2 = native_executable_link_with_runner_v1([obj], tmp2, opts, [obj_digest], expected_key, "", _fake_write_binary)
+        expect(r2.is_ok()).to_equal(true)
+        expect(file_exists(tmp2 + ".link-receipt")).to_equal(false)
+        val receipt2 = file_read(user_out + ".link-receipt")
+        expect(receipt2).to_equal(receipt1)
+        val _cleanup = dir_remove_all(root)
+
+    it "hits SIMPLE_LINK_RECEIPT=1 for a new temp path and stages the verified output":
+        val root = secure_temp_dir(get_temp_dir(), "link-receipt-hit-").unwrap()
+        val obj = root + "/unit.o"
+        expect(file_write(obj, "object-bytes")).to_equal(true)
+        val obj_digest = native_link_input_digest_v1(obj)
+        val opts = _dummy_link_opts()
+        val user_out = root + "/prog"
+        val tmp1 = user_out + ".simple-native-build-100-200.tmp"
+        val tmp2 = user_out + ".simple-native-build-500-600.tmp"
+        val prefer_size = llvm_native_prefers_size_linker_v1(opts, 1)
+        val key = _observed_link_key_v1([obj_digest], user_out, native_link_options_text_v1(opts),
+            opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size)
+        val r1 = native_executable_link_with_runner_v1([obj], tmp1, opts, [obj_digest], key, "", _fake_write_binary)
+        expect(r1.is_ok()).to_equal(true)
+        expect(file_rename(tmp1, user_out)).to_equal(true)
+
+        val prev_mode = env_get("SIMPLE_LINK_RECEIPT") ?? ""
+        env_set("SIMPLE_LINK_RECEIPT", "1")
+        val hit = native_link_with_receipt_v2([obj], tmp2, opts)
+        env_set("SIMPLE_LINK_RECEIPT", prev_mode)
+
+        expect(hit.is_ok()).to_equal(true)
+        expect(hit.unwrap().output_path).to_equal(tmp2)
+        expect(file_exists(tmp2)).to_equal(true)
+        expect(_file_digest_v1(tmp2)).to_equal(_file_digest_v1(user_out))
+        expect(file_exists(tmp2 + ".link-receipt")).to_equal(false)
+        val _cleanup = dir_remove_all(root)

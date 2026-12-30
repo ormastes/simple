@@ -367,6 +367,15 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAlloc<A> {
     }
 }
 
+/// True when `TrackingAlloc` has observed at least one allocation in this
+/// process (true in `simple` where `TrackingAlloc` is `#[global_allocator]`,
+/// false in unit-test or embedded binaries using the default Rust allocator).
+#[inline]
+pub fn is_active() -> bool {
+    TOTAL_ALLOCS.load(Ordering::Relaxed) != 0
+        || PENDING_ALLOCS.try_with(|c| c.get() != 0).unwrap_or(false)
+}
+
 /// Currently-live heap bytes. Includes this thread's unpublished delta, so a
 /// same-thread before/after difference stays exact.
 pub fn live() -> usize {

@@ -1,0 +1,168 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Match on generic enum constructed without type annotation (prevention)
+
+Prevention cases for `generic_enum_match_on_untyped_constructor_result_refused_2026-12-24`:
+- multi-parameter generic enum (`Pair<A, B>`)
+- struct-variant generic enum (`Boxed<T>` with named and positional arguments)
+- nested generic enum constructor (`Hold.Full(Hold.Full(42))`)
+- generic function forwarding (`fn unwrap_hold<U>(x: U)`)
+- fail-closed guards: unit variant (`Hold.Empty`), partially undetermined
+  (`Either.Left(3)`), and mismatched enum owner (`Other.Full(n)`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn hir_errors_only(src: text) -> [text]:
+    val ast = parse_full_frontend(src, "gen_enum_prev.spl", "gen_enum_prev", Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var hl = HirLowering.with_filename("gen_enum_prev.spl")
+    val _hir = hl.lower_module(ast)
+    var msgs: [text] = []
+    for err in hl.errors:
+        msgs.push(err.message)
+    msgs
+
+fn interp_i64_no_errors(src: text) -> i64:
+    val ast = parse_full_frontend(src, "gen_enum_prev.spl", "gen_enum_prev", Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var hl = HirLowering.with_filename("gen_enum_prev.spl")
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): n
+        case _: -1
+
+describe "Generic enum untyped constructor inference (prevention)":
+    it "infers multi-parameter, struct-variant, nested, and generic-param constructors":
+        step("Multi-parameter Pair<i64, text>")
+        val src_pair = """enum Pair<A, B>:
+    Both(A, B)
+    Empty
+
+fn main() -> i64:
+    val p = Pair.Both(5, "ok")
+    match p:
+        case Pair.Both(n, s): n + s.len()
+        case Pair.Empty: 0
+"""
+        expect(interp_i64_no_errors(src_pair)).to_equal(7)
+
+        step("Struct-variant Boxed<i64> with named and positional arguments")
+        val src_struct = """enum Boxed<T>:
+    Item(v: T)
+    Empty
+
+fn main() -> i64:
+    val b1 = Boxed.Item(v: 9)
+    val b2 = Boxed.Item(4)
+    val r1 = match b1:
+        case Boxed.Item(x): x
+        case Boxed.Empty: 0
+    val r2 = match b2:
+        case Boxed.Item(y): y
+        case Boxed.Empty: 0
+    r1 + r2
+"""
+        expect(interp_i64_no_errors(src_struct)).to_equal(13)
+
+        step("Nested Hold<Hold<i64>>")
+        val src_nested = """enum Hold<T>:
+    Full(T)
+    Empty
+
+fn main() -> i64:
+    val outer = Hold.Full(Hold.Full(42))
+    match outer:
+        case Hold.Full(inner):
+            match inner:
+                case Hold.Full(n): n
+                case Hold.Empty: 0
+        case Hold.Empty: 0
+"""
+        expect(interp_i64_no_errors(src_nested)).to_equal(42)
+
+        step("Generic function parameter forwarding Hold<U>")
+        val src_generic_fn = """enum Hold<T>:
+    Full(T)
+    Empty
+
+fn unwrap_hold<U>(x: U) -> U:
+    val h = Hold.Full(x)
+    match h:
+        case Hold.Full(n): n
+        case Hold.Empty: x
+
+fn main() -> i64:
+    unwrap_hold(19)
+"""
+        expect(hir_errors_only(src_generic_fn).len()).to_equal(0)
+
+    it "still fails closed when type arguments are undetermined or owner mismatches":
+        step("Unit variant Hold.Empty cannot determine T for a named payload binder")
+        val src_unit = """enum Hold<T>:
+    Full(T)
+    Empty
+
+fn main() -> i64:
+    val h = Hold.Empty
+    match h:
+        case Hold.Full(n): n
+        case Hold.Empty: 0
+"""
+        val unit_errs = hir_errors_only(src_unit)
+        var saw_owner_err = false
+        for m in unit_errs:
+            if m.contains("generic enum pattern requires its declared subject owner"):
+                saw_owner_err = true
+        expect(saw_owner_err).to_equal(true)
+
+        step("Partially determined Either.Left(3) does not fabricate R")
+        val src_either = """enum Either<L, R>:
+    Left(L)
+    Right(R)
+
+fn main() -> i64:
+    val e = Either.Left(3)
+    match e:
+        case Either.Left(n): n
+        case Either.Right(_): 0
+"""
+        val either_errs = hir_errors_only(src_either)
+        var saw_either_err = false
+        for m in either_errs:
+            if m.contains("generic enum pattern requires its declared subject owner"):
+                saw_either_err = true
+        expect(saw_either_err).to_equal(true)
+
+        step("Mismatched qualified enum owner is still refused")
+        val src_mismatch = """enum Hold<T>:
+    Full(T)
+    Empty
+
+enum Other<T>:
+    Full(T)
+    Empty
+
+fn main() -> i64:
+    val h = Hold.Full(3)
+    match h:
+        case Other.Full(n): n
+        case _: 0
+"""
+        val mismatch_errs = hir_errors_only(src_mismatch)
+        var saw_mismatch_err = false
+        for m in mismatch_errs:
+            if m.contains("qualified enum pattern owner differs from subject owner"):
+                saw_mismatch_err = true
+        expect(saw_mismatch_err).to_equal(true)

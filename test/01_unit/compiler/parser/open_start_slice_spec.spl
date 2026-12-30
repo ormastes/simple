@@ -1,0 +1,171 @@
+# Regression for open-start range slices (`s[..2]`, `xs[..3]`, `s[..]`,
+# `xs[..]`, `s[..=2]`, `xs[..=2]`, `"{s[..2]}"`) in the self-hosted parser
+# and frontend -> HIR -> MIR -> LLVM lowering.
+# Bug: doc/08_tracking/bug/db/selfhosted_slice_without_start_refused_and_silent_in_text_2026-12-26.sdn
+# @req REQ-SSPEC-COMPILER
+# @tag:unit
+# @tag:compiler
+# @tag:parser
+
+use std.spec.{describe, it, expect}
+use compiler.core.parser.{parser_init, parser_get_errors, parser_has_errors, parse_module}
+use compiler.core.parser_expr.{parse_expr}
+use compiler.core.ast.{ast_reset, EXPR_INDEX, EXPR_RANGE, EXPR_SPREAD, EXPR_CALL, EXPR_INT_LIT, EXPR_UNARY, EXPR_IDENT, EXPR_METHOD_CALL, expr_get_tag, expr_get_left, expr_get_right, expr_get_int, expr_get_str, expr_get_args}
+use compiler.frontend.core.string_interpolation_expand.{parse_string_interpolation_regions, interp_brace_warnings_reset, interp_brace_warning_count}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn parse_expr_clean(source: text) -> i64:
+    ast_reset()
+    parser_init(source)
+    val node = parse_expr()
+    expect(parser_get_errors().len()).to_equal(0)
+    node
+
+fn parse_range_shape(source: text) -> text:
+    ast_reset()
+    parser_init(source)
+    val node = parse_expr()
+    if parser_get_errors().len() > 0:
+        return "ERR:" + parser_get_errors().join("; ")
+    if expr_get_tag(node) != EXPR_INDEX:
+        return "NOT_INDEX:" + "{expr_get_tag(node)}"
+    val idx = expr_get_right(node)
+    if expr_get_tag(idx) != EXPR_RANGE:
+        return "NOT_RANGE:" + "{expr_get_tag(idx)}"
+    val s = expr_get_left(idx)
+    val e = expr_get_right(idx)
+    val s_txt = if s < 0: "_" else: (if expr_get_tag(s) == EXPR_INT_LIT: "{expr_get_int(s)}" else: "tag{expr_get_tag(s)}")
+    val e_txt = if e < 0: "_" else: (if expr_get_tag(e) == EXPR_INT_LIT: "{expr_get_int(e)}" else: "tag{expr_get_tag(e)}")
+    val incl = if expr_get_int(idx) != 0: "incl" else: "excl"
+    "{s_txt}..{e_txt}:{incl}"
+
+fn parse_module_clean(source: text, name: text) -> bool:
+    ast_reset()
+    parse_module(source, name)
+    not parser_has_errors()
+
+fn slice_artifacts(source: text, target: text) -> (text, text):
+    val filename = "open_start_slice_" + target + ".spl"
+    val module = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var serialized = ""
+    for error in hir_lowering.errors:
+        serialized = serialized + "HIR_ERROR:" + error.message + "\n"
+    for error in lowering.errors:
+        serialized = serialized + "MIR_ERROR:" + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with("." + target):
+            serialized = serialized + serialize_mir_function(function)
+    if hir_lowering.errors.len() != 0 or lowering.errors.len() != 0:
+        return (serialized, "")
+    var translator = MirToLlvm.create(filename, CodegenTarget.X86_64, nil)
+    (serialized, translator.translate_module(mir))
+
+describe "open-start slice parsing":
+    it "parses ..end, ..=end, and .. inside brackets":
+        expect(parse_range_shape("s[..2]")).to_equal("_..2:excl")
+        expect(parse_range_shape("xs[..3]")).to_equal("_..3:excl")
+        expect(parse_range_shape("s[..]")).to_equal("_.._:excl")
+        expect(parse_range_shape("xs[..]")).to_equal("_.._:excl")
+        expect(parse_range_shape("s[..=2]")).to_equal("_..2:incl")
+        expect(parse_range_shape("xs[..=2]")).to_equal("_..2:incl")
+        expect(parse_range_shape("s[..=]")).to_equal("_.._:incl")
+        # A negative literal end is a present EXPR_UNARY node, not the -1 absent marker.
+        expect(parse_range_shape("s[..=-1]")).to_equal("_..tag{EXPR_UNARY}:incl")
+        expect(parse_range_shape("s[1..]")).to_equal("1.._:excl")
+        expect(parse_range_shape("xs[1..3]")).to_equal("1..3:excl")
+        expect(parse_range_shape("xs[1..=2]")).to_equal("1..2:incl")
+
+    it "chains postfix calls after open-start slices":
+        val node = parse_expr_clean("xs[..2].len()")
+        expect(expr_get_tag(node)).to_equal(EXPR_METHOD_CALL)
+        expect(expr_get_str(node)).to_equal("len")
+        val recv = expr_get_left(node)
+        expect(expr_get_tag(recv)).to_equal(EXPR_INDEX)
+        expect(expr_get_tag(expr_get_right(recv))).to_equal(EXPR_RANGE)
+        expect(expr_get_left(expr_get_right(recv))).to_equal(-1)
+
+    it "parses open-start slices inside string interpolation without literalizing":
+        ast_reset()
+        interp_brace_warnings_reset()
+        val raw = r"{s[..2]}|{s[..=2]}|{xs[..2].len()}|"
+        val (rewritten, parts) = parse_string_interpolation_regions(raw)
+        expect(interp_brace_warning_count()).to_equal(0)
+        expect(rewritten).to_equal(raw)
+        expect(parts.len()).to_equal(3)
+        expect(expr_get_tag(parts[0])).to_equal(EXPR_INDEX)
+        expect(expr_get_tag(expr_get_right(parts[0]))).to_equal(EXPR_RANGE)
+        expect(expr_get_left(expr_get_right(parts[0]))).to_equal(-1)
+        expect(expr_get_int(expr_get_right(parts[0]))).to_equal(0)
+        expect(expr_get_int(expr_get_right(parts[1]))).to_equal(1)
+        expect(expr_get_tag(parts[2])).to_equal(EXPR_METHOD_CALL)
+
+    it "keeps for, match, and struct spread forms intact":
+        expect(parse_module_clean("fn f():\n    for i in 0..5:\n        print i\n", "for_excl.spl")).to_equal(true)
+        expect(parse_module_clean("fn f():\n    for i in 0..=5:\n        print i\n", "for_incl.spl")).to_equal(true)
+        expect(parse_module_clean("fn f(x: i64) -> i64:\n    match x:\n        case 1..5: 1\n        case 6..=9: 2\n        case ..0: 3\n        case _: 0\n", "match_rng.spl")).to_equal(true)
+        val spread_call = parse_expr_clean("Point(..base, y: 2)")
+        expect(expr_get_tag(spread_call)).to_equal(EXPR_CALL)
+        val spread_args = expr_get_args(spread_call)
+        expect(spread_args.len()).to_equal(2)
+        expect(expr_get_tag(spread_args[0])).to_equal(EXPR_SPREAD)
+
+        val arr_with_prefix_range = parse_expr_clean("[1, ..rest]")
+        expect(expr_get_args(arr_with_prefix_range).len()).to_equal(2)
+        val second = expr_get_args(arr_with_prefix_range)[1]
+        expect(expr_get_tag(second)).to_equal(EXPR_RANGE)
+        expect(expr_get_left(second)).to_equal(-1)
+
+describe "open-start slice lowering":
+    it "lowers s[..2], s[..=2], s[..] and xs[..3], xs[..=2], xs[..] to rt_slice":
+        val s_excl = slice_artifacts("fn pick(s: text) -> text:\n    s[..2]\n", "pick")
+        val s_incl = slice_artifacts("fn pick(s: text) -> text:\n    s[..=2]\n", "pick")
+        val s_full = slice_artifacts("fn pick(s: text) -> text:\n    s[..]\n", "pick")
+        val xs_excl = slice_artifacts("fn pick() -> [i64]:\n    val xs = [1, 2, 3, 4]\n    xs[..3]\n", "pick")
+        val xs_typed = slice_artifacts("fn pick() -> [i64]:\n    val xs: [i64] = [1, 2, 3, 4]\n    xs[..3]\n", "pick")
+        val xs_incl = slice_artifacts("fn pick() -> [i64]:\n    val xs = [1, 2, 3, 4]\n    xs[..=2]\n", "pick")
+        val xs_full = slice_artifacts("fn pick() -> [i64]:\n    val xs = [1, 2, 3, 4]\n    xs[..]\n", "pick")
+        for art in [s_excl, s_incl, s_full, xs_excl, xs_typed, xs_incl, xs_full]:
+            expect(art.0.contains("HIR_ERROR:")).to_equal(false)
+            expect(art.0.contains("MIR_ERROR:")).to_equal(false)
+            expect(art.0).to_contain("\"rt_slice\"")
+            expect(art.1).to_contain("call i64 @rt_slice(i64 ")
+        expect(s_incl.0).to_contain("slice_incl_max")
+        expect(xs_incl.0).to_contain("slice_incl_max")
+
+    it "lowers string interpolation containing open-start slices cleanly":
+        val interp_src = "fn pick(s: text) -> text:\n    \"" + r"{s[..2]}" + "\"\n"
+        interp_brace_warnings_reset()
+        val art = slice_artifacts(interp_src, "pick")
+        expect(interp_brace_warning_count()).to_equal(0)
+        expect(art.0.contains("HIR_ERROR:")).to_equal(false)
+        expect(art.0.contains("MIR_ERROR:")).to_equal(false)
+        expect(art.0).to_contain("\"rt_slice\"")
+        expect(art.1).to_contain("call i64 @rt_slice(i64 ")
+
+    it "lowers the complete open_start_slice repro cleanly to LLVM IR":
+        val repro = "fn main():\n" +
+            "    val s = \"hello\"\n" +
+            "    val xs = [1, 2, 3, 4]\n" +
+            "    val a = s[..2]\n" +
+            "    val b = s[..=2]\n" +
+            "    val c = s[..]\n" +
+            "    val d = xs[..2]\n" +
+            "    val e = s[1..=2]\n" +
+            "    val f = xs[0..=2]\n" +
+            "    print a + \" \" + b + \" \" + c + \" " + r"{d.len()}" + " \" + e + \" " + r"{f.len()}" + "\"\n" +
+            "    print \"" + r"{s[..2]}|{s[..=2]}|{xs[..2].len()}|" + "\"\n"
+        val art = slice_artifacts(repro, "main")
+        expect(art.0.contains("HIR_ERROR:")).to_equal(false)
+        expect(art.0.contains("MIR_ERROR:")).to_equal(false)
+        expect(art.1).to_contain("call i64 @rt_slice(i64 ")

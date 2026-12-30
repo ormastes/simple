@@ -1,0 +1,86 @@
+# @req: REQ-UNI-INST-006
+# Unit tests for WebDeployEngineV1 atomic CAS commits, collisions, reserved paths, rollback, and multi-tenant undeploy.
+
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.web_deploy_contract_v1.{
+    WebDeploymentV1, WebComponentKindV1, WebMigrationClassV1, WebRetentionPolicyV1
+}
+use std.nogc_sync_mut.install.web_deploy_v1.{
+    web_deploy_engine_new_v1, web_deploy_load_snapshot_v1,
+    web_deploy_stage_and_commit_v1, web_deploy_rollback_v1,
+    web_deploy_undeploy_v1
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+
+fn _dep(tenant: text, site: text, host: text, prefix: text, generation: text, rev: i64, body: text) -> WebDeploymentV1:
+    WebDeploymentV1(
+        host_id: "host-a",
+        tenant: tenant,
+        site: site,
+        release_lock: "lock-" + generation,
+        generation: generation,
+        expected_route_revision: rev,
+        hostname: host,
+        path_prefix: prefix,
+        component_kind: WebComponentKindV1.StaticSite,
+        backend_handle: "local:static",
+        identity_policy: "public-read",
+        secret_refs: [],
+        health_path: "/health",
+        migration_class: WebMigrationClassV1.Stateless,
+        retention_policy: WebRetentionPolicyV1.KeepData,
+        artifact_digest: sha256_text(body),
+        staging_rel_root: "stage/" + site,
+        tls_cert_ref: ""
+    )
+
+describe "nogc_sync_mut.install.web_deploy_v1":
+    it "commits multi-tenant routes with CAS, rejects collisions/reserved paths, rolls back, and undeploys one tenant":
+        val root = "/tmp/simple_lane_a_web_deploy_test"
+        dir_remove_all(root)
+        val engine = web_deploy_engine_new_v1(root, "host-a")
+
+        step("Deploy tenant-a docs gen-1 at revision 0 -> 1")
+        val d1 = _dep("tenant-a", "docs", "Docs.Local.", "/docs/", "gen-1", 0, "<h1>v1</h1>")
+        val s1 = web_deploy_stage_and_commit_v1(engine, d1, "index.html", "<h1>v1</h1>").unwrap()
+        expect s1.revision to_equal 1
+        expect s1.routes.len() to_equal 1
+        expect s1.routes[0].normalized_host to_equal "docs.local"
+        expect s1.routes[0].normalized_prefix to_equal "/docs"
+
+        step("Reject stale CAS revision, reserved path, and cross-tenant collision")
+        val stale = _dep("tenant-b", "blog", "docs.local", "/blog", "gen-1", 0, "<h1>b</h1>")
+        expect web_deploy_stage_and_commit_v1(engine, stale, "index.html", "<h1>b</h1>").is_err() to_be true
+
+        val reserved = _dep("tenant-b", "admin", "docs.local", "/management/v1", "gen-1", 1, "<h1>x</h1>")
+        expect web_deploy_stage_and_commit_v1(engine, reserved, "index.html", "<h1>x</h1>").is_err() to_be true
+
+        val collide = _dep("tenant-b", "clash", "docs.local", "/docs/sub", "gen-1", 1, "<h1>c</h1>")
+        expect web_deploy_stage_and_commit_v1(engine, collide, "index.html", "<h1>c</h1>").is_err() to_be true
+
+        step("Deploy independent tenant-b blog at /blog (rev 1 -> 2)")
+        val d2 = _dep("tenant-b", "blog", "docs.local", "/blog", "gen-1", 1, "<h1>blog</h1>")
+        val s2 = web_deploy_stage_and_commit_v1(engine, d2, "index.html", "<h1>blog</h1>").unwrap()
+        expect s2.revision to_equal 2
+        expect s2.routes.len() to_equal 2
+
+        step("Upgrade tenant-a to gen-2 (rev 2 -> 3), reject stale rollback, then rollback to gen-1 (rev 3 -> 4)")
+        val d3 = _dep("tenant-a", "docs", "docs.local", "/docs", "gen-2", 2, "<h1>v2</h1>")
+        val s3 = web_deploy_stage_and_commit_v1(engine, d3, "index.html", "<h1>v2</h1>").unwrap()
+        expect s3.revision to_equal 3
+        expect web_deploy_rollback_v1(engine, "tenant-a", "docs", 2, "gen-1").is_err() to_be true
+        val s4 = web_deploy_rollback_v1(engine, "tenant-a", "docs", 3, "gen-1").unwrap()
+        expect s4.revision to_equal 4
+
+        step("Undeploy tenant-a while preserving tenant-b")
+        val s5 = web_deploy_undeploy_v1(engine, "tenant-a", "docs", 4).unwrap()
+        expect s5.revision to_equal 5
+        expect s5.routes.len() to_equal 1
+        expect s5.routes[0].tenant to_equal "tenant-b"
+
+        val reloaded = web_deploy_load_snapshot_v1(engine).unwrap()
+        expect reloaded.revision to_equal 5
+        expect reloaded.routes.len() to_equal 1
+
+        dir_remove_all(root)

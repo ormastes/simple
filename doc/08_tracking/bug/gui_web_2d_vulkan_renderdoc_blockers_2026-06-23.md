@@ -5,7 +5,7 @@
 - **inferred**: reproduction needs a Linux host with a GPU, RenderDoc, and/or Electron/Chrome Vulkan backing. This triage host is Windows with no such lane, and `bin/simple` here is the Rust seed (v1.0.0-rc.1), not the self-hosted binary these evidence gates are written against.
 - **inferred**: "does not run on Windows" is not evidence of a fix, so no closure is claimed. The gate remains blocked until re-run on the Linux evidence lane.
 
-Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: verification_pending (P2) — 2026-12-21 gpu-lane-rel100: clang fallback fixed and contract specs green; Stage-4 Simple .rdc capture pending
 Date: 2026-06-23
 Area: GUI/web/2D Vulkan, RenderDoc capture gates
 
@@ -340,3 +340,9 @@ Current 2026-06-26 browser capture findings:
 
 ## Blocker Sync (2026-12-18)
 - Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_linux_aarch64_simple_rdc, blk_linux_autocapture_so_runtime`; `host_dependency`).
+
+## Update 2026-12-21 (GPU separated lane, `linux_aarch64_gb10`, `IMPL_SHA=84b4d3bc83478281388d6a97ea01e24de2943196`)
+
+- Updated `test/03_system/check/renderdoc_vulkan_autocapture_spec.spl` to resolve `CLANG_BIN` across `$CLANG`, `PATH`, `/home/yoon/dev/llvm/install/bin/clang`, `/usr/lib/llvm-23/bin/clang`, and `/usr/lib/llvm-18/bin/clang`.
+- Verified: `gui_renderdoc_pairwise_contract_test.shs` **PASS**, `gui_vulkan_pairwise_mismatch_contract_spec.spl` **4/4 PASS**, `renderdoc_vulkan_autocapture_spec.spl` **2/2 PASS**.
+- Status: **verification_pending** (pending deployed aarch64 Stage-4 Simple binary and Xvfb/lavapipe Simple Vulkan probe `.rdc` capture with `RDOC` magic). Evidence: `doc/08_tracking/evidence/gpu_lane_rel100_2026-12-21.md`.

@@ -1,6 +1,6 @@
 # Pure-Simple stage3 native-build heap corruption (c0000374), even on hello world
 
-Status: OPEN. Found 2026-11-08 while retesting
+Status: FIXED (2026-12-23, w5a-lane1: verified on P3A native-build hello.exe + SEED hir_cache_scoped_nil specs; see doc/08_tracking/evidence/wave5a_lane1_2026-12-23.md). Found 2026-11-08 while retesting
 phase2_result_payload_native_crash_2026_10_26.
 
 Binary: `C:/dev/p3new/s3new/s3_fable64b.exe` (24498176 bytes, built 2026-11-08 12:02,
@@ -89,3 +89,10 @@ stage3 rebuild.
 ## 2026-12-18 Windows x86_64 Verification (carbon-w4)
 
 - Verification (`633d8910f376`, `windows_x86_64`): `windows_stage4_compiler_backfill_{reproducer,prevention}_spec.spl` pass 4/4 under `rc.71`. Remains `verification_pending` awaiting Windows Stage 3 rebuild + `native-build` hello.spl.
+
+## 2026-12-23 Windows x86_64 Closure (w5a-lane1)
+
+- Closed (`fixed`) on `windows_x86_64`:
+  - `P3A` (`dea13bee85672eefd04b25bf2054f381d3c13a2d`, SHA-256 `66a954badd2d8256bacdff5fa3aaa0f88faa0ef755561601dfdc71dbcb9f24cd`): `native-build --threads 1 --cache-dir build/w5a1-cache test/04_smoke/bootstrap_hello_world.spl -o build/w5a1-cache/hello.exe` exited `0` (no `0xC0000374` heap corruption), and `hello.exe` printed `hello` (exit `0`).
+  - `SEED` (`63867a0a3d88bc791b760e216578efddff020026`, SHA-256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`): `hir_cache_scoped_nil_reproducer_spec.spl` `2/2` PASS, `hir_cache_scoped_nil_prevention_spec.spl` `3/3` PASS.
+  - Evidence: `doc/08_tracking/evidence/wave5a_lane1_2026-12-23.md`.

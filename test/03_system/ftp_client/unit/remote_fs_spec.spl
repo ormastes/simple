@@ -1,0 +1,63 @@
+"""
+## Purpose and audience
+Purpose: the RemoteFs path check, and the conformance suite judged on an in-memory file system.
+Audience: engineers of RemoteFs implementations (FTP lane L4, SFTP lane L8) and of the FTP server jail (L5).
+Plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md section 4.4.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+
+use std.spec.*
+use std.nogc_sync_mut.fs_driver.error.{errno_of}
+use std.nogc_async_mut.remote_fs.remote_fs.{remote_display_name, remote_local_name, remote_path_normalize, remote_stat}
+use std.nogc_async_mut.remote_fs.conformance.{remote_fs_conformance}
+use test.03_system.ftp_client.unit.memory_remote_fs.{MemoryRemoteFs}
+
+fn jailed(base: text, path: text) -> text:
+    match remote_path_normalize(base, path):
+        case Ok(full): full
+        case Err(error): "errno {errno_of(error)}"
+
+describe "remote path normalization":
+    it "resolves relative and absolute paths inside the base":
+        expect(jailed("/home/u", "a/./b//c")).to_equal("/home/u/a/b/c")
+        expect(jailed("/home/u", "a/../b")).to_equal("/home/u/b")
+        expect(jailed("/home/u", "/home/u/x")).to_equal("/home/u/x")
+        expect(jailed("/home/u/", "")).to_equal("/home/u")
+        expect(jailed("/", "/etc/../x")).to_equal("/x")
+
+    it "refuses every path that leaves the base":
+        expect(jailed("/home/u", "..")).to_equal("errno 13")
+        expect(jailed("/home/u", "../../x")).to_equal("errno 13")
+        expect(jailed("/home/u", "/etc/passwd")).to_equal("errno 13")
+        expect(jailed("/home/u", "/home/u2")).to_equal("errno 13")
+        expect(jailed("/home/u", "../u2/x")).to_equal("errno 13")
+        expect(jailed("/", "../x")).to_equal("errno 13")
+
+    it "refuses NUL and a relative base":
+        expect(jailed("/home/u", "a\0/../..")).to_equal("errno 22")
+        expect(jailed("home", "a")).to_equal("errno 22")
+
+describe "remote stat":
+    it "gives unknown and unbelievable values a safe default":
+        expect(remote_stat(false, -1, -1, -1).size.to_i64()).to_equal(0)
+        expect(remote_stat(false, 5, 2000000, -1).mtime_ns.to_i64()).to_equal(2000000000)
+        expect(remote_stat(false, 5, 253402300799000000, -1).mtime_ns.to_i64()).to_equal(0)
+
+describe "RemoteFs conformance suite":
+    it "passes a correct file system":
+        expect(remote_fs_conformance(MemoryRemoteFs.new("").remote(), "/scratch").join("; ")).to_equal("")
+
+    it "notices a truncated read and an abandoned upload that stays":
+        expect(remote_fs_conformance(MemoryRemoteFs.new("short read").remote(), "/scratch").join("; ")).to_contain("content differs")
+        expect(remote_fs_conformance(MemoryRemoteFs.new("keeps dropped").remote(), "/scratch").join("; ")).to_contain("abandoned upload")
+        expect(remote_fs_conformance(MemoryRemoteFs.new("loses old").remote(), "/scratch").join("; ")).to_contain("damaged the old file")
+
+describe "names a server chose":
+    it "are shown with control and direction characters spelled out":
+        expect(remote_display_name("bidi\u{202e}gnp.exe")).to_equal("bidi<U+202E>gnp.exe")
+        expect(remote_display_name("a b")).to_equal("a b")
+
+    it "are refused as local names when a host could read a path into them":
+        for name in ["..\\..\\evil", "C:evil", "..", "", "a\nb"]:
+            expect(remote_local_name(name).is_err()).to_equal(true)
+        expect(remote_local_name("/pub/report.pdf").unwrap()).to_equal("report.pdf")

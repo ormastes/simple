@@ -1,0 +1,38 @@
+"""
+## Purpose and audience
+Purpose: Prove for every byte value that a directory entry has a usable name, or none, and is never lost from sight of the callers that free clusters.
+Audience: engineers who maintain the FAT32 library engine and the services on top of it.
+"""
+
+# @req: REQ-LIB-FAT32-ENTRY-NAMES-001 — stable requirement identity for this spec.
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.fat32_dirent.{fat32_next_entry, fat32_next_record}
+
+val NEVER_IN_A_NAME: [i64] = [0x22, 0x2A, 0x2F, 0x3A, 0x3C, 0x3E, 0x3F, 0x5C, 0x7C, 0x7F]
+
+fn _en_image(at: i64, byte: i64) -> [u8]:
+    # One file "AAAAAAAA.AAA" with cluster 7, one byte of its name changed.
+    var image: [u8] = []
+    while image.len() < 64:
+        image.push(if image.len() < 11: 0x41u8 else: 0u8)
+    image[at] = byte.to_u8()
+    image[11] = 0x20u8
+    image[26] = 7u8
+    image
+
+describe "FAT32 entry names":
+    it "are usable for every byte that a name can hold, and absent for the others":
+        for at in [0, 3, 9]:
+            for byte in 0..256:
+                val marks_free = at == 0 and (byte == 0x00 or byte == 0xE5)
+                if not marks_free:
+                    val stands_for_e5 = at == 0 and byte == 0x05
+                    val refused = (byte < 0x20 and not stands_for_e5) or NEVER_IN_A_NAME.contains(byte)
+                    val image = _en_image(at, byte)
+                    val listed = fat32_next_record(image, 0)
+                    val entry = fat32_next_entry(image, 0)
+                    expect(listed.at_end).to_equal(refused)
+                    expect(entry.at_end).to_equal(false)
+                    expect(entry.cluster.to_i64()).to_equal(7)
+                    expect(entry.name == "").to_equal(refused)

@@ -49,9 +49,7 @@ fn stdin_read_bytes_v1<R: Read>(reader: &mut R, size: i64) -> Vec<u8> {
     }
     let requested = (size as u64).min(STDIN_READ_MAX_BYTES_V1 as u64) as usize;
     let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(requested).is_err() {
-        return bytes;
-    }
+    crate::oom::reserve("stdin read", &mut bytes, requested);
     bytes.resize(requested, 0);
     loop {
         match reader.read(&mut bytes) {
@@ -69,10 +67,10 @@ fn stdin_read_all_bytes_v1<R: Read>(reader: &mut R) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        // Reserve before reading: allocation failure must not discard bytes
-        // already consumed from stdin. Vec retains its previous prefix.
-        if bytes.try_reserve(chunk.len()).is_err() {
-            return bytes;
+        if bytes.capacity() - bytes.len() < chunk.len() {
+            // Doubling, as Vec would grow; out of memory stops.
+            let grow = bytes.len().max(chunk.len());
+            crate::oom::reserve("stdin read", &mut bytes, grow);
         }
         match reader.read(&mut chunk) {
             Ok(0) => return bytes,
@@ -232,6 +230,7 @@ impl Default for FormatSpec {
 /// # Safety
 /// ptr must be a valid pointer to len bytes of UTF-8 data.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
     if ptr.is_null() {
         return;
@@ -261,6 +260,7 @@ pub unsafe extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
 /// # Safety
 /// ptr must be a valid pointer to len bytes of UTF-8 data.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_println_str(ptr: *const u8, len: u64) {
     rt_print_str(ptr, len);
     if is_stdout_capturing() {
@@ -280,6 +280,7 @@ pub unsafe extern "C" fn rt_println_str(ptr: *const u8, len: u64) {
 /// # Safety
 /// ptr must be a valid pointer to len bytes of UTF-8 data.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_eprint_str(ptr: *const u8, len: u64) {
     if ptr.is_null() {
         return;
@@ -355,6 +356,7 @@ pub extern "C" fn rt_stdout_flush() -> i64 {
 
 /// Runtime-prefixed stderr flush alias used by native-built entry closures.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_stderr_flush() -> i64 {
     let _ = std::io::stderr().flush();
     0
@@ -371,6 +373,7 @@ pub extern "C" fn stderr_flush() -> i64 {
 /// # Safety
 /// ptr must be a valid pointer to len bytes of UTF-8 data.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_eprintln_str(ptr: *const u8, len: u64) {
     rt_eprint_str(ptr, len);
     if is_stderr_capturing() {
@@ -389,6 +392,7 @@ pub unsafe extern "C" fn rt_eprintln_str(ptr: *const u8, len: u64) {
 /// Nil values are silently skipped to prevent stdout pollution
 /// (e.g., MCP JSON-RPC servers, binary protocol output).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_print_value(v: RuntimeValue) {
     if v.is_nil() {
         return;
@@ -410,6 +414,7 @@ pub extern "C" fn rt_print_alias(v: RuntimeValue) {
 /// Print a RuntimeValue to stdout with newline.
 /// Nil values print just a newline (matching `print` with no args behavior).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_println_value(v: RuntimeValue) {
     if v.is_nil() {
         unsafe {
@@ -455,6 +460,7 @@ pub extern "C" fn rt_value_println_alias(v: RuntimeValue) {
 /// Print a RuntimeValue to stderr.
 /// Nil values are silently skipped.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_eprint_value(v: RuntimeValue) {
     if v.is_nil() {
         return;
@@ -555,6 +561,7 @@ fn format_i64_to_runtime_string(n: i64) -> RuntimeValue {
 /// Convert a RuntimeValue to a string RuntimeValue.
 /// This is used for f-string interpolation in native compiled code.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_value_to_string(v: RuntimeValue) -> RuntimeValue {
     if v.tag() == tags::TAG_INT {
         return format_i64_to_runtime_string(v.as_int());
@@ -870,6 +877,7 @@ fn value_to_display_string_inner(v: RuntimeValue, visited: &mut Vec<usize>) -> S
             tags::SPECIAL_TRUE => "true".to_string(),
             tags::SPECIAL_FALSE => "false".to_string(),
             tags::SPECIAL_ERROR => "error".to_string(),
+            _ if v.is_char() => v.as_char().map(|c| c.to_string()).unwrap_or_default(),
             p => format!("<special:{p}>"),
         },
         tags::TAG_INT => v.as_int().to_string(),
@@ -1052,6 +1060,17 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
         HeapObjectType::Int => v
             .as_heap_i64()
             .map_or_else(|| format!("<heap@{ptr:p}>"), |value| value.to_string()),
+        HeapObjectType::Unit => {
+            let mut cur = v;
+            for _ in 0..32 {
+                if let Some((_, inner)) = cur.as_heap_unit() {
+                    cur = inner;
+                } else {
+                    return value_to_display_string(cur);
+                }
+            }
+            "<unit>".to_string()
+        }
         _ => format!("<heap@{ptr:p}>"),
     }
 }
@@ -1102,8 +1121,7 @@ fn format_runtime_value(v: RuntimeValue, spec: &str) -> String {
         Some('%') => format_percent(v, fs),
         // A float with a precision and no type code is fixed point: `.2` ==
         // `.2f`, as the stdlib's `"{ms:.2} ms"` call sites expect. The C twin
-        // (`rt_value_format_string`, runtime_native.c) and the interpreter
-        // (`format_value_with_spec_interp`) apply the same rule.
+        // (`rt_value_format_string`, runtime_native.c) applies the same rule.
         None if fs.precision.is_some() && v.is_float() => format_fixed(v, fs),
         _ => {
             let mut text = value_to_display_string(v);
@@ -1319,6 +1337,7 @@ use std::io::{self, BufRead};
 
 /// Read a line from stdin (checks mock first, then real stdin)
 #[export_name = "rt_read_stdin_line"]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_read_stdin_line_sffi() -> RuntimeValue {
     // First try mock stdin for testing
     if let Some(line) = read_stdin_line_internal() {

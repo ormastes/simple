@@ -1,0 +1,134 @@
+# @cover src/lib/gc_async_mut/web/browser_session_url.spl 85%
+# @cover src/app/browser/browser_shell_panels.spl 80%
+# @req REQ-APP-BROWSER-OMNIBOX-001
+"""
+# Simple Browser Omnibox URL & Google Search Normalization Spec
+
+**Category:** Browser / Omnibox
+**Status:** Active
+
+## Purpose and Audience
+
+Executable unit contract for Chrome-style bare-host Omnibox normalization,
+smart `www.` apex auto-prepend, explicit-scheme preservation, loopback/IP
+handling, Google Search fallback, and blocked-scheme enforcement.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.web.browser_session_url.{
+    BROWSER_DEFAULT_SEARCH_URL_PREFIX,
+    normalize_browser_url,
+    normalize_network_navigation_url
+}
+use app.browser.navigation_controller.{browser_normalize_top_level_url}
+use app.browser.browser_shell_panels.{
+    BROWSER_SEARCH_FALLBACK_PREFIX,
+    suggest_address_completions
+}
+
+describe "Browser Omnibox URL normalization and Google Search fallback":
+
+    it "preserves explicit schemes verbatim without injecting www.":
+        step("Verify http://, https://, about:, file://, simple://, and simple-renderer:// stay verbatim")
+        expect(normalize_browser_url("https://google.com")).to_equal("https://google.com")
+        expect(normalize_browser_url("https://example.com/a")).to_equal("https://example.com/a")
+        expect(normalize_browser_url("http://google.com/path?x=1")).to_equal("http://google.com/path?x=1")
+        expect(normalize_browser_url("about:blank")).to_equal("about:blank")
+        expect(normalize_browser_url("file:///tmp/page.html")).to_equal("file:///tmp/page.html")
+        expect(normalize_browser_url("simple://home")).to_equal("simple://home")
+        expect(normalize_browser_url("simple-renderer://document")).to_equal("simple-renderer://document")
+        expect(browser_normalize_top_level_url("https://google.com").unwrap()).to_equal("https://google.com")
+        expect(browser_normalize_top_level_url("https://example.com/a").unwrap()).to_equal("https://example.com/a")
+
+    it "auto-prepends https://www. on 2-label and ccSLD apex domains while preserving subdomains and reserved domains":
+        step("Auto-prepend https://www. for 2-label apex domains and preserve paths/queries")
+        expect(normalize_browser_url("google.com")).to_equal("https://www.google.com")
+        expect(normalize_browser_url("google.com/maps?q=seoul")).to_equal("https://www.google.com/maps?q=seoul")
+        expect(normalize_browser_url("github.com/org/repo#readme")).to_equal("https://www.github.com/org/repo#readme")
+        expect(normalize_browser_url("naver.com")).to_equal("https://www.naver.com")
+        expect(normalize_browser_url("wikipedia.org")).to_equal("https://www.wikipedia.org")
+        expect(browser_normalize_top_level_url("google.com").unwrap()).to_equal("https://www.google.com")
+        expect(browser_normalize_top_level_url("google.com/maps?q=seoul").unwrap()).to_equal("https://www.google.com/maps?q=seoul")
+
+        step("Auto-prepend https://www. for 3-label ccSLD apex domains")
+        expect(normalize_browser_url("bbc.co.uk")).to_equal("https://www.bbc.co.uk")
+        expect(normalize_browser_url("charity.org.uk/donate")).to_equal("https://www.charity.org.uk/donate")
+        expect(normalize_browser_url("yahoo.co.jp")).to_equal("https://www.yahoo.co.jp")
+        expect(normalize_browser_url("daum.co.kr")).to_equal("https://www.daum.co.kr")
+        expect(normalize_browser_url("abc.com.au")).to_equal("https://www.abc.com.au")
+        expect(normalize_browser_url("uol.com.br")).to_equal("https://www.uol.com.br")
+
+        step("Do not double-prepend www. or prepend www. to subdomains, reserved TLDs, or RFC-2606 example domains")
+        expect(normalize_browser_url("www.google.com")).to_equal("https://www.google.com")
+        expect(normalize_browser_url("mail.google.com")).to_equal("https://mail.google.com")
+        expect(normalize_browser_url("docs.google.com/document")).to_equal("https://docs.google.com/document")
+        expect(normalize_browser_url("news.bbc.co.uk")).to_equal("https://news.bbc.co.uk")
+        expect(normalize_browser_url("example.com")).to_equal("https://example.com")
+        expect(normalize_browser_url("example.org/docs")).to_equal("https://example.org/docs")
+        expect(normalize_browser_url("example.net")).to_equal("https://example.net")
+        expect(normalize_browser_url("app.test")).to_equal("https://app.test")
+        expect(normalize_browser_url("printer.local")).to_equal("https://printer.local")
+        expect(normalize_browser_url("service.internal")).to_equal("https://service.internal")
+
+    it "normalizes loopback addresses with http:// and non-loopback IP literals with https://":
+        step("Prepend http:// for localhost, 127.0.0.1, and [::1] with optional ports and paths")
+        expect(normalize_browser_url("localhost")).to_equal("http://localhost")
+        expect(normalize_browser_url("localhost:3000/api")).to_equal("http://localhost:3000/api")
+        expect(normalize_browser_url("127.0.0.1")).to_equal("http://127.0.0.1")
+        expect(normalize_browser_url("127.0.0.1:8080")).to_equal("http://127.0.0.1:8080")
+        expect(normalize_browser_url("[::1]:8080")).to_equal("http://[::1]:8080")
+        expect(normalize_browser_url("[::1]:8080/health")).to_equal("http://[::1]:8080/health")
+        expect(browser_normalize_top_level_url("localhost:3000/api").unwrap()).to_equal("http://localhost:3000/api")
+        expect(browser_normalize_top_level_url("127.0.0.1:8080").unwrap()).to_equal("http://127.0.0.1:8080")
+        expect(browser_normalize_top_level_url("[::1]:8080").unwrap()).to_equal("http://[::1]:8080")
+
+        step("Prepend https:// for public IPv4 and non-loopback bracketed IPv6 literals")
+        expect(normalize_browser_url("1.1.1.1")).to_equal("https://1.1.1.1")
+        expect(normalize_browser_url("192.168.1.1:8443/admin")).to_equal("https://192.168.1.1:8443/admin")
+        expect(normalize_browser_url("[2606:4700:4700::1111]:443/dns")).to_equal("https://[2606:4700:4700::1111]:443/dns")
+        expect(browser_normalize_top_level_url("1.1.1.1").unwrap()).to_equal("https://1.1.1.1")
+
+    it "falls through cleanly to Google Search for queries, numeric TLDs, and malformed bare authorities":
+        step("Verify search prefix constants match Google Search")
+        expect(BROWSER_DEFAULT_SEARCH_URL_PREFIX).to_equal("https://www.google.com/search?q=")
+        expect(BROWSER_SEARCH_FALLBACK_PREFIX).to_equal("https://www.google.com/search?q=")
+
+        step("Route multi-word queries, single words, and invalid bare hosts to Google Search")
+        expect(normalize_browser_url("simple browser tutorial")).to_equal(
+            "https://www.google.com/search?q=simple+browser+tutorial"
+        )
+        expect(normalize_browser_url("3.14")).to_equal("https://www.google.com/search?q=3.14")
+        expect(normalize_browser_url("v1.0")).to_equal("https://www.google.com/search?q=v1.0")
+        expect(normalize_browser_url("a..b")).to_equal("https://www.google.com/search?q=a..b")
+        expect(normalize_browser_url("bad:99999")).to_equal("https://www.google.com/search?q=bad%3A99999")
+        expect(browser_normalize_top_level_url("simple browser tutorial").unwrap()).to_equal(
+            "https://www.google.com/search?q=simple+browser+tutorial"
+        )
+        expect(browser_normalize_top_level_url("3.14").unwrap()).to_equal(
+            "https://www.google.com/search?q=3.14"
+        )
+
+        step("Verify shell autocomplete search fallback uses Google Search")
+        val items = suggest_address_completions("simple browser tutorial", [], [], 5)
+        expect(items.len()).to_equal(1)
+        expect(items[0].url).to_equal("https://www.google.com/search?q=simple+browser+tutorial")
+
+    it "preserves all blocked schemes and credential-in-URL denials":
+        step("Reject file:, javascript:, vbscript:, view-source:, mailto:, tel:, data:, blob:, ftp:, ws:, wss:, and user:pass@host")
+        expect(browser_normalize_top_level_url("file:///etc/passwd").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("javascript:alert(1)").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("vbscript:msgbox(1)").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("view-source:https://example.com").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("mailto:user@example.com").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("tel:+1234567890").is_err()).to_equal(true)
+        expect(normalize_network_navigation_url("vbscript:msgbox(1)").is_err()).to_equal(true)
+        expect(normalize_network_navigation_url("view-source:https://example.com").is_err()).to_equal(true)
+        expect(normalize_network_navigation_url("mailto:user@example.com").is_err()).to_equal(true)
+        expect(normalize_network_navigation_url("tel:+1234567890").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("data:text/html,<b>hi</b>").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("blob:https://example.com/1").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("ftp://example.com/file").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("ws://example.com/socket").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("wss://example.com/socket").is_err()).to_equal(true)
+        expect(normalize_network_navigation_url("https://user:pass@example.com/").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("https://user:pass@example.com/").is_err()).to_equal(true)

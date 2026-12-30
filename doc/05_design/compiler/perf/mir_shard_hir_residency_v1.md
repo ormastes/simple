@@ -1,5 +1,8 @@
 # MIR shard worker HIR residency: bodies only for claimed modules
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Status: **default ON in MIR shard workers since 2026-12-07** (`SIMPLE_MIR_SHARD_INTERFACE_HIR=0`
 opts out; refused when the HIR cache is off or the queue is unset; the per-file `SIMPLE_FILE_WORKER_INTERFACE_HIR` arm is opt-in). Objects were byte-identical with the
 arm on and off, and the HIR slope halved: see

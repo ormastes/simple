@@ -48,11 +48,10 @@ use app.editor.gui_shell_render.*
 use std.editor.backend.gui_backend.*
 
 
-fn _has_event(host: ExtensionHost, event: text, payload: text) -> bool:
-    for record in host.event_log:
-        if record.event == event and record.payload == payload:
-            return true
-    false
+var _resolved_editor_payload: text = ""
+
+fn _observe_resolved_editor(payload: text):
+    _resolved_editor_payload = payload
 
 describe "document open routes to a registered contributes_custom_editors entry":
     # @manual scenario evidence
@@ -70,9 +69,32 @@ describe "document open routes to a registered contributes_custom_editors entry"
         # false the routing assertion below would be vacuous.
         expect(ctrl.extension_host.custom_editor_registered("sheets")).to_equal(true)
 
+        _resolved_editor_payload = ""
+        ctrl.extension_host.on_event("sheets-function-registry-demo", "onDidResolveCustomEditor:sheets", _observe_resolved_editor)
         ctrl_activate_active_language(ctrl)
 
-        expect(_has_event(ctrl.extension_host, "onDidResolveCustomEditor:sheets", "sheets.grid")).to_equal(true)
+        expect(_resolved_editor_payload).to_equal("sheets.grid")
+
+    it "event diagnostics retain bounded metadata while subscribers receive the original payload":
+        step("deliver the payload and evict the oldest diagnostic after 64 later events")
+        var host = ExtensionHost.new()
+        _resolved_editor_payload = ""
+        host.on_event("observer", "editor.fixture", _observe_resolved_editor)
+        expect(host.emit_event("first.topic", "initial")).to_equal(0)
+        for i in 0..63:
+            host.emit_event("later.topic", "next")
+        expect(host.emit_event("editor.fixture", "private document text")).to_equal(1)
+        expect(_resolved_editor_payload).to_equal("private document text")
+        expect(host.event_count()).to_equal(64)
+        var first_retained = false
+        var observed_byte_count = -1
+        for record in host.event_log:
+            if record.event == "first.topic":
+                first_retained = true
+            elif record.event == "editor.fixture":
+                observed_byte_count = record.payload_bytes
+        expect(first_retained).to_equal(false)
+        expect(observed_byte_count).to_equal(21)
 
     it "opening a .rs document (no contributed custom editor for its kind) stays on the default editor":
         # @req REQ-SSPEC-UNIT

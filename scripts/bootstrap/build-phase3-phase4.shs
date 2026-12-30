@@ -68,8 +68,8 @@ Options:
   --menu                         Show interactive Phased Build Menu
   --phase=p3a|p3b|p3|p4a|p4b|p4|all
                                  Select phase non-interactively
-  --compile-mode=file|shard      Phase 3 compile mode (DEFAULT: file; optional: shard)
-  --p3-compile-mode=file|shard   Alias for --compile-mode
+  --compile-mode=file            Phase 3 compile mode (file -> obj ONLY; shard/phase is permanently disabled)
+  --p3-compile-mode=file         Alias for --compile-mode
   --link-mode=one-binary|dynlib  Phase 3 unit link mode (DEFAULT: one-binary; optional: dynlib + static primitive archive)
   --p4-link-mode=one-binary|dynload
                                  Phase 4 CLI link mode (DEFAULT: one-binary static link)
@@ -530,10 +530,17 @@ case "$WIN_CONFIG" in
 esac
 
 case "$COMPILE_MODE" in
-  shard|phase) COMPILE_MODE="shard" ;;
   file) COMPILE_MODE="file" ;;
-  *) echo "ERROR: invalid --compile-mode='$COMPILE_MODE' (expected shard or file)" >&2; exit 2 ;;
+  shard|phase)
+    echo "ERROR: [build-phase3-phase4] --compile-mode=${COMPILE_MODE} (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--compile-mode=file) is supported." >&2
+    exit 2
+    ;;
+  *) echo "ERROR: invalid --compile-mode='$COMPILE_MODE' (expected file)" >&2; exit 2 ;;
 esac
+if [ "${SIMPLE_FILE_WORKERS:-1}" = "0" ] || [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "ERROR: [build-phase3-phase4] SIMPLE_FILE_WORKERS=0 / SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 / SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (phased HIR/MIR/OBJ) are permanently disabled; only file -> obj is supported." >&2
+  exit 2
+fi
 
 case "$LINK_MODE" in
   one-binary|dynlib) ;;
@@ -862,11 +869,10 @@ show_phased_menu() {
   3) Phase 4 only           (P3b -> P4a debug/dynlib/sanity -> P4b release + Stage 5 essentials)
   4) Full Phase 3 + Phase 4 (P2 -> P3a -> P3b -> P4a -> P4b all)
   5) Phase 3 (file-based parallel option: --compile-mode=file)
-  6) Phase 3 (phased HIR/MIR shard option: --compile-mode=shard)
   0) Exit
 ============================================================
 EOF
-  printf 'Select phased build option [0-6]: '
+  printf 'Select phased build option [0-5]: '
   choice=""
   read -r choice || choice="0"
   case "$choice" in
@@ -875,7 +881,7 @@ EOF
     3) PHASE="p4" ;;
     4) PHASE="all" ;;
     5) PHASE="p3"; COMPILE_MODE="file"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"; stage3_host_supports_spy >/dev/null ;;
-    6) PHASE="p3"; COMPILE_MODE="shard"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"; stage3_host_supports_spy >/dev/null ;;
+    6) echo "ERROR: [build-phase3-phase4] phased HIR/MIR/OBJ shard mode (menu option 6) is permanently disabled; only file -> obj is supported." >&2; exit 2 ;;
     0|"") echo "Exiting phased build menu."; exit 0 ;;
     *) echo "ERROR: invalid menu choice '$choice'" >&2; exit 2 ;;
   esac
@@ -1114,12 +1120,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   if [ "$HOST_SPY_SUPPORTED" -eq 1 ]; then
     dry_debug_flags="$dry_debug_flags --xray"
   fi
-  # P3 argv order mirrors run_stage3_step: debug flags, --go-to-end (shard), plugin.
-  dry_p3_flags=$dry_debug_flags
-  if [ "$COMPILE_MODE" = "shard" ]; then
-    dry_p3_flags="$dry_p3_flags --go-to-end"
-  fi
-  dry_p3_flags="$dry_p3_flags${dry_plugin_arg}"
+  # P3 argv order mirrors run_stage3_step: debug flags, plugin.
+  dry_p3_flags="$dry_debug_flags${dry_plugin_arg}"
   case "$PHASE" in
     p3a|p3|all)
       p3_mode_flag="dynload"
@@ -1163,15 +1165,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # Live execution helpers
-if [ "$COMPILE_MODE" = "file" ]; then
-  echo "[build-phase3-phase4] build-mode=file (default file -> obj via simple_build_runner for performance; pass --compile-mode=shard with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debug troubleshooting)" >&2
-else
-  if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != 1 ]; then
-    echo "ERROR: [build-phase3-phase4] --compile-mode=shard (phased HIR/MIR) is debug-only; the default is file -> obj. Set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug." >&2
-    exit 2
-  fi
-  echo "[build-phase3-phase4] build-mode=shard (diagnostic phase-based HIR/MIR build enabled)" >&2
-fi
+echo "[build-phase3-phase4] build-mode=file (file -> obj ONLY; phased HIR/MIR/OBJ is permanently disabled)" >&2
 if [ -n "$MEM_GUARD_SCRIPT" ] && [ -f "$MEM_GUARD_SCRIPT" ]; then
   . "$MEM_GUARD_SCRIPT"
 fi
@@ -1324,6 +1318,7 @@ run_stage3_hello() (
       "$SCRIPT_DIR/lib/run-timeout.shs" "$s3h_out" || return $?
   fi
   cmp "$s3h_dir/expected" "$s3h_dir/stdout" || return $?
+  cleanup_ephemeral_tmp_dir "$s3h_dir/tmp"
 )
 
 run_stage3_step() {
@@ -1407,7 +1402,31 @@ run_stage3_step() {
   s3_version_out=$("$s3_out" --version) || return $?
   printf '%s\n' "$s3_version_out" | grep -Eq '^Simple v[^[:space:]]+$' || return $?
   run_stage3_hello "$s3_label" "$s3_out" "$s3_dir" || return $?
+  cleanup_ephemeral_tmp_dir "$s3_dir/tmp"
   echo "=== [$s3_label] PASS ($s3_out) ==="
+}
+
+# Clone immutable content-addressed cache trees without multiplying multi-GB
+# disk usage: APFS clone on macOS, CoW reflink on btrfs/xfs, hardlinks on ext4
+# (cache entries are published via atomic temp-file + rename), else deep copy.
+copy_cache_tree_efficient() {
+  _ccte_src=$1
+  _ccte_dst=$2
+  [ -d "$_ccte_src" ] || return 1
+  if cp -cR "$_ccte_src" "$_ccte_dst" 2>/dev/null; then return 0; fi
+  rm -rf "$_ccte_dst" 2>/dev/null || true
+  if cp --reflink=always -a "$_ccte_src" "$_ccte_dst" 2>/dev/null; then return 0; fi
+  rm -rf "$_ccte_dst" 2>/dev/null || true
+  if cp -al "$_ccte_src" "$_ccte_dst" 2>/dev/null; then return 0; fi
+  rm -rf "$_ccte_dst" 2>/dev/null || true
+  cp -R -p "$_ccte_src" "$_ccte_dst" 2>/dev/null
+}
+
+cleanup_ephemeral_tmp_dir() {
+  _cetd_dir=$1
+  [ "${SIMPLE_KEEP_SHARD_LEDGERS:-0}" = "1" ] && return 0
+  [ -n "$_cetd_dir" ] && [ -d "$_cetd_dir" ] || return 0
+  rm -rf "$_cetd_dir"/* 2>/dev/null || true
 }
 
 run_stage4_backend_dynlibs() {
@@ -1501,15 +1520,9 @@ run_stage4_backend_dynlibs() {
       export SIMPLE_NATIVE_BUILD_CACHE_DIR="$rsd_cache"
       export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
       export SIMPLE_BINARY="$P3B_BIN"
-      if [ "$COMPILE_MODE" = "shard" ]; then
-        export SIMPLE_FILE_WORKERS="0"
-        export SIMPLE_HIR_SHARDING="1"
-        export SIMPLE_MIR_SHARDING="1"
-      else
-        export SIMPLE_FILE_WORKERS="1"
-        if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
-        if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
-      fi
+      export SIMPLE_FILE_WORKERS="1"
+      if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
+      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR 2>/dev/null; then :; fi
       set -- \
         --target "$STAGE3_RESOLVED_TARGET" \
         --backend "$BACKEND" \
@@ -1624,15 +1637,9 @@ run_p4a_debug_spy() {
     if [ "$P4_COMPOSITION" = "core-host-slim" ] || [ "$P4_CLOSURE_BUDGET" -gt 0 ]; then
       export SIMPLE_CLOSURE_ATTRIBUTION="1"
     fi
-    if [ "$COMPILE_MODE" = "shard" ]; then
-      export SIMPLE_FILE_WORKERS="0"
-      export SIMPLE_HIR_SHARDING="1"
-      export SIMPLE_MIR_SHARDING="1"
-    else
-      export SIMPLE_FILE_WORKERS="1"
-      if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
-      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
-    fi
+    export SIMPLE_FILE_WORKERS="1"
+    if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
+    if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR 2>/dev/null; then :; fi
 
     set -- \
       --target "$STAGE3_RESOLVED_TARGET" \
@@ -1716,6 +1723,8 @@ run_p4a_debug_spy() {
   }
 
   printf 'PASS\n' > "$p4a_status_file"
+  cleanup_ephemeral_tmp_dir "$P4_DIR/cli-debug/tmp"
+  cleanup_ephemeral_tmp_dir "$P4_DIR/dynlibs-debug/tmp"
   echo "=== [P4a] PASS (G-P4A-DYN-SPY-SANITY) ==="
 }
 
@@ -1742,16 +1751,15 @@ run_p4b_release() {
     "$P4_DIR/dynlibs-release/tmp" "$P4_DIR/dynlibs-release/cache/frontend" "$P4_DIR/dynlibs-release/cache/hir" \
     "$P4_DIR/tools-cache/frontend" "$P4_DIR/tools-cache/hir" "$LOG_DIR"
 
-  # Reuse P4a's frontend and HIR caches across P4b CLI and Stage-5 tools (same P3B producer).
+  # Reuse P4a's frontend and HIR caches across P4b CLI and Stage-5 tools (same P3B producer)
+  # via CoW clone / hardlinks to avoid multiplying multi-GB cache storage on Linux.
   if [ -d "$P4_DIR/cli-debug/cache" ]; then
     for _dst_cache in "$P4_DIR/cli-release/cache" "$P4_DIR/tools-cache"; do
       if [ -d "$P4_DIR/cli-debug/cache/frontend" ] && rmdir "$_dst_cache/frontend" 2>/dev/null; then
-        cp -cR "$P4_DIR/cli-debug/cache/frontend" "$_dst_cache/frontend" 2>/dev/null || \
-          cp -R -p "$P4_DIR/cli-debug/cache/frontend" "$_dst_cache/frontend" 2>/dev/null || true
+        copy_cache_tree_efficient "$P4_DIR/cli-debug/cache/frontend" "$_dst_cache/frontend" || true
       fi
       if [ -d "$P4_DIR/cli-debug/cache/hir" ] && rmdir "$_dst_cache/hir" 2>/dev/null; then
-        cp -cR "$P4_DIR/cli-debug/cache/hir" "$_dst_cache/hir" 2>/dev/null || \
-          cp -R -p "$P4_DIR/cli-debug/cache/hir" "$_dst_cache/hir" 2>/dev/null || true
+        copy_cache_tree_efficient "$P4_DIR/cli-debug/cache/hir" "$_dst_cache/hir" || true
         rm -rf "$_dst_cache/hir"/queue-* \
                "$_dst_cache/hir"/mir-queue-* \
                "$_dst_cache/hir/mir-run-latest" \
@@ -1794,15 +1802,9 @@ run_p4b_release() {
     if [ "$P4_COMPOSITION" = "core-host-slim" ] || [ "$P4_CLOSURE_BUDGET" -gt 0 ]; then
       export SIMPLE_CLOSURE_ATTRIBUTION="1"
     fi
-    if [ "$COMPILE_MODE" = "shard" ]; then
-      export SIMPLE_FILE_WORKERS="0"
-      export SIMPLE_HIR_SHARDING="1"
-      export SIMPLE_MIR_SHARDING="1"
-    else
-      export SIMPLE_FILE_WORKERS="1"
-      if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
-      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
-    fi
+    export SIMPLE_FILE_WORKERS="1"
+    if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
+    if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR 2>/dev/null; then :; fi
 
     set -- \
       --target "$STAGE3_RESOLVED_TARGET" \
@@ -1846,8 +1848,20 @@ run_p4b_release() {
   sign_stage_outputs "$P4_DIR/bin" "$p4_rel_bin" || return $?
 
   run_stage4_backend_dynlibs "release" "$P4_DIR/dynlibs-release/cache" "$P4_DIR/bin/lib" || return $?
+  cleanup_ephemeral_tmp_dir "$P4_DIR/cli-release/tmp"
+  cleanup_ephemeral_tmp_dir "$P4_DIR/dynlibs-release/tmp"
 
   if [ "$P4_STAGE5_TOOLS" = "all" ]; then
+    # Pre-seed the shared Stage-5 tools frontend/HIR caches from P4b cli-release
+    # via CoW/reflink/hardlink so the 9 tool builds skip cold stdlib/compiler
+    # re-parsing and HIR lowering with near-zero extra disk blocks.
+    mkdir -p "$P4_DIR/tools-cache"
+    if [ -d "$P4_DIR/cli-release/cache/frontend" ] && [ ! -d "$P4_DIR/tools-cache/frontend" ]; then
+      copy_cache_tree_efficient "$P4_DIR/cli-release/cache/frontend" "$P4_DIR/tools-cache/frontend" || true
+    fi
+    if [ -d "$P4_DIR/cli-release/cache/hir" ] && [ ! -d "$P4_DIR/tools-cache/hir" ]; then
+      copy_cache_tree_efficient "$P4_DIR/cli-release/cache/hir" "$P4_DIR/tools-cache/hir" || true
+    fi
     for tool_spec in \
       "simple_test_runner:src/app/test_runner_new/main.spl" \
       "simple_build_runner:src/app/buildrunner/main.spl" \
@@ -1889,15 +1903,9 @@ run_p4b_release() {
         export SIMPLE_NATIVE_BUILD_CACHE_DIR="$P4_DIR/tools-cache"
         export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
         export SIMPLE_BINARY="$P3B_BIN"
-        if [ "$COMPILE_MODE" = "shard" ]; then
-          export SIMPLE_FILE_WORKERS="0"
-          export SIMPLE_HIR_SHARDING="1"
-          export SIMPLE_MIR_SHARDING="1"
-        else
-          export SIMPLE_FILE_WORKERS="1"
-          if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
-          if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
-        fi
+        export SIMPLE_FILE_WORKERS="1"
+        if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
+        if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR 2>/dev/null; then :; fi
         set -- \
           --target "$STAGE3_RESOLVED_TARGET" \
           --backend "$BACKEND" \
@@ -1931,6 +1939,7 @@ run_p4b_release() {
         run_guarded_cmd "P4-$t_name" "$LOG_DIR/p4-${t_name}.log" "$P3B_BIN" native-build "$@"
       ) || return $?
       sign_stage_outputs "$P4_DIR/essentials" "$t_out" || return $?
+      cleanup_ephemeral_tmp_dir "$P4_DIR/$t_name/tmp"
     done
   fi
 
@@ -1980,6 +1989,14 @@ run_p4_internal_linker_gate() {
   ilg_dir="$P4_DIR/internal-linker"
   ilg_out="$ilg_dir/simple${EXE_EXT}"
   mkdir -p "$ilg_dir/tmp" "$ilg_dir/cache" "$LOG_DIR"
+  # Pre-seed frontend/HIR caches from P4a cli-debug (same --profile=dev) via
+  # CoW/reflink/hardlink so the internal-linker gate skips cold parse/HIR.
+  if [ -d "$P4_DIR/cli-debug/cache/frontend" ] && [ ! -d "$ilg_dir/cache/frontend" ]; then
+    copy_cache_tree_efficient "$P4_DIR/cli-debug/cache/frontend" "$ilg_dir/cache/frontend" || true
+  fi
+  if [ -d "$P4_DIR/cli-debug/cache/hir" ] && [ ! -d "$ilg_dir/cache/hir" ]; then
+    copy_cache_tree_efficient "$P4_DIR/cli-debug/cache/hir" "$ilg_dir/cache/hir" || true
+  fi
   rm -f "$ilg_out"
   echo "=== [P4b:internal-linker-gate] Linking core CLI with the pure-Simple linker (SIMPLE_LINKER=internal) ==="
   (
@@ -1990,6 +2007,10 @@ run_p4_internal_linker_gate() {
     export TMPDIR="$ilg_dir/tmp"
     export SIMPLE_LIB="$SOURCE_ROOT/src"
     export SIMPLE_CACHE_SCOPE="internal-linker-gate"
+    export SIMPLE_FRONTEND_CACHE="1"
+    export SIMPLE_FRONTEND_CACHE_DIR="$ilg_dir/cache/frontend"
+    export SIMPLE_HIR_CACHE="1"
+    export SIMPLE_HIR_CACHE_DIR="$ilg_dir/cache/hir"
     export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
     export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
     export SIMPLE_NATIVE_BUILD_CACHE_DIR="$ilg_dir/cache"
@@ -2013,6 +2034,7 @@ run_p4_internal_linker_gate() {
     return 1
   }
   run_stage3_hello "P4b-internal-linker" "$ilg_out" "$ilg_dir" || return $?
+  cleanup_ephemeral_tmp_dir "$ilg_dir/tmp"
   echo "=== [P4b:internal-linker-gate] PASS ($ilg_out) ==="
 }
 
@@ -2056,8 +2078,11 @@ case "$PHASE" in
       [ -z "$p3b_special" ] || { echo 'ERROR: P3b cache must contain only regular files and directories' >&2; exit 2; }
       mkdir -p "$(dirname -- "$BUILD_ROOT")"
       mkdir -- "$BUILD_ROOT"
-      mkdir -p "$P3B_DIR/cache"
-      cp -R -p "$p3b_cache_source/." "$P3B_DIR/cache/"
+      mkdir -p "$P3B_DIR"
+      copy_cache_tree_efficient "$p3b_cache_source" "$P3B_DIR/cache" || {
+        mkdir -p "$P3B_DIR/cache"
+        cp -R -p "$p3b_cache_source/." "$P3B_DIR/cache/"
+      }
     fi
     run_stage3_step "P3b" "$P3A_BIN" "$P3B_DIR" "$P3B_BIN" "stage3-b"
     [ "$(bootstrap_stage3_hash_file "$P3A_BIN")" = "$P3A_SHA256" ] || { echo 'ERROR: P3a changed during build' >&2; exit 2; }

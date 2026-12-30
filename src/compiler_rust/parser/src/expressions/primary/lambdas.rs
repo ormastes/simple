@@ -5,6 +5,10 @@ use crate::token::TokenKind;
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_primary_lambda(&mut self) -> Result<Expr, ParseError> {
+        self.in_name_scope(Self::parse_primary_lambda_inner)
+    }
+
+    fn parse_primary_lambda_inner(&mut self) -> Result<Expr, ParseError> {
         match &self.current.kind {
             TokenKind::Backslash => {
                 // Lambda: \x: expr or \x, y: expr or \: expr
@@ -51,6 +55,7 @@ impl<'a> Parser<'a> {
                     params
                 };
                 self.expect(&TokenKind::RParen)?;
+                self.skip_is_name |= params.iter().any(|p| p.name == "skip");
                 // Skip optional return type annotation: fn() -> Type: expr
                 if self.check(&TokenKind::Arrow) {
                     self.advance();

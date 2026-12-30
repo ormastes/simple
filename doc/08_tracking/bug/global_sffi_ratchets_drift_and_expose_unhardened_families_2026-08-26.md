@@ -1,7 +1,8 @@
 # Global SFFI ratchets drift and expose unhardened families
 ## Open 2026-11-11 — LIVE, both guards still fail (lane ne10; see addendum)
 
-- **Status:** wait-verify (2026-12-08 A3-V1: `optional_tuple_byte_array_slot_spec.spl` 1/1 PASS and checked `bench_udp_echo.spl` copies verified on `thor`; owner-lane ratchet baseline regen and remaining crypto/TCP/steam/dlopen hardening pending; previously re-confirmed LIVE 2026-11-11 lane ne10)
+- **Status:** OPEN (reopened 2026-12-23, vpclean-l1). The raw SFFI ratchet reports 4922 new and 4866 stale rows. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+- **Previous status:** wait-verify (2026-12-08 A3-V1: `optional_tuple_byte_array_slot_spec.spl` 1/1 PASS and checked `bench_udp_echo.spl` copies verified on `thor`; owner-lane ratchet baseline regen and remaining crypto/TCP/steam/dlopen hardening pending; previously re-confirmed LIVE 2026-11-11 lane ne10)
 - **Filed:** 2026-08-26
 - **Area:** SFFI admission and unsafe-surface tooling
 - **Severity:** critical — global safety gates are not green

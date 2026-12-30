@@ -1,0 +1,77 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native generic class method returning `Some(local)` or `Some(arg)` as `T?`
+
+Reproducer for `native_generic_class_method_some_of_local_times_eight_2026-12-25`:
+In `class Opt<T>` over `hash: Dict<i64, T>`, returning `Some(v)` from a loop
+over `self.hash.values()`, from `val v = self.hash[k]`, or from a `d: T`
+parameter must produce the stored/passed value (`3`, `5`, `1.5`, `2.5`), not
+the eightfold tagged word (`24`, `40`) or a tiny corrupted float.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_SRC =
+    "class Opt<T>:\n" +
+    "    hash: Dict<i64, T>\n" +
+    "impl Opt<T>:\n" +
+    "    fn first_val() -> T?:\n" +
+    "        for v in self.hash.values():\n" +
+    "            return Some(v)\n" +
+    "        None\n" +
+    "    fn wrap_arg(d: T) -> T?:\n" +
+    "        Some(d)\n" +
+    "    fn local_idx(k: i64) -> T?:\n" +
+    "        val v = self.hash[k]\n" +
+    "        Some(v)\n" +
+    "    fn direct_idx(k: i64) -> T?:\n" +
+    "        Some(self.hash[k])\n" +
+    "fn main() -> i64:\n" +
+    "    val hi: Dict<i64, i64> = \{1: 3\}\n" +
+    "    val oi = Opt(hash: hi)\n" +
+    "    print(\"i:\{oi.first_val()} \{oi.wrap_arg(5)} \{oi.local_idx(1)} \{oi.direct_idx(1)}\")\n" +
+    "    val hf: Dict<i64, f64> = \{1: 1.5\}\n" +
+    "    val of = Opt(hash: hf)\n" +
+    "    print(\"f:\{of.first_val()} \{of.wrap_arg(2.5)} \{of.local_idx(1)} \{of.direct_idx(1)}\")\n" +
+    "    0\n"
+
+describe "generic class method returning Some(local) or Some(arg) as T?":
+    it "keeps self.hash[k] tagged inside Opt.local_idx without unbox/rebox roundtrip":
+        val ast = parse_full_frontend(REPRO_SRC, "opt_some_local_mir.spl", "opt_some_local_mir", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("opt_some_local_mir.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        expect(mir_lowering.errors.len()).to_equal(0)
+        var unbox_calls = 0
+        for func in mir.functions.values():
+            if not func.name.ends_with(".Opt.local_idx") and func.name != "Opt.local_idx":
+                continue
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(sym_name), _):
+                                    if sym_name == "rt_value_as_int_wide":
+                                        unbox_calls = unbox_calls + 1
+                                case _: ()
+                        case _: ()
+        expect(unbox_calls).to_equal(0)
+
+    if host_os() != "linux":
+        skip("returns exact i64 and f64 values natively", "the link line uses Linux linker flags")
+    else:
+        it "returns exact i64 and f64 values natively":
+            expect(native_program_output(REPRO_SRC, "c7_some_local_repro")).to_equal("i:3 5 3 3\nf:1.5 2.5 1.5 1.5\n")

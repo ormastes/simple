@@ -236,6 +236,7 @@ pub unsafe extern "C" fn rt_file_canonicalize(path_ptr: *const u8, path_len: u64
 
 /// Read entire file as text
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_file_read_text(path_ptr: *const u8, path_len: u64) -> RuntimeValue {
     if !runtime_capability_allowed(READ_FILE_CAPABILITY_ID) {
         return RuntimeValue::NIL;
@@ -349,6 +350,13 @@ pub extern "C" fn rt_file_read_regular_no_follow_last_failure() -> i64 {
 /// the content (the text caller does). Returns the arm code (`READ_NF_OK` on
 /// success) plus the raw bytes; an allocated empty `Vec` remains a successful
 /// empty-file result.
+fn zeroize_vec(buf: &mut Vec<u8>) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 unsafe fn rt_read_regular_no_follow_buffer(
     path_ptr: *const u8,
     path_len: u64,
@@ -395,18 +403,24 @@ unsafe fn rt_read_regular_no_follow_buffer(
         Some(limit) => limit,
         None => return (READ_NF_TOO_LARGE, Vec::new()),
     };
-    let mut raw = Vec::new();
+    let initial_cap = (metadata.len() as usize)
+        .saturating_add(1)
+        .min(read_limit as usize);
+    let mut raw = Vec::with_capacity(initial_cap);
     let mut bounded = file.take(read_limit);
     if bounded.read_to_end(&mut raw).is_err() {
+        zeroize_vec(&mut raw);
         return (READ_NF_READ, Vec::new());
     }
     if raw.len() as i64 > max_bytes {
+        zeroize_vec(&mut raw);
         return (READ_NF_TOO_LARGE, Vec::new());
     }
     (READ_NF_OK, raw)
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_file_read_regular_no_follow_bounded(
     path_ptr: *const u8,
     path_len: u64,
@@ -469,11 +483,13 @@ pub unsafe extern "C" fn rt_file_read_regular_no_follow_bounded_bytes(
     if !runtime_capability_allowed(READ_FILE_CAPABILITY_ID) {
         return read_no_follow_fail(READ_NF_CAPABILITY);
     }
-    let (code, raw) = rt_read_regular_no_follow_buffer(path_ptr, path_len, max_bytes);
+    let (code, mut raw) = rt_read_regular_no_follow_buffer(path_ptr, path_len, max_bytes);
     if code != READ_NF_OK {
+        zeroize_vec(&mut raw);
         return read_no_follow_fail(code);
     }
     let value = bytes_to_runtime_array(&raw);
+    zeroize_vec(&mut raw);
     READ_NO_FOLLOW_LAST_FAILURE.with(|cell| cell.set(READ_NF_OK));
     value
 }
@@ -1448,6 +1464,7 @@ unsafe fn win_fsync_path(path_str: &str) -> bool {
 
 /// Synchronize file contents and metadata with durable storage.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_file_fsync(path_ptr: *const u8, path_len: u64) -> bool {
     if path_ptr.is_null() {
         return false;
@@ -1529,8 +1546,9 @@ pub unsafe extern "C" fn rt_file_read_under_root_bytes(
         return read_no_follow_fail(READ_NF_BAD_UTF8_PATH);
     };
     match super::under_root::read_under_root(root, rel, max_bytes) {
-        Ok(raw) => {
+        Ok(mut raw) => {
             let value = bytes_to_runtime_array(&raw);
+            zeroize_vec(&mut raw);
             READ_NO_FOLLOW_LAST_FAILURE.with(|cell| cell.set(READ_NF_OK));
             value
         }
@@ -1564,6 +1582,7 @@ pub extern "C" fn rt_file_write_under_root_bytes(root: RuntimeValue, rel: Runtim
 /// Root-relative permissions retain the same no-follow handle model as reads
 /// and writes. This is the split-text ABI twin of runtime_native.c.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_file_apply_under_root_posix_mode(
     root_ptr: *const u8, root_len: u64, rel_ptr: *const u8, rel_len: u64, mode: i64,
 ) -> i64 {
@@ -1624,8 +1643,9 @@ pub extern "C" fn rt_file_read_root_owned_no_follow_bounded_tagged_v1(
         return read_no_follow_fail(READ_NF_BAD_UTF8_PATH);
     };
     match super::under_root::read_root_owned_no_follow(path_str, max_bytes) {
-        Ok(raw) => {
+        Ok(mut raw) => {
             let value = unsafe { bytes_to_runtime_array(&raw) };
+            zeroize_vec(&mut raw);
             READ_NO_FOLLOW_LAST_FAILURE.with(|cell| cell.set(READ_NF_OK));
             value
         }
@@ -1680,6 +1700,7 @@ pub unsafe extern "C" fn rt_file_copy(src_ptr: *const u8, src_len: u64, dest_ptr
 
 /// Remove/delete a file
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_file_remove(path_ptr: *const u8, path_len: u64) -> bool {
     if path_ptr.is_null() {
         return false;
@@ -1921,6 +1942,7 @@ pub unsafe extern "C" fn rt_file_unlock(handle: i64) -> bool {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_file_mmap_read_text(path_ptr: *const u8, path_len: u64) -> RuntimeValue {
     let path = match path_from_raw_or_tagged(path_ptr, path_len) {
         Some(path) => path,
@@ -1995,6 +2017,7 @@ pub unsafe extern "C" fn rt_file_mmap_read_text_rv(path: RuntimeValue) -> Runtim
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_file_mmap_read_bytes(path_ptr: *const u8, path_len: u64) -> RuntimeValue {
     let path = match path_from_raw_or_tagged(path_ptr, path_len) {
         Some(path) => path,
@@ -2028,6 +2051,7 @@ pub extern "C" fn rt_file_read_text_at(path: i64, offset: i64, size: i64) -> i64
 /// Checked offset read. A managed empty text is a successful zero-byte read;
 /// `RuntimeValue::NIL` is the only failure result.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_file_read_text_at_checked(path: i64, offset: i64, size: i64) -> i64 {
     let Some(path) = tagged_text_to_str(path) else {
         return RuntimeValue::NIL.to_raw() as i64;
@@ -2063,9 +2087,7 @@ pub extern "C" fn rt_file_read_text_at_checked(path: i64, offset: i64, size: i64
         return string_to_tagged_text("");
     }
     let mut buf = Vec::new();
-    if buf.try_reserve_exact(size).is_err() {
-        return RuntimeValue::NIL.to_raw() as i64;
-    }
+    crate::oom::reserve("file read", &mut buf, size);
     buf.resize(size, 0);
     match file.read(&mut buf) {
         Ok(read_len) => {
@@ -2230,6 +2252,7 @@ pub extern "C" fn rt_file_write_text_at_cached_repeat(iterations: i64, data: i64
 
 #[cfg(unix)]
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_mmap(path: i64, size: i64, offset: i64, readonly: i64) -> i64 {
     let Some(path) = tagged_text_to_str(path) else {
         return 0;
@@ -2294,6 +2317,7 @@ pub extern "C" fn rt_mmap(path: i64, size: i64, offset: i64, readonly: i64) -> i
 /// Windows at the SOSIX facade and never reaches this symbol.
 #[cfg(windows)]
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_mmap(path: i64, size: i64, offset: i64, readonly: i64) -> i64 {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -2364,6 +2388,7 @@ pub extern "C" fn rt_mmap(path: i64, size: i64, offset: i64, readonly: i64) -> i
 
 #[cfg(not(any(unix, windows)))]
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_mmap(_path: i64, _size: i64, _offset: i64, _readonly: i64) -> i64 {
     0
 }
@@ -2814,6 +2839,7 @@ pub(crate) fn read_bytes_retrying(path: &str) -> std::io::Result<Vec<u8>> {
 /// Create a byte array ([u8]) from a raw memory pointer.
 /// Used by LLVM memory buffer emission to avoid temp file I/O.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_bytes_from_raw(ptr: i64, len: i64) -> RuntimeValue {
     if ptr == 0 || len <= 0 {
         return rt_array_new(0);
@@ -3009,6 +3035,7 @@ pub unsafe extern "C" fn rt_write_fill_u32s_to_raw_checksum(
 
 /// Convert a text RuntimeValue to a byte array ([u8]).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_text_to_bytes(text: RuntimeValue) -> RuntimeValue {
     // Keep the established tagged-byte result and invalid/empty input behavior,
     // using the existing exact-capacity bulk fill instead of one push per byte.
@@ -3021,6 +3048,7 @@ pub extern "C" fn rt_text_to_bytes(text: RuntimeValue) -> RuntimeValue {
 /// Invalid array representations/elements also return NIL; binary callers
 /// must retain their [u8] arrays instead of passing them through text.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_bytes_to_text(bytes: RuntimeValue) -> RuntimeValue {
     // rt_array_len accepts zero-payload immediates as empty for legacy callers.
     // This typed byte decoder requires a genuine non-null array receiver.
@@ -3115,6 +3143,7 @@ pub extern "C" fn rt_string_from_byte_array(bytes: RuntimeValue) -> RuntimeValue
 /// Write raw bytes to file
 /// Takes an array of integers (0-255)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_file_write_bytes(
     path_ptr: *const u8,
     path_len: u64,

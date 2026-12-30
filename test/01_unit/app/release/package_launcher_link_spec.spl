@@ -1,0 +1,46 @@
+# @cover scripts/release/write-package-launcher.shs
+# @req REQ-SSPEC-UNIT
+"""
+# The package launcher started through a link
+
+Reproducer for `package_launcher_fails_through_symlink_2026-12-23`: a launcher
+that takes its directory from `dirname "$0"` looks for the compiler beside the
+link and ends with exit 127. The case with the old text shows that fault.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_write, dir_create_all, dir_remove_all, cwd_process, getpid, host_os, process_run}
+
+val OLD_LAUNCHER = "#!/bin/sh\nSCRIPT_DIR=$(dirname \"$0\")\nexec \"$SCRIPT_DIR/simple-runtime\" \"$@\"\n"
+
+fn launch_through_link(old_text: bool, name: text) -> text:
+    """What a stand-in compiler prints when its launcher is started through a link to a link."""
+    val root = cwd_process() + "/build/test/package_launcher_{getpid()}_" + name
+    expect(dir_create_all(root + "/package/bin")).to_equal(true)
+    expect(dir_create_all(root + "/links")).to_equal(true)
+    expect(file_write(root + "/package/bin/simple-runtime", "#!/bin/sh\necho \"compiler got $*\"\n")).to_equal(true)
+    val launcher = root + "/package/bin/simple"
+    if old_text:
+        expect(file_write(launcher, OLD_LAUNCHER)).to_equal(true)
+    else:
+        val (_o, _e, wrote) = process_run("sh", ["scripts/release/write-package-launcher.shs", launcher, "simple-runtime"])
+        expect(wrote).to_equal(0)
+    val (_co, _ce, mode) = process_run("chmod", ["755", launcher, root + "/package/bin/simple-runtime"])
+    expect(mode).to_equal(0)
+    process_run("ln", ["-s", launcher, root + "/links/first"])
+    process_run("ln", ["-s", "first", root + "/links/second"])
+    val (out, _err, code) = process_run(root + "/links/second", ["--version", "a b"])
+    expect(dir_remove_all(root)).to_equal(true)
+    "exit {code}: " + out.trim()
+
+describe "The package launcher, started through a link":
+    if host_os() == "windows":
+        skip("finds the compiler of its package", "the launcher is a POSIX script")
+    else:
+        it "finds the compiler of its package":
+            step("Write the launcher, link to it twice, start the second link")
+            expect(launch_through_link(false, "new")).to_equal("exit 0: compiler got --version a b")
+        it "does not find it with the text before the repair":
+            step("The same with the old launcher text")
+            expect(launch_through_link(true, "old")).to_equal("exit 127: ")

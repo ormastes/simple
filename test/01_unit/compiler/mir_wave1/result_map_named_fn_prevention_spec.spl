@@ -1,0 +1,73 @@
+# Bug: doc/08_tracking/bug/db/mcp_native_source_form_gaps_2026_10_11.sdn
+# Prevention: Result.map / Result.map_err must stay fail-closed for non-1-arg
+# functions, non-callable literals, and multi-parameter lambdas.
+#
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.common.config.{Logger}
+
+fn lower_fatal_messages(src: text, name: text) -> [text]:
+    val mod_ast = parse_full_frontend(src, name, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name)
+    val hir = hir_lowering.lower_module(mod_ast)
+    val context = driver_mir_target_context(driver_core_compile_options_default())
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, context)
+    val _mir = mir_lowering.lower_module(hir)
+    var msgs: [text] = []
+    for err in mir_lowering.errors:
+        if err.fatal:
+            msgs.push(err.message)
+    msgs
+
+describe "Result.map / Result.map_err named function mappers (prevention)":
+    it "rejects a 2-arg named function mapper":
+        val src = """
+fn load_num(ok: bool) -> Result<i64, text>:
+    if ok: Ok(7) else: Err("bad")
+
+fn add2(a: i64, b: i64) -> i64:
+    a + b
+
+fn main() -> i64:
+    val r = load_num(true).map(add2)
+    match r:
+        case Ok(n): n
+        case Err(_): -1
+"""
+        val errs = lower_fatal_messages(src, "result_map_2arg_fn.spl")
+        expect(errs.len()).to_be_greater_than(0)
+
+    it "rejects a non-callable literal mapper":
+        val src = """
+fn load_num(ok: bool) -> Result<i64, text>:
+    if ok: Ok(7) else: Err("bad")
+
+fn main() -> i64:
+    val r = load_num(true).map(42)
+    match r:
+        case Ok(n): n
+        case Err(_): -1
+"""
+        val errs = lower_fatal_messages(src, "result_map_lit.spl")
+        expect(errs.len()).to_be_greater_than(0)
+
+    it "rejects a 2-arg lambda mapper":
+        val src = """
+fn load_num(ok: bool) -> Result<i64, text>:
+    if ok: Ok(7) else: Err("bad")
+
+fn main() -> i64:
+    val r = load_num(true).map(\a, b: a + b)
+    match r:
+        case Ok(n): n
+        case Err(_): -1
+"""
+        val errs = lower_fatal_messages(src, "result_map_2arg_lambda.spl")
+        expect(errs.len()).to_be_greater_than(0)

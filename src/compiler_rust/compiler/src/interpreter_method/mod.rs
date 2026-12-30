@@ -6,7 +6,8 @@ pub(crate) mod special;
 
 use super::{
     eval_arg, eval_arg_int, eval_arg_usize, evaluate_expr, exec_function, exec_function_with_captured_env,
-    exec_function_with_values, find_and_exec_method, instantiate_class, instantiate_class_with_def, interpreter_call::select_named_static_overload,
+    find_and_exec_method, instantiate_class, instantiate_class_with_def,
+    interpreter_call::{evaluate_arguments_with_places, exec_function_with_values_and_writeback, select_named_static_overload},
     try_method_missing, Enums, ImplMethods,
     BITFIELDS, BLANKET_IMPL_METHODS, BLOCK_SCOPED_ENUMS, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS, TRAIT_IMPLS,
 };
@@ -39,22 +40,21 @@ pub(crate) fn call_callable_field(
             body,
             env: captured_env,
         } => {
-            // Call the lambda stored in the field
-            let mut arg_vals = Vec::new();
-            for arg in args {
-                arg_vals.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
-            }
-            // Create local env from captured env and bind params
-            let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured_env);
-            let mut local_env = Env::clone(captured_env);
-            for (i, param) in params.iter().enumerate() {
-                if let Some(val) = arg_vals.get(i) {
-                    local_env.insert(param.clone(), val.clone());
-                }
-            }
-            // Evaluate the body expression
-            let result = evaluate_expr(body.as_ref(), &mut local_env, functions, classes, enums, impl_methods)?;
-            Ok(Some(result))
+            // Route through `exec_lambda` so field-stored lambda calls share the
+            // exact parameter local-marking, DoBlock execution, and write-back
+            // semantics of direct lambda calls (`val f = obj.cb; f(...)`).
+            crate::interpreter::interpreter_call::exec_lambda(
+                params,
+                body,
+                args,
+                env,
+                &mut Env::clone(captured_env),
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )
+            .map(Some)
         }
         Value::Function { def, captured_env, .. } => {
             // Call the function stored in the field
@@ -231,8 +231,10 @@ pub(crate) fn is_bdd_matcher_name(method: &str) -> bool {
             | "to_be_less_than"
             | "to_be_greater_than_or_equal"
             | "to_be_gte"
+            | "to_be_at_least"
             | "to_be_less_than_or_equal"
             | "to_be_lte"
+            | "to_be_at_most"
             | "to_start_with"
             | "to_end_with"
             | "to_not_equal"
@@ -251,18 +253,24 @@ pub(crate) fn is_bdd_matcher_name(method: &str) -> bool {
 /// optional first argument value. Shared by top-level `evaluate_method_call`
 /// (`expect(x).to_*`) and nested/chained `call_method_on_value`
 /// (`xs.len().to_*`). Returns `Ok(None)` when `method` is not a BDD matcher.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bdd_matcher_on_values(
     recv_val: &Value,
     method: &str,
     arg0: Option<&Value>,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
 ) -> Result<Option<Value>, CompileError> {
     if !is_bdd_matcher_name(method) {
         return Ok(None);
     }
 
     use crate::interpreter::interpreter_call::{
-        finish_bdd_matcher, push_bdd_failure, BDD_EXPECT_FAILED, BDD_EXPECT_PROVISIONAL, BDD_EXPECT_SEQ,
-        BDD_MATCHER_COUNT, BDD_MATCHER_RAN, BDD_PROVISIONAL_SEQ,
+        eval_cmp_on_values, finish_bdd_matcher, push_bdd_failure, BDD_EXPECT_FAILED, BDD_EXPECT_PROVISIONAL,
+        BDD_EXPECT_SEQ, BDD_MATCHER_COUNT, BDD_MATCHER_RAN, BDD_PROVISIONAL_SEQ,
     };
 
     // TARGETED retraction: clear the provisional only when it was raised by
@@ -292,9 +300,20 @@ pub(crate) fn eval_bdd_matcher_on_values(
     let matched = match method {
         "to_equal" | "to_be" => {
             let expected = arg0.cloned().unwrap_or(Value::Nil);
-            // Must use nullable-aware equality, not raw `==`: a receiver from a
-            // `-> T?` function arrives as `Option::None`/`Option::Some(x)`.
-            let ok = recv_val.nullable_eq(&expected);
+            // Route through `eval_cmp_on_values(BinOp::Eq, ...)` so `to_equal` /
+            // `to_be` match `==` semantics (nullable bridging + user `__eq__`
+            // on classes and Option-wrapped classes + Decision 38 identity).
+            let ok = eval_cmp_on_values(
+                simple_parser::ast::BinOp::Eq,
+                recv_val.clone(),
+                expected.clone(),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
+            .truthy();
             if !ok {
                 record_failure(format!(
                     "expected {} to equal {}",
@@ -397,7 +416,7 @@ pub(crate) fn eval_bdd_matcher_on_values(
             }
             ok
         }
-        "to_be_greater_than_or_equal" | "to_be_gte" => {
+        "to_be_greater_than_or_equal" | "to_be_gte" | "to_be_at_least" => {
             let expected = arg0.cloned().unwrap_or(Value::Int(0));
             let ok = numeric_ordering(recv_val, &expected).is_some_and(|ordering| ordering.is_gt() || ordering.is_eq());
             if !ok {
@@ -409,7 +428,7 @@ pub(crate) fn eval_bdd_matcher_on_values(
             }
             ok
         }
-        "to_be_less_than_or_equal" | "to_be_lte" => {
+        "to_be_less_than_or_equal" | "to_be_lte" | "to_be_at_most" => {
             let expected = arg0.cloned().unwrap_or(Value::Int(0));
             let ok = numeric_ordering(recv_val, &expected).is_some_and(|ordering| ordering.is_lt() || ordering.is_eq());
             if !ok {
@@ -447,7 +466,17 @@ pub(crate) fn eval_bdd_matcher_on_values(
         }
         "to_not_equal" => {
             let expected = arg0.cloned().unwrap_or(Value::Nil);
-            let ok = !recv_val.nullable_eq(&expected);
+            let ok = eval_cmp_on_values(
+                simple_parser::ast::BinOp::NotEq,
+                recv_val.clone(),
+                expected.clone(),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
+            .truthy();
             if !ok {
                 record_failure(format!(
                     "expected {} to not equal {}",
@@ -522,9 +551,32 @@ fn eval_bdd_matcher_method(
     let arg0 = if args.is_empty() {
         None
     } else {
-        Some(eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?)
+        let mut evaluated = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+        if matches!(method, "to_equal" | "to_be" | "to_not_equal")
+            && crate::interpreter::is_high_bit_unsuffixed_int_literal(&args[0].value)
+            && matches!(recv_val.unwrap_option_payload(), Value::UInt { width: 64, .. })
+        {
+            if let Value::Int(i) = evaluated {
+                if i < 0 {
+                    evaluated = Value::UInt {
+                        value: i as u64,
+                        width: 64,
+                    };
+                }
+            }
+        }
+        Some(evaluated)
     };
-    eval_bdd_matcher_on_values(recv_val, method, arg0.as_ref())
+    eval_bdd_matcher_on_values(
+        recv_val,
+        method,
+        arg0.as_ref(),
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -544,8 +596,17 @@ fn try_exec_ufcs_method(
     if !crate::interpreter::interpreter_call::ufcs_receiver_accepted(&func, recv_val, classes, enums) {
         return Ok(None);
     }
+    if matches!(
+        method,
+        "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "is_some" | "is_none"
+    ) && !func.params.iter().any(|p| p.variadic)
+        && 1 + args.len() > func.params.len()
+    {
+        return Ok(None);
+    }
     crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
     if let Some(rest) = func.params.get(1..) {
+        crate::interpreter::interpreter_call::reject_accessor_args(&func.name, rest, args, env, classes, enums)?;
         crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, args)
             .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
     }
@@ -815,29 +876,73 @@ fn receiver_declared_optional(receiver: &Expr, env: &Env, classes: &HashMap<Stri
     match receiver {
         Expr::Identifier(name) => env.is_declared_optional(name),
         Expr::FieldAccess { receiver: owner, field } => {
-            let class_def = match static_field_path_value(owner, env) {
-                Some(Value::ClassInstance(inst)) => {
-                    let class_name = inst.class().to_string();
-                    inst.with_fields(|fields| {
-                        crate::interpreter::resolve_class_for_instance(classes, &class_name, fields)
-                    })
-                }
-                Some(Value::Object { class, fields }) => {
-                    crate::interpreter::resolve_class_for_instance(classes, &class, &fields)
-                }
-                _ => return false,
-            };
-            let Some(class_def) = class_def else {
-                return false;
-            };
-            class_def
-                .fields
-                .iter()
-                .find(|f| &f.name == field)
-                .is_some_and(|decl| Env::is_optional_type(Some(&decl.ty)))
+            receiver_declared_field_type(owner, field, env, classes)
+                .is_some_and(|ty| Env::is_optional_type(Some(&ty)))
         }
+        Expr::MethodCall {
+            receiver: arr_expr,
+            method,
+            args,
+            ..
+        } if (args.is_empty() && matches!(method.as_str(), "last" | "first" | "pop"))
+            || (args.len() == 1 && matches!(method.as_str(), "get" | "at")) =>
+        {
+            receiver_declared_array_of_optional(arr_expr, env, classes)
+        }
+        Expr::Index { receiver: arr_expr, .. } => receiver_declared_array_of_optional(arr_expr, env, classes),
         _ => false,
     }
+}
+
+fn receiver_declared_field_type(
+    owner: &Expr,
+    field: &str,
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+) -> Option<Type> {
+    let class_def = match static_field_path_value(owner, env) {
+        Some(Value::ClassInstance(inst)) => {
+            let class_name = inst.class().to_string();
+            inst.with_fields(|fields| {
+                crate::interpreter::resolve_class_for_instance(classes, &class_name, fields)
+            })
+        }
+        Some(Value::Object { class, fields }) => {
+            crate::interpreter::resolve_class_for_instance(classes, &class, &fields)
+        }
+        _ => return None,
+    }?;
+    class_def
+        .fields
+        .iter()
+        .find(|f| f.name == field)
+        .map(|decl| decl.ty.clone())
+}
+
+fn receiver_declared_array_of_optional(
+    receiver: &Expr,
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+) -> bool {
+    let receiver_base = match receiver {
+        Expr::GenericInst { expr, .. } => expr.as_ref(),
+        other => other,
+    };
+    let declared = match receiver_base {
+        Expr::Identifier(name) => env.declared_slot_type(name).cloned(),
+        Expr::FieldAccess { receiver: owner, field } => {
+            receiver_declared_field_type(owner, field, env, classes)
+        }
+        _ => None,
+    };
+    let Some(ty) = declared else {
+        return false;
+    };
+    let mut resolved = crate::interpreter::resolve_declared_type_alias(&ty);
+    while let Type::Capability { inner, .. } = resolved {
+        resolved = crate::interpreter::resolve_declared_type_alias(&inner);
+    }
+    matches!(resolved, Type::Array { element, .. } if Env::is_optional_type(Some(&element)))
 }
 
 /// Value of an `ident(.field)*` path read from `env` without evaluation.
@@ -883,6 +988,21 @@ pub(crate) fn evaluate_method_call(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    evaluate_method_call_inner(receiver, method, args, env, functions, classes, enums, impl_methods, None)
+}
+
+#[allow(clippy::borrowed_box, clippy::too_many_arguments)]
+fn evaluate_method_call_inner(
+    receiver: &Box<Expr>,
+    method: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    ufcs_updated_recv: Option<&mut Option<Value>>,
 ) -> Result<Value, CompileError> {
     if std::env::var("SIMPLE_DEBUG_WBMA").is_ok() {
         eprintln!("[eval-method-call] method={} argc={}", method, args.len());
@@ -948,10 +1068,25 @@ pub(crate) fn evaluate_method_call(
             classes.contains_key(module_name),
             receiver_is_enum,
         ) {
+            if let Some(result) = crate::interpreter::interpreter_call::call_module_function(
+                module_name, method, args, env, functions, classes, enums, impl_methods,
+            )? {
+                return Ok(result);
+            }
             if let Some(func) = functions.get(method).cloned() {
                 // A bare-name call spelled `m.f()`: same visibility rule.
                 crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
-                return exec_function(&func, args, env, functions, classes, enums, impl_methods, None);
+                return crate::interpreter::interpreter_call::run_with_aop(
+                    &func,
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                    |env, functions, classes| {
+                        exec_function(&func, args, env, functions, classes, enums, impl_methods, None)
+                    },
+                );
             }
             if classes.contains_key(method) {
                 return instantiate_class(method, args, env, functions, classes, enums, impl_methods);
@@ -1030,15 +1165,25 @@ pub(crate) fn evaluate_method_call(
                 // it does not make a private fn visible.
                 crate::interpreter::interpreter_call::gate_private_call(&def.name, def)?;
                 let mut captured_env_clone = Env::clone(captured_env);
-                return exec_function_with_captured_env(
+                return crate::interpreter::interpreter_call::run_with_aop(
                     def,
-                    args,
                     env,
-                    &mut captured_env_clone,
                     functions,
                     classes,
                     enums,
                     impl_methods,
+                    |env, functions, classes| {
+                        exec_function_with_captured_env(
+                            def,
+                            args,
+                            env,
+                            &mut captured_env_clone,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )
+                    },
                 );
             }
             if let Value::Constructor { class_name } = &func_val {
@@ -1080,46 +1225,48 @@ pub(crate) fn evaluate_method_call(
                 );
             }
         }
-        // Self-named module shadowing: `use a.b.Foo.{Foo}` binds the *module*
-        // namespace dict to `Foo` when the module file and the class share a
-        // name, so `Foo.static_method(..)` reached here as a Dict receiver and
-        // died with "method `static_method` not found on type `dict`". The
-        // module dict still carries both the class constructor (`Foo`) and its
-        // mangled static (`Foo__static_method`), so resolve through them.
-        // Ambiguity (two classes in the module both exposing the static) is
-        // deliberately left to the normal error below.
+        // Self-named module: `use a.b.Foo` (or `use a.b.Foo as F`) binds the
+        // *module* `Foo`, and `Foo.static_method(..)` / `F.static_method(..)`
+        // means the class `Foo` inside it. Only the class with the module's
+        // own name (the file stem, or the package directory name when the file
+        // is `__init__.spl`) is taken — never the alias the module happens to
+        // be bound to, so `use shapes3 as Counter; Counter.only()` is refused.
         {
-            let mut hit: Option<Value> = None;
-            let mut ambiguous = false;
-            let mut visit = |entry: &Value| {
-                if let Value::Constructor { class_name } = entry {
-                    if let Some(static_fn) = lookup(&format!("{class_name}__{method}")) {
-                        if matches!(static_fn, Value::Function { .. }) {
-                            if hit.is_some() {
-                                ambiguous = true;
-                            }
-                            hit = Some(static_fn);
-                        }
-                    }
+            let owner = crate::interpreter::module_cache::module_exports_owner(&recv_val);
+            let module_name = owner.as_deref().and_then(|path| {
+                let p = std::path::Path::new(path);
+                let stem = p.file_stem().and_then(|s| s.to_str())?;
+                if stem == "__init__" {
+                    p.parent().and_then(|dir| dir.file_name()).and_then(|s| s.to_str())
+                } else {
+                    Some(stem)
                 }
-            };
-            match layers() {
-                Some(view) => view.for_each_visible(|_, entry| visit(entry)),
-                None => module_dict.values().for_each(&mut visit),
-            }
-            if !ambiguous {
-                if let Some(Value::Function { def, captured_env, .. }) = &hit {
-                    let mut captured_env_clone = Env::clone(captured_env);
-                    return exec_function_with_captured_env(
-                        def,
-                        args,
-                        env,
-                        &mut captured_env_clone,
-                        functions,
-                        classes,
-                        enums,
-                        impl_methods,
-                    );
+            });
+            if let Some(class_key) = module_name {
+                if let Some(Value::Constructor { class_name }) = lookup(class_key) {
+                    if let Some(Value::Function { def, captured_env, .. }) = lookup(&format!("{class_name}__{method}")) {
+                        let mut captured_env_clone = Env::clone(&captured_env);
+                        return crate::interpreter::interpreter_call::run_with_aop(
+                            &def,
+                            env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                            |env, functions, classes| {
+                                exec_function_with_captured_env(
+                                    &def,
+                                    args,
+                                    env,
+                                    &mut captured_env_clone,
+                                    functions,
+                                    classes,
+                                    enums,
+                                    impl_methods,
+                                )
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1202,65 +1349,9 @@ pub(crate) fn evaluate_method_call(
         // on `0xCAFEBABEDEADBEEFu64`). Fall back to the signed helper for the
         // legacy int API after preserving the common unsigned cases.
         Value::UInt { value, width } => {
-            match method {
-                "abs" => {
-                    return Ok(Value::UInt {
-                        value: *value,
-                        width: *width,
-                    })
-                }
-                "sign" | "signum" => {
-                    return Ok(Value::UInt {
-                        value: if *value == 0 { 0 } else { 1 },
-                        width: *width,
-                    })
-                }
-                "is_positive" => return Ok(Value::Bool(*value > 0)),
-                "is_negative" => return Ok(Value::Bool(false)),
-                "is_zero" => return Ok(Value::Bool(*value == 0)),
-                "is_even" => return Ok(Value::Bool(*value % 2 == 0)),
-                "is_odd" => return Ok(Value::Bool(*value % 2 != 0)),
-                "to_float" | "to_f64" => return Ok(Value::Float(*value as f64)),
-                "to_f32" => return Ok(Value::Float32(*value as f32)),
-                "to_u8" => {
-                    return Ok(Value::UInt {
-                        value: (*value as u8) as u64,
-                        width: 8,
-                    })
-                }
-                "to_u16" => {
-                    return Ok(Value::UInt {
-                        value: (*value as u16) as u64,
-                        width: 16,
-                    })
-                }
-                "to_u32" => {
-                    return Ok(Value::UInt {
-                        value: (*value as u32) as u64,
-                        width: 32,
-                    })
-                }
-                "to_u64" => {
-                    return Ok(Value::UInt {
-                        value: *value,
-                        width: 64,
-                    })
-                }
-                "to_i8" => return Ok(Value::Int(*value as u8 as i8 as i64)),
-                "to_i16" => return Ok(Value::Int(*value as u16 as i16 as i64)),
-                "to_i32" => return Ok(Value::Int(*value as u32 as i32 as i64)),
-                "to_i64" => return Ok(Value::Int(*value as i64)),
-                "to_string" | "to_text" => return Ok(Value::text(value.to_string())),
-                "bit_count" | "count_ones" => return Ok(Value::Int(value.count_ones() as i64)),
-                "leading_zeros" => return Ok(Value::Int(value.leading_zeros() as i64)),
-                "trailing_zeros" => return Ok(Value::Int(value.trailing_zeros() as i64)),
-                "to_hex" => return Ok(Value::text(format!("{:x}", value))),
-                "to_bin" => return Ok(Value::text(format!("{:b}", value))),
-                "to_oct" => return Ok(Value::text(format!("{:o}", value))),
-                _ => {}
-            }
-            if let Some(result) = primitives::handle_int_methods(
-                *value as i64,
+            if let Some(result) = primitives::handle_uint_methods(
+                *value,
+                *width,
                 method,
                 args,
                 env,
@@ -1319,6 +1410,20 @@ pub(crate) fn evaluate_method_call(
             }
         }
         Value::Array(arr) => {
+            if method == "concat"
+                && args.len() == 1
+                && (arr.float_kind().is_some()
+                    || crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                        .is_some_and(|kind| kind.float_element().is_some()))
+            {
+                let other = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+                let float_kind = arr.float_kind().or_else(|| {
+                    crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                        .and_then(|kind| kind.float_element())
+                        .and_then(|elem| elem.float_array_kind())
+                });
+                return collections::float_array_concat(arr, &other, float_kind);
+            }
             if matches!((method, args.len()), ("insert" | "set", 2) | ("extend", 1)) {
                 if let Some(element) = crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
                     .and_then(|kind| kind.float_element())
@@ -1326,6 +1431,19 @@ pub(crate) fn evaluate_method_call(
                     return crate::interpreter::interpreter_helpers::patterns::checked_array_copy_mutation(
                         arr, method, args, element, env, functions, classes, enums, impl_methods,
                     );
+                } else if let Some(fk) = arr.float_kind() {
+                    // Unannotated receiver holding a declared float array: validate
+                    // runtime floats only (no implicit integer widening).
+                    let (item, index, second) = crate::interpreter::interpreter_helpers::patterns::eval_unannotated_float_array_mutator_args(
+                        method, args, fk, env, functions, classes, enums, impl_methods,
+                    )?;
+                    let mut values = arr.to_vec();
+                    return Ok(match crate::interpreter::interpreter_helpers::patterns::apply_checked_float_copy_mutation(
+                        method, &mut values, fk, item, index, second,
+                    )? {
+                        Some(result) => result,
+                        None => Value::array(crate::value::ArrayData::from(values).with_float_kind(Some(fk))),
+                    });
                 }
             }
             if matches!(method, "contains" | "has" | "index_of" | "last_index_of" | "push" | "append")
@@ -1334,8 +1452,16 @@ pub(crate) fn evaluate_method_call(
                 use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
                 if let Some(elem) = static_kind(receiver, env, functions, classes).and_then(|kind| kind.float_element()) {
                     if matches!(method, "push" | "append") {
+                        let allow_int_widen = matches!(
+                            &args[0].value,
+                            simple_parser::ast::Expr::Integer(_) | simple_parser::ast::Expr::TypedInteger(_, _)
+                        ) || static_kind(&args[0].value, env, functions, classes) == Some(NumericKind::INTEGER);
                         let value = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
-                        return Ok(collections::array_push_value(arr, elem.checked_element(value)?));
+                        return Ok(collections::array_push_value_with_float_kind(
+                            arr,
+                            elem.checked_element(value, allow_int_widen)?,
+                            elem.float_array_kind(),
+                        ));
                     }
                     if static_kind(&args[0].value, env, functions, classes) == Some(NumericKind::INTEGER) {
                         let needle = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
@@ -1347,6 +1473,11 @@ pub(crate) fn evaluate_method_call(
                             }
                         }));
                     }
+                } else if matches!(method, "push" | "append") && arr.float_kind().is_some() {
+                    let fk = arr.float_kind().unwrap();
+                    let value = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+                    let checked = fk.check_runtime_float_value(value)?;
+                    return Ok(collections::array_push_value_with_float_kind(arr, checked, Some(fk)));
                 }
             }
             if let Some(result) = collections::handle_packed_array_methods(
@@ -1638,6 +1769,35 @@ pub(crate) fn evaluate_method_call(
                     const FWD_RECV: &str = "__option_some_fwd_receiver__";
                     let prev = env.insert(FWD_RECV.to_string(), inner_val);
                     let fwd_expr: Box<Expr> = Box::new(Expr::Identifier(FWD_RECV.to_string()));
+                    if let Some(slot) = ufcs_updated_recv {
+                        let forwarded = evaluate_method_call_with_self_update(
+                            &fwd_expr,
+                            method,
+                            args,
+                            env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        );
+                        match prev {
+                            Some(v) => {
+                                env.insert(FWD_RECV.to_string(), v);
+                            }
+                            None => {
+                                env.remove(FWD_RECV);
+                            }
+                        }
+                        let (result, updated_inner) = forwarded?;
+                        if let Some(new_inner) = updated_inner {
+                            *slot = Some(Value::Enum {
+                                enum_name: "Option".to_string(),
+                                variant: "Some".to_string(),
+                                payload: Some(Box::new(new_inner)),
+                            });
+                        }
+                        return Ok(result);
+                    }
                     let forwarded =
                         evaluate_method_call(&fwd_expr, method, args, env, functions, classes, enums, impl_methods);
                     match prev {
@@ -1669,6 +1829,7 @@ pub(crate) fn evaluate_method_call(
                 let variant_opt = enum_def.variants.iter().find(|v| v.name == method);
                 if let Some(variant) = variant_opt {
                     super::interpreter_call::validate_enum_variant_arity(&enum_def, method, args.len())?;
+                    super::interpreter_call::reject_accessor_payload(&enum_def, method, args, env, classes, enums)?;
                     // Construct enum variant with payload
                     let has_fields = variant.fields.as_ref().is_some_and(|f| !f.is_empty());
                     if !has_fields && args.is_empty() {
@@ -1691,7 +1852,8 @@ pub(crate) fn evaluate_method_call(
                                 .iter()
                                 .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
                                 .collect();
-                            Some(Box::new(Value::Tuple(vals?)))
+                            let vals = super::interpreter_call::bind_enum_payload(&enum_def, method, args, vals?)?;
+                            Some(Box::new(Value::Tuple(vals)))
                         };
                         // WRITE side of the enum-payload provenance diagnostic
                         // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1).
@@ -1897,6 +2059,21 @@ pub(crate) fn evaluate_method_call(
             // Not found — fall through to the shared error/UFCS path below.
         }
         Value::Object { class, fields } => {
+            if class == "__range__" {
+                if let Some(result) = try_eval_range_method(
+                    &recv_val,
+                    fields,
+                    method,
+                    args,
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )? {
+                    return Ok(result);
+                }
+            }
             // Try to find and execute the method
             if let Some(result) = find_and_exec_method(
                 method,
@@ -2046,9 +2223,15 @@ pub(crate) fn evaluate_method_call(
                     } = func
                     {
                         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                        let mut local_env = Env::clone(&captured);
-                        // No args to bind for or_else
-                        return evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods);
+                        let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
+                        return crate::interpreter::interpreter_helpers::eval_lambda_body(
+                            &body,
+                            &mut local_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        );
                     }
                     return Ok(Value::Nil);
                 }
@@ -2075,13 +2258,20 @@ pub(crate) fn evaluate_method_call(
                     } = func
                     {
                         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                        let mut local_env = Env::clone(&captured);
-                        return evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods);
+                        let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
+                        return crate::interpreter::interpreter_helpers::eval_lambda_body(
+                            &body,
+                            &mut local_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        );
                     }
                     return Ok(Value::Nil);
                 }
                 "is_some" | "is_present" => return Ok(Value::Bool(false)),
-                "is_none" | "is_nil" | "is_null" => return Ok(Value::Bool(true)),
+                "is_none" | "is_null" => return Ok(Value::Bool(true)),
                 "ok_or" => {
                     // Convert None to Err(default)
                     let err_val = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
@@ -2231,10 +2421,16 @@ pub(crate) fn evaluate_method_call(
     }
 
     // UFCS Fallback: Try to find a free function with the method name
-    // This allows both len(x) and x.len() syntax to work
-    // This path has no receiver place to publish a written-back receiver to;
-    // the place-aware twin is `evaluate_method_call_with_self_update`.
-    if let Some((result, _)) = try_exec_ufcs_method(&recv_val, method, args, env, functions, classes, enums, impl_methods)? {
+    // This allows both len(x) and x.len() syntax to work.
+    // When called from `evaluate_method_call_with_self_update`, hand back any
+    // receiver update from a `&mut` / `mut` / `me` first parameter so UFCS on
+    // non-object places (e.g. `n.inc()` for `fn inc(n: &mut i64)`) writes back.
+    if let Some((result, updated_recv)) =
+        try_exec_ufcs_method(&recv_val, method, args, env, functions, classes, enums, impl_methods)?
+    {
+        if let Some(slot) = ufcs_updated_recv {
+            *slot = updated_recv;
+        }
         return Ok(result);
     }
 
@@ -2310,6 +2506,21 @@ pub(crate) fn evaluate_method_call(
         " (receiver value: {})",
         recv_val.to_display_string().chars().take(200).collect::<String>()
     );
+
+    if method == "is_nil" {
+        let diag = crate::hir::lower::IS_NIL_BUILTIN_DIAGNOSTIC;
+        ctx = ctx.with_help(diag);
+        return Err(CompileError::semantic_with_context(
+            format!(
+                "method `{}` not found on type `{}`{} ({})",
+                method,
+                recv_val.type_name(),
+                receiver_debug,
+                diag
+            ),
+            ctx,
+        ));
+    }
 
     if let Some(hint_text) = hint {
         ctx = ctx.with_help(hint_text);
@@ -2430,16 +2641,23 @@ pub(crate) fn evaluate_method_call_with_self_update(
         // imported class's own static `new` (the generic path below would
         // evaluate the bare identifier `Map` and fail with "variable not found").
         if method == "new" && classes.contains_key(module_name.as_str()) {
-            let evaluated_args: Vec<Value> = args
-                .iter()
-                .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-                .collect::<Result<Vec<_>, _>>()?;
+            let (evaluated_args, arg_places) =
+                evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
             if let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, module_name.as_str())? {
                 if let Some(func) = select_named_static_overload(class_def.methods.iter(), "new", &evaluated_args) {
                     crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(&func.params, args)
                         .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
-                    let result =
-                        exec_function_with_values(&func, &evaluated_args, env, functions, classes, enums, impl_methods)?;
+                    let result = exec_function_with_values_and_writeback(
+                        &func,
+                        evaluated_args,
+                        arg_places,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     return Ok((result, None));
                 }
             }
@@ -2489,6 +2707,21 @@ pub(crate) fn evaluate_method_call_with_self_update(
 
     // Only handle Object methods with self mutation
     if let Value::Object { ref class, ref fields } = recv_val {
+        if class == "__range__" {
+            if let Some(result) = try_eval_range_method(
+                &recv_val,
+                fields,
+                method,
+                args,
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )? {
+                return Ok((result, None));
+            }
+        }
         // Try to find and execute the method
         if let Some((result, updated_self)) = special::find_and_exec_method_with_self(
             method,
@@ -2510,18 +2743,17 @@ pub(crate) fn evaluate_method_call_with_self_update(
                     body,
                     env: captured_env,
                 } => {
-                    let mut arg_vals = Vec::new();
-                    for arg in args {
-                        arg_vals.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
-                    }
-                    let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured_env);
-                    let mut local_env = Env::clone(captured_env);
-                    for (i, param) in params.iter().enumerate() {
-                        if let Some(val) = arg_vals.get(i) {
-                            local_env.insert(param.clone(), val.clone());
-                        }
-                    }
-                    let result = evaluate_expr(body.as_ref(), &mut local_env, functions, classes, enums, impl_methods)?;
+                    let result = crate::interpreter::interpreter_call::exec_lambda(
+                        params,
+                        body,
+                        args,
+                        env,
+                        &mut Env::clone(captured_env),
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     return Ok((result, None));
                 }
                 Value::Function { def, captured_env, .. } => {
@@ -2583,21 +2815,36 @@ pub(crate) fn evaluate_method_call_with_self_update(
         bail_unknown_method!(method, class.as_str(), available_methods);
     }
 
-    // For non-objects (Array, Dict, String, etc.), check if the method returns a mutated value
-    let result =
-        evaluate_method_call(receiver, method, args, env, functions, classes, enums, impl_methods).map_err(|e| {
-            // Env-gated: names the receiver EXPRESSION (not just its value) so a
-            // "method not found on i64" can be traced to the .spl source site.
-            if std::env::var("SIMPLE_INTERP_OOB_DEBUG").is_ok() {
-                let recv_dbg = format!("{:?}", receiver);
-                eprintln!(
-                    "[mnf-expr] method={} recv_expr={}",
-                    method,
-                    &recv_dbg[..recv_dbg.len().min(400)]
-                );
-            }
-            e
-        })?;
+    // For non-objects (Array, Dict, String, i64, etc.), check if UFCS or a
+    // builtin mutating method returned an updated receiver value.
+    let mut ufcs_updated_recv = None;
+    let result = evaluate_method_call_inner(
+        receiver,
+        method,
+        args,
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+        Some(&mut ufcs_updated_recv),
+    )
+    .map_err(|e| {
+        // Env-gated: names the receiver EXPRESSION (not just its value) so a
+        // "method not found on i64" can be traced to the .spl source site.
+        if std::env::var("SIMPLE_INTERP_OOB_DEBUG").is_ok() {
+            let recv_dbg = format!("{:?}", receiver);
+            eprintln!(
+                "[mnf-expr] method={} recv_expr={}",
+                method,
+                &recv_dbg[..recv_dbg.len().min(400)]
+            );
+        }
+        e
+    })?;
+    if ufcs_updated_recv.is_some() {
+        return Ok((result, ufcs_updated_recv));
+    }
 
     // Only propagate self-update for an allow-list of known in-place mutating methods.
     // Previously this used a type-discriminant heuristic ("same type in/out = mutating"),
@@ -2796,8 +3043,10 @@ pub(crate) fn evaluate_method_call_with_self_update(
     // here exactly like `write_span` above, for the same silent-drop hazard.
     if method == "fill_span" {
         if let Value::Array(arr) = &recv_val {
+            let list_ty = crate::interpreter::resolve_assign_slot_type(receiver, env, classes);
             let (dst_off, count, value) =
                 collections::eval_fill_span_args(args, env, functions, classes, enums, impl_methods)?;
+            let value = crate::interpreter::coerce_to_array_element_type(list_ty.as_ref(), false, value);
             if count <= 0 {
                 return Ok((result, None));
             }
@@ -2879,6 +3128,130 @@ pub(crate) fn evaluate_method_call_with_self_update(
             None
         };
     Ok((result, updated_self))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_eval_range_method(
+    recv_val: &Value,
+    fields: &HashMap<String, Value>,
+    method: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
+    // Bounded integer ranges (`0..3`, `0..=3`): preserve `__range__` on
+    // `clone`/`copy`, answer O(1) queries (`len`, `is_empty`, `contains`)
+    // without allocating, and materialize only for explicit collection/iterator
+    // methods under a safety cap before falling through to
+    // `try_bare_some_option_method`.
+    if matches!(method, "clone" | "copy") && args.is_empty() {
+        return Ok(Some(recv_val.clone()));
+    }
+    let bound_to_i128 = |v: Option<&Value>| -> Option<i128> {
+        match v {
+            Some(Value::Int(n)) => Some(i128::from(*n)),
+            Some(Value::UInt { value, .. }) => Some(i128::from(*value)),
+            _ => None,
+        }
+    };
+    let (Some(start), Some(end)) = (bound_to_i128(fields.get("start")), bound_to_i128(fields.get("end"))) else {
+        return Ok(None);
+    };
+    let inclusive = fields.get("inclusive").map(|v| v.truthy()).unwrap_or(false);
+    let step = fields.get("step").and_then(|v| v.as_int().ok()).unwrap_or(1);
+    let count = range_element_count(start, end, inclusive, step);
+    if matches!(method, "len" | "length") && args.is_empty() {
+        return Ok(Some(Value::Int(i64::try_from(count).unwrap_or(i64::MAX))));
+    }
+    if method == "is_empty" && args.is_empty() {
+        return Ok(Some(Value::Bool(count == 0)));
+    }
+    if matches!(method, "contains" | "has") && args.len() == 1 {
+        let needle = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+        let found = match needle {
+            Value::Int(n) => range_contains_int(start, end, inclusive, step, i128::from(n)),
+            Value::UInt { value, .. } => range_contains_int(start, end, inclusive, step, i128::from(value)),
+            _ => false,
+        };
+        return Ok(Some(Value::Bool(found)));
+    }
+    const RANGE_COLLECTION_METHODS: &[&str] = &[
+        "to_list", "collect", "map", "filter", "fold", "reduce", "any", "all",
+        "find", "for_each", "each", "enumerate", "zip", "take", "skip",
+        "rev", "reverse", "first", "last", "sum", "join", "flat_map",
+        "count", "slice", "chunks", "windows", "sort", "min", "max",
+        "index_of", "last_index_of", "take_while", "drop_while", "partition",
+    ];
+    const MAX_RANGE_MATERIALIZE: u128 = 10_000_000;
+    if RANGE_COLLECTION_METHODS.contains(&method) {
+        if count > MAX_RANGE_MATERIALIZE {
+            let ctx = ErrorContext::new()
+                .with_code(codes::INVALID_OPERATION)
+                .with_help("iterate with a `for` loop or slice to a smaller bound before materializing");
+            return Err(CompileError::semantic_with_context(
+                format!(
+                    "range has {count} elements, exceeding materialization limit of {MAX_RANGE_MATERIALIZE} for `{method}()`"
+                ),
+                ctx,
+            ));
+        }
+        let items = crate::interpreter::interpreter_helpers::range_fields_values(fields);
+        if matches!(method, "to_list" | "collect") && args.is_empty() {
+            return Ok(Some(Value::array(items)));
+        }
+        return collections::handle_array_methods(&items, method, args, env, functions, classes, enums, impl_methods);
+    }
+    Ok(None)
+}
+
+fn range_element_count(start: i128, end: i128, inclusive: bool, step: i64) -> u128 {
+    if step == 0 {
+        return 0;
+    }
+    let (s, e, st) = (start, end, i128::from(step));
+    if st > 0 {
+        if inclusive {
+            if s > e {
+                0
+            } else {
+                ((e - s) / st + 1) as u128
+            }
+        } else if s >= e {
+            0
+        } else {
+            ((e - s - 1) / st + 1) as u128
+        }
+    } else {
+        let abs_st = -st;
+        if inclusive {
+            if s < e {
+                0
+            } else {
+                ((s - e) / abs_st + 1) as u128
+            }
+        } else if s <= e {
+            0
+        } else {
+            ((s - e - 1) / abs_st + 1) as u128
+        }
+    }
+}
+
+fn range_contains_int(start: i128, end: i128, inclusive: bool, step: i64, needle: i128) -> bool {
+    if step == 0 {
+        return false;
+    }
+    let (s, e, st, n) = (start, end, i128::from(step), needle);
+    if st > 0 {
+        let in_bounds = if inclusive { n >= s && n <= e } else { n >= s && n < e };
+        in_bounds && (n - s) % st == 0
+    } else {
+        let in_bounds = if inclusive { n <= s && n >= e } else { n <= s && n > e };
+        in_bounds && (s - n) % (-st) == 0
+    }
 }
 
 #[cfg(test)]
@@ -3180,5 +3553,52 @@ mod ufcs_receiver_type_gate_tests {
             "fn probe() -> i64:\n    val n: i64 = 255\n    val a = n.to_hex()\n    val b = (0 - n).abs().to_hex()\n    val c = n.abs().to_bin()\n    val d = n.abs().to_oct()\n    if a == \"ff\" and b == \"ff\" and c == \"11111111\" and d == \"377\":\n        return 1\n    0\nmain = probe()\n",
         );
         assert_eq!(got, Ok(1));
+    }
+
+    #[test]
+    fn runtime_is_nil_rejected_while_is_none_preserved() {
+        let diag = crate::hir::lower::IS_NIL_BUILTIN_DIAGNOSTIC;
+        let module = Parser::new("fn main() -> i64:\n    val x: i64? = nil\n    if x.is_none(): 1 else: 0\n").parse().expect("parse");
+        assert_eq!(evaluate_module(&module.items).ok(), Some(1));
+
+        let module_bad = Parser::new("fn main() -> bool:\n    val x: i64? = nil\n    if false:\n        return x.is_nil()\n    false\n").parse().expect("parse");
+        let err = evaluate_module(&module_bad.items).expect_err("dead-branch is_nil must fail");
+        assert!(format!("{err:?}").contains(diag), "unexpected err: {err:?}");
+    }
+
+    #[test]
+    fn range_o1_queries_and_materialization_cap_on_huge_ranges() {
+        let src = "\
+fn main() -> i64:
+    val big = 0..1000000000
+    val inc = 1..=1000000000
+    val empty = 5..5
+    if big.len() == 1000000000 and not big.is_empty() and big.contains(5) and not big.contains(1000000000) and inc.len() == 1000000000 and inc.contains(1000000000) and empty.is_empty() and empty.len() == 0 and not empty.contains(5):
+        return 1
+    0
+";
+        let module = Parser::new(src).parse().expect("parse");
+        assert_eq!(evaluate_module(&module.items).expect("eval huge range queries"), 1);
+
+        let cap_src = "fn main() -> i64:\n    val xs = (0..1000000000).to_list()\n    xs.len()\n";
+        let cap_mod = Parser::new(cap_src).parse().expect("parse");
+        let err = evaluate_module(&cap_mod.items).expect_err("huge range materialization must error instead of OOM");
+        assert!(
+            format!("{err:?}").contains("exceeding materialization limit"),
+            "unexpected err: {err:?}"
+        );
+    }
+
+    #[test]
+    fn range_clone_preserves_range_object() {
+        let src = "\
+fn main() -> i64:
+    val r = (0..5).clone()
+    if r.start == 0 and r.end == 5 and r.len() == 5 and r.contains(4) and not r.contains(5):
+        return 1
+    0
+";
+        let module = Parser::new(src).parse().expect("parse");
+        assert_eq!(evaluate_module(&module.items).expect("eval range clone"), 1);
     }
 }

@@ -1,25 +1,21 @@
 # Ed25519 scalar arithmetic modulo the prime group order L.
 # Canonical common-layer scalar owner used by signing and verification.
 
+use std.common.crypto.secure_memory.{secure_zero_u32_slots}
+
 # ============================================================================
 # Scalar Arithmetic mod L
 # ============================================================================
 
 fn _sc_L() -> [u32]:
     """Group order L as 8 u32 limbs (little-endian)."""
-    var l: [u32] = []
-    l.push(0x5cf5d3ed)
-    l.push(0x5812631a)
-    l.push(0xa2f79cd6)
-    l.push(0x14def9de)
-    l.push(0x00000000)
-    l.push(0x00000000)
-    l.push(0x00000000)
-    l.push(0x10000000)
-    l
+    [
+        0x5cf5d3edu32, 0x5812631au32, 0xa2f79cd6u32, 0x14def9deu32,
+        0x00000000u32, 0x00000000u32, 0x00000000u32, 0x10000000u32
+    ]
 
 fn _bytes_to_limbs32(b: [u8], count: u64) -> [u32]:
-    var limbs: [u32] = []
+    var limbs: [u32] = [0u32; count as i64]
     var i: u64 = 0
     while i < count:
         val idx = i * 4
@@ -27,7 +23,7 @@ fn _bytes_to_limbs32(b: [u8], count: u64) -> [u32]:
         val_u32 = val_u32 | (b[idx + 1].to_u32() << 8)
         val_u32 = val_u32 | (b[idx + 2].to_u32() << 16)
         val_u32 = val_u32 | (b[idx + 3].to_u32() << 24)
-        limbs.push(val_u32)
+        limbs[i] = val_u32
         i = i + 1
     limbs
 
@@ -46,10 +42,8 @@ fn _limbs32_to_bytes(limbs: [u32], byte_count: i64) -> [u8]:
         i = i + 1
     result
 
-fn _sc_sub_L(a: [u32]) -> [u32]:
-    """Constant-work subtraction of L; limb[8] is the final borrow bit."""
-    val l = _sc_L()
-    var result: [u32] = []
+fn _sc_sub_L_into(mut out: [u32], a: [u32], l: [u32]):
+    """Constant-work subtraction of L into pre-sized 9-limb out; out[8] is borrow."""
     var borrow: u64 = 0
     var i: u64 = 0
     while i < 8:
@@ -58,10 +52,16 @@ fn _sc_sub_L(a: [u32]) -> [u32]:
         # Adding 2^32 prevents unsigned underflow.  Bit 32 is one exactly
         # when this limb did not borrow, so the next borrow is its inverse.
         val wide = ai + 0x100000000u64 - li - borrow
-        result.push((wide & 0xFFFFFFFFu64).to_u32())
+        out[i] = (wide & 0xFFFFFFFFu64).to_u32()
         borrow = 1u64 - ((wide >> 32) & 1u64)
         i = i + 1
-    result.push(borrow.to_u32())
+    out[8] = borrow.to_u32()
+
+fn _sc_sub_L(a: [u32]) -> [u32]:
+    """Constant-work subtraction of L; limb[8] is the final borrow bit."""
+    val l = _sc_L()
+    var result: [u32] = [0u32; 9]
+    _sc_sub_L_into(result, a, l)
     result
 
 fn _sc_get_bit_bytes(s: [u8], bit_idx: u64) -> u64:
@@ -69,92 +69,280 @@ fn _sc_get_bit_bytes(s: [u8], bit_idx: u64) -> u64:
     val bit_in_byte = bit_idx - byte_idx * 8
     (s[byte_idx].to_u64() >> bit_in_byte) & 1
 
-fn _sc_shift_left1_add_bit(a: [u32], bit: u64) -> [u32]:
-    var result: [u32] = []
+fn _sc_shift_left1_add_bit_in_place(mut a: [u32], bit: u64):
     var carry = bit
     var i: u64 = 0
     while i < 8:
         val v = a[i].to_u64() * 2 + carry
-        result.push((v & 0xFFFFFFFF).to_u32())
+        a[i] = (v & 0xFFFFFFFF).to_u32()
         carry = v >> 32
         i = i + 1
-    result
 
-fn _sc_low8(a: [u32]) -> [u32]:
-    var low: [u32] = []
-    var i: u64 = 0
-    while i < 8:
-        low.push(a[i])
-        i = i + 1
-    low
-
-fn _sc_select8(a: [u32], b: [u32], choose_b: u64) -> [u32]:
-    """Select b when choose_b is one, otherwise a, without a branch."""
+fn _sc_select8_into(mut dst: [u32], a: [u32], b: [u32], choose_b: u64):
+    """Select b when choose_b is one, otherwise a, without a branch; alias-safe."""
     val mask = 0u64 - choose_b
-    var selected: [u32] = []
     var i: u64 = 0
     while i < 8:
         val ai = a[i].to_u64()
         val bi = b[i].to_u64()
-        selected.push((ai ^ (mask & (ai ^ bi))).to_u32())
+        dst[i] = (ai ^ (mask & (ai ^ bi))).to_u32()
         i = i + 1
-    selected
 
 fn _sc_reduce_bits(s: [u8], max_bit_idx: i64) -> [u32]:
-    var rem: [u32] = [0,0,0,0,0,0,0,0]
+    # Keep rem and sub sole-owned inside this frame (no mut-param helper calls)
+    # so compiled code mutates both 8/9-limb arrays in place with zero COW copies.
+    val l = _sc_L()
+    val l0: u64 = l[0].to_u64()
+    val l1: u64 = l[1].to_u64()
+    val l2: u64 = l[2].to_u64()
+    val l3: u64 = l[3].to_u64()
+    val l7: u64 = l[7].to_u64()
+    var r0: u64 = 0
+    var r1: u64 = 0
+    var r2: u64 = 0
+    var r3: u64 = 0
+    var r4: u64 = 0
+    var r5: u64 = 0
+    var r6: u64 = 0
+    var r7: u64 = 0
     var bit_idx = max_bit_idx
     while bit_idx >= 0:
-        rem = _sc_shift_left1_add_bit(rem, _sc_get_bit_bytes(s, bit_idx as u64))
-        val sub = _sc_sub_L(rem)
-        val reduced = _sc_low8(sub)
-        val choose_reduced = 1u64 - sub[8].to_u64()
-        rem = _sc_select8(rem, reduced, choose_reduced)
+        val bit = _sc_get_bit_bytes(s, bit_idx as u64)
+        var v = r0 * 2 + bit
+        r0 = v & 0xFFFFFFFFu64
+        v = r1 * 2 + (v >> 32)
+        r1 = v & 0xFFFFFFFFu64
+        v = r2 * 2 + (v >> 32)
+        r2 = v & 0xFFFFFFFFu64
+        v = r3 * 2 + (v >> 32)
+        r3 = v & 0xFFFFFFFFu64
+        v = r4 * 2 + (v >> 32)
+        r4 = v & 0xFFFFFFFFu64
+        v = r5 * 2 + (v >> 32)
+        r5 = v & 0xFFFFFFFFu64
+        v = r6 * 2 + (v >> 32)
+        r6 = v & 0xFFFFFFFFu64
+        v = r7 * 2 + (v >> 32)
+        r7 = v & 0xFFFFFFFFu64
+        # Constant-work subtraction of L (l4=l5=l6=0).
+        var w = r0 + 0x100000000u64 - l0
+        val s0 = w & 0xFFFFFFFFu64
+        var borrow = 1u64 - ((w >> 32) & 1u64)
+        w = r1 + 0x100000000u64 - l1 - borrow
+        val s1 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = r2 + 0x100000000u64 - l2 - borrow
+        val s2 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = r3 + 0x100000000u64 - l3 - borrow
+        val s3 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = r4 + 0x100000000u64 - borrow
+        val s4 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = r5 + 0x100000000u64 - borrow
+        val s5 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = r6 + 0x100000000u64 - borrow
+        val s6 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = r7 + 0x100000000u64 - l7 - borrow
+        val s7 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        val mask = 0u64 - (1u64 - borrow)
+        r0 = r0 ^ (mask & (r0 ^ s0))
+        r1 = r1 ^ (mask & (r1 ^ s1))
+        r2 = r2 ^ (mask & (r2 ^ s2))
+        r3 = r3 ^ (mask & (r3 ^ s3))
+        r4 = r4 ^ (mask & (r4 ^ s4))
+        r5 = r5 ^ (mask & (r5 ^ s5))
+        r6 = r6 ^ (mask & (r6 ^ s6))
+        r7 = r7 ^ (mask & (r7 ^ s7))
         bit_idx = bit_idx - 1
-    rem
+    [r0.to_u32(), r1.to_u32(), r2.to_u32(), r3.to_u32(), r4.to_u32(), r5.to_u32(), r6.to_u32(), r7.to_u32()]
 
-fn _sc_add_mod(a: [u32], b: [u32]) -> [u32]:
-    var result: [u32] = []
+fn _sc_add_mod_into(mut out: [u32], a: [u32], b: [u32], l: [u32], mut sub: [u32]):
     var carry: u64 = 0
     var i: u64 = 0
     while i < 8:
         val sum = a[i].to_u64() + b[i].to_u64() + carry
-        result.push((sum & 0xFFFFFFFF).to_u32())
+        out[i] = (sum & 0xFFFFFFFF).to_u32()
         carry = sum >> 32
         i = i + 1
     # Inputs are reduced, so their sum is below 2L and one conditional
     # subtraction is sufficient.  The final 256-bit carry is therefore zero;
     # keep the fixed limb loop above so work is independent of operand bits.
-    val sub = _sc_sub_L(result)
-    val reduced = _sc_low8(sub)
+    _sc_sub_L_into(sub, out, l)
     val choose_reduced = 1u64 - sub[8].to_u64()
-    _sc_select8(result, reduced, choose_reduced)
+    _sc_select8_into(out, out, sub, choose_reduced)
 
 fn _sc_mul_mod(a: [u32], b: [u32]) -> [u32]:
-    var acc: [u32] = [0,0,0,0,0,0,0,0]
-    var addend = a
+    # Register-resident constant-time 256-bit modular multiply mod L (zero loop allocations).
+    val l = _sc_L()
+    val l0: u64 = l[0].to_u64()
+    val l1: u64 = l[1].to_u64()
+    val l2: u64 = l[2].to_u64()
+    val l3: u64 = l[3].to_u64()
+    val l7: u64 = l[7].to_u64()
+    var acc0: u64 = 0
+    var acc1: u64 = 0
+    var acc2: u64 = 0
+    var acc3: u64 = 0
+    var acc4: u64 = 0
+    var acc5: u64 = 0
+    var acc6: u64 = 0
+    var acc7: u64 = 0
+    var add0: u64 = a[0].to_u64()
+    var add1: u64 = a[1].to_u64()
+    var add2: u64 = a[2].to_u64()
+    var add3: u64 = a[3].to_u64()
+    var add4: u64 = a[4].to_u64()
+    var add5: u64 = a[5].to_u64()
+    var add6: u64 = a[6].to_u64()
+    var add7: u64 = a[7].to_u64()
     var bit_idx: u64 = 0
     while bit_idx < 256:
         val limb_idx = bit_idx / 32
         val bit_in_limb = bit_idx - limb_idx * 32
         val bit = (b[limb_idx].to_u64() >> bit_in_limb) & 1
-        val added = _sc_add_mod(acc, addend)
-        acc = _sc_select8(acc, added, bit)
-        addend = _sc_add_mod(addend, addend)
+        # tmp = (acc + addend) mod L
+        var c = acc0 + add0
+        var t0 = c & 0xFFFFFFFFu64
+        c = acc1 + add1 + (c >> 32)
+        var t1 = c & 0xFFFFFFFFu64
+        c = acc2 + add2 + (c >> 32)
+        var t2 = c & 0xFFFFFFFFu64
+        c = acc3 + add3 + (c >> 32)
+        var t3 = c & 0xFFFFFFFFu64
+        c = acc4 + add4 + (c >> 32)
+        var t4 = c & 0xFFFFFFFFu64
+        c = acc5 + add5 + (c >> 32)
+        var t5 = c & 0xFFFFFFFFu64
+        c = acc6 + add6 + (c >> 32)
+        var t6 = c & 0xFFFFFFFFu64
+        c = acc7 + add7 + (c >> 32)
+        var t7 = c & 0xFFFFFFFFu64
+        var w = t0 + 0x100000000u64 - l0
+        var s0 = w & 0xFFFFFFFFu64
+        var borrow = 1u64 - ((w >> 32) & 1u64)
+        w = t1 + 0x100000000u64 - l1 - borrow
+        var s1 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = t2 + 0x100000000u64 - l2 - borrow
+        var s2 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = t3 + 0x100000000u64 - l3 - borrow
+        var s3 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = t4 + 0x100000000u64 - borrow
+        var s4 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = t5 + 0x100000000u64 - borrow
+        var s5 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = t6 + 0x100000000u64 - borrow
+        var s6 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = t7 + 0x100000000u64 - l7 - borrow
+        var s7 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        var mask = 0u64 - (1u64 - borrow)
+        t0 = t0 ^ (mask & (t0 ^ s0))
+        t1 = t1 ^ (mask & (t1 ^ s1))
+        t2 = t2 ^ (mask & (t2 ^ s2))
+        t3 = t3 ^ (mask & (t3 ^ s3))
+        t4 = t4 ^ (mask & (t4 ^ s4))
+        t5 = t5 ^ (mask & (t5 ^ s5))
+        t6 = t6 ^ (mask & (t6 ^ s6))
+        t7 = t7 ^ (mask & (t7 ^ s7))
+        # acc = select(acc, tmp, bit)
+        val bmask = 0u64 - bit
+        acc0 = acc0 ^ (bmask & (acc0 ^ t0))
+        acc1 = acc1 ^ (bmask & (acc1 ^ t1))
+        acc2 = acc2 ^ (bmask & (acc2 ^ t2))
+        acc3 = acc3 ^ (bmask & (acc3 ^ t3))
+        acc4 = acc4 ^ (bmask & (acc4 ^ t4))
+        acc5 = acc5 ^ (bmask & (acc5 ^ t5))
+        acc6 = acc6 ^ (bmask & (acc6 ^ t6))
+        acc7 = acc7 ^ (bmask & (acc7 ^ t7))
+        # addend = (addend + addend) mod L
+        c = add0 + add0
+        add0 = c & 0xFFFFFFFFu64
+        c = add1 + add1 + (c >> 32)
+        add1 = c & 0xFFFFFFFFu64
+        c = add2 + add2 + (c >> 32)
+        add2 = c & 0xFFFFFFFFu64
+        c = add3 + add3 + (c >> 32)
+        add3 = c & 0xFFFFFFFFu64
+        c = add4 + add4 + (c >> 32)
+        add4 = c & 0xFFFFFFFFu64
+        c = add5 + add5 + (c >> 32)
+        add5 = c & 0xFFFFFFFFu64
+        c = add6 + add6 + (c >> 32)
+        add6 = c & 0xFFFFFFFFu64
+        c = add7 + add7 + (c >> 32)
+        add7 = c & 0xFFFFFFFFu64
+        w = add0 + 0x100000000u64 - l0
+        s0 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = add1 + 0x100000000u64 - l1 - borrow
+        s1 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = add2 + 0x100000000u64 - l2 - borrow
+        s2 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = add3 + 0x100000000u64 - l3 - borrow
+        s3 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = add4 + 0x100000000u64 - borrow
+        s4 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = add5 + 0x100000000u64 - borrow
+        s5 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = add6 + 0x100000000u64 - borrow
+        s6 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        w = add7 + 0x100000000u64 - l7 - borrow
+        s7 = w & 0xFFFFFFFFu64
+        borrow = 1u64 - ((w >> 32) & 1u64)
+        mask = 0u64 - (1u64 - borrow)
+        add0 = add0 ^ (mask & (add0 ^ s0))
+        add1 = add1 ^ (mask & (add1 ^ s1))
+        add2 = add2 ^ (mask & (add2 ^ s2))
+        add3 = add3 ^ (mask & (add3 ^ s3))
+        add4 = add4 ^ (mask & (add4 ^ s4))
+        add5 = add5 ^ (mask & (add5 ^ s5))
+        add6 = add6 ^ (mask & (add6 ^ s6))
+        add7 = add7 ^ (mask & (add7 ^ s7))
         bit_idx = bit_idx + 1
-    acc
+    [acc0.to_u32(), acc1.to_u32(), acc2.to_u32(), acc3.to_u32(), acc4.to_u32(), acc5.to_u32(), acc6.to_u32(), acc7.to_u32()]
 
 fn sc_reduce(s: [u8]) -> [u8]:
     """Reduce a 64-byte scalar modulo L to 32 bytes."""
-    val rem = _sc_reduce_bits(s, 511)
-    _limbs32_to_bytes(rem, 32)
+    var rem = _sc_reduce_bits(s, 511)
+    val out = _limbs32_to_bytes(rem, 32)
+    # When signing, rem is the key or the nonce.
+    val _rem_wiped = secure_zero_u32_slots(rem)
+    out
 
 fn sc_muladd(a_bytes: [u8], b_bytes: [u8], c_bytes: [u8]) -> [u8]:
     """Compute (a * b + c) mod L, where a, b, c are 32-byte scalars."""
-    val a = _sc_reduce_bits(a_bytes, 255)
-    val b = _sc_reduce_bits(b_bytes, 255)
-    val c = _sc_reduce_bits(c_bytes, 255)
-    val product = _sc_mul_mod(a, b)
-    _limbs32_to_bytes(_sc_add_mod(product, c), 32)
+    var a = _sc_reduce_bits(a_bytes, 255)
+    var b = _sc_reduce_bits(b_bytes, 255)
+    var c = _sc_reduce_bits(c_bytes, 255)
+    var product = _sc_mul_mod(a, b)
+    val l = _sc_L()
+    var out: [u32] = [0u32; 8]
+    var sub: [u32] = [0u32; 9]
+    _sc_add_mod_into(out, product, c, l, sub)
+    val result = _limbs32_to_bytes(out, 32)
+    # When signing, b is the key and c the nonce. out is the public S; sub is S - L.
+    val _a_wiped = secure_zero_u32_slots(a)
+    val _b_wiped = secure_zero_u32_slots(b)
+    val _c_wiped = secure_zero_u32_slots(c)
+    val _product_wiped = secure_zero_u32_slots(product)
+    result
 
 # Minimal cross-file surface consumed by the public Ed25519 facade.
 export _sc_L, _bytes_to_limbs32, _limbs32_to_bytes, _sc_sub_L

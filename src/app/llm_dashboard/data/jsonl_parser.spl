@@ -34,8 +34,88 @@ class JsonlParser:
     static fn new(session_id: text) -> JsonlParser:
         return JsonlParser(session_id: session_id)
 
+val MAX_JSONL_LINE_BYTES: i64 = 1048576
+
+fn _is_token_char(b: u8) -> bool:
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95 or b == 46 or b == 43 or b == 47 or b == 61
+
+fn _redact_after_prefix(s: text, prefix: text) -> text:
+    var out: [text] = []
+    var pos: i64 = 0
+    val n = s.byte_len()
+    val plen = prefix.byte_len()
+    while pos < n:
+        val rest = s.slice(pos, n)
+        val idx = rest.lower().index_of(prefix)
+        if idx < 0:
+            out.push(rest)
+            break
+        val abs_start = pos + idx
+        val val_start = abs_start + plen
+        out.push(s.slice(pos, val_start))
+        var end = val_start
+        while end < n and _is_token_char(s.byte_at(end)):
+            end = end + 1
+        if end - val_start >= 8:
+            out.push("[REDACTED]")
+            pos = end
+        else:
+            out.push(s.slice(val_start, end))
+            pos = end
+    out.join("")
+
+fn _redact_token_prefix(s: text, prefix: text, min_tail: i64) -> text:
+    var out: [text] = []
+    var pos: i64 = 0
+    val n = s.byte_len()
+    val plen = prefix.byte_len()
+    while pos < n:
+        val rest = s.slice(pos, n)
+        val idx = rest.index_of(prefix)
+        if idx < 0:
+            out.push(rest)
+            break
+        val abs_start = pos + idx
+        val val_start = abs_start + plen
+        var end = val_start
+        while end < n and _is_token_char(s.byte_at(end)):
+            end = end + 1
+        if end - val_start >= min_tail:
+            out.push(s.slice(pos, abs_start))
+            out.push("[REDACTED]")
+            pos = end
+        else:
+            out.push(s.slice(pos, end))
+            pos = end
+    out.join("")
+
+fn _redact_secrets(s: text) -> text:
+    val lower = s.lower()
+    val may_have = lower.contains("bearer ") or lower.contains("token") or lower.contains("api_key") or lower.contains("apikey") or lower.contains("password") or lower.contains("passwd") or lower.contains("secret") or s.contains("sk-") or s.contains("ghp_") or s.contains("gho_") or s.contains("github_pat_") or s.contains("AKIA")
+    if not may_have:
+        return s
+    var cur = s
+    if cur.lower().contains("bearer "):
+        cur = _redact_after_prefix(cur, "bearer ")
+    for key in ["api_key=", "apikey=", "token=", "password=", "passwd=", "secret=", "api_key:", "apikey:", "token:", "password:", "passwd:", "secret:"]:
+        if cur.lower().contains(key):
+            cur = _redact_after_prefix(cur, key)
+    if cur.contains("sk-"):
+        cur = _redact_token_prefix(cur, "sk-", 16)
+    if cur.contains("ghp_"):
+        cur = _redact_token_prefix(cur, "ghp_", 16)
+    if cur.contains("gho_"):
+        cur = _redact_token_prefix(cur, "gho_", 16)
+    if cur.contains("github_pat_"):
+        cur = _redact_token_prefix(cur, "github_pat_", 16)
+    if cur.contains("AKIA"):
+        cur = _redact_token_prefix(cur, "AKIA", 12)
+    cur
+
 fn parse_line(parser: JsonlParser, line: text) -> DashboardEvent:
     """Parse a single JSONL line into a DashboardEvent."""
+    if line.byte_len() > MAX_JSONL_LINE_BYTES:
+        return DashboardEvent.Unknown
     val trimmed = line.trim()
     if trimmed == "" or trimmed.starts_with("#"):
         return DashboardEvent.Unknown
@@ -70,7 +150,7 @@ fn classify_event(agent_id: text, json: text) -> DashboardEvent:
         "user" => DashboardEvent.UserMessage(agent_id: agent_id, timestamp: timestamp)
         "system" => classify_system(agent_id, json, timestamp)
         "error" =>
-            val msg = json_str(json, "message")
+            val msg = _redact_secrets(json_str(json, "message"))
             DashboardEvent.Error(agent_id: agent_id, message: msg, timestamp: timestamp)
         _ => DashboardEvent.Unknown
 
@@ -97,16 +177,16 @@ fn classify_tool_use(agent_id: text, json: text, timestamp: i64) -> DashboardEve
             val pattern = json_str(input_obj, "pattern")
             args.push(pattern)
         "WebFetch" =>
-            val url = json_str(input_obj, "url")
+            val url = _redact_secrets(json_str(input_obj, "url"))
             args.push(url)
         "WebSearch" =>
             val query = json_str(input_obj, "query")
             args.push(query)
         "Bash" =>
-            args.push(truncate_text(json_str(input_obj, "command"), 60))
+            args.push(truncate_text(_redact_secrets(json_str(input_obj, "command")), 60))
         "Agent" =>
-            val desc = json_str(input_obj, "description")
-            val prompt_raw = json_str(input_obj, "prompt")
+            val desc = truncate_text(json_str(input_obj, "description"), 128)
+            val prompt_raw = _redact_secrets(json_str(input_obj, "prompt"))
             val prompt = truncate_text(prompt_raw, 500)
             return DashboardEvent.AgentSpawn(
                 parent_id: agent_id,
@@ -136,10 +216,14 @@ fn classify_assistant(agent_id: text, json: text, timestamp: i64) -> DashboardEv
     var cache_read: i64 = 0
     var cache_create: i64 = 0
     if usage != "":
-        input_tokens = json_int(usage, "input_tokens")
-        output_tokens = json_int(usage, "output_tokens")
-        cache_read = json_int(usage, "cache_read_input_tokens")
-        cache_create = json_int(usage, "cache_creation_input_tokens")
+        val raw_in = json_int(usage, "input_tokens")
+        val raw_out = json_int(usage, "output_tokens")
+        val raw_cr = json_int(usage, "cache_read_input_tokens")
+        val raw_cc = json_int(usage, "cache_creation_input_tokens")
+        input_tokens = if raw_in > 0: raw_in else: 0
+        output_tokens = if raw_out > 0: raw_out else: 0
+        cache_read = if raw_cr > 0: raw_cr else: 0
+        cache_create = if raw_cc > 0: raw_cc else: 0
 
     val model = json_str(json, "model")
     if model != "":
@@ -162,7 +246,7 @@ fn classify_assistant(agent_id: text, json: text, timestamp: i64) -> DashboardEv
 fn classify_tool_result(agent_id: text, json: text, timestamp: i64) -> DashboardEvent:
     """Classify a tool_result message — capture response preview."""
     val tool_name = json_str(json, "name")
-    val content = json_str(json, "content")
+    val content = _redact_secrets(json_str(json, "content"))
     val preview = truncate_text(content, 200)
     if preview == "" and tool_name == "":
         return DashboardEvent.Unknown
@@ -195,14 +279,52 @@ fn classify_system(agent_id: text, json: text, timestamp: i64) -> DashboardEvent
 # String-Based JSON Helpers
 # =========================================================================
 
+fn _find_top_level_key(json: text, key: text) -> i64:
+    """Find byte index right after ':' for a top-level object key, or -1."""
+    val n = json.byte_len()
+    val klen = key.byte_len()
+    var depth = 0
+    var i = 0
+    while i < n:
+        val b = json.byte_at(i)
+        if b == 123 or b == 91:
+            depth = depth + 1
+            i = i + 1
+        elif b == 125 or b == 93:
+            depth = depth - 1
+            i = i + 1
+        elif b == 34:
+            val str_start = i + 1
+            i = i + 1
+            var has_esc = false
+            while i < n:
+                val sb = json.byte_at(i)
+                if sb == 92 and i + 1 < n:
+                    has_esc = true
+                    i = i + 2
+                elif sb == 34:
+                    break
+                else:
+                    i = i + 1
+            val str_end = i
+            if i < n:
+                i = i + 1
+            if depth == 1 and not has_esc and (str_end - str_start) == klen:
+                if json.slice(str_start, str_end) == key:
+                    var j = i
+                    while j < n and (json.byte_at(j) == 32 or json.byte_at(j) == 9 or json.byte_at(j) == 10 or json.byte_at(j) == 13):
+                        j = j + 1
+                    if j < n and json.byte_at(j) == 58:
+                        return j + 1
+        else:
+            i = i + 1
+    -1
+
 fn json_str(json: text, key: text) -> text:
-    """Extract a string value for a key from raw JSON text."""
-    val needle = "\"{key}\":"
-    # index_of returns a plain i64 (-1 == not found), not an Option.
-    val pos = json.index_of(needle)
-    if pos < 0:
+    """Extract a string value for a top-level key from raw JSON text."""
+    val after = _find_top_level_key(json, key)
+    if after < 0:
         return ""
-    val after = pos + needle.byte_len()
     val json_bytes = json.byte_len()
     if after >= json_bytes:
         return ""
@@ -211,30 +333,26 @@ fn json_str(json: text, key: text) -> text:
     if rest_bytes == 0:
         return ""
     if rest.starts_with("\""):
-        # String value — find the closing unescaped quote. slice()/
-        # substring() are byte-indexed, so accumulating one raw byte at a
-        # time (the old `result = "{result}{ch}"`) shreds every multi-byte
-        # UTF-8 character in the value into separate U+FFFD replacement
-        # characters. Walk byte-by-byte only to find the ASCII structural
-        # bytes (\, ") -- always safe, since those bytes never occur inside
-        # a multi-byte sequence -- then copy whole runs via slice() so any
-        # non-ASCII content in between is preserved intact.
         var i = 1
         var seg_start = 1
-        var result = ""
+        var parts: [text] = []
         while i < rest_bytes:
             val b = rest.byte_at(i)
             if b == 92 and i + 1 < rest_bytes:
-                result = result + rest.slice(seg_start, i)
-                val next_ch = rest.slice(i + 1, i + 2)
-                result = "{result}{next_ch}"
+                if i > seg_start:
+                    parts.push(rest.slice(seg_start, i))
+                parts.push(rest.slice(i + 1, i + 2))
                 i = i + 2
                 seg_start = i
             elif b == 34:
-                return result + rest.slice(seg_start, i)
+                if i > seg_start:
+                    parts.push(rest.slice(seg_start, i))
+                return parts.join("")
             else:
                 i = i + 1
-        return result + rest.slice(seg_start, i)
+        if i > seg_start:
+            parts.push(rest.slice(seg_start, i))
+        return parts.join("")
     # Not a string — return raw token up to comma/brace
     var end_pos = 0
     while end_pos < rest_bytes:
@@ -245,28 +363,38 @@ fn json_str(json: text, key: text) -> text:
     return rest.trim()
 
 fn json_int(json: text, key: text) -> i64:
-    """Extract an integer value for a key from raw JSON text."""
-    val raw = json_str(json, key)
-    if raw == "":
+    """Extract an integer value for a top-level key from raw JSON text."""
+    val raw = json_str(json, key).trim()
+    val n = raw.byte_len()
+    if n == 0:
         return 0
-    var digits = ""
-    for ch in raw:
-        if ch >= "0" and ch <= "9":
-            digits = "{digits}{ch}"
-        elif digits.len() > 0:
+    var i = 0
+    var negative = false
+    if raw.byte_at(0) == 45:
+        negative = true
+        i = 1
+    var start = i
+    var count = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b >= 48 and b <= 57:
+            count = count + 1
+            if count > 18:
+                break
+            i = i + 1
+        else:
             break
-    if digits.len() == 0:
+    if count == 0:
         return 0
-    return digits.to_int() ?? 0
+    val digits = raw.slice(start, start + count)
+    val parsed = digits.to_int() ?? 0
+    if negative: -parsed else: parsed
 
 fn json_obj(json: text, key: text) -> text:
-    """Extract a nested JSON object for a key, returned as raw text."""
-    val needle = "\"{key}\":"
-    # index_of returns a plain i64 (-1 == not found), not an Option.
-    val pos = json.index_of(needle)
-    if pos < 0:
+    """Extract a nested JSON object for a top-level key, returned as raw text."""
+    val after = _find_top_level_key(json, key)
+    if after < 0:
         return ""
-    val after = pos + needle.byte_len()
     val json_bytes = json.byte_len()
     if after >= json_bytes:
         return ""
@@ -290,7 +418,7 @@ fn json_obj(json: text, key: text) -> text:
             i = i + 1
             while i < rest_bytes:
                 val sb = rest.byte_at(i)
-                if sb == 92:
+                if sb == 92 and i + 1 < rest_bytes:
                     i = i + 1
                 elif sb == 34:
                     break
@@ -309,32 +437,32 @@ fn event_to_activity(event: DashboardEvent) -> AgentActivity:
             match tool_name:
                 "Read" =>
                     val path = if args.len() > 0: args[0] else: ""
-                    AgentActivity.Reading(path: path)
+                    AgentActivity.Reading(path)
                 "Write" =>
                     val path = if args.len() > 0: args[0] else: ""
-                    AgentActivity.Writing(path: path)
+                    AgentActivity.Writing(path)
                 "Edit" =>
                     val path = if args.len() > 0: args[0] else: ""
-                    AgentActivity.Writing(path: path)
+                    AgentActivity.Writing(path)
                 "Grep" =>
                     val query = if args.len() > 0: args[0] else: ""
-                    AgentActivity.Searching(query: query)
+                    AgentActivity.Searching(query)
                 "Glob" =>
                     val query = if args.len() > 0: args[0] else: ""
-                    AgentActivity.Searching(query: query)
+                    AgentActivity.Searching(query)
                 "WebFetch" =>
                     val url = if args.len() > 0: args[0] else: ""
-                    AgentActivity.WebFetch(url: url)
+                    AgentActivity.WebFetch(url)
                 "WebSearch" =>
                     val query = if args.len() > 0: args[0] else: ""
-                    AgentActivity.Searching(query: query)
-                _ => AgentActivity.ToolUse(tool: tool_name)
+                    AgentActivity.Searching(query)
+                _ => AgentActivity.ToolUse(tool_name)
         DashboardEvent.AgentSpawn(_, child_id, _, _, _):
-            AgentActivity.SubAgentSpawn(child_id: child_id)
+            AgentActivity.SubAgentSpawn(child_id)
         DashboardEvent.AssistantMessage(_, _, _, _, _, _):
             AgentActivity.Thinking
         DashboardEvent.Error(_, msg, _):
-            AgentActivity.Error(msg: msg)
+            AgentActivity.Error(msg)
         DashboardEvent.SessionEnd(_, _):
             AgentActivity.Finished
         _:

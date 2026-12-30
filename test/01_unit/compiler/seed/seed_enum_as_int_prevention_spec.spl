@@ -1,0 +1,43 @@
+# @cover src/compiler_rust/compiler/src/hir/types/mod.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: enum cast to integer returns declared discriminants in both seed interpreter and JIT
+
+Prevention spec for `seed_enum_as_int_wrong_in_both_lanes_2026-12-25`:
+Verifies declaration order, explicit discriminants, negative discriminants, and payload
+variant ordinals match identically across `SIMPLE_EXECUTION_MODE=interpreter` and `jit`.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout, dir_create_all, dir_remove_all, file_write, getpid}
+
+describe "seed enum-as-int prevention":
+    it "matches declared discriminants and ordinals in both interpreter and JIT":
+        val dir = "build/test/seed_enum_int_prev_{getpid()}"
+        dir_create_all(dir)
+        val prog = "{dir}/enums.spl"
+        val lb = "{"
+        val rb = "}"
+        val src =
+            "enum SimpleE:\n    A\n    B\n    C\n" +
+            "enum ExplicitE:\n    A = 5\n    B\n    C = 9\n" +
+            "enum NegE:\n    A = -2\n    B\n" +
+            "enum PayloadE:\n    Empty\n    Num(i64)\n    Pair(i64, i64)\n" +
+            "fn main():\n" +
+            "    print \"" + lb + "SimpleE.A as i64" + rb + " " + lb + "SimpleE.B as i64" + rb + " " + lb + "SimpleE.C as i64" + rb +
+            "|" + lb + "ExplicitE.A as i64" + rb + " " + lb + "ExplicitE.B as i64" + rb + " " + lb + "ExplicitE.C as i64" + rb +
+            "|" + lb + "NegE.A as i64" + rb + " " + lb + "NegE.B as i64" + rb +
+            "|" + lb + "PayloadE.Empty as i64" + rb + " " + lb + "PayloadE.Num(42) as i64" + rb + " " + lb + "PayloadE.Pair(1, 2) as i64" + rb + "\"\n"
+        file_write(prog, src)
+        val expected = "0 1 2|5 6 9|-2 -1|0 1 2"
+        for mode in ["interpreter", "jit"]:
+            val (out, _, code) = process_run_timeout(
+                "env",
+                ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", prog],
+                60000
+            )
+            expect(code).to_equal(0)
+            expect(out.trim()).to_equal(expected)
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)

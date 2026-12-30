@@ -1,0 +1,322 @@
+# Runs page scripts and writes the mutated document, so that render_jobs can
+# render script-driven pages without linking the script engine.
+#
+# The entry point of the small program is script_snapshot_jobs.spl; the hosted
+# window manager runs the same lists as a mode. This module has no main, so that
+# a program can link it next to its own.
+#
+# One job per line: page.html|time_ms|out.html
+# Consecutive lines with the same page share one session. For each line the page
+# clock is set with window.__simpleMotion.seek(time_ms). Prints `ok ...` or
+# `error ...` per line; exit 1 on any error, 2 when the list is unusable.
+
+use std.common.types.{ExitCode}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.io_runtime.{file_read, file_exists, file_write, file_write_bytes, file_delete, env_get, get_args}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, be_dom_find_by_id}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BeRenderResult}
+use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{CssTransitionState}
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{SimpleWebFocusOrigin}
+
+# The list named on the command line or in SIMPLE_SNAPSHOT_JOBS, else "".
+pub fn script_snapshot_jobs_list_file() -> text:
+    for arg in get_args():
+        if arg.ends_with(".jobs"):
+            return arg
+    env_get("SIMPLE_SNAPSHOT_JOBS")
+
+# to_i64() returns garbage for other text in rc.71 native code.
+fn ssj_is_number(s: text) -> bool:
+    val size = s.byte_len()
+    if size == 0 or size > 9:
+        return false
+    var i = 0
+    while i < size:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+# The second line form: one input event on a page, seen over time.
+#
+#   transition|page.html|width|height|steps|target|times|out prefix
+#
+# target is an element id, or id/n for its n-th element child. steps are joined
+# with ">"; the last one is the event at time 0, the ones before it only prepare
+# the page. A step is one of
+#   none, hover, press (hover, active and focus by pointer), release (hover and
+#   focus by pointer), focus (by keyboard), add:<class>, remove:<class>
+# with @<ms> behind it for how long it is held, 5000 when it is left out. times
+# are milliseconds after the event, rising, joined with ",".
+# Writes <prefix>.before.argb and <prefix>.t<ms>.argb: the line
+# `ARGB8888 <w> <h>` and w*h*4 bytes A, R, G, B. The clock is the session's own,
+# set by advance_time, and each event is wrapped in the style-change pair as a
+# host has to do it. The pixels come from the session's software renderer.
+
+fn ssj_argb_bytes(width: i32, height: i32, pixels: [u32]) -> [u8]:
+    val header = "ARGB8888 {width} {height}\n".bytes()
+    val head: i64 = header.len() as i64
+    val count: i64 = pixels.len() as i64
+    var out: [u8] = [0; head + count * 4]
+    var i: i64 = 0
+    while i < head:
+        out[i] = (header[i] as i64) & 255
+        i = i + 1
+    var at: i64 = head
+    i = 0
+    while i < count:
+        val p: i64 = (pixels[i] as i64) & 4294967295
+        val a: i64 = (p >> 24) & 255
+        val r: i64 = (p >> 16) & 255
+        val g: i64 = (p >> 8) & 255
+        val b: i64 = p & 255
+        out[at] = a
+        out[at + 1] = r
+        out[at + 2] = g
+        out[at + 3] = b
+        at = at + 4
+        i = i + 1
+    out
+
+fn ssj_target_route(session: BrowserSession, target: text) -> DomNodeRoute?:
+    val parts: [text] = target.split("/")
+    if val Some(node) = be_dom_find_by_id(session.current_dom, parts[0]):
+        if parts.len() == 1:
+            return Some(DomNodeRoute(generation: session.document_generation(), node_id: node.node_id))
+        val want: i64 = parts[1].to_i64()
+        var seen: i64 = 0
+        val children: [BeDomNode] = node.children
+        for child in children:
+            if not child.tag_name.starts_with("#"):
+                if seen == want:
+                    return Some(DomNodeRoute(generation: session.document_generation(), node_id: child.node_id))
+                seen = seen + 1
+    None
+
+# One step at the present time; the reason when it cannot be done, else "".
+fn ssj_apply_step(mut session: BrowserSession, word: text, target: text) -> text:
+    val route: DomNodeRoute? = ssj_target_route(session, target)
+    if route.is_none():
+        return "no element {target}"
+    if word.starts_with("add:") or word.starts_with("remove:"):
+        val action: [text] = word.split(":")
+        val parts: [text] = target.split("/")
+        var element: text = "document.getElementById('" + parts[0] + "')"
+        if parts.len() == 2:
+            element = element + ".children[" + parts[1] + "]"
+        val script: text = element + ".classList." + action[0] + "('" + action[1] + "')"
+        session.begin_style_state_change()
+        var problem: text = ""
+        match session.eval_script(script):
+            case Err(why): problem = "class: {why}"
+            case Ok(_): pass_dn
+        session.finish_style_state_change()
+        return problem
+    var hovered: DomNodeRoute? = None
+    var pressed: DomNodeRoute? = None
+    var focused: DomNodeRoute? = None
+    var origin: SimpleWebFocusOrigin = SimpleWebFocusOrigin.Pointer
+    if word == "hover":
+        hovered = route
+    elif word == "press":
+        hovered = route
+        pressed = route
+        focused = route
+    elif word == "release":
+        hovered = route
+        focused = route
+    elif word == "focus":
+        focused = route
+        origin = SimpleWebFocusOrigin.Keyboard
+    elif word != "none":
+        return "unknown step {word}"
+    session.begin_style_state_change()
+    val restyled: bool = session.set_interaction_state(hovered, pressed, focused, origin)
+    session.finish_style_state_change()
+    print "step {word} restyled={restyled}"
+    ""
+
+# Draws the page as it is now into `path`; the reason when that failed.
+fn ssj_write_frame(mut session: BrowserSession, width: i32, height: i32, path: text) -> text:
+    val frame: BeRenderResult = session.render_to_pixels(width, height)
+    val got: i64 = frame.pixel_data.len() as i64
+    val want: i64 = (width as i64) * (height as i64)
+    if not frame.ok or got != want:
+        return "render: {frame.error} pixels={got} want={want}"
+    if frame.skipped_command_count > 0:
+        return "render: skipped={frame.skipped_command_count} {frame.skip_reason}"
+    if not file_write_bytes(path, ssj_argb_bytes(width, height, frame.pixel_data)):
+        return "cannot write {path}"
+    ""
+
+fn ssj_has_unsafe_js_chars(s: text) -> bool:
+    s.contains("'") or s.contains("\"") or s.contains("\\") or s.contains("\r") or s.contains("\n")
+
+fn ssj_step_word_valid(word: text) -> bool:
+    if word == "none" or word == "hover" or word == "press" or word == "release" or word == "focus":
+        return true
+    if word.starts_with("add:") or word.starts_with("remove:"):
+        val action: [text] = word.split(":")
+        if action.len() != 2 or action[1] == "":
+            return false
+        if ssj_has_unsafe_js_chars(action[1]):
+            return false
+        return true
+    false
+
+# What the line says that cannot be used, else "".
+fn ssj_transition_line_problem(f: [text]) -> text:
+    if f.len() != 8:
+        return "want 8 fields transition|page|width|height|steps|target|times|out, got {f.len()}"
+    if not file_exists(f[1]):
+        return "page not found"
+    if not ssj_is_number(f[2]) or not ssj_is_number(f[3]):
+        return "size is not a whole number"
+    if f[2].to_i64() < 1 or f[3].to_i64() < 1:
+        return "width and height must be at least 1"
+    val parts: [text] = f[5].split("/")
+    if f[4] == "" or parts[0] == "" or ssj_has_unsafe_js_chars(f[5]) or ssj_has_unsafe_js_chars(f[4]) or parts.len() > 2:
+        return "bad target or step"
+    if parts.len() == 2 and not ssj_is_number(parts[1]):
+        return "bad child number"
+    for step in f[4].split(">"):
+        val held: [text] = step.split("@")
+        if held.len() > 2 or (held.len() == 2 and not ssj_is_number(held[1])):
+            return "bad hold time in {step}"
+        if not ssj_step_word_valid(held[0]):
+            return "unknown step {held[0]}"
+    var last: i64 = -1
+    for time in f[6].split(","):
+        if not ssj_is_number(time):
+            return "time is not a whole number"
+        val ms: i64 = time.to_i64()
+        if ms <= last:
+            return "times must rise"
+        last = ms
+    if f[7] == "":
+        return "no out prefix"
+    ""
+
+fn ssj_transition(f: [text]) -> text:
+    val unusable: text = ssj_transition_line_problem(f)
+    if unusable != "":
+        return unusable
+    val width: i32 = f[2].to_i64().to_i32()
+    val height: i32 = f[3].to_i64().to_i32()
+    val times: [text] = f[6].split(",")
+    val before_path: text = f[7] + ".before.argb"
+    # A result left by an earlier run must not pass for this one.
+    if file_exists(before_path):
+        file_delete(before_path)
+        if file_exists(before_path):
+            return "cannot delete the old output {before_path}"
+    for time in times:
+        val old_path: text = f[7] + ".t" + time + ".argb"
+        if file_exists(old_path):
+            file_delete(old_path)
+            if file_exists(old_path):
+                return "cannot delete the old output {old_path}"
+    var session = BrowserSession.new()
+    match session.open_html("https://local.test/page.html", file_read(f[1])):
+        case Err(why): return "open: {why}"
+        case Ok(_): pass_dn
+    # The first frame tells the session its page size; the animations that run
+    # when a page loads are over before the first step.
+    val first: BeRenderResult = session.render_to_pixels(width, height)
+    if not first.ok:
+        return "first render: {first.error}"
+    var clock: i64 = 5000
+    val _ = session.advance_time(clock)
+    val steps: [text] = f[4].split(">")
+    val last_step: i64 = (steps.len() as i64) - 1
+    var index: i64 = 0
+    for step in steps:
+        val held: [text] = step.split("@")
+        if index == last_step:
+            val before: text = ssj_write_frame(session, width, height, before_path)
+            if before != "":
+                return before
+        val failed: text = ssj_apply_step(session, held[0], f[5])
+        if failed != "":
+            return failed
+        if index < last_step:
+            val hold: i64 = if held.len() == 2: held[1].to_i64() else: 5000
+            clock = clock + hold
+            val _ = session.advance_time(clock)
+        index = index + 1
+    for time in times:
+        val _ = session.advance_time(clock + time.to_i64())
+        val transitions: [CssTransitionState] = session.css_transitions
+        for running in transitions:
+            val value: text = running.current_css_text(session.monotonic_time_ms)
+            print "running t={time} key={running.target_key} {running.property} ms={running.duration_ms} value={value}"
+        val drawn: text = ssj_write_frame(session, width, height, f[7] + ".t" + time + ".argb")
+        if drawn != "":
+            return drawn
+    ""
+
+# The code the program has to end with: 0, or 1 or 2 as said at the top.
+pub fn script_snapshot_jobs_run(list: text) -> ExitCode:
+    if list == "" or not file_exists(list):
+        print "error no job list: {list}"
+        return ExitCode(value: 2)
+    var session = BrowserSession.new()
+    var opened = ""
+    var jobs: i64 = 0
+    var failures: i64 = 0
+    for raw in file_read(list).split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        jobs = jobs + 1
+        val fields = line.split("|")
+        var problem = ""
+        if fields[0] == "transition":
+            problem = ssj_transition(fields)
+        elif fields.len() != 3:
+            problem = "want 3 fields page|time_ms|out"
+        elif fields[0].trim() == "":
+            problem = "no page file"
+        elif not ssj_is_number(fields[1].trim()):
+            problem = "time is not a whole number"
+        elif fields[2].trim() == "":
+            problem = "no output file"
+        elif not file_exists(fields[0].trim()):
+            problem = "page not found"
+        else:
+            val seek_page = fields[0].trim()
+            val seek_time = fields[1].trim()
+            val seek_out = fields[2].trim()
+            if file_exists(seek_out):
+                file_delete(seek_out)
+                if file_exists(seek_out):
+                    problem = "cannot delete the old output"
+            if problem == "" and opened != seek_page:
+                session = BrowserSession.new()
+                opened = ""
+                match session.open_html("https://local.test/page.html", file_read(seek_page)):
+                    case Err(why): problem = "open: {why}"
+                    case Ok(_): opened = seek_page
+            if problem == "":
+                match session.eval_script("window.__simpleMotion.seek({seek_time.to_i64()})"):
+                    case Err(why): problem = "seek: {why}"
+                    case Ok(_):
+                        if not file_write(seek_out, session.render_html_document()):
+                            problem = "cannot write output"
+        if problem == "":
+            print "ok {line}"
+        else:
+            print "error {line} reason={problem}"
+            failures = failures + 1
+    print "done jobs={jobs} failures={failures}"
+    if jobs == 0:
+        return ExitCode(value: 2)
+    if failures > 0:
+        return ExitCode(value: 1)
+    ExitCode(value: 0)
+
+export script_snapshot_jobs_list_file, script_snapshot_jobs_run, ssj_is_number, ssj_transition_line_problem

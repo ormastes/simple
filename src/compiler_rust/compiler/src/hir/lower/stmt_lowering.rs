@@ -50,6 +50,11 @@ fn place_root_name(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// `nil`, or its spelling `None`: `x != None` proves what `x != nil` does.
+fn is_nil_or_none(expr: &Expr) -> bool {
+    matches!(expr, Expr::Nil) || matches!(expr, Expr::Identifier(name) if name == "None")
+}
+
 /// Subject name of an absence test (`x.is_none()`, `not x.?`, `x == nil`,
 /// `nil == x`).
 fn absence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
@@ -60,8 +65,10 @@ fn absence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
             _ => return None,
         },
         Expr::Binary { op: ast::BinOp::Eq, left, right } => match (left.as_ref(), right.as_ref()) {
-            (Expr::Identifier(_), Expr::Nil) => left.as_ref(),
-            (Expr::Nil, Expr::Identifier(_)) => right.as_ref(),
+            (Expr::Identifier(_), nil) if is_nil_or_none(nil) => left.as_ref(),
+            (nil, Expr::Identifier(_)) if is_nil_or_none(nil) => right.as_ref(),
+            (place @ Expr::FieldAccess { .. }, nil) if is_nil_or_none(nil) => place,
+            (nil, place @ Expr::FieldAccess { .. }) if is_nil_or_none(nil) => place,
             _ => return None,
         },
         _ => return None,
@@ -77,10 +84,10 @@ fn absence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
 fn presence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
     let subject = match expr {
         Expr::Binary { op: ast::BinOp::NotEq, left, right } => match (left.as_ref(), right.as_ref()) {
-            (Expr::Identifier(name), Expr::Nil) | (Expr::Nil, Expr::Identifier(name)) => {
+            (Expr::Identifier(name), nil) | (nil, Expr::Identifier(name)) if is_nil_or_none(nil) => {
                 return Some(PlaceSubject::Name(name.as_str()));
             }
-            (place @ Expr::FieldAccess { .. }, Expr::Nil) | (Expr::Nil, place @ Expr::FieldAccess { .. }) => {
+            (place @ Expr::FieldAccess { .. }, nil) | (nil, place @ Expr::FieldAccess { .. }) if is_nil_or_none(nil) => {
                 return field_place_key(place).map(PlaceSubject::Place);
             }
             _ => return None,
@@ -735,7 +742,7 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             for part in parts {
                 match part {
                     ast::FStringPart::Literal(_) => {}
-                    ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
+                    ast::FStringPart::Expr(e) | ast::FStringPart::DebugExpr(e) => {
                         invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
                     }
                 }
@@ -745,7 +752,7 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             for part in parts {
                 match part {
                     ast::FStringPart::Literal(_) => {}
-                    ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
+                    ast::FStringPart::Expr(e) | ast::FStringPart::DebugExpr(e) => {
                         invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
                     }
                 }
@@ -818,11 +825,19 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             kernel,
             grid,
             block,
+            stream,
+            shared,
             args,
         } => {
             invalidate_presence_guarded_places_in_expr(kernel, local_bindings, ctx, walk_bodies);
             invalidate_presence_guarded_places_in_expr(grid, local_bindings, ctx, walk_bodies);
             invalidate_presence_guarded_places_in_expr(block, local_bindings, ctx, walk_bodies);
+            if let Some(s) = stream {
+                invalidate_presence_guarded_places_in_expr(s, local_bindings, ctx, walk_bodies);
+            }
+            if let Some(sh) = shared {
+                invalidate_presence_guarded_places_in_expr(sh, local_bindings, ctx, walk_bodies);
+            }
             for arg in args {
                 invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
             }
@@ -864,48 +879,40 @@ fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool, slotted: 
 /// value of `stmts` -- its last statement, through a tail `if`/`elif`/`else`
 /// or `match`. See `Lowerer::fn_tail_value_names`.
 pub(super) fn collect_tail_value_names(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
-    match stmts.last() {
-        Some(node @ Node::Expression(Expr::Identifier(_))) => {
-            out.insert(node as *const Node as usize);
-        }
-        Some(Node::If(stmt)) => {
-            collect_tail_value_names(&stmt.then_block.statements, out);
-            for (_, _, block) in &stmt.elif_branches {
-                collect_tail_value_names(&block.statements, out);
-            }
-            if let Some(block) = &stmt.else_block {
-                collect_tail_value_names(&block.statements, out);
-            }
-        }
-        Some(Node::Match(stmt)) => {
-            for arm in &stmt.arms {
-                collect_tail_value_names(&arm.body.statements, out);
-            }
-        }
-        _ => {}
-    }
+    collect_tail_exprs_where(stmts, &|expr| matches!(expr, Expr::Identifier(_)), out);
+}
+
+/// The same for `a.last()` as the value of a `-> T?` function, also in an arm of
+/// an `if` or `match` expression.
+pub(super) fn collect_tail_accessor_values(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    let wanted = |expr: &Expr| matches!(expr, Expr::MethodCall { .. } | Expr::If { .. } | Expr::Match { .. } | Expr::DoBlock(_));
+    collect_tail_exprs_where(stmts, &wanted, out);
 }
 
 /// Collects the addresses of every expression statement that is the value of
 /// `stmts`, through a tail `if`/`elif`/`else` or `match`. See
 /// `Lowerer::fn_generic_return_tails`.
 pub(super) fn collect_tail_value_exprs(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    collect_tail_exprs_where(stmts, &|_| true, out);
+}
+
+fn collect_tail_exprs_where(stmts: &[Node], wanted: &dyn Fn(&Expr) -> bool, out: &mut std::collections::HashSet<usize>) {
     match stmts.last() {
-        Some(node @ Node::Expression(_)) => {
+        Some(node @ Node::Expression(expr)) if wanted(expr) => {
             out.insert(node as *const Node as usize);
         }
         Some(Node::If(stmt)) => {
-            collect_tail_value_exprs(&stmt.then_block.statements, out);
+            collect_tail_exprs_where(&stmt.then_block.statements, wanted, out);
             for (_, _, block) in &stmt.elif_branches {
-                collect_tail_value_exprs(&block.statements, out);
+                collect_tail_exprs_where(&block.statements, wanted, out);
             }
             if let Some(block) = &stmt.else_block {
-                collect_tail_value_exprs(&block.statements, out);
+                collect_tail_exprs_where(&block.statements, wanted, out);
             }
         }
         Some(Node::Match(stmt)) => {
             for arm in &stmt.arms {
-                collect_tail_value_exprs(&arm.body.statements, out);
+                collect_tail_exprs_where(&arm.body.statements, wanted, out);
             }
         }
         _ => {}
@@ -1002,6 +1009,882 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node], slotted: &std::collection
     }
     let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
     tail.iter().any(|node| super::module_lowering::node_any(node, &probe))
+}
+
+/// `val x = <place>.pop()` (also `first`, `last`): how the binding takes the
+/// absent value of an empty array (decision 21).
+pub(crate) enum AccessorBinding<'a> {
+    /// A place of type `T`: an empty array stops the program at the binding.
+    MustExist { receiver: &'a Expr, method: &'a str },
+    /// A test form names `x` later in its scope: `x` is `T?`. The addresses of
+    /// the identifiers in those tests.
+    Tested(Vec<usize>),
+}
+
+/// Query interface for whether a syntactic slot accepts an optional
+/// (`T?` / `Option<T>`). Shared by HIR lowering and the tree-walk interpreter
+/// so Decision 21's optional-place rule agrees across every engine.
+pub(crate) trait OptionalPlaceOracle {
+    fn return_is_optional(&self) -> bool;
+    fn call_param_is_optional(&self, callee: &Expr, arg_idx: usize, arg_name: Option<&str>) -> bool;
+    fn method_arg_is_optional(&self, receiver: &Expr, method: &str, arg_idx: usize, arg_name: Option<&str>) -> bool;
+    fn struct_field_is_optional(&self, struct_name: &str, field_name: &str) -> bool;
+    fn assign_target_is_optional(&self, target: &Expr) -> bool;
+    fn assign_target_is_plain_non_optional(&self, target: &Expr) -> bool;
+}
+
+pub(crate) fn is_optional_ast_type(ty: &ast::Type) -> bool {
+    matches!(ty, ast::Type::Optional(_))
+        || matches!(ty, ast::Type::Generic { name, args } if name == "Option" && args.len() == 1)
+}
+
+pub(crate) fn collection_element_is_optional_ast_type(ty: &ast::Type) -> bool {
+    match ty {
+        ast::Type::Array { element, .. } => is_optional_ast_type(element),
+        ast::Type::Generic { name, args } if matches!(name.as_str(), "Dict" | "HashMap") && args.len() == 2 => {
+            is_optional_ast_type(&args[1])
+        }
+        ast::Type::Generic { name, args }
+            if matches!(name.as_str(), "List" | "Array" | "Vec") && args.len() == 1 =>
+        {
+            is_optional_ast_type(&args[0])
+        }
+        _ => false,
+    }
+}
+
+/// `None` when the statement is no such binding, or its annotation is `T?`
+/// or `any`. `tail` is the rest of the block. An annotation always wins.
+/// ponytail: a receiver that is no plain place (`f().pop()`) is not checked,
+/// because the check reads the receiver once more; lift it with a temporary.
+pub(crate) fn accessor_binding<'a>(node: &'a Node, tail: &[Node]) -> Option<AccessorBinding<'a>> {
+    accessor_binding_with_oracle(node, &[], tail, false, None)
+}
+
+/// Like `accessor_binding`, additionally checking whether every use of the
+/// bound name in `tail` flows exclusively into optional (`T?` / `Option<T>`)
+/// places (Decision 21 addition:
+/// `seed_first_of_named_array_stops_before_optional_place_2026-12-24`).
+pub(crate) fn accessor_binding_with_oracle<'a>(
+    node: &'a Node,
+    prefix: &[Node],
+    tail: &[Node],
+    tail_is_return: bool,
+    oracle: Option<&dyn OptionalPlaceOracle>,
+) -> Option<AccessorBinding<'a>> {
+    if let Node::Assignment(stmt) = node {
+        if stmt.op != ast::AssignOp::Assign {
+            return None;
+        }
+        let Expr::MethodCall {
+            receiver, method, args, ..
+        } = &stmt.value
+        else {
+            return None;
+        };
+        if !args.is_empty() || !matches!(method.as_str(), "pop" | "first" | "last") {
+            return None;
+        }
+        if !matches!(&stmt.target, Expr::Identifier(_) | Expr::FieldAccess { .. }) {
+            return None;
+        }
+        if !is_plain_place(receiver) {
+            return None;
+        }
+        if let Some(oracle) = oracle {
+            if !oracle.assign_target_is_plain_non_optional(&stmt.target) {
+                return None;
+            }
+        }
+        return Some(AccessorBinding::MustExist {
+            receiver: receiver.as_ref(),
+            method: method.as_str(),
+        });
+    }
+    let Node::Let(stmt) = node else { return None };
+    let Some(Expr::MethodCall { receiver, method, args, .. }) = &stmt.value else { return None };
+    if !args.is_empty() || !matches!(method.as_str(), "pop" | "first" | "last") {
+        return None;
+    }
+    let (pattern, annotation) = match &stmt.pattern {
+        Pattern::Typed { pattern, ty } => (pattern.as_ref(), Some(ty)),
+        other => (other, stmt.ty.as_ref()),
+    };
+    let (Pattern::Identifier(name) | Pattern::MutIdentifier(name)) = pattern else { return None };
+    match annotation {
+        Some(ast::Type::Optional(_)) => return None,
+        Some(ast::Type::Simple(name)) if matches!(name.as_str(), "any" | "Any") => return None,
+        Some(ast::Type::Generic { name, .. }) if name == "Option" => return None,
+        Some(_) => {}
+        None => {
+            let tests = presence_tests(name, tail);
+            if !tests.is_empty() {
+                return Some(AccessorBinding::Tested(tests));
+            }
+            if let Some(oracle) = oracle {
+                let opt_reads = optional_place_uses(name, prefix, tail, tail_is_return, oracle);
+                if !opt_reads.is_empty() {
+                    return Some(AccessorBinding::Tested(opt_reads));
+                }
+            }
+        }
+    }
+    is_plain_place(receiver).then_some(AccessorBinding::MustExist {
+        receiver: receiver.as_ref(),
+        method: method.as_str(),
+    })
+}
+
+fn let_binding_name_and_type<'a>(stmt: &'a ast::LetStmt) -> (Option<&'a str>, Option<&'a ast::Type>) {
+    let (pattern, annotation) = match &stmt.pattern {
+        Pattern::Typed { pattern, ty } => (pattern.as_ref(), Some(ty)),
+        other => (other, stmt.ty.as_ref()),
+    };
+    let name = match pattern {
+        Pattern::Identifier(n) | Pattern::MutIdentifier(n) => Some(n.as_str()),
+        _ => None,
+    };
+    (name, annotation)
+}
+
+/// Returns the identifier addresses of `name` in `tail` iff `name` is used at
+/// least once in `tail` and EVERY use flows directly into a `T?` / `Option<T>`
+/// place (return/tail, call/method/struct/enum arg, typed `let`, assignment,
+/// array element, push/append/insert, or dict/array index store).
+fn optional_place_uses(
+    name: &str,
+    prefix: &[Node],
+    tail: &[Node],
+    tail_is_return: bool,
+    oracle: &dyn OptionalPlaceOracle,
+) -> Vec<usize> {
+    struct Walker<'a> {
+        name: &'a str,
+        oracle: &'a dyn OptionalPlaceOracle,
+        local_types: std::collections::HashMap<&'a str, &'a ast::Type>,
+        in_lambda: bool,
+        optional_reads: Vec<usize>,
+        non_optional_use: bool,
+    }
+
+    impl<'a> Walker<'a> {
+        fn local_target_is_optional(&self, target: &Expr) -> bool {
+            match target {
+                Expr::Identifier(n) => self.local_types.get(n.as_str()).is_some_and(|t| is_optional_ast_type(t)),
+                Expr::Index { receiver, .. } => match receiver.as_ref() {
+                    Expr::Identifier(n) => self
+                        .local_types
+                        .get(n.as_str())
+                        .is_some_and(|t| collection_element_is_optional_ast_type(t)),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+
+        fn visit_expr_in_slot(&mut self, expr: &'a Expr, slot_is_opt: bool, elem_slot_is_opt: bool) {
+            if self.non_optional_use {
+                return;
+            }
+            if slot_is_opt && matches!(expr, Expr::Identifier(n) if n == self.name) {
+                self.optional_reads.push(expr as *const Expr as usize);
+                return;
+            }
+            if elem_slot_is_opt {
+                if let Expr::Array(items) = expr {
+                    for item in items {
+                        self.visit_expr_in_slot(item, true, false);
+                    }
+                    return;
+                }
+            }
+            if slot_is_opt {
+                if let Expr::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } = expr
+                {
+                    self.visit_expr(condition);
+                    self.visit_expr_in_slot(then_branch, true, false);
+                    if let Some(el) = else_branch {
+                        self.visit_expr_in_slot(el, true, false);
+                    }
+                    return;
+                }
+            }
+            self.visit_expr(expr);
+        }
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.non_optional_use {
+                return;
+            }
+            match expr {
+                Expr::Identifier(n) if n == self.name => {
+                    self.non_optional_use = true;
+                }
+                Expr::Call { callee, args } => {
+                    self.visit_expr(callee);
+                    for (i, arg) in args.iter().enumerate() {
+                        let opt = self.oracle.call_param_is_optional(callee, i, arg.name.as_deref());
+                        self.visit_expr_in_slot(&arg.value, opt, false);
+                    }
+                }
+                Expr::MethodCall {
+                    receiver, method, args, ..
+                } => {
+                    self.visit_expr(receiver);
+                    for (i, arg) in args.iter().enumerate() {
+                        let mut opt = self
+                            .oracle
+                            .method_arg_is_optional(receiver, method, i, arg.name.as_deref());
+                        if !opt
+                            && matches!(
+                                (method.as_str(), i, args.len()),
+                                ("push" | "append", 0, 1) | ("insert", 1, 2)
+                            )
+                        {
+                            if let Expr::Identifier(recv_name) = receiver.as_ref() {
+                                if self
+                                    .local_types
+                                    .get(recv_name.as_str())
+                                    .is_some_and(|t| collection_element_is_optional_ast_type(t))
+                                {
+                                    opt = true;
+                                }
+                            }
+                        }
+                        self.visit_expr_in_slot(&arg.value, opt, false);
+                    }
+                }
+                Expr::StructInit { name: sname, fields, spread } => {
+                    for (fname, fval) in fields {
+                        let opt = self.oracle.struct_field_is_optional(sname, fname);
+                        self.visit_expr_in_slot(fval, opt, false);
+                    }
+                    if let Some(sp) = spread {
+                        self.visit_expr(sp);
+                    }
+                }
+                Expr::Binary { left, right, .. } => {
+                    self.visit_expr(left);
+                    self.visit_expr(right);
+                }
+                Expr::Unary { operand, .. }
+                | Expr::Try(operand)
+                | Expr::ForceUnwrap(operand)
+                | Expr::ExistsCheck(operand)
+                | Expr::Await(operand)
+                | Expr::Yield(Some(operand))
+                | Expr::Spawn(operand)
+                | Expr::Spread(operand)
+                | Expr::Cast { expr: operand, .. }
+                | Expr::FieldAccess { receiver: operand, .. }
+                | Expr::TupleIndex { receiver: operand, .. }
+                | Expr::OptionalChain { expr: operand, .. }
+                | Expr::GenericInst { expr: operand, .. } => {
+                    self.visit_expr(operand);
+                }
+                Expr::Index { receiver, index } => {
+                    self.visit_expr(receiver);
+                    self.visit_expr(index);
+                }
+                Expr::Slice {
+                    receiver,
+                    start,
+                    end,
+                    step,
+                } => {
+                    self.visit_expr(receiver);
+                    if let Some(e) = start {
+                        self.visit_expr(e);
+                    }
+                    if let Some(e) = end {
+                        self.visit_expr(e);
+                    }
+                    if let Some(e) = step {
+                        self.visit_expr(e);
+                    }
+                }
+                Expr::Array(items) | Expr::Tuple(items) => {
+                    for item in items {
+                        self.visit_expr(item);
+                    }
+                }
+                Expr::ArrayRepeat { value, count } => {
+                    self.visit_expr(value);
+                    self.visit_expr(count);
+                }
+                Expr::Dict(entries) => {
+                    for (k, v) in entries {
+                        self.visit_expr(k);
+                        self.visit_expr(v);
+                    }
+                }
+                Expr::FString { parts, .. } => {
+                    for part in parts {
+                        if let ast::FStringPart::Expr(e) | ast::FStringPart::DebugExpr(e) = part {
+                            self.visit_expr(e);
+                        }
+                    }
+                }
+                Expr::Coalesce { expr, default }
+                | Expr::UnwrapOr { expr, default }
+                | Expr::UnwrapElse { expr, fallback_fn: default }
+                | Expr::UnwrapOrReturn { expr, default } => {
+                    self.visit_expr(expr);
+                    self.visit_expr(default);
+                }
+                Expr::OptionalMethodCall { receiver, args, .. } => {
+                    self.visit_expr(receiver);
+                    for a in args {
+                        self.visit_expr(&a.value);
+                    }
+                }
+                Expr::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.visit_expr(condition);
+                    self.visit_expr(then_branch);
+                    if let Some(el) = else_branch {
+                        self.visit_expr(el);
+                    }
+                }
+                Expr::Match { subject, arms } => {
+                    self.visit_expr(subject);
+                    for arm in arms {
+                        if let Some(g) = &arm.guard {
+                            self.visit_expr(g);
+                        }
+                        self.visit_scoped_nodes(&arm.body.statements, false);
+                    }
+                }
+                Expr::DoBlock(nodes) => self.visit_scoped_nodes(nodes, false),
+                Expr::Lambda { params, body, .. } => {
+                    if !params.iter().any(|p| p.name == self.name) {
+                        let prev_in_lambda = self.in_lambda;
+                        let saved_locals = self.local_types.clone();
+                        for p in params {
+                            if let Some(ty) = &p.ty {
+                                self.local_types.insert(p.name.as_str(), ty);
+                            } else {
+                                self.local_types.remove(p.name.as_str());
+                            }
+                        }
+                        self.in_lambda = true;
+                        self.visit_expr(body);
+                        self.in_lambda = prev_in_lambda;
+                        self.local_types = saved_locals;
+                    }
+                }
+                Expr::Range { start, end, .. } => {
+                    if let Some(e) = start {
+                        self.visit_expr(e);
+                    }
+                    if let Some(e) = end {
+                        self.visit_expr(e);
+                    }
+                }
+                _ => {
+                    // Fallback: if any nested expression mentions `name` in an
+                    // unhandled variant, treat it conservatively as non-optional.
+                    let mentions = std::cell::Cell::new(false);
+                    let expr_probe = |e: &Expr| {
+                        if matches!(e, Expr::Identifier(n) if n == self.name) {
+                            mentions.set(true);
+                            return true;
+                        }
+                        false
+                    };
+                    let node_probe = |_: &Node| false;
+                    let probe = super::module_lowering::AstProbe {
+                        expr: &expr_probe,
+                        node: &node_probe,
+                    };
+                    super::module_lowering::expr_any(expr, &probe);
+                    if mentions.get() {
+                        self.non_optional_use = true;
+                    }
+                }
+            }
+        }
+
+        fn visit_scoped_nodes(&mut self, nodes: &'a [Node], tail_is_return: bool) {
+            let saved = self.local_types.clone();
+            self.visit_nodes(nodes, tail_is_return);
+            self.local_types = saved;
+        }
+
+        fn visit_nodes(&mut self, nodes: &'a [Node], tail_is_return: bool) {
+            let last_idx = nodes.len().saturating_sub(1);
+            for (idx, node) in nodes.iter().enumerate() {
+                if self.non_optional_use {
+                    return;
+                }
+                let is_tail = tail_is_return && idx == last_idx;
+                match node {
+                    Node::Let(stmt) => {
+                        let (binding_name, ty) = let_binding_name_and_type(stmt);
+                        let slot_opt = ty.is_some_and(is_optional_ast_type);
+                        let elem_opt = ty.is_some_and(collection_element_is_optional_ast_type);
+                        if let Some(val) = &stmt.value {
+                            self.visit_expr_in_slot(val, slot_opt, elem_opt);
+                        }
+                        if let Some(bn) = binding_name {
+                            if let Some(t) = ty {
+                                self.local_types.insert(bn, t);
+                            } else {
+                                self.local_types.remove(bn);
+                            }
+                        }
+                        if binding_name == Some(self.name) {
+                            return;
+                        }
+                    }
+                    Node::Assignment(stmt) => {
+                        let opt = matches!(stmt.op, ast::AssignOp::Assign)
+                            && (self.oracle.assign_target_is_optional(&stmt.target)
+                                || self.local_target_is_optional(&stmt.target));
+                        self.visit_expr(&stmt.target);
+                        self.visit_expr_in_slot(&stmt.value, opt, false);
+                    }
+                    Node::Return(ret) => {
+                        // A `return` inside a closure returns from the closure,
+                        // never from the enclosing function.
+                        let ret_opt = !self.in_lambda && self.oracle.return_is_optional();
+                        if let Some(val) = &ret.value {
+                            self.visit_expr_in_slot(val, ret_opt, false);
+                        }
+                    }
+                    Node::Expression(expr) => {
+                        self.visit_expr_in_slot(
+                            expr,
+                            !self.in_lambda && is_tail && self.oracle.return_is_optional(),
+                            false,
+                        );
+                    }
+                    Node::If(if_stmt) => {
+                        self.visit_expr(&if_stmt.condition);
+                        self.visit_scoped_nodes(&if_stmt.then_block.statements, is_tail);
+                        for (_, cond, block) in &if_stmt.elif_branches {
+                            self.visit_expr(cond);
+                            self.visit_scoped_nodes(&block.statements, is_tail);
+                        }
+                        if let Some(el) = &if_stmt.else_block {
+                            self.visit_scoped_nodes(&el.statements, is_tail);
+                        }
+                    }
+                    Node::Match(m) => {
+                        self.visit_expr(&m.subject);
+                        for arm in &m.arms {
+                            if let Some(g) = &arm.guard {
+                                self.visit_expr(g);
+                            }
+                            self.visit_scoped_nodes(&arm.body.statements, is_tail);
+                        }
+                    }
+                    Node::While(w) => {
+                        self.visit_expr(&w.condition);
+                        self.visit_scoped_nodes(&w.body.statements, false);
+                    }
+                    Node::For(f) => {
+                        self.visit_expr(&f.iterable);
+                        self.visit_scoped_nodes(&f.body.statements, false);
+                    }
+                    Node::Loop(l) => {
+                        self.visit_scoped_nodes(&l.body.statements, false);
+                    }
+                    other => {
+                        let mentions = std::cell::Cell::new(false);
+                        let expr_probe = |e: &Expr| {
+                            if matches!(e, Expr::Identifier(n) if n == self.name) {
+                                mentions.set(true);
+                                return true;
+                            }
+                            false
+                        };
+                        let node_probe = |_: &Node| false;
+                        let probe = super::module_lowering::AstProbe {
+                            expr: &expr_probe,
+                            node: &node_probe,
+                        };
+                        super::module_lowering::node_any(other, &probe);
+                        if mentions.get() {
+                            self.non_optional_use = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut local_types = std::collections::HashMap::new();
+    for node in prefix {
+        if let Node::Let(stmt) = node {
+            let (bn, ty) = let_binding_name_and_type(stmt);
+            if let Some(bn) = bn {
+                if let Some(t) = ty {
+                    local_types.insert(bn, t);
+                } else {
+                    local_types.remove(bn);
+                }
+            }
+        }
+    }
+    let mut walker = Walker {
+        name,
+        oracle,
+        local_types,
+        in_lambda: false,
+        optional_reads: Vec::new(),
+        non_optional_use: false,
+    };
+    walker.visit_nodes(tail, tail_is_return);
+    if walker.non_optional_use {
+        Vec::new()
+    } else {
+        walker.optional_reads
+    }
+}
+
+struct HirOptionalPlaceOracle<'a> {
+    lowerer: &'a Lowerer,
+    ctx: &'a FunctionContext,
+}
+
+impl<'a> HirOptionalPlaceOracle<'a> {
+    fn resolve_ast_place_type(&self, expr: &Expr) -> Option<TypeId> {
+        match expr {
+            Expr::Identifier(name) => self.ctx.lookup(name).map(|idx| self.ctx.locals[idx].ty),
+            Expr::FieldAccess { receiver, field } => {
+                let mut recv_ty = self.resolve_ast_place_type(receiver)?;
+                if let Some(HirType::Pointer { inner, .. }) = self.lowerer.module.types.get(recv_ty) {
+                    recv_ty = *inner;
+                }
+                match self.lowerer.module.types.get(recv_ty) {
+                    Some(HirType::Struct { fields, .. }) => {
+                        fields.iter().find(|(n, _)| n == field).map(|(_, ty)| *ty)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn enum_variant_arg_is_optional(&self, enum_name: &str, variant_name: &str, arg_idx: usize) -> bool {
+        let Some(ty_id) = self.lowerer.module.types.lookup(enum_name) else {
+            return false;
+        };
+        let Some(HirType::Enum { variants, .. }) = self.lowerer.module.types.get(ty_id) else {
+            return false;
+        };
+        variants
+            .iter()
+            .find(|(v, _)| v == variant_name)
+            .and_then(|(_, payload)| payload.as_ref()?.get(arg_idx))
+            .is_some_and(|ty| self.lowerer.is_optional_source_type(*ty))
+    }
+
+    fn slot_index(names: Option<&Vec<String>>, arg_idx: usize, arg_name: Option<&str>) -> Option<usize> {
+        match arg_name {
+            Some(an) => names?.iter().position(|n| n == an),
+            None => Some(arg_idx),
+        }
+    }
+
+    fn method_key_param_is_optional(&self, key: &str, arg_idx: usize, arg_name: Option<&str>) -> bool {
+        let Some(slot) = Self::slot_index(self.lowerer.method_param_names.get(key), arg_idx, arg_name) else {
+            return false;
+        };
+        self.lowerer
+            .method_param_optional_slots
+            .get(key)
+            .and_then(|row| row.get(slot))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+impl OptionalPlaceOracle for HirOptionalPlaceOracle<'_> {
+    fn return_is_optional(&self) -> bool {
+        self.lowerer.is_optional_source_type(self.ctx.return_type)
+    }
+
+    fn struct_field_is_optional(&self, struct_name: &str, field_name: &str) -> bool {
+        let Some(ty_id) = self.lowerer.module.types.lookup(struct_name) else {
+            return false;
+        };
+        match self.lowerer.module.types.get(ty_id) {
+            Some(HirType::Struct { fields, .. }) => fields
+                .iter()
+                .find(|(n, _)| n == field_name)
+                .is_some_and(|(_, ty)| self.lowerer.is_optional_source_type(*ty)),
+            _ => false,
+        }
+    }
+
+    fn call_param_is_optional(&self, callee: &Expr, arg_idx: usize, arg_name: Option<&str>) -> bool {
+        match callee {
+            Expr::Identifier(name) => {
+                if let Some(slot) = Self::slot_index(self.lowerer.fn_param_names.get(name), arg_idx, arg_name) {
+                    if self
+                        .lowerer
+                        .fn_param_optional_slots
+                        .get(name)
+                        .and_then(|row| row.get(slot))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                    if let Some(&fn_ty) = self.lowerer.globals.get(name) {
+                        if let Some(HirType::Function { params, .. }) = self.lowerer.module.types.get(fn_ty) {
+                            if params.get(slot).is_some_and(|ty| self.lowerer.is_optional_source_type(*ty)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if let Some(ty_id) = self.lowerer.module.types.lookup(name) {
+                    if let Some(HirType::Struct { fields, .. }) = self.lowerer.module.types.get(ty_id) {
+                        let field_ty = match arg_name {
+                            Some(an) => fields.iter().find(|(n, _)| n == an).map(|(_, ty)| *ty),
+                            None => fields.get(arg_idx).map(|(_, ty)| *ty),
+                        };
+                        if field_ty.is_some_and(|ty| self.lowerer.is_optional_source_type(ty)) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            Expr::FieldAccess { receiver, field } => {
+                if let Expr::Identifier(owner) = receiver.as_ref() {
+                    if self.enum_variant_arg_is_optional(owner, field, arg_idx) {
+                        return true;
+                    }
+                    let key = format!("{owner}.{field}");
+                    if self.method_key_param_is_optional(&key, arg_idx, arg_name) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn method_arg_is_optional(&self, receiver: &Expr, method: &str, arg_idx: usize, arg_name: Option<&str>) -> bool {
+        if let Expr::Identifier(owner) = receiver {
+            if self.enum_variant_arg_is_optional(owner, method, arg_idx) {
+                return true;
+            }
+        }
+        if matches!((method, arg_idx), ("push" | "append", 0) | ("insert", 1)) {
+            if let Some(ty) = self.resolve_ast_place_type(receiver) {
+                if let Some(HirType::Array { element, .. }) = self.lowerer.module.types.get(ty) {
+                    if self.lowerer.is_optional_source_type(*element) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let owner_name: Option<String> = match receiver {
+            Expr::Identifier(n) if self.ctx.lookup(n).is_none() => Some(n.clone()),
+            _ => self.resolve_ast_place_type(receiver).and_then(|mut ty| {
+                if let Some(HirType::Pointer { inner, .. }) = self.lowerer.module.types.get(ty) {
+                    ty = *inner;
+                }
+                match self.lowerer.module.types.get(ty) {
+                    Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) => {
+                        Some(name.rsplit('.').next().unwrap_or(name).to_string())
+                    }
+                    _ => None,
+                }
+            }),
+        };
+        if let Some(owner) = owner_name {
+            let key = format!("{owner}.{method}");
+            if self.method_key_param_is_optional(&key, arg_idx, arg_name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn assign_target_is_optional(&self, target: &Expr) -> bool {
+        match target {
+            Expr::Identifier(_) | Expr::FieldAccess { .. } => self
+                .resolve_ast_place_type(target)
+                .is_some_and(|ty| self.lowerer.is_optional_source_type(ty)),
+            Expr::Index { receiver, .. } => self.resolve_ast_place_type(receiver).is_some_and(|ty| {
+                match self.lowerer.module.types.get(ty) {
+                    Some(HirType::Array { element, .. }) => self.lowerer.is_optional_source_type(*element),
+                    Some(HirType::Dict { value, .. }) => self.lowerer.is_optional_source_type(*value),
+                    _ => false,
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    fn assign_target_is_plain_non_optional(&self, target: &Expr) -> bool {
+        match target {
+            Expr::Identifier(_) | Expr::FieldAccess { .. } => self
+                .resolve_ast_place_type(target)
+                .is_some_and(|ty| {
+                    !self.lowerer.is_optional_source_type(ty)
+                        && !matches!(
+                            self.lowerer.module.types.get(ty),
+                            None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void)
+                        )
+                }),
+            _ => false,
+        }
+    }
+}
+
+/// A place that can be read twice: a name, its fields, an index by a name or
+/// a literal, or a slice of such a place with plain bounds.
+fn is_plain_place(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(_) => true,
+        Expr::FieldAccess { receiver, .. } => is_plain_place(receiver),
+        Expr::Index { receiver, index } => {
+            is_plain_place(receiver)
+                && (matches!(index.as_ref(), Expr::Integer(_))
+                    || is_plain_place(index)
+                    || is_plain_range(index))
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            step,
+        } => {
+            is_plain_place(receiver)
+                && start.as_deref().map_or(true, is_plain_bound)
+                && end.as_deref().map_or(true, is_plain_bound)
+                && step.as_deref().map_or(true, is_plain_bound)
+        }
+        _ => false,
+    }
+}
+
+fn is_plain_range(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Range { start, end, .. }
+            if start.as_deref().map_or(true, is_plain_bound)
+                && end.as_deref().map_or(true, is_plain_bound)
+    )
+}
+
+fn is_plain_bound(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(_) => true,
+        Expr::Unary {
+            op: ast::UnaryOp::Neg,
+            operand,
+        } => is_plain_bound(operand),
+        Expr::Binary { op, left, right } => {
+            matches!(op, ast::BinOp::Add | ast::BinOp::Sub | ast::BinOp::Mul)
+                && is_plain_bound(left)
+                && is_plain_bound(right)
+        }
+        other => is_plain_place(other),
+    }
+}
+
+/// The identifiers of the presence tests of `name` in `tail`, closures
+/// included, by address. Passing, storing or capturing the name is no test.
+fn presence_tests(name: &str, tail: &[Node]) -> Vec<usize> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let test = |expr: &Expr| {
+        if matches!(expr, Expr::Identifier(n) if n == name) {
+            found.borrow_mut().push(expr as *const Expr as usize);
+        }
+    };
+    // The probes answer false, so the walk visits every node.
+    let expr_probe = |expr: &Expr| {
+        match expr {
+            Expr::MethodCall { receiver, method, .. }
+                if matches!(
+                    method.as_str(),
+                    "is_some"
+                        | "is_none"
+                        | "unwrap"
+                        | "expect"
+                        | "unwrap_or"
+                        | "unwrap_or_else"
+                        | "unwrap_or_default"
+                        | "and_then"
+                        | "or_else"
+                ) =>
+            {
+                test(receiver)
+            }
+            Expr::OptionalMethodCall { receiver, .. } => test(receiver),
+            Expr::ExistsCheck(inner) | Expr::Try(inner) | Expr::ForceUnwrap(inner) => test(inner),
+            Expr::OptionalChain { expr, .. }
+            | Expr::Coalesce { expr, .. }
+            | Expr::UnwrapOr { expr, .. }
+            | Expr::UnwrapElse { expr, .. }
+            | Expr::UnwrapOrReturn { expr, .. } => test(expr),
+            Expr::If { let_pattern: Some(_), condition, .. } => test(condition),
+            Expr::Match { subject, arms } if arms.iter().any(|arm| is_presence_pattern(&arm.pattern)) => test(subject),
+            Expr::Binary { op: ast::BinOp::Eq | ast::BinOp::NotEq | ast::BinOp::Is, left, right } => {
+                if is_nil_or_none(right) {
+                    test(left);
+                }
+                if is_nil_or_none(left) {
+                    test(right);
+                }
+            }
+            _ => {}
+        }
+        false
+    };
+    let node_probe = |node: &Node| {
+        match node {
+            Node::If(stmt) => {
+                if stmt.let_pattern.is_some() {
+                    test(&stmt.condition);
+                }
+                for (pattern, condition, _) in &stmt.elif_branches {
+                    if pattern.is_some() {
+                        test(condition);
+                    }
+                }
+            }
+            Node::While(stmt) if stmt.let_pattern.is_some() => test(&stmt.condition),
+            Node::Match(stmt) if stmt.arms.iter().any(|arm| is_presence_pattern(&arm.pattern)) => test(&stmt.subject),
+            _ => {}
+        }
+        false
+    };
+    let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
+    for node in tail {
+        super::module_lowering::node_any(node, &probe);
+    }
+    found.into_inner()
+}
+
+/// `Some(..)`, `None` or `nil`, alone or in an or-pattern.
+fn is_presence_pattern(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Enum { variant, .. } => matches!(variant.as_str(), "Some" | "None"),
+        Pattern::Identifier(name) => name == "None",
+        Pattern::Literal(expr) => is_nil_or_none(expr),
+        Pattern::Or(patterns) => patterns.iter().any(is_presence_pattern),
+        _ => false,
+    }
 }
 
 /// Map an augmented-assignment operator to the binary operator it desugars to.
@@ -1398,7 +2281,7 @@ impl Lowerer {
 
     /// Like `static_call_return_type_name`, also reports return wrappers.
     /// Wrapped returns contribute a name only, never a bare payload TypeId.
-    fn static_call_return_type_name_parts(&self, init: &Expr) -> Option<(String, bool)> {
+    pub(super) fn static_call_return_type_name_parts(&self, init: &Expr) -> Option<(String, bool)> {
         let (type_name, method) = match init {
             Expr::Call { callee, .. } => match callee.as_ref() {
                 Expr::Path(segments) if segments.len() == 2 => (segments[0].clone(), segments[1].clone()),
@@ -1511,6 +2394,7 @@ impl Lowerer {
         // Owner of the next statement, named by a statement-owner marker
         // (only present in a JIT-synthesized entry `main`, before an imported
         // module's top-level statement). jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.
+        let block_is_tail = ctx.in_tail_block;
         let mut statement_owner: Option<String> = None;
         for (index, node) in block.statements.iter().enumerate() {
             if let Some(owner) = crate::interpreter::flatten_statement_owner_marker(node) {
@@ -1526,10 +2410,49 @@ impl Lowerer {
                 let mut local_bindings = Vec::new();
                 invalidate_presence_guarded_places_in_node(node, &mut local_bindings, ctx, false);
             }
-            match statement_owner.take() {
-                Some(owner) => stmts.extend(self.lower_node_as_owner(node, owner, ctx)?),
-                None => stmts.extend(self.lower_node(node, ctx)?),
+            let oracle = HirOptionalPlaceOracle { lowerer: self, ctx };
+            let binding = accessor_binding_with_oracle(
+                node,
+                &block.statements[..index],
+                &block.statements[index + 1..],
+                block_is_tail,
+                Some(&oracle),
+            );
+            match (&binding, node) {
+                (Some(AccessorBinding::MustExist { receiver, method }), _) => {
+                    stmts.extend(self.lower_empty_accessor_check(receiver, method, ctx)?);
+                }
+                (Some(AccessorBinding::Tested(reads)), Node::Let(stmt)) => {
+                    ctx.tested_accessor_lets.insert(stmt as *const ast::LetStmt as usize);
+                    ctx.tested_accessor_reads.extend(reads);
+                }
+                _ => {}
             }
+            let is_last = index + 1 == block.statements.len();
+            ctx.in_tail_block = block_is_tail && is_last && matches!(node, Node::If(_) | Node::Match(_));
+            let tail_float_return = block_is_tail
+                && is_last
+                && matches!(node, Node::Expression(_))
+                && (matches!(ctx.return_type, TypeId::F32 | TypeId::F64)
+                    || matches!(
+                        self.option_payload(ctx.return_type)
+                            .or_else(|| self.optional_enum_payload_inner(ctx.return_type)),
+                        Some(TypeId::F32 | TypeId::F64)
+                    ));
+            let prev_tail_expected = if tail_float_return {
+                Some(std::mem::replace(&mut self.expected_target_type, Some(ctx.return_type)))
+            } else {
+                None
+            };
+            let lowered = match statement_owner.take() {
+                Some(owner) => self.lower_node_as_owner(node, owner, ctx),
+                None => self.lower_node(node, ctx),
+            };
+            if let Some(prev) = prev_tail_expected {
+                self.expected_target_type = prev;
+            }
+            ctx.in_tail_block = block_is_tail;
+            stmts.extend(lowered?);
             // `val alias = subject` of a presence-guarded local proves `alias`
             // present too (immutable copy of the same value): `if active.is_none():
             // .. else: val cuda = active; self.backend = cuda` must not E1003.
@@ -1714,6 +2637,133 @@ impl Lowerer {
             }),
         };
         Some((narrowed_let, view_idx))
+    }
+
+    /// Runtime stop when an untyped/erased `xs.last()` / `first()` / `pop()`
+    /// yields an absent element (`nil` / `None`) into a plain non-optional
+    /// declared place (bug seed_absent_element_into_plain_place_does_not_stop_2026-12-24).
+    fn guard_absent_accessor_into_plain(
+        &self,
+        value: HirExpr,
+        rhs_ast: &Expr,
+        slot_ty: TypeId,
+        ctx: &mut FunctionContext,
+    ) -> HirExpr {
+        let Expr::MethodCall { method, args, .. } = rhs_ast else {
+            return value;
+        };
+        if !args.is_empty() || !matches!(method.as_str(), "last" | "first" | "pop") {
+            return value;
+        }
+        if self.is_optional_source_type(slot_ty)
+            || matches!(
+                self.module.types.get(slot_ty),
+                None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void) | Some(HirType::Bool)
+            )
+        {
+            return value;
+        }
+        if !matches!(value.ty, TypeId::ANY | TypeId::NIL) {
+            return value;
+        }
+        let val_ty = value.ty;
+        let tmp_idx = ctx.add_local("$accessor_elem".to_string(), TypeId::ANY, Mutability::Immutable);
+        let tmp_read = HirExpr {
+            kind: HirExprKind::Local(tmp_idx),
+            ty: TypeId::ANY,
+        };
+        let is_none = HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_is_none".to_string(),
+                args: vec![tmp_read.clone()],
+            },
+            ty: TypeId::BOOL,
+        };
+        let panic_stmt = HirStmt::If {
+            condition: is_none,
+            then_block: vec![HirStmt::Expr(HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_panic".to_string(),
+                    args: vec![HirExpr {
+                        kind: HirExprKind::String(format!("{method}: element is None")),
+                        ty: TypeId::STRING,
+                    }],
+                },
+                ty: TypeId::NIL,
+            })],
+            else_block: None,
+            span: None,
+        };
+        HirExpr {
+            kind: HirExprKind::LetIn {
+                local_idx: tmp_idx,
+                value: Box::new(value),
+                body: Box::new(HirExpr {
+                    kind: HirExprKind::Block(vec![
+                        panic_stmt,
+                        HirStmt::Expr(HirExpr {
+                            kind: HirExprKind::Local(tmp_idx),
+                            ty: val_ty,
+                        }),
+                    ]),
+                    ty: val_ty,
+                }),
+            },
+            ty: val_ty,
+        }
+    }
+
+    /// `if a.len() == 0: panic("pop on empty array")` before a binding that
+    /// takes the element as a `T`.
+    fn lower_empty_accessor_check(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Option<HirStmt>> {
+        // A receiver that is no value (a type or module name) is reported, or
+        // dispatched, by the binding itself.
+        let Ok(array) = self.lower_expr(receiver, ctx) else { return Ok(None) };
+        if !matches!(self.module.types.get(array.ty), Some(HirType::Array { .. })) {
+            return Ok(None);
+        }
+        let len = HirExpr {
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(array),
+                method: "len".to_string(),
+                args: vec![],
+                dispatch: DispatchMode::Dynamic,
+                generic_args: vec![],
+            },
+            ty: TypeId::I64,
+        };
+        let zero = HirExpr {
+            kind: HirExprKind::Integer(0),
+            ty: TypeId::I64,
+        };
+        let message = HirExpr {
+            kind: HirExprKind::String(format!("{method} on empty array")),
+            ty: TypeId::STRING,
+        };
+        Ok(Some(HirStmt::If {
+            condition: HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(len),
+                    right: Box::new(zero),
+                },
+                ty: TypeId::BOOL,
+            },
+            then_block: vec![HirStmt::Expr(HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_panic".to_string(),
+                    args: vec![message],
+                },
+                ty: TypeId::NIL,
+            })],
+            else_block: None,
+            span: None,
+        }))
     }
 
     fn lower_guarded_block(
@@ -2031,6 +3081,7 @@ impl Lowerer {
                 // requirement as the main `if val v = expr.?:` path above (S70
                 // root cause for native-smoke-matrix `option_nil_check`) — see
                 // the comment on the `Node::If` let_pattern branch.
+                let was_exists_check = matches!(condition, Expr::ExistsCheck(_));
                 let condition_expr = match condition {
                     Expr::ExistsCheck(inner) => inner.as_ref(),
                     other => other,
@@ -2046,7 +3097,8 @@ impl Lowerer {
                     ty: subject_ty,
                     value: Some(subject),
                 };
-                let condition = self.if_let_pattern_condition(subject_idx, subject_ty, pattern, ctx)?;
+                let condition =
+                    self.if_let_pattern_condition(subject_idx, subject_ty, pattern, was_exists_check, ctx)?;
                 let bindings = self.extract_pattern_bindings(pattern, subject_ty);
                 let mutability = if matches!(pattern, Pattern::MutIdentifier(_)) {
                     Mutability::Mutable
@@ -2149,10 +3201,25 @@ impl Lowerer {
                     // `val a = x` under a presence guard binds the payload
                     // (the alias inherits the narrowing); `val a: T? = x`
                     // keeps the Option.
-                    Some(match explicit_target_ty {
-                        Some(slot) if self.is_optional_source_type(slot) => self.narrowed_value_for_slot(lowered?, slot, ctx),
-                        _ => Self::narrowed_payload_read(lowered?, ctx),
-                    })
+                    let val = match explicit_target_ty {
+                        Some(slot) if self.is_optional_source_type(slot) => {
+                            let val = self.narrowed_value_for_slot(lowered?, slot, ctx);
+                            self.coerce_numeric_for_float_slot(val, slot)
+                        }
+                        _ => {
+                            let value = Self::narrowed_payload_read(lowered?, ctx);
+                            if ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize)) {
+                                self.array_accessor_as_optional(value)
+                            } else if let Some(slot) = explicit_target_ty {
+                                let value = self.narrowed_value_for_slot(value, slot, ctx);
+                                let value = self.coerce_numeric_for_float_slot(value, slot);
+                                self.guard_absent_accessor_into_plain(value, v, slot, ctx)
+                            } else {
+                                value
+                            }
+                        }
+                    };
+                    Some(val)
                 } else {
                     None
                 };
@@ -2200,7 +3267,8 @@ impl Lowerer {
                             Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default()
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
-                        self.reject_float_join_for_int_slot(ty, v, &slot)?;
+                        self.reject_scalar_for_struct_slot(ty, v, &slot, Some(ctx))?;
+                        self.reject_float_join_for_int_slot(ty, v, &slot, ctx)?;
                         self.reject_out_of_range_literal(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
                         self.reject_closure_early_return_mismatch(ty, v, &slot, ctx)?;
@@ -2273,7 +3341,8 @@ impl Lowerer {
                     .as_ref()
                     .or(pattern_type)
                     .is_some_and(|t| matches!(t, ast::Type::Optional(_)));
-                if !annotated_optional {
+                let tested_accessor = ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize));
+                if !annotated_optional && !tested_accessor {
                     self.check_mutable_shared_binding(&name, ty, let_stmt.mutability, let_stmt.span);
                 }
 
@@ -2380,11 +3449,22 @@ impl Lowerer {
                 ctx.bind_local_unit_facts(&name, unit_kind, type_name, lambda_sig);
                 let is_user_val = !let_stmt.mutability.is_mutable() && !name.starts_with('$') && !name.starts_with("__");
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
+                if ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize)) {
+                    ctx.tested_accessor_locals.insert(local_index);
+                }
                 if is_user_val {
-                    ctx.immutable_val_locals.insert(local_index);
+                    // `val r = @address(a) @volatile var: u32` names a device
+                    // register: `r = 1` writes to it.
+                    let device = matches!(let_stmt.value, Some(Expr::VolatileAccess { mutable: true, .. }));
+                    if value.is_some() && !device {
+                        ctx.initialized_val_locals.insert(local_index);
+                    }
                 }
                 if value.as_ref().is_some_and(|v| self.value_has_unproven_array(v, ctx)) {
                     ctx.unproven_value_locals.insert(local_index);
+                }
+                if !has_explicit_type && value.as_ref().is_some_and(|v| self.is_erased_runtime_value_expr(v, Some(ctx))) {
+                    ctx.erased_runtime_value_locals.insert(local_index);
                 }
                 if !let_stmt.mutability.is_mutable() {
                     if let (Some(owner), Some(init)) = (self.unannotated_fn_value_owner.get(&ty), value.as_ref()) {
@@ -2458,6 +3538,13 @@ impl Lowerer {
                 }
                 if is_untyped_empty_array_binding {
                     self.untyped_empty_array_locals.insert(local_index);
+                } else if !has_explicit_type
+                    && matches!(
+                        self.module.types.get(ty),
+                        Some(HirType::Array { element, .. }) if *element == TypeId::I64
+                    )
+                {
+                    self.undeclared_i64_array_locals.insert(local_index);
                 }
 
                 // An explicitly annotated numeric binding whose initializer
@@ -2525,6 +3612,7 @@ impl Lowerer {
                 }
                 if let ast::ast::Expr::Identifier(name) = assign_target {
                     self.check_implicit_self_field_assignment(name, ctx)?;
+                    self.check_unlisted_selective_global(name, ctx)?;
 
                     // Implicit local declaration: a PLAIN `n = 5` whose target is a
                     // bare identifier bound to nothing — not a local, not a module
@@ -2542,6 +3630,7 @@ impl Lowerer {
                     if compound_assign_binop(assign.op).is_none()
                         && !name.starts_with('@')
                         && ctx.lookup(name).is_none()
+                        && self.resolve_flatten_owned_global(name).is_none()
                         && self.resolve_import_alias(name).is_none()
                         && self.named_callable_value_type(name).is_none()
                         && !self.globals.contains_key(name.as_str())
@@ -2564,6 +3653,22 @@ impl Lowerer {
                 }
 
                 if let ast::ast::Expr::FieldAccess { receiver, field } = assign_target {
+                    if let super::type_registration::UnitKind::Unit(unit_name) =
+                        self.unit_kind_of_expr(receiver, ctx)
+                    {
+                        return Err(LowerError::Unsupported(format!(
+                            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                        )));
+                    }
+                    if field == "value" && !self.record_unit_scalars.is_empty() {
+                        if let Ok(recv_hir) = self.lower_expr(receiver, ctx) {
+                            if Self::is_scalar_type(self.module.types.get(recv_hir.ty)) {
+                                return Err(LowerError::Unsupported(
+                                    "[W-UNIT-WRITE] cannot write field `value` of unit/newtype in place (a write in place skips constraint checks); store a new value, `p = T(...)`".to_string(),
+                                ));
+                            }
+                        }
+                    }
                     if compound_assign_binop(assign.op).is_none() {
                         if let Some(setter) = self.setter_forward_name(receiver, field, ctx) {
                             let call = ast::ast::Expr::MethodCall {
@@ -2608,7 +3713,20 @@ impl Lowerer {
                     }
                 }
 
+                if !ctx.tested_accessor_locals.is_empty() {
+                    // A write names the place, not its value.
+                    ctx.tested_accessor_reads.insert(assign_target as *const Expr as usize);
+                }
                 let target = self.lower_expr(assign_target, ctx)?;
+                if let HirExprKind::Local(local_index) = target.kind {
+                    if ctx.initialized_val_locals.contains(&local_index) {
+                        self.locate_in_function(Err(LowerError::Unsupported(format!(
+                            "{}: cannot assign to const '{}'",
+                            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                            ctx.locals[local_index].name
+                        ))))?;
+                    }
+                }
                 // A lambda (or a `>>` composition) written into a
                 // function-typed local takes its parameter and result types
                 // from the local, as a `let` with an annotation does (todo 1110).
@@ -2639,6 +3757,51 @@ impl Lowerer {
                         self.expected_target_type = prev_expected;
                         lowered?
                     }
+                    // `flag = opt.?` or `flag = if c: opt.? else: false` on a
+                    // `bool` place stores the presence test, not the `T?` value
+                    // whose nil word 3 reads back as true.
+                    None if target.ty == TypeId::BOOL && compound_assign_binop(assign.op).is_none() => {
+                        if matches!(assign.value, Expr::ExistsCheck(_)) {
+                            self.lower_condition(&assign.value, ctx)?
+                        } else {
+                            let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(TypeId::BOOL));
+                            let lowered = self.lower_expr(&assign.value, ctx);
+                            self.expected_target_type = prev_expected;
+                            lowered?
+                        }
+                    }
+                    None if compound_assign_binop(assign.op).is_none()
+                        && (matches!(target.ty, TypeId::F32 | TypeId::F64)
+                            || matches!(
+                                self.option_payload(target.ty)
+                                    .or_else(|| self.optional_enum_payload_inner(target.ty)),
+                                Some(TypeId::F32 | TypeId::F64)
+                            )
+                            || match self.module.types.get(target.ty) {
+                                Some(HirType::Dict { value, .. }) => {
+                                    matches!(*value, TypeId::F32 | TypeId::F64)
+                                        || matches!(
+                                            self.option_payload(*value)
+                                                .or_else(|| self.optional_enum_payload_inner(*value)),
+                                            Some(TypeId::F32 | TypeId::F64)
+                                        )
+                                }
+                                Some(HirType::Tuple(elems)) => elems.iter().any(|e| {
+                                    matches!(*e, TypeId::F32 | TypeId::F64)
+                                        || matches!(
+                                            self.option_payload(*e)
+                                                .or_else(|| self.optional_enum_payload_inner(*e)),
+                                            Some(TypeId::F32 | TypeId::F64)
+                                        )
+                                }),
+                                _ => false,
+                            }) =>
+                    {
+                        let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(target.ty));
+                        let lowered = self.lower_expr(&assign.value, ctx);
+                        self.expected_target_type = prev_expected;
+                        lowered?
+                    }
                     None => self.lower_expr(&assign.value, ctx)?,
                 };
                 let value = if self.is_optional_source_type(target.ty) {
@@ -2647,20 +3810,50 @@ impl Lowerer {
                     Self::narrowed_payload_read(value, ctx)
                 };
                 let value = if compound_assign_binop(assign.op).is_none() {
+                    let value = self.narrowed_value_for_slot(value, target.ty, ctx);
+                    let value = self.coerce_numeric_for_float_slot(value, target.ty);
+                    let value = self.guard_absent_accessor_into_plain(value, &assign.value, target.ty, ctx);
                     self.coerce_array_store(&target, value, ctx)?
                 } else {
                     value
                 };
-                self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
+                self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target", ctx)?;
                 // A compound assignment's right operand is not the stored
                 // value (`x -= 200` on an i8 holding 100 stores -100).
                 if compound_assign_binop(assign.op).is_none() {
                     self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
+                    self.reject_scalar_for_struct_slot(target.ty, &value, "the assignment target", Some(ctx))?;
                 }
+                let value = if compound_assign_binop(assign.op).is_none()
+                    && matches!(target.kind, HirExprKind::Index { .. })
+                    && matches!(
+                        target.ty,
+                        TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32
+                    )
+                    && value.ty != target.ty
+                    && Self::is_numeric_type_id(value.ty)
+                {
+                    HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(value),
+                            target: target.ty,
+                        },
+                        ty: target.ty,
+                    }
+                } else {
+                    value
+                };
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
                 if let HirExprKind::Local(index) = target.kind {
                     if self.value_has_unproven_array(&value, ctx) {
                         ctx.unproven_value_locals.insert(index);
+                    }
+                    if compound_assign_binop(assign.op).is_none()
+                        && self.is_erased_runtime_value_expr(&value, Some(ctx))
+                    {
+                        ctx.erased_runtime_value_locals.insert(index);
+                    } else {
+                        ctx.erased_runtime_value_locals.remove(&index);
                     }
                 }
                 // Field/index fn-typed slots also reject closures with
@@ -2874,7 +4067,13 @@ impl Lowerer {
                     // seed_lowering_error_names_entry_file_not_defining_module_2026-11-26
                     self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
                         .and_then(|()| self.reject_closure_early_return_mismatch(ctx.return_type, &expr, "the return value", ctx))
-                        .and_then(|()| self.validate_declared_return_type(ctx.return_type, expr.ty))
+                        .and_then(|()| {
+                            if self.is_single_char_literal_for_char(ctx.return_type, &expr) {
+                                Ok(())
+                            } else {
+                                self.validate_declared_return_type(ctx.return_type, expr.ty)
+                            }
+                        })
                         .and_then(|()| {
                             if self.guarded_return_place(v, ctx) {
                                 Ok(())
@@ -2931,6 +4130,7 @@ impl Lowerer {
                     // (S70 root cause for native-smoke-matrix `option_nil_check`:
                     // `if val v = x.?: return v` returned 1 (true, boxed) instead
                     // of the unwrapped 7).
+                    let was_exists_check = matches!(&if_stmt.condition, Expr::ExistsCheck(_));
                     let condition_expr = match &if_stmt.condition {
                         Expr::ExistsCheck(inner) => inner.as_ref(),
                         other => other,
@@ -2950,9 +4150,10 @@ impl Lowerer {
                         value: Some(subject_hir),
                     };
 
-                    // 3. Generate pattern condition (rt_is_some for Some, etc.)
+                    // 3. Generate pattern condition (rt_is_some for Some, rt_is_present for `.?`, etc.)
                     self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
-                    let condition = self.if_let_pattern_condition(subject_idx, subject_ty, pattern, ctx)?;
+                    let condition =
+                        self.if_let_pattern_condition(subject_idx, subject_ty, pattern, was_exists_check, ctx)?;
 
                     // 4. Extract + register bindings
                     let bindings = self.extract_pattern_bindings(pattern, subject_ty);
@@ -3288,6 +4489,7 @@ impl Lowerer {
 
                     // `while val v = expr.?:` needs the same one-layer ExistsCheck
                     // unwrap as the `if val` form — see the `Node::If` branch above.
+                    let was_exists_check = matches!(&while_stmt.condition, Expr::ExistsCheck(_));
                     let condition_expr = match &while_stmt.condition {
                         Expr::ExistsCheck(inner) => inner.as_ref(),
                         other => other,
@@ -3306,7 +4508,8 @@ impl Lowerer {
                     };
 
                     self.current_pattern_span = Some((while_stmt.span.line, while_stmt.span.column));
-                    let condition = self.if_let_pattern_condition(subject_idx, subject_ty, pattern, ctx)?;
+                    let condition =
+                        self.if_let_pattern_condition(subject_idx, subject_ty, pattern, was_exists_check, ctx)?;
 
                     let bindings = self.extract_pattern_bindings(pattern, subject_ty);
                     let mutability = if matches!(pattern, Pattern::MutIdentifier(_)) {
@@ -3773,6 +4976,7 @@ impl Lowerer {
             // statements are lowered, then emit no runtime statement.
             Node::UseStmt(use_stmt) => {
                 self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?;
+                self.record_local_fn_use_bindings(&use_stmt.path, &use_stmt.target);
                 Ok(vec![])
             }
             Node::MultiUse(_)
@@ -3842,7 +5046,31 @@ impl Lowerer {
                 let temp_idx = ctx.locals.len();
                 ctx.add_local("$with_resource".to_string(), resource_ty, Mutability::Immutable);
 
-                // Call __enter__
+                // Call __enter__. Peel nested Pointer layers and fall back to
+                // resource_ty when unknown or VOID.
+                let mut enter_owner = resource_ty;
+                while let Some(HirType::Pointer { inner, .. }) = self.module.types.get(enter_owner) {
+                    enter_owner = *inner;
+                }
+                let enter_ty = match self.module.types.get(enter_owner) {
+                    Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) => {
+                        let bare = name.rsplit('.').next().unwrap_or(name);
+                        self.method_return_types
+                            .get(&format!("{name}.__enter__"))
+                            .or_else(|| self.method_return_types.get(&format!("{bare}.__enter__")))
+                            .copied()
+                            .filter(|&ty| ty != TypeId::VOID)
+                            .unwrap_or(resource_ty)
+                    }
+                    _ => {
+                        let looked_up = self.method_return_type_marking_guess(enter_owner, "__enter__");
+                        if looked_up == TypeId::ANY || looked_up == TypeId::VOID {
+                            resource_ty
+                        } else {
+                            looked_up
+                        }
+                    }
+                };
                 let enter_call = HirExpr {
                     kind: HirExprKind::MethodCall {
                         receiver: Box::new(HirExpr {
@@ -3854,7 +5082,7 @@ impl Lowerer {
                         dispatch: DispatchMode::Dynamic,
                         generic_args: vec![],
                     },
-                    ty: resource_ty, // __enter__ returns self or similar type
+                    ty: enter_ty,
                 };
 
                 let mut stmts = vec![HirStmt::Let {
@@ -3866,10 +5094,10 @@ impl Lowerer {
                 // Optional binding: with resource as name
                 if let Some(name) = &with_stmt.name {
                     let name_idx = ctx.locals.len();
-                    ctx.add_local(name.clone(), resource_ty, Mutability::Immutable);
+                    ctx.add_local(name.clone(), enter_ty, Mutability::Immutable);
                     stmts.push(HirStmt::Let {
                         local_index: name_idx,
-                        ty: resource_ty,
+                        ty: enter_ty,
                         value: Some(enter_call),
                     });
                 } else {
@@ -4286,7 +5514,7 @@ impl Lowerer {
     fn optional_reference_payload_inner(&self, subject_ty: TypeId) -> Option<TypeId> {
         let inner = self.module.types.optional_inner(subject_ty)?;
         match self.module.types.get(inner) {
-            Some(HirType::Array { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
+            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
                 Some(inner)
             }
             _ => None,
@@ -4333,7 +5561,7 @@ impl Lowerer {
             return Some(inner);
         }
         match self.module.types.get(inner) {
-            Some(HirType::Array { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
+            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
                 Some(inner)
             }
             _ => None,
@@ -5584,10 +6812,44 @@ impl Lowerer {
         subject_idx: usize,
         subject_ty: TypeId,
         pattern: &Pattern,
+        was_exists_check: bool,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         self.check_enum_pattern_arity(pattern, subject_ty)?;
+        let is_plain_scalar = matches!(
+            subject_ty,
+            TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+                | TypeId::BOOL
+                | TypeId::CHAR
+        );
         if matches!(pattern, Pattern::Identifier(_) | Pattern::MutIdentifier(_)) {
+            if was_exists_check {
+                if is_plain_scalar {
+                    return Ok(HirExpr {
+                        kind: HirExprKind::Bool(true),
+                        ty: TypeId::BOOL,
+                    });
+                }
+                return Ok(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_is_present".to_string(),
+                        args: vec![HirExpr {
+                            kind: HirExprKind::Local(subject_idx),
+                            ty: subject_ty,
+                        }],
+                    },
+                    ty: TypeId::BOOL,
+                });
+            }
             return Ok(HirExpr {
                 kind: HirExprKind::BuiltinCall {
                     name: "rt_is_some".to_string(),
@@ -5599,7 +6861,211 @@ impl Lowerer {
                 ty: TypeId::BOOL,
             });
         }
-        self.lower_pattern_condition_stmt(subject_idx, subject_ty, pattern, ctx)
+        let pat_cond = self.lower_pattern_condition_stmt(subject_idx, subject_ty, pattern, ctx)?;
+        if was_exists_check && !is_plain_scalar {
+            let present = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_present".to_string(),
+                    args: vec![HirExpr {
+                        kind: HirExprKind::Local(subject_idx),
+                        ty: subject_ty,
+                    }],
+                },
+                ty: TypeId::BOOL,
+            };
+            return Ok(HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(present),
+                    right: Box::new(pat_cond),
+                },
+                ty: TypeId::BOOL,
+            });
+        }
+        Ok(pat_cond)
+    }
+
+    /// Lower a non-nil `Pattern::Literal` condition, guarding with `rt_is_some`
+    /// and unwrapping one Option layer via `rt_unwrap_or_self` when the subject
+    /// is an optional (`T?` or `Option<T>`).
+    ///
+    /// Without this, comparing an `i64?`/`u8?`/`bool?`/`text?` subject directly
+    /// against a literal compares the raw tagged word: absent `nil` (raw
+    /// sentinel 3) matched `case 3:`, while `Some(3)` missed it.
+    pub(crate) fn lower_non_nil_literal_pattern_condition(
+        &mut self,
+        subject_ref: HirExpr,
+        subject_ty: TypeId,
+        lit_expr: &Expr,
+        lit_hir: HirExpr,
+    ) -> LowerResult<HirExpr> {
+        // E-MATCH-LITERAL-KIND: refuse literal arm of another kind (or
+        // out-of-range narrow integer) over plain or optional subject.
+        crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
+            lit_expr,
+            subject_ty,
+            &self.module.types,
+            self.current_function_name.as_deref(),
+        )?;
+
+        let (cmp_subject, cmp_ty, guard_some) = if self.is_option_type(subject_ty) {
+            let inner_ty = self
+                .option_payload(subject_ty)
+                .or_else(|| self.optional_enum_payload_inner(subject_ty))
+                .unwrap_or(lit_hir.ty);
+            let unwrap_ty = if inner_ty == TypeId::ANY { lit_hir.ty } else { inner_ty };
+            let unwrapped = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![subject_ref.clone()],
+                },
+                ty: unwrap_ty,
+            };
+            let is_some = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_some".to_string(),
+                    args: vec![subject_ref],
+                },
+                ty: TypeId::BOOL,
+            };
+            (unwrapped, unwrap_ty, Some(is_some))
+        } else {
+            (subject_ref, subject_ty, None)
+        };
+
+        // Check if subject or literal is a string type - use rt_string_eq for string comparison.
+        // Also check CHAR and ANY since string indexing returns single-char strings
+        // and the literal may be a string (e.g., char literals like '(' are strings).
+        let is_string = cmp_ty == TypeId::STRING
+            || cmp_ty == TypeId::CHAR
+            || matches!(self.module.types.get(cmp_ty), Some(HirType::String | HirType::Char))
+            || lit_hir.ty == TypeId::STRING
+            || lit_hir.ty == TypeId::CHAR
+            || (cmp_ty == TypeId::ANY && matches!(lit_hir.kind, HirExprKind::String(_)));
+
+        let eq_expr = if is_string {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_string_eq".to_string(),
+                    args: vec![cmp_subject, lit_hir],
+                },
+                ty: TypeId::BOOL,
+            }
+        } else {
+            HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(cmp_subject),
+                    right: Box::new(lit_hir),
+                },
+                ty: TypeId::BOOL,
+            }
+        };
+
+        Ok(match guard_some {
+            Some(is_some) => HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(is_some),
+                    right: Box::new(eq_expr),
+                },
+                ty: TypeId::BOOL,
+            },
+            None => eq_expr,
+        })
+    }
+
+    /// Lower a `Pattern::Range` condition, guarding with `rt_is_some` and
+    /// unwrapping one Option layer when the subject is optional (`T?` or
+    /// `Option<T>`).
+    pub(crate) fn lower_range_pattern_condition(
+        &mut self,
+        subject_ref: HirExpr,
+        subject_ty: TypeId,
+        start: &Expr,
+        end: &Expr,
+        inclusive: bool,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
+            start,
+            subject_ty,
+            &self.module.types,
+            self.current_function_name.as_deref(),
+        )?;
+        crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
+            end,
+            subject_ty,
+            &self.module.types,
+            self.current_function_name.as_deref(),
+        )?;
+        let start_hir = self.lower_expr(start, ctx)?;
+        let end_hir = self.lower_expr(end, ctx)?;
+
+        let (cmp_subject, guard_some) = if self.is_option_type(subject_ty) {
+            let inner_ty = self
+                .option_payload(subject_ty)
+                .or_else(|| self.optional_enum_payload_inner(subject_ty))
+                .unwrap_or(start_hir.ty);
+            let unwrap_ty = if inner_ty == TypeId::ANY { start_hir.ty } else { inner_ty };
+            let unwrapped = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![subject_ref.clone()],
+                },
+                ty: unwrap_ty,
+            };
+            let is_some = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_some".to_string(),
+                    args: vec![subject_ref],
+                },
+                ty: TypeId::BOOL,
+            };
+            (unwrapped, Some(is_some))
+        } else {
+            (subject_ref, None)
+        };
+
+        let gte_start = HirExpr {
+            kind: HirExprKind::Binary {
+                op: BinOp::GtEq,
+                left: Box::new(cmp_subject.clone()),
+                right: Box::new(start_hir),
+            },
+            ty: TypeId::BOOL,
+        };
+
+        let end_op = if inclusive { BinOp::LtEq } else { BinOp::Lt };
+        let lte_end = HirExpr {
+            kind: HirExprKind::Binary {
+                op: end_op,
+                left: Box::new(cmp_subject),
+                right: Box::new(end_hir),
+            },
+            ty: TypeId::BOOL,
+        };
+
+        let in_range = HirExpr {
+            kind: HirExprKind::Binary {
+                op: BinOp::And,
+                left: Box::new(gte_start),
+                right: Box::new(lte_end),
+            },
+            ty: TypeId::BOOL,
+        };
+
+        Ok(match guard_some {
+            Some(is_some) => HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(is_some),
+                    right: Box::new(in_range),
+                },
+                ty: TypeId::BOOL,
+            },
+            None => in_range,
+        })
     }
 
     /// Generate a condition expression for pattern matching
@@ -5648,31 +7114,39 @@ impl Lowerer {
                         },
                         ty: TypeId::BOOL,
                     })
+                } else if ctx.lookup(name).is_none()
+                    && self.resolve_match_const_pattern(name).is_some()
+                {
+                    // Known module constant (e.g. `val NET_SEND: u32 = 2`):
+                    // compare against the constant instead of binding a new variable.
+                    // Bug: seed_match_arm_named_constant_takes_every_value_2026-12-25
+                    let (const_sym, const_ty) = self.resolve_match_const_pattern(name).unwrap();
+                    Ok(self.match_const_eq_expr(subject_ref, const_sym, const_ty))
                 } else if self.bare_case_name_is_certainly_not_a_binding(subject_ty, name) {
                     // See doc/08_tracking/bug/case_bare_ident_is_irrefutable_binding_2026-08-01.md
-                    //
-                    // The subject IS a known enum, its variant list IS known and
-                    // non-empty, and `name` is NOT one of its variants but IS
-                    // spelled as a type/variant/const (Capitalized or
-                    // SCREAMING_SNAKE). Simple's convention is lowercase =
-                    // binding, so this can never have been an intended binder.
-                    // Falling through to `Bool(true)` here is what made the arm
-                    // an irrefutable binding that swallows every later arm --
-                    // including `case _:` -- with no diagnostic at all.
-                    //
-                    // Deliberately narrow: a lowercase `case other:` is a real
-                    // binding and is untouched, and a subject whose type is not
-                    // a resolved enum (the `match opcode: case WS_OPCODE_TEXT:`
-                    // const shape) is NOT reported here, because this seam
-                    // cannot tell a const pattern from a binder without const
-                    // resolution. Under-reporting is correct; a false positive
-                    // would reject valid code.
                     Err(LowerError::Unsupported(format!(
                         "`case {name}:` is not a variant of the matched enum, so it is an \
                          irrefutable BINDING that matches every remaining value and makes \
                          every later arm (including `case _:`) unreachable. Use a qualified \
                          variant (`case Enum.{name}:`), or a lowercase name if a binding was \
                          really intended."
+                    )))
+                } else if !matches!(
+                    self.module.types.get(subject_ty),
+                    Some(HirType::Enum { variants, .. }) if variants.is_empty()
+                ) && crate::pattern_case_naming::case_name_is_spelled_like_a_variant(name)
+                {
+                    // Capitalized / SCREAMING_SNAKE arm name that is neither a
+                    // variant of the matched enum nor a known module constant:
+                    // refuse instead of silently turning it into an irrefutable
+                    // binding that swallows every subsequent arm.
+                    // Bug: seed_match_arm_named_constant_takes_every_value_2026-12-25
+                    Err(LowerError::Unsupported(format!(
+                        "`case {name}:` is not a known constant or variant, so it would be an \
+                         irrefutable BINDING that matches every remaining value and makes \
+                         every later arm (including `case _:`) unreachable. Declare `{name}` \
+                         as a module constant (`val`/`const`), qualify an enum variant, or \
+                         use a lowercase name if a binding was really intended."
                     )))
                 } else {
                     // Plain binding - always matches
@@ -5716,10 +7190,11 @@ impl Lowerer {
                         });
                     }
                     let diag_file = self.body_diagnostic_file();
-                    crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                    crate::hir::lower::option_pattern_shape_diag::report_if_never_option_for_type_id(
                         None,
                         "nil",
-                        self.module.types.get(subject_ty),
+                        subject_ty,
+                        &self.module.types,
                         "statement form",
                         crate::hir::lower::option_pattern_shape_diag::DiagLocation {
                             file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),
@@ -5737,33 +7212,9 @@ impl Lowerer {
                     });
                 }
 
-                // Compare subject == literal
+                // Compare subject == literal (unwrapping Option<T> when subject is optional).
                 let lit_hir = self.lower_expr(lit_expr, ctx)?;
-
-                // Check if subject is a string type - use rt_string_eq for string comparison
-                let is_string =
-                    subject_ty == TypeId::STRING || matches!(self.module.types.get(subject_ty), Some(HirType::String));
-
-                if is_string {
-                    // Use builtin string equality for string comparison
-                    Ok(HirExpr {
-                        kind: HirExprKind::BuiltinCall {
-                            name: "rt_string_eq".to_string(),
-                            args: vec![subject_ref, lit_hir],
-                        },
-                        ty: TypeId::BOOL,
-                    })
-                } else {
-                    // Use standard comparison for other types
-                    Ok(HirExpr {
-                        kind: HirExprKind::Binary {
-                            op: BinOp::Eq,
-                            left: Box::new(subject_ref),
-                            right: Box::new(lit_hir),
-                        },
-                        ty: TypeId::BOOL,
-                    })
-                }
+                self.lower_non_nil_literal_pattern_condition(subject_ref, subject_ty, lit_expr, lit_hir)
             }
             Pattern::Or(patterns) => {
                 // Any of the patterns match: p1 || p2 || p3 ...
@@ -5789,37 +7240,7 @@ impl Lowerer {
                 Ok(result)
             }
             Pattern::Range { start, end, inclusive } => {
-                // subject >= start && subject <= end (or < end if not inclusive)
-                let start_hir = self.lower_expr(start, ctx)?;
-                let end_hir = self.lower_expr(end, ctx)?;
-
-                let gte_start = HirExpr {
-                    kind: HirExprKind::Binary {
-                        op: BinOp::GtEq,
-                        left: Box::new(subject_ref.clone()),
-                        right: Box::new(start_hir),
-                    },
-                    ty: TypeId::BOOL,
-                };
-
-                let end_op = if *inclusive { BinOp::LtEq } else { BinOp::Lt };
-                let lte_end = HirExpr {
-                    kind: HirExprKind::Binary {
-                        op: end_op,
-                        left: Box::new(subject_ref),
-                        right: Box::new(end_hir),
-                    },
-                    ty: TypeId::BOOL,
-                };
-
-                Ok(HirExpr {
-                    kind: HirExprKind::Binary {
-                        op: BinOp::And,
-                        left: Box::new(gte_start),
-                        right: Box::new(lte_end),
-                    },
-                    ty: TypeId::BOOL,
-                })
+                self.lower_range_pattern_condition(subject_ref, subject_ty, start, end, *inclusive, ctx)
             }
             Pattern::MutIdentifier(_) | Pattern::MoveIdentifier(_) | Pattern::Rest => Ok(HirExpr {
                 kind: HirExprKind::Bool(true),
@@ -5864,16 +7285,24 @@ impl Lowerer {
                 Ok(self.named_struct_pattern_condition(&subject_ref, &name, &fields, ctx))
             }
             Pattern::Enum { name: pattern_enum, variant, .. } => {
-                // Warn-only, DEFAULT OFF for Ok/Err; error by default for Some/None.
+                crate::hir::lower::option_pattern_shape_diag::check_hir_match_pattern_literal_kind(
+                    pattern,
+                    subject_ty,
+                    &self.module.types,
+                    self.current_function_name.as_deref(),
+                )?;
+                // Error by default for both Some/None on non-Option and Ok/Err on
+                // provably non-Result (`SIMPLE_DIAG_OPTION_PATTERN_SHAPE` overrides Ok/Err).
                 // This is the statement-form half of the JIT's pattern decision --
                 // proved by instrumentation to be the only site reached for
                 // `match x: case Some(v)` and for `if val Some(v) = x`. See
                 // hir/lower/option_pattern_shape_diag.rs.
                 let diag_file = self.body_diagnostic_file();
-                crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
+                crate::hir::lower::option_pattern_shape_diag::report_if_never_option_for_type_id(
                     Some(pattern_enum.as_str()),
                     variant,
-                    self.module.types.get(subject_ty),
+                    subject_ty,
+                    &self.module.types,
                     "statement form",
                     crate::hir::lower::option_pattern_shape_diag::DiagLocation {
                         file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),
@@ -6366,7 +7795,7 @@ impl Lowerer {
                 let is_user_val = !mutability.is_mutable() && !name.starts_with('$') && !name.starts_with("__");
                 let local_idx = ctx.add_local(name, elem_ty, mutability);
                 if is_user_val {
-                    ctx.immutable_val_locals.insert(local_idx);
+                    ctx.initialized_val_locals.insert(local_idx);
                 }
                 stmts.push(HirStmt::Let {
                     local_index: local_idx,
@@ -6920,7 +8349,17 @@ impl Lowerer {
             }
 
             "before_each" => {
-                // For now, just execute the block inline (simplified)
+                // The block is lowered in place and so runs once, where it is
+                // written, and a failed expectation in it is cleared by the next
+                // example. Record it: the JIT run lane hands the spec to the
+                // interpreter (or stops under SIMPLE_JIT_STRICT_ALL) instead.
+                // doc/08_tracking/bug/db/seed_jit_spec_entry_before_each_failure_is_not_counted_2026-12-24.sdn
+                // Only the spec library's own env-gated `_dir_prevention_init`
+                // hooks are exempt; any other hook (even inside
+                // `src/lib/**/spec.spl`) is recorded.
+                if !self.in_spec_library_dir_prevention_init() {
+                    crate::hir::lower::record_dropped_unsupported_expr("before_each hook");
+                }
                 if !args.is_empty() {
                     let mut stmts = Vec::new();
                     self.lower_bdd_body(&args[0].value, &mut stmts, ctx)?;
@@ -6932,12 +8371,53 @@ impl Lowerer {
             }
 
             "after_each" => {
-                // For now, skip after_each (simplified)
+                // Not lowered at all; see before_each.
+                if !self.in_spec_library_dir_prevention_init() {
+                    crate::hir::lower::record_dropped_unsupported_expr("after_each hook");
+                }
+                Ok(Some(vec![]))
+            }
+
+            "before_all" => {
+                // Not run under the JIT spec harness, so a failing expectation
+                // in before_all would report false green. Record it as dropped
+                // so SIMPLE_JIT_SPEC_ENTRY hands the spec to the interpreter
+                // (or stops under SIMPLE_JIT_STRICT_ALL).
+                // seed_jit_spec_entry_library_hook_and_after_all_failures_pass_2026-12-24
+                crate::hir::lower::record_dropped_unsupported_expr("before_all hook");
+                if !args.is_empty() {
+                    let mut stmts = Vec::new();
+                    self.lower_bdd_body(&args[0].value, &mut stmts, ctx)?;
+                    if !stmts.is_empty() {
+                        return Ok(Some(stmts));
+                    }
+                }
+                Ok(None)
+            }
+
+            "after_all" => {
+                // Lowered describe blocks do not drain after_all_hooks, so a
+                // failing after_all would report false green. Record as dropped.
+                // seed_jit_spec_entry_library_hook_and_after_all_failures_pass_2026-12-24
+                crate::hir::lower::record_dropped_unsupported_expr("after_all hook");
                 Ok(Some(vec![]))
             }
 
             _ => Ok(None),
         }
+    }
+
+    /// Only the spec library's own env-gated `_dir_prevention_init` hook
+    /// registration is exempt; any other hook in `src/lib/**/spec.spl` is
+    /// recorded so a failing hook cannot produce a false green verdict.
+    fn in_spec_library_dir_prevention_init(&self) -> bool {
+        let file = self.body_diagnostic_file().replace('\\', "/");
+        if !(file.contains("src/lib/") && file.ends_with("/spec.spl")) {
+            return false;
+        }
+        self.current_function_name.as_deref().is_some_and(|name| {
+            name == "_dir_prevention_init" || name.ends_with("__dir_prevention_init")
+        })
     }
 
     /// Extract and lower the body of a BDD block (describe/it/before_each).
@@ -7393,6 +8873,36 @@ mod optional_bool_binding_tests {
             _ => None,
         }).expect("guard body returns the declared method result");
         assert_eq!(call.ty, TypeId::STRING, "custom Measure.len return signature is preserved");
+    }
+
+    // Bug: seed_if_val_dict_contains_key_bool_mistyped_2026-12-24 (shard
+    // doc/08_tracking/bug/db/). A Dict bound by `if val` from a call returning
+    // `Dict<K, V>?` must be typed as the Dict, so `contains_key` is a BOOL
+    // dict membership test (rt_contains -> raw bool), not an untyped
+    // `Option.contains_key` whose result printed as nil / a raw word.
+    #[test]
+    fn if_val_binds_dict_from_optional_call_and_contains_key_is_bool() {
+        let source = "fn some_dict() -> Dict<text, i64>?:\n    nil\n\nfn inspect() -> bool:\n    if val od = some_dict():\n        return od.contains_key(\"b\")\n    false\n";
+        let ast = Parser::new(source).parse().expect("optional dict call fixture parses");
+        let module = lower(&ast).expect("optional dict call fixture lowers");
+        let function = module.functions.iter().find(|function| function.name == "inspect")
+            .expect("inspect function exists");
+        let binding = function.locals.iter().find(|local| local.name == "od")
+            .expect("if-val binding exists");
+        assert!(
+            matches!(module.types.get(binding.ty), Some(crate::hir::types::HirType::Dict { .. })),
+            "if-val over Dict? call binds the Dict payload, got {:?}",
+            module.types.get(binding.ty)
+        );
+        let then_block = function.body.iter().find_map(|stmt| match stmt {
+            crate::hir::types::HirStmt::If { then_block, .. } => Some(then_block),
+            _ => None,
+        }).expect("optional payload must remain nested under its presence guard");
+        let call = then_block.iter().find_map(|stmt| match stmt {
+            crate::hir::types::HirStmt::Return(Some(expr)) => Some(expr),
+            _ => None,
+        }).expect("guard body returns contains_key");
+        assert_eq!(call.ty, TypeId::BOOL, "Dict.contains_key on the bound payload is a bool");
     }
 
     #[test]

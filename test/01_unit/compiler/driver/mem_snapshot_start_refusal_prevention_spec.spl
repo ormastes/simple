@@ -1,0 +1,79 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_mem_snapshot.spl 80%
+"""
+# Prevention invariants for SIMPLE_MEM_SNAPSHOT_FILE start refusal and EEXIST reporting
+
+Prevention spec for `native_build_snapshot_file_refused_at_link_2026-12-23`:
+ensures unsafe paths (directories, trailing slashes, `..` traversal, missing
+parents, existing files) are refused before any shard compile begins, and that
+both `mem_snapshot_open_checked_v1` and `driver_phase_profile_open_checked_v1`
+normalize existing-file failures to `-2` across every runtime provider.
+"""
+
+# @tag:unit
+# @tag:compiler
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_delete, file_exists}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, env_get_nullable, env_set, getpid, time_now_unix_micros}
+use compiler.driver.driver_mem_snapshot.{
+    mem_snapshot_start_refusal_v1,
+    mem_snapshot_open_checked_v1,
+    mem_snapshot_format_open_error,
+    mem_snapshot_owner_v1}
+use compiler.driver.driver_log_helpers.{driver_phase_profile_open_checked_v1}
+
+extern fn rt_mem_snapshot_close(fd: i64) -> bool
+
+fn _refusal_for(path: text) -> text:
+    val prior = env_get_nullable("SIMPLE_MEM_SNAPSHOT_FILE")
+    val _set = env_set("SIMPLE_MEM_SNAPSHOT_FILE", path)
+    val answer = mem_snapshot_start_refusal_v1()
+    val _old = env_set("SIMPLE_MEM_SNAPSHOT_FILE", prior ?? "")
+    answer
+
+fn _snap_tmp(tag: text) -> text:
+    val d = "build/test_tmp/mem_snap_prev_{tag}_{getpid()}_{time_now_unix_micros()}"
+    expect(dir_create_all(d)).to_equal(true)
+    d
+
+describe "SIMPLE_MEM_SNAPSHOT_FILE start refusal and provider normalization prevention":
+    it "refuses existing directories, trailing slashes, and dotdot paths before compiling":
+        val dir = _snap_tmp("unsafe")
+        val dir_refusal = _refusal_for(dir)
+        expect(dir_refusal).to_contain("cannot open/unsafe path")
+        val slash_refusal = _refusal_for(dir + "/")
+        expect(slash_refusal).to_contain("cannot open/unsafe path")
+        val dotdot_refusal = _refusal_for(dir + "/../escape.log")
+        expect(dotdot_refusal).to_contain("cannot open/unsafe path")
+        expect(file_exists(dir + "/../escape.log")).to_equal(false)
+
+    it "normalizes existing-file open failure to -2 across providers in mem_snapshot_open_checked_v1":
+        val dir = _snap_tmp("open_checked")
+        val taken = dir + "/taken.log"
+        expect(file_write(taken, "existing\n")).to_equal(true)
+        expect(mem_snapshot_open_checked_v1(taken)).to_equal(-2)
+        expect(mem_snapshot_open_checked_v1("")).to_equal(-1)
+        expect(mem_snapshot_open_checked_v1(dir + "/no-such-parent/out.log")).to_equal(-1)
+        val fresh = dir + "/fresh.log"
+        val fd = mem_snapshot_open_checked_v1(fresh)
+        expect(fd >= 0).to_equal(true)
+        expect(rt_mem_snapshot_close(fd)).to_equal(true)
+        expect(file_exists(fresh)).to_equal(true)
+        val _rm = file_delete(fresh)
+
+    it "normalizes existing-file open failure to -2 in driver_phase_profile_open_checked_v1":
+        val dir = _snap_tmp("phase_profile")
+        val taken = dir + "/phase.log"
+        expect(file_write(taken, "existing phase\n")).to_equal(true)
+        expect(driver_phase_profile_open_checked_v1(taken)).to_equal(-2)
+        expect(driver_phase_profile_open_checked_v1("")).to_equal(-1)
+        expect(driver_phase_profile_open_checked_v1(dir + "/no-such-parent/phase.log")).to_equal(-1)
+
+    it "preserves distinct error diagnostics and single-owner shard policy":
+        expect(mem_snapshot_format_open_error("/tmp/a.log", -2)).to_contain("already exists (O_EXCL)")
+        expect(mem_snapshot_format_open_error("/tmp/a.log", -1)).to_contain("cannot open/unsafe path")
+        expect(mem_snapshot_owner_v1(false, false)).to_equal(true)
+        expect(mem_snapshot_owner_v1(true, false)).to_equal(false)
+        expect(mem_snapshot_owner_v1(false, true)).to_equal(false)
+        expect(mem_snapshot_owner_v1(true, true)).to_equal(false)

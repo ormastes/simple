@@ -29,7 +29,52 @@ connection loop (so dispatch stays deterministic for tests).
 """
 
 use std.io.types.{IoError, IoErrorKind}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.text_bytes.{text_to_bytes}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val REDIS_MAX_FRAME_BYTES: i64 = 1048576
+val REDIS_MAX_INLINE_BYTES: i64 = 65536
+val REDIS_MAX_ARRAY_ARGS: i64 = 1024
+val REDIS_MAX_BULK_BYTES: i64 = 524288
+val REDIS_DEFAULT_MAX_KEYS: i64 = 65536
+val REDIS_DEFAULT_MAX_CLIENTS: i64 = 128
+val REDIS_DEFAULT_READ_TIMEOUT_MS: i64 = 30000
+val REDIS_DEFAULT_IDLE_TIMEOUT_MS: i64 = 300000
+val REDIS_AUTH_MAX_FAILURES: i64 = 6
+val _REDIS_INIT_SLOTS: i64 = 128
+
+struct RedisDispatchResult:
+    """Result of dispatching one command inside a client session."""
+    reply: text
+    authed: bool
+    auth_failures: i64
+    should_close: bool
+
+fn _redis_hash_key(key: text) -> i64:
+    var h = 2166136261 & 2147483647
+    for b in key.bytes():
+        h = ((h ^ b.to_i64()) * 16777619) & 2147483647
+    h
+
+fn _redis_empty_slots(count: i64) -> [i64]:
+    var slots: [i64] = []
+    var i = 0
+    while i < count:
+        slots.push(0)
+        i = i + 1
+    slots
+
+fn _redis_ct_eq_bytes(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var diff = 0
+    var i = 0
+    while i < a.len():
+        diff = diff | (a[i].to_i64() ^ b[i].to_i64())
+        i = i + 1
+    diff == 0
 
 # ============================================================================
 # In-memory store (array-of-parallel-fields, mutated via me-methods only)
@@ -43,29 +88,120 @@ use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 class RedisServer:
     """RESP key/value server: store + command dispatcher.
 
-    The store is three parallel arrays. `now_seconds` is the clock the
-    dispatcher uses for TTL math; the accept loop refreshes it each request,
-    while tests set it explicitly for determinism.
+    The store keeps three parallel arrays plus an open-addressed `[i64]` hash
+    index (`key_slots` / `key_hashes`) for O(1) average lookup without relying
+    on native Dict representations. `now_seconds` is the clock the dispatcher
+    uses for TTL math; the accept loop refreshes it each request, while tests
+    set it explicitly for determinism.
     """
     skeys: [text]
     svals: [text]
     sexp: [i64]
+    key_hashes: [i64]
+    key_slots: [i64]
     now_seconds: i64
+    max_keys: i64
+    max_clients: i64
+    active_clients: i64
+    read_timeout_ms: i64
+    idle_timeout_ms: i64
+    auth_required: bool
+    auth_max_failures: i64
+    requirepass_digest: [u8]
 
     static fn create() -> RedisServer:
         """Create an empty server with the store initialized."""
-        RedisServer(skeys: [], svals: [], sexp: [], now_seconds: 0)
+        RedisServer(
+            skeys: [],
+            svals: [],
+            sexp: [],
+            key_hashes: [],
+            key_slots: _redis_empty_slots(_REDIS_INIT_SLOTS),
+            now_seconds: 0,
+            max_keys: REDIS_DEFAULT_MAX_KEYS,
+            max_clients: REDIS_DEFAULT_MAX_CLIENTS,
+            active_clients: 0,
+            read_timeout_ms: REDIS_DEFAULT_READ_TIMEOUT_MS,
+            idle_timeout_ms: REDIS_DEFAULT_IDLE_TIMEOUT_MS,
+            auth_required: false,
+            auth_max_failures: REDIS_AUTH_MAX_FAILURES,
+            requirepass_digest: []
+        )
+
+    me set_requirepass(mut secret: [u8]):
+        """Configure REQUIREPASS by storing only SHA-256(secret) and wiping secret in place."""
+        self.requirepass_digest = sha256_bytes(secret)
+        self.auth_required = true
+        val _wiped = secure_zero_u8_slots(secret)
+
+    fn check_auth(mut candidate: [u8]) -> bool:
+        """Constant-time check against requirepass_digest; wipes candidate in place."""
+        val digest = sha256_bytes(candidate)
+        val _wiped = secure_zero_u8_slots(candidate)
+        if not self.auth_required:
+            return true
+        _redis_ct_eq_bytes(digest, self.requirepass_digest)
+
+    me set_max_keys(limit: i64):
+        """Set upper bound on stored keys (<= 0 disables the cap)."""
+        self.max_keys = limit
+
+    me set_max_clients(limit: i64):
+        """Set upper bound on concurrent client sessions."""
+        if limit > 0:
+            self.max_clients = limit
+
+    # --- open-addressed [i64] hash index primitives ---
+
+    me _ensure_index_capacity():
+        val needed = (self.skeys.len() + 1) * 2
+        if self.key_slots.len() >= needed:
+            return
+        var next_len = if self.key_slots.len() < _REDIS_INIT_SLOTS: _REDIS_INIT_SLOTS else: self.key_slots.len() * 2
+        while next_len < needed:
+            next_len = next_len * 2
+        self.key_slots = _redis_empty_slots(next_len)
+        val mask = next_len - 1
+        var idx = 0
+        while idx < self.skeys.len():
+            var pos = self.key_hashes[idx] & mask
+            while self.key_slots[pos] != 0:
+                pos = (pos + 1) & mask
+            self.key_slots[pos] = idx + 1
+            idx = idx + 1
+
+    fn _find_slot(key: text, hash: i64) -> i64:
+        val mask = self.key_slots.len() - 1
+        var pos = hash & mask
+        while self.key_slots[pos] != 0:
+            val entry = self.key_slots[pos] - 1
+            if self.key_hashes[entry] == hash and self.skeys[entry] == key:
+                return pos
+            pos = (pos + 1) & mask
+        pos
+
+    me _index_remove_slot(hole_start: i64):
+        val mask = self.key_slots.len() - 1
+        var hole = hole_start
+        var pos = (hole + 1) & mask
+        while self.key_slots[pos] != 0:
+            val entry = self.key_slots[pos] - 1
+            val home = self.key_hashes[entry] & mask
+            if ((pos - home) & mask) >= ((pos - hole) & mask):
+                self.key_slots[hole] = self.key_slots[pos]
+                hole = pos
+            pos = (pos + 1) & mask
+        self.key_slots[hole] = 0
 
     # --- store primitives (me-methods) ---
 
     fn find_index(key: text) -> i64:
         """Return index of key, or -1 if absent. Does NOT expire."""
-        var i = 0
-        while i < self.skeys.len():
-            if self.skeys[i] == key:
-                return i
-            i = i + 1
-        -1
+        if self.key_slots.len() == 0:
+            return -1
+        val h = _redis_hash_key(key)
+        val pos = self._find_slot(key, h)
+        self.key_slots[pos] - 1
 
     me purge_if_expired(key: text) -> bool:
         """Lazily drop key if its deadline has passed. Returns true if removed."""
@@ -79,31 +215,43 @@ class RedisServer:
         false
 
     me remove_at(idx: i64):
-        """Remove the entry at idx from all three parallel arrays."""
-        # The supported command surface never exposes storage order. Keep the
-        # three parallel fields aligned by moving the tail entry into the hole
-        # and truncating once, instead of allocating and copying three complete
-        # arrays for every DEL or lazy-expiry purge. Lookup remains O(n), but
-        # removal is O(1) with no entry-proportional temporary memory.
+        """Remove the entry at idx from all parallel arrays and update the hash index."""
         val last = self.skeys.len().to_i64() - 1
+        val idx_slot = self._find_slot(self.skeys[idx], self.key_hashes[idx])
+        self._index_remove_slot(idx_slot)
         if idx != last:
-            self.skeys[idx] = self.skeys[last]
+            val last_key = self.skeys[last]
+            val last_hash = self.key_hashes[last]
+            val last_slot = self._find_slot(last_key, last_hash)
+            self.skeys[idx] = last_key
             self.svals[idx] = self.svals[last]
             self.sexp[idx] = self.sexp[last]
+            self.key_hashes[idx] = last_hash
+            self.key_slots[last_slot] = idx + 1
         self.skeys.pop()
         self.svals.pop()
         self.sexp.pop()
+        self.key_hashes.pop()
 
-    me set_value(key: text, value: text):
-        """Set key=value, clearing any prior expiry (SET semantics)."""
+    me set_value(key: text, value: text) -> bool:
+        """Set key=value, clearing any prior expiry. Returns false if max_keys reached."""
         val idx = self.find_index(key)
         if idx >= 0:
             self.svals[idx] = value
             self.sexp[idx] = -1
-        else:
-            self.skeys.push(key)
-            self.svals.push(value)
-            self.sexp.push(-1)
+            return true
+        if self.max_keys > 0 and self.skeys.len().to_i64() >= self.max_keys:
+            return false
+        self._ensure_index_capacity()
+        val h = _redis_hash_key(key)
+        val new_idx = self.skeys.len().to_i64()
+        val slot = self._find_slot(key, h)
+        self.skeys.push(key)
+        self.svals.push(value)
+        self.sexp.push(-1)
+        self.key_hashes.push(h)
+        self.key_slots[slot] = new_idx + 1
+        true
 
     me get_value(key: text) -> Option<text>:
         """Get value, applying lazy expiry first."""
@@ -128,13 +276,12 @@ class RedisServer:
         1
 
     me incr_key(key: text) -> Result<i64, text>:
-        """INCR: parse current as int, add 1, store back. Err on non-int."""
+        """INCR: parse current as int, add 1, store back. Err on non-int or full store."""
         self.purge_if_expired(key)
         val idx = self.find_index(key)
         if idx < 0:
-            self.skeys.push(key)
-            self.svals.push("1")
-            self.sexp.push(-1)
+            if not self.set_value(key, "1"):
+                return Err("max number of keys reached")
             return Ok(1)
         val cur = match parse_i64(self.svals[idx]):
             case Some(v): v
@@ -171,16 +318,49 @@ class RedisServer:
         self.skeys = []
         self.svals = []
         self.sexp = []
+        self.key_hashes = []
+        self.key_slots = _redis_empty_slots(_REDIS_INIT_SLOTS)
 
     # --- command dispatch (returns the encoded RESP reply bytes) ---
+
+    me dispatch_session(args: [text], authed: bool, auth_failures: i64) -> RedisDispatchResult:
+        """Dispatch one command with session authentication state."""
+        if args.len() == 0:
+            return RedisDispatchResult(reply: resp_error("ERR empty command"), authed: authed, auth_failures: auth_failures, should_close: false)
+        val cmd = ascii_upper(args[0])
+        if cmd == "QUIT":
+            return RedisDispatchResult(reply: resp_status("OK"), authed: authed, auth_failures: auth_failures, should_close: true)
+        if cmd == "AUTH":
+            if not self.auth_required:
+                return RedisDispatchResult(reply: resp_error("ERR Client sent AUTH, but no password is set"), authed: authed, auth_failures: auth_failures, should_close: false)
+            if args.len() != 2:
+                return RedisDispatchResult(reply: resp_error("ERR wrong number of arguments for 'auth'"), authed: authed, auth_failures: auth_failures, should_close: false)
+            var candidate = text_to_bytes(args[1])
+            if self.check_auth(candidate):
+                return RedisDispatchResult(reply: resp_status("OK"), authed: true, auth_failures: 0, should_close: false)
+            val next_fails = auth_failures + 1
+            return RedisDispatchResult(
+                reply: resp_error("WRONGPASS invalid username-password pair or user is disabled."),
+                authed: authed,
+                auth_failures: next_fails,
+                should_close: next_fails >= self.auth_max_failures
+            )
+        if self.auth_required and not authed:
+            return RedisDispatchResult(reply: resp_error("NOAUTH Authentication required."), authed: false, auth_failures: auth_failures, should_close: false)
+        RedisDispatchResult(reply: self._dispatch_authed(args), authed: authed, auth_failures: auth_failures, should_close: false)
 
     me dispatch(args: [text]) -> text:
         """Dispatch one parsed command (array of args) to a RESP reply.
 
-        Returns the encoded RESP reply text ready to write to the socket. QUIT
-        and unknown commands still return a valid RESP frame. (Reply text is
-        ASCII-clean RESP framing; binary values round-trip as UTF-8 text.)
+        Fails closed with -NOAUTH when REQUIREPASS is configured.
         """
+        if self.auth_required:
+            if args.len() > 0 and ascii_upper(args[0]) == "QUIT":
+                return resp_status("OK")
+            return resp_error("NOAUTH Authentication required.")
+        self._dispatch_authed(args)
+
+    me _dispatch_authed(args: [text]) -> text:
         if args.len() == 0:
             return resp_error("ERR empty command")
         val cmd = ascii_upper(args[0])
@@ -198,7 +378,8 @@ class RedisServer:
         if cmd == "SET":
             if args.len() < 3:
                 return resp_error("ERR wrong number of arguments for 'set'")
-            self.set_value(args[1], args[2])
+            if not self.set_value(args[1], args[2]):
+                return resp_error("ERR max number of keys reached")
             # Optional EX <seconds> trailer (used by redis-benchmark variants).
             if args.len() >= 5 and ascii_upper(args[3]) == "EX":
                 match parse_i64(args[4]):
@@ -290,54 +471,90 @@ class RedisServer:
     me serve_connection(stream: TcpStream):
         """Read RESP requests from one connection and write replies.
 
-        Inbound bytes are buffered as bytes and decoded only once a complete
-        RESP frame has arrived (`next_request_frame`), so a UTF-8 character
-        split across reads is never decoded half-way and invalid UTF-8 is a
-        protocol error. Drains every complete command (pipelining), retains an
-        incomplete trailing fragment for the next read, closes on QUIT/EOF.
+        Inbound bytes are appended in place to a single buffer with a moving
+        read head (no O(n^2) concatenation or per-command slicing). Frames are
+        bounded before decode, UTF-8 replies are written completely as bytes,
+        and read/idle timeouts plus max_clients protect the server.
         """
         var s = stream
+        if self.active_clients >= self.max_clients:
+            val _ignored = s.write_all(text_to_bytes(resp_error("ERR max number of clients reached")))
+            val _closed = s.close()
+            return
+        self.active_clients = self.active_clients + 1
+        val _to = s.set_read_timeout_status(self.read_timeout_ms)
         var buf: [u8] = []
+        var head: i64 = 0
+        var authed = not self.auth_required
+        var auth_failures: i64 = 0
+        var last_activity_ms: i64 = -1
         var quit = false
         while not quit:
             val chunk = unsafe(capabilities: [ffi]):
                 rt_io_tcp_read(s.fd, 16384)
             if chunk == nil or chunk!.len() == 0:
                 break
-            buf = buf + chunk!
             val now_micros = unsafe(capabilities: [ffi]):
                 rt_time_now_unix_micros()
             if now_micros < 0:
                 # Do not dispatch TTL-sensitive commands with a fabricated
                 # clock value; the existing close path releases the socket.
                 break
-            self.now_seconds = now_micros / 1000000
-            # Drain all complete commands from the buffer.
+            val now_ms = now_micros / 1000
+            if last_activity_ms >= 0 and now_ms - last_activity_ms > self.idle_timeout_ms:
+                break
+            last_activity_ms = now_ms
+            self.now_seconds = now_ms / 1000
+            val part = chunk!
+            for b in part:
+                buf.push(b)
+            if buf.len().to_i64() - head > REDIS_MAX_FRAME_BYTES:
+                val _e = s.write_all(text_to_bytes(resp_error("ERR Protocol error: request exceeds max frame size")))
+                quit = true
+                break
+            # Drain all complete commands from the buffer from `head`.
             var progressed = true
-            while progressed:
+            while progressed and not quit:
                 progressed = false
-                match next_request_frame(buf):
+                match next_request_frame_from(buf, head):
                     case Ok(Some(r)):
-                        val reply = self.dispatch(r.args)
-                        val written = unsafe(capabilities: [ffi]):
-                            rt_io_tcp_write_text(s.fd, reply)
-                        if written != reply.len():
+                        val dispatched = self.dispatch_session(r.args, authed, auth_failures)
+                        authed = dispatched.authed
+                        auth_failures = dispatched.auth_failures
+                        if s.write_all(text_to_bytes(dispatched.reply)).is_err():
                             quit = true
-                        buf = byte_slice(buf, r.consumed, buf.len())
+                        head = head + r.consumed
                         progressed = true
-                        if r.args.len() > 0 and ascii_upper(r.args[0]) == "QUIT":
+                        if dispatched.should_close:
                             quit = true
                             progressed = false
                     case Ok(None): pass
-                    case Err(_):
-                        # A complete frame that is not valid UTF-8: reply with a
-                        # protocol error and close rather than guess at text.
-                        val err_reply = resp_error("ERR Protocol error: invalid UTF-8")
-                        unsafe(capabilities: [ffi]):
-                            rt_io_tcp_write_text(s.fd, err_reply)
+                    case Err(err):
+                        val msg = if err.kind == CodecErrorKind.CapacityOverflow:
+                            resp_error("ERR Protocol error: request exceeds protocol limit")
+                        elif err.kind == CodecErrorKind.InvalidUtf8:
+                            resp_error("ERR Protocol error: invalid UTF-8")
+                        else:
+                            resp_error("ERR Protocol error: malformed request")
+                        val _e = s.write_all(text_to_bytes(msg))
                         quit = true
-        unsafe(capabilities: [ffi]):
-            rt_io_tcp_close(s.fd)
+            # Compact buffer in place only when empty or half-consumed.
+            if head == buf.len().to_i64():
+                buf.clear()
+                head = 0
+            elif head >= 4096 and head * 2 >= buf.len().to_i64():
+                val rem = buf.len().to_i64() - head
+                var i: i64 = 0
+                while i < rem:
+                    buf[i] = buf[head + i]
+                    i = i + 1
+                var drop = head
+                while drop > 0:
+                    val _p = buf.pop()
+                    drop = drop - 1
+                head = 0
+        self.active_clients = self.active_clients - 1
+        val _closed = s.close()
 
 # ============================================================================
 # Request parsing — RESP arrays of bulk strings + inline commands (text-based)
@@ -348,51 +565,83 @@ struct RequestFrame:
     args: [text]
     consumed: i64
 
-fn next_request_frame(buf: [u8]) -> Result<Option<RequestFrame>, CodecError>:
-    """Frame-first parse of one inbound command from the head of a byte buffer.
+fn _redis_frame_err(kind: CodecErrorKind, offset: i64, reason: text) -> CodecError:
+    CodecError(kind: kind, byte_offset: offset, reason: reason)
 
-    Frame boundaries are found on raw bytes and each argument is decoded only
-    once the whole RESP frame has arrived, so a UTF-8 character split across
-    TCP reads is never decoded half-way.
-    Ok(None) = need more data; Err = the complete frame is not valid UTF-8.
+fn next_request_frame(buf: [u8]) -> Result<Option<RequestFrame>, CodecError>:
+    """Frame-first parse of one inbound command from the head of a byte buffer."""
+    next_request_frame_from(buf, 0)
+
+fn next_request_frame_from(buf: [u8], offset: i64) -> Result<Option<RequestFrame>, CodecError>:
+    """Frame-first parse of one inbound command starting at `offset` (no buffer slicing).
+
+    Enforces REDIS_MAX_FRAME_BYTES, REDIS_MAX_ARRAY_ARGS, REDIS_MAX_BULK_BYTES,
+    and REDIS_MAX_INLINE_BYTES before decoding UTF-8.
+    Ok(None) = need more data; Err = protocol cap exceeded, malformed, or invalid UTF-8.
     """
-    if buf.len() == 0:
+    val avail = buf.len().to_i64() - offset
+    if avail <= 0:
         return Ok(None)
-    if buf[0] != 42:
-        var j = 0
-        while j < buf.len():
+    if avail > REDIS_MAX_FRAME_BYTES:
+        return Err(_redis_frame_err(CodecErrorKind.CapacityOverflow, offset, "frame exceeds max bytes"))
+    if buf[offset] != 42:
+        val limit = if offset + REDIS_MAX_INLINE_BYTES + 2 < buf.len().to_i64(): offset + REDIS_MAX_INLINE_BYTES + 2 else: buf.len().to_i64()
+        var j = offset
+        while j < limit:
             if buf[j] == 10:
                 var line_end = j
-                if j > 0 and buf[j - 1] == 13:
+                if j > offset and buf[j - 1] == 13:
                     line_end = j - 1
-                val line = bytes_to_text_checked(byte_slice(buf, 0, line_end))?
-                return Ok(Some(RequestFrame(args: split_ws(line), consumed: j + 1)))
+                if line_end - offset > REDIS_MAX_INLINE_BYTES:
+                    return Err(_redis_frame_err(CodecErrorKind.CapacityOverflow, offset, "inline command exceeds max length"))
+                val line = bytes_to_text_checked(byte_slice(buf, offset, line_end))?
+                return Ok(Some(RequestFrame(args: split_ws(line), consumed: j - offset + 1)))
             j = j + 1
+        if avail > REDIS_MAX_INLINE_BYTES:
+            return Err(_redis_frame_err(CodecErrorKind.CapacityOverflow, offset, "inline command exceeds max length"))
         return Ok(None)
-    val header_end = crlf_index(buf, 0)
+    val header_end = crlf_index(buf, offset)
     if header_end < 0:
+        if avail > 64:
+            return Err(_redis_frame_err(CodecErrorKind.InvalidFormat, offset, "malformed RESP array header"))
         return Ok(None)
-    val count = ascii_i64(buf, 1, header_end)
+    val count = ascii_i64(buf, offset + 1, header_end)
+    if count < 0:
+        return Err(_redis_frame_err(CodecErrorKind.InvalidFormat, offset, "invalid RESP array count"))
+    if count > REDIS_MAX_ARRAY_ARGS:
+        return Err(_redis_frame_err(CodecErrorKind.CapacityOverflow, offset, "RESP array count exceeds limit"))
     var pos = header_end + 2
     var args: [text] = []
     var idx = 0
     while idx < count:
-        if pos >= buf.len() or buf[pos] != 36:
+        if pos >= buf.len().to_i64():
             return Ok(None)
+        if buf[pos] != 36:
+            return Err(_redis_frame_err(CodecErrorKind.InvalidFormat, pos, "expected RESP bulk string prefix"))
         val len_end = crlf_index(buf, pos)
         if len_end < 0:
+            if buf.len().to_i64() - pos > 64:
+                return Err(_redis_frame_err(CodecErrorKind.InvalidFormat, pos, "malformed RESP bulk length"))
             return Ok(None)
+        if len_end == pos + 2 and buf[pos + 1] == 45 and pos + 3 < buf.len().to_i64():
+            # Allow canonical null bulk string `$-1\r\n` only when exact.
+            return Err(_redis_frame_err(CodecErrorKind.InvalidFormat, pos, "invalid negative RESP bulk length"))
         val blen = ascii_i64(buf, pos + 1, len_end)
-        pos = len_end + 2
         if blen < 0:
-            args.push("")
-        else:
-            if pos + blen + 2 > buf.len():
-                return Ok(None)
-            args.push(bytes_to_text_checked(byte_slice(buf, pos, pos + blen))?)
-            pos = pos + blen + 2
+            return Err(_redis_frame_err(CodecErrorKind.InvalidFormat, pos, "invalid RESP bulk length"))
+        if blen > REDIS_MAX_BULK_BYTES:
+            return Err(_redis_frame_err(CodecErrorKind.CapacityOverflow, pos, "RESP bulk string exceeds limit"))
+        pos = len_end + 2
+        if pos - offset + blen + 2 > REDIS_MAX_FRAME_BYTES:
+            return Err(_redis_frame_err(CodecErrorKind.CapacityOverflow, pos, "RESP frame exceeds limit"))
+        if pos + blen + 2 > buf.len().to_i64():
+            return Ok(None)
+        if buf[pos + blen] != 13 or buf[pos + blen + 1] != 10:
+            return Err(_redis_frame_err(CodecErrorKind.InvalidFormat, pos + blen, "missing CRLF after RESP bulk data"))
+        args.push(bytes_to_text_checked(byte_slice(buf, pos, pos + blen))?)
+        pos = pos + blen + 2
         idx = idx + 1
-    Ok(Some(RequestFrame(args: args, consumed: pos)))
+    Ok(Some(RequestFrame(args: args, consumed: pos - offset)))
 
 fn byte_slice(buf: [u8], start: i64, end: i64) -> [u8]:
     """Copy buf[start:end]."""
@@ -413,10 +662,9 @@ fn crlf_index(buf: [u8], start: i64) -> i64:
     -1
 
 fn ascii_i64(buf: [u8], start: i64, end: i64) -> i64:
-    """Parse a non-negative ASCII decimal in buf[start:end]; -1 if negative
-    (RESP null) or malformed, matching parse_next_request's `?? -1`."""
+    """Parse a bounded non-negative ASCII decimal in buf[start:end]; -1 if malformed/overflow."""
     var i = start
-    if i >= end:
+    if i >= end or end - start > 10:
         return -1
     var n = 0
     while i < end:
@@ -565,8 +813,8 @@ fn resp_integer(n: i64) -> text:
     ":{n}\r\n"
 
 fn resp_bulk(s: text) -> text:
-    """Encode a bulk string reply: `$<len>\\r\\n<s>\\r\\n`."""
-    "${s.len()}\r\n{s}\r\n"
+    """Encode a bulk string reply: `$<byte_len>\\r\\n<s>\\r\\n`."""
+    "${s.byte_len()}\r\n{s}\r\n"
 
 fn resp_nil() -> text:
     """Encode a null bulk string reply: `$-1\\r\\n`."""
@@ -586,6 +834,6 @@ extern fn rt_io_tcp_read(fd: i64, size: i64) -> [u8]?
 extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64
 @unsafe(reason: "raw descriptor close consumes one live descriptor; false means close failed", capabilities: [ffi])
 extern fn rt_io_tcp_close(fd: i64) -> bool
-use std.common.encoding.external_text.{bytes_to_text_checked, CodecError}
+use std.common.encoding.external_text.{bytes_to_text_checked, CodecError, CodecErrorKind}
 @unsafe(reason: "raw wall-clock microsecond provider; negative i64 sentinel is failure", capabilities: [ffi])
 extern fn rt_time_now_unix_micros() -> i64

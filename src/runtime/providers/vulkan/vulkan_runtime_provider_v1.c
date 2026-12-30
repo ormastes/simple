@@ -1646,6 +1646,7 @@ static int create_device_for_index_locked(uint32_t idx) {
         (ext_enabled && rec->has_external_semaphore_fd_ext && api.get_semaphore_fd_khr != NULL &&
          api.create_semaphore != NULL && api.destroy_semaphore != NULL) ? 1 : 0;
 #else
+    (void)ext_enabled;  /* FD interop is POSIX-only */
     g_vk.supports_external_memory_fd = 0;
     g_vk.supports_external_semaphore_fd = 0;
 #endif

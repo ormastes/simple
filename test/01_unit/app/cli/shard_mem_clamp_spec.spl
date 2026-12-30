@@ -3,7 +3,9 @@ use app.cli.shard_mem_clamp.{shard_mem_available_kb, shard_mem_available_kb_from
 use app.io.env_ops.{env_get, env_set, env_unset}
 use app.cli.shard_mem_clamp.{shard_pool_enforced_tree_cap_kib_v1,
     shard_pool_enforced_kill_threshold_kib_v1, shard_pool_subtree_rss_breach_kib_v1,
-    shard_pool_cap_kb_for_v1}
+    shard_pool_cap_kb_for_v1, shard_pool_should_abort_on_failure_v1,
+    shard_pool_rss_breach_peak_kib_v1, shard_pool_rss_cap_retry_parallel_v1,
+    shard_worker_final_persist_kib_v1}
 use app.cli.shard_mem_clamp.{shard_threads_parent_cap_for, shard_threads_guarded_floor_v1}
 use app.cli.shard_mem_clamp.{shard_cgroup_v1_memory_path_from_proc, shard_cgroup_v1_limit_paths, shard_cgroup_v1_limit_kb_from_fields}
 use app.cli.shard_mem_clamp.{shard_macos_available_kb_from_vm_stat}
@@ -457,3 +459,29 @@ describe "enforced tree RSS cap and breach detection":
         expect(threshold_30g < cap_30g).to_be_true()
         expect(shard_pool_subtree_rss_breach_kib_v1(cap_30g, threshold_30g - 1)).to_equal(false)
         expect(shard_pool_subtree_rss_breach_kib_v1(cap_30g, threshold_30g)).to_equal(true)
+
+    it "aborts remaining workers on RSS-CAP even when fail_fast is false":
+        # Ordinary compile failure respects fail_fast=false (go-to-end diagnostics).
+        expect(shard_pool_should_abort_on_failure_v1(false, false, 1)).to_equal(false)
+        expect(shard_pool_should_abort_on_failure_v1(true, false, 1)).to_equal(true)
+        # RSS-CAP always aborts remaining siblings once a worker failed.
+        expect(shard_pool_should_abort_on_failure_v1(false, true, 1)).to_equal(true)
+        expect(shard_pool_should_abort_on_failure_v1(false, true, 0)).to_equal(false)
+
+    it "folds RSS-CAP victim peak into pid_peak_kib and persists even with done=0":
+        val folded = shard_pool_rss_breach_peak_kib_v1(2097152, 17033728)
+        expect(folded).to_equal(17033728)
+        expect(shard_pool_rss_breach_peak_kib_v1(17033728, 10670752)).to_equal(17033728)
+        expect(shard_worker_final_persist_kib_v1(folded, 0, folded, true, 0)).to_equal(17033728)
+        expect(shard_worker_final_persist_kib_v1(folded, 0, folded, false, 0)).to_equal(17033728)
+
+    it "retries file-worker pool once at halved parallelism after stopped RSS-CAP":
+        val rss_term = "owner=1/4@0 status=RSS-CAP exit=-2 subtree_rss_kib=17033728"
+        expect(shard_pool_rss_cap_retry_parallel_v1(4, true, rss_term, 0)).to_equal(2)
+        expect(shard_pool_rss_cap_retry_parallel_v1(3, true, rss_term, 0)).to_equal(1)
+        expect(shard_pool_rss_cap_retry_parallel_v1(2, true, rss_term, 0)).to_equal(1)
+        # No second retry, no serial retry, no retry if unstopped or non-RSS-CAP failure.
+        expect(shard_pool_rss_cap_retry_parallel_v1(4, true, rss_term, 1)).to_equal(0)
+        expect(shard_pool_rss_cap_retry_parallel_v1(1, true, rss_term, 0)).to_equal(0)
+        expect(shard_pool_rss_cap_retry_parallel_v1(4, false, rss_term, 0)).to_equal(0)
+        expect(shard_pool_rss_cap_retry_parallel_v1(4, true, "owner=0/4@0 status=CRASH exit=1", 0)).to_equal(0)

@@ -54,8 +54,8 @@ host gates because of shared MDI markup.
   `wm_browser_event_routing_status=pass`.
 - Done: `scripts/check/check-macos-gui-live-window-evidence.shs` cleanly skips
   on Linux as `requires-macos` after the shared MDI titlebar contract passes.
-- Done: `scripts/check/check-windows-native-mdi-evidence.shs` cleanly skips on
-  Linux as `requires-windows`.
+- Done: `scripts/check/check-windows-native-mdi-evidence.shs` reports
+  `ERROR — nothing was checked` on Linux as `requires-windows`.
 - Done: `find doc/06_spec -name '*_spec.spl' | wc -l` prints `0`.
 - Not done on Linux: `scripts/check/check-titlebar-cross-engine-parity.shs`
   requires macOS/WebKit and reports `WebKit capture requires macOS` on Linux.

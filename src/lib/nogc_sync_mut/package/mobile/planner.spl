@@ -190,19 +190,36 @@ pub fn resolve_dependency_closure(
     val entry_exists = file_exists(entry_path)
 
     var visited: [text] = []
+    var visited_map: Dict<text, bool> = {}
     var unresolved: [text] = []
-    var queue: [text] = [entry_module]
+    var unresolved_map: Dict<text, bool> = {}
+    var declarative_extra_assets: [text] = []
+    var queue: [text] = []
+    var queued_map: Dict<text, bool> = {}
 
-    while not queue.is_empty():
-        val current = queue[0]
-        queue = queue[1:]
-        if _list_contains(visited, current):
+    if entry_module.trim().ends_with(".ui.sdn"):
+        declarative_extra_assets.push(entry_module.trim())
+        queue.push("src/lib/common/ui/parse/sdn_tree.spl")
+        queued_map["src/lib/common/ui/parse/sdn_tree.spl"] = true
+        queue.push("src/lib/nogc_sync_mut/ui/session.spl")
+        queued_map["src/lib/nogc_sync_mut/ui/session.spl"] = true
+    else:
+        queue.push(entry_module)
+        queued_map[entry_module] = true
+
+    var q_idx = 0
+    while q_idx < queue.len():
+        val current = queue[q_idx]
+        q_idx = q_idx + 1
+        if visited_map.contains_key(current):
             continue
+        visited_map[current] = true
         visited.push(current)
 
         val current_disk = _join_path(clean_root, current)
         if not file_exists(current_disk):
-            if current != entry_module:
+            if current != entry_module and not unresolved_map.contains_key(current):
+                unresolved_map[current] = true
                 unresolved.push(current)
             continue
 
@@ -211,12 +228,25 @@ pub fn resolve_dependency_closure(
         for mod_name in imports:
             val resolved = _resolve_module_path(clean_root, mod_name)
             if resolved == "":
+                val target_label = match platform:
+                    case MobilePlatformTarget.Android: "android"
+                    case MobilePlatformTarget.Ios: "ios"
+                    case MobilePlatformTarget.Desktop: "desktop"
+                    case MobilePlatformTarget.SimpleOs: "simpleos"
+                val diag = "{current} [target={target_label}] -> missing:{mod_name}"
+                if not unresolved_map.contains_key(diag):
+                    unresolved_map[diag] = true
+                    unresolved.push(diag)
                 continue
-            if not _list_contains(visited, resolved) and not _list_contains(queue, resolved):
+            if not visited_map.contains_key(resolved) and not queued_map.contains_key(resolved):
+                queued_map[resolved] = true
                 queue.push(resolved)
 
     val backend_mods = _selected_backend_modules(platform, gui_backend)
     var assets: [text] = []
+    for dasset in declarative_extra_assets:
+        if not _list_contains(assets, dasset):
+            assets.push(dasset)
     for asset in extra_assets:
         if not _list_contains(assets, asset):
             assets.push(asset)
@@ -344,7 +374,7 @@ fn _selected_backend_modules(platform: MobilePlatformTarget, gui_backend: Mobile
             [
                 "src/lib/common/ui/embedded_runtime.spl",
                 "src/lib/nogc_sync_mut/ui/embedded_host.spl",
-                "src/app/ui.tauri/mod.spl"
+                "src/app/ui.tauri/__init__.spl"
             ]
         case MobileGuiBackendKind.PureSimpleVulkan:
             match platform:
@@ -352,8 +382,8 @@ fn _selected_backend_modules(platform: MobilePlatformTarget, gui_backend: Mobile
                     [
                         "src/lib/common/ui/embedded_runtime.spl",
                         "src/lib/common/ui/android/types.spl",
-                        "src/lib/nogc_sync_mut/gpu/vulkan_android/mod.spl",
-                        "src/lib/gc_async_mut/ui/android_vulkan_host/mod.spl"
+                        "src/lib/nogc_sync_mut/gpu/vulkan_android/__init__.spl",
+                        "src/lib/gc_async_mut/ui/android_vulkan_host.spl"
                     ]
                 case _:
                     [
@@ -366,17 +396,17 @@ fn _selected_backend_modules(platform: MobilePlatformTarget, gui_backend: Mobile
                 "src/lib/common/ui/embedded_runtime.spl",
                 "src/lib/common/ui/ios/types.spl",
                 "src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl",
-                "src/lib/gc_async_mut/ui/ios_metal_host/mod.spl"
+                "src/lib/gc_async_mut/ui/ios_metal_host.spl"
             ]
         case MobileGuiBackendKind.PureSimpleWasm:
             [
                 "src/lib/common/ui/embedded_runtime.spl",
-                "src/lib/gc_async_mut/ui/wasm_mobile_host/mod.spl"
+                "src/lib/gc_async_mut/ui/wasm_mobile_host.spl"
             ]
         case MobileGuiBackendKind.SoftwareCpu:
             [
                 "src/lib/common/ui/embedded_runtime.spl",
-                "src/lib/gc_async_mut/gpu/engine2d/backend_software.spl"
+                "src/lib/gc_async_mut/gpu/engine2d/backend_cpu.spl"
             ]
 
 fn _selected_shader_assets(gui_backend: MobileGuiBackendKind) -> [text]:
@@ -409,19 +439,31 @@ fn _extract_local_imports(content: text) -> [text]:
     out
 
 fn _resolve_module_path(project_root: text, mod_name: text) -> text:
+    if mod_name == "" or mod_name.contains("/") or mod_name.contains("\\") or mod_name.contains("\0") or mod_name.contains(".."):
+        return ""
     val rel = mod_name.replace(".", "/")
-    val direct = "src/{rel}.spl"
-    if file_exists(_join_path(project_root, direct)):
-        return direct
+    val candidates = [
+        "src/{rel}.spl",
+        "src/{rel}/__init__.spl",
+        "src/{rel}/mod.spl",
+        "src/lib/{rel}.spl",
+        "src/lib/{rel}/__init__.spl"
+    ]
+    for cand in candidates:
+        if file_exists(_join_path(project_root, cand)):
+            return cand
     if rel.starts_with("std/"):
         val sub = rel[4:]
-        val std_rel = "src/lib/{sub}.spl"
-        if file_exists(_join_path(project_root, std_rel)):
-            return std_rel
-    if rel.starts_with("app/"):
-        val app_rel = "src/{rel}.spl"
-        if file_exists(_join_path(project_root, app_rel)):
-            return app_rel
+        val std_cands = [
+            "src/lib/{sub}.spl",
+            "src/lib/{sub}/__init__.spl",
+            "src/lib/common/{sub}.spl",
+            "src/lib/nogc_sync_mut/{sub}.spl",
+            "src/lib/gc_async_mut/{sub}.spl"
+        ]
+        for cand in std_cands:
+            if file_exists(_join_path(project_root, cand)):
+                return cand
     ""
 
 fn _join_path(root: text, rel: text) -> text:
@@ -438,3 +480,88 @@ fn _list_contains(items: [text], target: text) -> bool:
         if item == target:
             return true
     false
+
+pub fn generate_declarative_mobile_entry(manifest: MobilePackageManifest, ui_sdn_path: text) -> text:
+    """Generate a minimal static Simple AOT entry point for a declarative-only
+    `.ui.sdn` application, loading its bundled UI tree into UISession and binding
+    existing declarative widget actions without platform-specific UI code."""
+    val raw_ui = if ui_sdn_path.trim() != "":
+        ui_sdn_path.trim()
+    elif manifest.application.entry.trim().ends_with(".ui.sdn"):
+        manifest.application.entry.trim()
+    else:
+        "app.ui.sdn"
+    val app_id = manifest.application.id.trim()
+    val app_name = manifest.application.name.trim()
+    val app_ver = manifest.application.version.trim()
+
+    var lines: [text] = []
+    lines.push("# Auto-generated declarative mobile static entry for {app_id} ({app_ver})")
+    lines.push(r"use common.ui.parse.sdn_tree.{build_tree_from_source}")
+    lines.push(r"use common.ui.widget.{UIEvent}")
+    lines.push(r"use std.io_runtime.{file_read}")
+    lines.push(r"use std.nogc_sync_mut.ui.session.{UISession}")
+    lines.push("")
+    lines.push("pub val BUNDLED_APP_ID: text = \"{app_id}\"")
+    lines.push("pub val BUNDLED_APP_NAME: text = \"{app_name}\"")
+    lines.push("pub val BUNDLED_APP_VERSION: text = \"{app_ver}\"")
+    lines.push("pub val BUNDLED_UI_SDN_PATH: text = \"{raw_ui}\"")
+    lines.push("")
+    lines.push("pub fn bundled_ui_sdn_path() -> text:")
+    lines.push("    BUNDLED_UI_SDN_PATH")
+    lines.push("")
+    lines.push("pub fn load_declarative_session() -> Result<UISession, text>:")
+    lines.push("    val source = file_read(BUNDLED_UI_SDN_PATH)")
+    lines.push("    if source.trim() == \"\":")
+    lines.push("        return Err(\"empty or missing bundled declarative UI: \" + BUNDLED_UI_SDN_PATH)")
+    lines.push("    val tree_res = build_tree_from_source(source)")
+    lines.push("    match tree_res:")
+    lines.push("        case Ok(tree):")
+    lines.push("            var session = UISession.new(tree.with_title(BUNDLED_APP_NAME))")
+    lines.push("            Ok(session)")
+    lines.push("        case Err(err):")
+    lines.push("            Err(err)")
+    lines.push("")
+    lines.push("pub fn dispatch_declarative_action(session: UISession, action_name: text) -> bool:")
+    lines.push("    val clean = action_name.trim()")
+    lines.push("    if clean == \"\":")
+    lines.push("        return false")
+    lines.push("    session.dispatch(UIEvent.Action(name: clean))")
+    lines.push("    true")
+    lines.push("")
+    lines.push("pub fn main() -> i64:")
+    lines.push("    match load_declarative_session():")
+    lines.push("        case Ok(_): 0")
+    lines.push("        case Err(_): 1")
+    lines.join("\n") + "\n"
+
+fn _classify_tui_forbidden_dependency(normalized_path: text) -> text:
+    if normalized_path.contains("vulkan") or normalized_path.ends_with(".spv") or normalized_path.contains("spirv"):
+        return "vulkan"
+    if normalized_path.contains("metal") or normalized_path.ends_with(".metallib") or normalized_path.contains("moltenvk"):
+        return "metal"
+    if normalized_path.contains("tauri") or normalized_path.contains("ui.tauri"):
+        return "tauri"
+    if normalized_path.contains("webview") or normalized_path.contains("electron") or normalized_path.contains("ui.browser") or normalized_path.contains("ui.web"):
+        return "webview"
+    if normalized_path.contains("/gpu/") or normalized_path.starts_with("gpu/") or normalized_path.contains("engine2d") or normalized_path.contains("spl_winit") or normalized_path.contains("winit"):
+        return "gpu"
+    ""
+
+pub fn validate_tui_only_dependency_closure(files: [text]) -> [text]:
+    """Verify Section 10 minimal build boundary: a TUI-only dependency closure
+    must not pull in any GPU, Engine2D, Vulkan, Metal, WebView, Winit, or Tauri
+    modules or shader artifacts. Returns an empty list when clean."""
+    var violations: [text] = []
+    var seen: Dict<text, bool> = {}
+    for raw_file in files:
+        val norm = raw_file.trim().to_lower().replace("\\", "/")
+        if norm == "":
+            continue
+        val category = _classify_tui_forbidden_dependency(norm)
+        if category != "":
+            val diag = "tui-forbidden-dependency[{category}]: {raw_file.trim()}"
+            if not seen.contains_key(diag):
+                seen[diag] = true
+                violations.push(diag)
+    violations

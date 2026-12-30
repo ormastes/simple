@@ -87,9 +87,28 @@ use common.ui.draw_ir_v3_backend_enums.{
 # that canonical handle-based ABI; do not duplicate declarations here.
 # ============================================================================
 
+val MAX_VULKAN_DIMENSION: i64 = 8192
+val MAX_VULKAN_BUFFER_BYTES: i64 = 268435456
+val MAX_VULKAN_SPIRV_BYTES: i64 = 16777216
+val MAX_VULKAN_VERTEX_STRIDE: i64 = 4096
+val MAX_VULKAN_DRAW_COUNT: i64 = 2147483647
+
 # ============================================================================
 # Format encoding helper — maps TextureFormat3D to a runtime integer code
 # ============================================================================
+
+fn _spirv_is_valid_optional(bytes: [u8]) -> bool:
+    if bytes.len() == 0:
+        return true
+    bytes.len() <= MAX_VULKAN_SPIRV_BYTES and (bytes.len() % 4) == 0
+
+fn _compile_spirv_if_non_empty(bytes: [u8]) -> i64:
+    if bytes.len() == 0:
+        return 0
+    if bytes.len() > MAX_VULKAN_SPIRV_BYTES or (bytes.len() % 4) != 0:
+        return -1
+    unsafe(capabilities: [ffi]):
+        rt_vulkan_compile_spirv(bytes)
 
 fn _texture_format_to_i64(format: TextureFormat3D) -> i64:
     match format:
@@ -259,7 +278,10 @@ impl RhiBackend3D for VulkanRenderBackend3D:
 
     fn init(self, width: i64, height: i64) -> bool:
         unsafe(capabilities: [ffi]):
-            if width <= 0 or height <= 0 or width > 8192 or height > 8192:
+            if self.initialized:
+                self.blocker_reason = "vulkan-already-initialized"
+                return false
+            if width <= 0 or height <= 0 or width > MAX_VULKAN_DIMENSION or height > MAX_VULKAN_DIMENSION:
                 self.blocker_reason = "vulkan-frame-dimensions-out-of-range"
                 return false
             self.width = width
@@ -308,17 +330,34 @@ impl RhiBackend3D for VulkanRenderBackend3D:
 
     fn create_pipeline(self, desc: PipelineDesc3D) -> PipelineHandle:
         unsafe(capabilities: [ffi]):
-            val vs = rt_vulkan_compile_spirv(desc.vertex_shader_spirv)
-            val fs = rt_vulkan_compile_spirv(desc.fragment_shader_spirv)
-            val native = rt_vulkan_create_graphics_pipeline(
-                self.device_handle, vs, fs, self.render_pass_handle,
-                desc.vertex_stride, desc.depth_test, desc.depth_write,
-                desc.cull_back_faces, desc.blend_mode, desc.topology
-            )
-            if vs > 0:
-                self.shader_native.push(vs)
-            if fs > 0:
-                self.shader_native.push(fs)
+            if desc.vertex_stride <= 0 or desc.vertex_stride > MAX_VULKAN_VERTEX_STRIDE:
+                self.blocker_reason = "vulkan-vertex-stride-out-of-range"
+                return PipelineHandle(id: 0)
+            if not _spirv_is_valid_optional(desc.vertex_shader_spirv) or not _spirv_is_valid_optional(desc.fragment_shader_spirv):
+                self.blocker_reason = "vulkan-spirv-invalid"
+                return PipelineHandle(id: 0)
+            var vs: i64 = 0
+            var fs: i64 = 0
+            var native: i64 = 0
+            if self.device_handle > 0 and self.render_pass_handle > 0:
+                vs = _compile_spirv_if_non_empty(desc.vertex_shader_spirv)
+                fs = _compile_spirv_if_non_empty(desc.fragment_shader_spirv)
+                if (desc.vertex_shader_spirv.len() > 0 and vs <= 0) or (desc.fragment_shader_spirv.len() > 0 and fs <= 0):
+                    if vs > 0:
+                        rt_vulkan_destroy_shader(vs)
+                    if fs > 0:
+                        rt_vulkan_destroy_shader(fs)
+                    self.blocker_reason = "vulkan-shader-compile-failed"
+                    return PipelineHandle(id: 0)
+                native = rt_vulkan_create_graphics_pipeline(
+                    self.device_handle, vs, fs, self.render_pass_handle,
+                    desc.vertex_stride, desc.depth_test, desc.depth_write,
+                    desc.cull_back_faces, desc.blend_mode, desc.topology
+                )
+                if vs > 0:
+                    self.shader_native.push(vs)
+                if fs > 0:
+                    self.shader_native.push(fs)
             val id = self.next_id
             self.next_id = self.next_id + 1
             self.pipeline_ids.push(id)
@@ -327,7 +366,7 @@ impl RhiBackend3D for VulkanRenderBackend3D:
 
     fn create_vertex_buffer(self, byte_count: i64) -> BufferHandle:
         unsafe(capabilities: [ffi]):
-            if byte_count <= 0 or byte_count > 268435456:
+            if byte_count <= 0 or byte_count > MAX_VULKAN_BUFFER_BYTES:
                 self.blocker_reason = "vulkan-buffer-size-out-of-range"
                 return BufferHandle(id: 0)
             # 0x43 = vertex | transfer_dst | transfer_src (rt_vulkan ABI bits)
@@ -343,7 +382,7 @@ impl RhiBackend3D for VulkanRenderBackend3D:
 
     fn create_index_buffer(self, byte_count: i64) -> BufferHandle:
         unsafe(capabilities: [ffi]):
-            if byte_count <= 0 or byte_count > 268435456:
+            if byte_count <= 0 or byte_count > MAX_VULKAN_BUFFER_BYTES:
                 self.blocker_reason = "vulkan-buffer-size-out-of-range"
                 return BufferHandle(id: 0)
             # 0x23 = index | transfer_dst | transfer_src (rt_vulkan ABI bits)
@@ -359,7 +398,7 @@ impl RhiBackend3D for VulkanRenderBackend3D:
 
     fn create_uniform_buffer(self, byte_count: i64) -> BufferHandle:
         unsafe(capabilities: [ffi]):
-            if byte_count <= 0 or byte_count > 268435456:
+            if byte_count <= 0 or byte_count > MAX_VULKAN_BUFFER_BYTES:
                 self.blocker_reason = "vulkan-buffer-size-out-of-range"
                 return BufferHandle(id: 0)
             # 0x12 = uniform | transfer_dst (rt_vulkan ABI bits)
@@ -374,15 +413,21 @@ impl RhiBackend3D for VulkanRenderBackend3D:
 
     fn upload_buffer(self, buf: BufferHandle, data: [u8], offset: i64):
         unsafe(capabilities: [ffi]):
-            val native = _find_buffer_native(self.buffer_ids, self.buffer_native, buf.id)
-            if native <= 0 or offset < 0:
+            val data_len = data.len()
+            if buf.id <= 0 or offset < 0 or data_len > MAX_VULKAN_BUFFER_BYTES or offset > MAX_VULKAN_BUFFER_BYTES - data_len:
                 self.blocker_reason = "vulkan-buffer-upload-out-of-range"
+                return
+            val native = _find_buffer_native(self.buffer_ids, self.buffer_native, buf.id)
+            if native <= 0:
+                self.blocker_reason = "vulkan-buffer-upload-out-of-range"
+                return
+            if data_len == 0:
                 return
             rt_vulkan_copy_to_buffer(native, data, offset)
 
     fn create_texture(self, width: i64, height: i64, format: TextureFormat3D) -> TextureHandle:
         unsafe(capabilities: [ffi]):
-            if width <= 0 or height <= 0 or width > 8192 or height > 8192:
+            if width <= 0 or height <= 0 or width > MAX_VULKAN_DIMENSION or height > MAX_VULKAN_DIMENSION:
                 self.blocker_reason = "vulkan-texture-dimensions-out-of-range"
                 return TextureHandle(id: 0)
             val fmt = _texture_format_to_i64(format)
@@ -404,7 +449,10 @@ impl RhiBackend3D for VulkanRenderBackend3D:
                 self.texture_ids.push(bad_id)
                 self.texture_native.push(0)
                 return TextureHandle(id: bad_id)
-            val native = rt_vulkan_create_image(self.device_handle, width, height, fmt, usage)
+            val native = if self.device_handle > 0:
+                rt_vulkan_create_image(self.device_handle, width, height, fmt, usage)
+            else:
+                0
             val id = self.next_id
             self.next_id = self.next_id + 1
             self.texture_ids.push(id)
@@ -413,6 +461,9 @@ impl RhiBackend3D for VulkanRenderBackend3D:
 
     fn upload_texture(self, tex: TextureHandle, data: [u8]):
         unsafe(capabilities: [ffi]):
+            if tex.id <= 0 or data.len() == 0 or data.len() > MAX_VULKAN_BUFFER_BYTES:
+                self.blocker_reason = "vulkan-texture-upload-out-of-range"
+                return
             val native = _find_texture_native(self.texture_ids, self.texture_native, tex.id)
             if native <= 0:
                 self.blocker_reason = "vulkan-texture-upload-invalid-handle"
@@ -425,12 +476,13 @@ impl RhiBackend3D for VulkanRenderBackend3D:
             if self.completion_unknown:
                 self.blocker_reason = "graphics-submission-completion-unknown"
                 self.command_handle = 0
+                self.recording_blocked = true
             else:
                 if self.command_handle > 0:
                     rt_vulkan_discard_graphics_command(self.command_handle)
                 self.command_handle = if self.initialized: rt_vulkan_begin_graphics() else: 0
+                self.recording_blocked = false
             self.base_submit_ok = false
-            self.recording_blocked = false
             self.last_fence_handle = 0
             self.last_fence_waited = false
             self.last_fence_destroyed = false
@@ -447,14 +499,15 @@ impl RhiBackend3D for VulkanRenderBackend3D:
             val color_native = _find_texture_native(self.texture_ids, self.texture_native, color_tex.id)
             val depth_native = _find_texture_native(self.texture_ids, self.texture_native, depth_tex.id)
             var framebuffer = _find_framebuffer_native(self.framebuffer_texture_ids, self.framebuffer_depth_texture_ids, self.framebuffer_native, color_tex.id, depth_tex.id)
-            if framebuffer <= 0 and self.initialized:
+            var created_fb = false
+            if framebuffer <= 0 and self.initialized and color_native > 0 and self.width > 0 and self.height > 0 and (depth_tex.id <= 0 or depth_native > 0):
                 framebuffer = rt_vulkan_create_framebuffer(self.device_handle, self.render_pass_handle, color_native, depth_native, self.width, self.height)
-            if framebuffer > 0:
-                if _find_framebuffer_native(self.framebuffer_texture_ids, self.framebuffer_depth_texture_ids, self.framebuffer_native, color_tex.id, depth_tex.id) <= 0:
-                    self.framebuffer_texture_ids.push(color_tex.id)
-                    self.framebuffer_depth_texture_ids.push(depth_tex.id)
-                    self.framebuffer_native.push(framebuffer)
-            else:
+                created_fb = framebuffer > 0
+            if created_fb:
+                self.framebuffer_texture_ids.push(color_tex.id)
+                self.framebuffer_depth_texture_ids.push(depth_tex.id)
+                self.framebuffer_native.push(framebuffer)
+            elif framebuffer <= 0:
                 self.blocker_reason = "framebuffer-create-failed"
                 self.recording_blocked = true
             self.last_color_image = color_native
@@ -493,6 +546,10 @@ impl RhiBackend3D for VulkanRenderBackend3D:
         self.cmds.push(cmd)
 
     fn draw_indexed(self, rph: RenderPassHandle, index_count: i64, base_vertex: i64):
+        if index_count <= 0 or index_count > MAX_VULKAN_DRAW_COUNT or base_vertex < 0:
+            self.blocker_reason = "vulkan-draw-count-out-of-range"
+            self.recording_blocked = true
+            return
         val cmd = vk_cmd3d_draw_indexed(index_count, base_vertex)
         self.cmds.push(cmd)
 
@@ -514,24 +571,24 @@ impl RhiBackend3D for VulkanRenderBackend3D:
             while (i < self.cmds.len() and commands_ok):
                 val cmd = self.cmds[i]
                 if cmd.kind == VulkanCommand3DKind.BeginRenderPass:
-                    commands_ok = commands_ok and rt_vulkan_begin_render_pass_gfx(
+                    commands_ok = commands_ok and cmd.color_image > 0 and rt_vulkan_begin_render_pass_gfx(
                         self.command_handle, self.render_pass_handle, cmd.color_image,
                         0.0, 0.0, 0.0, 0.0
                     )
                     commands_ok = commands_ok and rt_vulkan_set_viewport(self.command_handle, 0.0, 0.0, self.width as f64, self.height as f64)
                     commands_ok = commands_ok and rt_vulkan_set_scissor(self.command_handle, 0, 0, self.width, self.height)
-                    pass_open = true
+                    pass_open = commands_ok
                 elif cmd.kind == VulkanCommand3DKind.SetPipeline:
-                    commands_ok = commands_ok and rt_vulkan_bind_graphics_pipeline(self.command_handle, cmd.pipeline_id)
+                    commands_ok = commands_ok and cmd.pipeline_id > 0 and rt_vulkan_bind_graphics_pipeline(self.command_handle, cmd.pipeline_id)
                 elif cmd.kind == VulkanCommand3DKind.BindVertexBuffer:
-                    commands_ok = commands_ok and rt_vulkan_bind_vertex_buffer(self.command_handle, cmd.buffer_id)
+                    commands_ok = commands_ok and cmd.buffer_id > 0 and rt_vulkan_bind_vertex_buffer(self.command_handle, cmd.buffer_id)
                 elif cmd.kind == VulkanCommand3DKind.BindIndexBuffer:
-                    commands_ok = commands_ok and rt_vulkan_bind_index_buffer(self.command_handle, cmd.buffer_id)
+                    commands_ok = commands_ok and cmd.buffer_id > 0 and rt_vulkan_bind_index_buffer(self.command_handle, cmd.buffer_id)
                 elif cmd.kind == VulkanCommand3DKind.BindTexture:
                     commands_ok = false
                     self.blocker_reason = "texture-descriptor-layout-unavailable"
                 elif cmd.kind == VulkanCommand3DKind.BindFontTexture:
-                    val bound = rt_vulkan_bind_font_texture(
+                    val bound = cmd.pipeline_id > 0 and cmd.image_id > 0 and cmd.buffer_id > 0 and rt_vulkan_bind_font_texture(
                         self.command_handle, cmd.pipeline_id, cmd.image_id, cmd.buffer_id
                     )
                     commands_ok = commands_ok and bound
@@ -541,9 +598,9 @@ impl RhiBackend3D for VulkanRenderBackend3D:
                     commands_ok = false
                     self.blocker_reason = "graphics-uniform-descriptor-layout-unavailable"
                 elif cmd.kind == VulkanCommand3DKind.DrawIndexed:
-                    commands_ok = commands_ok and rt_vulkan_draw_indexed(self.command_handle, cmd.index_count)
+                    commands_ok = commands_ok and cmd.index_count > 0 and cmd.index_count <= MAX_VULKAN_DRAW_COUNT and rt_vulkan_draw_indexed(self.command_handle, cmd.index_count)
                 elif cmd.kind == VulkanCommand3DKind.Draw:
-                    val drawn = cmd.index_count > 0 and rt_vulkan_draw(self.command_handle, cmd.index_count)
+                    val drawn = cmd.index_count > 0 and cmd.index_count <= MAX_VULKAN_DRAW_COUNT and rt_vulkan_draw(self.command_handle, cmd.index_count)
                     commands_ok = commands_ok and drawn
                     if drawn:
                         self.font_draw_count = self.font_draw_count + cmd.index_count
@@ -574,7 +631,9 @@ impl RhiBackend3D for VulkanRenderBackend3D:
             if self.base_submit_ok:
                 self.last_readback_pixels = self._capture_last_color_rgba8()
                 self.last_readback_bytes = self.last_readback_pixels.len()
-                if self.last_readback_bytes == self.width * self.height * 4:
+                if (self.width > 0 and self.height > 0 and
+                    self.width <= MAX_VULKAN_DIMENSION and self.height <= MAX_VULKAN_DIMENSION and
+                    self.last_readback_bytes == self.width * self.height * 4):
                     self.last_readback_image = self.last_color_image
             self.command_handle = 0
 
@@ -593,15 +652,18 @@ impl RhiBackend3D for VulkanRenderBackend3D:
                 self.command_handle = 0
             var i: i64 = 0
             while i < self.framebuffer_native.len():
-                rt_vulkan_destroy_framebuffer(self.framebuffer_native[i])
+                if self.framebuffer_native[i] > 0:
+                    rt_vulkan_destroy_framebuffer(self.framebuffer_native[i])
                 i = i + 1
             i = 0
             while i < self.pipeline_native.len():
-                rt_vulkan_destroy_graphics_pipeline(self.pipeline_native[i])
+                if self.pipeline_native[i] > 0:
+                    rt_vulkan_destroy_graphics_pipeline(self.pipeline_native[i])
                 i = i + 1
             i = 0
             while i < self.shader_native.len():
-                rt_vulkan_destroy_shader(self.shader_native[i])
+                if self.shader_native[i] > 0:
+                    rt_vulkan_destroy_shader(self.shader_native[i])
                 i = i + 1
             i = 0
             while i < self.buffer_native.len():
@@ -610,7 +672,8 @@ impl RhiBackend3D for VulkanRenderBackend3D:
                 i = i + 1
             i = 0
             while i < self.texture_native.len():
-                rt_vulkan_destroy_image(self.texture_native[i])
+                if self.texture_native[i] > 0:
+                    rt_vulkan_destroy_image(self.texture_native[i])
                 i = i + 1
             if self.sampler_handle > 0:
                 rt_vulkan_destroy_sampler(self.sampler_handle)
@@ -635,6 +698,15 @@ impl RhiBackend3D for VulkanRenderBackend3D:
             self.last_submitted_command_handle = 0
             self.last_color_image = 0
             self.last_readback_image = 0
+            self.last_fence_handle = 0
+            self.last_fence_waited = false
+            self.last_fence_destroyed = false
+            self.last_readback_bytes = 0
+            self.last_readback_pixels = []
+            self.base_submit_ok = false
+            self.recording_blocked = false
+            self.font_binding_submitted = false
+            self.font_draw_count = 0
             self.next_id = 1
             self.width = 0
             self.height = 0
@@ -650,16 +722,23 @@ impl VulkanRenderBackend3D:
 
     me upload_buffer_checked(buf: BufferHandle, data: [u8], offset: i64) -> bool:
         unsafe(capabilities: [ffi]):
+            val data_len = data.len()
+            if buf.id <= 0 or offset < 0 or data_len == 0 or data_len > MAX_VULKAN_BUFFER_BYTES or offset > MAX_VULKAN_BUFFER_BYTES - data_len:
+                return false
             val native = _find_buffer_native(self.buffer_ids, self.buffer_native, buf.id)
             native > 0 and rt_vulkan_copy_to_buffer(native, data, offset)
 
     me upload_texture_checked(tex: TextureHandle, data: [u8]) -> bool:
         unsafe(capabilities: [ffi]):
+            if tex.id <= 0 or data.len() == 0 or data.len() > MAX_VULKAN_BUFFER_BYTES:
+                return false
             val native = _find_texture_native(self.texture_ids, self.texture_native, tex.id)
             native > 0 and rt_vulkan_copy_to_image(native, data)
 
     me destroy_buffer(buf: BufferHandle):
         unsafe(capabilities: [ffi]):
+            if buf.id <= 0:
+                return
             var i: i64 = 0
             while i < self.buffer_ids.len():
                 if self.buffer_ids[i] == buf.id and self.buffer_native[i] > 0:
@@ -670,15 +749,29 @@ impl VulkanRenderBackend3D:
 
     me create_font_pipeline(vertex_shader_spirv: [u8], fragment_shader_spirv: [u8]) -> PipelineHandle:
         unsafe(capabilities: [ffi]):
-            val vs = rt_vulkan_compile_spirv(vertex_shader_spirv)
-            val fs = rt_vulkan_compile_spirv(fragment_shader_spirv)
-            val native = rt_vulkan_create_font_graphics_pipeline(
-                self.device_handle, vs, fs, self.render_pass_handle
-            )
-            if vs > 0:
-                self.shader_native.push(vs)
-            if fs > 0:
-                self.shader_native.push(fs)
+            if not _spirv_is_valid_optional(vertex_shader_spirv) or not _spirv_is_valid_optional(fragment_shader_spirv):
+                self.blocker_reason = "vulkan-spirv-invalid"
+                return PipelineHandle(id: 0)
+            var vs: i64 = 0
+            var fs: i64 = 0
+            var native: i64 = 0
+            if self.device_handle > 0 and self.render_pass_handle > 0:
+                vs = _compile_spirv_if_non_empty(vertex_shader_spirv)
+                fs = _compile_spirv_if_non_empty(fragment_shader_spirv)
+                if (vertex_shader_spirv.len() > 0 and vs <= 0) or (fragment_shader_spirv.len() > 0 and fs <= 0):
+                    if vs > 0:
+                        rt_vulkan_destroy_shader(vs)
+                    if fs > 0:
+                        rt_vulkan_destroy_shader(fs)
+                    self.blocker_reason = "vulkan-shader-compile-failed"
+                    return PipelineHandle(id: 0)
+                native = rt_vulkan_create_font_graphics_pipeline(
+                    self.device_handle, vs, fs, self.render_pass_handle
+                )
+                if vs > 0:
+                    self.shader_native.push(vs)
+                if fs > 0:
+                    self.shader_native.push(fs)
             val id = self.next_id
             self.next_id = self.next_id + 1
             self.pipeline_ids.push(id)
@@ -687,15 +780,29 @@ impl VulkanRenderBackend3D:
 
     me create_font_world_pipeline(vertex_shader_spirv: [u8], fragment_shader_spirv: [u8]) -> PipelineHandle:
         unsafe(capabilities: [ffi]):
-            val vs = rt_vulkan_compile_spirv(vertex_shader_spirv)
-            val fs = rt_vulkan_compile_spirv(fragment_shader_spirv)
-            val native = rt_vulkan_create_font_world_graphics_pipeline(
-                self.device_handle, vs, fs, self.render_pass_handle
-            )
-            if vs > 0:
-                self.shader_native.push(vs)
-            if fs > 0:
-                self.shader_native.push(fs)
+            if not _spirv_is_valid_optional(vertex_shader_spirv) or not _spirv_is_valid_optional(fragment_shader_spirv):
+                self.blocker_reason = "vulkan-spirv-invalid"
+                return PipelineHandle(id: 0)
+            var vs: i64 = 0
+            var fs: i64 = 0
+            var native: i64 = 0
+            if self.device_handle > 0 and self.render_pass_handle > 0:
+                vs = _compile_spirv_if_non_empty(vertex_shader_spirv)
+                fs = _compile_spirv_if_non_empty(fragment_shader_spirv)
+                if (vertex_shader_spirv.len() > 0 and vs <= 0) or (fragment_shader_spirv.len() > 0 and fs <= 0):
+                    if vs > 0:
+                        rt_vulkan_destroy_shader(vs)
+                    if fs > 0:
+                        rt_vulkan_destroy_shader(fs)
+                    self.blocker_reason = "vulkan-shader-compile-failed"
+                    return PipelineHandle(id: 0)
+                native = rt_vulkan_create_font_world_graphics_pipeline(
+                    self.device_handle, vs, fs, self.render_pass_handle
+                )
+                if vs > 0:
+                    self.shader_native.push(vs)
+                if fs > 0:
+                    self.shader_native.push(fs)
             val id = self.next_id
             self.next_id = self.next_id + 1
             self.pipeline_ids.push(id)
@@ -708,11 +815,17 @@ impl VulkanRenderBackend3D:
         self.cmds.push(vk_cmd3d_bind_font_texture(pipeline_native, image_native, self.sampler_handle))
 
     me draw_font_vertices(rph: RenderPassHandle, vertex_count: i64):
+        if vertex_count <= 0 or vertex_count > MAX_VULKAN_DRAW_COUNT:
+            self.blocker_reason = "vulkan-draw-count-out-of-range"
+            self.recording_blocked = true
+            return
         self.cmds.push(vk_cmd3d_draw(vertex_count))
 
     fn _capture_last_color_rgba8() -> [u8]:
         unsafe(capabilities: [ffi]):
-            if not self.base_submit_ok or self.last_color_image <= 0:
+            if (not self.base_submit_ok or self.last_color_image <= 0 or
+                self.width <= 0 or self.height <= 0 or
+                self.width > MAX_VULKAN_DIMENSION or self.height > MAX_VULKAN_DIMENSION):
                 return []
             val byte_count = self.width * self.height * 4
             var pixels: [u8] = []
@@ -736,7 +849,11 @@ impl VulkanRenderBackend3D:
     me device_evidence() -> VulkanBackend3DDeviceEvidence:
         val readback_bytes = self.last_readback_pixels.len()
         self.last_readback_bytes = readback_bytes
-        val expected_bytes = self.width * self.height * 4
+        val expected_bytes = if (self.width > 0 and self.height > 0 and
+            self.width <= MAX_VULKAN_DIMENSION and self.height <= MAX_VULKAN_DIMENSION):
+            self.width * self.height * 4
+        else:
+            0
         val readback_ready = (self.last_submitted_command_handle > 0 and
             self.last_readback_image > 0 and self.last_readback_image == self.last_color_image and
             expected_bytes > 0 and readback_bytes == expected_bytes)

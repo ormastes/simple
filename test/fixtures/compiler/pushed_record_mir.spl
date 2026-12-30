@@ -1,0 +1,65 @@
+# How the compiler lowers a read of a record from an array that starts empty.
+# Used by the specs of layoutglyph_struct_array_i64_field_tag_shift_readback_2026-07-20.
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLowering.module_lowering.*
+
+val _RECORD = "class Rec:\n    codepoint: i64\n    x: i64\n\nfn run() -> i64:\n"
+val _PUSH = "    arr.push(Rec(codepoint: 83, x: 5))\n"
+
+fn _lower(array: text, body: text) -> (MirModule?, text):
+    val source = _RECORD + "    {array}\n" + _PUSH + body
+    val name = "pushed_record"
+    val path = name + ".spl"
+    val ast = parse_full_frontend(source, path, name, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules[name] = ast
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: path, content: source, module_name: name)]).unwrap()
+    var names = hirlowering_for_module(path, surfaces)
+    val hir = names.lower_module(ast)
+    if names.errors.len() > 0: return (None, names.errors[0].message)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    var prescan: Dict<text, HirModule> = {}
+    prescan[name] = hir
+    lowering.prescan_module_struct_names(prescan, name)
+    val mir = lowering.lower_module(hir, [hir])
+    if lowering.errors.len() > 0: return (None, lowering.errors[0].message)
+    (Some(mir), "")
+
+fn field_reads(array: text, body: text) -> text:
+    """For each field read, in order: `element` when its record is the word that the
+    array gave, else the instruction that changed that word first. `array` declares `arr`, `body` goes on
+    after `arr` holds one record."""
+    val (lowered, problem) = _lower(array, body)
+    if lowered.is_none(): return "not lowered: " + problem
+    var origin: Dict<i64, text> = {}
+    var reads: [text] = []
+    for f in mir_module_functions_sorted(lowered.unwrap()):
+        for block in f.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(dest, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                if dest.is_some(): origin[dest.unwrap().id] = if name == "rt_array_get": "element" else: name
+                            case _: ()
+                    case MirInstKind.Copy(dest, src): origin[dest.id] = origin.get(src.id) ?? "?"
+                    case MirInstKind.BinOp(dest, _, _, _): origin[dest.id] = "arithmetic"
+                    case MirInstKind.Cast(dest, _, _): origin[dest.id] = "cast"
+                    case MirInstKind.GetField(_, base, _):
+                        match base.kind:
+                            case MirOperandKind.Copy(local) | MirOperandKind.Move(local): reads.push(origin.get(local.id) ?? "?")
+                            case _: reads.push("?")
+                    case _: ()
+    reads.join(" ")

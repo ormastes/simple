@@ -75,7 +75,15 @@ fn erased_receiver_bind_diag_enabled() -> bool {
 pub(crate) fn is_enum_helper_method_name(method: &str) -> bool {
     matches!(
         method,
-        "unwrap" | "unwrap_or" | "unwrap_err" | "expect" | "is_some" | "is_none" | "is_ok" | "is_err"
+        "unwrap"
+            | "unwrap_or"
+            | "unwrap_or_else"
+            | "unwrap_err"
+            | "expect"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
     )
 }
 
@@ -1348,16 +1356,28 @@ pub(crate) fn compile_struct_init<M: Module>(
     vtable_data_id: Option<cranelift_module::DataId>,
     struct_name: Option<&str>,
 ) {
-    let ptr = if let (false, Some(name), true) = (
-        ctx.baremetal,
-        struct_name,
-        ctx.runtime_funcs.contains_key("rt_struct_alloc_typed"),
-    ) {
-        let alloc_size = struct_size.max(8) as i64;
-        let size_val = builder.ins().iconst(types::I64, alloc_size);
+    let is_val_struct = struct_name
+        .is_some_and(|name| crate::codegen::shared::is_value_struct_name(ctx.type_value_kinds, name));
+    let emit_typed = !ctx.baremetal
+        && ctx.runtime_funcs.contains_key("rt_struct_alloc_typed")
+        && (is_val_struct
+            || (struct_name.is_some() && (ctx.jit_runtime_errors || ctx.module_tests_struct_types)));
+    let ptr = if emit_typed {
+        let alloc_size = struct_size.max(8) as u64;
+        let packed_size = if is_val_struct {
+            crate::codegen::shared::pack_value_struct_alloc_size(
+                alloc_size,
+                vtable_data_id.is_some(),
+                field_types,
+                Some(ctx.type_registry),
+            )
+        } else {
+            alloc_size as i64
+        };
+        let size_val = builder.ins().iconst(types::I64, packed_size);
         let type_id_val = builder
             .ins()
-            .iconst(types::I64, crate::codegen::shared::struct_runtime_type_id(name));
+            .iconst(types::I64, crate::codegen::shared::struct_alloc_flags(struct_name, is_val_struct));
         call_runtime_2(ctx, builder, "rt_struct_alloc_typed", size_val, type_id_val)
     } else {
         let size_val = builder.ins().iconst(types::I64, struct_size as i64);
@@ -1475,14 +1495,22 @@ fn emit_aggregate_block_copy<M: Module>(
     let alloc_bytes = i64::from(words) * 8;
 
     let size_val = builder.ins().iconst(types::I64, alloc_bytes);
-    let new_ptr = if let (false, Some(name), true) = (
-        ctx.baremetal,
-        type_name,
-        ctx.runtime_funcs.contains_key("rt_struct_alloc_typed"),
-    ) {
-        let type_id_val = builder
-            .ins()
-            .iconst(types::I64, crate::codegen::shared::struct_runtime_type_id(name));
+    let new_ptr = if !ctx.baremetal && ctx.runtime_funcs.contains_key("rt_struct_alloc_typed") {
+        let type_id_val = if let Some(name) = type_name {
+            builder
+                .ins()
+                .iconst(types::I64, crate::codegen::shared::struct_alloc_flags(Some(name), true))
+        } else if ctx.runtime_funcs.contains_key("rt_struct_type_id") {
+            let src_nominal = call_runtime_1(ctx, builder, "rt_struct_type_id", src_tagged);
+            let hdr = builder
+                .ins()
+                .iconst(types::I64, crate::codegen::shared::RT_BASIC_STRUCT_HEADER as i64);
+            builder.ins().bor(src_nominal, hdr)
+        } else {
+            builder
+                .ins()
+                .iconst(types::I64, crate::codegen::shared::RT_BASIC_STRUCT_HEADER as i64)
+        };
         call_runtime_2(ctx, builder, "rt_struct_alloc_typed", size_val, type_id_val)
     } else {
         call_runtime_1(ctx, builder, "rt_alloc", size_val)
@@ -3326,7 +3354,7 @@ fn builtin_method_result_type(method: &str, receiver_ty: Option<TypeId>) -> Opti
         // `slice`/`substring`/`concat` are shared with array receivers, where
         // the result is an array, not text — so they stay receiver-gated. A
         // wrong entry here could make a previously-correct call worse.
-        "substring" | "slice" | "concat" => {
+        "substring" | "slice" | "concat" | "reverse" | "rev" | "reversed" => {
             if receiver_ty == Some(TypeId::STRING) {
                 Some(TypeId::STRING)
             } else {
@@ -3477,7 +3505,12 @@ fn try_compile_builtin_method_call<M: Module>(
             return Ok(Some(result_val));
         } else if method == "sqrt" {
             // Integer sqrt: convert to f64, compute sqrt
-            let f64_val = builder.ins().fcvt_from_sint(types::F64, receiver_val);
+            let f64_val = super::core::int_to_float(
+                builder,
+                receiver_val,
+                types::F64,
+                super::core::vreg_is_signed(ctx, receiver),
+            );
             let result_val = builder.ins().sqrt(f64_val);
             return Ok(Some(result_val));
         } else if method == "abs" {
@@ -3538,7 +3571,7 @@ fn try_compile_builtin_method_call<M: Module>(
                     builder.ins().fpromote(types::F64, arg_val)
                 } else if arg_ty != types::F64 {
                     // Integer arg (e.g. `f.max(5)`): convert to float.
-                    builder.ins().fcvt_from_sint(types::F64, arg_val)
+                    super::core::int_to_float(builder, arg_val, types::F64, super::core::vreg_is_signed(ctx, args[0]))
                 } else {
                     arg_val
                 };
@@ -3574,6 +3607,7 @@ fn try_compile_builtin_method_call<M: Module>(
         // receiver and leave the array contract unchanged.
         "push" | "append" => "rt_push",
         "pop" => "rt_pop",
+        "sum" if args.is_empty() => "rt_array_sum",
         "clear" => "rt_clear",
         // Bulk in-place span copy — JIT counterpart of the interpreter's
         // `arr.write_span(src, dst_off, src_off, count)` mutating method
@@ -3625,6 +3659,7 @@ fn try_compile_builtin_method_call<M: Module>(
         // below already threads through unmodified.
         // See doc/08_tracking/bug/native_unwrap_returns_enum_wrapper_instead_of_payload_2026-08-11.md.
         "unwrap_or" => "rt_unwrap_or_value",
+        "unwrap_or_else" => "rt_unwrap_or_else",
         // `opt.or(other)` / `opt.ok_or(err)` (interpreter_method/special/
         // types.rs): `Some` keeps the receiver / wraps its payload in `Ok`,
         // `None` yields `other` / `Err(err)`. Both sides are built eagerly and
@@ -4071,10 +4106,18 @@ fn try_compile_builtin_method_call<M: Module>(
         runtime_func,
         "rt_index_get" | "rt_get" | "rt_dict_remove" | "rt_collection_remove" | "rt_contains" | "rt_unwrap_or_value"
     );
-    let key_is_int = matches!(
+    let key_is_int_or_bool = matches!(
         ctx.vreg_types.get(args.first().unwrap_or(&receiver)).copied(),
         Some(
-            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
         )
     );
     let mut call_args = vec![receiver_val];
@@ -4082,10 +4125,14 @@ fn try_compile_builtin_method_call<M: Module>(
         let raw = get_vreg_or_default(ctx, builder, arg);
         let val = if runtime_func == "rt_collection_set" {
             super::methods::wrap_value(ctx, builder, *arg, raw)
-        } else if box_dict_key && arg_i == 0 && key_is_int {
+        } else if box_dict_key && arg_i == 0 && key_is_int_or_bool {
             // `raw << 3` shifts off the upper 3 bits and corrupts any i64
-            // outside [-2^60, 2^60 - 1]. `wrap_value` emits `rt_value_int`,
-            // allocating a heap Int object when needed and matching `rt_collection_set`.
+            // outside [-2^60, 2^60 - 1]. An unboxed bool arrives as raw 0/1,
+            // colliding with TAG_INT/TAG_HEAP in rt_contains, rt_dict_remove,
+            // rt_collection_remove, rt_index_get, rt_get, and
+            // rt_unwrap_or_value (where absent returned true for `false`).
+            // `wrap_value` emits `rt_value_int`/`rt_value_bool`, matching
+            // `rt_collection_set`.
             super::methods::wrap_value(ctx, builder, *arg, raw)
         } else if runtime_func == "rt_unwrap_or_value"
             && arg_i == 0
@@ -4137,6 +4184,7 @@ fn try_compile_builtin_method_call<M: Module>(
         }
     }
 
+    super::calls::guard_array_index_before_call(ctx, builder, runtime_func, &call_args);
     let call = adapted_call(builder, func_ref, &call_args);
     let results = builder.inst_results(call);
 

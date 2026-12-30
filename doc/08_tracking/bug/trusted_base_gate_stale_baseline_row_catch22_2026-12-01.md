@@ -64,10 +64,12 @@ a stale row, and each data row excuses one existing violation. They make up
 |---|---|
 | `text_len_unit_mix_baseline.txt`, `text_len_bounded_byte_scan_baseline.txt` | `push-text-len-unit-mix` |
 | `module_file_dir_ambiguity_baseline.txt` | `local-module-file-dir-ambiguity` |
+| `render_single_owner_baseline.txt` (added 2026-12-25) | `local-render-single-owner` |
+| `torch_dyn_facade_lexical_owner_baseline.txt` (added 2026-12-25, no rows today) | `local-torch-dyn-facade-lexical-owner` |
 
 Membership is by exact whole line. A baseline holding two identical rows keeps
 both until the PR removes both, so a duplicated row can still fail as stale.
-That is conservative, not loosening; the three listed files have no duplicates.
+That is conservative, not loosening; the listed files have no duplicates.
 
 The same catch-22 applies to ratchets whose rows run only in the `ci` tier:
 `cpu_lane_hotloop`, `guard_wiring_unwired`, `pid_keyed_build_artifact`,
@@ -94,3 +96,25 @@ nil-option gate deltas against the merge-base). That is a separate trust questio
 Baselines outside the list, such as floors, perf or pixel thresholds, counts and
 required lists, keep the old behaviour: BASE's copy is used, and deleting a row from
 those could loosen a check.
+
+## Same fault in the moved-base revalidation (2026-12-25)
+
+`release-base-revalidate.shs` (since a06411757fc, #20406) re-runs rows on the
+merge with a moved release tip. It put the live tip's `scripts/check` in place
+without the overlay above, so a PR that removed fixed rows failed as STALE each
+time release moved: #20522, run `51611485497`, `push-private-import-baseline`,
+`9343 checked, 4 stale`. Its header listed this as a known limit; neither the
+commit nor the PR gives a reason for it.
+
+It now calls the live tip's launcher (`run-trusted-base-gate.shs
+--overlay-baselines <tree> --base <live tip>`), so both passes use one function
+and one list. The merge tree's index holds the three-way merged baseline, so
+rows that release gained meanwhile are kept. A row the PR adds still excuses
+nothing. The step runs the event base's copy: the fix works for PRs whose
+event base contains it.
+
+All five shrink-only baselines belong to rows the revalidation re-runs:
+`push-text-len-unit-mix` with the range and ref rows, the other three by id in
+`TREE_IDS`. A torch row carries a call count: lowering it changes the line, so
+the old row drops out, the new one is ignored and the calls that remain FAIL as
+new. Remove all of that symbol's calls, or none, in one PR.

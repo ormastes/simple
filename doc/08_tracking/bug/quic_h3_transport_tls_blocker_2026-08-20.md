@@ -1,6 +1,6 @@
 # QUIC/HTTP-3 transport blocker (2026-08-20)
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: verification_pending (P3), 2026-12-23: implemented and passing on the seed interpreter; a Stage 4 run is missing. Before that:
 `nogc_async_mut.quic.quic_provider.quic_provider_check()` returning
 `QuicProvider.Unavailable`.
 

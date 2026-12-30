@@ -1,0 +1,33 @@
+# @cover src/runtime/runtime_process.c
+"""
+# A program that asks for a process links with the default runtime
+
+Reproducer for native_default_link_misses_core_c_functions_2026-12-23. Only the
+core-C link had `rt_process_exists`, so a `native-build` without
+`--runtime-bundle` stopped with an undefined symbol. Every program with a file
+lock needs this function.
+Set SIMPLE_NATIVE_COMPILER to a self-hosted compiler; without it the case is skipped.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+describe "A program that asks for a process links with the default runtime":
+    it "gives the right values in a native program":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        if compiler == "":
+            skip("gives the right values in a native program", "needs a self-hosted compiler; SIMPLE_NATIVE_COMPILER is unset")
+            return
+        val (_, version_err, version_code) = process_run_timeout("env", ["SIMPLE_RUST_SEED_WARNING=1", compiler, "--version"], 20000)
+        expect(version_code).to_equal(0)
+        expect(version_err.contains("bootstrap seed")).to_equal(false)
+        val directory = "build/test/native_process_exists_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        # The test runner exports itself as SIMPLE_BINARY; a build refuses another producer.
+        val (_, _, build_code) = process_run_timeout("env", ["SIMPLE_BINARY=" + compiler, compiler, "native-build", "--backend", "llvm", "--threads", "2", "--entry-closure", "--entry", "test/fixtures/compiler/native_process_exists/main.spl", "-o", output], 900000)
+        expect(build_code).to_equal(0)
+        val (out, _, code) = process_run_timeout("./" + output, [], 60000)
+        expect(dir_remove_all(directory)).to_equal(true)
+        expect(code).to_equal(0)
+        expect(out).to_equal("init true zero false negative false\n")

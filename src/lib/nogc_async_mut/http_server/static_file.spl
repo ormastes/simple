@@ -28,7 +28,11 @@ use std.http_server.response.{
 use std.http_server.error.{HttpServerError}
 use std.http_server.compression.{compress_response_body, supported_encodings}
 use std.nogc_async_mut.http.accept_encoding.{negotiate_encoding}
-use std.nogc_async_mut.io.file_ops.{file_exists, file_size, file_read_text, file_stat}
+use std.nogc_async_mut.io.file_ops.{file_size, file_stat}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
+use std.nogc_sync_mut.fs.host_path.{host_path_native, host_path_canonical}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.crypto.types.{crypto_text_to_bytes as text_to_bytes}
 
@@ -84,9 +88,11 @@ class StaticCompressionCache:
 
     static fn new(capacity: i64, max_bytes: i64) -> StaticCompressionCache:
         """Create an empty cache with the given bounds."""
+        val bounded_cap = if capacity < 0: 0 else: capacity
+        val bounded_bytes = if max_bytes < 0: 0 else: max_bytes
         StaticCompressionCache(
-            capacity: capacity,
-            max_bytes: max_bytes,
+            capacity: bounded_cap,
+            max_bytes: bounded_bytes,
             entries: [],
             current_size: 0
         )
@@ -381,12 +387,15 @@ class StaticFileHandler:
         if is_dir(file_path):
             actual_path = file_path + "/" + self.index_file
 
-        # Check file exists
-        if not file_exists(actual_path):
+        # Check file exists, inside the root
+        actual_path = static_file_real_path(root_dir, actual_path)
+        if actual_path == "":
             return build_not_found()
 
         # Get file size and MIME type
         val size = file_size(actual_path)
+        if size < 0:
+            return build_not_found()
         val mime = mime_from_extension(actual_path)
 
         # Compute ETag from mtime + size
@@ -486,11 +495,18 @@ class StaticFileHandler:
         # For large files, use sendfile (body_file) — cannot be cached.
         var base_resp: HttpResponseData
         if size <= 65536:
-            val content = file_read_text(actual_path)
-            val accept = _get_header_ci(request.headers, "accept-encoding")
-            base_resp = self.cache.serve_compressed_or_plain_variant(
-                content, mime, actual_path, accept, etag
-            )
+            # Bytes, because a text read need not tell that a file is not text.
+            val raw = file_read_bytes_at(actual_path, 0, size) ?? []
+            val content = bytes_to_text_checked(raw).unwrap_or("")
+            if content.byte_len() != size:
+                # Not text: send the file's own bytes
+                # without polluting the compression cache with an empty entry.
+                base_resp = build_file_response(actual_path, mime, size)
+            else:
+                val accept = _get_header_ci(request.headers, "accept-encoding")
+                base_resp = self.cache.serve_compressed_or_plain_variant(
+                    content, mime, actual_path, accept, etag
+                )
         else:
             base_resp = build_file_response(actual_path, mime, size)
 
@@ -668,7 +684,7 @@ fn _parse_i64(s: text) -> i64:
     var n: i64 = 0
     var i = 0
     while i < s.byte_len():
-        val digit = _range_digit_value(s.char_at(i))
+        val digit = _range_digit_value(s.substring(i, i + 1))
         if digit < 0:
             return -1
         if n > (9223372036854775807 - digit) / 10:
@@ -734,11 +750,16 @@ fn strip_prefix(path: text, prefix: text) -> text:
 
     Example: strip_prefix("/static/css/main.css", "/static/") = "css/main.css"
     """
-    if path.starts_with(prefix):
-        val rest = path.slice(prefix.byte_len(), path.byte_len())
-        if rest.starts_with("/"):
-            return rest.slice(1, rest.byte_len())
-        return rest
+    if prefix == "/" or prefix.ends_with("/"):
+        if path.starts_with(prefix):
+            val rest = path.slice(prefix.byte_len(), path.byte_len())
+            if rest.starts_with("/"):
+                return rest.slice(1, rest.byte_len())
+            return rest
+    elif path == prefix:
+        return ""
+    elif path.starts_with(prefix + "/"):
+        return path.slice(prefix.byte_len() + 1, path.byte_len())
     path
 
 fn resolve_path(root: text, relative: text) -> text:
@@ -748,10 +769,33 @@ fn resolve_path(root: text, relative: text) -> text:
     else:
         root + "/" + relative
 
+pub fn static_file_real_path(root: text, path: text) -> text:
+    """The real path of `path` if it lies inside `root`, else "".
+
+    Every static route goes through here. Symbolic links are resolved on both
+    sides, so a link cannot lead out of the root. An empty root serves nothing,
+    and so does a host without realpath.
+
+    The file is opened by the returned path afterwards. Whoever can replace a
+    directory of the root by a link between the two still wins; the runtime
+    cannot open first and then name the opened file.
+    """
+    if root == "":
+        return ""
+    val raw_root = file_canonicalize(host_path_native(root)) ?? ""
+    val raw = file_canonicalize(host_path_native(path)) ?? ""
+    if raw_root == "" or raw == "":
+        return ""
+    val real_root = host_path_canonical(raw_root)
+    val real = host_path_canonical(raw)
+    val inside = if real_root.ends_with("/"): real_root else: real_root + "/"
+    if real.starts_with(inside): real else: ""
+
 fn is_safe_path(resolved: text, root: text) -> bool:
     """Check that resolved path doesn't escape root directory.
 
-    Prevents directory traversal attacks via ../
+    Prevents directory traversal attacks via ../, prefix confusion
+    (/srv/www vs /srv/www2), backslashes, NUL bytes, and encoded escapes.
 
     Args:
         resolved: Resolved absolute file path
@@ -760,12 +804,27 @@ fn is_safe_path(resolved: text, root: text) -> bool:
     Returns:
         true if path is safe
     """
-    # Reject any path containing ..
+    if root == "" or resolved == "":
+        return false
+    # Reject raw NUL, backslash, or C0 controls
+    val n = resolved.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = resolved.byte_at(i).to_i64()
+        if b < 32 or b == 127 or b == 92:
+            return false
+        i = i + 1
+    # Reject any path containing .. or encoded traversal/null escapes
     if resolved.contains(".."):
         return false
-
-    # Ensure resolved starts with root
-    resolved.starts_with(root)
+    val lower = resolved.lower()
+    if lower.contains("%00") or lower.contains("%2e") or lower.contains("%2f") or lower.contains("%5c"):
+        return false
+    # Enforce directory boundary so /srv/www2 never matches /srv/www
+    if resolved == root:
+        return true
+    val boundary = if root.ends_with("/"): root else: root + "/"
+    resolved.starts_with(boundary)
 
 fn build_html_or_typed(content: text, mime: text) -> HttpResponseData:
     """Build a plain (uncompressed) response with the correct content type."""
@@ -808,14 +867,29 @@ fn build_compressed_response(compressed: [u8], mime: text, encoding: text) -> Ht
         chunked: false
     )
 
+fn _static_header_name_eq_lower(name: text, lower_target: text) -> bool:
+    if name == lower_target:
+        return true
+    val n = name.byte_len()
+    if n != lower_target.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var b = name.byte_at(i).to_i64()
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != lower_target.byte_at(i).to_i64():
+            return false
+        i = i + 1
+    true
+
 fn _get_header_ci(headers: [(text, text)], name_lower: text) -> text:
     """Case-insensitive header lookup. Returns the value, or "" if absent.
 
-    `name_lower` MUST already be lowercase — we lowercase the header name
-    on each comparison.
+    `name_lower` MUST already be lowercase.
     """
     for h in headers:
-        if h.0.lower() == name_lower:
+        if _static_header_name_eq_lower(h.0, name_lower):
             return h.1
     ""
 

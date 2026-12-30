@@ -1,0 +1,18 @@
+# Feature Requirements: BuildRunner Local Scheduler & Memory Pressure
+
+ID Prefix: `REQ-BLS`
+Status: Implemented (Slice 1 + Local Daemon + Early-Bootstrap CLI)
+Source Plan: `doc/03_plan/compiler/build_system/buildrunner_local_scheduler_and_memory_pressure_plan_2026-12-29.md`
+
+## Functional Requirements
+
+- **REQ-BLS-001 (Single Domain Daemon & Durable Leases):** Run one local scheduler daemon per user and enforceable resource domain using `std.daemon_sdk`, with protocol version negotiation, idempotent requests, generation-fenced grants, atomic SDN lease journaling, and crash reconciliation that preserves live PIDs and reclaims dead-PID orphans.
+- **REQ-BLS-002 (Effective CPU Utilization):** Compute effective CPU capacity in integer milli-CPUs as the minimum of online CPUs, cgroup CPU quota, and configured host ceiling, minus CPU reserve and external contention, without double-counting managed running work; size granted CPU slots up to the action's maximum to saturate CPU-bound workloads.
+- **REQ-BLS-003 (Multi-Boundary RAM & Remaining-Growth Admission):** Compute live residual RAM across all applicable boundaries (host `MemAvailable - reserve`, cgroup `memory.max - memory.current`, and managed limit less current charge), deducting full estimates for unstarted grants and conservative remaining growth (`max(max(reserved, peak) - current, reserved / 4)`) for started top-level grants to prevent memory overflow.
+- **REQ-BLS-004 (Explicit Admission Classification & Diagnostics):** Distinguish `granted`, `queued`, `structurally_impossible`, `lock_conflict`, `unknown_capacity_wait`, and `rejected` outcomes with exact `limiting_factor` diagnostics and a lower-memory route hint when an action exceeds the maximum safe standalone budget.
+- **REQ-BLS-005 (Multi-Client Weighted DRF & Isolation):** Arbitrate ready actions across concurrent clients/worktrees by lowest weighted dominant share of CPU/RAM with aging bonus, intra-build critical-path priority, heavy-link cap (`max_concurrent_links`), output-lock exclusion, and per-client cancellation isolation.
+- **REQ-BLS-006 (Aging Reservation & Bounded Backfill):** When a heavy action waits past `aging_reserve_threshold_ms` and fits standalone, reserve room for its next start; admit smaller backfill actions ONLY when they carry credible duration evidence (`has_duration_evidence == true`), fit residual capacity, and finish within the expected blocker drain window.
+- **REQ-BLS-007 (5-State Memory Pressure Controller):** Implement `normal`, `constrained`, `drain`, `emergency`, and `recovery` states with separate entry/recovery hysteresis margins, a 2-second stable recovery window capping heavy starts to 1 per refresh, and single-victim replayable eviction gated on full reap confirmation before issuing another eviction.
+- **REQ-BLS-008 (Nested Grant Subdivision & Slot Lending):** Allow child actions carrying `parent_grant_id` to subdivide their parent's reserved CPU (including explicit `lending_parent_cpu`) and RAM without charging the global host budget a second time.
+- **REQ-BLS-009 (Peak & Duration Learning):** Maintain bounded recent successful peak and duration history keyed by `(producer, action_class, backend, target, profile, size_bucket)`; compute conservative estimates with margin and raise a forced-stop lower-bound floor on scheduler eviction or OOM termination.
+- **REQ-BLS-010 (CLI, Early-Bootstrap & Test-Runner Bridge):** Expose `buildrunner scheduler-daemon|scheduler-status|scheduler-grant|scheduler-release|scheduler-stop` subcommands emitting canonical SDN for P1/P2 bootstrap scripts, opt-in `--local-scheduler-dir DIR` on `buildrunner run`, and cross-process reservation bridging with `resource_governor.spl`.

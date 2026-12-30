@@ -63,6 +63,7 @@ mod runtime_signature_scan;
 
 pub mod hir_core;
 pub mod sandbox_exit;
+mod oom;
 pub mod loader;
 pub mod aop;
 pub mod async_runtime;
@@ -90,8 +91,10 @@ pub mod cpu_topology;
 pub mod fiber_identity;
 pub mod gemm_runtime;
 pub mod gpu_provider_twins;
+pub mod optional_gpu_backfill_twins;
 pub mod webgpu_backfill_twins;
 pub mod gui_html_session_twins;
+pub mod jit_sandbox_twins;
 pub mod host_gpu_lane;
 pub mod memory;
 pub mod child_peak_rss;
@@ -157,6 +160,8 @@ fn register_static_runtime_symbols_with_abi() {
     register_static_runtime_symbols();
 }
 pub mod parallel;
+#[cfg(test)]
+mod own_process_test;
 pub mod phase_cell_wait;
 pub mod packed_byte_adapters;
 pub mod sdl_native_bridge;
@@ -168,7 +173,7 @@ pub mod security_runtime;
 pub mod text_slice_audit;
 pub mod value;
 pub mod file_view;
-mod fd_stat_v1;
+pub mod fd_stat_v1;
 
 // Keep a small set of dynamic-loader exports alive only when static runtime
 // symbol registration is enabled. Tiny standalone binaries do not need these
@@ -452,6 +457,7 @@ pub use executor::{
     rt_thread_free,
     rt_thread_id,
     rt_thread_is_done,
+    rt_thread_error,
     rt_thread_join,
     rt_thread_join_limited,
     rt_thread_sleep,
@@ -461,6 +467,7 @@ pub use executor::{
     rt_thread_get_violation_value,
     rt_thread_id_limited,
     rt_thread_is_done_limited,
+    rt_thread_error_limited,
     rt_thread_spawn_isolated,
     rt_thread_spawn_limited,
     rt_thread_spawn_limited_with_args,
@@ -588,6 +595,7 @@ fn runtime_symbol_table_excludes_disabled_tls_providers() {
         "rt_tls_server_close_connection",
         "rt_tls_server_create",
         "rt_tls_server_create_from_der",
+        "rt_tls_server_create_on",
         "rt_tls_server_read_checked",
         "rt_tls_server_shutdown",
         "rt_tls_server_upgrade_tcp",
@@ -1161,6 +1169,9 @@ pub use value::{
     rt_float_release_fresh,
     rt_float_release_fresh_unless_returned,
     rt_float_unscoped_token,
+    rt_num_box_rc_share_fresh,
+    rt_num_box_rc_retain,
+    rt_num_box_rc_release,
     rt_option_float_bits,
     rt_option_float_pack,
     rt_option_float_tag,
@@ -1196,8 +1207,11 @@ pub use value::{
     rt_array_new_with_cap_u64,
     rt_byte_array_new,
     rt_byte_array_new_len,
+    rt_byte_array_from_hex,
+    rt_array_from_hex_bytes,
     rt_bytes_u32_le_at,
     rt_bytes_u64_le_at,
+    rt_array_u8_index_checked,
     rt_bytes_u8_at,
     rt_bytes_u8_set,
     rt_typed_words_u32_set,
@@ -1213,7 +1227,7 @@ pub use value::{
     rt_typed_f64_at,
     rt_typed_f64_push,
     rt_typed_f64_set,
-    rt_float_array_extend, rt_float_array_numeric_input,
+    rt_array_concat_checked, rt_float_array_extend, rt_float_array_numeric_input,
     rt_typed_f64_store_type_trap,
     rt_for_iterable,
     rt_index_get,
@@ -1251,6 +1265,7 @@ pub use value::{
     rt_cstring_to_text,
     rt_string_byte_at,
     rt_string_char_code_at,
+    rt_string_index_char,
     rt_string_concat,
     rt_string_data,
     rt_string_eq,
@@ -1268,16 +1283,29 @@ pub use value::{
     rt_unique_needs_trace,
     rt_unique_new,
     rt_unique_set,
+    // ML-KEM NTT SIMD operations (portable scalar fallback in Rust seed)
+    rt_mlkem_ntt_simd_backend,
+    rt_mlkem_ntt_simd_batch,
+    rt_mlkem_ntt_simd_hits,
+    rt_mlkem_ntt_simd_observed_rvv_vlen_bits,
+    rt_mlkem_ntt_simd_reset,
     // Value extraction
     rt_value_as_bool,
     rt_value_as_float,
     rt_value_as_int,
+    rt_value_as_int_wide,
     rt_value_as_u64,
     // Value creation
     rt_value_bool,
     rt_value_float,
     rt_value_int,
     rt_value_u64,
+    rt_value_u64_compact,
+    rt_value_is_u64,
+    rt_value_unit,
+    rt_value_is_unit,
+    rt_unit_type_id,
+    rt_unit_inner,
     // Value type checking
     rt_value_is_array,
     rt_value_is_bool,
@@ -1320,13 +1348,22 @@ pub use value::{
     native_tcp_shutdown, native_tcp_write, rt_io_tcp_accept, rt_io_tcp_accept_timeout, rt_io_tcp_bind, rt_io_tcp_close,
     rt_browser_http_job_cancel, rt_browser_http_job_free, rt_browser_http_job_poll, rt_browser_http_job_start,
     rt_browser_http_job_start_public_limited, rt_browser_http_job_take_error, rt_browser_http_job_take_response,
-    rt_dns_lookup, rt_dns_lookup_timeout_ms, rt_io_tcp_connect, rt_io_tcp_connect_timeout, rt_io_tcp_drain_line, rt_io_tcp_flush,
+    rt_dns_lookup, rt_dns_lookup_cancel, rt_dns_lookup_poll, rt_dns_lookup_start, rt_dns_lookup_timeout_ms,
+    rt_io_tcp_connect, rt_io_tcp_connect_poll, rt_io_tcp_connect_start, rt_io_tcp_connect_timeout,
+    rt_io_tcp_drain_line, rt_io_tcp_flush,
     rt_io_tcp_probe_peer,
     rt_io_tcp_local_addr, rt_io_tcp_peer_addr, rt_io_tcp_read, rt_io_tcp_read_exact, rt_io_tcp_read_exact_len,
     rt_io_tcp_read_line, rt_io_tcp_set_nodelay, rt_io_tcp_set_read_timeout, rt_io_tcp_set_write_timeout,
     rt_io_tcp_shutdown, rt_io_tcp_write, rt_io_tcp_write_text, rt_io_tcp_write_text_read_exact_len, rt_io_udp_bind,
     rt_io_udp_close, rt_io_udp_connect, rt_io_udp_local_addr, rt_io_udp_recv, rt_io_udp_recv_from, rt_io_udp_send,
     rt_io_udp_send_to, rt_io_udp_set_broadcast, rt_io_udp_set_nonblocking, rt_io_udp_set_read_timeout,
+};
+
+pub use value::{
+    rt_tls_engine_config_server, rt_tls_engine_config_client, rt_tls_engine_config_free,
+    rt_tls_engine_new, rt_tls_engine_free, rt_tls_engine_feed,
+    rt_tls_engine_take, rt_tls_engine_read, rt_tls_engine_write,
+    rt_tls_engine_finish, rt_tls_engine_number, rt_tls_engine_name,
 };
 
 #[cfg(feature = "runtime-tls")]
@@ -1336,7 +1373,7 @@ pub use value::{
     rt_tls_client_read_timeout_checked,
     rt_tls_client_write, rt_tls_client_write_timeout, rt_tls_get_cipher_suite, rt_tls_get_negotiated_alpn,
     rt_tls_get_protocol_version, rt_tls_is_handshake_complete, rt_tls_server_accept, rt_tls_server_close_connection,
-    rt_tls_server_create, rt_tls_server_create_from_der, rt_tls_server_read_checked, rt_tls_server_shutdown,
+    rt_tls_server_create, rt_tls_server_create_from_der, rt_tls_server_create_on, rt_tls_server_read_checked, rt_tls_server_shutdown,
     rt_tls_client_upgrade_tcp, rt_tls_server_upgrade_tcp, rt_tls_server_write, rt_tls_server_write_bytes,
 };
 

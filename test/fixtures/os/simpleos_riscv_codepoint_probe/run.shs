@@ -1,0 +1,66 @@
+#!/bin/sh
+# Build the riscv code point probe with a self-hosted compiler, let OpenSBI start
+# it in QEMU and compare the serial lines. This is not board evidence.
+#
+# riscv32: the product linker script puts the kernel at 0x80000000, where OpenSBI
+# itself sits, so the product kernel cannot start this way. Only this probe is
+# linked at 0x80400000.
+#
+# Usage: SIMPLE_BIN=<compiler> run.shs <riscv64|riscv32>
+#   Optional: OUT_DIR, BOOT_SECONDS (300), OPENSBI (an fw_dynamic.bin).
+# Last line: PASS (exit 0), FAIL (exit 1) or ERROR - nothing was checked (exit 2).
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/../../../.." && pwd)
+arch=${1:?architecture}
+out=${OUT_DIR:-$root/build/os/riscv_codepoint_probe}
+simple_os=examples/09_embedded/simple_os/arch
+elf=$out/$arch.elf obj=$out/$arch.o log=$out/$arch.build.log serial=$out/$arch.serial
+error() { echo "ERROR - nothing was checked ($*)"; exit 2; }
+[ -x "${SIMPLE_BIN:-}" ] || error 'set SIMPLE_BIN to a self-hosted compiler'
+case $arch in
+    riscv64) flags='-march=rv64gc -mabi=lp64d' emulation=elf64lriscv script=$simple_os/riscv64/linker.ld ;;
+    riscv32) flags='-march=rv32imafdc -mabi=ilp32d' emulation=elf32lriscv script=$out/riscv32.ld ;;
+    *) error "unknown architecture $arch" ;;
+esac
+firmware=${OPENSBI:-}
+for f in "/usr/lib/$arch-linux-gnu/opensbi/generic/fw_dynamic.bin" \
+    "$HOME/.cache/simple/storage/toolchains/qemu/root/usr/lib/$arch-linux-gnu/opensbi/generic/fw_dynamic.bin"; do
+    [ -n "$firmware" ] || [ ! -f "$f" ] || firmware=$f
+done
+[ -f "$firmware" ] || error "no OpenSBI for $arch"
+cd "$root"
+mkdir -p "$out" build/os
+rm -f "$elf" "$obj" "$serial"
+[ "$arch" = riscv64 ] || sed 's/ORIGIN = 0x80000000, LENGTH = 256M/ORIGIN = 0x80400000, LENGTH = 252M/' \
+    "$simple_os/riscv32/linker.ld" >"$script"
+env -i HOME="$HOME" PATH="$PATH" SIMPLE_LIB=src SIMPLE_LINKER=lld SIMPLE_CACHE_SCOPE="${SIMPLE_CACHE_SCOPE:-default}" \
+    "$SIMPLE_BIN" native-build --entry-closure --backend llvm --timeout 1800 --entry "$here/probe.spl" \
+    --target "$arch-unknown-none" --emit-object -o "$obj" >"$log" 2>&1 || error "compiler failed, see $log"
+# shellcheck disable=SC2086
+clang --target="$arch-unknown-elf" $flags -mcmodel=medany -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
+    -ffunction-sections -O2 -c "$simple_os/$arch/boot/baremetal_stubs.c" -o "$out/$arch.boot.o" >>"$log" 2>&1 ||
+    error "clang failed, see $log"
+start=$(llvm-nm --defined-only "$obj" | awk '$3 ~ /(^|[._])spl_start$/ { print $3; exit }')
+ld.lld -m "$emulation" -static --no-relax --gc-sections -T "$script" --defsym="spl_start=$start" \
+    "$out/$arch.boot.o" "$obj" -o "$elf" >>"$log" 2>&1 || error "link failed, see $log"
+timeout "${BOOT_SECONDS:-300}" "qemu-system-$arch" -machine virt -m 512M -bios "$firmware" -kernel "$elf" \
+    -nodefaults -display none -monitor none -no-reboot -serial "file:$serial" </dev/null >"$serial.qemu" 2>&1 &
+guest=$!
+while kill -0 "$guest" 2>/dev/null; do
+    if tr -d '\r' <"$serial" 2>/dev/null | grep -qx '[.]'; then kill "$guest" 2>/dev/null || :; break; fi
+    sleep 1
+done
+rc=0
+wait "$guest" || rc=$?
+[ -s "$serial" ] || error "no serial output, QEMU exit $rc, see $serial.qemu"
+grep -q '^OpenSBI v' "$serial" || error "no OpenSBI banner in $serial"
+want=$(wc -l <"$here/probe.expected")
+tr -d '\r' <"$serial" | tail -n "$want" >"$serial.lines"
+if cmp -s "$serial.lines" "$here/probe.expected"; then
+    echo "PASS - $arch: $want serial lines match"
+else
+    diff "$here/probe.expected" "$serial.lines" || :
+    echo "FAIL - $arch: serial lines differ, see $serial"
+    exit 1
+fi

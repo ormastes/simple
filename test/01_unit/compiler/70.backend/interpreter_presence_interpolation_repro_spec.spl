@@ -1,0 +1,64 @@
+"""Reproducer spec: `{x.?}` interpolated in a string on Stage-2 InterpreterBackendImpl.
+
+Bug: presence_value_in_string_wrong_on_stage2_interpreter_and_seed_2026-12-23
+Fixture: test/fixtures/compiler/presence_value/report_text.spl
+Expected: PRESENT 5, ABSENT nil, TEXT nil (matching native fix ecd299cff3f).
+@req: REQ-SSPEC-COMPILER
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendError, BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val OB = "{"
+val CB = "}"
+
+fn interp_text(src: text) -> text:
+    val file = "testdata/presence_interp_repro.spl"
+    val parsed = parse_full_frontend(src, file, "presence_interp_repro", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "interpreter backend presence operator in string interpolation":
+    it "prints payload or nil for report_text.spl shapes (single interpolation hole)":
+        val src = "fn pick(have: bool) -> i64?:\n    if have: 5 else: nil\n" +
+            "fn word(have: bool) -> text?:\n    if have: \"abc\" else: nil\n" +
+            "fn main() -> text:\n    val a = pick(true)\n    val b = pick(false)\n    val c = word(false)\n    \"PRESENT " + OB + "a.?" + CB + "|ABSENT " + OB + "b.?" + CB + "|TEXT " + OB + "c.?" + CB + "\"\n"
+        expect(interp_text(src)).to_equal("PRESENT 5|ABSENT nil|TEXT nil")
+
+        val single_src = "fn pick(have: bool) -> i64?:\n    if have: 5 else: nil\n" +
+            "fn main() -> text:\n    val a = pick(true)\n    \"PRESENT " + OB + "a.?" + CB + "\"\n"
+        expect(interp_text(single_src)).to_equal("PRESENT 5")
+
+        val single_nil = "fn word(have: bool) -> text?:\n    if have: \"abc\" else: nil\n" +
+            "fn main() -> text:\n    val c = word(false)\n    \"TEXT " + OB + "c.?" + CB + "\"\n"
+        expect(interp_text(single_nil)).to_equal("TEXT nil")
+
+    it "prints payloads for f64, bool false, zero, and keeps conditions returning bool":
+        val src = "fn num(k: i64) -> i64?:\n    if k == 0: nil else: k\n" +
+            "fn real(k: i64) -> f64?:\n    if k == 0: nil else: 1.5\n" +
+            "fn flag(k: i64) -> bool?:\n    if k == 0: nil else: false\n" +
+            "fn main() -> text:\n    val z = num(0)\n    val zero: i64? = Some(0)\n    val e = real(1)\n    val f = real(0)\n    val g = flag(1)\n    val h = flag(0)\n    val cond = if g.? and not h.?: \"ok\" else: \"bad\"\n    \"" + OB + "zero.?" + CB + " " + OB + "z.?" + CB + " " + OB + "e.?" + CB + " " + OB + "f.?" + CB + " " + OB + "g.?" + CB + " " + OB + "h.?" + CB + " " + OB + "cond" + CB + "\"\n"
+        expect(interp_text(src)).to_equal("0 nil 1.5 nil false nil ok")
+
+    it "handles Result, empty/non-empty text, empty/non-empty collections, and debug form":
+        val src = "fn main() -> text:\n" +
+            "    val ok_r: Result<i64, text> = Ok(9)\n" +
+            "    val err_r: Result<i64, text> = Err(\"e\")\n" +
+            "    val es = \"\"\n" +
+            "    val ne = \"hi\"\n" +
+            "    val ea: [i64] = []\n" +
+            "    val na = [1, 2]\n" +
+            "    val a: i64? = Some(5)\n" +
+            "    val b: i64? = None\n" +
+            "    \"" + OB + "ok_r.?" + CB + " " + OB + "err_r.?" + CB + " " + OB + "es.?" + CB + " " + OB + "ne.?" + CB + " " + OB + "ea.?" + CB + " " + OB + "na.?" + CB + " " + OB + "a.?:?" + CB + " " + OB + "b.?:?" + CB + "\"\n"
+        expect(interp_text(src)).to_equal("9 nil nil hi nil [1, 2] Option::Some(5) Option::None")

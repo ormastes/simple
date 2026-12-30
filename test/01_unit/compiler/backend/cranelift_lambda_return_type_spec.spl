@@ -1,0 +1,165 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-CRANELIFT-VERIFIER-TYPES-001
+# Regression: binding an untyped lambda whose body returns f64 or f32
+# (`val g = \x: x + 1.5; g` or `val g = \i: fs[i] ?? 0.5`) eagerly lifted a
+# dead `__lambda_lift_*` function with fallback signature `(...) -> i64` and a
+# `Ret` of type `f64`/`f32`. Cranelift's verifier rejects the whole module:
+# `result 0 has type f64, must match function signature of i64`.
+# Sibling return types (`bool`, `u64`, `text`, struct) are also checked so
+# every lifted function matches its declared return signature.
+# Row: `native_returned_closure_param_untyped_2026-12-24`.
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.backend.backend.backend_types.{compileoptions_default_options}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_compile_module_direct}
+use std.io_runtime.{host_arch, host_os}
+
+fn lower_cl_lambda_fixture(source: text) -> MirModule:
+    val path = "cranelift_lambda_return_type.spl"
+    val ast = parse_full_frontend(source, path, path, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(path)
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "cranelift", -1))
+    lowering.prescan_module_struct_names({path: hir}, path)
+    val mir = lowering.lower_module(hir)
+    for err in lowering.errors:
+        expect(mir_error_is_fatal(err)).to_equal(false)
+    mir
+
+fn assert_no_float_ret_in_i64_fn(mir: MirModule):
+    for function in mir.functions.values():
+        val sig_is_i64 = function.signature.return_type.kind == MirTypeKind.I64
+        if not sig_is_i64:
+            continue
+        var local_types: Dict<i64, MirType> = {}
+        for local in function.locals:
+            local_types[local.id.id] = local.type_
+        for block in function.blocks:
+            match block.terminator:
+                case MirTerminator.Ret(ret_opt):
+                    if ret_opt.?:
+                        val ret_op = ret_opt.unwrap()
+                        val ret_ty = match ret_op.kind:
+                            case MirOperandKind.Copy(loc) | MirOperandKind.Move(loc):
+                                local_types[loc.id] ?? MirType.i64()
+                            case MirOperandKind.Const(_, ty):
+                                ty
+                            case _:
+                                MirType.i64()
+                        val bad_f64 = ret_ty.kind == MirTypeKind.F64
+                        val bad_f32 = ret_ty.kind == MirTypeKind.F32
+                        if bad_f64 or bad_f32:
+                            fail("function {function.name} declares i64 return but returns float")
+                case _: ()
+
+fn assert_cranelift_compiles(source: text):
+    val mir = lower_cl_lambda_fixture(source)
+    assert_no_float_ret_in_i64_fn(mir)
+    match cranelift_compile_module_direct(compileoptions_default_options(), mir):
+        case Ok(output):
+            expect(output.has_object_code).to_equal(true)
+            expect(output.object_code.len()).to_be_greater_than(0)
+        case Err(error):
+            fail("cranelift compile failed: {error.message}")
+
+describe "Cranelift untyped bound lambda return signatures":
+    it "compiles a named returned f64 closure without an i64/f64 verifier error":
+        step("val g = \\x: x + 1.5; g returned as fn(f64) -> f64")
+        val src = "fn half() -> fn(f64) -> f64:\n    val g = \\x: x + 1.5\n    g\nfn main() -> i64:\n    val _ = half()(2.0)\n    0\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a named returned f32 closure without an i64/f32 verifier error":
+        step("val g = \\x: x + (1.5 as f32); g returned as fn(f32) -> f32")
+        val src = "fn half() -> fn(f32) -> f32:\n    val g = \\x: x + (1.5 as f32)\n    g\nfn main() -> i64:\n    val _ = half()(2.0 as f32)\n    0\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles an inline untyped f64 optional-element closure (oe_through_other_values shape)":
+        step("val fs: [f64?] = [2.5, nil]; val g = \\i: fs[i] ?? 0.5; g(0)")
+        val src = "fn main() -> i64:\n    val fs: [f64?] = [2.5, nil]\n    val g = \\i: fs[i] ?? 0.5\n    val _ = g(0)\n    0\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles an inline untyped f32 lambda":
+        step("val g = \\x: (x as f32) + (1.5 as f32); g(2.0)")
+        val src = "fn main() -> i64:\n    val g = \\x: (x as f32) + (1.5 as f32)\n    val _ = g(2.0)\n    0\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a named returned bool closure":
+        step("val g = \\x: not x; g returned as fn(bool) -> bool")
+        val src = "fn flip() -> fn(bool) -> bool:\n    val g = \\x: not x\n    g\nfn main() -> i64:\n    val _ = flip()(false)\n    0\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a named returned u64 closure":
+        step("val g = \\x: x + 1u64; g returned as fn(u64) -> u64")
+        val src = "fn inc() -> fn(u64) -> u64:\n    val g = \\x: x + 1u64\n    g\nfn main() -> i64:\n    val _ = inc()(2u64)\n    0\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a named returned text closure":
+        step("val g = \\x: x + \"!\"; g returned as fn(text) -> text")
+        val src = "fn bang() -> fn(text) -> text:\n    val g = \\x: x + \"!\"\n    g\nfn main() -> i64:\n    val _ = bang()(\"hi\")\n    0\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a named returned struct closure":
+        step("val g = \\p: P(a: p.b, b: p.a); g returned as fn(P) -> P")
+        val src = "struct P:\n    a: i64\n    b: i64\nfn swap_fn() -> fn(P) -> P:\n    val g = \\p: P(a: p.b, b: p.a)\n    g\nfn main() -> i64:\n    val r = swap_fn()(P(a: 1, b: 2))\n    r.a\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles an inline untyped lambda whose left operand is int and right is f64":
+        step("val g = \\x: 1 + (x as f64); g(2)")
+        val src = "fn main() -> i64:\n    val g = \\x: 1 + (x as f64)\n    val _ = g(2)\n    0\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a named returned i64 closure and an i64 closure passed to a HOF":
+        step("val g = \\x: x + 1 returned and passed as fn(i64) -> i64")
+        val src = "fn ap(f: fn(i64) -> i64) -> i64:\n    f(2)\nfn inc() -> fn(i64) -> i64:\n    val g = \\x: x + 1\n    g\nfn main() -> i64:\n    val g = \\x: x + 1\n    inc()(2) + ap(g)\n"
+        assert_cranelift_compiles(src)
+
+    it "executes a compiled returned f64 closure from a top-level fn and verifies no dead mismatched lift exists":
+        step("Check every function in lowered MIR has matching signature for float returns")
+        val src = "fn half() -> fn(f64) -> f64:\n    val g = \\x: x + 1.5\n    g\nfn main() -> i64:\n    val _ = half()(2.0)\n    0\n"
+        val mir = lower_cl_lambda_fixture(src)
+        var f64_lifts = 0
+        for function in mir.functions.values():
+            if function.name.contains("__lambda_lift_") and function.signature.return_type.kind == MirTypeKind.F64:
+                f64_lifts = f64_lifts + 1
+        expect(f64_lifts).to_equal(1)
+        assert_no_float_ret_in_i64_fn(mir)
+
+    it "compiles an aliased returned f64 closure (val g = ...; val h = g; h)":
+        step("val h = g aliases an unlifted untyped lambda without failing untyped_lambda_read_v1")
+        val src = "fn half() -> fn(f64) -> f64:\n    val g = \\x: x + 1.5\n    val h = g\n    h\nfn main() -> i64:\n    val _ = half()(2.0)\n    0\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a lifted lambda calling an unlifted untyped i64 val-bound lambda":
+        step("val g = \\x: x + 1; ap(\\y: g(y)) and val f: fn(i64) -> i64 = \\y: g(y)")
+        val src = "fn ap(f: fn(i64) -> i64) -> i64:\n    f(2)\nfn main() -> i64:\n    val g = \\x: x + 1\n    val f: fn(i64) -> i64 = \\y: g(y)\n    ap(\\y: g(y)) + f(3)\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a returned lambda calling an unlifted untyped i64 val-bound lambda":
+        step("fn outer() -> fn(i64) -> i64: val g = \\x: x + 1; \\y: g(y)")
+        val src = "fn outer() -> fn(i64) -> i64:\n    val g = \\x: x + 1\n    \\y: g(y)\nfn main() -> i64:\n    outer()(2)\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a lifted lambda calling an alias of an unlifted untyped i64 lambda":
+        step("val g = \\x: x + 1; val h = g; val f: fn(i64) -> i64 = \\y: h(y); f")
+        val src = "fn outer() -> fn(i64) -> i64:\n    val g = \\x: x + 1\n    val h = g\n    val f: fn(i64) -> i64 = \\y: h(y)\n    f\nfn main() -> i64:\n    outer()(2)\n"
+        assert_cranelift_compiles(src)
+
+    it "compiles a lifted lambda calling an unlifted untyped f64 lambda and its capturing variant":
+        step("val g = \\x: x + 1.5; \\y: g(y) and captured var snapshot across outer mutation")
+        val src_f64 = "fn outer() -> fn(f64) -> f64:\n    val g = \\x: x + 1.5\n    \\y: g(y)\nfn main() -> i64:\n    val _ = outer()(2.0)\n    0\n"
+        assert_cranelift_compiles(src_f64)
+        val src_cap = "fn outer() -> fn(i64) -> i64:\n    var n = 5\n    val g = \\x: x + n\n    n = 100\n    \\y: g(y) + n\nfn main() -> i64:\n    outer()(3)\n"
+        assert_cranelift_compiles(src_cap)
+
+    it "compiles nested lifted lambdas calling a transitive chain of unlifted untyped lambdas":
+        step("g1 -> g2 -> outer \\z: \\y: g2(y + z)")
+        val src = "fn outer() -> fn(i64) -> fn(i64) -> i64:\n    val g1 = \\x: x + 1\n    val g2 = \\x: g1(x) * 2\n    \\z: \\y: g2(y + z)\nfn main() -> i64:\n    outer()(1)(2)\n"
+        assert_cranelift_compiles(src)

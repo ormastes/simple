@@ -24,10 +24,45 @@ fn gdb_binary() -> text:
 fn lldb_binary() -> text:
     find_binary("LLDB_BINARY", ["lldb"])
 
-fn ps_is_alive(pid: text) -> bool:
-    if pid == "":
+fn _is_valid_pid_text(pid: text) -> bool:
+    val n = pid.byte_len()
+    if n == 0 or n > 10:
         return false
-    val (_stdout, _stderr, code) = process_run(shell_bin(), ["-c", "ps -p " + shell_quote(pid) + " >/dev/null 2>&1"])
+    var i: i64 = 0
+    while i < n:
+        val b = pid.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    pid.to_int() ?? 0 > 0
+
+fn _is_safe_session_id(session_id: text) -> bool:
+    val n = session_id.byte_len()
+    if n == 0 or n > 128 or session_id == "." or session_id == ".." or session_id.contains(".."):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = session_id.byte_at(i) as i64
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _contains_cr_or_nul_dbg(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b == 0 or b == 13:
+            return true
+        i = i + 1
+    false
+
+fn ps_is_alive(pid: text) -> bool:
+    if not _is_valid_pid_text(pid):
+        return false
+    val (_stdout, _stderr, code) = process_run("ps", ["-p", pid])
     code == 0
 
 fn session_prompt(session_id: text) -> text:
@@ -93,8 +128,11 @@ fn create_debugger_process(session: DebugSession) -> (DebugSession, text):
     (updated, "")
 
 fn send_fifo_line(fifo_path: text, line: text) -> text:
-    val (stdout, stderr, code) =
-        process_run(shell_bin(), ["-c", "printf '%s\\n' " + shell_quote(line) + " > " + shell_quote(fifo_path)])
+    if fifo_path == "" or _contains_cr_or_nul_dbg(fifo_path) or _contains_cr_or_nul_dbg(line):
+        return "invalid fifo path or command"
+    val (stdout, stderr, code) = process_run(shell_bin(), [
+        "-c", "printf '%s\\n' \"$1\" > \"$2\"", "_", line, fifo_path
+    ])
     if code != 0:
         if stderr.trim() != "":
             return stderr.trim()
@@ -103,9 +141,10 @@ fn send_fifo_line(fifo_path: text, line: text) -> text:
 
 fn read_output_delta(path: text, offset: i64) -> text:
     val all = file_read(path)
-    if all.len() <= offset:
+    val total = all.byte_len()
+    if total <= offset:
         return ""
-    all.substring(offset, all.byte_len())
+    all.substring(offset, total)
 
 fn strip_prompt(output: text, prompt: text) -> text:
     var result = output
@@ -142,7 +181,8 @@ fn run_session_command(session: DebugSession, command: text, allow_timeout: bool
     result
 
 fn build_session_dir(session_id: text) -> text:
-    mcpgdb_private_root_v1() + "/mcpgdb_" + session_id
+    val safe_id = if _is_safe_session_id(session_id): session_id else: "invalid"
+    mcpgdb_private_root_v1() + "/mcpgdb_" + safe_id
 
 fn make_session(session_id: text, backend: text, workspace_root: text) -> DebugSession:
     val session_dir = build_session_dir(session_id)
@@ -171,19 +211,19 @@ fn graceful_quit_debugger(session: DebugSession):
     shell_sleep("0.20")
 
 fn kill_process_children(pid: text):
-    val (_s, _e, _c) = process_run(shell_bin(), ["-c",
-        "pkill -TERM -P " + shell_quote(pid) + " >/dev/null 2>&1 || true"])
+    if not _is_valid_pid_text(pid):
+        return
+    val (_s, _e, _c) = process_run("pkill", ["-TERM", "-P", pid])
     shell_sleep("0.10")
-    val (_s2, _e2, _c2) = process_run(shell_bin(), ["-c",
-        "pkill -9 -P " + shell_quote(pid) + " >/dev/null 2>&1 || true"])
+    val (_s2, _e2, _c2) = process_run("pkill", ["-9", "-P", pid])
 
 fn kill_pid_escalating(pid: text):
-    val (_s1, _e1, _c1) = process_run(shell_bin(), ["-c",
-        "kill " + shell_quote(pid) + " >/dev/null 2>&1 || true"])
+    if not _is_valid_pid_text(pid):
+        return
+    val (_s1, _e1, _c1) = process_run("kill", [pid])
     shell_sleep("0.30")
     if ps_is_alive(pid):
-        val (_s2, _e2, _c2) = process_run(shell_bin(), ["-c",
-            "kill -9 " + shell_quote(pid) + " >/dev/null 2>&1 || true"])
+        val (_s2, _e2, _c2) = process_run("kill", ["-9", pid])
         shell_sleep("0.10")
 
 fn stop_session_process(session: DebugSession):

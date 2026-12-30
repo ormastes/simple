@@ -175,9 +175,12 @@ pub fn imap_literal_size(line: text) -> i64:
     while i >= 0:
         val ch = line.substring(i, i + 1)
         if ch == "{":
-            if digits == "":
+            if digits == "" or digits.byte_len() > 10:
                 return -1
-            return digits.to_int() ?? -1
+            val parsed = digits.to_int() ?? -1
+            if parsed < 0 or parsed > 1073741824:
+                return -1
+            return parsed
         if ch < "0" or ch > "9":
             return -1
         digits = ch + digits
@@ -200,7 +203,7 @@ pub fn imap_response_complete(buf: text, tag: text) -> i64:
         val line = _imap_strip_cr(buf.substring(pos, nl))
         val lit = imap_literal_size(line)
         if lit >= 0:
-            if nl + 1 + lit > total:
+            if nl + 1 > total or lit > total - (nl + 1):
                 return -1
             pos = nl + 1 + lit
             logical_start = false
@@ -250,21 +253,21 @@ fn _imap_read_item_value(buf: text, start: i64) -> (text, i64, text):
         if n < 0:
             return ("", start, "malformed literal header '" + header + "'")
         val body_start = close + 1
-        if body_start + n > total:
+        if body_start > total or n > total - body_start:
             return ("", start, "literal truncated: need " + n.to_text() + " bytes")
         return (buf.substring(body_start, body_start + n), body_start + n, "")
     if first == "\"":
         var pos = start + 1
-        var out = ""
+        var parts: [text] = []
         while pos < total:
             val ch = buf.substring(pos, pos + 1)
             if ch == "\\" and pos + 1 < total:
-                out = out + buf.substring(pos + 1, pos + 2)
+                parts.push(buf.substring(pos + 1, pos + 2))
                 pos = pos + 2
                 continue
             if ch == "\"":
-                return (out, pos + 1, "")
-            out = out + ch
+                return (parts.join(""), pos + 1, "")
+            parts.push(ch)
             pos = pos + 1
         return ("", start, "unterminated quoted string")
     if first == "(":
@@ -342,7 +345,10 @@ pub fn imap_parse_fetch_response(raw: text, tag: text) -> ImapFetchResult:
         val line = _imap_strip_cr(raw.substring(pos, line_end))
         val seq = _imap_fetch_seq(line)
         if seq >= 0:
-            val paren = pos + line.index_of("(")
+            val paren_rel = line.index_of("(")
+            if paren_rel < 0:
+                return ImapFetchResult(messages: messages, others: others, tag_seen: false, tag_status: IMAP_STATUS_BAD, tag_message: "", error: "FETCH " + seq.to_text() + ": missing '('")
+            val paren = pos + paren_rel
             val (items, after, err) = _imap_parse_fetch_items(raw, paren)
             if err != "":
                 return ImapFetchResult(messages: messages, others: others, tag_seen: false, tag_status: IMAP_STATUS_BAD, tag_message: "", error: "FETCH " + seq.to_text() + ": " + err)
@@ -360,7 +366,7 @@ pub fn imap_parse_fetch_response(raw: text, tag: text) -> ImapFetchResult:
                 data = line.substring(2, line.byte_len())
             var next = line_end + 1
             val lit = imap_literal_size(line)
-            if lit >= 0 and next + lit <= total:
+            if lit >= 0 and next <= total and lit <= total - next:
                 data = data + "\r\n" + raw.substring(next, next + lit)
                 val tail = _imap_line_end(raw, next + lit)
                 if tail < 0:
@@ -413,29 +419,30 @@ pub fn imap_fetch_flags(msg: ImapFetchMessage) -> [text]:
 pub fn imap_parse_header_fields(block: text) -> [ImapFetchItem]:
     var out: [ImapFetchItem] = []
     var name = ""
-    var value = ""
+    var value_parts: [text] = []
     for raw_line in block.split("\n"):
         val line = _imap_strip_cr(raw_line)
         if line == "":
             if name != "":
-                out.push(ImapFetchItem(name: name, value: value))
+                out.push(ImapFetchItem(name: name, value: value_parts.join(" ")))
                 name = ""
+                value_parts = []
             break
         val c0 = line.substring(0, 1)
         if (c0 == " " or c0 == "\t") and name != "":
-            value = value + " " + line.trim()
+            value_parts.push(line.trim())
             continue
         if name != "":
-            out.push(ImapFetchItem(name: name, value: value))
+            out.push(ImapFetchItem(name: name, value: value_parts.join(" ")))
             name = ""
-            value = ""
+            value_parts = []
         val colon = line.index_of(":")
         if colon <= 0:
             continue
         name = line.substring(0, colon)
-        value = line.substring(colon + 1, line.byte_len()).trim()
+        value_parts = [line.substring(colon + 1, line.byte_len()).trim()]
     if name != "":
-        out.push(ImapFetchItem(name: name, value: value))
+        out.push(ImapFetchItem(name: name, value: value_parts.join(" ")))
     out
 
 pub fn imap_header_value(fields: [ImapFetchItem], name: text) -> text:

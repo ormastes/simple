@@ -11,10 +11,10 @@
 # Dialog state tracked via t32_dialog_manager module (pure snapshots + diff).
 
 use .dap_bridge.{dap_find_session}
-use .main_lazy_json.{LB, RB, SB_L, SB_R, extract_field, jo3, jp, js, make_tool_error, make_tool_result, mcp_parse_int_or}
+use .main_lazy_json.{LB, RB, SB_L, SB_R, extract_field, jo3, jp, js, make_tool_error, make_tool_result, mcp_parse_int_or, mcp_is_safe_operand}
 
 use std.io_runtime.{process_run_bounded}
-use std.nogc_sync_mut.sffi.transient.{transient_promote}
+use std.nogc_async_mut.sffi.transient.{transient_promote}
 
 const _DIALOG_REMOTE_TIMEOUT_MS: i64 = 10000
 const _DIALOG_REMOTE_MAX_OUTPUT_BYTES: i64 = 1048576
@@ -172,6 +172,25 @@ fn dialog_compute_changes(old_snap: T32DialogSnapshot, new_snap: T32DialogSnapsh
 # T32 connection and command helpers
 # ---------------------------------------------------------------------------
 
+const _DIALOG_MAX_TRACK_TIMEOUT_MS: i64 = 60000
+
+fn _t32_is_safe_item_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0 or n > 128:
+        return false
+    var i = 0
+    while i < n:
+        val b = name.byte_at(i)
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 46 or b == 45
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _t32_port_valid(port: text) -> bool:
+    val p = mcp_parse_int_or(port, -1)
+    p >= 1 and p <= 65535
+
 # Parse T32 connection from session program field.
 # Accepts "host:port", "t32://host:port", or bare "host"
 fn _parse_t32_connection(program: text) -> (text, text):
@@ -278,6 +297,8 @@ fn _require_t32_dialog(id: text, body: text) -> (text, text, text, text):
         return (err, "", "", "")
     val session = dap_find_session(session_id)
     val (host, port) = _parse_t32_connection(program: session.program)
+    if not mcp_is_safe_operand(host) or not _t32_port_valid(port):
+        return (make_tool_error(id, -32602, "Invalid T32 host or port in session"), "", "", "")
     ("", session_id, host, port)
 
 # Brief sleep helper
@@ -302,36 +323,29 @@ pub fn handle_debug_dialog_list(id: text, body: text) -> text:
 
     # Try to enumerate windows via WinPAGE.List
     val (win_raw, win_rc) = _t32_remote(host: host, port: port, command: "WinPAGE.List")
-    var windows_arr = SB_L()
-    var first = true
+    var win_entries: [text] = []
 
     if win_rc == 0 and win_raw.trim().len() > 0:
         val lines = win_raw.split(_DIALOG_NL)
         for line in lines:
             val trimmed = line.trim()
             if trimmed.len() > 0:
-                if not first:
-                    windows_arr = windows_arr + ","
-                first = false
                 var wobj = LB()
                 wobj = wobj + jp("name", js(trimmed))
                 wobj = wobj + "," + jp("kind", js("window"))
                 wobj = wobj + RB()
-                windows_arr = windows_arr + wobj
+                win_entries.push(wobj)
 
     # If PRACTICE is in dialog state, add the active dialog entry
     if state == "dialog":
-        if not first:
-            windows_arr = windows_arr + ","
-        first = false
         var dobj = LB()
         dobj = dobj + jp("name", js("practice_dialog"))
         dobj = dobj + "," + jp("kind", js("dialog"))
         dobj = dobj + "," + jp("active", "true")
         dobj = dobj + RB()
-        windows_arr = windows_arr + dobj
+        win_entries.push(dobj)
 
-    windows_arr = windows_arr + SB_R()
+    val windows_arr = SB_L() + win_entries.join(",") + SB_R()
 
     var r = LB()
     r = r + jp("session_id", js(session_id))
@@ -356,25 +370,24 @@ fn handle_debug_dialog_read(id: text, body: text) -> text:
     val item_names = _parse_item_names(param: extract_field(body, "item_names"))
     if item_names.len() == 0:
         return make_tool_error(id, -32602, "Missing required parameter: item_names (comma-separated dialog control names)")
+    for item_name in item_names:
+        if not _t32_is_safe_item_name(item_name):
+            return make_tool_error(id, -32602, "Invalid dialog item name: " + item_name)
 
     # Query all items
     val items = _t32_collect_items(host: host, port: port, names: item_names)
 
     # Build JSON items array
-    var items_arr = SB_L()
-    var first = true
+    var item_entries: [text] = []
     for item in items:
-        if not first:
-            items_arr = items_arr + ","
-        first = false
         var iobj = LB()
         iobj = iobj + jp("name", js(item.name))
         iobj = iobj + "," + jp("exists", bool_text(item.exists))
         iobj = iobj + "," + jp("kind", js(item.kind))
         iobj = iobj + "," + jp("value", js(item.value))
         iobj = iobj + RB()
-        items_arr = items_arr + iobj
-    items_arr = items_arr + SB_R()
+        item_entries.push(iobj)
+    val items_arr = SB_L() + item_entries.join(",") + SB_R()
 
     # Store snapshot for later tracking
     val snap = T32DialogSnapshot(
@@ -422,6 +435,8 @@ fn handle_debug_dialog_click(id: text, body: text) -> text:
 
     if button_name == "":
         return make_tool_error(id, -32602, "Missing required parameter: button_name or action (end/close/ok)")
+    if not _t32_is_safe_item_name(button_name):
+        return make_tool_error(id, -32602, "Invalid dialog button name: " + button_name)
 
     # Verify button exists
     if not _t32_dialog_item_exists(host: host, port: port, name: button_name):
@@ -459,13 +474,18 @@ fn handle_debug_dialog_set_value(id: text, body: text) -> text:
     val value = extract_field(body, "value")
     if item_name == "":
         return make_tool_error(id, -32602, "Missing required parameter: item_name")
+    if not _t32_is_safe_item_name(item_name):
+        return make_tool_error(id, -32602, "Invalid dialog item name: " + item_name)
+    if value.contains("\n") or value.contains("\r") or value.contains("\u{0}"):
+        return make_tool_error(id, -32602, "Invalid dialog value: control characters disallowed")
 
     # Verify item exists
     if not _t32_dialog_item_exists(host: host, port: port, name: item_name):
         return make_tool_error(id, -32602, "Dialog item not found: " + item_name)
 
-    # Set value via DIALOG.Set
-    val (_, rc) = _t32_remote(host: host, port: port, command: "DIALOG.Set " + item_name + " \"" + value + "\"")
+    # Set value via DIALOG.Set (escape double quotes to prevent PRACTICE injection)
+    val escaped_value = value.replace("\"", "\"\"")
+    val (_, rc) = _t32_remote(host: host, port: port, command: "DIALOG.Set " + item_name + " \"" + escaped_value + "\"")
     if rc != 0:
         return make_tool_error(id, -32603, "Failed to set dialog item: " + item_name)
 
@@ -494,6 +514,9 @@ fn handle_debug_dialog_track(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: command")
 
     val item_names = _parse_item_names(param: extract_field(body, "item_names"))
+    for item_name in item_names:
+        if not _t32_is_safe_item_name(item_name):
+            return make_tool_error(id, -32602, "Invalid dialog item name: " + item_name)
 
     var timeout_ms: i64 = 3000
     val timeout_str = extract_field(body, "timeout_ms")
@@ -501,6 +524,8 @@ fn handle_debug_dialog_track(id: text, body: text) -> text:
         timeout_ms = mcp_parse_int_or(timeout_str, 3000)
         if timeout_ms < 500:
             timeout_ms = 3000
+        elif timeout_ms > _DIALOG_MAX_TRACK_TIMEOUT_MS:
+            timeout_ms = _DIALOG_MAX_TRACK_TIMEOUT_MS
 
     # --- Pre-command snapshot ---
     val pre_state = _t32_practice_state(host: host, port: port)
@@ -551,12 +576,8 @@ fn handle_debug_dialog_track(id: text, body: text) -> text:
     dialog_snapshot_store(post_snap)
 
     # --- Build changes JSON array ---
-    var changes_arr = SB_L()
-    var c_first = true
+    var change_entries: [text] = []
     for c in changes:
-        if not c_first:
-            changes_arr = changes_arr + ","
-        c_first = false
         var cobj = LB()
         cobj = cobj + jp("change_type", js(c.change_type))
         cobj = cobj + "," + jp("window_name", js(c.window_name))
@@ -567,24 +588,20 @@ fn handle_debug_dialog_track(id: text, body: text) -> text:
         if c.new_value.len() > 0:
             cobj = cobj + "," + jp("new_value", js(c.new_value))
         cobj = cobj + RB()
-        changes_arr = changes_arr + cobj
-    changes_arr = changes_arr + SB_R()
+        change_entries.push(cobj)
+    val changes_arr = SB_L() + change_entries.join(",") + SB_R()
 
     # --- Build current items JSON array ---
-    var items_arr = SB_L()
-    var i_first = true
+    var item_entries: [text] = []
     for item in post_items:
-        if not i_first:
-            items_arr = items_arr + ","
-        i_first = false
         var iobj = LB()
         iobj = iobj + jp("name", js(item.name))
         iobj = iobj + "," + jp("exists", bool_text(item.exists))
         iobj = iobj + "," + jp("kind", js(item.kind))
         iobj = iobj + "," + jp("value", js(item.value))
         iobj = iobj + RB()
-        items_arr = items_arr + iobj
-    items_arr = items_arr + SB_R()
+        item_entries.push(iobj)
+    val items_arr = SB_L() + item_entries.join(",") + SB_R()
 
     var r = LB()
     r = r + jp("session_id", js(session_id))

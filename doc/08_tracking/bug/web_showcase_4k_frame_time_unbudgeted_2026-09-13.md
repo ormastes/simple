@@ -2,7 +2,7 @@
 
 - **Filed:** 2026-09-13
 - **Area:** ui / web renderer showcase 4K lane
-Status: VERIFICATION_PENDING (P3) — 2026-12-20 rel100-bug-lane-3: configurable receipt budget gate + `cpu_simd` cold-start reversal verified; owner budget threshold & pure-Simple Vulkan 4K receipt pending
+Status: VERIFICATION_PENDING (2026-12-24, vpclean-l2). Missing: the owner's 4K budget and a Stage 4 Vulkan receipt; see blk_vpl2_showcase_4k_budget. Earlier: VERIFICATION_PENDING (P3) — 2026-12-20 rel100-bug-lane-3: configurable receipt budget gate + `cpu_simd` cold-start reversal verified; owner budget threshold & pure-Simple Vulkan 4K receipt pending
 
 ## What was measured
 

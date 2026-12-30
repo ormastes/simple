@@ -77,7 +77,20 @@ Use the candidate revision and CLI digest from the admission evidence. Use an
 isolated checkout with verified imports, no local source overlays, and no
 Git index flags that hide tracked changes. The harness checks Git-reported
 changes and verifies the guard, caller, model, worker and harness as raw Git blobs.
-Add `--preflight` to perform those checks without running the CLI or Lean.
+The caller check requires `NvmeEmu.host_reap` to call the imported guard with
+the old head and CID column length, return immediately when drained, read all
+three columns at the old head, and advance it by one. This structural check
+expects single-line imports, no module export declarations, and the explicit
+`nvme_cq_guard` binding. Add
+`--preflight` to check those inputs and the CLI digest without running the
+CLI or Lean. For the source-only check, run from the candidate checkout
+with its exact commit.
+
+```sh
+CQ_SOURCE_COMMIT="$source_commit" \
+  sh examples/09_embedded/simpleos_nvme_fw/emu/proofs/check-cq-source-model.shs --caller-contract
+```
+
 The harness pins `SIMPLE_LIB=src` and the resolved executable and
 runs the production `gen-lean source-model` worker
 (`src/app/gen_lean/source_model_v1.spl`) directly. This bypasses the public
@@ -108,6 +121,6 @@ prove that `cq_head + 1` stays representable and at most the count.
 
 Running `Queue.lean` alone checks only the handwritten model. A successful
 source check covers the scalar comparison and its cursor arithmetic. The
-caller's lowering, array operations and writer coverage remain outside that
-proof. Runtime acceptance still requires
+caller check verifies source structure. The caller's lowering, array operations
+and writer coverage remain outside the proof. Runtime acceptance still requires
 the self-hosted emulator test above.

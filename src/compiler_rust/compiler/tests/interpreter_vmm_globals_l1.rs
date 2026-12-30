@@ -15,7 +15,9 @@ const HIGH_LIMIT: u64 = 800_000_000;
 
 fn run_program(source: &str) -> (Result<i32, String>, u64) {
     let dir = tempdir().unwrap();
-    let main_path = dir.path().join("main.spl");
+    let test_dir = dir.path().join("test");
+    fs::create_dir_all(&test_dir).unwrap();
+    let main_path = test_dir.join("main.spl");
     fs::write(&main_path, source).unwrap();
 
     interpreter::clear_module_cache();
@@ -34,7 +36,7 @@ fn vmm_program(body: &str) -> String {
     format!(
         "use os.kernel.boot.mmio.{{mmio_reset_for_test}}\n\
          use os.kernel.memory.pmm.{{pmm_init_identity_range, pmm_get_manager}}\n\
-         use os.kernel.memory.vmm.{{vmm_init_sparse_for_test, vmm_active_root}}\n\
+         use os.kernel.memory.vmm_core.{{vmm_init_sparse_for_test, vmm_kernel_pml4_phys}}\n\
          \n\
          fn main() -> i32:\n{body}"
     )
@@ -65,9 +67,9 @@ fn vmm_sparse_phase_op_counts_fit_default_limit() {
             ),
         ),
         (
-            "full (+ vmm_active_root)",
+            "full (+ vmm_kernel_pml4_phys)",
             vmm_program(
-                "    mmio_reset_for_test()\n    if not pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024):\n        return 1\n    if not vmm_init_sparse_for_test(pmm_get_manager(), 0):\n        return 2\n    if vmm_active_root() == 0:\n        return 3\n    return 0\n",
+                "    mmio_reset_for_test()\n    if not pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024):\n        return 1\n    if not vmm_init_sparse_for_test(pmm_get_manager(), 0):\n        return 2\n    if vmm_kernel_pml4_phys() == 0:\n        return 3\n    return 0\n",
             ),
         ),
     ];

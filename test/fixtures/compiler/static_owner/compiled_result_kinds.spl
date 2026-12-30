@@ -1,0 +1,51 @@
+# Prints the MIR of bodies that use the results of same-module static methods.
+# static_method_result_kinds_compiled_spec.spl runs it interpreted and compiled.
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_json.{serialize_mir_function}
+
+val TYPES = "struct Counter:\n    n: i64\n    static fn big() -> i64: 5000\n    static fn ready() -> bool: false\n    static fn label() -> text: \"ab\"\n    static fn items() -> [i64]: [1, 2]\n    static fn maybe() -> i64?: Some(4)\n\n"
+
+# The rendered body of `probe`, or the first lowering error.
+fn lower_probe(result: text, expression: text) -> text:
+    val source = TYPES + "fn probe() -> " + result + ":\n    " + expression + "\n\nfn main():\n    print probe()\n"
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    var lowering = hirlowering_for_module("app.main", module_surfaces_from_modules(modules, sources).unwrap())
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["main_hir"] = hir
+    mir_lowering.prescan_module_struct_names(prescan, "main_hir")
+    val mir = mir_lowering.lower_module(hir, [hir])
+    for error in lowering.errors:
+        return "error: " + error.message
+    for error in mir_lowering.errors:
+        return "error: " + error.message
+    for function in mir.functions.values():
+        if function.name.ends_with("probe"):
+            return serialize_mir_function(function)
+    "error: no probe"
+
+fn main():
+    val big = lower_probe("text", "\"\{Counter.big()\}\"")
+    val ready = lower_probe("text", "\"\{Counter.ready()\}\"")
+    val label = lower_probe("text", "Counter.label() + \"c\"")
+    val items = lower_probe("[i64]", "Counter.items() + [3]")
+    val maybe = lower_probe("i64", "Counter.maybe() ?? 7")
+    print "big {big}"
+    print "ready {ready}"
+    print "label {label}"
+    print "items {items}"
+    print "maybe {maybe}"

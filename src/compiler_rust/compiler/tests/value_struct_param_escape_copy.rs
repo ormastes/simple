@@ -642,3 +642,93 @@ fn enum_ctor_still_copies() -> i64:
         "genuine Result.Ok ctor wrapping mutated dict must still emit >= 1 rt_dict_copy: {ctor_insts:#?}"
     );
 }
+
+#[test]
+fn transient_promotion_carrier_enums_do_not_copy_array_payloads() {
+    let src = r#"
+enum HirPhaseMemoRoot:
+    Texts([text])
+    Ints([i64])
+
+enum ModuleSurfaceRoot:
+    Texts([text])
+
+enum RegularRoot:
+    Ints([i64])
+
+fn hir_phase_memo_promote_roots(roots: [HirPhaseMemoRoot]) -> bool:
+    true
+
+fn module_surface_promote_roots(roots: [ModuleSurfaceRoot]) -> bool:
+    true
+
+class MemoHolder:
+    buckets: [i64]
+    keys: [text]
+
+    me promote_memo() -> bool:
+        var roots: [HirPhaseMemoRoot] = []
+        roots.push(HirPhaseMemoRoot.Ints(self.buckets))
+        roots.push(HirPhaseMemoRoot.Texts(self.keys))
+        self.buckets.push(-1)
+        hir_phase_memo_promote_roots(roots)
+
+struct SurfaceHolder:
+    composite_names: [text]
+
+fn promote_surface_fields(surface: SurfaceHolder) -> bool:
+    var fields: [ModuleSurfaceRoot] = []
+    fields.push(ModuleSurfaceRoot.Texts(surface.composite_names))
+    module_surface_promote_roots(fields)
+
+fn regular_enum_still_copies() -> i64:
+    var xs: [i64] = [1, 2]
+    val wrapped = RegularRoot.Ints(xs)
+    xs.push(3)
+    match wrapped:
+        case RegularRoot.Ints(ys): ys.len()
+"#;
+    let ast = Parser::new(src).parse().expect("parse");
+    let hir = hir::lower(&ast).expect("HIR");
+    let mir = mir::lower_to_mir(&hir).expect("MIR");
+
+    let promote_memo = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "MemoHolder.promote_memo" || f.name.ends_with(".promote_memo"))
+        .expect("missing MemoHolder.promote_memo");
+    let promote_memo_insts: Vec<&MirInst> = promote_memo.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+    let promote_memo_copies = promote_memo_insts.iter().filter(|i| is_call(i, "rt_array_copy")).count();
+    assert_eq!(
+        promote_memo_copies, 0,
+        "HirPhaseMemoRoot carrier must not emit rt_array_copy: {promote_memo_insts:#?}"
+    );
+
+    let promote_surface = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "promote_surface_fields" || f.name.ends_with(".promote_surface_fields"))
+        .expect("missing promote_surface_fields");
+    let promote_surface_insts: Vec<&MirInst> =
+        promote_surface.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+    let promote_surface_copies = promote_surface_insts
+        .iter()
+        .filter(|i| is_call(i, "rt_array_copy"))
+        .count();
+    assert_eq!(
+        promote_surface_copies, 0,
+        "ModuleSurfaceRoot carrier must not emit rt_array_copy: {promote_surface_insts:#?}"
+    );
+
+    let regular = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "regular_enum_still_copies")
+        .expect("missing regular_enum_still_copies");
+    let regular_insts: Vec<&MirInst> = regular.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+    let regular_copies = regular_insts.iter().filter(|i| is_call(i, "rt_array_copy")).count();
+    assert!(
+        regular_copies >= 1,
+        "regular enum wrapping mutated array must still emit >= 1 rt_array_copy: {regular_insts:#?}"
+    );
+}

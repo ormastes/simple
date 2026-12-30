@@ -4,6 +4,8 @@ use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
+use compiler.mir._MirLowering.bootstrap_globals.{bootstrap_mir_functions_reset, bootstrap_mir_modules_add, bootstrap_mir_static_count, bootstrap_mir_static_module_at, bootstrap_mir_static_symbol_id_at, bootstrap_mir_static_name_at}
+use compiler.mir._MirLowering.provider_globals.{mir_global_storage_name}
 
 fn lower_function_slot_source(src: text) -> MirModule:
     val ast = parse_full_frontend(src, "function_slot.spl", "function_slot.spl", Logger(level: 0))
@@ -12,17 +14,17 @@ fn lower_function_slot_source(src: text) -> MirModule:
     var mir_lowering = MirLowering.new(hir.symbols)
     mir_lowering.lower_module(hir)
 
-fn bootstrap_static_module(local_symbol: SymbolId) -> MirModule:
+fn bootstrap_static_module(local_symbol: SymbolId, owner: text) -> MirModule:
     val i64_type = MirType.i64()
     var statics: Dict<SymbolId, MirStatic> = {}
     statics[local_symbol] = MirStatic(
         symbol: local_symbol,
-        name: "shared",
+        name: mir_global_storage_name(owner, "shared"),
         type_: i64_type,
         init: nil,
         is_mutable: true
     )
-    MirModule(name: "", functions: {}, statics: statics, constants: {}, types: {})
+    MirModule(name: owner, functions: {}, statics: statics, constants: {}, types: {})
 
 fn bootstrap_global_access_function(local_symbol: SymbolId) -> MirFunction:
     val i64_type = MirType.i64()
@@ -71,26 +73,23 @@ describe "Module-global function pointer MIR lowering", tag: ["only-compiled"]:
     it "remaps same-named module statics and their accesses independently":
         bootstrap_mir_functions_reset()
         val local_symbol = SymbolId(id: 7)
-        val first_remap = bootstrap_mir_static_remap_add(bootstrap_static_module(local_symbol), "alpha")
-        val second_remap = bootstrap_mir_static_remap_add(bootstrap_static_module(local_symbol), "beta")
-        val first_symbol = first_remap[local_symbol.id]
-        val second_symbol = second_remap[local_symbol.id]
-        val rewritten = bootstrap_mir_rewrite_global_references(bootstrap_global_access_function(local_symbol), second_remap)
+        bootstrap_mir_modules_add(bootstrap_static_module(local_symbol, "alpha"))
+        bootstrap_mir_modules_add(bootstrap_static_module(local_symbol, "beta"))
 
-        expect(first_symbol.id == second_symbol.id).to_equal(false)
         expect(bootstrap_mir_static_count()).to_equal(2)
-        expect(bootstrap_mir_static_at(0).name == bootstrap_mir_static_at(1).name).to_equal(false)
-        match rewritten.blocks[0].instructions[0].kind:
-            case MirInstKind.LoadGlobal(_, symbol): expect(symbol.id).to_equal(second_symbol.id)
-            case _: fail("expected rewritten LoadGlobal")
-        match rewritten.blocks[0].instructions[1].kind:
-            case MirInstKind.StoreGlobal(symbol, _): expect(symbol.id).to_equal(second_symbol.id)
-            case _: fail("expected rewritten StoreGlobal")
+        expect(bootstrap_mir_static_module_at(0) == bootstrap_mir_static_module_at(1)).to_equal(false)
+        expect(bootstrap_mir_static_symbol_id_at(0)).to_equal(local_symbol.id)
+        expect(bootstrap_mir_static_symbol_id_at(1)).to_equal(local_symbol.id)
+        val first_name = bootstrap_mir_static_name_at(0)
+        val second_name = bootstrap_mir_static_name_at(1)
+        expect(first_name == second_name).to_equal(false)
+        expect(first_name).to_equal("alpha__shared")
+        expect(second_name).to_equal("beta__shared")
         bootstrap_mir_functions_reset()
-        val repeated_first = bootstrap_mir_static_remap_add(bootstrap_static_module(local_symbol), "alpha")[local_symbol.id]
-        val repeated_second = bootstrap_mir_static_remap_add(bootstrap_static_module(local_symbol), "beta")[local_symbol.id]
-        expect(repeated_first.id).to_equal(first_symbol.id)
-        expect(repeated_second.id).to_equal(second_symbol.id)
+        bootstrap_mir_modules_add(bootstrap_static_module(local_symbol, "alpha"))
+        bootstrap_mir_modules_add(bootstrap_static_module(local_symbol, "beta"))
+        expect(bootstrap_mir_static_name_at(0)).to_equal(first_name)
+        expect(bootstrap_mir_static_name_at(1)).to_equal(second_name)
         bootstrap_mir_functions_reset()
 
     it "loads the mutable slot and calls its current function indirectly":
@@ -102,7 +101,7 @@ describe "Module-global function pointer MIR lowering", tag: ["only-compiled"]:
         var saw_direct_cleanup_call = false
 
         for function in mir.functions.values():
-            if function.name == "install" or function.name == "invoke":
+            if function.name == "install" or function.name.ends_with(".install") or function.name == "invoke" or function.name.ends_with(".invoke"):
                 for block in function.blocks:
                     for instruction in block.instructions:
                         match instruction.kind:
@@ -115,7 +114,7 @@ describe "Module-global function pointer MIR lowering", tag: ["only-compiled"]:
                             case MirInstKind.Call(_, operand, _):
                                 match operand.kind:
                                     case MirOperandKind.Const(MirConstValue.Str(name), _):
-                                        if name == "cleanup":
+                                        if name == "cleanup" or name.ends_with(".cleanup"):
                                             saw_direct_cleanup_call = true
                                     case _:
                                         pass
@@ -135,14 +134,14 @@ describe "Module-global function pointer MIR lowering (merged from legacy copy)"
         val mir = lower_function_slot_source(source)
         var saw_direct_helper_call = false
         for function in mir.functions.values():
-            if function.name == "caller":
+            if function.name == "caller" or function.name.ends_with(".caller"):
                 for block in function.blocks:
                     for instruction in block.instructions:
                         match instruction.kind:
                             case MirInstKind.Call(_, operand, _):
                                 match operand.kind:
                                     case MirOperandKind.Const(MirConstValue.Str(name), _):
-                                        if name == "helper":
+                                        if name == "helper" or name.ends_with(".helper"):
                                             saw_direct_helper_call = true
                                     case _:
                                         pass

@@ -1,0 +1,87 @@
+# Native-lane check of std.common.crypto.constant_time: specs run on the
+# interpreter only. Exit 0 when every case holds, else the number that failed.
+use std.common.crypto.constant_time.{constant_time_compare, constant_time_compare_bytes}
+use std.common.crypto.ed25519_field.{fe_from_bytes, fe_eq, fe_is_zero, fe_one, fe_zero, fe_cond_select}
+use std.nogc_sync_mut.http.auth.basic.{http_basic_ct_verify}
+use std.nogc_sync_mut.io.crypto_sffi.{hash_sha256, hash_verify, hmac_sha256, hmac_verify}
+use std.common.crypto.aes_gcm.{aes128_gcm_encrypt, aes128_gcm_decrypt, AesGcmResult}
+
+fn _bytes(count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push((i & 255).to_u8())
+        i = i + 1
+    out
+
+fn _flipped(count: i64, at: i64) -> [u8]:
+    var out = _bytes(count)
+    out[at] = out[at] ^ 128u8
+    out
+
+# One byte differs by 19: the seed once decoded that barrier result as 0.
+fn _off_by_19(source: [u8], at: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < source.len():
+        out.push(if i == at: source[i] ^ 19u8 else: source[i])
+        i = i + 1
+    out
+
+fn _opens(tag: [u8]) -> bool:
+    match aes128_gcm_decrypt(_bytes(16), _bytes(12), [], [], tag):
+        case AesGcmResult.Ok(_): true
+        case AesGcmResult.Err(_): false
+
+fn _case(name: text, got: bool, want: bool) -> i64:
+    if got == want:
+        print "PASS {name}"
+        return 0
+    print "FAIL {name}: got {got}"
+    1
+
+fn main() -> i64:
+    var bad = 0
+    bad = bad + _case("bytes equal", constant_time_compare_bytes(_bytes(32), _bytes(32)), true)
+    bad = bad + _case("bytes first differs", constant_time_compare_bytes(_bytes(32), _flipped(32, 0)), false)
+    bad = bad + _case("bytes middle differs", constant_time_compare_bytes(_bytes(32), _flipped(32, 16)), false)
+    bad = bad + _case("bytes last differs", constant_time_compare_bytes(_bytes(32), _flipped(32, 31)), false)
+    bad = bad + _case("bytes length differs", constant_time_compare_bytes(_bytes(32), _bytes(31)), false)
+    bad = bad + _case("bytes both empty", constant_time_compare_bytes([], []), true)
+    bad = bad + _case("bytes one empty", constant_time_compare_bytes([], _bytes(1)), false)
+    bad = bad + _case("text equal", constant_time_compare("secret", "secret"), true)
+    bad = bad + _case("text first differs", constant_time_compare("secret", "Secret"), false)
+    bad = bad + _case("text middle differs", constant_time_compare("secret", "seCret"), false)
+    bad = bad + _case("text last differs", constant_time_compare("secret", "secreT"), false)
+    bad = bad + _case("text length differs", constant_time_compare("secret", "secre"), false)
+    bad = bad + _case("text both empty", constant_time_compare("", ""), true)
+    val tag = aes128_gcm_encrypt(_bytes(16), _bytes(12), [], [])
+    bad = bad + _case("gcm right tag", _opens(tag), true)
+    bad = bad + _case("gcm wrong tag", _opens(_bytes(16)), false)
+    bad = bad + _case("gcm tag off by 19", _opens(_off_by_19(tag, 7)), false)
+    val framed = _flipped(48, 45)
+    bad = bad + _case("slice equal", constant_time_compare_bytes(framed[10:42], _bytes(42)[10:42]), true)
+    bad = bad + _case("slice differs", constant_time_compare_bytes(framed[16:48], _bytes(48)[16:48]), false)
+    bad = bad + _case("basic right", http_basic_ct_verify([97u8], [98u8, 99u8], [97u8], [98u8, 99u8]), true)
+    bad = bad + _case("basic wrong", http_basic_ct_verify([97u8], [98u8, 99u8], [97u8], [98u8, 112u8]), false)
+    bad = bad + _case("field equal", fe_eq(fe_one(), fe_one()), true)
+    bad = bad + _case("field differs", fe_eq(fe_one(), fe_zero()), false)
+    bad = bad + _case("field off by 19", fe_eq(fe_from_bytes(_off_by_19(_bytes(32), 3)), fe_from_bytes(_bytes(32))), false)
+    bad = bad + _case("bytes off by 19", constant_time_compare_bytes(_bytes(32), _off_by_19(_bytes(32), 9)), false)
+    bad = bad + _case("text off by 19", constant_time_compare("abc", "rbc"), false)
+    val digest = hash_sha256("abc")
+    val mac = hmac_sha256("key", "abc")
+    bad = bad + _case("hash right", hash_verify("abc", digest), true)
+    bad = bad + _case("hash wrong", hash_verify("abd", digest), false)
+    bad = bad + _case("hash off by 19", hash_verify("abc", digest.replace("ba78", "br78")), false)
+    bad = bad + _case("hash empty", hash_verify("abc", ""), false)
+    bad = bad + _case("hmac right", hmac_verify("key", "abc", mac), true)
+    bad = bad + _case("hmac wrong", hmac_verify("key", "abd", mac), false)
+    bad = bad + _case("hmac empty", hmac_verify("key", "abc", ""), false)
+    bad = bad + _case("field zero", fe_is_zero(fe_zero()), true)
+    bad = bad + _case("field one", fe_is_zero(fe_one()), false)
+    bad = bad + _case("select a", fe_is_zero(fe_cond_select(fe_zero(), fe_one(), 0)), true)
+    bad = bad + _case("select b", fe_is_zero(fe_cond_select(fe_zero(), fe_one(), 1)), false)
+    if bad == 0:
+        print "constant time: all passed"
+    bad

@@ -21,6 +21,7 @@ use app.cli.bootstrap_backend_installer.{bootstrap_backend_request_error_v1}
 # Helpers from cli_ops.spl
 use app.io.env_ops (env_get, env_set)
 use compiler.backend.simple_core_runtime_archive.{hosted_simple_core_bundle_v1, hosted_simple_core_archive_v1, hosted_simple_core_digest_v1, hosted_simple_core_family_owner_v1}
+use compiler.backend.baremetal_native_link.{baremetal_link_arch_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use compiler.driver.driver_aot_optional_packaging_v1.{
     aspect_pack_publish_staged_v1, aspect_pack_read_and_verify_receipt_v1,
@@ -44,6 +45,7 @@ use compiler.driver.driver (
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.common.structural_contracts.environment_variant_policy_collection_v1.{
     EnvironmentVariantPolicyCollectionV1}
+use compiler.driver.driver_build.package_stdlib_authority_v1.{package_stdlib_path_v1}
 use app.io._CliCompile.native_build_closure.{_native_build_entry_closure, _nb_scv_snapshot_path_v1, native_build_closure_snapshot_root_v1, native_build_closure_source_roots_v1, native_build_preclosed_limit_error_v1}
 use app.io._CliCompile.build_intermediate_policy.{
     native_build_cleanup_stale_intermediates, native_build_finish_intermediate,
@@ -59,6 +61,8 @@ use compiler.driver.driver_source_loading.{
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{
     native_entry_closure_handoff_prepare_v1, native_entry_closure_handoff_clear_v1}
+use compiler.driver.driver_build.native_mir_fork_v1.{
+    native_mir_fork_shard_ended_in_process_v1, native_mir_fork_persistent_exit_code_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{
     native_file_worker_env_failure_receipt_publish_v1}
 use app.io._CliCompile.native_build_closure_request_admit.{
@@ -81,7 +85,9 @@ use std.nogc_sync_mut.src.collections.hashmap.{HashMap}
 # 10,910 export bindings and cost 692ms. Removed as dead imports.
 use compiler.common.driver_core_types (CompileOptions, CompileMode, CompileResult, driver_core_compile_options_default, compile_result_errors, compileoptions_normalize_mir_optimization)
 use app.cli.native_build_output_plan.{native_build_is_standalone_flag_v1,
-    native_build_output_format_v1, native_build_apply_failure_policy_v1}
+    native_build_output_format_v1, native_build_apply_failure_policy_v1,
+    native_build_phased_route_debug_gate_v1}
+use compiler.common.driver_core_modes.{driver_output_format_is_both}
 use app.startup.launch_metadata.{launch_metadata_for_native_build, launch_metadata_sidecar_path, render_launch_metadata_sidecar}
 use app.build.targets.action_identity (NATIVE_ACTION_INPUT_PRODUCER_V1, NativeActionInputIdentityV1, darwin_target_identity_digest_v1, publish_current_native_action_input_v1, load_current_native_action_input_v1, darwin_macho_slice_error_v1, darwin_object_artifact_error_v1, darwin_archive_artifact_error_v1, darwin_object_target_identity_digest_v1, canonical_darwin_target_triple_v1, canonical_darwin_deployment_target_v1, canonical_darwin_cpu_features_v1, darwin_sdk_identity_v1, darwin_link_tool_identity_v1)
 use app.build.targets.artifact_receipt (ImportedClosureInputV1, digest_is_sha256, publish_dependency_manifest_layer_v1, publish_imported_closure_layer_v1, target_cache_namespace_v1, target_action_key_v1)
@@ -855,6 +861,7 @@ pub struct CliNativeBuildParsedOptionsV1:
     hir_shard: text = ""
     mir_shard: text = ""
     runtime_path: text = ""
+    linker_script: text = ""
     backend_plugin_path: text = ""
     optimization_requested: bool = false
     no_borrow_check: bool = false
@@ -937,6 +944,7 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
     var hir_shard: text = ""
     var mir_shard: text = ""
     var runtime_path = ""
+    var linker_script = ""
     var backend_plugin_path = ""
     var optimization_requested = false
     var no_borrow_check = false
@@ -1062,7 +1070,15 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         elif a == "--file-workers":
             file_workers_mode = "1"
         elif a == "--no-file-workers":
-            file_workers_mode = "0"
+            val phased_gate_err = native_build_phased_route_debug_gate_v1(
+                args,
+                env_get("SIMPLE_FILE_WORKERS") ?? "",
+                env_get("SIMPLE_HIR_SHARDING") ?? "",
+                env_get("SIMPLE_MIR_SHARDING") ?? "",
+                env_get("SIMPLE_ALLOW_PHASED_DEBUG_BUILD") ?? "",
+                env_get("SIMPLE_MIR_SHARD_COUNT") ?? "")
+            _cli_eprint("Error: " + if phased_gate_err != "": phased_gate_err else: "refused: --no-file-workers (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported")
+            return cli_native_build_parse_failure_v1()
         elif a == "--threads" or a == "--jobs" or a == "-j":
             if j + 1 >= args.len():
                 _cli_eprint("Error: {a} requires a positive integer")
@@ -1272,10 +1288,14 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
                 env_set("SIMPLE_RUNTIME_OWNER", args[j])
         elif a.starts_with("--runtime-owner="):
             env_set("SIMPLE_RUNTIME_OWNER", a.substring(16))
-        elif a == "--timeout" or a == "--runtime-bundle" or a == "--linker-script":
+        elif a == "--timeout" or a == "--runtime-bundle":
             # The public wrapper consumes these values; consume them here
             # too so compatibility options cannot reinterpret one as entry.
             j = j + 1
+        elif a == "--linker-script":
+            if j + 1 < args.len():
+                j = j + 1
+                linker_script = args[j]
         elif cli_native_build_policy_value_flag(a):
             # The parent-to-worker handoff already validated and retained
             # these values. E3 consumes the typed handoff; this legacy argv
@@ -1286,8 +1306,10 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
             if j + 1 < args.len():
                 j = j + 1
                 runtime_path = args[j]
-        elif a.starts_with("--timeout=") or a.starts_with("--runtime-bundle=") or a.starts_with("--linker-script=") or a == "--no-incremental":
+        elif a.starts_with("--timeout=") or a.starts_with("--runtime-bundle=") or a == "--no-incremental":
             pass
+        elif a.starts_with("--linker-script="):
+            linker_script = a.substring(16)
         elif a.starts_with("--runtime-path="):
             runtime_path = a.substring(15)
         elif cli_native_build_inline_policy_flag(a):
@@ -1397,6 +1419,7 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         hir_shard: hir_shard,
         mir_shard: mir_shard,
         runtime_path: runtime_path,
+        linker_script: linker_script,
         backend_plugin_path: backend_plugin_path,
         optimization_requested: optimization_requested,
         no_borrow_check: no_borrow_check,
@@ -1444,7 +1467,7 @@ fn cli_native_build_print_help_v1() -> i64:
     print "  --debug-storage <auto|embedded|external|split-dwarf|pdb>  Debug output storage"
     print "  --linker <auto|internal|lld|lld-link|mold|ld|native_prefer_mold>  Linker selection"
     print "  --xray-startup-consumer Request a checked resident startup consumer (requires explicit --xray, LLVM/Linux executable)"
-    print "  --xray               Request XRay instrumentation (requires --profile dev --mode one-binary and a supported backend/target)"
+    print "  --xray               Request XRay instrumentation (requires --profile dev and a supported backend/target)"
     print "  --managed-build-phase <phase3|phase4>  Managed target policy; never admission authority"
     print "  --release-optimized  Max optimization: -O3 + x86-64-v3 + ThinLTO"
     cli_print_shared_opt_level_help()
@@ -1530,6 +1553,7 @@ struct CliNativeBuildSavedEnvV1:
     keep_intermediates: text?
     print_intermediates: text?
     native_build_mode: text?
+    native_emit_smf: text?
     library_units: text?
     stage3_dynlib: text?
     dynlib_explicit: text?
@@ -1539,6 +1563,8 @@ struct CliNativeBuildSavedEnvV1:
     parse_closure_request: text?
     parse_closure_request_digest: text?
     simple_linker: text?
+    native_linker_script: text?
+    simple_linker_script: text?
     native_lto: text?
     native_debug_storage: text?
     native_debug_info: text?
@@ -1568,6 +1594,7 @@ fn cli_native_build_save_env_v1() -> CliNativeBuildSavedEnvV1:
         keep_intermediates: native_build_env_saved_v1("SIMPLE_KEEP_BUILD_INTERMEDIATES"),
         print_intermediates: native_build_env_saved_v1("SIMPLE_PRINT_BUILD_INTERMEDIATES"),
         native_build_mode: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_MODE"),
+        native_emit_smf: native_build_env_saved_v1("SIMPLE_NATIVE_EMIT_SMF"),
         library_units: native_build_env_saved_v1("SIMPLE_NATIVE_LIBRARY_UNITS"),
         stage3_dynlib: native_build_env_saved_v1("SIMPLE_STAGE3_LIB_DYNLIB"),
         dynlib_explicit: native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT"),
@@ -1577,6 +1604,8 @@ fn cli_native_build_save_env_v1() -> CliNativeBuildSavedEnvV1:
         parse_closure_request: native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST"),
         parse_closure_request_digest: native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST"),
         simple_linker: native_build_env_saved_v1("SIMPLE_LINKER"),
+        native_linker_script: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT"),
+        simple_linker_script: native_build_env_saved_v1("SIMPLE_LINKER_SCRIPT"),
         native_lto: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LTO"),
         native_debug_storage: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE"),
         native_debug_info: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO")
@@ -1606,6 +1635,7 @@ fn cli_native_build_restore_env_v1(saved: CliNativeBuildSavedEnvV1):
     native_build_env_restore_v1("SIMPLE_KEEP_BUILD_INTERMEDIATES", saved.keep_intermediates)
     native_build_env_restore_v1("SIMPLE_PRINT_BUILD_INTERMEDIATES", saved.print_intermediates)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_MODE", saved.native_build_mode)
+    native_build_env_restore_v1("SIMPLE_NATIVE_EMIT_SMF", saved.native_emit_smf)
     native_build_env_restore_v1("SIMPLE_NATIVE_LIBRARY_UNITS", saved.library_units)
     native_build_env_restore_v1("SIMPLE_STAGE3_LIB_DYNLIB", saved.stage3_dynlib)
     native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", saved.dynlib_explicit)
@@ -1615,6 +1645,8 @@ fn cli_native_build_restore_env_v1(saved: CliNativeBuildSavedEnvV1):
     native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST", saved.parse_closure_request)
     native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", saved.parse_closure_request_digest)
     native_build_env_restore_v1("SIMPLE_LINKER", saved.simple_linker)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", saved.native_linker_script)
+    native_build_env_restore_v1("SIMPLE_LINKER_SCRIPT", saved.simple_linker_script)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LTO", saved.native_lto)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", saved.native_debug_storage)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO", saved.native_debug_info)
@@ -1827,6 +1859,7 @@ fn _cli_native_build_inner(
         var hir_shard: text = parsed.hir_shard
         var mir_shard: text = parsed.mir_shard
         var runtime_path: text = parsed.runtime_path
+        var linker_script: text = parsed.linker_script
         val effective_backend_plugin_path: text = if parsed.backend_plugin_path != "":
             parsed.backend_plugin_path
         else:
@@ -1932,6 +1965,7 @@ fn _cli_native_build_inner(
         val old_native_runtime_bundle = env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
         val old_runtime_path = env_get("SIMPLE_RUNTIME_PATH") ?? ""
         val old_core_runtime_path = env_get("SIMPLE_CORE_RUNTIME_PATH") ?? ""
+        val old_linker_script = env_get("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT") ?? ""
         val old_native_noop_final_output = env_get("SIMPLE_NATIVE_NOOP_FINAL_OUTPUT") ?? ""
         val old_keep_intermediates = env_get("SIMPLE_KEEP_BUILD_INTERMEDIATES") ?? ""
         val old_print_intermediates = env_get("SIMPLE_PRINT_BUILD_INTERMEDIATES") ?? ""
@@ -1991,6 +2025,9 @@ fn _cli_native_build_inner(
         if runtime_path != "":
             env_set("SIMPLE_RUNTIME_PATH", runtime_path)
             env_set("SIMPLE_CORE_RUNTIME_PATH", runtime_path)
+        if linker_script != "":
+            env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", linker_script)
+            env_set("SIMPLE_LINKER_SCRIPT", linker_script)
         val hosted_core_bundle = env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
         val llvm_executable = (backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib") and
             not emit_object and not emit_entry_object and not emit_archive and not emit_shared
@@ -2047,7 +2084,7 @@ fn _cli_native_build_inner(
             preclosed_snapshot_root = admitted_request.snapshot.snapshot_root
             preclosed_source_roots = admitted_request.binding.source_roots
             for identity in selected.identities:
-                preclosed_identities = preclosed_identities.push(preclosed_snapshot_root + "/" + identity)
+                preclosed_identities = preclosed_identities.push(package_stdlib_path_v1(preclosed_snapshot_root, identity))
             native_action_entry = admitted_request.snapshot.snapshot_root + "/" +
                 admitted_request.binding.entry
             if verbose:
@@ -2098,12 +2135,15 @@ fn _cli_native_build_inner(
             _cli_eprint("Error: could not export SIMPLE_NATIVE_NOOP_FINAL_OUTPUT={output}")
             return 1
         val old_native_build_mode = env_get("SIMPLE_NATIVE_BUILD_MODE") ?? ""
+        val old_native_emit_smf = env_get("SIMPLE_NATIVE_EMIT_SMF") ?? ""
+        val output_format = native_build_output_format_v1(emit_smf)
         val old_library_units_env = env_get("SIMPLE_NATIVE_LIBRARY_UNITS") ?? ""
         val old_stage3_dynlib_env = env_get("SIMPLE_STAGE3_LIB_DYNLIB") ?? ""
         val old_dynlib_explicit_env = env_get("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT") ?? ""
         val old_static_explicit_env = native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT")
         val old_file_workers_env = native_build_env_saved_v1("SIMPLE_FILE_WORKERS")
         env_set("SIMPLE_NATIVE_BUILD_MODE", build_mode)
+        env_set("SIMPLE_NATIVE_EMIT_SMF", if driver_output_format_is_both(output_format): "1" else: "")
         if library_units_mode == "static":
             env_set("SIMPLE_NATIVE_LIBRARY_UNITS", "1")
             env_set("SIMPLE_STAGE3_LIB_DYNLIB", "0")
@@ -2121,6 +2161,21 @@ fn _cli_native_build_inner(
             env_set("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", "")
         else:
             env_set("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", "")
+        val is_shard_child = parse_shard != "" or hir_shard != "" or mir_shard != "" or
+            (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
+            (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
+            (env_get("SIMPLE_MIR_SHARD") ?? "") != ""
+        if not is_shard_child:
+            val phased_gate_err = native_build_phased_route_debug_gate_v1(
+                args,
+                if file_workers_mode != "": file_workers_mode else: (env_get("SIMPLE_FILE_WORKERS") ?? ""),
+                env_get("SIMPLE_HIR_SHARDING") ?? "",
+                env_get("SIMPLE_MIR_SHARDING") ?? "",
+                env_get("SIMPLE_ALLOW_PHASED_DEBUG_BUILD") ?? "",
+                env_get("SIMPLE_MIR_SHARD_COUNT") ?? "")
+            if phased_gate_err != "":
+                _cli_eprint("Error: " + phased_gate_err)
+                return 2
         if file_workers_mode != "":
             env_set("SIMPLE_FILE_WORKERS", file_workers_mode)
         env_set("SIMPLE_KEEP_BUILD_INTERMEDIATES", if keep_intermediates: "1" else: "")
@@ -2164,10 +2219,12 @@ fn _cli_native_build_inner(
             options.mode = CompileMode.Aot
             options.cli_mode_text = "aot"
             options.output_file = Some(staged_output)
-            options.output_format = native_build_output_format_v1(build_mode, true, false, native_group_requested)
+            options.output_format = output_format
             options.backend = backend
             options.backend_plugin_path = effective_backend_plugin_path
             options.native_target = native_target
+            if linker_script != "" and baremetal_link_arch_v1(native_target, host_arch()) != "":
+                options.native_linker_flags = options.native_linker_flags + ["-T", linker_script]
             options.release = release
             options.debug_info = debug_info
             options.xray_enabled = xray_enabled
@@ -2230,11 +2287,12 @@ fn _cli_native_build_inner(
             options.mode = CompileMode.Aot
             options.cli_mode_text = "aot"
             options.output_file = Some(staged_output)
-            options.output_format = native_build_output_format_v1(build_mode, false,
-                emit_object or emit_entry_object or emit_archive or emit_shared, native_group_requested)
+            options.output_format = output_format
             options.backend = backend
             options.backend_plugin_path = effective_backend_plugin_path
             options.native_target = native_target
+            if linker_script != "" and baremetal_link_arch_v1(native_target, host_arch()) != "":
+                options.native_linker_flags = options.native_linker_flags + ["-T", linker_script]
             options.release = release
             options.debug_info = debug_info
             options.xray_enabled = xray_enabled
@@ -2269,9 +2327,12 @@ fn _cli_native_build_inner(
                 _cli_eprint("[native-build] Driver finished")
             driver_result
         env_set("SIMPLE_NATIVE_NOOP_FINAL_OUTPUT", old_native_noop_final_output)
+        if linker_script != "":
+            env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", old_linker_script)
         env_set("SIMPLE_KEEP_BUILD_INTERMEDIATES", old_keep_intermediates)
         env_set("SIMPLE_PRINT_BUILD_INTERMEDIATES", old_print_intermediates)
         env_set("SIMPLE_NATIVE_BUILD_MODE", old_native_build_mode)
+        env_set("SIMPLE_NATIVE_EMIT_SMF", old_native_emit_smf)
         env_set("SIMPLE_NATIVE_LIBRARY_UNITS", old_library_units_env)
         env_set("SIMPLE_STAGE3_LIB_DYNLIB", old_stage3_dynlib_env)
         env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", old_dynlib_explicit_env)
@@ -2286,6 +2347,19 @@ fn _cli_native_build_inner(
                         return 1
                     _cli_eprint("\n[native-build] Artifact published: {group_result_path}\n")
                     return 0
+                # A MIR shard that ended in this process wrote objects only; the
+                # worker takes the recorded code as the result of the unit.
+                val post_success = cli_native_build_post_success_action_v1(staged_output)
+                if post_success.kind == "shard_in_process":
+                    cli_native_build_restore_result_env_v1(
+                        old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
+                        old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
+                        old_core_runtime_path, old_native_runtime_bundle, old_native_target, old_native_cpu,
+                        old_native_threads, runtime_bundle_explicit, set_native_target, set_native_cpu,
+                        native_threads
+                    )
+                    native_build_finish_intermediate(staged_output, keep_intermediates, print_intermediates)
+                    return post_success.exit_code_text.to_int() ?? native_mir_fork_persistent_exit_code_v1()
                 # Root-cause guard for the exit-0-with-no-binary hang
                 # (doc/08_tracking/bug/native_build_worker_zombie_parent_hang_2026-07-03.md):
                 # the driver/linker pipeline can report Success (e.g. a linker
@@ -2294,7 +2368,7 @@ fn _cli_native_build_inner(
                 # fail loudly here, at the single funnel all native-build exits
                 # pass through, instead of leaving callers to discover a missing
                 # binary after trusting exit code 0.
-                if not _cli_file_exists_impl(staged_output):
+                if post_success.kind == "missing_output":
                     cli_native_build_restore_result_env_v1(
                         old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
                         old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
@@ -2445,6 +2519,30 @@ fn _cli_native_build_inner(
             _cli_eprint("Error: native-build requires --backend=llvm-lib in the pure Simple command path")
         _cli_eprint("The Rust seed is bootstrap-only; native-build no longer falls back to rt_native_build.")
         return 1
+
+pub struct CliNativeBuildPostSuccessActionV1:
+    kind: text
+    exit_code_text: text
+
+# Post-driver decision on CompileResult.Success: an in-process MIR shard writes
+# objects only (never the linked output binary), so when a recorded shard exit
+# code exists we return it early before checking for `staged_output`. Real
+# linking processes still fail closed when `staged_output` is missing.
+pub fn cli_native_build_post_success_action_v1(staged_output: text) -> CliNativeBuildPostSuccessActionV1:
+    if native_mir_fork_shard_ended_in_process_v1():
+        return CliNativeBuildPostSuccessActionV1(
+            kind: "shard_in_process",
+            exit_code_text: "{native_mir_fork_persistent_exit_code_v1()}"
+        )
+    if not _cli_file_exists_impl(staged_output):
+        return CliNativeBuildPostSuccessActionV1(
+            kind: "missing_output",
+            exit_code_text: "1"
+        )
+    CliNativeBuildPostSuccessActionV1(
+        kind: "verify_output",
+        exit_code_text: "0"
+    )
 
 pub fn cli_native_build(args: [text]) -> i64:
     val rc = _cli_native_build(args, None)

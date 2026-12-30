@@ -10,13 +10,18 @@ use compiler.mir.mir_instruction_graph.{MirModule, MirFunction}
 use compiler.mir.mir_instructions.{MirInstKind, MirTerminator}
 use compiler.mir.verification_call_identity.{ResolvedDirectCallManifestV1,
     resolved_direct_call_module_hash_v1}
-use compiler.mir.verification_call_manifest_finalizer.{finalize_resolved_direct_call_manifest_v1}
+use compiler.mir.verification_call_manifest_finalizer.{UnboundRuntimeDirectCallsV1, finalize_resolved_direct_call_manifest_v1,
+    unbound_runtime_direct_calls_v1}
 use compiler.mir.verification_ir.{ResolvedVerificationIrModuleV2,
     verification_ir_module_from_resolved_mir_v2}
 
 pub struct ResolvedCallLoweringV1:
     module: MirModule
     calls: ResolvedDirectCallManifestV1
+
+pub struct CallLoweringDiagnosticsV1:
+    result: Result<ResolvedCallLoweringV1, text>
+    unbound_runtime_calls: UnboundRuntimeDirectCallsV1?
 
 fn verification_call_boundary_v1(module: MirModule) -> text:
     for key in module.functions.keys():
@@ -43,9 +48,9 @@ fn verification_capture_target_key_v1(target: MirTargetContext) -> text:
     # even when those inputs happen to produce the same final MIR body.
     "C1-MIR-TARGET-v2|" + mir_target_context_identity_payload_v1(target)
 
-pub fn lower_module_with_resolved_calls_for_target_v1(module: HirModule,
-    target: MirTargetContext
-) -> Result<ResolvedCallLoweringV1, text>:
+fn verification_call_lowering_v1(module: HirModule,
+    target: MirTargetContext, report_runtime: bool
+) -> Result<CallLoweringDiagnosticsV1, text>:
     if module == None or module.symbols == None:
         return Err("FV2-E-CALL-SOURCE-OWNER: a retained source module and symbol environment are required")
     val symbols = verification_source_environment_v1(module.symbols)?
@@ -70,9 +75,28 @@ pub fn lower_module_with_resolved_calls_for_target_v1(module: HirModule,
         resolved_direct_call_module_hash_v1(mir) + "|path=" +
         module.path.len().to_string() + ":" + module.path + "|target=" +
         verification_capture_target_key_v1(target) + "|captures=" + rows.join(";"))
-    val calls = finalize_resolved_direct_call_manifest_v1(mir, receipt,
-        lowering.verification_call_captures)?
-    Ok(ResolvedCallLoweringV1(mir, calls))
+    match finalize_resolved_direct_call_manifest_v1(mir, receipt, lowering.verification_call_captures):
+        case Ok(calls):
+            Ok(CallLoweringDiagnosticsV1(result: Ok(ResolvedCallLoweringV1(mir, calls)), unbound_runtime_calls: None))
+        case Err(message):
+            val report = if report_runtime and message.starts_with("FV2-E-CALL-IDENTITY-MISSING:"):
+                Some(unbound_runtime_direct_calls_v1(mir, lowering.verification_call_captures))
+            else:
+                None
+            Ok(CallLoweringDiagnosticsV1(result: Err(message), unbound_runtime_calls: report))
+
+pub fn lower_module_with_resolved_calls_for_target_v1(module: HirModule,
+    target: MirTargetContext
+) -> Result<ResolvedCallLoweringV1, text>:
+    val lowering = verification_call_lowering_v1(module, target, false)?
+    lowering.result
+
+pub fn lower_module_with_call_diagnostics_v1(module: HirModule,
+    target: MirTargetContext
+) -> CallLoweringDiagnosticsV1:
+    match verification_call_lowering_v1(module, target, true):
+        case Ok(value): value
+        case Err(message): CallLoweringDiagnosticsV1(result: Err(message), unbound_runtime_calls: None)
 
 pub fn verification_ir_module_from_hir_calls_v1(module: HirModule,
     source_hash: text, expanded_hash: text, woven_hash: text, policy_hash: text

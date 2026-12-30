@@ -16,6 +16,8 @@ use std.nogc_sync_mut.editor.panels.hierarchy.{HierarchyPanel, build_hierarchy_e
 use std.nogc_sync_mut.editor.panels.inspector.{InspectorPanel}
 use std.nogc_sync_mut.editor.panels.asset_browser.{AssetBrowserPanel}
 use std.nogc_sync_mut.editor.panels.audio_mixer.{AudioMixerPanel}
+use std.common.drawing.paint_edit.{PaintError}
+use std.nogc_sync_mut.drawing.paint_file.{save_paint_file}
 use std.nogc_sync_mut.drawing.tool_app.{DrawingToolApp}
 
 # ============================================================================
@@ -43,14 +45,17 @@ class EditorApp:
 
 impl EditorApp:
     static fn new(width: f64, height: f64) -> EditorApp:
+        val safe_w = if width >= 1.0 and width < 1e9: width else: 1.0
+        val safe_h = if height >= 1.0 and height < 1e9: height else: 1.0
+        val vp_w = if safe_w - 450.0 >= 1.0: safe_w - 450.0 else: 1.0
         EditorApp(
             mode: SceneEditorMode.Edit2D,
             scene: SceneFile.new("Untitled"),
             selection: SelectionState.empty(),
             command_history: CommandHistory.with_defaults(),
             event_queue: EventQueue.new(),
-            layout: PanelLayout.default_layout(width, height),
-            viewport: Viewport.new(width - 450.0, height),
+            layout: PanelLayout.default_layout(safe_w, safe_h),
+            viewport: Viewport.new(vp_w, safe_h),
             gizmo: Gizmo.new(),
             hierarchy: HierarchyPanel.new(),
             inspector: InspectorPanel.new(),
@@ -59,8 +64,8 @@ impl EditorApp:
             drawing_tool: None,
             play_snapshot: "",
             running: true,
-            window_width: width,
-            window_height: height
+            window_width: safe_w,
+            window_height: safe_h
         )
 
     # ------------------------------------------------------------------
@@ -147,18 +152,38 @@ impl EditorApp:
     # Drawing tool integration (Phase 5)
     # ------------------------------------------------------------------
 
-    me open_drawing_tool(texture_path: text):
-        self.drawing_tool = DrawingToolApp.new(512, 512)
-        self.event_queue.push(EditorEvent.AssetOpened(
-            asset_path: texture_path,
-            asset_type: "texture"
-        ))
+    me open_drawing_tool(texture_path: text) -> Result<(), PaintError>:
+        """Open a blank drawing. Refused while the open one has unsaved edits."""
+        self.close_drawing_tool()?
+        self.drawing_tool = Some(DrawingToolApp.new(512, 512))
+        Ok(())
 
-    me close_drawing_tool():
+    me close_drawing_tool() -> Result<(), PaintError>:
+        """Close the drawing. Refused while it has unsaved edits or a stroke in
+        progress; save_drawing_tool or discard_drawing_tool resolves that."""
         if val Some(dt) = self.drawing_tool:
-            if dt.is_dirty():
-                self.event_queue.push(EditorEvent.TextureSaved(asset_path: ""))
-        self.drawing_tool = nil
+            if dt.is_dirty() or dt.is_drawing:
+                return Err(PaintError.UnsavedChanges)
+        self.drawing_tool = None
+        Ok(())
+
+    me discard_drawing_tool():
+        """Close the drawing and drop its unsaved edits."""
+        self.drawing_tool = None
+
+    me save_drawing_tool(path: text) -> Result<(), PaintError>:
+        """Write the layered drawing and report TextureSaved once it is on disk."""
+        if path.trim() == "" or path.contains("\0") or path.contains("\r") or path.contains("\n"):
+            return Err(PaintError.InvalidValue("invalid save path"))
+        match self.drawing_tool:
+            case None: Err(PaintError.InvalidValue("no drawing is open"))
+            case Some(dt):
+                if dt.is_drawing:
+                    return Err(PaintError.StrokeActive)
+                save_paint_file(path, dt.document)?
+                dt.mark_saved()
+                self.event_queue.push(EditorEvent.TextureSaved(asset_path: path))
+                Ok(())
 
     fn has_drawing_tool(self) -> bool:
         if val Some(_) = self.drawing_tool:
@@ -182,11 +207,13 @@ impl EditorApp:
     # ------------------------------------------------------------------
 
     me undo():
-        if val Some(snapshot) = self.command_history.undo():
+        val snapshot = self.command_history.undo()
+        if snapshot != "":
             self.event_queue.push(EditorEvent.UndoPerformed(description: snapshot))
 
     me redo():
-        if val Some(snapshot) = self.command_history.redo():
+        val snapshot = self.command_history.redo()
+        if snapshot != "":
             self.event_queue.push(EditorEvent.RedoPerformed(description: snapshot))
 
     # ------------------------------------------------------------------
@@ -215,6 +242,14 @@ impl EditorApp:
     # ------------------------------------------------------------------
 
     me process_events():
+        for e in self.hierarchy.event_queue.drain():
+            self.event_queue.push(e)
+        for e in self.inspector.event_queue.drain():
+            self.event_queue.push(e)
+        for e in self.asset_browser.event_queue.drain():
+            self.event_queue.push(e)
+        for e in self.audio_mixer.event_queue.drain():
+            self.event_queue.push(e)
         val events = self.event_queue.drain()
         for event in events:
             self.dispatch_event(event)
@@ -223,9 +258,11 @@ impl EditorApp:
         match event:
             EditorEvent.AssetOpened(asset_path, asset_type) =>
                 if asset_type == "texture":
-                    self.open_drawing_tool(asset_path)
+                    # Refused with unsaved edits: the open drawing stays.
+                    val _ = self.open_drawing_tool(asset_path)
             EditorEvent.TextureSaved(asset_path) =>
-                self.close_drawing_tool()
+                # Edits made after the save keep the drawing open.
+                val _ = self.close_drawing_tool()
             EditorEvent.SelectionChanged(node_ids) =>
                 if node_ids.len() > 0:
                     val first = node_ids[0]
@@ -243,10 +280,13 @@ impl EditorApp:
         self.process_events()
 
     me resize(width: f64, height: f64):
-        self.window_width = width
-        self.window_height = height
-        self.layout = PanelLayout.default_layout(width, height)
-        self.viewport.resize(width - 450.0, height)
+        val safe_w = if width >= 1.0 and width < 1e9: width else: 1.0
+        val safe_h = if height >= 1.0 and height < 1e9: height else: 1.0
+        val vp_w = if safe_w - 450.0 >= 1.0: safe_w - 450.0 else: 1.0
+        self.window_width = safe_w
+        self.window_height = safe_h
+        self.layout = PanelLayout.default_layout(safe_w, safe_h)
+        self.viewport.resize(vp_w, safe_h)
 
     fn is_running(self) -> bool:
         self.running

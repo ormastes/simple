@@ -30,6 +30,7 @@ use std.nogc_sync_mut.sffi.fs.{file_create_excl}
 use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_load, atomic_int_fetch_add, atomic_int_free}
 use std.io_runtime.{exit, env_get, file_append_text, file_exists, file_read, env_set_process, env_remove_process, get_args}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded_spec_child, process_runtime_is_aot_native_v1}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute}
 use std.nogc_sync_mut.io.time_ops.{time_sample_monotonic_nanos_or_failure}
 use std.nogc_sync_mut.spec.env_detect.{get_runtime_mode}
@@ -233,6 +234,75 @@ fn _expect_is_nil(candidate: any?) -> bool:
 @unsafe(reason: "Optional presence of an erased expect value", capabilities: [type_erasure])
 fn _expect_is_present(candidate: any?) -> bool:
     candidate.is_some()
+
+@unsafe(reason: "native erased dict-identity probe for spec equality and truthiness", capabilities: [ffi])
+extern fn rt_dict_scope_read_bound_v1() -> i64
+
+@unsafe(reason: "native erased dict-identity probe for spec equality and truthiness", capabilities: [ffi, type_erasure])
+extern fn rt_dict_scope_read_owner_v1(dict: any, fuel: i64) -> i64
+
+val _spec_is_aot_native_flag: bool = process_runtime_is_aot_native_v1()
+
+@unsafe(reason: "native erased dict-identity check for spec equality and truthiness", capabilities: [ffi, type_erasure])
+fn _expect_is_dict_native(value: any) -> bool:
+    val bound = rt_dict_scope_read_bound_v1()
+    if bound < 0:
+        return false
+    rt_dict_scope_read_owner_v1(value, bound) > 0
+
+@unsafe(reason: "native erased dict length check for spec truthiness", capabilities: [type_erasure])
+fn _expect_dict_len(dct: Dict<any, any>) -> i64:
+    dct.len()
+
+@unsafe(reason: "native erased dict structural equality for spec matchers", capabilities: [ffi, type_erasure])
+fn _expect_dict_entries_equal(a: Dict<any, any>, b: Dict<any, any>, depth: i64) -> bool:
+    if a.len() != b.len():
+        return false
+    if a.len() == 0:
+        return true
+    for k in a.keys():
+        if not b.contains(k):
+            return false
+        val va: any = a[k]
+        val vb: any = b[k]
+        if va != vb:
+            if not (_expect_is_nil(va) and _expect_is_nil(vb)):
+                if not _expect_native_dict_eq(va, vb, depth + 1):
+                    return false
+    true
+
+@unsafe(reason: "native erased dict structural equality fallback for spec matchers", capabilities: [ffi, type_erasure])
+fn _expect_native_dict_eq(a: any, b: any, depth: i64) -> bool:
+    if not _spec_is_aot_native_flag or depth >= 16:
+        return false
+    if not _expect_is_dict_native(a) or not _expect_is_dict_native(b):
+        return false
+    _expect_dict_entries_equal(a, b, depth)
+
+@unsafe(reason: "native erased truthiness parity for None, empty text, empty array, and empty dict", capabilities: [ffi, type_erasure])
+fn _expect_native_is_falsy_after_truthy(value: any) -> bool:
+    if _expect_subject_is_bool(value):
+        return false
+    if value == None:
+        return true
+    val empty_text: any = ""
+    if value == empty_text:
+        return true
+    val empty_list: any = []
+    if value == empty_list:
+        return true
+    if _expect_is_dict_native(value) and _expect_dict_len(value) == 0:
+        return true
+    false
+
+fn _expect_value_is_truthy(value) -> bool:
+    if not value:
+        return false
+    if _spec_is_aot_native_flag:
+        val falsy = unsafe(capabilities: [ffi, type_erasure]):
+            _expect_native_is_falsy_after_truthy(value)
+        return not falsy
+    value != None
 
 fn _expect_array_contains(arr: [any], item) -> bool:
     if arr.len() <= 0:
@@ -691,17 +761,20 @@ fn _execute_it_with_kind(name: text, kind: text, block: fn()) -> text:
     block()
 
     # Run after_each hooks
+    val errors_before_after_hooks = current_test_errors.len()
     for hook in after_hooks:
         if _aggregate_active():
             _aggregate_hook_callback_marks.push(1)
         hook()
+    val after_hook_failed = current_test_errors.len() > errors_before_after_hooks
     val _ = _case_depth.pop()
     if _aggregate_active():
         val _ = _aggregate_in_test.pop()
 
-    # skip() in the body wins over every other outcome: the example is
-    # skipped, never a pass, and a later failing expect does not change that.
-    if _skipped_in_case.len() > skipped_before:
+    # skip() in the body wins over a pass and over a later failing expect in the
+    # body, but a failing after_each hook wins over skip(). After an earlier
+    # failure skip() records nothing, so that example stays failed.
+    if _skipped_in_case.len() > skipped_before and not after_hook_failed:
         while _skipped_in_case.len() > skipped_before:
             val _ = _skipped_in_case.pop()
         if test_pending > pending_before:
@@ -715,6 +788,9 @@ fn _execute_it_with_kind(name: text, kind: text, block: fn()) -> text:
         # neither-pass-nor-fail one.
         _spec_emit_trace_case_event(full_name, "finished", "pending")
         return "skip"
+    if _skipped_in_case.len() > skipped_before:
+        while _skipped_in_case.len() > skipped_before:
+            val _ = _skipped_in_case.pop()
 
     # Check result via Option pattern
     var passed = test_passed
@@ -961,7 +1037,9 @@ pub fn skip(name: text, reason: text):
         if not in_case.ok:
             current_test_errors.push("skip rejected under critical: {in_case.message}")
             return
-        _skipped_in_case.push(1)
+        # A case that has already failed stays failed: skip() must not hide it.
+        if current_test_errors.len() == 0:
+            _skipped_in_case.push(1)
         return
     if _aggregate_active():
         val id = _aggregate_declare(name, "skip")
@@ -1074,60 +1152,7 @@ pub fn skip_context(reason: text):
 
 use std.io_runtime.{file_write}
 use std.io_runtime.{process_run}
-# SELF-RECURSION FIX (2026-09-03): importing `is_windows` into a file that also
-# DEFINES `is_windows` makes the AOT lowering bind the alias to the LOCAL
-# definition -- a silent infinite self-call (stack overflow), which is what
-# killed the Windows MSVC stage 2 candidate. Import the underlying resolver
-# `detect_os`, whose bare name collides with nothing here; `env.platform`s
-# `is_windows` is literally `detect_os() == "windows"`, so semantics are
-# unchanged. Compiler defect:
-# doc/08_tracking/bug/aliased_import_shadowed_by_local_fn_native_codegen_2026-09-03.md
-use std.nogc_sync_mut.env.platform.{detect_os as platform_detect_os}
-
-fn _shell_output_trim(command: text) -> text:
-    val result = process_run("/bin/sh", ["-c", command])
-    val stdout = result[0]
-    val code = result[2]
-    if code == 0:
-        stdout.trim()
-    else:
-        ""
-
-# FAIL-OPEN FIX (2026-09-02): read ONLY `OS` and returned false when unset --
-# a silent "not Windows" under a stripped environment (where a bootstrap runs).
-# Delegate to the single resolver in std.nogc_sync_mut.env.platform, which
-# consults the in-process rt_platform_name() primitive first.
-fn _is_windows_env() -> bool:
-    platform_detect_os() == "windows"
-
-fn _get_host_os() -> text:
-    if _is_windows_env():
-        "windows"
-    else:
-        val os = _shell_output_trim("uname -s")
-        if os.len() == 0:
-            "linux"
-        else:
-            match os:
-                case "Linux": "linux"
-                case "Darwin": "macos"
-                case "FreeBSD": "freebsd"
-                case "OpenBSD": "openbsd"
-                case "NetBSD": "netbsd"
-                case _: os.to_lower()
-
-pub fn is_windows() -> bool:
-    _get_host_os() == "windows"
-
-pub fn is_unix() -> bool:
-    val os = _get_host_os()
-    os == "linux" or os == "macos" or os == "freebsd" or os == "openbsd" or os == "netbsd"
-
-pub fn is_macos() -> bool:
-    _get_host_os() == "macos"
-
-pub fn is_linux() -> bool:
-    _get_host_os() == "linux"
+export use std.nogc_async_mut.env.platform.{is_windows, is_unix, is_macos, is_linux}
 
 pub fn skip_on_windows(name: text, block: fn()):
     """Skip test if running on Windows."""
@@ -1612,17 +1637,28 @@ fn _stable_expect_helper(value, negated: bool, implicit_error: bool) -> i64:
         _expect_provisional_len = -1
     1
 
-pub fn expect(value: bool) -> i64:
-    if not value:
-        fail_assertion("Expected true, got false")
-    _stable_expect_helper(value, false, not value)
+# One definition for every compiler. Two `expect` overloads (bool / untyped)
+# were resolved by argument type on the seed, while the self-hosted compiler
+# kept only the untyped one, so a bare `expect(true)` was recorded as vacuous
+# (duplicate_top_level_function_lane_divergence_2026-12-22). A literal match is
+# the bool test that holds on the seed, the self-hosted interpreter and native
+# code alike: `value == true` is a type error on the seed for a non-bool.
+fn _expect_subject_is_bool(value) -> bool:
+    match value:
+        case true: true
+        case false: true
+        case _: false
 
 pub fn expect(value) -> i64:
+    if _expect_subject_is_bool(value):
+        if not value:
+            fail_assertion("Expected true, got false")
+        return _stable_expect_helper(value, false, not value)
     # A non-bool subject with no matcher asserts NOTHING: truthiness on a
     # text/number/list/object is trivially true, and a tail method that exists
     # on the subject's own type (`expect(s).len()`) reads like a matcher while
     # being none. Record the failure up front; the first real matcher pops it
-    # via _begin_matcher(), exactly like the bool overload does.
+    # via _begin_matcher(), exactly like a false bool subject does.
     fail_assertion("vacuous expect: expect(...) was never consumed by a matcher — chain .to_equal(...)/.to_contain(...) or use assert_true(...)")
     _stable_expect_helper(value, false, true)
 
@@ -1729,21 +1765,29 @@ impl ExpectScalarMatcher for i64:
         _expect_helper_slots = [helper]
 
     fn to_be_greater_than(expected):
+        if _expect_helper_slots.len() == 0:
+            _expect_helper_slots = [ExpectHelper(value: self, negated: false, implicit_error: false)]
         var helper = _expect_helper_slots[0]
         helper.to_be_greater_than(expected)
         _expect_helper_slots = [helper]
 
     fn to_be_less_than(expected):
+        if _expect_helper_slots.len() == 0:
+            _expect_helper_slots = [ExpectHelper(value: self, negated: false, implicit_error: false)]
         var helper = _expect_helper_slots[0]
         helper.to_be_less_than(expected)
         _expect_helper_slots = [helper]
 
     fn to_be_at_least(expected):
+        if _expect_helper_slots.len() == 0:
+            _expect_helper_slots = [ExpectHelper(value: self, negated: false, implicit_error: false)]
         var helper = _expect_helper_slots[0]
         helper.to_be_at_least(expected)
         _expect_helper_slots = [helper]
 
     fn to_be_at_most(expected):
+        if _expect_helper_slots.len() == 0:
+            _expect_helper_slots = [ExpectHelper(value: self, negated: false, implicit_error: false)]
         var helper = _expect_helper_slots[0]
         helper.to_be_at_most(expected)
         _expect_helper_slots = [helper]
@@ -1817,7 +1861,12 @@ pub class ExpectHelper:
 
     fn _check_equal(expected, expect_match: bool):
         _expect_begin_matcher(self.implicit_error)
-        val matches = self.value == expected
+        # `None == nil` is false, but `to_equal(nil)` accepts None on the seed.
+        var matches = self.value == expected or unsafe(capabilities: [type_erasure]):
+            _expect_is_nil(self.value) and _expect_is_nil(expected)
+        if not matches and _spec_is_aot_native_flag:
+            matches = unsafe(capabilities: [ffi, type_erasure]):
+                _expect_native_dict_eq(self.value, expected, 0)
         if expect_match:
             if not matches:
                 fail_assertion("Expected {expected}, got {self.value}")
@@ -1893,21 +1942,23 @@ pub class ExpectHelper:
 
     fn to_be_truthy():
         _expect_begin_matcher(self.implicit_error)
+        val truthy = _expect_value_is_truthy(self.value)
         if self.negated:
-            if self.value:
+            if truthy:
                 fail_assertion("Expected value to NOT be truthy")
         else:
-            if not self.value:
+            if not truthy:
                 fail_assertion("Expected truthy value, got {self.value}")
         ()
 
     fn to_be_falsy():
         _expect_begin_matcher(self.implicit_error)
+        val truthy = _expect_value_is_truthy(self.value)
         if self.negated:
-            if not self.value:
+            if not truthy:
                 fail_assertion("Expected value to NOT be falsy")
         else:
-            if self.value:
+            if truthy:
                 fail_assertion("Expected falsy value, got {self.value}")
         ()
 
@@ -2293,6 +2344,41 @@ fn _spec_panic_restore_env(key: text, prev: text):
     else:
         val _ = env_set_process(key, prev)
 
+fn _spec_panic_resolve_child_command(raw_args: [text], self_exe: text?) -> (text, [text]):
+    if raw_args.len() == 0 or raw_args[0] == "":
+        return ("", [])
+    val first = raw_args[0]
+    if first.ends_with(".spl"):
+        var runner = ""
+        match self_exe:
+            case Some(p):
+                if p != "" and not p.ends_with(".spl"):
+                    runner = p
+            case None:
+                pass
+        if runner == "":
+            val env_bin = _spec_panic_env("SIMPLE_BINARY")
+            if env_bin != "" and not env_bin.ends_with(".spl"):
+                runner = env_bin
+        if runner == "":
+            val env_test_bin = _spec_panic_env("SIMPLE_TEST_BINARY")
+            if env_test_bin != "" and not env_test_bin.ends_with(".spl"):
+                runner = env_test_bin
+        if runner == "":
+            return ("", [])
+        var child_args: [text] = ["run"]
+        var idx = 0
+        while idx < raw_args.len():
+            child_args.push(raw_args[idx])
+            idx = idx + 1
+        return (runner, child_args)
+    var child_args: [text] = []
+    var idx = 1
+    while idx < raw_args.len():
+        child_args.push(raw_args[idx])
+        idx = idx + 1
+    (first, child_args)
+
 fn _spec_panic_run_child(probe_id: text) -> text?:
     if _spec_panic_prefix_stack.len() >= _SPEC_PANIC_MAX_NESTING_DEPTH:
         fail_assertion("spec_catch_panic exceeded maximum nesting depth ({_SPEC_PANIC_MAX_NESTING_DEPTH})")
@@ -2301,12 +2387,12 @@ fn _spec_panic_run_child(probe_id: text) -> text?:
     if raw_args.len() == 0 or raw_args[0] == "":
         fail_assertion("spec_catch_panic could not determine executable path from get_args()")
         return None
-    val exe = raw_args[0]
-    var child_args: [text] = []
-    var idx = 1
-    while idx < raw_args.len():
-        child_args.push(raw_args[idx])
-        idx = idx + 1
+    val resolved = _spec_panic_resolve_child_command(raw_args, self_exe_path())
+    val exe = resolved.0
+    val child_args = resolved.1
+    if exe == "":
+        fail_assertion("spec_catch_panic could not determine runner executable for {raw_args[0]}")
+        return None
     val prev_target = _spec_panic_env(_SPEC_PANIC_TARGET_ENV)
     val prev_replay = _spec_panic_env(_SPEC_PANIC_REPLAY_ENV)
     val replay_payload = _spec_panic_recorded_rows.join("\n")
@@ -2406,42 +2492,100 @@ pub fn check_msg(condition: bool, message: text):
 pub fn assert_eq(a, b):
     note_expectation()
     if a != b:
-        fail_assertion("Expected values to be equal")
+        val both_nil = unsafe(capabilities: [type_erasure]):
+            _expect_is_nil(a) and _expect_is_nil(b)
+        if not both_nil:
+            val dict_eq = unsafe(capabilities: [ffi, type_erasure]):
+                _expect_native_dict_eq(a, b, 0)
+            if not dict_eq:
+                fail_assertion("Expected values to be equal")
 
 pub fn assert_ne(a, b):
     note_expectation()
     if a == b:
         fail_assertion("Expected values to differ")
+    elif a == None or b == None:
+        val both_nil = unsafe(capabilities: [type_erasure]):
+            _expect_is_nil(a) and _expect_is_nil(b)
+        if both_nil:
+            fail_assertion("Expected values to differ")
+    elif _spec_is_aot_native_flag:
+        val dict_eq = unsafe(capabilities: [ffi, type_erasure]):
+            _expect_native_dict_eq(a, b, 0)
+        if dict_eq:
+            fail_assertion("Expected values to differ")
 
+# In compiled code `None == nil` is false, so a comparison with `nil` alone
+# let `assert_not_nil(None)` pass and `assert_nil(None)` fail. Each helper
+# makes one more comparison, with `None`, and only where the first test did
+# not decide: a call, an Option binding or an `and` / `or` on the passing
+# path made an assert up to twice as slow in the self-hosted interpreter.
+# On AOT native, `rt_value_truthy` treats None, "", [] and {} as truthy while
+# the seed and self-hosted interpreter treat them as false; gate the extra
+# empty-value check on `_spec_is_aot_native_flag` so interpreter asserts keep
+# their fast path while native asserts match interpreter truthiness
+# (native_spec_matcher_aggregate_equality_and_truthiness_2026-12-24).
 pub fn assert_true(value):
     note_expectation()
     if not value:
+        fail_assertion("Expected true")
+    elif _spec_is_aot_native_flag:
+        val falsy = unsafe(capabilities: [ffi, type_erasure]):
+            _expect_native_is_falsy_after_truthy(value)
+        if falsy:
+            fail_assertion("Expected true")
+    elif value == None:
         fail_assertion("Expected true")
 
 pub fn assert_false(value):
     note_expectation()
     if value:
-        fail_assertion("Expected false")
+        if _spec_is_aot_native_flag:
+            val falsy = unsafe(capabilities: [ffi, type_erasure]):
+                _expect_native_is_falsy_after_truthy(value)
+            if not falsy:
+                fail_assertion("Expected false")
+        elif value != None:
+            fail_assertion("Expected false")
 
 pub fn assert_nil(value):
     note_expectation()
     if value != nil:
-        fail_assertion("Expected nil")
+        if value != None:
+            fail_assertion("Expected nil")
 
 pub fn assert_not_nil(value):
     note_expectation()
     if value == nil:
         fail_assertion("Expected non-nil value")
+    elif value == None:
+        fail_assertion("Expected non-nil value")
 
 pub fn assert_equal(actual, expected):
     note_expectation()
     if actual != expected:
-        fail_assertion("Assertion failed: expected {expected}, got {actual}")
+        val both_nil = unsafe(capabilities: [type_erasure]):
+            _expect_is_nil(actual) and _expect_is_nil(expected)
+        if not both_nil:
+            val dict_eq = unsafe(capabilities: [ffi, type_erasure]):
+                _expect_native_dict_eq(actual, expected, 0)
+            if not dict_eq:
+                fail_assertion("Assertion failed: expected {expected}, got {actual}")
 
 pub fn assert_not_equal(actual, expected):
     note_expectation()
     if actual == expected:
         fail_assertion("Assertion failed: expected value to differ from {expected}")
+    elif actual == None or expected == None:
+        val both_nil = unsafe(capabilities: [type_erasure]):
+            _expect_is_nil(actual) and _expect_is_nil(expected)
+        if both_nil:
+            fail_assertion("Assertion failed: expected value to differ from {expected}")
+    elif _spec_is_aot_native_flag:
+        val dict_eq = unsafe(capabilities: [ffi, type_erasure]):
+            _expect_native_dict_eq(actual, expected, 0)
+        if dict_eq:
+            fail_assertion("Assertion failed: expected value to differ from {expected}")
 
 pub fn assert_contains(text_value: text, substring: text):
     note_expectation()

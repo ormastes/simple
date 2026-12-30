@@ -1,0 +1,258 @@
+#!/bin/sh
+# Power-cut matrix for the SimpleOS FAT32 /SERVER.DB replacement (ARM64 QEMU).
+#
+# QEMU blklogwrites records every guest write and flush of one replacement.
+# Each power-cut state keeps all writes before a flush, plus any subset of the
+# writes after it, plus states with one torn sector. Every state boots in a
+# fresh QEMU process. Recovery must leave the whole disk outside the journal
+# byte-identical to the OLD or the NEW disk, both built here and not by the
+# guest. NEW is required exactly when the COMMITTED header reached the disk.
+# The states of one interrupted recovery are checked the same way.
+#
+# Model limits: 512-byte sectors, a tear keeps the first 128 bytes, and QEMU
+# -kernel boot, which is not real-firmware or board evidence.
+#
+# Usage: PROBE_ELF=<guest.elf> sh scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs
+#   Build the guest from test/fixtures/os/arm64_fat32_replace_probe_entry.spl.
+#   Optional: QEMU_SYSTEM_AARCH64, OUT_DIR, JOBS (6), BOOT_TIMEOUT (120).
+# Last line: PASS (exit 0), FAIL (exit 1) or ERROR - nothing was checked (exit 2).
+set -eu
+self=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")
+qemu=${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}
+PATH=$PATH:/usr/sbin:/sbin
+error() { echo "ERROR - nothing was checked ($*)"; exit 2; }
+
+OLD_LINE='[far] file name=/SERVER.DB size=2600 byte=79 uniform=true'
+NEW_LINE='[far] file name=/SERVER.DB size=1500 byte=78 uniform=true'
+TMP_LINE='[far] file name=/SERVER.TMP size=1500 byte=78 uniform=true'
+
+# put IMAGE BYTE_OFFSET PRINTF_FORMAT
+put() { printf "$3" | dd of="$1" bs=1 seek="$2" conv=notrunc status=none; }
+le32() { printf '\\%03o\\%03o\\%03o\\%03o' $(($1 & 255)) $(($1 >> 8 & 255)) $(($1 >> 16 & 255)) $(($1 >> 24 & 255)); }
+fat() { # IMAGE CLUSTER VALUE, both copies
+    put "$1" $(((64 + 0) * 512 + $2 * 4)) "$(le32 "$3")"
+    put "$1" $(((64 + fat_size) * 512 + $2 * 4)) "$(le32 "$3")"
+}
+cluster_at() { echo $(((64 + 2 * fat_size + ($1 - 2) * 2) * 512)); }
+fill() { # IMAGE CLUSTER LENGTH CHARACTER
+    head -c "$3" /dev/zero | tr '\0' "$4" |
+        dd of="$1" bs=512 seek=$(($(cluster_at "$2") / 512)) conv=notrunc status=none
+}
+dirent() { # IMAGE SLOT NAME11 CLUSTER SIZE
+    at=$(($(cluster_at 2) + $2 * 32))
+    put "$1" "$at" "$3\\040"
+    put "$1" $((at + 26)) "$(le32 "$4" | cut -c1-8)"
+    put "$1" $((at + 28)) "$(le32 "$5")"
+}
+
+# boot IMAGE SERIAL_LOG [WRITE_LOG]: 0 only when the guest printed its end line.
+boot() {
+    if [ -n "${3:-}" ]; then
+        : >"$3"
+        set -- "$1" "$2" -blockdev "driver=file,node-name=df,filename=$1" \
+            -blockdev driver=raw,node-name=dr,file=df \
+            -blockdev "driver=file,node-name=lf,filename=$3" \
+            -blockdev driver=blklogwrites,node-name=disk,file=dr,log=lf,log-sector-size=512
+    else
+        set -- "$1" "$2" -blockdev "driver=file,node-name=df,filename=$1" \
+            -blockdev driver=raw,node-name=disk,file=df
+    fi
+    serial=$2; shift 2
+    : >"$serial"
+    "$qemu" -machine virt -cpu cortex-a57 -m 1024M -nographic -monitor none -nodefaults \
+        -serial "file:$serial" -global virtio-mmio.force-legacy=false "$@" \
+        -device virtio-blk-device,drive=disk,queue-size=128,bus=virtio-mmio-bus.31 \
+        -kernel "$PROBE_ELF" </dev/null >"$serial.qemu" 2>&1 &
+    pid=$!
+    ticks=$((${BOOT_TIMEOUT:-120} * 5)); ended=1
+    while [ "$ticks" -gt 0 ]; do
+        if grep -aqF '[far] end' "$serial"; then ended=0; break; fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2; ticks=$((ticks - 1))
+    done
+    grep -aqF '[far] end' "$serial" && ended=0
+    kill "$pid" 2>/dev/null || :
+    wait "$pid" 2>/dev/null || :
+    return "$ended"
+}
+
+has() { grep -aqF "$2" "$1"; }
+same_disk() { # everything outside the journal, reserved LBAs 16..31
+    cmp -s -n 8192 "$1" "$2" && cmp -s -i 16384 "$1" "$2"
+}
+# verdict IMAGE SERIAL old|new
+verdict() {
+    has "$2" '[far] mount recovery=true journal=8192 ' || { echo no-recovery-capability; return 1; }
+    if [ "$3" = new ]; then
+        has "$2" "$NEW_LINE" || { echo guest-did-not-read-new; return 1; }
+        has "$2" '[far] file name=/SERVER.TMP absent' || { echo temp-still-visible; return 1; }
+    else
+        has "$2" "$OLD_LINE" || { echo guest-did-not-read-old; return 1; }
+        has "$2" "$TMP_LINE" || { echo temp-lost; return 1; }
+    fi
+    same_disk "$1" "$work/$3.img" || { echo "disk-differs-from-$3"; return 1; }
+}
+
+# apply IMAGE WRITE_LOG LOG_SECTOR LBA COUNT [BYTES]
+apply() {
+    if [ -n "${6:-}" ]; then
+        dd if="$2" bs=1 skip=$(($3 * 512)) count="$6" status=none |
+            dd of="$1" bs=1 seek=$(($4 * 512)) conv=notrunc status=none
+    else
+        dd if="$2" of="$1" bs=512 skip="$3" seek="$4" count="$5" conv=notrunc status=none
+    fi
+}
+
+if [ "${1:-}" = --cell ]; then
+    # NAME EXPECT BASE LOG WRITES(comma list of log_sector:lba:count[:bytes])
+    work=$FAR_WORK; cell=$work/cells/$2
+    cp --sparse=always "$4" "$cell.img"
+    for w in $(echo "$6" | tr , ' '); do
+        [ "$w" = - ] && continue
+        IFS=: read -r ls lba n bytes <<EOF
+$w
+EOF
+        apply "$cell.img" "$5" "$ls" "$lba" "$n" "$bytes"
+    done
+    if ! boot "$cell.img" "$cell.serial"; then why=guest-did-not-finish
+    elif why=$(verdict "$cell.img" "$cell.serial" "$3"); then why=ok; fi
+    echo "$2 $3 $why $6" >"$cell.result"
+    [ "$why" != ok ] || rm -f "$cell.img"
+    exit 0
+fi
+
+# states PREFIX LOG BASE COMMIT_LBA_RULE: print one line per power-cut state.
+# The expected disk is NEW once the first COMMITTED header is durable in full.
+states() {
+    awk -v prefix="$1" -v log_="$2" -v base="$3" -v always_new="$4" '
+        function emit(list, isnew) {
+            printf "%s%03d %s %s %s %s\n", prefix, ++id, (always_new || isnew ? "new" : "old"), base, log_, (list == "" ? "-" : list)
+        }
+        function join(a, b) { return a == "" ? b : (b == "" ? a : a "," b) }
+        function window(   m, i, list, others, isnew, bit) {
+            for (m = 0; m < 2 ^ k - 1; m++) {
+                list = ""; isnew = committed
+                for (i = 1; i <= k; i++) { bit = int(m / 2 ^ (i - 1)) % 2
+                    if (bit) { list = join(list, w[i]); if (c[i]) isnew = 1 } }
+                emit(join(durable, list), isnew)
+            }
+            for (i = 1; i <= k; i++) {
+                emit(join(durable, w[i] ":128"), committed)
+                if (k > 1) {
+                    others = ""; isnew = committed
+                    for (m = 1; m <= k; m++) if (m != i) { others = join(others, w[m]); if (c[m]) isnew = 1 }
+                    emit(join(join(durable, others), w[i] ":128"), isnew)
+                }
+            }
+            for (i = 1; i <= k; i++) { durable = join(durable, w[i]); if (c[i]) committed = 1 }
+            k = 0
+        }
+        $1 == "F" { window(); next }
+        { w[++k] = $2 ":" $3 ":" $4; c[k] = ($5 == "1") }
+        END { window(); emit(durable, committed) }' "$5"
+}
+
+# parse LOG: "W log_sector lba count state" or "F". state is the journal state
+# word of a bank header, so 1 marks COMMITTED.
+parse() {
+    set -- "$1" $(od -A n -t u8 -N 24 "$1")
+    [ "$2" = 29963231459240050 ] || return 1
+    entries=$4; at=1; i=0; log=$1
+    while [ "$i" -lt "$entries" ]; do
+        set -- $(od -A n -t u8 -j $((at * 512)) -N 24 "$log")
+        case $3 in
+            0) state=-
+               case $1 in 16|24) state=$(od -A n -t u4 -j $(((at + 1) * 512 + 12)) -N 4 "$log" | tr -d ' ') ;; esac
+               echo "W $((at + 1)) $1 $2 $state"; at=$((at + 1 + $2)) ;;
+            1) [ "$2" = 0 ] || return 1
+               echo F; at=$((at + 1)) ;;
+            *) return 1 ;;
+        esac
+        i=$((i + 1))
+    done
+    # QEMU counts entries at a flush, so a longer file means an unflushed write.
+    [ $((at * 512)) -eq "$(wc -c <"$log")" ] || echo UNFLUSHED
+}
+
+[ $# -eq 0 ] || error "unknown argument $1"
+[ -s "${PROBE_ELF:-}" ] || error 'PROBE_ELF is not set to a guest image'
+command -v "$qemu" >/dev/null 2>&1 || error 'qemu-system-aarch64 not found'
+command -v mkfs.fat >/dev/null 2>&1 && command -v fsck.fat >/dev/null 2>&1 || error 'dosfstools not found'
+out=${OUT_DIR:-build/verify/simpleos-arm64-fat32-replace-powercut}
+mkdir -p "$out"
+work=$(mktemp -d "$(cd "$out" && pwd)/run.XXXXXX"); mkdir "$work/cells"
+echo "Evidence directory: $work"
+
+# OLD disk: /SERVER.DB in clusters 3-5, /SERVER.TMP in clusters 6-7, with the
+# two directory entries in different sectors of the root directory.
+truncate -s 80M "$work/old.img"
+mkfs.fat --invariant -F 32 -S 512 -s 2 -f 2 -R 64 -i 19480301 "$work/old.img" >/dev/null
+fat_size=$(od -A n -t u4 -j 36 -N 4 "$work/old.img" | tr -d ' ')
+put "$work/old.img" 1024 "SARD$(le32 1)$(le32 16)$(le32 16)$(le32 512)$(le32 1580969183)"
+put "$work/old.img" 1000 '\377\377\377\377\377\377\377\377' # FSInfo: counts unknown
+cp --sparse=always "$work/old.img" "$work/new.img"
+slot=1
+while [ "$slot" -lt 16 ]; do
+    for side in old new; do dirent "$work/$side.img" "$slot" "$(printf 'FILL%02d  TXT' "$slot")" 0 0; done
+    slot=$((slot + 1))
+done
+for side in old new; do
+    fill "$work/$side.img" 3 2600 O
+    fill "$work/$side.img" 6 1500 N
+    fat "$work/$side.img" 6 7; fat "$work/$side.img" 7 268435455
+    dirent "$work/$side.img" 16 'SERVER  TMP' 6 1500
+done
+fat "$work/old.img" 3 4; fat "$work/old.img" 4 5; fat "$work/old.img" 5 268435455
+dirent "$work/old.img" 0 'SERVER  DB ' 3 2600
+# NEW disk: the name points at the temp chain, the temp entry is deleted and
+# the old chain is free. Freed data sectors keep their bytes.
+dirent "$work/new.img" 0 'SERVER  DB ' 6 1500
+put "$work/new.img" $(($(cluster_at 2) + 16 * 32)) '\345'
+for side in old new; do
+    fsck.fat -n "$work/$side.img" >"$work/$side.fsck" 2>&1 || { cat "$work/$side.fsck"; error "the $side fixture is not a clean FAT32 volume"; }
+done
+
+# Control: without the journal descriptor the guest must not claim recovery.
+cp --sparse=always "$work/old.img" "$work/plain.img"
+dd if=/dev/zero of="$work/plain.img" bs=512 seek=2 count=1 conv=notrunc status=none
+boot "$work/plain.img" "$work/plain.serial" || { cat "$work/plain.serial"; error 'the unprovisioned control did not finish'; }
+has "$work/plain.serial" '[far] mount recovery=false' || { echo 'FAIL - an unprovisioned volume claimed recovery'; exit 1; }
+
+# One recorded replacement.
+cp --sparse=always "$work/old.img" "$work/full.img"
+put "$work/full.img" $((40 * 512)) M
+boot "$work/full.img" "$work/full.serial" "$work/full.log" || { cat "$work/full.serial"; error 'the recorded replacement did not finish'; }
+has "$work/full.serial" '[far] replace ok ' || { cat "$work/full.serial"; echo 'FAIL - the replacement was not acknowledged'; exit 1; }
+put "$work/full.img" $((40 * 512)) '\000'
+same_disk "$work/full.img" "$work/new.img" || { echo 'FAIL - the acknowledged replacement does not match the NEW disk'; exit 1; }
+parse "$work/full.log" >"$work/full.ops" || error 'unreadable write log'
+[ "$(tail -n 1 "$work/full.ops")" = F ] || { echo 'FAIL - acknowledged before the last write was flushed'; exit 1; }
+grep -q '^W .* 1$' "$work/full.ops" || error 'no COMMITTED header in the write log'
+
+# One recovery, recorded from the moment the COMMITTED header became durable.
+cp --sparse=always "$work/old.img" "$work/committed.img"
+while read -r op ls lba n state; do
+    [ "$op" = W ] || continue
+    apply "$work/committed.img" "$work/full.log" "$ls" "$lba" "$n"
+    [ "$state" != 1 ] || break
+done <"$work/full.ops"
+same_disk "$work/committed.img" "$work/new.img" && error 'the interrupted disk already equals NEW, so recovery would prove nothing'
+cp --sparse=always "$work/committed.img" "$work/recover.img"
+boot "$work/recover.img" "$work/recover.serial" "$work/recover.log" || { cat "$work/recover.serial"; error 'the recorded recovery did not finish'; }
+parse "$work/recover.log" >"$work/recover.ops" || error 'unreadable recovery log'
+grep -q '^W ' "$work/recover.ops" || { echo 'FAIL - recovery wrote nothing'; exit 1; }
+
+{ states replace- "$work/full.log" "$work/old.img" 0 "$work/full.ops"
+  states recover- "$work/recover.log" "$work/committed.img" 1 "$work/recover.ops"; } >"$work/states"
+total=$(wc -l <"$work/states")
+echo "$total power-cut states: $(grep -c ' old ' "$work/states") must read OLD, $(grep -c ' new ' "$work/states") must read NEW"
+FAR_WORK=$work PROBE_ELF=$PROBE_ELF xargs -P "${JOBS:-6}" -L 1 sh "$self" --cell <"$work/states"
+cat "$work"/cells/*.result >"$work/results"
+done_=$(wc -l <"$work/results"); bad=$(awk '$3 != "ok"' "$work/results" | wc -l)
+[ "$total" -gt 0 ] && [ "$done_" -eq "$total" ] || error "$done_ of $total states produced a result"
+if [ "$bad" -ne 0 ]; then
+    awk '$3 != "ok" { print $1, "expected", $2, $3 }' "$work/results"
+    echo "FAIL - $bad of $total power-cut states did not recover"
+    exit 1
+fi
+echo "PASS - $total power-cut state(s) recovered to exactly the OLD or NEW disk"

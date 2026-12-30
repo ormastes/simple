@@ -1,0 +1,152 @@
+# Freestanding SimpleOS ARM64 QEMU entry verifying SharedFat32Driver native
+# struct layout (no std.fs_driver.types.DirEntry vs os.kernel.types.fs_types.DirEntry
+# 515 MB directory collision) and append-open offset seeking under LLVM AOT.
+
+use os.kernel.arch.arm64.runtime_value_shims.{}
+use os.services.block_device.{BlockDevice}
+use os.services.fat32.shared_fat32_driver.{SharedFat32Driver}
+use os.kernel.types.fs_types.{FileFlags, FsNodeKind}
+
+@unsafe(reason: "foreign serial output provider in SimpleOS ARM64 baremetal runtime", capabilities: [ffi])
+extern fn serial_println(msg: text)
+@unsafe(reason: "QEMU semihosting exit provider in SimpleOS ARM64 baremetal runtime", capabilities: [ffi])
+extern fn rt_qemu_exit_success()
+
+var g_qemu_fat_img: [u8] = []
+
+class QemuMemDisk:
+    size: u32
+
+impl BlockDevice for QemuMemDisk:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        val start = lba.to_i64() * 512
+        if start + 512 > g_qemu_fat_img.len().to_i64():
+            return Err("no such sector")
+        Ok(g_qemu_fat_img.slice(start, start + 512))
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        val start = lba.to_i64() * 512
+        if start + 512 > g_qemu_fat_img.len().to_i64():
+            return Err("no such sector")
+        var i = 0
+        while i < 512:
+            g_qemu_fat_img[start + i] = data[i]
+            i = i + 1
+        Ok(true)
+    fn sector_size() -> u32:
+        self.size
+    me fn flush() -> Result<bool, text>:
+        Ok(true)
+
+fn _put_img(at: i64, bytes: [u8]):
+    var i = 0
+    while i < bytes.len():
+        g_qemu_fat_img[at + i] = bytes[i]
+        i = i + 1
+
+fn _init_fat_img():
+    g_qemu_fat_img = [0u8; 200 * 512]
+    _put_img(11, [0u8, 2u8, 1u8, 32u8, 0u8, 2u8])
+    _put_img(32, [200u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8])
+    _put_img(44, [2u8, 0u8, 0u8, 0u8])
+    _put_img(510, [0x55u8, 0xAAu8])
+    for fat in [32, 34]:
+        for cluster in 0..5:
+            _put_img(fat * 512 + cluster * 4, [0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8])
+    _put_img(36 * 512, [66u8, 79u8, 79u8, 84u8, 65u8, 32u8, 32u8, 32u8, 84u8, 88u8, 84u8, 0x20u8])
+    _put_img(36 * 512 + 26, [3u8, 0u8, 43u8])
+    _put_img(36 * 512 + 32, [83u8, 89u8, 83u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 0x10u8])
+    _put_img(36 * 512 + 32 + 26, [4u8])
+    var i = 0
+    while i < 43:
+        g_qemu_fat_img[37 * 512 + i] = 120u8
+        i = i + 1
+
+fn _kind_name(k: FsNodeKind) -> text:
+    match k:
+        FsNodeKind.File => "File"
+        FsNodeKind.Directory => "Dir"
+        _ => "other"
+
+fn _say(msg: text):
+    unsafe(capabilities: [ffi]):
+        serial_println(msg)
+
+fn spl_start():
+    _say("[fat32-entries-qemu] begin")
+    _init_fat_img()
+    var checks: i64 = 0
+    var fails: i64 = 0
+    var driver = SharedFat32Driver.new(QemuMemDisk(size: 512u32))
+
+    if driver.mount("", "").is_ok():
+        checks = checks + 1
+    else:
+        fails = fails + 1
+        _say("[fat32-entries-qemu] FAIL mount")
+
+    val fstat = driver.stat("/BOOTA.TXT")
+    if fstat.is_ok():
+        val fnode = fstat.unwrap()
+        _say("[fat32-entries-qemu] stat_file size={fnode.size} kind={_kind_name(fnode.kind)}")
+        if fnode.size == 43u64 and _kind_name(fnode.kind) == "File":
+            checks = checks + 1
+        else:
+            fails = fails + 1
+    else:
+        fails = fails + 1
+
+    val dstat = driver.stat("/SYS")
+    if dstat.is_ok():
+        val dnode = dstat.unwrap()
+        _say("[fat32-entries-qemu] stat_dir size={dnode.size} kind={_kind_name(dnode.kind)}")
+        if dnode.size == 0u64 and _kind_name(dnode.kind) == "Dir":
+            checks = checks + 1
+        else:
+            fails = fails + 1
+    else:
+        fails = fails + 1
+
+    val rd = driver.readdir("/")
+    if rd.is_ok():
+        var summary = ""
+        for entry in rd.unwrap():
+            summary = summary + "{entry.name.lower()} {entry.node.size} {_kind_name(entry.node.kind)};"
+        _say("[fat32-entries-qemu] readdir={summary}")
+        if summary == "boota.txt 43 File;sys 0 Dir;":
+            checks = checks + 1
+        else:
+            fails = fails + 1
+    else:
+        fails = fails + 1
+
+    val app_flags = FileFlags(read: true, write: true, append: true, create: false, truncate: false, directory: false)
+    val oh = driver.open("/BOOTA.TXT", app_flags)
+    if oh.is_ok():
+        val h = oh.unwrap()
+        val wr = driver.write(h, [65u8, 66u8, 67u8])
+        val cl = driver.close(h)
+        val st2 = driver.stat("/BOOTA.TXT")
+        val rd_flags = FileFlags(read: true, write: false, append: false, create: false, truncate: false, directory: false)
+        val rh = driver.open("/BOOTA.TXT", rd_flags)
+        if wr.is_ok() and cl.is_ok() and st2.is_ok() and rh.is_ok():
+            val bytes = driver.read(rh.unwrap(), 46u64).unwrap()
+            if st2.unwrap().size == 46u64 and bytes.len() == 46 and bytes[0] == 120u8 and bytes[43] == 65u8 and bytes[45] == 67u8:
+                checks = checks + 1
+            else:
+                fails = fails + 1
+        else:
+            fails = fails + 1
+    else:
+        fails = fails + 1
+
+    if driver.open("/MISSING.TXT", app_flags).is_err():
+        checks = checks + 1
+    else:
+        fails = fails + 1
+
+    if fails == 0 and checks == 6:
+        _say("[fat32-entries-qemu] PASS checks={checks} fails={fails}")
+    else:
+        _say("[fat32-entries-qemu] FAIL checks={checks} fails={fails}")
+    unsafe(capabilities: [ffi]):
+        rt_qemu_exit_success()

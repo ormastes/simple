@@ -1,0 +1,37 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `h.get(a) ?? h.get(b) ?? d` in a generic function, native
+
+In a free `fn f<T>(h: Dict<i64, T>, ..)` the first `??` decoded the tagged word
+of `h.get(b)` as an integer, and the second one tagged it again: a text came
+back as an address, 1.5 as another number and `false` as 2. The inner result is
+a `T?`, as it is for two parameters of that type.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run}
+
+fn program(value: text, a: text, b: text, other: text) -> text:
+    """Both present, only the second, none; then the chain that stays a `T?`."""
+    "fn chain<T>(h: Dict<i64, T>, a: i64, b: i64, d: T) -> T: h.get(a) ?? h.get(b) ?? d\n" +
+        "fn some<T>(h: Dict<i64, T>, a: i64, b: i64) -> T?: h.get(a) ?? h.get(b)\n" +
+        "fn passed<T>(a: T?, b: T?, d: T) -> T: a ?? b ?? d\n" +
+        "fn main():\n" +
+        "    val h: Dict<i64, " + value + "> = \{1: " + a + ", 2: " + b + "\}\n" +
+        "    val none: " + value + "? = None\n" +
+        "    print \"\{chain(h, 1, 2, " + other + ")\} \{chain(h, 9, 2, " + other + ")\} \{chain(h, 9, 8, " + other + ")\}\"\n" +
+        "    print \"\{some(h, 9, 2) ?? " + other + "\} \{some(h, 9, 8) ?? " + other + "\} \{passed(none, Some(" + b + "), " + other + ")\}\"\n"
+
+describe "A chain of `??` over dictionary reads in a generic function, native":
+    if host_os() != "linux":
+        skip("gives the value", "the link line uses Linux linker flags")
+    else:
+        it "compiles the runtime once":
+            expect(aa_build_runtime("generic_coalesce_chain")).to_equal("")
+        for (value, a, b, other) in [("text", "\"a\"", "\"b\"", "\"z\""), ("f64", "1.5", "0.5", "7.5"), ("bool", "true", "false", "true"), ("i64", "3", "0", "7")]:
+            it "{value}: the first, the second, the default":
+                step("The value itself, in both forms of the chain")
+                val shown = [a, b, other].map(\s: s.replace("\"", ""))
+                expect(aa_run(program(value, a, b, other))).to_equal("{shown[0]} {shown[1]} {shown[2]}\n{shown[1]} {shown[2]} {shown[1]}\n")

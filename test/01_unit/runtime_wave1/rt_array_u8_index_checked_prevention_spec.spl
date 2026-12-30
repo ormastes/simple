@@ -1,0 +1,43 @@
+# @cover src/runtime/runtime_native.c
+# @cover src/runtime/runtime.h
+# @cover src/lib/nogc_sync_mut/sffi/cli.spl
+# Prevention spec for:
+#   - native_u8_array_oob_read_returns_zero_2026-12-23 (C runtime half, Decision 36)
+#   - full_cli_unresolved_rt_cli_and_hosted_runtime_symbols_2026-11-30 (sffi/cli.spl & core-C ABI)
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+describe "rt_array_u8_index_checked and core-C CLI ABI prevention":
+    it "declares and implements rt_array_u8_index_checked while preserving legacy rt_bytes_u8_at":
+        val header = file_read("src/runtime/runtime.h")
+        val native_c = file_read("src/runtime/runtime_native.c")
+        expect(header).to_contain("int64_t  rt_array_u8_index_checked(SplArray* array, int64_t idx);")
+        expect(header).to_contain("int64_t  rt_bytes_u8_at(SplArray* array, int64_t idx);")
+        expect(native_c).to_contain("int64_t rt_array_u8_index_checked(SplArray* a, int64_t idx)")
+        expect(native_c).to_contain("rt_bounds_panic_private(idx, len);")
+        expect(native_c).to_contain("int64_t rt_bytes_u8_at(SplArray* a, int64_t idx)")
+
+    it "declares active core-C CLI and compile-bridge symbols in runtime.h and runtime_native.c":
+        val header = file_read("src/runtime/runtime.h")
+        val native_c = file_read("src/runtime/runtime_native.c")
+        expect(header).to_contain("int64_t  rt_cli_run_file(")
+        expect(header).to_contain("int64_t  rt_cli_run_tests(")
+        expect(header).to_contain("int64_t  rt_compile_to_native(")
+        expect(header).to_contain("int64_t  rt_compile_to_native_with_opt(")
+        expect(native_c).to_contain("int64_t rt_compile_to_native(int64_t source_path, int64_t output_path)")
+        expect(native_c).to_contain("int64_t rt_compile_to_native_with_opt(int64_t source_path, int64_t output_path, int64_t opt_level)")
+
+    it "keeps sffi/cli.spl free of dead seed-only extern fn rt_cli_* declarations":
+        val sffi_cli = file_read("src/lib/nogc_sync_mut/sffi/cli.spl")
+        expect(sffi_cli).to_contain("extern fn rt_cli_run_file(")
+        expect(sffi_cli).to_contain("extern fn rt_cli_run_tests(")
+        expect(sffi_cli).to_contain("extern fn rt_compile_to_native(")
+        expect(sffi_cli).to_contain("extern fn rt_compile_to_native_with_opt(")
+        expect(sffi_cli.contains("extern fn rt_cli_dispatch_rust")).to_equal(false)
+        expect(sffi_cli.contains("extern fn rt_cli_handle_compile")).to_equal(false)
+        expect(sffi_cli.contains("extern fn rt_cli_run_lint")).to_equal(false)
+        expect(sffi_cli.contains("extern fn rt_cli_run_mcp")).to_equal(false)
+        expect(sffi_cli.contains("extern fn rt_cli_watch_file")).to_equal(false)
+        expect(sffi_cli).to_contain("fn rt_cli_dispatch_rust(")
+        expect(sffi_cli).to_contain("fn rt_cli_run_mcp(")

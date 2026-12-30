@@ -1,0 +1,307 @@
+# Access to a ui.web server: where it listens, which Host and Origin it answers,
+# and how a browser gets a session.
+#
+# The start prints a URL with a login secret in its fragment, which a browser
+# never sends. The login page takes it out of the address bar and presents it
+# once at POST /ui/login; the answer sets the session cookie, and the page then
+# gets its bearer token with that cookie. All four servers (server.spl twice,
+# async_server.spl, tls_serve_loop.spl) go through this one gate.
+
+use app.ui.web.origin_guard.{OriginGuard}
+use app.ui.web.session_token.{SessionToken, load_secret, random_hex, verify, TOKEN_TTL_DEFAULT_MS}
+use app.ui.web.login_grant_contract.{ui_web_login_grant_status}
+use app.ui.web.auth_params.{ui_web_extract_bearer, ui_web_login_rate_decision, ui_web_auth_json_field, ui_web_json_security_headers, ui_web_html_security_headers}
+use app.ui.test_api.mount.{test_api_host_is_loopback, test_api_request_refusal}
+use common.crypto.constant_time.{constant_time_compare}
+use common.crypto.hmac.{hmac_sha256_bytes}
+use common.crypto.types.{bytes_to_hex}
+use common.text_bytes.{text_to_bytes}
+use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_try_new}
+use std.io_runtime.{env_get, get_args}
+
+# A test run is longer than a browser session.
+val TEST_TOKEN_TTL_MS: u64 = 86400000u64
+
+class UiWebAccess:
+    guard: OriginGuard      # exact origins: no wildcard port
+    start_origin: text
+    bind_host: text
+    bind_address: text
+    loopback: bool
+    secure: bool            # TLS: the cookie is Secure
+    secret: text            # signs the session tokens
+    grant_id: text
+    login_key: text         # derives the login secrets
+    logins: AtomicI64       # number of login secrets used so far
+    rate_window: AtomicI64
+    rate_count: AtomicI64
+    cookie_name: text
+    cookie_value: text
+    test_api: bool
+
+    static fn from_args(scheme: text, port: i64) -> Result<UiWebAccess, text>:
+        """The access that the command line and the environment ask for."""
+        val args = get_args()
+        match ui_web_host_option(args):
+            Err(e): return Err(e)
+            Ok(host):
+                return UiWebAccess.create(scheme, host, port, env_get("SIMPLE_UI_WEB_ALLOWED_ORIGINS") ?? "", args.contains("--test-api"))
+
+    static fn create(scheme: text, host: text, port: i64, raw_origins: text, test_api: bool) -> Result<UiWebAccess, text>:
+        val loopback = test_api_host_is_loopback(host)
+        val origins = ui_web_bound_origins(scheme, host, port, raw_origins)
+        if origins.len() == 0:
+            return Err("--host {host} listens on every address: set SIMPLE_UI_WEB_ALLOWED_ORIGINS to the origins that browsers use, for example {scheme}://ui.example:{port}")
+        # The development secret is for this machine only.
+        val configured = load_secret(scheme == "https" or not loopback)
+        if configured == "":
+            return Err("SIMPLE_UI_WEB_TOKEN_SECRET is required unless SIMPLE_UI_WEB_ALLOW_INSECURE_DEV_SECRET=1 is set for local development")
+        val grant_id = random_hex(32) ?? ""
+        val login_key = random_hex(32) ?? ""
+        val cookie_value = random_hex(32) ?? ""
+        if grant_id == "" or login_key == "" or cookie_value == "":
+            return Err("OS entropy unavailable: cannot mint the login secret")
+        # Every start has its own key: a token of an earlier start is not valid.
+        val secret = bytes_to_hex(hmac_sha256_bytes(text_to_bytes(configured), text_to_bytes("ui-web-session.{grant_id}")))
+        val logins = atomic_i64_try_new(0)
+        val rate_window = atomic_i64_try_new(0)
+        val rate_count = atomic_i64_try_new(0)
+        if logins.is_none() or rate_window.is_none() or rate_count.is_none():
+            return Err("no atomic counter for the login")
+        Ok(UiWebAccess(
+            guard: OriginGuard(allowed: origins),
+            start_origin: origins[0],
+            bind_host: host,
+            bind_address: "{_url_host(host)}:{port}",
+            loopback: loopback,
+            secure: scheme == "https",
+            secret: secret,
+            grant_id: grant_id,
+            login_key: login_key,
+            logins: logins.unwrap(),
+            rate_window: rate_window.unwrap(),
+            rate_count: rate_count.unwrap(),
+            # Named by the port, so that two servers on one host keep their own.
+            cookie_name: "simple_ui_{port}",
+            cookie_value: cookie_value,
+            test_api: test_api
+        ))
+
+    fn start_url() -> text:
+        """The URL that logs in the next browser. Valid once."""
+        "{self.start_origin}/#login={self._login_secret(self.logins.load(MemoryOrdering.SeqCst))}"
+
+    fn _login_secret(n: i64) -> text:
+        bytes_to_hex(hmac_sha256_bytes(text_to_bytes(self.login_key), text_to_bytes("ui-web-login.{n}")))
+
+    fn announce():
+        """Tell the person who started the server how to get in."""
+        print "Open {self.start_url()} in your browser (valid once)"
+        if not self.loopback:
+            print "The UI is reachable from the network on {self.bind_address}"
+        if self.test_api:
+            val token = SessionToken.issue(self.grant_id, self.start_origin, TEST_TOKEN_TTL_MS, self.secret)
+            if token.is_some():
+                print "The test API is on: SIMPLE_UI_TOKEN={token.unwrap().serialize()}"
+
+    fn refusal(headers: text) -> text:
+        """Why a request is refused before any route is looked at, or "".
+
+        A foreign Host is a page that rebinds its name to this address."""
+        ui_web_origin_refusal(headers, self.guard.allowed)
+
+    fn has_session(headers: text) -> bool:
+        """True when the request carries the session cookie."""
+        for part in _single_header(headers, "cookie").split(";"):
+            val cookie = part.trim()
+            if cookie.starts_with(self.cookie_name + "="):
+                if constant_time_compare(cookie.slice(self.cookie_name.byte_len() + 1, cookie.byte_len()), self.cookie_value):
+                    return true
+        false
+
+    fn has_bearer(headers: text, now_ms: u64) -> bool:
+        """True for a session token of one of this server's origins. Unlike the
+        WebSocket this needs no Origin header: command line clients send none."""
+        val bearer = ui_web_extract_bearer(headers, "")
+        if bearer == "":
+            return false
+        for origin in self.guard.allowed:
+            if verify(bearer, origin, self.secret, now_ms).is_ok():
+                return true
+        false
+
+    fn page_allowed(headers: text, now_ms: u64) -> bool:
+        """Pages carry the rendered UI, so they need the session too."""
+        self.has_session(headers) or self.has_bearer(headers, now_ms)
+
+    fn test_api_refusal(headers: text, now_ms: u64) -> text:
+        """Why a test API request is refused, or ""."""
+        if not self.test_api:
+            return "test_api_disabled"
+        val reason = test_api_request_refusal(headers, if self.loopback: [] else: [_single_header(headers, "host")])
+        if reason != "":
+            return reason
+        if not self.has_bearer(headers, now_ms):
+            return "missing_or_invalid_bearer"
+        ""
+
+    fn login(headers: text, body: text, now_ms: u64) -> (i32, text, text):
+        """POST /ui/login: (status, JSON body, extra header lines).
+
+        With the session cookie: a bearer token for this origin. With the login
+        secret of the start URL: the same, and the cookie. A secret works once."""
+        val origin = match self.guard.check(headers):
+            Ok(o): o
+            Err(_): ""
+        if origin == "" or not self.guard.allowed.contains(origin):
+            return (403, "{\"error\": \"forbidden_origin\"}", "")
+        if self.has_session(headers):
+            return self._token_answer(origin, "")
+        val grant = ui_web_auth_json_field(body, "capability_grant")
+        if grant == "":
+            return (403, "{\"error\": \"login_required\"}", "")
+        val n = self.logins.load(MemoryOrdering.SeqCst)
+        if ui_web_login_grant_status(grant, self._login_secret(n)) != "ok":
+            return self._wrong_grant(now_ms)
+        # Of two requests with the same secret only one moves the counter.
+        if not self.logins.compare_exchange(n, n + 1, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+            return (403, "{\"error\": \"forbidden_login_grant\"}", "")
+        print "A browser logged in. The next one uses {self.start_url()}"
+        val secure = if self.secure: "; Secure" else: ""
+        self._token_answer(origin, "Set-Cookie: {self.cookie_name}={self.cookie_value}; Path=/; HttpOnly; SameSite=Strict{secure}\r\n")
+
+    # Only wrong grants count: nobody can lock out the holder of the right one.
+    fn _wrong_grant(now_ms: u64) -> (i32, text, text):
+        val rate = ui_web_login_rate_decision(self.rate_window.load(MemoryOrdering.SeqCst) as u64, self.rate_count.load(MemoryOrdering.SeqCst), now_ms)
+        self.rate_window.store(rate.1 as i64, MemoryOrdering.SeqCst)
+        self.rate_count.store(rate.2, MemoryOrdering.SeqCst)
+        if not rate.0:
+            return (429, "{\"error\": \"login_rate_limited\"}", "")
+        (403, "{\"error\": \"forbidden_login_grant\"}", "")
+
+    fn _token_answer(origin: text, extra: text) -> (i32, text, text):
+        val token = SessionToken.issue(self.grant_id, origin, TOKEN_TTL_DEFAULT_MS, self.secret)
+        if token.is_none():
+            return (500, "{\"error\": \"token_unavailable\"}", "")
+        val issued = token.unwrap()
+        (200, "{\"token\": \"{issued.serialize()}\", \"expires_at\": {issued.expires_at_ms}}", extra)
+
+# =========================================================================
+# Options and origins
+# =========================================================================
+
+fn ui_web_host_option(args: [text]) -> Result<text, text>:
+    """The address of `--host <address>` or `--host=<address>`; 127.0.0.1 without it."""
+    var host = "127.0.0.1"
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--host" or arg.starts_with("--host="):
+            if arg == "--host":
+                host = if i + 1 < args.len(): args[i + 1] else: ""
+            else:
+                host = arg.slice(7, arg.byte_len())
+            if not _host_is_plain(host):
+                return Err("--host needs an address, for example --host 192.0.2.10")
+        i = i + 1
+    if host == "localhost": Ok("127.0.0.1") else: Ok(host)
+
+fn _host_is_plain(host: text) -> bool:
+    if host == "":
+        return false
+    for ch in host:
+        if not ((ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "." or ch == "-" or ch == ":" or ch == "[" or ch == "]"):
+            return false
+    not host.starts_with("-")
+
+fn _url_host(host: text) -> text:
+    if host.contains(":") and not host.starts_with("["): "[{host}]" else: host
+
+# The origins a browser may use, the one of the start URL first. [] when the
+# server listens on every address and nobody named an origin.
+fn ui_web_bound_origins(scheme: text, host: text, port: i64, raw_origins: text) -> [text]:
+    var origins: [text] = []
+    for part in raw_origins.split(","):
+        val origin = part.trim().lower()
+        if origin.contains("://"):
+            origins.push(origin)
+    if origins.len() > 0:
+        return origins
+    if host == "0.0.0.0" or _url_host(host) == "[::]":
+        return []
+    val suffix = if (scheme == "http" and port == 80) or (scheme == "https" and port == 443): "" else: ":{port}"
+    if test_api_host_is_loopback(host):
+        for name in [_url_host(host), "127.0.0.1", "localhost", "[::1]"]:
+            origins.push("{scheme}://{name}{suffix}")
+        return origins
+    ["{scheme}://{_url_host(host).lower()}{suffix}"]
+
+# Why a server with these origins refuses a request, or "".
+fn ui_web_origin_refusal(headers: text, allowed: [text]) -> text:
+    val host = _single_header(headers, "host")
+    var known = false
+    for origin in allowed:
+        if host != "" and host == origin.slice(origin.index_of("://") + 3, origin.byte_len()):
+            known = true
+    if not known:
+        return "forbidden_host"
+    val origin = _single_header(headers, "origin")
+    if origin != "" and not allowed.contains(origin):
+        return "forbidden_origin"
+    ""
+
+# The value of a header that occurs once, in lower case for Host and Origin; ""
+# when it is absent, and a value that nothing matches when it is repeated.
+fn _single_header(headers: text, name: text) -> text:
+    var value = ""
+    var count = 0
+    for line in headers.split("\n"):
+        val colon = line.index_of(":")
+        if colon > 0 and line.slice(0, colon).trim().lower() == name:
+            value = line.slice(colon + 1, line.byte_len()).trim()
+            count = count + 1
+    if count > 1: return "(repeated)"
+    if name == "cookie": value else: value.lower()
+
+# =========================================================================
+# Answers of the gate
+# =========================================================================
+
+fn ui_web_gate_response(status: i32, content_type: text, body: text, extra: text) -> text:
+    val status_text = match status:
+        200: "OK"
+        403: "Forbidden"
+        408: "Request Timeout"
+        429: "Too Many Requests"
+        _: "Internal Server Error"
+    "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\n{ui_web_json_security_headers(content_type)}{ui_web_html_security_headers(content_type)}{extra}Content-Length: {body.byte_len()}\r\nConnection: close\r\n\r\n{body}"
+
+fn ui_web_refused(reason: text) -> text:
+    ui_web_gate_response(403, "application/json", "{\"error\": \"" + reason + "\"}", "")
+
+# What a browser without a session gets for a page: no state and no secret.
+fn ui_web_login_page_response() -> text:
+    ui_web_gate_response(403, "text/html", _login_page(), "")
+
+fn _login_page() -> text:
+    var page = "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Simple UI login</title></head><body>\n"
+    page = page + "<p id=\"login\">Open the URL that the server printed when it started.</p>\n<script>\n"
+    page = page + "function login() [[\n"
+    page = page + "  const mark = '#login=';\n"
+    page = page + "  if (!location.hash.startsWith(mark)) return;\n"
+    page = page + "  const secret = location.hash.slice(mark.length);\n"
+    page = page + "  history.replaceState(null, '', location.pathname);\n"
+    page = page + "  fetch('/ui/login', [[ method: 'POST', headers: [[ 'Content-Type': 'application/json' ]], body: JSON.stringify([[ capability_grant: secret ]]) ]])\n"
+    page = page + "    .then(function(resp) [[\n"
+    page = page + "      if (resp.ok) location.replace(location.pathname);\n"
+    page = page + "      else document.getElementById('login').textContent = 'This login URL is not valid any more. The server prints a new one after each login.';\n"
+    page = page + "    ]]);\n"
+    page = page + "]]\nwindow.addEventListener('hashchange', login);\nlogin();\n</script></body></html>\n"
+    page.replace("[[", "\u{007b}").replace("]]", "\u{007d}")
+
+fn ui_web_no_body() -> text:
+    """The answer when the request body did not arrive. The caller does nothing else."""
+    ui_web_gate_response(408, "application/json", "{\"error\": \"request_body_incomplete\"}", "")
+
+export ui_web_no_body
+export UiWebAccess, ui_web_bound_origins, ui_web_origin_refusal, ui_web_gate_response, ui_web_refused, ui_web_login_page_response

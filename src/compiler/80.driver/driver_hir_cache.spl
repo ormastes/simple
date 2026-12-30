@@ -1175,6 +1175,10 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         _hir_cache_reject("absent")
         return None
     val raw = hir_cache_entry_read_v1(path)
+    # Removed between the check above and the read: absent, not damaged.
+    if raw == "" and not file_exists(path):
+        _hir_cache_reject("absent")
+        return None
     val expected_header = if parser_binding != "": "spl-hircache-v5-parser " + hir_cache_header(library_mode) else: hir_cache_header(library_mode)
     val entry = hir_cache_entry_parse(raw, expected_header, parser_binding)
     if entry.reason != "":
@@ -1241,14 +1245,13 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         return hir_cache_finish_decoded_projection_v1(projected, stripped, prune, keep_forwarders)
     decoded
 
-# Finish an interface projection inside the decode scope, before promotion.
-fn hir_cache_finish_decoded_projection_v1(projected: HirModule, stripped: i64, prune: bool, keep_forwarders: bool = true) -> HirModule?:
-    if stripped < 0:
-        _hir_decoded_row_misses = _hir_decoded_row_misses + 1
-        # Unprojected bodies can still reference nested scopes and layouts.
-        return Some(projected)
-    _hir_decoded_bodies_dropped = _hir_decoded_bodies_dropped + stripped
-    hir_cache_note_interface_only_bodies_dropped_v1(stripped)
+# Prune dead weight and (when enabled) imported-callable symbol replicas from
+# an already body-stripped interface HirModule inside the active transient scope.
+fn _hir_cache_prune_projected_interface_v1(
+    projected: HirModule,
+    prune: bool,
+    keep_forwarders: bool = true
+) -> HirModule:
     val (dead_pruned, dw_stats, retained_refs, have_retained_refs) = _hir_cache_prune_interface_dead_weight_with_refs_v1(projected, keep_forwarders)
     _hir_cache_dead_private_fns_pruned = _hir_cache_dead_private_fns_pruned + dw_stats.private_functions_pruned
     _hir_cache_dead_doc_comments_pruned = _hir_cache_dead_doc_comments_pruned + dw_stats.doc_comments_pruned
@@ -1264,8 +1267,26 @@ fn hir_cache_finish_decoded_projection_v1(projected: HirModule, stripped: i64, p
         else:
             hir_interface_symbol_prune_v1(dead_pruned)
         _hir_cache_symbol_rows_pruned = _hir_cache_symbol_rows_pruned + pruned_rows
-        return Some(pruned)
-    return Some(dead_pruned)
+        return pruned
+    dead_pruned
+
+fn hir_cache_prune_projected_interface_v1(
+    projected: HirModule,
+    keep_forwarders: bool = true,
+    prune_foreign_callables: bool = true
+) -> HirModule:
+    val prune = (mir_shard_hir_residency_armed_v1() or prune_foreign_callables) and _hir_cache_symbol_prune_applies_v1(projected.name)
+    _hir_cache_prune_projected_interface_v1(projected, prune, keep_forwarders)
+
+# Finish an interface projection inside the decode scope, before promotion.
+fn hir_cache_finish_decoded_projection_v1(projected: HirModule, stripped: i64, prune: bool, keep_forwarders: bool = true) -> HirModule?:
+    if stripped < 0:
+        _hir_decoded_row_misses = _hir_decoded_row_misses + 1
+        # Unprojected bodies can still reference nested scopes and layouts.
+        return Some(projected)
+    _hir_decoded_bodies_dropped = _hir_decoded_bodies_dropped + stripped
+    hir_cache_note_interface_only_bodies_dropped_v1(stripped)
+    Some(_hir_cache_prune_projected_interface_v1(projected, prune, keep_forwarders))
 
 # One parsed entry. `reason` is "" when the entry is intact, else one of
 # header / checksum / framing (HIR_CACHE_REJECT_REASONS); a rejected entry
@@ -1559,7 +1580,7 @@ fn hir_cache_store_encoded_in_owned_scope(key: text, encoded: HirEncodedBodyV1,
         if not _hir_cache_decode_refusal_noted and encoded.blob != "":
             _hir_cache_note_first_refusal("decode", encoded.module_path, hir_module_decode_reason(encoded.blob))
         return false
-    _hir_cache_store_receipt_in_owned_scope(key, module.?, warnings,
+    _hir_cache_store_receipt_in_owned_scope(key, module.unwrap(), warnings,
         parser_classification, library_mode, encoded, true)
 
 fn _hir_cache_store_receipt_in_owned_scope(key: text, module: HirModule, warnings: [text],
@@ -2489,7 +2510,7 @@ export hir_unit_import_interface_fpt2_or_load_v1
 export hir_cache_parser_binding_v1, hir_cache_last_parser_objectless
 export hir_cache_load_parsed_v1
 export hir_cache_interface_only_bodies_dropped_v1
-export hir_cache_finish_decoded_projection_v1
+export hir_cache_finish_decoded_projection_v1, hir_cache_prune_projected_interface_v1
 export hir_cache_decoded_bodies_dropped_v1, hir_cache_decoded_row_misses_v1, hir_cache_decoded_projection_summary_v1
 export hir_cache_symbol_rows_pruned_v1
 export hir_cache_note_interface_only_bodies_dropped_v1
@@ -2560,6 +2581,8 @@ pub fn hir_unit_import_iface_wait_ms_v1(raw: text) -> i64:
         index = index + 1
     trimmed.to_int() ?? 60000
 
+var _hir_unit_import_entry_vanished: bool = false
+
 # Interface-only provider HIR for an import row the unit does not own, via the
 # provider's .hirkey sidecar. None on a missing/corrupt sidecar or cache miss.
 # reason: raw ledger path/key/binding strings matching sibling hir_shard_* helpers
@@ -2569,16 +2592,29 @@ pub fn hir_unit_import_interface_load_v1(queue: text, path: text, library_mode: 
         val _settled = hir_shard_provider_settle_wait_v1(queue, path, wait_ms)
     val (key, binding) = hir_shard_key_sidecar_read_v1(queue, path)
     if key == "":
+        _hir_unit_import_entry_vanished = false
         print "[unit-tldr] import interface-hir miss reason=no-sidecar path={path}"
         return None
     # A per-file unit import: this is the arm that keeps forwarder bodies,
     # and can safely prune unreferenced foreign callable replica rows.
+    val absent_before = hir_cache_rejected("absent")
     val loaded = hir_cache_load_parsed_v1(key, binding, path, library_mode, true, true, true)
+    _hir_unit_import_entry_vanished = hir_cache_rejected("absent") > absent_before
     if loaded.?:
         print "[unit-tldr] import interface-hir hit path={path}"
     else:
         print "[unit-tldr] import interface-hir miss reason=cache path={path}"
     loaded
+
+# True when the last hir_unit_import_interface_load_v1 missed because the entry
+# its sidecar names is gone: the cache directory is shared, so another build's
+# sweep can remove an entry this build published. Recorded by the load itself,
+# so a peer that stores the entry again meanwhile cannot hide the miss. An entry
+# that is there but does not load (corrupt, foreign) is not "vanished".
+# reason: yes/no predicate about the last load, as the sibling hir_unit_import_* helpers
+@allow(primitive_api)
+pub fn hir_unit_import_entry_vanished_v1() -> bool:
+    _hir_unit_import_entry_vanished
 
 # Number of concurrent unit owners encoded in a ledger owner id
 # ("<i>/<n>@<gen>~h<round>"), or 0 when the id has no "/<n>" part.
@@ -2659,6 +2695,33 @@ pub fn hir_shard_provider_settle_wait_v1(queue: text, path: text, budget_ms: i64
         if now >= deadline: return false
         if not claimed and now >= unclaimed_deadline: return false
         sleep_ms(15)
+    false
+
+# Wait bounded by `budget_ms` ONLY when another unit worker already holds
+# `<hash>.claim` for `path` and has not yet written `<hash>.terminal` or
+# `<hash>.hirkey`. Returns immediately (0 ms, zero inventory reads) when the
+# sidecar already exists, the provider is unclaimed, or the pool runs a single
+# owner. Stops N concurrent unit workers from lowering the same large shared
+# import in parallel.
+# reason: raw ledger path strings and ms budget matching hir_shard_provider_settle_wait_v1
+@allow(primitive_api)
+pub fn hir_shard_claimed_provider_wait_v1(queue: text, path: text, budget_ms: i64) -> bool:
+    val sidecar = hir_shard_key_sidecar_path_v1(queue, path)
+    if sidecar == "": return false
+    if file_exists(sidecar): return true
+    if budget_ms <= 0: return false
+    if hir_unit_owner_pool_size_v1(sosix_env_get_nullable("SIMPLE_HIR_SHARD_OWNER") ?? "") <= 1:
+        return false
+    val base = "{queue}/{sha256_text(path)}"
+    if file_exists("{base}.terminal"): return false
+    if not file_exists("{base}.claim"): return false
+    val deadline = current_time_ms() + budget_ms
+    while true:
+        if file_exists(sidecar): return true
+        if file_exists("{base}.terminal"): return false
+        if not file_exists("{base}.claim"): return false
+        if current_time_ms() >= deadline: return false
+        sleep_ms(25)
     false
 
 # ============================================================================

@@ -264,13 +264,15 @@ fn decode_event_facts(fields: Dict<text, SdnValue>) -> Result<TraceCaseFacts?, t
     val parameter_digest = event_optional_text(fields, "parameter_digest")?
     val capture_completeness = event_optional_text(fields, "capture_completeness")?
     var module_hits: [text] = []
+    var seen_hits: Dict<text, bool> = {}
     if fields.contains_key("module_hits"):
         match fields["module_hits"]:
             case SdnValue.Array(items):
                 for item in items:
                     match item:
                         case SdnValue.String(mod_id):
-                            if mod_id != "" and not module_hits.contains(mod_id):
+                            if mod_id != "" and not seen_hits.contains_key(mod_id):
+                                seen_hits[mod_id] = true
                                 module_hits.push(mod_id)
                         case _: return Err("case-event module_hits entries must be text")
             case _: return Err("case-event field must be an array: module_hits")
@@ -314,33 +316,31 @@ pub fn decode_trace_case_events(source: text) -> Result<[TraceCaseEvent], text>:
     Ok(events)
 
 pub fn trace_case_events_completed(events: [TraceCaseEvent]) -> Result<[TraceCaseEvent], text>:
-    var started: [text] = []
+    var started_set: Dict<text, bool> = {}
+    var finished_set: Dict<text, bool> = {}
     var finished: [TraceCaseEvent] = []
     for event in events:
         if event.phase == "started":
-            for prior in started:
-                if prior == event.case_name:
-                    return Err("duplicate case identity in event stream: " + event.case_name)
-            started.push(event.case_name)
+            if started_set.contains_key(event.case_name):
+                return Err("duplicate case identity in event stream: " + event.case_name)
+            started_set[event.case_name] = true
         else:
-            var found = false
-            for name in started:
-                if name == event.case_name:
-                    found = true
-            if not found:
+            if not started_set.contains_key(event.case_name):
                 return Err("case finished without a start event: " + event.case_name)
-            for prior in finished:
-                if prior.case_name == event.case_name:
-                    return Err("case has multiple terminal events: " + event.case_name)
+            if finished_set.contains_key(event.case_name):
+                return Err("case has multiple terminal events: " + event.case_name)
+            finished_set[event.case_name] = true
             finished.push(event)
-    if started.len() == 0 or started.len() != finished.len():
+    if started_set.len() == 0 or started_set.len() != finished.len():
         return Err("case-event stream is empty or interrupted")
     Ok(finished)
 
 pub fn deduplicate_module_hits_v1(hits: [text]) -> [text]:
     var out: [text] = []
+    var seen: Dict<text, bool> = {}
     for h in hits:
-        if h != "" and not out.contains(h):
+        if h != "" and not seen.contains_key(h):
+            seen[h] = true
             out.push(h)
     out
 

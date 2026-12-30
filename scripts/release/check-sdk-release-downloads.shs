@@ -1,0 +1,89 @@
+#!/bin/sh
+# The SDK installer jobs read sdk-spk-<platform>/ and sdk-qualify-<platform>/.
+# actions/download-artifact extracts a `pattern:` that matches a single artifact
+# straight into `path:`, with no directory named after the artifact, so those
+# jobs must download each artifact by name into its own directory.
+#
+#   sh scripts/release/check-sdk-release-downloads.shs [<sdk-release.yml>]
+#   sh scripts/release/check-sdk-release-downloads.shs --selftest
+set -eu
+
+check_workflow() {
+  awk '
+    function flush() {
+      if (step_name != "" || step_pattern != "") {
+        if (step_pattern != "") {
+          printf "%s: pattern download %s: one match is extracted without its own directory\n", job, step_pattern
+          bad = 1
+        } else {
+          dir = step_path; sub(/.*\//, "", dir)
+          if (dir != step_name) {
+            printf "%s: artifact %s is downloaded into %s, not a directory of that name\n", job, step_name, step_path
+            bad = 1
+          }
+          got[job " " step_name] = 1
+        }
+      }
+      step_name = step_pattern = step_path = ""; in_dl = 0
+    }
+    { sub(/\r$/, "") }
+    # A plain YAML scalar cannot hold ": "; such a file does not load at all.
+    /^ +(- )?if: [^>|\047"].*: / { printf "line %d: unquoted \": \" in an if:\n", NR; bad = 1 }
+    /^  [A-Za-z0-9_-]+:$/ { flush(); job = $1; sub(/:$/, "", job); next }
+    job != "ubuntu-installers" && job != "windows-installers" { next }
+    /^      - / { flush() }
+    /uses: actions\/download-artifact@/ { in_dl = 1; next }
+    in_dl && /^          name: / { step_name = $2 }
+    in_dl && /^          pattern: / { step_pattern = $2 }
+    in_dl && /^          path: / { step_path = $2 }
+    END {
+      flush()
+      n = split("ubuntu-installers:linux-x86_64 ubuntu-installers:linux-aarch64 windows-installers:windows-x86_64 windows-installers:windows-x86_64-msvc", want, " ")
+      for (i = 1; i <= n; i++) {
+        split(want[i], w, ":")
+        for (k = 1; k <= 2; k++) {
+          a = (k == 1 ? "sdk-spk-" : "sdk-qualify-") w[2]
+          if (!((w[1] " " a) in got)) { printf "%s: no download of artifact %s by name\n", w[1], a; bad = 1 }
+        }
+      }
+      exit bad
+    }
+  ' "$1"
+}
+
+# A minimal workflow that downloads all eight artifacts correctly.
+good_fixture() {
+  echo 'jobs:'
+  for _jp in ubuntu-installers:linux-x86_64,linux-aarch64 windows-installers:windows-x86_64,windows-x86_64-msvc; do
+    printf '  %s:\n    steps:\n' "${_jp%%:*}"
+    for _p in $(printf '%s' "${_jp#*:}" | tr ',' ' '); do
+      for _a in sdk-spk sdk-qualify; do
+        printf '      - uses: actions/download-artifact@v7\n        with:\n          name: %s-%s\n          path: build/in/%s-%s\n' "$_a" "$_p" "$_a" "$_p"
+      done
+    done
+  done
+}
+
+run_selftest() {
+  _tmp=$(mktemp -d "${TMPDIR:-/tmp}/sdk-release-dl.XXXXXX")
+  trap 'rm -rf "$_tmp"' EXIT HUP INT TERM
+  good_fixture > "$_tmp/good.yml"
+  check_workflow "$_tmp/good.yml" >/dev/null || { echo "SELFTEST FAIL: rejected downloads by name" >&2; exit 1; }
+  sed 's/^          name: sdk-spk-windows-x86_64$/          pattern: sdk-spk-windows-*/' "$_tmp/good.yml" > "$_tmp/pattern.yml"
+  sed 's|path: build/in/sdk-qualify-linux-x86_64$|path: build/in|' "$_tmp/good.yml" > "$_tmp/flat.yml"
+  grep -v 'sdk-spk-linux-aarch64$' "$_tmp/good.yml" > "$_tmp/missing.yml"
+  sed 's/^      - uses: actions\/download-artifact@v7$/&\n        if: contains(x, \x27"platform": "y"\x27)/' "$_tmp/good.yml" > "$_tmp/colon.yml"
+  for _bad in pattern flat missing colon; do
+    if check_workflow "$_tmp/$_bad.yml" >/dev/null; then
+      echo "SELFTEST FAIL: accepted the $_bad download layout" >&2; exit 1
+    fi
+  done
+  _wf="$(dirname -- "$0")/../../.github/workflows/sdk-release.yml"
+  check_workflow "$_wf" || { echo "SELFTEST FAIL: $_wf" >&2; exit 1; }
+  echo "PASS — check-sdk-release-downloads selftest (5 layouts and the workflow checked)"
+}
+
+case "${1:-}" in
+  --selftest) run_selftest ;;
+  *) check_workflow "${1:-$(dirname -- "$0")/../../.github/workflows/sdk-release.yml}" ;;
+esac

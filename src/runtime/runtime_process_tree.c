@@ -160,7 +160,7 @@ static int64_t ptree_enumerate(ptree_entry** out, size_t* out_count) {
         pid_t* pids = (pid_t*)calloc(cap, sizeof(pid_t));
         if (!pids) return -ENOMEM;
         int filled = proc_listallpids(pids, (int)(cap * sizeof(pid_t)));
-        if (filled < 0) {
+        if (filled <= 0) { /* libproc answers 0, not -1, on failure */
             int saved = errno;
             free(pids);
             return ptree_errno_result(saved);
@@ -614,4 +614,12 @@ int64_t rt_proc_start_time(int64_t pid) {
 #else
     return 0;
 #endif
+}
+
+/* Alias of rt_proc_start_time owned here (not runtime_process.c) so builds
+ * that link runtime_process_tree.c without runtime_process.c — including the
+ * Rust seed runtime crate (simple_native_all.lib on Windows) — resolve
+ * rt_process_start_identity directly instead of emitting a trap stub. */
+int64_t rt_process_start_identity(int64_t pid) {
+    return rt_proc_start_time(pid);
 }

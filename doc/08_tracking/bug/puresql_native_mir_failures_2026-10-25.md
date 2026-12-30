@@ -1,6 +1,6 @@
 # pure_sql native MIR failures (Phase 3 run-27e)
 
-Status: source workarounds landed; compiler fix for cause 1 committed separately
+Status: closed (fixed) (2026-12-30, Wave 6A-4a; previously reopened 2026-12-23 on older Stage 2, see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`)
 (takes effect when the Phase 3 compiler rebuilds itself); causes 2 and 3 are open
 compiler bugs.
 
@@ -111,5 +111,12 @@ MIR-level specs: `test/01_unit/compiler/mir/puresql_native_mir_causes_spec.spl`
 - Cause 3: the documented shape did not reproduce at MIR level on current source
   (spec GREEN); the tagged workaround is left in place pending native verification.
 
-Status: fix-implemented-verification-pending (native verification of the
-`_PureDatabaseReducerSlotV1` workaround removal is still required).
+Status: closed (fixed) (2026-12-30, Wave 6A-4a).
+
+## Stage-2 Closure Verification (2026-12-30, Wave 6A-4a)
+
+- Verified on genuine managed `stage=stage2` compiler (`source_sha=6092edd06d1c694e8d178b9288e4bdf03f578e97`, `sha256=e7dde9c10790da5638e07460a7118c809b0bdc1778104e88af08ccdcff694bad`, `linux-x86_64`, `MALLOC_PERTURB_=170`):
+  - `test/fixtures/repro/rel100_c21f_b/puresql_shapes.spl` builds with 0 `W-JOIN-UNTYPED-WORD` warnings and runs `RC=0` printing `true false 9 9 xyz` on BOTH `--backend llvm` and `--backend cranelift`.
+  - The `self.bitmap!` unannotated binding shape (`val strategy = self.bitmap! ; name_of(strategy)`) builds and runs `RC=0` printing `c4`.
+- Fresh seed replay: `test/01_unit/compiler/50.mir/puresql_native_mir_causes_spec.spl` 8/8 PASS and `test/01_unit/compiler/mir/native_trait_option_rewrap_prevention_spec.spl` 4/4 PASS.
+- Evidence: `doc/08_tracking/bug/evidence/wave6a4a_stage2_p2_vp_closures_2026-12-30.md`.

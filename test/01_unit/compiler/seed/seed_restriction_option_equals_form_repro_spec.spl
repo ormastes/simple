@@ -1,0 +1,47 @@
+# Reproducer spec for seed_restriction_option_equals_form_value_not_parsed_2026-12-24
+#
+# Verifies that the Rust seed parses `--opt=value` restriction options into
+# SandboxConfig (instead of turning on an empty sandbox), strips `--opt=value`
+# in `filter_internal_flags`, and never matches longer names like
+# `--memory-limit-bytes`. When `SIMPLE_SEED_BIN` is set to a built seed binary,
+# runs live reproducers against it.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed restriction option equals-form reproducer":
+    it "parses both --opt=value and --opt value forms in cli/sandbox.rs":
+        val sandbox_rs = file_read("src/compiler_rust/driver/src/cli/sandbox.rs")
+        expect(sandbox_rs).to_contain("fn is_sandbox_flag")
+        expect(sandbox_rs).to_contain("fn split_sandbox_value_option")
+        expect(sandbox_rs).to_contain("rest.strip_prefix('=')")
+        expect(sandbox_rs).to_contain("fn equals_form_parses_all_restriction_values()")
+        expect(sandbox_rs).to_contain("fn longer_flag_names_do_not_enable_sandbox()")
+
+    it "filters --opt=value sandbox flags in filter_internal_flags":
+        val arg_rs = file_read("src/compiler_rust/driver/src/cli/commands/arg_parsing.rs")
+        expect(arg_rs).to_contain("fn is_sandbox_equals_flag")
+        expect(arg_rs).to_contain("|| is_sandbox_equals_flag(arg)")
+        expect(arg_rs).to_contain("fn test_filter_sandbox_equals_form_and_preserves_longer_names()")
+
+    it "fails closed on --network-allow=example.com when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            val (out, err, code) = process_run_bounded(
+                seed_bin,
+                ["-c", "print \"PROGRAM_RAN\"", "--network-allow=example.com"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            expect(code != 0).to_equal(true)
+            expect(out.contains("PROGRAM_RAN")).to_equal(false)
+            expect(err).to_contain("error: Failed to apply sandbox:")
+        else:
+            val test_rs = file_read("src/compiler_rust/driver/tests/sandbox_fail_closed_tests.rs")
+            expect(test_rs).to_contain("fn equals_form_restriction_option_parses_and_fails_closed()")

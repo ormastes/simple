@@ -3,12 +3,52 @@ use simple_parser::ast::ReferenceCapability;
 
 use crate::hir::lifetime::{ReferenceOrigin, ScopeKind};
 use crate::hir::lower::context::FunctionContext;
-use crate::hir::lower::error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG};
+use crate::hir::lower::error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG, SCALAR_FOR_STRUCT_SLOT_MARKER};
 use crate::hir::lower::lowerer::{Lowerer, WordArraySlot};
 use crate::hir::types::{
-    ConcurrencyMode, FunctionLayoutHint, HirContract, HirExpr, HirExprKind, HirFunction, HirStmt, HirType,
-    LayoutAnchor, LayoutPhase, LocalVar, PointerKind, TypeId,
+    BinOp, ConcurrencyMode, FunctionLayoutHint, HirContract, HirExpr, HirExprKind, HirFunction, HirStmt, HirType,
+    LayoutAnchor, LayoutPhase, LocalVar, PointerKind, Signedness, TypeId,
 };
+
+/// Runtime FFI functions whose `i64` return word carries an erased tagged
+/// `RuntimeValue` (struct/class/enum/tuple/text/int), not a guaranteed scalar.
+pub(crate) fn is_erased_runtime_value_extern(name: &str) -> bool {
+    matches!(
+        name,
+        "rt_enum_payload" | "rt_tuple_get" | "rt_array_get" | "rt_dict_get" | "rt_index_get"
+    )
+}
+
+fn ast_expr_calls_erased_runtime_value_extern(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Call { callee, .. } => {
+            let base = match callee.as_ref() {
+                ast::Expr::GenericInst { expr, .. } => expr.as_ref(),
+                other => other,
+            };
+            matches!(base, ast::Expr::Identifier(name) if is_erased_runtime_value_extern(name))
+        }
+        ast::Expr::UnsafeBlock(stmts, _) | ast::Expr::DoBlock(stmts) => {
+            ast_nodes_tail_calls_erased_runtime_value_extern(stmts)
+        }
+        _ => false,
+    }
+}
+
+fn ast_nodes_tail_calls_erased_runtime_value_extern(nodes: &[ast::Node]) -> bool {
+    match nodes.last() {
+        Some(ast::Node::Expression(e)) => ast_expr_calls_erased_runtime_value_extern(e),
+        Some(ast::Node::Return(ret)) => ret.value.as_ref().is_some_and(ast_expr_calls_erased_runtime_value_extern),
+        _ => false,
+    }
+}
+
+/// Whether `f` is a thin wrapper whose tail expression directly calls an
+/// erased-RuntimeValue extern (`rt_enum_payload`, `rt_tuple_get`, etc.),
+/// optionally inside an `unsafe:` block or `return` statement.
+pub(crate) fn is_erased_runtime_value_wrapper(f: &ast::FunctionDef) -> bool {
+    ast_nodes_tail_calls_erased_runtime_value_extern(&f.body.statements)
+}
 
 pub(crate) enum AstFnAbiOverride {
     Export(String),
@@ -215,6 +255,29 @@ fn numeric_type_name(t: TypeId) -> &'static str {
         TypeId::U64 => "u64",
         TypeId::F32 => "f32",
         _ => "f64",
+    }
+}
+
+fn is_primitive_array_elem(ty: TypeId) -> bool {
+    is_numeric_type(ty) || matches!(ty, TypeId::BOOL | TypeId::CHAR | TypeId::STRING)
+}
+
+fn primitive_array_elem_name(t: TypeId) -> Option<&'static str> {
+    match t {
+        TypeId::I8 => Some("i8"),
+        TypeId::I16 => Some("i16"),
+        TypeId::I32 => Some("i32"),
+        TypeId::I64 => Some("i64"),
+        TypeId::U8 => Some("u8"),
+        TypeId::U16 => Some("u16"),
+        TypeId::U32 => Some("u32"),
+        TypeId::U64 => Some("u64"),
+        TypeId::F32 => Some("f32"),
+        TypeId::F64 => Some("f64"),
+        TypeId::BOOL => Some("bool"),
+        TypeId::CHAR => Some("char"),
+        TypeId::STRING => Some("text"),
+        _ => None,
     }
 }
 
@@ -539,10 +602,135 @@ impl Lowerer {
         }
     }
 
+    /// Whether `ty` is a primitive scalar (`Int | Float | Bool | Char | UnitType`).
+    pub(crate) fn is_primitive_scalar_type(&self, ty: TypeId) -> bool {
+        matches!(
+            self.module.types.get(ty),
+            Some(
+                HirType::Int { .. }
+                    | HirType::Float { .. }
+                    | HirType::Bool
+                    | HirType::Char
+                    | HirType::UnitType { .. }
+            )
+        )
+    }
+
+    /// Whether `expr` carries an erased tagged `RuntimeValue` word extracted
+    /// from a runtime FFI payload accessor (`rt_enum_payload`, `rt_tuple_get`,
+    /// etc.), a thin SFFI wrapper around one, or an unannotated local holding
+    /// such a value.
+    pub(crate) fn is_erased_runtime_value_expr(&self, expr: &HirExpr, ctx: Option<&FunctionContext>) -> bool {
+        match &expr.kind {
+            HirExprKind::Call { func, .. } => {
+                if let HirExprKind::Global(sym) = &func.kind {
+                    is_erased_runtime_value_extern(sym) || self.erased_runtime_value_fns.contains(sym)
+                } else {
+                    false
+                }
+            }
+            HirExprKind::Local(idx) => ctx.is_some_and(|c| c.erased_runtime_value_locals.contains(idx)),
+            HirExprKind::Cast { expr: inner, .. } => self.is_erased_runtime_value_expr(inner, ctx),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                matches!(stmts.last(), Some(HirStmt::Expr(e)) if self.is_erased_runtime_value_expr(e, ctx))
+            }
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                self.is_erased_runtime_value_expr(then_branch, ctx)
+                    && self.is_erased_runtime_value_expr(else_branch, ctx)
+            }
+            _ => false,
+        }
+    }
+
+    /// Reject a primitive scalar value flowing into a class or struct slot.
+    /// Without this check, the seed JIT compiles a call like `shown(5)` where
+    /// `shown(e: Exact)` expects a class/struct pointer, dereferencing the raw
+    /// scalar bits as an object pointer and crashing with SIGSEGV.
+    pub(crate) fn reject_scalar_for_struct_slot(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+        ctx: Option<&FunctionContext>,
+    ) -> LowerResult<()> {
+        let slot_ty = self.option_payload(expected).unwrap_or(expected);
+        let Some(HirType::Struct { name, .. }) = self.module.types.get(slot_ty) else {
+            return Ok(());
+        };
+        if self.suffix_guessed_return_types.contains(&value.ty) {
+            return Ok(());
+        }
+        if self.is_erased_runtime_value_expr(value, ctx) {
+            return Ok(());
+        }
+        if matches!(
+            value.kind,
+            HirExprKind::Binary { op, .. } if matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
+        ) {
+            return Ok(());
+        }
+        if self.guessed_scalar_in_function.get()
+            && !matches!(
+                value.kind,
+                HirExprKind::Integer(_) | HirExprKind::Float(_) | HirExprKind::Bool(_)
+            )
+        {
+            return Ok(());
+        }
+        if let HirExprKind::Global(symbol) = &value.kind {
+            if self.declared_function_value_types.contains_key(symbol)
+                || self.imported_function_value_types.contains_key(symbol)
+                || self.module.functions.iter().any(|f| f.name == *symbol)
+            {
+                return Ok(());
+            }
+        }
+        let found = match self.module.types.get(value.ty) {
+            Some(HirType::Int { bits, signedness }) => {
+                format!(
+                    "{}{bits}",
+                    if matches!(signedness, Signedness::Unsigned) { "u" } else { "i" }
+                )
+            }
+            Some(HirType::Float { bits }) => format!("f{bits}"),
+            Some(HirType::Bool) => "bool".to_string(),
+            Some(HirType::Char) => "char".to_string(),
+            Some(HirType::UnitType { name: unit_name, .. }) => unit_name.clone(),
+            _ => return Ok(()),
+        };
+        let kind = if self.module.type_is_value_kind(name) == Some(true) {
+            "struct"
+        } else {
+            "class"
+        };
+        Err(LowerError::Unsupported(format!(
+            "{LOWERING_TYPE_ERROR_TAG} {SCALAR_FOR_STRUCT_SLOT_MARKER} type mismatch: {slot} is declared as {kind} `{name}` but receives `{found}`"
+        )))
+    }
+
     /// Reject a float argument bound to an integer-typed parameter (see
     /// `is_float_into_int`). Called beside `reject_callable_for_enum_slot` at
     /// every call site whose parameter types are resolved.
     pub(crate) fn reject_float_for_int_slot(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
+        self.reject_float_for_method_slot(expected, false, value, slot)
+    }
+
+    /// The same for a slot of a method row, whose type name drops the `?`: a
+    /// join with a nil arm fits a parameter declared `T?`.
+    pub(crate) fn reject_float_for_method_slot(
+        &self,
+        expected: TypeId,
+        optional: bool,
+        value: &HirExpr,
+        slot: &str,
+    ) -> LowerResult<()> {
+        if !optional {
+            self.reject_nil_join_for_scalar_slot(expected, value, slot)?;
+        }
         self.reject_array_element_mismatch(expected, value, slot)?;
         if !is_float_into_int(expected, value.ty) || self.guessed_float_in_function.get() {
             return Ok(());
@@ -553,6 +741,107 @@ impl Lowerer {
             "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared as `{int}` but receives `{}`; convert explicitly with `as {int}` or `.to_{int}()`",
             name(value.ty)
         )))
+    }
+
+    /// Reject an unguarded optional (`T?` / `Option<T>`) flowing into a declared
+    /// plain scalar slot (number, `bool`, `char`, `text`) or into an element of
+    /// an array of plain scalars (`seed_optional_accepted_in_plain_scalar_slot_2026-12-23`,
+    /// decision 34: `E1003 E-OPTION-UNGUARDED-ASSIGN`). Presence-guarded locals
+    /// (`if o.?:`, `if o != nil:`, early-return `if o.is_none(): return`) are
+    /// opened instead of rejected; `unsafe` blocks and `bool` existence tests
+    /// (`o.?`) are exempt. Non-scalar plain slots keep the optional
+    /// `SIMPLE_DEBUG_OPTION_SLOT=1` census logging.
+    pub(crate) fn census_option_slot(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        if let (HirExprKind::Array(items), Some(HirType::Array { element, .. })) =
+            (&value.kind, self.module.types.get(expected))
+        {
+            for item in items {
+                self.census_option_slot(*element, item, &format!("element of {slot}"), ctx)?;
+            }
+            return Ok(());
+        }
+        let plain = expected != TypeId::ANY && !self.is_option_type(expected);
+        let same =
+            !self.suffix_guessed_return_types.contains(&value.ty) && self.option_payload(value.ty) == Some(expected);
+        if !plain || !(same || self.is_option_into_scalar(expected, value.ty)) {
+            return Ok(());
+        }
+        let guarded = matches!(
+            &value.kind,
+            HirExprKind::Local(index)
+                if ctx.presence_guarded.contains(index) || ctx.narrowed_view_payloads.contains_key(index)
+        );
+        if std::env::var_os("SIMPLE_DEBUG_OPTION_SLOT").is_some() {
+            let state = match &value.kind {
+                HirExprKind::Local(_) if guarded => "guarded",
+                HirExprKind::Local(_) => "unguarded",
+                _ => "expression",
+            };
+            eprintln!(
+                "[option-slot] {}:{} {}: {slot} is `{}` {state}",
+                self.body_diagnostic_file(),
+                self.current_function_line.unwrap_or(0),
+                self.current_function_name.as_deref().unwrap_or("<module>"),
+                self.signature_type_name(expected)
+            );
+        }
+        let plain_scalar = matches!(
+            self.module.types.get(expected),
+            Some(HirType::Bool | HirType::Char | HirType::Int { .. } | HirType::Float { .. } | HirType::String)
+        );
+        if !plain_scalar
+            || guarded
+            || ctx.unsafe_depth != 0
+            || (expected == TypeId::BOOL && super::super::expr::control::hir_is_existence_test(value))
+        {
+            return Ok(());
+        }
+        let target_name = self.scalar_type_name(expected);
+        let val_name = self
+            .option_payload(value.ty)
+            .map(|p| format!("{}?", self.scalar_type_name(p)))
+            .unwrap_or_else(|| "any?".to_string());
+        let line = self.current_function_line.unwrap_or(0);
+        Err(LowerError::Unsupported(format!(
+            "{} E-OPTION-UNGUARDED-ASSIGN: optional value of type `{val_name}` assigned to the non-optional type `{target_name}` ({slot}) without a presence guard; check `!= nil` / `.is_none()` first or call `.unwrap()` / `?? <default>` ({}, line {line})",
+            super::super::error::LOWERING_TYPE_ERROR_TAG,
+            self.body_diagnostic_file(),
+        )))
+    }
+
+    /// [`Self::census_option_slot`] for the arguments of a user method.
+    pub(crate) fn census_option_method_args(
+        &self,
+        receiver: TypeId,
+        method: &str,
+        args: &[HirExpr],
+        positional: bool,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let Some(HirType::Struct { name: owner, .. }) = self.module.types.get(receiver) else {
+            return Ok(());
+        };
+        if !positional {
+            return Ok(());
+        }
+        let key = format!("{}.{method}", owner.rsplit('.').next().unwrap_or(owner));
+        let Some(names) = self.method_param_type_names.get(&key) else {
+            return Ok(());
+        };
+        let optional = self.method_param_optional_slots.get(&key);
+        for (i, (arg, name)) in args.iter().zip(names).enumerate() {
+            let slot = name.as_deref().and_then(|name| self.module.types.lookup(name));
+            if let (Some(slot), Some(false)) = (slot, optional.and_then(|row| row.get(i))) {
+                self.census_option_slot(slot, arg, &format!("argument {} of `{key}`", i + 1), ctx)?;
+            }
+        }
+        Ok(())
     }
 
     /// A `[u8]` array bound to a slot of another numeric element type (`[i64]`,
@@ -596,12 +885,45 @@ impl Lowerer {
         // literal is looked into even when it took the slot's type, since
         // its rows may be `[u8]` values.
         let literal = matches!(value.kind, HirExprKind::Array(_));
-        if (expected == value.ty && !literal) || !self.is_u8_array_value(value) {
+        if expected == value.ty && !literal {
             return Ok(());
         }
         let expected = self.option_payload(expected).unwrap_or(expected);
         let (depth, leaf) = self.array_shape(expected);
+        self.count_array_pair(depth, leaf, value, slot);
+        if !self.is_primitive_array_value(value) {
+            return Ok(());
+        }
         self.reject_u8_array_into(&WordArraySlot { name: String::new(), depth, leaf }, value, slot)
+    }
+
+    /// Census for decision 20 (an array type is invariant in its element type):
+    /// with `SIMPLE_DEBUG_ARRAY_PAIR` set, prints each slot that takes an array
+    /// of another numeric element type. A `[u8]` value is refused already
+    /// (`reject_u8_array_into`). `[f64]` into `[i64]` reads the float words, the
+    /// pairs of integers read the right numbers in the seed. They become errors
+    /// when the sites in src are repaired. A literal takes the slot's type.
+    fn count_array_pair(&self, depth: usize, leaf: TypeId, value: &HirExpr, slot: &str) {
+        if depth == 0
+            || !is_numeric_type(leaf)
+            || matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. })
+            || std::env::var_os("SIMPLE_DEBUG_ARRAY_PAIR").is_none()
+        {
+            return;
+        }
+        let value_ty = self.option_payload(value.ty).unwrap_or(value.ty);
+        let (found_depth, found) = self.array_shape(value_ty);
+        if found_depth == depth && found != leaf && found != TypeId::U8 && is_numeric_type(found) {
+            eprintln!(
+                "[array-pair] {} {}: {slot} is `{open}{}{close}` and receives `{open}{}{close}`",
+                self.body_diagnostic_file(),
+                self.current_function_name.as_deref().unwrap_or("<module>"),
+                numeric_type_name(leaf),
+                numeric_type_name(found),
+                open = "[".repeat(depth),
+                close = "]".repeat(depth),
+            );
+        }
     }
 
     /// `reject_array_element_mismatch` for a statement slot: the diagnostic
@@ -632,31 +954,36 @@ impl Lowerer {
         (depth, ty)
     }
 
-    /// `value` is a `[u8]` array (at any nesting depth), or a nested array
-    /// literal holding one. An optional value (`[u8]?` in either spelling)
-    /// is looked at through its payload. A flat literal is not: its
-    /// elements take the slot's type.
+    /// `value` is an array of a primitive element type (at any nesting depth),
+    /// or a nested array literal holding one. An optional value (`[T]?` in
+    /// either spelling) is looked at through its payload. A flat literal is
+    /// not: its elements take the slot's type.
     pub(crate) fn array_argument_needs_slot_check(&self, value: &HirExpr) -> bool {
-        matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }) || self.is_u8_array_value(value)
+        matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. })
+            || self.is_primitive_array_value(value)
     }
 
-    pub(crate) fn is_u8_array_value(&self, value: &HirExpr) -> bool {
-        if is_numeric_type(value.ty) || value.ty == TypeId::ANY {
+    pub(crate) fn is_primitive_array_value(&self, value: &HirExpr) -> bool {
+        if is_primitive_array_elem(value.ty) || value.ty == TypeId::ANY {
             return false;
         }
         let probe = self.option_payload(value.ty).unwrap_or(value.ty);
         let (depth, leaf) = self.array_shape(probe);
         match &value.kind {
-            HirExprKind::Array(items) => depth > 1 && items.iter().any(|item| self.is_u8_array_value(item)),
-            _ => depth > 0 && leaf == TypeId::U8,
+            HirExprKind::Array(items) => {
+                depth > 1 && items.iter().any(|item| self.is_primitive_array_value(item))
+            }
+            _ => depth > 0 && is_primitive_array_elem(leaf),
         }
     }
 
-    /// The array check against a declared word-array shape. Used directly for
-    /// a slot known only from its AST spelling (a callee declared later in the
-    /// file, a method or trait row).
+    /// The array check against a declared primitive-array shape (Decision 20:
+    /// array types are invariant in their element type). Used directly for a
+    /// slot known only from its AST spelling (a callee declared later in the
+    /// file, a method or trait row). Untyped literals, `[T]`, `list`, and
+    /// widening single elements stay allowed.
     pub(crate) fn reject_u8_array_into(&self, want: &WordArraySlot, value: &HirExpr, slot: &str) -> LowerResult<()> {
-        if want.depth == 0 || !is_numeric_type(want.leaf) {
+        if want.depth == 0 || !is_primitive_array_elem(want.leaf) {
             return Ok(());
         }
         let narrow = matches!(want.leaf, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32);
@@ -666,8 +993,10 @@ impl Lowerer {
             if want.depth > 1 {
                 let row = WordArraySlot { name: String::new(), depth: want.depth - 1, leaf: want.leaf };
                 self.reject_u8_array_into(&row, item, slot)
-            } else {
+            } else if is_numeric_type(want.leaf) {
                 self.reject_out_of_range_literal(want.leaf, item, slot)
+            } else {
+                Ok(())
             }
         };
         match &value.kind {
@@ -680,25 +1009,34 @@ impl Lowerer {
                 return Ok(());
             }
             HirExprKind::ArrayRepeat { value, .. } => return check_element(value),
-            _ if want.leaf == TypeId::U8 => return Ok(()),
             _ => {}
         }
         let value_ty = self.option_payload(value.ty).unwrap_or(value.ty);
-        if self.array_shape(value_ty) != (want.depth, TypeId::U8) {
+        let (found_depth, found_leaf) = self.array_shape(value_ty);
+        if found_depth != want.depth || found_leaf == want.leaf || !is_primitive_array_elem(found_leaf) {
             return Ok(());
         }
-        let name = numeric_type_name;
+        // Seed-only compatibility: `hir/lower/expr/mod.rs` intentionally types
+        // `text.bytes()` / `text.to_bytes()` as `[i64]` for
+        // `seed_bytes_u8_boxtag_2026-07-17` (`rt_string_bytes` returns boxed ints),
+        // while Simple source canonically treats `.bytes()` as `[u8]`. Keep
+        // rejecting `[u8]` -> `[i64]` (packed-byte reads-an-eighth bug) and all
+        // other primitive array crossings; pure-Simple typecheck enforces full
+        // `[i64]` <-> `[u8]` invariance.
+        if want.leaf == TypeId::U8 && found_leaf == TypeId::I64 {
+            return Ok(());
+        }
+        let want_name = primitive_array_elem_name(want.leaf).unwrap_or("unknown");
+        let found_name = primitive_array_elem_name(found_leaf).unwrap_or("unknown");
         let (open, close) = ("[".repeat(want.depth), "]".repeat(want.depth));
         Err(LowerError::Unsupported(format!(
-            "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared as `{open}{}{close}` but receives `{open}u8{close}`; arrays do not convert element types, build a new array with `.map(\\x: x as {})`",
-            name(want.leaf),
-            name(want.leaf)
+            "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared as `{open}{want_name}{close}` but receives `{open}{found_name}{close}`; arrays do not convert element types, build a new array with `.map(\\x: x as {want_name})`"
         )))
     }
 
-    /// The word-array shape of a parameter spelled `[T]` or `List<T>` with a
-    /// primitive `T` (`int`/`float` included), nested (`[[T]]`) or optional
-    /// (`[T]?`); `None` for every other shape (aliases, generics).
+    /// The primitive-array shape of a parameter spelled `[T]` or `List<T>` with
+    /// a primitive `T` (`int`/`float` included), nested (`[[T]]`) or optional
+    /// (`[T]?`); `None` for every other shape (aliases, generics, `list`).
     pub(crate) fn numeric_array_param_element(&self, param: &simple_parser::ast::Parameter) -> Option<WordArraySlot> {
         use simple_parser::ast::Type;
         let mut ty = match param.ty.as_ref()? {
@@ -713,7 +1051,7 @@ impl Lowerer {
                 Type::Array { element, .. } => element.as_ref(),
                 Type::Generic { name, args } if (name == "List" || name == "list") && args.len() == 1 => &args[0],
                 Type::Simple(name) if depth > 0 => {
-                    let leaf = self.module.types.lookup(name).filter(|t| is_numeric_type(*t))?;
+                    let leaf = self.module.types.lookup(name).filter(|t| is_primitive_array_elem(*t))?;
                     return Some(WordArraySlot { name: param.name.clone(), depth, leaf });
                 }
                 _ => return None,
@@ -752,7 +1090,9 @@ impl Lowerer {
                 None => (i, row.get(i).and_then(|p| p.as_ref())),
             };
             if let Some(want) = want {
-                self.locate_in_function(self.reject_u8_array_into(want, arg, &format!("argument {} of `{callee}`", index + 1)))?;
+                let slot = format!("argument {} of `{callee}`", index + 1);
+                self.count_array_pair(want.depth, want.leaf, arg, &slot);
+                self.locate_in_function(self.reject_u8_array_into(want, arg, &slot))?;
             }
         }
         Ok(())
@@ -770,7 +1110,7 @@ impl Lowerer {
         method: &str,
     ) -> LowerResult<()> {
         let (depth, leaf) = self.array_shape(receiver_element);
-        if depth == 0 || leaf == TypeId::U8 || !is_numeric_type(leaf) {
+        if depth == 0 || !is_primitive_array_elem(leaf) {
             return Ok(());
         }
         let slot = format!("element type of the receiver of `{method}`");
@@ -783,7 +1123,7 @@ impl Lowerer {
     /// a bool return slot already decodes truthiness (`rt_value_truthy`, the
     /// `_json_bool` shape pinned in branch_coverage/types.rs), so no heap word
     /// escapes there.
-    fn is_option_into_scalar(&self, expected: TypeId, found: TypeId) -> bool {
+    pub(crate) fn is_option_into_scalar(&self, expected: TypeId, found: TypeId) -> bool {
         let scalar = matches!(
             self.module.types.get(expected),
             Some(HirType::Char | HirType::Int { .. } | HirType::Float { .. } | HirType::String)
@@ -888,12 +1228,23 @@ impl Lowerer {
         Err(LowerError::TypeMismatch { expected, found })
     }
 
+    /// While SIMPLE_CHAR_LITERAL_LEXER is off, `'q'` is parsed as a 1-char
+    /// string literal. Admit only that exact literal at `-> char` return sites
+    /// instead of opening `STRING -> CHAR` in global `hir_types_compatible`.
+    pub(crate) fn is_single_char_literal_for_char(&self, expected: TypeId, expr: &HirExpr) -> bool {
+        expected == TypeId::CHAR
+            && expr.ty == TypeId::STRING
+            && matches!(&expr.kind, HirExprKind::String(s) if s.chars().count() == 1)
+    }
+
     fn validate_implicit_return_type(&self, body: &[HirStmt], expected: TypeId, ctx: &FunctionContext) -> LowerResult<()> {
         match body.last() {
             Some(HirStmt::Expr(expr)) => {
                 self.reject_array_element_mismatch(expected, expr, "the return value")?;
                 self.reject_closure_early_return_mismatch(expected, expr, "the return value", ctx)?;
-                self.validate_declared_return_type(expected, expr.ty)?;
+                if !self.is_single_char_literal_for_char(expected, expr) {
+                    self.validate_declared_return_type(expected, expr.ty)?;
+                }
                 self.reject_out_of_range_return_literal(expected, expr)
             }
             Some(HirStmt::If {
@@ -1246,8 +1597,17 @@ pub(crate) fn expr_any(expr: &ast::Expr, p: &AstProbe) -> bool {
             kernel,
             grid,
             block,
+            stream,
+            shared,
             args,
-        } => expr_any(kernel, p) || expr_any(grid, p) || expr_any(block, p) || args_any(args, p),
+        } => {
+            expr_any(kernel, p)
+                || expr_any(grid, p)
+                || expr_any(block, p)
+                || stream.as_deref().is_some_and(|e| expr_any(e, p))
+                || shared.as_deref().is_some_and(|e| expr_any(e, p))
+                || args_any(args, p)
+        }
         _ => false,
     }
 }
@@ -1255,8 +1615,7 @@ pub(crate) fn expr_any(expr: &ast::Expr, p: &AstProbe) -> bool {
 fn fstring_parts_any(parts: &[ast::FStringPart], p: &AstProbe) -> bool {
     parts.iter().any(|part| match part {
         ast::FStringPart::Literal(_) => false,
-        ast::FStringPart::Expr(expr) => expr_any(expr, p),
-        ast::FStringPart::ExprWithFormat(expr, _) => expr_any(expr, p),
+        ast::FStringPart::Expr(expr) | ast::FStringPart::DebugExpr(expr) => expr_any(expr, p),
     })
 }
 
@@ -1631,8 +1990,16 @@ impl Lowerer {
         // never pushed to must not mark the same index of the next function,
         // or a declared `var z: [u8] = []` there is retyped by its first push.
         let previous_untyped_empty_arrays = std::mem::take(&mut self.untyped_empty_array_locals);
+        let previous_undeclared_i64_arrays = std::mem::take(&mut self.undeclared_i64_array_locals);
+        let previous_local_fn_imports = std::mem::take(&mut self.local_fn_import_bindings);
+        let previous_local_fn_globs = std::mem::take(&mut self.local_fn_glob_sources);
+        let previous_local_fn_namespaces = std::mem::take(&mut self.local_fn_module_namespaces);
         let result = self.lower_function_body(f, owner_type);
         self.untyped_empty_array_locals = previous_untyped_empty_arrays;
+        self.undeclared_i64_array_locals = previous_undeclared_i64_arrays;
+        self.local_fn_import_bindings = previous_local_fn_imports;
+        self.local_fn_glob_sources = previous_local_fn_globs;
+        self.local_fn_module_namespaces = previous_local_fn_namespaces;
         // Restore unconditionally: the body only restores on its success path,
         // and the module pass may continue with the next function after an
         // E1003-class verdict.
@@ -1666,10 +2033,18 @@ impl Lowerer {
         // fresh function-local aliasing domain.
         self.capability_env.clear();
 
-        // Set current class type for Self resolution
+        // Set current class type for Self resolution. Builtin parameterized
+        // impl targets (`Result<T, E>`, `Option<T>`, `[T]`) are instantiated on
+        // demand rather than registered under a bare name in `module.types`, so
+        // fall back to the active `impl` target resolved in
+        // `enter_impl_signature_scope`.
         let previous_class_type = self.current_class_type;
         if let Some(type_name) = owner_type {
-            self.current_class_type = self.module.types.lookup(type_name);
+            self.current_class_type = self.module.types.lookup(type_name).or_else(|| {
+                self.active_impl_target
+                    .as_ref()
+                    .and_then(|(impl_name, ty)| (impl_name == type_name).then_some(*ty))
+            });
         }
 
         // Set function name for lifetime error messages
@@ -1699,6 +2074,7 @@ impl Lowerer {
         self.current_function_line = Some(f.span.line);
         self.current_stmt_line = Some(f.span.line);
         let previous_guessed_float = self.guessed_float_in_function.replace(false);
+        let previous_guessed_scalar = self.guessed_scalar_in_function.replace(false);
         self.lifetime_context.set_function(&func_name);
 
         // Enter function scope for lifetime tracking
@@ -1732,6 +2108,21 @@ impl Lowerer {
         } else {
             FunctionContext::new(return_type)
         };
+        ctx.is_gpu_kernel = f.attributes.iter().any(|attr| {
+            matches!(
+                attr.name.as_str(),
+                "gpu" | "gpu_kernel" | "kernel" | "cuda_kernel" | "opencl_kernel"
+            )
+        }) || f.decorators.iter().any(|dec| {
+            matches!(
+                &dec.name,
+                ast::Expr::Identifier(name)
+                    if matches!(
+                        name.as_str(),
+                        "gpu" | "gpu_kernel" | "kernel" | "cuda_kernel" | "opencl_kernel"
+                    )
+            )
+        });
 
         if inject_implicit_self {
             let self_ty = self.current_class_type.unwrap_or(TypeId::VOID);
@@ -1779,6 +2170,10 @@ impl Lowerer {
                     function: f.name.clone(),
                 });
             };
+            // `p: &mut T` is the caller's own value, as `mut p: T` is. The
+            // body reads and writes a `T`.
+            let borrowed = self.borrowed_mut_inner(ty);
+            let ty = borrowed.unwrap_or(ty);
             // A `= None` default is only meaningful on an Option (`T?`)
             // parameter. Rejecting it here, at the declaration, is what lets
             // call sites fill an omitted `None` default as a constant
@@ -1805,7 +2200,7 @@ impl Lowerer {
             let is_me_receiver = param_idx == 0
                 && f.is_me_method
                 && (param.name == "self" || (owner_type.is_none() && !f.is_static));
-            let param_mutability = if is_me_receiver {
+            let param_mutability = if is_me_receiver || borrowed.is_some() {
                 ast::Mutability::Mutable
             } else {
                 param.mutability
@@ -1817,6 +2212,7 @@ impl Lowerer {
                 param_mutability,
                 param.inject,
             );
+            ctx.locals[param_index].borrowed_mut = borrowed.is_some();
             self.record_optional_trait_payload(param.ty.as_ref(), param_index, &mut ctx);
             if param.ty.is_none() && ty == TypeId::ANY {
                 let origin = format!("unannotated parameter `{}` of `{}`", param.name, f.name);
@@ -1882,6 +2278,12 @@ impl Lowerer {
             {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
             }
+        } else if declared_return_type == Some(TypeId::CHAR) {
+            if let Some(tail @ ast::Node::Expression(ast::Expr::String(s))) = effective_body.statements.last() {
+                if s.chars().count() == 1 {
+                    self.value_tail_match = Some(tail as *const ast::Node as usize);
+                }
+            }
         }
         // A bare name that is the implicit return value of a function whose
         // declared return is a narrowable payload type (struct, tuple, or a
@@ -1900,6 +2302,9 @@ impl Lowerer {
                 }
         }) {
             super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
+        } else if declared_return_type.is_some_and(|ty| self.is_optional_source_type(ty)) {
+            // `a.last()` at the end of a `-> T?` function: absent stays absent.
+            super::super::stmt_lowering::collect_tail_accessor_values(&effective_body.statements, &mut tail_value_names);
         }
         let saved_tail_value_names = std::mem::replace(&mut self.fn_tail_value_names, tail_value_names);
         // `-> T` with `T` a generic parameter: see `reject_generic_option_return`.
@@ -1913,7 +2318,9 @@ impl Lowerer {
         };
         let saved_generic_return_tails = std::mem::replace(&mut self.fn_generic_return_tails, generic_return_tails);
         self.infer_open_lambda_locals(effective_body, declared_return_type, params_len, &mut ctx);
+        ctx.in_tail_block = true;
         let lowered_body = self.lower_block(effective_body, &mut ctx);
+        ctx.in_tail_block = false;
         self.fn_generic_return_tails = saved_generic_return_tails;
         self.fn_tail_value_names = saved_tail_value_names;
         self.value_tail_match = saved_value_tail_match;
@@ -2137,6 +2544,7 @@ impl Lowerer {
         self.current_function_name = previous_function_name;
         self.current_function_line = previous_function_line;
         self.guessed_float_in_function.set(previous_guessed_float);
+        self.guessed_scalar_in_function.set(previous_guessed_scalar);
         self.active_fn_generic_params = previous_fn_generics;
         self.active_fn_generic_bounds = previous_fn_bounds;
 

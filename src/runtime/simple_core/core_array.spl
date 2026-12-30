@@ -22,6 +22,8 @@ extern fn spl_store_u8(ptr: i64, offset: i64, value: i64)
 extern fn rt_string_join(array: i64, separator: i64) -> i64
 @unsafe(reason: "raw tagged-string character projection ABI", capabilities: [ffi])
 extern fn rt_string_char_at(value: i64, index: i64) -> i64
+@unsafe(reason: "raw tagged-string character count ABI; contract: -1 for a value that is no text", capabilities: [ffi])
+extern fn rt_string_char_count(value: i64) -> i64
 @unsafe(reason: "raw tagged-value text predicate ABI; contract: 1 means the value is text, 0 means otherwise", capabilities: [ffi])
 extern fn rt_string_is_text(value: i64) -> i64
 @unsafe(reason: "raw tagged-string character-array allocation ABI; contract: the character array for the text value", capabilities: [ffi])
@@ -50,16 +52,26 @@ extern fn rt_typed_f64_store_type_trap()
 
 @unsafe(reason: "box a raw packed integer word for a tagged result", capabilities: [ffi])
 extern fn rt_value_int_wide(value: i64) -> i64
+@unsafe(reason: "box a raw packed unsigned 64-bit word for a tagged result", capabilities: [ffi])
+extern fn rt_value_u64(bits: i64) -> i64
 @unsafe(reason: "numeric owner membership query before wide integer projection; contract: 1 means the value is a valid signed integer, 0 means otherwise", capabilities: [ffi])
 extern fn signed_integer_is_valid(value: i64) -> i64
 @unsafe(reason: "numeric owner signed integer projection including registered wide boxes; contract: total unbox of a numeric runtime value", capabilities: [ffi])
 extern fn rt_value_as_int_wide(value: i64) -> i64
+@unsafe(reason: "kind of a registered numeric box; contract: total, 0 for any other value", capabilities: [ffi])
+extern fn numeric_box_kind(value: i64) -> i64
+@unsafe(reason: "full-width projection of a registered numeric box; contract: total", capabilities: [ffi])
+extern fn rt_value_as_u64(value: i64) -> i64
 @unsafe(reason: "bounded numeric registry capacity observation; contract: bounded scoped read with explicit fuel", capabilities: [ffi])
 extern fn scope_read_numeric_bound_v1() -> i64
 @unsafe(reason: "bounded text registry capacity observation; contract: bounded scoped read with explicit fuel", capabilities: [ffi])
 extern fn scope_read_string_bound_v1() -> i64
 @unsafe(reason: "registry-validated borrowed text byte or length projection; contract: bounded scoped read with explicit fuel", capabilities: [ffi])
 extern fn scope_read_string_scalar_v1(value: i64, index: i64, fuel: i64) -> i64
+@unsafe(reason: "delegate out-of-bounds diagnostic and exit to core_array_bounds", capabilities: [ffi])
+extern fn __simple_intrinsic_bounds_check(index: i64, len: i64) -> i64
+@unsafe(reason: "stop native execution after an out-of-bounds index", capabilities: [ffi])
+extern fn rt_exit(code: i64) -> i64
 
 @when(os="linux"):
 @when(arch="aarch64"):
@@ -130,6 +142,11 @@ fn _sffi_core_array_store_u8(ptr: i64, offset: i64, value: i64):
 fn _sffi_core_array_rt_string_char_at(value: i64, index: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_string_char_at(value, index)
+
+@always_inline
+fn _sffi_core_array_rt_string_char_count(value: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_string_char_count(value)
 
 @always_inline
 fn _sffi_core_array_rt_string_is_text(value: i64) -> i64:
@@ -845,6 +862,99 @@ pub fn rt_typed_f64_at(array: i64, index: i64) -> f64:
     core_array_typed_f64_at_value(array, index)
 @end
 
+# Twins of the hosted C `rt_bytes_u8_at` and `rt_bytes_u8_set` (runtime_native.c):
+# a negative index counts from the end; outside the array a read gives 0 and a
+# write does nothing. The unchecked read keeps the check, for the same value.
+fn core_array_u8_at_value(array: i64, index: i64) -> i64:
+    if array_is_valid(array) < 1:
+        return 0
+    val len = array_len_value(array)
+    val slot = if index < 0: len + index else: index
+    if slot < 0 or slot >= len:
+        return 0
+    if (array_flags(array) & 8) != 0:
+        return _sffi_core_array_load_u8(array_items(array), slot)
+    (_sffi_core_array_load_i64(array_items(array), slot * 8) >> 3) & 255
+
+fn core_array_u8_index_checked_value(array: i64, index: i64) -> i64:
+    val valid = array_is_valid(array) >= 1
+    val items = if valid: array_items(array) else: 0
+    val len = if valid and items != 0: array_len_value(array) else: 0
+    if not valid or items == 0 or len <= 0:
+        unsafe(capabilities: [ffi]):
+            __simple_intrinsic_bounds_check(index, 0)
+            val _ = rt_exit(1)
+        return 0
+    val slot = if index < 0: len + index else: index
+    if slot < 0 or slot >= len:
+        unsafe(capabilities: [ffi]):
+            __simple_intrinsic_bounds_check(index, len)
+            val _ = rt_exit(1)
+        return 0
+    val flags = array_flags(array)
+    if (flags & 8) != 0:
+        return _sffi_core_array_load_u8(items, slot)
+    if (flags & 16) != 0:
+        return _sffi_core_array_load_i64(items, slot * 8) & 255
+    val word = _sffi_core_array_load_i64(items, slot * 8)
+    if (word & 7) == 1:
+        unsafe(capabilities: [ffi]):
+            return rt_value_as_u64(word) & 255
+    (word >> 3) & 255
+
+fn core_array_u8_set_value(array: i64, index: i64, value: i64) -> i8:
+    if array_is_valid(array) < 1:
+        return 0
+    val flags = array_flags(array)
+    if (flags & 128) != 0:
+        unsafe(capabilities: [ffi]): rt_typed_f64_store_type_trap()
+    val len = array_len_value(array)
+    val slot = if index < 0: len + index else: index
+    if slot < 0 or slot >= len:
+        return 0
+    if (flags & 8) != 0:
+        _sffi_core_array_store_u8(array_items(array), slot, value & 255)
+    else:
+        _sffi_core_array_store_i64(array_items(array), slot * 8, (value & 255) << 3)
+    return 1
+
+# Same pointer-typed slot on AArch64 as rt_typed_f64_at above.
+@when(arch="aarch64"):
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_bytes_u8_at(array: *mut u8, index: i64) -> i64:
+    core_array_u8_at_value(array as i64, index)
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_array_u8_index_checked(array: *mut u8, index: i64) -> i64:
+    core_array_u8_index_checked_value(array as i64, index)
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_typed_bytes_u8_unchecked(array: *mut u8, index: i64) -> i64:
+    core_array_u8_at_value(array as i64, index)
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_bytes_u8_set(array: *mut u8, index: i64, value: i64) -> i8:
+    core_array_u8_set_value(array as i64, index, value)
+@else:
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_bytes_u8_at(array: i64, index: i64) -> i64:
+    core_array_u8_at_value(array, index)
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_array_u8_index_checked(array: i64, index: i64) -> i64:
+    core_array_u8_index_checked_value(array, index)
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_typed_bytes_u8_unchecked(array: i64, index: i64) -> i64:
+    core_array_u8_at_value(array, index)
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_bytes_u8_set(array: i64, index: i64, value: i64) -> i8:
+    core_array_u8_set_value(array, index, value)
+@end
+
 fn store_typed_f64(array: i64, slot: i64, value: f64):
     val items = array_items(array)
     unsafe(capabilities: [ffi]):
@@ -882,8 +992,12 @@ pub fn rt_typed_f64_push(array: i64, value: f64) -> i8:
 pub fn array_box_slot(array: i64, index: i64) -> i64:
     val value = array_get_raw(array, index)
     val flags = array_flags(array)
-    if (flags & 128) == 0 and (flags & 24) != 0:
+    if (flags & 128) == 0 and (flags & 8) != 0:
         unsafe(capabilities: [ffi]): return rt_value_int_wide(value)
+    if (flags & 128) == 0 and (flags & 16) != 0:
+        if value >= 0 and value <= 1152921504606846975:
+            unsafe(capabilities: [ffi]): return rt_value_int_wide(value)
+        unsafe(capabilities: [ffi]): return rt_value_u64(value)
     return value
 
 pub fn rt_array_get(array: i64, idx: i64) -> i64:
@@ -999,22 +1113,44 @@ fn dict_reserve(dict: i64, needed: i64) -> i8:
     _sffi_core_array_store_i64(dict_ptr(dict), 32, new_items)
     1
 
+# The kind of a registered numeric box holding a position: compiled code passes a
+# u64 index in one when the receiver is untyped. A u64 above the i64 range is none.
+fn index_is_position(idx: i64) -> bool:
+    if (idx & 7) == 0: return true
+    unsafe(capabilities: [ffi]):
+        val kind = numeric_box_kind(idx)
+        if kind == 0x494E5431: return true
+        kind == 0x55494E54 and rt_value_as_u64(idx) >= 0
+
+fn index_position(idx: i64) -> i64:
+    if (idx & 7) == 0: return idx >> 3
+    unsafe(capabilities: [ffi]):
+        rt_value_as_u64(idx)
+
 pub fn rt_index_get(collection: i64, idx: i64) -> i64:
     if dict_ptr(collection) > 0:
         return rt_dict_get(collection, idx)
-    if (idx & 7) > 0:
+    if not index_is_position(idx):
         return 3
-    val raw_idx = idx >> 3
+    val raw_idx = index_position(idx)
     if array_is_valid(collection) > 0:
         return array_get_raw(collection, raw_idx)
-    _sffi_core_array_rt_string_char_at(collection, raw_idx)
+    # A negative index counts from the end, as on an array and in the C and
+    # Rust runtimes; out of range (below -char_count or >= char_count) yields nil (3).
+    val char_count = _sffi_core_array_rt_string_char_count(collection)
+    if char_count < 0:
+        return 3
+    val want = if raw_idx < 0: raw_idx + char_count else: raw_idx
+    if want < 0 or want >= char_count:
+        return 3
+    _sffi_core_array_rt_string_char_at(collection, want)
 
 pub fn rt_index_set(collection: i64, idx: i64, value: i64) -> i8:
     if dict_ptr(collection) > 0:
         return if rt_dict_set(collection, idx, value) != 0: 1 else: 0
-    if (idx & 7) > 0:
+    if not index_is_position(idx):
         return 0
-    array_set_raw(collection, idx >> 3, value)
+    array_set_raw(collection, index_position(idx), value)
 
 pub fn rt_tuple_new(len: i64) -> i64:
     val tuple = rt_array_new(len)
@@ -1515,8 +1651,9 @@ pub fn array_load_value(array: i64, items: i64, index: i64) -> i64:
     _sffi_core_array_load_i64(items, index * 8)
 
 fn array_byte_value(value: i64) -> i64:
-    # Preserve the existing generic push/set numeric-argument ABI: inline and
-    # registered wide signed integers decode, raw non-integer words pass through.
+    # Preserve the existing generic push/set numeric-argument ABI: inline,
+    # registered wide signed integers, and boxed unsigned 64-bit integers
+    # decode; raw non-integer words pass through.
     # The byte cast is explicitly modulo 256, matching the hosted provider.
     if (value & 7) == 0:
         return (value >> 3) & 255
@@ -1524,6 +1661,8 @@ fn array_byte_value(value: i64) -> i64:
         unsafe(capabilities: [ffi]):
             if signed_integer_is_valid(value) != 0:
                 return rt_value_as_int_wide(value) & 255
+            if numeric_box_kind(value) == 0x55494E54:
+                return rt_value_as_u64(value) & 255
     value & 255
 
 pub fn array_store_value(array: i64, items: i64, index: i64, value: i64):

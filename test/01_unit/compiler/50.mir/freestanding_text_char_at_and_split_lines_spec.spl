@@ -10,14 +10,14 @@ Verifies that on freestanding/baremetal targets (`baremetal`, `simpleos`, `none`
 - `text.char_at(i)` lowers to `rt_string_char_at` (never hosted-only `spl_str_slice`),
 - `text.split_lines()` lowers using `rt_string_slice` without `rt_interp_cstr` or `spl_str_slice`,
 - `text.char_code_at(i)` lowers to `rt_string_char_code_at`,
-while default hosted `linux` preserves `spl_str_slice` for `char_at`.
+while default hosted `linux` also routes `char_at` through code-point-indexed `rt_string_char_at` (2026-12-30 owner decision).
 """
 
 # @tag: unit, compiler, mir, baremetal, simpleos
 
 use std.spec.{describe, it, expect}
 use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.frontend.parser_types.{Module}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.mir_target_context.{MirTargetContext}
@@ -39,12 +39,12 @@ fn split_all(body: text) -> [text]:
     body.split_lines()
 """
 
-fn lower_probe_for_os(target_os: text) -> [text]:
+fn lower_probe_for_os_fn(target_os: text, only_fn: text) -> [text]:
     val log = Logger(level: 0)
     val mod_name = "test.freestanding_text_probe"
     val path = "test/freestanding_text_probe.spl"
     val ast = parse_full_frontend(PROBE_SRC, path, mod_name, log)
-    var modules: Dict<text, Module> = {}
+    var modules: Dict<text, ParserModule> = {}
     modules[mod_name] = ast
     val sources = [SourceFile(path: path, content: PROBE_SRC, module_name: mod_name)]
     val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
@@ -66,6 +66,8 @@ fn lower_probe_for_os(target_os: text) -> [text]:
 
     var targets: [text] = []
     for f in mir_module_functions_sorted(mir_mod):
+        if only_fn != "" and not f.name.contains(only_fn):
+            continue
         for b in f.blocks:
             for inst in b.instructions:
                 match inst.kind:
@@ -82,6 +84,9 @@ fn lower_probe_for_os(target_os: text) -> [text]:
                     case _:
                         pass
     targets
+
+fn lower_probe_for_os(target_os: text) -> [text]:
+    lower_probe_for_os_fn(target_os, "")
 
 fn assert_freestanding_targets(target_os: text):
     val calls = lower_probe_for_os(target_os)
@@ -101,6 +106,7 @@ describe "MIR freestanding text char_at, char_code_at, and split_lines lowering"
     it "lowers char_at to rt_string_char_at and avoids hosted symbols on target_os=none":
         assert_freestanding_targets("none")
 
-    it "preserves hosted spl_str_slice lowering on linux":
-        val calls = lower_probe_for_os("linux")
-        expect(calls.contains("spl_str_slice")).to_be(true)
+    it "lowers char_at to code-point rt_string_char_at on hosted linux too":
+        val calls = lower_probe_for_os_fn("linux", "extract_char")
+        expect(calls.contains("rt_string_char_at")).to_be(true)
+        expect(calls.contains("spl_str_slice")).to_be(false)

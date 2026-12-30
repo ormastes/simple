@@ -13,9 +13,15 @@ fn staging_dir(config: InstallerConfig, platform: InstallerPlatform) -> text:
     "{config.output_dir}/staging-{platform.to_string()}"
 
 
+fn _is_safe_staging_path(p: text) -> bool:
+    p != "" and not p.contains("\0") and not p.contains("\r") and not p.contains("\n")
+
 fn create_staging_dir(config: InstallerConfig, platform: InstallerPlatform) -> Result<text, text>:
     """Create a staging directory with the standard file layout.
     Returns Ok(staging_path) or Err(message)."""
+
+    if not _is_safe_staging_path(config.output_dir) or not _is_safe_staging_path(config.source_dir):
+        return Err("Invalid output_dir or source_dir for staging")
 
     val staging = staging_dir(config, platform)
 
@@ -38,17 +44,19 @@ fn create_unix_layout(config: InstallerConfig, staging: text) -> Result<text, te
       usr/local/lib/simple/lib/         (stdlib)
       usr/local/share/doc/simple-lang/  (docs)
     """
-    dir_create("{staging}/usr/local/bin", recursive: true)
-    dir_create("{staging}/usr/local/lib/simple/lib", recursive: true)
-    dir_create("{staging}/usr/local/share/doc/simple-lang", recursive: true)
-    dir_create("{staging}/usr/local/share/simple/assets/fonts", recursive: true)
+    if (not dir_create("{staging}/usr/local/bin", recursive: true) or
+            not dir_create("{staging}/usr/local/lib/simple/lib", recursive: true) or
+            not dir_create("{staging}/usr/local/share/doc/simple-lang", recursive: true) or
+            not dir_create("{staging}/usr/local/share/simple/assets/fonts", recursive: true)):
+        return Err("Failed to create staging directories")
 
     # Copy binary
     val binary_src = "{config.source_dir}/simple"
     if not file_exists(binary_src):
         return Err("Release binary not found at {binary_src}")
 
-    file_copy(binary_src, "{staging}/usr/local/lib/simple/simple")
+    if not file_copy(binary_src, "{staging}/usr/local/lib/simple/simple"):
+        return Err("Failed to copy release binary from {binary_src}")
     val (_, _, chmod_code) = process_run("chmod", ["755", "{staging}/usr/local/lib/simple/simple"])
     if chmod_code != 0:
         return Err("Failed to set binary permissions")
@@ -63,7 +71,9 @@ fn create_unix_layout(config: InstallerConfig, staging: text) -> Result<text, te
 
     # Copy stdlib
     if is_dir("src/lib"):
-        val (_, _, _) = process_run("cp", ["-r", "src/lib/.", "{staging}/usr/local/lib/simple/lib/"])
+        val (_, _, stdlib_code) = process_run("cp", ["-r", "src/lib/.", "{staging}/usr/local/lib/simple/lib/"])
+        if stdlib_code != 0:
+            return Err("Failed to stage stdlib")
 
     # Copy docs
     if file_exists("README.md"):
@@ -91,25 +101,30 @@ fn create_windows_layout(config: InstallerConfig, staging: text) -> Result<text,
       lib/                (stdlib)
       doc/                (docs)
     """
-    dir_create("{staging}/bin", recursive: true)
-    dir_create("{staging}/lib", recursive: true)
-    dir_create("{staging}/doc", recursive: true)
-    dir_create("{staging}/assets/fonts", recursive: true)
+    if (not dir_create("{staging}/bin", recursive: true) or
+            not dir_create("{staging}/lib", recursive: true) or
+            not dir_create("{staging}/doc", recursive: true) or
+            not dir_create("{staging}/assets/fonts", recursive: true)):
+        return Err("Failed to create Windows staging directories")
 
     # Copy binary (look for Windows binary)
     val binary_src = "{config.source_dir}/windows-x86_64/simple.exe"
     val binary_fallback = "{config.source_dir}/simple.exe"
 
     if file_exists(binary_src):
-        file_copy(binary_src, "{staging}/bin/simple.exe")
+        if not file_copy(binary_src, "{staging}/bin/simple.exe"):
+            return Err("Failed to copy Windows binary from {binary_src}")
     else if file_exists(binary_fallback):
-        file_copy(binary_fallback, "{staging}/bin/simple.exe")
+        if not file_copy(binary_fallback, "{staging}/bin/simple.exe"):
+            return Err("Failed to copy Windows binary from {binary_fallback}")
     else:
         return Err("Windows binary not found at {binary_src} or {binary_fallback}")
 
     # Copy stdlib
     if is_dir("src/lib"):
-        val (_, _, _) = process_run("cp", ["-r", "src/lib/.", "{staging}/lib/"])
+        val (_, _, stdlib_code) = process_run("cp", ["-r", "src/lib/.", "{staging}/lib/"])
+        if stdlib_code != 0:
+            return Err("Failed to stage stdlib")
 
     # Copy docs
     if file_exists("README.md"):

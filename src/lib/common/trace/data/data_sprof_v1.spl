@@ -182,12 +182,20 @@ fn data_sprof_is_data_line_v1(line: text) -> bool:
     line.starts_with("data_field;") or line.starts_with("data_collection;") or line.starts_with("data_node;")
 
 
+fn data_sprof_record_diag_v1(diags: [text], dropped: i64, msg: text) -> ([text], i64):
+    if diags.len() < DATA_SPROF_MAX_DIAGNOSTICS_V1:
+        var next = diags
+        next.push(msg)
+        return (next, dropped)
+    (diags, dropped + 1)
+
 pub fn data_sprof_load_v1(profile_text: text) -> DataSprofLoadV1:
     var envelope = ""
     var minor: u64 = 0
     var records: [DataObservationV1] = []
     var skipped: i64 = 0
     var diags: [text] = []
+    var dropped: i64 = 0
     var data_lines: [text] = []
     var index = 0
     for raw in profile_text.split("\n"):
@@ -200,49 +208,61 @@ pub fn data_sprof_load_v1(profile_text: text) -> DataSprofLoadV1:
             if value.len() > 0:
                 match data_sprof_u64_v1(value):
                     case Ok(v): minor = v
-                    case Err(e): diags.push("line {index}: data_minor {e}")
+                    case Err(e):
+                        val res = data_sprof_record_diag_v1(diags, dropped, "line {index}: data_minor {e}")
+                        diags = res.0
+                        dropped = res.1
         elif line.starts_with("data_opt;"):
             match data_sprof_u64_v1(data_sprof_field_v1(line, "tag")):
                 case Ok(tag):
                     if tag >= DATA_RECORD_TAG_OPTIONAL_MIN_V1 as u64 and tag <= DATA_RECORD_TAG_OPTIONAL_MAX_V1 as u64:
                         skipped = skipped + 1
                     else:
-                        diags.push("line {index}: optional record tag {tag} outside 256..511")
-                case Err(e): diags.push("line {index}: optional record tag {e}")
+                        val res = data_sprof_record_diag_v1(diags, dropped, "line {index}: optional record tag {tag} outside 256..511")
+                        diags = res.0
+                        dropped = res.1
+                case Err(e):
+                    val res = data_sprof_record_diag_v1(diags, dropped, "line {index}: optional record tag {e}")
+                    diags = res.0
+                    dropped = res.1
         elif data_sprof_is_data_line_v1(line):
             data_lines.push("{index}\t{line}")
     if data_lines.len() > 0 or skipped > 0:
         if envelope != DATA_SPROF_ENVELOPE_V1:
-            diags.push("data records need envelope {DATA_SPROF_ENVELOPE_V1}, found '{envelope}'")
+            val res = data_sprof_record_diag_v1(diags, dropped, "data records need envelope {DATA_SPROF_ENVELOPE_V1}, found '{envelope}'")
+            diags = res.0
+            dropped = res.1
             data_lines = []
             skipped = 0
         elif minor == 0:
-            diags.push("data records without '{DATA_SPROF_EXT_LINE_V1}'")
+            val res = data_sprof_record_diag_v1(diags, dropped, "data records without '{DATA_SPROF_EXT_LINE_V1}'")
+            diags = res.0
+            dropped = res.1
             data_lines = []
             skipped = 0
         elif minor > DATA_SPROF_MINOR_V1 as u64:
-            diags.push("unsupported data_minor {minor}")
+            val res = data_sprof_record_diag_v1(diags, dropped, "unsupported data_minor {minor}")
+            diags = res.0
+            dropped = res.1
             data_lines = []
             skipped = 0
     for entry in data_lines:
         val tab = entry.index_of("\t")
         val where = entry.slice(0, tab)
         if records.len() >= DATA_SPROF_MAX_RECORDS_V1:
-            diags.push("data record limit {DATA_SPROF_MAX_RECORDS_V1} reached at line {where}")
+            val res = data_sprof_record_diag_v1(diags, dropped, "data record limit {DATA_SPROF_MAX_RECORDS_V1} reached at line {where}")
+            diags = res.0
+            dropped = res.1
             break
         match data_sprof_parse_line_v1(entry.slice(tab + 1, entry.byte_len())):
             case Ok(o): records.push(o)
-            case Err(e): diags.push("line {where}: {e}")
-    var kept: [text] = []
-    var dropped: i64 = 0
-    for d in diags:
-        if kept.len() < DATA_SPROF_MAX_DIAGNOSTICS_V1:
-            kept.push(d)
-        else:
-            dropped = dropped + 1
+            case Err(e):
+                val res = data_sprof_record_diag_v1(diags, dropped, "line {where}: {e}")
+                diags = res.0
+                dropped = res.1
     val reported_minor: i64 = if minor > DATA_SPROF_MINOR_V1 as u64: -1 else: minor as i64
     DataSprofLoadV1(envelope: envelope, minor: reported_minor, records: records,
-        skipped_optional: skipped, diagnostics: kept, diagnostics_dropped: dropped)
+        skipped_optional: skipped, diagnostics: diags, diagnostics_dropped: dropped)
 
 pub fn data_sprof_profile_lines_v1(records: [DataObservationV1]) -> Result<[text], text>:
     var lines: [text] = [DATA_SPROF_EXT_LINE_V1]

@@ -12,20 +12,28 @@ pub mod memory_warning;
 pub(crate) mod module_lowering;
 pub(crate) mod option_pattern_shape_diag;
 pub mod parallel;
+pub(crate) mod readonly_params;
 mod stmt_lowering;
 mod type_registration;
 mod type_resolver;
 
 pub use deprecation_warning::{DeprecationWarning, DeprecationWarningCollector};
 pub use error::{
-    explicit_type_args_on_value_message, type_arg_names_value_message, value_named_type_arg, LowerError, LowerResult,
-    LOWERING_TYPE_ERROR_TAG, OPTION_VS_BARE_EQ_MARKER,
+    explicit_type_args_on_value_message, is_nil_method_error_message, type_arg_names_value_message,
+    value_named_type_arg, LowerError, LowerResult, IS_NIL_BUILTIN_DIAGNOSTIC, LOWERING_TYPE_ERROR_TAG,
+    OPTION_VS_BARE_EQ_MARKER, SCALAR_FOR_STRUCT_SLOT_MARKER,
 };
 pub use memory_warning::{MemoryWarning, MemoryWarningCode, MemoryWarningCollector, WarningSummary};
+pub(crate) use lowerer::{BorrowedParam, BorrowedParams};
+pub(crate) use readonly_params::FileReadonlyIndex;
 pub use lowerer::{set_entry_script_mode, take_private_ref_violations, Lowerer, PrivateRefViolation};
 pub use module_lowering::module_with_hoisted_defs;
 pub(crate) use module_lowering::dynamic_module_initializer_name;
 pub(crate) use module_lowering::block_uses_self;
+pub(crate) use stmt_lowering::{
+    accessor_binding, accessor_binding_with_oracle, collection_element_is_optional_ast_type, is_optional_ast_type,
+    AccessorBinding, OptionalPlaceOracle,
+};
 
 use super::lifetime::LifetimeViolation;
 use super::types::HirModule;

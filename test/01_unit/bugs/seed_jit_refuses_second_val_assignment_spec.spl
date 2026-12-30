@@ -1,0 +1,43 @@
+# @cover src/compiler_rust/parser/src/capture_write_check.rs
+# @req REQ-SSPEC-UNIT
+"""
+# The seed refuses a second assignment to a val in both engines
+
+The JIT changed a local `val` and crashed (signal 11) for a top-level integer.
+Bug seed_jit_assigns_val_and_crashes_at_top_level_2026-12-23.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{file_write, file_delete, getpid, process_run}
+
+fn sva_run(mode: text, source: text) -> text:
+    """The program's output lines that start with R, or `refused <name>`."""
+    val path = "/tmp/seed_val_assign_{getpid()}.spl"
+    file_write(path, source)
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", path])
+    file_delete(path)
+    if (out + err).contains("cannot assign to const 'a'") and code != 0:
+        return "refused a"
+    for line in out.split("\n"):
+        if line.starts_with("R "):
+            return line
+    "exit {code}"
+
+fn sva_both(source: text) -> text:
+    sva_run("interpreter", source) + " | " + sva_run("jit", source)
+
+describe "a second assignment to a val":
+    it "is refused at the top level":
+        expect(sva_both("val a = 1\na = 2\nprint \"R x\"\n")).to_equal("refused a | refused a")
+
+    it "is refused for a top-level val in a function":
+        expect(sva_both("val a = 1\nfn f():\n    a = 5\nf()\nprint \"R x\"\n")).to_equal("refused a | refused a")
+
+    it "is refused for a local":
+        expect(sva_both("fn main():\n    val a = 1\n    a += 2\n    print \"R x\"\n")).to_equal("refused a | refused a")
+
+    it "is allowed for a val declared without a value, and for a shadowing var":
+        expect(sva_both("val a = 1\nfn f() -> i64:\n    var a = 2\n    a = 3\n    a\nfn main():\n    val b: i64\n    b = 4\n    print \"R \{f() + b\}\"\n")).to_equal("R 7 | R 7")
+
+    it "is allowed for a val that names a writable device register":
+        expect(sva_both("fn w(p: u64):\n    unsafe:\n        val a = @address(p) @volatile var: u32\n        a = 7u32\nprint \"R ok\"\n")).to_equal("R ok | R ok")

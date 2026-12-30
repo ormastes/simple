@@ -88,14 +88,21 @@ var _shared_wm_px_height: i64 = 0
 pub fn shared_wm_readback_ffi_calls() -> i64:
     _shared_wm_readback_ffi_calls
 
+val _SHARED_WM_MAX_SIDE: i64 = 8192
+val _SHARED_WM_MAX_PIXELS: i64 = 16777216
+
 fn _shared_wm_px_alloc(width: i32, height: i32):
-    _shared_wm_px_width = width as i64
-    _shared_wm_px_height = height as i64
-    val count = width as i64 * height as i64
-    if count <= 0:
+    val w = width as i64
+    val h = height as i64
+    if w <= 0 or h <= 0 or w > _SHARED_WM_MAX_SIDE or h > _SHARED_WM_MAX_SIDE or w > _SHARED_WM_MAX_PIXELS / h:
+        _shared_wm_px_width = 0
+        _shared_wm_px_height = 0
         _shared_wm_px_addr = 0
         _shared_wm_px_count = 0
         return
+    _shared_wm_px_width = w
+    _shared_wm_px_height = h
+    val count = w * h
     _shared_wm_px_count = count
     # +4 tail padding keeps the final pixel's 8-byte readback in bounds.
     _shared_wm_px_addr = wm_px_alloc_raw(count * 4 + 4)
@@ -203,18 +210,23 @@ pub class SharedWmPixelBufferBackend:
             self._px_fill_rect(x, y + height - 1, width, 1, border)
 
     me _px_blit(x: i32, y: i32, width: i32, height: i32, source: [u32]):
-        var row = 0
-        while row < height:
-            var col = 0
-            while col < width:
-                val source_index = row * width + col
-                if source_index >= 0 and source_index < source.len():
-                    _shared_wm_px_store((x + col) as i64, (y + row) as i64, source[source_index])
+        if width <= 0 or height <= 0:
+            return
+        val w = width.to_i64()
+        val h = height.to_i64()
+        val src_len = source.len().to_i64()
+        var row: i64 = 0
+        while row < h:
+            var col: i64 = 0
+            while col < w:
+                val source_index = row * w + col
+                if source_index >= 0 and source_index < src_len:
+                    _shared_wm_px_store(x.to_i64() + col, y.to_i64() + row, source[source_index])
                 col = col + 1
             row = row + 1
 
     me _px_blit_strided(x: i32, y: i32, width: i32, height: i32,
-                        source: [u32], source_stride: i32,
+                        mut source: [u32], source_stride: i32,
                         source_x: i32, source_y: i32):
         """Copy an exact rectangle from a retained full-surface mirror."""
         if (width <= 0 or height <= 0 or source_stride <= 0 or
@@ -243,16 +255,15 @@ pub class SharedWmPixelBufferBackend:
                 _shared_wm_px_width * 4, source, stride, sx, sy, sw, sh)
             if copied == sw * sh:
                 return
-        var row = 0
-        while row < height:
-            val source_row = (source_y + row) * source_stride + source_x
-            var col = 0
-            while col < width:
+        var row: i64 = 0
+        val src_len = source.len().to_i64()
+        while row < sh:
+            val source_row = (sy + row) * stride + sx
+            var col: i64 = 0
+            while col < sw:
                 val source_index = source_row + col
-                if source_index >= 0 and source_index < source.len():
-                    _shared_wm_px_store(
-                        (x + col) as i64, (y + row) as i64,
-                        source[source_index])
+                if source_index >= 0 and source_index < src_len:
+                    _shared_wm_px_store(dx + col, dy + row, source[source_index])
                 col = col + 1
             row = row + 1
 
@@ -300,13 +311,17 @@ pub class SharedWmPixelBufferBackend:
         self._px_fill_rect(0, height - taskbar_h, width, 2, theme.accent)
 
     me _px_fill_circle(cx: i32, cy: i32, r: i32, color: u32):
-        var dy = 0 - r
-        while dy <= r:
-            var hw = 0
-            while (hw + 1) * (hw + 1) + dy * dy <= r * r:
+        if r <= 0 or r > 4096:
+            return
+        val ri = r.to_i64()
+        val r2 = ri * ri
+        var dy: i64 = 0 - ri
+        while dy <= ri:
+            var hw: i64 = 0
+            while (hw + 1) * (hw + 1) + dy * dy <= r2:
                 hw = hw + 1
             if hw > 0:
-                self._px_fill_rect(cx - hw, cy + dy, hw * 2, 1, color)
+                self._px_fill_rect(cx - hw.to_i32(), cy + dy.to_i32(), (hw * 2).to_i32(), 1, color)
             dy = dy + 1
 
     me _px_draw_window_chrome(window: SharedWmWindow, theme: WmChromeColors):

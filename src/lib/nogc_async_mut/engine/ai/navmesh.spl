@@ -17,6 +17,9 @@ use std.common.math.{math_abs, math_sqrt}
 # NavPoint — 2D navigation point
 # ============================================================================
 
+fn _is_finite_nav(v: f64) -> bool:
+    v == v and v - v == 0.0
+
 struct NavPoint:
     x: f64
     y: f64
@@ -77,6 +80,8 @@ impl NavPolygon:
 
     fn contains_point(px: f64, py: f64) -> bool:
         """Point-in-polygon via ray casting (count edge crossings)."""
+        if not _is_finite_nav(px) or not _is_finite_nav(py):
+            return false
         var inside = false
         val n = self.vertices.len()
         if n < 3:
@@ -86,11 +91,12 @@ impl NavPolygon:
         while i < n:
             val vi = self.vertices[i]
             val vj = self.vertices[j]
-            val cond_y = (vi.y > py) != (vj.y > py)
-            if cond_y:
-                val slope = (vj.x - vi.x) * (py - vi.y) / (vj.y - vi.y) + vi.x
-                if px < slope:
-                    inside = !inside
+            if _is_finite_nav(vi.x) and _is_finite_nav(vi.y) and _is_finite_nav(vj.x) and _is_finite_nav(vj.y):
+                val cond_y = (vi.y > py) != (vj.y > py)
+                if cond_y:
+                    val slope = (vj.x - vi.x) * (py - vi.y) / (vj.y - vi.y) + vi.x
+                    if px < slope:
+                        inside = !inside
             j = i
             i = i + 1
         inside
@@ -131,6 +137,8 @@ impl NavMesh:
 
     me connect(id_a: i32, id_b: i32):
         """Add bidirectional neighbor link between two polygons."""
+        if id_a == id_b:
+            return
         var i = 0
         while i < self.polygons.len():
             if self.polygons[i].id == id_a:
@@ -165,6 +173,9 @@ impl NavMesh:
 
     me find_path(start_x: f64, start_y: f64, end_x: f64, end_y: f64) -> [NavPoint]:
         """A* pathfinding through polygon centers."""
+        if (not _is_finite_nav(start_x) or not _is_finite_nav(start_y) or
+            not _is_finite_nav(end_x) or not _is_finite_nav(end_y)):
+            return []
         val start_poly_id = self.find_polygon_at(start_x, start_y)
         val end_poly_id = self.find_polygon_at(end_x, end_y)
 
@@ -172,27 +183,29 @@ impl NavMesh:
             return []
         if end_poly_id == -1:
             return []
-        if start_poly_id == end_poly_id:
-            val sp = self.get_polygon(start_poly_id)
-            if val Some(p) = sp:
-                return [p.center]
+
+        # Build O(1) polygon id -> index map once per search
+        var id_to_idx: Dict<i32, i32> = {}
+        var mi = 0
+        while mi < self.polygons.len():
+            id_to_idx[self.polygons[mi].id] = mi
+            mi = mi + 1
+
+        if not id_to_idx.contains_key(start_poly_id) or not id_to_idx.contains_key(end_poly_id):
             return []
 
-        # Get end polygon center for heuristic
-        var end_center = NavPoint(x: end_x, y: end_y)
-        val end_opt = self.get_polygon(end_poly_id)
-        if val Some(ep) = end_opt:
-            end_center = ep.center
+        if start_poly_id == end_poly_id:
+            return [self.polygons[id_to_idx[start_poly_id]].center]
 
-        # Open and closed lists
+        val end_center = self.polygons[id_to_idx[end_poly_id]].center
+        val start_center = self.polygons[id_to_idx[start_poly_id]].center
+
+        # Open list and O(1) closed/open tracking maps
         var open_list: [_AStarNode] = []
-        var closed_ids: [i32] = []
+        var closed_set: Dict<i32, bool> = {}
+        var open_cost: Dict<i32, f64> = {}
+        var parent_of: Dict<i32, i32> = {}
 
-        # Initialize with start node
-        var start_center = NavPoint(x: start_x, y: start_y)
-        val start_opt = self.get_polygon(start_poly_id)
-        if val Some(sp2) = start_opt:
-            start_center = sp2.center
         val h = start_center.distance_to(end_center)
         open_list.push(_AStarNode(
             polygon_id: start_poly_id,
@@ -200,13 +213,15 @@ impl NavMesh:
             f_cost: h,
             parent_id: -1
         ))
+        open_cost[start_poly_id] = 0.0
+        parent_of[start_poly_id] = -1
 
-        # A* main loop
         var found = false
-        var result_nodes: [_AStarNode] = []
+        var iters = 0
+        val max_iters = self.polygons.len() * 4 + 16
 
-        while open_list.len() > 0:
-            # Find node with lowest f_cost in open list
+        while open_list.len() > 0 and iters < max_iters:
+            iters = iters + 1
             var best_idx = 0
             var best_f = open_list[0].f_cost
             var oi = 1
@@ -217,95 +232,60 @@ impl NavMesh:
                 oi = oi + 1
 
             val current = open_list[best_idx]
-
-            # Remove from open list by swapping with last
             val last_idx = open_list.len() - 1
             if best_idx != last_idx:
                 open_list[best_idx] = open_list[last_idx]
             open_list.pop()
 
-            # Add to closed
-            closed_ids.push(current.polygon_id)
-            result_nodes.push(current)
+            if closed_set.contains_key(current.polygon_id):
+                continue
+            closed_set[current.polygon_id] = true
 
-            # Check if we reached the goal
             if current.polygon_id == end_poly_id:
                 found = true
                 break
 
-            # Expand neighbors
-            val cur_opt = self.get_polygon(current.polygon_id)
-            if val Some(cur_poly) = cur_opt:
-                var ni = 0
-                while ni < cur_poly.neighbors.len():
-                    val neighbor_id = cur_poly.neighbors[ni]
-
-                    # Skip if in closed list
-                    var in_closed = false
-                    var ci = 0
-                    while ci < closed_ids.len():
-                        if closed_ids[ci] == neighbor_id:
-                            in_closed = true
-                        ci = ci + 1
-
-                    if !in_closed:
-                        val n_opt = self.get_polygon(neighbor_id)
-                        if val Some(n_poly) = n_opt:
-                            val new_g = current.g_cost + cur_poly.center.distance_to(n_poly.center)
-                            val new_h = n_poly.center.distance_to(end_center)
-                            val new_f = new_g + new_h
-
-                            # Check if already in open list with better cost
-                            var in_open = false
-                            var open_idx = 0
-                            var oj = 0
-                            while oj < open_list.len():
-                                if open_list[oj].polygon_id == neighbor_id:
-                                    in_open = true
-                                    open_idx = oj
-                                oj = oj + 1
-
-                            if in_open:
-                                if new_g < open_list[open_idx].g_cost:
-                                    open_list[open_idx] = _AStarNode(
-                                        polygon_id: neighbor_id,
-                                        g_cost: new_g,
-                                        f_cost: new_f,
-                                        parent_id: current.polygon_id
-                                    )
-                            else:
-                                open_list.push(_AStarNode(
-                                    polygon_id: neighbor_id,
-                                    g_cost: new_g,
-                                    f_cost: new_f,
-                                    parent_id: current.polygon_id
-                                ))
-                    ni = ni + 1
+            if not id_to_idx.contains_key(current.polygon_id):
+                continue
+            val cur_poly = self.polygons[id_to_idx[current.polygon_id]]
+            var ni = 0
+            while ni < cur_poly.neighbors.len():
+                val neighbor_id = cur_poly.neighbors[ni]
+                if not closed_set.contains_key(neighbor_id) and id_to_idx.contains_key(neighbor_id):
+                    val n_poly = self.polygons[id_to_idx[neighbor_id]]
+                    val new_g = current.g_cost + cur_poly.center.distance_to(n_poly.center)
+                    val new_f = new_g + n_poly.center.distance_to(end_center)
+                    var should_push = true
+                    if open_cost.contains_key(neighbor_id):
+                        if new_g >= open_cost[neighbor_id]:
+                            should_push = false
+                    if should_push:
+                        open_cost[neighbor_id] = new_g
+                        parent_of[neighbor_id] = current.polygon_id
+                        open_list.push(_AStarNode(
+                            polygon_id: neighbor_id,
+                            g_cost: new_g,
+                            f_cost: new_f,
+                            parent_id: current.polygon_id
+                        ))
+                ni = ni + 1
 
         if !found:
             return []
 
-        # Reconstruct path from result_nodes
         var path: [NavPoint] = []
         var trace_id = end_poly_id
-        while trace_id != -1:
-            # Find this node in result_nodes
-            var ri = 0
-            var found_node = false
-            while ri < result_nodes.len():
-                if result_nodes[ri].polygon_id == trace_id:
-                    val t_opt = self.get_polygon(trace_id)
-                    if val Some(t_poly) = t_opt:
-                        path.push(t_poly.center)
-                    trace_id = result_nodes[ri].parent_id
-                    found_node = true
-                    ri = result_nodes.len()
-                else:
-                    ri = ri + 1
-            if !found_node:
-                trace_id = -1
+        var steps = 0
+        val max_steps = self.polygons.len() + 1
+        while trace_id != -1 and steps < max_steps:
+            steps = steps + 1
+            if not id_to_idx.contains_key(trace_id):
+                break
+            path.push(self.polygons[id_to_idx[trace_id]].center)
+            if not parent_of.contains_key(trace_id):
+                break
+            trace_id = parent_of[trace_id]
 
-        # Reverse path (built from end to start)
         var reversed: [NavPoint] = []
         var pi = path.len() - 1
         while pi >= 0:

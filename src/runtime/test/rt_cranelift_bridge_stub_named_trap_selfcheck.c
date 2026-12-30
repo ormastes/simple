@@ -40,6 +40,9 @@ int main(void) { puts("SKIP: rt_cranelift_bridge_stub_named_trap_selfcheck is PO
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 /* Exact signatures from src/lib/nogc_sync_mut/sffi/codegen.spl, mirrored in
  * src/runtime/runtime_cranelift_bridge_stub.c. */
@@ -102,6 +105,10 @@ static int child_traps_named(rt_stub_call_fn fn, const char* expect_name) {
         close(pipefd[0]);
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[1]);
+#if defined(__linux__)
+        /* Disable core dump pipe (apport/systemd-coredump) for intentional SIGABRT trap checks. */
+        (void)prctl(PR_SET_DUMPABLE, 0);
+#endif
         fn();
         fflush(stderr);
         _exit(42);

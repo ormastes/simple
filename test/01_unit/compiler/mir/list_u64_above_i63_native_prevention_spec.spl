@@ -1,0 +1,67 @@
+# @cover src/runtime/simple_core/core_any_ops.spl
+# @cover src/runtime/simple_core/core_string.spl
+# @cover src/runtime/runtime_any_ops.c
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: pure-Simple core_any_ops.spl and dynamic `+` handle RT_VALUE_HEAP_UINT unsigned
+
+Pins that runtime_any_ops.c, runtime_native.c, core_any_ops.spl, and
+core_string.spl recognize `0x55494E54` unsigned wide boxes for addition
+(`rt_tagged_add`/`rt_any_add`), subtraction, multiplication, division, modulo,
+mixed-sign ordering, and float promotion.
+Row: `native_list_u64_above_i63_read_as_signed_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.array_element_program.{ae_run}
+
+val CORE_ANY_OPS_U64_MAIN = """
+
+fn main():
+    val big = _sffi_core_any_ops_value_u64((9223372036854775818u64) as i64)
+    val eight_u = _sffi_core_any_ops_value_u64(8)
+    val zero_u = _sffi_core_any_ops_value_u64(0)
+    val one = _sffi_core_any_ops_value_int(1)
+    val two = _sffi_core_any_ops_value_int(2)
+    val three = _sffi_core_any_ops_value_int(3)
+    val neg = _sffi_core_any_ops_value_int(-1)
+    val half = _sffi_core_any_ops_value_float(0.5)
+    print "sub {(_sffi_core_any_ops_value_as_u64(p_any_sub(big, one)) as u64)}"
+    print "div {(_sffi_core_any_ops_value_as_u64(p_any_div(big, two)) as u64)}"
+    print "mod {(_sffi_core_any_ops_value_as_u64(p_any_mod(big, three)) as u64)}"
+    print "mul {(_sffi_core_any_ops_value_as_u64(p_any_mul(big, one)) as u64)}"
+    print "wrap {(_sffi_core_any_ops_value_as_u64(p_any_sub(zero_u, one)) as u64)}"
+    print "cmp {p_any_gt(big, eight_u)} {p_any_lt(big, eight_u)} {p_any_ge(big, neg)} {p_any_le(big, neg)} {p_any_lt(neg, big)} {p_any_gt(zero_u, neg)}"
+    print "flt {any_as_f64(p_any_sub(big, half)) > 9.0e18}"
+"""
+
+val DYNAMIC_ADD_U64_MAIN = """
+fn add_cases(d: list, s: list):
+    print "big_plus_1={d[0] + 1}"
+    print "big_plus_small={d[0] + d[1]}"
+    print "big_plus_flt_gt={(d[0] + 0.5) > 9.0e18}"
+    print "roundtrip={(d[0] - 1) + 1}"
+    print "small_plus_1={s[0] + 1}"
+    print "small_plus_flt={s[0] + 0.5}"
+
+fn main():
+    add_cases([9223372036854775818 as u64, 8 as u64], [8 as u64])
+"""
+
+describe "core_any_ops.spl and dynamic + unsigned u64 box prevention":
+    if host_os() != "linux":
+        skip("computes and orders RT_VALUE_HEAP_UINT boxes unsigned in core_any_ops.spl and dynamic +", "the link line uses Linux linker flags")
+    else:
+        it "computes and orders RT_VALUE_HEAP_UINT boxes unsigned in core_any_ops.spl":
+            step("Run rt_any_* of core_any_ops.spl on u64 boxes above 2^63")
+            val owner = file_read("src/runtime/simple_core/core_any_ops.spl").replace("rt_any_", "p_any_")
+            val out = ae_run(owner + CORE_ANY_OPS_U64_MAIN, "any_ops_u64_wide")
+            expect(out).to_equal("sub 9223372036854775817\ndiv 4611686018427387909\nmod 0\nmul 9223372036854775818\nwrap 18446744073709551615\ncmp 1 0 1 0 1 1\nflt true\n")
+
+        it "handles dynamic + on small and wide u64 list elements natively":
+            step("Run d[0]+1, d[0]+d[1], d[0]+0.5, (d[0]-1)+1, and [8 as u64] + 1/0.5 natively")
+            val out = ae_run(DYNAMIC_ADD_U64_MAIN, "dynamic_add_u64_list")
+            expect(out).to_equal("big_plus_1=9223372036854775819\nbig_plus_small=9223372036854775826\nbig_plus_flt_gt=true\nroundtrip=9223372036854775818\nsmall_plus_1=9\nsmall_plus_flt=8.5\n")

@@ -1,6 +1,7 @@
 # Test-only functions: a vacuity family nobody had enumerated (2026-08-04)
 
-**Status:** VERIFICATION_PENDING (2026-12-13: `.spl` census refreshed, batch 1
+**Status:** OPEN (2026-12-23: the deletions are left for after 1.0.0; see the last section).
+Before: VERIFICATION_PENDING (2026-12-13: `.spl` census refreshed, batch 1
 removed/moved; residual owner-triage slice listed at the end). Earlier status:
 OPEN (census landed; individual class-(ii) items to be filed/fixed per
 lane; re-verified 2026-08-10 — the "Fixed in this change" deletion below is only
@@ -636,3 +637,41 @@ Specs (Windows bootstrap seed evidence):
 - `SEED` (`7822808a`) `test/01_unit/compiler/hygiene/test_only_function_isolation_spec.spl`: `4 total, 4 passed, 0 failed`.
 - `SEED` (`7822808a`) `test/03_system/compiler/hygiene/test_only_function_isolation_acceptance_spec.spl`: `4 total, 4 passed, 0 failed`.
 - Live source grep confirms Rust seed residuals remain test-only (`should_keep_selective_export` at `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:539`, `filter_glob_import` at `src/compiler_rust/compiler/src/module_resolver/resolution.rs:1186`, `FunctionDef` decorator helpers at `src/compiler_rust/parser/src/ast/nodes/definitions.rs:119-135`).
+
+## 2026-12-22 Wave Q3 verification & false-close hole fix (`linux_aarch64`)
+
+- Base commit: `6cf648788ca05b658d01734fd5a251a34648fc90`, frozen bootstrap seed SHA-256 `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`.
+- `test/01_unit/compiler/hygiene/test_only_function_isolation_spec.spl`: `4 total, 4 passed, 0 failed` (`317ms`, `rc=0`).
+- `test/03_system/compiler/hygiene/test_only_function_isolation_acceptance_spec.spl`: `4 total, 4 passed, 0 failed` (`355ms`, `rc=0`).
+- `test/01_unit/compiler/driver/bootstrap_post_entry_lowering_source_spec.spl`: `3 total, 3 passed, 0 failed` (`315ms`, `rc=0`).
+- Live `git grep` at `Q_BASE` confirms Rust seed residuals remain present: `should_keep_selective_export` (`src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:539`), `filter_glob_import` (`src/compiler_rust/compiler/src/module_resolver/resolution.rs:1228`), `FunctionDef::{is_property_test,is_snapshot_test,is_test}` (`src/compiler_rust/parser/src/ast/nodes/definitions.rs:119,127,135`).
+- **False-close hole plugged:** `tracking close bug test_only_functions_family_census_2026-08-04 --dry-run` previously returned `allowed_common_global` (`rc=0`) despite open blocker `blk_stage2_owner_triage`. Added explicit `bug_scope_selectors`, 2 unmet acceptance criteria (`crit_stage2_owner_triage`, `crit_native_selfhost_verify`) with `not_run` receipts, and blocker `blk_native_selfhost_verify`.
+- Remains `verification_pending` (`tracking close` now refuses: `verification_pending`, `rc=1`). Evidence: `doc/08_tracking/evidence/wave_q3_vp_bug_drain_2026-12-22.md`.
+
+## 2026-12-23 — ratchet instead of deletions before 1.0.0
+
+Decision: nothing is deleted before 1.0.0, the number may only shrink. The lint that this record
+asks for is `scripts/check/check-compiler-modules-without-importer.shs` (extended
+CI job, code-idiom-gates.yml). It lists the 389 of 3,067
+`src/compiler` modules that no production file names; a new one fails.
+
+The number is larger than the 170 above because the check also lists modules without any importer
+and does not count comment lines. It does not read `test/` or the frozen `src/os`, which the CI
+checkout does not have, and 16 of the modules are named in other scripts only. Before a module is
+deleted, those places and the split-out repositories must be searched.
+
+The functions of this census (1,111 single-test candidates and the Rust residuals) have no ratchet.
+The record stays open.
+
+## 2026-12-23: open, unfinished work
+
+The decision above is from the planning agent (Fable), not from the owner. The owner may overrule it.
+It is recorded, and the ratchet exists, so nothing here waits for verification or for a decision.
+The work itself is left, for after 1.0.0:
+
+- the modules that `sh scripts/check/check-compiler-modules-without-importer.shs --list` prints
+  (389 of 3,070 on this date), in batches of about ten;
+- the 1,111 single-test candidates and the Rust seed residuals, which have no ratchet.
+
+Both hygiene specs also pass when a Stage 2 compiler executes them with `run` (4/4 and 4/4). They were
+not compiled to native code. Evidence: `doc/08_tracking/evidence/vpclean_l7_2026-12-23.md`.

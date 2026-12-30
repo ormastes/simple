@@ -1481,18 +1481,12 @@ pub unsafe extern "C" fn rt_pty_spawn_exec_v1(
 pub extern "C" fn rt_pty_write_bytes_v1(handle: i64, data: RuntimeValue) -> i64 {
     #[cfg(unix)]
     {
-        let len = super::collections::rt_array_len(data);
-        if len < 0 || handle < 0 || handle > i32::MAX as i64 {
+        if handle < 0 || handle > i32::MAX as i64 {
             return -1;
         }
-        let mut bytes = Vec::with_capacity(len as usize);
-        for index in 0..len {
-            let value = super::collections::rt_array_get(data, index).as_int();
-            if !(0..=255).contains(&value) {
-                return -1;
-            }
-            bytes.push(value as u8);
-        }
+        let Some(bytes) = super::collections::runtime_byte_array_to_vec(data) else {
+            return -1;
+        };
         pty_write_bytes_some(handle as i32, &bytes)
     }
     #[cfg(not(unix))]

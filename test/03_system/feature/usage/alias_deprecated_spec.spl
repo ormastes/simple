@@ -9,706 +9,243 @@
 **Feature IDs:** #ALIAS-001 to #ALIAS-010
 **Category:** Language | Syntax
 **Difficulty:** 2/5
-**Status:** In Progress
+**Status:** Active
 
 ## Overview
 
-This specification covers the alias and deprecation features:
-1. Type alias: `alias NewName = OldName` for classes/structs/enums
-2. Function alias: `fn new_name = old_name` for functions and methods
-3. @deprecated decorator with enforcement and suggestions
-
-## Syntax
-
-```simple
-# Type alias
-alias Point2D = Point
-alias Optional = Option
-
-# Function alias
-use std.spec.step
-
-fn println = print
-fn each = iter
-
-# Deprecation with suggestion
-@deprecated("Use println instead")
-fn print(msg):
-...
-
-# Chained aliases
-impl List:
-fn each = iter
-fn forEach = each
-```
-
-## Key Concepts
-
-| Concept | Description |
-|---------|-------------|
-| Type Alias | Creates a new name for an existing class/struct/enum |
-| Function Alias | Creates a new name for an existing function |
-| @deprecated | Marks an item as deprecated with optional message |
-| Suggestion | Non-deprecated alternative suggested in warnings |
-
-## Behavior
-
-- Aliases create direct mappings, not new types
-- Deprecated items produce warnings when used
-- Warnings include suggestions for non-deprecated alternatives
-- Alias chains are resolved correctly (A -> B -> C)
-
-## Related Specifications
-
-- [Type Alias](type_alias_spec.spl) - Original `type` keyword alias
-
-## Implementation Notes
-
-The alias feature is implemented at the parser and HIR lowering levels.
-Deprecation warnings are collected during lowering and reported after compilation.
+End-to-end executable specification for:
+1. Class/type alias: `alias NewName = OldName` and `type NewName = OldName`
+2. Function alias: `fn new_name = old_name` (top-level and impl method aliases)
+3. `@deprecated` decorator warnings on aliases
+4. Cycle detection, missing targets, duplicate detection, visibility, generics,
+   and syntax error diagnostics.
 """
 
-# ============================================================================
-# Test Group 1: Type Alias Parsing
-# ============================================================================
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend_types.{BackendResult, Value}
 
-fn _has(source: text, needle: text) -> bool:
-    source.contains(needle)
-
-fn _has_all2(source: text, a: text, b: text) -> bool:
-    _has(source, a) and _has(source, b)
-
-fn _has_all3(source: text, a: text, b: text, c: text) -> bool:
-    _has(source, a) and _has(source, b) and _has(source, c)
-
-
-describe "Type Alias Parsing":
-    # @manual scenario evidence
-    # ## Basic Type Alias
-    #
-    # Verifies that `alias NewName = OldName` syntax is parsed correctly.
-
-    it "parses simple type alias":
-        # @req REQ-SSPEC-SYSTEM
-        step("parses simple type alias")
-        # The parser should accept: alias Point2D = Point
-        val source = "alias Point2D = Point"
-        expect(_has_all3(source, "alias", "Point2D", "Point")).to_equal(true)
-
-    it "parses type alias with uppercase names":
-        # @req REQ-SSPEC-SYSTEM
-        step("parses type alias with uppercase names")
-        # Aliases should use PascalCase names
-        val source = "alias Optional = Option"
-        expect(_has_all3(source, "alias", "Optional", "Option")).to_equal(true)
-
+fn compile_and_run_alias(src: text, fname: text) -> (text, i64, text, text):
+    val parsed = parse_and_build_module_checked_reference_v1(src, fname)
+    if parsed.is_err():
+        return ("PARSE_ERR", 0, parsed.unwrap_err(), "")
+    val mod_ = parsed.unwrap()
+    var mods: Dict<text, ParserModule> = {}
+    mods["entry"] = mod_
+    val surfaces = module_surfaces_from_modules(mods, [SourceFile(path: fname, content: src, module_name: "entry")]).unwrap()
+    var lowering = hirlowering_for_module(fname, surfaces)
+    val hir = lowering.lower_module(mod_)
+    val warn_text = lowering.warnings.join(" | ")
+    if lowering.errors.len() > 0:
+        return ("HIR_ERR", lowering.warnings.len(), lowering.diagnostic_messages.join(" | "), warn_text)
+    val interp = InterpreterBackendImpl.with_program_args([])
+    var hir_mods: Dict<text, HirModule> = {}
+    hir_mods[hir.name] = hir
+    match interp.interpret_verified_hir_module_with_live_providers(hir, hir_mods):
+        case Ok(BackendResult.Value(Value.Int(n))): ("OK", lowering.warnings.len(), n.to_text(), warn_text)
+        case Ok(BackendResult.Value(Value.String(s))): ("OK", lowering.warnings.len(), s, warn_text)
+        case Ok(_): ("OK", lowering.warnings.len(), "unit", warn_text)
+        case Err(e): ("RUNTIME_ERR", lowering.warnings.len(), e.message, warn_text)
 
 # ============================================================================
-# Test Group 2: Function Alias Parsing
+# Test Group 1: Class & Type Alias Execution
 # ============================================================================
 
-describe "Function Alias Parsing":
-    # ## Function Alias
-    #
-    # Verifies that `fn new_name = old_name` syntax is parsed correctly.
-
-    it "parses function alias":
+describe "Class and Type Alias Execution":
+    it "resolves simple class alias in type, constructor, and static method positions":
         # @req REQ-SSPEC-SYSTEM
-        step("parses function alias")
-        # The parser should accept: fn println = print
-        val source = "fn println = print"
-        expect(_has_all3(source, "fn", "println", "print")).to_equal(true)
-
-    it "parses function alias with lowercase names":
-        # @req REQ-SSPEC-SYSTEM
-        step("parses function alias with lowercase names")
-        # Function aliases should use snake_case names
-        val source = "fn each = iter"
-        expect(_has_all3(source, "fn", "each", "iter")).to_equal(true)
-
-
-# ============================================================================
-# Test Group 3: Deprecation Decorator
-# ============================================================================
-
-describe "Deprecation Decorator":
-    # ## @deprecated Decorator
-    #
-    # Verifies that @deprecated decorator is recognized and applied.
-
-    it "parses deprecated decorator without message":
-        # @req REQ-SSPEC-SYSTEM
-        step("parses deprecated decorator without message")
-        val source = "@deprecated\nalias OldPoint = Point"
-        expect(_has_all3(source, "@deprecated", "OldPoint", "Point")).to_equal(true)
-
-    it "parses deprecated decorator with message":
-        # @req REQ-SSPEC-SYSTEM
-        step("parses deprecated decorator with message")
-        val source = "@deprecated(\"Use NewPoint instead\")\nalias OldPoint = Point"
-        expect(_has_all3(source, "@deprecated", "Use NewPoint instead", "OldPoint")).to_equal(true)
-
-
-# ============================================================================
-# Test Group 4: Alias Resolution
-# ============================================================================
-
-describe "Alias Resolution":
-    # ## Alias Resolution
-    #
-    # Verifies that aliases are resolved correctly during lowering.
-
-    it "resolves type alias to original type":
-        # @req REQ-SSPEC-SYSTEM
-        step("resolves type alias to original type")
-        # alias Point2D = Point should resolve Point2D to Point
-        val source = "alias Point2D = Point"
-        expect(_has_all2(source, "Point2D", "Point")).to_equal(true)
-
-    it "resolves function alias to original function":
-        # @req REQ-SSPEC-SYSTEM
-        step("resolves function alias to original function")
-        # fn println = print should make println call print
-        val source = "fn println = print"
-        expect(_has_all2(source, "println", "print")).to_equal(true)
-
-    it "resolves chained aliases":
-        # @req REQ-SSPEC-SYSTEM
-        step("resolves chained aliases")
-        # A -> B -> C should resolve A to C
-        val source = "alias A = B\nalias B = C"
-        expect(_has_all3(source, "A", "B", "C")).to_equal(true)
-
-
-# ============================================================================
-# Test Group 5: Deprecation Warnings
-# ============================================================================
-
-describe "Deprecation Warnings":
-    # ## Deprecation Warning Generation
-    #
-    # Verifies that deprecation warnings are generated when deprecated items are used.
-
-    it "generates warning for deprecated function usage":
-        # @req REQ-SSPEC-SYSTEM
-        step("generates warning for deprecated function usage")
-        # Using a deprecated function should generate a warning
-        val source = "@deprecated\nfn old_func(): 1\nval used = old_func()"
-        expect(_has_all3(source, "@deprecated", "old_func", "used")).to_equal(true)
-
-    it "includes deprecation message in warning":
-        # @req REQ-SSPEC-SYSTEM
-        step("includes deprecation message in warning")
-        # Warning should include the message from @deprecated("...")
-        val source = "@deprecated(\"Use new_func instead\")\nfn old_func(): 1"
-        expect(_has_all2(source, "@deprecated", "Use new_func instead")).to_equal(true)
-
-    it "suggests non-deprecated alternative":
-        # @req REQ-SSPEC-SYSTEM
-        step("suggests non-deprecated alternative")
-        # Warning should suggest a non-deprecated alias
-        val source = "@deprecated(\"Use new_func instead\")\nfn old_func(): 1\nfn new_func(): 1"
-        expect(_has_all3(source, "old_func", "new_func", "Use new_func instead")).to_equal(true)
-
-
-# ============================================================================
-# Test Group 6: Integration Examples
-# ============================================================================
-
-describe "Alias Integration":
-    # ## Real-World Usage
-    #
-    # Tests for practical alias scenarios.
-
-    it "supports library migration pattern":
-        # @req REQ-SSPEC-SYSTEM
-        step("supports library migration pattern")
-        # Old API marked deprecated, new API as alias
-        # @deprecated("Use newFunc instead")
-        # fn oldFunc = implementation
-        # fn newFunc = oldFunc  # Non-deprecated alias
-        val source = "@deprecated(\"Use newFunc instead\")\nfn oldFunc = implementation\nfn newFunc = oldFunc"
-        expect(_has_all3(source, "oldFunc", "newFunc", "implementation")).to_equal(true)
-
-    it "supports method aliasing in impl blocks":
-        # @req REQ-SSPEC-SYSTEM
-        step("supports method aliasing in impl blocks")
-        # impl List:
-        #     fn each = iter
-        #     fn forEach = each
-        val source = "impl List:\n    fn each = iter\n    fn forEach = each"
-        expect(_has_all3(source, "impl List:", "fn each = iter", "fn forEach = each")).to_equal(true)
-
-
-# ============================================================================
-# Test Group 7: Type Alias Edge Cases
-# ============================================================================
-
-describe "Type Alias Edge Cases":
-    # ## Type Alias Edge Cases
-    #
-    # Tests for boundary conditions and error handling in type aliases.
-
-    it "rejects self-referential alias":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects self-referential alias")
-        # alias Foo = Foo should be an error
-        # This would create an infinite loop in resolution
-        val source = "alias Foo = Foo"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects alias to non-existent type":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects alias to non-existent type")
-        # alias NewType = NonExistent should error
-        val source = "alias NewType = NonExistent"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects duplicate alias names":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects duplicate alias names")
-        # Defining the same alias twice should error
-        val source = """
-alias Point2D = Point
-alias Point2D = Vector
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "allows alias with same name as original in different scope":
-        # @req REQ-SSPEC-SYSTEM
-        step("allows alias with same name as original in different scope")
-        # This is a valid shadowing scenario
-        val source = """
-struct Point:
+        step("resolves simple class alias in type, constructor, and static method positions")
+        val src = """struct Point:
     x: i64
     y: i64
 
-fn test():
-    alias Point = OtherPoint
+impl Point:
+    static fn origin() -> Point:
+        Point(x: 10, y: 12)
+
+alias Point2D = Point
+
+fn main() -> i64:
+    val p: Point2D = Point2D(x: 15, y: 5)
+    val o = Point2D.origin()
+    p.x + p.y + o.x + o.y
 """
-        expect(source.len()).to_be_greater_than(0)
+        val (status, _, result, _) = compile_and_run_alias(src, "ad_class_basic.spl")
+        expect(status).to_equal("OK")
+        expect(result).to_equal("42")
 
-    it "handles alias to generic type":
+    it "resolves bare generic class alias Optional = Option with type arguments":
         # @req REQ-SSPEC-SYSTEM
-        step("handles alias to generic type")
-        # alias IntList = List<Int>
-        val source = "alias IntList = List<Int>"
-        expect(source.len()).to_be_greater_than(0)
+        step("resolves bare generic class alias Optional = Option with type arguments")
+        val src = """alias Optional = Option
 
-    it "handles alias with visibility modifier":
+fn main() -> i64:
+    val x: Optional<i64> = Some(42)
+    x.unwrap()
+"""
+        val (status, _, result, _) = compile_and_run_alias(src, "ad_optional.spl")
+        expect(status).to_equal("OK")
+        expect(result).to_equal("42")
+
+    it "handles pub alias and instantiated generic alias":
         # @req REQ-SSPEC-SYSTEM
-        step("handles alias with visibility modifier")
-        # pub alias PublicPoint = Point
-        val source = "pub alias PublicPoint = Point"
-        expect(source.len()).to_be_greater_than(0)
-# Test Group 8: Function Alias Edge Cases
+        step("handles pub alias and instantiated generic alias")
+        val src = """struct Box<T>:
+    value: T
+
+pub alias IntBox = Box<i64>
+alias GenericBox<U> = Box<U>
+
+fn main() -> i64:
+    val a: IntBox = IntBox(value: 20)
+    val b: GenericBox<i64> = Box(value: 22)
+    a.value + b.value
+"""
+        val (status, _, result, _) = compile_and_run_alias(src, "ad_generic_pub.spl")
+        expect(status).to_equal("OK")
+        expect(result).to_equal("42")
+
+# ============================================================================
+# Test Group 2: Function Alias Execution
 # ============================================================================
 
-describe "Function Alias Edge Cases":
-    # ## Function Alias Edge Cases
-    #
-    # Tests for boundary conditions and error handling in function aliases.
-
-    it "rejects self-referential function alias":
+describe "Function Alias Execution":
+    it "executes top-level and chained function aliases":
         # @req REQ-SSPEC-SYSTEM
-        step("rejects self-referential function alias")
-        # fn foo = foo should be an error
-        val source = "fn foo = foo"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects alias to non-existent function":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects alias to non-existent function")
-        # fn newFunc = nonExistent should error
-        val source = "fn newFunc = nonExistent"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects duplicate function alias names":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects duplicate function alias names")
-        # Defining the same function alias twice should error
-        val source = """
-fn println = print
-fn println = debug_print
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects alias conflicting with existing function":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects alias conflicting with existing function")
-        # Cannot create alias with same name as existing function
-        val source = """
-fn existing():
-    42
-
-fn existing = other_func
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "allows function alias with visibility modifier":
-        # @req REQ-SSPEC-SYSTEM
-        step("allows function alias with visibility modifier")
-        # pub fn println = print
-        val source = "pub fn println = print"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles alias to method in impl block":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles alias to method in impl block")
-        # Method aliases within impl blocks
-        val source = """
-impl MyClass:
-    fn new_method = old_method
-"""
-        expect(source.len()).to_be_greater_than(0)
-# Test Group 9: Deprecation Edge Cases
-# ============================================================================
-
-describe "Deprecation Edge Cases":
-    # ## Deprecation Edge Cases
-    #
-    # Tests for boundary conditions in deprecation handling.
-
-    it "handles empty deprecation message":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles empty deprecation message")
-        # @deprecated("") should still work
-        val source = "@deprecated(\"\")\nfn old_func(): 42"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles deprecation with special characters in message":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles deprecation with special characters in message")
-        # Message with quotes, newlines, etc.
-        val source = "@deprecated(\"Use 'new_func' instead\\nSee docs.\")\nfn old_func(): 42"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles deprecated alias pointing to deprecated function":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles deprecated alias pointing to deprecated function")
-        # Both the alias and target are deprecated
-        val source = """
-@deprecated("Use new_impl instead")
-fn old_impl():
-    42
-
-@deprecated("Use new_func instead")
-fn old_func = old_impl
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles non-deprecated alias to deprecated function":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles non-deprecated alias to deprecated function")
-        # Alias is not deprecated but target is
-        # Should this warn? Implementation decision.
-        val source = """
-@deprecated("Internal use only")
-fn internal_impl():
-    42
-
-fn public_api = internal_impl
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles multiple decorators with deprecated":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles multiple decorators with deprecated")
-        # @deprecated combined with other decorators
-        val source = """
-@deprecated("Use v2 instead")
-@pure
-fn old_pure_func():
-    42
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles deprecation on type alias":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles deprecation on type alias")
-        # Type aliases can also be deprecated
-        val source = """
-@deprecated("Use NewPoint instead")
-alias OldPoint = Point
-"""
-        expect(source.len()).to_be_greater_than(0)
-# Test Group 10: Alias Chain Edge Cases
-# ============================================================================
-
-describe "Alias Chain Edge Cases":
-    # ## Alias Chain Edge Cases
-    #
-    # Tests for complex alias resolution scenarios.
-
-    it "rejects circular alias chain":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects circular alias chain")
-        # A -> B -> A should be detected and rejected
-        val source = """
-alias A = B
-alias B = A
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects longer circular alias chain":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects longer circular alias chain")
-        # A -> B -> C -> A should be detected
-        val source = """
-alias A = B
-alias B = C
-alias C = A
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles deep alias chain":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles deep alias chain")
-        # A -> B -> C -> D -> E (5 levels) should work
-        val source = """
-struct Base:
-    x: i64
-
-alias Level1 = Base
-alias Level2 = Level1
-alias Level3 = Level2
-alias Level4 = Level3
-alias Level5 = Level4
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "resolves alias chain with deprecation in middle":
-        # @req REQ-SSPEC-SYSTEM
-        step("resolves alias chain with deprecation in middle")
-        # A (ok) -> B (deprecated) -> C (ok)
-        val source = """
-struct Original:
-    x: i64
-
-@deprecated("Use Latest instead")
-alias Middle = Original
-
-alias Latest = Middle
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles function alias chain":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles function alias chain")
-        # fn a = b, fn b = c, fn c = impl
-        val source = """
-fn base_impl():
-    42
+        step("executes top-level and chained function aliases")
+        val src = """fn base_impl(n: i64) -> i64:
+    n + 1
 
 fn level1 = base_impl
 fn level2 = level1
-fn level3 = level2
+pub fn level3 = level2
+
+fn main() -> i64:
+    level3(41)
 """
-        expect(source.len()).to_be_greater_than(0)
-# Test Group 11: Syntax Error Edge Cases
-# ============================================================================
+        val (status, _, result, _) = compile_and_run_alias(src, "ad_fn_chain.spl")
+        expect(status).to_equal("OK")
+        expect(result).to_equal("42")
 
-describe "Alias Syntax Error Cases":
-    # ## Syntax Error Cases
-    #
-    # Tests for proper error handling of malformed alias syntax.
-
-    it "rejects alias without equals sign":
+    it "executes method aliases inside impl blocks":
         # @req REQ-SSPEC-SYSTEM
-        step("rejects alias without equals sign")
-        # alias NewName OldName (missing =)
-        val source = "alias NewName OldName"
-        expect(source.len()).to_be_greater_than(0)
+        step("executes method aliases inside impl blocks")
+        val src = """struct Acc:
+    v: i64
 
-    it "rejects alias without target":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects alias without target")
-        # alias NewName = (missing target)
-        val source = "alias NewName ="
-        expect(source.len()).to_be_greater_than(0)
+impl Acc:
+    fn iter() -> i64:
+        self.v
+    fn each = iter
+    fn for_each = each
 
-    it "rejects alias without name":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects alias without name")
-        # alias = OldName (missing name)
-        val source = "alias = OldName"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects function alias without target":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects function alias without target")
-        # fn newName = (missing target)
-        val source = "fn newName ="
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects alias with invalid identifier":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects alias with invalid identifier")
-        # alias 123Invalid = Valid (invalid name)
-        val source = "alias 123Invalid = Valid"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects alias keyword as variable name":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects alias keyword as variable name")
-        # val alias = 42 should be parse error (alias is keyword)
-        val source = "val alias_ = 42"  # Using alias_ since alias is keyword
-        expect(source.len()).to_be_greater_than(0)
-# Test Group 12: Cross-Module Alias Cases
-# ============================================================================
-
-describe "Cross-Module Alias Cases":
-    # ## Cross-Module Alias Cases
-    #
-    # Tests for aliases that reference items from other modules.
-
-    it "handles alias to imported type":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles alias to imported type")
-        # Alias to a type from another module
-        val source = """
-use std.collections.List
-
-alias MyList = List
+fn main() -> i64:
+    val a = Acc(v: 21)
+    a.each() + a.for_each()
 """
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles alias to qualified type":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles alias to qualified type")
-        # Alias using fully qualified name
-        val source = "alias MyList = std.collections.List"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles exported alias":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles exported alias")
-        # pub alias should be visible to importing modules
-        val source = """
-pub alias PublicAlias = InternalType
-
-struct InternalType:
-    x: i64
-"""
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles re-exporting via alias":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles re-exporting via alias")
-        # Common pattern: re-export under different name
-        val source = """
-use external.TheirType
-
-pub alias OurType = TheirType
-"""
-        expect(source.len()).to_be_greater_than(0)
-# Test Group 13: Alias with Generics Edge Cases
-# ============================================================================
-
-describe "Alias with Generics Edge Cases":
-    # ## Alias with Generics
-    #
-    # Tests for aliases involving generic types.
-
-    it "handles alias to partially applied generic":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles alias to partially applied generic")
-        # alias StringMap<V> = Map<String, V>
-        val source = "alias StringMap<V> = Map<String, V>"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles alias to fully applied generic":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles alias to fully applied generic")
-        # alias IntList = List<Int>
-        val source = "alias IntList = List<Int>"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles alias preserving all type parameters":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles alias preserving all type parameters")
-        # alias MyMap<K, V> = Map<K, V>
-        val source = "alias MyMap<K, V> = Map<K, V>"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "handles nested generic alias":
-        # @req REQ-SSPEC-SYSTEM
-        step("handles nested generic alias")
-        # alias NestedList<T> = List<List<T>>
-        val source = "alias NestedList<T> = List<List<T>>"
-        expect(source.len()).to_be_greater_than(0)
-
-    it "rejects alias with mismatched type parameters":
-        # @req REQ-SSPEC-SYSTEM
-        step("rejects alias with mismatched type parameters")
-        # alias Bad<T, U> = List<T> (U unused - may warn or error)
-        val source = "alias Bad<T, U> = List<T>"
-        expect(source.len()).to_be_greater_than(0)
-
+        val (status, _, result, _) = compile_and_run_alias(src, "ad_method_alias.spl")
+        expect(status).to_equal("OK")
+        expect(result).to_equal("42")
 
 # ============================================================================
-# Test Group 14: Deprecation Suggestion Edge Cases
+# Test Group 3: Deprecation Warnings & Migration Pattern
 # ============================================================================
 
-describe "Deprecation Suggestion Edge Cases":
-    # ## Deprecation Suggestion Logic
-    #
-    # Tests for the suggestion algorithm when deprecated items are used.
-
-    it "suggests non-deprecated alias when available":
+describe "Deprecation Warnings":
+    it "emits warning with message for @deprecated function alias and runs non-deprecated alias cleanly":
         # @req REQ-SSPEC-SYSTEM
-        step("suggests non-deprecated alias when available")
-        # Using deprecated A should suggest non-deprecated B
-        val source = """
-fn impl():
-    42
+        step("emits warning with message for @deprecated function alias")
+        val src = """fn implementation(x: i64) -> i64:
+    x * 2
 
 @deprecated("Use new_func instead")
-fn old_func = impl
+fn old_func = implementation
 
-fn new_func = impl
+fn new_func = old_func
+
+fn main() -> i64:
+    old_func(10) + new_func(11)
 """
-        # Calling old_func should suggest new_func
-        expect(source.len()).to_be_greater_than(0)
+        val (status, warns, result, warn_text) = compile_and_run_alias(src, "ad_dep_fn.spl")
+        expect(status).to_equal("OK")
+        expect(result).to_equal("42")
+        expect(warns).to_be_greater_than(0)
+        expect(warn_text).to_contain("old_func")
+        expect(warn_text).to_contain("Use new_func instead")
 
-    it "suggests original when all aliases are deprecated":
+    it "emits warning for @deprecated class alias without message and with message":
         # @req REQ-SSPEC-SYSTEM
-        step("suggests original when all aliases are deprecated")
-        # If all aliases are deprecated, suggest the original
-        val source = """
-fn original():
-    42
+        step("emits warning for @deprecated class alias")
+        val src = """struct Point:
+    x: i64
 
-@deprecated
-fn alias1 = original
+@deprecated("Use NewPoint instead")
+alias OldPoint = Point
 
-@deprecated
-fn alias2 = original
+alias NewPoint = Point
+
+fn main() -> i64:
+    val a: OldPoint = OldPoint(x: 20)
+    val b: NewPoint = NewPoint(x: 22)
+    a.x + b.x
 """
-        # Using alias1 should suggest original
-        expect(source.len()).to_be_greater_than(0)
+        val (status, warns, result, warn_text) = compile_and_run_alias(src, "ad_dep_class.spl")
+        expect(status).to_equal("OK")
+        expect(result).to_equal("42")
+        expect(warns).to_be_greater_than(0)
+        expect(warn_text).to_contain("OldPoint")
+        expect(warn_text).to_contain("Use NewPoint instead")
 
-    it "handles suggestion when original is also deprecated":
+# ============================================================================
+# Test Group 4: Cycle, Missing Target, Duplicate, and Syntax Error Diagnostics
+# ============================================================================
+
+describe "Alias Error Handling":
+    it "rejects self-referential and circular class aliases":
         # @req REQ-SSPEC-SYSTEM
-        step("handles suggestion when original is also deprecated")
-        # Edge case: original deprecated, alias not deprecated
-        val source = """
-@deprecated("Internal - use public_api instead")
-fn internal_impl():
-    42
+        step("rejects self-referential and circular class aliases")
+        val (s1, _, d1, _) = compile_and_run_alias("alias Foo = Foo\nfn f(x: Foo) -> i64:\n    0\n", "ad_self_class.spl")
+        expect(s1).to_equal("HIR_ERR")
+        expect(d1).to_contain("cyclic type alias")
 
-fn public_api = internal_impl
-"""
-        expect(source.len()).to_be_greater_than(0)
+        val (s2, _, d2, _) = compile_and_run_alias("alias A = B\nalias B = C\nalias C = A\nfn f(x: A) -> i64:\n    0\n", "ad_tri_class.spl")
+        expect(s2).to_equal("HIR_ERR")
+        expect(d2).to_contain("cyclic type alias")
 
-    it "does not suggest itself":
+    it "rejects self-referential, circular, missing-target, and conflicting function aliases":
         # @req REQ-SSPEC-SYSTEM
-        step("does not suggest itself")
-        # Suggestion should never be the same as the deprecated item
-        val source = """
-@deprecated("This is deprecated")
-fn old_func():
-    42
-"""
-        # Using old_func should not suggest old_func
-        expect(source.len()).to_be_greater_than(0)
+        step("rejects invalid function aliases")
+        val (s1, _, d1, _) = compile_and_run_alias("fn foo = foo\nfn main() -> i64:\n    0\n", "ad_self_fn.spl")
+        expect(s1).to_equal("PARSE_ERR")
+        expect(d1).to_contain("cyclic function alias")
+
+        val (s2, _, d2, _) = compile_and_run_alias("fn new_fn = non_existent\nfn main() -> i64:\n    0\n", "ad_miss_fn.spl")
+        expect(s2).to_equal("HIR_ERR")
+        expect(d2).to_contain("unresolved function alias target")
+
+        val (s3, _, d3, _) = compile_and_run_alias("fn existing() -> i64:\n    1\nfn other() -> i64:\n    2\nfn existing = other\n", "ad_conflict_fn.spl")
+        expect(s3).to_equal("PARSE_ERR")
+        expect(d3).to_contain("conflicts with existing function")
+
+    it "rejects malformed alias syntax and preserves alias as a local variable name":
+        # @req REQ-SSPEC-SYSTEM
+        step("rejects malformed alias syntax")
+        val (s1, _, _, _) = compile_and_run_alias("alias NewName OldName\n", "ad_no_eq.spl")
+        expect(s1).to_equal("PARSE_ERR")
+
+        val (s2, _, _, _) = compile_and_run_alias("alias NewName =\n", "ad_no_rhs.spl")
+        expect(s2).to_equal("PARSE_ERR")
+
+        val (s3, _, _, _) = compile_and_run_alias("fn new_name =\n", "ad_fn_no_rhs.spl")
+        expect(s3).to_equal("PARSE_ERR")
+
+        val (s4, _, r4, _) = compile_and_run_alias("fn main() -> i64:\n    val alias = 42\n    alias\n", "ad_var_ok.spl")
+        expect(s4).to_equal("OK")
+        expect(r4).to_equal("42")

@@ -37,7 +37,10 @@ value() { sed -n "s/^$1=//p" "$2" | head -n 1; }
 
 # Source only the consumer's declarations. This executes the production
 # validator without starting a phase build or running any compiler artifact.
-sed '/^phase=""/,$d' "$phase_verifier" >"$tmp/consumer-functions.sh"
+# Its helpers are located from $0, which is this test when sourced, so bind them
+# to the verifier's own directory.
+verifier_dir=$(CDPATH= cd -- "$(dirname -- "$phase_verifier")" && pwd -P)
+sed -e '/^phase=""/,$d' -e 's|\$(dirname -- "\$0")|$verifier_dir|g' "$phase_verifier" >"$tmp/consumer-functions.sh"
 . "$tmp/consumer-functions.sh"
 
 mkdir -p "$tmp/admitted" "$tmp/windows/deps" "$tmp/posix/deps"
@@ -113,7 +116,8 @@ $tool verify "$windows_capsule"
 consumer_accepts "$windows_capsule" || fail 'canonical v2 Windows producer-to-consumer roundtrip failed'
 
 # Convert a canonical v2 POSIX fixture into the legacy v1 representation. Its
-# identity deliberately excludes the v2 layout discriminator.
+# identity deliberately excludes the v2 layout discriminator, and v1 predates
+# the dynamic runtime and Cocoa fields, which the identity hashes when present.
 make_v1_posix() {
   capsule=$(fresh_posix "$1")
   thaw "$capsule"
@@ -125,7 +129,7 @@ make_v1_posix() {
   backfill_sha=$(value backfill_sha256 "$capsule/simple.inputs.sha256")
   identity=$(printf '%s\n' "$compiler_sha" "$native_sha" "$hosted_receipt_sha" "$stamp_sha" "$backfill_sha" | sha256sum | awk '{print $1}')
   sed -e 's/^schema=.*/schema=simple-phase2-runtime-capsule-v1/' \
-    -e '/^artifact_layout=/d' \
+    -e '/^artifact_layout=/d' -e '/^dynamic_runtime_sha256=/d' -e '/^cocoa_/d' \
     -e "s/^capsule_identity_sha256=.*/capsule_identity_sha256=$identity/" \
     "$receipt" >"$tmp/receipt.new"
   mv "$tmp/receipt.new" "$receipt"

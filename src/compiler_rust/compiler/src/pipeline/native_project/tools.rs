@@ -31,27 +31,19 @@ pub(crate) struct StaleRuntimeArchive {
     pub(crate) newest_source_modified: std::time::SystemTime,
 }
 
-/// Compare `archive`'s mtime against the newest mtime among every
-/// `src/runtime/*.c` and `*.h` file. Returns `Some` (naming the offending
-/// source) when the archive predates a runtime source file it should have
-/// been rebuilt from -- i.e. the archive is stale. Returns `None` when the
-/// archive is at least as new as every source file, or when either mtime is
-/// unreadable (fail-open only on I/O errors, not on staleness itself).
-fn stale_runtime_source(archive: &Path) -> Option<StaleRuntimeArchive> {
+/// Compare `archive`'s mtime against the newest mtime among every `.c` and `.h`
+/// file under `runtime_root` (recursively) plus `CORE_C_OUTSIDE_HEADERS`.
+/// Returns `Some` (naming the offending source) when the archive predates a
+/// runtime source file it should have been rebuilt from -- i.e. the archive is
+/// stale. Returns `None` when the archive is at least as new as every readable
+/// source file, or when the archive mtime or runtime directory is unreadable
+/// (fail-open only on I/O errors, not on staleness itself).
+fn stale_runtime_source_in_root(archive: &Path, runtime_root: &Path) -> Option<StaleRuntimeArchive> {
     let archive_modified = archive.metadata().and_then(|meta| meta.modified()).ok()?;
-    let runtime_root = find_core_c_runtime_source_root()?;
-    let entries = std::fs::read_dir(&runtime_root).ok()?;
+    let files = collect_core_c_runtime_tree_files(runtime_root)?;
 
     let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_source = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext == "c" || ext == "h");
-        if !is_source {
-            continue;
-        }
+    for (_name, path) in files {
         let Ok(modified) = path.metadata().and_then(|meta| meta.modified()) else {
             continue;
         };
@@ -70,6 +62,39 @@ fn stale_runtime_source(archive: &Path) -> Option<StaleRuntimeArchive> {
     } else {
         None
     }
+}
+
+fn stale_runtime_source(archive: &Path) -> Option<StaleRuntimeArchive> {
+    let runtime_root = find_core_c_runtime_source_root()?;
+    stale_runtime_source_in_root(archive, &runtime_root)
+}
+
+fn runtime_archive_fingerprint_path(archive: &Path) -> PathBuf {
+    let mut path = archive.as_os_str().to_os_string();
+    path.push(".inputs.fingerprint");
+    PathBuf::from(path)
+}
+
+/// Compare the tree digest recorded in `<archive>.inputs.fingerprint` against
+/// the live `runtime_tree_fingerprint(runtime_root)`. Returns
+/// `Some((recorded_tree, current_tree))` when they differ; returns `None` when
+/// the sidecar is unreadable/absent (defer to mtime check), malformed, or
+/// matches the current tree.
+fn stale_runtime_fingerprint_in_root(archive: &Path, runtime_root: &Path) -> Option<(String, String)> {
+    let content = std::fs::read_to_string(runtime_archive_fingerprint_path(archive)).ok()?;
+    let first_field = content.trim().split(';').next()?;
+    let (_, stored_tree) = first_field.split_once('-')?;
+    let current_tree = runtime_tree_fingerprint(runtime_root)?;
+    if stored_tree != current_tree {
+        Some((stored_tree.to_string(), current_tree))
+    } else {
+        None
+    }
+}
+
+fn stale_runtime_fingerprint(archive: &Path) -> Option<(String, String)> {
+    let runtime_root = find_core_c_runtime_source_root()?;
+    stale_runtime_fingerprint_in_root(archive, &runtime_root)
 }
 
 pub(crate) fn runtime_inputs_fingerprint(runtime_root: &Path, inputs: &[&str]) -> Option<String> {
@@ -96,6 +121,78 @@ pub(crate) fn runtime_inputs_fingerprint(runtime_root: &Path, inputs: &[&str]) -
         for byte in bytes {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    Some(format!("{hash:016x}-{}", runtime_tree_fingerprint(runtime_root)?))
+}
+
+/// Headers outside the runtime directory that core-C sources include by a
+/// relative path (`runtime_backend_plugin.c`).
+const CORE_C_OUTSIDE_HEADERS: [&str; 2] = [
+    "../compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h",
+    "../compiler/70.backend/backend_plugin/abi/simple_llvm_ir_object_v1.h",
+];
+
+/// Collect every `.c` and `.h` file recursively below `runtime_root` plus
+/// `CORE_C_OUTSIDE_HEADERS`, sorted deterministically by relative name.
+fn collect_core_c_runtime_tree_files(runtime_root: &Path) -> Option<Vec<(String, PathBuf)>> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut pending = vec![(String::new(), runtime_root.to_path_buf())];
+    while let Some((prefix, dir)) = pending.pop() {
+        let unreadable =
+            |e: std::io::Error| eprintln!("native-build: core-C runtime directory {} unreadable: {e}", dir.display());
+        for entry in std::fs::read_dir(&dir).map_err(unreadable).ok()? {
+            let entry = entry.map_err(unreadable).ok()?;
+            let path = entry.path();
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if path.is_dir() {
+                pending.push((format!("{name}/"), path));
+            } else if name.ends_with(".c") || name.ends_with(".h") {
+                files.push((name, path));
+            }
+        }
+    }
+    files.extend(
+        CORE_C_OUTSIDE_HEADERS
+            .iter()
+            .map(|header| (header.to_string(), runtime_root.join(header))),
+    );
+    files.sort();
+    Some(files)
+}
+
+/// Digest of every `.c` and `.h` file below `runtime_root`, plus the headers
+/// outside it. The listed inputs name what is compiled; what those sources
+/// include is not listed, so this is part of `runtime_inputs_fingerprint`.
+/// A file that cannot be read (an editor's dangling lock link, a file removed
+/// during the walk) is hashed as missing: listed inputs fail in the caller.
+fn runtime_tree_fingerprint(runtime_root: &Path) -> Option<String> {
+    let files = collect_core_c_runtime_tree_files(runtime_root)?;
+
+    // FNV-1a over eight bytes at a time (the tree is 14 MB, hashed on each
+    // build). A multiplication carries a difference only to higher bits, so
+    // the high half is folded down after each one; without that, two edits in
+    // the last byte of two words could cancel.
+    let mut hash = 0xcbf29ce484222325_u64;
+    let mut add = |bytes: &[u8]| {
+        let mut words = bytes.chunks_exact(8);
+        for word in &mut words {
+            hash = (hash ^ u64::from_le_bytes(word.try_into().unwrap())).wrapping_mul(0x100000001b3);
+            hash ^= hash >> 32;
+        }
+        for byte in words.remainder() {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+            hash ^= hash >> 32;
+        }
+    };
+    for (name, path) in &files {
+        add(name.as_bytes());
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                add(&(bytes.len() as u64).to_le_bytes());
+                add(&bytes);
+            }
+            Err(_) => add(&u64::MAX.to_le_bytes()),
         }
     }
     Some(format!("{hash:016x}"))
@@ -717,19 +814,29 @@ fn build_c_runtime_library(
         // rt_array_*/rt_value_int owners already in runtime_native.c.
         "runtime_socket_nonblock.c",
         "runtime_retained_private_credential_v1.c",
+        // Privilege drop and dropping spawn (18 rt_privcred_*_v1 and
+        // rt_privspawn_*_v1 functions), self-contained; hosts other than Linux
+        // and FreeBSD get an unsupported status.
+        "runtime_privdrop_v1.c",
+        // The hex pair: weak here, a hosted web server brings its own.
+        "runtime_wire_hex.c",
         "runtime_local_unix_v1.h",
         "runtime_local_unix_transfer_v1.h",
         "runtime_local_unix_bridge_v1.h",
         "runtime_process_tree.h",
         "runtime_retained_private_credential_v1.h",
+        "runtime_privdrop_v1.h",
         "runtime_workspace_storage_v1.h",
         "runtime_value.h",
         "runtime.h",
+        "runtime_aes256_gcm_core_impl.h",
+        "runtime_crypto_sffi_v2_impl.h",
         "runtime_core_intrinsics_impl.h",
         "runtime_shared_parse_cell_private.h",
         "runtime_packed_span.h",
         "runtime_fork.h",
         "runtime_memtrack.h",
+        "runtime_os_random_private.h",
         "runtime_simd_dispatch.h",
         "runtime_thread.h",
         "platform/platform.h",
@@ -1438,11 +1545,148 @@ pub(crate) fn find_simple_core_runtime_library() -> Option<PathBuf> {
                 );
                 continue;
             }
+            if let Some((recorded, current)) = stale_runtime_fingerprint(&path) {
+                eprintln!(
+                    "error: runtime archive fingerprint is STALE: {} recorded tree {recorded}, current tree {current}. \
+                     Rebuild the simple-core runtime archive before linking -- refusing to link a stale archive.",
+                    path.display(),
+                );
+                continue;
+            }
             return Some(path);
         }
     }
 
     None
+}
+
+#[cfg(test)]
+mod stale_runtime_tests {
+    use super::{
+        runtime_archive_fingerprint_path, runtime_tree_fingerprint, stale_runtime_fingerprint_in_root,
+        stale_runtime_source_in_root,
+    };
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    fn write_with_mtime(path: &Path, contents: &[u8], mtime: SystemTime) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, contents).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    #[test]
+    fn stale_runtime_source_detects_newer_top_level_header_and_c_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&archive, b"archive", old);
+        let header = runtime_root.join("top.h");
+        write_with_mtime(&header, b"int h;\n", new);
+        let stale = stale_runtime_source_in_root(&archive, &runtime_root).expect("newer top-level .h must be stale");
+        assert_eq!(stale.newest_source, header);
+
+        write_with_mtime(&header, b"int h;\n", old);
+        let source = runtime_root.join("top.c");
+        write_with_mtime(&source, b"int c;\n", new);
+        let stale = stale_runtime_source_in_root(&archive, &runtime_root).expect("newer top-level .c must be stale");
+        assert_eq!(stale.newest_source, source);
+    }
+
+    #[test]
+    fn stale_runtime_source_detects_newer_nested_header() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&archive, b"archive", old);
+        write_with_mtime(&runtime_root.join("top.c"), b"int c;\n", old);
+        let nested = runtime_root.join("platform/sub.h");
+        write_with_mtime(&nested, b"int sub;\n", new);
+
+        let stale = stale_runtime_source_in_root(&archive, &runtime_root).expect("newer nested header must be stale");
+        assert_eq!(stale.newest_source, nested);
+    }
+
+    #[test]
+    fn stale_runtime_source_detects_newer_outside_header() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&archive, b"archive", old);
+        write_with_mtime(&runtime_root.join("top.c"), b"int c;\n", old);
+        let outside = temp
+            .path()
+            .join("src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h");
+        write_with_mtime(&outside, b"struct abi_v1;\n", new);
+
+        let stale = stale_runtime_source_in_root(&archive, &runtime_root).expect("newer outside header must be stale");
+        assert_eq!(stale.newest_source.file_name(), outside.file_name());
+        assert_eq!(
+            std::fs::canonicalize(&stale.newest_source).unwrap(),
+            std::fs::canonicalize(&outside).unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_runtime_fingerprint_matches_older_sources_returns_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&runtime_root.join("top.c"), b"int c;\n", old);
+        write_with_mtime(&archive, b"archive", new);
+        let tree = runtime_tree_fingerprint(&runtime_root).unwrap();
+        std::fs::write(
+            runtime_archive_fingerprint_path(&archive),
+            format!("0123456789abcdef-{tree};no_rust_array_packing=true;vector_pin=none"),
+        )
+        .unwrap();
+
+        assert!(stale_runtime_source_in_root(&archive, &runtime_root).is_none());
+        assert!(stale_runtime_fingerprint_in_root(&archive, &runtime_root).is_none());
+    }
+
+    #[test]
+    fn stale_runtime_fingerprint_mismatches_older_sources_returns_some() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&runtime_root.join("top.c"), b"int c;\n", old);
+        write_with_mtime(&archive, b"archive", new);
+        let current = runtime_tree_fingerprint(&runtime_root).unwrap();
+        std::fs::write(
+            runtime_archive_fingerprint_path(&archive),
+            "0123456789abcdef-deadbeefdeadbeef;no_rust_array_packing=true;vector_pin=none",
+        )
+        .unwrap();
+
+        assert!(stale_runtime_source_in_root(&archive, &runtime_root).is_none());
+        assert_eq!(
+            stale_runtime_fingerprint_in_root(&archive, &runtime_root),
+            Some(("deadbeefdeadbeef".to_string(), current))
+        );
+    }
 }
 
 /// Spell a path for an external tool's argv. The native-build cache root is
@@ -1905,6 +2149,8 @@ fn find_stage4_nm_tool(target: simple_common::target::Target) -> Option<String> 
 /// record's index unchanged.  LLD then follows the stale index (or crashes on
 /// an out-of-range one).  Resolve the compiler-generated `.weak.*.default.*`
 /// fallback by name and rewrite the aux index before objcopy sees the object.
+/// A weak *reference* (`extern __attribute__((weak))` with no definition) has
+/// an ABSOLUTE zero fallback and goes stale the same way.
 fn repair_coff_weak_fallback_indices(path: &Path) -> Result<(), String> {
     use object::read::coff::{CoffFile, CoffHeader, ImageSymbol};
 
@@ -1933,11 +2179,20 @@ fn repair_coff_weak_fallback_indices(path: &Path) -> Result<(), String> {
         let Ok(name) = symbol.name(strings) else { continue };
         let Ok(name) = std::str::from_utf8(name) else { continue };
         let prefix = format!(".weak.{name}.default.");
-        let matches: Vec<usize> = named
-            .iter()
-            .filter(|(_, candidate, section)| *section > 0 && candidate.starts_with(&prefix))
-            .map(|(candidate_index, _, _)| *candidate_index)
-            .collect();
+        let candidates = |wanted: fn(i32) -> bool| -> Vec<usize> {
+            named
+                .iter()
+                .filter(|(_, candidate, section)| wanted(*section) && candidate.starts_with(&prefix))
+                .map(|(candidate_index, _, _)| *candidate_index)
+                .collect()
+        };
+        // A definition wins over weak references; absolute-zero reference
+        // fallbacks are interchangeable, so any one of them will do.
+        let mut matches = candidates(|section| section > 0);
+        if matches.is_empty() {
+            matches = candidates(|section| section == object::pe::IMAGE_SYM_ABSOLUTE);
+            matches.truncate(1);
+        }
         match matches.as_slice() {
             [fallback] => repairs.push((index.0 + 1, *fallback)),
             [] => {}
@@ -1961,6 +2216,50 @@ fn repair_coff_weak_fallback_indices(path: &Path) -> Result<(), String> {
     }
     std::fs::write(path, bytes)
         .map_err(|err| format!("failed to repair COFF closure {}: {err}", path.display()))
+}
+
+/// Weak references that nothing in the object defines (absolute-zero
+/// fallback). llvm-nm prints them as `W`, but they are not definitions: they
+/// must neither be localized nor counted as capsule globals.
+fn coff_absent_weak_references(path: &Path) -> Result<BTreeSet<String>, String> {
+    use object::read::coff::{CoffFile, CoffHeader, ImageSymbol};
+
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("failed to read COFF object {}: {err}", path.display()))?;
+    let coff: CoffFile<'_> = CoffFile::parse(&*bytes)
+        .map_err(|err| format!("failed to parse COFF object {}: {err}", path.display()))?;
+    let table = coff.coff_symbol_table();
+    let strings = table.strings();
+    let primary_indices: BTreeSet<usize> = table.iter().map(|(index, _)| index.0).collect();
+    let mut absent = BTreeSet::new();
+    for (index, symbol) in table.iter() {
+        if symbol.storage_class() != object::pe::IMAGE_SYM_CLASS_WEAK_EXTERNAL
+            || symbol.section_number() != object::pe::IMAGE_SYM_UNDEFINED
+            || symbol.number_of_aux_symbols() == 0
+        {
+            continue;
+        }
+        let aux = table
+            .get::<object::pe::ImageAuxSymbolWeak>(index, 1)
+            .map_err(|err| format!("invalid COFF WeakExternal aux record: {err}"))?;
+        let fallback_index = aux.weak_default_sym_index.get(object::LittleEndian) as usize;
+        if !primary_indices.contains(&fallback_index) {
+            continue; // diagnosed by the weak-alias passes
+        }
+        let fallback = table
+            .symbol(object::SymbolIndex(fallback_index))
+            .map_err(|err| format!("invalid COFF WeakExternal fallback: {err}"))?;
+        if fallback.section_number() == object::pe::IMAGE_SYM_ABSOLUTE
+            && fallback.value.get(object::LittleEndian) == 0
+        {
+            if let Ok(name) = symbol.name(strings) {
+                if let Ok(name) = std::str::from_utf8(name) {
+                    absent.insert(name.to_string());
+                }
+            }
+        }
+    }
+    Ok(absent)
 }
 
 fn coff_defined_weak_symbols(path: &Path) -> Result<BTreeSet<String>, String> {
@@ -3641,7 +3940,15 @@ fn project_stage4_archive_closure(
         }
 
         reject_partial_link_tombstones(&closure_object, "Stage4 runtime capsule")?;
-        let (closure_defined, closure_undefined) = archive_global_symbols(&closure_object)?;
+        let (mut closure_defined, mut closure_undefined) = archive_global_symbols(&closure_object)?;
+        let absent_weak = if coff_partial {
+            coff_absent_weak_references(&closure_object)?
+        } else {
+            BTreeSet::new()
+        };
+        closure_defined.retain(|symbol, _| !absent_weak.contains(symbol));
+        // Same classification as ELF `w`: an undefined reference, still gated.
+        closure_undefined.extend(absent_weak.iter().cloned());
         for symbol in &requested {
             let count: usize = closure_defined
                 .iter()
@@ -3760,7 +4067,10 @@ fn project_stage4_archive_closure(
             let weak_names = weaken_text.lines().map(str::to_owned).collect();
             super::coff_weak_projection::project(&localized_object, &weak_names)?;
         }
-        let (localized_defined, localized_undefined) = archive_global_symbols(&localized_object)?;
+        let (mut localized_defined, mut localized_undefined) = archive_global_symbols(&localized_object)?;
+        localized_defined.retain(|symbol, _| !absent_weak.contains(symbol));
+        // Same classification as ELF `w`: an undefined reference, still gated.
+        localized_undefined.extend(absent_weak.iter().cloned());
         // LLVM 18 llvm-nm reports GNU objcopy's COFF WeakExternal symbols as
         // strong `T`. Inspect Windows GNU output with the matching GNU reader.
         let stage4_nm = find_stage4_nm_tool(target);
@@ -3852,7 +4162,10 @@ fn project_stage4_archive_closure(
                 member_names.join(", ")
             ));
         }
-        let (output_defined, output_undefined) = archive_global_symbols(&output)?;
+        let (mut output_defined, mut output_undefined) = archive_global_symbols(&output)?;
+        output_defined.retain(|symbol, _| !absent_weak.contains(symbol));
+        // Same classification as ELF `w`: an undefined reference, still gated.
+        output_undefined.extend(absent_weak.iter().cloned());
         if output_defined != localized_defined || output_undefined != localized_undefined {
             return Err("Stage4 runtime capsule symbol table changed while archiving".to_string());
         }
@@ -4928,6 +5241,8 @@ fn is_macos_system_symbol(sym: &str) -> bool {
             | "__tolower"
             | "__toupper"
             | "_NSGetExecutablePath"
+            | "proc_listallpids"
+            | "proc_pidinfo"
             | "_NSGetEnviron"
             | "_NSGetArgc"
             | "_NSGetArgv"
@@ -5473,7 +5788,32 @@ mod llvm_tool_policy_tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    fn coff_absent_weak_references_never_include_definitions() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("mixed.c");
+        let object = directory.path().join("mixed.o");
+        std::fs::write(
+            &source,
+            "extern int absent(void) __attribute__((weak));\n\
+             __attribute__((weak)) int owner(void) { return 1; }\n\
+             int root(void) { return owner() + (absent ? absent() : 0); }\n",
+        )
+        .unwrap();
+        let compile = std::process::Command::new("clang")
+            .args(["--target=x86_64-w64-windows-gnu", "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+        let absent = super::coff_absent_weak_references(&object).unwrap();
+        let defined = super::coff_defined_weak_symbols(&object).unwrap();
+        assert!(absent.contains("absent") && !absent.contains("owner"), "{absent:?}");
+        assert!(defined.contains("owner") && !defined.contains("absent"), "{defined:?}");
+    }
+
+    #[test]
     fn coff_weak_fallback_repair_distinguishes_defined_and_unresolved_aliases() {
         use object::read::coff::{CoffFile, CoffHeader, ImageSymbol};
 
@@ -5532,6 +5872,34 @@ mod llvm_tool_policy_tests {
             .unwrap();
         assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
         assert!(!super::coff_defined_weak_symbols(&unresolved_object)
+            .unwrap()
+            .contains("missing"));
+        assert!(super::coff_absent_weak_references(&unresolved_object)
+            .unwrap()
+            .contains("missing"));
+
+        // Regression: `ld -r` leaves this reference's index stale, and its
+        // fallback is ABSOLUTE rather than section-defined.
+        let mut bytes = std::fs::read(&unresolved_object).unwrap();
+        let coff: CoffFile<'_> = CoffFile::parse(&*bytes).unwrap();
+        let table = coff.coff_symbol_table();
+        let strings = table.strings();
+        let weak_index = table
+            .iter()
+            .find_map(|(index, symbol)| {
+                (symbol.storage_class() == object::pe::IMAGE_SYM_CLASS_WEAK_EXTERNAL
+                    && symbol.name(strings).ok() == Some(b"missing"))
+                .then_some(index.0)
+            })
+            .unwrap();
+        let symbol_offset = coff.coff_header().pointer_to_symbol_table() as usize;
+        drop(coff);
+        let aux_offset = symbol_offset + (weak_index + 1) * object::pe::IMAGE_SIZEOF_SYMBOL;
+        bytes[aux_offset..aux_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&unresolved_object, bytes).unwrap();
+        assert!(super::coff_defined_weak_symbols(&unresolved_object).is_err());
+        super::repair_coff_weak_fallback_indices(&unresolved_object).unwrap();
+        assert!(super::coff_absent_weak_references(&unresolved_object)
             .unwrap()
             .contains("missing"));
     }

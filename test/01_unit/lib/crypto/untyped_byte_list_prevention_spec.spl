@@ -1,0 +1,43 @@
+# @cover src/lib/common/crypto/sha1.spl
+# @cover src/lib/common/crypto/sha256_simd.spl
+# @cover src/lib/common/jwt/sign.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Byte lists that are hashed have an element type
+
+Prevention for `native_untyped_byte_list_wrong_sha1_and_jwt_2026-12-23`. A
+`list` or a bare `[]` that collects bytes holds options or tagged words in a
+native program, and the digest is wrong without a message. The known answers
+are in `test/03_system/compiler/crypto_native_kat_spec.spl`; this spec names
+the line that brings the fault back.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+fn untyped_byte_lines(source: text) -> [text]:
+    """Code lines that push the option of `get`, or declare a byte list
+    without its element type."""
+    var found: [text] = []
+    for line in source.split("\n"):
+        val code = line.trim()
+        val is_comment = code.starts_with("#")
+        val pushes_option = code.contains(".push(") and code.contains(".get(")
+        val bare_list = (code.starts_with("var ") or code.starts_with("val ")) and code.ends_with("= []") and not code.contains(":")
+        val untyped_param = code.contains(": list")
+        if not is_comment and (pushes_option or bare_list or untyped_param):
+            found.push(code)
+    found
+
+describe "Byte lists of the hash modules":
+    it "have an element type and are read by index":
+        step("Search the SHA-1, SHA-256 and JWT signing modules")
+        for path in ["src/lib/common/crypto/sha1.spl", "src/lib/common/crypto/sha256_simd.spl", "src/lib/common/jwt/sign.spl"]:
+            val source = file_read(path)
+            expect(source).to_contain("fn ")
+            expect(untyped_byte_lines(source)).to_equal([])
+
+    it "are found when they have no element type":
+        step("Run the search on a sample with three offences and one comment")
+        val sample = "fn f(d: list):\n    var out = []\n    # out.push(d.get(0))\n    out.push(d.get(i))\n    var ok: [i64] = []\n"
+        expect(untyped_byte_lines(sample)).to_equal(["fn f(d: list):", "var out = []", "out.push(d.get(i))"])

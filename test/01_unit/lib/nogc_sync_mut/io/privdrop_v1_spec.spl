@@ -1,5 +1,6 @@
 use std.spec
 use std.nogc_sync_mut.io.privdrop_v1.{PrivDropStepV1, PrivDropErrorV1, PosixUidV1, PosixGidV1, PosixPidV1, PosixDirFdV1, PrivSpawnSessionV1, PrivCredentialV1, PrivSpawnRequestV1, PrivSpawnJoinV1,
+    PrivDropObservedV1, privdrop_verdict_v1, privdrop_positive_v1, privdrop_done_v1,
     privdrop_lookup_user_v1, privdrop_self_v1, privdrop_spawn_v1, privdrop_error_v1, privdrop_wait_v1}
 
 # Unprivileged contract of the privilege-drop SFFI (Linux/FreeBSD). The
@@ -40,6 +41,49 @@ describe "privdrop_v1 argument validation":
         for leaf in ["a/b", "..", ".", ""]:
             val target = Some(PrivSpawnJoinV1(dir_fd: PosixDirFdV1(value: 0), leaf: leaf))
             expect(step_of(privdrop_spawn_v1(request("/bin/true", [], target)))).to_equal(PrivDropStepV1.Invalid)
+
+fn seen(uid: i64, gid: i64, root_refused: bool) -> PrivDropObservedV1:
+    PrivDropObservedV1(real_uid: uid, effective_uid: uid, real_gid: gid, effective_gid: gid, root_refused: root_refused)
+
+fn verdict(status: i64, observed: PrivDropObservedV1) -> text:
+    match privdrop_verdict_v1(status, observed, nobody()):
+        case Ok(_): "dropped"
+        case Err(e): "{e.step}"
+
+# A function that is missing at link time gets a body that answers 0.
+describe "privdrop_v1 with a runtime that answers 0 to everything":
+    it "refuses 0 where a handle, a pid or an id is expected":
+        match privdrop_positive_v1(0):
+            case Ok(_): expect("accepted").to_equal("refused")
+            case Err(e): expect(e.step).to_equal(PrivDropStepV1.Unsupported)
+        match privdrop_positive_v1(0 - (8 * 65536 + 1)):
+            case Ok(_): expect("accepted").to_equal("refused")
+            case Err(e): expect(e.step).to_equal(PrivDropStepV1.SetUid)
+        expect(privdrop_positive_v1(41)).to_equal(Ok(41))
+
+    it "accepts only 0 from a setter":
+        for status in [1, 3, -1]:
+            match privdrop_done_v1(status):
+                case Ok(_): expect("accepted {status}").to_equal("refused")
+                case Err(_): ()
+        expect(privdrop_done_v1(0).is_ok()).to_equal(true)
+
+describe "privdrop_v1 confirms the drop itself":
+    it "accepts the target identity when root was refused":
+        expect(verdict(0, seen(65534, 65534, true))).to_equal("dropped")
+
+    it "refuses a drop that reports success while the process is still root":
+        expect(verdict(0, seen(0, 0, false))).to_equal("PrivDropStepV1::Verify")
+
+    it "refuses when root can be regained, or only one id changed":
+        expect(verdict(0, seen(65534, 65534, false))).to_equal("PrivDropStepV1::Verify")
+        expect(verdict(0, seen(65534, 0, true))).to_equal("PrivDropStepV1::Verify")
+        expect(verdict(0, seen(0, 65534, true))).to_equal("PrivDropStepV1::Verify")
+        val saved = PrivDropObservedV1(real_uid: 0, effective_uid: 65534, real_gid: 65534, effective_gid: 65534, root_refused: true)
+        expect(verdict(0, saved)).to_equal("PrivDropStepV1::Verify")
+
+    it "keeps the runtime's own error":
+        expect(verdict(0 - (6 * 65536 + 1), seen(65534, 65534, true))).to_equal("PrivDropStepV1::SetGroups")
 
 describe "privdrop_v1 user lookup (parent side)":
     it "resolves nobody to its uid, gid and supplementary groups":

@@ -50,6 +50,71 @@ write_docgen_receipt() {
     } > "$receipt"
 }
 
+check_docgen_receipt() (
+    fixture=$1
+    spec=test/03_system/infra/mission_critical_infra_hardening_v2_spec.spl
+    manual=doc/06_spec/03_system/infra/mission_critical_infra_hardening_v2_spec.md
+    scratch=$(mktemp -d "$tmp/docgen-check.XXXXXXXX")
+    spec_sha=$(host_sha256_file "$fixture/$spec")
+    manual_sha=$(host_sha256_file "$fixture/$manual")
+    mci_docgen_receipt_valid "$fixture/$docgen_rel" "$spec" "$spec_sha" "$manual" "$manual_sha" "$scratch"
+)
+
+expect_docgen_refusal() {
+    label=$1
+    if check_docgen_receipt "$fixture"; then
+        printf 'FAIL: accepted %s docgen receipt\n' "$label" >&2
+        exit 1
+    fi
+    printf 'PASS: refused %s docgen receipt\n' "$label"
+}
+
+if [ "${1:-}" = --docgen-receipt-only ]; then
+    # The receipt boundary can be tested without a current generated manual
+    # envelope or the signed release lane. This runs no Simple executable.
+    . "$repo/scripts/lib/host.shs"
+    . "$repo/scripts/check/lib/mci-docgen-provenance.shs"
+    identity() {
+        stat -c '%d:%i:%s:%Y' "$1" 2>/dev/null || stat -f '%d:%i:%z:%m' "$1"
+    }
+    docgen_rel=doc/06_spec/03_system/infra/mission_critical_infra_hardening_v2_spec.docgen-receipt.env
+    fixture="$tmp/docgen fixture"
+    copy_tree "$fixture"
+    write_docgen_receipt "$fixture"
+    check_docgen_receipt "$fixture"
+    printf 'PASS: canonical v2 docgen receipt\n'
+
+    cp "$fixture/$docgen_rel" "$tmp/v2-original"
+    for mutation in 'spec_path=test/wrong.spl' 'manual_path=doc/wrong.md' 'run_id=123-2' \
+            'generated_at_unix_micros=0' 'stub_count=1' 'result=FAIL'; do
+        key=${mutation%%=*}
+        sed "s|^$key=.*|$mutation|" "$tmp/v2-original" > "$fixture/$docgen_rel"
+        expect_docgen_refusal "$key mismatch"
+    done
+    cp "$tmp/v2-original" "$fixture/$docgen_rel"
+    printf 'tool_version=duplicate\n' >> "$fixture/$docgen_rel"
+    expect_docgen_refusal 'duplicate v2 field'
+    cp "$tmp/v2-original" "$fixture/$docgen_rel"
+    printf '# stale executable\n' >> "$fixture/build/docgen-fixture/simple"
+    expect_docgen_refusal 'changed executable'
+    write_docgen_receipt "$fixture"
+    printf '\nStale manual fixture.\n' >> "$fixture/doc/06_spec/03_system/infra/mission_critical_infra_hardening_v2_spec.md"
+    expect_docgen_refusal 'stale manual digest'
+    write_docgen_receipt "$fixture"
+    printf '\n# stale source fixture\n' >> "$fixture/test/03_system/infra/mission_critical_infra_hardening_v2_spec.spl"
+    expect_docgen_refusal 'stale spec digest'
+    write_docgen_receipt "$fixture"
+    sed -e 's/^schema=.*/schema=mci-spipe-docgen-provenance-v1/' -e 's|^command=simple |command=bin/simple |' \
+        -n -e '/^\(schema\|tool_version\|command\|spec_sha256\|manual_sha256\)=/p' \
+        "$fixture/$docgen_rel" > "$tmp/v1"
+    cp "$tmp/v1" "$fixture/$docgen_rel"
+    check_docgen_receipt "$fixture"
+    printf 'PASS: preserved canonical v1 docgen receipt\n'
+    printf 'schema=mci-spipe-docgen-provenance-v2\n' >> "$fixture/$docgen_rel"
+    expect_docgen_refusal 'mixed v1/v2 schema'
+    exit 0
+fi
+
 good=$tmp/good; mkdir -p "$good"; copy_tree "$good"
 [ "$(grep -c '^# @scenario .* class=evidence-contract ' "$good/test/03_system/infra/mission_critical_infra_hardening_v2_spec.spl")" -eq 45 ]
 [ "$(grep -c '^# @scenario .* class=blocked ' "$good/test/03_system/infra/mission_critical_infra_hardening_v2_spec.spl")" -eq 6 ]

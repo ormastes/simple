@@ -1,0 +1,84 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""Reproducer for `native_dict_index_read_of_missing_key_answers_present_2026-12-25`.
+
+In native code, `d[k] == nil`, `d[k] != nil`, `d[k] == None`, `d[k].?`, and
+`if val v = d[k]` decoded `RT_NIL` before testing presence, answering present
+for missing keys on i64, bool, and text dictionaries.
+
+Note: `if val v = db["m"]` on `Dict<text, bool>` additionally hits
+`mir_lowering_stmts.spl:5414` (outside `expr_dispatch.spl` scope).
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_SRC = """
+fn main():
+    val di: Dict<text, i64> = {"a": 1, "z": 0, "th": 3}
+    print "i64 eq={di["m"] == nil} ne={di["m"] != nil} eqN={di["m"] == None} neN={di["m"] != None} ex={di["m"].?}"
+    var ti_miss = false
+    if val v = di["m"]:
+        ti_miss = true
+    var ti_hit = -1
+    if val v = di["a"]:
+        ti_hit = v
+    var ti_three = -1
+    if val v = di["th"]:
+        ti_three = v
+    print "i64 ifval miss={ti_miss} hit={ti_hit} three={ti_three}"
+    val db: Dict<text, bool> = {"t": true, "f": false}
+    print "bool eq={db["m"] == nil} ne={db["m"] != nil} f={db["f"] == nil} t={db["t"] == nil}"
+    val dt: Dict<text, text> = {"s": "hi", "e": ""}
+    print "text eq={dt["m"] == nil} ne={dt["m"] != nil} e={dt["e"] == nil} s={dt["s"] == nil}"
+    var tt_miss = false
+    if val v = dt["m"]:
+        tt_miss = true
+    var tt_hit = "MISS"
+    if val v = dt["s"]:
+        tt_hit = v
+    print "text ifval miss={tt_miss} hit={tt_hit}"
+    val doi: Dict<text, i64?> = {"b": 3, "n": None, "th": Some(3), "s": Some(5)}
+    var oi_m = -1
+    if val v = doi["m"]:
+        oi_m = v + 1
+    var oi_n = -1
+    if val v = doi["n"]:
+        oi_n = v + 1
+    var oi_b = -1
+    if val v = doi["b"]:
+        oi_b = v + 1
+    var oi_th = -1
+    if val v = doi["th"]:
+        oi_th = v + 1
+    var oi_s = -1
+    if val v = doi["s"]:
+        oi_s = v + 1
+    val ex_oi_m = doi["m"].? != nil
+    val ex_oi_n = doi["n"].? != nil
+    val ex_oi_b = doi["b"].? != nil
+    val ex_oi_th = doi["th"].? != nil
+    val ex_oi_s = doi["s"].? != nil
+    print "opt_i64 ifval m={oi_m} n={oi_n} b={oi_b} th={oi_th} s={oi_s} ex={ex_oi_m},{ex_oi_n},{ex_oi_b},{ex_oi_th},{ex_oi_s}"
+    val dot: Dict<text, text?> = {"n": None, "s": Some("hi")}
+    var ot_m = "ABS"
+    if val v = dot["m"]:
+        ot_m = v
+    var ot_n = "ABS"
+    if val v = dot["n"]:
+        ot_n = v
+    var ot_s = "ABS"
+    if val v = dot["s"]:
+        ot_s = v
+    print "opt_text ifval m={ot_m} n={ot_n} s={ot_s}"
+"""
+
+describe "direct dict index presence checks in native code (repro)":
+    if host_os() != "linux":
+        skip("reports missing keys absent instead of present", "the link line uses Linux linker flags")
+    else:
+        it "reports missing keys absent instead of present":
+            val expected = "i64 eq=true ne=false eqN=true neN=false ex=nil\ni64 ifval miss=false hit=1 three=3\nbool eq=true ne=false f=false t=false\ntext eq=true ne=false e=false s=false\ntext ifval miss=false hit=hi\nopt_i64 ifval m=-1 n=-1 b=4 th=4 s=6 ex=false,false,true,true,true\nopt_text ifval m=ABS n=ABS s=hi\n"
+            expect(native_program_output(REPRO_SRC, "dict_index_presence_repro")).to_equal(expected)

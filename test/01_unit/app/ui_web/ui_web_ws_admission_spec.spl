@@ -1,8 +1,12 @@
 use std.spec.*
-use app.ui.web.ws_handler.{ui_web_ws_admit, ui_web_ws_handle_client_frame}
 use app.ui.web.origin_guard.{OriginGuard}
 use app.ui.web.session_token.{SessionToken}
-use app.ui.web.ui_session.{ui_ws_session_open, ui_ws_session_advance}
+use app.ui.web.ui_session.{
+    ui_web_ws_admit,
+    ui_web_ws_handle_client_frame,
+    ui_ws_session_open,
+    ui_ws_session_advance
+}
 use common.ui.access.{UiAccessNode, UiAccessSnapshot}
 
 val SECRET: text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -55,7 +59,8 @@ describe "ui.web WebSocket admission mints per-connection session state":
 
     it "admits a valid origin + bearer and binds the session to both":
         val tok = issued("grant-a")
-        val result = ui_web_ws_admit("/ui/ws", headers_with(tok.serialize()), guard(), SECRET, 1000u64)
+        val bearer = tok.serialize()
+        val result = ui_web_ws_admit("/ui/ws", headers_with(bearer), guard(), SECRET, 1000u64)
         match result:
             Err(_):
                 assert_true(false)
@@ -63,7 +68,7 @@ describe "ui.web WebSocket admission mints per-connection session state":
                 expect(session.session_id).to_be(tok.token_id)
                 expect(session.grant_id).to_be("grant-a")
                 expect(session.origin).to_be(ORIGIN)
-                expect(session.resume_token).to_be(tok.serialize())
+                expect(session.resume_token).to_be(bearer)
                 expect(session.revision).to_be(-1)
 
     it "gives two concurrent connections distinct session ids":
@@ -93,14 +98,14 @@ describe "ui.web client frame dispatch":
 
     it "routes a valid input frame to the caller without changing session state":
         val s = ui_ws_session_open("sid-1", "g", ORIGIN, "bearer-1")
-        val out = ui_web_ws_handle_client_frame(s, "{\"v\":1,\"t\":\"input\",\"id\":\"calc#a\",\"action\":\"click\"}")
+        val out = ui_web_ws_handle_client_frame(s, r"""{"v":1,"t":"input","id":"calc#a","action":"click"}""")
         expect(out.2).to_be(true)
         expect(out.1).to_be("")
         expect(out.0.revision).to_be(-1)
 
     it "answers a malformed frame with an error frame and no state change":
         val s = ui_ws_session_open("sid-1", "g", ORIGIN, "bearer-1")
-        val out = ui_web_ws_handle_client_frame(s, "{\"v\":9,\"t\":\"input\",\"id\":\"a\",\"action\":\"click\"}")
+        val out = ui_web_ws_handle_client_frame(s, r"""{"v":9,"t":"input","id":"a","action":"click"}""")
         expect(out.2).to_be(false)
         expect(out.1.contains("\"code\":\"unsupported_protocol_version\"")).to_be(true)
 
@@ -108,7 +113,7 @@ describe "ui.web client frame dispatch":
         val s0 = ui_ws_session_open("sid-1", "g", ORIGIN, "bearer-1")
         val advanced = ui_ws_session_advance(s0, snap(4, "1"))
         expect(advanced.0.revision).to_be(4)
-        val out = ui_web_ws_handle_client_frame(advanced.0, "{\"v\":1,\"t\":\"resume\",\"resume_token\":\"bearer-1\"}")
+        val out = ui_web_ws_handle_client_frame(advanced.0, r"""{"v":1,"t":"resume","resume_token":"bearer-1"}""")
         expect(out.2).to_be(false)
         expect(out.1.contains("\"t\":\"hello\"")).to_be(true)
         expect(out.0.revision).to_be(-1)
@@ -117,5 +122,6 @@ describe "ui.web client frame dispatch":
 
     it "rejects a resume presenting another session's token":
         val s = ui_ws_session_open("sid-1", "g", ORIGIN, "bearer-1")
-        val out = ui_web_ws_handle_client_frame(s, "{\"v\":1,\"t\":\"resume\",\"resume_token\":\"bearer-2\"}")
+        val out = ui_web_ws_handle_client_frame(s, r"""{"v":1,"t":"resume","resume_token":"bearer-2"}""")
+        expect(out.2).to_be(false)
         expect(out.1.contains("\"code\":\"invalid_resume_token\"")).to_be(true)

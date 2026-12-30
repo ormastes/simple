@@ -35,9 +35,9 @@
 
 #define SPL_LEGACY_VALUE_RUNTIME 1
 #define SIMPLE_RETAINED_PRIVATE_CREDENTIAL_IMPLEMENTATION
+#include "runtime_oom_private.h"
+#include "runtime_os_random_private.h"
 #include "runtime.h"
-/* The privilege drop provider belongs to this unity translation unit. */
-#include "runtime_privdrop_v1.c"
 #include "runtime_nonnull.h"
 #if defined(__APPLE__)
 #include <sys/stdio.h>
@@ -168,8 +168,6 @@ typedef long long ssize_t;
  * Runtime Configuration
  * ================================================================ */
 
-static bool spl_macro_trace_enabled = false;
-static bool spl_debug_mode_enabled = false;
 
 /* Failed-existence-probe counter: one body shared with runtime_native.c. */
 #include "runtime_file_exists_probe_impl.h"
@@ -192,22 +190,6 @@ int64_t rt_file_exists_probe_test_seed_counters(int64_t total, int64_t failed) {
     return rt_file_exists_probe_test_seed_counters_impl(total, failed);
 }
 #endif
-
-void rt_set_macro_trace(bool enabled) {
-    spl_macro_trace_enabled = enabled;
-}
-
-bool rt_is_macro_trace_enabled(void) {
-    return spl_macro_trace_enabled;
-}
-
-void rt_set_debug_mode(bool enabled) {
-    spl_debug_mode_enabled = enabled;
-}
-
-bool rt_is_debug_mode_enabled(void) {
-    return spl_debug_mode_enabled;
-}
 
 SPL_RUNTIME_NATIVE_TWIN bool rt_is_interpreter_runtime(void) {
     return false;
@@ -754,8 +736,8 @@ char* spl_str_join(SplArray* arr, const char* delim) {
     size_t* lens;
     const char** strs;
     if (use_heap) {
-        lens = (size_t*)malloc(arr->len * sizeof(size_t));
-        strs = (const char**)malloc(arr->len * sizeof(const char*));
+        lens = (size_t*)rt_oom_malloc("str", arr->len * sizeof(size_t));
+        strs = (const char**)rt_oom_malloc("str", arr->len * sizeof(const char*));
     } else {
         lens = (size_t*)alloca(arr->len * sizeof(size_t));
         strs = (const char**)alloca(arr->len * sizeof(const char*));
@@ -1698,6 +1680,8 @@ void spl_prefetch_wait(void) {}
  * as a value with no string tag -- observed as `len=0`, indistinguishable from
  * an empty file or a missing one. The runtime's own handle validator prints
  * "probable compiler/FFI ABI mismatch" on it. */
+#define RT_FILE_SLURP_MALLOC(n) rt_oom_malloc("file read", (n))
+#define RT_FILE_SLURP_REALLOC(p, n) rt_oom_realloc("file read", (p), (n))
 #include "runtime_file_slurp_impl.h"
 
 SPL_RUNTIME_NATIVE_TWIN int64_t rt_file_read_text(const uint8_t* path_ptr, uint64_t path_len) {
@@ -2401,16 +2385,10 @@ static int64_t rt_process_status_kib(const char* key) {
 int64_t rt_process_rss_kib(void) { return rt_process_status_kib("VmRSS:"); }
 int64_t rt_process_hwm_kib(void) { return rt_process_status_kib("VmHWM:"); }
 
-int64_t rt_file_stat(const uint8_t* path_ptr, uint64_t path_len) {
-    char path[RT_TEXT_PATH_MAX];
-    if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return 0;
-    struct stat st;
-    if (stat(path, &st) == 0) {
-        return (int64_t)st.st_mtime;
-    }
-    return 0;
-}
-
+/* rt_file_stat, rt_hostname, rt_unix_socket_connect and the debug mode flag:
+ * runtime_core_host_services.c, which both link lists take. The macro trace flag
+ * and rt_base64url_encode are there too, rt_wire_to_hex and rt_hex_to_wire in
+ * runtime_wire_hex.c. */
 typedef struct { struct stat st; } rt_stat_handle;
 
 int64_t rt_stat_open(const char* path) {
@@ -2462,19 +2440,18 @@ int64_t rt_readdir(int64_t path_value) {
     path[plen] = '\0';
     DIR* d = opendir(path);
     if (!d) return 0;
-    rt_dir_listing* dl = (rt_dir_listing*)calloc(1, sizeof(rt_dir_listing));
-    if (!dl) { closedir(d); return 0; }
+    rt_dir_listing* dl = (rt_dir_listing*)rt_oom_calloc("directory listing", 1, sizeof(rt_dir_listing));
     dl->cap = 64;
-    dl->entries = (char**)malloc(sizeof(char*) * (size_t)dl->cap);
+    dl->entries = (char**)rt_oom_malloc("directory listing", sizeof(char*) * (size_t)dl->cap);
     dl->count = 0;
     struct dirent* ent;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         if (dl->count >= dl->cap) {
             dl->cap *= 2;
-            dl->entries = (char**)realloc(dl->entries, sizeof(char*) * (size_t)dl->cap);
+            dl->entries = (char**)rt_oom_realloc("directory listing", dl->entries, sizeof(char*) * (size_t)dl->cap);
         }
-        dl->entries[dl->count++] = strdup(ent->d_name);
+        dl->entries[dl->count++] = rt_oom_strdup("directory listing", ent->d_name);
     }
     closedir(d);
     return (int64_t)(uintptr_t)dl;
@@ -2539,8 +2516,7 @@ int64_t rt_shell_output(int64_t cmd_value) {
     int64_t len = rt_string_len(cmd_value);
     const uint8_t* data = rt_string_data(cmd_value);
     if (len < 0 || (!data && len != 0)) return rt_string_new(NULL, 0);
-    char* cmd = (char*)malloc((size_t)len + 1u);
-    if (!cmd) return rt_string_new(NULL, 0);
+    char* cmd = (char*)rt_oom_malloc("shell command", (size_t)len + 1u);
     if (len != 0) memcpy(cmd, data, (size_t)len);
     cmd[len] = '\0';
     char* out = spl_shell_output(cmd);
@@ -2966,7 +2942,7 @@ void spl_panic(const char* msg) {
         }
     }
 
-    exit(1);
+    rt_panic_exit();
 }
 
 /* ================================================================
@@ -3050,7 +3026,7 @@ const char* rt_byte_char(int64_t v) {
     /* Returns a malloc'd 2-byte buffer: [byte_value, '\0'].
      * Note: rt_byte_char(0) returns a string whose first byte is NUL,
      * so strlen() will report 0. This is intentional for binary wire use. */
-    char* buf = SIMPLE_RT_NONNULL("rt_byte_char", SPL_MALLOC(2, "str"));
+    char* buf = SPL_MALLOC(2, "str");
     buf[0] = (char)(unsigned char)(v & 0xFF);
     buf[1] = '\0';
     return SIMPLE_RT_NONNULL("rt_byte_char", buf);
@@ -3061,69 +3037,12 @@ int64_t rt_time_now_seconds(void) {
     return (int64_t)time(NULL);
 }
 
-/* ---- rt_random_i64: cryptographically random i64 ---- */
+/* ---- rt_random_i64: cryptographically random i64 ----
+ * Aborts when the source fails, see runtime_core_exports.c. */
 int64_t rt_random_i64(void) {
-#ifdef _WIN32
-    /* Windows: BCryptGenRandom */
     int64_t val = 0;
-    /* Link with bcrypt.lib; BCryptGenRandom is available on Vista+ */
-    typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-    HMODULE hLib = LoadLibraryA("bcrypt.dll");
-    if (hLib) {
-        BCryptGenRandomFn fn = (BCryptGenRandomFn)GetProcAddress(hLib, "BCryptGenRandom");
-        if (fn) {
-            /* BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002 */
-            fn(NULL, (unsigned char*)&val, sizeof(val), 0x00000002);
-        }
-        FreeLibrary(hLib);
-    }
+    if (!rt_os_random_fill(&val, sizeof(val))) abort();
     return val;
-#else
-    /* Unix: /dev/urandom */
-    int64_t val = 0;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        ssize_t n = read(fd, &val, sizeof(val));
-        (void)n;
-        close(fd);
-    }
-    return val;
-#endif
-}
-
-/* ---- Base64url (RFC 4648 section 5) ---- */
-
-static const char b64url_enc_table[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/* Returns NULL for malformed arguments, size overflow, or allocation failure. */
-const char* rt_base64url_encode(const char* input, int64_t len) {
-    if (len < 0 || (!input && len != 0)) return NULL;
-    if (len == 0) return SPL_STRDUP("", "str");
-    size_t in_len = (size_t)len;
-    if (in_len > SIZE_MAX - 2) return NULL;
-    size_t groups = (in_len + 2) / 3;
-    if (groups > (SIZE_MAX - 1) / 4) return NULL;
-    size_t out_len = groups * 4;
-    char* out = (char*)SPL_MALLOC(out_len + 1, "str");
-    if (!out) return NULL;
-    size_t j = 0;
-    for (size_t i = 0; i < in_len; ) {
-        uint32_t a = (unsigned char)input[i++];
-        uint32_t b = (i < in_len) ? (unsigned char)input[i++] : 0;
-        uint32_t c = (i < in_len) ? (unsigned char)input[i++] : 0;
-        uint32_t triple = (a << 16) | (b << 8) | c;
-        out[j++] = b64url_enc_table[(triple >> 18) & 0x3F];
-        out[j++] = b64url_enc_table[(triple >> 12) & 0x3F];
-        out[j++] = b64url_enc_table[(triple >>  6) & 0x3F];
-        out[j++] = b64url_enc_table[(triple      ) & 0x3F];
-    }
-    /* Strip padding: no '=' in base64url (RFC 4648 section 5) */
-    size_t rem = in_len % 3;
-    if (rem == 1) j -= 2;
-    else if (rem == 2) j -= 1;
-    out[j] = '\0';
-    return out;
 }
 
 static int b64url_decode_char(char c) {
@@ -3280,6 +3199,18 @@ const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
 
     EVP_PKEY* pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
     BIO_free(bio);
+    if (!pkey) {
+        /* Also accept binary PKCS#8 / PKCS#1 DER keys. */
+        const unsigned char* der_start = (const unsigned char*)private_key_pem;
+        const unsigned char* der_ptr = der_start;
+        pkey = d2i_AutoPrivateKey(NULL, &der_ptr, (long)pk_len);
+        if (pkey &&
+            (der_ptr != der_start + pk_len ||
+             EVP_PKEY_base_id(pkey) != EVP_PKEY_RSA)) {
+            EVP_PKEY_free(pkey);
+            pkey = NULL;
+        }
+    }
     if (!pkey) return SPL_STRDUP("", "str");
 
     EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(pkey, NULL);
@@ -3453,73 +3384,68 @@ const char* rt_aes_gcm_decrypt_with_len(const char* key, int64_t key_len,
     return (const char*)result;
 }
 
-#else /* !SPL_HAVE_OPENSSL — from-scratch AES-128-GCM implementation */
+#else /* !SPL_HAVE_OPENSSL — from-scratch constant-time AES-128-GCM implementation */
+
+#define SPL_AES_SBOX_ONLY
+#include "runtime_aes256_gcm_core_impl.h"
+#undef SPL_AES_SBOX_ONLY
 
 /* ================================================================
- * AES-128 Core (FIPS 197) — SubBytes, ShiftRows, MixColumns, 10 rounds
+ * AES-128 Core (FIPS 197) — table-free constant-time SubBytes,
+ * ShiftRows, branchless MixColumns, 10 rounds
  * ================================================================ */
 
-static const uint8_t aes_sbox[256] = {
-    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
-};
-
+/* Public round constants (indexed only by round number 1..10, never by secret bytes). */
 static const uint8_t aes_rcon[11] = {
     0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36
 };
 
-/* GF(2^8) multiplication */
+static void aes128_wipe(void* ptr, size_t len) {
+    volatile uint8_t* p = (volatile uint8_t*)ptr;
+    while (len--) *p++ = 0;
+}
+
+/* Branchless constant-time GF(2^8) multiplication */
 static uint8_t gf_mul(uint8_t a, uint8_t b) {
     uint8_t result = 0;
     for (int i = 0; i < 8; i++) {
-        if (b & 1) result ^= a;
-        uint8_t hi = a & 0x80;
-        a <<= 1;
-        if (hi) a ^= 0x1b; /* x^8 + x^4 + x^3 + x + 1 */
+        uint8_t mask = (uint8_t)-(uint8_t)(b & 1u);
+        result ^= (uint8_t)(a & mask);
+        a = spl_aes_ct_xtime(a);
         b >>= 1;
     }
     return result;
 }
 
-/* AES-128 key expansion: 16-byte key -> 11 round keys (176 bytes) */
+/* AES-128 key expansion: 16-byte key -> 11 round keys (176 bytes), table-free */
 static void aes128_expand_key(const uint8_t key[16], uint8_t round_keys[176]) {
     memcpy(round_keys, key, 16);
     for (int i = 4; i < 44; i++) {
         uint8_t temp[4];
         memcpy(temp, round_keys + (i - 1) * 4, 4);
         if (i % 4 == 0) {
-            uint8_t t = temp[0];
-            temp[0] = aes_sbox[temp[1]] ^ aes_rcon[i / 4];
-            temp[1] = aes_sbox[temp[2]];
-            temp[2] = aes_sbox[temp[3]];
-            temp[3] = aes_sbox[t];
+            uint32_t rot = (uint32_t)temp[1]
+                         | ((uint32_t)temp[2] << 8)
+                         | ((uint32_t)temp[3] << 16)
+                         | ((uint32_t)temp[0] << 24);
+            uint32_t sub = spl_aes_ct_sbox_word4(rot);
+            temp[0] = (uint8_t)(sub) ^ aes_rcon[i / 4];
+            temp[1] = (uint8_t)(sub >> 8);
+            temp[2] = (uint8_t)(sub >> 16);
+            temp[3] = (uint8_t)(sub >> 24);
         }
         for (int j = 0; j < 4; j++)
             round_keys[i * 4 + j] = round_keys[(i - 4) * 4 + j] ^ temp[j];
     }
 }
 
-/* AES-128 encrypt a single 16-byte block in-place */
+/* AES-128 encrypt a single 16-byte block in-place (table-free constant-time) */
 static void aes128_encrypt_block(const uint8_t round_keys[176], uint8_t block[16]) {
     for (int i = 0; i < 16; i++) block[i] ^= round_keys[i];
 
     for (int round = 1; round <= 10; round++) {
-        /* SubBytes */
-        for (int i = 0; i < 16; i++) block[i] = aes_sbox[block[i]];
+        /* SubBytes (bitsliced Boyar-Peralta circuit, zero secret-indexed tables) */
+        spl_aes_ct_sub_bytes16(block);
 
         /* ShiftRows */
         uint8_t t;
@@ -3553,20 +3479,20 @@ static void xor_block(uint8_t out[16], const uint8_t a[16], const uint8_t b[16])
     for (int i = 0; i < 16; i++) out[i] = a[i] ^ b[i];
 }
 
-/* GF(2^128) multiplication for GHASH (bit-by-bit, big-endian) */
+/* Branchless constant-time GF(2^128) multiplication for GHASH (big-endian) */
 static void ghash_mul(uint8_t result[16], const uint8_t X[16], const uint8_t H[16]) {
     uint8_t Z[16] = {0};
     uint8_t V[16];
     memcpy(V, H, 16);
 
     for (int i = 0; i < 128; i++) {
-        if (X[i / 8] & (0x80 >> (i % 8))) {
-            for (int j = 0; j < 16; j++) Z[j] ^= V[j];
-        }
-        uint8_t carry = V[15] & 1;
-        for (int j = 15; j > 0; j--) V[j] = (V[j] >> 1) | (V[j-1] << 7);
+        uint8_t bit = (uint8_t)((X[i / 8] >> (7 - (i % 8))) & 1u);
+        uint8_t mask = (uint8_t)-bit;
+        for (int j = 0; j < 16; j++) Z[j] ^= (uint8_t)(V[j] & mask);
+        uint8_t carry_mask = (uint8_t)-(uint8_t)(V[15] & 1u);
+        for (int j = 15; j > 0; j--) V[j] = (uint8_t)((V[j] >> 1) | (V[j - 1] << 7));
         V[0] >>= 1;
-        if (carry) V[0] ^= 0xe1; /* x^128 + x^7 + x^2 + x + 1 */
+        V[0] ^= (uint8_t)(0xe1u & carry_mask); /* x^128 + x^7 + x^2 + x + 1 */
     }
     memcpy(result, Z, 16);
 }
@@ -3664,11 +3590,16 @@ static int aes_gcm_encrypt_impl(const uint8_t* key, size_t key_len,
         size_t block_len = (pt_len - i < 16) ? (pt_len - i) : 16;
         for (size_t j = 0; j < block_len; j++)
             out[i + j] = pt[i + j] ^ keystream[j];
+        aes128_wipe(keystream, sizeof(keystream));
     }
 
     uint8_t ghash_out[16];
     ghash(H, aad, aad_len, out, pt_len, ghash_out);
     xor_block(tag, ghash_out, E_J0);
+    aes128_wipe(round_keys, sizeof(round_keys));
+    aes128_wipe(H, sizeof(H));
+    aes128_wipe(E_J0, sizeof(E_J0));
+    aes128_wipe(ghash_out, sizeof(ghash_out));
     return 0;
 }
 
@@ -3709,7 +3640,16 @@ static int aes_gcm_decrypt_impl(const uint8_t* key, size_t key_len,
     /* Constant-time tag comparison */
     uint8_t diff = 0;
     for (int i = 0; i < 16; i++) diff |= computed_tag[i] ^ expected_tag[i];
-    if (diff != 0) return -1;
+    /* Read back through volatile: otherwise the compiler may leave the loop at
+     * the first differing byte, which shows in the time it takes. */
+    volatile uint8_t opaque_diff = diff;
+    if (opaque_diff != 0) {
+        aes128_wipe(round_keys, sizeof(round_keys));
+        aes128_wipe(H, sizeof(H));
+        aes128_wipe(E_J0, sizeof(E_J0));
+        aes128_wipe(computed_tag, sizeof(computed_tag));
+        return -1;
+    }
 
     /* CTR mode decryption */
     uint8_t counter[16];
@@ -3724,13 +3664,20 @@ static int aes_gcm_decrypt_impl(const uint8_t* key, size_t key_len,
         size_t block_len = (ct_len - i < 16) ? (ct_len - i) : 16;
         for (size_t j = 0; j < block_len; j++)
             out[i + j] = ct[i + j] ^ keystream[j];
+        aes128_wipe(keystream, sizeof(keystream));
     }
 
+    aes128_wipe(round_keys, sizeof(round_keys));
+    aes128_wipe(H, sizeof(H));
+    aes128_wipe(E_J0, sizeof(E_J0));
+    aes128_wipe(computed_tag, sizeof(computed_tag));
     return 0;
 }
 
-/* ---- rt_rsa_decrypt: stub without OpenSSL ---- */
-const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
+/* ---- rt_rsa_decrypt: stub without OpenSSL ----
+ * Weak, because this object comes before runtime_tls_hosted.o on the link line
+ * of the web server and the stub must not win over the real function. */
+SPL_RUNTIME_OWNER_TWIN const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
                                      const char* private_key_pem, int64_t pk_len,
                                      int64_t* out_len) {
     (void)ciphertext; (void)ct_len;
@@ -3740,7 +3687,7 @@ const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
     return SPL_STRDUP("", "str");
 }
 
-const char* rt_rsa_decrypt(const char* ciphertext, const char* private_key_pem) {
+SPL_RUNTIME_OWNER_TWIN const char* rt_rsa_decrypt(const char* ciphertext, const char* private_key_pem) {
     (void)ciphertext; (void)private_key_pem;
     fprintf(stderr, "rt_rsa_decrypt: OpenSSL not available, RSA decryption unsupported\n");
     return SPL_STRDUP("", "str");
@@ -3845,31 +3792,7 @@ const char* rt_aes_gcm_decrypt(const char* key, const char* iv,
  * ========================================================================= */
 
 
-/* Decode hex string to binary buffer.  Caller must free().  Sets *out_len. */
-static uint8_t* hex_decode(const char* hex, int64_t* out_len) {
-    if (!hex) { *out_len = 0; return NULL; }
-    size_t slen = strlen(hex);
-    if (slen % 2 != 0) { *out_len = 0; return NULL; }
-    size_t blen = slen / 2;
-    uint8_t* buf = (uint8_t*)malloc(blen);
-    if (!buf) { *out_len = 0; return NULL; }
-    if (rt__shared_hex_decode_into(hex, blen, buf) != 0) { free(buf); *out_len = 0; return NULL; }
-    *out_len = (int64_t)blen;
-    return buf;
-}
-
-/* Encode binary buffer to hex string.  Caller must free(). */
-static char* hex_encode(const uint8_t* data, int64_t len) {
-    if (!data || len <= 0) {
-        char* empty = (char*)malloc(1);
-        if (empty) empty[0] = '\0';
-        return empty;
-    }
-    char* hex = (char*)malloc((size_t)(len * 2 + 1));
-    if (!hex) return NULL;
-    rt__shared_hex_encode_into(data, (size_t)len, hex);
-    return hex;
-}
+#include "runtime_hex_alloc_private.h"
 
 const char* rt_aes_gcm_encrypt_hex(const char* key_hex, const char* iv_hex,
                                     const char* plaintext_hex, const char* aad_hex) {
@@ -3915,33 +3838,6 @@ const char* rt_aes_gcm_decrypt_hex(const char* key_hex, const char* iv_hex,
     if (!pt_raw) return NULL;
     char* result = hex_encode((const uint8_t*)pt_raw, pt_len);
     return result;
-}
-
-/* Convert wire text (may contain NUL) to hex string, given explicit length. */
-const char* rt_wire_to_hex(const char* wire, int64_t wire_len) {
-    if (!wire || wire_len <= 0) {
-        char* empty = SIMPLE_RT_NONNULL("rt_wire_to_hex", malloc(1));
-        empty[0] = '\0';
-        return SIMPLE_RT_NONNULL("rt_wire_to_hex", empty);
-    }
-    return SIMPLE_RT_NONNULL("rt_wire_to_hex", hex_encode((const uint8_t*)wire, wire_len));
-}
-
-/* Convert hex string back to wire text (binary, may contain NUL).
- * Returns a NUL-terminated buffer but the logical length is strlen(hex)/2.
- * The caller can pass the result to _with_len functions using that length. */
-const char* rt_hex_to_wire(const char* hex_str) {
-    int64_t len;
-    uint8_t* buf = hex_decode(hex_str, &len);
-    if (!buf) {
-        char* empty = SIMPLE_RT_NONNULL("rt_hex_to_wire", malloc(1));
-        empty[0] = '\0';
-        return SIMPLE_RT_NONNULL("rt_hex_to_wire", empty);
-    }
-    /* Ensure NUL termination for C string safety */
-    uint8_t* result = SIMPLE_RT_NONNULL("rt_hex_to_wire", realloc(buf, (size_t)(len + 1)));
-    result[len] = 0;
-    return (const char*)SIMPLE_RT_NONNULL("rt_hex_to_wire", result);
 }
 
 #include "runtime_utf8_strict_private.h"
@@ -3998,8 +3894,7 @@ SPL_RUNTIME_OWNER_TWIN int64_t rt_bytes_to_text(int64_t bytes_value) {
     }
     int64_t length = rt_array_bytes_validate(bytes_value);
     if (length <= 0) return SPL_UTF8_TEXT_REJECTED;
-    uint8_t* narrowed = (uint8_t*)malloc((size_t)length);
-    if (!narrowed) return rt_string_new(NULL, 0);
+    uint8_t* narrowed = (uint8_t*)rt_oom_malloc("text", (size_t)length);
     int64_t copied = rt_array_bytes_copy_checked(bytes_value, narrowed, length);
     int64_t result = copied > 0 ? spl_text_from_utf8_strict(narrowed, (size_t)copied)
                                 : SPL_UTF8_TEXT_REJECTED;

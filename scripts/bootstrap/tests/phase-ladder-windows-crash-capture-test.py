@@ -13,7 +13,7 @@ assert "windows_crash_capture:" in workflow and "windows_crash_capture:" in rung
 for text in (workflow, rung):
     config = text.split("windows_crash_capture:", 1)[1].split("commit:", 1)[0]
     assert "type: boolean" in config and "default: false" in config
-assert workflow.count("windows_crash_capture: \"${{ inputs.windows_crash_capture == true }}\"") == 8
+assert workflow.count("windows_crash_capture: \"${{ inputs.windows_crash_capture == true }}\"") == 4
 assert hook.index("compiler=${picked% *}") < hook.index("-Mode setup -EvidenceDirectory")
 assert '-Producer "$crash_producer"' in hook
 assert 'crash_producer=$(cygpath -w "$compiler")' in hook

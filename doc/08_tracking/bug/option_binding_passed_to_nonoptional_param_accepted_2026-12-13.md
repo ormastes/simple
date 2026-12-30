@@ -1,7 +1,7 @@
 # Compiler accepts an `T?` pattern binding passed to a non-optional `T` parameter
 
 **Filed:** 2026-12-13 (found while fixing `stage2_interp_copyout_spec_segv_over_8g_2026-12-13`)
-**Status:** verification_pending (Rust seed scalar check + pure-Simple Deny narrowing fixed in `d3c4bd1f311`; rebuilt Stage 2 CLI & default Advisory gate pending)
+**Status:** closed 2026-12-23: rc.78 refuses both optional arguments by default and accepts the guarded ones. Proof: `doc/08_tracking/evidence/rel100_c21f_stage4_rows_2026-12-23.md`. The "keep open" and "remaining" notes below are history.
 **Severity:** P2 (a type error compiles clean and becomes a nil dereference / SIGSEGV on self-hosted binaries)
 **Area:** type checking (HIR lowering / semantic validation), both seed and self-hosted
 

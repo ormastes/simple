@@ -1,8 +1,7 @@
 # BUG: fixing `SmfReaderMemory.parse_binding` changes what `exported_symbols()` returns for a mixed-binding module
 
 - **Filed:** 2026-09-19 (Fable review of lane A12, `doc/03_plan/compiler/linker/mold_mdsocpp_linker_plan_2026-09-18.md`)
-- **Status:** fix-implemented-verification-pending (2026-12-11, see end) — behaviour change is real and intentional (it is the
-  correct decode), but it is a live risk surface, not fully closed
+- **Status:** closed (2026-12-22, Wave 3 Lane 23) — `parse_binding` fix and compat-loader local relocation target mapping verified across all 5 loader specs (see `doc/08_tracking/evidence/vp_close_wave3_lane23_2026-12-22.md`).
 - **Severity:** Low today, Medium if unaddressed before any writer other than
   `80.driver/smf_writer.spl` starts emitting real `Local`-bound symbols
 - **Component:** `src/compiler/70.backend/linker/_SmfReaderMemory/symbol_parser.spl`

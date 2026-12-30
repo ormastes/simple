@@ -74,5 +74,5 @@ pub use descriptor::{rt_close_fd, rt_file_open, rt_file_get_size, rt_file_close,
 pub use mmap::{rt_file_mmap, rt_file_munmap, rt_file_madvise, rt_file_msync, native_msync};
 pub use path::{
     rt_path_basename, rt_path_dirname, rt_path_ext, rt_path_absolute, rt_path_separator, rt_path_stem,
-    rt_path_relative, rt_path_join, rt_path_parent, rt_path_normalize, normalize_lexical_path,
+    rt_path_relative, rt_path_join, rt_path_parent, rt_path_normalize, normalize_lexical_path, path_component,
 };

@@ -131,6 +131,59 @@ highest-cost trap in this area.
 Features: `6ae2baad0ec` (fill series), `5d26fefc65c` (named ranges),
 `17aa03de98d3` (hide/unhide TUI commands).
 
+## Desktop GUI (2026-12-28)
+
+Source: `ormastes/simple-ide`, `src/office/desktop/` and
+`src/office/gui_native_host.spl`. Guide: `doc/07_guide/app/office/desktop.md`
+there. `src/app/office/` here is a frozen copy.
+
+- Bound slices with `byte_len()`: `len()` counts characters, `slice()` bytes.
+- Remove dict entries in place; never assign the result of `remove`.
+- A function declared `-> T` must not `return Some(x)`.
+- On Metal use `Engine2D.create_with_backend_fast`; the normal constructor also
+  draws every frame on the CPU.
+- `TextSpan.also` (std `rich_text`) carries a second and further style of a run;
+  read and write the set with `span_styles` / `span_restyled`, never `style`
+  alone, or bold italic text loses one of them.
+- `sheets/sheet_links.spl` evaluates formulas that read other sheets;
+  `cell_display_text` rounds to 15 digits, so calculate from the cell value.
+- `mail/transport.spl` is the only code that talks to mail servers;
+  `slides/deck_templates.spl` holds the slide templates.
+- Findings: `doc/08_tracking/bug/office_desktop_compiler_findings_2026-12-28.md`.
+- std mail gaps: `doc/08_tracking/bug/std_smtp_helpers_incomplete_2026-12-28.md`.
+- The Mac app packs one program (`office_cli/main.spl`); window, Finder and
+  `simple-calc --mode=` all start it. Finder sends files as
+  `application:openURLs:`, never argv: read `GuiRenderer.take_opened_file()`.
+- Link it with `--runtime-bundle core-c-bootstrap`, or `rt_tls_client_*` is
+  undefined. Without OpenSSL headers those functions only return an error, so
+  Mail cannot reach a server.
+- Decode a generic channel value with `channel_try_recv_by_id<i64>` and
+  `unwrap()`; untyped it arrives tagged (113 as 904) in compiled code.
+- Remote edits need `snapshot_revision`; read numbers from JSON with
+  `extract_json_int_text`, since `extract_json_field` returns "" for them.
+
+## Phone app (Android, iOS)
+
+- Lives in `ormastes/simple-ide`: engine `src/office/pocket`, shell
+  `platform/mobile/tauri`, descriptor `packages/simple-office/mobile.sdn`.
+- Release build: `spm app pack --release` runs the shell's `scripts/package.shs`
+  (`src/app/package/mobile_cli.spl`, `_package_shell_project`).
+- Store accounts and publishing: the
+  [app-store-publish skill](../../../../.claude/skills/app-store-publish.md).
+- Update notice: `src/office/pocket/store_update.spl` links SPM's coordinator;
+  `build-engine.shs` stages those four files from this repository, so a change
+  to `src/app/spm/updates/{types,policy,state_store,coordinator}.spl` or
+  `src/app/spm/durable_text.spl` must keep that build working.
+- DOCX/XLSX go through `src/lib/nogc_sync_mut/archive/zip.spl`. Its byte
+  writers need `mut out`: without it the interpreter returned an empty archive
+  while the compiled app worked (`zip_write_roundtrip_spec.spl`).
+- Tauri plugins keep the first Android activity; after a font-size change its
+  back event is lost, so `MainActivity.kt` handles back itself.
+- Native desktop builds: formulas must import `std.linalg.dense`, not
+  `std.linalg`. The latter pulls in `rt_torch_*`, and the link fails after the
+  whole compile (`formula.spl`, simple-ide #46). The build also needs
+  `src/runtime/` in the checkout or an ancestor folder.
+
 ## Affected layers
 
 - [test_runner layer expert](../../layer_expert/test_runner/skill.md) — carries

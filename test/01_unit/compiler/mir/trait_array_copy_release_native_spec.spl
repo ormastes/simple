@@ -1,0 +1,181 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native release of fresh trait-object array copies
+
+Regression coverage for `native_trait_object_copies_never_freed_2026-12-23`:
+a local `val xs: [Trait] = [a, a]` whose elements are copies (places or
+constructors) now frees each `(data, table)` fat pointer (and `data` only
+when `table[1] == 0`, i.e. value semantics) plus the array buffer on scope
+exit when `free_returned_structs` is enabled.
+
+- `val xs: [Area] = [a, a]` (200k rounds) stays flat in RSS instead of leaking ~93 MB.
+- `val xs: [Area] = [re, re]` (class, `reference_semantics == true`) never frees `re`.
+- `val xs: [Area] = [sq, sq]` (struct coerced to trait) leaves `sq` valid and mutable.
+- `val xs: [Area] = [get_area()]` (non-place call) keeps element release disabled.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn compile_with_rsf_ir(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    for error in hl.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var ml = MirLowering.new(hir.symbols)
+    ml.free_returned_structs = true
+    val mir = ml.lower_module(hir)
+    for error in ml.errors:
+        if error.message.contains("(warning under profile"): continue
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ir
+
+fn run_with_rsf(source: text, name: text) -> text:
+    val ir = compile_with_rsf_ir(source, name)
+    if ir.starts_with("parse:") or ir.starts_with("hir:") or ir.starts_with("mir:") or ir.starts_with("llvm:"):
+        return ir
+    val root = cwd_process()
+    val dir = root + "/build/test/trait_array_copy_release/" + name
+    if not dir_create_all(dir):
+        return "cannot create " + dir
+    val shim = r"""#include <stdio.h>
+#include <stdlib.h>
+long long __simple_main(void);
+long long __simple_intrinsic_bounds_check(long long i, long long n) { (void)i; (void)n; exit(97); }
+static long long read_rss_pages(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return -1;
+    long long size = 0, rss = 0;
+    if (fscanf(f, "%lld %lld", &size, &rss) != 2) rss = -1;
+    fclose(f);
+    return rss;
+}
+int main(void) {
+    long long before = read_rss_pages();
+    long long r = __simple_main();
+    long long after = read_rss_pages();
+    if (before >= 0 && after >= 0 && (after - before) > 2048) {
+        fprintf(stderr, "rss grew by %lld pages\n", after - before);
+        return 98;
+    }
+    return (int)r;
+}
+"""
+    if not file_write(dir + "/main.ll", ir) or not file_write(dir + "/shim.c", shim):
+        return "cannot write to " + dir
+    var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+        "-ffunction-sections", "-fdata-sections", dir + "/main.ll", dir + "/shim.c"]
+    for unit in ["runtime_native", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db", "runtime_privdrop_v1"]:
+        args.push(root + "/src/runtime/" + unit + ".c")
+    args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", dir + "/main.exe"]
+    val (_, cerr, crc) = process_run_timeout("clang", args, 150000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(dir + "/main.exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + " after: " + out + err else: out
+
+val TRAIT_HEADER = r"""trait Area:
+    fn area() -> i64
+struct Sq:
+    s: i64
+class Re:
+    a: i64
+    b: i64
+impl Area for Sq:
+    fn area() -> i64: self.s * self.s
+impl Area for Re:
+    fn area() -> i64: self.a * self.b
+"""
+
+describe "Native trait-object array copy release":
+    if host_os() != "linux":
+        skip("frees owned trait-object copies in bounded RSS", "the link line uses Linux linker flags")
+    else:
+        it "frees owned trait-object copies in bounded RSS and keeps source alive":
+            step("Compile and execute 200k iterations of val xs: [Area] = [a, a] under /proc/self/statm RSS check")
+            val src = TRAIT_HEADER + r"""
+fn main() -> i64:
+    val a: Area = Sq(s: 3)
+    var i = 0
+    var acc = 0
+    while i < 200000:
+        val xs: [Area] = [a, a]
+        acc = acc + xs.len()
+        i = i + 1
+    print "{acc} {a.area()}"
+    0
+"""
+            val ir = compile_with_rsf_ir(src, "trait_arr_rel_ir")
+            expect(ir).to_contain("@rt_free")
+            expect(ir).to_contain("@rt_array_free")
+            expect(run_with_rsf(src, "trait_arr_rel_run")).to_equal("400000 9\n")
+
+        it "does not free shared class data and keeps struct source valid":
+            step("Verify class reference semantics and struct copy independence after loop release")
+            val class_src = TRAIT_HEADER + r"""
+fn main() -> i64:
+    val r = Re(a: 2, b: 3)
+    var i = 0
+    var acc = 0
+    while i < 2000:
+        val xs: [Area] = [r, r]
+        acc = acc + xs.len()
+        i = i + 1
+    r.a = 5
+    print "{acc} {r.a} {r.area()}"
+    0
+"""
+            val struct_src = TRAIT_HEADER + r"""
+fn main() -> i64:
+    var sq = Sq(s: 3)
+    var i = 0
+    var acc = 0
+    while i < 2000:
+        val xs: [Area] = [sq, sq]
+        acc = acc + xs.len()
+        i = i + 1
+    sq.s = 10
+    print "{acc} {sq.s} {sq.area()}"
+    0
+"""
+            val out_class = run_with_rsf(class_src, "trait_arr_rel_class")
+            val out_struct = run_with_rsf(struct_src, "trait_arr_rel_struct")
+            expect(out_class.starts_with("exit ")).to_equal(false)
+            expect(out_struct.starts_with("exit ")).to_equal(false)
+            expect(out_class).to_equal("4000 5 15\n")
+            expect(out_struct).to_equal("4000 10 100\n")
+
+        it "keeps element release off when an array element comes from a non-place call":
+            step("Compile val xs: [Area] = [make_area()] and check no rt_free is emitted for elements")
+            val src = TRAIT_HEADER + r"""
+fn make_area() -> Area:
+    Sq(s: 4)
+fn main() -> i64:
+    val xs: [Area] = [make_area()]
+    print "{xs.len()}"
+    0
+"""
+            val ir = compile_with_rsf_ir(src, "trait_arr_rel_call_ir")
+            expect(ir).to_contain("@rt_array_free")
+            expect(ir.contains("call void @rt_free(")).to_equal(false)

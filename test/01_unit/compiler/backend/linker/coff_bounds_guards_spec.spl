@@ -1,0 +1,226 @@
+# Focused unit tests for COFF upper-bound guards on section_number indices
+# (follow-ups to PR #20826 / 6525a2e15e4).
+use std.spec.*
+use compiler.backend.linker.coff.coff_runtime_owner.{
+    runtime_owner_object_definitions_v1,
+    runtime_owner_cede_archive_file_v1,
+    runtime_owner_write_bytes_v1}
+use compiler.backend.linker.coff.coff_object.{
+    CoffObject, CoffSection, CoffSymbol,
+    COFF_MACHINE_AMD64, COFF_STORAGE_CLASS_EXTERNAL}
+use compiler.backend.linker.coff.relocatable_capsule_selection.{
+    coff_capsule_select_sections_v1}
+use compiler.backend.linker.coff.coff_link.{
+    CoffLinkRequest, coff_link_amd64_retained_image_policy_gc}
+use compiler.backend.linker.coff.pe_image_writer.{PeImagePolicy}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+
+fn _cb_push_u16(bytes: [u8], value: i64) -> [u8]:
+    var out = bytes.push((value & 0xff) as u8)
+    out.push(((value >> 8) & 0xff) as u8)
+
+fn _cb_push_u32(bytes: [u8], value: i64) -> [u8]:
+    var out = bytes.push((value & 0xff) as u8)
+    out = out.push(((value >> 8) & 0xff) as u8)
+    out = out.push(((value >> 16) & 0xff) as u8)
+    out.push(((value >> 24) & 0xff) as u8)
+
+fn _cb_push_name(bytes: [u8], name: text) -> [u8]:
+    var out = bytes
+    var i: i64 = 0
+    while i < 8:
+        val ch = if i < name.len(): name.char_code_at(i) else: 0
+        out = out.push(ch as u8)
+        i = i + 1
+    out
+
+fn _cb_push_ascii(bytes: [u8], raw: text) -> [u8]:
+    var out = bytes
+    var i: i64 = 0
+    while i < raw.len():
+        out = out.push(raw.char_code_at(i) as u8)
+        i = i + 1
+    out
+
+fn _cb_wrap_ar(member_bytes: [u8]) -> [u8]:
+    var size_text = "{member_bytes.len()}"
+    while size_text.len() < 10:
+        size_text = size_text + " "
+    var out: [u8] = []
+    out = _cb_push_ascii(out, "!<arch>\n")
+    out = _cb_push_ascii(out, "fix.obj/        ")
+    out = _cb_push_ascii(out, "0           ")
+    out = _cb_push_ascii(out, "0     ")
+    out = _cb_push_ascii(out, "0     ")
+    out = _cb_push_ascii(out, "644     ")
+    out = _cb_push_ascii(out, size_text)
+    out = _cb_push_ascii(out, "`\n")
+    for b in member_bytes:
+        out = out.push(b)
+    if member_bytes.len() % 2 == 1:
+        out = out.push(10 as u8)
+    out
+
+fn _cb_coff_sym_ext(bytes: [u8], name: text, section_number: i64) -> [u8]:
+    var out = _cb_push_name(bytes, name)
+    out = _cb_push_u32(out, 0)
+    out = _cb_push_u16(out, section_number)
+    out = _cb_push_u16(out, 0x20)
+    out = out.push(2 as u8)
+    out.push(0 as u8)
+
+fn _cb_coff_sym_weak(bytes: [u8], name: text, default_index: i64) -> [u8]:
+    var out = _cb_push_name(bytes, name)
+    out = _cb_push_u32(out, 0)
+    out = _cb_push_u16(out, 0)
+    out = _cb_push_u16(out, 0)
+    out = out.push(105 as u8)
+    out = out.push(1 as u8)
+    out = _cb_push_u32(out, default_index)
+    out = _cb_push_u32(out, 2)
+    var k: i64 = 0
+    while k < 10:
+        out = out.push(0 as u8)
+        k = k + 1
+    out
+
+fn _cb_owner_coff(sym_name: text, sym_section: i64, weak_name: text, weak_default_section: i64) -> [u8]:
+    # 1 section header (.text), 3 symbol slots:
+    #   0: sym_name (EXTERNAL, section = sym_section)
+    #   1: weak_name (WEAK_EXTERNAL -> slot 3)
+    #   2: aux for weak_name
+    #   3: def_sym (EXTERNAL, section = weak_default_section)
+    var bytes: [u8] = []
+    bytes = _cb_push_u16(bytes, 0x8664)
+    bytes = _cb_push_u16(bytes, 1)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 60)
+    bytes = _cb_push_u32(bytes, 4)
+    bytes = _cb_push_u16(bytes, 0)
+    bytes = _cb_push_u16(bytes, 0)
+    bytes = _cb_push_name(bytes, ".text")
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u16(bytes, 0)
+    bytes = _cb_push_u16(bytes, 0)
+    bytes = _cb_push_u32(bytes, 0x60000020)
+    bytes = _cb_coff_sym_ext(bytes, sym_name, sym_section)
+    bytes = _cb_coff_sym_weak(bytes, weak_name, 3)
+    bytes = _cb_coff_sym_ext(bytes, "def_sym", weak_default_section)
+    _cb_push_u32(bytes, 4)
+
+fn _cb_capsule_section(name: text) -> CoffSection:
+    CoffSection(
+        name: name, virtual_size: 4, raw_size: 4, raw_pointer: 60,
+        relocation_pointer: 0, relocation_count: 0,
+        characteristics: 0x60000020, comdat_selection: 0,
+        associative_section: 0, comdat_checksum: 0, comdat_key: "",
+        data: [0xc3 as u8, 0 as u8, 0 as u8, 0 as u8], relocations: [])
+
+fn _cb_capsule_object(section_number: i64) -> CoffObject:
+    CoffObject(
+        machine: COFF_MACHINE_AMD64, timestamp: 0, characteristics: 0,
+        sections: [_cb_capsule_section(".text")],
+        symbols: [CoffSymbol(
+            name: "fn_sym", value: 0, section_number: section_number,
+            symbol_type: 0x20, storage_class: COFF_STORAGE_CLASS_EXTERNAL,
+            auxiliary_count: 0, table_index: 0,
+            weak_default_index: -1, weak_characteristics: 0)],
+        symbol_table_offset: 64, symbol_table_count: 1)
+
+fn _cb_link_object_with_target_section(target_section: i64) -> [u8]:
+    # 1 section (.text, 4 bytes + 1 REL32 reloc targeting symbol 1 'target'),
+    # 2 symbols: 0 = _start (section 1), 1 = target (section = target_section).
+    var bytes: [u8] = []
+    bytes = _cb_push_u16(bytes, 0x8664)
+    bytes = _cb_push_u16(bytes, 1)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 74)
+    bytes = _cb_push_u32(bytes, 2)
+    bytes = _cb_push_u16(bytes, 0)
+    bytes = _cb_push_u16(bytes, 0)
+    bytes = _cb_push_name(bytes, ".text")
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 4)
+    bytes = _cb_push_u32(bytes, 60)
+    bytes = _cb_push_u32(bytes, 64)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u16(bytes, 1)
+    bytes = _cb_push_u16(bytes, 0)
+    bytes = _cb_push_u32(bytes, 0x60000020)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 0)
+    bytes = _cb_push_u32(bytes, 1)
+    bytes = _cb_push_u16(bytes, 4)
+    bytes = _cb_coff_sym_ext(bytes, "_start", 1)
+    bytes = _cb_coff_sym_ext(bytes, "target", target_section)
+    _cb_push_u32(bytes, 4)
+
+describe "COFF section_number upper-bound guards":
+    it "accepts in-range symbols in coff_runtime_owner":
+        val obj = _cb_owner_coff("rt_ok", 1, "wk_ok", 1)
+        val defs = runtime_owner_object_definitions_v1([obj])
+        expect(defs.has("rt_ok")).to_equal(true)
+        expect(defs.has("wk_ok")).to_equal(true)
+        expect(defs.has("def_sym")).to_equal(true)
+        dir_create_all("build/test_tmp/coff_bounds")
+        val path = "build/test_tmp/coff_bounds/in_range.lib"
+        expect(runtime_owner_write_bytes_v1(path, _cb_wrap_ar(obj))).to_equal(true)
+        val ceded = runtime_owner_cede_archive_file_v1(path, {"rt_ok": true}).unwrap()
+        expect(ceded.undefined).to_equal(1)
+
+    it "rejects out-of-range strong and weak default sections in coff_runtime_owner":
+        val obj = _cb_owner_coff("rt_oob", 9, "wk_oob", 9)
+        val defs = runtime_owner_object_definitions_v1([obj])
+        expect(defs.has("rt_oob")).to_equal(false)
+        expect(defs.has("wk_oob")).to_equal(false)
+        expect(defs.has("def_sym")).to_equal(false)
+        dir_create_all("build/test_tmp/coff_bounds")
+        val path = "build/test_tmp/coff_bounds/oob.lib"
+        expect(runtime_owner_write_bytes_v1(path, _cb_wrap_ar(obj))).to_equal(true)
+        val ceded = runtime_owner_cede_archive_file_v1(path, {"rt_oob": true}).unwrap()
+        expect(ceded.undefined).to_equal(0)
+
+    it "rejects high unsigned section numbers and special values in coff_runtime_owner":
+        val obj_hi = _cb_owner_coff("rt_hi", 0x8000, "wk_hi", 0xffff)
+        val defs_hi = runtime_owner_object_definitions_v1([obj_hi])
+        expect(defs_hi.has("rt_hi")).to_equal(false)
+        expect(defs_hi.has("wk_hi")).to_equal(false)
+        expect(defs_hi.has("def_sym")).to_equal(false)
+        dir_create_all("build/test_tmp/coff_bounds")
+        val hi_path = "build/test_tmp/coff_bounds/hi.lib"
+        expect(runtime_owner_write_bytes_v1(hi_path, _cb_wrap_ar(obj_hi))).to_equal(true)
+        val hi_ceded = runtime_owner_cede_archive_file_v1(hi_path, {"rt_hi": true}).unwrap()
+        expect(hi_ceded.undefined).to_equal(0)
+        val obj_dbg = _cb_owner_coff("rt_dbg", 0xfffe, "wk_dbg", 0xfffe)
+        val defs_dbg = runtime_owner_object_definitions_v1([obj_dbg])
+        expect(defs_dbg.has("rt_dbg")).to_equal(false)
+        expect(defs_dbg.has("wk_dbg")).to_equal(false)
+
+    it "validates symbol section_number upper bound in coff_capsule_select_sections_v1":
+        val ok = coff_capsule_select_sections_v1([_cb_capsule_object(1)])
+        expect(ok.is_ok()).to_equal(true)
+        expect(ok.unwrap()[0][0]).to_equal(true)
+        val oob = coff_capsule_select_sections_v1([_cb_capsule_object(9)])
+        expect(oob.is_err()).to_equal(true)
+        expect(oob.unwrap_err()).to_contain("section")
+
+    it "fails closed on out-of-range relocation target section in coff_link GC":
+        val good_req = CoffLinkRequest(
+            objects: [_cb_link_object_with_target_section(1)],
+            archives: [], entry: "_start")
+        val good = coff_link_amd64_retained_image_policy_gc(
+            good_req, [], PeImagePolicy.default(), 0x140000000, true)
+        expect(good.is_ok()).to_equal(true)
+        val bad_req = CoffLinkRequest(
+            objects: [_cb_link_object_with_target_section(9)],
+            archives: [], entry: "_start")
+        val bad = coff_link_amd64_retained_image_policy_gc(
+            bad_req, [], PeImagePolicy.default(), 0x140000000, true)
+        expect(bad.is_err()).to_equal(true)
+        expect(bad.unwrap_err()).to_contain("out of bounds")

@@ -1,0 +1,68 @@
+# Reproducer spec for scv_inventory_generation_reclaimed_during_build_2026-12-22:
+# reproduces aged generation A surviving publish-time 3600s GC and newest-3 600s prune
+# while pinned by a live PID, then being reclaimed once the pin is released.
+# @cover src/compiler/80.driver/scv/compile_source_inventory.spl
+
+use std.spec.*
+use compiler.driver.scv.compile_source_inventory.{
+    CompileSourceInventoryV1,
+    compile_source_inventory_apply_event_v1,
+    compile_source_inventory_git_event_v1,
+    compile_source_inventory_publish_reasoned_v1,
+    compile_source_inventory_read_admitted_digest_v1,
+    compile_source_inventory_generation_pin_acquire_v1,
+    compile_source_inventory_generation_pin_release_v1
+}
+use std.nogc_sync_mut.io_runtime.{dir_remove, file_exists, getpid, process_run}
+
+fn _step_inv(prev: CompileSourceInventoryV1, idx: i64) -> CompileSourceInventoryV1:
+    compile_source_inventory_apply_event_v1(
+        prev,
+        compile_source_inventory_git_event_v1(
+            "create",
+            "src/pin_repro_{idx}.spl",
+            "fn pin_repro_{idx}() -> i64:\n    {idx}\n"
+        )
+    ).inventory!
+
+describe "SCV inventory generation pin reproducer":
+    it "protects a live-pinned aged generation across publish-time GC and prune until unpinned":
+        val base_dir = "build/test-artifacts/scv-gen-pin-repro-{getpid()}"
+        val cache = base_dir + "/build/scv"
+        dir_remove(base_dir, true)
+
+        var inv = _step_inv(CompileSourceInventoryV1(1, 0, []), 0)
+        val (digest_a, reason_a) = compile_source_inventory_publish_reasoned_v1(cache, inv)
+        expect(reason_a).to_equal("ok")
+        expect(compile_source_inventory_read_admitted_digest_v1(cache, digest_a, true).valid).to_equal(true)
+
+        # Acquire a live-PID pin on generation A.
+        expect(compile_source_inventory_generation_pin_acquire_v1(cache, digest_a)).to_equal(true)
+
+        val gen_a_path = "{cache}/source-inventory/generations/{digest_a}.inventory"
+        expect(file_exists(gen_a_path)).to_equal(true)
+        val (_t_out, _t_err, t_rc) = process_run("touch", ["-d", "2 hours ago", gen_a_path])
+        expect(t_rc).to_equal(0)
+
+        # Publish 5 newer generations so both 3600s GC and newest-3 600s prune run.
+        var g = 1
+        while g <= 5:
+            inv = _step_inv(inv, g)
+            val (_dg, rg) = compile_source_inventory_publish_reasoned_v1(cache, inv)
+            expect(rg).to_equal("ok")
+            g = g + 1
+
+        # While pinned, generation A must survive and remain readable.
+        expect(file_exists(gen_a_path)).to_equal(true)
+        val still_open = compile_source_inventory_read_admitted_digest_v1(cache, digest_a, true)
+        expect(still_open.valid).to_equal(true)
+        expect(still_open.digest).to_equal(digest_a)
+
+        # Once released, the next publish reclaims aged generation A.
+        expect(compile_source_inventory_generation_pin_release_v1(cache, digest_a)).to_equal(true)
+        inv = _step_inv(inv, 6)
+        val (_dg6, rg6) = compile_source_inventory_publish_reasoned_v1(cache, inv)
+        expect(rg6).to_equal("ok")
+        expect(file_exists(gen_a_path)).to_equal(false)
+
+        dir_remove(base_dir, true)

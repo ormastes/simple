@@ -19,9 +19,9 @@
 # would re-open the orphaned-claim class fixed by 6cedd51faec.
 # std-only on purpose: the orchestrator is a slim entry that must not drag the
 # compiler closure in.
-use app.io.env_ops.{env_get}
+use app.io.env_ops.{env_get, env_set}
 use app.io.process_ops.{process_run_timeout}
-use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+use std.nogc_async_mut.io_runtime.{file_read_nullable}
 use std.nogc_sync_mut.host_limits.{host_limit_value, host_limit_i64, host_limit_mem_reserve_free_kib}
 use std.nogc_sync_mut.io.host_capacity.{host_memory_admit_v1}
 
@@ -207,12 +207,18 @@ pub fn shard_mem_available_kb() -> i64:
 # (owner-allowlisted C primitives). A timed-out or failed query is unknown ->
 # the reserve keeps its fixed 24 GiB cap, never admit-all.
 fn _probe_host_physmem_kib_v1() -> i64:
+    val cached_env = shard_mem_available_kb_from_field(env_get("SIMPLE_HOST_TOTAL_MEM_KIB_CACHED") ?? "")
+    if cached_env > 0:
+        return cached_env
     val (out, _err, code) = process_run_bounded("powershell.exe",
         ["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize"],
         20000, 65536)
     if code != 0:
         return 0
-    shard_mem_available_kb_from_field(out.trim())
+    val probed = shard_mem_available_kb_from_field(out.trim())
+    if probed > 0:
+        env_set("SIMPLE_HOST_TOTAL_MEM_KIB_CACHED", "{probed}")
+    probed
 
 # Physical RAM not committed (KiB), from one Win32_OperatingSystem read:
 # TotalVisibleMemorySize - (TotalVirtualMemorySize - FreeVirtualMemory).
@@ -918,6 +924,19 @@ pub fn shard_pool_unmeasured_window_v1(window: i64, recorded_peak_kib: i64,
         return 1
     w
 
+# Fresh cache (file-worker pool): a file worker drains the queue across many
+# rounds and exits only when the queue is empty, so `done` stays 0 for the
+# whole build. Once at least one round has finished and a live peak has been
+# sampled, promote that peak into `completed_peak_kib` so
+# `shard_pool_unmeasured_window_v1` clears the single-worker fresh-cache clamp.
+# reason: pure KiB peak promotion helper for shard_pool_unmeasured_window_v1
+@allow(primitive_api)
+pub fn shard_pool_round_measured_peak_kib_v1(completed_peak_kib: i64,
+        observed_peak_kib: i64, round_finished: bool) -> i64:
+    if round_finished and observed_peak_kib > completed_peak_kib:
+        return observed_peak_kib
+    completed_peak_kib
+
 # Tightest positive worker-estimate clamp cap (KiB) across host headroom
 # (`host_budget_kib`) and enclosing tree worker budget (`tree_worker_budget_kib`).
 # Returns -1 when neither limit applies.
@@ -1018,6 +1037,27 @@ pub fn shard_pool_admitted_peer_count_v1(configured_peers: i64, dynamic_window: 
         live = live.push(0)
     if live.len() < 1: 1 else: live.len()
 
+# Workers that share the work once the pool is full, for a worker that joins
+# `live_count` running ones: goes on admitting from the live workers with the
+# spawn loop's own test. shard_pool_admitted_peer_count_v1 counts from zero
+# against headroom that the live ones already reduced, so it says too few here.
+# Below the window at least live_count + 1: only a worker that starts reads it.
+# reason: pure worker-count simulation beside shard_pool_admitted_peer_count_v1
+@allow(primitive_api)
+pub fn shard_pool_joining_peer_count_v1(dynamic_window: i64, headroom_kib: i64,
+        reserve_kib: i64, tree_worker_budget_kib: i64, est_kib: i64,
+        live_private_kib: [i64], live_count: i64, live_grants_kib: [i64] = []) -> i64:
+    var live: [i64] = []
+    for kib in live_private_kib:
+        live = live.push(kib)
+    var count = live_count
+    while count < dynamic_window and
+            shard_pool_spawn_admit_v1(headroom_kib, reserve_kib,
+                tree_worker_budget_kib, est_kib, live, count, live_grants_kib):
+        live = live.push(0)
+        count = count + 1
+    if count > live_count or count >= dynamic_window: count else: live_count + 1
+
 # Pure model of wave-0 initial pool admission (`run_ledger_shards`): counts how
 # many workers wave 0 admits at startup given window, headroom, tree worker
 # budget, static estimate, recorded peak, and override.
@@ -1041,7 +1081,7 @@ pub fn shard_pool_wave0_admitted_count_v1(window_size: i64, pending_count: i64,
 # Returns -1 when neither host memory nor cgroup spare is known.
 @allow(primitive_api) # reason: KiB spare arithmetic over host/cgroup probes
 pub fn shard_pool_live_headroom_kib_v1(avail_kib: i64, cgroup_spare_kib: i64, reserve_kib: i64) -> i64:
-    val host_spare = if avail_kib > 0:
+    val host_spare = if avail_kib >= 0:
         if avail_kib > reserve_kib: avail_kib - reserve_kib else: 0
     else:
         -1
@@ -1790,3 +1830,30 @@ pub fn shard_parse_worker_budget_kb_for_v1(parse_raw: text, hir_raw: text, host_
     val sampled_files = if closure_files < 1652: closure_files else: 1652
     val closure_floor = (sampled_files * 6291456 + 1651) / 1652
     if configured < closure_floor: closure_floor else: configured
+
+# Coordinator-inflicted RSS-CAP kills seal the victim's in-flight rows and
+# guarantee an aggregate failure; aborting remaining siblings immediately avoids
+# a multi-hour single-worker crawl toward a guaranteed exit 1 while preserving
+# go-to-end diagnostics for ordinary source compile failures.
+@allow(primitive_api)  # pure boolean/count pool-abort predicate
+pub fn shard_pool_should_abort_on_failure_v1(fail_fast: bool, rss_breach_hit: bool, failed_workers: i64) -> bool:
+    (fail_fast or rss_breach_hit) and failed_workers > 0
+
+# Fold an RSS-CAP victim's measured subtree peak into pid_peak_kib so the next
+# run's worker pricing reflects the breach even when zero workers completed.
+@allow(primitive_api)  # pure KiB max for worker peak persistence
+pub fn shard_pool_rss_breach_peak_kib_v1(pid_peak_kib: i64, breach_slot_kib: i64) -> i64:
+    if breach_slot_kib > pid_peak_kib: breach_slot_kib else: pid_peak_kib
+
+# Bounded 1-retry concurrency backoff for the per-file worker pool after an
+# RSS-CAP abort: returns the reduced worker count (> 0) on the first stopped
+# multi-worker RSS-CAP abort, or 0 when no retry is allowed.
+@allow(primitive_api)  # pure worker-count/status retry decision
+pub fn shard_pool_rss_cap_retry_parallel_v1(parallel: i64, all_stopped: bool,
+        worker_termination: text, retries_done: i64) -> i64:
+    if retries_done != 0 or not all_stopped or parallel <= 1:
+        return 0
+    if not worker_termination.contains("status=RSS-CAP"):
+        return 0
+    val reduced = parallel / 2
+    if reduced < 1: 1 else: reduced

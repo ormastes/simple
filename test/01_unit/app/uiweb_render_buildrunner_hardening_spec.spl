@@ -1,0 +1,177 @@
+# Unit tests for Batch 71 Lane S34 hardening across ui.render, ui.web, and buildrunner.
+
+use std.spec.*
+use app.ui.render.html.{css_color_var, html_grid, html_badge}
+use app.ui.render.ansi.{strip_ansi, fg_256}
+use app.ui.render.layout.{LayoutRect, grid_layout, truncate_to_width, text_width}
+use app.ui.render.progress.{progress_bar, progress_bar_html}
+use app.ui.render.fmt.{fmt_decimal, fmt_bytes, truncate}
+use app.ui.render.css.{css_for_components}
+use app.ui.render.table.{TableBuilder, render_html_table_limited}
+use app.ui.render.canvas2d.{scene_to_canvas_html}
+use common.render_scene.scene.{RenderScene, SceneCommand}
+use app.ui.render.html_widgets.{render_html_widget}
+use common.ui.widget.{WidgetNode, UITree, UIState}
+use common.ui.state.{init_state}
+use app.ui.web.auth_params.{ui_web_request_head_status}
+use app.ui.web.html.{wm_root_data_attrs}
+use app.buildrunner.cli_files_v1.{builder_cli_parent_directory_v1, builder_cli_output_parent_safe_v1}
+use app.buildrunner.process_evidence.{build_runner_process_evidence_decode_v1}
+use app.buildrunner.compiler_service_adapter.{
+    CompilerServiceArtifactV1,
+    CompilerServiceDiagnosticV1,
+    CompilerServiceVerifiedStampV1,
+    compiler_service_stamp_encode_v1,
+    compiler_service_stamp_decode_v1,
+    compiler_service_verified_outputs_match_v1
+}
+use app.buildrunner.scv_session_record_v1.{build_runner_scv_record_parse_v1}
+use app.bootstrap_builder.process_port.{builder_process_portable_v1}
+use std.common.string_core.{text_to_bytes}
+
+describe "ui.render hardening":
+
+    it "escapes JS text payloads and sanitizes canvas_id in scene_to_canvas_html":
+        val cmd = SceneCommand(
+            kind: "text",
+            x: 10,
+            y: 20,
+            width: 0,
+            height: 0,
+            color: 0xffffffu32,
+            stroke_width: 1,
+            font_size: 14,
+            text_val: "x');alert(1);</script>"
+        )
+        val scene = RenderScene(viewport_w: -50, viewport_h: 200, commands: [cmd])
+        val html = scene_to_canvas_html(scene, "bad\" id='x")
+        expect(html.contains("</script><script>")).to_be(false)
+        expect(html.contains("alert(1)")).to_be(true)
+        expect(html.contains("\\'")).to_be(true)
+        expect(html.contains("\\u003c/script\\u003e")).to_be(true)
+        expect(html.contains("width=\"0\"")).to_be(true)
+        expect(html.contains("if(!el||!el.getContext)return")).to_be(true)
+
+    it "sanitizes CSS vars, values, and grid column counts":
+        expect(css_color_var("x);color:red")).to_equal("var(--xcolorred)")
+        val g = html_grid(-3, "10px; background:url(x)", ["<div>a</div>"])
+        expect(g.contains("repeat(1, 1fr)")).to_be(true)
+        expect(g.contains(";")).to_be(true)
+        expect(g.contains("url(")).to_be(false)
+        val b = html_badge("ok", "red\" onclick=\"x")
+        expect(b.contains("onclick=")).to_be(false)
+
+    it "strips CSI and OSC sequences without swallowing trailing text":
+        expect(strip_ansi("a\u{001b}[2Jb\u{001b}]0;title\u{0007}c")).to_equal("abc")
+        expect(strip_ansi("x\u{001b}]0;t\u{001b}\\y")).to_equal("xy")
+        expect(fg_256(999)).to_equal("\u{001b}[38;5;255m")
+        expect(fg_256(-5)).to_equal("\u{001b}[38;5;0m")
+
+    it "bounds grid_layout and keeps truncate_to_width within max_width":
+        val rects = grid_layout(LayoutRect.new(0, 0, 10, 10), 2, 2, -5)
+        expect(rects.len()).to_equal(2)
+        expect(rects[0][0].width).to_equal(5)
+        val truncated = truncate_to_width("abcdefghij", 6)
+        expect(truncated).to_equal("abc...")
+        expect(text_width(truncated)).to_equal(6)
+        expect(text_width("a\u{001b}[2Jb")).to_equal(2)
+
+    it "clamps progress values and handles negative decimals and zero max_len":
+        val bar = progress_bar(150, 100, 10)
+        expect(bar.contains("100")).to_be(true)
+        val html = progress_bar_html(-5, 10)
+        expect(html.contains("width:0")).to_be(true)
+        expect(fmt_decimal(-0.5, 2)).to_equal("-0.50")
+        expect(fmt_bytes(1073741824)).to_equal("1 GB")
+        expect(truncate("hello", -1)).to_equal("")
+        expect(css_for_components(["card", "card"])).to_equal(css_for_components(["card"]))
+
+    it "escapes HTML in TableBuilder.build_html and render_html_table_limited":
+        val tbl = TableBuilder.new(["<b>H</b>"]).add_row(["<script>x</script>"])
+        val html = tbl.build_html()
+        expect(html.contains("<script>")).to_be(false)
+        expect(html.contains("&lt;script&gt;x&lt;/script&gt;")).to_be(true)
+        val lim = render_html_table_limited(["<h>"], [["<c>"]], 5)
+        expect(lim.contains("&lt;h&gt;")).to_be(true)
+        expect(lim.contains("&lt;c&gt;")).to_be(true)
+
+    it "escapes widget HTML and blocks unsafe image schemes":
+        var img = WidgetNode.new("img\"><x>", "image")
+        img.set_prop("src", "javascript:alert(1)")
+        img.set_prop("alt", "\"onerror=x")
+        val state = init_state(UITree.new(img))
+        val rendered = render_html_widget(img, state)
+        expect(rendered.contains("javascript:")).to_be(false)
+        expect(rendered.contains("\"onerror=")).to_be(false)
+        expect(rendered.contains("src=\"\"")).to_be(true)
+        expect(rendered.contains("&quot;onerror=x")).to_be(true)
+
+    it "guards against panel style injection and widget cycles":
+        var p = WidgetNode.new("p1", "panel")
+        p.set_prop("width", "10;background:url(x)\" onclick=\"bad")
+        p.set_prop("height", "5;color:red")
+        val state = init_state(UITree.new(p))
+        val html = render_html_widget(p, state)
+        expect(html.contains("url(")).to_be(false)
+        expect(html.contains("onclick=")).to_be(false)
+        expect(html.contains("color:red")).to_be(false)
+
+describe "ui.web hardening":
+
+    it "escapes theme attribute in wm_root_data_attrs":
+        val attrs = wm_root_data_attrs("dark\" onclick=\"evil")
+        expect(attrs.contains("&quot;")).to_be(true)
+        expect(attrs.contains("\" onclick=")).to_be(false)
+
+    it "enforces byte_len in ui_web_request_head_status":
+        val multi = "\u{00e9}".repeat(5000)
+        expect(ui_web_request_head_status("GET / HTTP/1.1", "X-Big: {multi}\n")).to_equal("request_head_too_large")
+
+describe "buildrunner hardening":
+
+    it "handles root slash parent and rejects traversal in builder_cli_output_parent_safe_v1":
+        val proc = builder_process_portable_v1()
+        expect(builder_cli_parent_directory_v1("/foo")).to_equal("/")
+        expect(builder_cli_output_parent_safe_v1("/tmp/root", "../../outside/file", proc)).to_be(false)
+        expect(builder_cli_output_parent_safe_v1("/tmp/root", "../escape", proc)).to_be(false)
+
+    it "rejects multi-byte oversized process evidence payloads":
+        val big = "\u{00e9}".repeat(1100)
+        val res = build_runner_process_evidence_decode_v1(big)
+        expect(res.is_err()).to_be(true)
+
+    it "rejects delimiter injection and traversal in compiler service verified stamps":
+        val digest = "a".repeat(64)
+        val bad_art = CompilerServiceArtifactV1(
+            unit_id: "u1",
+            output_path: "../../escape.o",
+            output_digest: digest,
+            byte_len: 10
+        )
+        val bad_stamp = CompilerServiceVerifiedStampV1(
+            request_digest: digest,
+            runner_mode: "cold",
+            exit_code: 0,
+            artifacts: [bad_art],
+            diagnostics: []
+        )
+        expect(compiler_service_stamp_encode_v1(bad_stamp)).to_equal("")
+        expect(compiler_service_verified_outputs_match_v1(bad_stamp, "/tmp")).to_be(false)
+        val inj_mode = CompilerServiceVerifiedStampV1(
+            request_digest: digest,
+            runner_mode: "cold\nART\tfake",
+            exit_code: 0,
+            artifacts: [],
+            diagnostics: []
+        )
+        expect(compiler_service_stamp_encode_v1(inj_mode)).to_equal("")
+        val forged_row = "SIMPLE-COMPILER-VERIFIED-STAMP-1\t{digest}\tcold\t0\nART\tu1\t../x\t{digest}\t1\n"
+        expect(compiler_service_stamp_decode_v1(forged_row).is_err()).to_be(true)
+
+    it "rejects forged session_digest in build_runner_scv_record_parse_v1":
+        val d = "b".repeat(64)
+        val lb = "{"
+        val rb = "}"
+        val payload = lb + "schema_version: 1, plan_sha256: \"" + d + "\", checkout_root: \"/a\", cache_root: \"/b\", source_scopes: [], snapshot_root: \"/c\", revision_id: \"r1\", commit_id: \"c1\", tree_id: \"t1\", inventory_digest: \"" + d + "\", source_inventory_digest: \"" + d + "\", inventory_generation: 1, task_bindings: " + lb + rb + ", source_only: true, full_artifact_authorized: false, session_digest: \"" + d + "\"" + rb
+        val res = build_runner_scv_record_parse_v1(text_to_bytes(payload))
+        expect(res.is_err()).to_be(true)

@@ -1,0 +1,72 @@
+# A per-file unit whose provider HIR cache entry is removed between planning and
+# loading lowers that provider again instead of failing the build
+# (bug native_build_shared_hir_cache_provider_entry_vanishes_2026-12-23).
+# Real units: each run is a child process doing phase 2 + phase 3 of the lane.
+# The provider is not the entry and imports a module its importers do not.
+use std.spec
+use std.io_runtime.{cwd, dir_create_all, dir_remove_all, env_get, file_copy, getpid, process_run}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val FIXTURE = "test/fixtures/compiler/unit_vanished_provider"
+val HIT = "import interface-hir hit path="
+val VANISHED = "import interface-hir vanished path="
+
+fn run_unit(root: text, number: i64, action: text) -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    val binary = if configured != "": configured else: self_exe_path() ?? "bin/simple"
+    val owner = "0/1@{number}"
+    val (out, err, _code) = process_run("/usr/bin/env", [
+        "SIMPLE_EXECUTION_MODE=interpret", "SIMPLE_FILE_WORKER_UNIT=1", "SIMPLE_NATIVE_FILE_WORKERS=1",
+        "SIMPLE_HIR_SHARD=0/1", "SIMPLE_HIR_SHARD_QUEUE={root}/hir_queue", "SIMPLE_HIR_SHARD_OWNER={owner}",
+        "SIMPLE_HIR_SHARD_CLAIM_LIMIT=1", "SIMPLE_MIR_SHARD=0/1", "SIMPLE_MIR_SHARD_QUEUE={root}/mir_queue",
+        "SIMPLE_MIR_SHARD_OWNER={owner}", "SIMPLE_UNIT_TLDR_ROOT={root}/frontend",
+        "SIMPLE_HIR_CACHE=1", "SIMPLE_HIR_CACHE_DIR={root}/hir", "SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1",
+        "PROBE_ROOT={root}", "PROBE_ACTION={action}",
+        binary, "run", FIXTURE + "/main.spl"])
+    out + "\n" + err
+
+fn provider_digest(out: text) -> text:
+    val parts = out.split("PROBE provider=")
+    if parts.len() != 2: "absent" else: parts[1].split("\n")[0]
+
+# Units 1 and 2 store the two dependencies; each importer is a later unit.
+fn stored_provider(name: text) -> text:
+    val root = "{cwd()}/build/tmp/unit_vanished_provider_{getpid()}_{name}"
+    for dir in ["src/pkg", "hir_queue", "mir_queue", "frontend", "hir"]:
+        expect(dir_create_all("{root}/{dir}")).to_equal(true)
+    for file in ["base", "owner", "user", "late"]:
+        expect(file_copy("{FIXTURE}/src/pkg/{file}.spl", "{root}/src/pkg/{file}.spl")).to_equal(true)
+    expect(run_unit(root, 1, "")).to_contain("PROBE lowered=true")
+    expect(run_unit(root, 2, "")).to_contain("PROBE lowered=true")
+    root
+
+describe "per-file unit whose provider HIR entry vanished":
+    it "lowers the provider once from source and later units load the new entry":
+        val root = stored_provider("remove")
+        val first = run_unit(root, 3, "remove")
+        expect(first).to_contain("PROBE lowered=true")
+        expect(first.split(VANISHED).len()).to_equal(2)
+        val second = run_unit(root, 4, "")
+        expect(second).to_contain("PROBE lowered=true")
+        expect(second).to_contain("{HIT}{root}/src/pkg/owner.spl")
+        expect(second.contains(VANISHED)).to_equal(false)
+        dir_remove_all(root)
+        # The provider's interface is the one an untouched cache gives.
+        val kept = stored_provider("kept")
+        val loaded = run_unit(kept, 3, "")
+        expect(loaded).to_contain("{HIT}{kept}/src/pkg/owner.spl")
+        expect(provider_digest(loaded).len()).to_equal(64)
+        expect(provider_digest(first)).to_equal(provider_digest(loaded))
+        expect(provider_digest(second)).to_equal(provider_digest(loaded))
+        dir_remove_all(kept)
+
+    it "still refuses a damaged entry, and a provider edited after planning":
+        val root = stored_provider("refuse")
+        val damaged = run_unit(root, 3, "damage")
+        expect(damaged).to_contain("PROBE lowered=false")
+        expect(damaged).to_contain("E-UNIT-TLDR-PROVIDER-METADATA: required provider HIR unavailable")
+        expect(damaged.contains(VANISHED)).to_equal(false)
+        val edited = run_unit(root, 4, "edit")
+        expect(edited).to_contain("PROBE lowered=false")
+        expect(edited).to_contain("Module surface/source fingerprint mismatch")
+        dir_remove_all(root)

@@ -1,0 +1,47 @@
+# Prevention spec for seed_two_explicit_imports_of_one_name_last_wins_silently_2026-12-24
+#
+# Verifies that diamond re-exports pointing to one canonical definition, distinct
+# aliases, and plain `use` beating entry-file `export use` remain valid while
+# conflicting re-exports in an imported facade are rejected.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+val PKG = "test.fixtures.compiler.entry_reexport_binding"
+
+describe "Seed two explicit imports conflict prevention":
+    it "pins diamond re-export acceptance and imported-facade conflict rejection":
+        val test_rs = file_read("src/compiler_rust/compiler/tests/entry_reexport_binding.rs")
+        expect(test_rs).to_contain("fn diamond_reexport_and_distinct_aliases_stay_valid()")
+        expect(test_rs).to_contain("fn plain_use_beats_a_reexport_of_the_same_name()")
+
+    it "accepts diamond re-export of one definition in interpreter and JIT when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            dir_create_all("build")
+            val entry_path = "build/_seed_two_explicit_imports_diamond.spl"
+            val entry_src = "use " + PKG + ".two." + "{" + "pick" + "}\nuse " + PKG + ".facade." + "{" + "pick" + "}\nfn main():\n    print(pick(1))\n"
+            file_write(entry_path, entry_src)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _, i_code) = process_run_bounded(seed_bin, ["run", "--no-session-daemon", entry_path], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, _, j_code) = process_run_bounded(seed_bin, ["run", "--no-session-daemon", entry_path], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            file_delete(entry_path)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("2")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("2")
+        else:
+            val loader_rs = file_read("src/compiler_rust/compiler/src/pipeline/module_loader.rs")
+            expect(loader_rs).to_contain("seed_two_explicit_imports_of_one_name_last_wins_silently_2026-12-24")

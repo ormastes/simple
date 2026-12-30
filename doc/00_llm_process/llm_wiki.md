@@ -69,10 +69,12 @@ admission.
   Pass `--from-seed` / `--cold-bootstrap` (or `--full-bootstrap` in CI) ONLY when
   intentionally rebuilding Phase 1 & Phase 2 from the Rust seed; pass `--skip-seed`
   to require an existing Phase 3+ compiler without seed fallback.
-- **Compile mode & `(platform, cpu)` link policy:** `--compile-mode=shard` is
-  **DEFAULT** in `build-phase3-phase4.sh` (`SIMPLE_FILE_WORKERS=0`,
-  `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`); `--compile-mode=file`
-  (`SIMPLE_FILE_WORKERS=1`) is optional. `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}`
+- **Compile mode & `(platform, cpu)` link policy:** `--compile-mode=file`
+  (`src -> obj`, `SIMPLE_FILE_WORKERS=1`) is **DEFAULT and mandatory** everywhere
+  (pure-Simple AND Rust seed via `seed_phased_route_debug_gate`). Phased HIR/MIR/OBJ
+  (`--build-mode=phased`, `--compile-mode=shard`, `SIMPLE_HIR_SHARDING=1`,
+  `SIMPLE_MIR_SHARDING=1`, `SIMPLE_MIR_SHARD_COUNT`, or unguarded `SIMPLE_FILE_WORKERS=0`)
+  is **forbidden unless explicitly approved by the user** with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}`
   enforces mandatory **`native_host_match`** (`target (platform, cpu) == host (os, arch)`),
   minimizing `simple` to link **only** thin entry + `(platform, cpu)` static
   primitive archive (`libsimple-primitive-<platform>-<cpu>.a`) + dead-stripped
@@ -317,6 +319,13 @@ budgets from matched paired samples; release cohort floors still apply.
 - **Agent lookup rule:** for "showcase" requests, use the canonical subtree
   above, not the legacy flat demos (`widget_showcase*_gui.spl` era); tier
   split is file-based (extended imports core), never a `SHOWCASE_TIER` env.
+
+## App store registration and publishing
+
+Use the [app-store-publish skill](../../.claude/skills/app-store-publish.md) for
+developer accounts, signing, test tracks and store releases (Google, Apple,
+Microsoft and others). SPipe owns the procedure and the dated store facts;
+account names and team IDs never go into either repository.
 
 ## SPipe surfaces (which "spipe" do you mean?)
 
@@ -1416,3 +1425,24 @@ these hard contracts (full detail: the `release` skill and
 - **Architecture & C parity rules:** [pure_simple_cryptography_and_secure_coding.md](../04_architecture/crypto/pure_simple_cryptography_and_secure_coding.md).
 - **SEQ secure-coding expert skill:** [secure_crypto/skill.md](feature_expert/secure_crypto/skill.md) (`knowledge_registry.sdn` routes `secure_crypto`, `pure_simple_cryptography`, `src/lib/common/crypto/**`, and `src/os/crypto/**` here).
 - **Current status summary (`release/1.0.0`):** Wave 1 + Wave 2 landed: purpose façade (`std.common.crypto.purpose` with Argon2id hash/verify, HKDF-SHA-512 session KDF, Ed25519/ML-DSA-87/65/dual release verifiers), streaming SHA-256/SHA-512/BLAKE3 + FIPS 202 SHAKE-128/256, checked `ML-KEM-512/768/1024`, ML-DSA FIPS 204 `c_tilde` widths + external `ctx` + exports, SLH-DSA FIPS 205 §11.2.1 SHA-2 separation + `H_msg` + external `ctx`, `dual_backend_verify_both_bytes`, `nvfs` legacy quarantine + `encryption_v2.spl`, and `tuf_versioned_v2.spl`. Open items: external NIST ACVP vector runs for ML-DSA-65/87 & full-size SLH-DSA-256s, ARM64/x86-64 native AOT parity benchmarks (ARM64 `native-build` blocked on host `llc`/`clang` + MIR shard ICE; scalar Cranelift JIT vs OpenSSL 3.0.13 recorded in `doc/09_report/pure_simple_crypto_aarch64_baseline_2026-12-06.md`), TLS/SSH PQ handshakes, and OS cutover.
+
+## Tracking DBs (bug / todo / feature) & split-repo ownership
+
+- **Bug DB (`doc/08_tracking/bug/`):**
+  - `doc/08_tracking/bug/bug_db.sdn` is **frozen legacy forever** — never append, edit, or prune rows there.
+  - **Canonical mutable records:** per-bug sealed shards `doc/08_tracking/bug/db/<bug_id>.sdn`, each sealed by **exactly one** `*.xxh3_*.csm` sidecar. On load (`src/lib/nogc_sync_mut/database/bug.spl`), each shard overrides any legacy row with the same `id`. Always reseal edited shards via `sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/bug/db/<bug_id>.sdn`.
+  - **Canonical counts:** counting only `db/*.sdn` misses the few unsharded "mono-only" legacy rows still in `bug_db.sdn`; canonical totals load `bug_db.sdn` + shard overrides (see [bug_db_counting.md](../07_guide/infra/tracking/bug_db_counting.md) and [bug_db_shards.md](../05_design/infra/tracking/bug_db_shards.md)).
+  - **Split-repo closures:** use `status=closed` + `bug_disposition=superseded` + immutable 40-hex GitHub blob URL (`https://github.com/ormastes/<dest_repo>/blob/<40-hex-sha>/doc/08_tracking/bug/db/<id>.sdn`), enforced fail-closed by `scripts/check/check-bug-close-evidence.shs`.
+- **TODO DB (`doc/08_tracking/todo/todo_db.sdn`):**
+  - Sealed by a single `.xxh3_*.csm` sidecar; reseal via `sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/todo/todo_db.sdn`.
+  - **Never renumber or delete numeric IDs** (preserves commit-log and `plan12` integrity). Transferred items become `closed` tombstones with `todo_disposition=superseded` pointing to the destination repo's immutable 40-hex GitHub blob URL.
+- **Feature DB (`doc/08_tracking/feature/feature_db.sdn`):**
+  - Frozen 27-column `features` table + 8 v2 side tables (`feature_classification`, `feature_scope_selectors`, `feature_affected_components`, `feature_acceptance`, `feature_effort`, `feature_acceptance_receipts`, `feature_disposition`, `feature_blockers`); currently carries **no** `.csm` sidecar.
+  - **Never renumber or delete feature IDs.** Transferred features become `status=closed` with `external_system=github`, `external_id=<dest_repo>:<id>`, `external_url` + `feature_disposition=superseded` pointing to the destination repo's immutable 40-hex GitHub blob URL.
+- **Root-cause ownership rule (§6) & satellite repos:**
+  - Compiler, toolchain, bootstrap seed, runtime, shared `src/lib/` stdlib, and `ormastes/simple`-owned P5 CI bugs/TODOs/features **stay in `ormastes/simple`** (with cross-links to product repos).
+  - Product-only records belong in their canonical satellite repo's `doc/08_tracking/` (`ormastes/simple-os`, `ormastes/simple-ide`, `ormastes/simple-browser`, `ormastes/simple-caret-suite`, `ormastes/simple-spostgre`, `ormastes/svllm`, `ormastes/simple-erp`, `ormastes/simple-payment`, `ormastes/simple-restaurant`, `ormastes/simple.nvim`).
+- **Split-repo migration CLI & workflow:**
+  - CLI: `simple tracking migrate-repo --mode=<plan|export|supersede> --donor=<dir> --dest=<dir> --dest-repo=<owner/repo> [--dest-sha=<40-hex>] [--bugs=...] [--todos=...] [--features=...] [--date=YYYY-MM-DD] [--dry-run]`.
+  - Workflow: `plan` -> `export` -> review/merge PR in satellite repo -> capture exact 40-hex merged commit SHA -> `supersede` in `ormastes/simple` -> `reseal-sdn-crc32.shs` -> record receipt (e.g. `doc/03_plan/infra/ecosystem_presentation/repo_split_db_migration_receipt_2026-12-22.sdn`) -> run tracking/seal/evidence gates (`scripts/check/check-sdn-crc32-sealed.shs`, `scripts/check/check-sdn-row-shape.shs`, `scripts/check/check-tracking-db-unique-ids.shs`, `scripts/check/check-bug-close-evidence.shs`, `scripts/check/check-bug-status-consistency.shs`, `scripts/check/bug-db-shard.shs check`).
+  - Canonical guide & policy: [repo_split_db_migration.md](../07_guide/infra/tracking/repo_split_db_migration.md), [tracking_acceptance_policy.md](../07_guide/infra/tracking/tracking_acceptance_policy.md), [Tracking README](../08_tracking/README.md).

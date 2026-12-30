@@ -21,6 +21,26 @@ use compiler.types.units.unit_ops.{
     UNIT_OP_CMP, UNIT_OP_BIT, UNIT_OPERAND_INT, UNIT_OPERAND_FLOAT
 }
 
+fn _array_concat_storage_class_v1(t: HirType) -> i64:
+    match t.kind:
+        case HirTypeKind.Int(_, _): 1
+        case HirTypeKind.Float(_): 2
+        case HirTypeKind.Bool: 3
+        case HirTypeKind.Char: 4
+        case HirTypeKind.Str: 5
+        case HirTypeKind.Any: 6
+        case _: 0
+
+fn _array_concat_elem_label_v1(t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Int(bits, signed): (if signed: "i" else: "u") + "{bits}"
+        case HirTypeKind.Float(bits): "f{bits}"
+        case HirTypeKind.Bool: "bool"
+        case HirTypeKind.Char: "char"
+        case HirTypeKind.Str: "text"
+        case HirTypeKind.Any: "any"
+        case _: "other"
+
 impl HmInferContext:
     me unit_gate_operand_name(ty: HirType) -> text:
         """Matrix spelling of an operand: declared type name, "int"/"float"
@@ -117,7 +137,20 @@ impl HmInferContext:
                                 span: span))
                         case _: pass
                 match self.unify(left, right):
-                    case Err(e): Err(e)
+                    case Err(e):
+                        if op == HirBinOp.Add:
+                            match (lk.kind, rk.kind):
+                                case (HirTypeKind.Array(el1, _), HirTypeKind.Array(el2, _)):
+                                    val r1: HirType = self.resolve(el1)
+                                    val r2: HirType = self.resolve(el2)
+                                    val c1 = _array_concat_storage_class_v1(r1)
+                                    val c2 = _array_concat_storage_class_v1(r2)
+                                    if c1 != 0 and c2 != 0 and c1 != c2:
+                                        return Err(TypeInferError.Other(
+                                            message: "E-TYPE-ARRAY-CONCAT: cannot concatenate arrays of incompatible element types '{_array_concat_elem_label_v1(r1)}' and '{_array_concat_elem_label_v1(r2)}'",
+                                            span: span))
+                                case _: pass
+                        Err(e)
                     case _: Ok(self.resolve(left))
 
             # Comparison: operands same type, return bool
@@ -225,6 +258,34 @@ impl HmInferContext:
             case HirExprKind.NamedVar(sym, _): self.exists_check_locals.contains_key(sym.id)
             case _: false
 
+    me reject_optional_bool_condition_v1(expr: HirExpr, expr_type: HirType) -> bool:
+        """Report a `bool?` that is read as a condition; true when reported.
+
+        No lane tests its value: compiled code tests presence, so a present
+        `Some(false)` is true. A guard such as `x != None` does not change the
+        stored word, so the declared type of a local counts, not its narrowed one.
+        """
+        if self.is_exists_check_value(expr): return false
+        var read_type = self.resolve(expr_type)
+        match expr.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                # `if val v = x` binds the payload, but keeps the type of x for v.
+                if not self.if_val_locals.contains_key(sym.id):
+                    if val declared = self._lookup_symbol_type(sym.id):
+                        read_type = self.resolve(declared)
+            case _: pass
+        var payload = read_type
+        match read_type.kind:
+            case HirTypeKind.Optional(inner): payload = self.resolve(inner)
+            case _: return false
+        match payload.kind:
+            case HirTypeKind.Bool: pass
+            case _: return false
+        self.error(TypeInferError.Other(
+            "E-OPTION-BOOL-COND: a `bool?` cannot be a condition{self.option_vs_bare_operand_label(expr)}: write `x ?? false` for its value, `if val v = x` to bind it, or `x.?` for presence",
+            expr.span))
+        true
+
     me infer_bool_condition(cond: HirExpr, span: Span, use_subsume: bool = false) -> Result<(), TypeInferError>:
         """Infer and check a branch/loop/guard condition expression.
 
@@ -239,12 +300,19 @@ impl HmInferContext:
                     case HirBinOp.And | HirBinOp.Or:
                         match self.infer_bool_condition(left, left.span, false):
                             case Err(e): return Err(e)
-                            case Ok(_): return self.infer_bool_condition(right, right.span, false)
+                            case Ok(_):
+                                self.narrowing.push_scope()
+                                self.note_present_keys_v1(left, op == HirBinOp.And, true)
+                                val right_result = self.infer_bool_condition(right, right.span, false)
+                                self.narrowing.pop_scope()
+                                return right_result
                     case _: pass
             case _: pass
         match self.synthesize_expr(cond):
             case Ok(cond_ty):
                 if self.is_exists_check_value(cond):
+                    return Ok(())
+                if self.reject_optional_bool_condition_v1(cond, cond_ty):
                     return Ok(())
                 val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
                 if use_subsume:
@@ -370,7 +438,7 @@ impl HmInferContext:
     # Flow-Sensitive Narrowing Helpers
     # =========================================================================
 
-    me _lookup_symbol_type(sym_id: i64) -> HirType?:
+    fn _lookup_symbol_type(sym_id: i64) -> HirType?:
         """Look up the current type of a symbol by ID for narrowing analysis.
 
         Used as the type_lookup callback for analyze_condition.
@@ -389,6 +457,61 @@ impl HmInferContext:
             fn(sym_id: i64) -> HirType?: self._lookup_symbol_type(sym_id),
             fn(sym_id: i64) -> bool: self.if_val_locals.contains_key(sym_id) or self.exists_check_locals.contains_key(sym_id)
         )
+
+    me note_present_keys_v1(cond: HirExpr, holds: bool, with_var: bool):
+        """Note the locals that `cond` proves present when its value is `holds`.
+        Only `[W-DICT-OPTIONAL-KEY]` asks for them; the type of the local stays
+        `K?`. `x == None` counts, `x == nil` does not: compiled code answers the
+        second one wrongly for a `None`. A `var` counts only inside the same
+        expression, where it is not assigned."""
+        match cond.kind:
+            case HirExprKind.Binary(op, left, right):
+                match op:
+                    case HirBinOp.And | HirBinOp.Or:
+                        if holds == (op == HirBinOp.And):
+                            self.note_present_keys_v1(left, holds, with_var)
+                            self.note_present_keys_v1(right, holds, with_var)
+                    case HirBinOp.Eq | HirBinOp.NotEq:
+                        if holds == (op == HirBinOp.NotEq):
+                            if is_none_name_v1(right): self.note_present_key_v1(left, with_var)
+                            elif is_none_name_v1(left): self.note_present_key_v1(right, with_var)
+                            elif right.kind == HirExprKind.NilLit: self.note_non_nil_key_v1(left, with_var)
+                            elif left.kind == HirExprKind.NilLit: self.note_non_nil_key_v1(right, with_var)
+                    case _: pass
+            case HirExprKind.Unary(op, operand):
+                match op:
+                    case HirUnaryOp.Not: self.note_present_keys_v1(operand, not holds, with_var)
+                    case _: pass
+            case HirExprKind.ExistsCheck(base):
+                if holds: self.note_present_key_v1(base, with_var)
+            case HirExprKind.MethodCall(receiver, method, args, _):
+                if args.len() == 0 and method == (if holds: "is_some" else: "is_none"):
+                    self.note_present_key_v1(receiver, with_var)
+            case _: pass
+
+    me note_arms_not_taken_v1(arms: [HirIfArm], count: i64):
+        for i in 0..count:
+            val arm: HirIfArm = arms[i]
+            self.note_present_keys_v1(arm.cond, false, false)
+
+    me note_surviving_arm_v1(arms: [HirIfArm], survivor: i64):
+        """Only one arm goes on after the `if`: what it proved holds from there."""
+        self.note_arms_not_taken_v1(arms, survivor)
+        if survivor < arms.len():
+            val arm: HirIfArm = arms[survivor]
+            self.note_present_keys_v1(arm.cond, true, false)
+
+    me note_present_key_v1(expr: HirExpr, with_var: bool):
+        val id = local_symbol_id_v1(expr)
+        if id < 0: return
+        if not with_var and self.mutable_symbols.contains_key(id) and self.mutable_symbols[id]: return
+        self.narrowing.add_present(id)
+
+    me note_non_nil_key_v1(expr: HirExpr, with_var: bool):
+        val id = local_symbol_id_v1(expr)
+        if id < 0: return
+        if not with_var and self.mutable_symbols.contains_key(id) and self.mutable_symbols[id]: return
+        self.narrowing.add_non_nil(id)
 
     me _add_immutable_facts(facts: [NarrowingFact]):
         """Add narrowing facts to the current scope, filtering out mutable symbols.

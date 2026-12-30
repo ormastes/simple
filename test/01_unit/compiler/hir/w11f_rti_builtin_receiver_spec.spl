@@ -1,0 +1,117 @@
+# @cover src/compiler/20.hir/return_type_interface_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# RTI receiver_owner_with_args non-nominal declared receivers (W11-F)
+
+Regression spec for `native_method_chain_on_generic_call_result_e_rti_003_2026-12-26`:
+When a caller supplies a concrete builtin/composite `receiver_type` (Str, Int,
+Array, Dict, Optional, Result, etc.) to `receiver_owner_with_args`, it must
+return `E-RTI-001` ("is not a struct/class") immediately instead of falling
+through to `callee_return(receiver, ..., nil)` and emitting `E-RTI-003` when the
+receiver expression hangs on a generic call result.
+
+Unknown/erased/generic declared shapes (`Any`, `Infer`, `TypeParam`) still fall
+through so unsubstituted generic receivers keep their existing `E-RTI-003` check.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.return_type_interface_v1.*
+
+val SRC = """
+struct Word:
+    s: text
+
+fn id<T>(a: T) -> T:
+    a
+
+fn call_id(w: Word) -> Word:
+    id(w)
+"""
+
+fn lower_hir() -> HirModule:
+    val ast = parse_full_frontend(SRC, "w11f_rti_probe.spl", "w11f_rti_probe", Logger(level: 0))
+    var lowering = HirLowering.with_filename("w11f_rti_probe.spl")
+    lowering.lower_module(ast)
+
+fn table_of(hir: HirModule) -> ReturnTypeInterfaceTable:
+    var table = ReturnTypeInterfaceTable.new()
+    table.register_hir_module(hir).unwrap()
+    table
+
+fn generic_call_expr(hir: HirModule) -> HirExpr:
+    var found: HirExpr? = None
+    for f in hir.functions.values():
+        if f.name == "call_id":
+            found = Some(f.body.value)
+    found.unwrap()
+
+fn err_code<T>(r: Result<T, RtiError>) -> text:
+    match r:
+        case Ok(_): "ok"
+        case Err(e): e.code
+
+fn err_message<T>(r: Result<T, RtiError>) -> text:
+    match r:
+        case Ok(_): ""
+        case Err(e): e.message
+
+describe "RTI receiver_owner_with_args with non-nominal declared receiver_type":
+    it "returns E-RTI-001 instead of falling through to E-RTI-003 for concrete builtins":
+        val hir = lower_hir()
+        val table = table_of(hir)
+        val recv = generic_call_expr(hir)
+        val sp = Span.empty()
+        val str_t = HirType(kind: HirTypeKind.Str, span: sp)
+        val int_t = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val arr_t = HirType(kind: HirTypeKind.Array(int_t, None), span: sp)
+        val dict_t = HirType(kind: HirTypeKind.Dict(str_t, int_t), span: sp)
+        val opt_t = HirType(kind: HirTypeKind.Optional(int_t), span: sp)
+        val res_t = HirType(kind: HirTypeKind.Result(int_t, str_t), span: sp)
+
+        for ty in [str_t, int_t, arr_t, dict_t, opt_t, res_t]:
+            val owner_res = table.receiver_owner_with_args(recv, hir.symbols, Some(ty), [])
+            expect(err_code(owner_res)).to_equal("E-RTI-001")
+            expect(err_message(owner_res)).to_contain("is not a struct/class")
+
+    it "returns E-RTI-001 for composite receivers carrying an unbound TypeParam":
+        val hir = lower_hir()
+        val table = table_of(hir)
+        val recv = generic_call_expr(hir)
+        val sp = Span.empty()
+        val tp = HirType(kind: HirTypeKind.TypeParam("T", []), span: sp)
+        val arr_tp = HirType(kind: HirTypeKind.Array(tp, None), span: sp)
+
+        val owner_res = table.receiver_owner_with_args(recv, hir.symbols, Some(arr_tp), [])
+        expect(err_code(owner_res)).to_equal("E-RTI-001")
+        expect(err_message(owner_res)).to_contain("is not a struct/class")
+
+    it "falls through to callee_return for Any, Infer, and bare TypeParam":
+        val hir = lower_hir()
+        val table = table_of(hir)
+        val recv = generic_call_expr(hir)
+        val sp = Span.empty()
+        val any_t = HirType(kind: HirTypeKind.Any, span: sp)
+        val infer_t = HirType(kind: HirTypeKind.Infer(0, 0), span: sp)
+        val tp_t = HirType(kind: HirTypeKind.TypeParam("T", []), span: sp)
+
+        for ty in [any_t, infer_t, tp_t]:
+            val owner_res = table.receiver_owner_with_args(recv, hir.symbols, Some(ty), [])
+            expect(err_code(owner_res)).to_equal("E-RTI-003")
+
+    it "keeps nominal receiver resolution unchanged":
+        val hir = lower_hir()
+        val table = table_of(hir)
+        val recv = generic_call_expr(hir)
+        var word_type: HirType? = None
+        for f in hir.functions.values():
+            if f.name == "call_id":
+                word_type = Some(f.return_type)
+        val owner_res = table.receiver_owner_with_args(recv, hir.symbols, word_type, [])
+        expect(err_code(owner_res)).to_equal("ok")

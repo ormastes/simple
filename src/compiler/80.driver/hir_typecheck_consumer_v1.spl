@@ -1,6 +1,7 @@
 # Complete-body read-only HM/frontend/visibility consumer shared by retained
 # driver and owned archive leases. No CompileContext/driver orchestration.
 use compiler.hir.hir_types.{HirModule}
+use compiler.hir.return_type_interface_v1.{rti_declared_return_v1}
 use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
 use compiler.types.type_infer_types.{HmInferContext, HmProjectTypeLayerV1, TypeInferError}
 use compiler.hir.hir.{HirType, HirTypeKind}
@@ -13,9 +14,10 @@ use compiler.types.cfg_decl_check.{cfg_decl_check_module}
 use compiler.common.api_signature_facts_v1.{ApiSignatureFactsV1}
 use compiler.types.type_infer.api_signature_projection_v1.{project_api_signatures_v1}
 use compiler.driver.driver_unit_profile.{unit_profile_apply, unit_profile_drain_diagnostics}
+use compiler.types.units.unit_ops.{unit_op_take_warnings}
 use compiler.core.unit_constraint.{unit_constraint_drain_conflicts_for}
 use compiler.semantics.must_use_discard.{must_use_discard_scan_module}
-use compiler.common.must_use_policy.{must_use_finding_severity}
+use compiler.common.must_use_policy.{must_use_finding_severity, MUST_USE_CODE_TEMP_MUTATION}
 use std.nogc_async_mut.io.env_ops.{env_get}
 
 # The only values a typecheck body lease may retain. No HIR/type/symbol roots.
@@ -34,9 +36,13 @@ enum OptionShapeSeverityVerdictV1:
 pub fn option_shape_severity_verdict_v1(msg: text) -> OptionShapeSeverityVerdictV1:
     """Option/nil pattern and Option method receiver/default mismatches are hard compile errors even under Advisory."""
     val is_mandatory = (msg.contains("error[SPL-PAT-001]") or
+        msg.contains("error[E1003] [E-OPTION-INTO-PLAIN]") or
+        msg.contains("error[E1003] [E-MATCH-LITERAL-KIND]") or
         msg.contains("Option method '") or
         msg.contains("Option pattern '") or
         msg.contains("E-OPTION-UNGUARDED-ASSIGN") or
+        msg.contains("E-CTOR-OPTION-ARG") or
+        msg.contains("E-TYPE-ARRAY-CONCAT") or
         msg.contains("cannot satisfy the non-optional return type") or
         msg.contains("Result method 'unwrap_or' default argument type mismatch"))
     if is_mandatory:
@@ -129,12 +135,11 @@ fn _span_key_v1(t: HirType) -> text:
 
 # Bootstrap HIR lowering (SIMPLE_BOOTSTRAP) erases a declared return such as
 # `-> fn()` to the builtin i64 return ABI, stamped with the FUNCTION's span
-# (bootstrap_builtin_return_type in declaration_lowering.spl); a written
-# `-> i64` keeps its annotation span. HM checks the body against that erased
-# slot, so `return some_fn` reads as fn-value-into-i64. That is an artifact of
-# the lowering, not a data slot the program wrote: key those returns so the
-# mandatory gate leaves them at pass severity (bug
-# bootstrap_erased_fn_return_trips_fn_value_gate_2026-12-16).
+# (bootstrap_builtin_return_type in declaration_lowering.spl). Non-extern
+# written `-> i64` returns also take that ABI span, so consult
+# `rti_declared_return_v1` to recover the written declaration: only returns
+# whose declared type is NOT a plain data slot are exempt from the mandatory
+# fn-value gate (bug bootstrap_erased_fn_return_trips_fn_value_gate_2026-12-16).
 pub fn bootstrap_erased_return_keys_v1(m: HirModule) -> Dict<text, bool>:
     var keys: Dict<text, bool> = {}
     for f in m.functions.values():
@@ -142,7 +147,9 @@ pub fn bootstrap_erased_return_keys_v1(m: HirModule) -> Dict<text, bool>:
             case HirTypeKind.Int(bits, signed):
                 val fn_key = "{f.span.start}:{f.span.end}:{f.span.line}:{f.span.col}"
                 if bits == 64 and signed and _span_key_v1(f.return_type) == fn_key:
-                    keys[fn_key] = true
+                    val declared = rti_declared_return_v1(m, f)
+                    if not typecheck_type_is_plain_data_v1(declared):
+                        keys[fn_key] = true
             case _: pass
     keys
 
@@ -206,6 +213,39 @@ fn _is_non_optional_return_mismatch_v1(ierr: TypeInferError) -> bool:
     match ierr:
         case TypeInferError.Other(detail, _): detail.contains("cannot satisfy the non-optional return type")
         case _: false
+
+fn _is_unguarded_option_assign_v1(ierr: TypeInferError) -> bool:
+    match ierr:
+        case TypeInferError.Other(detail, _): detail.contains("E-OPTION-UNGUARDED-ASSIGN")
+        case _: false
+
+fn _is_ctor_option_arg_v1(ierr: TypeInferError) -> bool:
+    match ierr:
+        case TypeInferError.Other(detail, _): detail.contains("E-CTOR-OPTION-ARG")
+        case _: false
+
+fn _is_array_concat_mismatch_v1(ierr: TypeInferError) -> bool:
+    match ierr:
+        case TypeInferError.Other(detail, _): detail.contains("E-TYPE-ARRAY-CONCAT")
+        case _: false
+
+fn _has_other_error_at_same_span_v1(errors: [TypeInferError], idx: i64) -> bool:
+    val target_span = errors[idx].span()
+    var j = 0
+    while j < errors.len():
+        if j != idx:
+            val other = errors[j]
+            val other_msg = other.message()
+            val is_same_or_warning = (other_msg.contains("error[E1003] [E-OPTION-INTO-PLAIN]") or
+                other_msg.contains("error[E1003] [E-RETURN-TYPE]") or
+                other_msg.contains("[W-") or
+                other_msg.contains("warning["))
+            if not is_same_or_warning:
+                val ospan = other.span()
+                if ospan.line == target_span.line and ospan.col == target_span.col and ospan.start == target_span.start and ospan.end == target_span.end:
+                    return true
+        j = j + 1
+    false
 
 pub fn collect_module_typecheck_receipt_v1(
     name: text, m: HirModule, severity: TypecheckPassSeverity,
@@ -290,6 +330,60 @@ pub fn collect_module_typecheck_receipt_v1(
             errors.push(msg)
             e_idx = e_idx + 1
             continue
+        elif msg.contains("[W-DICT-OPTIONAL-KEY]"):
+            # Decision 32. An index was the generic mismatch before and stays
+            # an error of a strict profile; the other kinds were not reported.
+            val key_denied = match severity:
+                case TypecheckPassSeverity.Deny: msg.contains("[W-DICT-OPTIONAL-KEY] (index)")
+                case _: false
+            if key_denied:
+                errors.push(msg)
+            else:
+                warnings.push(msg)
+            e_idx = e_idx + 1
+            continue
+        elif msg.contains("error[E1003] [E-OPTION-INTO-PLAIN]"):
+            val dup_in_deny = match severity:
+                case TypecheckPassSeverity.Deny: _has_other_error_at_same_span_v1(ictx.errors, e_idx)
+                case _: false
+            if not dup_in_deny:
+                errors.push(msg)
+            e_idx = e_idx + 1
+            continue
+        elif msg.contains("error[E1003] [E-RETURN-TYPE]"):
+            # Decision 51: declared return/tail and `?` error-type mismatches
+            # (`plain`, `other`, `?`) are mandatory errors across all builds.
+            val dup_in_deny = match severity:
+                case TypecheckPassSeverity.Deny: _has_other_error_at_same_span_v1(ictx.errors, e_idx)
+                case _: false
+            if not dup_in_deny:
+                errors.push(msg)
+            e_idx = e_idx + 1
+            continue
+        elif msg.contains("[W-TYPE-ARRAY-ELEM]"):
+            # Decision 20: array types are invariant in their element type.
+            # Promoted from warning to compile error across all severities.
+            errors.push(msg)
+            e_idx = e_idx + 1
+            continue
+        elif msg.contains("[W-OPTION-INTO-PLAIN]") or msg.contains("[W-SOME-OF-OPTIONAL]") or msg.contains("[W-OPTION-OPERAND]") or msg.contains("[W-RETURN-TYPE]") or msg.contains("[W-MATCH-OPT-NO-EMPTY]"):
+            warnings.push(msg)
+            e_idx = e_idx + 1
+            continue
+        elif msg.contains("-TYPE-MIXED-SIGN]"):
+            val sign_denied = match severity:
+                case TypecheckPassSeverity.Deny: msg.contains("[E-TYPE-MIXED-SIGN]")
+                case _: false
+            if sign_denied:
+                errors.push(msg)
+            else:
+                warnings.push(msg)
+            e_idx = e_idx + 1
+            continue
+        elif msg.contains("E-OPTION-BOOL-COND"):
+            errors.push(msg)
+            e_idx = e_idx + 1
+            continue
         elif msg.contains("E-OPTION-ARG"):
             match severity:
                 case TypecheckPassSeverity.Deny:
@@ -353,7 +447,11 @@ pub fn collect_module_typecheck_receipt_v1(
         scan_modules[name] = m
     val use_severity = must_use_finding_severity(script_mode)
     for finding in must_use_discard_scan_module(scan_modules, name, []):
-        val umsg = "[must-use {finding.code}] {name}: in `{finding.function}`: value of `{finding.callee}` is discarded; consume it, or write `_ = {finding.callee}(...)`"
+        val is_temp_mut = finding.code == MUST_USE_CODE_TEMP_MUTATION
+        val umsg = if is_temp_mut:
+            "[must-use {finding.code}] {name}: in `{finding.function}`: mutating method `{finding.callee}` on a temporary value is lost; bind it to a `var`, or write `_ = ...`"
+        else:
+            "[must-use {finding.code}] {name}: in `{finding.function}`: value of `{finding.callee}` is discarded; consume it, or write `_ = {finding.callee}(...)`"
         out = out.push(umsg)
         match severity:
             case TypecheckPassSeverity.Advisory:
@@ -361,7 +459,9 @@ pub fn collect_module_typecheck_receipt_v1(
             case TypecheckPassSeverity.Warn:
                 warnings.push(umsg)
             case TypecheckPassSeverity.Deny:
-                if use_severity == "error":
+                if is_temp_mut:
+                    warnings.push(umsg)
+                elif use_severity == "error":
                     errors.push(umsg)
                 else:
                     warnings.push(umsg)
@@ -396,15 +496,17 @@ pub fn collect_module_fn_value_receipt_v1(
     project_layer: HmProjectTypeLayerV1? = None
 ) -> HirTypecheckReceiptV1:
     """Advisory-safe E-TYPE-FN-VALUE, E-TYPE-FLOAT-TEXT, E-TYPE-BOOL-TEXT,
-    [enum payload] E-OPTION-ARG, and non-optional return gate for default
-    compile and native-build.
+    [enum payload] E-OPTION-ARG, E-OPTION-UNGUARDED-ASSIGN, and non-optional
+    return gate for default compile and native-build.
     Runs HM inference and promotes ABI-crossing fn-value-into-data-slot,
     float-vs-text, bool-vs-text, unguarded optional enum-payload argument
-    mismatches, and optional-vs-non-optional return mismatches to receipt.errors
-    so default Advisory builds fail closed without turning unrelated unmeasured
-    Advisory diagnostics into hard errors."""
+    mismatches, unguarded optional-to-non-optional assignments, and
+    optional-vs-non-optional return mismatches to receipt.errors so default
+    Advisory builds fail closed without turning unrelated unmeasured Advisory
+    diagnostics into hard errors."""
     var errors: [text] = []
     var out: [text] = []
+    var sign_warnings: [text] = []
     var reported_payloads: Dict<text, bool> = {}
     var ictx = HmInferContext.with_builtins()
     # A synced HmProjectTypeIndexV1 layer replaces the per-receipt full
@@ -423,7 +525,61 @@ pub fn collect_module_fn_value_receipt_v1(
             errors.push(fmsg)
             e_idx = e_idx + 1
             continue
-        if _is_enum_payload_option_arg_v1(ierr):
+        val sign_msg = ierr.message()
+        if sign_msg.contains("[W-TYPE-ARRAY-ELEM]"):
+            # Decision 20: array types are invariant in their element type.
+            # Promoted from warning to hard compile error in default builds.
+            val aemsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(aemsg)
+            errors.push(aemsg)
+        elif sign_msg.contains("-TYPE-MIXED-SIGN]") or sign_msg.contains("[W-DICT-OPTIONAL-KEY]") or sign_msg.contains("[W-RESULT-COALESCE]") or sign_msg.contains("[W-OPTION-INTO-PLAIN]") or sign_msg.contains("[W-SOME-OF-OPTIONAL]") or sign_msg.contains("[W-OPTION-OPERAND]") or sign_msg.contains("[W-RETURN-TYPE]") or sign_msg.contains("[W-MATCH-OPT-NO-EMPTY]"):
+            # A signed integer beside a u64 (type_infer/inference_expr.spl):
+            # visible in every build, a warning in a default one.
+            val smsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(smsg)
+            sign_warnings.push(smsg)
+        elif sign_msg.contains("error[E1003] [E-OPTION-INTO-PLAIN]"):
+            # Decision 34: an optional value into a plain place is a hard error
+            # in default builds; stays a counted warning under SIMPLE_BOOTSTRAP=1
+            # until full P3b/P4 bootstrap confirms zero closure hits.
+            val oip_msg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(oip_msg)
+            if (env_get("SIMPLE_BOOTSTRAP") ?? "") != "1":
+                errors.push(oip_msg)
+            else:
+                sign_warnings.push(oip_msg)
+        elif sign_msg.contains("error[E1003] [E-MATCH-LITERAL-KIND]"):
+            val mlk_msg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(mlk_msg)
+            errors.push(mlk_msg)
+        elif sign_msg.contains("error[E1003] [E-RETURN-TYPE]"):
+            # Decision 51: declared return/tail and `?` error-type mismatches
+            # (`plain`, `other`, `?`) are mandatory errors across all builds.
+            val rt_msg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(rt_msg)
+            errors.push(rt_msg)
+        elif sign_msg.contains("[SPL-PAT-001]"):
+            # Some/None or `if val` on a value that is never optional. Hard error
+            # in default builds; stays a visible warning under SIMPLE_BOOTSTRAP=1
+            # until full P3b/P4 bootstrap confirms zero closure hits.
+            val shape_msg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(shape_msg)
+            if sign_msg.contains("error[SPL-PAT-001]") and (env_get("SIMPLE_BOOTSTRAP") ?? "") != "1":
+                errors.push(shape_msg)
+            else:
+                sign_warnings.push(shape_msg)
+        elif sign_msg.contains("Option method '") or sign_msg.contains("Option pattern '") or sign_msg.contains("Result method 'unwrap_or' default argument type mismatch"):
+            # Option method receiver/arg/default mismatches, malformed Option
+            # patterns, and Result.unwrap_or default mismatches (same mandatory
+            # class as option_shape_severity_verdict_v1 / SPL-PAT-001). Hard
+            # error in default builds; counted warning under SIMPLE_BOOTSTRAP=1.
+            val opt_shape_msg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(opt_shape_msg)
+            if (env_get("SIMPLE_BOOTSTRAP") ?? "") != "1":
+                errors.push(opt_shape_msg)
+            else:
+                sign_warnings.push(opt_shape_msg)
+        elif _is_enum_payload_option_arg_v1(ierr):
             val pmsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
             if not reported_payloads.contains_key(pmsg):
                 reported_payloads[pmsg] = true
@@ -433,5 +589,20 @@ pub fn collect_module_fn_value_receipt_v1(
             val rmsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
             out = out.push(rmsg)
             errors.push(rmsg)
+        elif _is_unguarded_option_assign_v1(ierr):
+            val omsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(omsg)
+            errors.push(omsg)
+        elif _is_ctor_option_arg_v1(ierr):
+            val cmsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(cmsg)
+            errors.push(cmsg)
+        elif _is_array_concat_mismatch_v1(ierr):
+            val amsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr, ictx.symbol_names)
+            out = out.push(amsg)
+            errors.push(amsg)
         e_idx = e_idx + 1
-    HirTypecheckReceiptV1(messages: out, warnings: [], errors: errors)
+    # Inference queued its unit warnings process-wide. This gate does not report
+    # them; left there, their texts would be freed with the receipt's scope.
+    val _unreported_unit = unit_op_take_warnings()
+    HirTypecheckReceiptV1(messages: out, warnings: sign_warnings, errors: errors)

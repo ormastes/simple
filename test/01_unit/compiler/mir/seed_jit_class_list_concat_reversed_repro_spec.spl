@@ -1,0 +1,66 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# @req REQ-SSPEC-UNIT
+"""Focused reproducer for `seed_jit_concat_of_reversed_class_list_crashes_2026-12-30`.
+
+Concatenating a typed class list with the `.reverse()` of a returned `[P]`
+must preserve the `[P]` array type in HIR, lower `+` to array concatenation
+rather than raw integer pointer addition, and never SIGSEGV in the Rust seed JIT.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{env_get}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use test.helpers.backend_mode_probe.{run_backend_probe}
+
+fn seed_bin() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "":
+        return env_bin
+    simple_binary()
+
+fn work_dir() -> text:
+    val dir = get_temp_dir().replace("\\", "/") + "/wave5f19_class_list_rev_repro"
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+class P:
+    x: f64
+
+fn ring(n: i64) -> [P]:
+    var out: [P] = []
+    for i in 0..n:
+        out.push(P(x: i as f64))
+    out
+
+describe "seed JIT concat of reversed class list (repro)":
+    it "appends ring(3).reverse() to flat: [P] in direct execution":
+        var flat: [P] = []
+        flat = flat + ring(3).reverse()
+        expect(flat.len()).to_equal(3)
+        expect(flat[0].x).to_equal(2.0)
+        expect(flat[1].x).to_equal(1.0)
+        expect(flat[2].x).to_equal(0.0)
+
+    it "appends ring(3).reverse() to flat: [P] under verified Cranelift JIT without SIGSEGV":
+        val src = """class P:
+    x: f64
+
+fn ring(n: i64) -> [P]:
+    var out: [P] = []
+    for i in 0..n:
+        out.push(P(x: i as f64))
+    out
+
+fn main() -> i64:
+    var flat: [P] = []
+    flat = flat + ring(3).reverse()
+    print "{flat.len()} {flat[0].x}"
+    0
+"""
+        val path = work_dir() + "/repro_jit.spl"
+        val (out, err, rc) = run_backend_probe(seed_bin(), path, src, "jit")
+        expect(rc).to_equal(0)
+        expect(out.trim()).to_equal("3 2.0")

@@ -11,14 +11,16 @@ use compiler.hir.hir_definitions.*
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.common.config.{Logger}
 use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
-use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfaceExportCategoryV1, ModuleSurfaceExportSelectionStateV1}
+use compiler.hir.hir_lowering.module_surface_selected_exports_v1.{module_surface_selected_export_lookup_v1}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.common.driver_core_types.{SourceFile}
 use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
 
 fn make_logger() -> Logger:
     Logger(level: 0)
 
-fn resolve_import_symbols_spec_build_surfaces(modules: Dict<text, Module>, sources: [SourceFile]) -> ModuleSurfacesByName:
+fn resolve_import_symbols_spec_build_surfaces(modules: Dict<text, ParserModule>, sources: [SourceFile]) -> ModuleSurfacesByName:
     """Mirrors the driver's own wiring (driver.spl ~line 967): build the
     declaration-only ModuleSurfacesByName the 2-pass import resolver reads,
     instead of the stale `lowering.modules_by_name = <dict>` field the spec
@@ -45,7 +47,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         # Bootstrap parsing retains the authored physical path as module.name,
         # while the driver and surface registry use the shared logical name.
         val module = parse_full_frontend(source, path, path, log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules[logical_name] = module
         val surfaces = resolve_import_symbols_spec_build_surfaces(modules, [
             SourceFile(path: path, content: source, module_name: logical_name)
@@ -67,7 +69,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val entry_source = "use .helper.\{answer\}\nfn main() -> i64:\n    answer()"
         val helper = parse_full_frontend(helper_source, helper_path, helper_path, log)
         val entry = parse_full_frontend(entry_source, entry_path, entry_path, log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules[helper_name] = helper
         modules[entry_name] = entry
         val surfaces = resolve_import_symbols_spec_build_surfaces(modules, [
@@ -88,7 +90,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val consumer_source = "use named.provider.\{missing\}\nfn missing() -> i64:\n    2"
         val provider = parse_full_frontend(provider_source, "named.provider", "named.provider", log)
         val consumer = parse_full_frontend(consumer_source, "named.consumer", "named.consumer", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["named.provider"] = provider
         modules["named.consumer"] = consumer
         val surfaces = resolve_import_symbols_spec_build_surfaces(modules, [
@@ -104,8 +106,9 @@ describe "resolve_import_symbols 2-pass import resolver":
         # here. Since 54356c20894 the tolerated import is RECORDED as the
         # recovered warning W-HIR-UNDECL-IMPORT-001 (a hard error only under
         # SIMPLE_STRICT_IMPORTS=1), so exactly that one recovered entry appears.
-        expect(lowering.errors.len()).to_equal(1)
-        expect(lowering.errors[0].message).to_contain("[W-HIR-UNDECL-IMPORT-001]")
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.warnings.len()).to_equal(1)
+        expect(lowering.warnings[0].message).to_contain("[W-HIR-UNDECL-IMPORT-001]")
         expect(lowering.diagnostic_recovered).to_equal([true])
         val sid = lowering.symbols.lookup("missing")
         expect(sid.?).to_equal(true)
@@ -115,7 +118,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val log = make_logger()
         val consumer_source = "use named.absent.\{missing\}\nfn main() -> i64:\n    0"
         val consumer = parse_full_frontend(consumer_source, "named.absent_consumer", "named.absent_consumer", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["named.absent_consumer"] = consumer
         val surfaces = resolve_import_symbols_spec_build_surfaces(modules, [
             SourceFile(path: "named/absent_consumer.spl", content: consumer_source, module_name: "named.absent_consumer")
@@ -134,7 +137,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val provider = parse_full_frontend(provider_source, "named.alias_provider", "named.alias_provider", log)
         val unrelated = parse_full_frontend(unrelated_source, "named.unrelated", "named.unrelated", log)
         val consumer = parse_full_frontend(consumer_source, "named.alias_consumer", "named.alias_consumer", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["named.alias_provider"] = provider
         modules["named.unrelated"] = unrelated
         modules["named.alias_consumer"] = consumer
@@ -149,8 +152,9 @@ describe "resolve_import_symbols 2-pass import resolver":
         # Same seed-parity contract (e05dbf566db): no hard import-site error; the
         # local declaration binds the alias name. The tolerated import is the
         # recovered warning W-HIR-UNDECL-IMPORT-001 (54356c20894).
-        expect(lowering.errors.len()).to_equal(1)
-        expect(lowering.errors[0].message).to_contain("[W-HIR-UNDECL-IMPORT-001]")
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.warnings.len()).to_equal(1)
+        expect(lowering.warnings[0].message).to_contain("[W-HIR-UNDECL-IMPORT-001]")
         expect(lowering.diagnostic_recovered).to_equal([true])
         val sid = lowering.symbols.lookup("local_present")
         expect(sid.?).to_equal(true)
@@ -166,7 +170,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val glob = parse_full_frontend(glob_source, "named.glob_provider", "named.glob_provider", log)
         val facade = parse_full_frontend(facade_source, "named.facade", "named.facade", log)
         val consumer = parse_full_frontend(consumer_source, "named.good_consumer", "named.good_consumer", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["named.good_provider"] = provider
         modules["named.glob_provider"] = glob
         modules["named.facade"] = facade
@@ -200,7 +204,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val provider = parse_full_frontend(provider_source, provider_path, provider_path, log)
         val facade = parse_full_frontend(facade_source, facade_path, facade_path, log)
         val entry = parse_full_frontend(entry_source, entry_path, entry_path, log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules[provider_name] = provider
         modules[facade_name] = facade
         modules[entry_name] = entry
@@ -231,7 +235,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val facade_a = parse_full_frontend(facade_a_source, facade_a_path, facade_a_path, log)
         val facade_b = parse_full_frontend(facade_b_source, facade_b_path, facade_b_path, log)
         val entry = parse_full_frontend(entry_source, entry_path, entry_path, log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules[prefix + "provider"] = provider
         modules[prefix + "facade_a"] = facade_a
         modules[prefix + "facade_b"] = facade_b
@@ -260,7 +264,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         expect(facade.exports.len()).to_equal(2)
         expect(facade.exports[0].items).to_equal(["wildcard.owner.*"])
 
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["wildcard.owner"] = owner
         modules["wildcard.facade"] = facade
         val sources = [
@@ -288,7 +292,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         # ever runs, crashing with "variable `answer` not found" -- see
         # doc/08_tracking/bug/frontend_single_item_use_braces_import_crash_2026-07-29.md.
         val consumer = parse_full_frontend("use provider.\{answer\}\nfn main() -> i64:\n    if answer() == 42: 0 else: 1", "consumer_fn", "consumer_fn", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["provider"] = provider
         var sources: [SourceFile] = []
         sources = sources.push(SourceFile(path: "provider", content: src_provider, module_name: "provider"))
@@ -306,7 +310,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val consumer = parse_full_frontend(
             "use pkg.\{tick, TickSpan, locate\}\nfn main() -> i64:\n    val span: TickSpan = locate()\n    tick() + span.value",
             "plain.consumer", "plain.consumer", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["pkg.time_ops"] = provider
         modules["pkg.__init__"] = facade
         val sources = [
@@ -331,7 +335,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val facade_source = "pub fn answer() -> i64:\n    2\nexport answer"
         val sibling = parse_full_frontend(sibling_source, "shadow.sibling", "shadow.sibling", log)
         val facade = parse_full_frontend(facade_source, "shadow.__init__", "shadow.__init__", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["shadow.sibling"] = sibling
         modules["shadow.__init__"] = facade
         val result = module_surfaces_from_test_modules(modules, [
@@ -350,7 +354,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val first = parse_full_frontend(owner_source, "amb.first", "amb.first", log)
         val second = parse_full_frontend(owner_source, "amb.second", "amb.second", log)
         val facade = parse_full_frontend(facade_source, "amb.__init__", "amb.__init__", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["amb.first"] = first
         modules["amb.second"] = second
         modules["amb.__init__"] = facade
@@ -359,17 +363,23 @@ describe "resolve_import_symbols 2-pass import resolver":
             SourceFile(path: "amb/second.spl", content: owner_source, module_name: "amb.second"),
             SourceFile(path: "amb/__init__.spl", content: facade_source, module_name: "amb.__init__")
         ])
-        expect(result.is_err()).to_equal(true)
-        expect(result.unwrap_err()).to_contain("ambiguous facade export")
+        expect(result.is_ok()).to_equal(true)
+        val surfaces = result.unwrap()
+        val facade_idx = surfaces.index_by_name["amb.__init__"]
+        val selection = module_surface_selected_export_lookup_v1(
+            surfaces, facade_idx, ModuleSurfaceExportCategoryV1.Function, "duplicate")
+        expect(selection.state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(surfaces.surfaces[facade_idx].semantic_cacheable).to_equal(false)
+        expect(surfaces.surfaces[facade_idx].export_origins.contains_key("duplicate")).to_equal(false)
 
-    it "uses generated facade provenance when sibling owners are ambiguous":
+    it "does not let generated comment hints override ambiguous sibling owners":
         val log = make_logger()
         val owner_source = "pub fn file_exists() -> bool:\n    true\npub fn file_append() -> bool:\n    true"
         val facade_source = "# Re-exported from file_ops.spl\nexport file_exists\n# Re-exported from file_ops.spl\nexport file_append"
         val first = parse_full_frontend(owner_source, "hint.io.file_ops", "hint.io.file_ops", log)
         val second = parse_full_frontend(owner_source, "hint.io.mod_stub", "hint.io.mod_stub", log)
         val facade = parse_full_frontend(facade_source, "hint.io", "hint.io", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["hint.io.file_ops"] = first
         modules["hint.io.mod_stub"] = second
         modules["hint.io"] = facade
@@ -380,9 +390,11 @@ describe "resolve_import_symbols 2-pass import resolver":
         ])
         expect(result.is_ok()).to_equal(true)
         val surfaces = result.unwrap()
-        val origin = surfaces.surfaces[surfaces.index_by_name["hint.io"]].export_origins["file_append"]
-        expect(origin.owner_module).to_equal("hint.io.file_ops")
-        expect(origin.resolution_kind).to_equal("generated-comment")
+        val facade_idx = surfaces.index_by_name["hint.io"]
+        val selection = module_surface_selected_export_lookup_v1(
+            surfaces, facade_idx, ModuleSurfaceExportCategoryV1.Function, "file_append")
+        expect(selection.state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(surfaces.surfaces[facade_idx].export_origins.contains_key("file_append")).to_equal(false)
 
     it "deduplicates slash variants through one canonical physical path":
         val log = make_logger()
@@ -391,7 +403,7 @@ describe "resolve_import_symbols 2-pass import resolver":
             source, "separator.primary", "separator.primary", log)
         val alias = parse_full_frontend(
             source, "separator.alias", "separator.alias", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["separator.primary"] = primary
         modules["separator.alias"] = alias
         val result = module_surfaces_from_test_modules(modules, [
@@ -413,7 +425,7 @@ describe "resolve_import_symbols 2-pass import resolver":
             first_source, "impl_count.first", "impl_count.first", log)
         val second = parse_full_frontend(
             second_source, "impl_count.second", "impl_count.second", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["impl_count.first"] = first
         modules["impl_count.second"] = second
         val result = module_surfaces_from_test_modules(modules, [
@@ -431,7 +443,7 @@ describe "resolve_import_symbols 2-pass import resolver":
             first_source, "conflict.first", "conflict.first", log)
         val second = parse_full_frontend(
             second_source, "conflict.second", "conflict.second", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["conflict.first"] = first
         modules["conflict.second"] = second
         val result = module_surfaces_from_test_modules(modules, [
@@ -449,7 +461,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val concrete = parse_full_frontend(concrete_source, "root.io.file_ops", "root.io.file_ops", log)
         val stub = parse_full_frontend(stub_source, "root.io.mod_stub", "root.io.mod_stub", log)
         val facade = parse_full_frontend(facade_source, "root.io", "root.io", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["root.io.file_ops"] = concrete
         modules["root.io.mod_stub"] = stub
         modules["root.io"] = facade
@@ -473,7 +485,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val context_ops = parse_full_frontend(context_source, "app.io.context_ops", "app.io.context_ops", log)
         val cli_ops = parse_full_frontend(cli_source, "app.io.cli_ops", "app.io.cli_ops", log)
         val facade = parse_full_frontend(facade_source, "app.io.mod", "app.io.mod", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["app.io.context_ops"] = context_ops
         modules["app.io.cli_ops"] = cli_ops
         modules["app.io.mod"] = facade
@@ -499,7 +511,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val context_ops = parse_full_frontend(context_source, "app.io.context_ops", "app.io.context_ops", log)
         val cli_ops = parse_full_frontend(cli_source, "app.io.cli_ops", "app.io.cli_ops", log)
         val facade = parse_full_frontend(facade_source, "app.io.mod", "app.io.mod", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["app.io.context_ops"] = context_ops
         modules["app.io.cli_ops"] = cli_ops
         modules["app.io.mod"] = facade
@@ -528,7 +540,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val provider = parse_full_frontend(provider_source, "alias.provider", "alias.provider", log)
         val facade = parse_full_frontend(facade_source, "alias.facade", "alias.facade", log)
         val consumer = parse_full_frontend(consumer_source, "alias.consumer", "alias.consumer", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["alias.provider"] = provider
         modules["alias.facade"] = facade
         modules["alias.consumer"] = consumer
@@ -559,19 +571,21 @@ describe "resolve_import_symbols 2-pass import resolver":
     it "keeps a complete module alias when that module exists":
         # The preceding item fallback must not steal a valid complete module
         # path and reinterpret `provider` as an exported item of `alias`.
+        # Place consumer outside `alias.*` so directory-package sibling sharing
+        # does not prebind `alias.provider.orig` independently of the alias import.
         val log = make_logger()
         val provider_source = "pub fn orig(x: i64) -> i64:\n    x + 1"
         val consumer_source = "use alias.provider as p\nfn main() -> i64:\n    p.orig(1)"
         val provider = parse_full_frontend(provider_source, "alias.provider", "alias.provider", log)
-        val consumer = parse_full_frontend(consumer_source, "alias.consumer", "alias.consumer", log)
-        var modules: Dict<text, Module> = {}
+        val consumer = parse_full_frontend(consumer_source, "alias_caller.consumer", "alias_caller.consumer", log)
+        var modules: Dict<text, ParserModule> = {}
         modules["alias.provider"] = provider
-        modules["alias.consumer"] = consumer
+        modules["alias_caller.consumer"] = consumer
         val surfaces = resolve_import_symbols_spec_build_surfaces(modules, [
             SourceFile(path: "alias/provider.spl", content: provider_source, module_name: "alias.provider"),
-            SourceFile(path: "alias/consumer.spl", content: consumer_source, module_name: "alias.consumer")
+            SourceFile(path: "alias_caller/consumer.spl", content: consumer_source, module_name: "alias_caller.consumer")
         ])
-        var lowering = hirlowering_for_module("alias.consumer", surfaces)
+        var lowering = hirlowering_for_module("alias_caller.consumer", surfaces)
         val hir = lowering.lower_module(consumer)
         expect(lowering.errors.len()).to_equal(0)
         expect(hir.symbols.lookup("p") != nil).to_equal(true)
@@ -585,7 +599,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val first = parse_full_frontend(owner_source, "app.io.context_ops", "app.io.context_ops", log)
         val second = parse_full_frontend(owner_source, "app.io.mod_stub", "app.io.mod_stub", log)
         val facade = parse_full_frontend(facade_source, "app.io.mod", "app.io.mod", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["app.io.context_ops"] = first
         modules["app.io.mod_stub"] = second
         modules["app.io.mod"] = facade
@@ -594,9 +608,14 @@ describe "resolve_import_symbols 2-pass import resolver":
             SourceFile(path: "src/app/io/mod_stub.spl", content: owner_source, module_name: "app.io.mod_stub"),
             SourceFile(path: "src/app/io/mod.spl", content: facade_source, module_name: "app.io.mod")
         ])
-        expect(result.is_err()).to_be(true)
-        if result.is_err():
-            expect(result.unwrap_err()).to_contain("ambiguous facade export")
+        expect(result.is_ok()).to_be(true)
+        val surfaces = result.unwrap()
+        val facade_idx = surfaces.index_by_name["app.io.mod"]
+        val selection = module_surface_selected_export_lookup_v1(
+            surfaces, facade_idx, ModuleSurfaceExportCategoryV1.Function, "context_generate")
+        expect(selection.state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(surfaces.surfaces[facade_idx].semantic_cacheable).to_equal(false)
+        expect(surfaces.surfaces[facade_idx].export_origins.contains_key("context_generate")).to_equal(false)
 
     it "pins root environment exports to env_ops instead of compatibility stubs":
         val log = make_logger()
@@ -606,7 +625,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val env_ops = parse_full_frontend(env_source, "root.io.env_ops", "root.io.env_ops", log)
         val stub = parse_full_frontend(stub_source, "root.io.mod_stub", "root.io.mod_stub", log)
         val facade = parse_full_frontend(facade_source, "root.io", "root.io", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["root.io.env_ops"] = env_ops
         modules["root.io.mod_stub"] = stub
         modules["root.io"] = facade
@@ -630,7 +649,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val process_ops = parse_full_frontend(process_source, "root.io.process_ops", "root.io.process_ops", log)
         val stub = parse_full_frontend(stub_source, "root.io.mod_stub", "root.io.mod_stub", log)
         val facade = parse_full_frontend(facade_source, "root.io", "root.io", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["root.io.process_ops"] = process_ops
         modules["root.io.mod_stub"] = stub
         modules["root.io"] = facade
@@ -646,14 +665,14 @@ describe "resolve_import_symbols 2-pass import resolver":
         expect(root_surface.export_origins["process_run_timeout"].owner_module).to_equal("root.io.process_ops")
         expect(root_surface.export_origins["process_wait"].owner_module).to_equal("root.io.process_ops")
 
-    it "accepts explanatory text after a generated provenance filename":
+    it "does not let generated comment hints with explanatory text override ambiguous sibling owners":
         val log = make_logger()
         val owner_source = "pub fn shell() -> bool:\n    true"
         val facade_source = "# Re-exported from file_shell.spl. Mutation stays elsewhere.\nexport shell"
         val first = parse_full_frontend(owner_source, "hinted.io.file_shell", "hinted.io.file_shell", log)
         val second = parse_full_frontend(owner_source, "hinted.io.process_ops", "hinted.io.process_ops", log)
         val facade = parse_full_frontend(facade_source, "hinted.io", "hinted.io", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["hinted.io.file_shell"] = first
         modules["hinted.io.process_ops"] = second
         modules["hinted.io"] = facade
@@ -664,8 +683,11 @@ describe "resolve_import_symbols 2-pass import resolver":
         ])
         expect(result.is_ok()).to_equal(true)
         val surfaces = result.unwrap()
-        val origin = surfaces.surfaces[surfaces.index_by_name["hinted.io"]].export_origins["shell"]
-        expect(origin.owner_module).to_equal("hinted.io.file_shell")
+        val facade_idx = surfaces.index_by_name["hinted.io"]
+        val selection = module_surface_selected_export_lookup_v1(
+            surfaces, facade_idx, ModuleSurfaceExportCategoryV1.Function, "shell")
+        expect(selection.state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(surfaces.surfaces[facade_idx].export_origins.contains_key("shell")).to_equal(false)
 
     it "resolves a file facade against its same-named sibling directory":
         val log = make_logger()
@@ -673,7 +695,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val facade_source = "export dir_create"
         val provider = parse_full_frontend(provider_source, "tree.io.ops", "tree.io.ops", log)
         val facade = parse_full_frontend(facade_source, "tree.io", "tree.io", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["tree.io.ops"] = provider
         modules["tree.io"] = facade
         val result = module_surfaces_from_test_modules(modules, [
@@ -691,7 +713,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val facade_source = "export sibling_value"
         val provider = parse_full_frontend(provider_source, "ordinary.provider", "ordinary.provider", log)
         val facade = parse_full_frontend(facade_source, "ordinary.facade", "ordinary.facade", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["ordinary.provider"] = provider
         modules["ordinary.facade"] = facade
         val result = module_surfaces_from_test_modules(modules, [
@@ -711,7 +733,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val consumer = parse_full_frontend(
             "type LocalText = text\nfn consume(value: FlatType) -> i64:\n    flat_answer()\nfn inferred_answer():\n    flat_answer()\nfn local_alias(value: LocalText) -> LocalText:\n    value\nfn maybe(value: FlatType?) -> FlatType?:\n    value\nfn parse_float(value: text) -> f64:\n    if value == \"panic\":\n        panic(value)\n    float(value)",
             "flat.consumer", "flat.consumer", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["flat.provider"] = provider
         val sources = [SourceFile(
             path: "flat.provider", content: src_provider,
@@ -808,7 +830,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val facade = parse_full_frontend(src_facade, "pkg.facade", "pkg.facade", log)
         val consumer = parse_full_frontend("use pkg.facade.*\nfn main() -> i64:\n    inner_fn()", "consumer_facade", "consumer_facade", log)
 
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["pkg.inner"] = inner
         modules["pkg.facade"] = facade
         var sources: [SourceFile] = []
@@ -836,7 +858,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val facade = parse_full_frontend(src_compat_types, "compat.types", "compat.types", log)
         val consumer = parse_full_frontend("use compat.types.\{T32BridgeResult\}\nfn main(value: T32BridgeResult) -> T32BridgeResult:\n    value", "compat.consumer", "compat.consumer", log)
 
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["shared.access"] = provider
         modules["compat.types"] = facade
         var sources: [SourceFile] = []
@@ -907,7 +929,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val src_provider = "pub fn answer() -> i64:\n    42"
         val provider = parse_full_frontend(src_provider, "provider", "provider", log)
         val consumer = parse_full_frontend("import provider\nfn answer() -> i64:\n    7\nfn main() -> i64:\n    provider.answer()", "consumer_qualified", "consumer_qualified", log)
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["provider"] = provider
         var sources: [SourceFile] = []
         sources = sources.push(SourceFile(path: "provider", content: src_provider, module_name: "provider"))
@@ -956,7 +978,7 @@ describe "resolve_import_symbols 2-pass import resolver":
             consumer_source, "pkg.file_system.metadata",
             "pkg/file_system/metadata.spl", log)
 
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["pkg.file_system.file_ops"] = provider
         modules["pkg.file_system.metadata"] = consumer
         val sources = [
@@ -1010,7 +1032,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         val sibling_c = parse_full_frontend(sibling_c_source, "shared_pkg.c", "shared_pkg.c", log)
         val explicit_consumer = parse_full_frontend(explicit_consumer_source, "explicit.consumer", "explicit.consumer", log)
 
-        var modules: Dict<text, Module> = {}
+        var modules: Dict<text, ParserModule> = {}
         modules["hidden.defs"] = hidden
         modules["hidden.private_glob"] = private_glob
         modules["shared_pkg.a"] = sibling_a

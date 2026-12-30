@@ -1,0 +1,159 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# selfhosted_interp_any_into_float_place_2026-12-25: a text, a bool or nil that
+# reaches an argument, a result, a variable, a field, a dict value or an enum
+# payload declared f64 or f32 ends the program. An integer converts there; `as f64` always does.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_program_exit_status}
+use compiler.common.config.{Logger}
+
+val DECLS = """
+struct Cell:
+    x: f64
+
+class Box:
+    x: f64
+
+enum Shape:
+    Dot(f64)
+    Bar(w: f64, n: i64)
+
+enum Held<A>:
+    One(f64, A)
+
+impl Cell:
+    fn plus(d: f64) -> f64:
+        d
+
+fn take(x: f64) -> f64:
+    x
+
+fn tail_of(v: any) -> f64:
+    v
+
+fn return_of(v: any) -> f64:
+    return v
+
+fn hidden() -> any:
+    3
+
+# Ends the program with another error, so the test sees whether it ran.
+fn side() -> i64:
+    val none: [i64] = []
+    none[7]
+
+fn two(x: f64, n: i64) -> f64:
+    x
+
+class Pair:
+    x: f64
+    n: i64
+
+enum Two:
+    Both(f64, i64)
+
+impl Cell:
+    fn both(d: f64, n: i64) -> f64:
+        d
+
+fn big() -> u64:
+    9223372036854775808
+
+"""
+
+# What `shown` prints after `body` ran, with `h` an `any` that holds `value`.
+fn run_body(value: text, body: text, shown: text) -> text:
+    val src = DECLS + "fn main() -> text:\n    val h: any = " + value + "\n    " + body + "\n    \"{" + shown + "}\"\n"
+    val module = parse_full_frontend(src, "any_place_main.spl", "any_place_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("any_place_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e):
+            match interpreter_program_exit_status(e):
+                case Some(status): "exit {status}"
+                case None: "err:" + e.message
+
+# Every place, ending with the float in `y`. T is f64 or f32.
+val PLACES = [
+    "val y = take(h)", "val y = Cell(x: 0.5).plus(h)", "val y = tail_of(h)", "val y = return_of(h)",
+    "val y: T = h", "var y: T = 0.5\n    y = h",
+    "val y = Cell(x: h).x", "val y = Box(x: h).x", "var c = Cell(x: 0.5)\n    c.x = h\n    val y = c.x",
+    "var b = Box(x: 0.5)\n    b.x = h\n    val y = b.x",
+    "val d: Dict<text, T> = {\"k\": h}\n    val y = d[\"k\"]", "var d: Dict<text, T> = {\"k\": 0.5}\n    d[\"k\"] = h\n    val y = d[\"k\"]",
+    "var y = 0.5\n    match Shape.Dot(h):\n        case Shape.Dot(v): y = v\n        case _: y = 9.0",
+    "var y = 0.5\n    match Shape.Bar(n: 1, w: h):\n        case Shape.Bar(v, _): y = v\n        case _: y = 9.0",
+    "var y = 0.5\n    match Held.One(h, 1):\n        case Held.One(v, _): y = v"
+]
+
+# The places where `value` did not give `wanted`.
+fn others(value: text, wanted: text) -> [text]:
+    var out: [text] = []
+    for place in PLACES:
+        val got = run_body(value, place.replace("T", "f64"), "y")
+        if got != wanted: out.push(place + " " + got)
+    out
+
+describe "self-hosted interpreter: any into a place declared f64":
+    it "stops for a text, a bool and nil":
+        for value in ["\"q\"", "true", "nil"]:
+            expect(others(value, "exit 70")).to_equal([])
+
+    it "takes a float, and an integer as a float":
+        expect(others("2.5", "2.5")).to_equal([])
+        expect(others("3", "3.0")).to_equal([])
+
+    it "does the same for f32":
+        expect(run_body("\"q\"", "val y: f32 = h", "y")).to_equal("exit 70")
+        expect(run_body("2.5", "val y: f32 = h", "y")).to_equal("2.5")
+
+    it "leaves an optional, an any and a variable without a value alone":
+        expect(run_body("3", "val y: f64? = nil", "y.is_none()")).to_equal("true")
+        expect(run_body("\"q\"", "val y: any = h", "y")).to_equal("q")
+        expect(run_body("3", "var y: f64\n    y = 1.5", "y")).to_equal("1.5")
+
+    it "divides the integer of an any as a float":
+        expect(run_body("3", "val y = take(h)", "y / 2")).to_equal("1.5")
+        expect(run_body("3", "var y: f64 = 0.5\n    y = h + 1", "y / 3 > 1.3")).to_equal("true")
+
+    it "converts with a written cast":
+        expect(run_body("3", "val y = take(h as f64)", "y")).to_equal("3.0")
+
+    it "stops before the argument, field or payload after it is evaluated":
+        for body in ["val y = two(h, side())", "val y = two(x: h, n: side())", "val y = Cell(x: 0.5).both(h, side())", "val y = Pair(x: h, n: side()).x",
+            "val e = Two.Both(h, side())\n    val y = 1", "val e = Held.One(h, side())\n    val y = 1", "fn f(x: f64, n: i64) -> f64:\n        x\n    val y = f(h, side())"]:
+            expect(body + run_body("\"q\"", body, "y")).to_equal(body + "exit 70")
+
+    it "stops at a store after its index was evaluated":
+        for body in ["var a: [f64] = [1.5]\n    a[side()] = h", "var a: [f64] = [1.5]\n    a[9] = h", "var d: Dict<i64, f64> = {}\n    d[side()] = h"]:
+            expect(run_body("\"q\"", body, "h").contains("out of bounds")).to_equal(true)
+
+    it "stops for a text added to a float":
+        expect(run_body("\"q\"", "var y: f64 = 0.5\n    y += h", "y")).to_equal("exit 70")
+        expect(run_body("3", "var y: f64 = 0.5\n    y += h", "y")).to_equal("3.5")
+        expect(run_body("\"q\"", "var y = \"a\"\n    y += h", "y")).to_equal("aq")
+
+    it "keeps an unsigned call result positive":
+        for body in ["val y = take(big())", "val y: f64 = big()", "val y = big() as f64"]:
+            expect(run_body("3", body, "y > 9.0e18")).to_equal("true")
+
+    it "goes by the variable that is bound, not by its name":
+        # `x` is an f64 parameter of take, `d` a dict of floats in one place.
+        expect(run_body("3", "val t = take(1.5)\n    var x: i64 = 1\n    x = h", "x / 2")).to_equal("1")
+        expect(run_body("\"q\"", "val t = take(1.5)\n    var x = \"a\"\n    x = h", "x")).to_equal("q")
+        expect(run_body("\"q\"", "var x: f64 = 0.5\n    if true:\n        var x = \"a\"\n        x = h\n    x = h", "x")).to_equal("exit 70")
+        expect(run_body("3", "var d: Dict<text, f64> = {}\n    d[\"k\"] = h", "d[\"k\"] / 2")).to_equal("1.5")
+        expect(run_body("\"q\"", "var b = Box(x: 0.5)\n    b.x = h", "b.x")).to_equal("exit 70")
+
+describe "self-hosted interpreter: any on its way into a list of f64":
+    it "knows an any behind a local and a match binding":
+        for body in ["val xs: [any] = [h]\n    for k in xs: a.push(k)", "val k = hidden()\n    a.push(k)", "val k = h\n    a.push(k)", "match h:\n        case k: a.push(k)"]:
+            expect(body + run_body("3", "var a: [f64] = [1.5]\n    " + body, "a")).to_equal(body + "exit 70")

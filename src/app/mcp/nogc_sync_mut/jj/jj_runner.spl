@@ -2,11 +2,15 @@
 @allow(unnamed_duplicate_typed_args)
 # jj_runner.spl - Core jj command executor
 #
-# Runs jj commands via shell() and parses results.
+# Runs jj directly with bounded argv execution (no shell interpolation).
 # All jj invocations use --no-pager --color never for machine-readable output.
 
 use std.io (cwd, env_get, file_exists, is_dir)
-use std.nogc_sync_mut.io.process_ops.{shell, shell_bool, shell_output_trimmed}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+
+val JJ_TIMEOUT_MS: i64 = 30000
+val JJ_MAX_OUTPUT_BYTES: i64 = 2097152
+val JJ_MAX_LIMIT: i64 = 10000
 
 class JjResult:
     stdout: String
@@ -14,29 +18,171 @@ class JjResult:
     exit_code: Int
     success: Bool
 
-pub fn jj_run(args_str: String, repo_path: String) -> JjResult:
-    var cmd = "jj --no-pager --color never"
-    if repo_path != "" and repo_path != "." and repo_path != nil:
-        cmd = cmd + " -R " + shell_quote(repo_path)
-    cmd = cmd + " " + args_str
-    val result = shell(cmd)
-    val stdout = result.stdout ?? ""
-    val stderr = result.stderr ?? ""
-    val code = result.exit_code
-    JjResult(stdout: stdout, stderr: stderr, exit_code: code, success: code == 0)
+fn _error_result(msg: String) -> JjResult:
+    JjResult(stdout: "", stderr: msg, exit_code: -1, success: false)
+
+fn _contains_nul(s: String) -> bool:
+    s.contains("\u{0}")
+
+fn _contains_crlf_or_nul(s: String) -> bool:
+    s.contains("\u{0}") or s.contains("\r") or s.contains("\n")
+
+fn _is_safe_unquoted_char(ch: String) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "." or ch == "/" or ch == ":" or ch == "@" or ch == "=" or ch == "+" or ch == "-"
+
+fn _is_shell_meta(ch: String) -> bool:
+    ch == ";" or ch == "|" or ch == "&" or ch == "$" or ch == "`" or ch == "<" or ch == ">" or ch == "(" or ch == ")" or ch == "{" or ch == "}" or ch == "*" or ch == "?" or ch == "[" or ch == "]" or ch == "~" or ch == "#" or ch == "!" or ch == "\n" or ch == "\r"
+
+fn _tokenize_jj_args(args_str: String) -> Result<[String], String>:
+    if _contains_nul(args_str):
+        return Err("invalid jj arguments: contains NUL byte")
+    var tokens: [String] = []
+    var current: [String] = []
+    var in_token = false
+    var in_single = false
+    var in_double = false
+    var escaped = false
+    for ch in args_str.chars():
+        if escaped:
+            current.push(ch)
+            in_token = true
+            escaped = false
+        elif in_single:
+            if ch == "'":
+                in_single = false
+            else:
+                current.push(ch)
+        elif in_double:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_double = false
+            else:
+                current.push(ch)
+        elif ch == "'":
+            in_single = true
+            in_token = true
+        elif ch == "\"":
+            in_double = true
+            in_token = true
+        elif ch == "\\":
+            escaped = true
+            in_token = true
+        elif ch == " " or ch == "\t":
+            if in_token:
+                tokens.push(current.join(""))
+                current = []
+                in_token = false
+        elif _is_shell_meta(ch):
+            return Err("invalid jj arguments: unquoted shell metacharacter rejected")
+        else:
+            current.push(ch)
+            in_token = true
+    if escaped or in_single or in_double:
+        return Err("invalid jj arguments: unterminated quote or escape")
+    if in_token:
+        tokens.push(current.join(""))
+    Ok(tokens)
+
+fn is_safe_jj_arg(arg: String) -> bool:
+    if _contains_nul(arg):
+        return false
+    not arg.starts_with("-")
+
+fn is_safe_jj_remote_url(url: String) -> bool:
+    if url == "" or _contains_crlf_or_nul(url) or url.contains("\\n") or url.contains("\\r") or url.contains("\\u0000") or url.starts_with("-"):
+        return false
+    val lower = url.to_lower()
+    if lower.starts_with("ext::"):
+        return false
+    true
+
+fn is_safe_jj_limit(s: String) -> bool:
+    if s == "":
+        return false
+    var value: i64 = 0
+    for ch in s.chars():
+        var digit: i64 = -1
+        if ch == "0": digit = 0
+        elif ch == "1": digit = 1
+        elif ch == "2": digit = 2
+        elif ch == "3": digit = 3
+        elif ch == "4": digit = 4
+        elif ch == "5": digit = 5
+        elif ch == "6": digit = 6
+        elif ch == "7": digit = 7
+        elif ch == "8": digit = 8
+        elif ch == "9": digit = 9
+        if digit < 0:
+            return false
+        value = value * 10 + digit
+        if value > JJ_MAX_LIMIT:
+            return false
+    value > 0
+
+fn parse_jj_multi_args(raw: String) -> Result<[String], String>:
+    if _contains_nul(raw):
+        return Err("invalid argument: contains NUL byte")
+    var out: [String] = []
+    var current: [String] = []
+    for ch in raw.chars():
+        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
+            if current.len() > 0:
+                val tok = current.join("")
+                if tok.starts_with("-"):
+                    return Err("invalid argument: must not start with '-'")
+                out.push(tok)
+                current = []
+        else:
+            current.push(ch)
+    if current.len() > 0:
+        val tok = current.join("")
+        if tok.starts_with("-"):
+            return Err("invalid argument: must not start with '-'")
+        out.push(tok)
+    Ok(out)
+
+fn escape_jj_revset_string(s: String) -> String:
+    var r = s.replace("\\", "\\\\")
+    r = r.replace("\"", "\\\"")
+    r = r.replace("\n", "")
+    r = r.replace("\r", "")
+    r = r.replace("\u{0}", "")
+    r
 
 fn jj_run_with_args(args: [String], repo_path: String) -> JjResult:
-    var parts = []
+    var argv: [String] = ["--no-pager", "--color", "never"]
+    if repo_path != "" and repo_path != ".":
+        if _contains_crlf_or_nul(repo_path) or repo_path.starts_with("-"):
+            return _error_result("invalid repo_path: must not contain control characters or start with '-'")
+        argv.push("-R")
+        argv.push(repo_path)
     for arg in args:
-        parts.append(shell_quote(arg))
-    val args_str = parts.join(" ")
-    jj_run(args_str, repo_path)
+        if _contains_nul(arg):
+            return _error_result("invalid jj argument: contains NUL byte")
+        argv.push(arg)
+    val (stdout, stderr, code) = process_run_bounded("jj", argv, JJ_TIMEOUT_MS, JJ_MAX_OUTPUT_BYTES)
+    JjResult(stdout: stdout, stderr: stderr, exit_code: code, success: code == 0)
+
+pub fn jj_run(args_str: String, repo_path: String) -> JjResult:
+    match _tokenize_jj_args(args_str):
+        case Ok(tokens):
+            jj_run_with_args(tokens, repo_path)
+        case Err(err):
+            _error_result(err)
 
 pub fn is_jj_repo(path: String) -> Bool:
+    if path == "" or _contains_crlf_or_nul(path):
+        return false
     is_dir(path + "/.jj")
 
 pub fn get_jj_version() -> String:
-    shell_output_trimmed("jj --version", "unknown")
+    val (stdout, _stderr, code) = process_run_bounded("jj", ["--version"], 5000, 4096)
+    if code == 0:
+        val trimmed = stdout.trim()
+        if trimmed != "":
+            return trimmed
+    "unknown"
 
 pub fn get_default_repo_path() -> String:
     val env_path = env_get("JJ_MCP_REPO_PATH")
@@ -48,25 +194,23 @@ pub fn get_default_repo_path() -> String:
     current
 
 fn shell_quote(s: String) -> String:
-    # Simple quoting: wrap in single quotes, escape existing single quotes
     if s == "":
         return "''"
-    # Check if it needs quoting (contains spaces, special chars)
     var needs_quote = false
-    for ch in s:
-        if ch == " " or ch == "'" or ch == "\"" or ch == "\\" or ch == "\n" or ch == "\r" or ch == "(" or ch == ")" or ch == "&" or ch == "|" or ch == ";" or ch == "<" or ch == ">" or ch == "$" or ch == "`":
+    for ch in s.chars():
+        if not _is_safe_unquoted_char(ch):
             needs_quote = true
             break
     if not needs_quote:
         return s
-    # Use single quotes and escape single quotes within
-    var parts = []
-    parts.append("'")
-    for ch in s:
+    var parts: [String] = ["'"]
+    for ch in s.chars():
         if ch == "'":
-            parts.append("'\\''")
+            parts.push("'\\''")
         else:
-            parts.append(ch)
-    parts.append("'")
-    val result = parts.join("")
-    result
+            parts.push(ch)
+    parts.push("'")
+    parts.join("")
+
+export JjResult, jj_run, jj_run_with_args, is_jj_repo, get_jj_version, get_default_repo_path, shell_quote
+export is_safe_jj_arg, is_safe_jj_remote_url, is_safe_jj_limit, parse_jj_multi_args, escape_jj_revset_string

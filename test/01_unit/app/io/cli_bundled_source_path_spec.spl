@@ -1,0 +1,90 @@
+# @tag: unit, cli, package
+"""
+# Bundled command sources outside a checkout
+
+`simple spm` and similar commands name a source by its checkout path. From a
+user's project it must come from the installed package.
+"""
+
+use std.spec.{describe, it, expect}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use app.io._CliCommands.bundled_source_path.{cli_bundled_source_path_v1, cli_installed_asset_root_v1}
+use app.cli.repo_hygiene_gate.{run_repo_hygiene_gate}
+
+fn outside(path: text, asset_root: text) -> text:
+    val home = env_cwd_raw()
+    env_set_cwd_raw("/")
+    val found = cli_bundled_source_path_v1(path, asset_root)
+    env_set_cwd_raw(home)
+    found
+
+describe "bundled command sources":
+    it "come from the package when the project has none":
+        val root = env_cwd_raw()
+        expect(outside("src/app/spm/main.spl", root)).to_equal(root + "/src/app/spm/main.spl")
+
+    it "keep the checkout path when it exists or no package is set":
+        expect(cli_bundled_source_path_v1("src/app/spm/main.spl", "/nowhere")).to_equal("src/app/spm/main.spl")
+        expect(outside("src/app/spm/main.spl", "")).to_equal("src/app/spm/main.spl")
+
+    it "never redirect a user's own file":
+        expect(outside("src/mine.spl", env_cwd_raw())).to_equal("src/mine.spl")
+
+    it "finds the package of a compiler started without its launcher":
+        val root = env_cwd_raw()
+        val expected = root.replace("\\", "/")
+        val win_root = root.replace("/", "\\")
+        expect(cli_installed_asset_root_v1(root + "/bin/simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(win_root + "\\bin\\simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(win_root + "/bin\\simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(expected + "\\bin/simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(root + "\\BIN\\simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(root + "/Bin/simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(win_root + "\\BiN\\simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(root + "/build/simple")).to_equal("")
+        expect(cli_installed_asset_root_v1(root + "/sbin/simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1(root + "/binary/simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1(root + "/mybin/simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1(root + "/missing-pkg/bin/simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1(root + "/bin/release/x86_64-unknown-linux-gnu/simple")).to_equal("")
+        expect(cli_installed_asset_root_v1("/usr/bin/simple")).to_equal("")
+        expect(cli_installed_asset_root_v1("/bin/simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1("bin/simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1("simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1("")).to_equal("")
+
+    it "redirects only bundled src/app commands and ignores non-app paths":
+        val root = env_cwd_raw().replace("\\", "/")
+        expect(outside("src/lib/common/string_core.spl", root)).to_equal("src/lib/common/string_core.spl")
+        expect(outside("src/app/spm/main.spl", root)).to_equal(root + "/src/app/spm/main.spl")
+
+    it "leave the repository hygiene gate out of a project without it":
+        val home = env_cwd_raw()
+        env_set_cwd_raw("/")
+        val status = run_repo_hygiene_gate()
+        env_set_cwd_raw(home)
+        expect(status).to_equal(0)
+
+    it "installs Windows NSIS stdlib under src\\lib and configures SIMPLE_ASSET_ROOT":
+        val nsi = file_read("config/packaging/windows/simple.nsi")
+        val source_dir_var = "$" + r"{" + "SOURCE_DIR" + r"}"
+        expect(nsi).to_contain("!include \"WordFunc.nsh\"")
+        expect(nsi).to_contain("!include \"WinMessages.nsh\"")
+        expect(nsi).to_contain("SetOutPath \"$INSTDIR\\src\\lib\"")
+        expect(nsi).to_contain("File /r \"" + source_dir_var + "\\lib\\*.*\"")
+        expect(nsi).to_contain("\"SIMPLE_ASSET_ROOT\" \"$INSTDIR\"")
+        expect(nsi).to_contain("DeleteRegValue HKLM \"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\" \"SIMPLE_ASSET_ROOT\"")
+        expect(nsi).to_contain("RMDir /r \"$INSTDIR\\src\\lib\"")
+        expect(nsi).to_contain("RMDir \"$INSTDIR\\src\"")
+
+    it "stages and installs private_import_baseline.txt for Windows NSIS packages":
+        val nsi = file_read("config/packaging/windows/simple.nsi")
+        val source_dir_var = "$" + r"{" + "SOURCE_DIR" + r"}"
+        expect(nsi).to_contain("SetOutPath \"$INSTDIR\\scripts\\check\"")
+        expect(nsi).to_contain("File \"" + source_dir_var + "\\scripts\\check\\private_import_baseline.txt\"")
+        expect(nsi).to_contain("RMDir /r \"$INSTDIR\\scripts\\check\"")
+        expect(nsi).to_contain("RMDir \"$INSTDIR\\scripts\"")
+        val wf = file_read(".github/workflows/release.yml")
+        expect(wf).to_contain("staging-win/scripts/check")
+        expect(wf).to_contain("cp scripts/check/private_import_baseline.txt staging-win/scripts/check/")

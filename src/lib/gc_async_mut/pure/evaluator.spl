@@ -2,7 +2,7 @@
 # Tree-walking interpreter for Simple AST
 # Broadcast operations extracted to evaluator_broadcast.spl.
 
-use std.pure.ast (Expr, Stmt, Pattern, Module, BinOp, UnaryOp, Literal)
+use std.pure.ast (Expr, Stmt, Pattern, PureAstModule, BinOp, UnaryOp, Literal)
 
 # Re-export broadcast operations (extracted to evaluator_broadcast.spl)
 use std.gc_async_mut.pure.evaluator_broadcast.*
@@ -20,44 +20,53 @@ enum Value:
     Function([text], Expr, Environment)
     Record([(text, Value)])  # Field-value pairs for struct/dict values
 
+val _EVAL_MAX_DEPTH: i64 = 48
+val _EVAL_MAX_RANGE_LEN: i64 = 100000
+val _EVAL_MAX_ENV_DEPTH: i64 = 1024
+var _eval_depth: i64 = 0
+
 # Environment for variable bindings
 class Environment:
     bindings: [(text, Value)]
     parent: Environment?
 
     fn lookup(name: text) -> Value?:
-        # Search in current scope
-        var i = 0
-        while i < self.bindings.len():
-            if self.bindings[i].0 == name:
-                return Some(self.bindings[i].1)
-            i = i + 1
-
-        # Search in parent scope
-        match self.parent:
-            case Some(p):
-                p.lookup(name)
-            case None:
-                nil
+        var cur: Environment? = Some(self)
+        var depth = 0
+        while depth < _EVAL_MAX_ENV_DEPTH:
+            match cur:
+                case Some(env):
+                    var i = 0
+                    while i < env.bindings.len():
+                        if env.bindings[i].0 == name:
+                            return Some(env.bindings[i].1)
+                        i = i + 1
+                    cur = env.parent
+                    depth = depth + 1
+                case None:
+                    return None
+        None
 
     me define(name: text, value: Value):
         self.bindings.push((name, value))
 
     me update(name: text, value: Value) -> bool:
-        # Update in current scope
-        var i = 0
-        while i < self.bindings.len():
-            if self.bindings[i].0 == name:
-                self.bindings[i] = (name, value)
-                return true
-            i = i + 1
-
-        # Update in parent scope
-        match self.parent:
-            case Some(p):
-                p.update(name, value)
-            case None:
-                false
+        var cur: Environment? = Some(self)
+        var depth = 0
+        while depth < _EVAL_MAX_ENV_DEPTH:
+            match cur:
+                case Some(env):
+                    var i = 0
+                    while i < env.bindings.len():
+                        if env.bindings[i].0 == name:
+                            env.bindings[i] = (name, value)
+                            return true
+                        i = i + 1
+                    cur = env.parent
+                    depth = depth + 1
+                case None:
+                    return false
+        false
 
     static fn empty() -> Environment:
         Environment(bindings: [], parent: None)
@@ -70,7 +79,7 @@ struct EvalError:
     message: text
 
 # Evaluate module
-fn eval(module: Module) -> Result<Value, EvalError>:
+fn eval(module: PureAstModule) -> Result<Value, EvalError>:
     var env = Environment.empty()
 
     var last_value = Value.Unit
@@ -191,8 +200,16 @@ fn eval_for(var_name: text, iter: Expr, body: [Stmt], env: Environment) -> Resul
         case Err(e):
             Err(e)
 
-# Evaluate expression
+# Evaluate expression (depth-guarded)
 fn eval_expr(expr: Expr, env: Environment) -> Result<Value, EvalError>:
+    if _eval_depth >= _EVAL_MAX_DEPTH:
+        return Err(EvalError(message: "Maximum evaluation recursion depth exceeded"))
+    _eval_depth = _eval_depth + 1
+    val result = _eval_expr_inner(expr, env)
+    _eval_depth = _eval_depth - 1
+    result
+
+fn _eval_expr_inner(expr: Expr, env: Environment) -> Result<Value, EvalError>:
     match expr:
         case Expr.Literal(lit):
             eval_literal(lit)
@@ -392,23 +409,33 @@ fn apply_binary_op(op: BinOp, left: Value, right: Value) -> Result<Value, EvalEr
         case BinOp.BitShl:
             match (left, right):
                 case (Value.Int(a), Value.Int(b)):
-                    Ok(Value.Int(a << b))
+                    if b < 0 or b >= 64:
+                        Err(EvalError(message: "Shift count out of range"))
+                    else:
+                        Ok(Value.Int(a << b))
                 case _:
                     Err(EvalError(message: "Type error in left shift"))
 
         case BinOp.BitShr:
             match (left, right):
                 case (Value.Int(a), Value.Int(b)):
-                    Ok(Value.Int(a >> b))
+                    if b < 0 or b >= 64:
+                        Err(EvalError(message: "Shift count out of range"))
+                    else:
+                        Ok(Value.Int(a >> b))
                 case _:
                     Err(EvalError(message: "Type error in right shift"))
 
         case BinOp.Range:
             match (left, right):
                 case (Value.Int(start), Value.Int(end)):
+                    if end > start and (end - start) > _EVAL_MAX_RANGE_LEN:
+                        return Err(EvalError(message: "Range exceeds maximum length"))
                     var items: [Value] = []
                     var idx = start
                     while idx < end:
+                        if items.len() >= _EVAL_MAX_RANGE_LEN:
+                            return Err(EvalError(message: "Range exceeds maximum length"))
                         items.push(Value.Int(idx))
                         idx = idx + 1
                     Ok(Value.List(items))
@@ -418,9 +445,13 @@ fn apply_binary_op(op: BinOp, left: Value, right: Value) -> Result<Value, EvalEr
         case BinOp.RangeInclusive:
             match (left, right):
                 case (Value.Int(start), Value.Int(end)):
+                    if end >= start and (end - start) >= _EVAL_MAX_RANGE_LEN:
+                        return Err(EvalError(message: "Range exceeds maximum length"))
                     var items: [Value] = []
                     var idx = start
                     while idx <= end:
+                        if items.len() >= _EVAL_MAX_RANGE_LEN:
+                            return Err(EvalError(message: "Range exceeds maximum length"))
                         items.push(Value.Int(idx))
                         idx = idx + 1
                     Ok(Value.List(items))
@@ -727,10 +758,10 @@ fn _try_match(pattern: Pattern, value: Value, env: Environment) -> bool:
 
 # Parse a float from text representation
 fn _parse_float_text(s: text) -> f64:
-    # Parse integer and decimal parts
-    var integer_part = 0
+    var integer_part = 0.0
     var decimal_part = 0.0
     var decimal_divisor = 1.0
+    var decimal_digits = 0
     var in_decimal = false
     var is_negative = false
     var i = 0
@@ -745,21 +776,23 @@ fn _parse_float_text(s: text) -> f64:
     while i < slen:
         var ch = s.substring(i, i + 1)
         if ch == ".":
+            if in_decimal:
+                return 0.0
             in_decimal = true
         else:
             var code = s.char_code_at(i)
             var digit = code - 48
-            if digit >= 0:
-                var is_digit = digit <= 9
-                if is_digit:
-                    if in_decimal:
+            if digit >= 0 and digit <= 9:
+                if in_decimal:
+                    if decimal_digits < 18:
                         decimal_divisor = decimal_divisor * 10.0
                         decimal_part = decimal_part + (digit * 1.0 / decimal_divisor)
-                    else:
-                        integer_part = integer_part * 10 + digit
+                        decimal_digits = decimal_digits + 1
+                else:
+                    integer_part = integer_part * 10.0 + digit * 1.0
         i = i + 1
 
-    var result = integer_part * 1.0 + decimal_part
+    var result = integer_part + decimal_part
     if is_negative:
         result = 0.0 - result
     result

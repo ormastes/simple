@@ -1,0 +1,70 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_struct.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/codegen/mir_inline.rs
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+Prevention checks for `seed_jit_float_option_literal_and_field_leaks_2026-12-24`:
+- Behavioral: escaping `Slot<f64>` fields (non-scalar read, lend, return),
+  non-forwarded or side-channel-storing `opt(h)` calls, and escaped `first(...)`
+  results survive allocation churn identically under interpreter and strict JIT.
+- Structural: `rt_any_cast_float_checked` preserves an existing float box word
+  without reallocating in both Rust and C twins, and `mir_inline.rs` follows
+  `rt_any_cast_float_checked -> UnboxFloat` when releasing answered boxes.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{file_read, process_run_timeout}
+
+val ESCAPING_PROBE = "test/fixtures/compiler/float_option_literal_and_field_leak/escaping_probe.spl"
+val KEPT_FIXTURE = "test/fixtures/compiler/seed_group2/optional_payload/type_parameter_kept.spl"
+
+fn run_probe(mode: text, path: text) -> (text, text, i64):
+    var args: [text] = [
+        "SIMPLE_LIB=src",
+        "SIMPLE_EXECUTION_MODE=" + mode
+    ]
+    if mode == "jit":
+        args.push("SIMPLE_JIT_STRICT=1")
+        args.push("SIMPLE_JIT_STRICT_ALL=1")
+    args.push(simple_binary())
+    args.push("run")
+    args.push(path)
+    process_run_timeout("env", args, 120000)
+
+describe "seed JIT float option literal and field leak prevention":
+    it "preserves escaping Slot fields, opt results, and first() returns across churn in interpreter and strict JIT":
+        val (interp_out, interp_err, interp_code) = run_probe("interpret", ESCAPING_PROBE)
+        expect(interp_code).to_equal(0)
+
+        val (jit_out, jit_err, jit_code) = run_probe("jit", ESCAPING_PROBE)
+        expect(jit_code).to_equal(0)
+        expect(jit_err.contains("jit-fallback")).to_equal(false)
+        expect(jit_err.contains("E-EXECUTION-JIT-REQUIRED")).to_equal(false)
+        expect(jit_out).to_contain("zv=2.25 lent=3.5 ret=4.5")
+        expect(jit_out).to_contain("opt=2.25 some=5.5 plain=6.5")
+        expect(jit_out).to_contain("id_opt=2.25 id_some=9.5 def_opt=2.25")
+        expect(jit_out).to_contain("bad=7.5 kept=7.5")
+        expect(jit_out).to_contain("any=2.25 p=8.5 h=3.25 hf=5.25 sink=55000.0")
+        expect(jit_out).to_equal(interp_out)
+
+    it "keeps type_parameter_kept fixture exact under strict JIT":
+        val (out, err, code) = run_probe("jit", KEPT_FIXTURE)
+        expect(code).to_equal(0)
+        expect(err.contains("jit-fallback")).to_equal(false)
+        expect(out).to_contain("1.5 2.5 8.25 3.5")
+        expect(out).to_contain("4.5 6.5 5.5 6.5 7.5")
+        expect(out).to_contain("8.5 9.5 4.5 10.5 2000000.0")
+
+    it "keeps rt_any_cast_float_checked allocation-free on floats in Rust and C twins and recognized by mir_inline":
+        val rust_rt = file_read("src/compiler_rust/runtime/src/value/collections.rs")
+        expect(rust_rt).to_contain("if value.is_float() {\n        return value;\n    }")
+        val c_rt = file_read("src/runtime/runtime_native.c")
+        expect(c_rt).to_contain("if (rt_value_is_float(value)) {\n        return value;\n    }")
+        val mir_inline = file_read("src/compiler_rust/compiler/src/codegen/mir_inline.rs")
+        expect(mir_inline).to_contain("\"rt_any_cast_float_checked\"")

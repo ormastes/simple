@@ -112,3 +112,10 @@ runtime remains pending.
 - Native seed-compiled `test/fixtures/devhub/native_sigv4_configured/main.spl`: `PASS configured SigV4 GET and PUT golden signatures` (`rc=0`).
 - Native seed-compiled `test/fixtures/devhub/native_minio_binary_put/main.spl` against `verify_loopback.py`: failed HTTP `400` because `WinHttpOpenRequest` canonicalizes `/bucket/dir/../direct.bin` to `/bucket/direct.bin` against the SigV4/test expectation.
 - Remains `verification_pending` per `blk_w2_devhub_sigv4_accept` (`todo:919`).
+
+## 2026-12-23 — Wave 5A Lane 5A-2 Dot-Segment Fix & Verification (`dff7a290964297e951e5981a53177bb9a0c3ef4c`)
+
+- Added `rt_http_win_path_has_dot_segment` + `rt_http_win_perform_raw_v1` (Winsock2 TCP with bounded `deadline_ms`, reusing the shared HTTP/1.1 framing parser) in `src/runtime/runtime_native.c` for plain `http://` URLs with dot-segments while keeping normal `http://` and all `https://` requests on `WinHTTP`.
+- Added `/bucket/dir/../direct.bin` verbatim assertion to `src/runtime/test/rt_http_winhttp_loopback_selfcheck.c`.
+- Verified: direct `rt_http_winhttp_loopback_selfcheck.c` PASS (`rc=0`), `check-runtime-link-completeness.shs --jobs 2 --windows-http-fixture` PASS (`384/4669/0`, async lifetime 2 cases), `P3A` `http_client_core_native_probe.spl` `15/15 PASS` (`rc=0`), and `P3A` `native_minio_binary_put` `verify_loopback.py` verified `/bucket/dir/../direct.bin` (`200 OK`, byte-exact binary, SigV4 OK, `failures=[]`); subsequent `minio_put_object` failed locally in `file_read_regular_no_follow_bounded_bytes` before sending HTTP.
+- Superseded `w3b_20261219_native_winhttp_fail` (`fail` -> `stale`). Kept `verification_pending` for Wave `5C-3b` deployed-`P4` check. Evidence: `doc/08_tracking/evidence/wave5a_lane2_2026-12-23.md`.

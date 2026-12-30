@@ -477,10 +477,16 @@ jobs:
         shell: sh
         env:
           RANGE: ${{ steps.receipt.outputs.range }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set +e
           base=${RANGE%%..*}
           head=${RANGE#*..}
+          # The clone is shallow: once the base branch has moved on, git cannot
+          # find the merge base here, although the commit itself is a parent of
+          # one of the PR's commits and present. GitHub knows it.
+          fork=$(gh api "repos/$REPO/compare/$base...$head" --jq .merge_base_commit.sha) || fork=$base
           rc_total=0
           run_gate() {
               _gate=$1
@@ -511,6 +517,13 @@ jobs:
           # vs the merge base, so a reader that slipped in through a branch cut
           # before the gate would otherwise never be reported again.
           run_gate scripts/check/check-nil-option-reader-mix.shs --rev "$head"
+          # Untagged raw `extern fn` declarations that the range adds under src/.
+          # It reads only the changed files (3 to 5 s), not the frozen list.
+          run_gate scripts/check/check-raw-sffi-unsafe-ratchet.shs --selftest
+          run_gate scripts/check/check-raw-sffi-unsafe-ratchet.shs --base "$fork" --rev "$head"
+          # A `use` whose module or name does not exist, added by this range.
+          # Not in fast-gates: about 80 s (use_target_gate_delta_scans_whole_tree_2026-12-26).
+          run_gate scripts/check/check-use-target-resolves.shs --base="$fork" --rev="$head"
           run_gate scripts/check/check-runtime-api-regression-push.shs --scan-only "$RANGE"
           # The stale-snapshot rewind class itself. `push-no-stale-snapshot-rewind`
           # was DEMOTED from push-blocking on 2026-09-24 (goal item 2: it cost
@@ -987,6 +1000,15 @@ jobs:
         run: |
           sh scripts/check/gen-lib-unit-manifests.shs --check
 
+      # Ratchet: no new use of a public name of a neighbour file without a
+      # `use` (package_sibling_names_visible_without_import_2026-12-23).
+      # Extended lane only: a scan of all of src takes about 30 s.
+      - name: Package sibling import ratchet
+        if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-package-sibling-imports|')) && steps.classify.outputs.docs_only != 'true' }}
+        run: |
+          sh scripts/check/check-package-sibling-import-ratchet.shs --selftest
+          sh scripts/check/check-package-sibling-import-ratchet.shs
+
       # ---------------------------------------------------------------------
       # Guard-wiring debt paydown, batch 1 (2026-08-02).
       #
@@ -1075,6 +1097,13 @@ jobs:
           sh scripts/check/check-non-optional-nil-return.shs
           sh scripts/check/check-rt-pointer-ref-map.shs --selftest && sh scripts/check/check-rt-pointer-ref-map.shs
           sh scripts/check/check-rt-host-map.shs --selftest && sh scripts/check/check-rt-host-map.shs
+
+      # No NEW src/compiler module that no production file names. Whole tree
+      # against a frozen list, so two PRs that are green alone can be red
+      # together: here, never in the required fast-gates job.
+      - name: Compiler modules without an importer
+        if: ${{ !cancelled() && steps.classify.outputs.docs_only != 'true' }}
+        run: sh scripts/check/check-compiler-modules-without-importer.shs
 
       # Stage-4 generated-facade hint-scan fast path: the exact-marker guard
       # must precede the empty return, which must precede the line split, and
@@ -1422,6 +1451,10 @@ jobs:
         if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-simpleos-x86-64-linker-alias-derived|')) && steps.classify.outputs.docs_only != 'true' }}
         run: sh scripts/check/check-simpleos-x86-64-linker-alias-derived.shs
 
+      - name: SimpleOS syscall dispatchers match the syscall rights admission table
+        if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-simpleos-syscall-admission|')) && steps.classify.outputs.docs_only != 'true' }}
+        run: sh scripts/check/check-syscall-admission.shs
+
       - name: SimpleOS browser QEMU fixture build contract
         if: ${{ !cancelled() }}
         run: sh scripts/check/check-simpleos-browser-qemu-build-contract.shs
@@ -1445,6 +1478,11 @@ jobs:
       - name: Unbacked extern ratchet (Windows target)
         if: ${{ !cancelled() }}
         run: sh scripts/check/check-unbacked-extern-ratchet.shs --target x86_64-pc-windows-gnu
+      # A default native link and a core-C link define the same rt_* functions
+      # of src/lib, or the baseline says why not. Compiles both C lists.
+      - name: Link profile externs
+        if: ${{ !cancelled() }}
+        run: sh scripts/check/check-link-profile-externs.shs
       # No NEW mutation of a plain (non-mut) parameter: step 1 of the
       # read-only-parameter migration. Whole-tree (src + test, ~45s), frozen
       # against scripts/check/plain_param_mutation_baseline.txt. Advisory push
@@ -1458,12 +1496,25 @@ jobs:
       # ownership under --robust. Extended lane only, never the push tier;
       # advisory push rows push-library-unit-drift / push-source-ownership
       # (MUST_CHECK_ADVISORY=1) run the same selftests.
+      # Module-level state reachable from a server that frees per event
+      # (std.nogc_async_mut.service.event_reclaim): a value stored there during
+      # an event dangles. Needs src/lib, which fast-gates does not check out;
+      # advisory push row push-event-scope-module-state runs the same scan.
+      - name: Event-scope module state (registered server entries)
+        if: ${{ !cancelled() }}
+        run: sh scripts/check/check-event-scope-module-state.shs --registered
       - name: Library unit drift gate (selftest)
         if: ${{ !cancelled() }}
         run: sh scripts/check/check-library-unit-drift.shs --selftest
       - name: Library unit source ownership gate (selftest)
         if: ${{ !cancelled() }}
         run: sh scripts/check/check-source-ownership.shs --selftest
+
+      - name: Phased build guard (file->obj only across workflows, bin, scripts, src)
+        if: ${{ !cancelled() }}
+        run: |
+          sh scripts/audit/phased-build-guard.shs --selftest
+          sh scripts/audit/phased-build-guard.shs --root "$PWD" --repo
 
       # Backend pluggable-architecture coupling ratchet (frontend layers 00-60).
       # Baseline-ratcheted (scripts/check/backend_pluggable_arch_baseline.txt);

@@ -53,7 +53,8 @@ begin
       CLK_FREQ => 1_000_000, BAUD_RATE => 115_200,
       RAM_WORDS => TINY_RAM_WORDS, RDISK_WORDS => TINY_RDISK_WORDS,
       UARTBUF_WORDS => TINY_UARTBUF_WORDS,
-      RAM_INIT_FILE => "rv32_flat.mem", RDISK_INIT_FILE => "rv32_ramdisk.mem")
+      RAM_INIT_FILE => "rv32_flat.mem", RDISK_INIT_FILE => "rv32_ramdisk.mem",
+      PASS_MARKER => "TEST PASSED", FAIL_MARKER => "TEST FAILED")
     port map (
       clk => clk, rst => rst, uart_tx => uart_tx,
       obs_cmd => obs_cmd, obs_cmd_valid => obs_cmd_valid, obs_resp => obs_resp,
@@ -124,6 +125,7 @@ begin
     end procedure;
     variable d : std_logic_vector(31 downto 0);
     variable nbytes : natural;
+    variable count_in_bounds : boolean;
     variable widx : natural;
     variable mism : natural;
     variable cmdv : std_logic_vector(31 downto 0);
@@ -150,7 +152,8 @@ begin
       report "RV32_BRAMSOC_OBS_STATUS_OK" severity note;
     end if;
     nbytes := to_integer(unsigned(d(23 downto 0)));
-    if nbytes > TINY_UARTBUF_WORDS * 4 then
+    count_in_bounds := nbytes <= TINY_UARTBUF_WORDS * 4;
+    if not count_in_bounds then
       nbytes := TINY_UARTBUF_WORDS * 4;
     end if;
 
@@ -170,10 +173,11 @@ begin
       end loop;
       widx := widx + 1;
     end loop;
-    if mism = 0 and nbytes > 0 then
+    if count_in_bounds and mism = 0 and nbytes > 0 and nbytes = mirror_len then
       report "RV32_BRAMSOC_OBS_UART_MATCH bytes=" & integer'image(nbytes) severity note;
     else
       report "RV32_BRAMSOC_OBS_UART_MISMATCH bytes=" & integer'image(nbytes)
+        & " mirror_bytes=" & integer'image(mirror_len)
         & " mismatches=" & integer'image(mism) severity note;
     end if;
     stop;

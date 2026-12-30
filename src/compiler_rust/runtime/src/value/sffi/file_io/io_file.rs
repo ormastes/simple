@@ -149,13 +149,66 @@ pub unsafe extern "C" fn rt_io_file_open_append(path_ptr: *const u8, path_len: u
 /// Open `path` and return a file descriptor, or `-1` on error.
 ///
 /// Mode encoding (must match `FileMode` lowering in `file.spl`):
-/// `0` ReadOnly, `1` WriteOnly, `2` ReadWrite, `3` Append.
+/// `0` ReadOnly, `1` WriteOnly, `2` ReadWrite, `3` Append,
+/// `4` ReadWriteExistingNoFollow, `5` ReadOnlyExistingNoFollow.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_io_file_open(path_ptr: *const u8, path_len: u64, mode: i64) -> i64 {
     let path = match path_from_raw(path_ptr, path_len) {
         Some(p) => p,
         None => return -1,
     };
+
+    if mode == 4 || mode == 5 {
+        if path.is_empty() || path.ends_with('/') || path.ends_with('\\') {
+            return -1;
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            let Ok(c_path) = CString::new(path.as_bytes()) else {
+                return -1;
+            };
+            let access = if mode == 4 { libc::O_RDWR } else { libc::O_RDONLY };
+            let fd = libc::open(
+                c_path.as_ptr(),
+                access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            );
+            if fd < 0 {
+                return -1;
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                libc::close(fd);
+                return -1;
+            }
+            return fd as i64;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            if mode == 4 {
+                opts.write(true);
+            }
+            opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+            let Ok(file) = opts.open(&path) else {
+                return -1;
+            };
+            let Ok(meta) = file.metadata() else {
+                return -1;
+            };
+            if !meta.is_file() || (meta.file_attributes() & 0x0000_0400) != 0 {
+                return -1;
+            }
+            return file.into_raw_handle() as i64;
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            return -1;
+        }
+    }
 
     let mut opts = OpenOptions::new();
     match mode {
@@ -195,9 +248,7 @@ pub unsafe extern "C" fn rt_io_file_read(fd: i64, size: i64) -> RuntimeValue {
     };
     with_fd(fd, RuntimeValue::NIL, |file| {
         let mut buf = Vec::new();
-        if buf.try_reserve_exact(size).is_err() {
-            return RuntimeValue::NIL;
-        }
+        crate::oom::reserve("file read", &mut buf, size);
         buf.resize(size, 0);
         match file.read(&mut buf) {
             Ok(n) => {
@@ -211,6 +262,7 @@ pub unsafe extern "C" fn rt_io_file_read(fd: i64, size: i64) -> RuntimeValue {
 
 /// Read from the current position to EOF. Returns a `[u8]`.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_io_file_read_all(fd: i64) -> RuntimeValue {
     require_fd(fd, "rt_io_file_read_all");
     with_fd(fd, RuntimeValue::NIL, |file| {
@@ -318,6 +370,7 @@ pub unsafe extern "C" fn rt_io_file_flush(fd: i64) -> bool {
 
 /// Close `fd`. Unlike the helpers above this genuinely drops the handle.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_io_file_close(fd: i64) -> bool {
     require_fd(fd, "rt_io_file_close");
     #[cfg(unix)]

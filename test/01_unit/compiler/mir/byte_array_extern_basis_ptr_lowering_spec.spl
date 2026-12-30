@@ -1,0 +1,93 @@
+# @req REQ-RAW-BYTEPTR-LAYOUT-002
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/text_extern_abi.spl
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+"""
+Executable evidence for raw_byte_pointer_users_do_not_check_array_layout_2026-12-25:
+1. MIR lowering for registered raw-byte-buffer externs
+   (rt_cache_host_pread_receipt_v1, rt_cache_host_write_temp_v1) emits
+   rt_array_bytes_basis_ptr rather than layout-blind rt_array_data_ptr.
+2. Unpacked [u8] arrays return 0 (NULL) from rt_array_bytes_basis_ptr so the
+   C/Rust cache host owners fail closed with -1 instead of reading or
+   overwriting 8-byte tagged word slots.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.text_extern_abi.{byte_array_data_ptr_arg_indices}
+
+@unsafe(reason: "verify bytes-basis helpers distinguish packed and unpacked arrays", capabilities: [ffi])
+extern fn rt_array_bytes_basis_len(data: [u8]) -> i64
+@unsafe(reason: "verify bytes-basis pointer helper rejects unpacked arrays", capabilities: [ffi, raw_ptr])
+extern fn rt_array_bytes_basis_ptr(data: [u8]) -> i64
+
+fn _lower_cache_extern_mir(source: text, target: text) -> text:
+    val ast = parse_full_frontend(source, "cache_extern_basis_ptr.spl", "cache_extern_basis_ptr.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("cache_extern_basis_ptr.spl")
+    val hir = hir_lowering.lower_module(ast)
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", -1)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, ctx)
+    val mir = mir_lowering.lower_module(hir)
+    var serialized = ""
+    for error in hir_lowering.errors:
+        serialized = serialized + "HIR_ERROR:" + error.message + "\n"
+    for error in mir_lowering.errors:
+        serialized = serialized + "MIR_ERROR:" + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with("." + target):
+            serialized = serialized + serialize_mir_function(function)
+    serialized
+
+describe "raw byte-pointer extern ABI lowering checks packed layout":
+    it "lowers rt_cache_host_write_temp_v1 and rt_cache_host_pread_receipt_v1 via rt_array_bytes_basis_ptr":
+        step("Verify MIR lowering emits rt_array_bytes_basis_ptr and not rt_array_data_ptr for cache host externs")
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_pread_receipt_v1").unwrap()).to_equal([2])
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_write_temp_v1").unwrap()).to_equal([2])
+
+        val write_src = """
+extern fn rt_cache_host_write_temp_v1(temp: i64, offset: i64, data: [u8], length: i64) -> i64
+
+fn call_write(temp: i64, data: [u8]) -> i64:
+    rt_cache_host_write_temp_v1(temp, 0, data, data.len())
+"""
+        val write_mir = _lower_cache_extern_mir(write_src, "call_write")
+        expect(write_mir.contains("HIR_ERROR:")).to_equal(false)
+        expect(write_mir.contains("MIR_ERROR:")).to_equal(false)
+        expect(write_mir).to_contain("rt_array_bytes_basis_ptr")
+        expect(write_mir.contains("rt_array_data_ptr")).to_equal(false)
+
+        val pread_src = """
+extern fn rt_cache_host_pread_receipt_v1(obj: i64, offset: i64, buf: [u8], cap: i64) -> i64
+
+fn call_pread(obj: i64, buf: [u8]) -> i64:
+    rt_cache_host_pread_receipt_v1(obj, 0, buf, buf.len())
+"""
+        val pread_mir = _lower_cache_extern_mir(pread_src, "call_pread")
+        expect(pread_mir.contains("HIR_ERROR:")).to_equal(false)
+        expect(pread_mir.contains("MIR_ERROR:")).to_equal(false)
+        expect(pread_mir).to_contain("rt_array_bytes_basis_ptr")
+        expect(pread_mir.contains("rt_array_data_ptr")).to_equal(false)
+
+    it "returns NULL (0) from rt_array_bytes_basis_ptr on an unpacked array and non-zero on packed [u8]":
+        step("Verify untyped boxed array returns basis_len=-1 and basis_ptr=0 while packed [u8] returns basis_len=4 and basis_ptr!=0")
+        var unpacked = [1, 2, 3, 4]
+        val unpacked_len = unsafe(capabilities: [ffi]):
+            rt_array_bytes_basis_len(unpacked)
+        val unpacked_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_array_bytes_basis_ptr(unpacked)
+        expect(unpacked_len).to_equal(-1)
+        expect(unpacked_ptr).to_equal(0)
+
+        val packed: [u8] = [1u8, 2u8, 3u8, 4u8]
+        val packed_len = unsafe(capabilities: [ffi]):
+            rt_array_bytes_basis_len(packed)
+        val packed_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_array_bytes_basis_ptr(packed)
+        expect(packed_len).to_equal(4)
+        expect(packed_ptr != 0).to_equal(true)

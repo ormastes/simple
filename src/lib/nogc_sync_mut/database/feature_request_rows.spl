@@ -5,8 +5,9 @@
 
 use std.io_runtime.{file_exists, file_read, file_write}
 use std.common.database.tracking_taxonomy.{TrackingClassification}
+use std.nogc_sync_mut.database.core.{sdn_cell_reads_back, sdn_encode_cell}
 use std.nogc_sync_mut.database.tracking_classification.{
-    FEATURE_CLASSIFICATION_TABLE, upsert_side_classification_preserving_bytes
+    FEATURE_CLASSIFICATION_TABLE, side_classification_storable, upsert_side_classification_preserving_bytes
 }
 
 struct FeatureRequestRow:
@@ -26,8 +27,21 @@ struct FeatureRequestRow:
     created_at: text
     updated_at: text
 
+# Quoted as given: the loader strips the outer quotes and keeps the rest, so a
+# doubled quote would come back doubled.
 fn _feature_csv(value: text) -> text:
-    "\"" + value.replace("\"", "\"\"") + "\""
+    val quoted = "\"" + value + "\""
+    if sdn_cell_reads_back(quoted, value): quoted else: sdn_encode_cell(value, false) ?? quoted
+
+# False when a field has no cell spelling; the row must not be written.
+fn feature_request_storable(feature: FeatureRequestRow) -> bool:
+    for value in [feature.id, feature.group, feature.component, feature.title,
+        feature.description, feature.priority, feature.source_file, feature.plan,
+        feature.architecture, feature.design, feature.system_spec, feature.spec_doc,
+        feature.guide, feature.created_at, feature.updated_at]:
+        if sdn_encode_cell(value, false).is_none():
+            return false
+    true
 
 fn feature_request_row_line(feature: FeatureRequestRow) -> text:
     var fields: [text] = []
@@ -77,6 +91,8 @@ fn feature_request_content(content: text, feature: FeatureRequestRow) -> text?:
     The caller publishes both together, including when side tables already exist."""
     if feature_request_exists(content, feature.id):
         return Some(content)
+    if not feature_request_storable(feature):
+        return None
     val features_header = "features |id, group, device, component, title, description, status, priority, source_file, requirement, research, plan, architecture, design, system_spec, spec_doc, implementation, unit_tests, integration_tests, guide, external_system, external_id, external_url, last_synced_at, created_at, updated_at, valid|"
     val intake_header = "feature_intake |feature_id, intake_state, raw_status, recorded_at|"
     val intake_row = "    " + [_feature_csv(feature.id), _feature_csv("proposed"), _feature_csv("open"), _feature_csv(feature.created_at)].join(", ")
@@ -116,6 +132,9 @@ fn add_feature_request_row(path: text, feature: FeatureRequestRow) -> bool:
         None: false
 
 fn add_feature_request_with_classification(path: text, feature: FeatureRequestRow, classification: TrackingClassification?) -> bool:
+    if val Some(c) = classification:
+        if not side_classification_storable(FEATURE_CLASSIFICATION_TABLE, "feature_id", c):
+            return false
     if not add_feature_request_row(path, feature):
         return false
     match classification:

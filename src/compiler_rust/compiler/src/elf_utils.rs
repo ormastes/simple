@@ -453,6 +453,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_array_new" => simple_runtime::rt_array_new as *const () as usize,
         "rt_array_free" => value::rt_array_free as *const () as usize,
         "rt_array_free_deep" => value::rt_array_free_deep as *const () as usize,
+        "rt_array_free_deep_numbers" => value::rt_array_free_deep_numbers as *const () as usize,
         "rt_string_free" => value::rt_string_free as *const () as usize,
         "rt_string_unscoped" => value::rt_string_unscoped as *const () as usize,
         "rt_object_unscoped" => value::rt_object_unscoped as *const () as usize,
@@ -465,6 +466,8 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_array_set_text" => value::rt_array_set_text as *const () as usize,
         "rt_byte_array_new" => simple_runtime::rt_byte_array_new as *const () as usize,
         "rt_byte_array_new_len" => simple_runtime::rt_byte_array_new_len as *const () as usize,
+        "rt_byte_array_from_hex" => value::rt_byte_array_from_hex as *const () as usize,
+        "rt_array_from_hex_bytes" => value::rt_array_from_hex_bytes as *const () as usize,
         "rt_array_fill_span" => value::rt_array_fill_span as *const () as usize,
         "rt_array_new_with_cap_u64" => value::rt_array_new_with_cap_u64 as *const () as usize,
         "rt_array_new_with_cap_f64" => value::rt_array_new_with_cap_f64 as *const () as usize,
@@ -502,6 +505,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_typed_f64_at" => value::rt_typed_f64_at as *const () as usize,
         "rt_typed_f64_set" => value::rt_typed_f64_set as *const () as usize,
         "rt_typed_f64_push" => value::rt_typed_f64_push as *const () as usize,
+        "rt_array_concat_checked" => value::rt_array_concat_checked as *const () as usize,
         "rt_float_array_extend" => value::rt_float_array_extend as *const () as usize,
         "rt_float_array_numeric_input" => value::rt_float_array_numeric_input as *const () as usize,
         "rt_typed_f64_store_type_trap" => value::rt_typed_f64_store_type_trap as *const () as usize,
@@ -531,6 +535,9 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_rc_retain" => value::rt_rc_retain as *const () as usize,
         "rt_rc_release" => value::rt_rc_release as *const () as usize,
         "rt_rc_count" => value::rt_rc_count as *const () as usize,
+        "rt_num_box_rc_share_fresh" => value::rt_num_box_rc_share_fresh as *const () as usize,
+        "rt_num_box_rc_retain" => value::rt_num_box_rc_retain as *const () as usize,
+        "rt_num_box_rc_release" => value::rt_num_box_rc_release as *const () as usize,
         "rt_heap_graph_bytes" => value::rt_heap_graph_bytes as *const () as usize,
         // Diagnostic heap counters. Registered here as well as in
         // codegen::runtime_sffi so a JIT-hosted call resolves to the real
@@ -715,6 +722,12 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         // Value creation/conversion
         "rt_value_int" => simple_runtime::rt_value_int as *const () as usize,
         "rt_value_u64" => simple_runtime::rt_value_u64 as *const () as usize,
+        "rt_value_u64_compact" => simple_runtime::rt_value_u64_compact as *const () as usize,
+        "rt_value_is_u64" => simple_runtime::rt_value_is_u64 as *const () as usize,
+        "rt_value_unit" => simple_runtime::rt_value_unit as *const () as usize,
+        "rt_value_is_unit" => simple_runtime::rt_value_is_unit as *const () as usize,
+        "rt_unit_type_id" => simple_runtime::rt_unit_type_id as *const () as usize,
+        "rt_unit_inner" => simple_runtime::rt_unit_inner as *const () as usize,
         "rt_value_float" => simple_runtime::rt_value_float as *const () as usize,
         "rt_value_bool" => simple_runtime::rt_value_bool as *const () as usize,
         "rt_value_nil" => simple_runtime::rt_value_nil as *const () as usize,
@@ -747,6 +760,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_enum_id" => simple_runtime::rt_enum_id as *const () as usize,
         "rt_enum_discriminant" => simple_runtime::rt_enum_discriminant as *const () as usize,
         "rt_enum_payload" => simple_runtime::rt_enum_payload as *const () as usize,
+        "rt_unwrap_or_else" => value::rt_unwrap_or_else as *const () as usize,
         "rt_enum_box_free" => simple_runtime::rt_enum_box_free as *const () as usize,
         "rt_option_release_local" => simple_runtime::rt_option_release_local as *const () as usize,
         "rt_enum_release_fresh" => simple_runtime::rt_enum_release_fresh as *const () as usize,
@@ -768,6 +782,9 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
 
         // Async/concurrency operations
         "rt_wait" => simple_runtime::rt_wait as *const () as usize,
+        "rt_thread_error" => simple_runtime::rt_thread_error as *const () as usize,
+        "rt_thread_error_limited" => simple_runtime::rt_thread_error_limited as *const () as usize,
+        "rt_get_host_target_code" => value::rt_get_host_target_code as *const () as usize,
         "rt_future_new" => simple_runtime::rt_future_new as *const () as usize,
         "rt_future_await" => simple_runtime::rt_future_await as *const () as usize,
         "rt_actor_spawn" => simple_runtime::rt_actor_spawn as *const () as usize,
@@ -1243,5 +1260,18 @@ mod tests {
     #[test]
     fn resolves_cranelift_emit_object_raw() {
         assert!(resolve_runtime_symbol("rt_cranelift_emit_object_raw").unwrap_or(0) != 0);
+    }
+
+    #[test]
+    fn resolves_wave2c10_runtime_symbols() {
+        for symbol in [
+            "rt_byte_array_from_hex",
+            "rt_array_from_hex_bytes",
+            "rt_thread_error",
+            "rt_thread_error_limited",
+            "rt_get_host_target_code",
+        ] {
+            assert!(resolve_runtime_symbol(symbol).unwrap_or(0) != 0, "{symbol}");
+        }
     }
 }

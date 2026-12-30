@@ -10,7 +10,13 @@
 
 use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{CanvasContext2D, canvas_create, canvas_font_face_path}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_raster.{page_canvas_image_uri}
-use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_text_advance_px, engine2d_sfnt_units_per_em}
+use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_resolve_path}
+use std.gc_async_mut.gpu.engine2d_host_io.{file_read_bytes_result}
+use std.common.encoding.sfnt.{OtFont, font_face_spec_path, font_face_spec_index, sfnt_is_ttc, parse_ttc_offset_table}
+use std.common.encoding.sfnt_glyf.{
+    sfnt_glyf_parse_offset_table, sfnt_glyf_find_table,
+    sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into
+}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{
     SimpleOsHostGpuImageResource, simpleos_host_gpu_image_resource
 }
@@ -26,6 +32,12 @@ class PageCanvasSnapshot:
 # All digits go into one integer mantissa and the decimal exponent is applied
 # with ONE division or multiply, so a String(n) of up to 15 significant digits
 # (e.g. measureText's 65.576171875) parses back to the exact same double.
+val _PC_MAX_CANVASES: i32 = 64
+val _PC_MAX_OPS_PER_CANVAS: i32 = 16384
+val _PC_MAX_DIM: i64 = 4096
+val _PC_MAX_SCALE: i32 = 8
+val _PC_MAX_PIXELS: i64 = 16777216
+
 # reason: input is a JS Number as String(n) prints it in the shim op lines
 # @allow(primitive_api)
 pub fn page_canvas_parse_number(raw: text) -> f64:
@@ -55,9 +67,17 @@ pub fn page_canvas_parse_number(raw: text) -> f64:
             i = i + 1
         var e = 0
         while i < n and s.char_code_at(i) >= 48 and s.char_code_at(i) <= 57:
-            e = e * 10 + (s.char_code_at(i) - 48)
+            if e < 1000:
+                e = e * 10 + (s.char_code_at(i) - 48)
             i = i + 1
         exp10 = if eneg: exp10 - e else: exp10 + e
+    if mant == 0.0:
+        return 0.0
+    if exp10 > 308:
+        val huge = 1.0e308 * 10.0
+        return if neg: -huge else: huge
+    if exp10 < -324:
+        return 0.0
     val mag = if exp10 < 0: 0 - exp10 else: exp10
     var p = 1.0
     var k = 0
@@ -94,13 +114,17 @@ pub fn page_canvas_parse_snapshot(snapshot: text) -> [PageCanvasSnapshot]:
         if line.starts_with("#canvas|"):
             if open:
                 out.push(PageCanvasSnapshot(width: cur_w, height: cur_h, ops: cur_ops))
+            if out.len() >= _PC_MAX_CANVASES:
+                open = false
+                break
             val f = line.split("|")
             cur_w = _pc_f(f, 1) as i32
             cur_h = _pc_f(f, 2) as i32
             cur_ops = []
             open = true
         elif open and line != "":
-            cur_ops.push(line)
+            if cur_ops.len() < _PC_MAX_OPS_PER_CANVAS:
+                cur_ops.push(line)
     if open:
         out.push(PageCanvasSnapshot(width: cur_w, height: cur_h, ops: cur_ops))
     out
@@ -151,6 +175,8 @@ fn page_canvas_replay(width: i32, height: i32, ops: [text], k: i32) -> CanvasCon
     ctx.set_text_light_hint(k == 1)
     for line in ops:
         val f = line.split("|")
+        if f.len() == 0:
+            continue
         val name = f[0]
         if name == "fs":
             _pc_apply_paint(ctx, _pc_rest(f, 1), true)
@@ -245,17 +271,27 @@ fn page_canvas_replay(width: i32, height: i32, ops: [text], k: i32) -> CanvasCon
 # unpremultiplies.
 fn page_canvas_upscale_bilinear(px: [u32], w: i32, h: i32, k: i32) -> [u32]:
     if w <= 0 or h <= 0:
-        return px
-    if k <= 1:
+        return []
+    val scale = if k < 1: 1 elif k > _PC_MAX_SCALE: _PC_MAX_SCALE else: k
+    if w.to_i64() > _PC_MAX_DIM or h.to_i64() > _PC_MAX_DIM:
+        return []
+    val src_pixels = w.to_i64() * h.to_i64()
+    if src_pixels > _PC_MAX_PIXELS or px.len().to_i64() < src_pixels:
+        return []
+    if scale <= 1:
         return page_canvas_unpremultiply(px)
-    val dw = w * k
-    val dh = h * k
-    val den = (2 * k).to_i64()
+    val dw64 = w.to_i64() * scale.to_i64()
+    val dh64 = h.to_i64() * scale.to_i64()
+    if dw64 > _PC_MAX_DIM or dh64 > _PC_MAX_DIM or dw64 * dh64 > _PC_MAX_PIXELS:
+        return page_canvas_unpremultiply(px)
+    val dw = dw64.to_i32()
+    val dh = dh64.to_i32()
+    val den = (2 * scale).to_i64()
     var out: [u32] = [0u32; dw * dh]
     var dy = 0
     while dy < dh:
-        # bitmap y = (2*dy + 1 - k) / (2k): integer part y0, weight wy1 / den
-        val ny = (2 * dy + 1 - k).to_i64()
+        # bitmap y = (2*dy + 1 - scale) / (2*scale): integer part y0, weight wy1 / den
+        val ny = (2 * dy + 1 - scale).to_i64()
         var y0 = (ny / den).to_i32()
         if ny < 0 and ny % den != 0:
             y0 = y0 - 1
@@ -265,7 +301,7 @@ fn page_canvas_upscale_bilinear(px: [u32], w: i32, h: i32, k: i32) -> [u32]:
         val yb = if y0 + 1 < 0: 0 else: (if y0 + 1 >= h: h - 1 else: y0 + 1)
         var dx = 0
         while dx < dw:
-            val nx = (2 * dx + 1 - k).to_i64()
+            val nx = (2 * dx + 1 - scale).to_i64()
             var x0 = (nx / den).to_i32()
             if nx < 0 and nx % den != 0:
                 x0 = x0 - 1
@@ -336,12 +372,17 @@ pub fn page_canvas_resources(canvases: [PageCanvasSnapshot], k: i32) -> [SimpleO
     var out: [SimpleOsHostGpuImageResource] = []
     var ordinal = 0
     for c in canvases:
-        if c.ops.len() > 0 and c.width > 0 and c.height > 0:
-            val ctx = page_canvas_replay(c.width, c.height, c.ops, k)
-            val scale = if k < 1: 1 else: k
+        val cw64 = c.width.to_i64()
+        val ch64 = c.height.to_i64()
+        if c.ops.len() > 0 and c.width > 0 and c.height > 0 and cw64 <= _PC_MAX_DIM and ch64 <= _PC_MAX_DIM and cw64 * ch64 <= _PC_MAX_PIXELS:
+            val scale = if k < 1: 1 elif k > _PC_MAX_SCALE: _PC_MAX_SCALE else: k
+            val ctx = page_canvas_replay(c.width, c.height, c.ops, scale)
             val pixels = page_canvas_upscale_bilinear(ctx.to_argb_pixels(), c.width, c.height, scale)
-            out.push(simpleos_host_gpu_image_resource(
-                page_canvas_image_uri(ordinal), c.width * scale, c.height * scale, pixels))
+            if pixels.len() > 0:
+                val out_w = (cw64 * scale.to_i64()).to_i32()
+                val out_h = (ch64 * scale.to_i64()).to_i32()
+                out.push(simpleos_host_gpu_image_resource(
+                    page_canvas_image_uri(ordinal), out_w, out_h, pixels))
         ordinal = ordinal + 1
     out
 
@@ -365,18 +406,85 @@ pub fn page_canvas_metrics_js() -> text:
         return _pc_metrics_js
     val faces = ["10px sans-serif", "bold 10px sans-serif", "10px serif", "bold 10px serif",
                  "10px monospace", "bold 10px monospace"]
+    var cps: [i64] = []
+    var cp_i = 32
+    while cp_i <= 126:
+        cps.push(cp_i)
+        cp_i = cp_i + 1
+    var cached_paths: [text] = []
+    var cached_upems: [i64] = []
+    var cached_rows: [text] = []
     var units = ""
     var advs = ""
     for desc in faces:
-        val path = canvas_font_face_path(desc)
-        val upem = engine2d_sfnt_units_per_em(path)
+        val resolved = engine2d_sfnt_resolve_path(canvas_font_face_path(desc))
+        var upem: i64 = 0
         var row = ""
-        if upem > 0:
-            var c = 32
-            while c <= 126:
-                val adv = engine2d_sfnt_text_advance_px(char_from_code(c), upem as f64, path) as i64
-                row = row + (if c > 32: "," else: "") + adv.to_text()
-                c = c + 1
+        var hit = -1
+        var hi = 0
+        while hi < cached_paths.len():
+            if cached_paths[hi] == resolved:
+                hit = hi
+                break
+            hi = hi + 1
+        if hit >= 0:
+            upem = cached_upems[hit]
+            row = cached_rows[hit]
+        elif resolved != "":
+            var blob: [u8] = []
+            match file_read_bytes_result(font_face_spec_path(resolved)):
+                Ok(b): blob = b
+                Err(_): blob = []
+            if blob.len() >= 12:
+                val font_opt = if sfnt_is_ttc(blob):
+                    parse_ttc_offset_table(blob, font_face_spec_index(resolved))
+                else:
+                    sfnt_glyf_parse_offset_table(blob)
+                match font_opt:
+                    Some(parsed_font):
+                        upem = 1000
+                        var num_hm: i64 = 0
+                        var hmtx_off: i64 = -1
+                        var hmtx_len: i64 = 0
+                        match sfnt_glyf_find_table(parsed_font, 1751474532u32):
+                            Some(t):
+                                val toff = t.offset as i64
+                                if toff + 20 <= blob.len():
+                                    val u = sfnt_glyf_read_u16_be(blob, toff + 18) as i64
+                                    if u > 0: upem = u
+                            None: ()
+                        match sfnt_glyf_find_table(parsed_font, 1751672161u32):
+                            Some(t):
+                                val toff = t.offset as i64
+                                if toff + 36 <= blob.len():
+                                    num_hm = sfnt_glyf_read_u16_be(blob, toff + 34) as i64
+                            None: ()
+                        match sfnt_glyf_find_table(parsed_font, 1752003704u32):
+                            Some(t):
+                                hmtx_off = t.offset as i64
+                                hmtx_len = t.length as i64
+                            None: ()
+                        if upem > 0:
+                            var gids: [i64] = [0i64; 95]
+                            sfnt_glyf_cmap_ids_into(parsed_font, cps, gids)
+                            var gi = 0
+                            while gi < 95:
+                                val gid = gids[gi]
+                                val adv = if hmtx_off < 0 or num_hm <= 0:
+                                    upem / 2
+                                else:
+                                    val midx = if gid < 0: 0 else: if gid < num_hm: gid else: num_hm - 1
+                                    val boff = hmtx_off + midx * 4
+                                    if midx < 0 or boff < hmtx_off or boff + 2 > hmtx_off + hmtx_len or boff + 2 > blob.len():
+                                        upem / 2
+                                    else:
+                                        sfnt_glyf_read_u16_be(blob, boff) as i64
+                                row = row + (if gi > 0: "," else: "") + adv.to_text()
+                                gi = gi + 1
+                    None: ()
+            cached_paths.push(resolved)
+            cached_upems.push(upem)
+            cached_rows.push(row)
         units = units + (if units != "": "," else: "") + upem.to_text()
         advs = advs + (if advs != "": "," else: "") + "[" + row + "]"
     _pc_metrics_js = r"var __simple_canvas_metrics = { u: [" + units + "], a: [" + advs + r"] };"

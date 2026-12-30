@@ -8,9 +8,9 @@
 #   - Serialize diagnostics to JSON
 
 use std.io.{file_read, file_exists}
-use std.nogc_async_mut.io.process_ops.{shell}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
 use std.io.{cwd, env_get}
-use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, parse_int, min_int}
+use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, parse_int_arg, min_int}
 use common.text.{NL}
 
 fn _mcp_find_simple_binary() -> text:
@@ -68,12 +68,20 @@ class DiagDelta:
 # Run diagnostics
 # ============================================================================
 
+fn _diag_core_is_safe_operand(value: text) -> bool:
+    if value.contains("\u{0}"):
+        return false
+    val t = value.trim()
+    if t.starts_with("-"):
+        return false
+    true
+
 fn run_diagnostics(path: text) -> DiagResult:
+    if path == "" or not _diag_core_is_safe_operand(path):
+        return DiagResult(file_path: path, status: "invalid_path", exit_code: 3, entries: [], error_count: 0, warning_count: 0)
     val _bin = _mcp_find_simple_binary()
-    val cmd = "timeout 30 " + _bin + " check " + path + " 2>&1"
-    val result = shell(cmd)
-    val exit_code = result.exit_code ?? 1
-    val output = result.stdout ?? ""
+    val (stdout, stderr, exit_code) = process_run_bounded(_bin, ["check", path], 30000, 4194304)
+    val output = stdout + stderr
 
     var status = "ok"
     if exit_code == 1:
@@ -242,7 +250,7 @@ fn parse_diag_output(output: text, exit_code: i64, path: text) -> [DiagEntry]:
             val at_line_str = t.substring(8)
             val at_parts = at_line_str.split(" ")
             if at_parts.len() > 0:
-                val plr = parse_int(at_parts[0])
+                val plr = parse_int_arg(at_parts[0])
                 match plr:
                     Ok(v): cur_line = v
                     Err(_): pass
@@ -286,7 +294,7 @@ fn parse_line_col(s: text) -> LineColMsg:
         val colon_idx = rest.index_of(":")
         if colon_idx > 0:
             val num_str = rest.substring(0, colon_idx)
-            val pr = parse_int(num_str)
+            val pr = parse_int_arg(num_str)
             match pr:
                 Ok(v):
                     line_num = v
@@ -295,7 +303,7 @@ fn parse_line_col(s: text) -> LineColMsg:
                     val second_colon = after_first.index_of(":")
                     if second_colon > 0:
                         val col_str = after_first.substring(0, second_colon).trim()
-                        val cr = parse_int(col_str)
+                        val cr = parse_int_arg(col_str)
                         match cr:
                             Ok(cv):
                                 col_num = cv
@@ -323,17 +331,17 @@ fn parse_arrow_location(s: text) -> LineColMsg:
     if plen >= 3:
         val line_str = parts[plen - 2].trim()
         val col_str = parts[plen - 1].trim()
-        val lr = parse_int(line_str)
+        val lr = parse_int_arg(line_str)
         match lr:
             Ok(v): line_num = v
             Err(_): pass
-        val cr = parse_int(col_str)
+        val cr = parse_int_arg(col_str)
         match cr:
             Ok(v): col_num = v
             Err(_): pass
     elif plen == 2:
         val line_str = parts[1].trim()
-        val lr = parse_int(line_str)
+        val lr = parse_int_arg(line_str)
         match lr:
             Ok(v): line_num = v
             Err(_): pass

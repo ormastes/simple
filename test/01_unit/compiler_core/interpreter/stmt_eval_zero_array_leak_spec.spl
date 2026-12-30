@@ -136,3 +136,59 @@ acc
         expect(eval_has_error()).to_equal(false)
         expect(val_get_int(result)).to_equal(4500)
         expect(per_iteration < 4).to_equal(true)
+
+    it "keeps expr_get and decl_get out of eval_calls.spl and bounds non-leaf and nested calls":
+        val calls_src = read_file_text("src/compiler/10.frontend/core/interpreter/eval_calls.spl")
+        expect(calls_src).to_not_contain("expr_get(")
+        expect(calls_src).to_not_contain("decl_get(")
+        val nested_src = """
+fn add2(a: i64, b: i64) -> i64:
+    val s = a + b
+    s
+
+fn inc(x: i64) -> i64:
+    val r = x + 1
+    r
+
+var total: i64 = 0
+for i in 0..1000:
+    total = total + add2(inc(i), inc(0))
+total
+"""
+        val before = live_arrays()
+        val result = core_interpret(nested_src, "call_eval_zero_leak_nested.spl")
+        val per_iteration = (live_arrays() - before) / 1000
+        expect(eval_has_error()).to_equal(false)
+        # sum_{i=0}^{999} ((i + 1) + 1) = 499500 + 2000 = 501500
+        expect(val_get_int(result)).to_equal(501500)
+        expect(per_iteration < 4).to_equal(true)
+
+    it "preserves live call_arg_stack across mid-call deferred module load and cache reset":
+        val prefix = r"use lazy std.common.math.{math_abs_i64}" + "\n" +
+            "fn combine(a: i64, b: i64) -> i64:\n" +
+            "    val s = a * 100 + b\n" +
+            "    s\n" +
+            "var acc: i64 = combine(7, math_abs_i64(-42))\n"
+        val src_100 = prefix +
+            "for i in 0..100:\n" +
+            "    acc = acc + combine(0, math_abs_i64(-1))\n" +
+            "acc\n"
+        val src_1100 = prefix +
+            "for i in 0..1100:\n" +
+            "    acc = acc + combine(0, math_abs_i64(-1))\n" +
+            "acc\n"
+        val b1 = live_arrays()
+        val r1 = core_interpret(src_100, "call_eval_deferred_mid_arg_100.spl")
+        val d1 = live_arrays() - b1
+        expect(eval_has_error()).to_equal(false)
+        # 7*100 + 42 + 100*(0*100 + 1) = 842
+        expect(val_get_int(r1)).to_equal(842)
+
+        val b2 = live_arrays()
+        val r2 = core_interpret(src_1100, "call_eval_deferred_mid_arg_1100.spl")
+        val d2 = live_arrays() - b2
+        val per_iteration = (d2 - d1) / 1000
+        expect(eval_has_error()).to_equal(false)
+        # 7*100 + 42 + 1100*(0*100 + 1) = 1842
+        expect(val_get_int(r2)).to_equal(1842)
+        expect(per_iteration < 4).to_equal(true)

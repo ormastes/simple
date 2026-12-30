@@ -1,0 +1,58 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/driver/src/exec_core.rs
+"""Reproducer spec for simple_run_spec_with_own_main_exits_zero_2026-12-24.
+
+Running `simple run` on a `*_spec.spl` file that defines its own `fn main` and
+executes a failing BDD example must exit non-zero (1) and emit a
+`SPEC FILE VERDICT:` line with `outcome=ERROR` and `failed=1`, both by default
+and with `SIMPLE_JIT_SPEC_ENTRY=1`.
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.spec.engine_probe.{simple_binary}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_delete}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.env.variables.{env_get}
+use std.io_runtime.{process_run, getpid, time_now_unix_micros}
+
+fn _probe_bin() -> text:
+    var b = env_get("SIMPLE_SEED_CLOSURE_BIN") ?? ""
+    if b == "": b = env_get("SIMPLE_TEST_BINARY") ?? ""
+    if b == "": b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "": b = env_get("SIMPLE_BIN") ?? ""
+    if b == "":
+        val default_seed = cwd().replace("\\", "/") + "/src/compiler_rust/target/bootstrap/simple" + (if is_windows(): ".exe" else: "")
+        if file_exists(default_seed):
+            b = default_seed
+    if b == "":
+        b = simple_binary()
+    b
+
+val FAILING_OWN_MAIN_SPEC: text = "use std.spec.*\n\nfn main() -> ():\n    describe(\"a spec with a main of its own\", fn() -> ():\n        it(\"fails\", fn() -> ():\n            expect(1).to_equal(2)\n        )\n    )\n"
+
+describe "simple_run_spec_with_own_main_exits_zero_2026-12-24 (repro)":
+    it "exits 1 and prints SPEC FILE VERDICT on default simple run and SIMPLE_JIT_SPEC_ENTRY=1":
+        val bin = _probe_bin()
+        if not file_exists(bin):
+            skip("compiler binary not present at " + bin)
+            return
+        val dir = get_temp_dir().replace("\\", "/")
+        val pid = getpid()
+        val ts = time_now_unix_micros()
+        val spec_path = "{dir}/own_main_fail_{pid}_{ts}_spec.spl"
+        val _w = file_write(spec_path, FAILING_OWN_MAIN_SPEC)
+
+        val (out1, _err1, rc1) = process_run(bin, ["run", spec_path])
+        val (out2, _err2, rc2) = process_run("/usr/bin/env", ["SIMPLE_JIT_SPEC_ENTRY=1", bin, "run", spec_path])
+        val _d = file_delete(spec_path)
+
+        expect(rc1).to_equal(1)
+        expect(out1).to_contain("SPEC FILE VERDICT:")
+        expect(out1).to_contain("outcome=ERROR")
+        expect(out1).to_contain("failed=1")
+
+        expect(rc2).to_equal(1)
+        expect(out2).to_contain("SPEC FILE VERDICT:")
+        expect(out2).to_contain("outcome=ERROR")
+        expect(out2).to_contain("failed=1")

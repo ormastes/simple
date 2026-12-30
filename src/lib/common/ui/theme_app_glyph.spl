@@ -1,0 +1,108 @@
+# App glyphs of window title bars and docks, as polylines.
+#
+# The shapes are generated from the theme packages into
+# common.ui.generated.theme_app_glyphs (tools/theme-four-config/glyphs.js) and
+# are the same for every theme; a theme's chrome block gives stroke colour,
+# stroke width and size (ThemeDesktopChrome.glyph_rgba, glyph_stroke_256,
+# glyph_px). This module turns the text of one glyph into numbers.
+#
+# Text of a glyph: polylines separated by ';', points separated by ' ', a
+# point is 'x,y'. Both are whole numbers in 1/256 px of a 16 px box, 0 to
+# 4096, one to four digits. Nothing else is allowed, not even a trailing
+# separator. A closed shape repeats its first point; a dot is a polyline of
+# two equal points (round caps make it a dot).
+#
+# The parser is strict and cannot fail hard: any text outside the grammar
+# gives ok = false with empty lists. It reads the text by byte value, makes no
+# text pieces, and sizes both lists once before it fills them.
+use common.ui.generated.theme_app_glyphs.{THEME_APP_GLYPH_BOX_256, THEME_APP_GLYPH_DEFAULT, theme_app_glyph_text}
+
+pub val THEME_APP_GLYPH_MAX_BYTES: i64 = 16384
+pub val THEME_APP_GLYPH_MAX_POLYLINES: i64 = 64
+pub val THEME_APP_GLYPH_MAX_POINTS: i64 = 1024
+
+class ThemeAppGlyph:
+    ok: bool = false
+    # x0, y0, x1, y1, ... of all polylines one after another, 1/256 px.
+    points: [i32] = []
+    # Number of points of each polyline, in order. Their sum is points.len() / 2.
+    counts: [i32] = []
+
+pub fn theme_app_glyph_parse(glyph_text: text) -> ThemeAppGlyph:
+    val raw = glyph_text.bytes()
+    val length: i64 = raw.len()
+    if length == 0 or length > THEME_APP_GLYPH_MAX_BYTES:
+        return ThemeAppGlyph()
+    var points: [i32] = []
+    var counts: [i32] = []
+    # Two sweeps over the same bytes: the first checks and counts, the second
+    # fills lists of exactly that size.
+    var sweep: i64 = 0
+    while sweep < 2:
+        var line_count: i64 = 0
+        var point_count: i64 = 0
+        var in_line: i64 = 0
+        var value: i64 = 0
+        var digits: i64 = 0
+        var have_x = false
+        var x: i64 = 0
+        var i: i64 = 0
+        while i <= length:
+            # One step past the end closes the last polyline, as ';' does.
+            var code: i64 = 59
+            if i < length:
+                code = (raw[i] & 0xFF) as i64
+            if code >= 48 and code <= 57:
+                if digits >= 4:
+                    return ThemeAppGlyph()
+                value = value * 10 + (code - 48)
+                digits = digits + 1
+            elif code == 44:
+                # ',' ends x
+                if digits == 0 or have_x or value > (THEME_APP_GLYPH_BOX_256 as i64):
+                    return ThemeAppGlyph()
+                x = value
+                have_x = true
+                value = 0
+                digits = 0
+            elif code == 32 or code == 59:
+                # ' ' ends a point, ';' ends a point and its polyline
+                if digits == 0 or not have_x or value > (THEME_APP_GLYPH_BOX_256 as i64):
+                    return ThemeAppGlyph()
+                if point_count >= THEME_APP_GLYPH_MAX_POINTS:
+                    return ThemeAppGlyph()
+                if sweep == 1:
+                    points[point_count * 2] = x as i32
+                    points[point_count * 2 + 1] = value as i32
+                point_count = point_count + 1
+                in_line = in_line + 1
+                have_x = false
+                value = 0
+                digits = 0
+                if code == 59:
+                    if in_line < 2 or line_count >= THEME_APP_GLYPH_MAX_POLYLINES:
+                        return ThemeAppGlyph()
+                    if sweep == 1:
+                        counts[line_count] = in_line as i32
+                    line_count = line_count + 1
+                    in_line = 0
+            else:
+                return ThemeAppGlyph()
+            i = i + 1
+        if sweep == 0:
+            points = [0i32; point_count * 2]
+            counts = [0i32; line_count]
+        sweep = sweep + 1
+    ThemeAppGlyph(ok: true, points: points, counts: counts)
+
+pub fn theme_app_glyph(name: text) -> ThemeAppGlyph:
+    # The named glyph. An unknown name or a text the parser refuses gives the
+    # default glyph; if that is refused too, ok is false and the lists are empty.
+    val named = theme_app_glyph_parse(theme_app_glyph_text(name))
+    if named.ok:
+        return named
+    theme_app_glyph_parse(theme_app_glyph_text(THEME_APP_GLYPH_DEFAULT))
+
+export ThemeAppGlyph
+export THEME_APP_GLYPH_MAX_BYTES, THEME_APP_GLYPH_MAX_POLYLINES, THEME_APP_GLYPH_MAX_POINTS
+export theme_app_glyph_parse, theme_app_glyph

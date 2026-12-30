@@ -1,0 +1,26 @@
+# @tag: unit, runtime
+# @cover src/compiler_rust/runtime/src/executor.rs
+"""Prevention guard for executor_shutdown_lost_wakeup_2026-12-22.
+
+Ensures FutureExecutor::shutdown sets the shutdown flag while holding the queue
+lock before calling notify_all, async_linux_epoll.c protects its shutdown flag
+under work_mutex, and the deterministic lost-wakeup regression test stays in place.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+describe "executor shutdown lost-wakeup guard":
+    it "sets shutdown under the queue lock in FutureExecutor::shutdown":
+        val rs_src = file_read("src/compiler_rust/runtime/src/executor.rs") ?? ""
+        expect(rs_src).to_contain("let queue = lock.lock().unwrap_or_else(|e| e.into_inner());")
+        expect(rs_src).to_contain("self.shutdown.store(true, Ordering::SeqCst);")
+        expect(rs_src).to_contain("drop(queue);")
+        expect(rs_src).to_contain("cvar.notify_all();")
+
+    it "keeps the deterministic shutdown regression test and epoll mutex guard":
+        val rs_tests = file_read("src/compiler_rust/runtime/src/executor_tests.rs") ?? ""
+        val epoll_c = file_read("src/runtime/platform/async_linux_epoll.c") ?? ""
+        expect(rs_tests).to_contain("fn shutdown_wakes_a_worker_that_is_about_to_wait()")
+        expect(epoll_c).to_contain("pthread_mutex_lock(&ed->work_mutex);")
+        expect(epoll_c).to_contain("ed->shutdown = 1;")

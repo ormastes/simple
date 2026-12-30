@@ -1,0 +1,82 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+Prevention spec for `native_returned_struct_is_not_copied_2026-12-26`.
+
+Verifies `[S1]` recursive deep-cloning of nested mutable container fields
+(`Array` of structs, nested `[[i64]]`, `Dict<text, In>`, `Tuple` `(i64, [i64])`,
+and generic `Wrap<[i64]>`) inside returned and copied value structs, plus
+paired container-field release on non-escaping by-value struct parameter copies.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val DEEP_STRUCT_CONTAINER_PROGRAM = """
+struct Leaf:
+    n: i64
+
+struct Rich:
+    grid: [[i64]]
+    leaves: [Leaf]
+    table: Dict<text, Leaf>
+    pair: (i64, [i64])
+
+struct GenBox<T>:
+    payload: T
+    tag: i64
+
+var HELD_RICH: Rich = Rich(
+    grid: [[1, 2]],
+    leaves: [Leaf(n: 10)],
+    table: {"a": Leaf(n: 20)},
+    pair: (7, [30, 40])
+)
+
+var HELD_GEN: GenBox<[i64]> = GenBox(payload: [100, 200], tag: 1)
+
+fn get_rich() -> Rich:
+    HELD_RICH
+
+fn get_gen() -> GenBox<[i64]>:
+    return HELD_GEN
+
+fn inspect_and_mutate_param(mut_probe: i64, r: Rich) -> i64:
+    # Forces non-leaf entry copy + exit free of r and its cloned container fields
+    val k = get_gen()
+    r.grid[0].len() + r.leaves[0].n + k.tag + mut_probe
+
+fn main() -> i64:
+    var r = get_rich()
+    r.grid[0][0] = 99
+    r.leaves[0].n = 88
+    r.table["b"] = Leaf(n: 77)
+    var p_elem = r.table["a"]
+    p_elem.n = 66
+    r.pair.1[0] = 55
+
+    var g = get_gen()
+    g.payload.push(300)
+    g.payload[0] = 999
+
+    var sum = 0
+    var i = 0
+    while i < 100:
+        sum = sum + inspect_and_mutate_param(1, HELD_RICH)
+        i = i + 1
+
+    val held_a = HELD_RICH.table["a"]
+    print "{HELD_RICH.grid[0][0]} {HELD_RICH.leaves[0].n} {HELD_RICH.table.len()} {held_a.n} {HELD_RICH.pair.1[0]} {HELD_GEN.payload[0]} {HELD_GEN.payload.len()} {sum}"
+    0
+"""
+
+describe "returned and copied value struct nested container prevention ([S1])":
+    if host_os() == "linux":
+        it "deep-clones nested arrays, record arrays, dicts, tuples, and generic array fields without leaking param copies":
+            val out = native_program_output(DEEP_STRUCT_CONTAINER_PROGRAM, "m6_returned_struct_deep_container_prev")
+            expect(out).to_equal("1 10 1 20 30 100 2 1400\n")
+    else:
+        it "skips Linux native execution on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

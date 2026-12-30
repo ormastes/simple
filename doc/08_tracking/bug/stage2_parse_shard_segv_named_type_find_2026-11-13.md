@@ -1,7 +1,7 @@
 # Stage 2 parse shard SIGSEGV in `named_type_find` (companion public-summary re-parse)
 
 - id: stage2_parse_shard_segv_named_type_find_2026-11-13
-- Status: wait-verify (fixed in source; native confirmation pending a Stage 2 rebuild)
+- Status: **closed** (2026-12-23, fixed; parse step confirmed on a Stage 2, see `doc/08_tracking/evidence/vpclean_l8b_2026-12-23.md`)
 - severity: P2 (parse warm-up shards die; the build continues without the
   parser cache, so every downstream phase pays a cold parse)
 - found: 2026-11-13, bootstrap-fable-17 Phase 2 matrix `test_runner_build`
@@ -181,7 +181,7 @@ Red -> green (seed interpreter, `test/01_unit/compiler/cache/public_summary_vali
   `frontend_semantic_artifact_builder_spec`, `named_type_registry_cross_module_collision_spec`,
   `summary_store_v1_spec` and `virtual_summary_registration_protocol_spec`.
 
-## Native confirmation (pending)
+## Native confirmation (done 2026-12-23, see the end of this file)
 
 The seed interpreter does not reclaim transient scopes, so the spec pins the
 isolation contract, not the use-after-free itself. To confirm natively:
@@ -255,3 +255,10 @@ warnings are on lines this change did not touch. The new spec has 0 errors.
 
 - **Disposition:** `wait-verify` (native Stage-2 parse-shard SIGSEGV check remains rebuild-gated).
 - **Spec (`bin/local/simple --mode=interpreter`):** `test/01_unit/compiler/cache/public_summary_validation_parse_isolation_spec.spl` -> `2 passed, 0 failed`.
+
+## 2026-12-23 closed (lane `vpclean-l8b`)
+
+- Stage 2 `12300caf1aed`, built from eefba6a212f, which contains the fix. The parse step of the 11-file closure passed 8 of 8 times with two shards. `test_runner_new/main.spl` passed once with two shards, `stage2_nominal_owner_keys.spl` once with one. No crash.
+- The builds were stopped on purpose after the parse step. The memory growth estimated under "Memory" was not measured.
+- Prevention spec: `test/01_unit/compiler/frontend/summary_reparse_type_owner_spec.spl`. It fails without the pool isolation and without the module ownership.
+- Commands, logs and limits: `doc/08_tracking/evidence/vpclean_l8b_2026-12-23.md`.

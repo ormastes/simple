@@ -170,3 +170,53 @@ describe "typed selected export provenance":
         expect(selected.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
         expect(selected.terminal_surface).to_equal(0)
         expect(registry.selected_exports_v1.snapshot_digest == changed.selected_exports_v1.snapshot_digest).to_equal(false)
+
+    it "keeps leaf and facade export origins when a leaf bare-exports its own declaration beside a re-exporting package facade":
+        step("Build pkg.leaf (declares + bare-exports flag) and pkg.__init__ (export use pkg.leaf.\{flag\})")
+        var builder = ModuleSurfaceBuilder.new()
+        val entries = [
+            ["pkg.leaf", "pkg/leaf.spl", "pub fn flag() -> bool:\n    true\nexport flag\n"],
+            ["pkg.__init__", "pkg/__init__.spl", "export use pkg.leaf.\{flag\}\n"]
+        ]
+        var idx = 0
+        while idx < entries.len():
+            val e = entries[idx]
+            val parsed = parse_and_build_module(e[2], e[1])
+            expect(builder.add_parsed(parsed, SourceFile(path: e[1], content: e[2], module_name: e[0]), idx).is_ok()).to_equal(true)
+            idx = idx + 1
+        val registry = builder.finish().unwrap()
+        val leaf_sel = selected_function_v1(registry, 0, "flag")
+        val facade_sel = selected_function_v1(registry, 1, "flag")
+        expect(leaf_sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(facade_sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(module_surface_selected_export_lookup_v1(registry, 0, ModuleSurfaceExportCategoryV1.Class, "flag").state).to_equal(ModuleSurfaceExportSelectionStateV1.Missing)
+        expect(module_surface_selected_export_lookup_v1(registry, 1, ModuleSurfaceExportCategoryV1.Class, "flag").state).to_equal(ModuleSurfaceExportSelectionStateV1.Missing)
+        val leaf_origin = module_surface_export_origin_index_lookup(registry.surfaces[0].export_origin_index, "flag")
+        val facade_origin = module_surface_export_origin_index_lookup(registry.surfaces[1].export_origin_index, "flag")
+        expect(leaf_origin.found).to_equal(true)
+        expect(leaf_origin.owner_module).to_equal("pkg.leaf")
+        expect(facade_origin.found).to_equal(true)
+        expect(facade_origin.owner_module).to_equal("pkg.leaf")
+
+    it "avoids tier-4 sibling cycles between bare leaf/facade exports and multiple bare facades":
+        step("Two bare facades in the same package both export an owner-declared function")
+        var builder = ModuleSurfaceBuilder.new()
+        val entries = [
+            ["pkg.owner", "pkg/owner.spl", "pub fn item() -> i64:\n    1\nexport item\n"],
+            ["pkg.mid", "pkg/mid.spl", "export item\n"],
+            ["pkg.__init__", "pkg/__init__.spl", "export item\n"]
+        ]
+        var idx = 0
+        while idx < entries.len():
+            val e = entries[idx]
+            val parsed = parse_and_build_module(e[2], e[1])
+            expect(builder.add_parsed(parsed, SourceFile(path: e[1], content: e[2], module_name: e[0]), idx).is_ok()).to_equal(true)
+            idx = idx + 1
+        val registry = builder.finish().unwrap()
+        for surf in [0, 1, 2]:
+            val sel = selected_function_v1(registry, surf, "item")
+            expect(sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+            expect(sel.terminal_surface).to_equal(0)
+            val origin = module_surface_export_origin_index_lookup(registry.surfaces[surf].export_origin_index, "item")
+            expect(origin.found).to_equal(true)
+            expect(origin.owner_module).to_equal("pkg.owner")

@@ -1,16 +1,17 @@
 use std.spec.{describe, it, expect}
 use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
 use compiler.mir._MirLowering.module_lowering.*
 
-fn copy_function_mir(source: text, target: text) -> text:
+fn copy_function_mir(source: text, target: text, triple: text = "x86_64-unknown-linux-gnu") -> text:
     val ast = parse_full_frontend(source, "typed_array_copy.spl", "typed_array_copy.spl", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename("typed_array_copy.spl")
     val hir = hir_lowering.lower_module(ast)
-    var mir_lowering = MirLowering.new(hir.symbols)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from(triple, "x86_64", "linux", "llvm", -1))
     val mir = mir_lowering.lower_module(hir)
     var serialized = ""
     for error in hir_lowering.errors:
@@ -23,25 +24,87 @@ fn copy_function_mir(source: text, target: text) -> text:
     serialized
 
 describe "typed byte-array value copy lowering":
-    it "normalizes packed byte reads before storing them in the copied generic array":
-        val mir = copy_function_mir(
-            "fn copy_bytes(data: [u8]) -> [u8]:\n    val copied = data\n    copied\n", "copy_bytes")
-        expect(mir.contains("HIR_ERROR:")).to_equal(false)
-        expect(mir.contains("MIR_ERROR:")).to_equal(false)
-        expect(mir).to_contain("rt_bytes_u8_at")
-        expect(mir).to_contain("rt_value_int_wide")
-        expect(mir).to_contain("rt_array_push")
-        expect(mir.contains("rt_array_get")).to_equal(false)
+    it "copies packed bytes as bytes on a hosted target":
+        for source in ["val copied = data", "val copied: [u8] = data"]:
+            val mir = copy_function_mir("fn copy_bytes(data: [u8]) -> [u8]:\n    {source}\n    copied\n", "copy_bytes")
+            expect(mir.contains("HIR_ERROR:")).to_equal(false)
+            expect(mir.contains("MIR_ERROR:")).to_equal(false)
+            expect(mir).to_contain("rt_array_copy")
+            expect(mir.contains("rt_array_clone")).to_equal(false)
+            expect(mir.contains("rt_value_int_wide")).to_equal(false)
+            expect(mir.contains("rt_array_push")).to_equal(false)
 
-    it "keeps the typed U8 read when binding to a typed destination":
-        val mir = copy_function_mir(
-            "fn copy_bytes_typed(data: [u8]) -> [u8]:\n    val source: [u8] = data\n    source\n",
-            "copy_bytes_typed")
-        expect(mir.contains("HIR_ERROR:")).to_equal(false)
-        expect(mir.contains("MIR_ERROR:")).to_equal(false)
-        expect(mir).to_contain("rt_bytes_u8_at")
-        expect(mir).to_contain("rt_value_int_wide")
-        expect(mir).to_contain("rt_array_push")
+    it "copies a byte list with packed rt_array_clone across freestanding baremetal and wasm targets":
+        for triple in [
+                "x86_64-unknown-none", "x86_64-unknown-none-elf",
+                "aarch64-unknown-none", "arm64-unknown-none-elf",
+                "riscv64-unknown-none-elf",
+                "arm32-unknown-none", "armv7a-none-eabi",
+                "riscv32-unknown-none-elf",
+                "i686-unknown-none",
+                "wasm32-unknown-unknown", "wasm32-wasi", "wasm64-unknown-unknown"]:
+            for source in ["val copied = data", "val copied: [u8] = data"]:
+                val mir = copy_function_mir("fn copy_bytes(data: [u8]) -> [u8]:\n    {source}\n    copied\n", "copy_bytes", triple)
+                expect(mir.contains("HIR_ERROR:")).to_equal(false)
+                expect(mir.contains("MIR_ERROR:")).to_equal(false)
+                expect(mir).to_contain("rt_array_clone")
+                expect(mir.contains("rt_array_push")).to_equal(false)
+                expect(mir.contains("rt_value_int_wide")).to_equal(false)
+                # A list of length 0, or nil at run time, is copied as a new empty packed list.
+                expect(mir).to_contain("rt_array_len")
+                expect(mir).to_contain("rt_byte_array_new_len")
+                expect(mir.split("rt_array_clone").len()).to_equal(2)
+                # x86_64 baremetal rt_array_copy hands back the source above 2^20 elements.
+                expect(mir.contains("rt_array_copy")).to_equal(false)
+
+    it "walks a packed copy in a loop that changes the list across freestanding and wasm targets":
+        for triple in ["x86_64-unknown-none", "aarch64-unknown-none", "riscv64-unknown-none-elf",
+                "armv7a-none-eabi", "riscv32-unknown-none-elf", "i686-unknown-none", "wasm32-unknown-unknown"]:
+            val mir = copy_function_mir(
+                "fn walk(data: [u8]) -> i64:\n    var bytes = data\n    var sum = 0\n    for b in bytes:\n        bytes = []\n        sum = sum + b.to_i64()\n    sum\n",
+                "walk", triple)
+            expect(mir.contains("MIR_ERROR:")).to_equal(false)
+            expect(mir).to_contain("rt_array_clone")
+            expect(mir).to_contain("rt_bytes_u8_at")
+            expect(mir.contains("rt_array_push")).to_equal(false)
+
+    it "copies a byte list with packed rt_array_copy on 64-bit SimpleOS userspace targets":
+        for triple in ["x86_64-unknown-simpleos", "aarch64-unknown-simpleos", "riscv64-unknown-simpleos", "riscv64gc-unknown-simpleos"]:
+            for source in ["val copied = data", "val copied: [u8] = data"]:
+                val mir = copy_function_mir("fn copy_bytes(data: [u8]) -> [u8]:\n    {source}\n    copied\n", "copy_bytes", triple)
+                expect(mir.contains("HIR_ERROR:")).to_equal(false)
+                expect(mir.contains("MIR_ERROR:")).to_equal(false)
+                expect(mir).to_contain("rt_array_copy")
+                expect(mir.contains("rt_array_clone")).to_equal(false)
+                expect(mir.contains("rt_array_push")).to_equal(false)
+                expect(mir).to_contain("rt_array_len")
+                expect(mir).to_contain("rt_byte_array_new_len")
+                expect(mir.split("rt_array_copy").len()).to_equal(2)
+
+    it "keeps the loop on 32-bit SimpleOS userspace sysroots that ship no Simple runtime yet":
+        for triple in ["i686-unknown-simpleos", "arm32-unknown-simpleos", "riscv32-unknown-simpleos"]:
+            for source in ["val copied = data", "val copied: [u8] = data"]:
+                val mir = copy_function_mir("fn copy_bytes(data: [u8]) -> [u8]:\n    {source}\n    copied\n", "copy_bytes", triple)
+                expect(mir.contains("HIR_ERROR:")).to_equal(false)
+                expect(mir.contains("MIR_ERROR:")).to_equal(false)
+                expect(mir).to_contain("rt_bytes_u8_at")
+                expect(mir).to_contain("rt_value_int_wide")
+                expect(mir).to_contain("rt_array_push")
+                expect(mir.contains("rt_array_get")).to_equal(false)
+                expect(mir.contains("rt_array_clone")).to_equal(false)
+                expect(mir.contains("rt_array_copy")).to_equal(false)
+
+    it "keeps the loop for other elements on freestanding, wasm, and 64-bit SimpleOS userspace":
+        for triple in ["x86_64-unknown-none", "aarch64-unknown-none", "riscv64-unknown-none-elf",
+                "armv7a-none-eabi", "riscv32-unknown-none-elf", "i686-unknown-none",
+                "wasm32-unknown-unknown", "x86_64-unknown-simpleos"]:
+            for element in ["i64", "u64", "text"]:
+                val mir = copy_function_mir("fn copy_words(data: [{element}]) -> [{element}]:\n    val copied = data\n    copied\n",
+                    "copy_words", triple)
+                expect(mir.contains("MIR_ERROR:")).to_equal(false)
+                expect(mir).to_contain("rt_array_push")
+                expect(mir.contains("rt_array_clone")).to_equal(false)
+                expect(mir.contains("rt_array_copy")).to_equal(false)
 
     it "preserves the bit-for-bit tagged-word copy path for other element types":
         val mir = copy_function_mir(

@@ -1,0 +1,69 @@
+# What a client sees at the end of a connection to a ui.web server.
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream, Shutdown}
+use app.io.mod.{current_time_ms}
+use app.ui.web.web_access.{UiWebAccess}
+use app.ui.web.session_token.{SessionToken}
+use ui_web_login_fixture.{login_env, request_text, ws_request}
+
+val ORIGIN = "Origin: http://127.0.0.1:18999\r\n"
+
+# The status of the answer, and "closed" or "open" for the server's side after it.
+# A server that closes with input left unread resets the connection: read fails at once.
+pub fn ending(request: text, leaves: bool, serve: fn(TcpStream)) -> text:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val client = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+    val sent = client.write_text(request)
+    if leaves:
+        val half = client.shutdown(Shutdown.Write)
+    serve(listener.accept().unwrap())
+    val limited = client.set_read_timeout(2000)
+    var asked = current_time_ms()
+    var status = "none"
+    var end = ""
+    while end == "":
+        match client.read(65536):
+            Ok(chunk):
+                if chunk.len() == 0: end = "closed"
+                elif status == "none" and chunk.len() > 11:
+                    status = "{chunk[9] as i64 - 48}{chunk[10] as i64 - 48}{chunk[11] as i64 - 48}"
+            Err(_): end = if current_time_ms() - asked < 1500: "closed" else: "open"
+        asked = current_time_ms()
+    val done = client.close()
+    val stopped = listener.close()
+    "{status} {end}"
+
+# "ok" when the server ends every kind of connection, else the outcomes that differ.
+pub fn endings(serve: fn(TcpStream)) -> text:
+    val outcomes = [
+        "login page " + ending(request_text("GET", "/", "", ""), false, serve),
+        "refused login " + ending(request_text("POST", "/ui/login", ORIGIN, "{}"), false, serve),
+        "no token " + ending(ws_request(ORIGIN), false, serve),
+        "long line " + ending("GET /" + "a".repeat(9000) + " HTTP/1.1\r\n\r\n", false, serve),
+        "empty " + ending("\r\n\r\n", false, serve)
+    ]
+    var differ = ""
+    for index in 0..outcomes.len():
+        val refused = index > 2 or outcomes[index].contains(" 403 ")
+        if not refused or not outcomes[index].ends_with(" closed"):
+            differ = "{differ}{outcomes[index]}; "
+    if differ == "": "ok" else: differ
+
+pub fn access_here() -> UiWebAccess:
+    login_env()
+    UiWebAccess.create("http", "127.0.0.1", 18999, "", false).unwrap()
+
+pub fn ws_with_token(access: UiWebAccess) -> text:
+    val token = SessionToken.issue("1111", "http://127.0.0.1:18999", 9999999999999u64, access.secret).unwrap().serialize()
+    ws_request("{ORIGIN}Authorization: Bearer {token}\r\n")
+
+# What a client gets whose request body stops after two of its nine bytes.
+pub fn ending_for_half_a_body(path: text, serve: fn(TcpStream)) -> text:
+    ending("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:18999\r\n{ORIGIN}Content-Type: application/json\r\nContent-Length: 9\r\n\r\n[]", true, serve)
+
+# A client that sends half a request head and then nothing: "closed in time" when the
+# server leaves it after its limit of 15 seconds, and not before.
+pub fn end_for_half_a_head(serve: fn(TcpStream)) -> text:
+    val started = current_time_ms()
+    val outcome = ending("GET / HTTP/1.1\r\nHost: 127", false, serve)
+    val took = current_time_ms() - started
+    if outcome.ends_with(" closed") and took >= 14000 and took < 30000: "closed in time" else: "{outcome} after {took} ms"

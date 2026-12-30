@@ -79,8 +79,11 @@ static inline void io_wait(void)
 
 static void serial_putchar(char c)
 {
-    /* Wait until transmit holding register is empty (bit 5 of LSR) */
-    while (!(inb(0x3F8 + 5) & 0x20)) {}
+    /* Wait until transmit holding register is empty (bit 5 of LSR), but not for ever: a
+     * panic must reach its halt without a serial port, too. */
+    for (uint32_t spin = 0; spin < 100000; spin++) {
+        if (inb(0x3F8 + 5) & 0x20) break;
+    }
     outb(0x3F8, (uint8_t)c);
 }
 
@@ -209,13 +212,6 @@ typedef struct {
     char       data[];
 } RuntimeString;
 
-typedef struct {
-    HeapHeader   hdr;
-    uint32_t     len;
-    uint32_t     cap;
-    RuntimeValue items[];
-} RuntimeArray;
-
 #define HEAP_STRING 1
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
@@ -236,13 +232,19 @@ typedef struct {
 static char   _heap[4 * 1024 * 1024] __attribute__((aligned(16)));
 static size_t _heap_off = 0;
 
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    __asm__ volatile("cli");
+    serial_puts("[PANIC] heap exhausted\r\n");
+    for (;;) __asm__ volatile("hlt");
+}
+
 void *malloc(size_t sz)
 {
+    if (sz > sizeof(_heap) - 15U) rt_heap_exhausted(sz);
     sz = (sz + 15) & ~(size_t)15;
-    if (_heap_off + sz > sizeof(_heap)) {
-        serial_puts("[PANIC] heap exhausted\r\n");
-        for(;;) outb(0xF4, 0);
-    }
+    if (sz > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
     void *p = &_heap[_heap_off];
     _heap_off += sz;
     return p;
@@ -260,34 +262,31 @@ void *realloc(void *p, size_t sz)
     return n;
 }
 
+#define ARRAY_EQUAL(a, b) rt_native_eq(a, b)
+RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
+#include "../../common/boot/baremetal_arrays.h"
+
 void *calloc(size_t n, size_t sz)
 {
+    if (sz != 0 && n > (size_t)-1 / sz) rt_heap_exhausted((size_t)-1);
     size_t total = n * sz;
     void *p = malloc(total);
     if (p) __builtin_memset(p, 0, total);
     return p;
 }
 
+/* The plain address of a new object, 0 when `sz` is 0. Compiled code stores the fields
+ * through it as it is. `sz` is plain too. */
 RuntimeValue rt_alloc(RuntimeValue sz)
 {
-    /* sz is raw (untagged) per the Rust runtime ABI. */
-    size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
-    void *p = malloc(bytes);
-    if (!p) return NIL_VALUE;
-    return ENCODE_PTR(p);
+    if (sz == 0) return 0;
+    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
+    void *p = malloc((size_t)sz);
+    __builtin_memset(p, 0, (size_t)sz);
+    return (RuntimeValue)(uintptr_t)p;
 }
 
-RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
-{
-    /* sz is raw (untagged) per the Rust runtime ABI. */
-    size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
-    void *p = malloc(bytes);
-    if (!p) return NIL_VALUE;
-    __builtin_memset(p, 0, bytes);
-    return ENCODE_PTR(p);
-}
+RuntimeValue rt_alloc_zeroed(RuntimeValue sz) { return rt_alloc(sz); }
 
 /* Raw (untagged) memory probes for the pure-Simple core runtime
  * (src/os/kernel/arch/x86_32/core_runtime.spl). rt_mmio_* carry tagged
@@ -458,38 +457,54 @@ char *strcat(char *dst, const char *src)
  * 6. String operations
  * =================================================================== */
 
-RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
+/* Compiled code passes `data` as a 4-byte pointer and the length as 8 bytes. An
+ * 8-byte `data` would swallow the length, and every text would be empty. */
+RuntimeValue rt_string_new(uintptr_t data, RuntimeValue len_val)
 {
-    /* Parameters are raw (untagged) per the Rust runtime ABI.
-       len_val is the raw byte count, data is a raw pointer. */
+    /* Both are raw (untagged): a pointer and a byte count. Library modules that
+       declare `data` as i64 pass 8 bytes for it; the length then arrives in the
+       upper half. A real length never reaches the upper half. */
+    if ((uint32_t)len_val == 0) len_val >>= 32;
     int32_t len = len_val;
-    if (len <= 0 || len > 0x100000) return NIL_VALUE;
+    if (len < 0 || len > 0x100000) return NIL_VALUE;
+    /* len == 0 is valid: every empty text is one shared object, as in the hosted
+       runtime. Text is immutable and never reclaimed here. The pointer, not the
+       64-bit value, is shared: i686 has no inline 8-byte atomic. Two CPUs racing
+       on first use at worst leave one extra object. */
+    static RuntimeString *shared_empty;
+    if (len == 0) {
+        RuntimeString *seen = __atomic_load_n(&shared_empty, __ATOMIC_ACQUIRE);
+        if (seen) return ENCODE_PTR(seen);
+    }
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
     s->hdr.size = (uint32_t)(sizeof(RuntimeString) + (size_t)len + 1);
     s->len = (uint32_t)len;
-    /* data is a raw pointer cast to i32 */
-    const char *src = (const char *)(uintptr_t)data;
-    if (src) __builtin_memcpy(s->data, src, (size_t)len);
+    const char *src = (const char *)data;
+    if (src && len > 0) __builtin_memcpy(s->data, src, (size_t)len);
     s->data[len] = '\0';
+    if (len == 0) __atomic_store_n(&shared_empty, s, __ATOMIC_RELEASE);
     return ENCODE_PTR(s);
 }
 
-/* Interned string-literal ctor: codegen emits rt_string_new_literal for every
- * multi-byte literal (hosted interns by data ptr). The freestanding kernel has
- * no intern table, so forward to rt_string_new with the same raw (untagged)
- * i32 args. Matches riscv64/x86_64; pure-Simple twin:
- * src/runtime/simple_core/core_string.spl rt_string_new_literal. */
-RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
+/* The heap is 4 MiB, so keep the cache small. */
+#define TEXT_LITERAL_CACHE_SIZE 1024u
+#include "../../common/boot/baremetal_text_literal_cache.h"
+#include "../../common/boot/text_codepoint_runtime.h"
+
+/* n.chr(): takes the raw code point; an invalid one gives an empty text. */
+RuntimeValue rt_char_from_code(int64_t code)
 {
-    return rt_string_new(data, len_val);
+    RuntimeValue text = text_dot_from_char_code(code);
+    return IS_NIL(text) ? rt_string_new(0, 0) : text;
 }
 
 RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
     size_t len = strlen(cstr);
+    if (len == 0) return rt_string_new(0, 0);
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -515,7 +530,7 @@ RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
     int32_t i = (int32_t)idx;
     if (!s || s->hdr.type != HEAP_STRING || i < 0 || idx != (RuntimeValue)i || (uint32_t)i >= s->len)
         return NIL_VALUE;
-    return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
+    return rt_string_new((uintptr_t)(s->data + i), 1);
 }
 
 RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
@@ -552,6 +567,93 @@ RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
     }
     return ENCODE_INT(1);
 }
+
+static size_t _x86_32_cstr_len_bounded(const char *p, size_t max_len)
+{
+    size_t n = 0;
+    while (n < max_len && p[n] != '\0') n++;
+    return n;
+}
+
+static int _x86_32_is_heap_string(RuntimeValue v, RuntimeString **out_s)
+{
+    if (!IS_HEAP(v)) return 0;
+    uintptr_t addr = (uintptr_t)DECODE_PTR(v);
+    uintptr_t base = (uintptr_t)_heap;
+    if (addr < base || addr > base + _heap_off) return 0;
+    if (base + _heap_off - addr < sizeof(RuntimeString)) return 0;
+    RuntimeString *s = (RuntimeString *)addr;
+    if (s->hdr.type != HEAP_STRING) return 0;
+    if ((size_t)s->len > (size_t)(base + _heap_off - (uintptr_t)s->data)) return 0;
+    *out_s = s;
+    return 1;
+}
+
+static int _x86_32_text_view(RuntimeValue v, const char **out_ptr, size_t *out_len)
+{
+    if (IS_NIL(v)) { *out_ptr = ""; *out_len = 0; return 1; }
+    RuntimeString *s = (RuntimeString *)0;
+    if (_x86_32_is_heap_string(v, &s)) {
+        *out_ptr = s->data;
+        *out_len = (size_t)s->len;
+        return 1;
+    }
+    if ((uint64_t)v < 0x10000ULL) { *out_ptr = ""; *out_len = 0; return 0; }
+    const char *p = (const char *)(uintptr_t)v;
+    *out_ptr = p;
+    *out_len = _x86_32_cstr_len_bounded(p, 0x100000U);
+    return 1;
+}
+
+RuntimeValue rt_strcat_tagged(RuntimeValue a, RuntimeValue b)
+{
+    const char *pa = "", *pb = "";
+    size_t la = 0, lb = 0;
+    _x86_32_text_view(a, &pa, &la);
+    _x86_32_text_view(b, &pb, &lb);
+    if (la > 0x100000U || lb > 0x100000U - la) return NIL_VALUE;
+    uint32_t total = (uint32_t)(la + lb);
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
+    if (!r) return NIL_VALUE;
+    r->hdr.type = HEAP_STRING;
+    r->hdr.size = (uint32_t)(sizeof(RuntimeString) + total + 1);
+    r->len = total;
+    if (la > 0) __builtin_memcpy(r->data, pa, la);
+    if (lb > 0) __builtin_memcpy(r->data + la, pb, lb);
+    r->data[total] = '\0';
+    return ENCODE_PTR(r);
+}
+
+int64_t rt_string_char_count(RuntimeValue value)
+{
+    const char *p = "";
+    size_t len = 0;
+    if (!_x86_32_text_view(value, &p, &len)) return 0;
+    int64_t count = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (((uint8_t)p[i] & 0xC0u) != 0x80u) count++;
+    }
+    return count;
+}
+
+RuntimeValue rt_text_eq_any(RuntimeValue left, RuntimeValue right)
+{
+    if (left == right) return 1;
+    if (IS_NIL(left) || IS_NIL(right)) return 0;
+    const char *pl = "", *pr = "";
+    size_t ll = 0, lr = 0;
+    int ok_l = _x86_32_text_view(left, &pl, &ll);
+    int ok_r = _x86_32_text_view(right, &pr, &lr);
+    if (!ok_l || !ok_r) return rt_native_eq(left, right);
+    if (ll != lr) return 0;
+    for (size_t i = 0; i < ll; i++) {
+        if (pl[i] != pr[i]) return 0;
+    }
+    return 1;
+}
+
+void rt_string_free(RuntimeValue value) { (void)value; }
+void rt_array_free(RuntimeValue value) { (void)value; }
 
 /* Bug (2026-08-11): freestanding `text == ""` / `!= ""` against a RAW literal.
  *
@@ -654,10 +756,10 @@ RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue 
     if (!IS_HEAP(str)) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
     if (!s) return NIL_VALUE;
-    int32_t a = DECODE_INT(start);
-    int32_t b = DECODE_INT(end);
+    int64_t a = DECODE_INT(start);
+    int64_t b = DECODE_INT(end);
     if (a < 0) a = 0;
-    if (b > (int32_t)s->len) b = (int32_t)s->len;
+    if (b > (int64_t)s->len) b = (int64_t)s->len;
     if (a >= b) {
         RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + 1);
         if (!r) return NIL_VALUE;
@@ -700,14 +802,16 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     if (!IS_HEAP(v)) return NIL_VALUE;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return NIL_VALUE;
-    int32_t i = DECODE_INT(idx);
+    int64_t i = DECODE_INT(idx);
     if (h->type == HEAP_STRING) {
-        return rt_string_char_at(v, (RuntimeValue)DECODE_INT(idx));
+        if (i < 0) i += (int64_t)((RuntimeString *)h)->len;
+        return rt_string_char_at(v, (RuntimeValue)i);
     }
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
-        return a->items[i];
+        if (i < 0) i += (int64_t)a->len;
+        if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
+        return array_elem_get_tagged(a, (uint32_t)i);
     }
     return NIL_VALUE;
 }
@@ -717,11 +821,12 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     if (!IS_HEAP(v)) return NIL_VALUE;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return NIL_VALUE;
-    int32_t i = DECODE_INT(idx);
+    int64_t i = DECODE_INT(idx);
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
-        a->items[i] = val;
+        if (i < 0) i += (int64_t)a->len;
+        if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
+        array_elem_set_tagged(a, (uint32_t)i, val);
         return val;
     }
     return NIL_VALUE;
@@ -731,7 +836,7 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
  * 7. Print functions
  * =================================================================== */
 
-void rt_print_str(RuntimeValue str)
+static void print_text_value(RuntimeValue str)
 {
     if (IS_HEAP(str)) {
         RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
@@ -749,12 +854,7 @@ void rt_print_str(RuntimeValue str)
     }
 }
 
-void rt_println_str(RuntimeValue str)
-{
-    rt_print_str(str);
-    serial_putchar('\r');
-    serial_putchar('\n');
-}
+#include "../../common/boot/baremetal_print_text.h"
 
 void rt_print_value(RuntimeValue val)
 {
@@ -764,12 +864,12 @@ void rt_print_value(RuntimeValue val)
         serial_put_dec(DECODE_INT(val));
     } else if (IS_HEAP(val)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
-        if (h && h->type == HEAP_STRING) rt_print_str(val);
+        if (h && h->type == HEAP_STRING) print_text_value(val);
         else { serial_puts("<object>"); }
     } else {
         /* Try as raw pointer */
         RuntimeString *s = (RuntimeString *)(uintptr_t)val;
-        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) rt_print_str(val);
+        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) print_text_value(val);
         else serial_put_dec(val);
     }
 }
@@ -781,11 +881,29 @@ void rt_println_value(RuntimeValue val)
     serial_putchar('\n');
 }
 
-/* i686 twin of the x86_64 serial_println (arch/x86_64/boot/baremetal_stubs.c):
- * print any value then CRLF; the codegen extern is `serial_println(msg: text)`. */
-RuntimeValue serial_println(RuntimeValue val)
+/* The LLVM C ABI passes a `text` argument of an extern as a borrowed pointer to
+ * NUL-terminated bytes; compiled code gets that pointer here. The value is a
+ * tagged text or, as on x86_64, already such a pointer into the kernel image.
+ * Every heap string in this file keeps a trailing NUL and never moves. */
+const char *rt_interp_cstr(RuntimeValue val)
 {
-    rt_println_value(val);
+    extern uint8_t _kernel_end;
+    if (IS_HEAP(val)) {
+        uintptr_t object = (uintptr_t)DECODE_PTR(val);
+        if (object >= (uintptr_t)_heap && object < (uintptr_t)_heap + _heap_off)
+            return ((RuntimeString *)object)->hdr.type == HEAP_STRING ? ((RuntimeString *)object)->data : (const char *)0;
+    }
+    if (val < 0x100000U || val >= (uintptr_t)&_kernel_end) return (const char *)0;
+    return (const char *)(uintptr_t)val;
+}
+
+/* `extern fn serial_println(msg: text)`. The argument is one 4-byte pointer on
+ * i686. A RuntimeValue parameter would read 8 bytes and take the upper half
+ * from the caller's stack. */
+RuntimeValue serial_println(const char *msg)
+{
+    if (msg) serial_puts(msg);
+    serial_puts("\r\n");
     return NIL_VALUE;
 }
 
@@ -881,6 +999,166 @@ static void x86_32_capture_multiboot_modules(uint32_t magic, uint32_t mbi_addr)
         x86_32_initrd_start = mod[0];
         x86_32_initrd_end = mod[1];
     }
+}
+
+/* -------------------------------------------------------------------
+ * Multiboot framebuffer facts and the bounded WM scanout
+ *
+ * The boot loader reports the framebuffer; the kernel entry reads the facts,
+ * validates them (src/os/kernel/arch/x86_32/wm_scanout_contract.spl) and binds
+ * the scanout. Drawing and readback work only between a successful bind and
+ * the next bind, and only inside the bound span.
+ *
+ * QEMU's own `-kernel` loader reports no framebuffer: flag bit 12 stays clear
+ * and rt_x86_32_multiboot_fb_present() returns 0.
+ * ------------------------------------------------------------------- */
+
+static uint32_t x86_32_mb_fb_present = 0;
+static uint32_t x86_32_mb_fb_addr_low = 0;
+static uint32_t x86_32_mb_fb_addr_high = 0;
+static uint32_t x86_32_mb_fb_pitch = 0;
+static uint32_t x86_32_mb_fb_width = 0;
+static uint32_t x86_32_mb_fb_height = 0;
+static uint32_t x86_32_mb_fb_bpp = 0;
+static uint32_t x86_32_mb_fb_type = 0;
+static uint32_t x86_32_mb_fb_color[6];  /* red, green, blue: position, mask size */
+
+static uint32_t x86_32_gui_fb_addr = 0;
+static uint32_t x86_32_gui_fb_width = 0;
+static uint32_t x86_32_gui_fb_height = 0;
+static uint32_t x86_32_gui_fb_pitch = 0;
+static uint32_t x86_32_gui_fb_span = 0;
+
+static uint32_t x86_32_mbi_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void x86_32_capture_multiboot_framebuffer(uint32_t magic, uint32_t mbi_addr)
+{
+    if (magic != 0x2BADB002U || mbi_addr == 0U) return;
+    const uint8_t *mbi = (const uint8_t *)(uintptr_t)mbi_addr;
+    uint32_t flags = x86_32_mbi_le32(mbi);
+    if ((flags & (1U << 12)) == 0U) return;
+    x86_32_mb_fb_addr_low = x86_32_mbi_le32(mbi + 88U);
+    x86_32_mb_fb_addr_high = x86_32_mbi_le32(mbi + 92U);
+    x86_32_mb_fb_pitch = x86_32_mbi_le32(mbi + 96U);
+    x86_32_mb_fb_width = x86_32_mbi_le32(mbi + 100U);
+    x86_32_mb_fb_height = x86_32_mbi_le32(mbi + 104U);
+    x86_32_mb_fb_bpp = mbi[108U];
+    x86_32_mb_fb_type = mbi[109U];
+    if (x86_32_mb_fb_type == 1U) {
+        /* The colour layout is defined for direct RGB only. The Multiboot
+         * document puts it at byte 110. GRUB and Limine align it to byte 112
+         * and leave two zero bytes; a red mask cannot be 0 bits wide, so a
+         * zero at byte 111 means the aligned layout. */
+        if (mbi[111U] != 0U) {
+            x86_32_mb_fb_color[0] = mbi[110U];
+            x86_32_mb_fb_color[1] = mbi[111U];
+            x86_32_mb_fb_color[2] = mbi[112U];
+            x86_32_mb_fb_color[3] = mbi[113U];
+            x86_32_mb_fb_color[4] = mbi[114U];
+            x86_32_mb_fb_color[5] = mbi[115U];
+        } else {
+            for (uint32_t i = 0; i < 6U; i++)
+                x86_32_mb_fb_color[i] = mbi[112U + i];
+        }
+    }
+    x86_32_mb_fb_present = 1U;
+}
+
+RuntimeValue rt_x86_32_multiboot_fb_present(void) { return x86_32_mb_fb_present; }
+RuntimeValue rt_x86_32_multiboot_fb_addr_low(void) { return x86_32_mb_fb_addr_low; }
+RuntimeValue rt_x86_32_multiboot_fb_addr_high(void) { return x86_32_mb_fb_addr_high; }
+RuntimeValue rt_x86_32_multiboot_fb_width(void) { return x86_32_mb_fb_width; }
+RuntimeValue rt_x86_32_multiboot_fb_height(void) { return x86_32_mb_fb_height; }
+RuntimeValue rt_x86_32_multiboot_fb_pitch(void) { return x86_32_mb_fb_pitch; }
+RuntimeValue rt_x86_32_multiboot_fb_bpp(void) { return x86_32_mb_fb_bpp; }
+RuntimeValue rt_x86_32_multiboot_fb_type(void) { return x86_32_mb_fb_type; }
+RuntimeValue rt_x86_32_multiboot_fb_red_position(void) { return x86_32_mb_fb_color[0]; }
+RuntimeValue rt_x86_32_multiboot_fb_red_mask_size(void) { return x86_32_mb_fb_color[1]; }
+RuntimeValue rt_x86_32_multiboot_fb_green_position(void) { return x86_32_mb_fb_color[2]; }
+RuntimeValue rt_x86_32_multiboot_fb_green_mask_size(void) { return x86_32_mb_fb_color[3]; }
+RuntimeValue rt_x86_32_multiboot_fb_blue_position(void) { return x86_32_mb_fb_color[4]; }
+RuntimeValue rt_x86_32_multiboot_fb_blue_mask_size(void) { return x86_32_mb_fb_color[5]; }
+
+/* Binds the scanout the boot loader reported, and no other memory. Returns 1
+ * on success. A failed bind leaves no scanout bound. */
+RuntimeValue rt_x86_32_wm_bind_scanout(uint64_t address, uint64_t width,
+                                       uint64_t height, uint64_t pitch,
+                                       uint64_t span)
+{
+    x86_32_gui_fb_span = 0;
+    x86_32_gui_fb_addr = 0;
+    x86_32_gui_fb_width = 0;
+    x86_32_gui_fb_height = 0;
+    x86_32_gui_fb_pitch = 0;
+    if (address == 0U || (address & 3U) != 0U || width == 0U || height == 0U) return 0;
+    if (x86_32_mb_fb_present == 0U || x86_32_mb_fb_bpp != 32U ||
+        x86_32_mb_fb_type != 1U) return 0;
+    if (address != (((uint64_t)x86_32_mb_fb_addr_high << 32) | x86_32_mb_fb_addr_low) ||
+        width != x86_32_mb_fb_width || height != x86_32_mb_fb_height ||
+        pitch != x86_32_mb_fb_pitch) return 0;
+    /* All four factors are below 2^32 here, so no product can wrap. */
+    if (pitch != width * 4U || span != pitch * height) return 0;
+    if (address > 0xFFFFFFFFULL || span > 0xFFFFFFFFULL ||
+        address + span > 0x100000000ULL) return 0;
+    x86_32_gui_fb_addr = (uint32_t)address;
+    x86_32_gui_fb_width = (uint32_t)width;
+    x86_32_gui_fb_height = (uint32_t)height;
+    x86_32_gui_fb_pitch = (uint32_t)pitch;
+    x86_32_gui_fb_span = (uint32_t)span;
+    return 1;
+}
+
+RuntimeValue rt_x86_32_wm_scanout_read_pixel(uint64_t x, uint64_t y)
+{
+    if (x86_32_gui_fb_span < 4U) return 0;
+    if (x >= x86_32_gui_fb_width || y >= x86_32_gui_fb_height) return 0;
+    uint32_t offset = (uint32_t)y * x86_32_gui_fb_pitch + (uint32_t)x * 4U;
+    if (offset > x86_32_gui_fb_span - 4U) return 0;
+    return *(volatile const uint32_t *)(uintptr_t)(x86_32_gui_fb_addr + offset);
+}
+
+/* xy = x << 32 | y, wh = width << 32 | height; clipped to the bound scanout. */
+RuntimeValue rt_gui_fill4(uint64_t xy, uint64_t wh, uint64_t color, uint64_t unused)
+{
+    (void)unused;
+    if (x86_32_gui_fb_span == 0U) return 0;
+    uint32_t x = (uint32_t)(xy >> 32);
+    uint32_t y = (uint32_t)xy;
+    uint32_t w = (uint32_t)(wh >> 32);
+    uint32_t h = (uint32_t)wh;
+    if (x >= x86_32_gui_fb_width || y >= x86_32_gui_fb_height) return 0;
+    if (w > x86_32_gui_fb_width - x) w = x86_32_gui_fb_width - x;
+    if (h > x86_32_gui_fb_height - y) h = x86_32_gui_fb_height - y;
+    for (uint32_t row = 0; row < h; row++) {
+        volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)
+            (x86_32_gui_fb_addr + (y + row) * x86_32_gui_fb_pitch + x * 4U);
+        for (uint32_t col = 0; col < w; col++) dst[col] = (uint32_t)color;
+    }
+    return 0;
+}
+
+RuntimeValue rt_gui_hline(int64_t y, int64_t x, int64_t count, int64_t color)
+{
+    if (y < 0 || x < 0 || count <= 0) return 0;
+    if (y > 0xFFFFFFFFLL || x > 0xFFFFFFFFLL) return 0;
+    if (count > 0xFFFFFFFFLL) count = 0xFFFFFFFFLL;
+    return rt_gui_fill4(((uint64_t)x << 32) | (uint64_t)y,
+                        ((uint64_t)count << 32) | 1U, (uint64_t)color, 0U);
+}
+
+/* No span kernel on this architecture. 0 tells the framebuffer driver to blend
+ * pixel by pixel with its own exact code. */
+RuntimeValue rt_gui_blend_span8(uint64_t framebuffer_addr, uint64_t width,
+                                uint64_t height, uint64_t pitch, uint64_t xy,
+                                RuntimeValue src, uint64_t src_offset, uint64_t count)
+{
+    (void)framebuffer_addr; (void)width; (void)height; (void)pitch;
+    (void)xy; (void)src; (void)src_offset; (void)count;
+    return 0;
 }
 
 static int x86_32_initrd_contains_ascii(const char *needle)
@@ -1683,6 +1961,7 @@ RuntimeValue rt_x86_32_fault_probe_entry(RuntimeValue kind)
 void _start(uint32_t multiboot_magic, uint32_t multiboot_info)
 {
     x86_32_capture_multiboot_modules(multiboot_magic, multiboot_info);
+    x86_32_capture_multiboot_framebuffer(multiboot_magic, multiboot_info);
     _serial_init();
 
     serial_puts("SimpleOS x86_32 boot OK\r\n");
@@ -1714,16 +1993,32 @@ void _start(uint32_t multiboot_magic, uint32_t multiboot_info)
  * 9b. Enum / Optional / Result operations
  * =================================================================== */
 
-RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
+/* Both compilers call this and rt_enum_new_none as (i32, i32, i64). With 64-bit
+ * ids a 32-bit callee reads the payload as the tag. */
+#include "../../common/boot/baremetal_shared_enums.h"
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_enums, _shared_enums_full);
+
+RuntimeValue rt_enum_new(int32_t enum_id_rv, int32_t disc_rv, RuntimeValue payload)
 {
+    uint32_t eid = (uint32_t)enum_id_rv;
+    uint32_t disc = (uint32_t)disc_rv;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE,
+                                       (int64_t)TRUE_VALUE, (int64_t)FALSE_VALUE);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_enums, eid, disc, payload, RuntimeValue, probe, at);
     RuntimeEnum *e = (RuntimeEnum *)malloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)(int32_t)enum_id_rv;
-    e->discriminant = (uint32_t)(int32_t)disc_rv;
+    e->enum_id = eid;
+    e->discriminant = disc;
     e->payload = payload;
-    return ENCODE_PTR(e);
+    RuntimeValue val = ENCODE_PTR(e);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_enums, _shared_enums_full, eid, disc, payload,
+                            val, RuntimeValue, probe, at, serial_puts);
+    }
+    return val;
 }
 
 RuntimeValue rt_enum_discriminant(RuntimeValue value)
@@ -1731,7 +2026,7 @@ RuntimeValue rt_enum_discriminant(RuntimeValue value)
     if (!IS_HEAP(value)) return -1;
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.type != HEAP_ENUM) return -1;
-    return (RuntimeValue)(int32_t)e->discriminant;
+    return (RuntimeValue)(int64_t)e->discriminant; /* hashed tags exceed INT32_MAX */
 }
 
 RuntimeValue rt_enum_payload(RuntimeValue value)
@@ -1750,72 +2045,119 @@ RuntimeValue rt_enum_check_discriminant(RuntimeValue value, RuntimeValue expecte
     return (e->discriminant == (uint32_t)(int32_t)expected) ? 1 : 0;
 }
 
+/* rt_enum_id: enum type id, -1 for a non-enum (hosted: runtime_native.c:4401).
+ * The Option/Result decode path gates on `rt_enum_id(v) == <id>`. */
+RuntimeValue rt_enum_id(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return -1;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return -1;
+    return (RuntimeValue)(int64_t)e->enum_id;
+}
+
+/* rt_is_none(value) → 1 if nil or None enum, 0 otherwise */
 RuntimeValue rt_is_none(RuntimeValue value)
 {
     if (IS_NIL(value)) return 1;
     if (!IS_HEAP(value)) return 0;
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    /* Option (id 1) is decided by its tag, ordinal or hashed: the self-hosted
+     * compiler builds None with payload 0. Same rule as arm64. */
+    if (e->enum_id == 1u) {
+        if (e->discriminant == 1u || e->discriminant == 2371748697u) return 1;
+        if (e->discriminant == 0u || e->discriminant == 4053299545u) return 0;
+    }
     return IS_NIL(e->payload) ? 1 : 0;
 }
 
+/* rt_is_some(value) → 1 if Some enum (non-nil payload), 0 otherwise */
 RuntimeValue rt_is_some(RuntimeValue value)
 {
     return rt_is_none(value) ? 0 : 1;
 }
 
+/* The self-hosted compiler lowers `match maybe: Some(v): v`, `if val` and `??`
+ * to the helpers below
+ * (sfnt_fvar_option_match_nil_baremetal_2026-08-04). */
+
+/* A user enum variant named `None`. The larger hdr.size marks it; the
+ * RuntimeEnum layout the other accessors read is unchanged. */
+typedef struct {
+    RuntimeEnum base;
+    uint64_t    named_none;
+} NamedNoneEnum;
+
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_none_enums, _shared_none_enums_full);
+
+RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t disc, RuntimeValue payload)
+{
+    uint32_t eid = (uint32_t)enum_id;
+    uint32_t d = (uint32_t)disc;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE,
+                                       (int64_t)TRUE_VALUE, (int64_t)FALSE_VALUE);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_none_enums, eid, d, payload, RuntimeValue, probe, at);
+    NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
+    if (!e) return NIL_VALUE;
+    e->base.hdr.type = HEAP_ENUM;
+    e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
+    e->base.enum_id = eid;
+    e->base.discriminant = d;
+    e->base.payload = payload;
+    e->named_none = 1;
+    RuntimeValue val = ENCODE_PTR(e);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_none_enums, _shared_none_enums_full, eid, d, payload,
+                            val, RuntimeValue, probe, at, serial_puts);
+    }
+    return val;
+}
+
+/* rt_is_none_variant(value) → 1 for nil, Option None or a user `None` variant */
+RuntimeValue rt_is_none_variant(RuntimeValue value)
+{
+    if (IS_NIL(value)) return 1;
+    if (!IS_HEAP(value)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    if (e->hdr.size == (uint32_t)sizeof(NamedNoneEnum) &&
+        ((NamedNoneEnum *)e)->named_none == 1) return 1;
+    return e->enum_id == 1u ? rt_is_none(value) : 0;
+}
+
+/* rt_unwrap_or_self(value) → Option payload; any other value, including a user
+ * enum or a Result, is returned unchanged (hosted: runtime_native.c). */
+RuntimeValue rt_unwrap_or_self(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return value;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM || e->enum_id != 1u) return value;
+    return e->payload;
+}
+
 /* The freestanding array externs take raw capacities and indices. */
-RuntimeValue rt_array_new(RuntimeValue cap_val)
-{
-    if (cap_val > 0x100000) return NIL_VALUE;
-    uint32_t cap = cap_val < 64 ? 64 : (uint32_t)cap_val;
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
-    a->len = 0;
-    a->cap = cap;
-    for (uint32_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
-    return ENCODE_PTR(a);
-}
-
-/* The bool-returning push ABI cannot publish a moved heap handle. */
-int8_t rt_array_push(RuntimeValue arr, RuntimeValue val)
-{
-    if (!IS_HEAP(arr)) return 0;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len >= a->cap) return 0;
-    a->items[a->len++] = val;
-    return 1;
-}
-
-RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
+RuntimeValue rt_array_get(uintptr_t arr, RuntimeValue idx)
 {
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    int32_t i = (int32_t)idx;
-    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || idx != (RuntimeValue)i || (uint32_t)i >= a->len)
-        return NIL_VALUE;
-    return a->items[i];
+    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    int64_t i = (int64_t)idx;
+    if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
+    return array_elem_get_tagged(a, (uint32_t)i);
 }
 
-int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
+int8_t rt_array_set(uintptr_t arr, RuntimeValue idx, RuntimeValue val)
 {
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    int32_t i = (int32_t)idx;
-    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || idx != (RuntimeValue)i || (uint32_t)i >= a->len)
-        return 0;
-    a->items[i] = val;
+    if (!a || a->hdr.type != HEAP_ARRAY) return 0;
+    int64_t i = (int64_t)idx;
+    if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || i >= (int64_t)a->len) return 0;
+    array_elem_set_tagged(a, (uint32_t)i, val);
     return 1;
-}
-
-RuntimeValue rt_array_len(RuntimeValue arr)
-{
-    if (!IS_HEAP(arr)) return 0;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    return (!a || a->hdr.type != HEAP_ARRAY) ? 0 : (RuntimeValue)a->len;
 }
 
 RuntimeValue rt_string_chars(RuntimeValue str)
@@ -1829,8 +2171,8 @@ RuntimeValue rt_string_chars(RuntimeValue str)
         if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= s->len) width = 2;
         else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= s->len) width = 3;
         else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= s->len) width = 4;
-        RuntimeValue ch = rt_string_new((RuntimeValue)(uintptr_t)&s->data[i], (RuntimeValue)width);
-        if (ch == NIL_VALUE || !rt_array_push(arr, ch)) return NIL_VALUE;
+        RuntimeValue ch = rt_string_new((uintptr_t)&s->data[i], (RuntimeValue)width);
+        if (ch == NIL_VALUE || rt_array_push((uintptr_t)arr, ch) == NIL_VALUE) return NIL_VALUE;
         i += width;
     }
     return arr;
@@ -1840,12 +2182,14 @@ RuntimeValue rt_string_chars(RuntimeValue str)
  * 10. No-op stubs — macro-generated runtime function stubs
  * =================================================================== */
 
-#define S0(n) RuntimeValue n(void) { return 0; }
-#define S1(n) RuntimeValue n(RuntimeValue a) { (void)a; return 0; }
-#define S2(n) RuntimeValue n(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; return 0; }
-#define S3(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; return 0; }
-#define S4(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d) { (void)a; (void)b; (void)c; (void)d; return 0; }
-#define S5(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d, RuntimeValue e) { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
+/* A function that has no body here must not answer: 0 would be taken for a result. */
+static __attribute__((noreturn, cold)) void not_written(const char *name);
+#define S0(n) RuntimeValue n(void) { not_written(#n); }
+#define S1(n) RuntimeValue n(RuntimeValue a) { (void)a; not_written(#n); }
+#define S2(n) RuntimeValue n(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; not_written(#n); }
+#define S3(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; not_written(#n); }
+#define S4(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d) { (void)a; (void)b; (void)c; (void)d; not_written(#n); }
+#define S5(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d, RuntimeValue e) { (void)a; (void)b; (void)c; (void)d; (void)e; not_written(#n); }
 
 #define V0(n) void n(void) {}
 #define V1(n) void n(RuntimeValue a) { (void)a; }
@@ -1865,12 +2209,15 @@ S1(rt_is_object) S1(rt_to_int) S1(rt_to_float) S1(rt_to_string)
 S1(rt_to_bool) S1(rt_clone) S1(rt_freeze) S1(rt_is_frozen)
 
 /* --- String extras --- */
+/* 0x100000 is the longest text rt_string_new accepts here. */
+#define TEXT_REPLACE_MAX 0x100000u
+#include "../../common/boot/baremetal_text_replace.h"
 S2(rt_string_contains) S2(rt_string_starts_with) S2(rt_string_ends_with)
 S2(rt_string_index_of) S2(rt_string_last_index_of)
 S2(rt_string_substr) S2(rt_string_split)
 S1(rt_string_trim) S1(rt_string_trim_start) S1(rt_string_trim_end)
 S1(rt_string_to_upper) S1(rt_string_to_lower)
-S2(rt_string_replace) S3(rt_string_replace_all) S2(rt_string_repeat)
+S2(rt_string_repeat)
 S2(rt_string_pad_start) S2(rt_string_pad_end)
 S1(rt_string_reverse) S1(rt_string_bytes)
 S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
@@ -1878,13 +2225,12 @@ S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
 /* --- Array --- */
 S1(rt_array_pop)
 S3(rt_array_slice) S2(rt_array_contains) S2(rt_array_index_of)
-S2(rt_array_last_index_of) S2(rt_array_remove) S3(rt_array_insert)
 S1(rt_array_reverse) S1(rt_array_sort) S2(rt_array_sort_by)
 S2(rt_array_map) S2(rt_array_filter) S3(rt_array_reduce)
 S2(rt_array_for_each) S2(rt_array_find) S2(rt_array_find_index)
 S2(rt_array_every) S2(rt_array_some) S2(rt_array_join)
 S2(rt_array_concat) S1(rt_array_clear) S1(rt_array_flatten)
-S2(rt_array_fill) S1(rt_array_clone) S2(rt_array_zip)
+S2(rt_array_fill) S2(rt_array_zip)
 S1(rt_array_uniq) S1(rt_array_compact)
 
 /* --- Map / Dictionary --- */
@@ -1894,7 +2240,7 @@ S1(rt_map_entries) S1(rt_map_len) S1(rt_map_clear)
 S1(rt_map_clone) S2(rt_map_merge) S2(rt_map_for_each)
 
 /* --- File I/O --- */
-S1(rt_file_read) S2(rt_file_write) S1(rt_file_exists) S1(rt_file_delete)
+S1(rt_file_read) S2(rt_file_write) S1(rt_file_delete)
 S2(rt_file_append) S1(rt_file_size) S2(rt_file_copy) S2(rt_file_move)
 S2(rt_file_rename) S1(rt_file_is_dir) S1(rt_file_is_file)
 S1(rt_file_read_bytes) S2(rt_file_write_bytes) S1(rt_file_stat) S1(rt_file_realpath)
@@ -1908,7 +2254,7 @@ S0(rt_dir_cwd) S1(rt_dir_chdir) S0(rt_dir_home) S0(rt_dir_temp)
 S2(rt_process_run) S3(rt_process_run_timeout) S1(rt_process_spawn)
 S1(rt_process_kill) S1(rt_process_wait) S0(rt_process_pid)
 S1(rt_cli_get_args) S0(rt_cli_args) S0(rt_exit_code)
-S1(rt_exit) S1(rt_env_get) S2(rt_env_set) S0(rt_env_all)
+S1(rt_exit) S2(rt_env_set) S0(rt_env_all)
 
 /* --- Math --- */
 S1(rt_math_sqrt) S1(rt_math_sin) S1(rt_math_cos) S1(rt_math_tan)
@@ -1930,8 +2276,9 @@ _Bool rt_math_is_finite(double x) {
 S2(rt_register_isr) S1(rt_send_eoi) S0(rt_get_interrupt_flag)
 
 /* --- Timer / Clock --- */
-S1(rt_time_now_ms) S0(rt_time_now_nanos) S0(rt_time_monotonic)
-S1(rt_sleep_ms) S1(rt_timer_create) S1(rt_timer_cancel)
+#include "../../common/boot/baremetal_clock32.h"
+S0(rt_time_monotonic)
+S1(rt_timer_create) S1(rt_timer_cancel)
 
 /* --- Network --- */
 S2(rt_net_connect) S1(rt_net_listen) S2(rt_net_send) S1(rt_net_recv)
@@ -1963,14 +2310,29 @@ S0(rt_bdd_suite_start) S0(rt_bdd_suite_end) S0(rt_bdd_report)
 
 /* --- Misc / Debug --- */
 S1(rt_hash) S2(rt_hash_combine) S1(rt_debug_print) S1(rt_debug_dump)
-S0(rt_debug_break) S1(rt_panic) S1(rt_assert) S2(rt_assert_eq)
-S2(rt_assert_ne) S1(rt_abort)
-S0(rt_gc_collect) S0(rt_gc_disable) S0(rt_gc_enable) S0(rt_gc_stats)
+#include "../../common/boot/baremetal_panic.h"
+
+static void not_written(const char *name)
+{
+    panic_begin("[PANIC] this kernel has no ");
+    serial_puts(name);
+    panic_halt();
+}
+
+/* These answer rightly without a body: nothing collects garbage, no file system of a host
+ * is there, and no environment. */
+RuntimeValue rt_gc_collect(void) { return 0; }
+RuntimeValue rt_gc_disable(void) { return 0; }
+RuntimeValue rt_gc_enable(void) { return 0; }
+RuntimeValue rt_file_exists(RuntimeValue path) { (void)path; return 0; }
+RuntimeValue rt_env_get(RuntimeValue name) { (void)name; return NIL_VALUE; }
+S0(rt_debug_break)
+S0(rt_gc_stats)
 S1(rt_typeof)
 
 /* --- Threading --- */
 S1(rt_thread_create) S1(rt_thread_join) S0(rt_thread_yield)
-S0(rt_thread_current) S1(rt_thread_sleep)
+S0(rt_thread_current)
 S0(rt_mutex_new) S1(rt_mutex_lock) S1(rt_mutex_unlock) S1(rt_mutex_try_lock)
 S0(rt_condvar_new) S1(rt_condvar_wait) S1(rt_condvar_notify) S1(rt_condvar_notify_all)
 
@@ -2008,19 +2370,23 @@ S1(rt_closure_new) S2(rt_closure_call) S1(rt_closure_bind)
 
 /* --- Port I/O: real x86 implementations --- */
 
-RuntimeValue rt_port_outb_real(RuntimeValue port, RuntimeValue val)
+/* Compiled code passes each parameter at its declared width: u8, u16 and u32
+ * take one 4-byte stack slot. A 64-bit RuntimeValue takes two, so a function
+ * declared with several narrow parameters must not use it here. */
+
+RuntimeValue rt_port_outb_real(uint32_t port, uint32_t val)
 {
     outb((uint16_t)port, (uint8_t)val);
     return NIL_VALUE;
 }
 
-RuntimeValue rt_port_outw_real(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outw_real(uint32_t port, uint32_t val)
 {
     outw((uint16_t)port, (uint16_t)val);
     return NIL_VALUE;
 }
 
-RuntimeValue rt_port_outl_real(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outl_real(uint32_t port, uint32_t val)
 {
     outl((uint16_t)port, (uint32_t)val);
     return NIL_VALUE;
@@ -2062,34 +2428,8 @@ typedef struct __attribute__((packed)) {
     uint32_t base;
 } X86_32IdtPointer;
 
+/* The Simple handler, exported under this bare name. Weak: not every image has one. */
 extern int32_t x86_32_dispatch_installed_syscall_abi(
-    uint32_t id,
-    uint32_t arg0,
-    uint32_t arg1,
-    uint32_t arg2,
-    uint32_t arg3,
-    uint32_t arg4,
-    uint32_t arg5
-) __attribute__((weak));
-extern int32_t arch__x86_32__int80_probe_entry__x86_32_dispatch_installed_syscall_abi(
-    uint32_t id,
-    uint32_t arg0,
-    uint32_t arg1,
-    uint32_t arg2,
-    uint32_t arg3,
-    uint32_t arg4,
-    uint32_t arg5
-) __attribute__((weak));
-extern int32_t arch__x86_32__initrd_fs_exec_probe_entry__x86_32_dispatch_installed_syscall_abi(
-    uint32_t id,
-    uint32_t arg0,
-    uint32_t arg1,
-    uint32_t arg2,
-    uint32_t arg3,
-    uint32_t arg4,
-    uint32_t arg5
-) __attribute__((weak));
-extern int32_t os__kernel__arch__x86_32__early_syscall__x86_32_dispatch_installed_syscall_abi(
     uint32_t id,
     uint32_t arg0,
     uint32_t arg1,
@@ -2126,13 +2466,16 @@ static uint32_t x86_32_current_cr3(void)
     return cr3 & ~0x1FU;
 }
 
-uint32_t rt_x86_32_current_cr3(void)
+/* Bootstrap-mode builds read an i32 or u32 result as 64 bits (edx:eax). The
+ * functions the kernel entry calls therefore return a full 64-bit value, which
+ * a caller that reads only eax accepts as well. */
+uint64_t rt_x86_32_current_cr3(void)
 {
     uint32_t active = x86_32_current_cr3();
     return active ? active : x86_32_user_cr3;
 }
 
-int32_t rt_x86_32_exec_token_install(uint32_t task, uint32_t generation,
+int64_t rt_x86_32_exec_token_install(uint32_t task, uint32_t generation,
                                      uint32_t expected_cr3)
 {
     expected_cr3 &= ~0x1FU;
@@ -2146,7 +2489,7 @@ int32_t rt_x86_32_exec_token_install(uint32_t task, uint32_t generation,
     return 1;
 }
 
-int32_t rt_x86_32_exec_token_cancel(uint32_t task, uint32_t generation,
+int64_t rt_x86_32_exec_token_cancel(uint32_t task, uint32_t generation,
                                     uint32_t expected_cr3)
 {
     if (!x86_32_exec_active || task != x86_32_exec_task ||
@@ -2156,7 +2499,7 @@ int32_t rt_x86_32_exec_token_cancel(uint32_t task, uint32_t generation,
     return 1;
 }
 
-int32_t rt_x86_32_exec_token_take_result(uint32_t task, uint32_t generation,
+int64_t rt_x86_32_exec_token_take_result(uint32_t task, uint32_t generation,
                                          uint32_t expected_cr3)
 {
     if (!x86_32_result_valid || task != x86_32_result_task ||
@@ -2196,40 +2539,36 @@ int32_t simpleos_x86_32_dispatch_int80_probe(
         serial_putchar((char)(arg0 & 0xFFU));
         return 0;
     }
-    if (os__kernel__arch__x86_32__early_syscall__x86_32_dispatch_installed_syscall_abi) {
-        return os__kernel__arch__x86_32__early_syscall__x86_32_dispatch_installed_syscall_abi(
-            id, arg0, arg1, arg2, arg3, arg4, arg5
-        );
-    }
     if (x86_32_dispatch_installed_syscall_abi) {
         return x86_32_dispatch_installed_syscall_abi(id, arg0, arg1, arg2, arg3, arg4, arg5);
-    }
-    if (arch__x86_32__int80_probe_entry__x86_32_dispatch_installed_syscall_abi) {
-        return arch__x86_32__int80_probe_entry__x86_32_dispatch_installed_syscall_abi(
-            id, arg0, arg1, arg2, arg3, arg4, arg5
-        );
-    }
-    if (arch__x86_32__initrd_fs_exec_probe_entry__x86_32_dispatch_installed_syscall_abi) {
-        return arch__x86_32__initrd_fs_exec_probe_entry__x86_32_dispatch_installed_syscall_abi(
-            id, arg0, arg1, arg2, arg3, arg4, arg5
-        );
     }
     return -38;
 }
 
+/* The program gets back every register but EAX, also those of the FPU and SSE, which
+ * the kernel uses for 8-byte values. */
 __attribute__((naked)) void x86_32_int80_probe_handler(void)
 {
     __asm__ volatile(
         "pusha\n\t"
+        "movl %esp, %ebx\n\t"                    /* the called function keeps EBX */
+        "subl $512, %esp\n\t"
+        "andl $-16, %esp\n\t"
+        "fxsave (%esp)\n\t"
+        "fninit\n\t"                             /* not the program's exception masks */
+        "pushl $0x1F80\n\t"
+        "ldmxcsr (%esp)\n\t"
         "pushl $0\n\t"
-        "pushl 4(%esp)\n\t"
-        "pushl 12(%esp)\n\t"
-        "pushl 32(%esp)\n\t"
-        "pushl 40(%esp)\n\t"
-        "pushl 36(%esp)\n\t"
-        "pushl 52(%esp)\n\t"
+        "pushl 0(%ebx)\n\t"
+        "pushl 4(%ebx)\n\t"
+        "pushl 20(%ebx)\n\t"
+        "pushl 24(%ebx)\n\t"
+        "pushl 16(%ebx)\n\t"
+        "pushl 28(%ebx)\n\t"
         "call simpleos_x86_32_dispatch_int80_probe\n\t"
-        "addl $28, %esp\n\t"
+        "addl $32, %esp\n\t"
+        "fxrstor (%esp)\n\t"
+        "movl %ebx, %esp\n\t"
         "movl %eax, 28(%esp)\n\t"
         "popa\n\t"
         "iret\n\t"
@@ -2358,7 +2697,7 @@ int32_t rt_x86_32_tss_set_esp0(uint32_t esp0)
  * generation that owns the run-to-completion execution token.  The bounded
  * probe rejects slot collisions instead of silently sharing an esp0 stack
  * between distinct tasks. */
-int32_t rt_x86_32_tss_bind_task(uint32_t task_id, uint32_t generation)
+int64_t rt_x86_32_tss_bind_task(uint32_t task_id, uint32_t generation)
 {
     uint32_t slot;
     uint32_t stack_top;
@@ -2377,7 +2716,7 @@ int32_t rt_x86_32_tss_bind_task(uint32_t task_id, uint32_t generation)
     return rt_x86_32_tss_set_esp0(stack_top);
 }
 
-int32_t rt_x86_32_tss_init(void)
+int64_t rt_x86_32_tss_init(void)
 {
     struct __attribute__((packed)) { uint16_t limit; uint32_t base; } gdtr;
     uint32_t tss_base = (uint32_t)(uintptr_t)&x86_32_tss;
@@ -2413,13 +2752,13 @@ int32_t rt_x86_32_tss_init(void)
 }
 
 RuntimeValue rt_x86_32_trigger_int80(
-    RuntimeValue id,
-    RuntimeValue arg0,
-    RuntimeValue arg1,
-    RuntimeValue arg2,
-    RuntimeValue arg3,
-    RuntimeValue arg4,
-    RuntimeValue arg5
+    uint32_t id,
+    uint32_t arg0,
+    uint32_t arg1,
+    uint32_t arg2,
+    uint32_t arg3,
+    uint32_t arg4,
+    uint32_t arg5
 )
 {
     uint32_t eax = (uint32_t)id;
@@ -2438,11 +2777,11 @@ RuntimeValue rt_x86_32_trigger_int80(
     return (RuntimeValue)eax;
 }
 
-RuntimeValue rt_port_outb(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outb(uint32_t port, uint32_t val)
     __attribute__((alias("rt_port_outb_real")));
-RuntimeValue rt_port_outw(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outw(uint32_t port, uint32_t val)
     __attribute__((alias("rt_port_outw_real")));
-RuntimeValue rt_port_outl(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outl(uint32_t port, uint32_t val)
     __attribute__((alias("rt_port_outl_real")));
 RuntimeValue rt_port_inb(RuntimeValue port)
     __attribute__((alias("rt_port_inb_real")));
@@ -2508,6 +2847,43 @@ RuntimeValue rt_volatile_read_u8_real(RuntimeValue addr)
 
 RuntimeValue rt_volatile_read_u8(RuntimeValue)
     __attribute__((alias("rt_volatile_read_u8_real")));
+
+/* Raw kernel MMIO: addresses and values are untagged, and there is no bound.
+ * WM scanout readback uses rt_x86_32_wm_scanout_read_pixel instead. */
+RuntimeValue rt_volatile_read_u16(uint64_t address)
+{
+    return (RuntimeValue)*(volatile const uint16_t *)(uintptr_t)(uint32_t)address;
+}
+
+RuntimeValue rt_volatile_read_u32(uint64_t address)
+{
+    return (RuntimeValue)*(volatile const uint32_t *)(uintptr_t)(uint32_t)address;
+}
+
+RuntimeValue rt_volatile_read_u64(uint64_t address)
+{
+    return (RuntimeValue)*(volatile const uint64_t *)(uintptr_t)(uint32_t)address;
+}
+
+void rt_volatile_write_u8(uint64_t address, uint64_t value)
+{
+    *(volatile uint8_t *)(uintptr_t)(uint32_t)address = (uint8_t)value;
+}
+
+void rt_volatile_write_u16(uint64_t address, uint64_t value)
+{
+    *(volatile uint16_t *)(uintptr_t)(uint32_t)address = (uint16_t)value;
+}
+
+void rt_volatile_write_u32(uint64_t address, uint64_t value)
+{
+    *(volatile uint32_t *)(uintptr_t)(uint32_t)address = (uint32_t)value;
+}
+
+void rt_volatile_write_u64(uint64_t address, uint64_t value)
+{
+    *(volatile uint64_t *)(uintptr_t)(uint32_t)address = value;
+}
 
 /* --- CPU: real x86_32 implementations --- */
 
@@ -2639,7 +3015,7 @@ typedef struct {
 } X86_32SavedContext;
 
 __attribute__((naked)) RuntimeValue
-rt_x86_32_context_switch(RuntimeValue from_ptr_val, RuntimeValue to_ptr_val)
+rt_x86_32_context_switch(uint32_t from_ptr_val, uint32_t to_ptr_val)
 {
     __asm__ volatile(
         /* Snapshot before using any GPR as a pointer.  After pushfl/pusha:
@@ -2721,8 +3097,8 @@ RuntimeValue rt_x86_32_context_roundtrip_probe(void)
     x86_32_context_probe_to.ss = 0x10U;
     x86_32_context_probe_to.ds = 0x10U;
     x86_32_context_probe_to.es = 0x10U;
-    rt_x86_32_context_switch((RuntimeValue)(uintptr_t)&x86_32_context_probe_from,
-                             (RuntimeValue)(uintptr_t)&x86_32_context_probe_to);
+    rt_x86_32_context_switch((uint32_t)(uintptr_t)&x86_32_context_probe_from,
+                             (uint32_t)(uintptr_t)&x86_32_context_probe_to);
     if (x86_32_context_probe_ecx != 0x13579BDFU ||
         x86_32_context_probe_edx != 0x2468ACE0U ||
         !x86_32_context_probe_from.eip || !x86_32_context_probe_from.esp ||
@@ -2731,11 +3107,12 @@ RuntimeValue rt_x86_32_context_roundtrip_probe(void)
     return 1;
 }
 
+/* fpu_state names 512 bytes at a multiple of 16: the registers of the FPU and of SSE. */
 RuntimeValue rt_x86_32_fpu_save(RuntimeValue ctx_ptr_val)
 {
     X86_32SavedContext *ctx = (X86_32SavedContext *)(uintptr_t)(uint32_t)ctx_ptr_val;
     if (!ctx || !ctx->fpu_state) return NIL_VALUE;
-    __asm__ volatile("fnsave (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
+    __asm__ volatile("fxsave (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
     return NIL_VALUE;
 }
 
@@ -2743,7 +3120,7 @@ RuntimeValue rt_x86_32_fpu_restore(RuntimeValue ctx_ptr_val)
 {
     X86_32SavedContext *ctx = (X86_32SavedContext *)(uintptr_t)(uint32_t)ctx_ptr_val;
     if (!ctx || !ctx->fpu_state) return NIL_VALUE;
-    __asm__ volatile("frstor (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
+    __asm__ volatile("fxrstor (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
     return NIL_VALUE;
 }
 
@@ -2753,6 +3130,32 @@ RuntimeValue rt_x86_32_fpu_restore(RuntimeValue ctx_ptr_val)
 #define RV_INT int32_t
 #define CRYPTO_ARRAY_HDR_TYPE(arr) ((arr)->type)
 #include "../../shared/crypto_common.h"
+
+/* Missing freestanding symbols required by i686 os_entry.spl (POSIX/fd_table/signal_compat). */
+RuntimeValue rt_value_int_wide(RuntimeValue value)
+{
+    return ENCODE_INT(value);
+}
+
+RuntimeValue rt_array_repeat(RuntimeValue value, RuntimeValue count_val)
+{
+    int64_t count = (int64_t)count_val;
+    if (count <= 0) return ENCODE_PTR(array_new(64));
+    if (count > 0x0FFFFFFF) rt_heap_exhausted((size_t)-1);
+    uint32_t n = (uint32_t)count;
+    RuntimeArray *a = array_new(n);
+    for (uint32_t i = 0; i < n; i++) a->items[i] = value;
+    a->len = n;
+    return ENCODE_PTR(a);
+}
+
+int64_t rt_strlen(const char *s)
+{
+    if (!s) return 0;
+    uint32_t n = 0;
+    while (s[n] != '\0') n++;
+    return (int64_t)n;
+}
 
 /* End of x86_32 baremetal_stubs.c */
 

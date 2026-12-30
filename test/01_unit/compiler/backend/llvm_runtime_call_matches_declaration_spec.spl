@@ -1,0 +1,82 @@
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl 1%
+# @req REQ-SSPEC-COMPILER
+"""
+# A runtime call passes the argument types of its own declaration
+
+Prevention for llvm_32bit_enum_new_ids_passed_as_i64_2026-12-24. MIR sites
+write each runtime signature by hand, and the backend declares the same
+function in another file. LLVM accepts a call whose argument types differ from
+the `declare`, and 64-bit targets hide a wrong integer width. On a 32-bit
+target the callee reads other registers.
+"""
+
+# @tag: unit, compiler, mir, llvm, abi
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn emit_ir(src: text, target: CodegenTarget) -> text:
+    val parsed = parse_full_frontend(src, "runtime_call_types.spl", "runtime_call_types", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("runtime_call_types.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    expect(lowering.errors.len()).to_equal(0)
+    MirToLlvm.create("runtime_call_types", target, nil).translate_module(mir)
+
+fn arg_types(line: text, name: text) -> text:
+    """Comma-separated argument types after `@name(`."""
+    val parts = line.split("@{name}(")
+    if parts.len() < 2: return ""
+    val inside = parts[1].split(")")[0].trim()
+    if inside == "": return ""
+    var types: [text] = []
+    for arg in inside.split(","):
+        types.push(arg.trim().split(" ")[0])
+    types.join(",")
+
+fn callee_name(line: text) -> text:
+    val parts = line.split("@")
+    if parts.len() < 2: return ""
+    parts[1].split("(")[0]
+
+fn mismatched_calls(ir: text) -> (i64, [text]):
+    """Number of compared runtime calls, and those that differ."""
+    var declared: Dict<text, text> = {}
+    for line in ir.split("\n"):
+        if line.starts_with("declare ") and line.contains("@rt_") and not line.contains("..."):
+            val name = callee_name(line)
+            declared[name] = arg_types(line, name)
+    var compared = 0
+    var wrong: [text] = []
+    for line in ir.split("\n"):
+        if line.contains("call ") and line.contains("@rt_"):
+            val name = callee_name(line)
+            if declared.contains_key(name):
+                compared = compared + 1
+                val got = arg_types(line, name)
+                if got != declared[name]:
+                    wrong.push("{name}({got}) declared ({declared[name]})")
+    (compared, wrong)
+
+val source = "enum Shape:\n    Empty\n    One(v: i64)\n    Two(a: i64, b: i64)\n\nfn total(xs: [i64]) -> i64:\n    var sum = 0\n    for x in xs:\n        sum = sum + x\n    sum\n\nfn make(n: i64) -> Shape:\n    if n == 0: Shape.Empty elif n == 1: Shape.One(n) else: Shape.Two(n, 5)\n\nfn area(s: Shape) -> i64:\n    match s:\n        case Shape.Empty: 0\n        case Shape.One(v): v\n        case Shape.Two(a, b): a * b\n\nfn pick(n: i64) -> i64?:\n    if n > 0: Some(n) else: None\n\nfn all(n: i64) -> i64:\n    var xs: [i64] = [1, 2]\n    xs.push(n)\n    xs[0] = 9\n    val add = \\k: k + n\n    total(xs) + area(make(n)) + (pick(n) ?? 4) + add(3)\n"
+
+describe "runtime calls match their declarations":
+    it "finds a wrong width in a sample":
+        val (compared, wrong) = mismatched_calls("declare i64 @rt_x(i32, i64)\n  %a = call i64 @rt_x(i64 1, i64 %b)\n  %c = call i64 @rt_x(i32 1, i64 %b)\n")
+        expect(compared).to_equal(2)
+        expect(wrong.join("; ")).to_equal("rt_x(i64,i64) declared (i32,i64)")
+
+    it "holds for arrays, enums, options and closures on 32-bit targets":
+        for target in [CodegenTarget.Riscv32, CodegenTarget.Arm, CodegenTarget.X86]:
+            val (compared, wrong) = mismatched_calls(emit_ir(source, target))
+            expect(compared).to_be_greater_than(10)
+            expect(wrong.join("; ")).to_equal("")

@@ -1,0 +1,144 @@
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+"""
+## Purpose and audience
+Hover, press and focus marks that a host sets on a page must start CSS
+transitions. Readers: maintainers of the session and of its hosts.
+## Operator workflow
+bin/simple test test/01_unit/browser_engine/css_style_state_change_spec.spl
+## Compatibility and limitations
+Time is virtual and layout passes are counted, not timed. The marks are set
+through the same publish path the window manager uses.
+"""
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, be_dom_find_by_id}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.script.script_host.{script_host_apply_action_to_route}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+val SS_FADE_PAGE = r"<style>html,body{margin:0;background:#ffffff} #b{width:32px;height:32px;background-color:#ff0000;opacity:1;transition:opacity 200ms linear} #b[data-ui-hover]{opacity:0.6}</style><div id='b'></div><p id='other'></p>"
+val SS_PLAIN_PAGE = r"<style>html,body{margin:0;background:#ffffff} #b{width:32px;height:32px;background-color:#ff0000} #b[data-ui-hover]{opacity:0.6}</style><div id='b'></div><p id='other'></p>"
+val SS_KEYFRAME_PAGE = r"<style>@keyframes f{from{opacity:1}to{opacity:0.6}} #b{width:32px;height:32px;background-color:#ff0000;animation:f 200ms linear}</style><div id='b'></div>"
+
+fn ss_open(html: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://fx.test/index.html", html):
+        fail("page did not load: {e}")
+    session
+
+# Set or remove one attribute without script and without transition calls.
+fn ss_mark(mut s: BrowserSession, id: text, action: text) -> bool:
+    if val Some(index) = s.current_dom_identity_index():
+        if val Some(node) = be_dom_find_by_id(s.current_dom, id):
+            val route = DomNodeRoute(generation: index.generation, node_id: node.node_id)
+            val next = script_host_apply_action_to_route(s.current_dom, index, route, action, false, false)
+            return s._publish_nonstructural_candidate(next, index.event_path_for_route(route), true).is_ok()
+    false
+
+fn ss_hover(mut s: BrowserSession, on: bool) -> bool:
+    val action: text = if on: "set-attr:data-ui-hover=true" else: "remove-attr:data-ui-hover"
+    s.begin_style_state_change()
+    val done = ss_mark(s, "b", action)
+    s.finish_style_state_change()
+    done
+
+# Green of the box: 0, 51 and 102 are opacity 1, 0.8 and 0.6 over white.
+fn ss_green(mut s: BrowserSession) -> i64:
+    val pixels = s.render_to_pixels(64, 48).pixel_data
+    expect(pixels.len()).to_equal(64 * 48)
+    if pixels.len() < 651:
+        return -1
+    ((pixels[650] >> 8) & 255u32).to_i64()
+
+describe "style state changes made by a host":
+    it "fades on the first hover of a page without script":
+        var s = ss_open(SS_FADE_PAGE)
+        expect(ss_hover(s, true)).to_equal(true)
+        expect(s.css_transitions.len()).to_equal(1)
+        expect(ss_green(s)).to_equal(0)
+        val _ = s.advance_time(100)
+        expect(ss_green(s)).to_equal(51)
+        val _1 = s.advance_time(200)
+        expect(ss_green(s)).to_equal(102)
+
+    it "negative control: jumps when the mark is set without the two calls":
+        var s = ss_open(SS_FADE_PAGE)
+        expect(ss_mark(s, "b", "set-attr:data-ui-hover=true")).to_equal(true)
+        expect(s.css_transitions.len()).to_equal(0)
+        expect(ss_green(s)).to_equal(102)
+
+    it "reverses from the current value when the mark goes halfway":
+        step("Hover at 0 ms, leave at 100 ms with 0.8; the way back takes 100 ms")
+        var s = ss_open(SS_FADE_PAGE)
+        expect(ss_hover(s, true)).to_equal(true)
+        val _ = s.advance_time(100)
+        expect(ss_hover(s, false)).to_equal(true)
+        expect(s.css_transitions.len()).to_equal(1)
+        expect(s.css_transitions[0].duration_ms).to_equal(100)
+        expect(ss_green(s)).to_equal(51)
+        expect(s.css_transitions[0].current_css_text(150)).to_equal("0.9")
+        val _1 = s.advance_time(200)
+        expect(ss_green(s)).to_equal(0)
+
+    it "compares once for several marks of one event":
+        step("One pass finds the change, one more publishes the started transition")
+        var s = ss_open(SS_FADE_PAGE)
+        s.begin_style_state_change()
+        val before = s.layout_pass_count
+        expect(ss_mark(s, "b", "set-attr:data-ui-hover=true")).to_equal(true)
+        expect(ss_mark(s, "b", "set-attr:data-ui-pressed=true")).to_equal(true)
+        expect(ss_mark(s, "b", "set-attr:data-ui-focus-visible=true")).to_equal(true)
+        expect(s.layout_pass_count - before).to_equal(0)
+        s.finish_style_state_change()
+        expect(s.layout_pass_count - before).to_equal(2)
+        expect(s.css_transitions.len()).to_equal(1)
+
+    it "makes no pass when nothing changed or the page has no transition":
+        var s = ss_open(SS_FADE_PAGE)
+        s.begin_style_state_change()
+        val before = s.layout_pass_count
+        s.finish_style_state_change()
+        expect(s.layout_pass_count - before).to_equal(0)
+        var plain = ss_open(SS_PLAIN_PAGE)
+        val plain_before = plain.layout_pass_count
+        expect(ss_hover(plain, true)).to_equal(true)
+        expect(plain.layout_pass_count - plain_before).to_equal(0)
+        expect(ss_green(plain)).to_equal(102)
+
+    it "starts the transition of a change made before begin":
+        var s = ss_open(SS_FADE_PAGE)
+        s.begin_style_state_change()
+        s.finish_style_state_change()
+        expect(ss_mark(s, "b", "set-attr:data-ui-hover=true")).to_equal(true)
+        s.begin_style_state_change()
+        expect(s.css_transitions.len()).to_equal(1)
+        expect(ss_mark(s, "other", "set-attr:data-ui-hover=true")).to_equal(true)
+        s.finish_style_state_change()
+        expect(s.css_transitions.len()).to_equal(1)
+        val _ = s.advance_time(100)
+        expect(ss_green(s)).to_equal(51)
+
+    it "keeps the transition of a change that an event dispatch follows":
+        var s = ss_open(SS_FADE_PAGE)
+        s.begin_style_state_change()
+        expect(ss_mark(s, "b", "set-attr:data-ui-hover=true")).to_equal(true)
+        if val Some(index) = s.current_dom_identity_index():
+            if val Some(node) = be_dom_find_by_id(s.current_dom, "other"):
+                val route = DomNodeRoute(generation: index.generation, node_id: node.node_id)
+                expect(s.dispatch_dom_event_route(route, "pointerover", true, false).is_ok()).to_equal(true)
+        expect(s.css_transitions.len()).to_equal(1)
+
+    it "asks for frames while a transition or an animation runs":
+        var s = ss_open(SS_FADE_PAGE)
+        expect(s.needs_animation_frames()).to_equal(false)
+        expect(ss_hover(s, true)).to_equal(true)
+        expect(s.needs_animation_frames()).to_equal(true)
+        val _ = s.advance_time(200)
+        expect(s.needs_animation_frames()).to_equal(false)
+        var k = ss_open(SS_KEYFRAME_PAGE)
+        expect(ss_green(k)).to_equal(0)
+        expect(k.needs_animation_frames()).to_equal(true)
+        val _1 = k.advance_time(200)
+        expect(k.needs_animation_frames()).to_equal(false)

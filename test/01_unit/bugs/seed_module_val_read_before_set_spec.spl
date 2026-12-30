@@ -1,0 +1,30 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs
+# @req REQ-SSPEC-UNIT
+"""
+# A module val cannot read a val that gets its value after it
+
+The JIT read 0 for the later val and gave no message. A literal has its value
+from the start, so it may stand below.
+Bug seed_module_val_read_before_its_initializer_is_zero_2026-12-23.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{file_write, file_delete, getpid, process_run}
+
+fn jit(source: text) -> text:
+    """What the program prints, or its error."""
+    val path = "/tmp/seed_val_read_early_{getpid()}.spl"
+    file_write(path, source)
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE=jit", simple_binary(), "run", path])
+    file_delete(path)
+    if code != 0: err else: out.trim()
+
+describe "a module val that reads a later one":
+    it "is refused when the later one is computed":
+        val message = "the initializer of `sum` reads `part`, which gets its value later"
+        expect(jit("val sum = part + 1\nval half = 20\nval part = half * 2 + 1\nfn main():\n    print \"\{sum\}\"\n")).to_contain(message)
+        expect(jit("fn one(n: i64) -> i64: n\nval sum = one([1, part][1])\nval part = one(4)\nfn main():\n    print \"\{sum\}\"\n")).to_contain(message)
+
+    it "is right when the later one is a literal, or is read by a lambda":
+        expect(jit("val sum = part + 1\nval part = 41\nfn main():\n    print \"\{sum\}\"\n")).to_equal("42")
+        expect(jit("fn one() -> i64: 1\nval add = \\x: x + part\nval part = one() + 1\nfn main():\n    print \"\{add(3)\}\"\n")).to_equal("5")

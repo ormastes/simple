@@ -136,3 +136,11 @@ A SIGSEGV on the self-hosted AOT native-build VK probe reopens
   - `STAGE2_TIP run` `vk_diag.spl`: `atomic_probe=2097152 pure_hir=true`, `rt_is_interpreter_runtime=true`, `rt_vulkan_is_available=false`, `last_error=[vulkan runtime provider unavailable]` (`rc=0`; capsule lacks `libsimple_vulkan_runtime_provider_v1.so`).
   - `SEED_TIP` (`59dced1d`) `test`: `interpreter_vulkan_abi_spec.spl` 2/2 PASS (`rc=0`); `vulkan_pure_interpreter_init_prevention_spec.spl` hits `[vulkan] rt_vulkan_init failed at vkCreateInstance: VK_ERROR_INCOMPATIBLE_DRIVER (-9)` followed by child `free(): invalid pointer` (`rc=134` -> `rc=1`) because headless `thor` only has `nvidia_icd.json` (`libGLX_nvidia.so.0` missing `vkCreateInstance`, no `lvp_icd.json`).
   - Remains `verification_pending` until verified on a Vulkan-capable host with `libsimple_vulkan_runtime_provider_v1.so` for `VK_PROBE PASS`.
+
+## Update 2026-12-22 (Windows, AMD Radeon 8065S)
+
+- 2026-12-22 gpu-lane (windows_x86_64, AMD Radeon(TM) 8065S, Vulkan 1.4, base d1e6b8052f9 plus provider C fix, seed sha256 6a41f4bbd2b67f60, provider DLL sha256 afd8472849d3415c): with the provider DLL loaded, interpreter_run_abi hosted by the Rust seed gave is_available=true, init=true, device_count=1, 16-byte buffer write/readback of 0x11 0x22 0x33 0x44; interpreter_vulkan_abi_spec 2/2 PASS. Not a self-hosted VK_PROBE PASS: bin/release/x86_64-pc-windows-gnu/simple.exe (sha256 fa360e85c385cf73) run of vk_diag.spl timed out after 900s with no output. Record stays verification_pending.
+- Windows build finding: `scripts/bootstrap/build-vulkan-runtime-provider.shs` needs
+  `CC` set to llvm-mingw clang here (the PATH clang is ROCm, MSVC target, no Visual Studio).
+  The provider also failed `-Werror` under `_WIN32` (`ext_enabled` unused); fixed.
+- The ABI spec also passes without a provider DLL, so a bare 2/2 is not live Vulkan evidence.

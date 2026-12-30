@@ -14,10 +14,14 @@ threads=${2:-4}
 exe=
 case $platform in windows-*|*-windows-*) exe=.exe ;; esac
 
-picked=$(sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$platform") || {
-  echo "No previous compiler qualified; using the Rust seed"
-  exit 1
-}
+if [ -n "${BUILD_NEXT_PHASE_CI_PICKED_OVERRIDE:-}" ]; then
+  picked=$BUILD_NEXT_PHASE_CI_PICKED_OVERRIDE
+else
+  picked=$(sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$platform") || {
+    echo "No previous compiler qualified; using the Rust seed"
+    exit 1
+  }
+fi
 compiler=${picked% *}
 # An absolute path: macOS native-build cannot resolve a relative invoking exe.
 case $compiler in /*|[A-Za-z]:*) ;; *) compiler=$(pwd)/$compiler ;; esac
@@ -83,9 +87,9 @@ case $threads in
     ;;
 esac
 # CI checkouts are fresh: SCV needs its one-time cold init.
-# Default CI mode is file -> obj per-file build runner for performance. Pass
-# --build-mode=phased or --parse-sharding=1 (with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
-# only when debugging phase-based HIR/MIR build issues. --threads stays authoritative.
+# CI mode is strictly file -> obj per-file build runner only; phased HIR/MIR/OBJ
+# and whole-program modes are permanently disabled even if SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is set.
+# --threads stays authoritative.
 # Default SIMPLE_CACHE_MAX_BYTES to 16 GiB so older RC binaries without the
 # disk_bound .tmp.* exclusion do not sweep live temp files mid-build.
 ci_build_mode=file
@@ -93,17 +97,25 @@ ci_extra_args=
 shift 2 || true
 for ci_opt in "$@"; do
   case "$ci_opt" in
-    --build-mode=phased|--compile-mode=shard)
-      ci_build_mode=phased ;;
+    --build-mode=phased|--compile-mode=shard|--compile-mode=phase|--parse-sharding|--parse-sharding=1|--no-file-workers)
+      echo "build-next-phase-ci: $ci_opt (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj is supported" >&2
+      exit 64 ;;
     --build-mode=file|--compile-mode=file)
       ci_build_mode=file ;;
-    --parse-sharding|--parse-sharding=1)
-      ci_build_mode=phased
-      ci_extra_args="$ci_extra_args $ci_opt" ;;
     *)
       ci_extra_args="$ci_extra_args $ci_opt" ;;
   esac
 done
+if [ "${SIMPLE_FILE_WORKERS:-1}" = "0" ] || [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "build-next-phase-ci: phased HIR/MIR/OBJ env override is permanently disabled; only file -> obj is supported" >&2
+  exit 64
+fi
+case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
+  ""|0) ;;
+  *)
+    echo "build-next-phase-ci: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM is permanently disabled; only file -> obj build mode is allowed" >&2
+    exit 64 ;;
+esac
 set --
 case $platform in
   x86_64-pc-windows-msvc|windows-msvc|windows-x86_64-msvc)
@@ -131,28 +143,95 @@ set -- "$@" --runtime-bundle "$SIMPLE_NATIVE_RUNTIME_BUNDLE"
 for ci_opt in $ci_extra_args; do
   set -- "$@" "$ci_opt"
 done
-if [ "$ci_build_mode" = phased ]; then
-  if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
-    echo "build-next-phase-ci: phased/shard mode is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 if absolutely needed" >&2
-    exit 64
-  fi
-  export SIMPLE_FILE_WORKERS=0
-  case " $* " in
-    *" --parse-sharding"*) ;;
-    *) set -- "$@" --parse-sharding=1 ;;
-  esac
-  echo "[bootstrap] build-mode=phased (diagnostic phase-based build enabled via explicit option)" >&2
-else
-  unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null || :
-  export SIMPLE_FILE_WORKERS=1
-  echo "[bootstrap] build-mode=file (default file -> obj build runner for performance; pass --build-mode=phased with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debug troubleshooting)" >&2
+unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR SIMPLE_BOOTSTRAP_WHOLE_PROGRAM 2>/dev/null || :
+export SIMPLE_FILE_WORKERS=1
+
+# Probe effective memory ceiling (host MemTotal / hw.memsize bounded by tightest
+# enclosing cgroup v2 memory.max) so 16 GiB CI runners (e.g. release.yml Linux
+# x86_64 & arm64, which omit SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB) do not fall
+# back to the 6 GiB default tree budget that starves worker 2 of 2, and <= 20 GiB
+# hosts/cgroups apply bounded build-start reserve, cache cap, and glibc arena trim.
+ci_host_mem_kib=0
+ci_meminfo=${CI_MEMINFO_PATH:-/proc/meminfo}
+if [ -r "$ci_meminfo" ]; then
+  ci_raw_mem=$(awk '/^MemTotal:/ { print $2; exit }' "$ci_meminfo" 2>/dev/null || :)
+  case "$ci_raw_mem" in ''|0*|*[!0-9]*|????????????????*) ;; *) ci_host_mem_kib=$ci_raw_mem ;; esac
+elif command -v sysctl >/dev/null 2>&1; then
+  ci_darwin_bytes=$(sysctl -n hw.memsize 2>/dev/null || :)
+  case "$ci_darwin_bytes" in ''|0*|*[!0-9]*|???????????????????*) ;; *) ci_host_mem_kib=$((ci_darwin_bytes / 1024)) ;; esac
 fi
+ci_cg_max_bytes=
+ci_cg_cur_bytes=
+ci_cg_swap_max=
+ci_cg_self=${CI_CGROUP_SELF_PATH:-/proc/self/cgroup}
+ci_cg_root=${CI_CGROUP_FS_ROOT:-/sys/fs/cgroup}
+if [ -r "$ci_cg_self" ] && [ -d "$ci_cg_root" ]; then
+  ci_cg_rel=$(sed -n 's/^0:://p' "$ci_cg_self" 2>/dev/null | head -n 1)
+  case "$ci_cg_rel" in
+    /*)
+      case "$ci_cg_rel" in *..*) ci_cg_dir= ;; *)
+        if [ "$ci_cg_rel" = "/" ]; then
+          ci_cg_dir=$ci_cg_root
+        else
+          ci_cg_dir="${ci_cg_root}${ci_cg_rel%/}"
+        fi ;;
+      esac
+      while [ -n "${ci_cg_dir:-}" ] && [ -d "$ci_cg_dir" ]; do
+        if [ -r "$ci_cg_dir/memory.max" ]; then
+          ccg_max=$(sed -n 1p "$ci_cg_dir/memory.max" 2>/dev/null | tr -d ' \t\r\n')
+          case "$ccg_max" in
+            ''|0*|*[!0-9]*|???????????????????*) ;;
+            *)
+              if [ -z "$ci_cg_max_bytes" ] || [ "$ccg_max" -lt "$ci_cg_max_bytes" ]; then
+                ci_cg_max_bytes=$ccg_max
+                if [ -r "$ci_cg_dir/memory.current" ]; then
+                  ci_cg_cur_bytes=$(sed -n 1p "$ci_cg_dir/memory.current" 2>/dev/null | tr -d ' \t\r\n')
+                fi
+                if [ -r "$ci_cg_dir/memory.swap.max" ]; then
+                  ci_cg_swap_max=$(sed -n 1p "$ci_cg_dir/memory.swap.max" 2>/dev/null | tr -d ' \t\r\n')
+                fi
+              fi
+              ;;
+          esac
+        fi
+        [ "$ci_cg_dir" != "$ci_cg_root" ] || break
+        ccg_next=${ci_cg_dir%/*}
+        case "$ccg_next" in
+          "$ci_cg_root"|"$ci_cg_root"/*) ci_cg_dir=$ccg_next ;;
+          *) break ;;
+        esac
+      done
+      ;;
+  esac
+fi
+ci_effective_mem_kib=$ci_host_mem_kib
+if [ -n "$ci_cg_max_bytes" ]; then
+  ci_cg_max_kib=$((ci_cg_max_bytes / 1024))
+  if [ "$ci_effective_mem_kib" -eq 0 ] || [ "$ci_cg_max_kib" -lt "$ci_effective_mem_kib" ]; then
+    ci_effective_mem_kib=$ci_cg_max_kib
+  fi
+fi
+if [ "$ci_effective_mem_kib" -ge 12582912 ] && [ -z "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" ]; then
+  ci_tree_budget_kib=$((ci_effective_mem_kib * 3 / 4))
+  [ "$ci_tree_budget_kib" -le 12582912 ] || ci_tree_budget_kib=12582912
+  SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$ci_tree_budget_kib
+  export SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB
+fi
+if [ "$ci_effective_mem_kib" -gt 0 ] && [ "$ci_effective_mem_kib" -le 20971520 ]; then
+  SIMPLE_BUILD_MEMORY_RESERVE_BYTES=${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}
+  SIMPLE_CACHE_MAX_BYTES=${SIMPLE_CACHE_MAX_BYTES:-12884901888}
+  MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
+  MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-0}
+  export SIMPLE_BUILD_MEMORY_RESERVE_BYTES SIMPLE_CACHE_MAX_BYTES MALLOC_ARENA_MAX MALLOC_TRIM_THRESHOLD_
+fi
+
+echo "[bootstrap] build-mode=file (file -> obj ONLY; phased HIR/MIR/OBJ is permanently disabled)" >&2
 if [ "${SIMPLE_BOOTSTRAP_COMPOSITION:-core-host-slim}" = "default" ]; then
   source_args="--source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compiler --source src/app --source src/lib --source src/os --source src/plugins --source src/package_ownership --source src/compositions"
 else
   source_args="--source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compositions/core_host_slim --source src/compiler --source src/app --source src/lib"
 fi
-if [ -r /proc/meminfo ]; then
+if [ -r "$ci_meminfo" ]; then
   linux_mem_snap=$(awk '
     /^MemAvailable:/ { mem_avail = int($2 / 1024) }
     /^MemFree:/      { mem_free = int($2 / 1024) }
@@ -162,7 +241,7 @@ if [ -r /proc/meminfo ]; then
       printf "MemAvailable=%dMiB MemFree=%dMiB SwapFree=%d/%dMiB",
         mem_avail + 0, mem_free + 0, swap_free + 0, swap_total + 0
     }
-  ' /proc/meminfo 2>/dev/null || printf 'MemAvailable=na SwapFree=na')
+  ' "$ci_meminfo" 2>/dev/null || printf 'MemAvailable=na SwapFree=na')
   if [ -n "${TMPDIR:-}" ] && [ -d "${TMPDIR}" ]; then
     linux_disk_snap=$(df -Pk . "$TMPDIR" 2>/dev/null | awk '
       NR == 2 { cwd_mib = int($4 / 1024) }
@@ -179,7 +258,25 @@ if [ -r /proc/meminfo ]; then
       END { if (NR < 2) printf "cwd_disk_free=na" }
     ' || printf 'cwd_disk_free=na')
   fi
-  echo "[phase-ladder-preflight] phase=$next $linux_mem_snap $linux_disk_snap"
+  ci_cg_snap="cgroup_max=unlimited"
+  if [ -n "$ci_cg_max_bytes" ]; then
+    ci_cg_max_mib=$((ci_cg_max_bytes / 1048576))
+    ci_cg_cur_mib=0
+    case "${ci_cg_cur_bytes:-}" in ''|*[!0-9]*) ;; *) ci_cg_cur_mib=$((ci_cg_cur_bytes / 1048576)) ;; esac
+    ci_cg_snap="cgroup_max=${ci_cg_max_mib}MiB cgroup_cur=${ci_cg_cur_mib}MiB cgroup_swap_max=${ci_cg_swap_max:-unknown}"
+  fi
+  echo "[phase-ladder-preflight] phase=$next $linux_mem_snap $ci_cg_snap tree_budget_kib=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-default} $linux_disk_snap"
+fi
+if [ "${BUILD_NEXT_PHASE_CI_PLAN_ONLY:-0}" = "1" ]; then
+  printf 'CI_PLAN_EFFECTIVE_MEM_KIB=%s\nCI_PLAN_TREE_BUDGET_KIB=%s\nCI_PLAN_RESERVE_BYTES=%s\nCI_PLAN_CACHE_MAX_BYTES=%s\nCI_PLAN_SINGLE_LOW_MEMORY=%s\nCI_PLAN_MALLOC_ARENA_MAX=%s\nCI_PLAN_MALLOC_TRIM_THRESHOLD=%s\n' \
+    "$ci_effective_mem_kib" \
+    "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" \
+    "${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-}" \
+    "${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
+    "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-}" \
+    "${MALLOC_ARENA_MAX:-}" \
+    "${MALLOC_TRIM_THRESHOLD_:-}"
+  exit 0
 fi
 RUST_LOG=error SIMPLE_MONO_ROOT_DISCOVERY=1 SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
   SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
@@ -188,6 +285,12 @@ RUST_LOG=error SIMPLE_MONO_ROOT_DISCOVERY=1 SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENT
   --entry-closure --entry src/app/cli/main.spl \
   --mode dynload --low-memory --threads "$threads" --cache-dir "$cache" "$@" --output "$out"
 rc=$?
+if [ "$rc" -eq 0 ] && [ "$platform" = windows-x86_64 ]; then
+  sh scripts/bootstrap/lib/place-libunwind.shs "$out" || {
+    echo "Phase $next was built, but libunwind.dll could not be placed next to $out; not run"
+    exit 1
+  }
+fi
 if [ "$rc" -ne 0 ] || ! "./$out" --version; then
   echo "Phase $next build with $compiler failed (rc=$rc); falling back to the Rust seed"
   exit 1

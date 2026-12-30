@@ -5,6 +5,7 @@
 # so it works independently of sdn.spl.
 
 use common.ui.widget.{WidgetNode, UITree}
+use common.ui.chrome_layout.{HeaderSpec, HeaderItem, HeaderSlot, header_min_target_px}
 
 struct STFlatEntry:
     key: text
@@ -68,20 +69,11 @@ fn st_pop_stack(indents: [i64], keys: [text], target_indent: i64) -> ([i64], [te
             break
     return (ind, ks)
 
+val _ST_MAX_DEPTH: i64 = 64
+val _ST_MAX_ENTRIES: i64 = 16384
+
 fn st_join_path(parts: [text]) -> text:
-    var result = ""
-    var first = true
-    var i = 0
-    val count = st_tlist_len(parts)
-    while i < count:
-        val p = parts[i]
-        i = i + 1
-        if first:
-            result = p
-            first = false
-        else:
-            result = result + "." + p
-    return result
+    parts.join(".")
 
 fn st_make_full_path(keys: [text], key: text) -> text:
     val klen = st_tlist_len(keys)
@@ -102,8 +94,9 @@ fn st_count_indent(line: text) -> i64:
     return indent
 
 fn st_parse_to_flat(source: text) -> [STFlatEntry]:
-    # Normalize Windows CRLF and old Mac CR line endings to Unix LF
-    var normalized = source.replace("\r\n", "\n")
+    # Normalize Windows CRLF/CR line endings and strip NUL bytes
+    var normalized = source.replace("\0", "")
+    normalized = normalized.replace("\r\n", "\n")
     normalized = normalized.replace("\r", "\n")
     val lines = st_split(normalized, "\n")
     var result: [STFlatEntry] = []
@@ -139,9 +132,12 @@ fn st_parse_to_flat(source: text) -> [STFlatEntry]:
         val full_path = st_make_full_path(path_keys, key)
 
         if after == "" or after == "|":
-            path_indents = path_indents + [indent]
-            path_keys = path_keys + [key]
+            if st_ilist_len(path_indents) < _ST_MAX_DEPTH:
+                path_indents.push(indent)
+                path_keys.push(key)
         else:
+            if result.len() >= _ST_MAX_ENTRIES:
+                break
             var val_text = after
             val vl = st_len(val_text)
             if vl >= 2:
@@ -171,7 +167,7 @@ fn st_flat_child_keys(entries: [STFlatEntry], prefix: text) -> [text]:
             if dot_pos >= 0:
                 child_key = rest[0:dot_pos]
             if not st_list_contains(keys, child_key):
-                keys = keys + [child_key]
+                keys.push(child_key)
     return keys
 
 fn st_list_contains(lst: [text], item: text) -> bool:
@@ -184,25 +180,208 @@ fn st_list_contains(lst: [text], item: text) -> bool:
     return false
 
 # =========================================================================
+# Section 3 Optional `presentation:` Block Parser & HeaderSpec Projection
+# =========================================================================
+
+@allow(primitive_api)  # reason: present flag mirrors optional SDN presentation: block presence
+pub struct SdnPresentationSpec:
+    present: bool
+    list_id: text
+    detail_id: text
+    header_tabs_id: text
+    header_search_id: text
+    header_action_ids: [text]
+    duplicate_error: text
+
+fn _parse_sdn_inline_list(raw: text) -> [text]:
+    var s = st_strip(raw)
+    if st_len(s) >= 2 and st_starts(s, "[") and st_ends(s, "]"):
+        s = st_strip(s[1:st_len(s) - 1])
+    if s == "":
+        return []
+    var out: [text] = []
+    for part in st_split(s, ","):
+        val clean = st_strip(part)
+        if clean != "":
+            out.push(clean)
+    out
+
+pub fn parse_presentation_spec_from_entries(entries: [STFlatEntry]) -> SdnPresentationSpec:
+    val list_id = st_flat_get(entries, "presentation.list")
+    val detail_id = st_flat_get(entries, "presentation.detail")
+    val tabs_id = st_flat_get(entries, "presentation.header.tabs")
+    val search_id = st_flat_get(entries, "presentation.header.search")
+    val actions_raw = st_flat_get(entries, "presentation.header.actions")
+    val action_ids = _parse_sdn_inline_list(actions_raw)
+    val has_any = (list_id != "" or detail_id != "" or tabs_id != "" or search_id != "" or action_ids.len() > 0)
+
+    var dup_err = ""
+    if list_id != "" and list_id == detail_id:
+        dup_err = "duplicate presentation ownership: {list_id}"
+    var seen: [text] = []
+    if tabs_id != "":
+        seen.push(tabs_id)
+    if search_id != "":
+        if st_list_contains(seen, search_id):
+            dup_err = "duplicate header ownership: {search_id}"
+        else:
+            seen.push(search_id)
+    for aid in action_ids:
+        if st_list_contains(seen, aid):
+            dup_err = "duplicate header ownership: {aid}"
+        else:
+            seen.push(aid)
+
+    SdnPresentationSpec(
+        present: has_any,
+        list_id: list_id,
+        detail_id: detail_id,
+        header_tabs_id: tabs_id,
+        header_search_id: search_id,
+        header_action_ids: action_ids,
+        duplicate_error: dup_err
+    )
+
+pub fn parse_presentation_spec(source: text) -> SdnPresentationSpec:
+    """Parse an optional Section 3 `presentation:` block from .ui.sdn source."""
+    parse_presentation_spec_from_entries(st_parse_to_flat(source))
+
+@allow(primitive_api)  # reason: touch/rtl booleans match HeaderSpec construction
+pub fn build_header_spec_from_presentation(
+    root: WidgetNode,
+    pres: SdnPresentationSpec,
+    title: text = "",
+    touch: bool = false,
+    rtl: bool = false,
+    platform: text = "linux"
+) -> Result<HeaderSpec, text>:
+    """Resolve presentation.header references against root once, rejecting duplicate
+    ownership or dangling widget IDs, and compile to a typed HeaderSpec."""
+    if pres.duplicate_error != "":
+        return Err(pres.duplicate_error)
+    val min_t = header_min_target_px(touch, platform)
+    var items: [HeaderItem] = []
+
+    if pres.header_tabs_id != "":
+        val found = root.find_by_id(pres.header_tabs_id)
+        match found:
+            case Some(node):
+                val lbl = if node.get_prop("label") != "": node.get_prop("label") else: "Tabs"
+                items.push(HeaderItem(
+                    id: node.id,
+                    slot: HeaderSlot.DocumentTabs,
+                    label: lbl,
+                    action: if node.get_prop("action") != "": node.get_prop("action") else: "tabs.switch",
+                    preferred_width: 240,
+                    min_width: min_t,
+                    compact_width: min_t,
+                    priority: 90,
+                    collapsible: true,
+                    interactive: true,
+                    disabled: node.get_prop("disabled") == "true",
+                    focused: false,
+                    aria_label: lbl
+                ))
+            case None:
+                return Err("missing presentation.header.tabs widget: {pres.header_tabs_id}")
+
+    if pres.header_search_id != "":
+        val found = root.find_by_id(pres.header_search_id)
+        match found:
+            case Some(node):
+                val lbl = if node.get_prop("placeholder") != "": node.get_prop("placeholder") elif node.get_prop("label") != "": node.get_prop("label") else: "Find"
+                items.push(HeaderItem(
+                    id: node.id,
+                    slot: HeaderSlot.FlexibleField,
+                    label: lbl,
+                    action: if node.get_prop("action") != "": node.get_prop("action") else: "find.focus",
+                    preferred_width: 224,
+                    min_width: min_t,
+                    compact_width: min_t,
+                    priority: 70,
+                    collapsible: true,
+                    interactive: true,
+                    disabled: node.get_prop("disabled") == "true",
+                    focused: false,
+                    aria_label: lbl
+                ))
+            case None:
+                return Err("missing presentation.header.search widget: {pres.header_search_id}")
+
+    for aid in pres.header_action_ids:
+        val found = root.find_by_id(aid)
+        match found:
+            case Some(node):
+                val lbl = if node.get_prop("label") != "": node.get_prop("label") else: aid
+                val act = if node.get_prop("action") != "": node.get_prop("action") else: aid
+                items.push(HeaderItem(
+                    id: node.id,
+                    slot: HeaderSlot.TrailingAction,
+                    label: lbl,
+                    action: act,
+                    preferred_width: min_t,
+                    min_width: min_t,
+                    compact_width: min_t,
+                    priority: 80,
+                    collapsible: true,
+                    interactive: true,
+                    disabled: node.get_prop("disabled") == "true",
+                    focused: false,
+                    aria_label: lbl
+                ))
+            case None:
+                return Err("missing presentation.header.actions widget: {aid}")
+
+    Ok(HeaderSpec(
+        title: title,
+        items: items,
+        edge_pad: 8,
+        item_gap: 8,
+        min_drag_width: 64,
+        touch: touch,
+        rtl: rtl,
+        platform: platform
+    ))
+
+# =========================================================================
 # Public API
 # =========================================================================
 
-fn build_tree_from_source(source: text) -> Result<UITree, text>:
-    """Parse SDN source text and build a UITree."""
-    return Ok(build_tree_from_source_unchecked(source))
-
-fn build_tree_from_source_unchecked(source: text) -> UITree:
-    """Parse SDN source text and build a UITree without a Result wrapper."""
-    val entries = st_parse_to_flat(source)
+fn _build_tree_from_entries(entries: [STFlatEntry], pres: SdnPresentationSpec) -> UITree:
     val title = st_flat_get(entries, "app.title")
     val theme = st_flat_get(entries, "app.theme")
-    val root = build_widget_node(entries, "layout", 0)
+    var root = build_widget_node(entries, "layout", 0)
+    if pres.present:
+        if pres.list_id != "":
+            root = root.set_prop("presentation_list_id", pres.list_id)
+        if pres.detail_id != "":
+            root = root.set_prop("presentation_detail_id", pres.detail_id)
+        if pres.header_tabs_id != "":
+            root = root.set_prop("presentation_header_tabs_id", pres.header_tabs_id)
+        if pres.header_search_id != "":
+            root = root.set_prop("presentation_header_search_id", pres.header_search_id)
+        if pres.header_action_ids.len() > 0:
+            root = root.set_prop("presentation_header_action_ids", pres.header_action_ids.join(","))
     var tree = UITree.new(root)
     if title != "":
         tree = tree.with_title(title)
     if theme != "":
         tree = tree.with_theme(theme)
     return tree
+
+fn build_tree_from_source(source: text) -> Result<UITree, text>:
+    """Parse SDN source text and build a UITree, validating any optional `presentation:` block."""
+    val entries = st_parse_to_flat(source)
+    val pres = parse_presentation_spec_from_entries(entries)
+    if pres.duplicate_error != "":
+        return Err(pres.duplicate_error)
+    return Ok(_build_tree_from_entries(entries, pres))
+
+fn build_tree_from_source_unchecked(source: text) -> UITree:
+    """Parse SDN source text and build a UITree without a Result wrapper."""
+    val entries = st_parse_to_flat(source)
+    val pres = parse_presentation_spec_from_entries(entries)
+    return _build_tree_from_entries(entries, pres)
 
 # =========================================================================
 # Internal: Recursive Widget Builder
@@ -212,12 +391,19 @@ fn build_widget_node(entries: [STFlatEntry], path: text, depth: i64) -> WidgetNo
     """Recursively build a WidgetNode from flat SDN entries."""
     val wtype = st_flat_get(entries, path + ".type")
     val wid = st_flat_get(entries, path + ".id")
-    val kind = if wtype != "": wtype else: "panel"
+    val kind = if wtype != "":
+        wtype
+    elif path.contains(".items."):
+        "text"
+    else:
+        "panel"
     var node_id = wid
     if node_id == "":
         val id_base = "" + path
         node_id = id_base.replace(".", "_")
     var node = WidgetNode.new(node_id, kind)
+    if depth > _ST_MAX_DEPTH:
+        return node
 
     # Set layout for container types
     if kind == "vbox" or kind == "":
@@ -344,6 +530,11 @@ fn build_widget_node(entries: [STFlatEntry], path: text, depth: i64) -> WidgetNo
     val scroll_off = st_flat_get(entries, path + ".scroll_offset")
     if scroll_off != "":
         node = node.set_prop("scroll_offset", scroll_off)
+    val more = ["variant", "message", "status", "subtitle", "on", "level", "large_title", "show_cancel", "filter_text", "sort_column", "sort_dir", "icon-id"]
+    for name in more:
+        val given = st_flat_get(entries, "{path}.{name}")
+        if given != "":
+            node = node.set_prop(name, given)
 
     # Build children recursively (check both "children" and "items" paths)
     var child_keys = st_flat_child_keys(entries, path + ".children")

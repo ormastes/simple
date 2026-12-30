@@ -7,7 +7,7 @@ filesystem. See `README.md` for the primary vs secondary channel rule.
 - **Owning design doc:** `doc/05_design/nvfs_design.md`
 - **Upfront contributions (primary channel):**
   - `doc/05_design/nvfs/from_simple_db.md`
-  - `doc/05_design/nvfs/svllm_requirements.md`
+  - `doc/05_design/os/nvfs/slang_requirements.md`
 
 ## Schema
 

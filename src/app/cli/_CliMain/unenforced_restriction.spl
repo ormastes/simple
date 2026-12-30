@@ -1,0 +1,67 @@
+# Restriction options the Rust seed enforces (driver/src/cli/sandbox.rs) and
+# this CLI cannot. An accepted and ignored restriction runs the program
+# unrestricted, so the dispatcher refuses the command line instead
+# (cli_unenforced_restriction_options_2026-12-24). This is the one list.
+
+# The option's name when `arg` is a restriction option (`--opt` or
+# `--opt=value`), else "".
+# reason: classifies one raw argv word
+@allow(primitive_api)
+pub fn cli_restriction_option_name_v1(arg: text) -> text:
+    for name in ["--sandbox", "--no-network", "--time-limit", "--memory-limit", "--fd-limit", "--thread-limit",
+            "--network-allow", "--network-block", "--read-only", "--read-write"]:
+        if arg == name or arg.starts_with(name + "="): return name
+    ""
+
+# True when the option's value is the next argument.
+# reason: classifies one raw argv word
+@allow(primitive_api)
+pub fn cli_restriction_option_takes_value_v1(arg: text) -> bool:
+    arg != "--sandbox" and arg != "--no-network" and cli_restriction_option_name_v1(arg) == arg
+
+# Registered commands that run a user's program (`cs`: agent programs) and would drop the option; the
+# others own their options. `process spawn`, `task-daemon submit` and
+# `workspace run` are not here: the words after the program name are that
+# program's arguments, and `docker run --read-only` must stay possible.
+fn _program_route_command_v1(command: text) -> bool:
+    ["run", "test", "test-daemon", "watch", "watch-daemon", "smf-run", "repl", "debug", "dap", "record",
+        "jupyter-kernel", "leak-check", "js", "spy", "mem", "game", "spm", "qemu", "t32", "optimize", "cs"].contains(command)
+
+# True when `option`, at position `at` of a command line that starts with
+# `command`, takes the next word as its value. Only these can turn a `--` into
+# a value; after any other word it separates the program's arguments.
+fn _option_takes_next_word_v1(command: text, option: text, at: i64) -> bool:
+    if command == "run": return option == "--link" or (option == "--mode" and at == 1)
+    if command == "spy": return option.starts_with("--") and not option.contains("=")
+    if command == "mem": return ["-o", "--output", "--profile", "--sanitize", "--backend"].contains(option)
+    not _program_route_command_v1(command) and (option == "--link" or option == "--target")
+
+# First restriction option before `--`, or "". Arguments after `--` belong to
+# the program. `first_is_command`: args[0] names a registered command. Such a
+# command owns its options unless it starts a user program; with anything
+# else first (an option, a script) the whole line up to `--` is checked.
+# The dispatcher asks restriction_gate.spl, which finds args[0] behind the
+# global options.
+# reason: classifies raw argv text; the result is the option name for the error message
+@allow(primitive_api)
+pub fn cli_unenforced_restriction_option_v1(args: [text], first_is_command: bool) -> text:
+    if first_is_command and args.len() > 0 and not _program_route_command_v1(args[0]): return ""
+    var i = 0
+    val is_cs = first_is_command and args.len() > 0 and args[0] == "cs"
+    while i < args.len():
+        # What follows goes to a running cs, whose /launch hands it to the agent
+        # program. cs has no `--`: it skips the word and reads on.
+        if is_cs and ["--ctl", "--monitor", "--screen"].contains(args[i].split("=")[0]): return ""
+        if args[i] == "--" and not is_cs and not (i > 0 and _option_takes_next_word_v1(args[0], args[i - 1], i - 1)): return ""
+        val option = cli_restriction_option_name_v1(args[i])
+        if option != "": return option
+        i = i + 1
+    ""
+
+# reason: renders the option name into the one diagnostic line
+@allow(primitive_api)
+pub fn cli_unenforced_restriction_error_v1(option: text) -> text:
+    "error: {option} is not enforced by this binary; refusing to run the program unrestricted. Use operating system restrictions, or pass program arguments after `--`."
+
+export cli_restriction_option_name_v1, cli_restriction_option_takes_value_v1
+export cli_unenforced_restriction_option_v1, cli_unenforced_restriction_error_v1

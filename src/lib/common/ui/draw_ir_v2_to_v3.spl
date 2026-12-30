@@ -364,7 +364,7 @@ fn _v2v3_text_run_for(b: _V2V3Builder, cmd: DrawIrCommand) -> (_V2V3Builder, u32
         font_size_milli = (font_size_str.to_i64() * 1000).to_i32()
     _v2v3_text_run(bb, glyph_start, glyph_count, font_resource_id, font_size_milli, cmd.x, cmd.y, cmd.color)
 
-fn _v2v3_adapt_command(b: _V2V3Builder, cmd: DrawIrCommand, batch_group_id: u32) -> _V2V3Builder:
+fn _v2v3_adapt_command(b: _V2V3Builder, cmd: DrawIrCommand, batch_group_id: u32, batch_cmd_ids: [text]) -> _V2V3Builder:
     # This packed adapter is integer-only. Never use the v2 placeholder fields
     # of a v3 fractional command as if they were authoritative geometry.
     if cmd.fractional_geometry.is_some():
@@ -385,7 +385,12 @@ fn _v2v3_adapt_command(b: _V2V3Builder, cmd: DrawIrCommand, batch_group_id: u32)
     # observed-safe guard (a genuinely assigned parent id measures its real
     # positive length; see the "in-batch v2 GROUP command" unit spec case).
     # Filed: doc/08_tracking/bug/defaulted_text_field_len_negative_one_in_for_loop_2026-08-06.md
-    if cmd.parent_id.len() > 0:
+    #
+    # Only link to an in-batch command that was ALREADY emitted earlier in this
+    # batch (and not self-referential); batch/surface roots such as a window id,
+    # "desktop", "wm-chrome", or "document#root" map to `batch_group_id` so the
+    # command inherits the batch's embedding transform/clip/opacity.
+    if cmd.parent_id.len() > 0 and cmd.parent_id != cmd.component_id and _v2v3_find_text(batch_cmd_ids, cmd.parent_id) >= 0:
         val p_res = _v2v3_id_of(bb, "cmd:{cmd.parent_id}")
         bb = p_res.0
         parent_id = p_res.1
@@ -512,8 +517,11 @@ fn _v2v3_adapt_batch(b: _V2V3Builder, batch: DrawIrBatch) -> _V2V3Builder:
     )
     bb = _v2v3_push_command(bb, group_cmd)
 
+    var batch_cmd_ids: [text] = []
     for cmd in batch.commands:
-        bb = _v2v3_adapt_command(bb, cmd, group_id)
+        bb = _v2v3_adapt_command(bb, cmd, group_id, batch_cmd_ids)
+        if cmd.component_id.len() > 0:
+            batch_cmd_ids.push(cmd.component_id)
     bb
 
 # ---------------------------------------------------------------------------

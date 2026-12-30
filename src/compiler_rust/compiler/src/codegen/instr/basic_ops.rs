@@ -74,6 +74,51 @@ pub fn compile_cast<M: Module>(
         return Ok(());
     }
 
+    // `text as bool`: non-empty is true, empty is false (bool_cast::from_str).
+    // Bug: doc/08_tracking/bug/db/seed_jit_cast_to_bool_of_text_and_float_wrong_2026-12-24.sdn
+    if from_ty == TypeId::STRING && to_ty == TypeId::BOOL {
+        let len_val = super::helpers::call_runtime_1(ctx, builder, "rt_string_len", src_val);
+        let zero = builder.ins().iconst(types::I64, 0);
+        let non_empty = builder.ins().icmp(
+            cranelift_codegen::ir::condcodes::IntCC::SignedGreaterThan,
+            len_val,
+            zero,
+        );
+        ctx.vreg_values.insert(dest, non_empty);
+        return Ok(());
+    }
+
+    // `f32`/`f64 as bool`: non-zero is true, zero is false (bool_cast::from_float).
+    // Cross-block/call floats can arrive as i64 bit patterns of the promoted f64.
+    // Bug: doc/08_tracking/bug/db/seed_jit_cast_to_bool_of_text_and_float_wrong_2026-12-24.sdn
+    if to_ty == TypeId::BOOL
+        && (from_ty == TypeId::F32
+            || from_ty == TypeId::F64
+            || matches!(builder.func.dfg.value_type(src_val), types::F32 | types::F64))
+    {
+        let src_clif_ty = builder.func.dfg.value_type(src_val);
+        let fval = if src_clif_ty == types::I64 {
+            builder.ins().bitcast(types::F64, MemFlags::new(), src_val)
+        } else if src_clif_ty == types::I32 && from_ty == TypeId::F32 {
+            builder.ins().bitcast(types::F32, MemFlags::new(), src_val)
+        } else {
+            src_val
+        };
+        let fval_ty = builder.func.dfg.value_type(fval);
+        if fval_ty.is_float() {
+            let zero_f = if fval_ty == types::F32 {
+                builder.ins().f32const(0.0)
+            } else {
+                builder.ins().f64const(0.0)
+            };
+            let non_zero = builder
+                .ins()
+                .fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, fval, zero_f);
+            ctx.vreg_values.insert(dest, non_zero);
+            return Ok(());
+        }
+    }
+
     if runtime_integer_cast_requires_decode(from_ty, to_ty) {
         match to_ty {
             TypeId::I8
@@ -139,30 +184,16 @@ pub fn compile_cast<M: Module>(
     let from_signed = matches!(from_ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64);
 
     let val = if from_ty == TypeId::STRING && is_to_float {
-        let string_len_id = ctx.runtime_funcs["rt_string_len"];
-        let string_len_ref = ctx.module.declare_func_in_func(string_len_id, builder.func);
-        let len_call = adapted_call(builder, string_len_ref, &[src_val]);
-        let len_val = builder.inst_results(len_call)[0];
-
-        let string_data_id = ctx.runtime_funcs["rt_string_data"];
-        let string_data_ref = ctx.module.declare_func_in_func(string_data_id, builder.func);
-        let data_call = adapted_call(builder, string_data_ref, &[src_val]);
-        let data_ptr = builder.inst_results(data_call)[0];
-
-        let zero = builder.ins().iconst(types::I64, 0);
-        let has_data = builder.ins().icmp(
-            cranelift_codegen::ir::condcodes::IntCC::SignedGreaterThan,
-            len_val,
-            zero,
-        );
-        let first_byte = builder.ins().load(types::I8, MemFlags::new(), data_ptr, 0);
-        let widened_first_byte = builder.ins().uextend(types::I64, first_byte);
-        let code_i64 = builder.ins().select(has_data, widened_first_byte, zero);
-
+        // Text cannot be cast to a float; report the interpreter's type error
+        // instead of reading the first byte.
+        // Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
+        let bits = builder.ins().iconst(types::I64, if to_ty == TypeId::F32 { 32 } else { 64 });
+        let boxed = super::helpers::call_runtime_2(ctx, builder, "rt_any_cast_float_checked", src_val, bits);
+        let fval = super::helpers::call_runtime_1(ctx, builder, "rt_value_as_float", boxed);
         if to_ty == TypeId::F32 {
-            builder.ins().fcvt_from_uint(types::F32, code_i64)
+            builder.ins().fdemote(types::F32, fval)
         } else {
-            builder.ins().fcvt_from_uint(types::F64, code_i64)
+            fval
         }
     } else if is_from_float && !is_to_float {
         // Float to int conversion. The HIR `from` type can disagree with the
@@ -249,21 +280,20 @@ pub fn compile_cast<M: Module>(
         let src_ty = builder.func.dfg.value_type(src_val);
         if src_ty == target_ty {
             src_val
-        } else {
-            match target_ty {
-                types::I8 | types::I16 | types::I32 => builder.ins().ireduce(target_ty, src_val),
-                types::I64 => match src_ty {
-                    types::I8 | types::I16 | types::I32 => {
-                        if from_signed {
-                            builder.ins().sextend(types::I64, src_val)
-                        } else {
-                            builder.ins().uextend(types::I64, src_val)
-                        }
-                    }
-                    _ => src_val,
-                },
-                _ => src_val,
+        } else if src_ty.is_int() {
+            if target_ty.bits() < src_ty.bits() {
+                builder.ins().ireduce(target_ty, src_val)
+            } else if target_ty.bits() > src_ty.bits() {
+                if from_signed {
+                    builder.ins().sextend(target_ty, src_val)
+                } else {
+                    builder.ins().uextend(target_ty, src_val)
+                }
+            } else {
+                src_val
             }
+        } else {
+            src_val
         }
     } else {
         // Default: just copy the value
@@ -390,7 +420,60 @@ pub fn compile_unary_op<M: Module>(
                 }
             }
         }
-        UnaryOp::BitNot => builder.ins().bnot(val),
+        UnaryOp::BitNot => {
+            let inverted = builder.ins().bnot(val);
+            match ctx.vreg_types.get(&operand).copied() {
+                Some(TypeId::U8) => {
+                    let narrowed = if val_type.bits() > 8 {
+                        builder.ins().ireduce(types::I8, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().uextend(types::I64, narrowed)
+                }
+                Some(TypeId::U16) => {
+                    let narrowed = if val_type.bits() > 16 {
+                        builder.ins().ireduce(types::I16, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().uextend(types::I64, narrowed)
+                }
+                Some(TypeId::U32) => {
+                    let narrowed = if val_type.bits() > 32 {
+                        builder.ins().ireduce(types::I32, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().uextend(types::I64, narrowed)
+                }
+                Some(TypeId::I8) => {
+                    let narrowed = if val_type.bits() > 8 {
+                        builder.ins().ireduce(types::I8, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().sextend(types::I64, narrowed)
+                }
+                Some(TypeId::I16) => {
+                    let narrowed = if val_type.bits() > 16 {
+                        builder.ins().ireduce(types::I16, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().sextend(types::I64, narrowed)
+                }
+                Some(TypeId::I32) => {
+                    let narrowed = if val_type.bits() > 32 {
+                        builder.ins().ireduce(types::I32, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().sextend(types::I64, narrowed)
+                }
+                _ => inverted,
+            }
+        }
     };
     ctx.vreg_values.insert(dest, result);
     Ok(())

@@ -1,0 +1,54 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/env.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: valid scalar, optional, generic, and untyped places still work
+
+Companion prevention spec for `interpreter_list_element_unchecked_at_typed_place_2026-12-24`.
+Ensures scalar checking at typed bindings, parameters, fields, assignments, and
+compound assignments never rejects matching scalar kinds, generic parameters,
+optional places, untyped bindings, or float widening from integer values.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn tp_prev_run(source: text) -> text:
+    val ast = parse_full_frontend(source, "tp_prev.spl", "tp_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("tp_prev.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "ok:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "ok:{n}"
+        case Ok(_): "ok:other"
+        case Err(e): "err:" + e.message
+
+describe "Typed scalar place checks preserve valid programs":
+    it "accepts matching scalar elements across bindings, params, fields, and assignments":
+        step("All matching i64, bool, and f64 elements pass")
+        val src = "struct Pt:\n    x: i64\n    b: bool\n    f: f64\nclass Acc:\n    total: i64\nfn add_i(x: i64, y: i64) -> i64:\n    x + y\nfn check_b(b: bool) -> bool:\n    b\nfn run(ints: list, bools: list, floats: list) -> text:\n    val a: i64 = ints[0]\n    val flag: bool = bools[0]\n    val r: f64 = floats[0]\n    val p = Pt(x: ints[1], b: bools[0], f: floats[0])\n    val acc = Acc(total: 0)\n    var s = 0\n    for e in ints:\n        s += e\n        acc.total += e\n    var s2 = 0\n    s2 = ints[0]\n    s2 = s2 + ints[1]\n    val c = add_i(a, p.x)\n    val fb = check_b(flag)\n    \"\{c\}:\{s\}:\{acc.total\}:\{s2\}:\{fb\}:\{r\}\"\nfn main() -> text:\n    run([3, 4], [true], [2.5])\n"
+        expect(tp_prev_run(src)).to_equal("ok:7:7:7:7:true:2.5")
+
+    it "preserves generic parameters, optional places, and untyped bindings":
+        step("Generic <T>, i64?, nil-initialized var, and untyped list element var keep working")
+        val src = "fn id<T>(x: T) -> T:\n    x\nfn run(d: list) -> text:\n    val g1 = id(true)\n    val g2 = id(42)\n    val m: i64? = d[0]\n    var opt_v: i64? = 5\n    opt_v = nil\n    var dyn = nil\n    dyn = 9\n    var any_el = d[1]\n    any_el = \"ok\"\n    \"\{g1\}:\{g2\}:\{m.is_none()\}:\{opt_v.is_none()\}:\{dyn\}:\{any_el\}\"\nfn main() -> text:\n    run([nil, 12])\n"
+        expect(tp_prev_run(src)).to_equal("ok:true:42:true:true:9:ok")
+
+    it "preserves float widening from integer in f64 places":
+        step("An integer in an f64 binding, parameter, or field widens to float")
+        val src = "struct FBox:\n    v: f64\nfn take_f(x: f64) -> f64:\n    x\nfn run(d: list) -> text:\n    val a: f64 = d[0]\n    val b = take_f(d[0])\n    val box = FBox(v: d[0])\n    var s = 0.0\n    s += d[0]\n    \"\{a\}:\{b\}:\{box.v\}:\{s\}\"\nfn main() -> text:\n    run([3])\n"
+        expect(tp_prev_run(src)).to_equal("ok:3.0:3.0:3.0:3.0")

@@ -129,7 +129,7 @@ fn _sample_dispatch_plan(root: text) -> UnitOffloadDispatchPlanV1:
     unit_offload_dispatch_plan_new_v1(
         manifest, "{root}/unit_inventory_manifest.sdn",
         "generic", "checked", sha256_text("flags"),
-        true, 4096, [])
+        true, 4096, None)
 
 fn _make_signed_attempt(
     u: UnitOffloadDispatchUnitV1,
@@ -310,6 +310,16 @@ describe "BuildRunner mixed CAS hit + signed remote offload + tampered rejection
         # Seed u3 in CAS before dispatch
         val _s3 = unit_offload_cas_store_v1(cas_root, plan.units[3].action_digest, _elf_bytes(33, 96)).unwrap()
 
+        val sample_att = _make_signed_attempt(plan.units[0], plan, _elf_bytes(10, 96), false)
+        val sample_auth = sample_att.auth.unwrap()
+        val good_trust = RemoteUnitOffloadTrustRootV1(
+            issuer: sample_auth.issuer,
+            approver: sample_auth.approver,
+            host_key: sample_auth.host_key,
+            policy_revision: sample_auth.policy_revision,
+            revocation_epoch: sample_auth.revocation_epoch,
+            session_generation: sample_auth.session_generation)
+
         val outcome = unit_offload_execute_dispatch_plan_v1(
             plan, cas_root, "{root}/spool", 4, 2, true,
             fn(u: UnitOffloadDispatchUnitV1, p: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
@@ -317,6 +327,8 @@ describe "BuildRunner mixed CAS hit + signed remote offload + tampered rejection
                     return _make_signed_attempt(u, p, _elf_bytes(10, 96), false)
                 # Tamper Ed25519 signature for app.u2
                 _make_signed_attempt(u, p, _elf_bytes(20, 96), true)
+            ,
+            Some(good_trust)
         )
         expect(outcome.ok).to_be(true)
         expect(outcome.local_slots).to_be_greater_than(0)
@@ -350,11 +362,22 @@ describe "BuildRunner mixed CAS hit + signed remote offload + tampered rejection
             fn(u: UnitOffloadDispatchUnitV1, p: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
                 # Always return a valid signed attempt for units[0], even when asked for u2/u3
                 _make_signed_attempt(p.units[0], p, _elf_bytes(10, 96), false)
+            ,
+            Some(good_trust)
         )
         expect(sub_outcome.receipt.verified_unit_ids).to_equal(["app.u0"])
         expect(sub_outcome.receipt.fallback_unit_ids).to_equal(["app.u2", "app.u3"])
         expect(unit_offload_cas_lookup_v1(cas_sub, plan.units[2].action_digest).hit).to_be(false)
         expect(unit_offload_cas_lookup_v1(cas_sub, plan.units[3].action_digest).hit).to_be(false)
+
+        step("missing trust root fails closed without accepting self-signed bundles")
+        val cas_notrust = "{root}/cas_notrust"
+        val notrust_outcome = unit_offload_execute_dispatch_plan_v1(
+            plan, cas_notrust, "{root}/spool_notrust", 4, 2, true,
+            fn(u: UnitOffloadDispatchUnitV1, p: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
+                _make_signed_attempt(u, p, _elf_bytes(10, 96), false))
+        expect(notrust_outcome.receipt.remote_offload_verified).to_equal(0)
+        expect(notrust_outcome.receipt.remote_local_fallback_count).to_equal(3)
 
         step("parent-owned trust root rejects untrusted host_key")
         val cas_trust = "{root}/cas_trust"

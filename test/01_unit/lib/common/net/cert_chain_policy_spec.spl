@@ -1,0 +1,382 @@
+# std.common.net.cert_chain_policy: which certificate chain a peer may present. One case per rule,
+# with chains that are right except for the point the case names. Those are built here
+# with a stand-in for keys and signatures: 32 equal bytes, checked by same_key. Real
+# signatures are in the chains made by openssl 3.0: root, intermediate with path length
+# 0, server certificate for a.example, *.wild.example, 192.0.2.7 and 2001:db8::7.
+
+use std.spec
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.crypto.ecdsa_p256.{ecdsa_p256_verify}
+use std.common.crypto.signature_sffi.{rsa_pss_sha256_verify_checked}
+use std.cert.x509_typed.{X509Cert, X509DerField, x509_der_fields}
+use std.common.net.cert_chain_policy.{CertRole, cert_chain_check}
+
+val ED25519_ROOT = "3082015530820107a00302010202145decaafefb40af813b08335ae183de126d5b5aeb300506032b657030173115301306035504030c0c6564323535313920726f6f743020170d3236313232333036313131375a180f32313236313132393036313131375a30173115301306035504030c0c6564323535313920726f6f74302a300506032b6570032100d50229360012eb4c0f9f5e2cafd39c1b17ac09af0d2ded26b139fe4f292dafa5a3633061301d0603551d0e0416041497ced41563b7739783f4f86b5ff838ad425e4a39301f0603551d2304183016801497ced41563b7739783f4f86b5ff838ad425e4a39300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020204300506032b65700341001787e38d42e8b43089403670b9cbbb944fa90e937558064864e8609563786a501e7a196679f731da18d721a427b679c66649c4b42bc6dd1102cc003d793d370a"
+val ED25519_MIDDLE = "3082015a3082010ca00302010202145fa99fae8b47c83f2f71a5f6121dfd69a7322233300506032b657030173115301306035504030c0c6564323535313920726f6f743020170d3236313232333036313131375a180f32313236313132393036313131375a30193117301506035504030c0e65643235353139206d6964646c65302a300506032b6570032100b368683f3e52da9094692d26dadb7cb5597dcdd74ce6781775e529a56d99c167a366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020106301d0603551d0e0416041403f3da4f12362f8ec65fa826f99d8628b3c8564f301f0603551d2304183016801497ced41563b7739783f4f86b5ff838ad425e4a39300506032b6570034100e1edc2939290c67d1787457e3eef26960659a81b4d71c37db82c044dadcd69902a7adc5baee1c605b60d4231aadfb36e888fde38fbc2c5ea12afeefc57517705"
+val ED25519_LEAF = "308201a93082015ba00302010202143f21b98dbd9bb50493ee8be6845fc814243b8b25300506032b657030193117301506035504030c0e65643235353139206d6964646c653020170d3236313232333036313131375a180f32313236313132393036313131375a30173115301306035504030c0c65643235353139206c656166302a300506032b657003210032fe7781ffa0309393c72c8fb53a06a12a919597e50b9d38025043dabca3ebb0a381b43081b1300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301303c0603551d11043530338209612e6578616d706c65820e2a2e77696c642e6578616d706c658704c0000207871020010db8000000000000000000000007301d0603551d0e04160414fb343cff62aee55b00df52eb9ed8b3f370927198301f0603551d2304183016801403f3da4f12362f8ec65fa826f99d8628b3c8564f300506032b6570034100f8bb1e7ea35807758bd47dd8868fcecac9336c2357dc155309574dab20c54c17b405d3aaf2a94d0da496dd826129336f5b176aa539a52bf9ffda13e28fa94607"
+val P256_ROOT = "3082018f30820135a0030201020214138bb3b8ba7f4b27ca8028a84407e120af28a4c2300a06082a8648ce3d04030230143112301006035504030c097032353620726f6f743020170d3236313232333036313131375a180f32313236313132393036313131375a30143112301006035504030c097032353620726f6f743059301306072a8648ce3d020106082a8648ce3d03010703420004bd07481fbf45d565f0e2b73c6e982acfbbc512fc57ad26d25afb1e478c8bcd93807ab4078add78e50e7c8e5e820ed0e03da5574dc847c3df521c314f676e1c1ba3633061301d0603551d0e04160414683142d0b8b74a5fa7eadbf9898f1d092fc01d15301f0603551d23041830168014683142d0b8b74a5fa7eadbf9898f1d092fc01d15300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020204300a06082a8648ce3d0403020348003045022100f76b4005148121e138e7ec3791e75bf3f6ceca3b5af2dc924f2db4abbf8037ca0220222a90f99f74bf0e85305761af7bd9e653cf9920470859c45714f33179f1f4ba"
+val P256_MIDDLE = "308201943082013aa0030201020214362c7279f00bba1d201d6683834b65666830c929300a06082a8648ce3d04030230143112301006035504030c097032353620726f6f743020170d3236313232333036313131375a180f32313236313132393036313131375a30163114301206035504030c0b70323536206d6964646c653059301306072a8648ce3d020106082a8648ce3d030107034200048e385ede533d43d8580a33e30d81c464977b5298e950f970c572b84d53bc512a401034c6722131ce3c1c8c25bbe0a0557f5ece53238f56bc424f0de3eac6f2e0a366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020106301d0603551d0e041604147fceb21180bddf922346bcfe7068c6e6d48ed9cc301f0603551d23041830168014683142d0b8b74a5fa7eadbf9898f1d092fc01d15300a06082a8648ce3d04030203480030450220604222a6c91d14c3d587a4f44f092c339480a80486677bc09bef8a57ab373ac1022100c9a268e197be600127529f552a02b5b8fecd7de727228f5e1d76a5917aa06c9d"
+val P256_LEAF = "308201e430820189a00302010202144780a5c557609884d1d4ff9bf46d970f2205bd83300a06082a8648ce3d04030230163114301206035504030c0b70323536206d6964646c653020170d3236313232333036313131375a180f32313236313132393036313131375a30143112301006035504030c0970323536206c6561663059301306072a8648ce3d020106082a8648ce3d03010703420004934c88842fa1771cd86aa89d2445e0eb0fce550160749a1c67050b63b245270eef865cc96ddf5916dbca0c01b436df4014b53d0c66946e90d45117d67c38c48ea381b43081b1300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301303c0603551d11043530338209612e6578616d706c65820e2a2e77696c642e6578616d706c658704c0000207871020010db8000000000000000000000007301d0603551d0e04160414b0282815c1f96e3d49769b5b8570389e5e145028301f0603551d230418301680147fceb21180bddf922346bcfe7068c6e6d48ed9cc300a06082a8648ce3d0403020349003046022100fe0089c404df0ea7db71ac816651635dc99936fd5ef535d1c65aa7e3b8ac3e4f022100fbcec195f3dc7272c5c3f1067a4ffa229ca18045991a2d66f52565c49f0f5cc6"
+val RSAPSS_ROOT = "308203873082023ba003020102021437c7332ae239ca24428ea447648c9d682aa3a493304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a20302012030163114301206035504030c0b72736170737320726f6f743020170d3236313232333036313131375a180f32313236313132393036313131375a30163114301206035504030c0b72736170737320726f6f7430820122300d06092a864886f70d01010105000382010f003082010a0282010100ad4f15e24bd96e97762e9072a2f62f3570385c4b179cd4112241830b855687d0fe1737cbd9dcae7e4fb091fab3fd05a5108cac1fb3bc57085f4860a01bcbdadeb8f34b8a137582bfa8f18ceb4991f24b135bf071a94107e333115b3b3de59dbb9f8da4d7ef4dce8cf5c9b782c48956c808138ec435ba481d0b1d37677f40280e92a657e003d35b429d50d8872b292e49a7275b9d399e89d31c0a2d6d468a37c9422dfee3fac342f0f85d3e87bba52e6f9dab6d13970d158be7e471bc1e863275c4b4b3d84247c8112b2cbc6854e966ca23151c51c6ea423c117a68a105e335769af09572f8e7a578cf5d28a2243e2352409f43d1ee024770384fe3ff71f1e6fb0203010001a3633061301d0603551d0e04160414ade9f18efeab0a4b3b1d7be08c3b95e827b45e67301f0603551d23041830168014ade9f18efeab0a4b3b1d7be08c3b95e827b45e67300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020204304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120038201010029de39d548a63db8fac38abd45802635d22edd11810313d1b38e40032567e5f2315a9ea82acce571e73cc3fb11089839b2d74ef91c8e09d66dadfe19a6c47790ee2e064d4a0f861e23dd86ef9ac363e95c243e9f63c870f65ea7083de3cee0e4187a9072d10a2d168baab58bbc7826b0c088cbd11b58edb263d2d30f56ed10355a2775b7351bf2313921386b832f40b9292df02390cfb3354f5b09f3f53211802b4c86824b4ee6f1331a5caa2e70c8a22baf1c74cf30e7af99a1f49f16f5c836367722de89581145b0b30d3dac86996fade2cf8b0862e16c43ccbc7e2e7c7c4ac8cf45c3619888eb8558c5283dc144c9e945560c5c42b728d922cf347bd65555"
+val RSAPSS_MIDDLE = "3082038c30820240a0030201020214194aeb66ea6a6112c0f073041535be105a0e8fd3304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a20302012030163114301206035504030c0b72736170737320726f6f743020170d3236313232333036313131375a180f32313236313132393036313131375a30183116301406035504030c0d727361707373206d6964646c6530820122300d06092a864886f70d01010105000382010f003082010a0282010100bd60e47f2336bc31680c6855791e7ed32d9ee9c8bbb871076e48bc9b016be7e1a622374e60b1c735254d2529478c97cc062d99b2132515bdab0a1f954097a4087a0ba73a20acac900d863c655cfe08f8170c6885d9b0681d190485bccc7b89bf67aafdf67396bf51cee641cff5d2a0fbd8a427e1a35232abc686788ddf02dbc4ac71d214a026a28304ff73a662ec2db64fbb06f8eeb1c46721214497d90dc4d9bc55cb3d2dfb4491d30f78a42a78fc06e44bff099cba264b8f265641f9faed67867a1838463ebb90e64f532eb5f9e784044ceabf1967faba6ae505f2e83957122ba1a33e2674ee47d6cf35aec1bddddb773b33f8e8201e2abf5f32d3e053e0270203010001a366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020106301d0603551d0e04160414c1f8a7d0b1fe9342e03fad746422f6579d39a1e1301f0603551d23041830168014ade9f18efeab0a4b3b1d7be08c3b95e827b45e67304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a2030201200382010100aaccb84c98d5014b759caa9f46b3a7da095ec8684bd290f17801a91d46428a18d491d14e9c4c968366ef076dfc79ec6f9dcb260a0b3a8a5f86e3265fb6823d2231baf04a08e22eecad01b80d87a163a67b0e2adffa11693bc84a17c49bad67b31be4feb8c6e4021591390815d298c20f249a4c63b47fe3867dde2961fcbed088bf24ddbb74ade2d8bedca345c1e434a66078da1fca994b64899d82d61a7849f6abb32ac9b4b14012c91a5e7048651388ad1b500b17d532b12d1e9883d990343ede823e8951b29f1bb2ae1b8a85c7e5fae0f889f52a511f62629161a574c862084d66389e3c88bf08fbd5944ea01b0dab29ad6a99cbd9287e6061a125aece2b73"
+val RSAPSS_LEAF = "308203db3082028fa00302010202147cb309803e331825e80db8515810d69d96426e77304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a20302012030183116301406035504030c0d727361707373206d6964646c653020170d3236313232333036313131375a180f32313236313132393036313131375a30163114301206035504030c0b727361707373206c65616630820122300d06092a864886f70d01010105000382010f003082010a0282010100bd5223a987e6eae9fac2dd9cf489672e741f7bbfcef9832dc91a79de0e9801efc76b6366724b1966d93ddbc91d09b49dcc0e56a4ed63c7454fec6bf0d4faac4f2e639468b39d40e9a48a281066a764ff9d848abfcb212e593831d7e0669cbee9fec331014dc0d43548dc9a6fd8b72a3c3b2ec5327ad913c17cf1885fa04e9827431b7835f51c398522541238014f2015a40b13b4d8b1d1222a260ee32d70abd7593ac56eaabc047ca569b1985816d5609beee8c007660bb9f759d4d7270934699505fc5b5d67c4826eaeff385c85871d627ebf0786d5ae0a9fd419f8501ad1fdcb2963aaf7fda0a876fd0a429c5689707c852add0c6fbbecef4cf4db78af4df90203010001a381b43081b1300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301303c0603551d11043530338209612e6578616d706c65820e2a2e77696c642e6578616d706c658704c0000207871020010db8000000000000000000000007301d0603551d0e041604144a0068091507b660cecf637f8ea0d564a90703d5301f0603551d23041830168014c1f8a7d0b1fe9342e03fad746422f6579d39a1e1304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a2030201200382010100b2366e7e3568d256ca2039d2a1625425a907f259dcab735fb8bdca9d116fde5bb029ec740be0b99ac3958cbb871ab01d1b0197fc2e919551e7a74b9d8c19ed86647a3fb6b8d9d98687384412fd7156db3e657943fb7248fc4e4500c36e2059b0986dc392387798e6b05308b839d1a9a7c232dace6df4ace75a8400fdc7cfe7fdf423eb20a8d02211d16484f398a6174d803545e20fa6e7887c7c9a1b7a16315430a79d90f528f1e67e65dc09f4771b2d774c1a6e979bd3731f4bdeb6bea85297eb7d7bd6c1fbd2549254086dde1ab56602a8c42e32105e964fd4d8737ca7724a6f39ea18f0aa5d5c73f334672012510cc94bd9eea369d1c365e2ee588ad0e7d4"
+
+# 2030-01-01
+val NOW = 1893456000
+
+fn der(tag: i64, parts: [[u8]]) -> [u8]:
+    var size = 0
+    for part in parts:
+        size = size + part.len()
+    var out: [u8] = [tag.to_u8()]
+    if size > 255:
+        out.push(0x82u8)
+        out.push((size / 256).to_u8())
+    elif size > 127:
+        out.push(0x81u8)
+    out.push((size % 256).to_u8())
+    for part in parts:
+        for b in part:
+            out.push(b)
+    out
+
+fn ascii(s: text) -> [u8]:
+    var out: [u8] = []
+    for i in 0..s.byte_len():
+        out.push((s.byte_at(i) as i64).to_u8())
+    out
+
+fn unhex(s: text) -> [u8]:
+    var out: [u8] = []
+    var high = 0
+    for i in 0..s.byte_len():
+        val c = s.byte_at(i) as i64
+        val digit = if c > 57: c - 87 else: c - 48
+        if i % 2 == 0:
+            high = digit
+        else:
+            out.push((high * 16 + digit).to_u8())
+    out
+
+fn key_bytes(fill: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..32:
+        out.push(fill.to_u8())
+    out
+
+fn name(cn: text) -> [u8]:
+    der(0x30, [der(0x31, [der(0x30, [[6u8, 3u8, 0x55u8, 4u8, 3u8], der(0x0C, [ascii(cn)])])])])
+
+# Extension 2.5.29.<last>
+fn extension(last: i64, critical: bool, content: [u8]) -> [u8]:
+    val oid: [u8] = [6u8, 3u8, 0x55u8, 0x1Du8, last.to_u8()]
+    if critical:
+        return der(0x30, [oid, [1u8, 1u8, 0xFFu8], der(4, [content])])
+    der(0x30, [oid, der(4, [content])])
+
+fn ca() -> [u8]:
+    extension(19, true, [0x30u8, 3u8, 1u8, 1u8, 0xFFu8])
+
+fn ca_with_path(length: i64) -> [u8]:
+    extension(19, true, [0x30u8, 6u8, 1u8, 1u8, 0xFFu8, 2u8, 1u8, length.to_u8()])
+
+fn usage(bits: i64) -> [u8]:
+    extension(15, true, [3u8, 2u8, 0u8, bits.to_u8()])
+
+# 1 is serverAuth, 2 clientAuth
+fn purpose(last: i64) -> [u8]:
+    extension(37, false, der(0x30, [[6u8, 8u8, 0x2Bu8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, last.to_u8()]]))
+
+fn host(dns: text) -> [u8]:
+    extension(17, false, der(0x30, [der(0x82, [ascii(dns)])]))
+
+# <version> is the whole field, [] for version 1.
+fn certificate_of(version: [u8], issuer: text, subject: text, key: i64, signer: i64, first: text, last: text, extensions: [[u8]]) -> [u8]:
+    val algorithm: [u8] = [0x30u8, 5u8, 6u8, 3u8, 0x2Bu8, 0x65u8, 0x70u8]
+    val validity = der(0x30, [der(0x18, [ascii(first)]), der(0x18, [ascii(last)])])
+    val public_key = der(0x30, [algorithm, der(3, [[0u8], key_bytes(key)])])
+    val signed = der(0x30, [version, [2u8, 1u8, 5u8], algorithm, name(issuer), validity, name(subject), public_key, der(0xA3, [der(0x30, extensions)])])
+    der(0x30, [signed, algorithm, der(3, [[0u8], key_bytes(signer)])])
+
+fn certificate_in(issuer: text, subject: text, key: i64, signer: i64, first: text, last: text, extensions: [[u8]]) -> [u8]:
+    certificate_of([0xA0u8, 3u8, 2u8, 1u8, 2u8], issuer, subject, key, signer, first, last, extensions)
+
+fn certificate(issuer: text, subject: text, key: i64, signer: i64, extensions: [[u8]]) -> [u8]:
+    certificate_in(issuer, subject, key, signer, "20240101000000Z", "20400101000000Z", extensions)
+
+# Keys: 1 root, 40 intermediate, 80 peer.
+fn root(extensions: [[u8]]) -> [u8]:
+    certificate("root", "root", 1, 1, extensions)
+
+# The same key bytes, named as an X25519 key (110) and no longer as Ed25519 (112).
+fn with_x25519_key(cert: [u8]) -> [u8]:
+    var out = cert
+    var found = 0
+    for i in 2..out.len():
+        if out[i - 2] == 0x2Bu8 and out[i - 1] == 0x65u8 and out[i] == 0x70u8:
+            found = found + 1
+            # The signature's algorithm stands before and after the key's.
+            if found == 2:
+                out[i] = 0x6Eu8
+    out
+
+fn middle(extensions: [[u8]]) -> [u8]:
+    certificate("root", "middle", 40, 1, extensions)
+
+fn peer(extensions: [[u8]]) -> [u8]:
+    certificate("root", "peer", 80, 1, extensions)
+
+fn below_middle() -> [u8]:
+    certificate("middle", "peer", 80, 40, [host("a.example")])
+
+# r and s of an ECDSA signature, 32 bytes each.
+fn fixed(signature: [u8]) -> [u8]:
+    var out: [u8] = []
+    val whole = x509_der_fields(signature).unwrap()
+    val numbers = x509_der_fields(whole[0].value).unwrap()
+    for number in numbers:
+        for i in 0..32:
+            val at = number.value.len() - 32 + i
+            out.push(if at < 0: 0u8 else: number.value[at])
+    out
+
+fn signature_ok(child: X509Cert, issuer: X509Cert) -> Result<bool, text>:
+    val key = issuer.spki_alg_oid[issuer.spki_alg_oid.len() - 1]
+    # Ed25519 1.3.101.112
+    if issuer.spki_alg_oid.len() == 4 and key == 112:
+        return Ok(pure_ed25519_verify(issuer.spki_key, child.signed, child.sig_value))
+    # id-ecPublicKey 1.2.840.10045.2.1
+    if issuer.spki_alg_oid.len() == 6 and key == 1:
+        return ecdsa_p256_verify(issuer.spki, child.signed, fixed(child.sig_value))
+    # rsaEncryption 1.2.840.113549.1.1.1
+    if issuer.spki_alg_oid.len() == 7 and key == 1:
+        return rsa_pss_sha256_verify_checked(issuer.spki, child.signed, child.sig_value)
+    Err("unknown key")
+
+fn same_key(child: X509Cert, issuer: X509Cert) -> Result<bool, text>:
+    Ok(child.sig_value[0] == issuer.spki_key[0])
+
+# For cases about something else.
+fn signature_not_asked(child: X509Cert, issuer: X509Cert) -> Result<bool, text>:
+    Ok(true)
+
+fn signature_wrong(child: X509Cert, issuer: X509Cert) -> Result<bool, text>:
+    Ok(false)
+
+fn signature_broken(child: X509Cert, issuer: X509Cert) -> Result<bool, text>:
+    Err("no provider")
+
+fn verdict_with(chain: [[u8]], roots: [[u8]], role: CertRole, now: i64, check: fn(X509Cert, X509Cert) -> Result<bool, text>) -> text:
+    match cert_chain_check(chain, roots, role, now, check):
+        case Err(reason): reason
+        case Ok(cert): "peer with {cert.spki_key.len()} key bytes"
+
+fn verdict_for(chain: [[u8]], roots: [[u8]], asked: text) -> text:
+    verdict_with(chain, roots, CertRole.Server(host: asked), NOW, same_key)
+
+fn verdict_real(chain: [[u8]], anchor: [u8], asked: text) -> text:
+    verdict_with(chain, [anchor], CertRole.Server(host: asked), NOW, signature_ok)
+
+fn verdict(chain: [[u8]], roots: [[u8]]) -> text:
+    verdict_for(chain, roots, "a.example")
+
+# A version 1 root, and leaves of version 3 and 1 that it signed.
+val V1_ROOT = "3081e2308195021479e9bbe743848f0b99906a2e30a613e59a9f2972300506032b657030133111300f06035504030c086f6c6420726f6f743020170d3236313232333039343234335a180f32313236313132393039343234335a30133111300f06035504030c086f6c6420726f6f74302a300506032b6570032100d50229360012eb4c0f9f5e2cafd39c1b17ac09af0d2ded26b139fe4f292dafa5300506032b6570034100c3f7a07f4dde89964b0708a61beedfd723cf8d06bd54567de4db33f0b91c11df43095878a90f480c2586262150a2e651a91d209d19b7b136ecd02284d30b6302"
+val V3_LEAF = "3082015730820109a003020102021402d972508a9b387ac4d30fa1e8f389a894f431fb300506032b657030133111300f06035504030c086f6c6420726f6f743020170d3236313232333039343234335a180f32313236313132393039343234335a300f310d300b06035504030c046c656166302a300506032b657003210032fe7781ffa0309393c72c8fb53a06a12a919597e50b9d38025043dabca3ebb0a371306f30140603551d11040d300b8209612e6578616d706c65301d0603551d0e04160414fb343cff62aee55b00df52eb9ed8b3f37092719830380603551d230431302fa117a41530133111300f06035504030c086f6c6420726f6f74821479e9bbe743848f0b99906a2e30a613e59a9f2972300506032b657003410031e39ee6df9a2f2af492e6da47282530ffe808e96ebf99751fbef6c5d4afe91e99610f5a43c932e00ef6f40b0f319b65cab6790c7b5628337658102908a13a00"
+val V1_LEAF = "3081de3081910214163fbc61cbad74f9800dcca929b701de811202e0300506032b657030133111300f06035504030c086f6c6420726f6f743020170d3236313232333039343234335a180f32313236313132393039343234335a300f310d300b06035504030c046c656166302a300506032b657003210032fe7781ffa0309393c72c8fb53a06a12a919597e50b9d38025043dabca3ebb0300506032b6570034100eb3e4520c50b961776cc5d707fc52b58207804b16d5b7662202084a2966a0fed9fd02e7115bd040e5d06a5457809343282b96ef5c915ffda3abb82b1c1031109"
+
+val GOOD = "peer with 32 key bytes"
+
+describe "a chain made by openssl":
+    it "is accepted with Ed25519 keys":
+        val chain = [unhex(ED25519_LEAF), unhex(ED25519_MIDDLE)]
+        expect(verdict_real(chain, unhex(ED25519_ROOT), "a.example")).to_equal(GOOD)
+
+    it "is accepted with ECDSA P-256 keys":
+        expect(verdict_real([unhex(P256_LEAF), unhex(P256_MIDDLE)], unhex(P256_ROOT), "a.example")).to_equal("peer with 65 key bytes")
+
+    it "is accepted with RSA-PSS signatures":
+        expect(verdict_real([unhex(RSAPSS_LEAF), unhex(RSAPSS_MIDDLE)], unhex(RSAPSS_ROOT), "a.example")).to_equal("peer with 270 key bytes")
+
+    it "is refused with one changed byte in the signature":
+        var leaf = unhex(ED25519_LEAF)
+        leaf[leaf.len() - 1] = if leaf[leaf.len() - 1] == 0u8: 1u8 else: 0u8
+        expect(verdict_real([leaf, unhex(ED25519_MIDDLE)], unhex(ED25519_ROOT), "a.example")).to_contain("signature is wrong")
+
+    it "is good for each of its names":
+        val chain = [unhex(ED25519_LEAF), unhex(ED25519_MIDDLE)]
+        for asked in ["A.Example.", "b.wild.example", "192.0.2.7", "2001:db8::7"]:
+            expect(verdict_with(chain, [unhex(ED25519_ROOT)], CertRole.Server(host: asked), NOW, signature_not_asked)).to_equal(GOOD)
+
+    it "is accepted when the root comes with it":
+        val anchor = unhex(ED25519_ROOT)
+        expect(verdict_with([unhex(ED25519_LEAF), unhex(ED25519_MIDDLE), anchor], [anchor], CertRole.Server(host: "a.example"), NOW, signature_not_asked)).to_equal(GOOD)
+
+    it "is refused under the root of another chain":
+        expect(verdict_with([unhex(ED25519_LEAF), unhex(ED25519_MIDDLE)], [unhex(P256_ROOT)], CertRole.Server(host: "a.example"), NOW, signature_not_asked)).to_equal("no trust anchor signed the chain")
+
+describe "nothing is accepted":
+    it "without certificates, anchors or a clock":
+        val anchor = root([ca()])
+        val good = peer([host("a.example")])
+        expect(verdict([good], [anchor])).to_equal(GOOD)
+        expect(verdict([], [anchor])).to_equal("the peer sent no certificate")
+        expect(verdict([good], [])).to_equal("no trust anchors")
+        expect(verdict([good], [[0x30u8]])).to_equal("no trust anchor signed the chain")
+        expect(verdict_with([good], [anchor], CertRole.Server(host: "a.example"), -1, same_key)).to_contain("no clock")
+
+    it "when the chain is too long":
+        val good = peer([host("a.example")])
+        val nine = [good, good, good, good, good, good, good, good, good]
+        expect(verdict(nine, [root([ca()])])).to_equal("certificate chain is too long")
+
+    it "when a signature is wrong or cannot be checked":
+        val chain = [below_middle(), middle([ca()])]
+        val anchor = root([ca()])
+        val role = CertRole.Server(host: "a.example")
+        expect(verdict_with(chain, [anchor], role, NOW, signature_wrong)).to_contain("signature is wrong")
+        expect(verdict_with(chain, [anchor], role, NOW, signature_broken)).to_contain("no provider")
+
+    it "when an issuer's key is of another kind, even if the signature check says yes":
+        val role = CertRole.Server(host: "a.example")
+        val chain = [below_middle(), middle([ca()])]
+        val bad_chain = [below_middle(), with_x25519_key(middle([ca()]))]
+        val anchor = root([ca()])
+        expect(verdict_with(chain, [anchor], role, NOW, signature_not_asked)).to_equal(GOOD)
+        expect(verdict_with(bad_chain, [anchor], role, NOW, signature_not_asked)).to_contain("not of the signature's kind")
+        expect(verdict_with(chain, [with_x25519_key(anchor)], role, NOW, signature_not_asked)).to_contain("not of the signature's kind")
+
+    it "when only the root's signature is wrong":
+        # Right name, another key.
+        val other = certificate("root", "root", 2, 2, [ca()])
+        expect(verdict([below_middle(), middle([ca()])], [other])).to_contain("signature is wrong")
+        expect(verdict([peer([host("a.example")])], [other])).to_contain("signature is wrong")
+
+    it "when the certificates are not in order":
+        val stranger = certificate("root", "stranger", 40, 1, [ca()])
+        expect(verdict([below_middle(), stranger], [root([ca()])])).to_contain("chain is not in order")
+
+describe "a version 1 certificate":
+    it "is refused as a root: it cannot carry the CA mark":
+        expect(verdict_real([unhex(V3_LEAF)], unhex(V1_ROOT), "a.example")).to_equal("trust anchor: issuer is not a CA")
+
+    # The parser refuses extensions below version 3, so there is no such root.
+    it "is refused as a root when it carries a CA mark all the same, and so is version 2":
+        for version in [[], [0xA0u8, 3u8, 2u8, 1u8, 1u8]]:
+            val old = certificate_of(version, "root", "root", 1, 1, "20240101000000Z", "20400101000000Z", [ca()])
+            expect(verdict([peer([host("a.example")])], [old])).to_equal("no trust anchor signed the chain")
+            expect(verdict([old], [root([ca()])])).to_contain("a field its version does not have")
+
+    it "is refused from the peer, as its own and as an issuer":
+        val anchor = unhex(V1_ROOT)
+        expect(verdict_with([unhex(V1_LEAF)], [anchor], CertRole.Client, NOW, signature_not_asked)).to_contain("not a version 3")
+        expect(verdict_with([unhex(V3_LEAF), anchor], [unhex(P256_ROOT)], CertRole.Client, NOW, signature_not_asked)).to_contain("not a CA")
+
+describe "time":
+    it "must be inside the validity of every certificate":
+        val early = "20310101000000Z"
+        val late = "20290101000000Z"
+        val first = "20240101000000Z"
+        val last = "20400101000000Z"
+        val anchor = root([ca()])
+        expect(verdict([certificate_in("root", "peer", 80, 1, first, late, [host("a.example")])], [anchor])).to_contain("expired")
+        expect(verdict([certificate_in("root", "peer", 80, 1, early, last, [host("a.example")])], [anchor])).to_contain("not yet valid")
+        val old_middle = certificate_in("root", "middle", 40, 1, first, late, [ca()])
+        expect(verdict([below_middle(), old_middle], [anchor])).to_contain("expired")
+        val old_root = certificate_in("root", "root", 1, 1, first, late, [ca()])
+        expect(verdict([peer([host("a.example")])], [old_root])).to_contain("expired")
+
+describe "an issuer":
+    it "must be a CA":
+        val no_ca = extension(19, true, [0x30u8, 0u8])
+        expect(verdict([below_middle(), middle([ca()])], [root([ca()])])).to_equal(GOOD)
+        expect(verdict([below_middle(), middle([no_ca])], [root([ca()])])).to_contain("not a CA")
+        expect(verdict([below_middle(), middle([host("x.example")])], [root([ca()])])).to_contain("not a CA")
+        expect(verdict([peer([host("a.example")])], [root([no_ca])])).to_contain("not a CA")
+
+    it "must be allowed to sign certificates when it lists its key usage":
+        expect(verdict([below_middle(), middle([ca(), usage(0x04)])], [root([ca()])])).to_equal(GOOD)
+        expect(verdict([below_middle(), middle([ca(), usage(0x80)])], [root([ca()])])).to_contain("does not allow signing certificates")
+        expect(verdict([peer([host("a.example")])], [root([ca(), usage(0x80)])])).to_contain("does not allow signing certificates")
+
+    it "signs only as deep as its path length allows":
+        val chain = [below_middle(), middle([ca_with_path(0)])]
+        expect(verdict(chain, [root([ca_with_path(1)])])).to_equal(GOOD)
+        expect(verdict(chain, [root([ca_with_path(0)])])).to_contain("path length")
+        val second = certificate("middle", "second", 60, 40, [ca()])
+        val leaf = certificate("second", "peer", 80, 60, [host("a.example")])
+        expect(verdict([leaf, second, middle([ca_with_path(1)])], [root([ca()])])).to_equal(GOOD)
+        expect(verdict([leaf, second, middle([ca_with_path(0)])], [root([ca()])])).to_contain("path length")
+
+    it "must cover the role when it lists purposes":
+        expect(verdict([below_middle(), middle([ca(), purpose(1)])], [root([ca()])])).to_equal(GOOD)
+        expect(verdict([below_middle(), middle([ca(), purpose(2)])], [root([ca()])])).to_contain("extended key usage")
+
+describe "extensions":
+    it "are refused when they are critical and unknown":
+        # 2.5.29.54, inhibitAnyPolicy
+        val anchor = root([ca()])
+        expect(verdict([peer([host("a.example"), extension(54, false, [2u8, 1u8, 0u8])])], [anchor])).to_equal(GOOD)
+        expect(verdict([peer([host("a.example"), extension(54, true, [2u8, 1u8, 0u8])])], [anchor])).to_contain("unknown critical extension")
+        expect(verdict([below_middle(), middle([ca(), extension(54, true, [2u8, 1u8, 0u8])])], [anchor])).to_contain("unknown critical extension")
+
+    it "are refused when they constrain names, critical or not":
+        for critical in [true, false]:
+            val constrained = extension(30, critical, der(0x30, [der(0xA0, [der(0x30, [der(0x82, [ascii("b.example")])])])]))
+            expect(verdict([below_middle(), middle([ca(), constrained])], [root([ca()])])).to_contain("name constraints")
+
+    it "are refused when they are malformed":
+        val anchor = root([ca()])
+        for broken in [extension(19, true, [5u8, 0u8]), extension(15, true, [3u8, 1u8, 0u8]), extension(15, true, [3u8, 2u8, 7u8, 0xC0u8]), extension(15, true, [3u8, 2u8, 8u8, 0x80u8]), extension(15, true, [3u8, 3u8, 0u8, 0x80u8, 0u8]), extension(15, true, [3u8, 2u8, 0u8, 0u8]), extension(37, true, [5u8, 0u8])]:
+            expect(verdict([peer([host("a.example"), broken])], [anchor])).to_contain("malformed")
+
+describe "a peer":
+    it "must be allowed to sign a handshake when it lists its key usage":
+        val anchor = root([ca()])
+        expect(verdict([peer([host("a.example"), usage(0x80)])], [anchor])).to_equal(GOOD)
+        expect(verdict([peer([host("a.example"), usage(0x20)])], [anchor])).to_contain("signing a handshake")
+
+    it "must have the purpose of its role when it lists purposes":
+        val anchor = root([ca()])
+        val server = peer([host("a.example"), purpose(1)])
+        val client = peer([host("a.example"), purpose(2)])
+        expect(verdict([server], [anchor])).to_equal(GOOD)
+        expect(verdict([client], [anchor])).to_contain("extended key usage")
+        expect(verdict_with([client], [anchor], CertRole.Client, NOW, same_key)).to_equal(GOOD)
+        expect(verdict_with([server], [anchor], CertRole.Client, NOW, same_key)).to_contain("extended key usage")
+
+    it "must be the host that was asked for":
+        val anchor = root([ca()])
+        val chain = [peer([host("a.example")])]
+        for asked in ["b.example", "example", "x.a.example", "a.example.org", "", ".", "a example"]:
+            expect(verdict_for(chain, [anchor], asked)).to_start_with("certificate 0:")
+        # The subject's CN is "peer".
+        expect(verdict_for([peer([ca()])], [anchor], "peer")).to_contain("not for this host")
+
+    it "matches a wildcard with one label only":
+        val anchor = root([ca()])
+        val chain = [peer([host("*.wild.example")])]
+        expect(verdict_for(chain, [anchor], "b.wild.example")).to_equal(GOOD)
+        for asked in ["wild.example", "c.b.wild.example"]:
+            expect(verdict_for(chain, [anchor], asked)).to_contain("not for this host")
+        for pattern in ["*.example", "b*.wild.example", "b.*.example", "*"]:
+            expect(verdict_for([peer([host(pattern)])], [anchor], "b.wild.example")).to_contain("not for this host")
+
+    it "matches a numeric address only with an address entry":
+        val anchor = root([ca()])
+        val address = extension(17, false, der(0x30, [[0x87u8, 4u8, 192u8, 0u8, 2u8, 7u8]]))
+        expect(verdict_for([peer([address])], [anchor], "192.0.2.7")).to_equal(GOOD)
+        expect(verdict_for([peer([address])], [anchor], "192.0.2.8")).to_contain("not for this host")
+        for pattern in ["192.0.2.7", "*.0.2.7"]:
+            expect(verdict_for([peer([host(pattern)])], [anchor], "192.0.2.7")).to_contain("not for this host")
+        expect(verdict_for([peer([host("0x7f.1")])], [anchor], "0x7f.1")).to_contain("not for this host")
+
+    it "is refused when its list of names is not whole or holds what is no name":
+        val anchor = root([ca()])
+        val good = der(0x82, [ascii("a.example")])
+        for list in [der(0x30, [good, [0x82u8, 0u8]]), der(0x30, [good, der(0x82, [[0x61u8, 0u8, 0x62u8]])]), der(0x31, [good])]:
+            expect(verdict([peer([extension(17, false, list)])], [anchor])).to_contain("subjectAltName")
+        # Also for a numeric address, which is in the list.
+        val address: [u8] = [0x87u8, 4u8, 192u8, 0u8, 2u8, 7u8]
+        val both = extension(17, false, der(0x30, [address, [0x82u8, 0u8]]))
+        expect(verdict_for([peer([both])], [anchor], "192.0.2.7")).to_contain("subjectAltName")

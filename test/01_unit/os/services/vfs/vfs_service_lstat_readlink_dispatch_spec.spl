@@ -1,0 +1,126 @@
+"""The VFS service dispatches STAT, STAT_NO_FOLLOW, and READLINK requests."""
+
+use std.spec.{describe, it, expect}
+use os.services.vfs.vfs.{VfsManager, Filesystem, SeekWhence}
+use os.services.vfs.vfs_service.{VfsService, VFS_STAT}
+use os.userlib.ipc_protocol.{VFS_READLINK, VFS_STAT_NO_FOLLOW}
+use os.kernel.types.fs_types.{FileFlags, FsNode, FsNodeKind, DirEntry}
+use os.userlib.ipc_endpoint.{IPC_OWNED_V1_HEADER_BYTES}
+
+extern fn rt_ptr_read_u8(addr: i64, offset: i64) -> i64
+
+var reply: [u8] = []
+
+fn _take(at: u64, count: u64) -> i64:
+    while reply.len() > 0: reply.pop()
+    for index in 0..count.to_i64(): reply.push(rt_ptr_read_u8(at as i64, index).to_u8())
+    0
+
+@export(C)
+pub fn simpleos_syscall(id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64: _take(arg2, arg3)
+@export(C)
+pub fn rt_x86_syscall(id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64: _take(arg2, arg3)
+
+val AT: u64 = 0x10000u64
+var record: [u8] = []
+
+fn _little(addr: u64, count: i64) -> u64:
+    var value = 0u64
+    for at in 0..count: value = value | (record[(addr - AT).to_i64() + at].to_u64() << (at * 8).to_u64())
+    value
+
+@export(C)
+pub fn mmio_read8(addr: u64) -> u8: _little(addr, 1).to_u8()
+@export(C)
+pub fn mmio_read16(addr: u64) -> u16: _little(addr, 2).to_u16()
+@export(C)
+pub fn mmio_read32(addr: u64) -> u32: _little(addr, 4).to_u32()
+@export(C)
+pub fn mmio_read64(addr: u64) -> u64: _little(addr, 8)
+
+var asked: text = ""
+
+fn _ask(what: text) -> text:
+    asked = asked + what
+    "not here"
+
+class AskedFs:
+    name: text
+
+impl Filesystem for AskedFs:
+    fn fs_name() -> text: self.name
+    fn mount(device: text, options: text) -> Result<bool, text>: Ok(true)
+    fn unmount() -> Result<bool, text>: Ok(true)
+    fn open(path: text, flags: FileFlags) -> Result<u64, text>: Err(_ask("open {path}"))
+    fn close(handle: u64) -> Result<bool, text>: Err(_ask("close"))
+    fn read(handle: u64, size: u64) -> Result<[u8], text>: Err(_ask("read"))
+    fn write(handle: u64, data: [u8]) -> Result<u64, text>: Err(_ask("write"))
+    fn seek(handle: u64, offset: i64, whence: SeekWhence) -> Result<u64, text>: Err(_ask("seek"))
+    fn stat(path: text) -> Result<FsNode, text>: Err(_ask("stat {path}"))
+    fn stat_no_follow(path: text) -> Result<FsNode, text>: Err(_ask("lstat {path}"))
+    fn readdir(path: text) -> Result<[DirEntry], text>: Err(_ask("readdir {path}"))
+    fn mkdir(path: text) -> Result<bool, text>: Err(_ask("mkdir {path}"))
+    fn rmdir(path: text) -> Result<bool, text>: Err(_ask("rmdir {path}"))
+    fn unlink(path: text) -> Result<bool, text>: Err(_ask("unlink {path}"))
+    fn rename(old_path: text, new_path: text) -> Result<bool, text>: Err(_ask("rename {old_path} {new_path}"))
+    fn chmod(path: text, mode: u16) -> Result<bool, text>: Err(_ask("chmod {path}"))
+    fn symlink(target: text, link_path: text) -> Result<bool, text>: Err(_ask("symlink {target} {link_path}"))
+    fn readlink(path: text) -> Result<text, text>: Err(_ask("readlink {path}"))
+
+class LinkFs:
+    name: text
+
+impl Filesystem for LinkFs:
+    fn fs_name() -> text: self.name
+    fn mount(device: text, options: text) -> Result<bool, text>: Ok(true)
+    fn unmount() -> Result<bool, text>: Ok(true)
+    fn open(path: text, flags: FileFlags) -> Result<u64, text>: Err("not here")
+    fn close(handle: u64) -> Result<bool, text>: Err("not here")
+    fn read(handle: u64, size: u64) -> Result<[u8], text>: Err("not here")
+    fn write(handle: u64, data: [u8]) -> Result<u64, text>: Err("not here")
+    fn seek(handle: u64, offset: i64, whence: SeekWhence) -> Result<u64, text>: Err("not here")
+    fn stat(path: text) -> Result<FsNode, text>: Err("not here")
+    fn stat_no_follow(path: text) -> Result<FsNode, text>:
+        Ok(FsNode(id: 1u64, kind: FsNodeKind.Symlink, size: 2u64, permissions: 0x1FFu16, owner: 0u32, group: 0u32,
+            created_ns: 0u64, modified_ns: 0u64))
+    fn readdir(path: text) -> Result<[DirEntry], text>: Err("not here")
+    fn mkdir(path: text) -> Result<bool, text>: Err("not here")
+    fn rmdir(path: text) -> Result<bool, text>: Err("not here")
+    fn unlink(path: text) -> Result<bool, text>: Err("not here")
+    fn rename(old_path: text, new_path: text) -> Result<bool, text>: Err("not here")
+    fn chmod(path: text, mode: u16) -> Result<bool, text>: Err("not here")
+    fn symlink(target: text, link_path: text) -> Result<bool, text>: Err("not here")
+    fn readlink(path: text) -> Result<text, text>: Ok("/b")
+
+fn _service(fs: Filesystem) -> VfsService:
+    var vfs = VfsManager.new()
+    expect(vfs.mount("/", "fat32", "none", false, fs).is_ok()).to_equal(true)
+    VfsService.new(vfs)
+
+fn _send(service: VfsService, method: u32, payload: [u8]) -> text:
+    val header = IPC_OWNED_V1_HEADER_BYTES.to_i64()
+    record = [0u8; header]
+    record[0] = 7u8
+    record[16] = method.to_u8()
+    record[24] = payload.len().to_u8()
+    for byte in payload: record.push(byte)
+    asked = ""
+    service.dispatch_catalogue_owned_record(AT, record.len().to_u64())
+    asked
+
+fn _asked_by(method: u32, payload: [u8]) -> text:
+    _send(_service(AskedFs(name: "fat32")), method, payload)
+
+describe "VFS service readlink and stat_no_follow dispatch":
+    it "routes STAT, STAT_NO_FOLLOW, and READLINK to their filesystem methods":
+        val path = "/a.txt".bytes()
+        expect(_asked_by(VFS_STAT, path)).to_equal("stat /a.txt")
+        expect(_asked_by(VFS_STAT_NO_FOLLOW, path)).to_equal("lstat /a.txt")
+        expect(_asked_by(VFS_READLINK, path)).to_equal("readlink /a.txt")
+
+    it "answers what a link is and where it leads":
+        val service = _service(LinkFs(name: "fat32"))
+        _send(service, VFS_STAT_NO_FOLLOW, "/a".bytes())
+        expect(reply).to_equal([0u8, 0u8, 0u8, 0u8, 2u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 1u8])
+        _send(service, VFS_READLINK, "/a".bytes())
+        expect(reply).to_equal([0u8, 0u8, 0u8, 0u8, 47u8, 98u8])

@@ -16,7 +16,7 @@ use std.nogc_sync_mut.io.tcp.{tcp_fd_read_line_bounded_or_empty, tcp_fd_read_tex
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.widget.{UIEvent}
 use app.ui.test_api.handler.{UiTestActionResult}
-use app.ui.test_api.mount.{test_api_matches, dispatch_and_format_with_action_result, format_http_response}
+use app.ui.test_api.mount.{test_api_matches, test_api_open_refusal, test_api_request_refusal, test_api_refused_response, dispatch_and_format_with_action_result, format_http_response}
 
 class StandaloneOptions:
     bind_addr: text
@@ -122,6 +122,7 @@ fn standalone_handle_stream_with_action_result(stream: TcpStream, session: UISes
     val path = parts[1]
 
     var content_length = 0
+    var headers = ""
     loop:
         val next_line = _standalone_read_line_or_empty(stream)
         if next_line == "":
@@ -129,6 +130,7 @@ fn standalone_handle_stream_with_action_result(stream: TcpStream, session: UISes
         val header_line = next_line
         if header_line.trim() == "":
             break
+        headers = "{headers}{header_line}\n"
         if header_line.starts_with("Content-Length:"):
             val len_str = header_line.slice(15, header_line.byte_len())
             content_length = len_str.trim().to_int() ?? 0
@@ -138,6 +140,10 @@ fn standalone_handle_stream_with_action_result(stream: TcpStream, session: UISes
         body = stream.read_bytes_or_empty(content_length)
 
     if test_api_matches(path):
+        val refusal = test_api_open_refusal(headers, opts.bind_addr)
+        if refusal != "":
+            stream.write_text_status(test_api_refused_response(refusal))
+            return
         stream.write_text_status(dispatch_and_format_with_action_result(path, method, body, session, inject_event, inject_action))
         return
     if path == "/" and method == "GET":
@@ -165,9 +171,11 @@ fn standalone_handle_fd_with_dispatch(fd: i64, dispatch_request: fn() -> text, r
     val method = parts[0]
     val path = parts[1]
     var content_length = 0
+    var headers = ""
     loop:
         val header_line = tcp_fd_read_line_bounded_or_empty(fd, 8192)
         if header_line == "" or header_line.trim() == "": break
+        headers = "{headers}{header_line}\n"
         if header_line.starts_with("Content-Length:"):
             val len_str = header_line.slice(15, header_line.byte_len())
             content_length = len_str.trim().to_int() ?? 0
@@ -175,6 +183,10 @@ fn standalone_handle_fd_with_dispatch(fd: i64, dispatch_request: fn() -> text, r
     if method == "POST" and content_length > 0:
         body = tcp_fd_read_text_or_empty(fd, content_length)
     if test_api_matches(path):
+        val refusal = test_api_request_refusal(headers, [])
+        if refusal != "":
+            tcp_fd_write_text(fd, test_api_refused_response(refusal))
+            return
         _standalone_request_path = path
         _standalone_request_method = method
         _standalone_request_body = body

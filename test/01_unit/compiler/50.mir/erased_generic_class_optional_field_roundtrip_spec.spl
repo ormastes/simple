@@ -10,7 +10,7 @@ use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
 use compiler.driver.driver_mir_target.{driver_mir_target_context}
 use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.frontend.parser_types.{Module}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
@@ -29,7 +29,7 @@ fn lower_two_module_ir(tag: text, lib_src: text, main_src: text, bootstrap: bool
     val main_path = "app/{tag}.spl"
     val lib_ast = parse_full_frontend(lib_src, lib_path, lib_mod, Logger(level: 0))
     val main_ast = parse_full_frontend(main_src, main_path, main_mod, Logger(level: 0))
-    var modules: Dict<text, Module> = {}
+    var modules: Dict<text, ParserModule> = {}
     modules[lib_mod] = lib_ast
     modules[main_mod] = main_ast
     val sources = [
@@ -285,7 +285,7 @@ describe "native erased generic class optional/result/field roundtrip (items 2 a
         expect(body_text.contains("fptosi")).to_equal(false)
         expect(body_text.contains("sitofp")).to_equal(false)
 
-    it "keeps concrete Cell<f64> field writes (c.v = 3.5), set(x: T), get(), and c.v read bitcast-coherent":
+    it "keeps concrete Cell<i64> and Cell<f64> field writes, set(x: T), get(), and c.v reads tagged-word coherent":
         val cell_lib =
             "pub class Cell<T>:\n" +
             "    v: T\n" +
@@ -309,12 +309,14 @@ describe "native erased generic class optional/result/field roundtrip (items 2 a
         val (ir, errs) = lower_two_module_ir("cell", cell_lib, cell_main, true)
         expect(errs.join("\n")).to_equal("")
         val body_i = extract_fn_body(ir, "probe_cell_i64")
-        expect(call_count(body_i, "rt_value_int_wide")).to_equal(0)
-        expect(call_count(body_i, "rt_value_as_int_wide")).to_equal(0)
+        # Bare `T` fields use the tagged-word ABI (matching generic structs):
+        # 3 encodes (ctor, set, field write) and 2 decodes (get, field read).
+        expect(call_count(body_i, "rt_value_int_wide")).to_equal(3)
+        expect(call_count(body_i, "rt_value_as_int_wide")).to_equal(2)
         val body_f = extract_fn_body(ir, "probe_cell_f64")
         val text_f = body_f.join("\n")
-        expect(text_f.contains("bitcast double")).to_equal(true)
-        expect(text_f.contains("bitcast i64")).to_equal(true)
+        expect(call_count(body_f, "rt_value_float")).to_equal(3)
+        expect(call_count(body_f, "rt_value_as_float")).to_equal(2)
         expect(text_f.contains("fptosi")).to_equal(false)
         expect(text_f.contains("sitofp")).to_equal(false)
 
@@ -377,7 +379,9 @@ describe "native erased generic class optional/result/field roundtrip (items 2 a
         val (ir, errs) = lower_two_module_ir("p1_reloc", reloc_lib, reloc_main, true)
         expect(errs.join("\n")).to_equal("")
         val body_i = extract_fn_body(ir, "probe_reloc_i64")
-        expect(call_count(body_i, "rt_value_as_int_wide")).to_equal(0)
+        # RelocBox<i64> has a bare `item: T` field (tagged-word ABI), so
+        # poll_val() and get_res() each decode their returned tagged word once.
+        expect(call_count(body_i, "rt_value_as_int_wide")).to_equal(2)
         expect(body_i.join("\n").contains("rt_enum_payload(")).to_equal(true)
         val body_f = extract_fn_body(ir, "probe_reloc_f64")
         expect(call_count(body_f, "rt_value_as_int_wide")).to_equal(0)

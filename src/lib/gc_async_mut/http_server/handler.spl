@@ -1,34 +1,80 @@
 # HTTP Server Handler Module
 # Request parsing and handling utilities
 
+use std.gc_async_mut.http.url.{url_decode}
+
+val MAX_QUERY_PARAMS: i64 = 1024
+val MAX_COOKIES: i64 = 256
+val MAX_MULTIPART_BOUNDARY_BYTES: i64 = 256
+
+fn _has_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val c = value.byte_at(i) as i64
+        if c < 32 or c == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_token_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val c = name.byte_at(i) as i64
+        val ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+            or c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42
+            or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96
+            or c == 124 or c == 126
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _is_cookie_attr_safe(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val c = value.byte_at(i) as i64
+        if c < 32 or c == 127 or c == 59:
+            return false
+        i = i + 1
+    true
+
 # =============================================================================
 # Request Parsing
 # =============================================================================
 
 # Parse HTTP request line: "GET /path HTTP/1.1"
 fn parse_request_line(line: text) -> list:
+    if line.byte_len() == 0 or _has_control_bytes(line):
+        return ["", "", ""]
     var parts = line.split(" ")
-    var method = ""
-    var path = "/"
-    var version = "HTTP/1.1"
-
-    if parts.length() >= 1:
-        method = parts[0]
-    if parts.length() >= 2:
-        path = parts[1]
-    if parts.length() >= 3:
-        version = parts[2]
+    if parts.length() != 3:
+        return ["", "", ""]
+    val method = parts[0]
+    val path = parts[1]
+    val version = parts[2]
+    if method == "" or path == "" or version == "":
+        return ["", "", ""]
 
     [method, path, version]
 
 # Parse header line: "Content-Type: application/json"
 fn parse_header(line: text) -> list:
+    if _has_control_bytes(line):
+        return ["", ""]
     var name = ""
     var value = ""
 
     var colon_idx = line.index_of(":")
     if colon_idx > 0:
-        name = line.substring(0, colon_idx).trim().lower()
+        val raw_name = line.substring(0, colon_idx)
+        if not _is_token_name(raw_name):
+            return ["", ""]
+        name = raw_name.lower()
         var rest_start = colon_idx + 1
         value = line.substring(rest_start, line.byte_len()).trim()
 
@@ -56,8 +102,11 @@ fn parse_query_params(query: text) -> list:
         return params
 
     var pairs = query.split("&")
+    var limit = pairs.length()
+    if limit > MAX_QUERY_PARAMS:
+        limit = MAX_QUERY_PARAMS
     var i = 0
-    while i < pairs.length():
+    while i < limit:
         var pair = pairs[i]
         var eq_idx = pair.index_of("=")
 
@@ -72,52 +121,6 @@ fn parse_query_params(query: text) -> list:
         i = i + 1
 
     params
-
-# URL decode: "%20" -> " "
-fn url_decode(encoded: text) -> text:
-    var result = encoded
-    result = result.replace("%20", " ")
-    result = result.replace("%21", "!")
-    result = result.replace("%22", "\"")
-    result = result.replace("%23", "#")
-    result = result.replace("%24", "$")
-    result = result.replace("%25", "%")
-    result = result.replace("%26", "&")
-    result = result.replace("%27", "'")
-    result = result.replace("%28", "(")
-    result = result.replace("%29", ")")
-    result = result.replace("%2B", "+")
-    result = result.replace("%2C", ",")
-    result = result.replace("%2F", "/")
-    result = result.replace("%3A", ":")
-    result = result.replace("%3B", ";")
-    result = result.replace("%3D", "=")
-    result = result.replace("%3F", "?")
-    result = result.replace("%40", "@")
-    result
-
-# URL encode: " " -> "%20"
-fn url_encode(decoded: text) -> text:
-    var result = decoded
-    result = result.replace("%", "%25")
-    result = result.replace(" ", "%20")
-    result = result.replace("!", "%21")
-    result = result.replace("\"", "%22")
-    result = result.replace("#", "%23")
-    result = result.replace("$", "%24")
-    result = result.replace("&", "%26")
-    result = result.replace("'", "%27")
-    result = result.replace("(", "%28")
-    result = result.replace(")", "%29")
-    result = result.replace("+", "%2B")
-    result = result.replace(",", "%2C")
-    result = result.replace("/", "%2F")
-    result = result.replace(":", "%3A")
-    result = result.replace(";", "%3B")
-    result = result.replace("=", "%3D")
-    result = result.replace("?", "%3F")
-    result = result.replace("@", "%40")
-    result
 
 # =============================================================================
 # Request Validation
@@ -167,6 +170,8 @@ fn requires_content_type(method: text) -> bool:
 
 # Parse multipart boundary from Content-Type header
 fn parse_multipart_boundary(content_type: text) -> text:
+    if _has_control_bytes(content_type):
+        return ""
     var boundary = ""
     var boundary_prefix = "boundary="
     var idx = content_type.index_of(boundary_prefix)
@@ -174,6 +179,14 @@ fn parse_multipart_boundary(content_type: text) -> text:
     if idx >= 0:
         var start = idx + boundary_prefix.length()
         boundary = content_type.substring(start, content_type.byte_len())
+        var semi = boundary.index_of(";")
+        if semi >= 0:
+            boundary = boundary.substring(0, semi)
+        boundary = boundary.trim()
+        if boundary.byte_len() >= 2 and boundary.starts_with("\"") and boundary.ends_with("\""):
+            boundary = boundary.substring(1, boundary.byte_len() - 1)
+        if boundary.byte_len() > MAX_MULTIPART_BOUNDARY_BYTES or boundary.contains(" "):
+            return ""
 
     boundary
 
@@ -220,49 +233,49 @@ fn parse_form_field(part: text) -> list:
 fn parse_cookies(cookie_header: text) -> list:
     var cookies = []
 
-    if cookie_header.length() == 0:
+    if cookie_header.length() == 0 or _has_control_bytes(cookie_header):
         return cookies
 
     var pairs = cookie_header.split(";")
+    var limit = pairs.length()
+    if limit > MAX_COOKIES:
+        limit = MAX_COOKIES
     var i = 0
-    while i < pairs.length():
+    while i < limit:
         var pair = pairs[i].trim()
         var eq_idx = pair.index_of("=")
 
         if eq_idx > 0:
             var name = pair.substring(0, eq_idx)
-            var vstart = eq_idx + 1
-            var value = pair.substring(vstart, pair.byte_len())
-            cookies.append([name, value])
+            if _is_token_name(name):
+                var vstart = eq_idx + 1
+                var value = pair.substring(vstart, pair.byte_len())
+                cookies.append([name, value])
 
         i = i + 1
 
     cookies
 
-# Create Set-Cookie header value
+# Create Set-Cookie header value ("" if name, value, or path is unsafe)
 fn create_cookie(name: text, value: text, max_age: i64, path: text, http_only: bool) -> text:
-    var cookie = "{name}={value}"
+    if not _is_token_name(name) or not _is_cookie_attr_safe(value) or not _is_cookie_attr_safe(path):
+        return ""
+    var parts: [text] = ["{name}={value}"]
 
     if max_age > 0:
-        cookie = cookie + "; Max-Age={max_age}"
+        parts.append("; Max-Age={max_age}")
 
     if path.length() > 0:
-        cookie = cookie + "; Path={path}"
+        parts.append("; Path={path}")
 
     if http_only:
-        cookie = cookie + "; HttpOnly"
+        parts.append("; HttpOnly")
 
-    cookie
+    parts.join("")
 
 # =============================================================================
 # Session Management
 # =============================================================================
-
-# Generate session ID (simple implementation)
-fn generate_session_id(timestamp: i64, random_seed: i64) -> text:
-    var combined = timestamp * 1000 + random_seed
-    var id_str = combined.to_string()
-    "session_{id_str}"
 
 # Create session: [id, data, expires]
 fn create_session(session_id: text, expires: i64) -> list:
@@ -335,7 +348,9 @@ fn parse_bearer_token(auth_header: text) -> text:
     var bearer_prefix = "Bearer "
     if auth_header.starts_with(bearer_prefix):
         var token_start = bearer_prefix.length()
-        token = auth_header.substring(token_start, auth_header.byte_len())
+        val candidate = auth_header.substring(token_start, auth_header.byte_len())
+        if not _has_control_bytes(candidate) and not candidate.contains(" "):
+            token = candidate
 
     token
 

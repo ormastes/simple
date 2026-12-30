@@ -1,0 +1,29 @@
+# Prevention spec for cross_clang_codegen_broken_2026-07-06
+# Ensures build_simpleos_llvm_image.shs resolves a working cross clang/lld
+# toolchain and supports explicit SIMPLEOS_CROSS_CLANG/LLD overrides.
+
+use std.spec
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_delete, file_exists}
+
+describe "SimpleOS cross clang toolchain resolution prevention":
+    it "honors explicit override and falls back cleanly when clang-20 is absent":
+        val ov = shell("SIMPLEOS_CROSS_CLANG=/custom/clang SIMPLEOS_CROSS_LLD=/custom/ld.lld sh scripts/os/build_simpleos_llvm_image.shs --print-tools")
+        expect(ov.exit_code).to_equal(0)
+        expect(ov.stdout).to_contain("CLANG=/custom/clang")
+        expect(ov.stdout).to_contain("LLD=/custom/ld.lld")
+
+        val fb = shell("sh scripts/os/build_simpleos_llvm_image.shs --print-tools")
+        expect(fb.exit_code).to_equal(0)
+        expect(fb.stdout).to_contain("CLANG=")
+        expect(fb.stdout).to_contain("LLD=")
+
+    it "compiles freestanding C++ virtual dispatch at -O2 without SIGABRT":
+        val cpp_path = "/tmp/cross_clang_prev_20261222.cpp"
+        val o_path = "/tmp/cross_clang_prev_20261222.o"
+        file_write(cpp_path, "struct B { virtual int v() const { return 1; } }; struct S : B { int v() const override { return 42; } }; int call_v(const B* b){ return b->v(); }\n")
+        val r = shell("CC=$(sh scripts/os/build_simpleos_llvm_image.shs --print-tools | sed -n 's/^CLANG=//p'); CXX=$(echo \"$CC\" | sed 's/clang\\(-[0-9]*\\)\\?$/clang++\\1/'); \"$CXX\" --target=x86_64-unknown-simpleos -ffreestanding -fno-exceptions -fno-rtti -O2 -c " + cpp_path + " -o " + o_path)
+        expect(r.exit_code).to_equal(0)
+        expect(file_exists(o_path)).to_be(true)
+        file_delete(cpp_path)
+        file_delete(o_path)

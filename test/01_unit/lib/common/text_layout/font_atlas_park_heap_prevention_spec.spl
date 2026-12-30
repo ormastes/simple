@@ -1,0 +1,51 @@
+# Prevention spec for simpleos_x86_64_font_atlas_park_8mib_per_owner_2026-12-22
+# Ensures the font atlas backing buffer stays lazy on reset/switch, allocates
+# on first real glyph insert, and respects SIMPLE_FONT_ATLAS_PARK_MAX capping.
+
+use std.spec
+use std.nogc_sync_mut.io.env_ops.{env_set, env_unset}
+use std.nogc_sync_mut.text_layout.font_renderer.{
+    FontRenderer, CachedGlyph, FONT_ATLAS_WIDTH, FONT_ATLAS_HEIGHT, FONT_ATLAS_PARK_MAX
+}
+
+describe "FontRenderer atlas park heap prevention":
+    it "allocates backing pixels lazily on first _insert_font_atlas_glyph":
+        var renderer = FontRenderer.new()
+        renderer._reset_font_atlas(1, "lazy-owner")
+        expect(renderer.atlas_live.pixels.len()).to_equal(0)
+        val glyph = CachedGlyph(
+            codepoint: 65,
+            face_id: 1,
+            face_generation: 1,
+            glyph_index: 1,
+            font_size: 16,
+            width: 2,
+            height: 2,
+            bearing_x: 0,
+            bearing_y: 2,
+            advance: 3.0,
+            pixels: [255u8, 128u8, 64u8, 255u8],
+            lcd_pixels: []
+        )
+        val idx = renderer._insert_font_atlas_glyph(glyph)
+        expect(idx).to_equal(0)
+        expect(renderer.atlas_live.pixels.len()).to_equal(FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT)
+
+    it "bounds parked atlas count with SIMPLE_FONT_ATLAS_PARK_MAX":
+        env_set("SIMPLE_FONT_ATLAS_PARK_MAX", "1")
+        var renderer = FontRenderer.new()
+        val g = CachedGlyph(
+            codepoint: 65, face_id: 1, face_generation: 1, glyph_index: 1,
+            font_size: 16, width: 1, height: 1, bearing_x: 0, bearing_y: 1,
+            advance: 2.0, pixels: [255u8], lcd_pixels: []
+        )
+        renderer._reset_font_atlas(1, "owner-1")
+        expect(renderer._insert_font_atlas_glyph(g)).to_equal(0)
+        renderer._switch_font_atlas(2, "owner-2")
+        expect(renderer.atlas_parks.len()).to_equal(1)
+        expect(renderer._insert_font_atlas_glyph(g)).to_equal(0)
+        renderer._switch_font_atlas(3, "owner-3")
+        expect(renderer.atlas_parks.len()).to_equal(1)
+        expect(renderer.atlas_parks[0].key).to_contain("owner-2")
+        env_unset("SIMPLE_FONT_ATLAS_PARK_MAX")
+        expect(FONT_ATLAS_PARK_MAX).to_equal(11)

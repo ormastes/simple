@@ -1,0 +1,160 @@
+# Purpose and audience: no single caller, clock or damaged file takes sign-on away
+# from everybody, or takes back what an administrator has decided.
+# @req REQ-SSOD-HARDENING-COST
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+use std.spec.*
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists, file_mode_bits_opt, secure_temp_dir}
+use std.nogc_sync_mut.security.sso.device_flow_v1.{DeviceFlowStoreV1}
+use std.nogc_sync_mut.security.sso.pkce_v1.{validate_loopback_redirect_uri}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodHttpRequestV1, SsodServerV1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SsodBundleRowV1, SsodLimitsV1}
+
+val _T: i64 = 1800000000
+val _DAY: i64 = 86400
+val _ISSUER = "https://sso.corp.local"
+val _DEVICE = "{\"client_id\":\"cli\",\"scope\":\"openid\"}"
+
+fn _dir() -> text:
+    secure_temp_dir("/tmp", "ssod-caller-spec-").unwrap()
+
+fn _server(sessions: i64) -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", _ISSUER, [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    srv.set_limits_v1(SsodLimitsV1(sessions: sessions, families: 16, codes: 16))
+    srv.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: "http://127.0.0.1:1/cb", allowed_scopes: ["openid"], is_public_client: true))
+    srv.store.register_principal("alice")
+    srv
+
+fn _started(path: text) -> SsodServerV1:
+    var srv = _server(16)
+    val db = if file_exists(path): SsodAuthorityDbV1.open(path) else: SsodAuthorityDbV1.create(path)
+    srv.attach_db_v1(db.unwrap()).unwrap()
+    srv
+
+fn _device(peer: text) -> SsodHttpRequestV1:
+    SsodHttpRequestV1(method: "POST", path: "/oauth2/device_authorization", body: _DEVICE, login_principal: "", bearer_token: "", peer: peer)
+
+fn _ask(mut srv: SsodServerV1, peer: text, now: i64) -> i64:
+    val early = srv.early_refusal_v1(_device(peer), now)
+    val status = srv.handle_request_v1(_device(peer), now).status
+    # What is refused early is refused by the server as well.
+    if early >= 0: expect(status).to_equal(429)
+    status
+
+fn _bundle(mut srv: SsodServerV1, now: i64) -> text:
+    val answer = srv.handle_request_v1(SsodHttpRequestV1(method: "GET", path: "/ssod/v1/trust/bundle", body: "", login_principal: "", bearer_token: "", peer: ""), now)
+    expect(answer.status).to_equal(200)
+    answer.body
+
+fn _mode(path: text) -> i64:
+    file_mode_bits_opt(path).unwrap() & 511
+
+describe "device requests of one caller":
+    it "are at most eight at a time, and the others go on":
+        var srv = _server(16)
+        # One host has every address of its IPv6 network.
+        for n in 0..8: expect(_ask(srv, "[2001:db8::{n + 1}]:500{n}", _T)).to_equal(200)
+        expect(_ask(srv, "[2001:db8::99]:5000", _T)).to_equal(429)
+        expect(srv.early_refusal_v1(_device("[2001:db8::99]:5000"), _T)).to_equal(12)
+        expect(_ask(srv, "192.0.2.1:5000", _T)).to_equal(200)
+        # They end after ten minutes, and a minute later they are forgotten.
+        expect(_ask(srv, "[2001:db8::99]:5000", _T + 659)).to_equal(429)
+        expect(_ask(srv, "[2001:db8::99]:5000", _T + 660)).to_equal(200)
+
+    it "are not counted for an address that tells nobody apart, only for the client and in total":
+        for peer in ["127.0.0.1:5000", "[::1]:5000", "[::ffff:127.0.0.1]:5000", "", "unknown:0", "localhost:80"]:
+            var srv = _server(16)
+            for _n in 0..9: expect(_ask(srv, peer, _T)).to_equal(200)
+            expect(srv.device_flow._count("client/cli")).to_equal(9)
+            # The rows of the client, and one for the client and for each code.
+            expect(srv.device_flow.counts.len()).to_equal(10)
+        var full = _server(16)
+        for _n in 0..256: expect(_ask(full, "", _T)).to_equal(200)
+        expect(_ask(full, "", _T)).to_equal(429)
+
+    it "count no more once the login is done, but the client still counts them":
+        var srv = _server(16)
+        for n in 0..12:
+            val opened = srv.device_flow.begin_device_authorization("cli", "openid", _ISSUER, _T + n, 600, "home").unwrap()
+            srv.device_flow.approve_user_code(opened.user_code, "alice", _T + n).unwrap()
+            expect(srv.exchange_device_code("cli", opened.device_code, _T + n).is_ok()).to_equal(true)
+        expect(srv.device_flow._count("caller/home")).to_equal(0)
+        expect(srv.device_flow._count("client/cli")).to_equal(12)
+
+    it "leave no count behind, whichever way they go":
+        var flow = DeviceFlowStoreV1.new()
+        for n in 0..6:
+            val opened = flow.begin_device_authorization("cli", "openid", _ISSUER, _T + n, 600, "home").unwrap()
+            if n % 2 == 0: flow.approve_user_code(opened.user_code, "alice", _T + n).unwrap()
+        flow.drop_principal_v1("alice")
+        expect(flow.rows.len()).to_equal(3)
+        for key in ["caller/home", "client/cli"]: expect(flow._count(key)).to_equal(3)
+        flow.begin_device_authorization("other", "openid", _ISSUER, _T + 700, 600, "work").unwrap()
+        expect(flow.rows.len()).to_equal(1)
+        # The new one: its client, its caller and its code.
+        expect(flow.counts.len()).to_equal(3)
+
+describe "sessions of an older policy":
+    it "give their rows to new logins when the table is full":
+        var srv = _server(4)
+        for n in 0..4: srv.store.create_session("alice", "dev", "test", _T * 1000 + n, 28800000).unwrap()
+        expect(srv.store.create_session("alice", "dev", "test", _T * 1000, 28800000).is_err()).to_equal(true)
+        srv.store.policy_revision = srv.store.policy_revision + 1
+        val fresh = srv.store.create_session("alice", "dev", "test", _T * 1000, 28800000).unwrap().session_id.value
+        expect(srv.store.session_rows.keys()).to_equal([fresh])
+
+describe "a state that cannot be loaded":
+    it "leaves a server that answers nobody":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        _started(path)
+        var db = SsodAuthorityDbV1.open(path).unwrap()
+        db.saved["device/x"] = "half a row"
+        var srv = _server(16)
+        expect(srv.attach_db_v1(db).is_err()).to_equal(true)
+        expect(srv.store_failed_v1()).to_equal(true)
+        expect(srv.handle_http_request("GET", "/.well-known/jwks.json", "", _T).status).to_equal(503)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+describe "the trust bundle":
+    it "is signed once for an hour and a policy revision":
+        var srv = _server(16)
+        val first = _bundle(srv, _T)
+        expect(_bundle(srv, _T + 3599)).to_equal(first)
+        # A second signature would look the same, so what is served is marked.
+        expect(srv.bundle.at(srv.store.policy_revision, _T / 3600)).to_equal(first)
+        srv.bundle.keep(SsodBundleRowV1(revision: srv.store.policy_revision, hour: _T / 3600, body: "kept"))
+        expect(_bundle(srv, _T + 3599)).to_equal("kept")
+        srv.store.policy_revision = srv.store.policy_revision + 1
+        val second = _bundle(srv, _T + 3599)
+        expect(second == first).to_equal(false)
+        expect(_bundle(srv, _T + 3600) == second).to_equal(false)
+
+describe "the files of the state":
+    it "are only for their owner from the moment they exist":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        SsodAuthorityDbV1.create(path).unwrap()
+        expect(_mode(path)).to_equal(384)
+        var srv = _started(path)
+        # A new log, before the end of a fold could restrict it.
+        expect(file_delete(path + ".wal")).to_equal(true)
+        srv.db.unwrap().start_v1(srv.store, {}).unwrap()
+        val db = srv.db.unwrap()
+        db.log.unwrap().fold().unwrap()
+        db._append(srv.store, [], {}).unwrap()
+        expect(_mode(path + ".wal")).to_equal(384)
+        expect(_mode(path)).to_equal(384)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+describe "a redirect of a client":
+    it "is https, or http to this machine with a port, and nothing that looks like it":
+        for good in ["http://127.0.0.1:1/cb", "http://127.0.0.1:65535", "http://[::1]:8080/cb", "http://127.0.0.1:80?x=@", "https://app.corp.local/cb", "https://app.corp.local:8443"]:
+            expect(good + " {validate_loopback_redirect_uri(good, good).is_ok()}").to_equal(good + " true")
+        for bad in ["http://127.0.0.1:1@other.example/", "http://127.0.0.1:80@other.example:80/cb", "http://[::1]:1@other.example/", "http://127.0.0.1/cb", "http://127.0.0.1:/cb",
+                "http://127.0.0.1:0/cb", "http://127.0.0.1:65536/cb", "http://127.0.0.1.other.example:80/cb", "http://127.0.0.1:1.other.example/cb", "http://127.0.0.1:1\\@other.example/",
+                "http://localhost:80/cb", "http://127.0.0.2:80/cb", "http://[::2]:80/cb", "http://other.example:80/cb", "https://", "https:///cb", "https://app.corp.local@other.example/",
+                "HTTP://127.0.0.1:1/cb", "javascript:1", "ftp://127.0.0.1:1/cb"]:
+            expect(bad + " {validate_loopback_redirect_uri(bad, bad).is_ok()}").to_equal(bad + " false")

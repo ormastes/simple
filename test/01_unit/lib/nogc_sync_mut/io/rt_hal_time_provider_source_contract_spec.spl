@@ -3,7 +3,7 @@ Production rt(hal) monotonic clock declaration specification
 
 ## Purpose and audience
 Source-contract specification over the shipped clock sources
-(`src/lib/nogc_sync_mut/io/time_ops.spl` and the drafted
+(`src/lib/nogc_async_mut/io/time_ops.spl` and the drafted
 `hal_clock_dispatch.spl`), written for the rt(hal) hardening reviewers who
 must confirm the monotonic clock wrapper keeps the bounded critical provider
 contract and a constant-time, allocation-free dispatch leaf.
@@ -39,16 +39,21 @@ to the scalar wrapper — inspect `time_ops.spl` between the
 use std.spec.*
 use std.io_runtime.{file_read}
 
+# The wrappers moved here verbatim on 2026-12-06; CLOCK_FACADE only re-exports them.
+val CLOCK_OWNER = "src/lib/nogc_async_mut/io/time_ops.spl"
+val CLOCK_FACADE = "src/lib/nogc_sync_mut/io/time_ops.spl"
+val WALL_CLOCK_OWNER = "src/lib/sffi/wall_clock.spl"
+
 describe "production rt(hal) monotonic clock declaration":
     it "tags the existing public I/O wrapper with the bounded critical provider contract":
         # @req REQ-009 NFR-005
         # @capture(bit_table): contract fields found between the @rt(hal annotation and the wrapper fn
         step("Read time_ops.spl and locate the bounded provider contract annotation")
         # NOTE: legitimate RED — the @rt(hal, operation: io.clock.monotonic_nanos.v1) bounded-provider
-        # contract annotation does not exist anywhere in src/lib/nogc_sync_mut/io/time_ops.spl
+        # contract annotation does not exist anywhere in src/lib/nogc_async_mut/io/time_ops.spl
         # (grep '@rt(hal' returns nothing, 2026-09-06). The scenario stays red until the
         # contract is authored on the public wrapper.
-        val source = file_read("src/lib/nogc_sync_mut/io/time_ops.spl")
+        val source = file_read(CLOCK_OWNER)
         val operation = source.find("@rt(hal, operation: io.clock.monotonic_nanos.v1,")
         val wrapper = source.find("fn time_now_nanos() -> i64:")
         expect(operation).to_be_greater_than(-1)  # oracle: find() returns -1 on absence; the contract annotation must exist at a real offset
@@ -71,7 +76,7 @@ describe "production rt(hal) monotonic clock declaration":
         # disk and the symbol hal_clock_monotonic_nanos_v1 is declared nowhere under src/
         # (grep over src/, 2026-09-06). The scenario stays red until the canonical dispatch
         # leaf module is created.
-        val source = file_read("src/lib/nogc_sync_mut/io/time_ops.spl")
+        val source = file_read(CLOCK_OWNER)
         val dispatch = file_read("src/lib/nogc_sync_mut/io/hal_clock_dispatch.spl")
         val begin = source.find("fn time_now_nanos() -> i64:")
         val finish = source.find("fn time_now_micros() -> i64:")
@@ -85,17 +90,24 @@ describe "production rt(hal) monotonic clock declaration":
         expect(dispatch).to_contain("fn hal_clock_monotonic_nanos_v1() -> i64:")
         expect(wrapper).to_contain("if value < 0:")
         expect(wrapper).to_contain("E-SFFI-TIME-002")
-        expect(source).to_contain("fn current_time_unix() -> i64:")
-        expect(source).to_contain("fn current_time_ms() -> i64:")
+        val facade = file_read(CLOCK_FACADE)
+        expect(facade).to_contain("time_now_nanos,")
+        expect(facade).to_contain("current_time_unix, current_time_ms")
+        val wall_clock = file_read(WALL_CLOCK_OWNER)
+        expect(wall_clock).to_contain("fn current_time_unix() -> i64:")
+        expect(wall_clock).to_contain("fn current_time_ms() -> i64:")
 
     it "keeps the hot path scalar and free of dynamic storage or diagnostics":
         # @req REQ-011
         # @capture(bit_table): banned-token scan over the extracted wrapper body
         step("Extract the nanos wrapper body and scan it for storage and diagnostic tokens")
-        val source = file_read("src/lib/nogc_sync_mut/io/time_ops.spl")
+        val source = file_read(CLOCK_OWNER)
         val begin = source.find("fn time_now_nanos() -> i64:")
         val finish = source.find("fn time_now_micros() -> i64:")
+        expect(begin).to_be_greater_than(-1)
+        expect(finish).to_be_greater_than(begin)
         val wrapper = source.substring(begin, finish)
+        expect(wrapper).to_contain("fn time_now_nanos() -> i64:")  # proves a real body was extracted
         expect(wrapper.contains("var storage: [")).to_equal(false)
         expect(wrapper.contains("[u8]")).to_equal(false)
         expect(wrapper.contains(".push(")).to_equal(false)

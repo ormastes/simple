@@ -14,16 +14,18 @@ mod mock;
 pub use bdd::{clear_bdd_state, get_blocked_test_count, get_ignored_tests, get_test_results, record_external_test_result};
 pub use core::clear_class_instantiation_state;
 pub(crate) use bdd::{
-    exec_block_value, finish_bare_expect_statement, finish_bdd_matcher, push_bdd_failure, BDD_AFTER_ALL, BDD_AFTER_EACH, BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_COUNTS, BDD_EXPECT_FAILED,
+    eval_cmp_on_values, exec_block_value, finish_bare_expect_statement, finish_bdd_matcher, push_bdd_failure,
+    BDD_AFTER_ALL, BDD_AFTER_EACH, BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_COUNTS, BDD_EXPECT_FAILED,
     BDD_EXPECT_PROVISIONAL, BDD_EXPECT_SEQ, BDD_FAILURE_MSG, BDD_INDENT, BDD_LAZY_VALUES, BDD_MATCHER_COUNT,
     BDD_MATCHER_RAN, BDD_INSIDE_IT, BDD_PROVISIONAL_MSG, BDD_PROVISIONAL_SEQ, BDD_SHARED_EXAMPLES,
 };
 pub(crate) use core::{
     bind_args, bind_args_with_injected, bind_args_with_values, bind_args_with_values_named, name_callee,
-    reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self, captured_env_with_live_globals,
+    reject_accessor_args, reject_accessor_payload, reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self,
+    captured_env_with_live_globals, evaluate_default, with_definition_env,
     exec_function,
-    exec_function_with_bound_args, exec_function_with_captured_env, exec_function_with_values,
-    exec_function_with_values_and_self, exec_ufcs_function_with_values, exec_lambda, write_back_borrow_arguments, execute_function_body,
+    exec_function_with_captured_env, exec_function_with_values,
+    exec_function_with_values_and_self, exec_function_with_values_and_writeback, evaluate_arguments_with_places, evaluate_arguments_with_places_for_candidates, exec_ufcs_function_with_values, exec_lambda, write_back_borrow_arguments, execute_function_body,
     instantiate_class, instantiate_class_with_def, noinit_named_type_default, publish_and_repoint, publish_before_block_clone,
     publish_live_bound_globals, refresh_live_bound_globals, sync_live_bound_globals, sync_owned_captured_globals,
     ProceedContext, IN_NEW_METHOD,
@@ -81,8 +83,9 @@ pub(crate) fn construct_enum_variant(
         .or_else(|| enums.get(&enum_name).cloned())
         .or_else(|| crate::interpreter::BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().get(&enum_name).cloned()))
         .or_else(|| GLOBAL_ENUMS.with(|cell| cell.borrow().get(&enum_name).cloned()));
-    if let Some(enum_def) = enum_def {
-        validate_enum_variant_arity(&enum_def, &variant_name, args.len())?;
+    if let Some(enum_def) = &enum_def {
+        validate_enum_variant_arity(enum_def, &variant_name, args.len())?;
+        reject_accessor_payload(enum_def, &variant_name, args, env, classes, enums)?;
     }
     let payload = if args.is_empty() {
         None
@@ -95,13 +98,72 @@ pub(crate) fn construct_enum_variant(
             .iter()
             .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
             .collect();
-        Some(Box::new(Value::Tuple(vals?)))
+        let vals = match &enum_def {
+            Some(enum_def) => bind_enum_payload(enum_def, &variant_name, args, vals?)?,
+            None => vals?,
+        };
+        Some(Box::new(Value::Tuple(vals)))
     };
     Ok(Value::Enum {
         enum_name,
         variant: variant_name,
         payload,
     })
+}
+
+/// Payload values in declared field order. `values` are the arguments in
+/// written order, already evaluated and counted; a named one goes to the field
+/// of that name (`Shape.Rect(h: 9, w: 2)`), the others fill the remaining
+/// fields in order, as in a function call. A single value has one place, and a
+/// variant with unnamed fields has no names to bind: both stay as written.
+pub(crate) fn bind_enum_payload(
+    enum_def: &EnumDef,
+    variant_name: &str,
+    args: &[Argument],
+    values: Vec<Value>,
+) -> Result<Vec<Value>, CompileError> {
+    if values.len() < 2 || args.iter().all(|arg| arg.name.is_none()) {
+        return Ok(values);
+    }
+    let fields = enum_def
+        .variants
+        .iter()
+        .find(|variant| variant.name == variant_name)
+        .and_then(|variant| variant.fields.as_ref());
+    let names = fields.and_then(|fields| fields.iter().map(|f| f.name.as_deref()).collect::<Option<Vec<_>>>());
+    let Some(names) = names else {
+        return Ok(values);
+    };
+    let refuse = |problem: String| {
+        let ctx = ErrorContext::new()
+            .with_code(codes::UNDEFINED_VARIABLE)
+            .with_help(format!("the fields are: {}", names.join(", ")));
+        CompileError::semantic_with_context(
+            format!("enum construction `{}.{variant_name}`: {problem}", enum_def.name),
+            ctx,
+        )
+    };
+    let mut slots: Vec<Option<Value>> = vec![None; names.len()];
+    let mut positional = Vec::new();
+    for (arg, value) in args.iter().zip(values) {
+        let Some(name) = arg.name.as_deref() else {
+            positional.push(value);
+            continue;
+        };
+        let index = names
+            .iter()
+            .position(|field| *field == name)
+            .ok_or_else(|| refuse(format!("unknown argument '{name}'")))?;
+        if slots[index].replace(value).is_some() {
+            return Err(refuse(format!("argument '{name}' is given twice")));
+        }
+    }
+    let mut positional = positional.into_iter();
+    slots
+        .into_iter()
+        .map(|slot| slot.or_else(|| positional.next()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| refuse("a field has no argument".to_string()))
 }
 
 pub(crate) fn validate_enum_variant_arity(
@@ -749,21 +811,11 @@ fn candidate_declared_by(
 
 /// Owner key of the module that WROTE the code now running, in the form
 /// `FUNCTION_MODULE_OWNER` records: `CURRENT_EXEC_MODULE` alone is `None` at
-/// the entry's top level (an `it` body included) and is the INVOKER's module
-/// inside a closure body. Entry-file fns are owned by `<entry>`, not by the
-/// entry file's key.
+/// the entry's top level (an `it` body included). Entry-file fns are owned by
+/// `<entry>`, not by the entry file's key.
 fn lexical_caller_owner() -> Arc<str> {
     let caller = crate::interpreter::interpreter_module::private_call_caller();
-    let caller_is_entry = crate::interpreter::CURRENT_FILE.with(|c| {
-        c.borrow()
-            .as_deref()
-            .is_some_and(|entry| *crate::interpreter::normalize_path_key(entry).to_string_lossy() == *caller)
-    });
-    if caller_is_entry {
-        Arc::from("<entry>")
-    } else {
-        caller
-    }
+    crate::interpreter::interpreter_module::exec_owner_of(&caller)
 }
 
 /// The calling module's OWN declaration of `name`, when `found` (what a
@@ -911,6 +963,128 @@ fn walk_import_binding_to_declaration(
         }
     }
     None
+}
+
+/// The functions that `namespace.name` means when `namespace` is a module
+/// (`use m`, `use m as namespace`): what that module declares or hands on
+/// under `name`. The flat table knows one function per bare name, of whatever
+/// module came last. `None` when `namespace` is no such module or no function
+/// is found through it.
+pub(crate) fn module_functions(
+    namespace: &str,
+    name: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Option<Vec<Arc<FunctionDef>>> {
+    let source = crate::interpreter::module_namespace_source(namespace)?;
+    // The usual case: one function has this name, and it is of that module.
+    let single = FUNCTION_OVERLOADS.with(|cell| cell.borrow().get(name).is_none_or(|all| all.len() < 2));
+    if let Some(flat) = functions.get(name).filter(|_| single) {
+        if FUNCTION_MODULE_OWNER.with(|cell| owned_by(&cell.borrow(), flat, &source)) {
+            return Some(vec![Arc::clone(flat)]);
+        }
+    }
+    let current = CURRENT_EXEC_MODULE
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| Arc::from("<entry>"));
+    let (owner, source_name, first) =
+        walk_import_binding_to_declaration(&current, source, name.to_string(), functions)?;
+    let mut found = vec![first];
+    for candidate in all_candidates(&source_name, functions) {
+        if !Arc::ptr_eq(&candidate, &found[0]) && function_module_owner(&candidate).is_some_and(|o| o == owner) {
+            found.push(candidate);
+        }
+    }
+    Some(found)
+}
+
+/// `namespace.name(args)` for a module `namespace`; `None` when it is none
+/// (`module_functions`).
+#[allow(clippy::too_many_arguments)]
+/// Execute a resolved function call with AOP `before` / `after_*` interception.
+///
+/// Shared by every user-function call path (`m.f()`, P4 overload/import-bound
+/// dispatch, `Value::Function` dispatch, and P5 flat dispatch) so cross-module
+/// advice cannot be bypassed by overload resolution or qualified calls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_aop(
+    func: &FunctionDef,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    run: impl FnOnce(
+        &mut Env,
+        &mut HashMap<String, Arc<FunctionDef>>,
+        &mut HashMap<String, Arc<ClassDef>>,
+    ) -> Result<Value, CompileError>,
+) -> Result<Value, CompileError> {
+    if core::aop_runtime::has_advice() {
+        if let Some(denial) = core::aop_runtime::run_before(func, env, functions, classes, enums, impl_methods)? {
+            return Ok(denial);
+        }
+        let result = run(env, functions, classes)?;
+        core::aop_runtime::run_after(func, &result, env, functions, classes, enums, impl_methods)?;
+        Ok(result)
+    } else {
+        run(env, functions, classes)
+    }
+}
+
+pub(crate) fn call_module_function(
+    namespace: &str,
+    name: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
+    let Some(candidates) = module_functions(namespace, name, functions) else {
+        return Ok(None);
+    };
+    // A bare-name call spelled `m.f()`: same visibility rule.
+    gate_private_call(&candidates[0].name, &candidates[0])?;
+    if candidates.len() == 1 {
+        let func = &candidates[0];
+        return run_with_aop(func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+            core::exec_function(func, args, env, functions, classes, enums, impl_methods, None)
+        })
+        .map(Some);
+    }
+    let (values, places) = core::evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
+    // The values are in the order of the call, so named ones do not rank.
+    let by_type = if args.iter().any(|arg| arg.name.is_some()) {
+        None
+    } else {
+        select_overload(&candidates, &values, None)
+    };
+    let func = by_type
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|f| {
+                    let required = f.params.iter().filter(|p| p.default.is_none()).count();
+                    (required..=f.params.len()).contains(&values.len())
+                })
+                .cloned()
+        })
+        .unwrap_or_else(|| Arc::clone(&candidates[0]));
+    run_with_aop(&func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+        core::exec_function_with_values_and_writeback(
+            &func,
+            values,
+            places,
+            args,
+            env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )
+    })
+    .map(Some)
 }
 
 fn visibility_caller_for_owner(current: &Arc<str>) -> Arc<str> {
@@ -1484,7 +1658,7 @@ fn presence_selection_values(args: &[Argument], values: &[Value]) -> Option<Vec<
         args.iter()
             .zip(values)
             .map(|(arg, value)| match (&arg.value, value) {
-                (Expr::ExistsCheck(_), Value::Bool(_)) => value.clone(),
+                (Expr::ExistsCheck(_), Value::Bool(_)) => Value::Bool(true),
                 (Expr::ExistsCheck(_), Value::Nil) => Value::Bool(false),
                 (Expr::ExistsCheck(_), _) => Value::Bool(true),
                 _ => value.clone(),
@@ -1632,12 +1806,11 @@ where
         return Ok(None);
     };
     if static_matching.next().is_none() {
+        reject_accessor_args(&first.name, &first.params, args, env, classes, enums)?;
         core::reject_typed_literal_args_for_slice(&first.params, args).map_err(|e| core::name_callee(e, first))?;
     }
-    let evaluated_args: Vec<Value> = args
-        .iter()
-        .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-        .collect::<Result<Vec<_>, _>>()?;
+    let (evaluated_args, arg_places) =
+        core::evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
     let Some(func) = select_named_static_overload(candidates, method_name, &evaluated_args) else {
         return Ok(None);
     };
@@ -1652,7 +1825,17 @@ where
         }
         core::IN_NEW_METHOD.with(|set| set.borrow_mut().insert(type_name.to_string()));
     }
-    let result = core::exec_function_with_values(&func, &evaluated_args, env, functions, classes, enums, impl_methods);
+    let result = core::exec_function_with_values_and_writeback(
+        &func,
+        evaluated_args,
+        arg_places,
+        args,
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+    );
     if is_new_method {
         core::IN_NEW_METHOD.with(|set| set.borrow_mut().remove(type_name));
     }
@@ -1745,7 +1928,11 @@ pub(crate) fn call_value_as_callable_once(
             // only at flat-function dispatch misses nested functions entirely.
             let intercept = core::aop_runtime::has_advice();
             if intercept {
-                core::aop_runtime::run_before(&def, env, functions, classes, enums, impl_methods)?;
+                if let Some(denial) =
+                    core::aop_runtime::run_before(&def, env, functions, classes, enums, impl_methods)?
+                {
+                    return Ok(Some(denial));
+                }
             }
             let result = match pre.take() {
                 Some((values, places)) => core::exec_function_with_values_and_captured_env(
@@ -2042,17 +2229,19 @@ pub(crate) fn evaluate_identifier_user_call(
                 // name), not the call-site spelling.
                 gate_private_call(&func.name, &func)?;
                 let dsl = (!env.is_local(name)).then(|| bdd::begin_spec_dsl_def(&func)).flatten();
-                let call_res = core::exec_function_with_values_and_writeback(
-                    &func,
-                    evaluated_args,
-                    arg_places,
-                    args,
-                    env,
-                    functions,
-                    classes,
-                    enums,
-                    impl_methods,
-                );
+                let call_res = run_with_aop(&func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function_with_values_and_writeback(
+                        &func,
+                        evaluated_args,
+                        arg_places,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )
+                });
                 return bdd::finish_spec_dsl_def(args, dsl, call_res);
             }
             // Own-module definitions first: `FUNCTION_OVERLOADS` is keyed by
@@ -2068,8 +2257,7 @@ pub(crate) fn evaluate_identifier_user_call(
             let own: Vec<Arc<FunctionDef>> = overloads
                 .iter()
                 .filter(|candidate| {
-                    function_module_owner(candidate)
-                        .is_some_and(|o| *o == *caller || *o == *current_exec)
+                    function_module_owner(candidate).is_some_and(|o| *o == *caller)
                 })
                 .cloned()
                 .collect();
@@ -2187,17 +2375,19 @@ pub(crate) fn evaluate_identifier_user_call(
                     );
                 }
                 let dsl = (!env.is_local(name)).then(|| bdd::begin_spec_dsl_def(&func)).flatten();
-                let call_res = core::exec_function_with_values_and_writeback(
-                    &func,
-                    evaluated_args,
-                    arg_places,
-                    args,
-                    env,
-                    functions,
-                    classes,
-                    enums,
-                    impl_methods,
-                );
+                let call_res = run_with_aop(&func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function_with_values_and_writeback(
+                        &func,
+                        evaluated_args,
+                        arg_places,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )
+                });
                 return bdd::finish_spec_dsl_def(args, dsl, call_res);
             }
             pre_evaluated = Some((evaluated_args, arg_places));
@@ -2318,14 +2508,7 @@ pub(crate) fn evaluate_identifier_user_call(
             ),
             None => core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None),
         };
-        let call_res = if has_advice {
-            core::aop_runtime::run_before(&func, env, functions, classes, enums, impl_methods)?;
-            let result = run(env, functions, classes)?;
-            core::aop_runtime::run_after(&func, &result, env, functions, classes, enums, impl_methods)?;
-            Ok(result)
-        } else {
-            run(env, functions, classes)
-        };
+        let call_res = run_with_aop(&func, env, functions, classes, enums, impl_methods, run);
         return bdd::finish_spec_dsl_def(args, dsl, call_res);
     }
 
@@ -2675,6 +2858,11 @@ pub(crate) fn evaluate_call(
         if user_defined && !builtin_wins && super::interpreter_eval::is_user_facing_prelude(name.as_str()) {
             warn_prelude_shadow_once(name.as_str(), functions, false);
         }
+        if let Some(target_builtin) = super::interpreter_state::resolve_builtin_function_alias(name) {
+            if let Some(result) = builtins::eval_builtin(&target_builtin, args, env, functions, classes, enums, impl_methods)? {
+                return Ok(result);
+            }
+        }
         if builtin_wins && !local_callable_shadows(env) {
             if let Some(result) = builtins::eval_builtin(name, args, env, functions, classes, enums, impl_methods)? {
                 return Ok(result);
@@ -2726,16 +2914,18 @@ pub(crate) fn evaluate_call(
                         // Qualifying a private fn does not make it visible.
                         gate_private_call(&def.name, &def)?;
                         let mut captured_env_clone = Env::clone(&captured_env);
-                        return core::exec_function_with_captured_env(
-                            &def,
-                            args,
-                            env,
-                            &mut captured_env_clone,
-                            functions,
-                            classes,
-                            enums,
-                            impl_methods,
-                        );
+                        return run_with_aop(&def, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                            core::exec_function_with_captured_env(
+                                &def,
+                                args,
+                                env,
+                                &mut captured_env_clone,
+                                functions,
+                                classes,
+                                enums,
+                                impl_methods,
+                            )
+                        });
                     }
                     if let Value::Constructor { class_name } = func_val {
                         if let Some(ns_class_def) =
@@ -2855,6 +3045,7 @@ pub(crate) fn evaluate_call(
             if let Some(enum_def) = enum_def_opt {
                 if enum_def.variants.iter().any(|v| &v.name == field) {
                     validate_enum_variant_arity(&enum_def, field, args.len())?;
+                    reject_accessor_payload(&enum_def, field, args, env, classes, enums)?;
                     let payload = if args.is_empty() {
                         None
                     } else if args.len() == 1 {
@@ -2871,7 +3062,7 @@ pub(crate) fn evaluate_call(
                         for arg in args {
                             values.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
                         }
-                        Some(Box::new(Value::Tuple(values)))
+                        Some(Box::new(Value::Tuple(bind_enum_payload(&enum_def, field, args, values)?)))
                     };
                     // WRITE side of the enum-payload provenance diagnostic
                     // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1): the generic
@@ -2896,6 +3087,7 @@ pub(crate) fn evaluate_call(
             {
                 if enum_def.variants.iter().any(|v| &v.name == field) {
                     validate_enum_variant_arity(&enum_def, field, args.len())?;
+                    reject_accessor_payload(&enum_def, field, args, env, classes, enums)?;
                     let payload = if args.is_empty() {
                         None
                     } else if args.len() == 1 {
@@ -2912,7 +3104,7 @@ pub(crate) fn evaluate_call(
                         for arg in args {
                             values.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
                         }
-                        Some(Box::new(Value::Tuple(values)))
+                        Some(Box::new(Value::Tuple(bind_enum_payload(&enum_def, field, args, values)?)))
                     };
                     // WRITE side of the enum-payload provenance diagnostic
                     // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1): the generic
@@ -2932,24 +3124,35 @@ pub(crate) fn evaluate_call(
             }
 
             // Fall back to global functions if module lookup failed
+            if env.get(module_name).is_none() {
+                if let Some(result) =
+                    call_module_function(module_name, field, args, env, functions, classes, enums, impl_methods)?
+                {
+                    return Ok(result);
+                }
+            }
             if let Some(func) = caller_bound_function(field, functions) {
                 // A bare-name call spelled `m.f()`: same visibility rule.
                 gate_private_call(&func.name, &func)?;
-                return core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None);
+                return run_with_aop(&func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None)
+                });
             } else if classes.contains_key(field) {
                 return core::instantiate_class(field, args, env, functions, classes, enums, impl_methods);
             } else if let Some(Value::Function { def, captured_env, .. }) = env.get(field).cloned() {
                 let mut captured_env_clone = Env::clone(&captured_env);
-                return core::exec_function_with_captured_env(
-                    &def,
-                    args,
-                    env,
-                    &mut captured_env_clone,
-                    functions,
-                    classes,
-                    enums,
-                    impl_methods,
-                );
+                return run_with_aop(&def, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function_with_captured_env(
+                        &def,
+                        args,
+                        env,
+                        &mut captured_env_clone,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )
+                });
             }
 
             // Cross-module fallback for FieldAccess: the module-qualified class
@@ -3050,6 +3253,7 @@ pub(crate) fn evaluate_call(
             if let Some(enum_def) = path_enum_def.as_ref() {
                 if enum_def.variants.iter().any(|v| &v.name == method_name) {
                     validate_enum_variant_arity(enum_def, method_name, args.len())?;
+                    reject_accessor_payload(enum_def, method_name, args, env, classes, enums)?;
                     let payload = if args.is_empty() {
                         None
                     } else if args.len() == 1 {
@@ -3066,7 +3270,7 @@ pub(crate) fn evaluate_call(
                         for arg in args {
                             values.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
                         }
-                        Some(Box::new(Value::Tuple(values)))
+                        Some(Box::new(Value::Tuple(bind_enum_payload(enum_def, method_name, args, values)?)))
                     };
                     // WRITE side of the enum-payload provenance diagnostic
                     // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1): the generic
@@ -3376,6 +3580,7 @@ pub(crate) fn evaluate_call(
             if let Some(enum_def) = tail_enum_def.as_ref() {
                 if enum_def.variants.iter().any(|v| v.name == *method_name) {
                     validate_enum_variant_arity(enum_def, method_name, args.len())?;
+                    reject_accessor_payload(enum_def, method_name, args, env, classes, enums)?;
                     let payload = if args.is_empty() {
                         None
                     } else if args.len() == 1 {
@@ -3392,7 +3597,7 @@ pub(crate) fn evaluate_call(
                             .iter()
                             .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
                             .collect();
-                        Some(Box::new(Value::Tuple(vals?)))
+                        Some(Box::new(Value::Tuple(bind_enum_payload(enum_def, method_name, args, vals?)?)))
                     };
                     // WRITE side of the enum-payload provenance diagnostic
                     // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1): the generic
@@ -3588,10 +3793,29 @@ pub(crate) fn evaluate_call(
             )
         }
         Value::BlockClosure { nodes, env: captured } => {
-            let captured_clone = Env::clone(&captured);
-            let _closure_origin =
+            let closure_origin =
                 crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-            block_execution::exec_block_closure(&nodes, &captured_clone, functions, classes, enums, impl_methods)
+            core::publish_and_repoint(env);
+            let mut local_env = Env::clone(&captured);
+            core::refresh_live_bound_globals(&mut local_env);
+            env.release_scope();
+            core::mark_nodes_locals(&nodes, &mut local_env);
+            let result = match block_execution::exec_block_closure_into(
+                &nodes,
+                &mut local_env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            ) {
+                Err(CompileError::BlockReturn(value)) => Ok(value),
+                Err(CompileError::ArmReturn(value)) => Ok(*value),
+                other => other,
+            };
+            drop(closure_origin);
+            local_env.release_scope();
+            core::sync_live_bound_globals(&local_env, env);
+            result
         }
         Value::Function { def, captured_env, .. } => {
             let mut captured_env_clone = Env::clone(&captured_env);

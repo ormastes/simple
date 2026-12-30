@@ -122,6 +122,17 @@ fn _cookie_name_is_ascii_token(name: text) -> bool:
             return false
     return true
 
+fn _cookie_value_is_safe(value: text) -> bool:
+    """Reject CTL bytes (including CR/LF/NUL) and ';' in cookie values."""
+    val value_blen = value.byte_len()
+    var i = 0
+    while i < value_blen:
+        val code = value.byte_at(i)
+        if code < 32 or code == 127 or code == 59:
+            return false
+        i = i + 1
+    return true
+
 pub fn validate_set_cookie(cookie: Cookie, origin: Origin, now: i64) -> CookieVerdict:
     """Decide whether `origin` may set `cookie`. Deny-wins.
 
@@ -140,6 +151,9 @@ pub fn validate_set_cookie(cookie: Cookie, origin: Origin, now: i64) -> CookieVe
         return CookieVerdict.reject("empty-name")
     if not _cookie_name_is_ascii_token(name):
         return CookieVerdict.reject("invalid-name")
+
+    if not _cookie_value_is_safe(cookie.value):
+        return CookieVerdict.reject("invalid-value")
 
     if _same_site_is_none(cookie) and not cookie.secure:
         return CookieVerdict.reject("samesite-none-requires-secure")
@@ -305,9 +319,17 @@ pub fn apply_max_age(cookie: Cookie, header: text, now: i64) -> Cookie:
                 # must remain an explicit expired value.
                 expires_at = if expiry <= 0: -1 else: expiry
     if val Some(seconds) = max_age:
-        var expiry = now + seconds
+        var expiry: i64 = -1
         if seconds <= 0:
             expiry = now - 1
+        elif now > 0 and seconds > 9223372036854775807 - now:
+            expiry = 9223372036854775807
+        else:
+            expiry = now + seconds
+        # Zero is reserved for session cookies; an expired or matching-epoch
+        # Max-Age must remain explicitly expired rather than session-scoped.
+        if expiry == 0:
+            expiry = -1
         return Cookie {
             name: cookie.name,
             value: cookie.value,
@@ -363,7 +385,7 @@ fn _parse_rfc1123(raw: text) -> i64?:
     val hour = _digits_to_i64(clock[0])
     val minute = _digits_to_i64(clock[1])
     val second = _digits_to_i64(clock[2])
-    if not day.? or not year.? or not hour.? or not minute.? or not second.?:
+    if day.is_none() or year.is_none() or hour.is_none() or minute.is_none() or second.is_none():
         return None
     if (year! < 1601 or year! > 9999 or day! < 1 or
         day! > days_in_month(year!, month) or hour! < 0 or hour! > 23 or

@@ -1,0 +1,119 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+Prevention spec for `native_array_store_shares_source_2026-12-23`.
+
+Verifies:
+1. Move-if-dead (`D1` / `[S3]`): storing a fresh local array as its final use
+   transfers ownership with zero array-copy loop / `rt_array_copy` call.
+2. Zero-copy read-only projections (`[S3]`): `s.arr[i]`, `s.arr.len()`, and
+   `for x in s.arr` emit zero array copies.
+3. Self-assignment and overwrite drops (`[S1]`): `b = a; b = b; b = [9]` executes
+   safely under `M_PERTURB=165` without double-free or use-after-free.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+val MOVE_AND_BORROW_FIXTURE = """
+struct Packet:
+    bytes: [u8]
+
+fn dead_handover_moves() -> Packet:
+    var buf: [u8] = [1u8, 2u8, 3u8]
+    buf.push(4u8)
+    Packet(bytes: buf)
+
+fn live_store_copies() -> i64:
+    var buf: [u8] = [1u8, 2u8]
+    val p = Packet(bytes: buf)
+    buf[0] = 9u8
+    (p.bytes[0] as i64) + (buf[0] as i64)
+
+fn readonly_field_projection(p: Packet) -> i64:
+    var acc = p.bytes.len()
+    for b in p.bytes:
+        acc = acc + (b as i64)
+    acc + (p.bytes[0] as i64)
+
+fn main() -> i64:
+    val p = dead_handover_moves()
+    readonly_field_projection(p) + live_store_copies()
+"""
+
+val SELF_ASSIGN_AND_INSERT_PROGRAM = """
+fn main() -> i64:
+    var a = [10, 20]
+    var b = [1]
+    var i = 0
+    while i < 200:
+        b = a
+        b = b
+        b.push(30)
+        b = [99]
+        i = i + 1
+    var rows: [[i64]] = [[7, 8]]
+    rows.insert(0, a)
+    a[0] = 555
+    print "{rows[0][0]} {a[0]} {a.len()} {b[0]}"
+    0
+"""
+
+fn lower_m6_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_calls(mir: MirModule, fn_name: text, rt_name: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var c = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, cop, _):
+                            match cop.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(s), _):
+                                    if s == rt_name: c = c + 1
+                                case _: ()
+                        case _: ()
+            return c
+    -1
+
+describe "M6 array store move-if-dead, read-only borrow, and self-assign prevention":
+    it "moves dead local sources with zero rt_array_copy while copying live sources":
+        val mir = lower_m6_mir(MOVE_AND_BORROW_FIXTURE)
+        expect(count_calls(mir, "dead_handover_moves", "rt_array_copy")).to_equal(0)
+        expect(count_calls(mir, "live_store_copies", "rt_array_copy")).to_equal(1)
+
+    it "keeps read-only field indexing, .len(), and for-iteration zero-copy ([S3])":
+        val mir = lower_m6_mir(MOVE_AND_BORROW_FIXTURE)
+        expect(count_calls(mir, "readonly_field_projection", "rt_array_copy")).to_equal(0)
+
+    if host_os() == "linux":
+        it "handles self-assignment, overwrite loops, and .insert(i, arr) without UAF or aliasing":
+            val out = native_program_output(SELF_ASSIGN_AND_INSERT_PROGRAM, "m6_array_store_self_assign_prev")
+            expect(out).to_equal("10 555 2 99\n")

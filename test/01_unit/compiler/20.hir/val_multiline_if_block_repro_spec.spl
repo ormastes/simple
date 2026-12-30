@@ -1,0 +1,70 @@
+# @cover src/compiler/10.frontend/core/parser.spl
+# @cover src/compiler/10.frontend/core/parser_expr.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# `val x = if c:` with multi-line arm blocks keeps `x` resolved on the next line
+
+Reproducer for `hir_val_from_multiline_if_blocks_is_unresolved_2026-12-24`:
+when `val x = if c:` has a multi-line indented `else:` block followed by a
+parenthesised expression `((x / 2) * 4.0) as i64`, the parser previously
+consumed `TOK_DEDENT` inside `parse_block()` and then glued `((x / 2) * 4.0)`
+onto the `if` expression as a call tail inside the `val x` initialiser, causing
+HIR lowering to fail with `unresolved name: x`.
+"""
+
+# @tag: unit, compiler, parser, hir
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val REPRO_SRC = "fn blockarm(c: bool, n: i64, d: f64) -> i64:\n" +
+    "    val x = if c:\n" +
+    "        val t = n + 1\n" +
+    "        t\n" +
+    "    else:\n" +
+    "        d\n" +
+    "    ((x / 2) * 4.0) as i64\n" +
+    "pub fn answer(k: i64) -> i64:\n" +
+    "    if k == 0: blockarm(true, 2, 1.5)\n" +
+    "    elif k == 1: blockarm(false, 2, 1.5)\n" +
+    "    elif k == 2: blockarm(true, 3, 2.5)\n" +
+    "    else: blockarm(false, 3, 2.5)\n"
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source + "fn main() -> text: \"\{answer(0)\} \{answer(1)\} \{answer(2)\} \{answer(3)\}\"\n", "multiline_if_repro.spl", "multiline_if_repro", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("multiline_if_repro.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+describe "Reproducer: val from multi-line if blocks followed by parenthesised expression":
+    it "parses as two statements and lowers with zero HIR errors":
+        val ast = parse_full_frontend(REPRO_SRC, "e2.spl", "e2", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        var stmt_count = 0
+        for fk in ast.functions.keys():
+            if ast.functions[fk].name == "blockarm":
+                stmt_count = ast.functions[fk].body.stmts.len()
+        expect(stmt_count).to_equal(2)
+        var lowering = HirLowering.with_filename("e2.spl")
+        val _hir = lowering.lower_module(ast)
+        expect(lowering.errors.len()).to_equal(0)
+
+    it "evaluates the float-joined binding identically in interpreter and native":
+        expect(interpreted(REPRO_SRC)).to_equal("6 3 8 5")
+        if host_os() == "linux":
+            expect(ae_run(REPRO_SRC + "fn main():\n    print \"\{answer(0)\} \{answer(1)\} \{answer(2)\} \{answer(3)\}\"\n", "multiline_if_repro")).to_equal("6 3 8 5\n")

@@ -1,0 +1,77 @@
+# @cover src/compiler/10.frontend/desugar/placeholder_lambda.spl
+# @req REQ-SSPEC-UNIT
+# Bug placeholder_val_initializer_makes_no_lambda_2026-12-24:
+# `val f = _1 * 2` and `val g = ap(_1, 4)` (as well as `var`, template, and
+# module-level initializers) must turn a leftover placeholder into a lambda
+# in the self-hosted compiler and execute cleanly through HIR -> MIR -> LLVM.
+
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.common.config.{Logger}
+
+fn hir_errors(name: text, source: text) -> text:
+    val parsed = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val _ = lowering.lower_module(parsed)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        if not e.message.starts_with("[W-"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+describe "placeholder val/var initializer makes a lambda":
+    it "lowers local and module-level val/var placeholder initializers cleanly in HIR":
+        val src = """fn ap(a: i64, b: i64) -> i64: a + b
+fn apply(f: fn(i64) -> i64, x: i64) -> i64: f(x)
+val mf = _1 * 2
+val mg = ap(_1, 4)
+val mt = "v={_1}"
+fn main() -> i64:
+    val f = _1 * 2
+    val g = ap(_1, 4)
+    val h = apply(_1, 5)
+    var v = _1 + 10
+    val sub = _2 - _1
+    val add = _ + _
+    val tpl = "n={_1}"
+    print "{f(3)} {g(3)} {h(f)} {v(2)} {sub(3, 10)} {add(4, 5)} {tpl(7)} {mf(3)} {mg(3)} {mt(9)}"
+    0
+"""
+        expect(hir_errors("ph_val_init_hir", src)).to_equal("")
+
+    if host_os() != "linux":
+        skip("executes val f = _1 * 2 and val g = ap(_1, 4) natively through self-hosted LLVM", "the link line uses Linux linker flags")
+    else:
+        it "executes val f = _1 * 2 and val g = ap(_1, 4) natively through self-hosted LLVM":
+            val src_mul = """fn main() -> i64:
+    val f = _1 * 2
+    print f(3)
+    0
+"""
+            expect(native_program_output(src_mul, "ph_val_init_mul")).to_equal("6\n")
+
+            val src_ap = """fn ap(a: i64, b: i64) -> i64: a + b
+fn main() -> i64:
+    val g = ap(_1, 4)
+    var h = _1 + 10
+    val sub = _2 - _1
+    val add = _ + _
+    val tpl = "v={_1}"
+    print "{g(3)} {h(5)} {sub(3, 10)} {add(4, 5)} {tpl(9)}"
+    0
+"""
+            expect(native_program_output(src_ap, "ph_val_init_ap")).to_equal("7 15 7 9 v=9\n")
+
+            val src_apply = """fn dbl(x: i64) -> i64: x * 2
+fn apply(f: fn(i64) -> i64, x: i64) -> i64: f(x)
+fn main() -> i64:
+    val run = apply(_1, 4)
+    print run(dbl)
+    0
+"""
+            expect(native_program_output(src_apply, "ph_val_init_apply")).to_equal("8\n")

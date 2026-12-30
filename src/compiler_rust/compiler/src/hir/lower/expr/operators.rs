@@ -409,13 +409,25 @@ impl Lowerer {
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         self.check_unit_binary(op, left, right, ctx)?;
-        let mut left_hir = self.lower_expr(left, ctx)?;
+        let saved_target = self.expected_target_type.take();
+        let operand_target = if matches!(op, ast::BinOp::And | ast::BinOp::Or) {
+            saved_target
+        } else {
+            None
+        };
+        self.expected_target_type = operand_target;
+        let left_res = self.lower_expr(left, ctx);
+        self.expected_target_type = saved_target;
+        let mut left_hir = left_res?;
         if let (ast::BinOp::Is, Expr::Identifier(name)) = (op, right) {
             if let Some((index, _)) = self.union_member(left_hir.ty, &ast::Type::Simple(name.clone())) {
                 return Ok(Self::union_member_test(&left_hir, index));
             }
         }
-        let mut right_hir = self.lower_expr(right, ctx)?;
+        self.expected_target_type = operand_target;
+        let right_res = self.lower_expr(right, ctx);
+        self.expected_target_type = saved_target;
+        let mut right_hir = right_res?;
         // Compare a guarded sequence to a bare sequence by value. Comparisons
         // with nil and other Option values must still check the original tags.
         if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq | ast::BinOp::Add) {
@@ -424,6 +436,20 @@ impl Lowerer {
             }
             if matches!(self.module.types.get(left_hir.ty), Some(HirType::String | HirType::Array { .. })) {
                 right_hir = self.guarded_sequence_read(right_hir, ctx);
+            }
+        }
+        // `a.last() == nil` / `a.last() is nil` tests the Option; a tested
+        // binding of an accessor is compared as `T?` only with an optional.
+        if matches!(op, ast::BinOp::Eq | ast::BinOp::Is | ast::BinOp::NotEq) && right_hir.ty == TypeId::NIL {
+            left_hir = self.scalar_accessor_as_optional(left_hir);
+        } else if matches!(op, ast::BinOp::Eq | ast::BinOp::Is | ast::BinOp::NotEq) && left_hir.ty == TypeId::NIL {
+            right_hir = self.scalar_accessor_as_optional(right_hir);
+        } else if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) {
+            if self.is_option_type(right_hir.ty) {
+                left_hir = Self::narrowed_view_retarget(left_hir, true, ctx);
+            }
+            if self.is_option_type(left_hir.ty) {
+                right_hir = Self::narrowed_view_retarget(right_hir, true, ctx);
             }
         }
         let left_hir = Box::new(left_hir);
@@ -492,7 +518,9 @@ impl Lowerer {
                 | ast::BinOp::LtEq
                 | ast::BinOp::GtEq
         ) && (self.optional_boxint_scalar_inner(left_hir.ty).is_some()
-            || self.optional_boxint_scalar_inner(right_hir.ty).is_some())
+            || self.optional_boxint_scalar_inner(right_hir.ty).is_some()
+            || self.is_optional_float(left_hir.ty)
+            || self.is_optional_float(right_hir.ty))
         {
             return Err(LowerError::Unsupported(format!(
                 "cannot apply `{:?}` to an optional value that has not been unwrapped; \
@@ -784,6 +812,39 @@ impl Lowerer {
             {
                 TypeId::F64
             }
+            // Narrow unsigned (`u8`/`u16`/`u32`) beside a signed integer in `/`
+            // or `%` widens the unsigned operand by value and performs signed
+            // 64-bit arithmetic, so the expression result is `i64` unless the
+            // RHS is a non-negative plain integer literal fitting in the narrow
+            // unsigned LHS (e.g. `x_u32 / 2`, which keeps `u32`).
+            // Bug: doc/08_tracking/bug/seed_narrow_unsigned_beside_i64_divides_unsigned_2026-12-26.md
+            ast::BinOp::Div | ast::BinOp::Mod
+                if matches!(left_hir.ty, TypeId::U8 | TypeId::U16 | TypeId::U32)
+                    && matches!(
+                        right_hir.ty,
+                        TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64
+                    ) =>
+            {
+                let max_val: i64 = match left_hir.ty {
+                    TypeId::U8 => 0xFF,
+                    TypeId::U16 => 0xFFFF,
+                    TypeId::U32 => 0xFFFF_FFFF,
+                    _ => unreachable!(),
+                };
+                let rhs_in_range_lit = matches!(right_hir.kind, HirExprKind::Integer(n) if (0..=max_val).contains(&n))
+                    && matches!(right, Expr::Integer(_));
+                if rhs_in_range_lit {
+                    left_hir.ty
+                } else {
+                    TypeId::I64
+                }
+            }
+            ast::BinOp::Div | ast::BinOp::Mod
+                if matches!(left_hir.ty, TypeId::I8 | TypeId::I16 | TypeId::I32)
+                    && matches!(right_hir.ty, TypeId::U8 | TypeId::U16 | TypeId::U32) =>
+            {
+                TypeId::I64
+            }
             _ => left_hir.ty,
         };
 
@@ -817,6 +878,10 @@ impl Lowerer {
         // payload form). Mirrors the existing `not x.?` fix in `lower_unary`.
         if matches!(op, ast::BinOp::And | ast::BinOp::Or) {
             Self::coerce_exists_value_to_bool_in_place(&mut lowered);
+            if let HirExprKind::Binary { left, right, .. } = &lowered.kind {
+                self.reject_optional_bool_condition(left.ty, "an operand of `and`/`or`")?;
+                self.reject_optional_bool_condition(right.ty, "an operand of `and`/`or`")?;
+            }
         }
         Ok(lowered)
     }
@@ -839,6 +904,15 @@ impl Lowerer {
         } else {
             Box::new(self.lower_expr(operand, ctx)?)
         };
+        if matches!(op, ast::UnaryOp::Not) {
+            self.reject_optional_bool_condition(operand_hir.ty, "an operand of `not`")?;
+        }
+        // A `&mut T` parameter is lowered as a `T`, so `*p` is `p`.
+        if matches!(op, ast::UnaryOp::Deref)
+            && matches!(operand_hir.kind, HirExprKind::Local(i) if ctx.locals[i].borrowed_mut)
+        {
+            return Ok(*operand_hir);
+        }
         let ty = match op {
             ast::UnaryOp::Not => TypeId::BOOL,
             ast::UnaryOp::Ref | ast::UnaryOp::RefMut => {
@@ -951,7 +1025,11 @@ impl Lowerer {
         // launder it into an interpreter fallback (exec_core.rs
         // `jit_failure_must_propagate`).
         // Bug: optional_as_cast_yields_zero_2026_11_09.
-        if ctx.unsafe_depth == 0 && Self::is_numeric_type_id(target) && self.is_optional_source_type(expr_hir.ty) {
+        // Bug: seed_jit_cast_to_bool_of_text_and_float_wrong_2026-12-24.
+        if ctx.unsafe_depth == 0
+            && (Self::is_numeric_type_id(target) || target == TypeId::BOOL)
+            && self.is_optional_source_type(expr_hir.ty)
+        {
             return Err(LowerError::OptionalCast {
                 target: self.type_display_name(target),
             });
@@ -980,6 +1058,11 @@ impl Lowerer {
         )
     }
 
+    /// `f64?` or `f32?`: arithmetic on it read the Option word as a number.
+    fn is_optional_float(&self, ty: TypeId) -> bool {
+        matches!(self.module.types.optional_inner(ty), Some(TypeId::F32 | TypeId::F64))
+    }
+
     /// `T?` in either of its two HIR spellings: the registry's optional id
     /// (`register_optional`, from `T?`) or the builtin `Option<T>` enum.
     pub(in crate::hir::lower) fn is_optional_source_type(&self, ty: TypeId) -> bool {
@@ -989,7 +1072,7 @@ impl Lowerer {
         matches!(self.module.types.get(ty), Some(HirType::Enum { name, .. }) if name == "Option")
     }
 
-    fn type_display_name(&self, ty: TypeId) -> String {
+    pub(super) fn type_display_name(&self, ty: TypeId) -> String {
         match self.module.types.get(ty) {
             Some(HirType::Int { bits, signedness }) => {
                 format!("{}{bits}", if matches!(signedness, Signedness::Signed) { "i" } else { "u" })

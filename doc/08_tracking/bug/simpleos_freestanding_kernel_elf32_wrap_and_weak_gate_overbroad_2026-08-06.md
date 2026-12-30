@@ -1,7 +1,7 @@
 # SimpleOS freestanding x86_64 kernel: universal ELF32 multiboot wrap + overbroad weak-symbol gate blocked every OVMF/GRUB-EFI board-proxy build — FIXED; a further in-guest rc=70 blocker remains open
 
 - **ID:** simpleos_freestanding_kernel_elf32_wrap_and_weak_gate_overbroad_2026-08-06
-- **Status:** Two root causes FIXED and verified (kernel now builds ELF64 and
+- **Status:CLOSED — 2026-12-22 (Wave 3A verified on thor)
   passes both host-side gates, boots through L1-L3 under real OVMF pflash). A
   third, downstream, separate blocker remains OPEN: the in-guest
   `/usr/bin/simple /hello.spl` FS-exec run exits `rc=70`. Narrowed (not fixed):

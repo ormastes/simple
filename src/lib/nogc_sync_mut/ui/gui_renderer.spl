@@ -33,8 +33,8 @@ use std.nogc_sync_mut.gpu.native_session_owner_v1.{NativeSessionOwnerV1,
     native_session_owner_is_live_v1, native_session_owner_claim_destroy_v1,
     native_session_owner_finish_destroy_v1}
 use std.diag.{dbg_stage, dbg_event_hop, dbg_events_on}
-use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64, raw_read_u8}
-use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64, raw_read_i32, raw_read_u8}
+use std.common.ui.chrome_layout.{ChromeLayout, WindowFrameMode, window_frame_mode_from_wire, resolve_window_frame_mode}
 
 @unsafe(reason: "raw function address and dynamic integer ABI remain caller-owned", capabilities: [ffi, raw_ptr])
 extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
@@ -42,6 +42,8 @@ extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
 extern fn spl_wffi_call_bool1_checked(fptr: i64, arg0: i64, out_value: i64) -> i64
 @unsafe(reason: "borrows an untyped foreign string pointer; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
 extern fn spl_str_ptr(s: text) -> i64
+@unsafe(reason: "copies a caller-validated clipboard span to owned bytes; contract: source remains live until copy completes", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
 @unsafe(reason: "nonnull raw store; staging buffer owner validates bounds", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
 @unsafe(reason: "nonnull raw store; staging buffer owner validates bounds", capabilities: [ffi, raw_ptr])
@@ -49,11 +51,73 @@ extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
 @unsafe(reason: "bulk writes validated u32 pixels into a foreign staging pointer", capabilities: [ffi, raw_ptr])
 extern fn rt_write_u32s_to_raw(addr: i64, pixels: [u32]) -> i64
 use std.io_runtime.{env_get}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new_gate, mutex_lock_gate, mutex_unlock}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_bytes}
 use std.nogc_sync_mut.io.metal_sffi.{metal_sffi_is_available, metal_sffi_init, metal_sffi_device_count}
+
+val GUI_COMMITTED_TEXT_MAX_BYTES: i64 = 4096
+val GUI_CLIPBOARD_MAX_BYTES: i64 = 65536
+
+pub val GUI_IME_PURPOSE_NORMAL: i64 = 0
+pub val GUI_IME_PURPOSE_PASSWORD: i64 = 1
+pub val GUI_IME_PURPOSE_TERMINAL: i64 = 2
+
+pub fn gui_decode_committed_text(bytes: [u8]) -> text:
+    if bytes.len() > GUI_COMMITTED_TEXT_MAX_BYTES:
+        return ""
+    # Control keys go through the keyboard event path. Keep each text commit
+    # atomic, including commits that contain several Unicode scalars.
+    for byte in bytes:
+        if byte < 32 or byte == 127:
+            return ""
+    match bytes_to_text_checked(bytes):
+        case Ok(value): value
+        case Err(_): ""
 
 # Names that failed to resolve in the current create() attempt, so a stale
 # provider is reported by symbol instead of a bare "incomplete ABI".
 var _gui_missing_symbols: [text] = []
+
+# A provider that keeps an idle event pump needs a process mapping anchor.
+# Each renderer still gets its own independently loaded handle and raw lease.
+var _gui_winit_pinned_provider: DynLib? = None
+var _gui_provider_gate: Mutex = mutex_new_gate(0)
+val _gui_window_owner = native_session_owner_new_v1()
+
+fn _gui_selected_providers() -> [text]:
+    val _ = mutex_lock_gate(_gui_provider_gate)
+    val pinned = _gui_winit_pinned_provider
+    val _ = mutex_unlock(_gui_provider_gate, 0)
+    match pinned:
+        case Some(provider): [provider.path]
+        case None: gui_renderer_lib_candidates()
+
+fn _gui_pin_winit_provider(candidate: DynLib, retains_pump: bool) -> bool:
+    val _ = mutex_lock_gate(_gui_provider_gate)
+    var accepted = false
+    match _gui_winit_pinned_provider:
+        case Some(provider):
+            accepted = provider.handle == candidate.handle
+        case None:
+            if not retains_pump:
+                accepted = true
+            else:
+                val attempt = unsafe(capabilities: [ffi]):
+                    DynLib.load_checked(candidate.path)
+                match attempt:
+                    case Ok(provider):
+                        if provider.handle == candidate.handle:
+                            _gui_winit_pinned_provider = Some(provider)
+                            accepted = true
+                        else:
+                            var mismatched = provider
+                            unsafe(capabilities: [ffi]):
+                                mismatched.close()
+                    case Err(_): ()
+    val _ = mutex_unlock(_gui_provider_gate, 0)
+    accepted
 
 fn _gui_renderer_resolve_opt(lib: DynLib, name: text) -> i64:
     val result = unsafe(capabilities: [ffi, raw_ptr]):
@@ -97,6 +161,7 @@ pub val GUI_EVT_IME_PREEDIT: i64 = 12
 pub val GUI_EVT_MOUSE_BUTTON: i64 = 20
 pub val GUI_EVT_MOUSE_MOVED: i64 = 21
 pub val GUI_EVT_MOUSE_WHEEL: i64 = 22
+pub val GUI_EVT_INPUT_OVERFLOW: i64 = 23
 
 # Native surface kinds returned by rt_winit_window_surface_kind.
 pub val GUI_SURFACE_UNKNOWN: i64 = 0
@@ -147,6 +212,41 @@ pub fn gui_renderer_truncate_utf8_boundary(raw_bytes: [u8], max_bytes: i64) -> [
         i = i + 1
     out
 
+fn _gui_utf8_byte_to_cp(bytes: [u8], target: i64) -> i64:
+    val total = bytes.len().to_i64()
+    if target <= 0:
+        return 0
+    val clamped = if target > total: total else: target
+    var bi: i64 = 0
+    var cp: i64 = 0
+    while bi < clamped:
+        val b = bytes[bi.to_i32()].to_i64()
+        var step: i64 = 1
+        if (b & 0x80) == 0:
+            step = 1
+        elif (b & 0xE0) == 0xC0:
+            step = 2
+        elif (b & 0xF0) == 0xE0:
+            step = 3
+        elif (b & 0xF8) == 0xF0:
+            step = 4
+        if bi + step > clamped:
+            return cp
+        bi = bi + step
+        cp = cp + 1
+    cp
+
+# Convert winit IME preedit UTF-8 byte offsets into exact Unicode codepoint
+# offsets. Negative offsets (winit None cursor) stay (-1, -1).
+@allow(primitive_api)
+pub fn gui_ime_preedit_cp_range(preedit: text, byte_start: i64, byte_end: i64) -> (i64, i64):
+    if byte_start < 0 or byte_end < 0:
+        return (-1, -1)
+    val bytes = text_to_bytes(preedit)
+    val cp_start = _gui_utf8_byte_to_cp(bytes, byte_start)
+    val cp_end = _gui_utf8_byte_to_cp(bytes, byte_end)
+    (cp_start, cp_end)
+
 # Clamp a dirty rectangle [x, y, w, h] into [left, top, right, bottom] bounds
 # matching spl_dx_present_buffer_dirty (IDXGISwapChain1::Present1 RECT).
 # Performs arithmetic in i64 before narrowing to i32 to prevent overflow.
@@ -187,10 +287,81 @@ class GuiWindowEvent:
     scale_milli: i64 = 0
     ime_cursor_start: i64 = -1
     ime_cursor_end: i64 = -1
+    # GUI_EVT_MOUSE_WHEEL only: unit of x/y (HOST_WHEEL_UNIT_LINE / _PIXEL in
+    # common.ui.host_input_event). Convert with host_wheel_scroll_px.
+    wheel_unit: i64 = 0
 
 impl GuiWindowEvent:
     static fn none() -> GuiWindowEvent:
         GuiWindowEvent(native_id: 0, kind: GUI_EVT_NONE, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+
+# Held input. GUI_EVT_INPUT_OVERFLOW means the provider dropped input, so a
+# release may never arrive. poll_event notes what is down and, after an
+# overflow, hands back one release per held button and key before it polls
+# the provider again. A button release is placed off-window at (-1, -1): it
+# ends a press or drag without landing on a widget.
+val GUI_HELD_BUTTONS_MAX: i64 = 8
+val GUI_HELD_KEYS_MAX: i64 = 32
+
+struct GuiHeldKey:
+    scancode: i64
+    keycode: i64
+
+class GuiHeldInput:
+    owed: bool
+    buttons: [i64]
+    keys: [GuiHeldKey]
+
+impl GuiHeldInput:
+    static fn empty() -> GuiHeldInput:
+        GuiHeldInput(owed: false, buttons: [], keys: [])
+
+    me note(ev: GuiWindowEvent):
+        if ev.kind == GUI_EVT_MOUSE_BUTTON:
+            var held = false
+            for btn in self.buttons:
+                if btn == ev.btn:
+                    held = true
+            if ev.pressed:
+                if not held and self.buttons.len() < GUI_HELD_BUTTONS_MAX:
+                    self.buttons.push(ev.btn)
+            elif held:
+                var kept: [i64] = []
+                for btn in self.buttons:
+                    if btn != ev.btn:
+                        kept.push(btn)
+                self.buttons = kept
+        elif ev.kind == GUI_EVT_KEYBOARD:
+            var held = false
+            for key in self.keys:
+                if key.scancode == ev.scancode and key.keycode == ev.keycode:
+                    held = true
+            if ev.pressed:
+                if not held and self.keys.len() < GUI_HELD_KEYS_MAX:
+                    self.keys.push(GuiHeldKey(scancode: ev.scancode, keycode: ev.keycode))
+            elif held:
+                var kept: [GuiHeldKey] = []
+                for key in self.keys:
+                    if key.scancode != ev.scancode or key.keycode != ev.keycode:
+                        kept.push(key)
+                self.keys = kept
+        elif ev.kind == GUI_EVT_INPUT_OVERFLOW:
+            self.owed = true
+
+    # The next owed release, or GUI_EVT_NONE once nothing is held.
+    me release() -> GuiWindowEvent:
+        val buttons = self.buttons.len()
+        if buttons > 0:
+            val btn = self.buttons[buttons - 1]
+            self.buttons = self.buttons[0:buttons - 1]
+            return GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: btn, pressed: false, x: -1.0, y: -1.0)
+        val keys = self.keys.len()
+        if keys > 0:
+            val key = self.keys[keys - 1]
+            self.keys = self.keys[0:keys - 1]
+            return GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: key.scancode, keycode: key.keycode, btn: 0, pressed: false, x: 0.0, y: 0.0)
+        self.owed = false
+        GuiWindowEvent.none()
 
 class GuiRenderer:
     engine: text
@@ -220,10 +391,19 @@ class GuiRenderer:
     fp_key_shifted: i64 = 0
     fp_key_mods: i64 = 0
     fp_modifiers: i64 = 0
+    fp_wheel_unit: i64 = 0
     fp_text_len: i64 = 0
     fp_text_byte: i64 = 0
+    fp_text_copy: i64 = 0
+    fp_clipboard: i64 = 0
+    fp_clipboard_take: i64 = 0
+    fp_clipboard_write: i64 = 0
+    fp_clipboard_read: i64 = 0
     fp_ime_cursor_start: i64 = 0
     fp_ime_cursor_end: i64 = 0
+    fp_set_ime_allowed: i64 = 0
+    fp_set_ime_cursor_area: i64 = 0
+    fp_set_ime_purpose: i64 = 0
     fp_event_width: i64 = 0
     fp_event_height: i64 = 0
     fp_event_scale_milli: i64 = 0
@@ -235,6 +415,7 @@ class GuiRenderer:
     fp_stage_clear: i64
     fp_stage_fill_rect: i64
     fp_present: i64
+    fp_present_argb: i64
     fp_event_free: i64
     fp_window_free: i64
     fp_loop_window_count: i64
@@ -245,7 +426,12 @@ class GuiRenderer:
     fp_set_minimized: i64 = 0
     fp_set_maximized: i64 = 0
     fp_is_maximized: i64 = 0
+    fp_take_opened_file: i64 = 0
     fp_stage_blit_rect: i64 = 0
+    fp_query_frame_caps: i64 = 0
+    fp_apply_frame_mode: i64 = 0
+    fp_set_chrome_hit_rects: i64 = 0
+    fp_hit_test_chrome: i64 = 0
     # Optional DirectX HWND swapchain attachment (spl_directx.dll).
     base_engine: text = ""
     dx_library: DynLib? = None
@@ -255,6 +441,23 @@ class GuiRenderer:
     dx_fp_resize_sc: i64 = 0
     dx_fp_present_dirty: i64 = 0
     dx_fp_destroy_sc: i64 = 0
+    # Versioned host frame capability & ChromeLayout geometry publication state (v1)
+    published_chrome_revision: i64 = 0
+    confirmed_frame_mode: text = "auto"
+    # One record per window; every holder of this renderer shares it.
+    held_input: GuiHeldInput
+
+@allow(primitive_api)  # reason: versioned host frame capability query struct with pixel reservations and flags
+pub struct GuiHostFrameCapabilities:
+    api_version: i32
+    supports_integrated_titlebar: bool
+    supports_native_drag: bool
+    supports_native_resize: bool
+    requires_client_decorations: bool
+    confirmed_frame_mode: WindowFrameMode
+    left_reserved_px: i32
+    right_reserved_px: i32
+    top_reserved_px: i32
 
 struct _GuiCallLease:
     library: DynLib
@@ -271,7 +474,7 @@ fn _gui_begin_call(renderer: GuiRenderer) -> _GuiCallLease?:
     val fp_loop_window_count = renderer.fp_loop_window_count
     if library_opt.is_none() or owner_opt.is_none() or ticket == 0u64 or win <= 0:
         return None
-    val library = library_opt.?
+    val library = library_opt.unwrap()
     if not library.begin_raw_call():
         return None
     val owner = owner_opt.unwrap()
@@ -360,17 +563,21 @@ impl GuiRenderer:
             fp_mouse_x: 0, fp_mouse_y: 0, fp_wheel_x: 0, fp_wheel_y: 0,
             fp_inner_width: 0, fp_inner_height: 0, fp_scale_milli: 0,
             fp_key_shifted: 0, fp_key_mods: 0, fp_modifiers: 0,
-            fp_text_len: 0, fp_text_byte: 0,
+            fp_text_len: 0, fp_text_byte: 0, fp_text_copy: 0,
+            fp_clipboard: 0, fp_clipboard_take: 0,
+            fp_clipboard_write: 0, fp_clipboard_read: 0,
             fp_ime_cursor_start: 0, fp_ime_cursor_end: 0,
+            fp_set_ime_allowed: 0, fp_set_ime_cursor_area: 0, fp_set_ime_purpose: 0,
             fp_event_width: 0, fp_event_height: 0, fp_event_scale_milli: 0,
             fp_surface_kind: 0, fp_surface_display: 0, fp_surface_window: 0,
             fp_has_softbuffer: 0,
-            fp_staging: 0, fp_stage_clear: 0, fp_stage_fill_rect: 0, fp_present: 0,
+            fp_staging: 0, fp_stage_clear: 0, fp_stage_fill_rect: 0, fp_present: 0, fp_present_argb: 0,
             fp_event_free: 0, fp_window_free: 0,
             fp_loop_window_count: 0, fp_loop_free: 0,
             dx_library: None, dx_dev: 0, dx_sc: 0,
             dx_fp_create_sc: 0, dx_fp_resize_sc: 0,
-            dx_fp_present_dirty: 0, dx_fp_destroy_sc: 0
+            dx_fp_present_dirty: 0, dx_fp_destroy_sc: 0,
+            held_input: GuiHeldInput.empty()
         )
 
     # Open a real window. Returns nil (with one clear log line) on failure.
@@ -398,13 +605,14 @@ impl GuiRenderer:
         val resolved_engine = if metal_ready and (want_metal or auto_mode): "metal" else: "winit-dyn"
 
         dbg_stage("gui", "winit_dylib_open_start")
-        val candidates = gui_renderer_lib_candidates()
+        val candidates = _gui_selected_providers()
         var loaded: DynLib? = None
         var errors: [text] = []
         var i = 0
         while i < candidates.len() and loaded.is_none():
+            val path = file_canonicalize(candidates[i]) ?? candidates[i]
             val attempt = unsafe(capabilities: [ffi]):
-                DynLib.load_checked(candidates[i])
+                DynLib.load_checked(path)
             match attempt:
                 case Ok(lib):
                     loaded = Some(lib)
@@ -440,10 +648,12 @@ impl GuiRenderer:
         val fp_stage_clear = _gui_renderer_resolve(l, "rt_winit_window_stage_clear")
         val fp_stage_fill_rect = _gui_renderer_resolve(l, "rt_winit_window_stage_fill_rect")
         val fp_present = _gui_renderer_resolve(l, "rt_winit_window_present_staged")
+        val fp_present_argb = _gui_renderer_resolve_opt(l, "rt_winit_window_present_argb_staged")
         val fp_event_free = _gui_renderer_resolve(l, "rt_winit_event_free")
         val fp_window_free = _gui_renderer_resolve(l, "rt_winit_window_free")
         val fp_loop_window_count = _gui_renderer_resolve(l, "rt_winit_event_loop_window_count")
         val fp_loop_free = _gui_renderer_resolve(l, "rt_winit_event_loop_free")
+        val fp_retains_pump = _gui_renderer_resolve_opt(l, "rt_winit_event_loop_retains_pump")
         if fp_loop_new == 0 or fp_window_new == 0:
             print "GuiRenderer: '{l.path}' is missing rt_winit_* exports — rebuild with scripts/build/build_spl_winit.shs"
             dbg_stage("gui", "winit_symbols_missing")
@@ -468,10 +678,20 @@ impl GuiRenderer:
         val fp_key_shifted = _gui_renderer_resolve_opt(l, "rt_winit_event_key_shifted")
         val fp_key_mods = _gui_renderer_resolve_opt(l, "rt_winit_event_key_mods")
         val fp_modifiers = _gui_renderer_resolve_opt(l, "rt_winit_event_modifiers")
+        # Optional: an older spl_winit has no unit accessor -> deltas read as lines.
+        val fp_wheel_unit = _gui_renderer_resolve_opt(l, "rt_winit_event_wheel_unit")
         val fp_text_len = _gui_renderer_resolve_opt(l, "rt_winit_event_text_len")
+        val fp_clipboard_take = _gui_renderer_resolve_opt(l, "rt_winit_clipboard_take_v1")
+        val fp_clipboard = if fp_clipboard_take > 0: _gui_renderer_resolve_opt(l, "rt_winit_clipboard_v1") else: 0
+        val fp_clipboard_write = _gui_renderer_resolve_opt(l, "rt_winit_clipboard_write_utf8")
+        val fp_clipboard_read = _gui_renderer_resolve_opt(l, "rt_winit_clipboard_read_utf8")
         val fp_text_byte = _gui_renderer_resolve_opt(l, "rt_winit_event_text_byte")
+        val fp_text_copy = _gui_renderer_resolve_opt(l, "rt_winit_event_text_copy")
         val fp_ime_cursor_start = _gui_renderer_resolve_opt(l, "rt_winit_event_ime_cursor_start")
         val fp_ime_cursor_end = _gui_renderer_resolve_opt(l, "rt_winit_event_ime_cursor_end")
+        val fp_set_ime_allowed = _gui_renderer_resolve_opt(l, "rt_winit_window_set_ime_allowed")
+        val fp_set_ime_cursor_area = _gui_renderer_resolve_opt(l, "rt_winit_window_set_ime_cursor_area")
+        val fp_set_ime_purpose = _gui_renderer_resolve_opt(l, "rt_winit_window_set_ime_purpose")
         val fp_event_width = _gui_renderer_resolve_opt(l, "rt_winit_event_window_width")
         val fp_event_height = _gui_renderer_resolve_opt(l, "rt_winit_event_window_height")
         val fp_event_scale_milli = _gui_renderer_resolve_opt(l, "rt_winit_event_scale_factor_milli")
@@ -485,11 +705,23 @@ impl GuiRenderer:
         val fp_set_minimized = _gui_renderer_resolve_opt(l, "spl_winit_window_set_minimized")
         val fp_set_maximized = _gui_renderer_resolve_opt(l, "spl_winit_window_set_maximized")
         val fp_is_maximized = _gui_renderer_resolve_opt(l, "spl_winit_window_is_maximized")
+        val fp_take_opened_file = _gui_renderer_resolve_opt(l, "spl_winit_take_opened_file")
         val fp_stage_blit_rect = _gui_renderer_resolve_opt(l, "spl_winit_window_stage_blit_rect")
+        val fp_query_frame_caps = _gui_renderer_resolve_opt(l, "spl_winit_query_frame_capabilities")
+        val fp_apply_frame_mode = _gui_renderer_resolve_opt(l, "spl_winit_apply_frame_mode")
+        val fp_set_chrome_hit_rects = _gui_renderer_resolve_opt(l, "spl_winit_set_chrome_hit_rects")
+        val fp_hit_test_chrome = _gui_renderer_resolve_opt(l, "spl_winit_hit_test_chrome")
         dbg_stage("gui", "winit_event_loop_create_start")
         # One retained mapping use keeps both native objects' destructors
         # callable even if a copied DynLib alias retires the mapping.
         if not l.begin_raw_call():
+            unsafe(capabilities: [ffi]):
+                l.close()
+            return None
+        val retains_pump = fp_retains_pump != 0 and spl_wffi_call_i64(fp_retains_pump, [], 0) == 1
+        if not _gui_pin_winit_provider(l, retains_pump):
+            print "GuiRenderer: could not retain the selected Winit provider mapping"
+            l.end_raw_call()
             unsafe(capabilities: [ffi]):
                 l.close()
             return None
@@ -514,7 +746,7 @@ impl GuiRenderer:
                     l.close()
             return None
         dbg_stage("gui", "winit_window_create_done")
-        val owner = native_session_owner_new_v1()
+        val owner = _gui_window_owner
         val ticket = native_session_owner_register_v1(owner, win)
         if ticket == 0u64:
             val window_freed = _gui_free_bool(fp_window_free, win)
@@ -553,10 +785,19 @@ impl GuiRenderer:
             fp_key_shifted: fp_key_shifted,
             fp_key_mods: fp_key_mods,
             fp_modifiers: fp_modifiers,
+            fp_wheel_unit: fp_wheel_unit,
             fp_text_len: fp_text_len,
             fp_text_byte: fp_text_byte,
+            fp_text_copy: fp_text_copy,
+            fp_clipboard: fp_clipboard,
+            fp_clipboard_take: fp_clipboard_take,
+            fp_clipboard_write: fp_clipboard_write,
+            fp_clipboard_read: fp_clipboard_read,
             fp_ime_cursor_start: fp_ime_cursor_start,
             fp_ime_cursor_end: fp_ime_cursor_end,
+            fp_set_ime_allowed: fp_set_ime_allowed,
+            fp_set_ime_cursor_area: fp_set_ime_cursor_area,
+            fp_set_ime_purpose: fp_set_ime_purpose,
             fp_event_width: fp_event_width,
             fp_event_height: fp_event_height,
             fp_event_scale_milli: fp_event_scale_milli,
@@ -568,6 +809,7 @@ impl GuiRenderer:
             fp_stage_clear: fp_stage_clear,
             fp_stage_fill_rect: fp_stage_fill_rect,
             fp_present: fp_present,
+            fp_present_argb: fp_present_argb,
             fp_event_free: fp_event_free,
             fp_window_free: fp_window_free,
             fp_loop_window_count: fp_loop_window_count,
@@ -578,7 +820,12 @@ impl GuiRenderer:
             fp_set_minimized: fp_set_minimized,
             fp_set_maximized: fp_set_maximized,
             fp_is_maximized: fp_is_maximized,
+            fp_take_opened_file: fp_take_opened_file,
             fp_stage_blit_rect: fp_stage_blit_rect,
+            fp_query_frame_caps: fp_query_frame_caps,
+            fp_apply_frame_mode: fp_apply_frame_mode,
+            fp_set_chrome_hit_rects: fp_set_chrome_hit_rects,
+            fp_hit_test_chrome: fp_hit_test_chrome,
             base_engine: resolved_engine,
             dx_library: None,
             dx_dev: 0,
@@ -586,7 +833,8 @@ impl GuiRenderer:
             dx_fp_create_sc: 0,
             dx_fp_resize_sc: 0,
             dx_fp_present_dirty: 0,
-            dx_fp_destroy_sc: 0
+            dx_fp_destroy_sc: 0,
+            held_input: GuiHeldInput.empty()
         )
 
     # Provenance label for honest evidence trails.
@@ -607,7 +855,7 @@ impl GuiRenderer:
             return [-1, -1]
         val w = spl_wffi_call_i64(self.fp_inner_width, [self.win], 1)
         val h = spl_wffi_call_i64(self.fp_inner_height, [self.win], 1)
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         [w, h]
 
     # Backing scale factor * 1000 (2000 on a 2x Retina display), or -1 when
@@ -620,7 +868,7 @@ impl GuiRenderer:
         if lease == nil:
             return -1
         val s = spl_wffi_call_i64(self.fp_scale_milli, [self.win], 1)
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         s
 
     # Native OS window/view handle (HWND on Windows, NSView* on macOS,
@@ -634,7 +882,7 @@ impl GuiRenderer:
         if lease.is_none():
             return 0
         val handle = spl_wffi_call_i64(self.fp_surface_window, [self.win], 1)
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         if handle <= 0:
             return 0
         handle
@@ -648,7 +896,7 @@ impl GuiRenderer:
         if lease.is_none():
             return GUI_SURFACE_UNKNOWN
         val kind = spl_wffi_call_i64(self.fp_surface_kind, [self.win], 1)
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         if kind < 0:
             return GUI_SURFACE_UNKNOWN
         kind
@@ -662,7 +910,7 @@ impl GuiRenderer:
         if lease.is_none():
             return 0
         val handle = spl_wffi_call_i64(self.fp_surface_display, [self.win], 1)
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         if handle <= 0:
             return 0
         handle
@@ -681,7 +929,7 @@ impl GuiRenderer:
         if lease.is_none():
             return false
         val allocated = spl_wffi_call_i64(self.fp_has_softbuffer, [self.win], 1)
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         allocated == 1
 
     # Attach a DXGI HWND swapchain backed by spl_directx.dll without allocating
@@ -705,7 +953,7 @@ impl GuiRenderer:
         if win_lease_opt.is_none():
             print "GuiRenderer: attach_directx_swapchain could not pin window session"
             return false
-        val win_lease = win_lease_opt.?
+        val win_lease = win_lease_opt.unwrap()
         val surf_kind = if self.fp_surface_kind > 0:
             spl_wffi_call_i64(self.fp_surface_kind, [self.win], 1)
         else:
@@ -784,8 +1032,8 @@ impl GuiRenderer:
         val win_lease_opt = _gui_begin_call(self)
         if win_lease_opt.is_none():
             return false
-        val win_lease = win_lease_opt.?
-        val dx_lib = self.dx_library.?
+        val win_lease = win_lease_opt.unwrap()
+        val dx_lib = self.dx_library.unwrap()
         if not dx_lib.begin_raw_call():
             _gui_end_call(win_lease)
             return false
@@ -807,8 +1055,8 @@ impl GuiRenderer:
         val win_lease_opt = _gui_begin_call(self)
         if win_lease_opt.is_none():
             return 0
-        val win_lease = win_lease_opt.?
-        val dx_lib = self.dx_library.?
+        val win_lease = win_lease_opt.unwrap()
+        val dx_lib = self.dx_library.unwrap()
         if not dx_lib.begin_raw_call():
             _gui_end_call(win_lease)
             return 0
@@ -855,7 +1103,7 @@ impl GuiRenderer:
         var destroyed = false
         var dx_lib_opt = self.dx_library
         if dx_lib_opt.is_some() and self.dx_fp_destroy_sc > 0:
-            var dx_lib = dx_lib_opt.?
+            var dx_lib = dx_lib_opt.unwrap()
             if dx_lib.begin_raw_call():
                 destroyed = spl_wffi_call_i64(self.dx_fp_destroy_sc, [self.dx_sc], 1) != 0
                 dx_lib.end_raw_call()
@@ -878,11 +1126,169 @@ impl GuiRenderer:
         destroyed
 
     fn is_open() -> bool:
-        if self.win == 0:
+        if self.win == 0 or self.library.is_none() or self.session_owner.is_none():
             return false
-        if self.session_owner.is_none():
-            return true
-        native_session_owner_is_live_v1(self.session_owner.?, self.session_ticket)
+        self.library.unwrap().is_live() and
+            native_session_owner_is_live_v1(self.session_owner.unwrap(), self.session_ticket)
+
+    # macOS hands over a file opened in Finder after the start, not in argv.
+    @unsafe(reason: "copies one pending file path from the provider", capabilities: [ffi, raw_ptr])
+    fn take_opened_file() -> text:
+        """Next file the desktop asked this app to open, "" when there is none."""
+        if self.fp_take_opened_file == 0: return ""
+        val lease = _gui_begin_call(self)
+        if lease.is_none(): return ""
+        val cap: i64 = 4096
+        val max_cap: i64 = 65536
+        val buffer = raw_alloc(cap)
+        var path = ""
+        var retry_size: i64 = 0
+        if buffer > 0:
+            val size = spl_wffi_call_i64(self.fp_take_opened_file, [buffer, cap], 2)
+            if size > 0 and size <= cap:
+                path = gui_renderer_decode_utf8_bytes(rt_bytes_from_raw(buffer, size))
+            elif size > cap and size <= max_cap:
+                retry_size = size
+            raw_free(buffer, cap)
+        if retry_size > 0:
+            val big_buffer = raw_alloc(retry_size)
+            if big_buffer > 0:
+                val copied = spl_wffi_call_i64(self.fp_take_opened_file, [big_buffer, retry_size], 2)
+                if copied > 0 and copied <= retry_size:
+                    path = gui_renderer_decode_utf8_bytes(rt_bytes_from_raw(big_buffer, copied))
+                raw_free(big_buffer, retry_size)
+        _gui_end_call(lease.unwrap())
+        path
+
+    @unsafe(reason: "queries optional clipboard support on a live window lease", capabilities: [ffi, raw_ptr])
+    fn clipboard_available() -> bool:
+        if self.fp_clipboard == 0: return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none(): return false
+        val supported = spl_wffi_call_i64(self.fp_clipboard, [self.win, 0, -1], 3)
+        _gui_end_call(lease.unwrap())
+        supported == 1
+
+    # Positive token, 0 unavailable, -1 busy, -2 stale, -3 failed to start.
+    @unsafe(reason: "requests a bounded background selection read for this window", capabilities: [ffi, raw_ptr])
+    fn clipboard_request() -> i64:
+        if self.fp_clipboard == 0: return 0
+        val lease = _gui_begin_call(self)
+        if lease.is_none(): return -2
+        val token = spl_wffi_call_i64(self.fp_clipboard, [self.win, 0, 0], 3)
+        _gui_end_call(lease.unwrap())
+        token
+
+    # Pending is Ok(None). Consume each terminal result exactly once, including
+    # results made obsolete by a focus, document or selection change.
+    @unsafe(reason: "copies bounded UTF-8 bytes while holding the originating window lease", capabilities: [ffi, raw_ptr])
+    fn clipboard_poll(request: i64) -> Result<text?, text>:
+        if self.fp_clipboard == 0: return Err("clipboard_unavailable")
+        if request <= 0: return Err("clipboard_stale")
+        val lease = _gui_begin_call(self)
+        if lease.is_none(): return Err("clipboard_stale")
+        val size = spl_wffi_call_i64(self.fp_clipboard, [self.win, request, -1], 3)
+        # One provider call copies and consumes a ready selection. Failure
+        # statuses from the length query have already retired that request.
+        var buffer: i64 = 0
+        var copied: i64 = -1
+        if size > 0 and size <= GUI_CLIPBOARD_MAX_BYTES:
+            buffer = raw_alloc(size)
+        if size == 0 or buffer > 0:
+            copied = spl_wffi_call_i64(self.fp_clipboard_take, [self.win, request, buffer, size], 4)
+        elif size > 0:
+            _ = spl_wffi_call_i64(self.fp_clipboard, [self.win, request, -2], 3)
+        _gui_end_call(lease.unwrap())
+        if size == -1: return Ok(None)
+        if size == -2: return Err("clipboard_stale")
+        if size == -4: return Err("clipboard_timeout")
+        if size == -5 or size > GUI_CLIPBOARD_MAX_BYTES: return Err("clipboard_too_large")
+        var data: [u8] = []
+        if buffer > 0:
+            if copied == size:
+                data = rt_bytes_from_raw(buffer, size)
+            raw_free(buffer, size)
+        if size < 0 or copied != size or data.len() != size: return Err("clipboard_read_failed")
+        # Pasted TSV is a complete selection, distinct from key/IME events.
+        match bytes_to_text_checked(data):
+            case Ok(value): Ok(Some(value))
+            case Err(_): Err("clipboard_invalid_utf8")
+
+    # Write UTF-8 text (up to 64 KiB) to the OS clipboard via the native backend.
+    @unsafe(reason: "borrows UTF-8 string bytes across the pinned winit clipboard write ABI", capabilities: [ffi, raw_ptr])
+    me clipboard_set_text(content: text) -> bool:
+        if self.win == 0 or self.fp_clipboard_write == 0:
+            return false
+        val byte_len = content.byte_len().to_i64()
+        if byte_len < 0 or byte_len > GUI_CLIPBOARD_MAX_BYTES:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val ptr: i64 = if byte_len > 0: spl_str_ptr(content) else: 0
+        val ok = spl_wffi_call_i64(self.fp_clipboard_write, [self.win, ptr, byte_len], 3) == 1
+        _gui_end_call(lease.unwrap())
+        ok
+
+    # Read UTF-8 text (up to 64 KiB) from the OS clipboard via the native backend.
+    @unsafe(reason: "copies bounded UTF-8 clipboard bytes into a temporary raw buffer", capabilities: [ffi, raw_ptr])
+    me clipboard_get_text() -> text:
+        if self.win == 0 or self.fp_clipboard_read == 0:
+            return ""
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return ""
+        val buf = raw_alloc(GUI_CLIPBOARD_MAX_BYTES)
+        if buf <= 0:
+            _gui_end_call(lease.unwrap())
+            return ""
+        val n = spl_wffi_call_i64(self.fp_clipboard_read, [self.win, buf, GUI_CLIPBOARD_MAX_BYTES], 3)
+        _gui_end_call(lease.unwrap())
+        var out = ""
+        if n > 0 and n <= GUI_CLIPBOARD_MAX_BYTES:
+            val data = rt_bytes_from_raw(buf, n)
+            out = gui_renderer_decode_utf8_bytes(data)
+        raw_free(buf, GUI_CLIPBOARD_MAX_BYTES)
+        out
+
+    # Enable or disable OS IME composition on this window.
+    @unsafe(reason: "toggles OS IME state on the live winit handle", capabilities: [ffi, raw_ptr])
+    me set_ime_allowed(allowed: bool) -> bool:
+        if self.win == 0 or self.fp_set_ime_allowed == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val arg: i64 = if allowed: 1 else: 0
+        val ok = spl_wffi_call_i64(self.fp_set_ime_allowed, [self.win, arg], 2) == 1
+        _gui_end_call(lease.unwrap())
+        ok
+
+    # Position the OS IME candidate popup anchor in physical pixels.
+    @unsafe(reason: "updates OS IME cursor area on the live winit handle", capabilities: [ffi, raw_ptr])
+    me set_ime_cursor_area(x: i64, y: i64, w: i64, h: i64) -> bool:
+        if self.win == 0 or self.fp_set_ime_cursor_area == 0 or w < 0 or h < 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val xy = _gui_pack_i32_pair(x, y)
+        val wh = _gui_pack_i32_pair(w, h)
+        val ok = spl_wffi_call_i64(self.fp_set_ime_cursor_area, [self.win, xy, wh], 3) == 1
+        _gui_end_call(lease.unwrap())
+        ok
+
+    # Hint OS IME purpose (0=Normal, 1=Password, 2=Terminal).
+    @unsafe(reason: "sets OS IME input purpose on the live winit handle", capabilities: [ffi, raw_ptr])
+    me set_ime_purpose(purpose: i64) -> bool:
+        if self.win == 0 or self.fp_set_ime_purpose == 0 or purpose < 0 or purpose > 2:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val ok = spl_wffi_call_i64(self.fp_set_ime_purpose, [self.win, purpose], 2) == 1
+        _gui_end_call(lease.unwrap())
+        ok
 
     # Poll one pending event. kind == GUI_EVT_NONE when the queue is empty.
     # The native event handle is freed before returning — callers only ever
@@ -894,9 +1300,14 @@ impl GuiRenderer:
         val lease = _gui_begin_call(self)
         if lease == nil:
             return GuiWindowEvent.none()
+        if self.held_input.owed:
+            val release = self.held_input.release()
+            if release.kind != GUI_EVT_NONE:
+                _gui_end_call(lease.unwrap())
+                return release
         val ev = spl_wffi_call_i64(self.fp_poll, [self.win, 1], 2)
         if ev <= 0:
-            _gui_end_call(lease.?)
+            _gui_end_call(lease.unwrap())
             return GuiWindowEvent.none()
         val ty = spl_wffi_call_i64(self.fp_type, [ev], 1)
         if dbg_events_on():
@@ -927,9 +1338,25 @@ impl GuiRenderer:
                 0
             var raw_bytes: [u8] = []
             var read_ok = true
-            if self.fp_text_len != 0 and self.fp_text_byte != 0:
+            if self.fp_text_len != 0 and self.fp_text_copy != 0:
                 val tlen = spl_wffi_call_i64(self.fp_text_len, [ev], 1)
-                if tlen < 0:
+                if tlen < 0 or (ty == GUI_EVT_TEXT_INPUT and tlen > GUI_COMMITTED_TEXT_MAX_BYTES):
+                    read_ok = false
+                elif tlen > 0:
+                    val read_limit = if tlen < 4099: tlen else: 4099
+                    val tbuf = raw_alloc(read_limit)
+                    if tbuf <= 0:
+                        read_ok = false
+                    else:
+                        val copied = spl_wffi_call_i64(self.fp_text_copy, [ev, tbuf, read_limit], 3)
+                        if copied < 0 or copied > read_limit:
+                            read_ok = false
+                        elif copied > 0:
+                            raw_bytes = rt_bytes_from_raw(tbuf, copied)
+                        raw_free(tbuf, read_limit)
+            elif self.fp_text_len != 0 and self.fp_text_byte != 0:
+                val tlen = spl_wffi_call_i64(self.fp_text_len, [ev], 1)
+                if tlen < 0 or (ty == GUI_EVT_TEXT_INPUT and tlen > GUI_COMMITTED_TEXT_MAX_BYTES):
                     read_ok = false
                 else:
                     # Read up to 4099 bytes so UTF-8 boundary truncation can cleanly
@@ -951,7 +1378,10 @@ impl GuiRenderer:
                 gui_renderer_filter_keyboard_text_bytes(bounded_bytes)
             else:
                 bounded_bytes
-            val txt = gui_renderer_decode_utf8_bytes(filtered_bytes)
+            val txt = if ty == GUI_EVT_TEXT_INPUT:
+                gui_decode_committed_text(filtered_bytes)
+            else:
+                gui_renderer_decode_utf8_bytes(filtered_bytes)
             var cstart: i64 = -1
             var cend: i64 = -1
             if ty == GUI_EVT_IME_PREEDIT:
@@ -1006,7 +1436,12 @@ impl GuiRenderer:
                 val raw_mods = spl_wffi_call_i64(self.fp_modifiers, [ev], 1)
                 if raw_mods >= 0:
                     mods = raw_mods
-            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: wx.to_f64() / 1000.0, y: wy.to_f64() / 1000.0, mods: mods)
+            var unit: i64 = 0
+            if self.fp_wheel_unit != 0:
+                val raw_unit = spl_wffi_call_i64(self.fp_wheel_unit, [ev], 1)
+                if raw_unit >= 0:
+                    unit = raw_unit
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: wx.to_f64() / 1000.0, y: wy.to_f64() / 1000.0, mods: mods, wheel_unit: unit)
         elif ty == GUI_EVT_RESIZED:
             var rw: i64 = -1
             var rh: i64 = -1
@@ -1028,7 +1463,9 @@ impl GuiRenderer:
         if dbg_events_on():
             dbg_event_hop("native-{ev}", "gui_event_decode", "kind={out.kind} keycode={out.keycode} button={out.btn} pressed={out.pressed} x={out.x} y={out.y}")
         val event_freed = _gui_free_bool(self.fp_event_free, ev)
-        _gui_end_call(lease.?)
+        if event_freed:
+            self.held_input.note(out)
+        _gui_end_call(lease.unwrap())
         if not event_freed:
             return GuiWindowEvent.none()
         out
@@ -1044,7 +1481,7 @@ impl GuiRenderer:
             return false
         val sp = spl_wffi_call_i64(self.fp_staging, [self.win, w, h], 3)
         if sp == 0:
-            _gui_end_call(lease.?)
+            _gui_end_call(lease.unwrap())
             return false
         val count = pixels.len()
         var i = 0
@@ -1055,8 +1492,11 @@ impl GuiRenderer:
         if i < count:
             rt_ptr_write_i32(sp, (i * 4).to_i64(), pixels[i] as i32)
         val presented = spl_wffi_call_i64(self.fp_present, [self.win, w, h], 3) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         presented
+
+    fn supports_packed_argb() -> bool:
+        self.fp_present_argb != 0
 
     @unsafe(reason: "writes a validated frame into a foreign staging pointer", capabilities: [ffi, raw_ptr])
     fn present_argb_u32(w: i64, h: i64, pixels: [u32]) -> bool:
@@ -1067,15 +1507,16 @@ impl GuiRenderer:
             return false
         val sp = spl_wffi_call_i64(self.fp_staging, [self.win, w, h], 3)
         if sp == 0:
-            _gui_end_call(lease.?)
+            _gui_end_call(lease.unwrap())
             return false
         val expected = pixels.len().to_i64()
         val written = rt_write_u32s_to_raw(sp, pixels)
         if written != expected:
-            _gui_end_call(lease.?)
+            _gui_end_call(lease.unwrap())
             return false
-        val presented = spl_wffi_call_i64(self.fp_present, [self.win, w, h], 3) == 1
-        _gui_end_call(lease.?)
+        val symbol = if self.supports_packed_argb(): self.fp_present_argb else: self.fp_present
+        val presented = spl_wffi_call_i64(symbol, [self.win, w, h], 3) == 1
+        _gui_end_call(lease.unwrap())
         presented
 
     @unsafe(reason: "writes a bounded source rectangle into a foreign staging pointer", capabilities: [ffi, raw_ptr])
@@ -1088,7 +1529,7 @@ impl GuiRenderer:
             return false
         val sp = spl_wffi_call_i64(self.fp_staging, [self.win, dst_w, dst_h], 3)
         if sp == 0 or w <= 0 or h <= 0:
-            _gui_end_call(lease.?)
+            _gui_end_call(lease.unwrap())
             return false
         val src_len = pixels.len().to_i64()
         var row: i64 = 0
@@ -1109,7 +1550,7 @@ impl GuiRenderer:
                     dst_idx = dst_idx + 1
                     col = col + 1
             row = row + 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         true
 
     @unsafe(reason: "invokes a cached foreign staging function with raw window authority", capabilities: [ffi, raw_ptr])
@@ -1120,7 +1561,7 @@ impl GuiRenderer:
         if lease == nil:
             return false
         val cleared = spl_wffi_call_i64(self.fp_stage_clear, [self.win, w, h, color.to_i64()], 4) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         cleared
 
     @unsafe(reason: "invokes a cached foreign staging function with raw window authority", capabilities: [ffi, raw_ptr])
@@ -1131,7 +1572,7 @@ impl GuiRenderer:
         if lease == nil:
             return false
         val filled = spl_wffi_call_i64(self.fp_stage_fill_rect, [self.win, x, y, w, h, color.to_i64()], 6) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         filled
 
     @unsafe(reason: "invokes a cached foreign presentation function with raw window authority", capabilities: [ffi, raw_ptr])
@@ -1142,7 +1583,7 @@ impl GuiRenderer:
         if lease == nil:
             return false
         val presented = spl_wffi_call_i64(self.fp_present, [self.win, w, h], 3) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         presented
 
     @unsafe(reason: "blits a sub-rectangle from a validated raw pixel buffer into window staging", capabilities: [ffi, raw_ptr])
@@ -1157,7 +1598,7 @@ impl GuiRenderer:
         val rect_xy = _gui_pack_i32_pair(rect_x, rect_y)
         val rect_wh = _gui_pack_i32_pair(rect_w, rect_h)
         val ok = spl_wffi_call_i64(self.fp_stage_blit_rect, [self.win, dst_xy, src_wh, rect_xy, rect_wh, pixels_ptr], 6) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         ok
 
     @unsafe(reason: "toggles OS window decorations on the live winit handle", capabilities: [ffi, raw_ptr])
@@ -1169,7 +1610,7 @@ impl GuiRenderer:
             return false
         val arg: i64 = if decorated: 1 else: 0
         val ok = spl_wffi_call_i64(self.fp_set_decorations, [self.win, arg], 2) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         ok
 
     @unsafe(reason: "initiates native OS window drag move on the live winit handle", capabilities: [ffi, raw_ptr])
@@ -1180,7 +1621,7 @@ impl GuiRenderer:
         if lease.is_none():
             return false
         val ok = spl_wffi_call_i64(self.fp_drag, [self.win], 1) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         ok
 
     @unsafe(reason: "initiates native OS window edge/corner drag resize on the live winit handle", capabilities: [ffi, raw_ptr])
@@ -1191,7 +1632,7 @@ impl GuiRenderer:
         if lease.is_none():
             return false
         val ok = spl_wffi_call_i64(self.fp_drag_resize, [self.win, direction], 2) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         ok
 
     @unsafe(reason: "minimizes or restores the native OS window handle", capabilities: [ffi, raw_ptr])
@@ -1203,7 +1644,7 @@ impl GuiRenderer:
             return false
         val arg: i64 = if minimized: 1 else: 0
         val ok = spl_wffi_call_i64(self.fp_set_minimized, [self.win, arg], 2) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         ok
 
     @unsafe(reason: "maximizes or restores the native OS window handle", capabilities: [ffi, raw_ptr])
@@ -1215,7 +1656,7 @@ impl GuiRenderer:
             return false
         val arg: i64 = if maximized: 1 else: 0
         val ok = spl_wffi_call_i64(self.fp_set_maximized, [self.win, arg], 2) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         ok
 
     @unsafe(reason: "reads native OS window maximized state", capabilities: [ffi, raw_ptr])
@@ -1226,7 +1667,7 @@ impl GuiRenderer:
         if lease.is_none():
             return false
         val res = spl_wffi_call_i64(self.fp_is_maximized, [self.win], 1) == 1
-        _gui_end_call(lease.?)
+        _gui_end_call(lease.unwrap())
         res
 
     fn scale_pointer_to_surface(ev_x: f64, ev_y: f64, surf_w: i64, surf_h: i64) -> [i64]:
@@ -1278,6 +1719,139 @@ impl GuiRenderer:
             return 4
         0
 
+    @unsafe(reason: "queries versioned host frame capabilities through a pinned 8-i32 buffer when spl_winit exports it", capabilities: [ffi, raw_ptr])
+    fn query_host_frame_capabilities(requested: WindowFrameMode = WindowFrameMode.Auto, has_header_controls: bool = false) -> GuiHostFrameCapabilities:
+        """Query versioned host frame capabilities, native reserved rectangles, and confirmed mode
+        behind the GuiRenderer boundary, delegating to spl_winit_query_frame_capabilities when
+        present and falling back cleanly for older providers or unopened renderers."""
+        val req_code: i64 = match requested:
+            case WindowFrameMode.Auto: 0
+            case WindowFrameMode.Native: 1
+            case WindowFrameMode.Integrated: 2
+            case WindowFrameMode.Client: 3
+            case WindowFrameMode.None: 4
+        if self.win > 0 and self.fp_query_frame_caps != 0:
+            val lease_opt = _gui_begin_call(self)
+            if lease_opt.is_some():
+                val lease = lease_opt.unwrap()
+                val buf = raw_alloc(32)
+                if buf > 0:
+                    raw_write_i64(buf, 0, 0)
+                    raw_write_i64(buf, 8, 0)
+                    raw_write_i64(buf, 16, 0)
+                    raw_write_i64(buf, 24, 0)
+                    val ctrl_arg: i64 = if has_header_controls: 1 else: 0
+                    val ok = spl_wffi_call_i64(self.fp_query_frame_caps, [self.win, req_code, ctrl_arg, buf, 8], 5)
+                    var api_ver: i32 = 1
+                    var flags: i32 = 0
+                    var mode_code: i32 = 0
+                    var left_px: i32 = 0
+                    var right_px: i32 = 0
+                    var top_px: i32 = 0
+                    if ok == 1:
+                        api_ver = raw_read_i32(buf, 0)
+                        flags = raw_read_i32(buf, 4)
+                        mode_code = raw_read_i32(buf, 8)
+                        left_px = raw_read_i32(buf, 12)
+                        right_px = raw_read_i32(buf, 16)
+                        top_px = raw_read_i32(buf, 20)
+                    raw_free(buf, 32)
+                    _gui_end_call(lease)
+                    if ok == 1:
+                        val confirmed = _gui_frame_mode_from_code(mode_code.to_i64())
+                        return GuiHostFrameCapabilities(
+                            api_version: api_ver,
+                            supports_integrated_titlebar: (flags & 1) != 0,
+                            supports_native_drag: (flags & 2) != 0,
+                            supports_native_resize: (flags & 4) != 0,
+                            requires_client_decorations: (flags & 8) != 0,
+                            confirmed_frame_mode: confirmed,
+                            left_reserved_px: left_px,
+                            right_reserved_px: right_px,
+                            top_reserved_px: top_px
+                        )
+                else:
+                    _gui_end_call(lease)
+        val env_csd = env_get("SIMPLE_GUI_CSD") ?? ""
+        val surf = self.native_surface_kind()
+        val supports_drag = self.fp_drag != 0
+        val supports_resize = self.fp_drag_resize != 0
+        val is_macos = surf == GUI_SURFACE_APPKIT
+        val is_win32 = surf == GUI_SURFACE_WIN32
+        val supports_integrated = is_macos or is_win32
+        val resolved = resolve_window_frame_mode(requested, has_header_controls, supports_integrated, false, env_csd)
+        val host_owns = (resolved == WindowFrameMode.Native or resolved == WindowFrameMode.Integrated)
+        val left_res = if is_macos and host_owns: 80 else: 0
+        val right_res = if is_win32 and host_owns: 138 else: 0
+        GuiHostFrameCapabilities(
+            api_version: 1,
+            supports_integrated_titlebar: supports_integrated,
+            supports_native_drag: supports_drag,
+            supports_native_resize: supports_resize,
+            requires_client_decorations: false,
+            confirmed_frame_mode: resolved,
+            left_reserved_px: left_res,
+            right_reserved_px: right_res,
+            top_reserved_px: 0
+        )
+
+    @unsafe(reason: "publishes packed ChromeHitMap rectangles and frame mode across the pinned winit ABI", capabilities: [ffi, raw_ptr])
+    me publish_chrome_geometry(layout: ChromeLayout) -> bool:
+        """Publish an immutable ChromeLayout revision and its deterministic hit-map
+        rectangles to the renderer boundary, synchronizing native decoration mode."""
+        if layout.revision < self.published_chrome_revision:
+            return false
+        self.published_chrome_revision = layout.revision
+        self.confirmed_frame_mode = layout.frame_mode.to_wire()
+        val mode_code = _gui_frame_mode_to_code(layout.frame_mode)
+        val want_native_decorations = (layout.frame_mode == WindowFrameMode.Native or layout.frame_mode == WindowFrameMode.Integrated)
+        if self.win > 0:
+            val lease_opt = _gui_begin_call(self)
+            if lease_opt.is_some():
+                val lease = lease_opt.unwrap()
+                if self.fp_set_chrome_hit_rects != 0:
+                    val packed = gui_pack_chrome_hit_rects(layout)
+                    val rect_count = packed.len().to_i64() / 5
+                    if rect_count == 0:
+                        val _ = spl_wffi_call_i64(self.fp_set_chrome_hit_rects, [self.win, layout.revision, mode_code, 0, 0], 5)
+                    else:
+                        val total_i32 = packed.len().to_i64()
+                        val word_count = (total_i32 + 1) / 2
+                        val byte_len = word_count * 8
+                        val rbuf = raw_alloc(byte_len)
+                        if rbuf > 0:
+                            var wi: i64 = 0
+                            while wi < word_count:
+                                val idx0 = wi * 2
+                                val idx1 = idx0 + 1
+                                val lo = packed[idx0.to_i32()].to_i64() & 0xFFFFFFFF
+                                val hi = if idx1 < total_i32: (packed[idx1.to_i32()].to_i64() & 0xFFFFFFFF) else: 0
+                                raw_write_i64(rbuf, wi * 8, lo | (hi << 32))
+                                wi = wi + 1
+                            val _ = spl_wffi_call_i64(self.fp_set_chrome_hit_rects, [self.win, layout.revision, mode_code, rbuf, rect_count], 5)
+                            raw_free(rbuf, byte_len)
+                if self.fp_apply_frame_mode != 0:
+                    val has_ctrl: i64 = if layout.placed_items.len() > 0: 1 else: 0
+                    val confirmed_code = spl_wffi_call_i64(self.fp_apply_frame_mode, [self.win, mode_code, has_ctrl], 3)
+                    if confirmed_code > 0:
+                        self.confirmed_frame_mode = _gui_frame_mode_from_code(confirmed_code).to_wire()
+                elif self.fp_set_decorations != 0:
+                    val dec_arg: i64 = if want_native_decorations: 1 else: 0
+                    val _ = spl_wffi_call_i64(self.fp_set_decorations, [self.win, dec_arg], 2)
+                _gui_end_call(lease)
+        true
+
+    @unsafe(reason: "queries the native ChromeHitMap zone at (px, py) on the pinned window handle", capabilities: [ffi, raw_ptr])
+    fn hit_test_native_chrome(px: i32, py: i32) -> i64:
+        if self.win <= 0 or self.fp_hit_test_chrome == 0:
+            return -1
+        val lease_opt = _gui_begin_call(self)
+        if lease_opt.is_none():
+            return -1
+        val zone = spl_wffi_call_i64(self.fp_hit_test_chrome, [self.win, px.to_i64(), py.to_i64()], 3)
+        _gui_end_call(lease_opt.unwrap())
+        zone
+
     # A busy call or a retained alias refuses teardown. A failed native free
     # leaves the session quarantined and its mapping pin held for safety.
     @unsafe(reason: "destroys raw foreign objects and closes their provider library", capabilities: [ffi, raw_ptr])
@@ -1312,7 +1886,7 @@ impl GuiRenderer:
             return false
         if not native_session_owner_finish_destroy_v1(owner, ticket):
             return false
-        var library = self.library.?
+        var library = self.library.unwrap()
         library.end_raw_call()
         unsafe(capabilities: [ffi]):
             library.close()
@@ -1337,7 +1911,79 @@ export GUI_SURFACE_XLIB
 export GUI_SURFACE_WAYLAND
 export GUI_SURFACE_WIN32
 export GUI_SURFACE_APPKIT
+export GUI_IME_PURPOSE_NORMAL
+export GUI_IME_PURPOSE_PASSWORD
+export GUI_IME_PURPOSE_TERMINAL
 export gui_renderer_decode_utf8_bytes
 export gui_renderer_filter_keyboard_text_bytes
 export gui_renderer_truncate_utf8_boundary
 export gui_renderer_clamp_dirty_rect
+export gui_ime_preedit_cp_range
+export gui_pack_chrome_hit_rects
+export GuiHostFrameCapabilities
+
+fn _gui_frame_mode_to_code(mode: WindowFrameMode) -> i64:
+    match mode:
+        case WindowFrameMode.Auto: 0
+        case WindowFrameMode.Native: 1
+        case WindowFrameMode.Integrated: 2
+        case WindowFrameMode.Client: 3
+        case WindowFrameMode.None: 4
+
+fn _gui_frame_mode_from_code(code: i64) -> WindowFrameMode:
+    if code == 1:
+        return WindowFrameMode.Native
+    if code == 2:
+        return WindowFrameMode.Integrated
+    if code == 3:
+        return WindowFrameMode.Client
+    if code == 4:
+        return WindowFrameMode.None
+    window_frame_mode_from_wire("auto")
+
+fn _gui_resize_edge_to_zone_code(edge: text) -> i32:
+    if edge == "n": return 101
+    if edge == "s": return 102
+    if edge == "e": return 103
+    if edge == "w": return 104
+    if edge == "ne": return 105
+    if edge == "nw": return 106
+    if edge == "se": return 107
+    if edge == "sw": return 108
+    0
+
+# Pack a ChromeLayout into flat 5-i32 hit records [zone_code, x, y, width, height]
+# matching spl_winit_set_chrome_hit_rects (2=Close, 3=Minimize, 4=Maximize,
+# 5=InteractiveWidget, 101..108=ResizeEdge, 1=Caption drag).
+@allow(primitive_api)  # reason: flat C-ABI i32 tuple encoding for spl_winit_set_chrome_hit_rects
+pub fn gui_pack_chrome_hit_rects(layout: ChromeLayout) -> [i32]:
+    var out: [i32] = []
+    for btn in layout.caption_buttons:
+        val zc: i32 = if btn.kind == "close": 2 elif btn.kind == "minimize": 3 else: 4
+        out.push(zc)
+        out.push(btn.hit_rect.x)
+        out.push(btn.hit_rect.y)
+        out.push(btn.hit_rect.width)
+        out.push(btn.hit_rect.height)
+    if not layout.controls_in_client_row:
+        for item in layout.placed_items:
+            out.push(5)
+            out.push(item.rect.x)
+            out.push(item.rect.y)
+            out.push(item.rect.width)
+            out.push(item.rect.height)
+    for rr in layout.resize_regions:
+        val rc = _gui_resize_edge_to_zone_code(rr.edge)
+        if rc > 0:
+            out.push(rc)
+            out.push(rr.rect.x)
+            out.push(rr.rect.y)
+            out.push(rr.rect.width)
+            out.push(rr.rect.height)
+    for dr in layout.drag_rects:
+        out.push(1)
+        out.push(dr.x)
+        out.push(dr.y)
+        out.push(dr.width)
+        out.push(dr.height)
+    out

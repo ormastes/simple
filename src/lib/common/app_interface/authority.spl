@@ -13,6 +13,7 @@
 #   - Policy revision & revocation invalidation and auth-scoped cache keys.
 
 use std.common.crypto.hmac.{hmac_sha256_bytes}
+use std.common.crypto.constant_time.{constant_time_compare}
 use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
@@ -53,6 +54,7 @@ pub struct OperationPolicyRule:
     payload_release: ReleaseAudience
 
 pub struct AuthorityPolicy:
+    # An empty id or publisher means "not given": a comparison must never count it as a match.
     id: text
     schema_version: i64
     revision: i64
@@ -97,11 +99,16 @@ pub fn authority_find_region(policy: AuthorityPolicy, region_id: text) -> Region
         i = i + 1
     None
 
-# Verify a child region's ceiling never exceeds its ancestor ceilings.
+# Verify a child region's ceiling never exceeds its ancestor ceilings and
+# reject duplicate region ids or parent cycles.
 pub fn authority_validate_region_hierarchy(policy: AuthorityPolicy) -> Result<bool, text>:
+    var seen_ids: [text] = []
     var i = 0
     while i < policy.regions.len():
         val reg = policy.regions[i]
+        if _contains_text(seen_ids, reg.id):
+            return Err("duplicate_region_id:" + reg.id)
+        seen_ids.push(reg.id)
         if reg.parent != "":
             val parent = match authority_find_region(policy, reg.parent):
                 case Some(p): p
@@ -111,6 +118,20 @@ pub fn authority_validate_region_hierarchy(policy: AuthorityPolicy) -> Result<bo
                 if not _contains_op(parent.ceiling, reg.ceiling[oi]):
                     return Err("child_region_widens_ceiling:" + reg.id + ":" + app_op_name(reg.ceiling[oi]))
                 oi = oi + 1
+            # Walk ancestors with a visited set to detect parent cycles.
+            var visited: [text] = [reg.id]
+            var cur = parent
+            var steps = 0
+            while cur.parent != "":
+                if _contains_text(visited, cur.id) or steps > policy.regions.len():
+                    return Err("region_hierarchy_cycle:" + cur.id)
+                visited.push(cur.id)
+                cur = match authority_find_region(policy, cur.parent):
+                    case Some(next_p): next_p
+                    case None: return Err("unknown_parent_region:" + cur.parent)
+                steps = steps + 1
+            if _contains_text(visited, cur.id):
+                return Err("region_hierarchy_cycle:" + cur.id)
         i = i + 1
     Ok(true)
 
@@ -188,12 +209,7 @@ fn _hmac_hex(secret: [u8], payload: text) -> text:
 fn _ct_hex_eq(a: text, b: text) -> bool:
     if a.byte_len() != b.byte_len() or a.byte_len() == 0:
         return false
-    var diff = 0
-    var i = 0
-    while i < a.byte_len():
-        diff = diff | (a.byte_at(i) ^ b.byte_at(i))
-        i = i + 1
-    diff == 0
+    constant_time_compare(a, b)
 
 pub class AuthorityGate:
     policy: AuthorityPolicy
@@ -267,7 +283,7 @@ pub class AuthorityGate:
         self.verify_grant_authentic(parent, parent.principal_id, now_ms)?
         if not _contains_op(parent.operations, AppOpKind.Delegate):
             return Err("parent_lacks_delegate_op")
-        if expires_at_ms > parent.expires_at_ms:
+        if parent.expires_at_ms > 0 and (expires_at_ms <= 0 or expires_at_ms > parent.expires_at_ms):
             return Err("delegation_cannot_extend_expiry")
         var oi = 0
         while oi < narrow_ops.len():
@@ -456,27 +472,7 @@ pub fn authority_result_cache_key(
         "|r=" + region_id + "|pr=" + policy_revision.to_string() +
         "|dr=" + data_revision.to_string() + "|a=" + release_audience_name(audience)
 
-# Parse trusted `*.authority.sdn` metadata & region ceilings via strict SDN V1.
-pub fn authority_parse_regions_sdn(sdn_source: text) -> Result<[RegionPolicy], text>:
-    val limits = sdn_strict_limits_v1()
-    val doc = match sdn_parse_strict_v1(sdn_source, limits):
-        case Ok(d): d
-        case Err(e): return Err("authority_sdn_parse_error:" + e.code)
-    val root = match doc.value:
-        case SdnValue.Dict(m): m
-        case _: return Err("authority_sdn_must_be_mapping")
-    if not root.contains_key("policy") or not root.contains_key("regions"):
-        return Err("authority_sdn_missing_policy_or_regions")
-    val policy_map = match root["policy"]:
-        case SdnValue.Dict(pm): pm
-        case _: return Err("authority_policy_must_be_mapping")
-    if policy_map.contains_key("default"):
-        match policy_map["default"]:
-            case SdnValue.String(s):
-                if s != "deny":
-                    return Err("authority_policy_must_default_deny")
-            case _:
-                return Err("authority_default_must_be_deny")
+fn _parse_regions_from_root(root: Dict<text, SdnValue>) -> Result<[RegionPolicy], text>:
     val regions_map = match root["regions"]:
         case SdnValue.Dict(rm): rm
         case _: return Err("authority_regions_must_be_mapping")
@@ -507,6 +503,29 @@ pub fn authority_parse_regions_sdn(sdn_source: text) -> Result<[RegionPolicy], t
                 ai = ai + 1
         out.push(RegionPolicy(id: rname, parent: parent_name, ceiling: ceiling))
     Ok(out)
+
+# Parse trusted `*.authority.sdn` metadata & region ceilings via strict SDN V1.
+pub fn authority_parse_regions_sdn(sdn_source: text) -> Result<[RegionPolicy], text>:
+    val limits = sdn_strict_limits_v1()
+    val doc = match sdn_parse_strict_v1(sdn_source, limits):
+        case Ok(d): d
+        case Err(e): return Err("authority_sdn_parse_error:" + e.code)
+    val root = match doc.value:
+        case SdnValue.Dict(m): m
+        case _: return Err("authority_sdn_must_be_mapping")
+    if not root.contains_key("policy") or not root.contains_key("regions"):
+        return Err("authority_sdn_missing_policy_or_regions")
+    val policy_map = match root["policy"]:
+        case SdnValue.Dict(pm): pm
+        case _: return Err("authority_policy_must_be_mapping")
+    if policy_map.contains_key("default"):
+        match policy_map["default"]:
+            case SdnValue.String(s):
+                if s != "deny":
+                    return Err("authority_policy_must_default_deny")
+            case _:
+                return Err("authority_default_must_be_deny")
+    _parse_regions_from_root(root)
 
 fn _parse_ops_array(arr: [SdnValue], label: text) -> Result<[AppOpKind], text>:
     var ops: [AppOpKind] = []
@@ -539,6 +558,13 @@ fn _opt_text_field(entry: Dict<text, SdnValue>, key: text, label: text) -> Resul
         case SdnValue.Array(a): _parse_text_array(a, label)
         case _: Err("invalid_" + key + ":" + label)
 
+fn _policy_optional_text(policy_map: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not policy_map.contains_key(key):
+        return Ok("")
+    match policy_map[key]:
+        case SdnValue.String(value): Ok(value)
+        case _: Err("authority_policy_" + key + "_must_be_text")
+
 pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, text>:
     val limits = sdn_strict_limits_v1()
     val doc = match sdn_parse_strict_v1(sdn_source, limits):
@@ -566,7 +592,24 @@ pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, t
                 revision = rev
             case _:
                 return Err("authority_policy_revision_must_be_int")
-    val regions = authority_parse_regions_sdn(sdn_source)?
+    var schema_version: i64 = 1
+    if policy_map.contains_key("schema_version"):
+        match policy_map["schema_version"]:
+            case SdnValue.Int(version):
+                if version != 1:
+                    return Err("authority_policy_schema_version_unsupported")
+                schema_version = version
+            case _:
+                return Err("authority_policy_schema_version_must_be_int")
+    val policy_id = _policy_optional_text(policy_map, "id")?
+    val publisher = _policy_optional_text(policy_map, "publisher")?
+    # A policy document cannot grant these; refuse it rather than ignore it.
+    for flag in ["model_snapshot_release_allowed", "new_executable_code_allowed", "policy_changes_allowed"]:
+        if policy_map.contains_key(flag):
+            match policy_map[flag]:
+                case SdnValue.Bool(false): ()
+                case _: return Err("authority_policy_cannot_grant:" + flag)
+    val regions = _parse_regions_from_root(root)?
     var resource_rules: [ResourcePolicyRule] = []
     if root.contains_key("resource_rules"):
         val res_arr = match root["resource_rules"]:
@@ -577,13 +620,19 @@ pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, t
             val entry = match res_arr[ri]:
                 case SdnValue.Dict(ed): ed
                 case _: return Err("invalid_resource_rule_entry")
+            if not entry.contains_key("resource_id"):
+                return Err("missing_resource_rule_id")
             val resource_id = match entry["resource_id"]:
                 case SdnValue.String(s): s
                 case _: return Err("invalid_resource_rule_id")
+            if not entry.contains_key("operations"):
+                return Err("missing_resource_rule_ops:" + resource_id)
             val ops_raw = match entry["operations"]:
                 case SdnValue.Array(a): a
                 case _: return Err("invalid_resource_rule_ops:" + resource_id)
             val ops = _parse_ops_array(ops_raw, resource_id)?
+            if not entry.contains_key("regions"):
+                return Err("missing_resource_rule_regions:" + resource_id)
             val regs_raw = match entry["regions"]:
                 case SdnValue.Array(a): a
                 case _: return Err("invalid_resource_rule_regions:" + resource_id)
@@ -616,13 +665,19 @@ pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, t
             val entry = match op_arr[oi]:
                 case SdnValue.Dict(ed): ed
                 case _: return Err("invalid_operation_rule_entry")
+            if not entry.contains_key("operation_id"):
+                return Err("missing_operation_rule_id")
             val operation_id = match entry["operation_id"]:
                 case SdnValue.String(s): s
                 case _: return Err("invalid_operation_rule_id")
+            if not entry.contains_key("operations"):
+                return Err("missing_operation_rule_ops:" + operation_id)
             val ops_raw = match entry["operations"]:
                 case SdnValue.Array(a): a
                 case _: return Err("invalid_operation_rule_ops:" + operation_id)
             val ops = _parse_ops_array(ops_raw, operation_id)?
+            if not entry.contains_key("regions"):
+                return Err("missing_operation_rule_regions:" + operation_id)
             val regs_raw = match entry["regions"]:
                 case SdnValue.Array(a): a
                 case _: return Err("invalid_operation_rule_regions:" + operation_id)
@@ -653,11 +708,17 @@ pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, t
             ))
             oi = oi + 1
     Ok(AuthorityPolicy(
+        id: policy_id,
+        schema_version: schema_version,
         revision: revision,
         default_deny: true,
+        publisher: publisher,
         regions: regions,
         resource_rules: resource_rules,
-        operation_rules: operation_rules
+        operation_rules: operation_rules,
+        model_snapshot_release_allowed: false,
+        new_executable_code_allowed: false,
+        policy_changes_allowed: false
     ))
 
 export RegionPolicy, ResourcePolicyRule, OperationPolicyRule, AuthorityPolicy

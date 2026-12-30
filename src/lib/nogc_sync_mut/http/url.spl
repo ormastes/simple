@@ -89,7 +89,7 @@ fn get_query_param(params: [(text, text)], name: text) -> text?:
 # octet outside the unreserved set is percent-encoded. So the scan is over
 # BYTES, not codepoints -- `text.length()` is a byte count while `text[i]` is
 # codepoint-indexed, and mixing them mangles any non-ASCII input.
-fn url_encode(text: text) -> text:
+pub fn url_encode(text: text) -> text:
     var parts: [text] = []
     val raw = text.bytes()
     val n = raw.len()
@@ -139,7 +139,7 @@ fn url_to_hex(n: i64) -> text:
 # Each `%XX` escape yields one OCTET, not one character: a non-ASCII character
 # arrives as several escapes (`é` is `%C3%A9`). Octets are accumulated first
 # and UTF-8-decoded once at the end.
-fn url_decode(encoded: text) -> text:
+pub fn url_decode(encoded: text) -> text:
     val raw = encoded.bytes()
     val n = raw.len()
     var out: [i64] = []
@@ -311,14 +311,14 @@ fn _url_trim(raw: text) -> text:
     var start = 0
     var stop = raw.byte_len()
     while start < stop:
-        val c = raw.substring(start, start + 1)
-        if c == " " or c == "\t" or c == "\n" or c == "\r":
+        val b = raw.byte_at(start).to_i64()
+        if b == 32 or b == 9 or b == 10 or b == 13:
             start = start + 1
         else:
             break
     while stop > start:
-        val c = raw.substring(stop - 1, stop)
-        if c == " " or c == "\t" or c == "\n" or c == "\r":
+        val b = raw.byte_at(stop - 1).to_i64()
+        if b == 32 or b == 9 or b == 10 or b == 13:
             stop = stop - 1
         else:
             break
@@ -341,34 +341,50 @@ fn _url_parse_port(s: text) -> i64:
     Port 0 is rejected deliberately: it is never connectable and would be
     indistinguishable from the "no port" sentinel used by `UrlParts.port`.
     """
-    if s.byte_len() == 0: return -1
-    if s.byte_len() > 5: return -1
+    val n = s.byte_len()
+    if n == 0 or n > 5: return -1
     var acc = 0
     var i = 0
-    while i < s.byte_len():
-        val c = s.substring(i, i + 1)
-        val d = "0123456789".index_of(c)
-        if d < 0:
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 48 or b > 57:
             return -1
-        acc = acc * 10 + d
+        acc = acc * 10 + (b - 48)
         i = i + 1
     if acc < 1 or acc > 65535:
         return -1
     acc
 
-fn _url_valid_host(host: text) -> bool:
-    """Reject the WHATWG forbidden-host code points."""
-    if host.byte_len() == 0:
+fn _url_is_ipv4_shaped(host: text) -> bool:
+    val n = host.byte_len()
+    if n == 0:
         return false
+    var has_dot = false
     var i = 0
-    while i < host.byte_len():
-        val c = host.substring(i, i + 1)
-        if (c == " " or c == "\t" or c == "\n" or c == "\r" or c == "#"
-                or c == "/" or c == ":" or c == "?" or c == "@" or c == "["
-                or c == "]" or c == "^" or c == "<" or c == ">" or c == "|"
-                or c == "%" or c == "\\"):
+    while i < n:
+        val b = host.byte_at(i).to_i64()
+        if b == 46:
+            has_dot = true
+        elif b < 48 or b > 57:
             return false
         i = i + 1
+    has_dot
+
+fn _url_valid_host(host: text) -> bool:
+    """Reject the WHATWG forbidden-host code points, ASCII controls, and malformed/octal IPv4."""
+    val n = host.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val b = host.byte_at(i).to_i64()
+        if (b <= 32 or b == 127 or b == 35 or b == 47 or b == 58 or b == 63 or
+                b == 64 or b == 91 or b == 92 or b == 93 or b == 94 or b == 60 or
+                b == 62 or b == 124 or b == 37):
+            return false
+        i = i + 1
+    if _url_is_ipv4_shaped(host):
+        return _url_valid_ipv4(host)
     true
 
 fn _url_valid_ipv4(text: text) -> bool:
@@ -377,6 +393,8 @@ fn _url_valid_ipv4(text: text) -> bool:
         return false
     for part in parts:
         if part.len() == 0 or part.len() > 3:
+            return false
+        if part.len() > 1 and part.starts_with("0"):
             return false
         var value = 0
         for ch in part:
@@ -436,6 +454,8 @@ pub fn parse_url(url: text) -> Option<UrlParts>:
     plausible-looking default. Callers making security decisions (origin
     comparison, CORS, cookies) must treat `None` as "untrusted / opaque".
     """
+    if url.contains("\0"):
+        return None
     val trimmed = _url_strip_tabs(_url_trim(url))
     if trimmed.byte_len() == 0:
         return None
@@ -487,6 +507,11 @@ pub fn parse_url(url: text) -> Option<UrlParts>:
     if slash_at >= 0:
         authority = after.substring(0, slash_at)
         path = after.substring(slash_at, after.byte_len())
+
+    # Reject backslash in authority before userinfo stripping to prevent
+    # host-confusion bypasses like "http://evil.com\@good.com/".
+    if authority.contains("\\"):
+        return None
 
     # Everything up to the LAST "@" is userinfo, not the host. Splitting on the
     # first "@" is the classic "http://evil.com@good.com" host-spoof.

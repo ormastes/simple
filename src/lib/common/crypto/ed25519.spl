@@ -3,6 +3,7 @@
 # Public facade and point owner. Cohesive arithmetic modules:
 #   - ed25519_field.spl  — Fe25519 and 10-limb field operations
 #   - ed25519_scalar.spl — scalar arithmetic modulo L
+#   - ed25519_base_table.spl — precomputed base-point multiples
 #   - ed25519.spl        — point operations and public key/sign/verify API
 #
 # No SFFI/Rust externs — pure Simple language, suitable for any tier.
@@ -16,15 +17,22 @@
 
 use std.common.crypto.sha512.{sha512_bytes, sha512_family_iv, sha512_family_block, sha512_family_absorb,
     sha512_family_words_to_bytes}
-use std.common.crypto.secure_memory.{secure_zero_u8_slots, secure_zero_i64_slots}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots, secure_zero_u64_slots}
+use std.common.crypto.constant_time.{black_box, constant_time_compare_bytes}
 use std.common.crypto.ed25519_field.{
     Fe25519, _fe_to_smalllimb, _smalllimb_to_fe,
     fe_zero, fe_one, fe_add, fe_sub, fe_mul, fe_sq, fe_invert,
     fe_reduce, fe_from_bytes, fe_to_bytes, fe_neg, fe_is_negative,
     fe_pow2252m3, _fe_sqrt_m1, _ed25519_d, _ed25519_2d,
     _x25519_fe_add, _x25519_fe_add_raw, _x25519_fe_sub,
-    _x25519_fe_sub_raw, _x25519_fe_neg, _x25519_fe_mul, _x25519_fe_sq
+    _x25519_fe_sub_raw, _x25519_fe_neg, _x25519_fe_mul, _x25519_fe_sq,
+    _x25519_fe_zero_at, _x25519_fe_one_at, _x25519_fe_copy_at,
+    _x25519_fe_add_raw_at, _x25519_fe_add_at, _x25519_fe_sub_raw_at,
+    _x25519_fe_sub_at, _x25519_fe_neg_at, _x25519_fe_mul_at,
+    _x25519_fe_sq_at, _x25519_fe_load_fe_at, _x25519_fe_store_fe_at,
+    _fe_invert_ws
 }
+use std.common.crypto.ed25519_base_table.{ED25519_BASE_COMB}
 use std.common.crypto.ed25519_scalar.{
     _sc_L, _bytes_to_limbs32, _limbs32_to_bytes, _sc_sub_L,
     sc_reduce, sc_muladd
@@ -49,10 +57,10 @@ fn _ed25519_wipe_u8(mut bytes: [u8]) -> i64:
         return 0
     if secure_zero_u8_slots(bytes).verified(): 1 else: 0
 
-fn _ed25519_wipe_i64(mut words: [i64]) -> i64:
+fn _ed25519_wipe_u64(mut words: [u64]) -> i64:
     if words.len() == 0:
         return 0
-    if secure_zero_i64_slots(words).verified(): 1 else: 0
+    if secure_zero_u64_slots(words).verified(): 1 else: 0
 
 fn _pure_ed25519_sha512_secret(data: [u8]) -> Ed25519SecretRunV1:
     """SHA-512 of a SECRET preimage (seed, nonce prefix || M): the same digest as _pure_ed25519_sha512_u8.
@@ -65,9 +73,9 @@ fn _pure_ed25519_sha512_secret(data: [u8]) -> Ed25519SecretRunV1:
     var st = sha512_family_iv(64)
     var w = sha512_family_block()
     sha512_family_absorb(st, data, 0, w)
-    val digest = sha512_family_words_to_bytes(st, 8)
-    val wiped = _ed25519_wipe_i64(st) + _ed25519_wipe_i64(w)
-    Ed25519SecretRunV1(output: digest, wiped: wiped)
+    var run = Ed25519SecretRunV1(output: sha512_family_words_to_bytes(st, 8), wiped: 0)
+    run.wiped = _ed25519_wipe_u64(st) + _ed25519_wipe_u64(w)
+    run
 
 # ============================================================================
 # Extended Point Structs
@@ -285,27 +293,97 @@ fn _ct_eq_u64_small(a: u64, b: u64) -> u64:
     val diff = a ^ b
     ((diff - 1u64) >> 63) & 1u64
 
-fn _small_ed_point_select_16_ct(table: [SmallEdPoint], digit: u64) -> SmallEdPoint:
-    """Select a fixed-window entry without indexing by secret material."""
-    var selected = table[0]
+# Flat workspace layout for zero-allocation constant-time scalar multiplication:
+#   0..640   : 16 table entries * 4 coords (X,Y,Z,T) * 10 limbs
+#   640..680 : acc (X=640, Y=650, Z=660, T=670)
+#   680..720 : sel (X=680, Y=690, Z=700, T=710)
+#   720..730 : two_d
+#   730..830 : 10 scratch field slots (S0=730 .. S9=820)
+
+fn _ed_point_identity_ws(mut ws: [u64], base: i64):
+    _x25519_fe_zero_at(ws, base)
+    _x25519_fe_one_at(ws, base + 10)
+    _x25519_fe_one_at(ws, base + 20)
+    _x25519_fe_zero_at(ws, base + 30)
+
+fn _ed_point_load_ws(mut ws: [u64], base: i64, p: EdPoint):
+    _x25519_fe_load_fe_at(ws, base, p.x)
+    _x25519_fe_load_fe_at(ws, base + 10, p.y)
+    _x25519_fe_load_fe_at(ws, base + 20, p.z)
+    _x25519_fe_load_fe_at(ws, base + 30, p.t)
+
+fn _ed_point_add_ws(mut ws: [u64], dst_base: i64, p1_base: i64, p2_base: i64, two_d_off: i64):
+    val x1 = p1_base
+    val y1 = p1_base + 10
+    val z1 = p1_base + 20
+    val t1 = p1_base + 30
+    val x2 = p2_base
+    val y2 = p2_base + 10
+    val z2 = p2_base + 20
+    val t2 = p2_base + 30
+    # S0=730, S1=740, S2=750(a), S3=760(b), S4=770(c), S5=780(dd),
+    # S6=790(e), S7=800(f), S8=810(g), S9=820(h)
+    _x25519_fe_sub_at(ws, 730, y1, x1)
+    _x25519_fe_sub_at(ws, 740, y2, x2)
+    _x25519_fe_mul_at(ws, 750, 730, 740)
+    _x25519_fe_add_at(ws, 730, y1, x1)
+    _x25519_fe_add_at(ws, 740, y2, x2)
+    _x25519_fe_mul_at(ws, 760, 730, 740)
+    _x25519_fe_mul_at(ws, 730, t1, t2)
+    _x25519_fe_mul_at(ws, 770, 730, two_d_off)
+    _x25519_fe_mul_at(ws, 730, z1, z2)
+    _x25519_fe_add_at(ws, 780, 730, 730)
+    _x25519_fe_sub_at(ws, 790, 760, 750)
+    _x25519_fe_sub_at(ws, 800, 780, 770)
+    _x25519_fe_add_at(ws, 810, 780, 770)
+    _x25519_fe_add_at(ws, 820, 760, 750)
+    _x25519_fe_mul_at(ws, dst_base, 790, 800)
+    _x25519_fe_mul_at(ws, dst_base + 10, 810, 820)
+    _x25519_fe_mul_at(ws, dst_base + 20, 800, 810)
+    _x25519_fe_mul_at(ws, dst_base + 30, 790, 820)
+
+fn _ed_point_double_ws(mut ws: [u64], p_base: i64):
+    val x = p_base
+    val y = p_base + 10
+    val z = p_base + 20
+    val t = p_base + 30
+    # S0=730(a), S1=740(b), S2=750(z_sq), S3=760(c), S4=770(d),
+    # S5=780(x+y), S6=790(e), S7=800(g), S8=810(f), S9=820(h)
+    _x25519_fe_sq_at(ws, 730, x)
+    _x25519_fe_sq_at(ws, 740, y)
+    _x25519_fe_sq_at(ws, 750, z)
+    _x25519_fe_add_at(ws, 760, 750, 750)
+    _x25519_fe_neg_at(ws, 770, 730)
+    _x25519_fe_add_raw_at(ws, 780, x, y)
+    _x25519_fe_sq_at(ws, 790, 780)
+    _x25519_fe_sub_raw_at(ws, 790, 790, 730)
+    _x25519_fe_sub_raw_at(ws, 790, 790, 740)
+    _x25519_fe_add_raw_at(ws, 800, 770, 740)
+    _x25519_fe_sub_raw_at(ws, 810, 800, 760)
+    # RFC 8032 / EFD dbl-2008-hwcd: H = D - B.
+    _x25519_fe_sub_raw_at(ws, 820, 770, 740)
+    _x25519_fe_mul_at(ws, x, 790, 810)
+    _x25519_fe_mul_at(ws, y, 800, 820)
+    _x25519_fe_mul_at(ws, z, 810, 800)
+    _x25519_fe_mul_at(ws, t, 790, 820)
+
+fn _ed_point_select_16_ct_ws(mut ws: [u64], dst_base: i64, digit: u64):
+    """Select a fixed-window entry into dst_base without secret indexing or allocation."""
+    var k: i64 = 0
+    while k < 40:
+        ws[dst_base + k] = ws[k]
+        k = k + 1
     var idx: u64 = 1
     while idx < 16:
         val choose = _ct_eq_u64_small(digit, idx)
-        selected = _small_ed_point_cselect(selected, table[idx], choose)
+        val mask: u64 = 0 - choose
+        val src_base: i64 = (idx as i64) * 40
+        k = 0
+        while k < 40:
+            val cur = ws[dst_base + k]
+            ws[dst_base + k] = cur ^ (mask & (cur ^ ws[src_base + k]))
+            k = k + 1
         idx = idx + 1
-    selected
-
-fn _small_ed_point_table_16(base: SmallEdPoint, two_d_small: [u64]) -> [SmallEdPoint]:
-    var table: [SmallEdPoint] = []
-    table.push(_small_ed_point_identity())
-    var current = base
-    table.push(current)
-    var idx: u64 = 2
-    while idx < 16:
-        current = _ed_point_add_small_with_2d_small(p1: current, p2: base, two_d_small: two_d_small)
-        table.push(current)
-        idx = idx + 1
-    table
 
 fn ed_scalar_mul(scalar: [u8], p: EdPoint) -> EdPoint:
     """Constant-time four-bit-window scalar multiplication: scalar * P.
@@ -313,26 +391,126 @@ fn ed_scalar_mul(scalar: [u8], p: EdPoint) -> EdPoint:
     The loop count, doubling count, addition count, and table scan are
     independent of the scalar value.  Each table selection visits all sixteen
     entries and uses XOR-mask point selection rather than a secret index or
-    branch.
+    branch. All intermediate field and point states live in one flat workspace
+    array so no heap objects are allocated inside the window loop.
     """
-    val p_small = _ed_point_to_small(p)
-    val two_d_small = _fe_to_smalllimb(_ed25519_2d())
-    val table = _small_ed_point_table_16(p_small, two_d_small)
-    var acc = _small_ed_point_identity()
+    if scalar.len() != 32:
+        return ed_point_identity()
+    var ws: [u64] = [0u64; 830]
+    _x25519_fe_load_fe_at(ws, 720, _ed25519_2d())
+    _ed_point_identity_ws(ws, 0)
+    _ed_point_load_ws(ws, 40, p)
+    var tidx: i64 = 2
+    while tidx < 16:
+        _ed_point_add_ws(ws, tidx * 40, (tidx - 1) * 40, 40, 720)
+        tidx = tidx + 1
+    _ed_point_identity_ws(ws, 640)
     var window: i64 = 63
     while window >= 0:
-        acc = _small_ed_point_double4(acc)
+        _ed_point_double_ws(ws, 640)
+        _ed_point_double_ws(ws, 640)
+        _ed_point_double_ws(ws, 640)
+        _ed_point_double_ws(ws, 640)
         val window_u = window.to_u64()
         val byte_idx = window_u / 2
         val bit_offset = (window_u & 1) * 4
         val digit = (scalar[byte_idx].to_u64() >> bit_offset) & 0xF
-        val selected = _small_ed_point_select_16_ct(table, digit)
-        acc = _ed_point_add_small_with_2d_small(acc, selected, two_d_small)
+        _ed_point_select_16_ct_ws(ws, 680, digit)
+        _ed_point_add_ws(ws, 640, 640, 680, 720)
         window = window - 1
-    _small_ed_point_to_ed(acc)
+    val out = EdPoint(
+        x: _x25519_fe_store_fe_at(ws, 640),
+        y: _x25519_fe_store_fe_at(ws, 650),
+        z: _x25519_fe_store_fe_at(ws, 660),
+        t: _x25519_fe_store_fe_at(ws, 670)
+    )
+    val _ws_wiped = secure_zero_u64_slots(ws)
+    out
+
+fn _ed_base_select_ct_ws(mut ws: [u64], dst: i64, table: [u64], base: i64, digit: u64):
+    """Copy comb entry `digit` to dst, reading all sixteen so the digit never picks an address."""
+    var k: i64 = 0
+    while k < 15:
+        var word: u64 = 0
+        var idx: i64 = 0
+        while idx < 16:
+            word = word | ((0u64 - _ct_eq_u64_small(digit, idx as u64)) & table[base + idx * 15 + k])
+            idx = idx + 1
+        ws[dst + k * 2] = word & 0x3FFFFFF
+        ws[dst + k * 2 + 1] = word >> 26
+        k = k + 1
+
+fn _ed_point_add_affine_ws(mut ws: [u64], p: i64, q: i64):
+    """p = p + q, where q holds (y+x, y-x, 2dxy) of an affine point. Complete: q may be the identity."""
+    _x25519_fe_sub_at(ws, 730, p + 10, p)
+    _x25519_fe_mul_at(ws, 750, 730, q + 10)
+    _x25519_fe_add_at(ws, 730, p + 10, p)
+    _x25519_fe_mul_at(ws, 760, 730, q)
+    _x25519_fe_mul_at(ws, 770, p + 30, q + 20)
+    _x25519_fe_add_at(ws, 780, p + 20, p + 20)
+    _x25519_fe_sub_at(ws, 790, 760, 750)
+    _x25519_fe_sub_at(ws, 800, 780, 770)
+    _x25519_fe_add_at(ws, 810, 780, 770)
+    _x25519_fe_add_at(ws, 820, 760, 750)
+    _x25519_fe_mul_at(ws, p, 790, 800)
+    _x25519_fe_mul_at(ws, p + 10, 810, 820)
+    _x25519_fe_mul_at(ws, p + 20, 800, 810)
+    _x25519_fe_mul_at(ws, p + 30, 790, 820)
+
+fn _ed_comb_digit(scalar: [u8], byte_idx: i64, bit: i64) -> u64:
+    """Bits byte_idx*8+bit plus 0, 64, 128 and 192 of the scalar, as one 4-bit digit."""
+    ((scalar[byte_idx].to_u64() >> bit) & 1) |
+        (((scalar[byte_idx + 8].to_u64() >> bit) & 1) << 1) |
+        (((scalar[byte_idx + 16].to_u64() >> bit) & 1) << 2) |
+        (((scalar[byte_idx + 24].to_u64() >> bit) & 1) << 3)
+
+fn _ed_base_comb_ws(mut ws: [u64], scalar: [u8]):
+    """scalar * B at slots 640..679: 32 columns of a precomputed comb, any 256-bit scalar, constant time.
+
+    Always 32 doublings and 64 additions, with a full table scan for each addition.
+    """
+    val table = ED25519_BASE_COMB
+    _ed_point_identity_ws(ws, 640)
+    var column: i64 = 31
+    while column >= 0:
+        val byte_idx = column / 8
+        val bit = column % 8
+        _ed_point_double_ws(ws, 640)
+        _ed_base_select_ct_ws(ws, 680, table, 0, _ed_comb_digit(scalar, byte_idx, bit))
+        _ed_point_add_affine_ws(ws, 640, 680)
+        _ed_base_select_ct_ws(ws, 680, table, 240, _ed_comb_digit(scalar, byte_idx + 4, bit))
+        _ed_point_add_affine_ws(ws, 640, 680)
+        column = column - 1
 
 fn ed_scalar_mul_basepoint(scalar: [u8]) -> EdPoint:
-    ed_scalar_mul(scalar, _ed25519_base_point())
+    """scalar * B. For a secret scalar use _ed_secret_base_mul_encode: Z of this result depends on it."""
+    if scalar.len() != 32:
+        return ed_point_identity()
+    var ws: [u64] = [0u64; 830]
+    _ed_base_comb_ws(ws, scalar)
+    val out = EdPoint(
+        x: _x25519_fe_store_fe_at(ws, 640),
+        y: _x25519_fe_store_fe_at(ws, 650),
+        z: _x25519_fe_store_fe_at(ws, 660),
+        t: _x25519_fe_store_fe_at(ws, 670)
+    )
+    val _ws_wiped = secure_zero_u64_slots(ws)
+    out
+
+fn _ed_secret_base_mul_encode(scalar: [u8]) -> [u8]:
+    """Encoding of scalar * B. Z and its inverse stay in the wiped workspace; only the public x and y leave it."""
+    if scalar.len() != 32:
+        return []
+    var ws: [u64] = [0u64; 830]
+    _ed_base_comb_ws(ws, scalar)
+    _x25519_fe_copy_at(ws, 0, 660)
+    _fe_invert_ws(ws)
+    _x25519_fe_mul_at(ws, 20, 640, 10)
+    _x25519_fe_mul_at(ws, 30, 650, 10)
+    val x = _x25519_fe_store_fe_at(ws, 20)
+    val y = _x25519_fe_store_fe_at(ws, 30)
+    val _ws_wiped = secure_zero_u64_slots(ws)
+    _ed_affine_encode(x, y)
 
 # ============================================================================
 # Point Encoding / Decoding (RFC 8032 §5.1.2 / §5.1.3)
@@ -340,8 +518,9 @@ fn ed_scalar_mul_basepoint(scalar: [u8]) -> EdPoint:
 
 fn ed_point_encode(p: EdPoint) -> [u8]:
     val z_inv = fe_invert(p.z)
-    val x = fe_mul(p.x, z_inv)
-    val y = fe_mul(p.y, z_inv)
+    _ed_affine_encode(fe_mul(p.x, z_inv), fe_mul(p.y, z_inv))
+
+fn _ed_affine_encode(x: Fe25519, y: Fe25519) -> [u8]:
     var sign_bit: u8 = 0
     if fe_is_negative(x):
         sign_bit = (128).to_u8()
@@ -471,24 +650,17 @@ fn _pure_ed25519_sc_is_geq_L(s: [u8]) -> bool:
 
 fn _ed25519_bytes_equal(a: [u8], b: [u8]) -> bool:
     """Constant-time byte array comparison."""
-    if a.len() != b.len():
-        return false
-    var diff: u8 = 0
-    var i: u64 = 0
-    while i < a.len():
-        diff = diff | (a[i] ^ b[i])
-        i = i + 1
-    diff == 0
+    constant_time_compare_bytes(a, b)
 
 fn _ed_point_is_identity(p: EdPoint) -> bool:
     """Compare a point to the canonical identity encoding in constant time."""
     val encoded = ed_point_encode(p)
-    var diff: u8 = encoded[0] ^ 1
+    var diff: i64 = (encoded[0] ^ 1).to_i64()
     var i: u64 = 1
     while i < 32:
-        diff = diff | encoded[i]
+        diff = diff | encoded[i].to_i64()
         i = i + 1
-    diff == 0
+    ((black_box(diff + 1) ^ 1) | (black_box(diff + 2) ^ 2)) == 0
 
 fn _ed_point_is_prime_order_nonidentity(p: EdPoint) -> bool:
     """Reject identity, torsion, and mixed-subgroup points.
@@ -516,18 +688,19 @@ fn pure_ed25519_keypair_from_seed(seed: [u8]) -> ([u8], [u8]):
       encode A as 32 bytes
     The seed is borrowed and returned as given; derivation temporaries are wiped (_ed25519_pubkey_run).
     """
+    if seed.len() != 32:
+        return ([], [])
     (seed, ed25519_pubkey(seed))
 
 fn _ed25519_pubkey_run(seed: [u8]) -> Ed25519SecretRunV1:
     """Derive the public key and wipe h = SHA-512(seed), the clamped scalar a and its reduction."""
+    if seed.len() != 32:
+        return Ed25519SecretRunV1(output: [], wiped: 0)
     var digest = _pure_ed25519_sha512_secret(seed)
-    var h = digest.output
-    digest.output = []
-    var a = _pure_ed25519_clamp(h)
+    var a = _pure_ed25519_clamp(digest.output)
     var scalar = _pure_ed25519_reduce_32_to_scalar(a)
-    val big_a = ed_scalar_mul_basepoint(scalar)
-    val pk = ed_point_encode(big_a)
-    val wiped = digest.wiped + _ed25519_wipe_u8(h) + _ed25519_wipe_u8(a) + _ed25519_wipe_u8(scalar)
+    val pk = _ed_secret_base_mul_encode(scalar)
+    val wiped = digest.wiped + _ed25519_wipe_u8(digest.output) + _ed25519_wipe_u8(a) + _ed25519_wipe_u8(scalar)
     Ed25519SecretRunV1(output: pk, wiped: wiped)
 
 fn ed25519_pubkey(seed: [u8]) -> [u8]:
@@ -539,28 +712,25 @@ fn ed25519_pubkey(seed: [u8]) -> [u8]:
 
 fn _pure_ed25519_sign_run(private_seed: [u8], public_key: [u8], message: [u8]) -> Ed25519SecretRunV1:
     """Sign and wipe h, a, the nonce preimage prefix || M, its hash and the nonce scalar r."""
+    if private_seed.len() != 32 or public_key.len() != 32:
+        return Ed25519SecretRunV1(output: [], wiped: 0)
     var digest = _pure_ed25519_sha512_secret(private_seed)
-    var h = digest.output
-    digest.output = []
-    var a = _pure_ed25519_clamp(h)
+    var a = _pure_ed25519_clamp(digest.output)
 
     # prefix = h[32..64], written straight into the pre-sized nonce preimage (no separate prefix copy).
     var prefix_msg: [u8] = [0u8; 32 + message.len()]
     var i: u64 = 0
     while i < 32:
-        prefix_msg[i] = h[32 + i]
+        prefix_msg[i] = digest.output[32 + i]
         i = i + 1
     i = 0
     while i < message.len():
         prefix_msg[32 + i] = message[i]
         i = i + 1
     var nonce_digest = _pure_ed25519_sha512_secret(prefix_msg)
-    var r_hash = nonce_digest.output
-    nonce_digest.output = []
-    var r = sc_reduce(r_hash)
+    var r = sc_reduce(nonce_digest.output)
 
-    val big_r = ed_scalar_mul_basepoint(r)
-    val r_enc = ed_point_encode(big_r)
+    val r_enc = _ed_secret_base_mul_encode(r)
 
     var k_input: [u8] = []
     i = 0
@@ -587,8 +757,8 @@ fn _pure_ed25519_sign_run(private_seed: [u8], public_key: [u8], message: [u8]) -
         else:
             sig.push(s[i - 32])
         i = i + 1
-    val wiped = digest.wiped + nonce_digest.wiped + _ed25519_wipe_u8(h) + _ed25519_wipe_u8(a) +
-        _ed25519_wipe_u8(prefix_msg) + _ed25519_wipe_u8(r_hash) + _ed25519_wipe_u8(r)
+    val wiped = digest.wiped + nonce_digest.wiped + _ed25519_wipe_u8(digest.output) + _ed25519_wipe_u8(a) +
+        _ed25519_wipe_u8(prefix_msg) + _ed25519_wipe_u8(nonce_digest.output) + _ed25519_wipe_u8(r)
     Ed25519SecretRunV1(output: sig, wiped: wiped)
 
 fn pure_ed25519_sign(private_seed: [u8], public_key: [u8], message: [u8]) -> [u8]:
@@ -619,6 +789,8 @@ fn pure_ed25519_sign_from_seed_v1(
     The seed is borrowed. Its authority owner remains responsible for secure
     storage and zeroization; this pure arithmetic helper makes no wipe claim.
     """
+    if private_seed.len() != 32:
+        return PureEd25519SeedSignatureV1(public_key: [], signature: [])
     val pair = pure_ed25519_keypair_from_seed(private_seed)
     val public_key = pair.1
     PureEd25519SeedSignatureV1(

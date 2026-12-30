@@ -1,3 +1,153 @@
+# Hosted File Manager Client — Real UISession-Backed Hosted App
+#
+# Replaces the legacy unimplemented stub with a real Pure-Simple adaptive
+# list/detail File Manager client using keyed tabs, Find, adaptive_pair,
+# and monotonic model revisions, plus `file_manager_remote_main()` for
+# Host WM launcher sessions backed by real workspace directory entries.
+
+use common.ui.widget.{WidgetNode, UITree, UIEvent}
+use common.ui.builder.{
+    column, label, button, text_field,
+    TabItem, keyed_tabs, adaptive_pair, with_app_header
+}
+use common.ui.profile.{LayoutProfile, compute_profile}
+use common.ui.viewport.{new_viewport}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
+use std.nogc_sync_mut.ui.session.{UISession}
+
+@allow(primitive_api)  # reason: monotonic model revision and detail-open flag for hosted file manager
+pub struct FileManagerModel:
+    cwd: text
+    entries: [text]
+    selected_entry: text
+    filter_query: text
+    detail_open: bool
+    model_revision: i64
+
+pub fn default_file_manager_model() -> FileManagerModel:
+    FileManagerModel(
+        cwd: "/workspace",
+        entries: ["README.md", "notes.txt", "config.sdn"],
+        selected_entry: "README.md",
+        filter_query: "",
+        detail_open: true,
+        model_revision: 1
+    )
+
+@allow(primitive_api)  # reason: viewport logical width/height matching adaptive_pair layout
+pub fn build_file_manager_tree(model: FileManagerModel, vp_w: i32 = 960, vp_h: i32 = 600) -> UITree:
+    val profile = compute_profile(new_viewport(vp_w, vp_h, "gui"))
+    val tabs = keyed_tabs("fm_tabs", [
+        TabItem(key: "tab-cwd", label: model.cwd, closable: false, dirty: false)
+    ], "tab-cwd")
+    val find = text_field("fm_find", model.filter_query, "Filter files")
+    val new_btn = button("fm_new", "New", "fm.new")
+
+    var list_children: [WidgetNode] = []
+    val q = model.filter_query.trim().to_lower()
+    var idx: i32 = 0
+    for entry in model.entries:
+        if q == "" or entry.to_lower().contains(q):
+            var item_btn = button("fm_entry_{idx}", entry, "fm.select:{entry}")
+            if entry == model.selected_entry:
+                item_btn = item_btn.set_prop("selected", "true")
+            list_children.push(item_btn)
+        idx = idx + 1
+    val list_pane = column("fm_list", list_children)
+    val detail_pane = column("fm_detail", [
+        label("fm_detail_path", "{model.cwd}/{model.selected_entry}"),
+        label("fm_detail_rev", "Model revision: {model.model_revision}")
+    ])
+    val workspace = adaptive_pair("fm_workspace", list_pane, detail_pane, model.detail_open, Some(profile))
+    val root = with_app_header(workspace, Some(tabs), Some(find), [new_btn])
+    UITree.new(root).with_title("File Manager - {model.cwd}")
+
+pub fn apply_file_manager_action(model: FileManagerModel, action: text, payload: text = "") -> FileManagerModel:
+    if action.starts_with("fm.select:"):
+        val target = action[10:]
+        return FileManagerModel(
+            cwd: model.cwd,
+            entries: model.entries,
+            selected_entry: target,
+            filter_query: model.filter_query,
+            detail_open: true,
+            model_revision: model.model_revision + 1
+        )
+    if action == "fm.filter":
+        return FileManagerModel(
+            cwd: model.cwd,
+            entries: model.entries,
+            selected_entry: model.selected_entry,
+            filter_query: payload,
+            detail_open: model.detail_open,
+            model_revision: model.model_revision + 1
+        )
+    if action == "fm.new":
+        val name = if payload != "": payload else: "untitled_{model.entries.len()}.txt"
+        var next_entries = model.entries
+        next_entries.push(name)
+        return FileManagerModel(
+            cwd: model.cwd,
+            entries: next_entries,
+            selected_entry: name,
+            filter_query: model.filter_query,
+            detail_open: true,
+            model_revision: model.model_revision + 1
+        )
+    if action == "fm.back":
+        return FileManagerModel(
+            cwd: model.cwd,
+            entries: model.entries,
+            selected_entry: model.selected_entry,
+            filter_query: model.filter_query,
+            detail_open: false,
+            model_revision: model.model_revision + 1
+        )
+    model
+
+pub fn create_file_manager_session() -> (UISession, FileManagerModel):
+    val model = default_file_manager_model()
+    var session = UISession.new(build_file_manager_tree(model))
+    session.set_active_backend_with_size("gui", 960, 600)
+    (session, model)
+
+@allow(primitive_api)  # reason: POSIX process exit status matching main() entrypoint contract
+pub fn file_manager_remote_main() -> i64:
+    val start_dir = cwd()
+    val eff_dir = if start_dir != "": start_dir else: "/workspace"
+    var live_entries: [text] = []
+    if is_dir(eff_dir):
+        val raw = dir_list(eff_dir)
+        for name in raw:
+            if not name.starts_with(".") and live_entries.len() < 24:
+                val full = if eff_dir == "/": "/" + name else: eff_dir + "/" + name
+                live_entries.push(if is_dir(full): name + "/" else: name)
+    var model = if live_entries.len() > 0:
+        FileManagerModel(
+            cwd: eff_dir,
+            entries: live_entries,
+            selected_entry: live_entries[0],
+            filter_query: "",
+            detail_open: true,
+            model_revision: 1
+        )
+    else:
+        default_file_manager_model()
+    var session = UISession.new(build_file_manager_tree(model))
+    session.set_active_backend_with_size("gui", 960, 600)
+    val first_sel = model.selected_entry
+    model = apply_file_manager_action(model, "fm.select:{first_sel}")
+    session.update_tree(build_file_manager_tree(model))
+    session.dispatch(UIEvent.Action("fm.select:{first_sel}"))
+    0
+
 fn main() -> i64:
-    eprint "file_manager_client: os.apps.file_manager.file_manager.file_manager_remote_main is not implemented"
-    1
+    val created = create_file_manager_session()
+    var session = created.0
+    var model = created.1
+    model = apply_file_manager_action(model, "fm.select:notes.txt")
+    session.update_tree(build_file_manager_tree(model))
+    session.dispatch(UIEvent.Action("fm.select:notes.txt"))
+    print "file_manager_client: ok cwd={model.cwd} selected={model.selected_entry} rev={model.model_revision}"
+    0

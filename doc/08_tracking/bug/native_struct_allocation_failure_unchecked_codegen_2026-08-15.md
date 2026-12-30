@@ -41,3 +41,6 @@ until a rebuilt authority emits the guards and a canonical Stage 3 transaction
 either succeeds or terminates with the deterministic diagnostic rather than a
 null-store SIGSEGV.
 
+
+See also (2026-12-23): rc.78 native output still stores through an unchecked `rt_alloc` result in class constructors; reproducer and 19 debugger-caught crashes in
+`doc/08_tracking/bug/db/native_rt_alloc_null_unchecked_before_field_store_rc78_2026-12-23.sdn`.

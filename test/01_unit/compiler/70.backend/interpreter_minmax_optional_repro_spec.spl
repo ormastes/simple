@@ -1,0 +1,101 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Interpreter refuses min() and max() over optional element arrays like native
+
+Reproducer for `interp_min_max_over_optional_elements_answer_first_element_2026-12-24`:
+`_interp_minmax_value` initialized `best = elements[0]` and only replaced it
+when `_interp_value_lt` returned true. Because `_interp_value_lt` returned
+false for `Value.Option` pairs, `c.min()` and `c.max()` over `[i64?]` silently
+answered the first element (or nothing when `None` came first) while native MIR
+lowering refused the call loudly.
+"""
+
+# @tag: unit, compiler, backend, interpreter
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn interp_eval(src: text) -> text:
+    val module = parse_full_frontend(src, "minmax_opt_repro.spl", "minmax_opt_repro", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("minmax_opt_repro.spl")
+    val hir = lowering.lower_module(module)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "ok:{n}"
+        case Ok(BackendResult.Value(Value.Nil)): "ok:nil"
+        case Ok(BackendResult.Value(Value.Option(opt))):
+            if opt.is_some(): "ok:some" else: "ok:none"
+        case Ok(_): "ok:other"
+        case Err(e): "err:" + e.message
+
+fn mir_errors(src: text) -> [text]:
+    val module = parse_full_frontend(src, "minmax_opt_repro.spl", "minmax_opt_repro", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("minmax_opt_repro.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new_for_target(
+        hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val _ = mir_lowering.lower_module(hir)
+    var out: [text] = []
+    for err in mir_lowering.errors:
+        out.push(err.message)
+    out
+
+describe "Reproducer: interpreter min()/max() over optional elements":
+    it "refuses [Some(5), Some(2), Some(9)] instead of answering 5":
+        val min_src = "fn main() -> i64:\n" +
+            "    val c: [i64?] = [Some(5), Some(2), Some(9)]\n" +
+            "    c.min() ?? -1\n"
+        val max_src = "fn main() -> i64:\n" +
+            "    val c: [i64?] = [Some(5), Some(2), Some(9)]\n" +
+            "    c.max() ?? -1\n"
+        expect(interp_eval(min_src)).to_contain("array.min()")
+        expect(interp_eval(max_src)).to_contain("array.max()")
+
+    it "refuses optional arrays containing None in any position":
+        val cases = [
+            "[Some(1), None, Some(3)]",
+            "[Some(3), None, Some(1)]",
+            "[None, Some(2)]"
+        ]
+        for arr in cases:
+            val min_src = "fn main() -> i64:\n" +
+                "    val c: [i64?] = " + arr + "\n" +
+                "    c.min() ?? -1\n"
+            val max_src = "fn main() -> i64:\n" +
+                "    val c: [i64?] = " + arr + "\n" +
+                "    c.max() ?? -1\n"
+            expect(interp_eval(min_src)).to_start_with("err:")
+            expect(interp_eval(min_src)).to_contain("array.min()")
+            expect(interp_eval(max_src)).to_start_with("err:")
+            expect(interp_eval(max_src)).to_contain("array.max()")
+
+    it "matches native MIR lowering refusal for [i64?] min() and max()":
+        val src = "fn main() -> i64:\n" +
+            "    val c: [i64?] = [Some(5), Some(2), Some(9)]\n" +
+            "    val a = c.min()\n" +
+            "    val b = c.max()\n" +
+            "    0\n"
+        val errs = mir_errors(src)
+        var min_refused = false
+        var max_refused = false
+        for m in errs:
+            if m.contains("unsupported in stage2: array.min()"):
+                min_refused = true
+            if m.contains("unsupported in stage2: array.max()"):
+                max_refused = true
+        expect(min_refused).to_equal(true)
+        expect(max_refused).to_equal(true)

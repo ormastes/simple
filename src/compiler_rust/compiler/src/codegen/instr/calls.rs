@@ -65,6 +65,62 @@ fn has_defined_local_function<M: Module>(ctx: &InstrContext<'_, M>, name: &str) 
     linkage_is_defined_local(Some(crate::codegen::xlate_view::func_decl_linkage_params(&*ctx.module, func_id).0))
 }
 
+/// Pure predicate for [`has_imported_user_function`]: `true` when
+/// `func_name` resolves to an explicitly imported user-defined function (via
+/// per-module `use_map` or an already-mangled symbol in `fn_arities`) rather
+/// than an unmangled runtime/extern symbol.
+fn is_imported_user_function_target(
+    func_name: &str,
+    use_map: &std::collections::HashMap<String, String>,
+    fn_arities: &std::collections::HashMap<String, usize>,
+    has_runtime_symbol: impl Fn(&str) -> bool,
+) -> bool {
+    let is_mangled_user_target = |candidate: &str| -> bool {
+        let base = strip_call_module_prefix(candidate);
+        if candidate == base || candidate.starts_with("__") {
+            return false;
+        }
+        let sanitized = if candidate.contains('.') {
+            std::borrow::Cow::Owned(candidate.replace('.', "_dot_"))
+        } else {
+            std::borrow::Cow::Borrowed(candidate)
+        };
+        fn_arities.contains_key(sanitized.as_ref())
+            || (!base.starts_with("rt_") && !has_runtime_symbol(candidate))
+    };
+
+    let resolved = use_map.get(func_name).map(|s| s.as_str()).or_else(|| {
+        let dot_pos = func_name.rfind('.')?;
+        let type_name = &func_name[..dot_pos];
+        let method = &func_name[dot_pos + 1..];
+        let dunder = format!("{type_name}__{method}");
+        use_map
+            .get(&dunder)
+            .or_else(|| {
+                let lower = format!("{}_{}", type_name.to_lowercase(), method);
+                use_map.get(&lower)
+            })
+            .map(|s| s.as_str())
+    });
+
+    if let Some(target) = resolved {
+        return target != func_name && is_mangled_user_target(target);
+    }
+    is_mangled_user_target(func_name)
+}
+
+/// Returns `true` when `func_name` resolves to an explicitly imported
+/// user-defined function (via per-module `use_map` or an already-mangled
+/// cross-module symbol registered in `fn_arities`) rather than a runtime/extern
+/// symbol. Global `import_map` is excluded so an unrelated module's symbol
+/// cannot shadow builtins or runtime tables.
+/// Bug: imported_function_loses_to_seed_name_list_2026-12-25
+fn has_imported_user_function<M: Module>(ctx: &InstrContext<'_, M>, func_name: &str) -> bool {
+    is_imported_user_function_target(func_name, ctx.use_map, ctx.fn_arities, |name| {
+        ctx.runtime_funcs.contains_key(name)
+    })
+}
+
 fn compile_user_function_call<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
@@ -78,15 +134,29 @@ fn compile_user_function_call<M: Module>(
     }
     let callee_ref = ctx.module.declare_func_in_func(callee_id, builder.func);
     let arg_vals: Vec<_> = args.iter().map(|a| get_vreg_or_default(ctx, builder, a)).collect();
-    let arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
-    let arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
+    let mut arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
+    let mut arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
+    let regfuel_self_call = if let (Some(fuel_var), true) = (ctx.sandbox_fuel_var, ctx.sandbox_regfuel_body) {
+        if func_name == ctx.func.name {
+            arg_vals.push(builder.use_var(fuel_var));
+            arg_signed.push(Some(true));
+            Some(fuel_var)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let arg_vals = adapt_args_to_signature_with_signedness(builder, callee_ref, arg_vals, Some(&arg_signed));
     let proven_factory = dest.and_then(|d| {
         ctx.func.fresh_closure_call_ids.as_ref()?.get(&d).copied().filter(|(id, _)| {
             *id == callee_id.as_u32() && ctx.closure_release_plan.dead_closures.contains(&d)
         })
     });
-    let result = if let (Some((_, Some(len))), [array], true) = (proven_factory, arg_vals.as_slice(), jit_reports_runtime_errors(ctx)) {
+    let result = if let (Some((_, Some(len))), [array], true) =
+        (proven_factory, arg_vals.as_slice(), jit_reports_runtime_errors(ctx))
+    {
+        let deferred_copy = dest.and_then(|d| ctx.func.deferred_reader_copies.get(&d).copied());
         // The generic call remains authoritative for a failed literal, packed
         // slots, a paused scope, or an allocation failure.
         let mut sig = ctx.module.make_signature();
@@ -94,29 +164,70 @@ fn compile_user_function_call<M: Module>(
         sig.params.extend([word, word]);
         sig.returns.push(word);
         let sig = builder.import_signature(sig);
-        let constructor = builder.ins().iconst(types::I64, simple_runtime::value::jit_literal_index_reader as *const () as usize as i64);
+        let constructor = builder
+            .ins()
+            .iconst(types::I64, simple_runtime::value::jit_literal_index_reader as *const () as usize as i64);
         let len = builder.ins().iconst(types::I64, i64::from(len));
         let attempt = builder.ins().call_indirect(sig, constructor, &[*array, len]);
         let handle = builder.inst_results(attempt)[0];
-        let accepted = builder.ins().icmp_imm(IntCC::NotEqual, handle, simple_runtime::value::RuntimeValue::NIL.to_raw() as i64);
-        if let Some(d) = dest.filter(|d| ctx.func.dead_reader_sources.contains(d)) {
-            ctx.reader_sources.insert(d, (*array, accepted));
-        }
+        let accepted = builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, handle, simple_runtime::value::RuntimeValue::NIL.to_raw() as i64);
         let fallback = builder.create_block();
         let done = builder.create_block();
         builder.append_block_param(done, types::I64);
-        builder.ins().brif(accepted, done, &[handle], fallback, &[]);
+        if deferred_copy.is_some() {
+            builder.append_block_param(done, types::I64);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().brif(accepted, done, &[handle, zero], fallback, &[]);
+        } else {
+            builder.ins().brif(accepted, done, &[handle], fallback, &[]);
+        }
         builder.switch_to_block(fallback);
         builder.seal_block(fallback);
-        let call = adapted_call(builder, callee_ref, &arg_vals);
-        let generic = builder.inst_results(call)[0];
-        builder.ins().jump(done, &[generic]);
+        let (generic, fallback_copy_val) = if deferred_copy.is_some() {
+            let copy_val = call_runtime_1(ctx, builder, "rt_array_copy", *array);
+            let call = adapted_call(builder, callee_ref, &[copy_val]);
+            (builder.inst_results(call)[0], Some(copy_val))
+        } else {
+            let call = adapted_call(builder, callee_ref, &arg_vals);
+            (builder.inst_results(call)[0], None)
+        };
+        if let Some(copy_val) = fallback_copy_val {
+            builder.ins().jump(done, &[generic, copy_val]);
+        } else {
+            builder.ins().jump(done, &[generic]);
+        }
         builder.switch_to_block(done);
         builder.seal_block(done);
-        Some(builder.block_params(done)[0])
+        let done_params = builder.block_params(done);
+        let chosen = done_params[0];
+        let merged_fallback_copy = deferred_copy.and_then(|(_, _, can_free)| can_free.then(|| done_params[1]));
+        if let Some(d) = dest {
+            let free_source = ctx.func.dead_reader_sources.contains(d);
+            if free_source || merged_fallback_copy.is_some() {
+                ctx.reader_sources.insert(
+                    *d,
+                    super::ReaderSourceCleanup {
+                        source: *array,
+                        accepted,
+                        free_source,
+                        fallback_copy: merged_fallback_copy,
+                    },
+                );
+            }
+        }
+        Some(chosen)
     } else {
         let call = adapted_call(builder, callee_ref, &arg_vals);
-        builder.inst_results(call).first().copied()
+        let call_results = builder.inst_results(call);
+        let primary = call_results.first().copied();
+        if let Some(fuel_var) = regfuel_self_call {
+            if let Some(&updated_fuel) = call_results.get(1) {
+                builder.def_var(fuel_var, updated_fuel);
+            }
+        }
+        primary
     };
     if let (Some(d), Some(handle), Some(_)) = (dest, result, proven_factory) {
         let unscoped = call_runtime_1(ctx, builder, "rt_closure_unscoped", handle);
@@ -243,6 +354,63 @@ mod tests {
         }
         // Names with no alias are unaffected either way.
         assert_eq!(sffi_alias_target_shadowed("freeze", false), None);
+    }
+
+    #[test]
+    fn imported_user_function_wins_over_builtin_and_runtime_tables() {
+        let mut use_map = std::collections::HashMap::new();
+        let mut fn_arities = std::collections::HashMap::new();
+        use_map.insert("parse_int".to_string(), "std__common__x__length__parse_int".to_string());
+        fn_arities.insert("std__common__x__length__parse_int".to_string(), 1);
+        use_map.insert("common__parse_int".to_string(), "std__common__x__length__parse_int".to_string());
+        use_map.insert("len".to_string(), "my_mod__len".to_string());
+        fn_arities.insert("my_mod__len".to_string(), 1);
+        use_map.insert("println".to_string(), "my_mod__println".to_string());
+        fn_arities.insert("my_mod__println".to_string(), 1);
+        use_map.insert("rt_string_len".to_string(), "my_mod__rt_string_len".to_string());
+        fn_arities.insert("my_mod__rt_string_len".to_string(), 1);
+        use_map.insert("contains".to_string(), "my_mod__contains".to_string());
+        fn_arities.insert("my_mod__contains".to_string(), 2);
+        // Extern runtime declarations stay unmangled (`name -> name`) or have no fn_arities row.
+        use_map.insert("rt_file_read_text".to_string(), "rt_file_read_text".to_string());
+        use_map.insert("sffi_env_get_i64".to_string(), "rt_env_get_i64".to_string());
+
+        let is_rt = |name: &str| matches!(name, "rt_file_read_text" | "rt_env_get_i64" | "rt_string_len");
+        let check = |name: &str| super::is_imported_user_function_target(name, &use_map, &fn_arities, is_rt);
+
+        assert!(check("parse_int"));
+        assert!(check("common.parse_int"));
+        assert!(check("std__common__x__length__parse_int"));
+        assert!(check("len"));
+        assert!(check("println"));
+        assert!(check("rt_string_len"));
+
+        // Bare method name in `use_map` must NOT hijack dotted receiver calls.
+        assert!(!check("ALPHA_LOWER.contains"));
+        assert!(!check("other.parse_int"));
+        // Unbound names (even if present in a global import_map) do not shadow.
+        assert!(!check("other_println"));
+        assert!(!check("rt_file_read_text"));
+        assert!(!check("compiler__driver__rt_file_read_text"));
+        assert!(!check("sffi_env_get_i64"));
+        assert!(!check("to_string"));
+        assert!(!check("__module_init_foo"));
+    }
+
+    #[test]
+    fn private_provider_text_crosses_as_pointer_and_length() {
+        for (name, texts, machine_args) in [
+            ("rt_shared_parse_cell_read_v1", &[0][..], 3),
+            ("rt_cache_daemon_route_v1", &[0][..], 2),
+            ("rt_cache_daemon_serve_v1", &[0][..], 2),
+            ("rt_counterpart_open", &[0, 1][..], 4),
+            ("rt_counterpart_probe_abi", &[0][..], 3),
+            ("rt_counterpart_invoke", &[1, 2][..], 5),
+        ] {
+            assert_eq!(text_arg_indices(name), Some(texts), "{name}");
+            let spec = crate::codegen::runtime_sffi::RUNTIME_FUNCS.iter().find(|spec| spec.name == name);
+            assert_eq!(spec.map(|spec| spec.params.len()), Some(machine_args), "{name}");
+        }
     }
 
     #[test]
@@ -985,13 +1153,17 @@ fn compile_inline_bytes_u8_at<M: Module>(
     let slot_offset = builder.ins().imul_imm(normalized_index, 8);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
     let raw = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
-    // Same decode as decode_byte_from_slot, reusing this block's constants.
-    let raw_tag = builder.ins().band(raw, tag_mask);
-    let raw_is_int = builder.ins().icmp(IntCC::Equal, raw_tag, zero);
-    let int_payload = builder.ins().sshr_imm(raw, 3);
-    let int_byte = builder.ins().band(int_payload, byte_mask);
-    let raw_byte = builder.ins().band(raw, byte_mask);
-    let value = builder.ins().select(raw_is_int, int_byte, raw_byte);
+    let value = if ctx.fam_arrays || ctx.baremetal {
+        // Same decode as decode_byte_from_slot, reusing this block's constants.
+        let raw_tag = builder.ins().band(raw, tag_mask);
+        let raw_is_int = builder.ins().icmp(IntCC::Equal, raw_tag, zero);
+        let int_payload = builder.ins().sshr_imm(raw, 3);
+        let int_byte = builder.ins().band(int_payload, byte_mask);
+        let raw_byte = builder.ins().band(raw, byte_mask);
+        builder.ins().select(raw_is_int, int_byte, raw_byte)
+    } else {
+        maybe_packed_u64_load_word(ctx, builder, ptr_bits, raw, 1)
+    };
     builder.ins().jump(done_block, &[value]);
     builder.seal_block(slot_block);
 
@@ -1002,13 +1174,37 @@ fn compile_inline_bytes_u8_at<M: Module>(
     Ok(true)
 }
 
+fn decode_byte_from_slot_hosted<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    slot: Value,
+) -> Value {
+    let has_fallback = !ctx.fam_arrays
+        && !ctx.baremetal
+        && (ctx.func_ids.contains_key("rt_value_as_u64") || ctx.runtime_funcs.contains_key("rt_value_as_u64"));
+    if !has_fallback {
+        return decode_byte_from_slot(builder, slot);
+    }
+    let tag = builder.ins().band_imm(slot, 7);
+    let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
+    let int_payload = builder.ins().sshr_imm(slot, 3);
+    let word = fast_value_or_runtime_1(ctx, builder, is_inline_int, int_payload, "rt_value_as_u64", slot);
+    builder.ins().band_imm(word, 0xff)
+}
+
 /// Little-endian `width`-byte read at `index` from a hosted `[u8]`, for
 /// either element layout: a byte-packed array (gc_flags bit 3, the packed
 /// RT_CORE_ARRAY_FLAG_BYTES layout) is read directly; a slot array (8-byte
 /// tagged elements — what e.g. `[0u8; n]` with a runtime `n` builds) is
 /// composed from per-slot byte decodes. Reading packed bytes out of a slot
 /// array returned the slot words' low bytes (a 16-byte sum of 2040 read 105).
-fn hosted_bytes_le_load(builder: &mut FunctionBuilder, ptr_bits: Value, index: Value, width: i64) -> Value {
+fn hosted_bytes_le_load<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    ptr_bits: Value,
+    index: Value,
+    width: i64,
+) -> Value {
     let data_ptr = builder.ins().load(types::I64, MemFlags::new(), ptr_bits, 24);
     let packed_block = builder.create_block();
     let slot_block = builder.create_block();
@@ -1044,7 +1240,7 @@ fn hosted_bytes_le_load(builder: &mut FunctionBuilder, ptr_bits: Value, index: V
         let slot_off = builder.ins().imul_imm(off, 8);
         let slot_ptr = builder.ins().iadd(data_ptr, slot_off);
         let slot = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
-        let byte = decode_byte_from_slot(builder, slot);
+        let byte = decode_byte_from_slot_hosted(ctx, builder, slot);
         let piece = if i == 0 {
             byte
         } else {
@@ -1119,7 +1315,7 @@ fn compile_inline_bytes_le_at<M: Module>(
         }
         acc.expect("at least one byte composed")
     } else {
-        hosted_bytes_le_load(builder, ptr_bits, index, width)
+        hosted_bytes_le_load(ctx, builder, ptr_bits, index, width)
     };
     builder.ins().jump(done_block, &[loaded]);
     builder.seal_block(load_block);
@@ -1181,7 +1377,7 @@ fn compile_inline_typed_bytes_le_unchecked<M: Module>(
         }
         acc.expect("at least one byte composed")
     } else {
-        hosted_bytes_le_load(builder, ptr_bits, index, width)
+        hosted_bytes_le_load(ctx, builder, ptr_bits, index, width)
     };
     ctx.vreg_values.insert(*dest, loaded);
     Ok(true)
@@ -1619,7 +1815,17 @@ fn compile_inline_array_set<M: Module>(
         let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
         builder.ins().band(ge_zero, lt_len)
     };
-    builder.ins().brif(in_bounds, store_block, &[], done_block, &[zero]);
+    brif_store_in_bounds(
+        ctx,
+        builder,
+        dest,
+        in_bounds,
+        store_block,
+        done_block,
+        zero,
+        array,
+        index,
+    );
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(store_block);
@@ -1755,7 +1961,17 @@ fn compile_inline_array_set_word<M: Module>(
         let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
         builder.ins().band(ge_zero, lt_len)
     };
-    builder.ins().brif(in_bounds, store_block, &[], done_block, &[zero]);
+    brif_store_in_bounds(
+        ctx,
+        builder,
+        dest,
+        in_bounds,
+        store_block,
+        done_block,
+        zero,
+        array,
+        index,
+    );
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(store_block);
@@ -2365,7 +2581,7 @@ fn compile_inline_typed_bytes_data_at<M: Module>(
         let slot_off = builder.ins().imul_imm(index, 8);
         let slot_ptr = builder.ins().iadd(data_ptr, slot_off);
         let slot = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
-        let slot_value = decode_byte_from_slot(builder, slot);
+        let slot_value = decode_byte_from_slot_hosted(ctx, builder, slot);
         builder.ins().jump(join_block, &[slot_value]);
         builder.seal_block(slot_block);
 
@@ -2640,6 +2856,51 @@ fn compile_inline_typed_words_i64_push<M: Module>(
 /// byte load (the value the runtime readers return). The current
 /// block continues on the word path. FAM targets never byte-pack.
 /// Bug: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27
+/// True when this hosted (non-baremetal, non-FAM, unsandboxed) function should
+/// report out-of-range array writes, `remove`, and `insert` through
+/// `rt_trap_index_oob`. Baremetal/FAM kernel targets and sandboxed JIT modules
+/// keep their own conventions.
+/// Bug: seed_native_build_drops_out_of_range_write_remove_insert_2026-12-24
+fn reports_index_mutation_oob<M: Module>(ctx: &InstrContext<'_, M>) -> bool {
+    !ctx.baremetal
+        && !ctx.fam_arrays
+        && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_none()
+}
+
+/// Branch to `ok_block` when `in_bounds`. Otherwise, when `report_oob` is
+/// true, call `rt_trap_index_oob` in a cold block and exit 1; otherwise keep
+/// the lane's absent value `oob` on `done_block`.
+#[allow(clippy::too_many_arguments)]
+fn brif_in_bounds_or_report_if<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    report_oob: bool,
+    in_bounds: Value,
+    ok_block: Block,
+    done_block: Block,
+    oob: Value,
+    array: Value,
+    index: Value,
+) {
+    if !report_oob {
+        builder.ins().brif(in_bounds, ok_block, &[], done_block, &[oob]);
+        return;
+    }
+    let oob_block = builder.create_block();
+    builder.set_cold_block(oob_block);
+    builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+    builder.switch_to_block(oob_block);
+    builder.seal_block(oob_block);
+    // The reporter never returns. The block ends in an edge to the reader's
+    // `done_block` with a constant made after the call, like the readers' own
+    // cold slow path, so nothing is kept live across the call.
+    if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, index]) {
+        let result_type = builder.func.dfg.value_type(oob);
+        let unreachable_result = builder.ins().iconst(result_type, 0);
+        builder.ins().jump(done_block, &[unreachable_result]);
+    }
+}
+
 /// Branch to `ok_block` when `in_bounds`. Otherwise an ordinary JIT run
 /// reports the interpreter's out-of-bounds error and exits 1 (a cold block);
 /// AOT and sandboxed code keep the lane's absent value `oob` on `done_block`.
@@ -2658,22 +2919,172 @@ fn brif_in_bounds_or_report<M: Module>(
     array: Value,
     index: Value,
 ) {
-    if !jit_reports_runtime_errors(ctx) {
-        builder.ins().brif(in_bounds, ok_block, &[], done_block, &[oob]);
+    let report_oob = jit_reports_runtime_errors(ctx);
+    brif_in_bounds_or_report_if(ctx, builder, report_oob, in_bounds, ok_block, done_block, oob, array, index);
+}
+
+/// The bounds branch of an inlined writer. A writer without a `dest` is the
+/// assignment `a[i] = v`: outside the array on hosted targets (JIT and AOT) it
+/// reports through `rt_trap_index_oob`. One with a `dest` (`a.set(i, v)`)
+/// answers false.
+/// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+/// Bug: seed_native_build_drops_out_of_range_write_remove_insert_2026-12-24
+#[allow(clippy::too_many_arguments)]
+fn brif_store_in_bounds<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    dest: &Option<VReg>,
+    in_bounds: Value,
+    store_block: Block,
+    done_block: Block,
+    not_stored: Value,
+    array: Value,
+    index: Value,
+) {
+    if dest.is_none() {
+        let report_oob = reports_index_mutation_oob(ctx);
+        brif_in_bounds_or_report_if(
+            ctx,
+            builder,
+            report_oob,
+            in_bounds,
+            store_block,
+            done_block,
+            not_stored,
+            array,
+            index,
+        );
+    } else {
+        builder.ins().brif(in_bounds, store_block, &[], done_block, &[not_stored]);
+    }
+}
+
+/// Guard `rt_array_remove`, `rt_array_insert`, and `rt_collection_remove` at
+/// the call site on hosted targets so out-of-range array indices trap through
+/// `rt_trap_index_oob` instead of silently returning nil/false. Non-array
+/// receivers (e.g. nil, dicts) fall through to the runtime function unchanged.
+/// Bug: seed_native_build_drops_out_of_range_write_remove_insert_2026-12-24
+pub(super) fn guard_array_index_before_call<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    sffi_name: &str,
+    arg_vals: &[Value],
+) {
+    if !reports_index_mutation_oob(ctx) {
         return;
     }
+    let (allow_end, index_is_tagged, array, index) = match (sffi_name, arg_vals) {
+        ("rt_array_remove", &[array, index]) => (false, false, array, index),
+        ("rt_array_insert", &[array, index, _]) => (true, false, array, index),
+        ("rt_collection_remove", &[array, index]) => (false, true, array, index),
+        _ => return,
+    };
+
+    let header_block = builder.create_block();
+    let bounds_block = builder.create_block();
     let oob_block = builder.create_block();
+    let call_block = builder.create_block();
     builder.set_cold_block(oob_block);
-    builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+
+    let tag = builder.ins().band_imm(array, 7);
+    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+    builder.ins().brif(is_heap, header_block, &[], call_block, &[]);
+
+    builder.switch_to_block(header_block);
+    builder.seal_block(header_block);
+    let ptr_bits = builder.ins().band_imm(array, !7i64);
+    let object_type = builder.ins().load(types::I8, MemFlags::new(), ptr_bits, 0);
+    let is_array = builder.ins().icmp_imm(IntCC::Equal, object_type, 2);
+    builder.ins().brif(is_array, bounds_block, &[], call_block, &[]);
+
+    builder.switch_to_block(bounds_block);
+    builder.seal_block(bounds_block);
+    let raw_index = if index_is_tagged {
+        let key_tag = builder.ins().band_imm(index, 7);
+        let is_int = builder.ins().icmp_imm(IntCC::Equal, key_tag, 0);
+        let check_block = builder.create_block();
+        builder.ins().brif(is_int, check_block, &[], call_block, &[]);
+        builder.switch_to_block(check_block);
+        builder.seal_block(check_block);
+        builder.ins().sshr_imm(index, 3)
+    } else {
+        index
+    };
+    let len = array_len_i64(builder, ptr_bits, ctx.fam_arrays);
+    let cc = if allow_end {
+        IntCC::UnsignedLessThanOrEqual
+    } else {
+        IntCC::UnsignedLessThan
+    };
+    let in_bounds = builder.ins().icmp(cc, raw_index, len);
+    builder.ins().brif(in_bounds, call_block, &[], oob_block, &[]);
+
     builder.switch_to_block(oob_block);
     builder.seal_block(oob_block);
-    // The reporter never returns. The block ends in an edge to the reader's
-    // `done_block` with a constant made after the call, like the readers' own
-    // cold slow path, so nothing is kept live across the call.
-    if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, index]) {
-        let unreachable_result = builder.ins().iconst(types::I64, 0);
-        builder.ins().jump(done_block, &[unreachable_result]);
+    if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, raw_index]) {
+        builder.ins().jump(call_block, &[]);
     }
+
+    builder.switch_to_block(call_block);
+    builder.seal_block(call_block);
+}
+
+/// `a[i] = v` through an out-of-line writer, which answers false when it wrote
+/// nothing: outside an array that is the runtime error of the read `a[i]`. A
+/// receiver that is not an array keeps the writer's own rule.
+/// `rt_index_set` takes the index as a tagged value, the typed writers raw.
+/// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+fn report_dropped_index_store<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    writer: &str,
+    stored: Value,
+    array: Value,
+    index: Value,
+) {
+    let index_is_tagged = match writer {
+        "rt_index_set" => true,
+        "rt_typed_words_u64_set" | "rt_typed_words_i64_set" | "rt_typed_f64_set" => false,
+        _ => return,
+    };
+    if !reports_index_mutation_oob(ctx) {
+        return;
+    }
+    let dropped_block = builder.create_block();
+    let heap_block = builder.create_block();
+    let report_block = builder.create_block();
+    let done_block = builder.create_block();
+    for block in [dropped_block, heap_block, report_block] {
+        builder.set_cold_block(block);
+    }
+    builder.ins().brif(stored, done_block, &[], dropped_block, &[]);
+
+    builder.switch_to_block(dropped_block);
+    builder.seal_block(dropped_block);
+    let tag = builder.ins().band_imm(array, 7);
+    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+    builder.ins().brif(is_heap, heap_block, &[], done_block, &[]);
+
+    builder.switch_to_block(heap_block);
+    builder.seal_block(heap_block);
+    let ptr_bits = builder.ins().band_imm(array, !7i64);
+    let object_type = builder.ins().load(types::I8, MemFlags::new(), ptr_bits, 0);
+    let is_array = builder.ins().icmp_imm(IntCC::Equal, object_type, 2);
+    builder.ins().brif(is_array, report_block, &[], done_block, &[]);
+
+    builder.switch_to_block(report_block);
+    builder.seal_block(report_block);
+    let raw_index = if index_is_tagged {
+        call_runtime_1(ctx, builder, "rt_value_unbox_int", index)
+    } else {
+        index
+    };
+    if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, raw_index]) {
+        builder.ins().jump(done_block, &[]);
+    }
+
+    builder.switch_to_block(done_block);
+    builder.seal_block(done_block);
 }
 
 /// The entry of a typed word reader (`[i64]`, `[u32]`, `[u64]`): branch to
@@ -2919,6 +3330,7 @@ fn fast_value_or_runtime_1<M: Module>(
         .ins()
         .brif(fast_ok, merge_block, &[fast_val], fallback_block, &[]);
 
+    builder.set_cold_block(fallback_block);
     builder.switch_to_block(fallback_block);
     let fallback_val = call_runtime_1(ctx, builder, fallback_fn, arg);
     builder.ins().jump(merge_block, &[fallback_val]);
@@ -2937,20 +3349,29 @@ fn maybe_packed_u64_load_word<M: Module>(
     width: i64,
 ) -> Value {
     let int_payload = builder.ins().sshr_imm(raw, 3);
-    if width == 4 {
-        return builder.ins().band_imm(int_payload, 0xFFFF_FFFF);
-    }
-    let is_packed = u64_packed_condition(builder, header_ptr);
-    let fast_val = builder.ins().select(is_packed, raw, int_payload);
     if ctx.fam_arrays {
-        return fast_val;
+        return match width {
+            1 => decode_byte_from_slot(builder, raw),
+            4 => builder.ins().band_imm(int_payload, 0xFFFF_FFFF),
+            _ => {
+                let is_packed = u64_packed_condition(builder, header_ptr);
+                builder.ins().select(is_packed, raw, int_payload)
+            }
+        };
     }
     // Packed `[u64]` arrays hold raw 64-bit words regardless of low tag bits, while
     // unpacked arrays store RuntimeValues (`TAG_INT == 0` inline, `HeapUInt`/`HeapInt` boxed).
+    let is_packed = u64_packed_condition(builder, header_ptr);
+    let fast_val = builder.ins().select(is_packed, raw, int_payload);
     let tag = builder.ins().band_imm(raw, 7);
     let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
     let fast_ok = builder.ins().bor(is_packed, is_inline_int);
-    fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_as_u64", raw)
+    let word = fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_as_u64", raw);
+    match width {
+        1 => builder.ins().band_imm(word, 0xFF),
+        4 => builder.ins().band_imm(word, 0xFFFF_FFFF),
+        _ => word,
+    }
 }
 
 /// A typed integer-word store into a packed `[f64]` array (flag 0x80) is a
@@ -3065,14 +3486,17 @@ fn compile_inline_typed_words_data_at<M: Module>(
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
     let raw = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
     let int_payload = builder.ins().sshr_imm(raw, 3);
-    let word = if width == 4 {
-        builder.ins().band_imm(int_payload, 0xFFFF_FFFF)
-    } else if ctx.fam_arrays {
+    let full_word = if ctx.fam_arrays {
         int_payload
     } else {
         let tag = builder.ins().band_imm(raw, 7);
         let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
         fast_value_or_runtime_1(ctx, builder, is_inline_int, int_payload, "rt_value_as_u64", raw)
+    };
+    let word = if width == 4 {
+        builder.ins().band_imm(full_word, 0xFFFF_FFFF)
+    } else {
+        full_word
     };
     let word = finish_guarded_read(builder, done_block, word);
     ctx.vreg_values.insert(*dest, word);
@@ -3177,9 +3601,17 @@ fn compile_inline_typed_words_u32_set<M: Module>(
         .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
     let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
     let in_bounds = builder.ins().band(ge_zero, lt_len);
-    builder
-        .ins()
-        .brif(in_bounds, store_block, &[], done_block, &[false_value]);
+    brif_store_in_bounds(
+        ctx,
+        builder,
+        dest,
+        in_bounds,
+        store_block,
+        done_block,
+        false_value,
+        array,
+        index,
+    );
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(store_block);
@@ -3681,9 +4113,17 @@ fn compile_inline_bytes_u8_set<M: Module>(
         .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
     let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
     let in_bounds = builder.ins().band(ge_zero, lt_len);
-    builder
-        .ins()
-        .brif(in_bounds, store_block, &[], done_block, &[false_value]);
+    brif_store_in_bounds(
+        ctx,
+        builder,
+        dest,
+        in_bounds,
+        store_block,
+        done_block,
+        false_value,
+        array,
+        index,
+    );
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(store_block);
@@ -3981,6 +4421,11 @@ fn returns_c_string(func_name: &str) -> bool {
 ///
 pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
     match func_name {
+        // Privilege-dropping spawn (runtime_privdrop_v1.c). Twin: 50.mir/text_extern_abi.spl.
+        "rt_privspawn_new_v1" | "rt_privcred_from_user_v1" => Some(&[0]),
+        "rt_privspawn_arg_v1" | "rt_privspawn_env_v1" => Some(&[1]),
+        "rt_privspawn_join_procs_v1" => Some(&[2]),
+
         // Cache authority text crosses the native ABI as pointer/length pairs.
         // Keep in sync with runtime_sffi.rs and 50.mir/text_extern_abi.spl.
         "rt_cache_host_open_root_v1" => Some(&[0]),
@@ -3993,6 +4438,11 @@ pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         "rt_cache_host_publish_noreplace_v1" => Some(&[1]),
         "rt_cache_host_publish_retained_noreplace_v2" => Some(&[1]),
         "rt_cache_host_quarantine_v1" => Some(&[2]),
+        "rt_cache_daemon_route_v1" | "rt_cache_daemon_serve_v1" => Some(&[0]),
+        "rt_shared_parse_cell_read_v1" => Some(&[0]),
+        "rt_counterpart_open" => Some(&[0, 1]),
+        "rt_counterpart_probe_abi" => Some(&[0]),
+        "rt_counterpart_invoke" => Some(&[1, 2]),
 
         // Host dynamic-library loader (runtime/src/value/wsffi_native.rs): the
         // path and symbol name cross as (ptr, len). Absent here, the JIT passed
@@ -4545,8 +4995,9 @@ pub(crate) fn adapt_args_to_signature_with_signedness(
                     adapted.push(builder.ins().ireduce(expected_ty, val));
                 }
             } else if actual_ty.is_int() && expected_ty.is_float() {
-                // Int to float conversion
-                adapted.push(builder.ins().fcvt_from_sint(expected_ty, val));
+                // Int to float conversion — honor unsigned VRegs (e.g. u64 > 2^63).
+                let signed = arg_signed.and_then(|s| s.get(i).copied()).flatten();
+                adapted.push(super::core::int_to_float(builder, val, expected_ty, signed));
             } else if actual_ty.is_float() && expected_ty.is_int() {
                 // Float to int: bitcast to preserve bits (for RuntimeValue tagging)
                 if actual_ty == types::F64 && expected_ty == types::I64 {
@@ -4751,12 +5202,48 @@ pub fn compile_call<M: Module>(
     // 3-argument call (path_ptr, path_len, array) against the 4-argument C ABI
     // `rt_file_write_bytes(path_ptr, path_len, data_ptr, data_len)`, so the
     // length came from a stale register and the file got garbage bytes.
+    let has_local_fn = has_defined_local_function(ctx, func_name_raw);
+    let has_imported_fn = !has_local_fn && has_imported_user_function(ctx, func_name_raw);
+    let user_fn_shadows_builtin = (has_local_fn || has_imported_fn)
+        && !crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&func_name_for_sffi);
     let sffi_name: &str =
-        sffi_alias_target_shadowed(func_name_for_sffi, has_defined_local_function(ctx, func_name_raw))
+        sffi_alias_target_shadowed(func_name_for_sffi, has_local_fn || has_imported_fn)
             .unwrap_or(func_name_for_sffi);
     // Use raw name for user-function lookups (func_ids, use_map, import_map)
     // but mapped SFFI name for runtime_funcs and builtin I/O checks
     let func_name: &str = func_name_raw;
+    // Defer `rt_array_copy` feeding a proven dead indexed-reader factory call
+    // into its `!accepted` fallback branch so the inline-scalar fast path does
+    // not allocate an extra copy and the fallback copy is freed with the closure.
+    if func_name == "rt_array_copy"
+        && !has_local_fn
+        && !has_imported_fn
+        && !ctx.func.deferred_reader_copies.is_empty()
+        && jit_reports_runtime_errors(ctx)
+    {
+        if let (Some(copy_dest), [src_vreg]) = (dest, args) {
+            if let Some((&factory_dest, &(_, expected_src, _))) = ctx
+                .func
+                .deferred_reader_copies
+                .iter()
+                .find(|(_, (c, _, _))| c == copy_dest)
+            {
+                let factory_active = expected_src == *src_vreg
+                    && ctx.closure_release_plan.dead_closures.contains(&factory_dest)
+                    && ctx
+                        .func
+                        .fresh_closure_call_ids
+                        .as_ref()
+                        .and_then(|calls| calls.get(&factory_dest))
+                        .is_some_and(|(_, len)| len.is_some());
+                if factory_active {
+                    let src_val = get_vreg_or_default(ctx, builder, src_vreg);
+                    ctx.vreg_values.insert(*copy_dest, src_val);
+                    return Ok(());
+                }
+            }
+        }
+    }
     // Handle only the true Result/Option constructors. A custom enum may use
     // the same variant leaves and must retain its qualified custom type ID.
     let split_variant = func_name.rsplit_once("::").or_else(|| func_name.rsplit_once('.'));
@@ -5026,19 +5513,30 @@ pub fn compile_call<M: Module>(
     }
 
     // Check if this is a built-in I/O function (print, println, etc.)
-    // Use sffi_name for builtin/runtime checks since these match on short names
-    if let Some(result) = compile_builtin_io_call(ctx, builder, sffi_name, args, dest)? {
+    // Use sffi_name for builtin/runtime checks since these match on short names.
+    // A locally defined or explicitly imported user function wins over the
+    // builtin/runtime dispatch tables (except PRELUDE_UNSHADOWABLE names).
+    // Bug: imported_function_loses_to_seed_name_list_2026-12-25
+    if let Some(result) = if user_fn_shadows_builtin {
+        None
+    } else {
+        compile_builtin_io_call(ctx, builder, sffi_name, args, dest)?
+    } {
         if let Some(d) = dest {
             ctx.vreg_values.insert(*d, result);
         }
-    } else if has_defined_local_function(ctx, func_name) {
+    } else if has_local_fn {
         // Compiler-owned intrinsics above remain authoritative because MIR
         // does not yet carry call origin. For the ordinary SFFI path, a
         // source-defined body owns its name and ABI; empty extern declarations
         // remain imports and continue through the runtime path below.
         let callee_id = *ctx.func_ids.get(func_name).expect("has_defined_local_function checked func_ids");
         compile_user_function_call(ctx, builder, dest, func_name, args, callee_id)?;
-    } else if let Some(&runtime_id) = ctx.runtime_funcs.get(sffi_name) {
+    } else if let Some(&runtime_id) = if user_fn_shadows_builtin {
+        None
+    } else {
+        ctx.runtime_funcs.get(sffi_name)
+    } {
         // Runtime imports need SFFI-specific tagging and text expansion.
         if !is_profiler_function(sffi_name) {
             emit_profiler_call(ctx, builder, sffi_name)?;
@@ -5103,7 +5601,13 @@ pub fn compile_call<M: Module>(
 
         let arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
         let arg_vals = adapt_args_to_signature_with_signedness(builder, runtime_ref, arg_vals, Some(&arg_signed));
+        guard_array_index_before_call(ctx, builder, sffi_name, &arg_vals);
         let call = adapted_call(builder, runtime_ref, &arg_vals);
+        if let (None, Some(&stored), &[array, index, _]) =
+            (dest, builder.inst_results(call).first(), arg_vals.as_slice())
+        {
+            report_dropped_index_store(ctx, builder, sffi_name, stored, array, index);
+        }
         if !freed_text_copies.is_empty() {
             // `rt_string_free` leaves shared strings (the len <= 1 cache) alone.
             let free_ref = ctx
@@ -5245,7 +5749,9 @@ pub fn compile_call<M: Module>(
         // The parser sometimes treats `val.method(args)` as a qualified function call
         // when it can't resolve the receiver type. Map the method part to the
         // corresponding runtime function.
-        if let Some(dot_pos) = func_name.rfind('.') {
+        // Skip erased-receiver builtin dispatch when `func_name` resolves to an
+        // explicitly imported user function.
+        if let Some(dot_pos) = func_name.rfind('.').filter(|_| !has_imported_fn) {
             let method_part = &func_name[dot_pos + 1..];
             if method_part == "merge" && args.len() == 2 {
                 let receiver_val = get_vreg_or_default(ctx, builder, &args[0]);
@@ -5285,6 +5791,7 @@ pub fn compile_call<M: Module>(
                 // contract byte-for-byte.
                 "push" => Some("rt_push"),
                 "pop" => Some("rt_pop"),
+                "sum" if args.len() == 1 => Some("rt_array_sum"),
                 // Bulk in-place span copy — JIT counterpart of the interpreter's
                 // `arr.write_span(src, dst_off, src_off, count)` mutating method.
                 // Array-only name (no text/dict method shares it), so a plain
@@ -5544,7 +6051,8 @@ pub fn compile_call<M: Module>(
                     let runtime_ref = ctx.module.declare_func_in_func(func_id, builder.func);
                     let arg_vals: Vec<_> = args.iter().map(|a| get_vreg_or_default(ctx, builder, a)).collect();
                     let arg_vals = adapt_args_to_signature(builder, runtime_ref, arg_vals);
-                    let call = adapted_call(builder, runtime_ref, &arg_vals);
+                    guard_array_index_before_call(ctx, builder, sffi_name, &arg_vals);
+        let call = adapted_call(builder, runtime_ref, &arg_vals);
                     if let Some(d) = dest {
                         let results = builder.inst_results(call);
                         if !results.is_empty() {

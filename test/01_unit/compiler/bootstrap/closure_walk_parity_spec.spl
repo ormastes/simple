@@ -29,8 +29,8 @@ fn _put(root: text, rel: text, content: text):
     expect(dir_create_all(_driver_entry_import_dirname(path))).to_be(true)
     expect(file_write(path, content)).to_be(true)
 
-fn parity_fixture() -> text:
-    val root = path_absolute("build/native_probe/closure-walk-parity-" + time_now_unix_micros().to_string()).replace("\\", "/")
+fn parity_fixture(parent: text) -> text:
+    val root = path_absolute(parent + "/closure-walk-parity-" + time_now_unix_micros().to_string()).replace("\\", "/")
     _put(root, "src/app/probe/main.spl",
         "use compiler.tools.leak.main.\{leak_entry}\n" +
         "use common.text_adv.\{adv}\n" +
@@ -132,7 +132,7 @@ fn restore_snapshot(previous: (text?, text?)):
 
 describe "closure walk parity":
     it "binds each divergent shape to the checkout owner":
-        val root = parity_fixture()
+        val root = parity_fixture("build/native_probe")
         val previous = with_snapshot(root)
         val roots = parity_roots(root)
         val leak_dir = root + "/src/compiler/90.tools/leak"
@@ -148,16 +148,25 @@ describe "closure walk parity":
         val _cleaned = dir_remove_all(root)
 
     it "computes identical module sets in the coordinator and worker walks":
-        val root = parity_fixture()
+        val root = parity_fixture(env_get_nullable("TMPDIR") ?? "/tmp")
+        # The coordinator freezes any tree inside the checkout and then returns
+        # snapshot paths, which a live-tree worker walk cannot match. A fixture
+        # outside the checkout keeps both walks on the same live tree.
         # _native_build_entry_closure treats SIMPLE_SCV_SNAPSHOT_ROOT as an
         # SCV snapshot dir (under build/scv/snapshots/) and fails open-check on
         # ad-hoc test dirs; run unfrozen fallback with snapshot root cleared.
         val previous = with_snapshot("")
+        # The test runner may export an MC/DC mode, which adds a coordinator-only
+        # probe edge no source file authored.
+        val previous_mcdc = env_get_nullable("SIMPLE_MCDC_MODE")
+        expect(env_remove_process("SIMPLE_MCDC_MODE")).to_be(true)
         val roots = parity_roots(root)
         val coordinator = _native_build_entry_closure(root + "/src/app/probe/main.spl", roots)
         val worker = worker_walk(coordinator, roots)
         val worker_from_entry = worker_walk([root + "/src/app/probe/main.spl"], roots)
         restore_snapshot(previous)
+        if val saved_mcdc = previous_mcdc:
+            expect(env_set("SIMPLE_MCDC_MODE", saved_mcdc)).to_be(true)
         expect(keyset(worker)).to_equal(keyset(coordinator))
         expect(keyset(worker_from_entry)).to_equal(keyset(coordinator))
         expect(driver_closure_set_digest_v1(worker)).to_equal(driver_closure_set_digest_v1(coordinator))

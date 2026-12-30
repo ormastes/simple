@@ -25,10 +25,9 @@
 #       case Err(e):
 #           print "Failed to load bundle: {e}"
 
-use std.io_runtime.{file_exists}
+use std.io_runtime.{file_exists, dir_list_or_empty}
 use std.nogc_sync_mut.io.file_ops.{file_read_text}
 use std.nogc_sync_mut.rt_prims.{env_get}
-use std.io_runtime.{process_run}
 
 # ============================================================================
 # ResourceBundle
@@ -213,22 +212,29 @@ fn list_available_locales(base_dir: text) -> [text]:
     var locales: [text] = []
     val i18n_dir = "{base_dir}/i18n"
 
-    val (out, err, code) = process_run("/bin/sh", ["-c", "ls -1 '{i18n_dir}' 2>/dev/null"])
-    if code != 0:
-        return locales
-
-    val files = out.trim().split("\n")
-    for file in files:
+    val entries = dir_list_or_empty(i18n_dir)
+    for file in entries:
         val trimmed = file.trim()
         if trimmed == "":
             continue
-        if trimmed.starts_with("messages_") and trimmed.ends_with(".sdn"):
+        if trimmed.len() > 13 and trimmed.starts_with("messages_") and trimmed.ends_with(".sdn"):
             # Extract locale: messages_en.sdn -> en
             val locale = trimmed[9 : trimmed.len() - 4]
-            if locale != "":
+            if _locale_code_safe(locale):
                 locales.push(locale)
 
     locales
+
+fn _locale_code_safe(locale: text) -> bool:
+    if locale == "" or locale.contains("/") or locale.contains("\\") or locale.contains(".."):
+        return false
+    var i = 0
+    while i < locale.byte_len():
+        val b = locale.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
 
 # ============================================================================
 # Internal Helpers
@@ -242,6 +248,8 @@ fn _resolve_locale_file(i18n_dir: text, locale: text) -> text:
     2. Language only: messages_{lang}.sdn (e.g. messages_ko.sdn from ko_KR)
     3. Empty string if nothing found
     """
+    if not _locale_code_safe(locale):
+        return ""
     # Try exact match first
     val exact_path = "{i18n_dir}/messages_{locale}.sdn"
     if file_exists(exact_path):
@@ -249,7 +257,7 @@ fn _resolve_locale_file(i18n_dir: text, locale: text) -> text:
 
     # Try language-only (strip region)
     val lang = _language_from_locale(locale)
-    if lang != locale:
+    if lang != locale and _locale_code_safe(lang):
         val lang_path = "{i18n_dir}/messages_{lang}.sdn"
         if file_exists(lang_path):
             return lang_path

@@ -7,6 +7,52 @@ import app.lsp.nogc_async_mut.transport as transport
 use compiler.treesitter.{TreeSitter, OutlineModule, ParseError}
 # LIMITATION: Awaiting tree-sitter satellite SFFI
 import io.fs as fs
+use app.lsp.nogc_sync_mut.handlers.tree_walk.{tree_node_ids}
+
+val _VERIFY_MAX_TREE_DEPTH: i64 = 512
+
+fn _verify_has_unsafe_path_bytes(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 0 or b == 10 or b == 13:
+            return true
+        if b == 37 and i + 2 < n and s.byte_at(i + 1) == 48 and s.byte_at(i + 2) == 48:
+            return true
+        i = i + 1
+    false
+
+fn _verify_has_traversal_segment(path: text) -> bool:
+    val n = path.byte_len()
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i <= n:
+        val at_sep = if i == n: true else: (path.byte_at(i) == 47 or path.byte_at(i) == 92)
+        if at_sep:
+            val seg_len = i - seg_start
+            if seg_len == 2 and path.byte_at(seg_start) == 46 and path.byte_at(seg_start + 1) == 46:
+                return true
+            seg_start = i + 1
+        i = i + 1
+    false
+
+fn _verify_is_safe_path(path: text) -> bool:
+    if path == "" or _verify_has_unsafe_path_bytes(path) or _verify_has_traversal_segment(path):
+        return false
+    true
+
+fn _verify_is_safe_symbol_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0 or _verify_has_unsafe_path_bytes(name) or _verify_has_traversal_segment(name):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = name.byte_at(i)
+        if b == 47 or b == 92:
+            return false
+        i = i + 1
+    true
 
 # Verification status for a symbol
 enum VerificationStatus:
@@ -191,10 +237,10 @@ fn get_verification_status(tree: Tree, node: Node) -> VerificationStatus:
 fn find_verified_symbols(tree: Tree) -> [VerifiedSymbol]:
     var symbols: [VerifiedSymbol] = []
 
-    fn traverse(node_id: NodeId):
+    for node_id in tree_node_ids(tree):
         match tree.arena.get(node_id):
             case None:
-                return
+                continue
             case Some(node):
                 # Check for function definitions
                 if node.kind == "function_def":
@@ -234,11 +280,6 @@ fn find_verified_symbols(tree: Tree) -> [VerifiedSymbol]:
                             case None:
                                 pass
 
-                # Traverse children
-                for child_id in node.children:
-                    traverse(child_id)
-
-    traverse(tree.root_node)
     symbols
 
 # Generate verification diagnostics for a document
@@ -279,10 +320,11 @@ fn find_io_calls_in_symbol(tree: Tree, symbol: VerifiedSymbol) -> [Node]:
                         "open", "close", "read_file", "write_file",
                         "spawn", "send", "recv", "sleep"]
 
-    fn traverse(node_id: NodeId):
+    # Simplified: this walks the whole tree, not only the symbol's body.
+    for node_id in tree_node_ids(tree):
         match tree.arena.get(node_id):
             case None:
-                return
+                continue
             case Some(node):
                 if node.kind == "call":
                     # Check if this is an IO function call
@@ -297,13 +339,6 @@ fn find_io_calls_in_symbol(tree: Tree, symbol: VerifiedSymbol) -> [Node]:
                         case None:
                             pass
 
-                for child_id in node.children:
-                    traverse(child_id)
-
-    # Traverse symbol's body
-    # (Simplified - in practice, we'd find the function body node)
-    traverse(tree.root_node)
-
     io_calls
 
 # Check if a symbol represents a recursive function
@@ -312,7 +347,9 @@ fn is_recursive_function(tree: Tree, symbol: VerifiedSymbol) -> Bool:
         return false
 
     # Check if function calls itself
-    fn calls_itself(node_id: NodeId, func_name: String) -> Bool:
+    fn calls_itself(node_id: NodeId, func_name: String, depth: i64) -> Bool:
+        if depth > _VERIFY_MAX_TREE_DEPTH:
+            return false
         match tree.arena.get(node_id):
             case None:
                 false
@@ -330,17 +367,19 @@ fn is_recursive_function(tree: Tree, symbol: VerifiedSymbol) -> Bool:
                             pass
 
                 for child_id in node.children:
-                    if calls_itself(child_id, func_name):
+                    if calls_itself(child_id, func_name, depth + 1):
                         return true
 
                 false
 
-    calls_itself(tree.root_node, symbol.name)
+    calls_itself(tree.root_node, symbol.name, 0)
 
 # Check if a function has a decreases clause
 fn has_decreases_clause(tree: Tree, symbol: VerifiedSymbol) -> Bool:
     # Look for decreases: clause in function contracts
-    fn find_decreases(node_id: NodeId) -> Bool:
+    fn find_decreases(node_id: NodeId, depth: i64) -> Bool:
+        if depth > _VERIFY_MAX_TREE_DEPTH:
+            return false
         match tree.arena.get(node_id):
             case None:
                 false
@@ -349,12 +388,12 @@ fn has_decreases_clause(tree: Tree, symbol: VerifiedSymbol) -> Bool:
                     return true
 
                 for child_id in node.children:
-                    if find_decreases(child_id):
+                    if find_decreases(child_id, depth + 1):
                         return true
 
                 false
 
-    find_decreases(tree.root_node)
+    find_decreases(tree.root_node, 0)
 
 # Get hover content for verified symbol
 fn get_verification_hover_content(symbol: VerifiedSymbol) -> String:
@@ -412,8 +451,12 @@ fn get_verification_hover_content(symbol: VerifiedSymbol) -> String:
 fn get_lean_artifact_path(symbol: VerifiedSymbol, output_dir: String) -> Option<String>:
     match symbol.lean_file:
         case Some(path):
+            if not _verify_is_safe_path(path):
+                return None
             Some(path)
         case None:
+            if not _verify_is_safe_path(output_dir) or not _verify_is_safe_symbol_name(symbol.name):
+                return None
             # Generate expected path
             val module_name = symbol.name.replace(".", "_")
             Some("{output_dir}/{module_name}.lean")
@@ -446,6 +489,8 @@ fn handle_verification_hover(tree: Tree, line: Int, column: Int) -> Option<Strin
 
 # Handle go-to-definition for Lean artifact
 fn handle_lean_definition(tree: Tree, line: Int, column: Int, output_dir: String) -> Option<Dict>:
+    if not _verify_is_safe_path(output_dir):
+        return None
     val symbols = find_verified_symbols(tree)
 
     # Find symbol at position

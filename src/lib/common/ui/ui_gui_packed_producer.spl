@@ -150,8 +150,32 @@ fn _gui_build_scene(root: WidgetNode, width: i32, height: i32) -> GuiPackedScene
     val interactive_command_ids = draw_ir_v2_to_v3_command_ids_for(composition, keys)
     GuiPackedScene(v3: v3, interactive: interactive, interactive_command_ids: interactive_command_ids)
 
+fn _gui_find_command_index(commands: [DrawIrV3Command], component_id: u32) -> i64:
+    var i: i64 = 0
+    val n = commands.len().to_i64()
+    while i < n:
+        if commands[i].component_id == component_id:
+            return i
+        i = i + 1
+    -1
+
+fn _gui_interactive_needs_synthetic_hit_shape(scene: GuiPackedScene, oi: i32) -> bool:
+    val matched_id = scene.interactive_command_ids[oi]
+    if matched_id == DRAW_IR_V3_NO_ID:
+        return true
+    val cmd_idx = _gui_find_command_index(scene.v3.commands, matched_id)
+    if cmd_idx < 0:
+        return true
+    scene.v3.commands[cmd_idx].hit_shape_id == DRAW_IR_V3_NO_ID
+
 fn _gui_counts_of(scene: GuiPackedScene) -> UiSceneCounts:
     val n_interactive = scene.interactive.len().to_u32()
+    var extra_hit_shapes = 0u32
+    var oi = 0
+    while oi < scene.interactive.len():
+        if _gui_interactive_needs_synthetic_hit_shape(scene, oi):
+            extra_hit_shapes = extra_hit_shapes + 1u32
+        oi = oi + 1
     UiSceneCounts(
         commands: scene.v3.commands.len().to_u32(),
         geometry: scene.v3.geometry.xs.len().to_u32(),
@@ -163,7 +187,7 @@ fn _gui_counts_of(scene: GuiPackedScene) -> UiSceneCounts:
         path_points: scene.v3.path_points.point_xs.len().to_u32(),
         clips: scene.v3.clips.xs.len().to_u32(),
         transforms: scene.v3.transforms.m11s.len().to_u32(),
-        hit_shapes: scene.v3.hit_shapes.xs.len().to_u32() + n_interactive,
+        hit_shapes: scene.v3.hit_shapes.xs.len().to_u32() + extra_hit_shapes,
         provenance_edges: scene.v3.provenance.command_indices.len().to_u32(),
         owner_records: n_interactive,
         action_bindings: 0u32,
@@ -198,39 +222,33 @@ fn _gui_overflow_receipt(v: UiSceneWriteVerdict, producer_kind: u16, producer_id
                 producer_kind: producer_kind, producer_id: producer_id, snapshot_id: snapshot_id
             )
 
-fn _gui_find_command_index(commands: [DrawIrV3Command], component_id: u32) -> i64:
-    var i: i64 = 0
-    val n = commands.len().to_i64()
-    while i < n:
-        if commands[i].component_id == component_id:
-            return i
-        i = i + 1
-    -1
-
 # Writes every row of `scene` into the externally-owned, pre-reserved
 # writers, in table order. Order across DIFFERENT tables is irrelevant (each
 # table has its own writer cursor); what matters is writing exactly the
 # count `_gui_counts_of` reported for each table.
 fn _gui_write_scene(scene: GuiPackedScene, host_owner_id: u32, ranges: UiSceneRanges, draw: DrawIrV3Writer, owners: UiOwnerWriter):
     # Pre-resolve, PER COMMAND INDEX, the arena-absolute hit_shape id an
-    # interactive widget's synthetic hit_shape row will get (existing
-    # oracle hit_shapes are written first, unchanged below, so interactive
-    # widget `oi`'s row lands at a statically-known offset -- no writer
-    # cursor needed). DRAW_IR_V3_NO_ID everywhere a command isn't an
-    # interactive widget's cross-reference target.
+    # interactive widget's synthetic hit_shape row will get when its backing
+    # v3 command does not already carry one (existing oracle hit_shapes are
+    # written first, unchanged below, so synthetic rows follow at a
+    # statically-known offset). DRAW_IR_V3_NO_ID everywhere a command keeps
+    # its own rebased hit_shape_id.
     var hit_shape_override: [u32] = []
     var hi = 0
     while hi < scene.v3.commands.len():
         hit_shape_override.push(DRAW_IR_V3_NO_ID)
         hi = hi + 1
     val base_interactive_hit_shape_id = ranges.hit_shapes.start + scene.v3.hit_shapes.xs.len().to_u32()
+    var synth_offset = 0u32
     var oi_pre = 0
     while oi_pre < scene.interactive.len():
-        val matched_id = scene.interactive_command_ids[oi_pre]
-        if matched_id != DRAW_IR_V3_NO_ID:
-            val cmd_idx = _gui_find_command_index(scene.v3.commands, matched_id)
-            if cmd_idx >= 0:
-                hit_shape_override[cmd_idx] = base_interactive_hit_shape_id + oi_pre.to_u32()
+        if _gui_interactive_needs_synthetic_hit_shape(scene, oi_pre):
+            val matched_id = scene.interactive_command_ids[oi_pre]
+            if matched_id != DRAW_IR_V3_NO_ID:
+                val cmd_idx = _gui_find_command_index(scene.v3.commands, matched_id)
+                if cmd_idx >= 0:
+                    hit_shape_override[cmd_idx] = base_interactive_hit_shape_id + synth_offset
+            synth_offset = synth_offset + 1u32
         oi_pre = oi_pre + 1
 
     var i = 0
@@ -385,11 +403,12 @@ fn _gui_write_scene(scene: GuiPackedScene, host_owner_id: u32, ranges: UiSceneRa
             matched_id
         else:
             scene.v3.commands.len().to_u32() + oi.to_u32()
-        draw.put_hit_shape(DrawIrV3HitShape(
-            present: true, x: r.x, y: r.y, width: r.w, height: r.h,
-            shape_kind: DRAW_IR_V3_HIT_RECT, hit_flags: 0u16, component_id: comp_id,
-            z_index: 0, enabled: true, pointer_policy: 0u16
-        ))
+        if _gui_interactive_needs_synthetic_hit_shape(scene, oi):
+            draw.put_hit_shape(DrawIrV3HitShape(
+                present: true, x: r.x, y: r.y, width: r.w, height: r.h,
+                shape_kind: DRAW_IR_V3_HIT_RECT, hit_flags: 0u16, component_id: comp_id,
+                z_index: 0, enabled: true, pointer_policy: 0u16
+            ))
         owners.put_owner_record(UiOwnerRecord(
             producer_kind: UI_PRODUCER_GUI, event_policy: UI_SCENE_EVENT_POLICY_HIT_OPAQUE,
             semantic_id: comp_id, semantic_generation: GUI_INTERACTIVE_GENERATION,

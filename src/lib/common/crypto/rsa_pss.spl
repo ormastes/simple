@@ -15,10 +15,14 @@
 # tag: crypto, rsa, pss
 
 use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.constant_time.{black_box}
 use std.common.crypto.rsa_pkcs1.{rsa_pkcs1_raw_modexp}
 
 # MGF1 (RFC 8017 appendix B.2.1) with SHA-256.
 fn _pss_mgf1(seed: [u8], mask_len: u64) -> [u8]:
+    # RFC 8017 Appendix B.2.1: counter must fit in 4 octets (< 2^32).
+    if mask_len > 137438953440u64:
+        return []
     var out: [u8] = []
     var counter: i64 = 0
     while out.len() < mask_len:
@@ -29,15 +33,13 @@ fn _pss_mgf1(seed: [u8], mask_len: u64) -> [u8]:
         block.push(((counter / 65536) % 256).to_u8())
         block.push(((counter / 256) % 256).to_u8())
         block.push((counter % 256).to_u8())
-        for b in sha256_bytes(block):
-            out.push(b)
+        val digest = sha256_bytes(block)
+        var di: u64 = 0
+        while di < digest.len() and out.len() < mask_len:
+            out.push(digest[di])
+            di = di + 1
         counter = counter + 1
-    var trimmed: [u8] = []
-    var k: u64 = 0
-    while k < mask_len:
-        trimmed.push(out[k])
-        k = k + 1
-    trimmed
+    out
 
 # EMSA-PSS-VERIFY — RFC 8017 section 9.1.2, hLen = 32.
 # em: encoded message of ceil(em_bits / 8) bytes.
@@ -74,6 +76,8 @@ fn rsa_pss_emsa_verify_sha256(message: [u8], em: [u8], em_bits: i64, salt_len: i
     if (masked[0].to_i64() & (255 ^ keep_mask)) != 0:
         return false
     val db_mask = _pss_mgf1(h, db_len)
+    if db_mask.len() != db_len:
+        return false
     var db: [u8] = []
     var k: u64 = 0
     while k < db_len:
@@ -105,7 +109,7 @@ fn rsa_pss_emsa_verify_sha256(message: [u8], em: [u8], em_bits: i64, salt_len: i
     while t < 32:
         diff = diff | (hp[t].to_i64() ^ h[t].to_i64())
         t = t + 1
-    diff == 0
+    ((black_box(diff + 1) ^ 1) | (black_box(diff + 2) ^ 2)) == 0
 
 fn _pss_mod_bits(n: [u8]) -> i64:
     var i: u64 = 0
@@ -130,29 +134,49 @@ fn _pss_strip_zeros(n: [u8]) -> [u8]:
         i = i + 1
     out
 
+fn _pss_cmp_be(a: [u8], b: [u8]) -> i64:
+    if a.len() < b.len():
+        return -1
+    if a.len() > b.len():
+        return 1
+    var i: u64 = 0
+    while i < a.len():
+        val x = a[i].to_i64()
+        val y = b[i].to_i64()
+        if x < y:
+            return -1
+        if x > y:
+            return 1
+        i = i + 1
+    0
+
 # RSASSA-PSS-VERIFY — RFC 8017 section 8.1.2 with explicit salt length.
 fn rsa_pss_verify_sha256_with_salt_len(n_bytes: [u8], e_bytes: [u8], message: [u8], signature: [u8], salt_len: i64) -> bool:
+    if salt_len < 0:
+        return false
     val n = _pss_strip_zeros(n_bytes)
     val k = n.len()
     if k == 0 or signature.len() != k:
         return false
+    if (n[k - 1] & 1u8) == 0u8:
+        return false
+    val e = _pss_strip_zeros(e_bytes)
+    if e.len() == 0 or _pss_cmp_be(e, n) >= 0:
+        return false
     # s must be < n
-    var cmp: i64 = 0
-    var i: u64 = 0
-    while i < k and cmp == 0:
-        val a = signature[i].to_i64()
-        val b = n[i].to_i64()
-        if a < b:
-            cmp = -1
-        if a > b:
-            cmp = 1
-        i = i + 1
-    if cmp >= 0:
+    if _pss_cmp_be(signature, n) >= 0:
         return false
     val mod_bits = _pss_mod_bits(n)
     val em_bits = mod_bits - 1
-    val em_len = ((em_bits + 7) / 8).to_u64()
-    val m = rsa_pkcs1_raw_modexp(signature, e_bytes, n)
+    if em_bits <= 0:
+        return false
+    val em_len_i64: i64 = (em_bits - 1) / 8 + 1
+    if em_len_i64 < 34 or salt_len > em_len_i64 - 34:
+        return false
+    val em_len = em_len_i64.to_u64()
+    if em_len > k:
+        return false
+    val m = rsa_pkcs1_raw_modexp(signature, e, n)
     if m.len() != k:
         return false
     # EM = last em_len bytes of m; any extra leading byte must be zero

@@ -1,4 +1,13 @@
-extern fn serial_println(msg: text)
+use os.compositor.ps2_port_provider.{
+    ps2_port_provider_read_byte,
+    wm_compositor_diag_log,
+    wm_ps2_by_interrupt,
+    wm_ps2_queue_count,
+    wm_ps2_queue_dropped,
+    wm_ps2_queue_fill,
+    wm_ps2_queue_next_is_mouse,
+    wm_ps2_queue_take
+}
 
 use os.compositor.cursor.{
     CursorState,
@@ -35,7 +44,7 @@ use os.compositor.input_backend.{InputBackend, input_backend_poll_event}
 # and HIR failed with "struct 'ANY' field 'left_just_pressed'". That duplicate
 # is gone (WS-C C1: `input_event.spl` is now the HostInputEvent queue and
 # declares no event structs), and input arrives here as exactly one type.
-use os.drivers.input.input_event.{InputEventQueue}
+use os.compositor.wm_input_event_queue.{InputEventQueue}
 use common.ui.host_input_event.{
     HostInputEvent,
     HOST_BTN_NONE,
@@ -55,10 +64,9 @@ use common.web.browser_renderer_protocol.{
 # Per-frame ceiling on how many events are pulled from a backend into the
 # queue. Fixed so a chatty or stuck backend cannot starve the frame.
 val INPUT_DRAIN_PER_FRAME: i64 = 64
-use os.drivers.framebuffer.fb_driver.{FbColor}
-use os.kernel.boot.cpu.{port_inb, port_outb}
-use common.window_protocol.geometry.{WindowId, Rect, Point, Size}
-use common.ui.window_scene.{SharedWmScene}
+use common.window_protocol.geometry.{WindowId, Rect, Point, Size, Px}
+use common.ui.window_scene.{SharedWmScene, shared_wm_content_insets, shared_wm_window_paint_insets, shared_wm_theme_button_at, _shared_wm_titlebar_height}
+use common.ui.wm_theme_chrome_layout.{wm_theme_chrome_present, wm_theme_chrome_unchecked, wm_theme_reserved_bottom, wm_theme_reserved_top}
 use common.ui.widget.{UITree, UIEvent}
 use common.io.window_event.{window_generation_handle}
 use common.ui.wm_window_state.{
@@ -96,6 +104,7 @@ use os.compositor.simple_web_window_renderer.{
 use os.compositor.ps2_wm_key_decode.{
     ps2_wm_character,
     ps2_wm_key_name,
+    ps2_wm_text_shift,
     ps2_wm_scancode_from_canon,
 }
 use os.compositor.pixel_content_store.{
@@ -112,11 +121,33 @@ use os.compositor.pixel_content_store.{
     pixel_content_store_release,
     pixel_content_store_destroy,
 }
+use os.compositor.wm_display_transition.{WmPxCoord, WmPxExtent}
+use os.compositor.wm_gui_session_store.{
+    WM_GUI_MOD_ALT, WM_GUI_MOD_CTRL, WM_GUI_MOD_SHIFT, WM_GUI_MOD_SUPER,
+    WmGuiDispatchStatus, WmGuiKeyModifierMask, WmGuiSessionKey,
+    WmGuiSessionStore, WmGuiSlotIndex, WmGuiWheelDelta, WmGuiWindowId,
+    wm_gui_project_pointer
+}
+use common.ui.window_scene.{WmContentFrame}
+use common.ui.window_scene_draw_ir.{shared_wm_browser_content_extra_height}
+use common.ui.wm_chrome_theme.{active_wm_theme_id}
+use nogc_sync_mut.ui.theme_package.{default_theme_id}
+use os.compositor.wm_external_content_slot.{WmContentRevision, WmExternalWindowId}
+use os.compositor.wm_external_frame_store.{
+    WmExternalAckCapture,
+    WmExternalAckVerdict,
+    WmExternalDamageVerdict,
+    WmExternalFrameStore,
+    WmExternalOwnershipMode,
+    WmExternalSlotVerdict,
+    WmExternalSubmitVerdict
+}
 
 val WM_CONTENT_KIND_EMPTY: i32 = 0
 val WM_CONTENT_KIND_GUI_SESSION: i32 = 1
 val WM_CONTENT_KIND_WEB_DOCUMENT: i32 = 2
 val WM_CONTENT_KIND_PIXEL_SURFACE: i32 = 3
+val WM_CONTENT_KIND_EXTERNAL_FRAME: i32 = 4
 val WM_CONTENT_SCROLL_STEP_PX: i32 = 40
 val WM_CONTENT_SCROLL_MAX_WHEEL_STEPS: i32 = 16
 # Keep the runtime compositor's canonical surface owner within the same
@@ -179,6 +210,8 @@ fn _compositor_chrome_button_at(surface: WindowSurface, px: i32, py: i32) -> tex
     """Return the window chrome button kind under desktop pixel (px, py)."""
     val lx = px - surface.x
     val ly = py - surface.y
+    if wm_theme_chrome_present():
+        return shared_wm_theme_button_at(surface.width, lx, ly, 1000)
     if lx >= surface.width - 24 and lx < surface.width - 4 and ly >= 2 and ly < 22:
         return "close"
     if ly >= 8 and ly < 20:
@@ -189,6 +222,20 @@ fn _compositor_chrome_button_at(surface: WindowSurface, px: i32, py: i32) -> tex
         if lx >= 52 and lx < 64:
             return "maximize"
     ""
+
+# Height of a window's title bar for a screen of this width. The frame that draws
+# a window's content and the arithmetic that places a press in it both ask here:
+# content starts 4 px below the band and ends 4 px above the window's lower edge.
+@allow(primitive_api) # screen width and title bar height in pixels
+pub fn wm_window_title_band(screen_width: i32) -> i32:
+    if screen_width >= 3200: 84 elif screen_width >= 2200: 56 else: 28
+
+fn _ps2_port_byte(port: i32) -> i32:
+    # The interrupt handler has the ports for itself: status 0, nothing to read.
+    if wm_ps2_by_interrupt(): return 0
+    ps2_port_provider_read_byte(port)
+
+var _ps2_dropped_told: i64 = 0
 
 fn _ps2_wm_pointer_button_code(left_btn: bool, right_btn: bool, middle_btn: bool) -> i32:
     """Map PS/2 mouse status-byte button bits (status byte bits 0/1/2) to
@@ -212,7 +259,7 @@ fn _ps2_wm_pointer_button_code(left_btn: bool, right_btn: bool, middle_btn: bool
 # `Compositor.surfaces` is stored bottom-to-top (`focused_idx` is set to
 # `surfaces.len() - 1` on create/raise, so the LAST entry is the topmost
 # window). A window whose whole PAINTED EXTENT — its rect plus the chrome drop
-# shadow, see WM_WINDOW_SHADOW_D{X,Y} below — is covered by the union of the
+# shadow, see below — is covered by the union of the
 # opaque body rects of the windows ABOVE it contributes nothing to the
 # framebuffer, so all of its chrome and content rasterisation can be skipped.
 #
@@ -225,12 +272,8 @@ fn _ps2_wm_pointer_button_code(left_btn: bool, right_btn: bool, middle_btn: bool
 # whole-framebuffer equivalence in
 # `test/01_unit/os/compositor/compositor_occlusion_spec.spl` true.
 
-# Drop-shadow offset used by draw_shared_mdi_window_chrome
-# (`shared_mdi_framebuffer_scene.spl:75` — `fill_rect(x+5, y+6, w, h)`). Kept in
-# sync with that call site; if the chrome shadow offset grows, this must grow
-# with it or the occlusion pre-pass will start culling visible shadow pixels.
-val WM_WINDOW_SHADOW_DX: i32 = 5
-val WM_WINDOW_SHADOW_DY: i32 = 6
+# The shadow's reach comes from `shared_wm_window_paint_insets`: the theme's soft
+# shadow, else the hard one draw_shared_mdi_window_chrome draws at (x+5, y+6).
 
 # The chrome title is drawn at `x + 66` with NO clip to the window rect — the
 # backends clip to the SCREEN, not to the surface — so a long enough title
@@ -256,8 +299,12 @@ val WM_WINDOW_TITLE_MAX_BYTES: u64 = 256u64
 val WM_WINDOW_HTML_MAX_BYTES: u64 =
     BROWSER_RENDERER_MAX_PAYLOAD_BYTES.to_u64()
 
+# A window that keeps its old picture looks like a hang, so the log says why.
 fn _wm_window_html_admissible(content_html: text) -> bool:
-    content_html.len() <= WM_WINDOW_HTML_MAX_BYTES
+    val fits = content_html.len() <= WM_WINDOW_HTML_MAX_BYTES
+    if not fits:
+        wm_compositor_diag_log("[compositor] window content dropped: {content_html.len()} bytes, at most {WM_WINDOW_HTML_MAX_BYTES}")
+    fits
 
 # Test/diagnostic switch. Production always leaves this ON; the
 # whole-framebuffer equivalence spec turns it OFF to render the full-redraw
@@ -362,7 +409,7 @@ class Compositor:
     # before any of it reaches compositor state.
     input_queue: InputEventQueue
     cursor: CursorState
-    desktop_bg: FbColor
+    desktop_bg_argb: u32
     next_id: i32
     screen_width: i32
     screen_height: i32
@@ -383,6 +430,10 @@ class Compositor:
     ps2_shift_held: bool
     ps2_ctrl_held: bool
     ps2_alt_held: bool
+    ps2_e0_pending: bool         # the byte before was the E0 prefix of set 1
+    ps2_super_held: bool
+    ps2_caps_lock: bool
+    pending_shortcut_meta: bool  # the pending shortcut was pressed with Super
     pending_wm_pointer_valid: bool
     pending_wm_pointer_x: i32
     pending_wm_pointer_y: i32
@@ -428,9 +479,8 @@ class Compositor:
     # shifted the build layout. Scalar counter writes/reads stay on proven
     # channels, and close decrements for return-to-baseline evidence.
     owned_surface_scalar_count: i64
-    gui_content_handles: [i64]
-    gui_content_trees: [UITree]
-    gui_content_focused_ids: [text]
+    gui_sessions: WmGuiSessionStore
+    external_frames: WmExternalFrameStore = WmExternalFrameStore.empty()
     # One retained CPU engine per GUI-session window: a fresh engine per frame
     # leaked ~20 MB per window per frame under the seed JIT (re-loaded face).
     gui_content_engines: GuiContentEngineCache = GuiContentEngineCache.empty()
@@ -447,6 +497,10 @@ class Compositor:
     drag_start_h: i32 = 0
     ps2_mouse_has_wheel: bool = false
     ps2_mouse_dev_id: i64 = 0
+    ps2_mouse_count: i32 = 0     # bytes here of a mouse packet that is not whole yet
+    ps2_mouse_b0: i32 = 0
+    ps2_mouse_b1: i32 = 0
+    ps2_mouse_b2: i32 = 0
     dirty_region: DirtyRegion? = None
     has_rendered_frame: bool = false
     skipped_frame_count: i64 = 0
@@ -465,7 +519,7 @@ class Compositor:
             input: input,
             input_queue: InputEventQueue.create(),
             cursor: CursorState(x: width / 2, y: height / 2, visible: true, hotspot_x: 0, hotspot_y: 0, shape: SHAPE_ARROW),
-            desktop_bg: FbColor.rgb(0, 48, 96),
+            desktop_bg_argb: 0xFF003060u32,
             next_id: 1,
             screen_width: width,
             screen_height: height,
@@ -486,6 +540,10 @@ class Compositor:
             ps2_shift_held: false,
             ps2_ctrl_held: false,
             ps2_alt_held: false,
+            ps2_e0_pending: false,
+            ps2_super_held: false,
+            ps2_caps_lock: false,
+            pending_shortcut_meta: false,
             pending_wm_pointer_valid: false,
             pending_wm_pointer_x: 0,
             pending_wm_pointer_y: 0,
@@ -509,9 +567,8 @@ class Compositor:
             pending_fullscreen_sequence: 0,
             pending_fullscreen_release_sequence: 0,
             owned_surface_scalar_count: 0,
-            gui_content_handles: [],
-            gui_content_trees: [],
-            gui_content_focused_ids: [],
+            gui_sessions: WmGuiSessionStore.empty(),
+            external_frames: WmExternalFrameStore.empty(),
             gui_content_engines: GuiContentEngineCache.empty(),
             desktop_clipboard_text: "",
             pixel_content_registry_addr: 0,
@@ -526,6 +583,10 @@ class Compositor:
             drag_start_h: 0,
             ps2_mouse_has_wheel: false,
             ps2_mouse_dev_id: WM_PS2_MOUSE_ID_PLAIN,
+            ps2_mouse_count: 0,
+            ps2_mouse_b0: 0,
+            ps2_mouse_b1: 0,
+            ps2_mouse_b2: 0,
             dirty_region: Some(initial_dirty),
             has_rendered_frame: false,
             skipped_frame_count: 0
@@ -535,13 +596,15 @@ class Compositor:
         if self.scale_milli <= 0: 1000 else: self.scale_milli
 
     fn work_area_top() -> i32:
-        val scaled = _compositor_scaled_px(WM_WORK_AREA_TOP_BASE, self._effective_scale_milli())
+        val base = if wm_theme_chrome_present(): wm_theme_reserved_top(wm_theme_chrome_unchecked(), 1) else: WM_WORK_AREA_TOP_BASE
+        val scaled = _compositor_scaled_px(base, self._effective_scale_milli())
         if self.screen_height > 0 and scaled >= self.screen_height:
             return 0
         scaled
 
     fn work_area_bottom() -> i32:
-        _compositor_scaled_px(WM_WORK_AREA_TASKBAR_BASE, self._effective_scale_milli())
+        val base = if wm_theme_chrome_present(): wm_theme_reserved_bottom(wm_theme_chrome_unchecked(), 1) else: WM_WORK_AREA_TASKBAR_BASE
+        _compositor_scaled_px(base, self._effective_scale_milli())
 
     fn work_area_height() -> i32:
         val top = self.work_area_top()
@@ -597,8 +660,9 @@ class Compositor:
 
     me _mark_surface_dirty_rect(x: i32, y: i32, w: i32, h: i32, title_len: i32):
         val title_w = WM_TITLE_TEXT_X + WM_TITLE_MAX_GLYPH_ADVANCE * title_len
-        val full_w = _wm_max_i32(w + WM_WINDOW_SHADOW_DX, title_w)
-        self._mark_dirty_rect(x, y, full_w, h + WM_WINDOW_SHADOW_DY)
+        val paint = shared_wm_window_paint_insets(1)
+        val full_w = _wm_max_i32(w + paint.right, title_w)
+        self._mark_dirty_rect(x - paint.left, y - paint.top, full_w + paint.left, h + paint.top + paint.bottom)
 
     me _mark_taskbar_dirty():
         val bot = _wm_max_i32(64, self.work_area_bottom())
@@ -781,6 +845,7 @@ class Compositor:
             self.resize_start_h = 0
         if self.gui_pointer_capture_window_id == id:
             self.gui_pointer_capture_window_id = 0
+        self.gui_sessions.clear_capture_for_window(WmGuiWindowId(value: id.to_i64()))
         # Pending shell delivery is part of the same input ownership as drag,
         # resize, and GUI pointer capture. A minimized or destroyed surface
         # must not leave a queued event naming an id that no longer accepts
@@ -864,6 +929,8 @@ class Compositor:
             elif removed.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                 self._release_pixel_content(removed.content_handle)
         gui_content_frame_invalidate(removed.id.to_text())
+        val _ext_drop = self.external_frames.drop_slot(WmExternalWindowId(value: id.to_i64()))
+        self.external_frames.drop_child_frames_for_parent(id.to_text())
         if removed.process_id > 0 and self.owned_surface_scalar_count > 0:
             self.owned_surface_scalar_count = self.owned_surface_scalar_count - 1
         removed.state = wm_window_state_finish_close(removed.state)
@@ -1066,6 +1133,8 @@ class Compositor:
             surface.height = bounded_height
             surface.dirty = true
             self.surfaces[i] = surface
+            if old_w != bounded_width or old_h != bounded_height:
+                val _ext_inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: id.to_i64()))
             val tlen = surface.title.len().to_i32()
             self._mark_surface_dirty_rect(old_x, old_y, old_w, old_h, tlen)
             self._mark_surface_dirty_rect(bounded_x, bounded_y, bounded_width, bounded_height, tlen)
@@ -1153,6 +1222,8 @@ class Compositor:
             surface.state = wm_window_state_maximize(surface.state)
             surface.dirty = true
             self.surfaces[i] = surface
+            if old_w != surface.width or old_h != surface.height:
+                val _ext_inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: id.to_i64()))
             # Route the internal fullscreen geometry through the same owner
             # bounds as pointer and remote resize (relevant on very small or
             # reconfigured displays where scaled work area height is invalid).
@@ -1187,6 +1258,8 @@ class Compositor:
             surface.maximized = surface.state == WM_WINDOW_STATE_MAXIMIZED
             surface.dirty = true
             self.surfaces[i] = surface
+            if old_w != surface.width or old_h != surface.height:
+                val _ext_inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: id.to_i64()))
             # Saved restore geometry may predate a display-size change or a
             # hostile remote move. Revalidate it at the common resize owner.
             self.resize_window(id, surface.width, surface.height)
@@ -1207,6 +1280,8 @@ class Compositor:
         # cpu-lane-loop-ok: relayout open surfaces after display resize/scale change; bound is WM_COMPOSITOR_MAX_WINDOWS (256)
         while i < self.surfaces.len():
             var surface = self.surfaces[i]
+            val prev_w = surface.width
+            val prev_h = surface.height
             if surface.maximized:
                 surface.x = 0
                 surface.y = work_top
@@ -1253,39 +1328,12 @@ class Compositor:
                     surface.restore_y = if r_max_y >= r_min_y: r_max_y else: r_min_y
             surface.dirty = true
             self.surfaces[i] = surface
+            if prev_w != surface.width or prev_h != surface.height:
+                val _ext_inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: surface.id.to_i64()))
             i = i + 1
 
     me _release_gui_content(handle: i64):
-        if handle <= 0:
-            return
-        # Validate the complete parallel-array invariant before resolving an
-        # index. Checking only the matched index would still partially mutate
-        # a registry with an extra or missing trailing tree/focus entry.
-        if (self.gui_content_handles.len() != self.gui_content_trees.len() or
-            self.gui_content_handles.len() !=
-                self.gui_content_focused_ids.len()):
-            return
-        var i = 0
-        var found = -1
-        # cpu-lane-loop-ok: linear lookup of one GUI content handle in the handle registry; bound is the live handle count
-        while i < self.gui_content_handles.len():
-            if self.gui_content_handles[i] == handle:
-                # Handles are unique owner-issued identities. A duplicate is
-                # corruption: removing only one leaves ambiguous authority,
-                # while removing both would guess which tree/focus owner was
-                # valid. Fail before mutating any of the three arrays.
-                if found >= 0:
-                    return
-                found = i
-            i = i + 1
-        if found < 0:
-            return
-        # These arrays are one owner-held, index-aligned registry. Stable
-        # in-place shifts preserve every surviving handle/tree/focus binding
-        # and avoid three replacement allocations and copies.
-        self.gui_content_handles.remove(found)
-        self.gui_content_trees.remove(found)
-        self.gui_content_focused_ids.remove(found)
+        val _rel = self.gui_sessions.release(WmGuiSessionKey(value: handle))
 
     me _release_pixel_content(handle: i64):
         if not pixel_content_store_release(
@@ -1373,17 +1421,20 @@ class Compositor:
                 return false
             scan = scan + 1
         var surface = self.surfaces[surface_index]
+        val insets = shared_wm_content_insets(28)
         if (pixel_content_store_width(
             self.pixel_content_registry_addr, handle
-        ) != surface.width - 8 or pixel_content_store_height(
+        ) != surface.width - insets.left - insets.right or pixel_content_store_height(
             self.pixel_content_registry_addr, handle
-        ) != surface.height - 36):
+        ) != surface.height - insets.top - insets.bottom):
             return false
         self._release_gui_content(surface.content_handle)
         self.gui_content_engines.release(surface.id.to_text())
         if (surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE and
             surface.content_handle != handle):
             self._release_pixel_content(surface.content_handle)
+        if surface.content_kind == WM_CONTENT_KIND_EXTERNAL_FRAME:
+            val _ext_drop = self.external_frames.drop_slot(WmExternalWindowId(value: surface.id.to_i64()))
         surface.content_kind = WM_CONTENT_KIND_PIXEL_SURFACE
         surface.content_handle = handle
         surface.content_html = ""
@@ -1394,25 +1445,13 @@ class Compositor:
         true
 
     me gui_content_index(handle: i64) -> i32:
-        var i = 0
-        # cpu-lane-loop-ok: handle-to-index lookup in the GUI content registry; bound is the live handle count
-        while i < self.gui_content_handles.len():
-            if self.gui_content_handles[i] == handle:
-                return i
-            i = i + 1
-        -1
+        self.gui_sessions.index_of(WmGuiSessionKey(value: handle)).value
 
     fn gui_content_tree(handle: i64) -> UITree?:
-        var i = 0
-        # cpu-lane-loop-ok: handle-to-tree lookup in the GUI content registry; bound is the live handle count
-        while i < self.gui_content_handles.len():
-            if self.gui_content_handles[i] == handle:
-                return Some(self.gui_content_trees[i])
-            i = i + 1
-        nil
+        self.gui_sessions.tree_for(WmGuiSessionKey(value: handle))
 
     fn gui_content_count() -> i64:
-        self.gui_content_handles.len()
+        self.gui_sessions.count().value
 
     me update_window_tree(id: u64, tree: UITree):
         val i = self.surface_index(id)
@@ -1420,24 +1459,15 @@ class Compositor:
             var surface = self.surfaces[i]
             if surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                 self._release_pixel_content(surface.content_handle)
-            var registry_index = -1
-            var scan = 0
-            # cpu-lane-loop-ok: handle lookup while rebinding a window UI tree; bound is the live handle count
-            while scan < self.gui_content_handles.len():
-                if self.gui_content_handles[scan] == surface.content_handle:
-                    registry_index = scan
-                scan = scan + 1
-            if registry_index >= 0:
-                self.gui_content_trees[registry_index] = tree
-                self.gui_content_focused_ids[registry_index] = ""
+            elif surface.content_kind == WM_CONTENT_KIND_EXTERNAL_FRAME:
+                val _ext_drop = self.external_frames.drop_slot(WmExternalWindowId(value: surface.id.to_i64()))
+            val existing_idx = self.gui_sessions.index_of(WmGuiSessionKey(value: surface.content_handle)).value
+            if existing_idx >= 0:
+                val _slot = self.gui_sessions.upsert_tree(WmGuiSessionKey(value: surface.content_handle), tree)
             else:
-                val handle = window_generation_handle(
-                    self.next_content_handle_index, 1
-                )
+                val handle = window_generation_handle(self.next_content_handle_index, 1)
                 self.next_content_handle_index = self.next_content_handle_index + 1
-                self.gui_content_handles.push(handle)
-                self.gui_content_trees.push(tree)
-                self.gui_content_focused_ids.push("")
+                val _slot = self.gui_sessions.upsert_tree(WmGuiSessionKey(value: handle), tree)
                 surface.content_handle = handle
             surface.content_kind = WM_CONTENT_KIND_GUI_SESSION
             surface.content_html = ""
@@ -1453,53 +1483,38 @@ class Compositor:
         button: text,
         kind: text
     ) -> bool:
-        var route_window_id = window_id
-        val captured = self.gui_pointer_capture_window_id > 0 and kind != "down"
-        if captured:
-            route_window_id = self.gui_pointer_capture_window_id
+        self.gui_sessions.pointer_capture_window_id = WmGuiWindowId(value: self.gui_pointer_capture_window_id.to_i64())
+        val route = self.gui_sessions.resolve_pointer_route(WmGuiWindowId(value: window_id.to_i64()), kind)
+        val route_window_id = route.target_window_id.value.to_i32()
         val surface_index = self.surface_index(route_window_id as u64)
         if surface_index < 0:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
+            self.gui_sessions.clear_capture_on_up(kind)
+            self.gui_pointer_capture_window_id = self.gui_sessions.pointer_capture_window_id.value.to_i32()
             return false
         var surface = self.surfaces[surface_index]
         if (surface.content_kind != WM_CONTENT_KIND_GUI_SESSION or
             not surface.visible or
             not wm_window_state_accepts_input(surface.state)):
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
+            self.gui_sessions.clear_capture_on_up(kind)
+            self.gui_pointer_capture_window_id = self.gui_sessions.pointer_capture_window_id.value.to_i32()
             return false
-        val client_x = desktop_x - surface.x - 4
-        val client_y = desktop_y - surface.y - 32
-        val client_w = surface.width - 8
-        val client_h = surface.height - 36
-        val inside = (
-            client_x >= 0 and client_y >= 0 and
-            client_x < client_w and client_y < client_h
+        val point = wm_gui_project_pointer(
+            WmPxCoord(value: surface.x), WmPxCoord(value: surface.y),
+            WmPxExtent(value: surface.width), WmPxExtent(value: surface.height),
+            WmPxExtent(value: wm_window_title_band(self.screen_width)), WmPxExtent(value: 0),
+            WmPxCoord(value: desktop_x), WmPxCoord(value: desktop_y)
         )
-        if not inside and not captured:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
+        val status = self.gui_sessions.dispatch_pointer_at(
+            WmGuiSessionKey(value: surface.content_handle),
+            WmGuiWindowId(value: route_window_id.to_i64()),
+            point, route.capture_mode, button, kind
+        )
+        self.gui_pointer_capture_window_id = self.gui_sessions.pointer_capture_window_id.value.to_i32()
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if not handled:
             return false
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
-            return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        session.dispatch(UIEvent.Resize(client_w, client_h))
-        session.dispatch(UIEvent.MouseEvent(
-            client_x.to_f64(), client_y.to_f64(), button, kind
-        ))
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
-        if kind == "down":
-            self.gui_pointer_capture_window_id = route_window_id
-        elif kind == "up":
-            self.gui_pointer_capture_window_id = 0
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
@@ -1522,29 +1537,23 @@ class Compositor:
             not surface.visible or
             not wm_window_state_accepts_input(surface.state)):
             return false
-        val client_x = desktop_x - surface.x - 4
-        val client_y = desktop_y - surface.y - 32
-        val client_w = surface.width - 8
-        val client_h = surface.height - 36
-        if (client_x < 0 or client_y < 0 or
-            client_x >= client_w or client_y >= client_h):
+        val point = wm_gui_project_pointer(
+            WmPxCoord(value: surface.x), WmPxCoord(value: surface.y),
+            WmPxExtent(value: surface.width), WmPxExtent(value: surface.height),
+            WmPxExtent(value: wm_window_title_band(self.screen_width)), WmPxExtent(value: 0),
+            WmPxCoord(value: desktop_x), WmPxCoord(value: desktop_y)
+        )
+        val status = self.gui_sessions.dispatch_scroll_steps_at(
+            WmGuiSessionKey(value: surface.content_handle),
+            point,
+            WmGuiWheelDelta(value: wheel_delta),
+            WmPxExtent(value: WM_CONTENT_SCROLL_STEP_PX)
+        )
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if not handled:
             return false
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
-            return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        session.dispatch(UIEvent.Resize(client_w, client_h))
-        session.dispatch(UIEvent.ScrollEvent(
-            client_x.to_f64(),
-            client_y.to_f64(),
-            0.0,
-            (wheel_delta * WM_CONTENT_SCROLL_STEP_PX).to_f64()
-        ))
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
@@ -1568,30 +1577,23 @@ class Compositor:
             not surface.visible or
             not wm_window_state_accepts_input(surface.state)):
             return false
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
+        self.gui_sessions.clipboard_text = self.desktop_clipboard_text
+        var mask: i32 = 0
+        if ctrl: mask = mask | WM_GUI_MOD_CTRL
+        if shift: mask = mask | WM_GUI_MOD_SHIFT
+        if alt: mask = mask | WM_GUI_MOD_ALT
+        if super_key: mask = mask | WM_GUI_MOD_SUPER
+        val status = self.gui_sessions.dispatch_key(
+            WmGuiSessionKey(value: surface.content_handle),
+            key,
+            WmGuiKeyModifierMask(value: mask)
+        )
+        self.desktop_clipboard_text = self.gui_sessions.clipboard_text
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if not handled:
             return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        if (ctrl and (key == "v" or key == "V") and
-            self.desktop_clipboard_text != ""):
-            session.clipboard.copy("text/plain", self.desktop_clipboard_text)
-        if key == "tab":
-            session.dispatch(if shift: UIEvent.FocusPrev else: UIEvent.FocusNext)
-        else:
-            session.dispatch_key_with_modifiers(
-                key, ctrl, shift, alt, super_key
-            )
-        if ctrl and (
-            key == "c" or key == "C" or key == "x" or key == "X"
-        ):
-            val copied = session.clipboard.paste()
-            if copied != nil:
-                self.desktop_clipboard_text = copied.data
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
@@ -1609,16 +1611,15 @@ class Compositor:
             not surface.visible or
             not wm_window_state_accepts_input(surface.state)):
             return false
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
+        val status = self.gui_sessions.dispatch_text(
+            WmGuiSessionKey(value: surface.content_handle),
+            committed_text
+        )
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if not handled:
             return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        session.dispatch(UIEvent.CompositionCommit(committed_text))
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
@@ -1632,17 +1633,7 @@ class Compositor:
         val surface = self.surfaces[surface_index]
         if surface.content_kind != WM_CONTENT_KIND_GUI_SESSION:
             return ""
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
-            return ""
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        val action = session.take_pending_action()
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
-        action
+        self.gui_sessions.take_pending_action(WmGuiSessionKey(value: surface.content_handle))
 
     me update_window_content(id: u64, content_html: text):
         """Retain authoritative text/HTML without coercing an opaque tree."""
@@ -1682,6 +1673,8 @@ class Compositor:
                     self._release_pixel_content(surface.content_handle)
                     if self.pixel_content_index(surface.content_handle) >= 0:
                         return
+                elif surface.content_kind == WM_CONTENT_KIND_EXTERNAL_FRAME:
+                    val _ext_drop = self.external_frames.drop_slot(WmExternalWindowId(value: surface.id.to_i64()))
                 elif (surface.content_kind != WM_CONTENT_KIND_EMPTY and
                     surface.content_kind != WM_CONTENT_KIND_WEB_DOCUMENT):
                     return
@@ -1740,7 +1733,7 @@ class Compositor:
                     # class; clean 1..3 here + garbage at readiness = the
                     # shell->compositor read chain corrupts.
                     val owned_now: i64 = self.owned_surface_scalar_count
-                    serial_println("[compositor] owned-count-inc now={owned_now}")
+                    wm_compositor_diag_log("[compositor] owned-count-inc now={owned_now}")
         id
 
     me compositor_process_owned_surface_count_scalar() -> i64:
@@ -2125,7 +2118,7 @@ class Compositor:
             self.resize_start_origin_y = hit.y
             self.resize_start_w = hit.width
             self.resize_start_h = hit.height
-        elif py < hit.y + 28:
+        elif py < hit.y + (if wm_theme_chrome_present(): _shared_wm_titlebar_height(1000) else: 28):
             self._begin_titlebar_drag(hit, px, py)
 
     me _handle_pointer_release(px: i32, py: i32):
@@ -2323,13 +2316,18 @@ class Compositor:
                 # middle is 3). Translate explicitly rather than casting.
                 val left_press = button == HOST_BTN_LEFT and pressed
                 val left_release = button == HOST_BTN_LEFT and not pressed
+                val left_was_held = self.prev_wm_pointer_button_code == 1
                 val active_drag_motion = (left_press or button == HOST_BTN_NONE) and (self.dragging or self.resizing)
+                val held_client_drag = left_press and left_was_held
                 var pointer_button_code: i32 = 0
                 var pointer_kind_code: i32 = 3
                 if active_drag_motion:
                     pointer_button_code = 1
                     pointer_kind_code = 4
                     self._apply_active_pointer_drag(new_x, new_y)
+                elif held_client_drag:
+                    pointer_button_code = 1
+                    pointer_kind_code = 4
                 elif left_press:
                     pointer_button_code = 1
                     pointer_kind_code = 1
@@ -2341,6 +2339,7 @@ class Compositor:
                     pointer_kind_code = 2
                 elif button == HOST_BTN_MIDDLE:
                     pointer_button_code = 2
+                self.prev_wm_pointer_button_code = if left_press or active_drag_motion: 1 else: 0
                 self.note_pending_wm_pointer_step(
                     new_x,
                     new_y,
@@ -2350,7 +2349,7 @@ class Compositor:
 
                 self._dispatch_wheel_at(new_x, new_y, wheel)
 
-                if left_press and not self.dragging and not self.resizing:
+                if left_press and not left_was_held and not self.dragging and not self.resizing:
                     self._handle_pointer_press(new_x, new_y)
                 elif left_release:
                     self._handle_pointer_release(new_x, new_y)
@@ -2377,6 +2376,31 @@ class Compositor:
     me process_ps2_scancode(sc: i32) -> bool:
         """Process one decoded PS/2 Set-1 scancode. Returns true if a key event
         populated the single pending slot and the caller should stop draining."""
+        # 0xE0 is a prefix, not a key: the byte after it is another key than
+        # the same byte alone (E0 48 is Up, 48 the keypad's 8).
+        if sc == 0xE0:
+            self.ps2_e0_pending = true
+            return false
+        if self.ps2_e0_pending:
+            self.ps2_e0_pending = false
+            if sc == 0x5B or sc == 0x5C:
+                self.ps2_super_held = true
+                return false
+            if sc == 0xDB or sc == 0xDC:
+                self.ps2_super_held = false
+                return false
+            # Right Ctrl and right Alt are the left ones' bytes behind the prefix.
+            if sc == 0x1D or sc == 0x9D or sc == 0x38 or sc == 0xB8:
+                return self._process_ps2_key(sc)
+            # E0 2A / E0 36 and their releases are sent around some keys by the
+            # keyboard itself: not the Shift key. A release is no key either.
+            if sc >= 0x80 or sc == 0x2A or sc == 0x36:
+                return false
+            return self._process_ps2_key(0xE000 | sc)
+        self._process_ps2_key(sc)
+
+    me _process_ps2_key(sc: i32) -> bool:
+        """One key of set 1; a key behind the E0 prefix comes as 0xE000 | byte."""
         if sc == 0x2A or sc == 0x36:
             self.ps2_shift_held = true
         elif sc == 0xAA or sc == 0xB6:
@@ -2403,7 +2427,16 @@ class Compositor:
         elif sc == 0xD7:
             self.input_sequence = self.input_sequence + 1
             self.pending_fullscreen_release_sequence = self.input_sequence
-        elif sc < 0x80:
+        elif sc == 0x3A:
+            self.ps2_caps_lock = not self.ps2_caps_lock
+        elif self.ps2_super_held and (sc < 0x80 or sc >= 0xE000):
+            # A key pressed with Super is the shell's: the window gets neither
+            # the key nor its text.
+            val wanted = ps2_wm_character(sc, false)
+            if wanted != "":
+                self.pending_shortcut = wanted
+                self.pending_shortcut_meta = true
+        elif sc < 0x80 or sc >= 0xE000:
             if (self.focused_idx >= 0 and
                 self.focused_idx < self.surfaces.len()):
                 val focused_id = self.surfaces[self.focused_idx].id
@@ -2433,8 +2466,9 @@ class Compositor:
                             self.ps2_alt_held,
                             false
                         )
+                    val text_shift = ps2_wm_text_shift(sc, self.ps2_shift_held, self.ps2_caps_lock)
                     val committed = ps2_wm_character(
-                        sc, self.ps2_shift_held
+                        sc, text_shift
                     )
                     if (committed != "" and
                         not self.ps2_ctrl_held and
@@ -2442,7 +2476,7 @@ class Compositor:
                         self.pending_wm_text_valid = true
                         self.pending_wm_text_window_id = focused_id
                         self.pending_wm_text_scancode = sc
-                        self.pending_wm_text_shift = self.ps2_shift_held
+                        self.pending_wm_text_shift = text_shift
                         self.dispatch_gui_text_event(
                             focused_id, committed
                         )
@@ -2514,24 +2548,22 @@ class Compositor:
         self._commit_ps2_mouse_step(new_x, new_y, left_btn, code, wheel)
 
     me _handle_input_ps2():
-        var status = port_inb(0x64)
-        # cpu-lane-loop-ok: PS/2 controller drain: the bound is the 8042 status register output-full bit, a hardware condition, not a pixel/element/string count - reported as a detector false positive against the design section 6 bound-based rule
-        while ((status as i32) & 1) != 0:
-            # AUX bytes belong to the mouse packet decoder below. Consuming
-            # them as keyboard scancodes made QMP pointer input disappear
-            # before it could reach the shared WM event path.
-            if ((status as i32) & 0x20) != 0:
-                break
-            var scancode = port_inb(0x60)
-            var sc = scancode as i32
-            if self.process_ps2_scancode(sc):
-                # One scalar pending slot is safe only when the
-                # hardware FIFO retains the remaining key burst.
-                return
-            var next_status = port_inb(0x64)
-            status = next_status
+        val dropped = wm_ps2_queue_dropped()
+        if dropped != _ps2_dropped_told:
+            wm_compositor_diag_log("[ps2] queue full, bytes lost so far: {dropped}")
+            _ps2_dropped_told = dropped
+        self.drain_ps2_bytes(_ps2_port_byte)
 
-        # PS/2 mouse: drain the whole pending packet burst, then emit ONE
+    me drain_ps2_bytes(read: fn(i32) -> i32):
+        """Take what the 8042 controller holds. `read` gives the byte of a port:
+        0x64 the status, 0x60 the data. A test hands in its own."""
+        # First all bytes come out of the controller: the frame at the end of this
+        # pass may take seconds, and the controller drops what does not fit.
+        wm_ps2_queue_fill(read)
+        # A keyboard byte may come between the bytes of a mouse packet. The part
+        # of a packet that is here waits in ps2_mouse_* for the rest, over passes too.
+        #
+        # Mouse: drain the whole pending packet burst, then emit ONE
         # pointer step for it. QEMU splits a single large QMP rel-motion into
         # many 3-byte packets each capped at +/-127, and the shell re-renders
         # once per emitted pointer step. Consuming one packet per poll therefore
@@ -2542,7 +2574,8 @@ class Compositor:
         # guest-pointer-irq-state-frame-correlation-missing kind_code=1).
         # Draining STOPS at a button-state change so a press or release always
         # keeps its own step, sequence and frame — that irq/state/frame triple
-        # is the WM contract the evidence wrapper correlates on.
+        # is the WM contract the evidence wrapper correlates on. It stops before a
+        # keyboard byte too: a pass brings a key or a pointer step, not both.
         var pointer_saw_packet = false
         var pointer_x = self.cursor.x
         var pointer_y = self.cursor.y
@@ -2551,7 +2584,6 @@ class Compositor:
         var pointer_middle_btn = false
         var pointer_code = 0
         var pointer_wheel: i32 = 0
-        var pointer_drained = 0
         var pointer_draining = true
         val wheel_enabled = (
             self.ps2_mouse_has_wheel or
@@ -2559,61 +2591,62 @@ class Compositor:
             self.ps2_mouse_dev_id == WM_PS2_MOUSE_ID_WHEEL_5BTN
         )
         val wheel_dev_id = if self.ps2_mouse_dev_id == WM_PS2_MOUSE_ID_WHEEL_5BTN: WM_PS2_MOUSE_ID_WHEEL_5BTN else: WM_PS2_MOUSE_ID_WHEEL
-        # cpu-lane-loop-ok: PS/2 mouse packet drain, hard-capped at 64 packets per poll; the bound is a hardware queue condition, not an element count - reported as a detector false positive
-        while pointer_draining:
-            if pointer_drained >= 64:
-                pointer_draining = false
-            else:
-                var mstatus = port_inb(0x64)
-                if ((mstatus as i32) & 0x21) != 0x21:
+        val packet_len = if wheel_enabled: 4 else: 3
+        # cpu-lane-loop-ok: hands out at most the 256 bytes of the PS/2 queue; the bound is a hardware queue condition, not an element count - reported as a detector false positive
+        while pointer_draining and wm_ps2_queue_count() > 0:
+            if not wm_ps2_queue_next_is_mouse():
+                if pointer_saw_packet:
                     pointer_draining = false
-                else:
-                    var b0 = port_inb(0x60)
-                    var ms1 = port_inb(0x64)
-                    if ((ms1 as i32) & 1) == 0:
-                        pointer_draining = false
+                elif self.process_ps2_scancode(wm_ps2_queue_take()):
+                    # There is one pending slot for a key: the next waits in the queue.
+                    return
+            else:
+                val byte = wm_ps2_queue_take()
+                val have = self.ps2_mouse_count
+                if have == 0:
+                    # Bit 3 is set in every first byte. Without it this is the
+                    # rest of a packet that lost a byte: throw it away.
+                    if (byte & 0x08) != 0:
+                        self.ps2_mouse_b0 = byte
+                        self.ps2_mouse_count = 1
+                elif have + 1 < packet_len:
+                    if have == 1:
+                        self.ps2_mouse_b1 = byte
                     else:
-                        var b1 = port_inb(0x60)
-                        var ms2 = port_inb(0x64)
-                        if ((ms2 as i32) & 1) == 0:
-                            pointer_draining = false
-                        else:
-                            var b2 = port_inb(0x60)
-                            if wheel_enabled:
-                                var ms3 = port_inb(0x64)
-                                if ((ms3 as i32) & 1) != 0:
-                                    var b3 = port_inb(0x60)
-                                    val dz = _compositor_decode_wheel_z(b3 as i64, wheel_dev_id)
-                                    pointer_wheel = pointer_wheel + dz
-                            var dx = b1 as i32
-                            var dy = b2 as i32
-                            if ((b0 as i32) & 0x10) != 0:
-                                dx = dx - 256
-                            if ((b0 as i32) & 0x20) != 0:
-                                dy = dy - 256
-                            var new_x = pointer_x + dx
-                            var new_y = pointer_y - dy
-                            if new_x < 0:
-                                new_x = 0
-                            if new_x >= self.screen_width:
-                                new_x = self.screen_width - 1
-                            if new_y < 0:
-                                new_y = 0
-                            if new_y >= self.screen_height:
-                                new_y = self.screen_height - 1
-                            pointer_x = new_x
-                            pointer_y = new_y
-                            pointer_left_btn = ((b0 as i32) & 0x01) != 0
-                            pointer_right_btn = ((b0 as i32) & 0x02) != 0
-                            pointer_middle_btn = ((b0 as i32) & 0x04) != 0
-                            pointer_code = _ps2_wm_pointer_button_code(pointer_left_btn, pointer_right_btn, pointer_middle_btn)
-                            pointer_saw_packet = true
-                            pointer_drained = pointer_drained + 1
-                            # Button transition ends the burst so this packet is
-                            # reported on its own; remaining packets are picked
-                            # up by the next poll.
-                            if pointer_code != self.prev_wm_pointer_button_code:
-                                pointer_draining = false
+                        self.ps2_mouse_b2 = byte
+                    self.ps2_mouse_count = have + 1
+                else:
+                    self.ps2_mouse_count = 0
+                    val b0 = self.ps2_mouse_b0
+                    var dx = self.ps2_mouse_b1
+                    var dy = byte
+                    if wheel_enabled:
+                        dy = self.ps2_mouse_b2
+                        pointer_wheel = pointer_wheel + _compositor_decode_wheel_z(byte as i64, wheel_dev_id)
+                    if (b0 & 0x10) != 0:
+                        dx = dx - 256
+                    if (b0 & 0x20) != 0:
+                        dy = dy - 256
+                    pointer_x = pointer_x + dx
+                    pointer_y = pointer_y - dy
+                    if pointer_x < 0:
+                        pointer_x = 0
+                    if pointer_x >= self.screen_width:
+                        pointer_x = self.screen_width - 1
+                    if pointer_y < 0:
+                        pointer_y = 0
+                    if pointer_y >= self.screen_height:
+                        pointer_y = self.screen_height - 1
+                    pointer_left_btn = (b0 & 0x01) != 0
+                    pointer_right_btn = (b0 & 0x02) != 0
+                    pointer_middle_btn = (b0 & 0x04) != 0
+                    pointer_code = _ps2_wm_pointer_button_code(pointer_left_btn, pointer_right_btn, pointer_middle_btn)
+                    pointer_saw_packet = true
+                    # Button transition ends the burst so this packet is
+                    # reported on its own; remaining packets are picked
+                    # up by the next poll.
+                    if pointer_code != self.prev_wm_pointer_button_code:
+                        pointer_draining = false
         if pointer_saw_packet:
             self._commit_ps2_mouse_step(
                 pointer_x,
@@ -2701,10 +2734,11 @@ class Compositor:
                 # unconditional opaque body fill (x, y, w, h) is offered as an
                 # occluder. Both errors point at "render anyway".
                 val title_extent = WM_TITLE_TEXT_X + WM_TITLE_MAX_GLYPH_ADVANCE * ts.title.len().to_i32()
-                val footprint_w = _wm_max_i32(ts.width + WM_WINDOW_SHADOW_DX, title_extent)
-                if _wm_rect_covered(ts.x, ts.y,
-                                    footprint_w,
-                                    ts.height + WM_WINDOW_SHADOW_DY,
+                val paint = shared_wm_window_paint_insets(1)
+                val footprint_w = _wm_max_i32(ts.width + paint.right, title_extent)
+                if _wm_rect_covered(ts.x - paint.left, ts.y - paint.top,
+                                    footprint_w + paint.left,
+                                    ts.height + paint.top + paint.bottom,
                                     occ_x, occ_y, occ_w, occ_h, 0):
                     occluded[t] = true
                     _wm_occlusion_culled_count = _wm_occlusion_culled_count + 1
@@ -2737,22 +2771,18 @@ class Compositor:
             shared_windows.push(shared)
             if s.visible and not occluded[i]:
                 draw_shared_mdi_window_chrome(self.backend, shared, theme, self.screen_height)
-                val content_w = s.width - 8
-                val content_h = s.height - 36
+                val insets = shared_wm_content_insets(28)
+                val content_w = s.width - insets.left - insets.right
+                val content_h = s.height - insets.top - insets.bottom
                 if content_w > 0 and content_h > 0:
                     if s.content_kind == WM_CONTENT_KIND_GUI_SESSION:
                         val registry_index = self.gui_content_index(
                             s.content_handle
                         )
                         if registry_index >= 0:
-                            var session = UISession.new(
-                                self.gui_content_trees[registry_index]
+                            var session = self.gui_sessions.build_session_at(
+                                WmGuiSlotIndex(value: registry_index)
                             )
-                            val focused_id = self.gui_content_focused_ids[registry_index]
-                            if focused_id != "":
-                                session.dispatch(UIEvent.FocusEvent(
-                                    focused_id, "focus"
-                                ))
                             val frame = self.gui_content_engines.render_selected(
                                 session, s.id.to_text(), "", 0, 0,
                                 content_w, content_h, 1,
@@ -2760,7 +2790,7 @@ class Compositor:
                             ).frame
                             if frame.pixels.len() == content_w * content_h:
                                 self.backend.blit_pixels(
-                                    s.x + 4, s.y + 32,
+                                    s.x + insets.left, s.y + insets.top,
                                     content_w, content_h, frame.pixels
                                 )
                             # This loop is the frame's only holder: the
@@ -2775,8 +2805,8 @@ class Compositor:
                         render_simple_web_content_scrolled(
                             self.backend,
                             s.title,
-                            s.x + 4,
-                            s.y + 32,
+                            s.x + insets.left,
+                            s.y + insets.top,
                             content_w,
                             content_h,
                             s.content_html,
@@ -2789,8 +2819,8 @@ class Compositor:
                             (content_w as i64) * (content_h as i64)
                         )
                         if pixels != 0:
-                            val base_x = s.x + 4
-                            val base_y = s.y + 32
+                            val base_x = s.x + insets.left
+                            val base_y = s.y + insets.top
                             var pixel: i64 = 0
                             var py: i64 = 0
                             # cpu-lane-loop-ok: scalar pixel ABI requires row traversal without an aggregate buffer.
@@ -2807,6 +2837,22 @@ class Compositor:
                                     pixel = pixel + 1
                                     px = px + 1
                                 py = py + 1
+                    elif s.content_kind == WM_CONTENT_KIND_EXTERNAL_FRAME:
+                        val ext_extra_h = shared_wm_browser_content_extra_height(s.app_id)
+                        val ext_h = content_h - ext_extra_h
+                        if ext_h > 0:
+                            if val Some(ext_frame) = self.external_frames.frame_for_render(
+                                WmExternalWindowId(value: s.id.to_i64()),
+                                WmPxExtent(value: content_w),
+                                WmPxExtent(value: ext_h),
+                                WmContentRevision(value: 0)
+                            ):
+                                if ext_frame.pixels.len().to_i64() == content_w.to_i64() * ext_h.to_i64():
+                                    self.backend.blit_pixels(
+                                        s.x + insets.left,
+                                        s.y + insets.top + ext_extra_h,
+                                        content_w, ext_h, ext_frame.pixels
+                                    )
             if s.dirty:
                 s.dirty = false
                 self.surfaces[i] = s
@@ -2827,6 +2873,7 @@ class Compositor:
     me consume_pending_shortcut() -> text:
         val s = self.pending_shortcut
         self.pending_shortcut = ""
+        self.pending_shortcut_meta = false
         s
 
     me note_pending_wm_pointer_step(x: i32, y: i32, button_code: i32, kind_code: i32):
@@ -2870,6 +2917,125 @@ class Compositor:
         self.pending_wm_pointer_window_id = 0
         self.pending_wm_pointer_local_x = 0
         self.pending_wm_pointer_local_y = 0
+
+    fn has_external_content_frame(window_id: i64) -> bool:
+        self.external_frames.index_of(WmExternalWindowId(value: window_id)).value >= 0
+
+    fn external_present_slot_owner(window_id: i64) -> text:
+        self.external_frames.slot_owner(WmExternalWindowId(value: window_id))
+
+    fn external_present_slot_revision(window_id: i64) -> i64:
+        self.external_frames.slot_revision(WmExternalWindowId(value: window_id)).value
+
+    me require_external_content_frame(window_id: i64) -> bool:
+        if window_id <= 0 or self.surface_index(window_id as u64) < 0:
+            return false
+        val verdict = self.external_frames.require_slot(WmExternalWindowId(value: window_id))
+        match verdict:
+            WmExternalSlotVerdict.AlreadyPresent: true
+            WmExternalSlotVerdict.Admitted: true
+            WmExternalSlotVerdict.RejectedInvalidWindow: false
+            WmExternalSlotVerdict.RejectedCapacity: false
+
+    me require_external_web_frame(window_id: i64) -> bool:
+        self.require_external_content_frame(window_id)
+
+    me _set_external_frame_with_ownership(window_id: i64, frame: WmContentFrame, transfer_owned: bool) -> bool:
+        val s_idx = self.surface_index(window_id as u64)
+        if s_idx < 0:
+            return false
+        val surface = self.surfaces[s_idx]
+        val insets = shared_wm_content_insets(28)
+        val expected_w = surface.width - insets.left - insets.right
+        val expected_h = surface.height - insets.top - insets.bottom -
+            shared_wm_browser_content_extra_height(surface.app_id)
+        val active_theme = active_wm_theme_id()
+        val theme_id = if active_theme != "": active_theme else: default_theme_id()
+        val mode = if transfer_owned:
+            WmExternalOwnershipMode.TransferOwned
+        else:
+            WmExternalOwnershipMode.BorrowedCopy
+        val outcome = self.external_frames.submit_top_frame(
+            WmExternalWindowId(value: window_id),
+            WmPxExtent(value: expected_w),
+            WmPxExtent(value: expected_h),
+            theme_id,
+            frame,
+            mode
+        )
+        val accepted = match outcome.verdict:
+            WmExternalSubmitVerdict.Accepted: true
+            WmExternalSubmitVerdict.Rejected: false
+        if not accepted:
+            return false
+        var updated = self.surfaces[s_idx]
+        val prev_kind = updated.content_kind
+        val prev_handle = updated.content_handle
+        updated.content_kind = WM_CONTENT_KIND_EXTERNAL_FRAME
+        updated.content_handle = 0
+        updated.content_revision = frame.content_revision
+        updated.dirty = true
+        self.surfaces[s_idx] = updated
+        if (prev_kind != WM_CONTENT_KIND_EXTERNAL_FRAME and
+            prev_handle > 0 and
+            not self._content_has_surface_owner(prev_kind, prev_handle)):
+            if prev_kind == WM_CONTENT_KIND_GUI_SESSION:
+                self._release_gui_content(prev_handle)
+            elif prev_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
+                self._release_pixel_content(prev_handle)
+        self._mark_surface_dirty_rect(updated.x, updated.y, updated.width, updated.height, updated.title.len().to_i32())
+        true
+
+    me set_external_content_frame(window_id: i64, frame: WmContentFrame) -> bool:
+        self._set_external_frame_with_ownership(window_id, frame, false)
+
+    me set_external_web_frame(window_id: i64, frame: WmContentFrame) -> bool:
+        self.set_external_content_frame(window_id, frame)
+
+    me set_external_web_frame_owned(window_id: i64, frame: WmContentFrame) -> bool:
+        self._set_external_frame_with_ownership(window_id, frame, true)
+
+    me invalidate_external_content_frame(window_id: i64):
+        val _inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: window_id))
+
+    me invalidate_external_web_frame(window_id: i64):
+        self.invalidate_external_content_frame(window_id)
+
+    me release_external_content_frame(window_id: i64):
+        val _drop = self.external_frames.drop_slot(WmExternalWindowId(value: window_id))
+
+    me release_external_web_frame(window_id: i64):
+        self.release_external_content_frame(window_id)
+
+    me set_external_child_frame(frame: WmContentFrame) -> bool:
+        var live_ids: [text] = []
+        var i = 0
+        # cpu-lane-loop-ok: bounded by WM_COMPOSITOR_MAX_WINDOWS (256)
+        while i < self.surfaces.len():
+            live_ids.push(self.surfaces[i].id.to_text())
+            i = i + 1
+        val active_theme = active_wm_theme_id()
+        val theme_id = if active_theme != "": active_theme else: default_theme_id()
+        val outcome = self.external_frames.submit_child_frame(frame, live_ids, theme_id)
+        match outcome:
+            WmExternalSubmitVerdict.Accepted: true
+            WmExternalSubmitVerdict.Rejected: false
+
+    me release_external_child_frame(frame_id: text):
+        self.external_frames.release_child_frame(frame_id)
+
+    fn capture_external_frame_ack(frames: [WmContentFrame]) -> WmExternalAckCapture:
+        self.external_frames.capture_owned_ack(frames)
+
+    me commit_external_frame_ack(window_ids: [i64], revisions: [i64]) -> bool:
+        val verdict = self.external_frames.commit_owned_ack(WmExternalAckCapture(
+            verdict: WmExternalAckVerdict.Valid,
+            window_ids: window_ids,
+            content_revisions: revisions
+        ))
+        match verdict:
+            WmExternalAckVerdict.Valid: true
+            WmExternalAckVerdict.Rejected: false
 
     me render_frame():
         val prior_skips = self.skipped_frame_count

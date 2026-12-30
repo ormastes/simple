@@ -1,0 +1,66 @@
+# Prevention spec for seed_continues_unrestricted_after_sandbox_setup_error_2026-12-24
+#
+# Prevents reintroduction of fail-open sandbox setup handling in the Rust seed
+# driver: ensures sandbox enforcement runs before argument dispatch or program
+# execution, leaves no extra unguarded `apply_sandbox` call sites in main.rs,
+# preserves fail-closed Linux runtime errors, and confirms normal unsandboxed
+# program execution continues to work.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.env.variables.{env_get}
+
+fn _count_occurrences(haystack: text, needle: text) -> i64:
+    var count: i64 = 0
+    var pos: i64 = 0
+    val step = needle.len()
+    if step <= 0:
+        return 0
+    while pos <= haystack.len() - step:
+        val rest = haystack.slice(pos, haystack.len())
+        val idx = rest.index_of(needle)
+        if idx < 0:
+            return count
+        count = count + 1
+        pos = pos + idx + step
+    count
+
+describe "Seed sandbox setup error fail-closed prevention":
+    it "runs sandbox enforcement strictly before filtering flags or executing user code":
+        val main_rs = file_read("src/compiler_rust/driver/src/main.rs")
+        val sandbox_pos = main_rs.index_of("if let Some(sandbox_config) = parse_sandbox_config(&args)")
+        val exit_pos = main_rs.index_of("Refusing to run without requested sandboxing.")
+        val filter_pos = main_rs.index_of("let args = filter_internal_flags(&args);")
+        val run_code_pos = main_rs.index_of("run_code(&args[1], global_flags.gc_log, global_flags.gc_off)")
+        val repl_pos = main_rs.index_of("run_repl(version(), runner)")
+        expect(sandbox_pos > 0).to_equal(true)
+        expect(exit_pos > sandbox_pos).to_equal(true)
+        expect(filter_pos > exit_pos).to_equal(true)
+        expect(run_code_pos > filter_pos).to_equal(true)
+        expect(repl_pos > filter_pos).to_equal(true)
+
+    it "keeps exactly one apply_sandbox call site in driver main.rs":
+        val main_rs = file_read("src/compiler_rust/driver/src/main.rs")
+        expect(_count_occurrences(main_rs, "apply_sandbox(&")).to_equal(1)
+
+    it "keeps runtime Linux sandbox enforcement fail-closed on unsupported policies":
+        val linux_rs = file_read("src/compiler_rust/runtime/src/sandbox/linux.rs")
+        expect(linux_rs).to_contain("refusing an unenforced filesystem sandbox")
+        expect(linux_rs).to_contain("Err(SandboxError::NetworkIsolation(_))")
+
+    it "continues to execute normal unsandboxed programs":
+        val running = self_exe_path() ?? ""
+        expect(running != "" and file_exists(running)).to_equal(true)
+        val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+        env_set("SIMPLE_RUST_SEED_WARNING", "0")
+        val (out, _err, code) = process_run_bounded(
+            running,
+            ["-c", "print \"NO_SANDBOX_OK\""],
+            30000,
+            65536
+        )
+        env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+        expect(code).to_equal(0)
+        expect(out).to_contain("NO_SANDBOX_OK")

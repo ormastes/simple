@@ -368,8 +368,11 @@ fn rti_semantic_callable_return_v1(module_name: text, symbols: SymbolTable, symb
             case _: ()
     signature_return
 
-pub fn rti_bootstrap_optional_body_return_v1(module: HirModule, function: HirFunction) -> HirType:
-    """Recover a declared optional result for inference without changing its bootstrap ABI."""
+pub fn rti_declared_return_v1(module: HirModule, function: HirFunction) -> HirType:
+    """The result as it is written. A bootstrap build gives every result but a
+    text, bool, float or type parameter the i64 of its ABI at the place of the
+    function, a written `-> i64` too; the declared type is then read from the
+    symbol, and is `Error` where the symbol does not have it."""
     match function.return_type.kind:
         case HirTypeKind.Int(64, true):
             val abi_span = function.return_type.span
@@ -378,13 +381,19 @@ pub fn rti_bootstrap_optional_body_return_v1(module: HirModule, function: HirFun
                     abi_span.line == body_span.line and abi_span.col == body_span.col:
                 val owner = rti_symbol_module(module.symbols, function.symbol.id)
                 if owner == "" or owner == rti_module_id(module.name):
-                    val declared = rti_semantic_callable_return_v1(module.name, module.symbols,
-                        function.symbol, function.name, function.return_type)
-                    match declared.kind:
-                        case HirTypeKind.Optional(_): return declared
-                        case _: pass
+                    val unknown = HirType(kind: HirTypeKind.Error, span: abi_span)
+                    return rti_semantic_callable_return_v1(module.name, module.symbols,
+                        function.symbol, function.name, unknown)
+                return HirType(kind: HirTypeKind.Error, span: abi_span)
         case _: pass
     function.return_type
+
+pub fn rti_bootstrap_optional_body_return_v1(module: HirModule, function: HirFunction) -> HirType:
+    """Recover a declared optional result for inference without changing its bootstrap ABI."""
+    val declared = rti_declared_return_v1(module, function)
+    match declared.kind:
+        case HirTypeKind.Optional(_): declared
+        case _: function.return_type
 
 fn rti_row_from_signature_v1(module_name: text, symbols: SymbolTable,
         signature: RtiCallableSignatureV1) -> Result<ReturnTypeRow, RtiError>:
@@ -497,6 +506,17 @@ fn rti_rows_from_hir_v1(module: HirModule) -> Result<RtiRowsV1, RtiError>:
 # ============================================================================
 # Term helpers
 # ============================================================================
+
+fn rti_declared_receiver_is_non_nominal_v1(t: HirType) -> bool:
+    """True when a declared receiver type definitely names a builtin/composite
+    shape that owns no struct/class/trait RTI row. Unknown/erased/generic shapes
+    (Any, Infer, Error, TypeParam) return false so owner discovery continues."""
+    match t.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit | HirTypeKind.Nil | HirTypeKind.Never: true
+        case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Function(_, _, _): true
+        case HirTypeKind.Ref(_, _) | HirTypeKind.Ptr(_, _) | HirTypeKind.Unique(_) | HirTypeKind.Shared(_) | HirTypeKind.Weak(_): true
+        case HirTypeKind.Isolated(inner): rti_declared_receiver_is_non_nominal_v1(inner)
+        case _: false
 
 fn rti_term_head_may_own_methods_v1(term: RtType) -> bool:
     """False for a builtin-headed term, which has no struct/class owner row
@@ -694,7 +714,7 @@ impl ReturnTypeInterfaceTable:
                         current = row.entry
                     else:
                         return Err(rti_error("E-RTI-002", "return type of '{step}' not loaded at MIR lowering; reader fill failed/absent"))
-        current
+        Ok(current)
 
     fn require_concrete(entry: ReturnTypeEntry) -> Result<RtType, RtiError>:
         match entry:
@@ -863,7 +883,13 @@ impl ReturnTypeInterfaceTable:
             match declared.kind:
                 case HirTypeKind.Named(sym, args): return Ok((rti_type_decl_ref(symbols, sym.id)?, false, rti_owner_args_v1(sym.id, args, symbols, consumer_params)))
                 case HirTypeKind.DynTrait(trait_sym): return Ok((rti_type_decl_ref(symbols, trait_sym.id)?, false, []))
-                case _: ()
+                case _:
+                    if rti_declared_receiver_is_non_nominal_v1(declared):
+                        match rti_term_of_hir_type(declared, symbols, consumer_params):
+                            case Ok(term):
+                                return Err(rti_error("E-RTI-001", "receiver type '{rti_term_canonical_text(term)}' is not a struct/class (trait receivers are RTI PR2)"))
+                            case Err(_):
+                                return Err(rti_error("E-RTI-001", "declared receiver type is not a struct/class (trait receivers are RTI PR2)"))
         match receiver.kind:
             case HirExprKind.Var(sym): return self.static_or_value_owner(symbols, sym.id, consumer_params)
             case HirExprKind.NamedVar(sym, _): return self.static_or_value_owner(symbols, sym.id, consumer_params)

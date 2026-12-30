@@ -28,6 +28,7 @@ assist preset, pause gating, muted audio captions, and warm retry.
 2. Verify lower route is open and upper route stays locked until `valve_1` activates.
 3. Verify coyote time boundaries (inside window triggers jump; expired window does not) and moving lift motion.
 4. Verify Pause consumes gameplay input and warm retry resets lift and hash cleanly.
+5. Verify `src/main.spl` starts this controller, then play it from start to finish, restart and quit with controller frames.
 
 ## Syntax
 ```simple
@@ -49,10 +50,41 @@ Executed on software/headless interpreter; physical desktop display latency and 
 
 use std.spec.step
 use std.spec.{describe, it, expect}
-use std.game.{ActionFrame, AudioBusKind, MovementFeelConfig, PlatformerFeelState}
-use app.game_suite.g1_coin_garden.{IrrigationTerraceGame}
+use std.game.{
+    ActionFrame, AudioBusKind, GameScreenMode, InputContext, MovementFeelConfig,
+    PlatformerFeelState, action_frame_from_controller
+}
+use std.nogc_async_mut.io.file_ops.{file_read_text}
+use app.game_suite.g1_coin_garden.{IrrigationTerraceGame, run_terrace_sluice}
+use app.game_suite.title_session.{TitleInput}
 
+val G1_DIR: text = "examples/11_advanced/game2d/coin_garden"
 val G1_TERRACE_MANIFEST: text = "examples/11_advanced/game2d/coin_garden/data/game_terrace.sdn"
+
+# Controller frames only: left stick, A (jump / confirm), X (interact), Start.
+fn _pad(stick_x: f64, stick_y: f64, a: bool, x: bool) -> ActionFrame:
+    action_frame_from_controller(stick_x, stick_y, a, a, x, x, InputContext.Gameplay)
+
+fn _hold(frame: ActionFrame, ticks: i64) -> [ActionFrame]:
+    [frame; ticks]
+
+# Start to exit gate over the upper terrace.
+fn _course_frames() -> [ActionFrame]:
+    val right = _pad(1.0, 0.0, false, false)
+    val idle = _pad(0.0, 0.0, false, false)
+    var out: [ActionFrame] = _hold(idle, 5)
+    out = out + _hold(right, 45)
+    out = out + [_pad(0.0, 0.0, false, true)]
+    out = out + [_pad(1.0, 0.0, true, false)] + _hold(right, 29) + _hold(idle, 30)
+    out = out + [_pad(1.0, 0.0, true, false)] + _hold(right, 130)
+    out + _hold(idle, 2)
+
+# From the results screen: focus "back", confirm, then down to "quit", confirm.
+fn _quit_frames() -> [ActionFrame]:
+    val idle = _pad(0.0, 0.0, false, false)
+    val down = _pad(0.0, -1.0, false, false)
+    val confirm = _pad(0.0, 0.0, true, false)
+    [down, idle, confirm, idle, down, idle, down, idle, confirm]
 
 describe "G1 Coin Garden Extended — Irrigation Terrace":
     it "locks upper route until valve opens, drives moving lift, and gates pause input":
@@ -106,3 +138,78 @@ describe "G1 Coin Garden Extended — Irrigation Terrace":
         expect(assist_game.feel.config.coyote_ticks).to_equal(12)
         expect(assist_game.shell.view_model.settings.assist_enabled).to_equal(true)
         assist_game.close()
+
+    it "default entry starts the Irrigation Terrace controller, not the generic host":
+        step("Resolve [entry] main from simple.toml and read the entry source")
+        val toml = file_read_text("{G1_DIR}/simple.toml") ?? ""
+        expect(toml).to_contain("main = \"src/main.spl\"")
+        val entry = file_read_text("{G1_DIR}/src/main.spl") ?? ""
+        # oracle: the entry delegates to the title module on the terrace manifest
+        expect(entry).to_contain("run_terrace_sluice(\"data/game_terrace.sdn\"")
+        expect(entry.contains("Game2D.open")).to_equal(false)
+
+    it "plays start, finish, restart, finish and quit from the entry with controller input only":
+        step("Run the entry function with two full courses and a quit through the menus")
+        val restart = [_pad(0.0, 0.0, true, false), _pad(0.0, 0.0, false, false)]
+        val script = _course_frames() + restart + _course_frames() + _quit_frames()
+        val run = run_terrace_sluice(G1_TERRACE_MANIFEST, TitleInput.Frames(script)).unwrap()
+        expect(run.game_id).to_equal("coin_garden_terrace")
+        expect(run.finishes).to_equal(2)
+        expect(run.restarts).to_equal(1)
+        expect(run.quit).to_equal(true)
+        expect(run.frames).to_equal(script.len())
+
+    it "restarts to the opening state after a finish and from the pause menu":
+        step("Finish the course and check what the player did on the way")
+        var game = IrrigationTerraceGame.open(G1_TERRACE_MANIFEST, false).unwrap()
+        val opening = game.state_hash()
+        for frame in _course_frames():
+            game.session_frame(frame)
+        expect(game.shell.view_model.screen_mode).to_equal(GameScreenMode.Results)
+        expect(game.valve_open).to_equal(true)
+        expect(game.upper_route_reached).to_equal(true)
+        expect(game.host.score).to_equal(2)
+        expect(game.host.active_checkpoint_id).to_equal("midway")
+
+        step("Confirm restart on the results screen")
+        game.session_frame(_pad(0.0, 0.0, true, false))
+        # oracle: the state hash after a restart equals the opening hash
+        expect(game.state_hash()).to_equal(opening)
+        expect(game.can_take_upper_route()).to_equal(false)
+        expect(game.tape.records.len()).to_equal(0)
+
+        step("Open the valve, pause with Start, move to restart and confirm")
+        game.session_frame(_pad(0.0, 0.0, false, true))
+        expect(game.valve_open).to_equal(true)
+        game.session_frame(_pad(0.0, 0.0, false, false).with_pause_pressed(true))
+        expect(game.shell.view_model.screen_mode).to_equal(GameScreenMode.Paused)
+        game.session_frame(_pad(0.0, -1.0, false, false))
+        game.session_frame(_pad(0.0, 0.0, true, false))
+        expect(game.state_hash()).to_equal(opening)
+        expect(game.restarts).to_equal(2)
+        game.close()
+
+    it "finishes on the lower route under the terrace":
+        step("Cross from the lift to the exit bank without touching the terrace")
+        var game = IrrigationTerraceGame.open(G1_TERRACE_MANIFEST, false).unwrap()
+        val avatar = game.host.avatar_gen
+        val right = _pad(1.0, 0.0, false, false)
+        var highest = 0.0
+        # Jump onto the lift, run off its far edge, then jump once past the terrace.
+        var frames = _hold(_pad(0.0, 0.0, false, false), 5) + _hold(right, 45)
+        frames = frames + [_pad(1.0, 0.0, true, false)] + _hold(right, 29) + _hold(_pad(0.0, 0.0, false, false), 30)
+        for frame in frames:
+            game.session_frame(frame)
+        var ticks: i64 = 0
+        while ticks < 200 and not game.completed:
+            val jump = game.host.grounded and game.host.player_x > 12.4 and game.host.player_x < 13.0
+            game.session_frame(_pad(1.0, 0.0, jump, false))
+            if game.host.player_x > 7.0 and game.host.player_x < 12.0 and game.host.player_y > highest:
+                highest = game.host.player_y
+            ticks = ticks + 1
+        expect(game.finishes).to_equal(1)
+        # oracle: no fall, and the player stayed below the terrace deck at 1.5
+        expect(game.host.avatar_gen).to_equal(avatar)
+        expect(highest).to_be_less_than(1.0)
+        expect(game.host.score).to_equal(1)
+        game.close()

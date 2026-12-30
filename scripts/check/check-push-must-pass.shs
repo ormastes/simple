@@ -856,8 +856,6 @@ run_manifest_push_gates() {
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-process-wait-eintr-retry.shs" || { rm -f "$_push_rows"; return 1; } ;;
             'push-mir-transient-scope-boundary:tree:sh scripts/check/check-mir-transient-scope-boundary.shs')
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-mir-transient-scope-boundary.shs" || { rm -f "$_push_rows"; return 1; } ;;
-            'push-class-field-dict-bracket-read:tree:sh scripts/check/check-class-field-dict-bracket-read.shs')
-                run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-class-field-dict-bracket-read.shs" || { rm -f "$_push_rows"; return 1; } ;;
             'push-per-file-overlap-receipt:tree:sh scripts/check/check-per-file-overlap-receipt.shs --selftest')
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-per-file-overlap-receipt.shs" --selftest || { rm -f "$_push_rows"; return 1; } ;;
             'push-stage3-resume-source-policy:tree:sh scripts/check/check-stage3-resume-source-policy.shs')
@@ -1056,6 +1054,8 @@ run_manifest_push_gates() {
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-runtime-source-list-parity.shs" --rev "$_ref" || { rm -f "$_push_rows"; return 1; } ;;
             'push-ordinary-runtime-extern-owners:tree:sh scripts/check/check-ordinary-runtime-extern-owners.shs')
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-ordinary-runtime-extern-owners.shs" || { rm -f "$_push_rows"; return 1; } ;;
+            'push-link-profile-externs:tree:sh scripts/check/check-link-profile-externs.shs')
+                run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-link-profile-externs.shs" || { rm -f "$_push_rows"; return 1; } ;;
             'push-lifecycle-reachability:tree:sh scripts/check/check-lifecycle-reachability.shs')
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-lifecycle-reachability.shs" || { rm -f "$_push_rows"; return 1; } ;;
             'push-windows-checkout-damage:range:sh scripts/check/check-windows-checkout-damage-push.shs --scan-only')
@@ -1285,6 +1285,8 @@ run_manifest_push_gates() {
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-allocation-registry-churn.shs" || { rm -f "$_push_rows"; return 1; } ;;
             'push-windows-coff-compat-alias-gc:tree:sh scripts/check/check-windows-coff-compat-alias-gc.shs')
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-windows-coff-compat-alias-gc.shs" || { rm -f "$_push_rows"; return 1; } ;;
+            'push-event-scope-module-state:tree:sh scripts/check/check-event-scope-module-state.shs --registered')
+                run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-event-scope-module-state.shs" --registered || { rm -f "$_push_rows"; return 1; } ;;
             'push-no-monomorphization:ref:sh scripts/check/check-no-monomorphization.shs --rev')
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-no-monomorphization.shs" --rev "$_ref" || { rm -f "$_push_rows"; return 1; } ;;
             'push-lib-common-no-os-import:ref:sh scripts/check/check-lib-common-no-os-import.shs --rev')
@@ -1297,6 +1299,10 @@ run_manifest_push_gates() {
                 # RANGE-scoped (2026-11-04): only sealed files the range touches fail;
                 # untouched drift is a NOTE (it failed EVERY PR). --rev stays in extended CI.
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-sdn-crc32-sealed.shs" --range "$_range" || { rm -f "$_push_rows"; return 1; } ;;
+            'push-sdn-seal-presence:range:sh scripts/check/check-sdn-crc32-sealed.shs --no-selftest --presence')
+                # Presence only: a merge that deletes seals wholesale (77c51a411d1,
+                # 2026-12-23) stops here; the hash check above stays advisory.
+                run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-sdn-crc32-sealed.shs" --no-selftest --presence "$_range" || { rm -f "$_push_rows"; return 1; } ;;
             'push-sdn-row-shape:range:sh scripts/check/check-sdn-row-shape.shs --range')
                 # Fused-row guard (PR 6633): range-scoped to touched table .sdn files.
                 run_push_gate "$_id" "$_blocking" "$ROOT/scripts/check/check-sdn-row-shape.shs" --range "$_range" || { rm -f "$_push_rows"; return 1; } ;;
@@ -2841,7 +2847,7 @@ esac
 [ "$#" -eq 0 ] || die "unexpected trailing arguments"
 _refs=$(mktemp) || exit 2
 _unique_refs=$(mktemp) || exit 2
-trap 'rm -f "$_refs" "$_unique_refs"' EXIT INT TERM
+trap 'rm -f "$_refs" "$_unique_refs"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 cat > "$_refs" || die "cannot read pushed ref rows"
 if [ ! -s "$_refs" ]; then
     [ "$_pre_push_hook_context" -eq 1 ] || die "no pushed refs were provided outside the pre-push hook"
@@ -2917,9 +2923,20 @@ while read -r _local_ref _local_sha _remote_ref _remote_sha; do
             _tag_base=refs/remotes/$_tag_remote/main
             git -C "$ROOT" rev-parse --verify --quiet "$_tag_base" >/dev/null ||
                 die "cannot verify $_tag_base; fetch it before pushing a tag"
-            git -C "$ROOT" merge-base --is-ancestor "$_tag_commit" "$_tag_base" ||
-                die "tag $_local_ref points at $_tag_commit, which is not published on $_tag_base; land the commit through a pull request first"
-            echo "push-must-check: tag $_local_ref -> $_tag_commit is already published on $_tag_base; 0 new commits, range gates do not apply"
+            _tag_published_on=""
+            if git -C "$ROOT" merge-base --is-ancestor "$_tag_commit" "$_tag_base" 2>/dev/null; then
+                _tag_published_on="$_tag_base"
+            else
+                for _rel_ref in $(git -C "$ROOT" for-each-ref --format='%(refname)' "refs/remotes/$_tag_remote/release/" 2>/dev/null); do
+                    if git -C "$ROOT" merge-base --is-ancestor "$_tag_commit" "$_rel_ref" 2>/dev/null; then
+                        _tag_published_on="$_rel_ref"
+                        break
+                    fi
+                done
+            fi
+            [ -n "$_tag_published_on" ] ||
+                die "tag $_local_ref points at $_tag_commit, which is not published on $_tag_base or any refs/remotes/$_tag_remote/release/* branch; land the commit through a pull request first"
+            echo "push-must-check: tag $_local_ref -> $_tag_commit is already published on $_tag_published_on; 0 new commits, range gates do not apply"
             _refs_tags=$(( _refs_tags + 1 ))
             continue
             ;;

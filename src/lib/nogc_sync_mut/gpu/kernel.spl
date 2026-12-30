@@ -37,20 +37,26 @@ struct GpuModule:
 
     static fn load_ptx(ptx_code: text) -> Result<GpuModule, GpuError>:
         """Load a GPU module from PTX source string."""
+        if ptx_code == "" or ptx_code.contains("\0"):
+            return Err(GpuError.from_code(-1))
         val handle = rt_cuda_module_load_data(ptx_code)
-        if handle < 0:
+        if handle <= 0:
             return Err(GpuError.from_code(handle))
         Ok(GpuModule(handle: handle))
 
     static fn load_file(path: text) -> Result<GpuModule, GpuError>:
         """Load a GPU module from a file path."""
+        if path == "" or path.contains("\0"):
+            return Err(GpuError.from_code(-1))
         val handle = rt_cuda_module_load(path)
-        if handle < 0:
+        if handle <= 0:
             return Err(GpuError.from_code(handle))
         Ok(GpuModule(handle: handle))
 
     fn unload() -> Result<(), GpuError>:
         """Unload this GPU module."""
+        if self.handle <= 0:
+            return Err(GpuError.from_code(-1))
         # CUDA_SUCCESS is 0 and every CUresult error enumerator is non-zero, so
         # failure is `!= 0`. `< 0` let raw-positive driver errors through as Ok.
         val result = rt_cuda_module_unload(self.handle)
@@ -105,8 +111,18 @@ struct GpuLaunchConfig:
         )
 
     fn total_threads() -> i64:
-        """Get total number of threads."""
-        self.grid_x * self.grid_y * self.grid_z * self.block_x * self.block_y * self.block_z
+        """Get total number of threads (0 on non-positive dims or overflow)."""
+        val dims = [self.grid_x, self.grid_y, self.grid_z, self.block_x, self.block_y, self.block_z]
+        val max_i64: i64 = 9223372036854775807
+        var total: i64 = 1
+        var i = 0
+        while i < dims.len():
+            val d = dims[i]
+            if d <= 0 or total > max_i64 / d:
+                return 0
+            total = total * d
+            i = i + 1
+        total
 
 # ============================================================================
 # Kernel Launch Function

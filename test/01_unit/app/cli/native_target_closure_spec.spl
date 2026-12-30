@@ -1,0 +1,37 @@
+# `native-build --target` without SIMPLE_NATIVE_BUILD_TARGET: the coordinator
+# must select the files of the target, not those of the machine it runs on.
+use std.spec
+use std.io_runtime.{env_get, file_exists, file_read, host_arch, process_run, process_run_timeout}
+
+val SOURCES = "test/fixtures/native_target_closure/"
+
+# Paths of the files selected for `target`. The workers are not of interest:
+# `worker`, a program that fails, takes their place, and the time limit ends
+# the rest. The inspection has no workers and demands the running program.
+fn selected_for(target: text, starter: text, worker: text, limit_ms: i64) -> [text]:
+    val dir = "build/test/native_target_closure"
+    process_run("rm", ["-rf", dir])
+    process_run("mkdir", ["-p", dir, "build/verify"])
+    val simple = env_get("SIMPLE_BIN") ?? "bin/simple"
+    process_run_timeout("env", ["-u", "SIMPLE_NATIVE_BUILD_TARGET", "CLOSURE_TEST_DIR=" + dir, "CLOSURE_TEST_TARGET=" + target,
+        "SIMPLE_CACHE_SCOPE=closure-test", "SIMPLE_BIN=" + worker, "SIMPLE_BINARY=" + worker,
+        "SIMPLE_EXECUTION_MODE=interpret", simple, "run", SOURCES + starter], limit_ms)
+    val (found, _, _) = process_run("find", [dir, "-name", "selection.v1"])
+    var paths: [text] = []
+    for line in file_read(found.trim()).split("\n"):
+        if line.starts_with(SOURCES): paths.push(line.split("|")[0].replace(SOURCES, ""))
+    paths
+
+# The other architecture: for the own one the fault would not show.
+fn expect_target_files_only(starter: text, worker: text, limit_ms: i64):
+    if host_arch() == "x86_64":
+        expect(selected_for("aarch64-unknown-none", starter, worker, limit_ms)).to_equal(["main.spl", "chooser.spl", "part_arm.spl"])
+    else:
+        expect(selected_for("x86_64-unknown-none", starter, worker, limit_ms)).to_equal(["main.spl", "chooser.spl", "part_x86.spl"])
+
+describe "the entry closure of a build with `--target`":
+    it "holds the files of the target only":
+        expect_target_files_only("coordinator.spl", "/bin/false", 150000)
+
+    it "holds the same files for `inspect-native-surfaces`":
+        expect_target_files_only("inspector.spl", env_get("SIMPLE_BIN") ?? "bin/simple", 900000)

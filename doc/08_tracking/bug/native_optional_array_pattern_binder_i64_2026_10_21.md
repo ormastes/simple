@@ -1,6 +1,6 @@
 # Native Optional array pattern binder loses array type
 
-Status: fix-implemented-verification-pending; Optional(Array|Slice) peel landed in `mir_lowering_stmts.spl`, Stage 3 native verification pending.
+Status: closed.
 
 Actual native_noop_admission failure canonical-batch81/unit2 reports native issue143: for-in source MIR type I64 at compiler/80.driver/driver_build/incremental.spl1035. SdnValue.as_array is declared [SdnValue]? (common/sdn/value.spl135). Its result is bound by `if val entries_array=arr`; iterating that bound value is rejected as scalar.
 
@@ -47,3 +47,11 @@ build/review/p2fix-compiler-20261110.sdn). Cycles: 1.
 - Confirmed `optional_array_payload` peel in `src/compiler/50.mir/mir_lowering_stmts.spl:6938-6948`.
 - Re-verified `test/01_unit/compiler/50.mir/for_in_optional_array_payload_binder_spec.spl` (`1/1` PASS in `--mode=interpreter` on ARM64 Linux).
 - Status synced to `fix-implemented-verification-pending` (`wait-verify`): Stage 3 `native-build` of `test/fixtures/compiler/n88b_native_producer_idioms_native.spl` and `BuildCache.load` verification remain pending.
+
+## Verification 2026-12-22 (wave3-lane8, `rc-1.0.0-rc.78` `linux-aarch64`)
+
+- **Status:** closed (fixed).
+- **Evidence:** [vp_close_wave3_lane8_2026-12-22.md](../evidence/vp_close_wave3_lane8_2026-12-22.md)
+- Zero `@workaround` tags remain in `src/`.
+- `rc.78` Cranelift ARM64 ELF (`compile --format=native --backend=cranelift`): `test/fixtures/compiler/n88b_native_producer_idioms_native.spl` PASS (`COMPILE_RC=0`, `UNIT_OK`, `SOME_7_-1`, `WRITEBACK_5_1`, `BINDER_6_0`, `NARROW_3_-1`, `RUN_RC=0`, `3.18s`); unannotated `if val items = m: for x in items:` probe PASS (`N88B_UNANN_PASS sum=60`, `N88B_UNANN_RC=0`, `0.54s`).
+- Seed interpreter specs (seed SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`): `test/01_unit/compiler/80.driver/n88b_native_workaround_shapes_spec.spl` 8/8 PASS, `test/01_unit/compiler/50.mir/for_in_optional_array_payload_binder_spec.spl` 1/1 PASS.

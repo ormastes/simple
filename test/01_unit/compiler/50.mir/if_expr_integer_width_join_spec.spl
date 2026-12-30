@@ -1,0 +1,48 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native `if` / `match` integer and float arm width join
+
+Reproducer for `native_if_expression_integer_width_from_first_arm_2026-12-23`:
+- `if c: a_i32 else: b_i64` widens to `i64` instead of truncating to `i32`
+- `if c: a_u8 else: 7` keeps `u8` when the unsuffixed literal fits in `u8`
+- `mir_merge_arm_types` widens `(F32, F64)` and `(Int, Float)` to `F64`
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.mir.mir_data.{MirType, MirTypeKind}
+use compiler.mir.mir_lowering_stmts.{mir_merge_arm_types, mir_narrow_int_literal_join_v1}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "if/match integer and float width join":
+    it "merges mixed integer and float arm MIR types cleanly":
+        expect(mir_merge_arm_types(MirType(kind: MirTypeKind.I32), MirType.i64()).kind).to_equal(MirTypeKind.I64)
+        expect(mir_merge_arm_types(MirType(kind: MirTypeKind.U8), MirType(kind: MirTypeKind.U64)).kind).to_equal(MirTypeKind.U64)
+        expect(mir_merge_arm_types(MirType(kind: MirTypeKind.U8), MirType(kind: MirTypeKind.U16)).kind).to_equal(MirTypeKind.I64)
+        expect(mir_merge_arm_types(MirType(kind: MirTypeKind.F32), MirType.f64()).kind).to_equal(MirTypeKind.F64)
+        expect(mir_merge_arm_types(MirType.f64(), MirType(kind: MirTypeKind.F32)).kind).to_equal(MirTypeKind.F64)
+        expect(mir_merge_arm_types(MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.F32)).kind).to_equal(MirTypeKind.F64)
+        expect(mir_merge_arm_types(MirType(kind: MirTypeKind.F32), MirType.i64()).kind).to_equal(MirTypeKind.F64)
+
+    it "keeps narrow integer type when sibling arms are fitting unsuffixed literals":
+        val u8_ty = MirType(kind: MirTypeKind.U8)
+        val i32_ty = MirType(kind: MirTypeKind.I32)
+        val joined_u8 = mir_narrow_int_literal_join_v1([u8_ty, MirType.i64()], [false, true], [0, 7])
+        expect(joined_u8.?).to_equal(true)
+        expect(joined_u8.unwrap().kind).to_equal(MirTypeKind.U8)
+        val overflow_u8 = mir_narrow_int_literal_join_v1([u8_ty, MirType.i64()], [false, true], [0, 300])
+        expect(overflow_u8.?).to_equal(false)
+        val neg_u8 = mir_narrow_int_literal_join_v1([u8_ty, MirType.i64()], [false, true], [0, -1])
+        expect(neg_u8.?).to_equal(false)
+        val joined_i32 = mir_narrow_int_literal_join_v1([MirType.i64(), i32_ty], [true, false], [-1, 0])
+        expect(joined_i32.?).to_equal(true)
+        expect(joined_i32.unwrap().kind).to_equal(MirTypeKind.I32)
+
+    if host_os() != "linux":
+        skip("runs branch_integer_widths.spl natively with output 1099511627777 4", "the link line uses Linux linker flags")
+    else:
+        it "runs branch_integer_widths.spl natively with output 1099511627777 4":
+            val src = file_read("test/fixtures/repro/bugclose_o1/branch_integer_widths.spl")
+            expect(native_program_output(src, "branch_int_widths_repro")).to_equal("1099511627777 4\n")

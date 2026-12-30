@@ -1,0 +1,111 @@
+# @cover src/compiler/50.mir/mir_aop_injection.spl
+# @req REQ-AOP-MIRINJ-003
+"""
+# Prevention: denying advice defer cleanup across set(field), after-field, live records, and conditional defers
+
+Prevention spec for `denied_advice_return_skips_defer_2026-12-24`:
+- Denying `set(Safe.key)` before-advice executes pending `defer` blocks.
+- Denying `after_success` field-get advice executes pending `defer` blocks.
+- Denying `get(Safe.key)` with both a live owned record and a `defer` runs the `defer`
+  and releases the owned record.
+- A conditional `defer` inside an `if` branch runs on denial only when that branch ran.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_arch, host_os}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.core.aop.{WeavingConfig, WeavingRule, AdviceDenial, AdviceForm}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir.mir_aop_injection.{
+    weave_mir_field_markers_v1,
+    aop_function_facts_v1,
+    AopAdviceErrorV1,
+    AopFunctionFactsV1
+}
+use compiler.mir_opt.bounds_check_elim.{BoundsCheckElimination, bounds_check_elim_run_on_function}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.array_element_program.{ae_link_run}
+
+fn is_fn(full: text, short: text) -> bool:
+    full == short or full.ends_with("." + short)
+
+fn find_fn_name(mir: MirModule, short: text) -> text:
+    for func in mir.functions.values():
+        if is_fn(func.name, short):
+            return func.name
+    ""
+
+fn compile_and_run_field(source: text, name: text, predicate: text, form: AdviceForm) -> text:
+    val ast = parse_full_frontend(source, "ad_prev.spl", "ad_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("ad_prev.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    val facts = aop_function_facts_v1(hir)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    mir_lowering.free_returned_structs = true
+    mir_lowering.mark_field_access = true
+    mir_lowering.prescan_module_struct_names({"ad_prev": hir}, "ad_prev")
+    val lowered = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
+        return "mir: " + error.message
+    val advice = find_fn_name(lowered, "deny")
+    val rule = WeavingRule(predicate_text: predicate, advice_function: advice, form: form, priority: 50)
+    val errors: Dict<text, AopAdviceErrorV1> = {advice: AopAdviceErrorV1(error_type: "text", makes_result: true)}
+    val mir = weave_mir_field_markers_v1(lowered, WeavingConfig.from_rules([rule]), "ad_prev", errors, {"ad_prev": facts}).0
+    var checked = mir
+    for key in mir.functions.keys():
+        checked.functions[key] = bounds_check_elim_run_on_function(BoundsCheckElimination.new(), mir.functions[key])
+    var llvm = MirToLlvm.create("ad_prev", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(checked)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ae_link_run(ir, name)
+
+fn set_field_program() -> text:
+    "class Safe:\n    key: i64\n\nvar CALLS = 0\nvar DEFERS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS % 2 == 0:\n        return Err(\"set_no_\{CALLS\}\")\n    Ok(1)\n\nfn update(s: Safe, v: i64) -> Result<i64, text>:\n    defer:\n        DEFERS = DEFERS + 1\n    s.key = v\n    Ok(s.key + DEFERS)\n\nfn main():\n    var s = Safe(key: 1)\n    var parts: [text] = []\n    for i in 1..5:\n        match update(s, i * 10):\n            case Ok(v): parts.push(\"\{v\}\")\n            case Err(e): parts.push(e)\n    print parts.join(\",\") + \"|d=\{DEFERS\}\"\n"
+
+fn after_field_program() -> text:
+    "class Safe:\n    key: i64\n\nvar DEFERS = 0\n\nfn deny() -> Result<i64, text>:\n    Err(\"after_get_denied\")\n\nfn f(s: Safe) -> Result<i64, text>:\n    defer:\n        DEFERS = DEFERS + 1\n    val k = s.key\n    Ok(k)\n\nfn main():\n    val s = Safe(key: 9)\n    val res = match f(s):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n    print \"\{res\}|\{DEFERS\}\"\n"
+
+fn defer_plus_record_program() -> text:
+    "struct Row:\n    a: i64\n    b: i64\n\nclass Safe:\n    key: i64\n\nvar DEFERS = 0\n\nfn deny() -> Result<i64, text>:\n    Err(\"no\")\n\nfn row(i: i64) -> Row:\n    Row(a: i, b: i + 1)\n\nfn f(s: Safe, i: i64) -> Result<i64, text>:\n    val r = row(i)\n    defer:\n        DEFERS = DEFERS + 1\n    val k = s.key\n    Ok(k + r.a)\n\nfn main():\n    val s = Safe(key: 7)\n    var errs = 0\n    for i in 0..500:\n        match f(s, i):\n            case Ok(_): ()\n            case Err(_): errs = errs + 1\n    print \"errs=\{errs\} defers=\{DEFERS\}\"\n"
+
+fn staged_defer_program() -> text:
+    "class Safe:\n    k1: i64\n    k2: i64\n\nvar LOG = \"\"\n\nfn deny() -> Result<i64, text>:\n    Err(\"no\")\n\nfn f(s: Safe, early: bool) -> Result<i64, text>:\n    defer:\n        LOG = LOG + \"A,\"\n    if early:\n        val x = s.k1\n        return Ok(x)\n    defer:\n        LOG = LOG + \"B,\"\n    val y = s.k2\n    Ok(y)\n\nfn main():\n    val s = Safe(k1: 3, k2: 4)\n    val _ = f(s, true)\n    LOG = LOG + \"|\"\n    val _ = f(s, false)\n    print LOG\n"
+
+describe "Prevention: denying advice runs pending defers across field set, after-field, and records":
+    if host_os() != "linux":
+        skip("denying advice defer prevention checks", "the link line uses Linux linker flags")
+    else:
+        it "runs defer before returning Err on a denied field set":
+            step("Weave set(Safe.key) before denial")
+            val out = compile_and_run_field(set_field_program(), "defer_set_denied", "set(Safe.key)", AdviceForm.Before)
+            expect(out).to_equal("10,set_no_2,32,set_no_4|d=4\n")
+
+        it "runs defer before returning Err on a denied after-field-get advice":
+            step("Weave get(Safe.key) after_success denial")
+            val out = compile_and_run_field(after_field_program(), "defer_after_get_denied", "get(Safe.key)", AdviceForm.AfterSuccess)
+            expect(out).to_equal("err after_get_denied|1\n")
+
+        it "runs defer and releases live owned records on a denied field get":
+            step("Weave get(Safe.key) before denial with live returned Row and defer")
+            val out = compile_and_run_field(defer_plus_record_program(), "defer_plus_rec_denied", "get(Safe.key)", AdviceForm.Before)
+            expect(out).to_equal("errs=500 defers=500\n")
+
+        it "runs only defers registered before each denial site across two sequential denials":
+            step("Weave get(Safe.k1) and get(Safe.k2) denials around two top-level defers")
+            val out = compile_and_run_field(staged_defer_program(), "defer_staged_denied", "get(Safe.*)", AdviceForm.Before)
+            expect(out).to_equal("A,|B,A,\n")

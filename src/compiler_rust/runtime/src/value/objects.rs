@@ -94,10 +94,7 @@ pub extern "C" fn rt_object_new(class_id: u32, field_count: u32) -> RuntimeValue
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeObject;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("object", layout) as *mut RuntimeObject;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Object, size as u32);
         (*ptr).class_id = class_id;
@@ -177,15 +174,13 @@ pub extern "C" fn rt_object_free(object: RuntimeValue) {
 
 /// Allocate a new closure with the given function pointer and captures
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_new(func_ptr: *const u8, capture_count: u32) -> RuntimeValue {
     let size = std::mem::size_of::<RuntimeClosure>() + capture_count as usize * std::mem::size_of::<RuntimeValue>();
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeClosure;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("closure", layout) as *mut RuntimeClosure;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Closure, size as u32);
         (*ptr).func_ptr = func_ptr;
@@ -259,6 +254,7 @@ pub extern "C" fn rt_closure_borrows_text(closure: RuntimeValue, requested: i64)
 
 /// Set a captured variable in a closure
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_set_capture(closure: RuntimeValue, index: u32, value: RuntimeValue) -> bool {
     let Some(clos) = get_typed_ptr_mut::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
         return false;
@@ -274,6 +270,7 @@ pub extern "C" fn rt_closure_set_capture(closure: RuntimeValue, index: u32, valu
 
 /// Get a captured variable from a closure
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_get_capture(closure: RuntimeValue, index: u32) -> RuntimeValue {
     let Some(clos) = get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
         return RuntimeValue::NIL;
@@ -288,6 +285,7 @@ pub extern "C" fn rt_closure_get_capture(closure: RuntimeValue, index: u32) -> R
 
 /// Get the function pointer from a closure
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_func_ptr(closure: RuntimeValue) -> *const u8 {
     get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure)
         .map_or(std::ptr::null(), |p| unsafe { (*p).func_ptr })
@@ -313,6 +311,7 @@ pub extern "C" fn rt_closure_set_boundary_facts(closure: RuntimeValue, facts: i6
 /// The facts word `rt_closure_set_boundary_facts` stored; 0 for a closure
 /// without facts or a value that is not a closure.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_boundary_facts(closure: RuntimeValue) -> i64 {
     get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).map_or(0, |p| unsafe { ((*p).reserved & 0xFFFF) as i64 })
 }
@@ -375,8 +374,8 @@ pub extern "C" fn rt_closure_release_fresh(closure: RuntimeValue) -> i64 {
     if super::collections::transient_or_session_heap_live() {
         return 0;
     }
-    if PINNED_CLOSURES.load(std::sync::atomic::Ordering::Acquire) != 0
-        && closure_pins().entries.iter().any(|e| e.addr == ptr as usize)
+    if PINNED_OBJECTS.load(std::sync::atomic::Ordering::Acquire) != 0
+        && heap_pins().entries.contains_key(&(ptr as usize))
     {
         return 0;
     }
@@ -410,70 +409,129 @@ pub extern "C" fn rt_closure_free(closure: RuntimeValue) {
 }
 
 // ============================================================================
-// Closure pins (twin of runtime_native.c RtCoreClosurePin)
+// Heap pins (closure pins: twin of runtime_native.c RtCoreClosurePin)
 // ============================================================================
 
-/// A consumer that runs a closure LATER (the PoolState v1 task queue in
-/// runtime_pool.c) pins it with `rt_closure_retain` and drops the pin exactly
-/// once with `rt_closure_release`. A closure dies only when its transient scope
-/// ends; the scope end marks a pinned closure orphaned instead of freeing it
-/// (`closure_pin_defer_free`), and the release that drops the last pin of an
-/// orphaned closure frees it. Captured heap objects are not pinned.
-struct ClosurePin {
-    addr: usize,
+/// A consumer that uses an object LATER pins it and drops the pin exactly once:
+/// the PoolState v1 task queue (runtime_pool.c) pins closures through
+/// `rt_closure_retain` / `rt_closure_release`, an isolated thread (executor.rs)
+/// pins its closure and the copies of its arguments. A scope end marks a pinned
+/// object orphaned instead of freeing it (`heap_pin_defer_free`), and the
+/// release that drops the last pin of an orphan frees it. Objects a pinned
+/// closure captured are not pinned.
+struct HeapPin {
     pins: i64,
     orphaned: bool,
 }
 
-struct ClosurePins {
-    entries: Vec<ClosurePin>,
+struct HeapPins {
+    entries: std::collections::BTreeMap<usize, HeapPin>,
     retains: i64,
     releases: i64,
 }
 
-static CLOSURE_PINS: std::sync::Mutex<ClosurePins> = std::sync::Mutex::new(ClosurePins {
-    entries: Vec::new(),
+static HEAP_PINS: std::sync::Mutex<HeapPins> = std::sync::Mutex::new(HeapPins {
+    entries: std::collections::BTreeMap::new(),
     retains: 0,
     releases: 0,
 });
 
-/// Entries in `CLOSURE_PINS` (written under its lock), so the common
-/// "nothing is pinned" case of `rt_closure_release_fresh` takes no lock.
-static PINNED_CLOSURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Entries in `HEAP_PINS` and how many are orphaned (both written under its
+/// lock), so frees with nothing pinned or orphaned take no lock.
+static PINNED_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ORPHANED_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn closure_pins() -> std::sync::MutexGuard<'static, ClosurePins> {
-    CLOSURE_PINS.lock().unwrap_or_else(|e| e.into_inner())
+fn heap_pins() -> std::sync::MutexGuard<'static, HeapPins> {
+    HEAP_PINS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Scope end: true when `addr` is a pinned closure, which is then orphaned
-/// and must NOT be freed by the caller.
-pub(crate) fn closure_pin_defer_free(addr: usize) -> bool {
-    let mut table = closure_pins();
-    match table.entries.iter_mut().find(|e| e.addr == addr) {
-        Some(entry) => {
-            entry.orphaned = true;
-            true
-        }
-        None => false,
+/// Scope end: true when `addr` is pinned; it is then orphaned and must NOT be
+/// freed by the caller.
+pub(crate) fn heap_pin_defer_free(addr: usize) -> bool {
+    let mut table = heap_pins();
+    let Some(entry) = table.entries.get_mut(&addr) else {
+        return false;
+    };
+    if !std::mem::replace(&mut entry.orphaned, true) {
+        ORPHANED_OBJECTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
+    true
+}
+
+/// The addresses pinned now; None when nothing is.
+pub(crate) fn heap_pinned_addrs() -> Option<std::collections::BTreeSet<usize>> {
+    if PINNED_OBJECTS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    Some(heap_pins().entries.keys().copied().collect())
+}
+
+/// Clear the orphan mark of `addr`: its last pin no longer frees it. True when
+/// it was orphaned. Also called for every object freed explicitly, whose
+/// address may be reused before the pin is released.
+pub(crate) fn heap_pin_unorphan(addr: usize) -> bool {
+    if ORPHANED_OBJECTS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut table = heap_pins();
+    let Some(entry) = table.entries.get_mut(&addr) else {
+        return false;
+    };
+    let orphaned = std::mem::replace(&mut entry.orphaned, false);
+    if orphaned {
+        ORPHANED_OBJECTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    orphaned
+}
+
+/// Pin a heap object the caller knows to be live.
+pub(crate) fn heap_pin(value: RuntimeValue) {
+    let mut table = heap_pins();
+    let entry = table.entries.entry(value.as_heap_ptr() as usize);
+    entry
+        .or_insert(HeapPin {
+            pins: 0,
+            orphaned: false,
+        })
+        .pins += 1;
+    PINNED_OBJECTS.store(table.entries.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// Drop one pin; the last pin of an orphan frees it. False = no pin held
+/// (never a double free).
+pub(crate) fn heap_unpin(value: RuntimeValue) -> bool {
+    let addr = value.as_heap_ptr() as usize;
+    let orphaned = {
+        let mut table = heap_pins();
+        let Some(entry) = table.entries.get_mut(&addr) else {
+            return false;
+        };
+        entry.pins -= 1;
+        if entry.pins != 0 {
+            return true;
+        }
+        let orphaned = entry.orphaned;
+        table.entries.remove(&addr);
+        PINNED_OBJECTS.store(table.entries.len(), std::sync::atomic::Ordering::Release);
+        if orphaned {
+            ORPHANED_OBJECTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        orphaned
+    };
+    if orphaned {
+        super::collections::free_transient_heap(value);
+    }
+    true
 }
 
 /// Pin a closure for a deferred consumer. 1 = pinned; 0 = not a closure.
 #[no_mangle]
 pub extern "C" fn rt_closure_retain(closure: RuntimeValue) -> i64 {
-    let Some(ptr) = get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
+    if get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).is_none() {
         return 0;
-    };
-    let addr = ptr as usize;
-    let mut table = closure_pins();
-    match table.entries.iter_mut().find(|e| e.addr == addr) {
-        Some(entry) => entry.pins += 1,
-        None => {
-            table.entries.push(ClosurePin { addr, pins: 1, orphaned: false });
-            PINNED_CLOSURES.store(table.entries.len(), std::sync::atomic::Ordering::Release);
-        }
     }
-    table.retains += 1;
+    heap_pin(closure);
+    heap_pins().retains += 1;
     1
 }
 
@@ -482,42 +540,17 @@ pub extern "C" fn rt_closure_retain(closure: RuntimeValue) -> i64 {
 /// (never a double free).
 #[no_mangle]
 pub extern "C" fn rt_closure_release(closure: RuntimeValue) -> i64 {
-    if !closure.is_heap() {
+    if !closure.is_heap() || !heap_unpin(closure) {
         return 0;
     }
-    let ptr = closure.as_heap_ptr();
-    let addr = ptr as usize;
-    let free_now = {
-        let mut table = closure_pins();
-        let Some(index) = table.entries.iter().position(|e| e.addr == addr) else {
-            return 0;
-        };
-        table.releases += 1;
-        table.entries[index].pins -= 1;
-        if table.entries[index].pins == 0 {
-            let orphaned = table.entries.swap_remove(index).orphaned;
-            PINNED_CLOSURES.store(table.entries.len(), std::sync::atomic::Ordering::Release);
-            orphaned
-        } else {
-            false
-        }
-    };
-    if free_now {
-        unsafe {
-            let size = (*ptr).size as usize;
-            if let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) {
-                if super::heap::unregister_heap_ptr_checked(ptr) {
-                    std::alloc::dealloc(ptr as *mut u8, layout);
-                }
-            }
-        }
-    }
+    heap_pins().releases += 1;
     1
 }
 
-/// Test hook (not runtime ABI): (retains, releases, live pinned closures).
+/// Test hook (not runtime ABI): (closure retains, closure releases, live pinned
+/// objects of any kind).
 pub fn closure_pin_stats() -> (i64, i64, i64) {
-    let table = closure_pins();
+    let table = heap_pins();
     (table.retains, table.releases, table.entries.len() as i64)
 }
 
@@ -769,6 +802,7 @@ pub fn enum_renderer(enum_id: u32) -> Option<EnumRenderFn> {
 
 /// Allocate a new enum value
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_enum_new(enum_id: u32, discriminant: u32, payload: RuntimeValue) -> RuntimeValue {
     enum_new_with_flags(enum_id, discriminant, payload, 0)
 }
@@ -783,6 +817,23 @@ pub const RT_ENUM_FLAG_NONE_VARIANT: u16 = 1 << 15;
 /// Enum header flag (`HeapHeader.reserved`): `Option::Some` carries raw
 /// IEEE-754 `f64` bits directly in `payload` rather than a tagged `RuntimeValue`.
 pub const RT_ENUM_FLAG_RAW_F64_PAYLOAD: u16 = 1 << 14;
+
+/// Enum header flag (`HeapHeader.reserved`): an `Option` box that
+/// `rt_box_flat_f64_option_for_any` / `rt_box_tagged_option_for_any` allocated
+/// for one crossing into an `ANY` slot. This runtime allocates such a box on
+/// every call, also for `None`, `Some(0)` and `Some(false)`, where the C
+/// runtime hands out a shared singleton. The mark lets `rt_enum_release_fresh`
+/// free the box whatever its payload.
+/// seed_jit_option_wrapper_per_call_not_released_2026-12-22
+pub const RT_ENUM_FLAG_PER_CALL_OPTION: u16 = 1 << 13;
+
+fn per_call_option_none() -> RuntimeValue {
+    enum_new_with_flags(OPTION_ENUM_ID, hash_variant_discriminant("None"), RuntimeValue::NIL, RT_ENUM_FLAG_PER_CALL_OPTION)
+}
+
+fn per_call_option_some(payload: RuntimeValue) -> RuntimeValue {
+    enum_new_with_flags(OPTION_ENUM_ID, hash_variant_discriminant("Some"), payload, RT_ENUM_FLAG_PER_CALL_OPTION)
+}
 
 /// `rt_enum_new` for a variant named `None` of a user enum. A bare `None` /
 /// `nil` arm over an untyped subject matches such a value by name (the
@@ -800,7 +851,9 @@ pub extern "C" fn rt_enum_new_none(enum_id: u32, discriminant: u32, payload: Run
 /// 0 and frees nothing for an unregistered value (also a double release), a
 /// unit payload (the C runtime shares those as singletons), or while a
 /// transient scope or session heap that may own the box is live. Otherwise
-/// unregisters and frees the box, never its payload, and returns 1.
+/// unregisters and frees the box, never its payload, and returns 1. A box
+/// marked `RT_ENUM_FLAG_PER_CALL_OPTION` is never shared, so its unit payload
+/// does not keep it.
 /// Bug: doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
 #[no_mangle]
 pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
@@ -810,8 +863,8 @@ pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
     if super::rc_graph::rc_is_rooted(value) {
         return 0;
     }
-    let payload = unsafe { (*ptr).payload };
-    if payload.is_nil() || payload.to_raw() == 0 || payload.is_bool() {
+    let (payload, flags) = unsafe { ((*ptr).payload, (*ptr).header.reserved) };
+    if (flags & RT_ENUM_FLAG_PER_CALL_OPTION) == 0 && (payload.is_nil() || payload.to_raw() == 0 || payload.is_bool()) {
         return 0;
     }
     if super::collections::transient_or_session_heap_live() {
@@ -878,7 +931,10 @@ pub extern "C" fn rt_option_release_local(value: RuntimeValue) -> i64 {
 }
 
 fn release_owned_wide_int_payload(payload: RuntimeValue) {
-    if !payload.is_heap() || super::rc_graph::rc_is_rooted(payload) {
+    if !payload.is_heap()
+        || super::rc_graph::rc_is_rooted(payload)
+        || super::rc_graph::num_rc_is_rooted(payload)
+    {
         return;
     }
     let ptr = payload.as_heap_ptr();
@@ -982,14 +1038,14 @@ pub extern "C" fn rt_box_flat_bool_option_for_any(raw: i64) -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_box_flat_f64_option_for_any(raw: i64) -> RuntimeValue {
     if raw == RuntimeValue::NIL.0 as i64 {
-        return rt_option_none();
+        return per_call_option_none();
     }
     let v = RuntimeValue::from_raw(raw as u64);
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(v, HeapObjectType::Enum) {
         let (enum_id, payload) = unsafe { ((*p).enum_id, (*p).payload) };
         if enum_id == OPTION_ENUM_ID {
             if rt_is_none(v) {
-                return rt_option_none();
+                return per_call_option_none();
             }
             if payload.as_heap_float_ptr().is_some() {
                 return v;
@@ -1009,7 +1065,7 @@ pub extern "C" fn rt_box_flat_f64_option_for_any(raw: i64) -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_box_tagged_option_for_any(v: RuntimeValue) -> RuntimeValue {
     if rt_is_none(v) {
-        return rt_option_none();
+        return per_call_option_none();
     }
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(v, HeapObjectType::Enum) {
         let (enum_id, discriminant, payload, reserved) =
@@ -1023,12 +1079,13 @@ pub extern "C" fn rt_box_tagged_option_for_any(v: RuntimeValue) -> RuntimeValue 
             return v;
         }
     }
-    rt_option_some(v)
+    per_call_option_some(v)
 }
 
 /// An ownership token captured at a float's producer. Only a box born outside
 /// scope/session ownership is eligible. Promotion does not grant a fresh token.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_float_unscoped_token(value: RuntimeValue) -> RuntimeValue {
     if value.is_heap() && super::heap::is_fresh_releasable_float(value.as_heap_ptr()) {
         value
@@ -1044,8 +1101,12 @@ pub extern "C" fn rt_float_unscoped_token(value: RuntimeValue) -> RuntimeValue {
 /// heap is live. Otherwise unregisters, deallocates, and returns 1.
 /// Bug: seed_jit_erased_float_arg_heap_box_per_call_never_released_2026-11-27
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_float_release_fresh(value: RuntimeValue) -> i64 {
     if !value.is_heap() {
+        return 0;
+    }
+    if super::rc_graph::num_rc_is_rooted(value) || super::rc_graph::rc_is_rooted(value) {
         return 0;
     }
     if super::collections::transient_or_session_heap_live() {
@@ -1076,10 +1137,7 @@ pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: Runt
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc(layout) as *mut RuntimeEnum;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc("enum", layout) as *mut RuntimeEnum;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Enum, size as u32);
         (*ptr).header.reserved = flags;
@@ -1093,12 +1151,14 @@ pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: Runt
 
 /// Get the discriminant of an enum value
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_enum_discriminant(value: RuntimeValue) -> i64 {
     get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).map_or(-1, |p| unsafe { (*p).discriminant as i64 })
 }
 
 /// Get the stable runtime type identifier of an enum value.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_enum_id(value: RuntimeValue) -> i64 {
     get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).map_or(-1, |p| unsafe { (*p).enum_id as i64 })
 }
@@ -1106,8 +1166,10 @@ pub extern "C" fn rt_enum_id(value: RuntimeValue) -> i64 {
 /// Check if an enum value has the expected discriminant
 #[no_mangle]
 pub extern "C" fn rt_enum_check_discriminant(value: RuntimeValue, expected: i64) -> bool {
-    get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum)
-        .is_some_and(|p| unsafe { (*p).discriminant as i64 == expected })
+    get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).is_some_and(|p| unsafe {
+        let disc = (*p).discriminant;
+        disc as i64 == expected || (expected < 0 && disc as i32 as i64 == expected)
+    })
 }
 
 /// Check an enum's runtime identity and discriminant.
@@ -1118,7 +1180,8 @@ pub extern "C" fn rt_enum_check_discriminant(value: RuntimeValue, expected: i64)
 pub extern "C" fn rt_enum_check_variant(value: RuntimeValue, expected_enum_id: i64, expected_discriminant: i64) -> bool {
     get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).is_some_and(|p| unsafe {
         let actual_enum_id = (*p).enum_id as i64;
-        (*p).discriminant as i64 == expected_discriminant
+        let disc = (*p).discriminant;
+        (disc as i64 == expected_discriminant || (expected_discriminant < 0 && disc as i32 as i64 == expected_discriminant))
             && (expected_enum_id == 0 || actual_enum_id == 0 || actual_enum_id == expected_enum_id)
     })
 }
@@ -1126,6 +1189,7 @@ pub extern "C" fn rt_enum_check_variant(value: RuntimeValue, expected_enum_id: i
 /// Unwrap an optional value: if it's a Some enum, return its payload; otherwise return as-is.
 /// Used by the `??` operator's then-branch to unwrap Option values.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_unwrap_or_self(value: RuntimeValue) -> RuntimeValue {
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
         // Only the canonical Option enum uses this compatibility helper.
@@ -1156,6 +1220,7 @@ pub extern "C" fn rt_unwrap_or_self(value: RuntimeValue) -> RuntimeValue {
 /// misread. Twin of `rt_option_float_bits` in src/runtime/runtime_native.c.
 /// seed_jit_explicit_f64_option_some_typed_readers_lose_low_mantissa_bits_2026-11-27
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_option_float_bits(value: RuntimeValue) -> i64 {
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
         if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
@@ -1185,12 +1250,19 @@ pub extern "C" fn rt_option_float_bits(value: RuntimeValue) -> i64 {
 /// src/runtime/runtime_native.c.
 /// jit_f64_list_get_some_compare_false_2026-12-09
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_option_float_tagged(value: RuntimeValue) -> RuntimeValue {
+    if value.is_nil() {
+        return RuntimeValue::NIL;
+    }
     if value.is_float() {
         return value;
     }
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
         if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
+            if rt_is_none(value) {
+                return RuntimeValue::NIL;
+            }
             let payload = unsafe { (*p).payload };
             if (unsafe { (*p).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
                 return RuntimeValue::from_float(f64::from_bits(payload.to_raw()));
@@ -1459,6 +1531,65 @@ pub extern "C" fn rt_unwrap_or_value(value: RuntimeValue, default: RuntimeValue)
     value
 }
 
+/// Unwrap the payload of a present `Result.Ok`/`Option.Some`/flat-nullable value
+/// without invoking `closure`. On absent `Option.None`/nil, invoke `closure()`
+/// (0-arg boxed entry: `fn(closure) -> RuntimeValue`). On `Result.Err(e)`,
+/// invoke `closure(e)` (1-arg boxed entry: `fn(closure, err) -> RuntimeValue`).
+/// Mirrors the interpreter's `unwrap_or_else` semantics in
+/// `interpreter_method/special/types.rs` and `interpreter_helpers/method_dispatch.rs`.
+/// Bug: seed_jit_unwrap_or_else_not_found_2026-12-24.
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn rt_unwrap_or_else(value: RuntimeValue, closure: RuntimeValue) -> RuntimeValue {
+    let call_zero = |c: RuntimeValue| -> RuntimeValue {
+        let func_ptr = rt_closure_func_ptr(c);
+        if func_ptr.is_null() {
+            return RuntimeValue::NIL;
+        }
+        let func: extern "C" fn(RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+        func(c)
+    };
+    let call_one = |c: RuntimeValue, arg: RuntimeValue| -> RuntimeValue {
+        let func_ptr = rt_closure_func_ptr(c);
+        if func_ptr.is_null() {
+            return RuntimeValue::NIL;
+        }
+        let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+        func(c, arg)
+    };
+
+    if value.is_nil() {
+        return call_zero(closure);
+    }
+    let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
+        // Bare/flat-nullable present payload (including 0, false, ""): return without calling closure.
+        return value;
+    };
+    let (enum_id, discriminant, payload) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload) };
+
+    if enum_id == OPTION_ENUM_ID {
+        if discriminant == 0 || discriminant == hash_variant_discriminant("Some") {
+            return payload;
+        }
+        if discriminant == 1 || discriminant == hash_variant_discriminant("None") {
+            return call_zero(closure);
+        }
+        return value;
+    }
+
+    if is_result_enum_id(enum_id) {
+        if discriminant == 0 || discriminant == 2405352012 || discriminant == hash_variant_discriminant("Ok") {
+            return payload;
+        }
+        if discriminant == 1 || discriminant == 4200179024 || discriminant == hash_variant_discriminant("Err") {
+            return call_one(closure, payload);
+        }
+    }
+
+    // Arbitrary user enum: preserve the pre-existing "return self" fallback.
+    value
+}
+
 /// Same Ok/Some-payload-or-trap semantics as `rt_unwrap_or_trap`, but for
 /// `.expect(msg)`: on the absent variant, the trap prints the CALLER'S
 /// message (`msg`, a tagged runtime text value) instead of the fixed
@@ -1548,6 +1679,7 @@ pub extern "C" fn rt_try_is_absent(value: RuntimeValue, expected_enum_id: i64, e
 
 /// Get the payload of an enum value
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_enum_payload(value: RuntimeValue) -> RuntimeValue {
     get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).map_or(RuntimeValue::NIL, |p| unsafe { (*p).payload })
 }
@@ -1575,6 +1707,7 @@ pub extern "C" fn rt_enum_payload(value: RuntimeValue) -> RuntimeValue {
 /// which is precisely the old `value.0 == TAG_SPECIAL` clause, so dropping both
 /// raw comparisons loses no real nil encoding.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_is_none(value: RuntimeValue) -> bool {
     if value.is_nil() {
         return true;
@@ -1677,6 +1810,7 @@ pub extern "C" fn rt_is_present(value: RuntimeValue) -> bool {
 /// Map over an Option or Result value, preserving the absent variant.
 /// The closure is a RuntimeValue containing a function pointer (RuntimeClosure).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_option_map(value: RuntimeValue, closure: RuntimeValue) -> RuntimeValue {
     // If None/nil, return as-is
     if rt_is_none(value) {
@@ -1748,10 +1882,7 @@ pub extern "C" fn rt_unique_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeUnique;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("unique", layout) as *mut RuntimeUnique;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Unique, size as u32);
         (*ptr).value = value;
@@ -1869,10 +2000,7 @@ pub extern "C" fn rt_shared_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeShared;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("shared", layout) as *mut RuntimeShared;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Shared, size as u32);
         (*ptr).value = value;
@@ -1996,10 +2124,7 @@ pub extern "C" fn rt_weak_new(shared_value: RuntimeValue, shared_addr: u64) -> R
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeWeak;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("weak", layout) as *mut RuntimeWeak;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Borrow, size as u32);
         (*ptr).shared_addr = shared_addr;
@@ -2116,10 +2241,7 @@ pub extern "C" fn rt_handle_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeHandle;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("handle", layout) as *mut RuntimeHandle;
 
         // Use a simple counter for pool index (in a real impl, this would be from a pool)
         static NEXT_POOL_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);

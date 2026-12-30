@@ -2,8 +2,7 @@
 # before any network transfer. The scheduler owner exclusively holds the root.
 # A missing spool after restart proves this driver did not begin upload.
 use app.io.mod.{dir_create_all, directory_fsync, file_create_exclusive,
-    file_exists, file_fsync, file_read_regular_no_follow_bounded,
-    file_is_regular_no_follow, file_size_raw, file_read}
+    file_exists, file_fsync, file_read_regular_no_follow_bounded}
 use app.build.scheduler.owner.{SchedulerOwnerV1}
 use app.build.scheduler.ledger.{SchedulerAttemptV1, SchedulerLedgerV1}
 use app.build.scheduler.planner.{scheduler_action_digest_valid_v1}
@@ -133,10 +132,9 @@ fn parent_build_intent_matches_attempt_v1(owner: SchedulerOwnerV1,
     val path = _parent_intent_path_v1(owner, attempt.attempt_id)
     val expected = _parent_intent_wire_v1(attempt.action_digest,
         attempt.attempt_id, attempt.worker_id)
-    # The journal/requests root is private to the exclusive owner. Bound size
-    # and reject a symlink leaf before reading the exact durable marker.
-    file_is_regular_no_follow(path) and file_size_raw(path) == expected.len() and
-        file_read(path) == expected
+    # Single bounded no-follow read avoids a stat/size/read race.
+    val read = file_read_regular_no_follow_bounded(path, expected.len() + 1)
+    read.is_ok() and read.unwrap() == expected
 
 fn _parent_spool_active_v1(owner: SchedulerOwnerV1,
         request: BuildWorkerRequestV1) -> bool:
@@ -170,10 +168,8 @@ fn _recover_parent_build_request_mode_v1(owner: SchedulerOwnerV1,
     if owner.lock_handle < 0 or owner.error != "" or owner.state.error != "" or
        attempt_id == "" or attempt_id.len() > 128:
         return BuildParentRequestRecoveryV1(false, "owner-or-id-invalid", nil, "")
-    for c in attempt_id.chars():
-        if not ((c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or
-               (c >= "0" and c <= "9") or c == "_" or c == "-" or c == "."):
-            return BuildParentRequestRecoveryV1(false, "attempt-id-invalid", nil, "")
+    if not _parent_intent_token_v1(attempt_id):
+        return BuildParentRequestRecoveryV1(false, "attempt-id-invalid", nil, "")
     val read = file_read_regular_no_follow_bounded(
         _parent_request_path_v1(owner, attempt_id),
         BUILD_WORKER_REQUEST_MAX_BYTES_V1)

@@ -500,8 +500,9 @@ fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32
     if not _adv_overflow_map.has(key):
         _adv_overflow_count = _adv_overflow_count + 1
     _adv_overflow_map[key] = advance
-use std.nogc_sync_mut.sffi.spl_fonts.{FontRasterizer, LayoutGlyph, SubpixelGlyphBitmap}
-use std.common.encoding.sfnt.{font_unmanaged_identity_face_spec, font_face_spec_path, font_face_spec_index, sfnt_face_blob}
+use std.nogc_sync_mut.sffi.spl_fonts.{FontFaceBytes, FontRasterizer, LayoutGlyph, SubpixelGlyphBitmap}
+use std.common.encoding.sfnt.{font_unmanaged_identity_face_spec, font_face_spec_path, font_face_spec_index, font_face_spec_weight, sfnt_face_blob}
+use std.common.encoding.sfnt_instance.{sfnt_face_spec_bytes}
 use std.nogc_sync_mut.text_layout.font_provider.{
     browser_font_dylib_candidates,
     browser_serif_font_candidates,
@@ -532,7 +533,7 @@ use std.nogc_sync_mut.text_layout.font_vector_data.{vf_glyph_commands, vf_glyph_
 use std.nogc_sync_mut.text_layout.font_advance_layout.{font_batch_apply_advances, font_batch_center_marks, font_text_has_cluster_extend}
 use std.nogc_sync_mut.io.font_sffi.{font_face_ascent, free_font, font_face_identity, font_face_is_live, load_font}
 use std.nogc_sync_mut.sffi.io.{file_read_bytes, file_exists, file_size}
-use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.env_ops.{env_get, host_is_simpleos}
 use std.nogc_sync_mut.io.time_ops.{time_now_micros}
 # Glyph iteration is by CODEPOINT. `text.len()` is a UTF-8 BYTE count while
 # `char_code_at(i)` is CODEPOINT indexed, so `while ci < content.len()` walked
@@ -543,7 +544,7 @@ use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len, codepoin
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
 use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_glyph_outline_unhinted, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, sfnt_hinted_gray_4x4_raster, SfntLcdGlyph, SfntLcdOutline}
 use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into, sfnt_glyf_measure_codepoint_advances_kerned, sfnt_glyph_band_intercepts_milli, sfnt_blob_covers_codepoints}
-use std.common.encoding.font_registry.{FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, selected_font_asset_candidates, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_identity, selected_font_asset_local_path_for_identity, selected_font_language_ranks, selected_font_simple_tuple_accepted}
+use std.common.encoding.font_registry.{selected_font_asset_normal_identity, selected_font_identity_is_asset, FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, selected_font_asset_candidates, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_identity, selected_font_asset_local_path_for_identity, selected_font_language_ranks, selected_font_simple_tuple_accepted}
 use std.nogc_sync_mut.encoding.font_registry_io.{register_selected_font_fixture, selected_font_asset_candidate_for_path, selected_font_asset_identity_for_path, selected_font_asset_physical_path, validate_selected_font_asset_host}
 use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_milli_px, sfnt_kern_face_pair_size_milli_px, sfnt_blob_line_metric_units, sfnt_blob_win_line_metric_units, sfnt_line_metric_units_normal_line_height_px, sfnt_line_metric_units_ascent_descent_px, sfnt_line_metric_units_normal_line_height_milli_px, sfnt_line_metric_units_ascent_descent_milli_px, sfnt_line_metric_units_ascent_descent_device_px}
 use std.common.encoding.utf8.{text_codepoints}
@@ -562,8 +563,9 @@ use std.skia.feature.glyph.ot_parser.{OtFont, parse_offset_table}
 use std.skia.feature.shaper.font_fallback.{fallback_chain_new}
 use std.skia.feature.shaper.shaper.{shaped_run_to_font_glyph_run, shaper_face_blob_sha256_hex_cached, shaper_new, shaper_shape_with_language, shaper_with_ot_face_blob_hex, shaper_with_registered_ot_font}
 use std.skia.feature.shaper.script_detect.{Script, script_of}
+use std.nogc_sync_mut.text_layout.ui_symbol_glyph.{ui_symbol_is, ui_symbol_advance_milli, ui_symbol_glyph}
 export use std.nogc_sync_mut.text_layout.font_types.{
-    CachedGlyph, FontCacheStats, FontGlyphRun, FontTextPayload, FontRenderQuad, FontRenderBatch,
+    CachedGlyph, FontCacheStats, FontGlyphRun, FontTextPayload, FontRenderQuad, FontRenderBatch, FontAtlasPixels, font_atlas_pixel_count, font_atlas_pixel_at,
     FontRenderConfig, FontExecutionPolicy, font_execution_plan, font_execution_plan_into, font_render_category_name,
     font_render_config_normalize, font_render_config_default_for_size,
     font_render_config_identity, font_render_config_identity_sizeless, font_render_config_valid,
@@ -664,6 +666,12 @@ var _resolved_font_metric_misses: i64 = 0
 val GLYPH_RASTER_CACHE_LIMIT: i64 = 4096
 # LCD glyphs rasterised at a non-zero quarter-pixel phase, keyed
 # "{atlas font identity}|{face generation}|{codepoint}|{size}|{phase}".
+# Dropped whole at LCD_PHASE_GLYPH_LIMIT entries, together with the slot hints:
+# window titles bring any characters, in any number of sizes.
+val LCD_PHASE_GLYPH_LIMIT: i64 = 4096
+# Literal initializer avoids [E-IMPORT-UNLISTED] when callers selectively import font_renderer.{...}.
+var _lcd_phase_glyph_limit: i64 = 4096
+var _lcd_phase_evictions: i64 = 0
 var _lcd_phase_glyphs: Dict<text, CachedGlyph> = {}
 # Last atlas slot of each phase cell, same keys. A hint only: every read is
 # checked against the slot's identity before use (see _lcd_phase_atlas_index).
@@ -685,6 +693,28 @@ var _glyph_raster_values: [CachedGlyph] = []
 var _glyph_raster_cursor: i64 = 0
 var _glyph_raster_hits: i64 = 0
 var _glyph_raster_misses: i64 = 0
+
+# Makes room before a phase cell is added.
+fn _lcd_phase_make_room():
+    if _lcd_phase_glyphs.len() >= _lcd_phase_glyph_limit:
+        _lcd_phase_glyphs = {}
+        _lcd_phase_atlas_slots = {}
+        _lcd_phase_evictions = _lcd_phase_evictions + 1
+
+# reason: a cache entry count for tests and heap reports
+# @allow(primitive_api)
+pub fn lcd_phase_glyph_count() -> i64:
+    _lcd_phase_glyphs.len()
+
+# Empties the phase cells and sets their limit; 0 restores the normal one.
+# reason: test-only entry-count limit override for quarter-pixel phase cache
+# @allow(primitive_api)
+pub fn _lcd_phase_glyph_limit_for_test(limit: i64):
+    if _lcd_phase_glyphs.len() > 0:
+        _lcd_phase_evictions = _lcd_phase_evictions + 1
+    _lcd_phase_glyphs = {}
+    _lcd_phase_atlas_slots = {}
+    _lcd_phase_glyph_limit = if limit > 0: limit else: LCD_PHASE_GLYPH_LIMIT
 
 fn glyph_raster_cache_hits() -> i64:
     _glyph_raster_hits
@@ -864,7 +894,7 @@ fn _resolved_font_metric_store(key: text, metrics: ResolvedFontMetrics):
 # FLATTENED (2026-07-30, see doc/08_tracking/bug/
 # font_renderer_cache_nested_aggregate_loss_2026-07-27.md): this cache used to
 # store a whole `FontRenderer` BY VALUE in `[FontRenderer]`. `FontRenderer`
-# nests `ttf_rasterizer: FontRasterizer?` -> `selected_blob: [u8]`, and that
+# nests `ttf_rasterizer: FontRasterizer?` -> its font bytes, and that
 # nested aggregate did NOT survive the module-global store/read-back on the
 # cranelift native lane — measured has_ttf=0 on 74/74 observed cache hits
 # (117/118 metric resolves overall). The array itself persisted and was hit;
@@ -904,7 +934,7 @@ fn _browser_default_font_live_store(cache_key: text, renderer: FontRenderer):
     _browser_default_font_live_keys = _browser_default_font_live_keys.push(cache_key)
     _browser_default_font_live_faces = _browser_default_font_live_faces.push(renderer)
 var _registered_selected_font_paths: [text] = []
-var _registered_selected_font_blobs: [[u8]] = []
+var _registered_selected_font_faces: [FontFaceBytes] = []
 var _browser_default_font_lock: Mutex? = None
 
 fn _browser_default_font_lock_acquire() -> Mutex:
@@ -934,16 +964,6 @@ fn _browser_default_font_cache_key(family: text) -> text:
     if candidates.len() == 0:
         return ""
     candidates[0]
-
-# The bytes of one selected face. A class, so a face switch moves a
-# REFERENCE: storing a `[u8]` into a field is a whole-array copy under the
-# seed JIT (410 KB per switch for Liberation Sans, never freed). Read the
-# bytes in argument position (`self.selected_outline.bytes`); binding them to
-# a `val` copies them too. The bytes are never written after construction,
-# so the unmanaged-face memo, the renderer and its rasterizer share them.
-# bug=web_font_face_switch_copies_blob_per_switch_2026-12-01
-class FontFaceBytes:
-    bytes: [u8]
 
 # Per-face memo of validated UNMANAGED face bytes, keyed by the `path#face`
 # spec and stamped with the file's size. A page that interleaves
@@ -993,7 +1013,7 @@ fn _unmanaged_face_load(ttf_path: text) -> FontFaceBytes:
     val loaded = FontRasterizer.load_unmanaged(ttf_path)
     if loaded.loaded_generation <= 0:
         return FontFaceBytes(bytes: [])
-    val face = FontFaceBytes(bytes: loaded.selected_blob)
+    val face = loaded.face
     if size <= 0:
         return face
     val store_lock = _browser_default_font_lock_acquire()
@@ -1058,7 +1078,7 @@ fn _managed_face_load(ttf_path: text) -> FontFaceBytes:
     val loaded = FontRasterizer.load_selected(ttf_path)
     if loaded.loaded_generation <= 0:
         return FontFaceBytes(bytes: [])
-    val face = FontFaceBytes(bytes: loaded.selected_blob)
+    val face = loaded.face
     val store_lock = _browser_default_font_lock_acquire()
     var keys: [text] = []
     var faces: [FontFaceBytes] = []
@@ -1077,17 +1097,90 @@ fn _managed_face_load(ttf_path: text) -> FontFaceBytes:
     _browser_default_font_lock_release(store_lock)
     face
 
-fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
+# Shared FontFaceBytes lookup: returning the class holder avoids copying the
+# whole font `[u8]` buffer on every lookup in compiled code (see FontFaceBytes
+# above).
+fn _registered_selected_font_face(path: text) -> (FontFaceBytes, bool):
     val active_lock = _browser_default_font_lock_acquire()
     var index: i64 = 0
     while index < _registered_selected_font_paths.len():
         if _registered_selected_font_paths[index] == path:
-            val blob = _registered_selected_font_blobs[index]
+            val face = _registered_selected_font_faces[index]
             _browser_default_font_lock_release(active_lock)
-            return (blob, true)
+            return (face, true)
         index = index + 1
     _browser_default_font_lock_release(active_lock)
+    if font_face_spec_weight(path) > 0:
+        return _registered_font_face_at_weight(path)
+    (FontFaceBytes(bytes: []), false)
+
+# Weights made from registered bytes and kept: nothing is freed on SimpleOS, so
+# there are at most this many. A further weight takes the nearest one made.
+val REGISTERED_FONT_WEIGHT_MAX: i64 = 4
+var _registered_font_weight_count: i64 = 0
+var _registered_font_weight_full_told: bool = false
+
+# A weight of a registered file is made once and registered under its own spec.
+# The bytes need no digest check: they come from bytes that passed it.
+fn _registered_font_face_at_weight(spec: text) -> (FontFaceBytes, bool):
+    val base = font_face_spec_path(spec)
+    val file = _registered_selected_font_face(base)
+    if not file.1:
+        return (FontFaceBytes(bytes: []), false)
+    if _registered_font_weight_count >= REGISTERED_FONT_WEIGHT_MAX:
+        val nearest = _registered_font_nearest_weight(base, font_face_spec_weight(spec))
+        if not _registered_font_weight_full_told:
+            _registered_font_weight_full_told = true
+            print("[font] " + spec + ": no room for another weight, using " + (if nearest == "": "the default" else: nearest))
+        if nearest == "":
+            return file
+        return _registered_selected_font_face(nearest)
+    val face = FontFaceBytes(bytes: sfnt_face_spec_bytes(file.0.bytes, spec))
+    val active_lock = _browser_default_font_lock_acquire()
+    # Another thread may have made the same weight meanwhile.
+    var known = false
+    for path in _registered_selected_font_paths:
+        if path == spec: known = true
+    if not known:
+        _registered_font_weight_count = _registered_font_weight_count + 1
+        _registered_selected_font_paths = _registered_selected_font_paths.push(spec)
+        _registered_selected_font_faces = _registered_selected_font_faces.push(face)
+    _browser_default_font_lock_release(active_lock)
+    (face, true)
+
+# The registered spec of `base` whose weight is nearest, the lighter of two; ""
+# when no weight of that file was made.
+fn _registered_font_nearest_weight(base: text, weight: i64) -> text:
+    var best = ""
+    var best_gap: i64 = 1000000
+    val active_lock = _browser_default_font_lock_acquire()
+    for path in _registered_selected_font_paths:
+        val made = font_face_spec_weight(path)
+        if made > 0 and font_face_spec_path(path) == base:
+            val gap = if made > weight: (made - weight) * 2 + 1 else: (weight - made) * 2
+            if gap < best_gap:
+                best_gap = gap
+                best = path
+    _browser_default_font_lock_release(active_lock)
+    best
+
+fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
+    val found = _registered_selected_font_face(path)
+    if found.1:
+        return (found.0.bytes, true)
     ([], false)
+
+# The bytes registered for a face spec, empty when it was never registered.
+# reason: the browser painter keeps faces by spec and parses the raw file bytes.
+@allow(primitive_api)
+pub fn font_renderer_registered_face_bytes(spec: text) -> [u8]:
+    val registered = _registered_selected_font_bytes(spec)
+    registered.0
+
+# reason: part of the key of anything kept that was measured with these faces.
+@allow(primitive_api)
+pub fn font_renderer_registered_face_count() -> i64:
+    _registered_selected_font_paths.len()
 
 # reason: exposes registered-bytes-only runtime mode predicate across text_layout facade.
 # @allow(primitive_api)
@@ -1134,7 +1227,9 @@ pub fn font_renderer_use_registered_selected_bytes_only():
 fn _font_renderer_reset_registered_selected_bytes_for_test():
     """Reset process-global registered face state between unit scenarios."""
     _registered_selected_font_paths = []
-    _registered_selected_font_blobs = []
+    _registered_selected_font_faces = []
+    _registered_font_weight_count = 0
+    _registered_font_weight_full_told = false
     _registered_selected_fonts_only = false
     _last_selected_registration_reason = ""
     clear_registered_selected_font_fixtures()
@@ -1161,7 +1256,8 @@ fn font_renderer_register_selected_bytes(path: text, blob: [u8]) -> bool:
     # baremetal (cr2=0x0 class, 2026-07-18); "" doubles as the unmanaged gate.
     _last_selected_registration_reason = ""
     val expected_identity: text = selected_font_asset_identity_for_path(path)
-    if expected_identity == "":
+    # Only whole pinned files are registered; their weights are made from them.
+    if expected_identity == "" or font_face_spec_weight(path) > 0:
         _last_selected_registration_reason = "unmanaged"
         return false
     var renderer = FontRenderer.new()
@@ -1180,15 +1276,16 @@ fn font_renderer_register_selected_bytes(path: text, blob: [u8]) -> bool:
         _last_selected_registration_reason = "identity"
         return false
     val active_lock = _browser_default_font_lock_acquire()
+    val face = FontFaceBytes(bytes: blob)
     var existing_index: i64 = 0
     while existing_index < _registered_selected_font_paths.len():
         if _registered_selected_font_paths[existing_index] == path:
-            _registered_selected_font_blobs[existing_index] = blob
+            _registered_selected_font_faces[existing_index] = face
             _browser_default_font_lock_release(active_lock)
             return true
         existing_index = existing_index + 1
     _registered_selected_font_paths = _registered_selected_font_paths.push(path)
-    _registered_selected_font_blobs = _registered_selected_font_blobs.push(blob)
+    _registered_selected_font_faces = _registered_selected_font_faces.push(face)
     _browser_default_font_lock_release(active_lock)
     true
 
@@ -1210,11 +1307,10 @@ fn _browser_default_font_rebuild_from_path(font_path: text) -> (FontRenderer, bo
     `_browser_default_font_load_with_path` used the first time this path was
     resolved: registered bytes first, then (unless registered-bytes-only is
     active) the runtime/dlopen TTF loader."""
-    val registered = _registered_selected_font_bytes(font_path)
-    val registered_blob = registered.0
-    if registered.1 and registered_blob.len() > 0:
+    val registered = _registered_selected_font_face(font_path)
+    if registered.1 and registered.0.bytes.len() > 0:
         var renderer = FontRenderer.new()
-        if renderer.try_load_selected_bytes(font_path, registered_blob):
+        if renderer._try_load_selected_face(font_path, registered.0):
             return (renderer, true)
     if not font_renderer_registered_selected_bytes_only():
         var renderer = FontRenderer.new()
@@ -1230,12 +1326,10 @@ fn _browser_default_font_load_with_path(family: text) -> (FontRenderer, text, bo
     val registered_only = font_renderer_registered_selected_bytes_only()
     val candidates = browser_font_candidates_for_family(family)
     for font_path in candidates:
-        val registered = _registered_selected_font_bytes(font_path)
-        val registered_blob = registered.0
-        val has_registered_blob = registered_blob.len() > 0
-        if has_registered_blob:
+        val registered = _registered_selected_font_face(font_path)
+        if registered.1 and registered.0.bytes.len() > 0:
             var renderer = FontRenderer.new()
-            if renderer.try_load_selected_bytes(font_path, registered_blob):
+            if renderer._try_load_selected_face(font_path, registered.0):
                 return (renderer, font_path, true)
         if not registered_only:
             var renderer = FontRenderer.new()
@@ -1614,67 +1708,28 @@ class GlyphCache:
 # producer still holds but the consumer has dropped repacks in full too.
 pub val FONT_ATLAS_PARK_MAX: i64 = 11
 
-# The resident pixel buffer of one atlas owner (the active one, or a parked
-# one inside its FontAtlasPark). A class, so a face switch moves a REFERENCE:
-# `self.atlas_pixels = park.pixels` was a field-to-field array store, which
-# the seed JIT lowers to a whole-array `rt_array_copy` (4 MB, 0.6-1.7 ms per
-# switch, and the replaced value was never released).
-# bug=font_atlas_restore_copies_atlas_per_face_switch_2026-12-01
-# A buffer belongs to exactly one owner at a time: parking hands the holder
-# to the park and the active owner then takes a new holder (`_reset_font_atlas`)
-# or the restored one; the restored park leaves the list.
-class FontAtlasPixels:
-    pixels: [u32]
+# SimpleOS runs on a bump heap that never frees, and every parked owner keeps a
+# full 8 MiB atlas (FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT u32 slots), so 11 parks
+# + 1 active cost up to 96 MiB of the 512 MiB x86_64 heap
+# (simpleos_x86_64_font_atlas_park_8mib_per_owner_2026-12-22). Keep only a few
+# there; an evicted owner re-rasterises on return. Eviction only drops the
+# park's reference: a staged FontRenderBatch that still holds that atlas keeps
+# it alive, nothing is freed or zeroed in place.
+pub val FONT_ATLAS_PARK_MAX_BUMP_HEAP: i64 = 2
 
-    # Writes one glyph's rows at (x, y). The rows are written into the buffer
-    # taken off `self.pixels` HERE: the same take-off through the renderer's
-    # nested place (`self.atlas_live.pixels`) copied the 4 MB atlas per glyph
-    # under the JIT. Each row is built in a local line and written as one
-    # span (an element store per pixel into the field was ~9 us a pixel on
-    # the interpreter lane: 0.8 s of the 4x css-layout text paint).
-    # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
-    # Returns the nonzero gray-sample count when `_VEC_ATLAS_PROBE` is set.
-    me write_glyph_rows(gray: [u8], subpixels: [u8], lcd: bool, gw: i64, gh: i64, x: i32, y: i32) -> i64:
-        var _probe_glyph_nz: i64 = 0
-        var atlas = self.pixels
-        self.pixels = []
-        var line: [u32] = [0u32; gw]
-        val gray_words = _gray_atlas_word_table()
-        var row: i64 = 0
-        while row < gh:
-            var col: i64 = 0
-            val base = row * gw
-            # The mode tests sit outside the pixel loop (a branch per pixel is
-            # a measurable share of a cold cell on the interpreter lane).
-            if lcd:
-                while col < gw:
-                    val sub = (base + col) * 3
-                    line[col] = (gray[base + col].to_u32() << 24) | (subpixels[sub].to_u32() << 16) |
-                        (subpixels[sub + 1].to_u32() << 8) | subpixels[sub + 2].to_u32()
-                    col = col + 1
-            else:
-                # Four pixels a step: the loop test and the increment were a
-                # third of this per-pixel table read on the interpreter lane.
-                val gw4 = gw - 3
-                while col < gw4:
-                    line[col] = gray_words[gray[base + col] as i64]
-                    line[col + 1] = gray_words[gray[base + col + 1] as i64]
-                    line[col + 2] = gray_words[gray[base + col + 2] as i64]
-                    line[col + 3] = gray_words[gray[base + col + 3] as i64]
-                    col = col + 4
-                while col < gw:
-                    line[col] = gray_words[gray[base + col] as i64]
-                    col = col + 1
-            if _VEC_ATLAS_PROBE:
-                var pc: i64 = 0
-                while pc < gw:
-                    if gray[base + pc] > 0u8:
-                        _probe_glyph_nz = _probe_glyph_nz + 1
-                    pc = pc + 1
-            atlas.write_span(line, (y.to_i64() + row) * FONT_ATLAS_WIDTH.to_i64() + x.to_i64(), 0, gw)
-            row = row + 1
-        self.pixels = atlas
-        _probe_glyph_nz
+# reason: a park count, the same i64 as FONT_ATLAS_PARK_MAX
+# @allow(primitive_api)
+pub fn font_atlas_park_max() -> i64:
+    val base = if host_is_simpleos(): FONT_ATLAS_PARK_MAX_BUMP_HEAP else: FONT_ATLAS_PARK_MAX
+    val raw = env_get("SIMPLE_FONT_ATLAS_PARK_MAX") ?? ""
+    if raw == "":
+        return base
+    val parsed = raw.parse_i64() ?? base
+    if parsed <= 0:
+        return 0
+    if parsed > FONT_ATLAS_PARK_MAX:
+        return FONT_ATLAS_PARK_MAX
+    parsed
 
 class FontAtlasPark:
     key: text
@@ -1782,6 +1837,11 @@ class FontRenderer:
     # the wipe, i.e. to the previous behaviour.
     atlas_parks: [FontAtlasPark] = []
     active_render_config_identity: text = ""
+    # The config `_config_identity` answered last, field by field, and its answer.
+    identity_memo_fields: [text] = []
+    identity_memo_size: i32 = 0
+    identity_memo_policy: FontExecutionPolicy = FontExecutionPolicy.Suggested
+    identity_memo: text = ""
     # LCD subpixel glyphs (Chrome/Skia LCD16 parity) for sizes up to
     # FONT_LCD_MAX_SIZE_PX. Off by default: only a consumer that composites
     # per channel (Engine2D's CPU lane via `set_lcd_text`) turns it on. An
@@ -1970,12 +2030,10 @@ class FontRenderer:
         val registered_only = font_renderer_registered_selected_bytes_only()
         val candidates = browser_font_candidates_for_family(family)
         for font_path in candidates:
-            val registered = _registered_selected_font_bytes(font_path)
-            val registered_blob = registered.0
-            val has_registered_blob = registered_blob.len() > 0
-            if has_registered_blob:
+            val registered = _registered_selected_font_face(font_path)
+            if registered.1 and registered.0.bytes.len() > 0:
                 var renderer = FontRenderer.new()
-                if renderer.try_load_selected_bytes(font_path, registered_blob):
+                if renderer._try_load_selected_face(font_path, registered.0):
                     return renderer
             if not registered_only:
                 var renderer = FontRenderer.new()
@@ -2022,7 +2080,7 @@ class FontRenderer:
         val rasterizer = FontRasterizer.load(dylib_path, ttf_path)
         val installed = self._try_install_ttf(rasterizer)
         if installed:
-            self.selected_outline = FontFaceBytes(bytes: rasterizer.selected_blob)
+            self.selected_outline = rasterizer.face
         installed
 
     me try_load_runtime_ttf(ttf_path: text) -> bool:
@@ -2035,7 +2093,7 @@ class FontRenderer:
         # The memo's holder becomes `selected_outline` and the rasterizer is
         # built over the same bytes, so a switch back copies no face byte.
         val managed = _managed_face_load(ttf_path)
-        if managed.bytes.len() > 0 and self._try_install_ttf(FontRasterizer.selected_face(ttf_path, managed.bytes)):
+        if managed.bytes.len() > 0 and self._try_install_ttf(FontRasterizer.selected_face(ttf_path, managed)):
             self.selected_outline = managed
             return true
         # The managed lane above answers `invalid()` for every path the pinned
@@ -2049,12 +2107,29 @@ class FontRenderer:
         val unmanaged = _unmanaged_face_load(ttf_path)
         if unmanaged.bytes.len() == 0:
             return false
-        val unmanaged_installed = self._try_install_ttf(FontRasterizer.unmanaged_face(ttf_path, unmanaged.bytes))
+        val unmanaged_installed = self._try_install_ttf(FontRasterizer.unmanaged_face(ttf_path, unmanaged))
         if unmanaged_installed:
             self.selected_outline = unmanaged
         unmanaged_installed
 
+    # Shares the already-validated `FontFaceBytes` holder without copying the
+    # underlying font byte buffer (`selected_face` checks registry admission
+    # and binds the face directly, mirroring `_managed_face_load`).
+    me _try_load_selected_face(ttf_path: text, face: FontFaceBytes) -> bool:
+        if face.bytes.len() == 0:
+            return false
+        val rasterizer = FontRasterizer.selected_face(ttf_path, face)
+        val installed = self._try_install_ttf(rasterizer)
+        if installed:
+            self.selected_outline = face
+        installed
+
     me try_load_selected_bytes(ttf_path: text, blob: [u8]) -> bool:
+        if font_face_spec_weight(ttf_path) > 0:
+            # A weight has no pinned digest. Only bytes this module made from a
+            # registered file are taken, whatever the caller passes.
+            val made = _registered_selected_font_face(ttf_path)
+            return made.1 and self._try_load_selected_face(ttf_path, made.0)
         val rasterizer = FontRasterizer.load_selected_bytes(ttf_path, blob)
         val installed = self._try_install_ttf(rasterizer)
         if installed:
@@ -2077,8 +2152,8 @@ class FontRenderer:
         val local_path: text = selected_font_asset_local_path_for_identity(identity)
         if local_path == "":
             return false
-        val registered = _registered_selected_font_bytes(local_path)
-        registered.1 and self.try_load_selected_bytes(local_path, registered.0)
+        val registered = _registered_selected_font_face(local_path)
+        registered.1 and self._try_load_selected_face(local_path, registered.0)
 
     me clear_ttf():
         if val Some(rast) = self.ttf_rasterizer:
@@ -2626,11 +2701,13 @@ class FontRenderer:
                         val phase_kind = if phase_gid > 0: SFNT_GLYPH_SELECTOR_INDEX else: SFNT_GLYPH_SELECTOR_CODEPOINT
                         val phase_value = if phase_gid > 0: phase_gid else: cp.to_i64()
                         pg = if gray: self._gray_glyph(phase_kind, phase_value, cp, cell_index, font_size, base, phase, x_milli) else: self._lcd_glyph(phase_kind, phase_value, cp, cell_index, 0, font_size, base, phase, x_milli)
+                        _lcd_phase_make_room()
                         _lcd_phase_glyphs[key] = pg
                     if pg.glyph_index == cell_index:
-                        # A cell built just now has no atlas slot yet: skip the
-                        # whole-atlas scan (O(atlas) per cold cell).
-                        var idx: i32 = if fresh: -1 else: self._lcd_phase_atlas_index(key, pg.glyph_index, cp, font_size)
+                        # A cell built just now has no atlas slot yet unless the
+                        # shared phase cache has previously evicted entries that
+                        # may still reside in this renderer's atlas.
+                        var idx: i32 = if fresh and _lcd_phase_evictions == 0: -1 else: self._lcd_phase_atlas_index(key, pg.glyph_index, cp, font_size)
                         if idx < 0:
                             idx = self._insert_font_atlas_glyph(pg)
                             if idx >= 0:
@@ -2677,8 +2754,15 @@ class FontRenderer:
             if not stepped:
                 self.atlas_owner_sequence = self.atlas_owner_sequence + 1
             self.atlas_unpublished_mutation = false
+            self.staged_atlas_empty = font_atlas_pixel_count(self.atlas_live) == 0
             self.staged_atlas_generation = self.atlas_generation
             self.staged_atlas_owner_sequence = self.atlas_owner_sequence
+            # The atlas is allocated by the first cell inserted. When a run
+            # defers all of its cells (`lcd_defer_cells`), that is after
+            # `_stage_batch` noted an empty atlas, and the first text of a
+            # fresh renderer was refused as "transparent-atlas"
+            # (bug=simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22).
+            self.staged_atlas_empty = self.atlas_live.pixels.len() == 0
             var dirty = self.staged_dirty_rects
             for d in inserted:
                 dirty.push(d)
@@ -2732,8 +2816,25 @@ class FontRenderer:
         self.staged_quads = quads
         resolved
 
+    # `font_render_config_identity`, which builds some thirty texts. Every text
+    # run asks twice, nearly always for the config of the run before.
+    me _config_identity(config: FontRenderConfig) -> text:
+        val f = self.identity_memo_fields
+        if (f.len() == 10 and config.size == self.identity_memo_size and config.execution_policy == self.identity_memo_policy and
+            f[0] == config.family and f[1] == config.category and f[2] == config.language and f[3] == config.script and
+            f[4] == config.weight and f[5] == config.style and f[6] == config.hinting and f[7] == config.antialiasing and
+            f[8] == config.atlas_policy and f[9] == config.execution_target):
+            return self.identity_memo
+        self.identity_memo_fields = [
+            config.family, config.category, config.language, config.script, config.weight,
+            config.style, config.hinting, config.antialiasing, config.atlas_policy, config.execution_target]
+        self.identity_memo_size = config.size
+        self.identity_memo_policy = config.execution_policy
+        self.identity_memo = font_render_config_identity(config)
+        self.identity_memo
+
     me _activate_render_config(config: FontRenderConfig):
-        val identity = font_render_config_identity(config)
+        val identity = self._config_identity(config)
         if identity != self.active_render_config_identity:
             var cache = self.cache
             cache.sync_render_config_identity(identity)
@@ -2763,7 +2864,7 @@ class FontRenderer:
         self.staged_atlas_generation = batch.atlas_generation
         self.staged_atlas_owner_generation = batch.atlas_owner_generation
         self.staged_atlas_owner_sequence = if self.atlas_unpublished_mutation: -1 else: self.atlas_owner_sequence
-        self.staged_atlas_empty = batch.atlas_pixels.len() == 0
+        self.staged_atlas_empty = font_atlas_pixel_count(batch.atlas) == 0
         # Reject a zero-glyph or all-zero-area payload with a NAMED reason
         # instead of storing a zero-length payload that a backend would then
         # be asked to draw.
@@ -2856,7 +2957,7 @@ class FontRenderer:
             width: self.atlas_widths[atlas_index], height: self.atlas_heights[atlas_index],
             atlas_x: self.atlas_xs[atlas_index], atlas_y: self.atlas_ys[atlas_index],
             color: q.color)
-        self._stage_batch_with_config(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: self.atlas_font_identity, face_generation: self.atlas_face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [quad], atlas_generation: self.atlas_generation, dirty_rects: [quad]), self.tile_plan_config_list[0])
+        self._stage_batch_with_config(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: self.atlas_font_identity, face_generation: self.atlas_face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [quad], atlas_generation: self.atlas_generation, dirty_rects: [quad]), self.tile_plan_config_list[0])
         self.staged_quads.len() == 1
 
     me clear_atlas_tile():
@@ -2948,7 +3049,7 @@ class FontRenderer:
     # Config-derived overrides, applied exactly as _font_render_batch_with_config
     # used to apply them on the way out.
     me _apply_staged_config(config: FontRenderConfig):
-        self.staged_render_config_identity = font_render_config_identity(config)
+        self.staged_render_config_identity = self._config_identity(config)
         self.staged_execution_target = font_render_config_normalize(config.execution_target)
         self.staged_execution_policy = config.execution_policy
 
@@ -2963,7 +3064,7 @@ class FontRenderer:
             program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY,
             font_identity: stats.font_identity, face_generation: stats.generation, valid: false,
             atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT,
-            atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation,
+            atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation,
             dirty_rects: []
         ), config)
 
@@ -2972,9 +3073,9 @@ class FontRenderer:
     # (specs, engine3d); the Engine2D present path reads the staged_* fields
     # directly instead and never calls this.
     me staged_batch() -> FontRenderBatch:
-        var atlas: [u32] = []
+        var atlas = FontAtlasPixels(pixels: [])
         if not self.staged_atlas_empty:
-            atlas = self.atlas_live.pixels
+            atlas = self.atlas_live
         FontRenderBatch(
             program_version: self.staged_program_version,
             transform_identity: self.staged_transform_identity,
@@ -2982,7 +3083,7 @@ class FontRenderer:
             face_generation: self.staged_face_generation,
             valid: self.staged_valid,
             atlas_width: self.staged_atlas_width, atlas_height: self.staged_atlas_height,
-            atlas_pixels: atlas, quads: self.staged_quads,
+            atlas: atlas, quads: self.staged_quads,
             atlas_generation: self.staged_atlas_generation,
             dirty_rects: self.staged_dirty_rects,
             atlas_owner_generation: self.staged_atlas_owner_generation,
@@ -2997,15 +3098,16 @@ class FontRenderer:
             return true
         # No selected candidate: this config cannot be served -> false.
         if val Some(candidate) = _font_render_config_candidate(config):
-            val expected_identity = selected_font_asset_identity(candidate)
+            val expected_identity = selected_font_asset_normal_identity(candidate)
             if val Some(active) = self.ttf_rasterizer:
-                if active.cache_identity() == expected_identity:
+                # Any weight of the family: the config names no weight.
+                if selected_font_identity_is_asset(active.cache_identity(), candidate):
                     return true
             if self.try_load_registered_identity(expected_identity):
                 return self.current_font_identity() == expected_identity
             if font_renderer_registered_selected_bytes_only():
                 return false
-            if not self.try_load_runtime_ttf(candidate.local_path):
+            if not self.try_load_runtime_ttf(selected_font_asset_local_path_for_identity(expected_identity)):
                 return false
             return self.current_font_identity() == expected_identity
         false
@@ -3014,7 +3116,7 @@ class FontRenderer:
         if _font_render_config_default_selection(config):
             return true
         if val Some(candidate) = _font_render_config_candidate(config):
-            return font_face_identity(run.face_id, run.face_generation) == selected_font_asset_identity(candidate)
+            return selected_font_identity_is_asset(font_face_identity(run.face_id, run.face_generation), candidate)
         false
 
     me try_enable_browser_serif_default() -> bool:
@@ -3468,6 +3570,11 @@ class FontRenderer:
                             print("[vec-glyph-probe] gwc-post-to_cached cp={codepoint} w={gw} h={gh} pixels_len={gplen}")
                         handled = true
 
+        # A UI symbol the face lacks is drawn as strokes, with no font, as the
+        # raster page painter does (bug=draw_ir_check_mark_placeholder_box_2026-12-23).
+        if not handled and _has_active_rast and not rast_has_glyph and ui_symbol_is(codepoint):
+            glyph = ui_symbol_glyph(codepoint, font_size)
+            handled = true
         if not handled:
             if self.has_ttf():
                 glyph = rasterize_ttf(self.ttf_handle, codepoint, font_size)
@@ -3716,6 +3823,11 @@ class FontRenderer:
             _adv_cache_store(_adv_identity, font_size, codepoint, _gfp_result)
             return _gfp_result
 
+        # Before the cached whole pixel: the symbol's own advance has a fraction.
+        if _adv_identity != "" and ui_symbol_is(codepoint):
+            val _adv_symbol = ui_symbol_advance_milli(font_size)
+            _adv_cache_store(_adv_identity, font_size, codepoint, _adv_symbol)
+            return _adv_symbol
         if _cached_whole_milli >= 0:
             _adv_cache_store(_adv_identity, font_size, codepoint, _cached_whole_milli)
             return _cached_whole_milli
@@ -3991,6 +4103,14 @@ class FontRenderer:
     # -----------------------------------------------------------------------
     # Render text into a pixel buffer (ARGB u32)
     # -----------------------------------------------------------------------
+    # The codepoint to read the face ascent with. The measure answers only for a
+    # glyph the face has, so a run that starts with a drawn UI symbol asks the
+    # space: without an ascent a check mark alone hung from the top of its line.
+    fn _ascent_codepoint(codepoint: i32) -> i64:
+        if ui_symbol_is(codepoint) and not self.selected_face_has_glyph(codepoint):
+            return 32
+        codepoint as i64
+
     me _render_baseline_offset(content_cps: [i64], font_size: i32) -> i32:
         val content_len = content_cps.len()
         if content_len == 0:
@@ -3998,7 +4118,7 @@ class FontRenderer:
         if self.selected_outline.bytes.len() > 0:
             var ascent_meta: [i64] = [0; 20]
             sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT,
-                content_cps[0], font_size.to_i64(), ascent_meta)
+                self._ascent_codepoint(content_cps[0] as i32), font_size.to_i64(), ascent_meta)
             if ascent_meta[7] == 310031 and ascent_meta[17] > 0:
                 return ascent_meta[17].to_i32()
         var baseline: i32 = 0
@@ -4248,7 +4368,10 @@ class FontRenderer:
         FontTextPayload(valid: true, width: width, height: height, offset_x: min_x, offset_y: min_y, pixels: pixels)
 
     me _reset_font_atlas(face_generation: i64, font_identity: text):
-        self.atlas_live = FontAtlasPixels(pixels: [0u32; FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT])
+        # Allocate the 8 MiB backing array lazily on first glyph insertion so
+        # font owners created or switched without packing any glyph do not burn
+        # permanent bump-heap memory on freestanding SimpleOS targets.
+        self.atlas_live = FontAtlasPixels(pixels: [])
         # Only the runs of the atlas wiped here (and of the owner it now
         # starts for); a parked owner's atlas, and so its runs, are intact.
         self._retain_staged_runs(self.atlas_active_park_key, font_atlas_park_key(font_identity, face_generation), -1, false)
@@ -4293,7 +4416,11 @@ class FontRenderer:
                 if park.key != outgoing_key:
                     kept = kept.push(park)
             # Index 0 is least recently used; drop from the front when full.
-            while kept.len() >= FONT_ATLAS_PARK_MAX:
+            val park_max = font_atlas_park_max()
+            if park_max <= 0:
+                self._reset_font_atlas(face_generation, font_identity)
+                return
+            while kept.len() >= park_max:
                 # The evicted owner's atlas is gone, and its runs with it.
                 self._retain_staged_runs(kept[0].key, kept[0].key, -1, false)
                 var tail: [FontAtlasPark] = []
@@ -4407,10 +4534,13 @@ class FontRenderer:
             row_height = 0
         if y + padded_height > FONT_ATLAS_HEIGHT:
             return -1
+        if self.atlas_live.pixels.len() == 0:
+            self.atlas_live = FontAtlasPixels(pixels: [0u32; FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT])
         # An `lcd_a8_gray` cell is written gray: its coverage alone.
         val lcd = not self.lcd_a8_gray and glyph.lcd_pixels.len() == glyph.width.to_i64() * glyph.height.to_i64() * 3
         val _probe_glyph_nz = self.atlas_live.write_glyph_rows(glyph.pixels, glyph.lcd_pixels, lcd,
-            glyph.width.to_i64(), glyph.height.to_i64(), x, y)
+            glyph.width.to_i64(), glyph.height.to_i64(), x, y,
+            _gray_atlas_word_table(), FONT_ATLAS_WIDTH.to_i64(), _VEC_ATLAS_PROBE)
         if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
             _vec_glyph_probe_count = _vec_glyph_probe_count + 1
             print("[vec-glyph-probe] insert cp={glyph.codepoint} w={glyph.width} h={glyph.height} src_pixels_len={glyph.pixels.len()} src_nz={_probe_glyph_nz} ax={x} ay={y}")
@@ -4478,9 +4608,9 @@ class FontRenderer:
             face_generation = active_rasterizer.cache_identity_generation()
             font_identity = active_rasterizer.cache_identity()
         if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         if content == "":
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         if self.atlas_face_generation != face_generation or self.atlas_font_identity != font_identity:
             self._switch_font_atlas(face_generation, font_identity)
         var layout = self.layout_text(content, font_size, 0)
@@ -4554,7 +4684,7 @@ class FontRenderer:
                 ci = ci + 1
         self.text_phase_layout_nonempty = layout.len() > 0
         if layout.len() == 0:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         # Baseline for the fallback layout. The fallback entries carry only a
         # pen x (y = 0), so placing every glyph bitmap at y = 0 TOP-aligned
         # each glyph: "o" hung from the cap line and "," / "." rose to
@@ -4592,7 +4722,7 @@ class FontRenderer:
                     face_ascent = 0
                     var ascent_meta: [i64] = [0; 20]
                     sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT,
-                        fallback_cps[0].to_i64(), font_size.to_i64(), ascent_meta)
+                        self._ascent_codepoint(fallback_cps[0]), font_size.to_i64(), ascent_meta)
                     if ascent_meta[7] == 310031 and ascent_meta[17] > 0:
                         face_ascent = ascent_meta[17].to_i32()
                     if ascent_memoizable and _fallback_ascent_keys.len() < FALLBACK_ASCENT_CACHE_LIMIT:
@@ -4690,7 +4820,7 @@ class FontRenderer:
                     val generation = _next_font_atlas_dependency_generation()
                     if generation == 0:
                         self._reset_font_atlas(face_generation, font_identity)
-                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: 0, dirty_rects: []))
+                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: 0, dirty_rects: []))
                     self.atlas_generation = generation
                     self.atlas_owner_sequence = self.atlas_owner_sequence + 1
                     self.atlas_unpublished_mutation = false
@@ -4706,7 +4836,7 @@ class FontRenderer:
                             _vec_atlas_probe_count = _vec_atlas_probe_count + 1
                             print("[vec-atlas-probe] producer identity-mismatch-reset end_gen={end_generation} face_gen={face_generation} end_id_len={end_identity.len()} font_id_len={font_identity.len()}")
                         self._reset_font_atlas(end_generation, end_identity)
-                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: end_identity, face_generation: end_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: [], quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: end_identity, face_generation: end_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: FontAtlasPixels(pixels: []), quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                 if _VEC_ATLAS_PROBE and _vec_atlas_probe_count < 8:
                     _vec_atlas_probe_count = _vec_atlas_probe_count + 1
                     # GLYPH-FIX-5 (2026-07-19): ROOT CAUSE of the residual
@@ -4741,11 +4871,11 @@ class FontRenderer:
                     else:
                         print("[vec-atlas-probe] producer-empty n_quads=0 overflow={overflow} content_len={content.len()}")
                 self.quad_phase_local_nonempty = quads.len() > 0
-                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
+                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
             self._reset_font_atlas(face_generation, font_identity)
             attempt = attempt + 1
         self.staged_atlas_overflow = true
-        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
 
     me prepare_text_with_advances(content: text, advance_widths: [i32], color: u32, font_size: i32) -> FontRenderBatch:
         self.prepare_text_with_advances_configured(
@@ -4782,15 +4912,23 @@ class FontRenderer:
         # glyph on the interpreter lane) was never drawn.
         # A tile plan (`stage_atlas_tile_plan`) defers nothing: it stages no cells.
         # An A8 run (`lcd_a8`) defers nothing: its cells are not the LCD frame.
-        self.lcd_defer_cells = not self.tile_plan_mode and not self.lcd_a8 and (self._lcd_applies(config.size) or self._gray_applies(config.size))
+        val defer_cells = not self.tile_plan_mode and not self.lcd_a8 and (self._lcd_applies(config.size) or self._gray_applies(config.size))
+        self.lcd_defer_cells = defer_cells
         self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         if self.lcd_defer_cells:
             self.lcd_defer_cells = false
             if not self._lcd_resolve_deferred_cells(config.size):
-                # Atlas full: start it over and stage with every cell up
-                # front, as `_stage_text_active` does on its own overflow.
+                # Atlas full: start over on an empty atlas with deferral kept
+                # so phased/fractional runs do not double-pack unused phase-0
+                # cells; fall back to non-deferred staging only if a cell still
+                # overflows (so `_stage_text_active` sets `staged_atlas_overflow`).
                 self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+                self.lcd_defer_cells = defer_cells
                 self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
+                self.lcd_defer_cells = false
+                if not self._lcd_resolve_deferred_cells(config.size):
+                    self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+                    self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         self._apply_staged_config(config)
         if run_key != "":
             self._keep_staged_run(run_key, advance_widths)
@@ -4835,7 +4973,7 @@ class FontRenderer:
             self.text_phase_layout_nonempty = true
             self.quad_phase_local_nonempty = true
             # A payload `_stage_batch` refuses is staged the long way instead.
-            if self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: kept.quads, atlas_generation: self.atlas_generation, dirty_rects: [])) == 0:
+            if self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: kept.quads, atlas_generation: self.atlas_generation, dirty_rects: [])) == 0:
                 return false
             self._apply_staged_config(config)
             # Touch: taken off the field so the store does not copy the list
@@ -4883,16 +5021,14 @@ class FontRenderer:
         self.staged_run_clock = self.staged_run_clock + 1
         var runs = self.staged_runs
         var used = self.staged_run_used
-        var index = self.staged_run_index
         self.staged_runs = []
         self.staged_run_used = []
-        self.staged_run_index = {}
-        index[key] = runs.len()
+        # In place: a dict taken off its field is copied, every key hashed again.
+        self.staged_run_index[key] = runs.len()
         runs = runs.push(FontStagedRun(key: key, owner: self.atlas_active_park_key, coverage: coverage, advances: advance_widths, quads: self.staged_quads))
         used = used.push(self.staged_run_clock)
         self.staged_runs = runs
         self.staged_run_used = used
-        self.staged_run_index = index
         self.staged_run_coverage = self.staged_run_coverage + coverage
 
     # Evict the least recently used half of the kept runs by count: the
@@ -5093,11 +5229,11 @@ class FontRenderer:
             generation = active.cache_identity_generation()
             identity = active.cache_identity()
         else:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: "", face_generation: 0, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: "", face_generation: 0, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         val lengths_match = payload.glyph_ids.len() == payload.xs.len() and payload.glyph_ids.len() == payload.ys.len() and payload.glyph_ids.len() == payload.clusters.len()
         if (not payload.valid or not lengths_match or payload.glyph_ids.len() == 0 or
             generation <= 0 or identity == "" or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX):
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         var cache = self.cache
         cache.sync_face_identity(generation, identity)
         self.cache = cache
@@ -5111,7 +5247,7 @@ class FontRenderer:
             if ascent_meta[7] == 310031:
                 ascent = ascent_meta[17].to_i32()
         if ascent <= 0:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         val gray_phases = self._gray_applies(font_size)
         val lcd_phases = pen_q4.len() == payload.glyph_ids.len() and (self._lcd_applies(font_size) or gray_phases)
         var attempt = 0
@@ -5123,7 +5259,7 @@ class FontRenderer:
             while i < payload.glyph_ids.len():
                 val raw_gid = payload.glyph_ids[i]
                 if raw_gid == 0u32 or raw_gid > 2147483647u32 or payload.clusters[i] < 0:
-                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                 val glyph_id = raw_gid.to_i32()
                 val glyph = self._selected_glyph_index_cached(generation, glyph_id, font_size)
                 # A glyph with no outline (the space of `مرحبا بالعالم`, the
@@ -5135,7 +5271,7 @@ class FontRenderer:
                     i = i + 1
                     continue
                 if glyph.width <= 0 or glyph.height <= 0:
-                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                 # LCD sizes: the glyph starts on its exact pen to the nearest
                 # quarter px (Skia subpixel positioning), as the plain lane's
                 # `_lcd_apply_pen_phases` does: a whole-px pen plus a phase
@@ -5157,6 +5293,7 @@ class FontRenderer:
                                 cell = hit
                             else:
                                 cell = if gray_phases: self._selected_gray_hinted_glyph(glyph_id, generation, font_size, glyph, phase, cell_cp) else: self._lcd_glyph(SFNT_GLYPH_SELECTOR_INDEX, glyph_id.to_i64(), cell_cp, glyph_id, generation, font_size, glyph, phase)
+                                _lcd_phase_make_room()
                                 _lcd_phase_glyphs[key] = cell
                             if cell.codepoint != cell_cp:
                                 cell = glyph
@@ -5171,7 +5308,7 @@ class FontRenderer:
                 else:
                     val destination = _font_shaped_glyph_destination(pen_x, payload.ys[i], cell, ascent)
                     if not destination.0:
-                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                     val quad = FontRenderQuad(codepoint: -1, byte_offset: -1,
                         dst_x: destination.1, dst_y: destination.2,
                         width: self.atlas_widths[atlas_index], height: self.atlas_heights[atlas_index],
@@ -5185,7 +5322,7 @@ class FontRenderer:
                     val dependency_generation = _next_font_atlas_dependency_generation()
                     if dependency_generation == 0:
                         self._reset_font_atlas(generation, identity)
-                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: 0, dirty_rects: []))
+                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: 0, dirty_rects: []))
                     self.atlas_generation = dependency_generation
                     self.atlas_owner_sequence = self.atlas_owner_sequence + 1
                     self.atlas_unpublished_mutation = false
@@ -5196,11 +5333,11 @@ class FontRenderer:
                     after_identity = active.cache_identity()
                 if after_generation != generation or after_identity != identity:
                     self._reset_font_atlas(after_generation, after_identity)
-                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: after_identity, face_generation: after_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: [], quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
-                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
+                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: after_identity, face_generation: after_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: FontAtlasPixels(pixels: []), quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
             self._reset_font_atlas(generation, identity)
             attempt = attempt + 1
-        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
 
     me prepare_glyph_run(run: FontGlyphRun, color: u32, font_size: i32) -> FontRenderBatch:
         self.prepare_glyph_run_configured(run, color, font_render_config_default_for_size(font_size))
@@ -5227,13 +5364,13 @@ class FontRenderer:
         var cluster_index: i64 = 0
         while cluster_index < run.clusters.len():
             if run.clusters[cluster_index] < 0:
-                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
             cluster_index = cluster_index + 1
         if (not run.valid or font_identity == "" or not font_face_is_live(face_id, run.face_generation) or
             font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX or
             run.glyph_ids.len() != run.xs.len() or run.glyph_ids.len() != run.ys.len() or
             run.glyph_ids.len() != run.clusters.len()):
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         if self.atlas_face_generation != -2:
             # BYPASSES the park: a text->shaped transition wipes the shared
             # shaped atlas even though the text side parked one under
@@ -5252,7 +5389,7 @@ class FontRenderer:
                 self.atlas_font_identity = dependencies
         val ascent = font_face_ascent(face_id, run.face_generation, font_size)
         if ascent <= 0:
-            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
         var attempt = 0
         while attempt < 2:
             var quads: [FontRenderQuad] = []
@@ -5262,7 +5399,7 @@ class FontRenderer:
             while i < run.glyph_ids.len():
                 val raw_gid = run.glyph_ids[i]
                 if raw_gid > 2147483647u32:
-                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                    return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                 val glyph_id = raw_gid.to_i32()
                 val glyph = self.get_glyph_index(face_id, run.face_generation, glyph_id, font_size)
                 if glyph.width > 0 and glyph.height > 0:
@@ -5276,7 +5413,7 @@ class FontRenderer:
                     else:
                         val destination = _font_shaped_glyph_destination(run.xs[i], run.ys[i], glyph, ascent)
                         if not destination.0:
-                            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+                            return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
                         val quad = FontRenderQuad(
                             codepoint: -1, byte_offset: -1, cluster: run.clusters[i],
                             dst_x: destination.1, dst_y: destination.2,
@@ -5293,14 +5430,14 @@ class FontRenderer:
                     val generation = _next_font_atlas_dependency_generation()
                     if generation == 0:
                         self._reset_font_atlas(-2, font_identity)
-                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: 0, dirty_rects: []))
+                        return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: 0, dirty_rects: []))
                     self.atlas_generation = generation
                     self.atlas_owner_sequence = self.atlas_owner_sequence + 1
                     self.atlas_unpublished_mutation = false
-                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
+                return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: quads, atlas_generation: self.atlas_generation, dirty_rects: dirty))
             self._reset_font_atlas(-2, font_identity)
             attempt = attempt + 1
-        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
+        self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas: self.atlas_live, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
 
 class _ResolvedShapedGlyphRun:
     valid: bool
@@ -5547,7 +5684,7 @@ fn _browser_skip_ink_face(family: text, bold: bool, italic: bool) -> text:
             if _browser_skip_ink_blobs.has(candidate):
                 return candidate
             val raw_blob = file_read_bytes(clean_path)
-            val blob = if raw_blob.len() == 0: raw_blob else: sfnt_face_blob(raw_blob, face_idx)
+            val blob = if raw_blob.len() == 0: raw_blob else: sfnt_face_spec_bytes(sfnt_face_blob(raw_blob, face_idx), candidate)
             if blob.len() == 0:
                 return ""
             if _browser_skip_ink_blob_order.len() as i64 >= _BROWSER_SKIP_INK_BLOB_LIMIT:
@@ -5705,7 +5842,7 @@ fn _cached_shaped_font_asset(font_path: text) -> Option<([u8], OtFont)>:
     val parsed = parse_offset_table(blob)
     if parsed == nil:
         return None
-    val ot = parsed.?
+    val ot = parsed.unwrap()
     if _shaped_font_asset_paths.len() < 16:
         _shaped_font_asset_paths.push(font_path)
         _shaped_font_asset_blobs.push(blob)
@@ -5728,20 +5865,17 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
         candidate.local_path
     else:
         selected_font_asset_physical_path(candidate.local_path)
-    var font_blob: [u8] = []
     var parsed: Option<OtFont> = None
     if registered_only:
-        val registered = _registered_selected_font_bytes(candidate.local_path)
+        val registered = _registered_selected_font_face(candidate.local_path)
         if not registered.1:
             return _resolved_font_empty_shaped()
-        font_blob = registered.0
-        parsed = parse_offset_table(font_blob)
+        parsed = parse_offset_table(registered.0.bytes)
         if parsed == nil:
             return _resolved_font_empty_shaped()
     else:
         match _cached_shaped_font_asset(font_path):
             case Some(cached):
-                font_blob = cached.0
                 parsed = Some(cached.1)
             case None:
                 return _resolved_font_empty_shaped()
@@ -5750,7 +5884,7 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
         # Registered bytes were validated against the pinned digest at
         # registration (`_registered_selected_font_bytes` returned true), so the
         # pinned digest names them; see `shaper_with_registered_ot_font`.
-        val shaper = shaper_with_registered_ot_font(shaper_new(fallback_chain_new(font)), parsed.?, candidate.sha256)
+        val shaper = shaper_with_registered_ot_font(shaper_new(fallback_chain_new(font)), parsed.unwrap(), candidate.sha256)
         (shaper_shape_with_language(shaper, codepoints, font, 0.0, 0.0, language), 0, 0)
     else:
         val loaded = load_font(font_path)
@@ -5758,8 +5892,8 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
             return _resolved_font_empty_shaped()
         val face = loaded.unwrap()
         val font = sk_font_new(sk_typeface_from_attached_font(candidate.family, sk_font_style_normal(), font_path, face.handle), font_size.to_f64())
-        val blob_hex = _shaped_face_blob_sha256_hex(font_path, parsed.?.blob, font_face_identity(face.handle, face.generation))
-        val shaper = shaper_with_ot_face_blob_hex(shaper_new(fallback_chain_new(font)), face.handle, parsed.?, blob_hex)
+        val blob_hex = _shaped_face_blob_sha256_hex(font_path, parsed.unwrap().blob, font_face_identity(face.handle, face.generation))
+        val shaper = shaper_with_ot_face_blob_hex(shaper_new(fallback_chain_new(font)), face.handle, parsed.unwrap(), blob_hex)
         val result = (shaper_shape_with_language(shaper, codepoints, font, 0.0, 0.0, language), face.handle, face.generation)
         free_font(face)
         result
@@ -5801,7 +5935,7 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
             valid = false
     val width = (total_advance + 0.5).floor().to_i32()
     val payload = draw_ir_glyph_run_payload(glyph_ids, xs, ys, clusters, valid and width >= 0)
-    _ResolvedShapedGlyphRun(valid: payload.valid, payload: payload, advances: if payload.valid: advances else: [], width: if payload.valid: width else: 0, pens_64: if payload.valid: pens_64 else: [], face_units: if payload.valid: _sfnt_blob_line_metric_units_for_path(font_path, font_blob) else: [])
+    _ResolvedShapedGlyphRun(valid: payload.valid, payload: payload, advances: if payload.valid: advances else: [], width: if payload.valid: width else: 0, pens_64: if payload.valid: pens_64 else: [], face_units: if payload.valid: _sfnt_blob_line_metric_units_for_path(font_path, parsed.unwrap().blob) else: [])
 
 # ---------------------------------------------------------------------------
 # Front memo for resolved font metrics.
@@ -6082,8 +6216,56 @@ fn _resolved_font_front_reset():
     _resolved_font_front_hits = 0
     _resolved_font_front_misses = 0
 
+# The refusal of a registered-bytes-only consumer that registered no face at
+# all (a kernel whose disk carries no fonts), kept per (family, language): the
+# answer cannot depend on the text or its size until a face is registered, and
+# from then on it is not read. Building it anew cost ~2.8 kB per text per frame
+# on a heap that never gets it back.
+val NO_FACE_METRICS_LIMIT: i64 = 64
+var _no_face_metrics_languages: [text] = []
+var _no_face_metrics_families: [text] = []
+var _no_face_metrics_values: [ResolvedFontMetrics] = []
+
+# Slot of the kept refusal, or -1. Only ASCII text: a complex script changes
+# the family and `shaping_required`.
+fn _no_face_metrics_slot(family: text, content: text, font_size: i32, language: text) -> i64:
+    if not _registered_selected_fonts_only or _registered_selected_font_paths.len() > 0:
+        return -1
+    if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
+        return -1
+    var slot: i64 = 0
+    val kept = _no_face_metrics_values.len()
+    while slot < kept:  # cpu-lane-loop-ok: at most NO_FACE_METRICS_LIMIT kept refusals
+        if _no_face_metrics_families[slot] == family and _no_face_metrics_languages[slot] == language:
+            break
+        slot = slot + 1
+    if slot == kept or not _ascii_bytes_only(content): -1 else: slot
+
+fn _ascii_bytes_only(content: text) -> bool:
+    val size = content.byte_len()
+    var at: i64 = 0
+    while at < size:  # cpu-lane-loop-ok: one pass over ONE run's bytes
+        if content.byte_at(at) >= 128:
+            return false
+        at = at + 1
+    true
+
+fn _no_face_metrics_keep(family: text, content: text, language: text, resolved: ResolvedFontMetrics):
+    if resolved.reason != "font-runtime-unavailable" or not _registered_selected_fonts_only:
+        return
+    if _registered_selected_font_paths.len() > 0 or _no_face_metrics_values.len() >= NO_FACE_METRICS_LIMIT:
+        return
+    if not _ascii_bytes_only(content):
+        return
+    _no_face_metrics_languages = _no_face_metrics_languages.push(language)
+    _no_face_metrics_families = _no_face_metrics_families.push(family)
+    _no_face_metrics_values = _no_face_metrics_values.push(resolved)
+
 fn _resolve_font_metrics_with_language_config(family: text, content: text, font_size: i32,
                                               language: text, render_config_identity: text) -> ResolvedFontMetrics:
+    val no_face_slot = _no_face_metrics_slot(family, content, font_size, language)
+    if no_face_slot >= 0:
+        return _no_face_metrics_values[no_face_slot]
     val _fr_wc0 = _fr_probe_now()
     val _front_cacheable = _resolved_font_metrics_cacheable(family, content)
     _fr_probe_add_wcache(_fr_probe_now() - _fr_wc0)
@@ -6107,6 +6289,8 @@ fn _resolve_font_metrics_with_language_config(family: text, content: text, font_
     if resolved.valid and _resolved_font_front_values.len() < RESOLVED_FONT_FRONT_CACHE_LIMIT:
         _resolved_font_front_index[front_key] = _resolved_font_front_values.len()
         _resolved_font_front_values = _resolved_font_front_values.push(resolved)
+    if not resolved.valid:
+        _no_face_metrics_keep(family, content, language, resolved)
     _fr_probe_add_wpush(_fr_probe_now() - _fr_wp0)
     resolved
 
@@ -6276,7 +6460,7 @@ fn _resolve_font_metrics_with_language_config_uncached(family: text, content: te
     var expected_identity = ""
     if val Some(sc) = selected_candidate:
         resolved_family = sc.family
-        expected_identity = selected_font_asset_identity(sc)
+        expected_identity = selected_font_asset_normal_identity(sc)
     elif complex_script == 0 and _codepoints_have_hangul(codepoints) and _family_primary_is_latin_only_host_face(resolved_family):
         val direct_hangul = _select_hangul_fallback_family(
             resolved_family, browser_font_face_source_from_family_value(resolved_family)
@@ -6299,7 +6483,7 @@ fn _resolve_font_metrics_with_language_config_uncached(family: text, content: te
     # Shape first. Hosted producers use a short-lived font_sffi face; registered-
     # only producers bind the already-validated OpenType blob without a host ABI.
     val shaped = if complex_script != 0 and selected_candidate != nil:
-        _resolve_selected_shaped_glyph_run(selected_candidate.?, content, font_size, normalized_language)
+        _resolve_selected_shaped_glyph_run(selected_candidate.unwrap(), content, font_size, normalized_language)
     else:
         _resolved_font_empty_shaped()
     # Phase receipts for the WM pointer-release hang: the 76th call here never
@@ -6419,7 +6603,8 @@ pub fn font_renderer_debug_resolve(family: text, content: text, font_size: i32, 
     "valid=" + m.valid.to_text() + " family=" + m.family + " identity=" + m.identity +
         " reason=" + m.reason
 
-fn resolve_font_metrics_with_language(family: text, content: text, font_size: i32, language: text) -> ResolvedFontMetrics:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn resolve_font_metrics_with_language(family: text, content: text, font_size: i32, language: text) -> ResolvedFontMetrics:
     val _fr_wg0 = _fr_probe_now()
     val config_identity = _default_render_config_identity_for_size(font_size)
     _fr_probe_add_wcfg(_fr_probe_now() - _fr_wg0)
@@ -6441,7 +6626,7 @@ fn resolve_font_metrics_configured(config: FontRenderConfig, content: text) -> R
             width: 0, line_height: 0, reason: "font-config-unavailable",
             glyph_run: draw_ir_empty_glyph_run_payload(), shaping_required: false)
     _resolve_font_metrics_with_language_config(
-        selected.?.family, content, config.size, config.language, font_render_config_identity(config)
+        selected.unwrap().family, content, config.size, config.language, font_render_config_identity(config)
     )
 
 # Compatibility entry point for producers without language metadata.
@@ -6516,8 +6701,8 @@ val FONT_ATLAS_TILE_GLYPH_INDEX: i32 = -9
 # The (tx, ty, tw, th) window of a glyph's coverage bitmap, clamped to the
 # glyph; an empty glyph when the window misses it.
 fn _font_glyph_tile(g: CachedGlyph, tx: i32, ty: i32, tw: i32, th: i32) -> CachedGlyph:
-    val w = if g.width - tx < tw: g.width - tx else: tw
-    val h = if g.height - ty < th: g.height - ty else: th
+    val w: i32 = if g.width - tx < tw: g.width - tx else: tw
+    val h: i32 = if g.height - ty < th: g.height - ty else: th
     val gw = g.width.to_i64()
     if tx < 0 or ty < 0 or w <= 0 or h <= 0 or g.pixels.len() != gw * g.height.to_i64():
         return CachedGlyph.empty(g.codepoint, g.font_size)

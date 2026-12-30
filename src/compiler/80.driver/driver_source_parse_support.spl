@@ -33,7 +33,10 @@ use compiler.core.ast_coverage_inventory.{
 use compiler.frontend.desugar.placeholder_lambda.{placeholder_release_parse_scratch}
 use compiler.frontend.core.string_interpolation_expand.{interp_brace_warnings_reset}
 use compiler.driver.driver_parse_shard_hash.{driver_parse_shard_hash}
-use compiler.frontend.flat_ast_bridge.{flat_parse_module_body_calls}
+use compiler.frontend.flat_ast_bridge.{
+    flat_parse_module_body_calls,
+    flat_pool_capture_registry_promote_transient_owner_v1,
+    flat_pool_capture_release_parse_scratch_v1}
 use compiler.core.parser.{par_had_error_get}
 use compiler.core.parser.{parser_promote_transient_owners, parser_initialization_generation_v1}
 use compiler.core.parser_decls.{parser_declaration_metadata_promote_transient_owner}
@@ -127,7 +130,7 @@ fn _sffi_stdout_flush():
         rt_stdout_flush()
 
 @always_inline
-fn _sffi_env_get(key: text) -> text?:
+fn _driver_parse_sffi_env_get(key: text) -> text?:
     sosix_env_get_nullable(key)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_env_set", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -162,7 +165,7 @@ pub fn driver_parse_stdout_flush_v1():
     _sffi_stdout_flush()
 
 pub fn driver_parse_env_get_v1(key: text) -> text?:
-    _sffi_env_get(key)
+    _driver_parse_sffi_env_get(key)
 
 pub fn driver_parse_env_set_v1(key: text, value: text) -> bool:
     _sffi_env_set(key, value)
@@ -212,7 +215,7 @@ var _driver_parse_shard_memo: text = "@@unset@@"
 fn _driver_parse_shard_spec() -> text:
     if _driver_parse_shard_memo != "@@unset@@":
         return _driver_parse_shard_memo
-    _driver_parse_shard_memo = _sffi_env_get("SIMPLE_PARSE_SHARD") ?? ""
+    _driver_parse_shard_memo = _driver_parse_sffi_env_get("SIMPLE_PARSE_SHARD") ?? ""
     _driver_parse_shard_memo
 
 pub fn driver_parse_shard_active() -> bool:
@@ -269,7 +272,7 @@ var _driver_parse_shard_claimed: i64 = 0
 fn _driver_parse_shard_queue_dir() -> text:
     if _driver_parse_shard_queue_memo != "@@unset@@":
         return _driver_parse_shard_queue_memo
-    _driver_parse_shard_queue_memo = _sffi_env_get("SIMPLE_PARSE_SHARD_QUEUE") ?? ""
+    _driver_parse_shard_queue_memo = _driver_parse_sffi_env_get("SIMPLE_PARSE_SHARD_QUEUE") ?? ""
     _driver_parse_shard_queue_memo
 
 pub fn driver_parse_shard_claimed() -> i64:
@@ -331,16 +334,16 @@ fn _driver_publish_frontend_cache_scope(ctx: CompileContext) -> bool:
     # identity. The manager seals the absolute Stage2 source root and its
     # file-hex authority; verify the parser subset before publishing identity,
     # even when the private frontend scope was already provided.
-    if (_sffi_env_get("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? "") != "":
+    if (_driver_parse_sffi_env_get("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? "") != "":
         val parser_digest = native_build_frontend_portable_source_digest_v1(
-            _sffi_env_get("SIMPLE_SHARED_PARSE_SOURCE_ROOT") ?? "",
-            _sffi_env_get("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_PATH") ?? "",
-            _sffi_env_get("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_DIGEST") ?? "")
+            _driver_parse_sffi_env_get("SIMPLE_SHARED_PARSE_SOURCE_ROOT") ?? "",
+            _driver_parse_sffi_env_get("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_PATH") ?? "",
+            _driver_parse_sffi_env_get("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_DIGEST") ?? "")
         if not _sffi_env_set("SIMPLE_SHARED_PARSE_CAS_PARSER_IDENTITY", parser_digest):
             return false
     # An inherited scope (e.g. pre-published by the native-build orchestrator)
     # only skips computing the scope; phase-2 staging/import below always run.
-    if (_sffi_env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? "") == "":
+    if (_driver_parse_sffi_env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? "") == "":
         val scope = native_build_cache_scope_key(None, None, [], 0, native_build_frontend_identity())
         if not _sffi_env_set("SIMPLE_FRONTEND_CACHE_SCOPE", scope):
             return false
@@ -359,9 +362,10 @@ pub fn driver_promote_frontend_registry_owners() -> bool:
 pub fn driver_promote_retained_frontend_owners_v1(parser_entered: bool) -> bool:
     val frontend_ok = frontend_promote_retained_parse_owners_v1(parser_entered)
     val worker_table_ok = worker_surface_table_promote_transient_owner_v1()
-    if not (frontend_ok and worker_table_ok):
-        eprint("[owner-promote] frontend={frontend_ok} worker_table={worker_table_ok} entered={parser_entered}")
-    frontend_ok and worker_table_ok
+    val capture_ok = flat_pool_capture_registry_promote_transient_owner_v1()
+    if not (frontend_ok and worker_table_ok and capture_ok):
+        eprint("[owner-promote] frontend={frontend_ok} worker_table={worker_table_ok} capture={capture_ok} entered={parser_entered}")
+    frontend_ok and worker_table_ok and capture_ok
 
 # Marks the one recoverable failure of add_streaming_module_surface: the source
 # did not parse. Every other Err from it is an internal invariant break.
@@ -376,7 +380,7 @@ class ParsedEntryModuleBox:
 # Env-gated driver trace probe. Set SIMPLE_INTERP_TRACE=1 to enable the
 # [DRV]/[BOOTSTRAP-PHASE] loading/lowering probe trail.
 pub fn dtrace(msg: text) -> ():
-    if (_sffi_env_get("SIMPLE_INTERP_TRACE") ?? "") == "1":
+    if (_driver_parse_sffi_env_get("SIMPLE_INTERP_TRACE") ?? "") == "1":
         eprint(msg)
 
 # cli is "" because the CLI layer only sets SIMPLE_FRONTEND_OFFLOAD; config is
@@ -388,8 +392,8 @@ fn _driver_frontend_offload_switch_for(env_value: text, fallback_value: text) ->
 
 pub fn driver_frontend_offload_switch() -> Result<FrontendOffloadSwitch, text>:
     _driver_frontend_offload_switch_for(
-        _sffi_env_get("SIMPLE_FRONTEND_OFFLOAD") ?? "",
-        _sffi_env_get("SIMPLE_FRONTEND_OFFLOAD_FALLBACK") ?? "")
+        _driver_parse_sffi_env_get("SIMPLE_FRONTEND_OFFLOAD") ?? "",
+        _driver_parse_sffi_env_get("SIMPLE_FRONTEND_OFFLOAD_FALLBACK") ?? "")
 
 fn _driver_frontend_offload_decide(switch: FrontendOffloadSwitch) -> Result<OffloadDecision, text>:
     frontend_offload_decision(switch, FRONTEND_OFFLOAD_GPU_PARSE_AVAILABLE)
@@ -451,6 +455,7 @@ pub fn driver_end_transient_parse_scope() -> bool:
     # scope actually owns is still reclaimed exactly as before.
     # See doc/08_tracking/bug/ast_arena_reset_inside_transient_scope_2026-08-01.md
     val ended = _sffi_transient_array_scope_end()
+    flat_pool_capture_release_parse_scratch_v1()
     compiler_coverage_inventory_release_parse_scratch()
     placeholder_release_parse_scratch()
     lexer_release_parse_source_globals()

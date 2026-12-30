@@ -1,0 +1,124 @@
+# @tag: unit, compiler, interpreter
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# Bug: lambda_parameter_loses_against_function_imported_by_caller_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""Regression spec for pure-Simple HIR interpreter (`InterpreterBackendImpl`)
+lambda and function parameter shadowing of same-named module functions, builtins,
+and struct constructors.
+
+Covers:
+1. A lambda parameter or function parameter bound to a named function value
+   (`Value.Function`) shadows a module-level function of the same name
+   (previously `interp_local_closure` only matched `Value.Closure`, causing the
+   module-fn fast-path to call the module function instead of the parameter).
+2. A lambda parameter or local callable named like a builtin (`clone`,
+   `to_string`) shadows the builtin fast-path in `HirExprKind.Call`.
+3. A lambda parameter named like a struct (`Boxed`) shadows the struct
+   constructor fast-path in `HirExprKind.Call`.
+4. Struct-field / dict-entry / HOF lambdas with boolean parameter `is_dir`
+   shadow a module function `is_dir` without clobbering the outer `is_dir`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_hir_interp(src: text) -> text:
+    val module = parse_full_frontend(src, "hir_lambda_shadow.spl", "hir_lambda_shadow", Logger(level: 0))
+    var lowering = HirLowering.with_filename("hir_lambda_shadow.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir_err:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(BackendResult.Value(Value.Bool(b))): "bool:{b}"
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter lambda and parameter shadowing of module functions, builtins, and structs":
+    it "shadows a same-named module fn when a lambda or fn parameter receives a named function value":
+        val src = """fn is_dir(s: text) -> text:
+    "module_fn:" + s
+
+fn my_cb(s: text) -> text:
+    "passed_fn:" + s
+
+fn apply_fn(is_dir: fn(text) -> text) -> text:
+    is_dir("ok")
+
+fn main() -> text:
+    val lam_call = \is_dir: is_dir("ok")
+    val a = lam_call(\s: "passed_lam:" + s)
+    val b = lam_call(my_cb)
+    val c = apply_fn(\s: "passed_lam:" + s)
+    val d = apply_fn(my_cb)
+    val e = is_dir("ok")
+    a + "|" + b + "|" + c + "|" + d + "|" + e
+"""
+        expect(run_hir_interp(src)).to_equal("str:passed_lam:ok|passed_fn:ok|passed_lam:ok|passed_fn:ok|module_fn:ok")
+
+    it "shadows builtin fast-path names (clone, to_string) when bound as a lambda parameter":
+        val src = """fn bump(x: i64) -> i64:
+    x + 100
+
+fn tag_num(x: i64) -> text:
+    "tag:" + to_string(x)
+
+fn main() -> text:
+    val lam_clone = \clone: clone(7)
+    val lam_ts = \to_string: to_string(42)
+    val r1 = lam_clone(\x: x + 10)
+    val r2 = lam_clone(bump)
+    val r3 = lam_ts(\x: "custom:" + to_string(x))
+    val r4 = lam_ts(tag_num)
+    val orig = to_string(5)
+    to_string(r1) + "|" + to_string(r2) + "|" + r3 + "|" + r4 + "|" + orig
+"""
+        expect(run_hir_interp(src)).to_equal("str:17|107|custom:42|tag:42|5")
+
+    it "shadows a struct constructor when a lambda parameter shares the struct name":
+        val src = """struct Boxed:
+    v: i64
+
+fn double_it(x: i64) -> i64:
+    x * 2
+
+fn main() -> text:
+    val lam = \Boxed: Boxed(9)
+    val a = lam(\x: x + 1)
+    val b = lam(double_it)
+    val c = Boxed(v: 3).v
+    to_string(a) + "|" + to_string(b) + "|" + to_string(c)
+"""
+        expect(run_hir_interp(src)).to_equal("str:10|18|3")
+
+    it "shadows a module fn is_dir for struct-field, dict-entry, and array HOF bool lambda parameters":
+        val src = """struct Remover:
+    remove: fn(text, bool) -> text
+
+fn is_dir(path: text) -> bool:
+    true
+
+fn show(path: text, folder: bool) -> text:
+    if folder: path + ":dir" else: path + ":file"
+
+fn make_remover() -> Remover:
+    Remover(remove: \path, is_dir: show(path, is_dir))
+
+fn main() -> text:
+    val made = make_remover()
+    val a = made.remove("x", false)
+    val b = made.remove("y", true)
+    val d = {"rm": \path, is_dir: show(path, is_dir)}
+    val c = d["rm"]("z", false)
+    val mapped = [false, true].map(\is_dir: if is_dir: "T" else: "F")
+    val outer = is_dir("/tmp")
+    a + "|" + b + "|" + c + "|" + mapped[0] + mapped[1] + "|" + to_string(outer)
+"""
+        expect(run_hir_interp(src)).to_equal("str:x:file|y:dir|z:file|FT|true")

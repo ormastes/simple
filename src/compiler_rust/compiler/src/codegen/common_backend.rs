@@ -164,14 +164,16 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         }
                         // The inlined `[u32]` set traps on a byte-packed `[u8]`
                         // through this cold-branch symbol, never named in MIR.
-                        if base == "rt_typed_words_i64_set" && func.fresh_closure_call_ids.is_some() {
+                        if matches!(base, "rt_typed_words_i64_set" | "rt_array_copy")
+                            && func.fresh_closure_call_ids.is_some()
+                        {
                             names.insert("rt_array_free".to_string());
                         }
                         if base == "rt_typed_words_u32_set" {
                             names.insert("rt_typed_words_byte_write_trap".to_string());
                         }
-                        // The JIT's inlined `a[i]` read reports an out-of-range
-                        // index through this cold-branch symbol.
+                        // The JIT's inlined `a[i]` read and the assignment
+                        // `a[i] = v` report an out-of-range index through this cold-branch symbol.
                         if matches!(
                             base,
                             "rt_array_get"
@@ -180,8 +182,23 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                                 | "rt_typed_words_u32_at"
                                 | "rt_typed_words_i64_at"
                                 | "rt_typed_words_u64_at"
+                                | "rt_array_set"
+                                | "rt_array_set_text"
+                                | "rt_array_remove"
+                                | "rt_array_insert"
+                                | "rt_collection_remove"
+                                | "rt_index_set"
+                                | "rt_typed_bytes_u8_set"
+                                | "rt_typed_f64_set"
+                                | "rt_typed_words_u32_set"
+                                | "rt_typed_words_i64_set"
+                                | "rt_typed_words_u64_set"
                         ) {
                             names.insert("rt_trap_index_oob".to_string());
+                        }
+                        if base == "rt_index_set" {
+                            // Untags the index for that report.
+                            names.insert("rt_value_unbox_int".to_string());
                         }
                         // Every inlined `[u32]`/`[u64]` typed-word writer traps
                         // on a packed `[f64]` array through this cold-branch
@@ -571,6 +588,9 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                             names.insert("rt_typed_f64_at".to_string());
                         }
                         let method_suffix = func_name.rsplit('.').next().unwrap_or(func_name.as_str());
+                        if method_suffix == "remove" {
+                            names.insert("rt_trap_index_oob".to_string());
+                        }
                         // Same table the method lowering consults, so a method it
                         // routes to `rt_math_*` is always predeclared here.
                         if let Some(n) = super::scalar_float_methods::rt_math_unary(method_suffix)
@@ -663,7 +683,7 @@ pub(crate) fn module_init_symbol(module_prefix: Option<&str>) -> String {
     }
 }
 
-fn make_module_init_dynamic_name(module_name: &str) -> String {
+pub(in crate::codegen) fn make_module_init_dynamic_name(module_name: &str) -> String {
     let normalized = module_name.replace('.', "_").replace('/', "_").replace('-', "_");
     if normalized.is_empty() {
         "__module_init_dynamic".to_string()
@@ -775,6 +795,11 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_any_to_int"
             | "rt_any_to_int_opt"
             | "rt_any_cast_int"
+            | "rt_any_cast_int_checked"
+            | "rt_any_cast_float_checked"
+            | "rt_char_to_string"
+            | "rt_mut_param_set"
+            | "rt_mut_param_take"
             | "rt_string_to_float"
             | "rt_string_to_int"
             | "rt_value_eq"
@@ -868,6 +893,12 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_try_is_absent"
             | "rt_enum_check_variant"
             | "rt_value_u64"
+            | "rt_value_u64_compact"
+            | "rt_value_is_u64"
+            | "rt_value_unit"
+            | "rt_value_is_unit"
+            | "rt_unit_type_id"
+            | "rt_unit_inner"
             | "rt_value_as_u64"
             | "rt_string_eq"
             // P0 fix (2026-07-22): rt_text_cmp_any backs the codegen/instr/core.rs
@@ -990,6 +1021,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_array_find"
             | "rt_array_reduce"
             | "rt_option_map"
+            | "rt_unwrap_or_else"
     )
 }
 
@@ -1066,6 +1098,12 @@ pub struct CodegenBackend<M: Module> {
     /// for split-unit builds (`impl Trait2 for S` in another compilation unit).
     pub global_vtable_trait_redirects:
         std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
+    /// Declaration kind per named aggregate (`true` = value `struct`, `false` = `class`).
+    pub type_value_kinds: HashMap<String, bool>,
+    /// Snapshot of the MIR module's HIR type registry for value-struct field layout packing.
+    pub type_registry: crate::hir::TypeRegistry,
+    /// Whether this module explicitly tests runtime struct/class type IDs.
+    pub module_tests_struct_types: bool,
     /// Worker threads for Cranelift codegen in `compile_all_functions` (0/1 =
     /// serial). MIR->CLIF translation stays on the calling thread (it needs
     /// `&mut module`); each translated `Context` is compiled on a worker and
@@ -1081,6 +1119,8 @@ pub struct CodegenBackend<M: Module> {
     pub(super) pinned_float_fold: bool,
     pub(super) trusted_reader_runtime: bool,
     pub(super) trusted_reader_disposal: bool,
+    pub(super) trusted_reader_copy: bool,
+    pub(super) trusted_reader_free: bool,
     /// The module's ISA, for codegen workers (`module.isa()` borrows the module).
     pub codegen_isa: Option<OwnedTargetIsa>,
     /// Counters for the most recent `compile_all_functions` body loop.
@@ -1174,6 +1214,9 @@ struct XlateInputs<'a> {
     fn_arities: &'a Arc<HashMap<String, usize>>,
     function_return_types: &'a HashMap<String, TypeId>,
     enum_defs: &'a Arc<HashMap<String, Vec<(String, Option<Vec<simple_parser::Type>>)>>>,
+    type_value_kinds: &'a HashMap<String, bool>,
+    type_registry: &'a crate::hir::TypeRegistry,
+    module_tests_struct_types: bool,
     tag_runtime_pool_join_result: bool,
     baremetal: bool,
     fam_arrays: bool,
@@ -1252,6 +1295,9 @@ fn translate_body<M: Module>(
             inputs.fn_arities,
             inputs.function_return_types,
             inputs.enum_defs,
+            inputs.type_value_kinds,
+            inputs.type_registry,
+            inputs.module_tests_struct_types,
             inputs.tag_runtime_pool_join_result,
             inputs.baremetal,
             inputs.fam_arrays,
@@ -1977,6 +2023,9 @@ impl<M: Module> CodegenBackend<M> {
             vtable_type_ids: BTreeMap::new(),
             vtable_trait_redirects: BTreeMap::new(),
             global_vtable_trait_redirects: std::sync::Arc::new(BTreeMap::new()),
+            type_value_kinds: HashMap::new(),
+            type_registry: crate::hir::TypeRegistry::new(),
+            module_tests_struct_types: false,
             codegen_workers: 0,
             jit_runtime_errors: false,
             trusted_closure_runtime: false,
@@ -1984,6 +2033,8 @@ impl<M: Module> CodegenBackend<M> {
             pinned_float_fold: false,
             trusted_reader_runtime: false,
             trusted_reader_disposal: false,
+            trusted_reader_copy: false,
+            trusted_reader_free: false,
             codegen_isa: None,
             body_loop_stats: BodyLoopStats::default(),
             capture_code: None,
@@ -2139,6 +2190,11 @@ impl<M: Module> CodegenBackend<M> {
                 continue;
             }
             if locally_defined_names.contains(spec.name) {
+                continue;
+            }
+            if self.func_ids.get(spec.name).is_some_and(|&id| {
+                self.module.declarations().get_function_decl(id).linkage != Linkage::Import
+            }) {
                 continue;
             }
             if !referenced_names.contains(spec.name) && !runtime_symbol_is_codegen_root(spec.name) {
@@ -2509,10 +2565,10 @@ impl<M: Module> CodegenBackend<M> {
                 if let Some(&raw_init) = global_init_values.get(name) {
                     // Module-global slots hold *raw* values, not tag-boxed RuntimeValues:
                     // a typed BOOL is loaded as a raw i8 (see GlobalLoad in
-                    // codegen/instr/mod.rs + types_util::type_id_to_cranelift), and an
-                    // ANY-typed slot is loaded as a plain i64 and branched on directly.
-                    // `module_pass::bool_global_init` therefore now captures bool literals
-                    // as raw 0/1 for every declared type, so this untag is a no-op
+                    // codegen/instr/mod.rs + types_util::type_id_to_cranelift). The slot of
+                    // an `any` or an optional scalar holds a tagged word, which
+                    // `module_pass::const_slot_word` has made. A BOOL slot gets raw 0/1
+                    // from `module_pass::bool_global_init`, so this untag is a no-op
                     // backstop for any other producer that still hands us a tag-boxed
                     // (TAG_SPECIAL 0b011 | payload<<3) bool. It stays gated on
                     // TypeId::BOOL on purpose: for an untyped slot a tagged `true` (11)
@@ -2534,6 +2590,9 @@ impl<M: Module> CodegenBackend<M> {
                     data_desc.define_zeroinit(size);
                 }
 
+                // The slot can hold a pointer: a collector that scans data word by
+                // word only sees it on a word boundary. Unset means 1.
+                data_desc.set_align(8);
                 self.module
                     .define_data(data_id, &data_desc)
                     .map_err(|e| BackendError::ModuleError(e.to_string()))?;
@@ -2691,7 +2750,9 @@ impl<M: Module> CodegenBackend<M> {
         let env_usize = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
         // Test knob: discard every Nth worker translation as if stale.
         let stale_every = env_usize("SIMPLE_JIT_XLATE_STALE_EVERY").unwrap_or(0);
-        let window = env_usize("SIMPLE_JIT_XLATE_WINDOW").filter(|&w| w > 0).unwrap_or(128);
+        let window = env_usize("SIMPLE_JIT_XLATE_WINDOW")
+            .filter(|&w| w > 0)
+            .unwrap_or((workers * 4).clamp(16, 48));
         let snapshot_every = env_usize("SIMPLE_JIT_XLATE_SNAPSHOT_EVERY").filter(|&n| n > 0).unwrap_or(512);
         let isa = self.codegen_isa.clone().expect("parallel translation needs codegen_isa");
         let isa_ref: &dyn cranelift_codegen::isa::TargetIsa = &*isa;
@@ -2716,6 +2777,9 @@ impl<M: Module> CodegenBackend<M> {
             fn_arities,
             function_return_types,
             enum_defs,
+            type_value_kinds,
+            type_registry,
+            module_tests_struct_types,
             tag_runtime_pool_join_result,
             target,
             jit_runtime_errors,
@@ -2736,6 +2800,9 @@ impl<M: Module> CodegenBackend<M> {
             fn_arities,
             function_return_types,
             enum_defs,
+            type_value_kinds,
+            type_registry,
+            module_tests_struct_types: *module_tests_struct_types,
             tag_runtime_pool_join_result: *tag_runtime_pool_join_result,
             baremetal: target.is_baremetal(),
             fam_arrays: target.uses_fam_array_abi(),
@@ -2945,7 +3012,14 @@ impl<M: Module> CodegenBackend<M> {
                         }
                     }
                     module.clear_context(&mut ctx);
-                    spare.push(ctx);
+                    // Cranelift Context::clear retains high-water Vec capacities
+                    // (egraphs, regalloc2, DFG). Keeping 128 contexts or reusing
+                    // contexts inflated by giant functions pinned multi-GB RSS
+                    // across compile_all; drop oversized contexts and cap spare.
+                    let func_insts: usize = func.blocks.iter().map(|b| b.instructions.len()).sum();
+                    if func_insts <= 1024 && spare.len() < workers * 2 {
+                        spare.push(ctx);
+                    }
                     if touched_since_snapshot && (barrier > snapshot.epoch || next_define - snapshot.epoch >= snapshot_every)
                     {
                         snapshot = take_snapshot(module, func_ids, next_define, stats);
@@ -3003,6 +3077,9 @@ impl<M: Module> CodegenBackend<M> {
             fn_arities: &self.fn_arities,
             function_return_types: &self.function_return_types,
             enum_defs: &self.enum_defs,
+            type_value_kinds: &self.type_value_kinds,
+            type_registry: &self.type_registry,
+            module_tests_struct_types: self.module_tests_struct_types,
             tag_runtime_pool_join_result: self.tag_runtime_pool_join_result,
             baremetal: self.target.is_baremetal(),
             fam_arrays: self.target.uses_fam_array_abi(),
@@ -3100,6 +3177,7 @@ impl<M: Module> CodegenBackend<M> {
 
             let mut data_desc = cranelift_module::DataDescription::new();
             data_desc.define(vec![0u8; n * 8].into_boxed_slice());
+            data_desc.set_align(8);
 
             // For each method slot, write a relocation pointing to the implementing
             // function — skipping slots this impl doesn't override (left zero).
@@ -3257,6 +3335,13 @@ impl<M: Module> CodegenBackend<M> {
         self.capture_code = None;
     }
 
+    /// Consume the backend and return the inner Cranelift module (e.g. so
+    /// `JITModule::free_memory` can reclaim finalized segments).
+    pub fn into_module(mut self) -> M {
+        self.release_compile_tables();
+        self.module
+    }
+
     /// Compile all functions from a MIR module (with outlining expansion)
     pub fn compile_all_functions(&mut self, mir: &MirModule) -> BackendResult<Vec<MirFunction>> {
         self.compile_all_functions_inner(mir, None, None, None)
@@ -3344,16 +3429,77 @@ impl<M: Module> CodegenBackend<M> {
         // sandboxed too.
         if let Some(state_addr) = self.sandbox_state_addr {
             super::jit_sandbox::mark_functions_sandboxed(&mut functions, state_addr);
+            for func in &functions {
+                self.function_return_types
+                    .entry(func.name.clone())
+                    .or_insert(func.return_type);
+            }
         }
         if native_trace {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());
         }
         let mut referenced_names = referenced_call_names(&functions);
-        if std::any::type_name::<M>().contains("JITModule")
-            && !self.target.is_baremetal()
-            && !mir.type_value_kinds.is_empty()
-        {
-            referenced_names.insert("rt_struct_alloc_typed".to_string());
+        self.type_value_kinds = mir.type_value_kinds.clone();
+        self.type_registry = mir.type_registry.clone();
+        let has_interp_call = functions.iter().any(|f| {
+            f.blocks
+                .iter()
+                .any(|b| b.instructions.iter().any(|i| matches!(i, MirInst::InterpCall { .. })))
+        });
+        self.module_tests_struct_types = has_interp_call
+            || referenced_names.contains("rt_struct_check_type")
+            || referenced_names.contains("rt_struct_type_id");
+        fn deep_fields_have_unnamed(fields: &[crate::mir::AggregateFieldCopy]) -> bool {
+            fields
+                .iter()
+                .any(|f| f.type_name.is_none() || deep_fields_have_unnamed(&f.nested))
+        }
+        let mut has_value_struct_op = mir.type_value_kinds.values().any(|&v| v)
+            || mir.global_init_structs.values().any(|s| {
+                s.struct_name
+                    .as_deref()
+                    .is_some_and(|n| crate::codegen::shared::is_value_struct_name(&mir.type_value_kinds, n))
+            });
+        let mut has_unnamed_aggregate_copy = false;
+        for f in &functions {
+            for b in &f.blocks {
+                for inst in &b.instructions {
+                    match inst {
+                        MirInst::StructInit {
+                            struct_name: Some(name),
+                            ..
+                        } if crate::codegen::shared::is_value_struct_name(&mir.type_value_kinds, name) => {
+                            has_value_struct_op = true;
+                        }
+                        MirInst::AggregateCopy {
+                            type_name,
+                            deep_fields,
+                            ..
+                        } => {
+                            has_value_struct_op = true;
+                            if type_name.is_none() || deep_fields_have_unnamed(deep_fields) {
+                                has_unnamed_aggregate_copy = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !self.target.is_baremetal() {
+            if has_value_struct_op
+                || ((std::any::type_name::<M>().contains("JITModule") || has_interp_call)
+                    && (!mir.type_value_kinds.is_empty()
+                        || mir
+                            .type_registry
+                            .iter()
+                            .any(|(_, t)| matches!(t, crate::hir::HirType::Struct { .. }))))
+            {
+                referenced_names.insert("rt_struct_alloc_typed".to_string());
+            }
+            if has_unnamed_aggregate_copy {
+                referenced_names.insert("rt_struct_type_id".to_string());
+            }
         }
         if module_init_trace_enabled() {
             // The generated trace runs from __module_init rather than a MIR
@@ -3475,7 +3621,21 @@ impl<M: Module> CodegenBackend<M> {
             let disposal = readers && self.trusted_reader_disposal && super::fresh_closure_factory::disposal_imports_are_canonical(
                 &self.module, &self.func_ids, &self.runtime_funcs,
             );
-            super::fresh_closure_factory::record_calls(&mut functions, &self.func_ids, factories, readers, disposal);
+            let copy_canonical = readers && self.trusted_reader_copy && super::fresh_closure_factory::copy_imports_are_canonical(
+                &self.module, &self.func_ids, &self.runtime_funcs,
+            );
+            let free_canonical = readers && self.trusted_reader_free && super::fresh_closure_factory::free_imports_are_canonical(
+                &self.module, &self.func_ids, &self.runtime_funcs,
+            );
+            super::fresh_closure_factory::record_calls(
+                &mut functions,
+                &self.func_ids,
+                factories,
+                readers,
+                disposal,
+                copy_canonical,
+                free_canonical,
+            );
         }
         if native_trace {
             eprintln!("[rust-jit] compile_all function bodies start");
@@ -3825,9 +3985,15 @@ impl<M: Module> CodegenBackend<M> {
 
         let init_name = module_init_symbol(self.module_prefix.as_deref());
         let module_init_trace_id = if module_init_trace_enabled() {
-            Some(*self.runtime_funcs.get("rt_eprintln_str").ok_or_else(|| {
-                BackendError::ModuleError("rt_eprintln_str not declared for module-init trace".into())
-            })?)
+            Some(
+                self.func_ids
+                    .get("rt_eprintln_str")
+                    .copied()
+                    .or_else(|| self.runtime_funcs.get("rt_eprintln_str").copied())
+                    .ok_or_else(|| {
+                        BackendError::ModuleError("rt_eprintln_str not declared for module-init trace".into())
+                    })?,
+            )
         } else {
             None
         };
@@ -3850,6 +4016,14 @@ impl<M: Module> CodegenBackend<M> {
             .map_err(|e| BackendError::ModuleError(format!("declare __module_init: {e}")))?;
         self.func_ids.insert(init_name.clone(), func_id);
 
+        let resolve_init_helper = |name: &str| -> BackendResult<cranelift_module::FuncId> {
+            self.func_ids
+                .get(name)
+                .copied()
+                .or_else(|| self.runtime_funcs.get(name).copied())
+                .ok_or_else(|| BackendError::ModuleError(format!("{name} not declared")))
+        };
+
         let needs_string_new = !init_strings.is_empty()
             || init_arrays.values().any(|init| init.string_values.is_some())
             || init_structs.values().any(|init| {
@@ -3860,12 +4034,7 @@ impl<M: Module> CodegenBackend<M> {
         let string_new_id = if !needs_string_new {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_string_new")
-                    .ok_or_else(|| BackendError::ModuleError("rt_string_new not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_string_new")?)
         };
         let structs_need_array = init_structs.values().any(|init| {
             init.fields
@@ -3875,50 +4044,25 @@ impl<M: Module> CodegenBackend<M> {
         let array_new_id = if init_arrays.is_empty() && !structs_need_array {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_array_new")
-                    .ok_or_else(|| BackendError::ModuleError("rt_array_new not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_array_new")?)
         };
         let array_push_id = if init_arrays.is_empty() {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_array_push")
-                    .ok_or_else(|| BackendError::ModuleError("rt_array_push not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_array_push")?)
         };
         let byte_array_new_id = if init_arrays.values().any(|init| init.element_type == TypeId::U8) {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_byte_array_new")
-                    .ok_or_else(|| BackendError::ModuleError("rt_byte_array_new not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_byte_array_new")?)
         } else {
             None
         };
         let byte_push_id = if init_arrays.values().any(|init| init.element_type == TypeId::U8) {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_typed_bytes_u8_push")
-                    .ok_or_else(|| BackendError::ModuleError("rt_typed_bytes_u8_push not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_typed_bytes_u8_push")?)
         } else {
             None
         };
         let bool_value_id = if init_arrays.values().any(|init| init.element_type == TypeId::BOOL) {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_value_bool")
-                    .ok_or_else(|| BackendError::ModuleError("rt_value_bool not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_value_bool")?)
         } else {
             None
         };
@@ -3928,15 +4072,15 @@ impl<M: Module> CodegenBackend<M> {
         // receiver-validation registry and is not a constructor primitive.
         // Module init stores the same raw aggregate representation used by
         // ordinary struct initialization.
+        // Note: runtime-provider modules such as `simple_core/core_memory.spl`
+        // define `rt_alloc` locally, so `ensure_runtime_functions_declared`
+        // keeps it in `func_ids` rather than `runtime_funcs`. Resolving via
+        // `resolve_init_helper` handles both locally-defined and imported
+        // runtime helpers (matching `instr/helpers.rs::resolve_runtime_func`).
         let alloc_id = if init_functions.is_empty() && init_structs.is_empty() {
             None
         } else {
-            Some(
-                *self
-                    .runtime_funcs
-                    .get("rt_alloc")
-                    .ok_or_else(|| BackendError::ModuleError("rt_alloc not declared".into()))?,
-            )
+            Some(resolve_init_helper("rt_alloc")?)
         };
 
         // Build the function body
@@ -4259,19 +4403,49 @@ impl<M: Module> CodegenBackend<M> {
             }
         }
 
-        // Struct-literal globals: rt_alloc(n*8) + sequential field stores.
-        // Field representation matches compile_struct_init: ints/bools raw,
-        // nil tagged 3, strings rt_string_new handles, arrays rt_array_new
-        // handles; the struct value itself is the registered raw allocation pointer.
+        // Struct-literal globals: allocate with the same vtable header,
+        // optional typed allocation, and TAG_HEAP (| 1) ABI as
+        // `compile_struct_init` so `AggregateCopy` duplicates the block and
+        // trait-bearing structs keep fields shifted past the vtable word.
         let mut sorted_structs: Vec<_> = init_structs.iter().collect();
         sorted_structs.sort_by_key(|(name, _)| (*name).clone());
         for (global_name, init) in &sorted_structs {
             trace_module_init!(format!("struct:{global_name}"));
-            let alloc_ref = self.module.declare_func_in_func(alloc_id.unwrap(), builder.func);
-            let size = (init.fields.len().max(1) * 8) as i64;
+            let vtable_data_id = init
+                .struct_name
+                .as_deref()
+                .and_then(|name| self.vtable_data_ids.get(name).copied());
+            let header_bytes: i64 = if vtable_data_id.is_some() { 8 } else { 0 };
+            let size = ((init.fields.len() * 8) as i64 + header_bytes).max(8);
             let size_val = builder.ins().iconst(types::I64, size);
-            let call_inst = builder.ins().call(alloc_ref, &[size_val]);
-            let struct_ptr = builder.inst_results(call_inst)[0];
+            let is_val_struct = init
+                .struct_name
+                .as_deref()
+                .is_some_and(|name| crate::codegen::shared::is_value_struct_name(&self.type_value_kinds, name));
+            let emit_typed = !self.target.is_baremetal()
+                && (is_val_struct || self.jit_runtime_errors || self.module_tests_struct_types);
+            let struct_ptr = if let (true, Some(name), Some(&typed_alloc_id)) = (
+                emit_typed,
+                init.struct_name.as_deref(),
+                self.runtime_funcs.get("rt_struct_alloc_typed"),
+            ) {
+                let typed_alloc_ref = self.module.declare_func_in_func(typed_alloc_id, builder.func);
+                let type_id_val = builder
+                    .ins()
+                    .iconst(types::I64, crate::codegen::shared::struct_alloc_flags(Some(name), is_val_struct));
+                let call_inst = builder.ins().call(typed_alloc_ref, &[size_val, type_id_val]);
+                builder.inst_results(call_inst)[0]
+            } else {
+                let alloc_ref = self.module.declare_func_in_func(alloc_id.unwrap(), builder.func);
+                let call_inst = builder.ins().call(alloc_ref, &[size_val]);
+                builder.inst_results(call_inst)[0]
+            };
+
+            if let Some(vtable_id) = vtable_data_id {
+                let vtable_global = self.module.declare_data_in_func(vtable_id, builder.func);
+                let vtable_ptr = builder.ins().global_value(types::I64, vtable_global);
+                builder.ins().store(MemFlags::new(), vtable_ptr, struct_ptr, 0);
+            }
 
             for (idx, field) in init.fields.iter().enumerate() {
                 let field_val = match field {
@@ -4317,13 +4491,16 @@ impl<M: Module> CodegenBackend<M> {
                 };
                 builder
                     .ins()
-                    .store(MemFlags::new(), field_val, struct_ptr, (idx * 8) as i32);
+                    .store(MemFlags::new(), field_val, struct_ptr, header_bytes as i32 + (idx * 8) as i32);
             }
+
+            let heap_tag = builder.ins().iconst(types::I64, 1);
+            let tagged_struct_ptr = builder.ins().bor(struct_ptr, heap_tag);
 
             if let Some(&gid) = self.global_ids.get(global_name.as_str()) {
                 let global_ref = self.module.declare_data_in_func(gid, builder.func);
                 let global_addr = builder.ins().global_value(types::I64, global_ref);
-                builder.ins().store(MemFlags::new(), struct_ptr, global_addr, 0);
+                builder.ins().store(MemFlags::new(), tagged_struct_ptr, global_addr, 0);
             } else {
                 let mangled = match &self.module_prefix {
                     Some(prefix) => format!("{}__{}", prefix, global_name),
@@ -4332,7 +4509,7 @@ impl<M: Module> CodegenBackend<M> {
                 if let Some(&gid) = self.global_ids.get(mangled.as_str()) {
                     let global_ref = self.module.declare_data_in_func(gid, builder.func);
                     let global_addr = builder.ins().global_value(types::I64, global_ref);
-                    builder.ins().store(MemFlags::new(), struct_ptr, global_addr, 0);
+                    builder.ins().store(MemFlags::new(), tagged_struct_ptr, global_addr, 0);
                 }
             }
         }

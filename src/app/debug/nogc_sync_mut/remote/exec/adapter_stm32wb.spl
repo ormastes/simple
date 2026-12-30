@@ -5,7 +5,9 @@
 #
 # Feature ID: #RJE-012
 
-use std.io_runtime.{shell}
+use std.io.{thread_sleep_ms}
+use std.io_runtime.{process_run, process_spawn_async, process_kill}
+use std.nogc_sync_mut.debug.remote.protocol.process_command.{debug_process_output}
 use std.nogc_sync_mut.debug.remote.exec.types.{
     MemoryMap, CodeInfo, ExecResult, Architecture, arm_reg_name
 }
@@ -14,6 +16,12 @@ use std.nogc_sync_mut.debug.remote.protocol.gdb_mi.GdbMiClient
 use app.debug.nogc_sync_mut.remote.target.stm32wb.{Stm32WbTarget}
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig}
 use app.debug.nogc_sync_mut.remote.replay.hardware_replay_controller.{HardwareReplayController}
+
+val STM32WB_MAX_READ_BYTES: i64 = 16777216
+val STM32WB_MAX_WAIT_MS: i64 = 600000
+
+fn _wb_valid_port(port: i32) -> bool:
+    port > 0 and port <= 65535
 
 fn default_stm32wb_gdb_port() -> i32:
     3334
@@ -42,25 +50,38 @@ class Stm32WbAdapter:
         )
 
     fn is_available() -> bool:
-        val result = shell("command -v openocd >/dev/null 2>&1")
-        result.exit_code == 0
+        val (_, _, code) = process_run("which", ["openocd"])
+        code == 0
 
     me connect() -> Result<text, text>:
         """Start OpenOCD with STM32WB Nucleo config, connect GDB MI client."""
         if not self.is_available():
             return Err("openocd not available")
+        if not _wb_valid_port(self.port):
+            return Err("invalid OpenOCD GDB port")
 
         # Launch OpenOCD with STM32WB Nucleo board config, halted
-        val openocd_start = shell("sh -c 'openocd -f board/st_nucleo_wb55.cfg -c \"gdb_port {self.port}\" >/dev/null 2>&1 & echo $!'")
-        val pid_text = openocd_start.stdout.trim()
-        self.openocd_pid = if pid_text.len() > 0: pid_text.to_i64() else: -1
+        self.openocd_pid = process_spawn_async("openocd", [
+            "-f", "board/st_nucleo_wb55.cfg",
+            "-c", "gdb_port {self.port}",
+        ])
 
         if self.openocd_pid <= 0:
             return Err("failed to launch OpenOCD")
 
         # Wait for GDB port to become available
-        val port_ready = shell("timeout 10 bash -c 'while ! ss -tln | grep -q :{self.port}; do sleep 0.1; done' 2>/dev/null")
-        if port_ready.exit_code != 0:
+        var ready = false
+        var tries = 0
+        while tries < 100:
+            val probe = debug_process_output("nc", ["-z", "127.0.0.1", "{self.port}"])
+            match probe:
+                Ok(_):
+                    ready = true
+                    break
+                Err(_):
+                    thread_sleep_ms(100)
+            tries = tries + 1
+        if not ready:
             self.stop_openocd()
             return Err("OpenOCD GDB port did not become ready")
 
@@ -86,14 +107,14 @@ class Stm32WbAdapter:
         match self.gdb:
             Some(g): g.disconnect()
             nil: pass_dn
-        self.gdb = nil
+        self.gdb = None
         self.stop_openocd()
 
     me stop_openocd():
         if self.openocd_pid > 0:
-            shell("kill {self.openocd_pid} >/dev/null 2>&1 || true")
-            shell("sleep 0.1")
-            shell("kill -9 {self.openocd_pid} >/dev/null 2>&1 || true")
+            process_kill(self.openocd_pid)
+            thread_sleep_ms(100)
+            process_kill(self.openocd_pid)
             self.openocd_pid = 0
 
     fn write_code(addr: i64, bytes: [i32]) -> Result<text, text>:
@@ -102,6 +123,8 @@ class Stm32WbAdapter:
             nil: Err("not connected")
 
     fn read_code(addr: i64, size: i64) -> Result<[i32], text>:
+        if size <= 0 or size > STM32WB_MAX_READ_BYTES:
+            return Err("invalid read size")
         match self.gdb:
             Some(g): g.read_memory(addr, size as i32)
             nil: Err("not connected")
@@ -128,10 +151,8 @@ class Stm32WbAdapter:
     fn wait_halt(timeout_ms: i64) -> Result<text, text>:
         match self.gdb:
             Some(g):
-                val secs = if timeout_ms <= 0: 1 else:
-                    val whole = timeout_ms / 1000
-                    if whole < 1: 1 else: whole
-                shell("sleep {secs}")
+                val wait_ms = if timeout_ms <= 0: 1000 else: (if timeout_ms > STM32WB_MAX_WAIT_MS: STM32WB_MAX_WAIT_MS else: timeout_ms)
+                thread_sleep_ms(wait_ms)
                 g.halt()
             nil: Err("not connected")
 
@@ -156,7 +177,7 @@ class Stm32WbAdapter:
         val self_ref = self
         HardwareReplayController.create(
             16,
-            self_ref.read_register(_1 as i64),
+            \reg: self_ref.read_register(reg as i64),
             \reg, val_: self_ref.write_register(reg as i64, val_),
             \addr, size: self_ref.read_code(addr, size as i64),
             \addr, bytes: self_ref.write_code(addr, bytes))

@@ -40,7 +40,10 @@ impl Lowerer {
                 self.expected_target_type = elem_target;
                 let hir = self.lower_expr(e, ctx)?;
                 let hir = match elem_target {
-                    Some(slot) => self.narrowed_value_for_slot(hir, slot, ctx),
+                    Some(slot) => {
+                        let hir = self.narrowed_value_for_slot(hir, slot, ctx);
+                        self.coerce_numeric_for_float_slot(hir, slot)
+                    }
                     None => hir,
                 };
                 // A lambda element is function-typed (todo 1109/1110).
@@ -104,19 +107,71 @@ impl Lowerer {
         })
     }
 
+    /// Inner type `T` of a single-layer optional element type `T?` / `Option<T>`
+    /// (excluding nested `T??` and `any?`).
+    pub(super) fn flat_optional_array_inner(&self, elem_ty: TypeId) -> Option<TypeId> {
+        let inner = self.option_payload(elem_ty)?;
+        if inner == TypeId::ANY || self.option_payload(inner).is_some() {
+            return None;
+        }
+        Some(inner)
+    }
+
+    /// Normalize an element stored into (or searched in) a declared `[T?]`
+    /// array so `Some(x)` is stored bare like `x` and `None` as `nil`
+    /// (bug seed_optional_array_some_element_not_equal_2026-12-23).
+    pub(super) fn flatten_optional_array_element(&mut self, expr: HirExpr, inner_ty: TypeId) -> HirExpr {
+        match expr.kind {
+            HirExprKind::Call { func, mut args }
+                if args.len() == 1
+                    && matches!(&func.kind, HirExprKind::Global(name) if name == "Some" || name == "Option::Some") =>
+            {
+                args.remove(0)
+            }
+            HirExprKind::Global(ref name) if name == "None" || name == "Option::None" => HirExpr {
+                kind: HirExprKind::Nil,
+                ty: TypeId::NIL,
+            },
+            HirExprKind::Nil => expr,
+            _ if self.is_optional_source_type(expr.ty) => {
+                let helper = if matches!(inner_ty, TypeId::F32 | TypeId::F64) {
+                    "rt_option_float_tagged"
+                } else {
+                    "rt_unwrap_or_self"
+                };
+                HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: helper.to_string(),
+                        args: vec![expr],
+                    },
+                    ty: TypeId::ANY,
+                }
+            }
+            _ => expr,
+        }
+    }
+
     /// Lower an array literal expression to HIR.
     /// Empty arrays use the configured default element type from type_inference_config.
     pub(super) fn lower_array(&mut self, exprs: &[Expr], ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         let saved_target = self.expected_target_type.take();
         let elem_target = self.expected_array_element_type(saved_target);
+        let flat_opt_inner = elem_target.and_then(|slot| self.flat_optional_array_inner(slot));
 
         let result = (|| -> LowerResult<HirExpr> {
             let mut hir_exprs = Vec::with_capacity(exprs.len());
             for e in exprs {
                 self.expected_target_type = elem_target;
                 let element = self.lower_expr(e, ctx)?;
-                hir_exprs.push(match elem_target {
+                let element = match elem_target {
                     Some(slot) => self.narrowed_value_for_slot(element, slot, ctx),
+                    None => element,
+                };
+                hir_exprs.push(match flat_opt_inner {
+                    Some(inner) => {
+                        let flat = self.flatten_optional_array_element(element, inner);
+                        self.coerce_numeric_for_float_slot(flat, inner)
+                    }
                     None => element,
                 });
             }
@@ -129,8 +184,21 @@ impl Lowerer {
             let elem_ty = if let Some(first) = hir_exprs.first() {
                 match declared {
                     Some(t @ (TypeId::F32 | TypeId::F64 | TypeId::ANY)) => t,
+                    Some(t)
+                        if self.module.types.optional_inner(t).is_some()
+                            || self.optional_enum_payload_inner(t).is_some() =>
+                    {
+                        t
+                    }
                     Some(_) => first.ty,
-                    None => super::numeric_array::inferred_element(first.ty, hir_exprs[1..].iter().map(|h| h.ty)),
+                    None => {
+                        let non_nil: Vec<TypeId> =
+                            hir_exprs.iter().map(|h| h.ty).filter(|&t| t != TypeId::NIL).collect();
+                        let has_nil = non_nil.len() != hir_exprs.len();
+                        self.optional_scalar_join(&non_nil, has_nil).unwrap_or_else(|| {
+                            super::numeric_array::inferred_element(first.ty, hir_exprs[1..].iter().map(|h| h.ty))
+                        })
+                    }
                 }
             } else if let Some(element) = declared {
                 element
@@ -153,8 +221,9 @@ impl Lowerer {
             // representation, not its evidence: the literal stays unproven
             // for fn-slot judgments (E1003), as it was before the conversion.
             let open_before_conversion = hir_exprs.iter().any(|h| self.fn_position_is_open(h.ty));
+            let declared_is_float = matches!(declared, Some(TypeId::F32 | TypeId::F64));
             if matches!(elem_ty, TypeId::F32 | TypeId::F64)
-                && (declared.is_some() || hir_exprs.iter().all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64)))
+                && (declared_is_float || hir_exprs.iter().all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64)))
             {
                 hir_exprs = hir_exprs.into_iter().map(|h| self.float_array_input(h, elem_ty, ctx)).collect::<LowerResult<_>>()?;
             }
@@ -200,8 +269,13 @@ impl Lowerer {
         let result = (|| -> LowerResult<HirExpr> {
             // `infer_type` returns VOID for an empty `[]` literal, so fall back to the
             // targeted element's lowered type when an outer array annotation supplied one.
+            let flat_opt_inner = elem_target.and_then(|slot| self.flat_optional_array_inner(slot));
             self.expected_target_type = None;
-            let inferred_ty = self.infer_type(value, ctx)?;
+            let inferred_ty = if let Some(slot) = elem_target.filter(|_| flat_opt_inner.is_some()) {
+                slot
+            } else {
+                self.infer_type(value, ctx)?
+            };
             self.expected_target_type = elem_target;
             let hir_value = self.lower_expr(value, ctx)?;
             // As in `lower_array`: a floating conversion of an `any` value
@@ -209,12 +283,26 @@ impl Lowerer {
             let open_before_conversion = self.fn_position_is_open(hir_value.ty);
             let hir_value = match elem_target {
                 Some(t @ (TypeId::F32 | TypeId::F64)) => self.float_array_input(hir_value, t, ctx)?,
-                _ => hir_value,
+                _ => match flat_opt_inner {
+                    Some(inner) => {
+                        let flat = self.flatten_optional_array_element(hir_value, inner);
+                        self.coerce_numeric_for_float_slot(flat, inner)
+                    }
+                    None => hir_value,
+                },
             };
             self.expected_target_type = None;
 
             let elem_ty = match inferred_ty {
-                _ if elem_target.is_some() && (inferred_ty == TypeId::VOID || elem_target == Some(hir_value.ty)) => hir_value.ty,
+                _ if elem_target.is_some() && (inferred_ty == TypeId::VOID || elem_target == Some(hir_value.ty)) => {
+                    hir_value.ty
+                }
+                _ if elem_target.is_some_and(|t| {
+                    self.module.types.optional_inner(t).is_some() || self.optional_enum_payload_inner(t).is_some()
+                }) =>
+                {
+                    elem_target.unwrap()
+                }
                 ty => ty,
             };
 
@@ -769,11 +857,45 @@ impl Lowerer {
                 None => pos_iter.next(),
             };
             if let Some(expr) = provided_expr {
-                let value = self.lower_expr(expr, ctx)?;
+                // `flag: opt.?` or `flag: if c: opt.? else: false` into a `bool`
+                // slot is a presence test, not a value: the value form is `T?`
+                // and its nil word 3 reads back as true.
+                let field_expected_ty = registry_fields
+                    .as_ref()
+                    .and_then(|rf| rf.iter().find(|(f, _)| f == field_name))
+                    .map(|(_, t)| *t)
+                    .or_else(|| trusted_field_types.as_ref().and_then(|t| t.get(field_index)).copied());
+                let bool_slot = field_expected_ty == Some(TypeId::BOOL);
+                let value = if bool_slot && matches!(expr, Expr::ExistsCheck(_)) {
+                    self.lower_condition(expr, ctx)?
+                } else {
+                    let prev_expected = std::mem::replace(
+                        &mut self.expected_target_type,
+                        field_expected_ty.filter(|t| *t != TypeId::ANY && *t != TypeId::VOID),
+                    );
+                    let res = self.lower_expr(expr, ctx);
+                    self.expected_target_type = prev_expected;
+                    res?
+                };
+                let value = match field_expected_ty {
+                    Some(slot) => self.coerce_numeric_for_float_slot(value, slot),
+                    None => value,
+                };
+                let optional_slot = registry_fields
+                    .as_ref()
+                    .and_then(|rf| rf.iter().find(|(f, _)| f == field_name))
+                    .map(|(_, ty)| *ty)
+                    .filter(|ty| self.is_optional_source_type(*ty));
+                let mut value = match optional_slot {
+                    Some(slot) => self.narrowed_value_for_slot(value, slot, ctx),
+                    None => value,
+                };
                 if let Some(field_ty) = trusted_field_types.as_ref().and_then(|t| t.get(field_index)) {
+                    value = self.narrowed_value_for_slot(value, *field_ty, ctx);
                     let slot = format!("field `{name}.{field_name}`");
                     self.reject_callable_for_enum_slot(*field_ty, &value, &slot)?;
-                    self.reject_float_join_for_int_slot(*field_ty, &value, &slot)?;
+                    self.reject_scalar_for_struct_slot(*field_ty, &value, &slot, Some(ctx))?;
+                    self.reject_float_join_for_int_slot(*field_ty, &value, &slot, ctx)?;
                     self.reject_out_of_range_literal(*field_ty, &value, &slot)?;
                     self.reject_array_element_mismatch(*field_ty, &value, &slot)?;
                     self.reject_closure_early_return_mismatch(*field_ty, &value, &slot, ctx)?;
@@ -803,7 +925,7 @@ impl Lowerer {
                 // `class D: var n: i64 = 0; var m: i64 = 7` printed `n=3 m=3`
                 // under the JIT against `n=0 m=7` in the interpreter.
                 // A field with NO declared default still gets `Nil`, unchanged.
-                let value = self.lower_expr(&default_expr, ctx)?;
+                let value = self.lower_field_default(bare_name, &default_expr, ctx)?;
                 let field_ty = trusted_field_types.as_ref().and_then(|t| t.get(field_index)).copied();
                 out.push(widen_int_default_for_float_field(field_ty, value));
             } else if let Some(default_expr) = global_defaults
@@ -849,20 +971,44 @@ impl Lowerer {
     /// method path dispatching on the unqualified name `get` instead of
     /// `Dict.get`, so `d.get(k)` diverged from the annotated form too.
     pub(super) fn lower_dict(&mut self, pairs: &[(Expr, Expr)], ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
-        let mut hir_pairs = Vec::new();
+        let saved_target = self.expected_target_type.take();
+        let value_slot = saved_target.and_then(|ty| match self.module.types.get(ty) {
+            Some(HirType::Dict { value, .. }) if *value != TypeId::ANY && *value != TypeId::VOID => Some(*value),
+            _ => None,
+        });
 
-        for (key, value) in pairs {
-            let key_hir = self.lower_expr(key, ctx)?;
-            let value_hir = self.lower_expr(value, ctx)?;
-            hir_pairs.push((key_hir, value_hir));
-        }
+        let result = (|| -> LowerResult<HirExpr> {
+            let mut hir_pairs = Vec::new();
+            for (key, value) in pairs {
+                self.expected_target_type = None;
+                let key_hir = self.lower_expr(key, ctx)?;
+                self.expected_target_type = value_slot;
+                let value_hir = self.lower_expr(value, ctx)?;
+                let value_hir = match value_slot {
+                    Some(slot) => {
+                        let value_hir = if self.is_optional_source_type(slot) {
+                            self.narrowed_value_for_slot(value_hir, slot, ctx)
+                        } else {
+                            value_hir
+                        };
+                        self.coerce_numeric_for_float_slot(value_hir, slot)
+                    }
+                    None => value_hir,
+                };
+                hir_pairs.push((key_hir, value_hir));
+            }
+            self.expected_target_type = None;
 
-        let dict_ty = self.infer_dict_literal_type(&hir_pairs);
+            let dict_ty = self.infer_dict_literal_type(&hir_pairs);
 
-        Ok(HirExpr {
-            kind: HirExprKind::Dict(hir_pairs),
-            ty: dict_ty,
-        })
+            Ok(HirExpr {
+                kind: HirExprKind::Dict(hir_pairs),
+                ty: dict_ty,
+            })
+        })();
+
+        self.expected_target_type = saved_target;
+        result
     }
 
     /// Infer `Dict { key, value }` for a homogeneous dict literal, or `ANY`.

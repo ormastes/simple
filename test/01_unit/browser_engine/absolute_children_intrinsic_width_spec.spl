@@ -1,0 +1,59 @@
+"""
+## Purpose and audience
+Pin that out-of-flow children do not widen a content-sized box. The tab bar of
+a theme draws its edge lines with absolute `::before` and `::after` boxes;
+each was counted as a flex item with a gap, so the bar was up to 8 px too
+wide. Flex, inline-flex, float, table cell and button parents, spaced
+text, fixed boxes and generated boxes are covered; a relative box counts.
+Readers: layout maintainers.
+
+Expected rectangles: `getBoundingClientRect` in Chromium 148 (Electron
+42.5.0, Linux) for the same page at 1440x920, edges rounded to whole px.
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-ABSOLUTE-CHILD-WIDTH-001 — an absolutely positioned or fixed child adds neither its width nor a gap to the content width of its parent.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_text.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id
+}
+
+# "id x y w h" of each box, joined by "; ".
+fn boxes(body: text, ids: [text]) -> text:
+    val html = "<!DOCTYPE html><html><body style='margin:0;font:16px/20px sans-serif'>" + body + "</body></html>"
+    var out = ""
+    for id in ids:  # cpu-lane-loop-ok: at most four probed boxes of a small page
+        val x = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "x")
+        val y = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "y")
+        val w = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "w")
+        val h = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "h")
+        val one = id + " " + x + " " + y + " " + w + " " + h
+        out = if out == "": one else: out + "; " + one
+    out
+
+describe "absolute children and content width":
+    it "adds no width and no gap in flex containers":
+        expect(boxes("<div id='m' style='display:flex;flex-direction:column;align-items:flex-start;width:460px'><div id='o' style='display:flex;gap:4px;position:relative'><i style='position:absolute;left:0;top:0;width:9px;height:3px'></i><div id='a' style='width:30px;height:20px'></div><div id='b' style='width:40px;height:20px'></div><i style='position:absolute;left:0;top:0;'>Ag</i></div></div>", ["m", "o", "a", "b"])).to_equal("m 0 0 460 20; o 0 0 74 20; a 0 0 30 20; b 34 0 40 20")
+        expect(boxes("<div id='m' style='width:460px'><span id='o' style='display:inline-flex;gap:4px;position:relative'><i style='position:absolute;left:0;top:0;width:9px;height:3px'></i><span id='a' style='width:30px;height:20px'></span></span></div>", ["m", "o", "a"])).to_equal("m 0 0 460 25; o 0 0 30 20; a 0 0 30 20")
+        expect(boxes("<div id='m' style='width:460px'><div id='o' style='float:left;position:relative;display:flex;gap:4px'><i style='position:absolute;left:0;top:0;width:9px;height:3px'></i><div id='a' style='width:30px;height:20px'></div></div></div>", ["m", "o", "a"])).to_equal("m 0 0 460 0; o 0 0 30 20; a 0 0 30 20")
+        expect(boxes("<div id='m' style='display:flex;width:460px'><div id='o' style='display:flex;gap:4px'><i style='position:fixed;left:0;top:50px;width:9px;height:3px'></i><div id='a' style='width:30px;height:20px'></div></div><div id='b' style='width:40px;height:20px'></div></div>", ["m", "o", "a", "b"])).to_equal("m 0 0 460 20; o 0 0 30 20; a 0 0 30 20; b 30 0 40 20")
+
+    it "ignores generated boxes too":
+        expect(boxes("<div id='m' style='display:flex;flex-direction:column;align-items:flex-start;width:460px'><style>#o::before,#o::after{content:'';position:absolute;left:0;top:0;width:100%;height:2px}</style><div id='o' style='display:flex;gap:2px;position:relative'><div id='a' style='width:30px;height:20px'></div><div id='b' style='width:40px;height:20px'></div></div></div>", ["m", "o", "a", "b"])).to_equal("m 0 0 460 20; o 0 0 72 20; a 0 0 30 20; b 32 0 40 20")
+
+    it "counts a generated box that is in flow":
+        expect(boxes("<div id='m' style='width:460px'><style>#o::before{content:'';position:relative;width:6px;height:6px}</style><span id='o' style='display:inline-flex;gap:6px'><span id='a' style='width:30px;height:20px'></span></span></div>", ["m", "o", "a"])).to_equal("m 0 0 460 29; o 0 9 42 20; a 12 9 30 20")
+
+    it "adds no width in blocks and lines of text":
+        expect(boxes("<div id='m' style='display:flex;width:460px'><div id='o' style='position:relative;height:20px'><i style='position:absolute;left:0;top:0;width:90px;height:3px;display:block'></i><div id='a' style='width:30px;height:20px'></div></div><div id='b' style='width:40px;height:20px'></div></div>", ["m", "o", "a", "b"])).to_equal("m 0 0 460 20; o 0 0 30 20; a 0 0 30 20; b 30 0 40 20")
+        expect(boxes("<div id='m' style='width:460px'><div id='o' style='float:left;position:relative;height:20px'><span id='a'>Ag</span><i style='position:absolute;left:0;top:0;'>Wide text</i></div></div>", ["m", "o", "a"])).to_equal("m 0 0 460 0; o 0 0 20 20; a 0 1 20 17")
+        expect(boxes("<div id='m' style='width:460px'><div id='o' style='float:left;position:relative'>Ag <i style='position:absolute;left:0;top:0;'>Wide</i><span id='a'>Ag</span></div></div>", ["m", "o", "a"])).to_equal("m 0 0 460 0; o 0 0 44 20; a 24 1 20 17")
+        expect(boxes("<div id='m' style='width:460px'><div id='o' style='float:left;position:relative;height:20px;letter-spacing:1.3px'><i style='position:absolute;left:0;top:0;'>Wide text</i><span id='a'>Ag</span></div></div>", ["m", "o", "a"])).to_equal("m 0 0 460 0; o 0 0 22 20; a 0 1 22 17")
+
+    it "adds no width in table cells and buttons":
+        expect(boxes("<table id='m' style='border-spacing:0'><tr><td id='a' style='padding:0;position:relative'><i style='position:absolute;left:0;top:0;width:90px;height:3px'></i><div style='width:30px;height:20px'></div></td><td id='b' style='padding:0'>Ag</td></tr></table>", ["m", "a", "b"])).to_equal("m 0 0 50 20; a 0 0 30 20; b 30 0 20 20")
+        expect(boxes("<table id='m' style='border-spacing:0'><tr><td id='a' style='padding:0;position:relative'>Ag<i style='position:absolute;left:0;top:0;'>Wide text</i></td><td id='b' style='padding:0'>Ag</td></tr></table>", ["m", "a", "b"])).to_equal("m 0 0 39 20; a 0 0 20 20; b 20 0 19 20")
+        expect(boxes("<div id='m' style='width:460px'><button id='o' style='position:relative;border:0;padding:0;font:16px/20px sans-serif'><i style='position:absolute;left:0;top:0;width:90px;height:3px'></i>Agent</button></div>", ["m", "o"])).to_equal("m 0 0 460 20; o 0 0 42 20")

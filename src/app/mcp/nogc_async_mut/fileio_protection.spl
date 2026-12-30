@@ -2,9 +2,9 @@
 # File I/O Protection Engine
 # Provides rule-based access control for file operations
 
-use nogc_sync_mut.io_runtime.{file_exists, file_read}
-use nogc_sync_mut.path.{normalize_path, basename}
-use nogc_sync_mut.glob.{glob_match}
+use nogc_async_mut.io_runtime.{file_exists, file_read}
+use nogc_async_mut.path.{normalize_path, basename}
+use nogc_async_mut.glob.{glob_match}
 use std.src.core.regex.{compile}
 use std.common.workspace_policy.contracts.{PolicyDecision, WorkspaceOperation}
 use std.nogc_sync_mut.workspace_policy.evaluator.{load_workspace_policy_from_root, evaluate_workspace_path}
@@ -48,25 +48,25 @@ class ProtectionEngine:
 
     # Check if path matches a rule
     fn matches_rule(path: text, rule: ProtectionRule) -> bool:
+        val norm_path = normalize_path(path)
         match rule.rule_type:
             RuleType.Exact:
                 # Normalize paths for comparison
-                val norm_path = normalize_path(path)
                 val norm_pattern = normalize_path(rule.pattern)
                 norm_path == norm_pattern
             RuleType.Glob:
-                glob_match(path, rule.pattern)
+                glob_match(norm_path, rule.pattern)
             RuleType.Regex:
                 # Full path match using regex
                 val pattern = compile(rule.pattern)
-                val m = pattern.match(path)
+                val m = pattern.match(norm_path)
                 if m.is_some():
                     # Check if matched entire string
-                    m.start == 0 and m.end == path.len()
+                    m.start == 0 and m.end == norm_path.len()
                 else:
                     false
             RuleType.RootPolicy:
-                workspace_root_policy_violation(path)
+                workspace_root_policy_violation(norm_path)
 
     # Find first matching rule for path
     fn find_rule(path: text) -> ProtectionRule?:
@@ -108,7 +108,7 @@ class ProtectionEngine:
 
     # Get temp path for redirected file
     fn get_temp_path(path: text) -> text:
-        val filename = basename(path)
+        val filename = _sanitize_temp_filename(basename(path))
         self.temp_base + "/" + filename
 
     # Add a protection rule
@@ -217,7 +217,7 @@ fn load_config(engine: ProtectionEngine, config_path: text):
                     "redirect": RuleAction.Redirect
                     "atomic": RuleAction.Atomic
                     "allow": RuleAction.Allow
-                    _: RuleAction.Allow
+                    _: RuleAction.Deny
 
                 engine.add_rule(pattern, rule_type, action, reason)
 
@@ -234,6 +234,11 @@ fn add_default_rules(engine: ProtectionEngine):
 
 fn add_workspace_root_policy_rule(engine: ProtectionEngine):
     engine.add_rule("FILE.md", RuleType.RootPolicy, RuleAction.Deny, "Workspace root policy from FILE.md")
+
+fn _sanitize_temp_filename(raw: text) -> text:
+    if raw == "" or raw == "." or raw == ".." or raw.contains("/") or raw.contains("\\") or raw.contains("\u{0}"):
+        return "invalid_name"
+    raw
 
 fn workspace_root_policy_violation(path: text) -> bool:
     val norm = normalize_path(path)

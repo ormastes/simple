@@ -1,0 +1,96 @@
+# Purpose and audience: engineers who work on the type check of branches.
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# Tracks: statement_if_branches_with_text_and_bool_refused_2026-12-26
+# @req REQ-SSPEC-UNIT
+"""
+# Branches of a statement need no common type
+
+The value of an `if` or `match` that stands as a statement is dropped, so its
+branches may end in values of different types. Where the value counts (bound,
+returned, last in a function or in a lambda) the branches must still agree.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+val HEAD = "enum Way:\n    Left\n    Right\n\nfn take() -> text:\n    \"x\"\n\nfn bad(m: text) -> bool:\n    print m\n    false\n\n"
+
+# Errors that stop a default build of HEAD plus `body`.
+fn errors(body: text) -> text:
+    val module = parse_full_frontend(HEAD + body, "branches.spl", "branches", Logger(level: 0))
+    var lowering = HirLowering.with_filename("branches.spl")
+    val hir = lowering.lower_module(module)
+    expect(lowering.errors.len()).to_equal(0)
+    collect_module_typecheck_receipt_v1("branches", hir, TypecheckPassSeverity.Advisory).errors.join("\n")
+
+describe "a statement may end its branches in different types":
+    it "if and else":
+        expect(errors("fn f(c: bool) -> bool:\n    if c:\n        take()\n    else:\n        bad(\"m\")\n    c\n")).to_equal("")
+
+    it "an else-if chain":
+        expect(errors("fn f(c: bool, n: i64) -> bool:\n    if c:\n        take()\n    elif n > 3:\n        bad(\"m\")\n    else:\n        take()\n    c\n")).to_equal("")
+
+    it "a match":
+        expect(errors("fn f(w: Way) -> i64:\n    match w:\n        case Left: take()\n        case Right: bad(\"m\")\n    7\n")).to_equal("")
+
+    it "an if val":
+        expect(errors("fn f(o: i64?) -> i64:\n    if val x = o:\n        take()\n    else:\n        bad(\"m\")\n    7\n")).to_equal("")
+
+    it "an unsafe block":
+        expect(errors("fn f(c: bool) -> bool:\n    unsafe:\n        if c:\n            take()\n        else:\n            bad(\"m\")\n    c\n")).to_equal("")
+
+    it "nested in a branch or a match arm of a statement":
+        expect(errors("fn f(c: bool, w: Way) -> bool:\n    if c:\n        if not c:\n            take()\n        else:\n            bad(\"m\")\n    else:\n        match w:\n            case Left: take()\n            case Right: bad(\"m\")\n    c\n")).to_equal("")
+
+    it "last in the body of a loop":
+        expect(errors("fn f(c: bool) -> bool:\n    for i in 0..3:\n        if c:\n            take()\n        else:\n            bad(\"m\")\n    var n = 0\n    while n < 3:\n        n = n + 1\n        if c:\n            take()\n        else:\n            bad(\"m\")\n    c\n")).to_equal("")
+
+    # Lowering treats a last if without a written result type as a statement.
+    it "last in a function without a written result type":
+        expect(errors("fn f(c: bool):\n    if c:\n        take()\n    else:\n        bad(\"m\")\n")).to_equal("")
+
+    it "inside a lambda, before its value":
+        expect(errors("fn f(c: bool) -> i64:\n    val g = \\x:\n        if c:\n            take()\n        else:\n            bad(\"m\")\n        x + 1\n    g(1)\n")).to_equal("")
+
+describe "branches still agree where the value counts":
+    it "bound to a name":
+        expect(errors("fn f(c: bool) -> bool:\n    val v = if c: take() else: bad(\"m\")\n    c\n")).to_contain("E-TYPE-BOOL-TEXT")
+
+    it "a plain last value of a function without a written result type":
+        expect(errors("fn f(c: bool):\n    c == take()\n")).to_contain("E-TYPE-BOOL-TEXT")
+
+    it "last in a function with a result":
+        expect(errors("fn f(c: bool) -> text:\n    if c:\n        take()\n    else:\n        bad(\"m\")\n")).to_contain("E-TYPE-BOOL-TEXT")
+        expect(errors("fn f(w: Way) -> text:\n    match w:\n        case Left: take()\n        case Right: bad(\"m\")\n")).to_contain("E-TYPE-BOOL-TEXT")
+
+    it "last in a branch of the last if of a function with a result":
+        expect(errors("fn f(c: bool) -> text:\n    if c:\n        if not c:\n            take()\n        else:\n            bad(\"m\")\n    else:\n        take()\n")).to_contain("E-TYPE-BOOL-TEXT")
+
+    it "last in a block whose value is bound":
+        expect(errors("fn f(c: bool) -> bool:\n    val v = unsafe:\n        if c:\n            take()\n        else:\n            bad(\"m\")\n    c\n")).to_contain("E-TYPE-BOOL-TEXT")
+
+    it "returned":
+        expect(errors("fn f(c: bool) -> text:\n    return if c: take() else: bad(\"m\")\n")).to_contain("E-TYPE-BOOL-TEXT")
+
+    it "an argument inside a statement":
+        expect(errors("fn f(c: bool) -> bool:\n    bad(if c: take() else: bad(\"m\"))\n    c\n")).to_contain("E-TYPE-BOOL-TEXT")
+        expect(errors("fn f(c: bool) -> bool:\n    if c:\n        bad(if c: take() else: bad(\"m\"))\n    c\n")).to_contain("E-TYPE-BOOL-TEXT")
+
+    it "the value of a lambda":
+        expect(errors("fn f(c: bool) -> bool:\n    val g = \\x: if c: take() else: bad(\"m\")\n    c\n")).to_contain("E-TYPE-BOOL-TEXT")
+
+    it "a wrong statement inside a branch":
+        expect(errors("fn f(c: bool) -> bool:\n    if c:\n        val t: text = bad(\"m\")\n    else:\n        take()\n    c\n")).to_contain("E-TYPE-BOOL-TEXT")
+
+describe "the message":
+    it "names the line of the statement":
+        val found = errors("fn f(c: bool) -> bool:\n    val v = if c: take() else: bad(\"m\")\n    c\n")
+        expect(found).to_contain("E-TYPE-BOOL-TEXT: 13:")

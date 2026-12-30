@@ -508,6 +508,7 @@ impl ModuleResolver {
         package_root: &Path,
         segments: &[String],
         path: &ModulePath,
+        from_file: &Path,
     ) -> Option<ResolvedModule> {
         if segments.is_empty() {
             return None;
@@ -573,6 +574,13 @@ impl ModuleResolver {
 
         for (base, remaining) in attempts {
             if let Ok(resolved) = self.resolve_from_base(base, remaining, path) {
+                // An import never names the file it stands in: `std.sffi.x` inside
+                // the facade `nogc_sync_mut/sffi/x.spl` is its owner `lib/sffi/x.spl`.
+                // Taking the facade left the owner out of the file closure of a
+                // native build, and each name re-exported by it became a stub.
+                if resolved.path == from_file {
+                    continue;
+                }
                 return Some(resolved);
             }
         }
@@ -752,7 +760,8 @@ impl ModuleResolver {
                     }
 
                     if let Some(package_root) = find_stdlib_package_root(from_file) {
-                        if let Some(resolved) = self.resolve_from_stdlib_package_aliases(&package_root, segments, path)
+                        if let Some(resolved) =
+                            self.resolve_from_stdlib_package_aliases(&package_root, segments, path, from_file)
                         {
                             return Ok(resolved);
                         }
@@ -919,6 +928,24 @@ impl ModuleResolver {
                             }
                         }
                         outer = candidate.parent();
+                    }
+                }
+
+                // Strategy 7: from the same nested root, `compiler.*` and
+                // `app.*` live in the enclosing root's `src`. Searched after
+                // everything above, and only up to the repository boundary, so
+                // a nested checkout never binds to the outer one.
+                if segments[0] != "crate" && segments.len() > 1 {
+                    for root in self.project_root.ancestors() {
+                        let source_dir = root.join("src").join(&segments[0]);
+                        if p_is_dir(&source_dir) {
+                            if let Ok(resolved) = self.resolve_from_base(&source_dir, &segments[1..], path) {
+                                return Ok(resolved);
+                            }
+                        }
+                        if p_exists(&root.join(".git")) || p_is_dir(&root.join(".jj")) {
+                            break;
+                        }
                     }
                 }
 

@@ -6,6 +6,7 @@
 # and a GPU-accelerated (or software) 2D engine.
 
 use common.ui.widget.{UIEvent}
+use common.ui.host_input_event.{HOST_WHEEL_UNIT_LINE, host_wheel_scroll_px, host_wheel_milli_from_f64}
 use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use nogc_sync_mut.ui.session.{UISession}
 use nogc_sync_mut.ui.access_store.{ui_access_store_runtime_open_with_override}
@@ -530,9 +531,8 @@ class BrowserApp:
                         return true
         false
 
-    me handle_host_wheel(delta_y: f64) -> bool:
-        val dy_i32 = (0.0 - delta_y * 24.0).to_i32()
-        val dy = if dy_i32 == 0 and delta_y > 0.0: -24 elif dy_i32 == 0 and delta_y < 0.0: 24 else: dy_i32
+    me handle_host_wheel(delta_y: f64, unit: i64 = HOST_WHEEL_UNIT_LINE) -> bool:
+        val dy = host_wheel_scroll_px(host_wheel_milli_from_f64(delta_y), unit)
         if dy == 0:
             return false
         val before_sig = self._scroll_offsets_signature()
@@ -583,7 +583,7 @@ class BrowserApp:
             return self.handle_host_mouse_button(button_code.to_i32(), pressed)
 
         if event_type == GUI_EVT_MOUSE_WHEEL:
-            return self.handle_host_wheel(_host_gui_event.y)
+            return self.handle_host_wheel(_host_gui_event.y, _host_gui_event.wheel_unit)
 
         if event_type == GUI_EVT_RESIZED:
             val new_w = _host_gui_event.x.to_i32() / BROWSER_WINDOW_SCALE
@@ -642,16 +642,18 @@ fn run_shared_wm_browser(title: text) -> i64:
         wm.tick_forever()
     return 0
 
-fn run_browser_gui_with_access_store(file_path: text, port: i32, access_db_path: text, shared_wm: bool = false) -> i64:
-    """Start browser-engine mode for a .ui.sdn file."""
+# reason: exported browser launcher preserves existing port, shared_wm flag, and exit-code signature
+@allow(primitive_api)
+pub fn run_browser_gui_with_access_store(file_path: text, port: i32, access_db_path: text, shared_wm: bool = false) -> i64:
+    """Start browser-engine mode for a .ui.sdn file.
+    Always validates the requested file BEFORE entering the shared-WM loop."""
     dbg_stage("browser", "launch_start")
-    if shared_wm:
-        return run_shared_wm_browser("Simple Browser")
-
-    if not file_exists(file_path):
+    if file_path.trim() == "" or not file_exists(file_path):
         print "Error: File not found: {file_path}"
         return 1
     dbg_stage("browser", "file_checked")
+    if shared_wm:
+        return run_shared_wm_browser("Simple Browser - {file_path}")
 
     val gpu_backend = parse_backend_flag()
     val web_engine = parse_web_engine_flag()

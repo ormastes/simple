@@ -1,10 +1,11 @@
 # Explicit payload owners survive import-surface projection.
 use compiler.frontend.core._AstExpr.nodes.{asm_arm_owner_abi, asm_arm_owner_archs, asm_arm_owner_asm_text, asm_arm_owner_backend, asm_arm_owner_error_msg, asm_arm_owner_is_compile_error, asm_arm_owner_is_wildcard, asm_arm_owner_os, asm_arm_owner_ver_ops, asm_arm_owner_ver_vals}
-use compiler.frontend.parser_types_expr.{Expr, ExprKind, Interpolation}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind, Interpolation, BinOp, WithItem, TRY_EXITS_METHOD, CHAIN_DEFER_METHOD, DEFER_CLEANUP_BEGIN_METHOD, DEFER_CLEANUP_END_METHOD}
 use compiler.frontend.parser_types_utils.{parse_float_literal}
 use compiler.frontend.core.ast_expr.{expr_get_call_type_args}
 use compiler.common.suffix_registry.{SuffixRegistry, CheckedSuffixLookupResult, validate_checked_text_literal}
 use compiler.core.unit_scope.{unit_suffix_resolve_in}
+use compiler.core.defer_shadow.{defer_rename_shadows}
 use compiler.core.ast_stmt.{STMT_USE_IMPORT}
 # Flat AST Bridge: flat expr/stmt/type/decl conversion helpers.
 use compiler.frontend.flat_ast_bridge.*
@@ -16,7 +17,7 @@ use compiler.frontend.trace_policy.{frontend_compiler_trace_enabled}
 # frontend path when the newer parser surface is unavailable.
 
 use compiler.core.parser.{parser_error, parser_error_at, parser_parse_type, parser_advance, par_kind_get}
-use compiler.core.parser_expr.{expr_is_arrow_update}
+use compiler.core.parser_expr.{expr_is_arrow_update, expr_is_colon_block}
 use compiler.frontend.core.lexer.{lex_init_with_path, lex_source_byte_offset, lex_source_char_offset, lexer_state_take,
     lexer_state_install}
 use compiler.core.tokens.{TOK_EOF, TOK_IDENT, TOK_LT, TOK_LT_GENERIC, TOK_GT, TOK_ASSIGN, TOK_COMMA}
@@ -398,7 +399,8 @@ fn convert_visibility_text(vis_text: text) -> Visibility:
 fn convert_decl_is_public(idx: i64) -> bool:
     decl_get_visibility_text(idx) == "public"
 
-fn convert_flat_type(type_expr_idx: i64) -> Type:
+@allow(primitive_api)  # reason: flat AST bridge type index conversion
+pub fn convert_flat_type(type_expr_idx: i64) -> Type:
     if type_expr_idx <= 0:
         return Type(kind: TypeKind.Infer, span: make_span())
     # STAGE-3 IMPORTED-MODULE-`val` MISREAD -- root fix for the whole family
@@ -1005,7 +1007,7 @@ fn flat_bridge_build_string_regions(value: text, span: Span) -> (text, [Interpol
                 # `{x:?}` marks the debug form (owner decision 2026-12-05).
                 val (part_idx, is_debug) = parse_interpolation_fragment_formatted_at(value[region_start + 1:i], region_offset, region_line, region_col)
                 if part_idx < 0:
-                    interpolation_note_malformed_region(value[region_start:i + 1])
+                    interpolation_note_malformed_region(value[region_start:i + 1], region_line, region_col)
                     chunks.push(value[copied_until:region_start])
                     chunks.push(interpolation_literalize_region(
                         value[region_start:i + 1]))
@@ -1019,7 +1021,7 @@ fn flat_bridge_build_string_regions(value: text, span: Span) -> (text, [Interpol
                     ))
         i = i + 1
     if depth != 0:
-        interpolation_note_malformed_region(value[region_start:n])
+        interpolation_note_malformed_region(value[region_start:n], region_line, region_col)
         return (value, [])
     if copied_until == 0:
         return (value, interps)
@@ -1118,6 +1120,8 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
             return Expr(kind: ExprKind.StringLit(flat_bridge_decode_brace_escapes(str_regions_val), None), span: span)
     if tag == EXPR_BOOL_LIT:
         return Expr(kind: ExprKind.BoolLit(expr_get_int(idx) != 0), span: span)
+    if tag == EXPR_ATOM:
+        return Expr(kind: ExprKind.StringLit(expr_get_str(idx), None), span: span)
     if tag == EXPR_NIL_LIT:
         return Expr(kind: ExprKind.NilLit, span: span)
     if tag == EXPR_BLOCK or tag == EXPR_DO_BLOCK:
@@ -1160,6 +1164,21 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
         val callee = convert_flat_expr(expr_get_left(idx))
         val arg_indices = expr_get_args(idx)
         val arg_names = expr_get_arg_names(idx)
+        if arg_names.len() >= 2 and arg_indices.len() >= 2 and arg_names[0] == ":grid" and arg_names[1] == ":block":
+            val kl_grid = convert_flat_expr(arg_indices[0])
+            val kl_block = convert_flat_expr(arg_indices[1])
+            var kl_args: [CallArg] = []
+            var kai = 2
+            while kai < arg_indices.len():
+                val ka_name = if kai < arg_names.len(): arg_names[kai] else: ""
+                kl_args = kl_args.push(CallArg(
+                    has_name: ka_name != "",
+                    name: ka_name,
+                    value: convert_flat_expr(arg_indices[kai]),
+                    span: span
+                ))
+                kai = kai + 1
+            return Expr(kind: ExprKind.KernelLaunch(callee, kl_grid, kl_block, kl_args), span: span)
         var args: [CallArg] = []
         var ai = 0
         while ai < arg_indices.len():
@@ -1377,6 +1396,9 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
         return Expr(kind: ExprKind.MatchCase(em_scrut, em_arms), span: span)
     if tag == EXPR_RETURN:
         val ret_expr = convert_flat_expr(expr_get_left(idx))
+        if g_pending_defers.len() > g_pending_defer_base:
+            val exit_stmts = defer_exit_replay(Some(ret_expr), "__simple$defer_return_expr_{idx}", span)
+            return Expr(kind: ExprKind.Block(Block(stmts: exit_stmts, span: span)), span: span)
         return Expr(kind: ExprKind.Return(ret_expr), span: span)
     if tag == EXPR_LAMBDA:
         val lambda_body_exprs = expr_get_stmts(idx)
@@ -1395,6 +1417,10 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
         # -> Block conversion the if-expression bridge already uses, then wrap
         # it as ExprKind.Block so HIR/MIR thread the tail value through
         # lower_hir_block / lower_block exactly like if/match arm bodies do.
+        # `return` and `?` in the body leave the lambda, not the function
+        # around it: its pending defers are not run there.
+        val outer_defer_base = g_pending_defer_base
+        g_pending_defer_base = g_pending_defers.len()
         val body_expr = if lambda_body_exprs.len() > 0:
             val lam_body0 = lambda_body_exprs[0]
             if expr_get_tag(lam_body0) == EXPR_BLOCK:
@@ -1403,6 +1429,7 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
                 convert_flat_expr(lam_body0)
         else:
             Expr(kind: ExprKind.NilLit, span: span)
+        g_pending_defer_base = outer_defer_base
         var lambda_params: [LambdaParam] = []
         val lp_names = expr_get_args(idx)
         val lp_types = expr_get_call_type_args(idx)
@@ -1419,13 +1446,20 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
                 span: span
             ))
             lpi = lpi + 1
-        return Expr(kind: ExprKind.Lambda(lambda_params, body_expr), span: span)
+        var lambda_ret_types: [Type] = []
+        if lp_types.len() > lp_names.len():
+            val ret_type_tag = lp_types[lp_names.len()]
+            if ret_type_tag > 0:
+                lambda_ret_types.push(convert_flat_type(ret_type_tag))
+        return Expr(kind: ExprKind.Lambda(lambda_params, body_expr), span: span, explicit_call_types: lambda_ret_types, colon_block: expr_is_colon_block(idx))
     if tag == EXPR_NULL_COALESCE:
         val lhs = convert_flat_expr(expr_get_left(idx))
         val rhs = convert_flat_expr(expr_get_right(idx))
         return Expr(kind: ExprKind.NullCoalesce(lhs, rhs), span: span)
     if tag == EXPR_OPTIONAL_CHAIN:
-        val obj = convert_flat_expr(expr_get_left(idx))
+        var obj = convert_flat_expr(expr_get_left(idx))
+        if g_pending_defers.len() > g_pending_defer_base:
+            obj = chain_defer_operand(obj, span)
         return Expr(kind: ExprKind.OptionalChain(obj, expr_get_str(idx)), span: span)
     if tag == EXPR_STRUCT_LIT:
         val struct_name = expr_get_str(idx)
@@ -1485,6 +1519,8 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
         return Expr(kind: ExprKind.ForceUnwrap(fu_inner), span: span)
     if tag == EXPR_TRY:
         val try_inner = convert_flat_expr(expr_get_left(idx))
+        if g_pending_defers.len() > g_pending_defer_base:
+            return defer_try_replay(try_inner, idx, span)
         return Expr(kind: ExprKind.Try(try_inner), span: span)
     if tag == EXPR_CAST:
         # `expr as Type` -- expr_cast() stores the operand in LEFT and the
@@ -1874,7 +1910,7 @@ fn convert_flat_pattern(pat_eid: i64) -> Pattern:
         if nm == "_":
             return Pattern(kind: PatternKind.Wildcard, span: pspan)
         return Pattern(kind: PatternKind.Binding(nm, false), span: pspan)
-    elif ptag == EXPR_INT_LIT or ptag == EXPR_FLOAT_LIT or ptag == EXPR_STRING_LIT or ptag == EXPR_BOOL_LIT or ptag == EXPR_NIL_LIT or ptag == EXPR_SUFFIXED_LIT:
+    elif ptag == EXPR_INT_LIT or ptag == EXPR_FLOAT_LIT or ptag == EXPR_STRING_LIT or ptag == EXPR_ATOM or ptag == EXPR_BOOL_LIT or ptag == EXPR_NIL_LIT or ptag == EXPR_SUFFIXED_LIT:
         # Suffixed literals retain their cast/type information. Treating 1u8
         # as a wildcard made every tagged-byte decoder arm unconditional.
         # EXPR_NIL_LIT was NOT in this list and fell through to the Wildcard
@@ -2009,7 +2045,7 @@ fn convert_flat_pattern(pat_eid: i64) -> Pattern:
 # Scope shipped here (task option 2, not full function-scope defer): a `defer`
 # registered directly at the TOP LEVEL of a function body runs, in LIFO order,
 # before every `return` in that function (including early returns nested in
-# if/while/for) and at fall-off-the-end -- including when ordinary statements
+# if/while/for), before the exit of a `?` and at fall-off-the-end -- including when ordinary statements
 # follow the `defer` (e.g. `fn work(): defer f(); g(); h()`, no explicit
 # `return`). Explicit return expressions and typed implicit tails are saved
 # before cleanup, so replay cannot steal or change the selected return value.
@@ -2039,6 +2075,9 @@ fn convert_flat_pattern(pat_eid: i64) -> Pattern:
 fn defer_unsupported_marker(span: Span) -> Stmt:
     Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Ident("__defer_unsupported_placement__"), span: span)), span: span)
 
+fn errdefer_unsupported_marker(span: Span) -> Stmt:
+    Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Ident("__errdefer_unsupported__"), span: span)), span: span)
+
 # Per-function stack of pending top-level `defer` replay statements, in
 # encounter (registration) order. Reset/saved-and-restored around each
 # `convert_decl_fn` call so nested function-like conversions (if any reuse
@@ -2060,27 +2099,105 @@ var g_pending_defers: [[Stmt]] = []
 # (native_method_call_hir_lowering_invalid_array_handle_2026-11-07).
 var g_pending_defer_base: i64 = 0
 
-# '$' cannot occur in a source identifier, so these bridge-owned locals
-# cannot capture a user binding. The raw statement ID is unique per body.
-fn defer_return_replay(value: Expr?, statement_id: i64, span: Span) -> [Stmt]:
+# Number of top-level `defer`s currently active in this function (0..k).
+# '$' cannot occur in a source identifier.
+val DEFER_STATE_LOCAL: text = "__simple$defer_state"
+
+fn defer_state_init(span: Span) -> Stmt:
+    Stmt(kind: StmtKind.Var(DEFER_STATE_LOCAL, None, Expr(kind: ExprKind.IntLit(0), span: span)), span: span)
+
+fn defer_state_assign(depth: i64, span: Span) -> Stmt:
+    val target = Expr(kind: ExprKind.Ident(DEFER_STATE_LOCAL), span: span)
+    val value = Expr(kind: ExprKind.IntLit(depth), span: span)
+    Stmt(kind: StmtKind.Assign(target, None, value), span: span)
+
+fn defer_state_cmp(op: BinOp, bound: i64, span: Span) -> Expr:
+    val lhs = Expr(kind: ExprKind.Ident(DEFER_STATE_LOCAL), span: span)
+    val rhs = Expr(kind: ExprKind.IntLit(bound), span: span)
+    Expr(kind: ExprKind.Binary(op, lhs, rhs), span: span)
+
+fn defer_cleanup_marker_stmt(method: text, span: Span) -> Stmt:
+    val recv = Expr(kind: ExprKind.Ident(DEFER_STATE_LOCAL), span: span)
+    Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.MethodCall(recv, method, []), span: span)), span: span)
+
+# Unreachable on normal flow (`__simple$defer_state` is always >= 0).
+# Denying AOP advice jumps directly to `__simple_defer_cleanup`, which runs
+# active defers LIFO (decrementing state before each so a denial inside a defer
+# runs only earlier defers and never re-enters the same defer).
+fn defer_cleanup_if_stmt(base: i64, span: Span) -> Stmt:
+    var body: [Stmt] = [defer_cleanup_marker_stmt(DEFER_CLEANUP_BEGIN_METHOD, span)]
+    var group_index = g_pending_defers.len() - 1
+    while group_index >= base:
+        val depth = group_index - base
+        var arm_stmts: [Stmt] = [defer_state_assign(depth, span)]
+        val group = g_pending_defers[group_index]
+        var statement_index = 0
+        while statement_index < group.len():
+            arm_stmts.push(group[statement_index])
+            statement_index = statement_index + 1
+        val guard = defer_state_cmp(BinOp.GtEq, depth + 1, span)
+        body.push(Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.If(guard, Block(stmts: arm_stmts, span: span), None), span: span)), span: span))
+        group_index = group_index - 1
+    body.push(defer_cleanup_marker_stmt(DEFER_CLEANUP_END_METHOD, span))
+    val never = defer_state_cmp(BinOp.Lt, 0, span)
+    Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.If(never, Block(stmts: body, span: span), None), span: span)), span: span)
+
+# The bodies of the defers pending in the current function, last one first.
+fn defer_replay_stmts(span: Span) -> [Stmt]:
     var result: [Stmt] = []
-    val name = "__simple$defer_return_{statement_id}"
-    if val expression = value:
-        result.push(Stmt(kind: StmtKind.Val(name, None, expression), span: span))
     var group_index = g_pending_defers.len() - 1
     while group_index >= g_pending_defer_base:
+        result.push(defer_state_assign(group_index - g_pending_defer_base, span))
         val group = g_pending_defers[group_index]
         var statement_index = 0
         while statement_index < group.len():
             result.push(group[statement_index])
             statement_index = statement_index + 1
         group_index = group_index - 1
+    result
+
+# '$' cannot occur in a source identifier, so these bridge-owned locals
+# cannot capture a user binding. The raw statement ID is unique per body.
+fn defer_return_replay(value: Expr?, statement_id: i64, span: Span) -> [Stmt]:
+    defer_exit_replay(value, "__simple$defer_return_{statement_id}", span)
+
+fn defer_exit_replay(value: Expr?, name: text, span: Span) -> [Stmt]:
+    var result: [Stmt] = []
+    if val expression = value:
+        result.push(Stmt(kind: StmtKind.Val(name, None, expression), span: span))
+    for statement in defer_replay_stmts(span):
+        result.push(statement)
     if value.is_some():
         val saved = Expr(kind: ExprKind.Ident(name), span: span)
         result.push(Stmt(kind: StmtKind.Return(saved), span: span))
     else:
         result.push(Stmt(kind: StmtKind.Return(None), span: span))
     result
+
+# `operand?` with pending defers. The defers run between the evaluation of the
+# operand and the exit, as for `return`:
+#     val t = operand
+#     if <t leaves the function>: defers
+#     t?
+fn defer_try_replay(operand: Expr, expr_id: i64, span: Span) -> Expr:
+    val name = "__simple$defer_try_{expr_id}"
+    val saved = Expr(kind: ExprKind.Ident(name), span: span)
+    val exits = Expr(kind: ExprKind.MethodCall(saved, TRY_EXITS_METHOD, []), span: span)
+    val replay = Block(stmts: defer_replay_stmts(span), span: span)
+    val stmts = [
+        Stmt(kind: StmtKind.Val(name, None, operand), span: span),
+        Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.If(exits, replay, None), span: span)), span: span),
+        Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Try(saved), span: span)), span: span)
+    ]
+    Expr(kind: ExprKind.Block(Block(stmts: stmts, span: span)), span: span)
+
+# The receiver of `operand?.member` with pending defers. Whether the link can
+# leave the function depends on the type of the operand, which is not known
+# here, so the defers travel with the operand (CHAIN_DEFER_METHOD).
+fn chain_defer_operand(operand: Expr, span: Span) -> Expr:
+    val replay = Expr(kind: ExprKind.Block(Block(stmts: defer_replay_stmts(span), span: span)), span: span)
+    val carried = CallArg(has_name: false, name: "", value: replay, span: span)
+    Expr(kind: ExprKind.MethodCall(operand, CHAIN_DEFER_METHOD, [carried]), span: span)
 
 # Convert one raw statement for inclusion in a statement LIST (function body,
 # if/while/for/match body, ...). Unlike `convert_flat_stmt` (one raw stmt ->
@@ -2092,8 +2209,8 @@ fn defer_return_replay(value: Expr?, statement_id: i64, span: Span) -> [Stmt]:
 pub fn convert_flat_stmt_in_list(idx: i64, is_top_level: bool) -> [Stmt]:
     val tag = stmt_get_tag(idx)
     if tag == STMT_DEFER:
+        val d_span = flat_stmt_span(idx)
         if is_top_level:
-            val d_span = make_span()
             val d_body = stmt_get_body(idx)
             if d_body.len() > 0:
                 # Block-form `defer:` -- convert each body statement (in its
@@ -2111,21 +2228,23 @@ pub fn convert_flat_stmt_in_list(idx: i64, is_top_level: bool) -> [Stmt]:
                 g_pending_defers.push(d_group)
             else:
                 val d_expr = convert_flat_expr(stmt_get_expr(idx))
-                g_pending_defers.push([Stmt(kind: StmtKind.Expr(d_expr), span: d_span)])
-            return []
+                val d_expr_span = if d_expr.span.line > 0: d_expr.span else: d_span
+                g_pending_defers.push([Stmt(kind: StmtKind.Expr(d_expr), span: d_expr_span)])
+            return [defer_state_assign(g_pending_defers.len() - g_pending_defer_base, d_span)]
         else:
-            return [defer_unsupported_marker(make_span())]
+            return [defer_unsupported_marker(d_span)]
     elif tag == STMT_ERRDEFER:
         # errdefer (run-only-on-error) semantics are not implemented on the
         # native path at all yet — refuse loudly everywhere, top-level or not.
-        return [defer_unsupported_marker(make_span())]
+        return [errdefer_unsupported_marker(flat_stmt_span(idx))]
     elif tag == STMT_RETURN:
         if g_pending_defers.len() == g_pending_defer_base:
             return [convert_flat_stmt(idx)]
+        val ret_span = flat_stmt_span(idx)
         val expression_id = stmt_get_expr(idx)
         if expression_id >= 0:
-            return defer_return_replay(convert_flat_expr(expression_id), idx, make_span())
-        return defer_return_replay(None, idx, make_span())
+            return defer_return_replay(convert_flat_expr(expression_id), idx, ret_span)
+        return defer_return_replay(None, idx, ret_span)
     else:
         return [convert_flat_stmt(idx)]
 
@@ -2151,7 +2270,7 @@ fn convert_flat_if_stmt(root_idx: i64) -> Stmt:
             flat_bridge_report_unhandled_node("if-chain", current)
             return defer_unsupported_marker(make_span())
         walked_arms = walked_arms + 1
-        val arm_span = make_span()
+        val arm_span = flat_stmt_span(current)
         val condition = convert_flat_expr(stmt_get_expr(current))
         val then_stmts = stmt_get_body(current)
         var then_body: [Stmt] = []
@@ -2351,7 +2470,7 @@ fn convert_flat_stmt(idx: i64) -> Stmt:
                     Expr(kind: ExprKind.ExistsCheck(init_expr), span: span)
         else:
             init_expr
-        return Stmt(kind: StmtKind.Val(name, type_, bound_expr), span: span, bind_optional_payload: stmt_is_if_val_decl(idx), binding_explicit_presence: stmt_is_if_val_decl(idx) and explicit_presence)
+        return Stmt(kind: StmtKind.Val(name, type_, bound_expr), span: span, bind_optional_payload: stmt_is_if_val_decl(idx), binding_explicit_presence: stmt_is_if_val_decl(idx) and explicit_presence, binds_named_fn: expr_is_named_fn(init_idx))
     elif tag == STMT_VAR_DECL:
         val name = stmt_get_name(idx)
         val type_idx = stmt_get_type(idx)
@@ -2417,6 +2536,10 @@ fn convert_flat_stmt(idx: i64) -> Stmt:
                 body.push(b_expanded[bk])
                 bk = bk + 1
             bi = bi + 1
+        if stmt_get_name(idx) == "__context_object__" and stmt_get_expr(idx) >= 0:
+            val ctx_expr = convert_flat_expr(stmt_get_expr(idx))
+            val with_item = WithItem(context_expr: ctx_expr, has_target: true, target: "__context_object__", span: span)
+            return Stmt(kind: StmtKind.With([with_item], Block(stmts: body, span: span)), span: span)
         return Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Block(Block(stmts: body, span: span)), span: span)), span: span)
     elif tag == STMT_GPU_LAUNCH:
         # Lane C2: this arm EXISTS but is a silent no-op -- it discards the
@@ -2470,12 +2593,14 @@ fn convert_flat_stmt(idx: i64) -> Stmt:
             ))
             mi = mi + 1
         return Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.MatchCase(m_scrut, m_arms), span: span)), span: span)
-    elif tag == STMT_DEFER or tag == STMT_ERRDEFER:
+    elif tag == STMT_DEFER:
         # Defensive catch-all: any call site that didn't route through
         # `convert_flat_stmt_in_list` (see above) — e.g. a future/unaudited
         # nested-body loop — must never silently drop a defer. Refuse loudly
         # instead of falling through to the generic NilLit no-op below.
         return defer_unsupported_marker(span)
+    elif tag == STMT_ERRDEFER:
+        return errdefer_unsupported_marker(span)
     else:
         # Generic "we don't know what this stmt node kind is" fallback --
         # mirrors the convert_flat_expr fallback above; see
@@ -2549,6 +2674,7 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
     val trace_reset = flat_bridge_trace_ast_reset_enabled()
     if trace_reset and body.len() > 0 and body[body.len() - 1] >= stmt_count():
         print "[convert_decl_fn] STALE-BODY-SUSPECT name={name} body_len={body.len()} body_first={body[0]} body_last={body[body.len() - 1]} live_stmt_count={stmt_count()} reset_seq={ast_reset_seq_get()}"
+    defer_rename_shadows(body)
     var stmts: [Stmt] = []
     # Scope the pending-defer stack to this function's own body so a
     # re-entrant conversion can't leak defers across function boundaries.
@@ -2566,6 +2692,15 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
     var contract_proof_uses = ""
     var si = 0
     val body_len = body.len()
+    var has_top_level_defer = false
+    var di_scan = 0
+    while di_scan < body_len:
+        if stmt_get_tag(body[di_scan]) == STMT_DEFER:
+            has_top_level_defer = true
+        di_scan = di_scan + 1
+    if has_top_level_defer:
+        stmts.push(defer_state_init(span))
+    var last_stmt_start = stmts.len()
     while si < body_len:
         if trace_reset and body[si] >= stmt_count():
             print "[convert_decl_fn] OOB-ABOUT-TO-HIT name={name} si={si} stmt_idx={body[si]} live_stmt_count={stmt_count()}"
@@ -2602,6 +2737,7 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
                 elif raw_tag == STMT_CONTRACT_OUT_ERR:
                     contract_error_binding = stmt_get_name(body[si])
         else:
+            last_stmt_start = stmts.len()
             val expanded = convert_flat_stmt_in_list(body[si], true)
             var k = 0
             while k < expanded.len():
@@ -2637,16 +2773,21 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
         #     and return it after replay. Non-expression typed tails remain
         #     refused until their control-flow cases are supported.
         val last_raw_tag = if body_len > 0: stmt_get_tag(body[body_len - 1]) else: -1
+        val cleanup_if = defer_cleanup_if_stmt(pending_defer_base, span)
         if last_raw_tag == STMT_DEFER:
-            var dj = g_pending_defers.len() - 1
-            while dj >= pending_defer_base:
-                val dj_group = g_pending_defers[dj]
-                var dji = 0
-                while dji < dj_group.len():
-                    stmts.push(dj_group[dji])
-                    dji = dji + 1
-                dj = dj - 1
-        elif last_raw_tag != STMT_RETURN:
+            stmts.push(cleanup_if)
+            for statement in defer_replay_stmts(span):
+                stmts.push(statement)
+        elif last_raw_tag == STMT_RETURN:
+            var with_cleanup: [Stmt] = []
+            var wi = 0
+            while wi < stmts.len():
+                if wi == last_stmt_start:
+                    with_cleanup.push(cleanup_if)
+                with_cleanup.push(stmts[wi])
+                wi = wi + 1
+            stmts = with_cleanup
+        else:
             if has_ret:
                 # Preserve the implicit tail before cleanup, exactly as for
                 # an explicit return. A non-expression tail still needs a
@@ -2657,24 +2798,21 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
                     match tail.kind:
                         case StmtKind.Expr(expression):
                             val replay = defer_return_replay(expression, body[body_len - 1], tail.span)
-                            stmts[tail_index] = replay[0]
-                            var replay_index = 1
+                            stmts[tail_index] = cleanup_if
+                            var replay_index = 0
                             while replay_index < replay.len():
                                 stmts.push(replay[replay_index])
                                 replay_index = replay_index + 1
                         case _:
-                            stmts.push(defer_unsupported_marker(make_span()))
+                            stmts.push(cleanup_if)
+                            stmts.push(defer_unsupported_marker(tail.span))
                 else:
-                    stmts.push(defer_unsupported_marker(make_span()))
+                    stmts.push(cleanup_if)
+                    stmts.push(defer_unsupported_marker(span))
             else:
-                var ej = g_pending_defers.len() - 1
-                while ej >= pending_defer_base:
-                    val ej_group = g_pending_defers[ej]
-                    var eji = 0
-                    while eji < ej_group.len():
-                        stmts.push(ej_group[eji])
-                        eji = eji + 1
-                    ej = ej - 1
+                stmts.push(cleanup_if)
+                for statement in defer_replay_stmts(span):
+                    stmts.push(statement)
     while g_pending_defers.len() > pending_defer_base:
         val _dropped_defer_group = g_pending_defers.pop()
     g_pending_defer_base = outer_pending_defer_base
@@ -3180,27 +3318,12 @@ fn convert_decl_extern_fn(idx: i64) -> ParserFunction:
 fn text_parse_int_simple(s: text) -> i64:
     var result: i64 = 0
     var i = 0
-    while i < s.len():
+    val n = s.byte_len()
+    while i < n:
+        val code = s.byte_at(i)
         result = result * 10
-        val ch = s[i]
-        if ch == "1":
-            result = result + 1
-        elif ch == "2":
-            result = result + 2
-        elif ch == "3":
-            result = result + 3
-        elif ch == "4":
-            result = result + 4
-        elif ch == "5":
-            result = result + 5
-        elif ch == "6":
-            result = result + 6
-        elif ch == "7":
-            result = result + 7
-        elif ch == "8":
-            result = result + 8
-        elif ch == "9":
-            result = result + 9
+        if code >= 49 and code <= 57:
+            result = result + (code - 48)
         i = i + 1
     result
 

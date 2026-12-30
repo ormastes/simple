@@ -32,7 +32,10 @@ use common.ui.widget_hit.{
     widget_hit_test, widget_set_pressed, widget_clear_pressed,
     widget_dispatch_click, widget_dispatch_scroll, widget_dispatch_key,
     widget_scrollbar_pointer_down, widget_scrollbar_pointer_move,
-    widget_scrollbar_pointer_up
+    widget_scrollbar_pointer_up,
+    widget_dispatch_pointer_down, widget_dispatch_pointer_move,
+    widget_dispatch_pointer_up,
+    widget_selected_text, widget_replace_selection, widget_select_all
 }
 use std.nogc_sync_mut.ui.widget_draw_ir_font.{widget_tree_to_draw_ir_font}
 use common.ui.draw_ir.{
@@ -48,7 +51,11 @@ use common.ui.glyph_bitmap_5x7.{glyph_index_for_char}
 use common.ui.draw_ir_v2_to_v3.{draw_ir_v2_to_v3, draw_ir_v2_to_v3_with_ids}
 use common.ui.draw_ir_v3.{DrawIrV3Scene}
 use common.ui.screen_host.{ScreenHost}
-use common.ui.host_input_event.{HostInputEvent, host_key_text, HOST_BTN_LEFT, HOST_BTN_NONE}
+use common.ui.host_input_event.{
+    HostInputEvent, host_key_text, HOST_BTN_LEFT, HOST_BTN_NONE,
+    HOST_MOD_CTRL, HOST_MOD_META
+}
+use common.ui.key_code.{CANON_A, CANON_C, CANON_V, CANON_X}
 
 # --- Id suffixes ----------------------------------------------------------
 
@@ -518,12 +525,15 @@ fn _pressed_target(prefix: text) -> text:
 fn _set_pressed_target(prefix: text, target_id: text):
     set_internal_prop("{prefix}{SC_PROBE}", "pressed_target", target_id)
 
+fn _is_text_input_kind(kind: text) -> bool:
+    kind == "input" or kind == "textfield" or kind == "textarea"
+
 fn _actionable_target(root: WidgetNode, w: i32, h: i32, x: i32, y: i32) -> text:
     val hit = widget_hit_test(root, w, h, x, y)
     if not hit.found:
         return ""
     val kind = WidgetNode(id: hit.id).kind_name()
-    if kind == "button" or kind == "checkbox" or kind == "input" or kind == "textfield":
+    if kind == "button" or kind == "checkbox" or _is_text_input_kind(kind):
         return hit.id
     # Menubar items are Text-kind by construction (builder.spl `menubar`), but
     # they ARE the showcase toolbar's click targets: root.id is
@@ -571,7 +581,15 @@ fn showcase_apply(st: UIState, ev: HostInputEvent, w: i32, h: i32) -> UIState:
                     widget_clear_pressed(root)
                     val hit = _actionable_target(root, w, h, x, y)
                     if hit != "":
-                        widget_set_pressed(root, w, h, x, y)
+                        val hit_kind = WidgetNode(id: hit).kind_name()
+                        if _is_text_input_kind(hit_kind):
+                            # Focus text widgets immediately on pointer_down and
+                            # begin drag-selection so dragging outside the box
+                            # retains focus and completes selection cleanly.
+                            widget_dispatch_pointer_down(root, w, h, x, y)
+                            out = _focus(out, hit)
+                        else:
+                            widget_set_pressed(root, w, h, x, y)
                     _set_pressed_target(prefix, hit)
                     _probe(prefix, "press {hit} @{x},{y}")
                 else:
@@ -581,11 +599,16 @@ fn showcase_apply(st: UIState, ev: HostInputEvent, w: i32, h: i32) -> UIState:
                 widget_scrollbar_pointer_move(root, w, h, y)
                 _sync_linked(prefix)
                 if _drag_active(prefix):
+                    if root.get_prop("ui_text_select_node_id") != "":
+                        widget_dispatch_pointer_move(root, w, h, x, y)
                     _probe_drag(prefix, x, y)
                 else:
                     _probe(prefix, "move @{x},{y}")
             else:
+                val text_sel_id = root.get_prop("ui_text_select_node_id")
                 widget_scrollbar_pointer_up(root)
+                if text_sel_id != "":
+                    widget_dispatch_pointer_up(root, w, h, x, y)
                 val armed = _pressed_target(prefix)
                 val released = _actionable_target(root, w, h, x, y)
                 widget_clear_pressed(root)
@@ -602,6 +625,9 @@ fn showcase_apply(st: UIState, ev: HostInputEvent, w: i32, h: i32) -> UIState:
                             _probe(prefix, "screen {SC_SCREENS[menu_idx]}")
                     else:
                         _probe(prefix, "release rejected @{x},{y}")
+                elif text_sel_id != "":
+                    out = _focus(out, text_sel_id)
+                    _probe(prefix, "select {text_sel_id} @{x},{y}")
                 else:
                     _probe(prefix, "up @{x},{y}")
                 _set_pressed_target(prefix, "")
@@ -609,10 +635,32 @@ fn showcase_apply(st: UIState, ev: HostInputEvent, w: i32, h: i32) -> UIState:
                 _clear_drag_anchor(prefix)
         HostInputEvent.Key(code, ch, down, mods):
             if down:
-                val key = host_key_text(ev)
-                widget_dispatch_key(st.focused_id, key)
-                _append_typed(prefix, ch)
-                _probe(prefix, "key '{ch}' code {code} mods {mods}")
+                val primary_mod = (mods & (HOST_MOD_CTRL | HOST_MOD_META)) != 0
+                val focus_is_text = st.focused_id != "" and _is_text_input_kind(WidgetNode(id: st.focused_id).kind_name())
+                if primary_mod and focus_is_text and (code == CANON_A or ch == "a" or ch == "A"):
+                    widget_select_all(st.focused_id)
+                    _probe(prefix, "select_all {st.focused_id}")
+                elif primary_mod and focus_is_text and (code == CANON_C or ch == "c" or ch == "C"):
+                    val sel = widget_selected_text(st.focused_id)
+                    set_internal_prop(root.id, "sc_clipboard", sel)
+                    _probe(prefix, "copy '{sel}'")
+                elif primary_mod and focus_is_text and (code == CANON_X or ch == "x" or ch == "X"):
+                    val sel = widget_selected_text(st.focused_id)
+                    if sel != "":
+                        set_internal_prop(root.id, "sc_clipboard", sel)
+                        widget_replace_selection(st.focused_id, "")
+                    _probe(prefix, "cut '{sel}'")
+                elif primary_mod and focus_is_text and (code == CANON_V or ch == "v" or ch == "V"):
+                    val clip = get_internal_prop(root.id, "sc_clipboard")
+                    if clip != "":
+                        widget_replace_selection(st.focused_id, clip)
+                    _probe(prefix, "paste '{clip}'")
+                else:
+                    val key = host_key_text(ev)
+                    widget_dispatch_key(st.focused_id, key)
+                    if not primary_mod:
+                        _append_typed(prefix, ch)
+                    _probe(prefix, "key '{ch}' code {code} mods {mods}")
         HostInputEvent.Resize(nw, nh):
             _probe(prefix, "resize {nw}x{nh}")
     out

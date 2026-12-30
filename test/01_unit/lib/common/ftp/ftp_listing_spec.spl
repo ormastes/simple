@@ -1,0 +1,153 @@
+"""
+## Purpose and audience
+Purpose: LIST, MLSD, path and local-name handling of std.common.ftp on hostile text.
+Audience: engineers of the FTP client (lane L4) and server (lane L5).
+Plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md sections 4.5 and L4.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+
+use std.spec.*
+use std.common.time_utils.{timestamp_from_components}
+use std.common.ftp.wire_text.{ftp_decimal_text, ftp_display_text, ftp_wire_text}
+use std.common.ftp.listing.{
+    FtpListEntry, FtpEntryKind, ftp_entry_kind_name, ftp_list_line_parse, ftp_list_line_render,
+    ftp_mlsd_line_parse, ftp_mlsd_line_render, ftp_time_parse, ftp_time_render
+}
+use std.common.ftp.path.{ftp_path_quote, ftp_path_unquote, ftp_path_resolve, ftp_entry_name_admitted, ftp_local_name}
+
+fn at(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> i64:
+    timestamp_from_components(year, month, day, hour, minute, 0, 0)
+
+fn now() -> i64: at(2026, 12, 22, 14, 0)
+
+fn shown(entry: FtpListEntry) -> text:
+    "{ftp_entry_kind_name(entry.kind)}|{entry.name}|{entry.size}|{ftp_time_render(entry.mtime_us)}|{entry.mode}"
+
+fn listed(line: text) -> text:
+    match ftp_list_line_parse(line, now()):
+        case Err(_): "err"
+        case Ok(found):
+            if val entry = found: shown(entry) else: "none"
+
+fn machine(line: text) -> text:
+    match ftp_mlsd_line_parse(line):
+        case Err(_): "err"
+        case Ok(entry): shown(entry)
+
+fn local(name: text) -> text:
+    match ftp_local_name(name):
+        case Err(_): "err"
+        case Ok(value): value
+
+describe "LIST lines":
+    it "reads Unix lines, keeping the spaces of a name":
+        expect(listed("-rw-r--r--   1 root      root                   11 Dec 22 13:36  a  b")).to_equal("file| a  b|11|20261222133600|420")
+        expect(listed("drwxr-xr-x  2 u g 4096 Jan  5  2020 d")).to_equal("dir|d|4096|20200105000000|493")
+
+    it "reads links, a missing group and device numbers":
+        expect(listed("lrwxrwxrwx 1 u g 7 Jan 5 2020 l -> /etc/x")).to_equal("link|l|7|20200105000000|511")
+        expect(listed("-rw------- 1 user 9 Jan 5 2020 f")).to_equal("file|f|9|20200105000000|384")
+        expect(listed("crw-rw---- 1 root tty 4, 64 Jan 5 2020 ttyS0")).to_equal("other|ttyS0|64|20200105000000|432")
+
+    it "places a date without a year in the past":
+        expect(listed("-rw-r--r-- 1 u g 1 Dec 30 10:00 f")).to_equal("file|f|1|20251230100000|420")
+
+    it "reads DOS lines":
+        expect(listed("01-05-20  10:07PM       <DIR>          Program Files")).to_equal("dir|Program Files|-1|20200105220700|-1")
+        expect(listed("01-05-2020  12:07AM                1234 a.txt")).to_equal("file|a.txt|1234|20200105000700|-1")
+
+    it "skips the total line and refuses anything else":
+        expect(listed("total 12")).to_equal("none")
+        expect(listed("")).to_equal("none")
+        expect(listed("ls: x: Permission denied")).to_equal("err")
+        expect(listed("-rw-r--r-- 1 u g 99999999999999999999 Jan 5 2020 f")).to_equal("err")
+        expect(listed("-rw-r--r-- 1 u g 1 Feb 31 2020 f")).to_equal("err")
+        expect(listed("-rw-r--r-- 1 u g 1 Jan 5 2020 ")).to_equal("err")
+
+    it "renders lines that read back":
+        val entry = FtpListEntry(name: "a b", kind: FtpEntryKind.File, size: 5, mtime_us: at(2020, 1, 5, 0, 0), mode: 416)
+        expect(listed(ftp_list_line_render(entry, now()))).to_equal(shown(entry))
+        val recent = FtpListEntry(name: "d", kind: FtpEntryKind.Dir, size: 0, mtime_us: at(2026, 12, 1, 8, 30), mode: 493)
+        expect(listed(ftp_list_line_render(recent, now()))).to_equal(shown(recent))
+
+describe "MLSD lines":
+    it "reads facts in any case and order":
+        expect(machine("Type=file;Size=12;Modify=20200105101112.345;UNIX.mode=0644; a b")).to_equal("file|a b|12|20200105101112|420")
+        expect(machine("modify=20200105101112;type=dir; d")).to_equal("dir|d|-1|20200105101112|-1")
+        expect(machine("type=cdir; /x")).to_equal("current|/x|-1||-1")
+        expect(machine("type=OS.unix=slink:/etc; l")).to_equal("link|l|-1||-1")
+
+    it "refuses a line without a type, a name or a valid size":
+        expect(machine("size=12; a")).to_equal("err")
+        expect(machine("type=file;")).to_equal("err")
+        expect(machine("type=file; ")).to_equal("err")
+        expect(machine("type=file;size=-1; a")).to_equal("err")
+        expect(machine("type=file;modify=20201305101112; a")).to_equal("err")
+
+    it "renders lines that read back":
+        val entry = FtpListEntry(name: "a; b", kind: FtpEntryKind.File, size: 5, mtime_us: at(2020, 1, 5, 6, 7), mode: 416)
+        expect(machine(ftp_mlsd_line_render(entry))).to_equal(shown(entry))
+
+describe "FTP times":
+    it "reads MDTM text and refuses impossible dates":
+        expect(ftp_time_parse("20200229235960")).to_equal(-1)
+        expect(ftp_time_parse("20210229000000")).to_equal(-1)
+        expect(ftp_time_parse("2020")).to_equal(-1)
+        expect(ftp_time_parse("20200105000000")).to_equal(at(2020, 1, 5, 0, 0))
+        expect(ftp_time_render(-1)).to_equal("")
+
+describe "FTP names and paths":
+    it "round-trips a quoted path":
+        expect(ftp_path_quote("/a\"b")).to_equal("\"/a\"\"b\"")
+        expect(ftp_path_unquote("\"/a\"\"b\" created")).to_equal("/a\"b")
+        expect(ftp_path_unquote("no quote")).to_equal("")
+        expect(ftp_path_unquote("\"open")).to_equal("")
+
+    it "resolves paths without climbing above the root":
+        expect(ftp_path_resolve("/a/b", "../c/./d//e")).to_equal("/a/c/d/e")
+        expect(ftp_path_resolve("/a", "../../..")).to_equal("/")
+        expect(ftp_path_resolve("/a", "/x/../y")).to_equal("/y")
+        expect(ftp_path_resolve("a", "../../b")).to_equal("../b")
+
+    it "refuses entry names that would leave the directory":
+        expect(ftp_entry_name_admitted("a b")).to_equal(true)
+        expect(ftp_entry_name_admitted("..")).to_equal(false)
+        expect(ftp_entry_name_admitted(".")).to_equal(false)
+        expect(ftp_entry_name_admitted("")).to_equal(false)
+        expect(ftp_entry_name_admitted("../x")).to_equal(false)
+        expect(ftp_entry_name_admitted("/etc/passwd")).to_equal(false)
+        expect(ftp_entry_name_admitted("a\nb")).to_equal(false)
+        expect(ftp_entry_name_admitted("a\0b")).to_equal(false)
+
+    it "keeps only the last component of a local name and refuses special ones":
+        expect(local("report.pdf")).to_equal("report.pdf")
+        expect(local("..\\x")).to_equal("err")
+        expect(local("c:x")).to_equal("err")
+        expect(local("..")).to_equal("err")
+        expect(local("/pub/")).to_equal("err")
+        expect(local("/pub/../x")).to_equal("x")
+        expect(local("a\u{1b}[2J")).to_equal("err")
+
+    it "refuses numbers over the bound, over 64 bits, and signed ones":
+        expect(ftp_decimal_text("9", 2)).to_equal(-1)
+        expect(ftp_decimal_text("2", 2)).to_equal(2)
+        expect(ftp_decimal_text("9223372036854775807", 9223372036854775807)).to_equal(9223372036854775807)
+        expect(ftp_decimal_text("9223372036854775808", 9223372036854775807)).to_equal(-1)
+        expect(ftp_decimal_text("99999999999999999999", 9223372036854775807)).to_equal(-1)
+        expect(ftp_decimal_text("-1", 9223372036854775807)).to_equal(-1)
+
+    it "refuses a twelve-hour time that does not exist":
+        for time in ["99:07PM", "13:07PM", "00:07AM", "10:07XM", "10:07P", "10:07PMx"]:
+            expect(listed("01-05-20  {time}  12 a.txt")).to_equal("err")
+
+    it "keeps bytes that are not UTF-8 visible":
+        expect(ftp_wire_text([97u8, 0x9Bu8, 98u8, 0xFFu8])).to_equal("a\u{fffd}b\u{fffd}")
+
+    it "names control and direction characters instead of printing them":
+        expect(ftp_display_text("a\u{1b}[2Jb")).to_equal("a<U+001B>[2Jb")
+        expect(ftp_display_text("a\u{9b}2Jb")).to_equal("a<U+009B>2Jb")
+        expect(ftp_display_text("bidi\u{202e}gnp.exe")).to_equal("bidi<U+202E>gnp.exe")
+        expect(ftp_display_text("a\u{2066}b\u{200f}c\u{feff}")).to_equal("a<U+2066>b<U+200F>c<U+FEFF>")
+        expect(ftp_display_text("\u{e0041}")).to_equal("<U+E0041>")
+        expect(ftp_display_text("\u{65e5}\u{672c} \u{1f600}")).to_equal("\u{65e5}\u{672c} \u{1f600}")
+        expect(ftp_display_text("caf\u{e9}")).to_equal("caf\u{e9}")

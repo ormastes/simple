@@ -1,0 +1,97 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/shadow_knockout.spl 80%
+# @req REQ-LIQUID-003
+# design: doc/05_design/theme_pro_four_config.md
+
+"""An outer shadow is cut out under its own translucent box, in one plane.
+
+The cut-out used to be built in a hidden copy of the plane read back after the
+shadows. The caller released that copy and the plane before the shadows, never
+the plane after them, so each repaint of a shadowed translucent box lost one
+box of pixels. The cut-out now writes into the plane it is given.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.helpers.shadow_knockout.{engine2d_shadow_knockout_plane}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{engine2d_mix256}
+use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
+
+class KoCorners:
+    tl: i32
+    tr: i32
+    br: i32
+    bl: i32
+
+fn ko_radius(radius: i32, width: i32, height: i32) -> i32:
+    val half: i32 = if width < height: width / 2 else: height / 2
+    if radius > half: half else: radius
+
+fn ko_plane(count: i64, seed: i64) -> [u32]:
+    var px: [u32] = [0u32; count]
+    var i: i64 = 0
+    while i < count:
+        val v: i64 = (i * 2654435 + seed * 7919 + (i / 7) * 104729) & 0xFFFFFFFF
+        px[i] = v as u32
+        i = i + 1
+    px
+
+# Pixel (col, row) by the definition: what was under the box, mixed with what
+# the shadows left by the coverage of the rounded box.
+fn ko_expected(pre: u32, post: u32, px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, c: KoCorners) -> u32:
+    val cov = rounded_rect_coverage256(px, py, x, y, w, h,
+        ko_radius(c.tl, w, h), ko_radius(c.tr, w, h), ko_radius(c.br, w, h), ko_radius(c.bl, w, h))
+    if cov >= 256:
+        return pre
+    engine2d_mix256(pre, post, cov)
+
+# Wrong pixels for one box, its region clipped to a frame of fw x fh.
+fn ko_wrong(x: i32, y: i32, w: i32, h: i32, fw: i32, fh: i32, c: KoCorners) -> i64:
+    val kx: i32 = if x > 0: x else: 0
+    val ky: i32 = if y > 0: y else: 0
+    val kw: i32 = (if x + w < fw: x + w else: fw) - kx
+    val kh: i32 = (if y + h < fh: y + h else: fh) - ky
+    val count: i64 = (kw as i64) * (kh as i64)
+    val pre = ko_plane(count, 1)
+    val before = ko_plane(count, 2)
+    var post = ko_plane(count, 2)
+    val out = engine2d_shadow_knockout_plane(pre, post, kx, ky, kw, kh, x, y, w, h,
+        ko_radius(c.tl, w, h), ko_radius(c.tr, w, h), ko_radius(c.br, w, h), ko_radius(c.bl, w, h))
+    if out.len() != count or post.len() != count:
+        return -1
+    var wrong: i64 = 0
+    var i: i64 = 0
+    while i < count:
+        val px: i32 = kx + ((i % (kw as i64)) as i32)
+        val py: i32 = ky + ((i / (kw as i64)) as i32)
+        val want = ko_expected(pre[i], before[i], px, py, x, y, w, h, c)
+        # `post` itself holds the result: there is no second plane.
+        if out[i] != want or post[i] != want:
+            wrong = wrong + 1
+        i = i + 1
+    wrong
+
+fn ko_corners(a: i32, b: i32, c: i32, d: i32) -> KoCorners:
+    KoCorners(tl: a, tr: b, br: c, bl: d)
+
+
+describe "outer shadow cut out under its box":
+    it "restores what was under the box, in the plane it is given":
+        val shapes = [ko_corners(0, 0, 0, 0), ko_corners(12, 12, 12, 12), ko_corners(3, 0, 17, 9), ko_corners(40, 40, 40, 40), ko_corners(0, 20, 0, 0)]
+        var cases: i64 = 0
+        for c in shapes:
+            expect(ko_wrong(10, 10, 80, 50, 200, 120, c)).to_equal(0)
+            expect(ko_wrong(-15, -7, 80, 50, 200, 120, c)).to_equal(0)
+            expect(ko_wrong(150, 90, 80, 50, 200, 120, c)).to_equal(0)
+            expect(ko_wrong(-5, 10, 30, 90, 20, 60, c)).to_equal(0)
+            expect(ko_wrong(-30, 0, 33, 20, 200, 120, c)).to_equal(0)
+            expect(ko_wrong(4, 4, 1, 1, 200, 120, c)).to_equal(0)
+            expect(ko_wrong(4, 4, 7, 3, 200, 120, c)).to_equal(0)
+            cases = cases + 7
+        expect(cases).to_equal(35)
+
+    it "returns the plane unchanged when the sizes do not agree":
+        val pre = ko_plane(10, 1)
+        var post = ko_plane(12, 2)
+        val out = engine2d_shadow_knockout_plane(pre, post, 0, 0, 4, 3, 0, 0, 4, 3, 0, 0, 0, 0)
+        expect(out.len()).to_equal(12)
+        expect(out[5]).to_equal(ko_plane(12, 2)[5])

@@ -856,15 +856,16 @@ fn _parse_placeholder_candidate(line: text, lambda_start: i64) -> Option<ShortGr
             return None
     if not _short_placeholder_quotes_are_safe(expr: expr, param: param):
         return None
-    if expr.contains("(") and not _short_placeholder_calls_are_safe(expr: expr, param: param):
+    val in_higher_order = _short_enclosing_callee_is_higher_order(line: line, lambda_start: lambda_start)
+    if expr.contains("(") and not _short_placeholder_calls_are_safe(expr: expr, param: param, in_higher_order: in_higher_order):
         return None
     val replacement = "_1"
-    if _short_placeholder_expr_is_unary_not_safe(expr: expr, param: param):
+    if _short_placeholder_expr_is_unary_not_safe(expr: expr, param: param, in_higher_order: in_higher_order):
         val unary_new_text = _short_replace_plain_identifier(expr: expr, param: param, replacement: replacement)
         if unary_new_text == expr:
             return None
         return Some(ShortGrammarPlaceholderCandidate(new_text: unary_new_text, end_offset: expr_end))
-    if not _short_placeholder_expr_is_safe_identity(line: line, lambda_start: lambda_start, expr: expr, param: param) and not _short_placeholder_expr_is_safe(expr) and not _short_placeholder_expr_is_single_param_call(expr: expr, param: param) and not _short_placeholder_expr_is_param_cast(expr: expr, param: param) and not _short_placeholder_expr_is_call_with_safe_args(expr: expr, param: param) and not _short_placeholder_expr_is_field_access(expr: expr, param: param) and not _short_placeholder_expr_is_presence_check(expr: expr, param: param) and not _short_placeholder_expr_is_unary_not_safe(expr: expr, param: param) and not _short_placeholder_expr_is_array_literal(expr: expr, param: param) and not _short_placeholder_expr_is_interpolation(expr: expr, param: param):
+    if not _short_placeholder_expr_is_safe_identity(line: line, lambda_start: lambda_start, expr: expr, param: param) and not _short_placeholder_expr_is_safe(expr) and not _short_placeholder_expr_is_single_param_call(expr: expr, param: param) and not _short_placeholder_expr_is_param_cast(expr: expr, param: param) and not _short_placeholder_expr_is_call_with_safe_args(expr: expr, param: param, in_higher_order: in_higher_order) and not _short_placeholder_expr_is_field_access(expr: expr, param: param) and not _short_placeholder_expr_is_presence_check(expr: expr, param: param) and not _short_placeholder_expr_is_unary_not_safe(expr: expr, param: param, in_higher_order: in_higher_order) and not _short_placeholder_expr_is_array_literal(expr: expr, param: param) and not _short_placeholder_expr_is_interpolation(expr: expr, param: param):
         return None
 
     val new_text = if _short_placeholder_expr_is_interpolation(expr: expr, param: param):
@@ -929,6 +930,9 @@ fn _parse_compact_placeholder_candidate(line: text, lambda_start: i64) -> Option
     if not _short_placeholder_brackets_are_param_free(expr: expr, param: param):
         return None
     if not _short_placeholder_quotes_are_safe(expr: expr, param: param):
+        return None
+    val in_higher_order = _short_enclosing_callee_is_higher_order(line: line, lambda_start: lambda_start)
+    if expr.contains("(") and not _short_placeholder_calls_are_safe(expr: expr, param: param, in_higher_order: in_higher_order):
         return None
     val new_text = _short_replace_plain_identifier(expr: expr, param: param, replacement: "_1")
     if new_text == expr:
@@ -1047,40 +1051,100 @@ fn _short_placeholder_expr_has_binary_operator(expr: text) -> bool:
         i = i + 1
     false
 
-fn _short_placeholder_calls_are_safe(expr: text, param: text) -> bool:
+fn _short_is_higher_order_callee_name(name: text) -> bool:
+    if (name == "map" or name == "mapped" or name == "filter" or name == "reject" or
+            name == "any" or name == "all" or name == "each" or name == "for_each" or
+            name == "flat_map" or name == "compact_map" or name == "map_err" or
+            name == "and_then" or name == "then" or name == "reduce" or name == "fold"):
+        return true
+    name.ends_with("_map") or name.ends_with("_filter") or name.ends_with("_any") or name.ends_with("_all") or name.ends_with("_each")
+
+fn _short_callee_name_before_paren(text_src: text, open_paren: i64) -> text:
+    var end = open_paren
+    while end > 0 and (text_src.slice(end - 1, end) == " " or text_src.slice(end - 1, end) == "\t"):
+        end = end - 1
+    var start = end
+    while start > 0 and _short_is_identifier_char(text_src.slice(start - 1, start)):
+        start = start - 1
+    if start >= end:
+        return ""
+    text_src.slice(start, end)
+
+fn _short_enclosing_callee_is_higher_order(line: text, lambda_start: i64) -> bool:
+    var i = lambda_start - 1
+    var paren_depth = 0
+    var bracket_depth = 0
+    var in_string = false
+    while i >= 0:
+        val ch = line.slice(i, i + 1)
+        if ch == "\"" and not (i > 0 and line.slice(i - 1, i) == "\\"):
+            in_string = not in_string
+        elif not in_string:
+            if ch == ")":
+                paren_depth = paren_depth + 1
+            elif ch == "]":
+                bracket_depth = bracket_depth + 1
+            elif ch == "[" and bracket_depth > 0:
+                bracket_depth = bracket_depth - 1
+            elif ch == "(":
+                if paren_depth == 0 and bracket_depth == 0:
+                    val callee = _short_callee_name_before_paren(text_src: line, open_paren: i)
+                    return _short_is_higher_order_callee_name(callee)
+                if paren_depth > 0:
+                    paren_depth = paren_depth - 1
+        i = i - 1
+    false
+
+fn _short_placeholder_calls_are_safe(expr: text, param: text, in_higher_order: bool) -> bool:
     var i = 0
+    var in_string = false
     while i < expr.len():
-        if expr.slice(i, i + 1) == "(":
+        val ch = expr.slice(i, i + 1)
+        if ch == "\\" and in_string:
+            i = i + 2
+            continue
+        if ch == "\"":
+            in_string = not in_string
+            i = i + 1
+            continue
+        if not in_string and ch == "(":
             val close = _find_matching_paren_on_line(text: expr, open_paren: i)
             if close < 0:
                 return false
             val inner = expr.slice(i + 1, close).trim()
-            if inner != "" and not _short_placeholder_call_args_are_safe(inner: inner, param: param):
-                return false
-            i = close + 1
+            val callee = _short_callee_name_before_paren(text_src: expr, open_paren: i)
+            if callee != "":
+                # A nested higher-order call forms its own placeholder lambda boundary.
+                if _short_is_higher_order_callee_name(callee) and _short_expr_contains_plain_identifier(expr: inner, param: param):
+                    return false
+                if inner != "" and not _short_placeholder_call_args_are_safe(inner: inner, param: param, in_higher_order: in_higher_order):
+                    return false
+                if inner != "" and inner.contains("(") and not _short_placeholder_calls_are_safe(expr: inner, param: param, in_higher_order: in_higher_order):
+                    return false
+                i = close + 1
+            else:
+                i = i + 1
         else:
             i = i + 1
     true
 
-fn _short_placeholder_call_args_are_safe(inner: text, param: text) -> bool:
-    var start = 0
-    while start <= inner.len():
-        val comma = _short_find_text_from(line: inner, needle: ",", search_from: start)
-        val end = if comma < 0: inner.len() else: comma
-        val arg = inner.slice(start, end).trim()
-        if not _short_placeholder_call_arg_is_safe(arg: arg, param: param):
+fn _short_placeholder_call_args_are_safe(inner: text, param: text, in_higher_order: bool) -> bool:
+    for raw_arg in _split_top_level_csv(inner):
+        val trimmed = raw_arg.trim()
+        val colon_pos = _find_top_level_colon(trimmed)
+        val arg = if colon_pos >= 0: trimmed.slice(colon_pos + 1).trim() else: trimmed
+        if not _short_placeholder_call_arg_is_safe(arg: arg, param: param, in_higher_order: in_higher_order):
             return false
-        if comma < 0:
-            return true
-        start = comma + 1
     true
 
-fn _short_placeholder_call_arg_is_safe(arg: text, param: text) -> bool:
+fn _short_placeholder_call_arg_is_safe(arg: text, param: text, in_higher_order: bool) -> bool:
     if not _short_expr_contains_plain_identifier(expr: arg, param: param):
         return true
     if arg == param:
         return true
-    _short_placeholder_expr_is_safe(arg) or _short_placeholder_expr_is_single_param_call(expr: arg, param: param) or _short_placeholder_expr_is_param_cast(expr: arg, param: param) or _short_placeholder_expr_is_index_access(expr: arg, param: param) or _short_placeholder_expr_is_receiver_no_arg_method_call(expr: arg, param: param) or _short_placeholder_expr_is_call_with_safe_args(expr: arg, param: param) or _short_placeholder_expr_is_field_access(expr: arg, param: param) or _short_placeholder_expr_is_presence_check(expr: arg, param: param) or _short_placeholder_expr_is_unary_not_safe(expr: arg, param: param)
+    if not in_higher_order:
+        return false
+    _short_placeholder_expr_is_safe(arg) or _short_placeholder_expr_is_single_param_call(expr: arg, param: param) or _short_placeholder_expr_is_param_cast(expr: arg, param: param) or _short_placeholder_expr_is_index_access(expr: arg, param: param) or _short_placeholder_expr_is_receiver_no_arg_method_call(expr: arg, param: param) or _short_placeholder_expr_is_call_with_safe_args(expr: arg, param: param, in_higher_order: in_higher_order) or _short_placeholder_expr_is_field_access(expr: arg, param: param) or _short_placeholder_expr_is_presence_check(expr: arg, param: param) or _short_placeholder_expr_is_unary_not_safe(expr: arg, param: param, in_higher_order: in_higher_order)
 
 fn _short_placeholder_brackets_are_param_free(expr: text, param: text) -> bool:
     var i = 0
@@ -1151,7 +1215,7 @@ fn _short_placeholder_expr_is_array_literal(expr: text, param: text) -> bool:
     val inner = expr.slice(1, expr.byte_len() - 1).trim()
     if inner == "":
         return true
-    _short_placeholder_call_args_are_safe(inner: inner, param: param)
+    _short_placeholder_call_args_are_safe(inner: inner, param: param, in_higher_order: true)
 
 fn _short_placeholder_expr_is_receiver_no_arg_method_call(expr: text, param: text) -> bool:
     val prefix = param + "."
@@ -1168,7 +1232,7 @@ fn _short_placeholder_expr_is_param_cast(expr: text, param: text) -> bool:
         return false
     _short_is_simple_type_name(expr.slice(prefix.byte_len(), expr.byte_len()).trim())
 
-fn _short_placeholder_expr_is_unary_not_safe(expr: text, param: text) -> bool:
+fn _short_placeholder_expr_is_unary_not_safe(expr: text, param: text, in_higher_order: bool) -> bool:
     val prefix = "not "
     if not expr.starts_with(prefix):
         return false
@@ -1178,7 +1242,7 @@ fn _short_placeholder_expr_is_unary_not_safe(expr: text, param: text) -> bool:
     val field_prefix = param + "."
     if inner.starts_with(field_prefix):
         return _short_is_plain_identifier(inner.slice(field_prefix.byte_len(), inner.byte_len()))
-    _short_placeholder_expr_is_safe(inner) or _short_placeholder_expr_is_single_param_call(expr: inner, param: param) or _short_placeholder_expr_is_receiver_no_arg_method_call(expr: inner, param: param) or _short_placeholder_expr_is_call_with_safe_args(expr: inner, param: param) or _short_placeholder_expr_is_field_access(expr: inner, param: param) or _short_placeholder_expr_is_presence_check(expr: inner, param: param)
+    _short_placeholder_expr_is_safe(inner) or _short_placeholder_expr_is_single_param_call(expr: inner, param: param) or _short_placeholder_expr_is_receiver_no_arg_method_call(expr: inner, param: param) or _short_placeholder_expr_is_call_with_safe_args(expr: inner, param: param, in_higher_order: in_higher_order) or _short_placeholder_expr_is_field_access(expr: inner, param: param) or _short_placeholder_expr_is_presence_check(expr: inner, param: param)
 
 fn _short_placeholder_position_is_inside_brackets(expr: text, pos: i64) -> bool:
     var depth = 0
@@ -1204,14 +1268,14 @@ fn _short_placeholder_expr_is_single_param_call(expr: text, param: text) -> bool
         return false
     expr.slice(open + 1, close).trim() == param
 
-fn _short_placeholder_expr_is_call_with_safe_args(expr: text, param: text) -> bool:
+fn _short_placeholder_expr_is_call_with_safe_args(expr: text, param: text, in_higher_order: bool) -> bool:
     val open = _short_find_text_from(line: expr, needle: "(", search_from: 0)
     if open <= 0:
         return false
     val close = _find_matching_paren_on_line(text: expr, open_paren: open)
     if close != expr.len() - 1:
         return false
-    _short_placeholder_call_args_are_safe(inner: expr.slice(open + 1, close).trim(), param: param)
+    _short_placeholder_call_args_are_safe(inner: expr.slice(open + 1, close).trim(), param: param, in_higher_order: in_higher_order)
 
 fn _short_expr_contains_plain_identifier(expr: text, param: text) -> bool:
     if param == "_":

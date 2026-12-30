@@ -1,0 +1,64 @@
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Dict-backed generic class method arguments with inner T (Tuple, Result, Cell)
+
+Reproducer for `native_dict_class_method_argument_inner_t_raw_2026-12-26`:
+In `class Opt<T>` holding `hash: Dict<i64, T>`:
+- `pget(p: (i64, T)) -> T` previously returned `5` for `40` (raw word decoded as tagged).
+- `rget(r: Result<T, text>, d: T) -> T` previously returned `5` for `40` and crashed/misread `text`.
+- `mk(c: Cell<T>) -> (i64, T)` previously returned `320` for `40` (un-decoded tagged result).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Generic dict-class method arguments containing inner T, native repro":
+    if host_os() != "linux":
+        skip("encodes inner T in Tuple, Result, and Cell arguments and decodes results", "the link line uses Linux linker flags")
+    else:
+        it "runs pget, rget, and mk accurately for i64 and text":
+            step("Compile and run Opt<i64> and Opt<text> with Tuple, Result, and Cell args")
+            val src = r"""class Cell<T>:
+    v: T
+
+struct Box<T>:
+    v: T
+
+class Opt<T>:
+    hash: Dict<i64, T>
+    fn pget(p: (i64, T)) -> T:
+        p.1
+    fn rget(r: Result<T, text>, d: T) -> T:
+        match r:
+            case Ok(v): v
+            case Err(_): d
+    fn mk(c: Cell<T>) -> (i64, T):
+        (1, self.hash[2])
+    fn bmk(b: Box<T>) -> (i64, T):
+        (1, self.hash[2])
+
+fn main():
+    val o: Opt<i64> = Opt(hash: {2: 40})
+    val p = o.pget((1, 40))
+    val r = o.rget(Ok(40), 0)
+    val re = o.rget(Err("e"), 9)
+    val c: Cell<i64> = Cell(v: 40)
+    val m = o.mk(c)
+    val b: Box<i64> = Box(v: 40)
+    val bm = o.bmk(b)
+    val ot: Opt<text> = Opt(hash: {2: "ok"})
+    val pt = ot.pget((1, "hi"))
+    val rt = ot.rget(Ok("yes"), "no")
+    val ret = ot.rget(Err("e"), "fallback")
+    val ct: Cell<text> = Cell(v: "cell")
+    val mt = ot.mk(ct)
+    print "{p}|{r}|{re}|{m.1}|{bm.1}|{pt}|{rt}|{ret}|{mt.1}"
+"""
+            expect(native_program_output(src, "dict_class_inner_t_arg_repro")).to_equal(
+                "40|40|9|40|40|hi|yes|fallback|ok\n"
+            )

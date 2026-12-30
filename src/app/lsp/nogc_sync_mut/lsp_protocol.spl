@@ -2,66 +2,116 @@
 # Uses Content-Length framing for editor/plugin clients and accepts a raw JSON
 # line as a fallback for ad-hoc local testing.
 
-extern fn stdin_read_char() -> text
+use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_line_raw, stdin_read_text}
 use std.nogc_sync_mut.env.variables.{env_get}
 use app.lsp.nogc_sync_mut.lsp_json.{text_byte_len}
 use app.lsp.nogc_sync_mut.lsp_json.{jo2, jo3, jp, js}
 use std.nogc_sync_mut.sffi.diag.{diag_print_raw}
 
+val LSP_MAX_HEADER_LINES: i64 = 128
+val LSP_MAX_HEADER_BYTES: i64 = 65536
+val LSP_MAX_CONTENT_LENGTH: i64 = 16777216
+
+fn _lsp_is_ascii_ws(b: i64) -> bool:
+    b == 32 or b == 9
+
+fn _lsp_ascii_lower(b: i64) -> i64:
+    if b >= 65 and b <= 90: b + 32 else: b
+
+fn _lsp_strip_eol(line: text) -> text:
+    var end = line.byte_len()
+    if end > 0 and line.byte_at(end - 1) == 10:
+        end = end - 1
+    if end > 0 and line.byte_at(end - 1) == 13:
+        end = end - 1
+    if end == line.byte_len():
+        return line
+    line.substring(0, end)
+
+fn _lsp_is_content_length_header(line: text) -> bool:
+    val prefix = "content-length:"
+    val plen = prefix.byte_len()
+    if line.byte_len() < plen:
+        return false
+    var i: i64 = 0
+    while i < plen:
+        if _lsp_ascii_lower(line.byte_at(i)) != prefix.byte_at(i):
+            return false
+        i = i + 1
+    true
+
+fn _lsp_parse_content_length_value(line: text) -> i64:
+    var i: i64 = 15
+    val n = line.byte_len()
+    while i < n and _lsp_is_ascii_ws(line.byte_at(i)):
+        i = i + 1
+    var end = n
+    while end > i and _lsp_is_ascii_ws(line.byte_at(end - 1)):
+        end = end - 1
+    val digits_len = end - i
+    if digits_len <= 0 or digits_len > 10:
+        return -1
+    var length: i64 = 0
+    while i < end:
+        val b = line.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        length = length * 10 + (b - 48)
+        if length > LSP_MAX_CONTENT_LENGTH:
+            return -1
+        i = i + 1
+    if length <= 0:
+        return -1
+    length
+
 pub fn lsp_read_line_chars() -> text:
-    var parts: [text] = []
-    while true:
-        val ch = stdin_read_char()
-        if ch == "":
-            if parts.length() == 0:
-                return ""
-            return parts.join("")
-        parts.push(ch)
-        if ch == "\n":
-            return parts.join("")
+    stdin_read_line_raw()
 
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn lsp_read_chars(count: i64) -> text:
-    var parts: [text] = []
-    var i = 0
-    while i < count:
-        val ch = stdin_read_char()
-        if ch == "":
-            break
-        parts.push(ch)
-        i = i + 1
-    parts.join("")
+    if count <= 0 or count > LSP_MAX_CONTENT_LENGTH:
+        return ""
+    stdin_read_text(count)
 
 pub fn lsp_read_message() -> text:
-    var content_length = 0
+    var content_length: i64 = 0
+    var seen_content_length = false
+    var header_lines: i64 = 0
+    var header_bytes: i64 = 0
+    var saw_header_end = false
     while true:
-        var line = lsp_read_line_chars()
-        if line == "":
-            if content_length > 0:
-                break
+        val raw_line = lsp_read_line_chars()
+        if raw_line == "":
             return ""
-        if line == "\r\n" or line == "\r" or line == "\n":
-            if content_length > 0:
+        header_lines = header_lines + 1
+        header_bytes = header_bytes + raw_line.byte_len()
+        if header_lines > LSP_MAX_HEADER_LINES or header_bytes > LSP_MAX_HEADER_BYTES:
+            return ""
+        val line = _lsp_strip_eol(raw_line)
+        if line == "":
+            if seen_content_length:
+                saw_header_end = true
                 break
             continue
-        if line.ends_with("\r\n"):
-            line = line.substring(0, line.byte_len() - 2)
-        elif line.ends_with("\n"):
-            line = line.substring(0, line.byte_len() - 1)
-        elif line.ends_with("\r"):
-            line = line.substring(0, line.byte_len() - 1)
 
-        # Fallback mode for local debugging.
-        if line.starts_with("{"):
+        # Fallback mode for local debugging (only before any framing header).
+        if header_lines == 1 and not seen_content_length and line.starts_with("{"):
             return line
 
-        if line.starts_with("Content-Length:"):
-            var len_str = line.replace("Content-Length:", "")
-            len_str = len_str.trim()
-            content_length = (len_str.to_int() ?? 0)
-    if content_length <= 0:
+        if _lsp_is_content_length_header(line):
+            val parsed_len = _lsp_parse_content_length_value(line)
+            if parsed_len <= 0:
+                return ""
+            if seen_content_length and content_length != parsed_len:
+                return ""
+            content_length = parsed_len
+            seen_content_length = true
+    if not saw_header_end or content_length <= 0 or content_length > LSP_MAX_CONTENT_LENGTH:
         return ""
-    lsp_read_chars(content_length)
+    val body = lsp_read_chars(content_length)
+    if body.byte_len() != content_length:
+        return ""
+    body
 
 pub fn lsp_write_message(body: text):
     if body == "":

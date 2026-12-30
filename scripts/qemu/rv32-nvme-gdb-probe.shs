@@ -1,0 +1,60 @@
+# Shared by the QEMU runner and the offline GDB transcript controls.
+
+read_word() (
+  addr=$(printf '0x%x' "$(($1))") || return 1
+  probe=$(mktemp -d "$GDB_READ_DIR/read.XXXXXX") || return 1
+  printf 'x/wx %s\n' "$addr" >"$probe/request.gdb" || return 1
+  rc=0
+  gdb_run "$probe/request.gdb" >"$probe/gdb.stdout" 2>"$probe/gdb.stderr" || rc=$?
+  printf '%s\n' "$rc" >"$probe/gdb.status" || return 1
+  if [ "$rc" -ne 0 ]; then
+    echo "GDB read $addr failed with exit $rc (see $probe)" >&2
+    return "$rc"
+  fi
+
+  LC_ALL=C awk -v address="$addr" '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*0x[[:xdigit:]]+(:|[[:space:]]+<[^>]+>:)/ {
+      reads++
+      reported = $1
+      sub(/:$/, "", reported)
+      if (detached || tolower(reported) != address ||
+          $0 !~ /^[[:space:]]*0x[[:xdigit:]]+([[:space:]]+<[^>]+>)?:[[:space:]]+0x[[:xdigit:]]+[[:space:]]*$/ ||
+          length($NF) != 10) bad = 1
+      value = tolower($NF)
+    }
+    /^RV32_NVME_GDB_DETACHED$/ {
+      if (reads != 1) bad = 1
+      detached++
+    }
+    END {
+      if (bad || reads != 1 || detached != 1) exit 1
+      print value
+    }
+  ' <"$probe/gdb.stdout" || {
+    echo "GDB read $addr lacks one exact word and a subsequent explicit detach (see $probe)" >&2
+    return 1
+  }
+)
+
+wait_for_completion() (
+  tries=0
+  while :; do
+    completion=$(read_word 0x80100050) || return $?
+    case "$completion" in
+      0x00000001) return 0 ;;
+      0x00000000) ;;
+      *) echo "$1: unexpected completion value $completion" >&2; return 1 ;;
+    esac
+    if ! kill -0 "$qemu_pid" 2>/dev/null; then
+      echo "$1: QEMU exited" >&2
+      return 1
+    fi
+    tries=$((tries + 1))
+    if [ "$tries" -ge 100 ]; then
+      echo "$1: completion timeout" >&2
+      return 1
+    fi
+    sleep 0.01
+  done
+)

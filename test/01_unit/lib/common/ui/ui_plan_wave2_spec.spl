@@ -1,0 +1,159 @@
+# Cross-Platform UI Plan Wave 2 Tests
+#
+# Verifies:
+# - Section 3: SDN `presentation:` block parsing, duplicate-ownership rejection, HeaderSpec compilation
+# - Section 4.6: widget_draw_ir single-pass consumption of precomputed layout geometry
+# - Section 2: browser shared-WM file validation before entering WM loop
+# - Section 2: real UISession-backed hosted clients (hello_world_client, file_manager_client)
+# - Section 10 P1: session persistence coalescing during high-rate pointer/touch/drag motion
+
+use std.spec.{describe, it, expect}
+use common.ui.parse.sdn_tree.{
+    build_tree_from_source,
+    parse_presentation_spec,
+    build_header_spec_from_presentation
+}
+use common.ui.chrome_layout.{
+    WindowFrameMode, ChromeStyle,
+    default_host_chrome_reservations, compute_chrome_layout, verify_chrome_layout_invariants
+}
+use common.ui.widget.{UITree, UIEvent}
+use common.ui.builder.{column, label, button}
+use common.ui.layout.{compute_pixel_layout}
+use common.ui.widget_draw_ir.{
+    core_widget_text_metrics,
+    widget_tree_to_draw_ir_with_layout_and_metrics
+}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU}
+use std.nogc_sync_mut.ui.theme_package.{theme_package_render_snapshot}
+use std.nogc_sync_mut.ui.session.{UISession}
+use app.ui.browser.app.{run_browser_gui_with_access_store}
+use app.hosted_apps.hello_world_client.{
+    create_hello_world_session, apply_hello_world_action, build_hello_world_tree
+}
+use app.hosted_apps.file_manager_client.{
+    create_file_manager_session, apply_file_manager_action, build_file_manager_tree
+}
+
+val SAMPLE_NOTES_SDN: text = """
+app:
+    title: Notes Pilot
+    theme: liquid_dark
+layout:
+    type: vbox
+    id: notes_root
+    children:
+        toolbar:
+            type: hbox
+            id: orig_toolbar
+            children:
+                docs:
+                    type: tabs
+                    id: docs
+                    label: Notes | Draft
+                find:
+                    type: textfield
+                    id: find
+                    placeholder: Find
+                new:
+                    type: button
+                    id: new
+                    label: New
+                    action: note.new
+        note_list:
+            type: panel
+            id: note_list
+        editor:
+            type: panel
+            id: editor
+presentation:
+    list: note_list
+    detail: editor
+    header:
+        tabs: docs
+        search: find
+        actions: [new]
+"""
+
+describe "Section 3 SDN presentation: block and HeaderSpec projection":
+    it "parses presentation block, compiles HeaderSpec, and packs into valid ChromeLayout":
+        val tree_res = build_tree_from_source(SAMPLE_NOTES_SDN)
+        expect(tree_res.is_ok()).to_equal(true)
+        val tree = tree_res.unwrap()
+        val root = tree.root_node()
+        expect(root.get_prop("presentation_list_id")).to_equal("note_list")
+        expect(root.get_prop("presentation_detail_id")).to_equal("editor")
+        expect(root.get_prop("presentation_header_tabs_id")).to_equal("docs")
+        expect(root.get_prop("presentation_header_search_id")).to_equal("find")
+        expect(root.get_prop("presentation_header_action_ids")).to_equal("new")
+
+        val pres = parse_presentation_spec(SAMPLE_NOTES_SDN)
+        val hdr_res = build_header_spec_from_presentation(root, pres, "Notes Pilot")
+        expect(hdr_res.is_ok()).to_equal(true)
+        val hdr = hdr_res.unwrap()
+        expect(hdr.items.len()).to_equal(3)
+
+        val lay = compute_chrome_layout(800, 600, WindowFrameMode.Integrated, ChromeStyle.Host, hdr, default_host_chrome_reservations(0, 138, 38, true, true))
+        expect(lay.controls_in_client_row).to_equal(false)
+        expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+    it "rejects duplicate presentation header ownership":
+        val bad_sdn = """
+layout:
+    type: vbox
+    id: bad_root
+presentation:
+    header:
+        tabs: shared_id
+        search: shared_id
+"""
+        val res = build_tree_from_source(bad_sdn)
+        expect(res.is_err()).to_equal(true)
+
+describe "Section 4.6 Single-pass widget_draw_ir with precomputed layout":
+    it "consumes committed WidgetRect geometry directly without re-measuring":
+        val root = column("sp_root", [label("sp_title", "Notes"), button("sp_btn", "New", "note.new")])
+        val rects = compute_pixel_layout(root, 0, 0, 640, 480)
+        val snap = theme_package_render_snapshot("liquid_dark")
+        val comp = widget_tree_to_draw_ir_with_layout_and_metrics(root, rects, 640, 480, DRAW_IR_BACKEND_CPU, snap, core_widget_text_metrics)
+        expect(comp.batches.len() >= 1).to_equal(true)
+        expect(comp.batches[0].commands.len() > 0).to_equal(true)
+
+describe "Section 2 Browser shared-WM validation and hosted app clients":
+    it "rejects missing .ui.sdn file before entering shared-WM loop":
+        val rc = run_browser_gui_with_access_store("/nonexistent/definitely_missing_notes.ui.sdn", 0, "", true)
+        expect(rc).to_equal(1)
+
+    it "runs real Hello World and File Manager hosted client sessions with monotonic model revisions":
+        val (mut hw_sess, mut hw_model) = create_hello_world_session()
+        expect(hw_model.model_revision).to_equal(1)
+        hw_model = apply_hello_world_action(hw_model, "hello.greet")
+        hw_sess.update_tree(build_hello_world_tree(hw_model))
+        expect(hw_model.click_count).to_equal(1)
+        expect(hw_model.model_revision).to_equal(2)
+
+        val (mut fm_sess, mut fm_model) = create_file_manager_session()
+        fm_model = apply_file_manager_action(fm_model, "fm.new", "draft.md")
+        fm_sess.update_tree(build_file_manager_tree(fm_model, 960, 600))
+        expect(fm_model.selected_entry).to_equal("draft.md")
+        expect(fm_model.model_revision).to_equal(2)
+        expect(fm_sess.current_tree().root_node().get_prop("has_app_header")).to_equal("true")
+
+describe "Section 10 P1 Session persistence coalescing during pointer motion":
+    it "coalesces high-rate hover/move events without per-motion persistence and flushes on discrete action":
+        val root = column("coal_root", [button("coal_btn", "Save", "note.save")])
+        var sess = UISession.new(UITree.new(root))
+        var i: i32 = 0
+        while i < 100:
+            sess.dispatch(UIEvent.MouseEvent(i.to_f64(), 20.0, "", "move"))
+            i = i + 1
+        expect(sess.coalesced_persistence_count).to_equal(100)
+        expect(sess.access_snapshot_dirty).to_equal(true)
+
+        val flushed = sess.flush_access_persistence()
+        expect(flushed).to_equal(true)
+        expect(sess.access_snapshot_dirty).to_equal(false)
+
+        # Discrete action flushes immediately without leaving dirty state
+        sess.dispatch(UIEvent.Action("note.save"))
+        expect(sess.access_snapshot_dirty).to_equal(false)

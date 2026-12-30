@@ -1,0 +1,68 @@
+# A native-build in a checkout that was built before, with an empty machine
+# cache. The early lookup for a finished artifact bound a snapshot of only the
+# selected sources; the coordinator took it for one inherited from a parent and
+# refused its own sources with inventory-pointer-invalid. Now the lookup runs
+# only with a snapshot of a parent.
+# Bug: native_build_warm_snapshot_without_inventory_digest_2026-12-25
+# @cover src/app/cli/native_build_main.spl
+# @timeout: 600
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid, process_run_timeout}
+use app.io.env_ops.{env_get}
+use app.io.file_ops.{path_absolute}
+
+val STEPS = "test/fixtures/native_build_warm_snapshot/build_steps.spl"
+
+fn sh(root: text, command: text) -> text:
+    val (out, err, code) = process_run_timeout("sh", ["-c", "cd '{root}' && {command}"], 180000)
+    if code == 0: out else: "exit {code}\n{out}\n{err}"
+
+# One build process: `cache` names its machine cache, `extra` its environment.
+fn build(root: text, cache: text, extra: text) -> text:
+    val repo = path_absolute(".")
+    val bin = path_absolute(env_get("SIMPLE_BINARY") ?? "")
+    val out = sh(root, "env SIMPLE_LIB='{repo}/src' SIMPLE_CACHE='{root}/{cache}' SIMPLE_EXECUTION_MODE=interpreter {extra} '{bin}' run --mode=interpreter '{repo}/{STEPS}'")
+    var lines: [text] = []
+    for line in out.split("\n"):
+        if line.starts_with("LOOKUP ") or line.starts_with("UNTOUCHED ") or
+                line.starts_with("INHERITED ") or line.starts_with("ADM") or line.starts_with("SOURCES ") or line.starts_with("exit "):
+            lines.push(line)
+    lines.join("; ")
+
+fn checkout(name: text) -> text:
+    val root = path_absolute("build/test_tmp/native-repeat-{name}-{getpid()}")
+    expect(dir_create_all(root + "/src/prog")).to_equal(true)
+    expect(file_write(root + "/src/prog/main.spl", "fn main() -> i64:\n    0\n")).to_equal(true)
+    expect(sh(root, "git init -q . && git add src && git -c user.name=t -c user.email=t@example.invalid commit -q -m one && echo done")).to_equal("done\n")
+    root
+
+val ADMITTED = "LOOKUP -1; UNTOUCHED true; INHERITED false; ADMITTED; SOURCES true ok"
+
+describe "a repeated native-build with an empty machine cache":
+    it "admits its own sources again: unchanged, changed and committed":
+        val root = checkout("own")
+        step("first build of the checkout")
+        expect(build(root, "cache-1", "")).to_equal(ADMITTED)
+        step("nothing changed")
+        expect(build(root, "cache-2", "")).to_equal(ADMITTED)
+        step("the program changed")
+        expect(file_write(root + "/src/prog/main.spl", "fn main() -> i64:\n    1\n")).to_equal(true)
+        expect(build(root, "cache-3", "")).to_equal(ADMITTED)
+        step("the change is committed")
+        expect(sh(root, "git add src && git -c user.name=t -c user.email=t@example.invalid commit -q -m two && echo done")).to_equal("done\n")
+        expect(build(root, "cache-4", "")).to_equal(ADMITTED)
+        dir_remove_all(root)
+
+    it "still refuses an incomplete snapshot that a parent handed over":
+        val root = checkout("parent")
+        expect(build(root, "cache-1", "")).to_equal(ADMITTED)
+        val seen = build(root, "cache-2", "SIMPLE_SCV_SNAPSHOT_ROOT=\"$(ls -d '{root}'/build/scv/snapshots/scv-revision-*)\"")
+        expect(seen).to_start_with("LOOKUP -1; UNTOUCHED true; INHERITED true; SOURCES false ")
+        dir_remove_all(root)
+
+    it "leaves a complete snapshot of a parent as it was when the lookup finds nothing":
+        val root = checkout("handed")
+        expect(build(root, "cache-1", "WARM_STEPS=parent")).to_equal(
+            "ADMITTED; LOOKUP -1; UNTOUCHED true; INHERITED true; SOURCES true ok")
+        dir_remove_all(root)

@@ -43,7 +43,9 @@ class ForwardRenderer3D:
 
 impl ForwardRenderer3D:
     static fn create(width: i64, height: i64) -> ForwardRenderer3D:
-        val size = width * height
+        val safe_w = if width <= 0 or height <= 0 or width > 8192 or height > 8192: 0 else: width
+        val safe_h = if safe_w == 0: 0 else: height
+        val size = safe_w * safe_h
         var px: [i64] = []
         var dp: [f64] = []
         var i = 0
@@ -52,8 +54,8 @@ impl ForwardRenderer3D:
             dp.push(1.0)
             i = i + 1
         ForwardRenderer3D(
-            width: width,
-            height: height,
+            width: safe_w,
+            height: safe_h,
             pixels: px,
             depth: dp,
             clear_color: EngineColor(r: 0.0, g: 0.0, b: 0.0, a: 1.0),
@@ -71,9 +73,11 @@ impl ForwardRenderer3D:
             i = i + 1
 
     me resize(width: i64, height: i64):
-        self.width = width
-        self.height = height
-        val size = width * height
+        val safe_w = if width <= 0 or height <= 0 or width > 8192 or height > 8192: 0 else: width
+        val safe_h = if safe_w == 0: 0 else: height
+        self.width = safe_w
+        self.height = safe_h
+        val size = safe_w * safe_h
         var px: [i64] = []
         var dp: [f64] = []
         var i = 0
@@ -106,40 +110,11 @@ impl ForwardRenderer3D:
             val view = cam_data.view_matrix(cam_transform)
             val view_proj = proj.mul(view)
 
-            # Collect lights with resolved world transforms (B3)
-            var lights: [LightInstance] = []
+            val lights = collect_light_instances(nodes, components)
             val keys = components.entries.keys()
-            var k = 0
-            while k < keys.len():
-                val key = keys[k]
-                val comps = components.entries[key]
-                var ci = 0
-                while ci < comps.len():
-                    val comp = comps[ci]
-                    match comp:
-                        Component3D.Light(light_data):
-                            # Resolve the light node's world transform
-                            var light_world_pos = Vec3.zero()
-                            var light_world_dir = light_data.direction
-                            val maybe_node = nodes.nodes[key]
-                            if val Some(node) = maybe_node:
-                                val light_tf = get_world_transform_3d(nodes, node.id)
-                                light_world_pos = light_tf.position
-                                # Transform the local direction to world space
-                                light_world_dir = light_tf.rotation.rotate_vector(light_data.direction)
-                            val li = LightInstance(
-                                data: light_data,
-                                world_position: light_world_pos,
-                                world_direction: light_world_dir
-                            )
-                            lights.push(li)
-                        _:
-                            pass_dn
-                    ci = ci + 1
-                k = k + 1
 
             # Render meshes
-            k = 0
+            var k = 0
             while k < keys.len():
                 val key = keys[k]
                 val comps = components.entries[key]
@@ -150,10 +125,11 @@ impl ForwardRenderer3D:
                         Component3D.Mesh(mesh, material):
                             # B1: Compute model matrix from node's world transform
                             var model_mat = Mat4.identity()
-                            val maybe_node = nodes.nodes[key]
-                            if val Some(node) = maybe_node:
-                                val world_tf = get_world_transform_3d(nodes, node.id)
-                                model_mat = world_tf.to_mat4()
+                            if key >= 0 and key < nodes.nodes.len():
+                                val maybe_node = nodes.nodes[key]
+                                if val Some(node) = maybe_node:
+                                    val world_tf = get_world_transform_3d(nodes, node.id)
+                                    model_mat = world_tf.to_mat4()
                             val mvp = view_proj.mul(model_mat)
                             # B4: Frustum culling — skip mesh if outside view frustum
                             if _is_in_frustum(mvp, mesh.aabb_min, mesh.aabb_max):
@@ -166,12 +142,17 @@ impl ForwardRenderer3D:
         self.stats
 
     me _render_mesh(mesh: MeshData, material: Material3D, mvp: Mat4, model_mat: Mat4, lights: [LightInstance], camera_pos: Vec3):
+        val vlen = mesh.vertices.len()
         val tri_count = mesh.indices.len() / 3
+        var drawn_tris = 0
         var t = 0
         while t < tri_count:
             val i0 = mesh.indices[t * 3]
             val i1 = mesh.indices[t * 3 + 1]
             val i2 = mesh.indices[t * 3 + 2]
+            if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vlen or i1 >= vlen or i2 >= vlen:
+                t = t + 1
+                continue
             val v0 = mesh.vertices[i0]
             val v1 = mesh.vertices[i1]
             val v2 = mesh.vertices[i2]
@@ -187,9 +168,9 @@ impl ForwardRenderer3D:
             val wn2 = model_mat.transform_direction(v2.normal).normalize()
 
             # Shade vertices (B2: now includes specular via camera_pos)
-            val c0 = _shade_vertex_world(wp0, wn0, material, lights, camera_pos)
-            val c1 = _shade_vertex_world(wp1, wn1, material, lights, camera_pos)
-            val c2 = _shade_vertex_world(wp2, wn2, material, lights, camera_pos)
+            val c0 = shade_phong_world(wp0, wn0, material, lights, camera_pos)
+            val c1 = shade_phong_world(wp1, wn1, material, lights, camera_pos)
+            val c2 = shade_phong_world(wp2, wn2, material, lights, camera_pos)
 
             # Project to screen space
             val s0 = self._project_vertex(v0.position, mvp, c0)
@@ -198,12 +179,13 @@ impl ForwardRenderer3D:
 
             # Rasterize with depth test
             self._rasterize_triangle_3d(s0, s1, s2)
+            drawn_tris = drawn_tris + 1
             t = t + 1
 
         self.stats = DrawStats(
             draw_calls: self.stats.draw_calls + 1,
-            triangles: self.stats.triangles + tri_count,
-            vertices: self.stats.vertices + mesh.vertices.len()
+            triangles: self.stats.triangles + drawn_tris,
+            vertices: self.stats.vertices + vlen
         )
 
     fn _project_vertex(pos: Vec3, mvp: Mat4, color: EngineColor) -> ScreenVertex:
@@ -231,6 +213,8 @@ impl ForwardRenderer3D:
         if v2.sy > max_y: max_y = v2.sy
 
         # Clip to screen
+        if min_x != min_x or max_x != max_x or min_y != min_y or max_y != max_y:
+            return
         var ix0: i64 = min_x
         var iy0: i64 = min_y
         var ix1: i64 = max_x
@@ -244,7 +228,7 @@ impl ForwardRenderer3D:
 
         # Edge function area for barycentric
         val area = _edge_fn_3d(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy)
-        if area == 0.0:
+        if area == 0.0 or area != area:
             return
 
         var py = iy0
@@ -285,7 +269,103 @@ impl ForwardRenderer3D:
 # Shading — Phong with specular, point/spot light support (B2, B3)
 # ============================================================================
 
-fn _shade_vertex_world(world_pos: Vec3, world_normal: Vec3, material: Material3D, lights: [LightInstance], camera_pos: Vec3) -> EngineColor:
+fn collect_light_instances(nodes: NodeStore3D, components: ComponentRegistry3D) -> [LightInstance]:
+    """Every light component with its node's world transform applied (B3).
+
+    Lights come in node order, not in the order they were attached.
+    """
+    var lights: [LightInstance] = []
+    var keys = components.entries.keys()
+    keys.sort()
+    var k = 0
+    while k < keys.len():
+        val key = keys[k]
+        val comps = components.entries[key]
+        var ci = 0
+        while ci < comps.len():
+            val comp = comps[ci]
+            match comp:
+                Component3D.Light(light_data):
+                    # Resolve the light node's world transform
+                    var light_world_pos = Vec3.zero()
+                    var light_world_dir = light_data.direction
+                    if key >= 0 and key < nodes.nodes.len():
+                        val maybe_node = nodes.nodes[key]
+                        if val Some(node) = maybe_node:
+                            val light_tf = get_world_transform_3d(nodes, node.id)
+                            light_world_pos = light_tf.position
+                            # Transform the local direction to world space
+                            light_world_dir = light_tf.rotation.rotate_vector(light_data.direction)
+                    val li = LightInstance(
+                        data: light_data,
+                        world_position: light_world_pos,
+                        world_direction: light_world_dir
+                    )
+                    lights.push(li)
+                _:
+                    pass_dn
+            ci = ci + 1
+        k = k + 1
+    lights
+
+class LightIncidence:
+    """How one light reaches one point."""
+    # Unit vector from the point toward the light
+    to_light: Vec3
+    # Intensity after distance and cone falloff
+    strength: f64
+
+fn light_incidence(light: LightInstance, world_pos: Vec3) -> LightIncidence:
+    var light_dir = Vec3.zero()
+    var attenuation = 1.0
+    var spot_factor = 1.0
+
+    if light.data.light_type == 0:
+        # Directional light — use negated world direction
+        light_dir = light.world_direction.negate().normalize()
+    else if light.data.light_type == 1:
+        # Point light — compute direction from vertex to light
+        val to_light = light.world_position.sub(world_pos)
+        val dist = to_light.length()
+        light_dir = to_light.normalize()
+        # Distance attenuation
+        val range = light.data.range
+        if range > 0.0:
+            attenuation = 1.0 / (1.0 + dist * dist / (range * range))
+        else:
+            attenuation = 1.0 / (1.0 + dist * dist)
+    else if light.data.light_type == 2:
+        # Spot light — point light + cone falloff
+        val to_light = light.world_position.sub(world_pos)
+        val dist = to_light.length()
+        light_dir = to_light.normalize()
+        # Distance attenuation
+        val range = light.data.range
+        if range > 0.0:
+            attenuation = 1.0 / (1.0 + dist * dist / (range * range))
+        else:
+            attenuation = 1.0 / (1.0 + dist * dist)
+        # Cone falloff: compare light-to-vertex direction with spot direction
+        val spot_dir = light.world_direction.normalize()
+        val neg_light_dir = light_dir.negate()
+        val spot_cos = neg_light_dir.dot(spot_dir)
+        val cos_outer = light.data.outer_cone
+        val cos_inner = light.data.inner_cone
+        if spot_cos < cos_outer:
+            # Outside cone — no contribution
+            spot_factor = 0.0
+        else if spot_cos < cos_inner:
+            # Between inner and outer — smooth falloff
+            val cone_span = cos_inner - cos_outer
+            spot_factor = if cone_span <= 0.0: 1.0 else: (spot_cos - cos_outer) / cone_span
+        else:
+            spot_factor = 1.0
+    else:
+        # Unknown light type — treat as directional fallback
+        light_dir = light.world_direction.negate().normalize()
+    LightIncidence(to_light: light_dir, strength: attenuation * spot_factor * light.data.intensity)
+
+fn shade_phong_world(world_pos: Vec3, world_normal: Vec3, material: Material3D, lights: [LightInstance], camera_pos: Vec3) -> EngineColor:
     """Shade a vertex in world space with Phong model including specular."""
     # Unlit materials return albedo directly
     match material.material_type:
@@ -302,57 +382,14 @@ fn _shade_vertex_world(world_pos: Vec3, world_normal: Vec3, material: Material3D
 
     val n = world_normal.normalize()
     val view_dir = camera_pos.sub(world_pos).normalize()
-    val shininess = 32.0 / (material.roughness + 0.001)
+    val safe_roughness = if material.roughness < 0.0 or material.roughness != material.roughness: 0.0 else: material.roughness
+    val shininess = 32.0 / (safe_roughness + 0.001)
 
     var li = 0
     while li < lights.len():
         val light = lights[li]
-        var light_dir = Vec3.zero()
-        var attenuation = 1.0
-        var spot_factor = 1.0
-
-        if light.data.light_type == 0:
-            # Directional light — use negated world direction
-            light_dir = light.world_direction.negate().normalize()
-        else if light.data.light_type == 1:
-            # Point light — compute direction from vertex to light
-            val to_light = light.world_position.sub(world_pos)
-            val dist = to_light.length()
-            light_dir = to_light.normalize()
-            # Distance attenuation
-            val range = light.data.range
-            if range > 0.0:
-                attenuation = 1.0 / (1.0 + dist * dist / (range * range))
-            else:
-                attenuation = 1.0 / (1.0 + dist * dist)
-        else if light.data.light_type == 2:
-            # Spot light — point light + cone falloff
-            val to_light = light.world_position.sub(world_pos)
-            val dist = to_light.length()
-            light_dir = to_light.normalize()
-            # Distance attenuation
-            val range = light.data.range
-            if range > 0.0:
-                attenuation = 1.0 / (1.0 + dist * dist / (range * range))
-            else:
-                attenuation = 1.0 / (1.0 + dist * dist)
-            # Cone falloff: compare light-to-vertex direction with spot direction
-            val spot_dir = light.world_direction.normalize()
-            val neg_light_dir = light_dir.negate()
-            val spot_cos = neg_light_dir.dot(spot_dir)
-            val cos_outer = light.data.outer_cone
-            val cos_inner = light.data.inner_cone
-            if spot_cos < cos_outer:
-                # Outside cone — no contribution
-                spot_factor = 0.0
-            else if spot_cos < cos_inner:
-                # Between inner and outer — smooth falloff
-                spot_factor = (spot_cos - cos_outer) / (cos_inner - cos_outer + 0.0001)
-            else:
-                spot_factor = 1.0
-        else:
-            # Unknown light type — treat as directional fallback
-            light_dir = light.world_direction.negate().normalize()
+        val incidence = light_incidence(light, world_pos)
+        val light_dir = incidence.to_light
 
         # Diffuse: N dot L
         val ndotl = n.dot(light_dir)
@@ -360,7 +397,7 @@ fn _shade_vertex_world(world_pos: Vec3, world_normal: Vec3, material: Material3D
         if diff < 0.0:
             diff = 0.0
 
-        val combined_atten = attenuation * spot_factor * light.data.intensity
+        val combined_atten = incidence.strength
 
         total_r = total_r + material.albedo.r * light.data.color.r * combined_atten * diff
         total_g = total_g + material.albedo.g * light.data.color.g * combined_atten * diff
@@ -368,8 +405,8 @@ fn _shade_vertex_world(world_pos: Vec3, world_normal: Vec3, material: Material3D
 
         # B2: Specular component (Phong reflection)
         if diff > 0.0:
-            # Reflect: R = L - 2(N.L)N   (reflection of light_dir around normal)
-            val reflect_dir = light_dir.sub(n.mul_scalar(2.0 * light_dir.dot(n)))
+            # Reflect: R = 2(N.L)N - L. L and R both point away from the surface.
+            val reflect_dir = n.mul_scalar(2.0 * ndotl).sub(light_dir)
             val spec_dot = view_dir.dot(reflect_dir)
             if spec_dot > 0.0:
                 val spec = _pow_approx(spec_dot, shininess)
@@ -405,17 +442,21 @@ fn _pow_approx(base: f64, exp: f64) -> f64:
 
 fn _ln_approx(x: f64) -> f64:
     """Natural logarithm approximation for x > 0."""
-    if x <= 0.0:
+    if x <= 0.0 or x != x:
         return -100.0
     # Reduce to range [0.5, 1.5) by pulling out powers of e ~ 2.718281828
     var val_x = x
     var adjust = 0.0
-    while val_x > 2.0:
+    var iters = 0
+    while val_x > 2.0 and iters < 1000:
         val_x = val_x / 2.718281828
         adjust = adjust + 1.0
-    while val_x < 0.3:
+        iters = iters + 1
+    iters = 0
+    while val_x < 0.3 and iters < 1000:
         val_x = val_x * 2.718281828
         adjust = adjust - 1.0
+        iters = iters + 1
     # Taylor series around 1: ln(1+u) = u - u^2/2 + u^3/3 - u^4/4 + ...
     val u = val_x - 1.0
     val u2 = u * u
@@ -437,12 +478,11 @@ fn _exp_approx(x: f64) -> f64:
     if val_x < -20.0:
         return 0.0
     # Use identity: e^x = e^n * e^f where n=floor(x), f=x-n
-    var n = 0
     var neg = false
     if val_x < 0.0:
         neg = true
         val_x = -val_x
-    n = val_x
+    val n = val_x.to_i64()
     val f = val_x - n * 1.0
     # e^n by repeated multiplication
     var en = 1.0
@@ -553,3 +593,5 @@ fn _all_outside_plane(corners: [Vec3], a: f64, b: f64, c: f64, d: f64) -> bool:
 
 fn _edge_fn_3d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64:
     (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+export LightInstance, ScreenVertex, ForwardRenderer3D, LightIncidence, collect_light_instances, light_incidence, shade_phong_world

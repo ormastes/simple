@@ -1,0 +1,156 @@
+"""Names and texts that std.tmux passes on arrive as they are.
+
+The spec runs its own tmux server in its own directory. Every name below would
+create the file `ran` there if a shell or tmux itself read a command in it."""
+
+use std.spec
+use std.io_runtime.{env_set, env_get, file_exists, file_write, dir_create_all, dir_remove_all, process_run, getpid, thread_sleep}
+use std.tmux.*
+use std.tmux.mod.{tmux_new_session_checked, tmux_run_checked, tmux_capture_checked}
+use app.llm_dashboard.scheduler.scheduler.{_task_arguments}
+
+val HOME = "/tmp/simple_tmux_names_{getpid()}"
+val RAN = HOME + "/ran"
+
+fn names() -> [text]:
+    val run = "touch " + RAN
+    ["quote' ; " + run + " ; '", "dollar$(" + run + ")", "tick`" + run + "`", "semi; " + run, "end;", "-d", "-t base", "#(" + run + ")", "a#[b ##c ###[d ####e#", "line\n" + run, "\"double\" \\ back"]
+
+fn own_server() -> bool:
+    """Whether a tmux started now talks to the server of this spec only. Without
+    the directory tmux would take the default one, with the user's server."""
+    process_run("/bin/sh", ["-c", "test -d \"$TMUX_TMPDIR\" && printf '%s|%s' \"$TMUX_TMPDIR\" \"$TMUX\""]).0 == HOME + "|"
+
+fn start() -> bool:
+    """The server of this spec, with one session. False when a tmux started now
+    would reach another server: then no step of the spec may run."""
+    if not dir_create_all(HOME): return false
+    env_set("TMUX_TMPDIR", HOME)
+    env_set("TMUX", "")
+    if not own_server(): return false
+    tmux_available() and (tmux_has_session("base") or tmux_new_session("base").is_ok())
+
+fn stop():
+    if own_server():
+        val _ = tmux_run_checked(["kill-server"])
+
+fn ran() -> bool:
+    thread_sleep(300)
+    file_exists(RAN)
+
+describe "std.tmux with a name that looks like a command":
+    it "creates, finds, lists and ends exactly that session":
+        val own = start()
+        expect(own).to_equal(true)
+        if own:
+            # tmux itself writes a newline or a backslash in a name as "\\n", "\\\\".
+            for name in names().filter(\n: not n.contains("\n") and not n.contains("\\")):
+                expect(tmux_new_session(name).is_ok()).to_equal(true)
+                expect(tmux_has_session(name)).to_equal(true)
+                expect(tmux_list_sessions().map(\s: s.name).contains(name)).to_equal(true)
+                expect(tmux_list_windows(name).len()).to_equal(1)
+                expect(tmux_list_panes(name, 0).len()).to_equal(1)
+                expect(tmux_kill_session(name).is_ok()).to_equal(true)
+                expect(tmux_has_session(name)).to_equal(false)
+            stop()
+
+    it "runs nothing, whichever function gets the name":
+        val own = start()
+        expect(own).to_equal(true)
+        if own:
+            for name in names():
+                val _a = tmux_new_session(name)
+                val _b = tmux_has_session(name)
+                val _c = tmux_new_window(name, name)
+                val _d = tmux_new_window("base", name)
+                val _e = tmux_list_windows(name)
+                val _f = tmux_list_panes(name, 0)
+                val _g = tmux_split_pane(name, 0, true)
+                val _h = tmux_capture_pane(name, 0, 0)
+                val _i = tmux_capture_pane_with_history(name, 0, 0, 10)
+                val _j = tmux_send_keys(name, 0, 0, "x")
+                val _k = tmux_send_text(name, 0, 0, "x")
+                val _l = tmux_resize_pane(name, 0, 0, 80, 24)
+                val _m = tmux_kill_session(name)
+                val _n = tmux_new_session_checked(name)
+            expect(ran()).to_equal(false)
+            expect(tmux_has_session("base")).to_equal(true)
+            stop()
+
+    it "takes a name as a whole, not as the beginning of another one":
+        val own = start()
+        expect(own).to_equal(true)
+        if own:
+            expect(tmux_has_session("bas")).to_equal(false)
+            expect(tmux_kill_session("bas").is_err()).to_equal(true)
+            expect(tmux_new_session("base").is_err()).to_equal(true)
+            stop()
+
+    it "refuses an empty name, which tmux takes for its current session":
+        val own = start()
+        expect(own).to_equal(true)
+        if own:
+            expect(tmux_has_session("")).to_equal(false)
+            expect(tmux_new_session("").is_err()).to_equal(true)
+            expect(tmux_new_window("", "w").is_err()).to_equal(true)
+            expect(tmux_list_windows("").len()).to_equal(0)
+            expect(tmux_list_panes("", 0).len()).to_equal(0)
+            expect(tmux_split_pane("", 0, true).is_err()).to_equal(true)
+            expect(tmux_capture_checked("", 0, 0, None).is_err()).to_equal(true)
+            expect(tmux_send_text("", 0, 0, "x").is_err()).to_equal(true)
+            expect(tmux_resize_pane("", 0, 0, 80, 24).is_err()).to_equal(true)
+            expect(tmux_kill_session("").is_err()).to_equal(true)
+            # the word -t typed as a text is no target
+            expect(tmux_send_text("base", 0, 0, "-t").is_ok()).to_equal(true)
+            expect(tmux_list_sessions().len()).to_equal(1)
+            stop()
+
+describe "std.tmux with an ordinary name":
+    it "gives windows, panes and content as before":
+        val own = start()
+        expect(own).to_equal(true)
+        if own:
+            expect(tmux_server_running()).to_equal(true)
+            expect(tmux_new_window("base", "second").unwrap()).to_equal(1)
+            val windows = tmux_list_windows("base")
+            expect(windows.map(\w: w.name).contains("second")).to_equal(true)
+            expect(windows[1].active).to_equal(true)
+            expect(tmux_split_pane("base", 1, false).unwrap()).to_equal(1)
+            expect(tmux_list_panes("base", 1).len()).to_equal(2)
+            expect(tmux_run_in_new_pane("base", 1, "sleep 60").unwrap()).to_equal(2)
+            val capture = tmux_capture_pane("base", 0, 0)
+            expect(capture.pane_id).to_equal("base:0.0")
+            expect(capture.rows).to_be_greater_than(5)
+            stop()
+            expect(tmux_server_running()).to_equal(false)
+            expect(tmux_list_sessions().len()).to_equal(0)
+
+    it "types a text as it is":
+        val own = start()
+        expect(own).to_equal(true)
+        if own:
+            expect(tmux_run_checked(["new-window", "-t", "=base:", "cat"]).is_ok()).to_equal(true)
+            thread_sleep(300)
+            for typed in ["it's $(id) `id` #(id)", "-l", "end;"]:
+                expect(tmux_send_command("base", 1, 0, typed).is_ok()).to_equal(true)
+            thread_sleep(300)
+            val shown = tmux_capture_pane("base", 1, 0).content
+            for typed in ["it's $(id) `id` #(id)", "-l", "end;"]:
+                expect(shown).to_contain(typed)
+            stop()
+
+describe "a task of the dashboard":
+    it "hands its prompt to the program as one argument":
+        expect(dir_create_all(HOME + "/bin")).to_equal(true)
+        # Stands in for the real program and shows what it gets.
+        expect(file_write(HOME + "/bin/claude", "#!/bin/sh\nprintf '[%s]' \"$@\"\n")).to_equal(true)
+        val _ = process_run("/bin/chmod", ["755", HOME + "/bin/claude"])
+        val path = env_get("PATH") ?? ""
+        env_set("PATH", HOME + "/bin:" + path)
+        for prompt in names():
+            val result = process_run("/bin/sh", _task_arguments(prompt, HOME + "/out file"))
+            expect(result.2).to_equal(0)
+            expect(process_run("/bin/cat", [HOME + "/out file"]).0).to_equal("[--print][--][" + prompt + "]")
+        env_set("PATH", path)
+        expect(ran()).to_equal(false)
+        expect(dir_remove_all(HOME)).to_equal(true)

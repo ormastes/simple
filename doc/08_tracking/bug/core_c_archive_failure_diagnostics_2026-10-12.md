@@ -1,6 +1,6 @@
 # Core-C archive failure loses its actionable cause
 
-Status: OPEN — diagnostic repair candidate; original CI cause not conclusively identified.
+**Status:** VERIFICATION PENDING (2026-12-23): the failure message is fixed. The cause of the CI failure of October was never recorded, and no CI recovery is claimed. Missing: a Stage 2 bootstrap on linux x86_64 with Cranelift. Evidence: `doc/08_tracking/evidence/vpclean_l4_batch3_2026-12-23.md`
 
 ## Observed failure
 

@@ -1,0 +1,171 @@
+# Purpose and audience: geometry and escaping of exported diagrams, for authors
+# of the diagram editor and of tools that import the SVG.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/editor/services/sdn_graph_svg.spl
+# @cover src/lib/common/drawing/vector_shapes.spl
+
+"""SVG export of an SDD diagram.
+
+The spec reads elements and attributes back out of the SVG text and compares
+them with coordinates computed by hand from the node boxes (120 x 48 for short
+labels), never with a string the exporter produced.
+"""
+
+use std.spec
+use std.spec.step
+use std.editor.services.sdn_graph.{sdn_graph_parse}
+use std.editor.services.sdn_graph_svg.{sdn_graph_render_svg}
+
+# --- a small independent SVG reader ---
+
+fn after(source: text, marker: text) -> text:
+    val at = source.index_of(marker)
+    if at < 0:
+        return ""
+    source.slice(at + marker.byte_len(), source.byte_len())
+
+fn before(source: text, marker: text) -> text:
+    val at = source.index_of(marker)
+    if at < 0:
+        return source
+    source.slice(0, at)
+
+# Contents of the group that carries `attribute`, e.g. data-node="a".
+fn group(svg: text, attribute: text) -> text:
+    before(after(svg, attribute), "</g>")
+
+fn element(group_text: text, name: text) -> text:
+    before(after(group_text, "<" + name + " "), ">")
+
+fn attrs(element_text: text, names: [text]) -> text:
+    var out: [text] = []
+    for name in names:
+        out.push(before(after(" " + element_text, " " + name + "=\""), "\""))
+    out.join(" ")
+
+fn unescape(s: text) -> text:
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+
+# Every tag closes in order; returns "" or the first problem.
+fn nesting_problem(svg: text) -> text:
+    var open: [text] = []
+    val parts = svg.split("<")
+    var i = 1
+    while i < parts.len():
+        val tag = before(parts[i], ">")
+        if not parts[i].contains(">"):
+            return "unterminated: " + tag
+        if tag.starts_with("/"):
+            if open.len() == 0 or open[open.len() - 1] != tag.slice(1, tag.byte_len()):
+                return "unexpected: " + tag
+            open.pop()
+        elif not tag.ends_with("/"):
+            open.push(before(tag, " "))
+        i = i + 1
+    open.join(",")
+
+fn table(nodes: [text], edges: [text]) -> text:
+    "graph: g\n\nnodes |id, label, css, role, shape, x, y|\n    " + nodes.join("\n    ") + "\n\nedges |from, to, label, css, kind, id|\n    " + edges.join("\n    ") + "\n"
+
+fn svg_of(nodes: [text], edges: [text]) -> text:
+    sdn_graph_render_svg(sdn_graph_parse(table(nodes, edges)))
+
+val LINE = ["x1", "y1", "x2", "y2"]
+
+describe "Diagram SVG geometry":
+
+    it "draws boxes, centred labels and a horizontal arrow":
+        # @req REQ-SSPEC-LIB
+        step("Export a at (0, 0) and b at (300, 0) with a labelled edge")
+        val svg = svg_of(["a, Alpha, , , , 0, 0", "b, Beta, , , , 300, 0"], ["a, b, go, , normal, e1"])
+        expect(nesting_problem(svg)).to_equal("")
+        expect(attrs(element(group(svg, "data-node=\"a\""), "rect"), ["x", "y", "width", "height"])).to_equal("0 0 120 48")
+        expect(attrs(element(group(svg, "data-node=\"b\""), "rect"), ["x", "y", "width", "height"])).to_equal("300 0 120 48")
+        step("The label sits at the box centre (60, 24), baseline 5 lower")
+        expect(attrs(element(after(svg, "data-node=\"a\""), "text"), ["x", "y"])).to_equal("60 29")
+        step("The edge runs from the right side of a to the left side of b")
+        val edge = after(svg, "data-edge=\"e1\"")
+        expect(attrs(element(edge, "line"), LINE)).to_equal("120 24 300 24")
+        step("Arrowhead: tip on the border, 10 long, 5 to each side")
+        expect(attrs(element(edge, "path"), ["d"])).to_equal("M 300 24 L 290 29 L 290 19 Z")
+        step("The edge label is centred 6 above the middle of the line")
+        expect(attrs(element(edge, "text"), ["x", "y"])).to_equal("210 18")
+        step("The view box is the content (0..420, 0..48) with a margin of 40")
+        expect(attrs(element(svg, "svg"), ["viewBox", "width", "height"])).to_equal("-40 -40 500 128 500 128")
+
+    it "leaves through the bottom for a node below, and points up on the way back":
+        # @req REQ-SSPEC-LIB
+        step("Export two nodes 200 apart vertically with an edge each way")
+        val svg = svg_of(["a, A, , , , 0, 0", "b, B, , , , 0, 200"], ["a, b, , , normal, e1", "b, a, , , normal, e2"])
+        expect(attrs(element(after(svg, "data-edge=\"e1\""), "line"), LINE)).to_equal("60 48 60 200")
+        expect(attrs(element(after(svg, "data-edge=\"e1\""), "path"), ["d"])).to_equal("M 60 200 L 55 190 L 65 190 Z")
+        expect(attrs(element(after(svg, "data-edge=\"e2\""), "line"), LINE)).to_equal("60 200 60 48")
+
+    it "ends on the border of an ellipse and of a diamond":
+        # @req REQ-SSPEC-LIB
+        step("Export an edge between centres (60, 24) and (540, 168)")
+        # Leaves a at x = 120, y = 24 + 144 * 60 / 480 = 42.
+        # Ellipse 60 x 24: the direction is (8, 6) / 10 in radius units, so the
+        # border is (48, 14.4) from the centre.
+        val round = svg_of(["a, A, , , , 0, 0", "e, E, , , ellipse, 480, 144"], ["a, e, , , normal, e1"])
+        expect(attrs(element(after(round, "data-edge=\"e1\""), "line"), LINE)).to_equal("120 42 492 154")
+        expect(attrs(element(group(round, "data-node=\"e\""), "ellipse"), ["cx", "cy", "rx", "ry"])).to_equal("540 168 60 24")
+        # Diamond: |x| / 60 + |y| / 24 = 1 along (480, 144) gives (34.2, 10.2).
+        val sharp = svg_of(["a, A, , , , 0, 0", "d, D, , , diamond, 480, 144"], ["a, d, , , normal, e1"])
+        expect(attrs(element(after(sharp, "data-edge=\"e1\""), "line"), LINE)).to_equal("120 42 506 158")
+        expect(attrs(element(group(sharp, "data-node=\"d\""), "path"), ["d"])).to_equal("M 540 144 L 600 168 L 540 192 L 480 168 Z")
+
+    it "draws nodes that only an edge mentions, and a self-loop":
+        # @req REQ-SSPEC-LIB
+        step("Export an edge to an undeclared node and an edge from a node to itself")
+        val svg = sdn_graph_render_svg(sdn_graph_parse("a: A\na -> log\na -> a"))
+        expect(attrs(element(group(svg, "data-node=\"log\""), "rect"), ["x", "y"])).to_equal("240 40")
+        val loop_path = attrs(element(after(svg, "data-from=\"a\" data-to=\"a\""), "path"), ["d"])
+        # Leaves and re-enters the right side of the box (x = 160) around y = 64.
+        expect(loop_path).to_start_with("M 160 54 ")
+        expect(loop_path).to_end_with(" 160 74")
+        expect(nesting_problem(svg)).to_equal("")
+
+    it "gives async and forbidden edges their own line style":
+        # @req REQ-SSPEC-LIB
+        step("Export one edge of each kind")
+        val svg = svg_of(["a, A, , , , 0, 0", "b, B, , , , 300, 0"], ["a, b, , , normal, e1", "a, b, , , async, e2", "a, b, , , forbidden, e3"])
+        assert_false(before(after(svg, "data-edge=\"e1\""), ">").contains("dasharray"))
+        assert_true(before(after(svg, "data-edge=\"e2\""), ">").contains("stroke-dasharray=\"6 4\""))
+        assert_not_equal(attrs(element(after(svg, "data-edge=\"e3\""), "line"), ["stroke"]), attrs(element(after(svg, "data-edge=\"e1\""), "line"), ["stroke"]))
+
+    it "widens the picture for a long edge label":
+        # @req REQ-SSPEC-LIB
+        step("Export two stacked nodes joined by a 30-character label")
+        # 240 wide around x = 60: -60..180, plus 40 on each side.
+        val svg = svg_of(["a, A, , , , 0, 0", "b, B, , , , 0, 200"], ["a, b, abcdefghijklmnopqrstuvwxyz1234, , normal, e1"])
+        expect(attrs(element(svg, "svg"), ["viewBox"])).to_equal("-100 -40 320 328")
+
+    it "keeps edges on the outline of an ellipse with a very long label":
+        # @req REQ-SSPEC-LIB
+        step("Export a 4000-character ellipse 200000 above a small box")
+        # The ellipse is 32024 wide, its centre is (16012, -99976), its bottom -99952.
+        # Both centres have x = 16012, so the edge is vertical.
+        val svg = svg_of(["a, " + "m".repeat(4000) + ", , , ellipse, 0, -100000", "b, B, , , , 15952, 100000"], ["a, b, , , normal, e1"])
+        expect(attrs(element(after(svg, "data-edge=\"e1\""), "line"), LINE)).to_equal("16012 -99952 16012 100000")
+
+    it "exports an empty diagram as an empty picture":
+        # @req REQ-SSPEC-LIB
+        step("Export a graph without nodes")
+        val svg = sdn_graph_render_svg(sdn_graph_parse("graph: g"))
+        expect(attrs(element(svg, "svg"), ["viewBox"])).to_equal("-40 -40 80 80")
+        expect(nesting_problem(svg)).to_equal("")
+
+describe "Diagram SVG text":
+
+    it "escapes markup characters in labels, IDs and edge labels":
+        # @req REQ-SSPEC-LIB
+        step("Export labels made of the five XML special characters")
+        val svg = sdn_graph_render_svg(sdn_graph_parse("n<1>: a<b> & \"c\" 'd'\nm: M\nn<1> ~> m: x&y"))
+        expect(nesting_problem(svg)).to_equal("")
+        val shown = before(after(after(after(svg, "data-node=\"n&lt;1&gt;\""), "<text "), ">"), "</text>")
+        for raw in ["<", ">", "\"", "'"]:
+            assert_false(shown.contains(raw))
+        expect(unescape(shown)).to_equal("a<b> & \"c\" 'd'")
+        assert_true(svg.contains("data-node=\"n&lt;1&gt;\""))
+        assert_true(svg.contains(">x&amp;y</text>"))

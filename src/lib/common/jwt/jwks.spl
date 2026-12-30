@@ -5,9 +5,15 @@
 # Ed25519 public keys for OKP, and maintains a bounded positive + negative
 # cache keyed by (issuer, kid, key_purpose) without fetching untrusted URLs.
 
-use std.common.jwt.decode.{json_parse_object}
-use std.common.jwt.claims.{get_claim}
+use std.common.json.value.{JsonValue, json_value_field, json_value_has, json_value_items, json_value_type}
+use std.common.jwt.decode.{json_check_text_members, json_parse_unique_object, json_value_plain_text}
 use std.common.jwt.encode.{base64url_decode_to_bytes}
+use std.common.base_encoding.base64.{base64url_decode_strict}
+
+val MAX_JWKS_ENTRIES: i64 = 1024
+val MAX_RSA_MODULUS_BYTES: u64 = 1024u64
+val MAX_RSA_EXPONENT_BYTES: u64 = 16u64
+val I64_MAX_VALUE: i64 = 9223372036854775807
 
 pub struct JwkEntryV1:
     kid: text
@@ -20,62 +26,41 @@ pub struct JwkEntryV1:
     n: text
     e: text
 
+# "" when the field is missing. A value that is no string gives its JSON text,
+# which matches no algorithm, use or key type.
+fn _jwk_field(key: JsonValue, name: text) -> text:
+    if json_value_has(key, name): json_value_plain_text(json_value_field(key, name)) else: ""
+
+# The fields of one JWK object.
+pub fn jwk_entry_v1(key: JsonValue) -> JwkEntryV1:
+    JwkEntryV1(
+        kid: _jwk_field(key, "kid"),
+        kty: _jwk_field(key, "kty"),
+        alg: _jwk_field(key, "alg"),
+        use_claim: _jwk_field(key, "use"),
+        crv: _jwk_field(key, "crv"),
+        x: _jwk_field(key, "x"),
+        y: _jwk_field(key, "y"),
+        n: _jwk_field(key, "n"),
+        e: _jwk_field(key, "e")
+    )
+
 # Parse a JWKS JSON document `{"keys":[{...},{...}]}` into JwkEntryV1 records.
 pub fn parse_jwks_json(jwks_json: text) -> Result<[JwkEntryV1], text>:
-    val trimmed = jwks_json.trim()
-    if trimmed == "" or not trimmed.starts_with("{"):
-        return Err("malformed JWKS JSON")
-    val keys_pos = trimmed.index_of("\"keys\"") ?? -1
-    if keys_pos < 0:
+    val document = json_parse_unique_object(jwks_json)?
+    val keys = json_value_field(document, "keys")
+    if json_value_type(keys) != "array":
         return Err("JWKS missing 'keys' array")
-    val bracket_start = trimmed.index_of("[") ?? -1
-    if bracket_start < 0:
-        return Err("JWKS 'keys' is not an array")
-
-    # Extract top-level {...} objects inside the keys array.
     var out: [JwkEntryV1] = []
-    var i = bracket_start + 1
-    val n = trimmed.byte_len()
-    var in_str = false
-    var escaped = false
-    var depth = 0
-    var obj_start = -1
-
-    while i < n:
-        val ch = trimmed.substring(i, i + 1)
-        if escaped:
-            escaped = false
-        else if ch == "\\":
-            escaped = true
-        else if ch == "\"":
-            in_str = not in_str
-        else if not in_str:
-            if ch == "{":
-                if depth == 0:
-                    obj_start = i
-                depth = depth + 1
-            else if ch == "}":
-                depth = depth - 1
-                if depth == 0 and obj_start >= 0:
-                    val obj_json = trimmed.substring(obj_start, i + 1)
-                    val pairs = json_parse_object(obj_json)
-                    val entry = JwkEntryV1(
-                        kid: get_claim(pairs, "kid"),
-                        kty: get_claim(pairs, "kty"),
-                        alg: get_claim(pairs, "alg"),
-                        use_claim: get_claim(pairs, "use"),
-                        crv: get_claim(pairs, "crv"),
-                        x: get_claim(pairs, "x"),
-                        y: get_claim(pairs, "y"),
-                        n: get_claim(pairs, "n"),
-                        e: get_claim(pairs, "e")
-                    )
-                    if entry.kty != "":
-                        out = out.push(entry)
-                    obj_start = -1
-            else if ch == "]" and depth == 0:
-                break
-        i = i + 1
+    for key in json_value_items(keys):
+        if (out.len() as i64) >= MAX_JWKS_ENTRIES:
+            return Err("JWKS exceeds maximum entry count")
+        # A member of another type is no name; the key is left out (RFC 7517, section 5).
+        if json_check_text_members(key, ["kty", "crv", "x", "y", "n", "e", "kid", "alg", "use"]).is_err():
+            continue
+        val entry = jwk_entry_v1(key)
+        if entry.kty != "":
+            out.push(entry)
 
     if out.len() == 0:
         return Err("JWKS contains no valid JWK entries")
@@ -115,6 +100,8 @@ fn _der_unsigned_int(raw_be: [u8]) -> [u8]:
 pub fn jwk_ec_p256_to_spki(entry: JwkEntryV1) -> Result<[u8], text>:
     if entry.kty != "EC" or entry.crv != "P-256":
         return Err("JWK key type/curve mismatch for ES256")
+    if base64url_decode_strict(entry.x).is_err() or base64url_decode_strict(entry.y).is_err():
+        return Err("invalid base64url in P-256 JWK coordinate")
     val x_bytes = base64url_decode_to_bytes(entry.x)
     val y_bytes = base64url_decode_to_bytes(entry.y)
     if x_bytes.len() != 32u64 or y_bytes.len() != 32u64:
@@ -135,9 +122,11 @@ pub fn jwk_ec_p256_to_spki(entry: JwkEntryV1) -> Result<[u8], text>:
 pub fn jwk_rsa_to_spki(entry: JwkEntryV1) -> Result<[u8], text>:
     if entry.kty != "RSA":
         return Err("JWK key type mismatch for RS256")
+    if base64url_decode_strict(entry.n).is_err() or base64url_decode_strict(entry.e).is_err():
+        return Err("invalid base64url in RSA JWK modulus/exponent")
     val n_bytes = base64url_decode_to_bytes(entry.n)
     val e_bytes = base64url_decode_to_bytes(entry.e)
-    if n_bytes.len() < 128u64 or e_bytes.len() == 0u64:
+    if n_bytes.len() < 128u64 or n_bytes.len() > MAX_RSA_MODULUS_BYTES or e_bytes.len() == 0u64 or e_bytes.len() > MAX_RSA_EXPONENT_BYTES:
         return Err("invalid RSA modulus/exponent in JWK")
     val n_tlv = _der_unsigned_int(n_bytes)
     val e_tlv = _der_unsigned_int(e_bytes)
@@ -170,6 +159,8 @@ pub fn jwk_rsa_to_spki(entry: JwkEntryV1) -> Result<[u8], text>:
 pub fn jwk_okp_ed25519_pubkey(entry: JwkEntryV1) -> Result<[u8], text>:
     if entry.kty != "OKP" or entry.crv != "Ed25519":
         return Err("JWK key type/curve mismatch for EdDSA")
+    if base64url_decode_strict(entry.x).is_err():
+        return Err("invalid base64url in Ed25519 JWK public key")
     val pub_bytes = base64url_decode_to_bytes(entry.x)
     if pub_bytes.len() != 32u64:
         return Err("invalid Ed25519 public key length in JWK")
@@ -193,7 +184,7 @@ pub class JwksKeyCacheV1:
         )
 
     fn _cache_key(issuer: text, kid: text, purpose: text) -> text:
-        "{issuer}|{kid}|{purpose}"
+        "{issuer.byte_len()}:{issuer}|{kid.byte_len()}:{kid}|{purpose.byte_len()}:{purpose}"
 
     pub fn is_negatively_cached(issuer: text, kid: text, purpose: text, now_sec: i64) -> bool:
         val k = self._cache_key(issuer, kid, purpose)
@@ -202,11 +193,26 @@ pub class JwksKeyCacheV1:
         now_sec < self.negative_misses[k]
 
     pub me record_negative_miss(issuer: text, kid: text, purpose: text, now_sec: i64):
+        val limit = if self.max_entries > 0: self.max_entries else: 0
+        if limit == 0:
+            return
+        val ttl = if self.negative_ttl_sec < 0: 0 else: self.negative_ttl_sec
+        val expires_at = if now_sec > I64_MAX_VALUE - ttl: I64_MAX_VALUE else: now_sec + ttl
         val k = self._cache_key(issuer, kid, purpose)
-        self.negative_misses[k] = now_sec + self.negative_ttl_sec
+        if not self.negative_misses.contains_key(k) and (self.negative_misses.len() as i64) >= limit:
+            var pruned: Dict<text, i64> = {}
+            for nk in self.negative_misses.keys():
+                if now_sec < self.negative_misses[nk]:
+                    pruned[nk] = self.negative_misses[nk]
+            if (pruned.len() as i64) >= limit:
+                pruned = {}
+            self.negative_misses = pruned
+        self.negative_misses[k] = expires_at
 
     pub me put_jwks(issuer: text, purpose: text, jwks_json: text) -> Result<i64, text>:
         val parsed = parse_jwks_json(jwks_json)?
+        if self.max_entries <= 0:
+            return Ok(0)
         var count = 0
         for jwk in parsed:
             val k = self._cache_key(issuer, jwk.kid, purpose)

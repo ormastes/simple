@@ -64,6 +64,7 @@ use std.nogc_async_mut_noalloc.baremetal.common.backend_render_receipt.{
     backend_render_receipt_trailer_wire_byte_count
 }
 use os.compositor.legacy_ps2_input_gate.{legacy_ps2_input_ready}
+use os.compositor.ps2_interrupt.{ps2_interrupts_start}
 use os.compositor.input_backend.{Ps2InputBackend}
 use os.compositor.engine2d_display.{create_fb_engine_sized}
 use os.compositor.engine2d_baremetal_core.{
@@ -73,15 +74,24 @@ use os.compositor.engine2d_baremetal_core.{
     baremetal_simd_fill_tail_pixels
 }
 use os.desktop.shell.{DesktopShell}
+use os.desktop.boot_disk_notice.{desktop_boot_disk_notice, desktop_no_programs_serial_line}
+use os.services.vfs.direct_fat32_boot_reader.{direct_fat32_boot_reader_ready}
+use os.services.vfs.nvme_boot_runtime_owner.{nvme_boot_runtime_controller_running}
 use os.desktop.font_bootstrap.{simpleos_desktop_register_selected_fonts_from_vfs, simpleos_desktop_registered_font_count, simpleos_desktop_selected_font_count, simpleos_desktop_font_failure_summary, simpleos_desktop_default_font_registered}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{simple_web_layout_set_render_budget_floor_ms}
 use os.services.launcher.launcher.{launcher_get_app_count}
 use os.services.vfs.vfs_init.{vfs_boot_init, vfs_mount_removable, g_vfs_read_file_bytes, g_vfs_read_file_text}
 use os.services.vfs.vfs_write_ops.{g_vfs_file_exists}
+use os.services.vfs.desktop_root_view.{desktop_root_mount}
 use os.services.pkg.pkg_service.{pkg_service_init}
 use os.kernel.arch.x86_64.interrupt.{X86Interrupt}
 use os.kernel.arch.x86_64.arch_init.{arch_x86_64_direct_boot_init}
-use os.kernel.arch.x86_64.interrupt.{x86_dispatch_installed_syscall_abi}
+use os.kernel.abi.desktop_launch_shim.{desktop_launch_path, desktop_run_program}
+use os.services.launcher.program_provider.{program_provider_install, program_provider_launch}
+use os.sosix.simpleos_process_launch_backend.{sosix_simpleos_process_launch_install_quiet}
+use os.sosix.simpleos_shell_runtime_backend.{sosix_simpleos_shell_runtime_install}
+use os.sosix.simpleos_ps2_ingress_backend.{sosix_simpleos_ps2_ingress_install}
+use os.kernel.boot.mmio_hardware.{boot_kernel_end}
 use os.kernel.memory.pmm.{pmm_init_identity_range}
 use os.kernel.memory.vmm.{vmm_activate, vmm_bootstrap_pd_entry0, vmm_bootstrap_pdpt_entry0, vmm_bootstrap_pml4_entry0, vmm_init_from_global_pmm, vmm_kernel_pml4_phys}
 use os.kernel.memory.vmm_address_space.{vmm_map_nvme_bar_high}
@@ -93,7 +103,7 @@ use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.encoding.font_registry.{validate_selected_font_asset, font_registry_debug_expected_names, font_registry_force_native_digest_route}
 use std.common.encoding.sfnt.{sfnt_debug_selected_names}
 use std.common.string_core.{char_from_code}
-use os.compositor.simpleos_wm_theme_bootstrap.{install_generated_simpleos_wm_theme, apply_simpleos_css_theme_override}
+use os.compositor.wm_theme_bootstrap.{WmThemeOverrideStatus, wm_theme_install_default, wm_theme_apply_css_override}
 
 @export("C", name: "simpleos_vfs_file_exists_text")
 fn simpleos_vfs_file_exists_text(path: text) -> i64:
@@ -114,6 +124,7 @@ fn ord(value: text) -> i64:
 use os.kernel.abi.syscall_shim.{shim_init}
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.loader.desktop_boot_pouch_v1.{desktop_boot_context_publish_v1}
 use os.kernel.log.klog.{KernelLog}
 
 # Pin in the same change as FONT_REGION_EXPECTED_SHA256 in the host checker
@@ -136,7 +147,17 @@ extern fn rt_ptr_read_i64(addr: i64, offset: i64) -> i64
 extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32
 extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
 extern fn rt_baremetal_heap_start() -> u64
-extern fn rt_baremetal_heap_reserved_end() -> u64
+extern fn simpleos_heap_collect_arm()
+extern fn simpleos_heap_collect_pages(bitmap: i64, first: i64, end: i64)
+extern fn simpleos_heap_collect_tick(waiting: i64)
+
+# The desktop loop asks this between two events, when no repaint is under way:
+# the one place where unreachable heap blocks may be freed.
+fn _input_ready_between_events() -> bool:
+    val waiting = legacy_ps2_input_ready()
+    val waiting_code: i64 = if waiting: 1 else: 0
+    simpleos_heap_collect_tick(waiting_code)
+    waiting
 
 fn _vram_mapping_probe(fb_addr: i64, pml4_phys: i64):
     """One-shot scalar diagnostics for the black-capture fault: prove where
@@ -274,10 +295,10 @@ fn _mouse_bootstrap_init(mouse: Ps2Mouse):
     port_outb(0x64, 0x20)
     _ps2_wait_output_full()
     val config = port_inb(0x60)
-    # Force bit1 on (mouse IRQ line), bits 4+5 off (keyboard + mouse port
+    # Force bits 0+1 on (keyboard and mouse IRQ lines), bits 4+5 off (keyboard + mouse port
     # clocks ENABLED). Never trust the read blindly for the keyboard-enable
     # bit: a polluted config byte here silently kills the keyboard port.
-    val new_config = (config | 0x02) & 0xCF
+    val new_config = (config | 0x03) & 0xCF
     serial_println("[ps2-init] config_read={config} config_written={new_config}")
     port_outb(0x64, 0x60)
     _ps2_wait_input_clear()
@@ -320,13 +341,13 @@ fn _emit_first_present_render_receipt(emission: BackendRenderReceiptEmissionV1) 
 
 fn spl_start():
     # Canonical Cocoa/UEFI lane uses -m 2G. Reserve the whole link-resident
-    # kernel + bump-heap prefix before the PMM allocates VMM page tables.
+    # kernel, heap and boot stack before the PMM allocates VMM page tables.
     # The old 0x18000000 boundary bisected the 512MiB C heap and allowed the
     # PML4/PDPT to land at 0x18004000/0x18005000 inside malloc's future range.
     val total_memory: u64 = 0x80000000
     val kernel_start: u64 = 0x100000
     val heap_start = rt_baremetal_heap_start()
-    val reserved_end = rt_baremetal_heap_reserved_end()
+    val reserved_end = boot_kernel_end()
     # Scanout resolution -- default mode "4k" (true-color ARGB8888, 33.2MB
     # framebuffer; requires BGA/std-vga vgamem_mb>=64, see
     # scripts/check/check-simpleos-wm-fullscreen-evidence.shs). To switch
@@ -354,7 +375,7 @@ fn spl_start():
     # leaving every window with default styles and an empty material digest.
     # Floor the budget at 5 minutes; the budget still expires past the floor.
     simple_web_layout_set_render_budget_floor_ms(300000)
-    val theme_snapshot = install_generated_simpleos_wm_theme()
+    val theme_snapshot = wm_theme_install_default()
     serial_println("[theme-evidence] id={theme_snapshot.id} source_manifest_sha256={theme_snapshot.source_manifest_sha256} material_sha256={theme_snapshot.material_sha256} backdrop_filter=unavailable fallback=solid-material")
 
     arch_x86_64_direct_boot_init()
@@ -363,8 +384,11 @@ fn spl_start():
     serial_println("[desktop-gui] hardware-mmio:ok")
 
     serial_println("[desktop-gui] pmm-bootstrap:begin")
-    if pmm_init_identity_range(total_memory, kernel_start, reserved_end):
+    if pmm_init_identity_range(total_memory, kernel_start, boot_kernel_end()):
         serial_println("[desktop-gui] pmm-bootstrap:ok")
+        # The bitmap starts at the first page after the kernel's own memory.
+        val page_bitmap: u64 = (reserved_end + 4095u64) / 4096u64 * 4096u64
+        simpleos_heap_collect_pages(page_bitmap as i64, (page_bitmap / 4096u64) as i64, (total_memory / 4096u64) as i64)
         serial_println("[desktop-gui] vmm-bootstrap:begin")
         vmm_init_from_global_pmm(0)
         serial_println("[desktop-gui] vmm-bootstrap:return")
@@ -386,7 +410,16 @@ fn spl_start():
     else:
         serial_println("[desktop-gui] memory-bootstrap:fail")
 
-    shim_init(Scheduler.new_bootstrap(), IpcManager.new(), KernelLog.new(256))
+    # The boot thread becomes the desktop task: it may listen on "compositor"
+    # and holds no other authority. Without it the port is refused, so stop.
+    val desktop_context = desktop_boot_context_publish_v1(
+        Scheduler.new_bootstrap(), IpcManager.new())
+    if not desktop_context.?:
+        serial_println("[production-readiness-failed] reason=desktop-boot-context")
+        return
+    val desktop_owner = desktop_context.unwrap()
+    shim_init(desktop_owner.scheduler, desktop_owner.ipc, KernelLog.new(256))
+    serial_println("[desktop-gui] desktop task pid={desktop_owner.task.id}")
 
     if not X86Interrupt.runtime_installed():
         X86Interrupt.install_bootstrap_runtime(64)
@@ -411,6 +444,9 @@ fn spl_start():
     g_vfs_mounted = vfs_boot_init()
     if g_vfs_mounted:
         serial_println("[vfs] mounted fat32 device=nvme0 volume=simpleos")
+        match desktop_root_mount():
+            case Ok(_): serial_println("[vfs] desktop root / on nvme0, read only")
+            case Err(reason): serial_println("[vfs] desktop root failed: {reason}")
     else:
         serial_println("[vfs] mount_failed fat32 reason=no-nvme-or-bad-fs")
 
@@ -422,7 +458,9 @@ fn spl_start():
     else:
         ""
     val theme_override_applied = if g_vfs_mounted:
-        apply_simpleos_css_theme_override(theme_css)
+        match wm_theme_apply_css_override(theme_css):
+            WmThemeOverrideStatus.Applied: true
+            WmThemeOverrideStatus.Unchanged: false
     else:
         false
     serial_println("[theme-override] path=/THEME.CSS mount={g_vfs_mounted} bytes={theme_css.len()} applied={theme_override_applied}")
@@ -496,6 +534,7 @@ fn spl_start():
     var mouse: Ps2Mouse = Ps2Mouse.create(screen_width.to_i64(), screen_height.to_i64())
     _mouse_bootstrap_init(mouse)
     serial_println("[desktop-gui] mouse ready")
+    val _by_interrupt = ps2_interrupts_start()
 
     val font_path = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
     # load_font_bytes routes through the selected-asset registry validator,
@@ -556,44 +595,53 @@ fn spl_start():
     )
     serial_println("[desktop-gui] compositor ready")
 
+    val _sosix_launch_cap = sosix_simpleos_process_launch_install_quiet()
+    val _sosix_shell_cap = sosix_simpleos_shell_runtime_install()
+    val _sosix_ps2_cap = sosix_simpleos_ps2_ingress_install()
     var shell: DesktopShell = DesktopShell.new(compositor)
     shell.init_baremetal()
+    if not shell.wm.initialized:
+        serial_println("[production-readiness-failed] reason=wm-service-init")
+        return
     serial_println("[desktop-gui] shell initialized")
 
     # Keep launch and ownership validation in the entry scope. Bootstrap HIR
     # lowering cannot reliably resolve a DesktopShell helper parameter yet.
+    program_provider_install(desktop_launch_path, desktop_run_program)
     serial_println("[desktop-gui] spawn begin app=Browser Demo app_id=1")
-    val browser_pid = x86_dispatch_installed_syscall_abi(13u64, 1u64, 0u64, 2u64, 0u64, 0u64, 0u64)
+    val browser_pid = program_provider_launch("/sys/apps/browser_demo")
     serial_println("[desktop-gui] spawn return app=Browser Demo pid={browser_pid}")
     if browser_pid > 0:
         val browser_materialized = shell.materialize_process_launch_scalar(1, browser_pid as u64)
         serial_println("[desktop-gui] materialize return app=Browser Demo ok={browser_materialized} owned={shell.process_owned_surface_count_scalar()}")
 
     serial_println("[desktop-gui] spawn begin app=Hello World app_id=3")
-    val hello_pid = x86_dispatch_installed_syscall_abi(13u64, 3u64, 0u64, 2u64, 0u64, 0u64, 0u64)
+    val hello_pid = program_provider_launch("/sys/apps/hello_world")
     serial_println("[desktop-gui] spawn return app=Hello World pid={hello_pid}")
     if hello_pid > 0:
         val hello_materialized = shell.materialize_process_launch_scalar(3, hello_pid as u64)
         serial_println("[desktop-gui] materialize return app=Hello World ok={hello_materialized} owned={shell.process_owned_surface_count_scalar()}")
 
     serial_println("[desktop-gui] spawn begin app=Clang app_id=12")
-    val clang_pid = x86_dispatch_installed_syscall_abi(13u64, 12u64, 0u64, 2u64, 0u64, 0u64, 0u64)
+    val clang_pid = program_provider_launch("/sys/apps/clang")
     serial_println("[desktop-gui] spawn return app=Clang pid={clang_pid}")
     if clang_pid > 0:
         val clang_materialized = shell.materialize_process_launch_scalar(12, clang_pid as u64)
         serial_println("[desktop-gui] materialize return app=Clang ok={clang_materialized} owned={shell.process_owned_surface_count_scalar()}")
     val owned_surface_count = shell.process_owned_surface_count_scalar()
     if owned_surface_count == 0:
-        # Disk-less WM harness: no app binary is present on the boot medium, so
-        # every spawn returns a clean negative and no app surface is owned. The
-        # desktop must still render its WM + shell chrome and be captured rather
+        # No app surface is owned: the disk did not start, or it was read and
+        # gave no program. The desktop must still render its WM + shell chrome and be captured rather
         # than exit before painting. Partial ownership (1..2) still fails hard
         # below, since that indicates a real per-app regression, not absent media.
-        serial_println("[desktop-gui] degraded-no-disk apps=0")
+        # A disk whose boot sector was read is there, also when a later step of
+        # the mount failed, unless its controller was given up since.
+        val disk_readable = direct_fat32_boot_reader_ready() and nvme_boot_runtime_controller_running()
+        serial_println(desktop_no_programs_serial_line(disk_readable))
         # A window-less compositor makes the F11 maximize/restore evidence
         # impossible; give the WM one genuine system window (see
         # ensure_baremetal_system_window doc).
-        shell.ensure_baremetal_system_window()
+        shell.ensure_baremetal_system_window(desktop_boot_disk_notice(disk_readable))
     elif owned_surface_count < 3:
         serial_println("[production-readiness-failed] reason=process-owned-surfaces expected=3 actual={owned_surface_count}")
         port_outb(0xF4, 1)
@@ -695,6 +743,7 @@ fn spl_start():
 
     # Inject the x86-only capability. Common/ARM/RV entry closures do not
     # import this provider and therefore contain no i8042 call edge.
-    shell.install_legacy_baremetal_readiness(legacy_ps2_input_ready)
+    shell.install_legacy_baremetal_readiness(_input_ready_between_events)
+    simpleos_heap_collect_arm()
     shell.run_baremetal(wm_frame_executor)
     serial_println("[desktop-gui] shell exited")

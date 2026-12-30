@@ -30,8 +30,12 @@ struct SdnPartOffset:
 
 # Parse SDN source text. Returns Ok(SdnValue) or Err(error message).
 pub fn parse(source: text) -> Result<SdnValue, text>:
-    # @workaround bug=mir_text_bytes_unresolved_inferred_trim_receiver_2026-10-23 reason=ROOT-FIXED+STAGE2-GATED: MIR bytes_receiver_has_declaration fix landed; explicit text annotation keeps `.bytes()` resolvable on inferred trim receiver until rebuilt Stage 2 verifies test_runner_build natively (did NOT cause 00.common `project.name is missing`, see stage2_test_runner_libunit_project_name_missing_2026-11-27)
-    val trimmed: text = _sdn_strip_leading_comment_lines(source).trim()
+    _sdn_parse_with_depth(source, 0, 256)
+
+fn _sdn_parse_with_depth(source: text, depth: i64, max_depth: i64) -> Result<SdnValue, text>:
+    if depth > max_depth:
+        return Err("nesting depth exceeds limit of " + max_depth.to_text())
+    val trimmed = _sdn_strip_leading_comment_lines(source).trim()
     if trimmed == "" or trimmed == "null":
         return Ok(SdnValue.Null)
     if trimmed == "true":
@@ -49,15 +53,15 @@ pub fn parse(source: text) -> Result<SdnValue, text>:
     if trimmed.starts_with("[") or trimmed.starts_with("{{"):
         match _sdn_collection_depth(trimmed, complete: true):
             case Err(reason): return Err(reason)
-            case Ok(depth):
-                if depth != 0:
+            case Ok(cdepth):
+                if cdepth != 0:
                     return Err("unterminated collection")
     # Inline array: [a, b, c]
     if trimmed.starts_with("["):
-        return Ok(_sdn_parse_inline_array(trimmed))
+        return _sdn_parse_inline_array(trimmed, depth + 1, max_depth)
     # Inline dict: {key: value, ...}
     if trimmed.starts_with("{{"):
-        return Ok(_sdn_parse_inline_dict(trimmed))
+        return _sdn_parse_inline_dict(trimmed, depth + 1, max_depth)
     # Table: first line `|h1, h2|`, following lines are comma-separated rows.
     # Falls through to bare-string handling when the header is malformed.
     if trimmed.starts_with("|"):
@@ -67,12 +71,12 @@ pub fn parse(source: text) -> Result<SdnValue, text>:
             first_line = trimmed.slice(0, nl)
         val fl = first_line.trim()
         if fl.byte_len() >= 2 and fl.slice(fl.byte_len() - 1, fl.byte_len()) == "|":
-            return _sdn_parse_table(trimmed)
+            return _sdn_parse_table_depth(trimmed, depth + 1, max_depth)
     # Block mapping: one or more "key: value" / "key = value" lines. Route on a
     # top-level separator so collection entries like `items = [1, 2, 3]` (which
     # contain no top-level `:`) are still parsed as a mapping, not a bare string.
     if _sdn_top_sep(trimmed) >= 0 or _sdn_has_named_table(trimmed):
-        return _sdn_parse_mapping(trimmed)
+        return _sdn_parse_mapping_depth(trimmed, depth, max_depth)
     # Integer
     if _looks_like_int(trimmed):
         var bytes: [u8] = []
@@ -256,13 +260,16 @@ fn _sdn_split_lines(s: text) -> [text]:
     out
 
 fn _sdn_parse_mapping(source: text) -> Result<SdnValue, text>:
+    _sdn_parse_mapping_depth(source, 0, 256)
+
+fn _sdn_parse_mapping_depth(source: text, depth: i64, max_depth: i64) -> Result<SdnValue, text>:
     val lines = _sdn_split_lines(source)
     if _sdn_next_is_seq(lines, 0, 0):
-        match _sdn_parse_seq(lines, 0, 0):
+        match _sdn_parse_seq_depth(lines, 0, 0, depth, max_depth):
             case Ok(sq):
                 return Ok(SdnValue.Array(sq.0))
             case Err(e): return Err(e)
-    match _sdn_parse_block(lines, 0, 0):
+    match _sdn_parse_block_depth(lines, 0, 0, depth, max_depth):
         case Ok(result): Ok(result.0)
         case Err(e): Err(e)
 
@@ -291,6 +298,11 @@ fn _sdn_decode_key(raw_key: text) -> text:
 # lines nests those lines as its value (indent-based hierarchy). Returns the
 # Dict and the index of the first line NOT consumed by this block.
 fn _sdn_parse_block(lines: [text], start: i64, indent: i64) -> Result<(SdnValue, i64), text>:
+    _sdn_parse_block_depth(lines, start, indent, 0, 256)
+
+fn _sdn_parse_block_depth(lines: [text], start: i64, indent: i64, depth: i64, max_depth: i64) -> Result<(SdnValue, i64), text>:
+    if depth > max_depth:
+        return Err("nesting depth exceeds limit of " + max_depth.to_text())
     var m: Dict<text, SdnValue> = {}
     var i = start
     var running = true
@@ -333,14 +345,14 @@ fn _sdn_parse_block(lines: [text], start: i64, indent: i64) -> Result<(SdnValue,
                         # block SEQUENCE, not a mapping whose keys start with a
                         # dash (which silently collapsed to last-wins before).
                         if _sdn_next_is_seq(lines, i + 1, ind + 1):
-                            match _sdn_parse_seq(lines, i + 1, ind + 1):
+                            match _sdn_parse_seq_depth(lines, i + 1, ind + 1, depth + 1, max_depth):
                                 case Ok(sq):
                                     m[key] = SdnValue.Array(sq.0)
                                     i = sq.1
                                 case Err(e):
                                     return Err(e)
                         else:
-                            match _sdn_parse_block(lines, i + 1, ind + 1):
+                            match _sdn_parse_block_depth(lines, i + 1, ind + 1, depth + 1, max_depth):
                                 case Ok(child):
                                     val child_value: SdnValue = child.0
                                     val child_next: i64 = child.1
@@ -355,7 +367,7 @@ fn _sdn_parse_block(lines: [text], start: i64, indent: i64) -> Result<(SdnValue,
                             case Ok(sp):
                                 val value_source = sp.0
                                 i = sp.1
-                                match parse(value_source):
+                                match _sdn_parse_with_depth(value_source, depth + 1, max_depth):
                                     case Ok(v):
                                         m[key] = v
                                     case Err(e):
@@ -378,12 +390,12 @@ fn _sdn_next_is_seq(lines: [text], start: i64, indent: i64) -> bool:
     false
 
 fn _sdn_spaces(n: i64) -> text:
-    var s = ""
+    var parts: [text] = []
     var i = 0
     while i < n:
-        s = s + " "
+        parts.push(" ")
         i = i + 1
-    s
+    parts.join("")
 
 # Parse a run of block-sequence items (`- ...`) at indentation >= `indent` into
 # a list of SdnValue. An item whose remainder holds a top-level `key: value`
@@ -391,6 +403,11 @@ fn _sdn_spaces(n: i64) -> text:
 # indented deeper than the dash. Returns the items and the index of the first
 # line NOT consumed.
 fn _sdn_parse_seq(lines: [text], start: i64, indent: i64) -> Result<([SdnValue], i64), text>:
+    _sdn_parse_seq_depth(lines, start, indent, 0, 256)
+
+fn _sdn_parse_seq_depth(lines: [text], start: i64, indent: i64, nest_depth: i64, max_depth: i64) -> Result<([SdnValue], i64), text>:
+    if nest_depth > max_depth:
+        return Err("nesting depth exceeds limit of " + max_depth.to_text())
     var items: [SdnValue] = []
     var i = start
     # A run of equally indented, unescaped quoted scalars needs no
@@ -440,7 +457,7 @@ fn _sdn_parse_seq(lines: [text], start: i64, indent: i64) -> Result<([SdnValue],
                     else:
                         inner = false
                 if mapping:
-                    match _sdn_parse_block(body, 0, ind + 2):
+                    match _sdn_parse_block_depth(body, 0, ind + 2, nest_depth + 1, max_depth):
                         case Ok(child):
                             items.push(child.0)
                         case Err(e):
@@ -452,7 +469,7 @@ fn _sdn_parse_seq(lines: [text], start: i64, indent: i64) -> Result<([SdnValue],
                         case Err(e):
                             return Err(e)
                 else:
-                    match parse(rest):
+                    match _sdn_parse_with_depth(rest, nest_depth + 1, max_depth):
                         case Ok(v):
                             items.push(v)
                         case Err(e):
@@ -490,6 +507,10 @@ fn _sdn_scan_collection_segment(s: text, state: _SdnScanState, base_offset: i64,
         else:
             if c == 34:
                 in_str = true
+            elif c == 35:
+                while i < n and s.byte_at(i) != 10:
+                    i = i + 1
+                continue
             else:
                 if c == 123 or c == 91:       # { or [
                     stack.push(c)
@@ -552,7 +573,8 @@ fn _sdn_top_sep(s: text) -> i64:
                     depth = depth + 1
                 else:
                     if c == 125 or c == 93:    # } or ]
-                        depth = depth - 1
+                        if depth > 0:
+                            depth = depth - 1
                     else:
                         if depth == 0 and (c == 61 or c == 58):  # = or :
                             # `scheme://` starts a bare URI scalar, so neither
@@ -590,12 +612,24 @@ fn _sdn_split_top_commas(s: text) -> [text]:
         else:
             if c == 34:
                 in_str = true
+            elif c == 35:
+                if depth == 0:
+                    val before = s.slice(start, i).trim()
+                    if before != "":
+                        out.push(before)
+                while i < b.len() and b[i].to_i64() != 10:
+                    i = i + 1
+                if depth == 0:
+                    start = i + 1
+                i = i + 1
+                continue
             else:
                 if c == 123 or c == 91:
                     depth = depth + 1
                 else:
                     if c == 125 or c == 93:
-                        depth = depth - 1
+                        if depth > 0:
+                            depth = depth - 1
                     else:
                         if depth == 0 and (c == 44 or c == 10):  # , or newline
                             val part = s.slice(start, i).trim()
@@ -609,20 +643,24 @@ fn _sdn_split_top_commas(s: text) -> [text]:
     out
 
 # Parse an inline array `[a, b, c]` into SdnValue.Array, recursing on elements.
-fn _sdn_parse_inline_array(s: text) -> SdnValue:
+fn _sdn_parse_inline_array(s: text, depth: i64, max_depth: i64) -> Result<SdnValue, text>:
+    if depth > max_depth:
+        return Err("nesting depth exceeds limit of " + max_depth.to_text())
     val inner = s.slice(1, s.byte_len() - 1).trim()
     var items: [SdnValue] = []
     if inner != "":
         for part in _sdn_split_top_commas(inner):
-            match parse(part):
+            match _sdn_parse_with_depth(part, depth, max_depth):
                 case Ok(v):
                     items.push(v)
-                case Err(_):
-                    items.push(SdnValue.String(part))
-    SdnValue.Array(items)
+                case Err(e):
+                    return Err(e)
+    Ok(SdnValue.Array(items))
 
 # Parse an inline dict `{key: value, ...}` into SdnValue.Dict, recursing on values.
-fn _sdn_parse_inline_dict(s: text) -> SdnValue:
+fn _sdn_parse_inline_dict(s: text, depth: i64, max_depth: i64) -> Result<SdnValue, text>:
+    if depth > max_depth:
+        return Err("nesting depth exceeds limit of " + max_depth.to_text())
     val inner = s.slice(1, s.byte_len() - 1).trim()
     var m: Dict<text, SdnValue> = {}
     if inner != "":
@@ -631,12 +669,12 @@ fn _sdn_parse_inline_dict(s: text) -> SdnValue:
             if ci >= 0:
                 val key = _sdn_decode_key(pair.slice(0, ci).trim())
                 val valstr = pair.slice(ci + 1, pair.byte_len()).trim()
-                match parse(valstr):
+                match _sdn_parse_with_depth(valstr, depth, max_depth):
                     case Ok(v):
                         m[key] = v
-                    case Err(_):
-                        m[key] = SdnValue.String(valstr)
-    SdnValue.Dict(m)
+                    case Err(e):
+                        return Err(e)
+    Ok(SdnValue.Dict(m))
 
 # ---- string unescaping ----
 
@@ -728,6 +766,9 @@ fn _sdn_block_table(lines: [text], start: i64, indent: i64, header: text) -> (Sd
 # Parse a table: header line `|h1, h2|` plus rows[row_start..row_end], each
 # non-empty line a comma-separated row of scalar values.
 fn _sdn_parse_table_lines(header_line: text, lines: [text], row_start: i64, row_end: i64) -> Result<SdnValue, text>:
+    _sdn_parse_table_lines_depth(header_line, lines, row_start, row_end, 0, 256)
+
+fn _sdn_parse_table_lines_depth(header_line: text, lines: [text], row_start: i64, row_end: i64, depth: i64, max_depth: i64) -> Result<SdnValue, text>:
     val first = header_line.trim()
     if first.byte_len() < 2:
         return Err("malformed table header")
@@ -742,18 +783,21 @@ fn _sdn_parse_table_lines(header_line: text, lines: [text], row_start: i64, row_
         if t != "":
             var row: [SdnValue] = []
             for cell in _sdn_split_top_commas(t):
-                match parse(cell):
+                match _sdn_parse_with_depth(cell, depth, max_depth):
                     case Ok(v):
                         row.push(v)
-                    case Err(_):
-                        row.push(SdnValue.String(cell))
+                    case Err(e):
+                        return Err(e)
             rows.push(row)
         i = i + 1
     Ok(SdnValue.Table(headers, rows))
 
 fn _sdn_parse_table(source: text) -> Result<SdnValue, text>:
+    _sdn_parse_table_depth(source, 0, 256)
+
+fn _sdn_parse_table_depth(source: text, depth: i64, max_depth: i64) -> Result<SdnValue, text>:
     val lines = _sdn_split_lines(source)
-    _sdn_parse_table_lines(lines[0], lines, 1, lines.len())
+    _sdn_parse_table_lines_depth(lines[0], lines, 1, lines.len(), depth, max_depth)
 
 # ---- span / issue walkers ----
 
@@ -1006,7 +1050,7 @@ fn _sdn_inline_dup_issues(s: text, prefix: text, line: i64, colbase: i64) -> [Sd
         return out
     val is_dict = s.starts_with("{{")
     val inner = s.slice(1, s.byte_len() - 1)
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     var idx = 0
     for p in _sdn_split_top_commas_offsets(inner):
         val pcol = colbase + 1 + p.offset
@@ -1015,10 +1059,10 @@ fn _sdn_inline_dup_issues(s: text, prefix: text, line: i64, colbase: i64) -> [Sd
             if ci >= 0:
                 val key = _sdn_decode_key(p.part.slice(0, ci).trim())
                 val path = _sdn_join_path(prefix, key)
-                if _sdn_list_has(seen, key):
+                if seen.contains_key(key):
                     out.push(SdnIssue(kind: "duplicate_key", path: path, message: "duplicate key '" + key + "'", line: line, col: pcol))
                 else:
-                    seen.push(key)
+                    seen[key] = true
                 val vs = p.part.slice(ci + 1, p.part.byte_len()).trim()
                 if vs.starts_with("[") or vs.starts_with("{{"):
                     var j = ci + 1
@@ -1094,7 +1138,7 @@ fn _sdn_issue_nested(lines: [text], start: i64, indent: i64, prefix: text, line_
 # Walk one mapping duplicate-key scope; sequence dispatch stays explicit.
 fn _sdn_issue_block(lines: [text], start: i64, indent: i64, prefix: text, line_base: i64 = 0) -> ([SdnIssue], i64):
     var out: [SdnIssue] = []
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     var i = start
     var running = true
     while running and i < lines.len():
@@ -1114,10 +1158,10 @@ fn _sdn_issue_block(lines: [text], start: i64, indent: i64, prefix: text, line_b
                     val key = _sdn_decode_key(t.slice(0, ci).trim())
                     val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
                     val path = _sdn_join_path(prefix, key)
-                    if _sdn_list_has(seen, key):
+                    if seen.contains_key(key):
                         out.push(SdnIssue(kind: "duplicate_key", path: path, message: "duplicate key '" + key + "'", line: line_base + i + 1, col: ind + 1))
                     else:
-                        seen.push(key)
+                        seen[key] = true
                     if valstr == "":
                         val child = _sdn_issue_nested(lines, i + 1, ind + 1, path, line_base)
                         for e in child.0:
@@ -1180,6 +1224,12 @@ fn _sdn_scan_depth_entries(s: text) -> (i64, i64):
         else:
             if c == 34:
                 in_str = true
+            elif c == 35:
+                # Skip `# ...` comment to end of line so quotes/brackets in
+                # comments cannot blind the depth or entry bomb guards.
+                while i < b.len() and b[i].to_i64() != 10:
+                    i = i + 1
+                continue
             else:
                 if c == 123 or c == 91:
                     stack.push(0)
@@ -1208,50 +1258,72 @@ fn _sdn_scan_depth_entries(s: text) -> (i64, i64):
 fn _sdn_max_indent_of(s: text) -> i64:
     var max_ind = 0
     for line in _sdn_split_lines(s):
-        if line.trim() != "":
+        val t = line.trim()
+        if t != "" and not t.starts_with("#"):
             val ind = _sdn_indent(line)
             if ind > max_ind:
                 max_ind = ind
     max_ind
 
+# Count maximum distinct block-indentation nesting depth (catches 1-space-per-level
+# indentation bombs that stay under _sdn_max_indent_of's column threshold).
+fn _sdn_max_block_depth_of(s: text) -> i64:
+    var indent_stack: [i64] = []
+    var max_depth = 0
+    for line in _sdn_split_lines(s):
+        val t = line.trim()
+        if t == "" or t.starts_with("#"):
+            continue
+        val ind = _sdn_indent(line)
+        while indent_stack.len() > 0 and indent_stack[indent_stack.len() - 1] > ind:
+            indent_stack.pop()
+        if indent_stack.len() == 0 or indent_stack[indent_stack.len() - 1] < ind:
+            indent_stack.push(ind)
+            if indent_stack.len() > max_depth:
+                max_depth = indent_stack.len()
+    max_depth
+
 # Enforce structural limits on a parsed value: max nesting depth 64, max
-# entries per collection 65536.
+# entries per collection 65536, max total nodes 131072.
 fn _sdn_check_limits(v: SdnValue, depth: i64) -> Result<bool, text>:
+    var budget: [i64] = [131072]
+    _sdn_check_limits_budget(v, depth, budget)
+
+fn _sdn_check_limits_budget(v: SdnValue, depth: i64, mut budget: [i64]) -> Result<bool, text>:
+    if depth > 64:
+        return Err("nesting depth exceeds limit of 64")
+    budget[0] = budget[0] - 1
+    if budget[0] < 0:
+        return Err("total node count exceeds limit of 131072")
     match v:
         case SdnValue.Array(items):
-            if depth > 64:
-                return Err("nesting depth exceeds limit of 64")
             if items.len() > 65536:
                 return Err("collection entry count exceeds limit of 65536")
             for item in items:
-                match _sdn_check_limits(item, depth + 1):
+                match _sdn_check_limits_budget(item, depth + 1, budget):
                     case Err(e):
                         return Err(e)
                     case Ok(_):
                         true
         case SdnValue.Dict(d):
-            if depth > 64:
-                return Err("nesting depth exceeds limit of 64")
             # Native codegen: Dict.len() lies — count keys instead.
             val ks = d.keys()
             if ks.len() > 65536:
                 return Err("collection entry count exceeds limit of 65536")
             for k in ks:
-                match _sdn_check_limits(d[k], depth + 1):
+                match _sdn_check_limits_budget(d[k], depth + 1, budget):
                     case Err(e):
                         return Err(e)
                     case Ok(_):
                         true
         case SdnValue.Table(headers, rows):
-            if depth > 64:
-                return Err("nesting depth exceeds limit of 64")
             if headers.len() > 65536 or rows.len() > 65536:
                 return Err("collection entry count exceeds limit of 65536")
             for row in rows:
                 if row.len() > 65536:
                     return Err("collection entry count exceeds limit of 65536")
                 for cell in row:
-                    match _sdn_check_limits(cell, depth + 1):
+                    match _sdn_check_limits_budget(cell, depth + 1, budget):
                         case Err(e):
                             return Err(e)
                         case Ok(_):
@@ -1265,7 +1337,7 @@ fn _sdn_check_limits(v: SdnValue, depth: i64) -> Result<bool, text>:
 # Parse untrusted input with structural limits: 1 MiB total size, max nesting
 # depth 64, max 65536 entries per collection. Violations are errors.
 pub fn parse_untrusted(source: text) -> Result<SdnValue, text>:
-    if source.len() > 1048576:
+    if source.byte_len() > 1048576:
         return Err("input exceeds size limit")
     # Pre-parse guards reject structural bombs before the parser runs.
     val scan = _sdn_scan_depth_entries(source)
@@ -1275,7 +1347,9 @@ pub fn parse_untrusted(source: text) -> Result<SdnValue, text>:
         return Err("collection entry count exceeds limit of 65536")
     if _sdn_max_indent_of(source) > 1024:
         return Err("nesting depth exceeds limit of 64")
-    match parse(source):
+    if _sdn_max_block_depth_of(source) > 64:
+        return Err("nesting depth exceeds limit of 64")
+    match _sdn_parse_with_depth(source, 0, 64):
         case Ok(v):
             match _sdn_check_limits(v, 1):
                 case Ok(_):

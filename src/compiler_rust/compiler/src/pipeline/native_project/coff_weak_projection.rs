@@ -60,7 +60,7 @@ pub(crate) fn localize_weak(path: &Path, requested: &BTreeSet<String>) -> Result
             return Err(format!("invalid private COFF weak alias {name}"));
         }
         let fallback_index = u32_at(&input, pos + 18)? as usize;
-        if !primary.contains(&fallback_index) { return Err("COFF private fallback is not a primary symbol".into()); }
+        if !primary.contains(&fallback_index) { return Err(format!("COFF private fallback is not a primary symbol (weak alias {name}, index {fallback_index})")); }
         let fallback = &input[table + fallback_index * 18..table + (fallback_index + 1) * 18];
         let section = u16_at(fallback, 12)? as i16;
         if section <= 0 || section as usize > sections || !matches!(fallback[16], 2 | 3) {

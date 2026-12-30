@@ -32,6 +32,8 @@ pub val WEB_JIR_MAX_MODULES: i64 = 64
 pub val WEB_JIR_MAX_FUNCTIONS: i64 = 256
 pub val WEB_JIR_MAX_ENCODED_BYTES: i64 = 524288
 pub val WEB_JIR_MAX_REGS: i64 = 512
+pub val WEB_JIR_MAX_MEMORY_BYTES: i64 = 268435456
+val _WEB_JIR_MAX_PARAMS: i64 = 128
 
 pub enum WebJirCallKind:
     Ok
@@ -147,11 +149,12 @@ pub class WebSharedJitCoordinator:
         self._ensure_fn_slot(fn_id)
         if self.fn_to_reg[fn_id] >= 0:
             return
-        if self.regs.len() >= WEB_JIR_MAX_REGS:
+        if self.regs.len() >= WEB_JIR_MAX_REGS or param_count > _WEB_JIR_MAX_PARAMS:
             return
+        val safe_params = if param_count < 0: 0 else: param_count
         var p_kinds: [AbiValueKind] = []
         var pi = 0
-        while pi < param_count:
+        while pi < safe_params:
             p_kinds.push(AbiValueKind.I64)
             pi = pi + 1
         val unit = FunctionUnit(
@@ -261,7 +264,7 @@ pub class WebSharedJitCoordinator:
     ) -> bool:
         if self.closed or entry_fn_ids.len() == 0 or entry_fn_ids.len() != entry_module_indices.len():
             return false
-        if self.compiled_modules >= WEB_JIR_MAX_MODULES or self.compiled_functions + module.functions.len() > WEB_JIR_MAX_FUNCTIONS:
+        if self.compiled_modules >= WEB_JIR_MAX_MODULES or module.functions.len() > WEB_JIR_MAX_FUNCTIONS - self.compiled_functions:
             self._reject_uncompiled(entry_fn_ids, "jit-module-budget-exhausted")
             return false
         val limits = jir_limits_hard()
@@ -271,16 +274,17 @@ pub class WebSharedJitCoordinator:
             self._reject_uncompiled(entry_fn_ids, verr)
             return false
         val ir_bytes = jir_encode_with_imports(module, [])
-        if self.compiled_bytes + ir_bytes.len() > WEB_JIR_MAX_ENCODED_BYTES:
+        if ir_bytes.len() > WEB_JIR_MAX_ENCODED_BYTES - self.compiled_bytes:
             self._reject_uncompiled(entry_fn_ids, "jit-byte-budget-exhausted")
             return false
         val limits_blob = jir_encode_limits(limits)
         val module_id = self.next_module_id
         self.next_module_id = self.next_module_id + 1
         val safe_steps = if steps_budget > 0: steps_budget else: 1000000
+        val safe_micros = if task_micros > 0: task_micros else: 0
         if self.sandboxes.len() == 0:
             val sb = SandboxedJitModule.compile_jir(
-                "", module_id, ir_bytes, limits_blob, safe_steps, task_micros, 0
+                "", module_id, ir_bytes, limits_blob, safe_steps, safe_micros, WEB_JIR_MAX_MEMORY_BYTES
             )
             if not sb.is_ready():
                 val err = sb.last_error()
@@ -301,6 +305,7 @@ pub class WebSharedJitCoordinator:
         self.compiled_functions = self.compiled_functions + module.functions.len()
         self.compiled_bytes = self.compiled_bytes + ir_bytes.len()
         val sb_slot = 0
+        var published_count = 0
         var i = 0
         while i < entry_fn_ids.len():
             val fn_id = entry_fn_ids[i]
@@ -309,24 +314,26 @@ pub class WebSharedJitCoordinator:
                 val reg_idx = self.fn_to_reg[fn_id]
                 if reg_idx >= 0:
                     val sig_idx = module.functions[mod_fn_idx].signature
-                    val sig = module.signatures[sig_idx]
-                    val desc = jir_call_descriptor(sig)
-                    val unit_slot_idx = self.units.len()
-                    var reg = self.regs[reg_idx]
-                    self.units.push(WebJirUnitSlot(
-                        key: reg.key,
-                        module_id: module_id,
-                        fn_index: mod_fn_idx,
-                        sandbox_slot: sb_slot,
-                        desc: desc
-                    ))
-                    reg.jit_unit_slot = unit_slot_idx
-                    reg.invalidation_tag = invalidation_tag
-                    self.regs[reg_idx] = reg
-                    val _cv = self.hotspot.publish(reg.key, module_id, mod_fn_idx)
-                    self.jit_compiled_count = self.jit_compiled_count + 1
+                    if sig_idx >= 0 and sig_idx < module.signatures.len():
+                        val sig = module.signatures[sig_idx]
+                        val desc = jir_call_descriptor(sig)
+                        val unit_slot_idx = self.units.len()
+                        var reg = self.regs[reg_idx]
+                        self.units.push(WebJirUnitSlot(
+                            key: reg.key,
+                            module_id: module_id,
+                            fn_index: mod_fn_idx,
+                            sandbox_slot: sb_slot,
+                            desc: desc
+                        ))
+                        reg.jit_unit_slot = unit_slot_idx
+                        reg.invalidation_tag = invalidation_tag
+                        self.regs[reg_idx] = reg
+                        val _cv = self.hotspot.publish(reg.key, module_id, mod_fn_idx)
+                        self.jit_compiled_count = self.jit_compiled_count + 1
+                        published_count = published_count + 1
             i = i + 1
-        true
+        published_count > 0
 
     @allow(primitive_api) # reason: executes a compiled JIR function under the caller's live step/microsecond budget
     me call_fn(fn_id: i64, raw_args: [i64], steps_remaining: i64, task_micros: i64) -> WebJirCallResult:
@@ -353,8 +360,12 @@ pub class WebSharedJitCoordinator:
             return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: 0, detail: "not-compiled")
 
         val unit = self.units[reg.jit_unit_slot]
+        if unit.sandbox_slot < 0 or unit.sandbox_slot >= self.sandboxes.len():
+            self.jit_fallback_count = self.jit_fallback_count + 1
+            return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: 0, detail: "invalid-sandbox-slot")
         val sb = self.sandboxes[unit.sandbox_slot]
-        val budget_rc = sb.set_budget(steps_remaining, task_micros, 0)
+        val safe_micros = if task_micros > 0: task_micros else: 0
+        val budget_rc = sb.set_budget(steps_remaining, safe_micros, WEB_JIR_MAX_MEMORY_BYTES)
         if budget_rc < 0:
             self.jit_fallback_count = self.jit_fallback_count + 1
             return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: 0, detail: "budget-failed")

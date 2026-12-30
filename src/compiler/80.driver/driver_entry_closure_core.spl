@@ -3,12 +3,15 @@
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use std.io_runtime.{file_read_nullable, file_read_result, dir_exists, env_get_opt}
 use compiler.common.driver_source_file.{SourceFile, source_file_coverage_identity}
-use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name,
+use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name, module_canonical_name_from_physical_v1,
     module_numbered_compiler_candidates_v1}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1,
     source_root_numbered_candidate_v1, source_root_numbered_match_v1,
     SOURCE_ROOT_STD_FAMILY_ORDER_V1, SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
 use compiler.common.cache.visibility_manifest_read_v1.{visibility_manifest_path_valid_v1}
+use compiler.driver.driver_build.package_stdlib_authority_v1.{
+    package_stdlib_prepare_v1, package_stdlib_request_pinned_v1, package_stdlib_request_release_v1,
+    package_stdlib_root_v1, package_stdlib_epoch_v1}
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
@@ -16,6 +19,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.build_manager.contracts.{builder_digest_valid_v1}
 use compiler.driver.scv.core.{scv_worktree_path_safe}
 use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals, pp_strip_memo_release_v1}
+use compiler.core.cfg_platform.{cfg_guard_context_identity_v1}
 use std.common.fs.host_path.{host_is_windows_host}
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
     driver_admitted_epoch_read_v1, driver_admitted_epoch_root_v1, driver_admitted_epoch_retain_failure_v1,
@@ -170,6 +174,9 @@ var _g_closure_n_collect: i64 = 0
 var _g_entry_scan_content_by_path: Dict<text, text> = {}
 var _g_entry_scan_imports_by_path: Dict<text, [text]> = {}
 var _g_entry_scan_siblings_by_path: Dict<text, [text]> = {}
+# Resolved cfg guard context (OS/arch/cpu/features) that produced the cached
+# imports and siblings above; empty when released or uninitialized.
+var _g_entry_scan_guard_context: text = ""
 var _g_entry_scan_read_count: i64 = 0
 var _g_entry_scan_scan_count: i64 = 0
 var _g_entry_scan_hit_count: i64 = 0
@@ -184,6 +191,12 @@ var _g_resolved_source_root_import_cache: Dict<text, text> = {}
 var _g_resolved_entry_import_cache: Dict<text, text> = {}
 var _g_last_scv_snapshot_root: text = ""
 var _g_last_resolver_cwd: text = ""
+# Root (with "/") of the installed package that ships the stdlib, or "" inside a
+# checkout. Set once per scan: the env getter retains ~31 KiB per call.
+var _g_installed_library_prefix: text = ""
+# True from a cache release until the prefix is computed again.
+var _g_installed_library_prefix_released: bool = false
+var _g_last_package_stdlib_epoch: i64 = 0
 # Set once sha256_text has run outside any scratch scope in this process.
 var _g_scratch_sha256_warm: bool = false
 # Scalar diagnostics only; no source or scratch object escapes the worker.
@@ -194,6 +207,10 @@ var _g_worker_owner_legacy: i64 = 0
 
 pub fn driver_owner_scope_counters_v1() -> (i64, i64, i64, i64):
     (_g_worker_owner_epoch_checks, _g_worker_owner_scopes, _g_worker_owner_nested, _g_worker_owner_legacy)
+# True only while the active requested entry file lives under `test/` or
+# `tests/`, allowing test-only imports from `test/helpers/` (or `tests/helpers/`)
+# without admitting test paths into production entry closures.
+var _g_requested_entry_is_test_tree: bool = false
 # Physical key of the in-process `run` entry that gets the SSpec prelude.
 var _g_spec_prelude_entry_key: text = ""
 
@@ -296,6 +313,69 @@ pub fn driver_entry_resolver_cache_release_v1():
     _g_resolved_source_root_import_cache = {}
     _g_resolved_entry_import_cache = {}
 
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_has_stdlib_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _driver_has_stdlib_v1(prefix: text) -> bool:
+    # One known file: a project may have a src/lib/common of its own.
+    unsafe(capabilities: [ffi]):
+        return rt_file_exists(prefix + "src/lib/common/string_core.spl")
+    false
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_installed_library_prefix_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _driver_installed_library_prefix_v1(snapshot: text) -> text:
+    # The released wrapper exports SIMPLE_ASSET_ROOT. A stdlib in the working
+    # directory or in its SCV snapshot always wins over the packaged one.
+    if _driver_has_stdlib_v1("") or (snapshot != "" and _driver_has_stdlib_v1(snapshot + "/")):
+        return ""
+    # A worker uses the package its closure request names, never its own choice.
+    # Until that request is opened there is no package: nothing is loaded for
+    # an environment choice then, so its files would go unverified.
+    if package_stdlib_request_pinned_v1() or _driver_package_stdlib_requested_v1():
+        val pinned = package_stdlib_root_v1()
+        return if pinned == "": "" else: pinned + "/"
+    val asset_root = sosix_env_get_nullable("SIMPLE_ASSET_ROOT") ?? ""
+    val installed = if asset_root == "": "" else: (unsafe(capabilities: [ffi]): rt_path_absolute(asset_root)) ?? ""
+    if installed == "" or not _driver_has_stdlib_v1(installed + "/"):
+        return ""
+    installed.replace("\\", "/") + "/"
+
+# With a published request the package is the request's, not a local choice.
+fn _driver_package_stdlib_requested_v1() -> bool:
+    (sosix_env_get_nullable("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "") != ""
+
+pub fn driver_package_stdlib_choose_v1() -> text:
+    """Root of the package a native build would use, "" for none. Loads nothing."""
+    if not _driver_package_stdlib_requested_v1():
+        package_stdlib_request_release_v1()
+    val prefix = _driver_installed_library_prefix_v1(
+        sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
+    if prefix == "": "" else: prefix.substring(0, prefix.byte_len() - 1)
+
+pub fn driver_package_stdlib_prepare_v1():
+    """Choose and load the packaged stdlib for a native build. Call outside scratch scopes."""
+    if not _driver_package_stdlib_requested_v1():
+        package_stdlib_prepare_v1(driver_package_stdlib_choose_v1())
+
+# reason: yes/no source-origin predicate over existing driver paths
+@allow(primitive_api)
+pub fn driver_installed_library_used_v1(source_paths: [text], snapshot: text) -> bool:
+    """True when a source comes from the packaged stdlib, not from the project."""
+    val prefix = _driver_installed_library_prefix_v1(snapshot)
+    if prefix == "":
+        return false
+    for path in source_paths:
+        if path.replace("\\", "/").starts_with(prefix + "src/"):
+            return true
+    false
+
+# The closure walk releases the resolver caches inside a transient scope, where
+# nothing recomputes the prefix. The admitted package root is process-lived: use
+# it while the caches are released, never over a synced "" (project stdlib).
+fn _driver_packaged_prefix_v1() -> text:
+    if not _g_installed_library_prefix_released:
+        return _g_installed_library_prefix
+    val root = package_stdlib_root_v1()
+    if root == "": "" else: root + "/"
+
 fn _driver_sync_scv_snapshot_cache_v1() -> text:
     # The SOSIX getter widens the key and the value to byte arrays to admit
     # them as UTF-8, and the no-GC runtime keeps both: ~31 KiB per call with a
@@ -304,14 +384,21 @@ fn _driver_sync_scv_snapshot_cache_v1() -> text:
     # keep only a changed root. A caller's own scope is kept.
     val scratch = _driver_resolver_scratch_begin_v1()
     val snap = (sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") + ""
-    if snap == _g_last_scv_snapshot_root:
+    if snap == _g_last_scv_snapshot_root and package_stdlib_epoch_v1() == _g_last_package_stdlib_epoch:
         if scratch:
             _driver_resolver_scratch_pause_v1()
             _driver_resolver_scratch_finish_v1()
+        # Not in a caller's scope: the global would outlive the prefix text.
+        if _g_installed_library_prefix_released and transient_array_scope_state_v1() == 0:
+            _g_installed_library_prefix = _driver_installed_library_prefix_v1(_g_last_scv_snapshot_root)
+            _g_installed_library_prefix_released = false
         return _g_last_scv_snapshot_root
     _driver_resolver_scratch_end_text_v1(scratch, snap)
     driver_entry_resolver_cache_release_v1()
     _g_last_scv_snapshot_root = snap
+    _g_last_package_stdlib_epoch = package_stdlib_epoch_v1()
+    _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
+    _g_installed_library_prefix_released = false
     snap
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in driver_entry_sync_resolver_cwd_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -319,22 +406,29 @@ pub fn driver_entry_sync_resolver_cwd_v1():
     """Sync working-directory and SCV-snapshot epoch once per scan/closure entrypoint."""
     val snap = (sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") + ""
     val cur_cwd = ((unsafe(capabilities: [ffi]): rt_path_absolute(".")) ?? "") + ""
-    if snap != _g_last_scv_snapshot_root or (cur_cwd != "" and cur_cwd != _g_last_resolver_cwd):
+    if snap != _g_last_scv_snapshot_root or package_stdlib_epoch_v1() != _g_last_package_stdlib_epoch or (cur_cwd != "" and cur_cwd != _g_last_resolver_cwd):
         driver_entry_resolver_cache_release_v1()
         _g_last_scv_snapshot_root = snap
         _g_last_resolver_cwd = cur_cwd
+        _g_last_package_stdlib_epoch = package_stdlib_epoch_v1()
+        _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
+        _g_installed_library_prefix_released = false
 
 pub fn driver_entry_scan_cache_release():
     """Release build-local scan payloads while retaining diagnostic counters."""
     _g_entry_scan_content_by_path = {}
     _g_entry_scan_imports_by_path = {}
     _g_entry_scan_siblings_by_path = {}
+    _g_entry_scan_guard_context = ""
     pp_strip_memo_release_v1()
     driver_entry_resolver_cache_release_v1()
     # Reset without inspecting prior pointers: native_build_parse_closure_finish_session_v1
     # invokes this right after transient session retirement frees session-allocated strings.
     _g_last_scv_snapshot_root = ""
     _g_last_resolver_cwd = ""
+    _g_installed_library_prefix = ""
+    _g_installed_library_prefix_released = true
+    _g_requested_entry_is_test_tree = false
 
 pub fn driver_entry_scan_cache_reset():
     """Start a build with no source payload or counters from a prior build."""
@@ -585,6 +679,24 @@ pub fn _driver_unique_physical_sources(sources: [SourceFile]) -> [SourceFile]:
             unique = unique.push(source)
     unique
 
+fn _driver_module_source_root_v1(path: text, module_name: text) -> text:
+    # The root below which `path` is module_name: one path part per name part.
+    val parts = path.split("/")
+    val own = module_name.split(".").len() + (if path.ends_with("/__init__.spl"): 1 else: 0)
+    if parts.len() <= own: "" else: parts[0:parts.len() - own].join("/")
+
+fn _driver_module_name_collision_advice_v1(first: text, second: text, module_name: text) -> text:
+    # Two files are one module either by accident (rename) or because a composition
+    # overlay and the file it replaces both entered the closure (nothing to rename).
+    for path in [first, second]:
+        if _driver_overlay_stands_for_v1(module_name, path):
+            val replaced = if path == first: second else: first
+            return "'{path}' is a composition overlay selected by source root '" +
+                _driver_module_source_root_v1(path, module_name) + "' and replaces '{replaced}' of source root '" +
+                _driver_module_source_root_v1(replaced, module_name) +
+                "'; import '{module_name}' by that name instead of by a relative path, or remove the overlay's source root"
+    "rename one file or directory"
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_module_name_collision", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn _driver_module_name_collision(sources: [SourceFile]) -> text:
     """Return a deterministic diagnostic when distinct files normalize to one module."""
@@ -603,7 +715,8 @@ pub fn _driver_module_name_collision(sources: [SourceFile]) -> text:
                 val first_physical = _driver_canonical_source_path(first_resolved.unwrap())
                 val path_physical = _driver_canonical_source_path(path_resolved.unwrap())
                 if first_physical != path_physical:
-                    return "native module name collision after path sanitization: '{first}' and '{path}' both map to '{source.module_name}'; rename one file or directory"
+                    return "native module name collision after path sanitization: '{first}' and '{path}' both map to '{source.module_name}'; " +
+                        _driver_module_name_collision_advice_v1(first, path, source.module_name)
         else:
             first_paths[source.module_name] = path
     ""
@@ -813,20 +926,19 @@ fn _driver_module_aliases_with_closure(
         # Fold numeric tier aliases only after the physical source has been
         # proven to belong to the repository root. External `dot.1` / `dot.2`
         # sources keep distinct names matching LLVM's requested entry name.
-        val canonical = if repository_source: _driver_canonical_module_name(physical) else: physical
+        val canonical = if repository_source: module_canonical_name_from_physical_v1(physical) else: physical
         var names: [text] = []
-        # A composition overlay file is lowered under the name of the module
-        # it replaces (FIRST, so it is the surface key importers resolve);
-        # its `compositions.<overlay>.*` spelling stays as an alias for direct
-        # imports of that form (native_build_worker.spl).
-        if repository_source:
-            names = _driver_push_unique_module_name(names,
-                driver_composition_overlay_module_name_v1(canonical))
+        # A composition overlay keeps its `compositions.<overlay>.*` name here:
+        # whether it IS the module it stands in for depends on the ordered
+        # source roots, which only driver_overlay_select_rows_v1 sees.
         names = _driver_push_unique_module_name(names, canonical)
         names = _driver_push_unique_module_name(names, module_name)
         names = _driver_push_unique_module_name(names, physical)
         if repository_source:
             names = _driver_push_unique_module_name(names, _driver_canonical_module_name(module_name))
+            # The doubled spelling of a repeated tier (`compiler.blocks.blocks.x`)
+            # stays importable.
+            names = _driver_push_unique_module_name(names, _driver_canonical_module_name(physical))
         # `src/std -> lib`: a file actually walked THROUGH the symlink derives a
         # `std.*` spelling, and both twins must then exist so sibling lookup can
         # cross them. CONDITIONAL on this file really having a `std.` spelling
@@ -850,9 +962,10 @@ fn _driver_module_aliases_with_closure(
         # and `compiler.frontend.core.*` branches: both canonicalize here.
         if canonical.starts_with("compiler.frontend.core."):
             names = _driver_push_unique_module_name(names, "compiler.core." + canonical.substring("compiler.frontend.core.".len()))
+        val (authored_path, source_content) = source_file_coverage_identity(path, content)
         var closure_aliases: [SourceFile] = []
         for name in names:
-            closure_aliases = closure_aliases.push(SourceFile(path: path, content: content, module_name: name))
+            closure_aliases = closure_aliases.push(SourceFile(path: path, authored_path: authored_path, content: source_content, module_name: name))
         return closure_aliases
     # Entry-closure loading adds the requested import name after resolution.
     # Do not invent lib.* -> std.* aliases here: real src/std mirrors may own them.
@@ -1228,7 +1341,20 @@ pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bo
             case Err(epoch_error):
                 eprint("[epoch-read-fail] path={path} key={key} reason={epoch_error}")
                 return ("", [], [], false)
-    if not epoch_active and _g_entry_scan_content_by_path.contains_key(key):
+    val guard_ctx = cfg_guard_context_identity_v1()
+    val in_scratch = transient_array_scope_state_v1() != 0
+    val cache_ctx_matches = _g_entry_scan_guard_context != "" and guard_ctx == _g_entry_scan_guard_context
+    # Cached imports and siblings are conditionally preprocessed for one cfg
+    # guard context (target OS/arch/cpu/features). Changing target inside the
+    # same process must never serve another target's imports to closure walk
+    # while preclosed alias replay re-evaluates against the live context.
+    if not in_scratch and not cache_ctx_matches:
+        _g_entry_scan_content_by_path = {}
+        _g_entry_scan_imports_by_path = {}
+        _g_entry_scan_siblings_by_path = {}
+        pp_strip_memo_release_v1()
+        _g_entry_scan_guard_context = guard_ctx
+    if not epoch_active and (cache_ctx_matches or not in_scratch) and _g_entry_scan_content_by_path.contains_key(key):
         _g_entry_scan_hit_count = _g_entry_scan_hit_count + 1
         driver_closure_scan_phase_trace("cached_scan:hit", path)
         return (
@@ -1263,9 +1389,10 @@ pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bo
     # A worker can call this scan inside its per-source scratch scope. Existing
     # process-owned hits remain readable there. Only publish a cold result
     # when its key, source and scan arrays outlive the caller's scope.
-    if transient_array_scope_state_v1() == 0:
+    if not in_scratch:
         if _g_entry_scan_content_by_path.len() >= DRIVER_ENTRY_SCAN_CACHE_MAX_ENTRIES_V1:
             driver_entry_scan_cache_release()
+            _g_entry_scan_guard_context = guard_ctx
         _g_entry_scan_content_by_path[key] = content
         _g_entry_scan_imports_by_path[key] = imports
         _g_entry_scan_siblings_by_path[key] = siblings
@@ -1643,6 +1770,10 @@ fn _driver_entry_import_checkout_prefix(entry_dir: text) -> text:
     # Keep ordinary checkout resolution unchanged outside the path boundary.
     # This is a bounded environment/path check, with no directory walk.
     val snapshot = _driver_canonical_source_path(sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
+    val packaged_prefix = _driver_packaged_prefix_v1()
+    if packaged_prefix != "" and
+        _driver_canonical_source_path(entry_dir).starts_with(packaged_prefix + "src/"):
+        return packaged_prefix
     if snapshot == "":
         return ""
     val importer = _driver_canonical_source_path(entry_dir)
@@ -1654,6 +1785,9 @@ fn _driver_try_entry_import_rel(rel: text, entry_dir: text) -> text:
     val checkout_prefix = _driver_entry_import_checkout_prefix(entry_dir)
     var roots: [text] = [checkout_prefix, checkout_prefix + "src/"]
     if entry_dir != "": roots = roots.push(entry_dir + "/")
+    _driver_try_entry_import_roots_v1(rel, roots)
+
+fn _driver_try_entry_import_roots_v1(rel: text, roots: [text]) -> text:
     match _driver_resolve_entry_rel_observed_v1(rel, roots, DriverEntryResolverObservationV1.Live):
         case DriverEntryResolverOutcomeV1.Found(selection): selection.path
         case DriverEntryResolverOutcomeV1.Missing: ""
@@ -1971,8 +2105,63 @@ fn _driver_dotted_application_candidates_v1(module_path: text) -> [text]:
     candidates
 
 
+# Directory a packaged importer resolves from, "" for every other importer. The
+# MC/DC probe owner is imported by the compiler, not by the file that names it,
+# so with a package it always is a packaged import.
+fn _driver_packaged_importer_v1(module_path: text, entry_dir: text) -> text:
+    val prefix = _driver_packaged_prefix_v1()
+    if prefix == "": return ""
+    if module_path == "std.nogc_sync_mut.mcdc.static_probe" or
+            module_path == "std.nogc_sync_mut.mcdc.dynamic_probe":
+        return prefix + "src/lib"
+    val importer = _driver_canonical_source_path(entry_dir)
+    if (importer + "/").starts_with(prefix + "src/"): importer else: ""
+
+# Modules are bound by name. When `owner` already has the name a packaged and a
+# project importer spell alike, one of them would silently get the other's file.
+# "" or the refusal, for `importer_dir` importing `spelled` as `file`.
+pub fn driver_packaged_name_conflict_v1(spelled: text, importer_dir: text, file: text, owner: text) -> text:
+    val prefix = _driver_packaged_prefix_v1()
+    if prefix == "" or owner == "": return ""
+    # Physical keys: a relative or `..` spelling still is the package's file.
+    val file_key = _driver_physical_source_key(file)
+    val owner_key = _driver_physical_source_key(owner)
+    val package_src = _driver_physical_source_key(prefix + "src") + "/"
+    if owner_key == file_key or owner_key.starts_with(package_src) == file_key.starts_with(package_src): return ""
+    "PACKAGE_MODULE_NAME_CONFLICT: import '{spelled}' in '{importer_dir}' is '{file}', but '{owner}' is already imported by that name; the installed library and the project both have it, rename the project file"
+
+# The declared roots that may answer an importer. For a packaged module only a
+# composition overlay may: a project file of the same name is an accident.
+fn _driver_importer_source_roots_v1(module_path: text, source_roots: [text], entry_dir: text) -> [text]:
+    if _driver_packaged_importer_v1(module_path, entry_dir) == "": return source_roots
+    var overlays: [text] = []
+    for root in source_roots:
+        if _driver_composition_root_name_v1(root) != "": overlays.push(root)
+    overlays
+
+# A packaged module sees only `<package>/src/`, the tree the package authority
+# judges. Nothing beside it answers: not `<package>/compiler/..`, not a file a
+# relative import climbs to, not the working directory.
+fn _driver_resolve_packaged_import_v1(module_path: text, importer: text, source_root: text) -> text:
+    if module_path.starts_with("."):
+        var rel = module_path.substring(1)
+        var base = importer
+        while rel.starts_with("."):
+            rel = rel.substring(1)
+            base = _driver_entry_import_dirname(base)
+        if rel == "" or not (base + "/").starts_with(source_root): return ""
+        return _driver_try_entry_import_roots_v1(rel.replace(".", "/"), [base + "/"])
+    for rel in [module_path.replace(".", "/")] + module_numbered_compiler_candidates_v1(module_path):
+        val selected = _driver_try_entry_import_roots_v1(rel, [source_root, importer + "/"])
+        if selected != "": return selected
+    _driver_resolve_library_import_v1(module_path, source_root + "lib/")
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_resolve_entry_import_exact", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> text:
+    val packaged_importer = _driver_packaged_importer_v1(module_path, entry_dir)
+    if packaged_importer != "":
+        return _driver_resolve_packaged_import_v1(module_path, packaged_importer, _driver_packaged_prefix_v1() + "src/")
+
     val relative = _driver_resolve_relative_entry_import(module_path, entry_dir)
     if relative != "":
         return relative
@@ -2000,6 +2189,26 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
         return numbered_compiler
 
     val library_root = _driver_entry_import_checkout_prefix(entry_dir) + "src/lib/"
+    val own_library = _driver_resolve_library_import_v1(module_path, library_root)
+    if own_library != "":
+        return own_library
+    val packaged_prefix = _driver_packaged_prefix_v1()
+    if packaged_prefix != "" and library_root != packaged_prefix + "src/lib/":
+        val packaged = _driver_resolve_library_import_v1(module_path, packaged_prefix + "src/lib/")
+        if packaged != "":
+            return packaged
+
+    # Non-compiler rewrites retain generic library precedence.
+    for candidate in _driver_dotted_application_candidates_v1(module_path):
+        val mapped = _driver_try_entry_import_rel(candidate, entry_dir)
+        if mapped != "": return mapped
+    # Git may materialize the TRACE32 app symlinks as plain files on Windows.
+    # Resolve their physical owners (both app.<name> and bare <name>) after
+    # ordinary module probes fail.
+    driver_rewrite_windows_app_symlink_import_v1(module_path, entry_dir)
+
+fn _driver_resolve_library_import_v1(module_path: text, library_root: text) -> text:
+    val rel = module_path.replace(".", "/")
     if not module_path.starts_with("std."):
         val lib_base = library_root + rel
         val lib_spl_path = lib_base + ".spl"
@@ -2097,14 +2306,7 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
             if numbered_family != "":
                 return numbered_family
 
-    # Non-compiler rewrites retain generic library precedence.
-    for candidate in _driver_dotted_application_candidates_v1(module_path):
-        val mapped = _driver_try_entry_import_rel(candidate, entry_dir)
-        if mapped != "": return mapped
-    # Git may materialize the TRACE32 app symlinks as plain files on Windows.
-    # Resolve their physical owners (both app.<name> and bare <name>) after
-    # ordinary module probes fail.
-    driver_rewrite_windows_app_symlink_import_v1(module_path, entry_dir)
+    ""
 
 fn _driver_nested_compiler_owner_rel_v1(module_path: text) -> text:
     # These declared compiler families retain same-name nested owners behind
@@ -2156,12 +2358,13 @@ pub fn _driver_resolve_source_root_entry_import_from_v1(module_path: text, sourc
             _g_resolved_source_root_import_cache[cache_key] = encoded
     selected
 
-fn _driver_resolve_source_root_entry_import_scratch_v1(module_path: text, source_roots: [text], entry_dir: text) -> SourceRootResolutionV1:
+fn _driver_resolve_source_root_entry_import_scratch_v1(module_path: text, declared_roots: [text], entry_dir: text) -> SourceRootResolutionV1:
     # Match native-build's ordered explicit-root contract before probing the
     # checkout. A composition overlay is authoritative for the module it owns;
     # re-resolving that name in src/ silently restores an excluded provider.
     # Relative imports remain owned by their importing file, not overlays.
     if module_path.starts_with("."): return SourceRootResolutionV1.Missing
+    val source_roots = _driver_importer_source_roots_v1(module_path, declared_roots, entry_dir)
     var probe = module_path
     while probe != "":
         val segments = probe.split(".")
@@ -2309,6 +2512,92 @@ fn _driver_direct_root_hit_defers_v1(hit: text, root: text, checkout: text) -> b
     val parts = _driver_canonical_source_path(root).split("/")
     if parts.len() < 2 or parts[parts.len() - 2] != "src": return false
     _driver_physical_source_key(hit) != _driver_physical_source_key(checkout)
+
+pub struct DriverOverlaySelectionV1:
+    rows: [SourceFile]
+    # One line naming the winner and every shadowed file, or "".
+    note: text
+
+fn _driver_composition_root_name_v1(root: text) -> text:
+    # `compositions/<overlay>` of a composition root, "" for any other root.
+    val parts = _driver_canonical_source_path(root).split("/")
+    if parts.len() < 2 or parts[parts.len() - 2] != "compositions": return ""
+    parts[parts.len() - 1]
+
+# reason: source roots and rejection reasons are the driver's path and text authority
+@allow(primitive_api)
+pub fn driver_overlay_select_rows_v1(
+    rows: [SourceFile], source_roots: [text]
+) -> Result<DriverOverlaySelectionV1, text>:
+    """Name a composition overlay after the module M it stands in for.
+
+    The name is a function of the SELECTION: the one overlay the ordered
+    `--source` roots select for M gets M as its first alias (the lowered name)
+    and keeps `compositions.<overlay>.M` as an alias of the same module. Every
+    other overlay keeps only its own spelling. The closure coordinator and the
+    compile worker both call this with the same ordered roots, so they cannot
+    name one file differently. Roots, not the working directory, decide:
+    native-build compiles a snapshot below build/scv/snapshots."""
+    var module_name = ""
+    for row in rows:
+        if module_name == "" and row.module_name.starts_with("compositions."):
+            module_name = driver_composition_overlay_module_name_v1(
+                _driver_canonical_module_name(row.module_name))
+    if module_name == "":
+        return Ok(DriverOverlaySelectionV1(rows: rows, note: ""))
+    val own: SourceFile = rows[0]
+    val own_key = _driver_physical_source_key(own.path)
+    match _driver_resolve_source_root_entry_import_from_v1(module_name, source_roots, ""):
+        case SourceRootResolutionV1.Ambiguous(directory):
+            return Err("SOURCE_ROOT_AMBIGUOUS: composition overlay module '{module_name}' has competing directories under '{directory}'")
+        case SourceRootResolutionV1.Missing:
+            return Ok(DriverOverlaySelectionV1(rows: rows, note: ""))
+        case SourceRootResolutionV1.Found(path):
+            if _driver_physical_source_key(path) != own_key:
+                return Ok(DriverOverlaySelectionV1(rows: rows, note: ""))
+    var own_root = ""
+    var shadowed: [text] = []
+    for root in source_roots:
+        if root.ends_with(".spl"): continue
+        match _driver_try_numbered_entry_import_rel_checked_v1(root, module_name.replace(".", "/")):
+            case SourceRootResolutionV1.Found(path):
+                if _driver_physical_source_key(path) == own_key:
+                    own_root = _driver_composition_root_name_v1(root)
+                else:
+                    if own_root != "" and _driver_composition_root_name_v1(root) == own_root and
+                            file_read_nullable(path) != file_read_nullable(own.path):
+                        return Err("composition overlay '{own_root}' is declared twice with different content for module '{module_name}': '{own.path}' and '{path}'")
+                    shadowed.push(path)
+            case _: ()
+    var named: [SourceFile] = [SourceFile(path: own.path, authored_path: own.authored_path,
+        content: own.content, module_name: module_name)]
+    for row in rows:
+        if row.module_name != module_name: named.push(row)
+    val note = if shadowed.len() == 0: "" else:
+        "composition overlay for module '{module_name}': '{own.path}' wins over '" + shadowed.join("', '") + "'"
+    Ok(DriverOverlaySelectionV1(rows: named, note: note))
+
+# reason: HIR takes the owner of a module's declarations as a filename text
+@allow(primitive_api)
+pub fn driver_module_owner_filename_v1(module_name: text, path: text) -> text:
+    """What HIR stamps as `defining_module` on the module's declarations.
+
+    A path everywhere, because it folds to the module's own name -- except for
+    a selected composition overlay (`compositions.<x>.M`) and for a file below
+    a linked directory (`src/app/t32_cli` -> `examples/...`), whose module and
+    every importer's symbol are named after the real directory. There the name
+    itself is the owner; its surface still carries the source path."""
+    val lexical = _driver_canonical_module_name(_driver_module_name_from_path(path))
+    if lexical == module_name: return path
+    if _driver_overlay_stands_for_v1(module_name, path): return module_name
+    val (physical, repository_source) = _driver_physical_module_identity(path, "")
+    if repository_source and _driver_canonical_module_name(physical) == module_name: module_name else: path
+
+fn _driver_overlay_stands_for_v1(module_name: text, path: text) -> bool:
+    if not path.contains("compositions"): return false
+    val overlay = driver_composition_overlay_module_name_v1(
+        _driver_canonical_module_name(_driver_module_name_from_path(path)))
+    overlay != "" and overlay == module_name
 
 pub fn driver_closure_file_from_selection_v1(
     selected: SourceRootResolutionV1, module_path: text, importer_dir: text
@@ -2920,8 +3209,13 @@ pub fn _driver_collect_entry_import_source(p: text) -> [SourceFile]:
     Bulk collection exclusions must not hide a file named `check.spl` or an
     imported async lowering module. Test, fixture, doc, and verification trees
     remain excluded from production closure builds."""
-    _driver_collect_entry_import_source_with_policy(
-        p, _driver_entry_closure_mode())
+    # Always collect with entry-closure alias rules: the caller
+    # (`driver_source_pipeline_loading.spl` closure walk) intentionally enters
+    # with SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=0 and only sets it to 1 after the
+    # walk completes. Reading the ambient flag here dropped canonical
+    # composition-overlay aliases (e.g. `compiler.driver.bootstrap_k1_selected`),
+    # leaving `compositions.<overlay>.*` first for `_driver_unique_physical_sources`.
+    _driver_collect_entry_import_source_with_policy(p, true)
 
 # Same cached source and canonical aliases as the frozen loader, including
 # valid empty source files. No second physical read or scan.
@@ -2988,6 +3282,14 @@ fn _driver_collect_entry_import_source_with_policy(
         print driver_closure_timing_report()
     out
 
+fn _driver_is_test_tree_path_v1(normalized: text) -> bool:
+    normalized.starts_with("test/") or normalized.contains("/test/") or
+        normalized.starts_with("tests/") or normalized.contains("/tests/")
+
+fn _driver_is_test_helper_path_v1(normalized: text) -> bool:
+    normalized.starts_with("test/helpers/") or normalized.contains("/test/helpers/") or
+        normalized.starts_with("tests/helpers/") or normalized.contains("/tests/helpers/")
+
 fn _driver_collect_entry_import_source_untimed(
     p: text,
     entry_closure: bool
@@ -3005,7 +3307,11 @@ fn _driver_collect_entry_import_source_untimed(
     # documentation merely because one of its module segments is named doc.
     val is_repository_doc = not is_source_tree and (
         normalized.starts_with("doc/") or normalized.contains("/doc/"))
-    if normalized.contains("/test/") or normalized.contains("/tests/") or normalized.contains("/testdata/") or is_repository_doc or normalized.contains("/verification/"):
+    val is_test_tree = _driver_is_test_tree_path_v1(normalized)
+    val allow_test_helper = _g_requested_entry_is_test_tree and _driver_is_test_helper_path_v1(normalized)
+    val is_testdata = normalized.starts_with("testdata/") or normalized.contains("/testdata/")
+    val is_verification = normalized.starts_with("verification/") or normalized.contains("/verification/")
+    if (is_test_tree and not allow_test_helper) or is_testdata or is_repository_doc or is_verification:
         return result
     _driver_load_entry_aliases_v1(p, entry_closure)
 
@@ -3016,18 +3322,32 @@ fn _driver_load_entry_aliases_v1(p: text, entry_closure: bool) -> [SourceFile]:
     _driver_module_aliases_with_closure(
         p, content, _driver_module_name_from_path(p), entry_closure)
 
+pub fn _driver_set_requested_entry_test_tree_v1(p: text):
+    """Set test-tree state for requested entry paths even when loaded via explicit source."""
+    if not p.ends_with(".spl"):
+        _g_requested_entry_is_test_tree = false
+    else:
+        _g_requested_entry_is_test_tree = _driver_is_test_tree_path_v1(p.replace("\\", "/"))
+
 pub fn _driver_collect_requested_entry_source(p: text) -> [SourceFile]:
     driver_entry_sync_resolver_cwd_v1()
-    """The requested entry itself: same alias policy as the closure walk
-    (`_driver_entry_closure_mode()`), but no test/doc packaging filter. Those
+    """The requested entry itself: same alias policy as the closure walk,
+    but no test/doc packaging filter. Those
     filters exclude IMPORTED modules from production closures; applied to the
     entry they drop a `test/` fixture entry or its frozen snapshot spelling
     `<checkout>/build/scv/snapshots/<rev>/test/...` (absolute, contains
     `/test/`) and the build collects zero sources.
     Bug: doc/08_tracking/bug/native_build_absolute_entry_zero_sources_2026-11-12.md"""
     if not p.ends_with(".spl"):
+        _g_requested_entry_is_test_tree = false
         return []
-    _driver_load_entry_aliases_v1(p, _driver_entry_closure_mode())
+    _g_requested_entry_is_test_tree = _driver_is_test_tree_path_v1(p.replace("\\", "/"))
+    # Always collect with entry-closure alias rules for the same reason as
+    # `_driver_collect_entry_import_source`: the closure walk runs before
+    # `driver_source_pipeline_loading.spl` flips SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1,
+    # so reading the ambient flag dropped the overlaid logical module name for
+    # composition entries like `selected_cuda_backend.spl`.
+    _driver_load_entry_aliases_v1(p, true)
 
 fn _driver_is_filtered_test_helper_path(path: text) -> bool:
     val normalized = path.replace("\\", "/")
@@ -3043,7 +3363,9 @@ fn _driver_bulk_source_candidate_allowed(path: text) -> bool:
         return false
     if path.ends_with("/20.hir/hir_lowering/__init__.spl") or path.ends_with("\\20.hir\\hir_lowering\\__init__.spl"):
         return false
-    if path.contains("/test/") or path.contains("/tests/") or path.contains("/testdata/") or path.contains("/doc/") or path.contains("/verification/"):
+    val norm_path = path.replace("\\", "/")
+    if (norm_path.starts_with("test/") or norm_path.starts_with("tests/") or norm_path.starts_with("testdata/") or norm_path.starts_with("doc/") or norm_path.starts_with("verification/") or
+        norm_path.contains("/test/") or norm_path.contains("/tests/") or norm_path.contains("/testdata/") or norm_path.contains("/doc/") or norm_path.contains("/verification/")):
         return false
     if _driver_is_filtered_test_helper_path(path) or path.contains("/core/interpreter/") or path.contains("/10.frontend/parser/") or path.contains("/10.frontend/treesitter") or path.contains("/hir_lowering/async"):
         return false

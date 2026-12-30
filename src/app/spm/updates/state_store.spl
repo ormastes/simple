@@ -1,0 +1,225 @@
+# reason: durable records persist integer microsecond clocks and lease generations
+#![allow(primitive_api)]
+# Per-user durable state of the update coordinator.
+#
+#   <state_root>/<installation key>/check.sdn            last check (lease holder writes)
+#   <state_root>/<installation key>/choice.sdn           user choices (user actions write)
+#   <state_root>/<installation key>/check-lease-<n>      in-flight check, with expiry
+#   <state_root>/<installation key>/notice-<id>-...      one consumed notice occurrence
+#
+# No locks. Records are replaced atomically and durably. Claims and leases are
+# complete files published under a name that must not exist yet, so exactly one
+# process wins each name. An unreadable record counts as absent.
+
+use app.spm.durable_text.{durable_write_text}
+use app.spm.updates.types.{
+    CheckRecord, InstalledIdentity, NoticeClaim, OfferKind, SessionClock, UserChoice,
+    empty_user_choice
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace, file_read_regular_no_follow_bounded}
+
+val CHECK_SCHEMA: text = "simple-spm-update-check/1"
+val CHOICE_SCHEMA: text = "simple-spm-update-choice/1"
+val CLAIM_SCHEMA: text = "simple-spm-update-claim/1"
+val MAX_STATE_BYTES: i64 = 16384
+val LEASE_TTL_US: i64 = 60000000
+val LEASE_PREFIX: text = "check-lease-"
+
+pub struct CheckLease:
+    path: text
+    expires_us: i64
+
+pub fn installation_dir(state_root: text, id: InstalledIdentity) -> text:
+    val key = sha256_text("{id.owner}\n{id.pkg_id}\n{id.install_root}")
+    "{state_root}/{key.substring(0, 32)}"
+
+pub fn notice_claim_prefix(channel: text, offer_key: text) -> text:
+    "notice-" + sha256_text("{channel}\n{offer_key}").substring(0, 24)
+
+# --- bounded `key: "value"` records -----------------------------------------
+
+fn _clean(value: text) -> text:
+    # Values are single-line and unquoted by construction; drop what is not.
+    value.replace("\n", " ").replace("\r", " ").replace("\"", "'")
+
+fn _line(key: text, value: text) -> text:
+    "{key}: \"" + _clean(value) + "\""
+
+fn _parse(path: text, schema: text) -> Option<Dict<text, text>>:
+    val content = match file_read_regular_no_follow_bounded(path, MAX_STATE_BYTES):
+        case Ok(c): c
+        case Err(_): return None
+    # Every record ends with an `end` line, so a cut-off file is not a record.
+    if not content.ends_with("\nend: \"1\"\n"):
+        return None
+    var out: Dict<text, text> = {}
+    for raw in content.split("\n"):
+        val line = raw.trim()
+        if line == "":
+            continue
+        val sep = line.index_of(": \"") ?? -1
+        if sep <= 0 or not line.ends_with("\"") or line.byte_len() < sep + 4:
+            return None
+        out[line.substring(0, sep)] = line.substring(sep + 3, line.byte_len() - 1)
+    if not out.contains_key("schema") or out["schema"] != schema:
+        return None
+    Some(out)
+
+fn _get(fields: Dict<text, text>, key: text) -> text:
+    if fields.contains_key(key):
+        return fields[key]
+    ""
+
+# -1 for a missing or malformed number; no stored number is ever negative.
+fn _num(fields: Dict<text, text>, key: text) -> i64:
+    _get(fields, key).to_int() ?? -1
+
+fn _write(dir: text, name: text, lines: [text]) -> Result<(), text>:
+    if not is_dir(dir) and not dir_create_all(dir):
+        return Err("cannot create update state directory '{dir}'")
+    durable_write_text("{dir}/{name}", lines.join("\n") + "\nend: \"1\"\n")
+
+# Publish a complete file under `name` only if the name is free.
+fn _publish_new(dir: text, name: text, session_id: text, lines: [text]) -> bool:
+    val staged = ".staged-" + sha256_text("{session_id}\n{name}").substring(0, 24)
+    if _write(dir, staged, lines).is_err():
+        return false
+    val won = match file_publish_noreplace("{dir}/{staged}", "{dir}/{name}"):
+        case Ok(published): published
+        case Err(_): false
+    if not won:
+        val _ = file_delete("{dir}/{staged}")
+    won
+
+# --- check record -----------------------------------------------------------
+
+fn _kind_name(kind: OfferKind) -> text:
+    match kind:
+        case OfferKind.NoOffer: "none"
+        case OfferKind.Release: "release"
+        case OfferKind.Generic: "generic"
+
+pub fn read_check_record(dir: text) -> Option<CheckRecord>:
+    match _parse("{dir}/check.sdn", CHECK_SCHEMA):
+        case None: None
+        case Some(f):
+            val kind = match _get(f, "kind"):
+                case "none": OfferKind.NoOffer
+                case "release": OfferKind.Release
+                case "generic": OfferKind.Generic
+                case _: return None
+            for key in ["observed_us", "confirmed_us", "valid_until_us", "last_check_us", "retry_after_us", "failures"]:
+                if _num(f, key) < 0:
+                    return None
+            Some(CheckRecord(
+                pkg_id: _get(f, "pkg_id"), owner: _get(f, "owner"), channel: _get(f, "channel"),
+                installed_build: _get(f, "installed_build"), kind: kind,
+                release_id: _get(f, "release_id"), version: _get(f, "version"),
+                observed_us: _num(f, "observed_us"), confirmed_us: _num(f, "confirmed_us"),
+                valid_until_us: _num(f, "valid_until_us"), producer_session: _get(f, "producer_session"),
+                boot_id: _get(f, "boot_id"), last_check_us: _num(f, "last_check_us"),
+                retry_after_us: _num(f, "retry_after_us"), failures: _num(f, "failures"),
+                last_error: _get(f, "last_error")))
+
+pub fn write_check_record(dir: text, r: CheckRecord) -> Result<(), text>:
+    _write(dir, "check.sdn", [
+        _line("schema", CHECK_SCHEMA), _line("pkg_id", r.pkg_id), _line("owner", r.owner),
+        _line("channel", r.channel), _line("installed_build", r.installed_build),
+        _line("kind", _kind_name(r.kind)), _line("release_id", r.release_id), _line("version", r.version),
+        _line("observed_us", "{r.observed_us}"), _line("confirmed_us", "{r.confirmed_us}"),
+        _line("valid_until_us", "{r.valid_until_us}"), _line("producer_session", r.producer_session),
+        _line("boot_id", r.boot_id), _line("last_check_us", "{r.last_check_us}"),
+        _line("retry_after_us", "{r.retry_after_us}"), _line("failures", "{r.failures}"),
+        _line("last_error", r.last_error)
+    ])
+
+# --- user choice ------------------------------------------------------------
+
+pub fn read_user_choice(dir: text) -> UserChoice:
+    match _parse("{dir}/choice.sdn", CHOICE_SCHEMA):
+        case None: empty_user_choice()
+        case Some(f):
+            for key in ["later_at_us", "later_until_us", "handoff_at_us"]:
+                if _num(f, key) < 0:
+                    return empty_user_choice()
+            UserChoice(
+                skip_version: _get(f, "skip_version"), later_offer: _get(f, "later_offer"),
+                later_at_us: _num(f, "later_at_us"), later_until_us: _num(f, "later_until_us"),
+                handoff_version: _get(f, "handoff_version"), handoff_at_us: _num(f, "handoff_at_us"))
+
+pub fn write_user_choice(dir: text, c: UserChoice) -> Result<(), text>:
+    _write(dir, "choice.sdn", [
+        _line("schema", CHOICE_SCHEMA), _line("skip_version", c.skip_version),
+        _line("later_offer", c.later_offer), _line("later_at_us", "{c.later_at_us}"),
+        _line("later_until_us", "{c.later_until_us}"), _line("handoff_version", c.handoff_version),
+        _line("handoff_at_us", "{c.handoff_at_us}")
+    ])
+
+# --- notice claims ----------------------------------------------------------
+
+pub fn read_notice_claims(dir: text) -> [NoticeClaim]:
+    var out: [NoticeClaim] = []
+    if not is_dir(dir):
+        return out
+    for name in dir_list(dir):
+        if not name.starts_with("notice-"):
+            continue
+        match _parse("{dir}/{name}", CLAIM_SCHEMA):
+            case Some(f):
+                out.push(NoticeClaim(name: name, offer_key: _get(f, "offer_key"), channel: _get(f, "channel"),
+                    session_id: _get(f, "session_id"), at_us: _num(f, "at_us")))
+            case None: ()
+    out
+
+# True for exactly one caller per claim name, across processes.
+pub fn claim_notice(dir: text, name: text, offer_key: text, channel: text, clock: SessionClock) -> bool:
+    _publish_new(dir, name, clock.session_id, [
+        _line("schema", CLAIM_SCHEMA), _line("offer_key", offer_key), _line("channel", channel),
+        _line("session_id", clock.session_id), _line("at_us", "{clock.now_us}")
+    ])
+
+# Only for a presentation that definitely failed, by the claiming session.
+pub fn release_notice(dir: text, name: text):
+    val _ = file_delete("{dir}/{name}")
+
+# --- check lease ------------------------------------------------------------
+
+fn _lease_generations(dir: text) -> [i64]:
+    var out: [i64] = []
+    if is_dir(dir):
+        for name in dir_list(dir):
+            if name.starts_with(LEASE_PREFIX):
+                val n = name.substring(LEASE_PREFIX.byte_len(), name.byte_len()).to_int() ?? 0
+                if n > 0:
+                    out.push(n)
+    out
+
+# None while another process holds a live lease. An expired lease is replaced
+# by publishing the next generation, which again only one process can do.
+pub fn acquire_check_lease(dir: text, clock: SessionClock) -> Option<CheckLease>:
+    val generations = _lease_generations(dir)
+    var top: i64 = 0
+    for g in generations:
+        if g > top:
+            top = g
+    if top > 0:
+        if val held = _parse("{dir}/{LEASE_PREFIX}{top}", CLAIM_SCHEMA):
+            val created = _num(held, "at_us")
+            if created <= clock.now_us and clock.now_us < created + LEASE_TTL_US:
+                return None
+    val path = "{dir}/{LEASE_PREFIX}{top + 1}"
+    if not claim_notice(dir, "{LEASE_PREFIX}{top + 1}", "", "", clock):
+        return None
+    for g in generations:
+        val _ = file_delete("{dir}/{LEASE_PREFIX}{g}")
+    Some(CheckLease(path: path, expires_us: clock.now_us + LEASE_TTL_US))
+
+pub fn release_check_lease(lease: CheckLease):
+    val _ = file_delete(lease.path)
+
+export CheckLease, installation_dir, notice_claim_prefix
+export read_check_record, write_check_record, read_user_choice, write_user_choice
+export read_notice_claims, claim_notice, release_notice, acquire_check_lease, release_check_lease

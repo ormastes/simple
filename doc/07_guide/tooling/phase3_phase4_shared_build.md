@@ -1,5 +1,8 @@
 # Unified Cross-Platform Phase 3 & Phase 4 Build Guide
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 > **2026-12-03 update (7-phase bootstrap):** Top-level bootstrap orchestration now lives in
 > `scripts/bootstrap/bootstrap.shs` (with thin `.sh`/`.ps1`/`.cmd` launchers) driving
 > `phase1.shs`..`phase7.shs`. `phase3.shs` and `phase4.shs` wrap
@@ -63,10 +66,10 @@ Running `sh scripts/bootstrap/build-phase3-phase4.sh --menu` (or running interac
 
 ```bash
 # Phase 3a only (P2/P3 -> P3a, shard compile + dynlib/static-primitive link)
-sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3a --compile-mode=shard
+sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3a --compile-mode=file
 
-# Default Phase 3 (shard / phase build is DEFAULT: SIMPLE_FILE_WORKERS=0, SIMPLE_HIR_SHARDING=1, SIMPLE_MIR_SHARDING=1)
-sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=shard
+# Default Phase 3 (file -> obj is DEFAULT everywhere: SIMPLE_FILE_WORKERS=1)
+sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=file
 
 # Optional Phase 3 parallel per-file worker pool (--compile-mode=file: SIMPLE_FILE_WORKERS=1)
 sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=file
@@ -84,10 +87,10 @@ sh scripts/bootstrap/build-phase3-phase4.sh --phase=all --threads=10
 
 ```bat
 rem Config 1 (DEFAULT): --win-config=mingw (llvm-mingw clang + ld.lld)
-scripts\bootstrap\build-phase3-phase4.bat --phase=p3 --compile-mode=shard
+scripts\bootstrap\build-phase3-phase4.bat --phase=p3 --compile-mode=file
 
 rem Config 2 (Optional): --win-config=msvc (clang-cl)
-scripts\bootstrap\build-phase3-phase4.bat --win-config=msvc --phase=p3 --compile-mode=shard
+scripts\bootstrap\build-phase3-phase4.bat --win-config=msvc --phase=p3 --compile-mode=file
 
 rem Interactive menu on Windows:
 scripts\bootstrap\build-phase3-phase4.bat --menu
@@ -125,7 +128,7 @@ sh scripts/check/fast-verify-bootstrap-scripts.shs
 
 # Direct alive path probes (no compilation)
 sh scripts/bootstrap/build-phase3-phase4.sh --path-check
-sh scripts/bootstrap/build-phase3-phase4.sh --path-check --simulate-host=linux-x86_64 --phase=p3 --compile-mode=shard
+sh scripts/bootstrap/build-phase3-phase4.sh --path-check --simulate-host=linux-x86_64 --phase=p3 --compile-mode=file
 sh scripts/bootstrap/build-phase3-phase4.sh --path-check --simulate-host=windows-x86_64 --win-config=mingw --phase=all
 ```
 
@@ -188,7 +191,7 @@ and `bootstrap-from-scratch.sh` without breaking existing hash-sealed contracts:
   `--phase=p4b`, `--phase=p4`) with:
   - **`--build-mode=file|phased`** (**`file` is DEFAULT**, translating to
     `--compile-mode=file|shard`; standalone `build-phase3-phase4.shs` still defaults to
-    `--compile-mode=shard` for direct callers).
+    `--compile-mode=file` for direct callers; phased HIR/MIR/OBJ requires explicit `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`).
   - **Fixed CLI link mode (`--link-mode=one-binary`)** over `src/compositions/backends_host_only`
     plus real backend dynlib builds controlled by `--needed-backends=auto|all|none|csv`.
   - **P4a GPU provider dynload registry gate:** executes
@@ -229,7 +232,8 @@ sh scripts/bootstrap/bootstrap.shs --full
 # Explicit range, dry-run, and zero-compile path-check:
 sh scripts/bootstrap/bootstrap.shs --from=1 --to=7 --with-p6 --with-p7 --dry-run
 sh scripts/bootstrap/bootstrap.shs --from=1 --to=7 --with-p6 --with-p7 --path-check
-sh scripts/bootstrap/bootstrap.shs --build-mode=phased --needed-backends=auto --invalidate=p4
+# Phased HIR/MIR/OBJ is disabled unless explicitly allowed by user:
+# SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/bootstrap.shs --build-mode=phased --needed-backends=auto --invalidate=p4
 
 # Windows launchers (GNU/llvm-mingw UCRT DEFAULT; --msvc opt-in):
 scripts\bootstrap\bootstrap.cmd --dry-run

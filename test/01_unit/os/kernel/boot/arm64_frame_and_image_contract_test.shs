@@ -1,0 +1,136 @@
+#!/bin/sh
+# Host C contract test for ARM64 boot runtime:
+#   frames: rt_arm64_user_frame_alloc / rt_arm64_user_frame_free reclaim pages
+#   image:  rt_arm_stage_elf64_load_image zeroes whole pages between & behind segments
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
+cd "$root"
+mode=${1:-all}
+boot=examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c
+work=$(mktemp -d "${TMPDIR:-/tmp}/arm64-contract.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+awk '/^static uint64_t arm64_user_frame_bytes/ { on = 1 } on { print } /^int64_t rt_arm64_user_frame_free\(/ { fn = 1 } fn && /^}/ { exit }' "$boot" \
+    | sed 's/^#define ARM64_USER_FRAME_FREE_MAX.*/#define ARM64_USER_FRAME_FREE_MAX 1024U/' > "$work/frames.inc"
+[ -s "$work/frames.inc" ] || { echo "FAIL missing arm64 frame allocator"; exit 1; }
+
+awk '/^RuntimeValue rt_arm_stage_elf64_load_image\(/ { on = 1 } on { print } on && /^}/ { exit }' "$boot" > "$work/image.inc"
+[ -s "$work/image.inc" ] || { echo "FAIL missing rt_arm_stage_elf64_load_image"; exit 1; }
+
+cat > "$work/harness.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int64_t RuntimeValue;
+#define ARM64_USER_PAGE_POOL_BYTES (64ULL * 4096ULL)
+#define ARM64_UAS_IMAGE_BYTES (16ULL * 4096ULL)
+static uint8_t g_pool[64 * 4096] __attribute__((aligned(4096)));
+#define ARM64_USER_PAGE_POOL_BASE ((uint64_t)(uintptr_t)g_pool)
+static uint8_t *__arm64_ram_end = g_pool + sizeof(g_pool);
+#define ARM64_USER_FRAME_FREE_MAX 1024U
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+#include "frames.inc"
+
+/* Fake minimal 2-segment ELF64 image for rt_arm_stage_elf64_load_image. */
+struct fake_seg { uint64_t file_off, vaddr, filesz, memsz; };
+struct fake_elf { uint64_t len; uint32_t count; const uint8_t *data; struct fake_seg segs[2]; };
+static const struct fake_elf *g_elf;
+static uint64_t icache_phys, icache_len;
+
+static RuntimeValue arm64_exec_image_or(RuntimeValue v) { return v; }
+static int arm64_elf64_header_ok(RuntimeValue v) { (void)v; return 1; }
+static RuntimeValue rt_arm_elf64_pt_load_count(RuntimeValue v) { (void)v; return (RuntimeValue)g_elf->count; }
+static uint64_t arm64_elf_len(RuntimeValue v) { (void)v; return g_elf->len; }
+static uint64_t arm64_elf64_load_phoff(RuntimeValue v, uint32_t idx) { (void)v; return idx < g_elf->count ? (uint64_t)(idx + 1) : UINT64_MAX; }
+static uint64_t arm64_elf_u64(RuntimeValue v, uint64_t off) {
+    (void)v;
+    uint64_t idx = (off < 56 ? 0 : (off - 1) / 56);
+    /* We encode ph as idx+1, so off = (idx+1) + field */
+    for (uint32_t i = 0; i < g_elf->count; i++) {
+        uint64_t ph = (uint64_t)(i + 1);
+        if (off == ph + 8)  return g_elf->segs[i].file_off;
+        if (off == ph + 16) return g_elf->segs[i].vaddr;
+        if (off == ph + 32) return g_elf->segs[i].filesz;
+        if (off == ph + 40) return g_elf->segs[i].memsz;
+    }
+    (void)idx;
+    return 0;
+}
+static uint8_t arm64_array_byte_at_raw_index(RuntimeValue v, uint64_t i) { (void)v; return g_elf->data[i]; }
+static void serial_puts(const char *s) { (void)s; }
+static void serial_put_dec(int64_t n) { (void)n; }
+static void arm64_sync_icache_range(uint64_t phys, uint64_t len) { icache_phys = phys; icache_len = len; }
+
+#include "image.inc"
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "all";
+    if (strcmp(mode, "frames") == 0 || strcmp(mode, "all") == 0) {
+        /* Reject bogus/unaligned/out-of-range frees. */
+        CHECK(rt_arm64_user_frame_free(0) == 0);
+        CHECK(rt_arm64_user_frame_free(ARM64_USER_PAGE_POOL_BASE + 123) == 0);
+        CHECK(rt_arm64_user_frame_free(ARM64_USER_PAGE_POOL_BASE) == 0);
+
+        /* LIFO alloc/free drains arm64_user_frame_bytes back to 0. */
+        uint64_t p1 = rt_arm64_user_frame_alloc();
+        uint64_t p2 = rt_arm64_user_frame_alloc();
+        uint64_t p3 = rt_arm64_user_frame_alloc();
+        CHECK(p1 && p2 && p3 && p1 != p2 && p2 != p3);
+        CHECK(arm64_user_frame_bytes == 3 * 4096ULL);
+        CHECK(rt_arm64_user_frame_free(p1) == 1); /* out-of-order: buffered */
+        CHECK(rt_arm64_user_frame_free(p1) == 1); /* double-free is idempotent */
+        CHECK(rt_arm64_user_frame_free(p2) == 1);
+        CHECK(rt_arm64_user_frame_free(p3) == 1); /* drains all 3 back to high-water */
+        CHECK(arm64_user_frame_bytes == 0);
+        CHECK(arm64_user_frame_free_count == 0);
+
+        /* Repeated launch cycles never shrink the pool. */
+        for (int i = 0; i < 200; i++) {
+            uint64_t a = rt_arm64_user_frame_alloc();
+            uint64_t b = rt_arm64_user_frame_alloc();
+            CHECK(a && b && a != b);
+            CHECK(rt_arm64_user_frame_free(a) == 1);
+            CHECK(rt_arm64_user_frame_free(b) == 1);
+        }
+        CHECK(arm64_user_frame_bytes == 0);
+        CHECK(arm64_user_frame_free_count == 0);
+        if (fails == 0) printf("PASS arm64 user frame pool\n");
+    }
+    if (strcmp(mode, "image") == 0 || strcmp(mode, "all") == 0) {
+        uint8_t file_data[16] = { 0x11,0x22,0x33,0x44, 0x55,0x66,0x77,0x88, 0x99,0xAA,0xBB,0xCC, 0xDD,0xEE,0xF1,0xF2 };
+        struct fake_elf elf = {
+            .len = sizeof(file_data),
+            .count = 2,
+            .data = file_data,
+            .segs = {
+                { .file_off = 0, .vaddr = 0x10000, .filesz = 8, .memsz = 16 },
+                { .file_off = 8, .vaddr = 0x11020, .filesz = 8, .memsz = 12 },
+            }
+        };
+        g_elf = &elf;
+        uint8_t dst[4 * 4096] __attribute__((aligned(4096)));
+        memset(dst, 0xA5, sizeof(dst));
+        icache_phys = 0; icache_len = 0;
+        CHECK(rt_arm_stage_elf64_load_image((RuntimeValue)(uintptr_t)dst, 1) == 2);
+        /* Segment 0 bytes preserved; rest of page 0 zeroed (no 0xA5). */
+        CHECK(memcmp(dst, file_data, 8) == 0);
+        for (size_t i = 8; i < 0x1020; i++) CHECK(dst[i] == 0);
+        /* Segment 1 bytes preserved; tail to end of page 1 zeroed (no 0xA5). */
+        CHECK(memcmp(dst + 0x1020, file_data + 8, 8) == 0);
+        for (size_t i = 0x1028; i < 0x2000; i++) CHECK(dst[i] == 0);
+        /* Pages beyond max_end untouched (outside mapped span). */
+        CHECK(dst[0x2000] == 0xA5);
+        CHECK(icache_phys == (uint64_t)(uintptr_t)dst && icache_len == 0x2000ULL);
+        if (fails == 0) printf("PASS arm64 image load zeroing\n");
+    }
+    return fails ? 1 : 0;
+}
+EOF
+
+"${CC:-clang}" -std=gnu11 -Wall -Wextra -Wno-unused-function -I"$work" "$work/harness.c" -o "$work/test"
+"$work/test" "$mode"

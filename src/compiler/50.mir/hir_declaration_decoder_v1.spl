@@ -21,7 +21,7 @@ use compiler.hir.hir_definitions.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.attributes.{FunctionAttr, ExportAttr}
-use compiler.types.type_layout.{LayoutAttr}
+use compiler.types.type_layout.{LayoutAttr, layoutattr_default_}
 use compiler.hir.hir_codec_support.{HirCodecWriter}
 use compiler.hir.generated.hir_codec.*
 use compiler.frontend.core.flat_pool_codec.{FlatPoolReader, flat_pool_unescape}
@@ -46,25 +46,30 @@ fn mir_hir_read_present_v1(mut r: FlatPoolReader) -> bool:
         r.ok = false
     flag == 1
 
-fn mir_hir_read_symbol_v1(mut r: FlatPoolReader) -> SymbolId?:
+fn mir_hir_read_symbol_v1(mut r: FlatPoolReader) -> SymbolId:
     if mir_hir_read_present_v1(r):
         return hc_dec_symbol_id(r)
-    None
+    r.ok = false
+    SymbolId.new(-1)
 
-fn mir_hir_read_type_v1(mut r: FlatPoolReader) -> HirType?:
+fn mir_hir_read_type_v1(mut r: FlatPoolReader) -> HirType:
     if mir_hir_read_present_v1(r):
         return hc_dec_hir_type(r)
-    None
+    r.ok = false
+    HirType(kind: HirTypeKind.Error, span: Span.empty())
 
-fn mir_hir_read_span_v1(mut r: FlatPoolReader) -> Span?:
+fn mir_hir_read_span_v1(mut r: FlatPoolReader) -> Span:
     if mir_hir_read_present_v1(r):
         return hc_dec_span(r)
-    None
+    r.ok = false
+    Span.empty()
 
-fn mir_hir_read_visibility_v1(mut r: FlatPoolReader) -> Visibility?:
+fn mir_hir_read_visibility_v1(mut r: FlatPoolReader) -> Visibility:
     if mir_hir_read_present_v1(r):
-        return hc_dec_visibility(r)
-    None
+        if val vis = hc_dec_visibility(r):
+            return vis
+    r.ok = false
+    Visibility.Private
 
 fn mir_hir_read_type_params_v1(mut r: FlatPoolReader) -> [HirTypeParam]:
     var out: [HirTypeParam] = []
@@ -97,6 +102,14 @@ fn mir_hir_read_expression_artifact_v1(mut r: FlatPoolReader) -> MirHirExpressio
         declaration_symbol: declaration_symbol, member_index: member_index,
         member_name: member_name, expression_digest: expression_digest,
         archive_key: archive_key, stage: stage)
+
+fn mir_hir_empty_expression_artifact_v1() -> MirHirExpressionArtifactV1:
+    MirHirExpressionArtifactV1(final_repository_authority: "",
+        final_archive_key: "", final_body_digest: "",
+        module_name: "", source_path: "", category: "",
+        declaration_symbol: -1, member_index: -1,
+        member_name: "", expression_digest: "",
+        archive_key: "", stage: "")
 
 # Optional artifact: outer flag = Some/None, inner flag = non-nil payload. A
 # Some(nil) has no faithful typed spelling, so it is refused.
@@ -151,9 +164,11 @@ fn mir_hir_read_function_declaration_v1(mut r: FlatPoolReader) -> MirHirFunction
     val is_mutable = mir_hir_read_bool_v1(r)
     val is_const = mir_hir_read_bool_v1(r)
     val is_extern = mir_hir_read_bool_v1(r)
-    var func_attr: FunctionAttr? = None
+    var func_attr: FunctionAttr = FunctionAttr.default()
     if mir_hir_read_present_v1(r):
         func_attr = hc_dec_function_attr(r)
+    else:
+        r.ok = false
     val has_export_attr = mir_hir_read_bool_v1(r)
     var export_attr: ExportAttr? = None
     if mir_hir_read_present_v1(r):
@@ -204,9 +219,14 @@ fn mir_hir_read_nominal_declaration_v1(mut r: FlatPoolReader) -> MirHirNominalDe
     val layout_digest = mir_hir_read_text_v1(r)
     val symbol = mir_hir_read_symbol_v1(r)
     val name = mir_hir_read_text_v1(r)
-    var kind: SymbolKind? = None
+    var kind: SymbolKind = SymbolKind.Struct
     if mir_hir_read_present_v1(r):
-        kind = hc_dec_symbol_kind(r)
+        if val decoded_kind = hc_dec_symbol_kind(r):
+            kind = decoded_kind
+        else:
+            r.ok = false
+    else:
+        r.ok = false
     val type_params = mir_hir_read_type_params_v1(r)
     val fields = mir_hir_read_fields_v1(r)
     var methods: Dict<text, SymbolId> = {}
@@ -220,9 +240,11 @@ fn mir_hir_read_nominal_declaration_v1(mut r: FlatPoolReader) -> MirHirNominalDe
             r.ok = false
         method_index = method_index + 1
     val has_layout_attr = mir_hir_read_bool_v1(r)
-    var layout_attr: LayoutAttr? = None
+    var layout_attr: LayoutAttr = layoutattr_default_()
     if mir_hir_read_present_v1(r):
         layout_attr = hc_dec_layout_attr(r)
+    else:
+        r.ok = false
     val has_export_attr = mir_hir_read_bool_v1(r)
     var export_attr: ExportAttr? = None
     if mir_hir_read_present_v1(r):
@@ -353,9 +375,11 @@ fn mir_hir_read_global_declaration_v1(mut r: FlatPoolReader) -> MirHirGlobalDecl
     val symbol = mir_hir_read_symbol_v1(r)
     val name = mir_hir_read_text_v1(r)
     val type_ = mir_hir_read_type_v1(r)
-    var initializer: MirHirExpressionArtifactV1? = None
+    var initializer: MirHirExpressionArtifactV1 = mir_hir_empty_expression_artifact_v1()
     if mir_hir_read_present_v1(r):
         initializer = mir_hir_read_expression_artifact_v1(r)
+    else:
+        r.ok = false
     val is_mutable = mir_hir_read_bool_v1(r)
     val visibility = mir_hir_read_visibility_v1(r)
     val is_public = mir_hir_read_bool_v1(r)
@@ -384,9 +408,11 @@ fn mir_hir_read_module_declarations_v1(mut r: FlatPoolReader) -> MirHirModuleDec
     val final_repository_authority = mir_hir_read_text_v1(r)
     val final_archive_key = mir_hir_read_text_v1(r)
     val final_body_digest = mir_hir_read_text_v1(r)
-    var symbols: SymbolTable? = None
+    var symbols: SymbolTable = SymbolTable.new()
     if mir_hir_read_present_v1(r):
         symbols = hc_dec_symbol_table(r)
+    else:
+        r.ok = false
     val functions = mir_hir_read_functions_v1(r)
     var structs: [MirHirNominalDeclarationV1] = []
     val struct_count = r.next_len()

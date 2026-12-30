@@ -1,0 +1,133 @@
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/log_writer.spl
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: pure_database_image_written_in_one_event_2026-12-25
+"""
+# PureDatabase piecewise image fold across events (reproducer)
+
+Reproduces pure_database_image_written_in_one_event_2026-12-25:
+verifies that PureLogWriterV1 can write a held image in bounded byte pieces
+across multiple events while live commits continue appending to the old WAL,
+keeping the live image untouched until the final atomic switch, and preserving
+every pre-fold and mid-fold commit on reopen.
+"""
+
+use std.spec.{describe, it, expect}
+use std.database.pure_sql.{PureDatabase, PureImageLinesV1, PureLogWriterV1, PureFoldStepV1}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{
+    file_read, file_exists, dir_create_all, dir_remove_all,
+    getpid, time_now_unix_micros, env_get_or
+}
+
+fn _fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/puredb_piecewise_repro_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn _row(k: text, v: text) -> [DbValue]:
+    [DbValue.Text(value: k), DbValue.Text(value: v)]
+
+class _MemLines:
+    store: Dict<text, text>
+
+    me put(k: text, line: text) -> bool:
+        self.store[k] = line
+        true
+
+    me remove(k: text):
+        if self.store.has(k):
+            self.store.remove(k)
+
+    fn all() -> [text]:
+        var out: [text] = []
+        for key in self.store.keys():
+            out.push(self.store[key])
+        out
+
+    me clear():
+        self.store = {}
+
+fn _make_lines() -> PureImageLinesV1:
+    var mem = _MemLines(store: {})
+    PureImageLinesV1(put: \k, line: mem.put(k, line), remove: \k: mem.remove(k), all: \: mem.all(), clear: \: mem.clear())
+
+fn _all_rows(path: text) -> Dict<text, text>:
+    var db = PureDatabase.open_deferred(path).unwrap()
+    var out: Dict<text, text> = {}
+    for row in db.query("SELECT k, v FROM t ORDER BY k", []).unwrap():
+        out[row.values[0].to_text()] = row.values[1].to_text()
+    out
+
+describe "pure_database_image_written_in_one_event_2026-12-25 reproducer":
+    it "writes the staged image in bounded pieces while live commits proceed on the old WAL":
+        val dir = _fresh_dir("multi_event")
+        val path = dir + "/state.sdb"
+        val stage_path = path + ".fold-stage"
+        val wal_path = path + ".wal"
+        val next_wal_path = path + ".wal.next"
+
+        var db = PureDatabase.open_deferred(path).unwrap()
+        db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+        var i: i64 = 0
+        while i < 24:
+            db.put("t", _row("k{i}", "payload-value-{i}-abcdefghijklmnopqrstuvwxyz")).unwrap()
+            i = i + 1
+        db.checkpoint().unwrap()
+
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.hold_lines(_make_lines()).unwrap()
+        expect(log.holds_lines()).to_equal(true)
+
+        # Commit a pre-fold change so the old WAL is active before staging starts.
+        log.commit([_row("k0", "before-fold")], []).unwrap()
+        val image_before = file_read(path)
+
+        # Start piecewise fold with a small byte budget so writing spans multiple events.
+        expect(log.fold_held_begin(24).is_ok()).to_equal(true)
+        expect(log.fold_held_active()).to_equal(true)
+        expect(file_exists(stage_path)).to_equal(true)
+
+        var steps: i64 = 0
+        var done = false
+        var mid_committed = false
+        while not done:
+            val step = log.fold_held_step(160).unwrap()
+            steps = steps + 1
+            match step:
+                PureFoldStepV1.More:
+                    # Live image must stay intact until the final switch step.
+                    expect(file_read(path)).to_equal(image_before)
+                    if steps == 2 and not mid_committed:
+                        # Interleave live insert, update, and delete on the old WAL.
+                        log.commit([_row("k1", "updated-mid-fold"), _row("k_new", "added-mid-fold")], [DbValue.Text(value: "k2")]).unwrap()
+                        mid_committed = true
+                PureFoldStepV1.Done:
+                    done = true
+            expect(steps).to_be_less_than(200)
+
+        # Must have taken multiple bounded steps, not one monolithic write.
+        expect(steps).to_be_greater_than(4)
+        expect(mid_committed).to_equal(true)
+        expect(log.fold_held_active()).to_equal(false)
+        expect(file_exists(stage_path)).to_equal(false)
+        expect(file_exists(next_wal_path)).to_equal(false)
+        expect(file_exists(wal_path)).to_equal(true)
+        expect(file_read(path) != image_before).to_equal(true)
+
+        # Reopening must see pre-fold rows, mid-fold updates/inserts, and mid-fold deletes.
+        val rows = _all_rows(path)
+        expect(rows["k0"]).to_equal("before-fold")
+        expect(rows["k1"]).to_equal("updated-mid-fold")
+        expect(rows.has("k2")).to_equal(false)
+        expect(rows["k_new"]).to_equal("added-mid-fold")
+        expect(rows["k23"]).to_equal("payload-value-23-abcdefghijklmnopqrstuvwxyz")
+
+        # Subsequent commits on the same writer continue cleanly against the switched image.
+        log.commit([_row("k_after", "post-switch")], []).unwrap()
+        val after_rows = _all_rows(path)
+        expect(after_rows["k_after"]).to_equal("post-switch")
+        expect(after_rows["k_new"]).to_equal("added-mid-fold")
+
+        dir_remove_all(dir)

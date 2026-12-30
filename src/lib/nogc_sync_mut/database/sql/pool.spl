@@ -50,15 +50,26 @@ class SqlitePool:
     leaked_connections: i64
 
     static fn open(path: text, config: SqlitePoolConfig) -> Result<SqlitePool, DbError>:
-        val writer = Database.open(path)?
+        if config.max_readers < 0:
+            return Err(DbError.Other(message: "pool: max_readers must be >= 0"))
+        var writer = Database.open(path)?
 
         var readers: [Database] = []
         var reader_in_use: [bool] = []
         var i = 0
         while i < config.max_readers:
-            val r = Database.open(path)?
-            readers.push(r)
-            reader_in_use.push(false)
+            val opened = Database.open(path)
+            match opened:
+                Ok(r):
+                    readers.push(r)
+                    reader_in_use.push(false)
+                Err(err):
+                    val _ = writer.close()
+                    var j = 0
+                    while j < readers.len():
+                        val _ = readers[j].close()
+                        j = j + 1
+                    return Err(err)
             i = i + 1
 
         Ok(SqlitePool(

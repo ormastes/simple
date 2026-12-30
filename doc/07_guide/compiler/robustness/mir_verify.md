@@ -28,7 +28,7 @@ Warnings are capped per rule per build: the first 10 lines, then one count
 line. Errors are never capped. The `mir_verify` pass receipt carries the
 module and diagnostic counts (`SIMPLE_PASS_RECEIPT`).
 
-## Two lowering advisories share the switch
+## Three lowering advisories share the switch
 
 `E-MIR-TYPE-Error` (an unresolved `HirTypeKind.Error` type erased to `i64` in
 `lower_type`) and `E-MIR-MATCH-GUARD` (guard-count invariant of enum-match
@@ -39,6 +39,137 @@ lowering compares `errors.len()` around each element. The driver prints them as
 capped warnings and records a `mir_lowering_advisory` receipt; other routes drop
 them. `E-MIR-TYPE-Error` advisories are rate-limited to 3 per module + function
 plus one summary line.
+
+`W-RECORD-ALIAS` reports two records that are one object in native code and two in
+the interpreter: a binding of an array or dictionary element, or of an optional
+record from any place.
+
+```simple
+val p = xs[0]
+p.a = 9        # reported here: native code also changes xs[0]
+
+val q = xs[1]
+xs[1].a = 9
+print q.a      # reported here: native code prints 9
+```
+
+A later release gives such a `p` its own copy. Write `xs[0].a = 9` if the element
+should change, or store `p` back (`xs[0] = p`); read the element again if the new
+value is wanted. `W-RECORD-ALIAS-POSSIBLE` is the second form where the element may be
+another one (`xs[i - 1]` and `xs[i]`), or with a call in place of the write: a `me`
+method on the container or its owner, or a `mut` parameter, of the same module. It
+does not look at what the callee does. Both forms follow the order of the lines:
+a write and a read in different branches are reported, and so is a write to a field
+that is not read through `q`, or to `xs[i]` after `i` has changed.
+
+Not reported: a write inside a `me` method called on `p`, in a function that takes
+`p` as `mut`, or in a lambda; a read that stands before the write in a loop body;
+a possible write by a method or function of another module; a place with `!` inside it
+(`h.o!.items[0]`); a record bound by
+`if val`, by an assignment to an existing variable, by a function that returns an
+element, or by `first()` / `get()`.
+
+The build log gets, for each module and each of the two codes, the first 10 places
+(`SIMPLE_MIR_VERIFY_WARNING_CAP=100000` prints them all) and one line with the full
+number, also with `SIMPLE_BOOTSTRAP=1`:
+`[typecheck-count] W-RECORD-ALIAS count=<n> module=<m>` and
+`[typecheck-count] W-RECORD-ALIAS-POSSIBLE count=<n> module=<m>`. To count a build,
+use a new `SIMPLE_CACHE_SCOPE` (a module that is not lowered to MIR prints nothing,
+so no line is not a zero), add up unique lines (`sort -u`), and match the code with
+the space after it: `W-RECORD-ALIAS ` is the certain cases only.
+`SIMPLE_MIR_VERIFY_LEVELS="W-RECORD-ALIAS=off"` silences it.
+
+`E-FIELD-UNKNOWN-RECEIVER` (promoted from the former `W-FIELD-UNKNOWN-RECEIVER`
+lowering advisory in decision 50) refuses a field read or write on a value whose
+class or fields the compiler does not know at compile time, instead of silently
+reading or writing slot 0. Declare the receiver's type.
+
+```simple
+fn second(items) -> i64:           # error E-FIELD-UNKNOWN-RECEIVER: declare receiver type
+    items[0].b
+fn second(items: [Rec]) -> i64:    # fine
+    items[0].b
+```
+
+`W-JOIN-UNTYPED-WORD` names an integer word of unknown type beside a float in an
+`if` or `match` without a declared type. It is converted as an integer, which is
+wrong if the word is something else, so declare the type of the place. The robust
+and critical profiles refuse it. Beside `nil` the same word is a warning, because a
+present 3 is the word of nil there. Beside a float, the other profiles follow when a build of the
+compiler, the library and the applications reports none.
+
+```simple
+val v = if c: xs.map(\x: x + 1)[0] else: 0.5         # warning
+val v: f64 = if c: xs.map(\x: x + 1)[0] else: 0.5    # fine
+```
+
+`W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
+elements are of different kinds. A later release refuses them (decision 37):
+
+```simple
+val d = [1, "x", true]          # warning: mixes integer and text
+val d: list = [1, "x", true]    # fine
+```
+
+Until then such a literal is a `list`, as in the interpreter. Not mixed: `nil`
+beside a value, an integer beside a float, integers of two widths, and two
+different records. A literal compared with a `list` (`d == [1, "x"]`) is a `list`
+too. The same cap and level switch apply.
+
+`E-JOIN-NON-TEXT` (promoted from the former `W-JOIN-NON-TEXT` lowering advisory
+in decision 39, step c) refuses `xs.join(sep)` and `[e0, e1].join(sep)` at
+compile time when the element type is known to be a number, a bool, a char or an
+option. `join` takes text elements only:
+
+```simple
+val a: [i64] = [10, 11]
+a.join(" ")                        # error E-JOIN-NON-TEXT: this list holds integer elements
+a.map(\x: "{x}").join(" ")         # fine
+```
+
+Silent for `[text]`, and where the element type is not known (`list`, a type
+parameter): there the element is tested when the program runs and stops with
+"join needs text elements".
+
+### `W-PARAM-WRITE-NO-MUT`: a write through a parameter without `mut`
+
+Printed after HIR, not by the MIR verifier, but under the same limit. One line per
+form, parameter, function, called function and place:
+`src/a.spl: [W-PARAM-WRITE-NO-MUT] (push) parameter `xs` of `f` is changed without `mut`: ... (line 12, col 5)`.
+Forms: `element`, `field`, `compound` (also `p += v` on a list or dictionary itself), `push`, `push_result`, `method`, `me_call`,
+`pass_mut` (handed to a `mut` parameter) and `pass_on` (handed to a parameter without
+`mut` that the called function writes). It fails no build. The rule is in
+`doc/05_design/compiler/memory/when_a_list_or_record_is_copied.md`.
+
+A run prints the first 10 lines over all modules, then how many are left out;
+`SIMPLE_MIR_VERIFY_WARNING_CAP=<n>` raises that. For a count use `SIMPLE_HIR_CACHE=0`
+and one worker: a worker knows only the functions of its own modules, and a module
+loaded as an interface has no bodies to look at. Not reported: class objects, own
+values (`var own = p`, loop and `if val` names, `p.unwrap()`), lambdas, writes after
+`p = ...` at the outermost level, and what is not known: a field whose type is a type
+parameter, a method the compiler did not resolve, a function value, a part of a
+tuple (`p.0.push(1)`).
+
+The line also says what the lanes do today. For a record parameter `mut` can change
+the program: a changed field (`p.n = v`) reaches the caller in no lane without it,
+while a push into a list inside the record (`p.items.push(v)`) does so in every lane.
+For `clear`, `reverse`, `insert`, `fill` and `sort_by` on such a list it depends on the lane.
+
+### `W-LIST-SUM-COPY`: a sum that copies a list in every round of a loop
+
+Printed while a file is parsed, under the same limit, never an error; a place counts once
+in a run, also where `run` parses a module twice:
+`warning[W-LIST-SUM-COPY]: line 6, col 13: this sum copies the list `b` in every round of the loop; ...`.
+`b = b + [v]` and `b += [v]` make a new list when somebody else may hold the old one,
+for example because the loop hands `b` to a function. If nobody keeps the old list,
+write `b.push(v)`.
+
+Only for a name that is known to be a list: by its declaration (`var b: [i64] = ..`,
+`var b = [1]`, a parameter `b: [i64]`) or because `[..]` is added to it. Not reported:
+`b = b + other` where `b` came from a call, a field or an element without a written type
+(the parser has no types); a sum outside a loop in a function that a loop calls; a sum of
+which only the first round copies; `b = b + other`, even with a written type, in a file
+that has neither `+ [..]` nor `+=` anywhere (the file is not looked at); a file that comes from the parse cache.
 
 ## Level switch
 

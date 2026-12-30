@@ -2,7 +2,7 @@ name: Windows Build (LLVM 23.1.1 clang-cl)
 
 on:
   push:
-    branches: [main, release_windows, release_phase3, 'release/**']
+    branches: [main, release_windows, release_phase3]
     paths:
       - 'src/compiler_rust/**'
       - 'src/compiler/**'
@@ -438,14 +438,35 @@ jobs:
           python scripts/check/prepare-msvc-single-unit-diagnostic.py restore --workspace "$env:GITHUB_WORKSPACE" --current-source "$env:GITHUB_SHA" --github-env "$env:GITHUB_ENV"
           if ($LASTEXITCODE -ne 0) { throw 'historical member/request verification failed' }
 
+      - name: Restore Stage 2 compiler-test cache
+        id: stage2_tests_cache
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
+        uses: actions/cache/restore@v4
+        with:
+          # Restored outside build/bootstrap/pinned-src because
+          # bootstrap-pin-archive.shs deletes and recreates pinned-<sha12> on Windows.
+          path: build/bootstrap/stage2-compiler-tests-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-stage2-tests-${{ matrix.toolchain }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-windows-stage2-tests-${{ matrix.toolchain }}-${{ github.sha }}-
+            ${{ runner.os }}-${{ runner.arch }}-windows-stage2-tests-${{ matrix.toolchain }}-
+
       - name: Strict full bootstrap
         id: strict_full_bootstrap
+        # The job is killed at 6 h (360 min) and a killed job skips the failure()
+        # steps below, so no log survives. About 37 min pass before this step; the
+        # compiler tests' own 6 h campaign limit starts hours later still. End the
+        # step first, as a failure, so the logs are staged and uploaded.
+        timeout-minutes: 300
         shell: bash
         env:
           SIMPLE_WINDOWS_ABI: ${{ matrix.linker-flavor }}
           SIMPLE_LINKER_FLAVOR: ${{ matrix.linker-flavor }}
-          SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
+          SIMPLE_LINK_THREADS: "2"
+          SIMPLE_LINK_LOW_MEMORY: "1"
           SIMPLE_NO_STUB_FALLBACK: "1"
+          STAGE2_CACHE_MATCHED_KEY: ${{ steps.stage2_tests_cache.outputs.cache-matched-key }}
+          CURRENT_GITHUB_SHA: ${{ github.sha }}
         run: |
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.producer_only }}" = true ]; then
             if [ "${{ inputs.single_unit_diagnostic }}" = true ]; then
@@ -455,6 +476,75 @@ jobs:
             fi
             exit 0
           fi
+          host_root="$PWD"
+          pinned="$(sh scripts/bootstrap/bootstrap-pin-archive.shs "$host_root" "$(git rev-parse HEAD)" "$host_root/build/bootstrap/pinned-src")"
+          bootstrap_out="$(
+            . "$pinned/scripts/bootstrap/lib/centralized-storage.shs"
+            simple_bootstrap_storage_init "$pinned"
+            printf '%s\n' "$SIMPLE_BOOTSTRAP_BUILD_ROOT"
+          )"
+          export SIMPLE_BOOTSTRAP_PINNED_ARCHIVE="$pinned"
+          export SIMPLE_BOOTSTRAP_HOST_REPO_ROOT="$host_root"
+          export SIMPLE_PROJECT_ROOT="$pinned"
+          # Move restored Stage 2 compiler-test cache (including unit-resume-v1
+          # completion records from 88dd3f2723f) into the pinned storage root.
+          # Inside bootstrap-from-scratch.sh, stale per-compiler-hash dirs are
+          # pruned and unit_resume_record_v1 verifies every record before adopt.
+          restored_stage2_cache="$host_root/build/bootstrap/stage2-compiler-tests-cache"
+          restored_stage2_count=0
+          if [ -d "$restored_stage2_cache" ] && [ ! -L "$restored_stage2_cache" ]; then
+            for plat_dir in "$restored_stage2_cache"/*; do
+              [ -d "$plat_dir" ] && [ ! -L "$plat_dir" ] || continue
+              [ -d "$plat_dir/cache" ] && [ ! -L "$plat_dir/cache" ] || continue
+              plat="$(basename "$plat_dir")"
+              dest_parent="$bootstrap_out/stage2-compiler-tests/$plat"
+              mkdir -p "$dest_parent"
+              if [ ! -e "$dest_parent/cache" ]; then
+                mv "$plat_dir/cache" "$dest_parent/cache"
+                chmod -R u+w "$dest_parent/cache" 2>/dev/null || :
+                restored_stage2_count=$((restored_stage2_count + 1))
+                echo "Restored Stage 2 compiler-test cache for $plat into $dest_parent/cache"
+              fi
+            done
+          fi
+          matched_stage2_key="${STAGE2_CACHE_MATCHED_KEY:-}"
+          current_sha="${CURRENT_GITHUB_SHA:-}"
+          if [ "$restored_stage2_count" -gt 0 ] && [ -n "$matched_stage2_key" ] && [ -n "$current_sha" ]; then
+            case "$matched_stage2_key" in
+              *"-${current_sha}-"*) ;;
+              *)
+                mkdir -p "$bootstrap_out/stage2-compiler-tests"
+                touch "$bootstrap_out/stage2-compiler-tests/.restored-fallback-marker"
+                ;;
+            esac
+          fi
+          echo "Stage 2 compiler-test cache restore moved $restored_stage2_count platform cache(s)"
+          cd "$pinned"
+          # Initialize .spipe/spipe with core.symlinks=false before bootstrap-windows.sh
+          # so its mode-120000 entries check out as plain placeholders instead of
+          # unreceipted NTFS reparse points rejected by stage3-materialized-consumer.
+          case "$(git -C "$pinned" ls-files -s -- .spipe/spipe 2>/dev/null)" in
+            160000*)
+              git -c core.symlinks=false -c core.autocrlf=false -c core.longpaths=true -C "$pinned" submodule update --init -- .spipe/spipe
+              git -C "$pinned/.spipe/spipe" config --local core.symlinks false
+              git -C "$pinned/.spipe/spipe" config --local core.autocrlf false
+              git -C "$pinned/.spipe/spipe" config --local core.longpaths true
+              ;;
+          esac
+          # Compiler-test rows write only to their own logs. Print how far the newest
+          # one is every 5 min. Display only: it never changes the step's result.
+          (
+            while sleep 300; do
+              row_log="$(ls -t "$bootstrap_out"/stage2-compiler-tests/*/verification/logs/*_build.log 2>/dev/null | head -n 1 || :)"
+              [ -n "$row_log" ] || continue
+              awk -v row="${row_log##*/}" '
+                /^\[file-worker\] unit-dispatch total=/ { split($3, a, "="); total = a[2] }
+                /^\[file-worker\] unit picked=/ { split($3, a, "="); done += a[2]; n++ }
+                END { printf "compiler-tests progress: %s batch=%d modules_started=%d/%s\n", row, n, done, total }' "$row_log" || :
+            done
+          ) &
+          progress_pid=$!
+          trap 'kill "$progress_pid" 2>/dev/null || :' EXIT
           bash scripts/bootstrap/bootstrap-windows.sh \
             --${{ matrix.toolchain }} \
             --backend=cranelift \
@@ -464,18 +554,20 @@ jobs:
             --no-mcp \
             --verbose \
             --jobs="$SIMPLE_WINDOWS_BOOTSTRAP_JOBS"
-          stage2="$PWD/build/bootstrap/stage2/${{ matrix.rust-target }}/simple.exe"
+          stage2="$bootstrap_out/stage2/${{ matrix.rust-target }}/simple.exe"
           test -x "$stage2"
-          bootstrap_receipt="$PWD/build/bootstrap/windows-stage3-planner-admission-v2.env"
+          bootstrap_receipt="$bootstrap_out/windows-stage3-planner-admission-v2.env"
           sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
             --target=//bootstrap:stage3 \
             --reason=verify-landed-compiler-fix \
+            --root="$pinned" \
+            --bootstrap-output="$bootstrap_out" \
             --parent-compiler="$stage2" \
             --out="$bootstrap_receipt"
           bash scripts/bootstrap/bootstrap-windows.sh \
             --${{ matrix.toolchain }} \
             --bootstrap-receipt="$bootstrap_receipt" \
-            --resume-stage3-from-admitted=build/bootstrap
+            --resume-stage3-from-admitted="$bootstrap_out"
 
       - name: Verify ordinary diagnostic evidence upload boundary
         id: single-unit-evidence
@@ -506,7 +598,7 @@ jobs:
           retention-days: 14
 
       - name: Stage strict bootstrap failure logs
-        if: failure() && steps.strict_full_bootstrap.outcome == 'failure' && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
+        if: (failure() || cancelled()) && (steps.strict_full_bootstrap.outcome == 'failure' || steps.strict_full_bootstrap.outcome == 'cancelled') && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         shell: bash
         run: |
           set -u
@@ -557,13 +649,65 @@ jobs:
           echo "Staged $count bootstrap failure log file(s) into $stage_dir"
 
       - name: Upload strict bootstrap failure logs
-        if: failure() && steps.strict_full_bootstrap.outcome == 'failure' && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
+        if: (failure() || cancelled()) && (steps.strict_full_bootstrap.outcome == 'failure' || steps.strict_full_bootstrap.outcome == 'cancelled') && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         uses: actions/upload-artifact@v4
         with:
           name: windows-bootstrap-failure-${{ matrix.toolchain }}-${{ github.sha }}
           path: build/bootstrap/logs/**
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Stage Stage 2 compiler-test cache for save
+        id: stage2_tests_cache_stage
+        if: always() && steps.strict_full_bootstrap.outcome != 'skipped' && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -u
+          stage_root="build/bootstrap/stage2-compiler-tests-cache"
+          rm -rf "$stage_root"
+          staged_count=0
+          if [ -d build/bootstrap/pinned-src ]; then
+            for cache_dir in build/bootstrap/pinned-src/pinned-*/.simple/storage/build/bootstrap/stage2-compiler-tests/*/cache; do
+              [ -d "$cache_dir" ] && [ ! -L "$cache_dir" ] || continue
+              plat_root="$(dirname "$cache_dir")"
+              tests_root="$(dirname "$plat_root")"
+              fallback_marker="$tests_root/.restored-fallback-marker"
+              if [ -f "$fallback_marker" ] && ! find "$cache_dir" -newer "$fallback_marker" -print -quit 2>/dev/null | grep -q .; then
+                echo "Skipping untouched fallback-restored Stage 2 cache for $(basename "$plat_root")"
+                continue
+              fi
+              plat="$(basename "$plat_root")"
+              dest_parent="$stage_root/$plat"
+              if [ -e "$dest_parent/cache" ]; then
+                continue
+              fi
+              mkdir -p "$dest_parent"
+              mv "$cache_dir" "$dest_parent/cache"
+              # Ephemeral per-pid ledgers, temp files, locks, and peak-RSS stamps are
+              # never reused across jobs; unit-resume-v1/*.done, .obj, and hir/ caches remain.
+              find "$dest_parent/cache" \( \
+                -type d \( -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name '.native-build-leases' \) -o \
+                -type f \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'candidate-*.receipt' -o -name 'build_cache.sdn.merge.lock' \) \
+              \) -prune -exec rm -rf {} + 2>/dev/null || :
+              staged_count=$((staged_count + 1))
+              echo "Staged Stage 2 compiler-test cache for $plat from $cache_dir"
+            done
+          fi
+          if [ "$staged_count" -gt 0 ]; then
+            echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cache=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Staged $staged_count Stage 2 compiler-test cache(s) for save"
+
+      - name: Save Stage 2 compiler-test cache
+        if: always() && steps.strict_full_bootstrap.outcome != 'skipped' && steps.stage2_tests_cache_stage.outputs.has_cache == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/bootstrap/stage2-compiler-tests-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-stage2-tests-${{ matrix.toolchain }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Qualify and package canonical MSVC P3
         if: github.event_name == 'workflow_dispatch' && inputs.producer_only && !inputs.single_unit_diagnostic
@@ -655,6 +799,8 @@ jobs:
         shell: bash
         env:
           SIMPLE_LINKER_FLAVOR: ${{ matrix.linker-flavor }}
+          SIMPLE_LINK_THREADS: "2"
+          SIMPLE_LINK_LOW_MEMORY: "1"
           SIMPLE_BOOTSTRAP: "1"
           SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
           # Each matrix job starts from a fresh checkout with no SCV compile-event

@@ -1,0 +1,58 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic class local holding T field or parameter does not scale by eight (repro)
+
+Reproducer for `native_generic_class_local_of_field_times_eight_2026-12-26`:
+In a plain generic class `Cell<T>` with `held: T` (no dictionary), binding
+`val v = self.held` or `val v = d` boxed the raw `T` word via
+`box_runtime_value`, turning 8 into 64, 5 into 40, and crashing `Cell<text>`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val CLASS_LOCAL_REPRO_PROGRAM = r"""class Cell<T>:
+    held: T
+
+impl Cell<T>:
+    fn some_field_local() -> T?:
+        val v = self.held
+        Some(v)
+
+    fn cast_opt_field_local() -> T?:
+        val v = self.held
+        v as T?
+
+    fn cast_plain_field_local() -> T:
+        val v = self.held
+        v as T
+
+    fn some_param_local(d: T) -> T?:
+        val v = d
+        Some(v)
+
+    fn some_field_direct() -> T?:
+        Some(self.held)
+
+    fn some_param_direct(d: T) -> T?:
+        Some(d)
+
+fn main() -> i64:
+    val ci = Cell<i64>(held: 8)
+    print "i:{ci.some_field_local() ?? -1} {ci.cast_opt_field_local() ?? -1} {ci.cast_plain_field_local()} {ci.some_param_local(5) ?? -1} {ci.some_field_direct() ?? -1} {ci.some_param_direct(5) ?? -1}"
+    val ct = Cell<text>(held: "hi")
+    print "t:{ct.some_field_local() ?? "no"} {ct.cast_opt_field_local() ?? "no"} {ct.cast_plain_field_local()} {ct.some_param_local("yo") ?? "no"}"
+    0
+"""
+
+describe "Generic class local of T field or param (repro, native)":
+    if host_os() != "linux":
+        skip("preserves i64 and text values without eightfold scaling or crash", "the link line uses Linux linker flags")
+    else:
+        it "preserves i64 and text values without eightfold scaling or crash":
+            step("Lower Cell<i64> and Cell<text> local-of-field/param shapes to LLVM IR and execute natively")
+            val out = native_program_output(CLASS_LOCAL_REPRO_PROGRAM, "class_local_of_field_repro")
+            expect(out.trim()).to_equal("i:8 8 8 5 8 5\nt:hi hi hi yo")

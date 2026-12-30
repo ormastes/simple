@@ -221,6 +221,7 @@ impl<'a> Parser<'a> {
         // Plain identifier binding (no enum-pattern syntax follows): use the
         // real lowercase keyword spelling, not the PascalCase enum-variant
         // spelling — see the doc comment on this function.
+        self.skip_is_name |= name == "skip";
         Ok(Pattern::Identifier(name.to_lowercase()))
     }
 

@@ -13,6 +13,7 @@
 # NOT proof of ERROR_ACCESS_DENIED. The host reads before and after rule out a missing file.
 # Paths must be disjoint: inside_path under view_dir, outside_path under neither view_dir nor
 # the staged (read-granted) dir. Both runs must be clean (empty reason, not timed out).
+use std.nogc_sync_mut.io.windows_process_text.{windows_process_path_form_v1}
 use std.nogc_sync_mut.io_runtime.{file_exists, file_read_result}
 use std.common.contracts.sosix.containment_v1.{SosixContainMillisV1}
 use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1, SosixAppSandboxResultV1}
@@ -38,13 +39,18 @@ pub enum WindowsAppContainerConfinementVerdictV1:
     Confined
     NotConfined(reason: text)
 
-fn _normal(path: text) -> text:
-    path.replace("\\", "/").to_lower()
-
+# Meaningful only when both paths have a comparison form; _placement_reason checks that first.
 fn _under(path: text, dir: text) -> bool:
-    val base = _normal(dir)
-    val child = _normal(path)
-    child.starts_with(base + "/")
+    windows_process_path_form_v1(path).starts_with(windows_process_path_form_v1(dir) + "/")
+
+# "" when the two targets sit where the probe needs them; no file is touched.
+fn _placement_reason(request: WindowsAppContainerConfinementRequestV1) -> text:
+    for path in [request.inside_path, request.outside_path, request.view_dir, request.stage_dir]:
+        if windows_process_path_form_v1(path) == "": return "path-form-invalid"
+    if not _under(request.inside_path, request.view_dir): return "inside-path-not-in-view"
+    if _under(request.outside_path, request.view_dir) or _under(request.outside_path, request.stage_dir):
+        return "outside-path-is-granted"
+    ""
 
 fn _host_reads(path: text) -> bool:
     if not file_exists(path): return false
@@ -66,9 +72,8 @@ fn _not(reason: text) -> WindowsAppContainerConfinementVerdictV1:
     WindowsAppContainerConfinementVerdictV1.NotConfined(reason)
 
 pub fn windows_appcontainer_confinement_probe_run_v1(request: WindowsAppContainerConfinementRequestV1) -> WindowsAppContainerConfinementVerdictV1:
-    if not _under(request.inside_path, request.view_dir): return _not("inside-path-not-in-view")
-    if _under(request.outside_path, request.view_dir) or _under(request.outside_path, request.stage_dir):
-        return _not("outside-path-is-granted")
+    val placement = _placement_reason(request)
+    if placement != "": return _not(placement)
     if not _host_reads(request.inside_path): return _not("inside-control-unreadable")
     if not _host_reads(request.outside_path): return _not("outside-control-unreadable")
     val inside = _run(request, "inside", request.inside_path)

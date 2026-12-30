@@ -13,6 +13,7 @@
 #ifndef SPL_ASYNC_KQUEUE_PRELUDE_H
 #define SPL_ASYNC_KQUEUE_PRELUDE_H
 
+#include "../runtime_oom_private.h"
 #include "async_driver.h"
 
 #include <sys/event.h>
@@ -173,7 +174,7 @@ static int64_t kq_submit_connect(spl_driver* d, int64_t fd,
     if (!op) return -ENOMEM;
     op->op_type = OP_CONNECT;
     op->fd = fd;
-    op->addr = strdup(addr);
+    op->addr = rt_oom_strdup("connect address", addr);
     op->port = port;
     return id;
 }
@@ -244,7 +245,7 @@ static int64_t kq_submit_open(spl_driver* d, const char* path,
     pending_op* op = insert_op(kd, id);
     if (!op) return -ENOMEM;
     op->op_type = OP_OPEN;
-    op->path = strdup(path);
+    op->path = rt_oom_strdup("file path", path);
     op->flags = flags;
     op->mode = mode;
     return id;
@@ -428,6 +429,8 @@ static void kq_complete_net_or_timer_op(kqueue_driver* kd, pending_op* op,
         socklen_t clen = sizeof(client);
         int client_fd = accept((int)op->fd, (struct sockaddr*)&client, &clen);
         if (client_fd >= 0) {
+            /* As the epoll and io_uring owners: a child must not hold it. */
+            (void)fcntl(client_fd, F_SETFD, FD_CLOEXEC);
             set_nonblocking(client_fd);
             op->result = client_fd;
         } else {

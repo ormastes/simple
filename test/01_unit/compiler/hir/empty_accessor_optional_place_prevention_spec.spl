@@ -1,0 +1,149 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/block_and_asm_lowering.spl
+# @cover src/compiler/20.hir/presence_tested_symbols_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for native_first_of_named_array_stops_before_optional_place_2026-12-24:
+- HIR lowering (`note_accessor_binding`) must not emit a `panic` guard before
+  `val v = xs.first()` / `xs.last()` / `xs.pop()` when `v` flows into an
+  optional (`T?`) place.
+- `hir_optional_use_symbols_v1` must mark `v` when placed into `S(v, 1)` where
+  `S.a: i64?`, and leave `v` unmarked when used as a plain `i64` operand.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirType}
+use compiler.hir.hir_definitions.{HirModule, HirExpr, HirExprKind, HirStmt, HirStmtKind, HirBlock}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.presence_tested_symbols_v1.{hir_optional_use_symbols_v1}
+
+fn struct_field_names(hir: HirModule) -> Dict<text, [text]>:
+    var out: Dict<text, [text]> = {}
+    for s in hir.structs.values():
+        var ns: [text] = []
+        for field in s.fields:
+            ns.push(field.name)
+        out[s.name] = ns
+    out
+
+fn struct_field_types(hir: HirModule) -> Dict<text, [HirType]>:
+    var out: Dict<text, [HirType]> = {}
+    for s in hir.structs.values():
+        var ts: [HirType] = []
+        for field in s.fields:
+            ts.push(field.type_)
+        out[s.name] = ts
+    out
+
+fn expr_contains_panic(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.Call(callee, args, _):
+            val is_panic = match callee.kind:
+                case HirExprKind.NamedVar(_, n): n == "panic"
+                case _: false
+            if is_panic:
+                return true
+            if expr_contains_panic(callee):
+                return true
+            for arg in args:
+                if expr_contains_panic(arg.value):
+                    return true
+            false
+        case HirExprKind.If(cond, then_b, else_opt):
+            if expr_contains_panic(cond) or block_contains_panic(then_b):
+                return true
+            if val eb = else_opt:
+                return block_contains_panic(eb)
+            false
+        case HirExprKind.Block(b): block_contains_panic(b)
+        case _: false
+
+fn block_contains_panic(block: HirBlock) -> bool:
+    for stmt in block.stmts:
+        match stmt.kind:
+            case HirStmtKind.Expr(e):
+                if expr_contains_panic(e):
+                    return true
+            case HirStmtKind.Val(_, _, init):
+                if expr_contains_panic(init):
+                    return true
+            case HirStmtKind.Var(_, _, init_opt):
+                if val init = init_opt:
+                    if expr_contains_panic(init):
+                        return true
+            case _: ()
+    if block.has:
+        return expr_contains_panic(block.value)
+    false
+
+fn has_symbol_named(hir: HirModule, marks: Dict<i64, bool>, target_name: text) -> bool:
+    for sym_id in marks.keys():
+        if marks[sym_id]:
+            if val sym = hir.symbols.get_symbol_raw(sym_id):
+                if sym.name == target_name:
+                    return true
+    false
+
+describe "named array accessor flowing to optional place (HIR prevention)":
+    it "emits no HIR panic guard and marks v as optional for first, last, and pop":
+        step("Lower S(v, 1) with S.a: i64? for xs.first(), xs.last(), and xs.pop()")
+        val src =
+            "struct S:\n" +
+            "    a: i64?\n" +
+            "    b: i64\n" +
+            "fn f_first(xs: [i64]) -> i64:\n" +
+            "    val v = xs.first()\n" +
+            "    val s = S(v, 1)\n" +
+            "    s.b\n" +
+            "fn f_last(xs: [i64]) -> i64:\n" +
+            "    var ys = xs\n" +
+            "    val v = ys.last()\n" +
+            "    val s = S(v, 1)\n" +
+            "    s.b\n" +
+            "fn f_pop(xs: [i64]) -> i64:\n" +
+            "    var ys = xs\n" +
+            "    val v = ys.pop()\n" +
+            "    val s = S(v, 1)\n" +
+            "    s.b\n"
+        val parsed = parse_full_frontend(src, "empty_acc_opt_place.spl", "empty_acc_opt_place", Logger(level: 0))
+        var hl = HirLowering.with_filename("empty_acc_opt_place.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        val fnames = struct_field_names(hir)
+        val ftypes = struct_field_types(hir)
+        for name in ["f_first", "f_last", "f_pop"]:
+            var found = false
+            for f in hir.functions.values():
+                if f.name == name:
+                    found = true
+                    expect(block_contains_panic(f.body)).to_equal(false)
+                    val marks = hir_optional_use_symbols_v1(
+                        f.body, f.return_type, hir.symbols,
+                        fnames, ftypes, {})
+                    expect(has_symbol_named(hir, marks, "v")).to_equal(true)
+            expect(found).to_equal(true)
+
+    it "does not mark v as optional when used only as a plain integer operand":
+        step("Lower plain arithmetic use of xs.first() and verify v stays unmarked")
+        val src =
+            "fn f_plain(xs: [i64]) -> i64:\n" +
+            "    val v = xs.first()\n" +
+            "    v + 1\n"
+        val parsed = parse_full_frontend(src, "empty_acc_plain_place.spl", "empty_acc_plain_place", Logger(level: 0))
+        var hl = HirLowering.with_filename("empty_acc_plain_place.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        val fnames = struct_field_names(hir)
+        val ftypes = struct_field_types(hir)
+        var found = false
+        for f in hir.functions.values():
+            if f.name == "f_plain":
+                found = true
+                expect(block_contains_panic(f.body)).to_equal(false)
+                val marks = hir_optional_use_symbols_v1(
+                    f.body, f.return_type, hir.symbols,
+                    fnames, ftypes, {})
+                expect(has_symbol_named(hir, marks, "v")).to_equal(false)
+        expect(found).to_equal(true)

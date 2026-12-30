@@ -1,0 +1,53 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: sort_by_key_function_not_refused_2026-12-25
+# @tag:unix
+"""
+# sort_by refuses a one-parameter key function (reproducer)
+
+`xs.sort_by(key)` with a one-parameter function used to silently drop the
+second comparator argument and return a wrong ordering. The self-hosted HIR
+interpreter must refuse a one-parameter function on both non-empty and empty
+arrays with a clear diagnostic naming the two-parameter form and `sort_by_key`.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn run_src(src: text) -> text:
+    val module = parse_full_frontend(src, "sort_by_repro_main.spl", "sort_by_repro_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("sort_by_repro_main.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "sort_by_key_function_not_refused_2026-12-25 reproducer":
+    it "refuses the tracked reproducer fixture test/fixtures/repro/vpclean_r2d/sort_by_key_function.spl":
+        val fixture = file_read("test/fixtures/repro/vpclean_r2d/sort_by_key_function.spl")
+        expect(fixture).to_contain("sort_by(\\x: x)")
+        val res = run_src(fixture)
+        expect(res).to_start_with("err:sort_by takes a comparison with two parameters")
+        expect(res).to_contain("sort_by_key")
+
+    it "refuses a one-parameter named function and placeholder in sort_by":
+        val prefix = "fn key(x: i64) -> i64:\n    x\n"
+        val res_named = run_src(prefix + "fn main() -> i64:\n    val a = [3, 1, 2]\n    val r = a.sort_by(key)\n    r[0]\n")
+        expect(res_named).to_start_with("err:sort_by takes a comparison with two parameters")
+        val res_placeholder = run_src(prefix + "fn main() -> i64:\n    val a = [3, 1, 2]\n    val r = a.sort_by(key(_))\n    r[0]\n")
+        expect(res_placeholder).to_start_with("err:sort_by takes a comparison with two parameters")
+
+    it "accepts a two-parameter comparator and sorts ascending":
+        val res = run_src("fn main() -> i64:\n    val a = [3, 1, 2]\n    val r = a.sort_by(\\x, y: x - y)\n    r[0] * 100 + r[1] * 10 + r[2]\n")
+        expect(res).to_equal("int:123")

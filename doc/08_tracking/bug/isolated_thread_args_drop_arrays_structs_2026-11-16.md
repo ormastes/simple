@@ -25,6 +25,9 @@ extern `rt_thread_join(handle) -> [i64]?` reads it correctly
 So no structured message can cross a thread boundary except a flat `[i64]`
 returned through `join`, and inputs can only be shared through module globals.
 
+2026-12-22, linux-aarch64, Rust seed built 2026-12-20: `thread_spawn_with_args([1, 2, 3], 5, ..)`
+works in the interpreter but returns handle 0 in the JIT. Two scalars spawn in the JIT.
+
 ## Impact
 
 The internal ELF linker cannot parse objects in parallel: a parsed

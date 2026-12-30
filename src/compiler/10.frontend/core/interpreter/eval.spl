@@ -223,11 +223,12 @@ use compiler.core.ast_expr.{EXPR_SLICE, EXPR_SPAWN, EXPR_STRING_LIT, EXPR_STRUCT
 use compiler.core.ast_expr.{EXPR_TUPLE, EXPR_UNARY, EXPR_UNIT, EXPR_UNSAFE_BLOCK, EXPR_WHILE}
 use compiler.core.ast_expr.{EXPR_YIELD, expr_get_extra, expr_get_float, expr_get_int, expr_get_left, expr_get_right, expr_get_span, expr_get_stmts, expr_get_str, expr_get_tag, expr_kind_name, expr_owner_int, expr_owner_str}
 use compiler.core.ast_expr.{EXPR_SUFFIXED_LIT}
-use compiler.core.interpreter.eval_units.{eval_suffixed_lit, eval_unit_checked_cast}
+use compiler.core.interpreter.eval_units.{eval_suffixed_lit, eval_unit_checked_cast, val_is_unit}
 use compiler.core.unit_constraint.{unit_constraint_find}
 use std.string_core.{char_from_code}
-use compiler.core.interpreter.env.{env_assign, env_define, env_get_local, env_has_frame, env_lookup}
+use compiler.core.interpreter.env.{env_assign, env_define, env_get_local, env_has_frame, env_lookup, env_lookup_type_tag}
 use compiler.core.interpreter.env.{env_lookup_global, env_pop_scope, env_push_scope, env_set_local}
+use compiler.core.interpreter.eval_tables.{enum_discriminant_lookup_in, enum_table_lookup_in, func_lookup_return_type}
 use compiler.core.interpreter.resolve.{resolve_is_fast_local}
 use compiler.core.interpreter.eval_access.{eval_try}
 use compiler.core.interpreter.eval_decls.{eval_atom_expr, eval_await_expr, eval_do_block, eval_spawn_expr, eval_yield_expr}
@@ -235,15 +236,18 @@ use compiler.core.interpreter.module_loader_core.{try_force_any_deferred_for}
 use compiler.core.interpreter.ops.{ops_get_error, val_binary_op, val_unary_op}
 use compiler.core.interpreter.value.{VAL_ARRAY, VAL_BOOL, VAL_FLOAT, VAL_INT, VAL_NIL}
 use compiler.core.interpreter.value.{VAL_STRUCT, VAL_TEXT, val_equals, val_exists, val_get_array}
-use compiler.core.interpreter.value.{val_get_bool, val_get_int, val_get_kind, val_get_struct_name, val_get_text}
+use compiler.core.interpreter.value.{val_get_bool, val_get_float, val_get_int, val_get_kind, val_get_struct_name, val_get_text}
 use compiler.core.interpreter.value.{val_is_int, val_is_nil, val_is_struct, val_is_thunk, val_is_truthy}
 use compiler.core.interpreter.value.{val_kind_name, val_make_array, val_make_bool, val_make_float, val_make_function}
-use compiler.core.interpreter.value.{val_make_int, val_make_nil, val_make_text, val_struct_find_field_idx, val_struct_get_field_idx}
-use compiler.core.interpreter.value.{val_get_struct_decl}
-use compiler.core.types.{span_col, span_is_valid, span_line, span_start}
+use compiler.core.interpreter.value.{val_make_int, val_make_nil, val_make_struct, val_make_text, val_struct_find_field_idx, val_struct_get_field_idx, val_struct_get_field, val_get_struct_fields}
+use compiler.core.interpreter.value.{val_get_struct_decl, val_to_text, val_unit_canonical_type, val_unit_payload, val_unit_type_is_registered, val_unit_type_underlying}
+use compiler.core.types.{span_col, span_is_valid, span_line, span_start, unit_decl_find, unit_decl_underlying_tag_at}
 use compiler.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_F64, TYPE_TEXT, TYPE_ANY}
+use compiler.core.types.{TYPE_ARRAY_I64, TYPE_ARRAY_TEXT, TYPE_ARRAY_BOOL, TYPE_ARRAY_ANY}
 use compiler.core.types.{TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_I8, TYPE_I16, TYPE_I32}
 use compiler.core.types.{TYPE_NAMED_BASE, TYPE_STRUCT, named_type_name, type_tag_name}
+use compiler.core.types.{is_tuple_type_tag, tuple_type_tag_to_id, tuple_type_get_elems}
+use compiler.core.types.{is_array_generic_tag, array_generic_tag_to_id, array_generic_type_get_elem}
 
 # Does struct value `vid` belong to the type the caller names `type_name`?
 # Owner decision 2026-11-27: an instance keeps matching its own bare name, an
@@ -542,6 +546,7 @@ fn eval_reset():
     # doc/08_tracking/bug/pure_simple_interpreter_core_jit_interpret_not_reentrant_2026-08-20.md
     enum_table_reset()
     eval_call_cache_reset()
+    eval_call_stack_reset()
     val _cov = interp_refresh_coverage_cache()
 
 pub fn eval_set_error(msg: text):
@@ -626,36 +631,246 @@ fn eval_char_cast(operand_id: i64) -> i64:
     eval_set_error("cast operand is not an integer code point or char")
     return -1
 
+fn eval_unwrap_unit_cast_value(value: i64) -> i64:
+    if val_is_struct(value):
+        if val_unit_canonical_type(value) != "":
+            return val_unit_payload(value)
+        val fields = val_get_struct_fields(value)
+        if val_is_unit(value) or (fields.len() == 1 and fields[0] == "value"):
+            return val_struct_get_field(value, "value")
+    value
+
+fn eval_cast_to_scalar(value: i64, target_tag: i64, target_name: text) -> i64:
+    val raw = eval_unwrap_unit_cast_value(value)
+    if target_tag == TYPE_F64 or target_name == "f64" or target_name == "f32":
+        if val_get_kind(raw) == VAL_FLOAT:
+            return raw
+        if val_is_int(raw):
+            return val_make_float(val_get_int(raw) * 1.0)
+        eval_set_error("cast operand is not numeric for float cast")
+        return -1
+    if target_tag == TYPE_TEXT or target_name == "text":
+        if val_get_kind(raw) == VAL_TEXT:
+            return raw
+        return val_make_text(val_to_text(raw))
+    if target_tag == TYPE_BOOL or target_name == "bool":
+        if val_get_kind(raw) == VAL_BOOL:
+            return raw
+        if val_is_int(raw):
+            return val_make_bool(val_get_int(raw) != 0)
+        eval_set_error("cast operand is not bool or integer")
+        return -1
+    if eval_integer_cast_type(target_tag):
+        if val_is_int(raw):
+            return raw
+        if val_get_kind(raw) == VAL_FLOAT:
+            return val_make_int(val_get_float(raw) as i64)
+        if val_get_kind(raw) == VAL_BOOL:
+            return val_make_int(if val_get_bool(raw): 1 else: 0)
+    raw
+
+fn eval_unit_underlying_tag_for(unit_name: text) -> i64:
+    val reg = val_unit_type_underlying(unit_name)
+    if reg >= 0:
+        return reg
+    val uidx = unit_decl_find(unit_name)
+    if uidx >= 0:
+        return unit_decl_underlying_tag_at(uidx)
+    -1
+
+fn eval_core_suffix_type_name(suffix: text) -> text:
+    if suffix == "i8" or suffix == "i16" or suffix == "i32" or suffix == "i64":
+        return suffix
+    if suffix == "u8" or suffix == "u16" or suffix == "u32" or suffix == "u64":
+        return suffix
+    if suffix == "f32" or suffix == "f64":
+        return suffix
+    ""
+
+fn eval_core_type_tags_equal(a: i64, b: i64, depth: i64) -> bool:
+    if depth > 16 or a < 0 or b < 0:
+        return false
+    if a == b:
+        return true
+    if is_tuple_type_tag(a) and is_tuple_type_tag(b):
+        val ea = tuple_type_get_elems(tuple_type_tag_to_id(a))
+        val eb = tuple_type_get_elems(tuple_type_tag_to_id(b))
+        if ea.len() != eb.len():
+            return false
+        var idx = 0
+        while idx < ea.len():
+            if not eval_core_type_tags_equal(ea[idx], eb[idx], depth + 1):
+                return false
+            idx = idx + 1
+        return true
+    if is_array_generic_tag(a) and is_array_generic_tag(b):
+        return eval_core_type_tags_equal(
+            array_generic_type_get_elem(array_generic_tag_to_id(a)),
+            array_generic_type_get_elem(array_generic_tag_to_id(b)),
+            depth + 1)
+    type_tag_name(a) == type_tag_name(b)
+
+fn eval_core_expr_explicit_type_name(eid: i64, depth: i64) -> text:
+    if depth > 12 or eid < 0:
+        return ""
+    val node = expr_get(eid)
+    if node.tag == EXPR_SUFFIXED_LIT:
+        val sfx_type = eval_core_suffix_type_name(node.s_val)
+        if sfx_type != "":
+            return sfx_type
+        return ""
+    if node.tag == EXPR_IDENT:
+        val ttag = env_lookup_type_tag(node.s_val)
+        if ttag > 0 and ttag != TYPE_ANY:
+            return type_tag_name(ttag)
+        return ""
+    if node.tag == EXPR_CAST:
+        if node.i_val > 0 and node.i_val != TYPE_ANY:
+            return type_tag_name(node.i_val)
+        return ""
+    if node.tag == EXPR_CALL:
+        val callee = expr_get(node.left)
+        if callee.tag == EXPR_IDENT:
+            val rtag = func_lookup_return_type(callee.s_val)
+            if rtag > 0 and rtag != TYPE_ANY and rtag != TYPE_VOID:
+                return type_tag_name(rtag)
+        return ""
+    if node.tag == EXPR_UNARY:
+        return eval_core_expr_explicit_type_name(node.left, depth + 1)
+    ""
+
+fn eval_core_value_matches_type_tag(vid: i64, expected_tag: i64, depth: i64) -> bool:
+    if depth > 16 or expected_tag < 0 or expected_tag == TYPE_ANY:
+        return true
+    if eval_integer_cast_type(expected_tag):
+        return val_is_int(vid)
+    val expected_name = type_tag_name(expected_tag)
+    if expected_tag == TYPE_F64 or expected_name == "f64" or expected_name == "f32":
+        return val_get_kind(vid) == VAL_FLOAT
+    if expected_tag == TYPE_BOOL or expected_name == "bool":
+        return val_get_kind(vid) == VAL_BOOL
+    if expected_tag == TYPE_TEXT or expected_name == "text":
+        return val_get_kind(vid) == VAL_TEXT
+    if expected_name == "char":
+        return val_get_kind(vid) == VAL_TEXT and eval_single_scalar_code_point(val_get_text(vid)) >= 0
+    if expected_tag == TYPE_ARRAY_I64:
+        if val_get_kind(vid) != VAL_ARRAY: return false
+        for el in val_get_array(vid):
+            if not val_is_int(el): return false
+        return true
+    if expected_tag == TYPE_ARRAY_TEXT:
+        if val_get_kind(vid) != VAL_ARRAY: return false
+        for el in val_get_array(vid):
+            if val_get_kind(el) != VAL_TEXT: return false
+        return true
+    if expected_tag == TYPE_ARRAY_BOOL:
+        if val_get_kind(vid) != VAL_ARRAY: return false
+        for el in val_get_array(vid):
+            if val_get_kind(el) != VAL_BOOL: return false
+        return true
+    if expected_tag == TYPE_ARRAY_ANY:
+        return val_get_kind(vid) == VAL_ARRAY
+    if is_array_generic_tag(expected_tag):
+        if val_get_kind(vid) != VAL_ARRAY: return false
+        val elem_tag = array_generic_type_get_elem(array_generic_tag_to_id(expected_tag))
+        for el in val_get_array(vid):
+            if not eval_core_value_matches_type_tag(el, elem_tag, depth + 1): return false
+        return true
+    if is_tuple_type_tag(expected_tag):
+        if val_get_kind(vid) != VAL_ARRAY: return false
+        val elems = val_get_array(vid)
+        val expected_elems = tuple_type_get_elems(tuple_type_tag_to_id(expected_tag))
+        if elems.len() != expected_elems.len(): return false
+        var idx = 0
+        while idx < expected_elems.len():
+            if not eval_core_value_matches_type_tag(elems[idx], expected_elems[idx], depth + 1):
+                return false
+            idx = idx + 1
+        return true
+    if expected_tag >= TYPE_NAMED_BASE:
+        if not val_is_struct(vid): return false
+        if struct_value_matches_type_name(vid, expected_name): return true
+        val full_name = val_get_struct_name(vid)
+        return full_name.starts_with(expected_name + "::")
+    false
+
+fn eval_cast_to_unit_checked(cast_unit_name: text, operand_eid: i64) -> i64:
+    val cast_operand = eval_expr(operand_eid)
+    if eval_post_call_trap_active(): return -1
+    val under_tag = eval_unit_underlying_tag_for(cast_unit_name)
+    val under_name = if under_tag >= 0: type_tag_name(under_tag) else: ""
+    val is_constrained = unit_constraint_find(cast_unit_name) >= 0
+    val src_unit = val_unit_canonical_type(cast_operand)
+    if src_unit != "":
+        if src_unit == cast_unit_name:
+            return cast_operand
+        val src_under = eval_unit_underlying_tag_for(src_unit)
+        if under_tag >= 0 and src_under >= 0 and not eval_core_type_tags_equal(src_under, under_tag, 0):
+            eval_set_error("cannot cast unit `" + src_unit + "` to unit `" + cast_unit_name + "`: underlying types differ")
+            return -1
+        val payload = val_unit_payload(cast_operand)
+        if is_constrained:
+            return eval_unit_checked_cast(cast_unit_name, payload)
+        return val_make_struct(cast_unit_name, ["value"], [payload])
+    val explicit_op_type = eval_core_expr_explicit_type_name(operand_eid, 0)
+    if explicit_op_type != "" and under_name != "" and explicit_op_type != under_name:
+        eval_set_error("cannot cast value of type `" + explicit_op_type + "` to unit `" + cast_unit_name + "`: expected underlying type `" + under_name + "`")
+        return -1
+    if under_tag >= 0 and not eval_core_value_matches_type_tag(cast_operand, under_tag, 0):
+        eval_set_error("cannot cast value to unit `" + cast_unit_name + "`: operand type does not match underlying type `" + under_name + "`")
+        return -1
+    if is_constrained:
+        return eval_unit_checked_cast(cast_unit_name, cast_operand)
+    val_make_struct(cast_unit_name, ["value"], [cast_operand])
+
 fn eval_cast_expr(eid: i64) -> i64:
     val cast_node = expr_get(eid)
-    # `raw as Port` for a constrained unit (`unit Port: u16 where ...` /
-    # `in lo..hi`): checked at the boundary, SPL-UNIT-005 out of range.
+    # `raw as Port` / `v as Dist` for constrained or unconstrained units/newtypes (decision 48 point 3).
     val cast_unit_name = type_tag_name(cast_node.i_val)
-    if unit_constraint_find(cast_unit_name) >= 0:
-        val cast_payload = eval_expr(cast_node.left)
-        if eval_post_call_trap_active(): return -1
-        return eval_unit_checked_cast(cast_unit_name, cast_payload)
     if cast_unit_name == "char":
         return eval_char_cast(cast_node.left)
+    if unit_constraint_find(cast_unit_name) >= 0 or val_unit_type_is_registered(cast_unit_name) or unit_decl_find(cast_unit_name) >= 0:
+        return eval_cast_to_unit_checked(cast_unit_name, cast_node.left)
+    if cast_node.i_val == TYPE_F64 or cast_unit_name == "f64" or cast_unit_name == "f32" or cast_node.i_val == TYPE_TEXT or cast_unit_name == "text" or cast_node.i_val == TYPE_BOOL or cast_unit_name == "bool":
+        val scalar_operand = eval_expr(cast_node.left)
+        if eval_post_call_trap_active(): return -1
+        return eval_cast_to_scalar(scalar_operand, cast_node.i_val, cast_unit_name)
     if not eval_integer_cast_type(cast_node.i_val):
+        val non_scalar_operand = eval_expr(cast_node.left)
+        if eval_post_call_trap_active(): return -1
+        val src_unit = val_unit_canonical_type(non_scalar_operand)
+        if src_unit != "":
+            val src_under = eval_unit_underlying_tag_for(src_unit)
+            if src_under >= 0 and eval_core_type_tags_equal(src_under, cast_node.i_val, 0):
+                return val_unit_payload(non_scalar_operand)
         eval_set_error("core interpreter only supports enum/integer casts to integer types")
         return -1
     val operand_id = cast_node.left
     val operand = expr_get(operand_id)
+    val cast_caller_file = eval_caller_file()
     if operand.tag == EXPR_FIELD_ACCESS:
         val base = expr_get(operand.left)
         if base.tag == EXPR_IDENT:
-            val variants = enum_table_lookup(base.s_val)
+            val variants = enum_table_lookup_in(cast_caller_file, base.s_val)
             if variants != "":
                 for variant_name in variants.split(","):
                     if variant_name == operand.s_val:
+                        val qual_disc = enum_discriminant_lookup_in(cast_caller_file, base.s_val, variant_name)
+                        if qual_disc >= 0:
+                            return val_make_int(qual_disc)
                         val discriminant = env_lookup_global(base.s_val + "." + variant_name)
                         if val_is_int(discriminant):
                             return discriminant
-    val value = eval_expr(operand_id)
+    var value = eval_expr(operand_id)
     if eval_post_call_trap_active(): return -1
+    # `d as i64` of a unit or newtype reads its field (decision 48).
+    value = eval_unwrap_unit_cast_value(value)
     if val_is_int(value):
         return value
+    if val_get_kind(value) == VAL_FLOAT:
+        return val_make_int(val_get_float(value) as i64)
+    if val_get_kind(value) == VAL_BOOL:
+        return val_make_int(if val_get_bool(value): 1 else: 0)
     # A char is a one-scalar text in the core interpreter (ADR-005 char
     # literals lower to the same node), so `c as i64` is its code point.
     if val_get_kind(value) == VAL_TEXT:
@@ -667,8 +882,11 @@ fn eval_cast_expr(eid: i64) -> i64:
         val sep_idx = full_name.index_of("::")
         if sep_idx >= 0:
             val enum_name = full_name.substring(0, sep_idx)
-            if enum_table_lookup(enum_name) != "":
+            if enum_table_lookup_in(cast_caller_file, enum_name) != "":
                 val variant_name = full_name.substring(sep_idx + 2)
+                val qual_disc = enum_discriminant_lookup_in(cast_caller_file, enum_name, variant_name)
+                if qual_disc >= 0:
+                    return val_make_int(qual_disc)
                 val discriminant = env_lookup_global(enum_name + "." + variant_name)
                 if val_is_int(discriminant):
                     return discriminant
@@ -815,8 +1033,8 @@ fn eval_ident(eid: i64) -> i64:
     # Slow path: hash map lookup
     val name = expr_get_str(eid)
     # Annotation intrinsics: only check when name starts with @ or _
-    val id_first = name[0]
-    if id_first == "@":
+    val id_first = if name.byte_len() > 0: name.byte_at(0) else: 0
+    if id_first == 64:
         if name == "@file": return val_make_text(module_get_path())
         if name == "@line": return val_make_int(1)
         if name == "@function":
@@ -826,7 +1044,7 @@ fn eval_ident(eid: i64) -> i64:
             return val_make_text("<module>")
         if name == "@test_mode": return val_make_bool(false)
         if name == "@debug_mode": return val_make_bool(false)
-    elif id_first == "_" and name.starts_with("__builtin_"):
+    elif id_first == 95 and name.starts_with("__builtin_"):
         if name == "__builtin_file": return val_make_text(module_get_path())
         if name == "__builtin_line": return val_make_int(1)
         if name == "__builtin_function":
@@ -846,6 +1064,11 @@ fn eval_ident(eid: i64) -> i64:
         return vid
     # Check function table
     var decl_id = func_resolve_for_caller(eval_caller_file(), name)
+    if decl_id >= 0:
+        decl_id = func_star_import_pick(eval_caller_file(), name, decl_id)
+    if decl_id == FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS:
+        eval_set_error(func_star_import_message(eval_caller_file(), name))
+        return -1
     if decl_id < 0:
         decl_id = func_flat_lookup_for_caller(eval_caller_file(), name)
     if decl_id == FUNC_LOOKUP_AMBIGUOUS:
@@ -858,6 +1081,11 @@ fn eval_ident(eid: i64) -> i64:
     if forced_ok == 1:
         eval_call_cache_reset()
         var decl_id2 = func_resolve_for_caller(eval_caller_file(), name)
+        if decl_id2 >= 0:
+            decl_id2 = func_star_import_pick(eval_caller_file(), name, decl_id2)
+        if decl_id2 == FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS:
+            eval_set_error(func_star_import_message(eval_caller_file(), name))
+            return -1
         if decl_id2 < 0:
             decl_id2 = func_flat_lookup_for_caller(eval_caller_file(), name)
         if decl_id2 == FUNC_LOOKUP_AMBIGUOUS:
@@ -882,6 +1110,10 @@ fn eval_binary(eid: i64) -> i64:
         return val_make_bool(true)
     val right = eval_expr(expr_get_right(eid))
     if eval_post_call_trap_active(): return -1
+    if op == 80 or op == 81:
+        val dunder_res = eval_struct_eq_dunder(op, left, right)
+        if dunder_res != -2:
+            return dunder_res
     val result = val_binary_op(op, left, right)
     if result < 0:
         val err = ops_get_error()
@@ -1629,7 +1861,7 @@ use compiler.core.interpreter.eval_builtins.*
 use compiler.core.interpreter.eval_stmts.*
 # From eval_ops.spl
 use compiler.core.interpreter.eval_ops.*
-use compiler.core.interpreter.eval_calls.{eval_call, val_copy_if_value_struct, eval_call_cache_reset}
+use compiler.core.interpreter.eval_calls.{eval_call, val_copy_if_value_struct, eval_call_cache_reset, eval_call_stack_reset}
 
 # ===== Exports =====
 # Symbols defined in this file

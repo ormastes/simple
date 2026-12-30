@@ -1,0 +1,67 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/access.rs
+"""Reproducer guard for compiled_optional_len_wrong_value_2026-12-22.
+
+Verifies that unwrapped optional lists and text report exact lengths under
+both free len(x!) and method x!.len() forms, while compiled lowering rejects
+direct len/length calls and field accesses on T? / Option<T> receivers.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_strict_jit(body: fn() -> (text, text, i64)) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val result = body()
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    result
+
+fn _run_temp(tag: text, src: text, strict_jit: bool) -> (text, text, i64):
+    val dir = get_temp_dir() + "/opt_len_repro_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/main.spl"
+    val _ = file_write(path, src)
+    val res = if strict_jit:
+        _with_strict_jit(\: run_under_engine(path, "jit"))
+    else:
+        run_under_engine(path, "interpret")
+    val _ = dir_remove_all(dir)
+    res
+
+describe "compiled optional len/length rejection":
+    it "agrees on unwrapped len(o!) and o!.len() in interpreter and strict JIT":
+        val prog = """fn main():
+    val o: [i64]? = [1, 2, 3, 4, 5, 6, 7, 8]
+    val s: text? = Some("hello world")
+    print "olist={len(o!)}:{o!.len()} text={len(s!)}:{s!.len()}"
+"""
+        val (iout, _ierr, irc) = _run_temp("unwrap_i", prog, false)
+        val (jout, jerr, jrc) = _run_temp("unwrap_j", prog, true)
+        if jrc != 0: print "jit failed: {jerr}"
+        expect(irc).to_equal(0)
+        expect(iout.trim()).to_equal("olist=8:8 text=11:11")
+        expect(jrc).to_equal(0)
+        expect(jout.trim()).to_equal("olist=8:8 text=11:11")
+
+    it "rejects direct len(o) and o.len() on optional list under strict JIT":
+        val free_prog = """fn main():
+    val o: [i64]? = [1, 2, 3]
+    print len(o)
+"""
+        val method_prog = """fn main():
+    val o: [i64]? = [1, 2, 3]
+    print o.len()
+"""
+        val (_fout, ferr, frc) = _run_temp("bad_free", free_prog, true)
+        val (_mout, merr, mrc) = _run_temp("bad_method", method_prog, true)
+        expect(frc != 0).to_equal(true)
+        expect(ferr).to_contain("Option<..>")
+        expect(mrc != 0).to_equal(true)
+        expect(merr).to_contain("Option<..>")

@@ -1,0 +1,285 @@
+# BuildRunner Local Scheduler Pressure & History Helpers (v1)
+#
+# Pure zero-I/O helpers extracted from local_scheduler_core_v1.spl so every
+# module remains well under 800 lines:
+# - Multi-boundary CPU / RAM budget math & remaining-growth floor
+# - Bounded peak/duration learning with forced-stop lower-bound floor
+# - 5-state hysteresis pressure controller & single-victim eviction scorer
+
+use app.buildrunner.local_scheduler_types_v1.{
+    PRESSURE_NORMAL, PRESSURE_CONSTRAINED, PRESSURE_DRAIN,
+    PRESSURE_EMERGENCY, PRESSURE_RECOVERY,
+    SchedulerConfigV1, SchedulerCapacitySnapshotV1, SchedulerActionSpecV1,
+    SchedulerGrantV1, SchedulerSessionV1, SchedulerPeakHistoryEntryV1,
+    scheduler_class_defaults_v1, scheduler_history_key_v1
+}
+
+@allow(primitive_api) # reason: computes effective CPU capacity in integer milli-CPUs
+pub fn scheduler_effective_cpu_milli_v1(config: SchedulerConfigV1,
+        cap: SchedulerCapacitySnapshotV1, active_managed_cpu_milli: i64) -> i64:
+    if cap.cpus <= 0:
+        return 0
+    var base = cap.cpus * 1000
+    if cap.cpu_quota_milli > 0 and cap.cpu_quota_milli < base:
+        base = cap.cpu_quota_milli
+    if config.configured_max_jobs > 0:
+        val cfg_milli = config.configured_max_jobs * 1000
+        if cfg_milli < base:
+            base = cfg_milli
+    val reserve = if config.cpu_reserve_milli > 0: config.cpu_reserve_milli else: 0
+    val contention = if cap.external_cpu_contention_milli > 0: cap.external_cpu_contention_milli else: 0
+    var after = base - reserve - contention
+    if after < 0:
+        after = 0
+    if cap.idle_cpu_milli >= 0:
+        val active_m = if active_managed_cpu_milli > 0: active_managed_cpu_milli else: 0
+        val room = cap.idle_cpu_milli + active_m
+        if room < after:
+            after = room
+    after
+
+# Remaining expected growth in KiB for active top-level grants only.
+# Unstarted grants reserve their full estimate; started grants reserve
+# max(max(reserved, peak) - current, reserved / 4). Negative current charges full.
+@allow(primitive_api) # reason: KiB remaining-growth arithmetic
+pub fn scheduler_remaining_growth_kib_v1(grants: [SchedulerGrantV1]) -> i64:
+    var total: i64 = 0
+    for g in grants:
+        if g.parent_grant_id != "":
+            continue
+        val ceiling = if g.peak_ram_kib > g.reserved_ram_kib: g.peak_ram_kib else: g.reserved_ram_kib
+        if not g.started or g.current_ram_kib < 0:
+            total = total + ceiling
+        else:
+            val left = ceiling - g.current_ram_kib
+            val floor = g.reserved_ram_kib / 4
+            val charge = if left > floor: left else: floor
+            total = total + charge
+    total
+
+@allow(primitive_api) # reason: tightest standalone safe RAM cap across all boundaries
+pub fn scheduler_standalone_max_ram_kib_v1(config: SchedulerConfigV1,
+        cap: SchedulerCapacitySnapshotV1) -> i64:
+    var best: i64 = -1
+    if cap.mem_total_kib > 0:
+        val eff_reserve = if config.configured_reserve_kib > 0: config.configured_reserve_kib else: cap.host_reserve_kib
+        val host_max = if cap.mem_total_kib > eff_reserve: cap.mem_total_kib - eff_reserve else: 0
+        best = host_max
+    if cap.cgroup_readable and cap.cgroup_max_kib > 0:
+        if best < 0 or cap.cgroup_max_kib < best:
+            best = cap.cgroup_max_kib
+    val managed_cap = if config.managed_mem_limit_kib > 0: config.managed_mem_limit_kib else: cap.managed_mem_limit_kib
+    if managed_cap > 0:
+        if best < 0 or managed_cap < best:
+            best = managed_cap
+    if cap.commit_limit_kib > 0:
+        if best < 0 or cap.commit_limit_kib < best:
+            best = cap.commit_limit_kib
+    best
+
+@allow(primitive_api) # reason: pure learned RAM/duration estimate lookup with forced-stop floor
+pub fn scheduler_lookup_estimate_v1(history: [SchedulerPeakHistoryEntryV1],
+        action: SchedulerActionSpecV1) -> (i64, i64, bool):
+    val defs = scheduler_class_defaults_v1(action.action_class)
+    var est_ram = if action.has_estimate and action.est_ram_kib > 0: action.est_ram_kib else: defs.est_ram_kib
+    var est_dur = if action.expected_duration_ms > 0: action.expected_duration_ms else: defs.default_duration_ms
+    var has_dur = action.has_duration_evidence
+    val key = scheduler_history_key_v1(action)
+    for entry in history:
+        if entry.history_key == key:
+            if entry.sample_count > 0:
+                val learned = entry.max_peak_kib + (entry.max_peak_kib / 10)
+                if learned > est_ram:
+                    est_ram = learned
+                if entry.max_duration_ms > 0:
+                    est_dur = entry.max_duration_ms
+                    has_dur = true
+            if entry.forced_stop_floor_kib > est_ram:
+                est_ram = entry.forced_stop_floor_kib
+    (est_ram, est_dur, has_dur)
+
+@allow(primitive_api) # reason: updates bounded peak/duration history with forced-stop lower-bound floor
+pub fn scheduler_record_history_v1(history: [SchedulerPeakHistoryEntryV1],
+        max_entries: i64, action_key: text, peak_ram_kib: i64,
+        duration_ms: i64, forced_stop: bool,
+        now_ms: i64) -> [SchedulerPeakHistoryEntryV1]:
+    val eff_peak = if peak_ram_kib > 0: peak_ram_kib else: 0
+    val eff_dur = if duration_ms > 0: duration_ms else: 0
+    val bump_floor = if forced_stop and eff_peak > 0: eff_peak + (eff_peak / 4) else: 0
+    var found = false
+    var next_hist: [SchedulerPeakHistoryEntryV1] = []
+    for entry in history:
+        if entry.history_key == action_key:
+            found = true
+            val new_count = if forced_stop: entry.sample_count else: entry.sample_count + 1
+            val new_max_p = if not forced_stop and eff_peak > entry.max_peak_kib: eff_peak else: entry.max_peak_kib
+            val new_floor = if bump_floor > entry.forced_stop_floor_kib: bump_floor else: entry.forced_stop_floor_kib
+            val new_max_d = if not forced_stop and eff_dur > entry.max_duration_ms: eff_dur else: entry.max_duration_ms
+            next_hist.push(SchedulerPeakHistoryEntryV1(
+                history_key: entry.history_key,
+                sample_count: new_count,
+                max_peak_kib: new_max_p,
+                last_peak_kib: if eff_peak > 0: eff_peak else: entry.last_peak_kib,
+                forced_stop_floor_kib: new_floor,
+                last_duration_ms: if eff_dur > 0: eff_dur else: entry.last_duration_ms,
+                max_duration_ms: new_max_d,
+                updated_at_ms: now_ms
+            ))
+        else:
+            next_hist.push(entry)
+    if not found:
+        if next_hist.len() >= max_entries and max_entries > 0:
+            var trimmed: [SchedulerPeakHistoryEntryV1] = []
+            for i in 1..next_hist.len():
+                trimmed.push(next_hist[i])
+            next_hist = trimmed
+        next_hist.push(SchedulerPeakHistoryEntryV1(
+            history_key: action_key,
+            sample_count: if forced_stop: 0 else: 1,
+            max_peak_kib: if forced_stop: 0 else: eff_peak,
+            last_peak_kib: eff_peak,
+            forced_stop_floor_kib: bump_floor,
+            last_duration_ms: eff_dur,
+            max_duration_ms: if forced_stop: 0 else: eff_dur,
+            updated_at_ms: now_ms
+        ))
+    next_hist
+
+@allow(primitive_api) # reason: selects single replayable eviction victim index (-1 if none)
+pub fn scheduler_pick_eviction_victim_v1(grants: [SchedulerGrantV1], now_ms: i64) -> i64:
+    var best_idx: i64 = -1
+    var best_score: i64 = -9223372036854775800
+    for i in 0..grants.len():
+        val g = grants[i]
+        if g.parent_grant_id != "" or not g.replayable or g.cancelled or g.evict_requested:
+            continue
+        val reclaim = if g.current_ram_kib > 0: g.current_ram_kib else: g.reserved_ram_kib
+        val age_ms = if now_ms > g.granted_at_ms: now_ms - g.granted_at_ms else: 0
+        # Favor high RAM reclaim, lower critical-path priority, and lower sunk age.
+        val score = (reclaim * 4) - (g.priority * 102400) - age_ms
+        if score > best_score:
+            best_score = score
+            best_idx = i
+    best_idx
+
+# Pure 5-state pressure transition evaluator.
+# Returns (new_state, reason, next_recovery_since_ms, next_recovery_heavy_starts).
+@allow(too_many_arguments) # reason: pure transition function over explicit telemetry scalars
+@allow(primitive_api) # reason: pressure hysteresis evaluation over percentages/deltas/timestamps
+pub fn scheduler_eval_pressure_state_v1(config: SchedulerConfigV1,
+        prev_state: text, recovery_since_ms: i64,
+        recovery_heavy_starts: i64, standalone_kib: i64,
+        residual_kib: i64, psi_some_x100: i64, psi_full_x100: i64,
+        high_delta: i64, hard_event: bool, ext_cpu_high: bool,
+        has_active: bool, now_ms: i64, os_pressure_level: i64 = 0) -> (text, text, i64, i64):
+    val free_pct = if standalone_kib > 0 and residual_kib >= 0: (residual_kib * 100) / standalone_kib elif standalone_kib > 0: 0 else: 100
+    val psi_constrained = psi_some_x100 >= 0 and psi_some_x100 >= config.psi_some_constrained_x100
+    val psi_drain = psi_full_x100 >= 0 and psi_full_x100 >= config.psi_full_drain_x100
+    val psi_quiet = (psi_some_x100 < 0 or psi_some_x100 < config.psi_some_constrained_x100 / 2) and
+        (psi_full_x100 < 0 or psi_full_x100 < config.psi_full_drain_x100 / 2)
+    val emerg_floor_hit = residual_kib >= 0 and (free_pct <= config.emergency_free_pct or residual_kib <= 262144)
+
+    if os_pressure_level >= 2 and has_active and (emerg_floor_hit or prev_state == PRESSURE_DRAIN or prev_state == PRESSURE_EMERGENCY):
+        return (PRESSURE_EMERGENCY, "os_pressure_critical_emergency", -1, 0)
+    if (hard_event or emerg_floor_hit) and has_active and (prev_state == PRESSURE_DRAIN or prev_state == PRESSURE_EMERGENCY or hard_event):
+        val r = if hard_event: "cgroup_hard_event" else: "emergency_free_margin"
+        return (PRESSURE_EMERGENCY, r, -1, 0)
+    if os_pressure_level >= 2:
+        return (PRESSURE_DRAIN, "os_pressure_critical", -1, 0)
+    if free_pct < config.drain_free_pct or psi_drain or high_delta >= 2:
+        val r = if psi_drain: "psi_full_stall" elif high_delta >= 2: "repeated_cgroup_high" else: "critical_free_margin"
+        return (PRESSURE_DRAIN, r, -1, 0)
+    if os_pressure_level == 1:
+        return (PRESSURE_CONSTRAINED, "os_pressure_warning", -1, 0)
+    if free_pct < config.constrained_free_pct or psi_constrained or high_delta > 0 or ext_cpu_high:
+        val r = if psi_constrained: "psi_some_pressure" elif high_delta > 0: "cgroup_high_event" elif ext_cpu_high: "external_cpu_contention" else: "low_free_margin"
+        return (PRESSURE_CONSTRAINED, r, -1, 0)
+    if prev_state == PRESSURE_CONSTRAINED or prev_state == PRESSURE_DRAIN or prev_state == PRESSURE_EMERGENCY:
+        if free_pct >= config.recovery_free_pct and psi_quiet and high_delta == 0 and not hard_event and os_pressure_level == 0:
+            return (PRESSURE_RECOVERY, "headroom_cleared_entering_recovery", now_ms, 1)
+    elif prev_state == PRESSURE_RECOVERY:
+        if free_pct >= config.recovery_free_pct and psi_quiet and high_delta == 0 and not hard_event and os_pressure_level == 0:
+            if recovery_since_ms >= 0 and now_ms - recovery_since_ms >= config.recovery_stable_ms:
+                return (PRESSURE_NORMAL, "stable_recovery_complete", -1, 0)
+            return (PRESSURE_RECOVERY, "recovery_window_holding", recovery_since_ms, 1)
+    (prev_state, "steady", recovery_since_ms, recovery_heavy_starts)
+
+@allow(primitive_api) # reason: session index lookup (-1 when absent)
+pub fn scheduler_session_find_v1(sessions: [SchedulerSessionV1], session_id: text) -> i64:
+    for i in 0..sessions.len():
+        if sessions[i].session_id == session_id:
+            return i
+    -1
+
+@allow(primitive_api) # reason: session weight lookup
+pub fn scheduler_session_weight_v1(sessions: [SchedulerSessionV1], session_id: text) -> i64:
+    val idx = scheduler_session_find_v1(sessions, session_id)
+    if idx >= 0 and sessions[idx].weight_x100 > 0:
+        return sessions[idx].weight_x100
+    100
+
+@allow(primitive_api) # reason: session threads cap lookup
+pub fn scheduler_session_threads_cap_v1(sessions: [SchedulerSessionV1], session_id: text) -> i64:
+    val idx = scheduler_session_find_v1(sessions, session_id)
+    if idx >= 0:
+        return sessions[idx].threads_cap
+    0
+
+@allow(primitive_api) # reason: active CPU slots sum for one session
+pub fn scheduler_session_active_cpu_v1(grants: [SchedulerGrantV1], session_id: text) -> i64:
+    var total: i64 = 0
+    for g in grants:
+        if g.parent_grant_id == "" and g.session_id == session_id:
+            val eff = g.cpu_slots - g.lending_parent_cpu
+            if eff > 0:
+                total = total + eff
+    total
+
+@allow(primitive_api) # reason: active reserved RAM sum for one session
+pub fn scheduler_session_active_ram_v1(grants: [SchedulerGrantV1], session_id: text) -> i64:
+    var total: i64 = 0
+    for g in grants:
+        if g.parent_grant_id == "" and g.session_id == session_id:
+            total = total + g.reserved_ram_kib
+    total
+
+@allow(primitive_api) # reason: predicate checking cross-session output lock ownership
+pub fn scheduler_output_lock_held_v1(grants: [SchedulerGrantV1], lock_key: text, session_id: text) -> bool:
+    if lock_key == "":
+        return false
+    for g in grants:
+        if g.output_lock_key == lock_key and g.session_id != session_id:
+            return true
+    false
+
+@allow(primitive_api) # reason: grant index lookup (-1 when absent)
+pub fn scheduler_grant_index_v1(grants: [SchedulerGrantV1], grant_id: text) -> i64:
+    for i in 0..grants.len():
+        if grants[i].grant_id == grant_id:
+            return i
+    -1
+
+@allow(primitive_api) # reason: unsubdivided CPU/RAM remaining in parent grant
+pub fn scheduler_parent_remaining_budget_v1(grants: [SchedulerGrantV1], parent_grant_id: text) -> (bool, i64, i64):
+    val pidx = scheduler_grant_index_v1(grants, parent_grant_id)
+    if pidx < 0:
+        return (false, 0, 0)
+    val parent = grants[pidx]
+    var used_cpu: i64 = 0
+    var used_ram: i64 = 0
+    for g in grants:
+        if g.parent_grant_id == parent_grant_id:
+            used_cpu = used_cpu + g.cpu_slots
+            used_ram = used_ram + g.reserved_ram_kib
+    val avail_cpu = (parent.cpu_slots + parent.lending_parent_cpu) - used_cpu
+    val avail_ram = parent.reserved_ram_kib - used_ram
+    (true, if avail_cpu > 0: avail_cpu else: 0, if avail_ram > 0: avail_ram else: 0)
+
+export scheduler_effective_cpu_milli_v1, scheduler_remaining_growth_kib_v1
+export scheduler_standalone_max_ram_kib_v1, scheduler_lookup_estimate_v1
+export scheduler_record_history_v1, scheduler_pick_eviction_victim_v1
+export scheduler_eval_pressure_state_v1
+export scheduler_session_find_v1, scheduler_session_weight_v1
+export scheduler_session_threads_cap_v1, scheduler_session_active_cpu_v1
+export scheduler_session_active_ram_v1, scheduler_output_lock_held_v1
+export scheduler_grant_index_v1, scheduler_parent_remaining_budget_v1

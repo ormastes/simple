@@ -48,6 +48,35 @@ pub(crate) fn parsed_imported_module(path: &std::path::Path) -> Option<std::sync
 }
 
 impl Lowerer {
+    /// Resolve the type of an unannotated imported module global (`val`/`static`).
+    /// Matches `module_pass.rs`: scalar literals first, then the callee's
+    /// declared return type when initialized by a call (`val WORD = f()`).
+    /// Bug: seed_native_imported_untyped_val_read_as_any_2026-12-25
+    fn resolve_imported_global_init_type(&mut self, value: Option<&Expr>, preceding_items: &[Node]) -> TypeId {
+        let lit = unannotated_literal_global_type(value);
+        if lit != TypeId::ANY {
+            return lit;
+        }
+        if let Some(Expr::Call { callee, .. }) = value {
+            if let Expr::Identifier(fn_name) = callee.as_ref() {
+                for item in preceding_items {
+                    let ret_opt = match item {
+                        Node::Function(func_def) if func_def.name == *fn_name => Some(&func_def.return_type),
+                        Node::Extern(extern_fn) if extern_fn.name == *fn_name => Some(&extern_fn.return_type),
+                        _ => None,
+                    };
+                    if let Some(ret_opt) = ret_opt {
+                        let resolved = self.resolve_type_opt(ret_opt).unwrap_or(TypeId::ANY);
+                        if resolved != TypeId::ANY {
+                            return resolved;
+                        }
+                    }
+                }
+            }
+        }
+        TypeId::ANY
+    }
+
     fn record_imported_type_owner_with_key(&mut self, name: &str, key: Option<&PathBuf>) {
         if let Some(key) = key {
             self.imported_type_owners
@@ -341,7 +370,7 @@ impl Lowerer {
             .collect();
         let opt_row = params
             .iter()
-            .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+            .map(|p| Self::is_optional_param_type(p.ty.as_ref()))
             .collect();
         let trait_row = params
             .iter()
@@ -367,7 +396,7 @@ impl Lowerer {
             .collect();
         let opt_row = params
             .iter()
-            .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+            .map(|p| Self::is_optional_param_type(p.ty.as_ref()))
             .collect();
         let has_simple = params
             .iter()
@@ -401,6 +430,7 @@ impl Lowerer {
         own_consts: &super::module_lowering::ConstLiteralCensus,
         declaration_file: Option<&Path>,
     ) {
+        self.record_initializer_new(owner, methods);
         for method in methods {
             let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
                 &method.params[1..]
@@ -664,7 +694,8 @@ impl Lowerer {
                     && self.hir_types_structurally_equal(*va, *vb, visited, depth + 1)
             }
             (HirType::Function { params: pa, ret: ra }, HirType::Function { params: pb, ret: rb }) => {
-                pa.len() == pb.len()
+                self.borrowed_params_agree(a, b)
+                    && pa.len() == pb.len()
                     && pa
                         .iter()
                         .zip(pb.iter())
@@ -885,16 +916,15 @@ impl Lowerer {
                 std::mem::replace(&mut self.active_fn_generic_params, method.generic_params.clone());
             let param_types: Vec<TypeId> = user_params
                 .iter()
-                .map(|p| match &p.ty {
-                    Some(t) => {
-                        let expanded = if declared_aliases.is_empty() {
+                .map(|p| {
+                    let expanded = p.ty.as_ref().map(|t| {
+                        if declared_aliases.is_empty() {
                             t.clone()
                         } else {
                             Self::expand_declared_aliases(t, declared_aliases, 0)
-                        };
-                        self.resolve_type(&expanded).unwrap_or(TypeId::ANY)
-                    }
-                    None => TypeId::ANY,
+                        }
+                    });
+                    self.signature_param_type(expanded.as_ref())
                 })
                 .collect();
             self.active_fn_generic_params = prev_fn_generics;
@@ -947,7 +977,35 @@ impl Lowerer {
         module_path.segments.is_empty() && matches!(target, ImportTarget::Group(_) | ImportTarget::Glob)
     }
 
-    fn resolve_imported_module_path(
+    /// The file of the module that module import `recv` names, when that
+    /// module declares a struct or class called `member`.
+    pub(super) fn module_import_type_file(&mut self, recv: &str, member: &str) -> Option<PathBuf> {
+        if !self.module_import_type_names.contains_key(recv) {
+            let found = (|| {
+                let module = self.module_import_paths.get(recv)?;
+                let (resolver, current_file) = (self.module_resolver.as_ref()?, self.current_file.as_ref()?);
+                let resolved = self
+                    .resolve_imported_module_path(resolver, current_file, module, &ImportTarget::Glob)
+                    .ok()?;
+                let ast = parsed_imported_module(&resolved.path)?;
+                let names: HashSet<String> = ast
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Node::Class(c) => Some(c.name.clone()),
+                        Node::Struct(s) => Some(s.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                Some((resolved.path, names))
+            })();
+            self.module_import_type_names.insert(recv.to_string(), found);
+        }
+        let (file, names) = self.module_import_type_names.get(recv)?.as_ref()?;
+        names.contains(member).then(|| file.clone())
+    }
+
+    pub(super) fn resolve_imported_module_path(
         &self,
         resolver: &crate::module_resolver::ModuleResolver,
         current_file: &std::path::Path,
@@ -1053,6 +1111,10 @@ impl Lowerer {
     fn preregister_imported_type_placeholder(&mut self, item: &Node) {
         match item {
             Node::Class(class_def) => {
+                self.module
+                    .type_value_kinds
+                    .entry(class_def.name.clone())
+                    .or_insert(class_def.is_value_type);
                 if self.module.types.lookup(&class_def.name).is_none() {
                     self.module.types.register_named(
                         class_def.name.clone(),
@@ -1068,6 +1130,10 @@ impl Lowerer {
                 }
             }
             Node::Struct(struct_def) => {
+                self.module
+                    .type_value_kinds
+                    .entry(struct_def.name.clone())
+                    .or_insert(true);
                 if self.module.types.lookup(&struct_def.name).is_none() {
                     self.module.types.register_named(
                         struct_def.name.clone(),
@@ -1150,7 +1216,9 @@ impl Lowerer {
             Node::Bitfield(bitfield_def) => bitfield_def.name == name,
             Node::Enum(enum_def) => enum_def.name == name,
             Node::Function(func_def) => func_def.name == name,
+            Node::FunctionAlias(func_alias) => func_alias.name == name,
             Node::TypeAlias(type_alias) => type_alias.name == name,
+            Node::ClassAlias(class_alias) => class_alias.name == name,
             Node::Trait(trait_def) => trait_def.name == name,
             Node::Static(static_stmt) => static_stmt.name == name,
             Node::Const(const_stmt) => const_stmt.name == name,
@@ -1169,6 +1237,7 @@ impl Lowerer {
             Node::Bitfield(bitfield_def) => bitfield_def.name == name,
             Node::Enum(enum_def) => enum_def.name == name,
             Node::TypeAlias(type_alias) => type_alias.name == name,
+            Node::ClassAlias(class_alias) => class_alias.name == name,
             Node::Trait(trait_def) => trait_def.name == name,
             _ => false,
         }
@@ -1177,6 +1246,7 @@ impl Lowerer {
     fn item_defines_callable_symbol(item: &Node, name: &str) -> bool {
         match item {
             Node::Function(func_def) => func_def.name == name,
+            Node::FunctionAlias(func_alias) => func_alias.name == name,
             Node::Extern(extern_fn) => extern_fn.name == name,
             Node::ExportUseStmt(export_use) => Self::import_target_exports_name(&export_use.target, name),
             Node::InternalExportDecl(decl) => decl.symbols.iter().any(|sym| sym == name),
@@ -1278,6 +1348,8 @@ impl Lowerer {
                     // (79 such symbols from builtin_blocks_helpers'
                     // `JsonValue as BlockJsonValue` in the core-C Stage 2 link).
                     if self.dependency_import_depth == 0 {
+                        self.direct_type_aliases
+                            .insert(alias_name.clone(), (original_name.clone(), type_id));
                         self.globals.insert(alias_name.clone(), type_id);
                     }
                 }
@@ -1342,6 +1414,32 @@ impl Lowerer {
                         Some((type_row, opt_row, trait_row))
                     })?
                 });
+                let project_borrowed = self
+                    .qualified_import_functions
+                    .as_ref()
+                    .and_then(|m| m.get(&alias_name))
+                    .and_then(|target| {
+                        self.project_borrowed_params
+                            .as_ref()
+                            .and_then(|p| p.functions.get(target))
+                    })
+                    .cloned();
+                let borrowed = project_borrowed.or_else(|| {
+                    items.iter().find_map(|item| match item {
+                        Node::Function(f) if f.name == original_name => {
+                            Some(Self::borrowed_param_row(&f.params, &f.generic_params))
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(row) = borrowed.or_else(|| self.fn_param_borrowed.get(&original_name).cloned()) {
+                    if !self.own_declared_function_names.contains(&alias_name) {
+                        self.fn_param_borrowed.insert(alias_name.clone(), row.clone());
+                    }
+                    if let Some(target) = self.qualified_import_functions.as_ref().and_then(|m| m.get(&alias_name)) {
+                        self.fn_param_borrowed.insert(target.clone(), row);
+                    }
+                }
                 if let Some((type_row, opt_row, trait_row)) = resolved_rows {
                     if !self.own_declared_function_names.contains(&alias_name) {
                         self.merge_fn_param_signature_rows(alias_name.clone(), &type_row, &opt_row, &trait_row);
@@ -1355,12 +1453,32 @@ impl Lowerer {
                         self.merge_fn_param_signature_rows(target, &type_row, &opt_row, &trait_row);
                     }
                 }
+                if is_callable && !self.own_declared_function_names.contains(&alias_name) {
+                    if let Some(target) = self
+                        .qualified_import_functions
+                        .as_ref()
+                        .and_then(|m| m.get(&alias_name))
+                        .cloned()
+                    {
+                        self.record_imported_readonly_params(&alias_name, &target);
+                    } else {
+                        self.poison_imported_readonly_params(&alias_name);
+                    }
+                }
                 self.record_generic_identity_param_alias(&original_name, &alias_name);
                 if self.extern_fn_names.contains(&original_name) {
                     self.extern_fn_names.insert(alias_name.clone());
                 }
+                if self.erased_runtime_value_fns.contains(&original_name)
+                    || super::module_lowering::is_erased_runtime_value_extern(&original_name)
+                {
+                    self.erased_runtime_value_fns.insert(alias_name.clone());
+                }
                 if self.pure_functions.contains(&original_name) {
-                    self.pure_functions.insert(alias_name);
+                    self.pure_functions.insert(alias_name.clone());
+                }
+                if self.immutable_globals.contains(&original_name) {
+                    self.immutable_globals.insert(alias_name);
                 }
             }
         }
@@ -1435,7 +1553,7 @@ impl Lowerer {
             let found = self
                 .enum_loads
                 .get(import_key)
-                .and_then(|loads| loads.iter().rev().find(|(loaded, _, _)| *loaded == name))
+                .and_then(|loads| loads.iter().rev().find(|(loaded, ..)| *loaded == name))
                 .map(|(_, ty, file)| (ty.clone(), file.clone()));
             if let Some((ty, file)) = found {
                 self.module.types.update_named(name.clone(), ty);
@@ -1470,7 +1588,7 @@ impl Lowerer {
         let trait_names = Self::collect_trait_names(items);
         let declared_aliases = Self::declared_type_aliases(items);
         // Intra-file Pass 1: Full registration of imported symbols with field resolution
-        for item in items {
+        for (item_idx, item) in items.iter().enumerate() {
             match item {
                 Node::Class(class_def) => {
                     if self.should_import_symbol(&class_def.name, target) {
@@ -1508,6 +1626,7 @@ impl Lowerer {
                 Node::Enum(enum_def) => {
                     if self.should_import_symbol(&enum_def.name, target) && self.claim_imported_enum_name(&enum_def.name, declaration_file) {
                         self.record_imported_method_names(&enum_def.name, &enum_def.methods, items, &own_consts, Some(declaration_file));
+                        self.record_enum_payload_field_names(enum_def);
                         let variants = enum_def
                             .variants
                             .iter()
@@ -1530,7 +1649,9 @@ impl Lowerer {
                             is_generic_template: enum_def.is_generic_template,
                             type_bindings: std::collections::HashMap::new(),
                         };
-                        self.module.types.update_named(enum_def.name.clone(), enum_type.clone());
+                        let updated_enum_id = self.module.types.update_named(enum_def.name.clone(), enum_type.clone());
+                        let int_values = crate::hir::compute_enum_variant_int_values(&enum_def.variants);
+                        self.module.types.set_enum_variant_int_values(updated_enum_id, int_values);
                         self.record_loaded_enum(&enum_def.name, enum_type, declaration_file);
                         // Enum BODY methods: mirror the `Node::Impl` branch
                         // below for return types only. Without this an
@@ -1592,6 +1713,41 @@ impl Lowerer {
                             &declared_aliases,
                         );
                         imported_count += 1;
+                    } else if !struct_def.is_generic_template {
+                        // Unimported value struct referenced by an imported function
+                        // signature (`use m.{pair}` without `Pair`): populate the
+                        // placeholder's field layout in `self.module.types` without
+                        // exposing `Pair` in `self.globals`, so MIR `copy_if_value_type`
+                        // knows its byte size and nested value fields.
+                        let is_empty_placeholder = self
+                            .module
+                            .types
+                            .lookup(&struct_def.name)
+                            .and_then(|tid| self.module.types.get(tid))
+                            .is_some_and(|t| matches!(t, HirType::Struct { fields, .. } if fields.is_empty()));
+                        if is_empty_placeholder {
+                            let mut scoped_fields = struct_def.fields.clone();
+                            if !declared_aliases.is_empty() {
+                                Self::expand_field_aliases(&mut scoped_fields, &declared_aliases);
+                            }
+                            let resolved_fields: Vec<(String, TypeId)> = scoped_fields
+                                .iter()
+                                .map(|f| (f.name.clone(), self.resolve_type(&f.ty).unwrap_or(TypeId::ANY)))
+                                .collect();
+                            if !resolved_fields.is_empty() {
+                                self.module.types.update_named(
+                                    struct_def.name.clone(),
+                                    HirType::Struct {
+                                        name: struct_def.name.clone(),
+                                        fields: resolved_fields,
+                                        has_snapshot: struct_def.attributes.iter().any(|a| a.name == "snapshot"),
+                                        generic_params: struct_def.generic_params.clone(),
+                                        is_generic_template: false,
+                                        type_bindings: std::collections::HashMap::new(),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
                 Node::Bitfield(bitfield_def) => {
@@ -1603,6 +1759,9 @@ impl Lowerer {
                 }
                 Node::Function(func_def) => {
                     if self.should_import_symbol(&func_def.name, target) {
+                        if super::module_lowering::is_erased_runtime_value_wrapper(func_def) {
+                            self.erased_runtime_value_fns.insert(func_def.name.clone());
+                        }
                         // A default naming a scalar-literal `const`/`val` in the
                         // callee's module scope (declared locally or imported via
                         // `use`/`export use`) is recorded as that literal; any
@@ -1709,10 +1868,7 @@ impl Lowerer {
                         let params: Vec<TypeId> = func_def
                             .params
                             .iter()
-                            .map(|p| match &p.ty {
-                                Some(t) => self.resolve_type(t).unwrap_or(TypeId::ANY),
-                                None => TypeId::ANY,
-                            })
+                            .map(|p| self.signature_param_type(p.ty.as_ref()))
                             .collect();
                         // UFCS row (`recv.f(args)` -> `f(recv, args)`), same gates
                         // as a same-module function, plus a first parameter that
@@ -1735,19 +1891,39 @@ impl Lowerer {
                             })
                             .or_insert(ufcs_sig);
                         let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
+                        let mangled_for_borrowed = (self.dependency_import_depth == 0)
+                            .then(|| {
+                                self.qualified_import_functions
+                                    .as_ref()
+                                    .and_then(|functions| functions.get(&func_def.name))
+                                    .cloned()
+                            })
+                            .flatten();
+                        let imported_borrowed = mangled_for_borrowed
+                            .as_ref()
+                            .and_then(|mangled| {
+                                self.project_borrowed_params
+                                    .as_ref()
+                                    .and_then(|p| p.functions.get(mangled))
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| Self::borrowed_param_row(&func_def.params, &func_def.generic_params));
+                        if imported_borrowed.iter().any(Option::is_some) {
+                            self.fn_type_borrowed_params.insert(fn_ty, imported_borrowed.clone());
+                        }
                         self.imported_function_value_types.insert(func_def.name.clone(), fn_ty);
                         if !self.own_declared_function_names.contains(&func_def.name) {
                             let (type_row, opt_row, trait_row) =
                                 Self::imported_param_rows_with_traits(&func_def.params, &trait_names);
                             self.merge_fn_param_signature_rows(func_def.name.clone(), &type_row, &opt_row, &trait_row);
+                            self.fn_param_borrowed.insert(func_def.name.clone(), imported_borrowed.clone());
                             if self.dependency_import_depth == 0 {
-                                if let Some(mangled) = self
-                                    .qualified_import_functions
-                                    .as_ref()
-                                    .and_then(|functions| functions.get(&func_def.name))
-                                    .cloned()
-                                {
+                                if let Some(mangled) = mangled_for_borrowed {
+                                    self.record_imported_readonly_params(&func_def.name, &mangled);
+                                    self.fn_param_borrowed.insert(mangled.clone(), imported_borrowed);
                                     self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                                } else {
+                                    self.poison_imported_readonly_params(&func_def.name);
                                 }
                             }
                         }
@@ -1763,10 +1939,32 @@ impl Lowerer {
                         imported_count += 1;
                     }
                 }
+                Node::ClassAlias(class_alias) => {
+                    if self.should_import_symbol(&class_alias.name, target) {
+                        self.register_type_alias_mapping(class_alias.name.clone(), class_alias.target.clone());
+                        let alias_ty = class_alias
+                            .target_type
+                            .clone()
+                            .unwrap_or_else(|| simple_parser::ast::Type::Simple(class_alias.target.clone()));
+                        if let Ok(base_type) = self.resolve_type(&alias_ty) {
+                            if base_type != TypeId::ANY {
+                                self.module.types.register_alias(class_alias.name.clone(), base_type);
+                            }
+                        }
+                        imported_count += 1;
+                    }
+                }
+                Node::FunctionAlias(func_alias) => {
+                    if self.should_import_symbol(&func_alias.name, target) {
+                        self.register_function_alias(func_alias.name.clone(), func_alias.target.clone());
+                        imported_count += 1;
+                    }
+                }
                 Node::Trait(trait_def) => {
                     if self.should_import_symbol(&trait_def.name, target) {
                         self.register_trait_in_file(trait_def, Some(declaration_file))?;
                         self.record_imported_method_defaults(&trait_def.name, &trait_def.methods, items, &own_consts, Some(declaration_file));
+                        self.record_trait_defaulted_methods(&trait_def.methods);
                         imported_count += 1;
                     }
                 }
@@ -1775,7 +1973,7 @@ impl Lowerer {
                         let ty = if let Some(ref t) = static_stmt.ty {
                             self.resolve_type(t).unwrap_or(TypeId::ANY)
                         } else {
-                            unannotated_literal_global_type(Some(&static_stmt.value))
+                            self.resolve_imported_global_init_type(Some(&static_stmt.value), &items[..item_idx])
                         };
                         self.globals.insert(static_stmt.name.clone(), ty);
                         imported_count += 1;
@@ -1796,6 +1994,21 @@ impl Lowerer {
                             TypeId::ANY
                         };
                         self.globals.insert(const_stmt.name.clone(), ty);
+                        self.immutable_globals.insert(const_stmt.name.clone());
+                        imported_count += 1;
+                    }
+                }
+                Node::Static(static_stmt) => {
+                    if self.should_import_symbol(&static_stmt.name, target) {
+                        let ty = if let Some(ref t) = static_stmt.ty {
+                            self.resolve_type(t).unwrap_or(TypeId::ANY)
+                        } else {
+                            self.resolve_imported_global_init_type(Some(&static_stmt.value), &items[..item_idx])
+                        };
+                        self.globals.insert(static_stmt.name.clone(), ty);
+                        if matches!(static_stmt.mutability, simple_parser::ast::Mutability::Immutable) {
+                            self.immutable_globals.insert(static_stmt.name.clone());
+                        }
                         imported_count += 1;
                     }
                 }
@@ -1808,8 +2021,11 @@ impl Lowerer {
                             } else if let Some(t) = Self::extract_pattern_type(&let_stmt.pattern) {
                                 self.resolve_type(t).unwrap_or(TypeId::ANY)
                             } else {
-                                unannotated_literal_global_type(let_stmt.value.as_ref())
+                                self.resolve_imported_global_init_type(let_stmt.value.as_ref(), &items[..item_idx])
                             };
+                            if matches!(let_stmt.mutability, simple_parser::ast::Mutability::Immutable) {
+                                self.immutable_globals.insert(n.clone());
+                            }
                             self.globals.insert(n, ty);
                             imported_count += 1;
                         }
@@ -2032,6 +2248,7 @@ impl Lowerer {
                             }
                         }
                         Node::Enum(enum_def) if enum_def.name == *name => {
+                            self.record_enum_payload_field_names(enum_def);
                             let variants = enum_def
                                 .variants
                                 .iter()
@@ -2045,7 +2262,7 @@ impl Lowerer {
                                     (v.name.clone(), fields)
                                 })
                                 .collect();
-                            self.module.types.update_named(
+                            let updated_enum_id = self.module.types.update_named(
                                 enum_def.name.clone(),
                                 HirType::Enum {
                                     name: enum_def.name.clone(),
@@ -2055,6 +2272,8 @@ impl Lowerer {
                                     type_bindings: std::collections::HashMap::new(),
                                 },
                             );
+                            let int_values = crate::hir::compute_enum_variant_int_values(&enum_def.variants);
+                            self.module.types.set_enum_variant_int_values(updated_enum_id, int_values);
                             // Same as the direct-import branch above: a
                             // transitively registered enum keeps its body
                             // methods' return types too.
@@ -2351,6 +2570,15 @@ impl Lowerer {
         for item in items {
             match item {
                 Node::UseStmt(use_stmt) => {
+                    if let ImportTarget::Single(name) | ImportTarget::Aliased { name, .. } = &use_stmt.target {
+                        let exposed = match &use_stmt.target {
+                            ImportTarget::Aliased { alias, .. } => alias,
+                            _ => name,
+                        };
+                        if let Some(module) = Self::resolve_import_target_module_path(&use_stmt.path, &use_stmt.target) {
+                            self.module_import_paths.insert(exposed.clone(), module);
+                        }
+                    }
                     let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
                 }
                 Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
@@ -2371,8 +2599,29 @@ impl Lowerer {
                 _ => {}
             }
         }
+        self.reassert_direct_type_aliases();
 
         Ok(())
+    }
+
+    /// Loading imports shares one bare-name type table between the module being
+    /// lowered and its dependencies, so a dependency's own `class Core` rebinds
+    /// a `use m.{Shared as Core}` made here. The module's own `use` decides
+    /// what the name means in its body.
+    fn reassert_direct_type_aliases(&mut self) {
+        let mut aliases: Vec<_> = self.direct_type_aliases.iter().map(|(a, (o, t))| (a.clone(), o.clone(), *t)).collect();
+        aliases.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (alias, original, type_id) in aliases {
+            let mapped = self.resolve_type_alias(&alias) == Some(original.as_str());
+            if mapped && self.module.types.lookup(&alias) == Some(type_id) {
+                continue;
+            }
+            self.module.types.register_alias(alias.clone(), type_id);
+            self.globals.insert(alias.clone(), type_id);
+            if !mapped {
+                self.register_type_alias_mapping(alias, original);
+            }
+        }
     }
 
     fn load_imported_types_with_private_externs(
@@ -2441,16 +2690,18 @@ impl Lowerer {
             // aliases private. A load on behalf of the module being lowered
             // (its own `use`, or a facade re-export it requested) must still
             // bind them. Idempotent when the cached load already did.
-            if self.dependency_import_depth == 0 {
-                let mut aliases = Vec::new();
-                Self::aliased_import_pairs(target, &mut aliases);
+            if self.dependency_import_depth == 0 || self.qualified_import_functions.is_some() {
                 if let Some(imported_module) = parsed_imported_module(&resolved.path) {
-                    if !aliases.is_empty() {
-                        let previous_selection = std::mem::replace(&mut self.private_extern_selection, private_selection);
-                        self.materialize_import_aliases(&imported_module.items, target, &resolved.path);
-                        self.private_extern_selection = previous_selection;
+                    if self.dependency_import_depth == 0 {
+                        let mut aliases = Vec::new();
+                        Self::aliased_import_pairs(target, &mut aliases);
+                        if !aliases.is_empty() {
+                            let previous_selection = std::mem::replace(&mut self.private_extern_selection, private_selection);
+                            self.materialize_import_aliases(&imported_module.items, target, &resolved.path);
+                            self.private_extern_selection = previous_selection;
+                        }
                     }
-                    self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path);
+                    self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path, &resolved.path);
                 }
             }
             return Ok(());
@@ -2577,8 +2828,8 @@ impl Lowerer {
                     }
                 }
             }
-            if self.dependency_import_depth == 0 {
-                self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path);
+            if self.dependency_import_depth == 0 || self.qualified_import_functions.is_some() {
+                self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path, &resolved.path);
             }
 
             if imported_count == 0 && resolved.path.file_name().is_some_and(|name| name == "__init__.spl") {
@@ -2622,25 +2873,71 @@ impl Lowerer {
         items: &[Node],
         target: &ImportTarget,
         module_path: &ModulePath,
+        declaration_file: &Path,
     ) {
-        let prefix = module_path.segments.join(".");
+        let effective_path = Self::resolve_import_target_module_path(module_path, target).filter(|candidate| {
+            declaration_file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| candidate.segments.last().map(String::as_str) == Some(stem))
+        });
+        let path_segments: &[String] = effective_path
+            .as_ref()
+            .map(|p| p.segments.as_slice())
+            .unwrap_or(&module_path.segments);
+        let prefix = path_segments.join(".");
+        let mangled_prefix = path_segments.join("__");
+        let mut aliases = Vec::new();
+        Self::aliased_import_pairs(target, &mut aliases);
+        let mut own_consts: Option<super::module_lowering::ConstLiteralCensus> = None;
         for item in items {
             let Node::Function(f) = item else { continue };
-            let direct_import = self.should_import_symbol(&f.name, target);
+            let direct_import = self.dependency_import_depth == 0 && self.should_import_symbol(&f.name, target);
             let qualified = (!prefix.is_empty()).then(|| format!("{}.{}", prefix, f.name));
-            let short_qualified = module_path
-                .segments
+            let short_qualified = path_segments
                 .last()
                 .map(|short| format!("{}.{}", short, f.name));
-            let qualified_mapped = self.qualified_import_functions.as_ref().is_some_and(|functions| {
-                qualified.as_ref().is_some_and(|q| functions.contains_key(q))
-                    || short_qualified.as_ref().is_some_and(|sq| functions.contains_key(sq))
+            let alias_qualified: Vec<String> = aliases
+                .iter()
+                .map(|(_, alias)| format!("{}.{}", alias, f.name))
+                .collect();
+            let mangled_by_path = (!mangled_prefix.is_empty()).then(|| format!("{}__{}", mangled_prefix, f.name));
+            let mangled_by_path_mapped = self.qualified_import_functions.as_ref().is_some_and(|functions| {
+                mangled_by_path
+                    .as_ref()
+                    .is_some_and(|mp| functions.values().any(|v| v == mp))
             });
+            let primary_mangled: Option<String> = self
+                .qualified_import_functions
+                .as_ref()
+                .and_then(|functions| qualified.as_ref().and_then(|q| functions.get(q)).cloned())
+                .or_else(|| mangled_by_path_mapped.then(|| mangled_by_path.clone()).flatten());
+            let key_conflicts_with_other_module = |mangled: Option<&String>| -> bool {
+                match (primary_mangled.as_ref(), mangled) {
+                    (Some(pm), Some(m)) => pm != m,
+                    _ => false,
+                }
+            };
+            let qualified_mapped = mangled_by_path_mapped
+                || self.qualified_import_functions.as_ref().is_some_and(|functions| {
+                    qualified.as_ref().is_some_and(|q| functions.contains_key(q))
+                        || short_qualified.as_ref().is_some_and(|sq| {
+                            functions
+                                .get(sq)
+                                .is_some_and(|m| !key_conflicts_with_other_module(Some(m)))
+                        })
+                        || alias_qualified.iter().any(|aq| {
+                            functions
+                                .get(aq)
+                                .is_some_and(|m| !key_conflicts_with_other_module(Some(m)))
+                        })
+                });
             if !direct_import && !qualified_mapped {
                 continue;
             }
             let (type_row, opt_row, trait_row) =
                 Self::imported_param_rows_with_traits(&f.params, &Self::collect_trait_names(items));
+            let mut param_keys: Vec<String> = Vec::new();
             if direct_import && !self.own_declared_function_names.contains(&f.name) {
                 if let Some(mangled) = self
                     .qualified_import_functions
@@ -2648,30 +2945,86 @@ impl Lowerer {
                     .and_then(|functions| functions.get(&f.name))
                     .cloned()
                 {
-                    self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                    if !key_conflicts_with_other_module(Some(&mangled)) {
+                        self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                        param_keys.push(mangled);
+                    }
                 }
             }
-            if let Some(q) = qualified {
-                self.merge_fn_param_signature_rows(q.clone(), &type_row, &opt_row, &trait_row);
-                if let Some(mangled) = self
+            if let Some(q) = qualified.clone() {
+                let q_mangled = self
                     .qualified_import_functions
                     .as_ref()
                     .and_then(|functions| functions.get(&q))
-                    .cloned()
-                {
-                    self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
-                }
-                if let Some(short_key) = short_qualified.filter(|sq| sq != &q) {
-                    self.merge_fn_param_signature_rows(short_key.clone(), &type_row, &opt_row, &trait_row);
-                    if let Some(mangled) = self
-                        .qualified_import_functions
-                        .as_ref()
-                        .and_then(|functions| functions.get(&short_key))
-                        .cloned()
-                    {
-                        self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                    .cloned();
+                if !key_conflicts_with_other_module(q_mangled.as_ref()) {
+                    self.merge_fn_param_signature_rows(q.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(q.clone());
+                    if let Some(mangled) = q_mangled {
+                        self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                        param_keys.push(mangled);
                     }
                 }
+            }
+            if let Some(short_key) = short_qualified.filter(|sq| qualified.as_deref() != Some(sq.as_str())) {
+                let short_mangled = self
+                    .qualified_import_functions
+                    .as_ref()
+                    .and_then(|functions| functions.get(&short_key))
+                    .cloned();
+                let dep_safe = self.dependency_import_depth == 0
+                    || (primary_mangled.is_some() && short_mangled == primary_mangled);
+                if dep_safe && !key_conflicts_with_other_module(short_mangled.as_ref()) {
+                    self.merge_fn_param_signature_rows(short_key.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(short_key.clone());
+                    if let Some(mangled) = short_mangled {
+                        self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                        param_keys.push(mangled);
+                    }
+                }
+            }
+            for aq in alias_qualified {
+                let aq_mangled = self
+                    .qualified_import_functions
+                    .as_ref()
+                    .and_then(|functions| functions.get(&aq))
+                    .cloned();
+                let dep_safe = self.dependency_import_depth == 0
+                    || (primary_mangled.is_some() && aq_mangled == primary_mangled);
+                if dep_safe && !key_conflicts_with_other_module(aq_mangled.as_ref()) {
+                    self.merge_fn_param_signature_rows(aq.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(aq.clone());
+                    if let Some(mangled) = aq_mangled {
+                        self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                        param_keys.push(mangled);
+                    }
+                }
+            }
+            if mangled_by_path_mapped {
+                if let Some(mp) = mangled_by_path {
+                    self.merge_fn_param_signature_rows(mp.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(mp);
+                }
+            }
+            let census = own_consts.get_or_insert_with(|| super::module_lowering::const_literal_census(items));
+            let defaults = self.resolve_imported_call_site_defaults(
+                items,
+                census,
+                Some(declaration_file),
+                &f.params,
+            );
+            let names: Vec<String> = if f.params.iter().any(|p| p.variadic) {
+                Vec::new()
+            } else {
+                f.params.iter().map(|p| p.name.clone()).collect()
+            };
+            for key in param_keys {
+                self.fn_param_defaults
+                    .entry(key.clone())
+                    .or_insert_with(|| defaults.clone());
+                self.fn_param_names
+                    .entry(key)
+                    .or_insert_with(|| names.clone());
             }
         }
     }
@@ -3558,6 +3911,112 @@ fn available(backend: SelectedBackend) -> bool:
         assert_eq!(global_type("ENABLED"), TypeId::BOOL);
         assert_eq!(global_type("LABEL"), TypeId::STRING);
         assert_eq!(global_type("STATIC_CAP"), TypeId::I64);
+    }
+
+    /// Bug: seed_native_imported_untyped_val_read_as_any_2026-12-25
+    /// An unannotated `val WORD = f()` must keep `f`'s declared scalar return
+    /// type in an importer even when `f` itself is not imported.
+    #[test]
+    fn imported_unannotated_call_val_keeps_callee_return_type() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        fs::write(
+            src.join("vals.spl"),
+            "fn make_word() -> i64:\n    7\n\nfn make_flag() -> bool:\n    true\n\nval WORD = make_word()\nval FLAG = make_flag()\nstatic STAT_WORD = make_word()\n",
+        )
+        .unwrap();
+        let main_path = src.join("main.spl");
+        fs::write(
+            &main_path,
+            "use vals.{WORD, FLAG, STAT_WORD}\nfn read_word() -> i64:\n    WORD + 2\n",
+        )
+        .unwrap();
+
+        let source = crate::read_trace::rts(file!(), line!(), &main_path).unwrap();
+        let ast = Parser::new(&source).parse().expect("parse failed");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src.clone());
+        let lowered = Lowerer::with_module_resolver(resolver, main_path)
+            .lower_module(&ast)
+            .expect("HIR lowering should succeed");
+
+        let global_type = |wanted: &str| {
+            lowered
+                .globals
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map(|(_, ty)| *ty)
+                .unwrap_or_else(|| panic!("missing imported global {wanted}"))
+        };
+        let vals_src = fs::read_to_string(src.join("vals.spl")).unwrap();
+        let vals_ast = Parser::new(&vals_src).parse().expect("parse vals failed");
+        let producer = Lowerer::new()
+            .lower_module(&vals_ast)
+            .expect("producer HIR lowering should succeed");
+        let producer_type = |wanted: &str| {
+            producer
+                .globals
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map(|(_, ty)| *ty)
+                .unwrap_or_else(|| panic!("missing producer global {wanted}"))
+        };
+        assert_eq!(producer_type("WORD"), TypeId::I64);
+        assert_eq!(producer_type("FLAG"), TypeId::BOOL);
+        assert_eq!(producer_type("STAT_WORD"), TypeId::I64);
+        assert_eq!(global_type("WORD"), producer_type("WORD"));
+        assert_eq!(global_type("FLAG"), producer_type("FLAG"));
+        assert_eq!(global_type("STAT_WORD"), producer_type("STAT_WORD"));
+    }
+
+    #[test]
+    fn imported_unannotated_call_val_stays_any_for_forward_or_shadowed_callee() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        fs::write(
+            src.join("vals.spl"),
+            "val FORWARD = later_fn()\nstatic STATIC_FORWARD = later_fn()\n\nfn later_fn() -> i64:\n    9\n",
+        )
+        .unwrap();
+        let main_path = src.join("main.spl");
+        fs::write(
+            &main_path,
+            "fn later_fn() -> bool:\n    false\n\nuse vals.{FORWARD, STATIC_FORWARD}\n",
+        )
+        .unwrap();
+
+        let vals_src = fs::read_to_string(src.join("vals.spl")).unwrap();
+        let vals_ast = Parser::new(&vals_src).parse().expect("parse vals failed");
+        let producer = Lowerer::new()
+            .lower_module(&vals_ast)
+            .expect("producer HIR lowering should succeed");
+        let producer_type = |wanted: &str| {
+            producer
+                .globals
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map(|(_, ty)| *ty)
+                .unwrap_or_else(|| panic!("missing producer global {wanted}"))
+        };
+        assert_eq!(producer_type("FORWARD"), TypeId::ANY);
+        assert_eq!(producer_type("STATIC_FORWARD"), TypeId::ANY);
+
+        let source = crate::read_trace::rts(file!(), line!(), &main_path).unwrap();
+        let ast = Parser::new(&source).parse().expect("parse failed");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src);
+        let lowered = Lowerer::with_module_resolver(resolver, main_path)
+            .lower_module(&ast)
+            .expect("HIR lowering should succeed");
+
+        let global_type = |wanted: &str| {
+            lowered
+                .globals
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map(|(_, ty)| *ty)
+                .unwrap_or_else(|| panic!("missing imported global {wanted}"))
+        };
+        assert_eq!(global_type("FORWARD"), TypeId::ANY);
+        assert_eq!(global_type("STATIC_FORWARD"), TypeId::ANY);
     }
 
     #[test]

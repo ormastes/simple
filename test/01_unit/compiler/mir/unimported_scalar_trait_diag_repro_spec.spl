@@ -1,0 +1,93 @@
+# @req REQ-SSPEC-COMPILER
+"""
+Reproducer for native_named_spec_import_misses_matcher_trait_2026-12-24:
+When a consumer imports a function from a module (e.g. `use meter.{make}` or
+`use std.spec.{describe, it, expect}`) without importing the scalar trait
+(e.g. `Meter` or `ExpectScalarMatcher`), MIR diagnostic lookup must produce
+the Decision A wording naming the missing trait and `use` line.
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind, SymbolTable}
+use compiler.hir.hir_definitions.{HirImpl, HirModule}
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.mir._MirLowering.provider_metadata.{mir_unimported_scalar_trait_error_from_providers_v1}
+
+fn make_scalar_trait_provider(
+    mod_name: text,
+    trait_name: text,
+    trait_vis: Visibility,
+    scalar_kind: HirTypeKind,
+    method_name: text
+) -> HirModule:
+    val symbols = SymbolTable.new()
+    val trait_sym = symbols.define(trait_name, SymbolKind.Trait, None,
+        Span.empty(), trait_vis, false, Some(mod_name))
+    val fn_sym = symbols.define(method_name, SymbolKind.Function, None,
+        Span.empty(), Visibility.Public, false, Some(mod_name))
+    val trait_ty = HirType(kind: HirTypeKind.Named(trait_sym, []), span: Span.empty())
+    val recv_ty = HirType(kind: scalar_kind, span: Span.empty())
+    var methods: Dict<text, SymbolId> = {}
+    methods[method_name] = fn_sym
+    val impl_def = HirImpl(
+        type_: recv_ty,
+        trait_: trait_ty,
+        type_params: [],
+        methods: methods,
+        span: Span.empty(),
+        has_trait_: true
+    )
+    HirModule(
+        name: mod_name,
+        path: mod_name + ".spl",
+        imports: [],
+        exports: [],
+        symbols: symbols,
+        functions: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [impl_def],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: []
+    )
+
+describe "unimported scalar trait diagnostic (reproducer)":
+    it "names the missing Meter trait and import line for meter.spl":
+        val provider = make_scalar_trait_provider(
+            "meter", "Meter", Visibility.Public, HirTypeKind.Int(64, true), "doubled")
+        val consumer_symbols = SymbolTable.new()
+        val _imported_make = consumer_symbols.define("make", SymbolKind.Function, None,
+            Span.empty(), Visibility.Public, false, Some("meter"))
+        val recv_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val diag = mir_unimported_scalar_trait_error_from_providers_v1(
+            consumer_symbols, "main", [provider], recv_ty, "doubled")
+        val expected = "no method `doubled` on `i64` in this module\n" +
+            "  note: trait `Meter` of module `meter` gives `i64` a method `doubled`, but `Meter` is not imported here\n" +
+            "  help: add `use meter." + r"{" + "Meter" + r"}` (or `use meter.*`)"
+        expect(diag).to_equal(expected)
+
+    it "names ExpectScalarMatcher when a spec imports only std.spec.{describe, it, expect}":
+        val spec_provider = make_scalar_trait_provider(
+            "std.spec", "ExpectScalarMatcher", Visibility.Public, HirTypeKind.Int(64, true), "to_equal")
+        val consumer_symbols = SymbolTable.new()
+        val _d = consumer_symbols.define("describe", SymbolKind.Function, None,
+            Span.empty(), Visibility.Public, false, Some("std.spec"))
+        val _i = consumer_symbols.define("it", SymbolKind.Function, None,
+            Span.empty(), Visibility.Public, false, Some("std.spec"))
+        val _e = consumer_symbols.define("expect", SymbolKind.Function, None,
+            Span.empty(), Visibility.Public, false, Some("std.spec"))
+        val recv_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val diag = mir_unimported_scalar_trait_error_from_providers_v1(
+            consumer_symbols, "my_spec", [spec_provider], recv_ty, "to_equal")
+        expect(diag).to_contain("no method `to_equal` on `i64` in this module")
+        expect(diag).to_contain("trait `ExpectScalarMatcher` of module `std.spec` gives `i64` a method `to_equal`, but `ExpectScalarMatcher` is not imported here")
+        expect(diag).to_contain("help: add `use std.spec." + r"{" + "ExpectScalarMatcher" + r"}` (or `use std.spec.*`)")

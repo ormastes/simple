@@ -103,12 +103,7 @@ fn channel_new_with_capacity(capacity: usize) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeChannel;
-        if ptr.is_null() {
-            // Clean up on allocation failure
-            drop(Box::from_raw(state));
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("channel", layout) as *mut RuntimeChannel;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Channel, size as u32);
         (*ptr).state = state;
@@ -148,6 +143,7 @@ fn channel_state(value: RuntimeValue) -> Option<(Arc<RuntimeChannelState>, u64)>
 /// - `0` (`CHANNEL_SEND_CLOSED`): closed, disconnected, or invalid channel handle
 /// - `3` (`CHANNEL_SEND_UNSUPPORTED_TRANSFER`): non-transferable value refused before enqueue
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_channel_send_checked(channel: RuntimeValue, value: RuntimeValue) -> i64 {
     let Some((state, _)) = channel_state(channel) else {
         return CHANNEL_SEND_CLOSED;

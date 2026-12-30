@@ -1,8 +1,6 @@
 # Stage 4 full CLI cannot be linked: 579 codegen-emitted runtime symbols have no definition (2026-09-01)
 
-Status: **OPEN**. This is the terminal blocker for the arm64 WM+Vulkan
-pixel-evidence lane, and it is not arm64-specific — it is the host x86_64
-full CLI.
+Status: CLOSED (P3) — 2026-12-22: Stage-4 `p4/essentials/simple_cli` (`core-c-bootstrap`, 1,632 objects) passes `check-no-unresolved-runtime-symbols.shs` (`0 unresolved`) and `nm -D` (`0` undefined `rt_`/`spl_`/`simple_`); see `doc/08_tracking/evidence/rel100_open_bugfixes_2026-12-22.md`.
 
 ## Why this build was attempted
 
@@ -93,3 +91,11 @@ Verdict: **needs-artifact:stage4**. Left open. No admitted Stage 3 or Stage 4 ar
 At this base, `rt_cli_dispatch_rust`, `rt_cli_handle_compile`, `rt_cli_run_lint` and `rt_alloc_page_aligned` still have `extern fn` declarations in `src/`. A definition-shaped grep over `src/runtime/**.c` found none of them. Their only `fn` definitions are in the Rust seed (`src/compiler_rust`, 2 each for the `rt_cli_*` names), and an exact-string grep of `RT_OPTIONAL_SYMBOLS` (`src/compiler_rust/compiler/src/pipeline/native_project/stubs.rs:114`) found none of them. This is a grep result, not a link-verified census. Datapoint only: an unreceipted 2026-12-08 aarch64 dynload Stage 3 full-CLI artifact (sha256 6d4214e8b462…) shows 0 undefined `rt_*` under `nm -u`, but that is a different build and mode.
 
 Artifact needed to settle this record: a receipted x86_64 full-CLI link with the recorded command.
+
+## Resolution 2026-12-22 — Closed on Stage-4 `p4/essentials/simple_cli` (`dd6ad615d4f`)
+
+- Verified `p4/essentials/simple_cli` (`linux_x86_64`, `src/app/cli/main.spl`, `1,765` modules / `1,632` objects linked, `core-c-bootstrap` bundle, `sha256:34ed7da71c66bdcb4934b72203f8228423df1cb2bed6093c04440ca8d9e713b9`):
+  - `check-no-unresolved-runtime-symbols.shs --bin` -> `PASS — 0 symbol(s) checked across 1 binary(ies) + archive, 0 unresolved` (`rc=0`).
+  - `nm -D --undefined-only` filtered to `rt_`/`spl_`/`simple_` -> `0`.
+- Seed unit specs: `stage4_full_cli_unresolved_runtime_repro_spec.spl` `4/4 PASS`, `unresolved_runtime_guard_fail_closed_prevention_spec.spl` `6/6 PASS`.
+- Pure-runtime provider authority (separate from `core-c-bootstrap`) remains tracked by `stage4_full_cli_pure_runtime_provider_authority_missing_2026-12-14`. Evidence: `doc/08_tracking/evidence/rel100_open_bugfixes_2026-12-22.md`.

@@ -1,0 +1,63 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic enum payload inside a generic function keeps uniform tagged ABI (repro)
+
+Reproducer for `native_generic_enum_payload_returned_undecoded_2026-12-23`:
+Covers all five failing shapes from the bug report:
+- `fn res_ok<T, E>(r: Result<T, E>) -> T` with `Ok(72)` and `Ok(2.5)`
+- `fn hold_or<T>(h: Hold<T>, d: T) -> T` with `Hold.Full(2.5)`
+- `match Wrap.W(Hold.Full(2.5))` returning `f64`
+- `case Full(x): x + x` with `Hold.Full(8)` -> `16` (was `2`)
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val GENERIC_ENUM_PAYLOAD_REPRO_PROGRAM = r"""enum Hold<T>:
+    Full(T)
+    Empty
+
+enum Wrap<T>:
+    W(Hold<T>)
+
+fn res_ok<T, E>(r: Result<T, E>) -> T:
+    match r:
+        case Ok(x): x
+        case Err(_): panic("err")
+
+fn hold_or<T>(h: Hold<T>, d: T) -> T:
+    match h:
+        case Full(x): x
+        case Empty: d
+
+fn hold_dbl<T>(h: Hold<T>, d: T) -> T:
+    match h:
+        case Full(x): x + x
+        case Empty: d
+
+fn wrap_f64(w: Wrap<f64>) -> f64:
+    match w:
+        case W(Hold.Full(v)): v
+        case W(Hold.Empty): 0.0
+
+fn main() -> i64:
+    val r1: Result<i64, text> = Ok(72)
+    val r2: Result<f64, text> = Ok(2.5)
+    val h1: Hold<f64> = Hold.Full(2.5)
+    val h2: Hold<i64> = Hold.Full(8)
+    val w1: Wrap<f64> = Wrap.W(Hold.Full(2.5))
+    print "{res_ok(r1)} {res_ok(r2)} {hold_or(h1, 0.0)} {wrap_f64(w1)} {hold_dbl(h2, 0)}"
+    0
+"""
+
+describe "Generic enum payload bound inside generic functions (repro, native)":
+    if host_os() != "linux":
+        skip("returns and operates on Result and generic enum payloads accurately", "the link line uses Linux linker flags")
+    else:
+        it "returns and operates on Result and generic enum payloads accurately":
+            step("Compile and execute all five bug shapes natively")
+            val out = native_program_output(GENERIC_ENUM_PAYLOAD_REPRO_PROGRAM, "generic_enum_payload_repro")
+            expect(out.trim()).to_equal("72 2.5 2.5 2.5 16")

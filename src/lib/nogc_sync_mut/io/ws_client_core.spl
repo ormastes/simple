@@ -31,6 +31,9 @@ val WS_OP_CLOSE = 8
 val WS_OP_PING = 9
 val WS_OP_PONG = 10
 val WS_MAX_HANDSHAKE_BYTES = 8192
+val WS_MAX_FRAME_BYTES: i64 = 16777216
+val WS_MAX_MESSAGE_BYTES: i64 = 16777216
+val WS_MAX_CONTROL_FRAMES: i64 = 256
 
 fn _ws_random_bytes(count: i64) -> [u8]:
     var out: [u8] = []
@@ -45,9 +48,46 @@ fn _ws_random_bytes(count: i64) -> [u8]:
         left_in_word = left_in_word - 1
     out
 
+fn _ws_port_valid(port_text: text) -> bool:
+    val n = port_text.byte_len()
+    if n < 1 or n > 5:
+        return false
+    var port: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = port_text.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        port = port * 10 + (b - 48)
+        i = i + 1
+    port >= 1 and port <= 65535
+
+fn _ws_authority_valid(authority: text) -> bool:
+    if authority == "" or authority.contains("@") or authority.contains("\\"):
+        return false
+    if authority.starts_with("["):
+        val close = authority.index_of("]")
+        if close <= 1:
+            return false
+        val after = authority.substring(close + 1, authority.byte_len())
+        if after == "":
+            return true
+        if not after.starts_with(":"):
+            return false
+        return _ws_port_valid(after.substring(1, after.byte_len()))
+    val colon = authority.index_of(":")
+    if colon < 0:
+        return true
+    if colon == 0:
+        return false
+    val port_text = authority.substring(colon + 1, authority.byte_len())
+    _ws_port_valid(port_text)
+
 fn _ws_split_url(url: text) -> (text, text, text):
     """Return (tcp addr, Host header, path); addr is "" when the URL is unusable."""
     if not url.starts_with("ws://"):
+        return ("", "", "")
+    if url.contains("\r") or url.contains("\n") or url.contains("\0") or url.contains(" ") or url.contains("\t"):
         return ("", "", "")
     val rest = url.substring(5, url.byte_len())
     var authority = rest
@@ -56,10 +96,21 @@ fn _ws_split_url(url: text) -> (text, text, text):
     if slash >= 0:
         authority = rest.substring(0, slash)
         path = rest.substring(slash, rest.byte_len())
-    if authority == "":
+    else:
+        val hash = rest.index_of("#")
+        if hash >= 0:
+            authority = rest.substring(0, hash)
+    val path_hash = path.index_of("#")
+    if path_hash >= 0:
+        path = path.substring(0, path_hash)
+    if not _ws_authority_valid(authority):
         return ("", "", "")
     var addr = authority
-    if not authority.contains(":"):
+    if authority.starts_with("["):
+        val close = authority.index_of("]")
+        if close == authority.byte_len() - 1:
+            addr = authority + ":80"
+    elif not authority.contains(":"):
         addr = authority + ":80"
     (addr, authority, path)
 
@@ -70,6 +121,8 @@ fn _ws_write_all(fd: i64, data: [u8]) -> bool:
         case Err(_): false
 
 fn _ws_read_exact(fd: i64, count: i64) -> [u8]?:
+    if count < 0 or count > WS_MAX_FRAME_BYTES:
+        return None
     if count == 0:
         return Some([])
     val stream = TcpStream.from_accepted_fd(fd)
@@ -79,9 +132,15 @@ fn _ws_read_exact(fd: i64, count: i64) -> [u8]?:
 
 fn ws_fd_write_frame(fd: i64, opcode: i64, payload: [u8], masked: bool) -> bool:
     """Write one FIN frame. Clients must pass masked=true (RFC 6455 §5.3)."""
+    if opcode < 0 or opcode > 15:
+        return false
+    val n = payload.len()
+    if n > WS_MAX_FRAME_BYTES:
+        return false
+    if opcode >= 8 and n > 125:
+        return false
     var out: [u8] = []
     out.push((128 | opcode) as u8)
-    val n = payload.len()
     val mask_bit = if masked: 128 else: 0
     if n < 126:
         out.push((mask_bit | n) as u8)
@@ -116,8 +175,14 @@ fn ws_fd_read_frame(fd: i64) -> (i64, bool, [u8]):
         case None: return (-1, true, empty)
     val b0 = head[0] as i64
     val b1 = head[1] as i64
+    if (b0 & 112) != 0:
+        return (-1, true, empty)
     val fin = (b0 & 128) != 0
     val opcode = b0 & 15
+    if (opcode >= 3 and opcode <= 7) or opcode >= 11:
+        return (-1, true, empty)
+    if opcode >= 8 and not fin:
+        return (-1, true, empty)
     val masked = (b1 & 128) != 0
     var n = b1 & 127
     if n == 126:
@@ -134,6 +199,10 @@ fn ws_fd_read_frame(fd: i64) -> (i64, bool, [u8]):
             n = (n << 8) | (b as i64)
         if n < 0:
             return (-1, true, empty)
+    if n > WS_MAX_FRAME_BYTES:
+        return (-1, true, empty)
+    if opcode >= 8 and n > 125:
+        return (-1, true, empty)
     var key: [u8] = []
     if masked:
         key = match _ws_read_exact(fd, 4):
@@ -220,26 +289,51 @@ fn rt_ws_receive(ws: i64) -> text:
     if ws <= 0:
         return ""
     var message: [u8] = []
+    var in_fragment = false
+    var control_frames: i64 = 0
     while true:
         val frame = ws_fd_read_frame(ws)
         val opcode = frame.0
         if opcode < 0:
             return ""
         if opcode == WS_OP_PING:
+            control_frames = control_frames + 1
+            if control_frames > WS_MAX_CONTROL_FRAMES:
+                return ""
             if not ws_fd_write_frame(ws, WS_OP_PONG, frame.2, true):
                 return ""
         elif opcode == WS_OP_PONG:
-            pass
+            control_frames = control_frames + 1
+            if control_frames > WS_MAX_CONTROL_FRAMES:
+                return ""
         elif opcode == WS_OP_CLOSE:
             ws_fd_write_frame(ws, WS_OP_CLOSE, frame.2, true)
             return ""
-        elif opcode == WS_OP_TEXT or opcode == WS_OP_BINARY or opcode == WS_OP_CONT:
+        elif opcode == WS_OP_CONT:
+            if not in_fragment:
+                return ""
+            control_frames = 0
+            if frame.2.len() > WS_MAX_MESSAGE_BYTES - message.len():
+                return ""
             for b in frame.2:
                 message.push(b)
             if frame.1:
                 match ws_message_text(message):
                     case Ok(msg): return msg
                     case Err(_): return ""
+        elif opcode == WS_OP_TEXT or opcode == WS_OP_BINARY:
+            if in_fragment:
+                return ""
+            control_frames = 0
+            if frame.2.len() > WS_MAX_MESSAGE_BYTES - message.len():
+                return ""
+            for b in frame.2:
+                message.push(b)
+            if frame.1:
+                match ws_message_text(message):
+                    case Ok(msg): return msg
+                    case Err(_): return ""
+            in_fragment = true
         else:
             return ""
     ""

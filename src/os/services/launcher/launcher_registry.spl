@@ -6,16 +6,19 @@
 # All helper functions that read/write this state live here.
 # launcher.spl (hub) imports this module and provides the public service API.
 
-use os.userlib.syscall_raw.{syscall}
-use os.kernel.process_compat.{posix_spawn_with_args, posix_kill}
-use os.userlib.process.{spawn, get_task_info}
-use os.kernel.loader.spawn_authority.{spawn_authority_note_recipe, spawn_authority_clear_recipe}
-use os.kernel.loader.spawn_recipes.{SPAWN_RECIPE_APP_LAUNCHER}
-use os.kernel.loader.artifact_manifest.{ManifestScopedCapabilityV1, manifest_parse_scoped_capability_v1}
-use os.services.launcher.launcher_association_registry.{launcher_associations_authoritative_v1, launcher_associated_app_projected_v1}
-
-use os.kernel.log.klog_api.{log_raw_println}
-use os.services.vfs.vfs_init.{g_vfs_read_file_text}
+use os.sosix.launch_manifest_policy_v1.{
+    ManifestScopedCapabilityV1,
+    manifest_parse_scoped_capability_v1
+}
+use os.sosix.process_launch_runtime_v1.{
+    sosix_process_launch_path_v1,
+    sosix_executable_stat_size_refusal_v1,
+    sosix_launcher_diag_log_v1
+}
+use os.services.launcher.launcher_association_registry.{
+    launcher_associations_authoritative_v1,
+    launcher_associated_app_projected_v1
+}
 use os.services.launcher.launcher_path_helpers.{
     launcher_path_exists,
     text_has_prefix,
@@ -26,6 +29,9 @@ use os.services.launcher.primary_tool_artifact_gate.{
     primary_tool_path_requires_loader_authority_v1,
     LAUNCHER_PRIMARY_TOOL_BLOCKED
 }
+
+fn log_raw_println(msg: text):
+    sosix_launcher_diag_log_v1(msg)
 
 # ============================================================================
 # IPC Method IDs
@@ -91,10 +97,10 @@ var launcher_last_launch_pid: u64 = 0
 # Modifier Flag Constants
 # ============================================================================
 
-val MOD_META: u32 = 1
-val MOD_CTRL: u32 = 2
-val MOD_ALT: u32 = 4
-val MOD_SHIFT: u32 = 8
+pub val MOD_META: u32 = 1
+pub val MOD_CTRL: u32 = 2
+pub val MOD_ALT: u32 = 4
+pub val MOD_SHIFT: u32 = 8
 
 # Task priority for launched apps (Normal)
 val APP_PRIORITY: u8 = 2
@@ -420,21 +426,15 @@ fn _record_detached_process(pid: u64, path: text):
     process_count = process_count + 1
 
 fn _launcher_spawn_under_recipe(path: text, args: [text]) -> i64:
-    """Launch an app under the APP_LAUNCHER SpawnSpec recipe.
+    """Launch an app under the SOSIX APP_LAUNCHER ProcessLaunchSpecV1 contract.
 
-    Master plan §5.4: the launcher is a migrated caller. It declares
-    `SPAWN_RECIPE_APP_LAUNCHER` before descending into the spawn syscall, so the
-    kernel gate admits it after the boot seal is armed and mints the child a
-    pouch of exactly FileExec + FileRead under `/sys/apps/` plus ProcessSpawn —
-    instead of the `spawn_full()` god-mode set it inherited before.
-
-    Same single spawn path as before: only the capability set the child receives
-    changes. The recipe is cleared on every exit so a later unmigrated spawn is
-    not silently admitted on this one's declaration."""
-    spawn_authority_note_recipe(SPAWN_RECIPE_APP_LAUNCHER)
-    val pid_result = posix_spawn_with_args(path, args, APP_PRIORITY)
-    spawn_authority_clear_recipe()
-    pid_result
+    Both Host WM and SimpleOS WM route here: `sosix_process_launch_path_v1`
+    plans and validates `ProcessLaunchSpecV1` via `process_launch_provider_v1`,
+    honors test/cooperative `program_provider` overrides, and dispatches to the
+    registered SOSIX backend."""
+    if path == "":
+        return -22
+    sosix_process_launch_path_v1(path, args, [])
 
 fn _looks_like_executable_path(path: text) -> bool:
     if path == "":
@@ -459,6 +459,8 @@ pub fn launcher_associated_app_for_path(path: text) -> text:
         return "/sys/apps/editor"
     if path.ends_with(".png") or path.ends_with(".jpg") or path.ends_with(".jpeg") or path.ends_with(".bmp") or path.ends_with(".gif") or path.ends_with(".ppm"):
         return "/sys/apps/image_viewer"
+    if path.ends_with(".html") or path.ends_with(".htm") or path.ends_with(".url"):
+        return "/sys/apps/simple_browser"
     ""
 
 pub fn launcher_resolve_command_path(command: text, cwd: text, path_env: text) -> text:
@@ -482,6 +484,8 @@ pub fn launcher_launch_path_with_args(path: text, args: [text]) -> i64:
     var app_index = seeded_index
     if app_index < 0:
         app_index = _app_index_by_path(tracked_path)
+    if app_index < 0:
+        app_index = _app_index_by_path(path)
     if app_index >= 0:
         val slot = app_index.to_u64()
         if seeded_index >= 0:
@@ -507,6 +511,31 @@ pub fn launcher_launch_path_with_args(path: text, args: [text]) -> i64:
     log_raw_println("[launcher] Started detached path={tracked_path} pid={pid_result}")
     pid_result
 
+# A program is read whole, in one frame, before it runs. Above this a file the
+# user opened is not read at all. The largest program on the desktop disk of
+# 2026-12-25 has 15 KB.
+pub val LAUNCHER_OPEN_MAX: i64 = 8388608
+
+fn _size_refusal(path: text) -> i64:
+    """0 when the size of the program allows a start, else -27 (too large) or
+    -61 (not known). A program that is missing is not refused here: its start
+    answers -2, and the desktop's Editor opens text files on that answer."""
+    val verdict = sosix_executable_stat_size_refusal_v1(path, LAUNCHER_OPEN_MAX)
+    if verdict == -61:
+        log_raw_println("[launcher] not started, size not known: {path}")
+    elif verdict == -27:
+        log_raw_println("[launcher] not started, larger than {LAUNCHER_OPEN_MAX} bytes: {path}")
+    verdict
+
+@allow(primitive_api) # launcher result code
+pub fn launcher_start_refusal(path: text, result: i64) -> text:
+    """What to tell the user when launcher_open_path(path) refused by size, else ""."""
+    if result == -27:
+        return "{path} is larger than 8 MB, the desktop does not start it"
+    if result == -61:
+        return "the size of {path} could not be read, the desktop does not start it"
+    ""
+
 pub fn launcher_open_path(path: text, cwd: text) -> i64:
     """Open a filesystem path via the shared launcher path.
 
@@ -519,11 +548,27 @@ pub fn launcher_open_path(path: text, cwd: text) -> i64:
     if _is_directory_path(resolved):
         return launcher_launch_path_with_args("/sys/apps/file_explorer", [resolved])
     if _looks_like_executable_path(resolved):
+        val refused = _size_refusal(resolved)
+        if refused != 0:
+            return refused
         return launcher_launch_path_with_args(resolved, [])
     val associated_app = launcher_associated_app_for_path(resolved)
     if associated_app == "":
         return -1
     launcher_launch_path_with_args(associated_app, [resolved])
+
+@allow(primitive_api) # launcher result code
+pub fn launcher_builtin_tool_after(path: text, result: i64) -> text:
+    """The desktop's own tool for a file whose app is not on the disk.
+
+    `result` is what launcher_open_path(path) returned. Any other failure than
+    "no such program" is not covered up: "" then, and for a file without a tool.
+    """
+    if result != -2 or _looks_like_executable_path(path):
+        return ""
+    if launcher_associated_app_for_path(path) == "/sys/apps/editor":
+        return "Editor"
+    ""
 
 fn _app_index_by_pid(pid: u64) -> i64:
     var i: u64 = 0

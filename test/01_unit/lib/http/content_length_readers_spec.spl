@@ -1,0 +1,75 @@
+"""A Content-Length is digits only and fits the reader (RFC 9110 8.6)."""
+# @req REQ-SSPEC-LIB
+
+use std.spec
+use std.nogc_sync_mut.http.headers.{get_content_length as sync_length}
+use std.nogc_async_mut.http.headers.{get_content_length as async_length}
+use std.gc_async_mut.http.headers.{get_content_length as gc_length}
+use std.nogc_sync_mut.http_server.proxy.{reverse_proxy_route, reverse_proxy_write_response_headers}
+use std.nogc_sync_mut.http_server.types.{HttpStatus}
+use std.nogc_sync_mut.io.tcp.{Shutdown, TcpListener, TcpStream}
+
+val UNUSABLE = ["+5", "-5", "5 5", "5,6", "5x", "", "9223372036854775808", "18446744073709551621"]
+
+fn connected() -> [TcpStream]:
+    """Both ends of one loopback connection."""
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val near = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+    val far = listener.accept().unwrap()
+    val stopped = listener.close()
+    [near, far]
+
+fn proxied(fields: [text]) -> bool:
+    """Whether the synchronous proxy passes on an upstream answer with these header lines."""
+    passed_on(fields) != ""
+
+fn passed_on(fields: [text]) -> text:
+    """What the client receives of it: all of its lines or nothing."""
+    val client = connected()
+    val upstream = connected()
+    var wire = "HTTP/1.1 200 OK\r\n"
+    for field in fields:
+        wire = wire + field + "\r\n"
+    val sent = upstream[0].write_text(wire + "\r\n")
+    val ended = upstream[0].shutdown(Shutdown.Write)
+    val status = reverse_proxy_write_response_headers(client[1], upstream[1], reverse_proxy_route("/", "127.0.0.1:1"))
+    val answered = client[1].shutdown(Shutdown.Write)
+    var received = ""
+    while val line = client[0].read_line().ok():
+        if line == "":
+            break
+        received = received + line.trim() + "|"
+    for stream in client + upstream:
+        val closed = stream.close()
+    expect(received != "").to_equal(status == HttpStatus.Ok)
+    received
+
+describe "the Content-Length of a header list":
+    it "is read when it is digits, also above 2 GiB, and is 0 when there is none":
+        for value in [("0", 0), ("5", 5), ("0005", 5), ("3000000000", 3000000000)]:
+            val headers = [("Content-Length", value.0)]
+            expect("{value.0}: {sync_length(headers)} {async_length(headers)} {gc_length(headers)}").to_equal("{value.0}: {value.1} {value.1} {value.1}")
+        expect("{sync_length([])} {async_length([])} {gc_length([])}").to_equal("0 0 0")
+
+    it "is -1 when it is unusable":
+        for value in UNUSABLE:
+            val headers = [("Content-Length", value)]
+            expect("{value}: {sync_length(headers)} {async_length(headers)} {gc_length(headers)}").to_equal("{value}: -1 -1 -1")
+
+describe "the synchronous proxy":
+    it "passes on an upstream answer whose length is usable or absent":
+        for fields in [[], ["Content-Length: 5"], ["content-length: 67108864"], ["Content-Length: 5", "Content-Length: 5"]]:
+            expect("{fields}: {proxied(fields)}").to_equal("{fields}: true")
+
+    it "sends the client nothing of an answer that it refuses":
+        expect(passed_on(["X-One: 1", "Content-Length: 5"])).to_equal("HTTP/1.1 200 OK|X-One: 1|Content-Length: 5|Connection: close||")
+        for last in ["Content-Length: x", "no colon"]:
+            expect("{last}: {passed_on(["X-One: 1", last])}").to_equal("{last}: ")
+
+    it "refuses an upstream answer when the length is above its limit":
+        expect(proxied(["Content-Length: 67108865"])).to_equal(false)
+
+    it "refuses an upstream answer when the length is unusable or two lengths differ":
+        for value in UNUSABLE:
+            expect("{value}: {proxied(["Content-Length: " + value])}").to_equal("{value}: false")
+        expect(proxied(["Content-Length: 5", "Content-Length: 6"])).to_equal(false)

@@ -158,3 +158,144 @@ SIMPLE_LIB=src "$SIMPLE_BIN" compile "$WORK/probe.spl" --native --backend=cranel
         val res = shell(script)
         expect(res.exit_code).to_equal(0)
         expect(res.stdout).to_contain("SIMPLE_NATIVE_CRYPTO_CAPSULE_OK errs=0")
+
+    it "verifies fixed-byte RFC 8032 Ed25519, RFC 6979 JWT ES256, refusal statuses, and honest missing RSA signing natively":
+        val script = """set -eu
+CC=$(command -v clang || true)
+if [ -z "$CC" ] && [ -x /home/yoon/dev/llvm/install/bin/clang ]; then
+    CC=/home/yoon/dev/llvm/install/bin/clang
+fi
+SIMPLE_BIN=""
+for cand in "${SIMPLE_BINARY:-}" bin/simple bin/local/simple bin/release/aarch64-unknown-linux-gnu/simple bin/release/x86_64-unknown-linux-gnu/simple /home/yoon/dev/simple/bin/local/simple; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        SIMPLE_BIN="$cand"
+        break
+    fi
+done
+if [ -z "$SIMPLE_BIN" ]; then
+    SIMPLE_BIN=$(readlink -f "/proc/$PPID/exe" 2>/dev/null || true)
+fi
+[ -n "$CC" ] && [ -x "$SIMPLE_BIN" ]
+WORK="build/.signing_native_fixed_bytes_spec_$$"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/objs" "$WORK/capsule"
+ARCH=$(uname -m)
+TARGET_FLAGS=""
+case "$ARCH" in
+    arm64|aarch64) TARGET_FLAGS="-mno-outline-atomics" ;;
+esac
+FLAGS="-c -Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -fPIC -std=gnu11 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 $TARGET_FLAGS -Isrc/runtime -Isrc/runtime/platform"
+SRCS="runtime_native.c runtime_file_view.c runtime_disk_headroom.c runtime_memory_headroom.c runtime_backend_plugin.c runtime_contracts.c runtime_coverage_core.c runtime_framebuffer.c runtime_directx_core.c runtime_legacy_core.c runtime_fork.c runtime_memtrack.c runtime_process.c runtime_process_tree.c runtime_process_owned.c runtime_socket_nonblock.c runtime_core_io_exports.c runtime_core_host_services.c runtime_package_chmod.c runtime_memory.c runtime_font.c runtime_thread.c runtime_simd_utf8.c runtime_simd_dispatch.c hosted_cocoa.c hosted_win32.c"
+for s in $SRCS; do
+    "$CC" $FLAGS "src/runtime/$s" -o "$WORK/objs/${s%.c}.o"
+done
+ar rcsD "$WORK/capsule/libsimple_runtime.a" "$WORK/objs/"*.o
+SHA=$(sha256sum "$WORK/capsule/libsimple_runtime.a" | awk '{print $1}')
+printf "schema=core-c-bootstrap-runtime-capsule-v1\nstatus=pass\nplatform=Linux\narch=%s\narchive_sha256=%s\nrepeat_archive_sha256=%s\n" \
+    "$ARCH" "$SHA" "$SHA" > "$WORK/capsule/capsule.manifest"
+cat > "$WORK/sign_probe.spl" << 'SIGNPROBE'
+use std.common.crypto.signature_sffi.{
+    ed25519_sign_pkcs8_checked,
+    ed25519_verify_native_checked,
+    ecdsa_p256_sign_checked,
+    rsa_sha256_sign_checked,
+    rsa_sha512_sign_checked,
+    _checked_sign_result,
+    _SIGN_STATUS_CORRUPT
+}
+use std.common.jwt.sign.{jwt_sign_es256, jwt_verify_signature_es256}
+
+fn _hex_val(b: i64) -> i64:
+    if b >= 48 and b <= 57: return b - 48
+    if b >= 97 and b <= 102: return b - 87
+    if b >= 65 and b <= 70: return b - 55
+    return -1
+
+fn hex_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i + 1 < s.len():
+        out.push(((_hex_val(s.byte_at(i)) * 16) + _hex_val(s.byte_at(i + 1))) as u8)
+        i = i + 2
+    out
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+fn fail(msg: text) -> i64:
+    print("FAIL: " + msg)
+    1
+
+fn main() -> i64:
+    var errs = 0
+
+    # 1. Fixed-key Ed25519 RFC 8032 TEST 1 exact 64-byte signature match.
+    val ed_pkcs8 = hex_bytes("302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    val ed_pub = hex_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    val ed_expected = hex_bytes("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    val ed_msg: [u8] = []
+    val ed_res = ed25519_sign_pkcs8_checked(ed_pkcs8, ed_msg)
+    if ed_res.is_err(): errs = errs + fail("ed25519_rfc8032_sign_err")
+    else:
+        val ed_sig = ed_res.unwrap()
+        if not bytes_equal(ed_sig, ed_expected): errs = errs + fail("ed25519_rfc8032_exact_bytes")
+        val ed_ver = ed25519_verify_native_checked(ed_pub, ed_msg, ed_sig)
+        if ed_ver.is_err() or not ed_ver.unwrap(): errs = errs + fail("ed25519_rfc8032_verify")
+
+    # 2. Fixed-key ECDSA P-256 through JWT ES256: exact RFC 6979 low-S token match + roundtrip.
+    val p256_pkcs8 = hex_bytes("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721a1440342000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+    val p256_spki = hex_bytes("3059301306072a8648ce3d020106082a8648ce3d0301070342000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+    val payload = "{\"sub\":\"w1\"}"
+    val expected_jwt = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ3MSJ9.eH0Mvlzj3yW3YvcZi6HJyqWdhu5877A1SZFCSLdfD2wLkoB-D-VpCxP0rICVVd4ThkE1iJYnCrYOS2ErKUYMJA"
+    val jwt_res = jwt_sign_es256(payload, p256_pkcs8)
+    if jwt_res.is_err(): errs = errs + fail("jwt_es256_sign_err")
+    else:
+        val token = jwt_res.unwrap()
+        if token != expected_jwt:
+            print("GOT_JWT=" + token)
+            errs = errs + fail("jwt_es256_exact_rfc6979_token")
+        val verified = jwt_verify_signature_es256(token, p256_spki)
+        if verified.is_err() or verified.unwrap() != payload:
+            errs = errs + fail("jwt_es256_verify_roundtrip")
+
+    # 3. Damaged-key refusal across all signers and JWT ES256 (Err, never a signature or JWT).
+    val bad_key: [u8] = [0x30u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    val sample_msg: [u8] = [0x61u8, 0x62u8, 0x63u8]
+    if ed25519_sign_pkcs8_checked(bad_key, sample_msg).is_ok(): errs = errs + fail("bad_key_ed25519")
+    if ecdsa_p256_sign_checked(bad_key, sample_msg).is_ok(): errs = errs + fail("bad_key_p256")
+    if jwt_sign_es256(payload, bad_key).is_ok(): errs = errs + fail("bad_key_jwt_es256")
+
+    # 4. Every non-zero status code and empty success signature rejected with Err natively.
+    val non_empty: [u8] = [0xdeu8, 0xadu8]
+    if _checked_sign_result((_SIGN_STATUS_CORRUPT, non_empty), "Ed25519").is_ok(): errs = errs + fail("status_corrupt")
+    if _checked_sign_result((1, non_empty), "Ed25519").is_ok(): errs = errs + fail("status_1")
+    if _checked_sign_result((2, non_empty), "ECDSA P-256").is_ok(): errs = errs + fail("status_2")
+    if _checked_sign_result((3, non_empty), "RSA SHA-256").is_ok(): errs = errs + fail("status_3")
+    if _checked_sign_result((4, non_empty), "RSA SHA-256").is_ok(): errs = errs + fail("status_4")
+    if _checked_sign_result((9, non_empty), "RSA SHA-512").is_ok(): errs = errs + fail("status_9")
+    if _checked_sign_result((0, []), "Ed25519").is_ok(): errs = errs + fail("status_0_empty")
+
+    # 5. RSA in native program: links cleanly and returns honest missing-provider Err (never empty sig).
+    val rsa256_res = rsa_sha256_sign_checked(bad_key, sample_msg)
+    if rsa256_res.is_ok() or not rsa256_res.unwrap_err().contains("missing"):
+        errs = errs + fail("rsa256_missing_err")
+    val rsa512_res = rsa_sha512_sign_checked(bad_key, sample_msg)
+    if rsa512_res.is_ok() or not rsa512_res.unwrap_err().contains("missing"):
+        errs = errs + fail("rsa512_missing_err")
+
+    print("SIGNING_NATIVE_FIXED_BYTES_OK errs=" + str(errs))
+    errs
+SIGNPROBE
+SIMPLE_LIB=src "$SIMPLE_BIN" compile "$WORK/sign_probe.spl" --native --backend=cranelift --c-runtime-capsule="$WORK/capsule" -o "$WORK/sign_probe"
+"$WORK/sign_probe"
+"""
+        val res = shell(script)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("SIGNING_NATIVE_FIXED_BYTES_OK errs=0")

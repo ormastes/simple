@@ -1,6 +1,6 @@
 # Bootstrap portability K1 gate drift
 
-Status: OPEN (focused K1 gate repair qualified; full portability audit pending).
+Status: closed (P2) — Wave 3 Lane 28 (2026-12-23): fixed 3 mechanical drifts in `bootstrap_stage3_config_knobs_test.shs` and `check-bootstrap-portability.shs` (`fail_smoke` + inverted target Option check); full `sh scripts/check/check-bootstrap-portability.shs </dev/null` passed (`PORT_RC=0`). See `doc/08_tracking/evidence/vp_close_wave3_lane28_2026-12-23.md`.
 
 Linux LLVM run38161125487 on020e419f5 passed source snapshot and argument contracts, then rejected canonical K1 authority because its static grep expected the retired `selected_k1_policy=$(kernel_policy_value k1_policy)` assignment. Production now selects between canonical and explicit manifest-pinned alternate composition.
 

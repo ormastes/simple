@@ -1,0 +1,268 @@
+# An FTP server played by the test itself, in the same thread: serve() does what
+# is due and returns. Only an implementation that never waits inside step() can
+# talk to it. It says what a test tells it to, so it is no independent evidence.
+
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+fn has_input(stream: TcpStream) -> bool:
+    match probe_tcp_peer(stream.fd):
+        case TcpPeerProbe.Alive: false
+        case _: true
+
+class FakeFtp:
+    listener: TcpListener
+    control: [TcpStream]                      # the client's connection, once it came
+    passive: [TcpListener]                    # waits for the next data connection
+    data: [TcpStream]                         # the running upload
+    typed: text                               # an unfinished command line
+    seen: [text]                              # commands
+    answered: i64                             # how many of them
+    hold_at: i64                              # answers this many commands, then waits; -1 answers all
+    names: [text]
+    sizes: [i64]
+    storing: text                             # name of the running upload, or ""
+    stored: i64
+    from: text
+    silent: bool                              # answers nothing from now on
+    slow: bool                                # takes no upload data
+    keeps_final: bool                         # never confirms an upload
+    greeting: text
+    offers: text                              # lines of the FEAT reply
+    offset: i64                               # from REST; only a transfer that begins uses it up
+    binary: bool
+    pass_reply: text                          # "" accepts the password
+    retr_reply: text                          # "" sends the file
+    delay_ms: i64                             # before each answer
+    due_at: i64
+    renaming: bool                            # after RNFR only RNTO is taken, as Twisted does
+    awaited: bool                             # after EPSV nothing is answered until somebody connects, as Twisted does
+    unknown: text                             # the last command it does not know: no test may count on that refusal
+    came: [TcpStream]                         # the data connection that somebody made
+
+    static fn new() -> FakeFtp:
+        FakeFtp(
+            listener: TcpListener.bind("127.0.0.1:0").unwrap(), control: [], passive: [], data: [], typed: "", seen: [], answered: 0, hold_at: -1,
+            names: ["/kept"], sizes: [11], storing: "", stored: 0, from: "", silent: false, slow: false, keeps_final: false, greeting: "220 fake",
+            offers: " EPSV\r\n SIZE\r\n REST STREAM\r\n MLST type*;size*;", offset: 0, binary: false, pass_reply: "",
+            retr_reply: "", delay_ms: 0, due_at: 0, renaming: false, awaited: false, unknown: "", came: []
+        )
+
+    fn addr() -> text:
+        self.listener.local_addr().unwrap()
+
+    fn files() -> text:
+        var out: [text] = []
+        for i in 0..self.names.len():
+            out.push("{self.names[i]}={self.sizes[i]}")
+        out.join(" ")
+
+    fn at(name: text) -> i64:
+        for i in 0..self.names.len():
+            if self.names[i] == name:
+                return i
+        -1
+
+    fn saw(verb: text) -> bool:
+        for command in self.seen:
+            if command.starts_with(verb):
+                return true
+        false
+
+    me drop(name: text) -> bool:
+        val i = self.at(name)
+        if i < 0:
+            return false
+        var names: [text] = []
+        var sizes: [i64] = []
+        for j in 0..self.names.len():
+            if j != i:
+                names.push(self.names[j])
+                sizes.push(self.sizes[j])
+        self.names = names
+        self.sizes = sizes
+        true
+
+    me put(name: text, size: i64):
+        val known = self.at(name)
+        if known >= 0:                        # keeps its place, so that files() stays comparable
+            self.sizes[known] = size
+            return
+        self.names.push(name)
+        self.sizes.push(size)
+
+    me say(line: text):
+        self.control[0].write_all(text_to_bytes("{line}\r\n"))
+
+    me hang_up():
+        """The client's connection is over; the next one can come. Of an
+        upload the part stays that has arrived."""
+        if self.control.len() > 0:
+            self.control[0].close()
+        self.control = []
+        self.typed = ""
+        self.answered = self.seen.len()
+        self.offset = 0
+        self.binary = false
+        self.renaming = false
+        self.awaited = false
+        self.forget_data()
+        if self.storing != "":
+            self.end_data("")
+
+    me serve():
+        if self.silent:
+            return
+        if self.control.len() == 0:
+            match self.listener.accept_timeout(1):
+                case Err(_): return
+                case Ok(stream): self.control = [stream]
+            self.say(self.greeting)
+        if has_input(self.control[0]):
+            match self.control[0].read(4096):
+                case Err(_): return
+                case Ok(part):
+                    if part.len() == 0:
+                        self.hang_up()
+                        return
+                    self.typed = self.typed + bytes_to_text(part)
+        val lines = self.typed.split("\r\n")
+        self.typed = lines[lines.len() - 1]
+        for i in 0..lines.len() - 1:
+            self.seen.push(lines[i])
+        while self.answered < self.seen.len() and (self.hold_at < 0 or self.answered < self.hold_at):
+            if time_now_monotonic_ms() < self.due_at:
+                return
+            self.due_at = time_now_monotonic_ms() + self.delay_ms
+            self.answered = self.answered + 1
+            self.answer(self.seen[self.answered - 1])
+        self.take_data()
+
+    me take_data():
+        if self.storing == "" or self.slow or not has_input(self.data[0]):
+            return
+        val size = match self.data[0].read(65536):
+            case Ok(part): part.len()
+            case Err(_): 0
+        self.stored = self.stored + size
+        if size == 0:
+            self.end_data(if self.keeps_final: "" else: "226 stored")
+
+    me end_data(final: text):
+        self.data[0].close()
+        self.data = []
+        self.put(self.storing, self.stored)
+        self.storing = ""
+        if final != "":
+            self.say(final)
+
+    me forget_data():
+        for stream in self.came:
+            stream.close()
+        self.came = []
+
+    me open_port() -> i64:
+        self.forget_data()
+        val waiting = TcpListener.bind("127.0.0.1:0").unwrap()
+        self.passive = [waiting]
+        self.awaited = true
+        waiting.local_addr().unwrap().split(":")[1].to_int() ?? 0
+
+    # A client connects before it sends the next command, so that is quick.
+    me meet_data():
+        match self.passive[0].accept_timeout(1):
+            case Err(_): pass
+            case Ok(stream):
+                self.came = [stream]
+                self.awaited = false
+
+    me answer(line: text):
+        val verb = line.split(" ")[0]
+        val name = if verb.len() < line.len(): line.substring(verb.len() + 1, line.len()) else: ""
+        val known = self.at(name)
+        if self.awaited:
+            self.meet_data()
+        if self.awaited:
+            return
+        if self.renaming and verb != "RNTO":
+            self.say("503 RNTO required after RNFR")
+            return
+        self.renaming = false
+        match verb:
+            case "USER": self.say("331 password")
+            case "PASS": self.say(if self.pass_reply == "": "230 in" else: self.pass_reply)
+            case "FEAT": self.say("211-Features:\r\n{self.offers}\r\n211 End")
+            case "TYPE":
+                self.binary = true
+                self.say("200 binary")
+            case "REST":
+                self.offset = name.to_int() ?? 0
+                self.say("350 at {self.offset}")
+            case "PWD": self.say("257 \"/\" is current")
+            case "CWD": self.say(if known >= 0 and self.sizes[known] > 0: "550 Not a directory" else: "250 there")
+            case "OPTS": self.say("200 fine")
+            case "NOOP": self.say("200 fine")
+            case "QUIT": self.say("221 bye")
+            case "MDTM": self.say(if known < 0: "550 No such file" else: "213 20200105101112")
+            case "RMD": self.say(if self.drop(name): "250 gone" else: "550 No such directory")
+            case "MKD":
+                self.put(name, 0)
+                self.say("257 made")
+            case "SIZE": self.say(if known < 0: "550 No such file" else: "213 {self.sizes[known]}")
+            case "MLST": self.say(if known < 0: "550 No such file" else: "250-x\r\n type=file;size={self.sizes[known]}; x\r\n250 End")
+            case "EPSV":
+                val port = self.open_port()
+                self.say("229 Extended (|||{port}|)")
+            case "PASV":
+                val port = self.open_port()
+                self.say("227 Passive (127,0,0,1,{port / 256},{port % 256})")
+            case "STOR":
+                self.say("150 go")
+                self.data = self.came
+                self.came = []
+                self.storing = name
+                self.stored = self.offset
+                self.offset = 0
+            case "APPE":
+                self.say("150 go")
+                self.data = self.came
+                self.came = []
+                self.storing = name
+                self.stored = if known < 0: 0 else: self.sizes[known]
+            case "LIST":
+                self.say("150 go")
+                self.send_data("-rw-r--r-- 1 u g 11 Jan  5  2020 kept\r\n")
+            case "MLSD":
+                self.say("150 go")
+                self.send_data("type=dir; .\r\ntype=file;size=11; kept\r\n")
+            case "RETR" if self.retr_reply != "": self.say(self.retr_reply)
+            case "RETR":
+                self.say("150 go")
+                val whole = if self.binary: "old content" else: "OLD CONTENT"
+                self.send_data(whole.substring(self.offset, whole.len()))
+                self.offset = 0
+            case "ABOR":
+                if self.storing != "":
+                    self.end_data("426 aborted")
+                self.say("226 abort done")
+            case "DELE": self.say(if self.drop(name): "250 gone" else: "550 No such file")
+            case "RNFR":
+                self.from = name
+                self.renaming = true
+                self.say("350 to")
+            case "RNTO":
+                val size = self.sizes[self.at(self.from)]
+                self.drop(self.from)
+                self.put(name, size)
+                self.say("250 renamed")
+            case _:
+                self.unknown = verb
+                self.say("502 no {line}")
+
+    me send_data(what: text):
+        if what != "":
+            self.came[0].write_all(text_to_bytes(what))
+        self.forget_data()
+        self.say("226 sent")

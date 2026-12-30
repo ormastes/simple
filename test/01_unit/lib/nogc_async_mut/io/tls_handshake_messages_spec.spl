@@ -1,0 +1,99 @@
+"""
+# Messages of the TLS 1.2 server handshake
+
+The server takes every message in the record type, the form and the order of
+RFC 5246, and protects its first record like every other one (RFC 5288).
+"""
+
+use std.spec
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_handshake, tls12_gcm_open_record, tls12_gcm_seal_handshake}
+use std.nogc_async_mut.io.tls_common.{TlsConfig, bytes_to_wire}
+use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake, server_handshake}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
+
+# ClientHello: version 3.3, 32 bytes, no session, suite 0x009C, no compression.
+val HELLO: [i64] = [22, 3, 3, 0, 45, 1, 0, 0, 41, 3, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+    23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 0, 0, 2, 0, 156, 1, 0]
+val EXCHANGE: [i64] = [22, 3, 3, 0, 8, 16, 0, 0, 4, 0, 2, 7, 7]
+val CHANGE_CIPHER: [i64] = [20, 3, 3, 0, 1, 1]
+
+fn to_u8s(values: [i64]) -> [u8]:
+    var out: [u8] = []
+    for value in values: out.push(value.to_u8())
+    out
+
+fn answer_to(messages: [i64]) -> text:
+    """What the server says of a client that sends `messages`, and its last alert."""
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+    val accepted = listener.accept().unwrap()
+    val _limited = peer.set_read_timeout(2000)
+    val _sent = peer.write_all(to_u8s(messages))
+    val config = TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: "", key_type: "rsa"))
+    val said = match perform_server_handshake(IoDriver.new(), accepted.fd, config):
+        Ok(_): "accepted"
+        Err(error): error.message
+    # ServerHello, Certificate and ServerHelloDone come first.
+    var alert = "no alert"
+    for step in 0..4:
+        val header = peer.read_exact(5).unwrap()
+        val body = peer.read_exact(header[3].to_i64() * 256 + header[4].to_i64()).unwrap()
+        if header[0].to_i64() == 21: alert = "alert {body[0]} {body[1]}"
+    accepted.close()
+    peer.close()
+    listener.close()
+    "{said}, {alert}"
+
+describe "messages of a TLS 1.2 client":
+    it "takes the ClientKeyExchange only from a handshake record":
+        var other = EXCHANGE
+        other[0] = 23
+        expect(answer_to(HELLO + other)).to_equal("expected ClientKeyExchange record, alert 2 10")
+
+    it "takes a ChangeCipherSpec of one byte 1 only":
+        expect(answer_to(HELLO + EXCHANGE + [20, 3, 3, 0, 1, 2])).to_equal("invalid ChangeCipherSpec, alert 2 50")
+        expect(answer_to(HELLO + EXCHANGE + [20, 3, 3, 0, 2, 1, 1])).to_equal("invalid ChangeCipherSpec, alert 2 50")
+
+    it "takes the Finished message only from a handshake record that opens":
+        var record: [i64] = [22, 3, 3, 0, 40]
+        while record.len() < 45: record.push(1)
+        expect(answer_to(HELLO + EXCHANGE + CHANGE_CIPHER + record)).to_equal("failed to decrypt client Finished, alert 2 20")
+        record[0] = 23
+        expect(answer_to(HELLO + EXCHANGE + CHANGE_CIPHER + record)).to_equal("expected Finished record, alert 2 10")
+
+    it "come within one deadline for all of them":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        val accepted = listener.accept().unwrap()
+        val config = TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: "", key_type: "rsa"))
+        # A part of the first message, and then nothing.
+        val _sent = peer.write_all(to_u8s(HELLO[0:20]))
+        val started = current_time_ms()
+        expect(server_handshake(accepted.fd, config, 300).is_err()).to_equal(true)
+        val waited = current_time_ms() - started
+        expect(waited).to_be_greater_than(250)
+        expect(waited).to_be_less_than(5000)
+        accepted.close()
+        peer.close()
+        listener.close()
+
+describe "the record of a Finished message":
+    it "has the explicit nonce on the wire and the length of the plain text in its additional data":
+        # Calculated with another AES-GCM: key 1..16, salt 100..103, number 0.
+        val expected = "1603030028000000000000000015e6e25b06cc2e5fb512228ec3d979f1d944787db555bcdeabff083cad3f6b69"
+        var plain: [i64] = [20, 0, 0, 12]
+        for value in 160..172: plain.push(value)
+        var key: [i64] = []
+        for value in 1..17: key.push(value)
+        val key_wire = bytes_to_wire(key)
+        val salt = bytes_to_wire([100, 101, 102, 103])
+        val record = tls12_gcm_seal_handshake(to_u8s(plain), key_wire, salt, 0)
+        var digits = ""
+        for byte in record:
+            digits = digits + "0123456789abcdef".substring(byte.to_i64() / 16, byte.to_i64() / 16 + 1) + "0123456789abcdef".substring(byte.to_i64() % 16, byte.to_i64() % 16 + 1)
+        expect(digits).to_equal(expected)
+        expect(tls12_gcm_open_handshake(record, key_wire, salt, 0).unwrap()).to_equal(to_u8s(plain))
+        expect(tls12_gcm_open_record(record, key_wire, salt, 0).is_none()).to_equal(true)

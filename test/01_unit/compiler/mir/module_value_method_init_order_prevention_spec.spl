@@ -1,0 +1,57 @@
+# @cover src/compiler/20.hir/module_initialization_order.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention tests for module initialization ordering through methods
+
+Prevents regressions of module_value_passes_statement_through_method_2026-12-24:
+- Transitive function -> method -> method chains reading mutated module state
+  cannot pass a mutating statement.
+- Multiple statements between a value and its dependency check every passed
+  statement for method-mediated state conflicts.
+- Independent methods that do not read mutated state still pass cleanly in both
+  HIR lowering and native LLVM execution.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use test.helpers.native_program_run.{native_program_output}
+
+val FN_TO_METHOD_CHAIN = "var shared = 10\nclass Reader:\n    tag: i64\n    fn leaf() -> i64: shared\n    fn mid() -> i64: self.leaf() + 1\nfn wrap() -> i64: Reader(tag: 0).mid()\nval first: i64 = second + 1\nshared = shared + 5\nval second: i64 = wrap()\nfn main() -> i64:\n    print \"\{first\} \{second\} \{shared\}\"\n    0\n"
+
+val MULTI_STATEMENT_METHOD = "var a = 1\nvar b = 2\nclass State:\n    id: i64\n    fn read_b() -> i64: b\nval top: i64 = tail + 1\na = a + 1\nb = b + 10\nval tail: i64 = State(id: 0).read_b()\nfn main() -> i64:\n    print \"\{top\} \{tail\} \{a\} \{b\}\"\n    0\n"
+
+val DISJOINT_METHOD_PASS = "var a = 1\nvar b = 20\nclass State:\n    id: i64\n    fn read_b() -> i64: b\nval top: i64 = tail + 1\na = a + 5\nval tail: i64 = State(id: 0).read_b()\nfn main() -> i64:\n    print \"\{top\} \{tail\} \{a\} \{b\}\"\n    0\n"
+
+fn hir_first_error(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val _ = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    ""
+
+describe "module initialization method-dependency prevention":
+    it "rejects transitive function-to-method chains that cross a mutating statement":
+        val err = hir_first_error(FN_TO_METHOD_CHAIN, "prev_fn_method_chain")
+        expect(err).to_contain("the module value `second` is needed above the statement in line 8")
+        expect(err).to_contain("both read or change `shared`")
+
+    it "rejects a method-dependent value passing multiple statements when the second mutates shared state":
+        val err = hir_first_error(MULTI_STATEMENT_METHOD, "prev_multi_stmt_method")
+        expect(err).to_contain("the module value `tail` is needed above the statement in line 8")
+        expect(err).to_contain("both read or change `b`")
+
+    it "allows a method reading disjoint state to pass an unrelated statement in HIR and native LLVM":
+        expect(hir_first_error(DISJOINT_METHOD_PASS, "prev_disjoint_hir")).to_equal("")
+        if host_os() != "linux":
+            skip("native LLVM parity for disjoint method pass", "the link line uses Linux linker flags")
+        else:
+            expect(native_program_output(FN_TO_METHOD_CHAIN, "mod_init_prev_chain")).to_contain("both read or change `shared`")
+            expect(native_program_output(MULTI_STATEMENT_METHOD, "mod_init_prev_multi")).to_contain("both read or change `b`")
+            expect(native_program_output(DISJOINT_METHOD_PASS, "mod_init_prev_disjoint")).to_equal("21 20 6 20\n")

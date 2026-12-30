@@ -1,0 +1,40 @@
+# Reproducer spec for optional_bool_condition_is_presence_when_compiled_2026-12-23
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use std.io.{file_write, process_run, env_get}
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn run_source(code: text) -> (text, text, i64):
+    val bin = simple_binary()
+    val (tmp, _err, rc) = process_run("mktemp", ["-d"])
+    expect(rc).to_equal(0)
+    val dir = tmp.trim()
+    val path = "{dir}/repro.spl"
+    val wrote = file_write(path, code)
+    expect(wrote).to_equal(true)
+    val res = process_run(bin, ["check", path])
+    process_run("rm", ["-rf", dir])
+    res
+
+describe "optional bool condition reproducer":
+    it "rejects bare bool? in if, while, and logical operators with E-OPTION-BOOL-COND":
+        val cases = [
+            "fn f(b: bool?) -> i64:\n    if b:\n        return 1\n    0\n",
+            "fn f(b: bool?) -> i64:\n    if b != nil and b:\n        return 1\n    0\n",
+            "fn f(b: bool?) -> i64:\n    while b:\n        return 1\n    0\n",
+            "fn f(b: bool?) -> bool:\n    b and true\n",
+            "fn f(b: bool?) -> bool:\n    false or b\n",
+            "fn f(b: bool?) -> bool:\n    not b\n"
+        ]
+        var i = 0
+        while i < cases.len():
+            val (out, err, code) = run_source(cases[i])
+            val combined = out + err
+            expect(code).to_be_greater_than(0)
+            expect(combined).to_contain("E-OPTION-BOOL-COND")
+            i = i + 1

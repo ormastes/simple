@@ -1,0 +1,65 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Silence W-ARRAY-MIXED-LITERAL behind ?? when the left operand is list?
+
+Verifies the actionable MIR sub-item of
+`native_unannotated_mixed_literal_takes_first_element_kind_2026-12-24`:
+`val d: [list?] = [[1, "x"], None]` followed by `val b = d[1] ?? [7, "q"]`
+(untyped binding) must inherit the unwrapped `list` (`[Any]`) slot type across
+`??`, emitting zero `W-ARRAY-MIXED-LITERAL` advisories and reading `7` and `"q"`
+correctly in native code, while an unannotated mixed literal outside a `list`
+context still emits `W-ARRAY-MIXED-LITERAL`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+fn count_mixed_literal_advisories(source: text) -> i64:
+    val ast = parse_full_frontend(source, "mixed_nc.spl", "mixed_nc", Logger(level: 0))
+    var hl = HirLowering.with_filename("mixed_nc.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val _ = ml.lower_module(hir)
+    var count = 0
+    for adv in ml.mir_advisories:
+        if adv.message.starts_with("W-ARRAY-MIXED-LITERAL:"):
+            count = count + 1
+    count
+
+val SILENT_COALESCE_SRC = r"""fn main():
+    val d: [list?] = [[1, "x"], None]
+    val b = d[1] ?? [7, "q"]
+    val a = d[0] ?? [9, "z"]
+    val m: Dict<text, list> = {"k": [2, "y"]}
+    val c = m["missing"] ?? [3, "w"]
+    print "{b[0]} {b[1]}|{a[0]} {a[1]}|{c[0]} {c[1]}"
+"""
+
+val STILL_WARNS_SRC = r"""fn main() -> i64:
+    val d: [list?] = [[1, "x"], None]
+    val b = d[1] ?? [7, "q"]
+    val plain = [1, "x"]
+    b.len() + plain.len()
+"""
+
+describe "W-ARRAY-MIXED-LITERAL behind ?? on untyped list? bindings":
+    it "is silent behind ?? on [list?] and Dict<text, list>, and still warns on unannotated mixed literal":
+        step("Check zero W-ARRAY-MIXED-LITERAL advisories for d[1] ?? [7, \"q\"] and m[\"missing\"] ?? [3, \"w\"]")
+        expect(count_mixed_literal_advisories(SILENT_COALESCE_SRC)).to_equal(0)
+        step("Check unannotated plain = [1, \"x\"] beside it still emits 1 advisory")
+        expect(count_mixed_literal_advisories(STILL_WARNS_SRC)).to_equal(1)
+
+    if host_os() != "linux":
+        skip("reads coalesced list fallback elements natively", "the link line uses Linux linker flags")
+    else:
+        it "reads coalesced list fallback elements natively":
+            step("Compile and execute d[1] ?? [7, \"q\"] and m[\"missing\"] ?? [3, \"w\"] natively")
+            expect(native_program_output(SILENT_COALESCE_SRC, "mixed_lit_coalesce_list_opt")).to_equal("7 q|1 x|3 w\n")

@@ -1,0 +1,75 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: scalar T? through generic T parameters preserves Option roundtrips and nested options
+
+Prevention spec for `native_scalar_option_in_generic_parameter_reads_bare_payload_2026-12-25`:
+Verifies that converting scalar `T?` arguments via `scalar_option_word_v1` for
+erased generic `T` parameters and reconstructing canonical Option handles at
+`-> T` and `-> T?` call boundaries preserves:
+- `same<T>(x: T) -> T` roundtrips (`??`, typed `i64?` binding, wide `i64 > 2^60`, `u64 >= 2^63`, `f64`, `bool`, `i32`, `None`)
+- `same<T>(a: T, b: T) -> bool` equality against plain scalars, other options, and `nil`
+- `first(o, 5)` and `first(nil, o)` mixed option/scalar/nil calls
+- nested `wrap<T>(x: T) -> T?` preserving `Some(Some(3))` vs `Some(None)`
+- `test/fixtures/repro/rel100_c21f/option_word_places.spl`
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_SRC = r"""fn same<T>(x: T) -> T: x
+fn eq<T>(a: T, b: T) -> bool: a == b
+fn first<T>(x: T, y: T) -> T: x
+fn wrap<T>(x: T) -> T?: Some(x)
+
+fn main():
+    val o3: i64? = Some(3)
+    val on: i64? = None
+    val ow: i64? = Some(4611686018427387904)
+    val ou: u64? = Some(9223372036854775808u64)
+    val o32: i32? = Some(42i32)
+    val of: f64? = Some(2.5)
+    val ob: bool? = Some(false)
+    val s3: i64? = same(o3)
+    val sn: i64? = same(on)
+    val sw: i64? = same(ow)
+    val su: u64? = same(ou)
+    val s32: i32? = same(o32)
+    val sf: f64? = same(of)
+    val sb: bool? = same(ob)
+    print "same:{s3 ?? -1} {sn ?? -1} {sw ?? -1} {su ?? 0u64} {s32 ?? -1i32} {sf ?? -1.0} {sb ?? true}"
+    print "eq:{eq(o3, 3)} {eq(o3, o3)} {eq(on, nil)} {eq(o3, nil)} {eq(of, 2.5)} {eq(ob, false)}"
+    print "mix:{first(o3, 5) ?? -1} {first(on, 5) ?? -1}"
+    val w3 = wrap(o3)
+    val wn = wrap(on)
+    var w3_out = "outer_none"
+    if val inner = w3:
+        if val v = inner:
+            w3_out = "some:{v}"
+        else:
+            w3_out = "inner_none"
+    var wn_out = "outer_none"
+    if val inner = wn:
+        if val v = inner:
+            wn_out = "some:{v}"
+        else:
+            wn_out = "inner_none"
+    print "wrap:{w3_out} {wn_out}"
+"""
+
+describe "scalar T? generic T parameter roundtrips and nested options (prevention, native)":
+    if host_os() != "linux":
+        skip("preserves same, eq, mixed first, and nested wrap natively", "the link line uses Linux linker flags")
+        skip("keeps option_word_places.spl passing", "the link line uses Linux linker flags")
+    else:
+        it "preserves same, eq, mixed first, and nested wrap natively":
+            step("Compile and execute generic option roundtrip prevention program natively")
+            val expected = "same:3 -1 4611686018427387904 9223372036854775808 42 2.5 false\neq:true true true false true true\nmix:3 -1\nwrap:some:3 inner_none\n"
+            expect(native_program_output(PREVENTION_SRC, "scalar_opt_generic_param_prev")).to_equal(expected)
+
+        it "keeps option_word_places.spl passing":
+            step("Compile and execute test/fixtures/repro/rel100_c21f/option_word_places.spl")
+            val out = native_program_output(file_read("test/fixtures/repro/rel100_c21f/option_word_places.spl"), "scalar_opt_generic_param_owp")
+            expect(out.trim()).to_equal("")

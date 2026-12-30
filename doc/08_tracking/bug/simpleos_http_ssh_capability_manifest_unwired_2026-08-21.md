@@ -1,6 +1,6 @@
 # HTTP and SSH capability manifests are not wired to production owners
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: CLOSED (P3) — 2026-12-22: HttpServer and SshDaemon capability manifest wiring verified across contract (2/2), unit (13/13), and system (3/3) specs.
 
 ## 2026-12-16 Wave 3 (`rel100-closeout4-w3`, `440f06928e84`)
 

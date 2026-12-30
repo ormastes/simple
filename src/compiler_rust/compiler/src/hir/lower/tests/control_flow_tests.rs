@@ -117,7 +117,7 @@ fn nested_block_lambda_keeps_outer_capture_slot_after_scope_restore() {
 #[test]
 fn test_lower_while_loop() {
     let module =
-        parse_and_lower("fn count() -> i64:\n    let x: i64 = 0\n    while x < 10:\n        x = x + 1\n    return x\n")
+        parse_and_lower("fn count() -> i64:\n    var x: i64 = 0\n    while x < 10:\n        x = x + 1\n    return x\n")
             .unwrap();
 
     let func = &module.functions[0];
@@ -1664,6 +1664,21 @@ fn optional_chain_lowers_to_presence_tested_access() {
     }
 }
 
+/// On a `Result`, `recv?.member` is `(recv?).member`: the Err is returned from the
+/// function. An optional receiver only navigates and never returns.
+#[test]
+fn optional_chain_on_a_result_returns_the_err() {
+    let module = parse_and_lower(
+        "class Node:\n    v: i64\n\nfn load(n: i64) -> Result<Node, text>:\n    if n < 0:\n        return Err(\"no\")\n    return Ok(Node(v: n))\n\nfn chained(n: i64) -> Result<i64, text>:\n    val v = load(n)?.v\n    return Ok(v)\n\nfn unknown(n: Any) -> Result<i64, text>:\n    val v = n?.v\n    return Ok(1)\n\nfn navigated(n: Node?) -> Result<i64, text>:\n    val v = n?.v ?? 0\n    return Ok(v)\n",
+    )
+    .unwrap();
+    for (name, returns_err) in [("chained", true), ("unknown", true), ("navigated", false)] {
+        let func = module.functions.iter().find(|f| f.name == name).expect("fn");
+        let link = format!("{:?}", func.body.first().expect("let"));
+        assert_eq!(link.contains("Return("), returns_err, "{name}: {link}");
+    }
+}
+
 #[test]
 fn positional_args_after_named_fill_lowest_unfilled_slots() {
     // seed_jit_hir_positional_after_named_arg_2026-11-04: the JIT HIR used to
@@ -1965,4 +1980,112 @@ fn lambda_locals_keep_their_own_slots() {
     for name in ["x", "g", "y", "h", "b"] {
         assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name} in {names:?}");
     }
+}
+
+/// Bug: seed_match_literal_and_if_val_exists_on_optional_2026-12-26
+/// Non-nil literal and range arms over an optional (`i64?`, `u8?`, `text?`,
+/// `bool?`, `f64?`) must guard with `rt_is_some` and unwrap via
+/// `rt_unwrap_or_self` so absent `nil` (raw sentinel 3) never matches `case 3:`
+/// and `Some(3)` extracts `3` before comparing.
+#[test]
+fn optional_match_literal_guards_with_rt_is_some_and_unwraps() {
+    let src = "\
+fn f_i64_stmt(x: i64?) -> i64:
+    match x:
+        case 3: return 1
+        case _: return 0
+
+fn f_i64_expr(x: i64?) -> i64:
+    val r = match x:
+        case 3: 1
+        case _: 0
+    r
+
+fn f_u8_stmt(x: u8?) -> i64:
+    match x:
+        case 3: return 1
+        case _: return 0
+
+fn f_text_stmt(x: text?) -> i64:
+    match x:
+        case \"hi\": return 1
+        case _: return 0
+
+fn f_bool_stmt(x: bool?) -> i64:
+    match x:
+        case true: return 1
+        case _: return 0
+";
+    let module = parse_and_lower(src).unwrap();
+    for fname in ["f_i64_stmt", "f_i64_expr", "f_u8_stmt", "f_text_stmt", "f_bool_stmt"] {
+        let func = module
+            .functions
+            .iter()
+            .find(|f| f.name == fname)
+            .unwrap_or_else(|| panic!("missing {fname}"));
+        let repr = format!("{:?}", func.body);
+        assert!(repr.contains("rt_is_some"), "{fname} must guard with rt_is_some: {repr}");
+        assert!(
+            repr.contains("rt_unwrap_or_self"),
+            "{fname} must unwrap optional payload with rt_unwrap_or_self: {repr}"
+        );
+        if fname == "f_text_stmt" {
+            assert!(repr.contains("rt_string_eq"), "{fname} must compare text with rt_string_eq: {repr}");
+        }
+    }
+}
+
+/// Bug: seed_match_literal_and_if_val_exists_on_optional_2026-12-26
+/// All four `let_pattern` sites (`if val`, `elif val`, `while val`, expression
+/// `if val`) must use `rt_is_present` when the condition is `expr.?` so empty
+/// lists/strings are treated as absent, matching `if x.?` and `match x.?`.
+#[test]
+fn if_elif_while_val_exists_check_uses_rt_is_present() {
+    let src = "\
+fn f_if(x: [i64]?) -> i64:
+    if val v = x.?:
+        return v.len()
+    0
+
+fn f_elif(a: bool, x: [i64]?) -> i64:
+    if a:
+        return 1
+    elif val v = x.?:
+        return v.len()
+    0
+
+fn f_while(x: text?) -> i64:
+    while val v = x.?:
+        return v.len()
+    0
+
+fn f_expr(x: text?) -> i64:
+    val n = if val v = x.?: v.len() else: 0
+    n
+
+fn f_plain_if_val(x: [i64]?) -> i64:
+    if val v = x:
+        return v.len()
+    0
+";
+    let module = parse_and_lower(src).unwrap();
+    for fname in ["f_if", "f_elif", "f_while", "f_expr"] {
+        let func = module
+            .functions
+            .iter()
+            .find(|f| f.name == fname)
+            .unwrap_or_else(|| panic!("missing {fname}"));
+        let repr = format!("{:?}", func.body);
+        assert!(
+            repr.contains("rt_is_present"),
+            "{fname} must test .? with rt_is_present: {repr}"
+        );
+        assert!(
+            !repr.contains("rt_is_some"),
+            "{fname} must not bypass .? presence with rt_is_some: {repr}"
+        );
+    }
+    let plain = module.functions.iter().find(|f| f.name == "f_plain_if_val").unwrap();
+    let plain_repr = format!("{:?}", plain.body);
+    assert!(plain_repr.contains("rt_is_some"), "plain if val keeps rt_is_some: {plain_repr}");
 }

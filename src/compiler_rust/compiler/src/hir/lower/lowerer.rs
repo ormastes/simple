@@ -28,6 +28,10 @@ type UniqueStructOwners = std::sync::Arc<HashMap<String, String>>;
 type StructModuleOwners = std::sync::Arc<HashMap<PathBuf, String>>;
 type DuplicateGlobalStructDefs = std::sync::Arc<HashMap<String, Vec<Vec<(String, Type)>>>>;
 type AmbiguousFieldNames = std::sync::Arc<HashSet<String>>;
+/// An enum registered by an import: name, type, file.
+pub(super) type LoadedEnum = (String, super::super::types::HirType, std::path::PathBuf);
+/// Field names by variant, for variants whose fields are all named.
+pub(super) type EnumPayloadFieldNames = HashMap<String, Vec<String>>;
 type GlobalEnumDefs = std::sync::Arc<HashMap<String, Vec<(String, Option<Vec<Type>>)>>>;
 pub(crate) type QualifiedImportFunctions = std::sync::Arc<HashMap<String, String>>;
 
@@ -77,6 +81,36 @@ pub(crate) enum LiteralRange {
     Float(f64, f64),
 }
 
+/// What a `&mut T` (or `mut T`) parameter borrows, as its function declares it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BorrowedParam {
+    /// A type parameter of the function.
+    Generic,
+    List,
+    /// Decided in the callee's module: a value struct or list written in place.
+    InPlace,
+    /// Decided in the callee's module: written back via `rt_mut_param_set`/`take`.
+    WriteBack,
+    /// A type with this name: struct, class, enum, number, ...
+    Named(String),
+    Other,
+}
+
+/// The `&mut` parameters of a native project.
+#[derive(Debug, Default)]
+pub(crate) struct BorrowedParams {
+    /// By the mangled name of the function; only functions that have one. A call
+    /// through a module's name (`m.f(x)`) finds its row only here.
+    pub functions: HashMap<String, Vec<Option<BorrowedParam>>>,
+    /// By the mangled name of the method (`prefix__Owner_dot_method`), excluding
+    /// `self`; only methods that have a `&mut` user parameter.
+    pub methods: HashMap<String, Vec<Option<BorrowedParam>>>,
+    /// Is a type a value struct? Without the names that are a struct in one
+    /// module and a class in another. Retained as a fallback when a callee's
+    /// borrowed type could not be resolved in its defining module.
+    pub value_kinds: HashMap<String, bool>,
+}
+
 pub struct Lowerer {
     pub(super) module: HirModule,
     pub(super) globals: HashMap<String, TypeId>,
@@ -114,6 +148,11 @@ pub struct Lowerer {
     /// function being lowered. A guessed float is not evidence, so the
     /// float-into-int errors and the int/float value join skip that function.
     pub(super) guessed_float_in_function: std::cell::Cell<bool>,
+    /// Sticky per function: a suffix-search guess produced any primitive scalar
+    /// type (`Int | Float | Bool | Char | UnitType`) in the function being
+    /// lowered. A guessed scalar is not evidence, so non-literal expressions
+    /// skip `reject_scalar_for_struct_slot` in that function.
+    pub(super) guessed_scalar_in_function: std::cell::Cell<bool>,
     /// Declaration line of the function currently being lowered. Recorded so the
     /// `lenient_types` unresolved-name fallback can attribute the global it
     /// emits to a source location; `Expr::Identifier` carries no span of its own.
@@ -192,12 +231,25 @@ pub struct Lowerer {
     /// imported explicitly. Any later load (incl. dependency-only) of a same-named
     /// enum from another file must not replace it in the bare-name registry.
     pub(super) direct_enum_owners: HashMap<String, PathBuf>,
+    /// Type aliases bound by the `use` lines of the module being lowered:
+    /// alias -> (original name, aliased type). A dependency may declare or
+    /// import another type under the alias name while it loads, so these are
+    /// restored once every import is in (`reassert_direct_type_aliases`).
+    pub(super) direct_type_aliases: HashMap<String, (String, TypeId)>,
+    /// `use a.b as g` / `use a.b` of the module being lowered: `g` / `b` ->
+    /// `a.b`. A module import loads none of the module's types; `g.Type(...)`
+    /// loads the one it names (`qualified_import_constructor_type`).
+    pub(super) module_import_paths: HashMap<String, simple_parser::ast::ModulePath>,
+    /// Per module import: the module's file and the names of the structs and
+    /// classes it declares (`None`: not a resolvable module). Filled on first
+    /// use by `module_import_type_file`.
+    pub(super) module_import_type_names: HashMap<String, Option<(PathBuf, HashSet<String>)>>,
     /// Enum names some `use` of the module being lowered requests explicitly.
     pub(super) direct_enum_wanted: HashSet<String>,
     /// Active `load_imported_types` import keys, outermost first.
     pub(super) import_key_stack: Vec<(PathBuf, String)>,
     /// Per import key: every enum registered while that import was loading.
-    pub(super) enum_loads: HashMap<(PathBuf, String), Vec<(String, super::super::types::HirType, PathBuf)>>,
+    pub(super) enum_loads: HashMap<(PathBuf, String), Vec<LoadedEnum>>,
     /// Memory safety warning collector
     pub(super) memory_warnings: MemoryWarningCollector,
     /// Lifetime inference context for tracking reference lifetimes
@@ -232,6 +284,8 @@ pub struct Lowerer {
     /// constructor-call default `T(...)` is lowered in the caller only when `T`
     /// is not one of these (a local `T` would shadow the callee type).
     pub(super) own_declared_type_names: std::collections::HashSet<String>,
+    /// Bare names registered both as `struct` and as `class` in this module.
+    pub(super) mixed_kind_type_names: std::collections::HashSet<String>,
     /// Names this module imports by `use` (`*` for a glob import). A constructor
     /// default is lowered in the caller only for a type the caller itself sees.
     pub(super) own_imported_names: std::collections::HashSet<String>,
@@ -296,6 +350,19 @@ pub struct Lowerer {
     /// a literal non-bool argument at a `bool` parameter is rejected at
     /// lowering so the JIT lane cannot re-tag it into a corrupt value.
     pub(super) fn_param_bool: HashMap<String, Vec<bool>>,
+    /// Per-parameter DI-injected slots (`@inject` / `@sys_inject` function or
+    /// parameter-level `@inject`), parallel to `fn_param_names`. Omitted
+    /// injected parameters are resolved during MIR DI lowering, so HIR
+    /// positional arity checks must not refuse them early.
+    pub(super) fn_inject_params: HashMap<String, Vec<bool>>,
+    /// Which parameters of a function are `&mut`.
+    pub(super) fn_param_borrowed: HashMap<String, Vec<Option<BorrowedParam>>>,
+    /// Which parameters of a function-typed value (`TypeId` of `HirType::Function`,
+    /// which is not interned) are `&mut`.
+    pub(super) fn_type_borrowed_params: HashMap<TypeId, Vec<Option<BorrowedParam>>>,
+    /// The same for `Owner.method`, without `self`. Empty when two owners of
+    /// one name disagree.
+    pub(super) method_param_borrowed: HashMap<String, Vec<Option<BorrowedParam>>>,
     /// Per-parameter declared simple type name (`Kind` or `Kind?` -> "Kind"),
     /// parallel to `fn_param_names`. Lets the enum-slot admission check
     /// (`reject_callable_for_enum_slot`) see a callee whose HIR value type is
@@ -328,6 +395,12 @@ pub struct Lowerer {
     /// empties the entry. Consumed by `bind_named_method_args` so a named
     /// argument binds to its declared slot, as in the interpreter.
     pub(super) method_param_names: HashMap<String, Vec<String>>,
+    /// Parameter count of each trait method that declares a default, by method name
+    /// (the largest, when traits share the name). A receiver of unknown type may not
+    /// omit any: see `reject_default_of_unknown_receiver`.
+    pub(super) trait_defaulted_method_arity: HashMap<String, usize>,
+    /// Types whose `new` declares no return type: an initializer, not a factory.
+    pub(super) initializer_new_types: std::collections::HashSet<String>,
     /// Declared word-array shape per array parameter (`[i64]`, `List<u32>`, `[[i64]]`, `[i64]?`),
     /// parallel to `fn_param_type_names` / `method_param_type_names`, keyed the
     /// same way. Lets the `[u8]`-into-word-array check see a slot whose type is
@@ -344,6 +417,10 @@ pub struct Lowerer {
     /// their call results become ANY and field access on them fails. Resolved
     /// into `method_return_types` in Pass 0.5c (additive: upgrade-only).
     pub(super) global_fn_return_types: Option<std::sync::Arc<HashMap<String, Type>>>,
+    /// Native project: the `&mut` parameters of all its modules.
+    pub(super) project_borrowed_params: Option<std::sync::Arc<BorrowedParams>>,
+    /// Native project: mangled symbol -> per-parameter read-only/non-retaining flags.
+    pub(super) project_readonly_params: Option<std::sync::Arc<HashMap<String, Vec<bool>>>>,
     pub(super) global_method_param_defaults: Option<std::sync::Arc<std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>>>,
     /// Module-qualified source call (`variables.env_get`) to its exact native
     /// owner. Native-project builds populate this before expression lowering
@@ -418,6 +495,13 @@ pub struct Lowerer {
     /// owner, decoded from every `__simple_flatten_module_namespace__` marker
     /// (`use a.b` / `use a.b as m`). Consumed by `resolve_flatten_namespace_*`.
     pub(super) flatten_owner_module_namespaces: HashMap<String, HashMap<String, String>>,
+    /// Function-body `use` imports active while lowering the current function.
+    /// Saved/cleared/restored per function in `lower_function` so a local `use`
+    /// inside `fn f()` settles co-compiled name collisions in `f`'s body without
+    /// leaking to sibling functions.
+    pub(super) local_fn_import_bindings: HashMap<String, (String, String)>,
+    pub(super) local_fn_glob_sources: Vec<String>,
+    pub(super) local_fn_module_namespaces: HashMap<String, String>,
     /// Flatten owner of the function whose body is being lowered.
     pub(super) current_function_owner: Option<String>,
     /// Flattened unit only: module-global name declared by two or more
@@ -425,6 +509,9 @@ pub struct Lowerer {
     /// declarations are lowered under `flattened_global_symbol` (see
     /// `module_lowering/flatten_global_owner.rs`).
     pub(super) flatten_global_owners: HashMap<String, Vec<Option<String>>>,
+    /// Flattened unit only: every module-global name (colliding or not) ->
+    /// owner of each declaration in item order.
+    pub(super) flatten_all_global_owners: HashMap<String, Vec<Option<String>>>,
     /// Owner-exact symbol of each colliding flattened global -> its owner.
     pub(super) flatten_global_symbol_owners: HashMap<String, Option<String>>,
     pub(super) extern_alias_global_collisions: HashSet<String>,
@@ -441,11 +528,6 @@ pub struct Lowerer {
     /// When true, unknown types resolve to ANY instead of erroring.
     /// This allows compilation to proceed even when imports can't be fully resolved.
     pub(super) lenient_types: bool,
-    /// Reject mutating array methods (`.push()` / `.append()`) on `val` local
-    /// array bindings (TODO #1002). Enabled on all HIR/JIT/single-file compile
-    /// lanes; disabled only in `native_project` multi-file bootstrap where
-    /// legacy `src/compiler` files still mutate `val arr = []` bindings.
-    pub(super) enforce_val_array_immutability: bool,
     /// Names that `lenient_types` lowered to `HirExprKind::Global` because they
     /// resolved to nothing. Each becomes a `GlobalLoad` and, if no other module
     /// defines it, an undeclared symbol that only fails at LINK time with no
@@ -454,8 +536,12 @@ pub struct Lowerer {
     pub(super) lenient_globals: LenientGlobalCollector,
     /// Names of extern function declarations for codegen
     pub(super) extern_fn_names: HashSet<String>,
+    /// Function names whose `i64` return word carries an erased tagged
+    /// `RuntimeValue` (thin wrappers around `rt_enum_payload` / `rt_tuple_get` / etc.).
+    pub(super) erased_runtime_value_fns: HashSet<String>,
     /// Function names imported via `use` statements (should not become globals in MIR)
     pub(super) imported_function_names: HashSet<String>,
+    pub(super) imported_readonly_params: HashMap<String, Vec<bool>>,
     /// `HirType::Function` of each imported free function, for the function
     /// used as a VALUE. `globals` keeps the RETURN type under the same name
     /// (callers read it that way), so a value reference typed from `globals`
@@ -572,23 +658,39 @@ pub struct Lowerer {
     /// a field with NO declared default keeps the `Nil` placeholder exactly as
     /// before.
     pub(super) struct_field_defaults: HashMap<String, HashMap<String, Expr>>,
+    /// Flatten owner of each type in `struct_field_defaults` (`None`: the entry,
+    /// or a unit that is not flattened). See `lower_field_default`.
+    pub(super) struct_field_default_owners: HashMap<String, Option<String>>,
     /// Authored field types and declaration provenance keyed by receiver TypeId.
     /// A reused type id from conflicting owners is tombstoned, not guessed. Preserve
     /// Optional and generic structure: only payload bindings may acquire the
     /// inner trait identity; the Option carrier itself must never acquire it.
     pub(super) struct_field_declared_types: HashMap<TypeId, Option<(String, HashMap<String, Type>)>>,
+    /// Payload field names by enum name: `HirType::Enum` keeps the payload
+    /// types only. One entry for each declaration of that name.
+    pub(super) enum_payload_field_names: HashMap<String, Vec<EnumPayloadFieldNames>>,
     /// Local bindings authored as untyped empty array literals (`var xs = []`).
     ///
     /// These start as `[Any]` placeholders in HIR so later builtin `append`
     /// calls can specialize the local to the appended element type instead of
     /// freezing the seed to the configured scalar default element type.
     pub(super) untyped_empty_array_locals: HashSet<usize>,
+    /// Local bindings authored without an explicit type annotation whose
+    /// initial array literal defaulted to `[i64]` (e.g. `var xs = [1]`).
+    /// If a `u64` element or `[u64]` array is later pushed/extended into `xs`,
+    /// `xs` widens to `[Any]` so subsequent element reads preserve `HeapUInt`
+    /// values `>= 2^63` instead of unboxing them as signed `i64`.
+    pub(super) undeclared_i64_array_locals: HashSet<usize>,
     /// Active function generic parameter names (type & const generic params).
     pub(super) active_fn_generic_params: Vec<String>,
     /// Active function generic trait bounds (e.g. `C: FromIterator<...>`).
     pub(super) active_fn_generic_bounds: Vec<HirGenericBound>,
     /// Active impl/struct generic parameter names (type & const generic params).
     pub(super) active_impl_generic_params: Vec<String>,
+    /// Active `(type_name, resolved_type_id)` of the enclosing `impl` block so
+    /// parameterized builtin `impl` targets (`Result<T, E>`, `Option<T>`, `[T]`)
+    /// give `self` its real `HirType` instead of falling back to `TypeId::VOID`.
+    pub(super) active_impl_target: Option<(String, TypeId)>,
     /// Expected target TypeId propagated from `let x: Target = ...` or return types.
     pub(super) expected_target_type: Option<TypeId>,
     /// Active impl associated type bindings (`Self.Item -> Type`).
@@ -668,6 +770,7 @@ impl Lowerer {
             try_err_only_types: HashSet::new(),
             last_method_return_guessed: std::cell::Cell::new(false),
             guessed_float_in_function: std::cell::Cell::new(false),
+            guessed_scalar_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
             current_stmt_line: None,
@@ -686,6 +789,9 @@ impl Lowerer {
             resolved_import_paths: std::cell::RefCell::new(HashMap::new()),
             dependency_import_depth: 0,
             direct_enum_owners: HashMap::new(),
+            direct_type_aliases: HashMap::new(),
+            module_import_paths: HashMap::new(),
+            module_import_type_names: HashMap::new(),
             direct_enum_wanted: HashSet::new(),
             import_key_stack: Vec::new(),
             enum_loads: HashMap::new(),
@@ -700,6 +806,7 @@ impl Lowerer {
             own_declared_function_names: std::collections::HashSet::new(),
             trait_implementor_names: std::collections::HashSet::new(),
             own_declared_type_names: std::collections::HashSet::new(),
+            mixed_kind_type_names: std::collections::HashSet::new(),
             own_imported_names: std::collections::HashSet::new(),
             imported_type_owners: HashMap::new(),
             imported_fn_owners: HashMap::new(),
@@ -719,8 +826,12 @@ impl Lowerer {
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
+            local_fn_import_bindings: HashMap::new(),
+            local_fn_glob_sources: Vec::new(),
+            local_fn_module_namespaces: HashMap::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
+            flatten_all_global_owners: HashMap::new(),
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
@@ -742,6 +853,10 @@ impl Lowerer {
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
+            fn_inject_params: HashMap::new(),
+            fn_param_borrowed: HashMap::new(),
+            fn_type_borrowed_params: HashMap::new(),
+            method_param_borrowed: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
             fn_param_trait_slots: HashMap::new(),
@@ -749,18 +864,23 @@ impl Lowerer {
             method_param_optional_slots: HashMap::new(),
             method_param_trait_slots: HashMap::new(),
             method_param_names: HashMap::new(),
+            trait_defaulted_method_arity: HashMap::new(),
+            initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
+            project_borrowed_params: None,
+            project_readonly_params: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
-            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
+            erased_runtime_value_fns: HashSet::new(),
             imported_function_names: HashSet::new(),
+            imported_readonly_params: HashMap::new(),
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
@@ -783,15 +903,19 @@ impl Lowerer {
             duplicate_global_struct_defs: None,
             struct_decl_files: HashMap::new(),
             struct_field_defaults: HashMap::new(),
+            struct_field_default_owners: HashMap::new(),
             struct_field_declared_types: HashMap::new(),
+            enum_payload_field_names: HashMap::new(),
             ambiguous_field_names: None,
             global_enum_defs: None,
             user_option_shaped_cache: None,
             merged_global_enum_names: None,
             untyped_empty_array_locals: HashSet::new(),
+            undeclared_i64_array_locals: HashSet::new(),
             active_fn_generic_params: Vec::new(),
             active_fn_generic_bounds: Vec::new(),
             active_impl_generic_params: Vec::new(),
+            active_impl_target: None,
             expected_target_type: None,
             active_self_assoc_types: HashMap::new(),
         }
@@ -818,6 +942,7 @@ impl Lowerer {
             try_err_only_types: HashSet::new(),
             last_method_return_guessed: std::cell::Cell::new(false),
             guessed_float_in_function: std::cell::Cell::new(false),
+            guessed_scalar_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
             current_stmt_line: None,
@@ -836,6 +961,9 @@ impl Lowerer {
             resolved_import_paths: std::cell::RefCell::new(HashMap::new()),
             dependency_import_depth: 0,
             direct_enum_owners: HashMap::new(),
+            direct_type_aliases: HashMap::new(),
+            module_import_paths: HashMap::new(),
+            module_import_type_names: HashMap::new(),
             direct_enum_wanted: HashSet::new(),
             import_key_stack: Vec::new(),
             enum_loads: HashMap::new(),
@@ -850,6 +978,7 @@ impl Lowerer {
             own_declared_function_names: std::collections::HashSet::new(),
             trait_implementor_names: std::collections::HashSet::new(),
             own_declared_type_names: std::collections::HashSet::new(),
+            mixed_kind_type_names: std::collections::HashSet::new(),
             own_imported_names: std::collections::HashSet::new(),
             imported_type_owners: HashMap::new(),
             imported_fn_owners: HashMap::new(),
@@ -869,8 +998,12 @@ impl Lowerer {
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
+            local_fn_import_bindings: HashMap::new(),
+            local_fn_glob_sources: Vec::new(),
+            local_fn_module_namespaces: HashMap::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
+            flatten_all_global_owners: HashMap::new(),
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
@@ -892,6 +1025,10 @@ impl Lowerer {
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
+            fn_inject_params: HashMap::new(),
+            fn_param_borrowed: HashMap::new(),
+            fn_type_borrowed_params: HashMap::new(),
+            method_param_borrowed: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
             fn_param_trait_slots: HashMap::new(),
@@ -899,18 +1036,23 @@ impl Lowerer {
             method_param_optional_slots: HashMap::new(),
             method_param_trait_slots: HashMap::new(),
             method_param_names: HashMap::new(),
+            trait_defaulted_method_arity: HashMap::new(),
+            initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
+            project_borrowed_params: None,
+            project_readonly_params: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
-            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
+            erased_runtime_value_fns: HashSet::new(),
             imported_function_names: HashSet::new(),
+            imported_readonly_params: HashMap::new(),
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
@@ -933,15 +1075,19 @@ impl Lowerer {
             duplicate_global_struct_defs: None,
             struct_decl_files: HashMap::new(),
             struct_field_defaults: HashMap::new(),
+            struct_field_default_owners: HashMap::new(),
             struct_field_declared_types: HashMap::new(),
+            enum_payload_field_names: HashMap::new(),
             ambiguous_field_names: None,
             global_enum_defs: None,
             user_option_shaped_cache: None,
             merged_global_enum_names: None,
             untyped_empty_array_locals: HashSet::new(),
+            undeclared_i64_array_locals: HashSet::new(),
             active_fn_generic_params: Vec::new(),
             active_fn_generic_bounds: Vec::new(),
             active_impl_generic_params: Vec::new(),
+            active_impl_target: None,
             expected_target_type: None,
             active_self_assoc_types: HashMap::new(),
         }
@@ -991,6 +1137,7 @@ impl Lowerer {
             try_err_only_types: HashSet::new(),
             last_method_return_guessed: std::cell::Cell::new(false),
             guessed_float_in_function: std::cell::Cell::new(false),
+            guessed_scalar_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
             current_stmt_line: None,
@@ -1009,6 +1156,9 @@ impl Lowerer {
             resolved_import_paths: std::cell::RefCell::new(HashMap::new()),
             dependency_import_depth: 0,
             direct_enum_owners: HashMap::new(),
+            direct_type_aliases: HashMap::new(),
+            module_import_paths: HashMap::new(),
+            module_import_type_names: HashMap::new(),
             direct_enum_wanted: HashSet::new(),
             import_key_stack: Vec::new(),
             enum_loads: HashMap::new(),
@@ -1023,6 +1173,7 @@ impl Lowerer {
             own_declared_function_names: std::collections::HashSet::new(),
             trait_implementor_names: std::collections::HashSet::new(),
             own_declared_type_names: std::collections::HashSet::new(),
+            mixed_kind_type_names: std::collections::HashSet::new(),
             own_imported_names: std::collections::HashSet::new(),
             imported_type_owners: HashMap::new(),
             imported_fn_owners: HashMap::new(),
@@ -1042,8 +1193,12 @@ impl Lowerer {
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
+            local_fn_import_bindings: HashMap::new(),
+            local_fn_glob_sources: Vec::new(),
+            local_fn_module_namespaces: HashMap::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
+            flatten_all_global_owners: HashMap::new(),
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
@@ -1065,6 +1220,10 @@ impl Lowerer {
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
+            fn_inject_params: HashMap::new(),
+            fn_param_borrowed: HashMap::new(),
+            fn_type_borrowed_params: HashMap::new(),
+            method_param_borrowed: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
             fn_param_trait_slots: HashMap::new(),
@@ -1072,18 +1231,23 @@ impl Lowerer {
             method_param_optional_slots: HashMap::new(),
             method_param_trait_slots: HashMap::new(),
             method_param_names: HashMap::new(),
+            trait_defaulted_method_arity: HashMap::new(),
+            initializer_new_types: std::collections::HashSet::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
+            project_borrowed_params: None,
+            project_readonly_params: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
-            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
+            erased_runtime_value_fns: HashSet::new(),
             imported_function_names: HashSet::new(),
+            imported_readonly_params: HashMap::new(),
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
@@ -1106,15 +1270,19 @@ impl Lowerer {
             duplicate_global_struct_defs: None,
             struct_decl_files: HashMap::new(),
             struct_field_defaults: HashMap::new(),
+            struct_field_default_owners: HashMap::new(),
             struct_field_declared_types: HashMap::new(),
+            enum_payload_field_names: HashMap::new(),
             ambiguous_field_names: None,
             global_enum_defs: None,
             user_option_shaped_cache: None,
             merged_global_enum_names: None,
             untyped_empty_array_locals: HashSet::new(),
+            undeclared_i64_array_locals: HashSet::new(),
             active_fn_generic_params: Vec::new(),
             active_fn_generic_bounds: Vec::new(),
             active_impl_generic_params: Vec::new(),
+            active_impl_target: None,
             expected_target_type: None,
             active_self_assoc_types: HashMap::new(),
         }
@@ -1140,10 +1308,6 @@ impl Lowerer {
     /// This allows compilation to proceed even when imports can't be fully resolved.
     pub fn set_lenient_types(&mut self, lenient: bool) {
         self.lenient_types = lenient;
-    }
-
-    pub fn set_enforce_val_array_immutability(&mut self, enforce: bool) {
-        self.enforce_val_array_immutability = enforce;
     }
 
     /// Make an untyped value at a typed use an error instead of a warning
@@ -1211,6 +1375,45 @@ impl Lowerer {
 
     pub fn set_global_fn_return_types(&mut self, defs: std::sync::Arc<HashMap<String, Type>>) {
         self.global_fn_return_types = Some(defs);
+    }
+
+    pub(crate) fn set_project_borrowed_params(&mut self, params: std::sync::Arc<BorrowedParams>) {
+        self.project_borrowed_params = Some(params);
+    }
+
+    pub(crate) fn set_project_readonly_params(&mut self, params: std::sync::Arc<HashMap<String, Vec<bool>>>) {
+        self.project_readonly_params = Some(params);
+    }
+
+    pub(super) fn record_imported_readonly_params(&mut self, local_name: &str, mangled: &str) {
+        if self.own_declared_function_names.contains(local_name) {
+            return;
+        }
+        let Some(row) = self
+            .project_readonly_params
+            .as_ref()
+            .and_then(|map| map.get(mangled))
+            .filter(|row| row.iter().any(|&b| b))
+        else {
+            // Fail closed: poison any earlier entry under this bare name.
+            self.imported_readonly_params.insert(local_name.to_string(), Vec::new());
+            return;
+        };
+        match self.imported_readonly_params.get_mut(local_name) {
+            Some(existing) => {
+                // Conflicting/repeated import of the same bare name fails closed.
+                existing.clear();
+            }
+            None => {
+                self.imported_readonly_params
+                    .insert(local_name.to_string(), row.clone());
+            }
+        }
+    }
+
+    pub(super) fn poison_imported_readonly_params(&mut self, local_name: &str) {
+        self.imported_readonly_params
+            .insert(local_name.to_string(), Vec::new());
     }
 
     pub(crate) fn set_qualified_import_functions(&mut self, functions: QualifiedImportFunctions) {
@@ -1359,6 +1562,43 @@ impl Lowerer {
         }
     }
 
+    /// Call it wherever an enum declaration is registered.
+    pub(super) fn record_enum_payload_field_names(&mut self, e: &simple_parser::ast::EnumDef) {
+        let names: EnumPayloadFieldNames = e
+            .variants
+            .iter()
+            .filter_map(|v| {
+                let names: Option<Vec<String>> = v.fields.as_ref()?.iter().map(|f| f.name.clone()).collect();
+                Some((v.name.clone(), names?))
+            })
+            .collect();
+        let declarations = self.enum_payload_field_names.entry(e.name.clone()).or_default();
+        if !declarations.contains(&names) {
+            declarations.push(names);
+        }
+    }
+
+    /// The field names, in declaration order, that named arguments of
+    /// `enum_name.variant(..)` bind to. Modules can declare enums of one name:
+    /// then the one declaration that has all the written names counts, and
+    /// without exactly one the arguments keep their written order.
+    pub(super) fn enum_payload_names_for(
+        &self,
+        enum_name: &str,
+        variant: &str,
+        args: &[simple_parser::ast::Argument],
+    ) -> Option<Vec<String>> {
+        let declarations = self.enum_payload_field_names.get(enum_name)?;
+        if let [only] = declarations.as_slice() {
+            return only.get(variant).cloned();
+        }
+        let mut fitting = declarations.iter().filter_map(|names| names.get(variant)).filter(|names| {
+            names.len() == args.len() && args.iter().filter_map(|arg| arg.name.as_ref()).all(|name| names.contains(name))
+        });
+        let first = fitting.next()?;
+        fitting.all(|names| names == first).then(|| first.clone())
+    }
+
     pub(super) fn resolve_global_enum_variants(
         &mut self,
         summary: &[(String, Option<Vec<Type>>)],
@@ -1495,9 +1735,17 @@ impl Lowerer {
         self.deprecated_items.get(name).and_then(|opt| opt.as_deref())
     }
 
-    /// Resolve a type alias to its original type name
+    /// Resolve a type alias transitively to its original type name (bounding cycles fail-closed).
     pub fn resolve_type_alias(&self, name: &str) -> Option<&str> {
-        self.type_aliases.get(name).map(|s| s.as_str())
+        let mut current = self.type_aliases.get(name)?.as_str();
+        for _ in 0..=self.type_aliases.len() {
+            match self.type_aliases.get(current) {
+                Some(next) if next != current => current = next.as_str(),
+                Some(_) => return None,
+                None => return Some(current),
+            }
+        }
+        None
     }
 
     /// Build the flattened-import alias map (local alias -> original symbol).
@@ -1741,12 +1989,18 @@ impl Lowerer {
     ) -> super::error::LowerResult<Option<&'a ScopedExternDecl>> {
         use super::error::LowerError;
 
-        if !self.has_extern_aliases {
-            return Ok(None);
-        }
         let owner = self.current_function_owner.as_deref();
         let importer = owner.unwrap_or("<entry>");
         let binding = self.flatten_owner_import_bindings.get(importer).and_then(|bindings| bindings.get(name));
+        // `use m.{close as native_close}` of a plain extern: the link symbol is
+        // the DECLARED name. `function_aliases` only holds the entry module's
+        // own aliases, so an imported module's rename reached codegen as an
+        // undefined `native_close`.
+        let renamed = binding.is_some_and(|(_, source_name)| source_name != name)
+            && !self.hidden_private_extern_aliases.contains(name);
+        if !self.has_extern_aliases && !renamed {
+            return Ok(None);
+        }
         let aliases = self.flatten_extern_owner_links.get(name).into_iter().flatten();
         if !aliases.clone().any(|decl| decl.aliased) && binding.is_none() {
             return Ok(None);
@@ -1820,7 +2074,7 @@ impl Lowerer {
             }
         }
         if let Some(decl) = resolved {
-            return Ok(decl.aliased.then_some(decl));
+            return Ok((decl.aliased || renamed).then_some(decl));
         }
         if aliases.clone().any(|decl| decl.aliased) {
             return Err(LowerError::UnknownVariable(format!("extern alias '{name}' is outside this module's scope")));
@@ -2063,7 +2317,11 @@ impl Lowerer {
 
     fn flatten_glob_declarers(&self, importer: &str, name: &str) -> Vec<(String, String)> {
         let mut declarers: Vec<(String, String)> = Vec::new();
-        for glob_owner in self.flatten_owner_glob_sources.get(importer).into_iter().flatten() {
+        for glob_owner in self
+            .local_fn_glob_sources
+            .iter()
+            .chain(self.flatten_owner_glob_sources.get(importer).into_iter().flatten())
+        {
             if let Some(declarer) = self.flatten_reexport_definer(importer, glob_owner, name) {
                 if self.flatten_glob_declarer_visible(importer, &declarer.0, &declarer.1)
                     && !declarers.contains(&declarer)
@@ -2099,6 +2357,15 @@ impl Lowerer {
         // `<entry>` importer, exactly like `resolve_flatten_owned_global`.
         let importer = current.unwrap_or("<entry>");
         let needs_owner = self.flatten_is_collision(name) || self.runtime_link_symbols.contains(name);
+        if let Some((source_owner, source_name)) = self
+            .local_fn_import_bindings
+            .get(name)
+            .and_then(|(source_owner, source_name)| {
+                self.flatten_reexport_definer(importer, source_owner, source_name)
+            })
+        {
+            return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(&source_owner), &source_name));
+        }
         if needs_owner && self.flatten_owner_defines(current, name) {
             return FlattenCallable::Resolved(self.flatten_emitted_symbol(current, name));
         }
@@ -2150,45 +2417,238 @@ impl Lowerer {
     /// Owner-exact symbol for a bare module-global `name` referenced from the
     /// function being lowered, or `None` to keep the bare-name lookup.
     ///
+    /// Reject bare reads or writes of a module variable declared in a module
+    /// that the current module selectively imported without listing `name`.
+    /// Matches `interpreter::check_unlisted_selective_global`.
+    /// Bug: seed_unlisted_import_name_write_stays_local_2026-12-26.
+    pub(super) fn check_unlisted_selective_global(
+        &self,
+        name: &str,
+        ctx: &super::context::FunctionContext,
+    ) -> super::error::LowerResult<()> {
+        if self.flatten_all_global_owners.is_empty() || ctx.lookup(name).is_some() {
+            return Ok(());
+        }
+        let Some(global_owners) = self.flatten_all_global_owners.get(name) else {
+            return Ok(());
+        };
+        let current = self.current_function_owner.as_deref();
+        if global_owners.iter().any(|owner| owner.as_deref() == current)
+            || self.flatten_owner_defines(current, name)
+            || self.flatten_namespace_owner(name).is_some()
+            || self
+                .flatten_all_type_owners
+                .get(name)
+                .is_some_and(|owners| owners.iter().any(|owner| owner.as_deref() == current))
+        {
+            return Ok(());
+        }
+        let importer = current.unwrap_or("<entry>");
+        let Some(bindings) = self.flatten_owner_import_bindings.get(importer) else {
+            return Ok(());
+        };
+        if bindings.contains_key(name) {
+            return Ok(());
+        }
+        let mut declaring_owner: Option<String> = None;
+        let mut stack: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        for (source_owner, _) in bindings.values() {
+            if visited.insert(source_owner.clone()) {
+                stack.push(source_owner.clone());
+            }
+        }
+        while let Some(source) = stack.pop() {
+            if global_owners.iter().any(|owner| owner.as_deref() == Some(source.as_str())) {
+                declaring_owner = Some(source);
+                break;
+            }
+            for edge in self.flattened_extern_reexports.forwards(&source, name) {
+                if visited.insert(edge.owner.clone()) {
+                    stack.push(edge.owner.clone());
+                }
+            }
+        }
+        let Some(declaring_owner) = declaring_owner else {
+            return Ok(());
+        };
+        let mut glob_stack: Vec<String> = self
+            .flatten_owner_glob_sources
+            .get(importer)
+            .cloned()
+            .unwrap_or_default();
+        let mut glob_visited: HashSet<String> = HashSet::new();
+        while let Some(glob_src) = glob_stack.pop() {
+            if !glob_visited.insert(glob_src.clone()) {
+                continue;
+            }
+            if glob_src == declaring_owner
+                || global_owners.iter().any(|owner| owner.as_deref() == Some(glob_src.as_str()))
+            {
+                return Ok(());
+            }
+            if let Some(next) = self.flatten_owner_glob_sources.get(&glob_src) {
+                glob_stack.extend(next.iter().cloned());
+            }
+            if let Some(src_bindings) = self.flatten_owner_import_bindings.get(&glob_src) {
+                if let Some((reexp_owner, _)) = src_bindings.get(name) {
+                    glob_stack.push(reexp_owner.clone());
+                }
+            }
+        }
+        Err(super::error::LowerError::UnknownVariable(format!(
+            "{} `{name}` is declared in `{declaring_owner}` which is imported selectively without listing `{name}`",
+            crate::interpreter::UNLISTED_SELECTIVE_IMPORT_TAG
+        )))
+    }
+
     /// Mirrors `resolve_flatten_owned_callable` for globals (PR #1936 is the
     /// interpreter twin): the current module's own colliding declaration wins,
-    /// else the declaration in the module a selective import of `name` names.
+    /// else the declaration in the module a selective import of `name` names
+    /// (including aliased imports of non-colliding globals, e.g. `use m.{g as a}`).
     /// Untagged (entry-module) functions import under the `<entry>` key.
     pub(super) fn resolve_flatten_owned_global(&self, name: &str) -> Option<String> {
         use super::module_lowering::flattened_global_symbol;
-        if self.flatten_global_owners.is_empty() {
-            return None;
-        }
         let current = self.current_function_owner.as_deref();
-        let resolved = if let Some(owners) = self
-            .flatten_global_owners
-            .get(name)
-            .filter(|owners| owners.iter().any(|owner| owner.as_deref() == current))
-        {
-            flattened_global_symbol(owners, current, name, self.extern_alias_global_collisions.contains(name))
-        } else {
-            let (source_owner, source_name) = self
-                .flatten_owner_import_bindings
-                .get(current.unwrap_or("<entry>"))?
-                .get(name)?;
-            let owners = self.flatten_global_owners.get(source_name).filter(|owners| {
-                owners
-                    .iter()
-                    .any(|owner| owner.as_deref() == Some(source_owner.as_str()))
-            })?;
-            flattened_global_symbol(owners, Some(source_owner), source_name, self.extern_alias_global_collisions.contains(source_name))
-        };
-        (resolved != name).then_some(resolved)
+        if !self.flatten_global_owners.is_empty() {
+            if let Some(owners) = self
+                .flatten_global_owners
+                .get(name)
+                .filter(|owners| owners.iter().any(|owner| owner.as_deref() == current))
+            {
+                let resolved = flattened_global_symbol(
+                    owners,
+                    current,
+                    name,
+                    self.extern_alias_global_collisions.contains(name),
+                );
+                return (resolved != name).then_some(resolved);
+            }
+        }
+        let (source_owner, source_name) = self
+            .flatten_owner_import_bindings
+            .get(current.unwrap_or("<entry>"))?
+            .get(name)?;
+        if let Some(owners) = self.flatten_global_owners.get(source_name).filter(|owners| {
+            owners
+                .iter()
+                .any(|owner| owner.as_deref() == Some(source_owner.as_str()))
+        }) {
+            let resolved = flattened_global_symbol(
+                owners,
+                Some(source_owner),
+                source_name,
+                self.extern_alias_global_collisions.contains(source_name),
+            );
+            return (resolved != name).then_some(resolved);
+        }
+        // Non-colliding aliased selective import (`use leaf.{counter as c}`):
+        // resolve `c` to `counter` when `source_owner` (or a re-export target)
+        // declares `source_name` as a module global.
+        if source_name != name {
+            if let Some(owners) = self.flatten_all_global_owners.get(source_name) {
+                if owners.iter().any(|owner| owner.as_deref() == Some(source_owner.as_str())) {
+                    return Some(source_name.clone());
+                }
+            }
+        }
+        None
     }
 
     /// Source owner of namespace `ns` (`use a.b` / `use a.b as ns`) as imported
     /// by the module whose function is being lowered. Flattened unit only.
-    fn flatten_namespace_owner(&self, ns: &str) -> Option<&str> {
+    pub(super) fn flatten_namespace_owner(&self, ns: &str) -> Option<&str> {
+        if let Some(owner) = self.local_fn_module_namespaces.get(ns) {
+            return Some(owner.as_str());
+        }
         let importer = self.current_function_owner.as_deref().unwrap_or("<entry>");
         self.flatten_owner_module_namespaces
             .get(importer)?
             .get(ns)
             .map(String::as_str)
+    }
+
+    /// Record function-body `use` bindings so co-compiled callable/namespace
+    /// resolution sees imports declared inside the enclosing function.
+    pub(super) fn record_local_fn_use_bindings(
+        &mut self,
+        module_path: &simple_parser::ast::ModulePath,
+        target: &simple_parser::ast::ImportTarget,
+    ) {
+        use simple_parser::ast::ImportTarget;
+        let Some(resolver) = self.module_resolver.as_ref() else {
+            return;
+        };
+        let current_file_buf: Option<PathBuf> = self
+            .current_function_owner
+            .as_deref()
+            .filter(|o| *o != "<entry>")
+            .map(PathBuf::from)
+            .or_else(|| self.current_file.clone());
+        let Some(current_file) = current_file_buf.as_deref() else {
+            return;
+        };
+        let Ok(resolved) = self.resolve_imported_module_path(resolver, current_file, module_path, target) else {
+            return;
+        };
+        let source_owner = crate::interpreter::normalize_path_key(&resolved.path)
+            .to_string_lossy()
+            .into_owned();
+        let module_stem = resolved
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|stem| {
+                if stem == "__init__" {
+                    resolved.path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str())
+                } else {
+                    Some(stem)
+                }
+            })
+            .map(str::to_string);
+        fn record_target(
+            target: &ImportTarget,
+            source_owner: &str,
+            module_stem: Option<&str>,
+            bindings: &mut HashMap<String, (String, String)>,
+            globs: &mut Vec<String>,
+            namespaces: &mut HashMap<String, String>,
+        ) {
+            match target {
+                ImportTarget::Group(items) => {
+                    for item in items {
+                        record_target(item, source_owner, None, bindings, globs, namespaces);
+                    }
+                }
+                ImportTarget::Single(name) => {
+                    if module_stem == Some(name.as_str()) {
+                        namespaces.insert(name.clone(), source_owner.to_string());
+                    } else {
+                        bindings.insert(name.clone(), (source_owner.to_string(), name.clone()));
+                    }
+                }
+                ImportTarget::Aliased { name, alias } => {
+                    if module_stem == Some(name.as_str()) {
+                        namespaces.insert(alias.clone(), source_owner.to_string());
+                    } else {
+                        bindings.insert(alias.clone(), (source_owner.to_string(), name.clone()));
+                    }
+                }
+                ImportTarget::Glob => {
+                    if !globs.iter().any(|g| g == source_owner) {
+                        globs.push(source_owner.to_string());
+                    }
+                }
+            }
+        }
+        record_target(
+            target,
+            &source_owner,
+            module_stem.as_deref(),
+            &mut self.local_fn_import_bindings,
+            &mut self.local_fn_glob_sources,
+            &mut self.local_fn_module_namespaces,
+        );
     }
 
     /// `(owner, name)` of the free function a bare `name`, referenced from the
@@ -2199,10 +2659,15 @@ impl Lowerer {
     /// `None` for the caller's own definition and for anything ambiguous.
     fn flatten_foreign_callable_definer(&self, name: &str) -> Option<(String, String)> {
         let current = self.current_function_owner.as_deref();
+        let importer = current.unwrap_or("<entry>");
+        if let Some((source_owner, source_name)) = self.local_fn_import_bindings.get(name) {
+            if let Some(definer) = self.flatten_reexport_definer(importer, source_owner, source_name) {
+                return Some(definer);
+            }
+        }
         if self.flatten_owner_defines(current, name) {
             return None;
         }
-        let importer = current.unwrap_or("<entry>");
         if let Some((source_owner, source_name)) = self
             .flatten_owner_import_bindings
             .get(importer)
@@ -2563,11 +3028,31 @@ impl Lowerer {
             .collect()
     }
 
+    pub(super) fn resolve_builtin_impl_target_type(
+        &mut self,
+        target: &Type,
+        type_name: &str,
+    ) -> Option<TypeId> {
+        if let Some(id) = self.module.types.lookup(type_name) {
+            return Some(id);
+        }
+        match target {
+            Type::Simple(name) if matches!(name.as_str(), "Option" | "Result" | "list" | "tuple") => {
+                self.resolve_type(target).ok()
+            }
+            Type::Generic { name, .. } if matches!(name.as_str(), "Option" | "Result") => {
+                self.resolve_type(target).ok()
+            }
+            Type::Array { .. } | Type::Optional(_) => self.resolve_type(target).ok(),
+            _ => None,
+        }
+    }
+
     pub(super) fn enter_impl_signature_scope(
         &mut self,
         impl_block: &simple_parser::ast::ImplBlock,
         type_name: &str,
-    ) -> (Option<TypeId>, Vec<String>, HashMap<String, Type>) {
+    ) -> (Option<TypeId>, Vec<String>, HashMap<String, Type>, Option<(String, TypeId)>) {
         let impl_generics = self.collect_impl_generic_params(impl_block, type_name);
         let assoc_types = impl_block
             .associated_types
@@ -2575,21 +3060,27 @@ impl Lowerer {
             .map(|a| (a.name.clone(), a.ty.clone()))
             .collect();
         let prev_class = self.current_class_type;
-        if let Some(id) = self.module.types.lookup(type_name) {
-            self.current_class_type = Some(id);
-        }
         let prev_generics = std::mem::replace(&mut self.active_impl_generic_params, impl_generics);
         let prev_assoc = std::mem::replace(&mut self.active_self_assoc_types, assoc_types);
-        (prev_class, prev_generics, prev_assoc)
+        let resolved_target = self.resolve_builtin_impl_target_type(&impl_block.target_type, type_name);
+        if let Some(id) = resolved_target {
+            self.current_class_type = Some(id);
+        }
+        let prev_impl_target = std::mem::replace(
+            &mut self.active_impl_target,
+            resolved_target.map(|id| (type_name.to_string(), id)),
+        );
+        (prev_class, prev_generics, prev_assoc, prev_impl_target)
     }
 
     pub(super) fn restore_impl_signature_scope(
         &mut self,
-        saved: (Option<TypeId>, Vec<String>, HashMap<String, Type>),
+        saved: (Option<TypeId>, Vec<String>, HashMap<String, Type>, Option<(String, TypeId)>),
     ) {
         self.current_class_type = saved.0;
         self.active_impl_generic_params = saved.1;
         self.active_self_assoc_types = saved.2;
+        self.active_impl_target = saved.3;
     }
 }
 

@@ -8,7 +8,7 @@ use std.spec.{describe, it, expect}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{CompileMode, SourceFile, driver_core_compile_options_default}
 use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.frontend.parser_types.{Module}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
@@ -25,6 +25,7 @@ fn _lower_src(src: text, path: text, mod_name: text) -> HirModule:
 
 val BAD_SRC = "fn helper() -> text:\n    \"ok\"\n\nfn greet(name: text) -> text:\n    name\n\nfn main() -> text:\n    greet(helper)\n"
 val GOOD_SRC = "fn helper() -> text:\n    \"ok\"\n\nfn greet(name: text) -> text:\n    name\n\nfn main() -> text:\n    greet(helper())\n"
+val NON_ABI_MISMATCH_SRC = "fn takes_text(s: text) -> text:\n    s\n\nfn call_int(n: i64) -> text:\n    takes_text(n)\n"
 val OPT_ONLY_SRC = "fn takes_text(s: text) -> text:\n    s\n\nfn call_opt(x: text?) -> text:\n    takes_text(x)\n"
 
 describe "default Advisory compile E-TYPE-FN-VALUE gate":
@@ -44,18 +45,28 @@ describe "default Advisory compile E-TYPE-FN-VALUE gate":
         expect(ctx.error_count_value).to_equal(1)
         expect(ctx.errors[0]).to_contain("E-TYPE-FN-VALUE")
 
-    it "accepts valid call greet(helper()) and leaves unrelated Option args non-fatal in Advisory":
+    it "accepts valid call greet(helper()), keeps unrelated Advisory mismatches non-fatal, and rejects Option args":
         val good_mod = _lower_src(GOOD_SRC, "src/fn_val_good.spl", "fn_val_good")
-        val opt_mod = _lower_src(OPT_ONLY_SRC, "src/fn_val_opt.spl", "fn_val_opt")
+        val non_abi_mod = _lower_src(NON_ABI_MISMATCH_SRC, "src/fn_val_non_abi.spl", "fn_val_non_abi")
         var mods: Dict<text, HirModule> = {}
         mods["fn_val_good"] = good_mod
-        mods["fn_val_opt"] = opt_mod
+        mods["fn_val_non_abi"] = non_abi_mod
         var opts = driver_core_compile_options_default()
         opts.mode = CompileMode.Aot
         val ctx = CompileContext.create(opts)
         val diags = run_fn_value_typecheck_gate_pass(ctx, mods)
-        expect(diags).to_equal([])
+        expect(diags.len()).to_equal(0)
         expect(ctx.error_count_value).to_equal(0)
+
+        # Decision 34 error stage: unguarded `text?` into `text` parameter fails closed.
+        val opt_mod = _lower_src(OPT_ONLY_SRC, "src/fn_val_opt.spl", "fn_val_opt")
+        var opt_mods: Dict<text, HirModule> = {}
+        opt_mods["fn_val_opt"] = opt_mod
+        val ctx_opt = CompileContext.create(opts)
+        val opt_diags = run_fn_value_typecheck_gate_pass(ctx_opt, opt_mods)
+        expect(opt_diags.len()).to_equal(1)
+        expect(opt_diags[0]).to_contain("fn_val_opt: 5:16: error[E1003] [E-OPTION-INTO-PLAIN] (argument)")
+        expect(ctx_opt.error_count_value).to_equal(1)
 
         val stream_good = collect_streaming_module_typecheck_receipt_v1(ctx, "fn_val_good", good_mod, mods)
         expect(stream_good.errors).to_equal([])
@@ -70,7 +81,7 @@ describe "default Advisory compile E-TYPE-FN-VALUE gate":
         var drv_bad = compiler_driver_create(opts_bad)
         val ast_bad = parse_full_frontend(BAD_SRC, "drv_fn_bad.spl", "drv_fn_bad", Logger(level: 0))
         drv_bad.ctx.sources = [SourceFile(path: "drv_fn_bad.spl", content: BAD_SRC, module_name: "drv_fn_bad")]
-        var mods_bad: Dict<text, Module> = {}
+        var mods_bad: Dict<text, ParserModule> = {}
         mods_bad["drv_fn_bad"] = ast_bad
         drv_bad.ctx.modules = mods_bad
         val (ctx_bad, ok_bad) = drv_bad.lower_and_check_impl()
@@ -83,7 +94,7 @@ describe "default Advisory compile E-TYPE-FN-VALUE gate":
         var drv_good = compiler_driver_create(opts_good)
         val ast_good = parse_full_frontend(GOOD_SRC, "drv_fn_good.spl", "drv_fn_good", Logger(level: 0))
         drv_good.ctx.sources = [SourceFile(path: "drv_fn_good.spl", content: GOOD_SRC, module_name: "drv_fn_good")]
-        var mods_good: Dict<text, Module> = {}
+        var mods_good: Dict<text, ParserModule> = {}
         mods_good["drv_fn_good"] = ast_good
         drv_good.ctx.modules = mods_good
         val (ctx_good, ok_good) = drv_good.lower_and_check_impl()
@@ -108,6 +119,9 @@ describe "default Advisory fn-value gate reads one project type index":
         val layered0 = fn_value_gate_layered_receipts_v1()
         val diags = run_fn_value_typecheck_gate_pass(ctx, mods)
         expect(fn_value_gate_layered_receipts_v1() - layered0).to_equal(3)
-        expect(diags.len()).to_equal(1)
-        expect(diags[0]).to_contain("E-TYPE-FN-VALUE")
-        expect(ctx.error_count_value).to_equal(1)
+        val fn_val_diags = diags.filter(\d: d.contains("E-TYPE-FN-VALUE"))
+        val opt_diags = diags.filter(\d: d.contains("[E-OPTION-INTO-PLAIN] (argument)"))
+        expect(diags.len()).to_equal(2)
+        expect(fn_val_diags.len()).to_equal(1)
+        expect(opt_diags.len()).to_equal(1)
+        expect(ctx.error_count_value).to_equal(2)

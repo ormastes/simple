@@ -1,0 +1,114 @@
+# L1 step 0: echo server written directly on IoDriver.
+#
+# Proves natively that the completion driver (accept, recv, send, timeout)
+# serves several open clients on one thread. Peer: `nc`, driven by
+# net_service_steps.shs. Usage: iodriver_echo_main <host:port> <max_ms>
+
+use std.sffi.cli_args.{cli_get_args}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_close, tcp_backend_set_nonblocking}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val ECHO_RECV_BYTES: i64 = 65536
+
+class EchoState:
+    driver: IoDriver
+    listen_fd: i64
+    accept_op: i64
+    tick_op: i64
+    ticks: i64
+    op_ids: [i64]
+    op_fds: [i64]
+    op_out: [[u8]]
+
+    me track(op_id: i64, fd: i64, pending: [u8]):
+        self.op_ids.push(op_id)
+        self.op_fds.push(fd)
+        self.op_out.push(pending)
+
+    # Index of the entry; -1 when the operation is not a connection operation.
+    fn find(op_id: i64) -> i64:
+        var i = 0
+        while i < self.op_ids.len():
+            if self.op_ids[i] == op_id:
+                return i
+            i = i + 1
+        -1
+
+    me forget(index: i64):
+        val last = self.op_ids.len() - 1
+        self.op_ids[index] = self.op_ids[last]
+        self.op_fds[index] = self.op_fds[last]
+        self.op_out[index] = self.op_out[last]
+        self.op_ids = self.op_ids[0:last]
+        self.op_fds = self.op_fds[0:last]
+        self.op_out = self.op_out[0:last]
+
+    me arm_recv(fd: i64):
+        val op = self.driver.submit_recv(fd, ECHO_RECV_BYTES)
+        self.track(op, fd, [])
+
+    me arm_send(fd: i64, data: [u8]):
+        val op = self.driver.submit_send_bytes(fd, data)
+        self.track(op, fd, data)
+
+    me on_completion(index: i64):
+        val op_id = self.driver.poll_id(index)
+        val result = self.driver.poll_result(index)
+        if op_id == self.tick_op:
+            self.ticks = self.ticks + 1
+            self.tick_op = self.driver.submit_timeout(250)
+            return
+        if op_id == self.accept_op:
+            self.accept_op = self.driver.submit_accept(self.listen_fd)
+            if result >= 0:
+                tcp_backend_set_nonblocking(result, true)
+                print "echo: open fd={result}"
+                self.arm_recv(result)
+            return
+        val slot = self.find(op_id)
+        if slot < 0:
+            return
+        val fd = self.op_fds[slot]
+        val pending = self.op_out[slot]
+        self.forget(slot)
+        if result <= 0:
+            print "echo: close fd={fd} result={result}"
+            self.driver.cancel_fd(fd)
+            self.driver.submit_close(fd)
+            return
+        if pending.len() == 0:
+            self.arm_send(fd, self.driver.poll_recv_bytes(index))
+        elif result < pending.len():
+            print "echo: short fd={fd} sent={result} of={pending.len()}"
+            self.arm_send(fd, pending[result:pending.len()])
+        else:
+            self.arm_recv(fd)
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 3:
+        print "usage: iodriver_echo_main <host:port> <max_ms>"
+        return 2
+    val listen_fd = tcp_backend_bind(args[1])
+    if listen_fd < 0:
+        print "echo: bind failed {args[1]}"
+        return 1
+    val stop_at = current_time_ms() + (args[2].to_int() ?? 0)
+    var state = EchoState(
+        driver: IoDriver.new(), listen_fd: listen_fd, accept_op: -1, tick_op: -1,
+        ticks: 0, op_ids: [], op_fds: [], op_out: []
+    )
+    state.accept_op = state.driver.submit_accept(listen_fd)
+    state.tick_op = state.driver.submit_timeout(250)
+    print "echo: listening {args[1]}"
+    while current_time_ms() < stop_at:
+        val count = state.driver.poll_count(64, 1000)
+        var i = 0
+        while i < count:
+            state.on_completion(i)
+            i = i + 1
+    print "echo: done ticks={state.ticks} event_loop={state.driver._ev_fd}"
+    state.driver.close()
+    tcp_backend_close(listen_fd)
+    0

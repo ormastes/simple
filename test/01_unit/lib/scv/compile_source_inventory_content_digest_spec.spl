@@ -1,0 +1,89 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# The content digest of a source inventory does not depend on its counter
+
+Every start of a build raises `generation=`. A build that is started again
+with the same sources must get the same digest, or it reuses nothing.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:cache
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.compile_source_inventory.*
+use std.nogc_sync_mut.io_runtime.{dir_remove, file_read, file_write}
+
+extern fn rt_getpid() -> i64
+
+fn digest_inventory(generation: i64, first: text) -> CompileSourceInventoryV1:
+    val a = CompileSourceInventoryEntryV1(
+        "src/a/one.spl", sha256_text(first), sha256_text("s"), sha256_text("e"),
+        sha256_text("i"), sha256_text("p"), 1)
+    val b = CompileSourceInventoryEntryV1(
+        "src/b/two.spl", sha256_text("b"), sha256_text("s"), sha256_text("e"),
+        sha256_text("i"), sha256_text("p"), 1)
+    CompileSourceInventoryV1(1, generation, [a, b])
+
+fn digest_root(name: text) -> text:
+    "build/test-artifacts/scv-content-digest-{name}-{rt_getpid()}/build/scv"
+
+describe "compile_source_inventory_content_digest_v1":
+    it "is the same for the same entries under another generation":
+        val root = digest_root("counter")
+        dir_remove(root, true)
+        val before = compile_source_inventory_publish_v1(root, digest_inventory(391, "a"))
+        val after = compile_source_inventory_publish_v1(root, digest_inventory(395, "a"))
+        val content_before = compile_source_inventory_content_digest_v1(root, before)
+        val content_after = compile_source_inventory_content_digest_v1(root, after)
+        dir_remove(root, true)
+        expect(before == after).to_equal(false)
+        expect(content_before.len()).to_equal(64)
+        expect(content_after).to_equal(content_before)
+        expect(content_before == before).to_equal(false)
+
+    it "changes when an entry changes":
+        val root = digest_root("entry")
+        dir_remove(root, true)
+        val first = compile_source_inventory_publish_v1(root, digest_inventory(7, "a"))
+        val second = compile_source_inventory_publish_v1(root, digest_inventory(8, "changed"))
+        val content_first = compile_source_inventory_content_digest_v1(root, first)
+        val content_second = compile_source_inventory_content_digest_v1(root, second)
+        dir_remove(root, true)
+        expect(content_first.len()).to_equal(64)
+        expect(content_second.len()).to_equal(64)
+        expect(content_first == content_second).to_equal(false)
+
+    it "covers the last row when a path before it is not ASCII":
+        val root = digest_root("utf8")
+        dir_remove(root, true)
+        val wide = "가".repeat(100)
+        var digests: [text] = []
+        for last in ["p", "other"]:
+            val a = CompileSourceInventoryEntryV1("src/a/{wide}.spl", sha256_text("a"), sha256_text("s"),
+                sha256_text("e"), sha256_text("i"), sha256_text("p"), 1)
+            val b = CompileSourceInventoryEntryV1("src/b/two.spl", sha256_text("b"), sha256_text("s"),
+                sha256_text("e"), sha256_text("i"), sha256_text(last), 1)
+            val digest = compile_source_inventory_publish_v1(root, CompileSourceInventoryV1(1, 7 + digests.len(), [a, b]))
+            digests.push(compile_source_inventory_content_digest_v1(root, digest))
+        dir_remove(root, true)
+        expect(wide.byte_len()).to_equal(300)
+        expect(digests[0].len()).to_equal(64)
+        expect(digests[1].len()).to_equal(64)
+        expect(digests[0]).to_not_equal(digests[1])
+
+    it "is empty for an unknown digest and for changed bytes":
+        val root = digest_root("refuse")
+        dir_remove(root, true)
+        val digest = compile_source_inventory_publish_v1(root, digest_inventory(9, "a"))
+        val unknown = compile_source_inventory_content_digest_v1(root, sha256_text("unknown"))
+        val malformed = compile_source_inventory_content_digest_v1(root, "../CURRENT")
+        val path = "{root}/source-inventory/generations/{digest}.inventory"
+        val written = file_write(path, file_read(path).replace("one.spl", "uno.spl"))
+        val changed = compile_source_inventory_content_digest_v1(root, digest)
+        dir_remove(root, true)
+        expect(unknown).to_equal("")
+        expect(malformed).to_equal("")
+        expect(written).to_equal(true)
+        expect(changed).to_equal("")

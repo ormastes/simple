@@ -12,8 +12,33 @@ use compiler.hir.hir_codec_support.{HirCodecWriter}
 use compiler.hir.generated.hir_codec.{hc_enc_hir_type}
 use compiler.mir.mir_instructions.{mir_operand_copy}
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringStmts.assignments_v1.*
+use compiler.mir._MirLoweringStmts.call_args_v1.*
+use compiler.mir._MirLoweringStmts.typed_slots_v1.*
+use compiler.mir._MirLoweringStmts.arm_joins_v1.*
+use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 use compiler.mir._MirLowering.provider_globals.*
 use compiler.mir.mir_types.*
 use compiler.mir.mir_data.*
@@ -265,8 +290,17 @@ impl MirLowering:
         if not writer.ok: return ""
         sha256_text(writer.finish())
 
+    me _register_declaration_defaults_one_v1(key: text, owner: text, function: MirHirFunctionDeclarationV1, identity: text):
+        if key == "" or self.declaration_parameter_defaults_ambiguous.has(key): return
+        if self.declaration_parameter_defaults.has(key):
+            val prior: MirHirCallableDefaultsV1 = self.declaration_parameter_defaults[key]
+            if self.declaration_defaults_identity_v1(prior.module_name, prior.function) != identity:
+                self.declaration_parameter_defaults_ambiguous[key] = true
+            return
+        self.declaration_parameter_defaults[key] = MirHirCallableDefaultsV1(module_name: owner, function: function)
+
     me register_declaration_defaults_v1(name: text, owner: text, function: MirHirFunctionDeclarationV1):
-        if name == "" or self.declaration_parameter_defaults_ambiguous.has(name): return
+        if name == "": return
         # Keep legacy lookup ambiguity visible; never lend the last same-name
         # default to a caller. Exact physical aliases have the same owner,
         # source path, declaration symbol, type/default identity.
@@ -274,12 +308,10 @@ impl MirLowering:
         if identity == "":
             self.error_fatal("declaration defaults have no admitted owner: {name}", Some(function.span))
             return
-        if self.declaration_parameter_defaults.has(name):
-            val prior: MirHirCallableDefaultsV1 = self.declaration_parameter_defaults[name]
-            if self.declaration_defaults_identity_v1(prior.module_name, prior.function) != identity:
-                self.declaration_parameter_defaults_ambiguous[name] = true
-            return
-        self.declaration_parameter_defaults[name] = MirHirCallableDefaultsV1(module_name: owner, function: function)
+        self._register_declaration_defaults_one_v1(name, owner, function, identity)
+        val canonical_owner = mir_layout_canonical_module_name(owner)
+        if canonical_owner != "" and not name.contains("#"):
+            self._register_declaration_defaults_one_v1("{canonical_owner}#{name}", owner, function, identity)
 
     me load_declaration_raw_expression_v1(owner: text, artifact: MirHirExpressionArtifactV1) -> HirExpr?:
         if self.declaration_repository == None:
@@ -346,17 +378,54 @@ impl MirLowering:
             if index >= 0 and index < expressions.len(): return Some(expressions[index])
         None
 
-    me pad_declaration_default_call_args_v1(callee_name: text, args: [MirOperand]) -> [MirOperand]:
-        if not self.declaration_parameter_defaults.has(callee_name): return args
-        if args.len() >= self.declaration_parameter_defaults[callee_name].function.params.len(): return args
+    fn resolve_declaration_defaults_key_v1(callee_name: text, resolved_symbol: SymbolId?) -> (text, bool):
+        if val sym_id = resolved_symbol:
+            if sym_id != None and sym_id.id >= 0:
+                val optional_sym: HirSymbol? = self.symbols.get_symbol_raw(sym_id.id)
+                if val present_sym = optional_sym:
+                    val sym: HirSymbol = present_sym
+                    val is_callable = match sym.kind:
+                        case SymbolKind.Function | SymbolKind.Method: true
+                        case _: false
+                    if is_callable:
+                        val owner = mir_layout_canonical_module_name(self.canonical_module_owner_v1(sym.defining_module ?? ""))
+                        if owner != "":
+                            val candidates: [text] = [
+                                callee_name,
+                                callee_name.replace("-", "_"),
+                                sym.name,
+                                sym.name.replace("::", ".")
+                            ]
+                            for cand in candidates:
+                                if cand != "":
+                                    val owned_key = "{owner}#{cand}"
+                                    if self.declaration_parameter_defaults.has(owned_key) and not self.declaration_parameter_defaults_ambiguous.has(owned_key):
+                                        return (owned_key, true)
+        (callee_name, false)
+
+    me pad_declaration_default_call_args_v1(callee_name: text, args: [MirOperand],
+            resolved_symbol: SymbolId? = None, call_origin: MirCallOrigin = MirCallOrigin.Unknown) -> [MirOperand]:
+        val (lookup_key, owner_proven) = self.resolve_declaration_defaults_key_v1(callee_name, resolved_symbol)
+        if not self.declaration_parameter_defaults.has(lookup_key):
+            if (mir_lower_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+                eprint("[mir-default-pad-miss] case=decl_none callee={callee_name} given={args.len()}\n")
+            return args
+        val decl_arity = self.declaration_parameter_defaults[lookup_key].function.params.len()
+        if args.len() >= decl_arity: return args
         var slots: [i64] = []
         var index = 0
         while index < args.len():
             slots.push(index)
             index = index + 1
-        match self.complete_declaration_call_args_v1(callee_name, args, slots):
+        match self.complete_declaration_call_args_v1(lookup_key, args, slots):
             case Ok(completed): completed
-            case Err(_): args
+            case Err(reason):
+                if (mir_lower_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+                    eprint("[mir-default-pad-miss] case=decl_err callee={callee_name} given={args.len()} arity={decl_arity} reason={reason}\n")
+                val proven_err = (owner_proven or (call_origin == MirCallOrigin.Source and not self.declaration_parameter_defaults_ambiguous.has(lookup_key)))
+                if proven_err and reason != "ambiguous call default declaration" and reason != "missing call default declaration":
+                    self.error_fatal("MIR lowering error: call to '{callee_name}' failed default-argument completion: {reason} (given {args.len()}, declared {decl_arity})", None)
+                args
 
     me complete_declaration_call_args_v1(callee_name: text, args: [MirOperand], slots: [i64]) -> Result<[MirOperand], text>:
         val scope = self._begin_named_default_scope_v1()
@@ -398,47 +467,67 @@ impl MirLowering:
         val provider: MirHirModuleDeclarationsV1 = repository.modules[defaults.module_name]
         val frame = self.declaration_default_frame_v1(provider, defaults.function, [])
         if frame.failed: return Err("call default frame creation failed")
+        var omitted_raw_exprs: Dict<i64, HirExpr> = {}
+        index = 0
+        while index < params.len():
+            if not supplied.has(index):
+                val omitted_param: MirHirParamDeclarationV1 = params[index]
+                if val artifact = omitted_param.default_artifact:
+                    if val raw_expr = self.load_declaration_raw_expression_v1(defaults.module_name, artifact):
+                        omitted_raw_exprs[index] = raw_expr
+                    else: return Err("call default expression artifact load failed")
+                else:
+                    self.error_fatal("declaration parameter default artifact is absent", Some(omitted_param.span))
+                    return Err("call default expression artifact absent")
+            index = index + 1
         index = 0
         while index < params.len():
             val param: MirHirParamDeclarationV1 = params[index]
             if supplied.has(index):
                 val operand = supplied[index]
                 result.push(operand)
-                self.declaration_default_bind_parameter_v1(param, operand, frame)
+                var load_mut_ref = false
+                var later = index + 1
+                while later < params.len():
+                    if omitted_raw_exprs.has(later):
+                        val later_expr: HirExpr = omitted_raw_exprs[later]
+                        if self.declaration_default_expr_references_param_v1(later_expr, param):
+                            load_mut_ref = true
+                            break
+                    later = later + 1
+                self.declaration_default_bind_parameter_v1(param, operand, frame, load_mut_ref)
                 if frame.failed: return Err("call supplied parameter binding failed")
                 index = index + 1
                 continue
-            if val artifact = param.default_artifact:
-                if val raw_param_expr = self.load_declaration_raw_expression_v1(defaults.module_name, artifact):
-                    var expression = raw_param_expr
-                    if not expression.has_type_:
-                        match param.type_.kind:
-                            case HirTypeKind.Optional(_):
-                                expression.has_type_ = true
-                                expression.type_ = param.type_
-                            case _: ()
-                    val remapped = self.remap_declaration_default_expr_v1(expression, frame)
-                    if frame.failed: return Err("call default remapping failed")
-                    val declared = self.remap_declaration_default_type_v1(param.type_, frame)
-                    val operand: MirOperand = if self.callable_has_any_word_abi(declared):
-                        # The existing direct-argument owner admits the actual
-                        # declared tagged callable protocol, not a raw fnptr.
-                        if val adapted = self.lower_any_callable_argument(remapped, declared):
-                            adapted
-                        else:
-                            self.error_fatal("parameter default lacks its declared tagged callable adapter", Some(param.span))
-                            return Err("call default tagged callable adapter failed")
+            if omitted_raw_exprs.has(index):
+                var expression: HirExpr = omitted_raw_exprs[index]
+                if not expression.has_type_:
+                    match param.type_.kind:
+                        case HirTypeKind.Optional(_):
+                            expression.has_type_ = true
+                            expression.type_ = param.type_
+                        case _: ()
+                val remapped = self.remap_declaration_default_expr_v1(expression, frame)
+                if frame.failed: return Err("call default remapping failed")
+                val declared = self.remap_declaration_default_type_v1(param.type_, frame)
+                val operand: MirOperand = if self.callable_has_any_word_abi(declared):
+                    # The existing direct-argument owner admits the actual
+                    # declared tagged callable protocol, not a raw fnptr.
+                    if val adapted = self.lower_any_callable_argument(remapped, declared):
+                        adapted
                     else:
-                        var local = self.lower_expr_for_slot(remapped, declared)
-                        match declared.kind:
-                            case HirTypeKind.Any:
-                                local = self.box_runtime_value(local)
-                            case _: ()
-                        mir_operand_copy(local)
-                    result.push(operand)
-                    self.declaration_default_bind_parameter_v1(param, operand, frame)
-                    if frame.failed: return Err("call default parameter binding failed")
-                else: return Err("call default expression artifact load failed")
+                        self.error_fatal("parameter default lacks its declared tagged callable adapter", Some(param.span))
+                        return Err("call default tagged callable adapter failed")
+                else:
+                    var local = self.lower_expr_for_slot(remapped, declared)
+                    match declared.kind:
+                        case HirTypeKind.Any:
+                            local = self.box_runtime_value(local)
+                        case _: ()
+                    mir_operand_copy(local)
+                result.push(operand)
+                self.declaration_default_bind_parameter_v1(param, operand, frame, false)
+                if frame.failed: return Err("call default parameter binding failed")
             else:
                 self.error_fatal("declaration parameter default artifact is absent", Some(param.span))
                 return Err("call default expression artifact absent")
@@ -747,19 +836,32 @@ impl MirLowering:
                 # with `_hir_symbol_owner_module`-sanitized module segments
                 # (dashes -> underscores), while the defining module's own
                 # symbol keeps the raw directory-derived name. Register the
-                # sanitized spelling too so the importing-side name-keyed
-                # lookup hits.
+                # sanitized and dotted spellings too so qualified lookups hit.
                 val prescan_sanitized_name = prescan_call_name.replace("-", "_")
                 if prescan_sanitized_name != prescan_call_name:
                     bootstrap_fn_ret_hir_type_register(prescan_sanitized_name, prescan_fn.return_type)
+                val prescan_dotted_name = prescan_call_name.replace("::", ".")
+                if prescan_dotted_name != prescan_call_name:
+                    bootstrap_fn_ret_hir_type_register(prescan_dotted_name, prescan_fn.return_type)
+                    val prescan_dotted_sanitized = prescan_dotted_name.replace("-", "_")
+                    if prescan_dotted_sanitized != prescan_dotted_name and prescan_dotted_sanitized != prescan_sanitized_name:
+                        bootstrap_fn_ret_hir_type_register(prescan_dotted_sanitized, prescan_fn.return_type)
                 var prescan_param_tys: [HirType] = []
                 for raw_prescan_param in prescan_fn.params:
                     val prescan_param: MirHirParamDeclarationV1 = raw_prescan_param
                     prescan_param_tys.push(prescan_param.type_)
-                bootstrap_fn_param_hir_types_register(prescan_fn.name, prescan_param_tys)
+                if not prescan_fn.is_method:
+                    bootstrap_fn_param_hir_types_register(prescan_fn.name, prescan_param_tys)
                 # Relocated callables use this exact admitted link, not the bare name.
                 # Keep symbol-free admission and ambiguity checks in the registry.
                 bootstrap_fn_param_hir_types_register(prescan_call_name, prescan_param_tys)
+                if prescan_sanitized_name != prescan_call_name:
+                    bootstrap_fn_param_hir_types_register(prescan_sanitized_name, prescan_param_tys)
+                if prescan_dotted_name != prescan_call_name:
+                    bootstrap_fn_param_hir_types_register(prescan_dotted_name, prescan_param_tys)
+                    val prescan_param_dotted_sanitized = prescan_dotted_name.replace("-", "_")
+                    if prescan_param_dotted_sanitized != prescan_dotted_name and prescan_param_dotted_sanitized != prescan_sanitized_name:
+                        bootstrap_fn_param_hir_types_register(prescan_param_dotted_sanitized, prescan_param_tys)
         # Trait method SIGNATURES are not functions, so the loop above never
         # registered them. A consumer matching on `recv.method()` through an
         # IMPORTED trait-typed receiver finds no method symbol in its own

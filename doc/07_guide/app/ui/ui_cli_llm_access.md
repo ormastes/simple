@@ -52,6 +52,10 @@ simple ui surface main --port 3000 --json
 simple ui act --canonical main#build --action click --revision 42 --port 3000 --timeout 2000 --json
 ```
 
+`simple ui web` mounts that surface only with `--test-api`. The start then prints
+`SIMPLE_UI_TOKEN=<token>`; export it for the client, which sends it as a bearer
+token. The TUI web proxy mounts the surface without an option.
+
 Use `--ui-access-db PATH` only for captured read-only list/snapshot/surface/find/
 history when a live service is unavailable. List items expose capture time and
 staleness only when persisted root properties provide them. They reject `act`;

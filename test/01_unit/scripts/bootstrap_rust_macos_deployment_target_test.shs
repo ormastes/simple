@@ -1,0 +1,28 @@
+#!/bin/sh
+# The Rust authority build runs under `env -i`; MACOSX_DEPLOYMENT_TARGET must get
+# through on macOS (else runtime archive objects target the SDK version), only
+# there, only when set, and it must be part of the shared Cargo cache key.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+src=$root/scripts/bootstrap/bootstrap-from-scratch.sh
+body=$(sed -n '/^run_rust_authority_env() {/,/^}/p' "$src")
+[ -n "$body" ] || { echo 'FAIL: run_rust_authority_env not found' >&2; exit 1; }
+probe() { # os target
+  ( unset MACOSX_DEPLOYMENT_TARGET CXX AR LD LLVM_CONFIG RUSTFLAGS CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
+    os=$1; PLATFORM_ABI=; rust_shared_cache_root=; rust_toolchain_authority=; rust_authority_dylib=; cc_abs=/cc
+    log_dir=/nonexistent
+    [ -z "$2" ] || export MACOSX_DEPLOYMENT_TARGET="$2"
+    bootstrap_stage3_rust_macos_helper_validate() { :; }
+    run_logged() { shift; "$@"; }
+    eval "$body"
+    run_rust_authority_env probe PATH=/usr/bin:/bin /usr/bin/env 2>/dev/null |
+      sed -n 's/^MACOSX_DEPLOYMENT_TARGET=//p' )
+}
+expect() { [ "$2" = "$3" ] || { echo "FAIL: $1: expected '$2', got '$3'" >&2; exit 1; }; }
+expect 'macOS with a target' 15.0 "$(probe macos 15.0)"
+expect 'macOS without a target' '' "$(probe macos '')"
+expect 'Linux' '' "$(probe linux 15.0)"
+expect 'FreeBSD' '' "$(probe freebsd 15.0)"
+grep '^  rust_authority_toolchain_extra=' "$src" | grep -Fq 'macos_deployment_target=${MACOSX_DEPLOYMENT_TARGET:-}' ||
+  { echo 'FAIL: Cargo cache key ignores MACOSX_DEPLOYMENT_TARGET' >&2; exit 1; }
+echo 'PASS: 5 checks'

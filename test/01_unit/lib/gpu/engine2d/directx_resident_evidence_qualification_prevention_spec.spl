@@ -1,0 +1,81 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/directx_resident_2d.spl 40%
+# @tag: unit, gpu, engine2d, directx
+"""Prevention spec for directx_resident_report_cannot_qualify_2026-12-25.
+
+Guards two invariants:
+1. DirectX resident evidence never fabricates ticks: missing, disjoint, invalid,
+   zero-frequency, or inverted timestamp samples must keep evidence unqualified.
+2. `directx_resident_2d.spl` wires the full D3D11 timestamp query lifecycle
+   (support probe, create, begin, end, resolve, destroy) instead of hardcoding
+   `device_timestamp_available: false` in the evidence builder.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.common.gpu.engine2d.gpu_epoch.{engine2d_gpu_device_evidence_qualifies}
+use std.gc_async_mut.gpu.engine2d.directx_resident_2d.{
+    engine2d_directx_resident_arena,
+    engine2d_directx_resident_build_evidence
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{DirectXTimestampSample}
+
+describe "DirectX resident evidence qualification (prevention)":
+    it "never qualifies when no device timestamp query sample was recorded":
+        var arena = engine2d_directx_resident_arena(9u64, 2u32, 4u32, 2u32)
+        arena.device_scene_upload_bytes = 24
+        val ev = engine2d_directx_resident_build_evidence(
+            true, "bin-id", "Adapter", "driver-1", 1000, 2000, arena, true
+        )
+        expect(ev.device_timestamp_available).to_equal(false)
+        expect(engine2d_gpu_device_evidence_qualifies(ev)).to_equal(false)
+
+    it "refuses disjoint, invalid, zero-frequency, and inverted timestamp samples":
+        var arena = engine2d_directx_resident_arena(10u64, 2u32, 4u32, 2u32)
+        arena.device_scene_upload_bytes = 24
+
+        val disjoint_s = DirectXTimestampSample(
+            valid: true, elapsed_ns: 100, t0: 10, t1: 20, frequency_hz: 1000, disjoint: true
+        )
+        val invalid_s = DirectXTimestampSample(
+            valid: false, elapsed_ns: 0, t0: 10, t1: 20, frequency_hz: 1000, disjoint: false
+        )
+        val zero_freq_s = DirectXTimestampSample(
+            valid: true, elapsed_ns: 0, t0: 10, t1: 20, frequency_hz: 0, disjoint: false
+        )
+        val inverted_s = DirectXTimestampSample(
+            valid: true, elapsed_ns: 0, t0: 50, t1: 40, frequency_hz: 1000, disjoint: false
+        )
+        expect(arena.record_timestamp_sample(disjoint_s)).to_equal(false)
+        expect(arena.record_timestamp_sample(invalid_s)).to_equal(false)
+        expect(arena.record_timestamp_sample(zero_freq_s)).to_equal(false)
+        expect(arena.record_timestamp_sample(inverted_s)).to_equal(false)
+        expect(arena.device_timestamp_available).to_equal(false)
+
+        val ev = engine2d_directx_resident_build_evidence(
+            true, "bin-id", "Adapter", "driver-1", 1000, 2000, arena, true
+        )
+        expect(engine2d_gpu_device_evidence_qualifies(ev)).to_equal(false)
+
+    it "voids device evidence when slice_ok is false even after valid timestamps":
+        var arena = engine2d_directx_resident_arena(11u64, 2u32, 4u32, 2u32)
+        arena.device_scene_upload_bytes = 24
+        val ok_s = DirectXTimestampSample(
+            valid: true, elapsed_ns: 100, t0: 10, t1: 20, frequency_hz: 1000, disjoint: false
+        )
+        expect(arena.record_timestamp_sample(ok_s)).to_equal(true)
+        val ev = engine2d_directx_resident_build_evidence(
+            false, "bin-id", "Adapter", "driver-1", 1000, 2000, arena, true
+        )
+        expect(ev.device_timestamp_available).to_equal(false)
+        expect(ev.transfer_bytes).to_equal(0)
+        expect(engine2d_gpu_device_evidence_qualifies(ev)).to_equal(false)
+
+    it "wires the D3D11 timestamp query SFFI lifecycle in directx_resident_2d.spl":
+        val src = file_read("src/lib/gc_async_mut/gpu/engine2d/directx_resident_2d.spl")
+        expect(src.contains("dx_sffi_timestamp_queries_supported")).to_equal(true)
+        expect(src.contains("dx_sffi_create_timestamp_query")).to_equal(true)
+        expect(src.contains("dx_sffi_begin_timestamp_query")).to_equal(true)
+        expect(src.contains("dx_sffi_end_timestamp_query")).to_equal(true)
+        expect(src.contains("dx_sffi_resolve_timestamp_ns")).to_equal(true)
+        expect(src.contains("dx_sffi_destroy_timestamp_query")).to_equal(true)
+        expect(src.contains("device_timestamp_available: arena.device_timestamp_available")).to_equal(true)

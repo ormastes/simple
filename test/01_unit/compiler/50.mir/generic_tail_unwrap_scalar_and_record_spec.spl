@@ -5,8 +5,8 @@
 
 Verifies `stage2_generic_tail_unwrap_reboxes_record_2026-11-19` root-cause and follow-up fixes in `50.mir`:
 1. Free erased generic functions unwrapping `Option` (`T?`) via `.unwrap()`, `!`, `if val`, or
-   `match Some(x)` preserve the tagged `T` word without emitting `rt_value_int_wide`, while
-   non-`Option` single-payload generic enums (`Result<T, E>`, `Wrap<T>`) keep `rt_value_int_wide`.
+   `match Some(x)` and matching `Result<T, E>` / `Wrap<T>` bare-`T` payloads (unified by wave2d2
+   `2de0dfe15054b`) preserve the tagged `T` word without emitting `rt_value_int_wide`.
 2. Multi-field generic enum tuples (`Pair<A, B>`) encode concrete scalar slots (including literals,
    calls, and fields under `SIMPLE_BOOTSTRAP=1`) and mark uninstantiated `TypeParam` match binders
    as runtime values.
@@ -224,6 +224,22 @@ val PROBE_SOURCE: text =
     "    match res_passthrough<f64, text>(Ok(3.5)):\n" +
     "        case Ok(x): x\n" +
     "        case Err(_): -1.0\n\n" +
+    "fn call_res_passthrough_err_int() -> i64:\n" +
+    "    match res_passthrough<text, i64>(Err(42)):\n" +
+    "        case Ok(_): -1\n" +
+    "        case Err(e): e\n\n" +
+    "fn call_res_passthrough_err_flt() -> f64:\n" +
+    "    match res_passthrough<text, f64>(Err(3.5)):\n" +
+    "        case Ok(_): -1.0\n" +
+    "        case Err(e): e\n\n" +
+    "fn call_res_passthrough_err_bool() -> bool:\n" +
+    "    match res_passthrough<text, bool>(Err(true)):\n" +
+    "        case Ok(_): false\n" +
+    "        case Err(e): e\n\n" +
+    "fn call_res_passthrough_int_err_flt() -> f64:\n" +
+    "    match res_passthrough<i64, f64>(Err(3.5)):\n" +
+    "        case Ok(_): -1.0\n" +
+    "        case Err(e): e\n\n" +
     "fn call_id_wrap_int() -> i64:\n" +
     "    match id_wrap<i64>(Wrap.Val(77)):\n" +
     "        case Wrap.Val(x): x\n\n" +
@@ -392,10 +408,10 @@ describe "erased generic -> T tail unwrap/if-val/match for scalars and records":
         expect(pair_mir).to_contain("rt_tuple_get")
         expect(pair_mir.contains("rt_value_int_wide")).to_equal(false)
 
-    it "keeps rt_value_int_wide inside non-Option single-payload generic Result/Wrap matches":
+    it "never emits rt_value_int_wide inside non-Option single-payload generic Result/Wrap matches":
         val fns = lower_probe().fns
-        expect(fns["res_ok_unwrap"] ?? "missing").to_contain("rt_value_int_wide")
-        expect(fns["wrap_val"] ?? "missing").to_contain("rt_value_int_wide")
+        expect((fns["res_ok_unwrap"] ?? "missing").contains("rt_value_int_wide")).to_equal(false)
+        expect((fns["wrap_val"] ?? "missing").contains("rt_value_int_wide")).to_equal(false)
         expect(fns["call_res_ok_int"] ?? "missing").to_contain("rt_value_as_int_wide")
         expect(fns["call_wrap_val_int"] ?? "missing").to_contain("rt_value_as_int_wide")
 
@@ -426,7 +442,10 @@ describe "erased generic -> T tail unwrap/if-val/match for scalars and records":
             expect(m.contains("rt_value_u64")).to_equal(false)
             expect(m.contains("rt_value_as_int_wide")).to_equal(false)
         val ex_u64 = fns["call_tuple_u64_exists"] ?? "missing"
-        expect(ex_u64).to_contain("rt_is_present")
+        # A number is present whenever the option is: rt_is_present would also
+        # ask whether the payload is nil, and 3 is the nil word.
+        expect(ex_u64).to_contain("rt_is_some")
+        expect(ex_u64.contains("rt_is_present")).to_equal(false)
         expect(ex_u64.contains("rt_value_as_u64")).to_equal(false)
         expect(ex_u64.contains("rt_value_u64")).to_equal(false)
         expect(fns["call_req_unwrap_bool"] ?? "missing").to_contain("rt_enum_new")
@@ -468,20 +487,40 @@ describe "erased generic -> T tail unwrap/if-val/match for scalars and records":
         expect(fns["call_get_or_int"] ?? "missing").to_contain("rt_value_as_int_wide")
         expect(fns["call_get_or_named_int"] ?? "missing").to_contain("rt_value_as_int_wide")
 
-    it "never decodes explicit-turbofish Result/Wrap passthrough and decodes inferred -> T? calls":
+    it "encodes and decodes explicit-turbofish Result/Wrap passthrough symmetrically and decodes inferred -> T? calls":
         val fns = lower_probe().fns
         val r_int = fns["call_res_passthrough_int"] ?? "missing"
         expect(r_int).to_contain("res_passthrough")
-        expect(r_int.contains("rt_value_as_int_wide")).to_equal(false)
-        expect(r_int.contains("rt_value_int_wide")).to_equal(false)
+        expect(r_int).to_contain("rt_value_int_wide")
+        expect(r_int).to_contain("rt_value_as_int_wide")
         val r_flt = fns["call_res_passthrough_flt"] ?? "missing"
         expect(r_flt).to_contain("res_passthrough")
-        expect(r_flt.contains("rt_value_as_float")).to_equal(false)
-        expect(r_flt.contains("rt_value_float")).to_equal(false)
+        expect(r_flt).to_contain("rt_value_float")
+        expect(r_flt).to_contain("rt_value_as_float")
+        val r_err_int = fns["call_res_passthrough_err_int"] ?? "missing"
+        expect(r_err_int).to_contain("res_passthrough")
+        expect(r_err_int).to_contain("rt_value_int_wide")
+        expect(r_err_int).to_contain("rt_value_as_int_wide")
+        val r_err_flt = fns["call_res_passthrough_err_flt"] ?? "missing"
+        expect(r_err_flt).to_contain("res_passthrough")
+        expect(r_err_flt).to_contain("rt_value_float")
+        expect(r_err_flt).to_contain("rt_value_as_float")
+        val r_err_bool = fns["call_res_passthrough_err_bool"] ?? "missing"
+        expect(r_err_bool).to_contain("res_passthrough")
+        expect(r_err_bool).to_contain("rt_enum_new")
+        expect(r_err_bool).to_contain("rt_value_is_unit")
+        expect(r_err_bool).to_contain("rt_unit_inner")
+        expect(r_err_bool.contains("rt_value_int_wide")).to_equal(false)
+        expect(r_err_bool.contains("rt_value_as_int_wide")).to_equal(false)
+        val r_int_err_flt = fns["call_res_passthrough_int_err_flt"] ?? "missing"
+        expect(r_int_err_flt).to_contain("res_passthrough")
+        expect(r_int_err_flt).to_contain("rt_value_float")
+        expect(r_int_err_flt).to_contain("rt_value_as_float")
+        expect(r_int_err_flt).to_contain("rt_value_as_int_wide")
         val w_int = fns["call_id_wrap_int"] ?? "missing"
         expect(w_int).to_contain("id_wrap")
-        expect(w_int.contains("rt_value_as_int_wide")).to_equal(false)
-        expect(w_int.contains("rt_value_int_wide")).to_equal(false)
+        expect(w_int).to_contain("rt_value_int_wide")
+        expect(w_int).to_contain("rt_value_as_int_wide")
         for name in ["call_id_opt_inferred_int", "call_pick_second_inferred_int", "call_id_opt_named_int", "call_pick_second_named_int"]:
             val m = fns[name] ?? "missing"
             expect(m).to_contain("rt_value_int_wide")

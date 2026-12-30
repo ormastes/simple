@@ -1,0 +1,62 @@
+# Pin: smf_dynlib refuses x86-style whole-field code relocations for non-x86_64
+# SMF artifacts (e.g. AArch64) instead of overwriting instruction words.
+# Bug: smf_dynlib_patches_aarch64_code_with_x86_relocations_2026-12-25.
+# @req REQ-COMPILER-LINKER-001
+use std.spec.{describe, it, expect}
+
+use os.smf.smf_dynlib.{DynLoadRequest, smf_dlopen_admitted}
+use compiler.backend.linker.smf_enums.{Arch, Platform}
+use compiler.backend.linker.smf_writer.{
+    SmfWriter, SmfWriterSymbol, SmfWriterSymbolBinding, SmfWriterSymbolType,
+    SmfRelocation, RelocationType
+}
+use compiler.loader.smf_mmap_native.{native_exec_memory_count}
+
+fn _make_reloc_smf(arch: Arch, reloc_type: RelocationType) -> [u8]:
+    var writer = SmfWriter.create_target(Platform.Linux, arch)
+    writer.add_code_section("code", [0, 0, 0, 0, 0, 0, 0, 0])
+    writer.add_symbol(SmfWriterSymbol(
+        name: "target_fn",
+        binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Function,
+        section_index: 0,
+        value: 0,
+        size: 8,
+        layout_phase: 0,
+        is_event_loop_anchor: false,
+        layout_pinned: false
+    ))
+    writer.add_relocation(SmfRelocation(
+        offset: 0,
+        symbol_index: 0,
+        reloc_type: reloc_type,
+        addend: 0
+    ))
+    val built = writer.write()
+    if built.is_err():
+        return []
+    var out: [u8] = []
+    for b in built.unwrap():
+        out.push(b.to_u8())
+    out
+
+describe "smf_dynlib foreign code relocation guard":
+    it "refuses Rel32 code relocation on arm64 SMF artifacts":
+        val before = native_exec_memory_count()
+        val bytes = _make_reloc_smf(Arch.Aarch64, RelocationType.Rel32)
+        expect(bytes.len()).to_be_greater_than(0)
+        val req = DynLoadRequest.lazy("arm64_reloc", "build/dynsmf/arm64_reloc.smf", "unit")
+        val res = smf_dlopen_admitted(req, 9201, bytes)
+        expect(res.success).to_equal(false)
+        expect(res.error_msg).to_contain("cannot be applied to arch 1 code")
+        expect(native_exec_memory_count()).to_equal(before)
+
+    it "refuses Abs64 code relocation on arm64 SMF artifacts":
+        val before = native_exec_memory_count()
+        val bytes = _make_reloc_smf(Arch.Aarch64, RelocationType.Abs64)
+        expect(bytes.len()).to_be_greater_than(0)
+        val req = DynLoadRequest.lazy("arm64_abs64", "build/dynsmf/arm64_abs64.smf", "unit")
+        val res = smf_dlopen_admitted(req, 9202, bytes)
+        expect(res.success).to_equal(false)
+        expect(res.error_msg).to_contain("cannot be applied to arch 1 code")
+        expect(native_exec_memory_count()).to_equal(before)

@@ -1,0 +1,141 @@
+# @cover scripts/release/write-downloads-manifest.shs
+# @req REQ-SSPEC-UNIT
+"""
+# write-downloads-manifest inventory version validation prevention matrix
+
+Prevention for `sdk_write_downloads_manifest_missing_inventory_version_check_2026-12-25`:
+Verifies exact version match qualifies, empty/missing inventory version is refused,
+embedded-archive (no sidecar) mismatched inventory version is refused, prefix/suffix
+near-match versions (`1.0.0-rc.7` vs `1.0.0-rc.77`) are refused, and `--require-sdk`
+blocks when the only SDK has a mismatched inventory version.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+fn _run_shell(script: text) -> (text, i64):
+    val (stdout, stderr, code) = process_run("sh", ["-eu", "-c", script])
+    (stdout + stderr, code)
+
+describe "write-downloads-manifest inventory version prevention matrix":
+    it "qualifies matching version and rejects missing, embedded-mismatch, and near-match versions":
+        step("Run matrix of matching, missing, embedded-mismatched, and prefix-mismatched inventory versions")
+        val cmd = """
+set -eu
+ROOT="$PWD"
+. "$ROOT/scripts/lib/host.shs"
+TMP="$ROOT/build/test/write_downloads_manifest_prevention/matrix"
+rm -rf "$TMP"
+mkdir -p "$TMP"
+SHA="0123456789abcdef0123456789abcdef01234567"
+PROD="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+make_case() {
+  _name=$1
+  _manifest_ver=$2
+  _inv_ver=$3
+  _with_sidecar=$4
+  _dir="$TMP/$_name"
+  _pkg="simple-sdk-${_manifest_ver}-linux-x86_64"
+  mkdir -p "$_dir/sdk/$_pkg/bin" "$_dir/rcp/linux-x86_64" "$_dir/out"
+  {
+    echo "schema: simple-sdk-inventory/1"
+    echo "product_id: simple-sdk"
+    echo "profile: sdk"
+    if [ "$_inv_ver" != "__OMIT__" ]; then
+      echo "version: $_inv_ver"
+    fi
+    cat <<EOF
+platform: linux-x86_64
+triple: x86_64-unknown-linux-gnu
+abi: gnu
+tier: stable
+variant: release
+phase: 4
+runtime_abi: simple-rt-v1
+stdlib_id: core-${_inv_ver}
+source_revision: $SHA
+producer_digest: $PROD
+cap_compiler: bin/simple
+cap_interpreter: embedded:simple-interp
+cap_loader: bin/simple_smf_run
+cap_runtime_stdlib: lib/core
+cap_build_runner: bin/simple_build_runner
+cap_test_runner: bin/simple_test_runner
+cap_spm: bin/spm
+cap_scv_local: embedded:buildrunner-scv
+cap_check_fmt_lint_doc: bin/simple_lint
+cap_doctor: embedded:doctor
+EOF
+  } > "$_dir/sdk/$_pkg/SDK_INVENTORY.sdn"
+  tar -czf "$_dir/sdk/${_pkg}.spk" -C "$_dir/sdk" "$_pkg"
+  _spk_sha=$(host_sha256_file "$_dir/sdk/${_pkg}.spk" | tr 'A-F' 'a-f')
+  printf '%s  %s\n' "$_spk_sha" "${_pkg}.spk" > "$_dir/sdk/${_pkg}.spk.sha256"
+  if [ "$_with_sidecar" = "1" ]; then
+    cp "$_dir/sdk/$_pkg/SDK_INVENTORY.sdn" "$_dir/sdk/${_pkg}.inventory.sdn"
+  fi
+  printf 'receipts:\n' > "$_dir/rcp/linux-x86_64/receipts.sdn"
+  for _crit in identity_cli spm_install scv_build_runner native_interp_loader test_runner_sspec artifact_compat; do
+    cat >> "$_dir/rcp/linux-x86_64/receipts.sdn" <<EOF
+  - archive_sha256: $_spk_sha
+    platform: linux-x86_64
+    abi: gnu
+    criterion: $_crit
+    environment: linux-x86_64-clean-prefix
+    source_revision: $SHA
+    producer_digest: $PROD
+    route: self-hosted-${_crit}
+    executed_count: 3
+    result: pass
+    evidence_ref: https://github.com/ormastes/simple/releases/tag/sdk-${_manifest_ver}#${_crit}
+EOF
+  done
+}
+
+# 1. Exact version match qualifies
+make_case exact_match "1.0.0-rc.77" "1.0.0-rc.77" "1"
+sh "$ROOT/scripts/release/write-downloads-manifest.shs" \
+  --release-tag "sdk-1.0.0-rc.77" --version "1.0.0-rc.77" --source-revision "$SHA" \
+  --platforms "linux-x86_64" --sdk-dir "$TMP/exact_match/sdk" \
+  --sdk-receipts-dir "$TMP/exact_match/rcp" --out "$TMP/exact_match/out/m.sdn" --require-sdk >/dev/null
+grep -Fq "state: qualified" "$TMP/exact_match/out/m.sdn"
+grep -Fq "release_status: ready" "$TMP/exact_match/out/m.sdn"
+
+# 2. Missing version field stays unqualified and fails --require-sdk
+make_case missing_ver "1.0.0-rc.77" "__OMIT__" "1"
+if sh "$ROOT/scripts/release/write-downloads-manifest.shs" \
+  --release-tag "sdk-1.0.0-rc.77" --version "1.0.0-rc.77" --source-revision "$SHA" \
+  --platforms "linux-x86_64" --sdk-dir "$TMP/missing_ver/sdk" \
+  --sdk-receipts-dir "$TMP/missing_ver/rcp" --out "$TMP/missing_ver/out/m.sdn" --require-sdk >/dev/null 2>&1; then
+  echo "UNEXPECTED_PASS_MISSING_VER" >&2; exit 1
+fi
+grep -Fq "state: unqualified" "$TMP/missing_ver/out/m.sdn"
+! grep -Fq "state: qualified" "$TMP/missing_ver/out/m.sdn"
+
+# 3. Embedded archive inventory (no sidecar) with mismatched version stays unqualified
+make_case embedded_mismatch "1.0.0-rc.77" "1.0.0-rc.7" "0"
+if sh "$ROOT/scripts/release/write-downloads-manifest.shs" \
+  --release-tag "sdk-1.0.0-rc.77" --version "1.0.0-rc.77" --source-revision "$SHA" \
+  --platforms "linux-x86_64" --sdk-dir "$TMP/embedded_mismatch/sdk" \
+  --sdk-receipts-dir "$TMP/embedded_mismatch/rcp" --out "$TMP/embedded_mismatch/out/m.sdn" --require-sdk >/dev/null 2>&1; then
+  echo "UNEXPECTED_PASS_EMBEDDED_MISMATCH" >&2; exit 1
+fi
+grep -Fq "state: unqualified" "$TMP/embedded_mismatch/out/m.sdn"
+grep -Fq "stdlib_id: none" "$TMP/embedded_mismatch/out/m.sdn"
+! grep -Fq "core-1.0.0-rc.7" "$TMP/embedded_mismatch/out/m.sdn"
+
+# 4. Stable vs RC near-match (1.0.0 vs 1.0.0-rc.1) stays unqualified
+make_case stable_vs_rc "1.0.0" "1.0.0-rc.1" "1"
+sh "$ROOT/scripts/release/write-downloads-manifest.shs" \
+  --release-tag "v1.0.0" --version "1.0.0" --channel "stable" --source-revision "$SHA" \
+  --platforms "linux-x86_64" --sdk-dir "$TMP/stable_vs_rc/sdk" \
+  --sdk-receipts-dir "$TMP/stable_vs_rc/rcp" --out "$TMP/stable_vs_rc/out/m.sdn" >/dev/null 2>&1
+grep -Fq "state: unqualified" "$TMP/stable_vs_rc/out/m.sdn"
+! grep -Fq "state: qualified" "$TMP/stable_vs_rc/out/m.sdn"
+
+rm -rf "$TMP"
+echo "MATRIX_PREVENTION_OK"
+"""
+        val (out, code) = _run_shell(cmd)
+        expect(code).to_equal(0)
+        expect(out).to_contain("MATRIX_PREVENTION_OK")

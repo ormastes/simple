@@ -1,0 +1,90 @@
+"""
+## Purpose and audience
+Reordering layers as an undoable edit. Audience: engineers wiring a layer panel
+to `DrawingToolApp`.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/paint_layer_order_spec.spl
+## Compatibility and limitations
+Positions count from the bottom layer, 0. Adding and removing layers is not an
+undoable edit.
+## Verification guidance and troubleshooting
+The order is read back as layer ids, and once more as the flattened pixel.
+"""
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{DrawingDocument}
+use std.common.drawing.paint_edit.{LayerChange, PaintError}
+use std.nogc_sync_mut.drawing.compositor.{flatten_document, transparent_compositor_config}
+use std.nogc_sync_mut.drawing.tool_app.{DrawingToolApp}
+
+# Three 1x1 layers, ids 0..2, holding the opaque words 511, 767 and 1023.
+fn three_layers() -> DrawingToolApp:
+    var doc = DrawingDocument.create(1, 1).add_layer("B").add_layer("C")
+    doc = doc.with_layer(doc.layers[0].with_pixels([511])).unwrap()
+    doc = doc.with_layer(doc.layers[1].with_pixels([767])).unwrap()
+    doc = doc.with_layer(doc.layers[2].with_pixels([1023])).unwrap()
+    DrawingToolApp.from_document(doc)
+
+fn order(app: DrawingToolApp) -> text:
+    var out = ""
+    for layer in app.document.layers:
+        out = out + "{layer.layer_id}"
+    out
+
+fn top_word(app: DrawingToolApp) -> i64:
+    flatten_document(app.document, transparent_compositor_config()).unwrap().pixels[0]
+
+fn failure(result: Result<(), PaintError>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(error): error.message()
+
+describe "paint layer order":
+    it "moves a layer both ways, with undo and redo":
+        step("Move the bottom layer to the top")
+        val app = three_layers()
+        expect(top_word(app)).to_equal(1023)
+        expect(app.move_layer(0, 2).is_ok()).to_equal(true)
+        expect(order(app)).to_equal("120")
+        expect(top_word(app)).to_equal(511)
+        expect(app.is_dirty()).to_equal(true)
+        step("Move the top layer down one, then undo both")
+        app.move_layer(0, 1)
+        expect(order(app)).to_equal("102")
+        app.undo()
+        expect(order(app)).to_equal("120")
+        app.undo()
+        expect(order(app)).to_equal("012")
+        expect(top_word(app)).to_equal(1023)
+        app.redo()
+        expect(order(app)).to_equal("120")
+
+    it "keeps the active layer and orders with property edits":
+        step("Fade the layer, move it, undo both")
+        val app = three_layers()
+        app.update_layer(1, LayerChange.Opacity(0.5))
+        app.move_layer(1, 0)
+        expect(app.document.active_layer_id).to_equal(2)
+        expect(order(app)).to_equal("102")
+        app.undo()
+        expect(app.document.layers[1].opacity).to_equal(0.5)
+        app.undo()
+        expect(app.document.layers[1].opacity).to_equal(1.0)
+
+    it "records nothing for a move to the same place":
+        step("Move layer 1 to position 1")
+        val app = three_layers()
+        expect(app.move_layer(1, 1).is_ok()).to_equal(true)
+        expect(app.history.can_undo()).to_equal(false)
+        expect(app.is_dirty()).to_equal(false)
+
+    it "refuses unknown layers, positions and locked layers":
+        step("Offer bad moves")
+        val app = three_layers()
+        expect(failure(app.move_layer(9, 0))).to_equal("layer 9 does not exist")
+        expect(failure(app.move_layer(0, 3))).to_equal("invalid value: layer position")
+        expect(failure(app.move_layer(0, -1))).to_equal("invalid value: layer position")
+        app.update_layer(0, LayerChange.Locked(true))
+        expect(failure(app.move_layer(0, 2))).to_equal("layer 0 is locked")
+        expect(order(app)).to_equal("012")

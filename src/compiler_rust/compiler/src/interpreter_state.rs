@@ -87,6 +87,11 @@ pub(crate) fn seed_owner_globals(owner: &Arc<str>) {
     });
 }
 
+/// See `FLATTENED_OWNERS`.
+pub(crate) fn is_flattened_owner(owner: &str) -> bool {
+    FLATTENED_OWNERS.with(|cell| cell.borrow().contains(owner))
+}
+
 /// Reset every live store to its module-load value (module cache reuse).
 pub(crate) fn reset_owned_globals_from_initial() {
     let initial = MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cell| {
@@ -96,6 +101,7 @@ pub(crate) fn reset_owned_globals_from_initial() {
             .collect::<HashMap<_, _>>()
     });
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(initial));
+    FLATTENED_OWNERS.with(|cell| cell.borrow_mut().clear());
 }
 
 pub(crate) fn owner_bindings(owner: &str) -> Option<Arc<ModuleBindings>> {
@@ -177,6 +183,122 @@ pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, bindi
         let bindings = by_owner.entry(importer).or_default();
         Arc::make_mut(bindings).insert(local_name, binding);
     });
+}
+
+/// Tag emitted on unlisted selective-import variable diagnostics so the JIT
+/// driver propagates the error instead of silently falling back.
+pub const UNLISTED_SELECTIVE_IMPORT_TAG: &str = "[E-IMPORT-UNLISTED]";
+
+pub(crate) fn record_selective_import_source(importer: Arc<str>, source_owner: Arc<str>) {
+    if importer == source_owner {
+        return;
+    }
+    note_active_eval_owner(&importer);
+    note_active_eval_owner(&source_owner);
+    MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| {
+        let mut by_owner = cell.borrow_mut();
+        let bindings = by_owner.entry(importer).or_default();
+        Arc::make_mut(bindings).record_selective_source(source_owner);
+    });
+}
+
+/// Lexical module owner for `env` (or `"<entry>"` for entry-file code).
+pub(crate) fn lexical_exec_owner(env: &crate::value::Env) -> Arc<str> {
+    env.scope()
+        .map(|s| Arc::clone(s.owner()))
+        .or_else(|| env.closure_caller().cloned())
+        .or_else(|| CURRENT_EXEC_MODULE.with(|cell| cell.borrow().clone()))
+        .unwrap_or_else(|| Arc::from("<entry>"))
+}
+
+/// True when `name` resolves via an explicit or glob import binding of the
+/// executing module to a module global in another owner.
+pub(crate) fn is_bound_imported_global(name: &str, env: &crate::value::Env) -> bool {
+    if env.is_local(name) {
+        return false;
+    }
+    let owner = lexical_exec_owner(env);
+    let Some(binding) = owner_bindings(&owner).and_then(|b| b.get(name).map(std::borrow::Cow::into_owned)) else {
+        return false;
+    };
+    owned_global(&binding.0, &binding.1).is_some()
+}
+
+/// Reject bare reads or writes of a module variable declared in a module that
+/// the executing module selectively imported without listing `name`.
+/// Matches `Lowerer::check_unlisted_selective_global` on the HIR/JIT lane.
+/// Bug: seed_unlisted_import_name_write_stays_local_2026-12-26.
+pub(crate) fn check_unlisted_selective_global(
+    name: &str,
+    env: &crate::value::Env,
+) -> Result<(), crate::error::CompileError> {
+    if env.is_local(name) {
+        return Ok(());
+    }
+    let owner = lexical_exec_owner(env);
+    let Some(bindings) = owner_bindings(&owner) else {
+        return Ok(());
+    };
+    let selective_sources = bindings.selective_sources();
+    if selective_sources.is_empty() {
+        return Ok(());
+    }
+    if owned_global(&owner, name).is_some() || bindings.get(name).is_some() {
+        return Ok(());
+    }
+    if let Some(val) = env.get(name) {
+        match val {
+            Value::Function { def, .. }
+                if crate::interpreter::interpreter_call::function_module_owner(def).as_deref()
+                    == Some(owner.as_ref()) =>
+            {
+                return Ok(());
+            }
+            Value::Dict(_) if crate::interpreter::module_cache::module_exports_owner(val).is_some() => {
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let mut declaring_owner: Option<Arc<str>> = None;
+    let mut stack: Vec<Arc<str>> = selective_sources.to_vec();
+    let mut visited: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
+    while let Some(source) = stack.pop() {
+        if !visited.insert(Arc::clone(&source)) {
+            continue;
+        }
+        if owned_global(&source, name).is_some() {
+            declaring_owner = Some(source);
+            break;
+        }
+        EXTERN_LINK_NAMES.with(|cell| {
+            for edge in cell.borrow().reexports.forwards(&source, name) {
+                stack.push(Arc::from(edge.owner.as_str()));
+            }
+        });
+    }
+    let Some(declaring_owner) = declaring_owner else {
+        return Ok(());
+    };
+    let mut glob_stack = owner_glob_sources(&owner);
+    let mut glob_visited: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
+    while let Some(glob_src) = glob_stack.pop() {
+        if !glob_visited.insert(Arc::clone(&glob_src)) {
+            continue;
+        }
+        if glob_src == declaring_owner || owned_global(&glob_src, name).is_some() {
+            return Ok(());
+        }
+        glob_stack.extend(owner_glob_sources(&glob_src));
+        if let Some(src_bindings) = owner_bindings(&glob_src) {
+            if let Some(binding) = src_bindings.get(name) {
+                glob_stack.push(Arc::clone(&binding.0));
+            }
+        }
+    }
+    Err(crate::error::CompileError::semantic(format!(
+        "{UNLISTED_SELECTIVE_IMPORT_TAG} `{name}` is declared in `{declaring_owner}` which is imported selectively without listing `{name}`"
+    )))
 }
 
 /// Glob counterpart of [`record_owner_binding`]: one name of a `use m.*`
@@ -716,9 +838,10 @@ pub(crate) fn current_fn_return_type() -> Option<Type> {
 
 pub(crate) fn record_global_declared_slot_type(owner: Option<&str>, name: &str, ty: Option<&Type>) {
     let key = (owner.map(str::to_owned), name.to_owned());
+    let resolved = ty.map(resolve_declared_type_alias);
     GLOBAL_DECLARED_SLOT_TYPES.with(|cell| {
         let mut map = cell.borrow_mut();
-        match ty.filter(|t| crate::impl_duplicate_check::has_narrow_integer_payload(t)) {
+        match resolved.as_ref().filter(|t| crate::interpreter::should_record_declared_slot_type(t)) {
             Some(narrow) => {
                 map.insert(key, narrow.clone());
             }
@@ -727,6 +850,75 @@ pub(crate) fn record_global_declared_slot_type(owner: Option<&str>, name: &str, 
             }
         }
     });
+}
+
+pub(crate) fn record_declared_type_alias(name: &str, ty: &Type) {
+    DECLARED_TYPE_ALIASES.with(|cell| {
+        cell.borrow_mut().insert(name.to_owned(), ty.clone());
+    });
+}
+
+thread_local! {
+    static BUILTIN_FN_ALIASES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn record_builtin_function_alias(alias: &str, target: &str) {
+    BUILTIN_FN_ALIASES.with(|cell| {
+        cell.borrow_mut().insert(alias.to_owned(), target.to_owned());
+    });
+}
+
+pub(crate) fn resolve_builtin_function_alias(name: &str) -> Option<String> {
+    BUILTIN_FN_ALIASES.with(|cell| {
+        let map = cell.borrow();
+        let mut cur = map.get(name)?.as_str();
+        for _ in 0..=map.len() {
+            match map.get(cur) {
+                Some(next) if next != cur => cur = next.as_str(),
+                Some(_) => return None,
+                None => return Some(cur.to_owned()),
+            }
+        }
+        None
+    })
+}
+
+pub(crate) fn resolve_declared_type_alias(ty: &Type) -> Type {
+    fn resolve_inner(ty: &Type, aliases: &HashMap<String, Type>, depth: u8) -> Type {
+        if depth == 0 {
+            return ty.clone();
+        }
+        match ty {
+            Type::Simple(name) => match aliases.get(name) {
+                Some(target) => resolve_inner(target, aliases, depth - 1),
+                None => ty.clone(),
+            },
+            Type::Array { element, size } => Type::Array {
+                element: Box::new(resolve_inner(element, aliases, depth - 1)),
+                size: size.clone(),
+            },
+            Type::Optional(inner) => Type::Optional(Box::new(resolve_inner(inner, aliases, depth - 1))),
+            Type::Capability { capability, inner } => Type::Capability {
+                capability: *capability,
+                inner: Box::new(resolve_inner(inner, aliases, depth - 1)),
+            },
+            Type::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| resolve_inner(arg, aliases, depth - 1))
+                    .collect(),
+            },
+            _ => ty.clone(),
+        }
+    }
+    DECLARED_TYPE_ALIASES.with(|cell| {
+        let aliases = cell.borrow();
+        if aliases.is_empty() {
+            return ty.clone();
+        }
+        resolve_inner(ty, &aliases, 8)
+    })
 }
 
 pub(crate) fn global_declared_slot_type(env: &crate::value::Env, name: &str) -> Option<Type> {
@@ -1009,6 +1201,11 @@ thread_local! {
     pub(crate) static ACTOR_INBOX: RefCell<Option<Arc<Mutex<mpsc::Receiver<Message>>>>> = const { RefCell::new(None) };
     pub(crate) static ACTOR_OUTBOX: RefCell<Option<mpsc::SyncSender<Message>>> = const { RefCell::new(None) };
     pub(crate) static CONST_NAMES: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    /// Immutable module-level bindings (`const`, `val`, immutable `static`) keyed
+    /// by `(owner, name)`. Used by `match` arms to distinguish module constants
+    /// from mutable module `var`s and function-local bindings.
+    pub(crate) static IMMUTABLE_MODULE_GLOBALS: RefCell<std::collections::HashSet<(Arc<str>, String)>> =
+        RefCell::new(std::collections::HashSet::new());
     /// Immutable variables tracked by naming pattern (lowercase without underscore suffix)
     /// These cannot be reassigned but support functional update with ->
     pub(crate) static IMMUTABLE_VARS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
@@ -1080,8 +1277,15 @@ thread_local! {
     /// integer payloads (`i8`/`i16`/`i32`/`u8`/`u16`/`u32`, or `T?`/`[T]`/`fn -> T`).
     /// Keyed by `(owner_module, source_name)` (`None` for flat/entry globals).
     pub(crate) static GLOBAL_DECLARED_SLOT_TYPES: RefCell<HashMap<(Option<String>, String), Type>> = RefCell::new(HashMap::new());
+    /// Non-generic type aliases (`type Bytes = [u8]`) recorded during module
+    /// evaluation so runtime coercion and element-width tracking see the
+    /// underlying type behind an alias.
+    pub(crate) static DECLARED_TYPE_ALIASES: RefCell<HashMap<String, Type>> = RefCell::new(HashMap::new());
     /// Live globals keyed by their defining module.
     pub(crate) static MODULE_GLOBALS_BY_OWNER: RefCell<OwnedGlobals> = RefCell::new(Arc::new(HashMap::new()));
+    /// Every imported module whose globals or top-level statements the loader
+    /// put into the running entry unit: that unit runs them, once.
+    pub(crate) static FLATTENED_OWNERS: RefCell<std::collections::HashSet<Arc<str>>> = RefCell::new(std::collections::HashSet::new());
     /// Initial owner-qualified globals retained with the module cache.
     pub(crate) static MODULE_GLOBALS_INITIAL_BY_OWNER: RefCell<HashMap<Arc<str>, HashMap<String, Value>>> = RefCell::new(HashMap::new());
     /// Immutable filtered module environments keyed by owner.
@@ -1853,8 +2057,11 @@ pub fn clear_interpreter_state() {
     // module names on the same thread (bug: reentrant test order-dependence).
     MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
     GLOBAL_DECLARED_SLOT_TYPES.with(|cell| cell.borrow_mut().clear());
+    DECLARED_TYPE_ALIASES.with(|cell| cell.borrow_mut().clear());
+    BUILTIN_FN_ALIASES.with(|cell| cell.borrow_mut().clear());
     crate::interpreter::interpreter_module::clear_lazy_imports();
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(HashMap::new()));
+    FLATTENED_OWNERS.with(|cell| cell.borrow_mut().clear());
     MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cell| cell.borrow_mut().clear());
     MODULE_ENV_BY_OWNER.with(|cell| cell.borrow_mut().clear());
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| cell.borrow_mut().clear());
@@ -1862,12 +2069,16 @@ pub fn clear_interpreter_state() {
     crate::interpreter::interpreter_call::clear_plain_method_self_writes();
     CURRENT_EXEC_MODULE.with(|cell| *cell.borrow_mut() = None);
 
+    // Clear AOP advice rules
+    crate::interpreter::interpreter_call::aop_runtime::clear_advice();
+
     // Clear DI singletons
     DI_SINGLETONS.with(|cell| cell.borrow_mut().clear());
 
     // Clear variable tracking
     MOVED_VARS.with(|cell| cell.borrow_mut().clear());
     CONST_NAMES.with(|cell| cell.borrow_mut().clear());
+    IMMUTABLE_MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
     IMMUTABLE_VARS.with(|cell| cell.borrow_mut().clear());
     EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().clear());
     EXTERN_LINK_NAMES.with(|cell| *cell.borrow_mut() = ExternLinks::default());
@@ -2487,6 +2698,7 @@ interpreter_thread_state! {
     interface_bindings: HashMap<String, String> = INTERFACE_BINDINGS,
     generic_type_bindings: HashMap<String, Type> = GENERIC_TYPE_BINDINGS,
     const_names: std::collections::HashSet<String> = CONST_NAMES,
+    immutable_module_globals: std::collections::HashSet<(Arc<str>, String)> = IMMUTABLE_MODULE_GLOBALS,
     immutable_vars: std::collections::HashSet<String> = IMMUTABLE_VARS,
     extern_functions: std::collections::HashSet<String> = EXTERN_FUNCTIONS,
     extern_link_names: ExternLinks = EXTERN_LINK_NAMES,
@@ -2513,6 +2725,7 @@ interpreter_thread_state! {
     global_impl_methods: HashMap<String, Vec<Arc<FunctionDef>>> = GLOBAL_IMPL_METHODS,
     function_overloads: HashMap<String, Vec<Arc<FunctionDef>>> = FUNCTION_OVERLOADS,
     last_eval_unit_functions: Vec<usize> = LAST_EVAL_UNIT_FUNCTIONS,
+    flattened_owners: std::collections::HashSet<Arc<str>> = FLATTENED_OWNERS,
     active_eval_owners: std::collections::HashSet<Arc<str>> = ACTIVE_EVAL_OWNERS,
     function_module_owner: HashMap<usize, Arc<str>> = FUNCTION_MODULE_OWNER,
     current_exec_module: Option<Arc<str>> = CURRENT_EXEC_MODULE,

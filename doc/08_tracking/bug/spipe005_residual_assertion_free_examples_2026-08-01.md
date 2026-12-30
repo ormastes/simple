@@ -436,3 +436,228 @@ backend enum variants are pairwise distinct (1 example). Post-fix static scan:
   per twin once a GPU interpreter oracle exists.
 
 Status remains **`open`** (repo-wide setup-only/mixed burn-down).
+
+## Update 2026-12-22 — lane as-f (work/as-f-20261222, Windows host)
+
+Wave 2. Picked the next fixable setup-only/zero-assert examples using a local
+Python port of the SPIPE005 recognizers (helper-collection + triple-quote body
+tracking + postfix-matcher + paren-less forms, calibrated against the file's
+own sibling examples) because the real linter cannot run on this host.
+
+### Fixed (6 files, 12 examples) — real behavioral assertions, all unambiguous from the spec's own setup/sibling idiom
+
+- `test/01_unit/lib/std/diagram/recorder_spec.spl` (1): "should record a simple
+  function call" now asserts `event_count() == 1` and the recorded
+  callee/call_type (sibling `get_events()` idiom already in file).
+- `test/01_unit/lib/std/diagram/sequence_gen_spec.spl` (2): "should generate
+  mermaid header" asserts output `contains("sequenceDiagram")`; "should include
+  autonumber" asserts `contains("autonumber")` — both pinned to the generator's
+  literal first lines (`src/lib/common/diagram/__init__.spl:368`).
+- `test/01_unit/lib/std/diagram/class_gen_spec.spl` (2): header example asserts
+  `contains("classDiagram")`; "should extract class from method call" asserts
+  `contains("class UserService")` (mirrors the sibling "extract multiple
+  classes" oracle).
+- `test/01_unit/lib/std/diagram/arch_gen_spec.spl` (2): "should generate
+  mermaid flowchart header" asserts `contains("flowchart TD")`; "should include
+  @architectural tagged entities" asserts both marked services appear in
+  `to_mermaid_arch` output.
+- `test/01_unit/lib/common/inline_statement_spec.spl` (3): the three "supports
+  inline return ..." examples defined fns but never called them; each now calls
+  its fn with discriminating inputs and asserts the results (same idiom as the
+  sibling "works with elif and else blocks" example).
+- `test/01_unit/lib/std/time_spec.spl` (2): "sleep with zero duration does not
+  crash" and "very short sleep does not panic" (both previously V1
+  zero-assert) now assert the requested duration elapsed and an upper bound
+  well under 1s (same `time_now_micros()` oracle idiom as the sibling
+  "sleep_micros with small duration works" example).
+
+### Verification
+
+- Local static SPIPE005 port on the 6 files: **10 firings before → 0 after**
+  (the 2 remaining pre-existing V1 examples in the same files — "supports
+  inline return in multiple conditions" and "very short sleep does not panic" —
+  were also fixed in this pass, 12 examples total).
+- Scoped `check-vacuous-specs.shs --report-only` over copies of the touched
+  files: base carried **5 flagged (3 V1_ZERO_ASSERT)** on the two zero-assert
+  files (`inline_statement_spec.spl`, `time_spec.spl`); after: **0 flagged
+  across all 6 files** (`24/24` selftest).
+- No `test/unit` or `test/feature` mirrors exist for these 6 files.
+- Generated manuals under `doc/06_spec/01_unit/lib/std/diagram/*`,
+  `.../inline_statement_spec.md`, `.../time_spec.md` embed the old source and
+  are now stale; `spipe-docgen` regeneration deferred (no self-hosted binary in
+  this worktree) — noted, not hand-edited, per tooling rule.
+- Spec execution deferred (no deployed binary on this host); all new assertions
+  call the same APIs the files' sibling examples already call.
+
+### Next fixable queue (surfaced during this scan, not yet taken)
+
+- `test/01_unit/spec/dsl_spec.spl` — 3 nested `it` bodies containing only
+  `nil` ("adds numbers" ×2, "subtracts numbers"); safe to give real arithmetic
+  assertions without affecting the outer registration examples.
+- `test/01_unit/os/sosix/queue_notify_spec.spl` — "initialises without error"
+  and "notify_recv on slot >= max is a no-op" need a poll-based oracle.
+- Remaining big clusters unchanged: simpleos hardening evidence manuals,
+  svmg conformance suite, l08_pure_database acceptance — per-example semantic
+  review, owning lanes.
+
+## Update 2026-12-22 — lane as3-i (work/as3-i-20261222, Windows host)
+
+Wave 3. Worked the as-f "next fixable queue" plus the next untagged V1
+candidates from a scoped `check-vacuous-specs.shs --report-only` pass over
+`test/01_unit`. Every candidate block was read in full; only genuinely
+assertion-free blocks with expected behavior unambiguous from the spec's own
+setup (or its in-spec helpers' literal logic) were fixed. 8 examples / 3 files.
+
+### Fixed (3 files, 8 examples)
+
+- `test/01_unit/os/sosix/queue_notify_spec.spl` (2): "initialises without
+  error" now asserts both poll surfaces read 0 after init (poll-based oracle
+  from the sibling drain examples); "notify_recv on slot >= max is a no-op"
+  now asserts no in-range recv bits are set after signalling slot 32 (the
+  implementation's `_sosix_signal_recv_ready` early-returns for slot >= 32,
+  so in-range bits untouched is the exact no-op observable).
+- `test/01_unit/app/lsp/visibility_metadata_spec.spl` (3): the three
+  "formats ... provenance" / "keeps private symbols private" examples computed
+  `detail` and asserted nothing; each now asserts the exact string the
+  in-spec `format_visibility_detail` helper computes ("public (exported from
+  crate.sys.http)", "boundary (boundary: crate.sys.http)", "private").
+- `test/01_unit/lib/engine/destruction_spec.spl` (3): "applies impulse to
+  fragment", "updates fragment positions over time" and "does not update
+  fragments before destruction" now assert fragment center/velocity against
+  the deterministic kinematics in `src/lib/nogc_async_mut/engine/physics/
+  destruction.spl` (`center += velocity * dt`, update early-returns when not
+  destroyed) — the exact values the spec's own comments state.
+
+### Verification
+
+- Scoped `check-vacuous-specs.shs --report-only` over copies of the 3 files:
+  **8 V1_ZERO_ASSERT before → 0 after** (selftest 24/24).
+- No `test/unit` or `test/feature` mirrors exist for these files.
+- Generated manuals embedding the old source are stale; docgen regeneration
+  deferred (no self-hosted binary in this worktree), per tooling rule.
+- Spec execution deferred (no deployed binary on this host); all new
+  assertions use the same APIs the files' sibling examples already call.
+
+### Blocked / not taken this wave
+
+- `test/01_unit/spec/dsl_spec.spl` (3 nil-body nested `it` examples) —
+  **blocked by lane rule**: the file carries `# @tag:in-development` (seed
+  Rust BDD builtin registry state gaps). The nil-body repair does not touch
+  the tagged DSL surface, but tagged files are out of bounds for this lane.
+  Unblocks the moment the tag lifts.
+- **Scanner false positives surfaced while triaging (no spec defect):** the
+  V1 rule in `check-vacuous-specs.shs` does not recognize `expect_not(...)`
+  (`has_assert` matches `expect(`, `assert*(`, `fail(`, `should_*`, `capture(`
+  — no `expect_not` arm). Blocks asserting only via `expect_not` are therefore
+  mis-flagged V1_ZERO_ASSERT: `test/01_unit/os/compositor/compositor_occlusion_rect_spec.spl`
+  (12 firings), `test/01_unit/compiler/semantics/symbol_id_spec.spl` (3),
+  `test/01_unit/app/test_runner_new/mcdc_unavailable_degrade_spec.spl`,
+  `test/01_unit/bugs/text_bracket_slice_char_index_spec.spl`. Recommended
+  fix (lint lane, not done here): add an `expect_not[ \t]*\(` arm to
+  `builtin_assert` and re-baseline the V1 inventory.
+- Blocks asserting below a multi-line `"""` program/config string
+  (`match_nested_callable_*`, `messaging/config_spec`, `chat_tui_runtime_spec`,
+  `vhdl_clocked_*`) are scanner tracking artifacts, not assertion-free.
+- `expect_panic(...)` (`worker_thread_panic_catch_spec`) and `assert_equal(...)`
+  (`jit_int_call_single_char_text_parse_spec`) blocks are real assertions the
+  scanner's helper/local-fn resolution misses.
+- Postfix-matcher-on-variable forms (`eq.to_equal(true)` in
+  `aggregator_compose_spec`, `fps.to_be_greater_than(...)` in
+  `frame_scheduler_spec`) are flagged, but `ExpectScalarMatcher` is only
+  implemented for `i64` in `src/lib/nogc_sync_mut/spec.spl`, so it is not
+  provable without execution that these assert (or even compile) — deferred
+  to the spec-DSL owning lane.
+
+## Update 2026-12-23 — lane as6-c (work/as6-c-20261223, Windows host)
+
+Wave 6. Worked the wave-3/5 recorded queues: `dsl_spec` re-verified still
+`# @tag:in-development` (line 9, seed Rust BDD builtin registry state gaps) —
+**still blocked**; contract_persistence pass_placeholder=2 re-verified
+**stale** — both twins are fully asserting today (no `pass` bodies), zero
+action needed. Took the next deferred examples from a fresh scoped
+`check-vacuous-specs.shs --report-only --tsv` pass over `test/01_unit`
+(19,430 files, 192 V1 firings), filtered to genuinely assertion-free blocks
+(no assertion-family token, no `"""` tracking artifact, untagged, not a
+wave-3-deferred class). 8 examples / 6 files (cap 8).
+
+### Fixed (6 files, 8 examples) — oracles unambiguous from the spec's own setup/sibling idiom
+
+- `test/01_unit/lib/common/decorators_comprehensive_spec.spl` (2): "shows
+  custom message when provided" and "shows default message when no message
+  provided" called the deprecated wrapper and asserted nothing; each now
+  asserts the message is retained on the wrapper (`df.extra`) and the wrapped
+  call forwards (`call0(df)` result), the stub-model observables the in-spec
+  `FnWrapper`/`deprecated` definitions make literal.
+- `test/01_unit/std/perf_optimization_spec.spl` +
+  `test/01_unit/lib/common/perf_optimization_spec.spl` (1+1): "frees 20
+  handles without error" joined but never observed; each iteration now
+  asserts `h.join() == i` — the exact paren-less idiom sibling examples in
+  the same files already use (`expect h.join() == round`).
+- `test/01_unit/lib/common/mock_phase5_spec.spl` (1): "chains when with
+  returns" ended at the chain expression; it now binds the chained builder
+  and asserts `chained.mockfn.name == "processor"` (mirrors the sibling
+  "sets predicate condition" oracle), then completes `.returns(...)`.
+- `test/01_unit/lib/scv/compile_source_inventory_spec.spl` (1): "replaces the
+  complete inventory on an explicit cold rebuild" was a two-line skeleton
+  (cache root + `dir_remove` only). Completed with the file's own API idiom:
+  seed two sources (generation 2, 2 entries), then a `cold_rebuild: true`
+  listing with `src/a.spl` changed and `src/c.spl` added — asserts valid,
+  generation 3, exactly 2 sorted entries (`src/a.spl`, `src/c.spl` — proving
+  `src/b.spl` disappeared), and read-back digest equality. Generation
+  semantics verified in `src/compiler/80.driver/scv/compile_source_inventory.spl`
+  (warm seed `events.len()`, cold rebuild `current.generation + 1`) and
+  `compile_source_inventory_core.spl:447` (sorted unique-create batch).
+- `test/01_unit/lib/gpu/engine2d/engine_branch_coverage_spec.spl` (2):
+  "submits batches on the cpu backend" now asserts `read_pixels()[0] == BLACK`
+  after `submit_batch()` + `present()` (sibling "presents and reads pixels
+  back" oracle); "unload_font restores the bitmap path" now asserts
+  `read_pixels().len() == W * H` after drawing (sibling "draws bitmap text"
+  oracle).
+
+### Verification
+
+- Scoped `check-vacuous-specs.shs --report-only` over copies of the 6 files:
+  **10 V1_ZERO_ASSERT before → 2 after** (both remaining are the blur/shadow
+  and alpha-blend examples deferred below); selftest 24/24.
+- 4 pre-existing V2_CONST_ASSERT on the two perf files ("yield does not
+  crash" / "sleep for 1ms does not crash", `expect true` at base) left
+  untouched — row-1265 Z2 territory, recorded there.
+- No `test/unit` or `test/feature` mirrors exist for any of the 6 files; none
+  carries `@tag:in-development`.
+- Generated manuals embedding the old source are stale; docgen regeneration
+  deferred (no self-hosted binary in this worktree), per tooling rule.
+- Spec execution deferred (no deployed binary on this host); every new
+  assertion uses the same APIs the files' sibling examples already call, or
+  values pinned by the in-spec stub/implementation logic.
+
+### Deferred this wave (named, with reasons)
+
+- `test/01_unit/lib/gpu/engine2d/engine_branch_coverage_spec.spl` (2 of 4):
+  "draws blur and shadow rects and transformed images" and "blends rects
+  with alpha and blend modes" — exact pixel values depend on the blur kernel,
+  shadow compositor and blend-mode enum semantics not pinned by any sibling;
+  needs the owning lane or execution evidence.
+- `trait_dispatch_vtable_spec.spl` (10 firings) — every block carries
+  `check(literal == literal)`: assertion-carrying per SPIPE005 (the `check(`
+  family), so outside this row's rule; it is a row-1265 constant-assertion
+  candidate instead.
+- `dsl_spec` (11) — still `@tag:in-development`; unblocks when the tag lifts.
+- `lsp_spec` (3), `test_runner_timeout` (1), `autograd` twins (6), 
+  `package_unfold` (1) — dead scaffolding whose oracle requires driving
+  product code that is not importable/executable in interpreter mode (the
+  known cross-module interpreter defect), or an unpinned semantic decision
+  (package_unfold's either-or arms); redesign decisions, not patches.
+- `engine_branch_coverage` blur/blend + the postfix-matcher files
+  (`aggregator_compose` 11, `aggregator_walker` 9, `frame_scheduler` 2,
+  `postfix_matcher_chained_receiver` 1) — spec-DSL owning lane per wave 3.
+- Scanner-miss classes recorded for the lint lane (not spec defects):
+  `_expect_empty_failure_v1` helper (`os/installer` 3), `expect_style_difference`
+  (`web_layout_manager` 1), `expect_resolution` (`qemu_host_adapters_v1` 1),
+  `check_promptless_dispatch` (`chat_tui_runtime` 1), paren-less
+  `expect`/`fail` (`expect_spec` 1, `doctest/parser` 1, `spipe_system_test` 1),
+  `expect_panic_with` (`decl_body_stmt_id_guard` 1), deliberate
+  `planned`/`skip` meta-tests (`test_runner_group_json` 1, `skip_in_it_body` 1),
+  timing-report-only fixtures (`simd_isa_provider` 2, `rsa_contract_parity` 2
+  with reasoned skip), CUDA-gated (`gpu_runtime` 1).
+
+Status remains **`open`** (repo-wide setup-only/mixed burn-down).

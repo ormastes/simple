@@ -33,6 +33,8 @@ use std.security.audit_log.{log_security_event}
 
 val MAX_HEADER_SIZE: i64 = 8192
 val MAX_URI_SIZE: i64 = 8192
+val MAX_HEADER_COUNT: i64 = 100
+val MAX_TOTAL_HEADER_BYTES: i64 = 65536
 
 # ============================================================================
 # Handler
@@ -60,8 +62,8 @@ pub fn request_validation_handler(request: HttpRequestData,
         log_input_violation(request, "path traversal detected")
         return PhaseResult.Error(400, "Bad request: path traversal detected")
 
-    # Check null bytes in path
-    if contains_null_byte(request.path):
+    # Check null bytes in path or query
+    if contains_null_byte(request.path) or contains_null_byte(request.query):
         log_input_violation(request, "null byte in path")
         return PhaseResult.Error(400, "Bad request: null byte in path")
 
@@ -71,8 +73,8 @@ pub fn request_validation_handler(request: HttpRequestData,
     else:
         request.path
 
-    if full_uri.len() > MAX_URI_SIZE:
-        log_input_violation(request, "URI too long: {full_uri.len()} bytes")
+    if full_uri.byte_len() > MAX_URI_SIZE:
+        log_input_violation(request, "URI too long: {full_uri.byte_len()} bytes")
         return PhaseResult.Error(400, "Bad request: URI too long")
 
     # Check headers
@@ -112,14 +114,54 @@ pub fn contains_crlf(input: text) -> bool:
         return true
     false
 
+fn _contains_forbidden_ctrl(input: text) -> bool:
+    """True when text contains C0 control bytes (other than HTAB) or DEL."""
+    val n = input.byte_len()
+    var i = 0
+    while i < n:
+        val code = input.byte_at(i).to_i64()
+        if (code < 32 and code != 9) or code == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_header_token(name: text) -> bool:
+    """True when `name` is a non-empty RFC 9110 header field-name token."""
+    val n = name.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val code = name.byte_at(i).to_i64()
+        val alpha = (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+        val digit = code >= 48 and code <= 57
+        val sym = (
+            code == 33 or code == 35 or code == 36 or code == 37 or
+            code == 38 or code == 39 or code == 42 or code == 43 or
+            code == 45 or code == 46 or code == 94 or code == 95 or
+            code == 96 or code == 124 or code == 126
+        )
+        if not alpha and not digit and not sym:
+            return false
+        i = i + 1
+    true
+
 pub fn validate_headers(headers: [(text, text)]) -> text:
-    """Validate all headers for size and content.
+    """Validate all headers for count, total bytes, per-header size, and content.
 
     Returns empty string if valid, or error reason if invalid.
     """
+    if headers.len() > MAX_HEADER_COUNT:
+        return "too many headers: ({headers.len()})"
+
+    var total_bytes: i64 = 0
     for header in headers:
         val name = header.0
         val value = header.1
+
+        # Reject empty or non-token header names
+        if not _is_header_token(name):
+            return "invalid header name: {name}"
 
         # Check for null bytes in header name or value
         if contains_null_byte(name) or contains_null_byte(value):
@@ -131,13 +173,21 @@ pub fn validate_headers(headers: [(text, text)]) -> text:
         if contains_crlf(name) or contains_crlf(value):
             return "CRLF injection in header: {name}"
 
-        # Check header value size
-        if value.len() > MAX_HEADER_SIZE:
-            return "header too large: {name} ({value.len()} bytes)"
+        # Reject C0 control bytes (except HTAB) and DEL.
+        if _contains_forbidden_ctrl(name) or _contains_forbidden_ctrl(value):
+            return "control character in header: {name}"
 
-        # Check header name size
-        if name.len() > MAX_HEADER_SIZE:
-            return "header name too large: ({name.len()} bytes)"
+        # Check header name and value sizes before accumulating total_bytes
+        val name_bytes = name.byte_len()
+        val val_bytes = value.byte_len()
+        if name_bytes > MAX_HEADER_SIZE:
+            return "header name too large: ({name_bytes} bytes)"
+        if val_bytes > MAX_HEADER_SIZE:
+            return "header too large: {name} ({val_bytes} bytes)"
+
+        if name_bytes > MAX_TOTAL_HEADER_BYTES - total_bytes or val_bytes > MAX_TOTAL_HEADER_BYTES - total_bytes - name_bytes:
+            return "total header bytes too large"
+        total_bytes = total_bytes + name_bytes + val_bytes
 
     ""
 

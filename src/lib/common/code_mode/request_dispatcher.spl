@@ -1,0 +1,311 @@
+#![allow(primitive_api)]
+# reason: Request-scoped MCP dispatcher and Streamable HTTP edge expose HTTP status codes, byte ceilings, and auth/cancel booleans.
+# Common Code Mode Request-Scoped Dispatcher & Hosted Streamable HTTP Edge
+#
+# Implements §3 ("Server-side MCP contract" & "Hosted transport and service
+# wiring") of the Code Mode design:
+#   - Immutable outer catalog + request-scoped principal/workspace/grant context
+#   - Strict workspace isolation across simultaneous tenants
+#   - Dual MCP protocol lane support:
+#       * Legacy: `2025-06-18` & `2025-11-25` (`initialize`, `tools/list`, `tools/call`)
+#       * Modern: `2026-07-28` (`server/discover`, per-request headers, cache control)
+#   - Streamable HTTP `/mcp` admission checks (Origin allow-list, Authorization,
+#     bounded payload size, workspace binding, cancellation)
+
+use std.common.code_mode.contracts.{
+    ToolCatalogSnapshotV1, CODE_MODE_DEFAULT_TIMEOUT_MS
+}
+use std.common.code_mode.catalog.{cm_catalog_filter_authorized}
+use std.common.code_mode.mcp_adapter.{
+    cm_is_code_mode_tool, cm_code_mode_instructions,
+    cm_code_mode_tools_array_json, cm_code_mode_tools_list_result_json,
+    cm_handle_mcp_tool_call, cm_json_str, cm_json_extract_str, cm_json_extract_obj
+}
+
+pub val MCP_PROTOCOL_LEGACY_2025_06_18 = "2025-06-18"
+pub val MCP_PROTOCOL_LEGACY_2025_11_25 = "2025-11-25"
+pub val MCP_PROTOCOL_MODERN_2026_07_28 = "2026-07-28"
+
+pub struct McpCodeModeRequestContextV1:
+    trace_id: text
+    principal_id: text
+    workspace_handle: text
+    allowed_workspaces: [text]
+    granted_scopes: [text]
+    protocol_version: text
+    allow_mutating: bool
+    deadline_ms: i64
+    cancelled: bool
+    authenticated: bool
+
+pub struct McpCodeModeHttpRequestV1:
+    method: text
+    path: text
+    origin: text
+    authorization: text
+    protocol_version_header: text
+    body: text
+
+pub struct McpCodeModeHttpResponseV1:
+    status_code: i64
+    content_type: text
+    protocol_version_header: text
+    cache_control: text
+    body: text
+
+pub fn cm_request_context_local(workspace_handle: text) -> McpCodeModeRequestContextV1:
+    McpCodeModeRequestContextV1(
+        trace_id: "trace-local-1",
+        principal_id: "local",
+        workspace_handle: workspace_handle,
+        allowed_workspaces: [workspace_handle],
+        granted_scopes: ["workspace_read"],
+        protocol_version: MCP_PROTOCOL_LEGACY_2025_06_18,
+        allow_mutating: false,
+        deadline_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+        cancelled: false,
+        authenticated: true
+    )
+
+pub fn cm_negotiate_protocol_version(requested: text) -> text:
+    val v = requested.trim()
+    if v == MCP_PROTOCOL_MODERN_2026_07_28:
+        return MCP_PROTOCOL_MODERN_2026_07_28
+    if v == MCP_PROTOCOL_LEGACY_2025_11_25:
+        return MCP_PROTOCOL_LEGACY_2025_11_25
+    MCP_PROTOCOL_LEGACY_2025_06_18
+
+fn _cm_rpc_ok(id_raw: text, result_json: text) -> text:
+    "{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"result\":" + result_json + "}"
+
+fn _cm_rpc_err(id_raw: text, code: i64, msg: text) -> text:
+    "{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"error\":{\"code\":" + "{code}" + ",\"message\":" + cm_json_str(msg) + "}" + "}"
+
+fn _cm_extract_id_raw(msg: text) -> text:
+    val id_str = cm_json_extract_str(msg, "id")
+    if id_str != "":
+        return cm_json_str(id_str)
+    # Numeric id scan
+    val needle = "\"id\":"
+    if not msg.contains(needle):
+        return "null"
+    val after = msg.split(needle)[1].trim()
+    var end = 0
+    while end < after.byte_len():
+        val b = after.byte_at(end)
+        if b >= 48 and b <= 57:
+            end = end + 1
+        else:
+            break
+    if end > 0:
+        return after.substring(0, end)
+    "null"
+
+fn _cm_workspace_allowed(ctx: McpCodeModeRequestContextV1, requested_ws: text) -> bool:
+    val target = if requested_ws != "": requested_ws else: ctx.workspace_handle
+    if target == "":
+        return false
+    for ws in ctx.allowed_workspaces:
+        if ws == target:
+            return true
+    false
+
+fn _cm_rebind_workspace_snapshot(base: ToolCatalogSnapshotV1, ws: text) -> ToolCatalogSnapshotV1:
+    ToolCatalogSnapshotV1(
+        schema_version: base.schema_version,
+        schema_generation: base.schema_generation,
+        provider_generation: base.provider_generation,
+        policy_epoch: base.policy_epoch,
+        revision: base.revision,
+        workspace_handle: ws,
+        descriptors: base.descriptors,
+        alias_collisions: base.alias_collisions
+    )
+
+pub fn cm_dispatch_request_scoped(
+    server_name: text,
+    server_version: text,
+    outer_snapshot: ToolCatalogSnapshotV1,
+    ctx: McpCodeModeRequestContextV1,
+    raw_msg: text,
+    dispatch_fn: fn(text, text) -> Result<text, text>
+) -> text?:
+    val id_raw = _cm_extract_id_raw(raw_msg)
+    val method = cm_json_extract_str(raw_msg, "method")
+    if method == "":
+        return Some(_cm_rpc_err(id_raw, -32600, "Invalid Request: missing method"))
+
+    if method == "notifications/initialized" or method.starts_with("notifications/"):
+        return None
+
+    if ctx.cancelled:
+        return Some(_cm_rpc_err(id_raw, -32800, "Request cancelled"))
+
+    if not ctx.authenticated:
+        return Some(_cm_rpc_err(id_raw, -32001, "Unauthorized: valid principal authentication required"))
+
+    val proto = cm_negotiate_protocol_version(ctx.protocol_version)
+    val instr = cm_code_mode_instructions(server_name)
+
+    if method == "ping":
+        return Some(_cm_rpc_ok(id_raw, "{}"))
+
+    if method == "shutdown":
+        return Some(_cm_rpc_ok(id_raw, "null"))
+
+    # Modern 2026-07-28 discovery endpoint (`server/discover`)
+    if method == "server/discover":
+        val caps = "{\"tools\":{\"listChanged\":false}" + "}"
+        val info = "{\"name\":" + cm_json_str(server_name) + ",\"version\":" + cm_json_str(server_version) + "}"
+        val res = "{\"protocolVersion\":" + cm_json_str(proto)
+            + ",\"capabilities\":" + caps
+            + ",\"instructions\":" + cm_json_str(instr)
+            + ",\"serverInfo\":" + info
+            + ",\"tools\":" + cm_code_mode_tools_array_json()
+            + ",\"cache\":{\"ttlSeconds\":300,\"scope\":\"principal\"}"
+            + "}"
+        return Some(_cm_rpc_ok(id_raw, res))
+
+    # Legacy 2025-06-18 / 2025-11-25 initialize endpoint
+    if method == "initialize":
+        val params = cm_json_extract_obj(raw_msg, "params")
+        val client_proto = if params != "": cm_json_extract_str(params, "protocolVersion") else: ""
+        val eff_proto = if client_proto != "": cm_negotiate_protocol_version(client_proto) else: proto
+        val caps = "{\"tools\":{\"listChanged\":false}" + "}"
+        val info = "{\"name\":" + cm_json_str(server_name) + ",\"version\":" + cm_json_str(server_version) + "}"
+        val res = "{\"protocolVersion\":" + cm_json_str(eff_proto)
+            + ",\"capabilities\":" + caps
+            + ",\"instructions\":" + cm_json_str(instr)
+            + ",\"serverInfo\":" + info
+            + "}"
+        return Some(_cm_rpc_ok(id_raw, res))
+
+    if method == "tools/list":
+        return Some(_cm_rpc_ok(id_raw, cm_code_mode_tools_list_result_json()))
+
+    if method == "tools/call":
+        val params = cm_json_extract_obj(raw_msg, "params")
+        val tool_name = if params != "": cm_json_extract_str(params, "name") else: ""
+        val args_obj = if params != "": cm_json_extract_obj(params, "arguments") else: ""
+        val args_raw = if args_obj != "": args_obj else: "{}"
+
+        if not cm_is_code_mode_tool(tool_name):
+            return Some(_cm_rpc_err(id_raw, -32601, "Tool not exposed under Code Mode profile: " + tool_name))
+
+        val req_ws = cm_json_extract_str(args_raw, "workspace_handle")
+        if not _cm_workspace_allowed(ctx, req_ws):
+            return Some(_cm_rpc_err(id_raw, -32003, "Forbidden workspace handle for principal " + ctx.principal_id))
+
+        val eff_ws = if req_ws != "": req_ws else: ctx.workspace_handle
+        val scoped_snap = _cm_rebind_workspace_snapshot(
+            cm_catalog_filter_authorized(outer_snapshot, ctx.granted_scopes, ctx.allow_mutating),
+            eff_ws
+        )
+        match cm_handle_mcp_tool_call(scoped_snap, tool_name, args_raw, dispatch_fn, ctx.allow_mutating):
+            case Ok(payload):
+                val content = "[{\"type\":\"text\",\"text\":" + cm_json_str(payload) + "}]"
+                val result_body = "{\"content\":" + content + ",\"structuredContent\":" + payload + ",\"isError\":false}"
+                return Some(_cm_rpc_ok(id_raw, result_body))
+            case Err(reason):
+                val content = "[{\"type\":\"text\",\"text\":" + cm_json_str(reason) + "}]"
+                val result_body = "{\"content\":" + content + ",\"isError\":true}"
+                return Some(_cm_rpc_ok(id_raw, result_body))
+
+    Some(_cm_rpc_err(id_raw, -32601, "Method not found: " + method))
+
+fn _cm_origin_allowed(origin: text, allowed: [text]) -> bool:
+    if origin == "":
+        return true
+    for a in allowed:
+        if a == origin or a == "*":
+            return true
+    false
+
+pub fn cm_handle_streamable_http_request(
+    server_name: text,
+    server_version: text,
+    allowed_origins: [text],
+    max_body_bytes: i64,
+    outer_snapshot: ToolCatalogSnapshotV1,
+    ctx: McpCodeModeRequestContextV1,
+    http_req: McpCodeModeHttpRequestV1,
+    dispatch_fn: fn(text, text) -> Result<text, text>
+) -> McpCodeModeHttpResponseV1:
+    val proto = cm_negotiate_protocol_version(
+        if http_req.protocol_version_header != "": http_req.protocol_version_header else: ctx.protocol_version
+    )
+    if http_req.path != "/mcp":
+        return McpCodeModeHttpResponseV1(
+            status_code: 404,
+            content_type: "application/json",
+            protocol_version_header: proto,
+            cache_control: "no-store",
+            body: "{\"error\":\"not_found\"}"
+        )
+    if http_req.method != "POST":
+        return McpCodeModeHttpResponseV1(
+            status_code: 405,
+            content_type: "application/json",
+            protocol_version_header: proto,
+            cache_control: "no-store",
+            body: "{\"error\":\"method_not_allowed\"}"
+        )
+    if not _cm_origin_allowed(http_req.origin, allowed_origins):
+        return McpCodeModeHttpResponseV1(
+            status_code: 403,
+            content_type: "application/json",
+            protocol_version_header: proto,
+            cache_control: "no-store",
+            body: "{\"error\":\"origin_not_allowed\"}"
+        )
+    val cap = if max_body_bytes > 0: max_body_bytes else: 1048576
+    if http_req.body.byte_len() > cap:
+        return McpCodeModeHttpResponseV1(
+            status_code: 413,
+            content_type: "application/json",
+            protocol_version_header: proto,
+            cache_control: "no-store",
+            body: "{\"error\":\"payload_too_large\"}"
+        )
+    if not ctx.authenticated or http_req.authorization.trim() == "":
+        return McpCodeModeHttpResponseV1(
+            status_code: 401,
+            content_type: "application/json",
+            protocol_version_header: proto,
+            cache_control: "no-store",
+            body: "{\"error\":\"unauthorized\"}"
+        )
+    val req_ctx = McpCodeModeRequestContextV1(
+        trace_id: ctx.trace_id,
+        principal_id: ctx.principal_id,
+        workspace_handle: ctx.workspace_handle,
+        allowed_workspaces: ctx.allowed_workspaces,
+        granted_scopes: ctx.granted_scopes,
+        protocol_version: proto,
+        allow_mutating: ctx.allow_mutating,
+        deadline_ms: ctx.deadline_ms,
+        cancelled: ctx.cancelled,
+        authenticated: true
+    )
+    match cm_dispatch_request_scoped(server_name, server_version, outer_snapshot, req_ctx, http_req.body, dispatch_fn):
+        case None:
+            return McpCodeModeHttpResponseV1(
+                status_code: 202,
+                content_type: "application/json",
+                protocol_version_header: proto,
+                cache_control: "no-store",
+                body: ""
+            )
+        case Some(resp_body):
+            return McpCodeModeHttpResponseV1(
+                status_code: 200,
+                content_type: "application/json",
+                protocol_version_header: proto,
+                cache_control: "private, no-store",
+                body: resp_body
+            )
+
+export MCP_PROTOCOL_LEGACY_2025_06_18, MCP_PROTOCOL_LEGACY_2025_11_25, MCP_PROTOCOL_MODERN_2026_07_28
+export McpCodeModeRequestContextV1, McpCodeModeHttpRequestV1, McpCodeModeHttpResponseV1
+export cm_request_context_local, cm_negotiate_protocol_version
+export cm_dispatch_request_scoped, cm_handle_streamable_http_request

@@ -1,0 +1,44 @@
+# @tag:unix
+# Prevention for spec_child_native_build_inherits_runner_coverage_2026-12-25.
+# @req REQ-SSPEC-UNIT
+# Ensures an inherited runner SIMPLE_MCDC_MODE=on is scrubbed from spec-spawned
+# children while preserving explicit spec-set values and waived off.
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{
+    process_run_bounded_spec_child, _process_run_bounded_raw,
+    SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, _test_child_env_scrub_forget_explicit,
+    env_mode_pin_save, env_mode_pin_restore
+}
+use std.io_runtime.{env_set, env_remove_process, env_get_nullable, process_run}
+
+describe "spec_child_native_build_inherits_runner_coverage_2026-12-25 prevention":
+    it "scrubs inherited SIMPLE_MCDC_MODE=on from bounded and unbounded grandchildren":
+        val old = env_mode_pin_save("SIMPLE_MCDC_MODE")
+        val _ = env_set("SIMPLE_MCDC_MODE", "on")
+        val _ = env_set(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, "1")
+        _test_child_env_scrub_forget_explicit()
+        val (bounded_out, _e1, c1) = _process_run_bounded_raw("/usr/bin/env", [], 10000, 1000000)
+        val (unbounded_out, _e2, c2) = process_run("/usr/bin/env", [])
+        val restored = env_get_nullable("SIMPLE_MCDC_MODE")
+        val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV)
+        env_mode_pin_restore(old)
+        expect(c1).to_equal(0)
+        expect(c2).to_equal(0)
+        expect(bounded_out.contains("SIMPLE_MCDC_MODE=")).to_equal(false)
+        expect(unbounded_out.contains("SIMPLE_MCDC_MODE=")).to_equal(false)
+        expect(restored ?? "").to_equal("on")
+
+    it "keeps runner coverage mode on spec child and honors explicit spec override":
+        val old = env_mode_pin_save("SIMPLE_MCDC_MODE")
+        val _ = env_set("SIMPLE_MCDC_MODE", "on")
+        val _ = env_set(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, "1")
+        _test_child_env_scrub_forget_explicit()
+        val (spec_out, _e1, c1) = process_run_bounded_spec_child("/usr/bin/env", [], 10000, 1000000)
+        val _ = env_set("SIMPLE_MCDC_MODE", "on")
+        val (explicit_out, _e2, c2) = process_run("/usr/bin/env", [])
+        val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV)
+        env_mode_pin_restore(old)
+        expect(c1).to_equal(0)
+        expect(c2).to_equal(0)
+        expect(spec_out).to_contain("SIMPLE_MCDC_MODE=on")
+        expect(explicit_out).to_contain("SIMPLE_MCDC_MODE=on")

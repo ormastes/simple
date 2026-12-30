@@ -30,7 +30,8 @@
 #   4 rewind   a file that differs from base after the merge but was not touched
 #              by the PR's own (non-merge) commits is a FAIL, exit 5.
 #   5 land     push to the PR branch (pre-push gates run; never --no-verify),
-#              admin-merge when no check is FAILING, retry from step 3 at most
+#              admin-merge when no check is FAILING and the PR head had the
+#              required check green before the base merge, retry from step 3 at most
 #              twice when the merge fails (base advanced). Confirm the
 #              committed release tree matches the checked tree before deleting
 #              the remote branch and the worktree.
@@ -133,8 +134,12 @@ resolve_rows() {
             } else if (++used[t, r] <= want(t, r)) print r
         }
     }
+    # A table must end with a blank line before the next header, also when the
+    # side it came from lost it: a file with a glued header does not load, or loses a table.
+    function head(h) { if (glued) print ""; print h; glued = 1 }
+    function tail(l) { print l; if (l == "") glued = 0 }
     function table(t,   i, k, r) {
-        print hdr[2, t]
+        head(hdr[2, t])
         for (i = 1; i <= nl[2, t]; i++) {
             r = line[2, t, i]
             if (!isrow[2, t, i]) { if (i <= last[2, t]) print r; continue }
@@ -144,7 +149,7 @@ resolve_rows() {
             if (i == last[2, t]) extras(t)
         }
         if (!last[2, t]) extras(t)
-        for (i = last[2, t] + 1; i <= nl[2, t]; i++) print line[2, t, i]
+        for (i = last[2, t] + 1; i <= nl[2, t]; i++) tail(line[2, t, i])
     }
     END {
         for (i = 1; i <= nt[2]; i++) {
@@ -157,7 +162,7 @@ resolve_rows() {
         for (i = 1; i <= nt[3]; i++) {
             t = tord[3, i]; if ((2, t) in seen) continue
             if ((1, t) in seen) { print "UNSUPPORTED table " t ": removed by base, kept by PR" > "/dev/stderr"; exit 3 }
-            print hdr[3, t]; for (j = 1; j <= nl[3, t]; j++) print line[3, t, j]
+            head(hdr[3, t]); for (j = 1; j <= nl[3, t]; j++) tail(line[3, t, j])
         }
         exit nconf > 0 ? 1 : 0
     }'
@@ -244,7 +249,9 @@ simulate_live_merge() { # repo head-sha live-base-sha -> rc 0 clean, 4 conflict/
     if [ "$_sm_rc" -ne 0 ] || [ -z "$_sm_tree" ]; then
         _sm_diag=$(head -n 3 "$_sm_err" | tr '\n' ' ')
         rm -f "$_sm_err"
-        MSG="synthetic merge of $_sm_head into live base $_sm_base conflicted${_sm_diag:+: $_sm_diag}"
+        # A conflict is exit 1 with a tree; an unreadable commit is exit 1 without one.
+        { [ "$_sm_rc" -eq 1 ] && [ -n "$_sm_tree" ]; } || { MSG="git merge-tree of $_sm_head and live base $_sm_base failed (rc=$_sm_rc)${_sm_diag:+: $_sm_diag}"; return 2; }
+        MSG="synthetic merge of $_sm_head into live base $_sm_base conflicted; merge the base into the PR first (sh scripts/vcs/gh-pr-sdn-sync.shs ${PR:-<pr>}): GitHub can land two crossing reseals of one file without reporting the conflict"
         return 4
     fi
     rm -f "$_sm_err"
@@ -427,6 +434,15 @@ verify_landed_tree() { # worktree checked-head merge-commit release-tip [leased-
     return 1
 }
 
+# required_check_state : reads `gh pr checks --json name,bucket` rows "name<TAB>bucket"
+# on stdin, prints the state of the required check; rc 0 only when it passed.
+REQUIRED_CHECK='Code Idiom & Structural Ratchet Gates'
+required_check_state() {
+    _rs=$(awk -F '\t' -v n="$REQUIRED_CHECK" '$1==n{print $2}' | sort -u | tr '\n' ' ')
+    echo "${_rs:-missing }" | sed 's/ $//'
+    [ "$_rs" = "pass " ]
+}
+
 land() {
     PR=$1
     cd "$ADMIN" 2>/dev/null || finish 2 "ERROR — admin clone $ADMIN missing"
@@ -452,6 +468,13 @@ land() {
     rmdir "$WT_ROOT/.create.lock"
     [ $_rc -eq 0 ] || finish 2 "ERROR — #$PR: worktree $W setup failed"
     git -C "$W" checkout -q --detach "$HSHA" >/dev/null 2>&1 || finish 2 "ERROR — #$PR: checkout failed"
+
+    # Owner rule 2026-12-30: the PR head must have the required check green. A
+    # merge with the base made below starts a new run and is not waited for.
+    if [ "$DRY" = 0 ]; then
+        _rc_state=$(gh pr checks "$PR" --json name,bucket --jq '.[]|[.name,.bucket]|@tsv' 2>/dev/null | required_check_state) ||
+            finish 1 "HELD — #$PR required check is '$_rc_state' on $HSHA; land after it is green"
+    fi
 
     _try=0
     _expected_head=$HSHA
@@ -545,7 +568,7 @@ selftest() {
     git config core.autocrlf false; git config user.name t; git config user.email t@t
     git config commit.gpgsign false; git config core.hooksPath /dev/null
     _cd=$(checkdir "$_g")
-    printf 'seal_policy |glob, algo|\n    *.sdn, crc32\n' > config/check/sdn_seal_policy.sdn
+    printf 'seal_policy |glob, algo|\n    doc/*.sdn, crc32\n' > config/check/sdn_seal_policy.sdn
     H='bugs |id, status, title, updated_at|'
     L='bug_fix_claims |bug_id, state, claimed_at|'
     db() { printf '%s\n' "$H" "$@" > doc/bug_db.sdn; printf '\n%s\n    a, claimed, 2026-11-01\n' "$L" >> doc/bug_db.sdn
@@ -691,6 +714,30 @@ selftest() {
     simulate_live_merge "$_g" "$_P3" "$_M"; _rc=$?
     [ "$_rc" -eq 4 ] || fail "conflict not rejected by simulate_live_merge (rc=$_rc $MSG)"
 
+    # Two reseals of one file whose rows merge without a text conflict: only the
+    # renamed seals collide. GitHub landed such a merge (#20649, #20655).
+    _n=$((_n+1))
+    _cross() { # branch row-to-change
+        git checkout -q -B "$1" "$_O"
+        printf 'cross |id, status|\n    1, open\n    2, open\n    3, open\n    4, open\n    5, open\n' > doc/cross.sdn
+        [ -z "$2" ] || { sed "s/$2, open/$2, done/" doc/cross.sdn > doc/cross.new && mv doc/cross.new doc/cross.sdn; }
+        sh "$_cd/reseal-sdn-crc32.shs" --no-selftest doc/cross.sdn >/dev/null
+        git add -A && git commit -qm "$1"
+    }
+    _cross x_base ""; _keep=$_O; _O=$(git rev-parse HEAD)
+    _cross x_a 1; _XA=$(git rev-parse HEAD); _cross x_b 5; _XB=$(git rev-parse HEAD); _O=$_keep
+    simulate_live_merge "$_g" "$_XB" "$_XA"; _rc=$?
+    { [ "$_rc" -eq 4 ] && case "$MSG" in *gh-pr-sdn-sync.shs*) true ;; *) false ;; esac; } \
+        || fail "crossing reseals not refused with the sync hint (rc=$_rc $MSG)"
+    git merge-tree --write-tree "$_XA" "$_XB" 2>&1 | grep -q 'CONFLICT (content)' && fail "crossing fixture has a text conflict"
+    do_merge "$_g" "$_XB" "$_XA" && simulate_live_merge "$_g" "$MERGE_SHA" "$_XA" || fail "synced crossing reseals refused: $MSG"
+
+    # A git error is not a conflict: ERROR (2), no sync hint.
+    _n=$((_n+1))
+    simulate_live_merge "$_g" "$_P" 0123456789012345678901234567890123456789; _rc=$?
+    { [ "$_rc" -eq 2 ] && case "$MSG" in *gh-pr-sdn-sync.shs*) false ;; *"merge-tree"*failed*) true ;; *) false ;; esac; } \
+        || fail "git error reported as a conflict (rc=$_rc $MSG)"
+
     # 14 duplicate TODO ID in doc/08_tracking/todo/todo_db.sdn rejected by do_merge & simulate_live_merge
     _n=$((_n+1))
     mkdir -p "$_g/doc/08_tracking/todo"
@@ -735,6 +782,28 @@ selftest() {
     if live_ref_sha "$_g" "$_bare" "release/missing" >/dev/null 2>&1; then
         fail "live_ref_sha accepted missing ref"
     fi
+
+    # 17-20 a table header glued to the row above it (no blank line) on either
+    #    side must not survive the row merge: the file does not load, or loses a table.
+    printf 'a |id|\n    1\n\nb |id|\n    2\n' > "$_t/good"
+    printf 'a |id|\n    1\nb |id|\n    2\n' > "$_t/glued"
+    printf 'a |id|\n    1\n' > "$_t/one"
+    for _c in "good glued good" "good good glued" "glued glued good" "one one good"; do
+        _n=$((_n+1))
+        set -- $_c
+        resolve_rows "$_t/$1" "$_t/$2" "$_t/$3" > "$_t/sep.out" 2>&1; _rc=$?
+        { [ $_rc -eq 0 ] && cmp -s "$_t/sep.out" "$_t/good"; } || fail "table separator lost ($_c, rc=$_rc)"
+    done
+
+    # 21-26 only a passed required check lets a PR land
+    _tab=$(printf '\t')
+    for _c in "0 pass" "1 pending" "1 cancel" "1 fail" "1 skipping"; do
+        _n=$((_n+1))
+        printf '%s\n' "publish${_tab}pass" "$REQUIRED_CHECK${_tab}${_c#* }" | required_check_state >/dev/null; _rc=$?
+        [ $_rc -eq "${_c%% *}" ] || fail "required check '${_c#* }' gave rc=$_rc"
+    done
+    _n=$((_n+1))
+    [ "$(printf 'publish\tpass\n' | required_check_state)" = missing ] || fail "missing required check not named"
 
     cd / && rm -rf "$_t"
     if [ $_fails -ne 0 ]; then echo "FAIL — $_fails of $_n selftest fixture(s) failed"; return 1; fi

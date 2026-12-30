@@ -1,0 +1,90 @@
+# @tag: unit, lib, crypto, ed25519, perf
+# @cover src/lib/common/crypto/ed25519.spl
+# @cover src/lib/common/crypto/ed25519_field.spl
+# @cover src/lib/common/crypto/ed25519_scalar.spl
+# @cover src/lib/common/jwt/eddsa.spl
+# Tracks: ed25519_sign_leaves_39000_objects_2026-12-24
+# @req REQ-SSPEC-UNIT
+"""
+# Ed25519 flat-workspace signing allocation reproducer and RFC 8032 KAT parity spec
+
+Reproducer for `ed25519_sign_leaves_39000_objects_2026-12-24`: verifies that
+in-place flat-workspace scalar multiplication (`ed_scalar_mul`), field inversion
+(`fe_invert`), and scalar reduction/muladd (`sc_reduce`, `sc_muladd`) match all
+RFC 8032 section 7.1 test vectors byte-for-byte, produce identical JWT EdDSA
+tokens across `jwt_sign_eddsa_v1` and `jwt_sign_eddsa_with_pubkey_v1`, and keep
+heap object retention far below the historical 39,000 objects/signature baseline.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.ed25519.{
+    ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify, pure_ed25519_self_test
+}
+use std.common.crypto.types.{bytes_to_hex}
+use std.common.jwt.eddsa.{
+    jwt_sign_eddsa_v1, jwt_sign_eddsa_with_pubkey_v1, jwt_verify_signature_eddsa_v1
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_alloc_count, heap_live_bytes, is_interpreter_runtime}
+
+val _SEED_1: [u8] = [
+    0x9du8, 0x61u8, 0xb1u8, 0x9du8, 0xefu8, 0xfdu8, 0x5au8, 0x60u8,
+    0xbau8, 0x84u8, 0x4au8, 0xf4u8, 0x92u8, 0xecu8, 0x2cu8, 0xc4u8,
+    0x44u8, 0x49u8, 0xc5u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8, 0x19u8,
+    0x70u8, 0x3bu8, 0xacu8, 0x03u8, 0x1cu8, 0xaeu8, 0x7fu8, 0x60u8
+]
+val _PUB_1_HEX: text = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+val _SIG_1_HEX: text = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+
+val _SEED_3: [u8] = [
+    0xc5u8, 0xaau8, 0x8du8, 0xf4u8, 0x3fu8, 0x9fu8, 0x83u8, 0x7bu8,
+    0xedu8, 0xb7u8, 0x44u8, 0x2fu8, 0x31u8, 0xdcu8, 0xb7u8, 0xb1u8,
+    0x66u8, 0xd3u8, 0x85u8, 0x35u8, 0x07u8, 0x6fu8, 0x09u8, 0x4bu8,
+    0x85u8, 0xceu8, 0x3au8, 0x2eu8, 0x0bu8, 0x44u8, 0x58u8, 0xf7u8
+]
+val _PUB_3_HEX: text = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+val _MSG_3: [u8] = [0xafu8, 0x82u8]
+val _SIG_3_HEX: text = "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+
+describe "Ed25519 flat-workspace signing reproducer":
+    it "matches RFC 8032 section 7.1 test vectors 1, 2, and 3 byte-for-byte":
+        step("run built-in RFC 8032 self-test covering vectors 1 and 2")
+        expect(pure_ed25519_self_test().is_ok()).to_equal(true)
+
+        step("verify vector 1 and vector 3 public keys, signatures, and verification")
+        val empty: [u8] = []
+        val pub1 = ed25519_pubkey(_SEED_1)
+        val sig1 = pure_ed25519_sign(_SEED_1, pub1, empty)
+        expect(bytes_to_hex(pub1)).to_equal(_PUB_1_HEX)
+        expect(bytes_to_hex(sig1)).to_equal(_SIG_1_HEX)
+        expect(pure_ed25519_verify(pub1, empty, sig1)).to_equal(true)
+
+        val pub3 = ed25519_pubkey(_SEED_3)
+        val sig3 = pure_ed25519_sign(_SEED_3, pub3, _MSG_3)
+        expect(bytes_to_hex(pub3)).to_equal(_PUB_3_HEX)
+        expect(bytes_to_hex(sig3)).to_equal(_SIG_3_HEX)
+        expect(pure_ed25519_verify(pub3, _MSG_3, sig3)).to_equal(true)
+
+    it "produces identical EdDSA JWT tokens and keeps two signatures well below the 39000-object regression":
+        val pub1 = ed25519_pubkey(_SEED_1)
+        val access_payload = "{\"sub\":\"alice\",\"aud\":\"cli\",\"iat\":1800000000,\"exp\":1800000900}"
+        val id_payload = "{\"sub\":\"alice\",\"aud\":\"cli\",\"nonce\":\"n1\",\"iat\":1800000000,\"exp\":1800000900}"
+
+        step("measure heap allocation delta across two EdDSA token signatures")
+        val alloc_before = heap_alloc_count()
+        val bytes_before = heap_live_bytes()
+        val tok1 = jwt_sign_eddsa_v1(access_payload, _SEED_1, "kid-1").unwrap()
+        val tok2 = jwt_sign_eddsa_with_pubkey_v1(id_payload, _SEED_1, pub1, "kid-1").unwrap()
+        val alloc_after = heap_alloc_count()
+        val bytes_after = heap_live_bytes()
+
+        expect(jwt_verify_signature_eddsa_v1(tok1, pub1).unwrap()).to_equal(access_payload)
+        expect(jwt_verify_signature_eddsa_v1(tok2, pub1).unwrap()).to_equal(id_payload)
+        val tok1_pk = jwt_sign_eddsa_with_pubkey_v1(access_payload, _SEED_1, pub1, "kid-1").unwrap()
+        expect(tok1).to_equal(tok1_pk)
+
+        if not is_interpreter_runtime() and alloc_after >= alloc_before:
+            # Previously two Ed25519 signatures left 78,622 heap objects and 6.1 MB behind.
+            val delta_objs = alloc_after - alloc_before
+            val delta_bytes = bytes_after - bytes_before
+            expect(delta_objs < 1000).to_equal(true)
+            expect(delta_bytes < 65536).to_equal(true)

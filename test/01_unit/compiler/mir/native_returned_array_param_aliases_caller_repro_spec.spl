@@ -1,0 +1,54 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+Reproducer spec for `native_returned_array_param_aliases_caller_2026-12-23`.
+
+Runs `open_returned_param_alias.spl` and `open_returned_param_shapes.spl`
+natively via LLVM and verifies returning an array parameter, early-returned
+parameter, struct field, class method field, module global, local alias, or
+forwarded call hands the caller a private array buffer rather than aliasing.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+val EXPECTED_SHAPES = "param 1\nearly 1\nstruct field 1\nmethod field 1\nlocal 1\nthrough 1\nsource 1\n"
+
+val MODULE_GLOBAL_ARRAY_RETURN = """
+var shared_arr: [i64] = [1, 2]
+
+fn get_shared() -> [i64]:
+    shared_arr
+
+fn get_shared_explicit(flag: bool) -> [i64]:
+    if flag:
+        return shared_arr
+    [9]
+
+fn main() -> i64:
+    var a = get_shared()
+    a[0] = 77
+    var b = get_shared_explicit(true)
+    b.push(88)
+    print "{shared_arr[0]} {shared_arr.len()} {a[0]} {b.len()}"
+    0
+"""
+
+describe "native returned array parameter / field / global callee-copy (repro)":
+    if host_os() == "linux":
+        it "isolates caller array from returned parameter mutations (open_returned_param_alias.spl)":
+            val src = file_read("test/fixtures/compiler/native_elements/open_returned_param_alias.spl")
+            expect(native_program_output(src, "m6_ret_array_param_alias_repro")).to_equal("99 3 10 2\n")
+
+        it "isolates all returned array shapes in open_returned_param_shapes.spl":
+            val src = file_read("test/fixtures/compiler/native_elements/open_returned_param_shapes.spl")
+            expect(native_program_output(src, "m6_ret_array_param_shapes_repro")).to_equal(EXPECTED_SHAPES)
+
+        it "isolates module global arrays returned implicitly or explicitly":
+            expect(native_program_output(MODULE_GLOBAL_ARRAY_RETURN, "m6_ret_module_array_repro")).to_equal("1 2 77 3\n")
+    else:
+        it "skips Linux native execution on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

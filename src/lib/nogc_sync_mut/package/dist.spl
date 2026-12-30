@@ -108,6 +108,23 @@ struct DistConfig:
             ]
         )
 
+fn _has_ctl_or_nul(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_safe_pkg_segment(s: text) -> bool:
+    if s == "" or s == "." or s == ".." or s.starts_with("-"):
+        return false
+    if _has_ctl_or_nul(s) or s.contains("/") or s.contains("\\") or s.contains(".."):
+        return false
+    true
+
 # ===========================================================================
 # Distribution Builder
 # ===========================================================================
@@ -225,22 +242,22 @@ class DistributionBuilder:
         self.copy_with_exclusions("examples", "{pkg_dir}/examples")
 
     fn copy_with_exclusions(src: text, dst: text):
-        # Build rsync command with exclusions
-        var cmd = "rsync -a"
-
-        # Add exclusion patterns
-        cmd = cmd + " --exclude='examples/*/data/'"
-        cmd = cmd + " --exclude='examples/*/data/*'"
-        cmd = cmd + " --exclude='*.arrow'"
-        cmd = cmd + " --exclude='*.parquet'"
-        cmd = cmd + " --exclude='*.h5'"
-        cmd = cmd + " --exclude='*.hdf5'"
-
-        # Add source and destination
-        cmd = cmd + " {src}/ {dst}"
-
-        # Execute rsync via shell
-        val (stdout, stderr, exit) = process_run("sh", ["-c", cmd])
+        if _has_ctl_or_nul(src) or _has_ctl_or_nul(dst) or src == "" or dst == "":
+            print "    ERROR: Invalid copy path"
+            return
+        # Invoke rsync directly without a shell to prevent argument interpretation.
+        val rsync_args: [text] = [
+            "-a",
+            "--exclude=examples/*/data/",
+            "--exclude=examples/*/data/*",
+            "--exclude=*.arrow",
+            "--exclude=*.parquet",
+            "--exclude=*.h5",
+            "--exclude=*.hdf5",
+            "{src}/",
+            dst
+        ]
+        val (stdout, stderr, exit) = process_run("rsync", rsync_args)
         if exit != 0:
             print "    Warning: rsync failed, falling back to cp"
             # Fallback to cp -r if rsync not available
@@ -258,19 +275,25 @@ class DistributionBuilder:
 
             file_write("{pkg_dir}/bin/simple.bat", script)
         else:
-            val script = "#!/bin/sh\nSCRIPT_DIR=$(dirname \"$0\")\nexport SIMPLE_ASSET_ROOT=\"$SCRIPT_DIR/..\"\nexec \"$SCRIPT_DIR/simple-runtime\" \"$@\"\n"
+            val script = dist_posix_package_launcher_script()
             file_write("{pkg_dir}/bin/simple", script)
             process_run("chmod", ["+x", "{pkg_dir}/bin/simple"])
 
     fn create_archive(name: text, pkg_dir: text, platform: Platform):
         val pkg_name = "simple-{self.config.version}-{name}"
+        if not _is_safe_pkg_segment(pkg_name) or _has_ctl_or_nul(self.config.output_dir) or self.config.output_dir == "":
+            print "  Archive failed: invalid package name or output directory"
+            return
 
         if platform.is_windows():
             # Create .zip archive for Windows
             # Use --symlinks to preserve symlinks without following them
             # Use -0 for store-only (no compression) for faster creation
             val archive = "{pkg_name}.zip"
-            val (stdout, stderr, exit) = process_run("sh", ["-c", "cd {self.config.output_dir} && zip -0 -r -q --symlinks {archive} {pkg_name}"])
+            val (stdout, stderr, exit) = process_run(
+                "sh",
+                ["-c", "cd -- \"$1\" && exec zip -0 -r -q --symlinks -- \"$2\" \"$3\"", "sh", self.config.output_dir, archive, pkg_name]
+            )
             if exit == 0:
                 print "  Archive: {self.config.output_dir}/{archive}"
             else:
@@ -280,6 +303,39 @@ class DistributionBuilder:
             val archive = "{self.config.output_dir}/{pkg_name}.tar.gz"
             process_run("tar", ["-czf", archive, "-C", self.config.output_dir, pkg_name])
             print "  Archive: {archive}"
+
+# ===========================================================================
+# POSIX Package Launcher
+# ===========================================================================
+
+fn dist_posix_package_launcher_script() -> text:
+    val lines: [text] = [
+        "#!/bin/sh",
+        "# Without a slash the package directory is unknown (`bash simple` found",
+        "# through PATH); \".\" would then start a ./simple-runtime of somebody else.",
+        "case \"$0\" in",
+        "  */*) self=$0 ;;",
+        "  *) echo \"error: cannot find the Simple package from the name '$0'; run simple directly or give its path\" >&2; exit 127 ;;",
+        "esac",
+        "hops=0",
+        "while [ -L \"$self\" ]; do",
+        "  hops=$((hops + 1))",
+        "  if [ \"$hops\" -gt 40 ]; then",
+        "    echo \"error: too many symbolic links while resolving '$0'\" >&2",
+        "    exit 127",
+        "  fi",
+        "  link=$(readlink \"$self\") || exit 127",
+        "  case \"$link\" in",
+        "    /*) self=$link ;;",
+        "    *) self=$(dirname -- \"$self\")/$link ;;",
+        "  esac",
+        "done",
+        "SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$self\")\" && pwd -P) || exit 127",
+        "# Always the library of this package, also when the variable is already set.",
+        "export SIMPLE_ASSET_ROOT=\"$SCRIPT_DIR/..\"",
+        "exec \"$SCRIPT_DIR/simple-runtime\" \"$@\""
+    ]
+    lines.join("\n") + "\n"
 
 # ===========================================================================
 # Main Entry Point

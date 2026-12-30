@@ -134,10 +134,28 @@ typedef enum {
 
 typedef struct {
     HandleType type;
+    uint32_t gen; /* counts frees of this slot; part of the handle */
     void* ptr;
 } HandleEntry;
 
+/* handle = gen * MAX_HANDLES + slot. A handle kept after its free never names
+ * the slot's next user: two concurrent join-then-free callers both free. */
 static HandleEntry g_handles[MAX_HANDLES];
+
+static int64_t handle_of_slot(int64_t slot) {
+    return (int64_t)g_handles[slot].gen * MAX_HANDLES + slot;
+}
+
+/* Keeps handles far below the range that needs a boxed integer. */
+static uint32_t next_gen(uint32_t gen) { return (gen + 1) & 0x7fffffffU; }
+
+/* The slot a live handle names, 0 (never a slot) for any other word. The
+ * caller holds the table lock. */
+static int64_t slot_of_handle(int64_t handle) {
+    if (handle <= 0) return 0;
+    const int64_t slot = handle % MAX_HANDLES;
+    return handle == handle_of_slot(slot) ? slot : 0;
+}
 
 /* Freelist stack for O(1) handle alloc/free */
 static int64_t g_freelist[MAX_HANDLES];
@@ -190,9 +208,10 @@ static int64_t reserve_handle(void) {
 
     int64_t handle = 0;
     if (g_freelist_top >= 0) {
-        handle = g_freelist[g_freelist_top--];
-        g_handles[handle].type = HANDLE_RESERVED;
-        g_handles[handle].ptr = NULL;
+        const int64_t slot = g_freelist[g_freelist_top--];
+        handle = handle_of_slot(slot);
+        g_handles[slot].type = HANDLE_RESERVED;
+        g_handles[slot].ptr = NULL;
     }
 
     HANDLE_WRUNLOCK();
@@ -201,31 +220,26 @@ static int64_t reserve_handle(void) {
 }
 
 static void publish_handle(int64_t handle, HandleType type, void* ptr) {
-    if (handle <= 0 || handle >= MAX_HANDLES) {
-        return;
-    }
-
     HANDLE_WRLOCK();
+    const int64_t slot = slot_of_handle(handle);
 
-    if (g_handles[handle].type == HANDLE_RESERVED) {
-        g_handles[handle].type = type;
-        g_handles[handle].ptr = ptr;
+    if (slot && g_handles[slot].type == HANDLE_RESERVED) {
+        g_handles[slot].type = type;
+        g_handles[slot].ptr = ptr;
     }
 
     HANDLE_WRUNLOCK();
 }
 
 static void cancel_reserved_handle(int64_t handle) {
-    if (handle <= 0 || handle >= MAX_HANDLES) {
-        return;
-    }
-
     HANDLE_WRLOCK();
+    const int64_t slot = slot_of_handle(handle);
 
-    if (g_handles[handle].type == HANDLE_RESERVED) {
-        g_handles[handle].type = HANDLE_FREE;
-        g_handles[handle].ptr = NULL;
-        g_freelist[++g_freelist_top] = handle;
+    if (slot && g_handles[slot].type == HANDLE_RESERVED) {
+        g_handles[slot].type = HANDLE_FREE;
+        g_handles[slot].ptr = NULL;
+        g_handles[slot].gen = next_gen(g_handles[slot].gen);
+        g_freelist[++g_freelist_top] = slot;
     }
 
     HANDLE_WRUNLOCK();
@@ -237,9 +251,10 @@ static int64_t alloc_handle(HandleType type, void* ptr) {
 
     int64_t handle = 0;
     if (g_freelist_top >= 0) {
-        handle = g_freelist[g_freelist_top--];
-        g_handles[handle].type = type;
-        g_handles[handle].ptr = ptr;
+        const int64_t slot = g_freelist[g_freelist_top--];
+        handle = handle_of_slot(slot);
+        g_handles[slot].type = type;
+        g_handles[slot].ptr = ptr;
     }
 
     HANDLE_WRUNLOCK();
@@ -248,15 +263,12 @@ static int64_t alloc_handle(HandleType type, void* ptr) {
 }
 
 static void* get_handle(int64_t handle, HandleType expected_type) {
-    if (handle <= 0 || handle >= MAX_HANDLES) {
-        return NULL;
-    }
-
     HANDLE_RDLOCK();
+    const int64_t slot = slot_of_handle(handle);
 
     void* ptr = NULL;
-    if (g_handles[handle].type == expected_type) {
-        ptr = g_handles[handle].ptr;
+    if (slot && g_handles[slot].type == expected_type) {
+        ptr = g_handles[slot].ptr;
     }
 
     HANDLE_RDUNLOCK();
@@ -265,19 +277,37 @@ static void* get_handle(int64_t handle, HandleType expected_type) {
 }
 
 static void free_handle(int64_t handle) {
-    if (handle <= 0 || handle >= MAX_HANDLES) {
-        return;
-    }
-
     HANDLE_WRLOCK();
+    const int64_t slot = slot_of_handle(handle);
 
-    if (g_handles[handle].type != HANDLE_FREE) {
-        g_handles[handle].type = HANDLE_FREE;
-        g_handles[handle].ptr = NULL;
-        g_freelist[++g_freelist_top] = handle;
+    if (slot && g_handles[slot].type != HANDLE_FREE) {
+        g_handles[slot].type = HANDLE_FREE;
+        g_handles[slot].ptr = NULL;
+        g_handles[slot].gen = next_gen(g_handles[slot].gen);
+        g_freelist[++g_freelist_top] = slot;
     }
 
     HANDLE_WRUNLOCK();
+}
+
+/* get_handle and free_handle in one step: exactly one of several callers that
+ * free the same handle gets the pointer. */
+static void* take_handle(int64_t handle, HandleType expected_type) {
+    HANDLE_WRLOCK();
+    const int64_t slot = slot_of_handle(handle);
+
+    void* ptr = NULL;
+    if (slot && g_handles[slot].type == expected_type) {
+        ptr = g_handles[slot].ptr;
+        g_handles[slot].type = HANDLE_FREE;
+        g_handles[slot].ptr = NULL;
+        g_handles[slot].gen = next_gen(g_handles[slot].gen);
+        g_freelist[++g_freelist_top] = slot;
+    }
+
+    HANDLE_WRUNLOCK();
+
+    return ptr;
 }
 
 /* Scalar TLS has a raw i64 ABI, distinct from the tagged RuntimeValue TLS.
@@ -496,11 +526,11 @@ int64_t rt_thread_local_new(void) {
             SCALAR_TLS_WRUNLOCK();
             return 0;
         }
-        ScalarTlsEntry* entries = (ScalarTlsEntry*)SPL_REALLOC(
+        ScalarTlsEntry* entries = (ScalarTlsEntry*)spl_rt_try_realloc(
             g_scalar_tls_entries, capacity * sizeof(ScalarTlsEntry), "scalar_tls_keys");
         if (!entries) {
             SCALAR_TLS_WRUNLOCK();
-            return 0;
+            rt_oom_panic("scalar_tls_keys", capacity * sizeof(ScalarTlsEntry));
         }
         memset(entries + g_scalar_tls_capacity, 0,
                (capacity - g_scalar_tls_capacity) * sizeof(ScalarTlsEntry));
@@ -784,6 +814,8 @@ bool spl_thread_join(spl_thread_handle handle) {
 #define rt_thread_spawn_isolated_with_args_kind spl_c_thread_spawn_isolated_with_args_kind
 #define rt_thread_join spl_c_thread_join
 #define rt_thread_is_done spl_c_thread_is_done
+#define rt_thread_error spl_c_thread_error
+#define rt_thread_error_limited spl_c_thread_error_limited
 #define rt_thread_id spl_c_thread_id
 #define rt_thread_free spl_c_thread_free
 #define rt_phase_cell_wait_u32_v1 spl_c_phase_cell_wait_u32_v1
@@ -802,6 +834,27 @@ extern int64_t rt_closure_func_ptr(int64_t closure_value);
 extern int64_t rt_closure_retain(int64_t closure_value);
 extern int64_t rt_closure_release(int64_t closure_value);
 
+/* A flag shared between threads. store_release/load_acquire: a reader that
+ * sees the flag set also sees everything written before it was set. swap: the
+ * one caller that gets 0 back owns the transition. */
+#ifdef SPL_THREAD_PTHREAD
+typedef int SplThreadFlag;
+static void spl_thread_flag_store_release(SplThreadFlag* f, int v) { __atomic_store_n(f, v, __ATOMIC_RELEASE); }
+static int spl_thread_flag_load_acquire(SplThreadFlag* f) { return __atomic_load_n(f, __ATOMIC_ACQUIRE); }
+static int spl_thread_flag_swap(SplThreadFlag* f, int v) { return __atomic_exchange_n(f, v, __ATOMIC_ACQ_REL); }
+#else
+typedef volatile LONG SplThreadFlag;
+static void spl_thread_flag_store_release(SplThreadFlag* f, int v) { InterlockedExchange(f, v); }
+static int spl_thread_flag_load_acquire(SplThreadFlag* f) { return (int)InterlockedExchangeAdd(f, 0); }
+static int spl_thread_flag_swap(SplThreadFlag* f, int v) { return (int)InterlockedExchange(f, v); }
+#endif
+
+/* Who may touch a field after the worker starts:
+ *   result       worker writes, then sets done; readers go through join or done
+ *   done         worker sets (release), any handle holder reads (acquire)
+ *   joined       handle holders only; swapped, so one of them joins or detaches
+ *   refs         atomic
+ *   the rest     written before the handle is published, read-only afterwards */
 typedef struct {
     rt_closure_fn_t  entry;
     rt_closure2_fn_t entry2;
@@ -810,15 +863,17 @@ typedef struct {
     /* Tagged registered closure pinned for the worker (0 = none); released
      * exactly once when td is freed. */
     int64_t          pinned_closure;
+    /* Worker arguments as the worker receives them (already decoded). */
     int64_t          data1;
     int64_t          data2;
-    int              raw_worker_args;
     int              arity;
     int64_t          result;
-    int              done;
-    int              joined;
-    /* Two owners: the worker and the public handle. Whichever releases
-     * last frees td, so free() before the worker finishes is safe. */
+    char*            error_msg;
+    SplThreadFlag    done;
+    SplThreadFlag    joined;
+    /* Owners: the worker, the public handle, and each call that is using td.
+     * Whichever releases last frees td, so free() is safe before the worker
+     * finishes and while another thread is joining. */
 #ifdef SPL_THREAD_PTHREAD
     int              refs;
     pthread_t        thread;
@@ -836,10 +891,36 @@ static int rt_thread_data_release(RtThreadData* td) {
 #endif
 }
 
+/* td behind a live handle, with one more reference, or NULL. The table lock
+ * keeps the handle's own reference alive while this one is added, so a
+ * concurrent rt_thread_free cannot free td under the caller. */
+static RtThreadData* spl_thread_data_acquire(int64_t handle) {
+    HANDLE_RDLOCK();
+    const int64_t slot = slot_of_handle(handle);
+    RtThreadData* td = slot && g_handles[slot].type == HANDLE_THREAD ? (RtThreadData*)g_handles[slot].ptr : NULL;
+    if (td) {
+#ifdef SPL_THREAD_PTHREAD
+        __atomic_add_fetch(&td->refs, 1, __ATOMIC_RELAXED);
+#else
+        InterlockedIncrement(&td->refs);
+#endif
+    }
+    HANDLE_RDUNLOCK();
+    return td;
+}
+
 /* Frees td and drops the worker pin on its closure, exactly once. */
 static void spl_thread_data_free(RtThreadData* td) {
     if (td->pinned_closure) rt_closure_release(td->pinned_closure);
+    if (td->error_msg) SPL_FREE(td->error_msg);
+#ifdef SPL_THREAD_WINDOWS
+    if (td->thread) CloseHandle(td->thread);
+#endif
     SPL_FREE(td);
+}
+
+static void spl_thread_data_unref(RtThreadData* td) {
+    if (rt_thread_data_release(td)) spl_thread_data_free(td);
 }
 
 /* rt_native_address_is_code is defined in rt_native_code_probe_private.h and
@@ -857,34 +938,46 @@ static int spl_worker_closure_word(int64_t kind, int64_t word, int64_t* payload,
     return rt_native_function_word_decode(kind, word, payload, raw_worker_args);
 }
 
-/* 1 when two machine words at addr are committed and readable, 0 when they
- * provably are not, -1 when this host has no fault-free probe. Twin of
- * executor.rs native_words_readable. */
-static int spl_native_record_readable(int64_t addr) {
-#if defined(_WIN32) || defined(_WIN64)
-    uintptr_t cur = (uintptr_t)addr;
-    uintptr_t end = cur + 2 * sizeof(int64_t);
-    if (end < cur) return 0;
-    while (cur < end) {
-        MEMORY_BASIC_INFORMATION region;
-        if (VirtualQuery((const void *)cur, &region, sizeof(region)) == 0 || region.State != MEM_COMMIT ||
-            region.Protect == 0 || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
-            return 0;
-        }
-        uintptr_t region_end = (uintptr_t)region.BaseAddress + region.RegionSize;
-        if (region_end <= cur) return 0;
-        cur = region_end;
-    }
-    return 1;
+extern int64_t rt_value_unbox_int(int64_t value);
+#if defined(__ELF__)
+extern int8_t rt_value_is_u64(int64_t value) __attribute__((weak));
+#elif defined(_MSC_VER)
+#if !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS)
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:_rt_value_is_u64=_thread_default_is_u64_v1")
 #else
-    (void)addr;
-    return -1;
+#pragma comment(linker, "/alternatename:rt_value_is_u64=thread_default_is_u64_v1")
 #endif
-}
+int8_t thread_default_is_u64_v1(int64_t value);
+int8_t thread_default_is_u64_v1(int64_t value) { (void)value; return 0; }
+#endif
+extern int8_t rt_value_is_u64(int64_t value);
+#elif !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak)) int8_t rt_value_is_u64(int64_t value) { (void)value; return 0; }
+#else
+extern int8_t rt_value_is_u64(int64_t value);
+#endif
 
+/* The word a worker receives for one boxed argument. The spawner boxes an i64
+ * as the immediate v << 3, or as a heap box when |v| needs more than 61 bits
+ * (rt_value_int_wide), so a raw i64 worker needs both signed forms undone.
+ * Unsigned u64 boxes (RT_VALUE_HEAP_UINT, rt_value_u64) stay heap handles on
+ * the raw i64 path, matching Rust executor.rs native_worker_arg. The heap arm
+ * is registry-validated: nil, text and object handles pass through, and a word
+ * that merely looks like a box is never dereferenced. Called once, on the
+ * SPAWNER thread: the box may belong to the spawner's transient scope, which
+ * can end before the worker runs. */
 static int64_t rt_native_worker_arg(int64_t value, int raw_worker_args) {
-    if (raw_worker_args && (((uint64_t)value & TAG_MASK) == TAG_INT)) {
-        return value >> 3;
+    if (!raw_worker_args) return value;
+    const uint64_t tag = (uint64_t)value & TAG_MASK;
+    if (tag == TAG_INT) return value >> 3;
+    if (tag == TAG_HEAP) {
+#if defined(__ELF__)
+        if (rt_value_is_u64 && rt_value_is_u64(value)) return value;
+#else
+        if (rt_value_is_u64(value)) return value;
+#endif
+        return rt_value_unbox_int(value);
     }
     return value;
 }
@@ -899,22 +992,20 @@ static void* rt_isolated_wrapper(void* raw) {
     if (rt_xray_thread_task_root_v1() == 1) attachment.attached = 1;
 #endif
     if (td->arity == 2) {
-        int64_t arg1 = rt_native_worker_arg(td->data1, td->raw_worker_args);
-        int64_t arg2 = rt_native_worker_arg(td->data2, td->raw_worker_args);
         if (td->entry_record2) {
-            td->result = td->entry_record2(td->closure_ptr, arg1, arg2);
+            td->result = td->entry_record2(td->closure_ptr, td->data1, td->data2);
         } else {
-            td->result = td->entry2(arg1, arg2);
+            td->result = td->entry2(td->data1, td->data2);
         }
     } else if (td->entry2) {
-        td->result = td->entry2(td->closure_ptr, rt_native_worker_arg(td->data1, td->raw_worker_args));
+        td->result = td->entry2(td->closure_ptr, td->data1);
     } else {
-        td->result = td->entry(rt_native_worker_arg(td->data1, td->raw_worker_args));
+        td->result = td->entry(td->data1);
     }
 #if defined(SIMPLE_XRAY_CONTEXT_HOOKS_V1)
     pthread_cleanup_pop(1);
 #endif
-    td->done = 1;
+    spl_thread_flag_store_release(&td->done, 1);
     if (rt_thread_data_release(td)) spl_thread_data_free(td);
     return NULL;
 }
@@ -924,19 +1015,17 @@ static void* rt_isolated_wrapper(void* raw) {
 static DWORD WINAPI rt_isolated_wrapper_win(LPVOID raw) {
     RtThreadData* td = (RtThreadData*)raw;
     if (td->arity == 2) {
-        int64_t arg1 = rt_native_worker_arg(td->data1, td->raw_worker_args);
-        int64_t arg2 = rt_native_worker_arg(td->data2, td->raw_worker_args);
         if (td->entry_record2) {
-            td->result = td->entry_record2(td->closure_ptr, arg1, arg2);
+            td->result = td->entry_record2(td->closure_ptr, td->data1, td->data2);
         } else {
-            td->result = td->entry2(arg1, arg2);
+            td->result = td->entry2(td->data1, td->data2);
         }
     } else if (td->entry2) {
-        td->result = td->entry2(td->closure_ptr, rt_native_worker_arg(td->data1, td->raw_worker_args));
+        td->result = td->entry2(td->closure_ptr, td->data1);
     } else {
-        td->result = td->entry(rt_native_worker_arg(td->data1, td->raw_worker_args));
+        td->result = td->entry(td->data1);
     }
-    td->done = 1;
+    spl_thread_flag_store_release(&td->done, 1);
     if (rt_thread_data_release(td)) spl_thread_data_free(td);
     return 0;
 }
@@ -953,9 +1042,12 @@ static DWORD WINAPI rt_isolated_wrapper_win(LPVOID raw) {
  *                         entries are the Simple-facing ones: kind VALUE.
  *   join(h)               waits once and returns the result; a repeat join
  *                         returns nil. The handle stays valid until free.
- *   free(h)               releases the handle (detaching an unjoined thread).
- *   id(h)                 C reports the OS thread id (0 after join on
- *                         Windows), Rust a spawn counter.
+ *                         Of several concurrent joins one waits and gets the
+ *                         result, the others return nil at once.
+ *   free(h)               releases the handle (detaching an unjoined thread),
+ *                         also while another thread is still joining it.
+ *   id(h)                 C reports the OS thread id (also after join), Rust
+ *                         a spawn counter.
  * Known divergence: Rust deep-copies `data` (clone_for_isolated_thread); C
  * shares `data`. Both lanes decode the closure word by its declared kind and
  * honour the resulting raw-argument ABI for one- and two-argument workers. */
@@ -971,8 +1063,8 @@ static int spl_worker_callable(int64_t kind, int64_t word, int64_t* entry, int64
      * lifted direct workers receive raw i64 arguments, while generic extern
      * marshaling (rt_thread_spawn_isolated_with_args<F, A, B>) boxed i64 args
      * as TAG_INT (v << 3) and left heap/text handles tagged (TAG_HEAP).
-     * Setting raw = 1 untags TAG_INT args via rt_native_worker_arg while
-     * leaving TAG_HEAP/TAG_SPECIAL handles untouched, and keeping tagged
+     * Setting raw = 1 unboxes integer args via rt_native_worker_arg while
+     * leaving other heap and special handles untouched, and keeping tagged
      * RtCoreClosure boxed closures on the *raw = 0 path above. */
     /* A Simple closure value is a TAG_HEAP-tagged registered RtCoreClosure
      * whose word 0 is the kind/scope header, not an entry. Its func_ptr is the
@@ -1000,16 +1092,16 @@ static int spl_worker_callable(int64_t kind, int64_t word, int64_t* entry, int64
     int64_t payload = 0;
     if (!spl_worker_closure_word(kind, word, &payload, raw)) return 0;
     *closure_ptr = 0;
-    if (rt_native_address_is_code(payload) || ((uint64_t)payload & TAG_MASK) != 0) {
+    /* An ordinary integer in this slot names neither code nor a record. */
+    const int shape = spl_native_callable_shape(payload);
+    if (shape == SPL_CALLABLE_NONE) return 0;
+    if (shape == SPL_CALLABLE_ENTRY) {
         *entry = payload;
         return 1;
     }
-    if (spl_native_record_readable(payload) == 0) return 0;
-    int64_t record_entry = *(int64_t *)(intptr_t)payload;
-    if (record_entry < 4096) return 0;
-    int64_t marker = *(((int64_t *)(intptr_t)payload) + 1);
-    *entry = record_entry;
-    if (marker != RT_NATIVE_DIRECT_FUNCTION_RECORD_MARKER) *closure_ptr = payload;
+    const int64_t* record = (const int64_t*)(intptr_t)payload;
+    *entry = record[0];
+    if (record[1] != RT_NATIVE_DIRECT_FUNCTION_RECORD_MARKER) *closure_ptr = payload;
     return 1;
 }
 
@@ -1029,12 +1121,16 @@ static int spl_thread_pin_closure(RtThreadData* td, int64_t closure_ptr) {
 }
 
 static int64_t spl_thread_start(RtThreadData* td) {
+#ifdef SPL_THREAD_WINDOWS
+    td->thread = NULL; /* spl_thread_data_free closes it when set */
+#endif
     int64_t handle = reserve_handle();
     if (handle <= 0) {
         spl_thread_data_free(td);
         return 0;
     }
     td->result      = 0;
+    td->error_msg   = NULL;
     td->done        = 0;
     td->joined      = 0;
     td->refs        = 2;
@@ -1071,9 +1167,8 @@ int64_t rt_thread_spawn_isolated_kind(int64_t kind, int64_t closure, int64_t dat
     /* A registered heap closure (tagged) is pinned until the worker is done,
      * so the spawner's transient scope may end first (pool parity). */
     if (!spl_thread_pin_closure(td, closure_ptr)) return 0;
-    td->data1       = data;
+    td->data1       = rt_native_worker_arg(data, raw);
     td->data2       = 0;
-    td->raw_worker_args = raw;
     td->arity       = 1;
     return spl_thread_start(td);
 }
@@ -1100,9 +1195,8 @@ int64_t rt_thread_spawn_isolated_with_args_kind(int64_t kind, int64_t fn_ptr, in
     /* A registered heap closure (tagged) is pinned until the worker is done,
      * so the spawner's transient scope may end first (pool parity). */
     if (!spl_thread_pin_closure(td, closure_ptr)) return 0;
-    td->data1       = data1;
-    td->data2       = data2;
-    td->raw_worker_args = raw;
+    td->data1       = rt_native_worker_arg(data1, raw);
+    td->data2       = rt_native_worker_arg(data2, raw);
     td->arity       = 2;
     return spl_thread_start(td);
 }
@@ -1112,49 +1206,65 @@ int64_t rt_thread_spawn_isolated_with_args(int64_t fn_ptr, int64_t data1, int64_
 }
 
 int64_t rt_thread_join(int64_t handle) {
-    RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
+    RtThreadData* td = spl_thread_data_acquire(handle);
     if (!td) return 0;
-    if (td->joined) return (int64_t)RT_NIL;
+    int64_t result = (int64_t)RT_NIL;
+    if (!spl_thread_flag_swap(&td->joined, 1)) {
 #ifdef SPL_THREAD_PTHREAD
-    pthread_join(td->thread, NULL);
+        pthread_join(td->thread, NULL);
 #else
-    WaitForSingleObject(td->thread, INFINITE);
-    CloseHandle(td->thread);
-    td->thread = NULL;
+        WaitForSingleObject(td->thread, INFINITE);
 #endif
-    td->joined = 1;
-    return td->result;
+        result = td->result;
+    }
+    spl_thread_data_unref(td);
+    return result;
 }
 
 int64_t rt_thread_is_done(int64_t handle) {
-    RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
+    RtThreadData* td = spl_thread_data_acquire(handle);
     if (!td) return 1;
-    return td->done ? 1 : 0;
+    const int done = spl_thread_flag_load_acquire(&td->done);
+    spl_thread_data_unref(td);
+    return done ? 1 : 0;
+}
+
+int64_t rt_thread_error(int64_t handle) {
+    RtThreadData* td = spl_thread_data_acquire(handle);
+    if (!td) return rt_cstring_to_text("");
+    const int done = spl_thread_flag_load_acquire(&td->done);
+    int64_t out = (done && td->error_msg) ? rt_cstring_to_text(td->error_msg) : rt_cstring_to_text("");
+    spl_thread_data_unref(td);
+    return out;
+}
+
+int64_t rt_thread_error_limited(int64_t handle) {
+    return rt_thread_error(handle);
 }
 
 int64_t rt_thread_id(int64_t handle) {
-    RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
+    RtThreadData* td = spl_thread_data_acquire(handle);
     if (!td) return 0;
 #ifdef SPL_THREAD_PTHREAD
-    return (int64_t)(intptr_t)td->thread;
+    const int64_t id = (int64_t)(intptr_t)td->thread;
 #else
-    return (int64_t)GetThreadId(td->thread);
+    const int64_t id = (int64_t)GetThreadId(td->thread);
 #endif
+    spl_thread_data_unref(td);
+    return id;
 }
 
 void rt_thread_free(int64_t handle) {
-    RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
+    RtThreadData* td = (RtThreadData*)take_handle(handle, HANDLE_THREAD);
     if (!td) return;
-    free_handle(handle);
-    if (!td->joined) {
+    const int was_joined = spl_thread_flag_swap(&td->joined, 1);
 #ifdef SPL_THREAD_PTHREAD
-        pthread_detach(td->thread);
+    if (!was_joined) pthread_detach(td->thread);
 #else
-        CloseHandle(td->thread);
+    (void)was_joined; /* the thread handle is closed with td */
 #endif
-    }
     /* An unjoined worker may still be running: it frees td on exit. */
-    if (rt_thread_data_release(td)) spl_thread_data_free(td);
+    spl_thread_data_unref(td);
 }
 
 #if defined(SIMPLE_RUNTIME_THREAD_RUST_OWNER)
@@ -1164,6 +1274,8 @@ void rt_thread_free(int64_t handle) {
 #undef rt_thread_spawn_isolated_with_args_kind
 #undef rt_thread_join
 #undef rt_thread_is_done
+#undef rt_thread_error
+#undef rt_thread_error_limited
 #undef rt_thread_id
 #undef rt_thread_free
 #endif
@@ -2223,9 +2335,8 @@ int64_t rt_pool_submit(int64_t arg0, int64_t arg1) {
         if (!rt_closure_retain(closure_ptr)) return 0;
     } else {
         /* Legacy raw record: first word is `int64_t entry(record)`. */
-        if (((uint64_t)closure_ptr) & 7ULL) return 0;
+        if (spl_native_callable_shape(closure_ptr) != SPL_CALLABLE_RECORD) return 0;
         fn_ptr = *(rt_closure_fn_t*)(intptr_t)closure_ptr;
-        if (!fn_ptr) return 0;
     }
 
     RtPoolTask* task = (RtPoolTask*)SPL_MALLOC(sizeof(RtPoolTask), "rt_pool_task");

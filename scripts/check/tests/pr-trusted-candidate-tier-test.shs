@@ -1,0 +1,141 @@
+#!/bin/sh
+# Exercise the trusted PR tree range and protected author on divergent Git history.
+set -eu
+
+scripts=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
+. "$scripts/../lib/host.shs"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+repo=$tmp/repo
+mkdir -p "$repo/scripts/check/lib" "$repo/config/check" "$repo/src/frozen"
+cp "$scripts/run-gate-tier.shs" "$scripts/check-frozen-migrated-sources.shs" "$repo/scripts/check/"
+cp "$scripts/lib/gate-clock.shs" "$repo/scripts/check/lib/"
+
+g() { git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false "$@"; }
+g init -q
+protected=scripts/check/fixture-protected.shs
+printf '#!/bin/sh\necho protected\n' > "$repo/$protected"
+protected_manifest=$repo/config/check/bootstrap_protected_scripts.sdn
+seal_protected_fixture() {
+    digest=$(host_sha256_file "$repo/$protected")
+    printf 'bootstrap_protected_scripts |path, banner_kind, sha256, syntax_shell|\n    %s, sh, %s, sh\n' \
+        "$protected" "$digest" > "$protected_manifest"
+    seal=$(python3 -c 'import sys,zlib; print(f"{zlib.crc32(sys.stdin.buffer.read()):08x}")' < "$protected_manifest")
+    : > "$repo/config/check/bootstrap_protected_scripts.crc32_$seal.csm"
+}
+seal_protected_fixture
+old_seal=$repo/config/check/bootstrap_protected_scripts.crc32_$seal.csm
+cat > "$repo/config/check/frozen_migrated_sources.sdn" <<'EOF'
+frozen_migrated_sources |id, prefix, mode, destination_repo, allow_files, handoff_ref|
+    fixture, src/frozen, phase1_frozen, https://example.invalid/fixture, "README.md", doc/handoff.sdn
+EOF
+cat > "$repo/config/check/must_check_gates.sdn" <<'EOF'
+must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, description|
+    push-frozen-migrated-sources, push, true, range, "sh scripts/check/check-frozen-migrated-sources.shs --range {range}", fast-gates, -, "frozen path fixture"
+    local-fixture-revision, local, true, ref, "sh scripts/check/fixture-revision.shs {rev}", fast-gates, -, "explicit ref fixture"
+EOF
+cat > "$repo/scripts/check/fixture-revision.shs" <<'EOF'
+#!/bin/sh
+test "$1" = "$EXPECTED_REF"
+EOF
+printf 'old\n' > "$repo/src/frozen/legacy.spl"
+g add .
+g commit -qm 'shared starting tree'
+fork=$(g rev-parse HEAD)
+printf 'released fix\n' > "$repo/src/frozen/legacy.spl"
+g commit -qam 'advance release'
+base=$(g rev-parse HEAD)
+g checkout -q --detach "$fork"
+printf 'author change\n' > "$repo/src/topic.txt"
+g add src/topic.txt
+g commit -qm 'author changes only an unrelated path'
+author=$(g rev-parse HEAD)
+g checkout -q --detach "$base"
+g merge --no-ff -qm 'official PR candidate' "$author"
+candidate=$(g rev-parse HEAD)
+
+expect() {
+    expected_rc=$1 expected_text=$2 expected_ref=$3
+    shift 3
+    rc=0
+    EXPECTED_REF=$expected_ref sh "$scripts/run-trusted-base-gate.shs" --repo "$repo" \
+        --base "$base" --ref "$author" --jobs 1 --budget 20 "$@" > "$tmp/last.log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected_rc" ] || ! grep -Fq "$expected_text" "$tmp/last.log"; then
+        cat "$tmp/last.log" >&2
+        echo "expected $expected_rc with $expected_text, got $rc" >&2
+        exit 1
+    fi
+}
+
+expect 1 'unauthorized M on frozen migrated legacy path' "$author" --range "$base..$author"
+expect 0 '0 failed' "$author" --range "$base..$candidate"
+expect 0 '0 failed' "$candidate" --candidate-ref "$candidate" --range "$base..$candidate"
+expect 2 'PR candidate range differs' "$candidate" --candidate-ref "$candidate" --range "$base..$author"
+expect 2 'checkout differs from exact PR candidate' "$author" --candidate-ref "$author"
+
+printf 'unrelated staged source\n' >> "$repo/src/topic.txt"
+g add -- src/topic.txt
+expect 2 'copied index differs from exact PR candidate' "$candidate" --candidate-ref "$candidate"
+g restore --source "$candidate" --staged --worktree -- src/topic.txt
+
+tree=$(g rev-parse 'HEAD^{tree}')
+reversed=$(printf 'reversed candidate\n' | g commit-tree "$tree" -p "$author" -p "$base")
+g checkout -q --detach "$reversed"
+expect 2 'PR candidate parents differ' "$reversed" --candidate-ref "$reversed"
+g checkout -q --detach "$candidate"
+
+# An exact two-parent merge still cannot supply protected data absent from the author.
+printf '# appended only on the candidate\n' >> "$repo/$protected"
+rm -- "$old_seal"
+seal_protected_fixture
+g add -A
+tree=$(g write-tree)
+foreign=$(printf 'merge injects protected file\n' | g commit-tree "$tree" -p "$base" -p "$author")
+g checkout -q --detach "$foreign"
+expect 2 'changed protected inputs differ from explicit candidate ref' "$foreign" --candidate-ref "$foreign"
+
+# Shallow synthetic-merge regression: depth=1 leaves the candidate in
+# .git/shallow and breaks merge-base even after fetching base/author deeper;
+# depth=2 preserves both parent links through the subsequent endpoint fetch.
+shallow_deep="$tmp/shallow-repo"
+shallow_remote="$tmp/shallow-remote"
+mkdir -p "$shallow_remote"
+sr() { git -C "$shallow_remote" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false "$@"; }
+sr init -q -b release
+i=1
+while [ "$i" -le 12 ]; do
+    printf 'base %s\n' "$i" >> "$shallow_remote/base.txt"
+    sr add base.txt
+    sr commit -qm "base $i"
+    i=$((i + 1))
+done
+s_base=$(sr rev-parse HEAD)
+sr checkout -q -b pr HEAD~2
+printf 'topic\n' > "$shallow_remote/topic.txt"
+sr add topic.txt
+sr commit -qm 'topic commit'
+s_head=$(sr rev-parse HEAD)
+sr checkout -q release
+sr merge --no-ff -qm 'synthetic merge' "$s_head"
+s_cand=$(sr rev-parse HEAD)
+# Negative control: depth=1 leaves s_cand shallow so merge-base fails.
+shallow_bad="$tmp/shallow-bad"
+mkdir -p "$shallow_bad"
+git -C "$shallow_bad" init -q
+git -C "$shallow_bad" remote add origin "file://$shallow_remote"
+git -C "$shallow_bad" fetch -q --depth=1 origin "$s_cand"
+git -C "$shallow_bad" fetch -q --depth=5 origin "$s_base" "$s_head"
+if git -C "$shallow_bad" merge-base "$s_base" "$s_cand" >/dev/null 2>&1; then
+    echo 'expected depth=1 synthetic merge to lose merge-base' >&2
+    exit 1
+fi
+# Positive control: depth=2 keeps s_cand's parent links out of .git/shallow.
+mkdir -p "$shallow_deep"
+git -C "$shallow_deep" init -q
+git -C "$shallow_deep" remote add origin "file://$shallow_remote"
+git -C "$shallow_deep" fetch -q --depth=2 origin "$s_cand"
+git -C "$shallow_deep" fetch -q --depth=5 origin "$s_base" "$s_head"
+s_mb=$(git -C "$shallow_deep" merge-base "$s_base" "$s_cand")
+test "$s_mb" = "$s_base"
+git -C "$shallow_deep" merge-base --is-ancestor "$s_base" "$s_cand"
+echo 'PASS — trusted PR scope retains author authority and checks the exact merged tree (10 controls)'

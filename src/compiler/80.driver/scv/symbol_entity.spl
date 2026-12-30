@@ -31,7 +31,9 @@ fn scv_symbol_extract_decls(source: text) -> [text]:
 # Ingest one file's declarations at `commit`: allocate stable sym ids for
 # new (file_id, kind, name, container) keys, reuse existing ids, and append
 # one symbol_entity_version row per declaration. Saves the metadata db
-# before returning. Returns "symbols=<total>,new=<n>,versions=<v>".
+# before returning. Returns "symbols=<total>,new=<n>,versions=<v>", which count
+# stored rows only. A declaration that the db refuses adds ",refused=<k>", and a
+# snapshot that was not written adds ",save=failed".
 fn scv_symbol_ingest(meta: ScvMetaDb, file_id: text, source: text, commit: text) -> text:
     var m = meta
     # Existing id per composite key, read once (not per declaration).
@@ -45,6 +47,7 @@ fn scv_symbol_ingest(meta: ScvMetaDb, file_id: text, source: text, commit: text)
     val decls = scv_symbol_extract_decls(source)
     var new_count = 0
     var versions = 0
+    var refused = 0
     for d in decls:
         val p = d.split("|")
         if p.len() < 4:
@@ -57,14 +60,19 @@ fn scv_symbol_ingest(meta: ScvMetaDb, file_id: text, source: text, commit: text)
             sym = by_key[key]
         else:
             sym = m.next_key("symbol_entity", "sym")
-            m.insert("symbol_entity", [sym, file_id, kind, name, "live"])
+            if not m.insert("symbol_entity", [sym, file_id, kind, name, "live"]):
+                refused = refused + 1
+                continue
             by_key[key] = sym
             new_count = new_count + 1
         val vk = m.next_key("symbol_entity_version", "sv")
-        m.insert("symbol_entity_version", [vk, sym, commit, p[2], "{kind} {name}"])
-        versions = versions + 1
-    m.save()
-    "symbols={decls.len()},new={new_count},versions={versions}"
+        if m.insert("symbol_entity_version", [vk, sym, commit, p[2], "{kind} {name}"]):
+            versions = versions + 1
+        else:
+            refused = refused + 1
+    val saved = if m.save(): "" else: ",save=failed"
+    val lost = if refused > 0: ",refused={refused}" else: ""
+    "symbols={decls.len()},new={new_count},versions={versions}{lost}{saved}"
 
 export SCV_SYMBOL_EXTRACTOR_VERSION
 export scv_symbol_extract_decls, scv_symbol_ingest

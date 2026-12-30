@@ -1,7 +1,7 @@
 """Bug closure admits only completed, reconciled planned TestDB runs."""
 
 use std.spec.{describe, it, expect, fail}
-use app.bug.closure_testdb.{bug_closure_load_testdb_runs_from_path_v1}
+use app.bug.closure_testdb.{bug_closure_load_testdb_runs_from_path_v1, bug_closure_load_counterexample_from_path_v1}
 use app.bug.closure_gate.{BugRunOutcomeV1}
 use app.test_runner_new.test_query_cli.{TestDbFilePath}
 use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
@@ -11,7 +11,7 @@ use std.database.test_extended.source_revision.{TestSourceRevision}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.common.traceability.run_plan.{TraceRunPlan, TracePlannedCase}
 use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBackendName, TestBinaryDigest, TestDefinitionDigest}
-use std.common.traceability.test_query.{TestRunId}
+use std.common.traceability.test_query.{TestRunId, TestCaseKey, TestCaseName, TestCasePath}
 use std.common.traceability.run_request.{TraceRunRequest, materialize_trace_run_plan}
 use std.common.traceability.envelope_types_v1.{TraceByteOffsetV1, TraceLineNumberV1, TraceColumnNumberV1}
 use std.common.traceability.sspec_inventory.{TraceSspecCase, TraceSspecPlannedDefinition, TraceSspecPlannedRequest,
@@ -19,6 +19,8 @@ use std.common.traceability.sspec_inventory.{TraceSspecCase, TraceSspecPlannedDe
 
 val WORKER = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 val SOURCE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val RUN_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+val SPEC_PATH = "test/planned_bug_spec.spl"
 
 fn source_metadata(path: text, binary: text) -> TraceSspecPlannedRequest:
     val source = "sha256:" + SOURCE
@@ -39,15 +41,17 @@ fn source_metadata(path: text, binary: text) -> TraceSspecPlannedRequest:
     TraceSspecPlannedRequest(request: request, definitions: definitions,
         inventory_digest: trace_sspec_inventory_digest(request, definitions).unwrap(), evidence_validity: "unverified")
 
-fn check_planned_run(scenario: text, complete: bool, include_second: bool, start_first: bool, expected_note: text, pinned: bool = false, metadata_bound: bool = false, source: text = "", failed: bool = false, planned: bool = true, inline_source: text = "", files: i64 = 1):
+fn persist_planned_run(scratch: text, complete: bool, include_second: bool, start_first: bool, pinned: bool,
+        metadata_bound: bool, source: text, failed: bool, planned: bool, inline_source: text,
+        files: i64, second_failed: bool) -> TestRunId:
     val verdict = if failed: "failed" else: "passed"
-    val scratch = "target/bug-closure-planned-" + scenario
+    val second_verdict = if second_failed: "failed" else: "passed"
     dir_remove_all(scratch)
     dir_create_all(scratch)
     val file = scratch + "/test_db.sdn"
     var owner = RunnerTestDb(db: TestDatabaseExtended.create(file), current_run_id: "")
-    val id = owner.start_run(Some(TestSourceRevision(value: "0123456789abcdef0123456789abcdef01234567")))
-    val path = "test/planned_bug_spec.spl"
+    val id = owner.start_run(Some(TestSourceRevision(value: RUN_COMMIT)))
+    val path = SPEC_PATH
     val binary = if pinned: "worker-sha256:" + WORKER else: "runner"
     var plan = TraceRunPlan(run_id: id, subject_id: "subject", configuration_id: "config",
         expectation_id: "expect", binary_id: binary, cases: [
@@ -72,14 +76,24 @@ fn check_planned_run(scenario: text, complete: bool, include_second: bool, start
     events.push(TraceCaseEvent(case_name: first_name, phase: "finished", outcome: verdict, facts: facts))
     if include_second:
         events.push(TraceCaseEvent(case_name: second_name, phase: "started", outcome: "not_finished", facts: facts))
-        events.push(TraceCaseEvent(case_name: second_name, phase: "finished", outcome: verdict, facts: facts))
+        events.push(TraceCaseEvent(case_name: second_name, phase: "finished", outcome: second_verdict, facts: facts))
     expect(owner.db.record_trace_case_events(id, path, events).is_ok()).to_equal(true)
     if complete:
-        owner.complete_run(id, TestRunCount(value: files), TestRunCount(value: if failed: 0 else: 2),
-            TestRunCount(value: if failed: 2 else: 0), TestRunCount(value: 0))
+        val first_failed = if failed: 1 else: 0
+        val second_failure = if second_failed: 1 else: 0
+        val total_failed = first_failed + second_failure
+        owner.complete_run(id, TestRunCount(value: files), TestRunCount(value: 2 - total_failed),
+            TestRunCount(value: total_failed), TestRunCount(value: 0))
     expect(owner.save().is_ok()).to_equal(true)
 
-    val result = bug_closure_load_testdb_runs_from_path_v1(TestDbFilePath(value: file), None, Some(TestRunId(value: id)))
+    TestRunId(value: id)
+
+fn check_planned_run(scenario: text, complete: bool, include_second: bool, start_first: bool, expected_note: text, pinned: bool = false, metadata_bound: bool = false, source: text = "", failed: bool = false, planned: bool = true, inline_source: text = "", files: i64 = 1):
+    val scratch = "target/bug-closure-planned-" + scenario
+    val id = persist_planned_run(scratch, complete, include_second, start_first, pinned, metadata_bound,
+        source, failed, planned, inline_source, files, failed)
+    val file = TestDbFilePath(value: scratch + "/test_db.sdn")
+    val result = bug_closure_load_testdb_runs_from_path_v1(file, None, Some(id))
     dir_remove_all(scratch)
     match result:
         case Ok(loaded):
@@ -143,6 +157,44 @@ describe "terminal counts at bug closure":
 
     it "accepts two passed cases on a single file with matching terminal counts":
         check_planned_run("one-file", true, true, true, "", pinned: true, metadata_bound: true, source: SOURCE)
+
+describe "named TestDB counterexamples":
+    it "admits the exact current failed attempt and refuses a stale or sibling selection":
+        val scratch = "target/bug-counterexample-current"
+        val run = persist_planned_run(scratch, true, true, true, true, true, SOURCE, true, true, "", 1, false)
+        val file = TestDbFilePath(value: scratch + "/test_db.sdn")
+        val path = TestCasePath(value: SPEC_PATH)
+        val failed = TestCaseKey(path: path, name: TestCaseName(value: "suite > first"))
+        val sibling = TestCaseKey(path: path, name: TestCaseName(value: "suite > second"))
+        val aggregate = TestCaseKey(path: path, name: TestCaseName(value: ""))
+        val current = TestSourceRevision(value: RUN_COMMIT)
+        val stale = TestSourceRevision(value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        val chosen = bug_closure_load_counterexample_from_path_v1(file, run, failed, current)
+        val wrong_revision = bug_closure_load_counterexample_from_path_v1(file, run, failed, stale)
+        val wrong_case = bug_closure_load_counterexample_from_path_v1(file, run, sibling, current)
+        val file_only = bug_closure_load_counterexample_from_path_v1(file, run, aggregate, current)
+        dir_remove_all(scratch)
+        val attempt = chosen.unwrap()
+        expect(attempt.source.value).to_equal(RUN_COMMIT)
+        expect(attempt.run_id.value).to_equal(run.value)
+        expect(attempt.case_key.path.value).to_equal(SPEC_PATH)
+        expect(attempt.case_key.name.value).to_equal("suite > first")
+        val expected = source_metadata(SPEC_PATH, "worker-sha256:" + WORKER)
+        expect(attempt.planned_case.value).to_equal(expected.request.cases[0].case_id)
+        expect(attempt.attempt.value).to_equal(0)
+        expect(attempt.backend.value).to_equal("interpreter")
+        expect(wrong_revision.unwrap_err().detail).to_contain("differs from current commit")
+        expect(wrong_case.unwrap_err().detail).to_contain("did not fail")
+        expect(file_only.unwrap_err().detail).to_contain("no exact named attempt")
+
+    it "refuses a recorded failure while the run is active":
+        val scratch = "target/bug-counterexample-active"
+        val run = persist_planned_run(scratch, false, true, true, true, true, SOURCE, true, true, "", 1, false)
+        val file = TestDbFilePath(value: scratch + "/test_db.sdn")
+        val named = TestCaseKey(path: TestCasePath(value: SPEC_PATH), name: TestCaseName(value: "suite > first"))
+        val result = bug_closure_load_counterexample_from_path_v1(file, run, named, TestSourceRevision(value: RUN_COMMIT))
+        dir_remove_all(scratch)
+        expect(result.unwrap_err().detail).to_contain("has not completed")
 
 describe "whole-table plan validation":
     it "rejects an unrelated duplicate plan when loading prepared metadata":

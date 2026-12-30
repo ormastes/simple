@@ -1,0 +1,39 @@
+# Purpose and audience: compiler engineers who count warnings in a build log.
+# @req REQ-SSPEC-COMPILER
+"""
+# A bootstrap build writes its HIR warnings to the log
+
+A bootstrap build keeps no HIR warning in its context. Until 2026-12-24 it
+printed two codes and dropped all others, so a census that counted a code in a
+Phase 3 log read 0. The probe lowers one module through the HIR shard worker,
+first with a cold cache, then from the cache; both must write the same lines.
+"""
+
+# @tag:integration
+# @tag:compiler
+# @tag:driver
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.engine_probe.{simple_binary}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+
+fn probe_log() -> text:
+    # The interpreter, because the store of a JIT-compiled codec is refused.
+    val probe = "test/02_integration/compiler/driver/fixtures/bootstrap_hir_warning_log/probe.spl"
+    val (out, err, code) = process_run_timeout("env", ["SIMPLE_EXECUTION_MODE=interpret", "SIMPLE_LIB=src",
+        simple_binary(), "run", probe], 240000)
+    out + err
+
+fn count(haystack: text, needle: text) -> i64:
+    haystack.split(needle).len() - 1
+
+describe "HIR warnings in the log of a bootstrap build":
+    it "are written by a shard worker, with a cold cache and from the cache":
+        val steps = probe_log().split("STEP ")
+        expect(steps.len()).to_equal(3)
+        expect(steps[1]).to_contain("cold worker")
+        expect(steps[1]).to_contain("STATUS 1 errors=[]")
+        expect(steps[2]).to_contain("cached worker")
+        expect(steps[2]).to_contain("STATUS 0 errors=[]")
+        for step in [steps[1], steps[2]]:
+            expect(count(step, "[W-HIR-UNDECL-IMPORT-001] `absent` is named in `use lib.bare.")).to_equal(1)

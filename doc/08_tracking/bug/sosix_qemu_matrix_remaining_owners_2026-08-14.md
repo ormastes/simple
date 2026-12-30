@@ -6,7 +6,7 @@ across RV64/x86_32/ARM32/Windows/FreeBSD/macOS guests, each blocker requiring
 a real or QEMU-emulated target host and an admitted Stage-4 CLI build. Not
 reproducible or actionable from a pure-Simple bugfix worktree. Left OPEN.
 
-Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P2) — 2026-12-26 o6-qemu-ci-fw-fpga: matrix `--self-test` PASS, `--all-guests --preflight` passed all 6 QEMU/TCG probes on thor, freestanding UTF-8 QEMU 5/5 PASS, `sosix_qemu_remaining_owners_spec` 4/4 PASS, `rv64_real_fs_exec_spec` 5/5 PASS; awaits Stage-4 `bin/simple`, `build/os/*.elf` kernels, and external FreeBSD/macOS/Windows hosts
 
 Canonical plan:
 [`sosix_parallel_qemu_refactor.md`](../../03_plan/agent_tasks/sosix_parallel_qemu_refactor.md)
@@ -115,3 +115,13 @@ Grants carried verbatim from this record for the sanctioned lanes:
 ## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
 
 - Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `check-sosix-qemu-matrix.shs --self-test` passed (`sosix_qemu_matrix_self_test=pass`), `check-freestanding-utf8-raw-index-qemu.shs` ran live across 5 ARM32/AArch64/RISC-V64 QEMU targets (`passes=5 fails=0`), and `rv64_real_fs_exec_spec.spl` passed `5/5`. `bf10_wm_pin_and_evidence_gates_spec.spl` (`3/4`) and `sosix_qemu_remaining_owners_spec.spl` (`2/4`) still fail partially under the Rust seed interpreter, and Stage-4 QEMU targets remain unbuilt. Status remains `blocked` (`qmp_w3_stage4`).
+
+## W15-RISCV Verification (2026-12-27, linux_aarch64_thor, `d79c435f3f6`)
+
+- `scripts/check/check-sosix-qemu-matrix.shs --self-test`: `PASS`.
+- `scripts/check/check-sosix-qemu-matrix.shs --all-guests --preflight`: all 6 QEMU/TCG probes `PASS` (`qemu-system-riscv32` sha256 `82ac5e889075`, `qemu-system-riscv64` sha256 `078f15bb626b`), blocked on `missing-kernel:build/os/*.elf` and `missing-spec-runtime:bin/simple`.
+- `scripts/check/check-freestanding-utf8-raw-index-qemu.shs`: `SUMMARY: passes=5 fails=0` live across ARM32/AArch64/RISC-V64 QEMU.
+- `scripts/check/check-rv64-inline-asm-operand-transport.shs --self-test`: `PASS`.
+- `scripts/check/check-rv64-real-fs-exec-wiring.shs --self-test`: `FAIL` (`mounted ELF call absent` — `smoke_entry.spl` intentionally replaced unauthenticated `/FSEXEC.ELF` with `riscv64_authenticated_media_acceptance_v1`).
+- `sosix_qemu_remaining_owners_spec.spl`: hit pre-#21672 `[E-RETURN-TYPE]` on `FRESH_SIMPLE` (`152632ms`) and `timeout -k 5 180` on `rc.87`; `rv64_real_fs_exec_spec.spl`: `timeout -k 5 180` on `rc.87`.
+- Disposition: held `verification_pending`.

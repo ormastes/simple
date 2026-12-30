@@ -1,0 +1,63 @@
+# Prevention spec for seed_native_mut_reference_to_aliased_struct_stops_2026-12-25
+#
+# Verifies that a native build resolves a colliding bare name that is a `struct`
+# in one module and a `class` in another module, plus chained and array aliases,
+# in each callee's own module even when the caller does not import either type.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed native &mut parameter aliased and colliding type prevention":
+    it "pins module-scoped struct-vs-class and chained-alias resolution in Rust unit tests":
+        val tests_rs = file_read("src/compiler_rust/compiler/src/pipeline/native_project/tests.rs")
+        expect(tests_rs).to_contain("mod_a__turn_item_struct")
+        expect(tests_rs).to_contain("mod_b__turn_item_class")
+        expect(tests_rs).to_contain("mod_a__turn_chain")
+        expect(tests_rs).to_contain("mod_a__push_alias")
+
+    it "runs native-build with same-named struct vs class and chained alias when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            dir_create_all("build/_w2_mut_alias_prev")
+            val ma_path = "build/_w2_mut_alias_prev/ma.spl"
+            val mb_path = "build/_w2_mut_alias_prev/mb.spl"
+            val entry_path = "build/_w2_mut_alias_prev/main.spl"
+            val out_bin = "build/_w2_mut_alias_prev/prog"
+            val ma_src = "struct Item:\n    v: i64\ntype A = Item\ntype B = A\npub fn make_struct() -> Item:\n    Item(v: 3)\npub fn bump_struct(it: &mut Item):\n    it = Item(v: it.v + 4)\npub fn bump_chain(it: &mut B):\n    it = Item(v: it.v + 5)\n"
+            val mb_src = "class Item:\n    v: i64\ntype C = Item\npub fn make_class() -> Item:\n    Item(v: 10)\npub fn swap_class(it: &mut Item):\n    it = Item(v: it.v + 20)\npub fn swap_class_alias(it: &mut C):\n    it = Item(v: it.v + 30)\n"
+            val entry_src = "use ma." + "{" + "make_struct, bump_struct, bump_chain" + "}\nuse mb." + "{" + "make_class, swap_class, swap_class_alias" + "}\nfn main():\n    var s = make_struct()\n    bump_struct(s)\n    bump_chain(s)\n    var c = make_class()\n    swap_class(c)\n    swap_class_alias(c)\n    print(s.v.to_string() + \",\" + c.v.to_string())\n"
+            file_write(ma_path, ma_src)
+            file_write(mb_path, mb_src)
+            file_write(entry_path, entry_src)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_native = env_get("SIMPLE_NATIVE_BUILD_RUST") ?? ""
+            val prev_boot = env_get("SIMPLE_BOOTSTRAP") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+            env_set("SIMPLE_BOOTSTRAP", "1")
+            val (b_out, b_err, b_code) = process_run_bounded(seed_bin, [
+                "native-build", "--source", "build/_w2_mut_alias_prev",
+                "--entry-closure", "--entry", entry_path, "--output", out_bin
+            ], 120000, 131072)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_NATIVE_BUILD_RUST", prev_native)
+            env_set("SIMPLE_BOOTSTRAP", prev_boot)
+            if b_code != 0:
+                print b_out
+                print b_err
+            expect(b_code).to_equal(0)
+            val (r_out, r_err, r_code) = process_run_bounded(out_bin, [], 30000, 65536)
+            file_delete(out_bin)
+            file_delete(entry_path)
+            file_delete(ma_path)
+            file_delete(mb_path)
+            if r_code != 0:
+                print r_err
+            expect(r_code).to_equal(0)
+            expect(r_out.trim()).to_equal("12,60")
+        else:
+            val imports_rs = file_read("src/compiler_rust/compiler/src/pipeline/native_project/imports.rs")
+            expect(imports_rs).to_contain("BorrowedParam::WriteBack")

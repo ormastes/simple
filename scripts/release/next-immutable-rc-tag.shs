@@ -1,0 +1,236 @@
+#!/bin/sh
+# Select the next immutable numbered RC release tag, honoring burned-tag floors
+# for release series whose previously published immutable GitHub Releases were
+# deleted (under GitHub Immutable Releases, deleted tag names stay permanently
+# reserved and fail with HTTP 422: tag_name was used by an immutable release).
+#
+# Usage:
+#   sh scripts/release/next-immutable-rc-tag.shs --selftest
+#   gh release list --limit 100 --json tagName --jq '.[].tagName' | \
+#     sh scripts/release/next-immutable-rc-tag.shs \
+#       --prefix <rc|sdk|tools> \
+#       --base-version <X.Y.Z> \
+#       [--requested <tag>] \
+#       [--allow-compiler-v]
+set -eu
+
+burned_floor() {
+    case "$1:$2" in
+        # rc-1.0.0-rc.1..77 were published under immutable-releases: enabled=true
+        # through phase-ladder run 50267729397 (2026-12-19T14:53Z) and later deleted.
+        rc:1.0.0) printf '%s\n' 77 ;;
+        *) printf '%s\n' 0 ;;
+    esac
+}
+
+select_tag() {
+    _prefix=$1
+    _base=$2
+    _requested=$3
+    _allow_compiler_v=$4
+
+    case "$_prefix" in
+        rc|sdk|tools) ;;
+        *)
+            echo "next-immutable-rc-tag: unsupported prefix '$_prefix' (expected rc, sdk, or tools)" >&2
+            return 2
+            ;;
+    esac
+
+    _nl='
+'
+    _cr=$(printf '\r')
+    case "$_base" in
+        *"$_nl"*|*"$_cr"*)
+            echo "next-immutable-rc-tag: invalid base version (contains newline or CR)" >&2
+            return 2
+            ;;
+    esac
+    case "$_requested" in
+        *"$_nl"*|*"$_cr"*)
+            echo "next-immutable-rc-tag: invalid requested tag (contains newline or CR)" >&2
+            return 2
+            ;;
+    esac
+
+    if ! printf '%s\n' "$_base" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+        echo "next-immutable-rc-tag: invalid base version '$_base' (expected X.Y.Z)" >&2
+        return 2
+    fi
+
+    _base_dots=$(printf '%s\n' "$_base" | sed 's/\./\\./g')
+    _highest=$(tr -d '\r' | sed -n "s/^${_prefix}-${_base_dots}-rc\\.\\([1-9][0-9]*\\)$/\\1/p" | awk 'length($0) <= 9' | sort -n | tail -n 1)
+    if [ -z "$_highest" ]; then
+        _highest=0
+    fi
+
+    _floor=$(burned_floor "$_prefix" "$_base")
+    _last=$_highest
+    if [ "$_floor" -gt "$_last" ]; then
+        _last=$_floor
+    fi
+
+    _next_num=$((_last + 1))
+    _next_tag="${_prefix}-${_base}-rc.${_next_num}"
+
+    if [ -z "$_requested" ]; then
+        printf '%s\n' "$_next_tag"
+        return 0
+    fi
+
+    if [ "$_allow_compiler_v" -eq 1 ] && \
+       printf '%s\n' "$_requested" | grep -Eq '^compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]{0,8})?$'; then
+        printf '%s\n' "$_requested"
+        return 0
+    fi
+
+    if printf '%s\n' "$_requested" | grep -Eq "^${_prefix}-${_base_dots}-rc\\.[1-9][0-9]{0,8}$"; then
+        _req_num=$(printf '%s\n' "$_requested" | sed -n "s/^${_prefix}-${_base_dots}-rc\\.\\([1-9][0-9]*\\)$/\\1/p")
+        if [ -n "$_req_num" ] && [ "$_req_num" -ge "$_next_num" ]; then
+            printf '%s\n' "$_requested"
+            return 0
+        fi
+    fi
+
+    if [ "$_allow_compiler_v" -eq 1 ]; then
+        echo "requested RC tag must be >= $_next_tag or compiler-vX.Y.Z(-rc.N): $_requested" >&2
+    else
+        echo "requested RC tag must be >= $_next_tag (next available immutable tag): $_requested" >&2
+    fi
+    return 1
+}
+
+run_selftest() {
+    _expect_eq() {
+        _label=$1
+        _expected=$2
+        _input=$3
+        shift 3
+        if [ -n "$_input" ]; then
+            _actual=$(printf '%s\n' "$_input" | select_tag "$@") || {
+                echo "FAIL [$_label]: command failed unexpectedly" >&2
+                exit 1
+            }
+        else
+            _actual=$(select_tag "$@" </dev/null) || {
+                echo "FAIL [$_label]: command failed unexpectedly" >&2
+                exit 1
+            }
+        fi
+        if [ "$_actual" != "$_expected" ]; then
+            echo "FAIL [$_label]: expected '$_expected', got '$_actual'" >&2
+            exit 1
+        fi
+    }
+
+    _expect_fail() {
+        _label=$1
+        _input=$2
+        shift 2
+        if [ -n "$_input" ]; then
+            if printf '%s\n' "$_input" | select_tag "$@" >/dev/null 2>&1; then
+                echo "FAIL [$_label]: expected failure, got success" >&2
+                exit 1
+            fi
+        else
+            if select_tag "$@" </dev/null >/dev/null 2>&1; then
+                echo "FAIL [$_label]: expected failure, got success" >&2
+                exit 1
+            fi
+        fi
+    }
+
+    # 1. empty stdin + rc 1.0.0 -> rc-1.0.0-rc.78
+    _expect_eq "empty-rc-1.0.0" "rc-1.0.0-rc.78" "" "rc" "1.0.0" "" 0
+    # 2. stdin rc-1.0.0-rc.10 -> rc-1.0.0-rc.78
+    _expect_eq "below-floor-rc-1.0.0" "rc-1.0.0-rc.78" "rc-1.0.0-rc.10" "rc" "1.0.0" "" 0
+    # 3. stdin rc-1.0.0-rc.78 / rc-1.0.0-rc.79 -> rc-1.0.0-rc.80
+    _expect_eq "above-floor-rc-1.0.0" "rc-1.0.0-rc.80" "$(printf 'rc-1.0.0-rc.78\nrc-1.0.0-rc.79')" "rc" "1.0.0" "" 0
+    # 4. numeric sort: rc-1.0.0-rc.9 / rc-1.0.0-rc.100 -> rc-1.0.0-rc.101
+    _expect_eq "numeric-sort" "rc-1.0.0-rc.101" "$(printf 'rc-1.0.0-rc.9\nrc-1.0.0-rc.100')" "rc" "1.0.0" "" 0
+    # 5. empty stdin + rc 1.0.1 -> rc-1.0.1-rc.1
+    _expect_eq "empty-rc-1.0.1" "rc-1.0.1-rc.1" "" "rc" "1.0.1" "" 0
+    # 6. empty stdin + sdk 1.0.0 -> sdk-1.0.0-rc.1
+    _expect_eq "empty-sdk-1.0.0" "sdk-1.0.0-rc.1" "" "sdk" "1.0.0" "" 0
+    # 7. --requested rc-1.0.0-rc.78 -> rc-1.0.0-rc.78
+    _expect_eq "req-at-floor-next" "rc-1.0.0-rc.78" "" "rc" "1.0.0" "rc-1.0.0-rc.78" 0
+    # 8. --requested rc-1.0.0-rc.85 -> rc-1.0.0-rc.85
+    _expect_eq "req-above-next" "rc-1.0.0-rc.85" "" "rc" "1.0.0" "rc-1.0.0-rc.85" 0
+    # 9. --requested rc-1.0.0-rc.77 -> fail
+    _expect_fail "req-burned-77" "" "rc" "1.0.0" "rc-1.0.0-rc.77" 0
+    # 10. --requested rc-1.0.0-rc.080 (leading zero) -> fail
+    _expect_fail "req-leading-zero" "" "rc" "1.0.0" "rc-1.0.0-rc.080" 0
+    # 11. --requested compiler-v1.0.0-rc.1 -> pass with --allow-compiler-v, fail without
+    _expect_eq "req-compiler-v-allowed" "compiler-v1.0.0-rc.1" "" "rc" "1.0.0" "compiler-v1.0.0-rc.1" 1
+    _expect_fail "req-compiler-v-denied" "" "rc" "1.0.0" "compiler-v1.0.0-rc.1" 0
+    # 12. multiline / CR injection rejections
+    _expect_fail "req-multiline-rc" "" "rc" "1.0.0" "$(printf 'rc-1.0.0-rc.80\nversion=injected')" 0
+    _expect_fail "req-multiline-compiler-v" "" "rc" "1.0.0" "$(printf 'compiler-v1.0.0-rc.1\nversion=injected')" 1
+    _expect_fail "base-multiline" "" "rc" "$(printf '1.0.0\nevil')" "" 0
+    _expect_fail "req-cr" "" "rc" "1.0.0" "$(printf 'rc-1.0.0-rc.80\r')" 0
+    # 13. >9-digit RC number rejection and stdin overflow guard
+    _expect_fail "req-too-many-digits" "" "rc" "1.0.0" "rc-1.0.0-rc.1000000000" 0
+    _expect_eq "stdin-overflow-ignored" "rc-1.0.0-rc.78" "rc-1.0.0-rc.999999999999999999999" "rc" "1.0.0" "" 0
+
+    echo "next-immutable-rc-tag: PASS (18 assertions)"
+}
+
+prefix=""
+base_version=""
+requested=""
+allow_compiler_v=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --selftest)
+            run_selftest
+            exit 0
+            ;;
+        --prefix)
+            [ "$#" -ge 2 ] || { echo "next-immutable-rc-tag: --prefix requires a value" >&2; exit 2; }
+            prefix=$2
+            shift 2
+            ;;
+        --prefix=*)
+            prefix=${1#--prefix=}
+            shift
+            ;;
+        --base-version)
+            [ "$#" -ge 2 ] || { echo "next-immutable-rc-tag: --base-version requires a value" >&2; exit 2; }
+            base_version=$2
+            shift 2
+            ;;
+        --base-version=*)
+            base_version=${1#--base-version=}
+            shift
+            ;;
+        --requested)
+            [ "$#" -ge 2 ] || { echo "next-immutable-rc-tag: --requested requires a value" >&2; exit 2; }
+            requested=$2
+            shift 2
+            ;;
+        --requested=*)
+            requested=${1#--requested=}
+            shift
+            ;;
+        --allow-compiler-v)
+            allow_compiler_v=1
+            shift
+            ;;
+        -h|--help)
+            echo "usage: $0 --selftest | --prefix <rc|sdk|tools> --base-version <X.Y.Z> [--requested <tag>] [--allow-compiler-v]"
+            exit 0
+            ;;
+        *)
+            echo "next-immutable-rc-tag: unknown argument '$1'" >&2
+            exit 2
+            ;;
+    esac
+done
+
+[ -n "$prefix" ] && [ -n "$base_version" ] || {
+    echo "next-immutable-rc-tag: --prefix and --base-version are required" >&2
+    exit 2
+}
+
+select_tag "$prefix" "$base_version" "$requested" "$allow_compiler_v"

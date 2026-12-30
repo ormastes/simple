@@ -115,6 +115,22 @@ fn f64_index_write_is_one_raw_typed_call() {
     assert_eq!(count(&mir, |i| matches!(i, MirInst::BoxInt { .. })), 0);
 }
 
+/// Codegen reads the missing `dest` as "the assignment `a[i] = v`" and stops the
+/// program when the writer wrote nothing; an unread `a.set(i, v)` answers false.
+#[test]
+fn only_the_index_assignment_has_no_dest() {
+    let without_dest = |source: &str| {
+        let mir = compile_to_mir(source).unwrap();
+        assert_eq!(calls(&mir, "rt_typed_f64_set"), 1);
+        count(&mir, |i| {
+            matches!(i, MirInst::Call { dest: None, target, .. }
+                if target == &CallTarget::from_name("rt_typed_f64_set"))
+        })
+    };
+    assert_eq!(without_dest("fn test(i: i64, v: f64):\n    var a: [f64] = [1.0]\n    a[i] = v\n"), 1);
+    assert_eq!(without_dest("fn test(i: i64, v: f64):\n    var a: [f64] = [1.0]\n    a.set(i, v)\n"), 0);
+}
+
 #[test]
 fn integer_literal_stored_into_f64_array_is_a_raw_double() {
     let mir = compile_to_mir("fn test():\n    var a: [f64] = [1.0]\n    a[0] = 3\n").unwrap();
@@ -199,11 +215,10 @@ fn f32_array_is_unchanged() {
 
 #[test]
 fn any_value_into_f64_array_is_checked_before_the_raw_store() {
-    // Since 47c15715a15 (PR #16382, todo 1144; pinned by
-    // test/03_system/feature/usage/numeric_array_literals_spec.spl
-    // `mixed_store_numeric`) HIR wraps an `any` written into a `[f64]` in
-    // `rt_float_array_numeric_input`, which converts a numeric value and
-    // traps (exit 70) on anything else. Only that checked f64 reaches the raw
+    // HIR wraps an `any` written into a `[f64]` in
+    // `rt_float_array_numeric_input`, which accepts only runtime float values
+    // and traps (exit 70) on integers behind `any` and all other non-floats
+    // (decided 2026-12-25, Fable). Only that checked f64 reaches the raw
     // store, so the runtime still decides; the boxed generic store is gone.
     let mir = compile_to_mir("fn test(a: [f64], v: any):\n    var b = a\n    b[0] = v\n    b.push(v)\n").unwrap();
     assert_eq!(calls(&mir, "rt_float_array_numeric_input"), 2);
@@ -253,5 +268,34 @@ fn integer_literal_inserted_into_f64_array_is_a_boxed_float() {
             2,
             "lane {lane}"
         );
+    }
+}
+
+/// Joining two lists needs a check only where the argument may be no list, or
+/// may put something else than a float into a list of floats.
+#[test]
+fn concat_is_checked_only_where_the_types_leave_it_open() {
+    for (left, right, checked) in [
+        ("[f64]", "[i64]", 1),
+        ("[f64]", "[text]", 1),
+        ("[f64]", "any", 1),
+        ("[i64]", "any", 1),
+        ("[f64]", "[f64]", 0),
+        ("[i64]", "[i64]", 0),
+    ] {
+        let source = format!("fn join(a: {left}, b: {right}) -> {left}:\n    a.concat(b)\n");
+        let mir = compile_to_mir(&source).unwrap();
+        assert_eq!(calls(&mir, "rt_array_concat_checked"), checked, "{left} {right}");
+        assert_eq!(calls(&mir, "rt_array_concat"), 1 - checked, "{left} {right}");
+    }
+}
+
+#[test]
+fn concat_with_a_known_scalar_is_a_lowering_error() {
+    for argument in ["\"ab\"", "5", "2.5", "true"] {
+        let source = format!("fn join(a: [i64]) -> [i64]:\n    a.concat({argument})\n");
+        let ast = simple_parser::Parser::new(&source).parse().expect("parse failed");
+        let error = crate::hir::lower(&ast).expect_err(argument).to_string();
+        assert!(error.contains("concat expects an array argument"), "{argument}: {error}");
     }
 }

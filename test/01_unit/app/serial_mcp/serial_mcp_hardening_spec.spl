@@ -1,0 +1,38 @@
+"""Wave 20C app-only hardening checks for serial_mcp/tools.spl."""
+
+use std.spec
+use std.io_runtime.{read_file_text}
+use app.serial_mcp.tools.{
+    serial_device_valid, serial_baud_valid, serial_validate_read_bytes,
+    handle_ssh_serial_connect, handle_serial_write, handle_serial_read
+}
+
+describe "serial_mcp tools hardening":
+    it "validates device paths against empty, oversized, and control bytes":
+        expect(serial_device_valid("/dev/ttyUSB0")).to_equal(true)
+        expect(serial_device_valid("")).to_equal(false)
+        expect(serial_device_valid("/dev/ttyUSB0\n")).to_equal(false)
+        expect(serial_device_valid("/dev/ttyUSB0\r")).to_equal(false)
+        expect(serial_device_valid("/dev/ttyUSB0\0")).to_equal(false)
+
+    it "validates baud rates and bounded read sizes":
+        expect(serial_baud_valid(115200)).to_equal(true)
+        expect(serial_baud_valid(0)).to_equal(false)
+        expect(serial_baud_valid(-9600)).to_equal(false)
+        expect(serial_baud_valid(999999999)).to_equal(false)
+        expect(serial_validate_read_bytes(1024).is_ok()).to_equal(true)
+        expect(serial_validate_read_bytes(0).is_err()).to_equal(true)
+        expect(serial_validate_read_bytes(-5).is_err()).to_equal(true)
+        expect(serial_validate_read_bytes(999999999).is_err()).to_equal(true)
+
+    it "rejects negative handles, invalid baud, and oversized read/write requests":
+        expect(handle_ssh_serial_connect("{\"device\":\"/dev/ttyUSB0\",\"baud\":-1,\"user\":\"u\"}")).to_contain("Invalid baud")
+        expect(handle_ssh_serial_connect("{\"device\":\"/dev/ttyUSB0\n\",\"baud\":115200,\"user\":\"u\"}")).to_contain("Invalid device")
+        expect(handle_serial_write("{\"handle\":-1,\"data\":\"hi\"}")).to_contain("Missing or invalid argument: handle")
+        expect(handle_serial_read("{\"handle\":-1,\"max_bytes\":16}")).to_contain("Missing or invalid argument: handle")
+        expect(handle_serial_read("{\"handle\":5,\"max_bytes\":999999999}")).to_contain("Invalid max_bytes")
+
+    it "avoids double JSON escaping and reports bytes_read with byte_len()":
+        val src = read_file_text("src/app/serial_mcp/tools.spl")
+        expect(src.contains("js(escape_json(")).to_equal(false)
+        expect(src).to_contain("data.byte_len()")

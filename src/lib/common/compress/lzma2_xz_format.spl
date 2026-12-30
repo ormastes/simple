@@ -68,6 +68,8 @@ val XZ_CRC64_POLY_REV: u64 = 0xC96C5795D7870F42u64
 val XZ_STREAM_FLAGS_0: u8 = 0x00u8
 # Two 64 KiB LZMA2 chunks can share one XZ block and its properties.
 val XZ_BLOCK_MAX_UNCOMPRESSED: i64 = 131072
+# Upper bound matching zlib/gzip/brotli/deflate decoders (256 MiB).
+val XZ_MAX_DECOMPRESSED_BYTES: i64 = 256 * 1024 * 1024
 val XZ_LZMA2_FILTER_ID: u64 = 0x21u64
 
 struct XzBlockRecord:
@@ -111,6 +113,8 @@ fn _vli_decode(data: [u8], start: i64) -> Result<(u64, i64), CompressionError>:
         if pos >= data.len():
             return Err(CompressionError.TruncatedInput("xz vli"))
         val b = data[pos]
+        if shift == 63u64 and (b & 0xFEu8) != 0u8:
+            return Err(CompressionError.CorruptStream("xz vli too large"))
         value = value | ((b & 0x7Fu8).to_u64() << shift)
         pos = pos + 1
         if (b & 0x80u8) == 0u8:
@@ -334,7 +338,7 @@ fn _parse_block_header(input: [u8], block_start: i64, tier: CompressionSimdTier)
 
 pub fn lzma2_decode_stream(input: [u8]) -> Result<[u8], CompressionError>:
     """Decode one raw stream and require the end marker to consume the input."""
-    val decoded = match lzma2_decode_payload(input, 0):
+    val decoded = match lzma2_decode_payload(input, 0, XZ_MAX_DECOMPRESSED_BYTES):
         case Ok(payload): payload
         case Err(reason): return Err(reason)
     if decoded.1 != input.len():
@@ -343,9 +347,11 @@ pub fn lzma2_decode_stream(input: [u8]) -> Result<[u8], CompressionError>:
 
 # Shared raw LZMA2 reader. The returned offset follows the end marker so
 # callers can enforce either exact stream length or XZ padding and checks.
-fn lzma2_decode_payload(input: [u8], start: i64) -> Result<([u8], i64), CompressionError>:
+fn lzma2_decode_payload(input: [u8], start: i64, max_output: i64) -> Result<([u8], i64), CompressionError>:
     if start < 0:
         return Err(CompressionError.TruncatedInput("lzma2 control"))
+    if max_output < 0:
+        return Err(CompressionError.SizeLimitExceeded(max_output))
     var pos = start
     # Only bytes since the last dictionary reset are valid match sources.
     # Keep completed dictionaries separately so literal contexts also restart.
@@ -370,6 +376,8 @@ fn lzma2_decode_payload(input: [u8], start: i64) -> Result<([u8], i64), Compress
         val chunk = chunk_pair.0
         state = chunk_pair.1
         pos = chunk.body_end
+        if chunk.uncompressed_size > max_output - (completed.len() + out.len()):
+            return Err(CompressionError.SizeLimitExceeded(max_output))
         if chunk.control.resets_dictionary and out.len() > 0:
             for byte in out:
                 completed.push(byte)
@@ -428,7 +436,7 @@ fn lzma2_decode_payload(input: [u8], start: i64) -> Result<([u8], i64), Compress
         return Ok((_xz_append_bytes(completed, out), pos))
     Ok((out, pos))
 
-fn _decode_xz_block(input: [u8], block_start: i64, check_type: u8, tier: CompressionSimdTier) -> Result<XzDecodedBlock, CompressionError>:
+fn _decode_xz_block(input: [u8], block_start: i64, check_type: u8, tier: CompressionSimdTier, max_output: i64 = XZ_MAX_DECOMPRESSED_BYTES) -> Result<XzDecodedBlock, CompressionError>:
     val header_res = _parse_block_header(input, block_start, tier)
     val header = match header_res:
         case Ok(found_header): found_header
@@ -440,15 +448,22 @@ fn _decode_xz_block(input: [u8], block_start: i64, check_type: u8, tier: Compres
     val check_size = match check_size_res:
         case Ok(found_size): found_size
         case Err(reason): return Err(reason)
+    if header.declared_uncompressed_size.is_some():
+        val declared_uncomp = header.declared_uncompressed_size ?? 0
+        if declared_uncomp < 0 or declared_uncomp > max_output:
+            return Err(CompressionError.SizeLimitExceeded(max_output))
     if header.declared_compressed_size.is_some():
-        val declared_payload_end = payload_start + (header.declared_compressed_size ?? 0)
+        val declared_comp = header.declared_compressed_size ?? 0
+        if declared_comp < 0 or declared_comp > input.len() - payload_start:
+            return Err(CompressionError.TruncatedInput("xz block compressed size"))
+        val declared_payload_end = payload_start + declared_comp
         val declared_padded_pos_res = _consume_alignment_zeroes(input, payload_start, declared_payload_end, "xz block padding")
         val declared_padded_pos = match declared_padded_pos_res:
             case Ok(found_pos): found_pos
             case Err(reason): return Err(reason)
-        if declared_padded_pos + check_size > input.len():
+        if check_size > input.len() - declared_padded_pos:
             return Err(CompressionError.TruncatedInput("xz block check"))
-    val decoded_payload = match lzma2_decode_payload(input, payload_start):
+    val decoded_payload = match lzma2_decode_payload(input, payload_start, max_output):
         case Ok(payload): payload
         case Err(reason): return Err(reason)
     val out = decoded_payload.0
@@ -537,7 +552,7 @@ fn _parse_xz_index(input: [u8], index_start: i64, records: [XzBlockRecord], tier
         return Err(CompressionError.ChecksumMismatch("xz index crc32"))
     Ok(pos + 4)
 
-fn _decompress_xz_stream(input: [u8], start: i64, tier: CompressionSimdTier) -> Result<([u8], i64), CompressionError>:
+fn _decompress_xz_stream(input: [u8], start: i64, tier: CompressionSimdTier, max_output: i64 = XZ_MAX_DECOMPRESSED_BYTES) -> Result<([u8], i64), CompressionError>:
     if start < 0 or start + 12 > input.len():
         return Err(CompressionError.TruncatedInput("xz stream"))
     var i = 0
@@ -565,7 +580,8 @@ fn _decompress_xz_stream(input: [u8], start: i64, tier: CompressionSimdTier) -> 
     var decoded: [u8] = []
     var records: [XzBlockRecord] = []
     while pos < input.len() and input[pos] != 0x00u8:
-        val block_res = _decode_xz_block(input, pos, stream_flags_1, tier)
+        val remaining = max_output - decoded.len()
+        val block_res = _decode_xz_block(input, pos, stream_flags_1, tier, remaining)
         val block = match block_res:
             case Ok(found_block): found_block
             case Err(reason): return Err(reason)
@@ -645,7 +661,8 @@ fn _decompress_xz_pure(input: [u8], tier: CompressionSimdTier) -> Result<[u8], C
             if padding % 4 != 0:
                 return Err(CompressionError.CorruptStream("xz stream padding"))
             continue
-        val stream_res = _decompress_xz_stream(input, pos, tier)
+        val remaining = XZ_MAX_DECOMPRESSED_BYTES - out.len()
+        val stream_res = _decompress_xz_stream(input, pos, tier, remaining)
         val (decoded_stream, next_pos) = match stream_res:
             case Ok(found_stream): found_stream
             case Err(reason): return Err(reason)

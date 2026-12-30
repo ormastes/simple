@@ -1,5 +1,6 @@
 /* Exercise the C boot file table through actual EL0 calls, with no disk. */
 #include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+#include "arm64_allow_all_files.h"
 
 extern const unsigned char fs_user_start[], fs_user_end[];
 #define CALL(n) "mov x8, #" #n "\nsvc #0\n"
@@ -76,9 +77,13 @@ void spl_start(void)
             ARM64_VM_USER | ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE)) return;
     rt_arm64_record_user_handoff(0x1000, 0x10ff0, root);
     if (rt_arm64_probe_recorded_user_handoff() != 1) return;
-    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
-        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
-    uint64_t failure = arm64_enter_el0(root, 0x1000, 0x10ff0);
+    uint64_t sctlr_cur;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr_cur));
+    if (!(sctlr_cur & 1ULL)) {
+        __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
+            : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    }
+    uint64_t failure = arm64_enter_user_virtual(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
 #ifndef TEST_OPEN_FLAGS
     if (g_svc_ram_files[0].used || svc_ram_find("/TEMP") != 1) failure = failure ? failure : 9;
 #endif

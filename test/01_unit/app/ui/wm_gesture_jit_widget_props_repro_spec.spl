@@ -1,0 +1,56 @@
+# Reproducer for jit_ui_session_widget_props_read_back_empty_2026-12-23.
+# Spawns tools/web-render-backend/wm_gesture_reply.spl (which has `fn main`)
+# out-of-process under both `jit` and `interpret` so the test runner's
+# interpreter pin cannot mask a JIT-only widget-property regression.
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary, probe_spawn_is_reentrant, PROBE_DEPTH_VAR, PROBE_TIMEOUT_MS, PROBE_MAX_OUTPUT}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV}
+
+fn _restore_env(name: text, previous: text):
+    if previous == "":
+        val _rm = env_remove_process(name)
+    else:
+        env_set(name, previous)
+
+fn _run_gesture_reply(engine: text, frames_path: text) -> (text, text, i64):
+    if probe_spawn_is_reentrant():
+        return ("", "reentrant engine probe refused", -1)
+    val binary = simple_binary()
+    val prev_record = env_get(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV) ?? ""
+    val prev_exec = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+    val prev_rt = env_get("SIMPLE_RUNTIME_MODE") ?? ""
+    env_set("SIMPLE_EXECUTION_MODE", engine)
+    env_set("SIMPLE_RUNTIME_MODE", engine)
+    env_set(PROBE_DEPTH_VAR, "1")
+    val result = process_run_bounded(binary, ["run", "tools/web-render-backend/wm_gesture_reply.spl", frames_path], PROBE_TIMEOUT_MS, PROBE_MAX_OUTPUT)
+    _restore_env(PROBE_DEPTH_VAR, "")
+    _restore_env("SIMPLE_EXECUTION_MODE", prev_exec)
+    _restore_env("SIMPLE_RUNTIME_MODE", prev_rt)
+    _restore_env(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, prev_record)
+    result
+
+fn _count_geometry_frames(stdout: text) -> i64:
+    var count = 0
+    for line in stdout.split("\n"):
+        if line.starts_with("FRAME ") and line.contains("window_geometry"):
+            count = count + 1
+    count
+
+describe "ui.web session widget properties under out-of-process JIT":
+    it "retains x, y, width, height after drag_begin, pointer_move, and pointer_up in both jit and interpret":
+        val frames_path = "build/tmp_wm_gesture_jit_repro_{getpid()}.jsonl"
+        val begin_frame = "{\"t\":\"window_gesture\",\"v\":1,\"s\":\"proof\",\"seq\":null,\"payload\":{\"kind\":\"drag_begin\",\"gesture\":1,\"window_id_hint\":\"win1\",\"source\":\"native_event\",\"direction\":\"\",\"x\":100,\"y\":70,\"buttons\":1,\"win_x\":50,\"win_y\":60,\"win_w\":320,\"win_h\":220,\"width\":1200,\"height\":800}}"
+        val move_frame = "{\"t\":\"window_gesture\",\"v\":1,\"s\":\"proof\",\"seq\":null,\"payload\":{\"kind\":\"pointer_move\",\"gesture\":1,\"x\":136,\"y\":96,\"buttons\":1,\"width\":1200,\"height\":800}}"
+        val up_frame = "{\"t\":\"window_gesture\",\"v\":1,\"s\":\"proof\",\"seq\":null,\"payload\":{\"kind\":\"pointer_up\",\"gesture\":1,\"x\":136,\"y\":96,\"buttons\":0,\"width\":1200,\"height\":800}}"
+        val _wrote = file_write(frames_path, "{begin_frame}\n{move_frame}\n{up_frame}\n")
+        val jit_res = _run_gesture_reply("jit", frames_path)
+        val interp_res = _run_gesture_reply("interpret", frames_path)
+        val _deleted = file_delete(frames_path)
+        expect(jit_res.2).to_equal(0)
+        expect(jit_res.1.contains("[jit-fallback]")).to_equal(false)
+        expect(_count_geometry_frames(jit_res.0)).to_equal(3)
+        expect(jit_res.0).to_contain("SESSION 86 86 320 220")
+        expect(interp_res.2).to_equal(0)
+        expect(_count_geometry_frames(interp_res.0)).to_equal(3)
+        expect(interp_res.0).to_contain("SESSION 86 86 320 220")

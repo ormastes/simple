@@ -6,7 +6,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 - Date: 2026-08-31
 - Severity: high (blocks every bootstrap redeploy attempted from the shared tree)
-- Status: OPEN (procedure workaround: bootstrap from a clean detached worktree)
+- Status: verification_pending (2026-12-23; before: OPEN, procedure workaround: bootstrap from a clean detached worktree)
 
 ## Symptom
 

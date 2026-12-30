@@ -99,13 +99,10 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_cache_host_publish_noreplace_v1", "see rt_cache_host_open_cas_kind_v1"),
     ("rt_cache_host_publish_retained_noreplace_v2", "see rt_cache_host_open_cas_kind_v1"),
     ("rt_cache_host_quarantine_v1", "see rt_cache_host_open_cas_kind_v1"),
-    ("rt_fd_stat_snapshot_v1", "raw out-pointer fstat snapshot; JIT-native only"),
     ("rt_file_apply_under_root_mode_tagged_v1", "under-root file mode helper; JIT links natively, no interpreter handler yet"),
     ("rt_linux_group_cancel_v1", "Linux process-group owner (runtime_linux_group_owner_impl.h); no interpreter bridge for the family"),
     ("rt_linux_group_parent_release_v1", "see rt_linux_group_cancel_v1"),
     ("rt_linux_group_stream_release_inherited_v2", "see rt_linux_group_cancel_v1"),
-    ("rt_path_extension", "file_io/path.rs export; the interpreter registers the other rt_path_* helpers, not these two"),
-    ("rt_path_filename", "see rt_path_extension"),
     ("rt_process_run_bounded_admitted_tuple_v1", "raw (ptr, len) + tuple-pointer process ABI; JIT-native only"),
     ("rt_process_run_bounded_environment_tuple_v1", "see rt_process_run_bounded_admitted_tuple_v1"),
     ("rt_process_run_bounded_observed_tuple_v1", "see rt_process_run_bounded_admitted_tuple_v1"),
@@ -122,8 +119,12 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_atomic_bool_fetch_not", "see rt_atomic_bool_fetch_and"),
     ("rt_atomic_bool_fetch_or", "see rt_atomic_bool_fetch_and"),
     ("rt_bdd_clear_state", "BDD runner externs; the interpreter runs the pure-Simple spec runner instead"),
+    ("rt_bdd_describe_end", "declared and called only in the helper text the test runner prepends to a spec it compiles natively (spipe_inline_helpers); see rt_bdd_clear_state"),
+    ("rt_bdd_describe_start_rv", "see rt_bdd_describe_end"),
     ("rt_bdd_expect_truthy", "see rt_bdd_clear_state"),
     ("rt_bdd_format_results", "see rt_bdd_clear_state"),
+    ("rt_bdd_it_end", "see rt_bdd_describe_end"),
+    ("rt_bdd_it_start_rv", "see rt_bdd_describe_end"),
     ("rt_cli_run_brief", "cli.rs registers many rt_cli_run_* subcommand bridges, but not brief/fix/lex"),
     ("rt_cli_run_fix", "see rt_cli_run_brief"),
     ("rt_cli_run_lex", "see rt_cli_run_brief"),
@@ -154,7 +155,6 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_log_set_global_level", "see rt_log_clear_scope_levels"),
     ("rt_log_set_scope_level", "see rt_log_clear_scope_levels"),
     ("rt_madvise", "page advice; memory.rs registers mmap/munmap/mprotect/page_size but not madvise"),
-    ("rt_math_hypot", "math.rs lacks hypot"),
     ("rt_path_parent", "path helper; interp exposes rt_path_* subset without parent"),
     ("rt_print_value", "MIR-lowering print builtins; the interpreter implements print/println natively and registers rt_print and rt_print_err only"),
     ("rt_println", "see rt_print_value"),
@@ -177,6 +177,7 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_tls_server_accept", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_close_connection", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_create", "see rt_tls_get_cipher_suite"),
+    ("rt_tls_server_create_on", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_read_checked", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_shutdown", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_write", "see rt_tls_get_cipher_suite"),
@@ -435,14 +436,19 @@ fn dispatch_registers_c3a_tls13_ed25519_and_simd_row_family() {
 #[cfg(unix)]
 #[test]
 fn posix_abi_serves_path_identity_externs() {
-    for name in ["malloc", "free", "realpath", "readlink", "open", "read", "pread", "write", "close", "fsync"] {
+    for name in [
+        "malloc", "free", "realpath", "readlink", "open", "read", "pread", "write", "close", "fsync", "umask",
+    ] {
         assert!(super::posix_abi::is_supported_name(name), "{name} not served by posix_abi");
     }
     // retained_file_abi.spl's Linux branch declares statx/openat/geteuid;
-    // linux_machine_policy_abi_v1.spl's Linux branch declares the rest.
+    // linux_machine_policy_abi_v1.spl's Linux branch declares the id/fs/ioctl
+    // externs; host_identity_store_abi_v1.spl and
+    // linux_protected_storage_abi_v1.spl declare mkdirat/fchmod/linkat/
+    // renameat/unlinkat/flock.
     for name in [
-        "statx", "openat", "geteuid", "getuid", "getgid", "getegid", "gettid", "getpid", "readlinkat", "fstatfs",
-        "ioctl", "sysconf",
+        "statx", "openat", "geteuid", "getuid", "getgid", "getegid", "setuid", "setgid", "gettid", "getpid", "readlinkat", "fstatfs",
+        "ioctl", "sysconf", "mkdirat", "fchmod", "linkat", "renameat", "unlinkat", "flock",
     ] {
         assert_eq!(
             super::posix_abi::is_supported_name(name),
@@ -450,11 +456,13 @@ fn posix_abi_serves_path_identity_externs() {
             "{name} must be served by posix_abi on Linux only"
         );
     }
-    assert_eq!(
-        super::posix_abi::is_supported_name("_NSGetExecutablePath"),
-        cfg!(target_os = "macos"),
-        "_NSGetExecutablePath must be served by posix_abi on macOS only"
-    );
+    for name in ["_NSGetExecutablePath", "proc_listallpids", "proc_pidinfo"] {
+        assert_eq!(
+            super::posix_abi::is_supported_name(name),
+            cfg!(target_os = "macos"),
+            "{name} must be served by posix_abi on macOS only"
+        );
+    }
     let expected_host_owner = if cfg!(any(target_os = "macos", target_os = "freebsd")) {
         Some("__error")
     } else if cfg!(target_os = "linux") {

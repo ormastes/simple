@@ -3,10 +3,10 @@
 # contracts for named targets. Unknown or malformed evidence never permits reuse.
 
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_atomic_write, file_copy, file_delete, file_hash_sha256, file_size_raw}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
-use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
-use std.nogc_sync_mut.io_runtime.{file_rename}
+use std.nogc_async_mut.io.file_ops.{file_exists, file_read, file_atomic_write, file_copy, file_delete, file_hash_sha256, file_size_raw}
+use std.nogc_async_mut.io.dir_ops.{dir_create_all}
+use std.nogc_async_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io_runtime.{file_rename}
 
 val DEPENDENCY_MANIFEST_SCHEMA_V1 = "simple-target-dependency-manifest-v1"
 val DEPENDENCY_MANIFEST_SCHEMA_V2 = "simple-target-dependency-manifest-v2"
@@ -96,7 +96,9 @@ fn declared_dependency_identity_valid(identity: text) -> bool:
 
 fn declared_path_valid(path: text) -> bool:
     path.len() > 0 and not path.starts_with("/") and not path.contains("..") and
-        not path.contains("|") and not path.contains("\n") and
+        not path.contains("\\") and not path.contains("|") and
+        not path.contains("\n") and not path.contains("\r") and
+        not path.contains("\x00") and
         (path.starts_with("build/") or path.starts_with("src/") or
          path.starts_with("lib/") or
          path.starts_with("test/") or path.starts_with("bin/release/") or
@@ -159,44 +161,28 @@ fn _contains_text(values: [text], value: text) -> bool:
     false
 
 fn _sorted_dependency_inputs(values: [DependencyArtifactInputV1]) -> [DependencyArtifactInputV1]:
-    var out: [DependencyArtifactInputV1] = []
-    var i = 0
-    while i < values.len():
-        val value = values[i]
-        var pos = 0
-        while pos < out.len() and out[pos].producer_target < value.producer_target:
-            pos = pos + 1
-        var next: [DependencyArtifactInputV1] = []
-        var j = 0
-        while j < out.len():
-            if j == pos:
-                next.push(value)
-            next.push(out[j])
-            j = j + 1
-        if pos == out.len():
-            next.push(value)
-        out = next
+    var out = values
+    var i = 1
+    while i < out.len():
+        val value = out[i]
+        var j = i
+        while j > 0 and out[j - 1].producer_target > value.producer_target:
+            out[j] = out[j - 1]
+            j = j - 1
+        out[j] = value
         i = i + 1
     out
 
 fn _sorted_closure_inputs(values: [ImportedClosureInputV1]) -> [ImportedClosureInputV1]:
-    var out: [ImportedClosureInputV1] = []
-    var i = 0
-    while i < values.len():
-        val value = values[i]
-        var pos = 0
-        while pos < out.len() and out[pos].path < value.path:
-            pos = pos + 1
-        var next: [ImportedClosureInputV1] = []
-        var j = 0
-        while j < out.len():
-            if j == pos:
-                next.push(value)
-            next.push(out[j])
-            j = j + 1
-        if pos == out.len():
-            next.push(value)
-        out = next
+    var out = values
+    var i = 1
+    while i < out.len():
+        val value = out[i]
+        var j = i
+        while j > 0 and out[j - 1].path > value.path:
+            out[j] = out[j - 1]
+            j = j - 1
+        out[j] = value
         i = i + 1
     out
 
@@ -270,13 +256,17 @@ fn dependency_manifest_ordered_text_v2(consumer_target: text, inputs: [Dependenc
 fn _dependency_manifest_validate_items(
     repo_root: text, consumer_target: text, ordered: [DependencyArtifactInputV1]
 ) -> text:
-    if consumer_target.trim().len() == 0 or consumer_target.contains("|") or consumer_target.contains("\n"):
+    if consumer_target.trim().len() == 0 or consumer_target.contains("|") or
+            consumer_target.contains("\n") or consumer_target.contains("\r") or
+            consumer_target.contains("\x00"):
         return "target-receipt-error: invalid-consumer-target"
     var seen: [text] = []
     var i = 0
     while i < ordered.len():
         val item = ordered[i]
-        if item.producer_target.trim().len() == 0 or item.producer_target.contains("|"):
+        if item.producer_target.trim().len() == 0 or item.producer_target.contains("|") or
+                item.producer_target.contains("\n") or item.producer_target.contains("\r") or
+                item.producer_target.contains("\x00"):
             return "target-receipt-error: invalid-dependency-target"
         if _contains_text(seen, item.producer_target):
             return "target-receipt-error: duplicate-dependency: " + item.producer_target

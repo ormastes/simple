@@ -306,52 +306,45 @@ impl ManifestParser:
         Fields are colon-delimited. The path field must not contain colons.
         On malformed input the platform field will be 'PARSE_ERROR'.
         """
-        var platform = ""
-        var tier = ""
-        var path = ""
-        var size_bytes: i64 = 0
-        var is_default = false
-        var pos = 0
-        var field = 0
-        var seg = ""
-        var len = line.len()
-        while pos <= len:
-            var ch = ""
-            if pos < len:
-                ch = line.char_at(pos)
-            if ch == ":" or pos == len:
-                if field == 0:
-                    platform = seg
-                elif field == 1:
-                    tier = seg
-                elif field == 2:
-                    path = seg
-                elif field == 3:
-                    size_bytes = seg.to_i64()
-                elif field == 4:
-                    is_default = seg == "true"
-                seg = ""
-                field = field + 1
-            else:
-                seg = seg + ch
-            pos = pos + 1
-        if platform == "":
-            platform = "PARSE_ERROR"
+        if line.byte_len() > 4096 or line.contains("\r") or line.contains("\n") or line.contains("\0"):
+            return VariantEntry.create("PARSE_ERROR", "", "", 0, false)
+        val parts = line.split(":")
+        if parts.len() != 5:
+            return VariantEntry.create("PARSE_ERROR", "", "", 0, false)
+        val platform = parts[0]
+        val tier = parts[1]
+        val path = parts[2]
+        val size_str = parts[3]
+        val default_str = parts[4]
+        if platform == "" or tier == "" or path == "" or path.contains(".."):
+            return VariantEntry.create("PARSE_ERROR", "", "", 0, false)
+        if default_str != "true" and default_str != "false":
+            return VariantEntry.create("PARSE_ERROR", "", "", 0, false)
+        if size_str.byte_len() == 0:
+            return VariantEntry.create("PARSE_ERROR", "", "", 0, false)
+        var si: i64 = 0
+        while si < size_str.byte_len():
+            val b = size_str.byte_at(si)
+            if b < 48 or b > 57:
+                return VariantEntry.create("PARSE_ERROR", "", "", 0, false)
+            si = si + 1
+        val size_bytes = size_str.to_i64()
+        if size_bytes < 0:
+            return VariantEntry.create("PARSE_ERROR", "", "", 0, false)
+        val is_default = default_str == "true"
         VariantEntry.create(platform, tier, path, size_bytes, is_default)
 
     static fn validate_entry(line: text) -> text:
         """Returns '' if line is a valid entry, or an error description if not."""
-        var colon_count = 0
-        var pos = 0
-        var len = line.len()
-        while pos < len:
-            if line.char_at(pos) == ":":
-                colon_count = colon_count + 1
-            pos = pos + 1
-        if colon_count != 4:
-            "expected 4 colons (platform:tier:path:size:default), found " + colon_count.to_text()
-        else:
-            ""
+        if line.byte_len() > 4096 or line.contains("\r") or line.contains("\n") or line.contains("\0"):
+            return "line exceeds limit or contains control characters"
+        val parts = line.split(":")
+        if parts.len() != 5:
+            return "expected 4 colons (platform:tier:path:size:default), found " + (parts.len() - 1).to_text()
+        val parsed = ManifestParser.parse_entry(line)
+        if parsed.platform == "PARSE_ERROR":
+            return "invalid manifest entry fields"
+        ""
 
 # ============================================================================
 # VariantSelector — picks best variant from a manifest (AC-8/AC-9)
@@ -383,7 +376,7 @@ impl VariantSelector:
             best_tier = "scalar"
         if best_path == "":
             best_path = manifest.default_path()
-            best_tier = "default"
+            best_tier = if best_path != "": "default" else: ""
         VariantSelector(
             platform: platform,
             preferred_tier: preferred_tier,

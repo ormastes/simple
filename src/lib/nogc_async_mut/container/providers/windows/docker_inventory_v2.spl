@@ -36,7 +36,7 @@ pub struct WindowsManagedInventoryV2:
 
 # Accept one ordinary CLI line terminator, never arbitrary surrounding space.
 fn inventory_line_v2(output: text, max_output_bytes: i64) -> Result<text, text>:
-    if max_output_bytes <= 0 or max_output_bytes > 1048576 or output.len() > max_output_bytes:
+    if max_output_bytes <= 0 or max_output_bytes > 1048576 or output.byte_len() > max_output_bytes:
         return Err("docker-inventory-output-bound")
     var line = output
     if line.ends_with("\r\n"): line = line.substring(0, line.byte_len() - 2)
@@ -47,7 +47,7 @@ fn inventory_line_v2(output: text, max_output_bytes: i64) -> Result<text, text>:
 
 # Synthetic decoding seam; parsing text does not prove a live inventory.
 pub fn windows_docker_inventory_ids_decode_v2(output: text, max_output_bytes: i64) -> Result<[text], text>:
-    if max_output_bytes <= 0 or max_output_bytes > 1048576 or output.len() > max_output_bytes:
+    if max_output_bytes <= 0 or max_output_bytes > 1048576 or output.byte_len() > max_output_bytes:
         return Err("docker-inventory-output-bound")
     if output == "": return Ok([])
     val normalized = output.replace("\r\n", "\n")
@@ -60,10 +60,12 @@ pub fn windows_docker_inventory_ids_decode_v2(output: text, max_output_bytes: i6
     if rows.len() > WINDOWS_DOCKER_INVENTORY_MAX_ENTRIES_V2:
         return Err("docker-inventory-entry-bound")
     var ids: [text] = []
+    var seen_ids: Dict<text, bool> = {}
     for row in rows:
         if not windows_docker_id_v1(row): return Err("docker-inventory-full-native-id-required")
-        if ids.contains(row): return Err("docker-inventory-duplicate-native-id")
-        ids = ids.push(row)
+        if seen_ids.contains_key(row): return Err("docker-inventory-duplicate-native-id")
+        seen_ids[row] = true
+        ids.push(row)
     Ok(ids)
 
 # Canonical positive decimal only; overflow is rejected before multiplication.
@@ -81,7 +83,7 @@ fn inventory_positive_v2(source: text, maximum: i64) -> Result<i64, text>:
 
 fn inventory_incarnation_v2(value: text) -> bool:
     val prefix = "windows-service-incarnation-v1:"
-    if value.len() != prefix.byte_len() + 64 or not value.starts_with(prefix): return false
+    if value.byte_len() != prefix.byte_len() + 64 or not value.starts_with(prefix): return false
     val suffix = value.substring(prefix.byte_len(), value.byte_len())
     windows_docker_id_v1(suffix) and suffix != "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -161,7 +163,7 @@ fn inventory_capture_v2(policy: WindowsDockerPolicyV1, args: [text],
         ["--host", policy.endpoint] + args, environment, timeout, policy.max_output_bytes)?
     val after = time_sample_monotonic_nanos_or_failure()
     if after < before or after >= deadline_nanos: return Err("docker-inventory-total-budget-exhausted")
-    if result.limit_exceeded or result.stdout.len() > policy.max_output_bytes or result.stderr.len() > policy.max_output_bytes:
+    if result.limit_exceeded or result.stdout.byte_len() > policy.max_output_bytes or result.stderr.byte_len() > policy.max_output_bytes:
         return Err("docker-inventory-capture-limit")
     if result.exit_code != 0: return Err("docker-inventory-command-failed")
     Ok(result.stdout)
@@ -196,8 +198,11 @@ pub fn windows_docker_managed_inventory_v2(policy: WindowsDockerPolicyV1,
     # the surviving subset when a listed container disappears during inspection.
     val final_ids = inventory_list_v2(policy, started, deadline)?
     if ids.len() != final_ids.len(): return Err("docker-inventory-membership-changed")
+    var final_set: Dict<text, bool> = {}
+    for id in final_ids:
+        final_set[id] = true
     for id in ids:
-        if not final_ids.contains(id): return Err("docker-inventory-membership-changed")
+        if not final_set.contains_key(id): return Err("docker-inventory-membership-changed")
     val final_engine = inventory_capture_v2(policy, ["info", "--format", WINDOWS_DOCKER_INFO_FORMAT_V1], started, deadline)?
     if inventory_line_v2(final_engine, policy.max_output_bytes)? != expected_engine:
         return Err("docker-inventory-live-engine-identity-changed")

@@ -54,6 +54,7 @@ by `== nil`. A local bound by `if val` has type `T` and is unaffected.
 Not changed: a method call on a `T?` receiver (`t.k_plus(1)` after a nil
 check). That already fails closed with the MIR error `unresolved method call`
 (measured on Stage 2). It is not a silent misread.
+(2026-12-23: no longer true for a class; see `native_optional_class_local_method_gets_option_box_2026-12-23`.)
 
 ## Evidence
 - Red, Stage 2 p2shard-17 (`S/r27/stage2-simple`), entry-closure

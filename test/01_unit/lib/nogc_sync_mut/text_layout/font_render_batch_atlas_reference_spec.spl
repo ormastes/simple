@@ -1,0 +1,42 @@
+"""
+# FontRenderBatch carries the atlas holder by reference
+
+Under native codegen, reading an array field such as
+`self.atlas_live.pixels` copies the whole array, even when the read goes
+straight into a struct literal. When `FontRenderBatch` held `atlas_pixels: [u32]`,
+the SimpleOS x86_64 desktop boot copied the 1M-pixel glyph atlas 12 times
+(about 100 MB): 6 in `Engine2D._draw_font_batch_staged` and 6 in the
+`FontRenderBatch(...)` literals of `FontRenderer._stage_text_active`
+(doc/08_tracking/bug/2026-11-24_native_struct_array_field_read_leaks_copy.md).
+The batch now holds the `FontAtlasPixels` holder, so the producer's live atlas and
+the batch's atlas are the same object.
+"""
+use std.spec.step
+use std.spipe.*
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderBatch, FontAtlasPixels, FontExecutionPolicy, font_atlas_pixel_count}
+
+fn _batch_over(holder: FontAtlasPixels) -> FontRenderBatch:
+    FontRenderBatch(program_version: 1, font_identity: "ref-test", face_generation: 1, valid: true,
+        atlas_width: 2, atlas_height: 1, atlas: holder, quads: [], atlas_generation: 1, dirty_rects: [],
+        atlas_owner_generation: -1, atlas_owner_sequence: -1,
+        render_config_identity: "coverage8;hint=none;subpixel=none",
+        transform_identity: "uniform-scale;translate-late", execution_target: "auto",
+        execution_policy: FontExecutionPolicy.Suggested)
+
+describe "FontRenderBatch atlas reference":
+    it "shares the holder it was built from":
+        # @req: REQ-SSPEC-UNIT
+        step("a batch built over a holder sees a later write to that holder")
+        val holder = FontAtlasPixels(pixels: [1u32, 2u32])
+        val batch = _batch_over(holder)
+        expect(font_atlas_pixel_count(batch.atlas)).to_equal(2)
+        holder.pixels = [7u32, 8u32, 9u32]
+        expect(font_atlas_pixel_count(batch.atlas)).to_equal(3)
+        expect(batch.atlas.pixels[2]).to_equal(9u32)
+
+    it "is empty when the holder has no pixels":
+        # @req: REQ-SSPEC-UNIT
+        step("is_empty reads the holder's count")
+        val batch = _batch_over(FontAtlasPixels(pixels: []))
+        expect(batch.is_empty()).to_equal(true)
+

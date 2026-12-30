@@ -1,6 +1,6 @@
 # native-build: SIMPLE_HIR_CACHE=0 disables HIR sharding, so the positional route refuses to start
 
-- **Status: wait-verify
+**Status:** closed 2026-12-23: the compiled rc.78 native-build refuses SIMPLE_HIR_CACHE=0 and names the way on. Proof: `doc/08_tracking/evidence/rel100_c21f_stage4_rows_2026-12-23.md`. The notes below are history.
 - **Found:** 2026-11-09, Windows, `stage2_new4.exe native-build src/app/mcp/main.spl` with `SIMPLE_HIR_CACHE=0`.
 
 ## Observed

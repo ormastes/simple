@@ -1,0 +1,329 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+# @cover src/runtime/runtime_native.c
+# @tag: unit, compiler, mir, runtime
+"""
+# `SIMPLE_TEXT_INDEX_CHAR` default-ON MIR/LLVM/C-runtime switch and rollback verification
+
+Bug: `text_index_char_compiler_codegen_switch_held_2026-11-03` (Decision 2026-12-23 Steps 1-4).
+
+Verifies:
+1. Default / unset / `1` / `true` / `on` `SIMPLE_TEXT_INDEX_CHAR` switches `s[i]`
+   on `text` to `rt_string_index_char` yielding `MirTypeKind.Char` (`TAG_SPECIAL`
+   `RT_CHAR` box), lowers `.ord()`, `.to_digit()`, `== '7'`, and negative indexing
+   `s[-1]` with 0 HIR/MIR errors, and compiles + executes natively via `MirToLlvm`
+   + `clang` + C runtime (`src/runtime/runtime_native.c`) for ASCII and multi-byte
+   UTF-8 (`"7aé!"`).
+2. Explicit `SIMPLE_TEXT_INDEX_CHAR=0` (`false`/`off`) cleanly rolls back to the
+   legacy `rt_index_get` + `MirTypeKind.Opaque("str")` lowering.
+3. Audited compiler lexer/parser/interpreter/HIR/backend helpers stay free of raw
+   byte-indexing `text[i]` hazards under default-ON `text[i] -> char` and
+   `SIMPLE_CHAR_INT_CONTEXT=error`.
+"""
+
+use std.spec.{describe, context, it, expect}
+use std.io_runtime.{file_read, file_write, file_exists, dir_create_all, process_run_timeout, getpid, time_now_unix_micros, host_arch}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.{mir_text_index_char_enabled}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.entry_point.{generate_entry_point_ir}
+use compiler.backend.runtime_compiler.{compile_runtime_objects}
+
+fn host_codegen_target() -> CodegenTarget:
+    val arch = host_arch()
+    if arch == "aarch64" or arch == "arm64":
+        CodegenTarget.AArch64
+    else:
+        CodegenTarget.X86_64
+
+struct EnvSwitchMirReport:
+    hir_error_count: i64
+    mir_error_count: i64
+    callees: [text]
+    has_char_local: bool
+    llvm_ir: text
+
+fn lower_with_text_index_switch(src: text, switch_val: text) -> EnvSwitchMirReport:
+    val prev_sw = env_get("SIMPLE_TEXT_INDEX_CHAR")
+    val prev_ci = env_get("SIMPLE_CHAR_INT_CONTEXT")
+    val _a = env_set("SIMPLE_TEXT_INDEX_CHAR", switch_val)
+    val _b = env_set("SIMPLE_CHAR_INT_CONTEXT", "error")
+
+    val parsed = parse_full_frontend(src, "testdata/env_char_switch.spl", "env_char_switch", Logger(level: 0))
+    var hl = HirLowering.with_filename("testdata/env_char_switch.spl")
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir, [])
+    var tr = MirToLlvm.create("env_char_switch", host_codegen_target(), None)
+    val ir = tr.translate_module_with_entry(mir, true)
+
+    val _ra = env_set("SIMPLE_TEXT_INDEX_CHAR", prev_sw)
+    val _rb = env_set("SIMPLE_CHAR_INT_CONTEXT", prev_ci)
+
+    var callees: [text] = []
+    var has_char_local = false
+    for func in mir.functions.values():
+        for l in func.locals:
+            match l.type_.kind:
+                case MirTypeKind.Char:
+                    has_char_local = true
+                case _: ()
+        for blk in func.blocks:
+            for inst in blk.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, func_op, _):
+                        match func_op.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: ()
+                    case _: ()
+    EnvSwitchMirReport(
+        hir_error_count: hl.errors.len(),
+        mir_error_count: ml.errors.len(),
+        callees: callees,
+        has_char_local: has_char_local,
+        llvm_ir: ir
+    )
+
+describe "SIMPLE_TEXT_INDEX_CHAR default-ON MIR/LLVM/C-runtime switch":
+    context "gate flag default-ON and explicit rollback":
+        it "defaults to true when unset or 1/true/on and disables on 0/false/off":
+            val prev = env_get("SIMPLE_TEXT_INDEX_CHAR")
+            val _s0 = env_set("SIMPLE_TEXT_INDEX_CHAR", "")
+            expect(mir_text_index_char_enabled()).to_equal(true)
+            val _s1 = env_set("SIMPLE_TEXT_INDEX_CHAR", "1")
+            expect(mir_text_index_char_enabled()).to_equal(true)
+            val _s2 = env_set("SIMPLE_TEXT_INDEX_CHAR", "true")
+            expect(mir_text_index_char_enabled()).to_equal(true)
+            val _s3 = env_set("SIMPLE_TEXT_INDEX_CHAR", "on")
+            expect(mir_text_index_char_enabled()).to_equal(true)
+            val _s4 = env_set("SIMPLE_TEXT_INDEX_CHAR", "0")
+            expect(mir_text_index_char_enabled()).to_equal(false)
+            val _s5 = env_set("SIMPLE_TEXT_INDEX_CHAR", "false")
+            expect(mir_text_index_char_enabled()).to_equal(false)
+            val _s6 = env_set("SIMPLE_TEXT_INDEX_CHAR", "off")
+            expect(mir_text_index_char_enabled()).to_equal(false)
+            val _sr = env_set("SIMPLE_TEXT_INDEX_CHAR", prev)
+
+        it "emits rt_string_index_char by default when unset and rolls back to rt_index_get on 0":
+            val src = "fn read_ch(s: text, i: i64) -> i64:\n    s[i].ord()\n\nfn main() -> i64:\n    read_ch(\"7a\", 0)\n"
+            val rep_default = lower_with_text_index_switch(src, "")
+            expect(rep_default.hir_error_count).to_equal(0)
+            expect(rep_default.mir_error_count).to_equal(0)
+            expect(rep_default.callees.contains("rt_string_index_char")).to_equal(true)
+            expect(rep_default.callees.contains("rt_index_get")).to_equal(false)
+            expect(rep_default.has_char_local).to_equal(true)
+
+            val rep_off = lower_with_text_index_switch(src, "0")
+            expect(rep_off.hir_error_count).to_equal(0)
+            expect(rep_off.mir_error_count).to_equal(0)
+            expect(rep_off.callees.contains("rt_index_get")).to_equal(true)
+            expect(rep_off.callees.contains("rt_string_index_char")).to_equal(false)
+
+    context "default-ON MIR/LLVM lowering and native C-runtime execution":
+        it "emits rt_string_index_char + MirTypeKind.Char and executes ASCII/UTF-8/negative indexing natively":
+            val native_src = """
+fn check_text_index_char(c_code: i64) -> i64:
+    val e_str = c_code.chr()
+    val sample = "7a" + e_str + "!"
+    val c0 = sample[0]
+    val c1 = sample[1]
+    val c2 = sample[2]
+    val clast = sample[-1]
+    if c0 != '7':
+        return 10
+    if c0.ord() != 55:
+        return 11
+    if c1.ord() != 97:
+        return 12
+    if c2.ord() != 233:
+        return 13
+    if clast.ord() != 33:
+        return 14
+    val d0 = c0.to_digit() ?? -1
+    val d1 = c1.to_digit() ?? -1
+    if d0 != 7:
+        return 15
+    if d1 != -1:
+        return 16
+    0
+
+fn main() -> i64:
+    val code = check_text_index_char(233)
+    print "status={code}"
+    code
+"""
+            val rep_on = lower_with_text_index_switch(native_src, "")
+            expect(rep_on.hir_error_count).to_equal(0)
+            expect(rep_on.mir_error_count).to_equal(0)
+            expect(rep_on.callees.contains("rt_string_index_char")).to_equal(true)
+            expect(rep_on.callees.contains("rt_index_get")).to_equal(false)
+            expect(rep_on.has_char_local).to_equal(true)
+            expect(rep_on.llvm_ir).to_contain("@rt_string_index_char(")
+
+            val clang_bin = if file_exists("/usr/lib/llvm-18/bin/clang"): "/usr/lib/llvm-18/bin/clang" else: "clang"
+            val rt_objs_res = compile_runtime_objects(false, 2, false, clang_bin)
+            expect(rt_objs_res.is_ok()).to_equal(true)
+            val rt_objs = rt_objs_res.unwrap()
+
+            val work_dir = "build/test/text_index_char_switch_{getpid()}_{time_now_unix_micros()}"
+            expect(dir_create_all(work_dir)).to_equal(true)
+            val ll_path = work_dir + "/probe.ll"
+            val entry_ll_path = work_dir + "/entry.ll"
+            val bin_path = work_dir + "/probe"
+            expect(file_write(ll_path, rep_on.llvm_ir)).to_equal(true)
+            expect(file_write(entry_ll_path, generate_entry_point_ir("env_char_switch"))).to_equal(true)
+
+            var link_args: [text] = ["-O1", "-Wno-override-module", ll_path, entry_ll_path]
+            for obj in rt_objs:
+                link_args.push(obj)
+            link_args.push("-Wl,--allow-multiple-definition")
+            link_args.push("-lm")
+            link_args.push("-lpthread")
+            link_args.push("-ldl")
+            link_args.push("-o")
+            link_args.push(bin_path)
+
+            val (_cout, cerr, ccode) = process_run_timeout(clang_bin, link_args, 120000)
+            if ccode != 0:
+                print "clang link stderr: {cerr}"
+            expect(ccode).to_equal(0)
+
+            val (nout, _nerr, ncode) = process_run_timeout("./" + bin_path, [], 30000)
+            expect(ncode).to_equal(0)
+            expect(nout).to_contain("status=0")
+
+    context "audited 10.frontend byte_at/char_code_at conversions":
+        it "keeps audited 10.frontend lexer/parser/interpreter files free of raw text[i] byte comparisons":
+            val p_expr = file_read("src/compiler/10.frontend/parser_types_expr.spl")
+            expect(p_expr).to_contain("value.byte_at(i)")
+
+            val f_bridge = file_read("src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl")
+            expect(f_bridge).to_contain("s.byte_at(i)")
+
+            val p_asm = file_read("src/compiler/10.frontend/core/parser_asm.spl")
+            expect(p_asm).to_contain("txt.byte_at(i)")
+
+            val p_decls = file_read("src/compiler/10.frontend/core/parser_decls_types.spl")
+            expect(p_decls).to_contain("type_name.byte_at(bi)")
+
+            val t_inf = file_read("src/compiler/10.frontend/core/type_inference.spl")
+            expect(t_inf).to_contain("literal_value.byte_at(i)")
+
+            val core_types = file_read("src/compiler/10.frontend/core/types.spl")
+            expect(core_types).to_contain("value.byte_at(i)")
+            expect(core_types).to_contain("type_name.byte_at(bi)")
+
+            val doc_gen = file_read("src/compiler/10.frontend/parser/doc_gen.spl")
+            expect(doc_gen).to_contain("s.char_code_at(end)")
+
+            val partial = file_read("src/compiler/10.frontend/parser/partial.spl")
+            expect(partial).to_contain("s.char_code_at(end)")
+            expect(partial).to_contain("line.byte_at(count)")
+
+            val test_an = file_read("src/compiler/10.frontend/parser/test_analyzer.spl")
+            expect(test_an).to_contain("trimmed.char_code_at(end)")
+            expect(test_an).to_contain("line.byte_at(count)")
+
+            val ts_heur = file_read("src/compiler/10.frontend/treesitter/heuristic.spl")
+            expect(ts_heur).to_contain("line.byte_at(count)")
+
+            val eval_ops = file_read("src/compiler/10.frontend/core/interpreter/_EvalOps/call_method_eval.spl")
+            expect(eval_ops).to_contain("s.byte_at(i)")
+
+            val cli_ev = file_read("src/compiler/10.frontend/core/interpreter/cli_eval.spl")
+            expect(cli_ev).to_contain("name.byte_at(i)")
+
+        it "keeps Step 2 non-50.mir compiler byte/char-code call sites switch-clean under SIMPLE_TEXT_INDEX_CHAR=1":
+            val aop_pred = file_read("src/compiler/10.frontend/core/aop_predicate_parser.spl")
+            expect(aop_pred).to_contain("ch.byte_at(0)")
+            expect(aop_pred.contains("ch[0]")).to_equal(false)
+
+            val eval_src = file_read("src/compiler/10.frontend/core/interpreter/eval.spl")
+            expect(eval_src).to_contain("name.byte_at(0)")
+            expect(eval_src.contains("val id_first = name[0]")).to_equal(false)
+
+            val eval_tbl = file_read("src/compiler/10.frontend/core/interpreter/eval_tables.spl")
+            expect(eval_tbl).to_contain("local_name.byte_at(0)")
+            expect(eval_tbl).to_contain("variants_csv.byte_at(ci2)")
+
+            val partial = file_read("src/compiler/10.frontend/parser/partial.spl")
+            expect(partial.contains("trimmed[0] == '#'")).to_equal(false)
+            expect(partial).to_contain("trimmed.byte_at(0) == 35")
+
+            val ts_heur = file_read("src/compiler/10.frontend/treesitter/heuristic.spl")
+            expect(ts_heur.contains("trimmed[0] == '#'")).to_equal(false)
+            expect(ts_heur).to_contain("trimmed.byte_at(0) == 35")
+
+            val hir_ty = file_read("src/compiler/20.hir/hir_types.spl")
+            expect(hir_ty).to_contain("qualified_name.byte_at(0)")
+            expect(hir_ty.contains("char_code(qualified_name[0])")).to_equal(false)
+
+            val tile_bind = file_read("src/compiler/20.hir/tile_cooperative_binding.spl")
+            expect(tile_bind).to_contain("spelling.byte_at(index)")
+            expect(tile_bind.contains("spelling[index]")).to_equal(false)
+
+            val const_keys = file_read("src/compiler/35.semantics/const_keys.spl")
+            expect(const_keys).to_contain("template.byte_at(i)")
+            expect(const_keys).to_contain("s1.byte_at(i - 1)")
+
+            val inline_asm = file_read("src/compiler/70.backend/inline_asm.spl")
+            expect(inline_asm).to_contain("tmpl.byte_at(i)")
+            expect(inline_asm.contains("tmpl[i]")).to_equal(false)
+
+            val cli_cg = file_read("src/compiler/70.backend/backend/cli_codegen.spl")
+            expect(cli_cg).to_contain("meta.byte_at(i)")
+            expect(cli_cg).to_contain("name.byte_at(i)")
+
+            val lib_smf = file_read("src/compiler/70.backend/linker/lib_smf.spl")
+            expect(lib_smf).to_contain("t.byte_at(i) as u8")
+
+            val swa = file_read("src/compiler/70.backend/linker/swa.spl")
+            expect(swa).to_contain("path.byte_at(i) as u8")
+            expect(swa).to_contain("mime_type.byte_at(i) as u8")
+
+            val elf_enc = file_read("src/compiler/70.backend/linker/_ElfWriter/encoding.spl")
+            expect(elf_enc).to_contain("s.byte_at(i)")
+
+            val bc_writer = file_read("src/compiler/99.loader/loader/bytecode_writer.spl")
+            expect(bc_writer).to_contain("s.byte_at(i) as u8")
+
+            val ssmf_builder = file_read("src/compiler/99.loader/settlement/builder.spl")
+            expect(ssmf_builder).to_contain("s.byte_at(i) as u8")
+
+            # Verify migrated patterns lower with 0 HIR/MIR errors under SIMPLE_TEXT_INDEX_CHAR=1
+            val step2_probe = """
+fn probe_step2_patterns(meta: text, name: text, tmpl: text) -> i64:
+    var bytes: [u8] = []
+    var i = 0
+    val n = name.byte_len()
+    while i < n:
+        bytes.push(name.byte_at(i) as u8)
+        i = i + 1
+    var pipes = 0
+    i = 0
+    while i < meta.byte_len():
+        if meta.byte_at(i) == 124:
+            pipes = pipes + 1
+        i = i + 1
+    val c0 = if tmpl.char_count() > 0: tmpl.char_code_at(0) else: 0
+    bytes.len() + pipes + c0
+
+fn main() -> i64:
+    probe_step2_patterns("opt|s|def", "abc", "{0}")
+"""
+            val rep = lower_with_text_index_switch(step2_probe, "1")
+            expect(rep.hir_error_count).to_equal(0)
+            expect(rep.mir_error_count).to_equal(0)

@@ -5,7 +5,7 @@ The security library provides cross-cutting security for Simple applications via
 ## Quick Start
 
 ```simple
-use std.security.sanitize.{sanitize_html, sanitize_url, sanitize_path}
+use std.security.sanitize.{sanitize_html, sanitize_url, sanitize_path, sanitize_url_path}
 use std.security.types.{SecurityEvent, AuditEntry, SecurityContext}
 use std.security.audit_log.{log_security_event, format_audit_entry}
 ```
@@ -46,25 +46,43 @@ val plain = strip_html_tags("<p>Hello <b>world</b></p>")
 use std.security.sanitize.{sanitize_url}
 
 val ok = sanitize_url("https://example.com")     # Ok("https://example.com")
-val bad = sanitize_url("javascript:alert(1)")     # Err("dangerous URL scheme: javascript")
+val bad = sanitize_url("javascript:alert(1)")     # Err("unsupported URL scheme")
 val rel = sanitize_url("/page/about")             # Ok("/page/about")
+val host = sanitize_url("//other.host/x")         # Err("a URL with a host needs a scheme")
 ```
 
-Rejected schemes: `javascript:`, `data:`, `vbscript:`, `blob:`.
+Accepted are `http://`, `https://`, a path that starts with `/`, and `#anchor`. Everything
+else is an error, also `mailto:`, `ftp:`, `page.html` without a slash, `//host`, `/\host` and
+control characters. `Ok` means a safe scheme, not the same site: an `https://` URL may name any
+host. For a redirect target inside your site use `sanitize_url_path`.
 
 ### Path Traversal Prevention
 
 ```simple
-use std.security.sanitize.{sanitize_path, is_path_traversal}
+use std.security.sanitize.{sanitize_path, sanitize_url_path, is_path_traversal}
 
-val safe = sanitize_path("/home/user/docs/file.txt")  # Ok(...)
-val bad = sanitize_path("../../etc/passwd")            # Err("path traversal detected")
+val safe = sanitize_path("docs/file.txt")          # Ok("docs/file.txt")
+val abs = sanitize_path("/etc/passwd")             # Err("absolute path not allowed")
+val bad = sanitize_path("../../etc/passwd")        # Err("path traversal detected")
+
+val page = sanitize_url_path("/static/style.css")  # Ok("/static/style.css")
+val host = sanitize_url_path("//other.host/x")     # Err("a URL path starts with one slash")
 
 # Direct check
 is_path_traversal("../secret")     # true
 is_path_traversal("%2e%2e/secret") # true (URL-encoded)
 is_path_traversal("/normal/path")  # false
 ```
+
+`sanitize_path` takes a path relative to a directory your program chose; an absolute path, a
+drive letter, `..`, or a null byte is an error. Join the result to your root yourself. For the
+path of a request use `sanitize_url_path`; its result is not a file path. The result is the
+input, still percent-encoded: decode it once only. `%255c` and `%25252e%25252e` are accepted, and
+a second decoding would turn them into a backslash and `..`.
+
+Changed 2026-12-25: `std.security.sanitize` is one source for all library families. A program
+that passed an absolute path to `sanitize_path` now gets `Err("absolute path not allowed")`;
+that is intended. `sanitize_url` refuses `//host` in every family and accepts only the forms listed above.
 
 ### Identifier Sanitization
 
@@ -359,9 +377,7 @@ auth_ctx.has_capability("fs_read")  # true
 
 ## Related Documents
 
-- [Design](../../05_design/security_aop.md) — Architecture diagrams and type definitions
-- [Requirements](../../02_requirements/feature/security_aop.md) — Acceptance criteria
-- [NFR](../../02_requirements/nfr/security_baseline.md) — Performance and quality targets
-- [Research](../../01_research/local/security_aop_architecture_2026-03-28.md) — Gap analysis and decisions
-- [Limitations](../../08_tracking/bug/security_aop_limitations.md) — Known limitations
-- [AOP Verification](../../09_report/2026/03/aop_completion_verification_2026-03-31.md) — Verified AOP/compiler/runtime slice
+- [Requirements](../../../02_requirements/infra/security_aop.md) — Acceptance criteria
+- [NFR](../../../02_requirements/nfr/security_baseline.md) — Performance and quality targets
+- [Research](../../../01_research/infra/security/security_aop_architecture_2026-03-28.md) — Gap analysis and decisions
+- [AOP Verification](../../../09_report/2026/03/aop_completion_verification_2026-03-31.md) — Verified AOP/compiler/runtime slice

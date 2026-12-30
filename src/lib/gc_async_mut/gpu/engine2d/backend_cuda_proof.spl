@@ -19,6 +19,9 @@ extern fn rt_cuda_draw_rect(handle: i64, x: i64, y: i64, w: i64, h: i64, color: 
 extern fn rt_cuda_readback(handle: i64, x: i64, y: i64, w: i64, h: i64) -> text
 extern fn rt_cuda_cleanup(handle: i64) -> i64
 
+val CUDA_PROOF_MAX_DIM: i64 = 32768
+val CUDA_PROOF_MAX_PIXELS: i64 = 100000000
+
 # ============================================================================
 # CudaDiagnostics
 # ============================================================================
@@ -101,8 +104,13 @@ class CudaProofBackend:
         )
 
     fn init_device(self) -> text:
+        if self.initialized:
+            return "err:device already initialized"
         if self.diagnostics.available == false:
             self.last_error = self.diagnostics.error_message
+            return "err:" + self.last_error
+        if self.device_id < 0 or self.device_id >= self.diagnostics.device_count:
+            self.last_error = "invalid CUDA device_id"
             return "err:" + self.last_error
         val h = rt_cuda_device_init(self.device_id)
         if h <= 0:
@@ -113,28 +121,38 @@ class CudaProofBackend:
         "ok:device_init handle=" + h.to_text()
 
     fn alloc_framebuffer(self, width: i64, height: i64) -> text:
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
             return "err:device not initialized"
+        if width <= 0 or height <= 0 or width > CUDA_PROOF_MAX_DIM or height > CUDA_PROOF_MAX_DIM:
+            return "err:invalid framebuffer dimensions"
+        if width * height > CUDA_PROOF_MAX_PIXELS:
+            return "err:framebuffer exceeds pixel cap"
         val r = rt_cuda_alloc_fb(self.handle, width, height)
         r
 
     fn render_clear(self, r: i64, g: i64, b: i64) -> text:
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
             return "err:device not initialized"
         val result = rt_cuda_clear(self.handle, r, g, b)
         self.render_count = self.render_count + 1
         result
 
     fn render_rect(self, x: i64, y: i64, w: i64, h: i64, color: i64) -> text:
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
             return "err:device not initialized"
+        if w <= 0 or h <= 0 or w > CUDA_PROOF_MAX_DIM or h > CUDA_PROOF_MAX_DIM:
+            return "err:invalid rect dimensions"
         val result = rt_cuda_draw_rect(self.handle, x, y, w, h, color)
         self.render_count = self.render_count + 1
         result
 
     fn readback(self, x: i64, y: i64, w: i64, h: i64) -> text:
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
             return "err:device not initialized"
+        if w <= 0 or h <= 0 or w > CUDA_PROOF_MAX_DIM or h > CUDA_PROOF_MAX_DIM:
+            return "err:invalid readback dimensions"
+        if w * h > CUDA_PROOF_MAX_PIXELS:
+            return "err:readback exceeds pixel cap"
         val result = rt_cuda_readback(self.handle, x, y, w, h)
         self.readback_count = self.readback_count + 1
         result
@@ -151,9 +169,12 @@ class CudaProofBackend:
     fn cleanup(self) -> text:
         if self.initialized == false:
             return "ok:not initialized, nothing to clean"
-        val rc = rt_cuda_cleanup(self.handle)
+        val prev_handle = self.handle
         self.initialized = false
         self.handle = 0
+        if prev_handle <= 0:
+            return "ok:not initialized, nothing to clean"
+        val rc = rt_cuda_cleanup(prev_handle)
         if rc == 0:
             return "ok:cleanup complete"
         "err:cleanup returned " + rc.to_text()

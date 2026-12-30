@@ -1,0 +1,254 @@
+"""A handler that ends with a runtime error ends its worker. The server starts
+another one, and no client waits for an answer that cannot come."""
+
+use std.spec
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.server.{HttpServer}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_response_data, default_server_config}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.concurrent.thread.{thread_sleep}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val WAIT_MS = 3000
+
+fn answer(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    val empty: [i64] = []
+    val zero = empty.len()
+    if request.path == "/app/index":
+        return default_response_data(200, "OK", "got {empty[zero + 3]}")
+    if request.path == "/app/div":
+        return default_response_data(200, "OK", "got {10 / zero}")
+    if request.path == "/app/panic":
+        panic("the handler gives up")
+    default_response_data(200, "OK", "fine")
+
+fn connected(address: text) -> TcpStream:
+    val client = TcpStream.connect(address).unwrap()
+    client.set_read_timeout(WAIT_MS)
+    client
+
+# "answered", "closed", or "waits" when the server does neither in WAIT_MS.
+fn ask(client: TcpStream, path: text) -> text:
+    val begun = current_time_ms()
+    if client.write_all("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n".bytes()).is_err():
+        return "closed"
+    match client.read(4096):
+        Ok(bytes): if bytes.len() == 0: "closed" else: "answered"
+        Err(_): if current_time_ms() - begun < WAIT_MS - 200: "closed" else: "waits"
+
+fn started(workers: i32, most: i32) -> HttpServer:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.worker_count = workers
+    config.max_connections = most
+    config.drain_timeout_ms = 2000
+    # This spec drives supervise(now_ms) with synthetic timestamps and inspects
+    # raw unread status_channels directly.
+    config.auto_supervise = false
+    config.locations = [LocationConfig(pattern: "/app", match_type: "prefix", handler_type: "app", root: "", proxy_pass: "", middlewares: [])]
+    var registry = HandlerRegistry.new()
+    registry.register("app", answer)
+    var server = HttpServer.new(config)
+    server.set_handler_registry(registry)
+    expect(server.start().is_ok()).to_equal(true)
+    server
+
+# The worker that got it is gone when this returns.
+fn fail_a_worker(server: HttpServer, client: TcpStream):
+    client.write_all("GET /app/index HTTP/1.1\r\nHost: a\r\n\r\n".bytes())
+    val limit = current_time_ms() + WAIT_MS
+    while server.is_ready() and current_time_ms() < limit:
+        thread_sleep(20)
+    expect(server.is_ready()).to_equal(false)
+
+fn survives(fault: text, workers: i32):
+    var server = started(workers, 100)
+    val address = server.config.listen_addr
+    var kept: [TcpStream] = []
+    for index in 0..6:
+        val client = connected(address)
+        expect(ask(client, "/app/fine")).to_equal("answered")
+        kept.push(client)
+    val faulty = connected(address)
+    faulty.write_all("GET /app/{fault} HTTP/1.1\r\nHost: a\r\n\r\n".bytes())
+    # Nobody has to call wait() for the server to know it.
+    val limit = current_time_ms() + WAIT_MS
+    while server.is_ready() and current_time_ms() < limit:
+        thread_sleep(20)
+    expect(server.is_ready()).to_equal(false)
+    server.supervise(current_time_ms())
+    expect(server.is_ready()).to_equal(true)
+    expect(ask(faulty, "/app/fine")).to_equal("closed")
+    var answered = 0
+    var waiting = 0
+    for client in kept:
+        val result = ask(client, "/app/fine")
+        if result == "answered":
+            answered = answered + 1
+        if result == "waits":
+            waiting = waiting + 1
+    expect(waiting).to_equal(0)
+    if workers == 1:
+        expect(answered).to_equal(0)
+    for index in 0..6:
+        val client = connected(address)
+        expect(ask(client, "/app/fine")).to_equal("answered")
+        client.close()
+    server.stop()
+    expect(server.is_running()).to_equal(false)
+
+describe "A handler that fails in the only worker":
+    it "with an index past the end does not stop the server":
+        survives("index", 1)
+
+    it "with a division by zero does not stop the server":
+        survives("div", 1)
+
+    it "with a panic does not stop the server":
+        survives("panic", 1)
+
+describe "A handler that fails in one of two workers":
+    it "with an index past the end leaves no client waiting":
+        survives("index", 2)
+
+    it "with a division by zero leaves no client waiting":
+        survives("div", 2)
+
+    it "with a panic leaves no client waiting":
+        survives("panic", 2)
+
+# Every report that waits on the channel of the only worker, in 300 ms.
+fn reports(server: HttpServer) -> [text]:
+    var lines: [text] = []
+    val limit = current_time_ms() + 300
+    while current_time_ms() < limit:
+        val got: text? = server.status_channels[0].try_recv()
+        if val line = got:
+            lines.push(line)
+        else:
+            thread_sleep(5)
+    lines
+
+fn starting_with(lines: [text], start: text) -> i64:
+    var count = 0
+    for line in lines:
+        if line.starts_with(start):
+            count = count + 1
+    count
+
+fn come_and_go(address: text, times: i64):
+    for index in 0..times:
+        val client = connected(address)
+        ask(client, "/app/fine")
+        client.close()
+
+describe "A worker that reports its sockets to the server":
+    it "says that a socket is shut before it closes it":
+        var server = started(1, 4)
+        for round in 0..20:
+            val client = connected(server.config.listen_addr)
+            expect(ask(client, "/app/fine")).to_equal("answered")
+            reports(server)
+            client.write_all("GET /app/fine HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".bytes())
+            var open = true
+            while open:
+                open = match client.read(4096):
+                    Ok(bytes): bytes.len() > 0
+                    Err(_): false
+            var shut = false
+            var reading = true
+            while reading:
+                val got: text? = server.status_channels[0].try_recv()
+                if val line = got:
+                    shut = shut or line.starts_with("shut ")
+                else:
+                    reading = false
+            expect(shut).to_equal(true)
+        server.stop()
+
+    it "stops when nobody reads its reports":
+        var server = started(1, 2)
+        # start() has read two lines, "loop n" and "ready".
+        server.control_channels[0].send("read {2 + reports(server).len()}")
+        come_and_go(server.config.listen_addr, 50)
+        val lines = reports(server)
+        # 2 x max_connections + 64 lines wait, and the one that says it.
+        expect(starting_with(lines, "open ") + starting_with(lines, "shut ") + starting_with(lines, "protocol:")).to_equal(68)
+        expect(starting_with(lines, "incomplete")).to_equal(1)
+        server.stop()
+
+    it "begins again with all its sockets when they are read":
+        var server = started(1, 16)
+        # start() has read two lines, "loop n" and "ready".
+        val first = 2 + reports(server).len()
+        val held = connected(server.config.listen_addr)
+        expect(ask(held, "/app/fine")).to_equal("answered")
+        come_and_go(server.config.listen_addr, 60)
+        val before = reports(server)
+        expect(starting_with(before, "incomplete")).to_equal(1)
+        # All lines read since the start, not since the last message.
+        server.control_channels[0].send("read {first + before.len()}")
+        val after = reports(server)
+        expect(starting_with(after, "reset")).to_equal(1)
+        expect(starting_with(after, "open ")).to_equal(1)
+        expect(ask(held, "/app/fine")).to_equal("answered")
+        server.stop()
+
+    it "ignores a number of lines that goes back or was never sent":
+        var server = started(1, 2)
+        val address = server.config.listen_addr
+        val first = 2 + reports(server).len()
+        come_and_go(address, 50)
+        val total = first + reports(server).len()
+        server.control_channels[0].send("read {total + 1}")
+        expect(starting_with(reports(server), "reset")).to_equal(0)
+        server.control_channels[0].send("read {total}")
+        expect(starting_with(reports(server), "reset")).to_equal(1)
+        # As if nothing was read, the bound would be reached at once.
+        server.control_channels[0].send("read 2")
+        come_and_go(address, 10)
+        val after = reports(server)
+        expect(starting_with(after, "incomplete")).to_equal(0)
+        expect(starting_with(after, "shut ")).to_equal(10)
+        server.stop()
+
+describe "A worker that fails again and again":
+    it "is not started more than 10 times a minute, and the server goes on":
+        var server = started(1, 100)
+        val address = server.config.listen_addr
+        val begun = current_time_ms()
+        for round in 0..10:
+            fail_a_worker(server, connected(address))
+            server.supervise(begun)
+            expect(server.is_ready()).to_equal(true)
+        fail_a_worker(server, connected(address))
+        for later in [0, 1000, 59000]:
+            server.supervise(begun + later)
+            expect(server.is_ready()).to_equal(false)
+            expect(server.is_running()).to_equal(true)
+        server.supervise(begun + 60001)
+        expect(server.is_ready()).to_equal(true)
+        expect(ask(connected(address), "/app/fine")).to_equal("answered")
+        server.stop()
+
+    it "keeps its sockets when its reports are incomplete, and the server counts them":
+        var server = started(1, 16)
+        val address = server.config.listen_addr
+        val held = connected(address)
+        expect(ask(held, "/app/fine")).to_equal("answered")
+        come_and_go(address, 60)
+        fail_a_worker(server, connected(address))
+        expect(server.sockets_left_open()).to_equal(0)
+        server.supervise(current_time_ms())
+        # The one held and the one that failed the worker, or only the first:
+        # the report of the second did not go out.
+        expect(server.sockets_left_open()).to_be_greater_than(0)
+        expect(ask(held, "/app/fine")).to_equal("waits")
+        # The old listener is closed, or some of them would wait there.
+        for index in 0..6:
+            val client = connected(address)
+            expect(ask(client, "/app/fine")).to_equal("answered")
+            client.close()
+        server.stop()

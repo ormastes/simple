@@ -132,6 +132,7 @@ impl From<VulkanError> for VulkanFfiError {
 ///
 /// Returns 1 if available, 0 if not
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_vk_available() -> i32 {
     #[cfg(feature = "vulkan")]
     {

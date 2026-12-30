@@ -1,0 +1,138 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/50.mir/mir_data.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLowering/declaration_providers_v1.spl
+# bug: mir_default_pad_miss_emits_short_call_silently_2026-12-23
+"""
+## Purpose and audience
+
+Verifies owner-proven default-argument lookup and fail-closed short-call
+diagnostics in MIR lowering:
+1. Two modules defining the same bare function name remain unambiguous under
+   owner-keyed default lookup (`bootstrap_fn_param_defaults_lookup_owned`).
+2. A valid call omitting a trailing default still pads even when another module
+   registered a conflicting bare name.
+3. An owner-proven `Source` call that omits a required (non-defaulted) parameter
+   produces a fatal MIR lowering error instead of silently emitting a short call.
+4. Non-Source / unproven calls do not produce false positives.
+"""
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+
+fn _dp_hir(source: text, name: text) -> HirModule:
+    val path = name.replace(".", "/") + ".spl"
+    val ast = parse_full_frontend(source, path, name, Logger(level: 0))
+    var mods: Dict<text, ParserModule> = {}
+    mods[name] = ast
+    val sources = [SourceFile(path: path, content: source, module_name: name)]
+    var hl = hirlowering_for_module(name, module_surfaces_from_modules(mods, sources).unwrap())
+    hl.lower_module(ast)
+
+fn _dp_call_arities(mir: MirModule, leaf: text) -> [i64]:
+    var found: [i64] = []
+    for f in mir.functions.values():
+        for block in f.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, args):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(called), _):
+                                if called.ends_with(leaf): found = found.push(args.len())
+                            case _: ()
+                    case _: ()
+    found
+
+describe "MIR default-argument owner-proven lookup and short-call diagnostics":
+    it "keeps owner-keyed defaults unambiguous when two modules collide on bare name":
+        step("Register two colliding bare-name functions under distinct owners")
+        val dummy_span = Span.empty()
+        val ty = HirType(kind: HirTypeKind.Int(64, true), span: dummy_span)
+        val zero = HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: true, type_: ty, span: dummy_span)
+        val params_a: [HirParam] = [
+            HirParam(symbol: SymbolId(id: 1), name: "a", type_: ty, has_default: false, default: zero, span: dummy_span)
+        ]
+        val params_b: [HirParam] = [
+            HirParam(symbol: SymbolId(id: 1), name: "a", type_: ty, has_default: false, default: zero, span: dummy_span),
+            HirParam(symbol: SymbolId(id: 2), name: "b", type_: ty, has_default: true, default: zero, span: dummy_span)
+        ]
+        bootstrap_fn_param_defaults_register("shared_pad_collision_fn", params_a, "dp.owner_a")
+        bootstrap_fn_param_defaults_register("shared_pad_collision_fn", params_b, "dp.owner_b")
+        expect(bootstrap_fn_param_defaults_lookup("shared_pad_collision_fn").is_none()).to_equal(true)
+        val hit_a = bootstrap_fn_param_defaults_lookup_owned("dp.owner_a", "shared_pad_collision_fn")
+        val hit_b = bootstrap_fn_param_defaults_lookup_owned("dp.owner_b", "shared_pad_collision_fn")
+        expect(hit_a.is_some()).to_equal(true)
+        expect(hit_b.is_some()).to_equal(true)
+        expect(hit_a.unwrap().len()).to_equal(1)
+        expect(hit_b.unwrap().len()).to_equal(2)
+
+    it "pads a defaulted call via owner-keyed lookup despite a bare-name collision":
+        step("Lower module B calling helper(5) after module A registered a colliding bare helper")
+        val src_a = "fn helper(x: i64) -> i64:\n    x + 1\n"
+        val src_b = "fn helper(x: i64, step_v: i64 = 7) -> i64:\n    x + step_v\n\npub fn run() -> i64:\n    helper(5)\n"
+        val hir_a = _dp_hir(src_a, "dp.coll_a")
+        val hir_b = _dp_hir(src_b, "dp.coll_b")
+        var providers: Dict<text, HirModule> = {}
+        providers["dp.coll_a"] = hir_a
+        providers["dp.coll_b"] = hir_b
+        var ml = MirLowering.new(hir_b.symbols)
+        ml.prescan_module_struct_names(providers, "dp.coll_a")
+        ml.prescan_module_struct_names(providers, "dp.coll_b")
+        val mir_b = ml.lower_module(hir_b, [hir_a, hir_b], false)
+        expect(ml.errors.len()).to_equal(0)
+        expect(_dp_call_arities(mir_b, "helper")).to_equal([2])
+
+    it "reports a lowering error when an owner-proven Source call omits a required parameter":
+        step("Invoke pad_trailing_default_args with a proven Source symbol missing required param 'b'")
+        val src = "fn req_two(a: i64, b: i64) -> i64:\n    a + b\n"
+        val hir = _dp_hir(src, "dp.short_call")
+        var providers: Dict<text, HirModule> = {}
+        providers["dp.short_call"] = hir
+        var ml = MirLowering.new(hir.symbols)
+        ml.prescan_module_struct_names(providers, "dp.short_call")
+        val _mir = ml.lower_module(hir, [hir], false)
+        expect(ml.errors.len()).to_equal(0)
+        var req_sym_id: SymbolId? = None
+        for f in hir.functions.values():
+            if f.name == "req_two":
+                req_sym_id = Some(f.symbol)
+        expect(req_sym_id.is_some()).to_equal(true)
+        val callee_op = ml.symbol_to_operand(req_sym_id.unwrap())
+        val short_args: [MirOperand] = [mir_operand_const_int(10)]
+        val _out = ml.pad_trailing_default_args(callee_op, short_args, req_sym_id)
+        expect(ml.errors.len()).to_be_greater_than(0)
+        expect(ml.errors[0].message).to_contain("omits required parameter 'b'")
+
+    it "does not report an error for Foreign/extern or unproven short calls":
+        step("Confirm Foreign call_origin and unproven calls stay error-free")
+        val dummy_span = Span.empty()
+        val ty = HirType(kind: HirTypeKind.Int(64, true), span: dummy_span)
+        val zero = HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: true, type_: ty, span: dummy_span)
+        val params: [HirParam] = [
+            HirParam(symbol: SymbolId(id: 1), name: "a", type_: ty, has_default: false, default: zero, span: dummy_span),
+            HirParam(symbol: SymbolId(id: 2), name: "b", type_: ty, has_default: false, default: zero, span: dummy_span)
+        ]
+        bootstrap_fn_param_defaults_register("dp.foreign.ext_fn", params, "dp.foreign")
+        var ml = MirLowering.new(SymbolTable.new())
+        val foreign_op = MirOperand(
+            kind: MirOperandKind.Const(
+                MirConstValue.Str("dp.foreign.ext_fn"),
+                MirType(kind: MirTypeKind.FuncPtr(mir_signature([], MirType.i64(), false)))
+            ),
+            call_origin: MirCallOrigin.Foreign
+        )
+        val given: [MirOperand] = [mir_operand_const_int(1)]
+        val res = ml.pad_trailing_default_args(foreign_op, given, None)
+        expect(res.len()).to_equal(1)
+        expect(ml.errors.len()).to_equal(0)

@@ -2,7 +2,10 @@
 #
 # Provides HTTP header parsing, formatting, and manipulation.
 
+use std.common.net.http_core.{decimal_length}
 use std.nogc_sync_mut.http.common
+# Own name: bug imported_function_loses_to_seed_name_list_2026-12-25.
+use std.nogc_sync_mut.http.common.{parse_int as text_to_int}
 use std.nogc_sync_mut.http.http1
 
 # ============================================================================
@@ -108,7 +111,7 @@ fn capitalize_word(word: text) -> text:
     if word.length() == 0:
         return word
 
-    val first = word[0].upper()
+    val first = word.char_at(0).upper()
     val rest = word[1:word.len()]
 
     return first + rest
@@ -120,17 +123,24 @@ fn get_content_length(headers: list) -> i64:
     if length_str == nil:
         return 0
 
-    return common.parse_int(length_str)
+    return decimal_length(length_str.trim())
 
-# Check if response uses chunked encoding
+# Check if response uses chunked encoding (RFC 9112 §6.3: final transfer coding).
 fn is_chunked(headers: list) -> bool:
     val encoding = get_header(headers, "Transfer-Encoding")
 
     if encoding == nil:
         return false
 
-    val lower = encoding.lower()
-    return lower.contains("chunked")
+    val parts = encoding.lower().split(",")
+    var last = ""
+    var i = 0
+    while i < parts.length():
+        val tok = parts[i].trim()
+        if tok != "":
+            last = tok
+        i = i + 1
+    return last == "chunked"
 
 # ============================================================================
 # Chunked Transfer Encoding
@@ -151,18 +161,72 @@ fn encode_chunked(data: text) -> text:
 fn decode_chunked(encoded: text) -> Result<text, text>:
     return http1.decode_chunked(encoded)
 
-# Parse hex text to integer
-fn parse_hex_text(hex: text) -> i64:
-    var result = 0
+fn _strip_header_controls(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var start = 0
     var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 32 or b == 127:
+            if i > start:
+                parts.push(s.slice(start, i))
+            start = i + 1
+        i = i + 1
+    if start == 0:
+        return s
+    if start < n:
+        parts.push(s.slice(start, n))
+    parts.join("")
 
-    while i < hex.length():
-        val ch = hex[i]
-        val digit = hex_to_int(ch)
+fn _has_header_controls(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b == 13 or b == 10 or b == 0:
+            return true
+        i = i + 1
+    false
 
-        result = result * 16
-        result = result + digit
+fn _is_ascii_digits(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
 
+# Parse hex text to integer; returns -1 on empty, non-hex, or i64 overflow.
+fn parse_hex_text(hex: text) -> i64:
+    val n = hex.byte_len()
+    if n == 0:
+        return -1
+    var start = 0
+    while start < n and hex.byte_at(start).to_i64() == 48:
+        start = start + 1
+    if n - start > 15:
+        return -1
+    var result = 0
+    var i = start
+
+    while i < n:
+        val b = hex.byte_at(i).to_i64()
+        var digit = -1
+        if b >= 48 and b <= 57:
+            digit = b - 48
+        elif b >= 97 and b <= 102:
+            digit = b - 87
+        elif b >= 65 and b <= 70:
+            digit = b - 55
+        if digit < 0:
+            return -1
+
+        result = result * 16 + digit
         i = i + 1
 
     return result
@@ -191,13 +255,28 @@ fn parse_range_header(header: text) -> tuple?:
     val start_str = range_spec.substring(0, dash_pos)
     val end_str = range_spec.substring(dash_pos + 1, range_spec.byte_len())
 
+    val has_start = start_str.byte_len() > 0
+    val has_end = end_str.byte_len() > 0
+    if not has_start and not has_end:
+        return None
+
     var start = 0
-    if start_str.length() > 0:
-        start = common.parse_int(start_str)
+    if has_start:
+        if not _is_ascii_digits(start_str):
+            return None
+        start = decimal_length(start_str)
+        if start < 0:
+            return None
 
     var end = 0
-    if end_str.length() > 0:
-        end = common.parse_int(end_str)
+    if has_end:
+        if not _is_ascii_digits(end_str):
+            return None
+        end = decimal_length(end_str)
+        if end < 0:
+            return None
+        if has_start and start > end:
+            return None
 
     return (start, end)
 
@@ -217,8 +296,9 @@ fn build_range_header(start: i64, end: i64) -> text:
 # Parse multipart form data
 # Returns: list of (headers, body) tuples
 fn parse_multipart(body: text, boundary: text) -> list:
-    var delimiter = "--"
-    delimiter = delimiter + boundary
+    if boundary == "" or boundary.byte_len() > 70 or _has_header_controls(boundary):
+        return []
+    val delimiter = "--" + boundary
 
     val parts_raw = body.split(delimiter)
     var parts = []
@@ -252,6 +332,8 @@ fn parse_multipart_part(part_text: text) -> tuple?:
         if line == "":
             header_end = i
             break
+        if _has_header_controls(line):
+            return None
         i = i + 1
 
     if header_end < 0:
@@ -279,6 +361,7 @@ fn parse_multipart_part(part_text: text) -> tuple?:
 
 # Build multipart form data
 fn build_multipart(parts: list, boundary: text) -> text:
+    val safe_boundary = _strip_header_controls(boundary)
     var result_parts: [text] = []
 
     var i = 0
@@ -288,10 +371,19 @@ fn build_multipart(parts: list, boundary: text) -> text:
         val body = part[1]
 
         result_parts.push("--")
-        result_parts.push(boundary)
+        result_parts.push(safe_boundary)
         result_parts.push("\r\n")
 
-        val headers_text = format_headers(headers)
+        var safe_headers = []
+        var h = 0
+        while h < headers.length():
+            val hdr = headers[h]
+            val hname = _strip_header_controls(hdr[0])
+            val hval = _strip_header_controls(hdr[1])
+            if hname != "" and not hname.contains(":"):
+                safe_headers.push((hname, hval))
+            h = h + 1
+        val headers_text = format_headers(safe_headers)
         result_parts.push(headers_text)
 
         result_parts.push("\r\n")
@@ -301,7 +393,7 @@ fn build_multipart(parts: list, boundary: text) -> text:
         i = i + 1
 
     result_parts.push("--")
-    result_parts.push(boundary)
+    result_parts.push(safe_boundary)
     result_parts.push("--\r\n")
 
     return result_parts.join("")

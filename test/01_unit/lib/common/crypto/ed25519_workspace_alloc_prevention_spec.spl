@@ -1,0 +1,102 @@
+# @tag: unit, lib, crypto, ed25519, perf
+# @cover src/lib/common/crypto/ed25519.spl
+# @cover src/lib/common/crypto/ed25519_field.spl
+# @cover src/lib/common/crypto/ed25519_scalar.spl
+# Tracks: ed25519_sign_leaves_39000_objects_2026-12-24
+# @req REQ-SSPEC-UNIT
+"""
+# Ed25519 flat-workspace allocation regression prevention spec
+
+Prevents reintroduction of per-operation array allocations inside Ed25519 scalar
+multiplication (`ed_scalar_mul`), field inversion/exponentiation (`_fe_invert_ws`,
+`fe_pow2252m3`), and scalar reduction/muladd (`_sc_reduce_bits`, `_sc_mul_mod`),
+and verifies cross-Hamming-weight determinism and constant-time shape.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+
+fn _fn_slice(src: text, header: text, next_marker: text) -> text:
+    val start = src.index_of(header) ?? -1
+    if start < 0:
+        return ""
+    val tail = src.substring(start, src.byte_len())
+    val end = tail.index_of(next_marker) ?? -1
+    if end <= 0:
+        return tail
+    tail.substring(0, end)
+
+describe "Ed25519 flat-workspace allocation prevention":
+    it "keeps ed_scalar_mul on a single flat workspace with zero per-step small-point allocations":
+        step("inspect ed_scalar_mul in src/lib/common/crypto/ed25519.spl")
+        val src = file_read("src/lib/common/crypto/ed25519.spl") ?? ""
+        val body = _fn_slice(src, "fn ed_scalar_mul(scalar: [u8], p: EdPoint) -> EdPoint:", "\nfn ed_scalar_mul_basepoint(")
+        expect(body.len()).to_be_greater_than(0)
+        expect(body).to_contain("var ws: [u64] = [0u64; 830]")
+        expect(body).to_contain("_ed_point_double_ws(ws, 640)")
+        expect(body).to_contain("_ed_point_select_16_ct_ws(ws, 680, digit)")
+        expect(body).to_contain("_ed_point_add_ws(ws, 640, 640, 680, 720)")
+        expect(body).to_contain("secure_zero_u64_slots(ws)")
+        # Pin field underflow hardening in _ed_point_double_ws.
+        val dbl_body = _fn_slice(src, "fn _ed_point_double_ws(", "\nfn _ed_point_select_16_ct_ws(")
+        expect(dbl_body).to_contain("_x25519_fe_add_at(ws, 760, 750, 750)")
+        # Guard against reintroducing heap-allocating small-point helpers in the hot loop.
+        expect(body.contains("_small_ed_point_table_16")).to_equal(false)
+        expect(body.contains("_small_ed_point_double4")).to_equal(false)
+        expect(body.contains("_small_ed_point_select_16_ct")).to_equal(false)
+        expect(body.contains("_ed_point_add_small_with_2d_small")).to_equal(false)
+        # Constant-time guard: no branch on scalar digit or value inside ed_scalar_mul
+        # (only the public length check `if scalar.len() != 32:` is permitted).
+        expect(body.contains("if digit")).to_equal(false)
+        expect(body.replace("if scalar.len() != 32:", "").contains("if scalar")).to_equal(false)
+
+    it "keeps field inversion and scalar reduction/muladd in-place without per-iteration array literals":
+        step("inspect _fe_invert_ws and fe_pow2252m3 in src/lib/common/crypto/ed25519_field.spl")
+        val field_src = file_read("src/lib/common/crypto/ed25519_field.spl") ?? ""
+        val inv_body = _fn_slice(field_src, "fn _fe_invert_ws(mut ws: [u64]):", "\nfn fe_invert(")
+        expect(inv_body.len()).to_be_greater_than(0)
+        expect(inv_body).to_contain("_x25519_fe_sq_at(ws, 10, 10)")
+        expect(inv_body.contains("_x25519_fe_sq(")).to_equal(false)
+        expect(inv_body.contains("_x25519_fe_mul(")).to_equal(false)
+
+        val pow_body = _fn_slice(field_src, "fn fe_pow2252m3(u: Fe25519) -> Fe25519:", "\nfn _fe_sqrt_m1(")
+        expect(pow_body.len()).to_be_greater_than(0)
+        expect(pow_body).to_contain("var ws: [u64] = [0u64; 100]")
+        expect(pow_body).to_contain("secure_zero_u64_slots(ws)")
+        expect(pow_body.contains("fe_sq(")).to_equal(false)
+        expect(pow_body.contains("fe_mul(")).to_equal(false)
+
+        val fe_inv_body = _fn_slice(field_src, "fn fe_invert(z: Fe25519) -> Fe25519:", "\nfn _fe_invert_small(")
+        expect(fe_inv_body).to_contain("secure_zero_u64_slots(ws)")
+        val fe_inv_sm_body = _fn_slice(field_src, "fn _fe_invert_small(z: [u64]) -> [u64]:", "\n# ===")
+        expect(fe_inv_sm_body).to_contain("secure_zero_u64_slots(ws)")
+        val load_body = _fn_slice(field_src, "fn _x25519_fe_load_fe_at(", "\nfn _x25519_fe_store_fe_at(")
+        expect(load_body).to_contain("_x25519_fe_carry_at(ws, off)")
+
+        step("inspect _sc_reduce_bits and _sc_mul_mod in src/lib/common/crypto/ed25519_scalar.spl")
+        val scalar_src = file_read("src/lib/common/crypto/ed25519_scalar.spl") ?? ""
+        val red_body = _fn_slice(scalar_src, "fn _sc_reduce_bits(", "\nfn _sc_add_mod_into(")
+        expect(red_body.len()).to_be_greater_than(0)
+        expect(red_body).to_contain("val mask = 0u64 - (1u64 - borrow)")
+        expect(red_body.contains("_sc_sub_L(")).to_equal(false)
+        expect(red_body.contains("_sc_select8(")).to_equal(false)
+
+        val mul_body = _fn_slice(scalar_src, "fn _sc_mul_mod(", "\nfn sc_reduce(")
+        expect(mul_body.len()).to_be_greater_than(0)
+        expect(mul_body).to_contain("val bmask = 0u64 - bit")
+        expect(mul_body.contains("_sc_add_mod(")).to_equal(false)
+        expect(mul_body.contains("_sc_select8(")).to_equal(false)
+
+    it "maintains deterministic sign and verify parity across extreme Hamming-weight seeds":
+        val msg: [u8] = [0x45u8, 0x64u8, 0x32u8, 0x35u8, 0x35u8, 0x31u8, 0x39u8]
+        for seed_byte in [0x00u8, 0x55u8, 0xFFu8]:
+            val seed: [u8] = [seed_byte; 32]
+            val pub_a = ed25519_pubkey(seed)
+            val pub_b = ed25519_pubkey(seed)
+            expect(pub_a).to_equal(pub_b)
+            val sig_a = pure_ed25519_sign(seed, pub_a, msg)
+            val sig_b = pure_ed25519_sign(seed, pub_a, msg)
+            expect(sig_a).to_equal(sig_b)
+            expect(pure_ed25519_verify(pub_a, msg, sig_a)).to_equal(true)
+            expect(pure_ed25519_verify(pub_a, [0x00u8], sig_a)).to_equal(false)

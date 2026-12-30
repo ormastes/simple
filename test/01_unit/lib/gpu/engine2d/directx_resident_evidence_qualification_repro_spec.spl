@@ -1,0 +1,112 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/directx_resident_2d.spl 40%
+# @tag: unit, gpu, engine2d, directx
+"""Reproducer spec for directx_resident_report_cannot_qualify_2026-12-25.
+
+Previously `engine2d_directx_resident_slice_run` hardcoded
+`device_timestamp_available: false` and never recorded D3D11 timestamp queries,
+making `engine2d_gpu_device_evidence_qualifies` and `device_execution_proven`
+permanently false even on a real DirectX 11 device.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.gpu.directx_2d_web_gui_offload_contract.{
+    DirectXOffloadProfile,
+    directx_offload_default_binding
+}
+use std.common.gpu.engine2d.gpu_epoch.{
+    ENGINE2D_GPU_PHASE_GPU_FINISHED,
+    ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL,
+    engine2d_gpu_device_evidence_qualifies,
+    engine2d_gpu_epoch_advance,
+    engine2d_gpu_truth_none
+}
+use std.gc_async_mut.gpu.engine2d.directx_resident_2d.{
+    ENGINE2D_DIRECTX_CORE_CAPABILITIES,
+    engine2d_directx_resident_arena,
+    engine2d_directx_resident_build_evidence,
+    engine2d_directx_resident_request
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{DirectXTimestampSample}
+
+describe "DirectX resident evidence qualification (reproducer)":
+    it "qualifies evidence and proves device execution once valid D3D11 timestamps are recorded":
+        var arena = engine2d_directx_resident_arena(0x44583131u64, 2u32, 4u32, 2u32)
+        val rows: [u64] = [0x1122334455667788u64, 0x99AABBCCDDEEFF00u64]
+        val request = engine2d_directx_resident_request(
+            ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL,
+            arena.arena_generation,
+            1u64,
+            rows.len().to_i64()
+        )
+        val frame = arena.frame_with_profile(
+            rows,
+            request,
+            true,
+            ENGINE2D_DIRECTX_CORE_CAPABILITIES,
+            DirectXOffloadProfile.DirectXStrict,
+            directx_offload_default_binding(1u32, 1u32, 1u64)
+        )
+        expect(frame.admitted).to_equal(true)
+        arena.device_scene_upload_bytes = 16
+
+        val sample = DirectXTimestampSample(
+            valid: true,
+            elapsed_ns: 25000,
+            t0: 1000000,
+            t1: 1025000,
+            frequency_hz: 1000000000,
+            disjoint: false
+        )
+        expect(arena.record_timestamp_sample(sample)).to_equal(true)
+        expect(arena.device_timestamp_available).to_equal(true)
+        expect(arena.device_begin_ticks).to_equal(1000000)
+        expect(arena.device_end_ticks).to_equal(1025000)
+
+        val evidence = engine2d_directx_resident_build_evidence(
+            true,
+            "directx11-test-bin",
+            "Test D3D11 Hardware Adapter",
+            "d3d11-driver-1.0",
+            5000000,
+            5050000,
+            arena,
+            true
+        )
+        expect(evidence.device_timestamp_available).to_equal(true)
+        expect(evidence.device_begin_ticks).to_equal(1000000)
+        expect(evidence.device_end_ticks).to_equal(1025000)
+        expect(engine2d_gpu_device_evidence_qualifies(evidence)).to_equal(true)
+
+        val proven = engine2d_gpu_epoch_advance(
+            frame.receipt,
+            ENGINE2D_GPU_PHASE_GPU_FINISHED,
+            evidence,
+            engine2d_gpu_truth_none()
+        )
+        expect(proven.phase).to_equal(ENGINE2D_GPU_PHASE_GPU_FINISHED)
+        expect(proven.device_execution_proven).to_equal(true)
+        expect(proven.routing_evidence_only).to_equal(false)
+
+    it "accumulates first begin tick and latest end tick across repeated dispatches":
+        var arena = engine2d_directx_resident_arena(0x44583131u64, 2u32, 4u32, 2u32)
+        val first = DirectXTimestampSample(
+            valid: true,
+            elapsed_ns: 10000,
+            t0: 2000,
+            t1: 2500,
+            frequency_hz: 50000000,
+            disjoint: false
+        )
+        val second = DirectXTimestampSample(
+            valid: true,
+            elapsed_ns: 12000,
+            t0: 3000,
+            t1: 3600,
+            frequency_hz: 50000000,
+            disjoint: false
+        )
+        expect(arena.record_timestamp_sample(first)).to_equal(true)
+        expect(arena.record_timestamp_sample(second)).to_equal(true)
+        expect(arena.device_timestamp_available).to_equal(true)
+        expect(arena.device_begin_ticks).to_equal(2000)
+        expect(arena.device_end_ticks).to_equal(3600)

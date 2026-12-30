@@ -649,11 +649,17 @@ pub(crate) struct ModuleImports {
     /// misrouted through the function-import fast path (which would return
     /// the symbol's address as the "value").
     pub data_exports: std::sync::Arc<std::collections::HashSet<String>>,
+    /// Mangled symbols of free functions (`fn` and `extern fn`).
+    pub free_fn_symbols: std::sync::Arc<std::collections::HashSet<String>>,
+    /// Mangled symbols of `pub` free functions (`pub fn` / `pub extern fn`).
+    pub public_fn_symbols: std::sync::Arc<std::collections::HashSet<String>>,
     /// Mangled function name → declared parameter count for cross-module free
     /// functions. Used to strip spurious nil receivers from module-qualified
     /// calls (see `ImportMapResult::fn_arities`).
     pub fn_arities: std::sync::Arc<std::collections::HashMap<String, usize>>,
     pub fn_return_types: std::sync::Arc<std::collections::HashMap<String, simple_parser::Type>>,
+    pub borrowed_params: std::sync::Arc<crate::hir::lower::BorrowedParams>,
+    pub readonly_params: std::sync::Arc<std::collections::HashMap<String, Vec<bool>>>,
     pub method_param_defaults: std::sync::Arc<std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>>,
     /// When true, pass `struct_defs` to the HIR lowerer so cross-module field
     /// accesses (e.g. `fb_info.addr.addr`) can resolve to real FieldGet instructions
@@ -1282,8 +1288,12 @@ impl NativeProjectBuilder {
                 duplicate_enum_names: std::sync::Arc::new(result.duplicate_enum_names),
                 enum_runtime_names: std::sync::Arc::new(result.enum_runtime_names),
                 data_exports: std::sync::Arc::new(result.data_exports),
+                free_fn_symbols: std::sync::Arc::new(result.free_fn_symbols),
+                public_fn_symbols: std::sync::Arc::new(result.public_fn_symbols),
                 fn_arities: std::sync::Arc::new(result.fn_arities),
                 fn_return_types: std::sync::Arc::new(result.fn_return_types),
+                borrowed_params: std::sync::Arc::new(result.borrowed_params),
+                readonly_params: std::sync::Arc::new(result.readonly_params),
                 method_param_defaults: std::sync::Arc::new(result.method_param_defaults),
                 struct_field_defaults: std::sync::Arc::new(result.struct_field_defaults),
                 populate_global_struct_defs: true,
@@ -1310,8 +1320,12 @@ impl NativeProjectBuilder {
                 duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
                 enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
                 data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+                free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+                public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
                 fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
                 fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+                borrowed_params: Default::default(),
+                readonly_params: Default::default(),
                 method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
                 struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
                 populate_global_struct_defs: false,
@@ -1442,6 +1456,9 @@ impl NativeProjectBuilder {
         }
 
         let cached_count = cached_objects.len();
+        // `slice_index` is only needed to compute dirty-set cache keys above;
+        // release the closure-wide interface graph before compilation starts.
+        drop(slice_index);
         if rust_trace {
             eprintln!(
                 "[native-rust-trace] step 4 dirty set: cached={} to_compile={} use_incremental={} in {:.3}s",
@@ -1491,16 +1508,15 @@ impl NativeProjectBuilder {
         } else {
             self.compile_entries_sequential(&to_compile, &temp_dir_path, &canonical_entry, &imports)
         };
+        drop(to_compile);
         if self.config.parallel {
             rayon::broadcast(|_| {
                 compiler::clear_thread_local_compile_worker();
-                crate::interpreter::clear_parsed_source_cache();
-                crate::mem_trace::release_thread_heap();
+                compiler::clear_thread_local_compile_caches();
             });
         }
         compiler::clear_thread_local_compile_worker();
-        crate::interpreter::clear_parsed_source_cache();
-        crate::mem_trace::release_thread_heap();
+        compiler::clear_thread_local_compile_caches();
         crate::mem_trace::snapshot("native-build: after compile");
         let compile_time = compile_start.elapsed();
         if rust_trace {
@@ -2180,6 +2196,22 @@ pub(crate) fn cross_module_layout_fingerprint(result: &imports::ImportMapResult)
     for (k, v) in result.fn_return_types.iter() {
         fp = fold_unordered(fp, hash_one(&(k, format!("{v:?}"))));
     }
+    for (k, v) in result.borrowed_params.functions.iter() {
+        fp = fold_unordered(fp, hash_one(&("borrowed", k, v)));
+        // The kind of a borrowed type decides who stores the new value.
+        for name in v.iter().flatten().filter_map(|p| match p {
+            crate::hir::lower::BorrowedParam::Named(name) => Some(name),
+            _ => None,
+        }) {
+            fp = fold_unordered(fp, hash_one(&("borrowed-kind", name, result.borrowed_params.value_kinds.get(name))));
+        }
+    }
+    for (k, v) in result.borrowed_params.methods.iter() {
+        fp = fold_unordered(fp, hash_one(&("borrowed-method", k, v)));
+    }
+    for (k, v) in result.readonly_params.iter() {
+        fp = fold_unordered(fp, hash_one(&("readonly", k, v)));
+    }
     fp
 }
 
@@ -2683,6 +2715,9 @@ impl InterfaceSliceIndex {
         }
         for (m, arity) in result.fn_arities.iter() {
             index.add(&key_name_parts(m), hash_one(&("arity", m, arity)), Vec::new(), false);
+        }
+        for (m, ro) in result.readonly_params.iter() {
+            index.add(&key_name_parts(m), hash_one(&("readonly", m, ro)), Vec::new(), false);
         }
         for (k, ty) in result.fn_return_types.iter() {
             let payload = span_free_debug(ty);

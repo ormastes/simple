@@ -4,6 +4,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 module="$root/src/os/crypto/aes256_gcm.spl"
 lib="$root/src/lib/common/crypto/aes_gcm.spl"
+ct="$root/src/lib/common/crypto/constant_time.spl"
 registry="$root/src/compiler_rust/compiler/src/codegen/runtime_sffi.rs"
 interpreter="$root/src/compiler_rust/compiler/src/interpreter_extern/mod.rs"
 
@@ -45,8 +46,15 @@ for symbol in rt_bytes_u8_at rt_tls13_aes256_gcm_encrypt rt_tls13_aes256_gcm_dec
 done
 
 # Constant-time tag comparison moved with the GCM authority to
-# std.common.crypto.aes_gcm; the once-per-message key schedule stays here.
-grep -q 'diff = diff | (_u8_at(expected_tag, i) ^ _u8_at(tag, i))' "$lib"
+# std.common.crypto.aes_gcm, which delegates all three decrypt entrypoints
+# (AES-128/192/256-GCM) to the barrier-backed constant_time_compare_bytes
+# helper in std.common.crypto.constant_time; the once-per-message key
+# schedule stays here.
+grep -q '^use std\.common\.crypto\.constant_time\.{constant_time_compare_bytes}$' "$lib"
+[ "$(grep -c 'if not constant_time_compare_bytes(expected_tag, tag):' "$lib")" -eq 3 ]
+grep -q 'diff = diff | ((a\[i\] as i64) \^ (b\[i\] as i64))' "$ct"
+grep -q 'black_box_is_zero(diff)' "$ct"
+grep -q '^extern fn rt_black_box(value: i64) -> i64$' "$ct"
 [ "$(grep -c 'val schedule = aes256_key_expansion(key)' "$module")" -eq 2 ]
 # Formerly: the ambiguous fast-path fallback had to stay behind an explicit
 # guard. The fast path was deleted in the rewrite; guard against its return.
@@ -55,4 +63,4 @@ if grep -q 'fast\.len()' "$module"; then
     exit 1
 fi
 
-echo "AES-256-GCM SFFI authority audit: PASS (33 audited byte-read calls/1 module extern; rt_tls13_aes256_gcm_{encrypt,decrypt} remain registry/interpreter-backed for ssh_cipher_live; constant-time tag accumulator in std.common.crypto.aes_gcm; once-per-message schedule retained; no unsafe wrappers or forced inlining)"
+echo "AES-256-GCM SFFI authority audit: PASS (33 audited byte-read calls/1 module extern; rt_tls13_aes256_gcm_{encrypt,decrypt} remain registry/interpreter-backed for ssh_cipher_live; barrier-backed constant_time_compare_bytes in std.common.crypto.{aes_gcm,constant_time}; once-per-message schedule retained; no unsafe wrappers or forced inlining)"

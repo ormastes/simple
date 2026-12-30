@@ -13,11 +13,12 @@
 # native_handler_owner_binding_spec E1034; absolute keeps the lazy shape)
 use .json_helpers.{Q, LB, RB, SB_L, SB_R, jp, js, jo1, jo2, extract_field, jsonrpc_result, jsonrpc_error, lsp_query_path, query_visibility_path, saml_cli_path, read_stdin_message, write_stdout_message, lsp_framing_error, lsp_transport_write_failed, lsp_reset_transport_state, lsp_transport_promote}
 use .protocol.{make_init_response, make_tools_list, lsp_protocol_promote}
-use app.protocol.mcp_request_envelope.{mcp_parse_request_envelope_v1}
+use app.protocol.mcp_request_envelope.{McpRequestEnvelopeV1, mcp_parse_request_envelope_v1}
 use std.common.json.tokenizer.{json_tokenizer_table}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use app.io.minimal_runtime_ops.{env_get, get_args, report_error, file_exists, file_read_text}
-use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use app.io.minimal_runtime_ops.{file_size, file_is_regular_no_follow}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 
 val SERVER_NAME = "simple-lsp-mcp"
 val SERVER_VERSION = "0.9.8"
@@ -26,6 +27,7 @@ val SERVER_VERSION = "0.9.8"
 # vars are garbage-truthy and read+assign in one fn triggers local-shadow bug).
 var _LSP_SHUTDOWN_REQUESTED: i64 = 0
 var _LSP_EXIT_REQUESTED: i64 = 0
+var _LSP_CODE_MODE_FLAG: i64 = 0
 var _LSP_PINNED_PACK_GENERATION: text = ""
 var _LSP_PACK_GEN_POISONED: text = ""
 const _LSP_MAX_PACK_MANIFEST_BYTES: i64 = 1048576
@@ -94,6 +96,12 @@ fn _lsp_colon_byte_offset(line: text) -> i64:
 fn _lsp_read_manifest_generation(path: text) -> Result<text, text>:
     if not file_exists(path):
         return Err("pack_manifest.sdn missing at " + path)
+    if not file_is_regular_no_follow(path):
+        return Err("pack_manifest.sdn must be a regular non-symlink file at " + path)
+    if file_size(path) < 0:
+        return Err("pack_manifest.sdn size unreadable at " + path)
+    if file_size(path) > _LSP_MAX_PACK_MANIFEST_BYTES:
+        return Err("pack_manifest.sdn exceeds size limit at " + path)
     val content = file_read_text(path)
     if content.trim() == "":
         return Err("pack_manifest.sdn unreadable or empty at " + path)
@@ -171,6 +179,19 @@ fn _lsp_exit_flag() -> i64:
 fn _lsp_set_exit_flag(v: i64):
     _LSP_EXIT_REQUESTED = v
 
+fn _lsp_code_mode_flag() -> i64:
+    _LSP_CODE_MODE_FLAG
+
+# reason: opt-in MCP Code Mode profile toggle exposed for CLI and unit specs
+@allow(primitive_api)
+pub fn lsp_set_code_mode(enabled: bool):
+    _LSP_CODE_MODE_FLAG = if enabled: 1 else: 0
+
+# reason: opt-in MCP Code Mode profile predicate exposed for CLI and unit specs
+@allow(primitive_api)
+pub fn lsp_is_code_mode() -> bool:
+    _lsp_code_mode_flag() == 1
+
 pub fn lsp_reset_lifecycle_state():
     _lsp_set_shutdown_flag(0)
     _lsp_set_exit_flag(0)
@@ -232,6 +253,8 @@ pub fn simple_lsp_mcp_clean_args(args: [text]) -> [text]:
         if simple_lsp_mcp_is_log_option(arg):
             if arg == "--log-mode" or arg == "--progress":
                 i = i + 1
+        elif arg == "--code-mode" or arg == "--profile=code-mode" or arg == "--profile=code_mode":
+            pass_do_nothing
         else:
             cleaned.push(arg)
         i = i + 1
@@ -275,9 +298,15 @@ fn simple_lsp_mcp_get_args() -> [text]:
     args
 
 fn lsp_tools_list_result(id: text) -> text:
+    if lsp_is_code_mode():
+        use app.simple_lsp_mcp.code_mode.{lsp_code_mode_tools_list_response}
+        return lsp_code_mode_tools_list_response(id)
     make_tools_list(id)
 
 fn lsp_initialize_result(id: text) -> text:
+    if lsp_is_code_mode():
+        use app.simple_lsp_mcp.code_mode.{lsp_code_mode_init_response}
+        return lsp_code_mode_init_response(id, SERVER_NAME, SERVER_VERSION)
     make_init_response(id)
 
 # Tool/resource dispatch wrappers — each carries its own local `.tools` import
@@ -286,6 +315,10 @@ fn lsp_initialize_result(id: text) -> text:
 fn dispatch_tools_call(id: text, msg: text) -> text:
     use app.simple_lsp_mcp.tools.{handle_tool_call}
     handle_tool_call(id, msg)
+
+fn dispatch_code_mode_call(id: text, tool_name: text, args_raw: text) -> text:
+    use app.simple_lsp_mcp.code_mode.{lsp_code_mode_dispatch}
+    lsp_code_mode_dispatch(id, tool_name, args_raw)
 
 fn dispatch_resources_list(id: text) -> text:
     use app.simple_lsp_mcp.tools.{handle_resources_list}
@@ -313,6 +346,9 @@ fn dispatch_logging_set_level(id: text, msg: text) -> text:
 
 pub fn lsp_handle_message(msg: text) -> text:
     val envelope = mcp_parse_request_envelope_v1(msg)
+    lsp_handle_message_with_envelope(msg, envelope)
+
+fn lsp_handle_message_with_envelope(msg: text, envelope: McpRequestEnvelopeV1) -> text:
     if not envelope.valid:
         val reason = if envelope.error_code == -32700: "Parse error" else: "Invalid Request"
         return jsonrpc_error(envelope.request_id_raw, envelope.error_code, reason)
@@ -346,6 +382,11 @@ pub fn lsp_handle_message(msg: text) -> text:
                 val req_gen_err = lsp_check_pack_generation_v1(req_gen)
                 if req_gen_err != "":
                     return _lsp_fail_closed_pack_gen(id, req_gen_err)
+            val cm_name = extract_field(params, "name")
+            if cm_name == "code_search" or cm_name == "code_describe" or cm_name == "code_run":
+                use std.common.code_mode.mcp_adapter.{cm_json_extract_obj}
+                val cm_args = cm_json_extract_obj(params, "arguments")
+                return dispatch_code_mode_call(id, cm_name, if cm_args != "": cm_args else: "{}")
         return dispatch_tools_call(id, msg)
     if method == "resources/list":
         return dispatch_resources_list(id)
@@ -392,7 +433,7 @@ fn _lsp_serve_one_iteration(request_scope_enabled: bool) -> bool:
         return false
     val envelope = mcp_parse_request_envelope_v1(msg)
     val promote_view = envelope.valid and envelope.has_id and envelope.method == "tools/call"
-    val response = lsp_handle_message(msg)
+    val response = lsp_handle_message_with_envelope(msg, envelope)
     if response.byte_len() > 0:
         write_stdout_message(response)
         if lsp_transport_write_failed():
@@ -441,6 +482,14 @@ fn main() -> i64:
     if not log_opts.valid:
         report_error("simple-lsp-mcp", log_opts.error)
         return 1
+
+    val env_cm = (env_get("SIMPLE_MCP_CODE_MODE") ?? "").trim().to_lower()
+    val env_prof = (env_get("SIMPLE_MCP_PROFILE") ?? "").trim().to_lower()
+    var enable_cm = env_cm == "1" or env_cm == "true" or env_prof == "code-mode" or env_prof == "code_mode"
+    for ra in raw_args:
+        if ra == "--code-mode" or ra == "--profile=code-mode" or ra == "--profile=code_mode":
+            enable_cm = true
+    lsp_set_code_mode(enable_cm)
 
     val args = simple_lsp_mcp_clean_args(raw_args)
     if args.len() == 0:

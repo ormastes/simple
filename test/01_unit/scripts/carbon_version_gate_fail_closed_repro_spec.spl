@@ -1,0 +1,67 @@
+"""
+# Carbon version gate: an interrupted or empty run is an ERROR
+
+Reproducer for carbon_version_gate_pass_after_interrupt_2026-12-23.
+`build-carbon-libs.shs --check-versions` used to answer
+`PASS —  pack(s) verified` with rc 0 after a TERM, and `PASS — 0 pack(s)` when
+no pack was planned. The fixture sidecar breaks the run at a fixed point.
+"""
+# @req carbon_version_gate_pass_after_interrupt_2026-12-23
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
+val FIXTURE = r"""set -u
+gate=$PWD/scripts/build/build-carbon-libs.shs
+fx=$(mktemp -d) || exit 3
+trap 'rm -rf "$fx"' EXIT
+r=$fx/repo
+mkdir -p "$r/config/build" "$r/src/lib/common"
+printf 'schema: "simple.carbon-lib-packs/v1"\n\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    simple_common, common, library, 1.0.0, 1, 0, src/lib/common, none\n' > "$r/config/build/carbon_lib_packs.sdn"
+printf 'pub fn base_id() -> i64: 1\n' > "$r/src/lib/common/mod.spl"
+git -C "$r" init -q
+git -C "$r" add -f -A 2>/dev/null
+git -C "$r" -c user.name=t -c user.email=t@invalid commit -q -m base
+sidecar() {
+    { printf '#!/bin/sh\n'; cat; } > "$fx/sidecar"
+    chmod +x "$fx/sidecar"
+}
+gate() {
+    out=$(sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$fx/gate.pid" "$gate" --check-versions --root "$r" --base HEAD "$@" 2>/dev/null)
+    printf 'rc=%s last=%s\n' "$?" "$(printf '%s\n' "$out" | tail -n 1)"
+}
+"""
+
+fn run_gate(scenario: text) -> text:
+    """Run one gate scenario on a one-pack repo; returns `rc=<n> last=<verdict>`."""
+    val dir = "build/native_probe/carbon-gate-repro-{getpid()}-{time_now_unix_micros()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    expect(file_write(dir + "/run.sh", FIXTURE + scenario)).to_equal(true)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + dir + "/run.sh")
+    val (out, _err, _rc) = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(dir)
+    out.trim()
+
+describe "carbon version gate verdict":
+    it "answers ERROR when a signal interrupts the run":
+        step("TERM the gate while it computes the first pack digest")
+        val got = run_gate(r"""printf 'kill -TERM "$(cat "%s")"\nexit 1\n' "$fx/gate.pid" | sidecar
+gate --sidecar-bin "$fx/sidecar"
+""")
+        expect(got).to_equal("rc=143 last=ERROR — interrupted by a signal; nothing was verified")
+
+    it "answers ERROR when no pack was planned":
+        step("Empty the plan table just before its rows are counted")
+        val got = run_gate(r"""mkdir -p "$fx/bin"
+cat > "$fx/bin/awk" <<EOF
+#!/usr/bin/env sh
+case "\$*" in *'NR+0'*/plan.tsv) for a in "\$@"; do :; done; : > "\$a" ;; esac
+exec "$(command -v awk)" "\$@"
+EOF
+chmod +x "$fx/bin/awk"
+PATH="$fx/bin:$PATH"
+gate
+""")
+        expect(got).to_equal("rc=2 last=ERROR — only 0 of 1 pack(s) planned; nothing was verified")

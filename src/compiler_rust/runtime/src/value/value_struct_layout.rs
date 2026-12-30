@@ -17,6 +17,71 @@ use super::tags;
 
 unsafe extern "C" {
     fn rt_struct_type_id(value: i64) -> i64;
+    fn rt_struct_alloc_typed(size: i64, type_id: i64) -> *mut u8;
+}
+
+/// Return the runtime type ID registered for `v` via `rt_struct_alloc_typed`,
+/// or `0` when `v` is not a typed compiled struct/class allocation.
+#[inline]
+pub fn rt_struct_type_id_of(v: RuntimeValue) -> i64 {
+    if v.tag() != tags::TAG_HEAP {
+        return 0;
+    }
+    unsafe { rt_struct_type_id(v.to_raw() as i64) }
+}
+
+pub const RT_STRUCT_VALUE_BYTES_QUERY_TAG: u64 = 0x5;
+pub const RT_STRUCT_VALUE_LAYOUT_QUERY_TAG: u64 = 0x7;
+pub const RT_STRUCT_LAYOUT_PRESENT_BIT: u64 = 0x1;
+pub const RT_STRUCT_LAYOUT_HAS_VTABLE_BIT: u64 = 0x2;
+pub const RT_STRUCT_LAYOUT_MAX_FIELDS: usize = 13;
+
+pub const RT_SFIELD_AUTO: u32 = 0;
+pub const RT_SFIELD_RAW64: u32 = 1;
+pub const RT_SFIELD_BOOL: u32 = 2;
+pub const RT_SFIELD_F64: u32 = 3;
+pub const RT_SFIELD_F32: u32 = 4;
+pub const RT_SFIELD_TAGGED: u32 = 5;
+
+#[inline]
+pub fn unpack_struct_layout_field_kind(layout_desc: u64, field_index: usize) -> u32 {
+    if (layout_desc & RT_STRUCT_LAYOUT_PRESENT_BIT) == 0 || field_index >= RT_STRUCT_LAYOUT_MAX_FIELDS {
+        return RT_SFIELD_AUTO;
+    }
+    ((layout_desc >> (3 + 3 * field_index)) & 0x7) as u32
+}
+
+/// Look up `(untagged_base_ptr, byte_size, layout_desc)` if `v` is a `TAG_HEAP`
+/// allocation registered with `RT_BASIC_KIND_STRUCT` in the out-of-band
+/// `struct_type_registry` (used in AOT builds where `VALUE_STRUCT_LAYOUTS` is
+/// empty, or for unnamed struct copy blocks). Returns `None` for classes.
+#[inline]
+pub fn lookup_raw_value_struct_info(v: RuntimeValue) -> Option<(usize, usize, u64)> {
+    if v.tag() != tags::TAG_HEAP {
+        return None;
+    }
+    let base = (v.to_raw() as usize) & !7usize;
+    if base < 4096 {
+        return None;
+    }
+    let bytes = unsafe { rt_struct_type_id(((base as u64) | RT_STRUCT_VALUE_BYTES_QUERY_TAG) as i64) };
+    if bytes <= 0 {
+        return None;
+    }
+    let layout = unsafe { rt_struct_type_id(((base as u64) | RT_STRUCT_VALUE_LAYOUT_QUERY_TAG) as i64) };
+    Some((base, bytes as usize, if layout > 0 { layout as u64 } else { 0 }))
+}
+
+/// Allocate a typed compiled struct/class block through `rt_struct_alloc_typed`
+/// and zero-initialize it.
+#[inline]
+pub unsafe fn alloc_typed_struct_raw(size: i64, type_id: i64) -> *mut u8 {
+    let alloc_size = size.max(8);
+    let ptr = rt_struct_alloc_typed(alloc_size, type_id);
+    if !ptr.is_null() {
+        std::ptr::write_bytes(ptr, 0, alloc_size as usize);
+    }
+    ptr
 }
 
 /// Storage encoding of one 8-byte (or 4-byte `F32`) value-struct field slot,
@@ -126,4 +191,19 @@ pub unsafe fn read_struct_i64(base: usize, byte_offset: u32) -> i64 {
 #[inline]
 pub unsafe fn read_struct_u32(base: usize, byte_offset: u32) -> u32 {
     std::ptr::read_unaligned((base + byte_offset as usize) as *const u32)
+}
+
+#[inline]
+pub unsafe fn write_struct_u64(base: usize, byte_offset: u32, value: u64) {
+    std::ptr::write_unaligned((base + byte_offset as usize) as *mut u64, value)
+}
+
+#[inline]
+pub unsafe fn write_struct_i64(base: usize, byte_offset: u32, value: i64) {
+    std::ptr::write_unaligned((base + byte_offset as usize) as *mut i64, value)
+}
+
+#[inline]
+pub unsafe fn write_struct_u32(base: usize, byte_offset: u32, value: u32) {
+    std::ptr::write_unaligned((base + byte_offset as usize) as *mut u32, value)
 }

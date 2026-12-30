@@ -1,0 +1,77 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# Bug: interpreter_for_two_variables_over_dictionary_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Reproducer for `interpreter_for_two_variables_over_dictionary_2026-12-24`:
+`for k, v in d:` over a dictionary failed in the HIR interpreter with
+`string index out of bounds` (or bound characters of 2-character keys) because
+`eval_for` pushed only decoded keys instead of `(key, value)` pairs when
+destructuring into `__for_tuple_elem`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_for_dict_repro(src: text) -> text:
+    val module = parse_full_frontend(src, "for_two_vars_dict_repro.spl", "for_two_vars_dict_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("for_two_vars_dict_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Reproducer: HIR interpreter for k, v in dict":
+    it "iterates (key, value) pairs for single-character keys without string index out of bounds":
+        val src = """fn main() -> text:
+    val d: Dict<text, i64> = {"k": 9, "n": 4}
+    var out = ""
+    for k, v in d:
+        if out != "":
+            out = out + ","
+        out = out + "{k}={v}"
+    out
+"""
+        expect(run_for_dict_repro(src)).to_equal("str:k=9,n=4")
+
+    it "binds full two-character keys and numeric values instead of slicing the key string":
+        val src = """fn main() -> text:
+    val d: Dict<text, i64> = {"ab": 99, "cd": 42}
+    var out = ""
+    for k, v in d:
+        if out != "":
+            out = out + ","
+        out = out + "{k}:{v}"
+    out
+"""
+        expect(run_for_dict_repro(src)).to_equal("str:ab:99,cd:42")
+
+    it "supports parenthesized for (k, v) in d identically":
+        val src = """fn main() -> text:
+    val d: Dict<text, i64> = {"k": 9, "n": 4}
+    var sum = 0
+    var keys = ""
+    for (k, v) in d:
+        keys = keys + k
+        sum = sum + v
+    "{keys}:{sum}"
+"""
+        expect(run_for_dict_repro(src)).to_equal("str:kn:13")
+
+    it "preserves single-variable for k in d iterating keys":
+        val src = """fn main() -> text:
+    val d: Dict<text, i64> = {"k": 9, "n": 4}
+    var keys = ""
+    for k in d:
+        keys = keys + k
+    keys
+"""
+        expect(run_for_dict_repro(src)).to_equal("str:kn")

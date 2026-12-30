@@ -15,7 +15,8 @@ use compiler.driver.cache.gateway.scv_build_validation_receipt_archive_v1.{
 # The manager owns every canonical transition and published output. Worker
 # processes own isolated attempt directories and return encoded receipts.
 use app.io.args_ops.{get_args}
-use app.io.env_ops.{cwd, host_os}
+use app.io.env_ops.{cwd, host_os, env_get}
+use std.io_runtime.{getpid}
 use app.io.file_ops.{file_exists, file_read, file_read_regular_no_follow_bounded,
     file_atomic_write, file_append, file_lock, file_unlock, file_copy, file_delete, file_create_exclusive,
     file_hash_sha256, file_is_regular_no_follow, file_publish_noreplace,
@@ -42,6 +43,17 @@ use app.buildrunner.runner.{build_runner_start, build_runner_task_index, build_r
     build_runner_decode_bound_v2, build_runner_decode_bound_with_wal_v2,
     build_runner_journal_manifest_digest_v1, build_runner_encode_bound_journal_v1}
 use app.buildrunner.host_slots_v1.{build_runner_live_host_slots_v1}
+use app.buildrunner.local_scheduler_types_v1.{
+    ACTION_CLASS_CODEGEN, ACTION_CLASS_LINK_LTO,
+    ADMIT_GRANTED, ADMIT_STRUCTURALLY_IMPOSSIBLE, ADMIT_UNKNOWN_CAPACITY_WAIT,
+    SchedulerActionSpecV1, SchedulerSessionV1
+}
+use app.buildrunner.local_scheduler_client_v1.{
+    local_scheduler_client_register_v1, local_scheduler_client_submit_v1,
+    local_scheduler_client_ack_launch_v1, local_scheduler_client_complete_v1,
+    local_scheduler_client_cancel_session_v1, local_scheduler_client_close_session_v1,
+    local_scheduler_cli_dispatch_v1, local_scheduler_resolve_effective_dir_v1
+}
 use app.buildrunner.unit_offload_cas_v1.{unit_offload_dispatch_cli_v1}
 use app.bootstrap_builder.worker.{builder_worker_execute_v1, builder_worker_environment_digest_v1}
 use app.bootstrap_builder.failure_policy.{builder_failure_class_v1}
@@ -140,7 +152,10 @@ fn builder_cli_exact_repeat_ok_v1(run: BuildRunV1, config: BuilderCliV1,
     val stamp_path = config.state + "/verified_run.sdn"
     if not file_exists(stamp_path) or not file_exists(config.state + "/journal.sdn"):
         return false
-    if file_read(stamp_path) != "BUILDER_VERIFIED_RUN_V1\t{manifest_digest}\n":
+    val stamp_text = match file_read_regular_no_follow_bounded(stamp_path, 4096):
+        case Ok(v): v
+        case Err(_): return false
+    if stamp_text != "BUILDER_VERIFIED_RUN_V1\t{manifest_digest}\n":
         return false
     # A copied legacy stamp must never bypass a different journal identity.
     val expected = "BUILDER_MANAGER_V1\t{manifest_digest}\n"
@@ -405,8 +420,20 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         return 2
     val journal = config.state + "/journal.sdn"
     if file_exists(journal):
-        val wal_content = if file_exists(wal_path): file_read(wal_path) else: ""
-        match build_runner_decode_bound_with_wal_v2(run, file_read(journal), wal_content, manifest_digest):
+        val wal_content = if file_exists(wal_path):
+            match file_read_regular_no_follow_bounded(wal_path, 16777216):
+                case Ok(v): v
+                case Err(msg):
+                    print "builder: cannot read wal: {msg}"
+                    return 2
+        else:
+            ""
+        val journal_content = match file_read_regular_no_follow_bounded(journal, 16777216):
+            case Ok(v): v
+            case Err(msg):
+                print "builder: cannot read journal: {msg}"
+                return 2
+        match build_runner_decode_bound_with_wal_v2(run, journal_content, wal_content, manifest_digest):
             case Ok(restored): state = restored
             case Err(message):
                 print "builder: cannot resume: {message}"
@@ -521,10 +548,37 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         print "builder: retained failure authority invalid; cleanup={cleaned}"
         return 2
     var idle_rounds: i64 = 0
+    val sched_res = local_scheduler_resolve_effective_dir_v1(config.local_scheduler_dir, config.no_local_scheduler)
+    var sched_dir = sched_res.0
+    val sched_strict = sched_res.1
+    val sched_session_id = if sched_dir != "": "br-{getpid()}-{manifest_digest}" else: ""
+    var sched_grants: Dict<text, (i64, text)> = {}
+    if sched_dir != "":
+        val reg_sess = SchedulerSessionV1(
+            session_id: sched_session_id,
+            client_pid: getpid(),
+            worktree_root: source_root,
+            output_root: output_root,
+            producer_id: "buildrunner",
+            weight_x100: 100,
+            threads_cap: 0,
+            registered_at_ms: 0,
+            closed: false
+        )
+        val reg_resp = local_scheduler_client_register_v1(sched_dir, reg_sess, 5000)
+        if reg_resp.request_id == "" or reg_resp.status != 0:
+            if sched_strict:
+                val cleaned = builder_cli_cancel_v1(active)
+                print "builder: local scheduler unreachable or refused session in {sched_dir}; cleanup={cleaned}"
+                return 2
+            print "builder: local scheduler unavailable ({sched_res.2}); falling back to standalone mode"
+            sched_dir = ""
     var exit_wait = child_exit_wait_new(64)
     for attempt in active: exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
     while not build_runner_done(state):
         if file_exists(config.state + "/cancel.request"):
+            if sched_dir != "":
+                val _ = local_scheduler_client_cancel_session_v1(sched_dir, sched_session_id, 5000)
             val cleaned = builder_cli_cancel_v1(active)
             val unknown_cleaned = builder_cli_cancel_v1(unknown)
             print "builder: cancelled; worker cleanup confirmed={cleaned}; unknown cleanup={unknown_cleaned}"
@@ -572,6 +626,10 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                             state.error = "worker result collection authority unresolved"
                             print "builder: {task.id} result collection unresolved: {message}"
                     if collected_ok:
+                        if sched_dir != "" and sched_grants.contains_key(task.id):
+                            val sg = sched_grants[task.id]
+                            val cause = if receipt.status == "OK": "exited" elif receipt.status == "TIMEOUT": "timeout" else: "error"
+                            val _ = local_scheduler_client_complete_v1(sched_dir, sg.0, sg.1, receipt.exit_code, cause, 0, 0, 5000)
                         if not builder_cli_inputs_match_v1(task, source_root, scv):
                             state.error = "producer/input changed during execution of " + task.id
                         val observed = builder_cli_hash_outputs_v1(task,
@@ -618,6 +676,8 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                 state_dirty = true
         active = remaining
         if state.error != "":
+            if sched_dir != "":
+                val _ = local_scheduler_client_cancel_session_v1(sched_dir, sched_session_id, 5000)
             val cleaned = builder_cli_cancel_v1(active)
             val unknown_cleaned = builder_cli_cancel_v1(unknown)
             val flushed_err = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "cleanup-wal")
@@ -672,11 +732,55 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                 val task_worker_kib = if task.memory_limit_bytes > 0: (task.memory_limit_bytes + 1023) / 1024 else: 0
                 for host in run.hosts:
                     if build_runner_live_host_slots_v1(state, host.id, host.transport, task_worker_kib) > 0:
-                        state = build_runner_dispatch(state, index, host.id)
-                        wal_batch = task_journal_batch_push_v1(wal_batch, "DISPATCH", state.tasks[index], index, host.id, "RUNNING")
-                        dispatch_wave = dispatch_wave.push((index, task, host))
-                        state_dirty = true
-                        changed = true
+                        var sched_ok = true
+                        if sched_dir != "" and host.transport == "local":
+                            val act_cls = if task.id.contains("link"): ACTION_CLASS_LINK_LTO else: ACTION_CLASS_CODEGEN
+                            val act = SchedulerActionSpecV1(
+                                action_id: task.id,
+                                session_id: sched_session_id,
+                                idempotency_key: "{sched_session_id}:{task.id}:{task.attempt}",
+                                action_class: act_cls,
+                                min_cpu_slots: 1,
+                                max_cpu_slots: 1,
+                                est_ram_kib: task_worker_kib,
+                                expected_duration_ms: 0,
+                                has_duration_evidence: false,
+                                link_slots: if act_cls == ACTION_CLASS_LINK_LTO: 1 else: 0,
+                                priority: 0,
+                                output_lock_key: output_root,
+                                parent_grant_id: "",
+                                replayable: true,
+                                has_estimate: task_worker_kib > 0,
+                                producer_id: "buildrunner",
+                                backend: "default",
+                                target: "host",
+                                profile: "default",
+                                size_bucket: "std",
+                                lower_memory_hint: "",
+                                submitted_at_ms: 0
+                            )
+                            val sresp = local_scheduler_client_submit_v1(sched_dir, act, 5000)
+                            val outcome = sresp.get_field("outcome")
+                            if sresp.request_id == "":
+                                state.error = "local scheduler unreachable while submitting " + task.id
+                                sched_ok = false
+                            elif outcome == ADMIT_STRUCTURALLY_IMPOSSIBLE:
+                                state.error = "local scheduler refused oversized task " + task.id + ": " + sresp.get_field("reason")
+                                sched_ok = false
+                            elif outcome == ADMIT_UNKNOWN_CAPACITY_WAIT:
+                                sched_ok = false
+                            elif outcome != ADMIT_GRANTED:
+                                sched_ok = false
+                            else:
+                                val g_gen = sresp.get_field("daemon_generation").to_int() ?? 1
+                                val g_id = sresp.get_field("grant_id")
+                                sched_grants[task.id] = (g_gen, g_id)
+                        if sched_ok:
+                            state = build_runner_dispatch(state, index, host.id)
+                            wal_batch = task_journal_batch_push_v1(wal_batch, "DISPATCH", state.tasks[index], index, host.id, "RUNNING")
+                            dispatch_wave = dispatch_wave.push((index, task, host))
+                            state_dirty = true
+                            changed = true
                         break
             if state.error != "": break
         if state.error == "" and dispatch_wave.len() > 0:
@@ -687,6 +791,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                 state.error = "cannot persist dispatch intent"
             else:
                 state_dirty = false
+                var wave_pos = 0
                 for item in dispatch_wave:
                     val index = item.0
                     val task = item.1
@@ -701,9 +806,13 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                             exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
                         val cleaned = builder_cli_cancel_v1(active)
                         val unknown_cleaned = builder_cli_cancel_v1(unknown)
+                        child_exit_wait_close(exit_wait)
                         print "builder: cancelled during dispatch; worker cleanup confirmed={cleaned}; unknown cleanup={unknown_cleaned}"
                         return 130
                     if attempt.error != "":
+                        if sched_dir != "" and sched_grants.contains_key(task.id):
+                            val sg = sched_grants[task.id]
+                            val _ = local_scheduler_client_complete_v1(sched_dir, sg.0, sg.1, 1, "launch_failed", 0, 0, 5000)
                         # Transport must guarantee no live process on a
                         # failed start; otherwise it returns a live handle.
                         state = build_runner_reap(state, task.id, task.attempt)
@@ -712,30 +821,51 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                         wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_FAIL", state.tasks[index], index, host.id, "FAILED")
                         if state.error == "" and not builder_write_result_v1(config.state + "/receipts/" + task.id + ".sdn", failed):
                             state.error = "cannot persist launch failure"
+                        # Revert any later wave entries that were flushed as DISPATCH but never spawned.
+                        var rem_pos = wave_pos + 1
+                        while rem_pos < dispatch_wave.len():
+                            val unstarted = dispatch_wave[rem_pos]
+                            val u_idx = unstarted.0
+                            val u_task = unstarted.1
+                            val u_host = unstarted.2
+                            if u_idx >= 0 and u_idx < state.statuses.len() and state.statuses[u_idx] == "RUNNING":
+                                state.statuses[u_idx] = "PENDING"
+                                wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_FAIL", state.tasks[u_idx], u_idx, u_host.id, "PENDING")
+                            rem_pos = rem_pos + 1
                         print "builder: {task.id} launch failed: {attempt.error}"
                         state.error = "transport launch failed for " + task.id + ": " + attempt.error
                         state_dirty = true
                         break
                     else:
+                        if sched_dir != "" and sched_grants.contains_key(task.id):
+                            val sg = sched_grants[task.id]
+                            val _ = local_scheduler_client_ack_launch_v1(sched_dir, sg.1, attempt.local_root, 5000)
                         build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "started", task)
                         active = active.push(attempt)
                         exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
                         print "builder: {task.id} dispatched host={host.id} attempt={task.attempt}"
+                    wave_pos = wave_pos + 1
         if state.error != "":
+            if sched_dir != "":
+                val _ = local_scheduler_client_cancel_session_v1(sched_dir, sched_session_id, 5000)
             val cleaned = builder_cli_cancel_v1(active)
+            val unknown_cleaned = builder_cli_cancel_v1(unknown)
             val flushed_err2 = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "cleanup-wal")
             wal_batch = flushed_err2.0
             val compacted_err2 = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "cleanup")
             wal_batch = compacted_err2.0
             val saved = compacted_err2.1
-            print "builder: {state.error}; cleanup={cleaned}; journal={saved}"
+            child_exit_wait_close(exit_wait)
+            print "builder: {state.error}; cleanup={cleaned}; unknown_cleanup={unknown_cleaned}; journal={saved}"
             return 2
         if task_journal_batch_needs_checkpoint_v1(wal_batch):
             val compacted = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "checkpoint")
             wal_batch = compacted.0
             if not compacted.1:
                 val cleaned = builder_cli_cancel_v1(active)
-                print "builder: journal checkpoint failed; cleanup={cleaned}"
+                val unknown_cleaned = builder_cli_cancel_v1(unknown)
+                child_exit_wait_close(exit_wait)
+                print "builder: journal checkpoint failed; cleanup={cleaned}; unknown_cleanup={unknown_cleaned}"
                 return 2
             state_dirty = false
         elif wal_batch.pending_events.len() > 0 or state_dirty:
@@ -743,10 +873,13 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
             wal_batch = flushed.0
             if not flushed.1:
                 val cleaned = builder_cli_cancel_v1(active)
-                print "builder: journal write failed; cleanup={cleaned}"
+                val unknown_cleaned = builder_cli_cancel_v1(unknown)
+                child_exit_wait_close(exit_wait)
+                print "builder: journal write failed; cleanup={cleaned}; unknown_cleanup={unknown_cleaned}"
                 return 2
             state_dirty = false
         if active.len() == 0 and not changed and not build_runner_done(state):
+            child_exit_wait_close(exit_wait)
             print "builder: no further runnable work; unresolved owned attempts={unknown.len()}"
             return 2
         if changed:
@@ -758,6 +891,8 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
             else: sleep_ms(budget)
             idle_rounds = idle_rounds + 1
     child_exit_wait_close(exit_wait)
+    if sched_dir != "":
+        val _ = local_scheduler_client_close_session_v1(sched_dir, sched_session_id, 5000)
     val final_compact = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "complete")
     if not final_compact.1:
         print "builder: final journal checkpoint failed"
@@ -1017,6 +1152,8 @@ fn build_runner_cli_dispatch_args_v1(raw_slice: [text], process: BuilderProcessP
         args = args.push(raw_slice[idx])
     if args.len() > 0 and (args[0] == "offload-dispatch" or args.contains("--offload-dispatch")):
         return unit_offload_dispatch_cli_v1(args)
+    if args.len() > 0 and (args[0] == "scheduler-daemon" or args[0] == "scheduler-status" or args[0] == "scheduler-grant" or args[0] == "scheduler-release" or args[0] == "scheduler-stop"):
+        return local_scheduler_cli_dispatch_v1(args)
     if args.len() > 0 and (args[0] == "managed-phases" or args[0] == "managed-phases-verify" or args[0] == "managed-tasks" or args[0] == "managed-tasks-verify" or args[0] == "managed-tasks-phase1-barrier" or args[0] == "managed-tasks-next-producer" or args[0] == "managed-tasks-next-hello"):
         if phase_capacity.is_none():
             print "builder: composed phase capacity authority is unavailable"
@@ -1057,6 +1194,8 @@ fn build_runner_cli_dispatch_args_v1(raw_slice: [text], process: BuilderProcessP
         print "buildrunner verify-settled --manifest FILE --state DIR [--source-root DIR] [--output-root DIR]"
         print "source snapshot opt-in for run/verify/verify-settled: --scv-session FILE"
         print "local Linux delegated capacity opt-in for run/verify/verify-settled: --linux-delegated-cgroup DIR"
+        print "local scheduler daemon opt-in for run: --local-scheduler-dir DIR"
+        print "buildrunner scheduler-daemon|scheduler-status|scheduler-grant|scheduler-release|scheduler-stop [--dir DIR]"
         print "buildrunner check --manifest FILE"
         print "buildrunner rt-map-checks"
         print "buildrunner worker --request FILE --attempt-root DIR --host ID"

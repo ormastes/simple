@@ -80,3 +80,53 @@ describe "literal array membership physical consumer":
         expect(dup).to_contain("rt_array_len")
         val empty = array_literal_mir("fn pick(key: i64) -> bool:\n    [].contains(key)\n", 512)
         expect(empty).to_not_contain("typed_mir=consumed")
+
+    it "masks the int8_t rt_contains fallback return word to its low byte before comparing to zero":
+        val graph = array_literal_graph("fn pick(key: i64) -> bool:\n    [1, 2].contains(key)\n", 272)
+        var raw_ids: [i64] = []
+        var mask_consts: [i64] = []
+        var zero_consts: [i64] = []
+        var masked_ids: [i64] = []
+        var ne_checks: [text] = []
+        for func in graph.functions.values():
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case Const(dest, MirConstValue.Int(v), _):
+                            if v == 255:
+                                mask_consts.push(dest.id)
+                            if v == 0:
+                                zero_consts.push(dest.id)
+                        case Call(Some(dest), func_op, _):
+                            match func_op.kind:
+                                case Const(MirConstValue.Str(name), _):
+                                    if name == "rt_contains":
+                                        raw_ids.push(dest.id)
+                                case _: ()
+                        case BinOp(dest, op, left, right):
+                            var lhs: i64 = -1
+                            var rhs: i64 = -1
+                            match left.kind:
+                                case Copy(l): lhs = l.id
+                                case Move(l): lhs = l.id
+                                case _: ()
+                            match right.kind:
+                                case Copy(r): rhs = r.id
+                                case Move(r): rhs = r.id
+                                case _: ()
+                            match op:
+                                case MirBinOp.BitAnd:
+                                    if raw_ids.contains(lhs) and mask_consts.contains(rhs):
+                                        masked_ids.push(dest.id)
+                                case MirBinOp.Ne:
+                                    if zero_consts.contains(rhs):
+                                        if masked_ids.contains(lhs):
+                                            ne_checks.push("masked")
+                                        elif raw_ids.contains(lhs):
+                                            ne_checks.push("raw")
+                                case _: ()
+                        case _: ()
+        expect(raw_ids.len()).to_be_greater_than(0)
+        expect(masked_ids.len()).to_be_greater_than(0)
+        expect(ne_checks).to_contain("masked")
+        expect(ne_checks).to_not_contain("raw")

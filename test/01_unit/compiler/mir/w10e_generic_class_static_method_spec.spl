@@ -1,0 +1,70 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""Repro & prevention for `native_generic_class_static_method_argument_divided_by_eight_2026-12-26`.
+
+A static method of a non-Dict generic class (e.g. `class Box<T>: held: T`)
+passes bare `T` arguments through `adapt_class_erased_raw_operands_v1` (raw
+words for integers/bools/records, bitcast IEEE-754 bits for floats, boxed for
+text/nil). `remember_static_method_call_hir_return_v1` previously decoded the
+returned `T` unconditionally as a tagged RuntimeValue (`40 -> 5`, `5 -> 0`,
+`1.5 -> 576179277326712832`).
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val STATIC_REPRO_SRC =
+    "class Box<T>:\n" +
+    "    held: T\n" +
+    "impl Box<T>:\n" +
+    "    static fn pick(c: bool, a: T, b: T) -> T:\n" +
+    "        if c: a else: b\n" +
+    "    static fn pick_ret(c: bool, a: T, b: T) -> T:\n" +
+    "        if c:\n" +
+    "            return a\n" +
+    "        b\n" +
+    "fn main() -> i64:\n" +
+    "    print(\"i:\{Box.pick(true, 40, 6)} \{Box.pick(true, 5, 6)} \{Box.pick_ret(true, 40, 6)} \{Box.pick_ret(false, 40, 6)}\")\n" +
+    "    print(\"f:\{Box.pick(true, 1.5, 2.5)} \{Box.pick_ret(false, 1.5, 2.5)}\")\n" +
+    "    print(\"b:\{Box.pick(true, true, false)} \{Box.pick(false, true, false)}\")\n" +
+    "    print(\"t:\{Box.pick(true, \"ok\", \"no\")} \{Box.pick_ret(false, \"ok\", \"no\")}\")\n" +
+    "    0\n"
+
+val STATIC_PREVENTION_SRC =
+    "class Pt:\n" +
+    "    x: i64\n" +
+    "    y: i64\n" +
+    "class Box<T>:\n" +
+    "    held: T\n" +
+    "impl Box<T>:\n" +
+    "    static fn pick(c: bool, a: T, b: T) -> T:\n" +
+    "        if c: a else: b\n" +
+    "class DictBox<T>:\n" +
+    "    items: Dict<i64, T>\n" +
+    "impl DictBox<T>:\n" +
+    "    static fn pick(c: bool, a: T, b: T) -> T:\n" +
+    "        if c: a else: b\n" +
+    "fn free_pick<T>(c: bool, a: T, b: T) -> T:\n" +
+    "    if c: a else: b\n" +
+    "fn main() -> i64:\n" +
+    "    val p = Box.pick(true, Pt(x: 7, y: 9), Pt(x: 1, y: 2))\n" +
+    "    print(\"pt:\{p.x} \{p.y}\")\n" +
+    "    print(\"named:\{Box.pick(c: true, a: 40, b: 6)}\")\n" +
+    "    print(\"dict:\{DictBox.pick(true, 40, 6)} \{DictBox.pick(true, 1.5, 2.5)}\")\n" +
+    "    print(\"free:\{free_pick(true, 40, 6)} \{free_pick(true, 1.5, 2.5)}\")\n" +
+    "    print(\"neg:\{Box.pick(true, -24, 6)} \{Box.pick(true, 0, 6)}\")\n" +
+    "    0\n"
+
+describe "static method of non-Dict generic class returning T":
+    if host_os() != "linux":
+        skip("preserves i64, f64, bool, and text values natively", "the link line uses Linux linker flags")
+        skip("preserves struct, named-arg, dict-class, free-generic, and negative values", "the link line uses Linux linker flags")
+    else:
+        it "preserves i64, f64, bool, and text values natively":
+            val expected = "i:40 5 40 6\nf:1.5 2.5\nb:true false\nt:ok no\n"
+            expect(native_program_output(STATIC_REPRO_SRC, "w10e_static_gen_repro")).to_equal(expected)
+
+        it "preserves struct, named-arg, dict-class, free-generic, and negative values":
+            val expected = "pt:7 9\nnamed:40\ndict:40 1.5\nfree:40 1.5\nneg:-24 0\n"
+            expect(native_program_output(STATIC_PREVENTION_SRC, "w10e_static_gen_prev")).to_equal(expected)

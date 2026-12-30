@@ -1,0 +1,112 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl 5%
+# bug: stage2_tool_build_omits_default_argument_in_call_2026-12-23
+"""
+## Purpose and audience
+
+Everything the prescan records about a private function is missing when the
+module was prescanned from its interface. This spec compares the MIR of a module
+lowered after an interface prescan with the MIR after a full prescan, for each
+kind of private callee, for the maintainers of the native build.
+"""
+use std.spec.*
+use std.spec.step
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_hir_cache.{hir_cache_interface_dead_weight_prune_v1}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val ROW = "struct Row:\n    id: i64\n    label: text\n\n"
+
+fn rpv_hir(source: text, name: text) -> HirModule:
+    val path = name.replace(".", "/") + ".spl"
+    val ast = parse_full_frontend(source, path, name, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules[name] = ast
+    val sources = [SourceFile(path: path, content: source, module_name: name)]
+    var lowering = hirlowering_for_module(name, module_surfaces_from_modules(modules, sources).unwrap())
+    lowering.lower_module(ast)
+
+fn rpv_kind(printed: text) -> text:
+    printed.split("(")[0]
+
+# What an instruction does, without symbol ids and printed field order.
+fn rpv_line(kind: MirInstKind) -> text:
+    match kind:
+        case MirInstKind.Call(_, callee, args):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(called), type_):
+                    var returned = "?"
+                    match type_.kind:
+                        case MirTypeKind.FuncPtr(signature): returned = rpv_kind("{signature.return_type.kind}")
+                        case _: ()
+                    "call {called} args={args.len()} returns {returned}"
+                case _: "call indirect args={args.len()}"
+        case MirInstKind.GetField(_, _, index): "field {index}"
+        case MirInstKind.Const(_, value, type_): "const {value} {rpv_kind(\"{type_.kind}\")}"
+        case _: rpv_kind("{kind}")
+
+# The instructions of `run`, one per line, after any lowering errors.
+fn rpv_run_mir(source: text, name: text, from_interface: bool) -> text:
+    val full = rpv_hir(source, name)
+    var providers: Dict<text, HirModule> = {}
+    if from_interface:
+        val (surface, _stats) = hir_cache_interface_dead_weight_prune_v1(full)
+        for f in surface.functions.values():
+            if f.name == "_make": fail("the interface still has _make, so this compares nothing")
+        providers[name] = surface
+    else:
+        providers[name] = full
+    var lowering = MirLowering.new(full.symbols)
+    lowering.prescan_module_struct_names(providers, name)
+    val mir = lowering.lower_module(full, [], false)
+    var lines: [text] = ["errors={lowering.errors.len()}"]
+    for e in lowering.errors:
+        lines = lines.push(e.message)
+    for f in mir.functions.values():
+        if f.name.ends_with("run"):
+            for block in f.blocks:
+                for inst in block.instructions:
+                    lines = lines.push(rpv_line(inst.kind))
+    lines.join("\n").replace(name, "MOD").replace(name.replace(".", "__"), "MOD")
+
+# Registries are process-wide, so each order uses its own module name.
+fn rpv_expect_same(source: text, tag: text):
+    val after_interface = rpv_run_mir(source, "app.rpv_{tag}_a", true)
+    val after_full = rpv_run_mir(source, "app.rpv_{tag}_b", false)
+    expect(after_full).to_start_with("errors=0\n")
+    expect(after_full).to_contain("_make")
+    expect(after_interface).to_equal(after_full)
+
+describe "module prescanned from its interface, compared with a full prescan":
+    it "calls a private function with several omitted defaults the same way":
+        # @req REQ-SSPEC-UNIT
+        rpv_expect_same("fn _make(a: i64, b: i64 = 2, c: text = \"x\") -> i64:\n    a + b\n\npub fn run() -> i64:\n    _make(1) + _make(1, 5)\n", "many")
+
+    it "binds named arguments of a private function the same way":
+        # @req REQ-SSPEC-UNIT
+        rpv_expect_same("fn _make(a: i64, b: i64 = 2, c: i64 = 3) -> i64:\n    a + b + c\n\npub fn run() -> i64:\n    val got = _make(1, c: 9)\n    got * 2\n", "named")
+
+    it "reads a struct returned by a private function the same way":
+        # @req REQ-SSPEC-UNIT
+        rpv_expect_same(ROW + "fn _make(n: i64) -> Row:\n    val id = n + 1\n    Row(id: id, label: \"x\")\n\npub fn run() -> text:\n    val row = _make(1)\n    row.label\n", "row")
+
+    it "unwraps an optional struct from a private function the same way":
+        # @req REQ-SSPEC-UNIT
+        rpv_expect_same(ROW + "fn _make(n: i64) -> Row?:\n    val id = n + 1\n    Some(Row(id: id, label: \"x\"))\n\npub fn run() -> text:\n    val seen = 1\n    if val row = _make(seen):\n        return row.label\n    \"\"\n", "opt")
+
+    it "matches a Result struct from a private function the same way":
+        # @req REQ-SSPEC-UNIT
+        rpv_expect_same(ROW + "fn _make(n: i64) -> Result<Row, text>:\n    val id = n + 1\n    Ok(Row(id: id, label: \"x\"))\n\npub fn run() -> text:\n    val got = _make(1)\n    match got:\n        case Ok(row): row.label\n        case Err(e): e\n", "res")
+
+    it "indexes a struct array from a private function the same way":
+        # @req REQ-SSPEC-UNIT
+        rpv_expect_same(ROW + "fn _make(n: i64) -> [Row]:\n    [Row(id: n, label: \"x\")]\n\npub fn run() -> text:\n    _make(1)[0].label\n", "arr")

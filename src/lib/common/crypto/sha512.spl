@@ -8,16 +8,15 @@
 # - `+` on i64 wraps mod 2^64, so FIPS 180-4 addition is plain `+`.
 # - `>>` on i64 is arithmetic, so every logical shift / rotate masks the
 #   sign-extended bits: ROTR^n(x) = ((x >> n) & (2^(64-n) - 1)) | (x << (64-n)).
-# - [u64] arrays are NOT used: in the interpreter an element read from a
-#   [u64] array shifts arithmetically, so all state lives in [i64].
+# - State and block words are stored in [u64] and computed on as i64. A native
+#   store of a wide i64 into [i64] allocates a box on the heap that no wipe of
+#   the array reaches; packed [u64] slots hold the word itself. Cast on every read: in
+#   the interpreter an element read from [u64] shifts arithmetically.
 # - Byte <-> word conversion is explicit big-endian (FIPS 180-4 §3.1); no
 #   host-endian assumption anywhere.
 #
 # Performance model: one compression = 64 schedule words + 80 rounds with no
-# function calls and no allocation; schedule and state live in locals, which
-# also keeps the JIT from boxing a full-width i64 on every array store (an
-# array store of a value outside the tagged-int range allocates and is never
-# freed under the JIT, measured 2026-10-20). The 16-word block buffer is
+# function calls and no allocation; schedule and state live in locals. The 16-word block buffer is
 # allocated once per digest (or once per PBKDF2 derivation) by the caller.
 # Messages are absorbed block by block straight from the input (O(1) extra
 # memory per block; the input is never copied or padded in full).
@@ -51,29 +50,29 @@ fn _wadd64(a: i64, b: i64) -> i64:
     a + b
 
 # SHA-512 initial hash values (FIPS 180-4 §5.3.5 — fractional sqrt of primes 2..19).
-fn _sha512_init() -> [i64]:
+fn _sha512_init() -> [u64]:
     [
-         7640891576956012808,  # h0 — 0x6a09e667f3bcc908
-        -4942790177534073029,  # h1 — 0xbb67ae8584caa73b
-         4354685564936845355,  # h2 — 0x3c6ef372fe94f82b
-        -6534734903238641935,  # h3 — 0xa54ff53a5f1d36f1
-         5840696475078001361,  # h4 — 0x510e527fade682d1
-        -7276294671716946913,  # h5 — 0x9b05688c2b3e6c1f
-         2270897969802886507,  # h6 — 0x1f83d9abfb41bd6b
-         6620516959819538809   # h7 — 0x5be0cd19137e2179
+        0x6a09e667f3bcc908u64,
+        0xbb67ae8584caa73bu64,
+        0x3c6ef372fe94f82bu64,
+        0xa54ff53a5f1d36f1u64,
+        0x510e527fade682d1u64,
+        0x9b05688c2b3e6c1fu64,
+        0x1f83d9abfb41bd6bu64,
+        0x5be0cd19137e2179u64
     ]
 
 # SHA-512/256 initial hash values (distinct IV per FIPS 180-4 §5.3.6.2).
-fn _sha512_256_init() -> [i64]:
+fn _sha512_256_init() -> [u64]:
     [
-         2463787394917988140,  # h0 — 0x22312194fc2bf72c
-        -6965556091613846334,  # h1 — 0x9f555fa3c84c64c2
-         2563595384472711505,  # h2 — 0x2393b86b6f53b151
-        -7622211418569250115,  # h3 — 0x963877195940eabd
-        -7626776825740460061,  # h4 — 0x96283ee2a88effe3
-        -4729309413028513390,  # h5 — 0xbe5e1e2553863992
-         3098927326965381290,  # h6 — 0x2b0199fc2c85b8aa
-         1060366662362279074   # h7 — 0x0eb72ddc81c52ca2
+        0x22312194fc2bf72cu64,
+        0x9f555fa3c84c64c2u64,
+        0x2393b86b6f53b151u64,
+        0x963877195940eabdu64,
+        0x96283ee2a88effe3u64,
+        0xbe5e1e2553863992u64,
+        0x2b0199fc2c85b8aau64,
+        0x0eb72ddc81c52ca2u64
     ]
 
 # ============================================================================
@@ -82,11 +81,21 @@ fn _sha512_256_init() -> [i64]:
 # ============================================================================
 
 # Fresh 16-word message-block buffer; build once per digest/derivation.
-fn sha512_family_block() -> [i64]:
-    [0; 16]
+# Written as a literal on purpose: compiled by rc.87 or older, `[0u64; n]` builds
+# an array of tagged slots, and storing a word >= 2^60 in one allocates a box that
+# no wipe reaches. On hosted targets a literal builds packed words.
+fn sha512_family_block() -> [u64]:
+    [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64
+    ]
+
+# Fresh zeroed 8-word state, packed for the same reason.
+fn sha512_family_zero_state() -> [u64]:
+    [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
 
 # Fresh initial state: h_len 48 -> SHA-384 IV, 32 -> SHA-512/256 IV, else SHA-512 IV.
-fn sha512_family_iv(h_len: i64) -> [i64]:
+fn sha512_family_iv(h_len: i64) -> [u64]:
     if h_len == 48:
         return _sha384_init()
     if h_len == 32:
@@ -95,36 +104,38 @@ fn sha512_family_iv(h_len: i64) -> [i64]:
 
 # One FIPS 180-4 §6.4.2 compression of the block w[0..15] (16 big-endian
 # message words, left unchanged) into the 8-word state st (updated in place).
+# Every array that a function here fills for its caller is a `mut` parameter:
+# under `simple run` a write to a plain parameter stays in the callee.
 # The schedule is a 16-word ring held in locals (W[t] overwrites W[t-16]) and
 # the 80 round constants K (FIPS 180-4 §4.2.3, as two's-complement i64) are
 # inline literals: the hot path performs no array writes except the final 8
 # state words. Rounds are fully unrolled with the a..h roles rotated by
 # renaming, so each round writes only d and h. Sigma/Ch/Maj per §4.1.3.
-fn sha512_family_compress(st: [i64], w: [i64]):
-    var w0 = w[0]
-    var w1 = w[1]
-    var w2 = w[2]
-    var w3 = w[3]
-    var w4 = w[4]
-    var w5 = w[5]
-    var w6 = w[6]
-    var w7 = w[7]
-    var w8 = w[8]
-    var w9 = w[9]
-    var w10 = w[10]
-    var w11 = w[11]
-    var w12 = w[12]
-    var w13 = w[13]
-    var w14 = w[14]
-    var w15 = w[15]
-    var a = st[0]
-    var b = st[1]
-    var c = st[2]
-    var d = st[3]
-    var e = st[4]
-    var f = st[5]
-    var g = st[6]
-    var h = st[7]
+fn sha512_family_compress(mut st: [u64], w: [u64]):
+    var w0 = w[0] as i64
+    var w1 = w[1] as i64
+    var w2 = w[2] as i64
+    var w3 = w[3] as i64
+    var w4 = w[4] as i64
+    var w5 = w[5] as i64
+    var w6 = w[6] as i64
+    var w7 = w[7] as i64
+    var w8 = w[8] as i64
+    var w9 = w[9] as i64
+    var w10 = w[10] as i64
+    var w11 = w[11] as i64
+    var w12 = w[12] as i64
+    var w13 = w[13] as i64
+    var w14 = w[14] as i64
+    var w15 = w[15] as i64
+    var a = st[0] as i64
+    var b = st[1] as i64
+    var c = st[2] as i64
+    var d = st[3] as i64
+    var e = st[4] as i64
+    var f = st[5] as i64
+    var g = st[6] as i64
+    var h = st[7] as i64
     var tt = 0
     tt = h + ((((e >> 14) & 1125899906842623) | (e << 50)) ^ (((e >> 18) & 70368744177663) | (e << 46)) ^ (((e >> 41) & 8388607) | (e << 23))) + (g ^ (e & (f ^ g))) + (4794697086780616226) + w0
     d = d + tt
@@ -430,28 +441,28 @@ fn sha512_family_compress(st: [i64], w: [i64]):
     tt = a + ((((f >> 14) & 1125899906842623) | (f << 50)) ^ (((f >> 18) & 70368744177663) | (f << 46)) ^ (((f >> 41) & 8388607) | (f << 23))) + (h ^ (f & (g ^ h))) + (7801388544844847127) + w15
     e = e + tt
     a = tt + ((((b >> 28) & 68719476735) | (b << 36)) ^ (((b >> 34) & 1073741823) | (b << 30)) ^ (((b >> 39) & 33554431) | (b << 25))) + ((b & c) ^ (d & (b ^ c)))
-    st[0] = st[0] + a
-    st[1] = st[1] + b
-    st[2] = st[2] + c
-    st[3] = st[3] + d
-    st[4] = st[4] + e
-    st[5] = st[5] + f
-    st[6] = st[6] + g
-    st[7] = st[7] + h
+    st[0] = ((st[0] as i64) + a) as u64
+    st[1] = ((st[1] as i64) + b) as u64
+    st[2] = ((st[2] as i64) + c) as u64
+    st[3] = ((st[3] as i64) + d) as u64
+    st[4] = ((st[4] as i64) + e) as u64
+    st[5] = ((st[5] as i64) + f) as u64
+    st[6] = ((st[6] as i64) + g) as u64
+    st[7] = ((st[7] as i64) + h) as u64
 
 # Load the 128-byte block data[off..off+127] into w[0..15] (big-endian).
-fn _sha512_load_block(w: [i64], data: [u8], off: i64):
+fn _sha512_load_block(mut w: [u64], data: [u8], off: i64):
     var j = 0
     var p = off
     while j < 16:
-        w[j] = ((data[p] as i64) << 56) | ((data[p + 1] as i64) << 48) | ((data[p + 2] as i64) << 40) | ((data[p + 3] as i64) << 32) | ((data[p + 4] as i64) << 24) | ((data[p + 5] as i64) << 16) | ((data[p + 6] as i64) << 8) | (data[p + 7] as i64)
+        w[j] = (((data[p] as i64) << 56) | ((data[p + 1] as i64) << 48) | ((data[p + 2] as i64) << 40) | ((data[p + 3] as i64) << 32) | ((data[p + 4] as i64) << 24) | ((data[p + 5] as i64) << 16) | ((data[p + 6] as i64) << 8) | (data[p + 7] as i64)) as u64
         j = j + 1
         p = p + 8
 
 # Absorb `data` and finish the hash into st. prefix_len is the number of bytes
 # (a multiple of 128) already compressed into st, e.g. 128 for an HMAC state
 # primed with the ipad/opad block; it only enters the encoded bit length.
-fn sha512_family_absorb(st: [i64], data: [u8], prefix_len: i64, w: [i64]):
+fn sha512_family_absorb(mut st: [u64], data: [u8], prefix_len: i64, mut w: [u64]):
     val n = data.len() as i64
     var off = 0
     while off + 128 <= n:
@@ -461,32 +472,35 @@ fn sha512_family_absorb(st: [i64], data: [u8], prefix_len: i64, w: [i64]):
     val rem = n - off
     var z = 0
     while z < 16:
-        w[z] = 0
+        w[z] = 0u64
         z = z + 1
     var i = 0
     while i < rem:
-        w[i >> 3] = w[i >> 3] | ((data[off + i] as i64) << (56 - 8 * (i & 7)))
+        w[i >> 3] = ((w[i >> 3] as i64) | ((data[off + i] as i64) << (56 - 8 * (i & 7)))) as u64
         i = i + 1
-    w[rem >> 3] = w[rem >> 3] | (128 << (56 - 8 * (rem & 7)))
+    w[rem >> 3] = ((w[rem >> 3] as i64) | (128 << (56 - 8 * (rem & 7)))) as u64
     if rem >= 112:
         sha512_family_compress(st, w)
         z = 0
         while z < 16:
-            w[z] = 0
+            w[z] = 0u64
             z = z + 1
     # 128-bit big-endian bit length of the whole message.
     val total = prefix_len + n
-    w[14] = (total >> 61) & 7
-    w[15] = total << 3
+    w[14] = ((total >> 61) & 7) as u64
+    w[15] = (total << 3) as u64
     sha512_family_compress(st, w)
 
 # Serialise the first n_words state words as big-endian bytes.
-fn sha512_family_words_to_bytes(st: [i64], n_words: i64) -> [u8]:
+fn sha512_family_words_to_bytes(st: [u64], n_words: i64) -> [u8]:
+    if n_words <= 0 or n_words > st.len() as i64:
+        val empty: [u8] = []
+        return empty
     var out: [u8] = [0u8; n_words * 8]
     var i = 0
     var p = 0
     while i < n_words:
-        val x = st[i]
+        val x = st[i] as i64
         out[p] = ((x >> 56) & 255).to_u8()
         out[p + 1] = ((x >> 48) & 255).to_u8()
         out[p + 2] = ((x >> 40) & 255).to_u8()
@@ -499,18 +513,35 @@ fn sha512_family_words_to_bytes(st: [i64], n_words: i64) -> [u8]:
         p = p + 8
     out
 
-fn _sha512_digest_words(data: [u8], h_len: i64) -> [i64]:
+# Zero fill in place through the volatile `Array.fill_span`, as std.common.crypto.secure_memory does, but without
+# its read-back and report, which made a one-block hash measurably slower.
+fn _sha512_wipe_u64(mut words: [u64]):
+    words.fill_span(0, words.len() as i64, 0u64)
+
+fn _sha512_wipe_u8(mut bytes: [u8]):
+    if bytes.len() > 0:
+        bytes.fill_span(0, bytes.len() as i64, 0u8)
+
+# The digest of `data` with the IV of h_len, as h_len bytes. The input may be a
+# secret: the block words (the last input block) and the state words (the
+# digest) are wiped before return. Only the returned bytes are left, and they
+# are the caller's to wipe.
+fn _sha512_digest_bytes(data: [u8], h_len: i64) -> [u8]:
     var st = sha512_family_iv(h_len)
-    sha512_family_absorb(st, data, 0, sha512_family_block())
-    st
+    var w = sha512_family_block()
+    sha512_family_absorb(st, data, 0, w)
+    val out = sha512_family_words_to_bytes(st, h_len / 8)
+    _sha512_wipe_u64(st)
+    _sha512_wipe_u64(w)
+    out
 
 # SHA-512 of a byte list. Returns 64-byte list.
 pub fn sha512_bytes(data: [u8]) -> [u8]:
-    sha512_family_words_to_bytes(_sha512_digest_words(data, 64), 8)
+    _sha512_digest_bytes(data, 64)
 
 # SHA-512/256 of a byte list. Returns first 32 bytes of SHA-512 with distinct IV.
 pub fn sha512_256_bytes(data: [u8]) -> [u8]:
-    sha512_family_words_to_bytes(_sha512_digest_words(data, 32), 4)
+    _sha512_digest_bytes(data, 32)
 
 # SHA-512 of text input. Returns 128-char lowercase hex string.
 pub fn sha512_text(data: text) -> text:
@@ -524,22 +555,22 @@ fn sha512_256_text(data: text) -> text:
 # SHA-384 (FIPS 180-4 §5.3.4) — SHA-512 with distinct IV, first 48 bytes.
 # ============================================================================
 
-fn _sha384_init() -> [i64]:
+fn _sha384_init() -> [u64]:
     [
-        -3766243637369397544,  # h0 — 0xCBBB9D5DC1059ED8
-         7105036623409894663,  # h1 — 0x629A292A367CD507
-        -7973340178411365097,  # h2 — 0x9159015A3070DD17
-         1526699215303891257,  # h3 — 0x152FECD8F70E5939
-         7436329637833083697,  # h4 — 0x67332667FFC00B31
-        -8163818279084223215,  # h5 — 0x8EB44A8768581511
-        -2662702644619276377,  # h6 — 0xDB0C2E0D64F98FA7
-         5167115440072839076   # h7 — 0x47B5481DBEFA4FA4
+        0xcbbb9d5dc1059ed8u64,
+        0x629a292a367cd507u64,
+        0x9159015a3070dd17u64,
+        0x152fecd8f70e5939u64,
+        0x67332667ffc00b31u64,
+        0x8eb44a8768581511u64,
+        0xdb0c2e0d64f98fa7u64,
+        0x47b5481dbefa4fa4u64
     ]
 
 
 # SHA-384 of a byte list. Returns 48-byte list (first 6 of 8 hash words).
 fn sha384_bytes(data: [u8]) -> [u8]:
-    sha512_family_words_to_bytes(_sha512_digest_words(data, 48), 6)
+    _sha512_digest_bytes(data, 48)
 
 
 # SHA-384 of text input. Returns 96-char lowercase hex string.
@@ -569,65 +600,80 @@ fn sha512_msg_schedule_2(w: i64) -> i64:
 # ============================================================================
 
 pub struct Sha512Hasher:
-    state: [i64]
+    state: [u64]
     block: [u8]
     block_len: i64
     prefix_len: i64
 
+    # Back to the empty message. This is also the wipe: the state is overwritten
+    # in place with the IV and the buffered input with zeros, so call it when a
+    # hasher that took a secret is no longer needed.
     me reset():
-        self.state = sha512_family_iv(64)
+        val iv = sha512_family_iv(64)
         var i = 0
-        while i < 128:
-            self.block[i] = 0u8
+        while i < 8:
+            self.state[i] = iv[i]
             i = i + 1
+        _sha512_wipe_u8(self.block)
         self.block_len = 0
         self.prefix_len = 0
 
+    # The state is updated in place and the block words are wiped, so the only
+    # traces of the input left are the state and the 128-byte buffer of self.
     me update(data: [u8]):
         val n = data.len() as i64
         if n <= 0:
             return
-        var st: [i64] = []
-        var si = 0
-        while si < 8:
-            st.push(self.state[si])
-            si = si + 1
-        val w = sha512_family_block()
+        if self.block_len + n < 128:
+            var k = 0
+            while k < n:
+                self.block[self.block_len] = data[k]
+                self.block_len = self.block_len + 1
+                k = k + 1
+            return
+        var w = sha512_family_block()
         var i = 0
         if self.block_len > 0:
-            while i < n and self.block_len < 128:
+            while self.block_len < 128:
                 self.block[self.block_len] = data[i]
                 self.block_len = self.block_len + 1
                 i = i + 1
-            if self.block_len == 128:
-                _sha512_load_block(w, self.block, 0)
-                sha512_family_compress(st, w)
-                self.block_len = 0
-                self.prefix_len = self.prefix_len + 128
+            _sha512_load_block(w, self.block, 0)
+            sha512_family_compress(self.state, w)
+            self.block_len = 0
+            self.prefix_len = self.prefix_len + 128
         while i + 128 <= n:
             _sha512_load_block(w, data, i)
-            sha512_family_compress(st, w)
+            sha512_family_compress(self.state, w)
             self.prefix_len = self.prefix_len + 128
             i = i + 128
+        _sha512_wipe_u64(w)
         while i < n:
             self.block[self.block_len] = data[i]
             self.block_len = self.block_len + 1
             i = i + 1
-        self.state = st
 
+    # May be called again, and update may follow: self is not changed. The
+    # copies made here (state, buffered bytes, block words) are wiped; the state
+    # and the buffered bytes of self stay until reset().
     fn finalize() -> [u8]:
-        var st: [i64] = []
+        var st = sha512_family_zero_state()
         var si = 0
         while si < 8:
-            st.push(self.state[si])
+            st[si] = self.state[si]
             si = si + 1
-        var tail: [u8] = []
+        var tail: [u8] = [0u8; self.block_len]
         var ti = 0
         while ti < self.block_len:
-            tail.push(self.block[ti])
+            tail[ti] = self.block[ti]
             ti = ti + 1
-        sha512_family_absorb(st, tail, self.prefix_len, sha512_family_block())
-        sha512_family_words_to_bytes(st, 8)
+        var w = sha512_family_block()
+        sha512_family_absorb(st, tail, self.prefix_len, w)
+        val out = sha512_family_words_to_bytes(st, 8)
+        _sha512_wipe_u64(st)
+        _sha512_wipe_u64(w)
+        _sha512_wipe_u8(tail)
+        out
 
 pub fn sha512_hasher_new() -> Sha512Hasher:
     Sha512Hasher(

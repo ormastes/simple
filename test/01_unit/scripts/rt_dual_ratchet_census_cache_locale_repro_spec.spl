@@ -1,0 +1,92 @@
+# @tag:linux, unit, scripts
+# @cover scripts/check/check-rt-dual-implementation-ratchet.shs 70%
+"""
+## Purpose and audience
+Reproducer spec for rt_dual_ratchet_census_cache_false_fail_2026-12-24.
+Populates RT_DUAL_CENSUS_DIR under one locale (en_US.utf8 when installed) and
+reuses the cached base census under LC_ALL=C (and vice versa) over symbols
+whose collation order differs between UTF-8 and C (e.g. `_` vs letters and
+uppercase vs lowercase, including `rt_linux_group_collect_v1`). Verifies zero
+`comm: file is not in sorted order` errors and PASS with 0 new.
+"""
+
+use std.spec.*
+use std.io_runtime.{process_run, file_write, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+use std.nogc_sync_mut.platform.{host_os}
+use app.io.sysinfo_ops.{getpid}
+
+fn _has_posix_sh() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn _run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "rt-dual-implementation ratchet census cache cross-locale reproducer":
+    it "reuses cached base census across two LC_ALL locales without sort-order errors or false FAIL":
+        if host_os() != "linux" or not _has_posix_sh():
+            pending("Linux POSIX sh required for ratchet subprocess fixture")
+            return
+        val root = "build/tmp/rt_dual_locale_repro_{getpid()}"
+        val cache = "build/tmp/rt_dual_locale_census_{getpid()}"
+        val _ = dir_remove_all(root)
+        val _ = dir_remove_all(cache)
+        expect(dir_create_all("{root}/src/runtime")).to_equal(true)
+        expect(dir_create_all("{root}/src/compiler_rust/runtime/src")).to_equal(true)
+        expect(dir_create_all("{root}/src/compiler_rust/native_all/src")).to_equal(true)
+        expect(dir_create_all("{root}/src/compiler_rust/native_loader/src")).to_equal(true)
+        expect(dir_create_all("{root}/scripts/check")).to_equal(true)
+        expect(dir_create_all(cache)).to_equal(true)
+        expect(file_write("{root}/src/compiler_rust/native_all/src/.gitkeep", "")).to_equal(true)
+        expect(file_write("{root}/src/compiler_rust/native_loader/src/.gitkeep", "")).to_equal(true)
+
+        val c_src = "#include <stdint.h>\nint64_t rt_a_b(void) { return 1; }\nint64_t rt_aa(void) { return 2; }\nint64_t rt_A_z(void) { return 3; }\nint64_t rt_linux_group_collect_v1(void) { return 4; }\nint64_t rt_linux_group_a(void) { return 5; }\n"
+        expect(file_write("{root}/src/runtime/core.c", c_src)).to_equal(true)
+        expect(file_write("{root}/src/compiler_rust/runtime/src/lib.rs", "pub fn rt_ronly() -> i64 { 1 }\n")).to_equal(true)
+        val base_txt = "rt_A_z\tc-only\nrt_a_b\tc-only\nrt_aa\tc-only\nrt_linux_group_a\tc-only\nrt_linux_group_collect_v1\tc-only\nrt_ronly\trust-only\n"
+        expect(file_write("{root}/scripts/check/rt_dual_implementation_baseline.txt", base_txt)).to_equal(true)
+
+        val init_cmd = "cd '{root}' && git init -q . && git config user.email t@example.com && git config user.name test && git add -A && git commit -q -m base"
+        val (_o0, _e0, c0) = _run_sh(init_cmd)
+        expect(c0).to_equal(0)
+
+        # Second commit modifies a comment in C so tip tree hash != base tree hash,
+        # forcing a real base census cache write on run 1 and cache hit on run 2.
+        expect(file_write("{root}/src/runtime/core.c", c_src + "/* tip comment */\n")).to_equal(true)
+        val c1_cmd = "cd '{root}' && git add -A && git commit -q -m tip"
+        val (_o1, _e1, c1) = _run_sh(c1_cmd)
+        expect(c1).to_equal(0)
+
+        val alt_loc_cmd = "for l in en_US.UTF-8 en_US.utf8 C.UTF-8 C.utf8; do if locale -a 2>/dev/null | grep -qx \"$l\"; then printf '%s' \"$l\"; exit 0; fi; done; printf C"
+        val (alt_locale_raw, _el, _cl) = _run_sh(alt_loc_cmd)
+        val alt_locale = alt_locale_raw.trim()
+
+        step("Run 1: populate census cache under {alt_locale}")
+        val cmd1 = "LC_ALL='{alt_locale}' RT_DUAL_RATCHET_SELFTEST_CHILD=1 RT_DUAL_CENSUS_DIR='{cache}' sh scripts/check/check-rt-dual-implementation-ratchet.shs --root '{root}' --rev HEAD --baseline-rev HEAD~1 2>&1"
+        val (out1, _e1r, rc1) = _run_sh(cmd1)
+        expect(rc1).to_equal(0)
+        expect(out1).to_not_contain("not in sorted order")
+        expect(out1).to_contain("PASS")
+        expect(out1).to_contain("0 new")
+
+        step("Run 2: read cached base census under LC_ALL=C")
+        val cmd2 = "LC_ALL=C RT_DUAL_RATCHET_SELFTEST_CHILD=1 RT_DUAL_CENSUS_DIR='{cache}' sh scripts/check/check-rt-dual-implementation-ratchet.shs --root '{root}' --rev HEAD --baseline-rev HEAD~1 2>&1"
+        val (out2, _e2r, rc2) = _run_sh(cmd2)
+        expect(rc2).to_equal(0)
+        expect(out2).to_contain("read from the content-keyed cache")
+        expect(out2).to_not_contain("not in sorted order")
+        expect(out2).to_contain("PASS")
+        expect(out2).to_contain("0 new")
+
+        step("Run 3: read cached base census back under {alt_locale}")
+        val cmd3 = "LC_ALL='{alt_locale}' RT_DUAL_RATCHET_SELFTEST_CHILD=1 RT_DUAL_CENSUS_DIR='{cache}' sh scripts/check/check-rt-dual-implementation-ratchet.shs --root '{root}' --rev HEAD --baseline-rev HEAD~1 2>&1"
+        val (out3, _e3r, rc3) = _run_sh(cmd3)
+        expect(rc3).to_equal(0)
+        expect(out3).to_contain("read from the content-keyed cache")
+        expect(out3).to_not_contain("not in sorted order")
+        expect(out3).to_contain("PASS")
+
+        val _ = dir_remove_all(root)
+        val _ = dir_remove_all(cache)

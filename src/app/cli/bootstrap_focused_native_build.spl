@@ -14,10 +14,11 @@ use compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1,
 use compiler.backend.backend_port.{codegen_optimization_from_scalar_v1}
 use compiler.common.driver_compile_result.{CompileResult, compile_result_is_success, compile_result_errors}
 use std.nogc_async_mut.io.env_ops.{env_get, env_set, host_os, host_arch}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read}
+use std.nogc_async_mut.io.dir_ops.{dir_create_all}
+use std.nogc_async_mut.io.file_ops.{file_atomic_write, file_exists, file_read}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.cli.native_build_hir_warmup_outcome.{native_build_stage3_capsule_shard_entry_selected_v1}
+use app.cli.native_build_output_plan.{native_build_phased_route_debug_gate_v1}
 use app.cli.bootstrap_backend_installer.{bootstrap_backend_request_error_v1}
 use app.cli.bootstrap_essential_backend_request.{bootstrap_essential_dynamic_backend_request_v1}
 pub use app.cli.bootstrap_focused_native_build_args.{
@@ -59,6 +60,9 @@ pub fn focused_native_build_error(args: [text], inspection: NativeSurfaceInspect
 
 pub fn focused_native_build_stage4_error(args: [text], inspection: NativeSurfaceInspectionRequestV1? = None) -> text:
     _focused_native_build_error_v1(args, inspection, true)
+
+fn _focused_escape_sdn_text(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
 
 fn _focused_last_arg_value_v1(args: [text], flag: text) -> text:
     var out = ""
@@ -108,6 +112,7 @@ fn _focused_native_build_error_v1(args: [text], inspection: NativeSurfaceInspect
         if explicit_target != "" and not explicit_target.contains("-linux"):
             return "XRAY-E-STARTUP-CONSUMER: startup consumer is supported on Linux ELF targets only (got '{explicit_target}')"
     val sdn_text = if file_exists("simple.sdn"): file_read("simple.sdn") else: ""
+    val _k1_preflight = install_selected_k1_backend_table_v1()
     val cap = build_mode_capability_with_bootstrap_args_v1(
         probe_build_mode_capability_v1(_focused_last_arg_value_v1(args, "--target")), args)
     val defer_xray = if explain_only: "false" else: "true"
@@ -134,10 +139,20 @@ pub fn run_exact_stage3_focused_capsule(args: [text]) -> i64:
     if env_get("SIMPLE_BOOTSTRAP_STAGE3") != "1":
         print "Error: exact Stage3 capsule requires SIMPLE_BOOTSTRAP_STAGE3=1"
         return 1
+    val phased_gate_err = native_build_phased_route_debug_gate_v1(
+        args,
+        env_get("SIMPLE_FILE_WORKERS") ?? "",
+        env_get("SIMPLE_HIR_SHARDING") ?? "",
+        env_get("SIMPLE_MIR_SHARDING") ?? "",
+        env_get("SIMPLE_ALLOW_PHASED_DEBUG_BUILD") ?? "",
+        env_get("SIMPLE_MIR_SHARD_COUNT") ?? "")
+    if phased_gate_err != "":
+        print "error: " + phased_gate_err
+        return 2
     val entry = focused_native_build_arg_value(args, "--entry")
     val mode = focused_native_build_arg_value(args, "--mode")
-    if not native_build_stage3_capsule_shard_entry_selected_v1(entry, mode,
-            (env_get("SIMPLE_MIR_SHARDING") ?? "") == "1"):
+    val mir_shard_debug_allowed = false
+    if not native_build_stage3_capsule_shard_entry_selected_v1(entry, mode, mir_shard_debug_allowed):
         print "Error: exact Stage3 capsule requires main.spl or an explicit MIR-sharded dynload tool entry"
         return 1
     if mode != "dynload":
@@ -172,6 +187,28 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
     if plan_error != "":
         print plan_error
         return 1
+    val is_shard_child = (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
+        (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
+        (env_get("SIMPLE_MIR_SHARD") ?? "") != ""
+    if not is_shard_child:
+        val phased_gate_err = native_build_phased_route_debug_gate_v1(
+            args,
+            env_get("SIMPLE_FILE_WORKERS") ?? "",
+            env_get("SIMPLE_HIR_SHARDING") ?? "",
+            env_get("SIMPLE_MIR_SHARDING") ?? "",
+            env_get("SIMPLE_ALLOW_PHASED_DEBUG_BUILD") ?? "",
+            env_get("SIMPLE_MIR_SHARD_COUNT") ?? "")
+        if phased_gate_err != "":
+            print "error: " + phased_gate_err
+            return 2
+
+    # Exact Stage3/Stage4 dispatch returns here before bootstrap_main's
+    # positional-route installation. Admit the selected composition before
+    # probing backend capability or constructing a backend session.
+    if not install_selected_k1_backend_table_v1():
+        print "PLUG-E-K1-POLICY: focused native-build backend composition admission failed (selected policy '{selected_k1_backend_policy_v1()}')"
+        print "  k1-table: {selected_k1_backend_table_diagnostic_v1()}"
+        return 1
 
     val sdn_text = if file_exists("simple.sdn"): file_read("simple.sdn") else: ""
     val resolved_mode_res = build_mode_resolve_with_cap_from_args_v1(
@@ -195,14 +232,6 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
         case Err(msg):
             print msg
             return 1
-
-    # Exact Stage3/Stage4 dispatch returns here before bootstrap_main's
-    # positional-route installation. Admit the selected composition before
-    # the direct driver constructs its backend session or we mutate run env.
-    if not install_selected_k1_backend_table_v1():
-        print "PLUG-E-K1-POLICY: focused native-build backend composition admission failed (selected policy '{selected_k1_backend_policy_v1()}')"
-        print "  k1-table: {selected_k1_backend_table_diagnostic_v1()}"
-        return 1
 
     val sources = focused_native_build_effective_sources(args, exact_stage4_capsule)
     val entry = _focused_last_arg_value_v1(args, "--entry")
@@ -259,6 +288,7 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
     val old_entry_closure = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE")
     val old_target = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_TARGET")
     val old_linker_script = native_build_env_saved_v1("SIMPLE_LINKER_SCRIPT")
+    val old_native_linker_script = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT")
     val old_runtime_path = native_build_env_saved_v1("SIMPLE_RUNTIME_PATH")
     val old_cache_dir_saved = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_CACHE_DIR")
     val old_cache_dir = old_cache_dir_saved ?? ""
@@ -302,6 +332,7 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
         env_set("SIMPLE_NATIVE_BUILD_TARGET", target)
     if linker_script != "":
         env_set("SIMPLE_LINKER_SCRIPT", linker_script)
+        env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", linker_script)
     if runtime_path != "":
         env_set("SIMPLE_RUNTIME_PATH", runtime_path)
     env_set("SIMPLE_NATIVE_BUILD_CACHE_DIR", effective_cache_dir)
@@ -451,6 +482,7 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", old_entry_closure)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_TARGET", old_target)
     native_build_env_restore_v1("SIMPLE_LINKER_SCRIPT", old_linker_script)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", old_native_linker_script)
     native_build_env_restore_v1("SIMPLE_RUNTIME_PATH", old_runtime_path)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_CACHE_DIR", old_cache_dir_saved)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_RECEIPT_DIR", old_receipt_dir_saved)
@@ -495,12 +527,12 @@ fn run_focused_native_build_plan(args: [text], exact_stage4_capsule: bool,
     if compile_result_is_success(result):
         if dir_create_all(active_receipt_dir):
             val receipt_sdn = "format: \"simple/focused-native-build-receipt/v1\"\n" +
-                "entry: \"{entry}\"\n" +
-                "output: \"{output}\"\n" +
-                "backend: \"{backend}\"\n" +
-                "backend_plugin_path: \"{backend_plugin_path}\"\n" +
-                "profile: \"{target_profile.profile}\"\n" +
-                "managed_build_phase: \"{target_profile.managed_build_phase}\"\n"
+                "entry: \"{_focused_escape_sdn_text(entry)}\"\n" +
+                "output: \"{_focused_escape_sdn_text(output)}\"\n" +
+                "backend: \"{_focused_escape_sdn_text(backend)}\"\n" +
+                "backend_plugin_path: \"{_focused_escape_sdn_text(backend_plugin_path)}\"\n" +
+                "profile: \"{_focused_escape_sdn_text(target_profile.profile)}\"\n" +
+                "managed_build_phase: \"{_focused_escape_sdn_text(target_profile.managed_build_phase)}\"\n"
             val _published = file_atomic_write(focused_receipt_path, receipt_sdn)
         return 0
     for err in compile_result_errors(result):

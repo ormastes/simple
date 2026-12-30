@@ -138,6 +138,19 @@ use simd_stubs::{
 };
 use units::{compile_unit_bound_check, compile_unit_narrow, compile_unit_saturate, compile_unit_widen};
 
+#[derive(Clone, Copy)]
+pub struct ReaderSourceCleanup {
+    /// Original array literal `source`; freed when `free_source && released && accepted`.
+    pub source: cranelift_codegen::ir::Value,
+    /// `i8` flag (`accepted != 0`) from `jit_literal_index_reader`.
+    pub accepted: cranelift_codegen::ir::Value,
+    /// True when `source` itself was proven dead (`dead_reader_sources`).
+    pub free_source: bool,
+    /// Private `rt_array_copy(source)` created on the `!accepted` fallback path
+    /// (0 on the fast path). Freed when `released && fallback_copy != 0`.
+    pub fallback_copy: Option<cranelift_codegen::ir::Value>,
+}
+
 /// Context for instruction compilation, holding all state needed to compile MIR instructions.
 pub struct InstrContext<'a, M: Module> {
     pub module: &'a mut M,
@@ -169,6 +182,11 @@ pub struct InstrContext<'a, M: Module> {
     /// the lambdas this function creates whose signature crosses a float, which
     /// an indirect call of that exact signature may enter through their raw body.
     pub float_closure_creates: &'a [closures_structs::FloatClosureCreate],
+    /// `core::literal_int_vregs(func)`, computed once per function: the vregs
+    /// that hold an integer literal (`ConstInt` or a `Copy` of one).
+    /// A literal is typed i64 but stands for a u64 beside one, so it never takes
+    /// the mixed-sign compare paths.
+    pub literal_vregs: &'a std::collections::HashSet<VReg>,
     /// `closures_structs::closure_release_plan(func)`, computed once per
     /// function (todo 1124): which f64 boxes an indirect call may free.
     pub closure_release_plan: &'a closures_structs::ClosureReleasePlan,
@@ -180,9 +198,9 @@ pub struct InstrContext<'a, M: Module> {
     /// `rt_closure_unscoped` answer taken at its creation; the block-end
     /// release is guarded by it.
     pub pinned_text: &'a mut pinned_text::FreshSlices,
-    /// A private scalar snapshot succeeded. Keep its source and success flag
-    /// until block end, when all allowed source writes have executed.
-    pub reader_sources: &'a mut HashMap<VReg, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)>,
+    /// A private scalar snapshot succeeded (or deferred its fallback copy). Keep
+    /// its cleanup state until block end, when all allowed source writes have run.
+    pub reader_sources: &'a mut HashMap<VReg, ReaderSourceCleanup>,
     pub pinned_float: &'a mut pinned_float::FreshArguments,
     pub closure_create_unscoped: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
@@ -204,11 +222,16 @@ pub struct InstrContext<'a, M: Module> {
     /// Vtable data IDs: struct_name → DataId for trait-impl structs.
     /// Used by compile_struct_init to write vtable_ptr at offset 0.
     pub vtable_data_ids: &'a std::collections::BTreeMap<String, cranelift_module::DataId>,
+    pub sandbox_fuel_var: Option<cranelift_frontend::Variable>,
+    pub sandbox_regfuel_body: bool,
     /// Vtable data IDs by TypeId (HIR TypeId → DataId).
     /// Used by MirInst::StructInit which has type_id, not struct_name.
     pub vtable_type_ids: &'a std::collections::BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
     /// See CodegenBackend::vtable_trait_redirects.
     pub vtable_trait_redirects: &'a std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
+    pub type_value_kinds: &'a HashMap<String, bool>,
+    pub type_registry: &'a crate::hir::TypeRegistry,
+    pub module_tests_struct_types: bool,
     /// Per-VReg TypeId map derived from MIR.
     ///
     /// Mirrors the SPIR-V backend's `vreg_types` field (spirv_builder.rs:66). Populated
@@ -399,6 +422,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             extra_var_base: 1000,
             implicit_param_slots: crate::codegen::shared::implicit_local_param_slots(func),
             float_closure_creates: &[],
+            literal_vregs: Box::leak(Box::new(std::collections::HashSet::new())),
             closure_release_plan: Box::leak(Box::new(closures_structs::ClosureReleasePlan::default())),
             closure_result_release: Box::leak(Box::new(HashMap::new())),
             pinned_text: Box::leak(Box::default()),
@@ -416,8 +440,13 @@ impl<'a, M: Module> InstrContext<'a, M> {
             use_map,
             data_exports,
             vtable_data_ids,
+            sandbox_fuel_var: None,
+            sandbox_regfuel_body: false,
             vtable_type_ids,
             vtable_trait_redirects,
+            type_value_kinds: Box::leak(Box::new(HashMap::new())),
+            type_registry: Box::leak(Box::new(crate::hir::TypeRegistry::new())),
+            module_tests_struct_types: false,
             vreg_types,
             nil_tainted,
             nil_tainted_locals,

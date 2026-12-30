@@ -1,0 +1,137 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: generic `[T]` and concrete array HOF callbacks keep exact element words
+
+Verifies that treating `HirTypeKind.TypeParam` elements as tagged `RuntimeValue`
+words in array HOF lowering works across `filter`, `count`, `map`, `any`, `all`,
+and `fold` for `[i64]`, `[text]`, `[u64]`, `[f64]`, `[bool]`, and records,
+without regressing concrete arrays or declared `list` (`[any]`) receivers.
+Row: `native_generic_filter_predicate_over_i64_gives_empty_list_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+
+val GENERIC_FN_VALUE_HOFS_SRC = r"""struct Item:
+    id: i64
+    tag: text
+
+fn keep_matching<T>(xs: [T], p: fn(T) -> bool) -> [T]:
+    xs.filter(p)
+
+fn count_matching<T>(xs: [T], p: fn(T) -> bool) -> i64:
+    xs.count(p)
+
+fn main():
+    val ints = keep_matching([1, 2, 3, 4], \x: x > 2)
+    val txts = keep_matching(["a", "bc", "def"], \s: s.len() >= 2)
+    val u64s = keep_matching([5u64, 9223372036854775808u64, 18446744073709551615u64], \u: u > 100u64)
+    val f64s = keep_matching([0.5, 1.5, 2.75, -3.0], \v: v > 1.0)
+    val bools = keep_matching([false, true, false, true], \b: b)
+    val recs = keep_matching([Item(id: 1, tag: "lo"), Item(id: 9, tag: "hi")], \r: r.id > 5)
+
+    val ci = count_matching([1, 2, 3, 4], \x: x >= 2)
+    val ct = count_matching(["x", "yy", "zzz"], \s: s.len() > 1)
+    val cu = count_matching([1u64, 18446744073709551615u64], \u: u > 10u64)
+    val cf = count_matching([0.25, 4.5, 8.0], \v: v >= 4.0)
+
+    print "ints:{ints} c={ci}"
+    print "txts:{txts} c={ct}"
+    print "u64s:{u64s.len()} {u64s[0]} {u64s[1]} c={cu}"
+    print "f64s:{f64s.len()} {f64s[0]} {f64s[1]} c={cf}"
+    print "bools:{bools.len()} {bools[0]} {bools[1]}"
+    print "recs:{recs.len()} {recs[0].id} {recs[0].tag}"
+"""
+
+val GENERIC_INLINE_LAMBDA_HOFS_SRC = r"""fn clone_via_map<T>(xs: [T]) -> [T]:
+    xs.map(\x: x)
+
+fn filter_via_inline<T>(xs: [T], p: fn(T) -> bool) -> [T]:
+    xs.filter(\x: p(x))
+
+fn any_via_inline<T>(xs: [T], p: fn(T) -> bool) -> bool:
+    xs.any(\x: p(x))
+
+fn all_via_inline<T>(xs: [T], p: fn(T) -> bool) -> bool:
+    xs.all(\x: p(x))
+
+fn count_via_inline<T>(xs: [T], p: fn(T) -> bool) -> i64:
+    xs.count(\x: p(x))
+
+fn fold_count_via_inline<T>(xs: [T], p: fn(T) -> bool) -> i64:
+    xs.fold(0, \acc, x: if p(x): acc + 1 else: acc)
+
+fn fold_generic_acc<T, U>(xs: [T], init: U, step_fn: fn(U, T) -> U) -> U:
+    xs.fold(init, \acc, x: step_fn(acc, x))
+
+fn main():
+    val mi = clone_via_map([10, 20, 30])
+    val mt = clone_via_map(["p", "qr"])
+    val mf = clone_via_map([1.25, 3.5])
+    val fi = filter_via_inline([1, 2, 3, 4], \x: x > 1)
+    val ai = any_via_inline([1, 2], \x: x > 1)
+    val an = any_via_inline([1, 2], \x: x > 5)
+    val li = all_via_inline([2, 3], \x: x > 1)
+    val ln = all_via_inline([1, 3], \x: x > 1)
+    val ci = count_via_inline([10, 20, 30, 40], \x: x >= 20)
+    val fci = fold_count_via_inline([10, 20, 30, 40], \x: x >= 20)
+    val sum_i = fold_generic_acc([10, 20, 30], 5, \a, x: a + x)
+    val join_t = fold_generic_acc(["a", "b", "c"], ">", \a, s: a + s)
+    print "map:{mi} {mt} {mf[0]} {mf[1]}"
+    print "filter:{fi}"
+    print "any_all:{ai} {an} {li} {ln}"
+    print "counts:{ci} {fci}"
+    print "fold_acc:{sum_i} {join_t}"
+"""
+
+val CONCRETE_AND_LIST_REGRESSION_SRC = r"""fn main():
+    val d: list = [1, 2, 3]
+    val df = d.filter(\x: x > 1)
+    val ci: [i64] = [1, 2, 3, 4]
+    val cf: [f64] = [0.5, 2.5, 4.5]
+    val cu: [u64] = [2u64, 18446744073709551615u64]
+    val ct: [text] = ["a", "bc", "def"]
+    print "list:{df.len()} {df[0]} {df[1]}"
+    print "i64:{ci.filter(\x: x > 2)} {ci.any(\x: x == 4)} {ci.all(\x: x > 0)} {ci.fold(0, \a, x: a + x)}"
+    print "f64:{cf.filter(\x: x > 1.0).len()} {cf.any(\x: x > 4.0)} {cf.fold(0.0, \a, x: a + x)}"
+    print "u64:{cu.filter(\x: x > 10u64)[0]} {cu.any(\x: x > 10u64)}"
+    print "txt:{ct.filter(\s: s.len() > 1)} {ct.map(\s: s.len())}"
+"""
+
+describe "Prevention: generic [T] and concrete array HOF callbacks, native":
+    if host_os() != "linux":
+        skip("preserves RuntimeValue ABI for generic [T] callbacks and raw/typed ABI for concrete arrays", "the link line uses Linux linker flags")
+    else:
+        it "passes tagged RuntimeValue words to generic fn(T) -> bool predicates across i64, text, u64, f64, bool, and struct":
+            step("Run generic keep_matching and count_matching across scalar and heap element types")
+            expect(ae_run(GENERIC_FN_VALUE_HOFS_SRC, "generic_hof_fn_values_prev")).to_equal(
+                "ints:[3, 4] c=3\n" +
+                "txts:[bc, def] c=2\n" +
+                "u64s:2 9223372036854775808 18446744073709551615 c=1\n" +
+                "f64s:2 1.5 2.75 c=2\n" +
+                "bools:2 true true\n" +
+                "recs:1 9 hi\n"
+            )
+
+        it "preserves tagged TypeParam words for inline map, filter, any, all, count, and fold lambdas inside generic functions":
+            step("Run generic inline-lambda HOFs over [T]")
+            expect(ae_run(GENERIC_INLINE_LAMBDA_HOFS_SRC, "generic_hof_inline_prev")).to_equal(
+                "map:[10, 20, 30] [p, qr] 1.25 3.5\n" +
+                "filter:[2, 3, 4]\n" +
+                "any_all:true false true false\n" +
+                "counts:3 3\n" +
+                "fold_acc:65 >abc\n"
+            )
+
+        it "does not regress declared list or concrete [i64], [f64], [u64], and [text] HOFs":
+            step("Run declared list and concrete array HOF regression checks")
+            expect(ae_run(CONCRETE_AND_LIST_REGRESSION_SRC, "concrete_and_list_hof_prev")).to_equal(
+                "list:2 2 3\n" +
+                "i64:[3, 4] true true 10\n" +
+                "f64:2 true 7.5\n" +
+                "u64:18446744073709551615 true\n" +
+                "txt:[bc, def] [1, 2, 3]\n"
+            )

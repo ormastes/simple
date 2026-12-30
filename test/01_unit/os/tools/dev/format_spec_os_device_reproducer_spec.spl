@@ -1,0 +1,88 @@
+# Purpose and audience: executable reproducer specification for bug
+# python_style_format_specs_literal_on_self_hosted_2026-12-23 (SimpleOS device,
+# boot checksum, and hosted CSS brace-escape sites).
+# @req REQ-SSPEC-UNIT
+# @cover src/os/userlib/device.spl 60%
+# @cover src/lib/common/format.spl 60%
+"""
+# SimpleOS Python-Style Format Spec Reproducer Specification
+
+Verifies that the converted SimpleOS device, PCI/USB, ARM64 ramfb checksum,
+and hosted browser CSS sites evaluate to formatted hex/CSS output on the
+self-hosted compiler rather than printing literal `{vendor:04x}` / `{bus:02x}`
+/ `{class_code:#x}` / `{checksum:x}` format spec text.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.format.{format_hex, format_zero_pad}
+use os.userlib.device.{DeviceEntry, device_class_name}
+
+describe "SimpleOS format-spec conversion reproducer (bug 2026-12-23)":
+    it "formats unknown PCI device class codes in hex instead of literal {class_code:#x}":
+        step("Call device_class_name on unknown class codes 0xFF and 0x0A")
+        expect(device_class_name(0xFFu8, 0u8)).to_equal("Unknown (0xff)")
+        expect(device_class_name(0x0Au8, 0u8)).to_equal("Unknown (0xa)")
+        expect(device_class_name(0x00u8, 0u8)).to_equal("Unclassified")
+        expect(device_class_name(0x0Cu8, 0x03u8)).to_equal("USB Controller")
+
+    it "formats lsusb controller lines with zero-padded hex instead of literal {bus:02x}/{vendor:04x}":
+        step("Format DeviceEntry fields with std.common.format matching lsusb_tool._format_usb_line")
+        val entry = DeviceEntry(
+            bus: 0x00u8,
+            device: 0x0Au8,
+            func: 1u8,
+            vendor_id: 0x1B36u16,
+            device_id: 0x000Du16,
+            class_code: 0x0Cu8,
+            subclass: 0x03u8,
+            class_name: device_class_name(0x0Cu8, 0x03u8)
+        )
+        val line = "Bus {format_zero_pad(format_hex(entry.bus as i64), 2)} Device {format_zero_pad(format_hex(entry.device as i64), 2)} Function {entry.func}: {entry.class_name} [{format_zero_pad(format_hex(entry.vendor_id as i64), 4)}:{format_zero_pad(format_hex(entry.device_id as i64), 4)}]"
+        expect(line).to_equal("Bus 00 Device 0a Function 1: USB Controller [1b36:000d]")
+
+    it "formats PCI BDF, devinfo vendor:device, verbose class triple, USB device, and ramfb checksum":
+        step("Verify exact output parity for every converted hex width across the 20 SimpleOS sites")
+        val bus: u8 = 0x03u8
+        val dev: u8 = 0x1Fu8
+        val func: u8 = 2u8
+        val vendor: u16 = 0x8086u16
+        val dev_id: u16 = 0x0042u16
+        val class_code: u8 = 0x0Cu8
+        val subclass: u8 = 0x03u8
+        val prog_if: u8 = 0x30u8
+        val checksum: i64 = 0x1A2B3C4D
+
+        val bdf = "{format_zero_pad(format_hex(bus as i64), 2)}:{format_zero_pad(format_hex(dev as i64), 2)}.{func}"
+        expect(bdf).to_equal("03:1f.2")
+
+        val pci_id = "{format_zero_pad(format_hex(vendor as i64), 4)}:{format_zero_pad(format_hex(dev_id as i64), 4)}"
+        expect(pci_id).to_equal("8086:0042")
+
+        val triple = "Class: {format_zero_pad(format_hex(class_code as i64), 2)}, Subclass: {format_zero_pad(format_hex(subclass as i64), 2)}, ProgIF: {format_zero_pad(format_hex(prog_if as i64), 2)}"
+        expect(triple).to_equal("Class: 0c, Subclass: 03, ProgIF: 30")
+
+        val commit_tail = "checksum={format_hex(checksum as i64)}"
+        expect(commit_tail).to_equal("checksum=1a2b3c4d")
+
+    it "decodes doubled-brace CSS literals used in hosted browser evidence to exact CSS":
+        step("Verify doubled braces decode to single braces without format-spec ambiguity")
+        val anim_css = (
+            "<style>@keyframes Pulse{{from{{background-color:#ef4444}}" +
+            "to{{background-color:#2563eb}}}}#css-stage,#js-stage,#timer-stage{{" +
+            "width:16px;height:16px;background-color:#ef4444}}" +
+            "#css-stage{{animation:Pulse 16ms linear forwards}}</style>"
+        )
+        expect(anim_css).to_contain(r"@keyframes Pulse{from{background-color:#ef4444}to{background-color:#2563eb}}")
+        expect(anim_css).to_contain(r"#css-stage{animation:Pulse 16ms linear forwards}")
+        expect(anim_css.contains(r"{{")).to_equal(false)
+        expect(anim_css.contains(r"}}}}")).to_equal(false)
+
+        val card_css = "<style>.card{{position:absolute;left:4px;top:6px;width:48px;height:30px;background-color:#ef4444;color:#ffffff;font-size:8px}}#stage{{background-color:#2563eb}}</style>"
+        expect(card_css).to_contain(r"#stage{background-color:#2563eb}")
+        expect(card_css.contains(r"{{")).to_equal(false)
+        expect(card_css.contains(r"}}")).to_equal(false)
+
+        val input_css = "<style>input{{display:block;width:140px;height:28px;background-color:#ef4444}}input[value='z']{{background-color:#2563eb}}</style><input id='host-proof' value='ready' oninput=\"document.title='Typed'\">"
+        expect(input_css).to_contain(r"input[value='z']{background-color:#2563eb}")
+        expect(input_css.contains(r"{{")).to_equal(false)
+        expect(input_css.contains(r"}}")).to_equal(false)

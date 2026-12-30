@@ -1,0 +1,90 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Two generic results combine by value wherever the operator stands
+
+Prevention for `native_generic_result_pair_arithmetic_on_tagged_words_2026-12-22`:
+native code computed on the boxes of two generic results, so `idt(5) * idt(7)`
+gave 2240. The reproducer spec covers one operator between two calls of one
+function. These programs put the operator into conditions, arguments, longer
+expressions and narrow integer widths, with results of different generics.
+They run as LLVM IR built with clang; the C entry stands in for the two
+boxing calls of the runtime.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn gp_native(source: text, name: text, count: i64) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/generic_result_pair_contexts"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\nlong long rt_value_int_wide(long long v) \{ return v * 8; \}\nlong long rt_value_as_int_wide(long long v) \{ return v >> 3; \}\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn gp_run(name: text, functions: text, answers: [text]) -> text:
+    """The answers of the native program, in order."""
+    var program = GP_GENERICS + functions + "pub fn answer(k: i64) -> i64:\n"
+    for i in 0..answers.len():
+        program = program + "    if k == {i}:\n        return " + answers[i] + "\n"
+    gp_native(program + "    0 - 1\n", name, answers.len())
+
+val GP_GENERICS = "fn idt<T>(v: T) -> T:\n    v\n\n" +
+    "fn first<A, B>(a: A, b: B) -> A:\n    a\n\n"
+
+describe "two generic results in one expression":
+    it "computes in a condition, an argument and a longer expression":
+        val functions = "fn plain(n: i64) -> i64:\n    n + 1\n\n" +
+            "fn branch(a: i64, b: i64) -> i64:\n    if idt(a) * idt(b) == 35: 1 else: 0\n\n" +
+            "fn argument(a: i64, b: i64) -> i64:\n    plain(idt(a) * idt(b))\n\n" +
+            "fn chain(a: i64, b: i64) -> i64:\n    idt(a) * idt(b) + idt(a) - idt(b) * idt(b)\n\n"
+        expect(gp_run("gp_context", functions, ["branch(5, 7)", "argument(5, 7)", "chain(5, 7)"])).to_equal("1 36 -9")
+
+    it "combines the results of two different generic functions":
+        val functions = "fn mixed(a: i64, b: i64) -> i64:\n    idt(a) * first(b, true)\n\n" +
+            "fn bound(a: i64, b: i64) -> i64:\n    val x = first(a, 1)\n    val y = idt(b)\n    x / y\n\n"
+        expect(gp_run("gp_two", functions, ["mixed(5, 7)", "bound(-35, 7)"])).to_equal("35 -5")
+
+    it "keeps narrow signed and unsigned widths":
+        val functions = "fn small(a: u8, b: u8) -> i64:\n    (idt(a) * idt(b)) as i64\n\n" +
+            "fn signed(a: i16, b: i16) -> i64:\n    (idt(a) * idt(b)) as i64\n\n" +
+            "fn wide(a: u32, b: u32) -> i64:\n    (idt(a) / idt(b)) as i64\n\n"
+        expect(gp_run("gp_width", functions, ["small(5u8, 7u8)", "signed(-5i16, 7i16)", "wide(4000000000u32, 2u32)"])).to_equal("35 -35 2000000000")

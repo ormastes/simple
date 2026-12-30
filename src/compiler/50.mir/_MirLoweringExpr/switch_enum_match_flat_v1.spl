@@ -1,0 +1,2101 @@
+# Flat enum match lowering (lower_enum_match_flat) split from
+# switch_operators_calls.spl to keep per-module MIR lowering RSS bounded.
+
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.frontend.core.unit_constraint.{unit_constraint_find}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_ledger_child, mir_symbol_write_ledger_adopt}
+use compiler.mir._MirLoweringExpr.enum_semantic_capture_v1.*
+use compiler.mir._MirLoweringExpr.enum_pattern_expansion_v1.*
+use compiler.mir._MirLowering.verification_calls_v1.*
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirBinOp}
+use compiler.mir.mir_instruction_support.{MirOperand, MirOperandKind}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_types.{LocalId, MirType, MirConstValue}
+use compiler.mir.mir_lowering_stmts.{mir_stmts_unambiguous_array_hir_type, hir_type_is_declared_float_slot, hir_unsuffixed_int_literal_value, mir_expected_join_type_v1, mir_join_slot_is_payloadless, mir_join_slot_is_unit, mir_merge_arm_types, mir_block_unsuffixed_int_lit_v1, mir_narrow_int_literal_join_v1}
+use compiler.mir._MirLowering.declaration_enum_metadata_v1.*
+use compiler.mir._MirLoweringExpr.optional_record_owner.*
+use compiler.mir._MirLowering.declaration_providers_v1.*
+use compiler.mir._MirLowering.resident_default_global_owner.*
+use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved, lambda_scalar_source_signature_v1}
+use compiler.mir._MirLoweringExpr.leaving_lambda_v1.{lambda_body_leaves_v1}
+use compiler.mir._MirLoweringExpr.lambda_match_scope.{lambda_match_pattern_scope_v1, lambda_match_bound_union_v1}
+use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
+use compiler.mir._MirLoweringExpr.function_signature_owner.*
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_exists_places_v1.*
+use compiler.hir.hir_types.{SymbolKind}
+use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
+use compiler.hir.return_type_interface_v1.*
+use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
+use compiler.mir.array_move.mir_m6_ownership_v1.{m6_callee_is_pointer_identity_v1}
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.generic_struct_spec_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir._MirLoweringExpr.text_static_builtins.*
+use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
+use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.named_call_arguments_v1.*
+use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
+use compiler.mir.mir_data.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_definitions.{hir_narrow_int_code}
+use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_ownership_is_known}
+use compiler.common.diagnostics.span.{Span}
+use compiler.blocks.value.BlockValue
+use compiler.mir.mir_instructions.{MirPlace}
+use compiler.hir.presence_tested_symbols_v1.{hir_value_is_nil_v1}
+use compiler.mir._MirLoweringExpr.result_tuple_payload.{narrow_integer_slot_type_v1}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, JoinArmsV1, MirAdaptedFileWriteBytesExternReceiptV1, mir_error_is_fatal, MirMutRefArgWriteback}
+use compiler.mir.text_extern_abi.{text_arg_indices, text_extern_semantic_arity, boxed_text_arg_indices, boxed_text_copy_freed_after_call, tagged_text_value_arg_indices, tagged_text_value_arg_is_identity, byte_array_data_ptr_arg_indices, file_write_bytes_array_alias_target}
+use compiler.semantics.match_exhaustiveness.{build_match_coverage, match_coverage_profile_is_critical, match_coverage_critical_missing_ids, match_coverage_requires_hard_error}
+use compiler.mir._MirLowering.bootstrap_globals.{bootstrap_mir_logical_module_name}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_provider_callable_identity}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
+use compiler.mir.mir_rt_hal_boundary.{inject_rt_hal_worker_complete}
+use std.io_runtime.{env_get_opt}
+use compiler.common.value_access.{compiler_value_discriminant}
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
+
+impl MirLowering:
+    me lower_enum_match_flat(scrutinee: HirExpr, source_arms: [HirMatchArm], expected_type: HirType?, semantic_source_indices: [i64] = [], reowned_binding_syms: [i64] = []) -> LocalId:
+        """Lower `match e: case Variant(x): ...` for enum patterns. Dispatches on
+        compiler_value_discriminant(e) compared to each variant's index; binds a single
+        i64 payload via rt_enum_payload. Mirrors emit_if_chain_dispatch."""
+        val beside = self.match_arms_v1(expected_type, source_arms)
+        # A presence-bit word (`d.get(k)`, a `var` holding one) is matched as
+        # the handle its bit describes; the word alone reads a present 3 as nil.
+        val scrut_local = self.presence_word_as_option_handle(self.lower_expr(scrutinee))
+        # Bare unit-variant arms lower_match_case reclassified from HIR
+        # Bindings (expr_dispatch.spl): HIR defined each symbol as a binding
+        # of the whole subject, so a body that names it reads the subject,
+        # never an unbound local (same as the re-own loop below).
+        for reowned_sym_id in reowned_binding_syms:
+            val reowned_id: i64 = reowned_sym_id
+            self.bind_local(reowned_id, scrut_local)
+        val scrutinee_enum_type = self.enum_match_subject_type(scrutinee, scrut_local.id)
+        var enum_semantic_capture: i64 = -1
+        if self.enum_semantic_capture_enabled:
+            var eligible = false
+            if val declared = scrutinee_enum_type:
+                match declared.kind:
+                    case HirTypeKind.Named(owner, _):
+                        eligible = self.enum_semantic_source_owners.has(owner.id)
+                    case _: ()
+            if eligible:
+                if semantic_source_indices.len() != source_arms.len():
+                    self.enum_semantic_fail_v1("EE-E-METADATA: named match requires retained original arm indices")
+                    return LocalId(id: -1)
+                enum_semantic_capture = self.enum_semantic_begin_v1(scrut_local, scrutinee.span)
+                if enum_semantic_capture < 0: return LocalId(id: -1)
+        var bd = self.builder
+        val disc_func = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_discriminant"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val disc_res = bd.emit_call(disc_func, [mir_operand_copy(scrut_local)], MirType.i64())
+        self.builder = bd
+        var disc_local = LocalId(id: 0)
+        if val dl = disc_res:
+            disc_local = dl
+
+        # Collect enum arms (disc, payload-binding symbols, body) + one default.
+        var enum_discs: [i64] = []
+        var enum_binds: [[SymbolId]] = []
+        var enum_bind_pos: [[i64]] = []
+        var enum_arities: [i64] = []
+        # Parallel to enum_discs: whether the arm's payload contains a nested
+        # Enum/Literal sub-pattern (1/0), and the arm's index in `arms`, so
+        # the deep payload walk (emit_enum_payload_deep) can re-read the
+        # pattern via an explicitly typed `HirMatchArm` rebind. Deliberately
+        # PRIMITIVE arrays: storing the HirPattern itself in a pushed array
+        # and matching on `stored[ci].kind` mis-extracted the enum payload
+        # under the seed engine (same ANY-erased-element landmine documented
+        # in lower_hir_block, hir_lowering/expressions.spl) — the garbage
+        # payload then misclassified EVERY arm as deep and broke plain
+        # Some(v)/None matches. Verified empirically on this exact code.
+        var enum_deep_flags: [i64] = []
+        var enum_arm_srcidx: [i64] = []
+        # Parallel to enum_discs: Option arm mode when payload is a user enum
+        # declaring `None`: 0 = exact disc (`case Some(x)` / `case nil`),
+        # 1 = `case None:` (empty or `T.None`), 2 = present-value `Some(...)`
+        # arm (`case T.None:`, `case T.Full:`, or `case Some(T.None):`).
+        var enum_opt_arm_modes: [i64] = []
+        # Parallel to enum_discs: 0 = enum variant arm, 1 = literal arm in a
+        # mixed literal + enum match over a dynamic (`list` / `Any`) subject.
+        var enum_arm_kinds: [i64] = []
+        var enum_arm_owner_keys: [text] = []
+        var has_literal_arm = false
+        var has_multi_enum_arm = false
+        # Parallel to enum_discs: the arm's own variant NAME, so the
+        # single-payload bind below can look up "{enum_name}::{variant}" in
+        # enum_payload_struct_names (see that map's own field comment).
+        var enum_variants: [text] = []
+        # Or-pattern binding type check: an or-arm expanded into sibling arms
+        # binds ONE shared symbol per name (HIR unify_or_pattern_bindings), so
+        # the same symbol id can appear in several arms. Its payload slot type
+        # must agree across them. sym id -> (shape key, "Variant") of the
+        # first arm that bound it.
+        var shared_bind_shape: Dict<i64, text> = {}
+        var shared_bind_variant: Dict<i64, text> = {}
+        var has_default = false
+        var default_body = HirBlock(stmts: [], has: false, value: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: scrutinee.span), span: scrutinee.span), span: scrutinee.span)
+        var default_arm_srcidx = -1
+        var guarded_default_srcidx: [i64] = []
+        var enum_name = ""
+        # WP-6: the enum's own symbol id, captured alongside `enum_name` so
+        # ResolvedMatchCoverage (compiler.hir.match_coverage) can be built
+        # from a stable id instead of the bare name. -1 means "not yet
+        # resolved" (mirrors the discriminant sentinel used throughout this
+        # function).
+        var enum_symbol_id: i64 = -1
+        # Step (c): the runtime_name key for `enum_name`, used ONLY for
+        # discriminant lookups. `enum_name` itself stays BARE because it also
+        # keys `enum_payload_struct_names` ("{enum_name}::{variant}"), which the
+        # construction site writes under the bare name -- qualifying it here
+        # would turn every payload-struct lookup into a miss.
+        var enum_key = ""
+        # Keep one owner-selection path: typed subjects feed the release
+        # scrut_enum_* fallback; arm selection below owns enum_key/name.
+        # Method results and the built-in Result/Option shapes use the same
+        # path as named enum parameters and locals.
+        # Reuse the already resolved subject declaration above.
+        if mir_nominal_profile_take_receipt():
+            val local_hir_receipt = self.find_local_hir_type(scrut_local.id)
+            var selected_subject_disc: i64 = -1
+            var local_disc: i64 = -1
+            if val expression_hir = scrutinee_enum_type:
+                if expression_hir != None:
+                    selected_subject_disc = compiler_value_discriminant<HirTypeKind>(expression_hir.kind)
+            if val local_hir = local_hir_receipt:
+                if local_hir != None:
+                    local_disc = compiler_value_discriminant<HirTypeKind>(local_hir.kind)
+            eprint("[nominal-owner] match-subject local={scrut_local.id} selected_subject_hir_disc={selected_subject_disc} local_hir_disc={local_disc}\n")
+        var scrut_enum_name = ""
+        var scrut_enum_key = ""
+        var scrut_enum_symbol_id: i64 = -1
+        # An Optional subject matched with bare payload-enum arms
+        # (`match p: case Tuple(a):` with p: Payload?) is owned by its
+        # payload enum, not by Option.
+        var subject_owner_type = scrutinee_enum_type
+        if val opt_subject = scrutinee_enum_type:
+            match opt_subject.kind:
+                case HirTypeKind.Optional(opt_payload):
+                    var names_option_variant = false
+                    for opt_arm in source_arms:
+                        match opt_arm.pattern.kind:
+                            case Enum(_, opt_variant, _):
+                                if opt_variant == "Some" or opt_variant == "None":
+                                    names_option_variant = true
+                            case _: ()
+                    if not names_option_variant and self.enum_match_type_owner_key(opt_payload) != "":
+                        subject_owner_type = Some(opt_payload)
+                case _: ()
+        if val scrut_declared = subject_owner_type:
+            scrut_enum_key = self.enum_match_type_owner_key(scrut_declared)
+            if scrut_enum_key != "":
+                scrut_enum_name = self.enum_bare_of(scrut_enum_key)
+                match scrut_declared.kind:
+                    case Named(scrut_sym, _):
+                        scrut_enum_symbol_id = scrut_sym.id
+                    case _: ()
+        # A subject owner taken from the lowered local's retained Named type
+        # (no expression type) comes from struct_field_hir_type, which is
+        # keyed by bare struct name; a same-name re-registration only warns,
+        # so a merged table can hand back another struct's field enum. Accept
+        # that owner only when it declares EVERY bare arm variant; otherwise
+        # fail loudly instead of letting it (or the global scan) claim arms.
+        if scrut_enum_key != "" and self.enum_match_expr_type(scrutinee) == None:
+            val shape_lookup = scrut_enum_key
+            var shape_i = 0
+            while shape_i < source_arms.len():
+                val shape_arm: HirMatchArm = source_arms[shape_i]
+                match shape_arm.pattern.kind:
+                    case Enum(shape_etype, shape_variant, _):
+                        if self.enum_match_type_owner_key(shape_etype) == "" and self.enum_variant_discriminant(shape_lookup, shape_variant) < 0:
+                            self.error_fatal("enum match: retained subject owner '{shape_lookup}' does not declare bare arm variant '{shape_variant}'; the subject's recorded type is not trustworthy here -- annotate the subject or qualify the variant", Some(shape_arm.pattern.span))
+                            scrut_enum_key = ""
+                            scrut_enum_name = ""
+                            scrut_enum_symbol_id = -1
+                    case _: ()
+                shape_i = shape_i + 1
+        val scrut_enum_lookup = if scrut_enum_key != "": scrut_enum_key else: scrut_enum_name
+        # HIR binds a bare unit-variant name over an untyped subject as a
+        # catch-all Binding (lower_match_pattern), which would make every later
+        # arm unreachable. Once the subject owner is known, a Binding whose
+        # name is a unit variant of that owner is that variant's pattern.
+        var arms: [HirMatchArm] = source_arms
+        if scrut_enum_lookup != "":
+            var needs_own_rewrite = false
+            var own_scan_i = 0
+            while own_scan_i < source_arms.len():
+                val own_scan_arm: HirMatchArm = source_arms[own_scan_i]
+                match own_scan_arm.pattern.kind:
+                    case Binding(own_scan_sym, own_scan_mut):
+                        val own_scan_name = if own_scan_mut: "" else: self.symbols.symbol_name_scalar_raw(own_scan_sym.id)
+                        if own_scan_name != "" and self.enum_variant_discriminant(scrut_enum_lookup, own_scan_name) >= 0 and self.enum_variant_is_unit(scrut_enum_lookup, own_scan_name):
+                            needs_own_rewrite = true
+                            break
+                    case _: ()
+                own_scan_i = own_scan_i + 1
+            if needs_own_rewrite:
+                var owned_arms: [HirMatchArm] = []
+                var own_i = 0
+                while own_i < source_arms.len():
+                    val own_arm: HirMatchArm = source_arms[own_i]
+                    var own_pat = own_arm.pattern
+                    match own_arm.pattern.kind:
+                        case Binding(own_sym, own_mut):
+                            # HIR keeps a `case mut x:` binding a binding; never re-own it.
+                            val own_name = if own_mut: "" else: self.symbols.symbol_name_scalar_raw(own_sym.id)
+                            if own_name != "" and self.enum_variant_discriminant(scrut_enum_lookup, own_name) >= 0 and self.enum_variant_is_unit(scrut_enum_lookup, own_name):
+                                # HIR defined this symbol as a binding; keep it bound
+                                # to the subject (like bind_catch_all_arm) so a body
+                                # that names it does not read an unbound local.
+                                self.bind_local(own_sym.id, scrut_local)
+                                own_pat = HirPattern(
+                                    kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: own_arm.pattern.span), own_name, None),
+                                    has_type_: false,
+                                    type_: HirType(kind: HirTypeKind.Unit, span: own_arm.pattern.span),
+                                    span: own_arm.pattern.span
+                                )
+                        case _: ()
+                    owned_arms = owned_arms.push(HirMatchArm(
+                        pattern: own_pat,
+                        has_guard: own_arm.has_guard,
+                        guard: own_arm.guard,
+                        body: own_arm.body,
+                        span: own_arm.span
+                    ))
+                    own_i = own_i + 1
+                arms = owned_arms
+        # match_variant_pattern_shadowed_by_struct_name_2026-10-24: HIR
+        # reinterprets a bare `case Expr(e):` as a positional STRUCT pattern
+        # whenever a struct named `Expr` is visible and the enum's variants were
+        # not pre-registered (glob import). In an enum match that struct name is
+        # really a variant of the subject's enum: re-express it as the enum
+        # pattern (positional sub-patterns are already lowered in declared slot
+        # order). Only when the owner is proven: the subject's own enum, or --
+        # with the subject type unknown -- the sole enum declaring the name and
+        # a sibling Enum arm in this match.
+        var has_enum_sibling = false
+        var has_struct_arm = false
+        var sib_i = 0
+        while sib_i < arms.len():
+            match arms[sib_i].pattern.kind:
+                case Enum(_, _, _): has_enum_sibling = true
+                case Struct(_, _): has_struct_arm = true
+                case _: ()
+            sib_i = sib_i + 1
+        if has_struct_arm and (has_enum_sibling or scrut_enum_lookup != ""):
+            var variant_arms: [HirMatchArm] = []
+            var var_i = 0
+            while var_i < arms.len():
+                val va: HirMatchArm = arms[var_i]
+                var va_pat = va.pattern
+                match va.pattern.kind:
+                    case Struct(sv_type, sv_fields):
+                        var sv_name = ""
+                        match sv_type.kind:
+                            case Named(sv_sym, _):
+                                sv_name = self.symbols.symbol_name_scalar_raw(sv_sym.id)
+                            case _: ()
+                        var sv_owner = ""
+                        if sv_name != "":
+                            if scrut_enum_lookup != "" and self.enum_variant_discriminant(scrut_enum_lookup, sv_name) >= 0:
+                                sv_owner = scrut_enum_lookup
+                            elif scrut_enum_lookup == "":
+                                val sv_owners = self.variant_owner_keys(sv_name)
+                                if sv_owners.len() == 1:
+                                    sv_owner = sv_owners[0]
+                        if sv_owner != "":
+                            var sv_subs: [HirPattern] = []
+                            for sv_field in sv_fields:
+                                val sv_pair: (text, HirPattern) = sv_field
+                                sv_subs = sv_subs.push(sv_pair.1)
+                            val sv_payload: HirPatternPayload? = if sv_subs.len() > 0: Some(HirPatternPayload.Tuple(sv_subs)) else: None
+                            va_pat = HirPattern(
+                                kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: va.pattern.span), sv_name, sv_payload),
+                                has_type_: false,
+                                type_: HirType(kind: HirTypeKind.Unit, span: va.pattern.span),
+                                span: va.pattern.span
+                            )
+                    case _: ()
+                variant_arms = variant_arms.push(HirMatchArm(
+                    pattern: va_pat,
+                    has_guard: va.has_guard,
+                    guard: va.guard,
+                    body: va.body,
+                    span: va.span
+                ))
+                var_i = var_i + 1
+            arms = variant_arms
+        var match_has_non_nil_literal = false
+        var match_has_non_none_enum = false
+        if scrut_enum_lookup == "":
+            var msi = 0
+            while msi < arms.len():
+                val ms_arm: HirMatchArm = arms[msi]
+                match ms_arm.pattern.kind:
+                    case HirPatternKind.Literal(ms_lit):
+                        match ms_lit.kind:
+                            case HirExprKind.NilLit: ()
+                            case _: match_has_non_nil_literal = true
+                    case Enum(ms_etype, _, _):
+                        val ms_owner = self.enum_match_type_owner_key(ms_etype)
+                        if ms_owner != "" and self.enum_bare_of(ms_owner) != "Option" and self.enum_variant_discriminant(ms_owner, "None") < 0:
+                            match_has_non_none_enum = true
+                    case _: ()
+                msi = msi + 1
+        var ai = 0
+        while ai < arms.len():
+            # Stage-2 stores array elements through ANY. The explicit type is
+            # required before any composite field access.
+            val arm: HirMatchArm = arms[ai]
+            if has_default:
+                # First matching arm wins (seed semantics): every arm after an
+                # unguarded catch-all is unreachable. Skip it rather than test
+                # its variant first, and say so (warn-only: the message must
+                # not start with "enum match:", the fatal-prefix allowlist).
+                self.error("unreachable match arm: it follows an unguarded catch-all (`case _:` / `case x:`), which already matches every value", Some(arm.span))
+                if arm.has_guard:
+                    # 3a: an unreachable arm's guard is legitimately not lowered.
+                    self.match_guards_expected = self.match_guards_expected - 1
+                ai = ai + 1
+                continue
+            match arm.pattern.kind:
+                case Enum(etype, variant, epayload):
+                    val pattern_owner = self.enum_match_type_owner_key(etype)
+                    if scrut_enum_lookup != "" and pattern_owner != "" and pattern_owner != scrut_enum_lookup:
+                        self.error_fatal(
+                            "enum match: pattern owner '{pattern_owner}' does not match subject owner '{scrut_enum_lookup}'",
+                            Some(arm.pattern.span)
+                        )
+                    if enum_name == "":
+                        enum_name = match etype.kind:
+                            case Named(esym, _):
+                                self.symbols.symbol_name_scalar_raw(esym.id)
+                            case Result(_, _):
+                                "Result"
+                            case Optional(_):
+                                "Option"
+                            case _: ""
+                        enum_key = match etype.kind:
+                            case Named(esym2, _):
+                                self.enum_qualified_key(esym2)
+                            case Result(_, _):
+                                if self.enum_has_variants("Result"): "Result" else: ""
+                            case Optional(_):
+                                if self.enum_has_variants("Option"): "Option" else: ""
+                            case _: ""
+                        if enum_key != "" and not self.enum_variant_index_q.has(enum_key):
+                            # The symbol's derived runtime_name is not registered
+                            # (a normalization drift, or an enum reached through
+                            # a path HIR qualified differently). Degrade to the
+                            # bare key -- i.e. to the pre-dual-key behaviour --
+                            # rather than reporting a miss the old code would not
+                            # have reported.
+                            enum_key = ""
+                        # WP-6: capture the id alongside the name (separate
+                        # match statement -- the arm above already consumes
+                        # its `esym` binding as the match EXPRESSION result).
+                        match etype.kind:
+                            case Named(esym_id, _):
+                                enum_symbol_id = esym_id.id
+                            case _:
+                                ()
+                    var lookup_key = if enum_key != "": enum_key else: enum_name
+                    var lookup_bare = enum_name
+                    if scrut_enum_lookup == "" and pattern_owner != "" and pattern_owner != lookup_key and self.enum_has_variants(pattern_owner):
+                        # Dynamic subject (`list` / `Any`) matching explicitly
+                        # qualified variants of more than one enum.
+                        lookup_key = pattern_owner
+                        lookup_bare = self.enum_bare_of(pattern_owner)
+                        has_multi_enum_arm = true
+                    var d: i64 = -1
+                    val enum_name_known = self.enum_has_variants(lookup_key)
+                    if enum_name_known:
+                        d = self.enum_variant_discriminant(lookup_key, variant)
+                    if d < 0 and enum_name_known:
+                        # pattern-truth lane (2026-07-29): the scrutinee's enum
+                        # is DEFINITIVELY known here -- either an explicit
+                        # `EnumName.Variant` qualifier on this arm, or
+                        # established by an earlier bare arm in this same
+                        # match -- and this arm's variant is not among its
+                        # declared members. Previously this fell through to
+                        # the global owner-search below and, if some UNRELATED
+                        # enum happened to declare a same-named variant,
+                        # silently borrowed that enum's discriminant, which
+                        # can never equal the real scrutinee's
+                        # rt_enum_discriminant -- a permanently dead arm
+                        # falling through to `case _` (the exact mechanism
+                        # behind the SafetyChecker Val/Var/AssignOp finding;
+                        # see doc/08_tracking/bug/option_pattern_accepted_on_non_option_scrutinee_2026-07-27.md).
+                        # Known enum + unknown variant name is now a loud
+                        # compile error instead of a silent wrong-enum borrow.
+                        val known_variants = self.enum_variant_names(lookup_key)
+                        val known_text = known_variants.join(", ")
+                        self.error_fatal("enum match: '{lookup_bare}' has no variant '{variant}' (known variants: {known_text}); function={self.mir_tag_probe_active_function} module={self.current_module_id} subject_owner={scrut_enum_lookup} subject_symbol={scrut_enum_symbol_id} subject_local={scrut_local.id} subject_at={scrutinee.span.file}:{scrutinee.span.line}:{scrutinee.span.col}", Some(arm.pattern.span))
+                    elif d < 0 and scrut_enum_lookup != "" and self.enum_variant_discriminant(scrut_enum_lookup, variant) >= 0:
+                        # Bare arm, scrutinee type known: its enum owns the
+                        # variant, whatever other enums also declare it.
+                        d = self.enum_variant_discriminant(scrut_enum_lookup, variant)
+                        enum_name = scrut_enum_name
+                        enum_key = scrut_enum_key
+                        enum_symbol_id = scrut_enum_symbol_id
+                        lookup_key = scrut_enum_lookup
+                    elif d < 0:
+                        # Bare arm whose scrutinee's enum is known and does NOT
+                        # own the variant (`match k: case Field(i):` with
+                        # k: Kind, Field only in Proj). The seed rejects this,
+                        # but code of that shape lowers today, so it is an
+                        # advisory on stderr only and the arm resolves by the
+                        # owner search below, exactly as before. Guarded like
+                        # the collision check below: a BARE fallback key
+                        # shared by several same-named enums may name the
+                        # wrong table and is not reported.
+                        # SIMPLE_BARE_VARIANT_WARN=0 silences it.
+                        if scrut_enum_lookup != "" and (self.enum_variant_index_q.has(scrut_enum_lookup) or not self.enum_bare_name_collisions.has(scrut_enum_lookup)):
+                            if (_mir_expr_sffi_env_get("SIMPLE_BARE_VARIANT_WARN") ?? "") != "0":
+                                eprint("[mir-lower] WARNING: enum match: '{scrut_enum_name}' has no variant '{variant}'; the arm is resolved against another enum that declares it (module {self.current_module_id}; SIMPLE_BARE_VARIANT_WARN=0 silences)")
+                        # Bare pattern (`case Circle(r)` — no qualifier survived
+                        # to HIR) with no enum established yet, so the
+                        # scrutinee's type is NOT known here: resolve the
+                        # variant name against every registered enum. Exactly
+                        # one owner -> use it; otherwise emit a LOUD error
+                        # instead of silently falling through.
+                        # Step (c): scan the QUALIFIED keyspace (see
+                        # `variant_owner_keys`). Under the old bare-keyed scan
+                        # two distinct same-named enums collapsed to one
+                        # surviving entry, so this reported "exactly one owner"
+                        # for a genuinely ambiguous variant and silently
+                        # borrowed the survivor's discriminant. The count is now
+                        # truthful, so that case reaches the loud ambiguity
+                        # error below instead.
+                        val owner_keys = self.variant_owner_keys(variant)
+                        var owner_count = owner_keys.len()
+                        var owner = if owner_count > 0: owner_keys[0] else: ""
+                        if owner_count > 1:
+                            # A method-call subject whose callee DECLARES a
+                            # Result/Option return owns the bare arm. Only the
+                            # owner is taken; the subject stays untyped, so the
+                            # payload bind is exactly the unambiguous path's.
+                            val declared_owner = self.enum_match_declared_owner_key(scrutinee, owner_keys)
+                            if declared_owner != "":
+                                owner = declared_owner
+                                owner_count = 1
+                        if owner_count == 1:
+                            d = self.enum_variant_discriminant(owner, variant)
+                            lookup_key = owner
+                            if enum_name == "":
+                                # BARE name here -- `enum_name` also keys
+                                # enum_payload_struct_names (see its
+                                # declaration above).
+                                enum_name = self.enum_bare_of(owner)
+                            # The sole owner is now resolved against the
+                            # per-declaration keyspace, so a contested bare name
+                            # no longer makes this answer a guess. The warning
+                            # is kept, narrowed to the case it still describes:
+                            # the qualified maps were not populated for this
+                            # owner (bare fallback), so the eviction hazard is
+                            # still live for it.
+                            if not self.enum_variant_index_q.has(owner) and self.enum_bare_name_collisions.has(owner):
+                                val owner_collision = self.enum_bare_name_collisions[owner]
+                                self.error_fatal("enum variant lookup miss: bare pattern '{variant}' resolved to sole owner '{owner}', but that bare enum name is CONTESTED so the resolved owner may be the wrong enum: {owner_collision}", Some(arm.pattern.span))
+                        elif owner_count > 1:
+                            val subject_hint = self.enum_match_ambiguity_subject_hint(scrutinee, scrutinee_enum_type)
+                            self.error_fatal("enum match: bare variant '{variant}' is ambiguous (declared in multiple enums); qualify it as EnumName.{variant}; {subject_hint}", Some(arm.pattern.span))
+                        else:
+                            self.error_fatal("enum match: unknown variant '{variant}' (no registered enum declares it)", Some(arm.pattern.span))
+                    enum_discs = enum_discs.push(d)
+                    enum_binds = enum_binds.push(enum_pat_binding_syms(epayload))
+                    enum_bind_pos = enum_bind_pos.push(enum_pat_binding_positions(epayload))
+                    val tc_syms = enum_pat_binding_syms(epayload)
+                    val tc_pos = enum_pat_binding_positions(epayload)
+                    var tc_slot_types: [HirType] = []
+                    self.ensure_declaration_enum_payloads_v1("{lookup_key}::{variant}")
+                    val tc_payload_key = "{lookup_key}::{variant}"
+                    if self.enum_variant_payload_types.has(tc_payload_key):
+                        val tc_found_types: [HirType] = self.enum_variant_payload_types[tc_payload_key]
+                        tc_slot_types = tc_found_types
+                    var tc_enum_generic = self.is_generic_enum_constructor_owner(lookup_key)
+                    if not tc_enum_generic:
+                        tc_enum_generic = self.is_generic_enum_constructor_owner(lookup_bare)
+                    var tci = 0
+                    while tci < tc_syms.len() and tci < tc_pos.len():
+                        val tc_slot = tc_pos[tci]
+                        var tc_shape = ""
+                        if tc_slot >= 0 and tc_slot < tc_slot_types.len():
+                            tc_shape = hir_type_shape_key(mir_hir_type_at_v1(tc_slot_types, tc_slot), not tc_enum_generic)
+                        val tc_id = tc_syms[tci].id
+                        if shared_bind_shape.contains(tc_id):
+                            val prev_shape = shared_bind_shape[tc_id]
+                            if prev_shape != "" and tc_shape != "" and prev_shape != tc_shape:
+                                val tc_name = self.symbols.symbol_name_scalar_raw(tc_id)
+                                self.error_fatal("enum match: or-pattern binding '{tc_name}' has type {prev_shape} in {shared_bind_variant[tc_id]} but {tc_shape} in {variant}; every alternative must bind it with the same type", Some(arm.pattern.span))
+                            elif prev_shape == "":
+                                shared_bind_shape[tc_id] = tc_shape
+                                shared_bind_variant[tc_id] = variant
+                        else:
+                            shared_bind_shape[tc_id] = tc_shape
+                            shared_bind_variant[tc_id] = variant
+                        tci = tci + 1
+                    enum_arities = enum_arities.push(enum_pat_arity(epayload))
+                    enum_variants = enum_variants.push(variant)
+                    # Classify HERE, on the proven-good `epayload` binding —
+                    # see the enum_deep_flags declaration comment. The scan is
+                    # INLINE, not a bool-returning helper: a helper's bool
+                    # return silently evaluated wrong several call-frames deep
+                    # on the seed-built stage2 (the same recorded quirk that
+                    # killed the earlier flatten attempt — see
+                    # pattern_is_mir_native's comment in hir_lowering/
+                    # expressions.spl), leaving the flag permanently 0.
+                    var deep_flag = 0
+                    # Stolen-`unwrap` defect class: a bare `.unwrap()` returns raw 0
+                    # when another module publishes `unwrap`; `if val` cannot be stolen.
+                    if val epayload_v = epayload:
+                        match epayload_v:
+                            case Tuple(deep_scan_pats):
+                                var dsi = 0
+                                while dsi < deep_scan_pats.len():
+                                    match deep_scan_pats[dsi].kind:
+                                        case Binding(_, _):
+                                            ()
+                                        case HirPatternKind.Wildcard:
+                                            ()
+                                        case _:
+                                            deep_flag = 1
+                                    dsi = dsi + 1
+                            case _:
+                                ()
+                    enum_deep_flags = enum_deep_flags.push(deep_flag)
+                    var opt_arm_mode = 0
+                    if variant == "None":
+                        opt_arm_mode = 1
+                    elif variant == "Some":
+                        val etype_is_optional = match etype.kind:
+                            case Optional(_): true
+                            case _: false
+                        if deep_flag == 1 or etype_is_optional:
+                            opt_arm_mode = 2
+                    enum_opt_arm_modes = enum_opt_arm_modes.push(opt_arm_mode)
+                    enum_arm_srcidx = enum_arm_srcidx.push(ai)
+                    enum_arm_kinds = enum_arm_kinds.push(0)
+                    enum_arm_owner_keys = enum_arm_owner_keys.push(lookup_key)
+                case HirPatternKind.Wildcard:
+                    # Catch-alls are tried in source order after the enum
+                    # arms: guarded ones test their guard, the first
+                    # unguarded one is the real default (see below; arms
+                    # after it are skipped at the loop top).
+                    if arm.has_guard:
+                        guarded_default_srcidx = guarded_default_srcidx.push(ai)
+                    else:
+                        has_default = true
+                        default_body = arm.body
+                        default_arm_srcidx = ai
+                case Binding(_, _):
+                    if arm.has_guard:
+                        guarded_default_srcidx = guarded_default_srcidx.push(ai)
+                    else:
+                        has_default = true
+                        default_body = arm.body
+                        default_arm_srcidx = ai
+                case HirPatternKind.Literal(nil_lit):
+                    # `case nil:` on an Option scrutinee is `case None:` (the
+                    # seed and the interpreter accept both spellings; the
+                    # stdlib writes `case Some(t): t / case nil: return`).
+                    # On a dynamic (`list` / `Any`) subject mixing literal and
+                    # enum arms (native_match_of_mixed_literal_and_enum_payload_
+                    # cases_refused_2026-12-24), literal arms are lowered in
+                    # source order with kind-checked runtime comparisons.
+                    var nil_arm = false
+                    match nil_lit.kind:
+                        case HirExprKind.NilLit: nil_arm = true
+                        case _: ()
+                    val mixed_dynamic_literal = scrut_enum_lookup == "" and (
+                        (not nil_arm and hir_literal_pattern_supported_in_mixed_enum_match_v1(nil_lit)) or
+                        (nil_arm and (match_has_non_nil_literal or match_has_non_none_enum))
+                    )
+                    if mixed_dynamic_literal:
+                        val lit_binds: [SymbolId] = []
+                        val lit_bind_pos: [i64] = []
+                        enum_discs = enum_discs.push(0)
+                        enum_binds = enum_binds.push(lit_binds)
+                        enum_bind_pos = enum_bind_pos.push(lit_bind_pos)
+                        enum_arities = enum_arities.push(0)
+                        enum_variants = enum_variants.push("")
+                        enum_deep_flags = enum_deep_flags.push(0)
+                        enum_opt_arm_modes = enum_opt_arm_modes.push(0)
+                        enum_arm_srcidx = enum_arm_srcidx.push(ai)
+                        enum_arm_kinds = enum_arm_kinds.push(1)
+                        enum_arm_owner_keys = enum_arm_owner_keys.push("")
+                        has_literal_arm = true
+                    elif not nil_arm:
+                        self.error_fatal("enum match: unsupported arm pattern", Some(arm.pattern.span))
+                    else:
+                        val nil_lookup_key = if enum_key != "": enum_key else: enum_name
+                        var nil_d: i64 = -1
+                        if enum_name != "" and self.enum_has_variants(nil_lookup_key):
+                            nil_d = self.enum_variant_discriminant(nil_lookup_key, "None")
+                        else:
+                            val none_owner_keys = self.variant_owner_keys("None")
+                            var none_owner = ""
+                            for none_owner_key in none_owner_keys:
+                                if self.enum_bare_of(none_owner_key) == "Option":
+                                    none_owner = none_owner_key
+                            if none_owner == "" and none_owner_keys.len() == 1:
+                                none_owner = none_owner_keys[0]
+                            if none_owner != "":
+                                nil_d = self.enum_variant_discriminant(none_owner, "None")
+                                if enum_name == "":
+                                    enum_name = self.enum_bare_of(none_owner)
+                        if nil_d < 0:
+                            self.error_fatal("enum match: `case nil` arm has no None variant on enum '{enum_name}'", Some(arm.pattern.span))
+                        val nil_binds: [SymbolId] = []
+                        val nil_bind_pos: [i64] = []
+                        enum_discs = enum_discs.push(nil_d)
+                        enum_binds = enum_binds.push(nil_binds)
+                        enum_bind_pos = enum_bind_pos.push(nil_bind_pos)
+                        enum_arities = enum_arities.push(0)
+                        enum_variants = enum_variants.push("None")
+                        enum_deep_flags = enum_deep_flags.push(0)
+                        enum_opt_arm_modes = enum_opt_arm_modes.push(0)
+                        enum_arm_srcidx = enum_arm_srcidx.push(ai)
+                        enum_arm_kinds = enum_arm_kinds.push(0)
+                        enum_arm_owner_keys = enum_arm_owner_keys.push(if enum_key != "": enum_key else: enum_name)
+                case _:
+                    val unsupported_kind = match arm.pattern.kind:
+                        case Literal(_): "Literal"
+                        case Tuple(_): "Tuple"
+                        case Array(_, _): "Array"
+                        case Struct(_, _): "Struct"
+                        case Or(_): "Or"
+                        case Range(_, _, _): "Range"
+                        case TypeTest(_, _): "TypeTest"
+                        case _: "other"
+                    # Synthesized patterns carry an empty span (no file,
+                    # line 0), which _format_mir_error prints location-less.
+                    # Fall back to the arm, then the scrutinee.
+                    var unsupported_span = arm.pattern.span
+                    if unsupported_span.file == "" and unsupported_span.line <= 0:
+                        unsupported_span = arm.span
+                    if unsupported_span.file == "" and unsupported_span.line <= 0:
+                        unsupported_span = scrutinee.span
+                    self.error_fatal("enum match: unsupported arm pattern ({unsupported_kind}; module {self.current_module_id})", Some(unsupported_span))
+            ai = ai + 1
+
+        # ---- Option dual-ABI normalization (bug: Dict.get / any raw-or-nil
+        # producer feeding `match ... case Some(x)`) -------------------------
+        # Option has TWO physical forms in this codebase (see lower_try's
+        # docstring below for the full write-up): the BOXED enum handle built
+        # by lower_enum_construct_named -> rt_enum_new, and the FLAT nullable
+        # ABI whose raw i64 word IS its own payload with no discriminant at
+        # all (`val x: i64? = 3`, `d.get(k)` -> rt_dict_get raw-or-nil,
+        # `d[k]`, and every other raw-or-nil producer). rt_enum_discriminant
+        # returns -1 for the flat form, so the plain compare chain below
+        # matched NEITHER Some nor None and every flat Option silently fell
+        # through to the default arm -- a present key read as absent, or a
+        # nil-payload Some at the interpreter tier.
+        #
+        # Fix mirrors what `?` (lower_try) and `if val Some(x)` already do:
+        # discriminate the lane at runtime, then feed the SAME compare chain a
+        # normalized discriminant. Scoped to Option only, so every other enum
+        # match stays byte-identical.
+        var option_flat_lane = enum_name == "Option" and not has_literal_arm and not has_multi_enum_arm
+        var option_payload_has_user_none_variant = false
+        var user_none_disc_v = 2
+        if option_flat_lane:
+            var some_disc_v = 0
+            var none_disc_v = 1
+            if self.enum_variant_index.has("Option"):
+                # enum_variant_disc returns -1 when absent, which collides with
+                # rt_enum_discriminant's "not a boxed enum" sentinel. Keep the
+                # reserved Some=0/None=1 defaults in that case.
+                val looked_up_some = enum_variant_disc(self.enum_variant_index["Option"], "Some")
+                val looked_up_none = enum_variant_disc(self.enum_variant_index["Option"], "None")
+                if looked_up_some >= 0: some_disc_v = looked_up_some
+                if looked_up_none >= 0: none_disc_v = looked_up_none
+            while user_none_disc_v == some_disc_v or user_none_disc_v == none_disc_v:
+                user_none_disc_v = user_none_disc_v + 1
+            var b_norm = self.builder
+            val norm_disc = b_norm.new_temp(MirType.i64())
+            if val inner_opt_ty = self.option_inner_hir_type_for_local(scrutinee, scrut_local):
+                match inner_opt_ty.kind:
+                    case HirTypeKind.Named(inner_enum_sym, _):
+                        val inner_owner = self.enum_constructor_symbol_owner(inner_enum_sym)
+                        if inner_owner != "":
+                            val inner_bare = self.enum_bare_of(inner_owner)
+                            if inner_bare != "Option" and inner_bare != "Result":
+                                val inner_variants = if self.enum_variant_index.has(inner_owner):
+                                    self.enum_variant_index[inner_owner]
+                                elif self.enum_variant_index.has(inner_bare):
+                                    self.enum_variant_index[inner_bare]
+                                else:
+                                    []
+                                if enum_variant_disc(inner_variants, "None") >= 0:
+                                    option_payload_has_user_none_variant = true
+                    case _: ()
+            val flat_check_local = if option_payload_has_user_none_variant:
+                b_norm.new_temp(MirType.i64())
+            else:
+                scrut_local
+            # Fast-path non-enum words using the discriminant already fetched
+            # by `rt_enum_discriminant` on `scrut_local` above: `disc_local < 0`
+            # iff `rt_core_as_enum(scrut_local) == NULL`. For any non-enum word
+            # (raw nil sentinel 3, flat class/struct pointer, string, array,
+            # scalar), `rt_enum_id` would return -1 (!= 1) and
+            # `rt_is_none_variant` reduces identically to `scrut_local == 3`.
+            # Guarding `rt_enum_id` behind `disc_local >= 0` skips two runtime
+            # registry lookups on every flat non-enum Option match while
+            # keeping the exact `rt_enum_id == 1` + `rt_is_none_variant` checks
+            # for all registered enums (canonical Option boxes and user enums
+            # like `Evt.Key` / stamped `Q.None`).
+            val zero_disc = b_norm.emit_const_int(0)
+            val is_enum_word = b_norm.emit_binop(MirBinOp.Ge, mir_operand_copy(disc_local), mir_operand_copy(zero_disc), MirType.bool())
+            val opt_enum_blk = b_norm.new_block(Some("ematch_opt_enum"))
+            val opt_non_enum_blk = b_norm.new_block(Some("ematch_opt_non_enum"))
+            val opt_boxed_blk = b_norm.new_block(Some("ematch_opt_boxed"))
+            val opt_flat_blk = b_norm.new_block(Some("ematch_opt_flat"))
+            val opt_flat_some_blk = b_norm.new_block(Some("ematch_opt_flat_some"))
+            val opt_flat_none_blk = b_norm.new_block(Some("ematch_opt_flat_none"))
+            val opt_norm_merge = b_norm.new_block(Some("ematch_opt_merge"))
+            b_norm.terminate_if(mir_operand_copy(is_enum_word), opt_enum_blk, opt_non_enum_blk)
+            self.builder = b_norm
+
+            # Non-enum flat lane: inline nil-sentinel niche test (`word == 3`),
+            # avoiding both `rt_enum_id` and `rt_is_none_variant` calls.
+            var b_one = self.builder
+            b_one.switch_to_block(opt_non_enum_blk)
+            val opt_nil_sentinel = b_one.emit_const_int(3)
+            val is_flat_nil = b_one.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(opt_nil_sentinel), MirType.bool())
+            b_one.terminate_if(mir_operand_copy(is_flat_nil), opt_flat_none_blk, opt_flat_some_blk)
+            self.builder = b_one
+
+            # Registered-enum lane: boxed means the canonical Option box
+            # (enum id 1), NOT "any enum" (disc != -1): the flat form of an
+            # `Evt?` IS a user enum, so a bare `Evt.Key` (disc 1) must not be
+            # read as Option.None. Same rule as classify_option_word and
+            # rt_unwrap_or_self.
+            var b_oe = self.builder
+            b_oe.switch_to_block(opt_enum_blk)
+            val norm_enum_id_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_id"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val norm_id_res = b_oe.emit_call(norm_enum_id_fn, [mir_operand_copy(scrut_local)], MirType.i64())
+            val norm_id_local = norm_id_res ?? LocalId(id: 0)
+            val option_box_id = b_oe.emit_const_int(1)
+            val is_boxed2 = b_oe.emit_binop(MirBinOp.Eq, mir_operand_copy(norm_id_local), mir_operand_copy(option_box_id), MirType.bool())
+            if option_payload_has_user_none_variant:
+                b_oe.emit_copy(flat_check_local, scrut_local)
+            b_oe.terminate_if(mir_operand_copy(is_boxed2), opt_boxed_blk, opt_flat_blk)
+            self.builder = b_oe
+
+            # Boxed lane: when the payload type is a user enum that declares a
+            # `None` variant (e.g. `Own?` holding `Some(Own.None)`), unwrap the
+            # boxed `Some` payload into `flat_check_local` and share `opt_flat_blk`'s
+            # single `rt_is_none_variant` check so a present `Own.None` takes
+            # `case None` instead of `case Some(x)`
+            # (native_present_own_none_taken_by_some_arm_2026-12-26).
+            var b_obx = self.builder
+            b_obx.switch_to_block(opt_boxed_blk)
+            if option_payload_has_user_none_variant:
+                val opt_boxed_some_blk = b_obx.new_block(Some("ematch_opt_boxed_some"))
+                val opt_boxed_none_blk = b_obx.new_block(Some("ematch_opt_boxed_none"))
+                val boxed_some_key = b_obx.emit_const_int(some_disc_v)
+                val is_boxed_some = b_obx.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(boxed_some_key), MirType.bool())
+                b_obx.terminate_if(mir_operand_copy(is_boxed_some), opt_boxed_some_blk, opt_boxed_none_blk)
+                b_obx.switch_to_block(opt_boxed_some_blk)
+                val boxed_payload_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_payload"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val boxed_payload_res = b_obx.emit_call(boxed_payload_fn, [mir_operand_copy(scrut_local)], MirType.i64())
+                val boxed_payload_local = boxed_payload_res ?? scrut_local
+                b_obx.emit_copy(flat_check_local, boxed_payload_local)
+                b_obx.terminate_goto(opt_flat_blk)
+                b_obx.switch_to_block(opt_boxed_none_blk)
+                b_obx.emit_copy(norm_disc, disc_local)
+                b_obx.terminate_goto(opt_norm_merge)
+            else:
+                b_obx.emit_copy(norm_disc, disc_local)
+                b_obx.terminate_goto(opt_norm_merge)
+            self.builder = b_obx
+
+            # Flat lane: `rt_is_none_variant`, not `rt_is_some`. A flat `T?`
+            # word whose payload type is a user enum can BE that enum's value
+            # (the flat form of an `Evt?` is a user enum), and the tree-walk
+            # interpreter reads a flat `None`/`nil` arm by the payload
+            # variant's NAME: a present `Q.None` takes the `None` arm while
+            # staying present for `.?`/`??`/`if val`. `rt_is_some`
+            # (nil-sentinel presence) routed it to the `Some` arm
+            # (seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27).
+            # `rt_is_none_variant` answers the nil sentinel OR a stamped
+            # None-named user variant OR the boxed Option's own None; for
+            # every other flat word (scalars, strings, structs) it agrees
+            # with `rt_is_none`, so the Some/None partition is unchanged
+            # wherever no stamp can exist.
+            var b_oft = self.builder
+            b_oft.switch_to_block(opt_flat_blk)
+            val opt_is_none_variant_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_is_none_variant"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            val opt_is_none_variant_res = b_oft.emit_call(opt_is_none_variant_op, [mir_operand_copy(flat_check_local)], MirType.bool())
+            val opt_is_none_variant_local = opt_is_none_variant_res ?? LocalId(id: 0)
+            if option_payload_has_user_none_variant:
+                val opt_flat_user_none_blk = b_oft.new_block(Some("ematch_opt_flat_user_none"))
+                b_oft.terminate_if(mir_operand_copy(opt_is_none_variant_local), opt_flat_user_none_blk, opt_flat_some_blk)
+                b_oft.switch_to_block(opt_flat_user_none_blk)
+                val user_none_nil_sentinel = b_oft.emit_const_int(3)
+                val is_boxed_nil_payload = b_oft.emit_binop(MirBinOp.Eq, mir_operand_copy(flat_check_local), mir_operand_copy(user_none_nil_sentinel), MirType.bool())
+                val opt_flat_present_user_none_blk = b_oft.new_block(Some("ematch_opt_flat_present_user_none"))
+                b_oft.terminate_if(mir_operand_copy(is_boxed_nil_payload), opt_flat_none_blk, opt_flat_present_user_none_blk)
+                b_oft.switch_to_block(opt_flat_present_user_none_blk)
+                val opt_user_none_key = b_oft.emit_const_int(user_none_disc_v)
+                b_oft.emit_copy(norm_disc, opt_user_none_key)
+                b_oft.terminate_goto(opt_norm_merge)
+            else:
+                b_oft.terminate_if(mir_operand_copy(opt_is_none_variant_local), opt_flat_none_blk, opt_flat_some_blk)
+            self.builder = b_oft
+
+            var b_ofs = self.builder
+            b_ofs.switch_to_block(opt_flat_some_blk)
+            val opt_some_key = b_ofs.emit_const_int(some_disc_v)
+            b_ofs.emit_copy(norm_disc, opt_some_key)
+            b_ofs.terminate_goto(opt_norm_merge)
+            self.builder = b_ofs
+
+            var b_ofn = self.builder
+            b_ofn.switch_to_block(opt_flat_none_blk)
+            val opt_none_key = b_ofn.emit_const_int(none_disc_v)
+            b_ofn.emit_copy(norm_disc, opt_none_key)
+            b_ofn.terminate_goto(opt_norm_merge)
+            self.builder = b_ofn
+
+            var b_omg = self.builder
+            b_omg.switch_to_block(opt_norm_merge)
+            self.builder = b_omg
+            disc_local = norm_disc
+
+        # Payload reader for the arm blocks. rt_enum_payload returns
+        # rt_core_nil() for anything that is not a registered boxed enum, which
+        # is exactly wrong for a flat Option whose raw word IS the payload --
+        # that nil is the "field access on nil receiver" crash. rt_unwrap_or_self
+        # is the runtime's own dual-lane reader (`disc >= 0 ? payload : value`),
+        # so it is correct on BOTH lanes. Only Option switches to it; every
+        # other enum keeps rt_enum_payload verbatim.
+        var payload_symbol = "rt_enum_payload"
+        if option_flat_lane:
+            payload_symbol = "rt_unwrap_or_self"
+
+        # Every typed boxed enum match validates both the stable enum runtime
+        # identity and its discriminant. Option retains its dual boxed/flat
+        # normalization above; Result's legacy ID zero intentionally keeps the
+        # compatibility behavior in rt_enum_check_variant.
+        val enum_runtime_key = if enum_key != "": enum_key else: enum_name
+        # A first catch-all leaves no variant tests and needs no enum identity.
+        # Keep identity validation mandatory whenever a variant test remains.
+        var expected_enum_id: i64 = 0
+        # An arm whose owner could not be resolved already reported a fatal
+        # "enum match:" diagnostic and pushed discriminant -1. With no owner
+        # key there is no identity to look up; asking for '' only appended a
+        # cascade "missing runtime identity for ''" per match (57 in phase 3).
+        var unresolved_arm = false
+        var has_enum_variant_arm = false
+        var uai = 0
+        while uai < enum_discs.len():
+            if enum_arm_kinds[uai] == 0:
+                has_enum_variant_arm = true
+                if enum_discs[uai] < 0:
+                    unresolved_arm = true
+            uai = uai + 1
+        if has_enum_variant_arm and not has_multi_enum_arm and not (enum_runtime_key == "" and unresolved_arm):
+            expected_enum_id = self.enum_runtime_id(enum_runtime_key)
+
+        val result_slot_type = self.match_result_mir_type(expected_type)
+        var b = self.builder
+        val result = b.new_temp(result_slot_type)
+        val result_slot_payloadless = mir_join_slot_is_payloadless(result_slot_type)
+        val result_slot_unit = mir_join_slot_is_unit(result_slot_type)
+        # Arm-type inference fallback: HIR match exprs usually carry NO type_
+        # (expected_type nil), leaving the temp i64 — print then decimal-
+        # renders text results. Capture the first arm result's MIR type and
+        # retype the temp at the merge.
+        var merged_arm_locals: [LocalId] = []
+        var inferred_known = false
+        var inferred_ty = MirType.i64()
+        var em_narrow_types: [MirType] = []
+        var em_narrow_lit_has: [bool] = []
+        var em_narrow_lit_vals: [i64] = []
+        val merge_block = b.new_block(Some("ematch_merge"))
+        self.builder = b
+        self.enum_semantic_select_owner_v1(enum_semantic_capture, enum_symbol_id, result, merge_block)
+        if self.enum_semantic_capture_enabled and self.enum_semantic_capture_error != "":
+            return result
+        var result_defined = false
+        # Reachability is independent of value production: unit arms also
+        # contribute a live edge, while returning arms contribute none.
+        var merge_has_incoming = false
+        # Canonical verification witness state. It stays disabled unless the
+        # source match is exactly exhaustive Result.Ok/Result.Err with one
+        # shallow bound payload in each arm and no wildcard/default path.
+        var result_match_candidate = enum_name == "Result" and enum_discs.len() == 2 and not has_default and not has_literal_arm and not has_multi_enum_arm
+        var result_ok_arm = BlockId(id: -1)
+        var result_err_arm = BlockId(id: -1)
+        var result_ok_payload = LocalId(id: -1)
+        var result_err_payload = LocalId(id: -1)
+        var result_ok_seen = false
+        var result_err_seen = false
+        if result_match_candidate:
+            var candidate_index = 0
+            while candidate_index < enum_variants.len():
+                val candidate_variant = enum_variants[candidate_index]
+                if enum_deep_flags[candidate_index] != 0 or enum_arities[candidate_index] != 1 or enum_binds[candidate_index].len() != 1:
+                    result_match_candidate = false
+                if candidate_variant == "Ok":
+                    if result_ok_seen or enum_discs[candidate_index] != 0: result_match_candidate = false
+                    result_ok_seen = true
+                elif candidate_variant == "Err":
+                    if result_err_seen or enum_discs[candidate_index] != 1: result_match_candidate = false
+                    result_err_seen = true
+                else:
+                    result_match_candidate = false
+                candidate_index = candidate_index + 1
+            if not result_ok_seen or not result_err_seen: result_match_candidate = false
+        var ci = 0
+        while ci < enum_discs.len():
+            if ci > 0: self.enum_semantic_resume_v1(enum_semantic_capture)
+            val semantic_pattern_arm: HirMatchArm = arms[enum_arm_srcidx[ci]]
+            self.enum_semantic_start_pattern_v1(enum_semantic_capture, semantic_pattern_arm.pattern)
+            val semantic_pattern_root = self.builder.enum_semantic_node
+            if enum_semantic_capture >= 0 and semantic_pattern_root < 0:
+                return result
+            val arm_is_literal = enum_arm_kinds[ci] == 1
+            val arm_block = self.builder.new_block(Some("ematch_arm"))
+            val next_block = self.builder.new_block(Some("ematch_next"))
+            var cmp_local = LocalId(id: 0)
+            if arm_is_literal:
+                match semantic_pattern_arm.pattern.kind:
+                    case HirPatternKind.Literal(lit_arm_expr):
+                        cmp_local = self.emit_mixed_enum_literal_match_cond_v1(scrut_local, lit_arm_expr, next_block, semantic_pattern_arm.pattern.span)
+                    case _:
+                        cmp_local = self.builder.emit_const_bool(false)
+            else:
+                val ci_owner_key = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] else: enum_runtime_key
+                val ci_enum_id = if has_multi_enum_arm and ci_owner_key != "" and enum_discs[ci] >= 0: self.enum_runtime_id(ci_owner_key) else: expected_enum_id
+                var b_cmp = self.builder
+                val key_local = b_cmp.emit_const_int(enum_discs[ci])
+                if option_flat_lane:
+                    val arm_mode = enum_opt_arm_modes[ci]
+                    if option_payload_has_user_none_variant and arm_mode != 0:
+                        val primary_cmp = b_cmp.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(key_local), MirType.bool())
+                        val user_none_key_local = b_cmp.emit_const_int(user_none_disc_v)
+                        val user_none_cmp = b_cmp.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(user_none_key_local), MirType.bool())
+                        cmp_local = b_cmp.emit_binop(MirBinOp.BitOr, mir_operand_copy(primary_cmp), mir_operand_copy(user_none_cmp), MirType.bool())
+                    else:
+                        cmp_local = b_cmp.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(key_local), MirType.bool())
+                else:
+                    val enum_id_local = b_cmp.emit_const_int(ci_enum_id)
+                    val check_variant = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_enum_check_variant"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                            params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.bool(), is_variadic: false
+                        )))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    val checked = b_cmp.emit_call(
+                        check_variant,
+                        [mir_operand_copy(scrut_local), mir_operand_copy(enum_id_local), mir_operand_copy(key_local)],
+                        MirType.bool()
+                    )
+                    cmp_local = checked ?? LocalId(id: 0)
+                self.builder = b_cmp
+            var b_cmp = self.builder
+            if result_match_candidate:
+                if enum_variants[ci] == "Ok": result_ok_arm = arm_block
+                elif enum_variants[ci] == "Err": result_err_arm = arm_block
+            # Nested Enum/Literal payload sub-patterns need their OWN runtime
+            # tests (and nested binds) before this arm may fire; they used to
+            # be silently treated as always-matching (bug doc
+            # enum_payload_subpattern_always_matches_2026-08-01.md). Route
+            # such arms through a dedicated test chain whose every failing
+            # test falls through to next_block — the same fallthrough target
+            # the outer discriminant compare already uses — before finally
+            # entering arm_block. Arms with only Binding/Wildcard payload
+            # sub-patterns keep the exact pre-existing single-compare shape.
+            # One put-back at the take's own level: a put-back nested in both
+            # branches makes the seed's stored-array-copy planner deep-copy
+            # the whole MirBuilder per arm (retained until module end).
+            val arm_is_deep = not arm_is_literal and enum_deep_flags[ci] == 1
+            if arm_is_deep:
+                val deep_block = b_cmp.new_block(Some("ematch_deep"))
+                b_cmp.terminate_if(mir_operand_copy(cmp_local), deep_block, next_block)
+                b_cmp.switch_to_block(deep_block)
+            else:
+                b_cmp.terminate_if(mir_operand_copy(cmp_local), arm_block, next_block)
+            self.builder = b_cmp
+            if arm_is_deep:
+                # Re-read the arm's payload through the proven copy shape
+                # (typed arm rebind + match on the copy's field) — see the
+                # enum_deep_flags declaration comment for why the pattern is
+                # not stored in a pushed array instead.
+                val deep_arm: HirMatchArm = arms[enum_arm_srcidx[ci]]
+                var arm_payload: HirPatternPayload? = None
+                match deep_arm.pattern.kind:
+                    case Enum(_, _, deep_ep):
+                        arm_payload = deep_ep
+                    case _:
+                        ()
+                val deep_owner = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] elif enum_key != "": enum_key else: enum_name
+                val deep_enum_type = self.enum_arm_payload_instance_v1(deep_arm, scrutinee_enum_type)
+                var deep_subject_owner = ""
+                var deep_subject_optional = false
+                var deep_subject_payload_type: HirType? = None
+                if val deep_payload_type = self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id):
+                    deep_subject_payload_type = Some(deep_payload_type)
+                    deep_subject_owner = self.enum_match_type_owner_key(deep_payload_type)
+                    match deep_payload_type.kind:
+                        case HirTypeKind.Optional(_): deep_subject_optional = true
+                        case _: ()
+                self.emit_enum_payload_deep(scrut_local, arm_payload, payload_symbol, next_block, true, deep_arm.pattern.span, deep_owner, enum_variants[ci], enum_semantic_capture, semantic_pattern_root, deep_subject_owner, deep_subject_optional, deep_enum_type, deep_subject_payload_type)
+                # The pre-existing `b_arm.switch_to_block(arm_block)` just
+                # below performs the actual switch into arm_block for BOTH
+                # branches of this `if`; do not switch here (a second
+                # switch_to_block on the same block would re-finalize it).
+                self.builder.enum_semantic_node = semantic_pattern_root
+                var b_deep_end = self.builder
+                b_deep_end.terminate_goto(arm_block)
+                self.builder = b_deep_end
+            var b_arm = self.builder
+            b_arm.switch_to_block(arm_block)
+            self.builder = b_arm
+            val bind_syms: [SymbolId] = enum_binds[ci]
+            val bind_pos_row = enum_bind_pos[ci]
+            # Gate on declared ARITY, not bind count: `A(_,_,v)` has 1 bind
+            # but 3 fields — the raw fast path would bind v to the tuple box.
+            if bind_syms.len() == 1 and enum_arities[ci] <= 1:
+                # Single-field payload: byte-stable fast path, unchanged from
+                # before #164 -- the raw i64 payload IS the field value.
+                # payload_symbol is rt_enum_payload for every enum except
+                # Option, which uses the dual-lane rt_unwrap_or_self (see the
+                # Option normalization block above).
+                var bp = self.builder
+                val pf = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str(payload_symbol),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val pr = bp.emit_call(pf, [mir_operand_copy(scrut_local)], MirType.i64())
+                self.builder = bp
+                if val pl = pr:
+                    self.builder.enum_semantic_node = self.enum_semantic_child_v1(enum_semantic_capture, semantic_pattern_root, bind_pos_row[0])
+                    # Struct-value chain fix: if this variant's payload was
+                    # constructed from a known struct VALUE (recorded in
+                    # enum_payload_struct_names at the construction site),
+                    # register it here too so `case Ok(p): print(p.y)` resolves
+                    # `p`'s real field index instead of resolve_field_index's
+                    # silent default-to-0 fallback (see that map's own field
+                    # comment for the full landmine this closes).
+                    val payload_owner_key = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] elif enum_key != "": enum_key else: enum_name
+                    val payload_key = "{payload_owner_key}::{enum_variants[ci]}"
+                    val payload_struct = self.enum_payload_struct_names.get(payload_key)
+                    val result_payload_type = self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id)
+                    if mir_nominal_profile_take_receipt():
+                        var payload_disc: i64 = -1
+                        if val payload_hir = result_payload_type:
+                            if payload_hir != None:
+                                payload_disc = compiler_value_discriminant<HirTypeKind>(payload_hir.kind)
+                        eprint("[nominal-owner] match-payload subject={scrut_local.id} variant={enum_variants[ci]} hir_disc={payload_disc}\n")
+                    # Mechanism #1 fix (native_build_cross_module_result_
+                    # payload_struct_name_collision_2026-08-09):
+                    # enum_payload_struct_names is keyed by the UNQUALIFIED
+                    # "{enum}::{variant}" -- every `Result<T, E>` instantiation
+                    # in the whole compiled closure shares one "Result::Ok"
+                    # slot, so with N different T's only the LAST-lowered
+                    # construction site wins and every earlier-lowered match
+                    # binds the WRONG struct name. The scrutinee's own
+                    # instantiated payload type (result_variant_payload_type)
+                    # is collision-free by construction; when it names a
+                    # struct/class, that name is authoritative and takes
+                    # precedence over the global map below.
+                    var scrutinee_payload_struct = ""
+                    var scrutinee_payload_is_enum = false
+                    var scrutinee_payload_is_trait = false
+                    # An owner of "" is a join/invalidation of unknown
+                    # provenance, not a provider record. When the subject's
+                    # declared Result already names the Err payload type, bind
+                    # from that declaration; only an otherwise untyped subject
+                    # keeps the fail-closed exact-record check
+                    # (simple_ring_result_payload_provenance_2026-11-06 defect 2).
+                    val err_owner_present = enum_name == "Result" and enum_variants[ci] == "Err" and self.result_err_record_owners.contains(scrut_local.id)
+                    val exact_err_record = err_owner_present and ((self.result_err_record_owners.get(scrut_local.id) ?? "") != "" or result_payload_type == None)
+                    val exact_optional_record = enum_name == "Option" and enum_variants[ci] == "Some" and self.optional_record_owners.contains(scrut_local.id)
+                    var optional_record_type = HirType(kind: HirTypeKind.Error, span: scrutinee.span)
+                    if exact_optional_record:
+                        optional_record_type = self.checked_optional_record_type(scrut_local.id, scrutinee.span)
+                        scrutinee_payload_struct = self.optional_record_owners.get(scrut_local.id) ?? ""
+                    elif exact_err_record:
+                        scrutinee_payload_struct = self.checked_result_err_record_owner(scrut_local.id, scrutinee.span)
+                    elif enum_variants[ci] == "Some" and self.option_inner_hir_type_for_local(scrutinee, scrut_local) != None and self.struct_value_syms.contains(scrut_local.id):
+                        # mcp_record_array_owner_loss_2026_10_11 (#3079).
+                        # An optional call stored in a local retains its exact
+                        # provider layout; the bare Some payload registry is
+                        # shared by unrelated optional record instantiations.
+                        val opt_inner_for_sym = self.option_inner_hir_type_for_local(scrutinee, scrut_local) ?? HirType(kind: HirTypeKind.Error, span: scrutinee.span)
+                        if self.native_trait_owner_for_type(opt_inner_for_sym) != "":
+                            scrutinee_payload_is_trait = true
+                        else:
+                            scrutinee_payload_struct = self.struct_value_syms[scrut_local.id]
+                    elif val safe_payload_name = self.result_variant_payload_struct_name(scrutinee, enum_variants[ci]):
+                        # Cross-module-safe: resolved by NAME
+                        # (bootstrap_fn_ret_ok_shape_*), never by dereferencing
+                        # a possibly-foreign-module SymbolId. See
+                        # result_variant_payload_struct_name's doc comment.
+                        scrutinee_payload_struct = safe_payload_name
+                    elif val known_rpt = result_payload_type:
+                        match known_rpt.kind:
+                            case HirTypeKind.Named(rpt_sym, _):
+                                if val rpt_symbol = self.symbols.get_symbol_raw(rpt_sym.id):
+                                    match rpt_symbol.kind:
+                                        case SymbolKind.Class:
+                                            val rpt_class_key = mir_class_identity_raw(self.symbols, rpt_sym.id)
+                                            scrutinee_payload_struct = if rpt_class_key != "": rpt_class_key else: rpt_symbol.name
+                                        case SymbolKind.Struct:
+                                            # `match rc:` over a local has no
+                                            # callee for the name registry; a
+                                            # bare leaf is ambiguous once two
+                                            # modules declare it. Same key as
+                                            # struct_value_layout tiers
+                                            # (mir_result_ok_payload_bare_owner_2026-11-22).
+                                            val rpt_declaration: HirSymbol = rpt_symbol
+                                            scrutinee_payload_struct = self.struct_value_provenance_key(rpt_declaration)
+                                        case SymbolKind.Enum:
+                                            scrutinee_payload_is_enum = true
+                                        case SymbolKind.Trait:
+                                            scrutinee_payload_is_trait = true
+                                        case _: ()
+                            case HirTypeKind.DynTrait(_):
+                                scrutinee_payload_is_trait = true
+                            case _: ()
+                    val payload_hir_type: HirType? = match result_payload_type:
+                        case Some(known_payload_type): known_payload_type
+                        case _:
+                            # Declaration-repository lane installs payload rows
+                            # lazily (register_enum_variants(_, false)); the
+                            # single-slot row is absent until demanded, which
+                            # left `case X86(caps)` / `case Tuple(elements)`
+                            # binds untyped (WA-MIR-UNRESOLVED-supports,
+                            # -size_bytes). Demand it like the multi-slot path.
+                            self.ensure_declaration_enum_payloads_v1(payload_key)
+                            var declared_payload: HirType? = self.enum_single_payload_types.get(payload_key)
+                            if declared_payload == None:
+                                declared_payload = self.enum_variant_payload_type_at(payload_key, 0)
+                            match declared_payload:
+                                case Some(known): Some(known)
+                                case _:
+                                    val bind_symbol = self.symbols.get_symbol_raw(bind_syms[0].id)
+                                    match bind_symbol:
+                                        case Some(found_bind_symbol): found_bind_symbol.type_
+                                        case _: None
+                    # Optional payload provenance. None of the three sources
+                    # above knows the payload type of a BUILT-IN Option
+                    # (`match opt: case Some(m)`): `Some`/`None` are not
+                    # declared variants, so `enum_single_payload_types` has no
+                    # row and the bind symbol carries no annotation. Without a
+                    # type, `enum_payload_value`'s F64 arm never ran and the
+                    # arm body saw the raw IEEE-754 bit pattern
+                    # (4612811918334230528 for 2.5). Recover it from the
+                    # scrutinee's own declared inner type -- the same
+                    # provenance `.unwrap()` and `.?` use -- rather than
+                    # sniffing the lowered shape. Collections and records also
+                    # need this declaration for subsequent receiver dispatch.
+                    var effective_payload_type: HirType? = payload_hir_type
+                    if effective_payload_type == None:
+                        if val option_inner = self.option_inner_hir_type_for_local(scrutinee, scrut_local):
+                            effective_payload_type = Some(option_inner)
+                    if val eff_pt = effective_payload_type:
+                        if self.native_trait_owner_for_type(eff_pt) != "":
+                            scrutinee_payload_is_trait = true
+                        else:
+                            match eff_pt.kind:
+                                case HirTypeKind.Named(eff_sym, _):
+                                    if val eff_info = self.symbols.get_symbol_raw(eff_sym.id):
+                                        if eff_info.kind == SymbolKind.Enum:
+                                            scrutinee_payload_is_enum = true
+                                case _: ()
+                    var bound_payload = if exact_optional_record:
+                        match optional_record_type.kind:
+                            case HirTypeKind.Error: pl
+                            case _: self.materialize_optional_record_payload(pl, scrutinee_payload_struct, optional_record_type)
+                    elif exact_err_record:
+                        self.materialize_result_err_record_payload(pl, scrutinee_payload_struct, scrutinee.span)
+                    else:
+                        match effective_payload_type:
+                            case Some(found_payload_type):
+                                val declared_tuple = match found_payload_type.kind:
+                                    case HirTypeKind.Tuple(elems): elems.len() > 0
+                                    case _: false
+                                if result_payload_type != None and declared_tuple:
+                                    if val native_tuple = self.wrapper_owned_native_tuple_payload_type(found_payload_type):
+                                        self.recover_result_tuple_payload(pl, native_tuple)
+                                    elif val try_tuple = self.result_try_tuple_payload_type(found_payload_type):
+                                        # Same slot admission as unwrap and `?`
+                                        # (text, proven records, collections).
+                                        self.recover_result_tuple_payload(pl, try_tuple)
+                                    else:
+                                        # Unadmitted slots (e.g. f32) have no native
+                                        # slot proof; the old decoder bound no field.
+                                        # Report only (as the multi-binder arm does);
+                                        # the raw word is a placeholder, never decoded.
+                                        self.error_fatal("unsupported Result tuple payload element type: {self.result_tuple_rejected_element(found_payload_type)}", Some(scrutinee.span))
+                                        pl
+                                else:
+                                    # Match/if-val-Some over a flat runtime-value Option scalar (e.g.
+                                    # `parse_i64`, `parse_float`, `[T?]` element) gets `pl = rt_unwrap_or_self(scrut)`,
+                                    # which preserves the tagged RuntimeValue bits instead of unboxing them;
+                                    # route through the dual box/runtime-word scalar decoder used by `.?`,
+                                    # excluding `presence_word_locals` (`Dict<text, char>.get(k)` etc.) which
+                                    # already decoded their payload via `decode_runtime_value`.
+                                    val is_runtime_option_scalar = match found_payload_type.kind:
+                                        case HirTypeKind.Bool | HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Char:
+                                            enum_name == "Option" and enum_variants[ci] == "Some" and self.is_runtime_value_local(scrut_local.id) and not self.option_value_locals.contains(scrut_local.id) and not self.presence_word_locals.contains(scrut_local.id)
+                                        case _: false
+                                    if is_runtime_option_scalar:
+                                        self.runtime_option_scalar_payload_for_inner(scrut_local, Some(found_payload_type), self.lower_type(found_payload_type))
+                                    else:
+                                        self.decode_declared_enum_payload_slot(pl, found_payload_type)
+                            case _: pl
+                    # Preserve the declaration on the extracted local as well
+                    # as using it for decoding. In particular, an enum payload
+                    # has no struct layout from which to recover its methods.
+                    var resolved_non_text_payload = false
+                    var resolved_structural_payload = false
+                    if not exact_err_record and not exact_optional_record:
+                        if val bound_payload_type = effective_payload_type:
+                            # A generic enum's declared slot (`Ready(T)`) is
+                            # instantiated with the arm/subject type argument
+                            # so a nested match on the binder resolves against
+                            # e.g. Result<A, E> (bug
+                            # stage2_poll_payload_typeparam_match_2026-11-01).
+                            # Metadata only: decoding above keeps the declared
+                            # slot type.
+                            val payload_instance = self.enum_arm_payload_instance_v1(arms[enum_arm_srcidx[ci]], scrutinee_enum_type)
+                            val instantiated_payload_type = self.substitute_enum_payload_type_params_v1(payload_owner_key, enum_name, bound_payload_type, payload_instance)
+                            self.remember_local_hir_type(bound_payload.id, instantiated_payload_type, 0, 0)
+                            bound_payload = self.decode_instantiated_enum_payload_slot_v1(bound_payload, bound_payload_type, instantiated_payload_type)
+                            if (enum_name == "Option" or enum_name == "Result" or self.is_generic_enum_constructor_owner(payload_owner_key)) and self.current_fn_uses_tagged_type_param_v1() and not self.native_trait_concrete_option_locals.contains(scrut_local.id) and self.hir_type_is_bare_type_param(instantiated_payload_type):
+                                self.mark_runtime_value_local(bound_payload.id)
+                            match instantiated_payload_type.kind:
+                                case HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                                case HirTypeKind.Str:
+                                    resolved_structural_payload = true
+                                case _:
+                                    resolved_non_text_payload = true
+                                    resolved_structural_payload = hir_payload_type_is_structural(Some(instantiated_payload_type))
+                    if enum_name == "Result" and enum_variants[ci] == "Err" and (mir_lower_env_get("SIMPLE_ENUM_PAYLOAD_PATH_TRACE") ?? "") == "1":
+                        # Scalar diagnostic evidence only: do not interpolate
+                        # optional type payloads through value-position unwraps.
+                        val declared_present: bool = result_payload_type != None
+                        val effective_present: bool = effective_payload_type != None
+                        val remembered = self.find_local_hir_type(bound_payload.id)
+                        val remembered_present: bool = remembered != None
+                        var remembered_kind: i64 = -1
+                        if val remembered_type = remembered:
+                            remembered_kind = compiler_value_discriminant<HirTypeKind>(remembered_type.kind)
+                        val bound_mir = self.local_mir_type_of(bound_payload)
+                        val bound_mir_present: bool = bound_mir != None
+                        var bound_mir_kind: i64 = -1
+                        if val mir_type = bound_mir:
+                            bound_mir_kind = compiler_value_discriminant<MirTypeKind>(mir_type.kind)
+                        val route = if exact_err_record: "exact-record" else: if effective_present: "declared" else: "unknown"
+                        eprint("[result-err-bind] module={self.current_module_id} function={self.mir_tag_probe_active_function} subject={scrut_local.id} binding={bind_syms[0].id} raw={pl.id} bound={bound_payload.id} route={route} declared_present={declared_present} effective_present={effective_present} remembered_present={remembered_present} remembered_kind={remembered_kind} mir_present={bound_mir_present} mir_kind={bound_mir_kind}\n")
+                    if result_match_candidate:
+                        if enum_variants[ci] == "Ok": result_ok_payload = bound_payload
+                        elif enum_variants[ci] == "Err": result_err_payload = bound_payload
+                    self.bind_local(bind_syms[0].id, bound_payload)
+                    var result_payload_is_text = false
+                    if result_payload_type != None:
+                        val payload_type = result_payload_type ?? HirType(kind: HirTypeKind.Error, span: scrutinee.span)
+                        match payload_type.kind:
+                            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                                # Result payloads are stored as erased i64 words,
+                                # but an array word remains the same tagged runtime
+                                # handle. Keep that provenance across the pattern
+                                # bind so indexing uses rt_array_get.
+                                self.runtime_array_locals[bound_payload.id] = true
+                            case HirTypeKind.Str:
+                                result_payload_is_text = true
+                            case _: ()
+                    if not exact_err_record and not exact_optional_record and not self.local_is_str(bound_payload) and (result_payload_is_text or (result_payload_type == None and not resolved_non_text_payload and (payload_struct ?? "") == enum_text_payload_marker())):
+                        # Enum-text bug: this variant's single-field payload
+                        # was observed to be TEXT at the construction site
+                        # (see lower_enum_lit/lower_enum_construct_named).
+                        # `pl` is the raw i64 payload word straight off
+                        # rt_enum_payload -- simply relabeling its STATIC
+                        # type to Opaque("str") in place (tried first) breaks
+                        # the LLVM call typing: rt_enum_payload's real C
+                        # return type is int64_t, so its call-site SSA value
+                        # is genuinely defined as i64, and later text-method
+                        # codegen (e.g. `.len()`'s rt_interp_cstr argument)
+                        # would then see a mismatched "already ptr" static
+                        # type on an actually-i64 SSA value ('%lN defined
+                        # with type i64 but expected ptr'). Instead, mirror
+                        # decode_runtime_value's identical Opaque("") case
+                        # (expr_dispatch.spl): call rt_interp_cstr(pl) to
+                        # produce a GENUINELY new, properly Opaque("str")-typed
+                        # local (rt_interp_cstr's real C signature returns
+                        # `const char*`) -- it auto-detects tagged-vs-raw, so
+                        # this is correct whether the original literal was a
+                        # raw string constant or an already-tagged handle.
+                        var bp_text = self.builder
+                        val text_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_interp_cstr"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        val text_res = bp_text.emit_call(text_op, [mir_operand_copy(pl)], MirType(kind: MirTypeKind.Opaque("str")))
+                        self.builder = bp_text
+                        if val text_local = text_res:
+                            self.bind_local(bind_syms[0].id, text_local)
+                    elif exact_optional_record:
+                        # A failed exact-owner check already recorded a fatal
+                        # diagnostic. Never fall through to Optional::Some.
+                        if optional_record_type.kind != HirTypeKind.Error:
+                            self.struct_value_syms[bound_payload.id] = scrutinee_payload_struct
+                    elif exact_err_record:
+                        # The provider's declaration, never a consumer's numeric
+                        # Named ID or the closure-global Result::Err slot.
+                        self.result_err_record_owners[bound_payload.id] = scrutinee_payload_struct
+                        if scrutinee_payload_struct != "":
+                            self.struct_value_syms[bound_payload.id] = scrutinee_payload_struct
+                    elif scrutinee_payload_struct != "":
+                        # Scrutinee-instantiation-derived name: immune to the
+                        # global-map collision above.
+                        self.struct_value_syms[bound_payload.id] = scrutinee_payload_struct
+                    elif (payload_struct ?? "") != "" and not scrutinee_payload_is_enum and not scrutinee_payload_is_trait and not hir_payload_type_is_structural(result_payload_type) and not resolved_structural_payload:
+                        # The closure-global slot is only a guess for an
+                        # unknown payload. A known structural payload (`T?`,
+                        # array, tuple, primitive), declared enum, or trait
+                        # object is never a record value
+                        # (simple_ring_result_payload_provenance_2026-11-06,
+                        # puresql_native_mir_failures_2026_10_25).
+                        self.struct_value_syms[bound_payload.id] = payload_struct ?? ""
+                    elif not scrutinee_payload_is_trait:
+                        # Declared nominal payload (`case X86(caps)` with
+                        # `X86(X86Caps)`): give the bound local the same record
+                        # owner a typed parameter gets in function_lowering, so
+                        # trait-impl method dispatch finds `X86Caps::supports`.
+                        if val declared_owner_type = effective_payload_type:
+                            match declared_owner_type.kind:
+                                case HirTypeKind.Named(declared_owner_sym, _):
+                                    if val declared_owner = self.symbols.get_symbol_raw(declared_owner_sym.id):
+                                        var declared_owner_name = ""
+                                        match declared_owner.kind:
+                                            case SymbolKind.Class: declared_owner_name = mir_class_identity_raw(self.symbols, declared_owner_sym.id)
+                                            case SymbolKind.Struct:
+                                                val declared_struct: HirSymbol = declared_owner
+                                                declared_owner_name = self.struct_value_provenance_key(declared_struct)
+                                            case _: ()
+                                        if declared_owner_name != "" and self.struct_field_order.has(declared_owner_name):
+                                            self.struct_value_syms[bound_payload.id] = declared_owner_name
+                                case _: ()
+            elif bind_syms.len() >= 1:
+                # Result/Optional each declare ONE payload field. If that
+                # exact instantiated field is Tuple, its storage is the raw
+                # native N-word tuple, even when the pattern binds N fields.
+                # Ordinary enum constructors with N separate args keep their
+                # headered rt_tuple carrier and rt_tuple_get access below.
+                var native_tuple_type: MirType? = None
+                var native_tuple_fields: [HirType] = []
+                if val wrapper_payload = self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id):
+                    match wrapper_payload.kind:
+                        case HirTypeKind.Tuple(fields):
+                            if fields.len() > 0:
+                                if val admitted_tuple = wrapper_native_tuple_payload_type(wrapper_payload):
+                                    native_tuple_type = Some(admitted_tuple)
+                                    native_tuple_fields = fields
+                                elif val try_tuple = self.result_try_tuple_payload_type(wrapper_payload):
+                                    # Same slot admission as unwrap and `?`.
+                                    native_tuple_type = Some(try_tuple)
+                                    native_tuple_fields = fields
+                                else:
+                                    # Unadmitted slots (e.g. f32) have no native slot proof.
+                                    self.error_fatal("unsupported Result tuple payload element type: {self.result_tuple_rejected_element(wrapper_payload)}", Some(scrutinee.span))
+                        case _: ()
+                self.builder.enum_semantic_node = semantic_pattern_root
+                var bp = self.builder
+                val pf = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_payload"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val pr = bp.emit_call(pf, [mir_operand_copy(scrut_local)], MirType.i64())
+                self.builder = bp
+                var tuple_local = LocalId(id: 0)
+                if val pl = pr:
+                    tuple_local = pl
+                if val native_tuple = native_tuple_type:
+                    tuple_local = self.recover_result_tuple_payload(tuple_local, native_tuple)
+                var fi = 0
+                while fi < bind_syms.len():
+                    self.builder.enum_semantic_node = self.enum_semantic_child_v1(enum_semantic_capture, semantic_pattern_root, bind_pos_row[fi])
+                    var bg = self.builder
+                    # Declared slot (skips wildcards), NOT bind index.
+                    val idx_local = bg.emit_const_int(bind_pos_row[fi])
+                    self.builder = bg
+                    val gf = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_tuple_get"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    val slot_index = bind_pos_row[fi]
+                    var gr: LocalId? = None
+                    if native_tuple_type != None:
+                        if slot_index < 0 or slot_index >= native_tuple_fields.len():
+                            self.error_fatal("declared wrapper tuple pattern slot out of bounds", Some(scrutinee.span))
+                        else:
+                            val field_type = self.lower_type(mir_hir_type_at_v1(native_tuple_fields, slot_index))
+                            gr = Some(self.builder.emit_get_field(mir_operand_copy(tuple_local), slot_index, field_type))
+                    else:
+                        gr = self.builder.emit_call(gf, [mir_operand_copy(tuple_local), mir_operand_copy(idx_local)], MirType.i64())
+                    if val gl = gr:
+                        val tuple_owner_key = if enum_arm_owner_keys[ci] != "":
+                            enum_arm_owner_keys[ci]
+                        elif enum_key != "":
+                            enum_key
+                        elif scrut_enum_key != "" and self.enum_variant_discriminant(scrut_enum_key, enum_variants[ci]) >= 0:
+                            scrut_enum_key
+                        else:
+                            enum_name
+                        val tuple_payload_key = "{tuple_owner_key}::{enum_variants[ci]}"
+                        var bound_slot = gl
+                        var slot_resolved_non_text = false
+                        if native_tuple_type != None:
+                            val declared_field: HirType = mir_hir_type_at_v1(native_tuple_fields, slot_index)
+                            self.remember_local_hir_type(gl.id, declared_field, 0, 0)
+                            self.mark_native_tuple_projection(gl, self.lower_type(declared_field))
+                            match declared_field.kind:
+                                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                                    self.note_enum_array_element_metadata_v1(gl.id, element)
+                                case _: ()
+                        elif self.enum_payload_key_uses_declared_slots(tuple_payload_key):
+                            if self.enum_variant_payload_types.has(tuple_payload_key):
+                                val slot_types: [HirType] = self.enum_variant_payload_types[tuple_payload_key]
+                                val slot_index = bind_pos_row[fi]
+                                if slot_index >= 0 and slot_index < slot_types.len():
+                                    val declared_slot_type: HirType = slot_types[slot_index]
+                                    bound_slot = self.decode_enum_tuple_payload_slot_v1(gl, declared_slot_type)
+                                    # Keep the declared slot type on the bound local, as the
+                                    # single-payload path does, so `case Add(l, r): l.format()`
+                                    # resolves the receiver instead of lowering a const-0
+                                    # placeholder (bug mir_unresolved_method_on_enum_payload_binding).
+                                    self.remember_local_hir_type(bound_slot.id, declared_slot_type, 0, 0)
+                                    match declared_slot_type.kind:
+                                        case HirTypeKind.Str | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                                        case _: slot_resolved_non_text = true
+                        elif self.enum_variant_payload_types.has(tuple_payload_key):
+                            # Generic owner: the declared-slot decode above is
+                            # withheld, so a `Two<P, i64>` binder `a` stayed an
+                            # untyped `A` and `a.id` read field 0 into a Unit
+                            # dest. Tag an instantiated record slot, and decode
+                            # instantiated scalar/text slots symmetrically.
+                            val generic_slots: [HirType] = self.enum_variant_payload_types[tuple_payload_key]
+                            if slot_index >= 0 and slot_index < generic_slots.len():
+                                val generic_slot: HirType = generic_slots[slot_index]
+                                val slot_instance = self.enum_arm_payload_instance_v1(arms[enum_arm_srcidx[ci]], scrutinee_enum_type)
+                                val instantiated_slot = self.substitute_enum_payload_type_params_v1(tuple_owner_key, enum_name, generic_slot, slot_instance)
+                                bound_slot = self.decode_instantiated_enum_tuple_payload_slot_v1(gl, generic_slot, instantiated_slot)
+                                self.remember_local_hir_type(bound_slot.id, instantiated_slot, 0, 0)
+                                if self.current_fn_uses_tagged_type_param_v1() and self.hir_type_is_bare_type_param(generic_slot) and self.hir_type_is_bare_type_param(instantiated_slot):
+                                    self.mark_runtime_value_local(bound_slot.id)
+                                match instantiated_slot.kind:
+                                    case HirTypeKind.Str | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                                    case _: slot_resolved_non_text = true
+                        elif not self.is_generic_enum_constructor_owner(tuple_owner_key):
+                            # Fallback when variant metadata missed (e.g. cross-module bare collision):
+                            # recover concrete slot type from the pattern binding symbol, matching single-slot.
+                            if val bind_symbol = self.symbols.get_symbol_raw(bind_syms[fi].id):
+                                val found_bind_symbol: HirSymbol = bind_symbol
+                                if val bind_declared = found_bind_symbol.type_:
+                                    val bind_slot_type: HirType = bind_declared
+                                    val bind_concrete = match bind_slot_type.kind:
+                                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Str | HirTypeKind.Named(_, _) | HirTypeKind.Optional(_): true
+                                        case _: false
+                                    if bind_concrete and hir_type_is_concrete(bind_slot_type):
+                                        bound_slot = self.decode_enum_tuple_payload_slot_v1(gl, bind_slot_type)
+                                        self.remember_local_hir_type(bound_slot.id, bind_slot_type, 0, 0)
+                                        match bind_slot_type.kind:
+                                            case HirTypeKind.Str: ()
+                                            case _: slot_resolved_non_text = true
+                        # Text retag: mirror the single-field path — if this
+                        # slot was observed TEXT at the construction site,
+                        # rt_interp_cstr(gl) produces a genuinely
+                        # Opaque("str")-typed local (see the long comment in
+                        # the single-field arm for why relabel-in-place fails).
+                        val tuple_text_key = "{tuple_owner_key}::{enum_variants[ci]}::{bind_pos_row[fi]}"
+                        if native_tuple_type == None and not slot_resolved_non_text and not self.local_is_str(bound_slot) and self.enum_tuple_text_slots.has(tuple_text_key):
+                            var bp_ttext = self.builder
+                            val ttext_op = MirOperand(kind: MirOperandKind.Const(
+                                MirConstValue.Str("rt_interp_cstr"),
+                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
+                            ), call_origin: MirCallOrigin.Runtime)
+                            val ttext_res = bp_ttext.emit_call(ttext_op, [mir_operand_copy(gl)], MirType(kind: MirTypeKind.Opaque("str")))
+                            self.builder = bp_ttext
+                            if val ttext_local = ttext_res:
+                                self.bind_local(bind_syms[fi].id, ttext_local)
+                        else:
+                            self.bind_local(bind_syms[fi].id, bound_slot)
+                    fi = fi + 1
+            # Do not copy HirBlock composites through another pushed array:
+            # Stage-2 stores those elements through ANY and repeated enum
+            # matches eventually read a corrupted body carrier. Reuse the
+            # primitive source index and restore the original typed arm.
+            val body_arm: HirMatchArm = arms[enum_arm_srcidx[ci]]
+            val semantic_arm = self.enum_semantic_arm_v1(enum_semantic_capture,
+                (if enum_semantic_capture >= 0: semantic_source_indices[enum_arm_srcidx[ci]] else: enum_arm_srcidx[ci]), body_arm.pattern, None, None,
+                self.builder.current_block, next_block)
+            if body_arm.has_guard:
+                # `case V(x) if cond:` -- the payload bindings above are in
+                # scope for the guard. A false guard falls to next_block, the
+                # same target a failed discriminant compare uses, so matching
+                # continues with the next arm (and finally the default).
+                val semantic_guard_entry = self.builder.current_block
+                val semantic_guard_offset = self.builder.instructions.len()
+                val guard_local = self.lower_cond_operand(body_arm.guard)
+                # Direct self.builder calls, no take window: enum_semantic_guard_v1
+                # runs between terminate_if and switch_to_block.
+                val guard_pass = self.builder.new_block(Some("ematch_guard_pass"))
+                self.builder.terminate_if(mir_operand_copy(guard_local), guard_pass, next_block)
+                self.enum_semantic_guard_v1(enum_semantic_capture, semantic_arm,
+                    semantic_guard_entry, semantic_guard_offset, self.builder.current_block,
+                    mir_operand_copy(guard_local), guard_pass, next_block)
+                self.builder.switch_to_block(guard_pass)
+                self.match_guards_lowered = self.match_guards_lowered + 1
+            var narrow_arm_literal: i64? = None
+            if body_arm.body.has:
+                if val declared = mir_expected_join_type_v1(expected_type):
+                    match declared.kind:
+                        case HirTypeKind.Int(bits, _):
+                            if bits > 0 and bits < 64:
+                                narrow_arm_literal = hir_unsuffixed_int_literal_value(body_arm.body.value)
+                        case _: ()
+            val arm_result = self.lower_block_expected(body_arm.body, expected_type, narrow_arm_literal)
+            # Direct self.builder calls, no take window: this merge block mixes
+            # self calls (merge_result_is_payloadless, preserve_native_trait_match_result,
+            # local_mir_type_of) and struct_value_syms writes.
+            # Guard: if the arm body already terminated (e.g. `return r`), emit
+            # NOTHING more into this block. set_terminator would clobber the
+            # terminator, and emitting a post-terminator copy is worse: the
+            # buffered copy gets flushed by the NEXT switch_to_block, and
+            # finalize_block REPLACES block.instructions — wiping every
+            # instruction the arm body emitted (the `return 17` const vanished
+            # this way, leaving rets of undefined locals).
+            if not self.builder.current_block_has_explicit_terminator():
+                # `.?` + `??` extraction: if-val on this optional evaluates
+                # FALSE on the stage4 lane (pairing class), silently skipping
+                # the arm-result copy — every value-position match printed 0.
+                if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
+                    val arm_result_fb = LocalId(id: 0)
+                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, merged_arm_locals, expected_type, beside)
+                    self.builder.emit_copy(result, arm_result_local)
+                    self.preserve_native_trait_match_result(result, arm_result_local, expected_type, result_defined)
+                    merged_arm_locals.push(arm_result_local)
+                    result_defined = true
+                    # Struct-value chain fix (native_build_instance_method_dispatch
+                    # _unresolved_after_match_bind_2026-08-09.md): an arm body
+                    # that yields a struct value (a bound enum payload, e.g.
+                    # `case Ok(hh): hh`, or a plain struct-returning
+                    # expression) has that struct's NAME recorded in
+                    # struct_value_syms keyed by arm_result_local. The merge
+                    # copy into the shared `result` local previously lost that
+                    # entry, so `val h = match ...: case Ok(hh): hh` never got
+                    # a struct_value_syms entry and instance-method dispatch
+                    # on `h` fell through to the Unresolved arm with no struct
+                    # name to look up ("unresolved method call"). Propagate it
+                    # forward, mirroring the binop/unwrap propagation sites
+                    # elsewhere in this file.
+                    if self.struct_value_syms.contains(arm_result_local.id):
+                        self.struct_value_syms[result.id] = self.struct_value_syms[arm_result_local.id]
+                    if val arm_ty_found = self.local_mir_type_of(arm_result_local):
+                        if inferred_known:
+                            inferred_ty = mir_merge_arm_types(inferred_ty, arm_ty_found)
+                        else:
+                            inferred_known = true
+                            inferred_ty = arm_ty_found
+                        em_narrow_types = em_narrow_types.push(arm_ty_found)
+                        if val arm_lit = mir_block_unsuffixed_int_lit_v1(body_arm.body):
+                            em_narrow_lit_has = em_narrow_lit_has.push(true)
+                            em_narrow_lit_vals = em_narrow_lit_vals.push(arm_lit)
+                        else:
+                            em_narrow_lit_has = em_narrow_lit_has.push(false)
+                            em_narrow_lit_vals = em_narrow_lit_vals.push(0)
+                self.builder.terminate_goto(merge_block)
+                merge_has_incoming = true
+            self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_arm, self.builder.current_block)
+            self.builder.switch_to_block(next_block)
+            ci = ci + 1
+
+        # Guarded catch-alls (`case _ if c:` / `case x if c:`), in source
+        # order, on the no-enum-arm-matched path: a true guard runs that body,
+        # a false one tries the next catch-all. With no unguarded default
+        # after them, a value whose every guard is false traps (below) instead
+        # of yielding the placeholder. A guarded catch-all written BEFORE an
+        # enum arm would have to run before that arm's test; this lowering
+        # tests enum arms first, so that order is rejected, not miscompiled.
+        var gdi = 0
+        while gdi < guarded_default_srcidx.len():
+            val gd_idx = guarded_default_srcidx[gdi]
+            var gd_precedes_enum_arm = false
+            for esrc in enum_arm_srcidx:
+                if esrc > gd_idx:
+                    gd_precedes_enum_arm = true
+            val gd_arm: HirMatchArm = arms[gd_idx]
+            if gd_precedes_enum_arm:
+                self.error_fatal("enum match: a guarded catch-all arm must come after every variant arm", Some(gd_arm.span))
+            self.enum_semantic_resume_v1(enum_semantic_capture)
+            self.enum_semantic_start_pattern_v1(enum_semantic_capture, gd_arm.pattern)
+            if enum_semantic_capture >= 0 and self.builder.enum_semantic_node < 0:
+                return result
+            self.bind_catch_all_arm(gd_arm, scrut_local)
+            val semantic_default_entry = self.builder.current_block
+            val semantic_default_offset = self.builder.instructions.len()
+            val semantic_default_arm = self.enum_semantic_arm_v1(enum_semantic_capture,
+                (if enum_semantic_capture >= 0: semantic_source_indices[gd_idx] else: gd_idx), gd_arm.pattern, None, None, semantic_default_entry, BlockId(id: -1))
+            val gd_guard = self.lower_cond_operand(gd_arm.guard)
+            val gd_pass = self.builder.new_block(Some("ematch_default_guard_pass"))
+            val gd_fail = self.builder.new_block(Some("ematch_default_guard_fail"))
+            self.builder.terminate_if(mir_operand_copy(gd_guard), gd_pass, gd_fail)
+            self.enum_semantic_guard_v1(enum_semantic_capture, semantic_default_arm,
+                semantic_default_entry, semantic_default_offset, self.builder.current_block,
+                mir_operand_copy(gd_guard), gd_pass, gd_fail)
+            self.builder.switch_to_block(gd_pass)
+            self.match_guards_lowered = self.match_guards_lowered + 1
+            val gd_result = self.lower_block_expected(gd_arm.body, expected_type)
+            if not self.builder.current_block_has_explicit_terminator():
+                if gd_result.? and not result_slot_unit and not self.merge_result_is_payloadless(gd_result ?? LocalId(id: 0)):
+                    val gd_fb = LocalId(id: 0)
+                    val gd_local = self.adapt_join_arm_v1(gd_result ?? gd_fb, merged_arm_locals, expected_type, beside)
+                    self.builder.emit_copy(result, gd_local)
+                    self.preserve_native_trait_match_result(result, gd_local, expected_type, result_defined)
+                    merged_arm_locals.push(gd_local)
+                    result_defined = true
+                    if val gd_ty = self.local_mir_type_of(gd_local):
+                        if inferred_known:
+                            inferred_ty = mir_merge_arm_types(inferred_ty, gd_ty)
+                        else:
+                            inferred_known = true
+                            inferred_ty = gd_ty
+                        em_narrow_types = em_narrow_types.push(gd_ty)
+                        if val gd_lit = mir_block_unsuffixed_int_lit_v1(gd_arm.body):
+                            em_narrow_lit_has = em_narrow_lit_has.push(true)
+                            em_narrow_lit_vals = em_narrow_lit_vals.push(gd_lit)
+                        else:
+                            em_narrow_lit_has = em_narrow_lit_has.push(false)
+                            em_narrow_lit_vals = em_narrow_lit_vals.push(0)
+                self.builder.terminate_goto(merge_block)
+                merge_has_incoming = true
+            self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_default_arm, self.builder.current_block)
+            self.builder.switch_to_block(gd_fail)
+            gdi = gdi + 1
+        if guarded_default_srcidx.len() > 0 and not has_default:
+            val gtrap_text_ty = self.bootstrap_text_type()
+            var b_gtrap = self.builder
+            val gtmsg = "enum match on '" + enum_name + "': no arm matched and every guarded catch-all guard was false"
+            val gtmsg_local = b_gtrap.new_temp(gtrap_text_ty)
+            b_gtrap.emit_const(gtmsg_local, MirConstValue.Str(gtmsg), gtrap_text_ty)
+            val gtpanic_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_panic"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [gtrap_text_ty], return_type: MirType.unit(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            b_gtrap.emit_call(gtpanic_op, [mir_operand_copy(gtmsg_local)], MirType.unit())
+            b_gtrap.terminate_abort(gtmsg)
+            self.builder = b_gtrap
+
+        # Fall-through diagnostic (BUG-2026-08-01-match-fallthrough).
+        #
+        # With no default arm, the last `next_block` simply gotos merge_block
+        # and merge emits `const 0` for the result: a match that fires NO arm
+        # takes no branch, yields a placeholder, and says nothing. That is the
+        # `error_fatal` docstring's own description of a fail-open placeholder,
+        # and it made a real layout defect invisible for a whole lane.
+        #
+        # Reported through `self.error` (NON-fatal: the message deliberately
+        # does NOT start with "enum match:", which is on the
+        # `_mir_error_is_fatal` allowlist in 80.driver). Warn-only is a
+        # measured choice, not timidity: 286 non-exhaustive enum matches exist
+        # in-tree today, so `error_fatal` here would fail the build at 286
+        # sites. See doc/08_tracking/bug/match_enum_fallthrough_silent_2026-08-01.md
+        # for the enumeration and the promotion plan.
+        val coverage_profile = _mir_expr_sffi_env_get("SIMPLE_SAFETY_PROFILE") ?? ""
+        # Borrow existing arrays until coverage is needed; ordinary default
+        # matches do not allocate new coverage buffers.
+        var covering_variants: [text] = enum_variants
+        var covering_discs: [i64] = enum_discs
+        if not has_default or match_coverage_profile_is_critical(coverage_profile):
+            # One existing arm traversal serves both the critical static gate
+            # and the legacy no-default warning/trap. Guards cover no variant.
+            covering_variants = []
+            covering_discs = []
+            var cov_i = 0
+            while cov_i < enum_variants.len():
+                val cov_arm: HirMatchArm = arms[enum_arm_srcidx[cov_i]]
+                if enum_arm_kinds[cov_i] == 0 and not cov_arm.has_guard:
+                    covering_variants = covering_variants.push(enum_variants[cov_i])
+                    covering_discs = covering_discs.push(enum_discs[cov_i])
+                cov_i = cov_i + 1
+            if has_default and not has_literal_arm and not has_multi_enum_arm:
+                val coverage_owner = if enum_key != "": enum_key else: enum_name
+                self.check_critical_enum_static_coverage(enum_symbol_id, enum_name,
+                    coverage_owner, covering_discs, true, scrutinee.span, coverage_profile)
+        if not has_default and not has_literal_arm and not has_multi_enum_arm:
+            var missing_v: [text] = []
+            if self.enum_variant_index.has(enum_name):
+                for known_v in self.enum_variant_index[enum_name]:
+                    var seen_v = false
+                    for arm_v in covering_variants:
+                        if arm_v == known_v:
+                            seen_v = true
+                    if not seen_v:
+                        missing_v = missing_v.push(known_v)
+            var covered_txt = ""
+            var cvi = 0
+            for cv3 in enum_variants:
+                if cvi > 0:
+                    covered_txt = covered_txt + ", "
+                covered_txt = covered_txt + cv3
+                cvi = cvi + 1
+            if covered_txt == "":
+                covered_txt = "<none>"
+            var miss_txt = ""
+            var mvi = 0
+            for mv3 in missing_v:
+                if mvi > 0:
+                    miss_txt = miss_txt + ", "
+                miss_txt = miss_txt + mv3
+                mvi = mvi + 1
+            var fmsg = "non-exhaustive enum match on '" + enum_name
+            fmsg = fmsg + "': no default arm, so an unmatched value takes NO branch"
+            fmsg = fmsg + " and yields a placeholder 0. Arms cover: " + covered_txt + "."
+            if miss_txt != "":
+                fmsg = fmsg + " Missing: " + miss_txt + "."
+            fmsg = fmsg + " Add 'case _:' to make the fall-through explicit."
+            # Fire only for a TRULY non-exhaustive match (a variant is missing).
+            # A fully covered match cannot fall through for a value of this enum.
+            if miss_txt != "":
+                self.error(fmsg, Some(scrutinee.span))
+            # TODO: promote this to self.error_fatal (with an Unreachable MIR
+            # terminator replacing the `const 0` placeholder above) only after
+            # the duplicate-enum-name collision resolver exists -- 336-421+
+            # bare-name-colliding enum declarations repo-wide as of
+            # doc/08_tracking/bug/match_enum_fallthrough_silent_2026-08-01.md,
+            # which also enumerates the up-to-286 build-breaking sites this
+            # promotion would hit today. Until that resolver exists, a
+            # compile-time hard error here is unsound in both directions (it
+            # both misses real collisions and fires on false ones -- see that
+            # doc's "Why the runtime report is the load-bearing half"
+            # section). The interpreter-tier half of this (eval_decls.spl
+            # eval_init(), match_fallthrough_set_abort) already promotes to a
+            # hard error under SIMPLE_SAFETY_PROFILE=critical/mission-critical
+            # because it inspects the actually-resolved runtime value instead
+            # of a bare-name guess, so it does not have this soundness
+            # problem; this MIR path does, which is exactly why it stays
+            # warn-only here. Do not attempt the resolver or this promotion
+            # without it -- explicitly deferred future work, not part of the
+            # severity-wiring landed alongside this TODO.
+
+            # Same resolved owner and one coverage projection as the default
+            # path; the existing no-default diagnostic shape is preserved.
+            val coverage_owner = if enum_key != "": enum_key else: enum_name
+            self.check_critical_enum_static_coverage(enum_symbol_id, enum_name,
+                coverage_owner, covering_discs, false, scrutinee.span, coverage_profile)
+
+            # Runtime fall-through TRAP for a TOTAL match (2026-08-24).
+            #
+            # Deliberately the COMPLEMENT of the warn-only case above:
+            # `missing_v` EMPTY means the arms name every variant of
+            # `enum_name`, so no legitimate value of that enum can reach this
+            # block. A fall-through here is therefore never "the programmer
+            # forgot a variant" -- it is the scrutinee not being a value of
+            # this enum at all (mis-bound receiver, corrupt tag, colliding
+            # bare enum name). Until now that produced the `const 0`
+            # placeholder emitted at merge_block below, and the zero flowed
+            # onward as a valid-looking pointer: the `Poll<T>.unwrap` mis-bind
+            # of 2026-08-24 cost a full lane-day in exactly this shape. See
+            # doc/08_tracking/bug/total_enum_match_fallthrough_zeroes_2026-08-24.md
+            #
+            # rt_panic(msg) + MirTerminator.Abort, the same two-halves shape
+            # `lower_bootstrap_panic_call` documents: the call makes the
+            # message survive, the Abort makes the block DIVERGE so control
+            # cannot run on even if rt_panic is stubbed or returns. No new MIR
+            # opcode is introduced -- every backend already lowers Abort.
+            #
+            # Four gates, all required, each removing a way a VALID value
+            # could reach here:
+            #   * variant set actually known (`enum_variant_index.has`) --
+            #     otherwise `missing_v` is empty vacuously.
+            #   * bare enum name NOT contested -- with a collision the index
+            #     may be a different enum's (possibly shorter) variant list,
+            #     which is the soundness gap the warn-only TODO above cites.
+            #   * every arm discriminant RESOLVED (>= 0) -- an arm left at the
+            #     -1 sentinel never matches a real value, so a name-exhaustive
+            #     match containing one can fall through on a valid scrutinee.
+            #   * guarded arms do not count toward coverage (`case V(x) if
+            #     cond:` does not fire when the guard is false).
+            # Legality gates shared by BOTH runtime traps below, each removing
+            # a way a legitimate execution could reach the fall-through block:
+            #   * at least one arm discriminant, and every one RESOLVED (>= 0)
+            #     -- a -1 sentinel arm never fires, so a value the programmer
+            #     believed covered would hit a trap that blamed them wrongly;
+            #   * guarded arms are excluded from coverage (2026-10-10; this
+            #     replaces the 2026-08-24 "any guard disables the trap" gate):
+            #     a false guard on a non-exhaustive match is a no-arm-matched
+            #     fall-through and traps like any other;
+            #   * the enum's variant set is actually known -- otherwise this
+            #     may not be a module-enum match at all (e.g. Option patterns
+            #     on an i64 scrutinee), which the warn-only path above
+            #     deliberately does not touch either.
+            # A contested bare name is NOT a legality gate for the partial
+            # trap the way it is for the total one: a contested name can make
+            # `missing_v` EMPTY vacuously (the index may hold a shorter
+            # foreign variant list), turning a reachable fall-through into a
+            # trap on a valid program. A NON-empty `missing_v` carries no such
+            # vacuity, and the trap fires only if a value actually falls
+            # through -- which under BUG-2026-08-01's accepted semantics
+            # (runtime report primary) is a defect in BOTH of its causes: a
+            # forgotten variant, or a bare-name collision resolving the arms
+            # to another enum. Unlike the compile-time promotion the TODO
+            # above defers (which would fail the build at hundreds of sites),
+            # this is a runtime terminator on the fall-through path only: it
+            # never fails a build and never fires on a match whose arms do
+            # match the value.
+            var all_discs_resolved = true
+            for dchk in enum_discs:
+                if dchk < 0:
+                    all_discs_resolved = false
+            # Guarded arms no longer disable the traps: they are excluded from
+            # coverage above, so a variant covered only by a guarded arm is
+            # in `missing_v` and a false guard reaching here is a genuine
+            # no-arm-matched fall-through (partial trap). A TOTAL trap needs
+            # the unguarded arms alone to name every variant.
+            var fallthrough_trap_ok = enum_discs.len() > 0 and all_discs_resolved
+            if not self.enum_variant_index.has(enum_name):
+                fallthrough_trap_ok = false
+            var total_match_trap_ok = fallthrough_trap_ok and missing_v.len() == 0
+            if self.enum_bare_name_collisions.has(enum_name):
+                total_match_trap_ok = false
+            var partial_match_trap_ok = fallthrough_trap_ok and missing_v.len() > 0
+            if total_match_trap_ok:
+                val tmsg_text_ty = self.bootstrap_text_type()
+                var b_ft = self.builder
+                if not b_ft.current_block_has_explicit_terminator():
+                    var tmsg = "total enum match fell through on '" + enum_name
+                    tmsg = tmsg + "': the value's discriminant matched NONE of the arms ("
+                    tmsg = tmsg + covered_txt + "), which cover every variant of that enum."
+                    tmsg = tmsg + " The scrutinee is not a valid '" + enum_name
+                    tmsg = tmsg + "' value (mis-bound receiver, corrupt tag, or bare-name enum collision)."
+                    val tmsg_local = b_ft.new_temp(tmsg_text_ty)
+                    b_ft.emit_const(tmsg_local, MirConstValue.Str(tmsg), tmsg_text_ty)
+                    val tpanic_op = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_panic"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [tmsg_text_ty], return_type: MirType.unit(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    b_ft.emit_call(tpanic_op, [mir_operand_copy(tmsg_local)], MirType.unit())
+                    b_ft.terminate_abort(tmsg)
+                self.builder = b_ft
+            elif partial_match_trap_ok:
+                # Runtime fall-through TRAP for a PARTIAL match (2026-09-19):
+                # the deferred half of BUG-2026-08-01-match-fallthrough. A
+                # no-default match whose arms omit at least one variant used
+                # to let the last `next_block` goto merge_block and yield the
+                # placeholder `const 0` -- the silent wrong answer the bug
+                # record deems the defect, on BOTH lanes and both forms
+                # (statement no-op, expression nil/0). The warn-only
+                # diagnostic above does not stop that value; this terminator
+                # does: rt_panic names the enum, the covered arms and the
+                # missing variants, and Abort diverges so control cannot run
+                # on even if rt_panic is stubbed (the two-halves shape
+                # `lower_bootstrap_panic_call` documents, same as the total
+                # trap above). A match WITH a default arm is untouched --
+                # the default is the explicit `case _:` opt-out this message
+                # points at.
+                val pmsg_text_ty = self.bootstrap_text_type()
+                var b_ft = self.builder
+                if not b_ft.current_block_has_explicit_terminator():
+                    var pmsg = "enum match fell through on '" + enum_name
+                    pmsg = pmsg + "': a value reached this match that matched NONE of the arms."
+                    pmsg = pmsg + " Arms cover: " + covered_txt + "."
+                    if miss_txt != "":
+                        pmsg = pmsg + " Missing: " + miss_txt + "."
+                    pmsg = pmsg + " Falling through would silently yield a placeholder 0;"
+                    pmsg = pmsg + " add 'case _:' to make an intentional no-op explicit."
+                    val pmsg_local = b_ft.new_temp(pmsg_text_ty)
+                    b_ft.emit_const(pmsg_local, MirConstValue.Str(pmsg), pmsg_text_ty)
+                    val ppanic_op = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_panic"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [pmsg_text_ty], return_type: MirType.unit(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    b_ft.emit_call(ppanic_op, [mir_operand_copy(pmsg_local)], MirType.unit())
+                    b_ft.terminate_abort(pmsg)
+                self.builder = b_ft
+
+        var semantic_final_default: i64 = -1
+        if has_default:
+            if default_arm_srcidx >= 0:
+                val default_arm: HirMatchArm = arms[default_arm_srcidx]
+                self.enum_semantic_resume_v1(enum_semantic_capture)
+                self.enum_semantic_start_pattern_v1(enum_semantic_capture, default_arm.pattern)
+                if enum_semantic_capture >= 0 and self.builder.enum_semantic_node < 0:
+                    return result
+                self.bind_catch_all_arm(default_arm, scrut_local)
+                semantic_final_default = self.enum_semantic_arm_v1(enum_semantic_capture,
+                    (if enum_semantic_capture >= 0: semantic_source_indices[default_arm_srcidx] else: default_arm_srcidx), default_arm.pattern, None, None,
+                    self.builder.current_block, BlockId(id: -1))
+            val dres = self.lower_block_expected(default_body, expected_type)
+            # Same post-terminator guard as the arm loop above.
+            if not self.builder.current_block_has_explicit_terminator():
+                if dres.? and not result_slot_unit and not self.merge_result_is_payloadless(dres ?? LocalId(id: 0)):
+                    val drl_fb = LocalId(id: 0)
+                    val drl = self.adapt_join_arm_v1(dres ?? drl_fb, merged_arm_locals, expected_type, beside)
+                    self.builder.emit_copy(result, drl)
+                    self.preserve_native_trait_match_result(result, drl, expected_type, result_defined)
+                    merged_arm_locals.push(drl)
+                    result_defined = true
+                    if val drl_ty_found = self.local_mir_type_of(drl):
+                        if inferred_known:
+                            inferred_ty = mir_merge_arm_types(inferred_ty, drl_ty_found)
+                        else:
+                            inferred_known = true
+                            inferred_ty = drl_ty_found
+                        em_narrow_types = em_narrow_types.push(drl_ty_found)
+                        if val drl_lit = mir_block_unsuffixed_int_lit_v1(default_body):
+                            em_narrow_lit_has = em_narrow_lit_has.push(true)
+                            em_narrow_lit_vals = em_narrow_lit_vals.push(drl_lit)
+                        else:
+                            em_narrow_lit_has = em_narrow_lit_has.push(false)
+                            em_narrow_lit_vals = em_narrow_lit_vals.push(0)
+        var b_end = self.builder
+        if not b_end.current_block_has_explicit_terminator():
+            b_end.terminate_goto(merge_block)
+            merge_has_incoming = true
+        self.builder = b_end
+        self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_final_default, b_end.current_block)
+        self.enum_semantic_finish_v1(enum_semantic_capture)
+
+        # Keep the final Ret/Abort current when every path diverged. Switching
+        # to the unused merge would fabricate an i64 tail in a typed function.
+        # Unreachable is also the builder's unfinished-block sentinel, so do
+        # not switch and then attempt to mark that placeholder unreachable.
+        if not merge_has_incoming and self.builder.current_block_has_explicit_terminator():
+            return result
+        self.builder.switch_to_block(merge_block)
+        if result_match_candidate and result_ok_arm.id >= 0 and result_err_arm.id >= 0 and result_ok_payload.id >= 0 and result_err_payload.id >= 0:
+            self.builder.emit(MirInst(kind: MirInstKind.ResultMatchSemantic(
+                scrut_local, result, result_ok_arm, result_err_arm,
+                merge_block, result_ok_payload, result_err_payload), span: None))
+        if not result_defined and not result_slot_payloadless:
+            val _ = self.emit_join_default_const_v1(result)
+        if inferred_known:
+            var keep_declared_int = false
+            if val exp_int = mir_expected_join_type_v1(expected_type):
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                if mir_expected_join_type_v1(expected_type) == None:
+                    if val narrow_lit_ty = mir_narrow_int_literal_join_v1(em_narrow_types, em_narrow_lit_has, em_narrow_lit_vals):
+                        inferred_ty = narrow_lit_ty
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit, if mir_expected_join_type_v1(expected_type) == None: merged_arm_locals else: [])
+        # Only live value-producing edges participate: a returning arm has no
+        # value at this merge. Reuse the if/elif all-arm identity join before
+        # admitting collection operations on the copied runtime handle.
+        # Under an expected type the all-untyped Ok/Err join is withheld,
+        # matching the if/elif joins: the expected type owns the slot.
+        self.remember_merged_arm_identity(result, merged_arm_locals, mir_expected_join_type_v1(expected_type) == None)
+        if merged_arm_locals.len() > 0:
+            var all_runtime_values = true
+            for rv_arm_local in merged_arm_locals:
+                if not self.is_runtime_value_local(rv_arm_local.id):
+                    all_runtime_values = false
+            if all_runtime_values:
+                self.mark_runtime_value_local(result.id)
+        if merged_arm_locals.len() > 0 and self.find_local_hir_type(result.id) != None:
+            var all_arrays = true
+            var all_dicts = true
+            for arm_local in merged_arm_locals:
+                all_arrays = all_arrays and self.runtime_array_locals.contains(arm_local.id)
+                all_dicts = all_dicts and self.runtime_dict_locals.contains(arm_local.id)
+            if all_arrays or all_dicts:
+                val first_arm = merged_arm_locals[0]
+                self.propagate_branch_collection_marks(first_arm, result)
+                if self.runtime_elem_value_type.contains(first_arm.id):
+                    self.runtime_elem_value_type[result.id] = self.runtime_elem_value_type[first_arm.id]
+        var joined_result = result
+        # Enum-slot extraction idiom (HIR match_desugaring enum_payload_extract):
+        # the nil arm is unreachable, the hit arm yields the declared slot
+        # type T. Keep T and all runtime provenance (collection flags, record
+        # owners, element types) instead of joining with dummy nil or dropping
+        # provenance at the merge (bug enum_payload_type_mismatch_tuple_pattern_binders_2026-10-24).
+        if self.enum_slot_extraction_arms(source_arms) and merged_arm_locals.len() > 0:
+            val hit_arm = merged_arm_locals[0]
+            self.copy_enum_slot_extraction_provenance_v1(hit_arm, result)
+            if expected_type == None:
+                if val hit_mir_type = self.local_mir_type_of(hit_arm):
+                    self.retype_join_slot_v1(result, hit_mir_type, result_slot_unit)
+                return result
+        if expected_type == None:
+            # Not for a bare `T`: one bound from an enum payload may be a plain word.
+            if merged_arm_locals.len() > 0 and (self.local_is_list_element_word_v1(merged_arm_locals[0]) or self.arms_are_list_words_or_nil_v1(merged_arm_locals)):
+                self.remember_join_of_type_param_words_v1(result, merged_arm_locals)
+            joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
+        if val found_expected = expected_type:
+            self.remember_local_hir_type(result.id, found_expected, 0, 0)
+            match found_expected.kind:
+                case HirTypeKind.Optional(_):
+                    self.option_value_locals[result.id] = true
+                    self.mark_runtime_value_local(result.id)
+                case HirTypeKind.Result(_, _):
+                    for res_arm_local in merged_arm_locals:
+                        self.check_result_slot_payload_records(res_arm_local, found_expected, "Result branch", found_expected.span)
+                case _:
+                    ()
+        joined_result
+

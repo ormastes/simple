@@ -106,3 +106,19 @@ other lanes; the ms columns are noisy, the capacity column is exact):
 
 16,777,216 B (four 4 MB copies) less per frame in every cell. Every frame's
 pixel hash is identical on both trees and 0 px differ from the software frame.
+
+## 2026-12-21 — FontRenderBatch carries the FontAtlasPixels holder
+
+`FontRenderBatch.atlas_pixels: [u32]` is replaced by `atlas: FontAtlasPixels`
+(the holder class moved from `font_renderer.spl` to `font_types.spl`;
+`write_glyph_rows` now takes its gray table, row stride and probe flag as
+arguments). Every `FontRenderBatch(...)` literal in `FontRenderer` passes
+`self.atlas_live` and `Engine2D._draw_font_batch_staged` /
+`FontRenderer.staged_batch()` pass the holder instead of reading
+`atlas_live.pixels`, removing the 12 per-boot atlas copies (~100 MB) seen in the
+SimpleOS x86_64 desktop boot under native codegen. Count-only reads use
+`batch.atlas.pixel_count()`. Consumers that index pixels read `batch.atlas.pixels`
+at the point of use. The underlying codegen defect (a nested array field read
+copies) is unchanged. Prevention spec:
+`test/01_unit/lib/nogc_sync_mut/text_layout/font_render_batch_atlas_reference_spec.spl`.
+Native SimpleOS boot re-measurement: not yet run.

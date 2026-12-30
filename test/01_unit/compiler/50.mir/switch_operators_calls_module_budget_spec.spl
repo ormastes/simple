@@ -1,0 +1,209 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_types_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_deep_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_flat_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_erased_payload_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl
+"""
+# MIR switch/operators/calls split module budget and runtime parity
+
+`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` grew to
+17,340 lines / 320 functions and methods in one module, blowing past Stage-2
+MIR lowering (`file -> obj`) memory caps.
+
+Splitting it into 10 cohesive bounded modules (`switch_operators_calls.spl`
+facade plus 9 siblings under `src/compiler/50.mir/_MirLoweringExpr/`) keeps
+every module bounded (<= 2,500 lines and <= 100 functions/methods — proven
+empirically < 10 GiB Stage-2 `rc.86` RSS) while conserving 100% of
+declarations, facade exports (`mir_lambda_lift_counters_reset_v1`), and real
+frontend->HIR->MIR lowering of enum matching, struct construction, lambda
+capture/lifting, `try`/`?`, and direct/indirect calls.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_lowering_expr.*
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.{mir_lambda_lift_counters_reset_v1}
+use compiler.mir.mir_instructions.*
+
+val SWITCH_MAX_LINES_PER_MODULE: i64 = 2500
+val SWITCH_MAX_FNS_PER_MODULE: i64 = 100
+
+val SWITCH_SPLIT_FILES: [text] = [
+    "src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_types_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_deep_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_flat_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/calls_erased_payload_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl"
+]
+
+fn switch_budget_is_fn_header(line: text) -> bool:
+    if line.starts_with("fn ") or line.starts_with("pub fn ") or line.starts_with("me ") or line.starts_with("pub me ") or line.starts_with("static fn ") or line.starts_with("pub static fn "):
+        return true
+    if line.starts_with("    fn ") or line.starts_with("    pub fn ") or line.starts_with("    me ") or line.starts_with("    pub me ") or line.starts_with("    static fn ") or line.starts_with("    pub static fn "):
+        return true
+    false
+
+fn switch_budget_measure_file(path: text) -> (i64, i64):
+    val src = file_read(path) ?? ""
+    if src == "":
+        return (0, 0)
+    val lines = src.split("\n")
+    var fn_count: i64 = 0
+    for line in lines:
+        if switch_budget_is_fn_header(line):
+            fn_count = fn_count + 1
+    (lines.len(), fn_count)
+
+val SWITCH_PARITY_FIXTURE: text = [
+    "enum ExprVal:",
+    "    Zero",
+    "    Num(i64)",
+    "    Pair(i64, i64)",
+    "",
+    "struct Point2D:",
+    "    x: i64",
+    "    y: i64",
+    "",
+    "fn helper_add(a: i64, b: i64) -> i64:",
+    "    a + b",
+    "",
+    "fn exercise_enum_match_and_struct(v: ExprVal) -> i64:",
+    "    val p = Point2D(y: 4, x: 3)",
+    "    match v:",
+    "        case ExprVal.Zero:",
+    "            return p.x + p.y",
+    "        case ExprVal.Num(n):",
+    "            return helper_add(n, p.x)",
+    "        case ExprVal.Pair(a, b):",
+    "            return helper_add(a, b) + p.y",
+    "",
+    "fn fallible_step(x: i64) -> Result<i64, text>:",
+    "    if x < 0:",
+    "        return Err(\"neg\")",
+    "    Ok(x + 10)",
+    "",
+    "fn exercise_try_result(x: i64) -> Result<i64, text>:",
+    "    val first = fallible_step(x)?",
+    "    val second = fallible_step(first)?",
+    "    Ok(second)",
+    "",
+    "fn apply_unary(f: fn(i64) -> i64, x: i64) -> i64:",
+    "    f(x)",
+    "",
+    "fn exercise_lambda_capture_and_indirect_call(base: i64, x: i64) -> i64:",
+    "    val offset = base + 5",
+    "    val add_offset = \\n: n + offset",
+    "    val direct = add_offset(x)",
+    "    val via_indirect = apply_unary(\\k: k * 2, direct)",
+    "    via_indirect",
+    ""
+].join("\n")
+
+fn switch_budget_find_fn(mir: MirModule, suffix: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == suffix or f.name.ends_with(suffix):
+            return Some(f)
+    None
+
+describe "switch_operators_calls split module budget and runtime parity":
+    it "keeps all 10 split modules within line and function budgets and conserves all 320 declarations":
+        var total_fns: i64 = 0
+        for path in SWITCH_SPLIT_FILES:
+            val (line_count, fn_count) = switch_budget_measure_file(path)
+            expect(line_count > 0).to_equal(true)
+            expect(line_count <= SWITCH_MAX_LINES_PER_MODULE).to_equal(true)
+            expect(fn_count > 0).to_equal(true)
+            expect(fn_count <= SWITCH_MAX_FNS_PER_MODULE).to_equal(true)
+            total_fns = total_fns + fn_count
+        expect(total_fns >= 320).to_equal(true)
+
+    it "preserves cohesive module ownership and facade exports across all 10 split files":
+        val facade_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl") ?? ""
+        val opt_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl") ?? ""
+        val types_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_types_v1.spl") ?? ""
+        val deep_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_deep_v1.spl") ?? ""
+        val flat_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_flat_v1.spl") ?? ""
+        val try_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl") ?? ""
+        val cap_src = file_read("src/compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl") ?? ""
+        val erased_src = file_read("src/compiler/50.mir/_MirLoweringExpr/calls_erased_payload_v1.spl") ?? ""
+        val lift_src = file_read("src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl") ?? ""
+        val invoke_src = file_read("src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl") ?? ""
+
+        expect(facade_src.contains("pub fn mir_lambda_lift_counters_reset_v1()")).to_equal(true)
+        expect(facade_src.contains("me emit_switch_dispatch(")).to_equal(true)
+        expect(facade_src.contains("me emit_if_chain_dispatch(")).to_equal(true)
+        expect(facade_src.contains("me lower_binop(")).to_equal(true)
+        expect(opt_src.contains("me ensure_option_handle(")).to_equal(true)
+        expect(opt_src.contains("me adapt_join_arm_v1(")).to_equal(true)
+        expect(types_src.contains("me enum_match_expr_type(")).to_equal(true)
+        expect(types_src.contains("me enum_match_subject_type(")).to_equal(true)
+        expect(deep_src.contains("me emit_deep_subpattern(")).to_equal(true)
+        expect(deep_src.contains("me lower_enum_match(")).to_equal(true)
+        expect(flat_src.contains("me lower_enum_match_flat(")).to_equal(true)
+        expect(try_src.contains("me lower_try_expr(")).to_equal(true)
+        expect(try_src.contains("me lower_struct_construct(")).to_equal(true)
+        expect(cap_src.contains("me collect_free_var_syms(")).to_equal(true)
+        expect(cap_src.contains("me snapshot_lambda_capture(")).to_equal(true)
+        expect(erased_src.contains("me decode_erased_scalar_call_payload(")).to_equal(true)
+        expect(lift_src.contains("me lower_lambda_value_for_type(")).to_equal(true)
+        expect(invoke_src.contains("me lower_call(")).to_equal(true)
+        expect(invoke_src.contains("me lower_call_with_value(")).to_equal(true)
+        expect(invoke_src.contains("me emit_function_value_call(")).to_equal(true)
+
+    it "exercises real frontend->HIR->MIR lowering of enum match, struct construct, try/?, lambda capture/lift, and direct/indirect calls":
+        mir_lambda_lift_counters_reset_v1()
+        val ast = parse_full_frontend(SWITCH_PARITY_FIXTURE, "app/switch_parity.spl", "app.switch_parity", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.switch_parity"] = ast
+        val sources = [SourceFile(path: "app/switch_parity.spl", content: SWITCH_PARITY_FIXTURE, module_name: "app.switch_parity")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hir_lowering = hirlowering_for_module("app.switch_parity", surfaces)
+        val hir = hir_lowering.lower_module(ast)
+
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+
+        expect(mir_lowering.errors.len()).to_equal(0)
+
+        val fn_match = switch_budget_find_fn(mir, "exercise_enum_match_and_struct")
+        expect(fn_match != None).to_equal(true)
+        if val f = fn_match:
+            expect(f.blocks.len() >= 4).to_equal(true)
+
+        val fn_try = switch_budget_find_fn(mir, "exercise_try_result")
+        expect(fn_try != None).to_equal(true)
+        if val f = fn_try:
+            expect(f.blocks.len() >= 4).to_equal(true)
+
+        val fn_call = switch_budget_find_fn(mir, "exercise_lambda_capture_and_indirect_call")
+        expect(fn_call != None).to_equal(true)
+        if val f = fn_call:
+            expect(f.blocks.len() >= 1).to_equal(true)
+
+        val fn_apply = switch_budget_find_fn(mir, "apply_unary")
+        expect(fn_apply != None).to_equal(true)

@@ -1,0 +1,46 @@
+"""
+## Purpose and audience
+Purpose: a file is deleted as a file, also when a user of the client imports the library function is_dir.
+Audience: engineers of RemoteFs implementations and of the file explorer.
+The import below is the point of this file: with it, a lambda parameter named is_dir lost against the function.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+# @cover src/lib/nogc_async_mut/ftp/remote_fs_ftp.spl
+# @cover src/lib/nogc_async_mut/remote_fs/remote_steps.spl
+
+use std.spec.*
+use std.nogc_async_mut.ftp.remote_fs_ftp.{FtpRemoteFs}
+use std.nogc_async_mut.remote_fs.remote_steps.{RemoteStep, RemoteSteps}
+use std.nogc_sync_mut.io_runtime.{is_dir}
+use test.03_system.ftp_client.unit.fake_ftp_server.{FakeFtp}
+
+fn is_pending(state: RemoteStep) -> bool:
+    match state:
+        case RemoteStep.Pending: true
+        case _: false
+
+fn finish(steps: RemoteSteps, server: FakeFtp, handle: i64) -> bool:
+    while is_pending(steps.step(handle, 10)):
+        server.serve()
+    val ended = steps.result(handle)
+    ended.is_ok()
+
+describe "with the function is_dir imported":
+    it "a file is deleted with DELE, in steps":
+        expect(is_dir("/tmp")).to_equal(true)
+        val server = FakeFtp.new()
+        val fs = FtpRemoteFs.connecting(server.addr(), 5000)
+        val steps = fs.steps()
+        expect(finish(steps, server, fs.begin_connect("u", "p").unwrap())).to_equal(true)
+        expect(finish(steps, server, steps.begin_remove("/kept", false).unwrap())).to_equal(true)
+        expect("{server.saw("DELE /kept")} {server.saw("RMD")}").to_equal("true false")
+
+    it "a file is deleted with DELE, in one call":
+        val server = FakeFtp.new()
+        val fs = FtpRemoteFs.connecting(server.addr(), 3000)
+        expect(finish(fs.steps(), server, fs.begin_connect("u", "p").unwrap())).to_equal(true)
+        # The server is in this thread: it sees the command after the time-out.
+        val files = fs.remote()
+        expect(files.remove("/kept", false).is_err()).to_equal(true)
+        server.serve()
+        expect("{server.saw("DELE /kept")} {server.saw("RMD")}").to_equal("true false")

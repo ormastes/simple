@@ -3,7 +3,9 @@
 # Provides HTTP header parsing, formatting, and manipulation.
 # Includes canonicalization and duplicate-header policy.
 
-use std.http.common.{parse_headers as common_parse_headers, parse_header as common_parse_header, format_headers as common_format_headers, parse_int as common_parse_int, index_of as common_index_of, hex_to_int as common_hex_to_int}
+use std.common.net.http_core.{decimal_length}
+# Full path: bug imported_function_loses_to_seed_name_list_2026-12-25.
+use std.nogc_async_mut.http.common.{parse_headers as common_parse_headers, parse_header as common_parse_header, format_headers as common_format_headers, parse_int as common_parse_int, index_of as common_index_of, hex_to_int as common_hex_to_int}
 
 # ============================================================================
 # HTTP Headers
@@ -108,7 +110,7 @@ fn capitalize_word(word: text) -> text:
     if word.length() == 0:
         return word
 
-    val first = word[0].upper()
+    val first = word.char_at(0).upper()
     val rest = word[1:word.len()].lower()
 
     return first + rest
@@ -120,17 +122,20 @@ fn get_content_length(headers: list) -> i64:
     if length_str.is_none():
         return 0
 
-    return common_parse_int(length_str)
+    return decimal_length(length_str.trim())
 
-# Check if response uses chunked encoding
+# Check if response uses chunked encoding (RFC 7230 §3.3.3: final coding must be "chunked")
 fn is_chunked(headers: list) -> bool:
     val encoding = get_header(headers, "Transfer-Encoding")
 
     if encoding.is_none():
         return false
 
-    val lower = encoding.lower()
-    return lower.contains("chunked")
+    val parts = encoding.split(",")
+    if parts.length() == 0:
+        return false
+    val last = parts[parts.length() - 1].trim().lower()
+    return last == "chunked"
 
 # ============================================================================
 # Chunked Transfer Encoding
@@ -138,7 +143,7 @@ fn is_chunked(headers: list) -> bool:
 
 # Encode data using chunked transfer encoding
 fn encode_chunked(data: text) -> text:
-    val length = data.length()
+    val length = data.byte_len()
 
     var result = to_hex_text(length)
     result = result + "\r\n"
@@ -159,7 +164,7 @@ fn to_hex_text(n: i64) -> text:
     while num > 0:
         val digit = num % 16
         val hex_chars = "0123456789abcdef"
-        val hex_char = hex_chars[digit]
+        val hex_char = hex_chars.char_at(digit)
 
         digits.push(hex_char)
         num = num / 16
@@ -185,9 +190,10 @@ fn to_hex_text(n: i64) -> text:
 fn decode_chunked(encoded: text) -> Result<text, text>:
     var parts: [text] = []
     var pos = 0
+    val enc_len = encoded.byte_len()
     var saw_last_chunk = false
 
-    while pos < encoded.length():
+    while pos < enc_len:
         # Find end of chunk size line
         val size_end = common_index_of(encoded, "\r\n", pos)
 
@@ -212,19 +218,18 @@ fn decode_chunked(encoded: text) -> Result<text, text>:
             saw_last_chunk = true
             break
 
-        # Extract chunk data
+        # Extract chunk data (overflow-safe remaining-byte check)
         val data_start = size_end + 2
-        val data_end = data_start + chunk_size
-
-        if data_end > encoded.length():
+        if enc_len - data_start < chunk_size:
             return Err("chunk data runs past end of body")
+        val data_end = data_start + chunk_size
 
         val chunk_data = encoded.substring(data_start, data_end)
         parts.push(chunk_data)
 
         # chunk-data is followed by CRLF; a mismatch means the declared size
         # disagrees with the actual framing.
-        if data_end + 2 > encoded.length():
+        if enc_len - data_end < 2:
             return Err("chunk data not terminated by CRLF")
         if encoded.substring(data_end, data_end + 2) != "\r\n":
             return Err("chunk data not terminated by CRLF")
@@ -275,8 +280,12 @@ fn chunked_body_end(buffer: text) -> i64:
                 if line_end == p:
                     return line_end + 2
                 p = line_end + 2
-        val data_end = size_end + 2 + chunk_size
-        if data_end + 2 > buffer.byte_len():
+        val data_start = size_end + 2
+        val buf_len = buffer.byte_len()
+        if buf_len - data_start < chunk_size:
+            return -1
+        val data_end = data_start + chunk_size
+        if buf_len - data_end < 2:
             return -1
         if buffer.substring(data_end, data_end + 2) != "\r\n":
             return -2
@@ -299,19 +308,16 @@ fn header_find_char(s: text, ch: text) -> i64:
 # RFC 7230 §4.1 chunk-size = 1*HEXDIG, where HEXDIG is RFC 5234 §B.1.
 # An empty token is not 1*HEXDIG and is therefore invalid.
 fn header_is_hex_digits(s: text) -> bool:
-    if s.length() == 0:
+    val slen = s.byte_len()
+    if slen == 0:
         return false
-    val hexdig = "0123456789abcdefABCDEF"
     var i = 0
-    while i < s.length():
-        val ch = s[i]
-        var found = false
-        var j = 0
-        while j < hexdig.length():
-            if hexdig[j] == ch:
-                found = true
-            j = j + 1
-        if not found:
+    while i < slen:
+        val b = s.byte_at(i) as i64
+        val is_digit = b >= 48 and b <= 57
+        val is_upper = b >= 65 and b <= 70
+        val is_lower = b >= 97 and b <= 102
+        if not (is_digit or is_upper or is_lower):
             return false
         i = i + 1
     return true
@@ -326,7 +332,8 @@ fn header_is_hex_digits(s: text) -> bool:
 #
 # 15 hex digits (max 0xFFFFFFFFFFFFFFF ~= 1.15e18) is the widest token that
 # cannot overflow i64, and is ~1 exabyte — far past any real chunk.
-fn header_hex_fits_i64(s: text) -> bool:
+@allow(primitive_api)  # chunk sizes are raw hex text on the wire
+pub fn header_hex_fits_i64(s: text) -> bool:
     var i = 0
     while i < s.length():
         if s[i] != "0":
@@ -340,7 +347,7 @@ fn parse_hex_text(hex: text) -> i64:
     var i = 0
 
     while i < hex.length():
-        val ch = hex[i]
+        val ch = hex.char_at(i)
         val digit = hex_to_int(ch)
 
         result = result * 16
@@ -526,23 +533,16 @@ fn is_singleton_header(name: text) -> bool:
     false
 
 fn deduplicate_headers_last_wins(headers: list) -> list:
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     var result = []
     var i = headers.length() - 1
     while i >= 0:
         val header = headers[i]
         val lower_name = header[0].lower()
         if is_singleton_header(lower_name):
-            var already_seen = false
-            var s = 0
-            while s < seen.len():
-                if seen[s] == lower_name:
-                    already_seen = true
-                    break
-                s = s + 1
-            if not already_seen:
+            if not seen.contains_key(lower_name):
                 result.push(header)
-                seen = seen.push(lower_name)
+                seen[lower_name] = true
         else:
             result.push(header)
         i = i - 1
@@ -554,18 +554,15 @@ fn deduplicate_headers_last_wins(headers: list) -> list:
     return reversed
 
 fn validate_no_duplicate_singletons(headers: list) -> Result<list, text>:
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     var i = 0
     while i < headers.length():
         val header = headers[i]
         val lower_name = header[0].lower()
         if is_singleton_header(lower_name):
-            var s = 0
-            while s < seen.len():
-                if seen[s] == lower_name:
-                    return Err("duplicate singleton header: " + lower_name)
-                s = s + 1
-            seen = seen.push(lower_name)
+            if seen.contains_key(lower_name):
+                return Err("duplicate singleton header: " + lower_name)
+            seen[lower_name] = true
         i = i + 1
     Ok(headers)
 

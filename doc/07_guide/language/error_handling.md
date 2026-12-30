@@ -63,6 +63,23 @@ If absence is genuinely possible, make the subject optional (`i64?`) and use
 `if val i = x:`. The rule is `deny` in every profile
 (`config/policy/diagnostic_policy.sdn`) and takes no exception.
 
+The same holds for `if val x = e` and `while val x = e`: `e` must be optional.
+On a plain value the test is always true, so the `else` branch never runs and
+the `while` never ends. This is `warning[SPL-PAT-001]` now and becomes an
+error.
+
+A condition cannot be joined to the bound value. In `if val x = a and b:` the
+value is the whole `a and b`, a truth value, so `x` would not be the payload of
+`a`. The compiler refuses `and` / `or` there, also after `elif val` and
+`while val`. Test the condition inside:
+
+```simple
+if val x = opt(i):
+    if i > 0: use(x)
+```
+
+If the truth value is what you want, bind it with `val hit = a and b`.
+
 ## The ? Operator
 
 The `?` operator propagates errors up the call stack. If the value is `Err` or `nil`, it returns early from the current function:
@@ -78,6 +95,9 @@ fn load_and_validate() -> Result<Data, Error>:
     val data = validate(config)?
     Ok(data)
 ```
+
+A member can follow directly: `file_read(path)?.trim()` is `(file_read(path)?).trim()`
+when `file_read` returns a `Result`.
 
 The `?` operator only works inside functions that return `Result` or `Option`.
 
@@ -101,7 +121,9 @@ match find_user(42):
 
 ## Optional Chaining
 
-Use `?.` for safe navigation through potentially nil values, and `??` for providing defaults:
+Use `?.` for safe navigation through potentially nil values, and `??` for providing defaults.
+On a `Result`, `?.` is `?` followed by the member and returns the `Err`; see
+[`?.` on a `Result`](../quick_reference/syntax_quick_reference.md#-on-a-result).
 
 ```simple:skip
 val name = user?.profile?.name        # Option<text>

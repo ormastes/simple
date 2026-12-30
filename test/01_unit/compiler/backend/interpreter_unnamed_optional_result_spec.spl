@@ -1,0 +1,81 @@
+# Regression & prevention spec for
+# selfhosted_interp_is_none_on_unnamed_result_refused_2026-12-23.
+#
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-UNIT
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+
+fn uo_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn uo_lower_importing(src: text, path: text, module_name: text, dep_src: text, dep_path: text, dep_name: text) -> HirModule:
+    val log = Logger(level: 0)
+    val dep_module = parse_full_frontend(dep_src, dep_path, dep_name, log)
+    val module = parse_full_frontend(src, path, module_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules[dep_name] = dep_module
+    modules[module_name] = module
+    val sources = [SourceFile(path: dep_path, content: dep_src, module_name: dep_name), SourceFile(path: path, content: src, module_name: module_name)]
+    var lowering = hirlowering_for_module(path, module_surfaces_from_modules(modules, sources).unwrap())
+    lowering.lower_module(module)
+
+fn uo_result_text(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn uo_single(src: text) -> text:
+    val entry = uo_lower(src, "uo_main.spl", "uo_main")
+    var backend = InterpreterBackendImpl.new()
+    uo_result_text(backend.interpret_hir_module(entry))
+
+fn uo_run_with_dep(entry_src: text, dep_src: text, dep_path: text, dep_name: text) -> text:
+    val provider = uo_lower(dep_src, dep_path, dep_name)
+    val entry = uo_lower_importing(entry_src, "uo_main.spl", "uo_main", dep_src, dep_path, dep_name)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    uo_result_text(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+val UO_DIRECT_CALL = "fn absent() -> i64?:\n    nil\n\nfn present() -> i64?:\n    7\n\nfn main() -> i64:\n    val r = absent()\n    var score = 0\n    if r.is_none():\n        score = score + 1\n    if absent().is_none():\n        score = score + 10\n    if not absent().is_some():\n        score = score + 100\n    if present().is_some():\n        score = score + 1000\n    if not present().is_none():\n        score = score + 10000\n    score\n"
+
+val UO_METHOD_CALL = "struct Holder:\n    flag: bool\n\nimpl Holder:\n    fn opt() -> i64?:\n        if self.flag:\n            return 9\n        nil\n\n    static fn static_opt(flag: bool) -> i64?:\n        if flag:\n            return 3\n        nil\n\nfn main() -> i64:\n    val empty = Holder(flag: false)\n    val full = Holder(flag: true)\n    var score = 0\n    if empty.opt().is_none():\n        score = score + 1\n    if not empty.opt().is_some():\n        score = score + 10\n    if full.opt().is_some():\n        score = score + 100\n    if Holder.static_opt(false).is_none():\n        score = score + 1000\n    if Holder.static_opt(true).is_some():\n        score = score + 10000\n    score\n"
+
+val UO_DEP_SRC = "pub fn dep_absent() -> i64?:\n    nil\n\npub fn dep_present() -> i64?:\n    4\n"
+
+val UO_IMPORTED_CALL = "use uo_dep.\{dep_absent, dep_present\}\n\nfn main() -> i64:\n    var score = 0\n    if dep_absent().is_none():\n        score = score + 1\n    if dep_present().is_some():\n        score = score + 10\n    score\n"
+
+val UO_NON_OPT_CALL = "fn num() -> i64:\n    5\n\nfn main() -> i64:\n    if num().is_none():\n        return 1\n    0\n"
+
+describe "HIR interpreter: is_none/is_some on unnamed optional call results":
+    it "runs the unnamed_optional_is_none fixture without error":
+        expect(uo_single(file_read("test/fixtures/repro/bugclose_r1/unnamed_optional_is_none.spl"))).to_equal("int:0")
+
+    it "answers is_none and is_some on direct free-function call results":
+        expect(uo_single(UO_DIRECT_CALL)).to_equal("int:11111")
+
+    it "answers is_none and is_some on instance and static method call results":
+        expect(uo_single(UO_METHOD_CALL)).to_equal("int:11111")
+
+    it "answers is_none and is_some on imported function call results":
+        expect(uo_run_with_dep(UO_IMPORTED_CALL, UO_DEP_SRC, "uo_dep.spl", "uo_dep")).to_equal("int:11")
+
+    it "refuses is_none on a non-optional call result":
+        expect(uo_single(UO_NON_OPT_CALL).contains("unresolved method call: is_none")).to_equal(true)

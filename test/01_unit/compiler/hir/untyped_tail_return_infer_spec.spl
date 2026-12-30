@@ -46,7 +46,15 @@ fn ret_kind_name(src: text, name: text, fn_name: text) -> text:
                 HirTypeKind.Unit: "unit"
                 HirTypeKind.Any: "any"
                 HirTypeKind.Str: "text"
+                HirTypeKind.Bool: "bool"
                 HirTypeKind.Int(_, _): "int"
+                HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        HirTypeKind.Int(bits, signed): if signed: "opt:i{bits}" else: "opt:u{bits}"
+                        HirTypeKind.Float(bits): "opt:f{bits}"
+                        HirTypeKind.Str: "opt:text"
+                        HirTypeKind.Bool: "opt:bool"
+                        _: "opt:other"
                 _: "other"
         nil: "missing"
 
@@ -71,9 +79,14 @@ describe "untyped tail-value return inference (owner decision 2026-11-06)":
     it "treats a sole string literal as a docstring, not a return":
         expect(ret_kind_name("fn d():\n    \"just docs\"\n", "docstring", "d")).to_equal("unit")
 
-    it "keeps a call tail as Unit (calls may be procedures)":
+    it "infers a call tail from a declared non-Unit callee":
         val src = "fn helper() -> i64:\n    3\n\nfn c():\n    helper()\n"
-        expect(ret_kind_name(src, "call_val", "c")).to_equal("unit")
+        expect(ret_kind_name(src, "call_val", "c")).to_equal("int")
+
+    it "keeps a call tail to a Unit helper as Unit with no diagnostic":
+        val src = "fn void_helper():\n    print(\"x\")\n\nfn c_void():\n    void_helper()\n"
+        expect(ret_kind_name(src, "call_void_helper", "c_void")).to_equal("unit")
+        expect(diag_count(lower_src(src, "call_void_helper_d", false), "RET-")).to_equal(0)
 
     it "keeps a side-effect call tail as Unit with no diagnostic":
         val src = "fn p():\n    print(\"x\")\n"
@@ -103,6 +116,49 @@ describe "untyped tail-value return inference (owner decision 2026-11-06)":
                 val serialized = serialize_mir_function(function)
                 signature = if serialized.contains("\"return_type\":\"Unit\""): "unit" else: "non-unit"
         expect(signature).to_equal("unit")
+
+describe "untyped tail branch joining a known payload with nil":
+    it "infers optional i64 for if/else indexing a typed list beside nil":
+        val src = "fn result(l: [i64], i: i64):\n    if i >= 0: l[i] else: nil\n"
+        expect(ret_kind_name(src, "opt_branch_list", "result")).to_equal("opt:i64")
+        expect(diag_count(lower_src(src, "opt_branch_list_d", false), "W-RET-INFER-001")).to_equal(0)
+
+    it "gives the optional-branch tail a non-Unit MIR signature":
+        val src = "fn result(l: [i64], i: i64):\n    if i >= 0: l[i] else: nil\n"
+        val parsed = parse_full_frontend(src, "testdata/opt_branch_mir.spl", "opt_branch_mir", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/opt_branch_mir.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        var lowering = MirLowering.new(hir.symbols)
+        val mir = lowering.lower_module(hir)
+        expect(lowering.errors.len()).to_equal(0)
+        var signature = "missing"
+        for function in mir.functions.values():
+            if function.name == "result" or function.name.ends_with(".result"):
+                val serialized = serialize_mir_function(function)
+                signature = if serialized.contains("\"return_type\":\"Unit\""): "unit" else: "non-unit"
+        expect(signature).to_equal("non-unit")
+
+    it "infers optional payload for reversed nil, elif chain, [f64], optional arm, and match":
+        val rev = "fn rev(l: [i64], i: i64):\n    if i < 0: nil else: l[i]\n"
+        expect(ret_kind_name(rev, "opt_branch_rev", "rev")).to_equal("opt:i64")
+        val elif_src = "fn pick(l: [i64], i: i64):\n    if i < 0:\n        nil\n    elif i == 0:\n        0\n    else:\n        l[i]\n"
+        expect(ret_kind_name(elif_src, "opt_branch_elif", "pick")).to_equal("opt:i64")
+        val flt = "fn pick_f(l: [f64], i: i64):\n    if i >= 0: l[i] else: nil\n"
+        expect(ret_kind_name(flt, "opt_branch_flt", "pick_f")).to_equal("opt:f64")
+        val opt_arm = "fn opt_arm(c: bool, x: i64?):\n    if c: x else: 3\n"
+        expect(ret_kind_name(opt_arm, "opt_branch_opt_arm", "opt_arm")).to_equal("opt:i64")
+        val mat = "fn pick_m(l: [i64], i: i64):\n    match i:\n        case 0: nil\n        case _: l[i]\n"
+        expect(ret_kind_name(mat, "opt_branch_match", "pick_m")).to_equal("opt:i64")
+
+    it "infers matching non-Unit branches and keeps Unit/disagreeing/else-less branches as Unit":
+        val noop = "fn noop(c: bool):\n    if c: print(\"a\") else: print(\"b\")\n"
+        expect(ret_kind_name(noop, "opt_neg_noop", "noop")).to_equal("unit")
+        val two_ints = "fn two_ints(c: bool):\n    if c: 1 else: 2\n"
+        expect(ret_kind_name(two_ints, "opt_neg_two_ints", "two_ints")).to_equal("int")
+        val no_else = "fn no_else(c: bool):\n    if c:\n        1\n"
+        expect(ret_kind_name(no_else, "opt_neg_no_else", "no_else")).to_equal("unit")
+        val disagree = "fn mix(l: [i64], i: i64):\n    if i < 0:\n        nil\n    elif i == 0:\n        0.5\n    else:\n        l[i]\n"
+        expect(ret_kind_name(disagree, "opt_neg_disagree", "mix")).to_equal("unit")
 
 describe "robust mode: missing return type on a value-returning function is an error":
     it "rejects an untyped tail-value function":

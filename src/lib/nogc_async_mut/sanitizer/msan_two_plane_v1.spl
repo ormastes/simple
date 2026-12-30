@@ -52,13 +52,15 @@ fn _new_leaf(object_key: u64, page_index: i64, default_state: MsanBitStateV1) ->
         uninit_plane: uni_w
     )
 
+const MSAN_I64_MAX_V1: i64 = 9223372036854775807
+
 fn _find_or_create_leaf(mut eng: MsanShadowEngineV1, object_key: u64, page_index: i64, default_state: MsanBitStateV1) -> i64:
     var i: i64 = 0
     while i < eng.leaves.len():
         if eng.leaves[i].object_key == object_key and eng.leaves[i].page_index == page_index:
             return i
         i = i + 1
-    if eng.used_shadow_bytes + 1024 > eng.max_shadow_bytes:
+    if eng.used_shadow_bytes >= eng.max_shadow_bytes or eng.max_shadow_bytes - eng.used_shadow_bytes < 1024:
         eng.shadow_exhausted = true
         return -1
     eng.used_shadow_bytes = eng.used_shadow_bytes + 1024
@@ -117,7 +119,7 @@ pub fn msan_get_byte_state_v1(eng: MsanShadowEngineV1, object_key: u64, byte_off
     MsanBitStateV1.UnknownHistory
 
 pub fn msan_mark_range_v1(eng: MsanShadowEngineV1, object_key: u64, offset: i64, len_bytes: i64, state: MsanBitStateV1):
-    if offset < 0 or len_bytes <= 0:
+    if offset < 0 or len_bytes <= 0 or len_bytes > MSAN_I64_MAX_V1 - offset:
         return
     var i: i64 = 0
     while i < len_bytes:
@@ -127,6 +129,8 @@ pub fn msan_mark_range_v1(eng: MsanShadowEngineV1, object_key: u64, offset: i64,
 pub fn msan_memmove_bytes_v1(eng: MsanShadowEngineV1, src_obj: u64, src_off: i64, dst_obj: u64, dst_off: i64, len_bytes: i64):
     # Snapshot-buffered shadow transfer handles overlapping forward and backward moves identically across 4 KiB pages (S26).
     if src_off < 0 or dst_off < 0 or len_bytes <= 0:
+        return
+    if len_bytes > MSAN_I64_MAX_V1 - src_off or len_bytes > MSAN_I64_MAX_V1 - dst_off:
         return
     var snapshot: [MsanBitStateV1] = []
     var i: i64 = 0
@@ -139,7 +143,7 @@ pub fn msan_memmove_bytes_v1(eng: MsanShadowEngineV1, src_obj: u64, src_off: i64
         j = j + 1
 
 pub fn msan_check_range_defined_v1(eng: MsanShadowEngineV1, object_key: u64, offset: i64, len_bytes: i64) -> MsanBitStateV1:
-    if offset < 0 or len_bytes <= 0:
+    if offset < 0 or len_bytes <= 0 or len_bytes > MSAN_I64_MAX_V1 - offset:
         return MsanBitStateV1.UnknownHistory
     var saw_unknown = false
     var i: i64 = 0

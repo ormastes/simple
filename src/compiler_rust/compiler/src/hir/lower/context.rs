@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use simple_parser::ast::{Mutability, ReferenceCapability};
 
@@ -148,10 +148,28 @@ pub(super) struct FunctionContext {
     /// `it` bodies) never collide. Only fully resolved, non-conflicting,
     /// non-escaping candidates appear.
     pub inferred_lambda_sigs: HashMap<usize, TypeId>,
-    /// Local slots explicitly declared via immutable `val` `Let` bindings
-    /// (excluding function parameters and compiler-synthesized temporaries).
-    /// Used to reject mutating array methods like `.push()` in HIR (TODO #1002).
-    pub immutable_val_locals: std::collections::HashSet<usize>,
+    /// `val x = a.pop()` (also `first`, `last`) whose scope tests `x` for
+    /// presence: such a binding is `T?`. Keyed like `inferred_lambda_sigs`.
+    pub tested_accessor_lets: HashSet<usize>,
+    /// Locals of those bindings. A read is a checked `T`, except the reads of
+    /// `tested_accessor_reads` and a value written into a `T?` place.
+    pub tested_accessor_locals: HashSet<usize>,
+    /// The identifiers in the presence tests of those bindings, by address.
+    pub tested_accessor_reads: HashSet<usize>,
+    /// The `val` slots whose declaration has a value: a later assignment is an
+    /// error. `val x: T` without a value may be assigned.
+    pub initialized_val_locals: std::collections::HashSet<usize>,
+    /// True while lowering the function body's own tail block (or a trailing
+    /// `if`/`match` arm of it), where a final bare expression is the implicit
+    /// return value of the function.
+    pub in_tail_block: bool,
+    /// True when the enclosing function carries a GPU device-kernel attribute
+    /// (`@gpu`, `@gpu_kernel`, `@kernel`, `@cuda_kernel`, `@opencl_kernel`).
+    pub is_gpu_kernel: bool,
+    /// Unannotated local slots initialized from an erased-RuntimeValue extern
+    /// or thin wrapper (`rt_enum_payload`, `rt_tuple_get`, etc.). Their `i64`
+    /// type is a tagged runtime word, not a guaranteed scalar.
+    pub erased_runtime_value_locals: std::collections::HashSet<usize>,
 }
 
 impl FunctionContext {
@@ -189,7 +207,13 @@ impl FunctionContext {
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
-            immutable_val_locals: std::collections::HashSet::new(),
+            tested_accessor_lets: HashSet::new(),
+            tested_accessor_locals: HashSet::new(),
+            tested_accessor_reads: HashSet::new(),
+            initialized_val_locals: std::collections::HashSet::new(),
+            in_tail_block: false,
+            is_gpu_kernel: false,
+            erased_runtime_value_locals: std::collections::HashSet::new(),
         }
     }
 
@@ -228,7 +252,13 @@ impl FunctionContext {
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
-            immutable_val_locals: std::collections::HashSet::new(),
+            tested_accessor_lets: HashSet::new(),
+            tested_accessor_locals: HashSet::new(),
+            tested_accessor_reads: HashSet::new(),
+            initialized_val_locals: std::collections::HashSet::new(),
+            in_tail_block: false,
+            is_gpu_kernel: false,
+            erased_runtime_value_locals: std::collections::HashSet::new(),
         }
     }
 
@@ -306,6 +336,7 @@ impl FunctionContext {
             type_name_hint,
             trait_dispatch_owner: None,
             mutability,
+            borrowed_mut: false,
             inject,
             is_ghost,
         });

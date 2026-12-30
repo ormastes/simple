@@ -1,0 +1,254 @@
+# @req REQ-SSPEC-APP
+# @cover src/app/ui.web/server.spl 30%
+# @cover src/app/ui.web/ui_routes.spl 30%
+"""Shared window manager server serves multiple connections without leaking descriptors.
+
+Proves the closing criteria of shared_wm_server_answers_one_connection_at_a_time_2026-12-25:
+1. With an open WebSocket, a second client's GET / is answered immediately.
+2. A second WebSocket connects and exchanges frames concurrently with the first.
+3. Origin checks and login rate limits remain enforced across connections.
+4. Open file descriptor count is identical before and after 100 HTTP requests,
+   and drops when open WebSockets disconnect."""
+
+use std.spec
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.io_runtime.{dir_list_or_empty, file_delete, getpid, read_file}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_is_running, process_kill, process_spawn_session}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use ui_web_login_fixture.{request_text, ws_request, cookie_of, json_text}
+
+val WAIT_MS = 15000
+val HELLO = r"""{"t":"hello","v":1,"s":null,"payload":{"protocol_version":1,"client_caps":0}}"""
+
+class MultiConnServer:
+    port: text
+    pid: i64
+    log: text
+    grant: text
+    cookie: text
+    token: text
+
+    fn request(method: text, path: text, extra: text, body: text) -> text:
+        request_text(method, path, extra, body).replace(":18999", ":{self.port}")
+
+    fn origin() -> text:
+        "Origin: http://127.0.0.1:{self.port}\r\n"
+
+    fn login(extra: text, body: text) -> text:
+        mc_answer_of(self.port, self.request("POST", "/ui/login", "{self.origin()}{extra}", body)).text()
+
+    fn upgrade(origin: text, protocols: text) -> text:
+        ws_request("{origin}Cookie: {self.cookie}\r\nSec-WebSocket-Protocol: {protocols}\r\n").replace(":18999", ":{self.port}")
+
+class McAnswer:
+    head: text
+    body: [u8]
+    length: i64
+
+    fn body_text() -> text:
+        bytes_to_text_checked(self.body) ?? "(not UTF-8)"
+
+    fn text() -> text:
+        "{self.head}\r\n\r\n{self.body_text()}"
+
+val mc_server = MultiConnServer(port: "", pid: 0, log: "", grant: "", cookie: "", token: "")
+
+fn mc_free_port() -> text:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val address = listener.local_addr().unwrap()
+    val _closed = listener.close()
+    address.split(":")[1]
+
+fn mc_simple_binary() -> text:
+    for name in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
+        val configured = env_get(name) ?? ""
+        if configured != "": return configured
+    "/proc/{getpid()}/exe"
+
+fn mc_head_end(bytes: [u8]) -> i64:
+    var i = 0
+    while i + 3 < bytes.len():
+        if bytes[i] == 13u8 and bytes[i + 1] == 10u8 and bytes[i + 2] == 13u8 and bytes[i + 3] == 10u8:
+            return i
+        i = i + 1
+    -1
+
+fn mc_content_length(head: text) -> i64:
+    for line in head.split("\r\n"):
+        if line.lower().starts_with("content-length:"):
+            return line.slice(15, line.byte_len()).trim().to_int() ?? -1
+    -1
+
+fn mc_answer_of(port: text, request: text) -> McAnswer:
+    val client = TcpStream.connect("127.0.0.1:{port}").unwrap()
+    val _timed = client.set_read_timeout_status(WAIT_MS)
+    val _sent = client.write_text(request)
+    var bytes: [u8] = []
+    var end = -1
+    var head = ""
+    var length = -1
+    var reading = true
+    while reading:
+        match client.read(65536):
+            Err(_): reading = false
+            Ok(chunk):
+                if chunk.len() == 0: reading = false
+                for b in chunk: bytes.push(b)
+                if end < 0:
+                    end = mc_head_end(bytes)
+                    if end >= 0:
+                        head = bytes_to_text_checked(bytes.slice(0, end)) ?? ""
+                        length = mc_content_length(head)
+                if end >= 0 and bytes.len() >= end + 4 + length: reading = false
+    val _closed = client.close()
+    if end < 0: return McAnswer(head: "no answer", body: [], length: -1)
+    McAnswer(head: head, body: bytes.slice(end + 4, bytes.len()), length: length)
+
+fn mc_send_frame(client: TcpStream, message: text) -> bool:
+    val payload = message.bytes()
+    var frame: [u8] = [129u8, (128 + payload.len()) as u8, 0u8, 0u8, 0u8, 0u8]
+    for b in payload: frame.push(b)
+    client.write_all(frame).is_ok()
+
+fn mc_read_until(client: TcpStream, mark: text) -> text:
+    var seen = ""
+    while not seen.contains(mark):
+        match client.read(65536):
+            Err(_): return "{seen} (no {mark})"
+            Ok(chunk):
+                if chunk.len() == 0: return "{seen} (closed before {mark})"
+                var ascii: [u8] = []
+                for b in chunk: ascii.push(if b < 128u8: b else: 63u8)
+                seen = seen + (bytes_to_text_checked(ascii) ?? "?")
+    seen
+
+fn mc_open_ws() -> TcpStream:
+    val client = TcpStream.connect("127.0.0.1:{mc_server.port}").unwrap()
+    val _timed = client.set_read_timeout_status(WAIT_MS)
+    val _sent = client.write_text(mc_server.upgrade(mc_server.origin(), "simple-ui, bearer.{mc_server.token}"))
+    val opened = mc_read_until(client, "\"snapshot\"")
+    expect(opened).to_start_with("HTTP/1.1 101")
+    expect(opened).to_contain("Sec-WebSocket-Protocol: simple-ui\r\n")
+    client
+
+fn mc_fd_count(pid: i64) -> i64:
+    dir_list_or_empty("/proc/{pid}/fd").len()
+
+describe "the shared window manager server serves concurrent connections":
+    it "starts and authenticates a browser session":
+        mc_server.port = mc_free_port()
+        mc_server.log = "/tmp/simple_ui_web_shared_wm_multiconn_{mc_server.port}.log"
+        mc_server.pid = process_spawn_session("sh", ["-c", "ulimit -t 900; exec env SIMPLE_LIB=src SIMPLE_EXECUTION_MODE=interpret SIMPLE_UI_WEB_SHARED_WM=1 SIMPLE_UI_WEB_PORT={mc_server.port} SIMPLE_UI_WEB_ALLOWED_ORIGINS= SIMPLE_UI_WEB_TOKEN_SECRET=spec-secret-0123456789abcdef \"$0\" run src/app/ui/backend_entry_web.spl > {mc_server.log} 2>&1", mc_simple_binary()]).unwrap()
+        expect(mc_server.pid > 0).to_equal(true)
+        var printed = ""
+        var tries = 0
+        while tries < 600 and not printed.contains("Press Ctrl+C") and not printed.contains("\nerror"):
+            sleep_ms(200)
+            printed = read_file(mc_server.log)
+            tries = tries + 1
+        val url = "http://127.0.0.1:{mc_server.port}/#login="
+        val at = printed.index_of(url)
+        if at < 0:
+            expect("no start URL: {printed}").to_equal("")
+        mc_server.grant = printed.slice(at + url.byte_len(), printed.byte_len()).split(" ")[0]
+        val grant_body = "{" + "\"capability_grant\":\"{mc_server.grant}\"" + "}"
+        val login = mc_server.login("", grant_body)
+        expect(login).to_start_with("HTTP/1.1 200")
+        mc_server.cookie = cookie_of(login)
+        val token_login = mc_server.login("Cookie: {mc_server.cookie}\r\n", "{}")
+        expect(token_login).to_start_with("HTTP/1.1 200")
+        mc_server.token = json_text(token_login, "token").replace("%", "%25").replace(":", "%3A").replace("/", "%2F")
+        expect(mc_server.token != "").to_equal(true)
+
+    it "answers GET / and a second WebSocket while the first WebSocket stays open":
+        val ws1 = mc_open_ws()
+        val page = mc_answer_of(mc_server.port, mc_server.request("GET", "/", "Cookie: {mc_server.cookie}\r\n", ""))
+        expect(page.head).to_start_with("HTTP/1.1 200")
+        expect(page.length).to_equal(page.body.len())
+        expect(page.body_text()).to_end_with("</script>\n</body>\n</html>")
+
+        val ws2 = mc_open_ws()
+        expect(mc_send_frame(ws1, HELLO)).to_equal(true)
+        expect(mc_read_until(ws1, "window_gesture")).to_contain("\"capabilities\"")
+        expect(mc_send_frame(ws2, HELLO)).to_equal(true)
+        expect(mc_read_until(ws2, "window_gesture")).to_contain("\"capabilities\"")
+
+        val _c1 = ws1.close()
+        val _c2 = ws2.close()
+
+    it "keeps origin checks and login rate limits in force while a WebSocket is open":
+        val ws1 = mc_open_ws()
+        expect(mc_answer_of(mc_server.port, mc_server.request("GET", "/", "", "")).head).to_start_with("HTTP/1.1 403")
+        expect(mc_answer_of(mc_server.port, mc_server.upgrade("Origin: http://evil.example\r\n", "simple-ui, bearer.{mc_server.token}")).head).to_start_with("HTTP/1.1 403")
+
+        var rate_limited = false
+        for i in 0..25:
+            val bad_body = "{" + "\"capability_grant\":\"wrong-grant-{i}\"" + "}"
+            val ans = mc_server.login("", bad_body)
+            if ans.starts_with("HTTP/1.1 429") and ans.contains("login_rate_limited"):
+                rate_limited = true
+                break
+            expect(ans).to_start_with("HTTP/1.1 403")
+        expect(rate_limited).to_equal(true)
+
+        val _c1 = ws1.close()
+        sleep_ms(100)
+
+    it "keeps the open descriptor count steady across 100 requests and reclaims closed WebSockets":
+        val fd_baseline = mc_fd_count(mc_server.pid)
+        expect(fd_baseline > 0).to_equal(true)
+        val ws1 = mc_open_ws()
+        var fd_with_one_ws = mc_fd_count(mc_server.pid)
+        var open_tries = 0
+        while open_tries < 40 and fd_with_one_ws != fd_baseline + 1:
+            sleep_ms(50)
+            fd_with_one_ws = mc_fd_count(mc_server.pid)
+            open_tries = open_tries + 1
+        expect(fd_with_one_ws).to_equal(fd_baseline + 1)
+
+        for i in 0..100:
+            val req = if i == 0 or i == 50:
+                mc_server.request("GET", "/", "Cookie: {mc_server.cookie}\r\n", "")
+            elif i % 3 == 0:
+                mc_server.request("GET", "/retained_renderer.js", "Cookie: {mc_server.cookie}\r\n", "")
+            elif i % 3 == 1:
+                mc_server.request("GET", "/ui/does-not-exist", "Cookie: {mc_server.cookie}\r\n", "")
+            else:
+                mc_server.request("GET", "/", "", "")
+            val ans = mc_answer_of(mc_server.port, req)
+            val expected_prefix = if i == 0 or i == 50 or i % 3 == 0:
+                "HTTP/1.1 200"
+            elif i % 3 == 1:
+                "HTTP/1.1 404"
+            else:
+                "HTTP/1.1 403"
+            expect(ans.head).to_start_with(expected_prefix)
+
+        sleep_ms(100)
+        val fd_after_100 = mc_fd_count(mc_server.pid)
+        expect(fd_after_100).to_equal(fd_with_one_ws)
+
+        val _c1 = ws1.close()
+        var fd_after_close = fd_after_100
+        var wait_tries = 0
+        while wait_tries < 40 and fd_after_close >= fd_with_one_ws:
+            sleep_ms(50)
+            fd_after_close = mc_fd_count(mc_server.pid)
+            wait_tries = wait_tries + 1
+        expect(fd_after_close).to_equal(fd_with_one_ws - 1)
+
+    it "ends cleanly with its process":
+        val ran = process_is_running(mc_server.pid)
+        val killed = process_kill(mc_server.pid)
+        val _deleted = file_delete(mc_server.log)
+        var open = true
+        var tries = 0
+        while open and tries < 50:
+            sleep_ms(100)
+            open = process_is_running(mc_server.pid) or TcpStream.connect("127.0.0.1:{mc_server.port}").is_ok()
+            tries = tries + 1
+        expect(ran).to_equal(true)
+        expect(killed).to_equal(true)
+        expect(open).to_equal(false)

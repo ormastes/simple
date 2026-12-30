@@ -135,10 +135,14 @@ pub fn hamt_get<K, V>(node: HamtNode<K, V>?, key: K, hash: i64, shift: i64) -> V
                 return v
             return None
         case Branch(bitmap, children):
+            if shift < 0 or shift >= (HAMT_MAX_DEPTH * HAMT_BITS):
+                return None
             val bit = hamt_bit_pos(hash, shift)
             if (bitmap & bit) == 0:
                 return None
             val idx = hamt_index(bitmap, bit)
+            if idx < 0 or idx >= children.len():
+                return None
             return hamt_get(children[idx], key, hash, shift + HAMT_BITS)
         case Collision(h, entries):
             for pair in entries:
@@ -156,27 +160,32 @@ pub fn hamt_set<K, V>(node: HamtNode<K, V>?, key: K, value: V, hash: i64, shift:
         case Leaf(existing_hash, existing_key, existing_value):
             if existing_key == key:
                 if existing_value == value:
-                    return node
+                    return node.unwrap()
                 return hamt_leaf(hash, key, value)
             if existing_hash == hash:
                 return HamtNode.Collision(hash: hash, entries: [(existing_key, existing_value), (key, value)])
             return hamt_create_branch(existing_key, existing_value, existing_hash, key, value, hash, shift)
         case Branch(bitmap, children):
+            if shift < 0 or shift >= (HAMT_MAX_DEPTH * HAMT_BITS):
+                return node.unwrap()
             val bit = hamt_bit_pos(hash, shift)
             val idx = hamt_index(bitmap, bit)
             if (bitmap & bit) == 0:
                 val new_leaf = hamt_leaf(hash, key, value)
                 val new_bitmap = (bitmap | bit) & HAMT_BITMAP_MASK
                 return HamtNode.Branch(bitmap: new_bitmap, children: hamt_array_insert(children, idx, new_leaf))
+            if idx < 0 or idx >= children.len():
+                return node.unwrap()
             val child = children[idx]
             val new_child = hamt_set(child, key, value, hash, shift + HAMT_BITS)
             if new_child == child:
-                return node
+                return node.unwrap()
             return HamtNode.Branch(bitmap: bitmap, children: hamt_array_replace(children, idx, new_child))
         case Collision(col_hash, entries):
+            val cur = node.unwrap()
             if col_hash == hash:
-                return hamt_collision_set(col_hash, entries, key, value, node)
-            val new_branch = hamt_promote_collision(node, col_hash, shift)
+                return hamt_collision_set(col_hash, entries, key, value, cur)
+            val new_branch = hamt_promote_collision(cur, col_hash, shift)
             return hamt_set(new_branch, key, value, hash, shift)
 
 # Remove a key from the HAMT.
@@ -197,14 +206,16 @@ fn _hamt_remove_raw<K, V>(node: HamtNode<K, V>?, key: K, hash: i64, shift: i64) 
                 return None
             return node
         case Branch(bitmap, children):
+            if shift < 0 or shift >= (HAMT_MAX_DEPTH * HAMT_BITS):
+                return node
             val bit = hamt_bit_pos(hash, shift)
             if (bitmap & bit) == 0:
                 return node
             val idx = hamt_index(bitmap, bit)
+            if idx < 0 or idx >= children.len():
+                return node
             val child = children[idx]
             val new_child = _hamt_remove_raw(child, key, hash, shift + HAMT_BITS)
-            if new_child == child:
-                return node
             if new_child == None:
                 val new_bitmap = (bitmap ^ bit) & HAMT_BITMAP_MASK
                 if new_bitmap == 0:
@@ -217,15 +228,18 @@ fn _hamt_remove_raw<K, V>(node: HamtNode<K, V>?, key: K, hash: i64, shift: i64) 
                     if sole_tag == HAMT_COLLISION:
                         return sole
                 return HamtNode.Branch(bitmap: new_bitmap, children: hamt_array_remove(children, idx))
+            val next_child = new_child.unwrap()
+            if next_child == child:
+                return node
             if children.len() == 1:
-                val child_tag = hamt_node_tag(new_child)
+                val child_tag = hamt_node_tag(next_child)
                 if child_tag == HAMT_LEAF:
-                    return new_child
+                    return next_child
                 if child_tag == HAMT_COLLISION:
-                    return new_child
-            return HamtNode.Branch(bitmap: bitmap, children: hamt_array_replace(children, idx, new_child))
+                    return next_child
+            return HamtNode.Branch(bitmap: bitmap, children: hamt_array_replace(children, idx, next_child))
         case Collision(col_hash, entries):
-            return hamt_collision_remove(col_hash, entries, key, node)
+            return hamt_collision_remove(col_hash, entries, key, node.unwrap())
 
 # ============================================================================
 # Internal Helpers
@@ -268,7 +282,7 @@ fn hamt_collision_remove<K, V>(col_hash: i64, entries: [(K, V)], key: K, node: H
 # Create a branch node from two leaf entries that have different hashes.
 # Recursively descends if both entries map to the same 5-bit slot.
 fn hamt_create_branch<K, V>(key1: K, value1: V, hash1: i64, key2: K, value2: V, hash2: i64, shift: i64) -> HamtNode<K, V>:
-    if shift >= (HAMT_MAX_DEPTH * HAMT_BITS):
+    if shift < 0 or shift >= (HAMT_MAX_DEPTH * HAMT_BITS):
         return HamtNode.Collision(hash: hash1, entries: [(key1, value1), (key2, value2)])
 
     val mask1 = hamt_mask(hash1, shift)

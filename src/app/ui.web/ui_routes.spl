@@ -14,12 +14,14 @@ use nogc_sync_mut.ui.session.{UISession}
 use app.ui.web.origin_guard.{OriginGuard, AuthError}
 use app.ui.web.session_token.{verify, load_secret, random_hex}
 use app.ui.web.auth_params.{UI_WEB_MAX_AUTH_JSON_BYTES, ui_web_extract_bearer, ui_web_query_param, ui_web_percent_decode_query_component, ui_web_ws_response_protocol, ui_web_auth_json_field, ui_web_ws_frame_payload_allowed, ui_web_json_security_headers}
-use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept, send_ws_text}
+use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept, send_ws_text, escape_json_string}
 use app.ui.web.async_ws.{extract_field}
 use app.ui.web.web_runtime_adapter.{WebRuntimeAdapter}
-use app.ui.web.wm_bridge.{WmBridge}
+use app.ui.web.wm_bridge.{WmBridge, HostWmPointerEvent, HostWmPointerLane, host_wm_pointer_lane_admit, host_wm_pointer_lane_mark_delivered, host_wm_pointer_lane_report_denied, host_wm_pointer_lane_mark_ok}
 use app.ui.web.bounded_channel.{BoundedChannel}
 use app.ui.web.wire.{make_wire_frame}
+use app.ui.web.wm_gesture_route.{WmGestureEvent, WmGestureLane, wm_gesture_handle_event}
+use common.ui.window_scene.{SharedWmRect}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_is_enabled, host_taskbar_runtime_take_client_frames}
 
 extern fn rt_time_ms() -> i64
@@ -73,7 +75,7 @@ fn ui_web_request_authorized(headers: text, path: text, guard: OriginGuard, secr
     return ui_web_authorization_status(headers, path, guard, secret, now_ms) == "ok"
 
 fn ui_web_resume_body_status(body: text) -> text:
-    if body.len() > UI_WEB_MAX_AUTH_JSON_BYTES:
+    if body.byte_len() > UI_WEB_MAX_AUTH_JSON_BYTES:
         return "body_too_large"
     val session_id = ui_web_auth_json_field(body, "session_id")
     val rev_str = ui_web_auth_json_field(body, "snapshot_revision")
@@ -89,47 +91,121 @@ fn ui_web_resume_body_status(body: text) -> text:
 export ui_web_authorization_status
 export ui_web_request_authorized
 export ui_web_resume_body_status
+export UiWsConnection
+export ui_ws_open
 
 # =========================================================================
 # /ui/ws — WebSocket upgrade + adapter loop
 # =========================================================================
 
-fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISession, guard: OriginGuard, secret: text):
-    """Gate origin + bearer, complete WS handshake, then run adapter read loop."""
+class UiWsConnection:
+    stream: ConnStream
+    session_id: text
+    session: UISession
+    out_channel: BoundedChannel<text>
+    adapter: WebRuntimeAdapter
+    host_wm_lane: HostWmPointerLane
+    gesture_lane: WmGestureLane
+    tcp_fd: i64
+
+    me arm_frame_timeout(ms: i64):
+        if val Some(tcp) = self.stream.tcp_stream:
+            tcp.set_read_deadline(ms)
+            val _ = tcp.set_read_timeout_status(ms)
+
+    me clear_frame_timeout():
+        if val Some(tcp) = self.stream.tcp_stream:
+            tcp.wait_for_messages()
+
+    me handle_one_frame() -> bool:
+        val raw_frame = _read_ws_frame_conn(self.stream)
+        if raw_frame.is_none():
+            return false
+        val frame = raw_frame.unwrap()
+        val msg_type = extract_field(frame, "t")
+        match msg_type:
+            "hello":
+                val caps_payload = "{\"granted\": [\"window_gesture\"]}"
+                val caps_frame = make_wire_frame("capabilities", self.session_id, "null", caps_payload)
+                val _ = send_ws_text(self.stream, caps_frame)
+            "open_session":
+                self.adapter.send_snapshot()
+            "resume_session":
+                val rev_str = extract_field(frame, "snapshot_revision")
+                val seq_str = extract_field(frame, "last_sequence")
+                val rev: u64 = if rev_str == "": 0 else: _parse_u64(rev_str)
+                val seq: i64 = if seq_str == "": 0 else: (seq_str.parse_i64() ?? 0)
+                self.adapter.on_resume(rev, seq)
+            "ack":
+                val seq_str = extract_field(frame, "last_applied_sequence")
+                val seq: i64 = if seq_str == "": 0 else: (seq_str.parse_i64() ?? 0)
+                self.adapter.on_ack(seq)
+            "input_event":
+                _handle_input_event(frame, self.session, self.session_id, self.out_channel)
+            "host_wm_pointer":
+                _handle_host_wm_pointer(frame, self.session, self.session_id, self.out_channel, self.host_wm_lane)
+            "window_cmd":
+                _handle_window_cmd(frame, self.session, self.session_id, self.out_channel)
+            "window_gesture":
+                _handle_window_gesture(frame, self.session, self.session_id, self.out_channel, self.gesture_lane)
+            "ping":
+                val nonce = extract_field(frame, "nonce")
+                val pong_payload = "{\"nonce\": \"{escape_json_string(nonce)}\"}"
+                val pong_frame = make_wire_frame("pong", self.session_id, "null", pong_payload)
+                val _ = send_ws_text(self.stream, pong_frame)
+            _:
+                pass_do_nothing("unknown client frame type is ignored")
+
+        # Emit any pending patches
+        self.adapter.emit_patches()
+        _flush_out(self.stream, self.out_channel)
+        self.stream.is_open()
+
+    me push_updates() -> bool:
+        """Emit pending session snapshots/patches to this WebSocket client."""
+        self.adapter.emit_patches()
+        _flush_out(self.stream, self.out_channel)
+        self.stream.is_open()
+
+    me close():
+        self.stream.close()
+
+fn ui_ws_open(stream: ConnStream, path: text, headers: text, session: UISession, guard: OriginGuard, secret: text) -> UiWsConnection?:
+    """Gate origin + bearer, complete WS handshake, send initial snapshot, and return the live connection."""
     # Security gate: origin check
     var origin = ""
     match guard.check(headers):
         Err(_):
             stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-            return
+            return None
         Ok(o): origin = o
 
     # Security gate: bearer token
     val bearer = _extract_bearer(headers, path)
     if bearer == "":
         stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-        return
+        return None
     val now = ui_routes_time_ms()
     val tok_result = verify(bearer, origin, secret, now)
     var grant_id = ""
     match tok_result:
         Err(_):
             stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-            return
+            return None
         Ok(tok): grant_id = tok.grant_id
 
     # Session id must come from the CSPRNG; fail closed before upgrading.
     val session_id_opt = random_hex(16)
     if session_id_opt.is_none():
         stream.write_all("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
-        return
+        return None
     val session_id: text = session_id_opt ?? ""
 
     # Complete WebSocket handshake
     val key = extract_ws_key(headers)
     if key == "":
         stream.write_all("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-        return
+        return None
     val accept = compute_ws_accept(key)
     var ws_response = "HTTP/1.1 101 Switching Protocols\r\n"
     ws_response = "{ws_response}Upgrade: websocket\r\n"
@@ -140,55 +216,45 @@ fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISe
         ws_response = "{ws_response}Sec-WebSocket-Protocol: {protocol}\r\n"
     ws_response = "{ws_response}\r\n"
     stream.write_all(ws_response)
+    if not stream.is_open():
+        return None
 
     # Build adapter
     var out_channel: BoundedChannel<text> = BoundedChannel.new(256)
     var adapter = WebRuntimeAdapter.new(session_id, session, grant_id, out_channel)
+    # Per-connection host WM pointer lane: hover coalescing + denial streaks.
+    var host_wm_lane = HostWmPointerLane.new()
 
     # Send initial snapshot
     adapter.send_snapshot()
     _flush_out(stream, out_channel)
+    if not stream.is_open():
+        return None
 
-    # Read loop
-    loop:
-        val frame = _read_ws_frame_conn(stream)
-        if frame.is_none():
-            break
-        val msg_type = extract_field(frame, "t")
-        match msg_type:
-            "hello":
-                val caps_payload = "{\"granted\": []}"
-                val caps_frame = make_wire_frame("capabilities", session_id, "null", caps_payload)
-                send_ws_text(stream, caps_frame)
-            "open_session":
-                adapter.send_snapshot()
-            "resume_session":
-                val rev_str = extract_field(frame, "snapshot_revision")
-                val seq_str = extract_field(frame, "last_sequence")
-                val rev: u64 = if rev_str == "": 0 else: _parse_u64(rev_str)
-                val seq: i64 = if seq_str == "": 0 else: seq_str.parse_i64()
-                adapter.on_resume(rev, seq)
-            "ack":
-                val seq_str = extract_field(frame, "last_applied_sequence")
-                val seq: i64 = if seq_str == "": 0 else: seq_str.parse_i64()
-                adapter.on_ack(seq)
-            "input_event":
-                _handle_input_event(frame, session, session_id, out_channel)
-            "host_wm_pointer":
-                _handle_host_wm_pointer(frame, session, session_id, out_channel)
-            "window_cmd":
-                _handle_window_cmd(frame, session, session_id, out_channel)
-            "ping":
-                val nonce = extract_field(frame, "nonce")
-                val pong_payload = "{\"nonce\": \"{nonce}\"}"
-                val pong_frame = make_wire_frame("pong", session_id, "null", pong_payload)
-                send_ws_text(stream, pong_frame)
-            _:
-                pass_do_nothing("unknown client frame type is ignored")
+    # Per-connection window drag / resize gesture.
+    var gesture_lane = WmGestureLane.new()
 
-        # Emit any pending patches
-        adapter.emit_patches()
-        _flush_out(stream, out_channel)
+    var tcp_fd: i64 = -1
+    if val Some(tcp) = stream.tcp_stream:
+        tcp.wait_for_messages()
+        tcp_fd = tcp.fd
+
+    Some(UiWsConnection(
+        stream: stream,
+        session_id: session_id,
+        session: session,
+        out_channel: out_channel,
+        adapter: adapter,
+        host_wm_lane: host_wm_lane,
+        gesture_lane: gesture_lane,
+        tcp_fd: tcp_fd
+    ))
+
+fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISession, guard: OriginGuard, secret: text):
+    """Gate origin + bearer, complete WS handshake, then run adapter read loop."""
+    if val Some(conn) = ui_ws_open(stream, path, headers, session, guard, secret):
+        while conn.handle_one_frame():
+            pass_do_nothing("continue reading WebSocket frames")
 
 fn _flush_out(stream: ConnStream, ch: BoundedChannel<text>):
     """Drain the adapter's output channel and send all frames."""
@@ -196,7 +262,8 @@ fn _flush_out(stream: ConnStream, ch: BoundedChannel<text>):
         val item = ch.try_recv()
         if item.is_none():
             break
-        send_ws_text(stream, item as text)
+        if not send_ws_text(stream, item.unwrap()):
+            break
 
 fn _handle_input_event(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>):
     val surface_id = extract_field(frame, "surface_id")
@@ -219,6 +286,37 @@ fn _handle_input_event(frame: text, session: UISession, session_id: text, out_ch
         Ok(_):
             pass_do_nothing("input event dispatched; patches flush below")
 
+pub fn _handle_window_gesture(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>, mut lane: WmGestureLane):
+    """One raw window_gesture frame; replies with the geometry to paint."""
+    val payload = _extract_object(frame, "payload")
+    val raw_zone = _json_field(payload, "zone")
+    val zone = if raw_zone != "": raw_zone else: _json_field(payload, "arrange_mode")
+    val event = WmGestureEvent(
+        kind: _json_field(payload, "kind"),
+        gesture: _json_i32(payload, "gesture"),
+        window_id: _json_field(payload, "window_id_hint"),
+        source: _json_field(payload, "source"),
+        direction: _json_field(payload, "direction"),
+        zone: zone,
+        x: _json_i32(payload, "x"),
+        y: _json_i32(payload, "y"),
+        buttons: _reported_buttons(_json_field(payload, "buttons")),
+        window: SharedWmRect(x: _json_i32(payload, "win_x"), y: _json_i32(payload, "win_y"), width: _json_i32(payload, "win_w"), height: _json_i32(payload, "win_h")),
+        desktop_w: _json_i32(payload, "width"),
+        desktop_h: _json_i32(payload, "height")
+    )
+    val reply = wm_gesture_handle_event(WmBridge.new(session), lane, event)
+    if reply.error != "":
+        _send_error(out_ch, session_id, reply.error, "window gesture refused")
+    if reply.payload != "":
+        out_ch.send(make_wire_frame("window_geometry", session_id, "null", reply.payload))
+    for extra_payload in reply.extra_payloads:
+        if extra_payload != "":
+            out_ch.send(make_wire_frame("window_geometry", session_id, "null", extra_payload))
+    if reply.committed and host_taskbar_runtime_is_enabled():
+        for client_frame in host_taskbar_runtime_take_client_frames(session_id):
+            out_ch.send(client_frame)
+
 fn _handle_window_cmd(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>):
     var cmd_kind = extract_field(frame, "cmd_type")
     if cmd_kind == "":
@@ -237,7 +335,23 @@ fn _handle_window_cmd(frame: text, session: UISession, session_id: text, out_ch:
                 for client_frame in host_taskbar_runtime_take_client_frames(session_id):
                     out_ch.send(client_frame)
 
-fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>):
+fn _reported_buttons(raw: text) -> i32:
+    """MouseEvent.buttons bitmask, or -1 (not reported) for a missing, null or
+    otherwise malformed value: only a real 0 may say that no button is held."""
+    val n = raw.byte_len()
+    if n < 1 or n > 3:
+        return -1
+    var mask: i32 = 0
+    for i in 0..n:
+        val b = raw.byte_at(i)
+        if b < 48u8 or b > 57u8:
+            return -1
+        mask = mask * 10 + (b as i32) - 48
+    mask
+
+pub fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>, mut lane: HostWmPointerLane):
+    """One raw host_wm_pointer frame from wm.js. The lane holds this
+    connection's pointer state; the bridge pairs releases with presses."""
     val payload = _extract_object(frame, "payload")
     val x = _json_field(payload, "x")
     val y = _json_field(payload, "y")
@@ -247,25 +361,35 @@ fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text, ou
     val kind = _json_field(payload, "kind")
     val delta_x = _json_field(payload, "delta_x")
     val delta_y = _json_field(payload, "delta_y")
-    val bridge = WmBridge.new(session)
-    val result = bridge.handle_host_wm_pointer_event(
-        if x == "": 0 else: x.parse_i32(),
-        if y == "": 0 else: y.parse_i32(),
-        if button == "": "left" else: button,
-        if kind == "": "down" else: kind,
-        if width == "": 1280 else: width.parse_i32(),
-        if height == "": 720 else: height.parse_i32(),
-        if delta_x == "": 0 else: delta_x.parse_i32(),
-        if delta_y == "": 0 else: delta_y.parse_i32()
+    val buttons = _json_field(payload, "buttons")
+    val event = HostWmPointerEvent(
+        x: if x == "": 0 else: (x.parse_i32() ?? 0),
+        y: if y == "": 0 else: (y.parse_i32() ?? 0),
+        width: if width == "": 1280 else: (width.parse_i32() ?? 1280),
+        height: if height == "": 720 else: (height.parse_i32() ?? 720),
+        button: if button == "": "left" else: button,
+        kind: if kind == "": "down" else: kind,
+        delta_x: if delta_x == "": 0 else: (delta_x.parse_i32() ?? 0),
+        delta_y: if delta_y == "": 0 else: (delta_y.parse_i32() ?? 0),
+        buttons: _reported_buttons(buttons)
     )
-    match result:
-        Err(_):
-            _send_error(out_ch, session_id, "CAP_DENIED", "host WM pointer command denied")
-        Ok(marker):
-            out_ch.send(make_wire_frame("host_wm_loop_step", session_id, "null", "{\"marker\":\"{marker}\"}"))
-            if host_taskbar_runtime_is_enabled():
-                for client_frame in host_taskbar_runtime_take_client_frames(session_id):
-                    out_ch.send(client_frame)
+    for ev in host_wm_pointer_lane_admit(lane, event):
+        val bridge = WmBridge.for_lane(session, lane)
+        val result = bridge.handle_host_wm_pointer_event(ev.x, ev.y, ev.button, ev.kind, ev.width, ev.height, ev.delta_x, ev.delta_y)
+        match result:
+            Err(_):
+                # Host WM loop disabled: one CAP_DENIED per denial streak.
+                if host_wm_pointer_lane_report_denied(lane):
+                    _send_error(out_ch, session_id, "CAP_DENIED", "host WM pointer command denied")
+            Ok(marker):
+                host_wm_pointer_lane_mark_ok(lane)
+                # A hover during a held chrome press was swallowed, not delivered.
+                if lane.press_origin != "chrome":
+                    host_wm_pointer_lane_mark_delivered(lane, ev)
+                out_ch.send(make_wire_frame("host_wm_loop_step", session_id, "null", "{\"marker\":\"{escape_json_string(marker)}\"}"))
+                if host_taskbar_runtime_is_enabled():
+                    for client_frame in host_taskbar_runtime_take_client_frames(session_id):
+                        out_ch.send(client_frame)
 
 # =========================================================================
 # /ui/resume — HTTP POST resume
@@ -289,9 +413,6 @@ fn _handle_resume_route(stream: ConnStream, path: text, headers: text, body: tex
             return
         Ok(_):
             pass_do_nothing("resume bearer verified; request handling continues")
-    val session_id = ui_web_auth_json_field(body, "session_id")
-    val rev_str = ui_web_auth_json_field(body, "snapshot_revision")
-    val seq_str = ui_web_auth_json_field(body, "last_sequence")
     val resume_status = ui_web_resume_body_status(body)
     if resume_status == "body_too_large":
         val too_large = "{\"error\": \"request_body_too_large\"}"
@@ -301,9 +422,12 @@ fn _handle_resume_route(stream: ConnStream, path: text, headers: text, body: tex
         val bad = "{\"error\": \"invalid_resume_body\"}"
         stream.write_all(_ui_json_response(400, bad))
         return
+    val session_id = ui_web_auth_json_field(body, "session_id")
+    val rev_str = ui_web_auth_json_field(body, "snapshot_revision")
+    val seq_str = ui_web_auth_json_field(body, "last_sequence")
     val rev: u64 = if rev_str == "": 0 else: _parse_u64(rev_str)
-    val seq: i64 = if seq_str == "": 0 else: seq_str.parse_i64()
-    val resp_json = "{\"session_id\": \"{session_id}\", \"snapshot_revision\": {rev}, \"last_sequence\": {seq}}"
+    val seq: i64 = if seq_str == "": 0 else: (seq_str.parse_i64() ?? 0)
+    val resp_json = "{\"session_id\": \"{escape_json_string(session_id)}\", \"snapshot_revision\": {rev}, \"last_sequence\": {seq}}"
     stream.write_all(_ui_json_response(200, resp_json))
 
 # =========================================================================
@@ -320,7 +444,7 @@ fn _ui_json_response(status: i32, body: text) -> text:
     var resp = "HTTP/1.1 {status} {status_text}\r\n"
     resp = "{resp}Content-Type: application/json\r\n"
     resp = "{resp}{ui_web_json_security_headers(\"application/json\")}"
-    resp = "{resp}Content-Length: {body.len()}\r\n"
+    resp = "{resp}Content-Length: {body.byte_len()}\r\n"
     resp = "{resp}Connection: close\r\n"
     resp = "{resp}\r\n"
     return "{resp}{body}"
@@ -349,18 +473,23 @@ fn _read_ws_frame_conn(stream: ConnStream) -> text?:
                 return nil
 
             val opcode = byte0 & 0x0F
-            # 0x8 = connection close, 0x9 = ping, 0xA = pong
-            if opcode == 0x8:
-                return nil
+            # 0x1 = text frame; reject close (0x8) and unexpected control/binary opcodes
+            if opcode != 0x1:
+                return None
 
             val masked = (byte1 & 0x80) != 0
+            # RFC 6455 section 5.1: client-to-server frames MUST be masked
+            if not masked:
+                return None
             var payload_len: i64 = (byte1 & 0x7F) as i64
 
             if payload_len == 126:
                 match stream.read_bytes(2):
                     Err(_):
-                        return nil
+                        return None
                     Ok(ext):
+                        if ext.len() != 2:
+                            return None
                         var b0: u8 = 0
                         var b1: u8 = 0
                         var idx = 0
@@ -372,31 +501,37 @@ fn _read_ws_frame_conn(stream: ConnStream) -> text?:
             elif payload_len == 127:
                 match stream.read_bytes(8):
                     Err(_):
-                        return nil
+                        return None
                     Ok(ext):
+                        if ext.len() != 8:
+                            return None
                         var acc: i64 = 0
+                        var ei = 0
                         for b in ext:
+                            if ei < 4 and b != 0u8:
+                                return None
                             acc = acc * 256 + (b as i64)
+                            ei = ei + 1
                         payload_len = acc
             if not ui_web_ws_frame_payload_allowed(payload_len):
-                return nil
+                return None
 
             var mask_key: [u8] = []
             if masked:
                 match stream.read_bytes(4):
                     Err(_):
-                        return nil
+                        return None
                     Ok(mk):
+                        if mk.len() != 4:
+                            return None
                         mask_key = mk
 
             match stream.read_bytes(payload_len):
                 Err(_):
-                    return nil
+                    return None
                 Ok(payload_bytes):
-                    if not masked:
-                        return match bytes_to_text_checked(payload_bytes):
-                            case Ok(t): t
-                            case Err(_): None
+                    if payload_bytes.len() != payload_len:
+                        return None
                     val payload_count = payload_bytes.len()
                     if payload_count == 0:
                         return ""
@@ -427,7 +562,9 @@ fn _read_ws_frame_conn(stream: ConnStream) -> text?:
                         case Err(_): None
 
 fn _send_error(out_ch: BoundedChannel<text>, session_id: text, code: text, message: text):
-    val payload = "{\"code\": \"{code}\", \"message\": \"{message}\", \"retry_after_ms\": 0}"
+    val safe_code = escape_json_string(code)
+    val safe_msg = escape_json_string(message)
+    val payload = "{\"code\": \"{safe_code}\", \"message\": \"{safe_msg}\", \"retry_after_ms\": 0}"
     val frame = make_wire_frame("error", session_id, "null", payload)
     out_ch.send(frame)
 
@@ -457,6 +594,10 @@ fn _json_skip_ws_bytes(json: text, start: i64, json_len: i64) -> i64:
         else:
             return i
     i
+
+# Integer field, or 0 when it is absent or not a number (such as null).
+fn _json_i32(json: text, field: text) -> i32:
+    _json_field(json, field).parse_i32() ?? 0
 
 fn _json_field(json: text, field: text) -> text:
     val key = "\"{field}\":"
@@ -594,17 +735,17 @@ fn _find_from(haystack: text, needle: text, start: i64) -> i64:
 use common.window_protocol.window_protocol.{WmInputEvent}
 use common.window_protocol.geometry.{WindowId, KeyCode, Modifiers, Point, WmEventType}
 
-fn _parse_wm_input_event(event_json: text) -> WmInputEvent:
+pub fn _parse_wm_input_event(event_json: text) -> WmInputEvent:
     val kind = _json_field(event_json, "kind")
     val key_code_str = _json_field(event_json, "key_code")
     val x_str = _json_field(event_json, "x")
     val y_str = _json_field(event_json, "y")
     val mods_str = _json_field(event_json, "modifiers")
     val committed_text = _json_field(event_json, "text")
-    val key_code_val: i32 = if key_code_str == "": 0 else: key_code_str.parse_i32()
-    val x_val: i32 = if x_str == "": 0 else: x_str.parse_i32()
-    val y_val: i32 = if y_str == "": 0 else: y_str.parse_i32()
-    val mods_val: i32 = if mods_str == "": 0 else: mods_str.parse_i32()
+    val key_code_val: i32 = if key_code_str == "": 0 else: (key_code_str.parse_i32() ?? 0)
+    val x_val: i32 = if x_str == "": 0 else: (x_str.parse_i32() ?? 0)
+    val y_val: i32 = if y_str == "": 0 else: (y_str.parse_i32() ?? 0)
+    val mods_val: i32 = if mods_str == "": 0 else: (mods_str.parse_i32() ?? 0)
     val event_type = match kind:
         "KeyDown" | "key_down": WmEventType.KeyDown
         "KeyUp" | "key_up": WmEventType.KeyUp

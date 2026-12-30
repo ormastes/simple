@@ -1,0 +1,276 @@
+# Purpose and audience: a clock that jumps, or a server that is off, neither ends
+# the revocation of a certificate early nor keeps it for ever.
+# @req REQ-SSOD-HARDENING-COST
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_delete, file_exists, secure_temp_dir}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1, ssod_pack_fields_v1, ssod_unpack_fields_v1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_restrict_v1}
+
+val _T: i64 = 1800000000
+val _DAY: i64 = 86400
+# How long an entry stays: a week, and the time that a clock may be behind.
+val _LIFE: i64 = 604920
+
+fn _dir() -> text:
+    secure_temp_dir("/tmp", "ssod-steps-spec-").unwrap()
+
+fn _server() -> SsodServerV1:
+    SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+
+# Reads the state as a new process does. The same server object, because its keys
+# take seconds to make here.
+fn _start(mut srv: SsodServerV1, path: text):
+    val db = if file_exists(path): SsodAuthorityDbV1.open(path) else: SsodAuthorityDbV1.create(path)
+    srv.attach_db_v1(db.unwrap()).unwrap()
+
+# As if the server had looked at its clock all the time until then.
+fn _ran_until(mut srv: SsodServerV1, sec: i64):
+    srv.store.clock_seen_sec = sec
+    srv.store.clock_saved_sec = sec
+    srv.store.clock_due = true
+
+# What the service keeps for a revoked certificate, without the list that it signs,
+# which takes seconds here; the first case compares the two.
+fn _revoke(mut srv: SsodServerV1, serial: i64, now: i64):
+    srv.store.revoked_serials.push(serial)
+    srv.store.revoked_until["{serial}"] = srv.store.time_without_steps_v1(now) + _LIFE - 120
+    srv.store.mark_v1("revoked-serials")
+    srv.store.mark_v1("meta")
+
+# The serial of a certificate for the longest time there is.
+fn _signed(mut srv: SsodServerV1, now: i64) -> i64:
+    srv.ssh_ca.issue_host_certificate(srv.store, [9u8; 32], ["host"], now, 604800).unwrap().serial
+
+# What a request does with the time, and what is still revoked after it.
+fn _left_at(mut srv: SsodServerV1, now: i64) -> [i64]:
+    srv.store.prune_expired_v1(srv.observe_clock_v1(now).unwrap() * 1000)
+    srv.store.revoked_serials
+
+# A state with the certificate 1, revoked at _T.
+fn _revoked_one(mut srv: SsodServerV1, path: text):
+    _start(srv, path)
+    srv.store.next_serial = 100
+    expect(_left_at(srv, _T)).to_equal([])
+    _revoke(srv, 1, _T)
+    srv.save_v1().unwrap()
+
+describe "a clock that jumps ahead":
+    it "gives a revocation the end that the service gives it":
+        var srv = _server()
+        srv.store.next_serial = 100
+        srv.store.observe_clock_v1(_T).unwrap()
+        srv.store.observe_clock_v1(_T + _DAY).unwrap()
+        _revoke(srv, 1, _T + _DAY + 5)
+        srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, 2, _T + _DAY + 5).unwrap()
+        expect(srv.store.revoked_until["2"]).to_equal(srv.store.revoked_until["1"])
+        # Nobody has looked at the clock since; a time a week ahead ends neither.
+        srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, 3, _T + 9 * _DAY).unwrap()
+        expect(srv.store.revoked_serials).to_equal([1, 2, 3])
+
+    it "moves the end of a revocation by its step and by no more, also over a start":
+        var srv = _server()
+        for step_sec in [721, 5 * 3600, _DAY, 8 * _DAY]:
+            for restarted in [false, true]:
+                val dir = _dir()
+                val path = dir + "/authority.db"
+                _revoked_one(srv, path)
+                _ran_until(srv, _T + 600)
+                srv.save_v1().unwrap()
+                if restarted: _start(srv, path)
+                val base = _T + step_sec
+                # One right after the step; it ends 600 seconds after the first one.
+                expect(_left_at(srv, base + 600)).to_equal([1])
+                _revoke(srv, 2, base + 600)
+                srv.save_v1().unwrap()
+                for sec in [_LIFE - 1, _LIFE, _LIFE + 599, _LIFE + 600]:
+                    if restarted: _start(srv, path)
+                    _ran_until(srv, base + sec)
+                    val left = if sec < _LIFE: "[1, 2]" elif sec < _LIFE + 600: "[2]" else: "[]"
+                    expect("{step_sec} {restarted} {sec} {_left_at(srv, base + sec)}").to_equal("{step_sec} {restarted} {sec} {left}")
+                    srv.save_v1().unwrap()
+                expect(dir_remove_all(dir)).to_equal(true)
+
+    it "is found again by the next start when the server died before it was saved, and counts once":
+        var srv = _server()
+        for rows_saved in [false, true]:
+            val dir = _dir()
+            val path = dir + "/authority.db"
+            _revoked_one(srv, path)
+            val clock = file_read(path + ".clock")
+            expect(_left_at(srv, _T + _DAY)).to_equal([1])
+            if rows_saved:
+                # Dead between the rows and the file with the time.
+                srv.save_v1().unwrap()
+                expect(file_delete(path + ".clock") and file_create_exclusive(path + ".clock", clock) and
+                    secret_file_restrict_v1(path + ".clock")).to_equal(true)
+            _start(srv, path)
+            expect(_left_at(srv, _T + _DAY)).to_equal([1])
+            for sec in [_LIFE - 1, _LIFE]:
+                _ran_until(srv, _T + _DAY + sec)
+                val left = if sec < _LIFE: "[1]" else: "[]"
+                expect("{rows_saved} {sec} {_left_at(srv, _T + _DAY + sec)}").to_equal("{rows_saved} {sec} {left}")
+            expect(dir_remove_all(dir)).to_equal(true)
+
+    it "does not fill the list of a server that is off for eight hours every night":
+        var srv = _server()
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        _revoked_one(srv, path)
+        var most = 0
+        for night in 1..61:
+            _start(srv, path)
+            val morning = _T + night * _DAY
+            _left_at(srv, morning)
+            _revoke(srv, night + 1, morning)
+            if srv.store.revoked_serials.len() > most: most = srv.store.revoked_serials.len()
+            _ran_until(srv, morning + 16 * 3600)
+            srv.save_v1().unwrap()
+        # Seven days of 24 hours are ten and a half of 16: one of each of eleven
+        # mornings, and the certificate 1 together with that of the first.
+        expect(most).to_equal(12)
+        _start(srv, path)
+        expect("{srv.store.revoked_serials.len()} from {srv.store.revoked_serials[0]} on").to_equal("11 from 51 on")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps what was signed by it until the right clock is there, revoked before or after the reset":
+        var srv = _server()
+        for revoked_after in [false, true]:
+            val dir = _dir()
+            val path = dir + "/authority.db"
+            _revoked_one(srv, path)
+            val wrong = _T + 30 * _DAY
+            expect(_left_at(srv, wrong)).to_equal([1])
+            val early = _signed(srv, wrong)
+            if not revoked_after: _revoke(srv, early, wrong)
+            srv.save_v1().unwrap()
+            val right = _T + 1300
+            expect(srv.observe_clock_v1(right).is_err()).to_equal(true)
+            srv.reset_clock_v1(right).unwrap()
+            if revoked_after: _revoke(srv, early, right)
+            # One that is signed after the reset ends as always.
+            val fresh = _signed(srv, right)
+            _revoke(srv, fresh, right)
+            srv.save_v1().unwrap()
+            _start(srv, path)
+            for sec in [right, right + _LIFE - 1, right + _LIFE, wrong + _LIFE - 1, wrong + _LIFE]:
+                _ran_until(srv, sec)
+                val left = if sec < right + _LIFE: "[1, {early}, {fresh}]" elif sec < wrong + _LIFE: "[1, {early}]" else: "[]"
+                expect("{revoked_after} {sec} {_left_at(srv, sec)}").to_equal("{revoked_after} {sec} {left}")
+            expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps that also when it jumps again and after a second reset, until the latest of the ends":
+        var srv = _server()
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        _revoked_one(srv, path)
+        val wrong = _T + 30 * _DAY
+        srv.observe_clock_v1(wrong).unwrap()
+        val first = _signed(srv, wrong)
+        _revoke(srv, first, wrong)
+        srv.reset_clock_v1(_T + 1000).unwrap()
+        # After its own week, and with a time at which everything would have ended.
+        _ran_until(srv, _T + 1000 + _LIFE)
+        expect(_left_at(srv, wrong + 2 * _LIFE)).to_equal([1, first])
+        srv.reset_clock_v1(_T + 1000 + _LIFE).unwrap()
+        # Again, by less than the first time.
+        val again = _T + 15 * _DAY
+        srv.observe_clock_v1(again).unwrap()
+        val second = _signed(srv, again)
+        val right = _T + 1000 + _LIFE
+        srv.reset_clock_v1(right).unwrap()
+        _revoke(srv, second, right)
+        val fresh = _signed(srv, right)
+        _revoke(srv, fresh, right)
+        srv.save_v1().unwrap()
+        _start(srv, path)
+        for sec in [right + _LIFE - 1, right + _LIFE, wrong + _LIFE - 1, wrong + _LIFE]:
+            _ran_until(srv, sec)
+            val left = if sec < right + _LIFE: "[1, {first}, {second}, {fresh}]" elif sec < wrong + _LIFE: "[1, {first}, {second}]" else: "[]"
+            expect("{sec} {_left_at(srv, sec)}").to_equal("{sec} {left}")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps what was signed by the right one when a reset takes a time in the past":
+        var srv = _server()
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        _revoked_one(srv, path)
+        val good = _signed(srv, _T)
+        _revoke(srv, good, _T)
+        val past = _T - 30 * _DAY
+        srv.reset_clock_v1(past).unwrap()
+        _start(srv, path)
+        for sec in [past + _LIFE, _T + _LIFE - 1, _T + _LIFE]:
+            _ran_until(srv, sec)
+            val left = if sec < _T + _LIFE: "[1, {good}]" else: "[]"
+            expect("{sec} {_left_at(srv, sec)}").to_equal("{sec} {left}")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "leaves room for later revocations as long as fewer than 4096 from before the reset are revoked":
+        var srv = _server()
+        srv.store.next_serial = 5000
+        srv.observe_clock_v1(_T + 3000 * _DAY).unwrap()
+        val early = _signed(srv, _T + 3000 * _DAY)
+        srv.store.reset_clock_v1(_T)
+        for serial in 1..4096: _revoke(srv, serial, _T)
+        # The last place, twice: it is free again after a week.
+        for week in 0..2:
+            val now = _T + week * _LIFE
+            _ran_until(srv, now)
+            val fresh = _signed(srv, now)
+            expect(srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, fresh, now).is_ok()).to_equal(true)
+            expect(srv.store.revoked_serials.len()).to_equal(4096)
+            expect(srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, early, now).is_err()).to_equal(true)
+
+    it "needs the whole reset: one that was cut off is repeated before any start":
+        var srv = _server()
+        for rows_saved in [false, true]:
+            val dir = _dir()
+            val path = dir + "/authority.db"
+            _revoked_one(srv, path)
+            expect(_left_at(srv, _T + 3000 * _DAY)).to_equal([1])
+            srv.save_v1().unwrap()
+            srv.db.unwrap().drop_clock_v1().unwrap()
+            if rows_saved:
+                srv.store.reset_clock_v1(_T + 1300)
+                srv._save_rows_v1().unwrap()
+            var db = SsodAuthorityDbV1.open(path).unwrap()
+            expect(db.load("corp.local").unwrap_err()).to_start_with("SSOD_STORE_CLOCK")
+            db.clock_reset = true
+            srv.attach_db_v1(db).unwrap()
+            srv.reset_clock_v1(_T + 1400).unwrap()
+            _start(srv, path)
+            for sec in [_LIFE - 1, _LIFE]:
+                _ran_until(srv, _T + 1400 + sec)
+                val left = if sec < _LIFE: "[1]" else: "[]"
+                expect("{rows_saved} {sec} {_left_at(srv, _T + 1400 + sec)}").to_equal("{rows_saved} {sec} {left}")
+            expect(dir_remove_all(dir)).to_equal(true)
+
+    it "is no step up to twelve minutes":
+        var srv = _server()
+        srv.observe_clock_v1(_T).unwrap()
+        val steps = srv.store.clock_steps_sec
+        srv.observe_clock_v1(_T + 720).unwrap()
+        expect(srv.store.clock_steps_sec).to_equal(steps)
+        srv.observe_clock_v1(_T + 1441).unwrap()
+        expect(srv.store.clock_steps_sec).to_equal(steps + 721)
+
+    it "has numbers that a damaged row cannot make negative or larger than they can be":
+        var srv = _server()
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        _revoked_one(srv, path)
+        val good = ssod_unpack_fields_v1(SsodAuthorityDbV1.open(path).unwrap().saved["meta"], 11).unwrap()
+        # The sum of the steps, the latest end, the last serial before a reset, and its end.
+        for at in [7, 8, 9, 10]:
+            for value in ["-1", "9223372036854775807", "9223372036854775808", "x", ""] + (if at == 7: ["{_T + 1}"] elif at == 9: ["100"] else: ["-9"]):
+                var db = SsodAuthorityDbV1.open(path).unwrap()
+                var fields: [text] = []
+                for n in 0..11: fields.push(if n == at: value else: good[n])
+                db.saved["meta"] = ssod_pack_fields_v1(fields)
+                expect("{at} {value} " + db.load("corp.local").unwrap_err()).to_equal("{at} {value} SSOD_STORE_CORRUPT")
+        expect(dir_remove_all(dir)).to_equal(true)

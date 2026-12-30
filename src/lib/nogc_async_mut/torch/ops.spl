@@ -163,7 +163,7 @@ fn clip_grad_norm(param_handles: [i64], max_norm: f64) -> Result<f64, text>:
         idx = idx + 1
 
     val total_norm = rt_sqrt(total_sq)
-    if total_norm > max_norm:
+    if total_norm > 0.0 and max_norm >= 0.0 and total_norm > max_norm:
         val scale = max_norm / total_norm
         # Scale each gradient in-place via detach + mul_scalar
         unsafe(capabilities: [ffi]):
@@ -247,7 +247,9 @@ fn compute_accuracy(logits: i64, targets: i64) -> Result<f64, text>:
 # Linear warmup: lr increases from 0 to base_lr over warmup_steps,
 # then decays linearly to 0 over remaining steps.
 fn lr_warmup_linear(step: i64, warmup_steps: i64, total_steps: i64, base_lr: f64) -> f64:
-    if step < warmup_steps:
+    if step < 0:
+        return 0.0
+    if warmup_steps > 0 and step < warmup_steps:
         # Linear warmup
         return base_lr * step / warmup_steps
     # Linear decay after warmup
@@ -255,6 +257,8 @@ fn lr_warmup_linear(step: i64, warmup_steps: i64, total_steps: i64, base_lr: f64
     val decay_steps = total_steps - warmup_steps
     if decay_steps <= 0:
         return base_lr
+    if remaining <= 0:
+        return 0.0
     base_lr * remaining / decay_steps
 
 
@@ -262,11 +266,16 @@ fn lr_warmup_linear(step: i64, warmup_steps: i64, total_steps: i64, base_lr: f64
 # then follows cosine decay to min_lr.
 # Uses a polynomial approximation since we lack sin/cos SFFI.
 fn lr_warmup_cosine(step: i64, warmup_steps: i64, total_steps: i64, base_lr: f64, min_lr: f64) -> f64:
-    if step < warmup_steps:
+    if step < 0:
+        return 0.0
+    if warmup_steps > 0 and step < warmup_steps:
         return base_lr * step / warmup_steps
+    val decay_steps = total_steps - warmup_steps
+    if decay_steps <= 0:
+        return min_lr
     # Cosine decay approximation using parabolic curve
     # cos(pi * t) ≈ 1 - 2*t^2 for t in [0, 0.7], acceptable approximation
-    val progress = (step - warmup_steps) * 1.0 / (total_steps - warmup_steps)
+    val progress = (step - warmup_steps) * 1.0 / decay_steps
     # Quadratic approximation of (1 + cos(pi * progress)) / 2
     # = 1 - progress + 0.25*progress (rough, but monotonic decay)
     val decay = 1.0 - progress

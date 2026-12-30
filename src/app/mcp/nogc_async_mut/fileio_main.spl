@@ -13,7 +13,7 @@ use std.nogc_async_mut.io.process_ops.{shell}
 use std.sffi.cli.{cli_get_args}
 
 fn _fileio_text_byte_len(s: text) -> i64:
-    s.len()
+    s.byte_len()
 
 # Protocol framing auto-detection
 var USE_JSON_LINES: bool = false
@@ -155,35 +155,50 @@ fn run_ultra_minimal_server():
 
 # --- Protocol I/O ---
 
-extern fn stdin_read_char() -> text
+use app.io.minimal_runtime_ops.{stdin_read_byte}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_text}
+@unsafe(reason: "the runtime writes the text to stdout without a newline; the MCP frame has its own length and line end", capabilities: [ffi])
+extern fn print_raw(s: text) -> i64
 
-fn mcp_read_line() -> String:
-    var parts: [text] = []
+fn mcp_read_line_bounded(max_bytes: i64) -> (String, bool):
+    var raw: [u8] = []
     while true:
-        val ch = stdin_read_char()
-        if ch == "":
-            if parts.len() == 0:
-                return ""
-            return parts.join("")
-        parts.push(ch)
-        if ch == "\n":
-            return parts.join("")
+        val b = stdin_read_byte()
+        if b < 0:
+            break
+        if b == 10:
+            raw.push(b as u8)
+            break
+        if raw.len() >= max_bytes:
+            return ("", true)
+        raw.push(b as u8)
+    if raw.len() == 0:
+        return ("", false)
+    match bytes_to_text_checked(raw):
+        Ok(value): (value, false)
+        Err(_): ("\u{FFFD}", false)
 
 fn mcp_read_chars(count: i64) -> String:
-    var parts: [text] = []
-    var i = 0
-    while i < count:
-        val ch = stdin_read_char()
-        if ch == "":
-            break
-        parts.push(ch)
-        i = i + 1
-    parts.join("")
+    stdin_read_text(count)
+
+val MAX_FILEIO_CONTENT_LENGTH: i64 = 16777216
+
+fn _fileio_is_content_length_header(line: String) -> bool:
+    line.to_lower().starts_with("content-length:")
+
+fn _fileio_strip_content_length_header(line: String) -> String:
+    if _fileio_is_content_length_header(line):
+        return line.substring(15).trim()
+    ""
 
 fn read_stdin_message() -> String:
     var content_length = 0
     while true:
-        var line = mcp_read_line()
+        val (raw_line, too_long) = mcp_read_line_bounded(MAX_FILEIO_CONTENT_LENGTH)
+        if too_long:
+            return ""
+        var line = raw_line
         if line == "":
             if content_length > 0:
                 break
@@ -199,32 +214,41 @@ fn read_stdin_message() -> String:
         elif line.ends_with("\r"):
             line = line.substring(0, line.byte_len() - 1)
         if line.starts_with(LB()):
+            if content_length > 0 or line.byte_len() > MAX_FILEIO_CONTENT_LENGTH:
+                return ""
             USE_JSON_LINES = true
             return line
-        if line.starts_with("Content-Length:"):
-            var len_str = line.replace("Content-Length:", "")
-            len_str = len_str.trim()
-            content_length = _fileio_content_length_or_zero(len_str)
-    if content_length <= 0:
+        if _fileio_is_content_length_header(line):
+            val len_str = _fileio_strip_content_length_header(line)
+            val parsed = _fileio_content_length_or_zero(len_str)
+            if parsed <= 0 or content_length > 0:
+                return ""
+            content_length = parsed
+    if content_length <= 0 or content_length > MAX_FILEIO_CONTENT_LENGTH:
         return ""
     mcp_read_chars(content_length)
 
 fn _fileio_content_length_or_zero(value: String) -> i64:
     val trimmed = value.trim()
-    if trimmed == "":
+    if trimmed == "" or trimmed.len() > 9:
         return 0
     for ch in trimmed:
         if ch < "0" or ch > "9":
             return 0
-    int(trimmed)
+    val parsed = int(trimmed)
+    if parsed <= 0 or parsed > MAX_FILEIO_CONTENT_LENGTH:
+        return 0
+    parsed
 
 fn write_stdout_message(body: String):
     if USE_JSON_LINES:
-        print_raw(body + NL)
+        unsafe(capabilities: [ffi]):
+            print_raw(body + NL)
     else:
         var header = "Content-Length: " + str(_fileio_text_byte_len(body)) + "\r" + NL + "\r" + NL
-        print_raw(header)
-        print_raw(body)
+        unsafe(capabilities: [ffi]):
+            print_raw(header)
+            print_raw(body)
 
 fn get_args() -> [text]:
     cli_get_args()
@@ -233,7 +257,8 @@ fn read_line() -> text:
     input("")
 
 fn print(msg: text):
-    print_raw(msg)
-    print_raw(NL)
+    unsafe(capabilities: [ffi]):
+        print_raw(msg)
+        print_raw(NL)
 
 main()

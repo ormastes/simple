@@ -1,0 +1,62 @@
+# @cover src/lib/nogc_sync_mut/replay/vm/qemu_bridge.spl
+# @cover src/lib/nogc_sync_mut/replay/adapters/qemu_replay_adapter.spl
+# @cover src/app/cli/query_rich_common.spl
+# @cover src/app/doc_coverage/reporting/json_exporter.spl
+"""
+# A program that is no test uses the JSON producers
+
+A file under test/ may call a private function of another module, a program may
+not. So this case writes a program outside test/ and starts it with `simple run`.
+A stand-in `socat` keeps the QMP requests that the program sends; each must be
+complete JSON with the right command.
+"""
+use std.spec.{describe, it, expect}
+use std.common.json.value.{json_parse_value_strict, json_value_field, json_value_serialize}
+use std.nogc_sync_mut.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout, dir_create_all, dir_remove_all, file_read, file_write, getpid, time_now_unix_micros}
+
+val PROGRAM = """use std.nogc_sync_mut.replay.adapters.qemu_replay_adapter.{QemuReplayAdapter}
+use std.nogc_sync_mut.replay.vm.qemu_bridge.{QemuBridge}
+use app.cli.query_rich_common.{query_related_information_json}
+use app.doc_coverage.reporting.json_exporter.{export_coverage_json}
+use app.doc_coverage.types.coverage_result.{CoverageReport}
+
+fn main():
+    var adapter = QemuReplayAdapter.create_from_backend("sock", 1)
+    adapter.save_vm_checkpoint("s1")
+    adapter.restore_vm_checkpoint("s1")
+    var bridge = QemuBridge.create("sock", 1)
+    print "connected " + bridge.connect().is_ok().to_text()
+    print "saved " + bridge.save_vm_snapshot("s2").is_ok().to_text()
+    print "loaded " + bridge.load_vm_snapshot("s2").is_ok().to_text()
+    print query_related_information_json("1", 2, 3, "4")
+    print export_coverage_json(CoverageReport.create(), true)
+"""
+
+fn command_line(request: text) -> text:
+    match json_parse_value_strict(request):
+        Ok(root): json_value_serialize(json_value_field(json_value_field(root, "arguments"), "command-line"))
+        Err(reason): reason + ": " + request
+
+describe "JSON producers in a program":
+    it "sends complete QMP requests and calls no private function":
+        val dir = "build/json_producers_program_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(dir)).to_equal(true)
+        expect(file_write(dir + "/main.spl", PROGRAM)).to_equal(true)
+        expect(file_write(dir + "/socat", "#!/bin/sh\ncat >> {dir}/requests\n")).to_equal(true)
+        val (_, _, chmod_code) = process_run_timeout("chmod", ["+x", dir + "/socat"], 10000)
+        expect(chmod_code).to_equal(0)
+        val (out, err, code) = process_run_timeout("sh", ["-c", "PATH=\"$PWD/$1:$PATH\" exec \"$2\" run \"$1/main.spl\"", "sh", dir, simple_binary()], 120000)
+        val requests = (file_read(dir + "/requests") ?? "").trim().split("\n")
+        expect(dir_remove_all(dir)).to_equal(true)
+        if code != 0:
+            print out + err
+        expect(code).to_equal(0)
+        expect(out).to_contain("connected true\nsaved true\nloaded true\n")
+        expect(out).to_contain("},\"message\":4}\n")
+        expect(out).to_contain("  \"summary\": {\n")
+        expect(requests.len()).to_equal(5)
+        expect(command_line(requests[0])).to_equal("\"savevm s1\"")
+        expect(command_line(requests[1])).to_equal("\"loadvm s1\"")
+        expect(command_line(requests[3])).to_equal("\"savevm s2\"")
+        expect(command_line(requests[4])).to_equal("\"loadvm s2\"")

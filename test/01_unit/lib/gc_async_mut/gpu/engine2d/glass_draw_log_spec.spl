@@ -1,0 +1,66 @@
+"""
+## Purpose and audience
+Purpose: Pin that the glass draw log names each painted glass box once, with its
+device rectangle and blur radius, and never a box that was refused.
+Audience: Engine2D maintainers and whoever reads the shell glass proof.
+"""
+use std.spec.*
+use std.common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DrawIrCommand, draw_ir_batch, draw_ir_box_with_style, draw_ir_embedding_config, draw_ir_no_rect, draw_ir_style_prop}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_batch}
+use std.gc_async_mut.gpu.engine2d.glass_draw_log.{engine2d_glass_draw_log_start, engine2d_glass_draw_log_take}
+
+fn glass_log_box(id: text, x: i32, y: i32, w: i32, h: i32, realized_blur: text) -> DrawIrCommand:
+    draw_ir_box_with_style(
+        id, x, y, w, h, 0x80FFFFFFu32,
+        draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(),
+        [
+            draw_ir_style_prop("wm-material-surface-alpha-milli", "500"),
+            draw_ir_style_prop("background-color", "4294967295"),
+            draw_ir_style_prop("background-image", "none"),
+            draw_ir_style_prop("border-radius", "2"),
+            draw_ir_style_prop("backdrop-filter", "blur(3px) saturate(100%)"),
+            draw_ir_style_prop("backdrop-filter-realized-blur-radius-px", realized_blur),
+            draw_ir_style_prop("backdrop-filter-realized-saturation-milli", "1000"),
+            draw_ir_style_prop("backdrop-filter-capability", "engine2d-composited-glass-material-v1")
+        ])
+
+fn glass_log_draw(commands: [DrawIrCommand]) -> i32:
+    var engine = Engine2D.create_with_backend(40, 30, "cpu")
+    engine.clear(0xFF0000FFu32)
+    val batch = draw_ir_batch("glass-log", DRAW_IR_BACKEND_CPU,
+        draw_ir_embedding_config("surf", "win", 0, 0, 40, 30, 1, 1000, true), commands)
+    val result = engine2d_draw_ir_adv_batch(engine, batch, false)
+    engine.shutdown()
+    result.cpu_composited_material_count
+
+describe "Glass draw log":
+    it "names each painted glass box with rectangle and blur radius":
+        engine2d_glass_draw_log_start()
+        val painted = glass_log_draw([
+            glass_log_box("title bar", 2, 3, 20, 8, "3"),
+            glass_log_box("dock", 5, 15, 12, 9, "2")])
+        val rows = engine2d_glass_draw_log_take()
+        expect(painted).to_equal(2)
+        expect(rows.len()).to_equal(2)
+        expect(rows[0]).to_equal("target=cpu-scalar-glass-v1 x=2 y=3 w=20 h=8 blur=3 radius=2 id=title bar")
+        expect(rows[1]).to_equal("target=cpu-scalar-glass-v1 x=5 y=15 w=12 h=9 blur=2 radius=2 id=dock")
+
+    it "clips the rectangle to the surface":
+        engine2d_glass_draw_log_start()
+        val painted = glass_log_draw([glass_log_box("edge", 30, 20, 20, 20, "1")])
+        val rows = engine2d_glass_draw_log_take()
+        expect(painted).to_equal(1)
+        expect(rows.len()).to_equal(1)
+        expect(rows[0]).to_equal("target=cpu-scalar-glass-v1 x=30 y=20 w=10 h=10 blur=1 radius=2 id=edge")
+
+    it "has no row for a box whose glass was refused":
+        engine2d_glass_draw_log_start()
+        val painted = glass_log_draw([glass_log_box("refused", 2, 3, 20, 8, "")])
+        expect(painted).to_equal(0)
+        expect(engine2d_glass_draw_log_take().len()).to_equal(0)
+
+    it "stays empty while it is off":
+        val painted = glass_log_draw([glass_log_box("quiet", 2, 3, 20, 8, "3")])
+        expect(painted).to_equal(1)
+        expect(engine2d_glass_draw_log_take().len()).to_equal(0)

@@ -1,0 +1,37 @@
+# @cover scripts/check/check-sdn-crc32-sealed.shs 5%
+# todo_db_lost_table_separator_does_not_load_2026-12-25: a table header glued to
+# the row above it verifies its seal and still does not load, so the seal gate
+# has to refuse it.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, resolve_shell_argv}
+
+val FIXTURE = "set -eu\n" +
+    "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n" +
+    "ROOT=$(pwd -P); R=\"$1/repo\"\n" +
+    "git init -q \"$R\"; cd \"$R\"\n" +
+    "git config user.name fixture; git config user.email fixture@example.invalid\n" +
+    "git config core.autocrlf false; git config core.hooksPath /dev/null; git config commit.gpgsign false\n" +
+    "mkdir -p config/check db\n" +
+    "printf 'seal_policy |glob, algo|\\n    db/*.sdn, crc32\\n' > config/check/sdn_seal_policy.sdn\n" +
+    "seal() { rm -f db/a.*.csm; : > \"db/a.crc32_$(gzip -c db/a.sdn | tail -c 8 | od -An -tu4 -N4 | awk '{printf \"%08x\", $1}').csm\"; git add -A; git commit -qm \"$1\"; }\n" +
+    "check() { rc=0; sh \"$ROOT/scripts/check/check-sdn-crc32-sealed.shs\" --no-selftest --root \"$R\" --rev HEAD || rc=$?; echo \"rc=$rc\"; }\n"
+
+fn run_gate(command: text) -> text:
+    val tmp = secure_temp_dir(get_temp_dir(), "sdn-glued-table-").unwrap()
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    val (out, err, _code) = process_run_bounded(sh_bin, ["-c", FIXTURE + command, "sdn-glued-table", tmp], 60000, 1048576)
+    dir_remove_all(tmp)
+    out + err
+
+describe "the seal gate on a sealed table file":
+    it "accepts tables that a blank line separates":
+        val out = run_gate("printf 'one |a, b|\\n    1, 2\\n\\ntwo |c|\\n    3\\n' > db/a.sdn; seal split; check\n")
+        expect(out).to_contain("rc=0")
+
+    it "refuses a table header glued to the row above it":
+        val out = run_gate("printf 'one |a, b|\\n    1, 2\\ntwo |c|\\n    3\\n' > db/a.sdn; seal glued; check\n")
+        expect(out).to_contain("UNLOADABLE")
+        expect(out).to_contain("rc=1")

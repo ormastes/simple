@@ -64,3 +64,39 @@ Lane `/home/yoon/dev/p4-lane-20261130`: `handcompile/results.txt`,
 `handcompile/<label>/run.log` and `<label>.time`, `hc_run.sh`, `hc_batch.sh`;
 kernel log 2026-11-30 15:39:47, 15:40:26 and 15:46:52 (`Memory cgroup out of
 memory`, anon-rss 29.96 GB).
+
+## Addendum 2026-12-24: the same peak on macOS, in the hosted window manager build
+
+- **Host:** Apple M4, 24 GB, macOS 26.5
+- **Compiler:** Stage 2 binary, sha256 `26ae7c85553bcc40766d384fa94b85d40357914dfb3b0c420f2111dbfd2a8734`
+- **Source:** `e476f608be1` plus 5 uncommitted lines in `src/os/hosted/hosted_entry.spl`
+- **Command:** `/usr/bin/time -l simple native-build --source src/os/hosted/hosted_entry.spl --entry src/os/hosted/hosted_entry.spl --entry-closure --strip --backend=llvm --threads 2 --mode dynload ...` (1,112 modules)
+- **Largest single process:** 14,458,191,872 bytes (13.5 GiB)
+- **Wall time:** 11,821 s. The build failed for unrelated source errors.
+
+Highest `rss_mib` values printed by `[codegen]`:
+
+| Batch, by its last module | rss_mib | Seconds |
+|---|---|---|
+| `backend_vulkan_shadow_rect_spirv` | 12746 | 68 |
+| `backend_vulkan_rect_batch_spirv` | 12229 | 99 |
+| `lib.gc_async_mut.io.mod_stub` | 12070 | 1 |
+| `lib.nogc_sync_mut.io.vulkan_sffi` | 12030 | 0 |
+| `lib.nogc_sync_mut.text_layout.text_line_break` | 9405 | 17 |
+
+How to read this:
+
+- Codegen ran in the worker process itself (`concurrency=1 (serial lane in this
+  process ...)`), up to 8 modules per batch. The line names only the last module
+  of a batch, so it does not prove which module caused the peak.
+  `shadow_rect` alone peaked at 11.4 GiB in the table above. `rect_batch` has not
+  been measured alone.
+- The worker held 3.6 to 4.0 GB (`resident_kib`) before each of the two SPIR-V
+  batches, and `mod_stub` and `vulkan_sffi` show about 12 GB after 0 to 1 second.
+  That suggests memory from earlier modules is kept, but it was not traced.
+- None of the 10 engine2d SPIR-V modules in this build failed, including
+  `gradient_layer` and `glass_material`, which exceeded 30 GiB on Linux. Why the
+  peak is lower here is not known.
+
+Not checked: each module alone on macOS, swap use at the peak, and which step
+holds the memory.

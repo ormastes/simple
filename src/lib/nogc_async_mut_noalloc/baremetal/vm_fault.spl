@@ -27,6 +27,8 @@ var VmaKind = _VmaKindConsts(
 # VMA table storage (tombstone-based)
 # ============================================================================
 
+val MAX_VMAS: i64 = 4096
+
 var _vma_base_list:  [u64]  = []
 var _vma_size_list:  [u64]  = []
 var _vma_kind_list:  [i64]  = []
@@ -46,8 +48,7 @@ fn _vma_find(vaddr: u64) -> i64:
     while i < n:
         if _vma_alive_list[i]:
             val base = _vma_base_list[i]
-            val top  = base + _vma_size_list[i]
-            if vaddr >= base and vaddr < top:
+            if vaddr >= base and (vaddr - base) < _vma_size_list[i]:
                 return i
         i = i + 1
     -1
@@ -61,13 +62,25 @@ fn vm_fault_register_vma(base: u64, size: u64, kind: i64) -> bool:
 
     Args:
         base: virtual base address
-        size: region size in bytes (must be > 0)
+        size: region size in bytes (must be > 0 and not wrap u64)
         kind: VmaKind constant
 
     Returns:
-        true on success, false if size is zero.
+        true on success, false if size is zero, range overflows, or table is full.
     """
-    if size == 0:
+    if size == 0 or size > 0xFFFFFFFFFFFFFFFFu64 - base:
+        return false
+    val n = _vma_base_list.len()
+    var i: i64 = 0
+    while i < n:
+        if not _vma_alive_list[i]:
+            _vma_base_list[i] = base
+            _vma_size_list[i] = size
+            _vma_kind_list[i] = kind
+            _vma_alive_list[i] = true
+            return true
+        i = i + 1
+    if n >= MAX_VMAS:
         return false
     _vma_base_list.push(base)
     _vma_size_list.push(size)

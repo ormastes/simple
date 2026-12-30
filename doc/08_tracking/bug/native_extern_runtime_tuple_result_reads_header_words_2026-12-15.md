@@ -29,6 +29,8 @@ These externs return tuples and have no facade or decode (grep of 2026-12-15). E
 - `rt_vulkan_api_version`
 - `rt_compile_to_native*`, `rt_execute_native`
 
+`rt_io_udp_recv_from` was found the same way on 2026-12-24: a native `UdpSocket.recv_from` and the UDP receive of `IoDriver` gave a wrong value for the bytes and the sender, so a natively built name lookup ended in "array index out of bounds". Both now go through `io_udp_recv_from` (`std.nogc_sync_mut.io.udp`), which decodes the slots with `rt_tuple_get`; tested by `test/03_system/net_service/net_client_main.spl`, part 4.
+
 ## Fix direction (needs a compiler redeploy)
 Choose one:
 1. **General rebuild at the call site.** Have the compiler rebuild every tuple-typed result of a Foreign- or Runtime-origin extern into a native block (`rt_tuple_get` plus decode by field type), the same way `builtin_runtime_tuples_to_native` does for arrays.

@@ -1,4 +1,4 @@
-use std.nogc_sync_mut.tls.utilities.{len, append, concat_bytes, pad_to_length, sha256, starts_with, xor_with_byte, contains, hex_to_bytes, bytes_to_hex}
+use std.nogc_sync_mut.tls.utilities.{slice, to_bytes, sha384, concat_hex, hex_slice, append, concat_bytes, pad_to_length, sha256, starts_with, xor_with_byte, contains, hex_to_bytes, bytes_to_hex}
 
 # TLS Cipher Suite Management Module
 #
@@ -136,10 +136,10 @@ fn get_secure_ciphers():
 #   cipher_list: List of cipher suite IDs
 # Returns: List of only secure ciphers
 fn filter_secure_ciphers(cipher_list: [i64]) -> [i64]:
-    var result = []
+    var result: [i64] = []
     for cipher in cipher_list:
         if is_cipher_suite_secure(cipher):
-            result = append(result, cipher)
+            result.push(cipher)
         else:
             pass
     result
@@ -171,11 +171,13 @@ fn tls_prf(secret: [i64], label: text, seed: [i64], output_length: i64) -> [i64]
 # where A(0) = seed
 #       A(i) = HMAC_SHA256(secret, A(i-1))
 fn tls_prf_sha256(secret: [i64], seed: [i64], output_length: i64) -> [i64]:
-    var result = []
+    if output_length <= 0 or output_length > 32768:
+        return []
+    var result: [i64] = []
     var a_value = seed  # A(0) = seed
     var current_length = 0
     var iteration = 0
-    var max_iterations = 20
+    val max_iterations = (output_length + 31) / 32
 
     var continue_loop = current_length < output_length
     while continue_loop and (iteration < max_iterations):
@@ -188,8 +190,9 @@ fn tls_prf_sha256(secret: [i64], seed: [i64], output_length: i64) -> [i64]:
         val a_plus_seed = concat_bytes(a_value, seed)
         val hmac_output = hmac_sha256(secret, a_plus_seed)
 
-        result = concat_bytes(result, hmac_output)
-        current_length = len(result)
+        for b in hmac_output:
+            result.push(b)
+        current_length = result.len()
 
         if current_length >= output_length:
             continue_loop = false
@@ -225,9 +228,17 @@ fn compute_master_secret(pre_master_secret: [i64], client_random: [i64], server_
 # key_block = PRF(master_secret, "key expansion",
 #                 server_random + client_random)
 fn derive_keys(master_secret: [i64], client_random: [i64], server_random: [i64], mac_key_length: i64, enc_key_length: i64, iv_length: i64):
+    if mac_key_length < 0 or enc_key_length < 0 or iv_length < 0:
+        return ([], [], [], [], [], [])
+    if mac_key_length > 16384 or enc_key_length > 16384 or iv_length > 16384:
+        return ([], [], [], [], [], [])
     val combined_random = concat_bytes(server_random, client_random)
     val key_material_length = (2 * mac_key_length) + (2 * enc_key_length) + (2 * iv_length)
+    if key_material_length > 32768:
+        return ([], [], [], [], [], [])
     val key_block = tls_prf(master_secret, "key expansion", combined_random, key_material_length)
+    if key_block.len() < key_material_length:
+        return ([], [], [], [], [], [])
 
     # Split key block into individual keys
     var offset = 0
@@ -262,15 +273,8 @@ fn hmac_sha256(key: [i64], data: [i64]) -> [i64]:
     val block_size = 64  # SHA-256 block size
 
     # Prepare key
-    var key_prime = key
-    val key_len = len(key)
-
-    if key_len > block_size:
-        key_prime = sha256(key)
-    elif key_len < block_size:
-        key_prime = pad_to_length(key, block_size)
-    else:
-        pass
+    # A hashed long key is padded like a short one.
+    val key_prime = pad_to_length(if key.len() > block_size: sha256(key) else: key, block_size)
 
     # Create ipad and opad
     val ipad = xor_with_byte(key_prime, 0x36)
@@ -292,15 +296,8 @@ fn hmac_sha256(key: [i64], data: [i64]) -> [i64]:
 fn hmac_sha384(key: [i64], data: [i64]) -> [i64]:
     val block_size = 128  # SHA-384 block size
 
-    var key_prime = key
-    val key_len = len(key)
-
-    if key_len > block_size:
-        key_prime = sha384(key)
-    elif key_len < block_size:
-        key_prime = pad_to_length(key, block_size)
-    else:
-        pass
+    # A hashed long key is padded like a short one.
+    val key_prime = pad_to_length(if key.len() > block_size: sha384(key) else: key, block_size)
 
     val ipad = xor_with_byte(key_prime, 0x36)
     val opad = xor_with_byte(key_prime, 0x5C)
@@ -344,7 +341,8 @@ fn hmac_sha384_hex(key_hex: text, data_hex: text) -> text:
 #   seed_hex: Seed value as hex string
 #   output_length: Desired output length in bytes
 # Returns: PRF output as hex string
-fn tls_prf_hex(secret_hex: text, label: text, seed_hex: text, output_length: i64) -> text:
+@allow(primitive_api)  # hex text in and out, as every function of this module
+pub fn tls_prf_hex(secret_hex: text, label: text, seed_hex: text, output_length: i64) -> text:
     val secret_bytes = hex_to_bytes(secret_hex)
     val label_bytes = to_bytes(label)
     val seed_bytes = hex_to_bytes(seed_hex)
@@ -372,9 +370,17 @@ fn compute_master_secret_hex(pre_master_secret_hex: text, client_random_hex: tex
 #   iv_length: IV length in bytes
 # Returns: (client_mac_hex, server_mac_hex, client_key_hex, server_key_hex, client_iv_hex, server_iv_hex) tuple
 fn derive_keys_hex(master_secret_hex: text, client_random_hex: text, server_random_hex: text, mac_key_length: i64, enc_key_length: i64, iv_length: i64):
+    if mac_key_length < 0 or enc_key_length < 0 or iv_length < 0:
+        return ("", "", "", "", "", "")
+    if mac_key_length > 16384 or enc_key_length > 16384 or iv_length > 16384:
+        return ("", "", "", "", "", "")
     val combined_random_hex = concat_hex(server_random_hex, client_random_hex)
     val key_material_length = (2 * mac_key_length) + (2 * enc_key_length) + (2 * iv_length)
+    if key_material_length > 32768:
+        return ("", "", "", "", "", "")
     val key_block_hex = tls_prf_hex(master_secret_hex, "key expansion", combined_random_hex, key_material_length)
+    if key_block_hex.len() < (key_material_length * 2):
+        return ("", "", "", "", "", "")
 
     # Split key block into individual keys (using byte offsets)
     var offset = 0

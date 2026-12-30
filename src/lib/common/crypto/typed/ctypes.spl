@@ -7,6 +7,7 @@
 # Fell back to runtime-length Digest. Filed: doc/08_tracking/bug/crypto_digest_generic_struct_2026-06-15.md
 
 use std.common.bytes.span.{ByteSpan}
+use std.common.crypto.constant_time.{black_box}
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -31,31 +32,21 @@ fn _hex_digit(v: i64) -> text:
     else: "f"
 
 fn _span_to_hex(span: ByteSpan) -> text:
-    var result = ""
+    var parts: [text] = []
     var i = 0
-    while i < span.len():
-        var b = span.get(i).to_i64()
-        result = result + _hex_digit((b / 16) % 16) + _hex_digit(b % 16)
+    val n = span.len()
+    while i < n:
+        val b = span.get(i).to_i64()
+        parts.push(_hex_digit((b >> 4) & 15))
+        parts.push(_hex_digit(b & 15))
         i = i + 1
-    result
+    parts.join("")
 
-fn _hex_char_to_nybble(ch: text) -> i64:
-    if ch == "0": return 0
-    if ch == "1": return 1
-    if ch == "2": return 2
-    if ch == "3": return 3
-    if ch == "4": return 4
-    if ch == "5": return 5
-    if ch == "6": return 6
-    if ch == "7": return 7
-    if ch == "8": return 8
-    if ch == "9": return 9
-    if ch == "a" or ch == "A": return 10
-    if ch == "b" or ch == "B": return 11
-    if ch == "c" or ch == "C": return 12
-    if ch == "d" or ch == "D": return 13
-    if ch == "e" or ch == "E": return 14
-    if ch == "f" or ch == "F": return 15
+fn _hex_nibble_byte(b: u8) -> i64:
+    val v = b as i64
+    if v >= 48 and v <= 57: return v - 48
+    if v >= 97 and v <= 102: return v - 87
+    if v >= 65 and v <= 70: return v - 55
     255
 
 fn _hex_to_bytes(h: text) -> [u8]:
@@ -63,12 +54,13 @@ fn _hex_to_bytes(h: text) -> [u8]:
     # NOTE: ByteBuffer.push_byte + freeze() produces wrong values in the
     # interpreter, so we accumulate into a plain [u8] array instead.
     var arr: [u8] = []
-    if h.len() % 2 != 0:
+    val n = h.byte_len()
+    if n % 2 != 0:
         return arr
     var i = 0
-    while i + 1 < h.len():
-        var hi = _hex_char_to_nybble(h[i:i + 1])
-        var lo = _hex_char_to_nybble(h[i + 1:i + 2])
+    while i + 1 < n:
+        val hi = _hex_nibble_byte(h.byte_at(i))
+        val lo = _hex_nibble_byte(h.byte_at(i + 1))
         if hi > 15 or lo > 15:
             return []
         arr.push(((hi * 16 + lo) & 255).to_u8())
@@ -85,7 +77,7 @@ fn _ct_eq_spans(a: ByteSpan, b: ByteSpan) -> bool:
     while i < a.len():
         diff = diff | (a.get(i).to_i64() ^ b.get(i).to_i64())
         i = i + 1
-    diff == 0
+    ((black_box(diff + 1) ^ 1) | (black_box(diff + 2) ^ 2)) == 0
 
 # ---------------------------------------------------------------------------
 # Digest — hash output (runtime-length; Digest<N> fell back — see file header)

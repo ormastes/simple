@@ -1,0 +1,108 @@
+# @jit_spec_entry
+"""# The messages of a WebSocket client
+
+Frames become messages, pings and a close, however the bytes are cut."""
+
+use std.spec
+use std.http.ws.ws_messages.{WsEvent, WsMessageReader}
+
+val KEY: [u8] = [1, 2, 3, 4]
+val TEXT = 0x1
+val BINARY = 0x2
+val MORE = 0x0
+val CLOSE = 0x8
+val PING = 0x9
+val PONG = 0xa
+val LAST = 0x80
+
+fn frame(first: i64, payload: [u8]) -> [u8]:
+    var out: [u8] = [first as u8]
+    if payload.len() < 126:
+        out.push((payload.len() + 128) as u8)
+    else:
+        out = out + [254u8, (payload.len() / 256) as u8, (payload.len() % 256) as u8]
+    out = out + KEY
+    for index in 0..payload.len():
+        out.push(payload[index] ^ KEY[index % 4])
+    out
+
+fn shown(events: [WsEvent]) -> [text]:
+    events.map(\event: match event:
+        WsEvent.Text(value): "text {value}"
+        WsEvent.Binary(value): "binary {value}"
+        WsEvent.Ping(payload): "ping {payload.len()}"
+        WsEvent.Pong: "pong"
+        WsEvent.Closed(code): "closed {code}"
+        WsEvent.Bad(code): "bad {code}"
+    )
+
+fn events_of(wire: [u8], limit: i64 = 10) -> [text]:
+    var reader = WsMessageReader.new(limit)
+    shown(reader.take(wire))
+
+describe "the messages of a WebSocket client":
+    it "come out whole, in one read or byte by byte":
+        # é is two bytes, one in each frame. A ping between the frames of a message.
+        val wire = frame(TEXT, [104, 195]) + frame(LAST + PING, [1, 2]) + frame(MORE, []) + frame(LAST + MORE, [169]) + frame(LAST + BINARY, [0, 255]) + frame(LAST + PONG, []) + frame(LAST + TEXT, [])
+        val expected = ["ping 2", "text hé", "binary [0, 255]", "pong", "text "]
+        expect(events_of(wire)).to_equal(expected)
+        var reader = WsMessageReader.new(10)
+        var seen: [text] = []
+        for byte in wire:
+            seen = seen + shown(reader.take([byte]))
+        expect(seen).to_equal(expected)
+
+    it "are open until the last byte of the last frame":
+        var reader = WsMessageReader.new(10)
+        expect(reader.is_inside_message()).to_equal(false)
+        reader.take([129])
+        expect(reader.held_bytes()).to_equal(1)
+        expect(reader.is_inside_message()).to_equal(true)
+        reader.take(frame(LAST + TEXT, [97]).slice(1, 7))
+        expect(reader.is_inside_message()).to_equal(false)
+        reader.take(frame(TEXT, [97]))
+        expect(reader.is_inside_message()).to_equal(true)
+        reader.take(frame(LAST + MORE, [97]))
+        expect(reader.is_inside_message()).to_equal(false)
+
+    it "have a limit over all their frames: 1009":
+        val ten = "0123456789".bytes()
+        expect(events_of(frame(LAST + TEXT, ten))).to_equal(["text 0123456789"])
+        expect(events_of(frame(LAST + TEXT, ten + ten))).to_equal(["bad 1009"])
+        expect(events_of(frame(TEXT, ten) + frame(LAST + MORE, []))).to_equal(["text 0123456789"])
+        expect(events_of(frame(TEXT, ten) + frame(LAST + MORE, [97]))).to_equal(["bad 1009"])
+        # Judged by the header, before the payload is there.
+        expect(events_of([129, 254, 1, 0] + KEY)).to_equal(["bad 1009"])
+        # A ping is no part of the message.
+        expect(events_of(frame(TEXT, ten) + frame(LAST + PING, ten + ten) + frame(LAST + MORE, []))).to_equal(["ping 20", "text 0123456789"])
+
+    it "must be UTF-8 when they are text: 1007":
+        expect(events_of(frame(LAST + TEXT, [195]))).to_equal(["bad 1007"])
+        expect(events_of(frame(LAST + BINARY, [195]))).to_equal(["binary [195]"])
+
+    it "must follow each other: 1002":
+        expect(events_of(frame(LAST + MORE, [97]))).to_equal(["bad 1002"])
+        expect(events_of(frame(TEXT, [97]) + frame(LAST + TEXT, [97]))).to_equal(["bad 1002"])
+        expect(events_of(frame(TEXT, [97]) + frame(LAST + BINARY, [97]))).to_equal(["bad 1002"])
+
+    it "end with a frame that breaks the protocol: 1002":
+        # A reserved bit, a cut ping, a ping of 126 bytes, no mask, an unknown opcode.
+        for wire in [frame(LAST + 0x40 + TEXT, [97]), frame(PING, [97]), frame(LAST + PING, "a".repeat(126).bytes()), [129u8, 1u8, 97u8], frame(LAST + 0x3, [])]:
+            expect("{wire}: {events_of(wire + frame(LAST + TEXT, [97]), 1000)}").to_equal("{wire}: [bad 1002]")
+
+    it "end with a Close; what comes after it is not read":
+        val after = frame(LAST + TEXT, [97])
+        expect(events_of(after + frame(LAST + CLOSE, []) + after)).to_equal(["text a", "closed 1005"])
+        expect(events_of(frame(LAST + CLOSE, [3, 233, 98]) + after)).to_equal(["closed 1001"])
+        expect(events_of(frame(LAST + CLOSE, [15, 160]))).to_equal(["closed 4000"])
+        var reader = WsMessageReader.new(10)
+        reader.take(frame(LAST + CLOSE, []))
+        expect(reader.take(after).len()).to_equal(0)
+        expect(reader.held_bytes()).to_equal(0)
+        expect(reader.is_inside_message()).to_equal(false)
+
+    it "end with a wrong Close":
+        # 999, 1004, 1005, 1006, 1015, 2000, 5000; one byte alone; a reason that is not UTF-8.
+        for code in [[3, 231], [3, 236], [3, 237], [3, 238], [3, 247], [7, 208], [19, 136], [3]]:
+            expect("{code}: {events_of(frame(LAST + CLOSE, code.map(\value: value as u8)))}").to_equal("{code}: [bad 1002]")
+        expect(events_of(frame(LAST + CLOSE, [3, 232, 195]))).to_equal(["bad 1007"])

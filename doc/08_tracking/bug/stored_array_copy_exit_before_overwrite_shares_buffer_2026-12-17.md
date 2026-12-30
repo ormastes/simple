@@ -1,7 +1,7 @@
 # Stored-array copy: early exit before overwrite shares buffer when the exit fires
 
 - **Date:** 2026-12-17
-- **Status:** OPEN (P2)
+- **Status:** OPEN (P2). 2026-12-23: the filed shape is right on the seed JIT; exits that depend on the new value or on a call still share the buffer, and Stage 2 Cranelift programs are wrong for every shape tried. See `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`.
 - **PR:** #17960 (`work/rel100-copy-planner-fixfwd-20261216`)
 - **Component:** `src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs` (`StoredArrayCopyPlanner::read_after`)
 

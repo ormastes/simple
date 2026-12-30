@@ -144,16 +144,16 @@ plane (MCP assistant) and the operator plane (dashboard).
   └─────┬──────┘   in server) └───────────────────────┘         └──────┬───────┘
         │ editor_mcp_dispatch(session, "editor.…", args)                │ read
         ▼                                                               ▼
-   55 editor.* tools (open_file, read_buffer, edit, search,      assistant_bridge.spl
-   diagnostics, goto_definition, lsp_*, wiki_*)                  + dashboard.views/assistant_*
+   54 editor.* tools (open_file, read_buffer, run_command,       assistant_bridge.spl
+   goto_definition, lsp_*, wiki_*)                               + dashboard.views/assistant_*
 ```
 
 - **Assistant core owns truth** (the store), **dashboard observes**, **bridge
   syncs** — never the source of truth. This is the KAIROS contract.
-- The editor exposes a broader **55-tool in-process `editor.*` command surface** via
-  `editor_mcp_dispatch(session, tool_name, args)` (`src/app/editor/mcp_tools.spl`,
-  registry `editor_mcp_tools()`), so embedded apps/tests can drive the editor
-  (open files, read buffers, edit, run LSP, navigate a wiki vault) over an
+- The editor exposes a broader **54-tool in-process `editor.*` command surface** via
+  `editor_mcp_dispatch(session, tool_name, args)` (`src/app/editor/mcp_tools_helpers.spl`,
+  registry `editor_mcp_tools()` in `mcp_tools.spl`), so embedded apps/tests can drive the editor
+  (open files, read buffers, run LSP, navigate a wiki vault) over an
   explicit `EditSession`.
 
 ## Wired vs. contract-only — read this before relying on anything

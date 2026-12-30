@@ -9,12 +9,20 @@
 use super::collections::RuntimeString;
 use super::core::RuntimeValue;
 use super::dict::RuntimeDict;
-use super::heap::{HeapInt, HeapObjectType};
-use std::sync::{Mutex, OnceLock};
+use super::heap::{HeapInt, HeapMetaRead, HeapObjectType};
+use std::sync::{OnceLock, RwLock, TryLockError};
 
 const PROBES: usize = 64;
 const READ_BOUND: i64 = (3 * PROBES + 1) as i64;
+pub(super) const READ_BUSY: i64 = -2;
+const TRY_LOCK_ATTEMPTS: usize = 64;
 const TOMBSTONE: usize = 1;
+
+enum ReadOutcome {
+    Value(i64),
+    Refused,
+    Busy,
+}
 
 #[derive(Clone, Copy, Default)]
 struct Entry {
@@ -190,10 +198,10 @@ impl Registry {
     }
 }
 
-static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
-fn registry() -> &'static Mutex<Registry> {
+static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
+fn registry() -> &'static RwLock<Registry> {
     REGISTRY.get_or_init(|| {
-        Mutex::new(Registry {
+        RwLock::new(Registry {
             next_id: 1,
             ..Registry::default()
         })
@@ -205,7 +213,7 @@ pub(super) fn registered(addr: usize, kind: u8, bytes: u32) {
     if !indexed_kind(kind) {
         return;
     }
-    if let Ok(mut registry) = registry().lock() {
+    if let Ok(mut registry) = registry().write() {
         registry.register(addr, kind, bytes);
     }
 }
@@ -217,7 +225,7 @@ pub(super) fn unregistered(addr: usize, kind: u8) {
         return;
     }
     if let Some(registry) = REGISTRY.get() {
-        if let Ok(mut registry) = registry.lock() {
+        if let Ok(mut registry) = registry.write() {
             registry.unregister(addr);
         }
     }
@@ -246,7 +254,7 @@ fn mark_dict_scope_watched(dict_addr: usize) {
 
 pub(super) fn cleared() {
     if let Some(registry) = REGISTRY.get() {
-        if let Ok(mut registry) = registry.lock() {
+        if let Ok(mut registry) = registry.write() {
             registry.slots.fill(Entry::default());
             registry.occupied = 0;
             registry.tombstones = 0;
@@ -262,7 +270,7 @@ pub(super) fn cleared() {
 pub(super) struct Mutation(usize);
 
 pub(super) fn mutation(dict: *mut RuntimeDict) -> Mutation {
-    if let Ok(mut registry) = registry().lock() {
+    if let Ok(mut registry) = registry().write() {
         if let Some(index) = registry.lifecycle_index(dict as usize) {
             let descriptor = registry.slots[index].bytes as usize;
             let entry = &mut registry.dictionaries[descriptor];
@@ -283,7 +291,7 @@ pub(super) fn mutation(dict: *mut RuntimeDict) -> Mutation {
 
 impl Drop for Mutation {
     fn drop(&mut self) {
-        if let Ok(mut registry) = registry().lock() {
+        if let Ok(mut registry) = registry().write() {
             if let Some(index) = registry.lifecycle_index(self.0) {
                 let descriptor = registry.slots[index].bytes as usize;
                 registry.dictionaries[descriptor].mutations =
@@ -294,7 +302,7 @@ impl Drop for Mutation {
 }
 
 pub(super) fn storage_replaced(dict: *mut RuntimeDict) {
-    if let Ok(mut registry) = registry().lock() {
+    if let Ok(mut registry) = registry().write() {
         if let Some(index) = registry.lifecycle_index(dict as usize) {
             let descriptor = registry.slots[index].bytes as usize;
             let backing = registry.token();
@@ -367,7 +375,7 @@ fn read(
     owner: Option<i64>,
     epoch: Option<i64>,
     mut fuel: i64,
-    operation: impl FnOnce(&Registry, usize, Descriptor, &mut i64) -> Option<i64>,
+    operation: impl FnOnce(&Registry, usize, Descriptor, &mut i64) -> ReadOutcome,
 ) -> i64 {
     // Exact bound is required even if this particular lookup would be shorter.
     // A caller cannot spend less than the reservation advertised by bound().
@@ -378,12 +386,33 @@ fn read(
     let Some(registry) = REGISTRY.get() else {
         return -1;
     };
-    let Ok(registry) = registry.try_lock() else {
+    let mut guard = None;
+    for attempt in 0..TRY_LOCK_ATTEMPTS {
+        match registry.try_read() {
+            Ok(g) => {
+                guard = Some(g);
+                break;
+            }
+            Err(TryLockError::WouldBlock) => {
+                std::hint::spin_loop();
+                if (attempt & 7) == 7 {
+                    std::thread::yield_now();
+                }
+            }
+            Err(TryLockError::Poisoned(_)) => return -1,
+        }
+    }
+    let Some(registry) = guard else {
+        return READ_BUSY;
+    };
+    let Some((addr, entry)) = admitted(&registry, dict, owner, epoch, &mut fuel) else {
         return -1;
     };
-    admitted(&registry, dict, owner, epoch, &mut fuel)
-        .and_then(|(addr, entry)| operation(&registry, addr, entry, &mut fuel))
-        .unwrap_or(-1)
+    match operation(&registry, addr, entry, &mut fuel) {
+        ReadOutcome::Value(v) => v,
+        ReadOutcome::Refused => -1,
+        ReadOutcome::Busy => READ_BUSY,
+    }
 }
 
 #[no_mangle]
@@ -395,20 +424,20 @@ pub extern "C" fn rt_dict_scope_read_bound_v1() -> i64 {
 pub extern "C" fn rt_dict_scope_read_owner_v1(dict: RuntimeValue, fuel: i64) -> i64 {
     read(dict, None, None, fuel, |_, addr, entry, _| {
         mark_dict_scope_watched(addr);
-        Some(entry.owner)
+        ReadOutcome::Value(entry.owner)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn rt_dict_scope_read_epoch_v1(dict: RuntimeValue, owner: i64, fuel: i64) -> i64 {
-    read(dict, Some(owner), None, fuel, |_, _, entry, _| Some(entry.epoch))
+    read(dict, Some(owner), None, fuel, |_, _, entry, _| ReadOutcome::Value(entry.epoch))
 }
 
 #[no_mangle]
 pub extern "C" fn rt_dict_scope_read_meta_v1(dict: RuntimeValue, owner: i64, epoch: i64, field: i64, fuel: i64) -> i64 {
     read(dict, Some(owner), Some(epoch), fuel, |_, addr, entry, _| {
         let dict = unsafe { &*(addr as *const RuntimeDict) };
-        match field {
+        let value = match field {
             0 => Some(3),
             1 => i64::try_from(dict.len).ok(),
             2 | 3 => i64::try_from(dict.capacity).ok(),
@@ -419,7 +448,8 @@ pub extern "C" fn rt_dict_scope_read_meta_v1(dict: RuntimeValue, owner: i64, epo
                 .checked_mul(2 * std::mem::size_of::<RuntimeValue>() as u64)
                 .and_then(|x| i64::try_from(x).ok()),
             _ => None,
-        }
+        };
+        value.map_or(ReadOutcome::Refused, ReadOutcome::Value)
     })
 }
 
@@ -433,47 +463,59 @@ pub extern "C" fn rt_dict_scope_read_slot_v1(
     byte_index: i64,
     fuel: i64,
 ) -> i64 {
-    read(dict, Some(owner), Some(epoch), fuel, |registry, addr, _, fuel| {
+    read(dict, Some(owner), Some(epoch), fuel, |_registry, addr, _, fuel| {
         let dict = unsafe { &*(addr as *const RuntimeDict) };
         if slot < 0 || slot as u64 >= dict.capacity || !(0..=3).contains(&field) {
-            return None;
+            return ReadOutcome::Refused;
         }
         let key = unsafe { *dict.data.add(slot as usize * 2) };
         if key.is_nil() {
-            return if field == 0 { Some(0) } else { None };
+            return if field == 0 { ReadOutcome::Value(0) } else { ReadOutcome::Refused };
         }
-        let key_addr = address(key)?;
+        let Some(key_addr) = address(key) else {
+            return ReadOutcome::Refused;
+        };
         if *fuel <= 0 {
-            return None;
+            return ReadOutcome::Refused;
         }
         *fuel -= 1;
-        let key_bytes = super::heap::try_read_registered_object_meta(key_addr, HeapObjectType::String)?;
+        let key_bytes = match super::heap::try_read_registered_object_meta_v2(key_addr, HeapObjectType::String) {
+            HeapMetaRead::Found(bytes) => bytes,
+            HeapMetaRead::Busy => return ReadOutcome::Busy,
+            HeapMetaRead::NotFound => return ReadOutcome::Refused,
+        };
         if (key_bytes as usize) < std::mem::size_of::<RuntimeString>() {
-            return None;
+            return ReadOutcome::Refused;
         }
         let text = unsafe { &*(key_addr as *const RuntimeString) };
         if text.len > key_bytes as u64 - std::mem::size_of::<RuntimeString>() as u64 {
-            return None;
+            return ReadOutcome::Refused;
         }
         let value = unsafe { *dict.data.add(slot as usize * 2 + 1) };
         let symbol = if value.is_int() {
             (value.to_raw() as i64) >> 3
         } else {
-            let value_addr = address(value)?;
+            let Some(value_addr) = address(value) else {
+                return ReadOutcome::Refused;
+            };
             if *fuel <= 0 {
-                return None;
+                return ReadOutcome::Refused;
             }
             *fuel -= 1;
-            let value_bytes = super::heap::try_read_registered_object_meta(value_addr, HeapObjectType::Int)?;
+            let value_bytes = match super::heap::try_read_registered_object_meta_v2(value_addr, HeapObjectType::Int) {
+                HeapMetaRead::Found(bytes) => bytes,
+                HeapMetaRead::Busy => return ReadOutcome::Busy,
+                HeapMetaRead::NotFound => return ReadOutcome::Refused,
+            };
             if value_bytes as usize != std::mem::size_of::<HeapInt>() {
-                return None;
+                return ReadOutcome::Refused;
             }
             unsafe { (*(value_addr as *const HeapInt)).value }
         };
         if symbol < 0 {
-            return None;
+            return ReadOutcome::Refused;
         }
-        match field {
+        let result = match field {
             0 => Some(1),
             1 => Some(symbol),
             2 => i64::try_from(text.len).ok(),
@@ -481,7 +523,8 @@ pub extern "C" fn rt_dict_scope_read_slot_v1(
                 Some(unsafe { *((text as *const RuntimeString).add(1) as *const u8).add(byte_index as usize) } as i64)
             }
             _ => None,
-        }
+        };
+        result.map_or(ReadOutcome::Refused, ReadOutcome::Value)
     })
 }
 

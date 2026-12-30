@@ -1,26 +1,38 @@
 #!/bin/sh
+# The ARM64 filesystem-exec probe must print through syscall 60, which writes
+# ONE byte (arg0), then exit 37. EL0 syscalls reach the C dispatcher.
 set -eu
 
 builder=scripts/os/build_simpleos_fs_exec_probe.shs
-handler=examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c
-arm=$(awk '/^ arm64\)/{inside=1} inside{print} /^ ;;/{if(inside)exit}' "$builder")
+owner=examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c
 
-[ "$(printf '%s\n' "$arm" | grep -Fc 'mov x8,#60; svc #0')" -eq 1 ] || { echo 'FAIL: ARM64 probe must issue exactly one stdout SVC' >&2; exit 1; }
-printf '%s\n' "$arm" | grep -Fq 'mov x0,#37; mov x8,#0; svc #0' || { echo 'FAIL: ARM64 probe lacks exit37 SVC' >&2; exit 1; }
-if printf '%s\n' "$arm" | grep -Eq 'ldrb|subs x20|adrp x19'; then echo 'FAIL: ARM64 probe retains byte-stream stdout ABI' >&2; exit 1; fi
-printf '%s\n' "$arm" | grep -Fq 'nonce: .ascii "$placeholder"' || { echo 'FAIL: ARM64 payload identity nonce slot absent' >&2; exit 1; }
+# Compared as a whole, so a changed start, bound, terminator or slot size fails.
+actual=$(awk '/^ arm64\)/{inside=1} inside && /^_start:/{body=1} inside && /^EOF$/{exit} body{print}' "$builder")
+expected=$(cat <<'ASM'
+_start:
+ adrp x19,prefix; add x19,x19,:lo12:prefix; adrp x20,nonce; add x20,x20,:lo12:nonce
+1: ldrb w0,[x19],#1; mov x8,#60; svc #0; cmp x19,x20; b.ne 1b
+ add x20,x20,#96
+2: ldrb w0,[x19],#1; cbz w0,3f; mov x8,#60; svc #0; cmp x19,x20; b.ne 2b
+3: mov x0,#10; mov x8,#60; svc #0
+ mov x0,#37; mov x8,#0; svc #0
+4: wfe; b 4b
+.section .rodata
+prefix: .ascii "SIMPLEOS_FS_EXEC_OK arch=arm64 nonce="
+nonce: .ascii "$placeholder"; .zero 96-(.-nonce)
+ASM
+)
+[ "$actual" = "$expected" ] || { echo 'FAIL: ARM64 probe body differs from the reviewed byte loop' >&2; exit 1; }
 
-grep -Fq 'a1 != arm64_user_stdout_len' "$handler" || { echo 'FAIL: handler exact-length validation absent' >&2; exit 1; }
-grep -Fq 'rt_arm64_user_as_translate(' "$handler" || { echo 'FAIL: handler user-pointer translation absent' >&2; exit 1; }
-grep -Fq '!= arm64_user_stdout_bytes[i]' "$handler" || { echo 'FAIL: handler expected-byte validation absent' >&2; exit 1; }
+write=$(grep -F -A2 'case 60: /* DebugWrite */' "$owner" | tr -d ' \n')
+[ "$write" = 'case60:/*DebugWrite*/serial_putchar((char)(a0&0xFF));return0;' ] || {
+    echo 'FAIL: ARM64 syscall 60 no longer writes one byte from arg0' >&2; exit 1; }
 
 if [ "$#" -gt 0 ]; then
-    elf=$1
-    code=$(llvm-objdump -d "$elf" | awk '/<_start>:/ {inside=1} inside{print} inside && /wfe/{exit}')
-    [ "$(printf '%s\n' "$code" | grep -c 'svc')" -eq 2 ] || { echo 'FAIL: linked probe must contain stdout+exit SVC only' >&2; exit 1; }
-    if printf '%s\n' "$code" | grep -Eq 'ldrb|subs[[:space:]]+x20'; then echo 'FAIL: linked probe retains byte loop' >&2; exit 1; fi
-    printf '%s\n' "$code" | grep -Eq 'mov[[:space:]]+x8, #0x3c' || { echo 'FAIL: linked probe lacks syscall60' >&2; exit 1; }
+    code=$(llvm-objdump -d "$1" | awk '/<_start>:/ {inside=1} inside{print} inside && /wfe/{exit}')
+    [ "$(printf '%s\n' "$code" | grep -c 'svc')" -eq 4 ] || { echo 'FAIL: linked probe must contain four SVC sites' >&2; exit 1; }
+    [ "$(printf '%s\n' "$code" | grep -c 'ldrb')" -eq 2 ] || { echo 'FAIL: linked probe must contain two byte loads' >&2; exit 1; }
     printf '%s\n' "$code" | grep -Eq 'mov[[:space:]]+x0, #0x25' || { echo 'FAIL: linked probe lacks exit37' >&2; exit 1; }
 fi
 
-echo 'PASS: ARM64 FSEXEC probe uses strict one-shot pointer+length stdout ABI'
+echo 'PASS: ARM64 FSEXEC probe streams bytes through syscall 60 and exits 37'

@@ -43,6 +43,9 @@ class SecureEnvConfig:
             val cfg = SecureEnvConfig(required: [], optional: [])
             expect(cfg.required.len()).to_equal(0)
         """
+        if not _is_safe_env_path(path):
+            return Err("invalid env example path")
+
         if not File.exists(path):
             return Err("env example file not found: {path}")
 
@@ -79,24 +82,27 @@ class SecureEnvConfig:
             if trimmed.contains("="):
                 val eq_pos = trimmed.find("=")
                 if val pos = eq_pos:
-                    val name = trimmed.slice(0, pos).trim()
-                    val default_part = trimmed.slice(pos + 1, trimmed.byte_len()).trim()
+                    val tlen = trimmed.byte_len()
+                    if pos > 0 and pos < tlen:
+                        val name = trimmed.slice(0, pos).trim()
+                        val default_part = trimmed.slice(pos + 1, tlen).trim()
 
-                    if next_is_optional or default_part != "":
-                        val default_val: text? = if default_part != "": default_part else: nil
-                        optional_vars = optional_vars.push(EnvVar(
-                            name: name,
-                            description: current_description,
-                            required: false,
-                            default_value: default_val
-                        ))
-                    else:
-                        required_vars = required_vars.push(EnvVar(
-                            name: name,
-                            description: current_description,
-                            required: true,
-                            default_value: None
-                        ))
+                        if _is_valid_env_name(name):
+                            if next_is_optional or default_part != "":
+                                val default_val: text? = if default_part != "": Some(default_part) else: None
+                                optional_vars = optional_vars.push(EnvVar(
+                                    name: name,
+                                    description: current_description,
+                                    required: false,
+                                    default_value: default_val
+                                ))
+                            else:
+                                required_vars = required_vars.push(EnvVar(
+                                    name: name,
+                                    description: current_description,
+                                    required: true,
+                                    default_value: None
+                                ))
 
                 current_description = ""
                 next_is_optional = false
@@ -114,7 +120,7 @@ class SecureEnvConfig:
 
         for v in self.required:
             val value = env.get(v.name)
-            if value == "" or value == nil:
+            if value == "":
                 missing = missing.push(v.name)
 
         if missing.len() > 0:
@@ -124,11 +130,13 @@ class SecureEnvConfig:
 
     # Get the value of an environment variable, falling back to default.
     #
-    # Returns nil only if the variable is not set and has no default.
+    # Returns None only if the variable is not set and has no default.
     fn get(name: text) -> text?:
+        if not _is_valid_env_name(name):
+            return None
         val value = env.get(name)
-        if value != "" and value != nil:
-            return value
+        if value != "":
+            return Some(value)
 
         # Check defaults
         for v in self.optional:
@@ -138,7 +146,7 @@ class SecureEnvConfig:
             if v.name == name:
                 return v.default_value
 
-        nil
+        None
 
     # Require a variable — returns Err if not set and has no default.
     fn require(name: text) -> Result<text, text>:
@@ -147,6 +155,30 @@ class SecureEnvConfig:
             Ok(v)
         else:
             Err("required environment variable not set: {name}")
+
+fn _is_safe_env_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
+fn _is_valid_env_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0 or n > 256:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = name.byte_at(i)
+        if b <= 32 or b == 127 or b == 61:
+            return false
+        i = i + 1
+    true
 
 # Convenience: load and parse a .env.example file.
 fn load_env_config(example_path: text) -> Result<SecureEnvConfig, text>:

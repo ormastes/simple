@@ -25,9 +25,27 @@ fn _sin(x: f64) -> f64:
 # Frame-count helper
 # ============================================================================
 
+val _SOUND_SYNTH_MAX_FRAMES: i64 = 48000000
+
+fn _clamp_sample(v: f64) -> f64:
+    if v != v:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    if v < -1.0:
+        return -1.0
+    v
+
 fn _frames(duration_ms: f64, sample_rate: i64) -> i64:
     """Frame count for a duration: trunc(duration_ms * sample_rate / 1000)."""
-    ((duration_ms * (sample_rate as f64)) / 1000.0) as i64
+    if sample_rate <= 0 or not (duration_ms > 0.0) or duration_ms > 1.7976931348623157e308:
+        return 0
+    val raw = (duration_ms * (sample_rate as f64)) / 1000.0
+    if not (raw > 0.0) or raw > (_SOUND_SYNTH_MAX_FRAMES as f64):
+        if raw > (_SOUND_SYNTH_MAX_FRAMES as f64):
+            return _SOUND_SYNTH_MAX_FRAMES
+        return 0
+    raw as i64
 
 # ============================================================================
 # Generators
@@ -119,11 +137,7 @@ pub fn mix(buffers: [[f64]]) -> [f64]:
         for b in buffers:
             if i < b.len():
                 sum = sum + b[i]
-        if sum > 1.0:
-            sum = 1.0
-        if sum < -1.0:
-            sum = -1.0
-        out.push(sum)
+        out.push(_clamp_sample(sum))
         i = i + 1
     out
 
@@ -133,9 +147,13 @@ pub fn mix(buffers: [[f64]]) -> [f64]:
 
 pub fn apply_lowpass(samples: [f64], cutoff_hz: f64, sample_rate: i64) -> [f64]:
     """One-pole low-pass filter."""
+    if sample_rate <= 0 or not (cutoff_hz > 0.0) or cutoff_hz > 1.7976931348623157e308:
+        return samples
     val dt = 1.0 / (sample_rate as f64)
     val rc = 1.0 / (2.0 * PI * cutoff_hz)
     val alpha = dt / (rc + dt)
+    if alpha != alpha or alpha < 0.0 or alpha > 1.0:
+        return samples
     var out: [f64] = []
     var prev: f64 = 0.0
     for x in samples:
@@ -146,9 +164,13 @@ pub fn apply_lowpass(samples: [f64], cutoff_hz: f64, sample_rate: i64) -> [f64]:
 
 pub fn apply_highpass(samples: [f64], cutoff_hz: f64, sample_rate: i64) -> [f64]:
     """One-pole high-pass filter."""
+    if sample_rate <= 0 or not (cutoff_hz > 0.0) or cutoff_hz > 1.7976931348623157e308:
+        return samples
     val dt = 1.0 / (sample_rate as f64)
     val rc = 1.0 / (2.0 * PI * cutoff_hz)
     val alpha = rc / (rc + dt)
+    if alpha != alpha or alpha < 0.0 or alpha > 1.0:
+        return samples
     var out: [f64] = []
     var prev_in: f64 = 0.0
     var prev_out: f64 = 0.0
@@ -169,11 +191,7 @@ pub fn apply_delay(samples: [f64], time_ms: f64, feedback: f64, sample_rate: i64
         var v = samples[i]
         if delay_frames > 0 and i >= delay_frames:
             v = v + feedback * out[i - delay_frames]
-        if v > 1.0:
-            v = 1.0
-        if v < -1.0:
-            v = -1.0
-        out.push(v)
+        out.push(_clamp_sample(v))
         i = i + 1
     out
 
@@ -253,14 +271,21 @@ pub fn apply_pitch_shift(samples: [f64], pitch_factor: f64, sample_rate: i64) ->
     `samples` unchanged (defined, not an error — callers pass validated SDN
     values; this is a pure function like the other effects)."""
     val n = samples.len()
-    if (n == 0 or pitch_factor <= 0.0):
+    if n == 0 or not (pitch_factor > 0.0) or pitch_factor > 1.7976931348623157e308:
         return samples
-    val out_len = ((n as f64) / pitch_factor) as i64
+    val raw_out_len = (n as f64) / pitch_factor
+    if not (raw_out_len > 0.0):
+        return []
+    val out_len = if raw_out_len > (_SOUND_SYNTH_MAX_FRAMES as f64): _SOUND_SYNTH_MAX_FRAMES else: (raw_out_len as i64)
     var out: [f64] = []
     var i: i64 = 0
     while i < out_len:
         val src_pos = (i as f64) * pitch_factor
-        val idx0 = src_pos as i64
+        var idx0 = src_pos as i64
+        if idx0 >= n:
+            idx0 = n - 1
+        elif idx0 < 0:
+            idx0 = 0
         var idx1 = idx0 + 1
         if idx1 >= n:
             idx1 = n - 1
@@ -276,6 +301,8 @@ pub fn reverb(samples: [f64], sample_rate: i64, room_size: f64, wet: f64) -> [f6
     `wet` (0.0 = dry only, 1.0 = wet only), clamped to [-1.0, 1.0]. Caller
     validates room_size/wet in [0,1] — like apply_delay/apply_lowpass, this
     is an unvalidated pure function."""
+    val safe_room = if not (room_size > 0.0): 0.0 else: (if room_size > 0.99: 0.99 else: room_size)
+    val safe_wet = if not (wet > 0.0): 0.0 else: (if wet > 1.0: 1.0 else: wet)
     val n = samples.len()
     var wet_sig: [f64] = []
     var i: i64 = 0
@@ -283,7 +310,7 @@ pub fn reverb(samples: [f64], sample_rate: i64, room_size: f64, wet: f64) -> [f6
         wet_sig.push(0.0)
         i = i + 1
     for ms in _REVERB_COMB_MS:
-        val tap = _comb_wet(samples, _frames(ms, sample_rate), room_size)
+        val tap = _comb_wet(samples, _frames(ms, sample_rate), safe_room)
         i = 0
         while i < n:
             wet_sig[i] = wet_sig[i] + tap[i]
@@ -293,11 +320,7 @@ pub fn reverb(samples: [f64], sample_rate: i64, room_size: f64, wet: f64) -> [f6
     var out: [f64] = []
     i = 0
     while i < n:
-        var v = samples[i] * (1.0 - wet) + wet_sig[i] * wet
-        if v > 1.0:
-            v = 1.0
-        if v < -1.0:
-            v = -1.0
-        out.push(v)
+        val v = samples[i] * (1.0 - safe_wet) + wet_sig[i] * safe_wet
+        out.push(_clamp_sample(v))
         i = i + 1
     out

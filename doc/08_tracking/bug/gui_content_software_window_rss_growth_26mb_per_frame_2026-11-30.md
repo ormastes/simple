@@ -1,6 +1,6 @@
 # Software GUI content frames grow RSS ~26 MB per frame under `simple run` (2026-11-30)
 
-**Status:** VERIFICATION_PENDING (P2, 2026-12-15: library side done, ~545 KB/frame JIT residue is two filed seed bugs; see the last section). Earlier: reduced 2026-12-01 twice: 27.6 -> ~20 MB/frame (#13180, sfnt), then -> ~1.1 MB/frame on every product path (retained CPU engine per window; see the last section). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
+**Status:** OPEN (P2, reopened 2026-12-23: 716 KB per frame over 50 frames on a seed with both seed fixes, +35 MB, not flat). Earlier: (2026-12-15: library side done, ~545 KB/frame JIT residue is two filed seed bugs; see the last section). Earlier: reduced 2026-12-01 twice: 27.6 -> ~20 MB/frame (#13180, sfnt), then -> ~1.1 MB/frame on every product path (retained CPU engine per window; see the last section). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
 before and after the retained-GUI-engine change (lane `work/gpu-w5-guiperf-20261130`); that
 change does not touch the CPU path and the growth is the same on both trees. Not fixed here.
 

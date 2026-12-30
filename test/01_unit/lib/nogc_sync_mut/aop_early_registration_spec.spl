@@ -1,0 +1,48 @@
+# A registration before init_aop must not stop init_aop: what was registered
+# stays, and the registry is sealed as in the normal order. One example, because
+# init_aop acts only once in a process.
+
+use std.spec.*
+use std.nogc_sync_mut.src.aop.{
+    Aspect, Advice, AdviceKind, AroundAdvice, Pointcut, JoinPoint, AdviceContext,
+    get_registry, get_weaver, init_aop, register_aspect, register_around_advice, wrap_call
+}
+use std.nogc_sync_mut.src.config.{AopConfig}
+
+fn target() -> i64:
+    99
+
+fn allow(ctx: AdviceContext) -> Result<(), text>:
+    Ok(())
+
+fn withholding(ctx: AdviceContext, proceed: fn() -> Result<(), text>) -> Result<(), text>:
+    Ok(())
+
+fn on(op: text) -> Pointcut:
+    Pointcut(kind: JoinPoint.FunctionCall(name: op), pattern: Some(op))
+
+fn plain(name: text) -> Aspect:
+    Aspect(name: name, pointcut: on("other"), advice: Advice(kind: AdviceKind.Before, handler: allow), enabled: true, priority: 10)
+
+describe "AOP registration before init_aop":
+    it "keeps the registrations and seals the registry":
+        register_aspect(plain("early"))
+        register_around_advice(AroundAdvice(name: "stop", pointcut: on("op_stop"), priority: 10, enabled: true, handler: withholding))
+        expect(get_registry().sealed).to_equal(false)
+
+        init_aop(AopConfig.default())
+        var reg = get_registry()
+        expect(reg.sealed).to_equal(true)
+        expect(get_weaver().registry.sealed).to_equal(true)
+        reg.disable_unsafe()
+        reg.unregister_unsafe("early")
+        expect(reg.enabled).to_equal(true)
+        expect(reg.aspects.len()).to_equal(1)
+        expect(reg.around_advices.len()).to_equal(1)
+        expect(wrap_call("op_stop", target).is_err()).to_equal(true)
+
+        # A later registration is still taken; a second init_aop changes nothing.
+        register_aspect(plain("late"))
+        init_aop(AopConfig.default())
+        expect(get_registry().aspects.len()).to_equal(2)
+        expect(get_registry().sealed).to_equal(true)

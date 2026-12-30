@@ -136,6 +136,9 @@ fn resource_db_init():
         val header3 = "# Format: SDN (Simple Data Notation)\n\n"
         file_write(db_path, header + header2 + header3)
 
+fn _rt_escape_sdn(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+
 fn resource_db_record(test_file: text, record: ResourceUsageRecord, violations: text):
     """
     Append resource usage record to database.
@@ -147,10 +150,13 @@ fn resource_db_record(test_file: text, record: ResourceUsageRecord, violations: 
     """
     resource_db_init()
 
+    val safe_test_file = _rt_escape_sdn(test_file)
+    val safe_violations = _rt_escape_sdn(violations)
+
     # Format as SDN entry
     var entry_parts: [text] = []
     entry_parts.push("resource_usage {\n")
-    entry_parts.push("  test_file \"{test_file}\"\n")
+    entry_parts.push("  test_file \"{safe_test_file}\"\n")
     entry_parts.push("  timestamp_ms {record.timestamp_ms}\n")
     entry_parts.push("  duration_ms {record.duration_ms}\n")
     entry_parts.push("  max_cpu_percent {record.max_cpu_percent}\n")
@@ -160,7 +166,7 @@ fn resource_db_record(test_file: text, record: ResourceUsageRecord, violations: 
     entry_parts.push("  max_open_fds {record.max_open_fds}\n")
     entry_parts.push("  max_threads {record.max_threads}\n")
     entry_parts.push("  sample_count {record.sample_count}\n")
-    entry_parts.push("  violations \"{violations}\"\n")
+    entry_parts.push("  violations \"{safe_violations}\"\n")
     entry_parts.push("}\n\n")
     val entry = entry_parts.join("")
 
@@ -178,6 +184,8 @@ fn resource_db_query_worst_cpu(limit: i64) -> [ResourceUsageRecord]:
 
     Note: Simple implementation - loads all records and sorts in memory.
     """
+    if limit <= 0:
+        return []
     val records = resource_db_load_all()
 
     # Sort by max_cpu_percent descending
@@ -196,6 +204,8 @@ fn resource_db_query_worst_memory(limit: i64) -> [ResourceUsageRecord]:
     Returns:
         Array of ResourceUsageRecord sorted by max_memory_mb descending
     """
+    if limit <= 0:
+        return []
     val records = resource_db_load_all()
 
     # Sort by max_memory_mb descending
@@ -345,7 +355,7 @@ fn sort_by_cpu_desc(records: [ResourceUsageRecord]) -> [ResourceUsageRecord]:
 
     while swapped:
         swapped = false
-        for i in (sorted.len() - 1):
+        for i in 0..(sorted.len() - 1):
             if sorted[i].max_cpu_percent < sorted[i + 1].max_cpu_percent:
                 # Swap
                 val temp = sorted[i]
@@ -365,7 +375,7 @@ fn sort_by_memory_desc(records: [ResourceUsageRecord]) -> [ResourceUsageRecord]:
 
     while swapped:
         swapped = false
-        for i in (sorted.len() - 1):
+        for i in 0..(sorted.len() - 1):
             if sorted[i].max_memory_mb < sorted[i + 1].max_memory_mb:
                 # Swap
                 val temp = sorted[i]
@@ -381,20 +391,20 @@ fn sort_by_memory_desc(records: [ResourceUsageRecord]) -> [ResourceUsageRecord]:
 
 fn to_int(s: text) -> i64:
     """Convert string to integer, return 0 on failure"""
-    if s == "" or s == nil:
+    if s == "":
         return 0
     val result = int(s)
     result
 
 fn to_float(s: text) -> f64:
     """Convert string to float, return 0.0 on failure"""
-    if s == "" or s == nil:
+    if s == "":
         return 0.0
 
     # Simple float parsing
     var num_parts: [text] = []
     var has_dot = false
-    for i in s.len():
+    for i in 0..s.len():
         val ch = s[i:i + 1]
         if ch >= "0" and ch <= "9":
             num_parts.push(ch)
@@ -410,17 +420,25 @@ fn to_float(s: text) -> f64:
     if num_str == "" or num_str == "-" or num_str == ".":
         return 0.0
 
-    # Use integer conversion as base
+    val is_negative = num_str.starts_with("-")
+    val body = if is_negative: num_str[1:] else: num_str
     if has_dot:
-        val parts = num_str.split(".")
+        val parts = body.split(".")
         if parts.len() == 2:
-            val int_part = to_int(parts[0])
+            val int_part = if parts[0] == "": 0 else: to_int(parts[0])
             val frac_str = parts[1]
-            val frac_val = to_int(frac_str)
-            val divisor = 100.0  # Assume 2 decimal places
-            int_part + (frac_val / divisor)
+            var frac_val: f64 = 0.0
+            var divisor: f64 = 1.0
+            for j in 0..frac_str.len():
+                val digit = to_int(frac_str[j:j + 1]) as f64
+                divisor = divisor * 10.0
+                frac_val = frac_val + (digit / divisor)
+            val mag = (int_part as f64) + frac_val
+            if is_negative: 0.0 - mag else: mag
         else:
-            to_int(num_str)
+            val mag = to_int(body) as f64
+            if is_negative: 0.0 - mag else: mag
     else:
-        to_int(num_str)
+        val mag = to_int(body) as f64
+        if is_negative: 0.0 - mag else: mag
 

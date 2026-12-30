@@ -40,3 +40,9 @@ hosted C runtime/entry and flip the three gates. Not a Windows-lane fix.
 - Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`):
   - `test/01_unit/compiler/backend/hosted_c_target_guard_spec.spl` -> `26 total, 26 passed, 0 failed` (fail-closed rejection pinned).
 - Remains `open` pending owner decision on hosted rv32 Linux 1.0 scope and rv32 cross C toolchain.
+
+## W15-RISCV Verification (2026-12-27, linux_aarch64_thor, `d79c435f3f6`)
+
+- Confirmed no rv32 Linux cross sysroot exists on `thor` (`/usr/riscv*`, `/usr/lib/riscv*`, `/opt/*riscv*` absent).
+- `test/01_unit/compiler/backend/hosted_c_target_guard_spec.spl` hit `timeout -k 5 180` (`RC=124`) on `FRESH_SIMPLE phase3-a`.
+- Disposition: remains `open` (deferred past 1.0.0; owner product-scope decision + rv32 cross C toolchain pending).

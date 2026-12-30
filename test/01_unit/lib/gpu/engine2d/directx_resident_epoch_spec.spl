@@ -1,0 +1,102 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/directx_resident_2d.spl 30%
+# @tag: unit, gpu, engine2d, directx
+"""Epoch admission of the DirectX resident arena. Needs no DirectX device.
+
+The arena was written against an epoch function with nine arguments and a
+receipt with other fields; neither exists. These cases hold the arena to the
+shared contract in `common/gpu/engine2d/gpu_epoch.spl`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.gpu.directx_2d_web_gui_offload_contract.{
+    DIRECTX_OFFLOAD_TICKET_MISMATCH_REASON,
+    DirectXOffloadProfile,
+    directx_offload_default_binding
+}
+use std.common.gpu.engine2d.gpu_epoch.{
+    ENGINE2D_GPU_PHASE_QUEUED,
+    ENGINE2D_GPU_PHASE_REJECTED,
+    ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL
+}
+use std.common.mission_critical.draw_ir_packed_generation_store_v3.{DRAW_IR_PACKED_REASON_STALE}
+use std.common.ui.draw_ir_v3_execution_route.{
+    DRAW_IR_V3_REASON_CAPACITY_OVERFLOW,
+    DRAW_IR_V3_REASON_DEVICE_FAULT,
+    DRAW_IR_V3_REASON_NONE
+}
+use std.common.ui.draw_ir_v3_ports.{DRAW_IR_V3_CAP_COMPUTE_PASSES}
+use std.gc_async_mut.gpu.engine2d.directx_resident_2d.{
+    ENGINE2D_DIRECTX_CORE_CAPABILITIES,
+    Engine2dDirectXResidentArena,
+    Engine2dDirectXResidentFrame,
+    engine2d_directx_resident_arena,
+    engine2d_directx_resident_request
+}
+
+fn _arena() -> Engine2dDirectXResidentArena:
+    engine2d_directx_resident_arena(7u64, 2u32, 4u32, 2u32)
+
+fn _rows() -> [u64]:
+    [0x1122334455667788u64, 0x99AABBCCDDEEFF00u64, 0x0102030405060708u64]
+
+fn _run(arena: Engine2dDirectXResidentArena, rows: [u64], arena_generation: u64, device: bool, caps: u32, provider: u64) -> Engine2dDirectXResidentFrame:
+    val request = engine2d_directx_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena_generation, 1u64, rows.len().to_i64())
+    arena.frame_with_profile(rows, request, device, caps, DirectXOffloadProfile.DirectXStrict, directx_offload_default_binding(1u32, 1u32, provider))
+
+describe "DirectX resident arena epoch admission":
+    it "queues an admitted frame with the token of its store generation and claims no execution":
+        val arena = _arena()
+        val frame = _run(arena, _rows(), 1u64, true, ENGINE2D_DIRECTX_CORE_CAPABILITIES, 1u64)
+        expect(frame.admitted).to_equal(true)
+        expect(frame.receipt.phase).to_equal(ENGINE2D_GPU_PHASE_QUEUED)
+        expect(frame.receipt.reason_code).to_equal(DRAW_IR_V3_REASON_NONE)
+        expect(frame.receipt.missing_capabilities).to_equal(0u32)
+        expect(frame.receipt.token.is_none()).to_equal(false)
+        if val Some(token) = frame.receipt.token:
+            expect(token.ring_id).to_equal(7u64)
+            expect(token.generation.value).to_equal(frame.generation)
+        expect(frame.receipt.routing_evidence_only).to_equal(true)
+        expect(frame.receipt.device_execution_proven).to_equal(false)
+
+    it "gives every frame its own generation and frees the slot again":
+        val arena = _arena()
+        var last = 0u64
+        var n = 0
+        while n < 5:
+            val frame = _run(arena, _rows(), 1u64, true, ENGINE2D_DIRECTX_CORE_CAPABILITIES, 1u64)
+            expect(frame.admitted).to_equal(true)
+            expect(frame.generation > last).to_equal(true)
+            last = frame.generation
+            n = n + 1
+        expect(arena.frames_submitted).to_equal(5)
+        expect(arena.semantic_rebuilds).to_equal(0)
+
+    it "refuses a stale arena generation":
+        val frame = _run(_arena(), _rows(), 2u64, true, ENGINE2D_DIRECTX_CORE_CAPABILITIES, 1u64)
+        expect(frame.admitted).to_equal(false)
+        expect(frame.receipt.phase).to_equal(ENGINE2D_GPU_PHASE_REJECTED)
+        expect(frame.receipt.terminal).to_equal(true)
+        expect(frame.receipt.reason_code).to_equal(DRAW_IR_V3_REASON_DEVICE_FAULT)
+        expect(frame.receipt.token.is_none()).to_equal(true)
+        expect(frame.store_reason).to_equal(DRAW_IR_PACKED_REASON_STALE)
+
+    it "refuses a ticket of another provider generation":
+        val frame = _run(_arena(), _rows(), 1u64, true, ENGINE2D_DIRECTX_CORE_CAPABILITIES, 2u64)
+        expect(frame.admitted).to_equal(false)
+        expect(frame.receipt.diagnostic).to_equal(DIRECTX_OFFLOAD_TICKET_MISMATCH_REASON)
+
+    it "refuses without a device and without the core capabilities":
+        val arena = _arena()
+        val no_device = _run(arena, _rows(), 1u64, false, ENGINE2D_DIRECTX_CORE_CAPABILITIES, 1u64)
+        expect(no_device.receipt.phase).to_equal(ENGINE2D_GPU_PHASE_REJECTED)
+        val less = _run(arena, _rows(), 1u64, true, DRAW_IR_V3_CAP_COMPUTE_PASSES, 1u64)
+        expect(less.receipt.phase).to_equal(ENGINE2D_GPU_PHASE_REJECTED)
+        expect(arena.frames_submitted).to_equal(0)
+
+    it "refuses more rows than a slot holds and counts no frame":
+        val arena = _arena()
+        val rows: [u64] = [1u64, 2u64, 3u64, 4u64, 5u64]
+        val frame = _run(arena, rows, 1u64, true, ENGINE2D_DIRECTX_CORE_CAPABILITIES, 1u64)
+        expect(frame.admitted).to_equal(false)
+        expect(frame.receipt.reason_code).to_equal(DRAW_IR_V3_REASON_CAPACITY_OVERFLOW)
+        expect(arena.frames_submitted).to_equal(0)

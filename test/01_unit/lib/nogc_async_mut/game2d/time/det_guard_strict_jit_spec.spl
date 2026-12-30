@@ -1,0 +1,44 @@
+# @tag: unit, game2d, jit
+# @cover src/lib/nogc_async_mut/game2d/time/det_guard.spl
+"""Regression guard for jit_lowering_module_alias_and_panic_2026-07-02.
+
+A program using the determinism guard runs under strict JIT without being
+demoted to the interpreter, aborts through `panic` on a wall-clock read outside
+a callback, and `now()` counts nanoseconds.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, getpid, time_now_unix_micros}
+
+val PROGRAM = """use std.nogc_async_mut.game2d.time.det_guard.{now, set_deterministic_mode}
+
+fn main():
+    val start = now()
+    var last = start
+    while last - start < 1000000:
+        last = now()
+    print "one millisecond passed: {last - start < 1000000000}"
+    set_deterministic_mode(true)
+    val refused = now()
+    print "not reached {refused}"
+"""
+
+describe "game2d determinism guard under strict JIT":
+    it "stays compiled, reads nanoseconds and panics outside a callback":
+        val path = get_temp_dir() + "/det_guard_{getpid()}_{time_now_unix_micros()}.spl"
+        val _ = file_write(path, PROGRAM)
+        val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+        env_set("SIMPLE_JIT_STRICT", "1")
+        val (out, err, rc) = run_under_engine(path, "jit")
+        if prev == "":
+            val _ = env_remove_process("SIMPLE_JIT_STRICT")
+        else:
+            env_set("SIMPLE_JIT_STRICT", prev)
+        val _ = file_delete(path)
+        print "det_guard child rc={rc} out={out}"
+        expect(err.contains("engine-demotion")).to_equal(false)
+        expect(out.trim()).to_equal("one millisecond passed: true")
+        expect(rc).to_equal(1)
+        expect(err).to_contain("panic: GAME-DET-001: wall-clock read outside callback in deterministic mode")

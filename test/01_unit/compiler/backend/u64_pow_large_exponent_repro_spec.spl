@@ -1,0 +1,67 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: self-hosted HIR interpreter u64 power with exponent >= 2^63
+
+Reproducer for `selfhosted_run_u64_pow_large_exponent_refused_2026-12-23`:
+1. `1u64 ** 9223372036854775808u64` failed in the self-hosted HIR interpreter with
+   `negative exponent not supported for integers` because `interpreter_binop.spl`
+   checked `r < 0` on the signed `i64` view without checking whether the exponent
+   was unsigned, and `interp_pow_i64` used signed `e > 0` / arithmetic `e >> 1`.
+2. `test/fixtures/compiler/cranelift_arithmetic/power_remainder.spl` stopped at
+   check 26 (`unsigned_power(1u64, 9223372036854775808u64) != 1u64`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_interp_str(source: text, mod_name: text) -> text:
+    val filename = mod_name + ".spl"
+    val ast = parse_full_frontend(source, filename, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename(filename)
+    val hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "ok"
+        case Err(e): "error: " + e.message
+
+val REPRO_RETURN_SOURCE: text = r"""
+fn upow(base: u64, exponent: u64) -> u64:
+    base ** exponent
+fn fpow(a: f64, b: f64) -> f64:
+    a ** b
+fn main() -> text:
+    val l1 = "{fpow(2.0, 3.0)} {fpow(2.0, -1.0)} {fpow(9.0, 0.5)} {fpow(-2.0, 3.0)} {2.0 ** 3} {3 ** 4}"
+    val l2 = "{upow(3u64, 4u64)} {upow(1u64, 9223372036854775807u64)}"
+    val l3 = "{upow(1u64, 9223372036854775808u64)}"
+    l1 + "\n" + l2 + "\n" + l3
+"""
+
+describe "u64 power with exponent >= 2^63 reproducer":
+    it "evaluates the canonical u64_pow_large_exponent fixture on the pure-Simple HIR interpreter":
+        step("Run test/fixtures/repro/vpclean_l4/u64_pow_large_exponent.spl on the pure-Simple HIR interpreter")
+        val fixture = file_read("test/fixtures/repro/vpclean_l4/u64_pow_large_exponent.spl")
+        expect(run_hir_interp_str(fixture, "u64_pow_large_exponent")).to_equal("ok")
+        step("Check exact formatted values matching the fixture's three output lines")
+        expect(run_hir_interp_str(REPRO_RETURN_SOURCE, "u64_pow_return")).to_equal(
+            "8.0 0.5 3.0 -8.0 8.0 81\n81 1\n1"
+        )
+
+    it "passes all 31 checks of power_remainder.spl on the pure-Simple HIR interpreter":
+        step("Run test/fixtures/compiler/cranelift_arithmetic/power_remainder.spl on the pure-Simple HIR interpreter")
+        val fixture = file_read("test/fixtures/compiler/cranelift_arithmetic/power_remainder.spl")
+        expect(run_hir_interp_str(fixture, "power_remainder")).to_equal("int:0")

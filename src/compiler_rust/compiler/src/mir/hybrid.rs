@@ -9,7 +9,10 @@
 
 use std::collections::HashSet;
 
+use simple_parser::ast::Node;
+
 use super::{MirFunction, MirInst, MirModule};
+use crate::hir::{HirType, TypeId, TypeRegistry};
 
 /// Apply hybrid execution transformation to a MIR module.
 ///
@@ -122,6 +125,136 @@ fn transform_function(func: &mut MirFunction, non_compilable: &HashSet<String>,
 
         block.instructions = new_instructions;
     }
+}
+
+/// Row of the float payloads that cross without a mark.
+const FLOAT_ROW: &str = "seed_smf_unmarked_float_payload_crossing_2026-12-23";
+
+/// A call from compiled code into the interpreter whose signature holds a type
+/// that the bridge cannot convert, and the bug row that says why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeCrossing {
+    pub caller: String,
+    pub callee: String,
+    pub type_name: String,
+    pub bug: &'static str,
+}
+
+/// The first call that hands a value across the interpreter bridge, or gets one
+/// back, that the bridge cannot convert. Run it after [`apply_hybrid_transform`].
+///
+/// A struct, class or trait value is the bare address of its fields in compiled
+/// code: such a call reads and frees foreign memory ([`STRUCT_ROW`]). A lone
+/// float payload is the bare number, and only a concrete user enum or `Option`
+/// shows that it is one ([`FLOAT_ROW`]). Only calls that
+/// compiled code can reach count: a call inside a function that is itself only
+/// interpreted never crosses. A module without `main` is a library; it is
+/// entered through `library_names` (functions, or owners of methods), or
+/// through any function when they are not known. A value behind `any` or a type
+/// parameter is not visible here.
+pub fn first_unconvertible_crossing(
+    module: &MirModule,
+    items: &[Node],
+    library_names: Option<&HashSet<String>>,
+) -> Option<BridgeCrossing> {
+    let mut crossings = Vec::new();
+    for func in &module.functions {
+        for inst in func.blocks.iter().flat_map(|block| &block.instructions) {
+            let MirInst::InterpCall { func_name, .. } = inst else {
+                continue;
+            };
+            if let Some((type_name, bug)) = unconvertible_in_signature(module, items, func_name) {
+                crossings.push(BridgeCrossing {
+                    caller: func.name.clone(),
+                    callee: func_name.clone(),
+                    type_name,
+                    bug,
+                });
+            }
+        }
+    }
+    let has_main = module.functions.iter().any(|func| func.name == "main");
+    if crossings.is_empty() || (!has_main && library_names.is_none()) {
+        return crossings.into_iter().next();
+    }
+    let mut compiled = module.clone();
+    if let (false, Some(names)) = (has_main, library_names) {
+        for func in &mut compiled.functions {
+            let owner = func.name.split('.').next().unwrap_or(&func.name);
+            if names.contains(owner) {
+                // One of the root attributes of `reachable_function_names`.
+                func.attributes.push("export".to_string());
+            }
+        }
+    }
+    for block in compiled.functions.iter_mut().flat_map(|func| &mut func.blocks) {
+        block
+            .instructions
+            .retain(|inst| !matches!(inst, MirInst::InterpCall { .. }));
+    }
+    let reachable = super::reachable_function_names(&compiled);
+    crossings
+        .into_iter()
+        .find(|crossing| reachable.contains(&crossing.caller))
+}
+
+fn unconvertible_in_signature(module: &MirModule, _items: &[Node], name: &str) -> Option<(String, &'static str)> {
+    let func = module.functions.iter().find(|func| func.name == name)?;
+    let mut seen = HashSet::new();
+    func.params
+        .iter()
+        .map(|param| param.ty)
+        .chain([func.return_type])
+        .find_map(|ty| unconvertible_in_type(&module.type_registry, ty, &mut seen))
+}
+
+fn unconvertible_in_type(
+    types: &TypeRegistry,
+    id: TypeId,
+    seen: &mut HashSet<TypeId>,
+) -> Option<(String, &'static str)> {
+    if !seen.insert(id) {
+        return None;
+    }
+    let inner: Vec<TypeId> = match types.get(id)? {
+        HirType::Struct { fields, .. } => fields.iter().map(|(_, ty)| *ty).collect(),
+        HirType::Enum {
+            name,
+            variants,
+            generic_params,
+            type_bindings,
+            ..
+        } if name != "Option" && {
+            let erased = name == "Result" || !generic_params.is_empty() || !type_bindings.is_empty();
+            let is_float = |ty: &TypeId| *ty == TypeId::F32 || (erased && *ty == TypeId::F64);
+            type_bindings.values().any(is_float)
+                || variants
+                    .iter()
+                    .any(|(_, fields)| matches!(fields.as_deref(), Some([ty]) if is_float(ty)))
+        } =>
+        {
+            return Some((name.clone(), FLOAT_ROW));
+        }
+        HirType::Pointer { inner, .. } | HirType::Promise { inner } => vec![*inner],
+        HirType::Array { element, .. } => vec![*element],
+        HirType::Tuple(fields) => fields.clone(),
+        HirType::LabeledTuple(fields) => fields.iter().map(|(_, ty)| *ty).collect(),
+        HirType::Dict { key, value } => vec![*key, *value],
+        HirType::Union { variants } => variants.clone(),
+        HirType::Enum {
+            variants,
+            type_bindings,
+            ..
+        } => variants
+            .iter()
+            .filter_map(|(_, fields)| fields.as_ref())
+            .flatten()
+            .chain(type_bindings.values())
+            .copied()
+            .collect(),
+        _ => return None,
+    };
+    inner.into_iter().find_map(|ty| unconvertible_in_type(types, ty, seen))
 }
 
 /// Check if a function is in the non-compilable set or calls non-compilable functions.

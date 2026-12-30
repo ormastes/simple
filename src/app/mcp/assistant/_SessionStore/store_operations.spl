@@ -72,8 +72,11 @@ fn assistant_store_create_session_record(root: text, session: AssistantSessionRe
         normalized.last_event_detail = assistant_first_non_empty([normalized.summary, normalized.objective, normalized.state])
     if normalized.last_event_kind.trim() == "":
         normalized.last_event_kind = assistant_first_non_empty([normalized.state, "session"])
+    val out_path = assistant_store_session_path(root: root, session_id: normalized.session_id)
+    if out_path == "":
+        return None
     assistant_store_ensure_dirs(root)
-    if not assistant_store_write_json(path: assistant_store_session_path(root: root, session_id: normalized.session_id), value: assistant_store_session_record_to_json_text(normalized)):
+    if not assistant_store_write_json(path: out_path, value: assistant_store_session_record_to_json_text(normalized)):
         return None
     assistant_store_load_session(root: root, session_id: normalized.session_id)
 
@@ -81,12 +84,13 @@ fn assistant_store_load_session(root: text, session_id: text) -> AssistantSessio
     if session_id.trim() == "":
         return None
     val path = assistant_store_session_path(root: root, session_id: session_id)
-    if not file_exists(path):
+    if path == "" or not file_exists(path):
         return None
     val content = file_read(path)
     if content.trim() == "":
         return None
     var session = assistant_store_session_record_from_json_text(content)
+    session.session_id = session_id
     session = _assistant_session_merge_timeline(root, session)
     session = _assistant_session_merge_notifications(root, session)
     session = _assistant_session_finalize(session)
@@ -134,10 +138,14 @@ fn assistant_store_append_event_record(root: text, event: AssistantTimelineRecor
         normalized.source = "assistant"
     if normalized.session_id.trim() == "":
         return None
-    assistant_store_ensure_dirs(root)
-    if not assistant_store_append_jsonl(path: assistant_store_timeline_path(root: root, session_id: normalized.session_id), line: assistant_store_timeline_record_to_json_text(normalized)):
+    val tl_path = assistant_store_timeline_path(root: root, session_id: normalized.session_id)
+    val notif_path = assistant_store_notifications_path(root: root, session_id: normalized.session_id)
+    if tl_path == "" or notif_path == "":
         return None
-    assistant_store_append_jsonl(path: assistant_store_notifications_path(root: root, session_id: normalized.session_id), line: assistant_store_timeline_record_to_json_text(normalized))
+    assistant_store_ensure_dirs(root)
+    if not assistant_store_append_jsonl(path: tl_path, line: assistant_store_timeline_record_to_json_text(normalized)):
+        return None
+    assistant_store_append_jsonl(path: notif_path, line: assistant_store_timeline_record_to_json_text(normalized))
     val loaded = assistant_store_load_session(root: root, session_id: normalized.session_id)
     match loaded:
         case Some(session):
@@ -291,11 +299,13 @@ fn assistant_store_prune_session_retention(root: text, session_id: text, max_tim
     val resolved_session_id = session_id.trim()
     if resolved_session_id == "":
         return _assistant_retention_result("", "rejected", "missing_session_id", 0, 0, 0, 0, "")
+    val timeline_path = assistant_store_timeline_path(root: root, session_id: resolved_session_id)
+    val notifications_path = assistant_store_notifications_path(root: root, session_id: resolved_session_id)
+    if timeline_path == "" or notifications_path == "":
+        return _assistant_retention_result("", "rejected", "invalid_session_id", 0, 0, 0, 0, "")
     val loaded = assistant_store_load_session(root: root, session_id: resolved_session_id)
     match loaded:
         case Some(session):
-            val timeline_path = assistant_store_timeline_path(root: root, session_id: resolved_session_id)
-            val notifications_path = assistant_store_notifications_path(root: root, session_id: resolved_session_id)
             val timeline_lines = _assistant_jsonl_tail_lines(timeline_path, _assistant_positive_limit(max_timeline_events))
             val notification_lines = _assistant_jsonl_tail_lines(notifications_path, _assistant_positive_limit(max_notifications))
             _assistant_write_jsonl_lines(timeline_path, timeline_lines.retained)
@@ -310,13 +320,15 @@ fn assistant_store_generate_session_digest(root: text, session_id: text, max_dig
     val resolved_session_id = session_id.trim()
     if resolved_session_id == "":
         return _assistant_digest_result("", "rejected", "missing_session_id", "", "", 0, 0)
+    val digest_path = assistant_store_digest_path(root: root, session_id: resolved_session_id)
+    if digest_path == "":
+        return _assistant_digest_result("", "rejected", "invalid_session_id", "", "", 0, 0)
     val loaded = assistant_store_load_session(root: root, session_id: resolved_session_id)
     match loaded:
         case Some(session):
             val checkpoint_id = _assistant_digest_checkpoint_id(session)
             val digest_text = _assistant_digest_text(session)
             val line = _assistant_digest_json_line(session.session_id, checkpoint_id, digest_text, session)
-            val digest_path = assistant_store_digest_path(root: root, session_id: session.session_id)
             assistant_store_ensure_dirs(root)
             if not assistant_store_append_jsonl(path: digest_path, line: line):
                 return _assistant_digest_result(session.session_id, "failed", "digest_write_failed", checkpoint_id, digest_text, 0, 0)
@@ -338,7 +350,7 @@ fn _assistant_positive_limit(value: i64) -> i64:
     value
 
 fn _assistant_jsonl_tail_lines(path: text, limit: i64) -> _AssistantStoreJsonlTail:
-    if not file_exists(path):
+    if path.trim() == "" or not file_exists(path):
         return _AssistantStoreJsonlTail(retained: [], dropped: 0)
     val content = file_read(path)
     var lines: [text] = []
@@ -356,6 +368,8 @@ fn _assistant_jsonl_tail_lines(path: text, limit: i64) -> _AssistantStoreJsonlTa
     _AssistantStoreJsonlTail(retained: retained, dropped: lines.len() - retained.len())
 
 fn _assistant_write_jsonl_lines(path: text, lines: [text]) -> bool:
+    if path.trim() == "":
+        return false
     if lines.len() == 0:
         return file_write(path, "")
     file_write(path, lines.join("\n") + "\n")
@@ -414,7 +428,7 @@ fn _assistant_json_i64(value: any, keys: [text]) -> i64:
     for key in keys:
         val raw = json_to_number(json_object_get(value, key))
         if raw.is_some():
-            return raw.to_int() ?? 0
+            return (raw ?? 0.0) as i64
     0
 
 fn _assistant_session_record_from_value(value: any) -> AssistantSessionRecord:

@@ -1,0 +1,107 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+Reproducer spec for `native_tuple_destructure_copies_fresh_array_2026-12-22`.
+
+Verifies that unpacking an array out of a freshly returned tuple
+(`val (px, k) = make(n)` and `var (px, k) = make_u32(n)`) emits ZERO array
+copy loops (`rt_array_new`/`rt_array_push`/`rt_array_copy`) in the caller and
+moves the dead local array directly into the returned tuple in the callee.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn lower_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+val TUPLE_REPRO_FIXTURE = """
+fn make_i64(n: i64) -> ([i64], i64):
+    var xs: [i64] = []
+    for i in 0..n:
+        xs.push(i * 3)
+    (xs, n)
+
+fn make_u32(n: i64) -> ([u32], i64):
+    var px: [u32] = []
+    for i in 0..n:
+        px.push((i % 256) as u32)
+    (px, n)
+
+fn unpack_val_read(n: i64) -> i64:
+    val (px, k) = make_i64(n)
+    px.len() + k + px[n - 1]
+
+fn unpack_var_mut(n: i64) -> i64:
+    var (px, k) = make_u32(n)
+    px[0] = 77u32
+    (px[0] as i64) + px.len() + k
+
+fn main() -> i64:
+    val a = unpack_val_read(1000)
+    val b = unpack_var_mut(1000)
+    print "{a} {b}"
+    0
+"""
+
+describe "native tuple destructure fresh array move (repro)":
+    it "emits zero array copy loops in caller and callee when unpacking freshly returned tuples":
+        val mir = lower_mir(TUPLE_REPRO_FIXTURE)
+        expect(count_calls(mir, "make_i64", "rt_array_new")).to_equal(0)
+        expect(count_calls(mir, "make_u32", "rt_array_new")).to_equal(0)
+        expect(count_calls(mir, "unpack_val_read", "rt_array_new")).to_equal(0)
+        expect(count_calls(mir, "unpack_val_read", "rt_array_push")).to_equal(0)
+        expect(count_calls(mir, "unpack_val_read", "rt_array_copy")).to_equal(0)
+        expect(count_calls(mir, "unpack_var_mut", "rt_array_new")).to_equal(0)
+        expect(count_calls(mir, "unpack_var_mut", "rt_array_push")).to_equal(0)
+        expect(count_calls(mir, "unpack_var_mut", "rt_array_copy")).to_equal(0)
+
+    if host_os() == "linux":
+        it "produces exact results natively under M_PERTURB=165":
+            val out = native_program_output(TUPLE_REPRO_FIXTURE, "w4p_repro_tup_move")
+            expect(out).to_equal("4997 2077\n")

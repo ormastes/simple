@@ -1,0 +1,70 @@
+# @cover src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl
+# @cover src/compiler_rust/compiler/src/impl_duplicate_check.rs
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `selfhosted_top_level_overload_runs_last_definition_2026-12-23`:
+- A module has one top-level function per name (neither by parameter type nor
+  by parameter count).
+- Both the self-hosted frontend and the Rust seed (interpreter and JIT) must
+  refuse overloaded top-level functions by default with a clear diagnostic
+  naming both places.
+- `SIMPLE_DUPLICATE_FUNCTION_CHECK=warning` warns and accepts; `off` suppresses.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+
+val PROBE = "test/fixtures/compiler/duplicate_function/parse_probe.spl"
+val OVERLOAD_FIXTURE = "test/fixtures/repro/rel100_c21f_b/function_overload.spl"
+
+fn simple_bin() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "": "bin/simple" else: configured
+
+fn selfhosted_probe(level: text, fixture: text) -> text:
+    val (out, err, code) = process_run_timeout("env", [
+        "SIMPLE_LIB=src",
+        "SIMPLE_EXECUTION_MODE=interpret",
+        "SIMPLE_DUPLICATE_FUNCTION_CHECK=" + level,
+        simple_bin(), "run", PROBE, fixture
+    ], 300000)
+    "exit={code}\n{out}{err}"
+
+fn seed_run(mode: text, level: text, fixture: text) -> text:
+    val (out, err, code) = process_run_timeout("env", [
+        "SIMPLE_LIB=src",
+        "SIMPLE_EXECUTION_MODE=" + mode,
+        "SIMPLE_DUPLICATE_FUNCTION_CHECK=" + level,
+        simple_bin(), "run", fixture
+    ], 300000)
+    "exit={code}\n{out}{err}"
+
+describe "selfhosted_top_level_overload_runs_last_definition_2026-12-23 repro":
+    it "refuses function_overload.spl by default in the self-hosted frontend":
+        val out = selfhosted_probe("", OVERLOAD_FIXTURE)
+        expect(out).to_contain("refused")
+        expect(out).to_contain("function `pick` is overloaded")
+        expect(out).to_contain(OVERLOAD_FIXTURE + ":1 and " + OVERLOAD_FIXTURE + ":4")
+
+    it "refuses function_overload.spl by default in the interpreter lane":
+        val out = seed_run("interpret", "", OVERLOAD_FIXTURE)
+        expect(out.contains("exit=0")).to_equal(false)
+        expect(out).to_contain("function `pick` is overloaded")
+        val has_both_places = out.contains("line 1 and line 4") or out.contains(OVERLOAD_FIXTURE + ":1 and " + OVERLOAD_FIXTURE + ":4")
+        expect(has_both_places).to_equal(true)
+
+    it "refuses function_overload.spl by default in the JIT lane":
+        val out = seed_run("jit", "", OVERLOAD_FIXTURE)
+        expect(out.contains("exit=0")).to_equal(false)
+        expect(out).to_contain("function `pick` is overloaded")
+
+    it "warns and accepts function_overload.spl when SIMPLE_DUPLICATE_FUNCTION_CHECK=warning in both lanes":
+        val sh = selfhosted_probe("warning", OVERLOAD_FIXTURE)
+        expect(sh).to_contain("exit=0")
+        expect(sh).to_contain("accepted")
+        expect(sh).to_contain("warning: function `pick` is overloaded")
+
+        val sd = seed_run("interpret", "warning", OVERLOAD_FIXTURE)
+        expect(sd).to_contain("exit=0")
+        expect(sd).to_contain("warning: function `pick` is overloaded")
+        expect(sd).to_contain("pick=")

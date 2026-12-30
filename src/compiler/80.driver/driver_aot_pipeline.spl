@@ -9,6 +9,8 @@ use compiler.backend.backend_plugin.plugin_search.{resolve_backend_plugin_path_v
 use compiler.backend.static_backend_registry.{active_static_backend_table_v1, select_static_backend_v1}
 use std.nogc_async_mut.io.env_ops.{host_os}
 use compiler.driver.driver_log_helpers.{log_debug, log_error, log_phase, log_bootstrap_flat_warning, log_build_progress, log_build_progress_failure}
+use compiler.driver.driver_aop_match_report_v1.{aop_ledger_matches_write_v1, aop_ledger_unmatched_warnings_v1}
+use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.driver.driver_ice_boundary.{ice_boundary_finalize}
 use compiler.hir.hir_lowering.items.{bootstrap_hir_modules_reset}
 use compiler.hir.hir_types.{HirImport}
@@ -19,7 +21,7 @@ use compiler.hir.hir_types.{HirImport}
 # doc/08_tracking/bug/block_scoped_use_no_op_symbol_resolution_2026-08-18.md
 use compiler.driver.cache.cache_validator.{source_to_cache_path}
 use compiler.driver.cache.cache_root.{machine_cache_root}
-use compiler.driver.driver_aot_smf_output.{smf_entry_source_input_v1, smf_record_manifest_row_v1}
+use compiler.driver.driver_aot_smf_output.{smf_entry_source_input_v1, smf_record_manifest_row_v1, smf_effective_output_mode_v1}
 use compiler.driver.bootstrap_k1_selected.{
     bootstrap_compile_to_native_local
 }
@@ -36,7 +38,7 @@ use compiler.driver.driver_build.native_group_request.{native_group_request_path
 use compiler.driver.driver_mem_snapshot.{mem_snapshot_begin, mem_snapshot_begin_error,
     mem_snapshot_finish_with_outcome, mem_snapshot_link_outcome_v1}
 use compiler.driver.driver_build.native_staged_codegen.{NativeStagedCodegenStateV1,
-    NATIVE_STAGED_CODEGEN_BATCH_ENV_V1, native_staged_codegen_batch_size_v1,
+    NATIVE_STAGED_CODEGEN_BATCH_ENV_V1, native_staged_codegen_batch_size_for_mode_v1,
     native_staged_codegen_batch_attribute_v1}
 use compiler.driver.driver_build.batch_memory_reclaim_v1.{batch_memory_accounting_verbose_v1,
     batch_mir_estimate_bytes_v1, batch_mir_reclaim_module_v1,
@@ -46,7 +48,7 @@ use compiler.driver.driver_build.native_mir_shard.{NATIVE_MIR_SHARD_QUEUE_ENV_V1
     native_mir_shard_spec_v1, native_mir_shard_queue_v1, native_mir_shard_owner_v1,
     native_mir_shard_link_ledger_v1, native_mir_shard_publish_pass_v1,
     native_mir_shard_publish_batch_v1, native_mir_shard_batch_publish_due_v1,
-    native_mir_shard_link_inputs_v1, native_mir_shard_module_passed_v1,
+    native_mir_shard_link_inputs_v1, native_mir_shard_link_refused_v1, native_mir_shard_module_passed_v1,
     native_mir_shard_smf_part_write_v1, native_mir_shard_smf_part_read_v1}
 use compiler.driver.driver_build.smf_object_spool_v1.{smf_object_spool_put_v1,
     smf_object_spool_has_v1, smf_object_spool_get_v1, smf_object_spool_release_v1,
@@ -213,7 +215,7 @@ impl CompilerDriver:
         log_build_progress("mir", "modules", 0, self.ctx.hir_modules.len(),
             "lower_to_mir", 4, 6, 0, 0, "running")
         log_phase("aot:lower_to_mir:start")
-        val staged_batch = native_staged_codegen_batch_size_v1()
+        val staged_batch = native_staged_codegen_batch_size_for_mode_v1(self.ctx.options.low_memory)
         if staged_batch < 0:
             return Some(CompileResult.CodegenError(
                 "{NATIVE_STAGED_CODEGEN_BATCH_ENV_V1} must be a non-negative decimal module count (0 disables staged native codegen)"))
@@ -333,6 +335,18 @@ impl CompilerDriver:
                 self.ctx.mir_modules.len(), self.ctx.mir_modules.len(),
                 "done", 4, 6, 0, 0, "running")
 
+            # Before the optimiser: a call it inlines must already carry its advice.
+            log_phase("aot:weave_aop:start")
+            log_build_progress("weave_aop", "modules", 0,
+                self.ctx.mir_modules.len(), "start", 4, 6, 0, 0, "running")
+            self.weave_aop()
+            if self.native_staged_codegen.active and self.native_staged_codegen.shard_queue == "":
+                self.emit_aop_unmatched_advice_warnings_v1()
+            log_phase("aot:weave_aop:done")
+            log_build_progress("weave_aop", "modules",
+                self.ctx.mir_modules.len(), self.ctx.mir_modules.len(),
+                "done", 4, 6, 0, 0, "running")
+
             log_build_progress("optimize_mir", "modules", 0,
                 self.ctx.mir_modules.len(), "start", 4, 6, 0, 0, "running")
             log_phase("aot:optimize_mir:start")
@@ -344,15 +358,6 @@ impl CompilerDriver:
                 self.optimize_mir_level(mir_opt_level)
             log_phase("aot:optimize_mir:done")
             log_build_progress("optimize_mir", "modules",
-                self.ctx.mir_modules.len(), self.ctx.mir_modules.len(),
-                "done", 4, 6, 0, 0, "running")
-
-            log_phase("aot:weave_aop:start")
-            log_build_progress("weave_aop", "modules", 0,
-                self.ctx.mir_modules.len(), "start", 4, 6, 0, 0, "running")
-            self.weave_aop()
-            log_phase("aot:weave_aop:done")
-            log_build_progress("weave_aop", "modules",
                 self.ctx.mir_modules.len(), self.ctx.mir_modules.len(),
                 "done", 4, 6, 0, 0, "running")
 
@@ -413,7 +418,7 @@ impl CompilerDriver:
         # go-to-end with failures recorded: only the per-module native lane can
         # emit the good objects without linking; every other dispatch would
         # turn a partial module set into an output, so it stops here.
-        # Default dynload (OutputFormat.Both) is downgraded to Native first:
+        # --emit-smf (OutputFormat.Both) is downgraded to Native first:
         # the link is blocked, so the SMF half is not needed.
         if go_to_end_enabled_v1() and self.go_to_end.len() > 0:
             var go_to_end_options = self.ctx.options
@@ -557,6 +562,15 @@ impl CompilerDriver:
                 self.native_staged_codegen.smf_part_objects)
             self.native_staged_codegen.smf_part_manifests = {}
             return CompileResult.Success(output)
+        if recorded_parts > 1 and smf_effective_output_mode_v1(self.ctx.options.smf_output_mode, Target.of_build(self.ctx.options.native_target)) == "object_image":
+            # This copy is a cache entry nobody asked for by name, and the
+            # object image of a whole program holds every module object in
+            # memory at once. A program of several modules gets no copy (the
+            # next run interprets the source); `compile -o x.smf` writes one.
+            self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
+                self.native_staged_codegen.smf_part_objects)
+            self.native_staged_codegen.smf_part_manifests = {}
+            return CompileResult.Success(output)
         val source_path = smf_entry_source_input_v1(self.ctx.options.input_files)
         val smf_cache_path = source_to_cache_path(source_path, native_build_cache_dir(), ".smf")
         val smf_result = self.compile_to_smf(smf_cache_path)
@@ -568,6 +582,10 @@ impl CompilerDriver:
                 case Err(read_error): return CompileResult.CodegenError(read_error)
             # Row identity (triple/profile/families) matches the SMF's record.
             smf_record_manifest_row_v1(self.ctx.options, source_path, smf_cache_path, hash_text(src))
+        else:
+            val smf_errors = smf_result.get_errors()
+            val reason = if smf_errors.len() > 0: smf_errors.join("; ") else: "unknown error"
+            print "[smf-package] cache copy skipped path={smf_cache_path} reason={reason}"
         return CompileResult.Success(output)
 
     me go_to_end_finish_v1(object_count: i64, built_modules: [text]) -> CompileResult:
@@ -823,9 +841,9 @@ impl CompilerDriver:
         if self.ctx.error_count_value == errors_at_batch_start and not self.native_staged_codegen.lowering_failed and
                 not self.native_staged_codegen.verify_failed:
             val _async_state_machines = self.process_async()
+            self.weave_aop()
             if (env_get_opt("SIMPLE_BOOTSTRAP_SKIP_MIR_OPT") ?? "") != "1":
                 self.optimize_mir_level(self.ctx.options.opt_level ?? 0)
-            self.weave_aop()
             self.apply_debug_trace()
         var batch_failed = self.ctx.error_count_value != errors_at_batch_start
         if not batch_failed and not self.native_staged_codegen.lowering_failed and
@@ -917,6 +935,17 @@ impl CompilerDriver:
         log_phase("aot:staged_codegen:batch:done index={batch_index} released={batch_names.len()} ok={batch_ok}")
         true
 
+    me shard_publish_aop_matches_v1(queue: text, name: text, ledger_name: text):
+        if queue == "" or ledger_name == "":
+            return
+        var source_path = ""
+        for src in self.ctx.sources:
+            if src.module_name == name or src.path == name:
+                source_path = src.path
+                break
+        val report = self.build_aop_unit_match_report_v1(name, source_path)
+        aop_ledger_matches_write_v1(queue, ledger_name, report)
+
     me shard_publish_flushed_batch_v1(batch_names: [text], outcomes_before: i64) -> bool:
         """Publish the PASS terminals of one cleanly flushed staged batch of a
         MIR shard worker (native_mir_shard_publish_batch_v1). The end-of-run
@@ -934,11 +963,15 @@ impl CompilerDriver:
             for name in batch_names:
                 if self.go_to_end.is_excluded(name):
                     excluded = excluded.push(name)
+        for name in batch_names:
+            val ledger_name = self.native_staged_codegen.shard_ledger_names.get(name) ?? name
+            self.shard_publish_aop_matches_v1(self.native_staged_codegen.shard_queue, name, ledger_name)
         native_mir_shard_publish_batch_v1(self.native_staged_codegen.shard_queue, batch_names,
             self.native_staged_codegen.shard_claimed_names, outcome_labels,
             self.native_staged_codegen.module_objects, self.native_staged_codegen.module_functions,
             self.native_staged_codegen.module_statics, self.ctx.cold_hir_native_capsule_identities,
-            excluded, true) >= 0
+            excluded, true,
+            self.native_staged_codegen.shard_ledger_names) >= 0
 
     me go_to_end_withhold_staged_batch_v1(batch_names: [text], batch_index: i64):
         """go-to-end after a MIR verify failure inside a staged batch. The
@@ -995,7 +1028,7 @@ impl CompilerDriver:
         # children inherit it. A child returns from the fork with its own spec
         # and owner installed and continues as an ordinary shard worker; the
         # root only reaps, seals, re-forks and exits there.
-        val shard_batch = native_staged_codegen_batch_size_v1()
+        val shard_batch = native_staged_codegen_batch_size_for_mode_v1(self.ctx.options.low_memory)
         if shard_batch < 0:
             val batch_err = "{NATIVE_STAGED_CODEGEN_BATCH_ENV_V1} must be a non-negative decimal module count (0 disables staged native codegen)"
             val _blocked = hir_shard_recovery_block(queue, batch_err)
@@ -1052,9 +1085,9 @@ impl CompilerDriver:
             shard_borrow_failed = true
         if shard_lowered and not shard_borrow_failed:
             val _async_state_machines = self.process_async()
+            self.weave_aop()
             if (env_get_opt("SIMPLE_BOOTSTRAP_SKIP_MIR_OPT") ?? "") != "1":
                 self.optimize_mir_level(self.ctx.options.opt_level ?? 0)
-            self.weave_aop()
             self.apply_debug_trace()
             if self.ctx.error_count_value == 0:
                 for flushed_name in self.native_staged_codegen.module_functions.keys():
@@ -1116,7 +1149,10 @@ impl CompilerDriver:
                 val functions = if module_functions.contains_key(name): module_functions[name] else: 0
                 val statics = if module_statics.contains_key(name): module_statics[name] else: 0
                 val capsule_identity = if self.ctx.cold_hir_native_capsule_identities.has(name): self.ctx.cold_hir_native_capsule_identities[name] else: ""
-                if module_passed and native_mir_shard_publish_pass_v1(queue, name, object_path,
+                val ledger_name = self.native_staged_codegen.shard_ledger_names.get(name) ?? name
+                if module_passed:
+                    self.shard_publish_aop_matches_v1(queue, name, ledger_name)
+                if module_passed and native_mir_shard_publish_pass_v1(queue, ledger_name, object_path,
                         functions, statics, capsule_identity):
                     passed = passed + 1
         val sealed = hir_shard_recovery_seal(queue, owner, "FAILED")
@@ -1176,8 +1212,13 @@ impl CompilerDriver:
             return CompileResult.CodegenError("MIR shard link is unsupported for this build lane")
         val admitted = native_mir_shard_link_inputs_v1(native_mir_shard_link_ledger_v1(), self.ctx.native_sources_fingerprint)
         if admitted.is_err():
+            native_mir_shard_link_refused_v1(native_mir_shard_link_ledger_v1())
             return CompileResult.CodegenError(admitted.unwrap_err())
         val inputs = admitted.unwrap()
+        val aop_warnings = aop_ledger_unmatched_warnings_v1(native_mir_shard_link_ledger_v1(), inputs.modules)
+        for warning in aop_warnings:
+            self.ctx.warnings.push(warning)
+            eprint(warning)
         var link_state = NativeStagedCodegenStateV1.begin(0)
         link_state.active = true
         link_state.scheduled_names = inputs.modules
@@ -1215,6 +1256,7 @@ impl CompilerDriver:
             for part_module in inputs.modules:
                 val part_read = native_mir_shard_smf_part_read_v1(ledger, part_module)
                 if part_read.is_err():
+                    native_mir_shard_link_refused_v1(ledger)
                     return CompileResult.CodegenError("MIR shard SMF part missing: {part_module} ({part_read.unwrap_err()})")
                 val part = part_read.unwrap()
                 if not smf_part_decode_ok_v1(part):
@@ -1260,7 +1302,8 @@ impl CompilerDriver:
                     return "MIR shard SMF part spool read failed: {spooled.unwrap_err()}"
                 part_object = spooled.unwrap()
                 part_manifest = self.native_staged_codegen.smf_part_manifests[claimed_name]
-            if not native_mir_shard_smf_part_write_v1(queue, claimed_name,
+            if not native_mir_shard_smf_part_write_v1(queue,
+                    self.native_staged_codegen.shard_ledger_names.get(claimed_name) ?? claimed_name,
                     smf_part_encode_v1(part_object, part_manifest)):
                 return "MIR shard SMF part write failed: {claimed_name}"
         self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(

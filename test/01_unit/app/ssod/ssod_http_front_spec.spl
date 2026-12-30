@@ -1,0 +1,94 @@
+# Purpose and audience: pure unit spec for ssod HTTP front framing, smuggling
+# refusal, and slot lifecycle (D2 step c). Full service + pump native proof
+# lives in test/03_system/ssod/ssod_http_front_native.spl (avoids interpreter
+# Ed25519 keygen memory cost).
+# @req REQ-SSOD-D2-HTTP-FRONT
+
+use std.spec.{describe, it, expect}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcPeer, SvcSocket}
+use app.ssod.http_front.{SsodHttpFront, SsodSlotState}
+
+fn _open_peer(conn_id: i64, addr: text) -> SvcPeer:
+    SvcPeer(conn_id: conn_id, parent_id: 0, listener_id: 1, kind: 0, peer_addr: addr, local_addr: "127.0.0.1:8443", opened_ms: 1000, socket: SvcSocket(fd: -1))
+
+fn _is_close(actions: [SvcAction]) -> bool:
+    for a in actions:
+        match a:
+            case SvcAction.Close(_): return true
+            case _: pass_do_nothing
+    false
+
+fn _is_paused(actions: [SvcAction]) -> bool:
+    for a in actions:
+        match a:
+            case SvcAction.PauseRead(p):
+                if p:
+                    return true
+            case _: pass_do_nothing
+    false
+
+fn _sent_text(actions: [SvcAction]) -> text:
+    for a in actions:
+        match a:
+            case SvcAction.Send(bytes): return bytes_to_text(bytes)
+            case _: pass_do_nothing
+    ""
+
+describe "ssod http_front framing (D2 step c)":
+    it "parses incremental byte-by-byte input and queues the slot without closing yet":
+        var front = SsodHttpFront.new(4)
+        val session = front.session_for(0)
+        val on_open = session.on_open
+        val _o = on_open(_open_peer(65536, "127.0.0.1:40000"), 1000)
+        val raw = "GET /.well-known/jwks.json HTTP/1.1\r\nHost: sso.local.lan\r\nConnection: keep-alive\r\n\r\n"
+        val bytes = text_to_bytes(raw)
+        val on_bytes = session.on_bytes
+        var paused = false
+        for i in 0..bytes.len():
+            val actions = on_bytes([bytes[i]], 1000 + i as i64)
+            if _is_paused(actions):
+                paused = true
+        expect(paused).to_equal(true)
+        expect(front.pending_count()).to_equal(1)
+        expect(front.boxes[0].state == SsodSlotState.Pending).to_equal(true)
+
+    it "rejects smuggling requests immediately with 400, nosniff, and Connection: close":
+        val bad_requests = [
+            "POST /oauth2/token HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /oauth2/token HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "GET /.well-known/jwks.json HTTP/1.1\r\n\r\n",
+            "GET /.well-known/jwks.json HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            "GET /.well-known/jwks.json HTTP/1.1\r\nHost: bad host\r\n\r\n",
+            "GET /.well-known/jwks.json HTTP/1.1\r\nHost: a\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"
+        ]
+        for bad in bad_requests:
+            var front = SsodHttpFront.new(2)
+            val session = front.session_for(0)
+            val on_open = session.on_open
+            val _o = on_open(_open_peer(65536, "127.0.0.1:40001"), 1000)
+            val on_bytes = session.on_bytes
+            val actions = on_bytes(text_to_bytes(bad), 1001)
+            val reply = _sent_text(actions)
+            expect(reply.starts_with("HTTP/1.1 400 ")).to_equal(true)
+            expect(reply.contains("X-Content-Type-Options: nosniff\r\n")).to_equal(true)
+            expect(reply.contains("Connection: close\r\n")).to_equal(true)
+            expect(_is_close(actions)).to_equal(true)
+            expect(front.pending_count()).to_equal(0)
+
+    it "resets slot box cleanly on close so nothing leaks to the next connection":
+        var front = SsodHttpFront.new(2)
+        val session = front.session_for(0)
+        val on_open = session.on_open
+        val _o1 = on_open(_open_peer(65536, "127.0.0.1:40004"), 1000)
+        val on_bytes = session.on_bytes
+        val _b1 = on_bytes(text_to_bytes("GET /.well-known/jwks.json HTTP/1.1\r\nHost: a\r\n"), 1001)
+        expect(front.boxes[0].parser.reading_head()).to_equal(true)
+        val on_close = session.on_close
+        on_close("done", 1002)
+        expect(front.boxes[0].conn_id).to_equal(0)
+        expect(front.boxes[0].state == SsodSlotState.Idle).to_equal(true)
+        val _o2 = on_open(_open_peer(131072, "127.0.0.1:40005"), 1003)
+        val _b2 = on_bytes(text_to_bytes("GET /.well-known/jwks.json HTTP/1.1\r\nHost: b\r\n\r\n"), 1004)
+        expect(front.pending_count()).to_equal(1)
+        expect(front.boxes[0].conn_id).to_equal(131072)

@@ -91,8 +91,20 @@ CHECKS=$((CHECKS + 1))
 
 MTOOLS_SKIP_CHECK=1
 export MTOOLS_SKIP_CHECK
-EFI_LISTING=$(mdir -i "${DISK}@@${OFFSET_BYTES}" "::EFI/BOOT" 2>&1) \
-    || fail "could not list EFI/BOOT directory in ESP"
+FAT32_TOOL="$(CDPATH= cd -- "$(dirname -- "$0")/../os" && pwd)/x86_fat32_tool.shs"
+USE_MTOOLS=0
+if command -v mdir >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1; then
+    USE_MTOOLS=1
+elif [ ! -f "$FAT32_TOOL" ]; then
+    err "neither mtools (mdir/mcopy) nor $FAT32_TOOL available"
+fi
+if [ "$USE_MTOOLS" -eq 1 ]; then
+    EFI_LISTING=$(mdir -i "${DISK}@@${OFFSET_BYTES}" "::EFI/BOOT" 2>&1) \
+        || fail "could not list EFI/BOOT directory in ESP"
+else
+    EFI_LISTING=$(sh "$FAT32_TOOL" ls "${DISK}@@${OFFSET_BYTES}" "::EFI/BOOT" 2>&1) \
+        || fail "could not list EFI/BOOT directory in ESP"
+fi
 echo "$EFI_LISTING" | grep -qi "BOOTX64" || fail "BOOTX64.EFI missing from EFI/BOOT"
 echo "$EFI_LISTING" | grep -qi "GRUBX64" || fail "GRUBX64.EFI fallback missing from EFI/BOOT"
 CHECKS=$((CHECKS + 1))
@@ -113,16 +125,26 @@ CHECKS=$((CHECKS + 1))
 EFI_COPY=$(mktemp "${TMPDIR:-/tmp}/simpleos-bootx64.XXXXXX")
 GRUB_COPY=$(mktemp "${TMPDIR:-/tmp}/simpleos-grubx64.XXXXXX")
 trap 'rm -f "$EFI_COPY" "$GRUB_COPY"' EXIT HUP INT TERM
-mcopy -i "${DISK}@@${OFFSET_BYTES}" "::EFI/BOOT/BOOTX64.EFI" "$EFI_COPY" >/dev/null 2>&1 \
-    || fail "could not extract BOOTX64.EFI for loader-contract verification"
+if [ "$USE_MTOOLS" -eq 1 ]; then
+    mcopy -i "${DISK}@@${OFFSET_BYTES}" "::EFI/BOOT/BOOTX64.EFI" "$EFI_COPY" >/dev/null 2>&1 \
+        || fail "could not extract BOOTX64.EFI for loader-contract verification"
+else
+    sh "$FAT32_TOOL" get "${DISK}@@${OFFSET_BYTES}" "::EFI/BOOT/BOOTX64.EFI" "$EFI_COPY" >/dev/null 2>&1 \
+        || fail "could not extract BOOTX64.EFI for loader-contract verification"
+fi
 llvm-readobj --file-headers "$EFI_COPY" | grep -q 'Subsystem: IMAGE_SUBSYSTEM_EFI_APPLICATION' \
     || fail "BOOTX64.EFI is not a PE32+ EFI application"
 strings "$EFI_COPY" | grep -Fq 'UP2 DCI UEFI resident-ready mailbox=0x' \
     || fail "BOOTX64.EFI does not publish the resident mailbox marker"
 strings "$EFI_COPY" | grep -Fq 'UP2 DCI UEFI fallback=grub' \
     || fail "BOOTX64.EFI does not carry the fail-closed GRUB fallback marker"
-mcopy -i "${DISK}@@${OFFSET_BYTES}" "::EFI/BOOT/GRUBX64.EFI" "$GRUB_COPY" >/dev/null 2>&1 \
-    || fail "could not extract GRUBX64.EFI for fallback-contract verification"
+if [ "$USE_MTOOLS" -eq 1 ]; then
+    mcopy -i "${DISK}@@${OFFSET_BYTES}" "::EFI/BOOT/GRUBX64.EFI" "$GRUB_COPY" >/dev/null 2>&1 \
+        || fail "could not extract GRUBX64.EFI for fallback-contract verification"
+else
+    sh "$FAT32_TOOL" get "${DISK}@@${OFFSET_BYTES}" "::EFI/BOOT/GRUBX64.EFI" "$GRUB_COPY" >/dev/null 2>&1 \
+        || fail "could not extract GRUBX64.EFI for fallback-contract verification"
+fi
 strings "$GRUB_COPY" | grep -Fq 'multiboot2 /boot/loader.elf' \
     || fail "GRUBX64.EFI does not embed the ELF32 Multiboot2 loader command"
 strings "$GRUB_COPY" | grep -Fq 'module2 /boot/kernel.elf simpleos-kernel' \

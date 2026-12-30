@@ -347,7 +347,41 @@ fn is_valid_c_ident(sym: &str) -> bool {
     !sym.is_empty() && sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && sym != "int"
 }
 
+/// Runtime symbols whose C ABI returns 0 on success (or mode fallback), so a
+/// fabricated zero-returning stub would silently report success or corrupt file
+/// permissions (`status_zero_callers_left_alone_2026-12-23`). Linkers must
+/// refuse to build even when `SIMPLE_ALLOW_UNRESOLVED_RT=1` is set.
+fn is_status_zero_refused_rt_symbol(sym: &str) -> bool {
+    let bare = sym.trim_start_matches('_');
+    matches!(
+        bare,
+        "rt_snapshot_symlink_create_nofollow_v1"
+            | "rt_snapshot_symlink_match_nofollow_v1"
+            | "rt_snapshot_readonly_nofollow_v1"
+            | "rt_linux_group_cancel_v1"
+            | "rt_linux_group_parent_release_v1"
+            | "rt_linux_group_stream_admit_v2"
+            | "rt_linux_group_stream_release_inherited_v2"
+            | "rt_linux_group_stream_collect_no_child_v2"
+            | "rt_linux_group_stream_admit_profiled_v3"
+            | "rt_linux_group_stream_verify_broker_profiled_v3"
+            | "rt_process_validate_piped_ref_v1"
+            | "rt_process_validate_piped_owned_v2"
+            | "rt_process_validate_byte_endpoint_v1"
+            | "rt_windows_private_publish_v1"
+            | "rt_windows_private_file_write_v1"
+            | "rt_sosix_directory_pair_revalidate_v1"
+            | "rt_sosix_directory_pair_check_v1"
+            | "rt_sosix_directory_pair_close_v1"
+            | "rt_sosix_directory_pair_snapshot_v1"
+            | "rt_file_mode"
+    )
+}
+
 fn is_allowed_auto_stub(sym: &str, allow_bootstrap_placeholders: bool) -> bool {
+    if is_status_zero_refused_rt_symbol(sym) {
+        return false;
+    }
     let valid_ident = is_valid_c_ident(sym);
     if !allow_bootstrap_placeholders {
         // Hosted non-bootstrap builds allow only valid C-identifier compiler
@@ -1057,8 +1091,9 @@ _start:
         if rt_candidates.is_empty() {
             return Ok(());
         }
-        let allow_env_bypass =
-            allow_rt_keep && std::env::var(ALLOW_UNRESOLVED_RT_ENV).as_deref() == Ok("1");
+        let allow_env_bypass = allow_rt_keep
+            && std::env::var(ALLOW_UNRESOLVED_RT_ENV).as_deref() == Ok("1")
+            && !rt_candidates.iter().any(|s| is_status_zero_refused_rt_symbol(s));
         let Some(real) = self.real_runtime_defined_symbols() else {
             let names = rt_candidates.join(", ");
             if allow_env_bypass {

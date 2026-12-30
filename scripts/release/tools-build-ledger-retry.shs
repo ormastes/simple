@@ -1,0 +1,150 @@
+#!/bin/sh
+# Run one platform-tools build, restarting it over its own saved progress when
+# the producer compiler stops on a known ledger bug.
+#
+# usage: tools-build-ledger-retry.shs --cache-dir <dir> --log <file>
+#          [--max-runs <n>] -- <build command...>
+#        tools-build-ledger-retry.shs --self-test
+#
+# Bug: doc/08_tracking/bug/mir_ledger_inventory_refused_selected_overlay_row_2026-12-24.md
+# A published RC compiler built between eb3708cdb75 and c93cd5c2c6a81 names the
+# MIR ledger row of a selected composition overlay by its module in the unit
+# that compiles it and by its path in every other unit, so:
+#   1. the first unit of the other kind stops the build
+#      ("MIR shard ledger inventory refused for this worker");
+#   2. once all modules have completion records, the overlay's adopted row
+#      never matches the published inventory and the link stays blocked.
+# Restart 1 continues over the completion records (unit resume). For 2 the
+# overlay's own record is dropped once, so the overlay is the one module left
+# to a normal unit and that unit publishes the inventory its row matches.
+#
+# Any other failure is returned unchanged, and a restart that added no
+# completion record ends the build: this never hides a compile error.
+# TODO: remove when the oldest supported tools producer carries c93cd5c2c6a81.
+set -eu
+
+REFUSED='MIR shard ledger inventory refused for this worker'
+
+records() { find "$1" -type f -path '*/unit-resume-v1/*' -name '*.done' 2>/dev/null; }
+record_count() { records "$1" | grep -c . || true; }
+
+# Drop the completion record of every selected overlay (line 3 = module path).
+drop_overlay_records() {
+  _dropped=0
+  for _record in $(records "$1"); do
+    case "$(sed -n 3p "$_record")" in
+      */src/compositions/*) rm -f "$_record"; _dropped=$((_dropped + 1)) ;;
+    esac
+  done
+  echo "$_dropped"
+}
+
+# True when the build failed only because overlay rows have no ledger result.
+only_overlays_blocked() {
+  _failed=$(sed -n 's/^.*\[file-worker\] failed module: //p' "$1" | sort -u)
+  [ -n "$_failed" ] || return 1
+  ! printf '%s\n' "$_failed" | grep -Evq '^BLOCKED compositions\.' || return 1
+  ! grep -Fq '[first-compile-error]' "$1"
+}
+
+# The build's exit code from its file. Anything but a number (a full disk
+# leaves the file empty) is a failure: `[ "" -ne 0 ] || ...` would pass it.
+read_exit_code() {
+  _code=$(cat "$1" 2>/dev/null) || _code=""
+  case "$_code" in
+    ''|*[!0-9]*) echo "[ledger-retry] the build left no exit code" >&2; echo 1 ;;
+    *) echo "$_code" ;;
+  esac
+}
+
+run_build() {
+  _cache=$1; _log=$2; _max=$3; shift 3
+  _run=1; _dropped_once=0
+  while :; do
+    _before=$(record_count "$_cache")
+    rm -f "$_log" "$_log.rc"
+    { _rc=0; "$@" 2>&1 || _rc=$?; echo "$_rc" > "$_log.rc"; } | tee "$_log"
+    _rc=$(read_exit_code "$_log.rc")
+    [ "$_rc" -ne 0 ] || return 0
+    _after=$(record_count "$_cache")
+    if [ "$_run" -ge "$_max" ]; then
+      echo "[ledger-retry] run $_run failed rc=$_rc; run limit reached" >&2; return "$_rc"
+    fi
+    if grep -Fq "$REFUSED" "$_log"; then
+      if [ "$_after" -le "$_before" ]; then
+        echo "[ledger-retry] run $_run refused with no new completion record ($_after)" >&2; return "$_rc"
+      fi
+      echo "[ledger-retry] run $_run refused; records $_before -> $_after, restarting"
+    elif [ "$_dropped_once" -eq 0 ] && only_overlays_blocked "$_log"; then
+      _dropped_once=1
+      _n=$(drop_overlay_records "$_cache")
+      [ "$_n" -gt 0 ] || { echo "[ledger-retry] overlay blocked without a completion record" >&2; return "$_rc"; }
+      echo "[ledger-retry] run $_run left only overlay rows; dropped $_n overlay record(s), restarting"
+    else
+      echo "[ledger-retry] run $_run failed rc=$_rc for another reason" >&2; return "$_rc"
+    fi
+    _run=$((_run + 1))
+  done
+}
+
+self_test() {
+  _t=$(mktemp -d); trap 'rm -rf "$_t"' EXIT INT TERM
+  # Fake compiler: a state file selects what each run does.
+  cat > "$_t/fake" <<'E'
+#!/bin/sh
+c=$1; k=$2; r=$c/hir/unit-resume-v1/p; mkdir -p "$r"
+n=$(cat "$c/n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$c/n"
+rec() { printf 'm\nk\n/s/%s\nname\n/s/src/compositions/o/dep.spl\n' "$2" > "$r/$1.done"; }
+refuse() { echo "[first-compile-error] MIR shard ledger inventory refused for this worker"
+  echo "[file-worker] failed module: BLOCKED app.b"; exit 1; }
+case "$k:$n" in
+  ok:1) exit 0 ;;
+  full:1) rec o src/compositions/o/app/sel.spl; refuse ;;
+  full:2) rec a src/app/a.spl; rec b src/app/b.spl; echo "[file-worker] failed module: BLOCKED compositions.o.app.sel"; exit 1 ;;
+  full:3) [ ! -f "$r/o.done" ] && [ -f "$r/a.done" ] && [ -f "$r/b.done" ] && exit 0; exit 9 ;;
+  stuck:*) refuse ;;
+  overlay:*) rec o src/compositions/o/app/sel.spl; echo "[file-worker] failed module: BLOCKED compositions.o.app.sel"; exit 1 ;;
+  mixed:*) rec o src/compositions/o/app/sel.spl; echo "[file-worker] failed module: BLOCKED compositions.o.app.sel"; echo "[file-worker] failed module: FAILED app.b"; exit 1 ;;
+  error:*) echo "[first-compile-error] type mismatch"; echo "[file-worker] failed module: BLOCKED compositions.o.app.sel"; exit 7 ;;
+  limit:*) rec "x$n" "src/app/x$n.spl"; refuse ;;
+esac
+exit 8
+E
+  _fail=0
+  check() { # kind expected-rc expected-runs
+    mkdir -p "$_t/$1"; _got=0
+    ( run_build "$_t/$1" "$_t/$1.log" 4 sh "$_t/fake" "$_t/$1" "$1" ) > /dev/null 2>&1 || _got=$?
+    _runs=$(cat "$_t/$1/n")
+    if [ "$_got" -eq "$2" ] && [ "$_runs" -eq "$3" ]; then echo "ok $1"; else
+      echo "FAIL $1: rc=$_got want $2, runs=$_runs want $3"; _fail=1; fi
+  }
+  # An exit code that could not be written (full disk) is never a success.
+  for _bad in "" "x" "0 0"; do
+    printf '%s' "$_bad" > "$_t/bad.rc"
+    if [ "$(read_exit_code "$_t/bad.rc" 2>/dev/null)" = 1 ]; then echo "ok lost exit code '$_bad'"; else
+      echo "FAIL lost exit code '$_bad'"; _fail=1; fi
+  done
+  check ok 0 1        # success is untouched
+  check full 0 3      # refusal, then blocked link, then success
+  check stuck 1 1     # refusal without progress is not retried
+  check overlay 1 2   # the overlay record is dropped once only
+  check mixed 1 1     # a failed ordinary module is not retried
+  check error 7 1     # a compile error keeps its exit code
+  check limit 1 4     # bounded
+  [ "$_fail" -eq 0 ] || return 1
+  echo "tools-build-ledger-retry self-test: OK"
+}
+
+CACHE=""; LOG=""; MAX=40
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --self-test) self_test; exit $? ;;
+    --cache-dir) CACHE=${2:?}; shift 2 ;;
+    --log) LOG=${2:?}; shift 2 ;;
+    --max-runs) MAX=${2:?}; shift 2 ;;
+    --) shift; break ;;
+    *) echo "tools-build-ledger-retry: unknown argument '$1'" >&2; exit 2 ;;
+  esac
+done
+[ -n "$CACHE" ] && [ -n "$LOG" ] && [ $# -gt 0 ] || { echo "usage: $0 --cache-dir <dir> --log <file> [--max-runs <n>] -- <command...>" >&2; exit 2; }
+run_build "$CACHE" "$LOG" "$MAX" "$@"

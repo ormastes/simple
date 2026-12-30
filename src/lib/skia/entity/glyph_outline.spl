@@ -68,68 +68,113 @@ fn glyph_outline_empty(glyph_id: i64) -> GlyphOutline:
     GlyphOutline(glyph_id: glyph_id, contours: [], x_min: 0, y_min: 0, x_max: 0, y_max: 0)
 
 # ============================================================================
-# SFFI externs — heavy byte-level font parsing delegated to the runtime
+# Internal helpers — bounds-checked TrueType table navigation
 # ============================================================================
 
-# Read a big-endian u16 from font_data at byte offset.
-extern fn rt_font_read_u16(font_data: [u8], offset: i64) -> i64
+val _GO_MAX_CONTOURS: i64 = 4096
+val _GO_MAX_POINTS: i64 = 65536
 
-# Read a big-endian i16 (signed) from font_data at byte offset.
-extern fn rt_font_read_i16(font_data: [u8], offset: i64) -> i64
-
-# Read a big-endian u32 from font_data at byte offset.
-extern fn rt_font_read_u32(font_data: [u8], offset: i64) -> i64
-
-# Locate the byte offset of a named four-character table tag (e.g. "glyf",
-# "loca", "head", "maxp") in font_data. Returns -1 if not found.
-extern fn rt_font_find_table(font_data: [u8], tag: text) -> i64
-
-# ============================================================================
-# Internal helpers — TrueType table navigation
-# ============================================================================
+fn _read_u8(font_data: [u8], offset: i64) -> i64:
+    if offset < 0 or offset >= font_data.len():
+        return 0
+    (font_data[offset] as i64) & 0xFF
 
 fn _read_u16(font_data: [u8], offset: i64) -> i64:
-    rt_font_read_u16(font_data, offset)
+    if offset < 0 or offset > font_data.len() or font_data.len() - offset < 2:
+        return 0
+    (((font_data[offset] as i64) & 0xFF) << 8) | ((font_data[offset + 1] as i64) & 0xFF)
 
 fn _read_i16(font_data: [u8], offset: i64) -> i64:
-    rt_font_read_i16(font_data, offset)
+    val u = _read_u16(font_data, offset)
+    if u >= 32768: u - 65536 else: u
 
 fn _read_u32(font_data: [u8], offset: i64) -> i64:
-    rt_font_read_u32(font_data, offset)
+    if offset < 0 or offset > font_data.len() or font_data.len() - offset < 4:
+        return 0
+    (((font_data[offset] as i64) & 0xFF) << 24) |
+        (((font_data[offset + 1] as i64) & 0xFF) << 16) |
+        (((font_data[offset + 2] as i64) & 0xFF) << 8) |
+        ((font_data[offset + 3] as i64) & 0xFF)
 
 # Return the byte offset of a table's data, or -1.
 fn _table_offset(font_data: [u8], tag: text) -> i64:
-    rt_font_find_table(font_data, tag)
+    if font_data.len() < 12 or tag.byte_len() != 4:
+        return -1
+    val num_tables = _read_u16(font_data, 4)
+    if num_tables <= 0 or num_tables > 512:
+        return -1
+    if (font_data.len() - 12) / 16 < num_tables:
+        return -1
+    val t0 = tag.byte_at(0) as i64
+    val t1 = tag.byte_at(1) as i64
+    val t2 = tag.byte_at(2) as i64
+    val t3 = tag.byte_at(3) as i64
+    val target = ((t0 & 0xFF) << 24) | ((t1 & 0xFF) << 16) | ((t2 & 0xFF) << 8) | (t3 & 0xFF)
+    var i: i64 = 0
+    while i < num_tables:
+        val rec = 12 + i * 16
+        if _read_u32(font_data, rec) == target:
+            val off = _read_u32(font_data, rec + 8)
+            val len = _read_u32(font_data, rec + 12)
+            if off >= 0 and len >= 0 and off <= font_data.len() and len <= font_data.len() - off:
+                return off
+            return -1
+        i = i + 1
+    -1
 
 # Resolve glyph offset from the `loca` table.
 # index_to_loc_format: 0 = short offsets (×2), 1 = long offsets.
 fn _loca_offset(font_data: [u8], loca_off: i64, glyph_id: i64, format: i64) -> i64:
+    if glyph_id < 0 or loca_off < 0 or loca_off > font_data.len():
+        return -1
+    val avail = font_data.len() - loca_off
     if format == 0:
+        if glyph_id >= avail / 2:
+            return -1
         _read_u16(font_data, loca_off + glyph_id * 2) * 2
-    else:
+    elif format == 1:
+        if glyph_id >= avail / 4:
+            return -1
         _read_u32(font_data, loca_off + glyph_id * 4)
+    else:
+        -1
 
 # ============================================================================
 # Simple (non-composite) glyph contour parser
 # ============================================================================
 
 # Parse one simple-glyph record starting at `base` inside font_data.
-# `n_contours` is already known to be > 0.
-fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, y_min: i64, x_max: i64, y_max: i64, glyph_id: i64) -> GlyphOutline:
+# `n_contours` is already known to be > 0 and <= _GO_MAX_CONTOURS.
+fn _parse_simple_glyph(font_data: [u8], base: i64, glyph_end: i64, n_contours: i64, x_min: i64, y_min: i64, x_max: i64, y_max: i64, glyph_id: i64) -> GlyphOutline:
+    val limit = if glyph_end < font_data.len(): glyph_end else: font_data.len()
+    if n_contours <= 0 or n_contours > _GO_MAX_CONTOURS or base < 0 or limit - base < 10:
+        return glyph_outline_empty(glyph_id)
     # Read end-point indices for each contour (2 bytes each, after the 10-byte header).
     val end_pts_off = base + 10
+    if n_contours > (limit - end_pts_off) / 2:
+        return glyph_outline_empty(glyph_id)
     var end_pts: [i64] = []
     var i = 0 as i64
+    var prev_ep: i64 = -1
     while i < n_contours:
         val ep = _read_u16(font_data, end_pts_off + i * 2)
+        if ep <= prev_ep or ep >= _GO_MAX_POINTS:
+            return glyph_outline_empty(glyph_id)
         end_pts.push(ep)
+        prev_ep = ep
         i = i + 1
 
     val n_points = end_pts[n_contours - 1] + 1
+    if n_points <= 0 or n_points > _GO_MAX_POINTS:
+        return glyph_outline_empty(glyph_id)
 
     # Instruction length sits right after the end-point array.
     val instr_len_off = end_pts_off + n_contours * 2
+    if limit - instr_len_off < 2:
+        return glyph_outline_empty(glyph_id)
     val instr_len = _read_u16(font_data, instr_len_off)
+    if instr_len < 0 or instr_len > limit - instr_len_off - 2:
+        return glyph_outline_empty(glyph_id)
 
     # Flags array starts after the instruction bytes.
     val flags_off = instr_len_off + 2 + instr_len
@@ -139,13 +184,18 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
     var fi = flags_off
     var pi = 0 as i64
     while pi < n_points:
-        val f = _read_u16(font_data, fi)  # single byte, but we use u16 read masked to 0xff
-        val fb = f % 256
+        if fi >= limit:
+            return glyph_outline_empty(glyph_id)
+        val fb = _read_u8(font_data, fi)
         flags.push(fb)
         fi = fi + 1
-        if (fb % 8) == (0x08 % 8):  # repeat flag bit (bit 3)
-            val repeat_count = _read_u16(font_data, fi) % 256
+        if (fb & 0x08) != 0:  # repeat flag bit (bit 3)
+            if fi >= limit:
+                return glyph_outline_empty(glyph_id)
+            val repeat_count = _read_u8(font_data, fi)
             fi = fi + 1
+            if repeat_count > n_points - pi - 1:
+                return glyph_outline_empty(glyph_id)
             var ri = 0 as i64
             while ri < repeat_count:
                 flags.push(fb)
@@ -164,7 +214,9 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
         val x_same  = (fl / 16) % 2  # bit 4
         var dx = 0 as i64
         if x_short == 1:
-            val raw = _read_u16(font_data, coord_off) % 256
+            if coord_off >= limit:
+                return glyph_outline_empty(glyph_id)
+            val raw = _read_u8(font_data, coord_off)
             coord_off = coord_off + 1
             if x_same == 1:
                 dx = raw
@@ -174,6 +226,8 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
             if x_same == 1:
                 dx = 0
             else:
+                if limit - coord_off < 2:
+                    return glyph_outline_empty(glyph_id)
                 dx = _read_i16(font_data, coord_off)
                 coord_off = coord_off + 2
         x_cur = x_cur + dx
@@ -190,7 +244,9 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
         val y_same  = (fl / 32) % 2  # bit 5
         var dy = 0 as i64
         if y_short == 1:
-            val raw = _read_u16(font_data, coord_off) % 256
+            if coord_off >= limit:
+                return glyph_outline_empty(glyph_id)
+            val raw = _read_u8(font_data, coord_off)
             coord_off = coord_off + 1
             if y_same == 1:
                 dy = raw
@@ -200,6 +256,8 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
             if y_same == 1:
                 dy = 0
             else:
+                if limit - coord_off < 2:
+                    return glyph_outline_empty(glyph_id)
                 dy = _read_i16(font_data, coord_off)
                 coord_off = coord_off + 2
         y_cur = y_cur + dy
@@ -214,6 +272,9 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
     var ci = 0 as i64
     while ci < n_contours:
         val contour_end = end_pts[ci]
+        val contour_len = contour_end - contour_start + 1
+        if contour_len <= 0 or contour_end >= n_points:
+            return glyph_outline_empty(glyph_id)
         var cmds: [PathCommand] = []
 
         # Find the first on-curve point as the starting position.
@@ -232,7 +293,7 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
 
         var idx = first_on + 1
         while idx <= contour_end + (first_on - contour_start) + 1:
-            val actual = contour_start + ((idx - contour_start) % (contour_end - contour_start + 1))
+            val actual = contour_start + ((idx - contour_start) % contour_len)
             val on_curve = flags[actual] % 2 == 1
 
             if on_curve:
@@ -242,7 +303,7 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
                 idx = idx + 1
             else:
                 # Off-curve: peek at the next point to handle implicit on-curves.
-                val next_idx = contour_start + ((idx + 1 - contour_start) % (contour_end - contour_start + 1))
+                val next_idx = contour_start + ((idx + 1 - contour_start) % contour_len)
                 val next_on = flags[next_idx] % 2 == 1
                 val ctrl_x = xs[actual] as f64
                 val ctrl_y = ys[actual] as f64
@@ -253,7 +314,7 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
                     idx = idx + 2
                 else:
                     # Implicit on-curve midpoint between two off-curve points.
-                    val next_actual = contour_start + ((idx + 1 - contour_start) % (contour_end - contour_start + 1))
+                    val next_actual = contour_start + ((idx + 1 - contour_start) % contour_len)
                     val mid_x = (ctrl_x + (xs[next_actual] as f64)) / 2.0
                     val mid_y = (ctrl_y + (ys[next_actual] as f64)) / 2.0
                     cmds.push(path_cmd_quad_to(ctrl_x, ctrl_y, mid_x, mid_y))
@@ -281,23 +342,32 @@ fn _parse_simple_glyph(font_data: [u8], base: i64, n_contours: i64, x_min: i64, 
 # Returns an empty outline if the font data is invalid or the glyph has
 # no outline (e.g. space character).
 pub fn outline_from_glyph_id(font_data: [u8], glyph_id: i64) -> GlyphOutline:
+    if glyph_id < 0 or glyph_id >= 2147483647:
+        return glyph_outline_empty(glyph_id)
     val head_off = _table_offset(font_data, "head")
     val loca_off = _table_offset(font_data, "loca")
     val glyf_off = _table_offset(font_data, "glyf")
 
     if head_off < 0 or loca_off < 0 or glyf_off < 0:
         return glyph_outline_empty(glyph_id)
+    if font_data.len() - head_off < 52:
+        return glyph_outline_empty(glyph_id)
 
     # index_to_loc_format at head+50 (offset within head table data)
     val loc_format = _read_i16(font_data, head_off + 50)
-    val glyph_data_off = _loca_offset(font_data, loca_off, glyph_id, loc_format as i64)
-    val next_off       = _loca_offset(font_data, loca_off, glyph_id + 1, loc_format as i64)
+    val glyph_data_off = _loca_offset(font_data, loca_off, glyph_id, loc_format)
+    val next_off       = _loca_offset(font_data, loca_off, glyph_id + 1, loc_format)
 
-    if glyph_data_off == next_off:
-        # Empty glyph (e.g. whitespace).
+    if glyph_data_off < 0 or next_off < 0 or next_off <= glyph_data_off:
+        # Invalid or empty glyph (e.g. whitespace).
+        return glyph_outline_empty(glyph_id)
+    if glyph_data_off > font_data.len() - glyf_off or next_off > font_data.len() - glyf_off:
         return glyph_outline_empty(glyph_id)
 
     val base = glyf_off + glyph_data_off
+    val glyph_end = glyf_off + next_off
+    if glyph_end - base < 10:
+        return glyph_outline_empty(glyph_id)
     val n_contours = _read_i16(font_data, base)
     val x_min      = _read_i16(font_data, base + 2)
     val y_min      = _read_i16(font_data, base + 4)
@@ -315,7 +385,7 @@ pub fn outline_from_glyph_id(font_data: [u8], glyph_id: i64) -> GlyphOutline:
             y_max: y_max
         )
 
-    _parse_simple_glyph(font_data, base, n_contours, x_min, y_min, x_max, y_max, glyph_id)
+    _parse_simple_glyph(font_data, base, glyph_end, n_contours, x_min, y_min, x_max, y_max, glyph_id)
 
 # outline_to_path_commands — flatten all contours to a single command list.
 pub fn outline_to_path_commands(outline: GlyphOutline) -> [PathCommand]:

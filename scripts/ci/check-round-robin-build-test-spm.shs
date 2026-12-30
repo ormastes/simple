@@ -8,7 +8,7 @@
 # Options:
 #   --selftest                  Run offline contract & slot self-tests
 #   --slot <auto|0..5>          Rotating bin/lib slot (default: auto)
-#   --spm-slot <auto|all|0..7>  SPM ecosystem check scope (default: auto)
+#   --spm-slot <auto|all|0..8>  SPM ecosystem check scope (default: auto)
 #   --phase-floor <3|4>         Minimum compiler phase floor (default: 3)
 #   --profile <auto|debug|release> Build profile override (default: auto)
 #   --compiler <path>           Explicit compiler binary path
@@ -229,7 +229,7 @@ select_slot_index() {
 select_spm_slots() {
     _sss_arg=$1
     _sss_bin_slot=$2
-    _sss_total=${3:-8}
+    _sss_total=${3:-9}
     case "$_sss_arg" in
         auto)
             _s1=$(( _sss_bin_slot % _sss_total ))
@@ -360,6 +360,11 @@ classify_spm_failure_reason() {
         echo "crash_signature"
         return 0
     fi
+    # Source admission runs before any download, so this is not a download failure.
+    if grep -q 'SCV-E-ADMISSION' "$_csf_log"; then
+        echo "source_admission_rejected"
+        return 0
+    fi
     if grep -Eiq 'No published GitHub release|0 published releases|zero published releases|No releases found|no release found|empty releases|releases returned \[\]|^[[:space:]]*\[\][[:space:]]*$' "$_csf_log"; then
         echo "no_published_releases"
         return 0
@@ -394,6 +399,9 @@ format_spm_fallback_hint() {
             ;;
         crash_signature)
             printf 'inspect crash signature log for %s before retrying' "$_fsh_repo"
+            ;;
+        source_admission_rejected)
+            printf 'nothing was downloaded for %s: run from a git checkout or set SIMPLE_PROJECT_ROOT to one' "$_fsh_repo"
             ;;
         missing_manifest)
             printf 'ensure package.sdn or simple.sdn exists in %s' "$_fsh_repo"
@@ -501,6 +509,8 @@ run_spm_download_check() {
     if [ "$_rsd_has_run" -eq 1 ]; then
         (
             cd "$_rsd_ws"
+            # The cwd is a scratch directory, not a git checkout: name the admission root.
+            SIMPLE_PROJECT_ROOT="$_rsd_root" \
             SIMPLE_LIB="$_rsd_root/src" \
             SIMPLE_PACKAGES_DIR="$_rsd_ws/pkgs" \
             timeout 60 "$_rsd_runner" run "$_rsd_root/src/app/spm/main.spl" -- install "$_rsd_pkg"
@@ -605,7 +615,6 @@ run_native_build_and_exec() {
     _nb_rc=0
     (
         cd "$_nb_root"
-        SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
         SIMPLE_LIB="$_nb_root/src" \
         timeout 90 "$_nb_bin" native-build "$_nb_src" "$_nb_opt" -o "$_nb_out"
@@ -638,13 +647,13 @@ run_selftest() {
         s=$(GITHUB_RUN_NUMBER="$run_num" CI_RR_SLOT="" select_slot_index auto 6)
         exp=$((run_num % 6))
         [ "$s" = "$exp" ] || { echo "SELFTEST FAIL: run $run_num -> slot $s != $exp" >&2; exit 1; }
-        spms=$(select_spm_slots auto "$s" 8)
-        exp1=$((s % 8))
-        exp2=$(((s + 4) % 8))
+        spms=$(select_spm_slots auto "$s" 9)
+        exp1=$((s % 9))
+        exp2=$(((s + 4) % 9))
         [ "$spms" = "$exp1 $exp2" ] || { echo "SELFTEST FAIL: slot $s -> spms '$spms' != '$exp1 $exp2'" >&2; exit 1; }
     done
-    all_spms=$(select_spm_slots all 0 8)
-    [ "$all_spms" = "0 1 2 3 4 5 6 7" ] || { echo "SELFTEST FAIL: all_spms='$all_spms'" >&2; exit 1; }
+    all_spms=$(select_spm_slots all 0 9)
+    [ "$all_spms" = "0 1 2 3 4 5 6 7 8" ] || { echo "SELFTEST FAIL: all_spms='$all_spms'" >&2; exit 1; }
     echo "PASS (a): deterministic round-robin slot selection & SPM rotation"
 
     # (b) No-crash contract classification
@@ -721,6 +730,25 @@ EOF
         echo "SELFTEST FAIL: mock SPM exit 1 should fail" >&2
         exit 1
     fi
+    # The runner starts in a scratch directory, so it must be handed a git
+    # checkout as admission root while installs still land in the scratch.
+    mkdir -p "$_st_dir/mock_root/.git"
+    cat > "$_st_dir/mock_runner_admission" <<'EOS'
+#!/bin/sh
+if [ ! -e "${SIMPLE_PROJECT_ROOT:-$PWD}/.git" ]; then
+    echo "SCV-E-ADMISSION: source-inventory-root-not-git: admission root '$PWD' is not a git repository"
+    exit 1
+fi
+echo "admission_root=$SIMPLE_PROJECT_ROOT"
+[ "$SIMPLE_PACKAGES_DIR" = "$PWD/pkgs" ] || { echo "packages dir is not in the scratch cwd"; exit 1; }
+exec "$(dirname -- "$0")/mock_runner_pass" "$@"
+EOS
+    chmod +x "$_st_dir/mock_runner_admission"
+    if ! run_spm_download_check "$_st_dir/mock_root" "" "$_st_dir/mock_runner_admission" "simple-payment" "https://example.invalid/repo" "main" "src/card/card_validator.spl" 1 "$_st_dir/spm_admission.log" ||
+        ! grep -Fxq "admission_root=$_st_dir/mock_root" "$_st_dir/spm_admission.log"; then
+        echo "SELFTEST FAIL: SPM runner did not receive the admission root (reason=$SPM_CHECK_REASON)" >&2
+        exit 1
+    fi
     echo "PASS (c): mock SPM downloadable pass vs failure"
 
     # Exercise the same pinned fetch as CI, with a branch that moved after the pin.
@@ -760,8 +788,8 @@ EOF
     if [ -f "$ROOT_DIR/config/ci/round_robin_targets.sdn" ]; then
         row0=$(parse_bin_lib_slot "$ROOT_DIR/config/ci/round_robin_targets.sdn" 0)
         [ -n "$row0" ] || { echo "SELFTEST FAIL: failed parsing bin_lib_slot 0" >&2; exit 1; }
-        sp0=$(parse_spm_slot "$ROOT_DIR/config/ci/round_robin_targets.sdn" 7)
-        [ -n "$sp0" ] || { echo "SELFTEST FAIL: failed parsing spm_ecosystem_slots 7" >&2; exit 1; }
+        sp0=$(parse_spm_slot "$ROOT_DIR/config/ci/round_robin_targets.sdn" 8)
+        [ -n "$sp0" ] || { echo "SELFTEST FAIL: failed parsing spm_ecosystem_slots 8" >&2; exit 1; }
         echo "PASS (d): round_robin_targets.sdn parsing verified"
     fi
 
@@ -799,6 +827,12 @@ EOF
     printf 'Release '\''v0.2.0'\'' does not publish asset matching simple-browser-0.2.0-linux-x86_64.tar.gz\n' > "$_st_dir/missing_linux.log"
     printf 'network error: connection reset\n' > "$_st_dir/net_err.log"
 
+    printf "SCV-E-ADMISSION: source-inventory-root-not-git: admission root '/tmp/ci-spm-check.XXXX' is not a git repository\n" > "$_st_dir/admission.log"
+    [ "$(classify_spm_failure_reason "$_st_dir/admission.log")" = "source_admission_rejected" ] || { echo "SELFTEST FAIL: admission classification" >&2; exit 1; }
+    case "$(format_spm_fallback_hint example source_admission_rejected)" in
+        *SIMPLE_PROJECT_ROOT*) ;;
+        *) echo "SELFTEST FAIL: admission fallback hint" >&2; exit 1 ;;
+    esac
     [ "$(classify_spm_failure_reason "$_st_dir/zero_rel.log")" = "no_published_releases" ] || { echo "SELFTEST FAIL: zero_rel classification" >&2; exit 1; }
     [ "$(classify_spm_failure_reason "$_st_dir/empty_json.log")" = "no_published_releases" ] || { echo "SELFTEST FAIL: empty_json classification" >&2; exit 1; }
     [ "$(classify_spm_failure_reason "$_st_dir/missing_linux.log")" = "missing_linux_asset" ] || { echo "SELFTEST FAIL: missing_linux classification" >&2; exit 1; }
@@ -1053,7 +1087,6 @@ else
     _nt_build_rc=0
     (
         cd "$ROOT_DIR"
-        SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
         SIMPLE_LIB="$ROOT_DIR/src" \
         timeout 90 "$SIMPLE_BIN" native-build "test/fixtures/ci_round_robin/native_test_suite_probe.spl" "$OPT_FLAG" -o "$_nt_out"
@@ -1075,7 +1108,7 @@ else
 fi
 
 # 5. SPM downloadable check
-SPM_SLOTS=$(select_spm_slots "$SPM_SLOT_ARG" "$SLOT" 8)
+SPM_SLOTS=$(select_spm_slots "$SPM_SLOT_ARG" "$SLOT" 9)
 SPM_ROWS_FILE="$WORK_TMP/spm_rows.txt"
 SPM_DIAGS_FILE="$WORK_TMP/spm_diags.txt"
 : > "$SPM_ROWS_FILE"

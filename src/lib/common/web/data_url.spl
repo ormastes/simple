@@ -1,0 +1,90 @@
+# data: URL decoding (RFC 2397 / Fetch "data: URL processor").
+#
+# Pure text -> bytes; nothing is fetched. Shared by the browser session
+# (sheets, images) and the renderer (SVG pictures), which must not depend on
+# the session.
+
+use std.common.string_core.{text_to_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.base_encoding.base64.{base64_decode_bytes}
+
+struct BrowserDataUrl:
+    mime: text
+    body: [u8]
+
+fn _data_url_hex(code: i64) -> i64:
+    if code >= 48 and code <= 57:
+        return code - 48
+    if code >= 65 and code <= 70:
+        return code - 55
+    if code >= 97 and code <= 102:
+        return code - 87
+    -1
+
+fn _data_url_slice_bytes(bytes: [u8], start: i64, stop: i64) -> [u8]:
+    var out: [u8] = []
+    var i = start
+    while i < stop and i < bytes.len():
+        out.push(bytes[i])
+        i = i + 1
+    out
+
+fn _data_url_percent_decode_bytes(bytes: [u8], start: i64) -> [u8]:
+    var out: [u8] = []
+    var i = start
+    while i < bytes.len():
+        val b = bytes[i].to_i64()
+        if b == 37 and i + 2 < bytes.len():
+            val hi = _data_url_hex(bytes[i + 1].to_i64())
+            val lo = _data_url_hex(bytes[i + 2].to_i64())
+            if hi >= 0 and lo >= 0:
+                out.push((hi * 16 + lo) as u8)
+                i = i + 3
+                continue
+        out.push(bytes[i])
+        i = i + 1
+    out
+
+fn browser_data_url_decode(url: text) -> BrowserDataUrl?:
+    """Split `data:[<mediatype>][;base64],<data>`; None when `url` is not a
+    well-formed data: URL. The media type defaults to text/plain."""
+    val raw = text_to_bytes(url)
+    if raw.len() < 6:
+        return None
+    if not url.lower().starts_with("data:"):
+        return None
+    var comma: i64 = -1
+    var idx: i64 = 5
+    while idx < raw.len():
+        if raw[idx].to_i64() == 44:
+            comma = idx
+            break
+        idx = idx + 1
+    if comma < 5:
+        return None
+    val header_bytes = _data_url_slice_bytes(raw, 5, comma)
+    val header = match bytes_to_text_checked(header_bytes):
+        case Ok(t): t.trim()
+        case Err(_): return None
+    if header.contains("\0") or header.contains("\r") or header.contains("\n"):
+        return None
+    val header_lower = header.lower()
+    val is_base64 = header_lower.ends_with(";base64")
+    val header_raw = text_to_bytes(header)
+    val mime_part = if is_base64 and header_raw.len() >= 7:
+        match bytes_to_text_checked(_data_url_slice_bytes(header_raw, 0, header_raw.len() - 7)):
+            case Ok(t): t
+            case Err(_): return None
+    else:
+        header
+    val mime = if mime_part.trim() == "": "text/plain" else: mime_part.trim()
+    val decoded = _data_url_percent_decode_bytes(raw, comma + 1)
+    if not is_base64:
+        return Some(BrowserDataUrl(mime: mime, body: decoded))
+    # A base64 payload that is not valid UTF-8 is malformed: reject the URL.
+    match bytes_to_text_checked(decoded):
+        case Ok(b64): Some(BrowserDataUrl(mime: mime, body: base64_decode_bytes(b64)))
+        case Err(_): None
+
+export BrowserDataUrl
+export browser_data_url_decode

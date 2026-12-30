@@ -1,4 +1,5 @@
-use compiler.mir.mir_data.{MirCallOrigin}
+use compiler.mir.mir_data.{MirCallOrigin, AggregateKind, MirTypeDef, MirTypeDefKind}
+use std.common.binary_io.{f64_to_bits}
 # RISC-V 32-bit Instruction Selection
 #
 # Translates MIR instructions to RISC-V 32-bit (RV32I+M) MachInst sequences.
@@ -19,15 +20,13 @@ use compiler.mir.mir_data.{MirCallOrigin}
 #
 # Pipeline: MIR -> ISel (this module) -> RegAlloc -> Encode -> ELF
 
+use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted}
 use compiler.mir.mir_data.{MirModule, MirFunction, MirBlock, MirInst, MirInstKind, MirBinOp, MirUnaryOp, MirOperand, MirOperandKind, MirConstValue, MirTerminator, MirType, MirTypeKind, LocalId, LocalKind, BlockId, SwitchCase}
-use compiler.backend.native.mach_inst.{MachReg, virtual_reg, physical_reg, reg_id, Operand, OperandKind, op_reg, op_phys, op_virt, op_imm, op_mem, op_label, op_sym, operand_get_reg, MachInst, new_mach_inst, MachBlock, new_mach_block, mach_block_add_inst, MachFunction, new_mach_function, mach_func_add_block, mach_func_set_frame_size, MachModule, DataEntry, new_mach_module, mach_module_add_func, mach_module_add_data, mach_module_add_extern}
+use compiler.backend.native.mach_inst.*
 use compiler.backend.common.isel_common.{LoweredOperand, ISelFuncResult, ISelBlockResult, ISelInstResult, local_to_vreg, local_vreg_op, isel_fresh_dest, isel_emit_one}
 use compiler.backend.backend.backend_types.{CodegenTarget}
 use compiler.backend.riscv_target.{RiscvTargetContract, riscv_linux_target_contract}
-use compiler.backend.native.mach_inst.{RV_X0, RV_X1, RV_X2, RV_X3, RV_X4, RV_X5, RV_X6, RV_X7, RV_X8, RV_X9, RV_X10, RV_X11, RV_X12, RV_X13, RV_X14, RV_X15, RV_X16, RV_X17, RV_X18, RV_X19, RV_X20, RV_X21, RV_X22, RV_X23, RV_X24, RV_X25, RV_X26, RV_X27, RV_X28, RV_X29, RV_X30, RV_X31}
-use compiler.backend.native.mach_inst.{RV_ARG_REGS, RV_CALLEE_SAVED}
-use compiler.backend.native.mach_inst.{RV_OP_ADD, RV_OP_SUB, RV_OP_MUL, RV_OP_DIV, RV_OP_REM, RV_OP_AND, RV_OP_OR, RV_OP_XOR, RV_OP_SLL, RV_OP_SRA, RV_OP_SRL, RV_OP_SLT, RV_OP_SLTU, RV_OP_ADDI, RV_OP_LUI, RV_OP_AUIPC, RV_OP_JAL, RV_OP_JALR, RV_OP_BEQ, RV_OP_BNE, RV_OP_BLT, RV_OP_BGE, RV_OP_LD, RV_OP_SD, RV_OP_LW, RV_OP_SW, RV_OP_MV, RV_OP_LI, RV_OP_NOP, RV_OP_EBREAK, RV_OP_RET, RV_OP_CALL, RV_OP_NEG, RV_OP_NOT, RV_OP_SEQZ, RV_OP_SNEZ}
 use compiler.backend.common.isel_context.{ISelContext, new_isel_context, isel_alloc_vreg, isel_get_vreg, isel_alloc_frame_slot, isel_alloc_frame_slot_aligned, isel_frame_offset, isel_add_extern, isel_add_string_data, isel_last_string_label, isel_definition_symbol, isel_call_symbol, isel_module_context}
 use compiler.backend.common.ascii_utils.{char_to_ascii}
 
@@ -40,6 +39,115 @@ fn rv32_linux_contract() -> RiscvTargetContract:
 
 # RV32 word size derived from the shared ILP32D contract.
 pub val RV32_WORD_SIZE: i64 = rv32_linux_contract().pointer_bits / 8
+
+# Uniform aggregate (struct/tuple) field slot width shared with the LLVM 32-bit
+# backend (doc/04_architecture/compiler/backend/llvm_32bit_aggregate_slot_layout.md).
+pub val RV32_AGGREGATE_SLOT_SIZE: i64 = 8
+
+fn rv32_is_wide_field_type(type_: MirType) -> bool:
+    match type_.kind:
+        case I64 | U64 | F64: true
+        case _: false
+
+fn rv32_is_signed_narrow_type(type_: MirType) -> bool:
+    match type_.kind:
+        case I8 | I16 | I32: true
+        case _: false
+
+fn rv32_operand_type(local_types: Dict<i64, MirType>, operand: MirOperand) -> MirType?:
+    match operand.kind:
+        case Copy(local) | Move(local):
+            if local_types.contains_key(local.id):
+                return Some(local_types[local.id])
+            None
+        case Const(_, const_type):
+            Some(const_type)
+
+struct RV32WideOperand:
+    insts: [MachInst]
+    lo: Operand
+    hi: Operand
+    ctx: ISelContext
+
+fn rv32_sign_extend_word32(raw_u32: i64) -> i64:
+    var w = raw_u32 & 4294967295
+    if w < 0:
+        w = w + 4294967296
+    if w >= 2147483648:
+        w = w - 4294967296
+    w
+
+fn rv32_split_i64_lo(v: i64) -> i64:
+    rv32_sign_extend_word32(v & 4294967295)
+
+fn rv32_split_i64_hi(v: i64) -> i64:
+    rv32_sign_extend_word32((v >> 32) & 4294967295)
+
+fn rv32_local_hi_op(wide_hi_vregs: Dict<i64, i64>, local_id: i64) -> Operand:
+    op_reg(virtual_reg(wide_hi_vregs[local_id]))
+
+fn rv32_operand_is_wide(local_types: Dict<i64, MirType>, operand: MirOperand) -> bool:
+    if val ty = rv32_operand_type(local_types, operand):
+        return rv32_is_wide_field_type(ty)
+    false
+
+fn rv32_lower_wide_operand(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, operand: MirOperand) -> RV32WideOperand:
+    match operand.kind:
+        case Copy(local) | Move(local):
+            val lo_op = local_vreg_op(local.id)
+            if wide_hi_vregs.contains_key(local.id):
+                return RV32WideOperand(insts: [], lo: lo_op, hi: rv32_local_hi_op(wide_hi_vregs, local.id), ctx: ctx)
+            var current_ctx = ctx
+            var insts: [MachInst] = []
+            var hi_op = op_phys(RV_X0)
+            if local_types.contains_key(local.id) and rv32_is_signed_narrow_type(local_types[local.id]):
+                current_ctx = isel_alloc_vreg(current_ctx)
+                val shift_reg = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+                current_ctx = isel_alloc_vreg(current_ctx)
+                hi_op = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+                insts.push(new_mach_inst(RV_OP_LI, [shift_reg, op_imm(31)]))
+                insts.push(new_mach_inst(RV_OP_SRA, [hi_op, lo_op, shift_reg]))
+            RV32WideOperand(insts: insts, lo: lo_op, hi: hi_op, ctx: current_ctx)
+        case Const(const_value, const_type):
+            match const_value:
+                case Int(v):
+                    val lo_low = isel_emit_one(ctx, RV_OP_LI, [op_imm(rv32_split_i64_lo(v))])
+                    val hi_low = isel_emit_one(lo_low.ctx, RV_OP_LI, [op_imm(rv32_split_i64_hi(v))])
+                    var insts = lo_low.insts
+                    for ai in hi_low.insts:
+                        insts.push(ai)
+                    RV32WideOperand(insts: insts, lo: lo_low.result, hi: hi_low.result, ctx: hi_low.ctx)
+                case Float(f):
+                    val bits: i64 = f64_to_bits(f) as i64
+                    val lo_low = isel_emit_one(ctx, RV_OP_LI, [op_imm(rv32_split_i64_lo(bits))])
+                    val hi_low = isel_emit_one(lo_low.ctx, RV_OP_LI, [op_imm(rv32_split_i64_hi(bits))])
+                    var insts = lo_low.insts
+                    for ai in hi_low.insts:
+                        insts.push(ai)
+                    RV32WideOperand(insts: insts, lo: lo_low.result, hi: hi_low.result, ctx: hi_low.ctx)
+                case Zero:
+                    val lo_low = isel_emit_one(ctx, RV_OP_LI, [op_imm(0)])
+                    val hi_low = isel_emit_one(lo_low.ctx, RV_OP_LI, [op_imm(0)])
+                    var insts = lo_low.insts
+                    for ai in hi_low.insts:
+                        insts.push(ai)
+                    RV32WideOperand(insts: insts, lo: lo_low.result, hi: hi_low.result, ctx: hi_low.ctx)
+                case Bool(b):
+                    val lo_low = isel_emit_one(ctx, RV_OP_LI, [op_imm(if b: 1 else: 0)])
+                    val hi_low = isel_emit_one(lo_low.ctx, RV_OP_LI, [op_imm(0)])
+                    var insts = lo_low.insts
+                    for ai in hi_low.insts:
+                        insts.push(ai)
+                    RV32WideOperand(insts: insts, lo: lo_low.result, hi: hi_low.result, ctx: hi_low.ctx)
+                case _:
+                    val lo_low = rv32_lower_const(ctx, const_value, const_type, operand.call_origin)
+                    RV32WideOperand(insts: lo_low.insts, lo: lo_low.result, hi: op_phys(RV_X0), ctx: lo_low.ctx)
+
+pub fn rv32_module_wide_field_rejections(module: MirModule) -> [text]:
+    # 64-bit i64/u64/f64 aggregate fields are lowered via 8-byte slots and
+    # 32-bit register pairs (LW/SW at field * 8 and field * 8 + 4), so no
+    # wide-field rejections remain.
+    []
 
 fn rv32_imm12_fits(value: i64) -> bool:
     value >= -2048 and value <= 2047
@@ -96,7 +204,36 @@ fn rv32_patch_prologue(block: MachBlock, frame_size: i64) -> MachBlock:
         insts.push(block.insts[i])
     MachBlock(label: block.label, insts: insts, block_id: block.block_id, offset: block.offset)
 
-fn rv32_patch_epilogue(block: MachBlock, frame_size: i64) -> MachBlock:
+fn rv32_load_caller_stack_arg(dest: Operand, stack_offset: i64) -> [MachInst]:
+    if rv32_imm12_fits(stack_offset):
+        [new_mach_inst(RV_OP_LW, [dest, op_mem(physical_reg(RV_X8), stack_offset)])]
+    else:
+        [
+            new_mach_inst(RV_OP_LI, [op_phys(RV_X31), op_imm(stack_offset)]),
+            new_mach_inst(RV_OP_ADD, [op_phys(RV_X31), op_phys(RV_X8), op_phys(RV_X31)]),
+            new_mach_inst(RV_OP_LW, [dest, op_mem(physical_reg(RV_X31), 0)])
+        ]
+
+fn rv32_restore_sp_from_fp(frame_size: i64) -> [MachInst]:
+    val neg_frame = 0 - frame_size
+    if rv32_imm12_fits(neg_frame):
+        [new_mach_inst(RV_OP_ADDI, [op_phys(RV_X2), op_phys(RV_X8), op_imm(neg_frame)])]
+    else:
+        [
+            new_mach_inst(RV_OP_LI, [op_phys(RV_X31), op_imm(neg_frame)]),
+            new_mach_inst(RV_OP_ADD, [op_phys(RV_X2), op_phys(RV_X8), op_phys(RV_X31)])
+        ]
+
+fn rv32_func_has_dynamic_alloc(func: MirFunction) -> bool:
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Aggregate(_, _, _) | Alloc(_, _):
+                    return true
+                case _: ()
+    false
+
+fn rv32_patch_epilogue(block: MachBlock, frame_size: i64, restore_sp_from_fp: bool) -> MachBlock:
     if block.insts.len() < 4:
         return block
     val tail = block.insts.len() - 4
@@ -105,6 +242,9 @@ fn rv32_patch_epilogue(block: MachBlock, frame_size: i64) -> MachBlock:
     var insts: [MachInst] = []
     for i in 0..tail:
         insts.push(block.insts[i])
+    if restore_sp_from_fp:
+        for inst in rv32_restore_sp_from_fp(frame_size):
+            insts.push(inst)
     for inst in rv32_load_stack(RV_X1, frame_size - RV32_WORD_SIZE):
         insts.push(inst)
     for inst in rv32_load_stack(RV_X8, frame_size - (RV32_WORD_SIZE * 2)):
@@ -114,13 +254,13 @@ fn rv32_patch_epilogue(block: MachBlock, frame_size: i64) -> MachBlock:
     insts.push(new_mach_inst(RV_OP_RET, []))
     MachBlock(label: block.label, insts: insts, block_id: block.block_id, offset: block.offset)
 
-fn rv32_patch_frame(func: MachFunction, frame_size: i64) -> MachFunction:
+fn rv32_patch_frame(func: MachFunction, frame_size: i64, restore_sp_from_fp: bool) -> MachFunction:
     var blocks: [MachBlock] = []
     for i in 0..func.blocks.len():
         if i == 0:
             blocks.push(rv32_patch_prologue(func.blocks[i], frame_size))
         else:
-            blocks.push(rv32_patch_epilogue(func.blocks[i], frame_size))
+            blocks.push(rv32_patch_epilogue(func.blocks[i], frame_size, restore_sp_from_fp))
     MachFunction(name: func.name, blocks: blocks, frame_size: frame_size, num_virtual_regs: func.num_virtual_regs, used_callee_saved: func.used_callee_saved)
 
 # ============================================================================
@@ -196,7 +336,7 @@ pub fn isel_module_riscv32(module: MirModule) -> MachModule:
     # Canonical (name-sorted) order: Dict<SymbolId,_> iterates in key-address
     # order on native, which permuted text layout between identical builds.
     for func in mir_module_functions_sorted(module):
-        var result = rv32_isel_function(ctx, func)
+        var result = rv32_isel_function(ctx, module.types, func)
         ctx = result.ctx
         mach_module = mach_module_add_func(mach_module, result.func)
 
@@ -210,7 +350,7 @@ pub fn isel_module_riscv32(module: MirModule) -> MachModule:
 
     mach_module
 
-fn rv32_isel_function(ctx: ISelContext, func: MirFunction) -> ISelFuncResult:
+fn rv32_isel_function(ctx: ISelContext, module_types: Dict<SymbolId, MirTypeDef>, func: MirFunction) -> ISelFuncResult:
     var mach_func = new_mach_function(isel_definition_symbol(func))
 
     # Reset vreg counter - use local IDs directly, start high for temps
@@ -226,9 +366,16 @@ fn rv32_isel_function(ctx: ISelContext, func: MirFunction) -> ISelFuncResult:
         function_names: ctx.function_names
     )
 
-    # Allocate frame slots for locals that need stack space
+    # Allocate frame slots for locals that need stack space and paired high-word
+    # virtual registers for 64-bit (i64/u64/f64) locals on RV32.
+    var local_types: Dict<i64, MirType> = {}
+    var wide_hi_vregs: Dict<i64, i64> = {}
     for local in func.locals:
-        val size = local.type_.size_bytes()
+        local_types[local.id.id] = local.type_
+        if rv32_is_wide_field_type(local.type_):
+            local_ctx = isel_alloc_vreg(local_ctx)
+            wide_hi_vregs[local.id.id] = isel_get_vreg(local_ctx)
+        val size = rv32_type_alloc_bytes(local.type_, module_types)
         local_ctx = isel_alloc_frame_slot_aligned(local_ctx, local.id.id, size, 4)
 
     # Generate prologue block
@@ -248,20 +395,39 @@ fn rv32_isel_function(ctx: ISelContext, func: MirFunction) -> ISelFuncResult:
     # ADDI s0, sp, framesize (set frame pointer, placeholder)
     prologue_block = mach_block_add_inst(prologue_block, new_mach_inst(RV_OP_ADDI, [op_phys(RV_X8), op_phys(RV_X2), op_imm(0)]))
 
-    # Move arguments from ABI registers (a0-a7) to virtual registers
+    # Move arguments from ABI registers (a0-a7) or caller stack (0(s0)+) to virtual registers.
+    # Follows RV32 ILP32 psABI: 64-bit arguments occupy two consecutive words (lo, hi),
+    # splitting across a7 + 0(s0) when starting at word index 7.
+    var abi_reg_idx = 0
     for local in func.locals:
         match local.kind:
-            case Arg(index):
-                if index < RV_ARG_REGS.len():
-                    val arg_reg = RV_ARG_REGS[index]
-                    prologue_block = mach_block_add_inst(prologue_block, new_mach_inst(RV_OP_MV, [local_vreg_op(local.id.id), op_phys(arg_reg)]))
+            case Arg(_):
+                if wide_hi_vregs.contains_key(local.id.id):
+                    val arg_words = [local_vreg_op(local.id.id), rv32_local_hi_op(wide_hi_vregs, local.id.id)]
+                    for word_dest in arg_words:
+                        if abi_reg_idx < RV_ARG_REGS.len():
+                            prologue_block = mach_block_add_inst(prologue_block, new_mach_inst(RV_OP_MV, [word_dest, op_phys(RV_ARG_REGS[abi_reg_idx])]))
+                        else:
+                            val stack_offset = (abi_reg_idx - RV_ARG_REGS.len()) * RV32_WORD_SIZE
+                            for ai in rv32_load_caller_stack_arg(word_dest, stack_offset):
+                                prologue_block = mach_block_add_inst(prologue_block, ai)
+                        abi_reg_idx = abi_reg_idx + 1
+                else:
+                    if abi_reg_idx < RV_ARG_REGS.len():
+                        val arg_reg = RV_ARG_REGS[abi_reg_idx]
+                        prologue_block = mach_block_add_inst(prologue_block, new_mach_inst(RV_OP_MV, [local_vreg_op(local.id.id), op_phys(arg_reg)]))
+                    else:
+                        val stack_offset = (abi_reg_idx - RV_ARG_REGS.len()) * RV32_WORD_SIZE
+                        for ai in rv32_load_caller_stack_arg(local_vreg_op(local.id.id), stack_offset):
+                            prologue_block = mach_block_add_inst(prologue_block, ai)
+                    abi_reg_idx = abi_reg_idx + 1
             case _: ()
 
     mach_func = mach_func_add_block(mach_func, prologue_block)
 
     # Translate each MIR block
     for block in func.blocks:
-        var result = rv32_isel_block(local_ctx, block)
+        var result = rv32_isel_block(local_ctx, local_types, wide_hi_vregs, module_types, block)
         local_ctx = result.ctx
         mach_func = mach_func_add_block(mach_func, result.block)
 
@@ -272,7 +438,7 @@ fn rv32_isel_function(ctx: ISelContext, func: MirFunction) -> ISelFuncResult:
     val stack_align = rv32_linux_contract().stack_align_bytes
     if frame_size % stack_align != 0:
         frame_size = frame_size + (stack_align - (frame_size % stack_align))
-    mach_func = rv32_patch_frame(mach_func, frame_size)
+    mach_func = rv32_patch_frame(mach_func, frame_size, rv32_func_has_dynamic_alloc(func))
 
     # Propagate context back
     val out_ctx = ISelContext(
@@ -289,7 +455,7 @@ fn rv32_isel_function(ctx: ISelContext, func: MirFunction) -> ISelFuncResult:
 
     ISelFuncResult(func: mach_func, ctx: out_ctx)
 
-fn rv32_isel_block(ctx: ISelContext, block: MirBlock) -> ISelBlockResult:
+fn rv32_isel_block(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, module_types: Dict<SymbolId, MirTypeDef>, block: MirBlock) -> ISelBlockResult:
     val label = match block.label:
         case Some(lbl): lbl
         case None: "bb{block.id.id}"
@@ -298,13 +464,13 @@ fn rv32_isel_block(ctx: ISelContext, block: MirBlock) -> ISelBlockResult:
 
     # Lower instructions
     for inst in block.instructions:
-        var result = rv32_isel_inst(current_ctx, inst)
+        var result = rv32_isel_inst(current_ctx, local_types, wide_hi_vregs, module_types, inst)
         current_ctx = result.ctx
         for mi in result.insts:
             mach_block = mach_block_add_inst(mach_block, mi)
 
     # Lower terminator
-    var term_result = rv32_isel_terminator(current_ctx, block.terminator)
+    var term_result = rv32_isel_terminator(current_ctx, local_types, wide_hi_vregs, block.terminator)
     current_ctx = term_result.ctx
     for mi in term_result.insts:
         mach_block = mach_block_add_inst(mach_block, mi)
@@ -315,34 +481,36 @@ fn rv32_isel_block(ctx: ISelContext, block: MirBlock) -> ISelBlockResult:
 # Instruction Selection - Instructions
 # ============================================================================
 
-fn rv32_isel_inst(ctx: ISelContext, inst: MirInst) -> ISelInstResult:
+fn rv32_isel_inst(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, module_types: Dict<SymbolId, MirTypeDef>, inst: MirInst) -> ISelInstResult:
     match inst.kind:
         case Const(dest, value, type_):
-            rv32_isel_const(ctx, dest, value, type_)
+            rv32_isel_const(ctx, local_types, wide_hi_vregs, dest, value, type_)
         case Copy(dest, src):
-            rv32_isel_copy(ctx, dest, src)
+            rv32_isel_copy(ctx, wide_hi_vregs, dest, src)
         case Move(dest, src):
-            rv32_isel_copy(ctx, dest, src)
+            rv32_isel_copy(ctx, wide_hi_vregs, dest, src)
         case BinOp(dest, op, left, right):
             rv32_isel_binop(ctx, dest, op, left, right)
         case UnaryOp(dest, op, operand):
             rv32_isel_unaryop(ctx, dest, op, operand)
         case Load(dest, ptr):
-            rv32_isel_load(ctx, dest, ptr)
+            rv32_isel_load(ctx, wide_hi_vregs, dest, ptr)
         case Store(ptr, value):
-            rv32_isel_store(ctx, ptr, value)
+            rv32_isel_store(ctx, local_types, wide_hi_vregs, ptr, value)
         case GetElementPtr(dest, base, indices):
             rv32_isel_get_element_ptr(ctx, dest, base, indices)
         case Call(dest, func_op, args):
-            rv32_isel_call(ctx, dest, func_op, args)
+            rv32_isel_call_typed(ctx, local_types, wide_hi_vregs, dest, func_op, args)
         case CallIndirect(dest, ptr, args, _):
-            rv32_isel_call(ctx, dest, ptr, args)
+            rv32_isel_call_typed(ctx, local_types, wide_hi_vregs, dest, ptr, args)
         case GetField(dest, base, field):
-            rv32_isel_get_field(ctx, dest, base, field)
+            rv32_isel_get_field(ctx, local_types, wide_hi_vregs, dest, base, field)
         case SetField(base, field, value):
-            rv32_isel_set_field(ctx, base, field, value)
+            rv32_isel_set_field(ctx, local_types, wide_hi_vregs, base, field, value)
+        case Aggregate(dest, kind, operands):
+            rv32_isel_aggregate(ctx, local_types, wide_hi_vregs, dest, kind, operands)
         case Alloc(dest, type_):
-            rv32_isel_alloc(ctx, dest, type_)
+            rv32_isel_alloc(ctx, module_types, dest, type_)
         case Cast(dest, operand, target):
             rv32_isel_cast(ctx, dest, operand, target)
         case DecisionProbe(_, semantic_id, _, _, _, _):
@@ -356,7 +524,13 @@ fn rv32_isel_inst(ctx: ISelContext, inst: MirInst) -> ISelInstResult:
         case _:
             rv32_isel_unsupported(ctx, "instruction")
 
-fn rv32_isel_const(ctx: ISelContext, dest: LocalId, value: MirConstValue, type_: MirType) -> ISelInstResult:
+fn rv32_isel_const(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, dest: LocalId, value: MirConstValue, type_: MirType) -> ISelInstResult:
+    if wide_hi_vregs.contains_key(dest.id):
+        val wide = rv32_lower_wide_operand(ctx, local_types, wide_hi_vregs, MirOperand(kind: MirOperandKind.Const(value, type_)))
+        var insts = wide.insts
+        insts.push(new_mach_inst(RV_OP_MV, [local_vreg_op(dest.id), wide.lo]))
+        insts.push(new_mach_inst(RV_OP_MV, [rv32_local_hi_op(wide_hi_vregs, dest.id), wide.hi]))
+        return ISelInstResult(insts: insts, ctx: wide.ctx)
     val lowered = rv32_lower_const(ctx, value, type_, MirCallOrigin.Source)
     val dest_op = local_vreg_op(dest.id)
     # Move the const result to the destination vreg
@@ -366,10 +540,12 @@ fn rv32_isel_const(ctx: ISelContext, dest: LocalId, value: MirConstValue, type_:
     insts.push(new_mach_inst(RV_OP_MV, [dest_op, lowered.result]))
     ISelInstResult(insts: insts, ctx: lowered.ctx)
 
-fn rv32_isel_copy(ctx: ISelContext, dest: LocalId, src: LocalId) -> ISelInstResult:
-    # MV rd, rs (pseudo: ADDI rd, rs, 0)
-    val inst = new_mach_inst(RV_OP_MV, [local_vreg_op(dest.id), local_vreg_op(src.id)])
-    ISelInstResult(insts: [inst], ctx: ctx)
+fn rv32_isel_copy(ctx: ISelContext, wide_hi_vregs: Dict<i64, i64>, dest: LocalId, src: LocalId) -> ISelInstResult:
+    # MV rd, rs (pseudo: ADDI rd, rs, 0); copy both words for 64-bit register pairs
+    var insts = [new_mach_inst(RV_OP_MV, [local_vreg_op(dest.id), local_vreg_op(src.id)])]
+    if wide_hi_vregs.contains_key(dest.id) and wide_hi_vregs.contains_key(src.id):
+        insts.push(new_mach_inst(RV_OP_MV, [rv32_local_hi_op(wide_hi_vregs, dest.id), rv32_local_hi_op(wide_hi_vregs, src.id)]))
+    ISelInstResult(insts: insts, ctx: ctx)
 
 # ============================================================================
 # Binary Operations
@@ -507,32 +683,70 @@ fn rv32_isel_unaryop(ctx: ISelContext, dest: LocalId, op: MirUnaryOp, operand: M
 # Memory Operations
 # ============================================================================
 
-fn rv32_isel_load(ctx: ISelContext, dest: LocalId, ptr: MirOperand) -> ISelInstResult:
+fn rv32_isel_load(ctx: ISelContext, wide_hi_vregs: Dict<i64, i64>, dest: LocalId, ptr: MirOperand) -> ISelInstResult:
     val low = rv32_lower_operand(ctx, ptr)
     val dest_op = local_vreg_op(dest.id)
     var insts = low.insts
+    var current_ctx = low.ctx
+    if wide_hi_vregs.contains_key(dest.id):
+        var effective_base = low.result
+        if reg_id(operand_get_reg(dest_op)) == reg_id(operand_get_reg(effective_base)):
+            current_ctx = isel_alloc_vreg(current_ctx)
+            effective_base = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+            insts.push(new_mach_inst(RV_OP_MV, [effective_base, low.result]))
+        insts.push(new_mach_inst(RV_OP_LW, [dest_op, op_mem(operand_get_reg(effective_base), 0)]))
+        insts.push(new_mach_inst(RV_OP_LW, [rv32_local_hi_op(wide_hi_vregs, dest.id), op_mem(operand_get_reg(effective_base), RV32_WORD_SIZE)]))
+        return ISelInstResult(insts: insts, ctx: current_ctx)
     # LW dest, 0(base) - load word (32-bit) for pointer-sized data on RV32
     insts.push(new_mach_inst(RV_OP_LW, [dest_op, op_mem(operand_get_reg(low.result), 0)]))
-    ISelInstResult(insts: insts, ctx: low.ctx)
+    ISelInstResult(insts: insts, ctx: current_ctx)
 
-fn rv32_isel_store(ctx: ISelContext, ptr: MirOperand, value: MirOperand) -> ISelInstResult:
+fn rv32_isel_store(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, ptr: MirOperand, value: MirOperand) -> ISelInstResult:
     val ptr_low = rv32_lower_operand(ctx, ptr)
-    val val_low = rv32_lower_operand(ptr_low.ctx, value)
     var insts = ptr_low.insts
+    if rv32_operand_is_wide(local_types, value):
+        val wide = rv32_lower_wide_operand(ptr_low.ctx, local_types, wide_hi_vregs, value)
+        for ai in wide.insts:
+            insts.push(ai)
+        insts.push(new_mach_inst(RV_OP_SW, [wide.lo, op_mem(operand_get_reg(ptr_low.result), 0)]))
+        insts.push(new_mach_inst(RV_OP_SW, [wide.hi, op_mem(operand_get_reg(ptr_low.result), RV32_WORD_SIZE)]))
+        return ISelInstResult(insts: insts, ctx: wide.ctx)
+    val val_low = rv32_lower_operand(ptr_low.ctx, value)
     for ai in val_low.insts:
         insts.push(ai)
     # SW value, 0(base) - store word (32-bit) for pointer-sized data on RV32
     insts.push(new_mach_inst(RV_OP_SW, [val_low.result, op_mem(operand_get_reg(ptr_low.result), 0)]))
     ISelInstResult(insts: insts, ctx: val_low.ctx)
 
-fn rv32_isel_get_field(ctx: ISelContext, dest: LocalId, base: MirOperand, field: i64) -> ISelInstResult:
+fn rv32_isel_get_field(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, dest: LocalId, base: MirOperand, field: i64) -> ISelInstResult:
     val base_low = rv32_lower_operand(ctx, base)
     val dest_op = local_vreg_op(dest.id)
-    # RV32: fields are 4 bytes apart (32-bit word size)
-    val offset = field * RV32_WORD_SIZE
+    val is_wide = wide_hi_vregs.contains_key(dest.id)
+    # Uniform 8-byte aggregate slots match the LLVM 32-bit backend layout:
+    # narrow/pointer fields live at field * 8; 64-bit fields (i64/u64/f64)
+    # load the full register pair (lo at field * 8, hi at field * 8 + 4).
+    val offset = field * RV32_AGGREGATE_SLOT_SIZE
+    val hi_offset = offset + RV32_WORD_SIZE
     var insts = base_low.insts
     var current_ctx = base_low.ctx
-    # LW dest, offset(base) - 32-bit field load
+    if is_wide:
+        val dest_hi_op = rv32_local_hi_op(wide_hi_vregs, dest.id)
+        var effective_base = base_low.result
+        if reg_id(operand_get_reg(dest_op)) == reg_id(operand_get_reg(effective_base)):
+            current_ctx = isel_alloc_vreg(current_ctx)
+            effective_base = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+            insts.push(new_mach_inst(RV_OP_MV, [effective_base, base_low.result]))
+        if rv32_imm12_fits(offset) and rv32_imm12_fits(hi_offset):
+            insts.push(new_mach_inst(RV_OP_LW, [dest_op, op_mem(operand_get_reg(effective_base), offset)]))
+            insts.push(new_mach_inst(RV_OP_LW, [dest_hi_op, op_mem(operand_get_reg(effective_base), hi_offset)]))
+        else:
+            current_ctx = isel_alloc_vreg(current_ctx)
+            val addr = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+            insts.push(new_mach_inst(RV_OP_LI, [addr, op_imm(offset)]))
+            insts.push(new_mach_inst(RV_OP_ADD, [addr, effective_base, addr]))
+            insts.push(new_mach_inst(RV_OP_LW, [dest_op, op_mem(operand_get_reg(addr), 0)]))
+            insts.push(new_mach_inst(RV_OP_LW, [dest_hi_op, op_mem(operand_get_reg(addr), RV32_WORD_SIZE)]))
+        return ISelInstResult(insts: insts, ctx: current_ctx)
     if rv32_imm12_fits(offset):
         insts.push(new_mach_inst(RV_OP_LW, [dest_op, op_mem(operand_get_reg(base_low.result), offset)]))
     else:
@@ -543,24 +757,80 @@ fn rv32_isel_get_field(ctx: ISelContext, dest: LocalId, base: MirOperand, field:
         insts.push(new_mach_inst(RV_OP_LW, [dest_op, op_mem(operand_get_reg(addr), 0)]))
     ISelInstResult(insts: insts, ctx: current_ctx)
 
-fn rv32_isel_set_field(ctx: ISelContext, base: MirOperand, field: i64, value: MirOperand) -> ISelInstResult:
+fn rv32_isel_set_field(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, base: MirOperand, field: i64, value: MirOperand) -> ISelInstResult:
+    var is_wide = false
+    var is_signed_narrow = false
+    if val val_ty = rv32_operand_type(local_types, value):
+        if rv32_is_wide_field_type(val_ty):
+            is_wide = true
+        else:
+            is_signed_narrow = rv32_is_signed_narrow_type(val_ty)
     val base_low = rv32_lower_operand(ctx, base)
-    val val_low = rv32_lower_operand(base_low.ctx, value)
-    # RV32: fields are 4 bytes apart (32-bit word size)
-    val offset = field * RV32_WORD_SIZE
+    # Uniform 8-byte aggregate slots match the LLVM 32-bit backend layout:
+    # 64-bit fields store both 32-bit words (lo at offset, hi at offset + 4);
+    # narrow fields store lo at offset and sign/zero-extend into offset + 4.
+    val offset = field * RV32_AGGREGATE_SLOT_SIZE
+    val hi_offset = offset + RV32_WORD_SIZE
     var insts = base_low.insts
-    for ai in val_low.insts:
-        insts.push(ai)
-    var current_ctx = val_low.ctx
-    # SW value, offset(base) - 32-bit field store
-    if rv32_imm12_fits(offset):
-        insts.push(new_mach_inst(RV_OP_SW, [val_low.result, op_mem(operand_get_reg(base_low.result), offset)]))
+    var current_ctx = base_low.ctx
+    var lo_op = op_phys(RV_X0)
+    var hi_op = op_phys(RV_X0)
+    if is_wide:
+        val wide = rv32_lower_wide_operand(current_ctx, local_types, wide_hi_vregs, value)
+        current_ctx = wide.ctx
+        for ai in wide.insts:
+            insts.push(ai)
+        lo_op = wide.lo
+        hi_op = wide.hi
+    else:
+        val val_low = rv32_lower_operand(current_ctx, value)
+        current_ctx = val_low.ctx
+        for ai in val_low.insts:
+            insts.push(ai)
+        lo_op = val_low.result
+        if is_signed_narrow:
+            current_ctx = isel_alloc_vreg(current_ctx)
+            val shift_reg = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+            current_ctx = isel_alloc_vreg(current_ctx)
+            hi_op = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+            insts.push(new_mach_inst(RV_OP_LI, [shift_reg, op_imm(31)]))
+            insts.push(new_mach_inst(RV_OP_SRA, [hi_op, lo_op, shift_reg]))
+    if rv32_imm12_fits(offset) and rv32_imm12_fits(hi_offset):
+        insts.push(new_mach_inst(RV_OP_SW, [lo_op, op_mem(operand_get_reg(base_low.result), offset)]))
+        insts.push(new_mach_inst(RV_OP_SW, [hi_op, op_mem(operand_get_reg(base_low.result), hi_offset)]))
     else:
         current_ctx = isel_alloc_vreg(current_ctx)
         val addr = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
         insts.push(new_mach_inst(RV_OP_LI, [addr, op_imm(offset)]))
         insts.push(new_mach_inst(RV_OP_ADD, [addr, base_low.result, addr]))
-        insts.push(new_mach_inst(RV_OP_SW, [val_low.result, op_mem(operand_get_reg(addr), 0)]))
+        insts.push(new_mach_inst(RV_OP_SW, [lo_op, op_mem(operand_get_reg(addr), 0)]))
+        insts.push(new_mach_inst(RV_OP_SW, [hi_op, op_mem(operand_get_reg(addr), RV32_WORD_SIZE)]))
+    ISelInstResult(insts: insts, ctx: current_ctx)
+
+fn rv32_isel_aggregate(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, dest: LocalId, kind: AggregateKind, operands: [MirOperand]) -> ISelInstResult:
+    var insts: [MachInst] = []
+    var current_ctx = ctx
+    val num_fields = operands.len()
+    val raw_size = num_fields * RV32_AGGREGATE_SLOT_SIZE
+    var total_size = if raw_size < 16: 16 else: raw_size
+    if total_size % 16 != 0:
+        total_size = total_size + (16 - (total_size % 16))
+    val dest_op = local_vreg_op(dest.id)
+    val neg_size = 0 - total_size
+    if rv32_imm12_fits(neg_size):
+        insts.push(new_mach_inst(RV_OP_ADDI, [op_phys(RV_X2), op_phys(RV_X2), op_imm(neg_size)]))
+    else:
+        current_ctx = isel_alloc_vreg(current_ctx)
+        val amount = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+        insts.push(new_mach_inst(RV_OP_LI, [amount, op_imm(neg_size)]))
+        insts.push(new_mach_inst(RV_OP_ADD, [op_phys(RV_X2), op_phys(RV_X2), amount]))
+    insts.push(new_mach_inst(RV_OP_MV, [dest_op, op_phys(RV_X2)]))
+    val base_op = MirOperand(kind: MirOperandKind.Copy(dest))
+    for i in 0..num_fields:
+        val set_res = rv32_isel_set_field(current_ctx, local_types, wide_hi_vregs, base_op, i, operands[i])
+        current_ctx = set_res.ctx
+        for ai in set_res.insts:
+            insts.push(ai)
     ISelInstResult(insts: insts, ctx: current_ctx)
 
 fn rv32_isel_get_element_ptr(ctx: ISelContext, dest: LocalId, base: MirOperand, indices: [MirOperand]) -> ISelInstResult:
@@ -585,8 +855,23 @@ fn rv32_isel_get_element_ptr(ctx: ISelContext, dest: LocalId, base: MirOperand, 
         insts.push(new_mach_inst(RV_OP_MV, [dest_op, base_low.result]))
     ISelInstResult(insts: insts, ctx: current_ctx)
 
-fn rv32_isel_alloc(ctx: ISelContext, dest: LocalId, type_: MirType) -> ISelInstResult:
-    val size = type_.size_bytes()
+fn rv32_type_alloc_bytes(type_: MirType, module_types: Dict<SymbolId, MirTypeDef>) -> i64:
+    val base_size = type_.size_bytes()
+    val slot_size = match type_.kind:
+        case Tuple(elements):
+            elements.len() * RV32_AGGREGATE_SLOT_SIZE
+        case Struct(sym):
+            if module_types.contains_key(sym):
+                match module_types[sym].kind:
+                    case Struct(fields): fields.len() * RV32_AGGREGATE_SLOT_SIZE
+                    case _: base_size
+            else:
+                base_size
+        case _: base_size
+    if slot_size > base_size: slot_size else: base_size
+
+fn rv32_isel_alloc(ctx: ISelContext, module_types: Dict<SymbolId, MirTypeDef>, dest: LocalId, type_: MirType) -> ISelInstResult:
+    val size = rv32_type_alloc_bytes(type_, module_types)
     val aligned = if size < 16: 16 else: size
     # Round up to multiple of 16 (RISC-V ABI stack alignment)
     var alloc_size = aligned
@@ -621,30 +906,57 @@ fn rv32_isel_cast(ctx: ISelContext, dest: LocalId, operand: MirOperand, target: 
 # ============================================================================
 
 pub fn rv32_isel_call(ctx: ISelContext, dest: LocalId?, func_op: MirOperand, args: [MirOperand]) -> ISelInstResult:
+    rv32_isel_call_typed(ctx, {}, {}, dest, func_op, args)
+
+fn rv32_isel_call_typed(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, dest: LocalId?, func_op: MirOperand, args: [MirOperand]) -> ISelInstResult:
     var insts: [MachInst] = []
     var current_ctx = ctx
     var did_emit_call = false
+    var abi_word_idx = 0
 
-    # Lower arguments into ABI registers (a0-a7 = x10-x17)
+    # Lower arguments into ABI registers (a0-a7 = x10-x17) or 4-byte stack slots;
+    # 64-bit arguments occupy two consecutive words (lo, hi).
     for i in 0..args.len():
-        val arg_low = rv32_lower_operand(current_ctx, args[i])
-        current_ctx = arg_low.ctx
-        for ai in arg_low.insts:
-            insts.push(ai)
-        if i < RV_ARG_REGS.len():
-            val arg_reg = RV_ARG_REGS[i]
-            insts.push(new_mach_inst(RV_OP_MV, [op_phys(arg_reg), arg_low.result]))
+        if rv32_operand_is_wide(local_types, args[i]):
+            val wide = rv32_lower_wide_operand(current_ctx, local_types, wide_hi_vregs, args[i])
+            current_ctx = wide.ctx
+            for ai in wide.insts:
+                insts.push(ai)
+            val words = [wide.lo, wide.hi]
+            for word_op in words:
+                if abi_word_idx < RV_ARG_REGS.len():
+                    insts.push(new_mach_inst(RV_OP_MV, [op_phys(RV_ARG_REGS[abi_word_idx]), word_op]))
+                else:
+                    val stack_offset = (abi_word_idx - RV_ARG_REGS.len()) * RV32_WORD_SIZE
+                    if stack_offset <= 2047:
+                        insts.push(new_mach_inst(RV_OP_SW, [word_op, op_mem(physical_reg(RV_X2), stack_offset)]))
+                    else:
+                        current_ctx = isel_alloc_vreg(current_ctx)
+                        val addr = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+                        insts.push(new_mach_inst(RV_OP_LI, [addr, op_imm(stack_offset)]))
+                        insts.push(new_mach_inst(RV_OP_ADD, [addr, op_phys(RV_X2), addr]))
+                        insts.push(new_mach_inst(RV_OP_SW, [word_op, op_mem(operand_get_reg(addr), 0)]))
+                abi_word_idx = abi_word_idx + 1
         else:
-            # Stack argument: SW value, offset(sp) - 4-byte slots on RV32
-            val stack_offset = (i - RV_ARG_REGS.len()) * RV32_WORD_SIZE
-            if stack_offset <= 2047:
-                insts.push(new_mach_inst(RV_OP_SW, [arg_low.result, op_mem(physical_reg(RV_X2), stack_offset)]))
+            val arg_low = rv32_lower_operand(current_ctx, args[i])
+            current_ctx = arg_low.ctx
+            for ai in arg_low.insts:
+                insts.push(ai)
+            if abi_word_idx < RV_ARG_REGS.len():
+                val arg_reg = RV_ARG_REGS[abi_word_idx]
+                insts.push(new_mach_inst(RV_OP_MV, [op_phys(arg_reg), arg_low.result]))
             else:
-                current_ctx = isel_alloc_vreg(current_ctx)
-                val addr = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
-                insts.push(new_mach_inst(RV_OP_LI, [addr, op_imm(stack_offset)]))
-                insts.push(new_mach_inst(RV_OP_ADD, [addr, op_phys(RV_X2), addr]))
-                insts.push(new_mach_inst(RV_OP_SW, [arg_low.result, op_mem(operand_get_reg(addr), 0)]))
+                # Stack argument: SW value, offset(sp) - 4-byte slots on RV32
+                val stack_offset = (abi_word_idx - RV_ARG_REGS.len()) * RV32_WORD_SIZE
+                if stack_offset <= 2047:
+                    insts.push(new_mach_inst(RV_OP_SW, [arg_low.result, op_mem(physical_reg(RV_X2), stack_offset)]))
+                else:
+                    current_ctx = isel_alloc_vreg(current_ctx)
+                    val addr = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+                    insts.push(new_mach_inst(RV_OP_LI, [addr, op_imm(stack_offset)]))
+                    insts.push(new_mach_inst(RV_OP_ADD, [addr, op_phys(RV_X2), addr]))
+                    insts.push(new_mach_inst(RV_OP_SW, [arg_low.result, op_mem(operand_get_reg(addr), 0)]))
+            abi_word_idx = abi_word_idx + 1
 
     # Emit call
     match func_op.kind:
@@ -670,11 +982,13 @@ pub fn rv32_isel_call(ctx: ISelContext, dest: LocalId?, func_op: MirOperand, arg
             for ai in unsupported.insts:
                 insts.push(ai)
 
-    # Move return value from a0 (x10)
+    # Move return value from a0 (x10), plus a1 (x11) for 64-bit return pairs
     if did_emit_call:
         match dest:
             case Some(d):
                 insts.push(new_mach_inst(RV_OP_MV, [local_vreg_op(d.id), op_phys(RV_X10)]))
+                if wide_hi_vregs.contains_key(d.id):
+                    insts.push(new_mach_inst(RV_OP_MV, [rv32_local_hi_op(wide_hi_vregs, d.id), op_phys(RV_X11)]))
             case None: ()
 
     ISelInstResult(insts: insts, ctx: current_ctx)
@@ -683,14 +997,14 @@ pub fn rv32_isel_call(ctx: ISelContext, dest: LocalId?, func_op: MirOperand, arg
 # Instruction Selection - Terminators
 # ============================================================================
 
-fn rv32_isel_terminator(ctx: ISelContext, term: MirTerminator) -> ISelInstResult:
+fn rv32_isel_terminator(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, term: MirTerminator) -> ISelInstResult:
     match term:
         case Goto(target):
             # JAL x0, target_label (unconditional jump, discard return address)
             val inst = new_mach_inst(RV_OP_JAL, [op_phys(RV_X0), op_label(target.id)])
             ISelInstResult(insts: [inst], ctx: ctx)
         case Ret(value):
-            rv32_isel_return(ctx, value)
+            rv32_isel_return(ctx, local_types, wide_hi_vregs, value)
         case If(cond, then_, else_):
             rv32_isel_if(ctx, cond, then_, else_)
         case Switch(value, targets, default_target):
@@ -714,7 +1028,7 @@ fn rv32_isel_terminator(ctx: ISelContext, term: MirTerminator) -> ISelInstResult
             # call and the edge.
             if unwind.?:
                 panic("E-BACKEND-RISCV32-UNSUPPORTED-EXCEPTION: Simple does not support exceptions (MirTerminator.CallTerminator.unwind); use Result/Option")
-            val call_res = rv32_isel_call(ctx, dest, func, args)
+            val call_res = rv32_isel_call_typed(ctx, local_types, wide_hi_vregs, dest, func, args)
             var insts = call_res.insts
             insts.push(new_mach_inst(RV_OP_JAL, [op_phys(RV_X0), op_label(normal.id)]))
             ISelInstResult(insts: insts, ctx: call_res.ctx)
@@ -723,15 +1037,26 @@ fn rv32_isel_terminator(ctx: ISelContext, term: MirTerminator) -> ISelInstResult
             # NOP here would silently delete a terminator; fail loudly instead.
             panic("riscv32 isel: unhandled MirTerminator variant -- terminator lowered to nothing")
 
-fn rv32_isel_return(ctx: ISelContext, value: MirOperand?) -> ISelInstResult:
+fn rv32_isel_return(ctx: ISelContext, local_types: Dict<i64, MirType>, wide_hi_vregs: Dict<i64, i64>, value: MirOperand?) -> ISelInstResult:
     var insts: [MachInst] = []
+    var current_ctx = ctx
     match value:
         case Some(v):
-            val low = rv32_lower_operand(ctx, v)
-            for ai in low.insts:
-                insts.push(ai)
-            # MV a0, result (move return value to a0 = x10)
-            insts.push(new_mach_inst(RV_OP_MV, [op_phys(RV_X10), low.result]))
+            if rv32_operand_is_wide(local_types, v):
+                val wide = rv32_lower_wide_operand(current_ctx, local_types, wide_hi_vregs, v)
+                current_ctx = wide.ctx
+                for ai in wide.insts:
+                    insts.push(ai)
+                # ILP32 64-bit return register pair: a0 = lo (x10), a1 = hi (x11)
+                insts.push(new_mach_inst(RV_OP_MV, [op_phys(RV_X10), wide.lo]))
+                insts.push(new_mach_inst(RV_OP_MV, [op_phys(RV_X11), wide.hi]))
+            else:
+                val low = rv32_lower_operand(current_ctx, v)
+                current_ctx = low.ctx
+                for ai in low.insts:
+                    insts.push(ai)
+                # MV a0, result (move return value to a0 = x10)
+                insts.push(new_mach_inst(RV_OP_MV, [op_phys(RV_X10), low.result]))
         case None: ()
     # Epilogue: restore ra, s0, adjust sp, return
     # LW ra, offset(sp) - 32-bit restore on RV32
@@ -742,7 +1067,7 @@ fn rv32_isel_return(ctx: ISelContext, value: MirOperand?) -> ISelInstResult:
     insts.push(new_mach_inst(RV_OP_ADDI, [op_phys(RV_X2), op_phys(RV_X2), op_imm(0)]))
     # RET (pseudo: JALR x0, 0(ra))
     insts.push(new_mach_inst(RV_OP_RET, []))
-    ISelInstResult(insts: insts, ctx: ctx)
+    ISelInstResult(insts: insts, ctx: current_ctx)
 
 fn rv32_isel_if(ctx: ISelContext, cond: MirOperand, then_: BlockId, else_: BlockId) -> ISelInstResult:
     val cond_low = rv32_lower_operand(ctx, cond)
@@ -777,4 +1102,4 @@ fn rv32_isel_switch(ctx: ISelContext, value: MirOperand, targets: [SwitchCase], 
 # Exports
 # ============================================================================
 
-export RV32_WORD_SIZE
+export RV32_WORD_SIZE, RV32_AGGREGATE_SLOT_SIZE, rv32_module_wide_field_rejections

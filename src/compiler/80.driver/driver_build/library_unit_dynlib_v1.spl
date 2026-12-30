@@ -738,6 +738,12 @@ fn _dynlib_nm_defined_and_undefined_v1(paths: [text], target_or_os: text) -> Res
         canonical_identity_sort_texts(undef_list),
         canonical_identity_sort_texts(init_list)))
 
+pub fn library_unit_collect_init_symbols_v1(paths: [text], target_or_os: text) -> Result<[text], text>:
+    val (_defs, _undefs, init_symbols) = match _dynlib_nm_defined_and_undefined_v1(paths, target_or_os):
+        case Ok(triple): triple
+        case Err(e): return Err(e)
+    Ok(init_symbols)
+
 fn _dynlib_resolve_object_paths_v1(dir: text, unit: text, objects: [text]) -> Result<[text], text>:
     if objects.len() == 0:
         return Err("unit '{unit}': no objects to link into shared library")
@@ -2253,6 +2259,7 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
     env_set("SIMPLE_PHASE_RSS", "1")
     val old_reserve = env_get("SIMPLE_BUILD_MEMORY_RESERVE_BYTES") ?? ""
     val old_fw = env_get_nullable("SIMPLE_FILE_WORKERS")
+    val old_single_low_mem = env_get_nullable("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY")
     val old_mir_sharding = env_get_nullable("SIMPLE_MIR_SHARDING")
     val old_hir_sharding = env_get_nullable("SIMPLE_HIR_SHARDING")
     val old_stage3_dyn = env_get("SIMPLE_STAGE3_LIB_DYNLIB") ?? ""
@@ -2262,12 +2269,12 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
     val old_own_paths = env_get(LIBRARY_UNIT_OWN_PATHS_ENV_V1) ?? ""
     if old_reserve == "":
         env_set("SIMPLE_BUILD_MEMORY_RESERVE_BYTES", "536870912")
-    env_set("SIMPLE_FILE_WORKERS", "0")
-    # A whole-closure MIR shard ledger would require terminal rows for the
-    # dependency skeletons that a non-entry unit deliberately never lowers.
-    if not is_entry_unit:
-        env_set("SIMPLE_MIR_SHARDING", "0")
-        env_set("SIMPLE_HIR_SHARDING", "0")
+    env_set("SIMPLE_FILE_WORKERS", "1")
+    env_set("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", "1")
+    # Isolated unit compiles use the default file -> obj route (1 low-memory
+    # file worker) with HIR/MIR sharding unset.
+    env_unset("SIMPLE_MIR_SHARDING")
+    env_unset("SIMPLE_HIR_SHARDING")
     env_set("SIMPLE_STAGE3_LIB_DYNLIB", "0")
     env_set("SIMPLE_KEEP_ARCHIVE_OBJECTS", "1")
     env_set("SIMPLE_MCDC_MODE", "")
@@ -2323,15 +2330,18 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
         env_set("SIMPLE_FILE_WORKERS", old_fw.unwrap())
     else:
         env_unset("SIMPLE_FILE_WORKERS")
-    if not is_entry_unit:
-        if val prior_hir_sharding = old_hir_sharding:
-            env_set("SIMPLE_HIR_SHARDING", prior_hir_sharding)
-        else:
-            env_unset("SIMPLE_HIR_SHARDING")
-        if val prior_sharding = old_mir_sharding:
-            env_set("SIMPLE_MIR_SHARDING", prior_sharding)
-        else:
-            env_unset("SIMPLE_MIR_SHARDING")
+    if old_single_low_mem.?:
+        env_set("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", old_single_low_mem.unwrap())
+    else:
+        env_unset("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY")
+    if val prior_hir_sharding = old_hir_sharding:
+        env_set("SIMPLE_HIR_SHARDING", prior_hir_sharding)
+    else:
+        env_unset("SIMPLE_HIR_SHARDING")
+    if val prior_sharding = old_mir_sharding:
+        env_set("SIMPLE_MIR_SHARDING", prior_sharding)
+    else:
+        env_unset("SIMPLE_MIR_SHARDING")
     env_set("SIMPLE_STAGE3_LIB_DYNLIB", old_stage3_dyn)
     env_set("SIMPLE_KEEP_ARCHIVE_OBJECTS", old_keep_arch)
     env_set("SIMPLE_LIB", old_simple_lib)

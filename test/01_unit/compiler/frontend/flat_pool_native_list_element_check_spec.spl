@@ -1,0 +1,148 @@
+"""
+# Native flat pool list-element handle check
+
+In compiled code, reading a `[text]` element lowers through `rt_array_get` and
+`rt_interp_cstr`, so `flat_pool_text_handle_valid_v1` (`rt_string_len >= 0`)
+never saw the raw handle word: a freed heap string fell through to `strlen` and
+was accepted, and a raw absent/nil word in a list slot bypassed handle checks.
+
+This spec compiles `src/compiler/10.frontend/core/flat_pool_codec.spl` from
+this tree to LLVM IR, links it with this tree's C runtime, runs the native
+binary, and verifies both `flat_pool_enc_text` (sanitize mode) and
+`flat_pool_validate_texts_arm_v1` (validate-only mode) on valid texts
+(including an embedded zero byte), freed list elements, and absent/nil slots.
+
+Bug: native_flat_pool_check_blind_for_list_elements_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val UTF8_STUB = """pub fn text_byte_len(value: text) -> i64:
+    value.len()
+"""
+
+val IO_STUB = """pub fn env_get_opt(key: text) -> text?:
+    None
+"""
+
+val MAIN_SOURCE = """use compiler.frontend.core.flat_pool_codec.{
+    flat_pool_enc_text, flat_pool_enc_text_list, flat_pool_enc_text_list_list,
+    flat_pool_capture_sanitize_arm_v1, flat_pool_capture_sanitize_disarm_v1,
+    flat_pool_capture_poisoned_v1,
+    flat_pool_validate_texts_arm_v1, flat_pool_validate_texts_disarm_v1,
+    flat_pool_invalid_texts_skipped_v1
+}
+
+extern fn rt_array_get(xs: [text], i: i64) -> i64
+extern fn rt_array_set(xs: [text], i: i64, value: i64) -> i64
+extern fn rt_string_free(h: i64) -> i64
+extern fn rt_string_len(value: text) -> i64
+
+fn make(n: i64) -> text:
+    "made for list {n}"
+
+fn main() -> i64:
+    # 1. Valid texts, including empty, escaped, and embedded zero byte.
+    var valid: [text] = ["", "plain", "a\nb", "c\\d", "placeholder"]
+    val nul_str = "ab\0cd"
+    val nul_len = rt_string_len(nul_str)
+    # Keep the raw registered string handle with embedded NUL in slot 0.
+    var nul_box: [text] = [nul_str]
+    val valid_ok_nul_len = nul_len == 5
+
+    flat_pool_capture_sanitize_arm_v1()
+    val encoded_valid = flat_pool_enc_text(valid)
+    val valid_enc_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_capture_sanitize_disarm_v1()
+
+    flat_pool_validate_texts_arm_v1()
+    val _val_valid = flat_pool_enc_text(valid)
+    val valid_val_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_validate_texts_disarm_v1()
+
+    flat_pool_validate_texts_arm_v1()
+    val _val_nul = flat_pool_enc_text(nul_box)
+    val nul_val_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_validate_texts_disarm_v1()
+
+    print "valid enc_poisoned={valid_enc_poisoned} val_poisoned={valid_val_poisoned} nul_len={valid_ok_nul_len} nul_poisoned={nul_val_poisoned} enc_ok={encoded_valid.starts_with(\"5\")}"
+
+    # 2. Freed element in [text], [[text]], and [[[text]]].
+    var freed: [text] = []
+    freed.push(make(1))
+    freed.push(make(2))
+    freed.push(make(3))
+    val freed_rc = rt_string_free(rt_array_get(freed, 1))
+    val skipped_before_freed = flat_pool_invalid_texts_skipped_v1()
+
+    flat_pool_capture_sanitize_arm_v1()
+    val _ef = flat_pool_enc_text(freed)
+    val freed_enc_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_capture_sanitize_disarm_v1()
+
+    flat_pool_validate_texts_arm_v1()
+    val _vf = flat_pool_enc_text(freed)
+    val freed_val_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_validate_texts_disarm_v1()
+
+    flat_pool_capture_sanitize_arm_v1()
+    val _efl = flat_pool_enc_text_list([["ok"], freed])
+    val freed_list_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_capture_sanitize_disarm_v1()
+
+    flat_pool_capture_sanitize_arm_v1()
+    val _efll = flat_pool_enc_text_list_list([[["ok"]], [freed]])
+    val freed_list_list_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_capture_sanitize_disarm_v1()
+
+    val skipped_freed = flat_pool_invalid_texts_skipped_v1() - skipped_before_freed
+    print "freed rc={freed_rc} enc={freed_enc_poisoned} val={freed_val_poisoned} list={freed_list_poisoned} list_list={freed_list_list_poisoned} skipped={skipped_freed}"
+
+    # 3. Absent/nil raw word (3 = RT_NIL) and zero word (0) in a [text] slot.
+    var absent_nil: [text] = [make(10), make(11), make(12)]
+    val _s1 = rt_array_set(absent_nil, 1, 3)
+    var absent_zero: [text] = [make(20), make(21), make(22)]
+    val _s2 = rt_array_set(absent_zero, 1, 0)
+    val skipped_before_absent = flat_pool_invalid_texts_skipped_v1()
+
+    flat_pool_capture_sanitize_arm_v1()
+    val _en = flat_pool_enc_text(absent_nil)
+    val nil_enc_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_capture_sanitize_disarm_v1()
+
+    flat_pool_validate_texts_arm_v1()
+    val _vn = flat_pool_enc_text(absent_nil)
+    val nil_val_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_validate_texts_disarm_v1()
+
+    flat_pool_capture_sanitize_arm_v1()
+    val _ez = flat_pool_enc_text(absent_zero)
+    val zero_enc_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_capture_sanitize_disarm_v1()
+
+    flat_pool_validate_texts_arm_v1()
+    val _vz = flat_pool_enc_text(absent_zero)
+    val zero_val_poisoned = flat_pool_capture_poisoned_v1()
+    flat_pool_validate_texts_disarm_v1()
+
+    val skipped_absent = flat_pool_invalid_texts_skipped_v1() - skipped_before_absent
+    print "absent nil_enc={nil_enc_poisoned} nil_val={nil_val_poisoned} zero_enc={zero_enc_poisoned} zero_val={zero_val_poisoned} skipped={skipped_absent}"
+    0
+"""
+
+describe "flat pool native list-element check":
+    if host_os() != "linux":
+        skip("rejects freed and absent text list elements in native code", "the link line uses Linux linker flags")
+    else:
+        it "accepts valid texts and rejects freed and absent list elements in native code":
+            val codec_source = file_read("src/compiler/10.frontend/core/flat_pool_codec.spl")
+            val out = native_modules_output(
+                ["std.common.encoding.utf8", "std.io_runtime", "compiler.frontend.core.flat_pool_codec", "main"],
+                [UTF8_STUB, IO_STUB, codec_source, MAIN_SOURCE],
+                "flat_pool_native_list_element_check"
+            )
+            expect(out).to_contain("valid enc_poisoned=false val_poisoned=false nul_len=true nul_poisoned=false enc_ok=true")
+            expect(out).to_contain("freed rc=1 enc=true val=true list=true list_list=true skipped=3")
+            expect(out).to_contain("absent nil_enc=true nil_val=true zero_enc=true zero_val=true skipped=2")

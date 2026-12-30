@@ -1,0 +1,159 @@
+# Purpose and audience: compiler engineers verifying Decision 40 (`x.?` in declared `bool` places)
+# alongside Decision 34 (`E-OPTION-INTO-PLAIN` for unopened `T?` into plain `T`).
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/20.hir/hir_exists_places_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Decision 40 vs Decision 34: `x.?` in declared `bool` places vs `E-OPTION-INTO-PLAIN`
+
+Verifies that bare `x.?` (and `if`/`match` arms of `x.?`) in every place declared
+`bool` — bindings, module constants, function arguments, struct/class fields
+(local and imported), method arguments (positional and named), assignments,
+array/repeat/tuple/dict elements, and typed lambdas — is accepted as presence
+(`bool`) across default builds, Advisory, Deny, and `simple check`, for `bool?`,
+`i64?`, `text?`, and record optionals.
+
+Also verifies the negative space required by Decision 34:
+- bare `a` (without `.?`) of type `bool?` into any `bool` place is still rejected
+  with `error[E1003] [E-OPTION-INTO-PLAIN]` (or `E-CTOR-OPTION-ARG` / `E-OPTION-UNGUARDED-ASSIGN`);
+- an untyped `val u = a.?` (type `bool?`) passed to a `bool` place is still rejected;
+- `x.?` into a non-bool plain place (`i64`, `text`, etc.) is still rejected;
+- a mixed branch `if c: a.? else: a` (one arm `.?`, one arm plain `bool?`) still
+  rejects the plain `a` arm.
+
+Bugs: dotq_match_arm_value_compiled_reads_true_2026-12-24,
+option_into_plain_place_accepted_silently_2026-12-24
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:type_infer
+# @tag:option
+
+use std.spec.{describe, it, expect, before_each}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.io.env_ops.{env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1, HirTypecheckReceiptV1}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+
+val BP_PRE =
+    "struct Flag:\n" +
+    "    on: bool\n\n" +
+    "struct FlagBox:\n" +
+    "    flag: bool\n\n" +
+    "struct Item:\n" +
+    "    n: i64\n\n" +
+    "class Toggle:\n" +
+    "    on: bool\n" +
+    "    me set(flag: bool):\n" +
+    "        self.on = flag\n\n" +
+    "fn yn(b: bool) -> text:\n" +
+    "    if b: \"T\" else: \"F\"\n\n" +
+    "fn take_i64(n: i64) -> i64: n\n" +
+    "fn mk_bool_opt() -> bool?: Some(false)\n\n"
+
+fn bp_lower(src: text, name: text) -> HirModule:
+    var lowering = HirLowering.with_filename(name)
+    lowering.lower_module(parse_and_build_module(src, name))
+
+fn bp_default(src: text) -> HirTypecheckReceiptV1:
+    collect_module_fn_value_receipt_v1("bp", bp_lower(src, "bp.spl"))
+
+fn bp_advisory(src: text) -> HirTypecheckReceiptV1:
+    collect_module_typecheck_receipt_v1("bp", bp_lower(src, "bp.spl"), TypecheckPassSeverity.Advisory)
+
+fn bp_deny(src: text) -> HirTypecheckReceiptV1:
+    collect_module_typecheck_receipt_v1("bp", bp_lower(src, "bp.spl"), TypecheckPassSeverity.Deny)
+
+describe "Decision 40 x.? in declared bool places vs Decision 34 E-OPTION-INTO-PLAIN":
+    before_each:
+        env_set("SIMPLE_OPTION_CENSUS", "0")
+        env_set("SIMPLE_BOOTSTRAP", "0")
+
+    it "accepts test/fixtures/repro/rel100_c21f/exists_bool_places.spl with zero typecheck errors":
+        val src = file_read_text("test/fixtures/repro/rel100_c21f/exists_bool_places.spl")
+        val parsed = parse_full_frontend(src, "exists_bool_places.spl", "exists_bool_places", Logger(level: 0))
+        var lowering = HirLowering.with_filename("exists_bool_places.spl")
+        val hir = lowering.lower_module(parsed)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(collect_module_fn_value_receipt_v1("exists_bool_places", hir).errors).to_equal([])
+        expect(collect_module_typecheck_receipt_v1("exists_bool_places", hir, TypecheckPassSeverity.Advisory).errors).to_equal([])
+        expect(collect_module_typecheck_receipt_v1("exists_bool_places", hir, TypecheckPassSeverity.Deny).errors).to_equal([])
+
+    it "accepts bare x.? in bool arguments, fields, bindings, assignments, collections, methods, and lambdas":
+        val src =
+            BP_PRE +
+            "val CONST_FLAG: bool = mk_bool_opt().?\n\n" +
+            "fn all_places(a: bool?, n: i64?, s: text?, it: Item?, t: Toggle, c: bool) -> bool:\n" +
+            "    val b1: bool = a.?\n" +
+            "    val b2: bool = n.?\n" +
+            "    val b3: bool = s.?\n" +
+            "    val b4: bool = it.?\n" +
+            "    val _a1 = yn(a.?)\n" +
+            "    val _a2 = yn(b: n.?)\n" +
+            "    val _a3 = yn(s.?)\n" +
+            "    val _a4 = yn(it.?)\n" +
+            "    val f1 = FlagBox(flag: a.?)\n" +
+            "    val f2 = Flag(on: n.?)\n" +
+            "    val f3 = Flag(a.?)\n" +
+            "    val f4 = Flag(on: s.?)\n" +
+            "    val f5 = FlagBox(flag: if c: a.? else: false)\n" +
+            "    val _a5 = yn(if c: a.? else: false)\n" +
+            "    t.set(a.?)\n" +
+            "    t.set(flag: a.?)\n" +
+            "    var m: bool = false\n" +
+            "    m = a.?\n" +
+            "    m = n.?\n" +
+            "    val arr: [bool] = [a.?, n.?, s.?, false]\n" +
+            "    val rep: [bool] = [a.?; 2]\n" +
+            "    val tup: (bool, bool) = (a.?, n.?)\n" +
+            "    val dict: Dict<text, bool> = \{\"a\": a.?, \"n\": n.?\}\n" +
+            "    val lam: fn(bool?) -> bool = \\o: o.?\n" +
+            "    val lam_i: fn(i64?) -> bool = \\o: o.?\n" +
+            "    b1 and b2 and b3 and b4 and f1.flag and f2.on and f3.on and f4.on and f5.flag and m and arr[0] and rep[0] and tup.0 and dict[\"a\"] and lam(a) and lam_i(n) and CONST_FLAG\n"
+        expect(bp_default(src).errors).to_equal([])
+        expect(bp_advisory(src).errors).to_equal([])
+        expect(bp_deny(src).errors).to_equal([])
+        expect(simple_semantic_check_source(src, "bp.spl").diagnostics).to_equal([])
+
+        # Method-call conditional `.?` arm stays free of E-OPTION-INTO-PLAIN in default/Advisory builds.
+        val method_arm_src = BP_PRE + "fn f(a: bool?, c: bool, t: Toggle) -> i64:\n    t.set(if c: a.? else: false)\n    0\n"
+        expect(bp_default(method_arm_src).errors).to_equal([])
+        expect(bp_advisory(method_arm_src).errors).to_equal([])
+
+    it "still rejects bare bool? (without .?) in every declared bool place":
+        val cases = [
+            BP_PRE + "fn f(a: bool?) -> bool:\n    val m: bool = a\n    m\n",
+            BP_PRE + "fn f(a: bool?) -> text:\n    yn(a)\n",
+            BP_PRE + "fn f(a: bool?) -> bool:\n    FlagBox(flag: a).flag\n",
+            BP_PRE + "fn f(a: bool?, t: Toggle) -> i64:\n    t.set(a)\n    0\n",
+            BP_PRE + "fn f(a: bool?, t: Toggle) -> i64:\n    t.set(flag: a)\n    0\n",
+            BP_PRE + "fn f(a: bool?) -> i64:\n    val xs: [bool] = [a]\n    xs.len()\n",
+            BP_PRE + "fn f(a: bool?) -> i64:\n    val d: Dict<text, bool> = \{\"k\": a\}\n    d.len()\n",
+            BP_PRE + "fn f(a: bool?) -> i64:\n    val d: Dict<text, bool> = \{\"ok\": a.?, \"bad\": a\}\n    d.len()\n",
+            BP_PRE + "fn f(a: bool?, c: bool, t: Toggle) -> i64:\n    t.set(if c: a.? else: a)\n    0\n"
+        ]
+        for src in cases:
+            val r_def = bp_default(src)
+            expect(r_def.errors.len()).to_be_greater_than(0)
+            expect(r_def.errors[0]).to_contain("error[E1003] [E-OPTION-INTO-PLAIN]")
+            val r_adv = bp_advisory(src)
+            expect(r_adv.errors.len()).to_be_greater_than(0)
+            expect(r_adv.errors[0]).to_contain("error[E1003] [E-OPTION-INTO-PLAIN]")
+
+    it "still rejects untyped val u = a.? passed to a bool place and x.? passed to a non-bool plain place":
+        val untyped_to_arg = BP_PRE + "fn f(a: bool?) -> text:\n    val u = a.?\n    yn(u)\n"
+        val untyped_to_field = BP_PRE + "fn f(a: bool?) -> bool:\n    val u = a.?\n    FlagBox(flag: u).flag\n"
+        val int_dotq_to_int = BP_PRE + "fn f(n: i64?) -> i64:\n    take_i64(n.?)\n"
+        val int_dotq_binding = BP_PRE + "fn f(n: i64?) -> i64:\n    val x: i64 = n.?\n    x\n"
+        for src in [untyped_to_arg, untyped_to_field, int_dotq_to_int, int_dotq_binding]:
+            val r_def = bp_default(src)
+            expect(r_def.errors.len()).to_be_greater_than(0)
+            expect(r_def.errors[0]).to_contain("error[E1003] [E-OPTION-INTO-PLAIN]")

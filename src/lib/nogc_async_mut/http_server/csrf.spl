@@ -56,6 +56,9 @@ class CsrfConfig:
     cookie_name: text
     exempt_paths: [text]
     exempt_methods: [text]
+    # Cookie carrying the session id the token is bound to. A request without
+    # it needs a token minted for session id "".
+    session_cookie_name: text = "sid"
 
     static fn default() -> CsrfConfig:
         """Default CSRF config — requires setting secret_key before use."""
@@ -74,22 +77,20 @@ class CsrfConfig:
 pub fn generate_csrf_token(config: CsrfConfig, session_id: text) -> text:
     """Generate a new CSRF token for a session.
 
-    Token = HMAC-SHA256(secret, session_id + "|" + timestamp)
+    Token = timestamp + "." + HMAC-SHA256(secret, session_id + "|" + timestamp)
 
     Args:
         config: CSRF configuration with secret_key
         session_id: Current session identifier
 
     Returns:
-        Hex-encoded CSRF token
+        "timestamp.hex_hmac" CSRF token
     """
     # Fail closed: never mint a token under an empty secret_key. An empty HMAC
     # key is publicly known, so the token would be forgeable by any client.
     if config.secret_key == "":
         return ""
-    val timestamp = _http_time_now_ms()
-    val payload = "{session_id}|{timestamp}"
-    hmac_sha256(config.secret_key, payload)
+    generate_csrf_token_with_timestamp(config, session_id, _http_time_now_ms())
 
 @allow(primitive_api)  # legacy timestamp_ms parameter kept for CSRF unit specs and --spl-doctest
 pub fn generate_csrf_token_with_timestamp(config: CsrfConfig,
@@ -106,13 +107,30 @@ pub fn generate_csrf_token_with_timestamp(config: CsrfConfig,
         timestamp: Timestamp used in token generation
 
     Returns:
-        Hex-encoded CSRF token
+        "timestamp.hex_hmac" CSRF token
     """
     # Fail closed: never mint a token under an empty secret_key.
     if config.secret_key == "":
         return ""
-    val payload = "{session_id}|{timestamp}"
-    hmac_sha256(config.secret_key, payload)
+    "{timestamp}.{_csrf_mac(config, session_id, "{timestamp}")}"
+
+fn _csrf_mac(config: CsrfConfig, session_id: text, timestamp: text) -> text:
+    hmac_sha256(config.secret_key, "{session_id}|{timestamp}")
+
+val _MAX_CSRF_TOKEN_BYTES: i64 = 512
+
+fn _csrf_token_valid(config: CsrfConfig, session_id: text, token: text) -> bool:
+    """True only for a token this server minted for `session_id`."""
+    if config.secret_key == "":
+        return false
+    val tlen = token.byte_len()
+    if tlen == 0 or tlen > _MAX_CSRF_TOKEN_BYTES:
+        return false
+    val dot = token.index_of(".")
+    if dot <= 0 or dot + 1 >= tlen:
+        return false
+    val mac = token.slice(dot + 1, tlen)
+    constant_time_compare(mac, _csrf_mac(config, session_id, token.slice(0, dot)))
 
 # ============================================================================
 # Handler
@@ -125,7 +143,7 @@ pub fn csrf_handler(request: HttpRequestData,
 
     Exempt methods (default: GET, HEAD, OPTIONS) are passed through.
     For state-changing methods, both the cookie and header token must
-    be present and match.
+    be present, match, and carry a signature for the request's session.
 
     Args:
         request: Incoming request
@@ -154,7 +172,7 @@ pub fn csrf_handler(request: HttpRequestData,
 
     # Extract token from header
     val header_token = get_header_value(request.headers, config.token_header)
-    if header_token == "":
+    if header_token == "" or header_token.byte_len() > _MAX_CSRF_TOKEN_BYTES:
         log_csrf_violation(request, "missing CSRF header")
         return PhaseResult.Error(403, "CSRF validation failed")
 
@@ -168,6 +186,12 @@ pub fn csrf_handler(request: HttpRequestData,
     # Use constant-time comparison to prevent timing side-channel attacks.
     if not constant_time_eq(header_token, cookie_token):
         log_csrf_violation(request, "token mismatch")
+        return PhaseResult.Error(403, "CSRF validation failed")
+
+    # Equality alone proves nothing: whoever can plant a cookie picks both.
+    val session_id = get_cookie_value(request.headers, config.session_cookie_name)
+    if not _csrf_token_valid(config, session_id, header_token):
+        log_csrf_violation(request, "token not issued for this session")
         return PhaseResult.Error(403, "CSRF validation failed")
 
     PhaseResult.Continue
@@ -198,7 +222,7 @@ pub fn get_cookie_value(headers: [(text, text)], cookie_name: text) -> text:
     """
     for header in headers:
         if header.0.lower() == "cookie":
-            val pairs = header.1.split("; ")
+            val pairs = header.1.split(";")
             for pair in pairs:
                 val eq_pos = pair.index_of("=")
                 if eq_pos > 0:

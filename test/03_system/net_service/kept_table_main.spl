@@ -1,0 +1,202 @@
+# What stays in memory, and how long an event takes, when kept values change
+# through net_service/kept_table (native).
+#
+#   kept_table_main <mode> <events>
+#
+#   replace   one of 1024 records replaced and read back
+#   remove    one record added, the oldest of 1000 removed
+#   clear     16 records put and the table cleared
+#   filter    a table of 64 records: 32 dropped by a walk and put again
+#   slot      a text of changing length replaced and read back
+#   large     a record of 4 KB (64 names) put
+#   largeget  the same record read
+#   module    a table that only a module variable reaches, 64 records replaced
+#   model     28 rows, 40 keys: puts and removals compared with a list; has to meet
+#             a full table, a value replaced in it, and keys that collide
+#   misuse    a value written through a window opened to read; a write given up
+#   empty     as slot, with an empty table of 4096 rows in the root as well
+#   apart     as empty, the large table reached from the module variable only
+#   inside    a deliberate violation: a table made inside an event; must stop the process
+#   leak      a deliberate violation: a record read from the table is assigned to a kept field
+#
+# Exit 0, or 3 when a value read back is wrong. The caller, kept_table.shs,
+# compares the peak memory of N and 2N events.
+use std.sffi.cli_args.{cli_get_args}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end}
+use std.nogc_async_mut.net_service.kept_bytes.{KeptBytes, KeptPut}
+use std.nogc_async_mut.net_service.kept_table.{KeptTable}
+
+struct Member:
+    id: i64
+    names: [text]
+
+fn write_member(value: Member, out: KeptBytes):
+    out.tag(65001, 1)    # form 7fd7f5b9
+    out.whole(value.id)
+    out.whole(value.names.len())
+    for name in value.names:
+        out.words(name)
+
+fn read_member(source: KeptBytes) -> Member:
+    source.take_tag(65001, 1)
+    val id = source.take_whole()
+    val count = source.take_count()
+    var names: [text] = []
+    while names.len() < count:
+        names.push(source.take_words())
+    Member(id: id, names: names)
+
+fn refused(why: KeptPut):
+    print "kept: refused"
+
+var _alone: [KeptTable] = []
+
+class Holder:
+    meter: EventReclaim
+    table: KeptTable
+    slot: KeptTable
+    leak: [text]
+    model: [i64]                 # by key: the id stored, or -1
+    seen: [i64]                  # full, replaced while full, collided
+
+fn member(id: i64, names: i64) -> Member:
+    var out: [text] = []
+    while out.len() < names:
+        out.push("name {out.len()} of member {id}, which is made longer for this test")
+    Member(id: id, names: out)
+
+fn has_id(h: Holder, key: text, id: i64) -> bool:
+    if not h.table.open(key): return false
+    val m = read_member(h.table.bytes)
+    m.id == id and h.table.bytes.finished()
+
+fn keep(h: Holder, key: text, m: Member) -> KeptPut:
+    write_member(m, h.table.begin())
+    h.table.put(key)
+
+fn model_step(h: Holder, n: i64) -> bool:
+    val mixed = (n * 1103515245 + 12345) & 2147483647
+    val k = (mixed >> 8) % 40
+    val key = "k{k}"
+    if (mixed >> 16) % 4 == 0:
+        val had = h.model[k] >= 0
+        h.model[k] = -1
+        if h.table.remove(key) != had: return false
+    else:
+        val full = h.table.len() == 28
+        val put = keep(h, key, member(n, 1))
+        if full and h.model[k] < 0:
+            h.seen[0] = h.seen[0] + 1
+            if put != KeptPut.Full: return false
+        else:
+            if full: h.seen[1] = h.seen[1] + 1
+            if put != KeptPut.Stored: return false
+            h.model[k] = n
+            val row = h.table._row_of(key)
+            if h.table.index[h.table.hashes[row] & (h.table.index.len() - 1)] != row + 1: h.seen[2] = h.seen[2] + 1
+    val other = n % 40
+    if h.model[other] < 0: return not h.table.has("k{other}")
+    has_id(h, "k{other}", h.model[other])
+
+fn step(h: Holder, mode: text, n: i64) -> bool:
+    if mode == "replace":
+        val key = "k{n % 1024}"
+        if n >= 1024 and not has_id(h, key, n - 1024): return false
+        return keep(h, key, member(n, 2)) == KeptPut.Stored
+    if mode == "remove":
+        if keep(h, "k{n}", member(n, 2)) != KeptPut.Stored: return false
+        if n < 1000: return true
+        return h.table.remove("k{n - 1000}") and h.table.len() == 1000
+    if mode == "clear":
+        h.table.clear()
+        for i in 0..16:
+            keep(h, "k{i}", member(n, 1))
+        return h.table.len() == 16 and has_id(h, "k7", n)
+    if mode == "filter":
+        for i in 0..64:
+            if not h.table.has("k{i}"): keep(h, "k{i}", member(i, 1))
+        var gone = 0
+        for row in 0..65:
+            if h.table.open_row(row):
+                val m = read_member(h.table.bytes)
+                if m.id % 2 != 0 and h.table.remove(h.table.key_at(row)): gone = gone + 1
+        return gone == 32 and h.table.len() == 32
+    if mode == "slot" or mode == "empty" or mode == "apart":
+        h.slot.begin().tag(65002, 1)
+        h.slot.bytes.words("principal-{n}-of-a-realm-with-a-long-name")
+        h.slot.put("")
+        if h.slot.open(""):
+            h.slot.bytes.take_tag(65002, 1)
+            return h.slot.bytes.take_words() == "principal-{n}-of-a-realm-with-a-long-name"
+        return false
+    if mode == "large":
+        return keep(h, "big", member(n, 64)) == KeptPut.Stored
+    if mode == "largeget":
+        if n == 0: keep(h, "big", member(7, 64))
+        return has_id(h, "big", 7)
+    if mode == "module":
+        # reached from the module variable only: nothing keeps it for the event
+        write_member(member(n, 2), _alone[0].begin())
+        if _alone[0].put("k{n % 64}") != KeptPut.Stored: return false
+        if n < 64: return true
+        if not _alone[0].open("k{(n + 1) % 64}"): return false
+        return read_member(_alone[0].bytes).id == n - 63
+    if mode == "model":
+        return model_step(h, n)
+    if mode == "misuse":
+        keep(h, "a", member(1, 1))
+        h.table.open("a")
+        write_member(member(2, 1), h.table.bytes)
+        if h.table.put("a") != KeptPut.Damaged or not has_id(h, "a", 1): return false
+        write_member(Member(id: 3, names: ["SSSSSSSSSSSSSSSSSSSSSSSS"]), h.table.begin())
+        if n % 2 == 0: h.table.open("a")
+        keep(h, "b", Member(id: 4, names: []))
+        return has_id(h, "b", 4) and (n % 64 != 0 or not h.table.bytes.buf.contains(83u8))
+    if mode == "inside":
+        # stops the process at the second event; the first has no scope
+        val late = KeptTable.new(65001, 1, 4, 24, 200, refused)
+        return late.len() == 0
+    if mode == "leak":
+        keep(h, "a", member(n, 2))
+        if h.table.open("a"):
+            val m = read_member(h.table.bytes)
+            h.leak = m.names
+        return true
+    false
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 3:
+        print "usage: kept_table_main <mode> <events>"
+        return 2
+    val mode = args[1]
+    val events = args[2].to_int() ?? 0
+    var rows = 64
+    var room = 6000
+    if mode == "replace" or mode == "remove":
+        rows = 1024
+        room = 200
+    if mode == "model": rows = 28
+    if mode == "empty": rows = 4096
+    var ids: [i64] = []
+    while ids.len() < 40:
+        ids.push(-1)
+    val holder = Holder(meter: EventReclaim.new(0),
+        table: KeptTable.new(65001, 1, rows, 24, room, refused),
+        slot: KeptTable.new(65002, 1, 1, 0, 80, refused),
+        leak: [], model: ids, seen: [0, 0, 0])
+    _alone.push(KeptTable.new(65001, 1, if mode == "apart": 4096 else: 64, 24, if mode == "apart": 6000 else: 200, refused))
+    var n = 0
+    while n < events:
+        val began = event_begin(holder.meter)
+        val right = step(holder, mode, n)
+        event_end(holder.meter, began, holder)
+        if not right:
+            print "kept_table {mode}: wrong at event {n}"
+            return 3
+        n = n + 1
+    if mode == "model" and (holder.seen[0] == 0 or holder.seen[1] == 0 or holder.seen[2] == 0):
+        print "kept_table model: never met {holder.seen}"
+        return 3
+    print "kept_table {mode} events={events} healthy={holder.meter.healthy()}"
+    0

@@ -42,6 +42,10 @@ use std.common.yaml.utilities.{yaml_needs_quotes}
 # Internal helpers
 # ============================================================================
 
+val _YAML_MAX_INPUT_BYTES: i64 = 1048576
+val _YAML_MAX_LINES: i64 = 16384
+val _YAML_MAX_FLOW_DEPTH: i64 = 64
+
 fn _yaml_strip_comment_lines(content: text) -> text:
     """Strip full-line comments (lines whose first non-space char is #)."""
     var lines = content.split("\n")
@@ -56,6 +60,53 @@ fn _yaml_strip_comment_lines(content: text) -> text:
         i = i + 1
     out.join("\n")
 
+fn _yaml_exceeds_line_cap(content: text) -> bool:
+    val n = content.byte_len()
+    var lines: i64 = 1
+    var i: i64 = 0
+    while i < n:
+        if content.byte_at(i) == 10:
+            lines = lines + 1
+            if lines > _YAML_MAX_LINES:
+                return true
+        i = i + 1
+    false
+
+fn _yaml_flow_depth_ok(s: text) -> bool:
+    val n = s.byte_len()
+    var depth: i64 = 0
+    var in_single = false
+    var in_double = false
+    var escaped = false
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if in_double:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_double = false
+        elif in_single:
+            if b == 39:
+                in_single = false
+        else:
+            if b == 34:
+                in_double = true
+            elif b == 39:
+                in_single = true
+            elif b == 91 or b == 123:
+                depth = depth + 1
+                if depth > _YAML_MAX_FLOW_DEPTH:
+                    return false
+            elif b == 93 or b == 125:
+                depth = depth - 1
+                if depth < 0:
+                    return false
+        i = i + 1
+    depth == 0
+
 # ============================================================================
 # Public API
 # ============================================================================
@@ -64,12 +115,18 @@ fn yaml_parse(content: text) -> (text, any):
     """Parse YAML content into a node. Returns a (type, value) tuple where
     type is 'scalar', 'sequence', or 'mapping'.
     Handles flow sequences [..], flow mappings {..}, block style, and comments."""
+    if content.byte_len() > _YAML_MAX_INPUT_BYTES or _yaml_exceeds_line_cap(content):
+        return yaml_null()
     var stripped = _yaml_strip_comment_lines(content)
     var trimmed = stripped.trim()
     var result = yaml_null()
     if trimmed.starts_with("["):
+        if not _yaml_flow_depth_ok(trimmed):
+            return yaml_null()
         result = yaml_parse_flow_sequence(trimmed)
     elif trimmed.starts_with("{"):
+        if not _yaml_flow_depth_ok(trimmed):
+            return yaml_null()
         result = yaml_parse_flow_mapping(trimmed)
     elif trimmed.len() > 0:
         # Use block parser for all non-flow content (handles both single and multi-line)
@@ -123,29 +180,83 @@ fn yaml_get_list(entries: list, key: text) -> list:
         i = i + 1
     result
 
+fn _yaml_hex_digit(n: i64) -> text:
+    val d = n & 0xF
+    if d < 10:
+        d.to_string()
+    elif d == 10:
+        "a"
+    elif d == 11:
+        "b"
+    elif d == 12:
+        "c"
+    elif d == 13:
+        "d"
+    elif d == 14:
+        "e"
+    else:
+        "f"
+
+fn _yaml_has_control_byte(value: text) -> bool:
+    val blen = value.byte_len()
+    var i = 0
+    while i < blen:
+        val b = value.byte_at(i) & 0xFF
+        if b < 0x20 or b == 0x7F:
+            return true
+        i = i + 1
+    false
+
+fn _yaml_escape_double_quoted(value: text) -> text:
+    val blen = value.byte_len()
+    var parts: [text] = []
+    var i = 0
+    var run_start = 0
+    while i < blen:
+        val b = value.byte_at(i) & 0xFF
+        if b == 92 or b == 34 or b == 10 or b == 13 or b == 9 or b < 0x20 or b == 0x7F:
+            if i > run_start:
+                parts.push(value.substring(run_start, i))
+            if b == 92:
+                parts.push("\\\\")
+            elif b == 34:
+                parts.push("\\\"")
+            elif b == 10:
+                parts.push("\\n")
+            elif b == 13:
+                parts.push("\\r")
+            elif b == 9:
+                parts.push("\\t")
+            else:
+                parts.push("\\x" + _yaml_hex_digit((b >> 4) & 0xF) + _yaml_hex_digit(b & 0xF))
+            run_start = i + 1
+        i = i + 1
+    if blen > run_start:
+        parts.push(value.substring(run_start, blen))
+    parts.join("")
+
 fn yaml_encode_scalar(value: text) -> text:
     """Encode a scalar value, quoting with double quotes if needed.
-    Quotes if: empty, contains ':', '#', leading/trailing space, starts with
-    '-', '[', '{', or parses as bool/null keyword."""
-    var needs_q = false
-    if value.len() == 0:
-        needs_q = true
-    elif value.starts_with(" ") or value.ends_with(" "):
-        needs_q = true
-    elif value.starts_with("-") or value.starts_with("[") or value.starts_with("{"):
-        needs_q = true
-    elif value.contains(":") or value.contains("#"):
-        needs_q = true
-    elif value == "true" or value == "false":
-        needs_q = true
-    elif value == "yes" or value == "no":
-        needs_q = true
-    elif value == "null" or value == "~":
-        needs_q = true
+    Quotes if: empty, contains indicator/control chars, leading/trailing space,
+    starts with YAML indicator, or parses as bool/null keyword."""
+    var needs_q = yaml_needs_quotes(value)
+    if not needs_q:
+        if value.byte_len() == 0:
+            needs_q = true
+        elif value.starts_with(" ") or value.ends_with(" "):
+            needs_q = true
+        elif value.starts_with("-") or value.starts_with("[") or value.starts_with("{") or value.starts_with("]") or value.starts_with("}") or value.starts_with(",") or value.starts_with("'") or value.starts_with("!") or value.starts_with("&") or value.starts_with("*") or value.starts_with("?") or value.starts_with("|") or value.starts_with(">") or value.starts_with("%") or value.starts_with("@") or value.starts_with("`"):
+            needs_q = true
+        elif value.contains(":") or value.contains("#") or value.contains("\"") or value.contains("\\"):
+            needs_q = true
+        elif _yaml_has_control_byte(value):
+            needs_q = true
+        else:
+            val lower = value.to_lower()
+            if lower == "true" or lower == "false" or lower == "yes" or lower == "no" or lower == "on" or lower == "off" or lower == "y" or lower == "n" or lower == "null" or value == "~":
+                needs_q = true
     if needs_q:
-        var escaped = value.replace("\\", "\\\\")
-        var escaped2 = escaped.replace("\"", "\\\"")
-        "\"" + escaped2 + "\""
+        "\"" + _yaml_escape_double_quoted(value) + "\""
     else:
         value
 
@@ -157,10 +268,9 @@ fn yaml_encode_mapping(entries: list) -> text:
     var i = 0
     while i < entries.len():
         var entry = entries.get(i)
-        var k = entry.0
-        var v = entry.1
-        var encoded_v = yaml_encode_scalar(v)
-        var line = k + ": " + encoded_v
+        var k = yaml_encode_scalar(entry.0)
+        var v = yaml_encode_scalar(entry.1)
+        var line = k + ": " + v
         parts.push(line)
         i = i + 1
     parts.join("\n")

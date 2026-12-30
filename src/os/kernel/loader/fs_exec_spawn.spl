@@ -7,7 +7,7 @@
 
 use os.kernel.hal.arch_context.{Architecture}
 use os.kernel.loader.cap_exec_gate.{exec_cap_check, exec_cap_check_caller, exec_cap_check_caps}
-use os.kernel.loader.byte_utils.{lb_byte_len}
+use os.kernel.loader.byte_utils.{byte_len}
 use std.fs_driver.mount_table.{MountTable}
 use os.kernel.loader.executable_authority_registry.{
     ExecutableAuthorityRegistryV1, ExecutableAuthorityTokenV1
@@ -48,7 +48,7 @@ extern fn serial_println(msg: text)
 # `fs_exec_prepare_spawn_from_bytes` is a shared cross-arch bridge (x86_64,
 # arm64, riscv, ...). Only the arm64 freestanding ABI hands out raw
 # (untagged) array pointers that need the raw-safe length probe. That
-# per-arch split already lives in byte_utils.spl's `lb_byte_len` (see also
+# per-arch split already lives in byte_utils.spl's `byte_len` (see also
 # process_image.spl's `_pi_byte_len`) — reuse it here instead of
 # re-duplicating the six @cfg arms.
 
@@ -174,7 +174,7 @@ pub fn fs_exec_read_executable_bytes_as(
 
 pub(package) fn fs_exec_prepare_spawn_from_bytes(path: text, bytes: [u8], arch: Architecture, argv: [text], envp: [text]) -> FsExecPrepareResult:
     """Legacy byte-only bridge retained as a fail-closed compatibility seam."""
-    val data_len = lb_byte_len(bytes)
+    val data_len = byte_len(bytes)
     serial_println("[fs-exec] spawn:bytes path={path} len={data_len}")
     if data_len <= 4:
         serial_println("[fs-exec] spawn:resolve-fail path={path}")
@@ -234,10 +234,9 @@ pub fn fs_exec_adopt_child_caps_v1(caller: i64, caller_caps: CapabilitySet?, rec
     """The capability set an admitted fs-exec child receives; None refuses.
 
     A non-kernel caller may only spawn under a migrated recipe, whose mint is
-    bounded by `caller_caps`. An unmigrated recipe would take the ambient path
-    (`spawn_full()` while bootstrap is unsealed or for root), which ignores the
-    parent bound, so it is refused for every nonzero caller (fail closed).
-    Kernel caller 0 keeps the existing ambient/seeded behavior.
+    bounded by `caller_caps`. An unmigrated recipe ignores the parent bound, so
+    it is refused for every nonzero caller (fail closed). For kernel caller 0
+    the child of an unmigrated recipe gets no right.
     """
     if caller != 0 and not spawn_recipe_is_migrated(recipe):
         serial_println("[fs-exec] spawn:deny caller={caller} recipe={recipe} err=unmigrated-recipe")
@@ -415,7 +414,7 @@ fn _fs_exec_parent_caps(caller: i64, recipe: i64) -> CapabilitySet:
     seeder in the arming session; the seal is safe to arm either way (the child is
     attenuated in both cases), but the parent bound is only real afterwards."""
     if not spawn_recipe_is_migrated(recipe):
-        return CapabilitySet.full()
+        return CapabilitySet.empty()
     val owner = if caller < 0: 0u64 else: caller.to_u64()
     spawn_recipe_seed_parent_caps(recipe, owner)
 

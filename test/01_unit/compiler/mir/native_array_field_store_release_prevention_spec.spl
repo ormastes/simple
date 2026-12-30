@@ -1,0 +1,136 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for array field overwrite release safety exclusions
+
+Verifies all 6 required alias/escape exclusions so replaced array buffers are
+NEVER freed while another reference can still observe them:
+1. `val` alias (`val s = h.l`)
+2. parameter escape (`take(h.l)`)
+3. struct copy (`val h2 = h`)
+4. lambda capture (`val f = \: h.l[0]`)
+5. active `for`-in iteration (`for x in h.l: h.l = mk(2)`)
+6. self-store (`h.l = h.l`)
+
+Also verifies MIR-level emission: safe overwrites emit `arr_field_replace_free`,
+while every excluded shape emits zero `arr_field_replace_free` blocks.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn count_replace_free_blocks(src: text, fn_name: text) -> i64:
+    val ast = parse_full_frontend(src, "afprev.spl", "afprev", Logger(level: 0))
+    var hl = HirLowering.with_filename("afprev.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    var closure: Dict<text, HirModule> = {}
+    closure["afprev"] = hir
+    ml.prescan_module_struct_names(closure, "afprev")
+    val mir = ml.lower_module(hir)
+    var count = 0
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            for bb in f.blocks:
+                if (bb.label ?? "").starts_with("arr_field_replace_free"):
+                    count = count + 1
+    count
+
+val MIR_SHAPES_SRC = r"""struct H:
+    l: [i64]
+
+fn mk(n: i64) -> [i64]:
+    var out: [i64] = []
+    for i in 0..n:
+        out.push(i + 1)
+    out
+
+fn take(a: [i64]) -> i64:
+    a[0] + a.len()
+
+fn safe_overwrite() -> i64:
+    var h = H(l: [])
+    for k in 0..3:
+        h.l = mk(4)
+    h.l.len()
+
+fn unsafe_val_alias() -> i64:
+    var h = H(l: mk(3))
+    val s = h.l
+    h.l = mk(5)
+    s[0] + h.l.len()
+
+fn unsafe_param_escape() -> i64:
+    var h = H(l: mk(3))
+    val t = take(h.l)
+    h.l = mk(4)
+    t + h.l.len()
+
+fn unsafe_struct_copy() -> i64:
+    var h = H(l: mk(4))
+    val c = h
+    h.l = mk(6)
+    c.l[0] + h.l.len()
+
+fn unsafe_lambda_capture() -> i64:
+    var h = H(l: mk(3))
+    val f = \: h.l[0]
+    h.l = mk(4)
+    f() + h.l.len()
+
+fn unsafe_for_in_iter() -> i64:
+    var h = H(l: mk(3))
+    var acc = 0
+    for x in h.l:
+        acc = acc + x
+        h.l = mk(2)
+    acc
+
+fn unsafe_self_store() -> i64:
+    var h = H(l: mk(4))
+    h.l = h.l
+    h.l[0] + h.l.len()
+"""
+
+describe "Array field store release exclusions, MIR + native prevention":
+    it "emits arr_field_replace_free only on proven-exclusive overwrites":
+        expect(count_replace_free_blocks(MIR_SHAPES_SRC, "safe_overwrite")).to_equal(1)
+        expect(count_replace_free_blocks(MIR_SHAPES_SRC, "unsafe_val_alias")).to_equal(0)
+        expect(count_replace_free_blocks(MIR_SHAPES_SRC, "unsafe_param_escape")).to_equal(0)
+        expect(count_replace_free_blocks(MIR_SHAPES_SRC, "unsafe_struct_copy")).to_equal(0)
+        expect(count_replace_free_blocks(MIR_SHAPES_SRC, "unsafe_lambda_capture")).to_equal(0)
+        expect(count_replace_free_blocks(MIR_SHAPES_SRC, "unsafe_for_in_iter")).to_equal(0)
+        expect(count_replace_free_blocks(MIR_SHAPES_SRC, "unsafe_self_store")).to_equal(0)
+
+    if host_os() != "linux":
+        skip("runs all 6 excluded shapes natively without use-after-free", "the link line uses Linux linker flags")
+    else:
+        it "runs all 6 excluded shapes natively under glibc M_PERTURB without corruption":
+            step("Run native program executing all 6 excluded shapes + safe overwrite")
+            val main_src = MIR_SHAPES_SRC + r"""
+fn main():
+    val a = safe_overwrite()
+    val b = unsafe_val_alias()
+    val c = unsafe_param_escape()
+    val d = unsafe_struct_copy()
+    val e = unsafe_lambda_capture()
+    val f = unsafe_for_in_iter()
+    val g = unsafe_self_store()
+    print "{a}|{b}|{c}|{d}|{e}|{f}|{g}"
+"""
+            expect(native_program_output(main_src, "array_field_replace_prev")).to_equal(
+                "4|6|8|7|5|6|5\n"
+            )

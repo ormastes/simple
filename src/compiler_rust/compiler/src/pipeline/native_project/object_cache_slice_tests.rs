@@ -363,6 +363,40 @@ fn slice_digest_follows_struct_field_types_transitively() {
 }
 
 #[test]
+fn slice_digest_tracks_readonly_param_summary_flips() {
+    let prov_ro = "pub struct B:\n    stmts: [i64]\n    id: i64\n\npub fn stmt_count(b: B) -> i64:\n    return b.stmts.len()\n";
+    let prov_mut = "pub struct B:\n    stmts: [i64]\n    id: i64\n\npub fn stmt_count(b: B) -> i64:\n    b.id = 1\n    return b.stmts.len()\n";
+    let cons = "use prov.{B, stmt_count}\n\nfn consume(b: B) -> i64:\n    return stmt_count(b)\n";
+    let unrelated = "fn unrelated_fn() -> i64:\n    return 42\n";
+
+    let ro_map = import_map_of(&[("prov", prov_ro), ("cons", cons), ("unrelated", unrelated)]);
+    let mut_map = import_map_of(&[("prov", prov_mut), ("cons", cons), ("unrelated", unrelated)]);
+
+    assert_eq!(
+        ro_map.readonly_params.values().find(|v| !v.is_empty()),
+        Some(&vec![true]),
+        "prov_ro stmt_count must be proven readonly"
+    );
+    assert!(
+        !mut_map.readonly_params.keys().any(|k| k.ends_with("stmt_count")),
+        "prov_mut stmt_count must fail closed"
+    );
+
+    let ro_idx = super::InterfaceSliceIndex::build(&ro_map);
+    let mut_idx = super::InterfaceSliceIndex::build(&mut_map);
+    assert_ne!(
+        ro_idx.digest_for_source(cons),
+        mut_idx.digest_for_source(cons),
+        "flipping an imported callee from read-only to mutating must invalidate callers"
+    );
+    assert_eq!(
+        ro_idx.digest_for_source(unrelated),
+        mut_idx.digest_for_source(unrelated),
+        "unrelated modules must not be invalidated"
+    );
+}
+
+#[test]
 fn slice_digest_ignores_body_edits_that_only_shift_declaration_spans() {
     // A method with a defaulted parameter whose default is a call expression
     // (carries Argument spans). Inserting lines above it shifts every span.

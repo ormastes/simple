@@ -9,11 +9,17 @@ use common.image.png_encode.{encode_argb_to_png}
 use common.json.value.{json_parse_value, json_value_get, json_value_as_text, json_value_as_i64}
 use common.text_advanced.{escape_json}
 use std.nogc_sync_mut.io.tcp.{
+    TcpStream,
+    tcp_fd_close,
     tcp_fd_read_line_bounded_or_empty,
     tcp_fd_read_text_or_empty,
     tcp_fd_write_text
 }
-use std.nogc_sync_mut.sffi.io.{file_write_bytes}
+use std.nogc_async_mut.sffi.io.{file_write_bytes}
+use std.nogc_async_mut.sosix.time.{sosix_time_now_monotonic_ms}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{thread_sleep}
 
 # reason: typed HTTP request tuple returned by native_http_read_request
 @allow(primitive_api)
@@ -38,7 +44,10 @@ pub fn argb_u32_to_xrgb_i64(pixels: [u32]) -> [i64]:
 # reason: native GUI PNG writer takes explicit width/height/ARGB pixels
 @allow(primitive_api)
 pub fn save_argb_png(path: text, pixels: [u32], width: i32, height: i32) -> bool:
-    if path == "" or pixels.len() == 0 or width <= 0 or height <= 0:
+    if path == "" or path.contains("\0") or pixels.len() == 0 or width <= 0 or height <= 0:
+        return false
+    val total = width.to_i64() * height.to_i64()
+    if total > pixels.len().to_i64():
         return false
     val bytes = encode_argb_to_png(pixels, width, height)
     file_write_bytes(path, bytes)
@@ -58,34 +67,418 @@ pub fn native_http_read_request(fd: i64) -> NativeHttpRequest:
         return NativeHttpRequest(method: "", path: "", body: "")
     val method = tokens[0]
     val path = tokens[1]
-    var content_length: i64 = 0
+    var content_length: i64 = -1
     var hdr_count: i64 = 0
     while hdr_count < 128:
         val hdr = tcp_fd_read_line_bounded_or_empty(fd, 8192)
         if hdr == "" or hdr.trim() == "":
             break
         val lower = hdr.to_lower()
+        if lower.starts_with("transfer-encoding:"):
+            return NativeHttpRequest(method: "", path: "", body: "")
         if lower.starts_with("content-length:"):
-            val len_str = hdr.slice(15, hdr.byte_len()).trim()
-            content_length = len_str.to_i64()
+            val digits = hdr.slice(15, hdr.byte_len()).trim().bytes()
+            if content_length >= 0 or digits.len() == 0 or digits.len() > 8:
+                return NativeHttpRequest(method: "", path: "", body: "")
+            var parsed_len: i64 = 0
+            for digit in digits:
+                if digit < 48 or digit > 57:
+                    return NativeHttpRequest(method: "", path: "", body: "")
+                parsed_len = parsed_len * 10 + digit.to_i64() - 48
+            if parsed_len > 16777216:
+                return NativeHttpRequest(method: "", path: "", body: "")
+            content_length = parsed_len
         hdr_count = hdr_count + 1
     var body = ""
-    if content_length > 0 and content_length <= 16777216:
+    if content_length > 0:
         body = tcp_fd_read_text_or_empty(fd, content_length.to_i32())
     NativeHttpRequest(method: method, path: path, body: body)
 
-# reason: raw POSIX TCP socket fd HTTP JSON writer
+fn _native_http_window_header_bytes() -> i64:
+    32768
+
+fn _native_http_window_body_bytes() -> i64:
+    65536
+
+fn _native_http_window_deadline_ms() -> i64:
+    250
+
+fn _native_http_window_read_bytes() -> i64:
+    4096
+
+# Most bytes one poll moves: the largest request the reader accepts, so a
+# queued request needs one turn and a flooding client cannot hold the frame.
+fn _native_http_window_poll_bytes() -> i64:
+    _native_http_window_header_bytes() + _native_http_window_body_bytes()
+
+fn _native_http_window_write_bytes() -> i64:
+    4096
+
+fn _native_http_window_response_bytes() -> i64:
+    262144
+
+# Most response bytes one poll flushes: covers the largest accepted response
+# plus its HTTP status/header block so responses over 60 KB finish inside the
+# 250 ms deadline at 60 Hz without starving the frame on a flooding peer.
+fn _native_http_window_write_poll_bytes() -> i64:
+    _native_http_window_response_bytes() + _native_http_window_write_bytes()
+
+fn _native_window_access_slots() -> i64:
+    4
+
+fn _native_http_continue_len() -> i64:
+    25
+
+pub enum NativeWindowRequest:
+    Pending
+    Refused
+    Ready(NativeHttpRequest)
+
+struct NativeWindowRequestHead:
+    method: text
+    path: text
+    body_bytes: i64
+    expect_continue: bool
+
+fn _window_http_head(lines: [text]) -> Option<NativeWindowRequestHead>:
+    if lines.len() == 0:
+        return None
+    val request = lines[0].trim().split(" ")
+    if request.len() != 3 or request[0] == "" or request[1] == "":
+        return None
+    var length: i64 = -1
+    var expect_continue = false
+    for header in lines[1:lines.len()]:
+        val lower = header.to_lower()
+        if lower.starts_with("transfer-encoding:"):
+            return None
+        if lower.starts_with("expect:"):
+            val expect_val = lower.slice(7, lower.byte_len()).trim()
+            if expect_val == "100-continue":
+                expect_continue = true
+            else:
+                return None
+        if lower.starts_with("content-length:"):
+            val digits = header.slice(15, header.byte_len()).trim().bytes()
+            if length >= 0 or digits.len() == 0 or digits.len() > 5:
+                return None
+            length = 0
+            for digit in digits:
+                if digit < 48 or digit > 57:
+                    return None
+                length = length * 10 + digit.to_i64() - 48
+            if length > _native_http_window_body_bytes():
+                return None
+    Some(NativeWindowRequestHead(method: request[0], path: request[1], body_bytes: if length < 0: 0 else: length, expect_continue: expect_continue))
+
+# One connection owned by the window loop. The reader keeps split headers and
+# UTF-8 payloads as bytes and dispatches never depend on a partial request.
+# reason: owns an accepted scalar socket descriptor and tracks offsets in wire bytes
 @allow(primitive_api)
-pub fn native_http_write_json(fd: i64, status: i32, body: text):
-    val status_text = if status == 200: "OK" elif status == 400: "Bad Request" elif status == 404: "Not Found" else: "OK"
+pub class NativeWindowRequestReader:
+    fd: i64
+    deadline_ms: i64
+    bytes: [u8]
+    scan_from: i64
+    body_start: i64
+    head: Option<NativeWindowRequestHead>
+    response: [u8]
+    write_offset: i64
+    continue_offset: i64
+
+    static fn empty() -> NativeWindowRequestReader:
+        NativeWindowRequestReader(fd: -1, deadline_ms: 0, bytes: [], scan_from: 0, body_start: 0, head: None, response: [], write_offset: 0, continue_offset: 0)
+
+    me start(fd: i64):
+        self.close()
+        val stream = TcpStream.from_accepted_fd(fd)
+        val now = sosix_time_now_monotonic_ms()
+        if now < 0 or stream.enable_nonblocking().is_err():
+            _ = tcp_fd_close(fd)
+            return
+        self.fd = fd
+        self.deadline_ms = now + _native_http_window_deadline_ms()
+
+    me close():
+        val fd = self.fd
+        self.fd = -1
+        self.deadline_ms = 0
+        self.bytes = []
+        self.scan_from = 0
+        self.body_start = 0
+        self.head = None
+        self.response = []
+        self.write_offset = 0
+        self.continue_offset = 0
+        _ = tcp_fd_close(fd)
+
+    fn is_writing() -> bool:
+        self.response.len() > 0
+
+    # reason: preserve the HTTP status code at the access server boundary
+    @allow(primitive_api)
+    me respond_json(status: i32, body: text):
+        # Discard the request before retaining its response. Mutations happen
+        # in the host before this call and are never replayed by the transport.
+        self.bytes = []
+        self.head = None
+        self.write_offset = 0
+        self.continue_offset = 0
+        if body.byte_len() <= _native_http_window_response_bytes():
+            self.response = text_to_bytes(_native_http_json_response(status, body))
+        else:
+            self.response = text_to_bytes(_native_http_json_response(503, "{\"ok\":false,\"error\":\"response_too_large\"}"))
+        val now = sosix_time_now_monotonic_ms()
+        if now < 0:
+            self.close()
+            return
+        self.deadline_ms = now + _native_http_window_deadline_ms()
+
+    me _flush_continue(stream: TcpStream):
+        if self.fd < 0 or self.head.is_none():
+            return
+        val h = self.head.unwrap()
+        if not h.expect_continue or h.body_bytes <= 0:
+            return
+        val cont_bytes = text_to_bytes("HTTP/1.1 100 Continue\r\n\r\n")
+        if self.continue_offset >= cont_bytes.len():
+            return
+        match stream.write(cont_bytes[self.continue_offset:cont_bytes.len()]):
+            case Ok(count):
+                if count > 0 and self.continue_offset + count <= cont_bytes.len():
+                    self.continue_offset = self.continue_offset + count
+            case Err(_): ()
+
+    me flush_response():
+        val now = sosix_time_now_monotonic_ms()
+        if self.fd < 0 or now < 0 or now >= self.deadline_ms:
+            self.close()
+            return
+        val stream = TcpStream.from_accepted_fd(self.fd)
+        val chunk_limit = _native_http_window_write_bytes()
+        val poll_limit = _native_http_window_write_poll_bytes()
+        var sent: i64 = 0
+        while self.write_offset < self.response.len() and sent < poll_limit:
+            val rem = self.response.len() - self.write_offset
+            val budget = poll_limit - sent
+            var want = chunk_limit
+            if rem < want:
+                want = rem
+            if budget < want:
+                want = budget
+            val end = self.write_offset + want
+            match stream.write(self.response[self.write_offset:end]):
+                case Ok(count):
+                    if count <= 0 or count > want:
+                        self.close()
+                        return
+                    self.write_offset = self.write_offset + count
+                    sent = sent + count
+                    if self.write_offset == self.response.len():
+                        self.close()
+                        return
+                    if count < want:
+                        return
+                # A would-block result must retain the bytes and offset.
+                case Err(_): return
+
+    me poll() -> NativeWindowRequest:
+        val now = sosix_time_now_monotonic_ms()
+        if self.fd < 0 or now < 0 or now >= self.deadline_ms:
+            return NativeWindowRequest.Refused
+        val stream = TcpStream.from_accepted_fd(self.fd)
+        self._flush_continue(stream)
+        val continue_len = _native_http_continue_len()
+        if self.continue_offset > 0 and self.continue_offset < continue_len:
+            return NativeWindowRequest.Pending
+        val read_chunk = _native_http_window_read_bytes()
+        val poll_limit = _native_http_window_poll_bytes()
+        var taken = 0
+        while taken < poll_limit:
+            match stream.read(read_chunk):
+                case Ok(chunk):
+                    if chunk.len() == 0:
+                        return NativeWindowRequest.Refused
+                    taken = taken + chunk.len()
+                    val fed = self.feed(chunk)
+                    match fed:
+                        case NativeWindowRequest.Pending:
+                            self._flush_continue(stream)
+                            if self.continue_offset > 0 and self.continue_offset < continue_len:
+                                return NativeWindowRequest.Pending
+                        case _: return fed
+                    # A short chunk drained the socket: no second read.
+                    if chunk.len() < read_chunk:
+                        return NativeWindowRequest.Pending
+                # The facade currently reports would-block as a read error.
+                case Err(_): return NativeWindowRequest.Pending
+        NativeWindowRequest.Pending
+
+    me feed(chunk: [u8]) -> NativeWindowRequest:
+        val max_header = _native_http_window_header_bytes()
+        val max_total = max_header + _native_http_window_body_bytes()
+        if chunk.len() > max_total or self.bytes.len() > max_total - chunk.len():
+            return NativeWindowRequest.Refused
+        if self.head.is_some():
+            val head_check = self.head.unwrap()
+            val expected_end = self.body_start + head_check.body_bytes
+            if self.bytes.len() + chunk.len() > expected_end:
+                return NativeWindowRequest.Refused
+        for byte in chunk:
+            self.bytes.push(byte)
+        if self.head.is_none():
+            var index = self.scan_from
+            while index + 1 < self.bytes.len():
+                var end = 0
+                if self.bytes[index] == 10 and self.bytes[index + 1] == 10:
+                    end = index + 2
+                elif index + 3 < self.bytes.len() and self.bytes[index] == 13 and self.bytes[index + 1] == 10 and self.bytes[index + 2] == 13 and self.bytes[index + 3] == 10:
+                    end = index + 4
+                if end > 0:
+                    if end > max_header:
+                        return NativeWindowRequest.Refused
+                    val header = match bytes_to_text_checked(self.bytes[0:index]):
+                        case Ok(text_value): text_value
+                        case Err(_): return NativeWindowRequest.Refused
+                    self.head = _window_http_head(header.split("\n"))
+                    if self.head.is_none():
+                        return NativeWindowRequest.Refused
+                    self.body_start = end
+                    break
+                index = index + 1
+            if self.head.is_none():
+                if self.bytes.len() >= max_header:
+                    return NativeWindowRequest.Refused
+                self.scan_from = if self.bytes.len() > 3: self.bytes.len() - 3 else: 0
+                return NativeWindowRequest.Pending
+        val head = self.head.unwrap()
+        val end = self.body_start + head.body_bytes
+        if self.bytes.len() < end:
+            return NativeWindowRequest.Pending
+        if self.bytes.len() > end:
+            return NativeWindowRequest.Refused
+        match bytes_to_text_checked(self.bytes[self.body_start:end]):
+            case Ok(body): NativeWindowRequest.Ready(NativeHttpRequest(method: head.method, path: head.path, body: body))
+            case Err(_): NativeWindowRequest.Refused
+
+# reason: the window returns each dispatched request to its fixed slot
+@allow(primitive_api)
+pub enum NativeWindowAccessTurn:
+    Idle
+    Pending
+    Ready(i64, NativeWindowRequestReader, NativeHttpRequest)
+
+# reason: owns a bounded set of accepted scalar socket descriptors
+@allow(primitive_api)
+pub class NativeWindowAccessLane:
+    readers: [NativeWindowRequestReader]
+    cursor: i64
+
+    static fn empty() -> NativeWindowAccessLane:
+        var readers: [NativeWindowRequestReader] = []
+        val slots = _native_window_access_slots()
+        while readers.len() < slots:
+            readers.push(NativeWindowRequestReader.empty())
+        NativeWindowAccessLane(readers: readers, cursor: 0)
+
+    fn has_active() -> bool:
+        for reader in self.readers:
+            if reader.fd >= 0:
+                return true
+        false
+
+    fn has_capacity() -> bool:
+        for reader in self.readers:
+            if reader.fd < 0:
+                return true
+        false
+
+    me start(fd: i64):
+        var slot = 0
+        while slot < self.readers.len():
+            var reader = self.readers[slot]
+            if reader.fd < 0:
+                reader.start(fd)
+                self.readers[slot] = reader
+                return
+            slot = slot + 1
+        _ = tcp_fd_close(fd)
+
+    me poll() -> NativeWindowAccessTurn:
+        var inspected = 0
+        var saw_active = false
+        while inspected < self.readers.len():
+            val slot = self.cursor
+            self.cursor = (slot + 1) % self.readers.len()
+            inspected = inspected + 1
+            var reader = self.readers[slot]
+            if reader.fd < 0:
+                continue
+            saw_active = true
+            if reader.is_writing():
+                reader.flush_response()
+            else:
+                match reader.poll():
+                    case NativeWindowRequest.Ready(request):
+                        # Dispatch is synchronous with this turn. Move the
+                        # connection to the caller until its reply is staged.
+                        self.readers[slot] = NativeWindowRequestReader.empty()
+                        return NativeWindowAccessTurn.Ready(slot, reader, request)
+                    case NativeWindowRequest.Refused: reader.close()
+                    case NativeWindowRequest.Pending: ()
+            self.readers[slot] = reader
+        if saw_active:
+            return NativeWindowAccessTurn.Pending
+        NativeWindowAccessTurn.Idle
+
+    me store(slot: i64, reader: NativeWindowRequestReader):
+        if slot >= 0 and slot < self.readers.len() and self.readers[slot].fd < 0:
+            self.readers[slot] = reader
+            return
+        var rejected = reader
+        rejected.close()
+
+    me close():
+        var slot = 0
+        while slot < self.readers.len():
+            var reader = self.readers[slot]
+            reader.close()
+            self.readers[slot] = reader
+            slot = slot + 1
+
+    me flush_on_close():
+        # No new reads or actions during teardown. Pending acknowledgements
+        # retain their own write deadlines.
+        var pending = true
+        while pending:
+            pending = false
+            var slot = 0
+            while slot < self.readers.len():
+                var reader = self.readers[slot]
+                if reader.is_writing():
+                    reader.flush_response()
+                    pending = pending or reader.is_writing()
+                elif reader.fd >= 0:
+                    reader.close()
+                self.readers[slot] = reader
+                slot = slot + 1
+            if pending:
+                thread_sleep(1)
+
+fn _native_http_json_response(status: i32, body: text) -> text:
+    val status_text = if status == 200: "OK" elif status == 400: "Bad Request" elif status == 404: "Not Found" elif status == 503: "Service Unavailable" else: "OK"
     var resp = "HTTP/1.1 " + status.to_text() + " " + status_text + "\r\n"
     resp = resp + "Content-Type: application/json\r\n"
     resp = resp + "X-UI-Protocol-Version: 1\r\n"
     resp = resp + "Content-Length: " + body.byte_len().to_text() + "\r\n"
     resp = resp + "Access-Control-Allow-Origin: *\r\n"
     resp = resp + "Connection: close\r\n\r\n"
-    resp = resp + body
-    _ = tcp_fd_write_text(fd, resp)
+    resp + body
+
+# reason: raw POSIX TCP socket fd HTTP JSON writer for legacy hosts
+@allow(primitive_api)
+pub fn native_http_write_json(fd: i64, status: i32, body: text):
+    _ = tcp_fd_write_text(fd, _native_http_json_response(status, body))
 
 # reason: HTTP route path exact/query-prefix matcher
 # @allow(primitive_api)

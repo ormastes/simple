@@ -1,0 +1,160 @@
+# ============================================================================
+# net_service/local_framed_tcp_v1.spl — Bounded line-framed loopback TCP IPC
+#
+# Network access lives once in std.nogc_async_mut.net_service
+# (doc/03_plan/os/services/network_in_library_plan_2026-12-23.md).
+# Provides loopback-only (127.0.0.1:0) listen, accept-with-timeout, connect,
+# full-write, and single-deadline bounded line-frame reads so local daemons
+# (such as BuildRunner's local scheduler) keep only message/auth logic in app/.
+# ============================================================================
+
+use std.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.sffi.tcp.{
+    io_tcp_bind, io_tcp_local_addr, io_tcp_accept_timeout,
+    io_tcp_connect_timeout, io_tcp_read_line, io_tcp_write_text,
+    io_tcp_set_nodelay, io_tcp_set_read_timeout, io_tcp_set_write_timeout,
+    io_tcp_close
+}
+
+@allow(primitive_api) # reason: TCP socket descriptor owned by net_service listener
+pub struct LocalFramedTcpListenerV1:
+    fd: i64
+    addr: text
+
+@allow(primitive_api) # reason: TCP socket descriptor owned by net_service connection
+pub struct LocalFramedTcpConnV1:
+    fd: i64
+
+fn _write_all_fd_v1(fd: i64, payload: text, max_bytes: i64) -> bool:
+    val total = payload.byte_len()
+    if total == 0 or max_bytes <= 0 or total > max_bytes:
+        return false
+    var off: i64 = 0
+    while off < total:
+        val slice = if off == 0: payload else: payload.substring(off)
+        val n = io_tcp_write_text(fd, slice)
+        if n <= 0:
+            return false
+        off = off + n
+    true
+
+# Whole frame must arrive within budget_ms; socket read timeout alone restarts per line.
+fn _read_frame_fd_v1(fd: i64, budget_ms: i64, max_bytes: i64, end_marker: text) -> (text, bool):
+    if budget_ms <= 0 or max_bytes <= 0:
+        return ("", false)
+    val deadline = time_now_unix_micros() + budget_ms * 1000
+    var buf = ""
+    var total: i64 = 0
+    while total < max_bytes and time_now_unix_micros() < deadline:
+        val line_opt = io_tcp_read_line(fd)
+        if line_opt.is_none():
+            return ("", false)
+        val line = line_opt.unwrap()
+        val blen = line.byte_len()
+        if blen == 0 or total + blen > max_bytes:
+            return ("", false)
+        buf = buf + line
+        total = total + blen
+        if line.trim() == end_marker:
+            return (buf, true)
+    ("", false)
+
+# Bind a loopback-only ephemeral TCP listener (127.0.0.1:0).
+pub fn local_framed_tcp_listen_v1() -> LocalFramedTcpListenerV1?:
+    val fd = io_tcp_bind("127.0.0.1:0")
+    if fd < 0:
+        return None
+    val addr_opt = io_tcp_local_addr(fd)
+    if addr_opt.is_none():
+        val _ = io_tcp_close(fd)
+        return None
+    val addr = addr_opt.unwrap()
+    if not addr.starts_with("127.0.0.1:"):
+        val _ = io_tcp_close(fd)
+        return None
+    Some(LocalFramedTcpListenerV1(fd: fd, addr: addr))
+
+@allow(primitive_api) # reason: boolean close status for TCP listener
+pub fn local_framed_tcp_close_listener_v1(listener: LocalFramedTcpListenerV1) -> bool:
+    io_tcp_close(listener.fd)
+
+@allow(primitive_api) # reason: boolean close status for TCP connection
+pub fn local_framed_tcp_close_conn_v1(conn: LocalFramedTcpConnV1) -> bool:
+    io_tcp_close(conn.fd)
+
+# Connect to a loopback TCP listener (127.0.0.1:<port>) with timeout and TCP_NODELAY.
+@allow(primitive_api) # reason: timeout in milliseconds
+pub fn local_framed_tcp_connect_v1(addr: text, timeout_ms: i64) -> LocalFramedTcpConnV1?:
+    if not addr.starts_with("127.0.0.1:"):
+        return None
+    val eff_timeout = if timeout_ms > 0: timeout_ms else: 5000
+    val fd = io_tcp_connect_timeout(addr, eff_timeout)
+    if fd < 0:
+        return None
+    val _ = io_tcp_set_nodelay(fd, true)
+    val _ = io_tcp_set_read_timeout(fd, eff_timeout)
+    val _ = io_tcp_set_write_timeout(fd, eff_timeout)
+    Some(LocalFramedTcpConnV1(fd: fd))
+
+# Write a full bounded text payload, handling partial writes.
+@allow(primitive_api) # reason: max byte bound and boolean write status
+pub fn local_framed_tcp_write_all_v1(conn: LocalFramedTcpConnV1, payload: text, max_bytes: i64) -> bool:
+    _write_all_fd_v1(conn.fd, payload, max_bytes)
+
+# Write a full bounded text payload and close the connection.
+@allow(primitive_api) # reason: max byte bound and boolean send-and-close status
+pub fn local_framed_tcp_write_and_close_v1(conn: LocalFramedTcpConnV1, payload: text, max_bytes: i64) -> bool:
+    val ok = _write_all_fd_v1(conn.fd, payload, max_bytes)
+    val _ = io_tcp_close(conn.fd)
+    ok
+
+# Accept one connection within wait_ms and read one bounded frame within budget_ms.
+@allow(primitive_api) # reason: accept timeout, frame budget, and byte limit scalars
+pub fn local_framed_tcp_accept_read_frame_v1(
+        listener: LocalFramedTcpListenerV1,
+        wait_ms: i64,
+        budget_ms: i64,
+        max_bytes: i64,
+        end_marker: text) -> (LocalFramedTcpConnV1?, text):
+    val cfd = io_tcp_accept_timeout(listener.fd, if wait_ms >= 0: wait_ms else: 0)
+    if cfd < 0:
+        return (None, "")
+    val eff_budget = if budget_ms > 0: budget_ms else: 500
+    val _ = io_tcp_set_nodelay(cfd, true)
+    val _ = io_tcp_set_read_timeout(cfd, eff_budget)
+    val _ = io_tcp_set_write_timeout(cfd, eff_budget)
+    val rr = _read_frame_fd_v1(cfd, eff_budget, max_bytes, end_marker)
+    if not rr.1:
+        val _ = io_tcp_close(cfd)
+        return (None, "")
+    (Some(LocalFramedTcpConnV1(fd: cfd)), rr.0)
+
+# Connect to 127.0.0.1:<port>, write one bounded frame, read one bounded reply frame, and close.
+@allow(primitive_api) # reason: timeout in milliseconds and frame byte limit
+pub fn local_framed_tcp_roundtrip_v1(
+        addr: text,
+        payload: text,
+        timeout_ms: i64,
+        max_bytes: i64,
+        end_marker: text) -> text?:
+    val eff_timeout = if timeout_ms > 0: timeout_ms else: 5000
+    val conn_opt = local_framed_tcp_connect_v1(addr, eff_timeout)
+    if conn_opt.is_none():
+        return None
+    val conn = conn_opt.unwrap()
+    if not _write_all_fd_v1(conn.fd, payload, max_bytes):
+        val _ = io_tcp_close(conn.fd)
+        return None
+    val rr = _read_frame_fd_v1(conn.fd, eff_timeout, max_bytes, end_marker)
+    val _ = io_tcp_close(conn.fd)
+    if not rr.1:
+        return None
+    Some(rr.0)
+
+export LocalFramedTcpListenerV1, LocalFramedTcpConnV1
+export local_framed_tcp_listen_v1
+export local_framed_tcp_close_listener_v1, local_framed_tcp_close_conn_v1
+export local_framed_tcp_connect_v1
+export local_framed_tcp_write_all_v1, local_framed_tcp_write_and_close_v1
+export local_framed_tcp_accept_read_frame_v1
+export local_framed_tcp_roundtrip_v1

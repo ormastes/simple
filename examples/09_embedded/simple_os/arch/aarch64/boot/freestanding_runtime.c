@@ -57,6 +57,7 @@ typedef unsigned char spl_u8;
 #define RT_HEAP_ARRAY 0x02U
 #define RT_HEAP_TUPLE 0x04U
 #define RT_HEAP_ENUM 0x07U
+#define RT_ARRAY_FLAG_BYTES 0x08U
 
 typedef struct RtHeapHeader {
     spl_u8 object_type;
@@ -633,6 +634,47 @@ spl_i64 rt_len(spl_i64 value) {
     return 0;
 }
 
+static int rt_array_is_packed_bytes(const RtArray *array) {
+    return array && (array->header.gc_flags & RT_ARRAY_FLAG_BYTES) != 0;
+}
+
+static spl_u8 *rt_array_byte_data(RtArray *array) {
+    return (spl_u8 *)(void *)array->data;
+}
+
+static const spl_u8 *rt_array_byte_data_const(const RtArray *array) {
+    return (const spl_u8 *)(const void *)array->data;
+}
+
+static spl_i64 rt_byte_array_alloc_len(spl_u64 len, spl_u64 cap) {
+    RtArray *array;
+    spl_u8 *bytes;
+    if (len > 0xffffffffULL || cap > 0xffffffffULL) {
+        return rt_nil();
+    }
+    if (cap < len) {
+        cap = len;
+    }
+    if (cap == 0ULL) {
+        cap = 1ULL;
+    }
+    array = (RtArray *)rt_alloc((spl_i64)(sizeof(RtArray) + cap));
+    if (!array) {
+        return rt_nil();
+    }
+    array->header.object_type = RT_HEAP_ARRAY;
+    array->header.gc_flags = RT_ARRAY_FLAG_BYTES;
+    array->header.reserved = 0;
+    array->header.size = (spl_u32)(sizeof(RtArray) + cap);
+    array->len = (spl_u32)len;
+    array->capacity = (spl_u32)cap;
+    bytes = rt_array_byte_data(array);
+    for (spl_u64 i = 0; i < cap; i = i + 1) {
+        bytes[i] = 0;
+    }
+    return rt_heap(array);
+}
+
 spl_i64 rt_array_new(spl_i64 capacity_value) {
     spl_u64 capacity = capacity_value <= 4 ? 4 : (spl_u64)capacity_value;
     RtArray *array;
@@ -672,6 +714,9 @@ spl_i64 rt_array_get(spl_i64 collection, spl_i64 index_value) {
     if (index < 0 || (spl_u64)index >= array->len) {
         return rt_nil();
     }
+    if (rt_array_is_packed_bytes(array)) {
+        return rt_int((spl_i64)rt_array_byte_data_const(array)[index]);
+    }
     return array->data[index];
 }
 
@@ -687,8 +732,36 @@ spl_i64 rt_array_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
     if (index < 0 || (spl_u64)index >= array->len) {
         return 0;
     }
+    if (rt_array_is_packed_bytes(array)) {
+        rt_array_byte_data(array)[index] = (spl_u8)(rt_index_arg(value) & 0xffLL);
+        return 1;
+    }
     array->data[index] = value;
     return 1;
+}
+
+spl_i64 rt_bytes_u8_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
+    RtArray *array = rt_as_array(collection);
+    spl_i64 index = index_value;
+    if (!array) {
+        return 0;
+    }
+    if (index < 0) {
+        index = (spl_i64)array->len + index;
+    }
+    if (index < 0 || (spl_u64)index >= array->len) {
+        return 0;
+    }
+    if (rt_array_is_packed_bytes(array)) {
+        rt_array_byte_data(array)[index] = (spl_u8)(value & 0xffLL);
+    } else {
+        array->data[index] = rt_int(value & 0xffLL);
+    }
+    return 1;
+}
+
+spl_i64 rt_array_is_byte_packed(spl_i64 collection) {
+    return rt_array_is_packed_bytes(rt_as_array(collection)) ? 1 : 0;
 }
 
 spl_i64 rt_array_get_text(spl_i64 collection, spl_i64 index_value) {
@@ -711,6 +784,29 @@ spl_i64 rt_array_push(spl_i64 array_value, spl_i64 value) {
     RtArray *array = rt_as_array(array_value);
     if (!array) {
         return 0;
+    }
+    if (rt_array_is_packed_bytes(array)) {
+        if (array->len >= array->capacity) {
+            spl_u64 new_capacity = array->capacity < 4 ? 4 : (spl_u64)array->capacity * 2;
+            spl_i64 grown_val;
+            RtArray *grown;
+            if (new_capacity > 0xffffffffULL) {
+                return 0;
+            }
+            grown_val = rt_byte_array_alloc_len(array->len, new_capacity);
+            grown = rt_as_array(grown_val);
+            if (!grown) {
+                return 0;
+            }
+            for (spl_u64 i = 0; i < array->len; i = i + 1) {
+                rt_array_byte_data(grown)[i] = rt_array_byte_data_const(array)[i];
+            }
+            array = grown;
+            array_value = grown_val;
+        }
+        rt_array_byte_data(array)[array->len] = (spl_u8)(rt_index_arg(value) & 0xffLL);
+        array->len = array->len + 1;
+        return array_value;
     }
     if (array->len >= array->capacity) {
         spl_u64 new_capacity = array->capacity < 4 ? 4 : (spl_u64)array->capacity * 2;
@@ -744,15 +840,29 @@ spl_i64 rt_array_concat(spl_i64 left_value, spl_i64 right_value) {
     RtArray *right = rt_as_array(right_value);
     spl_u64 left_len = left ? left->len : 0ULL;
     spl_u64 right_len = right ? right->len : 0ULL;
+    if (rt_array_is_packed_bytes(left) && rt_array_is_packed_bytes(right)) {
+        spl_i64 out_val = rt_byte_array_alloc_len(left_len + right_len, left_len + right_len);
+        RtArray *out_arr = rt_as_array(out_val);
+        if (!out_arr) {
+            return rt_nil();
+        }
+        for (spl_u64 i = 0; i < left_len; i = i + 1) {
+            rt_array_byte_data(out_arr)[i] = rt_array_byte_data_const(left)[i];
+        }
+        for (spl_u64 i = 0; i < right_len; i = i + 1) {
+            rt_array_byte_data(out_arr)[left_len + i] = rt_array_byte_data_const(right)[i];
+        }
+        return out_val;
+    }
     spl_i64 out = rt_array_new((spl_i64)(left_len + right_len));
     if (!rt_as_array(out)) {
         return rt_nil();
     }
     for (spl_u64 i = 0; i < left_len; i = i + 1) {
-        out = rt_array_push(out, left->data[i]);
+        out = rt_array_push(out, rt_array_get(left_value, (spl_i64)i));
     }
     for (spl_u64 i = 0; i < right_len; i = i + 1) {
-        out = rt_array_push(out, right->data[i]);
+        out = rt_array_push(out, rt_array_get(right_value, (spl_i64)i));
     }
     return out;
 }
@@ -763,13 +873,7 @@ spl_i64 rt_index_get(spl_i64 collection, spl_i64 index_value) {
     RtString *string;
     spl_i64 index = rt_index_arg(index_value);
     if (array) {
-        if (index < 0) {
-            index = (spl_i64)array->len + index;
-        }
-        if (index < 0 || (spl_u64)index >= array->len) {
-            return rt_nil();
-        }
-        return array->data[index];
+        return rt_array_get(collection, index);
     }
     tuple = rt_as_tuple(collection);
     if (tuple) {
@@ -800,14 +904,7 @@ spl_i64 rt_index_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
     if (!array) {
         return 0;
     }
-    if (index < 0) {
-        index = (spl_i64)array->len + index;
-    }
-    if (index < 0 || (spl_u64)index >= array->len) {
-        return 0;
-    }
-    array->data[index] = value;
-    return 1;
+    return rt_array_set(collection, index, value);
 }
 
 spl_i64 rt_typed_words_u64_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
@@ -965,7 +1062,20 @@ spl_i64 rt_tuple_set(spl_i64 tuple_value, spl_i64 index_value, spl_i64 value) {
     return 1;
 }
 
+#include "../../common/boot/baremetal_shared_enums.h"
+DEFINE_SHARED_ENUM_TABLE(spl_i64, _shared_enums, _shared_enums_full);
+static void _aarch64_shared_enum_log(const char *s) {
+    spl_u64 n = 0;
+    while (s[n]) n++;
+    uart_write_bytes(s, n);
+}
+
 spl_i64 rt_enum_new(spl_u32 enum_id, spl_u32 discriminant, spl_i64 payload) {
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)rt_nil(),
+                                       (int64_t)rt_special(RT_VALUE_SPECIAL_TRUE),
+                                       (int64_t)rt_special(RT_VALUE_SPECIAL_FALSE));
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_enums, enum_id, discriminant, payload, spl_i64, probe, at);
     RtEnum *value = (RtEnum *)rt_alloc((spl_i64)sizeof(RtEnum));
     if (!value) {
         return rt_nil();
@@ -977,7 +1087,12 @@ spl_i64 rt_enum_new(spl_u32 enum_id, spl_u32 discriminant, spl_i64 payload) {
     value->enum_id = enum_id;
     value->discriminant = discriminant;
     value->payload = payload;
-    return rt_heap(value);
+    spl_i64 out = rt_heap(value);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_enums, _shared_enums_full, enum_id, discriminant, payload,
+                            out, spl_i64, probe, at, _aarch64_shared_enum_log);
+    }
+    return out;
 }
 
 spl_i64 rt_enum_new_none(spl_u32 enum_id, spl_u32 discriminant, spl_i64 payload) {
@@ -1428,7 +1543,9 @@ spl_i64 rt_string_from_byte_array(spl_i64 array_value) {
     out->len = array->len;
     out->hash = 0;
     for (spl_u64 i = 0; i < array->len; i = i + 1) {
-        out->data[i] = (char)(rt_index_arg(array->data[i]) & 0xff);
+        out->data[i] = rt_array_is_packed_bytes(array)
+            ? (char)rt_array_byte_data_const(array)[i]
+            : (char)(rt_index_arg(array->data[i]) & 0xff);
     }
     out->data[array->len] = 0;
     return rt_heap(out);
@@ -1454,6 +1571,17 @@ spl_i64 rt_bytes_slice(spl_i64 array_value, spl_i64 start_value, spl_i64 len_val
     if ((spl_u64)(start + len) > array->len) {
         len = (spl_i64)array->len - start;
     }
+    if (rt_array_is_packed_bytes(array)) {
+        out = rt_byte_array_alloc_len((spl_u64)len, (spl_u64)len);
+        RtArray *out_arr = rt_as_array(out);
+        if (!out_arr) {
+            return rt_nil();
+        }
+        for (spl_i64 i = 0; i < len; i = i + 1) {
+            rt_array_byte_data(out_arr)[i] = rt_array_byte_data_const(array)[start + i];
+        }
+        return out;
+    }
     out = rt_array_new(len);
     for (spl_i64 i = 0; i < len; i = i + 1) {
         out = rt_array_push(out, array->data[start + i]);
@@ -1473,6 +1601,9 @@ spl_i64 rt_bytes_u8_at(spl_i64 array_value, spl_i64 index_value) {
     if (index < 0 || (spl_u64)index >= array->len) {
         return 0;
     }
+    if (rt_array_is_packed_bytes(array)) {
+        return (spl_i64)rt_array_byte_data_const(array)[index];
+    }
     return rt_index_arg(array->data[index]) & 0xffLL;
 }
 
@@ -1483,12 +1614,15 @@ spl_i64 rt_bytes_concat(spl_i64 left_value, spl_i64 right_value) {
     if (!left || !right) {
         return rt_array_new(0);
     }
+    if (rt_array_is_packed_bytes(left) && rt_array_is_packed_bytes(right)) {
+        return rt_array_concat(left_value, right_value);
+    }
     out = rt_array_new((spl_i64)(left->len + right->len));
     for (spl_u64 i = 0; i < left->len; i = i + 1) {
-        out = rt_array_push(out, left->data[i]);
+        out = rt_array_push(out, rt_array_get(left_value, (spl_i64)i));
     }
     for (spl_u64 i = 0; i < right->len; i = i + 1) {
-        out = rt_array_push(out, right->data[i]);
+        out = rt_array_push(out, rt_array_get(right_value, (spl_i64)i));
     }
     return out;
 }
@@ -1506,6 +1640,38 @@ spl_i64 rt_any_add(spl_i64 lhs, spl_i64 rhs) {
         return rt_string_concat(lhs, rhs);
     }
     return lhs + rhs;
+}
+
+static void uart_write_cstr(const char *text);
+
+/* Compiler-admitted RuntimeValue addition. Mirrors runtime_native.c's
+ * rt_tagged_add within this minimal runtime's tag set (INT, HEAP STRING/ARRAY/
+ * TUPLE/ENUM, SPECIAL — no float tag or wide-int heap object). */
+spl_i64 rt_tagged_add(spl_i64 lhs, spl_i64 rhs) {
+    if (rt_as_string(lhs) || rt_as_string(rhs)) {
+        return rt_string_concat(lhs, rhs);
+    }
+    if ((((spl_u64)lhs) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT &&
+        (((spl_u64)rhs) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) {
+        spl_i64 l = lhs >> 3;
+        spl_i64 r = rhs >> 3;
+        spl_u64 bits = (spl_u64)l + (spl_u64)r;
+        spl_i64 sum = (spl_i64)bits;
+        spl_i64 boxed = (spl_i64)((spl_u64)sum << 3);
+        if ((boxed >> 3) == sum) {
+            return boxed;
+        }
+        uart_write_cstr("\r\n[PANIC] rt_tagged_add: integer overflow outside 61-bit tagged range\r\n");
+        for (;;) {
+            __asm__ volatile("wfe");
+        }
+        return rt_nil();
+    }
+    uart_write_cstr("\r\n[PANIC] rt_tagged_add: operands require signed integer or text\r\n");
+    for (;;) {
+        __asm__ volatile("wfe");
+    }
+    return rt_nil();
 }
 
 spl_i64 rt_mmio_read_u8(spl_i64 addr) {
@@ -1934,20 +2100,15 @@ spl_i64 rt_string_data(spl_i64 value) {
 }
 
 spl_i64 rt_byte_array_new(spl_i64 capacity_value) {
-    return rt_array_new(capacity_value);
+    spl_u64 cap = capacity_value <= 0 ? 4ULL : (spl_u64)capacity_value;
+    return rt_byte_array_alloc_len(0ULL, cap);
 }
 
 spl_i64 rt_byte_array_new_len(spl_i64 len_value) {
-    spl_i64 array = rt_array_new(len_value);
-    RtArray *arr = rt_as_array(array);
-    spl_i64 len = len_value;
-    if (!arr || len <= 0) {
-        return array;
+    if (len_value < 0) {
+        return rt_nil();
     }
-    for (spl_i64 i = 0; i < len; i = i + 1) {
-        array = rt_array_push(array, rt_int(0));
-    }
-    return array;
+    return rt_byte_array_alloc_len((spl_u64)len_value, (spl_u64)len_value);
 }
 
 spl_i64 rt_text_to_bytes(spl_i64 text_value) {
@@ -2095,6 +2256,94 @@ spl_u64 rt_arm64_mrs_mpidr_el1(void) {
  * values >= 2^60 are not representable on this lane, exactly as for i64. */
 spl_i64 rt_value_u64(spl_i64 bits) {
     return bits << 3;
+}
+
+/* rt_value_u64_compact: same tag bridge as rt_value_u64 on this lane (no
+ * wide-int heap object). */
+spl_i64 rt_value_u64_compact(spl_i64 bits) {
+    return rt_value_u64(bits);
+}
+
+/* Real AArch64 system register and barrier primitives matching
+ * src/os/kernel/arch/arm64/cpu.spl (never constant-return stubs). */
+spl_u64 rt_arm64_mrs_currentel(void) {
+    spl_u64 value;
+    __asm__ volatile("mrs %0, CurrentEL" : "=r"(value));
+    return value;
+}
+
+void rt_arm64_msr_vbar_el1(spl_u64 value) {
+    __asm__ volatile("msr vbar_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_msr_ttbr0_el1(spl_u64 value) {
+    __asm__ volatile("msr ttbr0_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_msr_ttbr1_el1(spl_u64 value) {
+    __asm__ volatile("msr ttbr1_el1, %0" :: "r"(value) : "memory");
+}
+
+spl_u64 rt_arm64_mrs_ttbr0_el1(void) {
+    spl_u64 value;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(value));
+    return value;
+}
+
+spl_u64 rt_arm64_mrs_ttbr1_el1(void) {
+    spl_u64 value;
+    __asm__ volatile("mrs %0, ttbr1_el1" : "=r"(value));
+    return value;
+}
+
+void rt_arm64_msr_tcr_el1(spl_u64 value) {
+    __asm__ volatile("msr tcr_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_msr_mair_el1(spl_u64 value) {
+    __asm__ volatile("msr mair_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_msr_sctlr_el1(spl_u64 value) {
+    __asm__ volatile("msr sctlr_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_isb(void) {
+    __asm__ volatile("isb" ::: "memory");
+}
+
+void rt_arm64_dsb(void) {
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void rt_arm64_dmb(void) {
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
+void rt_arm64_wfi(void) {
+    __asm__ volatile("wfi" ::: "memory");
+}
+
+void rt_arm64_tlbi_alle1(void) {
+    __asm__ volatile("tlbi alle1" ::: "memory");
+}
+
+void rt_arm64_tlbi_vae1(spl_u64 page_va) {
+    __asm__ volatile("tlbi vae1, %0" :: "r"(page_va) : "memory");
+}
+
+void rt_arm64_daif_set(spl_u64 mask) {
+    spl_u64 daif;
+    __asm__ volatile("mrs %0, daif" : "=r"(daif));
+    daif |= (mask & 0xFULL) << 6;
+    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
+}
+
+void rt_arm64_daif_clr(spl_u64 mask) {
+    spl_u64 daif;
+    __asm__ volatile("mrs %0, daif" : "=r"(daif));
+    daif &= ~((mask & 0xFULL) << 6);
+    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
 }
 
 /* rt_enum_check_variant: twin of runtime_native.c / baremetal_stubs.c.
@@ -2291,6 +2540,9 @@ spl_i64 rt_typed_words_u32_at(spl_i64 array_value, spl_i64 index_value) {
         return rt_int(0);
     }
     spl_i64 i = index_value;
+    if (i < 0) {
+        i = (spl_i64)arr->len + i;
+    }
     if (i < 0 || (spl_u64)i >= arr->len) {
         return rt_int(0);
     }
@@ -2303,6 +2555,9 @@ spl_i64 rt_typed_words_u64_at(spl_i64 array_value, spl_i64 index_value) {
         return rt_int(0);
     }
     spl_i64 i = index_value;
+    if (i < 0) {
+        i = (spl_i64)arr->len + i;
+    }
     if (i < 0 || (spl_u64)i >= arr->len) {
         return rt_int(0);
     }
@@ -2347,22 +2602,44 @@ void rt_invlpg(spl_u64 addr) {
  * across current aarch64 cores generally). */
 #define AARCH64_DCACHE_LINE_SIZE 64ULL
 
+static spl_u64 aarch64_dcache_line_size(void) {
+    spl_u64 ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return 4ULL << ((ctr >> 16) & 0xfULL);
+}
+
 void rt_arm64_dcache_clean_range(spl_i64 addr, spl_i64 size) {
-    spl_u64 line = (spl_u64)addr & ~(AARCH64_DCACHE_LINE_SIZE - 1ULL);
-    spl_u64 end = ((spl_u64)addr + (spl_u64)size + AARCH64_DCACHE_LINE_SIZE - 1ULL) & ~(AARCH64_DCACHE_LINE_SIZE - 1ULL);
-    while (line < end) {
-        __asm__ volatile("dc cvac, %0" ::"r"(line) : "memory");
-        line = line + AARCH64_DCACHE_LINE_SIZE;
+    /* Clean AND invalidate to PoC (dc civac + dsb sy) so zeroed DMA pages
+     * leave no dirty cache lines before uncached/device access. */
+    if (size <= 0) return;
+    spl_u64 step = aarch64_dcache_line_size();
+    spl_u64 mask = step - 1ULL;
+    spl_u64 uaddr = (spl_u64)addr;
+    spl_u64 usize = (spl_u64)size;
+    spl_u64 line = uaddr & ~mask;
+    spl_u64 span = usize + (uaddr - line);
+    if (span < usize) return;
+    spl_u64 off = 0;
+    while (off < span) {
+        __asm__ volatile("dc civac, %0" ::"r"(line + off) : "memory");
+        off = off + step;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
 void rt_arm64_dcache_invalidate_range(spl_i64 addr, spl_i64 size) {
-    spl_u64 line = (spl_u64)addr & ~(AARCH64_DCACHE_LINE_SIZE - 1ULL);
-    spl_u64 end = ((spl_u64)addr + (spl_u64)size + AARCH64_DCACHE_LINE_SIZE - 1ULL) & ~(AARCH64_DCACHE_LINE_SIZE - 1ULL);
-    while (line < end) {
-        __asm__ volatile("dc ivac, %0" ::"r"(line) : "memory");
-        line = line + AARCH64_DCACHE_LINE_SIZE;
+    if (size <= 0) return;
+    spl_u64 step = aarch64_dcache_line_size();
+    spl_u64 mask = step - 1ULL;
+    spl_u64 uaddr = (spl_u64)addr;
+    spl_u64 usize = (spl_u64)size;
+    spl_u64 line = uaddr & ~mask;
+    spl_u64 span = usize + (uaddr - line);
+    if (span < usize) return;
+    spl_u64 off = 0;
+    while (off < span) {
+        __asm__ volatile("dc ivac, %0" ::"r"(line + off) : "memory");
+        off = off + step;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -2864,7 +3141,7 @@ spl_i64 rt_utf8_count_codepoints(spl_i64 array_value) {
         return 0;
     }
     for (spl_u64 i = 0; i < array->len; i = i + 1ULL) {
-        if (((spl_u32)(rt_index_arg(array->data[i]) & 0xFF) & 0xC0U) != 0x80U) {
+        if (((spl_u32)rt_bytes_u8_at(array_value, (spl_i64)i) & 0xC0U) != 0x80U) {
             count = count + 1;
         }
     }
@@ -2884,7 +3161,7 @@ spl_i64 rt_utf8_find_invalid(spl_i64 array_value) {
         return -1;
     }
     while (i < array->len) {
-        spl_u32 b0 = (spl_u32)(rt_index_arg(array->data[i]) & 0xFF);
+        spl_u32 b0 = (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)i);
         spl_i64 need = utf8_seq_len_of(b0);
         spl_u32 cp;
         if (need == 0 || i + (spl_u64)need > array->len) {
@@ -2895,15 +3172,15 @@ spl_i64 rt_utf8_find_invalid(spl_i64 array_value) {
             continue;
         }
         for (spl_i64 k = 1; k < need; k = k + 1) {
-            spl_u32 bk = (spl_u32)(rt_index_arg(array->data[i + (spl_u64)k]) & 0xFF);
+            spl_u32 bk = (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)(i + (spl_u64)k));
             if ((bk & 0xC0U) != 0x80U) {
                 return (spl_i64)i;
             }
         }
         {
-            spl_u32 b1 = need > 1 ? (spl_u32)(rt_index_arg(array->data[i + 1]) & 0xFF) : 0U;
-            spl_u32 b2 = need > 2 ? (spl_u32)(rt_index_arg(array->data[i + 2]) & 0xFF) : 0U;
-            spl_u32 b3 = need > 3 ? (spl_u32)(rt_index_arg(array->data[i + 3]) & 0xFF) : 0U;
+            spl_u32 b1 = need > 1 ? (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)(i + 1)) : 0U;
+            spl_u32 b2 = need > 2 ? (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)(i + 2)) : 0U;
+            spl_u32 b3 = need > 3 ? (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)(i + 3)) : 0U;
             if (need == 2) {
                 cp = ((b0 & 0x1FU) << 6) | (b1 & 0x3FU);
                 if (cp < 0x80U) return (spl_i64)i;
@@ -2926,7 +3203,7 @@ spl_i64 rt_utf8_validate(spl_i64 array_value) {
     return rt_utf8_find_invalid(array_value) < 0 ? 1 : 0;
 }
 
-/* Inverse of rt_text_to_bytes above: RtArray of tagged bytes -> RtString.
+/* Inverse of rt_text_to_bytes above: RtArray of tagged or packed bytes -> RtString.
  * Byte-for-byte copy with no re-encoding, which is the documented contract at
  * src/lib/common/encoding/utf8.spl:18. */
 spl_i64 rt_bytes_to_text(spl_i64 array_value) {
@@ -2942,7 +3219,7 @@ spl_i64 rt_bytes_to_text(spl_i64 array_value) {
         return value;
     }
     for (spl_u64 i = 0; i < array->len; i = i + 1ULL) {
-        out->data[i] = (char)(rt_index_arg(array->data[i]) & 0xFF);
+        out->data[i] = (char)rt_bytes_u8_at(array_value, (spl_i64)i);
     }
     out->data[array->len] = 0;
     return value;
@@ -3300,9 +3577,27 @@ SPL_P10_TRAP(rt_msync)
 SPL_P10_TRAP(rt_munmap)
 
 /* time / thread (3) */
-SPL_P10_TRAP(rt_thread_sleep)
-SPL_P10_TRAP(rt_time_now_monotonic_ms)
-SPL_P10_TRAP(rt_time_now_unix_micros)
+/* Microseconds since the timer of the processor started; no calendar time. */
+spl_i64 rt_time_now_unix_micros(void)
+{
+    spl_u64 ticks, hz;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    if (hz == 0) rt_trap_unimplemented("a clock with a known frequency");
+    return (spl_i64)(ticks / hz * 1000000ULL + ticks % hz * 1000000ULL / hz);
+}
+
+spl_i64 rt_time_now_monotonic_ms(void)
+{
+    return rt_time_now_unix_micros() / 1000;
+}
+
+void rt_thread_sleep(spl_i64 millis)
+{
+    if (millis <= 0) return;
+    spl_i64 start = rt_time_now_unix_micros();
+    while ((rt_time_now_unix_micros() - start) / 1000 < millis) __asm__ volatile("yield");
+}
 
 /* browser renderer (2) */
 SPL_P10_TRAP(rt_browser_renderer_sandbox_enter)
@@ -3539,6 +3834,17 @@ spl_i64 rt_array_copy(spl_i64 array_value) {
     if (!src) {
         return array_value;
     }
+    if (rt_array_is_packed_bytes(src)) {
+        spl_i64 out_value = rt_byte_array_alloc_len(src->len, src->len);
+        RtArray *out = rt_as_array(out_value);
+        if (!out) {
+            return out_value;
+        }
+        for (spl_u64 i = 0; i < src->len; i = i + 1) {
+            rt_array_byte_data(out)[i] = rt_array_byte_data_const(src)[i];
+        }
+        return out_value;
+    }
     spl_i64 out_value = rt_array_new((spl_i64)src->len);
     RtArray *out = rt_as_array(out_value);
     if (!out) {
@@ -3549,6 +3855,14 @@ spl_i64 rt_array_copy(spl_i64 array_value) {
     }
     out->len = src->len;
     return out_value;
+}
+
+spl_i64 rt_array_clone(spl_i64 array_value) {
+    RtArray *src = rt_as_array(array_value);
+    if (!src) {
+        return rt_nil();
+    }
+    return rt_array_copy(array_value);
 }
 
 spl_i64 rt_string_replace(spl_i64 value, spl_i64 old_value, spl_i64 new_value) {

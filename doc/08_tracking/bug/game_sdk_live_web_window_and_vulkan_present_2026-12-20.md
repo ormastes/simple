@@ -1,6 +1,6 @@
 # Game2D.run() / Game3D.run() run in-memory bridge instead of live Simple Web window + Vulkan swapchain
 
-**Status:** OPEN (P2)
+**Status:** verification_pending (P2)
 **Date:** 2026-12-20
 **Area:** `app_lib.ui` (Game SDK / Simple Web Window / Rendering Providers)
 **Owners:** `src/lib/nogc_async_mut/game2d/host/game2d_host.spl`, `src/lib/nogc_async_mut/game3d/game3d_host.spl`
@@ -38,3 +38,10 @@ However, `Game2D.run()` (`src/lib/nogc_async_mut/game2d/host/game2d_host.spl`) a
 
 - `test/03_system/app/game/feature/web_window_shell_spec.spl`
 - `doc/09_report/2026/12/simple_game_sdk_qualification_evidence_2026-12-20.md`
+
+## Progress (2026-12-21, GPU separated lane, `IMPL_SHA=84b4d3bc83478281388d6a97ea01e24de2943196`)
+
+- Integrated `GameEventRouter`, HUD vs viewport click/key isolation, pointer-lock lifecycle (auto-release on `Escape`/`FocusLost`/modal/`close()`), `enqueue_window_event`, and `next_action_frame()` in `live_window_host.spl`; defaulted non-headless `Game2D.run()` / `Game3D.run()` to `"vulkan"`.
+- Added physical CUDA compute 2D/3D spatial picking (`src/lib/nogc_async_mut/game2d/host/gpu_picking.spl`, registered in `src/lib/source_inventory.lock`) with device readback provenance and fail-closed `SpatialPicker` CPU fallback.
+- Verified: `live_window_vulkan_present_spec.spl` **5/5 PASS** (0 Vulkan parity mismatches, 0 GPU pick mismatches), `web_window_shell_spec.spl` **3/3 PASS**, `prefab_lifetime_spec.spl` **3/3 PASS**.
+- Status: **verification_pending** (pending interactive `DISPLAY`/`WAYLAND_DISPLAY` + `libspl_winit.so` window and native 60-min/30-min real-time soaks). Evidence: `doc/08_tracking/evidence/gpu_lane_rel100_2026-12-21.md`.

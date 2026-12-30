@@ -27,6 +27,9 @@ static void serve_one(SOCKET client) {
         const char* head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 6\r\nX-Probe: yes\r\n\r\n";
         send(client, head, (int)strlen(head), 0);
         send(client, (const char*)payload, 6, 0);
+    } else if (strncmp(req, "GET /bucket/dir/../direct.bin ", 30) == 0) {
+        const char* r = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nverbatim";
+        send(client, r, (int)strlen(r), 0);
     } else if (strncmp(req, "GET /redir", 10) == 0) {
         const char* r = "HTTP/1.1 302 Found\r\nLocation: /bin\r\nContent-Length: 0\r\n\r\n";
         send(client, r, (int)strlen(r), 0);
@@ -37,6 +40,16 @@ static void serve_one(SOCKET client) {
         int hl = snprintf(head, sizeof(head), "HTTP/1.1 201 Created\r\nContent-Length: %d\r\n\r\n", len);
         send(client, head, hl, 0);
         send(client, body, len, 0);
+    } else if (strncmp(req, "PUT /empty", 10) == 0) {
+        char* body = strstr(req, "\r\n\r\n") + 4;
+        int len = got - (int)(body - req);
+        if (len == 0) {
+            const char* r = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nuploaded";
+            send(client, r, (int)strlen(r), 0);
+        } else {
+            const char* r = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+            send(client, r, (int)strlen(r), 0);
+        }
     } else if (strncmp(req, "GET /slow", 9) == 0) {
         Sleep(3000);
     } else {
@@ -88,6 +101,12 @@ int main(void) {
     CHECK(ok && hdrs && strstr((char*)hdrs, "X-Probe: yes") && strncmp((char*)hdrs, "HTTP/", 5) != 0, "headers block");
     if (ok) { free(out); free(reason); free(hdrs); }
 
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/bucket/dir/../direct.bin", port);
+    ok = run("GET", url, NULL, 0, 5000, &st, &out, &out_len, &reason, &reason_len, &hdrs, &hdrs_len, err);
+    CHECK(ok && st == 200 && out_len == 8 && memcmp(out, "verbatim", 8) == 0, "dot-segment verbatim request-target");
+    CHECK(ok && reason_len == 2 && memcmp(reason, "OK", 2) == 0, "dot-segment reason OK");
+    if (ok) { free(out); free(reason); free(hdrs); }
+
     snprintf(url, sizeof(url), "http://127.0.0.1:%d/redir", port);
     ok = run("GET", url, NULL, 0, 5000, &st, &out, &out_len, NULL, NULL, NULL, NULL, err);
     CHECK(ok && st == 302, "redirect not followed");
@@ -116,8 +135,42 @@ int main(void) {
     CHECK(!ok && st == -1, "connection refused is an error");
     if (ok) free(out);
 
+    t0 = GetTickCount();
+    ok = run("GET", "http://127.0.0.1:1/dir/../refused", NULL, 0, 8000, &st, &out, &out_len, NULL, NULL, NULL, NULL, err);
+    dt = GetTickCount() - t0;
+    /* Windows TCP loopback RST takes ~2000 ms; ensure we fail well before the 8000 ms deadline. */
+    if (!(!ok && st == -1 && dt < 4500 && strcmp(err, "HTTP connection failed") == 0)) {
+        printf("dot-seg refused: ok=%d st=%lld dt=%lu err=%s\n", ok, (long long)st, (unsigned long)dt, err);
+    }
+    CHECK(!ok && st == -1 && dt < 4500 && strcmp(err, "HTTP connection failed") == 0,
+          "dot-segment refused port fails fast without timing out");
+    if (ok) free(out);
+
     ok = run("GET", "ftp://127.0.0.1/", NULL, 0, 0, &st, &out, &out_len, NULL, NULL, NULL, NULL, err);
     CHECK(!ok, "non-http scheme rejected");
+
+    {
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/empty", port);
+        int64_t m = rt_string_new((const uint8_t*)"PUT", 3);
+        int64_t u = rt_string_new((const uint8_t*)url, (uint64_t)strlen(url));
+        int64_t h = (int64_t)(uintptr_t)rt_array_new(0);
+        int64_t empty_bytes = (int64_t)(uintptr_t)rt_byte_array_new_len(0);
+        RtCoreArray* eb = rt_core_as_array(empty_bytes);
+        CHECK(eb && (eb->flags & RT_CORE_ARRAY_FLAG_BYTES) && eb->len == 0,
+              "0-byte packed byte array carries RT_CORE_ARRAY_FLAG_BYTES");
+        int64_t tup_ok = rt_http_request_v2(m, u, h, empty_bytes, 5000);
+        int64_t st_ok = rt_core_as_int(rt_tuple_get(tup_ok, 0));
+        RtCoreString* resp_ok = rt_core_as_string(rt_tuple_get(tup_ok, 4));
+        CHECK(st_ok == 200 && resp_ok && resp_ok->len == 0,
+              "rt_http_request_v2 accepts 0-byte packed byte array PUT");
+
+        int64_t untyped_empty = (int64_t)(uintptr_t)rt_array_new(0);
+        int64_t tup_bad = rt_http_request_v2(m, u, h, untyped_empty, 5000);
+        int64_t st_bad = rt_core_as_int(rt_tuple_get(tup_bad, 0));
+        RtCoreString* err_bad = rt_core_as_string(rt_tuple_get(tup_bad, 4));
+        CHECK(st_bad == -1 && err_bad && strcmp(err_bad->data, "invalid HTTP v2 argument") == 0,
+              "rt_http_request_v2 still rejects 0-byte non-bytes array");
+    }
 
     closesocket(g_listen);
     printf(failures ? "rt_http_winhttp_loopback_selfcheck: %d FAILED\n"

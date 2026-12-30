@@ -18,6 +18,12 @@ impl JsParser:
 
     # Assignment: x = expr, x += expr, etc.
     me parse_assignment() -> JsBrowserResult<JsExpression>:
+        val _d = self.enter_depth()?
+        val res = self._parse_assignment_inner()
+        self.exit_depth()
+        res
+
+    me _parse_assignment_inner() -> JsBrowserResult<JsExpression>:
         val left = self.parse_ternary()?
 
         val kind = self.current_kind
@@ -218,6 +224,12 @@ impl JsParser:
 
     # Unary: ! - + typeof void delete ~ ++x --x
     me parse_unary() -> JsBrowserResult<JsExpression>:
+        val _d = self.enter_depth()?
+        val res = self._parse_unary_inner()
+        self.exit_depth()
+        res
+
+    me _parse_unary_inner() -> JsBrowserResult<JsExpression>:
         val kind = self.current_kind
 
         if kind == "Bang":
@@ -470,38 +482,41 @@ impl JsParser:
     me _parse_template_parts(raw: text) -> JsBrowserResult<JsExpression>:
         var quasis: [text] = []
         var exprs: [JsExpression] = []
-        var current = ""
+        var current_parts: [text] = []
         var i = 0
-        val len = raw.len()
+        val len = raw.byte_len()
         while i < len:
-            val c = raw[i]
-            if c == "$" and i + 1 < len and raw[i + 1] == "{":
-                quasis.push(current)
-                current = ""
+            val c = raw.slice(i, i + 1)
+            if c == "$" and i + 1 < len and raw.slice(i + 1, i + 2) == "{":
+                quasis.push(current_parts.join(""))
+                current_parts = []
                 i = i + 2
                 # Find matching closing brace
                 var depth = 1
-                var expr_text = ""
+                var expr_parts: [text] = []
                 while i < len and depth > 0:
-                    val ec = raw[i]
+                    val ec = raw.slice(i, i + 1)
                     if ec == "{":
                         depth = depth + 1
-                        expr_text = expr_text + ec
+                        expr_parts.push(ec)
                     if ec == "}":
                         depth = depth - 1
                         if depth > 0:
-                            expr_text = expr_text + ec
+                            expr_parts.push(ec)
                     if depth > 0 and ec != "{" and ec != "}":
-                        expr_text = expr_text + ec
+                        expr_parts.push(ec)
                     i = i + 1
-                # Parse the expression
-                var sub_parser = JsParser.create(expr_text, self.logger)
+                if self.depth >= 32:
+                    return Err(js_script_error("Maximum template nesting depth exceeded"))
+                # Parse the expression with inherited depth
+                var sub_parser = JsParser.create(expr_parts.join(""), self.logger)
+                sub_parser.depth = self.depth + 1
                 val expr = sub_parser.parse_expression()?
                 exprs.push(expr)
             else:
-                current = current + c
+                current_parts.push(c)
                 i = i + 1
-        quasis.push(current)
+        quasis.push(current_parts.join(""))
         if exprs.len() == 0:
             return Ok(JsAstFactory.literal(value: JsValue.String(v: raw)))
         Ok(JsAstFactory.template_literal(quasis: quasis, expressions: exprs))

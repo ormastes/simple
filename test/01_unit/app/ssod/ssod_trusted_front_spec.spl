@@ -1,0 +1,44 @@
+# Purpose and audience: unit spec for trusted front peer resolution (D2 step f).
+# Verifies default no-front, single literal IPv4/IPv6 acceptance, missing/multi/
+# malformed/front-self-reference 400 refusal, and unlisted-socket refusal.
+# @req REQ-SSOD-D2-TRUSTED-FRONT
+
+use std.spec.{describe, it, expect}
+use app.ssod.trusted_front.{
+    SsodTrustedFront, ssod_trusted_front_none, ssod_trusted_front_validate, ssod_resolve_peer_v1
+}
+
+describe "ssod trusted front (D2 step f)":
+    it "passes socket peer through when no front is configured":
+        val cfg = ssod_trusted_front_none()
+        expect(ssod_trusted_front_validate(cfg).is_ok()).to_equal(true)
+        expect(ssod_resolve_peer_v1(cfg, "198.51.100.7:5000", []).unwrap()).to_equal("198.51.100.7:5000")
+        expect(ssod_resolve_peer_v1(cfg, "198.51.100.7:5000", [("X-Forwarded-For", "1.2.3.4")]).unwrap()).to_equal("198.51.100.7:5000")
+
+    it "validates front.trusted and front.header pairing and literal IPs":
+        expect(ssod_trusted_front_validate(SsodTrustedFront(trusted: ["127.0.0.1"], header: "")).is_err()).to_equal(true)
+        expect(ssod_trusted_front_validate(SsodTrustedFront(trusted: [], header: "X-Forwarded-For")).is_err()).to_equal(true)
+        expect(ssod_trusted_front_validate(SsodTrustedFront(trusted: ["proxy.local"], header: "X-Forwarded-For")).is_err()).to_equal(true)
+        expect(ssod_trusted_front_validate(SsodTrustedFront(trusted: ["127.0.0.1"], header: "Bad Header")).is_err()).to_equal(true)
+        expect(ssod_trusted_front_validate(SsodTrustedFront(trusted: ["127.0.0.1", "::1"], header: "X-Forwarded-For")).is_ok()).to_equal(true)
+
+    it "accepts exactly one valid literal IPv4 or IPv6 header from a listed front":
+        val cfg = SsodTrustedFront(trusted: ["127.0.0.1", "::1"], header: "X-Forwarded-For")
+        expect(ssod_resolve_peer_v1(cfg, "127.0.0.1:41234", [("x-forwarded-for", "203.0.113.9")]).unwrap()).to_equal("203.0.113.9:0")
+        expect(ssod_resolve_peer_v1(cfg, "[::1]:41234", [("X-Forwarded-For", "2001:db8::42")]).unwrap()).to_equal("[2001:db8::42]:0")
+
+    it "returns error for missing, duplicate, comma-list, malformed, or front-self values":
+        val cfg = SsodTrustedFront(trusted: ["127.0.0.1", "10.0.0.2"], header: "X-Forwarded-For")
+        expect(ssod_resolve_peer_v1(cfg, "127.0.0.1:40000", []).is_err()).to_equal(true)
+        expect(ssod_resolve_peer_v1(cfg, "127.0.0.1:40000", [("X-Forwarded-For", "203.0.113.1"), ("X-Forwarded-For", "203.0.113.2")]).is_err()).to_equal(true)
+        expect(ssod_resolve_peer_v1(cfg, "127.0.0.1:40000", [("X-Forwarded-For", "203.0.113.1, 203.0.113.2")]).is_err()).to_equal(true)
+        expect(ssod_resolve_peer_v1(cfg, "127.0.0.1:40000", [("X-Forwarded-For", "client.example.com")]).is_err()).to_equal(true)
+        expect(ssod_resolve_peer_v1(cfg, "127.0.0.1:40000", [("X-Forwarded-For", "203.0.113.1:8080")]).is_err()).to_equal(true)
+        expect(ssod_resolve_peer_v1(cfg, "127.0.0.1:40000", [("X-Forwarded-For", "127.0.0.1")]).is_err()).to_equal(true)
+        expect(ssod_resolve_peer_v1(cfg, "127.0.0.1:40000", [("X-Forwarded-For", "10.0.0.2")]).is_err()).to_equal(true)
+        expect(ssod_resolve_peer_v1(cfg, "127.0.0.1:40000", [("X-Forwarded-For", "::ffff:127.0.0.1")]).is_err()).to_equal(true)
+
+    it "refuses forwarded header from unlisted socket and passes unlisted socket without header":
+        val cfg = SsodTrustedFront(trusted: ["127.0.0.1"], header: "X-Forwarded-For")
+        expect(ssod_resolve_peer_v1(cfg, "198.51.100.5:40000", [("X-Forwarded-For", "203.0.113.9")]).is_err()).to_equal(true)
+        expect(ssod_resolve_peer_v1(cfg, "198.51.100.5:40000", []).unwrap()).to_equal("198.51.100.5:40000")

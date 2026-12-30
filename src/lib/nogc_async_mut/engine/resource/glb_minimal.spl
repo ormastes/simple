@@ -12,6 +12,10 @@ use std.nogc_async_mut.engine.resource.gltf_types.{GltfMesh, GltfMaterial, GltfS
 val GLB_MAGIC_U32: i64 = 0x46546C67
 val GLB_CHUNK_JSON: i64 = 0x4E4F534A
 val GLB_CHUNK_BIN: i64 = 0x004E4942
+val GLB_MAX_U32: i64 = 0xFFFFFFFF
+val GLB_MAX_MESHES: i64 = 4096
+val GLB_MAX_MATERIALS: i64 = 4096
+val GLB_MAX_NODES: i64 = 16384
 
 class GlbError:
     code: text
@@ -85,7 +89,12 @@ fn build_minimal_glb_bytes(json_str: text, bin_bytes: [u8]) -> [u8]:
         padded_bin.push(0u8)
 
     val has_bin = padded_bin.len() > 0
-    val total_len = 12 + 8 + json_bytes.len() + (if has_bin: 8 + padded_bin.len() else: 0)
+    val bin_chunk_len = if has_bin: 8 + padded_bin.len() else: 0
+    if json_bytes.len() > GLB_MAX_U32 or padded_bin.len() > GLB_MAX_U32:
+        return []
+    val total_len = 12 + 8 + json_bytes.len() + bin_chunk_len
+    if total_len > GLB_MAX_U32:
+        return []
     var out: [u8] = []
     _push_u32_le(out, GLB_MAGIC_U32)
     _push_u32_le(out, 2)
@@ -118,32 +127,56 @@ fn _extract_json_array_section(src: text, key_name: text) -> text:
             return ""
         rest = src.substring(idx_sp + needle_sp.byte_len(), src.byte_len())
     var depth: i64 = 1
+    var in_str = false
+    var escaped = false
     var i: i64 = 0
     while i < rest.byte_len():
         val ch = rest.substring(i, i + 1)
-        if ch == "[":
-            depth = depth + 1
-        elif ch == "]":
-            depth = depth - 1
-            if depth == 0:
-                return rest.substring(0, i)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_str = false
+        else:
+            if ch == "\"":
+                in_str = true
+            elif ch == "[":
+                depth = depth + 1
+            elif ch == "]":
+                depth = depth - 1
+                if depth == 0:
+                    return rest.substring(0, i)
         i = i + 1
-    rest
+    ""
 
 fn _count_objects_in_section(section: text) -> i64:
     if section.trim() == "":
         return 0
     var count: i64 = 0
     var depth: i64 = 0
+    var in_str = false
+    var escaped = false
     var i: i64 = 0
     while i < section.byte_len():
         val ch = section.substring(i, i + 1)
-        if ch == "{{":
-            if depth == 0:
-                count = count + 1
-            depth = depth + 1
-        elif ch == "}}":
-            depth = depth - 1
+        if in_str:
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_str = false
+        else:
+            if ch == "\"":
+                in_str = true
+            elif ch == r"{":
+                if depth == 0:
+                    count = count + 1
+                depth = depth + 1
+            elif ch == r"}" and depth > 0:
+                depth = depth - 1
         i = i + 1
     count
 
@@ -168,12 +201,12 @@ fn parse_glb_minimal(file_path: text, bytes: [u8]) -> Result<GlbImportResult, Gl
     if version != 2:
         return Err(GlbError(code: "GAME-GLB-002", file_path: file_path, node_path: "", message: "unsupported GLB version {version}; expected v2"))
     val total_len = _read_u32_le(bytes, 8)
-    if total_len > bytes.len():
-        return Err(GlbError(code: "GAME-GLB-001", file_path: file_path, node_path: "", message: "declared GLB length {total_len} exceeds file bytes {bytes.len()}"))
+    if total_len < 20 or total_len > bytes.len():
+        return Err(GlbError(code: "GAME-GLB-001", file_path: file_path, node_path: "", message: "declared GLB length {total_len} out of bounds for {bytes.len()} bytes"))
 
     val c0_len = _read_u32_le(bytes, 12)
     val c0_type = _read_u32_le(bytes, 16)
-    if c0_type != GLB_CHUNK_JSON or 20 + c0_len > bytes.len():
+    if c0_type != GLB_CHUNK_JSON or c0_len < 0 or c0_len > total_len - 20:
         return Err(GlbError(code: "GAME-GLB-003", file_path: file_path, node_path: "", message: "missing or truncated GLB JSON chunk"))
     val json_text = _bytes_to_ascii(bytes, 20, 20 + c0_len)
 
@@ -203,13 +236,19 @@ fn parse_glb_minimal(file_path: text, bytes: [u8]) -> Result<GlbImportResult, Gl
         return Err(GlbError(code: "GAME-GLB-005", file_path: file_path, node_path: node_path, message: "GLB subset allows at most 1 rigged skin, found {n_skins}"))
     if n_anims > 1:
         return Err(GlbError(code: "GAME-GLB-005", file_path: file_path, node_path: node_path, message: "GLB subset allows at most 1 animation clip, found {n_anims}"))
+    if n_meshes > GLB_MAX_MESHES:
+        return Err(GlbError(code: "GAME-GLB-006", file_path: file_path, node_path: node_path, message: "mesh count {n_meshes} exceeds limit {GLB_MAX_MESHES}"))
+    if n_mats > GLB_MAX_MATERIALS:
+        return Err(GlbError(code: "GAME-GLB-006", file_path: file_path, node_path: node_path, message: "material count {n_mats} exceeds limit {GLB_MAX_MATERIALS}"))
+    if n_nodes > GLB_MAX_NODES:
+        return Err(GlbError(code: "GAME-GLB-006", file_path: file_path, node_path: node_path, message: "node count {n_nodes} exceeds limit {GLB_MAX_NODES}"))
 
     var bin_len: i64 = 0
     val bin_off = 20 + c0_len
-    if bin_off + 8 <= bytes.len():
+    if bin_off + 8 <= total_len:
         val c1_len = _read_u32_le(bytes, bin_off)
         val c1_type = _read_u32_le(bytes, bin_off + 4)
-        if c1_type == GLB_CHUNK_BIN and bin_off + 8 + c1_len <= bytes.len():
+        if c1_type == GLB_CHUNK_BIN and c1_len >= 0 and c1_len <= total_len - bin_off - 8:
             bin_len = c1_len
 
     var doc = GltfDocument.new(first_node)

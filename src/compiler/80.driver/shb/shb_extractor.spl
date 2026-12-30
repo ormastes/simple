@@ -20,21 +20,30 @@ use compiler.core.ast.{
     decl_get_param_names, decl_get_param_types, decl_get_ret_type,
     decl_get_fields, decl_get_field_types, decl_get_is_async,
     decl_get_is_comptime, decl_get_type_params, decl_get_imports,
-    decl_get_body,
+    decl_get_body, decl_get_is_value_type, decl_get_is_trait,
     DECL_FN, DECL_EXTERN_FN, DECL_STRUCT, DECL_ENUM,
     DECL_CLASS, DECL_USE, DECL_EXPORT, DECL_IMPL
 }
 use compiler.core.types.{reset_all_pools}
 use compiler.core.parser.{parse_module_silent_checked, parser_get_errors}
 use compiler.common.visibility.{effective_visibility}
+use compiler.frontend.flat_ast_bridge.{convert_flat_type}
+use compiler.frontend.parser_types_expr.{parser_type_signature_text_v1}
 use std.common.text_advanced.{split_whitespace}
 use std.nogc_async_mut.io.file_meta.{file_modified_time}
+use std.io_runtime.{time_now_unix_micros}
 
 pub struct ShbPersistResult:
     ok: bool
     source_hash: i64
     interface_hash: i64
     error: text
+
+fn shb_settled_mtime_v1(source_path: text) -> i64:
+    """The file time of the source, or 0 (not recorded: compare by source hash) while it may still get
+    another edit with the same time; file times count whole seconds."""
+    val mtime = file_modified_time(source_path)
+    if mtime >= time_now_unix_micros() / 1_000_000: 0 else: mtime
 
 pub fn parse_extract_write_shb(source: text, source_path: text, shb_path: text) -> ShbPersistResult:
     """Parse source, extract its public SHB interface, and write the .shb file."""
@@ -46,8 +55,7 @@ pub fn parse_extract_write_shb(source: text, source_path: text, shb_path: text) 
         val msg = if errors.len() > 0: errors.join("; ") else: "parse error"
         return ShbPersistResult(ok: false, source_hash: 0, interface_hash: 0, error: msg)
     val iface = shb_extract(source, source_path)
-    val mtime = file_modified_time(source_path)
-    val wrote = shb_write_with_source_mtime(iface, shb_path, mtime)
+    val wrote = shb_write_with_source_mtime(iface, shb_path, shb_settled_mtime_v1(source_path))
     if not wrote:
         return ShbPersistResult(
             ok: false,
@@ -68,8 +76,34 @@ fn shb_extract(source: text, filename: text) -> ShbModuleInterface:
     val src_hash = shb_source_hash(source)
     var iface = shb_module_interface_new(src_hash, 0)
 
-    # Walk all declarations in the arena
+    # First pass: index method declarations owned by impl blocks and traits so
+    # they attach to their owning type/trait instead of leaking as free fns.
     val total = decl_count()
+    var owned_method_ids: {i64: bool} = {}
+    var impl_methods_by_owner: {text: [i64]} = {}
+    var scan = 0
+    while scan < total:
+        val scan_tag = decl_get_tag(scan)
+        if scan_tag == DECL_IMPL:
+            val owner = decl_get_name(scan)
+            val body_ids = decl_get_body(scan)
+            var existing = impl_methods_by_owner.get(owner) ?? []
+            var mi = 0
+            while mi < body_ids.len():
+                val mid = body_ids[mi]
+                owned_method_ids[mid] = true
+                existing.push(mid)
+                mi = mi + 1
+            impl_methods_by_owner[owner] = existing
+        else if scan_tag == DECL_STRUCT and decl_get_is_trait(scan) != 0:
+            val trait_body_ids = decl_get_body(scan)
+            var tmi = 0
+            while tmi < trait_body_ids.len():
+                owned_method_ids[trait_body_ids[tmi]] = true
+                tmi = tmi + 1
+        scan = scan + 1
+
+    # Walk all declarations in the arena
     var i = 0
     while i < total:
         val tag = decl_get_tag(i)
@@ -80,17 +114,26 @@ fn shb_extract(source: text, filename: text) -> ShbModuleInterface:
         val visible = effective_visibility(name, filename, is_pub)
 
         if tag == DECL_FN:
-            if visible:
+            if visible and not owned_method_ids.contains_key(i):
                 iface.functions.push(extract_fn(i))
         else if tag == DECL_EXTERN_FN:
-            if visible:
+            if visible and not owned_method_ids.contains_key(i):
                 iface.functions.push(extract_fn(i))
         else if tag == DECL_STRUCT:
-            if visible:
-                iface.structs.push(extract_struct(i))
+            if decl_get_is_trait(i) != 0:
+                ()
+            else if decl_get_is_value_type(i) == 0:
+                if visible:
+                    val m_ids = impl_methods_by_owner.get(name) ?? []
+                    iface.classes.push(extract_class_with_methods(i, m_ids))
+            else:
+                if visible:
+                    val m_ids = impl_methods_by_owner.get(name) ?? []
+                    iface.structs.push(extract_struct_with_methods(i, m_ids))
         else if tag == DECL_CLASS:
             if visible:
-                iface.classes.push(extract_class(i))
+                val m_ids = impl_methods_by_owner.get(name) ?? []
+                iface.classes.push(extract_class_with_methods(i, m_ids))
         else if tag == DECL_ENUM:
             if visible:
                 iface.enums.push(extract_enum(i))
@@ -99,6 +142,8 @@ fn shb_extract(source: text, filename: text) -> ShbModuleInterface:
         else if tag == DECL_USE:
             extract_dependency(i, iface)
         i = i + 1
+
+    shb_extract_traits(iface, filename)
 
     # Add primitive type layouts
     iface.type_layouts = shb_primitive_layouts()
@@ -110,6 +155,11 @@ fn shb_extract(source: text, filename: text) -> ShbModuleInterface:
     iface
 
 # --- Individual extractors ---
+
+fn shb_type_text_v1(tag: i64) -> text:
+    """A parser type number as text: the interface hash is over these texts, so different types need different ones."""
+    if tag <= 0: return ""
+    parser_type_signature_text_v1(convert_flat_type(tag))
 
 fn extract_fn(decl_idx: i64) -> ShbFnEntry:
     val name = decl_get_name(decl_idx)
@@ -125,7 +175,7 @@ fn extract_fn(decl_idx: i64) -> ShbFnEntry:
     while pi < param_names.len():
         var ptype = ""
         if pi < param_types.len():
-            ptype = param_types[pi] ?? ""
+            ptype = shb_type_text_v1(param_types[pi])
         params.push(ShbParam(name: param_names[pi], type_name: ptype))
         pi = pi + 1
 
@@ -138,11 +188,70 @@ fn extract_fn(decl_idx: i64) -> ShbFnEntry:
     ShbFnEntry(
         name: name,
         params: params,
-        return_type: ret_type,
+        return_type: shb_type_text_v1(ret_type),
         flags: flags
     )
 
+fn shb_strip_method_owner(raw_name: text, owner_name: text) -> text:
+    val prefix = owner_name + "__"
+    if owner_name != "" and raw_name.starts_with(prefix):
+        return raw_name[prefix.len():]
+    raw_name
+
+fn extract_method(decl_idx: i64, owner_name: text) -> ShbMethodRef:
+    val name = shb_strip_method_owner(decl_get_name(decl_idx), owner_name)
+    val param_names = decl_get_param_names(decl_idx)
+    val param_types = decl_get_param_types(decl_idx)
+    val ret_type = decl_get_ret_type(decl_idx)
+    # Class/impl/trait method mode slot: 0=fn, 1=static, 2=me.
+    val mode = decl_get_is_async(decl_idx)
+    val is_comptime = decl_get_is_comptime(decl_idx)
+
+    var params: [ShbParam] = []
+    var pi = 0
+    while pi < param_names.len():
+        val pname = param_names[pi]
+        # Skip synthetic leading receiver (`self` / `me`) on instance methods.
+        if pi == 0 and mode != 1 and (pname == "self" or pname == "me"):
+            pi = pi + 1
+            continue
+        var ptype = ""
+        if pi < param_types.len():
+            ptype = shb_type_text_v1(param_types[pi])
+        params.push(ShbParam(name: pname, type_name: ptype))
+        pi = pi + 1
+
+    var flags = SHB_FLAG_PUB
+    if mode == 1:
+        flags = flags | SHB_FLAG_STATIC
+    else if mode == 2:
+        flags = flags | SHB_FLAG_MUTABLE
+    if is_comptime:
+        flags = flags | SHB_FLAG_COMPTIME
+
+    ShbMethodRef(
+        name: name,
+        params: params,
+        return_type: shb_type_text_v1(ret_type),
+        flags: flags
+    )
+
+fn extract_owner_methods(owner_name: text, method_ids: [i64]) -> [ShbMethodRef]:
+    var methods: [ShbMethodRef] = []
+    var mi = 0
+    while mi < method_ids.len():
+        val mid = method_ids[mi]
+        if mid >= 0 and mid < decl_count() and decl_get_tag(mid) == DECL_FN:
+            val short_name = shb_strip_method_owner(decl_get_name(mid), owner_name)
+            if short_name != "" and not short_name.starts_with("_"):
+                methods.push(extract_method(mid, owner_name))
+        mi = mi + 1
+    methods
+
 fn extract_struct(decl_idx: i64) -> ShbStructEntry:
+    extract_struct_with_methods(decl_idx, [])
+
+fn extract_struct_with_methods(decl_idx: i64, method_ids: [i64]) -> ShbStructEntry:
     val name = decl_get_name(decl_idx)
     val field_names = decl_get_fields(decl_idx)
     val field_types = decl_get_field_types(decl_idx)
@@ -152,7 +261,7 @@ fn extract_struct(decl_idx: i64) -> ShbStructEntry:
     while fi < field_names.len():
         var ftype = ""
         if fi < field_types.len():
-            ftype = field_types[fi] ?? ""
+            ftype = shb_type_text_v1(field_types[fi])
         fields.push(ShbFieldEntry(
             name: field_names[fi],
             type_name: ftype,
@@ -160,9 +269,13 @@ fn extract_struct(decl_idx: i64) -> ShbStructEntry:
         ))
         fi = fi + 1
 
-    ShbStructEntry(name: name, fields: fields, flags: SHB_FLAG_PUB)
+    val methods = extract_owner_methods(name, method_ids)
+    ShbStructEntry(name: name, fields: fields, methods: methods, flags: SHB_FLAG_PUB)
 
 fn extract_class(decl_idx: i64) -> ShbClassEntry:
+    extract_class_with_methods(decl_idx, [])
+
+fn extract_class_with_methods(decl_idx: i64, method_ids: [i64]) -> ShbClassEntry:
     val name = decl_get_name(decl_idx)
     val field_names = decl_get_fields(decl_idx)
     val field_types = decl_get_field_types(decl_idx)
@@ -172,7 +285,7 @@ fn extract_class(decl_idx: i64) -> ShbClassEntry:
     while fi < field_names.len():
         var ftype = ""
         if fi < field_types.len():
-            ftype = field_types[fi] ?? ""
+            ftype = shb_type_text_v1(field_types[fi])
         fields.push(ShbFieldEntry(
             name: field_names[fi],
             type_name: ftype,
@@ -180,7 +293,7 @@ fn extract_class(decl_idx: i64) -> ShbClassEntry:
         ))
         fi = fi + 1
 
-    var methods: [ShbMethodRef] = []
+    val methods = extract_owner_methods(name, method_ids)
 
     ShbClassEntry(
         name: name,
@@ -329,18 +442,18 @@ fn extract_symbol_hashes(source: text) -> {text: text}:
 
     hashes
 
-# --- Trait extraction from impl blocks ---
+# --- Trait extraction ---
 
-fn shb_extract_traits(iface: ShbModuleInterface):
+fn shb_extract_traits(iface: ShbModuleInterface, filename: text):
     val total = decl_count()
     var i = 0
     while i < total:
         val tag = decl_get_tag(i)
-        if tag == DECL_IMPL:
+        if tag == DECL_STRUCT and decl_get_is_trait(i) != 0:
             val name = decl_get_name(i)
             val is_pub = decl_get_is_pub(i)
-            if is_pub:
-                var methods: [text] = []
+            if effective_visibility(name, filename, is_pub):
+                val methods = extract_owner_methods(name, decl_get_body(i))
                 iface.traits.push(ShbTraitEntry(
                     name: name,
                     methods: methods,

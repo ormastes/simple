@@ -10,6 +10,7 @@
  * C-string ABI consumed by the hosted Simple runtime.
  */
 
+#include "runtime_oom_private.h"
 #include "runtime.h"
 #include <limits.h>
 #include <stdint.h>
@@ -22,21 +23,9 @@
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-#include <openssl/core_names.h>
-#include <openssl/params.h>
-#endif
-
-/* These helpers return non-null text and have no error channel, so an
- * allocation failure fails closed instead of handing NULL to Simple text. */
-static char *tls_text_alloc_or_abort(size_t size) {
-    char *result = (char *)malloc(size);
-    if (!result) abort();
-    return result;
-}
 
 const char *rt_byte_char(int64_t value) {
-    char *result = tls_text_alloc_or_abort(2);
+    char *result = (char *)rt_oom_malloc("text", 2);
     result[0] = (char)(unsigned char)(value & 0xff);
     result[1] = '\0';
     return result;
@@ -78,6 +67,18 @@ const char *rt_rsa_decrypt_with_len(const char *ciphertext, int64_t ct_len,
     key_bio = BIO_new_mem_buf(private_key_pem, (int)key_len);
     if (!key_bio) goto done;
     private_key = PEM_read_bio_PrivateKey(key_bio, NULL, NULL, NULL);
+    if (!private_key) {
+        /* Also accept binary PKCS#8 / PKCS#1 DER keys (config.private_key.raw_der). */
+        const unsigned char *der_start = (const unsigned char *)private_key_pem;
+        const unsigned char *der_ptr = der_start;
+        private_key = d2i_AutoPrivateKey(NULL, &der_ptr, (long)key_len);
+        if (private_key &&
+            (der_ptr != der_start + key_len ||
+             EVP_PKEY_base_id(private_key) != EVP_PKEY_RSA)) {
+            EVP_PKEY_free(private_key);
+            private_key = NULL;
+        }
+    }
     if (!private_key) goto done;
 
     context = EVP_PKEY_CTX_new(private_key, NULL);
@@ -85,21 +86,10 @@ const char *rt_rsa_decrypt_with_len(const char *ciphertext, int64_t ct_len,
         EVP_PKEY_CTX_set_rsa_padding(context, RSA_PKCS1_PADDING) <= 0) {
         goto done;
     }
-#if defined(OSSL_ASYM_CIPHER_PARAM_IMPLICIT_REJECTION)
-    {
-        unsigned int implicit_rejection = 0;
-        OSSL_PARAM params[] = {
-            OSSL_PARAM_construct_uint(OSSL_ASYM_CIPHER_PARAM_IMPLICIT_REJECTION,
-                                      &implicit_rejection),
-            OSSL_PARAM_construct_end()
-        };
-        /* OpenSSL 3.2+ defaults to implicit rejection for PKCS#1 v1.5
-         * decryption. That can return synthetic plaintext on bad padding,
-         * which this legacy ABI cannot distinguish from real plaintext. Keep
-         * explicit-error behavior; if the provider cannot honor it, fail. */
-        if (EVP_PKEY_CTX_set_params(context, params) <= 0) goto done;
-    }
-#endif
+    /* Implicit rejection stays on where OpenSSL has it (3.2+ and backports):
+     * bad padding gives a random plaintext of any length, not an error, so the
+     * time does not tell whether the padding was right. The caller must check
+     * the content (usable_pre_master_secret). */
 
     if (EVP_PKEY_decrypt(context, NULL, &plaintext_len,
                          (const unsigned char *)ciphertext,
@@ -108,8 +98,7 @@ const char *rt_rsa_decrypt_with_len(const char *ciphertext, int64_t ct_len,
         goto done;
     }
 
-    plaintext = (unsigned char *)malloc(plaintext_len + 1);
-    if (!plaintext) goto done;
+    plaintext = (unsigned char *)rt_oom_malloc("rsa plaintext", plaintext_len + 1);
     if (EVP_PKEY_decrypt(context, plaintext, &plaintext_len,
                          (const unsigned char *)ciphertext,
                          ciphertext_len) <= 0 ||
@@ -127,8 +116,7 @@ done:
     EVP_PKEY_free(private_key);
     BIO_free(key_bio);
     if (!result) {
-        empty = (char *)malloc(1);
-        if (!empty) return NULL;
+        empty = (char *)rt_oom_malloc("text", 1);
         empty[0] = '\0';
         result = empty;
     }
@@ -138,8 +126,8 @@ done:
 const char *rt_rsa_decrypt(const char *ciphertext,
                            const char *private_key_pem) {
     if (!ciphertext || !private_key_pem) {
-        char *empty = (char *)malloc(1);
-        if (empty) empty[0] = '\0';
+        char *empty = (char *)rt_oom_malloc("text", 1);
+        empty[0] = '\0';
         return empty;
     }
     return rt_rsa_decrypt_with_len(ciphertext, (int64_t)strlen(ciphertext),
@@ -152,13 +140,13 @@ const char *rt_wire_to_hex(const char *wire, int64_t wire_len) {
     size_t length;
 
     if (!wire || wire_len <= 0) {
-        result = tls_text_alloc_or_abort(1);
+        result = (char *)rt_oom_malloc("text", 1);
         result[0] = '\0';
         return result;
     }
     if ((uint64_t)wire_len > (SIZE_MAX - 1) / 2) abort();
     length = (size_t)wire_len;
-    result = tls_text_alloc_or_abort(length * 2 + 1);
+    result = (char *)rt_oom_malloc("text", length * 2 + 1);
     rt__shared_hex_encode_into((const uint8_t *)wire, length, result);
     return result;
 }
@@ -172,7 +160,7 @@ const char *rt_hex_to_wire(const char *hex) {
     hex_len = strlen(hex);
     if ((hex_len & 1u) != 0 || hex_len == SIZE_MAX) goto invalid;
     wire_len = hex_len / 2;
-    result = tls_text_alloc_or_abort(wire_len + 1);
+    result = (char *)rt_oom_malloc("text", wire_len + 1);
     if (rt__shared_hex_decode_into(hex, wire_len, (uint8_t *)result) != 0) {
         free(result);
         goto invalid;
@@ -181,7 +169,7 @@ const char *rt_hex_to_wire(const char *hex) {
     return result;
 
 invalid:
-    result = tls_text_alloc_or_abort(1);
+    result = (char *)rt_oom_malloc("text", 1);
     result[0] = '\0';
     return result;
 }

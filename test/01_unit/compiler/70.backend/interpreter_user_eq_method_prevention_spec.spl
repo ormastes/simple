@@ -1,0 +1,140 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter equality dunder dispatch (`__eq__` and `__ne__`) parity
+
+Prevention spec for `interpreter_ignores_user_eq_method_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_interp(src: text) -> text:
+    val module = parse_full_frontend(src, "own_eq_prev.spl", "own_eq_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("own_eq_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+fn run_modules(named_sources: [(text, text, text)], entry_name: text) -> text:
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for entry in named_sources:
+        modules[entry.0] = parse_full_frontend(entry.2, entry.1, entry.0, log)
+        sources = sources.push(SourceFile(path: entry.1, content: entry.2, module_name: entry.0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var progs: Dict<text, HirModule> = {}
+    for entry in named_sources:
+        var lowering = hirlowering_for_module(entry.0, surfaces)
+        progs[entry.0] = lowering.lower_module(modules[entry.0])
+    val interp = InterpreterBackendImpl.new()
+    match interp.process_verified_module_with_providers(progs[entry_name], progs, true):
+        case Ok(BackendResult.Value(Value.Int(v))): "int:{v}"
+        case Ok(_): "ok"
+        case Err(e): "err:{e.message}"
+
+describe "interpreter_ignores_user_eq_method_2026-12-24 prevention":
+    it "dispatches == and != through __eq__ for both struct and class":
+        val src = """
+struct KeyS:
+    k: i64
+    tag: i64
+    fn __eq__(o: KeyS) -> bool:
+        self.k == o.k
+
+class KeyC:
+    k: i64
+    tag: i64
+    fn __eq__(o: KeyC) -> bool:
+        self.k == o.k
+
+fn main() -> i64:
+    val a = KeyS(k: 7, tag: 1) == KeyS(k: 7, tag: 2)
+    val b = KeyS(k: 7, tag: 1) == KeyS(k: 8, tag: 1)
+    val c = KeyS(k: 7, tag: 1) != KeyS(k: 7, tag: 2)
+    val d = KeyS(k: 7, tag: 1) != KeyS(k: 8, tag: 1)
+    val e = KeyC(k: 7, tag: 1) == KeyC(k: 7, tag: 2)
+    val f = KeyC(k: 7, tag: 1) == KeyC(k: 8, tag: 1)
+    val g = KeyC(k: 7, tag: 1) != KeyC(k: 7, tag: 2)
+    val h = KeyC(k: 7, tag: 1) != KeyC(k: 8, tag: 1)
+    var score = 0
+    if a: score = score + 1
+    if not b: score = score + 10
+    if not c: score = score + 100
+    if d: score = score + 1000
+    if e: score = score + 10000
+    if not f: score = score + 100000
+    if not g: score = score + 1000000
+    if h: score = score + 10000000
+    score
+"""
+        expect(run_hir_interp(src)).to_equal("int:11111111")
+
+    it "prefers explicit __ne__ when defined":
+        val src = """
+class CustomNe:
+    k: i64
+    fn __eq__(o: CustomNe) -> bool:
+        false
+    fn __ne__(o: CustomNe) -> bool:
+        self.k == o.k
+
+fn main() -> i64:
+    if CustomNe(k: 3) != CustomNe(k: 3): 1 else: 0
+"""
+        expect(run_hir_interp(src)).to_equal("int:1")
+
+    it "keeps nil/Option absence checks without calling __eq__ on absent values":
+        val src = """
+class Checked:
+    k: i64
+    fn __eq__(o: Checked) -> bool:
+        self.k == o.k
+
+fn maybe(flag: bool) -> Checked?:
+    if flag: Some(Checked(k: 1)) else: None
+
+fn main() -> i64:
+    val present = maybe(true)
+    val absent = maybe(false)
+    val p_ok = present != None
+    val a_ok = absent == None
+    (if p_ok: 10 else: 0) + (if a_ok: 1 else: 0)
+"""
+        expect(run_hir_interp(src)).to_equal("int:11")
+
+    it "preserves default structural equality for structs without __eq__":
+        val src = """
+struct Plain:
+    a: i64
+    b: i64
+
+fn main() -> i64:
+    val eq1 = Plain(a: 1, b: 2) == Plain(a: 1, b: 2)
+    val eq2 = Plain(a: 1, b: 2) == Plain(a: 1, b: 3)
+    (if eq1: 10 else: 0) + (if not eq2: 1 else: 0)
+"""
+        expect(run_hir_interp(src)).to_equal("int:11")
+
+    it "dispatches __eq__ to the defining module for same-named classes":
+        val mod_a = "class Tag:\n    k: i64\n    n: i64\n    fn __eq__(o: Tag) -> bool:\n        self.k == o.k\nfn make_a(k: i64, n: i64) -> Tag:\n    Tag(k: k, n: n)\n"
+        val mod_main = "use mod_a.\{make_a}\nclass Tag:\n    k: i64\n    n: i64\n    fn __eq__(o: Tag) -> bool:\n        self.n == o.n\nfn main() -> i64:\n    val foreign_eq = make_a(1, 5) == make_a(1, 6)\n    val local_eq = Tag(k: 1, n: 5) == Tag(k: 2, n: 5)\n    (if foreign_eq: 10 else: 0) + (if local_eq: 1 else: 0)\n"
+        val res = run_modules([
+            ("mod_a", "mod_a.spl", mod_a),
+            ("main", "main.spl", mod_main)
+        ], "main")
+        expect(res).to_equal("int:11")

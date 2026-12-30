@@ -6,7 +6,9 @@ use std.spec.step
 
 use std.spec
 use std.spec.step
+use std.nogc_async_mut.concurrent.multicore_green.{multicore_green_spawn}
 use std.nogc_async_mut.parent_commit_owner.{
+    ParentCommitOwnerV1,
     parent_commit_candidate_v1,
     parent_commit_owner_v1,
     parent_commit_owner_v1_with_application_root
@@ -17,7 +19,7 @@ use std.common.structural.parallel_commit.commit_contracts.{
     ParallelResultKind,
     result_envelope_v1
 }
-use std.common.structural.parallel_commit.commit_engine.{parallel_commit_state_v1}
+use std.common.structural.parallel_commit.commit_engine.{ParallelCommitStateV1, parallel_commit_state_v1}
 use std.common.structural.transfer.transfer_contracts.{
     ParallelExecutionDomain,
     ParallelTransferMode,
@@ -86,6 +88,26 @@ describe "ParentCommitOwnerV1 serialized publication":
             assert_equal(snapshot.snapshot_token, 401)
         else:
             assert_false(true)
+
+    it "commits joined child tasks as doc/07_guide/language/parallel_apps.md shows":
+        val owner = ParentCommitOwnerV1.create(
+            ParallelCommitStateV1(revision: 1, snapshot_token: 100),
+            ParallelCommitOrder.TaskIdThenSequence, ParallelConflictPolicy.Reject)
+        val first = multicore_green_spawn(\: 55)
+        val second = multicore_green_spawn(\: 210)
+        val done = owner.commit([
+            result_envelope_v1(1, 2, 0, 12, ParallelResultKind.Patch, second.join(), "task-2"),
+            result_envelope_v1(1, 1, 0, 11, ParallelResultKind.Patch, first.join(), "task-1")
+        ], 101)
+        assert_true(done.receipt.ok)
+        assert_equal(done.state.revision, 2)
+        assert_equal(done.receipt.ordered_payload_tokens, [55, 210])
+        val same_region = owner.commit([
+            result_envelope_v1(2, 3, 0, 13, ParallelResultKind.Patch, 7, "task-3"),
+            result_envelope_v1(2, 4, 0, 13, ParallelResultKind.Patch, 8, "task-4")
+        ], 102)
+        assert_false(same_region.receipt.ok)
+        assert_equal(same_region.state.revision, 2)
 
     it "requires a non-parent child boundary before it commits a result":
         # @req REQ-SSPEC-UNIT

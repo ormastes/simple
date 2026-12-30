@@ -1,0 +1,140 @@
+"""
+## Purpose and audience
+Regression reproducer for `seed_param_struct_escape_shares_array_buffer_2026-12-16`.
+Verifies that escaping by-value value-struct parameters isolate caller and
+sibling array buffers on every escape path (`f_id`, `f_ret`, `f_tup`,
+`me set_direct`, global slot `put`/`wrap_put`, repeated returned array literal
+`pair(x) -> [x, x]`, duplicate escaping call args `mk2(x, x)`), while the
+`lex_next_with_scalar_reads` shape preserves exact scalar-read results.
+"""
+# @bug seed_param_struct_escape_shares_array_buffer_2026-12-16
+# @req REQ-COMPILER-MIR
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/tests/value_struct_param_escape_copy.rs
+
+use std.spec.{describe, it, expect, step}
+
+struct ReproLx:
+    chars: [text]
+    pos: i64
+    kind: i64
+    cur_start: i64
+    cur_text: text
+
+struct ReproHolder:
+    lx: ReproLx
+
+struct ReproV:
+    data: [i64]
+
+var repro_g_slot: [ReproLx] = []
+var repro_scalar_sink: [i64] = [0]
+
+fn repro_f_id(l: ReproLx) -> ReproLx:
+    l
+
+fn repro_f_ret(l: ReproLx) -> ReproLx:
+    return l
+
+fn repro_f_tup(l: ReproLx) -> (ReproLx, i64):
+    (l, 1)
+
+impl ReproHolder:
+    me set_direct(l: ReproLx):
+        self.lx = l
+
+fn repro_put(l: ReproLx):
+    repro_g_slot[0] = l
+
+fn repro_wrap_put(l: ReproLx):
+    repro_put(l)
+
+fn repro_mk2(a: ReproLx, b: ReproLx) -> (ReproLx, ReproLx):
+    (a, b)
+
+fn repro_pair(x: ReproV) -> [ReproV]:
+    [x, x]
+
+fn repro_save_scalars(l: ReproLx):
+    repro_scalar_sink[0] = l.pos + l.kind + l.cur_start
+
+fn repro_lex_next_with_scalar_reads() -> i64:
+    var loaded: ReproLx = repro_g_slot[0]
+    loaded.pos = loaded.pos + 1
+    loaded.kind = 7
+    repro_put(loaded)
+    repro_save_scalars(loaded)
+    val p = loaded.pos
+    val s = loaded.cur_start
+    val t = loaded.cur_text
+    if t == "ok":
+        return p + s + loaded.kind
+    p + loaded.kind
+
+describe "Escaping by-value struct parameter array isolation repro":
+    it "isolates caller array buffers for f_id, f_ret, f_tup, and set_direct":
+        step("Mutate array field of value returned bare via f_id")
+        val a1 = ReproLx(chars: ["a", "b", "c"], pos: 1, kind: 1, cur_start: 0, cur_text: "ok")
+        var m1 = repro_f_id(a1)
+        m1.chars.push("z")
+        expect(a1.chars.len() * 10 + m1.chars.len()).to_equal(34)
+
+        step("Mutate array field of value returned via explicit return in f_ret")
+        val a2 = ReproLx(chars: ["a", "b", "c"], pos: 1, kind: 1, cur_start: 0, cur_text: "ok")
+        var m2 = repro_f_ret(a2)
+        m2.chars.push("z")
+        expect(a2.chars.len() * 10 + m2.chars.len()).to_equal(34)
+
+        step("Mutate array field of value returned inside tuple via f_tup")
+        val a3 = ReproLx(chars: ["a", "b", "c"], pos: 1, kind: 1, cur_start: 0, cur_text: "ok")
+        val p = repro_f_tup(a3)
+        var q = p.0
+        q.chars.push("z")
+        expect(a3.chars.len() * 10 + q.chars.len()).to_equal(34)
+
+        step("Mutate array field stored into receiver field via set_direct")
+        val a4 = ReproLx(chars: ["a", "b", "c"], pos: 1, kind: 1, cur_start: 0, cur_text: "ok")
+        var h = ReproHolder(lx: ReproLx(chars: [], pos: 0, kind: 0, cur_start: 0, cur_text: ""))
+        h.set_direct(a4)
+        h.lx.chars.push("z")
+        expect(a4.chars.len() * 10 + h.lx.chars.len()).to_equal(34)
+
+    it "isolates caller array buffers for direct and transitive global slot stores":
+        step("Direct global slot store put(a)")
+        repro_g_slot = [ReproLx(chars: [], pos: 0, kind: 0, cur_start: 0, cur_text: "")]
+        val a1 = ReproLx(chars: ["a", "b", "c"], pos: 1, kind: 1, cur_start: 0, cur_text: "ok")
+        repro_put(a1)
+        var popped1: ReproLx = repro_g_slot[0]
+        popped1.chars.push("z")
+        expect(a1.chars.len() * 10 + popped1.chars.len()).to_equal(34)
+
+        step("Transitive global slot store wrap_put(a)")
+        repro_g_slot = [ReproLx(chars: [], pos: 0, kind: 0, cur_start: 0, cur_text: "")]
+        val a2 = ReproLx(chars: ["a", "b", "c"], pos: 1, kind: 1, cur_start: 0, cur_text: "ok")
+        repro_wrap_put(a2)
+        var popped2: ReproLx = repro_g_slot[0]
+        popped2.chars.push("z")
+        expect(a2.chars.len() * 10 + popped2.chars.len()).to_equal(34)
+
+    it "isolates caller and sibling buffers for pair([x, x]) and mk2(x, x)":
+        step("Repeated returned array literal pair(v)")
+        val v = ReproV(data: [101])
+        var r = repro_pair(v)
+        r[0].data[0] = 909
+        expect(v.data[0] * 1000000 + r[1].data[0] * 1000 + r[0].data[0]).to_equal(101101909)
+
+        step("Duplicate escaping arguments mk2(x, x)")
+        val x = ReproLx(chars: ["a", "b", "c"], pos: 1, kind: 1, cur_start: 0, cur_text: "ok")
+        val res = repro_mk2(x, x)
+        var r0 = res.0
+        var r1 = res.1
+        r0.chars.push("z")
+        expect(x.chars.len() * 100 + r1.chars.len() * 10 + r0.chars.len()).to_equal(334)
+
+    it "preserves exact scalar read semantics in lex_next_with_scalar_reads shape":
+        step("Store updated lexer struct then read scalar fields only")
+        repro_g_slot = [ReproLx(chars: ["a", "b"], pos: 2, kind: 0, cur_start: 4, cur_text: "ok")]
+        repro_scalar_sink = [0]
+        val ret = repro_lex_next_with_scalar_reads()
+        expect(ret * 10 + repro_scalar_sink[0]).to_equal(154)

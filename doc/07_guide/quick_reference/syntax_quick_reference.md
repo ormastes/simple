@@ -131,6 +131,24 @@ Precedence: `@source_mode(...)` in the file header, then `--source-mode`, then
 examples are compiled mode. None of this is enforced in default builds yet
 (the arm rule lands with plan stage S1); see the design doc §3.2, §6 and §12.
 
+**One function per name.** A module has one top-level function per name,
+whatever the parameters: there are no overloads. Use a default parameter, a
+second name or a generic instead. Both the self-hosted compiler and the seed
+refuse a second top-level function of the same name by default and name both
+places (`file:line` / line numbers); `SIMPLE_DUPLICATE_FUNCTION_CHECK=warning`
+warns instead and `off` suppresses the check. `@when` / `@cfg` variants, a
+forward declaration and an `extern fn` beside a definition are fine.
+
+**One name from two star imports.** When `use a.*` and `use b.*` both define a
+name, the file may import both, but has to say which one it means as soon as it
+uses the name: `use b.{pick}`. The self-hosted compiler refuses unfrozen uses
+with `E-HIR-IMPORT-NAME-002` (and warns with `W-HIR-IMPORT-NAME-002` on frozen
+legacy paths). The core interpreter and `simple lint` (`star_import_ambiguity`)
+warn with `W-HIR-IMPORT-NAME-002`, and `SIMPLE_DUPLICATE_FUNCTION_CHECK=error`
+refuses the call in the core interpreter. The seed refuses such a call. An own
+definition or a named import decides, `pub` wins over a name without it, and
+one definition by two routes is fine.
+
 ---
 
 ## Ownership Capabilities (`iso`/`mut`)
@@ -146,6 +164,22 @@ rules.
 val x: iso i64 = 5   # isolated / move-only capability
 val y: mut i64 = 5   # mutable-borrow capability
 ```
+
+A `mut` parameter is the caller's place: `r.n = 9` and `r.push(9)` arrive there,
+and so does `r = ...` for a list, a dictionary or a struct. For any other type
+(text, numbers, a class) compiled code changes only the parameter: that is the
+warning `W-MUT-PARAM-REPLACE` (the first 10 places are printed,
+`SIMPLE_MIR_VERIFY_WARNING_CAP=<n>` more); return the value and assign it at the
+call. Only `r: mut i64` (also `f64`, `bool`, `char`) hands the new value back.
+`val old = r` before `r = ...` keeps the old list or struct, but shares a
+dictionary, which is the same warning if `old` is read later. A record that can
+contain itself (`struct Node: kids: [Node]`) is replaced only by a value that
+surely does not hold the parameter: literals, constructors, and the parameter's
+own fields and elements. Anything else is the error `E-MUT-PARAM-SELF`.
+
+Assigning to a `&mut` parameter replaces the caller's value, for every type. The
+self-hosted compiler does not do that for every type yet; until then its warning
+`W-MUT-PARAM-REPLACE` names the places where the value is lost.
 
 After transferring an isolated value, read it through its new owner.
 
@@ -192,41 +226,48 @@ invalid-sentinel check and a consuming `close()` guarding against double-close.
 
 ## Type & Function Aliases
 
-Create alternative names for existing types and functions. Useful for:
+Create alternative names for existing types, classes/structs/enums, and functions. Useful for:
 - **API evolution** (keep old names while transitioning)
 - **Convenience** (shorter names for frequently-used items)
 - **Compatibility** (platform-specific naming)
 
 ### Function Alias
 
-**Status:** ⚠️ **Parser structure exists, runtime implementation incomplete**
-
 ```text
-# Syntax (not yet working in runtime):
+# Top-level function alias
 fn println = print
-fn each = iter
+fn sum = add
+fn total = sum                # Chained alias
 
-# Current workaround (use delegation):
-fn println(msg):
-    print(msg)
+# With visibility
+pub fn public_add = add
+
+# Method alias inside a class or impl block
+impl List:
+    fn each = iter
+    fn for_each = each
 ```
+
+Function aliases work with normal calls, chained aliases, generic functions, default/named arguments, callbacks/function values, builtins (`print`, `eprint`, `len`, etc.), and cross-module `pub fn` exports. The target must be a simple identifier (import functions from other modules with `use mod.{name}` before aliasing them). Self-referential or cyclic aliases (`fn a = b; fn b = a`) and unresolved targets produce compile-time errors.
 
 ### Type Alias
 
 ```text
 # Simple type alias (using 'type' keyword)
 type Point2D = Point
-type StringList = List<text>
+type StringList = [text]
 type ErrorCode = i64
 
 # Generic type aliases
 type IntList = List<i64>
-type StringMap<V> = Map<text, V>
+type StringMap<V> = Dict<text, V>
 
 # Complex type aliases
 type Result<T> = Option<T>
 type Handler = fn(Event) -> ()
 ```
+
+Type aliases can be used in type annotations, struct/class fields, function signatures, constructors (`Point2D(x: 1, y: 2)`), static method receivers (`Point2D.origin()`), and enum variant access (`MyColor.Red`).
 
 **Generic type arg parsing** — calling static methods on a fully-instantiated
 generic type (`Map<text, i64>.new()`) now parses correctly in interpreter mode
@@ -241,10 +282,10 @@ val v = Vec<Point>.with_capacity(16)
 
 ### Class Alias
 
-**Note:** `alias` creates an alternative **name** for an existing class. It is not inheritance. See [Not Part of Simple's Design](#not-part-of-simples-design) for the supported alternatives.
+**Note:** `alias` creates an alternative **name** for an existing class/struct/enum. It is not inheritance. See [Not Part of Simple's Design](#not-part-of-simples-design) for the supported alternatives.
 
 ```text
-# Class/struct alias (using 'alias' keyword)
+# Class/struct/enum alias (using 'alias' keyword)
 alias Optional = Option
 alias Vec = Vector
 
@@ -253,7 +294,10 @@ pub alias PublicPoint = InternalPoint
 
 # Generic class alias
 alias IntSet = Set<i64>
+alias StringMap<V> = Dict<text, V>
 ```
+
+Class aliases work in type annotations (including applying type arguments to bare generic aliases such as `Optional<i64>`), constructors (`PublicPoint(x: 1, y: 2)`), static method receivers (`PublicPoint.new(...)`), and cross-module `pub alias` exports.
 
 ### Deprecation Pattern
 
@@ -264,10 +308,13 @@ fn old_func = implementation
 
 fn new_func = old_func  # Non-deprecated alias
 
-# Usage generates warning: "old_func is deprecated. Use new_func instead"
+@deprecated("Use Point2D instead")
+alias OldPoint = Point
+
+# Usage emits a deprecation warning with the configured message
 ```
 
-**Note:** Aliases are resolved at compile-time to their targets. No runtime overhead.
+**Note:** Aliases are resolved at compile-time to their targets. Cyclic aliases and missing targets are rejected at compile-time.
 
 ---
 
@@ -406,6 +453,18 @@ are never collapsed.
 
 ### Raw Strings (No Interpolation)
 
+In this interpreter example, the raw string keeps the braces and variable name
+literal. [String interpolation SSpec](../../../test/01_unit/compiler/interpreter/string_interpolation_spec.spl)
+
+```sdoctest:tag=example-raw-string-no-interpolation
+>>> val value = 7
+>>> val raw = r"{value}"
+>>> print raw
+{value}
+```
+
+These excerpts show literal backslashes and multiline forms.
+
 ```text
 # Raw text is r"..." (single quotes are char-only, see Text Indexing and ADR-005)
 val regex = r"[a-z]+\d{2,3}"        # No escaping needed
@@ -420,12 +479,25 @@ val raw_template = r"""C:\temp\{name}"""
 
 ### Typed String Literals
 
-```text
-val config = "/etc/config.json"_file
-val server = "192.168.1.1"_ip
-val api = "https://api.example.com"_http
-val endpoint = "127.0.0.1:8080"_sock
-val pattern = "[a-z]+"_re           # Regex
+The checked text pilot registers `_ip`, `_ipv4`, `_ipv6`, and `_file`. Other
+text suffixes require registration.
+
+This interpreter example reads the first and last octets of an IPv4 address.
+[Checked text literal SSpec](../../../test/03_system/language/policy/checked_text_literals_spec.spl)
+
+```sdoctest:tag=example-checked-ipv4-literal
+>>> val address = "10.0.0.1"_ipv4
+>>> print address.octets[0]
+10
+>>> print address.octets[3]
+1
+```
+
+This interpreter example inspects the path text stored by a `_file` literal.
+
+```simple:tag=example-checked-file-literal
+val icon = "nonexistent/../assets/icon.png"_file
+assert(icon.path == "nonexistent/../assets/icon.png")
 ```
 
 ### Lazy System Path Templates
@@ -505,6 +577,24 @@ unit Byte: i64 in 0..256                         #     exclusive upper bound
 unit Even: i64 where self % 2 == 0               #     non-range predicate
 ```
 
+Operators work on the field, equally in the interpreter and in native code. A
+`newtype` keeps `*` and `/` of two values as a value of its own type.
+
+| operands | operators | result |
+|---|---|---|
+| same unit | `+` `-` | that unit |
+| same unit | `==` `!=` `<` `<=` `>` `>=` | bool, by the field |
+| two units | `*` `/` | the declared derived unit, else the plain number |
+| unit and number | `u * n`, `n * u`, `u / n` | that unit |
+| unit and a number, bool, text or another unit | `==` `!=` | `false` and `true`, whatever the fields hold; counted as `W-UNIT-EQ-MIXED` in compiled code, later an error: compare `.value` |
+| anything else (`u + n`, `u < n`, `u % u`, `n / u`) | | refused; use `.value` |
+
+An operator that the type declares for the kind of operand comes first. Only a
+type declared as `unit` or `newtype` has these; a `struct` whose one field is
+`value` has none.
+
+A quotient of two integers must be exact: 7 / 2 stops with SPL-UNIT-002.
+
 Both forms register ONE `where` predicate (the range form is rewritten to
 `lo <= self and self <= hi`) through the refinement registry.
 
@@ -531,7 +621,13 @@ annotation comment of the SFFI scanner is a deprecated alias of `in lo..=hi`.
 val nums = [1, 2, 3, 4, 5]
 val empty: [i64] = []
 val mixed = [1, "two", 3.0]         # Interpreter mode
+val more = nums + [6]               # a new list, nums stays as it is
 ```
+
+`xs = xs + [v]` and `xs += [v]` make a new list, so anyone else who holds the
+old list does not see the change. A loop that also passes `xs` on, or that adds
+to a list of the module, copies the whole list every round; if nobody else uses
+the old list, `xs.push(v)` avoids that.
 
 ### Dictionaries
 
@@ -542,8 +638,18 @@ val scores: {text: i64} = {}
 
 ### Sets
 
-```text
-val unique = {1, 2, 3}
+A set literal starts with `s{` and keeps one copy of each distinct value.
+This interpreter example checks the resulting size and membership.
+
+```sdoctest:tag=example-set-literal-membership
+>>> use std.nogc_sync_mut.src.set.{Set}
+>>> val unique = s{1, 2, 2, 3}
+>>> print unique.len()
+3
+>>> print unique.contains(2)
+true
+>>> print unique.contains(4)
+false
 ```
 
 ### Spread Operator
@@ -817,11 +923,37 @@ user?.address?.city
 user?.profile?.settings?.theme
 
 # Safe method calls
-result?.process()?.validate()
+session?.user()?.display_name()
 
 # Safe indexing
 data?.items?[0]
 ```
+
+#### `?.` on a `Result`
+
+The type of the receiver selects the meaning of `?.`:
+
+| Receiver | `recv?.member` |
+|---|---|
+| `T?` | safe navigation: the member of the value, or nil when it is absent |
+| `Result<T, E>` | `(recv?).member`: an `Err` returns from the enclosing function, an `Ok` is opened |
+| type not known at compile time (`Any`, a type parameter) | decided by the value at run time: an `Err` returns, an `Ok` or `Some` is opened, nil gives nil |
+
+```text
+fn size_of(path: text) -> Result<i64, text>:
+    Ok(load(path)?.size)            # same as (load(path)?).size
+
+fn owner_name(path: text) -> Result<text, text>:
+    Ok(load(path)?.owner()?.name)   # each Result in the chain can return its Err
+```
+
+`??` after such a chain does not catch the `Err`: it has returned already. Use
+`match`, or `load(path).ok?.size ?? 0`, to continue after an `Err`. In a function
+whose return type has no `Err`, `recv?.member` does what `(recv?).member` does.
+A declared `Result<T, E>?` is an optional: `?.` navigates to the `Result`, so
+`slot?.is_err()` is the test, and `slot?.size` is not a member of the value.
+In a chain that starts with an optional, a missing value gives nil and an `Err`
+from a later member returns: `find(id)?.load()?.size`.
 
 ### Null Coalescing (`??`)
 
@@ -850,10 +982,45 @@ Ada
 Anonymous
 ```
 
+A cast binds before `??`: `a as T ?? b` is `(a as T) ?? b` for every type form.
+A cast type therefore cannot end in `??`: `x as T??` is not a cast to a double
+optional. A type annotation keeps `T??`.
+
+### Nested Optional Access
+
+The interpreter example checks a complete chain, an absent intermediate
+field, and an absent receiver. Execution on the admitted release candidate is
+pending. [Safe navigation SSpec](../../../test/01_unit/compiler/hir/optional_chain_desugar_spec.spl)
+
+```simple:tag=example-optional-chain-short-circuit
+class OcBox:
+    v: i64
+    next: OcBox?
+
+val tail = OcBox(v: 3, next: nil)
+val head: OcBox? = Some(OcBox(v: 1, next: Some(tail)))
+val lone: OcBox? = Some(OcBox(v: 5, next: nil))
+val missing: OcBox? = nil
+
+assert((head?.next?.v ?? -1) == 3)
+assert((lone?.next?.v ?? -1) == -1)
+assert((missing?.next?.v ?? -1) == -1)
+```
+
+This excerpt illustrates a fallback across application fields.
+
 ```text
 # Try the profile first, then the account name, then a fallback.
 val display = user?.profile?.display_name ?? user?.name ?? "Anonymous"
 ```
+
+### `pop`, `first`, `last` and `get` on an Array
+
+They return `T?`. `val x = a.pop()` is `T?` when a test form (`??`, `.?`,
+`is_some`, `is_none`, `unwrap`, `if val`, `match Some`/`None`, `== nil`) names
+`x` anywhere in its scope, closures included; otherwise `x` is a `T`, and an
+empty array stops the program there with `pop on empty array`. An annotation
+always wins.
 
 ### Optional Equality — `T? == T` Is a Type Error (2026-12-09)
 
@@ -881,6 +1048,24 @@ is never equal to either literal. See the next section. The other side must
 be a bool: `x.? == 3`, `x.? == name` (`name: text`) and
 `expect(x.?).to_equal(3)` are E1003 too, because `.?` on a `T?` passes the
 Optional through.
+
+**A match arm is different.** An operator compares two values of one type; a
+pattern asks "is it present and this". So a literal, a range or a variant of `T`
+is a valid arm on a `T?`: it takes the present, equal value and never nil.
+`case nil` and `case None` take the empty value and `_` the rest. When `T` has
+its own `None` variant, a bare `case None` takes the empty value and also a
+present `Own.None`; `case Own.None` takes only the variant; `case Some(x)` never
+takes a present `Own.None`.
+`match xs.last().?`, `xs.first().?` and `d.get(k).?` take the type of the list or
+the dictionary. Over a list of `T?` the subject stays `T?`, as in
+`val v = xs.last().?`: an absent element and an empty list are the same there.
+
+```text
+match color:                  # color: Color?
+    case Red: "red"
+    case nil: "no color"
+    case _: "another color"
+```
 
 ### Existence Check (`.?`) — Returns `T?`
 
@@ -930,6 +1115,17 @@ if val name = input.?:
 # Nil coalescing — one-liner defaults
 val host = config_host.? ?? env_host.? ?? "localhost"
 
+# In a place declared bool (also a `-> bool` result) it asks whether the value is
+# present, also as an arm
+val found: bool = if ready: num.? else: false    # Some(0) and Some(false) give true
+# (an empty list or dict is absent for `.?`, also inside Some)
+# Without a declared type `T?` beside bool is E-OPT-BOOL-JOIN: declare the place
+# bool or write `.is_some()`. `bool?` beside bool is a `bool?`, with a warning.
+# Beside `nil` the value is a `T?`: `val x = if ready: 3 else: nil` is an `i64?`.
+# The robust and critical profiles want that type written (E-OPT-JOIN).
+# Beside another type (`i64?` beside 0.5, `i32?` beside an i64) it is E-OPT-JOIN in
+# every profile: declare the type of the place. A number literal that fits is fine.
+
 # Still works in boolean context (truthiness of T?)
 if str.?:                     # truthy if non-None, non-empty
     use(str)
@@ -964,6 +1160,8 @@ val query = user_input.presence_trimmed ?? "default search"
 For a Result, use `if val value = result.ok.?:` or match `Ok` / `Err`
 explicitly. A bare `if val value = result:` or `while val value = result:`
 is an error; it does not select the Ok payload or bind the whole Result.
+`result ?? d` drops the error value; write `result.ok ?? d`
+(`[W-RESULT-COALESCE]`, a warning now, later an error).
 
 ```text
 # Result.ok returns Option, Result.err returns Option
@@ -1091,17 +1289,35 @@ Functions may not return repeated same-type anonymous tuple fields such as
 
 ### Default Parameters
 
-```text
-fn connect(host: text, port: i64 = 8080, timeout: i64 = 30):
-    # port defaults to 8080, timeout to 30
-    ...
+In this interpreter example, instance and static methods use the declared
+default when the caller omits the argument. An explicit argument supplies its
+own value. [Default parameter SSpec](../../../test/01_unit/compiler/default_param_method_call_forms_spec.spl)
+
+```sdoctest:tag=example-default-method-parameters
+>>> class DefaultParamCallForms:
+...     fn instance_i64(self, value: i64 = 41) -> i64: value
+...     static fn static_i64(value: i64 = 41) -> i64: value
+>>> val probe = DefaultParamCallForms()
+>>> print probe.instance_i64()
+41
+>>> print probe.instance_i64(73)
+73
+>>> print DefaultParamCallForms.static_i64()
+41
+>>> print DefaultParamCallForms.static_i64(73)
+73
 ```
 
 ### Named Arguments
 
-```text
-connect("localhost", port: 3000)
-connect(host: "example.com", timeout: 60, port: 443)
+In this interpreter example, `machine:` selects the second parameter and leaves
+the first at its default. [Named argument SSpec](../../../test/01_unit/compiler/interpreter/named_arg_skip_default_spec.spl)
+
+```sdoctest:tag=example-named-argument-skips-default
+>>> fn mk(arch: text = "x86", machine: text = "virt") -> text:
+...     arch + "/" + machine
+>>> print mk(machine: "q35")
+x86/q35
 ```
 
 ### Variadic Parameters
@@ -1174,6 +1390,17 @@ _.items.any(_ > 3)                   # outer: \__p0: __p0.items.any(INNER)
                                      # inner: \__p0: __p0 > 3
 ```
 
+A bare `_` or `_1` argument belongs to the call around it, and without one to
+the `val` or `var`; an expression with a placeholder is a callback at its own
+argument. Parameter types never decide. `apply(_1, 4)` passes no callback:
+write `apply(\x: x, 4)`.
+
+```text
+show(dbl(_1), 5)                     # show(\__p0: dbl(__p0), 5)
+show(dbl(_1 + 1), 5)                 # show(dbl(\__p0: __p0 + 1), 5)
+val f = _1 * 2                       # val f = \__p0: __p0 * 2
+```
+
 ### Method Reference
 
 ```text
@@ -1204,6 +1431,10 @@ val inc = partial1(add, 1)           # partial1(f, a) → \b: f(a, b)
 `x` is a plain `i64`/`text`/`bool`/`f64`/`char` is `error[SPL-PAT-001]`
 ("pattern `Some(_)` expects Option<T>, found i64"). Bind the value directly
 (`val j = x`) or drop the pattern; use `T?` + `if val j = x:` when absence is real.
+The same holds for `if val x = e` and `while val x = e` on a plain value
+(`warning[SPL-PAT-001]`, later an error).
+`if val x = a and b:` is refused: the value would be the truth value `a and b`.
+Write `if val x = a:` and test `b` inside.
 `text.index_of` returns `i64` (`-1` on miss), not an Option.
 
 ### Basic Match
@@ -1254,6 +1485,28 @@ only under the `critical` profile (`doc/07_guide/language/strictness_tiers.md`);
 see `doc/08_tracking/bug/match_statement_no_arm_silent_noop_2026-11-14.md`.
 
 ### Pattern Guards
+
+When a guard is false, matching continues to the next arm. This interpreter
+example checks the first arm, fallthrough to the second arm, and the default
+arm. Execution on the admitted release candidate is pending.
+[Pattern guard SSpec](../../../test/03_system/feature/usage/guard_clause_spec.spl)
+
+```simple:tag=example-pattern-guard-fallthrough
+fn classify(x: i64) -> text:
+    match x:
+        case n if n > 10:
+            "large"
+        case n if n > 0:
+            "small"
+        case _:
+            "non-positive"
+
+assert(classify(15) == "large")
+assert(classify(5) == "small")
+assert(classify(-5) == "non-positive")
+```
+
+These excerpts show the two spellings for a guarded match.
 
 ```text
 # Preferred: | -> with guards
@@ -1320,6 +1573,21 @@ val {name, age} = person
 ---
 
 ## Control Flow
+
+### A `{` After a Name in a Condition (2026-12-26)
+
+In the condition of `if`, `elif`, `while` and `if val`, a `{` after a name does
+not open a struct literal; it opens the branch (`if flag { ... }`). To compare
+with a brace literal there, put it in parentheses:
+
+```text
+if p == (Pt { x: 1 }):
+    ...
+```
+
+Inside `( )`, `[ ]`, call arguments, an index and a dict literal the literal
+reads as everywhere else. The seed has the same rule; the parenthesised form
+above was run on the seed interpreter only.
 
 ### If/Else
 
@@ -1392,6 +1660,11 @@ loop:
 ```
 
 ### With Statement (Context Managers)
+
+These excerpts illustrate the proposed context-manager syntax. The
+[context-manager SSpec](../../../test/03_system/feature/features/with_statement_basic_spec.spl)
+is marked in development, so automatic cleanup through `with` has no
+qualified execution mode in this reference.
 
 ```text
 with File.open("data.txt") as f:
@@ -1516,10 +1789,26 @@ data->normalize()               # data = data.normalize()
 data->filter(min: 0)->sort()    # Chainable
 
 # Optional operators
-x?.y        # Safe navigation
+x?.y        # Safe navigation; (x?).y when x is a Result
 x ?? y      # Null coalescing
 x.?         # Existence check (is present/non-empty)
 ```
+
+`??` is weaker than arithmetic, bit operators and ranges, and stronger than
+comparisons, shifts, `in`, `is`, `and`, `or` and `|>`. It is right-associative:
+
+```text
+a ?? b == c     # (a ?? b) == c
+a ?? b and c    # (a ?? b) and c
+a ?? b + c      # a ?? (b + c)
+x + a ?? b      # error: write x + (a ?? b) or (x + a) ?? b
+```
+
+An operator expression (arithmetic, bit operator, range, unary operator)
+directly left of `??` needs parentheses, also in a chain: `a ?? b + c ?? d` is
+an error. A dereference may stand there: `*p ?? b` is `(*p) ?? b`. The Rust seed still reads these forms
+in another way (`seed_reads_coalesce_with_other_precedence_2026-12-25`), so
+write parentheses in code that the seed also runs.
 
 ### Multi-line Operator Continuation
 
@@ -1735,33 +2024,35 @@ trait Resource:
 
 ### defer Statement
 
-Schedule cleanup to run at scope exit:
+Single-line `defer expression` schedules an action for scope exit. In this
+interpreter example, two actions run in reverse registration order when the
+function finishes normally. [Interpreter defer SSpec](../../../test/01_unit/compiler/interpreter/defer_question_mark_prevention_spec.spl)
+
+```sdoctest:tag=example-defer-lifo
+>>> fn record_event(message: text):
+...     print message
+>>> fn leave_scope():
+...     defer record_event("first")
+...     defer record_event("second")
+...     record_event("body")
+>>> leave_scope()
+body
+second
+first
+```
+
+This illustrative file-cleanup pattern uses the same single-line form.
 
 ```text
 val file = File.open("data.txt")?
-defer file.close()           # Runs when scope exits
+defer file.close()
 # ... use file ...
-# close() called automatically here
-```
-
-Multiple defers run in LIFO order:
-
-```text
-val a = open_a()
-defer close_a()  # Third
-
-val b = open_b()
-defer close_b()  # Second
-
-val c = open_c()
-defer close_c()  # First
-
-# Order: close_c, close_b, close_a
 ```
 
 ### with Statement for Resources
 
-Automatic cleanup with context managers:
+This illustrative excerpt shows how [context managers](#with-statement-context-managers)
+are intended to close one or more resources at scope exit.
 
 ```text
 # File automatically closed when block exits
@@ -1776,7 +2067,8 @@ with File.open("in.txt") as input, File.create("out.txt") as output:
 
 ### Async with Statement
 
-For async resources (network sockets, etc.):
+This illustrative excerpt shows the proposed async form for resources such
+as network sockets. It has no qualified execution mode in this reference.
 
 ```text
 async with await TcpStream.connect_str("127.0.0.1:8080") as stream:

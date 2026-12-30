@@ -353,12 +353,17 @@ fn record_describe_level_skip(name: String) {
 }
 
 /// `skip(...)` called while an `it` body runs: flag that example skipped so the
-/// `it` arm records it as skipped instead of a pass. Returns whether it did.
+/// `it` arm records it as skipped instead of a pass. If an `expect` has
+/// already failed in this example, leave `BDD_SKIP_IN_IT` unset so the failure
+/// is not hidden as a skip, while still returning `true` so callers do not
+/// record a separate describe-level skip.
 fn mark_skip_in_example() -> bool {
     if !BDD_INSIDE_IT.with(|cell| *cell.borrow()) {
         return false;
     }
-    BDD_SKIP_IN_IT.with(|cell| *cell.borrow_mut() = true);
+    if !BDD_EXPECT_FAILED.with(|cell| *cell.borrow()) {
+        BDD_SKIP_IN_IT.with(|cell| *cell.borrow_mut() = true);
+    }
     true
 }
 
@@ -1053,12 +1058,10 @@ fn extract_desc_str(args: &[Argument], default: &str) -> String {
                         out.push_str(&expr_to_text(e));
                         out.push('}');
                     }
-                    FStringPart::ExprWithFormat(e, spec) => {
+                    FStringPart::DebugExpr(e) => {
                         out.push('{');
                         out.push_str(&expr_to_text(e));
-                        out.push(':');
-                        out.push_str(spec);
-                        out.push('}');
+                        out.push_str(":?}");
                     }
                 }
             }
@@ -1144,7 +1147,7 @@ fn collapse_assertion_operand(expr: &Expr, value: &Value) -> Value {
 /// compound field-setter path in interpreter/node_exec.rs — and removed before
 /// the result is propagated, so no operand expression is ever re-evaluated.
 #[allow(clippy::too_many_arguments)]
-fn eval_cmp_on_values(
+pub(crate) fn eval_cmp_on_values(
     op: BinOp,
     left: Value,
     right: Value,
@@ -1935,6 +1938,10 @@ pub(super) fn eval_bdd_builtin(
                                 (left, &left_val), (right, &right_val), env, functions, classes,
                             ) {
                                 if *op == BinOp::Eq { equal } else { !equal }
+                            } else if let Some(equal) =
+                                crate::interpreter::uint64_literal_word_eq(left, &left_val, right, &right_val)
+                            {
+                                if *op == BinOp::Eq { equal } else { !equal }
                             } else {
                                 eval_cmp_on_values(
                                     *op, left_val.clone(), right_val.clone(), env, functions, classes, enums, impl_methods,
@@ -2693,7 +2700,18 @@ pub(super) fn eval_bdd_builtin(
         "assert_equal" | "assert_eq" => {
             let actual = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
             let expected = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            if actual != expected {
+            let equal = eval_cmp_on_values(
+                BinOp::Eq,
+                actual.clone(),
+                expected.clone(),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
+            .truthy();
+            if !equal {
                 record_assertion_failure(format!(
                     "assert_equal failed: expected {}, got {}",
                     expected.to_display_string(),
@@ -2705,7 +2723,18 @@ pub(super) fn eval_bdd_builtin(
         "assert_not_equal" | "assert_ne" => {
             let actual = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
             let expected = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            if actual == expected {
+            let not_equal = eval_cmp_on_values(
+                BinOp::NotEq,
+                actual.clone(),
+                expected.clone(),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
+            .truthy();
+            if !not_equal {
                 record_assertion_failure(format!(
                     "assert_not_equal failed: both sides equal {}",
                     expected.to_display_string(),
@@ -3183,6 +3212,17 @@ mod skip_in_example_tests {
         clear_bdd_state();
         assert!(!mark_skip_in_example());
         assert!(!BDD_SKIP_IN_IT.with(|cell| *cell.borrow()));
+    }
+
+    #[test]
+    fn skip_after_failed_expect_does_not_hide_failure() {
+        clear_bdd_state();
+        BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = true);
+        BDD_EXPECT_FAILED.with(|cell| *cell.borrow_mut() = true);
+        assert!(mark_skip_in_example());
+        assert!(!BDD_SKIP_IN_IT.with(|cell| *cell.borrow()));
+        assert!(BDD_EXPECT_FAILED.with(|cell| *cell.borrow()));
+        clear_bdd_state();
     }
 }
 

@@ -19,6 +19,56 @@ use std.nogc_sync_mut.io_runtime.{file_write, file_read_nullable}
 # Helpers: Float/Text conversion
 # ============================================================================
 
+val _SER_MAX_ELEMENTS: i64 = 16777216
+val _SER_MAX_TENSORS: i64 = 10000
+val _SER_MAX_FRAC_DIGITS: i64 = 18
+
+fn _ser_is_safe_path(path: text) -> bool:
+    if path.len() == 0:
+        return false
+    not path.contains("\0")
+
+fn _ser_checked_numel(shape: [i64]) -> i64:
+    if shape.len() == 0:
+        return -1
+    var total: i64 = 1
+    var i = 0
+    while i < shape.len():
+        val dim = shape[i]
+        if dim < 0:
+            return -1
+        if dim == 0:
+            return 0
+        if total > _SER_MAX_ELEMENTS / dim:
+            return -1
+        total = total * dim
+        i = i + 1
+    total
+
+fn _ser_parse_int(s: text) -> i64:
+    val trimmed = s.trim()
+    if trimmed.len() == 0:
+        return 0
+    var negative = false
+    var i = 0
+    if trimmed[0:1] == "-":
+        negative = true
+        i = 1
+    if i >= trimmed.len():
+        return 0
+    val max_div_10: i64 = 922337203685477580
+    var result: i64 = 0
+    while i < trimmed.len():
+        val d_f = _ser_digit_value(trimmed[i:i + 1])
+        if d_f < 0.0:
+            return 0
+        val digit = int(d_f)
+        if result > max_div_10 or (result == max_div_10 and digit > 7):
+            return 0
+        result = result * 10 + digit
+        i = i + 1
+    if negative: -result else: result
+
 fn _ser_float_to_text(v: f64) -> text:
     """Convert f64 to text using string interpolation."""
     "{v}"
@@ -27,7 +77,7 @@ fn _ser_text_to_float(s: text) -> f64:
     """Parse text to f64 using manual decimal parsing.
 
     Handles: integers, decimals, negative numbers.
-    Returns 0.0 for unparseable input.
+    Returns 0.0 for unparseable or malformed input.
     """
     val trimmed = s.trim()
     if trimmed.len() == 0:
@@ -38,23 +88,30 @@ fn _ser_text_to_float(s: text) -> f64:
     if trimmed[0:1] == "-":
         negative = true
         start = 1
+    if start >= trimmed.len():
+        return 0.0
 
     var int_part = 0.0
     var frac_part = 0.0
     var frac_divisor = 1.0
+    var frac_digits = 0
     var in_frac = false
     var i = start
     while i < trimmed.len():
         val ch = trimmed[i:i + 1]
         if ch == ".":
+            if in_frac:
+                return 0.0
             in_frac = true
         else:
             val d = _ser_digit_value(ch)
-            if d < 0:
+            if d < 0.0:
                 return 0.0
             if in_frac:
-                frac_divisor = frac_divisor * 10.0
-                frac_part = frac_part + d / frac_divisor
+                if frac_digits < _SER_MAX_FRAC_DIGITS:
+                    frac_divisor = frac_divisor * 10.0
+                    frac_part = frac_part + d / frac_divisor
+                    frac_digits = frac_digits + 1
             else:
                 int_part = int_part * 10.0 + d
         i = i + 1
@@ -91,25 +148,19 @@ fn serialize_tensor(t: PureTensor<f64>) -> text:
     Returns:
         Text representation of tensor
     """
-    # Build shape string
-    var shape_str = "SHAPE:"
+    var shape_parts: [text] = []
     var i = 0
     while i < t.shape.len():
-        if i > 0:
-            shape_str = shape_str + ","
-        shape_str = shape_str + "{t.shape[i]}"
+        shape_parts.push("{t.shape[i]}")
         i = i + 1
 
-    # Build data string
-    var data_str = "DATA:"
+    var data_parts: [text] = []
     i = 0
     while i < t.data.len():
-        if i > 0:
-            data_str = data_str + ","
-        data_str = data_str + _ser_float_to_text(t.data[i])
+        data_parts.push(_ser_float_to_text(t.data[i]))
         i = i + 1
 
-    shape_str + "\n" + data_str
+    "SHAPE:" + shape_parts.join(",") + "\nDATA:" + data_parts.join(",")
 
 fn deserialize_tensor(s: text) -> PureTensor<f64>:
     """Deserialize a single tensor from text format.
@@ -118,56 +169,55 @@ fn deserialize_tensor(s: text) -> PureTensor<f64>:
         s - Text representation (SHAPE:..\\nDATA:..)
 
     Returns:
-        Reconstructed tensor
+        Reconstructed tensor (empty [0] tensor on malformed input)
     """
-    # Split on newline to get SHAPE and DATA lines
-    var shape_line = ""
-    var data_line = ""
-    var current = ""
-    var found_newline = false
+    var nl_pos = -1
     var i = 0
     while i < s.len():
-        val ch = s[i:i + 1]
-        if ch == "\n" and found_newline == false:
-            shape_line = current
-            current = ""
-            found_newline = true
-        else:
-            current = current + ch
+        if s[i:i + 1] == "\n":
+            nl_pos = i
+            break
         i = i + 1
-    data_line = current
+    if nl_pos < 0:
+        return tensor_from_data([], [0])
 
-    # Parse shape: remove "SHAPE:" prefix, split on comma
+    val shape_line = s[0:nl_pos]
+    val data_line = s[nl_pos + 1:s.len()]
+    if not shape_line.starts_with("SHAPE:") or not data_line.starts_with("DATA:"):
+        return tensor_from_data([], [0])
+
     val shape_content = shape_line[6:shape_line.len()]
     var shape: [i64] = []
-    var num_str = ""
-    i = 0
-    while i < shape_content.len():
-        val ch = shape_content[i:i + 1]
-        if ch == ",":
-            shape.push(int(num_str))
-            num_str = ""
-        else:
-            num_str = num_str + ch
-        i = i + 1
-    if num_str.len() > 0:
-        shape.push(int(num_str))
+    if shape_content.len() > 0:
+        val shape_tokens = shape_content.split(",")
+        var si = 0
+        while si < shape_tokens.len():
+            val tok = shape_tokens[si].trim()
+            if tok.len() == 0:
+                return tensor_from_data([], [0])
+            val dim = _ser_parse_int(tok)
+            if dim < 0:
+                return tensor_from_data([], [0])
+            shape.push(dim)
+            si = si + 1
 
-    # Parse data: remove "DATA:" prefix, split on comma
+    val expected_numel = _ser_checked_numel(shape)
+    if expected_numel < 0:
+        return tensor_from_data([], [0])
+
     val data_content = data_line[5:data_line.len()]
     var data: [f64] = []
-    num_str = ""
-    i = 0
-    while i < data_content.len():
-        val ch = data_content[i:i + 1]
-        if ch == ",":
-            data.push(_ser_text_to_float(num_str))
-            num_str = ""
-        else:
-            num_str = num_str + ch
-        i = i + 1
-    if num_str.len() > 0:
-        data.push(_ser_text_to_float(num_str))
+    if data_content.len() > 0:
+        val data_tokens = data_content.split(",")
+        if data_tokens.len() > _SER_MAX_ELEMENTS:
+            return tensor_from_data([], [0])
+        var di = 0
+        while di < data_tokens.len():
+            data.push(_ser_text_to_float(data_tokens[di]))
+            di = di + 1
+
+    if data.len() != expected_numel:
+        return tensor_from_data([], [0])
 
     tensor_from_data(data, shape)
 
@@ -184,14 +234,12 @@ fn serialize_tensors(tensors: [PureTensor<f64>]) -> text:
     Returns:
         Text with tensors separated by ---
     """
-    var result = ""
+    var parts: [text] = []
     var i = 0
     while i < tensors.len():
-        if i > 0:
-            result = result + "\n---\n"
-        result = result + serialize_tensor(tensors[i])
+        parts.push(serialize_tensor(tensors[i]))
         i = i + 1
-    result
+    parts.join("\n---\n")
 
 fn deserialize_tensors(s: text) -> [PureTensor<f64>]:
     """Deserialize multiple tensors from text.
@@ -203,20 +251,20 @@ fn deserialize_tensors(s: text) -> [PureTensor<f64>]:
         List of reconstructed tensors
     """
     var tensors: [PureTensor<f64>] = []
-    var current = ""
+    var seg_start = 0
     var i = 0
     while i < s.len():
-        # Check for "\n---\n" separator (5 chars)
-        if (i + 4 < s.len() and
-            s[i:i + 5] == "\n---\n"):
-            tensors.push(deserialize_tensor(current))
-            current = ""
-            i = i + 5
+        if i + 4 < s.len() and s[i:i + 5] == "\n---\n":
+            if tensors.len() >= _SER_MAX_TENSORS:
+                return tensors
+            if i > seg_start:
+                tensors.push(deserialize_tensor(s[seg_start:i]))
+            seg_start = i + 5
+            i = seg_start
         else:
-            current = current + s[i:i + 1]
             i = i + 1
-    if current.len() > 0:
-        tensors.push(deserialize_tensor(current))
+    if seg_start < s.len() and tensors.len() < _SER_MAX_TENSORS:
+        tensors.push(deserialize_tensor(s[seg_start:s.len()]))
     tensors
 
 # ============================================================================
@@ -230,8 +278,13 @@ fn save_parameters(tensors: [PureTensor<f64>], path: text):
         tensors - List of parameter tensors
         path - File path to save to
     """
+    if not _ser_is_safe_path(path):
+        eprint("save_parameters: invalid parameter file path")
+        return
     val content = serialize_tensors(tensors)
-    file_write(path, content)
+    val ok = file_write(path, content)
+    if not ok:
+        eprint("save_parameters: failed to write parameter file: {path}")
 
 fn load_parameters(path: text) -> [PureTensor<f64>]:
     """Load model parameters from file.
@@ -242,6 +295,9 @@ fn load_parameters(path: text) -> [PureTensor<f64>]:
     Returns:
         List of parameter tensors
     """
+    if not _ser_is_safe_path(path):
+        eprint("load_parameters: invalid parameter file path")
+        return []
     val content = file_read_nullable(path)
     if content == nil:
         # Signature returns a list and not an Option; callers cannot tell. Say so on stderr.
@@ -265,10 +321,15 @@ fn save_checkpoint(tensors: [PureTensor<f64>], lr: f64, epoch: i64, path: text):
         epoch - Current epoch number
         path - File path to save to
     """
+    if not _ser_is_safe_path(path):
+        eprint("save_checkpoint: invalid checkpoint file path")
+        return
     var header = "EPOCH:{epoch}\nLR:{lr}\n"
     val tensor_data = serialize_tensors(tensors)
     val content = header + tensor_data
-    file_write(path, content)
+    val ok = file_write(path, content)
+    if not ok:
+        eprint("save_checkpoint: failed to write checkpoint file: {path}")
 
 fn load_checkpoint_epoch(s: text) -> i64:
     """Extract epoch number from checkpoint text.
@@ -279,20 +340,12 @@ fn load_checkpoint_epoch(s: text) -> i64:
     Returns:
         Epoch number
     """
-    # Find EPOCH: line
+    val lines = s.split("\n")
     var i = 0
-    while i < s.len():
-        if i + 6 <= s.len() and s[i:i + 6] == "EPOCH:":
-            # Read until newline
-            var num_str = ""
-            var j = i + 6
-            while j < s.len():
-                val ch = s[j:j + 1]
-                if ch == "\n":
-                    return int(num_str)
-                num_str = num_str + ch
-                j = j + 1
-            return int(num_str)
+    while i < lines.len():
+        val line = lines[i]
+        if line.starts_with("EPOCH:"):
+            return _ser_parse_int(line[6:line.len()])
         i = i + 1
     return 0
 
@@ -305,20 +358,12 @@ fn load_checkpoint_lr(s: text) -> f64:
     Returns:
         Learning rate value
     """
-    # Find LR: line
+    val lines = s.split("\n")
     var i = 0
-    while i < s.len():
-        if i + 3 <= s.len() and s[i:i + 3] == "LR:":
-            # Read until newline
-            var num_str = ""
-            var j = i + 3
-            while j < s.len():
-                val ch = s[j:j + 1]
-                if ch == "\n":
-                    return _ser_text_to_float(num_str)
-                num_str = num_str + ch
-                j = j + 1
-            return _ser_text_to_float(num_str)
+    while i < lines.len():
+        val line = lines[i]
+        if line.starts_with("LR:"):
+            return _ser_text_to_float(line[3:line.len()])
         i = i + 1
     return 0.0
 

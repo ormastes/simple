@@ -1,0 +1,341 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Untyped Result interpolation and non-text fallback fail-closed behavior
+
+Regression spec for `native_result_in_interpolation_prints_empty_2026-12-26`:
+1. Untyped Result locals (`val r = Ok(7); "{r}"`, `val e = Err("bad"); "{e}"`,
+   mixed `var r = Ok(7); r = Err("bad")`, and inline `"{Ok(7)}"`) recover their
+   payload witness from `untyped_{ok,err}_ctor_payload_types` and lower through
+   `render_result_interp_text_v1` (`Result::Ok(...)` / `Result::Err(...)`).
+2. `any`-typed values holding a Result, generic `Result<T, E>`, and conflicting
+   untyped Result locals route through `rt_value_to_string` instead of silently
+   handing raw handles through as empty text (or printing pointer addresses).
+3. `Unit` values render as `"()"` instead of falling through empty.
+4. Remaining unsupported non-text MIR types in `coerce_concat_operand_formatted_v1`
+   fail closed with an explicit compile error naming the type, while byte
+   pointers (`Ptr(U8)`) and text locals pass through unchanged.
+5. `fresh_text_temps` is NEVER set to `true` on `rt_value_to_string` or
+   `rt_to_string` results (preventing UAF / double-free under RC=3 when the C
+   runtime returns an existing string handle unchanged).
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir.mir_instruction_graph.{MirFunction}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, MirSignature, LocalId}
+
+struct InterpMirInfo:
+    errors: [text]
+    callees: [text]
+    labels: [text]
+    strings: [text]
+    freed_locals: [i64]
+    value_to_string_dests: [i64]
+
+fn inspect_fn(source: text, fn_name: text, filename: text) -> InterpMirInfo:
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var errs: [text] = []
+    for e in hir_lowering.errors:
+        errs = errs.push("HIR: " + e.message)
+    for e in mir_lowering.errors:
+        if e.fatal:
+            errs = errs.push("MIR: " + e.message)
+    var callees: [text] = []
+    var labels: [text] = []
+    var strings: [text] = []
+    var freed_locals: [i64] = []
+    var v2s_dests: [i64] = []
+    for func in mir.functions.values():
+        if func.name == fn_name or func.name.ends_with("." + fn_name):
+            for block in func.blocks:
+                if val lbl = block.label:
+                    labels = labels.push(lbl)
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(dest, callee, args):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    callees = callees.push(cname)
+                                    if cname == "rt_value_to_string" or cname == "rt_to_string":
+                                        if val d = dest:
+                                            v2s_dests = v2s_dests.push(d.id)
+                                    if cname == "rt_string_free" and args.len() == 1:
+                                        match args[0].kind:
+                                            case MirOperandKind.Copy(l) | MirOperandKind.Move(l):
+                                                freed_locals = freed_locals.push(l.id)
+                                            case _: ()
+                                case _: ()
+                        case MirInstKind.Const(_, MirConstValue.Str(lit), _):
+                            strings = strings.push(lit)
+                        case _: ()
+    InterpMirInfo(
+        errors: errs,
+        callees: callees,
+        labels: labels,
+        strings: strings,
+        freed_locals: freed_locals,
+        value_to_string_dests: v2s_dests
+    )
+
+fn count_str(items: [text], needle: text) -> i64:
+    var n = 0
+    for it_val in items:
+        if it_val == needle:
+            n = n + 1
+    n
+
+fn contains_i64(items: [i64], target: i64) -> bool:
+    for v in items:
+        if v == target:
+            return true
+    false
+
+describe "untyped Result interpolation and non-text fallback hardening":
+    it "renders untyped val r = Ok(7) via render_result_interp_text_v1":
+        step(r"Lower untyped val r = Ok(7) in interpolation and verify Ok/Err branches + int renderer")
+        val src = r"""fn f() -> text:
+    val r = Ok(7)
+    "{r}"
+"""
+        val info = inspect_fn(src, "f", "untyped_ok_interp.spl")
+        expect(info.errors.len()).to_equal(0)
+        expect(count_str(info.labels, "interp_result_ok")).to_equal(1)
+        expect(count_str(info.labels, "interp_result_err")).to_equal(1)
+        expect(count_str(info.callees, "rt_enum_discriminant")).to_equal(1)
+        expect(count_str(info.callees, "rt_raw_i64_to_string")).to_equal(1)
+        expect(count_str(info.strings, "Result::Ok(")).to_equal(1)
+
+    it "renders untyped val e = Err(\"bad\") via render_result_interp_text_v1":
+        step(r"Lower untyped val e = Err('bad') in interpolation and verify Err text rendering")
+        val src = r"""fn f() -> text:
+    val e = Err("bad")
+    "{e}"
+"""
+        val info = inspect_fn(src, "f", "untyped_err_interp.spl")
+        expect(info.errors.len()).to_equal(0)
+        expect(count_str(info.labels, "interp_result_ok")).to_equal(1)
+        expect(count_str(info.labels, "interp_result_err")).to_equal(1)
+        expect(count_str(info.callees, "rt_enum_discriminant")).to_equal(1)
+        expect(count_str(info.callees, "rt_raw_i64_to_string")).to_equal(0)
+        expect(count_str(info.strings, "Result::Err(")).to_equal(1)
+
+    it "renders mixed untyped var r = Ok(7) / Err(\"bad\") and inline Ok(7) / Err(\"bad\")":
+        step("Lower reassigned untyped Result and inline Result constructors in interpolation")
+        val mixed_src = r"""fn f(cond: bool) -> text:
+    var r = Ok(7)
+    if cond:
+        r = Err("bad")
+    "{r}"
+"""
+        val mixed = inspect_fn(mixed_src, "f", "untyped_mixed_result.spl")
+        expect(mixed.errors.len()).to_equal(0)
+        expect(count_str(mixed.labels, "interp_result_ok")).to_equal(1)
+        expect(count_str(mixed.labels, "interp_result_err")).to_equal(1)
+        expect(count_str(mixed.callees, "rt_raw_i64_to_string")).to_equal(1)
+        expect(count_str(mixed.strings, "Result::Ok(")).to_equal(1)
+        expect(count_str(mixed.strings, "Result::Err(")).to_equal(1)
+
+        val inline_src = r"""fn f() -> text:
+    val s = "{Ok(7)}"
+    val t = "{Err(9)}"
+    s + t
+"""
+        val inline_info = inspect_fn(inline_src, "f", "inline_result_interp.spl")
+        expect(inline_info.errors.len()).to_equal(0)
+        expect(count_str(inline_info.labels, "interp_result_ok")).to_equal(2)
+        expect(count_str(inline_info.labels, "interp_result_err")).to_equal(2)
+
+    it "routes any holding a Result and generic Result<T, E> through rt_value_to_string without freeing its result":
+        step(r"Lower any holding Result and generic Result<T, E> in interpolation")
+        val any_src = r"""fn f() -> text:
+    val r = Ok(7)
+    val x: any = r
+    "{x}"
+"""
+        val any_info = inspect_fn(any_src, "f", "any_result_interp.spl")
+        expect(any_info.errors.len()).to_equal(0)
+        expect(count_str(any_info.callees, "rt_value_to_string")).to_equal(1)
+        expect(any_info.value_to_string_dests.len()).to_equal(1)
+        expect(contains_i64(any_info.freed_locals, any_info.value_to_string_dests[0])).to_equal(false)
+
+        val gen_src = r"""fn show_res<T>(r: Result<T, text>) -> text:
+    "{r}"
+"""
+        val gen_info = inspect_fn(gen_src, "show_res", "generic_result_interp.spl")
+        expect(gen_info.errors.len()).to_equal(0)
+        expect(count_str(gen_info.callees, "rt_value_to_string")).to_equal(1)
+        expect(gen_info.value_to_string_dests.len()).to_equal(1)
+        expect(contains_i64(gen_info.freed_locals, gen_info.value_to_string_dests[0])).to_equal(false)
+
+        val conflict_src = r"""fn f(c: bool) -> text:
+    var r = Ok(1)
+    if c:
+        r = Ok("a")
+    "{r}"
+"""
+        val conflict_info = inspect_fn(conflict_src, "f", "conflict_untyped_result.spl")
+        expect(conflict_info.errors.len()).to_equal(0)
+        expect(count_str(conflict_info.callees, "rt_value_to_string")).to_equal(1)
+        expect(count_str(conflict_info.callees, "rt_raw_i64_to_string")).to_equal(0)
+        expect(contains_i64(conflict_info.freed_locals, conflict_info.value_to_string_dests[0])).to_equal(false)
+
+    it "renders Unit interpolation as () without empty fallthrough":
+        step("Lower Unit local and void call inside interpolation")
+        val src = r"""fn noop():
+    pass
+
+fn f() -> text:
+    val u: () = ()
+    "{u}:{noop()}"
+"""
+        val info = inspect_fn(src, "f", "unit_interp.spl")
+        expect(info.errors.len()).to_equal(0)
+        expect(count_str(info.strings, "()")).to_equal(2)
+
+    it "fails closed on unsupported non-text MIR types, preserves Ptr(U8), and never poisons fresh_text_temps":
+        step("Exercise coerce_concat_operand_formatted_v1 directly for Ptr(U8), Unit, Result, Any, and unsupported Struct/Opaque")
+        val parsed = parse_full_frontend("fn f() -> i64:\n    0\n", "direct_coerce.spl", "direct_coerce.spl", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("direct_coerce.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        var lowering = MirLowering.new(hir.symbols)
+        var b = lowering.builder
+        b.begin_function(SymbolId(id: 1), "probe", MirSignature(params: [], return_type: MirType.i64(), is_variadic: false), Span.empty())
+        val u8_ptr = b.new_temp(MirType.ptr(MirType(kind: MirTypeKind.U8), false))
+        val unit_local = b.new_temp(MirType.unit())
+        val any_local = b.new_temp(MirType.i64())
+        val res_local = b.new_temp(MirType.result(MirType.i64(), MirType(kind: MirTypeKind.Opaque("str"))))
+        val bad_opaque = b.new_temp(MirType(kind: MirTypeKind.Opaque("foreign_handle")))
+        val bad_struct = b.new_temp(MirType(kind: MirTypeKind.Struct(SymbolId(id: 777))))
+        lowering.builder = b
+        lowering.remember_local_hir_type(any_local.id, HirType(kind: HirTypeKind.Any, span: Span.empty()), 0, 0)
+
+        # Ptr(U8) passes through unchanged with zero errors.
+        val ptr_op = lowering.coerce_concat_operand_formatted_v1(u8_ptr, false)
+        expect(lowering.errors.len()).to_equal(0)
+        match ptr_op.kind:
+            case MirOperandKind.Copy(l):
+                expect(l.id).to_equal(u8_ptr.id)
+            case _:
+                expect(false).to_equal(true)
+
+        # Unit renders to fresh "()" segment with zero errors.
+        val unit_op = lowering.coerce_concat_operand_formatted_v1(unit_local, false)
+        expect(lowering.errors.len()).to_equal(0)
+        match unit_op.kind:
+            case MirOperandKind.Copy(l):
+                expect(l.id == unit_local.id).to_equal(false)
+            case _:
+                expect(false).to_equal(true)
+
+        # Any -> rt_value_to_string: fresh_text_temps MUST NOT be poisoned.
+        val any_op = lowering.coerce_concat_operand_formatted_v1(any_local, false)
+        expect(lowering.errors.len()).to_equal(0)
+        match any_op.kind:
+            case MirOperandKind.Copy(l):
+                expect(lowering.is_fresh_text_temp(l.id)).to_equal(false)
+            case _:
+                expect(false).to_equal(true)
+
+        # MirTypeKind.Result -> rt_value_to_string: fresh_text_temps MUST NOT be poisoned.
+        val res_op = lowering.coerce_concat_operand_formatted_v1(res_local, false)
+        expect(lowering.errors.len()).to_equal(0)
+        match res_op.kind:
+            case MirOperandKind.Copy(l):
+                expect(lowering.is_fresh_text_temp(l.id)).to_equal(false)
+            case _:
+                expect(false).to_equal(true)
+
+        # Unsupported Opaque("foreign_handle") fails closed with a compile error naming the type.
+        val _bad1 = lowering.coerce_concat_operand_formatted_v1(bad_opaque, false)
+        expect(lowering.errors.len()).to_equal(1)
+        expect(lowering.errors[0].message).to_contain("Opaque(foreign_handle)")
+
+        # Unsupported Struct(777) fails closed with a compile error naming the type.
+        val _bad2 = lowering.coerce_concat_operand_formatted_v1(bad_struct, false)
+        expect(lowering.errors.len()).to_equal(2)
+        expect(lowering.errors[1].message).to_contain("Struct(777)")
+
+    it "preserves str(struct), str(fn), untyped tuple with struct, tuple projection, struct_value_syms-only struct, and raw pointer as text":
+        step("Verify str(Pt(...)) and str(cb) lower cleanly without fatal error")
+        val str_src = r"""struct Pt:
+    x: i64
+    y: i64
+
+fn f(cb: fn() -> i64) -> text:
+    val p = Pt(x: 1, y: 2)
+    val s1 = str(p)
+    val s2 = str(cb)
+    s1 + s2
+"""
+        val str_info = inspect_fn(str_src, "f", "str_struct_and_fn.spl")
+        expect(str_info.errors.join("\n")).to_equal("")
+        var str_pt_calls = 0
+        for c in str_info.callees:
+            if c.starts_with("__record_to_text_Pt_"):
+                str_pt_calls = str_pt_calls + 1
+        expect(str_pt_calls).to_be_greater_than(0)
+        expect(count_str(str_info.callees, "rt_value_to_string")).to_be_greater_than(0)
+
+        step("Verify untyped tuple containing a struct and tuple projection interpolate via __record_to_text_Pt_")
+        val tup_src = r"""struct Pt:
+    x: i64
+    y: i64
+
+fn f() -> text:
+    val t = (Ok(7), Pt(x: 1, y: 2))
+    val p = t.1
+    "{t} {p}"
+"""
+        val tup_info = inspect_fn(tup_src, "f", "untyped_tuple_struct_interp.spl")
+        expect(tup_info.errors.join("\n")).to_equal("")
+        var tup_pt_calls = 0
+        for c in tup_info.callees:
+            if c.starts_with("__record_to_text_Pt_"):
+                tup_pt_calls = tup_pt_calls + 1
+        expect(tup_pt_calls).to_equal(2)
+
+        step("Verify raw non-byte pointer cast to text falls through to Cast without fatal error")
+        val parsed = parse_full_frontend("fn f() -> i64:\n    0\n", "ptr_cast_and_sv.spl", "ptr_cast_and_sv.spl", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("ptr_cast_and_sv.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        var lowering = MirLowering.new(hir.symbols)
+        var b = lowering.builder
+        b.begin_function(SymbolId(id: 2), "probe_sites", MirSignature(params: [], return_type: MirType.i64(), is_variadic: false), Span.empty())
+        # Cross-module struct return shape: MirTypeKind.Struct(sym) + struct_value_syms only, no local_hir_type.
+        val xm_struct = b.new_temp(MirType(kind: MirTypeKind.Struct(SymbolId(id: 888))))
+        lowering.builder = b
+        lowering.struct_value_syms[xm_struct.id] = "other_mod::Pt"
+        val xm_op = lowering.coerce_concat_operand_formatted_v1(xm_struct, false)
+        expect(lowering.errors.len()).to_equal(0)
+        match xm_op.kind:
+            case MirOperandKind.Copy(l):
+                expect(l.id == xm_struct.id).to_equal(false)
+            case _:
+                expect(false).to_equal(true)
+
+        # Raw non-byte pointer cast (`p as text`) via lower_cast_expr falls through to emit_cast with zero errors.
+        val raw_ptr_src = r"""extern fn rt_alloc(n: i64) -> *i64
+
+fn f() -> text:
+    val p: *i64 = rt_alloc(8)
+    p as text
+"""
+        val ptr_info = inspect_fn(raw_ptr_src, "f", "raw_ptr_as_text.spl")
+        expect(ptr_info.errors.join("\n")).to_equal("")

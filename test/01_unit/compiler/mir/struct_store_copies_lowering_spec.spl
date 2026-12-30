@@ -1,0 +1,177 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+"""
+# Storing a struct that a name still holds copies it; its equality reads the contents
+
+Owning bugs: doc/08_tracking/bug/native_struct_assignment_shares_value_2026-12-30.md and
+doc/08_tracking/bug/native_equality_of_option_result_struct_payload_2026-12-30.md
+
+rc.89 shared the struct in `f = e`, `m.sub = inner`, `n = list[0]`, `push(o)` and `[q]`. The
+checks count the struct `Aggregate` instructions of each program function: every copied struct is
+one, and so is the struct inside it. A fresh value, a class, and a pointer-identity promotion
+carrier get none.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val STRUCT_STORE_SOURCE = r"""struct In:
+    a: text
+struct P:
+    id: text
+    sub: In
+class C:
+    id: text
+fn make() -> P: P(id: "one", sub: In(a: "x"))
+fn inner() -> In: In(a: "x")
+fn assign_var() -> text:
+    val e = make()
+    var f = make()
+    f = e
+    f.id = "two"
+    e.id
+fn assign_field() -> text:
+    val part = inner()
+    var m = make()
+    m.sub = part
+    m.sub.a = "y"
+    part.a
+fn bind_element() -> text:
+    var list = [make()]
+    var n = list[0]
+    n.id = "two"
+    list[0].id
+fn assign_element() -> text:
+    var list = [make()]
+    var n = make()
+    n = list[0]
+    n.id = "two"
+    list[0].id
+fn push_local() -> text:
+    val o = make()
+    var pushed: [P] = []
+    pushed.push(o)
+    pushed[0].id = "two"
+    o.id
+fn lit_local() -> text:
+    val q = make()
+    var xs = [q]
+    xs[0].id = "two"
+    q.id
+fn lit_fresh() -> text:
+    var xs = [make()]
+    xs[0].id
+fn lit_class(r: C) -> text:
+    var xs = [r]
+    xs[0].id = "two"
+    r.id
+fn promote_and_release_transient_owner_roots(roots: [P]) -> bool:
+    roots.len() > 0
+fn lit_promote_carrier() -> bool:
+    val q = make()
+    promote_and_release_transient_owner_roots([q])
+fn assign_fresh() -> text:
+    var f = make()
+    f = make()
+    f.id
+fn push_fresh() -> text:
+    var pushed: [P] = []
+    pushed.push(make())
+    pushed[0].id
+fn assign_class(r: C) -> text:
+    var s = r
+    s = r
+    s.id = "two"
+    r.id
+fn eq_some(a: In, b: In) -> bool: Some(a) == Some(b)
+fn eq_list(a: [In], b: [In]) -> bool: a == b
+fn eq_dict_get(d: Dict<text, In>, b: In) -> bool: d.get("k") == Some(b)
+fn main() -> i64: 0
+"""
+
+fn lower_struct_store_program() -> MirModule:
+    val ast = parse_full_frontend(STRUCT_STORE_SOURCE, "struct_store.spl", "struct_store", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("struct_store.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["struct_store"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "struct_store")
+    mir_lowering.lower_module(hir)
+
+val STORE_MIR = lower_struct_store_program()
+
+fn structs_built(name: text) -> i64:
+    for function in STORE_MIR.functions.values():
+        if function.name == "struct_store." + name:
+            var built = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _): built = built + 1
+                        case _: ()
+            return built
+    -1
+
+fn reads_text(name: text) -> bool:
+    for function in STORE_MIR.functions.values():
+        if function.name == "struct_store." + name:
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(value, _):
+                                    if value == MirConstValue.Str("rt_text_eq_any"): return true
+                                case _: ()
+                        case _: ()
+    false
+
+describe "a stored struct is a value":
+    it "copies the struct and the struct inside it on assignment to a variable":
+        expect(structs_built("assign_var")).to_equal(2)
+
+    it "copies on assignment to a field":
+        expect(structs_built("assign_field")).to_equal(1)
+
+    it "copies what is read from a list":
+        expect(structs_built("bind_element")).to_equal(2)
+        expect(structs_built("assign_element")).to_equal(2)
+
+    it "copies what is pushed":
+        expect(structs_built("push_local")).to_equal(2)
+
+    it "copies a single value struct in an array literal":
+        expect(structs_built("lit_local")).to_equal(2)
+
+    it "does not copy a fresh value, a class, or a pointer-identity promotion carrier":
+        expect(structs_built("assign_fresh")).to_equal(0)
+        expect(structs_built("push_fresh")).to_equal(0)
+        expect(structs_built("assign_class")).to_equal(0)
+        expect(structs_built("lit_fresh")).to_equal(0)
+        expect(structs_built("lit_class")).to_equal(0)
+        expect(structs_built("lit_promote_carrier")).to_equal(0)
+
+    it "compares the contents of Some(struct), [struct] and dict.get":
+        expect(reads_text("eq_some")).to_equal(true)
+        expect(reads_text("eq_list")).to_equal(true)
+        expect(reads_text("eq_dict_get")).to_equal(true)

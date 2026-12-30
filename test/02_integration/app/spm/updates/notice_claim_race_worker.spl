@@ -1,0 +1,34 @@
+# One racing process for notice_claim_race_spec: claims the same notices as the
+# other worker as soon as both are ready, then reports which names it won.
+# Args: <state dir> <own id> <other id> <names>
+
+use app.spm.durable_text.{durable_write_text}
+use app.spm.updates.state_store.{claim_notice}
+use app.spm.updates.types.{SessionClock}
+use std.io_runtime.{file_exists, get_args, thread_sleep, time_now_unix_micros}
+
+fn main() -> i64:
+    val all = get_args()
+    val n = all.len()
+    if n < 4:
+        return 2
+    val dir = all[n - 4]
+    val own = all[n - 3]
+    val other = all[n - 2]
+    val names = all[n - 1].to_int() ?? 0
+    if durable_write_text("{dir}/ready-{own}", "1\n").is_err():
+        return 3
+    var waited = 0
+    while not file_exists("{dir}/ready-{other}"):
+        thread_sleep(1)
+        waited = waited + 1
+        if waited > 240000:
+            return 4
+    val clock = SessionClock(session_id: own, session_start_us: 1, boot_id: "b", boot_start_us: 1, now_us: time_now_unix_micros())
+    var won: [text] = []
+    for i in 0..names:
+        if claim_notice(dir, "notice-race-{i}", "release:x", "stable", clock):
+            won.push("{i}")
+    if durable_write_text("{dir}/won-{own}", won.join("\n") + "\n").is_err():
+        return 5
+    0

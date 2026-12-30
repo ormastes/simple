@@ -142,6 +142,8 @@ pub const CORE_REQUIRED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_transient_array_scope_end",
     "rt_byte_array_new",
     "rt_byte_array_new_len",
+    "rt_byte_array_from_hex",
+    "rt_array_from_hex_bytes",
     "rt_array_get",
     "rt_array_get_text",
     "rt_array_last",
@@ -201,6 +203,12 @@ pub const CORE_REQUIRED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_sleep_ms",
     "rt_value_int",
     "rt_value_u64",
+    "rt_value_u64_compact",
+    "rt_value_is_u64",
+    "rt_value_unit",
+    "rt_value_is_unit",
+    "rt_unit_type_id",
+    "rt_unit_inner",
     "rt_value_float",
     "rt_value_bool",
     "rt_value_nil",
@@ -224,6 +232,7 @@ pub fn symbol_tier_of(name: &str) -> RuntimeSymbolTier {
     // Tier 4: Ext
     if name.starts_with("rt_vec_")
         || name.starts_with("rt_simd_")
+        || name.starts_with("rt_mlkem_")
         || name.starts_with("rt_numeric_")
         || name.starts_with("rt_aes_")
         || name.starts_with("rt_aes128_")
@@ -266,6 +275,8 @@ pub fn symbol_tier_of(name: &str) -> RuntimeSymbolTier {
         || name.starts_with("rt_set_env")
         || name.starts_with("rt_get_args")
         || name.starts_with("rt_platform_name")
+        || name.starts_with("rt_package_host_evidence")
+        || name == "rt_get_host_target_code"
         || name.starts_with("rt_term_enable_ansi")
         || name.starts_with("rt_term_get_size")
         || name.starts_with("rt_exit")
@@ -442,6 +453,9 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_rc_retain",
     "rt_rc_release",
     "rt_rc_count",
+    "rt_num_box_rc_share_fresh",
+    "rt_num_box_rc_retain",
+    "rt_num_box_rc_release",
     "rt_heap_graph_bytes",
     // Unconditionally defined in value/heap.rs and emitted by codegen; absent
     // from this list until 2026-08-01, so any module tagging heap ownership
@@ -451,6 +465,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_array_new",
     "rt_byte_array_new",
     "rt_byte_array_new_len",
+    "rt_byte_array_from_hex",
+    "rt_array_from_hex_bytes",
     "rt_array_push",
     "rt_array_get",
     "rt_array_get_text",
@@ -579,6 +595,12 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_any_to_int",
     "rt_any_to_int_opt",
     "rt_any_cast_int",
+    "rt_any_cast_int_checked",
+    "rt_any_cast_float_checked",
+    "rt_char_to_string",
+    // The final value of a `&mut` parameter, from the callee to its caller.
+    "rt_mut_param_set",
+    "rt_mut_param_take",
     // ANY+ANY dynamic add (tag-dispatched string-concat vs. integer add).
     // Emitted by MIR lowering (lowering_expr_ops.rs) whenever both operands are
     // ANY-typed (untyped params / erased receivers, e.g. inside the Simple Web
@@ -611,6 +633,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_string_data",
     "rt_cstring_to_text",
     "rt_string_char_at",
+    "rt_string_index_char",
     "rt_string_split",
     "rt_string_split_limit",
     "rt_string_bytes",
@@ -740,6 +763,12 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     // Value creation/conversion
     "rt_value_int",
     "rt_value_u64",
+    "rt_value_u64_compact",
+    "rt_value_is_u64",
+    "rt_value_unit",
+    "rt_value_is_unit",
+    "rt_unit_type_id",
+    "rt_unit_inner",
     "rt_value_float",
     "rt_value_bool",
     "rt_value_nil",
@@ -832,6 +861,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_pool_state_destroy_v1",
     "rt_thread_join",
     "rt_thread_is_done",
+    "rt_thread_error",
     "rt_thread_id",
     "rt_thread_free",
     "rt_thread_available_parallelism",
@@ -854,6 +884,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_thread_get_violation_type",
     "rt_thread_get_violation_value",
     "rt_thread_is_done_limited",
+    "rt_thread_error_limited",
     "rt_thread_id_limited",
     "rt_thread_free_limited",
     "rt_volatile_read_u8",
@@ -1041,8 +1072,13 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_io_tcp_accept",
     "rt_io_tcp_accept_timeout",
     "rt_io_tcp_connect",
+    "rt_io_tcp_connect_poll",
+    "rt_io_tcp_connect_start",
     "rt_io_tcp_connect_timeout",
     "rt_dns_lookup",
+    "rt_dns_lookup_cancel",
+    "rt_dns_lookup_poll",
+    "rt_dns_lookup_start",
     "rt_dns_lookup_timeout_ms",
     "rt_browser_http_job_start",
     "rt_browser_http_job_start_public_limited",
@@ -1099,6 +1135,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_tls_client_close",
     "rt_tls_get_protocol_version",
     "rt_platform_name",
+    "rt_package_host_evidence",
+    "rt_get_host_target_code",
     "rt_term_enable_ansi",
     "rt_term_get_size",
     "rt_terminal_get_size",
@@ -1153,6 +1191,11 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_simd_copy_row_u32",
     "rt_simd_engine2d_neon_hits",
     "rt_simd_engine2d_neon_reset",
+    "rt_mlkem_ntt_simd_backend",
+    "rt_mlkem_ntt_simd_batch",
+    "rt_mlkem_ntt_simd_hits",
+    "rt_mlkem_ntt_simd_observed_rvv_vlen_bits",
+    "rt_mlkem_ntt_simd_reset",
     "rt_simd_detect_profile",
     "rt_simd_profile_name",
     // Phase 1 SIMD int bitwise / shift externs.
@@ -1727,6 +1770,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_array_all_truthy",
     "rt_array_any_truthy",
     "rt_array_concat",
+    "rt_array_concat_checked",
     "rt_array_copy",
     "rt_array_count",
     "rt_array_data_ptr",
@@ -2394,10 +2438,23 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_tls_is_handshake_complete",
     "rt_tls_new",
     "rt_tls_remove",
+    "rt_tls_engine_config_client",
+    "rt_tls_engine_config_free",
+    "rt_tls_engine_config_server",
+    "rt_tls_engine_feed",
+    "rt_tls_engine_finish",
+    "rt_tls_engine_free",
+    "rt_tls_engine_name",
+    "rt_tls_engine_new",
+    "rt_tls_engine_number",
+    "rt_tls_engine_read",
+    "rt_tls_engine_take",
+    "rt_tls_engine_write",
     "rt_tls_server_accept",
     "rt_tls_server_close_connection",
     "rt_tls_server_create",
     "rt_tls_server_create_from_der",
+    "rt_tls_server_create_on",
     "rt_tls_server_read_checked",
     "rt_tls_server_shutdown",
     "rt_tls_server_upgrade_tcp",
@@ -2446,6 +2503,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_unwrap_or_trap",
     "rt_expect_or_trap",
     "rt_unwrap_or_value",
+    "rt_unwrap_or_else",
     // 2026-08-11: these three are EMITTED by codegen (instr/mod.rs UnboxInt,
     // the native struct-receiver guard, and dict insert) and DEFINED in the
     // runtime, but were never listed here. `runtime/build.rs` generates
@@ -2620,6 +2678,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     // Codegen-reachable, unconditionally exported runtime projection. Keep
     // this block lexicographically ordered so manifest updates are stable.
     "rt_array_free_deep",
+    "rt_array_free_deep_numbers",
     "rt_array_remove",
     "rt_atomic_flag_load",
     "rt_collection_remove",
@@ -2761,6 +2820,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_sleep_nanos",
     "rt_str_hash",
     "rt_value_as_int",
+    "rt_value_as_int_wide",
     "rt_value_as_u64",
     // Vulkan graphics entry points defined unconditionally in the
     // vulkan_graphics_runtime_* modules: a real implementation under the vulkan
@@ -2887,6 +2947,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_last_child_cpu_ms",
     "rt_process_last_child_peak_rss_kib",
     "rt_process_last_child_peak_commit_kib",
+    "rt_process_rss_kib",
     "rt_process_run_tuple",
     "rt_process_run_bounded_tuple",
     "rt_process_run_bounded_observed_tuple_v1",
@@ -3075,6 +3136,10 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_privspawn_new_v1",
     "rt_privspawn_run_v1",
     "rt_privspawn_wait_v1",
+    "rt_privspawn_stop_v1",
+    "rt_privspawn_worker_v1",
+    "rt_privspawn_socket_v1",
+    "rt_privdrop_jail_v1",
     "rt_stdin_read_timeout_v1",
     "rt_trap_div_zero",
     "rt_trap_index_oob",

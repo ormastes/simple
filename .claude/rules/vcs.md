@@ -14,7 +14,7 @@ alwaysApply: false
   actor is the owner with `bypass_mode: pull_request`
   (`admin_merge_bypass: owner_pull_request_only` in `.spipe/policy/vcs.sdn`,
   pinned by `check-github-policy-projection.shs`). So `gh pr merge <n> --admin
-  --merge` lands a reviewed PR that is `BEHIND` or has pending checks, while a
+  --merge` lands a reviewed PR that is `BEHIND`, once its required check is green, while a
   direct push to `main` stays rejected. Recipe: see § "Force-landing" below.
 - **Topic branches exist only to carry a PR.** No long-lived feature branches; the
   branch is deleted at merge. **`.spipe/policy/vcs.sdn` is the canonical source
@@ -63,7 +63,7 @@ alwaysApply: false
   `mergeStateStatus` in `{CLEAN, UNSTABLE}` per `gh pr view <n> --json
   mergeable,mergeStateStatus`, retry on a "base advanced" merge failure by
   re-running the update-branch -> dispatch -> poll loop above — or skip the
-  loop entirely with the admin PR merge (§ "Force-landing").
+  loop with the admin PR merge once the code check is green (§ "Force-landing").
   **Reviewing someone else's PR:** a stale merge snapshot can DELETE landed work
   with no merge conflict and no failing check. Detection recipe:
   `doc/07_guide/infra/vcs/stale_merge_snapshot_rewind.md`.
@@ -84,9 +84,14 @@ gh api repos/ormastes/simple/rulesets/21573643 --jq .bypass_actors   # expect ow
 gh pr diff <n>                                    # 1. real review: bugs, swept-in files, rewinds
 git fetch origin main && git diff origin/main...<head> --stat   # 2. PR's own delta only
 gh pr review <n> --comment -b "..."               # 3. self-authored: --approve always fails
-gh pr merge <n> --admin --merge                   # 4. lands past BEHIND / pending checks
+gh pr merge <n> --admin --merge                   # 4. lands past BEHIND; required check must be green
 git ls-remote origin refs/heads/main && git push origin --delete <branch>   # 5. verify + clean
 ```
+
+Directly before step 4 run `git fetch origin <base> && git merge-tree --write-tree origin/<base> <head>`
+and on exit 1 sync the PR first (`sh scripts/vcs/gh-pr-sdn-sync.shs <n>`): GitHub merged
+three PRs whose reseals crossed without reporting the conflict (#20533, #20649, #20655)
+and left two seals on the release line. `pr-fix-land.shs` does this itself.
 
 **Release lines too (2026-09-28).** `spipe-vcs-v3-release-lines` (`release/*`)
 carries the same owner PR-only bypass. `SPipe Self Review Admission` is a
@@ -95,7 +100,13 @@ invalidates it on ALL open PRs (`review-admission.yml` push trigger) and it
 expires after 10 min, so under parallel landing it never stays green. The owner
 reviews and overrides with `--admin` instead (first used on release PR #1863).
 
-Rules: never force-land a PR whose checks are **failing** (only stuck/behind),
+**Wait for the required check (owner, 2026-12-30).** Merge only when `Code Idiom &
+Structural Ratchet Gates` has PASSED on the PR head. Pending, cancelled, skipped or
+missing is not green; a merge cancels a waiting run, so the check never happens.
+This replaces the earlier permission to land over pending checks. `pr-fix-land.shs`
+refuses otherwise; the base merge it makes itself is not waited for.
+
+Rules: never force-land a PR whose checks are **failing** (only behind),
 never ANOTHER session's active draft (newest commit < 20 min, or its body names
 an unmet evidence precondition) — your OWN finished draft: `gh pr ready`, then
 land it; and never without step 1-2 — a
@@ -366,6 +377,107 @@ parent only (an empty diff). Both are fixed:
   visible common ancestor with the base is an `ERROR` (the cut may hide the
   ancestry), never "no base-side parent".
 
+## Release base moved during the required job (2026-12-23)
+
+The last step of the required job, `Refuse a stale release PR merge candidate`,
+used to fail whenever `release/<x.y>` moved between the event and the end of
+the job. Jobs wait 25-60 minutes for a runner and a merge lands every few
+minutes, so nearly every PR failed with all gates green (runs 51328151064,
+51320511909). The rule is unchanged: a verdict never vouches for a merge
+result that was not checked. The step now revalidates instead of refusing,
+through `scripts/check/release-base-revalidate.shs`, read from the **event
+base** (a PR cannot edit the script that admits it; a base without the script
+refuses as before).
+
+When the live tip differs from the checked base, each round fetches the live
+tip, completes the commit graph if the clone is shallow, requires the tip to
+descend from the event base (a rewound or rewritten line is refused), builds
+`git merge-tree --write-tree <live> <head>` and runs, with the gate programs
+of the live tip, on that merge: conflict tree, conflict markers in every file
+the merge changes, **all** SDN seals, todo ids and the todo seal count, bug
+record truncation, tree size against the new base, the stale-snapshot rewind
+scan, traceability, guide links, and the live tip's `run-gate-tier.shs` on
+every `range` and `ref` row of its local tier plus fourteen `tree` rows
+(below). Gates run in parallel; measured 2026-12-24 in a
+shallow, blob-less clone with the job's sparse cone, a round took 40-85 s
+(about 10 s to build the merge and its checkout, then the tier: 30-70 s,
+bounded by `local-runtime-link-completeness` and
+`local-bootstrap-unified-scripts-contract` at 25-30 s each; this host, not a
+CI runner). At most 2 rounds run inside the step's 300 s limit. The selftest
+takes about 55 s. Before round 1 the runner
+must reproduce the tree of GitHub's own merge. The tip is read again after each round; a
+third tip after 2 rounds refuses with the old message. Any fetch, merge-tree
+or gate error, a conflict, or "nothing was checked" refuses.
+
+```
+PASS — release base unchanged: candidate <m> was validated on base <sha>
+PASS — release base revalidated: merge of head <h> onto live base <sha> (tree <t>) passed <n> gate(s) in round <r>; the job checked base <b>[; not judged, already red on that base: <ids>]
+FAIL — <reason>
+Release base changed during validation. Sync the PR and validate the new merge tree.
+```
+
+**Tree rows on the new merge (2026-12-24).** Fourteen `tree` rows can break
+only in the combination of the PR with what landed after the event base, so
+they run again on a checkout of the new merge. They are named by manifest id
+in `TREE_IDS` in the script: `local-render-single-owner`,
+`local-shs-host-constructs`, `local-module-file-dir-ambiguity`,
+`local-torch-dyn-facade-lexical-owner`, `local-silent-default-baseline`,
+`local-host-shs-standalone-copy`, `local-cli-help-surface-codegen`,
+`local-bootstrap-unified-scripts-contract`, `local-stage2-build-input-app-dirs`,
+`local-runtime-link-completeness`, `local-no-global-git-config-write`,
+`push-stage2-parent-runtime-inheritance`,
+`push-stage2-parent-runtime-launcher`, `push-private-import-baseline`. The
+checkout is a private worktree of the merge in the job's own sparse cone
+(all fourteen pass in that cone; none needs a file outside it), with the live
+tip's `scripts/check`, `scripts/lib` and `config/check` put over it (every
+file is written as its raw blob and compared with its blob id) and the
+merge's own scripts handed to the script-scanning checkers as data
+(`TRUSTED_GATE_CANDIDATE_DATA_ROOT`), as the trusted launcher does with base =
+live tip. The live manifest is read strictly: a row of a tier or mode the
+script does not know, or a listed id that is not exactly one `tree` row of
+the local tier, refuses, so a new mode on the release line refuses moved-base PRs until
+the script learns it.
+
+**Shrunk baselines on a moved base (2026-12-25).** A PR that removes fixed
+rows from a ratchet baseline passes here as in the first pass: the live tip's
+`run-trusted-base-gate.shs --overlay-baselines` brings in the merge's
+private-import baseline and its removals from `SHRINK_ONLY_BASELINES`. A row
+the PR adds excuses nothing.
+
+**A listed row that is already red on the new base is not blamed on the PR.**
+When such a row plainly FAILs on the merge, it alone is run again on a
+checkout of the live tip. If it plainly FAILs there too (exit 1, a `FAIL` verdict as its last
+line, no "nothing was checked" anywhere in its log), the verdict
+names it and does not count it: `...; not judged, already red on that base:
+<ids>`. A row that passes on the base, or that on either side exits with any other
+status (2, 126, 127, a signal, a timeout) or answers "nothing was checked",
+refuses. `push-private-import-baseline` runs without the empty attribute
+source, because its own controls set attributes. A gate
+that exits 0 without a verdict line refuses as well. The cost is stated, not hidden: a break the PR adds to a row that is
+red on the base is not seen until the base is green again. This applies to
+the fourteen rows only; any other failed gate or row refuses.
+
+**What this does not re-run.** Selftests, fixture replays and checks of the
+event itself do not read the base side. The other 89 `tree` rows the local
+tier runs stay judged on merge(event base, head)
+only, and so do the job's direct steps that read the merged checkout (core-lib
+purity, `select-language-reference-examples --check-all`, and the other
+steps outside the tier). A defect one of them would find only in the
+combination with the base move passes, and no required check re-judges them
+on the landed tree (`release-seals.yml` audits seals only: every published commit
+since its last successful run, through `scripts/check/release-seals-range.shs`;
+one run works and one waits per branch, and the `base` input of a manual run
+skips a commit that can never be checked).
+Adding a row is one id in `TREE_IDS`. A PR that shrinks a baseline under
+`scripts/check` or `config/check` is judged against the live tip's copy and
+refused on a moved base; so is a merge that changes
+`config/check/bootstrap_protected_scripts*` against the live tip (the
+launcher's permission check is not reproduced). `--selftest` (70 checks over
+scratch repositories, including two reseals of one record meeting, a
+combination-only break, a gate or row program rewritten by the PR, an unknown
+row shape, a missing id and the workflow step itself) runs in the required
+job on release PRs only.
+
 ## Pre-push guards
 
 **(2026-09-28) Merging main into a stale PR branch no longer trips the 64-commit bound:** `check-push-must-pass.shs` excludes `refs/remotes/<remote>/main` from the conflict-tree union and uses the tip's merge-base with it as the per-ref range base, so only the branch's own commits count; `check-tree-size-push.shs` bands a merge against its closest parent. Missing remote main ⇒ NOTE on stderr and the old range (fail-closed); 65 genuinely new commits still FAIL. **(2026-11-17) Release lines too:** the per-ref base is the closest unique merge-base among remote main and every `refs/remotes/<remote>/release/<x.y>` (conflict-tree union already excluded advertised release tips), so merging an advanced `release/1.0.0` into a release-based PR counts only the branch's own commits (selftest: release-line merge fixture).
@@ -436,7 +548,7 @@ Details and the fixture-based proofs:
 
 - **No `.jjconflict-*` trees in the outgoing range — run `sh scripts/check/check-no-conflict-tree-push.shs` (exit 0 = safe).** With no argument it checks `main@origin..@-`, exactly what `jj git push --bookmark main` sends. **`jj git push` does NOT block a conflict commit**; on 2026-07-25 one was pushed and `main` carried no source files at all across two commits until it was repaired. A jj conflict commit's git tree contains *only* `.jjconflict-base-0/` and `.jjconflict-side-N/`, so a clone gets an empty repo. Symptom to recognise: `git cat-file -p <sha>:<path>` says *"exists on disk, but not in <sha>"* — that reads like one missing file but means the whole tree is gone; confirm with `git ls-tree --name-only <sha>`. Range only — never `main@{0}` (that sweeps the whole reflog).
 - **No literal conflict-marker text in pushed file content — run `sh scripts/check/check-no-conflict-markers-push.shs` (exit 0 = safe).** Same default range as the tree guard. This catches a different failure than the one above: a `jj rebase` can inject conflict-marker text into file CONTENT (both jj's `<<<<<<< conflict N of M` / `%%%%%%%` / `>>>>>>> ... ends` style and git's classic `<<<<<<< HEAD` / `=======` / `>>>>>>>` style) without the commit being tree-conflicted, so the tree guard misses it. On 2026-07-30 exactly this happened: a rebase wrote markers into 38 tracked files, including the Rust seed `src/compiler_rust/runtime/src/value/mod.rs`, breaking every seed build. The guard flags a file only when it has a matching open+close marker pair, so prose that merely mentions marker syntax (e.g. this file, jj's own vendored docs) doesn't false-positive.
-- **No structurally wrong tree in the outgoing range — run `sh scripts/check/check-tree-size-push.shs` (exit 0 = safe).** Same default range as the two guards above. This is the gate that the other two cannot be: they only recognise `.jjconflict*` entries and literal marker text, so a tree truncated for any OTHER reason — a git index truncated by ENOSPC, an API `base_tree` landing that silently inherited an already-wiped base — passes both. `main` was wiped to near-zero files **twice in 24 hours** that way (`118c636ead8`: 109,375 files → 4) with every guard green; the only thing that ever caught it was a human counting `git ls-tree -r --name-only $C | wc -l`. Four fail-closed checks: **size band** (±0.15% of the base the push replaces, *plus* an absolute 90,000/150,000 floor and ceiling — the absolute floor is the only check that fires when the BASE is itself already wiped and the delta is therefore zero); **duplicate tree entries** (a real corruption listed `src/lib` twice at **109,815 files — higher than the healthy 109,543** — so a floor-only check is blind to it; `git fsck` is authoritative but takes >2min here, use it for investigation not gating); **`src/` entry band** 13..25 (measured 15, the corruption showed 9 — the strongest single signal); and **load-bearing path floors** (`src/runtime ≥ 150` — measured 185, corruption showed 0, a proven canary. `src/std` is NOT a canary: it holds one file, so a non-empty test on it is vacuous). A lane that legitimately moves more than the band allows states `--expect-files <n>`, which RECORDS the expected post-count in the verdict and recentres the band — every other check still applies, and there is no flag or env var that turns one off. `--selftest` runs before every scan and is fatal (14 fixtures). Proofs, including a real `git push` where the duplicate-entry fixture was blocked by this guard ALONE: `doc/08_tracking/bug/no_automated_tree_size_gate_2026-08-01.md`.
+- **No structurally wrong tree in the outgoing range — run `sh scripts/check/check-tree-size-push.shs` (exit 0 = safe).** Same default range as the two guards above. This is the gate that the other two cannot be: they only recognise `.jjconflict*` entries and literal marker text, so a tree truncated for any OTHER reason — a git index truncated by ENOSPC, an API `base_tree` landing that silently inherited an already-wiped base — passes both. `main` was wiped to near-zero files **twice in 24 hours** that way (`118c636ead8`: 109,375 files → 4) with every guard green; the only thing that ever caught it was a human counting `git ls-tree -r --name-only $C | wc -l`. Four fail-closed checks: **size band** (±0.15% of the base the push replaces, *plus* an absolute 90,000/150,000 floor and ceiling — the absolute floor is the only check that fires when the BASE is itself already wiped and the delta is therefore zero); **duplicate tree entries** (a real corruption listed `src/lib` twice at **109,815 files — higher than the healthy 109,543** — so a floor-only check is blind to it; `git fsck` is authoritative but takes >2min here, use it for investigation not gating); **`src/` entry band** 13..25 (measured 15, the corruption showed 9 — the strongest single signal); and **load-bearing path floors** (`src/runtime ≥ 150` — measured 185, corruption showed 0, a proven canary. `src/std` is NOT a canary: it holds one file, so a non-empty test on it is vacuous). A lane that legitimately moves more than the band allows states `--expect-files <n>`, which RECORDS the expected post-count in the verdict and recentres the band — every other check still applies, and there is no flag or env var that turns one off. To carry that count into CI, put `Expected-Tree-Files: <n>` as a trailer on the LAST commit of the PR: the push hook and the required CI step "Check the size of the merged tree against the base" both read it. That step compares the merge commit with the BASE only (`--merge-result <base> <merge>`), because the closest-parent band accepts a merge that kept a damaged PR head. `--selftest` runs before every scan and is fatal (36 fixtures). Proofs, including a real `git push` where the duplicate-entry fixture was blocked by this guard ALONE: `doc/08_tracking/bug/no_automated_tree_size_gate_2026-08-01.md`.
 - **Test-tree divergence guard RETIRED (2026-11-09, owner decision).** `test/01_unit` and `test/02_integration` are the only unit/integration trees; the legacy `test/unit` and `test/integration` shadow trees were migrated (unique specs kept) and deleted, so `check-test-tree-divergence*.shs` and its baseline no longer exist. Do not recreate a second mirror tree.
 - **The Rust seed must still compile — run `sh scripts/check/check-seed-builds-push.shs` (exit 0 = safe).** Same default range as the guards above. This closes a gap none of them cover: they all check tree STRUCTURE (conflict trees, marker text, tree size, test-tree divergence, revert patterns) — none of them compiles anything. Incident 2026-08-11: `origin/main` was found unbuildable — `cargo build --release --bin simple` in `src/compiler_rust` failed with unresolved-import (E0432) and missing-enum-variant (E0599) errors from two independent incomplete changes that landed hours apart, and every existing guard passed because a structurally clean tree can still fail to compile. Mechanism **(changed 2026-08-18 — the old path filter was FAIL-OPEN; see below)**: the guard digests the seed's own CONTENT at the new tip (the git tree object ids of `src/compiler_rust` and `src/runtime` plus the `Cargo.lock` blob id) and skips compiling **only** when that exact content has already been recorded green by a previous run of this guard (marker dir `$SEED_GREEN_MARKER_DIR`, default `/mnt/data/.seed-build-guard-green`, written only after a genuine green compile; deleting it is always safe and merely forces recompilation). The files-changed count is still reported for non-vacuity — a docs-only push reports `n > 0`, never `n = 0` — but it no longer *decides* anything. Otherwise the guard materialises the NEW tip into an isolated `git worktree add --detach` (never the shared, contested working copy) and runs `cargo check --release --bin simple` — deliberately `check` not a full `build`: `check` runs the complete frontend (parse/resolve/type-check/borrow-check) and only skips codegen+link, so it catches E0432/E0599-class errors identically to `build` while being materially cheaper; the guard's own `--selftest` proves this by `cargo check`ing a fixture with a deliberate unresolved import and a nonexistent enum variant and asserting both the FAIL and the exact `E0432`/`unresolved import` text, plus a clean sibling fixture that must PASS. Uses a dedicated `CARGO_TARGET_DIR` under `/mnt/data` (fast NVMe, not the space-constrained root fs), reused warm across runs; `KEEP_BUILD_DIR=1` keeps the worktree for debugging. **Why the path filter had to go (incident 2026-08-18, `doc/08_tracking/bug/origin_main_unbuildable_missing_half_1e40de916bb_2026-08-18.md`):** `origin/main` sat unbuildable again — E0432 at `compiler/src/interpreter_call/core/function_exec.rs:10` (importing `module_globals_generation`, which existed nowhere at origin) and E0599 at `compiler/src/interpreter_sffi.rs:125` — while every push over it reported PASS, because origin's tip commits were docs-only and the filter short-circuited without compiling anything. The filter's inference ("the range didn't touch the seed, so buildability cannot have REGRESSED") is true and beside the point: it presumes the base was green, and nothing ever established that, so one broken base launders every later docs-only push into a green verdict. This is the same fail-open `check-c-runtime-compiles-push.shs` avoided by being tree-scoped. The fix keeps a fast path (a full `cargo check` is 1-2 min warm on this host and this guard runs on every push; a guard that is routed around with `--no-verify` protects nothing) but rests it on a **positive proof** — "this exact seed content was compiled and passed" — instead of an absence. Content-keying rather than commit-keying matters because shas churn constantly under rebase, so a per-commit green cache would almost always miss. Verified against reality: on the real broken tip the guard now says `FAIL — cargo check failed in e9e22a1230f: error[E0592]: duplicate definitions with name INLINE_INT_BITS` (exit 1) for the *docs-only* range `e9e22a1230f~1..e9e22a1230f`, and PASSes on the tree carrying the missing half `1e40de916bb`.
 
@@ -518,8 +630,9 @@ own merge-tree + CRC + rt-delta checks. Details:
   a writer fills a new sidecar with the fixed line `seal-of <repo-relative path of X.sdn>`
   (`csm_anchor` / `csm_anchor_text`), so each reseal is an exact git rename and
   two of them meet as `CONFLICT (rename/rename)` on a git merge, rebase or
-  cherry-pick — GitHub marks the second PR DIRTY, which even `--admin` cannot
-  merge. Empty sidecars are never rename-detected: PR #17499's rebased commit
+  cherry-pick. **(2026-12-25)** GitHub does not reliably mark the second PR DIRTY:
+  #20533, #20649 and #20655 were merged with both seals, so check with
+  `git merge-tree` before merging (§ "Force-landing a PR"). Empty sidecars are never rename-detected: PR #17499's rebased commit
   kept its own new seal beside the base's, was admin-merged, and left release
   red (`tracking_seal_drift_after_release_merge_2026-12-11`, repaired by
   #17505). Resolve with `gh-pr-sdn-sync.shs <pr>` or `pr-fix-land.shs` (both
@@ -529,11 +642,14 @@ own merge-tree + CRC + rt-delta checks. Details:
   merges by path, without rename detection. After any merge touching a sealed file run
   `sh scripts/check/reseal-sdn-crc32.shs <file.sdn>` (it strips legacy headers
   and keeps exactly one sidecar) and commit the `.csm` changes with the data.
-  On a `bug_db.sdn` conflict: union the rows, delete every `bug_db.*.csm`, run
+  `bug_db.sdn` is frozen: `push-sdn-row-shape` refuses a new row there (it belongs in
+  `db/<bug_id>.sdn`). On a conflict in it: union the rows, delete every `bug_db.*.csm`, run
   reseal. `sdn-rows-merge.shs` / `gh-pr-sdn-sync.shs` still union rows; the
   latter now leaves exactly one resealed `.csm` in the merge tree. Writers
   (`bug.spl`, `todo.spl`, `core.spl`, `bug-claim.shs`, `sync-tracking-db-status.shs`)
   add the new seal first, publish the data, then prune the old seals.
+  **(2026-12-25)** The blocking row `push-sdn-seal-presence` judges the sealed files a push
+  touches completely (exactly one seal, right hash); untouched drift stays a NOTE.
 - **`bug_db.sdn` row conflicts resolve automatically (2026-11-03).** Its (pre-sidecar) line 1
   `#sdn-crc32:` seal changes on every row edit, so any two PRs touching rows
   used to conflict. `.gitattributes` maps it to `merge=sdn-rows`;

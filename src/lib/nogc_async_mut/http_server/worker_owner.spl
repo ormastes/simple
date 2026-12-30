@@ -30,14 +30,19 @@ while not shutdown:
 ```
 """
 
+# Worker's methods are split over three modules that call each other. Native
+# code resolves a method only through an import, so each imports the others.
+use std.nogc_async_mut.http_server.worker
+use std.nogc_async_mut.http_server.worker_connection_extensions
+use std.nogc_async_mut.http_server.worker_websocket
 use std.common.types.{Timestamp}
-use std.io.driver.{IoDriver}
+use std.io.driver.{IoDriver, IO_LISTENER_OVER}
 use std.io.net_backend.{NetBackendCapabilities, net_backend_summary}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_bind,
     tcp_backend_bind_with_reuseport,
     tcp_backend_close,
-    tcp_backend_local_addr,
+    tcp_backend_peer_addr,
     tcp_backend_set_nodelay,
     tcp_backend_set_nonblocking
 }
@@ -52,33 +57,40 @@ use std.http_server.connection.{Connection}
 use std.http_server.router.{AsyncRouter}
 use std.http_server.middleware.{MiddlewarePipeline}
 use std.http_server.response.{
+    with_default_security_headers,
     serialize_response, build_error, build_not_found, build_internal_error,
     build_phase_response
 }
 use std.http_server.handler.{HandlerRegistry}
 use std.http_server.error.{HttpServerError}
-use std.common.net.http_core.{path_is_safe}
+use std.common.net.http_core.{request_path_refusal}
 use std.http_server.security_context.{dispatch_with_task_remote_security_context}
 use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_task_key, enter_scheduler_task_id, exit_scheduler_task_id}
 use std.nogc_async_mut.io.tls.{TlsConfig}
-use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
-use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
-use std.nogc_async_mut.io.file_ops.{file_read_text, file_exists, file_size}
+use std.nogc_async_mut.io.tls_handshake.{TLS_HANDSHAKE_TIMEOUT_MS, TlsServerHandshake}
+use std.nogc_async_mut.io.file_ops.{file_size, file_stat}
+use std.nogc_async_mut.io.dir_ops.{is_dir}
+use std.http_server.static_file.{static_file_real_path}
 use std.http_server.range.{
     find_header, parse_range_header,
-    build_range_response, build_multipart_range_response,
-    generate_boundary
+    build_range_response
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.protocol_handler.{ProtocolKind, protocol_from_alpn}
-use std.http_server.h2_connection.{H2Connection}
+use std.http_server.h2_connection.{H2Connection, H2HeldAnswers}
+use std.http_server.h2_async_dispatch.{H2AsyncDispatch, RunningAsyncJobs}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.compression.{compress_response}
+use std.http_server.send_queue.{SendQueue}
+use std.http_server.ws_endpoint.{WsConnection, WsOutbox}
+use std.http_server.worker_reports.{SocketReports}
 use std.http_server.worker_wire.{
+    PendingTlsHandshake,
     TlsSessionState,
     is_dynamic_handler,
     worker_static_file_route,
     worker_static_file_fallback_response,
+    worker_static_file_start_response,
     worker_sendfile_open_path_for_pending
 }
 use std.common.net.tls_application_record_stream_v1.{
@@ -99,11 +111,16 @@ pub(package) val OP_CLOSE_SENDFILE = 5
 # Worker
 # ============================================================================
 
+# The TLS 1.2 handshake never completes, so every client would be cut off.
+pub(package) val TLS_NOT_AVAILABLE: text = "TLS is not available in this server; put a proxy that terminates TLS in front of it (doc/08_tracking/bug/async_http_tls_listener_incomplete_2026-12-22.md)"
+
 pub struct WorkerResourceSnapshot:
     """Read-only ownership counters exposed for lifecycle verification."""
     pub active_count: i64
     pub active_connections: i64
     pub h2_connections: i64
+    @allow(primitive_api)  # reason: a count, as its siblings
+    pub ws_connections: i64
     pub pending_operations: i64
     pub pending_sendfiles: i64
     pub open_sendfiles: i64
@@ -119,15 +136,21 @@ pub class Worker:
     """
     worker_id: i64
     driver: IoDriver
+    # For the last bytes of a connection only; see send_last_bytes
+    last_driver: IoDriver
     net_capabilities: NetBackendCapabilities
     net_backend_summary: text
     listener_fd: i64
     connections: Dict<i64, Connection>
     h2_connections: Dict<i64, H2Connection>
+    ws_connections: Dict<i64, WsConnection>
+    ws_outbox: WsOutbox
     op_to_fd: Dict<i64, i64>
     op_type: Dict<i64, i64>
     sendfile_pending: Dict<i64, (text, i64, i64)>
     sendfile_open_files: Dict<i64, i64>
+    # What the socket of a connection has still to take.
+    send_queues: Dict<i64, SendQueue>
     router: AsyncRouter
     pipeline: MiddlewarePipeline
     handler_registry: HandlerRegistry
@@ -141,6 +164,7 @@ pub class Worker:
     static_file_sendfile_count: i64
     static_file_fallback_count: i64
     tls_config: TlsConfig?
+    tls_handshakes: Dict<i64, PendingTlsHandshake>
     tls_sessions: Dict<i64, TlsSessionState>
     tls_rx_streams: Dict<i64, TlsApplicationRecordStreamV1>
     # Per-fd async handler job tracking (see worker.spl): fd -> admitted
@@ -148,13 +172,19 @@ pub class Worker:
     # worker-owned response mailbox keyed by job_id. The worker stays the
     # sole socket reader while a job is pending.
     async_job_by_fd: Dict<i64, i64>
+    async_running: RunningAsyncJobs
+    # Answer bytes that wait for HTTP/2 clients
+    h2_held: H2HeldAnswers
     async_channel_by_fd: Dict<i64, i64>
     async_fd_by_job: Dict<i64, i64>
     async_response_by_job: Dict<i64, HttpResponseData>
+    h2_async_dispatch: H2AsyncDispatch
     async_inbox: Channel
     async_job_seq: i64
     last_reap_ms: Timestamp
     h1_evidence_reported_at: Timestamp
+    # What the server knows of the sockets
+    reports: SocketReports
 
     pub static fn create(worker_id: i64, config: ServerConfig,
                      router: AsyncRouter, pipeline: MiddlewarePipeline,
@@ -175,6 +205,8 @@ pub class Worker:
         Returns:
             Initialized Worker or BindFailed error
         """
+        if config.tls_enabled:
+            return Err(HttpServerError.TlsError(TLS_NOT_AVAILABLE))
         val driver = IoDriver.new()
         val caps = driver.net_capabilities()
         val backend_summary = net_backend_summary(caps)
@@ -186,42 +218,24 @@ pub class Worker:
             ))
 
         tcp_backend_set_nonblocking(listen_fd, true)
-
-        # Build TLS config when TLS is enabled (no separate bind — reuse TCP listener fd)
-        var tls_cfg: TlsConfig? = None
-        if config.tls_enabled:
-            val chain_result = TlsCertificateChain.from_pem_file(config.tls_cert_path)
-            var chain: TlsCertificateChain
-            match chain_result:
-                Ok(c):
-                    chain = c
-                Err(msg):
-                    tcp_backend_close(listen_fd)
-                    driver.close()
-                    return Err(HttpServerError.TlsError("Worker {worker_id}: certificate load failed: {msg}"))
-            val key_result = TlsPrivateKey.from_pem_file(config.tls_key_path)
-            var key: TlsPrivateKey
-            match key_result:
-                Ok(k):
-                    key = k
-                Err(msg):
-                    tcp_backend_close(listen_fd)
-                    driver.close()
-                    return Err(HttpServerError.TlsError("Worker {worker_id}: private key load failed: {msg}"))
-            tls_cfg = TlsConfig.server(chain, key)
+        val held = H2HeldAnswers.none(config.trusted_proxies)
 
         Ok(Worker(
             worker_id: worker_id,
             driver: driver,
+            last_driver: IoDriver.new(),
             net_capabilities: caps,
             net_backend_summary: backend_summary,
             listener_fd: listen_fd,
             connections: {},
             h2_connections: {},
+            ws_connections: {},
+            ws_outbox: WsOutbox(held: held, ready: [], last_id: 0),
             op_to_fd: {},
             op_type: {},
             sendfile_pending: {},
             sendfile_open_files: {},
+            send_queues: {},
             router: router,
             pipeline: pipeline,
             handler_registry: handler_registry,
@@ -234,17 +248,22 @@ pub class Worker:
             accept_op_id: 0,
             static_file_sendfile_count: 0,
             static_file_fallback_count: 0,
-            tls_config: tls_cfg,
+            tls_config: None,
+            tls_handshakes: {},
             tls_sessions: {},
             tls_rx_streams: {},
             async_job_by_fd: {},
+            async_running: RunningAsyncJobs.none(config.trusted_proxies),
+            h2_held: held,
             async_channel_by_fd: {},
             async_fd_by_job: {},
             async_response_by_job: {},
+            h2_async_dispatch: H2AsyncDispatch.create(),
             async_inbox: channel_new(),
             async_job_seq: 0,
             last_reap_ms: Timestamp(value: 0),
-            h1_evidence_reported_at: Timestamp(value: 0)
+            h1_evidence_reported_at: Timestamp(value: 0),
+            reports: SocketReports.new(config.max_connections)
         ))
 
     pub(package) me run():
@@ -256,12 +275,11 @@ pub class Worker:
         self.accept_op_id = self.driver.submit_accept(self.listener_fd)
         self.driver.flush()
         if self.accept_op_id < 0:
-            if val status = self.status:
-                status.send("failed")
+            self.report("failed")
             self.shutdown_requested = true
         else:
-            if val status = self.status:
-                status.send("ready")
+            self.report("loop {self.driver.event_loop()}")
+            self.report("ready")
 
         while not self.shutdown_requested:
             val msg: text? = self.control.try_recv()
@@ -271,6 +289,10 @@ pub class Worker:
                     break
                 elif cmd == "drain":
                     self.draining = true
+                elif cmd.starts_with("read ") and self.reports.were_read(cmd):
+                    self.report("reset")
+                    for fd in self.connections.keys() + self.h2_connections.keys() + self.ws_connections.keys() + self.tls_handshakes.keys():
+                        self.report("open {fd}")
 
             # Typed async handler completions: the submitter signals a scalar
             # job_id on the worker inbox once the response is parked. Drained
@@ -297,31 +319,68 @@ pub class Worker:
                     if self.draining:
                         if result >= 0:
                             tcp_backend_close(result)
+                    elif self.driver.poll_flags(completion_index) == IO_LISTENER_OVER:
+                        # Its connections are served to their end.
+                        self.draining = true
+                        print "[SimpleServer] a worker takes no new connections: the event loop refuses its listener"
+                        self.report("listener refused")
                     else:
                         self.handle_accept(result, now)
                 else:
                     self.handle_completion(op_id, result, completion_index, now)
                 completion_index = completion_index + 1
 
-            val total_conns = self.connections.len() + self.h2_connections.len()
-            if total_conns > 0 and now - self.last_reap_ms.value >= 1000:
+            # A callback of an endpoint may have given something to any client.
+            self.send_websockets(now)
+
+            # Enforce TLS handshake deadlines promptly on every poll tick.
+            if self.tls_handshakes.len() > 0:
+                self._reap_expired_tls_handshakes(now)
+
+            # Endpoints count here, not their clients: they tick without clients too.
+            val swept = self.connections.len() + self.h2_connections.len() + self.handler_registry.websockets.len() + self.tls_handshakes.len()
+            if swept > 0 and now - self.last_reap_ms.value >= 1000:
                 self.reap_expired(now)
                 self.last_reap_ms = Timestamp(value: now)
 
             if self.draining and self.active_count == 0:
-                if val status = self.status:
-                    status.send("drained")
+                self.report("drained")
                 self.shutdown_requested = true
 
         self.close_all_connections()
-        tcp_backend_close(self.listener_fd)
+        # Said before each close: in the other order the server could close the
+        # number a second time.
+        self.report("loop -1")
         self.driver.close()
+        self.last_driver.close()
+        self.report("ended")
+        tcp_backend_close(self.listener_fd)
+
+    pub(package) me report(line: text):
+        """Tells the server. A line about a socket waits only up to a bound."""
+        self.reports.sent = self.reports.sent + 1
+        if val status = self.status:
+            status.send(line)
+
+    pub(package) me report_socket(line: text):
+        val told = self.reports.about_socket(line)
+        if told != "":
+            if val status = self.status:
+                status.send(told)
+
+    @allow(primitive_api)  # reason: a socket number, as in the other methods of the worker
+    pub(package) me close_client(fd: i64):
+        """The only close of a socket that was reported. The server must not
+        have its number any more when another worker gets the number again."""
+        self.report_socket("shut {fd}")
+        tcp_backend_close(fd)
 
     pub me abort_start():
         self.shutdown_requested = true
         self.close_all_connections()
         tcp_backend_close(self.listener_fd)
         self.driver.close()
+        self.last_driver.close()
 
     # ========================================================================
     # Accept
@@ -342,6 +401,7 @@ pub class Worker:
             tcp_backend_close(client_fd)
             return
 
+        self.report_socket("open {client_fd}")
         tcp_backend_set_nonblocking(client_fd, true)
         tcp_backend_set_nodelay(client_fd, true)
 
@@ -350,57 +410,66 @@ pub class Worker:
             self.handle_tls_accept(client_fd, now)
             return
 
-        val peer = tcp_backend_local_addr(client_fd) ?? "unknown"
-        val conn = Connection.new(client_fd, peer, now)
+        self.start_h1_connection(client_fd, now)
+
+    @allow(primitive_api)  # reason: package-internal Worker socket fd and epoch-ms matching start_h1_connection
+    pub(package) me track_h1_connection(client_fd: i64, now: i64):
+        """Register an accepted HTTP/1 socket without arming its first recv."""
+        val peer = tcp_backend_peer_addr(client_fd) ?? "unknown"
+        var conn = Connection.new(client_fd, peer, now)
+        conn.set_max_body(self.config.client_max_body_size)
 
         self.connections[client_fd] = conn
         self.active_count = self.active_count + 1
 
-        val recv_op = self.driver.submit_recv(client_fd, 8192)
+    pub(package) me start_h1_connection(client_fd: i64, now: i64):
+        """Track an accepted (and, for TLS, handshaken) HTTP/1 socket."""
+        self.track_h1_connection(client_fd, now)
+
+        val recv_op = self.driver.submit_recv_raw(client_fd, 8192)
         self.op_to_fd[recv_op] = client_fd
         self.op_type[recv_op] = OP_RECV
 
     pub(package) me handle_tls_accept(client_fd: i64, now: i64):
-        """Perform TLS handshake on an accepted fd and dispatch by ALPN.
+        """Start a non-blocking TLS 1.2 handshake on an accepted fd.
 
-        Uses perform_server_handshake from the TLS module to complete the
-        handshake synchronously. On success, stores session keys for
-        record-layer encrypt/decrypt, then dispatches via dispatch_by_alpn
-        for HTTP/1.1 or HTTP/2. On failure, closes the fd.
-
-        The protocol comes from `state.alpn`, negotiated during the
-        handshake (RFC 7301) and echoed back to the client in ServerHello.
-        It is "" when the client offered no ALPN extension, which routes
-        the connection to HTTP/1.1.
+        Registers an incremental TlsServerHandshake state machine on the
+        worker's shared IoDriver and returns immediately to the event loop so
+        other connections keep being served while this handshake progresses.
+        The whole handshake is bounded by the read timeout and never longer
+        than TLS_HANDSHAKE_TIMEOUT_MS. On completion, installs session keys
+        and dispatches via dispatch_by_alpn (HTTP/1.1 or HTTP/2). On failure
+        or timeout, closes the fd cleanly.
         """
-        var cfg = self.tls_config
-        val hs_result = perform_server_handshake(
-            self.driver,
-            client_fd,
-            cfg
-        )
-        match hs_result:
-            Ok(state):
-                val keys = match state.session_keys:
-                    Some(session_keys):
-                        session_keys
-                    nil:
-                        tcp_backend_close(client_fd)
-                        return
-                # Store TLS session keys for this connection so recv/send
-                # paths can decrypt/encrypt TLS application data records.
-                # Use seq values from the handshake state: both Finished messages
-                # consume seq 0, so application data begins at client_seq=1, server_seq=1.
-                self.tls_sessions[client_fd] = TlsSessionState(
-                    keys: keys,
-                    cipher_suite: state.cipher_suite,
-                    client_seq: state.client_seq,
-                    server_seq: state.server_seq
+        val cfg_opt = self.tls_config
+        match cfg_opt:
+            None:
+                self.close_client(client_fd)
+                return
+            Some(cfg):
+                val limit = self.config.read_timeout_ms
+                val timeout_ms = if limit > 0 and limit < TLS_HANDSHAKE_TIMEOUT_MS: limit else: TLS_HANDSHAKE_TIMEOUT_MS
+                val pending = PendingTlsHandshake(
+                    handshake: TlsServerHandshake.new(cfg),
+                    deadline: Timestamp(value: now + timeout_ms),
+                    completed_state: None,
+                    trailing_rx: []
                 )
-                self.tls_rx_streams[client_fd] = tls_application_record_stream_new_v1(state.client_seq)
-                self.dispatch_by_alpn(state.alpn, client_fd, now)
-            Err(e):
-                tcp_backend_close(client_fd)
+                self.tls_handshakes[client_fd] = pending
+                self.active_count = self.active_count + 1
+                val recv_op = self.driver.submit_recv_raw(client_fd, 8192)
+                self.op_to_fd[recv_op] = client_fd
+                self.op_type[recv_op] = OP_RECV
+
+    me _reap_expired_tls_handshakes(now: i64):
+        if self.tls_handshakes.len() == 0:
+            return
+        var expired: [i64] = []
+        for fd in self.tls_handshakes.keys():
+            if now >= self.tls_handshakes[fd].deadline.value:
+                expired.push(fd)
+        for fd in expired:
+            self.close_tls_handshake(fd)
 
     # ========================================================================
     # I/O Completions
@@ -428,9 +497,11 @@ pub class Worker:
             PhaseResult.Respond(status, reason, headers, body):
                 val resp = build_phase_response(status, reason, headers, body)
                 self.send_response(fd, resp, now)
+                self.pipeline.run_log_phase(request, self.config)
                 return
             PhaseResult.Error(status, msg):
                 self.send_error(fd, status, msg, now)
+                self.pipeline.run_log_phase(request, self.config)
                 return
             PhaseResult.Continue:
                 val phase_allowed = true
@@ -441,6 +512,10 @@ pub class Worker:
         val route_result = self.router.route(request)
         match route_result:
             Ok((location, params)):
+                if self.handler_registry.websockets.contains_key(location.handler_type):
+                    self.open_websocket(fd, self.handler_registry.websockets[location.handler_type], request, now)
+                    self.pipeline.run_log_phase(request, self.config)
+                    return
                 # Async-first: a location whose handler_type was admitted as
                 # an async submitter is handed to the typed job registry and
                 # the connection is parked until the completion signal; only
@@ -456,8 +531,10 @@ pub class Worker:
                     self.execute_handler_with_remote_security_context(location, request)
                 else:
                     self.inline_static_handler(location, request)
-                resp = compress_response(request, resp)
+                # 0: the next request is read only when the answer before it is sent.
+                resp = compress_response(request, self._bounded_answer(0, request.peer_addr, resp))
                 self.send_response(fd, resp, now)
+                self._count_h1_answer(fd)
 
             Err(e):
                 match e:
@@ -471,19 +548,25 @@ pub class Worker:
         self.pipeline.run_log_phase(request, self.config)
 
     pub(package) me inline_static_handler(location: LocationConfig, request: HttpRequestData) -> HttpResponseData:
+        # Only a location configured as static reads files. The HTTP/2 path
+        # calls this for every location.
+        if is_dynamic_handler(location.handler_type):
+            return build_not_found()
         val root = location.root
         val path = request.path
         # AC-3 defence in depth: never build a filesystem path from an unsafe
         # request path, even if a caller bypassed the router guard.
-        if not path_is_safe(path):
+        if request_path_refusal(path) != "":
             var bad = default_response_data(400, "Bad Request", "unsafe path")
             bad.headers = [("Content-Type", "text/plain"), ("Server", "SimpleServer")]
             return bad
-        val full_path = root + path
-        if not file_exists(full_path):
+        val full_path = static_file_real_path(root, root + path)
+        if full_path == "" or is_dir(full_path):
             return build_not_found()
 
         val size = file_size(full_path)
+        if size < 0:
+            return build_not_found()
         var ctype = "application/octet-stream"
         if path.ends_with(".html") or path.ends_with(".htm"):
             ctype = "text/html; charset=utf-8"
@@ -507,7 +590,9 @@ pub class Worker:
         val range_hdr = find_header(request.headers, "Range")
         if range_hdr.?:
             # If-Range: only honor Range when ETag matches
-            var honor_range = true
+            # Several ranges are answered with the whole file (RFC 9110, 14.2):
+            # a list of overlapping ones would multiply the bytes sent.
+            var honor_range = not ("" + range_hdr).contains(",")
             val if_range_val = find_header(request.headers, "If-Range")
             if if_range_val.?:
                 val ir = "" + if_range_val
@@ -518,11 +603,7 @@ pub class Worker:
                 val parsed = parse_range_header(range_hdr, size)
                 match parsed:
                     Ok(ranges):
-                        if ranges.len() == 1:
-                            return build_range_response(ranges, size, ctype, full_path, etag)
-                        else:
-                            val boundary = generate_boundary()
-                            return build_multipart_range_response(ranges, size, ctype, boundary, full_path, etag)
+                        return build_range_response(ranges, size, ctype, full_path, etag)
                     Err(e):
                         # 416 Range Not Satisfiable
                         return HttpResponseData(
@@ -542,8 +623,11 @@ pub class Worker:
                         )
 
         # Full 200 response with Accept-Ranges and ETag
-        val content = file_read_text(full_path)
-        var resp = default_response_data(200, "OK", content)
+        # Never through text: a file that is not UTF-8 would lose its body.
+        var resp = default_response_data(200, "OK", "")
+        if size > 0:
+            resp.body_file = full_path
+            resp.body_length = size
         resp.headers = [
             ("Content-Type", ctype),
             ("Content-Length", "{size}"),
@@ -597,21 +681,25 @@ pub class Worker:
         if not self.connections.contains_key(fd):
             return
 
-        var response = resp
+        # First, so a bodyless answer never opens or sends its file either.
+        val sendable = with_default_security_headers(self.connections[fd].response_for_request(resp), self.config.tls_enabled)
+        var response = sendable
+        var file_modified = 0
 
         # TLS connections must use portable-read for file bodies (sendfile bypasses encryption)
         # NOTE: contains_key presence test, not .get() — Dict<K, class> .get()
         # returns a corrupt payload under native codegen.
         if self.tls_sessions.contains_key(fd):
-            if (worker_static_file_route(self.net_capabilities, resp) == "sendfile" or
-                worker_static_file_route(self.net_capabilities, resp) == "portable-read"):
-                response = worker_static_file_fallback_response(resp)
+            if (worker_static_file_route(self.net_capabilities, sendable) == "sendfile" or
+                worker_static_file_route(self.net_capabilities, sendable) == "portable-read"):
+                response = worker_static_file_fallback_response(sendable)
                 self.static_file_fallback_count = self.static_file_fallback_count + 1
         else:
-            if worker_static_file_route(self.net_capabilities, resp) == "portable-read":
-                response = worker_static_file_fallback_response(resp)
+            if worker_static_file_route(self.net_capabilities, sendable) == "portable-read":
+                file_modified = file_stat(sendable.body_file)
+                response = worker_static_file_start_response(sendable)
                 self.static_file_fallback_count = self.static_file_fallback_count + 1
-            elif worker_static_file_route(self.net_capabilities, resp) == "sendfile":
+            elif worker_static_file_route(self.net_capabilities, sendable) == "sendfile":
                 self.static_file_sendfile_count = self.static_file_sendfile_count + 1
 
         var c = self.connections[fd]
@@ -619,38 +707,36 @@ pub class Worker:
 
         # TLS encryption path: encrypt response bytes into TLS records
         if self.tls_sessions.contains_key(fd):
-            # The byte serializer preserves compressed/binary bodies. Convert
-            # only at the TLS wire boundary, where text is explicitly a
-            # byte-preserving carrier.
+            # The byte serializer preserves compressed/binary bodies.
             c.set_response_bytes(response, keepalive_s)
             self.connections[fd] = c
-            self.submit_tls_send_bytes(fd, c.get_response_bytes_buf())
+            self._send_bytes(fd, c.get_response_bytes_buf(), false, now)
             return
 
         if worker_static_file_route(self.net_capabilities, response) == "sendfile":
             # Send headers first (text path), then chain sendfile on completion
             c.set_response(response, keepalive_s)
             self.connections[fd] = c
-            val bytes = c.get_response_bytes()
             self.sendfile_pending[fd] = (response.body_file, response.body_offset, response.body_length)
-            val op = self.driver.submit_send(fd, bytes)
-            self.op_to_fd[op] = fd
-            self.op_type[op] = OP_SEND
+            self._send_bytes(fd, c.get_response_bytes().bytes(), false, now)
         elif response.body_bytes.len() > 0:
             # Compressed or binary body — use bytes path to avoid text corruption
             c.set_response_bytes(response, keepalive_s)
             self.connections[fd] = c
-            val buf = c.get_response_bytes_buf()
-            val op = self.driver.submit_send_bytes(fd, buf)
-            self.op_to_fd[op] = fd
-            self.op_type[op] = OP_SEND
+            self._send_bytes(fd, c.get_response_bytes_buf(), false, now)
+            # A large file is read as the client takes it.
+            val start = response.body_bytes.len()
+            if sendable.body_file != "" and response.status == sendable.status and start < sendable.body_length:
+                var queue = self.send_queues[fd]
+                self.send_queues.remove(fd)
+                queue.add_file(sendable.body_file, sendable.body_offset + start, sendable.body_length - start, file_modified)
+                self.send_queues[fd] = queue
         else:
             c.set_response(response, keepalive_s)
             self.connections[fd] = c
-            val bytes = c.get_response_bytes()
-            val op = self.driver.submit_send(fd, bytes)
-            self.op_to_fd[op] = fd
-            self.op_type[op] = OP_SEND
+            # As bytes: only for them does every runtime tell how much a
+            # full socket took.
+            self._send_bytes(fd, c.get_response_bytes().bytes(), false, now)
 
     pub(package) me send_error(fd: i64, status: i64, msg: text, now: i64):
         """Send an error response and close."""
@@ -672,7 +758,7 @@ pub class Worker:
         ALPN string. Logs the chosen protocol and routes accordingly.
 
         Routing:
-          - Http1 (or empty ALPN) → standard handle_accept() H1 path
+          - Http1 (or empty ALPN) → start_h1_connection()
           - Http2                 → handle_h2_accept(): H2 framing + SETTINGS
           - Unsupported           → reject (unknown ALPN or H3-on-TCP)
 
@@ -689,12 +775,26 @@ pub class Worker:
             ProtocolKind.Unsupported:
                 # Unknown ALPN must not downgrade to H1. H3 is unsupported on
                 # this TCP/TLS owner and must arrive through a future QUIC owner.
-                tcp_backend_close(fd)
+                self.close_client(fd)
             ProtocolKind.Http1:
-                self.handle_accept(fd, now)
+                # Not handle_accept: that would start a second TLS handshake.
+                self.start_h1_connection(fd, now)
 
     pub(package) me reap_expired(now: i64):
         """Close connections that have exceeded their timeout."""
+        self._reap_expired_tls_handshakes(now)
+        # While a response is sent, the client is judged by what it takes.
+        val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
+        if self.send_queues.len() > 0:
+            for fd in self.send_queues.keys():
+                if not self.send_queues.contains_key(fd):
+                    continue
+                val slow = self._h1_takes_too_slowly(fd, now, write_timeout_ms)
+                if slow:
+                    self.h2_held.stalled = self.h2_held.stalled + 1
+                if slow or self.send_queues[fd].is_stalled(now, write_timeout_ms):
+                    self.close_wire_connection(fd)
+
         if self.connections.len() > 0:
             var to_close: [i64] = []
 
@@ -704,22 +804,37 @@ pub class Worker:
                     to_close.push(fd)
                 elif conn.is_read_timeout(now, self.config.read_timeout_ms):
                     to_close.push(fd)
-                elif conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                elif not self.send_queues.contains_key(fd) and conn.is_idle_timeout(now, self.config.idle_timeout_ms):
                     to_close.push(fd)
 
             for fd in to_close:
                 self.close_connection(fd)
 
-        # Reap idle H2 connections
+        # Reap idle H2 connections, and those that do not take their answers
         if self.h2_connections.len() > 0:
             var h2_to_close: [i64] = []
             for fd in self.h2_connections.keys():
-                val h2conn = self.h2_connections[fd]
-                if h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                var h2conn = self.h2_connections[fd]
+                val slow = h2conn.is_slow_and_large(now, write_timeout_ms, self.h2_held.share.is_scarce_and_large(h2conn.peer_addr))
+                self.h2_connections[fd] = h2conn
+                if slow:
+                    self.h2_held.stalled = self.h2_held.stalled + 1
                     h2_to_close.push(fd)
+                elif not self.send_queues.contains_key(fd):
+                    if h2conn.is_stalled(now, write_timeout_ms):
+                        self.h2_held.stalled = self.h2_held.stalled + 1
+                        h2_to_close.push(fd)
+                    elif h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                        h2_to_close.push(fd)
 
             for fd in h2_to_close:
                 self.close_h2_connection(fd)
+
+        self.sweep_websockets(now)
+
+        # Without an answer of its handler the client gets a 503.
+        for job_id in self.async_running.take_overdue(now):
+            self.deliver_async_completion(job_id, now)
 
 # Strict cross-file surface. The facade re-exports only Worker and its
 # read-only snapshot; completion tags stay package-visible to the extension.

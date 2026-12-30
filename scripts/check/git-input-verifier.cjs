@@ -52,7 +52,7 @@ function resolveExecutable(name) {
 }
 
 function verifyGitInputs({ checkout, revision, stage = checkout, inventory, git, gitSha256,
-    prefix = '', requireHead = false }) {
+    prefix = '', requireHead = false, requiredPath }) {
     if (!/^[0-9a-f]{40}$/.test(revision) || !Array.isArray(inventory) || inventory.length === 0) {
         throw new Error('expected an exact Git source commit and nonempty inventory');
     }
@@ -101,7 +101,7 @@ function verifyGitInputs({ checkout, revision, stage = checkout, inventory, git,
     // blob identity calculation, without applying working-tree filters.
     const args = ['ls-tree', '-rz', '--full-tree', revision];
     const pathBudget = [...wanted.keys()].reduce((size, name) => size + Buffer.byteLength(name) + 3, 0);
-    if (pathBudget <= 8000) args.push('--', ...wanted.keys());
+    if (!requiredPath && pathBudget <= 8000) args.push('--', ...wanted.keys());
     const rows = query(args);
     const block = Buffer.allocUnsafe(1024 * 1024);
     for (const row of rows.toString('utf8').split('\0')) {
@@ -109,7 +109,10 @@ function verifyGitInputs({ checkout, revision, stage = checkout, inventory, git,
         const split = row.indexOf('\t');
         const relative = row.slice(split + 1);
         const name = wanted.get(relative);
-        if (!name) continue;
+        if (!name) {
+            if (requiredPath?.(relative)) throw new Error(`required Git input missing from staged inventory: ${relative}`);
+            continue;
+        }
         const entry = /^(100644|100755) blob ([0-9a-f]{40})$/.exec(row.slice(0, split));
         const staged = path.join(stage, ...name.split('/'));
         if (!entry || !fs.lstatSync(staged).isFile() || fs.realpathSync(staged) !== staged) {

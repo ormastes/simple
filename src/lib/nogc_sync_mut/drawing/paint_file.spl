@@ -1,0 +1,61 @@
+# Paint files — save, reopen and PNG export of a paint document
+#
+# Both writers replace the target in one step, so an interrupted save leaves
+# the previous file.
+
+use std.common.drawing.document.{DrawingDocument}
+use std.common.drawing.paint_codec.{decode_paint_document, encode_paint_document}
+use std.common.drawing.paint_edit.{PaintError}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.nogc_sync_mut.database.atomic.{atomic_write_bytes}
+use std.nogc_sync_mut.drawing.compositor.{CompositorConfig, flatten_document}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+
+# The PNG encoder counts the bytes of the whole file in 31 bits.
+val PNG_MAX_FILE_BYTES: i64 = 2147483647
+val PAINT_MAX_OPEN_BYTES: i64 = 536870912
+
+pub fn save_paint_file(path: text, doc: DrawingDocument) -> Result<(), PaintError>:
+    """Save the layered document in the native format."""
+    _publish_paint_bytes(path, encode_paint_document(doc)?)
+
+pub fn open_paint_file(path: text) -> Result<DrawingDocument, PaintError>:
+    """Reopen a document written by save_paint_file."""
+    match file_read_regular_no_follow_bounded_bytes(path, PAINT_MAX_OPEN_BYTES):
+        case Ok(bytes): decode_paint_document(bytes)
+        case Err(reason): Err(PaintError.FileFailed(reason))
+
+pub fn export_png_bytes(doc: DrawingDocument, config: CompositorConfig) -> Result<[u8], PaintError>:
+    """Flatten the document and encode it as an 8-bit RGBA PNG."""
+    val est_bytes = _png_file_bytes(doc)
+    if est_bytes < 0 or est_bytes > PNG_MAX_FILE_BYTES:
+        return Err(PaintError.InvalidValue("PNG size"))
+    val image = flatten_document(doc, config)?
+    var argb: [u32] = []
+    for word in image.pixels:
+        # RGBA word to the encoder's ARGB word: alpha moves to the top byte.
+        argb.push((word % 256 * 16777216 + word / 256) as u32)
+    Ok(encode_argb_to_png(argb, image.width, image.height))
+
+pub fn export_png_file(path: text, doc: DrawingDocument, config: CompositorConfig) -> Result<(), PaintError>:
+    """Write the flattened document as a PNG file."""
+    _publish_paint_bytes(path, export_png_bytes(doc, config)?)
+
+fn _png_file_bytes(doc: DrawingDocument) -> i64:
+    """Size of the PNG: a filter byte and 4 bytes per pixel in each row, 5 bytes
+    per stored block of 65535, and 63 bytes of headers and checksums.
+    Returns -1 on invalid dimensions or overflow past PNG_MAX_FILE_BYTES."""
+    if doc.width <= 0 or doc.height <= 0:
+        return -1
+    val row_bytes = doc.width.to_i64() * 4 + 1
+    val h = doc.height.to_i64()
+    if h > (PNG_MAX_FILE_BYTES - 63) / row_bytes:
+        return -1
+    val raw = row_bytes * h
+    val overhead = (raw + 65534) / 65535 * 5 + 63
+    if raw > PNG_MAX_FILE_BYTES - overhead:
+        return -1
+    raw + overhead
+
+fn _publish_paint_bytes(path: text, bytes: [u8]) -> Result<(), PaintError>:
+    if atomic_write_bytes(path, bytes): Ok(()) else: Err(PaintError.FileFailed("write {path}"))

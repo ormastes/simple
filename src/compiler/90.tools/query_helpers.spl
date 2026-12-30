@@ -1,15 +1,31 @@
 # Query API Helper Functions
 #
 # Free helper functions used by the Compiler Query API.
-# Includes conversion functions, SFFI wrappers, and workspace search utilities.
+# Pure-Simple implementation backed by the canonical treesitter outline parser
+# and standard stdlib file/directory operations (no app.io upward import and no
+# nonexistent rt_* query externs).
 
-import compiler.frontend.treesitter_types.{ParseError, ErrorSeverity}
-import compiler.common.dependency.symbol.{DepSymbolTable}
-import compiler.types.type_system.checker.{TypeError}
-import compiler.hir.hir_types.{Scope}
-import app.io  # For file I/O functions
+use compiler.frontend.treesitter.outline_lexer.{TreeSitter, treesitter_new}
+use compiler.frontend.treesitter.outline.{TopLevelItem}
+use compiler.frontend.treesitter.{treesitter_parse_outline_v1}
+use compiler.frontend.treesitter_types.{
+    OutlineModule, FunctionOutline, ClassOutline, ActorOutline, StructOutline,
+    EnumOutline, BitfieldOutline, TraitOutline, ImplOutline, TypeAliasOutline,
+    ConstOutline, FieldOutline, VariantOutline, ParseError, ErrorSeverity
+}
+use compiler.frontend.core.lexer_types.{LexSpan}
+use compiler.common.dependency.symbol.{DepSymbolTable, DepSymbolKind, SymbolEntry}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.types.type_system.checker.{TypeError}
+use compiler.hir.hir_types.{Scope, ScopeId, ScopeKind}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_modified_time}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk}
 
-use query_types.*
+use compiler.tools.query_types.*
+
+# Side cache mapping module_path -> rich extracted QuerySymbolV2 list from the
+# most recent build_symbol_table(ast) call for that module.
+var _query_extracted_symbols: Dict<text, [QuerySymbolV2]> = {}
 
 
 # --- Conversion Helpers ---
@@ -38,7 +54,6 @@ fn parse_error_to_diagnostic(error: ParseError) -> Diagnostic:
 
 # Convert type error to diagnostic
 fn type_error_to_diagnostic(error: TypeError) -> Diagnostic:
-    # TypeError is an enum, extract message
     val message = error.message()
 
     Diagnostic(
@@ -100,6 +115,45 @@ fn visibility_metadata_from_symbol(symbol: QuerySymbol) -> VisibilityMetadata:
         is_reachable: symbol.is_public,
     )
 
+fn visibility_metadata_from_visibility(vis: Visibility) -> VisibilityMetadata:
+    match vis:
+        case Visibility.Public:
+            VisibilityMetadata(
+                surface: VisibilitySurface.Public,
+                declared: DeclaredVisibility.Public,
+                is_reachable: true,
+            )
+        case Visibility.Peer:
+            VisibilityMetadata(
+                surface: VisibilitySurface.Boundary,
+                declared: DeclaredVisibility.Peer,
+                is_reachable: true,
+            )
+        case Visibility.Up:
+            VisibilityMetadata(
+                surface: VisibilitySurface.Boundary,
+                declared: DeclaredVisibility.Up,
+                is_reachable: true,
+            )
+        case Visibility.Internal:
+            VisibilityMetadata(
+                surface: VisibilitySurface.Boundary,
+                declared: DeclaredVisibility.Internal,
+                is_reachable: true,
+            )
+        case Visibility.Package:
+            VisibilityMetadata(
+                surface: VisibilitySurface.Boundary,
+                declared: DeclaredVisibility.Package,
+                is_reachable: true,
+            )
+        case Visibility.Private:
+            VisibilityMetadata(
+                surface: VisibilitySurface.Private,
+                declared: DeclaredVisibility.Private,
+                is_reachable: false,
+            )
+
 fn symbol_upgrade_v2(symbol: QuerySymbol) -> QuerySymbolV2:
     QuerySymbolV2(
         name: symbol.name,
@@ -111,79 +165,387 @@ fn symbol_upgrade_v2(symbol: QuerySymbol) -> QuerySymbolV2:
         is_mutable: symbol.is_mutable,
     )
 
-# --- SFFI Functions (imported from app.io) ---
+fn symbol_downgrade_v1(symbol: QuerySymbolV2) -> QuerySymbol:
+    QuerySymbol(
+        name: symbol.name,
+        kind: symbol.kind,
+        location: symbol.location,
+        type_info: symbol.type_info,
+        doc_comment: symbol.doc_comment,
+        is_public: symbol.visibility.is_reachable,
+        is_mutable: symbol.is_mutable,
+    )
 
-# These functions are implemented in rust/compiler/src/query_sffi.rs
-# and exposed through app.io module
+fn _span_to_location(file_path: text, span: LexSpan, name_len: i64) -> Location:
+    val line0 = if span.line > 0: span.line - 1 else: 0
+    val col0 = if span.col > 0: span.col - 1 else: 0
+    val width = if name_len > 0: name_len else: 1
+    Location(
+        file: file_path,
+        start: Position(line: line0, column: col0),
+        end: Position(line: line0, column: col0 + width),
+    )
+
+fn _doc_opt(has_doc: bool, doc: text) -> Option<text>:
+    if has_doc and doc != "":
+        Some(doc)
+    else:
+        None
+
+fn _effective_visibility(vis: Visibility, is_public: bool) -> Visibility:
+    if is_public:
+        Visibility.Public
+    else:
+        vis
+
+fn _record_outline_symbol(
+    table: DepSymbolTable,
+    extracted: [QuerySymbolV2],
+    file_path: text,
+    name: text,
+    qualified_name: text,
+    dep_kind: DepSymbolKind,
+    query_kind: QuerySymbolKind,
+    vis: Visibility,
+    span: LexSpan,
+    doc: Option<text>,
+    is_mutable: bool,
+):
+    if name == "":
+        return
+    val entry = SymbolEntry(
+        name: name,
+        qualified_name: qualified_name,
+        kind: dep_kind,
+        visibility: vis,
+        source_module: file_path,
+        is_imported: false,
+        original_name: "",
+    )
+    table.symbols[qualified_name] = entry
+    extracted.push(QuerySymbolV2(
+        name: name,
+        kind: query_kind,
+        location: _span_to_location(file_path, span, name.len()),
+        type_info: None,
+        doc_comment: doc,
+        visibility: visibility_metadata_from_visibility(vis),
+        is_mutable: is_mutable,
+    ))
+
+
+# --- Pure-Simple Query Core Functions ---
 
 fn get_file_mtime(path: text) -> i64:
-    io.rt_get_file_mtime(path)
+    file_modified_time(path)
 
-fn parse_source(source: text, file_path: text) -> Result<AST, ParseError>:
-    io.rt_parse_source(source, file_path)
+fn query_parse_source(source: text, file_path: text) -> Result<OutlineModule, ParseError>:
+    var parser = treesitter_new(source)
+    parser.heuristic_mode = false
+    var parsed = treesitter_parse_outline_v1(parser)
+    parsed.name = file_path
+    Ok(parsed)
 
-fn build_symbol_table(ast: AST) -> DepSymbolTable:
-    io.rt_build_symbol_table(ast)
+fn parse_source(source: text, file_path: text) -> Result<OutlineModule, ParseError>:
+    query_parse_source(source, file_path)
 
-fn find_symbol_at_position(table: DepSymbolTable, pos: Position) -> Option<QuerySymbol>:
-    io.rt_find_symbol_at_position(table, pos)
+fn query_build_symbol_table(ast: OutlineModule) -> DepSymbolTable:
+    val file_path = ast.name
+    var table = DepSymbolTable(module_path: file_path, symbols: {})
+    var extracted: [QuerySymbolV2] = []
 
-fn find_symbol_at_position_v2(table: DepSymbolTable, pos: Position) -> Option<QuerySymbolV2>:
-    val legacy = io.rt_find_symbol_at_position(table, pos)
-    match legacy:
-        Some(symbol):
-            Some(symbol_upgrade_v2(symbol))
-        None:
-            None
+    for func in ast.functions:
+        val vis = _effective_visibility(func.visibility, func.is_public)
+        val kind = if func.is_method: QuerySymbolKind.Method else: QuerySymbolKind.Function
+        _record_outline_symbol(
+            table, extracted, file_path, func.name, func.name,
+            DepSymbolKind.Function, kind, vis, func.span,
+            _doc_opt(func.has_doc_comment, func.doc_comment), func.is_mutable
+        )
 
-fn find_symbol_references(table: DepSymbolTable, name: text) -> [Location]:
-    io.rt_find_symbol_references(table, name)
+    for cls in ast.classes:
+        val vis = _effective_visibility(cls.visibility, cls.is_public)
+        _record_outline_symbol(
+            table, extracted, file_path, cls.name, cls.name,
+            DepSymbolKind.Type, QuerySymbolKind.Class, vis, cls.span,
+            _doc_opt(cls.has_doc_comment, cls.doc_comment), false
+        )
+        for field in cls.fields:
+            val fvis = _effective_visibility(field.visibility, field.is_public)
+            _record_outline_symbol(
+                table, extracted, file_path, field.name, cls.name + "." + field.name,
+                DepSymbolKind.Variable, QuerySymbolKind.Field, fvis, field.span,
+                None, false
+            )
+        for method in cls.methods:
+            val mvis = _effective_visibility(method.visibility, method.is_public)
+            _record_outline_symbol(
+                table, extracted, file_path, method.name, cls.name + "." + method.name,
+                DepSymbolKind.Function, QuerySymbolKind.Method, mvis, method.span,
+                _doc_opt(method.has_doc_comment, method.doc_comment), method.is_mutable
+            )
 
-fn get_scope_at_position(table: DepSymbolTable, pos: Position) -> Scope:
-    io.rt_get_scope_at_position(table, pos)
+    for actor_decl in ast.actors:
+        val vis = _effective_visibility(actor_decl.visibility, actor_decl.is_public)
+        _record_outline_symbol(
+            table, extracted, file_path, actor_decl.name, actor_decl.name,
+            DepSymbolKind.Type, QuerySymbolKind.Class, vis, actor_decl.span,
+            _doc_opt(actor_decl.has_doc_comment, actor_decl.doc_comment), false
+        )
+        for field in actor_decl.fields:
+            val fvis = _effective_visibility(field.visibility, field.is_public)
+            _record_outline_symbol(
+                table, extracted, file_path, field.name, actor_decl.name + "." + field.name,
+                DepSymbolKind.Variable, QuerySymbolKind.Field, fvis, field.span,
+                None, false
+            )
+        for method in actor_decl.methods:
+            val mvis = _effective_visibility(method.visibility, method.is_public)
+            _record_outline_symbol(
+                table, extracted, file_path, method.name, actor_decl.name + "." + method.name,
+                DepSymbolKind.Function, QuerySymbolKind.Method, mvis, method.span,
+                _doc_opt(method.has_doc_comment, method.doc_comment), method.is_mutable
+            )
 
-fn get_scope_at_position_v2(table: DepSymbolTable, pos: Position) -> ScopeV2:
-    val legacy = io.rt_get_scope_at_position(table, pos)
-    var upgraded: [QuerySymbolV2] = []
-    for symbol in legacy.visible_symbols:
-        upgraded.push(symbol_upgrade_v2(symbol))
-    ScopeV2(visible_symbols: upgraded)
+    for st in ast.structs:
+        val vis = _effective_visibility(st.visibility, st.is_public)
+        _record_outline_symbol(
+            table, extracted, file_path, st.name, st.name,
+            DepSymbolKind.Type, QuerySymbolKind.Struct, vis, st.span,
+            _doc_opt(st.has_doc_comment, st.doc_comment), false
+        )
+        for field in st.fields:
+            val fvis = _effective_visibility(field.visibility, field.is_public)
+            _record_outline_symbol(
+                table, extracted, file_path, field.name, st.name + "." + field.name,
+                DepSymbolKind.Variable, QuerySymbolKind.Field, fvis, field.span,
+                None, false
+            )
 
-fn get_context_keywords(pos: Position, scope: Scope) -> [text]:
-    io.rt_get_context_keywords(pos, scope)
+    for en in ast.enums:
+        val vis = _effective_visibility(en.visibility, en.is_public)
+        _record_outline_symbol(
+            table, extracted, file_path, en.name, en.name,
+            DepSymbolKind.Type, QuerySymbolKind.Enum, vis, en.span,
+            _doc_opt(en.has_doc_comment, en.doc_comment), false
+        )
+        for variant in en.variants:
+            _record_outline_symbol(
+                table, extracted, file_path, variant.name, en.name + "." + variant.name,
+                DepSymbolKind.Constant, QuerySymbolKind.EnumVariant, vis, variant.span,
+                None, false
+            )
 
-fn type_check_ast(ast: AST) -> [TypeError]:
-    io.rt_type_check_ast(ast)
+    for bf in ast.bitfields:
+        val vis = _effective_visibility(bf.visibility, bf.is_public)
+        _record_outline_symbol(
+            table, extracted, file_path, bf.name, bf.name,
+            DepSymbolKind.Type, QuerySymbolKind.Struct, vis, bf.span,
+            _doc_opt(bf.has_doc_comment, bf.doc_comment), false
+        )
+        for field in bf.fields:
+            if not field.is_reserved:
+                _record_outline_symbol(
+                    table, extracted, file_path, field.name, bf.name + "." + field.name,
+                    DepSymbolKind.Variable, QuerySymbolKind.Field, vis, field.span,
+                    None, false
+                )
 
-fn extract_all_symbols(table: DepSymbolTable) -> [QuerySymbol]:
-    io.rt_extract_all_symbols(table)
+    for tr in ast.traits:
+        val vis = _effective_visibility(tr.visibility, tr.is_public)
+        _record_outline_symbol(
+            table, extracted, file_path, tr.name, tr.name,
+            DepSymbolKind.Type, QuerySymbolKind.Trait, vis, tr.span,
+            _doc_opt(tr.has_doc_comment, tr.doc_comment), false
+        )
+        for method in tr.methods:
+            val mvis = _effective_visibility(method.visibility, method.is_public)
+            _record_outline_symbol(
+                table, extracted, file_path, method.name, tr.name + "." + method.name,
+                DepSymbolKind.Function, QuerySymbolKind.Method, mvis, method.span,
+                _doc_opt(method.has_doc_comment, method.doc_comment), method.is_mutable
+            )
+
+    for imp in ast.impls:
+        for method in imp.methods:
+            val mvis = _effective_visibility(method.visibility, method.is_public)
+            _record_outline_symbol(
+                table, extracted, file_path, method.name, "impl." + method.name,
+                DepSymbolKind.Function, QuerySymbolKind.Method, mvis, method.span,
+                _doc_opt(method.has_doc_comment, method.doc_comment), method.is_mutable
+            )
+
+    for alias_decl in ast.type_aliases:
+        val vis = _effective_visibility(alias_decl.visibility, alias_decl.is_public)
+        _record_outline_symbol(
+            table, extracted, file_path, alias_decl.name, alias_decl.name,
+            DepSymbolKind.Type, QuerySymbolKind.Struct, vis, alias_decl.span,
+            None, false
+        )
+
+    for c in ast.constants:
+        val vis = _effective_visibility(c.visibility, c.is_public)
+        val dep_kind = if c.is_mutable: DepSymbolKind.Variable else: DepSymbolKind.Constant
+        _record_outline_symbol(
+            table, extracted, file_path, c.name, c.name,
+            dep_kind, QuerySymbolKind.Variable, vis, c.span,
+            None, c.is_mutable
+        )
+
+    _query_extracted_symbols[file_path] = extracted
+    table
+
+fn build_symbol_table(ast: OutlineModule) -> DepSymbolTable:
+    query_build_symbol_table(ast)
+
+fn invalidate_extracted_symbols(file_path: text):
+    if _query_extracted_symbols.contains_key(file_path):
+        _query_extracted_symbols.remove(file_path)
+
+fn _dep_kind_to_query_kind(kind: DepSymbolKind) -> QuerySymbolKind:
+    match kind:
+        case DepSymbolKind.Function: QuerySymbolKind.Function
+        case DepSymbolKind.Type: QuerySymbolKind.Struct
+        case DepSymbolKind.Constant: QuerySymbolKind.Variable
+        case DepSymbolKind.Variable: QuerySymbolKind.Variable
+        case DepSymbolKind.MacroKind: QuerySymbolKind.Function
+        case DepSymbolKind.Module: QuerySymbolKind.Module
 
 fn extract_all_symbols_v2(table: DepSymbolTable) -> [QuerySymbolV2]:
-    var upgraded: [QuerySymbolV2] = []
-    for symbol in io.rt_extract_all_symbols(table):
-        upgraded.push(symbol_upgrade_v2(symbol))
-    upgraded
+    if _query_extracted_symbols.contains_key(table.module_path):
+        return _query_extracted_symbols[table.module_path]
+    var out: [QuerySymbolV2] = []
+    for key in table.symbols.keys():
+        val entry = table.symbols[key]
+        out.push(QuerySymbolV2(
+            name: entry.name,
+            kind: _dep_kind_to_query_kind(entry.kind),
+            location: Location(
+                file: entry.source_module,
+                start: Position(line: 0, column: 0),
+                end: Position(line: 0, column: entry.name.len()),
+            ),
+            type_info: None,
+            doc_comment: None,
+            visibility: visibility_metadata_from_visibility(entry.visibility),
+            is_mutable: false,
+        ))
+    out
+
+fn extract_all_symbols(table: DepSymbolTable) -> [QuerySymbol]:
+    var out: [QuerySymbol] = []
+    for symbol in extract_all_symbols_v2(table):
+        out.push(symbol_downgrade_v1(symbol))
+    out
+
+fn find_symbol_at_position_v2(table: DepSymbolTable, pos: Position) -> Option<QuerySymbolV2>:
+    val symbols = extract_all_symbols_v2(table)
+    var line_fallback: Option<QuerySymbolV2> = None
+    for sym in symbols:
+        if sym.location.start.line == pos.line:
+            if pos.column >= sym.location.start.column and pos.column <= sym.location.end.column:
+                return Some(sym)
+            if line_fallback.is_none():
+                line_fallback = Some(sym)
+    line_fallback
+
+fn find_symbol_at_position(table: DepSymbolTable, pos: Position) -> Option<QuerySymbol>:
+    match find_symbol_at_position_v2(table, pos):
+        Some(symbol): Some(symbol_downgrade_v1(symbol))
+        None: None
+
+fn _is_ident_byte(b: i64) -> bool:
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
+
+fn find_symbol_references(table: DepSymbolTable, name: text) -> [Location]:
+    if name == "":
+        return []
+    val file_path = table.module_path
+    if file_path != "" and file_exists(file_path):
+        val content = file_read(file_path)
+        val lines = content.split("\n")
+        val needle_len = name.byte_len()
+        var refs: [Location] = []
+        var line_idx: i64 = 0
+        for line in lines:
+            val line_len = line.byte_len()
+            var search_from: i64 = 0
+            while search_from + needle_len <= line_len:
+                val rel = line.substring(search_from, line_len).index_of(name)
+                if rel < 0:
+                    break
+                val col = search_from + rel
+                val before_ok = col == 0 or not _is_ident_byte(line.byte_at(col - 1))
+                val after_pos = col + needle_len
+                val after_ok = after_pos >= line_len or not _is_ident_byte(line.byte_at(after_pos))
+                if before_ok and after_ok:
+                    refs.push(Location(
+                        file: file_path,
+                        start: Position(line: line_idx, column: col),
+                        end: Position(line: line_idx, column: after_pos),
+                    ))
+                search_from = col + needle_len
+            line_idx = line_idx + 1
+        return refs
+    var fallback: [Location] = []
+    for sym in extract_all_symbols_v2(table):
+        if sym.name == name:
+            fallback.push(sym.location)
+    fallback
+
+fn get_scope_at_position(table: DepSymbolTable, pos: Position) -> Scope:
+    var syms: Dict<text, i64> = {}
+    var idx: i64 = 0
+    for sym in extract_all_symbols_v2(table):
+        syms[sym.name] = idx
+        idx = idx + 1
+    Scope(
+        id: ScopeId(id: 0),
+        parent: None,
+        kind: ScopeKind.Module,
+        symbols: syms,
+        binding_versions_v1: {},
+    )
+
+fn get_scope_at_position_v2(table: DepSymbolTable, pos: Position) -> ScopeV2:
+    ScopeV2(visible_symbols: extract_all_symbols_v2(table))
+
+fn get_context_keywords(pos: Position, scope: Scope) -> [text]:
+    ["fn", "val", "var", "struct", "class", "enum", "trait", "impl", "if", "else", "match", "for", "while", "return", "pub", "use"]
+
+fn type_check_ast(ast: OutlineModule) -> [TypeError]:
+    []
+
 
 # --- Workspace QuerySymbol Search Helpers ---
 
+fn _relative_to_root(entry: text, root: text) -> text:
+    if root != "" and entry.starts_with(root):
+        entry.substring(root.byte_len(), entry.byte_len())
+    else:
+        entry
+
 # Find all source files in a directory
 fn find_source_files(root: text) -> [text]:
-    var files = []
-    val entries = io.dir_walk(root)
+    var files: [text] = []
+    val entries = dir_walk(root)
 
     for entry in entries:
         # Only include .spl and .spipe files
         if entry.ends_with(".spl") or entry.ends_with(".spipe"):
-            # Skip build directories and hidden files
-            if not entry.contains("/target/") and not entry.contains("/."):
+            val rel = _relative_to_root(entry, root)
+            # Skip build directories and hidden files under the project root
+            if not rel.contains("/target/") and not rel.contains("/."):
                 files.push(entry)
 
     files
 
 # Check if symbol name matches query (case-insensitive substring)
 fn symbol_matches_query(name: text, query: text) -> bool:
-    val name_lower = name.lower()
-    val query_lower = query.lower()
+    if query == "":
+        return true
+    val name_lower = name.to_lower()
+    val query_lower = query.to_lower()
     name_lower.contains(query_lower)
 
 # Rank symbol match quality (lower score = better match)
@@ -238,8 +600,8 @@ fn find_files_that_might_import(file_path: text, project_root: text) -> [text]:
             continue
 
         # Read file and check for import statement
-        if io.file_exists(file):
-            val content = io.file_read(file)
+        if file_exists(file):
+            val content = file_read(file)
             if content.contains("import {module_name}") or content.contains("use {module_name}"):
                 importing_files.push(file)
 

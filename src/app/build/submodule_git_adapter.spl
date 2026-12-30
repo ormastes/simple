@@ -1,7 +1,7 @@
 # Exact-pin Git adapter for a selected parent tree. Each remote fetch uses a
 # fresh private repository and an explicit, policy-declared URL and SHA.
 use app.io.mod.{file_read, dir_remove_all, dir_create_all}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_async_mut.io.file_ops.{secure_temp_dir}
 use app.build.trusted_git_process.{run_isolated_build_git_v1}
 use app.build.submodule_inventory.{
     SelectedGitlinkV1, SubmoduleDeclarationV1, SubmodulePolicyV1,
@@ -39,11 +39,19 @@ fn _hex_oid(value: text) -> bool:
         i = i + 1
     true
 
+fn _has_ctrl_char_v1(value: text) -> bool:
+    for ch in value.chars():
+        if ch < " " or ch == "\x7f":
+            return true
+    false
+
 fn _safe_git_path(path: text) -> bool:
-    if path == "" or path.starts_with("/") or path.starts_with("./") or
+    if path == "" or path == "." or path.starts_with("/") or
+            path.starts_with("./") or path.starts_with("-") or
+            path.ends_with("/") or path.ends_with("/.") or
+            path.contains("//") or path.contains("/./") or
             path.contains("..") or path.contains("\\") or
-            path.contains("\n") or path.contains("\r") or
-            path.contains("\t") or path.contains("|"):
+            path.contains("|") or _has_ctrl_char_v1(path):
         return false
     true
 
@@ -300,8 +308,8 @@ fn _fetch_exact_pin_v1(url: text, pin: text, canary: text,
         approved_branch: text) -> _RemotePinEvidenceV1:
     # Restrict transport and canary syntax before any remote access. Git's
     # archive and cat-file path forms must not accept option or revision data.
-    if not url.starts_with("https://") or url.contains("\n") or
-            url.contains("\r") or not _hex_oid(pin) or
+    if not url.starts_with("https://") or _has_ctrl_char_v1(url) or
+            url.contains(" ") or not _hex_oid(pin) or
             not _safe_git_path(canary) or
             not submodule_branch_ref_valid_v1(approved_branch):
         return _RemotePinEvidenceV1(false, "")
@@ -318,8 +326,11 @@ fn _fetch_exact_pin_v1(url: text, pin: text, canary: text,
         ["init", "--bare", "--quiet", "--template=" + template], 4096)
     if _complete(init_out, init_code, 4096):
         val (fetch_out, _fetch_err, fetch_code) = _git(temp,
-            ["-c", "protocol.file.allow=never", "fetch", "--no-tags",
-                "--depth=1", url, pin], SUBMODULE_REMOTE_OUTPUT_MAX)
+            ["-c", "protocol.file.allow=never",
+                "-c", "protocol.ext.allow=never",
+                "-c", "core.fsmonitor=false",
+                "fetch", "--no-tags", "--depth=1", "--", url, pin],
+            SUBMODULE_REMOTE_OUTPUT_MAX)
         if _complete(fetch_out, fetch_code, SUBMODULE_REMOTE_OUTPUT_MAX):
             val (head_out, _head_err, head_code) = _git(temp,
                 ["rev-parse", "--verify", "FETCH_HEAD^\{commit\}"], 4096)
@@ -336,8 +347,10 @@ fn _fetch_exact_pin_v1(url: text, pin: text, canary: text,
                         # remote. An exact-SHA fetch alone proves availability,
                         # not membership in the protected update line.
                         val (branch_out, _branch_err, branch_code) = _git(temp,
-                            ["-c", "protocol.file.allow=never", "fetch",
-                                "--no-tags", url, approved_branch],
+                            ["-c", "protocol.file.allow=never",
+                                "-c", "protocol.ext.allow=never",
+                                "-c", "core.fsmonitor=false",
+                                "fetch", "--no-tags", "--", url, approved_branch],
                             SUBMODULE_REMOTE_OUTPUT_MAX)
                         if _complete(branch_out, branch_code,
                                 SUBMODULE_REMOTE_OUTPUT_MAX):

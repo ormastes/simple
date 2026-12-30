@@ -1,0 +1,65 @@
+# @cover src/app/test_runner/nogc_sync_mut/test_runner_args.spl
+# @cover src/app/test_runner_new/test_runner_args.spl
+# @cover src/app/test_runner_new/test_runner_main.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Session daemon routing for --mode=jit and remote/baremetal modes
+
+Reproducer for `test_mode_jit_and_remote_dropped_by_session_daemon_2026-12-24`:
+`parse_mode_str("jit")` and remote/baremetal platform specs produce
+`TestExecutionMode.Composite(...)`. Because `test_submit_and_wait` carries no
+execution mode, routing them through the interpreter-only session daemon silently
+dropped the requested mode and ran them on the interpreter.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.test_runner.nogc_async_mut.test_runner_args.{
+    parse_test_args,
+    resolve_session_daemon_options,
+    should_use_session_daemon_for_run
+}
+use app.test_runner_new.test_runner_args.{
+    parse_test_args as app_parse_test_args,
+    resolve_session_daemon_options as app_resolve_session_daemon_options,
+    should_use_session_daemon_for_run as app_should_use_session_daemon_for_run
+}
+
+describe "session daemon bypass for jit and remote/baremetal modes":
+    it "turns off session_daemon and session_share for --mode=jit even with explicit daemon flags":
+        step("Check implicit multi-file Linux and explicit --session-daemon / --session-share for --mode=jit")
+        for flags in [
+            ["--mode=jit"],
+            ["--mode=jit", "--session-daemon"],
+            ["--mode=jit", "--session-share"]
+        ]:
+            val opts = parse_test_args(flags + ["test/01_unit/"])
+            val resolved = resolve_session_daemon_options(opts, "linux")
+            expect(resolved.session_daemon).to_equal(false)
+            expect(resolved.session_share).to_equal(false)
+            expect(should_use_session_daemon_for_run(opts, "linux", 2, true)).to_equal(false)
+
+            val app_opts = app_parse_test_args(flags + ["test/01_unit/"])
+            val app_resolved = app_resolve_session_daemon_options(app_opts, "linux")
+            expect(app_resolved.session_daemon).to_equal(false)
+            expect(app_resolved.session_share).to_equal(false)
+            expect(app_should_use_session_daemon_for_run(app_opts, "linux", 2, true)).to_equal(false)
+
+    it "turns off session_daemon and session_share for baremetal and remote composite modes":
+        step("Check baremetal, remote, and jit(remote(baremetal(...))) composite modes")
+        for mode_arg in [
+            "--mode=baremetal(riscv32)",
+            "--mode=interpreter(baremetal(riscv32))",
+            "--mode=remote(baremetal(stm32h7))",
+            "--mode=jit(remote(baremetal(stm32h7)))"
+        ]:
+            val opts = parse_test_args([mode_arg, "--session-daemon", "test/01_unit/"])
+            val resolved = resolve_session_daemon_options(opts, "linux")
+            expect(resolved.session_daemon).to_equal(false)
+            expect(resolved.session_share).to_equal(false)
+            expect(should_use_session_daemon_for_run(opts, "linux", 3, true)).to_equal(false)
+
+            val app_opts = app_parse_test_args([mode_arg, "--session-share", "test/01_unit/"])
+            val app_resolved = app_resolve_session_daemon_options(app_opts, "linux")
+            expect(app_resolved.session_daemon).to_equal(false)
+            expect(app_resolved.session_share).to_equal(false)
+            expect(app_should_use_session_daemon_for_run(app_opts, "linux", 3, true)).to_equal(false)

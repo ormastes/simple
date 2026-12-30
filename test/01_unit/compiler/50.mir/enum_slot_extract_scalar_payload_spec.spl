@@ -1,0 +1,148 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# Regression: HIR `enum_payload_extract` synthesizes a two-arm match
+# (`case V(.., __mp_enum_slot, ..): __mp_enum_slot` / `case _: nil`) whose
+# `case _: nil` arm is unreachable. MIR `match_arms_v1` must not treat that
+# synthetic nil arm as an absent join branch, or `option_beside_absent_arm_v1`
+# wraps extracted plain scalar payloads (`i64`/`f64`/`char`) into `Option`
+# handles (`i64?`), breaking downstream non-optional enum payload slots (e.g.
+# `TypeInferError.OccursCheck(id, ...)` in `core.spl`).
+"""
+## Purpose and audience
+Purpose: Prove MIR preserves plain scalar types extracted by HIR `enum_payload_extract` without wrapping them as `Option` handles, while still rejecting genuinely optional payloads and user-written scalar-beside-nil matches.
+Audience: Compiler MIR maintainers verifying tuple-pattern enum payload lowering.
+"""
+use std.spec
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn lower_mir_diagnostics(source: text, filename: text) -> text:
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val _mir = mir_lowering.lower_module(hir)
+    var errors: [text] = []
+    for error in hir_lowering.errors:
+        errors = errors.push("HIR: " + error.message)
+    for error in mir_lowering.errors:
+        if error.message.starts_with("non-exhaustive enum match on '"):
+            continue
+        errors = errors.push("MIR: " + error.message)
+    errors.join("\n")
+
+describe "enum_payload_extract scalar payload preservation in MIR":
+    it "keeps plain i64 tuple-pattern enum binders non-optional for enum construction":
+        step("match (a, b) extracts i64 id from both tuple slots and constructs OccursCheck(id)")
+        val source = (
+            "enum Kind:\n" +
+            "    Infer(id: i64, level: i64)\n" +
+            "    Other\n\n" +
+            "enum InferErr:\n" +
+            "    OccursCheck(var_id: i64)\n" +
+            "    NoneErr\n\n" +
+            "fn unify_pair(a: Kind, b: Kind) -> InferErr:\n" +
+            "    match (a, b):\n" +
+            "        case (Kind.Infer(id1, _), Kind.Infer(id2, _)) if id1 == id2:\n" +
+            "            InferErr.NoneErr\n" +
+            "        case (Kind.Infer(id, _), _):\n" +
+            "            InferErr.OccursCheck(id)\n" +
+            "        case (_, Kind.Infer(id, _)):\n" +
+            "            InferErr.OccursCheck(id)\n" +
+            "        case _:\n" +
+            "            InferErr.NoneErr\n"
+        )
+        expect(lower_mir_diagnostics(source, "scalar_i64_slot.spl")).to_equal("")
+
+    it "keeps plain f64 and char tuple-pattern enum binders non-optional for enum construction":
+        step("match (a, b) extracts f64 and char payloads into non-optional enum slots")
+        val source = (
+            "enum ScalarKind:\n" +
+            "    FloatVal(v: f64, tag: i64)\n" +
+            "    CharVal(c: char, tag: i64)\n" +
+            "    Other\n\n" +
+            "enum Out:\n" +
+            "    GotFloat(v: f64)\n" +
+            "    GotChar(c: char)\n" +
+            "    Empty\n\n" +
+            "fn extract_scalars(a: ScalarKind, b: ScalarKind) -> Out:\n" +
+            "    match (a, b):\n" +
+            "        case (ScalarKind.FloatVal(v, _), _):\n" +
+            "            Out.GotFloat(v)\n" +
+            "        case (_, ScalarKind.CharVal(c, _)):\n" +
+            "            Out.GotChar(c)\n" +
+            "        case _:\n" +
+            "            Out.Empty\n"
+        )
+        expect(lower_mir_diagnostics(source, "scalar_f64_char_slot.spl")).to_equal("")
+
+    it "does not emit Option wrapping in LLVM IR for plain i64 tuple-pattern enum extraction":
+        step("LLVM IR for plain i64 tuple-enum extraction has no rt_enum_new(1, ...) Option wrap")
+        val source = (
+            "enum Kind:\n" +
+            "    Infer(id: i64, level: i64)\n" +
+            "    Other\n\n" +
+            "fn extract_id(a: Kind, b: Kind) -> i64:\n" +
+            "    match (a, b):\n" +
+            "        case (Kind.Infer(id, _), _): id\n" +
+            "        case (_, Kind.Infer(id, _)): id\n" +
+            "        case _: 0\n"
+        )
+        val file = "testdata/scalar_slot_no_option_wrap.spl"
+        val mod_name = "testdata.scalar_slot_no_option_wrap"
+        val parsed = parse_full_frontend(source, file, mod_name, Logger(level: 0))
+        var hl = HirLowering.with_filename(file)
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+        val mir = ml.lower_module(hir)
+        expect(ml.errors.len()).to_equal(0)
+        val ir = MirToLlvm.create(mod_name, CodegenTarget.X86_64, nil).translate_module(mir)
+        expect(ir.contains("call i64 @rt_enum_new(")).to_equal(false)
+        expect(ir.contains("call i64 @rt_unwrap_or_trap(")).to_equal(false)
+
+    it "still rejects genuinely optional i64? tuple-pattern enum binders in non-optional slots":
+        step("OptInfer(id: i64?, _) passed unguarded to OccursCheck(var_id: i64) fails")
+        val source = (
+            "enum Kind:\n" +
+            "    OptInfer(id: i64?, level: i64)\n" +
+            "    Other\n\n" +
+            "enum InferErr:\n" +
+            "    OccursCheck(var_id: i64)\n" +
+            "    NoneErr\n\n" +
+            "fn bad_opt(a: Kind, b: Kind) -> InferErr:\n" +
+            "    match (a, b):\n" +
+            "        case (Kind.OptInfer(id, _), _):\n" +
+            "            InferErr.OccursCheck(id)\n" +
+            "        case _:\n" +
+            "            InferErr.NoneErr\n"
+        )
+        val diags = lower_mir_diagnostics(source, "optional_i64_slot_reject.spl")
+        expect(diags).to_contain("optional 'i64?' value into non-optional payload slot")
+
+    it "preserves Option wrapping for user-written scalar-beside-nil enum matches":
+        step("user-written two-arm match returning i64 or nil still produces i64?")
+        val source = (
+            "enum Kind:\n" +
+            "    Infer(id: i64, level: i64)\n" +
+            "    Other\n\n" +
+            "enum InferErr:\n" +
+            "    OccursCheck(var_id: i64)\n" +
+            "    NoneErr\n\n" +
+            "fn user_nil_join(a: Kind) -> InferErr:\n" +
+            "    val maybe_id = match a:\n" +
+            "        case Kind.Infer(id, _): id\n" +
+            "        case _: nil\n" +
+            "    InferErr.OccursCheck(maybe_id)\n"
+        )
+        val diags = lower_mir_diagnostics(source, "user_scalar_beside_nil.spl")
+        expect(diags).to_contain("optional 'i64?' value into non-optional payload slot")

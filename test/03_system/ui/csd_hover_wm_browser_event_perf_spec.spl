@@ -39,6 +39,8 @@ use os.drivers.input.ps2_keyboard.{KeyEvent, Key}
 use os.drivers.input.ps2_mouse.{MouseEvent}
 use os.services.launcher.launcher.{launcher_init}
 use common.ui.host_input_event.{HostInputEvent}
+use common.ui.chrome_layout.{WindowFrameMode, resolve_window_frame_mode}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.nogc_sync_mut.ui.studio_icon_renderer.{studio_app_icon_sprite_pixels}
 use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{wm_resolve_font_metrics}
@@ -135,7 +137,16 @@ describe "1. Single CSD titlebar across Windows, macOS, Linux, and BSD":
         expect(build_shs).to_contain("linux|freebsd|openbsd|netbsd|dragonfly) EXT=\"so\" ;;")
         expect(build_shs).to_contain("EXT=\"dll\"")
 
-    it "configures single-CSD native platforms and hides macOS traffic lights in spl_winit":
+    it "configures single-CSD native platforms when SIMPLE_GUI_CSD=1 and preserves native/integrated default":
+        val saved_csd = env_get("SIMPLE_GUI_CSD")
+        # Default auto policy (unset) keeps native outer host decorations; CSD v1 requires explicit opt-in
+        env_set("SIMPLE_GUI_CSD", "")
+        expect(resolve_window_frame_mode(WindowFrameMode.Auto, false, true, false, "")).to_equal(WindowFrameMode.Native)
+        # Explicit CSD v1 opt-in (SIMPLE_GUI_CSD=1) selects single-CSD Client frame
+        env_set("SIMPLE_GUI_CSD", "1")
+        expect(resolve_window_frame_mode(WindowFrameMode.Auto, false, true, false, env_get("SIMPLE_GUI_CSD"))).to_equal(WindowFrameMode.Client)
+        env_set("SIMPLE_GUI_CSD", saved_csd)
+
         val lib_rs = file_read_text("src/runtime/spl_winit/src/lib.rs")
         expect(lib_rs).to_contain("#[cfg(target_os = \"macos\")]")
         expect(lib_rs).to_contain(".with_fullsize_content_view(true)")
@@ -143,6 +154,7 @@ describe "1. Single CSD titlebar across Windows, macOS, Linux, and BSD":
         expect(lib_rs).to_contain(".with_title_hidden(true)")
         expect(lib_rs).to_contain(".with_titlebar_buttons_hidden(true)")
         expect(lib_rs).to_contain("apply_macos_csd(&window, true)")
+        expect(lib_rs).to_contain("apply_macos_frame_mode")
         expect(lib_rs).to_contain("NSWindowCloseButton")
         expect(lib_rs).to_contain("NSWindowMiniaturizeButton")
         expect(lib_rs).to_contain("NSWindowZoomButton")
@@ -273,22 +285,27 @@ describe "5. Studio hover beauty and Host WM complete event handling":
         expect(prims).to_contain("studio_draw_icon_button")
         expect(prims).to_contain("rgba(217, 56, 67, 235)")
 
-    it "supports 10 Dock apps, capsule max/restore/min/close, edge resize, and dirty-rect drag blit in wm_desktop_live.spl":
+    it "delegates 10 Dock apps to unified wm_main and keeps CSD primitives on gui_renderer":
         val wm_live = file_read_text("src/app/liquid_showcase/wm_desktop_live.spl")
+        val gui_owner = file_read_text("src/lib/nogc_sync_mut/ui/gui_renderer.spl")
         val expected_apps = [
             "\"ide\"", "\"browser\"", "\"terminal\"", "\"files\"", "\"system_monitor\"",
             "\"settings\"", "\"calculator\"", "\"calendar\"", "\"liquid_showcase\"", "\"notes\""
         ]
         for app_tok in expected_apps:
             expect(wm_live).to_contain(app_tok)
-        expect(wm_live).to_contain("_draw_capsules_at")
-        expect(wm_live).to_contain("_present_dirty_drag")
-        expect(wm_live).to_contain("stage_blit_rect")
-        expect(wm_live).to_contain("g.drag_window()")
-        expect(wm_live).to_contain("g.drag_resize_window(")
-        expect(wm_live).to_contain("g.set_minimized(")
-        expect(wm_live).to_contain("g.set_maximized(")
-        expect(wm_live).to_contain("g.hit_test_resize_edge(")
+        expect(wm_live).to_contain("wm_unified_boot")
+        expect(wm_live).to_contain("DesktopShell")
+        expect(wm_live).to_contain("wm_outer_csd_enabled")
+        expect(wm_live.contains("struct WmState:")).to_equal(false)
+        expect(wm_live.contains("GuiRenderer")).to_equal(false)
+        expect(wm_live.contains("_present_dirty_drag")).to_equal(false)
+        expect(gui_owner).to_contain("me stage_blit_rect(")
+        expect(gui_owner).to_contain("me drag_window(")
+        expect(gui_owner).to_contain("me drag_resize_window(")
+        expect(gui_owner).to_contain("me set_minimized(")
+        expect(gui_owner).to_contain("me set_maximized(")
+        expect(gui_owner).to_contain("fn hit_test_resize_edge(")
 
     it "renders cached Studio app icon sprites and resolves font metrics with fallback":
         val sprite = studio_app_icon_sprite_pixels("browser", "dark", 16)

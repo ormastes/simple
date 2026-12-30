@@ -1,0 +1,95 @@
+# @cover src/compiler/10.frontend/desugar/placeholder_lambda.spl
+# Bug: doc/08_tracking/bug/db/placeholder_in_if_list_or_concat_not_bound_2026-12-24.sdn
+"""
+Prevention spec for placeholder lambdas across `if` blocks and compound
+template initializers without breaking `if val _ = ...` or unbound placeholder
+diagnostics.
+"""
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.core.ast.{ast_reset}
+use compiler.core.ast_stmt.{STMT_VAL_DECL, stmt_count, stmt_get_expr, stmt_get_tag, stmt_is_if_val_decl}
+use compiler.core.ast_expr.{EXPR_LAMBDA, expr_owner_tag}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val OB = "{"
+val CB = "}"
+
+fn lower_errors(name: text, src: text) -> [text]:
+    val parsed = parse_full_frontend(src, name, name, Logger(level: 0))
+    var msgs: [text] = []
+    if parser_has_errors():
+        for e in parser_get_errors():
+            msgs.push(e)
+    var lowering = HirLowering.with_filename(name)
+    lowering.lower_parser_module_unstub(parsed, false)
+    for e in lowering.errors:
+        msgs.push(e.message)
+    msgs
+
+fn run_src(name: text, src: text) -> text:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse_error: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(parsed)
+    if lowering.errors.len() > 0:
+        var msgs: [text] = []
+        for e in lowering.errors:
+            msgs.push(e.message)
+        return "hir_error: " + msgs.join("; ")
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(hir, none, {name: hir}):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "{n}"
+        case Ok(BackendResult.Value(v)): "{v}"
+        case Ok(_): "no value"
+        case Err(e):
+            "runtime_error: " + e.message
+
+describe "placeholder in if, list, and concat prevention":
+    it "binds _1 in if/elif/else branches and when _1 appears only in a branch":
+        val src = """fn main() -> text:
+    val flag = true
+    val xs = [-1, 0, 2]
+    val a = xs.map(if _1 > 1: _1 * 10 elif _1 == 0: 5 else: 0)
+    val b = xs.map(if flag: _1 + 1 else: 0)
+    "{a[0]},{a[1]},{a[2]}|{b[0]},{b[1]},{b[2]}"
+"""
+        expect(lower_errors("ph_if_elif.spl", src).len()).to_equal(0)
+        expect(run_src("ph_if_elif", src)).to_equal("0,5,20|0,1,3")
+
+    it "binds _1 inside a template in an if call argument and in var initializers":
+        val src = "fn main() -> text:\n    val flag = true\n    val xs = [1, 2]\n    val a = xs.map(if flag: \"n=" + OB + "_1" + CB + "\" else: \"no\")\n    var g = \"k=\" + \"" + OB + "_1" + CB + "\"\n    a[0] + \",\" + a[1] + \"|\" + g(3)\n"
+        expect(lower_errors("ph_if_tpl_var.spl", src).len()).to_equal(0)
+        expect(run_src("ph_if_tpl_var", src)).to_equal("n=1,n=2|k=3")
+
+    it "binds multiple numbered placeholders across list and concat templates":
+        val src = "fn main() -> text:\n    val f = [\"" + OB + "_2" + CB + "\", \"" + OB + "_1" + CB + "\"]\n    val pair = f(\"a\", \"b\")\n    pair[0] + pair[1]\n"
+        expect(lower_errors("ph_multi_num.spl", src).len()).to_equal(0)
+        expect(run_src("ph_multi_num", src)).to_equal("ba")
+
+    it "never misclassifies `val a = if val _ = opt(): 1 else: 2` as a lambda":
+        val src = "fn opt() -> i64?: Some(1)\nfn main() -> i64:\n    val a = if val _ = opt(): 1 else: 2\n    a\n"
+        ast_reset()
+        val _m = parse_and_build_module_scoped(src, "ph_if_val_wild.spl", false)
+        var any_lambda = false
+        for sid in 0..stmt_count():
+            if stmt_get_tag(sid) == STMT_VAL_DECL and not stmt_is_if_val_decl(sid):
+                if expr_owner_tag(stmt_get_expr(sid)) == EXPR_LAMBDA:
+                    any_lambda = true
+        expect(any_lambda).to_equal(false)
+        expect(run_src("ph_if_val_wild", src)).to_equal("1")
+
+    it "still reports E-HIR-PLACEHOLDER-001 for unbound _1 in bare statement position":
+        val src = "fn ap(f: i64, x: i64) -> i64: f + x\nfn main() -> i64:\n    ap(_1, 4)\n"
+        val errs = lower_errors("ph_still_unbound.spl", src)
+        expect(errs.len() > 0).to_equal(true)
+        expect(errs.join(" ")).to_contain("E-HIR-PLACEHOLDER-001")

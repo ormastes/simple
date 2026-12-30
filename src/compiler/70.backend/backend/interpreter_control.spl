@@ -12,16 +12,23 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1,
 
 use compiler.frontend.core.interpreter.array_builtin_method_policy.{is_array_fast_binding_peek_method, is_array_zero_arg_peek_method, is_array_length_method}
 use compiler.hir.hir.*
+use compiler.frontend.parser_types_expr.{TRY_EXITS_METHOD}
+use compiler.hir.hir_operators.{narrow_int_wrap}
+use compiler.hir.hir_definitions.{hir_expr_wrap_code, hir_narrow_int_code}
 use compiler.hir.hir_types.{HirType, SymbolId, SymbolKind}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
-use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
-use compiler.backend.interpreter_binop.{interp_repeat_text}
-use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
+use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_block_tail_expr, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, interp_f32_to_text, resolve_sym_name}
+use compiler.backend.interpreter_binop.{interp_mixed_order, interp_repeat_text, interp_u64_order}
+use compiler.backend.interpreter_optional.{interp_goes_to_optional_place, interp_is_accessor_call, interp_is_option, interp_mark_opens_element, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_present_inner, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name, enum_pattern_takes_present_v1}
+use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
+use compiler.backend.interpreter_places.{INTERP_DICT_KEY_ROOT, _interp_clone_dict_entries, _interp_dict_with, _interp_dict_without, interp_peek_object_handle, interp_peek_object_field_container, interp_pinned_index_key_expr, interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call, interp_untyped_sources, interp_type_is_concrete, interp_type_has_unsigned_int, interp_type_needs_format_type}
+use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use compiler.backend.interpreter_calls.{interp_float_place, interp_check_scalar_place_v1, interp_one_level_v1, interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_narrow_init, interp_round_f32_result, interp_subst_hir_type, interp_subst_env_type, interp_unify_type_params}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -32,6 +39,13 @@ use std.nogc_sync_mut.io.math.{
     math_floor, math_log, math_log10, math_log2, math_sinh, math_tanh
 }
 
+fn _interp_method_is_mutating_v1(method_name: text) -> bool:
+    match method_name:
+        case "push" | "append" | "pop" | "insert" | "remove" | "clear" |
+                "extend" | "merge" | "__plus_merge__" | "reverse" | "sort" |
+                "set" | "fill" | "write_span" | "fill_span" | "delete": true
+        case _: false
+
 var _interp_range_array_alloc_count: i64 = 0
 
 fn _interp_value_to_f64(v: Value) -> f64?:
@@ -39,6 +53,26 @@ fn _interp_value_to_f64(v: Value) -> f64?:
         case Value.Float(x): Some(x)
         case Value.Int(n): Some(n as f64)
         case _: None
+
+fn _eval_text_from_bytes_v1(arg: Value) -> Result<Value, BackendError>:
+    var bytes: [u8] = []
+    match arg:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(byte):
+                        if byte < 0 or byte > 255:
+                            return Ok(Value.Nil)
+                        bytes.push(byte as u8)
+                    case _:
+                        return Ok(Value.Nil)
+        case _:
+            return Ok(Value.Nil)
+    if bytes.len() == 0:
+        return Ok(backend_value_string_v1(""))
+    match bytes_to_text_checked(bytes):
+        case Ok(converted): Ok(backend_value_string_v1(converted))
+        case Err(_): Ok(Value.Nil)
 
 fn _eval_float_builtin_method(f: f64, recv: Value, method_name: text, a: [Value], span: Span) -> Result<Value, BackendError>?:
     if a.len() == 0:
@@ -100,11 +134,14 @@ fn _eval_float_builtin_method(f: f64, recv: Value, method_name: text, a: [Value]
                     return Some(Ok(backend_value_float_v1(math_clamp(f, lo, hi))))
     None
 
-fn _interp_value_lt(a: Value, b: Value) -> bool:
+fn _interp_value_lt(a: Value, b: Value, unsigned_int: bool) -> bool:
     match a:
         case Value.Int(x):
             match b:
-                case Value.Int(y): return x < y
+                case Value.Int(y):
+                    if unsigned_int:
+                        return interp_u64_order(x, y) < 0
+                    return x < y
                 case _: return false
         case Value.Float(x):
             match b:
@@ -114,24 +151,58 @@ fn _interp_value_lt(a: Value, b: Value) -> bool:
             match b:
                 case Value.String(y): return x < y
                 case _: return false
+        case Value.Bool(x):
+            match b:
+                case Value.Bool(y): return (not x) and y
+                case _: return false
+        case Value.Char(x):
+            match b:
+                case Value.Char(y): return (x as i64) < (y as i64)
+                case _: return false
         case _:
             false
 
-fn _interp_sorted_values(elements: [Value]) -> [Value]:
+fn _interp_unit_extract_payloads(elements: [Value], unit_id: text) -> [Value]?:
+    var payloads: [Value] = []
+    for el in elements:
+        match el:
+            case Value.Struct(id, fields):
+                if id != unit_id:
+                    return None
+                val present_fields: Dict<text, Value> = fields
+                if val v = present_fields.get("value"):
+                    payloads.push(v)
+                else:
+                    return None
+            case _:
+                return None
+    Some(payloads)
+
+fn _interp_sorted_values_by_key(elements: [Value], keys: [Value], unsigned_int: bool) -> [Value]:
     val n = elements.len()
     if n <= 16:
         var out: [Value] = []
-        for el in elements:
+        var out_keys: [Value] = []
+        var ei = 0
+        while ei < n:
+            val el = elements[ei]
+            val key = keys[ei]
             var j = out.len()
             out.push(el)
-            while j > 0 and _interp_value_lt(el, out[j - 1]):
+            out_keys.push(key)
+            while j > 0 and _interp_value_lt(key, out_keys[j - 1], unsigned_int):
                 out[j] = out[j - 1]
+                out_keys[j] = out_keys[j - 1]
                 j = j - 1
             out[j] = el
+            out_keys[j] = key
+            ei = ei + 1
         return out
     # Stable O(N log N) bottom-up merge sort for larger arrays.
     var src = _interp_copy_values(elements)
     var dst = _interp_copy_values(elements)
+    var src_keys = _interp_copy_values(keys)
+    var dst_keys = _interp_copy_values(keys)
     var width: i64 = 1
     while width < n:
         var left: i64 = 0
@@ -142,27 +213,37 @@ fn _interp_sorted_values(elements: [Value]) -> [Value]:
             var j = mid
             var k = left
             while i < mid and j < right:
-                if _interp_value_lt(src[j], src[i]):
+                if _interp_value_lt(src_keys[j], src_keys[i], unsigned_int):
                     dst[k] = src[j]
+                    dst_keys[k] = src_keys[j]
                     j = j + 1
                 else:
                     dst[k] = src[i]
+                    dst_keys[k] = src_keys[i]
                     i = i + 1
                 k = k + 1
             while i < mid:
                 dst[k] = src[i]
+                dst_keys[k] = src_keys[i]
                 i = i + 1
                 k = k + 1
             while j < right:
                 dst[k] = src[j]
+                dst_keys[k] = src_keys[j]
                 j = j + 1
                 k = k + 1
             left = left + width + width
         val tmp = src
         src = dst
         dst = tmp
+        val tmp_keys = src_keys
+        src_keys = dst_keys
+        dst_keys = tmp_keys
         width = width * 2
     src
+
+fn _interp_sorted_values(elements: [Value], unsigned_int: bool) -> [Value]:
+    _interp_sorted_values_by_key(elements, elements, unsigned_int)
 
 fn _interp_copy_values(elements: [Value]) -> [Value]:
     var out: [Value] = []
@@ -255,33 +336,188 @@ fn _interp_sum_values(elements: [Value], span: Span) -> Result<Value, BackendErr
         return Ok(backend_value_float_v1(fsum))
     Ok(backend_value_int_v1(isum))
 
-fn _interp_minmax_value(elements: [Value], find_max: bool) -> Value:
+fn _interp_value_order_kind(v: Value) -> i64:
+    match v:
+        case Value.Int(_): 1
+        case Value.Float(_): 2
+        case Value.String(_): 3
+        case _: 0
+
+fn _interp_minmax_refused(method: text, span: Span) -> Result<Value, BackendError>:
+    Err(BackendError.runtime_error("array.{method}() over an element type without an order (integer, float and text elements have one); write the loop", Some(span)))
+
+fn _interp_record_bare_name(identity: text) -> text:
+    val sep = identity.index_of("\u001f")
+    if sep >= 0: identity.substring(0, sep) else: identity
+
+fn _interp_unorderable_record_error(method: text, type_name: text, span: Span) -> Result<Value, BackendError>:
+    Err(BackendError.runtime_error("array.{method}() over element type '{type_name}' without an order; declare < on '{type_name}' or use sort_by", Some(span)))
+
+fn _interp_minmax_values_by_key(elements: [Value], keys: [Value], method: text, unsigned: bool, span: Span) -> Result<Value, BackendError>:
+    """A `T?`, as `first` and `last` (decision 45). A word above the i64 range
+    is a negative `Value.Int`: `unsigned` orders it as a u64."""
     if elements.len() == 0:
-        return Value.Nil
-    var best = elements[0]
+        return Ok(backend_value_option_v1(None))
+    val first_kind = _interp_value_order_kind(keys[0])
+    if first_kind == 0:
+        return _interp_minmax_refused(method, span)
+    val find_max = method == "max"
+    var best_idx = 0
     var i = 1
     while i < elements.len():
-        val cur = elements[i]
-        val better = if find_max: _interp_value_lt(best, cur) else: _interp_value_lt(cur, best)
+        val cur_key = keys[i]
+        val cur_kind = _interp_value_order_kind(cur_key)
+        if cur_kind == 0:
+            return _interp_minmax_refused(method, span)
+        if cur_kind != first_kind:
+            return Err(BackendError.type_error("array.{method}() requires homogeneous orderable elements; write the loop", Some(span)))
+        val better = if find_max: _interp_value_lt(keys[best_idx], cur_key, unsigned) else: _interp_value_lt(cur_key, keys[best_idx], unsigned)
         if better:
-            best = cur
+            best_idx = i
         i = i + 1
-    best
+    Ok(interp_read_option(elements[best_idx]))
+
+fn _interp_minmax_value(elements: [Value], method: text, unsigned: bool, span: Span) -> Result<Value, BackendError>:
+    _interp_minmax_values_by_key(elements, elements, method, unsigned, span)
 
 fn interp_type_is_optional(t: HirType) -> bool:
     match t.kind:
         case HirTypeKind.Optional(_): true
         case _: false
 
+# Same `Type::method` key extraction as interpreter_calls.interp_method_key
+# (kept local so this private fix does not expand the module's import header).
+fn _interp_opt_method_key(qualified: text) -> text:
+    val sep = qualified.index_of("::")
+    if sep < 0: return ""
+    val owner = qualified.substring(0, sep)
+    val dot = owner.last_index_of(".")
+    val type_name = if dot >= 0: owner.substring(dot + 1, owner.byte_len()) else: owner
+    "{type_name}{qualified.substring(sep, qualified.byte_len())}"
+
+fn interp_fn_name_return_is_optional(name: text, ctx: EvalContext) -> bool:
+    if name == "": return false
+    val own_opt: HirFunction? = ctx.fn_by_name.get(name)
+    if own_opt.is_some():
+        return interp_type_is_optional(own_opt.unwrap().return_type)
+    if ctx.has_fn_owner:
+        val owner_opt: HirModule? = ctx.fn_owner.get(name)
+        if owner_opt.is_some():
+            for pf_ in owner_opt.unwrap().functions.values():
+                val pf: HirFunction = pf_
+                if pf.name == name:
+                    return interp_type_is_optional(pf.return_type)
+    val dot = name.last_index_of(".")
+    if dot >= 0:
+        val short_name = name.substring(dot + 1, name.byte_len())
+        if short_name != name:
+            return interp_fn_name_return_is_optional(short_name, ctx)
+    false
+
+fn interp_method_key_return_is_optional(mkey: text, ctx: EvalContext) -> bool:
+    if mkey == "": return false
+    val own_opt: HirFunction? = ctx.method_by_key.get(mkey)
+    if own_opt.is_some():
+        return interp_type_is_optional(own_opt.unwrap().return_type)
+    if ctx.has_provider_method_index:
+        val prov_opt: HirFunction? = ctx.provider_method_by_key.get(mkey)
+        if prov_opt.is_some():
+            return interp_type_is_optional(prov_opt.unwrap().return_type)
+    false
+
+fn interp_symbol_fn_return_is_optional(sym_id: i64, ctx: EvalContext) -> bool:
+    if sym_id < 0: return false
+    if ctx.has_fn_by_id:
+        val hit_opt: HirFunction? = ctx.fn_by_id.get(sym_id)
+        if hit_opt.is_some():
+            return interp_type_is_optional(hit_opt.unwrap().return_type)
+    val mod_hit: HirFunction? = ctx.module.functions.get(SymbolId(id: sym_id))
+    if mod_hit.is_some():
+        return interp_type_is_optional(mod_hit.unwrap().return_type)
+    if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
+        if val t = sym.type_:
+            match t.kind:
+                case HirTypeKind.Function(_, ret, _):
+                    return interp_type_is_optional(ret)
+                case _: ()
+        val mkey = _interp_opt_method_key(sym.name)
+        if mkey != "" and interp_method_key_return_is_optional(mkey, ctx):
+            return true
+        if interp_fn_name_return_is_optional(sym.name, ctx):
+            return true
+    false
+
+fn interp_expr_type_name(e: HirExpr, ctx: EvalContext) -> text:
+    if e.has_type_:
+        match e.type_.kind:
+            case HirTypeKind.Named(sym, _): return resolve_sym_name(sym, ctx)
+            case _: return ""
+    var sym_id: i64 = -1
+    match e.kind:
+        case HirExprKind.Var(s): sym_id = s.id
+        case HirExprKind.NamedVar(s, _): sym_id = s.id
+        case _: return ""
+    if sym_id < 0: return ""
+    if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
+        if val t = sym.type_:
+            match t.kind:
+                case HirTypeKind.Named(tsym, _): return resolve_sym_name(tsym, ctx)
+                case _: ()
+    ""
+
 # Lowering leaves `has_type_` false on local receivers (measured 2026-08-24,
-# expression_core.spl `keys`/`values` arm), so fall back to the declared type
-# on the receiver's symbol, the same route that arm uses.
+# expression_core.spl `keys`/`values` arm) and on call / method-call nodes
+# (selfhosted_interp_is_none_on_unnamed_result_refused_2026-12-23), so fall back
+# to the declared type on the receiver's symbol or the callee's return type.
 fn interp_receiver_statically_optional(e: HirExpr, ctx: EvalContext) -> bool:
     if e.has_type_: return interp_type_is_optional(e.type_)
     var sym_id: i64 = -1
     match e.kind:
         case HirExprKind.Var(s): sym_id = s.id
         case HirExprKind.NamedVar(s, _): sym_id = s.id
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.Var(cs):
+                    return interp_symbol_fn_return_is_optional(cs.id, ctx)
+                case HirExprKind.NamedVar(cs, cname):
+                    if interp_symbol_fn_return_is_optional(cs.id, ctx):
+                        return true
+                    return interp_fn_name_return_is_optional(cname, ctx)
+                case _: return false
+        case HirExprKind.MethodCall(inner_recv, mname, _, res):
+            val mid_id: i64 = match res:
+                case MethodResolution.InstanceMethod(_, mid): mid.id
+                case MethodResolution.TraitMethod(_, mid): mid.id
+                case MethodResolution.FreeFunction(fid): fid.id
+                case MethodResolution.StaticMethod(_, mid): mid.id
+                case _: -1
+            if mid_id >= 0:
+                if interp_symbol_fn_return_is_optional(mid_id, ctx):
+                    return true
+            val recv_type_name = interp_expr_type_name(inner_recv, ctx)
+            if recv_type_name != "":
+                if interp_method_key_return_is_optional("{recv_type_name}::{mname}", ctx):
+                    return true
+            return false
+        case HirExprKind.StaticCall(ty, mname, _, res):
+            val mid_id: i64 = match res:
+                case MethodResolution.InstanceMethod(_, mid): mid.id
+                case MethodResolution.TraitMethod(_, mid): mid.id
+                case MethodResolution.FreeFunction(fid): fid.id
+                case MethodResolution.StaticMethod(_, mid): mid.id
+                case _: -1
+            if mid_id >= 0:
+                if interp_symbol_fn_return_is_optional(mid_id, ctx):
+                    return true
+            val type_name = match ty.kind:
+                case HirTypeKind.Named(tsym, _): resolve_sym_name(tsym, ctx)
+                case _: ""
+            if type_name != "":
+                if interp_method_key_return_is_optional("{type_name}::{mname}", ctx):
+                    return true
+            return false
+        case HirExprKind.NullCoalesce(_, nc_right):
+            return interp_receiver_statically_optional(nc_right, ctx)
         case _: return false
     if sym_id < 0: return false
     if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
@@ -346,6 +582,20 @@ fn _interp_text_char_code_at(s: text, target_idx: i64) -> i64:
         cp_idx = cp_idx + 1
     0
 
+fn _interp_text_char_at(s: text, target_idx: i64) -> text:
+    """Return code-point-indexed single character text, or \"\" if out of range."""
+    if target_idx < 0 or target_idx >= s.len():
+        return ""
+    s[target_idx:target_idx + 1]
+
+# `s[a:b]`: bounds count code points. An end that is not an Int is open.
+fn _interp_text_bracket_slice(s: text, start: i64, bounds: [Value]) -> text:
+    if bounds.len() > 1:
+        match bounds[1]:
+            case Value.Int(stop): return s[start:stop]
+            case _: ()
+    s[start:]
+
 fn _interp_trim_matches(s: text, pat: text, from_end: bool) -> text:
     val pat_bytes = pat.byte_len()
     if pat_bytes <= 0:
@@ -398,6 +648,17 @@ fn _fast_parse_positive_step(stmt: HirStmt, idx_name: text, ctx: EvalContext) ->
                         case _: return 0
                 case _: return 0
         case _: 0
+
+# True when a narrow loop index stepped past `limit` would wrap; that loop
+# takes the ordinary path. Otherwise `i < limit` keeps the raw i64 step exact.
+fn _fast_step_wraps(stmt: HirStmt, limit: i64, step: i64) -> bool:
+    match stmt.kind:
+        case HirStmtKind.Assign(target, op_opt, val_expr):
+            val slot_code = hir_expr_wrap_code(target)
+            val code = if slot_code != 0 or op_opt.is_some(): slot_code else: hir_expr_wrap_code(val_expr)
+            val last = limit + step - 1
+            code != 0 and narrow_int_wrap(last, code) != last
+        case _: false
 
 fn _fast_compile_int_rpn(expr: HirExpr, target_var: text, idx_var: text, ctx: EvalContext, ops: [i64], lits: [i64], depth: i64) -> _FastIntRpn:
     if depth > 12 or ops.len() >= 28:
@@ -474,9 +735,23 @@ fn _fast_compile_int_rpn(expr: HirExpr, target_var: text, idx_var: text, ctx: Ev
             var l = right_r.lits
             o.push(op_code)
             l.push(0)
+            val wrap_code = hir_expr_wrap_code(expr)
+            if wrap_code != 0:
+                o.push(20)
+                l.push(wrap_code)
             _FastIntRpn(ok: true, ops: o, lits: l)
         case _:
             _FastIntRpn(ok: false, ops: ops, lits: lits)
+
+# `compiled` followed by the wrap of the slot it is stored in (0 for none).
+fn _fast_rpn_stored(compiled: _FastIntRpn, code: i64) -> _FastIntRpn:
+    if code == 0 or not compiled.ok:
+        return compiled
+    var o = compiled.ops
+    var l = compiled.lits
+    o.push(20)
+    l.push(code)
+    _FastIntRpn(ok: true, ops: o, lits: l)
 
 fn _fast_eval_int_rpn(ops: [i64], lits: [i64], n_ops: i64, target_v: i64, idx_v: i64, stk: [i64], span: Span) -> Result<i64, BackendError>:
     var s = stk
@@ -493,6 +768,8 @@ fn _fast_eval_int_rpn(ops: [i64], lits: [i64], n_ops: i64, target_v: i64, idx_v:
         elif op == 3:
             s[sp] = idx_v
             sp = sp + 1
+        elif op == 20:
+            s[sp - 1] = narrow_int_wrap(s[sp - 1], lits[pc])
         else:
             val rhs = s[sp - 1]
             val lhs = s[sp - 2]
@@ -544,61 +821,168 @@ fn _fast_extract_str_append_chunk(rhs: HirExpr, target_var: text, ctx: EvalConte
             None
         case _: None
 
-# `E.V(args)` over a GENERIC enum `E`, built as a user `Value.Enum`. HIR
-# lowers that call into an EnumLit only for a non-generic owner
-# (`declared_enum_constructor_owner` must not instantiate a generic enum
-# without its type arguments), so a generic one reaches the interpreter as an
-# Unresolved method call over the enum's NamedVar. `values` are the already
-# evaluated arguments (never re-evaluated). Named arguments must spell the
-# declared slots in declaration order, like the non-generic route; the payload
-# is positional (`EnumPayloadValue.Tuple`) even for a struct variant, because
-# the non-generic `E.V(a: .., b: ..)` lowers to `HirEnumPayload.Tuple` too
-# (declared_enum_constructor_expr). Only the parser's struct-literal enum form
-# builds `EnumPayloadValue.Struct`. Unlike the EnumLit arm there is no construct_wrapper step: a
-# user `Opt<T>.Some(3)` / `Out<T, E>.Ok(3)` stays the user's variant and prints
-# `Opt::Some(3)` (owner rule 2026-12-07). The enum is matched by NAME only:
-# SymbolIds restart per module, so an id hit can name an unrelated enum. None
-# (the caller keeps its error) for any other receiver, an unknown variant, a
-# wrong arity or a misnamed slot.
-fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCallArg], values: [Value], ctx: EvalContext) -> Value?:
+# `E.V(args)` over an enum `E` (generic, or non-generic when named payload
+# arguments are reordered/mixed or omitted from HirLowering's declared-order
+# EnumLit fast path), built as a user `Value.Enum`. `values` are the already
+# evaluated arguments (never re-evaluated). For struct variants, named/mixed/
+# reordered arguments are planned by `interp_plan_enum_payload_slots` while
+# preserving written evaluation order, and stored positionally in declaration
+# order (`EnumPayloadValue.Tuple`) so equality (`==`), `rt_enum_payload`, and
+# `value_to_string` match `HirExprKind.EnumLit`. Unlike the EnumLit arm there
+# is no construct_wrapper step: a user `Opt<T>.Some(3)` / `Out<T, E>.Ok(3)`
+# stays the user's variant and prints `Opt::Some(3)` (owner rule 2026-12-07).
+# The receiver symbol must resolve to `SymbolKind.Enum` when present, and
+# cross-module enums resolve through `defining_module` in `modules_by_name`.
+# Returns `Ok(None)` (caller keeps its error) for any other receiver, an
+# unknown variant, or a tuple-variant mismatch.
+# Plan argument-index -> declared-slot-index mapping for enum payload
+# constructors, preserving written evaluation order while binding named
+# arguments by field name. Positional arguments must precede named arguments,
+# and unknown/duplicate names or arity mismatches are rejected.
+fn interp_plan_enum_payload_slots(slot_names: [text], args: [HirCallArg]) -> Result<[i64], text>:
+    val n = slot_names.len()
+    var arg_for_slot: [i64] = []
+    for _ in 0..n:
+        arg_for_slot.push(-1)
+    var saw_named = false
+    var next_pos = 0
+    for arg_idx in 0..args.len():
+        val arg: HirCallArg = args[arg_idx]
+        if arg.has_name:
+            saw_named = true
+            var found = -1
+            for s in 0..n:
+                if slot_names[s] == arg.name:
+                    found = s
+                    break
+            if found < 0:
+                return Err("unknown enum payload field: {arg.name}")
+            if arg_for_slot[found] >= 0:
+                return Err("duplicate enum payload field: {arg.name}")
+            arg_for_slot[found] = arg_idx
+        else:
+            if saw_named:
+                return Err("positional argument cannot follow named enum payload argument")
+            if next_pos >= n:
+                return Err("too many enum payload arguments")
+            arg_for_slot[next_pos] = arg_idx
+            next_pos = next_pos + 1
+    for s in 0..n:
+        if arg_for_slot[s] < 0:
+            return Err("missing enum payload field: {slot_names[s]}")
+    Ok(arg_for_slot)
+
+fn interp_find_enum_in_module(mod_: HirModule, enum_name: text) -> HirEnum?:
+    for e_ in mod_.enums.values():
+        val e: HirEnum = e_
+        if e.name == enum_name:
+            return Some(e)
+    None
+
+fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCallArg], values: [Value], ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
+    if values.len() != args.len():
+        return Ok(None)
+    var recv_sym_id = -1
     var enum_name = ""
     match receiver.kind:
-        case HirExprKind.NamedVar(_, name):
+        case HirExprKind.NamedVar(id, name):
+            recv_sym_id = id.id
             enum_name = name
-        case _: return None
-    for e_ in ctx.module.enums.values():
-        val e: HirEnum = e_
-        if e.type_params.len() > 0 and e.name == enum_name:
-            for v_ in e.variants:
-                val v: HirVariant = v_
-                if v.name == variant:
-                    var slot_names: [text] = []
-                    match v.kind:
-                        case HirVariantKind.Unit:
-                            if values.len() != 0: return None
-                        case HirVariantKind.Tuple(types):
-                            val tuple_types: [HirType] = types
-                            if values.len() != tuple_types.len(): return None
-                        case HirVariantKind.Struct(fields):
-                            val struct_fields: [HirField] = fields
-                            if values.len() != struct_fields.len(): return None
-                            for f_ in struct_fields:
-                                val f: HirField = f_
-                                slot_names.push(f.name)
-                    var index = 0
-                    for a_ in args:
-                        val arg: HirCallArg = a_
-                        if arg.has_name and (index >= slot_names.len() or arg.name != slot_names[index]):
-                            return None
-                        index = index + 1
-                    if values.len() == 0:
-                        val no_payload: EnumPayloadValue? = None
-                        return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, no_payload))
-                    val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
-                    val ep_opt: EnumPayloadValue? = Some(ep)
-                    return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, ep_opt))
-            return None
-    None
+        case HirExprKind.Var(sym):
+            recv_sym_id = sym.id
+            enum_name = resolve_sym_name(sym, ctx)
+        case _: return Ok(None)
+    var owner_mod_name = ""
+    if recv_sym_id >= 0:
+        if val sym = ctx.module.symbols.get_symbol_raw(recv_sym_id):
+            if sym.kind != SymbolKind.Enum:
+                return Ok(None)
+            if sym.name != "":
+                enum_name = sym.name
+            owner_mod_name = sym.defining_module ?? ""
+    if enum_name == "" or enum_name == "Option" or enum_name == "Result":
+        return Ok(None)
+    val local_owner = hir_symbol_owner_module(ctx.module.name)
+    val target_owner = hir_symbol_owner_module(owner_mod_name)
+    var found_enum: HirEnum? = None
+    var found_owner = local_owner
+    if target_owner != "" and target_owner != local_owner:
+        if val owner_mod = ctx.env.modules_by_name.get(target_owner):
+            found_enum = interp_find_enum_in_module(owner_mod, enum_name)
+            found_owner = target_owner
+    else:
+        found_enum = interp_find_enum_in_module(ctx.module, enum_name)
+        found_owner = local_owner
+    if not found_enum.?:
+        return Ok(None)
+    val e = found_enum.unwrap()
+    val enum_identity = if found_owner != "": e.name + "\u001f" + found_owner else: interp_guest_enum_identity(e.name, e.symbol, ctx)
+    for v_ in e.variants:
+        val v: HirVariant = v_
+        if v.name == variant:
+            var slot_names: [text] = []
+            var slot_types: [HirType] = []
+            var is_struct_variant = false
+            match v.kind:
+                case HirVariantKind.Unit:
+                    if values.len() != 0: return Ok(None)
+                case HirVariantKind.Tuple(types):
+                    val tuple_types: [HirType] = types
+                    if values.len() != tuple_types.len(): return Ok(None)
+                    for arg_ in args:
+                        val a_t: HirCallArg = arg_
+                        if a_t.has_name:
+                            return Ok(None)
+                    slot_types = tuple_types
+                case HirVariantKind.Struct(fields):
+                    is_struct_variant = true
+                    val struct_fields: [HirField] = fields
+                    for f_ in struct_fields:
+                        val f: HirField = f_
+                        slot_names.push(f.name)
+                        slot_types.push(f.type_)
+            if values.len() == 0 and slot_types.len() == 0:
+                val no_payload: EnumPayloadValue? = None
+                return Ok(Some(Value.Enum(enum_identity, variant, no_payload)))
+            if is_struct_variant:
+                val arg_for_slot = match interp_plan_enum_payload_slots(slot_names, args):
+                    case Ok(plan): plan
+                    case Err(msg): return Err(BackendError.runtime_error(msg, Some(span)))
+                var enum_tp_map: Dict<text, HirType> = {}
+                if e.type_params.len() > 0:
+                    for s in 0..slot_names.len():
+                        val arg_at: HirCallArg = args[arg_for_slot[s]]
+                        if val arg_ty = ctx.backend.resolve_expr_hir_type(arg_at.value, ctx):
+                            enum_tp_map = interp_unify_type_params(slot_types[s], interp_subst_env_type(arg_ty, ctx), enum_tp_map)
+                var stored_named: [Value] = []
+                for s in 0..slot_names.len():
+                    val arg_idx = arg_for_slot[s]
+                    val arg_at: HirCallArg = args[arg_idx]
+                    val eff_slot = if enum_tp_map.len() > 0: interp_subst_hir_type(slot_types[s], enum_tp_map) else: slot_types[s]
+                    ctx.backend.validate_contextual_integer_slot(arg_at.value, eff_slot, ctx)?
+                    stored_named.push(interp_narrow_init(arg_at.value, interp_float_place(values[arg_idx], eff_slot)?, eff_slot))
+                val ep: EnumPayloadValue = EnumPayloadValue.Tuple(stored_named)
+                val ep_opt: EnumPayloadValue? = Some(ep)
+                return Ok(Some(Value.Enum(enum_identity, variant, ep_opt)))
+            var enum_tp_map: Dict<text, HirType> = {}
+            if e.type_params.len() > 0:
+                var ti = 0
+                while ti < slot_types.len() and ti < args.len():
+                    val arg_ti: HirCallArg = args[ti]
+                    if val arg_ty = ctx.backend.resolve_expr_hir_type(arg_ti.value, ctx):
+                        enum_tp_map = interp_unify_type_params(slot_types[ti], interp_subst_env_type(arg_ty, ctx), enum_tp_map)
+                    ti = ti + 1
+            var stored: [Value] = []
+            for value in values:
+                val at = stored.len()
+                val arg_at: HirCallArg = args[at]
+                val eff_slot = if enum_tp_map.len() > 0: interp_subst_hir_type(slot_types[at], enum_tp_map) else: slot_types[at]
+                ctx.backend.validate_contextual_integer_slot(arg_at.value, eff_slot, ctx)?
+                stored.push(interp_narrow_init(arg_at.value, interp_float_place(value, eff_slot)?, eff_slot))
+            val ep: EnumPayloadValue = EnumPayloadValue.Tuple(stored)
+            val ep_opt: EnumPayloadValue? = Some(ep)
+            return Ok(Some(Value.Enum(enum_identity, variant, ep_opt)))
+    Ok(None)
 
 # An impl in another module may publish a method of the same type
 # declaration by binding that type in its own scope.
@@ -679,7 +1063,7 @@ impl InterpreterBackendImpl:
 
         if n_stmts == 2:
             val step = _fast_parse_positive_step(body.stmts[1], idx_name, ctx)
-            if step <= 0:
+            if step <= 0 or _fast_step_wraps(body.stmts[1], end_val, step):
                 return Ok(false)
             val stmt0: HirStmt = body.stmts[0]
             match stmt0.kind:
@@ -688,7 +1072,7 @@ impl InterpreterBackendImpl:
                     if target_name == "" or target_name == idx_name or (end_var_name != "" and target_name == end_var_name):
                         return Ok(false)
                     val target_binding: ResolvedBinding = ctx.env.resolve_binding(target_name)
-                    if target_binding.value.is_none():
+                    if target_binding.value.is_none() or target_binding.scope_index < 0 or idx_binding.scope_index < 0:
                         return Ok(false)
                     val target_val = target_binding.value.unwrap()
 
@@ -733,6 +1117,11 @@ impl InterpreterBackendImpl:
                         if not is_arr_sum:
                             return Ok(false)
                         val arr_len = arr_elems.len()
+                        if _fast_step_wraps(body.stmts[1], arr_len, step):
+                            return Ok(false)
+                        # Wrapping the finished sum equals wrapping every step.
+                        val slot_wrap = hir_expr_wrap_code(t_expr)
+                        val sum_wrap = if slot_wrap != 0 or op_opt.is_some(): slot_wrap else: hir_expr_wrap_code(rhs_expr)
                         var j = cur_i
                         while j >= 0 and j < arr_len:
                             match arr_elems[j]:
@@ -740,11 +1129,13 @@ impl InterpreterBackendImpl:
                                     cur_sum = cur_sum + v
                                     j = j + step
                                 case _:
+                                    if sum_wrap != 0: cur_sum = narrow_int_wrap(cur_sum, sum_wrap)
                                     ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_sum))
                                     ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(j))
                                     return Ok(false)
                         if j < 0:
                             return Ok(false)
+                        if sum_wrap != 0: cur_sum = narrow_int_wrap(cur_sum, sum_wrap)
                         ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_sum))
                         ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(j))
                         return Ok(true)
@@ -786,9 +1177,13 @@ impl InterpreterBackendImpl:
                                 var fin_lits = sub_r.lits
                                 fin_ops.push(assign_code)
                                 fin_lits.push(0)
+                                val target_wrap = hir_expr_wrap_code(t_expr)
+                                if target_wrap != 0:
+                                    fin_ops.push(20)
+                                    fin_lits.push(target_wrap)
                                 compiled = _FastIntRpn(ok: true, ops: fin_ops, lits: fin_lits)
                             else:
-                                compiled = _fast_compile_int_rpn(rhs_expr, target_name, idx_name, ctx, init_ops, init_lits, 0)
+                                compiled = _fast_rpn_stored(_fast_compile_int_rpn(rhs_expr, target_name, idx_name, ctx, init_ops, init_lits, 0), hir_expr_wrap_code(t_expr))
                             if not compiled.ok:
                                 return Ok(false)
                             val ops = compiled.ops
@@ -797,14 +1192,54 @@ impl InterpreterBackendImpl:
                             var stk: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                             var i = cur_i
                             while i < end_val:
-                                match _fast_eval_int_rpn(ops, lits, n_ops, cur_s, i, stk, rhs_expr.span):
-                                    case Ok(nv):
-                                        cur_s = nv
-                                        i = i + step
-                                    case Err(e):
-                                        ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_s))
-                                        ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
-                                        return Err(e)
+                                # Inline RPN evaluation mutates `stk` in-place with zero
+                                # per-iteration array copy or Result.Ok heap allocation.
+                                var sp: i64 = 0
+                                var pc: i64 = 0
+                                var err_kind: i64 = 0
+                                while pc < n_ops:
+                                    val op = ops[pc]
+                                    if op == 1:
+                                        stk[sp] = lits[pc]
+                                        sp = sp + 1
+                                    elif op == 2:
+                                        stk[sp] = cur_s
+                                        sp = sp + 1
+                                    elif op == 3:
+                                        stk[sp] = i
+                                        sp = sp + 1
+                                    elif op == 20:
+                                        stk[sp - 1] = narrow_int_wrap(stk[sp - 1], lits[pc])
+                                    else:
+                                        val rhs = stk[sp - 1]
+                                        val lhs = stk[sp - 2]
+                                        sp = sp - 1
+                                        if op == 10: stk[sp - 1] = lhs + rhs
+                                        elif op == 11: stk[sp - 1] = lhs - rhs
+                                        elif op == 12: stk[sp - 1] = lhs * rhs
+                                        elif op == 13:
+                                            if rhs == 0:
+                                                err_kind = 1
+                                                break
+                                            stk[sp - 1] = lhs / rhs
+                                        elif op == 14:
+                                            if rhs == 0:
+                                                err_kind = 2
+                                                break
+                                            stk[sp - 1] = lhs % rhs
+                                        elif op == 15: stk[sp - 1] = lhs & rhs
+                                        elif op == 16: stk[sp - 1] = lhs | rhs
+                                        elif op == 17: stk[sp - 1] = lhs ^ rhs
+                                        elif op == 18: stk[sp - 1] = lhs << (rhs & 63)
+                                        elif op == 19: stk[sp - 1] = lhs >> (rhs & 63)
+                                    pc = pc + 1
+                                if err_kind != 0:
+                                    ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_s))
+                                    ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                                    val err_msg = if err_kind == 1: "division by zero" else: "modulo by zero"
+                                    return Err(BackendError.runtime_error(err_msg, Some(rhs_expr.span)))
+                                cur_s = stk[0]
+                                i = i + step
                             ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_s))
                             ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
                             return Ok(true)
@@ -817,18 +1252,20 @@ impl InterpreterBackendImpl:
         if is_arr_len_cond:
             return Ok(false)
         val step3 = _fast_parse_positive_step(body.stmts[2], idx_name, ctx)
-        if step3 <= 0:
+        if step3 <= 0 or _fast_step_wraps(body.stmts[2], end_val, step3):
             return Ok(false)
         val stmt0_p4: HirStmt = body.stmts[0]
         val stmt1_p4: HirStmt = body.stmts[1]
         var s_name = ""
         var s_rhs_opt: HirExpr? = None
+        var s_code = 0
         match stmt0_p4.kind:
             case HirStmtKind.Assign(t_expr, op_opt, rhs_expr):
                 if op_opt.?:
                     return Ok(false)
                 s_name = _fast_hir_var_name(t_expr, ctx)
                 s_rhs_opt = Some(rhs_expr)
+                s_code = hir_expr_wrap_code(t_expr)
             case _:
                 return Ok(false)
         if s_name == "" or s_name == idx_name or (end_var_name != "" and s_name == end_var_name):
@@ -857,7 +1294,7 @@ impl InterpreterBackendImpl:
         val arr_owned = ctx.env.owns_array(arr_name, ctx.env.resolve_binding_peek(arr_name).scope_index)
         val s_binding: ResolvedBinding = ctx.env.resolve_binding(s_name)
         val arr_binding: ResolvedBinding = ctx.env.resolve_binding(arr_name)
-        if s_binding.value.is_none() or arr_binding.value.is_none():
+        if s_binding.value.is_none() or arr_binding.value.is_none() or s_binding.scope_index < 0 or arr_binding.scope_index < 0 or idx_binding.scope_index < 0:
             return Ok(false)
         var cur_s: i64 = 0
         match s_binding.value.unwrap():
@@ -869,10 +1306,15 @@ impl InterpreterBackendImpl:
             case _: return Ok(false)
         val s_rhs = s_rhs_opt.unwrap()
         val push_arg = push_arg_opt.unwrap()
-        val s_rpn = _fast_compile_int_rpn(s_rhs, s_name, idx_name, ctx, [], [], 0)
+        val s_rpn = _fast_rpn_stored(_fast_compile_int_rpn(s_rhs, s_name, idx_name, ctx, [], [], 0), s_code)
         if not s_rpn.ok:
             return Ok(false)
-        val p_rpn = _fast_compile_int_rpn(push_arg, s_name, idx_name, ctx, [], [], 0)
+        var p_code = 0
+        if val arr_type = ctx.env.lookup_declared_type(arr_name):
+            match arr_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): p_code = hir_narrow_int_code(element)
+                case _: ()
+        val p_rpn = _fast_rpn_stored(_fast_compile_int_rpn(push_arg, s_name, idx_name, ctx, [], [], 0), p_code)
         if not p_rpn.ok:
             return Ok(false)
         val s_ops = s_rpn.ops
@@ -884,24 +1326,101 @@ impl InterpreterBackendImpl:
         var stk: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         var i = cur_i
         while i < end_val:
-            match _fast_eval_int_rpn(s_ops, s_lits, s_nops, cur_s, i, stk, s_rhs.span):
-                case Ok(nv):
-                    cur_s = nv
-                case Err(e):
-                    ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
-                    ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
-                    ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
-                    ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
-                    return Err(e)
-            match _fast_eval_int_rpn(p_ops, p_lits, p_nops, cur_s, i, stk, push_arg.span):
-                case Ok(pv):
-                    elems.push(Value.Int(pv))
-                case Err(e):
-                    ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
-                    ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
-                    ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
-                    ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
-                    return Err(e)
+            # Inline both RPN evaluations over local `stk` (zero array copy / Result.Ok per iter).
+            var sp1: i64 = 0
+            var pc1: i64 = 0
+            var err1: i64 = 0
+            while pc1 < s_nops:
+                val op1 = s_ops[pc1]
+                if op1 == 1:
+                    stk[sp1] = s_lits[pc1]
+                    sp1 = sp1 + 1
+                elif op1 == 2:
+                    stk[sp1] = cur_s
+                    sp1 = sp1 + 1
+                elif op1 == 3:
+                    stk[sp1] = i
+                    sp1 = sp1 + 1
+                elif op1 == 20:
+                    stk[sp1 - 1] = narrow_int_wrap(stk[sp1 - 1], s_lits[pc1])
+                else:
+                    val rhs1 = stk[sp1 - 1]
+                    val lhs1 = stk[sp1 - 2]
+                    sp1 = sp1 - 1
+                    if op1 == 10: stk[sp1 - 1] = lhs1 + rhs1
+                    elif op1 == 11: stk[sp1 - 1] = lhs1 - rhs1
+                    elif op1 == 12: stk[sp1 - 1] = lhs1 * rhs1
+                    elif op1 == 13:
+                        if rhs1 == 0:
+                            err1 = 1
+                            break
+                        stk[sp1 - 1] = lhs1 / rhs1
+                    elif op1 == 14:
+                        if rhs1 == 0:
+                            err1 = 2
+                            break
+                        stk[sp1 - 1] = lhs1 % rhs1
+                    elif op1 == 15: stk[sp1 - 1] = lhs1 & rhs1
+                    elif op1 == 16: stk[sp1 - 1] = lhs1 | rhs1
+                    elif op1 == 17: stk[sp1 - 1] = lhs1 ^ rhs1
+                    elif op1 == 18: stk[sp1 - 1] = lhs1 << (rhs1 & 63)
+                    elif op1 == 19: stk[sp1 - 1] = lhs1 >> (rhs1 & 63)
+                pc1 = pc1 + 1
+            if err1 != 0:
+                ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
+                ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+                ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
+                ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                val msg1 = if err1 == 1: "division by zero" else: "modulo by zero"
+                return Err(BackendError.runtime_error(msg1, Some(s_rhs.span)))
+            cur_s = stk[0]
+            var sp2: i64 = 0
+            var pc2: i64 = 0
+            var err2: i64 = 0
+            while pc2 < p_nops:
+                val op2 = p_ops[pc2]
+                if op2 == 1:
+                    stk[sp2] = p_lits[pc2]
+                    sp2 = sp2 + 1
+                elif op2 == 2:
+                    stk[sp2] = cur_s
+                    sp2 = sp2 + 1
+                elif op2 == 3:
+                    stk[sp2] = i
+                    sp2 = sp2 + 1
+                elif op2 == 20:
+                    stk[sp2 - 1] = narrow_int_wrap(stk[sp2 - 1], p_lits[pc2])
+                else:
+                    val rhs2 = stk[sp2 - 1]
+                    val lhs2 = stk[sp2 - 2]
+                    sp2 = sp2 - 1
+                    if op2 == 10: stk[sp2 - 1] = lhs2 + rhs2
+                    elif op2 == 11: stk[sp2 - 1] = lhs2 - rhs2
+                    elif op2 == 12: stk[sp2 - 1] = lhs2 * rhs2
+                    elif op2 == 13:
+                        if rhs2 == 0:
+                            err2 = 1
+                            break
+                        stk[sp2 - 1] = lhs2 / rhs2
+                    elif op2 == 14:
+                        if rhs2 == 0:
+                            err2 = 2
+                            break
+                        stk[sp2 - 1] = lhs2 % rhs2
+                    elif op2 == 15: stk[sp2 - 1] = lhs2 & rhs2
+                    elif op2 == 16: stk[sp2 - 1] = lhs2 | rhs2
+                    elif op2 == 17: stk[sp2 - 1] = lhs2 ^ rhs2
+                    elif op2 == 18: stk[sp2 - 1] = lhs2 << (rhs2 & 63)
+                    elif op2 == 19: stk[sp2 - 1] = lhs2 >> (rhs2 & 63)
+                pc2 = pc2 + 1
+            if err2 != 0:
+                ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
+                ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+                ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
+                ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                val msg2 = if err2 == 1: "division by zero" else: "modulo by zero"
+                return Err(BackendError.runtime_error(msg2, Some(push_arg.span)))
+            elems.push(Value.Int(stk[0]))
             i = i + step3
         ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
         ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
@@ -988,10 +1507,29 @@ impl InterpreterBackendImpl:
             case Value.Array(elements): items = elements
             case Value.String(s):
                 for ch in s.chars():
-                    items = items.push(backend_value_string_v1(ch.to_text()))
+                    items = items.push(backend_value_string_v1("{ch}"))
             case Value.Dict(entries):
-                for k in entries.keys():
-                    items = items.push(backend_dict_key_decode_v1(k))
+                # Tuple destructuring (`for k, v in d:` / `for (k, v) in d:`)
+                # lowers to loop symbol `__for_tuple_elem` followed by
+                # `__for_tuple_elem[0]` / `__for_tuple_elem[1]`, so yield
+                # (key, value) pairs in insertion order; tuple-keyed dicts also
+                # yield (key, value) pairs on single-var `for e in d:` to match
+                # the seed and native lanes (tuple_dict_keys.spl), while scalar
+                # single-variable `for k in d:` keeps yielding keys.
+                if name == "__for_tuple_elem":
+                    for k in entries.keys():
+                        val iv: Value? = entries.get(k)
+                        val entry_val: Value = if iv.is_some(): iv.unwrap() else: Value.Nil
+                        items = items.push(backend_value_tuple_v1([backend_dict_key_decode_v1(k), entry_val]))
+                else:
+                    for k in entries.keys():
+                        val decoded_k = backend_dict_key_decode_v1(k)
+                        if decoded_k.is_tuple():
+                            val iv: Value? = entries.get(k)
+                            val entry_val: Value = if iv.is_some(): iv.unwrap() else: Value.Nil
+                            items = items.push(backend_value_tuple_v1([decoded_k, entry_val]))
+                        else:
+                            items = items.push(decoded_k)
             case _:
                 return Err(BackendError.type_error("for loop over a non-iterable value", Some(iter.span)))
         val needs_scope = hir_block_needs_scope(body)
@@ -1013,11 +1551,11 @@ impl InterpreterBackendImpl:
     fn eval_for_bounded_range(var_: SymbolId, start: HirExpr, end: HirExpr, inclusive: bool, step: HirExpr?, body: HirBlock, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Stream a bounded integer range in `for` without materializing `[Value]`."""
         val name = resolve_sym_name(var_, ctx)
-        val lo = self.eval_expr(start, ctx)?
-        val hi = self.eval_expr(end, ctx)?
+        val lo = interp_open_number(interp_open_accessor(start, self.eval_expr(start, ctx)?, ctx)?, start.span)?
+        val hi = interp_open_number(interp_open_accessor(end, self.eval_expr(end, ctx)?, ctx)?, end.span)?
         var by: i64 = 1
         if step.?:
-            match self.eval_expr(step.unwrap(), ctx)?:
+            match interp_open_number(self.eval_expr(step.unwrap(), ctx)?, span)?:
                 case Value.Int(n): by = n
                 case _: return Err(BackendError.type_error("range step must be an integer", Some(span)))
         if by == 0:
@@ -1067,11 +1605,11 @@ impl InterpreterBackendImpl:
         # Ranges outside `for` (e.g. list comprehensions) materialize as an int array.
         if not start.? or not end.?:
             return Err(BackendError.not_implemented("open-ended range"))
-        val lo = self.eval_expr(start.unwrap(), ctx)?
-        val hi = self.eval_expr(end.unwrap(), ctx)?
+        val lo = interp_open_number(interp_open_accessor(start.unwrap(), self.eval_expr(start.unwrap(), ctx)?, ctx)?, span)?
+        val hi = interp_open_number(interp_open_accessor(end.unwrap(), self.eval_expr(end.unwrap(), ctx)?, ctx)?, span)?
         var by: i64 = 1
         if step.?:
-            match self.eval_expr(step.unwrap(), ctx)?:
+            match interp_open_number(self.eval_expr(step.unwrap(), ctx)?, span)?:
                 case Value.Int(n): by = n
                 case _: return Err(BackendError.type_error("range step must be an integer", Some(span)))
         if by == 0:
@@ -1100,7 +1638,64 @@ impl InterpreterBackendImpl:
         if val rv = value:
             if val ret_ty = ctx.env.current_return_type():
                 self.validate_contextual_integer_slot(rv, ret_ty, ctx)?
-        val v = if value.?: self.eval_expr(value.unwrap(), ctx)? else: Value.Nil
+        ctx.env.set_last_return_value_type(None)
+        var v = if value.?: self.eval_expr(value.unwrap(), ctx)? else: Value.Nil
+        val ret_eval_vty = ctx.env.take_last_return_value_type()
+        if value.?:
+            # The mark stays for a direct `return a.pop()` or wrapper chains like
+            # `return Ok(a.pop())`, `return Some(Ok(a.pop()))`, `return Ok(Ok(a.pop()))`.
+            val accessor = ctx.env.take_array_accessor()
+            if accessor != "":
+                var cur_e = value.unwrap()
+                var keep_acc = interp_is_accessor_call(cur_e)
+                var depth_acc = 0
+                while not keep_acc and depth_acc < 8:
+                    var unwrapped_e: HirExpr? = None
+                    match cur_e.kind:
+                        case HirExprKind.Call(rcallee, rargs, _):
+                            if rargs.len() == 1:
+                                val rname = match rcallee.kind:
+                                    case HirExprKind.NamedVar(_, rn): rn
+                                    case HirExprKind.Var(rs): resolve_sym_name(rs, ctx)
+                                    case _: ""
+                                if rname == "Ok" or rname == "Err" or rname == "Some":
+                                    unwrapped_e = Some(rargs[0].value)
+                        case HirExprKind.MethodCall(_, rmname, rargs, _):
+                            if (rmname == "Ok" or rmname == "Err" or rmname == "Some") and rargs.len() == 1:
+                                unwrapped_e = Some(rargs[0].value)
+                        case HirExprKind.EnumLit(_, rvar, rpay):
+                            if rvar == "Ok" or rvar == "Err" or rvar == "Some":
+                                if val rp = rpay:
+                                    match rp:
+                                        case HirEnumPayload.Tuple(rexprs):
+                                            if rexprs.len() == 1:
+                                                unwrapped_e = Some(rexprs[0])
+                                        case _: ()
+                        case _: ()
+                    if val next_e = unwrapped_e:
+                        cur_e = next_e
+                        keep_acc = interp_is_accessor_call(cur_e)
+                        depth_acc = depth_acc + 1
+                    else:
+                        break
+                if keep_acc:
+                    ctx.env.mark_array_accessor(accessor)
+            if val narrow_ty = ctx.env.current_return_type():
+                v = interp_narrow_init(value.unwrap(), v, narrow_ty)
+                ctx.env.set_last_return_value_type(None)
+            else:
+                var rv_out: HirType? = None
+                if val rv_ty = self.resolve_expr_hir_type(value.unwrap(), ctx):
+                    val eff_rv_ty = interp_subst_env_type(rv_ty, ctx)
+                    if interp_type_is_concrete(eff_rv_ty) and interp_type_needs_format_type(eff_rv_ty):
+                        rv_out = Some(eff_rv_ty)
+                elif val rev = ret_eval_vty:
+                    val eff_rev = interp_subst_env_type(rev, ctx)
+                    if interp_type_is_concrete(eff_rev) and interp_type_needs_format_type(eff_rev):
+                        rv_out = Some(eff_rev)
+                ctx.env.set_last_return_value_type(rv_out)
+        else:
+            ctx.env.set_last_return_value_type(None)
         Err(BackendError.control_flow("return", Some(v)))
 
     fn pattern_binds(pattern: HirPattern, value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
@@ -1108,10 +1703,14 @@ impl InterpreterBackendImpl:
         match pattern.kind:
             case HirPatternKind.Wildcard: Ok(true)
             case HirPatternKind.Literal(lit):
+                if lit.kind == HirExprKind.NilLit: return Ok(interp_absent(value))
                 val lv = self.eval_expr(lit, ctx)?
                 Ok(self.values_equal(value, lv))
             case HirPatternKind.Binding(symbol, _):
-                ctx.env.define(resolve_sym_name(symbol, ctx), value)
+                val bname = resolve_sym_name(symbol, ctx)
+                if bname == "None":
+                    return Ok(interp_absent(value))
+                ctx.env.define(bname, value)
                 Ok(true)
             case HirPatternKind.Or(patterns):
                 for p in patterns:
@@ -1130,12 +1729,47 @@ impl InterpreterBackendImpl:
     fn eval_match(scrutinee: HirExpr, arms: [HirMatchArm], ctx: EvalContext, span: Span, discard: bool) -> Result<Value, BackendError>:
         """`discard`: the match's value is discarded (a statement-level match),
         so each arm body runs with discard_tail (eval_discarded_expr)."""
-        val sv = self.eval_expr(scrutinee, ctx)?
+        # A written `x.?` as the subject is the value or nil, as in `val v = x.?`.
+        val sv = match scrutinee.kind:
+            case HirExprKind.ExistsCheck(_): self.eval_let_init(-1, scrutinee.type_, scrutinee, false, ctx)?
+            case _: self.eval_expr(scrutinee, ctx)?
+        val sv_present = match sv:
+            case Value.Option(sv_inner): sv_inner.is_some()
+            case _: false
+        val sv_not_absent = not interp_absent(sv)
+        # `match xs.pop():` over a `[T]` array: a literal, binding or guarded
+        # arm sees the element (decision 21), a `None` / `Some(x)` arm the
+        # option. Only an option scrutinee pays for the test.
+        var elem_sv = sv
+        var elem_seen = false
+        if interp_is_option(sv) and interp_is_accessor_call(scrutinee):
+            if interp_mark_opens_element(ctx.env.take_array_accessor()):
+                elem_seen = true
+                if sv_present:
+                    elem_sv = interp_present_inner(sv)
+        elif ctx.env.array_accessor != "":
+            ctx.env.take_array_accessor()
         for arm in arms:
             val arm_t: HirMatchArm = arm
             val enum_mismatch = match arm_t.pattern.kind:
-                case HirPatternKind.Enum(_type, variant, _payload):
-                    not self.enum_pattern_head_matches(variant, sv)
+                case HirPatternKind.Enum(pat_type, variant, _payload):
+                    if enum_pattern_takes_present_v1(pat_type, variant) or self.enum_pattern_head_matches(variant, sv):
+                        false
+                    elif variant == "Some":
+                        val pat_name = interp_hir_type_name(pat_type, ctx)
+                        if pat_name != "" and pat_name != "Option":
+                            true
+                        else:
+                            match sv:
+                                case Value.Nil | Value.Option(_) | Value.Result(_, _): true
+                                case Value.Enum(_t, vn, _): vn == "Some" or vn == "None"
+                                case _: false
+                    else:
+                        true
+                # A bare `None` arm that arrives as a binding of that name takes
+                # only absent values (nil / None), never a present option or bare value.
+                case HirPatternKind.Binding(none_sym, _):
+                    sv_not_absent and resolve_sym_name(none_sym, ctx) == "None"
                 case _: false
             if enum_mismatch:
                 continue
@@ -1145,16 +1779,32 @@ impl InterpreterBackendImpl:
                 case HirPatternKind.Enum(_type, _variant, payload): not payload.?
                 case _: false
             if no_bind_pat:
-                var hit = self.pattern_binds(arm_t.pattern, sv, ctx, span)?
+                val no_bind_sv = match arm_t.pattern.kind:
+                    case HirPatternKind.Literal(_): elem_sv
+                    case _: sv
+                var hit = self.pattern_binds(arm_t.pattern, no_bind_sv, ctx, span)?
                 if hit and arm_t.has_guard:
                     val guard_val: Value = self.eval_expr(arm_t.guard, ctx)?
                     hit = guard_val.is_truthy()
                 if hit:
                     return self.eval_block_mode(arm_t.body, ctx, discard)
             else:
+                var bind_sv = sv
+                if elem_seen:
+                    match arm_t.pattern.kind:
+                        case HirPatternKind.Binding(bind_sym, _):
+                            # `case None` (see above) keeps the option. On an
+                            # empty array elem_sv is the absent option still: a
+                            # bare name takes it without a stop, as on the seed.
+                            # A name that the arm tests or hands to a `T?`
+                            # place keeps the option too (decision 21).
+                            if resolve_sym_name(bind_sym, ctx) != "None" and not interp_goes_to_optional_place(bind_sym.id, ctx):
+                                bind_sv = elem_sv
+                        case HirPatternKind.Or(_): bind_sv = elem_sv
+                        case _: ()
                 ctx.env.push_scope()
                 var hit = false
-                match self.pattern_binds(arm_t.pattern, sv, ctx, span):
+                match self.pattern_binds(arm_t.pattern, bind_sv, ctx, span):
                     case Ok(matched): hit = matched
                     case Err(err):
                         ctx.env.pop_scope()
@@ -1206,6 +1856,8 @@ impl InterpreterBackendImpl:
                 return self.eval_match(scrutinee, arms, ctx, expr.span, true)
             case HirExprKind.If(cond, then_, else_):
                 val cv = self.eval_expr(cond, ctx)?
+                if ctx.env.array_accessor != "":
+                    ctx.env.take_array_accessor()
                 if cv.is_truthy():
                     return self.eval_block_mode(then_, ctx, true)
                 if val else_block = else_:
@@ -1214,6 +1866,8 @@ impl InterpreterBackendImpl:
             case HirExprKind.IfChain(arms, else_):
                 for arm in arms:
                     val acv = self.eval_expr(arm.cond, ctx)?
+                    if ctx.env.array_accessor != "":
+                        ctx.env.take_array_accessor()
                     if acv.is_truthy():
                         return self.eval_block_mode(arm.then_, ctx, true)
                 if val chain_else = else_:
@@ -1221,19 +1875,50 @@ impl InterpreterBackendImpl:
                 return Ok(Value.Nil)
             case _: ()
         # interp_push_receiver_name, read inline (no HirExpr entry copy per
-        # discarded statement).
+        # discarded statement). Also detects discarded `obj.f.push(v)` and
+        # discarded plain-var `d.set(k, v)` / `d.insert(k, v)`.
         var push_name = ""
+        var field_push_handle: i64 = -1
+        var field_push_name = ""
+        var dict_set_name = ""
         match expr.kind:
             case HirExprKind.MethodCall(precv, pmname, pmargs, pres):
-                if (pmname == "push" or pmname == "append") and pmargs.len() == 1:
-                    match pres:
-                        case MethodResolution.Unresolved:
+                match pres:
+                    case MethodResolution.Unresolved:
+                        if (pmname == "push" or pmname == "append") and pmargs.len() == 1:
+                            val pdisc = interp_enum_discriminant_raw(precv.kind)
+                            if pdisc == 21232742 or pdisc == 14:  # hash("Field") | native index
+                                match precv.kind:
+                                    case HirExprKind.Field(pbase, pfname, _):
+                                        val ph = interp_peek_object_handle(pbase, ctx)
+                                        if ph >= 0:
+                                            field_push_handle = ph
+                                            field_push_name = pfname
+                                    case _: ()
+                            else:
+                                match precv.kind:
+                                    case HirExprKind.NamedVar(_, prn): push_name = prn
+                                    case HirExprKind.Var(prs): push_name = resolve_sym_name(prs, ctx)
+                                    case _: ()
+                        elif (pmname == "set" or pmname == "insert") and pmargs.len() == 2:
                             match precv.kind:
-                                case HirExprKind.NamedVar(_, prn): push_name = prn
-                                case HirExprKind.Var(prs): push_name = resolve_sym_name(prs, ctx)
+                                case HirExprKind.NamedVar(_, drn): dict_set_name = drn
+                                case HirExprKind.Var(drs): dict_set_name = resolve_sym_name(drs, ctx)
                                 case _: ()
-                        case _: ()
+                    case _: ()
             case _: ()
+        if field_push_handle >= 0 and field_push_name != "":
+            ctx.env.set_field_push_keep(field_push_handle, field_push_name)
+            val fres = self.eval_expr(expr, ctx)
+            ctx.env.clear_field_push_keep()
+            ctx.env.store.clear_lent_field()
+            return fres
+        if dict_set_name != "":
+            ctx.env.set_dict_keep(dict_set_name)
+            val dres = self.eval_expr(expr, ctx)
+            ctx.env.set_dict_keep("")
+            ctx.env.store.clear_lent_field()
+            return dres
         if push_name == "":
             # A discarded call whose callee ended in a push onto a transferred
             # `mut` parameter (`add(xs, v)` with `fn add(mut xs, v): xs.push(v)`)
@@ -1244,6 +1929,7 @@ impl InterpreterBackendImpl:
             val tail_name = interp_lent_tail_take(expr.span)
             if tail_name != "":
                 ctx.env.reown_pushed_array(tail_name)
+            ctx.env.store.clear_lent_field()
             return call_res
         ctx.env.set_push_keep(push_name)
         val res = self.eval_expr(expr, ctx)
@@ -1251,21 +1937,33 @@ impl InterpreterBackendImpl:
         # The statement discarded the pushed array: no later reader may treat
         # it as a returned (lent) value.
         ctx.env.take_lent_array()
+        ctx.env.store.clear_lent_field()
         res
 
-    fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span, bracket_slice: bool) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
         # A call-computed receiver index runs once; write-backs (um_pin, the
         # mutating builtins) reuse its value.
         var receiver: HirExpr = receiver_in
         if interp_copyout_pin_candidate(receiver_in):
-            receiver = self.copyout_prepin_expr(receiver_in, ctx)?
-        # `name.push(v)` on a plain array variable keeps value semantics without
-        # copying per push (eval_named_array_push).
-        # The receiver's plain variable name, read inline (no HirExpr entry
-        # copy) and only for the four methods below.
+            val saved_fkh = ctx.env.field_push_keep_handle
+            val saved_fkn = ctx.env.field_push_keep_name
+            if saved_fkh >= 0:
+                ctx.env.clear_field_push_keep()
+            val prepin_res = self.copyout_prepin_expr(receiver_in, ctx)
+            if saved_fkh >= 0:
+                ctx.env.set_field_push_keep(saved_fkh, saved_fkn)
+            receiver = prepin_res?
+        # `name.push(v)` on a plain array variable and `obj.f.push(v)` on a
+        # class (`Value.Object`) array field keep value semantics without
+        # copying per push (`eval_named_array_push` / `eval_object_field_push`).
+        # Plain-var `Dict.set`/`insert`/`remove` and non-escaping `Array`/`Dict`
+        # queries (`len`/`is_empty`/`has`/`contains_key`/`contains`/`get`) also
+        # peek without revoking container ownership.
+        val is_dict_peek_query = method_name == "has" or method_name == "contains_key" or method_name == "contains" or method_name == "get"
+        val is_dict_mut_method = method_name == "set" or method_name == "insert" or method_name == "remove"
         var fast_recv_name = ""
-        if is_array_fast_binding_peek_method(method_name):
+        if is_array_fast_binding_peek_method(method_name) or is_dict_peek_query or is_dict_mut_method:
             match receiver.kind:
                 case HirExprKind.NamedVar(_, frn): fast_recv_name = frn
                 case HirExprKind.Var(frs): fast_recv_name = resolve_sym_name(frs, ctx)
@@ -1275,9 +1973,24 @@ impl InterpreterBackendImpl:
             if push_name != "" and push_name != "self":
                 if val pushed = self.eval_named_array_push(push_name, args[0].value, ctx, span)?:
                     return Ok(pushed)
-        # `name.len()` / `name.is_empty()` read the binding without forgetting
-        # its ownership: the array does not escape, so a later push or index
-        # store still writes in place.
+            elif push_name == "":
+                val rdisc = interp_enum_discriminant_raw(receiver.kind)
+                if rdisc == 21232742 or rdisc == 14:  # hash("Field") | native index
+                    match receiver.kind:
+                        case HirExprKind.Field(fbase, fname, _):
+                            if val fpushed = self.eval_object_field_push(receiver, fbase, fname, args[0].value, ctx, span)?:
+                                return Ok(fpushed)
+                        case _: ()
+        if args.len() == 2 and (method_name == "set" or method_name == "insert"):
+            if fast_recv_name != "" and fast_recv_name != "self":
+                if val dset = self.eval_named_dict_set(fast_recv_name, args[0].value, args[1].value, ctx, span)?:
+                    return Ok(dset)
+        if args.len() == 1 and method_name == "remove":
+            if fast_recv_name != "" and fast_recv_name != "self":
+                if val drem = self.eval_named_dict_remove(fast_recv_name, args[0].value, ctx, span)?:
+                    return Ok(drem)
+        # Non-escaping zero-arg `len()` / `is_empty()` peek for plain vars and
+        # `Value.Object` container fields.
         if args.len() == 0 and not ctx.strict_mem and is_array_zero_arg_peek_method(method_name):
             val len_name = fast_recv_name
             if len_name != "":
@@ -1285,11 +1998,109 @@ impl InterpreterBackendImpl:
                     case Value.Array(len_elems):
                         if is_array_length_method(method_name): return Ok(backend_value_int_v1(len_elems.len()))
                         return Ok(backend_value_bool_v1(len_elems.len() == 0))
+                    case Value.Dict(len_entries):
+                        if method_name == "len": return Ok(backend_value_int_v1(len_entries.len()))
+                        if method_name == "is_empty": return Ok(backend_value_bool_v1(len_entries.len() == 0))
                     case _: ()
+            elif val fcontainer = interp_peek_object_field_container(receiver, ctx):
+                match fcontainer:
+                    case Value.Array(len_elems):
+                        if is_array_length_method(method_name): return Ok(backend_value_int_v1(len_elems.len()))
+                        return Ok(backend_value_bool_v1(len_elems.len() == 0))
+                    case Value.Dict(len_entries):
+                        if method_name == "len": return Ok(backend_value_int_v1(len_entries.len()))
+                        if method_name == "is_empty": return Ok(backend_value_bool_v1(len_entries.len() == 0))
+                    case _: ()
+        # Non-escaping `Dict` query peek (`has` / `contains_key` / `contains` /
+        # `get`) for plain vars and `Value.Object` dict fields. Re-peeks after
+        # non-pure argument evaluation (Decision 49) and never falls through
+        # after evaluating arguments.
+        if not ctx.strict_mem and is_dict_peek_query and ((args.len() == 1) or (method_name == "get" and args.len() == 2)):
+            var peek_dict_v: Value = Value.Nil
+            if fast_recv_name != "":
+                peek_dict_v = ctx.env.resolve_binding_peek(fast_recv_name).value ?? Value.Nil
+            elif val fcontainer = interp_peek_object_field_container(receiver, ctx):
+                peek_dict_v = fcontainer
+            match peek_dict_v:
+                case Value.Dict(_):
+                    val arg0_pure = interp_pure_or_lit_arg(args[0].value)
+                    val arg1_pure = args.len() < 2 or interp_pure_or_lit_arg(args[1].value)
+                    val pk_arg = self.eval_expr(args[0].value, ctx)?
+                    var pdef_arg: Value = Value.Nil
+                    if args.len() == 2:
+                        pdef_arg = self.eval_expr(args[1].value, ctx)?
+                    var post_dict_v = peek_dict_v
+                    if not (arg0_pure and arg1_pure):
+                        if fast_recv_name != "":
+                            post_dict_v = ctx.env.resolve_binding_peek(fast_recv_name).value ?? Value.Nil
+                        elif val fcontainer2 = interp_peek_object_field_container(receiver, ctx):
+                            post_dict_v = fcontainer2
+                        else:
+                            post_dict_v = Value.Nil
+                    match post_dict_v:
+                        case Value.Dict(peek_entries):
+                            val pk_opt: text? = backend_dict_key_encode_v1(pk_arg)
+                            if pk_opt.is_some():
+                                val pkey: text = pk_opt.unwrap()
+                                if method_name == "get":
+                                    val phit: Value? = peek_entries.get(pkey)
+                                    if args.len() == 1:
+                                        if phit.is_some():
+                                            return Ok(interp_read_option(phit.unwrap()))
+                                        return Ok(backend_value_option_v1(None))
+                                    if phit.is_some():
+                                        return Ok(phit.unwrap())
+                                    return Ok(pdef_arg)
+                                return Ok(backend_value_bool_v1(peek_entries.has(pkey)))
+                            if interp_absent(pk_arg):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+                            var fallback_a: [Value] = [pk_arg]
+                            if args.len() == 2:
+                                fallback_a.push(pdef_arg)
+                            # Revoke container ownership before handing the
+                            # peeked Dict to a UFCS free function, which may
+                            # capture or retain an alias to it.
+                            if fast_recv_name != "":
+                                ctx.env.forget_owned_dict(fast_recv_name)
+                            else:
+                                val ufcs_rdisc = interp_enum_discriminant_raw(receiver.kind)
+                                if ufcs_rdisc == 21232742 or ufcs_rdisc == 14:  # hash("Field") | native index
+                                    match receiver.kind:
+                                        case HirExprKind.Field(uf_base, uf_name, _):
+                                            val fh = interp_peek_object_handle(uf_base, ctx)
+                                            if fh >= 0:
+                                                val _ = ctx.env.store.get_field(fh, uf_name)
+                                        case _: ()
+                            if val ufcs_res = self.try_eval_unresolved_ufcs_free_fn_v1(receiver, post_dict_v, method_name, args, fallback_a, None, [], ctx, span):
+                                return ufcs_res
+                            return Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(span)))
+                        case _:
+                            return Err(BackendError.type_error("dict receiver was rebound to a non-dict during argument evaluation", Some(span)))
+                case _: ()
+        ctx.env.set_last_return_value_type(None)
         val raw_recv = self.eval_expr(receiver, ctx)?
-        val recv = match raw_recv:
+        val recv_ret_vty = ctx.env.take_last_return_value_type()
+        val opt_ufcs_takes_option = not hir_option_method_name_v1(method_name) and self.has_optional_ufcs_free_fn_v1(method_name, args.len(), ctx)
+        var recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
-            case _: raw_recv
+            # `xs.min().floor()`: a method of the element (decision 21).
+            # A free function `abs(o: i64?)` called as `x.abs()` gets the option itself.
+            case Value.Option(_):
+                if hir_option_method_name_v1(method_name) or opt_ufcs_takes_option:
+                    if ctx.env.array_accessor != "":
+                        ctx.env.take_array_accessor()
+                    raw_recv
+                else:
+                    interp_open_scalar(interp_open_accessor(receiver, raw_recv, ctx)?)
+            case _:
+                if opt_ufcs_takes_option and interp_receiver_statically_optional(receiver, ctx):
+                    match raw_recv:
+                        case Value.Nil:
+                            val absent_opt: Value? = None
+                            backend_value_option_v1(absent_opt)
+                        case _: backend_value_option_v1(Some(raw_recv))
+                else:
+                    raw_recv
         # Fast path for zero-arg hot queries (skip allocating `a: [Value]`).
         val n_args = args.len()
         if n_args == 0:
@@ -1304,7 +2115,34 @@ impl InterpreterBackendImpl:
                 case Value.Dict(entries):
                     if method_name == "len": return Ok(backend_value_int_v1(entries.len()))
                     if method_name == "is_empty": return Ok(backend_value_bool_v1(entries.len() == 0))
+                case Value.Nil:
+                    if method_name == "len" or method_name == "length" or method_name == "is_empty" or method_name == "byte_len":
+                        if val opt_ty = self.resolve_expr_hir_type(receiver, ctx):
+                            match opt_ty.kind:
+                                case HirTypeKind.Optional(inner):
+                                    match inner.kind:
+                                        case HirTypeKind.Str:
+                                            if method_name == "is_empty": return Ok(backend_value_bool_v1(true))
+                                            return Ok(backend_value_int_v1(0))
+                                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                                            if method_name == "is_empty": return Ok(backend_value_bool_v1(true))
+                                            if method_name == "len" or method_name == "length": return Ok(backend_value_int_v1(0))
+                                        case _: ()
+                                case _: ()
                 case _: ()
+        # Pin module-level indices on the receiver place before arguments run
+        # (Decision 49: place fixed first, left to right, each part once;
+        # arguments run second; place content read and mutated third).
+        val um_pin: HirExpr? = match recv:
+            case Value.Struct(_, _) | Value.Array(_) | Value.Dict(_) | Value.Object(_):
+                if interp_copyout_pin_candidate(receiver): self.copyout_pin_place(receiver, ctx) else: None
+            case _:
+                if method_name == "__plus_merge__" and interp_copyout_pin_candidate(receiver):
+                    self.copyout_pin_place(receiver, ctx)
+                else:
+                    None
+        if val pinned_recv = um_pin:
+            receiver = pinned_recv
         # Checked before the argument array below is built, so the desugared
         # `x = x + y` costs no allocation beyond what `+` itself makes.
         if n_args == 1:
@@ -1316,10 +2154,6 @@ impl InterpreterBackendImpl:
                         # A user-written array `xs.merge(ys)`: extend, as MIR does.
                         return self.eval_desugared_plus_merge(receiver, recv, args[0].value, ctx, span)
                     case _: ()
-        # Capture a struct place before a later argument can change its index.
-        val um_pin: HirExpr? = match recv:
-            case Value.Struct(_, _): self.copyout_pin_place(receiver, ctx)
-            case _: None
         var um_pargs: [HirCallArg] = []
         var um_i = 0
         var a: [Value] = []
@@ -1329,7 +2163,7 @@ impl InterpreterBackendImpl:
         val um_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(true, receiver, args, ctx) else: interp_no_plan()
         for arg in args:
             val arg_t: HirCallArg = arg
-            if interp_copyout_is_index(arg_t.value) and self.copyout_computed_index(arg_t.value):
+            if interp_copyout_pin_candidate(arg_t.value) and self.copyout_computed_index(arg_t.value):
                 val captured = self.eval_computed_index_arg(arg_t.value, ctx)?
                 a.push(captured.value)
                 um_pargs = self.copyout_replace_arg(um_pargs, args, um_i, captured.place)
@@ -1339,10 +2173,24 @@ impl InterpreterBackendImpl:
                 a.push(self.eval_expr(arg_t.value, ctx)?)
                 if interp_copyout_pin_candidate(arg_t.value):
                     um_pargs = self.copyout_pin_arg_at(um_pargs, args, um_i, ctx)
+            if um_i + 1 < args.len():
+                match a[a.len() - 1]:
+                    case Value.String(_) | Value.Bool(_) | Value.Nil: self.stop_at_receiver_arg(receiver, recv, method_name, args, um_i, a[a.len() - 1], ctx)?
+                    case _: ()
             um_i = um_i + 1
         val um_kept = self.xfer_release(um_xfer, ctx)
+        if ctx.env.store.lent_field_handle >= 0:
+            ctx.env.store.clear_lent_field()
+        val um_mutating = _interp_method_is_mutating_v1(method_name)
+        recv = self.receiver_after_args_checked(receiver, recv, args, um_xfer, um_mutating, ctx)?
         match recv:
             case Value.String(s):
+                # `s[a:b]` cuts by code point; `s.slice(a, b)` below by byte.
+                if bracket_slice and a.len() > 0:
+                    match a[0]:
+                        case Value.Int(cp0):
+                            return Ok(backend_value_string_v1(_interp_text_bracket_slice(s, cp0, a)))
+                        case _: ()
                 match method_name:
                     case "len" | "length": return Ok(backend_value_int_v1(s.len()))
                     case "is_empty": return Ok(backend_value_bool_v1(s.len() == 0))
@@ -1379,8 +2227,13 @@ impl InterpreterBackendImpl:
                                 case Value.String(pat):
                                     return Ok(backend_value_string_v1(_interp_trim_matches(s, pat, true)))
                                 case _: ()
-                    case "to_i64" | "to_i32": return Ok(backend_value_int_v1(s.to_i64()))
-                    case "to_float": return Ok(backend_value_float_v1(s.to_float()))
+                    case "to_i64" | "to_u64": return Ok(backend_value_int_v1(s.to_i64()))
+                    case "to_i32": return Ok(backend_value_int_v1(narrow_int_wrap(s.to_i64(), 32)))
+                    case "to_i16": return Ok(backend_value_int_v1(narrow_int_wrap(s.to_i64(), 16)))
+                    case "to_i8": return Ok(backend_value_int_v1(narrow_int_wrap(s.to_i64(), 8)))
+                    case "to_u32": return Ok(backend_value_int_v1(s.to_i64() & 4294967295))
+                    case "to_u16": return Ok(backend_value_int_v1(s.to_i64() & 65535))
+                    case "to_float" | "to_f64": return Ok(backend_value_float_v1(s.to_float()))
                     case "parse_f64" | "parse_float" | "parse_f64_safe":
                         if val fv = s.parse_f64():
                             return Ok(backend_value_option_v1(Some(backend_value_float_v1(fv))))
@@ -1390,6 +2243,7 @@ impl InterpreterBackendImpl:
                             return Ok(backend_value_option_v1(Some(backend_value_int_v1(iv))))
                         return Ok(backend_value_option_v1(None))
                     case "char_count": return Ok(backend_value_int_v1(_interp_text_char_count(s)))
+                    case "ord": return Ok(backend_value_int_v1(_interp_text_char_code_at(s, 0)))
                     case "bytes":
                         var bs: [Value] = []
                         for byte in s.bytes():
@@ -1416,9 +2270,9 @@ impl InterpreterBackendImpl:
                                         case "slice": return Ok(backend_value_string_v1(s.slice(i0, i1)))
                                         case _: ()
                                 case _:
-                                    # Open-ended `s[a:]` arrives with a non-Int end bound.
+                                    # An end bound that is not an Int: cut to the last byte.
                                     if method_name == "slice":
-                                        return Ok(backend_value_string_v1(s.slice(i0, s.len())))
+                                        return Ok(backend_value_string_v1(s.slice(i0, s.byte_len())))
                         case Value.String(f0):
                             match a[1]:
                                 case Value.Int(start):
@@ -1441,10 +2295,10 @@ impl InterpreterBackendImpl:
                             match method_name:
                                 case "repeat": return Ok(backend_value_string_v1(s.repeat(n)))
                                 case "substring": return Ok(backend_value_string_v1(s.substring(n, s.byte_len())))
-                                case "slice": return Ok(backend_value_string_v1(s.slice(n, s.len())))
+                                case "slice": return Ok(backend_value_string_v1(s.slice(n, s.byte_len())))
                                 case "byte_at": return Ok(backend_value_int_v1(s.byte_at(n) as i64))
                                 case "char_code_at": return Ok(backend_value_int_v1(_interp_text_char_code_at(s, n)))
-                                case "char_at": return Ok(backend_value_string_v1(s.substring(n, n + 1)))
+                                case "char_at": return Ok(backend_value_string_v1(_interp_text_char_at(s, n)))
                                 case _: ()
                         case Value.String(t):
                             match method_name:
@@ -1480,20 +2334,63 @@ impl InterpreterBackendImpl:
                         self.write_back(receiver, cleared, ctx, span)?
                         return Ok(cleared)
                     case "pop":
+                        ctx.env.mark_array_accessor("pop")
                         if elements.len() == 0:
-                            return Err(BackendError.runtime_error("pop on empty array", Some(span)))
+                            return Ok(backend_value_option_v1(None))
                         val popped = elements[elements.len() - 1]
                         self.write_back(receiver, backend_value_array_v1(elements.slice(0, elements.len() - 1)), ctx, span)?
-                        return Ok(popped)
+                        return Ok(interp_read_accessor(popped, ctx))
                     case "reverse":
                         var rev: [Value] = []
                         var ri = elements.len() - 1
                         while ri >= 0:
                             rev = rev.push(elements[ri])
                             ri = ri - 1
-                        return Ok(backend_value_array_v1(rev))
+                        val out = backend_value_array_v1(rev)
+                        self.write_back(receiver, out, ctx, span)?
+                        return Ok(out)
                     case "sorted" | "sort":
-                        val out = backend_value_array_v1(_interp_sorted_values(elements))
+                        var sorted_out: [Value]? = None
+                        if elements.len() > 0:
+                            val first_owner = self.record_order_owner_v1(elements[0], ctx)
+                            if first_owner != "":
+                                if self.method_of_type_v1(first_owner, "__lt__", ctx).is_some() and self.all_same_record_owner_v1(elements, first_owner, ctx):
+                                    sorted_out = Some(self.sort_values_by_dunder_lt_v1(elements, first_owner, ctx, span)?)
+                                else:
+                                    match elements[0]:
+                                        case Value.Struct(unit_id, _):
+                                            if val unit_field = self.unit_field_type_v1(unit_id, ctx):
+                                                if val keys = _interp_unit_extract_payloads(elements, unit_id):
+                                                    val unsigned_unit = match unit_field.kind:
+                                                        case HirTypeKind.Int(_, signed): not signed
+                                                        case _: false
+                                                    sorted_out = Some(_interp_sorted_values_by_key(elements, keys, unsigned_unit))
+                                        case _: ()
+                                if sorted_out.is_none():
+                                    return _interp_unorderable_record_error(method_name, _interp_record_bare_name(first_owner), span)
+                            else:
+                                var s_idx = 0
+                                while s_idx < elements.len():
+                                    val el_owner = self.record_order_owner_v1(elements[s_idx], ctx)
+                                    if el_owner != "":
+                                        return _interp_unorderable_record_error(method_name, _interp_record_bare_name(el_owner), span)
+                                    s_idx = s_idx + 1
+                        val out = match sorted_out:
+                            case Some(ordered): backend_value_array_v1(ordered)
+                            case None:
+                                var unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                                if not unsigned_elems:
+                                    if val rv_ty = recv_ret_vty:
+                                        match rv_ty.kind:
+                                            case HirTypeKind.Array(rel, _) | HirTypeKind.Slice(rel):
+                                                match rel.kind:
+                                                    case HirTypeKind.Int(_, rsigned):
+                                                        if not rsigned:
+                                                            unsigned_elems = true
+                                                            ctx.env.set_last_return_value_type(Some(rv_ty))
+                                                    case _: ()
+                                            case _: ()
+                                backend_value_array_v1(_interp_sorted_values(elements, unsigned_elems))
                         if method_name == "sort":
                             self.write_back(receiver, out, ctx, span)?
                         return Ok(out)
@@ -1529,8 +2426,10 @@ impl InterpreterBackendImpl:
                         if a.len() == 1:
                             match a[0]:
                                 case Value.String(sep):
-                                    var parts: [text] = []
                                     val n_els = elements.len()
+                                    if n_els > 0 and self.receiver_has_optional_element_for_join(receiver, ctx, 0):
+                                        return Err(BackendError.runtime_error("join needs text elements", Some(span)))
+                                    var parts: [text] = []
                                     var ji = 0
                                     while ji < n_els:
                                         match elements[ji]:
@@ -1542,7 +2441,8 @@ impl InterpreterBackendImpl:
                     case "push" | "append":
                         if a.len() != 1:
                             return Err(BackendError.runtime_error("{method_name} takes one argument", Some(span)))
-                        val grown = backend_value_array_v1(_interp_push_value(elements, a[0], false))
+                        val pushed_item = self.value_for_list(receiver, args[0].value, a[0], ctx, span)?
+                        val grown = backend_value_array_v1(_interp_push_value(elements, pushed_item, false))
                         self.write_back(receiver, grown, ctx, span)?
                         # `xs = xs.push(v)` is the common idiom: return the
                         # grown array, not Nil, or the assignment erases xs.
@@ -1552,9 +2452,10 @@ impl InterpreterBackendImpl:
                             return Err(BackendError.runtime_error("{method_name} takes one array argument", Some(span)))
                         match a[0]:
                             case Value.Array(other):
-                                val out = backend_value_array_v1(elements + other)
-                                if method_name == "extend":
-                                    self.write_back(receiver, out, ctx, span)?
+                                val out = backend_value_array_v1(elements + self.values_for_list(receiver, args[0].value, other, ctx, span)?)
+                                if method_name == "concat":
+                                    return Ok(out)
+                                self.write_back(receiver, out, ctx, span)?
                                 return Ok(out)
                             case _:
                                 return Err(BackendError.type_error("{method_name} expects an array argument", Some(span)))
@@ -1564,13 +2465,13 @@ impl InterpreterBackendImpl:
                         match a[0]:
                             case Value.Int(idx):
                                 if idx < 0 or idx > elements.len():
-                                    return Err(BackendError.runtime_error("insert index out of bounds", Some(span)))
+                                    return Err(BackendError.runtime_error("array index out of bounds: index is {idx} but length is {elements.len()}", Some(span)))
                                 var inserted: [Value] = []
                                 var ii = 0
                                 while ii < idx:
                                     inserted = inserted.push(elements[ii])
                                     ii = ii + 1
-                                inserted = inserted.push(a[1])
+                                inserted = inserted.push(self.value_for_list(receiver, args[1].value, a[1], ctx, span)?)
                                 while ii < elements.len():
                                     inserted = inserted.push(elements[ii])
                                     ii = ii + 1
@@ -1585,7 +2486,7 @@ impl InterpreterBackendImpl:
                         match a[0]:
                             case Value.Int(idx):
                                 if idx < 0 or idx >= elements.len():
-                                    return Ok(Value.Nil)
+                                    return Err(BackendError.runtime_error("array index out of bounds: index is {idx} but length is {elements.len()}", Some(span)))
                                 val removed = elements[idx]
                                 var remaining: [Value] = []
                                 var ri = 0
@@ -1621,7 +2522,7 @@ impl InterpreterBackendImpl:
                             match a[0]:
                                 case Value.Int(idx):
                                     if idx >= 0 and idx < elements.len():
-                                        return Ok(backend_value_option_v1(Some(elements[idx])))
+                                        return Ok(interp_read_option(elements[idx]))
                                     return Ok(backend_value_option_v1(None))
                                 case _: ()
                     case "set":
@@ -1635,7 +2536,7 @@ impl InterpreterBackendImpl:
                                     if idx < 0 or idx >= n_els:
                                         return Ok(backend_value_bool_v1(false))
                                     var updated = _interp_copy_values(elements)
-                                    updated[idx] = a[1]
+                                    updated[idx] = self.value_for_list(receiver, args[1].value, a[1], ctx, span)?
                                     self.write_back(receiver, backend_value_array_v1(updated), ctx, span)?
                                     return Ok(backend_value_bool_v1(true))
                                 case _: ()
@@ -1660,6 +2561,10 @@ impl InterpreterBackendImpl:
                     case "sort_by":
                         if a.len() != 1:
                             return Err(BackendError.runtime_error("sort_by takes one comparator argument", Some(span)))
+                        # A call drops surplus arguments, so a key function would order by nothing.
+                        val sb_params = self.callback_param_count(a[0], ctx)
+                        if sb_params >= 0 and sb_params < 2:
+                            return Err(BackendError.type_error("sort_by takes a comparison with two parameters, such as `\\x, y: x - y`; for a key function use sort_by_key of std.nogc_sync_mut.collection_helpers", Some(span)))
                         var sorted: [Value] = []
                         for el in elements:
                             var j = sorted.len()
@@ -1683,7 +2588,9 @@ impl InterpreterBackendImpl:
                                     case _:
                                         return Err(BackendError.type_error("sort_by comparator must return i64 or bool", Some(span)))
                             sorted[j] = el
-                        return Ok(backend_value_array_v1(sorted))
+                        val out = backend_value_array_v1(sorted)
+                        self.write_back(receiver, out, ctx, span)?
+                        return Ok(out)
                     case "contains":
                         if a.len() == 1:
                             for el in elements:
@@ -1700,7 +2607,10 @@ impl InterpreterBackendImpl:
                                                 case Value.Int(src_off):
                                                     match a[3]:
                                                         case Value.Int(cnt):
-                                                            val next_elems = _interp_array_write_span(elements, src_elems, dst_off, src_off, cnt, span)?
+                                                            # A span out of range is the error, not a value in it.
+                                                            val in_source = cnt > 0 and src_off >= 0 and cnt <= src_elems.len() and src_off <= src_elems.len() - cnt
+                                                            val written = if in_source: self.span_for_list(receiver, args[0].value, src_elems, src_off, cnt, ctx, span)? else: src_elems
+                                                            val next_elems = _interp_array_write_span(elements, written, dst_off, (if in_source: 0 else: src_off), cnt, span)?
                                                             if cnt > 0:
                                                                 self.write_back(receiver, backend_value_array_v1(next_elems), ctx, span)?
                                                                 return Ok(backend_value_int_v1(cnt))
@@ -1716,7 +2626,7 @@ impl InterpreterBackendImpl:
                                 case Value.Int(dst_off):
                                     match a[1]:
                                         case Value.Int(cnt):
-                                            val next_elems = _interp_array_fill_span(elements, dst_off, cnt, a[2], span)?
+                                            val next_elems = _interp_array_fill_span(elements, dst_off, cnt, self.value_for_list(receiver, args[2].value, a[2], ctx, span)?, span)?
                                             if cnt > 0:
                                                 self.write_back(receiver, backend_value_array_v1(next_elems), ctx, span)?
                                                 return Ok(backend_value_int_v1(cnt))
@@ -1736,10 +2646,12 @@ impl InterpreterBackendImpl:
                             return Ok(backend_value_array_v1(rev2))
                     case "first":
                         if a.len() == 0:
-                            return Ok(if elements.len() == 0: Value.Nil else: elements[0])
+                            ctx.env.mark_array_accessor("first")
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: interp_read_accessor(elements[0], ctx))
                     case "last":
                         if a.len() == 0:
-                            return Ok(if elements.len() == 0: Value.Nil else: elements[elements.len() - 1])
+                            ctx.env.mark_array_accessor("last")
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: interp_read_accessor(elements[elements.len() - 1], ctx))
                     case "count_of":
                         if a.len() == 1:
                             var cnt_i = 0
@@ -1785,10 +2697,70 @@ impl InterpreterBackendImpl:
                             return _interp_sum_values(elements, span)
                     case "min":
                         if a.len() == 0:
-                            return Ok(_interp_minmax_value(elements, false))
+                            if self.receiver_array_elem_is_optional(receiver, ctx):
+                                return _interp_minmax_refused(method_name, span)
+                            ctx.env.mark_array_accessor(if elements.len() == 0: "min" else: "min:ok")
+                            if elements.len() > 0:
+                                val first_owner = self.record_order_owner_v1(elements[0], ctx)
+                                if first_owner != "":
+                                    if self.method_of_type_v1(first_owner, "__lt__", ctx).is_some() and self.all_same_record_owner_v1(elements, first_owner, ctx):
+                                        return self.minmax_values_by_dunder_lt_v1(elements, first_owner, method_name, ctx, span)
+                                    match elements[0]:
+                                        case Value.Struct(unit_id, _):
+                                            if val unit_field = self.unit_field_type_v1(unit_id, ctx):
+                                                if val keys = _interp_unit_extract_payloads(elements, unit_id):
+                                                    val unsigned_unit = match unit_field.kind:
+                                                        case HirTypeKind.Int(_, signed): not signed
+                                                        case _: false
+                                                    return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
+                                        case _: ()
+                                    return _interp_unorderable_record_error(method_name, _interp_record_bare_name(first_owner), span)
+                            var min_unsigned = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                            if not min_unsigned:
+                                if val rv_ty = recv_ret_vty:
+                                    match rv_ty.kind:
+                                        case HirTypeKind.Array(rel, _) | HirTypeKind.Slice(rel):
+                                            match rel.kind:
+                                                case HirTypeKind.Int(_, rsigned):
+                                                    if not rsigned:
+                                                        min_unsigned = true
+                                                        ctx.env.set_last_return_value_type(Some(rel))
+                                                case _: ()
+                                        case _: ()
+                            return _interp_minmax_value(elements, method_name, min_unsigned, span)
                     case "max":
                         if a.len() == 0:
-                            return Ok(_interp_minmax_value(elements, true))
+                            if self.receiver_array_elem_is_optional(receiver, ctx):
+                                return _interp_minmax_refused(method_name, span)
+                            ctx.env.mark_array_accessor(if elements.len() == 0: "max" else: "max:ok")
+                            if elements.len() > 0:
+                                val first_owner = self.record_order_owner_v1(elements[0], ctx)
+                                if first_owner != "":
+                                    if self.method_of_type_v1(first_owner, "__lt__", ctx).is_some() and self.all_same_record_owner_v1(elements, first_owner, ctx):
+                                        return self.minmax_values_by_dunder_lt_v1(elements, first_owner, method_name, ctx, span)
+                                    match elements[0]:
+                                        case Value.Struct(unit_id, _):
+                                            if val unit_field = self.unit_field_type_v1(unit_id, ctx):
+                                                if val keys = _interp_unit_extract_payloads(elements, unit_id):
+                                                    val unsigned_unit = match unit_field.kind:
+                                                        case HirTypeKind.Int(_, signed): not signed
+                                                        case _: false
+                                                    return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
+                                        case _: ()
+                                    return _interp_unorderable_record_error(method_name, _interp_record_bare_name(first_owner), span)
+                            var max_unsigned = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                            if not max_unsigned:
+                                if val rv_ty = recv_ret_vty:
+                                    match rv_ty.kind:
+                                        case HirTypeKind.Array(rel, _) | HirTypeKind.Slice(rel):
+                                            match rel.kind:
+                                                case HirTypeKind.Int(_, rsigned):
+                                                    if not rsigned:
+                                                        max_unsigned = true
+                                                        ctx.env.set_last_return_value_type(Some(rel))
+                                                case _: ()
+                                        case _: ()
+                            return _interp_minmax_value(elements, method_name, max_unsigned, span)
                     case "all_truthy":
                         if a.len() == 0:
                             for el in elements:
@@ -1803,12 +2775,15 @@ impl InterpreterBackendImpl:
                             return Ok(backend_value_bool_v1(false))
                     case "fill":
                         if a.len() == 1:
+                            val fill_value = self.value_for_list(receiver, args[0].value, a[0], ctx, span)?
                             var filled: [Value] = []
                             var fi = 0
                             while fi < elements.len():
-                                filled = filled.push(a[0])
+                                filled = filled.push(fill_value)
                                 fi = fi + 1
-                            return Ok(backend_value_array_v1(filled))
+                            val out = backend_value_array_v1(filled)
+                            self.write_back(receiver, out, ctx, span)?
+                            return Ok(out)
                     case "each" | "for_each":
                         if a.len() == 1:
                             for el in elements:
@@ -1828,6 +2803,20 @@ impl InterpreterBackendImpl:
                                 if not hit.is_truthy():
                                     return Ok(backend_value_bool_v1(false))
                             return Ok(backend_value_bool_v1(true))
+                    case "count":
+                        if a.len() != 1:
+                            return Err(BackendError.type_error("count takes a predicate function; pass a function such as `\\x: x == value`", Some(span)))
+                        val count_is_fn = match a[0]:
+                            case Value.Closure(_) | Value.Function(_): true
+                            case _: false
+                        if not count_is_fn:
+                            return Err(BackendError.type_error("count takes a predicate function, not a value; pass a function such as `\\x: x == value`", Some(span)))
+                        var cnt = 0
+                        for el in elements:
+                            val hit = self.call_function(a[0], [el], ctx, span)?
+                            if hit.is_truthy():
+                                cnt = cnt + 1
+                        return Ok(backend_value_int_v1(cnt))
                     case "reduce" | "fold":
                         if a.len() == 2:
                             var acc = a[0]
@@ -1857,6 +2846,21 @@ impl InterpreterBackendImpl:
                             val iv: Value? = entries.get(k)
                             its.push(backend_value_tuple_v1([backend_dict_key_decode_v1(k), iv.unwrap()]))
                         return Ok(backend_value_array_v1(its))
+                    case "set" | "insert":
+                        if a.len() == 2:
+                            val sk: text? = backend_dict_key_encode_v1(a[0])
+                            if sk.is_some():
+                                var updated: Dict<text, Value> = {}
+                                for k2 in entries.keys():
+                                    val kv: Value? = entries.get(k2)
+                                    updated[k2] = kv.unwrap()
+                                updated[sk.unwrap()] = a[1]
+                                val new_dict = Value.Dict(updated)
+                                self.write_back(receiver, new_dict, ctx, span)?
+                                return Ok(new_dict)
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+                            return Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(span)))
                     case "remove":
                         if a.len() == 1:
                             val rk: text? = backend_dict_key_encode_v1(a[0])
@@ -1872,6 +2876,8 @@ impl InterpreterBackendImpl:
                                         kept[k2] = kv.unwrap()
                                 self.write_back(receiver, Value.Dict(kept), ctx, span)?
                                 return Ok(backend_value_option_v1(old))
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                     case "values":
                         var vs: [Value] = []
                         for v_ in entries.values():
@@ -1885,22 +2891,32 @@ impl InterpreterBackendImpl:
                                 val hit: Value? = entries.get(gk.unwrap())
                                 if a.len() == 1:
                                     if hit.is_some():
-                                        return Ok(backend_value_option_v1(hit))
+                                        return Ok(interp_read_option(hit.unwrap()))
                                     return Ok(backend_value_option_v1(None))
                                 if hit.is_some():
                                     return Ok(hit.unwrap())
                                 return Ok(a[1])
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                     case "contains_key" | "has" | "contains":
                         if a.len() == 1:
                             val hk: text? = backend_dict_key_encode_v1(a[0])
                             if hk.is_some():
                                 return Ok(backend_value_bool_v1(entries.has(hk.unwrap())))
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                     case _: ()
             case Value.Int(n):
                 # Integers are i64 in the interpreter: same-width casts are identity.
                 match method_name:
-                    case "to_text": return Ok(backend_value_string_v1(n.to_text()))
-                    case "to_string": return Ok(backend_value_string_v1(n.to_text()))
+                    case "to_text":
+                        if n < 0 and self.expr_is_unsigned_int(receiver, ctx):
+                            return Ok(backend_value_string_v1(interp_u64_to_text(n)))
+                        return Ok(backend_value_string_v1(n.to_text()))
+                    case "to_string":
+                        if n < 0 and self.expr_is_unsigned_int(receiver, ctx):
+                            return Ok(backend_value_string_v1(interp_u64_to_text(n)))
+                        return Ok(backend_value_string_v1(n.to_text()))
                     case "chr" | "to_char":
                         if a.len() == 0:
                             return Ok(backend_value_string_v1(char_from_code_inline(n)))
@@ -1909,13 +2925,13 @@ impl InterpreterBackendImpl:
                     case "to_int": return Ok(recv)
                     case "to_u64": return Ok(recv)
                     case "to_usize": return Ok(recv)
-                    case "to_i32": return Ok(recv)
+                    case "to_i32": return Ok(backend_value_int_v1(narrow_int_wrap(n, 32)))
                     case "to_u32": return Ok(backend_value_int_v1(n & 4294967295))
                     case "to_i16": return Ok(backend_value_int_v1(((n & 65535) ^ 32768) - 32768))
                     case "to_u16": return Ok(backend_value_int_v1(n & 65535))
                     case "to_i8": return Ok(backend_value_int_v1(((n & 255) ^ 128) - 128))
                     case "to_u8": return Ok(backend_value_int_v1(n & 255))
-                    case "to_f64" | "to_float": return Ok(backend_value_float_v1(n as f64))
+                    case "to_f64" | "to_float": return Ok(backend_value_float_v1(interp_int_to_f64(n, interp_hir_expr_unsigned_ctx(receiver, ctx))))
                     case "to_bool": return Ok(backend_value_bool_v1(n != 0))
                     case "abs": return Ok(backend_value_int_v1(if n < 0: 0 - n else: n))
                     case _: ()
@@ -1923,8 +2939,16 @@ impl InterpreterBackendImpl:
                     match a[0]:
                         case Value.Int(m):
                             match method_name:
-                                case "min": return Ok(backend_value_int_v1(if n < m: n else: m))
-                                case "max": return Ok(backend_value_int_v1(if n > m: n else: m))
+                                case "min":
+                                    val recv_u = n < 0 and self.expr_is_unsigned_int(receiver, ctx)
+                                    val arg_u = m < 0 and self.expr_is_unsigned_int(args[0].value, ctx)
+                                    val ord = interp_mixed_order(n, recv_u, m, arg_u)
+                                    return Ok(backend_value_int_v1(if ord < 0: n else: m))
+                                case "max":
+                                    val recv_u = n < 0 and self.expr_is_unsigned_int(receiver, ctx)
+                                    val arg_u = m < 0 and self.expr_is_unsigned_int(args[0].value, ctx)
+                                    val ord = interp_mixed_order(n, recv_u, m, arg_u)
+                                    return Ok(backend_value_int_v1(if ord > 0: n else: m))
                                 case "fdiv":
                                     if m == 0:
                                         return Err(BackendError.runtime_error("division by zero in fdiv", Some(span)))
@@ -1936,6 +2960,9 @@ impl InterpreterBackendImpl:
                                 case _: ()
                         case _: ()
             case Value.Float(f):
+                if a.len() == 0 and (method_name == "to_text" or method_name == "to_string"):
+                    if self.expr_is_f32(receiver, ctx):
+                        return Ok(backend_value_string_v1(interp_f32_to_text(f)))
                 if val float_res = _eval_float_builtin_method(f, recv, method_name, a, span):
                     return float_res
             case Value.Bool(b):
@@ -1951,6 +2978,8 @@ impl InterpreterBackendImpl:
                         case _: ()
             # Option queries on a boxed Some/None; unwrap of None is an error.
             case Value.Option(inner):
+                if ctx.env.array_accessor != "":
+                    ctx.env.take_array_accessor()
                 if a.len() == 0:
                     match method_name:
                         case "is_some": return Ok(backend_value_bool_v1(inner.?))
@@ -1964,6 +2993,13 @@ impl InterpreterBackendImpl:
                     if val x = inner:
                         return Ok(x)
                     return Ok(a[0])
+                if a.len() == 1 and method_name == "expect":
+                    if val x = inner:
+                        return Ok(x)
+                    val expect_msg = match a[0]:
+                        case Value.String(ms): ms
+                        case _: "expect of None"
+                    return Err(BackendError.runtime_error(expect_msg, Some(span)))
             case Value.Result(ok, err):
                 if a.len() == 0:
                     match method_name:
@@ -2017,54 +3053,92 @@ impl InterpreterBackendImpl:
             if method_name == "is_none": return Ok(backend_value_bool_v1(absent))
             if absent: return Err(BackendError.runtime_error("unwrap of None", Some(span)))
             return Ok(recv)
+        if a.len() == 1 and (method_name == "expect" or method_name == "unwrap_or") and interp_receiver_statically_optional(receiver, ctx):
+            match recv:
+                case Value.Nil:
+                    if method_name == "unwrap_or":
+                        return Ok(a[0])
+                    val expect_msg = match a[0]:
+                        case Value.String(ms): ms
+                        case _: "expect of None"
+                    return Err(BackendError.runtime_error(expect_msg, Some(span)))
+                case _:
+                    return Ok(recv)
         # A user type's method the frontend left Unresolved (e.g. an imported
         # type's instance method): call `Type::method` with the receiver first.
         var with_self: [Value] = [recv]
         for av in a:
             with_self = with_self.push(av)
-        val owner_type = match recv:
-            case Value.Object(ov):
-                val stored = ctx.env.store.class_name_of(ov.handle)
-                if stored != "": stored else: ov.class_name
-            case _: recv.type_name()
+        val owner_type = interp_value_type_identity(recv, ctx)
         val um_args: [HirCallArg] = if um_pargs.len() > 0: um_pargs else: args
         val um_depth = self.copyout_begin(ctx)
         interp_call_publish(um_depth, um_kept, true, receiver, args)
+        if ctx.env.has_generic_narrow_types or ctx.env.has_active_type_params():
+            ctx.env.set_pending_receiver_type(self.resolve_expr_hir_type(receiver, ctx))
         if val found = self.call_method_by_key_with_hir_args("{owner_type}::{method_name}", um_args, true, 1, with_self, ctx):
             return self.copyout_finish(found, true, um_pin ?? receiver, um_args, um_depth, ctx, span)
+        ctx.env.take_pending_receiver_type()
         interp_xfer_clear()
         # A user enum with no own to_text / to_string prints its variant
         # (owner decision 2026-12-07), the interpolation text.
         if a.len() == 0 and (method_name == "to_text" or method_name == "to_string"):
             match recv:
-                case Value.Enum(_, _, _): return Ok(backend_value_string_v1(self.value_to_string(recv)))
+                case Value.Enum(_, _, _): return Ok(backend_value_string_v1(self.value_to_string_in_ctx_v1(recv, None, false, false, ctx)))
+                case Value.Struct(identity, _):
+                    if self.unit_field_type_v1(identity, ctx).is_some():
+                        return Ok(backend_value_string_v1(self.value_to_string_in_ctx_v1(recv, None, false, false, ctx)))
                 case _: ()
         # `Hold.Full(3)` over a generic enum: HIR leaves it Unresolved over the
         # enum's NamedVar, which evaluates to a function value (TODO 1007).
         match recv:
             case Value.Function(_):
-                if method_name == "from_char_code" and a.len() == 1:
+                if a.len() == 1 and (method_name == "Ok" or method_name == "Err" or method_name == "Some"):
+                    var wrap_recv = ""
+                    match receiver.kind:
+                        case HirExprKind.NamedVar(_, rn): wrap_recv = rn
+                        case HirExprKind.Var(rs): wrap_recv = resolve_sym_name(rs, ctx)
+                        case _: ()
+                    if (wrap_recv == "Result" and (method_name == "Ok" or method_name == "Err")) or (wrap_recv == "Option" and method_name == "Some"):
+                        val wrapped = self.construct_wrapper(method_name, a)
+                        if wrapped.?:
+                            return Ok(wrapped.unwrap())
+                if method_name == "from_char_code" or method_name == "from_bytes":
                     var recv_name = ""
                     match receiver.kind:
                         case HirExprKind.NamedVar(_, rn): recv_name = rn
                         case HirExprKind.Var(rs): recv_name = resolve_sym_name(rs, ctx)
                         case _: ()
                     if recv_name == "text":
-                        match a[0]:
-                            case Value.Int(code):
-                                val ch = if code < 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF): char_from_code_inline(0) else: char_from_code_inline(code)
-                                return Ok(backend_value_string_v1(ch))
-                            case _:
+                        if method_name == "from_char_code":
+                            if a.len() != 1:
                                 return Err(BackendError.type_error("text.from_char_code expects one integer code point", Some(span)))
-                if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx):
+                            match a[0]:
+                                case Value.Int(code):
+                                    val ch = if code < 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF): char_from_code_inline(0) else: char_from_code_inline(code)
+                                    return Ok(backend_value_string_v1(ch))
+                                case _:
+                                    return Err(BackendError.type_error("text.from_char_code expects one integer code point", Some(span)))
+                        else:
+                            if a.len() != 1:
+                                return Err(BackendError.type_error("text.from_bytes expects one byte array argument", Some(span)))
+                            return _eval_text_from_bytes_v1(a[0])
+                if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx, span)?:
                     return Ok(built)
                 if val imported_pair = self.imported_static_method(receiver, method_name, ctx):
-                    val (method, owner) = imported_pair
-                    self.validate_call_args_contextual_integers(method, um_args, 0, ctx)?
+                    val (method_any, owner) = imported_pair
+                    val method: HirFunction = method_any
+                    if self.validate_call_args_contextual_integers(method, um_args, 0, ctx)?:
+                        a = self.narrow_array_literal_args(method.params, um_args, 0, a)
                     val depth = self.copyout_begin(ctx)
-                    val result = self.dispatch_hir_call(method, a, self.module_context(owner, ctx))
+                    val result = self.dispatch_hir_call_by_names(method, um_args, 0, a, ctx, self.module_context(owner, ctx))
                     return self.copyout_finish(result, false, receiver, um_args, depth, ctx, span)
             case _: ()
+        if method_name == TRY_EXITS_METHOD:
+            return Ok(backend_value_bool_v1(match recv:
+                case Value.Result(ok, _): not ok.?
+                case _: interp_absent(recv)))
+        if val ufcs_res = self.try_eval_unresolved_ufcs_free_fn_v1(receiver, recv, method_name, um_args, a, um_pin, um_kept, ctx, span):
+            return ufcs_res
         var near = ""
         var near_n = 0
         if ctx.has_fn_owner:
@@ -2076,6 +3150,198 @@ impl InterpreterBackendImpl:
                         near = near + " " + nm.name + ":" + nf.name
                         near_n = near_n + 1
         Err(BackendError.runtime_error("unresolved method call: {method_name} (receiver kind {recv.type_name()}) at {span.file}:{span.line}:{span.col}; candidates:{near}", Some(span)))
+
+    fn lookup_ufcs_free_fn_v1(method_name: text, ctx: EvalContext) -> (HirFunction, EvalContext)?:
+        """Look up a free function named `method_name` visible in `ctx.module`."""
+        val func_sym_opt = ctx.module.symbols.lookup_function(method_name)
+        if not func_sym_opt.?:
+            return None
+        val func_sym = func_sym_opt.unwrap()
+        if ctx.has_fn_by_id:
+            val hit_opt: HirFunction? = ctx.fn_by_id.get(func_sym.id)
+            if hit_opt.is_some():
+                val fn_hit = hit_opt.unwrap()
+                if not fn_hit.name.contains("::"):
+                    return Some((fn_hit, ctx))
+        val mod_hit: HirFunction? = ctx.module.functions.get(func_sym)
+        if mod_hit.is_some():
+            val fn_mod = mod_hit.unwrap()
+            if not fn_mod.name.contains("::"):
+                return Some((fn_mod, ctx))
+        val name_hit: HirFunction? = ctx.fn_by_name.get(method_name)
+        if name_hit.is_some():
+            val fn_named = name_hit.unwrap()
+            if not fn_named.name.contains("::"):
+                return Some((fn_named, ctx))
+        if val sym_info = ctx.module.symbols.get_symbol_raw(func_sym.id):
+            val def_mod = hir_symbol_owner_module(sym_info.defining_module ?? "")
+            if def_mod != "":
+                if val prov_mod = ctx.env.modules_by_name.get(def_mod):
+                    for pf_ in prov_mod.functions.values():
+                        val pf: HirFunction = pf_
+                        if pf.name == method_name:
+                            return Some((pf, self.module_context(prov_mod, ctx)))
+        if ctx.has_fn_owner:
+            val owner_opt: HirModule? = ctx.fn_owner.get(method_name)
+            if owner_opt.is_some():
+                val owner_mod = owner_opt.unwrap()
+                for pf_ in owner_mod.functions.values():
+                    val pf: HirFunction = pf_
+                    if pf.name == method_name:
+                        return Some((pf, self.module_context(owner_mod, ctx)))
+        None
+
+    fn has_optional_ufcs_free_fn_v1(method_name: text, explicit_arg_count: i64, ctx: EvalContext) -> bool:
+        val found_opt = self.lookup_ufcs_free_fn_v1(method_name, ctx)
+        if not found_opt.?:
+            return false
+        val pair = found_opt.unwrap()
+        val ufcs_fn: HirFunction = pair.0
+        if ufcs_fn.params.len() >= explicit_arg_count + 1:
+            match ufcs_fn.params[0].type_.kind:
+                case HirTypeKind.Optional(_): return true
+                case _: ()
+        false
+
+    fn interp_ufcs_named_value_matches_v1(v: Value, sym_id: SymbolId, target_ctx: EvalContext, ctx: EvalContext) -> bool:
+        var param_sym_opt = target_ctx.module.symbols.get_symbol_raw(sym_id.id)
+        if not param_sym_opt.?:
+            param_sym_opt = ctx.module.symbols.get_symbol_raw(sym_id.id)
+        if not param_sym_opt.?:
+            return false
+        val param_sym = param_sym_opt.unwrap()
+        val expected_name = param_sym.name
+        val expected_owner = hir_symbol_owner_module(param_sym.defining_module ?? "")
+        var actual_identity = ""
+        match v:
+            case Value.Struct(stype, _):
+                actual_identity = stype
+            case Value.Object(ov):
+                val stored = ctx.env.store.class_name_of(ov.handle)
+                actual_identity = if stored != "": stored else: ov.class_name
+            case Value.Enum(eid, _, _):
+                actual_identity = eid
+            case _:
+                return false
+        val parts = actual_identity.split("\u001f")
+        if parts[0] != expected_name:
+            return false
+        if parts.len() > 1 and expected_owner != "" and parts[1] != "" and parts[1] != expected_owner:
+            return false
+        true
+
+    fn interp_ufcs_value_matches_type_v1(v: Value, param_type: HirType, target_ctx: EvalContext, ctx: EvalContext) -> bool:
+        match param_type.kind:
+            case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any | HirTypeKind.Infer(_, _): return true
+            case HirTypeKind.Ref(inner_ty, _) | HirTypeKind.Ptr(inner_ty, _) | HirTypeKind.Shared(inner_ty) | HirTypeKind.Unique(inner_ty) | HirTypeKind.Isolated(inner_ty):
+                return self.interp_ufcs_value_matches_type_v1(v, inner_ty, target_ctx, ctx)
+            case HirTypeKind.Int(_, _):
+                match v:
+                    case Value.Int(_): return true
+                    case _: return false
+            case HirTypeKind.Float(_):
+                match v:
+                    case Value.Float(_): return true
+                    case _: return false
+            case HirTypeKind.Bool:
+                match v:
+                    case Value.Bool(_): return true
+                    case _: return false
+            case HirTypeKind.Str:
+                match v:
+                    case Value.String(_): return true
+                    case _: return false
+            case HirTypeKind.Char:
+                match v:
+                    case Value.String(_) | Value.Int(_): return true
+                    case _: return false
+            case HirTypeKind.Named(sym_id, _):
+                return self.interp_ufcs_named_value_matches_v1(v, sym_id, target_ctx, ctx)
+            case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+                match v:
+                    case Value.Array(elems):
+                        for el in elems:
+                            if not self.interp_ufcs_value_matches_type_v1(el, elem_ty, target_ctx, ctx):
+                                return false
+                        return true
+                    case _: return false
+            case HirTypeKind.Dict(_, _):
+                match v:
+                    case Value.Dict(_): return true
+                    case _: return false
+            case HirTypeKind.Tuple(elem_tys):
+                match v:
+                    case Value.Tuple(elems):
+                        if elems.len() != elem_tys.len():
+                            return false
+                        var ti = 0
+                        while ti < elems.len():
+                            if not self.interp_ufcs_value_matches_type_v1(elems[ti], elem_tys[ti], target_ctx, ctx):
+                                return false
+                            ti = ti + 1
+                        return true
+                    case _: return false
+            case HirTypeKind.Result(ok_ty, err_ty):
+                match v:
+                    case Value.Result(ok_opt, err_opt):
+                        if val ok_v = ok_opt:
+                            return self.interp_ufcs_value_matches_type_v1(ok_v, ok_ty, target_ctx, ctx)
+                        if val err_v = err_opt:
+                            return self.interp_ufcs_value_matches_type_v1(err_v, err_ty, target_ctx, ctx)
+                        return true
+                    case _: return false
+            case HirTypeKind.Optional(inner_ty):
+                match v:
+                    case Value.Option(opt_inner):
+                        if val present_v = opt_inner:
+                            return self.interp_ufcs_value_matches_type_v1(present_v, inner_ty, target_ctx, ctx)
+                        return true
+                    case _: return false
+            case _: false
+
+    fn try_eval_unresolved_ufcs_free_fn_v1(receiver: HirExpr, recv: Value, method_name: text, um_args: [HirCallArg], a: [Value], um_pin: HirExpr?, um_kept: [i64], ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
+        """UFCS fallback on unresolved method calls AFTER all builtin and
+        instance methods have had first chance (covers scalar, text, Optional,
+        struct, class, enum, array, dict, tuple, and Result receivers)."""
+        val found_opt = self.lookup_ufcs_free_fn_v1(method_name, ctx)
+        if not found_opt.?:
+            return None
+        val (ufcs_fn, target_ctx) = found_opt.unwrap()
+        if ufcs_fn.params.len() < a.len() + 1:
+            return None
+        val param0_type = ufcs_fn.params[0].type_
+        var recv_arg = recv
+        var matches = false
+        match recv:
+            case Value.Int(_) | Value.Float(_) | Value.Bool(_) | Value.String(_) | Value.Option(_) | Value.Struct(_, _) | Value.Object(_) | Value.Enum(_, _, _) | Value.Array(_) | Value.Dict(_) | Value.Tuple(_) | Value.Result(_, _):
+                matches = self.interp_ufcs_value_matches_type_v1(recv, param0_type, target_ctx, ctx)
+            case Value.Nil:
+                if interp_receiver_statically_optional(receiver, ctx):
+                    match param0_type.kind:
+                        case HirTypeKind.Optional(_) | HirTypeKind.TypeParam(_, _) | HirTypeKind.Any | HirTypeKind.Infer(_, _):
+                            val absent_opt: Value? = None
+                            recv_arg = backend_value_option_v1(absent_opt)
+                            matches = true
+                        case _: ()
+            case _: ()
+        if not matches:
+            return None
+        var ufcs_full_args: [HirCallArg] = [HirCallArg(has_name: false, name: "", value: receiver, span: receiver.span)]
+        for uarg in um_args:
+            ufcs_full_args.push(uarg)
+        var ufcs_vals: [Value] = [recv_arg]
+        for av in a:
+            ufcs_vals.push(av)
+        val validated = self.validate_call_args_contextual_integers(ufcs_fn, ufcs_full_args, 0, ctx)
+        match validated:
+            case Err(ve): return Some(Err(ve))
+            case Ok(needs_narrow):
+                if needs_narrow:
+                    ufcs_vals = self.narrow_array_literal_args(ufcs_fn.params, ufcs_full_args, 0, ufcs_vals)
+        val depth = self.copyout_begin(ctx)
+        interp_call_publish(depth, um_kept, true, receiver, um_args)
+        val result = self.dispatch_hir_call_by_names(ufcs_fn, ufcs_full_args, 0, ufcs_vals, ctx, target_ctx)
+        Some(self.copyout_finish(result, true, um_pin ?? receiver, um_args, depth, ctx, span))
 
     fn imported_static_method(receiver: HirExpr, method_name: text, ctx: EvalContext) -> (HirFunction, HirModule)?:
         # Unresolved calls on imported types may evaluate the type name as a
@@ -2125,21 +3391,41 @@ impl InterpreterBackendImpl:
         field or index) and return it. Mirrors MIR lower_desugared_plus_merge_v1.
         A Dict receiver has no `+` and fails as `invalid operands for +`.
         Bug: doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md"""
-        val other = self.eval_expr(addend, ctx)?
+        if interp_is_option(recv):
+            return self.eval_desugared_plus_merge(receiver, interp_open_operand(recv, span)?, addend, ctx, span)
+        val other = interp_open_operand(self.eval_expr(addend, ctx)?, addend.span)?
+        var cur_recv = recv
+        if not interp_pure_or_lit_arg(addend) and self.copyout_place_kind(receiver, ctx) != 0:
+            val refreshed = self.eval_expr(receiver, ctx)?
+            val deref_refreshed: Value = match refreshed:
+                case Value.Ref(_, _): self.deref_value(refreshed, ctx)
+                case _: refreshed
+            cur_recv = if interp_is_option(deref_refreshed): interp_open_operand(deref_refreshed, span)? else: deref_refreshed
         var add_owner = ""
-        match recv:
+        match cur_recv:
             case Value.Object(ov): add_owner = ctx.env.store.class_name_of(ov.handle)
             case Value.Struct(stype, _): add_owner = stype
             case _: ()
-        var sum = recv
+        var sum = cur_recv
         if add_owner != "":
-            val add_args: [Value] = [recv, other]
+            val add_args: [Value] = [cur_recv, other]
             if val add_res = self.call_method_by_key("{add_owner}::__add__", add_args, ctx):
                 sum = add_res?
             else:
-                return Err(BackendError.type_error("invalid operands for + ({add_owner} has no __add__)", Some(span)))
+                return Err(BackendError.type_error("invalid operands for + ({add_owner.split("\u001f")[0]} has no __add__)", Some(span)))
         else:
-            sum = self.eval_binop(HirBinOp.Add, recv, other, span, interp_hir_expr_unsigned(receiver), interp_hir_expr_unsigned(addend))?
+            val scalar_sum = self.eval_binop(HirBinOp.Add, cur_recv, other, span, interp_hir_expr_unsigned(receiver), interp_hir_expr_unsigned(addend))
+            sum = interp_wrap_narrow_result(scalar_sum, hir_expr_wrap_code(receiver))?
+            if val slot = self.resolve_assign_slot_type(receiver, ctx):
+                sum = interp_check_scalar_place_v1(sum, slot, "assignment target", span)?
+                match slot.kind:
+                    case HirTypeKind.Float(bits):
+                        if bits == 32:
+                            sum = interp_round_f32_result(Ok(sum))?
+                    case _:
+                        val slot_code = hir_narrow_int_code(slot)
+                        if slot_code != 0:
+                            sum = interp_wrap_narrow_result(Ok(sum), slot_code)?
         interp_note_val_struct_replacement(receiver, None, true, ctx)
         self.store_place(receiver, sum, ctx, span)?
         Ok(sum)
@@ -2185,6 +3471,11 @@ impl InterpreterBackendImpl:
                     return Some(interp_hir_expr_with_kind(ix, HirExprKind.IntLit(iv, None)))
                 case Value.String(sv):
                     return Some(interp_hir_expr_with_kind(ix, HirExprKind.StringLit(sv, None)))
+                case Value.Bool(bv):
+                    return Some(interp_hir_expr_with_kind(ix, HirExprKind.BoolLit(bv)))
+                case Value.Struct(_, _) | Value.Tuple(_):
+                    if val enc = backend_dict_key_encode_v1(cur):
+                        return Some(interp_hir_expr_with_kind(ix, HirExprKind.NamedVar(SymbolId(id: -1), "{INTERP_DICT_KEY_ROOT}{enc}")))
                 case _: ()
         None
 
@@ -2202,7 +3493,69 @@ impl InterpreterBackendImpl:
                 if val nb = self.copyout_pin_place(fb, ctx):
                     return Some(interp_hir_expr_with_kind(e, HirExprKind.Field(nb, fname, fres)))
                 None
-            case _: None
+            case _:
+                if val opened = interp_opened_base(e):
+                    if val nu = self.copyout_pin_place(opened, ctx):
+                        return Some(interp_with_base(e, nu))
+                self.copyout_list_call_place(e, ctx)
+
+    fn copyout_list_call_place(e: HirExpr, ctx: EvalContext) -> HirExpr?:
+        """The place whose value a list call hands on: `a` for `a.push(6)`, the
+        element for `rows.last()` and `rows.first()`."""
+        val at_end = interp_end_element_base(e)
+        val list_base: HirExpr? = if at_end.is_some(): at_end else: interp_changed_base(e)
+        if val list_place = list_base:
+            val pinned: HirExpr = self.copyout_pin_place(list_place, ctx) ?? list_place
+            if self.copyout_place_kind(pinned, ctx) == 0:
+                return None
+            val held = self.eval_expr(pinned, ctx)
+            if held.is_err():
+                return None
+            match held.unwrap():
+                case Value.Array(elements):
+                    if at_end.is_none():
+                        return Some(pinned)
+                    if elements.len() == 0:
+                        return None
+                    val at = if interp_is_last_call(e): elements.len() - 1 else: 0
+                    val index: HirExpr = interp_hir_expr_with_kind(e, HirExprKind.IntLit(at, None))
+                    return Some(interp_hir_expr_with_kind(e, HirExprKind.Index(pinned, index)))
+                case _: ()
+        None
+
+    fn receiver_after_args(place: HirExpr, recv: Value, args: [HirCallArg], xfer: [text], ctx: EvalContext) -> Value:
+        match self.receiver_after_args_checked(place, recv, args, xfer, false, ctx):
+            case Ok(v): v
+            case Err(_): recv
+
+    fn receiver_after_args_checked(place: HirExpr, recv: Value, args: [HirCallArg], xfer: [text], propagate_err: bool, ctx: EvalContext) -> Result<Value, BackendError>:
+        """The receiver as the arguments left it. Lists, dictionaries and
+        structs are values here, so what an argument changed in the receiver is
+        only seen by reading its place again. Text keeps the value it had, as
+        in native code. When `propagate_err` is true (mutating builtin method),
+        an invalidated place (e.g. an index now out of bounds) stops with that
+        error before the method runs (Decision 49)."""
+        if xfer.len() > 0 and xfer[0] != "":
+            return Ok(recv)
+        var runs_code = false
+        for arg in args:
+            if not interp_pure_or_lit_arg(arg.value):
+                runs_code = true
+        if not runs_code:
+            return Ok(recv)
+        match recv:
+            case Value.Array(_) | Value.Dict(_) | Value.Struct(_, _) | Value.Object(_): ()
+            case _: return Ok(recv)
+        if self.copyout_place_kind(place, ctx) == 0:
+            return Ok(recv)
+        match self.eval_expr(place, ctx):
+            case Ok(now):
+                val current: Value = match now:
+                    case Value.Ref(_, _): self.deref_value(now, ctx)
+                    case _: now
+                if current.type_name() == recv.type_name(): Ok(current) else: Ok(recv)
+            case Err(e):
+                if propagate_err: Err(e) else: Ok(recv)
 
     fn copyout_prepin_place(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
         """`e` with each call-computed index on its Field/Index chain (not a
@@ -2221,12 +3574,7 @@ impl InterpreterBackendImpl:
                     val key: Value = match raw_key:
                         case Value.Ref(_, _): self.deref_value(raw_key, ctx)
                         case _: raw_key
-                    val nix_kind = match key:
-                        case Value.Int(iv): HirExprKind.IntLit(iv, None)
-                        case Value.String(sv): HirExprKind.StringLit(sv, None)
-                        # Never a valid array/dict key (eval_index_expr rejects it too).
-                        case _: return Err(BackendError.type_error("index must be text or int", Some(pp_ix.span)))
-                    nix = interp_hir_expr_with_kind(pp_ix, nix_kind)
+                    nix = interp_pinned_index_key_expr(key, pp_ix, pp_ix.span)?
                 val out: HirExpr = interp_hir_expr_with_kind(e, HirExprKind.Index(nb, nix))
                 Ok(out)
             case HirExprKind.Field(fb, fname, fres):
@@ -2234,7 +3582,10 @@ impl InterpreterBackendImpl:
                 val nfb: HirExpr = self.copyout_prepin_place(pf_base, ctx)?
                 val fout: HirExpr = interp_hir_expr_with_kind(e, HirExprKind.Field(nfb, fname, fres))
                 Ok(fout)
-            case _: Ok(e)
+            case _:
+                if val opened = interp_opened_base(e):
+                    return Ok(interp_with_base(e, self.copyout_prepin_place(opened, ctx)?))
+                Ok(e)
 
     fn copyout_prepin_expr(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
         """A receiver place to evaluate in place of `e`: its call-computed
@@ -2300,8 +3651,341 @@ impl InterpreterBackendImpl:
                         return 0
                     cur = ib
                 case _:
-                    return 0
+                    if val opened = interp_opened_base(cur):
+                        cur = opened
+                    else:
+                        return 0
         0
+
+    fn callback_param_count(callback: Value, ctx: EvalContext) -> i64:
+        """Parameters of a function value; -1 when its declaration is not found."""
+        match callback:
+            case Value.Closure(c):
+                val c_t: ClosureValue = c
+                return c_t.params.len()
+            case Value.Function(f):
+                val f_t: FunctionValue = f
+                var f_ctx = ctx
+                if val owner = f_t.owner:
+                    f_ctx = self.module_context(owner, ctx)
+                if val decl = self.resolve_function_by_name(f_t.name, f_ctx):
+                    return decl.params.len()
+            case _: ()
+        -1
+
+    fn record_order_owner_v1(v: Value, ctx: EvalContext) -> text:
+        match v:
+            case Value.Struct(stype, _): stype
+            case Value.Object(ov):
+                val stored = ctx.env.store.class_name_of(ov.handle)
+                if stored != "": stored else: ov.class_name
+            case _: ""
+
+    fn all_same_record_owner_v1(elements: [Value], owner: text, ctx: EvalContext) -> bool:
+        for el in elements:
+            if self.record_order_owner_v1(el, ctx) != owner:
+                return false
+        true
+
+    me call_dunder_lt_v1(owner: text, lhs: Value, rhs: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
+        val args: [Value] = [lhs, rhs]
+        match self.call_method_by_key("{owner}::__lt__", args, ctx):
+            case Some(Ok(Value.Bool(b))): Ok(b)
+            case Some(Ok(_)): Err(BackendError.type_error("{_interp_record_bare_name(owner)}.__lt__ must return bool", Some(span)))
+            case Some(Err(e)): Err(e)
+            case None: Err(BackendError.runtime_error("element type '{_interp_record_bare_name(owner)}' has no '<' method", Some(span)))
+
+    me sort_values_by_dunder_lt_v1(elements: [Value], owner: text, ctx: EvalContext, span: Span) -> Result<[Value], BackendError>:
+        val n = elements.len()
+        if n <= 16:
+            var out: [Value] = []
+            var ei = 0
+            while ei < n:
+                val el = elements[ei]
+                var j = out.len()
+                out.push(el)
+                var shifting = true
+                while j > 0 and shifting:
+                    val lt = self.call_dunder_lt_v1(owner, el, out[j - 1], ctx, span)?
+                    if lt:
+                        out[j] = out[j - 1]
+                        j = j - 1
+                    else:
+                        shifting = false
+                out[j] = el
+                ei = ei + 1
+            return Ok(out)
+        var src = _interp_copy_values(elements)
+        var dst = _interp_copy_values(elements)
+        var width: i64 = 1
+        while width < n:
+            var left: i64 = 0
+            while left < n:
+                val mid = if left + width < n: left + width else: n
+                val right = if left + width + width < n: left + width + width else: n
+                var i = left
+                var j = mid
+                var k = left
+                while i < mid and j < right:
+                    val lt = self.call_dunder_lt_v1(owner, src[j], src[i], ctx, span)?
+                    if lt:
+                        dst[k] = src[j]
+                        j = j + 1
+                    else:
+                        dst[k] = src[i]
+                        i = i + 1
+                    k = k + 1
+                while i < mid:
+                    dst[k] = src[i]
+                    i = i + 1
+                    k = k + 1
+                while j < right:
+                    dst[k] = src[j]
+                    j = j + 1
+                    k = k + 1
+                left = left + width + width
+            val tmp = src
+            src = dst
+            dst = tmp
+            width = width * 2
+        Ok(src)
+
+    me minmax_values_by_dunder_lt_v1(elements: [Value], owner: text, method: text, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        if elements.len() == 0:
+            return Ok(backend_value_option_v1(None))
+        val find_max = method == "max"
+        var best_idx = 0
+        var i = 1
+        while i < elements.len():
+            val better = if find_max:
+                self.call_dunder_lt_v1(owner, elements[best_idx], elements[i], ctx, span)?
+            else:
+                self.call_dunder_lt_v1(owner, elements[i], elements[best_idx], ctx, span)?
+            if better:
+                best_idx = i
+            i = i + 1
+        Ok(interp_read_option(elements[best_idx]))
+
+    fn receiver_array_elem_is_optional(receiver: HirExpr, ctx: EvalContext) -> bool:
+        if receiver.has_type_:
+            match receiver.type_.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    if interp_type_is_optional(element):
+                        return true
+                case _: ()
+        if val declared = self.resolve_assign_slot_type(receiver, ctx):
+            match declared.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    return interp_type_is_optional(element)
+                case _: ()
+        false
+
+    fn hir_type_is_optional_for_join(t: HirType, ctx: EvalContext) -> bool:
+        if interp_type_is_optional(t):
+            return true
+        match t.kind:
+            case HirTypeKind.Named(sym, _):
+                resolve_sym_name(sym, ctx) == "Option"
+            case _: false
+
+    fn expr_is_optional_for_join(expr: HirExpr, ctx: EvalContext, depth: i64) -> bool:
+        """Decision 39: true when `expr` has declared optional type (`T?`),
+        even if it holds a bare value in the interpreter (e.g., `text?` param
+        or struct/class field). Respects decision 21 rule 3: an untested
+        `xs.last()` opened to a plain element of `[text]` is NOT optional."""
+        if depth > 12:
+            return false
+        val disc: i64 = interp_enum_discriminant_raw(expr.kind)
+        if disc == 21232742 or disc == 14:  # hash("Field") | native index
+            match expr.kind:
+                case HirExprKind.Field(fb, fnm, _):
+                    if val fty = self.resolve_field_declared_type(fb, fnm, ctx):
+                        return self.hir_type_is_optional_for_join(fty, ctx)
+                case _: ()
+            if expr.has_type_ and interp_type_is_concrete(expr.type_):
+                return self.hir_type_is_optional_for_join(expr.type_, ctx)
+            return false
+        if disc == 1138084884 or disc == interp_hir_expr_block_discriminant():
+            match expr.kind:
+                case HirExprKind.Block(blk):
+                    if val tail = interp_block_tail_expr(blk):
+                        return self.expr_is_optional_for_join(tail, ctx, depth + 1)
+                case _: ()
+            if expr.has_type_ and interp_type_is_concrete(expr.type_):
+                return self.hir_type_is_optional_for_join(expr.type_, ctx)
+            return false
+        match expr.kind:
+            case HirExprKind.ExistsCheck(base):
+                if expr.implicit_option_binding:
+                    if val bty = self.resolve_expr_hir_type(base, ctx):
+                        match bty.kind:
+                            case HirTypeKind.Optional(inner):
+                                return self.hir_type_is_optional_for_join(inner, ctx)
+                            case _: ()
+                return false
+            case HirExprKind.MethodCall(recv, method_name, _, _):
+                if expr.implicit_option_binding and ["first", "last", "pop", "min", "max"].contains(method_name):
+                    if val rty = self.resolve_expr_hir_type(recv, ctx):
+                        match rty.kind:
+                            case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                                return self.hir_type_is_optional_for_join(el, ctx)
+                            case _: ()
+                    return false
+            case HirExprKind.NamedVar(sym, name):
+                if val env_ty = ctx.env.lookup_declared_type(name):
+                    if interp_type_is_concrete(env_ty):
+                        return self.hir_type_is_optional_for_join(env_ty, ctx)
+                if not ctx.env.untyped_sources.contains(ctx.module.name):
+                    ctx.env.untyped_sources[ctx.module.name] = interp_untyped_sources(ctx.module)
+                val sources = ctx.env.untyped_sources[ctx.module.name]
+                if val src_e = sources.values.get(sym.id):
+                    if src_e.implicit_option_binding:
+                        return self.expr_is_optional_for_join(src_e, ctx, depth + 1)
+                if expr.has_type_ and interp_type_is_concrete(expr.type_):
+                    return self.hir_type_is_optional_for_join(expr.type_, ctx)
+                if val sym_ty = ctx.module.symbols.get_symbol_type_raw(sym.id):
+                    if interp_type_is_concrete(sym_ty):
+                        return self.hir_type_is_optional_for_join(sym_ty, ctx)
+                if val src_e2 = sources.values.get(sym.id):
+                    return self.expr_is_optional_for_join(src_e2, ctx, depth + 1)
+                if val iter_e = sources.lists.get(sym.id):
+                    return self.receiver_has_optional_element_for_join(iter_e, ctx, depth + 1)
+                return false
+            case HirExprKind.Var(sym):
+                val vname = resolve_sym_name(sym, ctx)
+                if vname != "":
+                    if val env_ty = ctx.env.lookup_declared_type(vname):
+                        if interp_type_is_concrete(env_ty):
+                            return self.hir_type_is_optional_for_join(env_ty, ctx)
+                if not ctx.env.untyped_sources.contains(ctx.module.name):
+                    ctx.env.untyped_sources[ctx.module.name] = interp_untyped_sources(ctx.module)
+                val sources = ctx.env.untyped_sources[ctx.module.name]
+                if val src_e = sources.values.get(sym.id):
+                    if src_e.implicit_option_binding:
+                        return self.expr_is_optional_for_join(src_e, ctx, depth + 1)
+                if expr.has_type_ and interp_type_is_concrete(expr.type_):
+                    return self.hir_type_is_optional_for_join(expr.type_, ctx)
+                if val sym_ty = ctx.module.symbols.get_symbol_type_raw(sym.id):
+                    if interp_type_is_concrete(sym_ty):
+                        return self.hir_type_is_optional_for_join(sym_ty, ctx)
+                if val src_e2 = sources.values.get(sym.id):
+                    return self.expr_is_optional_for_join(src_e2, ctx, depth + 1)
+                if val iter_e = sources.lists.get(sym.id):
+                    return self.receiver_has_optional_element_for_join(iter_e, ctx, depth + 1)
+                return false
+            case HirExprKind.If(_, then_blk, else_blk):
+                if val tt = interp_block_tail_expr(then_blk):
+                    if self.expr_is_optional_for_join(tt, ctx, depth + 1):
+                        return true
+                if val eb = else_blk:
+                    if val et = interp_block_tail_expr(eb):
+                        if self.expr_is_optional_for_join(et, ctx, depth + 1):
+                            return true
+                return false
+            case _: ()
+        if val resolved = self.resolve_expr_hir_type(expr, ctx):
+            return self.hir_type_is_optional_for_join(resolved, ctx)
+        false
+
+    fn receiver_has_optional_element_for_join(receiver: HirExpr, ctx: EvalContext, depth: i64) -> bool:
+        """Decision 39: true when `receiver` is an array whose declared element
+        type or any literal element is optional (`T?`)."""
+        if depth > 12:
+            return false
+        if self.receiver_array_elem_is_optional(receiver, ctx):
+            return true
+        val disc: i64 = interp_enum_discriminant_raw(receiver.kind)
+        if disc == 21232742 or disc == 14:  # Field
+            if val ty = self.resolve_expr_hir_type(receiver, ctx):
+                match ty.kind:
+                    case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                        return self.hir_type_is_optional_for_join(el, ctx)
+                    case _: ()
+            return false
+        if disc == 1138084884 or disc == interp_hir_expr_block_discriminant():
+            match receiver.kind:
+                case HirExprKind.Block(blk):
+                    if val tail = interp_block_tail_expr(blk):
+                        return self.receiver_has_optional_element_for_join(tail, ctx, depth + 1)
+                case _: ()
+            return false
+        match receiver.kind:
+            case HirExprKind.ArrayLit(elem_exprs, elem_ty_opt):
+                if val et = elem_ty_opt:
+                    if self.hir_type_is_optional_for_join(et, ctx):
+                        return true
+                for el in elem_exprs:
+                    if self.expr_is_optional_for_join(el, ctx, depth + 1):
+                        return true
+                return false
+            case HirExprKind.ArrayRepeat(elem_expr, _, elem_ty_opt):
+                if val et = elem_ty_opt:
+                    if self.hir_type_is_optional_for_join(et, ctx):
+                        return true
+                return self.expr_is_optional_for_join(elem_expr, ctx, depth + 1)
+            case HirExprKind.Binary(HirBinOp.Add, left, right):
+                return self.receiver_has_optional_element_for_join(left, ctx, depth + 1) or self.receiver_has_optional_element_for_join(right, ctx, depth + 1)
+            case HirExprKind.MethodCall(base, m, call_args, _):
+                if m == "concat" and call_args.len() == 1:
+                    if self.receiver_has_optional_element_for_join(base, ctx, depth + 1) or self.receiver_has_optional_element_for_join(call_args[0].value, ctx, depth + 1):
+                        return true
+                elif ["slice", "reverse", "reversed", "sorted", "sort", "take", "drop", "unique", "copy", "filter"].contains(m):
+                    if self.receiver_has_optional_element_for_join(base, ctx, depth + 1):
+                        return true
+            case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym):
+                if not ctx.env.untyped_sources.contains(ctx.module.name):
+                    ctx.env.untyped_sources[ctx.module.name] = interp_untyped_sources(ctx.module)
+                val sources = ctx.env.untyped_sources[ctx.module.name]
+                if val src_e = sources.values.get(sym.id):
+                    if self.receiver_has_optional_element_for_join(src_e, ctx, depth + 1):
+                        return true
+            case _: ()
+        if val ty = self.resolve_expr_hir_type(receiver, ctx):
+            match ty.kind:
+                case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                    return self.hir_type_is_optional_for_join(el, ctx)
+                case _: ()
+        false
+
+    fn receiver_array_elem_is_unsigned(receiver: HirExpr, ctx: EvalContext) -> bool:
+        if val ty = self.resolve_expr_hir_type(receiver, ctx):
+            match ty.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    match element.kind:
+                        case HirTypeKind.Int(_, signed):
+                            return not signed
+                        case _: ()
+                case _: ()
+        false
+
+    fn expr_is_unsigned_int(expr: HirExpr, ctx: EvalContext) -> bool:
+        if interp_hir_expr_unsigned_ctx(expr, ctx):
+            return true
+        if val ty = self.resolve_expr_hir_type(expr, ctx):
+            match ty.kind:
+                case HirTypeKind.Int(_, signed):
+                    return not signed
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Int(_, signed):
+                            return not signed
+                        case _: ()
+                case _: ()
+        false
+
+    fn expr_is_f32(expr: HirExpr, ctx: EvalContext) -> bool:
+        if val ty = self.resolve_expr_hir_type(expr, ctx):
+            val eff_ty = interp_subst_env_type(ty, ctx)
+            match eff_ty.kind:
+                case HirTypeKind.Float(32):
+                    return true
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Float(32):
+                            return true
+                        case _: ()
+                case _: ()
+        false
 
     fn eval_named_array_push(name: text, item_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
         """`name.push(v)` on a plain variable holding an array, with value
@@ -2323,8 +4007,25 @@ impl InterpreterBackendImpl:
         match ctx.env.resolve_binding_peek(name).value ?? Value.Nil:
             case Value.Array(_): ()
             case _: return Ok(None)
-        val item = self.eval_expr(item_expr, ctx)?
+        var item = self.eval_expr(item_expr, ctx)?
         val now: ResolvedBinding = ctx.env.resolve_binding_peek(name)
+        # Told without a call for an integer: most lists take it as it is.
+        val fits = match item:
+            case Value.Int(_): not ctx.env.int_checks.contains(name)
+            case _: false
+        if (not fits or ctx.env.has_shared_globals) and ctx.env.place_checks(name, item):
+            if val declared = ctx.env.declared_type_at(now.scope_index, name):
+                match declared.kind:
+                    case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                        item = self.value_for_element(item_expr, item, element, ctx, span)?
+                    case _: ()
+        match item:
+            case Value.Option(_):
+                if val declared = ctx.env.declared_type_at(now.scope_index, name):
+                    match declared.kind:
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): item = interp_one_level_v1(item, element)
+                        case _: ()
+            case _: ()
         # An argument read can revoke ownership, so it is checked after it.
         val owned = ctx.env.writes_in_place(name, now.scope_index)
         match now.value ?? Value.Nil:
@@ -2338,6 +4039,114 @@ impl InterpreterBackendImpl:
                 Ok(Some(grown))
             case _:
                 Err(BackendError.type_error("{name}.push: the argument rebound {name} to a non-array", Some(span)))
+
+    fn eval_object_field_push(receiver: HirExpr, fbase: HirExpr, fname: text, item_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
+        """`obj.f.push(v)` on a `Value.Object` array field. Evaluates `item_expr`
+        BEFORE checking `owns_field` so any side-effecting read of `obj.f` inside
+        `item_expr` revokes ownership first. Leaves `Value.Struct` and arbitrary
+        side-effecting base expressions untouched (returns `Ok(None)` without
+        evaluating `item_expr`)."""
+        val init_handle = interp_peek_object_handle(fbase, ctx)
+        val keep = ctx.env.take_field_push_keep(init_handle, fname)
+        if init_handle < 0:
+            return Ok(None)
+        match ctx.env.store.peek_field(init_handle, fname) ?? Value.Nil:
+            case Value.Array(_): ()
+            case _: return Ok(None)
+        var item = self.eval_expr(item_expr, ctx)?
+        if ctx.env.store.lent_field_handle >= 0:
+            ctx.env.store.clear_lent_field()
+        item = self.value_for_list(receiver, item_expr, item, ctx, span)?
+        val now_handle = interp_peek_object_handle(fbase, ctx)
+        if now_handle < 0:
+            return Err(BackendError.type_error("{fname}.push: the argument rebound the receiver object", Some(span)))
+        val owned = ctx.env.store.owns_field(now_handle, fname)
+        match ctx.env.store.peek_field(now_handle, fname) ?? Value.Nil:
+            case Value.Array(elems):
+                val grown = backend_value_array_v1(_interp_push_value(elems, item, owned))
+                if keep and now_handle == init_handle:
+                    ctx.env.store.set_owned_field(now_handle, fname, grown)
+                else:
+                    ctx.env.store.set_field(now_handle, fname, grown)
+                    ctx.env.store.set_lent_field(now_handle, fname, span.start, span.end, span.line, span.col)
+                Ok(Some(grown))
+            case _:
+                Err(BackendError.type_error("{fname}.push: the argument rebound field {fname} to a non-array", Some(span)))
+
+    fn eval_named_dict_set(name: text, key_expr: HirExpr, val_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
+        """`d.set(k, v)` / `d.insert(k, v)` on a plain Dict variable. Evaluates
+        key and value BEFORE checking `owns_dict`. Keeps ownership only when the
+        statement discards the returned Dict (`Environment.dict_keep`)."""
+        val keep = ctx.env.take_dict_keep(name)
+        if ctx.strict_mem and ctx.env.is_uninit(name):
+            return Ok(None)
+        match ctx.env.resolve_binding_peek(name).value ?? Value.Nil:
+            case Value.Dict(_): ()
+            case _: return Ok(None)
+        val k_val = self.eval_expr(key_expr, ctx)?
+        val v_val = self.eval_expr(val_expr, ctx)?
+        val sk_opt: text? = backend_dict_key_encode_v1(k_val)
+        if sk_opt.is_none():
+            if interp_absent(k_val):
+                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+            return Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(span)))
+        val sk: text = sk_opt.unwrap()
+        val now: ResolvedBinding = ctx.env.resolve_binding_peek(name)
+        val owned = ctx.env.owns_dict(name, now.scope_index)
+        match now.value ?? Value.Nil:
+            case Value.Dict(entries):
+                val de: Dict<text, Value> = entries
+                val updated = if owned:
+                    _interp_dict_with(de, sk, v_val)
+                else:
+                    var cloned = _interp_clone_dict_entries(de)
+                    cloned[sk] = v_val
+                    cloned
+                val new_dict = Value.Dict(updated)
+                if keep:
+                    ctx.env.store_owned_dict_binding(now.scope_index, name, new_dict)
+                else:
+                    ctx.env.store_binding(now.scope_index, name, new_dict)
+                Ok(Some(new_dict))
+            case _:
+                Err(BackendError.type_error("{name}.set: the argument rebound {name} to a non-dict", Some(span)))
+
+    fn eval_named_dict_remove(name: text, key_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
+        """`d.remove(k)` on a plain Dict variable. Returns `Option(old)`, so
+        the Dict never escapes via the return value."""
+        if ctx.strict_mem and ctx.env.is_uninit(name):
+            return Ok(None)
+        match ctx.env.resolve_binding_peek(name).value ?? Value.Nil:
+            case Value.Dict(_): ()
+            case _: return Ok(None)
+        val k_val = self.eval_expr(key_expr, ctx)?
+        val rk_opt: text? = backend_dict_key_encode_v1(k_val)
+        if rk_opt.is_none():
+            if interp_absent(k_val):
+                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+            return Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(span)))
+        val rkey: text = rk_opt.unwrap()
+        val now: ResolvedBinding = ctx.env.resolve_binding_peek(name)
+        val owned = ctx.env.owns_dict(name, now.scope_index)
+        match now.value ?? Value.Nil:
+            case Value.Dict(entries):
+                val de: Dict<text, Value> = entries
+                val old: Value? = de.get(rkey)
+                if old.is_none():
+                    return Ok(Some(backend_value_option_v1(None)))
+                val updated = if owned:
+                    _interp_dict_without(de, rkey)
+                else:
+                    var kept: Dict<text, Value> = {}
+                    for k2 in de.keys():
+                        if k2 != rkey:
+                            val kv: Value? = de.get(k2)
+                            kept[k2] = kv.unwrap()
+                    kept
+                ctx.env.store_owned_dict_binding(now.scope_index, name, Value.Dict(updated))
+                Ok(Some(backend_value_option_v1(old)))
+            case _:
+                Err(BackendError.type_error("{name}.remove: the argument rebound {name} to a non-dict", Some(span)))
 
     fn write_back(target: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         """Store a mutated value back into the variable or place a mutating method was called on."""
@@ -2358,8 +4167,15 @@ impl InterpreterBackendImpl:
             case HirExprKind.Var(s): name = resolve_sym_name(s, ctx)
             case HirExprKind.Index(_, _):
                 return self.store_place(target, value, ctx, span)
-            case _: ()
+            case _:
+                if interp_opened_base(target).is_some():
+                    return self.store_place(target, value, ctx, span)
+                if val changed = interp_changed_base(target):
+                    if self.copyout_place_kind(changed, ctx) != 0 or interp_changed_base(changed).is_some():
+                        return self.write_back_place(changed, value, ctx, span)
         if name == "":
+            if interp_receiver_is_temporary(target.kind):
+                return Ok(())
             return Err(BackendError.not_implemented("mutating method on a non-variable receiver"))
         val binding: ResolvedBinding = ctx.env.resolve_binding(name)
         if val cur_v = binding.value:

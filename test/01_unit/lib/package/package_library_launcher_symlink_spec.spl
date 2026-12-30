@@ -1,0 +1,124 @@
+# @cover src/lib/nogc_sync_mut/package/dist.spl
+# @cover src/lib/nogc_sync_mut/package/build.spl
+# @cover src/lib/nogc_async_mut/package/build.spl
+# @cover src/lib/gc_async_mut/package/build.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Package library launchers started through symlinks
+
+Reproducer for `package_library_launchers_fail_through_symlink_2026-12-25`:
+all four Simple package launcher writers (`nogc_sync_mut/package/dist.spl`,
+`nogc_sync_mut/package/build.spl`, `nogc_async_mut/package/build.spl`, and
+`gc_async_mut/package/build.spl`) previously wrote a POSIX `bin/simple`
+wrapper using `SCRIPT_DIR=$(dirname "$0")`, which fails with exit 127 when
+invoked through a symbolic link.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_write, dir_create_all, dir_remove_all, cwd_process, getpid, host_os, process_run}
+use std.nogc_sync_mut.package.dist.{DistConfig, DistributionBuilder, Platform}
+use std.nogc_sync_mut.package.build.{write_nogc_sync_posix_package_launcher}
+use std.nogc_async_mut.package.build.{write_nogc_async_posix_package_launcher}
+use std.gc_async_mut.package.build.{write_gc_async_posix_package_launcher}
+
+val OLD_BROKEN_LAUNCHER = "#!/bin/sh\nSCRIPT_DIR=$(dirname \"$0\")\nexport SIMPLE_ASSET_ROOT=\"$SCRIPT_DIR/..\"\nexec \"$SCRIPT_DIR/simple-runtime\" \"$@\"\n"
+
+fn write_stub_runtime(pkg_dir: text):
+    val runtime_path = pkg_dir + "/bin/simple-runtime"
+    val stub = "#!/bin/sh\necho \"$(CDPATH= cd -- \"$SIMPLE_ASSET_ROOT\" && pwd -P)|$*\"\n"
+    expect(file_write(runtime_path, stub)).to_equal(true)
+    val (_o, _e, rc) = process_run("chmod", ["755", runtime_path])
+    expect(rc).to_equal(0)
+
+fn canonical_dir(path: text) -> text:
+    val (out, _err, rc) = process_run("sh", ["-c", "CDPATH= cd -- \"$1\" && pwd -P", "sh", path])
+    expect(rc).to_equal(0)
+    out.trim()
+
+fn verify_writer_through_symlinks(writer_name: text):
+    val root = cwd_process() + "/build/test/pkg_lib_launcher_{getpid()}_" + writer_name
+    val pkg_dir = root + "/my pkg"
+    val links_dir = root + "/links"
+    val deep_dir = links_dir + "/deep"
+    expect(dir_create_all(pkg_dir + "/bin")).to_equal(true)
+    expect(dir_create_all(deep_dir)).to_equal(true)
+    write_stub_runtime(pkg_dir)
+
+    val launcher = pkg_dir + "/bin/simple"
+    if writer_name == "dist":
+        val builder = DistributionBuilder.new(DistConfig.default())
+        builder.create_wrapper(pkg_dir, Platform.LinuxX64)
+    elif writer_name == "nogc_sync_build":
+        expect(write_nogc_sync_posix_package_launcher(launcher)).to_equal(true)
+    elif writer_name == "nogc_async_build":
+        expect(write_nogc_async_posix_package_launcher(launcher)).to_equal(true)
+    elif writer_name == "gc_async_build":
+        expect(write_gc_async_posix_package_launcher(launcher)).to_equal(true)
+    else:
+        expect(writer_name).to_equal("known-writer")
+
+    val expected_root = canonical_dir(pkg_dir)
+    val expected = expected_root + "|--version a b"
+
+    # 1. Direct symlink
+    val (_l1o, _l1e, l1rc) = process_run("ln", ["-s", launcher, links_dir + "/direct"])
+    expect(l1rc).to_equal(0)
+    val (o1, _e1, rc1) = process_run(links_dir + "/direct", ["--version", "a b"])
+    expect(rc1).to_equal(0)
+    expect(o1.trim()).to_equal(expected)
+
+    # 2. Chained symlinks (deep/chained -> ../direct -> pkg/bin/simple)
+    val (_l2o, _l2e, l2rc) = process_run("ln", ["-s", "../direct", deep_dir + "/chained"])
+    expect(l2rc).to_equal(0)
+    val (o2, _e2, rc2) = process_run(deep_dir + "/chained", ["--version", "a b"])
+    expect(rc2).to_equal(0)
+    expect(o2.trim()).to_equal(expected)
+
+    # 3. Relative symlink to directory with spaces + pre-set SIMPLE_ASSET_ROOT override
+    val (_l3o, _l3e, l3rc) = process_run("ln", ["-s", "../my pkg/bin/simple", links_dir + "/relative"])
+    expect(l3rc).to_equal(0)
+    val (o3, _e3, rc3) = process_run("env", ["SIMPLE_ASSET_ROOT=/wrong/root", links_dir + "/relative", "--version", "a b"])
+    expect(rc3).to_equal(0)
+    expect(o3.trim()).to_equal(expected)
+
+    expect(dir_remove_all(root)).to_equal(true)
+
+describe "Package library POSIX launchers started through symlinks":
+    if host_os() == "windows":
+        skip("resolves symlinked launchers for all 4 library writers", "POSIX launcher script")
+    else:
+        it "runs nogc_sync_mut/package/dist.spl launcher through direct, chained, and relative symlinks":
+            step("Create launcher via DistributionBuilder.create_wrapper and execute through symlinks")
+            verify_writer_through_symlinks("dist")
+
+        it "runs nogc_sync_mut/package/build.spl launcher through direct, chained, and relative symlinks":
+            step("Create launcher via write_nogc_sync_posix_package_launcher and execute through symlinks")
+            verify_writer_through_symlinks("nogc_sync_build")
+
+        it "runs nogc_async_mut/package/build.spl launcher through direct, chained, and relative symlinks":
+            step("Create launcher via write_nogc_async_posix_package_launcher and execute through symlinks")
+            verify_writer_through_symlinks("nogc_async_build")
+
+        it "runs gc_async_mut/package/build.spl launcher through direct, chained, and relative symlinks":
+            step("Create launcher via write_gc_async_posix_package_launcher and execute through symlinks")
+            verify_writer_through_symlinks("gc_async_build")
+
+        it "reproduces exit 127 with the old dirname-only launcher through a symlink":
+            step("Write the pre-fix launcher text and invoke it through a symlink")
+            val root = cwd_process() + "/build/test/pkg_lib_launcher_{getpid()}_old_control"
+            val pkg_dir = root + "/pkg"
+            val links_dir = root + "/links"
+            expect(dir_create_all(pkg_dir + "/bin")).to_equal(true)
+            expect(dir_create_all(links_dir)).to_equal(true)
+            write_stub_runtime(pkg_dir)
+            val launcher = pkg_dir + "/bin/simple"
+            expect(file_write(launcher, OLD_BROKEN_LAUNCHER)).to_equal(true)
+            val (_co, _ce, crc) = process_run("chmod", ["755", launcher])
+            expect(crc).to_equal(0)
+            val (_lo, _le, lrc) = process_run("ln", ["-s", launcher, links_dir + "/simple"])
+            expect(lrc).to_equal(0)
+            val (out, _err, rc) = process_run(links_dir + "/simple", ["--version"])
+            expect(dir_remove_all(root)).to_equal(true)
+            expect(rc).to_equal(127)
+            expect(out.trim()).to_equal("")

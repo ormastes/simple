@@ -1,0 +1,52 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: `if val` / `if var` shadowing scopes across nested and constructor forms
+
+Prevention spec for `if_val_same_name_failed_branch_reads_absent_binding_not_outer_2026-12-24`:
+verifies nested `if val x` inside a success branch (where the inner `elif`/`else`
+must resolve the outer `if val`'s bound `x`, not the outermost `x` or the absent
+inner binding), `if var x` followed by `elif`, constructor-pattern `if val Some(x)`,
+and rejection of an unbound `if val` name inside an `elif` condition. Every
+value-producing program is checked in both interpreter and native compilation.
+"""
+
+# @tag: unit, compiler, hir, optional
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source + "fn main() -> text: \"\{answer(0)\} \{answer(1)\} \{answer(2)\} \{answer(3)\}\"\n", "ifval_prev.spl", "ifval_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("ifval_prev.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        return "refused: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+fn both(source: text, name: text, expected: text):
+    expect(interpreted(source)).to_equal(expected)
+    if host_os() == "linux":
+        expect(ae_run(source + "fn main():\n    print \"\{answer(0)\} \{answer(1)\} \{answer(2)\} \{answer(3)\}\"\n", "ifval_prev_" + name)).to_equal(expected + "\n")
+
+describe "Prevention: `if val` / `if var` scope boundaries":
+    it "resolves the enclosing `if val` binding in a nested failed `if val` else and elif":
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 100\n    if val x = opt(i):\n        if val x = opt(i + 1):\n            x * 10\n        else:\n            x + 1\n    else:\n        x + 2\npub fn answer(k: i64) -> i64: f(k)\n", "nested_then_else", "6 102 8 102")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 100\n    if val x = opt(i):\n        if val x = opt(i + 1):\n            x * 10\n        elif x == 5:\n            x + 20\n        else:\n            x + 1\n    else:\n        x + 2\npub fn answer(k: i64) -> i64: f(k)\n", "nested_then_elif", "25 102 8 102")
+
+    it "restores the outer binding for `if var` followed by `elif` and for `if val Some(x)`":
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 1\n    if var x = opt(i):\n        x = x + 1\n        x\n    elif x == 1:\n        x + 40\n    else:\n        900\npub fn answer(k: i64) -> i64: f(k)\n", "if_var_elif", "6 41 8 41")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 1\n    if val Some(x) = opt(i): x\n    else: x + 40\npub fn answer(k: i64) -> i64: f(k)\n", "ctor_pat", "5 41 7 41")
+
+    it "rejects a name bound only by `if val` when referenced in an `elif` condition":
+        expect(interpreted("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    if val y = opt(i): y\n    elif y == 1: 10\n    else: 0\npub fn answer(k: i64) -> i64: f(k)\n")).to_contain("refused: ")

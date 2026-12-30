@@ -42,6 +42,8 @@ even `st_value`, so ld.lld turns the crt0 `bl` into `blx`, and the Cortex-M
 object, which then boots PASS. So the `--target` triple is not propagated to the
 env-keyed target selection on this native-build path.
 `check-nvme-fw-xc-elf.shs` now requires a Thumb `__simple_main` for this target.
+(2026-12-23: the flag alone now gives the M-profile Thumb object, and
+`fw_xc/build.shs` no longer exports the variable.)
 
 ## Workaround (tagged)
 

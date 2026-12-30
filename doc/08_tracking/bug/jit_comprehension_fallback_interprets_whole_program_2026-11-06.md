@@ -1,7 +1,7 @@
 # JIT `run`: any program importing a comprehension runs fully interpreted (perf)
 
 - **Date:** 2026-11-06
-- **Status:** wait-verify (list & dict comprehensions fixed in `src/compiler_rust`, pending seed rebuild)
+- **Status:** FIXED (P2) — 2026-12-22 (`lane-vp-3`, `linux_aarch64`, `205bda09dc5ef79bfad6f29845e0e35584c1748b`): verified on rebuilt `bin/local/simple` (`380c1296513a66266a61d2ea6f57e28aea4a4a12`) across `dict_comprehension_repro_spec.spl` (2/2), `dict_comprehension_prevention_spec.spl` (2/2), `jit_list_comprehension_spec.spl` (3/3), `comprehension_eval_order_and_shadow_spec.spl` (5/5), live strict-JIT `DictComprehension` (`SIMPLE_JIT_STRICT=1`, `jit=true`), and `jit_dict_comprehension_import_spec.spl` (2/2) (`doc/08_tracking/evidence/lane_vp3_jit_interp_runtime_closures_2026-12-22.md`).
 - **Severity:** P2 (perf)
 - **Area:** `src/compiler_rust/driver/src/exec_core.rs` `run_file_jit`; HIR lowering of comprehensions
 
@@ -53,3 +53,9 @@ restores JIT for all importers. As a stopgap, rewrite the 4 skia sites as plain 
   - `test/01_unit/language/dict_comprehension_repro_spec.spl`: 2/2 PASS (`--mode=interpreter`).
   - `test/01_unit/language/dict_comprehension_prevention_spec.spl`: 2/2 PASS (`--mode=interpreter`).
 - **Pending:** Rebuild `bin/local/simple` from `src/compiler_rust` to verify `DictComprehension` end-to-end under `SIMPLE_JIT_STRICT=1` (note: stage2 pure-Simple `src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl:1735` still rejects non-List comprehensions).
+
+## 2026-12-22 verification (linux_x86_64)
+
+Independent x86_64 confirmation of the closure above. Behaviour under SIMPLE_JIT_STRICT=1: dict_comprehension_repro_spec.spl 2/2, and a three-file probe whose main imports a module with a dict comprehension that imports a module with a list comprehension prints jit=true total=18 (--mode=interpreter prints jit=false total=18). jit_list_comprehension_spec.spl 3/3 and jit_dict_comprehension_import_spec.spl 2/2 PASS; their child programs must report backend=jit. dict_comprehension_prevention_spec.spl 2/2 PASS only searches Rust source text, so it is not evidence that a comprehension ran on the JIT.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

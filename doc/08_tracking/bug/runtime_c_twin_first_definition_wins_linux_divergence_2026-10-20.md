@@ -1,7 +1,7 @@
 # runtime.c twins: Linux first-definition-wins diverges from Darwin weak-twin resolution
 
 - **Date:** 2026-10-20
-- **Status:** open
+- **Status:** Partially Fixed (`rt_bytes_to_text` + 9 divergent C twin winners repaired and gated by `check-runtime-c-twin-bodies.shs` 2026-11-28; 4 allowlisted design differences, single-owner ELF weak-twin policy, and unwired duplicate-symbols script remain open)
 - **Found by:** macOS host-gpu tool link work on `release_phase3` (weak-twin fix `SPL_RUNTIME_NATIVE_TWIN`)
 
 ## Problem

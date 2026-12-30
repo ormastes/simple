@@ -1,0 +1,121 @@
+# @req REQ-RAW-BYTEPTR-LAYOUT-001
+# @cover src/lib/nogc_sync_mut/io/hal_buffer_dispatch.spl
+"""
+Executable evidence for raw_byte_pointer_users_do_not_check_array_layout_2026-12-25:
+1. All five hal_*_buffer_executed_v3 entry points check packed byte-array layout
+   via rt_array_bytes_basis_len / rt_array_bytes_basis_ptr instead of calling
+   raw .ptr() (rt_array_data_ptr).
+2. Unpacked [u8] buffers are rejected fail-closed (status 1) before issuing any
+   access receipt or mutating output_bytes.
+3. Hot-owner invariants (zero dynamic push/Dict/var storage/substring/rt_env_get)
+   remain intact.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.common.structural.environment_instruction.*
+use std.nogc_sync_mut.io.hal_buffer_dispatch.*
+
+@unsafe(reason: "verify test fixture arrays are genuinely unpacked or packed", capabilities: [ffi])
+extern fn rt_array_bytes_basis_len(data: [u8]) -> i64
+
+fn _make_unpacked_bytes(v0: i64, v1: i64, v2: i64, v3: i64):
+    [v0, v1, v2, v3]
+
+fn _test_owner() -> RtHalBufferExecutedAccessOwnerV3:
+    RtHalBufferExecutedAccessOwnerV3(authority_identity_hi: 11, authority_identity_lo: 22, ready: true)
+
+fn _test_extraction(opcode: EnvOpcodeV1, cap_id: i64) -> RtHalAutomaticExtractionReceiptV1:
+    val inst = env_instruction_v1(1, 0, opcode, cap_id, 0, 0, 4, 4, 0, 4, 4)
+    RtHalAutomaticExtractionReceiptV1(instruction: inst, accepted: true, status: EnvInstructionStatusV1.Planned)
+
+fn _test_policy(opcode: EnvOpcodeV1, cap_id: i64) -> EnvExecutorPolicyV1:
+    env_executor_policy_v1(
+        env_opcode_mask_v1(opcode),
+        env_capability_mask_v1(cap_id),
+        0, 0, false, false, true)
+
+fn _test_executor() -> EnvSandboxExecutorV1:
+    EnvSandboxExecutorV1(
+        fixture_bytes: [65u8, 66u8, 67u8, 68u8],
+        fixture_offset: 0,
+        fixture_length: 4,
+        sealed: true)
+
+describe "HAL buffer dispatch packed byte-array layout guard":
+    it "eliminates raw .ptr() calls and enforces bytes-basis layout checks in source":
+        step("Verify hal_buffer_dispatch.spl uses rt_array_bytes_basis_len/ptr and has zero .ptr() calls")
+        val source = file_read("src/lib/nogc_sync_mut/io/hal_buffer_dispatch.spl")
+        expect(source.contains("captured_bytes.ptr()")).to_equal(false)
+        expect(source.contains("output_bytes.ptr()")).to_equal(false)
+        expect(source.contains("rt_array_bytes_basis_len")).to_equal(true)
+        expect(source.contains("rt_array_bytes_basis_ptr")).to_equal(true)
+        expect(source.contains(".push(")).to_equal(false)
+        expect(source.contains("Dict<")).to_equal(false)
+        expect(source.contains("var storage: [")).to_equal(false)
+        expect(source.contains("rt_env_get")).to_equal(false)
+        expect(source.contains("substring(")).to_equal(false)
+
+    it "rejects unpacked [u8] buffers fail-closed across all five executed entry points":
+        step("Verify unpacked [u8] arrays have basis_len == -1 and are rejected across all five hal_*_buffer_executed_v3 entry points")
+        val owner = _test_owner()
+        val executor = _test_executor()
+        val arg_bytes: [u8] = [1u8, 2u8, 3u8, 4u8]
+        val captured_unpacked = _make_unpacked_bytes(10, 20, 30, 40)
+        val captured_packed: [u8] = [10u8, 20u8, 30u8, 40u8]
+        val out_file = _make_unpacked_bytes(99, 99, 99, 99)
+        val out_sread = _make_unpacked_bytes(99, 99, 99, 99)
+        val out_swrite = _make_unpacked_bytes(99, 99, 99, 99)
+        val out_env = _make_unpacked_bytes(99, 99, 99, 99)
+        val out_rand = _make_unpacked_bytes(99, 99, 99, 99)
+        val out_packed: [u8] = [88u8, 88u8, 88u8, 88u8]
+
+        val unpacked_cap_basis = unsafe(capabilities: [ffi]):
+            rt_array_bytes_basis_len(captured_unpacked)
+        val unpacked_out_basis = unsafe(capabilities: [ffi]):
+            rt_array_bytes_basis_len(out_file)
+        val packed_out_basis = unsafe(capabilities: [ffi]):
+            rt_array_bytes_basis_len(out_packed)
+        expect(unpacked_cap_basis).to_equal(-1)
+        expect(unpacked_out_basis).to_equal(-1)
+        expect(packed_out_basis).to_equal(4)
+
+        # Unpacked output rejected even when captured is packed
+        val s_file = hal_file_read_buffer_executed_v3(
+            owner, _test_extraction(EnvOpcodeV1.FileRead, 2),
+            executor, _test_policy(EnvOpcodeV1.FileRead, 2),
+            arg_bytes, captured_packed, out_file, 1, 2, 0, 1, 8)
+        # Unpacked captured rejected even when output is packed
+        val s_file_cap = hal_file_read_buffer_executed_v3(
+            owner, _test_extraction(EnvOpcodeV1.FileRead, 2),
+            executor, _test_policy(EnvOpcodeV1.FileRead, 2),
+            arg_bytes, captured_unpacked, out_packed, 1, 2, 0, 1, 8)
+        val s_sread = hal_stream_read_buffer_executed_v3(
+            owner, _test_extraction(EnvOpcodeV1.StreamRead, 5),
+            executor, _test_policy(EnvOpcodeV1.StreamRead, 5),
+            arg_bytes, captured_unpacked, out_sread, 1, 2, 0, 1, 8)
+        val s_swrite = hal_stream_write_buffer_executed_v3(
+            owner, _test_extraction(EnvOpcodeV1.StreamWrite, 6),
+            executor, _test_policy(EnvOpcodeV1.StreamWrite, 6),
+            arg_bytes, captured_unpacked, out_swrite, 1, 2, 0, 1, 8)
+        val s_env = hal_environment_get_buffer_executed_v3(
+            owner, _test_extraction(EnvOpcodeV1.EnvironmentGet, 10),
+            executor, _test_policy(EnvOpcodeV1.EnvironmentGet, 10),
+            arg_bytes, captured_unpacked, out_env, 1, 2, 0, 1, 8)
+        val s_rand = hal_random_fill_buffer_executed_v3(
+            owner, _test_extraction(EnvOpcodeV1.RandomFill, 12),
+            executor, _test_policy(EnvOpcodeV1.RandomFill, 12),
+            arg_bytes, captured_unpacked, out_rand, 1, 2, 0, 1, 8)
+
+        expect(s_file).to_equal(1)
+        expect(s_file_cap).to_equal(1)
+        expect(s_sread).to_equal(1)
+        expect(s_swrite).to_equal(1)
+        expect(s_env).to_equal(1)
+        expect(s_rand).to_equal(1)
+        expect(out_file).to_equal([99, 99, 99, 99])
+        expect(out_packed).to_equal([88u8, 88u8, 88u8, 88u8])
+        expect(out_sread).to_equal([99, 99, 99, 99])
+        expect(out_swrite).to_equal([99, 99, 99, 99])
+        expect(out_env).to_equal([99, 99, 99, 99])
+        expect(out_rand).to_equal([99, 99, 99, 99])

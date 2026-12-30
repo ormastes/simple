@@ -142,68 +142,15 @@ pub fn runtime_windows_cache_split_args_v1(kind: text, arguments: [text], source
         preprocess.push("/Fi" + preprocessed)
     RuntimeWindowsCacheArgsV1(preprocess: preprocess, compile: compile, options: options)
 
-fn _runtime_windows_stat_settled_v1(size: i64, mtime_s: i64, now_s: i64) -> bool:
-    size > 0 and mtime_s > 0 and now_s > 0 and (now_s - mtime_s) >= RUNTIME_WINDOWS_STAT_SETTLE_SECONDS_V1
-
 pub fn runtime_windows_settled_sha256_v1(root: text, path: text) -> text:
-    """Return regular-file SHA-256 for `path`, reusing a persisted `(size, mtime)` record
-    inside `root/tc-stat` when `mtime` is at least 3s settled and unchanged."""
+    """Return content-authoritative regular-file SHA-256 for `path`.
+
+    Never trusts `(size, mtime_s)` alone to bypass hashing: a same-size,
+    same-second edit would otherwise return a stale digest."""
     if path == "":
         return ""
-    val norm_path = runtime_windows_normalize_dep_path_v1(path)
-    if (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") != "1" and file_is_regular_no_follow(path):
-        val size = file_size_raw(path)
-        val mtime_s = file_modified_time(path)
-        val now_s = time_now_unix_micros() / 1000000
-        if _runtime_windows_stat_settled_v1(size, mtime_s, now_s):
-            val can_memo = transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
-            val memo_key = "{norm_path}\n{size}\n{mtime_s}"
-            if _WINDOWS_SETTLED_SHA256_MEMO_V1.contains_key(memo_key):
-                return _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key]
-            val stat_dir = if root != "": root + "/tc-stat" else: ""
-            val stat_file = if stat_dir != "": stat_dir + "/file-" + sha256_text(norm_path) + ".v1" else: ""
-            if stat_file != "" and file_is_regular_no_follow(stat_file):
-                val read_res = file_read_regular_no_follow_bounded(stat_file, 4096)
-                if read_res.is_ok():
-                    val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
-                    if lines.len() >= 5 and lines[0] == "simple-win-file-sha256-v1" and lines[1] == norm_path:
-                        val cached_size = lines[2].to_int() ?? -1
-                        val cached_mtime = lines[3].to_int() ?? -1
-                        val cached_digest = lines[4]
-                        if cached_size == size and cached_mtime == mtime_s and runtime_object_cache_digest_valid_v1(cached_digest):
-                            if can_memo:
-                                _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key] = cached_digest
-                            return cached_digest
-            val live_digest = file_hash_sha256_or_empty(path)
-            if runtime_object_cache_digest_valid_v1(live_digest):
-                if can_memo:
-                    _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key] = live_digest
-                if stat_dir != "" and dir_is_real_no_follow(root) and dir_create_all(stat_dir) and dir_is_real_no_follow(stat_dir):
-                    val payload = "simple-win-file-sha256-v1\n{norm_path}\n{size}\n{mtime_s}\n{live_digest}\n"
-                    val _wrote = file_atomic_write(stat_file, payload)
-            return live_digest
+    val _unused_root = root
     file_hash_sha256_or_empty(path)
-
-fn _runtime_windows_load_dir_stat_cache_v1(cache_path: text) -> Dict<text, text>:
-    var out: Dict<text, text> = {}
-    if cache_path == "" or not file_is_regular_no_follow(cache_path):
-        return out
-    val read_res = file_read_regular_no_follow_bounded(cache_path, RUNTIME_WINDOWS_MANIFEST_READ_CAP_BYTES)
-    if not read_res.is_ok():
-        return out
-    val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
-    if lines.len() == 0 or lines[0] != "simple-win-dir-stat-v1":
-        return out
-    var idx = 1
-    while idx < lines.len():
-        val line = lines[idx]
-        idx = idx + 1
-        if line == "":
-            continue
-        val parts = line.split("\t")
-        if parts.len() == 4 and runtime_object_cache_digest_valid_v1(parts[3]):
-            out[parts[0]] = parts[1] + "\t" + parts[2] + "\t" + parts[3]
-    out
 
 pub fn runtime_windows_cache_toolchain_v1(root: text, compiler: text) -> text:
     """Content identity for the selected clang-cl / clang executable and its
@@ -225,15 +172,6 @@ pub fn runtime_windows_cache_toolchain_v1(root: text, compiler: text) -> text:
     if not observed.?: return ""
     var names = observed ?? []
     names.sort()
-    val norm_dir = runtime_windows_normalize_dep_path_v1(directory)
-    val stat_dir = if root != "": root + "/tc-stat" else: ""
-    val dir_cache_path = if stat_dir != "": stat_dir + "/dir-" + sha256_text(norm_dir + "|" + kind) + ".v1" else: ""
-    val nocache = (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1"
-    val cached_dir = if nocache: {} else: _runtime_windows_load_dir_stat_cache_v1(dir_cache_path)
-    val now_s = time_now_unix_micros() / 1000000
-    var new_dir_lines: [text] = ["simple-win-dir-stat-v1"]
-    var dir_cache_dirty = false
-    var can_persist_dir = not nocache and dir_cache_path != ""
     var options: [text] = [spelling, compiler_digest]
     for name in names:
         val lower = name.lower()
@@ -245,24 +183,8 @@ pub fn runtime_windows_cache_toolchain_v1(root: text, compiler: text) -> text:
                 digest = compiler_digest
             else:
                 val full_path = directory + "/" + name
-                val fsize = file_size_raw(full_path)
-                val fmtime = file_modified_time(full_path)
-                val settled = not nocache and _runtime_windows_stat_settled_v1(fsize, fmtime, now_s) and file_is_regular_no_follow(full_path)
-                if settled and cached_dir.contains_key(name):
-                    val rec = cached_dir[name]
-                    val prefix = "{fsize}\t{fmtime}\t"
-                    if rec.starts_with(prefix):
-                        digest = rec.substring(prefix.byte_len())
-                if digest == "":
-                    digest = file_hash_sha256_or_empty(full_path)
-                    if not runtime_object_cache_digest_valid_v1(digest): return ""
-                    if settled:
-                        dir_cache_dirty = true
-                        new_dir_lines.push("{name}\t{fsize}\t{fmtime}\t{digest}")
-                    else:
-                        can_persist_dir = false
-                else:
-                    new_dir_lines.push("{name}\t{fsize}\t{fmtime}\t{digest}")
+                digest = file_hash_sha256_or_empty(full_path)
+                if not runtime_object_cache_digest_valid_v1(digest): return ""
             if not runtime_object_cache_digest_valid_v1(digest): return ""
             options.push(name)
             options.push(digest)
@@ -270,8 +192,6 @@ pub fn runtime_windows_cache_toolchain_v1(root: text, compiler: text) -> text:
     if material.is_err(): return ""
     val key = runtime_object_cache_key_v1(root, material.unwrap())
     if key.is_err(): return ""
-    if dir_cache_dirty and can_persist_dir and dir_is_real_no_follow(root) and dir_create_all(stat_dir) and dir_is_real_no_follow(stat_dir):
-        val _wrote = file_atomic_write(dir_cache_path, new_dir_lines.join("\n") + "\n")
     key.unwrap()
 
 pub fn runtime_windows_normalize_dep_path_v1(path: text) -> text:
@@ -1246,9 +1166,6 @@ pub fn runtime_windows_bundle_warm_lookup_v1(root: text, bundle_key: text, objec
             return []
         if not file_is_regular_no_follow(dep_path):
             return []
-        val settled = _runtime_windows_stat_settled_v1(dep_size, dep_mtime, now_s)
-        if settled and file_size_raw(dep_path) == dep_size and file_modified_time(dep_path) == dep_mtime:
-            continue
         if file_hash_sha256_or_empty(dep_path) != dep_sha:
             return []
     var out: [text] = []

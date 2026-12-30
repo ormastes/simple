@@ -3,6 +3,7 @@
 //! Replaces per-byte XOR masking in pure Simple with a vectorized Rust
 //! implementation for the WS frame hot path.
 
+use crate::value::collections::runtime_byte_array_to_vec;
 use crate::value::RuntimeValue;
 
 /// Bulk XOR-mask (or unmask) a byte array with a 4-byte mask key.
@@ -43,26 +44,6 @@ pub extern "C" fn rt_ws_mask_bytes(data: RuntimeValue, mask_key: RuntimeValue) -
     }
 
     vec_to_runtime_byte_array(&result)
-}
-
-fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
-    let len = crate::value::collections::rt_array_len(data);
-    if len < 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        let value = crate::value::collections::rt_array_get(data, i);
-        if !value.is_int() {
-            return None;
-        }
-        let byte = value.as_int();
-        if !(0..=255).contains(&byte) {
-            return None;
-        }
-        out.push(byte as u8);
-    }
-    Some(out)
 }
 
 fn vec_to_runtime_byte_array(bytes: &[u8]) -> RuntimeValue {

@@ -117,22 +117,24 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-011 isolates RV32 C.JAL from the common profile and preserves its x1 link field")
         # @req: REQ-G2-001
         val rv32 = strict_zca_cjal_rv32_predecode_row_hwir("cjal_rv32", CoreConfig.rv32_zca_cjal_mission_critical())
+        var link_field_value = -1
         if val module = rv32.ok():
             expect(module.shape_diagnostic()).to_equal("")
             expect(strict_origin_source_count(module, "zca.c.jal")).to_equal(4)
-            var link_field_present = false
             for constant in module.constants:
                 if constant.name == "jal_link_register_field" and constant.value == 128:
-                    link_field_present = true
-            expect(link_field_present).to_equal(true)
+                    link_field_value = constant.value
         else:
-            expect(false).to_equal(true)
+            link_field_value = -1
+        expect(link_field_value).to_equal(128)
         val common = strict_zca_cjal_rv32_predecode_row_hwir("cjal_common", CoreConfig.rv32_zca_mission_critical())
         expect(common.is_err()).to_equal(true)
+        var captured_34 = "<missing>"
         if val diagnostic = common.err():
-            expect(diagnostic).to_start_with("HWIR-E-ZCA-CJAL-PROFILE")
+            captured_34 = diagnostic
         else:
-            expect(false).to_equal(true)
+            captured_34 = "<missing>"
+        expect(captured_34).to_start_with("HWIR-E-ZCA-CJAL-PROFILE")
 
     it "REQ-G2-011 composes C.JAL only into a distinct RV32 migrating frontend product":
         # @req REQ-SSPEC-UNIT
@@ -141,6 +143,7 @@ describe "strict RISC-V compressed predecode contract":
         val config = CoreConfig.rv32_zca_cjal_mission_critical()
         val module = strict_zca_rv32_cjal_migrating_predecode_hwir(
             "rv32_cjal_migrating", config)
+        var cjal_profile = "<missing>"
         if val decoded = module.ok():
             expect(decoded.shape_diagnostic()).to_equal("")
             expect(decoded.ports.len()).to_equal(10)
@@ -151,10 +154,11 @@ describe "strict RISC-V compressed predecode contract":
                 expect(strict_output_driver_count(decoded, output_name)).to_equal(1)
             val emitted = compile_strict_zca_rv32_cjal_migrating_predecode_product(config)
             expect(emitted.is_success()).to_equal(true)
-            expect(emitted.config_profile).to_equal("riscv-gen2-rv32-zca-cjal-critical")
+            cjal_profile = emitted.config_profile
             expect(emitted.vhdl).to_contain("entity riscv_gen2_zca_rv32_cjal_migrating_predecode is")
         else:
-            expect(false).to_equal(true)
+            cjal_profile = "<missing>"
+        expect(cjal_profile).to_equal("riscv-gen2-rv32-zca-cjal-critical")
 
     it "REQ-G2-002/003 isolates RV64 C.ADDIW and fails an incompatible RV32 profile closed":
         # @req REQ-SSPEC-UNIT
@@ -162,25 +166,29 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-002/003 isolates RV64 C.ADDIW and fails an incompatible RV32 profile closed")
         val config = CoreConfig.rv64_zca_addiw_mission_critical()
         val row = strict_zca_caddiw_rv64_predecode_row_hwir("caddiw_rv64", config)
+        var captured_33 = -1
         if val module = row.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.port_width("fetch_pc")).to_equal(56)
+            captured_33 = module.port_width("fetch_pc")
             expect(strict_origin_source_count(module, "zca.c.addiw")).to_be_greater_than(0)
             val emitted = render_strict_hwir_vhdl(module)
             expect(emitted.is_success()).to_equal(true)
             expect(emitted.vhdl.contains("entity caddiw_rv64 is")).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            captured_33 = -1
+        expect(captured_33).to_equal(56)
         val frontend = strict_zca_rv64_addiw_migrating_predecode_hwir("caddiw_rv64_frontend", config)
+        var captured_32 = -1
         if val module = frontend.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.port_width("rs1_value")).to_equal(64)
+            captured_32 = module.port_width("rs1_value")
             expect(strict_origin_source_count(module, "zca.c.addiw")).to_be_greater_than(0)
             expect(strict_zca_rv64_addiw_migrating_isa_ids().contains("zca.c.addiw")).to_equal(true)
             expect(strict_output_driver_count(module, "canonical_instruction")).to_equal(1)
             expect(compile_strict_zca_rv64_addiw_migrating_predecode_product(config).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            captured_32 = -1
+        expect(captured_32).to_equal(64)
         val rv32_rejected = strict_zca_caddiw_rv64_predecode_row_hwir("caddiw_bad", CoreConfig.rv32_zca_cjal_mission_critical())
         expect(rv32_rejected.is_err()).to_equal(true)
         expect(rv32_rejected.err().unwrap()).to_equal("HWIR-E-ZCA-ADDIW-PROFILE: C.ADDIW requires the concrete RV64 Zca-ADDIW product profile")
@@ -201,9 +209,9 @@ describe "strict RISC-V compressed predecode contract":
             "riscv_gen2_zca_rv32_cjal_single_outstanding_frontend", cjal_config)
         val addiw = strict_zca_single_outstanding_frontend_hwir(
             "riscv_gen2_zca_rv64_addiw_single_outstanding_frontend", addiw_config)
+        var decoder_pair = ""
         if cjal.is_ok() and addiw.is_ok():
-            expect(cjal.ok().unwrap().decoder_entity).to_equal("riscv_gen2_zca_rv32_cjal_migrating_predecode")
-            expect(addiw.ok().unwrap().decoder_entity).to_equal("riscv_gen2_zca_rv64_addiw_migrating_predecode")
+            decoder_pair = cjal.ok().unwrap().decoder_entity + "|" + addiw.ok().unwrap().decoder_entity
             val emitted_cjal = compile_strict_zca_single_outstanding_frontend_product(cjal_config)
             val emitted_addiw = compile_strict_zca_single_outstanding_frontend_product(addiw_config)
             expect(emitted_cjal.is_success()).to_equal(true)
@@ -211,7 +219,8 @@ describe "strict RISC-V compressed predecode contract":
             expect(emitted_cjal.vhdl).to_contain("entity riscv_gen2_zca_rv32_cjal_migrating_predecode is")
             expect(emitted_addiw.vhdl).to_contain("entity riscv_gen2_zca_rv64_addiw_migrating_predecode is")
         else:
-            expect(false).to_equal(true)
+            decoder_pair = ""
+        expect(decoder_pair).to_equal("riscv_gen2_zca_rv32_cjal_migrating_predecode|riscv_gen2_zca_rv64_addiw_migrating_predecode")
 
     it "REQ-G2-011 closes the v2 frontend admission list over the declarative critical subset":
         # @req REQ-SSPEC-UNIT
@@ -240,34 +249,40 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-010 retains the v2 C.EBREAK trap effect through a one-entry frontend boundary")
         val config = CoreConfig.rv32_zca_mission_critical()
         val decoder = strict_zca_trap_migrating_predecode_hwir("trap_migrating_predecode", config)
+        var captured_31 = -1
         if val module = decoder.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.ports.len()).to_equal(13)
+            captured_31 = module.ports.len()
             expect(strict_origin_source_count(module, "riscv.gen2.trap_migrating_predecode")).to_equal(1)
             expect(strict_origin_source_count(module, "zca.c.ebreak.trap")).to_be_greater_than(0)
             expect(strict_output_driver_count(module, "trap_valid")).to_equal(1)
             expect(strict_output_driver_count(module, "trap_cause")).to_equal(1)
             expect(strict_output_driver_count(module, "trap_tval")).to_equal(1)
         else:
-            expect(false).to_equal(true)
+            captured_31 = -1
+        expect(captured_31).to_equal(13)
         val interface = strict_riscv_trap_parcel_frontend_interface(config)
+        var captured_30 = "<missing>"
         if val contract = interface.ok():
             expect(contract.shape_diagnostic()).to_equal("")
             expect(contract.ports().len()).to_equal(27)
             expect(contract.retire_original_parcel.name).to_equal("retire_original_parcel")
-            expect(contract.retire_canonical_instruction.name).to_equal("retire_canonical_instruction")
+            captured_30 = contract.retire_canonical_instruction.name
             expect(contract.retire_original_length_bytes.name).to_equal("retire_original_length_bytes")
             expect(contract.trap_valid.bit_width).to_equal(1)
             expect(contract.trap_cause.bit_width).to_equal(32)
         else:
-            expect(false).to_equal(true)
+            captured_30 = "<missing>"
+        expect(captured_30).to_equal("retire_canonical_instruction")
         val frontend = strict_zca_trap_single_outstanding_frontend_hwir("trap_stateful_frontend", config)
+        var captured_29 = "<missing>"
         if val product = frontend.ok():
             expect(product.shape_diagnostic()).to_equal("")
-            expect(product.decoder_entity).to_equal("riscv_gen2_zca_trap_migrating_predecode_rv32")
+            captured_29 = product.decoder_entity
             expect(product.registers.len()).to_equal(8)
         else:
-            expect(false).to_equal(true)
+            captured_29 = "<missing>"
+        expect(captured_29).to_equal("riscv_gen2_zca_trap_migrating_predecode_rv32")
 
     it "REQ-G2-003 rejects a malformed v2 trap-retirement interface":
         # @req REQ-SSPEC-UNIT
@@ -275,6 +290,7 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-003 rejects a malformed v2 trap-retirement interface")
         val config = CoreConfig.rv32_zca_mission_critical()
         val base = strict_riscv_trap_parcel_frontend_interface(config)
+        var captured_28 = "<missing>"
         if val contract = base.ok():
             val malformed = HwTrapParcelFrontendInterface(
                 node_id: contract.node_id, config: contract.config,
@@ -296,9 +312,10 @@ describe "strict RISC-V compressed predecode contract":
                 trap_valid: HwPort.output("trap_valid", "Bits", 2),
                 trap_cause: contract.trap_cause, trap_tval: contract.trap_tval
             )
-            expect(malformed.shape_diagnostic()).to_equal("HWIR-E-TRAP-PARCEL-FRONTEND-OUTPUT-WIDTH: trap frontend output widths do not match its concrete product configuration")
+            captured_28 = malformed.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            captured_28 = "<missing>"
+        expect(captured_28).to_equal("HWIR-E-TRAP-PARCEL-FRONTEND-OUTPUT-WIDTH: trap frontend output widths do not match its concrete product configuration")
 
     # @req REQ-G2-002 REQ-G2-010 REQ-G2-011 NFR-G2-012
     it "should close each specialized trap decoder over exactly one target row and C.EBREAK":
@@ -383,11 +400,13 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-010 rejects a stateful frontend whose decoder is not the concrete typed child")
         val config = CoreConfig.rv32_zca_mission_critical()
         val frontend = strict_zca_trap_single_outstanding_frontend_hwir("trap_decoder_identity", config)
+        var captured_27 = "<missing>"
         if val product = frontend.ok():
             product.decoder_entity = "unbound_decoder"
-            expect(product.shape_diagnostic()).to_equal("HWIR-E-TRAP-PARCEL-FRONTEND-DECODER: trap frontend decoder identity must match the concrete critical product")
+            captured_27 = product.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            captured_27 = "<missing>"
+        expect(captured_27).to_equal("HWIR-E-TRAP-PARCEL-FRONTEND-DECODER: trap frontend decoder identity must match the concrete critical product")
 
     it "REQ-G2-010 rejects malformed sequential bindings and commits decoder identity into the graph hash":
         # @req REQ-SSPEC-UNIT
@@ -395,6 +414,7 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-010 rejects malformed sequential bindings and commits decoder identity into the graph hash")
         val config = CoreConfig.rv32_zca_mission_critical()
         val frontend = strict_zca_trap_single_outstanding_frontend_hwir("trap_sequential_contract", config)
+        var captured_26 = "<missing>"
         if val product = frontend.ok():
             var duplicate_pins = product.sequential.decoder_pins
             duplicate_pins.push(HwSeqInstancePin(port_name: "original_parcel", signal_name: "parcel_duplicate", direction: "in", bit_width: 16))
@@ -407,7 +427,7 @@ describe "strict RISC-V compressed predecode contract":
                 registers: product.sequential.registers, rules: product.sequential.rules,
                 outputs: [HwSeqOutputBinding.direct("fetch_ready", "valid_reg", 2)],
                 decoder_pins: product.sequential.decoder_pins)
-            expect(invalid_output_plan.diagnostic_for_ports(product.frontend_contract.ports())).to_equal("HWIR-E-SEQUENTIAL-OUTPUT: sequential bindings must drive matching public outputs")
+            captured_26 = invalid_output_plan.diagnostic_for_ports(product.frontend_contract.ports())
 
             val graph = strict_stateful_graph_sha(product.node_id.value, product.config,
                 product.origins, product.frontend_contract.ports(), product.decoder_entity,
@@ -433,7 +453,8 @@ describe "strict RISC-V compressed predecode contract":
             expect(product.sequential.canonical_text() == changed_guard_plan.canonical_text()).to_equal(false)
             expect(graph == changed_guard_graph).to_equal(false)
         else:
-            expect(false).to_equal(true)
+            captured_26 = "<missing>"
+        expect(captured_26).to_equal("HWIR-E-SEQUENTIAL-OUTPUT: sequential bindings must drive matching public outputs")
 
     it "rejects case-only sequential names before VHDL serialization":
         # @req REQ-SSPEC-UNIT
@@ -441,32 +462,40 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: rejects case-only sequential names before VHDL serialization")
         val config = CoreConfig.rv32_zca_mission_critical()
         val register_product = strict_zca_trap_single_outstanding_frontend_hwir("casefold_register", config)
+        var captured_25 = "<missing>"
         if val product = register_product.ok():
             product.sequential.registers[1].name = "VALID_REG"
-            expect(product.sequential.diagnostic()).to_equal("HWIR-E-SEQUENTIAL-REGISTER: sequential registers must be unique and valid")
+            captured_25 = product.sequential.diagnostic()
         else:
-            expect(false).to_equal(true)
+            captured_25 = "<missing>"
+        expect(captured_25).to_equal("HWIR-E-SEQUENTIAL-REGISTER: sequential registers must be unique and valid")
 
         val rule_product = strict_zca_trap_single_outstanding_frontend_hwir("casefold_rule", config)
+        var captured_24 = "<missing>"
         if val product = rule_product.ok():
             product.sequential.rules[1].name = "RETIRE_MATCH"
-            expect(product.sequential.diagnostic()).to_equal("HWIR-E-SEQUENTIAL-RULE: sequential rules require unique names, guards, and assignments")
+            captured_24 = product.sequential.diagnostic()
         else:
-            expect(false).to_equal(true)
+            captured_24 = "<missing>"
+        expect(captured_24).to_equal("HWIR-E-SEQUENTIAL-RULE: sequential rules require unique names, guards, and assignments")
 
         val pin_product = strict_zca_trap_single_outstanding_frontend_hwir("casefold_pin", config)
+        var captured_23 = "<missing>"
         if val product = pin_product.ok():
             product.sequential.decoder_pins[1].port_name = "ORIGINAL_PARCEL"
-            expect(product.sequential.diagnostic_for_ports(product.frontend_contract.ports())).to_equal("HWIR-E-SEQUENTIAL-INSTANCE: decoder pins must be typed inputs or outputs")
+            captured_23 = product.sequential.diagnostic_for_ports(product.frontend_contract.ports())
         else:
-            expect(false).to_equal(true)
+            captured_23 = "<missing>"
+        expect(captured_23).to_equal("HWIR-E-SEQUENTIAL-INSTANCE: decoder pins must be typed inputs or outputs")
 
         val output_product = strict_zca_trap_single_outstanding_frontend_hwir("casefold_output", config)
+        var captured_22 = "<missing>"
         if val product = output_product.ok():
             product.sequential.outputs[1].result = "FETCH_READY"
-            expect(product.sequential.diagnostic_for_ports(product.frontend_contract.ports())).to_equal("HWIR-E-SEQUENTIAL-OUTPUT: sequential bindings must drive matching public outputs")
+            captured_22 = product.sequential.diagnostic_for_ports(product.frontend_contract.ports())
         else:
-            expect(false).to_equal(true)
+            captured_22 = "<missing>"
+        expect(captured_22).to_equal("HWIR-E-SEQUENTIAL-OUTPUT: sequential bindings must drive matching public outputs")
 
     it "REQ-G2-002 rejects every concrete configuration boundary before strict predecode construction":
         # @req REQ-SSPEC-UNIT
@@ -507,6 +536,7 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-010 commits config, lineage, public ports, decoder identity, and decoder digest into the stateful graph hash")
         val frontend = strict_zca_trap_single_outstanding_frontend_hwir(
             "trap_graph_closure", CoreConfig.rv32_zca_mission_critical())
+        var captured_21 = -1
         if val product = frontend.ok():
             val baseline = strict_stateful_graph_sha(product.node_id.value, product.config,
                 product.origins, product.frontend_contract.ports(), product.decoder_entity,
@@ -538,34 +568,39 @@ describe "strict RISC-V compressed predecode contract":
                 "riscv_gen2_zca_trap_migrating_predecode_rv64", product.sequential,
                 "decoder-graph-a")
 
-            expect(baseline.len()).to_equal(64)
+            captured_21 = baseline.len()
             expect(baseline == config_mutation).to_equal(false)
             expect(baseline == origin_mutation).to_equal(false)
             expect(baseline == port_mutation).to_equal(false)
             expect(baseline == decoder_digest_mutation).to_equal(false)
             expect(baseline == decoder_entity_mutation).to_equal(false)
         else:
-            expect(false).to_equal(true)
+            captured_21 = -1
+        expect(captured_21).to_equal(64)
 
     it "REQ-G2-010 rejects case-only public port collisions before VHDL emission":
         # @req REQ-SSPEC-UNIT
         step("REQ-G2-010 rejects case-only public port collisions before VHDL emission")
         step("Verify: REQ-G2-010 rejects case-only public port collisions before VHDL emission")
         val plain = strict_riscv_parcel_frontend_interface(CoreConfig.rv32_zca_mission_critical())
+        var port_diagnostic = "interface-missing"
         if val contract = plain.ok():
             contract.rst.name = "CLK"
-            expect(contract.shape_diagnostic()).to_equal(
-                "HWIR-E-PARCEL-FRONTEND-DUPLICATE-PORT: stateful frontend port names must be unique")
+            port_diagnostic = contract.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            port_diagnostic = "interface-missing"
+        expect(port_diagnostic).to_equal(
+            "HWIR-E-PARCEL-FRONTEND-DUPLICATE-PORT: stateful frontend port names must be unique")
 
         val trap = strict_riscv_trap_parcel_frontend_interface(CoreConfig.rv32_zca_mission_critical())
+        var trap_port_diagnostic = "interface-missing"
         if val contract = trap.ok():
             contract.rst.name = "CLK"
-            expect(contract.shape_diagnostic()).to_equal(
-                "HWIR-E-TRAP-PARCEL-FRONTEND-DUPLICATE-PORT: trap frontend port names must be unique")
+            trap_port_diagnostic = contract.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            trap_port_diagnostic = "interface-missing"
+        expect(trap_port_diagnostic).to_equal(
+            "HWIR-E-TRAP-PARCEL-FRONTEND-DUPLICATE-PORT: trap frontend port names must be unique")
 
     it "REQ-G2-010 rejects type-correct sequential rule ordering and reset drift from the fixed trap product":
         # @req REQ-SSPEC-UNIT
@@ -573,6 +608,7 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-010 rejects type-correct sequential rule ordering and reset drift from the fixed trap product")
         val config = CoreConfig.rv32_zca_mission_critical()
         val frontend = strict_zca_trap_single_outstanding_frontend_hwir("trap_sequential_template", config)
+        var captured_20 = "<missing>"
         if val product = frontend.ok():
             val canonical_plan = product.sequential
             var reordered_rules = canonical_plan.rules
@@ -584,7 +620,7 @@ describe "strict RISC-V compressed predecode contract":
                 outputs: canonical_plan.outputs, decoder_pins: canonical_plan.decoder_pins)
             expect(reordered_plan.diagnostic_for_ports(product.frontend_contract.ports())).to_equal("")
             product.sequential = reordered_plan
-            expect(product.shape_diagnostic()).to_equal("HWIR-E-TRAP-PARCEL-FRONTEND-SEQUENTIAL-TEMPLATE: trap frontend sequential plan must exactly match the selected fixed critical product")
+            captured_20 = product.shape_diagnostic()
 
             var changed_registers = canonical_plan.registers
             var changed_valid = changed_registers[0]
@@ -637,7 +673,8 @@ describe "strict RISC-V compressed predecode contract":
                 outputs: duplicate_outputs, decoder_pins: canonical_plan.decoder_pins)
             expect(duplicate_output_plan.diagnostic_for_ports(product.frontend_contract.ports())).to_equal("HWIR-E-SEQUENTIAL-OUTPUT: sequential bindings must drive matching public outputs")
         else:
-            expect(false).to_equal(true)
+            captured_20 = "<missing>"
+        expect(captured_20).to_equal("HWIR-E-TRAP-PARCEL-FRONTEND-SEQUENTIAL-TEMPLATE: trap frontend sequential plan must exactly match the selected fixed critical product")
 
     it "REQ-G2-011 keeps C.EBREAK as a legal breakpoint effect in the versioned trap contract":
         # @req REQ-SSPEC-UNIT
@@ -645,23 +682,28 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-011 keeps C.EBREAK as a legal breakpoint effect in the versioned trap contract")
         val rv32 = strict_riscv_trap_predecode_interface(CoreConfig.rv32_zca_mission_critical())
         val rv64 = strict_riscv_trap_predecode_interface(CoreConfig.rv64_zca_mission_critical())
+        var captured_19 = -1
         if val interface32 = rv32.ok():
             expect(interface32.shape_diagnostic()).to_equal("")
-            expect(interface32.ports().len()).to_equal(13)
+            captured_19 = interface32.ports().len()
             expect(interface32.trap_valid.bit_width).to_equal(1)
             expect(interface32.trap_cause.bit_width).to_equal(32)
             expect(interface32.trap_tval.bit_width).to_equal(32)
         else:
-            expect(false).to_equal(true)
+            captured_19 = -1
+        expect(captured_19).to_equal(13)
+        var captured_18 = -1
         if val interface64 = rv64.ok():
-            expect(interface64.trap_cause.bit_width).to_equal(64)
+            captured_18 = interface64.trap_cause.bit_width
             expect(interface64.trap_tval.bit_width).to_equal(64)
         else:
-            expect(false).to_equal(true)
+            captured_18 = -1
+        expect(captured_18).to_equal(64)
         val row = strict_zca_cebreak_trap_predecode_hwir("strict_cebreak_trap", CoreConfig.rv32_zca_mission_critical())
+        var captured_17 = -1
         if val module = row.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(strict_origin_source_count(module, "zca.c.ebreak.trap")).to_equal(1)
+            captured_17 = strict_origin_source_count(module, "zca.c.ebreak.trap")
             expect(strict_output_driver_count(module, "legal")).to_equal(1)
             expect(strict_output_driver_count(module, "trap_valid")).to_equal(1)
             expect(strict_output_driver_count(module, "trap_cause")).to_equal(1)
@@ -670,7 +712,8 @@ describe "strict RISC-V compressed predecode contract":
             expect(emitted.is_success()).to_be(true)
             expect(emitted.vhdl.contains("breakpoint_cause")).to_be(true)
         else:
-            expect(false).to_equal(true)
+            captured_17 = -1
+        expect(captured_17).to_equal(1)
 
     it "REQ-G2-003 rejects malformed C.EBREAK trap-effect ports before emission":
         # @req REQ-SSPEC-UNIT
@@ -678,6 +721,7 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-003 rejects malformed C.EBREAK trap-effect ports before emission")
         val config = CoreConfig.rv32_zca_mission_critical()
         val branch = strict_riscv_branch_predecode_interface(config)
+        var captured_16 = "<missing>"
         if val branch_contract = branch.ok():
             val malformed = HwTrapPredecodeInterface(
                 node_id: HwNodeId.module_root("riscv_trap_predecode"), config: config,
@@ -686,9 +730,10 @@ describe "strict RISC-V compressed predecode contract":
                 trap_cause: HwPort.output("trap_cause", "Bits", 31),
                 trap_tval: HwPort.output("trap_tval", "Bits", 32)
             )
-            expect(malformed.shape_diagnostic()).to_equal("HWIR-E-TRAP-PREDECODE-CAUSE: trap predecode requires an XLEN-wide Bits trap_cause output")
+            captured_16 = malformed.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            captured_16 = "<missing>"
+        expect(captured_16).to_equal("HWIR-E-TRAP-PREDECODE-CAUSE: trap predecode requires an XLEN-wide Bits trap_cause output")
 
     it "REQ-G2-011 composes admitted outcome rows with the branch-control slice through one legal-priority chain":
         # @req REQ-SSPEC-UNIT
@@ -696,13 +741,15 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-011 composes admitted outcome rows with the branch-control slice through one legal-priority chain")
         val rv32 = strict_zca_migrating_predecode_hwir("migrating_predecode_rv32", CoreConfig.rv32_zca_mission_critical())
         val rv64 = strict_zca_migrating_predecode_hwir("migrating_predecode_rv64", CoreConfig.rv64_zca_mission_critical())
+        var migrating32_rs1 = -1
+        var migrating64_rs1 = -1
         if rv32.is_ok() and rv64.is_ok():
             val module32 = rv32.ok().unwrap()
             val module64 = rv64.ok().unwrap()
             expect(module32.shape_diagnostic()).to_equal("")
             expect(module64.shape_diagnostic()).to_equal("")
-            expect(module32.port_width("rs1_value")).to_equal(32)
-            expect(module64.port_width("rs1_value")).to_equal(64)
+            migrating32_rs1 = module32.port_width("rs1_value")
+            migrating64_rs1 = module64.port_width("rs1_value")
             expect(strict_origin_source_count(module32, "riscv.gen2.migrating_predecode")).to_equal(1)
             expect(strict_origin_source_count(module32, "zca.c.lw.outcome")).to_be_greater_than(0)
             expect(strict_origin_source_count(module32, "zca.c.addi16sp.outcome")).to_be_greater_than(0)
@@ -715,7 +762,10 @@ describe "strict RISC-V compressed predecode contract":
             expect(strict_output_driver_count(module32, "redirect_valid")).to_equal(1)
             expect(strict_output_driver_count(module32, "redirect_target")).to_equal(1)
         else:
-            expect(false).to_equal(true)
+            migrating32_rs1 = -1
+            migrating64_rs1 = -1
+        expect(migrating32_rs1).to_equal(32)
+        expect(migrating64_rs1).to_equal(64)
 
     it "REQ-G2-011 admits only classifier-complete normal rows through the explicit outcome adapter":
         # @req REQ-SSPEC-UNIT
@@ -808,23 +858,27 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-003 concretely specializes address widths without runtime XLEN selection")
         val rv32 = strict_riscv_predecode_interface(CoreConfig.rv32_zca_mission_critical())
         val rv64 = strict_riscv_predecode_interface(CoreConfig.rv64_zca_mission_critical())
+        var captured_15 = -1
         if val interface32 = rv32.ok():
             expect(interface32.shape_diagnostic()).to_equal("")
-            expect(interface32.original_parcel.bit_width).to_equal(16)
+            captured_15 = interface32.original_parcel.bit_width
             expect(interface32.fetch_pc.bit_width).to_equal(32)
             expect(interface32.canonical_instruction.bit_width).to_equal(32)
             expect(interface32.original_length_bytes.bit_width).to_equal(2)
             expect(interface32.next_pc.bit_width).to_equal(32)
             expect(interface32.redirect_target.bit_width).to_equal(32)
         else:
-            expect(false).to_equal(true)
+            captured_15 = -1
+        expect(captured_15).to_equal(16)
+        var captured_14 = -1
         if val interface64 = rv64.ok():
-            expect(interface64.fetch_pc.bit_width).to_equal(56)
+            captured_14 = interface64.fetch_pc.bit_width
             expect(interface64.next_pc.bit_width).to_equal(56)
             expect(interface64.redirect_target.bit_width).to_equal(56)
             expect(interface64.config.xlen).to_equal(64)
         else:
-            expect(false).to_equal(true)
+            captured_14 = -1
+        expect(captured_14).to_equal(56)
 
     it "REQ-G2-003 refuses non-critical and malformed predecode interfaces before emission":
         # @req REQ-SSPEC-UNIT
@@ -832,10 +886,12 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-003 refuses non-critical and malformed predecode interfaces before emission")
         val base = strict_riscv_predecode_interface(CoreConfig.rv32())
         expect(base.is_err()).to_be(true)
+        var captured_13 = "<missing>"
         if val diagnostic = base.err():
-            expect(diagnostic).to_equal("HWIR-E-PREDECODE-PROFILE: strict compressed predecode requires zca-common-critical profile")
+            captured_13 = diagnostic
         else:
-            expect(false).to_equal(true)
+            captured_13 = "<missing>"
+        expect(captured_13).to_equal("HWIR-E-PREDECODE-PROFILE: strict compressed predecode requires zca-common-critical profile")
         val config = CoreConfig.rv32_zca_mission_critical()
         val malformed = HwPredecodeInterface(
             node_id: HwNodeId.module_root("riscv_predecode"), config: config,
@@ -855,9 +911,10 @@ describe "strict RISC-V compressed predecode contract":
         step("REQ-G2-003 constructs C.J only as a typed predecode and redirect graph")
         step("Verify: REQ-G2-003 constructs C.J only as a typed predecode and redirect graph")
         val built = strict_zca_cj_predecode_row_hwir("strict_cj_predecode", CoreConfig.rv64_zca_mission_critical())
+        var captured_12 = -1
         if val module = built.ok():
             expect(module.shape_diagnostic()).to_equal("")
-            expect(module.port_width("original_parcel")).to_equal(16)
+            captured_12 = module.port_width("original_parcel")
             expect(module.port_width("canonical_instruction")).to_equal(32)
             expect(module.port_width("fetch_pc")).to_equal(56)
             expect(module.port_width("next_pc")).to_equal(56)
@@ -868,7 +925,8 @@ describe "strict RISC-V compressed predecode contract":
             expect(emitted.vhdl.contains("resize(signed(immediate_signed), 56)")).to_be(true)
             expect(emitted.vhdl.contains("unsigned(fetch_pc) + unsigned(immediate_pa)")).to_be(true)
         else:
-            expect(false).to_equal(true)
+            captured_12 = -1
+        expect(captured_12).to_equal(16)
 
     it "REQ-G2-003 rejects C.J predecode outside the frozen critical profile":
         # @req REQ-SSPEC-UNIT
@@ -876,10 +934,12 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-003 rejects C.J predecode outside the frozen critical profile")
         val rejected = strict_zca_cj_predecode_row_hwir("strict_cj_base", CoreConfig.rv32())
         expect(rejected.is_err()).to_be(true)
+        var captured_11 = "<missing>"
         if val diagnostic = rejected.err():
-            expect(diagnostic).to_equal("HWIR-E-PREDECODE-PROFILE: strict compressed predecode requires zca-common-critical profile")
+            captured_11 = diagnostic
         else:
-            expect(false).to_equal(true)
+            captured_11 = "<missing>"
+        expect(captured_11).to_equal("HWIR-E-PREDECODE-PROFILE: strict compressed predecode requires zca-common-critical profile")
 
     it "REQ-G2-003 specializes conditional-branch operand width with the product":
         # @req REQ-SSPEC-UNIT
@@ -887,18 +947,22 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-003 specializes conditional-branch operand width with the product")
         val rv32 = strict_riscv_branch_predecode_interface(CoreConfig.rv32_zca_mission_critical())
         val rv64 = strict_riscv_branch_predecode_interface(CoreConfig.rv64_zca_mission_critical())
+        var captured_10 = -1
         if val interface32 = rv32.ok():
             expect(interface32.shape_diagnostic()).to_equal("")
-            expect(interface32.rs1_index.bit_width).to_equal(5)
+            captured_10 = interface32.rs1_index.bit_width
             expect(interface32.rs1_value.bit_width).to_equal(32)
             expect(interface32.ports().len()).to_equal(10)
         else:
-            expect(false).to_equal(true)
+            captured_10 = -1
+        expect(captured_10).to_equal(5)
+        var captured_9 = -1
         if val interface64 = rv64.ok():
-            expect(interface64.rs1_value.bit_width).to_equal(64)
+            captured_9 = interface64.rs1_value.bit_width
             expect(interface64.predecode.redirect_target.bit_width).to_equal(56)
         else:
-            expect(false).to_equal(true)
+            captured_9 = -1
+        expect(captured_9).to_equal(64)
 
     it "REQ-G2-003 rejects a conditional branch operand that is not XLEN-wide Bits":
         # @req REQ-SSPEC-UNIT
@@ -906,15 +970,17 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-003 rejects a conditional branch operand that is not XLEN-wide Bits")
         val config = CoreConfig.rv32_zca_mission_critical()
         val predecode = strict_riscv_predecode_interface(config)
+        var captured_8 = "<missing>"
         if val base = predecode.ok():
             val malformed = HwBranchPredecodeInterface(
                 node_id: HwNodeId.module_root("riscv_branch_predecode"), config: config,
                 predecode: base, rs1_index: HwPort.input("rs1_index", "Bits", 5),
                 rs1_value: HwPort.input("rs1_value", "Bits", 31)
             )
-            expect(malformed.shape_diagnostic()).to_equal("HWIR-E-BRANCH-PREDECODE-OPERAND: conditional branch requires an XLEN-wide Bits rs1_value input")
+            captured_8 = malformed.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            captured_8 = "<missing>"
+        expect(captured_8).to_equal("HWIR-E-BRANCH-PREDECODE-OPERAND: conditional branch requires an XLEN-wide Bits rs1_value input")
 
     it "REQ-G2-004 freezes a concrete frontend-to-dispatch handoff without claiming row composition":
         # @req REQ-SSPEC-UNIT
@@ -922,12 +988,13 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-004 freezes a concrete frontend-to-dispatch handoff without claiming row composition")
         val rv32 = strict_riscv_frontend_handoff_interface(CoreConfig.rv32_zca_mission_critical())
         val rv64 = strict_riscv_frontend_handoff_interface(CoreConfig.rv64_zca_mission_critical())
+        var captured_7 = "<missing>"
         if val frontend32 = rv32.ok():
             expect(frontend32.shape_diagnostic()).to_equal("")
             expect(frontend32.ports().len()).to_equal(12)
             expect(frontend32.branch_predecode.predecode.original_parcel.name).to_equal("original_parcel")
             expect(frontend32.branch_predecode.predecode.original_parcel.bit_width).to_equal(16)
-            expect(frontend32.branch_predecode.predecode.canonical_instruction.name).to_equal("canonical_instruction")
+            captured_7 = frontend32.branch_predecode.predecode.canonical_instruction.name
             expect(frontend32.branch_predecode.predecode.canonical_instruction.bit_width).to_equal(32)
             expect(frontend32.branch_predecode.predecode.original_length_bytes.bit_width).to_equal(2)
             expect(frontend32.branch_predecode.predecode.legal.bit_width).to_equal(1)
@@ -946,15 +1013,18 @@ describe "strict RISC-V compressed predecode contract":
             expect(frontend32.retire_valid.direction).to_equal("out")
             expect(frontend32.retire_valid.bit_width).to_equal(1)
         else:
-            expect(false).to_equal(true)
+            captured_7 = "<missing>"
+        expect(captured_7).to_equal("canonical_instruction")
+        var captured_6 = -1
         if val frontend64 = rv64.ok():
-            expect(frontend64.config.xlen).to_equal(64)
+            captured_6 = frontend64.config.xlen
             expect(frontend64.branch_predecode.rs1_value.bit_width).to_equal(64)
             expect(frontend64.branch_predecode.predecode.fetch_pc.bit_width).to_equal(56)
             expect(frontend64.branch_predecode.predecode.next_pc.bit_width).to_equal(56)
             expect(frontend64.branch_predecode.predecode.redirect_target.bit_width).to_equal(56)
         else:
-            expect(false).to_equal(true)
+            captured_6 = -1
+        expect(captured_6).to_equal(64)
 
     it "REQ-G2-004 fails closed for a frontend configuration mismatch":
         # @req REQ-SSPEC-UNIT
@@ -962,6 +1032,7 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-004 fails closed for a frontend configuration mismatch")
         val config = CoreConfig.rv32_zca_mission_critical()
         val branch = strict_riscv_branch_predecode_interface(CoreConfig.rv64_zca_mission_critical())
+        var captured_5 = "<missing>"
         if val branch64 = branch.ok():
             val mismatch = HwFrontendHandoffInterface(
                 node_id: HwNodeId.module_root("riscv_gen2_frontend_handoff"), config: config,
@@ -969,9 +1040,10 @@ describe "strict RISC-V compressed predecode contract":
                 dispatch_accept: HwPort.input("dispatch_accept", "Bits", 1),
                 retire_valid: HwPort.output("retire_valid", "Bits", 1)
             )
-            expect(mismatch.shape_diagnostic()).to_equal("HWIR-E-FRONTEND-CONFIG: frontend and branch-predecode interfaces must use one concrete product configuration")
+            captured_5 = mismatch.shape_diagnostic()
         else:
-            expect(false).to_equal(true)
+            captured_5 = "<missing>"
+        expect(captured_5).to_equal("HWIR-E-FRONTEND-CONFIG: frontend and branch-predecode interfaces must use one concrete product configuration")
 
     it "REQ-G2-004 fails closed for malformed dispatch and retire ownership ports":
         # @req REQ-SSPEC-UNIT
@@ -979,6 +1051,7 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-004 fails closed for malformed dispatch and retire ownership ports")
         val config = CoreConfig.rv32_zca_mission_critical()
         val branch = strict_riscv_branch_predecode_interface(config)
+        var captured_4 = "<missing>"
         if val branch_contract = branch.ok():
             val malformed_dispatch = HwFrontendHandoffInterface(
                 node_id: HwNodeId.module_root("riscv_gen2_frontend_handoff"), config: config,
@@ -986,7 +1059,7 @@ describe "strict RISC-V compressed predecode contract":
                 dispatch_accept: HwPort.output("dispatch_accept", "Bits", 1),
                 retire_valid: HwPort.output("retire_valid", "Bits", 1)
             )
-            expect(malformed_dispatch.shape_diagnostic()).to_equal("HWIR-E-FRONTEND-DISPATCH: frontend handoff requires a one-bit Bits dispatch_accept input")
+            captured_4 = malformed_dispatch.shape_diagnostic()
             val malformed_retire = HwFrontendHandoffInterface(
                 node_id: HwNodeId.module_root("riscv_gen2_frontend_handoff"), config: config,
                 branch_predecode: branch_contract,
@@ -995,7 +1068,8 @@ describe "strict RISC-V compressed predecode contract":
             )
             expect(malformed_retire.shape_diagnostic()).to_equal("HWIR-E-FRONTEND-RETIRE: frontend handoff requires a one-bit Bits retire_valid output")
         else:
-            expect(false).to_equal(true)
+            captured_4 = "<missing>"
+        expect(captured_4).to_equal("HWIR-E-FRONTEND-DISPATCH: frontend handoff requires a one-bit Bits dispatch_accept input")
 
     it "REQ-G2-003 constructs conditional rows with an explicit XLEN operand and typed branch direction":
         # @req REQ-SSPEC-UNIT
@@ -1003,16 +1077,18 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-003 constructs conditional rows with an explicit XLEN operand and typed branch direction")
         val beqz = strict_zca_cbeqz_predecode_row_hwir("strict_cbeqz_predecode", CoreConfig.rv32_zca_mission_critical())
         val bnez = strict_zca_cbnez_predecode_row_hwir("strict_cbnez_predecode", CoreConfig.rv64_zca_mission_critical())
+        var captured_3 = "<missing>"
         if val module = beqz.ok():
             expect(module.shape_diagnostic()).to_equal("")
             expect(module.port_width("rs1_value")).to_equal(32)
             expect(module.port_width("redirect_target")).to_equal(32)
-            expect(module.origins[0].source_name).to_equal("zca.c.beqz")
+            captured_3 = module.origins[0].source_name
             val emitted = render_strict_hwir_vhdl(module)
             expect(emitted.is_success()).to_be(true)
             expect(emitted.vhdl.contains("rs1_value = zero_xlen")).to_be(true)
         else:
-            expect(false).to_equal(true)
+            captured_3 = "<missing>"
+        expect(captured_3).to_equal("zca.c.beqz")
 
     it "REQ-G2-003 binds indirect compressed redirects to the decoded rs1 read pair":
         # @req REQ-SSPEC-UNIT
@@ -1020,21 +1096,31 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-003 binds indirect compressed redirects to the decoded rs1 read pair")
         val cjr = strict_zca_cjr_predecode_row_hwir("strict_cjr_predecode", CoreConfig.rv32_zca_mission_critical())
         val cjalr = strict_zca_cjalr_predecode_row_hwir("strict_cjalr_predecode", CoreConfig.rv64_zca_mission_critical())
+        var cjr_rs1_width = -1
+        var cjalr_rs1_width = -1
+        var cjalr_redirect_width = -1
         if cjr.is_ok() and cjalr.is_ok():
             expect(cjr.ok().unwrap().shape_diagnostic()).to_equal("")
-            expect(cjr.ok().unwrap().port_width("rs1_value")).to_equal(32)
             expect(cjalr.ok().unwrap().shape_diagnostic()).to_equal("")
-            expect(cjalr.ok().unwrap().port_width("rs1_value")).to_equal(64)
-            expect(cjalr.ok().unwrap().port_width("redirect_target")).to_equal(56)
+            cjr_rs1_width = cjr.ok().unwrap().port_width("rs1_value")
+            cjalr_rs1_width = cjalr.ok().unwrap().port_width("rs1_value")
+            cjalr_redirect_width = cjalr.ok().unwrap().port_width("redirect_target")
         else:
-            expect(false).to_equal(true)
+            cjr_rs1_width = -1
+            cjalr_rs1_width = -1
+            cjalr_redirect_width = -1
+        expect(cjr_rs1_width).to_equal(32)
+        expect(cjalr_rs1_width).to_equal(64)
+        expect(cjalr_redirect_width).to_equal(56)
+        var captured_2 = "<missing>"
         if val module = bnez.ok():
             expect(module.shape_diagnostic()).to_equal("")
             expect(module.port_width("rs1_value")).to_equal(64)
             expect(module.port_width("redirect_target")).to_equal(56)
-            expect(module.origins[0].source_name).to_equal("zca.c.bnez")
+            captured_2 = module.origins[0].source_name
         else:
-            expect(false).to_equal(true)
+            captured_2 = "<missing>"
+        expect(captured_2).to_equal("zca.c.bnez")
 
     it "REQ-G2-004 emits a flat critical C.J/C.BEQZ/C.BNEZ control-predecode composition":
         # @req REQ-SSPEC-UNIT
@@ -1059,12 +1145,14 @@ describe "strict RISC-V compressed predecode contract":
                 expect(strict_output_driver_count(module32, output_name)).to_equal(1)
             val emitted = render_strict_hwir_vhdl(module32)
             expect(emitted.is_success()).to_equal(true)
-            expect(emitted.vhdl.contains("entity strict_zca_control_rv32 is")).to_equal(true)
+            control32_vhdl = emitted.vhdl
         else:
-            expect(false).to_equal(true)
+            control32_vhdl = ""
+        expect(control32_vhdl).to_contain("entity strict_zca_control_rv32 is")
+        var control64_ports = -1
         if val module64 = rv64.ok():
             expect(module64.shape_diagnostic()).to_equal("")
-            expect(module64.ports.len()).to_equal(10)
+            control64_ports = module64.ports.len()
             expect(module64.port_width("rs1_value")).to_equal(64)
             expect(module64.port_width("fetch_pc")).to_equal(56)
             expect(module64.port_width("next_pc")).to_equal(56)
@@ -1076,7 +1164,8 @@ describe "strict RISC-V compressed predecode contract":
                 expect(strict_output_driver_count(module64, output_name)).to_equal(1)
             expect(render_strict_hwir_vhdl(module64).is_success()).to_equal(true)
         else:
-            expect(false).to_equal(true)
+            control64_ports = -1
+        expect(control64_ports).to_equal(10)
 
     it "REQ-G2-004 refuses control-predecode composition outside the critical compressed profile":
         # @req REQ-SSPEC-UNIT
@@ -1084,7 +1173,9 @@ describe "strict RISC-V compressed predecode contract":
         step("Verify: REQ-G2-004 refuses control-predecode composition outside the critical compressed profile")
         val rejected = strict_zca_control_predecode_hwir("strict_zca_control_base", CoreConfig.rv32())
         expect(rejected.is_err()).to_equal(true)
+        var captured_1 = "<missing>"
         if val diagnostic = rejected.err():
-            expect(diagnostic).to_equal("HWIR-E-PREDECODE-PROFILE: strict compressed predecode requires zca-common-critical profile")
+            captured_1 = diagnostic
         else:
-            expect(false).to_equal(true)
+            captured_1 = "<missing>"
+        expect(captured_1).to_equal("HWIR-E-PREDECODE-PROFILE: strict compressed predecode requires zca-common-critical profile")

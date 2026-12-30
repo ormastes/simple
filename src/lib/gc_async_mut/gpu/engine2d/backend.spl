@@ -21,10 +21,13 @@ pub fn engine2d_readback_pixels_are_callers(backend_name: text) -> bool:
     on a full readback (`read_pixels` / `read_pixels_with_source`; their
     `read_pixels_damaged` returns the mirror itself, so a damaged-readback
     frame must never be released),
-    Vulkan never hands out its host mirror (`_mirror_pixels_for_caller`), and
-    DirectX downloads into a fresh caller-owned `[u32]` via `dx_sffi_download_u32s`.
+    Vulkan never hands out its host mirror (`_mirror_pixels_for_caller`),
+    Metal returns either a fresh GPU download (`read_pixels_gpu_only`), an
+    empty array, or `mirror.read_pixels()`, cpu_simd wraps `SoftwareBackend`'s
+    `read_pixels()` snapshot, and DirectX downloads into a fresh caller-owned
+    `[u32]` via `dx_sffi_download_u32s`.
     """
-    backend_name == "software" or backend_name == "cpu" or backend_name == "vulkan" or backend_name == "directx"
+    backend_name == "software" or backend_name == "cpu" or backend_name == "cpu_simd" or backend_name == "vulkan" or backend_name == "metal" or backend_name == "directx"
 
 fn engine2d_readback(pixels: [u32], source: text) -> Engine2DReadback:
     engine2d_readback_with_handle(pixels, source, 0)
@@ -32,14 +35,16 @@ fn engine2d_readback(pixels: [u32], source: text) -> Engine2DReadback:
 fn engine2d_readback_with_handle(pixels: [u32], source: text, backend_handle: i64) -> Engine2DReadback:
     engine2d_readback_with_identity(pixels, source, backend_handle, 0)
 
-pub fn engine2d_readback_with_identity(pixels: [u32], source: text, backend_handle: i64, device_identity: i64) -> Engine2DReadback:
+pub fn engine2d_readback_with_identity(mut pixels: [u32], source: text, backend_handle: i64, device_identity: i64) -> Engine2DReadback:
     engine2d_readback_rows(pixels, 0, source, backend_handle, device_identity)
 
 # reason: pixels are a packed ARGB frame; row_len is a pixel count, handle and identity are opaque backend ids.
 # @allow(primitive_api)
-pub fn engine2d_readback_rows(pixels: [u32], row_len: i64, source: text, backend_handle: i64, device_identity: i64) -> Engine2DReadback:
+pub fn engine2d_readback_rows(mut pixels: [u32], row_len: i64, source: text, backend_handle: i64, device_identity: i64) -> Engine2DReadback:
     """Readback of a surface whose rows are `row_len` pixels (0 = unknown)."""
-    Engine2DReadback(pixels: pixels, source: source, backend_handle: backend_handle, device_identity: device_identity, pixel_count: pixels.len().to_i64(), checksum: engine2d_pixel_checksum(pixels, row_len))
+    val pixel_count = pixels.len().to_i64()
+    val checksum = engine2d_pixel_checksum(pixels, row_len)
+    Engine2DReadback(pixels: pixels, source: source, backend_handle: backend_handle, device_identity: device_identity, pixel_count: pixel_count, checksum: checksum)
 
 # reason: pixels are a packed ARGB frame and row_len a pixel count; the result is the existing i64 readback checksum.
 # @allow(primitive_api)
@@ -221,8 +226,8 @@ trait RenderBackend:
                 # One span copy per in-bounds row, clipped to the frame; the
                 # per-pixel loop this replaced cost ~0.34 s per 200x200 read.
                 val fw = self.width()
-                val c0 = if x < 0: 0 - x else: 0
-                val c1 = if x + width > fw: fw - x else: width
+                val c0: i32 = if x < 0: 0 - x else: 0
+                val c1: i32 = if x + width > fw: fw - x else: width
                 var row = 0
                 # cpu-lane-loop-ok: one span copy per row of the region; bound height
                 while row < height:

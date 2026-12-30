@@ -67,17 +67,26 @@ fn _is_sensitive_key(raw_key: text) -> bool:
         k == "pwd" or k == "authorization" or k == "private_key" or
         k == "session_id" or k == "cookie"
 
+fn _find_scheme_sep(input: text, start: i64) -> i64:
+    val n = input.len()
+    var i = start
+    while i + 2 < n:
+        if input[i:i + 1] == ":" and input[i + 1:i + 2] == "/" and input[i + 2:i + 3] == "/":
+            return i
+        i = i + 1
+    -1
+
 fn _redact_url_userinfo(input: text) -> text:
-    var out = ""
+    var parts: [text] = []
     var pos = 0
     val n = input.len()
     while pos < n:
-        val rel = input[pos:].find("://")
-        if rel < 0:
-            out = out + input[pos:]
-            return out
-        val scheme_end = pos + rel + 3
-        out = out + input[pos:scheme_end]
+        val hit = _find_scheme_sep(input, pos)
+        if hit < 0:
+            parts.push(input[pos:])
+            return parts.join("")
+        val scheme_end = hit + 3
+        parts.push(input[pos:scheme_end])
         var scan = scheme_end
         var at_idx = -1
         while scan < n:
@@ -90,11 +99,11 @@ fn _redact_url_userinfo(input: text) -> text:
             else:
                 scan = scan + 1
         if at_idx >= scheme_end:
-            out = out + "[REDACTED]@"
+            parts.push("[REDACTED]@")
             pos = at_idx + 1
         else:
             pos = scheme_end
-    out
+    parts.join("")
 
 fn _consume_quoted_or_token_end(input: text, start: i64) -> i64:
     val n = input.len()
@@ -240,6 +249,14 @@ pub fn redact_service_diagnostic_text_v1(raw: text) -> text:
     val step3 = _redact_sensitive_kv(step2)
     _redact_home_paths(step3)
 
+val _DIAG_MAX_LINES_V1: i64 = 4096
+val _DIAG_MAX_LINE_BYTES_V1: i64 = 16384
+
+fn _bound_diag_line(line: text) -> text:
+    if line.byte_len() > _DIAG_MAX_LINE_BYTES_V1:
+        return line.substring(0, _DIAG_MAX_LINE_BYTES_V1)
+    line
+
 pub fn build_service_diag_bundle_v1(
     build_id: text,
     runtime_family: text,
@@ -253,18 +270,22 @@ pub fn build_service_diag_bundle_v1(
     notes: [text]
 ) -> ServiceDiagBundleV1:
     var redacted_traces: [text] = []
-    for line in trace_lines:
-        redacted_traces.push(redact_service_diagnostic_text_v1(line))
+    var ti: i64 = 0
+    while ti < trace_lines.len() and ti < _DIAG_MAX_LINES_V1:
+        redacted_traces.push(redact_service_diagnostic_text_v1(_bound_diag_line(trace_lines[ti])))
+        ti = ti + 1
     var redacted_notes: [text] = []
-    for note in notes:
-        redacted_notes.push(redact_service_diagnostic_text_v1(note))
+    var ni: i64 = 0
+    while ni < notes.len() and ni < _DIAG_MAX_LINES_V1:
+        redacted_notes.push(redact_service_diagnostic_text_v1(_bound_diag_line(notes[ni])))
+        ni = ni + 1
     ServiceDiagBundleV1(
         schema: SERVICE_DIAG_BUNDLE_SCHEMA_V1,
         build_id: build_id,
         runtime_family: runtime_family,
         target_triple: target_triple,
         spy_enabled: spy_enabled,
-        status: redact_service_diagnostic_text_v1(status),
+        status: redact_service_diagnostic_text_v1(_bound_diag_line(status)),
         requests_completed: requests_completed,
         result_checksum: result_checksum,
         resources: resources,
@@ -273,11 +294,21 @@ pub fn build_service_diag_bundle_v1(
     )
 
 fn _sdn_quote(value: text) -> text:
-    var out = value.replace("\\", "\\\\")
-    out = out.replace("\"", "\\\"")
-    out = out.replace("\r", " ")
-    out = out.replace("\n", " ")
-    "\"" + out + "\""
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 92:
+            parts.push("\\\\")
+        elif b == 34:
+            parts.push("\\\"")
+        elif b < 32 or b == 127:
+            parts.push(" ")
+        else:
+            parts.push(value.substring(i, i + 1))
+        i = i + 1
+    "\"" + parts.join("") + "\""
 
 fn _append_sdn_list(lines: [text], key: text, items: [text]) -> [text]:
     var out = lines

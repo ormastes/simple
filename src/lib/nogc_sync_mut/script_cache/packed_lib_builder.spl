@@ -22,7 +22,8 @@ use std.nogc_sync_mut.script_cache.bg_cache_builder.{
     script_cache_host_triple,
     script_cache_dynlib_ext,
     script_cache_sanitize_key,
-    script_cache_verify_magic_v1
+    script_cache_verify_magic_v1,
+    script_cache_sha256_file_v1
 }
 
 # ============================================================================
@@ -121,6 +122,10 @@ pub fn script_lib_mod_cache_path(cache_dir: text, module_name: text, module_sha2
     """Return `<cache_dir>/mod_cache/<module_name_sanitized>_<module_sha256>.smf`."""
     cache_dir + "/mod_cache/" + script_lib_sanitize_module_name(module_name) + "_" + script_cache_sanitize_key(module_sha256) + ".smf"
 
+pub fn script_lib_mod_meta_path(cached_smf_path: text) -> text:
+    """Return companion metadata path `<cached_smf_path>.meta.sdn` for a cached member `.smf`."""
+    cached_smf_path + ".meta.sdn"
+
 fn _parent_dir(path: text) -> text:
     val idx = path.last_index_of("/") ?? -1
     if idx <= 0:
@@ -132,8 +137,14 @@ fn _short_digest(hex_digest: text) -> text:
         return hex_digest.substring(0, 16)
     hex_digest
 
-pub fn script_lib_compute_digest_v1(modules: [PackedLibModuleInput], abi_version: text, target_triple: text) -> text:
-    """Compute a deterministic SHA-256 digest over sorted member modules, ABI, and target."""
+pub fn script_lib_compute_digest_v1(
+    modules: [PackedLibModuleInput],
+    abi_version: text,
+    target_triple: text,
+    dep_digest: text = "",
+    producer_digest: text = ""
+) -> text:
+    """Compute a deterministic SHA-256 digest over sorted member modules, ABI, target, and optional dep/producer digests."""
     var rows: [text] = []
     var i = 0
     while i < modules.len():
@@ -141,7 +152,11 @@ pub fn script_lib_compute_digest_v1(modules: [PackedLibModuleInput], abi_version
         rows.push(m.module_name + "=" + m.module_sha256)
         i = i + 1
     rows.sort()
-    val payload = "abi=" + abi_version + ";triple=" + target_triple + ";" + rows.join(";")
+    val base = "abi=" + abi_version + ";triple=" + target_triple + ";" + rows.join(";")
+    val payload = if dep_digest != "" or producer_digest != "":
+        base + ";dep=" + dep_digest + ";producer=" + producer_digest
+    else:
+        base
     sha256_text(payload)
 
 fn _sh_quote(s: text) -> text:
@@ -164,15 +179,20 @@ pub fn script_lib_default_link_dynlib_cmd(lib_id: text, entries: [PackedLibModCa
 # @allow(primitive_api) reason: callback contract returns process exit code (0 = success)
 pub fn script_lib_default_compile_cb(mod_in: PackedLibModuleInput, out_smf_path: text) -> i64:
     """Default module compiler callback invoking `bin/simple compile` with bounded process capture."""
-    val cmd = script_lib_default_compile_module_cmd(mod_in.source_path, out_smf_path)
-    val (_, _, rc) = process_run_bounded("sh", ["-c", cmd], 60000, 1048576)
+    val args = ["compile", mod_in.source_path, "-o", out_smf_path]
+    val (_, _, rc) = process_run_bounded("bin/simple", args, 60000, 1048576)
     rc
 
 # @allow(primitive_api) reason: callback contract returns process exit code (0 = success)
 pub fn script_lib_default_link_dynlib_cb(lib_id: text, entries: [PackedLibModCacheEntry], out_dynlib_path: text) -> i64:
     """Default grouped dynlib linker callback invoking `bin/simple native-build --emit-shared`."""
-    val cmd = script_lib_default_link_dynlib_cmd(lib_id, entries, out_dynlib_path)
-    val (_, _, rc) = process_run_bounded("sh", ["-c", cmd], 120000, 1048576)
+    var args: [text] = ["native-build", "--emit-shared", "-o", out_dynlib_path]
+    var i = 0
+    while i < entries.len():
+        val e = entries.get(i) ?? PackedLibModCacheEntry(module_name: "", module_sha256: "", cached_smf_path: "", cache_hit: false)
+        args.push(e.cached_smf_path)
+        i = i + 1
+    val (_, _, rc) = process_run_bounded("bin/simple", args, 120000, 1048576)
     rc
 
 # ============================================================================
@@ -182,13 +202,52 @@ pub fn script_lib_default_link_dynlib_cb(lib_id: text, entries: [PackedLibModCac
 fn _sdn_quote(s: text) -> text:
     val escaped_bs = s.replace("\\", "\\\\")
     val escaped_q = escaped_bs.replace("\"", "\\\"")
-    "\"" + escaped_q + "\""
+    val escaped_cr = escaped_q.replace("\r", "\\r")
+    val escaped_lf = escaped_cr.replace("\n", "\\n")
+    val escaped_tab = escaped_lf.replace("\t", "\\t")
+    "\"" + escaped_tab + "\""
 
 fn _sdn_unquote(raw: text) -> text:
     val t = raw.trim()
-    if t.byte_len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
-        val inner = t.substring(1, t.byte_len() - 1)
-        return inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    val n = t.byte_len()
+    if n >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        val inner = t.substring(1, n - 1)
+        if not inner.contains("\\"):
+            return inner
+        val m = inner.byte_len()
+        var parts: [text] = []
+        var seg_start: i64 = 0
+        var i: i64 = 0
+        while i < m:
+            if inner.byte_at(i) == 92 and i + 1 < m:
+                val nb = inner.byte_at(i + 1)
+                var repl = ""
+                var matched = true
+                if nb == 92:
+                    repl = "\\"
+                elif nb == 34:
+                    repl = "\""
+                elif nb == 114:
+                    repl = "\r"
+                elif nb == 110:
+                    repl = "\n"
+                elif nb == 116:
+                    repl = "\t"
+                else:
+                    matched = false
+                if matched:
+                    if i > seg_start:
+                        parts.push(inner.substring(seg_start, i))
+                    parts.push(repl)
+                    i = i + 2
+                    seg_start = i
+                else:
+                    i = i + 1
+            else:
+                i = i + 1
+        if seg_start < m:
+            parts.push(inner.substring(seg_start, m))
+        return parts.join("")
     t
 
 fn _render_lib_meta_sdn(
@@ -292,16 +351,98 @@ fn _resolve_module_sha256(m: PackedLibModuleInput) -> text:
         return sha256_text(read_file_text(m.source_path))
     ""
 
+fn _render_mod_meta_sdn(
+    module_name: text,
+    module_sha256: text,
+    target_triple: text,
+    abi_version: text,
+    dep_digest: text,
+    producer_digest: text,
+    payload_sha256: text
+) -> text:
+    val lines: [text] = [
+        "packed_lib_mod_meta:",
+        "  schema_version: 1",
+        "  module_name: " + _sdn_quote(module_name),
+        "  module_sha256: " + _sdn_quote(module_sha256),
+        "  target_triple: " + _sdn_quote(target_triple),
+        "  abi_version: " + _sdn_quote(abi_version),
+        "  dep_digest: " + _sdn_quote(dep_digest),
+        "  producer_digest: " + _sdn_quote(producer_digest),
+        "  payload_sha256: " + _sdn_quote(payload_sha256),
+        "  published_at_us: " + time_now_unix_micros().to_text()
+    ]
+    lines.join("\n") + "\n"
+
+fn _parse_mod_meta_sdn(content: text) -> Dict<text, text>:
+    var out: Dict<text, text> = {}
+    val lines = content.split("\n")
+    var in_section = false
+    var li = 0
+    while li < lines.len():
+        val raw = lines.get(li) ?? ""
+        val trimmed = raw.trim()
+        if trimmed != "" and not trimmed.starts_with("#"):
+            val indented = raw.starts_with(" ") or raw.starts_with("\t")
+            if not indented:
+                in_section = trimmed == "packed_lib_mod_meta:"
+            elif in_section:
+                val cidx = trimmed.index_of(":") ?? -1
+                if cidx > 0:
+                    val k = trimmed.substring(0, cidx).trim()
+                    val v = trimmed.substring(cidx + 1, trimmed.byte_len()).trim()
+                    if k != "":
+                        out[k] = _sdn_unquote(v)
+        li = li + 1
+    out
+
+fn _can_reuse_cached_module(
+    cached_path: text,
+    meta_path: text,
+    module_name: text,
+    module_sha256: text,
+    target_triple: text,
+    abi_version: text,
+    dep_digest: text,
+    producer_digest: text
+) -> bool:
+    if not file_exists(cached_path) or not file_exists(meta_path):
+        return false
+    if not script_cache_verify_magic_v1("smf", cached_path):
+        return false
+    val meta = _parse_mod_meta_sdn(read_file_text(meta_path))
+    val m_name = meta.get("module_name") ?? ""
+    val m_sha = meta.get("module_sha256") ?? ""
+    val m_triple = meta.get("target_triple") ?? ""
+    val m_abi = meta.get("abi_version") ?? ""
+    val m_dep = meta.get("dep_digest") ?? ""
+    val m_producer = meta.get("producer_digest") ?? ""
+    val m_payload = meta.get("payload_sha256") ?? ""
+    if (m_name != module_name or m_sha != module_sha256 or
+            m_triple != target_triple or m_abi != abi_version or
+            m_dep != dep_digest or m_producer != producer_digest):
+        return false
+    if m_payload == "":
+        return false
+    val actual_payload = script_cache_sha256_file_v1(cached_path)
+    actual_payload != "" and actual_payload == m_payload
+
 fn _prepare_incremental_modules(
     cache_dir: text,
     modules: [PackedLibModuleInput],
-    compile_cb: fn(PackedLibModuleInput, text) -> i64
+    compile_cb: fn(PackedLibModuleInput, text) -> i64,
+    abi_version: text = "1",
+    target_triple: text = "",
+    dep_digest: text = "",
+    producer_digest: text = ""
 ) -> _PrepareModulesResult:
     if cache_dir == "":
         return _PrepareModulesResult(ok: false, status: "refused", reason: "empty_cache_dir", modules: [], entries: [], reused: 0, rebuilt: 0)
     if modules.len() == 0:
         return _PrepareModulesResult(ok: false, status: "empty_modules", reason: "no_modules", modules: [], entries: [], reused: 0, rebuilt: 0)
 
+    val norm_triple = if target_triple != "": target_triple else: script_cache_host_triple()
+    val norm_abi = if abi_version != "": abi_version else: "1"
     val mod_cache_dir = cache_dir + "/mod_cache"
     dir_create_all(mod_cache_dir)
 
@@ -325,7 +466,13 @@ fn _prepare_incremental_modules(
             module_sha256: sha,
             obj_path: raw_m.obj_path)
         val cached_path = script_lib_mod_cache_path(cache_dir, norm_m.module_name, sha)
-        if file_exists(cached_path) and script_cache_verify_magic_v1("smf", cached_path):
+        val meta_path = script_lib_mod_meta_path(cached_path)
+        if _can_reuse_cached_module(
+            cached_path, meta_path,
+            norm_m.module_name, sha,
+            norm_triple, norm_abi,
+            dep_digest, producer_digest
+        ):
             reused = reused + 1
             entries.push(PackedLibModCacheEntry(
                 module_name: norm_m.module_name,
@@ -348,8 +495,27 @@ fn _prepare_incremental_modules(
                     ok: false, status: "bad_magic",
                     reason: "module_bad_smf_magic:" + norm_m.module_name,
                     modules: [], entries: [], reused: reused, rebuilt: rebuilt)
+            val payload_sha = script_cache_sha256_file_v1(tmp_mod)
+            if payload_sha == "":
+                file_delete(tmp_mod)
+                return _PrepareModulesResult(
+                    ok: false, status: "write_failed",
+                    reason: "module_payload_digest_unavailable:" + norm_m.module_name,
+                    modules: [], entries: [], reused: reused, rebuilt: rebuilt)
+            val mod_meta_text = _render_mod_meta_sdn(
+                norm_m.module_name, sha,
+                norm_triple, norm_abi,
+                dep_digest, producer_digest,
+                payload_sha)
+            if not file_atomic_write(meta_path, mod_meta_text):
+                file_delete(tmp_mod)
+                return _PrepareModulesResult(
+                    ok: false, status: "write_failed",
+                    reason: "module_meta_write_failed:" + norm_m.module_name,
+                    modules: [], entries: [], reused: reused, rebuilt: rebuilt)
             if not file_rename(tmp_mod, cached_path):
                 file_delete(tmp_mod)
+                file_delete(meta_path)
                 return _PrepareModulesResult(
                     ok: false, status: "write_failed",
                     reason: "module_rename_failed:" + norm_m.module_name,
@@ -402,18 +568,22 @@ pub fn script_lib_pack_lsm_v1(
     out_path_or_dir: text,
     abi_version: text,
     target_triple: text,
-    compile_cb: fn(PackedLibModuleInput, text) -> i64
+    compile_cb: fn(PackedLibModuleInput, text) -> i64,
+    dep_digest: text = "",
+    producer_digest: text = ""
 ) -> PackedLibBuildResult:
-    """Pack all modules (with incremental .smf cache) into ONE `.lsm` via LibSmfBuilder."""
+    """Pack all modules (with strict incremental .smf cache) into ONE `.lsm` via LibSmfBuilder."""
     if lib_id == "":
         return _build_fail("refused", "empty_lib_id", "smf", "", "", "", 0, 0, 0)
-    val prep = _prepare_incremental_modules(policy.cache_dir, modules, compile_cb)
+    val triple = if target_triple != "": target_triple else: script_cache_host_triple()
+    val abi = if abi_version != "": abi_version else: "1"
+    val prep = _prepare_incremental_modules(
+        policy.cache_dir, modules, compile_cb,
+        abi, triple, dep_digest, producer_digest)
     if not prep.ok:
         return _build_fail(prep.status, prep.reason, "smf", "", "", "", modules.len() as i64, prep.reused, prep.rebuilt)
 
-    val triple = if target_triple != "": target_triple else: script_cache_host_triple()
-    val abi = if abi_version != "": abi_version else: "1"
-    val digest = script_lib_compute_digest_v1(prep.modules, abi, triple)
+    val digest = script_lib_compute_digest_v1(prep.modules, abi, triple, dep_digest, producer_digest)
     val out_path = _resolve_lsm_out_path(policy.cache_dir, lib_id, digest, out_path_or_dir)
     val meta_path = out_path + ".meta.sdn"
     dir_create_all(_parent_dir(out_path))
@@ -479,21 +649,25 @@ pub fn script_lib_pack_dynlib_v1(
     target_triple: text,
     compile_cb: fn(PackedLibModuleInput, text) -> i64,
     link_cb: fn(text, [PackedLibModCacheEntry], text) -> i64,
-    target_kind: text = "trusted_library"
+    target_kind: text = "trusted_library",
+    dep_digest: text = "",
+    producer_digest: text = ""
 ) -> PackedLibBuildResult:
     """Link all cached modules into ONE grouped native shared library + .meta.sdn."""
-    if target_kind == "hostile_web_page":
+    if target_kind.trim() == "hostile_web_page":
         return _build_fail("refused", "hostile_web_page_forbids_os_dynlib", "dynlib", "", "", "", 0, 0, 0)
     if lib_id == "":
         return _build_fail("refused", "empty_lib_id", "dynlib", "", "", "", 0, 0, 0)
 
-    val prep = _prepare_incremental_modules(policy.cache_dir, modules, compile_cb)
+    val triple = if target_triple != "": target_triple else: script_cache_host_triple()
+    val abi = if abi_version != "": abi_version else: "1"
+    val prep = _prepare_incremental_modules(
+        policy.cache_dir, modules, compile_cb,
+        abi, triple, dep_digest, producer_digest)
     if not prep.ok:
         return _build_fail(prep.status, prep.reason, "dynlib", "", "", "", modules.len() as i64, prep.reused, prep.rebuilt)
 
-    val triple = if target_triple != "": target_triple else: script_cache_host_triple()
-    val abi = if abi_version != "": abi_version else: "1"
-    val digest = script_lib_compute_digest_v1(prep.modules, abi, triple)
+    val digest = script_lib_compute_digest_v1(prep.modules, abi, triple, dep_digest, producer_digest)
     val out_path = _resolve_dynlib_out_path(policy.cache_dir, lib_id, digest, out_path_or_dir)
     val meta_path = out_path + ".meta.sdn"
     dir_create_all(_parent_dir(out_path))
@@ -535,25 +709,29 @@ pub fn script_lib_pack_v1(
     target_triple: text,
     compile_cb: fn(PackedLibModuleInput, text) -> i64,
     link_cb: fn(text, [PackedLibModCacheEntry], text) -> i64,
-    target_kind: text = "trusted_library"
+    target_kind: text = "trusted_library",
+    dep_digest: text = "",
+    producer_digest: text = ""
 ) -> PackedLibBuildResult:
     """Switchable packed library builder selecting `.lsm` (`smf`) vs grouped native `dynlib`."""
-    val fmt = if policy.artifact_format == "auto" or policy.artifact_format == "":
-        if target_kind == "hostile_web_page":
-            "smf"
+    val norm_kind = target_kind.trim()
+    val norm_policy_fmt = policy.artifact_format.trim()
+    val fmt = if norm_policy_fmt == "auto" or norm_policy_fmt == "":
+        if norm_kind == "hostile_web_page":
+            "jir_smf"
         elif policy.pack_libraries:
             "smf"
         else:
             "dynlib"
     else:
-        policy.artifact_format
+        norm_policy_fmt
 
-    if target_kind == "hostile_web_page" and fmt == "dynlib":
+    if norm_kind == "hostile_web_page" and fmt == "dynlib":
         return _build_fail("refused", "hostile_web_page_forbids_os_dynlib", fmt, "", "", "", 0, 0, 0)
     if fmt == "dynlib":
-        return script_lib_pack_dynlib_v1(policy, lib_id, modules, out_path_or_dir, abi_version, target_triple, compile_cb, link_cb, target_kind)
+        return script_lib_pack_dynlib_v1(policy, lib_id, modules, out_path_or_dir, abi_version, target_triple, compile_cb, link_cb, norm_kind, dep_digest, producer_digest)
     if fmt == "smf" or fmt == "lsm" or fmt == "jir_smf":
-        return script_lib_pack_lsm_v1(policy, lib_id, modules, out_path_or_dir, abi_version, target_triple, compile_cb)
+        return script_lib_pack_lsm_v1(policy, lib_id, modules, out_path_or_dir, abi_version, target_triple, compile_cb, dep_digest, producer_digest)
     _build_fail("refused", "unsupported_format:" + fmt, fmt, "", "", "", 0, 0, 0)
 
 # ============================================================================

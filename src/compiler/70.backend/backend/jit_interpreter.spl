@@ -695,6 +695,14 @@ impl JitInterpreterBackend:
         `self.jit_failed` so subsequent calls never retry compilation.
         In AlwaysJit mode, failures surface `Err(BackendError)`.
         """
+        if fn_.is_method or fn_.is_static:
+            # Methods and static methods share bare `fn_.name` with free
+            # functions and other types' methods, so never key them in the
+            # bare-name JIT cache or execution manager.
+            if self.config.mode == JitMode.AlwaysJit:
+                return Err(BackendError.compile_error("JIT cannot key method {fn_.name} by bare function name", Some(fn_.span)))
+            return Ok(())
+
         if self.jit_compiled.contains(fn_.name):
             return Ok(())  # Already compiled
 
@@ -875,6 +883,13 @@ fn _jit_release_backend(slot: i64) -> JitInterpreterBackend:
 
 fn _jit_dispatch_step(slot: i64, fn_: HirFunction, args: [Value], ctx: EvalContext, module: HirModule) -> Result<Value, BackendError>:
     var b = _jit_backends[slot]
+    # Compiled code runs no AOP advice, so a program with rules is interpreted.
+    if fn_.is_method or fn_.is_static or ctx.env.has_advice:
+        if b.config.verbose:
+            print "[jit] Interpreting method: {fn_.name}"
+        b.fallback_calls = b.fallback_calls + 1
+        _jit_backends[slot] = b
+        return b.interp.call_hir_function(fn_, args, ctx)
     b.record_call(fn_.name)
     if b.config.mode != JitMode.AlwaysInterpret:
         if b.jit_compiled.len() > 0:
@@ -923,8 +938,9 @@ impl JitInterpreterBackend:
         env.register_module(module)
         for fn_item in module.functions.values():
             val fn_: HirFunction = fn_item
-            val fv = FunctionValue(symbol: fn_.symbol, name: fn_.name)
-            env.define_global(fn_.name, backend_value_function_v1(fv))
+            if not fn_.is_method and not fn_.is_static:
+                val fv = FunctionValue(symbol: fn_.symbol, name: fn_.name)
+                env.define_global(fn_.name, backend_value_function_v1(fv))
         EvalContext(
             env: env,
             module: module,
@@ -950,13 +966,13 @@ impl JitInterpreterBackend:
         var main_fn: HirFunction? = None
         for fn_item in module.functions.values():
             val fn_: HirFunction = fn_item
-            if fn_.name == "main":
+            if fn_.name == "main" and not fn_.is_method and not fn_.is_static:
                 main_fn = Some(fn_)
 
         # Try to JIT compile main function eagerly only in AlwaysJit mode;
         # cold single-shot Auto/Hybrid scripts defer Cranelift initialization
         # until hot callees cross threshold.
-        if main_fn.? and self.config.mode == JitMode.AlwaysJit and self.should_jit_compile("main"):
+        if main_fn.? and module.aop_advices.len() == 0 and self.config.mode == JitMode.AlwaysJit and self.should_jit_compile("main"):
             self.try_jit_compile(main_fn.unwrap(), module)?
 
         # Execute main (routing outer and inner HIR calls through JitInterpreterBackend)
@@ -1029,6 +1045,12 @@ impl JitInterpreterBackend:
 impl JitInterpreterBackend:
     pub me call_hir_function(fn_: HirFunction, args: [Value], ctx: EvalContext, module: HirModule) -> Result<Value, BackendError>:
         """Call a HIR function - try JIT first, fall back to reusable `self.interp`."""
+        if fn_.is_method or fn_.is_static:
+            if self.config.verbose:
+                print "[jit] Interpreting method: {fn_.name}"
+            self.fallback_calls = self.fallback_calls + 1
+            return self.interp.call_hir_function(fn_, args, ctx)
+
         # Record call for threshold tracking
         self.record_call(fn_.name)
 

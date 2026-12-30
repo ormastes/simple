@@ -1,0 +1,33 @@
+# A refused writer must not leave a reader blocked on stdin, which shutdown would
+# then join. doc/08_tracking/bug/refused_spawn_ignored_by_remaining_callers_2026-12-22.md
+use std.spec.*
+use std.nogc_async_mut.concurrent.channel.{Channel, channel_new}
+use std.nogc_async_mut.concurrent.thread.{ThreadHandle, thread_spawn}
+use app.ui.ipc.async_handler.{start_ipc_threads}
+
+var spawn_calls: i64 = 0
+
+fn refuse(body: fn() -> i64) -> ThreadHandle:
+    spawn_calls = spawn_calls + 1
+    ThreadHandle(handle: 0, joined: false, tagged_result: false)
+
+fn refuse_second(body: fn() -> i64) -> ThreadHandle:
+    spawn_calls = spawn_calls + 1
+    if spawn_calls == 2:
+        return ThreadHandle(handle: 0, joined: false, tagged_result: false)
+    thread_spawn(body)
+
+describe "start_ipc_threads":
+    it "never starts the reader when the writer was refused":
+        spawn_calls = 0
+        val threads = start_ipc_threads(channel_new(), channel_new(), refuse)
+        expect(threads.is_none()).to_equal(true)
+        expect(spawn_calls).to_equal(1)
+
+    it "stops the writer when the reader was refused":
+        spawn_calls = 0
+        val render = channel_new()
+        val threads = start_ipc_threads(channel_new(), render, refuse_second)
+        expect(threads.is_none()).to_equal(true)
+        expect(spawn_calls).to_equal(2)
+        expect(render.is_closed()).to_equal(true)

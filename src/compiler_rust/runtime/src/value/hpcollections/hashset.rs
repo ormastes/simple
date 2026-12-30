@@ -37,10 +37,7 @@ pub extern "C" fn rt_hashset_new() -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeHashSet;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("hash set", layout) as *mut RuntimeHashSet;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::HashSet, size as u32);
         (*ptr).registry_id = registry_id;

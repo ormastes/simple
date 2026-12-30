@@ -16,6 +16,8 @@ use std.nogc_sync_mut.sosix.network.{
     sosix_tcp_bind_fd,
     sosix_tcp_close,
     sosix_tcp_connect,
+    sosix_tcp_connect_poll,
+    sosix_tcp_connect_start,
     sosix_tcp_connect_timeout,
     sosix_tcp_flush,
     sosix_tcp_listen,
@@ -33,18 +35,35 @@ use std.nogc_sync_mut.sosix.network.{
     sosix_tcp_write,
     sosix_tcp_write_text
 }
-fn tcp_packed_window(data: [u8], start: i64, end: i64) -> Result<[u8], IoError>:
-    # Plain element array: the hosted interpreter marshals generic [u8]
-    # arrays across rt_io_tcp_write, while runtime-packed byte buffers
-    # (rt_byte_array_new carriers) are not admitted by that boundary.
-    var result: [u8] = []
-    for index in start..end:
-        val byte = data[index]
-        val value = byte as i64
+# A word-backed [u8] can hold a value that is no byte. The compiled runtime
+# refuses it, the interpreter sends its low eight bits; so it is checked here.
+fn tcp_check_bytes(data: [u8]) -> Result<(), IoError>:
+    for b in data:
+        val value = b as i64
         if value < 0 or value > 255:
             return Err(IoError(kind: IoErrorKind.InvalidInput, message: "TCP byte value outside octet range", source: None))
-        result.push(byte)
-    Ok(result)
+    Ok(())
+
+# The runtime takes a packed and a word-backed [u8] alike, so nothing is copied
+# here: compiled code never gives such a copy back, and a long upload would
+# keep every byte it sent.
+fn tcp_send_all(fd: i64, data: [u8]) -> bool:
+    if data.len() == 0:
+        return true
+    var offset = unsafe(capabilities: [ffi]):
+        sosix_tcp_write(fd, data)
+    if offset <= 0 or offset > data.len():
+        return false
+    # Only after a partial send: bounded windows, never the whole remainder.
+    while offset < data.len():
+        val remaining = data.len() - offset
+        val count = if remaining > 8192: 8192 else: remaining
+        val written = unsafe(capabilities: [ffi]):
+            sosix_tcp_write(fd, data[offset:offset + count])
+        if written <= 0 or written > count:
+            return false
+        offset = offset + written
+    true
 
 # ============================================================================
 # TcpListener - TCP Server Socket
@@ -165,6 +184,12 @@ class TcpListener with Close:
 # TcpStream - TCP Connection
 # ============================================================================
 
+# The time a client has to send its whole request.
+val CLIENT_REQUEST_MS: i64 = 15000
+# The time for one write of an answer. The system takes more only when a third of what it
+# holds has gone out, so a slow client that reads all the time needs longer than 15 seconds.
+val CLIENT_WRITE_MS: i64 = 60000
+
 class TcpStream with Read, Write, Close:
     """Bidirectional TCP connection.
 
@@ -178,6 +203,8 @@ class TcpStream with Read, Write, Close:
     """
     fd: i64
     open: bool
+    # Epoch microseconds after which read/read_exact time out; 0 = none.
+    read_deadline_us: i64 = 0
 
     static fn from_accepted_fd(fd: i64) -> TcpStream:
         TcpStream(fd: fd, open: fd >= 0)
@@ -222,7 +249,58 @@ class TcpStream with Read, Write, Close:
             return Err(IoError(kind: IoErrorKind.TimedOut, message: "connect timed out: {addr}", source: None))
         Ok(TcpStream(fd: fd, open: true))
 
+    # @allow(primitive_api) reason: thin non-blocking TCP connect handle boundary matching connect_fd_timeout
+    pub static fn connect_start(addr: text) -> i64:
+        """Start a non-blocking TCP connect; returns fd >= 0 or -1 on immediate failure.
+
+        The returned descriptor is left in non-blocking mode (`O_NONBLOCK`).
+        Drive completion with `TcpStream.connect_poll(fd)` and close the fd on
+        failure, timeout, or cancellation."""
+        unsafe(capabilities: [ffi]):
+            sosix_tcp_connect_start(addr)
+
+    # @allow(primitive_api) reason: thin non-blocking TCP connect poll boundary matching probe_tcp_peer ABI
+    pub static fn connect_poll(fd: i64) -> i64:
+        """Poll a non-blocking TCP connect fd: 0=pending, 1=connected, -1=failed.
+
+        Never blocks and never closes the descriptor."""
+        unsafe(capabilities: [ffi]):
+            sosix_tcp_connect_poll(fd)
+
     # --- Read trait ---
+
+    me set_read_deadline(ms: i64):
+        """Bound all following read/read_exact calls together to `ms` from now.
+
+        A per-read timeout only limits the gap between bytes, so a dripping
+        peer never trips it. 0 clears the deadline; the socket then keeps the
+        last armed per-read timeout, so set that again if it matters.
+        """
+        if ms > 0:
+            val now_us = sosix_time_now_unix_micros()
+            val max_ms = (9223372036854775807 - now_us) / 1000
+            val clamped_ms = if ms > max_ms: max_ms else: ms
+            self.read_deadline_us = now_us + clamped_ms * 1000
+        else:
+            self.read_deadline_us = 0
+
+    me limit_client_time():
+        """For a server, before the first read of a connection:
+        CLIENT_REQUEST_MS and CLIENT_WRITE_MS."""
+        self.set_read_deadline(CLIENT_REQUEST_MS)
+        val _limited = self.set_write_timeout(Some(CLIENT_WRITE_MS))
+
+    me wait_for_messages():
+        """After an upgrade no request is awaited any more: the read limit ends."""
+        self.set_read_deadline(0)
+        val _unlimited = self.set_read_timeout(None)
+
+    fn read_deadline_armed() -> bool:
+        """Give the next read only the time left; false once none is."""
+        if self.read_deadline_us == 0:
+            return true
+        val remaining_ms = (self.read_deadline_us - sosix_time_now_unix_micros()) / 1000
+        remaining_ms > 0 and self.set_read_timeout_status(remaining_ms)
 
     pub fn read(size: i64) -> Result<[u8], IoError>:
         """Read up to size bytes from stream.
@@ -235,6 +313,10 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        if size < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "read size must be non-negative", source: None))
+        if not self.read_deadline_armed():
+            return Err(IoError(kind: IoErrorKind.TimedOut, message: "read deadline exceeded", source: None))
         val data = unsafe(capabilities: [ffi]):
             sosix_tcp_read(self.fd, size)
         if data == nil:
@@ -252,15 +334,21 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        if size < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "read_exact size must be non-negative", source: None))
         var buf: [u8] = []
         var remaining = size
         while remaining > 0:
+            if not self.read_deadline_armed():
+                return Err(IoError(kind: IoErrorKind.TimedOut, message: "read_exact deadline exceeded", source: None))
             val chunk = unsafe(capabilities: [ffi]):
                 sosix_tcp_read(self.fd, remaining)
             if chunk == nil:
                 return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "read_exact failed", source: None))
             if chunk!.len() == 0:
                 return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "read_exact: got {buf.len()} of {size} bytes", source: None))
+            if chunk!.len() > remaining:
+                return Err(IoError(kind: IoErrorKind.Other, message: "read_exact: provider exceeded requested byte count", source: None))
             for b in chunk!:
                 buf.push(b)
             remaining = remaining - chunk!.len()
@@ -344,6 +432,8 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        if max_bytes < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "read_line_bounded max_bytes must be non-negative", source: None))
         var buf: [u8] = []
         while true:
             val chunk = unsafe(capabilities: [ffi]):
@@ -380,6 +470,8 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        if max_bytes < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "read_line_until max_bytes must be non-negative", source: None))
         var buf: [u8] = []
         while true:
             val remaining_ms = (deadline_us - sosix_time_now_unix_micros()) / 1000
@@ -425,11 +517,9 @@ class TcpStream with Read, Write, Close:
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
         if data.len() == 0: return Ok(0)
-        # [u8] may be generic word storage. Retain an actual packed carrier
-        # for this one synchronous call; preserve partial-write semantics.
-        val packed = tcp_packed_window(data, 0, data.len())?
+        tcp_check_bytes(data)?
         val written = unsafe(capabilities: [ffi]):
-            sosix_tcp_write(self.fd, packed)
+            sosix_tcp_write(self.fd, data)
         if written < 0 or written > data.len():
             return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "write failed", source: None))
         Ok(written)
@@ -445,19 +535,9 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
-        var offset = 0
-        while offset < data.len():
-            # Bounded packed windows: generic [u8] has word-backed storage.
-            # No raw pointer/view API exists here; partial progress repacks at
-            # most 8192 bytes, never the whole remaining payload.
-            val remaining = data.len() - offset
-            val count = if remaining > 8192: 8192 else: remaining
-            val window = tcp_packed_window(data, offset, offset + count)?
-            val written = unsafe(capabilities: [ffi]):
-                sosix_tcp_write(self.fd, window)
-            if written <= 0 or written > count:
-                return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "write_all failed", source: None))
-            offset = offset + written
+        tcp_check_bytes(data)?
+        if not tcp_send_all(self.fd, data):
+            return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "write_all failed", source: None))
         Ok(())
 
     pub fn write_text(s: text) -> Result<(), IoError>:
@@ -541,9 +621,11 @@ class TcpStream with Read, Write, Close:
         """
         val addr = unsafe(capabilities: [ffi]):
             sosix_tcp_peer_addr(self.fd)
-        if addr == nil:
-            return Err(IoError(kind: IoErrorKind.Other, message: "peer_addr failed", source: None))
-        Ok(addr)
+        # Bind the payload explicitly, as local_addr() below: `Ok(addr)` kept
+        # the Some box, so remote_addr read "Option::Some(127.0.0.1:N)".
+        if val peer = addr:
+            return Ok(peer)
+        Err(IoError(kind: IoErrorKind.Other, message: "peer_addr failed", source: None))
 
     pub fn local_addr() -> Result<text, IoError>:
         """Get local address.
@@ -592,7 +674,8 @@ class TcpStream with Read, Write, Close:
         Returns:
             Result or error
         """
-        val raw_ms = if ms.?: ms.unwrap() else: -1
+        # Not `ms.?`: compiled code reads a present 3 as absent.
+        val raw_ms = if ms.is_some(): ms.unwrap() else: -1
         val ok = unsafe(capabilities: [ffi]):
             sosix_tcp_set_read_timeout(self.fd, raw_ms)
         if not ok:
@@ -622,7 +705,8 @@ class TcpStream with Read, Write, Close:
         Returns:
             Result or error
         """
-        val raw_ms = if ms.?: ms.unwrap() else: -1
+        # Not `ms.?`: compiled code reads a present 3 as absent.
+        val raw_ms = if ms.is_some(): ms.unwrap() else: -1
         val ok = unsafe(capabilities: [ffi]):
             sosix_tcp_set_write_timeout(self.fd, raw_ms)
         if not ok:
@@ -656,7 +740,8 @@ fn tcp_backend_bind(addr: text) -> i64:
     unsafe(capabilities: [ffi]):
         sosix_tcp_bind(addr)
 
-fn tcp_backend_socket_create(family: i64) -> i64:
+@allow(primitive_api)  # raw socket family and descriptor matching tcp_backend_accept
+pub fn tcp_backend_socket_create(family: i64) -> i64:
     """Create a raw TCP socket (not yet bound).
 
     Args:
@@ -668,7 +753,8 @@ fn tcp_backend_socket_create(family: i64) -> i64:
     unsafe(capabilities: [ffi]):
         sosix_tcp_socket_create(family)
 
-fn tcp_backend_bind_fd(fd: i64, addr: text) -> bool:
+@allow(primitive_api)  # raw descriptor matching tcp_backend_accept
+pub fn tcp_backend_bind_fd(fd: i64, addr: text) -> bool:
     """Bind a pre-created socket to an address.
 
     Args:
@@ -681,7 +767,8 @@ fn tcp_backend_bind_fd(fd: i64, addr: text) -> bool:
     unsafe(capabilities: [ffi]):
         sosix_tcp_bind_fd(fd, addr)
 
-fn tcp_backend_listen(fd: i64, backlog: i64) -> bool:
+@allow(primitive_api)  # raw descriptor and backlog matching tcp_backend_accept
+pub fn tcp_backend_listen(fd: i64, backlog: i64) -> bool:
     """Start listening on a bound socket.
 
     Args:
@@ -731,6 +818,13 @@ fn tcp_backend_bind_with_reuseport(addr: text) -> i64:
         return -1
     fd
 
+# The next waiting connection, or -1 at once when nobody waits. The listener is
+# made non-blocking here every time: an accept with a time limit can set it back.
+@allow(primitive_api)  # same raw descriptor as the other tcp_backend functions
+pub fn tcp_backend_accept(fd: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        if sosix_tcp_set_nonblocking(fd, true): sosix_tcp_accept(fd) else: -1
+
 fn tcp_backend_close(fd: i64) -> bool:
     unsafe(capabilities: [ffi]):
         sosix_tcp_close(fd)
@@ -743,7 +837,8 @@ fn tcp_backend_set_reuseport(fd: i64, enabled: bool) -> bool:
     unsafe(capabilities: [ffi]):
         sosix_tcp_set_reuseport(fd, enabled)
 
-fn tcp_backend_set_reuseaddr(fd: i64, enabled: bool) -> bool:
+@allow(primitive_api)  # raw descriptor matching tcp_backend_accept
+pub fn tcp_backend_set_reuseaddr(fd: i64, enabled: bool) -> bool:
     unsafe(capabilities: [ffi]):
         sosix_tcp_set_reuseaddr(fd, enabled)
 
@@ -754,6 +849,11 @@ fn tcp_backend_set_nodelay(fd: i64, enabled: bool) -> bool:
 fn tcp_backend_local_addr(fd: i64) -> text?:
     unsafe(capabilities: [ffi]):
         sosix_tcp_local_addr(fd)
+
+@allow(primitive_api)  # same raw descriptor as the other tcp_backend functions
+pub fn tcp_backend_peer_addr(fd: i64) -> text?:
+    unsafe(capabilities: [ffi]):
+        sosix_tcp_peer_addr(fd)
 
 export use std.nogc_sync_mut.io.tcp_socket.{TcpSocket, tcp_socket_create_resource}
 
@@ -776,18 +876,7 @@ fn tcp_fd_write_text(fd: i64, data: text) -> bool:
     val bytes = match io_external_bytes(external):
         case Ok(value): value
         case Err(_): return false
-    var offset = 0
-    while offset < bytes.len():
-        val remaining = bytes.len() - offset
-        val count = if remaining > 8192: 8192 else: remaining
-        val window = match tcp_packed_window(bytes, offset, offset + count):
-            case Ok(value): value
-            case Err(_): return false
-        val written = unsafe(capabilities: [ffi]):
-            sosix_tcp_write(fd, window)
-        if written <= 0 or written > count: return false
-        offset = offset + written
-    true
+    tcp_send_all(fd, bytes)
 
 fn tcp_fd_read_line_or_empty(fd: i64) -> text:
     if fd < 0: return ""

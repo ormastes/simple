@@ -1,0 +1,82 @@
+# @cover src/compiler/80.driver/driver_aot_optional_packaging_v1.spl
+# @req REQ-TODO-731
+"""
+Regression and prevention tests for TODO #731 (native entry-object publication):
+- `native_output_intent_decode_v1` admits `entry` and rejects invalid strings
+- `driver_aot_emit_entry_object_v1` fails closed on invalid membership shapes
+- `driver_native_entry_object_copy_v1` fails closed on relative and absolute output
+  paths when roots are missing, capsule identity is absent, or size bounds fail
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write_exact}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.native_output_intent.{NativeOutputIntentV1, native_output_intent_decode_v1}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_types.{CompileContext, CompileResult}
+use compiler.driver.driver_aot_optional_packaging_v1.{
+    driver_aot_emit_entry_object_v1,
+    driver_native_entry_object_copy_v1
+}
+
+describe "entry-object publication paths and membership guards (todo:731)":
+    it "decodes entry-object intent strictly and rejects unknown modes":
+        val entry_intent = native_output_intent_decode_v1("entry")
+        expect(entry_intent.is_ok()).to_equal(true)
+        expect(entry_intent.unwrap() == NativeOutputIntentV1.EntryObject).to_equal(true)
+        expect(native_output_intent_decode_v1("").unwrap() == NativeOutputIntentV1.Executable).to_equal(true)
+        expect(native_output_intent_decode_v1("bogus-intent").is_err()).to_equal(true)
+
+    it "refuses entry-object emission when exact membership invariants fail":
+        val ctx = CompileContext.create(driver_core_compile_options_default())
+        val r_group = driver_aot_emit_entry_object_v1(
+            ctx, "/tmp/unused_group.o", [], [], true, 1, "/tmp/src.o", "cap-1", sha256_text("abcd"), 4)
+        val r_count = driver_aot_emit_entry_object_v1(
+            ctx, "/tmp/unused_count.o", [], [], false, 2, "/tmp/src.o", "cap-1", sha256_text("abcd"), 4)
+        val r_path = driver_aot_emit_entry_object_v1(
+            ctx, "/tmp/unused_path.o", [], [], false, 1, "", "cap-1", sha256_text("abcd"), 4)
+        val r_cap = driver_aot_emit_entry_object_v1(
+            ctx, "/tmp/unused_cap.o", [], [], false, 1, "/tmp/src.o", "", sha256_text("abcd"), 4)
+
+        for res in [r_group, r_count, r_path, r_cap]:
+            match res:
+                case CompileResult.CodegenError(msg):
+                    expect(msg).to_contain("entry-object exact publication membership unavailable")
+                case _:
+                    fail("expected CodegenError for invalid entry-object membership")
+
+    it "fails closed on missing roots, empty capsule, and invalid sizes for relative and absolute outputs":
+        val root = secure_temp_dir_raw(get_temp_dir(), "eo-paths-").replace("\\", "/")
+        val src = root + "/entry.o"
+        val digest = sha256_text("abcd")
+        expect(file_write_exact(src, "abcd")).to_equal(true)
+
+        val missing_src_root = driver_native_entry_object_copy_v1(
+            root + "/no-such-dir/entry.o", root + "/abs.o", digest, 4, "cap-1")
+        val missing_dst_abs = driver_native_entry_object_copy_v1(
+            src, root + "/no-such-dst/abs.o", digest, 4, "cap-1")
+        val missing_dst_rel = driver_native_entry_object_copy_v1(
+            src, "no_such_rel_dir_731/entry.o", digest, 4, "cap-1")
+        val too_small = driver_native_entry_object_copy_v1(
+            src, root + "/small.o", digest, 3, "cap-1")
+        val too_large = driver_native_entry_object_copy_v1(
+            src, root + "/large.o", digest, 67108865, "cap-1")
+        val no_capsule = driver_native_entry_object_copy_v1(
+            src, root + "/nocap.o", digest, 4, "")
+
+        val has_any_output = file_exists(root + "/abs.o") or
+            file_exists(root + "/small.o") or
+            file_exists(root + "/large.o") or
+            file_exists(root + "/nocap.o")
+        val _cleanup = dir_remove_all(root)
+
+        expect(missing_src_root.unwrap_err()).to_equal("entry-object-source-root-unavailable")
+        expect(missing_dst_abs.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(missing_dst_rel.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(too_small.unwrap_err()).to_equal("entry-object-source-size-differs")
+        expect(too_large.unwrap_err()).to_equal("entry-object-source-size-differs")
+        expect(no_capsule.unwrap_err()).to_equal("entry-object-original-capsule-unavailable")
+        expect(has_any_output).to_equal(false)

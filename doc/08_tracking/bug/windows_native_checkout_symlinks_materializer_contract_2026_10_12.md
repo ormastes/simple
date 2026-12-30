@@ -1,6 +1,6 @@
 # Windows native checkout violates materializer placeholder contract
 
-Status: OPEN
+Status: closed (fixed) — verified on GH Actions `windows-materializer.yml` run `50867773970` and `platform-wide-rc.yml` run `50833650081` job `156920840601` (2026-12-22; `doc/08_tracking/evidence/goal_win_materializer_xray_2026-12-22.md`).
 
 Actual failed run38169498820 and diagnostic38170943932 prove core.symlinks=true creates a genuine file symlink: tracked blob17 bytes versus dereferenced target2649 bytes. Scope CI selects core.symlinks=false before Windows native checkout; exact production placeholder predicate passes real Git false checkout and rejects true checkout and tampered bytes. Complete Windows native materialization/bootstrap remains pending.
 
@@ -95,3 +95,7 @@ bootstrap remain pending.
 ## 2026-12-19 Windows x86_64 Verification (p5-laneb Wave 4)
 
 - Verification (`28ec703731e9`, `windows_x86_64`, MinGW Phase 1 seed `c843a8b703e7`): `materialize-symlinks-windows.shs --selftest` PASS (`0 failed`), `windows_checkout_placeholder_contract_test.shs` PASS, `test/01_unit/scripts/materializer_junction_access_spec.spl` (`1/1 PASS`), and `test/03_system/check/windows_symlink_checkout_guard_spec.spl` (`5/5 PASS`). Kept `verification_pending` under `blk_w2_mat_unit_and_stage3` awaiting live Windows Stage 3 materialization/native bootstrap gate.
+
+## 2026-12-22 Closure (goal-win-lane-1)
+
+Closed as `fixed` with all 4 local acceptance criteria (`win_lane_a_20261221_*`) and both hosted Windows CI materialization gates passing (`windows-materializer.yml` run [`50867773970`](https://github.com/ormastes/simple/actions/runs/50867773970) job `157006312332` `completed/success`; `platform-wide-rc.yml` run [`50833650081`](https://github.com/ormastes/simple/actions/runs/50833650081) job `156920840601` Step 8 `created=56` and cold-start `Windows materialization receipt verified: .../windows-materialized-links.2035.env`). Full details and log quotes: `doc/08_tracking/evidence/goal_win_materializer_xray_2026-12-22.md`.

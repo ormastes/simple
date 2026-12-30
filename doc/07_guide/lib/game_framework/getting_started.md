@@ -1,7 +1,7 @@
 # Simple Game Framework — Author Getting Started Guide
 
 **SDK Packages:** `std.game`, `std.game2d`, `std.game3d`, `std.game_net`  
-**First-Party Examples:** [Coin Garden (2D)](../../../examples/11_advanced/game2d/coin_garden/src/main.spl) · [Sky Steps (3D)](../../../examples/11_advanced/game3d/sky_steps/src/main.spl)
+**First-Party Examples:** [Coin Garden (2D)](../../../../examples/11_advanced/game2d/coin_garden/src/main.spl) · [Sky Steps (3D)](../../../../examples/11_advanced/game3d/sky_steps/src/main.spl)
 
 ---
 
@@ -25,6 +25,22 @@ For headless automated smoke runs of a starter `src/main.spl`, set:
 SIMPLE_GAME_HEADLESS=1 SIMPLE_GAME_MAX_FRAMES=5 simple run src/main.spl
 ```
 
+How a run of `Game2D` or `Game3D` ends:
+
+| Start | Window | Ends |
+|---|---|---|
+| `run()` with no limit, or `run_with_mode(profile, GameRunMode.Interactive)` | required; error `GAME-WINDOW-001` if it cannot open | window close, `request_quit()`, or the shell `Quit` command |
+| `run_with_mode(profile, GameRunMode.Headless(frames, watchdog_ms))` | never opened | after `frames`, or error `GAME-RUN-002` when the watchdog time has passed |
+| `SIMPLE_GAME_HEADLESS=1` | never opened | after `SIMPLE_GAME_MAX_FRAMES` frames, or one frame if unset; watchdog of 10 minutes |
+| `SIMPLE_GAME_MAX_FRAMES=n` alone, or `run_with_profile(profile, n)` | opened if `DISPLAY` or `WAYLAND_DISPLAY` is set, else offscreen | after `n` frames or window close |
+
+The watchdog is checked between frames. It cannot stop a callback that never returns.
+
+In a windowed run, game callbacks can read `game.input` (`TickInput`): the keys and mouse buttons
+held, pressed and released in the current tick, and the pointer position in viewport pixels.
+A press or release appears in one tick only. Losing window focus releases everything held.
+The mouse wheel is not reported, and the window provider sends no key code for Shift.
+
 ---
 
 ## 2. Shared Author Contracts (`std.game`)
@@ -39,7 +55,8 @@ All gameplay rules use pure-Simple typed wrappers in `std.game`:
 
 ## 3. Writing a 2D Course (`std.game2d`)
 
-Look at `examples/11_advanced/game2d/coin_garden/src/main.spl`:
+`simple game new --template platformer-2d` writes this starter code to `src/main.spl`. The part that
+opens and runs the game is left out here:
 
 ```simple
 use std.game.{GameError, Player, Pickup, Checkpoint, Goal}
@@ -56,6 +73,12 @@ fn finish_course(player: Player, goal: Goal):
     if player.score.value() >= 3:
         player.finish(goal)
 ```
+
+The `src/main.spl` of the Coin Garden and Sky Steps examples is not this starter code. It starts the title
+games Terrace Sluice and Gale Gantry (`src/app/game_suite/`), which add menus, restart and quit. Known limits:
+- The menus are not drawn. The focused button is named in the window header.
+- In a window the menus take keyboard input only.
+- The lift and the cargo do not move the platforms the player stands on, and the valve is not needed to finish.
 
 For custom canvas rendering:
 - Load real decoded PNG/JPEG/WebP/PPM images with `Image.load(path)` and draw rotated sprites with `canvas.draw_transformed(img, Transform2D(...))`.

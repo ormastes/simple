@@ -12,7 +12,7 @@ sub bytes {
     local $/; return <$file>;
 }
 sub verified_product_scv_members {
-    my ($overlay) = @_;
+    my ($overlay, $overlay_head) = @_;
     my $base = "$overlay/build/scv";
     for my $dir ("$overlay/build", $base, "$base/snapshots", "$base/receipts") {
         -d $dir && !-l $dir or die "SCV directory missing or linked\n";
@@ -69,7 +69,7 @@ sub verified_product_scv_members {
         $allowed{"$relative/SCV_COMPILE_INVENTORY"} = 1;
         $allowed{$receipt} = 1;
     }
-    admit_auxiliary($overlay, \%allowed, \%chunk_sizes);
+    admit_auxiliary($overlay, \%allowed, \%chunk_sizes, $overlay_head);
     return \%allowed;
 }
 
@@ -90,7 +90,9 @@ sub source_path {
         or die "unsafe SCV source identity\n";
 }
 sub admit_auxiliary {
-    my ($overlay, $allowed, $chunks) = @_;
+    my ($overlay, $allowed, $chunks, $overlay_head) = @_;
+    defined($overlay_head) && $overlay_head =~ /\A[0-9a-f]{40}\z/
+        or die "SCV verification requires the selected overlay Git HEAD\n";
     my $base = "$overlay/build/scv";
     for my $name (names("$base/objects/chunks")) {
         $name =~ /\A(sha256_[0-9a-f]{64})\.blob\z/ or die "invalid SCV chunk name\n";
@@ -138,12 +140,21 @@ sub admit_auxiliary {
         shift(@rows) eq 'simple-compile-untracked-membership-v1' or die "SCV membership schema differs\n";
         shift(@rows) eq 'count=' . scalar(@rows) or die "SCV membership count differs\n";
         my %seen;
+        my (@src, @test);
         for my $path (@rows) {
             source_path($path);
             !$seen{$path}++ && -f "$overlay/$path" && !-l "$overlay/$path"
                 or die "duplicate or unavailable SCV membership\n";
+            if (index($path, 'src/') == 0) { push @src, $path; }
+            else { push @test, $path; }
         }
-        $memberships{$sha} = 1;
+        # Match the compiler's stored order and LF-joined family paths.
+        # Product membership currently permits just src/ and test/.
+        $memberships{$sha} = {
+            untracked_src_digest => sha256_hex(join("\n", @src)),
+            untracked_test_digest => sha256_hex(join("\n", @test)),
+            untracked_examples_tooling_digest => sha256_hex(''),
+        };
         $allowed->{$relative} = 1;
     }
     # Dirty-tracked sidecar, one per inventory digest. It names tracked paths
@@ -186,11 +197,24 @@ sub admit_auxiliary {
             $cursor{git_head} =~ /\A[0-9a-f]{40}\z/ && $cursor{filesystem_rows} =~ /\A[0-9]+\z/ &&
                 $cursor{inventory_digest} eq $sha && $cursor{inventory_generation} eq $generations{$sha}
                 or die "SCV cursor identity differs\n";
+            $cursor{git_head} eq $overlay_head
+                or die "SCV cursor Git HEAD differs from selected overlay\n";
             for my $key (grep { /_digest\z/ } @keys) {
                 $cursor{$key} =~ /\A[0-9a-f]{64}\z/ or die "invalid SCV cursor digest\n";
             }
-            $v < 3 || $memberships{$cursor{untracked_membership_digest}}
-                or die "SCV cursor membership unavailable\n";
+            # Product overlays do not retain the root .scv filesystem journal.
+            $cursor{filesystem_rows} eq '0' or die "SCV cursor names unretained filesystem journal rows\n";
+            $cursor{filesystem_digest} eq sha256_hex('') or die "SCV empty filesystem journal digest differs\n";
+            if ($v >= 3) {
+                my $membership = $memberships{$cursor{untracked_membership_digest}}
+                    or die "SCV cursor membership unavailable\n";
+                my @families = qw(untracked_src_digest untracked_test_digest);
+                push @families, 'untracked_examples_tooling_digest' if $v >= 4;
+                for my $key (@families) {
+                    $cursor{$key} eq $membership->{$key}
+                        or die "SCV cursor membership projection differs: $key\n";
+                }
+            }
         }
         $allowed->{$current} = 1;
     } elsif (keys %generations) { die "source inventory CURRENT missing\n"; }

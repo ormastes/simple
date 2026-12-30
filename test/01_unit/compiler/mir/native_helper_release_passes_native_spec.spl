@@ -1,0 +1,42 @@
+# @req REQ-SSPEC-COMPILER
+"""
+The native spec helpers lower a program with the frees of a real AOT LLVM build.
+
+They used to leave out the release passes, so no native spec could show a free
+that comes too early. The helpers take the passes from the driver, and their
+programs overwrite freed memory.
+Row: native_spec_helper_lowers_without_release_passes_2026-12-26.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.driver_core_types.{CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val EXPECTED = "2 1 item2:2 item3:3 item1\n"
+
+fn frees_in(name: text) -> i64:
+    file_read("build/test/native_program_run/" + name + "/main0.ll").split("call void @rt_free(").len() - 1
+
+describe "release passes of the native spec helpers":
+    it "come from the driver: on for AOT LLVM, off for JIT":
+        var options = native_program_options()
+        val aot = driver_mir_release_passes(options)
+        expect(aot.param_struct_copies).to_equal(true)
+        expect(aot.returned_structs).to_equal(true)
+        expect(aot.literal_object_locals).to_equal(false)
+        options.mode = CompileMode.Jit
+        val jit = driver_mir_release_passes(options)
+        expect(jit.param_struct_copies).to_equal(false)
+        expect(jit.returned_structs).to_equal(false)
+    if host_os() == "linux":
+        it "free records in a program of one module":
+            val source = file_read("test/fixtures/compiler/native_release_passes/records.spl")
+            expect(native_program_output(source, "release_passes_one")).to_equal(EXPECTED)
+            expect(frees_in("release_passes_one")).to_be_greater_than(0)
+        it "free records in a program of several modules":
+            val source = file_read("test/fixtures/compiler/native_release_passes/records.spl")
+            expect(native_modules_output(["records"], [source], "release_passes_modules")).to_equal(EXPECTED)
+            expect(frees_in("release_passes_modules")).to_be_greater_than(0)

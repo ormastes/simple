@@ -1,0 +1,150 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native unwrap of optional generic structs preserves concrete type arguments
+
+Reproducer and prevention spec for:
+`native_unwrap_of_optional_generic_struct_forgets_type_2026-12-24`
+
+Verifies MIR lowering and LLVM IR generation for:
+1. `opt().unwrap().item.size`, bound `o.unwrap().item.size`, `o.expect("m").item.size`,
+   `o!.item.size`, `opt()!.item.size`, and `o.unwrap_or(...).item.size` on `Box<Stat>?`.
+2. Two-field structs (`pad`, `item` and `pad0`, `size`) confirming exact `GetField`
+   indices `[1, 1]` rather than falling back to field 0.
+3. Nested generic struct `Box<Box<Stat>>?`, double optional `Box<Stat>??`, and
+   unannotated `val o = Some(Box(pad: 99, item: Stat(pad0: 88, size: 7)))`.
+4. Exact reproducer fixture `test/fixtures/repro/vpclean_r2d/unwrap_optional_generic_struct.spl`.
+5. Negative control: reading `.size` on an erased generic `Box<T>?` inside `fn f<T>`
+   still fails closed with `field 'size' on erased generic value 'T'`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+struct UnwrapAudit:
+    parse_error: text
+    hir_errors: i64
+    mir_errors: [text]
+    llvm_errors: i64
+    get_fields: [i64]
+    llvm_ir: text
+
+fn lower_and_audit(src: text, mod_name: text, target_fn: text) -> UnwrapAudit:
+    val file = "testdata/" + mod_name + ".spl"
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return UnwrapAudit(
+            parse_error: parser_get_errors().join("; "),
+            hir_errors: 0,
+            mir_errors: [],
+            llvm_errors: 0,
+            get_fields: [],
+            llvm_ir: ""
+        )
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = mir_lowering.lower_module(hir)
+    var mir_errs: [text] = []
+    for e in mir_lowering.errors:
+        mir_errs = mir_errs.push(e.message)
+    var get_fields: [i64] = []
+    for func in mir.functions.values():
+        if func.name == target_fn or func.name.ends_with("." + target_fn):
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.GetField(_, _, idx):
+                            get_fields = get_fields.push(idx)
+                        case _: ()
+    var llvm = MirToLlvm.create(mod_name, CodegenTarget.X86_64, None)
+    val ir = llvm.translate_module(mir)
+    UnwrapAudit(
+        parse_error: "",
+        hir_errors: hir_lowering.errors.len(),
+        mir_errors: mir_errs,
+        llvm_errors: llvm.codegen_errors.len(),
+        get_fields: get_fields,
+        llvm_ir: ir
+    )
+
+val BOX_PRELUDE = "struct Stat:\n    pad0: i64\n    size: i64\n\nstruct Box<T>:\n    pad: i64\n    item: T\n\nfn opt() -> Box<Stat>?:\n    Some(Box(pad: 99, item: Stat(pad0: 88, size: 7)))\n\n"
+
+describe "optional generic struct unwrap preserves concrete type arguments":
+    it "preserves Box<Stat> across opt().unwrap().item.size with exact field indices":
+        val a = lower_and_audit(BOX_PRELUDE + "fn f() -> i64:\n    opt().unwrap().item.size\n", "opt_gen_call_unwrap", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(a.get_fields).to_equal([1, 1])
+
+    it "preserves Box<Stat> across bound o.unwrap().item.size and o.expect(...).item.size":
+        val a = lower_and_audit(BOX_PRELUDE + "fn f() -> i64:\n    val o = opt()\n    o.unwrap().item.size + o.expect(\"missing\").item.size\n", "opt_gen_bound_unwrap_expect", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(a.get_fields).to_equal([1, 1, 1, 1])
+
+    it "preserves Box<Stat> across o!.item.size, opt()!.item.size, and o.unwrap_or(...).item.size":
+        val src = BOX_PRELUDE + "fn f() -> i64:\n    val o = opt()\n    val a = o!.item.size\n    val b = opt()!.item.size\n    val c = o.unwrap_or(Box(pad: 0, item: Stat(pad0: 0, size: 1))).item.size\n    a + b + c\n"
+        val a = lower_and_audit(src, "opt_gen_bang_unwrap_or", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(a.get_fields).to_equal([1, 1, 1, 1, 1, 1])
+
+    it "preserves nested Box<Box<Stat>>? and double optional Option<Box<Stat>?> across unwrap":
+        val src = BOX_PRELUDE + "fn opt2() -> Box<Box<Stat>>?:\n    Some(Box(pad: 1, item: Box(pad: 2, item: Stat(pad0: 3, size: 7))))\nfn opt_opt() -> Option<Box<Stat>?>:\n    Some(opt())\nfn f() -> i64:\n    opt2().unwrap().item.item.size + opt_opt().unwrap().unwrap().item.size\n"
+        val a = lower_and_audit(src, "opt_gen_nested", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(a.get_fields).to_equal([1, 1, 1, 1, 1])
+
+    it "preserves generic struct field indices on unannotated Some(Box(...)) unwrap and bang":
+        val src = BOX_PRELUDE + "fn f() -> i64:\n    val o = Some(Box(pad: 99, item: Stat(pad0: 88, size: 7)))\n    o.unwrap().item.size + o!.item.size\n"
+        val a = lower_and_audit(src, "opt_gen_inferred_some", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(a.get_fields).to_equal([1, 1, 1, 1])
+
+    it "lowers the exact vpclean_r2d repro fixture cleanly through MIR and LLVM IR":
+        val src = file_read("test/fixtures/repro/vpclean_r2d/unwrap_optional_generic_struct.spl")
+        val a = lower_and_audit(src, "unwrap_optional_generic_struct_fixture", "main")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(a.llvm_ir).to_contain("define ")
+
+    it "still refuses erased generic field access inside a generic function (negative control)":
+        val src = BOX_PRELUDE + "fn f<T>(o: Box<T>?) -> i64:\n    o.unwrap().item.size\n"
+        val a = lower_and_audit(src, "opt_gen_neg_erased", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_be_greater_than(0)
+        expect(a.mir_errors[0]).to_contain("erased generic value 'T'")

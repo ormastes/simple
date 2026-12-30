@@ -68,6 +68,11 @@ struct HirModule:
     # empty, the layout stays with the declaring module. Never part of
     # `structs`: MIR treats `structs` as this module's own declarations.
     imported_layouts: Dict<SymbolId, HirStruct> = {}
+    # The modules that the `use` lines name, as import resolution found them:
+    # the module-level lines, then those inside functions, in source order.
+    # Only module_initialization_order.spl reads it. A `use` inside a function
+    # is not in `imports`.
+    initialization_imports: [text] = []
 
 struct HirExtendEnum:
     """One `complete:`/`dyn:` section of an `extend <Enum>:` declaration."""
@@ -155,25 +160,27 @@ val BUILTIN_METHOD_STR_STARTS_WITH = 5
 # Assigned by HIR only after lexical lookup misses a builtin constructor.
 pub val BUILTIN_METHOD_RESULT_OK = 6
 pub val BUILTIN_METHOD_RESULT_ERR = 7
+pub val BUILTIN_METHOD_OPTION_SOME = 8
+pub val BUILTIN_METHOD_OPTION_NONE = 9
 
 fn hir_builtin_method_tag(qualified_name: text) -> i64:
     # This classifier runs while building the compiler itself. Keep it wholly
     # scalar: staged text equality would admit a frozen Rust runtime CGU and a
     # second LLVM option registry into the successor.
-    val name_len = qualified_name.len()
+    val name_len = qualified_name.byte_len()
     if name_len < 7:
         return BUILTIN_METHOD_NONE
-    if char_code(qualified_name[0]) != 115 or char_code(qualified_name[1]) != 116 or char_code(qualified_name[2]) != 114 or char_code(qualified_name[3]) != 46:
+    if qualified_name.byte_at(0) != 115 or qualified_name.byte_at(1) != 116 or qualified_name.byte_at(2) != 114 or qualified_name.byte_at(3) != 46:
         return BUILTIN_METHOD_NONE
-    if name_len == 7 and char_code(qualified_name[4]) == 108 and char_code(qualified_name[5]) == 101 and char_code(qualified_name[6]) == 110:
+    if name_len == 7 and qualified_name.byte_at(4) == 108 and qualified_name.byte_at(5) == 101 and qualified_name.byte_at(6) == 110:
         return BUILTIN_METHOD_STR_LEN
-    if name_len == 9 and char_code(qualified_name[4]) == 115 and char_code(qualified_name[5]) == 116 and char_code(qualified_name[6]) == 114 and char_code(qualified_name[7]) == 105 and char_code(qualified_name[8]) == 112:
+    if name_len == 9 and qualified_name.byte_at(4) == 115 and qualified_name.byte_at(5) == 116 and qualified_name.byte_at(6) == 114 and qualified_name.byte_at(7) == 105 and qualified_name.byte_at(8) == 112:
         return BUILTIN_METHOD_STR_STRIP
-    if name_len == 9 and char_code(qualified_name[4]) == 108 and char_code(qualified_name[5]) == 105 and char_code(qualified_name[6]) == 110 and char_code(qualified_name[7]) == 101 and char_code(qualified_name[8]) == 115:
+    if name_len == 9 and qualified_name.byte_at(4) == 108 and qualified_name.byte_at(5) == 105 and qualified_name.byte_at(6) == 110 and qualified_name.byte_at(7) == 101 and qualified_name.byte_at(8) == 115:
         return BUILTIN_METHOD_STR_LINES
-    if name_len == 12 and char_code(qualified_name[4]) == 99 and char_code(qualified_name[5]) == 111 and char_code(qualified_name[6]) == 110 and char_code(qualified_name[7]) == 116 and char_code(qualified_name[8]) == 97 and char_code(qualified_name[9]) == 105 and char_code(qualified_name[10]) == 110 and char_code(qualified_name[11]) == 115:
+    if name_len == 12 and qualified_name.byte_at(4) == 99 and qualified_name.byte_at(5) == 111 and qualified_name.byte_at(6) == 110 and qualified_name.byte_at(7) == 116 and qualified_name.byte_at(8) == 97 and qualified_name.byte_at(9) == 105 and qualified_name.byte_at(10) == 110 and qualified_name.byte_at(11) == 115:
         return BUILTIN_METHOD_STR_CONTAINS
-    if name_len == 15 and char_code(qualified_name[4]) == 115 and char_code(qualified_name[5]) == 116 and char_code(qualified_name[6]) == 97 and char_code(qualified_name[7]) == 114 and char_code(qualified_name[8]) == 116 and char_code(qualified_name[9]) == 115 and char_code(qualified_name[10]) == 95 and char_code(qualified_name[11]) == 119 and char_code(qualified_name[12]) == 105 and char_code(qualified_name[13]) == 116 and char_code(qualified_name[14]) == 104:
+    if name_len == 15 and qualified_name.byte_at(4) == 115 and qualified_name.byte_at(5) == 116 and qualified_name.byte_at(6) == 97 and qualified_name.byte_at(7) == 114 and qualified_name.byte_at(8) == 116 and qualified_name.byte_at(9) == 115 and qualified_name.byte_at(10) == 95 and qualified_name.byte_at(11) == 119 and qualified_name.byte_at(12) == 105 and qualified_name.byte_at(13) == 116 and qualified_name.byte_at(14) == 104:
         return BUILTIN_METHOD_STR_STARTS_WITH
     BUILTIN_METHOD_NONE
 
@@ -904,10 +911,7 @@ impl DimExpr:
         DimExpr(kind: DimExprKind.Named(name, None, None), span: span)
 
     static fn named_range(name: text, lo: i64, hi: i64, span: Span) -> DimExpr:
-        # Give scalar Option payloads their declared type before the enum call.
-        val lower_bound: i64? = Some(lo)
-        val upper_bound: i64? = Some(hi)
-        DimExpr(kind: DimExprKind.Named(name, lower_bound, upper_bound), span: span)
+        DimExpr(kind: DimExprKind.Named(name, Some(lo), Some(hi)), span: span)
 
     static fn var(id: i64, span: Span) -> DimExpr:
         DimExpr(kind: DimExprKind.Var(id), span: span)
@@ -1036,7 +1040,7 @@ export DeviceType, MemorySpace, LayerType, ParamShape
 # ============================================================================
 
 @unsafe(reason: "raw enum discriminant probe; -1 is the not-an-enum sentinel", capabilities: [ffi])
-extern fn rt_enum_discriminant(value: HirTypeKind) -> i64
+extern fn rt_enum_discriminant<T>(value: T) -> i64
 
 # Payload of an `Optional` whose inner type is a CONTAINER (Dict/Array/Slice),
 # else nil.

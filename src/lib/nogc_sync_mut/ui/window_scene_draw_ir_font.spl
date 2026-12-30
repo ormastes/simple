@@ -10,17 +10,26 @@ use std.common.ui.widget_draw_ir.{WidgetTextMetrics}
 use std.common.ui.window_scene.{SharedWmScene, WmContentFrame}
 use std.common.ui.window_scene_draw_ir.{
     shared_wm_scene_draw_ir_composition_with_metrics,
-    shared_wm_scene_draw_ir_composition_with_content_and_metrics
+    shared_wm_scene_draw_ir_base_key,
+    shared_wm_scene_draw_ir_content_over_base
 }
-use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language}
+use std.common.ui.font_weight_request.{font_weight_request_family, font_weight_request_weight}
+use std.nogc_sync_mut.text_layout.font_provider.{browser_css_weight_picks_bold, browser_font_family_for_css_weight}
+use std.nogc_sync_mut.text_layout.font_renderer.{font_renderer_registered_face_count, resolve_font_metrics_with_language}
 use std.common.encoding.font_registry.{simpleos_default_font_asset_candidate}
 
 @allow(primitive_api)  # reason: host-tier font measurement adapter matching resolve_font_metrics_with_language
 pub fn wm_resolve_font_metrics(family: text, content: text, font_size: i32, language: text) -> WidgetTextMetrics:
-    """Resolve WM DrawIR text metrics and shaping payload via the host font renderer."""
-    var metrics = resolve_font_metrics_with_language(family, content, font_size, language)
+    """Resolve WM DrawIR text metrics and shaping payload via the host font renderer.
+
+    `family` may be a `font_weight_request`; the face, its identity and the
+    advances are then those of that weight."""
+    val weight = font_weight_request_weight(family)
+    val bold = browser_css_weight_picks_bold(weight)
+    val requested = browser_font_family_for_css_weight(font_weight_request_family(family), bold, weight, false)
+    var metrics = resolve_font_metrics_with_language(requested, content, font_size, language)
     if not metrics.valid or metrics.identity == "":
-        metrics = resolve_font_metrics_with_language("Nunito", content, font_size, language)
+        metrics = resolve_font_metrics_with_language(browser_font_family_for_css_weight("Nunito", bold, weight, false), content, font_size, language)
     if not metrics.valid or metrics.identity == "":
         val fallback_family = simpleos_default_font_asset_candidate().family
         metrics = resolve_font_metrics_with_language(fallback_family, content, font_size, language)
@@ -75,10 +84,38 @@ pub fn shared_wm_scene_draw_ir_composition_with_content_font(
     right_icon_count: i32
 ) -> DrawIrComposition:
     """Project `scene` and `content_frames` to a DrawIrComposition using host-resolved font metrics."""
-    shared_wm_scene_draw_ir_composition_with_content_and_metrics(
-        scene, taskbar, content_frames, backend_target, dpi_scale_milli, clock_label, right_icon_count,
-        wm_resolve_font_metrics
+    shared_wm_scene_draw_ir_content_over_base(
+        _wm_kept_base(scene, taskbar, backend_target, dpi_scale_milli, clock_label, right_icon_count),
+        scene, content_frames, backend_target, dpi_scale_milli
     )
+
+# The chrome of the last two scenes. A key typed into a window changes only that
+# window's content frame; without this the whole desktop chrome was composed
+# anew for it (~1 MB of commands and texts per frame). Two slots: one frame may
+# be composed for its device target and again for the local one.
+var _wm_kept_base_keys: [text] = ["", ""]
+var _wm_kept_bases: [DrawIrComposition] = []
+var _wm_kept_base_next: i64 = 0
+
+fn _wm_kept_base(scene: SharedWmScene, taskbar: TaskbarModel, backend_target: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32) -> DrawIrComposition:
+    val key = "{font_renderer_registered_face_count()}|" + shared_wm_scene_draw_ir_base_key(
+        scene, taskbar, backend_target, dpi_scale_milli, clock_label, right_icon_count)
+    var slot: i64 = 0
+    while slot < _wm_kept_bases.len():
+        if _wm_kept_base_keys[slot] == key:
+            return _wm_kept_bases[slot]
+        slot = slot + 1
+    val base = shared_wm_scene_draw_ir_composition_font(
+        scene, taskbar, backend_target, dpi_scale_milli, clock_label, right_icon_count)
+    if _wm_kept_bases.len() < 2:
+        slot = _wm_kept_bases.len()
+        _wm_kept_bases.push(base)
+    else:
+        slot = _wm_kept_base_next
+        _wm_kept_bases[slot] = base
+    _wm_kept_base_keys[slot] = key
+    _wm_kept_base_next = 1 - slot
+    base
 
 @allow(primitive_api)  # reason: public DrawIR host projection matching shared_wm_scene_draw_ir_composition_with_content
 pub fn shared_wm_scene_draw_ir_composition_with_content(

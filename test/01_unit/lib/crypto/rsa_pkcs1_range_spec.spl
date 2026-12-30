@@ -1,0 +1,122 @@
+# RFC 8017: an RSA signature (5.2.2 step 1, 8.2.2 step 1) and a ciphertext
+# (5.1.2 step 1, 7.2.2 step 1) have the length of the modulus and are smaller
+# than it.
+#
+# With the exponent 1 the RSA operation is the identity below the modulus, so a
+# padded block is its own signature or ciphertext. The modulus "block + 1"
+# makes that block the largest valid value.
+#
+# tag: unit, crypto, rsa
+
+use std.spec.step
+use std.spipe.*
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.rsa_pkcs1.{rsa_pkcs1_verify_sha256, rsa_pkcs1_private_decrypt}
+use std.nogc_sync_mut.io.tls_common_hooks.{tls_hook_rsa_decrypt_hex}
+
+# A 512-bit test key, a ciphertext for it, and the same ciphertext plus the modulus.
+val KEY_HEX = "30820139020100024100ac95ba189a6f0744166f3f77fbbaa666abc2dbed68d80cf88bb76c8cfab5a3f471ae4b356df237ba89b44a3087b5c043d749c63cd945ce8270a839176473d8030203010001024017a5dc7e0a8b341fac434a1b12af1ca5ecdb226f81723934c55038db886ee32c1db731e0d8a976eac839b873853fe36aeb5a603f558c33827d28bd920fadec81022100c3a5b7d9e1f30517293b4d5f61738597a9bbcdeff1031527394b5d6f718395d1022100e1d2c3b4a5968778695a4b3c2d1e0ff1e2d3c4b5a69788796a5b4c3d2e1f019302202b00d0e16645a957c6eb4efd690920530eaec5fc38686a0cde0e0fb2802be11102203fe16a4130d25b3221c34c2312b43d58748ce949657dda3a566ecb2b475fb807022038c1942d884941c2d94d841e3f21bd6dbc6eaed86a18a1d8bcf131578a8e43af"
+val N_HEX = "ac95ba189a6f0744166f3f77fbbaa666abc2dbed68d80cf88bb76c8cfab5a3f471ae4b356df237ba89b44a3087b5c043d749c63cd945ce8270a839176473d803"
+val SECRET_HEX = "03030102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e"
+val CIPHERTEXT_HEX = "3cdcf91b5d71632379f658958b8848544c2ff4655d330cd6612c133e0c4ee3c35c4f5698d7446686e75c32beb2efafba81bd05b11bd2d27c15d0030fa1596827"
+val CIPHERTEXT_PLUS_N_HEX = "e972b333f7e06a679065980d8742eebaf7f2d052c60b19ceece37fcb070487b7cdfda1ce45369e4171107cef3aa56ffe5906cbedf518a0fe86783c2705cd402a"
+
+# The SHA-256 of this message ends in an even byte, so "block + 1" is odd.
+fn message() -> [u8]:
+    [1u8]
+
+fn signature_block() -> [u8]:
+    var out: [u8] = [0x00u8, 0x01]
+    for _ in 0..10:
+        out.push(0xFFu8)
+    val prefix: [u8] = [0x00u8, 0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+    for b in prefix:
+        out.push(b)
+    for b in sha256_bytes(message()):
+        out.push(b)
+    out
+
+fn encryption_block() -> [u8]:
+    var out: [u8] = [0x00u8, 0x02]
+    for _ in 0..58:
+        out.push(0xFFu8)
+    for b in [0x00u8, 0x07, 0x08, 0x0A]:
+        out.push(b)
+    out
+
+fn plus(a: [u8], b: [u8]) -> [u8]:
+    var out = a
+    var carry: i64 = 0
+    var i: i64 = a.len().to_i64() - 1
+    while i >= 0:
+        val sum = a[i].to_i64() + b[i].to_i64() + carry
+        out[i] = (sum % 256).to_u8()
+        carry = sum / 256
+        i = i - 1
+    out
+
+# first, then zeros, then 1; 64 bytes
+fn number(first: u8) -> [u8]:
+    var out: [u8] = [first]
+    for _ in 0..62:
+        out.push(0u8)
+    out.push(1u8)
+    out
+
+fn verifies(n: [u8], signature: [u8]) -> bool:
+    rsa_pkcs1_verify_sha256(n, [1u8], message(), signature)
+
+fn decrypts(n: [u8], ciphertext: [u8]) -> [u8]:
+    rsa_pkcs1_private_decrypt(n, [1u8], ciphertext)
+
+describe "RSASSA-PKCS1-v1_5 signature range":
+    it "takes the largest valid value":
+        val block = signature_block()
+        expect(block.len().to_i64()).to_equal(64)
+        expect(verifies(plus(block, number(0u8)), block)).to_equal(true)
+
+    it "refuses the modulus itself":
+        val n = plus(signature_block(), number(0u8))
+        expect(verifies(n, n)).to_equal(false)
+
+    it "refuses a valid signature plus the modulus":
+        val block = signature_block()
+        val small = plus(block, number(0u8))
+        expect(verifies(small, plus(block, small))).to_equal(false)
+        val large = number(0x80u8)
+        expect(verifies(large, block)).to_equal(true)
+        expect(verifies(large, plus(block, large))).to_equal(false)
+
+    it "refuses the same number in another length":
+        val block = signature_block()
+        val n = number(0x80u8)
+        var longer: [u8] = [0u8]
+        var shorter: [u8] = []
+        var i = 0
+        for b in block:
+            longer.push(b)
+            if i > 0:
+                shorter.push(b)
+            i = i + 1
+        expect(longer.len().to_i64()).to_equal(65)
+        expect(shorter.len().to_i64()).to_equal(63)
+        expect(verifies(n, longer)).to_equal(false)
+        expect(verifies(n, shorter)).to_equal(false)
+        expect(verifies(n, [])).to_equal(false)
+
+describe "RSAES-PKCS1-v1_5 ciphertext range":
+    it "takes the largest valid value and refuses the modulus and more":
+        val block = encryption_block()
+        val n = plus(block, number(0u8))
+        expect(decrypts(n, block)).to_equal([0x07u8, 0x08, 0x0A])
+        expect(decrypts(n, n).len().to_i64()).to_equal(0)
+        expect(decrypts(n, plus(block, n)).len().to_i64()).to_equal(0)
+
+    it "answers every unusable ciphertext of a private key alike":
+        expect(tls_hook_rsa_decrypt_hex(CIPHERTEXT_HEX, KEY_HEX)).to_equal(SECRET_HEX)
+        step("too large, equal to the modulus, too short, too long, wrong padding")
+        expect(tls_hook_rsa_decrypt_hex(CIPHERTEXT_PLUS_N_HEX, KEY_HEX)).to_equal("")
+        expect(tls_hook_rsa_decrypt_hex(N_HEX, KEY_HEX)).to_equal("")
+        expect(tls_hook_rsa_decrypt_hex(CIPHERTEXT_HEX.substring(2), KEY_HEX)).to_equal("")
+        expect(tls_hook_rsa_decrypt_hex("00" + CIPHERTEXT_HEX, KEY_HEX)).to_equal("")
+        expect(tls_hook_rsa_decrypt_hex(SECRET_HEX + SECRET_HEX.substring(0, 32), KEY_HEX)).to_equal("")

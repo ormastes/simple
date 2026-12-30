@@ -3,6 +3,15 @@ use common.lint_kernel.model.{ArtifactKeyV1, SourceSpanV1, DiagnosticV1}
 use tooling_kernel.contract.model.*
 use tooling_kernel.document.store.ToolingDocumentStoreV1
 
+val MAX_WORKSPACE_CAPACITY: i64 = 65536
+
+fn _clamp_workspace_capacity(value: i64) -> i64:
+    if value < 0:
+        return 0
+    if value > MAX_WORKSPACE_CAPACITY:
+        return MAX_WORKSPACE_CAPACITY
+    value
+
 fn _empty_diagnostic() -> DiagnosticV1:
     val zero = kpf_id128_zero()
     val digest = KpfDigest256(w0: 0, w1: 0, w2: 0, w3: 0)
@@ -30,13 +39,17 @@ pub class ToolingWorkspaceV1:
 
 impl ToolingWorkspaceV1:
     pub static fn create(document_capacity: i64, session_capacity: i64, request_capacity: i64, diagnostic_capacity: i64) -> ToolingWorkspaceV1:
+        val doc_cap = _clamp_workspace_capacity(document_capacity)
+        val sess_cap = _clamp_workspace_capacity(session_capacity)
+        val req_cap = _clamp_workspace_capacity(request_capacity)
+        val diag_cap = _clamp_workspace_capacity(diagnostic_capacity)
         var session_active: [bool] = []
         var session_epochs: [u64] = []
         var session_generations: [u64] = []
         var session_languages: [KpfId128] = []
         var generation_pins: [u32] = []
         var index = 0
-        while index < session_capacity:
+        while index < sess_cap:
             session_active.push(false)
             session_epochs.push(0)
             session_generations.push(0)
@@ -50,7 +63,7 @@ impl ToolingWorkspaceV1:
         var request_sessions: [ToolingSessionHandleV1] = []
         var request_revisions: [u64] = []
         index = 0
-        while index < request_capacity:
+        while index < req_cap:
             request_active.push(false)
             request_cancelled.push(false)
             request_epochs.push(0)
@@ -60,10 +73,10 @@ impl ToolingWorkspaceV1:
             index = index + 1
         var diagnostics: [DiagnosticV1] = []
         index = 0
-        while index < diagnostic_capacity:
+        while index < diag_cap:
             diagnostics.push(_empty_diagnostic())
             index = index + 1
-        ToolingWorkspaceV1(documents: ToolingDocumentStoreV1.create(document_capacity), session_capacity: session_capacity, session_active: session_active, session_epochs: session_epochs, session_generations: session_generations, session_languages: session_languages, generation_pins: generation_pins, request_capacity: request_capacity, request_active: request_active, request_cancelled: request_cancelled, request_epochs: request_epochs, request_documents: request_documents, request_sessions: request_sessions, request_revisions: request_revisions, diagnostic_capacity: diagnostic_capacity, diagnostics: diagnostics, diagnostic_count: 0)
+        ToolingWorkspaceV1(documents: ToolingDocumentStoreV1.create(doc_cap), session_capacity: sess_cap, session_active: session_active, session_epochs: session_epochs, session_generations: session_generations, session_languages: session_languages, generation_pins: generation_pins, request_capacity: req_cap, request_active: request_active, request_cancelled: request_cancelled, request_epochs: request_epochs, request_documents: request_documents, request_sessions: request_sessions, request_revisions: request_revisions, diagnostic_capacity: diag_cap, diagnostics: diagnostics, diagnostic_count: 0)
 
     me open_language_session(language_id: KpfId128, generation: u64) -> ToolingOpenSessionResultV1:
         var index = 0
@@ -123,7 +136,7 @@ impl ToolingWorkspaceV1:
         val snapshot_status = self.documents.matches(document, request.document_revision, digest)
         if snapshot_status != ToolingStatusV1.Ok:
             return ToolingDiagnosticPublicationV1(status: snapshot_status, accepted_count: 0)
-        if self.diagnostic_count + values.len() > self.diagnostic_capacity:
+        if values.len() > self.diagnostic_capacity - self.diagnostic_count:
             return ToolingDiagnosticPublicationV1(status: ToolingStatusV1.CapacityExceeded, accepted_count: 0)
         for value in values:
             if value.primary_span.revision != request.document_revision:

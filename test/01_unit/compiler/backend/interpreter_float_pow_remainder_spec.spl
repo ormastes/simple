@@ -1,0 +1,51 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+"""
+# ** and % on floats in the self-hosted interpreter
+
+Prevention for selfhosted_float_pow_answers_one_2026-12-23. `%` stopped with
+"invalid operands for %" as soon as one operand was a float. It has the sign of
+the left operand, as in compiled code.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+# Counts the conditions that hold for `a op b` with parameters of the given types.
+fn holds(params: text, op: text, calls: [text]) -> text:
+    var src = "fn f({params}) -> f64:\n    a {op} b\n\nfn main() -> i64:\n    var n = 0\n"
+    for call in calls:
+        src = src + "    if " + call + ":\n        n = n + 1\n"
+    src = src + "    n\n"
+    val module = parse_full_frontend(src, "float_ops_main.spl", "float_ops_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("float_ops_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter ** on floats":
+    it "raises a float to a float":
+        expect(holds("a: f64, b: f64", "**", ["f(2.0, 3.0) == 8.0", "f(2.0, -1.0) == 0.5", "f(9.0, 0.5) == 3.0", "f(-2.0, 3.0) == -8.0"])).to_equal("int:4")
+
+    it "raises mixed operands":
+        expect(holds("a: f64, b: i64", "**", ["f(2.0, 3) == 8.0", "f(2.0, -2) == 0.25"])).to_equal("int:2")
+        expect(holds("a: i64, b: f64", "**", ["f(4, 0.5) == 2.0"])).to_equal("int:1")
+
+describe "HIR interpreter % on floats":
+    it "keeps the sign of the left operand":
+        expect(holds("a: f64, b: f64", "%", ["f(5.5, 2.0) == 1.5", "f(-5.5, 2.0) == -1.5", "f(5.5, -2.0) == 1.5", "f(-5.5, -2.0) == -1.5"])).to_equal("int:4")
+
+    it "takes mixed operands":
+        expect(holds("a: f64, b: i64", "%", ["f(5.5, 2) == 1.5"])).to_equal("int:1")
+        expect(holds("a: i64, b: f64", "%", ["f(5, 1.5) == 0.5"])).to_equal("int:1")
+
+    it "gives a NaN for a zero divisor":
+        expect(holds("a: f64, b: f64", "%", ["f(5.5, 0.0) != f(5.5, 0.0)"])).to_equal("int:1")

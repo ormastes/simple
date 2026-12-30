@@ -1,0 +1,43 @@
+# MCP tools must use the numbers a client sends and the line numbers found in compiler output.
+use std.spec.{describe, it, expect}
+use app.mcp.nogc_async_mut.debug_session.{SessionManager}
+use app.mcp.nogc_async_mut.debug_handlers.{handle_debug_set_breakpoint}
+use app.mcp.nogc_async_mut.diag_core.{parse_line_col, parse_arrow_location}
+use app.mcp.nogc_async_mut.diag_edit_tools.{extract_error_line}
+use app.mcp.nogc_async_mut.diag_read_tools.{handle_simple_read}
+
+fn breakpoint_body(session: text, line: text) -> text:
+    "{{\"arguments\":{{\"session_id\":\"{session}\",\"file\":\"a.spl\",\"line\":\"{line}\"}}}}"
+
+describe "MCP number arguments":
+    it "sets a breakpoint at the line that was asked for":
+        val sessions = SessionManager.empty()
+        val session = sessions.create_session("a.spl", "interpreter")
+        val response = handle_debug_set_breakpoint("1", breakpoint_body(session.id, "42"), sessions)
+        expect(response).to_contain("42")
+        expect(sessions.list_sessions()[0].breakpoints[0].line).to_equal(42)
+
+    it "refuses a breakpoint line that is not a number":
+        val sessions = SessionManager.empty()
+        val session = sessions.create_session("a.spl", "interpreter")
+        val response = handle_debug_set_breakpoint("1", breakpoint_body(session.id, "12a"), sessions)
+        expect(response).to_contain("Invalid line number: 12a")
+        expect(sessions.list_sessions()[0].breakpoints.len()).to_equal(0)
+
+    it "reads line and column from compiler output":
+        val place = parse_line_col("line 12:34: unexpected token")
+        expect(place.line_num).to_equal(12)
+        expect(place.col_num).to_equal(34)
+        expect(place.message).to_equal("unexpected token")
+        val arrow = parse_arrow_location("src/a.spl:7:3")
+        expect(arrow.line_num).to_equal(7)
+        expect(arrow.col_num).to_equal(3)
+        expect(extract_error_line("error: x\n  at line 19 in main")).to_equal(19)
+
+    it "reads only the lines that were asked for":
+        val body = "{{\"arguments\":{{\"path\":\"test/fixtures/mcp/numbered_lines.spl\",\"offset\":\"3\",\"limit\":\"2\"}}}}"
+        val response = handle_simple_read("1", body)
+        expect(response).to_contain("third_line")
+        expect(response).to_contain("fourth_line")
+        expect(response.contains("second_line")).to_equal(false)
+        expect(response.contains("fifth_line")).to_equal(false)

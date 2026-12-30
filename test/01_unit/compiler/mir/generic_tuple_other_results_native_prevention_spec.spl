@@ -1,0 +1,74 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/result_tuple_payload.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A tuple in an optional, an array or a generic class, more members
+
+Prevention for `native_generic_tuple_other_results_2026-12-24`: records,
+narrow integers, floats, arrays, nested tuples, zip, a filter and a setter.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val EXTENDED_UNPROVEN_CASES = """
+fn id<T>(x: T) -> T:
+    x
+
+fn maybe<T>(x: T) -> T?:
+    Some(x)
+
+fn ap<T>(x: T, f: fn(T) -> T) -> T:
+    f(x)
+
+fn zip<A, B>(xs: [A], ys: [B]) -> [(A, B)]:
+    [(xs[0], ys[0])]
+
+class C<U>:
+    a: U
+
+fn wrap<T>(x: T) -> [T]:
+    [x]
+
+fn main() -> i64:
+    val s = "q" + "r"
+    val w = wrap((C(a: 6), s))
+    print "gen_class_field {w[0].0.a} {w[0].1}"
+    val w2 = wrap((C(a: s), 7))
+    print "gen_class_str {w2[0].0.a} {w2[0].1}"
+    if val m = maybe((id(5), id(2.5), id(true), s)): print "erased_multi {m.0} {m.1} {m.2} {m.3}"
+    val zm1 = zip([(s, 1)], [9])
+    print "zip_left {zm1[0].0.0} {zm1[0].0.1} {zm1[0].1}"
+    val zm2 = zip([9], [(s, 1)])
+    print "zip_right {zm2[0].0} {zm2[0].1.0} {zm2[0].1.1}"
+    val r = ap((s, 1.5), \p: (p.0, p.1 + 1.0))
+    print "closure_f64 {r.0} {r.1}"
+    val r2 = ap((s, 2.5, true), \p: (p.0 + "!", p.1 * 2.0, not p.2))
+    print "closure_3 {r2.0} {r2.1} {r2.2}"
+    0
+"""
+
+describe "A tuple in an optional, an array or a generic class, more members, native":
+    if host_os() != "linux":
+        skip("covers the other members", "the link line uses Linux linker flags")
+    else:
+        it "covers the other members":
+            step("Compile and run the fixture, then compare with the interpreter's text")
+            expect(native_program_output(file_read("test/fixtures/compiler/generic_tuple_result/members_in_results.spl"), "generic_tuple_members_in_results")).to_equal("record qr 4 2.5\nnarrow 200 7 false\nnested qr 2 10\nints 6 2\nfloats 1.5 5\nrecords qr\nzip qr 2\nzip tuples qr 2.5 true\nkept 2 b 3\nput w 9 9\nscalar 6 2.5 qr 2\n")
+        it "keeps optional elements apart from tuples":
+            step("Compile and run the fixture, then compare with the interpreter's text")
+            expect(native_program_output(file_read("test/fixtures/compiler/generic_tuple_result/optional_elements.spl"), "generic_tuple_optional_elements")).to_equal("7 t true 4 5 false 2.5\n")
+        it "keeps members next to a class instance":
+            step("Compile and run the fixture, then compare with the interpreter's text")
+            expect(native_program_output(file_read("test/fixtures/compiler/generic_tuple_result/class_members.spl"), "generic_tuple_class_members")).to_equal("class qr\nmember 6 cqr\nmaybe 7 qr 2\nname zqr qr\nid 6 cqr qr\n")
+        it "shares a class instance, it does not copy it":
+            step("Compile and run the fixture, then compare with the interpreter's text")
+            expect(native_program_output(file_read("test/fixtures/compiler/generic_tuple_result/class_identity.spl"), "generic_tuple_class_identity")).to_equal("unpack 9 5\nbind 7 7\ngeneric z\nmethod 3 3\nset iqr 5 9\nkept 11 11 11\n")
+        it "proves all previously open tuple-result shapes in open_unproven.spl":
+            step("Compile and run open_unproven.spl natively and match the interpreter output")
+            expect(native_program_output(file_read("test/fixtures/compiler/generic_tuple_result/open_unproven.spl"), "generic_tuple_open_unproven")).to_equal("generic class qr\nerased member 5 qr\nzip mixed qr\nempty o\nclosure qr 2.5\npair p\n")
+        it "covers generic class fields, multi-erased members, asymmetric mixed zip, and multi-slot closures":
+            step("Compile and run the extended tuple-result prevention matrix")
+            val expected = "gen_class_field 6 qr\ngen_class_str qr 7\nerased_multi 5 2.5 true qr\nzip_left qr 1 9\nzip_right 9 qr 1\nclosure_f64 qr 2.5\nclosure_3 qr! 5.0 false\n"
+            expect(native_program_output(EXTENDED_UNPROVEN_CASES, "generic_tuple_open_unproven_ext")).to_equal(expected)

@@ -44,7 +44,7 @@ use std.nogc_sync_mut.enterprise_sale.goods_sale.{
     sale_place_order, sale_pay_order, sale_order_status, sale_product_price
 }
 export use app.enterprise_store_app.web_common.{esc, form_value}
-use app.enterprise_store_app.web_common.{secured, deny}
+use app.enterprise_store_app.web_common.{form_int, secured, deny}
 use app.enterprise_store_app.booking_routes.{booking_routes_handle}
 use app.enterprise_store_app.restaurant_routes.{restaurant_routes_handle}
 use app.enterprise_store_app.dashboard.{dashboard_handle}
@@ -70,12 +70,22 @@ fn store_app_cart_add(cart: [CartItem], sku: text, qty: i64) -> [CartItem]:
         out.push(CartItem(sku: sku, qty: qty))
     out
 
+fn _checked_add_cents(acc: i64, price: i64, qty: i64) -> i64:
+    val i64_max: i64 = 9223372036854775807
+    if price <= 0 or qty <= 0:
+        return acc
+    if price > i64_max / qty:
+        return i64_max
+    val line_total = price * qty
+    if acc > i64_max - line_total:
+        return i64_max
+    acc + line_total
+
 fn cart_total_cents(store: EnterpriseStore, tenant_id: text, cart: [CartItem]) -> i64:
     var total: i64 = 0
     for item in cart:
         val price = sale_product_price(store, tenant_id, item.sku)
-        if price > 0:
-            total = total + price * item.qty
+        total = _checked_add_cents(total, price, item.qty)
     total
 
 # =============================================================================
@@ -83,7 +93,7 @@ fn cart_total_cents(store: EnterpriseStore, tenant_id: text, cart: [CartItem]) -
 # =============================================================================
 
 fn page_catalog(store: EnterpriseStore, tenant_id: text) -> text:
-    var body = "<h1>Store Catalog</h1><ul>"
+    var parts: [text] = ["<h1>Store Catalog</h1><ul>"]
     val rows = store_rows(store, "products", "id, tenant_id, sku, name, price_cents, currency")
     for row in rows:
         if sqlite_row_get(row, "tenant_id") == tenant_id:
@@ -91,8 +101,9 @@ fn page_catalog(store: EnterpriseStore, tenant_id: text) -> text:
             val name = esc(sqlite_row_get(row, "name"))
             val price = esc(sqlite_row_get(row, "price_cents"))
             val currency = esc(sqlite_row_get(row, "currency"))
-            body = body + "<li data-sku=\"" + sku + "\">" + name + " — " + price + " " + currency + "</li>"
-    body + "</ul>"
+            parts.push("<li data-sku=\"" + sku + "\">" + name + " — " + price + " " + currency + "</li>")
+    parts.push("</ul>")
+    parts.join("")
 
 fn page_receipt(store: EnterpriseStore, tenant_id: text, order_id: text) -> text:
     val status = sale_order_status(store, tenant_id, order_id)
@@ -184,15 +195,7 @@ fn store_app_handle(store: EnterpriseStore, session: SessionContext, tenant: Ten
     if method == "POST" and match_route_pattern("/store/order", path):
         val order_id = form_value(body, "order")
         val sku = form_value(body, "sku")
-        val qty_text = form_value(body, "qty")
-        var qty_digits = qty_text != ""
-        for ch in qty_text:
-            if ch < "0" or ch > "9":
-                qty_digits = false
-        val qty = if qty_digits:
-            int(qty_text)
-        else:
-            0
+        val qty = form_int(body, "qty")
         val env = CommandEnvelope(request_id: "req-" + order_id, idempotency_key: form_value(body, "idem"), action: "sale.order.place", payload: body)
         val r = sale_place_order(store, session, tenant, who, env, order_id, sku, qty)
         if not r.ok:

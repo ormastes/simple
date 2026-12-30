@@ -1,0 +1,49 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-ASPECT-TLDR-AW1
+# @cover src/compiler/80.driver/cache/tldr_summary_v1.spl
+"""
+Focused unit spec verifying that multiline parenthesized `use`/`import`
+statements (e.g. `use pkg (\n    a,\n    b\n)`) are accumulated intact in TLDR
+summaries instead of truncating after `(` (causing `stub-parse-error` or
+`fallback|unsupported:)`), while preserving fail-closed behavior for
+commented closing parens and unsupported re-exports.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_stub_source_with_reason_v1}
+
+describe "TLDR multiline parenthesized use accumulation":
+    it "accumulates multiline use (...) with closing paren on own line or trailing":
+        val src_recipe = "use compiler.mir_opt.perf_facts (\n    perf_facts_build_requested, perf_fact_request_cfg_def_use)\n\npub fn f(x: i64) -> i64:\n    x\n"
+        val rows_recipe = tldr_summary_entries_v1("probe.recipe_use", src_recipe)
+        val (stub_recipe, reason_recipe) = module_tldr_stub_source_with_reason_v1(rows_recipe)
+        expect(reason_recipe).to_equal("")
+        expect(stub_recipe).to_contain("use compiler.mir_opt.perf_facts (\n    perf_facts_build_requested, perf_fact_request_cfg_def_use)")
+        expect(stub_recipe).to_contain("pub fn f(x: i64) -> i64:\n    pass")
+
+        val src_registry = "use std.tooling.easy_fix.rules_lint (\n    check_a, # )\n    check_b\n)\n\npub fn g() -> ():\n    pass\n"
+        val rows_registry = tldr_summary_entries_v1("probe.registry_use", src_registry)
+        val (stub_registry, reason_registry) = module_tldr_stub_source_with_reason_v1(rows_registry)
+        expect(reason_registry).to_equal("")
+        expect(stub_registry).to_contain("use std.tooling.easy_fix.rules_lint (\n    check_a, \n    check_b\n)")
+        expect(stub_registry).to_contain("pub fn g() -> ():\n    pass")
+
+    it "keeps comment-paren lines non-continuing and keeps pub use (...) fail-closed":
+        val src_comment = "use compiler.foo.\{bar\} # (\n\npub fn h(x: i64) -> i64:\n    x\n"
+        val rows_comment = tldr_summary_entries_v1("probe.comment_paren", src_comment)
+        val (stub_comment, reason_comment) = module_tldr_stub_source_with_reason_v1(rows_comment)
+        expect(reason_comment).to_equal("")
+        expect(stub_comment).to_contain("use compiler.foo.\{bar\}\npub fn h(x: i64) -> i64:")
+
+        val src_reex = "pub use compiler.foo (\n    bar,\n    baz\n)\n"
+        val rows_reex = tldr_summary_entries_v1("probe.reexport_paren", src_reex)
+        val (stub_reex, reason_reex) = module_tldr_stub_source_with_reason_v1(rows_reex)
+        expect(stub_reex).to_equal("")
+        expect(reason_reex).to_equal("fallback-row")
+
+        val src_untyped = "use compiler.foo (\n    bar\n)\n\npub fn u(x: i64):\n    x + 1\n"
+        val rows_untyped = tldr_summary_entries_v1("probe.untyped_after_paren_use", src_untyped)
+        val (stub_untyped, reason_untyped) = module_tldr_stub_source_with_reason_v1(rows_untyped)
+        expect(stub_untyped).to_equal("")
+        expect(reason_untyped).to_equal("untyped-fn")

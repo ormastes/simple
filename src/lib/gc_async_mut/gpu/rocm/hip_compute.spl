@@ -28,6 +28,8 @@ use std.gc_async_mut.slang.host.slang_host.{host_os_name, host_env, host_file_ex
 
 @unsafe(reason: "passes a bounded caller-owned byte payload as one pointer argument", capabilities: [ffi, raw_ptr])
 extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
+@unsafe(reason: "passes a bounded caller-owned byte payload as one pointer argument and returns [status, value]", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_with_bytes_checked(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> [i64]
 
 # Launch scratch layout: argv at 0, kernel-param pointer array at 1024, config at 2048.
 val LAUNCH_PARAMS_OFF = 1024
@@ -100,6 +102,8 @@ fn _read_i64(addr: i64) -> i64:
 
 # Copy `length` bytes of `bytes` (from `offset`) to host address `dst`.
 fn _host_write(dev: RocmDevice, dst: i64, bytes: [u8], offset: i64, length: i64) -> i64:
+    if dst == 0 or length <= 0:
+        return 0
     spl_wffi_call_i64_with_bytes(dev.c_memcpy, [dst], bytes, offset, length, [length])
 
 fn _i64_bytes(v: i64) -> [u8]:
@@ -126,11 +130,15 @@ fn _cstring(dev: RocmDevice, s: text) -> i64:
     var b: [u8] = text_to_utf8_bytes(s)
     b.push(0)
     val p = spl_wffi_call_i64(dev.c_malloc, [b.len()], 1)
+    if p == 0:
+        return 0
     _host_write(dev, p, b, 0, b.len())
     p
 
 # Host text from a NUL-terminated byte window of `cap` bytes at `addr`.
 fn _text_at(addr: i64, cap: i64) -> text:
+    if addr == 0 or cap <= 0:
+        return ""
     val raw = bytes_from_raw(addr, cap)
     var out: [u8] = []
     var i: i64 = 0
@@ -178,22 +186,26 @@ pub fn gpu_dll_loaded(names: [text]) -> bool:
     val ucrt = spl_dlopen("ucrtbase.dll")
     val k32 = spl_dlopen("kernel32.dll")
     if ucrt == 0 or k32 == 0:
+        _release_libs([k32, ucrt])
         return false
     val c_malloc = spl_dlsym(ucrt, "malloc")
     val c_free = spl_dlsym(ucrt, "free")
     val c_memcpy = spl_dlsym(ucrt, "memcpy")
     val get_module = spl_dlsym(k32, "GetModuleHandleA")
     if c_malloc == 0 or c_free == 0 or c_memcpy == 0 or get_module == 0:
+        _release_libs([k32, ucrt])
         return false
     var loaded = false
     for name in names:
         var b: [u8] = text_to_utf8_bytes(name)
         b.push(0)
         val p = spl_wffi_call_i64(c_malloc, [b.len()], 1)
-        spl_wffi_call_i64_with_bytes(c_memcpy, [p], b, 0, b.len(), [b.len()])
-        if spl_wffi_call_i64(get_module, [p], 1) != 0:
-            loaded = true
-        spl_wffi_call_i64(c_free, [p], 1)
+        if p != 0:
+            spl_wffi_call_i64_with_bytes(c_memcpy, [p], b, 0, b.len(), [b.len()])
+            if spl_wffi_call_i64(get_module, [p], 1) != 0:
+                loaded = true
+            spl_wffi_call_i64(c_free, [p], 1)
+    _release_libs([k32, ucrt])
     loaded
 
 fn _release_libs(handles: [i64]):
@@ -229,25 +241,41 @@ fn _rocm_open_loaded(ucrt: i64, hip: i64, rtc: i64) -> Result<RocmDevice, text>:
         launch_scratch: spl_wffi_call_i64(c_malloc, [4096], 1),
         kernels: {}
     )
+    if dev.scratch == 0 or dev.launch_scratch == 0:
+        if dev.scratch != 0:
+            spl_wffi_call_i64(dev.c_free, [dev.scratch], 1)
+        if dev.launch_scratch != 0:
+            spl_wffi_call_i64(dev.c_free, [dev.launch_scratch], 1)
+        return Err("ROCm[hip-init-failed]: host scratch allocation failed")
     val rc_init = spl_wffi_call_i64(f_init, [0], 1)
     if rc_init != 0:
+        spl_wffi_call_i64(dev.c_free, [dev.scratch], 1)
+        spl_wffi_call_i64(dev.c_free, [dev.launch_scratch], 1)
         return Err("ROCm[hip-init-failed]: " + _hip_err("hipInit", rc_init))
     val rc_name = spl_wffi_call_i64(f_name, [dev.scratch, 256, 0], 3)
     if rc_name != 0:
+        spl_wffi_call_i64(dev.c_free, [dev.scratch], 1)
+        spl_wffi_call_i64(dev.c_free, [dev.launch_scratch], 1)
         return Err("ROCm[hip-device-query-failed]: " + _hip_err("hipDeviceGetName", rc_name))
     dev.name = _text_at(dev.scratch, 256)
     Ok(dev)
 
 # Device buffer of `n_floats` f32 values.
 pub fn rocm_buffer_alloc(dev: RocmDevice, n_floats: i64) -> Result<i64, text>:
+    if dev.scratch == 0:
+        return Err("ROCm: host scratch buffer is not allocated")
     if n_floats < 0:
         return Err("ROCm: hipMalloc of {n_floats} floats is negative")
+    if n_floats > 9223372036854775807 / 4:
+        return Err("ROCm: hipMalloc of {n_floats} floats overflows i64")
     val rc = spl_wffi_call_i64(dev.f_malloc, [dev.scratch, n_floats * 4], 2)
     if rc != 0:
         return Err(_hip_err("hipMalloc", rc))
     Ok(_read_i64(dev.scratch))
 
 pub fn rocm_buffer_free(dev: RocmDevice, ptr: i64) -> Result<i64, text>:
+    if ptr <= 0:
+        return Err("ROCm: invalid device buffer pointer {ptr}")
     val rc = spl_wffi_call_i64(dev.f_free, [ptr], 1)
     if rc != 0:
         return Err(_hip_err("hipFree", rc))
@@ -257,16 +285,34 @@ pub fn rocm_buffer_free(dev: RocmDevice, ptr: i64) -> Result<i64, text>:
 # address `buf` (little-endian f32 payload, no per-element staging). One
 # hipMemcpyHtoD per call.
 pub fn rocm_buffer_upload_bytes(dev: RocmDevice, buf: i64, bytes: [u8], offset: i64, byte_len: i64) -> Result<i64, text>:
-    if offset < 0 or byte_len < 0 or offset + byte_len > bytes.len():
+    if offset < 0 or byte_len < 0 or offset > bytes.len() or byte_len > bytes.len() - offset:
         return Err("ROCm: upload range {offset}+{byte_len} outside {bytes.len()} bytes")
-    val rc = spl_wffi_call_i64_with_bytes(dev.f_htod, [buf], bytes, offset, byte_len, [byte_len])
+    if byte_len == 0:
+        return Ok(0)
+    if buf == 0:
+        return Err("ROCm: upload target buffer pointer is null")
+    val call_res = spl_wffi_call_i64_with_bytes_checked(dev.f_htod, [buf], bytes, offset, byte_len, [byte_len])
+    if call_res.len() < 2 or call_res[0] != 0:
+        val status = if call_res.len() > 0: call_res[0] else: -1
+        return Err("ROCm: hipMemcpyHtoD WFFI dispatch failed (status={status})")
+    val rc = call_res[1]
     if rc != 0:
         return Err(_hip_err("hipMemcpyHtoD", rc))
     Ok(byte_len)
 
 # Bulk download of `byte_len` bytes at device address `buf` as raw bytes.
 pub fn rocm_buffer_download_bytes(dev: RocmDevice, buf: i64, byte_len: i64) -> Result<[u8], text>:
+    if byte_len < 0:
+        return Err("ROCm: download byte_len {byte_len} must be >= 0")
+    if byte_len == 0:
+        return Ok([])
+    if buf == 0:
+        return Err("ROCm: download source buffer pointer is null")
+    if byte_len > 9223372036854775807 - 8:
+        return Err("ROCm: download byte_len {byte_len} overflows host allocation")
     val host = spl_wffi_call_i64(dev.c_malloc, [byte_len + 8], 1)
+    if host == 0:
+        return Err("ROCm: host allocation of {byte_len} bytes failed")
     val rc = spl_wffi_call_i64(dev.f_dtoh, [host, buf, byte_len], 3)
     if rc != 0:
         spl_wffi_call_i64(dev.c_free, [host], 1)
@@ -308,9 +354,17 @@ pub fn rocm_kernel(dev: RocmDevice, kernel: text, source: text) -> Result<i64, t
     if cached.is_some():
         return Ok(cached.unwrap())
     val s = dev.scratch
+    if s == 0:
+        return Err("ROCm: host scratch buffer is not allocated")
     val w = s + 16
     val c_src = _cstring(dev, source)
     val c_name = _cstring(dev, kernel + ".hip")
+    if c_src == 0 or c_name == 0:
+        if c_src != 0:
+            spl_wffi_call_i64(dev.c_free, [c_src], 1)
+        if c_name != 0:
+            spl_wffi_call_i64(dev.c_free, [c_name], 1)
+        return Err("ROCm: host allocation of hipRTC source failed")
     val rc_create = spl_wffi_call_i64(dev.f_rtc_create, [s, c_src, c_name, 0, 0, 0], 6)
     spl_wffi_call_i64(dev.c_free, [c_src], 1)
     spl_wffi_call_i64(dev.c_free, [c_name], 1)
@@ -319,20 +373,32 @@ pub fn rocm_kernel(dev: RocmDevice, kernel: text, source: text) -> Result<i64, t
     val prog = _read_i64(s)
     val rc_compile = spl_wffi_call_i64(dev.f_rtc_compile, [prog, 0, 0], 3)
     if rc_compile != 0:
-        spl_wffi_call_i64(dev.f_rtc_log_size, [prog, w], 2)
-        val log_n = _read_i64(w)
-        val log_buf = spl_wffi_call_i64(dev.c_malloc, [log_n + 8], 1)
-        spl_wffi_call_i64(dev.f_rtc_log, [prog, log_buf], 2)
-        val log = _text_at(log_buf, log_n)
-        spl_wffi_call_i64(dev.c_free, [log_buf], 1)
+        var log = "(no log)"
+        if spl_wffi_call_i64(dev.f_rtc_log_size, [prog, w], 2) == 0:
+            val log_n = _read_i64(w)
+            if log_n > 0 and log_n <= 16777216:
+                val log_buf = spl_wffi_call_i64(dev.c_malloc, [log_n + 8], 1)
+                if log_buf != 0:
+                    if spl_wffi_call_i64(dev.f_rtc_log, [prog, log_buf], 2) == 0:
+                        log = _text_at(log_buf, log_n)
+                    spl_wffi_call_i64(dev.c_free, [log_buf], 1)
         spl_wffi_call_i64(dev.f_rtc_destroy, [s], 1)
         return Err("ROCm: hiprtc compile of {kernel} failed rc={rc_compile}: {log}")
-    spl_wffi_call_i64(dev.f_rtc_code_size, [prog, w], 2)
+    val rc_csize = spl_wffi_call_i64(dev.f_rtc_code_size, [prog, w], 2)
     val code_n = _read_i64(w)
+    if rc_csize != 0 or code_n <= 0 or code_n > 268435456:
+        spl_wffi_call_i64(dev.f_rtc_destroy, [s], 1)
+        return Err("ROCm: hiprtcGetCodeSize failed rc={rc_csize} size={code_n}")
     val code = spl_wffi_call_i64(dev.c_malloc, [code_n + 8], 1)
-    spl_wffi_call_i64(dev.f_rtc_code, [prog, code], 2)
+    if code == 0:
+        spl_wffi_call_i64(dev.f_rtc_destroy, [s], 1)
+        return Err("ROCm: host allocation of {code_n} code bytes failed")
+    val rc_cget = spl_wffi_call_i64(dev.f_rtc_code, [prog, code], 2)
     # The code object was copied into `code`, so the program is no longer needed.
     spl_wffi_call_i64(dev.f_rtc_destroy, [s], 1)
+    if rc_cget != 0:
+        spl_wffi_call_i64(dev.c_free, [code], 1)
+        return Err(_hip_err("hiprtcGetCode", rc_cget))
     val rc_load = spl_wffi_call_i64(dev.f_modload, [w, code], 2)
     # `code` is intentionally NOT freed: the HIP docs do not say whether
     # hipModuleLoadData copies the image or keeps a pointer into it. Kernels are
@@ -342,6 +408,8 @@ pub fn rocm_kernel(dev: RocmDevice, kernel: text, source: text) -> Result<i64, t
         return Err(_hip_err("hipModuleLoadData", rc_load))
     val module = _read_i64(w)
     val c_kernel = _cstring(dev, kernel)
+    if c_kernel == 0:
+        return Err("ROCm: host allocation of kernel name failed")
     val rc_fn = spl_wffi_call_i64(dev.f_getfn, [w, module, c_kernel], 3)
     spl_wffi_call_i64(dev.c_free, [c_kernel], 1)
     if rc_fn != 0:
@@ -360,11 +428,19 @@ pub fn rocm_f32_word(v: f64) -> i64:
 # in the device's launch scratch, so launches are issued one at a time from one
 # thread per device handle.
 pub fn rocm_launch(dev: RocmDevice, kfn: i64, grid_x: i64, block_x: i64, ptr_args: [i64], word_args: [i64]) -> Result<i64, text>:
+    if block_x < 1:
+        return Err("ROCm: block size {block_x} must be >= 1")
+    if grid_x < 1:
+        return Ok(0)
+    if kfn == 0:
+        return Err("ROCm: invalid kernel function handle")
     val np = ptr_args.len()
     val nw = word_args.len()
-    if np * 8 + nw * 4 > LAUNCH_PARAMS_OFF or (np + nw) * 8 > LAUNCH_CFG_OFF - LAUNCH_PARAMS_OFF:
+    if np > LAUNCH_PARAMS_OFF / 8 or nw > (LAUNCH_PARAMS_OFF - np * 8) / 4 or np + nw > (LAUNCH_CFG_OFF - LAUNCH_PARAMS_OFF) / 8:
         return Err("ROCm: too many kernel arguments")
     val base = dev.launch_scratch
+    if base == 0:
+        return Err("ROCm: launch scratch buffer is not allocated")
     var argv: [u8] = []
     var params: [u8] = []
     var i: i64 = 0

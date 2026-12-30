@@ -33,11 +33,12 @@ use compiler.common.gc_config.{is_nogc_family, is_gc_family, is_noalloc_family, 
 use compiler.core.interpreter.eval_state.{eval_warnings}
 use compiler.common.diagnostics.interpreter_policy_ids.{interpreter_policy_tag}
 use compiler.core.interpreter.eval_tables.{
-    func_register_return_type, func_table_lookup, func_table_register,
-    func_table_register_owned, func_import_binding_register, func_import_binding_lookup,
+    func_register_return_type, func_table_lookup, func_table_lookup_owned, func_table_register,
+    func_table_register_owned, func_import_binding_register, func_star_import_register,
     func_import_binding_names, func_resolve_for_caller,
+    func_owner_count, func_flat_is_collided,
     func_module_namespace_register, func_module_namespace_lookup,
-    struct_table_lookup, struct_table_register, struct_table_register_owned,
+    struct_table_lookup, struct_table_lookup_owned, struct_table_register, struct_table_register_owned,
     decl_owner_file_set, func_register_ordered_query_method_v1
 }
 use compiler.core.interpreter.interp_resource_tracker.{
@@ -62,6 +63,9 @@ use compiler.core.interpreter.module_loader_resolve.{resolve_module_path, module
 use compiler.core.interpreter.module_loader_lazy.{lazy_parse_enabled, lazy_in_fallback, load_module_lazy, lazy_release_module, lazy_env_cache_reset}
 use compiler.core.interpreter.eval_decls.{eval_decl}
 use compiler.core.interpreter.env.{env_lookup}
+use compiler.core.unit_constraint.{unit_mark_method_v1}
+use compiler.core.types.{unit_decl_find, unit_decl_short_symbol_at, type_tag_name}
+use compiler.core.interpreter.value.{val_unit_type_register, val_unit_suffix_register}
 
 # AST Declaration Tags (from ast.spl)
 pub val DECL_FN = 1
@@ -78,6 +82,7 @@ val DECL_AOP_ADVICE = 14
 val DECL_ARCH_RULE = 16
 val DECL_LAZY_VAL = 12     # lazy val name = expr (mirrors ast.spl DECL_LAZY_VAL)
 val DECL_TYPE_ALIAS = 17   # type X = Y (mirrors ast.spl DECL_TYPE_ALIAS)
+val DECL_FN_ALIAS = 18     # fn a = b (mirrors ast.spl DECL_FN_ALIAS)
 
 # Helper struct for building CoreDecl (defined in ast_types.spl)
 # Since we can't use generics at runtime, we construct these manually
@@ -239,12 +244,13 @@ fn force_deferred_module(name: text, caller_file: text) -> i64:
     load_result
 
 fn _deferred_symbol_materialized(symbol_name: text, caller_file: text) -> bool:
-    val fn_decl = func_table_lookup(symbol_name)
     val bound_decl = func_resolve_for_caller(caller_file, symbol_name)
+    val fn_decl = func_table_lookup(symbol_name)
+    val fn_unique = fn_decl >= 0 and func_owner_count(symbol_name) < 2 and not func_flat_is_collided(symbol_name)
     val namespace_owner = func_module_namespace_lookup(caller_file, symbol_name)
     val struct_decl = struct_table_lookup(symbol_name)
     val global_vid = env_lookup(symbol_name)
-    fn_decl >= 0 or bound_decl >= 0 or namespace_owner != "" or struct_decl >= 0 or global_vid >= 0
+    bound_decl >= 0 or fn_unique or namespace_owner != "" or struct_decl >= 0 or global_vid >= 0
 
 pub fn try_force_any_deferred_for(symbol_name: text, caller_file: text) -> i64:
     # Probe O(1) reverse indices: exact (caller, symbol) first, then caller wildcards.
@@ -325,12 +331,16 @@ pub fn module_loader_init():
     _module_surface_keys_by_file = {}
     _in_flight_modules = {}
     _in_flight_val_names = {}
+    _in_flight_deps_modules = {}
+    _in_flight_star_waiters = {}
     module_resolve_cache_reset()
     lazy_env_cache_reset()
     irt_init()
 
 var _in_flight_modules: Dict<text, bool> = {}
 var _in_flight_val_names: Dict<text, bool> = {}
+var _in_flight_deps_modules: Dict<text, bool> = {}
+var _in_flight_star_waiters: Dict<text, [text]> = {}
 
 pub fn module_mark_in_flight(resolved_path: text, decls: [i64]):
     if resolved_path == "":
@@ -347,6 +357,10 @@ pub fn module_clear_in_flight(resolved_path: text):
     if resolved_path == "":
         return
     _in_flight_modules[resolved_path] = false
+    _in_flight_deps_modules[resolved_path] = false
+    if _in_flight_star_waiters.has(resolved_path):
+        val empty_waiters: [text] = []
+        _in_flight_star_waiters[resolved_path] = empty_waiters
 
 # reason: internal module-loader in-flight status predicate across interpreter split modules
 @allow(primitive_api)
@@ -440,11 +454,53 @@ pub fn module_bind_exports_for_caller(module_name: text, caller_file: text):
     if module_parts.len() > 0:
         func_module_namespace_register(
             caller_file, module_parts[module_parts.len() - 1], owner_file)
+    _bind_module_exports(owner_index, owner_file, caller_file, [])
+
+fn _record_in_flight_star_waiter(owner_file: text, caller_file: text):
+    if owner_file == "" or caller_file == "" or caller_file == owner_file:
+        return
+    if not (_in_flight_deps_modules.has(owner_file) and _in_flight_deps_modules[owner_file] == true):
+        return
+    var waiters: [text] = if _in_flight_star_waiters.has(owner_file): _in_flight_star_waiters[owner_file] else: []
+    if not waiters.contains(caller_file):
+        waiters.push(caller_file)
+        _in_flight_star_waiters[owner_file] = waiters
+
+fn _replay_in_flight_star_waiters(resolved_path: text):
+    if resolved_path == "":
+        return
+    _in_flight_deps_modules[resolved_path] = false
+    if not _in_flight_star_waiters.has(resolved_path):
+        return
+    val waiters = _in_flight_star_waiters[resolved_path]
+    val empty_waiters: [text] = []
+    _in_flight_star_waiters[resolved_path] = empty_waiters
+    if waiters.len() == 0:
+        return
+    val self_idx = module_find_by_file_path(resolved_path)
+    if self_idx < 0:
+        return
+    for waiter_file in waiters:
+        _bind_module_exports(self_idx, resolved_path, waiter_file, [])
+
+fn _bind_module_exports(owner_index: i64, owner_file: text, caller_file: text, path: [i64]):
+    # Facades may re-export each other in a cycle.
+    if path.contains(owner_index):
+        return
+    # If this owner's dependency loop is still running, later `export use m.*`
+    # entries may not be loaded yet; record caller_file for replay once all
+    # direct dependencies of owner_file are loaded.
+    _record_in_flight_star_waiter(owner_file, caller_file)
     for name in loaded_module_exports[owner_index]:
-        if name != "" and name != "*" and not name.ends_with(".*"):
+        if name.ends_with(".*"):
+            # `export use m.*`: bind what `m` exports to `m` itself.
+            val source_file = resolve_module_path(name[0:name.len() - 2], owner_file)
+            val source_index = module_find_by_file_path(source_file)
+            if source_index >= 0:
+                _bind_module_exports(source_index, source_file, caller_file, path + [owner_index])
+        elif name != "" and name != "*":
             # A broad import must not replace a caller's explicit item binding.
-            if func_import_binding_lookup(caller_file, name) == "":
-                func_import_binding_register(caller_file, name, owner_file)
+            func_star_import_register(caller_file, name, owner_file)
 
 # ===== Module Load Depth Guard =====
 
@@ -502,7 +558,13 @@ fn extract_module_exports(decls: [i64]) -> [text]:
             # Get exported names from decl_imports field
             val names = decl_get_imports(did)
             for name in names:
-                exports.push(name)
+                # A re-export is recorded as `m.A` or `m.B:C`; importers write
+                # `A` and `C`, and this module's own binding leads to `m`.
+                if name.contains(".") and not name.ends_with(".*"):
+                    val public_name = name.substring(name.last_index_of(":") + 1)
+                    exports.push(public_name.substring(public_name.last_index_of(".") + 1))
+                else:
+                    exports.push(name)
 
     # If no explicit exports found, export all functions
     if exports.len() == 0:
@@ -512,13 +574,13 @@ fn extract_module_exports(decls: [i64]) -> [text]:
         for did in decls:
             val tag = decl_get_tag(did)
 
-            if tag == DECL_FN:
+            if tag == DECL_FN or tag == DECL_FN_ALIAS:
                 val name = decl_get_name(did)
                 exports.push(name)
             # Classes too: a glob/whole-module import binds each class name
             # to this owner, so a same-named class of a later module cannot
             # take the caller's bare name (owner decision 2026-11-27).
-            if tag == DECL_STRUCT:
+            if tag == DECL_STRUCT or tag == DECL_TYPE_ALIAS:
                 exports.push(decl_get_name(did))
 
     exports
@@ -543,6 +605,10 @@ fn register_module_functions(decls: [i64], mod_path: text):
         if tag == DECL_FN:
             val name = decl_get_name(did)
             val ret_type = decl_get_ret_type(did)
+            # coverage owner-attribution (pure-Simple counterpart of seed
+            # RC1/RC2): record owner BEFORE func_table_register so collision
+            # diagnostics and same-owner re-registration checks see mod_path.
+            decl_owner_file_set(did, mod_path)
             func_table_register(name, did)
             func_table_register_owned(mod_path, name, did)
             func_register_return_type(name, ret_type)
@@ -550,11 +616,6 @@ fn register_module_functions(decls: [i64], mod_path: text):
             # later bare-name collision from another module doesn't let this
             # module's unload delete the OTHER module's live registration.
             irt_track_func_owned(mod_path, name, did)
-            # coverage owner-attribution (pure-Simple counterpart of seed
-            # RC1/RC2): so decision/line probes fired while executing this
-            # function get filed under the module that DEFINED it, not the
-            # module that happens to be parsing right now.
-            decl_owner_file_set(did, mod_path)
 
         if tag == DECL_EXTERN_FN:
             val name = decl_get_name(did)
@@ -564,19 +625,120 @@ fn register_module_functions(decls: [i64], mod_path: text):
 
         if tag == DECL_IMPL:
             val target = decl_get_name(did)
+            val unit_mark = unit_mark_method_v1()
+            var impl_alias_ids: [i64] = []
             for method_id in decl_get_body(did):
+                if decl_get_tag(method_id) == DECL_FN_ALIAS:
+                    impl_alias_ids.push(method_id)
+                    continue
                 val method_name = decl_get_name(method_id)
+                # coverage owner-attribution — impl-block methods (RC1 equivalent);
+                # set before func_table_register so collision checks see mod_path.
+                decl_owner_file_set(method_id, mod_path)
                 func_table_register(method_name, method_id)
                 func_table_register_owned(mod_path, method_name, method_id)
                 func_register_ordered_query_method_v1(target, method_name, method_id)
                 func_register_return_type(method_name, decl_get_ret_type(method_id))
+                if method_name == unit_mark:
+                    val_unit_type_register(target, decl_get_ret_type(method_id))
+                    val uidx = unit_decl_find(target)
+                    if uidx >= 0:
+                        val sfx = unit_decl_short_symbol_at(uidx)
+                        if sfx != "":
+                            val_unit_suffix_register(sfx, target)
                 irt_track_func_owned(mod_path, method_name, method_id)
-                # coverage owner-attribution — impl-block methods (RC1 equivalent).
-                decl_owner_file_set(method_id, mod_path)
+            if impl_alias_ids.len() > 0:
+                var ma_map: Dict<text, text> = {}
+                for ma_id in impl_alias_ids:
+                    val ma_imports = decl_get_imports(ma_id)
+                    if ma_imports.len() > 0:
+                        ma_map[decl_get_name(ma_id)] = ma_imports[0]
+                for ma_name in ma_map.keys():
+                    var ma_cur = ma_map[ma_name]
+                    var ma_seen: [text] = [ma_name]
+                    var ma_cyclic = false
+                    while ma_map.contains_key(ma_cur):
+                        if ma_seen.contains(ma_cur):
+                            ma_cyclic = true
+                            break
+                        ma_seen.push(ma_cur)
+                        ma_cur = ma_map[ma_cur]
+                    if ma_cyclic:
+                        eval_set_error("cyclic method alias: " + ma_name)
+                        return
+                    val target_mangled = target + "__" + ma_cur
+                    var target_method_did = func_table_lookup_owned(mod_path, target_mangled)
+                    if target_method_did < 0:
+                        target_method_did = func_table_lookup(target_mangled)
+                    if target_method_did >= 0:
+                        val alias_mangled = target + "__" + ma_name
+                        func_table_register(alias_mangled, target_method_did)
+                        func_table_register_owned(mod_path, alias_mangled, target_method_did)
+                        func_register_ordered_query_method_v1(target, alias_mangled, target_method_did)
+                        func_register_return_type(alias_mangled, decl_get_ret_type(target_method_did))
+                        irt_track_func_owned(mod_path, alias_mangled, target_method_did)
 
         if tag == DECL_ENUM:
             val name = decl_get_name(did)
             irt_track_enum(mod_path, name)
+
+fn register_module_aliases(decls: [i64], mod_path: text) -> bool:
+    var fn_alias_targets: Dict<text, text> = {}
+    var type_alias_targets: Dict<text, text> = {}
+    for did in decls:
+        val tag = decl_get_tag(did)
+        if tag == DECL_FN_ALIAS:
+            val imps = decl_get_imports(did)
+            if imps.len() > 0:
+                fn_alias_targets[decl_get_name(did)] = imps[0]
+        elif tag == DECL_TYPE_ALIAS:
+            val raw_ty_name = type_tag_name(decl_get_ret_type(did))
+            val lt_pos = raw_ty_name.index_of("<")
+            val base_ty_name = if lt_pos > 0: raw_ty_name[0:lt_pos] else: raw_ty_name
+            if base_ty_name != "":
+                type_alias_targets[decl_get_name(did)] = base_ty_name
+    for fa_name in fn_alias_targets.keys():
+        var fa_cur = fn_alias_targets[fa_name]
+        var fa_seen: [text] = [fa_name]
+        var fa_cyclic = false
+        while fn_alias_targets.contains_key(fa_cur):
+            if fa_seen.contains(fa_cur):
+                fa_cyclic = true
+                break
+            fa_seen.push(fa_cur)
+            fa_cur = fn_alias_targets[fa_cur]
+        if fa_cyclic:
+            eval_set_error("cyclic function alias: " + fa_name)
+            return false
+        var target_did = func_table_lookup_owned(mod_path, fa_cur)
+        if target_did < 0:
+            target_did = func_table_lookup(fa_cur)
+        if target_did >= 0:
+            func_table_register(fa_name, target_did)
+            func_table_register_owned(mod_path, fa_name, target_did)
+            func_register_return_type(fa_name, decl_get_ret_type(target_did))
+            irt_track_func_owned(mod_path, fa_name, target_did)
+    for ta_name in type_alias_targets.keys():
+        var ta_cur = type_alias_targets[ta_name]
+        var ta_seen: [text] = [ta_name]
+        var ta_cyclic = false
+        while type_alias_targets.contains_key(ta_cur):
+            if ta_seen.contains(ta_cur):
+                ta_cyclic = true
+                break
+            ta_seen.push(ta_cur)
+            ta_cur = type_alias_targets[ta_cur]
+        if ta_cyclic:
+            eval_set_error("cyclic type alias: " + ta_name)
+            return false
+        var target_struct_did = struct_table_lookup_owned(mod_path, ta_cur)
+        if target_struct_did < 0:
+            target_struct_did = struct_table_lookup(ta_cur)
+        if target_struct_did >= 0:
+            struct_table_register(ta_name, target_struct_did)
+            struct_table_register_owned(mod_path, ta_name, target_struct_did)
+            irt_track_struct_owned(mod_path, ta_name, target_struct_did)
+    true
 
 # ===== Public API =====
 
@@ -640,6 +802,10 @@ fn load_module_register_only(module_name: text, current_file: text) -> i64:
         decl_owner_file_set(appended_did, resolved_path)
     val exports = extract_module_exports(appended_decls)
     register_module_functions(appended_decls, resolved_path)
+    if eval_had_error or not register_module_aliases(appended_decls, resolved_path):
+        val _ = interp_unload_module(module_name)
+        _module_load_depth = _module_load_depth - 1
+        return 0
     module_mark_loaded(module_name, resolved_path, exports)
     record_module_surface(resolved_path, appended_decls)
 
@@ -728,6 +894,7 @@ fn load_module(module_name: text, current_file: text) -> i64:
     # freshly appended decl range is still in hand.
     record_module_surface(resolved_path, appended_decls)
     module_mark_in_flight(resolved_path, appended_decls)
+    _in_flight_deps_modules[resolved_path] = true
 
     # Resolve the snapshotted dependencies after marking this owner so cyclic
     # facades terminate, but before returning success to the importing module.
@@ -761,6 +928,18 @@ fn load_module(module_name: text, current_file: text) -> i64:
             _module_load_depth = _module_load_depth - 1
             return 0
         dependency_index = dependency_index + 1
+
+    # All direct dependencies of this module are now loaded (or are ancestors
+    # already in flight). Replay star-import bindings for any callers that
+    # star-imported this module while its dependency loop was still running.
+    if not eval_had_error:
+        _replay_in_flight_star_waiters(resolved_path)
+
+    if eval_had_error or not register_module_aliases(appended_decls, resolved_path):
+        module_clear_in_flight(resolved_path)
+        val _ = interp_unload_module(module_name)
+        _module_load_depth = _module_load_depth - 1
+        return 0
 
     # Imported modules own their global declarations. Registering functions is
     # insufficient: their functions immediately read val/var state (the SPipe
@@ -1062,7 +1241,7 @@ pub fn record_module_surface(resolved_path: text, decls: [i64]):
     var opaque = false
     for did in decls:
         val tag = decl_get_tag(did)
-        if tag == DECL_FN or tag == DECL_EXTERN_FN or tag == DECL_STRUCT or tag == DECL_CLASS or tag == DECL_VAL or tag == DECL_VAR or tag == DECL_LAZY_VAL or tag == DECL_TYPE_ALIAS or tag == DECL_CLI or tag == DECL_ENUM:
+        if tag == DECL_FN or tag == DECL_FN_ALIAS or tag == DECL_EXTERN_FN or tag == DECL_STRUCT or tag == DECL_CLASS or tag == DECL_VAL or tag == DECL_VAR or tag == DECL_LAZY_VAL or tag == DECL_TYPE_ALIAS or tag == DECL_CLI or tag == DECL_ENUM:
             val provided_name = decl_get_name(did)
             _record_surface_provided(resolved_path, provided_name)
         if tag == DECL_ENUM:
@@ -1073,9 +1252,11 @@ pub fn record_module_surface(resolved_path: text, decls: [i64]):
                 val body_name = decl_get_name(body_did)
                 _record_surface_provided(resolved_path, body_name)
         if tag == DECL_IMPL:
+            val impl_target = decl_get_name(did)
             for method_did in decl_get_body(did):
                 val method_name = decl_get_name(method_did)
-                _record_surface_provided(resolved_path, method_name)
+                val provided_method = if decl_get_tag(method_did) == DECL_FN_ALIAS: impl_target + "__" + method_name else: method_name
+                _record_surface_provided(resolved_path, provided_method)
         if tag == DECL_EXPORT:
             # `export a, b, c` lists and the export half of
             # `export use m.{A, B as C}` — both recorded as DECL_EXPORT with

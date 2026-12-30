@@ -1,0 +1,340 @@
+"""
+## Purpose and audience
+Purpose: Prove full-places eviction (gave_way), authenticated-child memory exemption,
+hard memory ceiling (2 * budget_bytes), budget_reported hysteresis reset,
+held-buffer receive_overflow, reset while input is stashed, and password answer
+preservation in an early-ending round.
+Audience: maintainers of std.nogc_async_mut.net_service.
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.io_runtime.{file_delete}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default, SVC_HELD_BYTES}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPoolCore, PASSWORD_REPLY_BYTES}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_core.{PumpCore, PUMP_SLOT_SPAN}
+use std.nogc_async_mut.net_service.pump_types.{
+    SvcAction, SvcPeer, SvcChildEvent, SvcSession, SvcDeadline, PumpOp
+}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.sffi.host_heap.{heap_aux_live_bytes}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+
+var _log: [text] = []
+var _closes: [text] = []
+var _audit_path: text = ""
+
+class TestSession:
+    serial: i64
+
+    me on_open(peer: SvcPeer, now_ms: i64) -> [SvcAction]:
+        self.serial = peer.conn_id / PUMP_SLOT_SPAN
+        _log.push("open {self.serial}")
+        []
+
+    me on_bytes(data: [u8], now_ms: i64) -> [SvcAction]:
+        _log.push("bytes {self.serial} {data.len()}")
+        if data.len() > 0:
+            val code = data[0].to_i64()
+            if code == 65:
+                return [SvcAction.Authenticated("alice")]
+            if code == 80:
+                return [SvcAction.PauseRead(true)]
+            if code == 86:
+                return [SvcAction.CheckPassword(1, "verifier", data[1:data.len()])]
+        []
+
+    me on_sent(bytes: i64, queued: i64, now_ms: i64) -> [SvcAction]:
+        []
+
+    me on_deadline(why: SvcDeadline, now_ms: i64) -> [SvcAction]:
+        []
+
+    me on_child(event: SvcChildEvent, now_ms: i64) -> [SvcAction]:
+        []
+
+    me on_password(job: i64, answer: PasswordAnswer, now_ms: i64) -> [SvcAction]:
+        _log.push("password {self.serial} {job} {answer}")
+        []
+
+    me on_close(reason: text, now_ms: i64):
+        _closes.push("{self.serial}:{reason}")
+        _log.push("close {self.serial} {reason}")
+
+    fn pending_frame_bytes() -> i64:
+        0
+
+fn new_session(slot: i64) -> SvcSession:
+    val s = TestSession(serial: 0)
+    SvcSession(
+        on_open: \peer, now: s.on_open(peer, now),
+        on_bytes: \data, now: s.on_bytes(data, now),
+        on_sent: \bytes, queued, now: s.on_sent(bytes, queued, now),
+        on_deadline: \why, now: s.on_deadline(why, now),
+        on_child: \event, now: s.on_child(event, now),
+        on_password: \job, answer, now: s.on_password(job, answer, now),
+        on_close: \reason, now: s.on_close(reason, now),
+        pending_frame_bytes: \: s.pending_frame_bytes()
+    )
+
+fn make_limits(max_conn: i64, per_peer: i64) -> SvcLimits:
+    var limits = svc_limits_default()
+    limits.max_connections = max_conn
+    limits.max_connections_per_peer = per_peer
+    limits.preauth_deadline_ms = 60000
+    limits.idle_timeout_ms = 60000
+    limits
+
+fn new_core(max_conn: i64, per_peer: i64) -> PumpCore:
+    _log = []
+    _closes = []
+    PumpCore.new("test", make_limits(max_conn, per_peer), new_session)
+
+fn new_pump(max_conn: i64) -> ServicePump:
+    _log = []
+    _closes = []
+    _audit_path = "/tmp/net_service_full_places_{time_now_unix_micros()}.log"
+    expect(svc_audit_open(_audit_path, false).is_ok()).to_equal(true)
+    var pump = ServicePump.new("fp", make_limits(max_conn, max_conn),
+        server_lifecycle_v1_new("fp", server_lifecycle_default_quota()), new_session)
+    expect(pump.listen("127.0.0.1:0", 0).is_ok()).to_equal(true)
+    pump
+
+fn bytes_of(b: u8, n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(b)
+        i = i + 1
+    out
+
+describe "PumpCore full-places eviction (gave_way)":
+    it "evicts the oldest unauthenticated connection of the heaviest host":
+        var core = new_core(4, 4)
+        val a1 = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        val a2 = core.accepted(1, 0, 0, "10.0.0.1:2", "l", 20)
+        val b1 = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 5)
+        val a3 = core.accepted(1, 0, 0, "10.0.0.1:3", "l", 30)
+        core.take_ops()
+        # Host 10.0.0.1 holds 3 unauth, 10.0.0.2 holds 1 (older), newcomer 10.0.0.3 holds 0.
+        val c1 = core.accepted(1, 0, 0, "10.0.0.3:1", "l", 40)
+        expect(c1 > 0).to_equal(true)
+        expect(core.active).to_equal(4)
+        expect(core.find(a1)).to_equal(-1)
+        expect(core.find(a2) >= 0).to_equal(true)
+        expect(core.find(a3) >= 0).to_equal(true)
+        expect(core.find(b1) >= 0).to_equal(true)
+        expect(_closes).to_equal(["1:gave_way"])
+        var saw_waiting = false
+        for op in core.take_ops():
+            match op:
+                case PumpOp.AuditWaiting(event):
+                    if event.reason == "gave_way":
+                        saw_waiting = true
+                case _: pass_do_nothing
+        expect(saw_waiting).to_equal(true)
+
+    it "breaks host-count ties by oldest connection overall":
+        var core = new_core(4, 4)
+        val a1 = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 20)
+        val b1 = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 10)
+        val a2 = core.accepted(1, 0, 0, "10.0.0.1:2", "l", 30)
+        val b2 = core.accepted(1, 0, 0, "10.0.0.2:2", "l", 40)
+        core.take_ops()
+        val c1 = core.accepted(1, 0, 0, "10.0.0.3:1", "l", 50)
+        expect(c1 > 0).to_equal(true)
+        expect(core.find(b1)).to_equal(-1)
+        expect(core.find(a1) >= 0).to_equal(true)
+        expect(_closes).to_equal(["2:gave_way"])
+
+    it "refuses newcomer when its host already holds at least as many unauth connections":
+        var core = new_core(4, 4)
+        val a1 = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        val a2 = core.accepted(1, 0, 0, "10.0.0.1:2", "l", 20)
+        val b1 = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 30)
+        val b2 = core.accepted(1, 0, 0, "10.0.0.2:2", "l", 40)
+        core.take_ops()
+        val b3 = core.accepted(1, 0, 0, "10.0.0.2:3", "l", 50)
+        expect(b3).to_equal(0)
+        expect(core.find(a1) >= 0).to_equal(true)
+        expect(core.find(a2) >= 0).to_equal(true)
+        expect(_closes).to_equal([])
+
+    it "never evicts authenticated, child, or password-checking connections":
+        var core = new_core(3, 3)
+        core.passwords = PasswordPoolCore.new(1, 1, 1000)
+        core.passwords.worker_started(core.passwords.next_to_start(0))
+        val auth = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        core.received(auth, [65u8], 11)
+        val child = core.accepted(2, auth, 1, "10.0.0.1:2", "l", 12)
+        val checking = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 13)
+        core.received(checking, "Vpw".bytes(), 14)
+        core.take_ops()
+        val newcomer = core.accepted(1, 0, 0, "10.0.0.3:1", "l", 15)
+        expect(newcomer).to_equal(0)
+        expect(core.find(auth) >= 0).to_equal(true)
+        expect(core.find(child) >= 0).to_equal(true)
+        expect(core.find(checking) >= 0).to_equal(true)
+        expect(_closes).to_equal([])
+
+    it "checks max_connections_per_peer before evicting another host":
+        var core = new_core(3, 1)
+        val a1 = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        val a2 = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 20)
+        val b1 = core.accepted(1, 0, 0, "10.0.0.3:1", "l", 30)
+        core.take_ops()
+        val b2 = core.accepted(1, 0, 0, "10.0.0.3:2", "l", 40)
+        expect(b2).to_equal(0)
+        expect(core.find(a1) >= 0).to_equal(true)
+        expect(core.find(a2) >= 0).to_equal(true)
+        expect(core.find(b1) >= 0).to_equal(true)
+
+    it "evicts an unauthenticated connection when memory_full blocks a new slot":
+        var core = new_core(4, 4)
+        val a1 = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        val a2 = core.accepted(1, 0, 0, "10.0.0.1:2", "l", 20)
+        core.memory_full = true
+        core.take_ops()
+        val b1 = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 30)
+        expect(b1 > 0).to_equal(true)
+        expect(core.find(a1)).to_equal(-1)
+        expect(core.find(a2) >= 0).to_equal(true)
+        expect(core.active).to_equal(2)
+        expect(_closes).to_equal(["1:gave_way"])
+        var saw_waiting = false
+        for op in core.take_ops():
+            match op:
+                case PumpOp.AuditWaiting(event):
+                    if event.reason == "gave_way":
+                        saw_waiting = true
+                case _: pass_do_nothing
+        expect(saw_waiting).to_equal(true)
+
+describe "PumpCore authenticated-child memory exemption":
+    it "admits a child of an authenticated parent even when memory_full is true":
+        var core = new_core(4, 4)
+        val parent = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        core.received(parent, [65u8], 11)
+        core.memory_full = true
+        core.take_ops()
+        val child = core.accepted(2, parent, 1, "10.0.0.1:2", "l", 12)
+        expect(child > 0).to_equal(true)
+        expect(core.active).to_equal(2)
+
+    it "still refuses a child of an unauthenticated parent when memory_full is true":
+        var core = new_core(4, 4)
+        val parent = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        core.memory_full = true
+        core.take_ops()
+        val child = core.accepted(2, parent, 1, "10.0.0.1:2", "l", 11)
+        expect(child).to_equal(0)
+
+describe "PumpCore receive_overflow and stashed input on reset":
+    it "closes with receive_overflow when held buffer cannot fit incoming bytes":
+        var core = new_core(2, 2)
+        val c1 = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        core.received(c1, [80u8], 11)
+        expect(core.stash(c1, bytes_of(70u8, SVC_HELD_BYTES))).to_equal(true)
+        expect(core.stash(c1, [70u8])).to_equal(false)
+        core.received(c1, [70u8], 12)
+        expect(core.find(c1)).to_equal(-1)
+        expect(_closes).to_equal(["1:receive_overflow"])
+
+    it "wipes stashed input on reset so the next client of the slot sees nothing":
+        var core = new_core(2, 2)
+        val c1 = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        core.received(c1, [80u8], 11)
+        core.stash(c1, [70u8, 1u8, 2u8, 3u8])
+        expect(core.conns[0].held.len()).to_equal(4)
+        core.finish(c1, "peer_reset", 12)
+        expect(core.conns[0].held.len()).to_equal(0)
+        val c2 = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 13)
+        expect(c2 % PUMP_SLOT_SPAN).to_equal(0)
+        expect(core.conns[0].held.len()).to_equal(0)
+        # Stale completion for c1 does nothing.
+        core.received(c1, [], 14)
+        expect(core.find(c2) >= 0).to_equal(true)
+
+    it "delivers a password answer that arrived while input was stashed":
+        var core = new_core(2, 2)
+        core.passwords = PasswordPoolCore.new(1, 1, 1000)
+        core.passwords.worker_started(core.passwords.next_to_start(0))
+        val c1 = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 10)
+        core.received(c1, "Vpw".bytes(), 11)
+        core.passwords.sent(core.passwords.next_to_send(11))
+        core.stash(c1, [70u8, 1u8, 2u8])
+        var reply = [0u8; PASSWORD_REPLY_BYTES]
+        reply[7] = 1u8
+        reply[8] = 1u8
+        core.passwords.received(0, reply, 12)
+        core.answer_passwords(12)
+        expect(_log.contains("password 1 1 PasswordAnswer::Match")).to_equal(true)
+        expect(_log.contains("bytes 1 3")).to_equal(true)
+
+describe "ServicePump memory ceiling and budget_reported reset":
+    it "returns Err when retained bytes exceed 2 * budget_bytes":
+        var pump = new_pump(4)
+        pump.reclaim.functional = true
+        pump.reclaim.root_proven = true
+        pump.reclaim.budget_bytes = 1000
+        pump.reclaim.base_bytes = heap_aux_live_bytes() - 2001
+        val result = pump.run_once(1, 0)
+        expect(result.is_err()).to_equal(true)
+        match result:
+            case Err(msg): expect(msg).to_contain("hard ceiling")
+            case Ok(_): fail("expected Err")
+        file_delete(_audit_path)
+
+    it "resets budget_reported when retained bytes drop clearly below budget":
+        var pump = new_pump(4)
+        pump.reclaim.functional = true
+        pump.reclaim.root_proven = true
+        pump.reclaim.budget_bytes = 1000
+        pump.reclaim.base_bytes = heap_aux_live_bytes() - 1200
+        pump.core.memory_full = true
+        val first = pump.budget_trouble()
+        expect(first != "").to_equal(true)
+        expect(pump.budget_reported).to_equal(true)
+        # Drop to 800 (above 75% hysteresis threshold): stays reported.
+        pump.reclaim.base_bytes = heap_aux_live_bytes() - 800
+        pump.run_once(1, 0)
+        expect(pump.budget_reported).to_equal(true)
+        # Drop to 700 (below 75% threshold): resets so a future exhaustion reports again.
+        pump.reclaim.base_bytes = heap_aux_live_bytes() - 700
+        pump.run_once(1, 0)
+        expect(pump.budget_reported).to_equal(false)
+        file_delete(_audit_path)
+
+    it "drops the evicted victim socket before reusing its slot so drain finishes cleanly":
+        var pump = new_pump(3)
+        val addr = pump.listener_addr(1)
+        val a1 = TcpStream.connect(addr).unwrap()
+        val a2 = TcpStream.connect(addr).unwrap()
+        val b1 = TcpStream.connect(addr).unwrap()
+        var turn = 0
+        while pump.core.active < 3 and turn < 50:
+            pump.run_once(16, 10)
+            turn = turn + 1
+        expect(pump.core.active).to_equal(3)
+        # Re-label the 3 live peers across two hosts so c1 (127.0.0.1) evicts a1 (slot 0).
+        val old_fd = pump.core.conns[0].sock_fd
+        pump.core.conns[0].set_peer("10.0.0.1:1001")
+        pump.core.conns[1].set_peer("10.0.0.1:1002")
+        pump.core.conns[2].set_peer("10.0.0.2:1001")
+        val c1 = TcpStream.connect(addr).unwrap()
+        turn = 0
+        while _closes.len() == 0 and turn < 50:
+            pump.run_once(16, 10)
+            turn = turn + 1
+        expect(_closes).to_equal(["1:gave_way"])
+        expect(pump.core.conns[0].sock_fd != old_fd).to_equal(true)
+        expect(pump._slot_of_fd(old_fd)).to_equal(-1)
+        a1.close()
+        a2.close()
+        b1.close()
+        c1.close()
+        expect(pump.run_until_drained().is_ok()).to_equal(true)
+        file_delete(_audit_path)

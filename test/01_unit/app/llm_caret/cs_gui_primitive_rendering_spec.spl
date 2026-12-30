@@ -1,0 +1,218 @@
+"""
+## Caret Suite Studio Primitive Rendering Spec
+
+Verifies Caret Suite's Studio typography (`studio_font_kit`), distinct `ready`
+vs `idle` status pill fills/borders, optically centered button & badge labels
+(`Min`, `Max`, `Send`, roster status pills), opaque `#0D1322` content well, and
+unchanged native host hit-test parity.
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba, color_r, color_g, color_b}
+use app.llm_caret.cs_gui.{
+    CsAgent,
+    CsDashboard,
+    CsGuiFrame,
+    cs_status_badge_fill,
+    cs_status_badge_border,
+    cs_render_gui_frame
+}
+use app.llm_caret.cs_gui_surface.{CsGuiSurface}
+use app.llm_caret.cs_gui_native_host.{
+    cs_native_state_new,
+    cs_native_click,
+    cs_native_type,
+    cs_native_snapshot_json
+}
+use app.ui.native_gui_control.{json_field_int, json_field_text}
+
+fn _pixel_at(pixels: [u32], w: i32, x: i32, y: i32) -> u32:
+    pixels[(y as i64) * (w as i64) + (x as i64)]
+
+fn _luma(px: u32) -> i32:
+    (color_r(px) * 3 + color_g(px) * 6 + color_b(px)) / 10
+
+fn _bright_text_bounds(pixels: [u32], w: i32, bx: i32, by: i32, bw: i32, bh: i32, min_luma: i32) -> [i32]:
+    var min_x: i32 = bx + bw
+    var max_x: i32 = bx - 1
+    var min_y: i32 = by + bh
+    var max_y: i32 = by - 1
+    var count: i32 = 0
+    var y = by + 2
+    while y < by + bh - 2:
+        var x = bx + 2
+        while x < bx + bw - 2:
+            val px = _pixel_at(pixels, w, x, y)
+            if _luma(px) >= min_luma:
+                if x < min_x: min_x = x
+                if x > max_x: max_x = x
+                if y < min_y: min_y = y
+                if y > max_y: max_y = y
+                count = count + 1
+            x = x + 1
+        y = y + 1
+    [count, min_x, max_x, min_y, max_y]
+
+fn _abs_i32(v: i32) -> i32:
+    if v < 0: -v else: v
+
+fn _sample_demo_dashboard() -> CsDashboard:
+    CsDashboard(
+        session: "caret-studio",
+        manager_status: "ready (2 agents)",
+        agents: [
+            CsAgent(
+                agent_id: "claude-1",
+                spec: "claude/sonnet",
+                status: "ready",
+                pid: 1001,
+                pane_id: "%1",
+                cpu_pct: 2.5,
+                rss_mb: 164,
+                detail: "Primary implementation lane"
+            ),
+            CsAgent(
+                agent_id: "codex-2",
+                spec: "codex/gpt-5",
+                status: "idle",
+                pid: 1002,
+                pane_id: "%2",
+                cpu_pct: 0.4,
+                rss_mb: 98,
+                detail: "Standing by for verification"
+            )
+        ],
+        selected: 0,
+        input: "/capabilities",
+        log: ["[12:00] claude-1 ready", "[12:01] codex-2 idle"],
+        screen: [
+            "Active agent: claude-1 [claude/sonnet] (ready)",
+            "CPU 2.5% | RSS 164MB | SFNT tabular telemetry",
+            "Type /capabilities or click Send."
+        ],
+        pins: ["claude-1"],
+        mru: ["claude-1", "codex-2"]
+    )
+
+describe "Caret Suite Studio primitive rendering":
+    it "separates ready/running emerald sage from idle cool slate and semantic amber/vermilion badges":
+        val ready_fill = cs_status_badge_fill("ready")
+        val running_fill = cs_status_badge_fill("running")
+        val working_fill = cs_status_badge_fill("working")
+        val active_fill = cs_status_badge_fill("active")
+        val idle_fill = cs_status_badge_fill("idle")
+        val standby_fill = cs_status_badge_fill("standby")
+        val waiting_fill = cs_status_badge_fill("waiting_approval")
+        val failed_fill = cs_status_badge_fill("failed")
+
+        expect(ready_fill).to_equal(rgba(16, 88, 60, 232))
+        expect(running_fill).to_equal(ready_fill)
+        expect(working_fill).to_equal(ready_fill)
+        expect(active_fill).to_equal(ready_fill)
+
+        expect(idle_fill).to_equal(rgba(45, 58, 78, 232))
+        expect(standby_fill).to_equal(idle_fill)
+        expect(idle_fill != ready_fill).to_be(true)
+
+        expect(cs_status_badge_border("idle")).to_equal(rgba(148, 163, 184, 140))
+        expect(cs_status_badge_border("ready") != cs_status_badge_border("idle")).to_be(true)
+
+        expect(waiting_fill).to_equal(rgba(133, 62, 12, 232))
+        expect(failed_fill).to_equal(rgba(136, 24, 34, 232))
+
+    it "renders non-zero checksum frame with centered Min/Max/Send/badge labels and distinct ready vs idle pill pixels":
+        val dash = _sample_demo_dashboard()
+        val frame = cs_render_gui_frame(dash, 960, 600, "software")
+
+        expect(frame.width).to_equal(960)
+        expect(frame.height).to_equal(600)
+        expect(frame.pixels.len()).to_equal(960 * 600)
+        expect(frame.checksum != 0).to_be(true)
+        expect(frame.resolved_backend).to_equal("software")
+
+        # Verify Min (576, 10, 54, 28), Max (636, 10, 54, 28), Send (864, 528, 82, 34) have centered bright text
+        val min_b = _bright_text_bounds(frame.pixels, 960, 576, 10, 54, 28, 165)
+        expect(min_b[0] > 8).to_be(true)
+        expect(_abs_i32((min_b[1] - 576) - ((576 + 54 - 1) - min_b[2])) <= 6).to_be(true)
+
+        val max_b = _bright_text_bounds(frame.pixels, 960, 636, 10, 54, 28, 165)
+        expect(max_b[0] > 8).to_be(true)
+        expect(_abs_i32((max_b[1] - 636) - ((636 + 54 - 1) - max_b[2])) <= 6).to_be(true)
+
+        val send_b = _bright_text_bounds(frame.pixels, 960, 864, 528, 82, 34, 190)
+        expect(send_b[0] > 10).to_be(true)
+        expect(_abs_i32((send_b[1] - 864) - ((864 + 82 - 1) - send_b[2])) <= 6).to_be(true)
+
+        # Verify roster status pills at slot 0 (ready: 180, 90, 76, 20) and slot 1 (idle: 180, 156, 76, 20)
+        val ready_b = _bright_text_bounds(frame.pixels, 960, 180, 90, 76, 20, 165)
+        expect(ready_b[0] > 8).to_be(true)
+        expect(_abs_i32((ready_b[1] - 180) - ((180 + 76 - 1) - ready_b[2])) <= 6).to_be(true)
+
+        val idle_b = _bright_text_bounds(frame.pixels, 960, 180, 156, 76, 20, 165)
+        expect(idle_b[0] > 6).to_be(true)
+        expect(_abs_i32((idle_b[1] - 180) - ((180 + 76 - 1) - idle_b[2])) <= 6).to_be(true)
+
+        # Sample interior fill background (left margin inside each pill) and verify emerald vs cool slate
+        val ready_bg_px = _pixel_at(frame.pixels, 960, 185, 100)
+        val idle_bg_px = _pixel_at(frame.pixels, 960, 185, 166)
+        expect(ready_bg_px != idle_bg_px).to_be(true)
+        expect(color_g(ready_bg_px) > color_b(ready_bg_px)).to_be(true)
+        expect(color_b(idle_bg_px) > color_g(idle_bg_px)).to_be(true)
+
+        # Verify opaque #0D1322 content well background pixel in lower-right of terminal pane
+        val well_px = _pixel_at(frame.pixels, 960, 920, 380)
+        expect(well_px).to_equal(rgb(13, 19, 34))
+
+    it "renders Studio SFNT centered labels and mono labels via CsGuiSurface":
+        var surf = CsGuiSurface.create(240, 80, "software")
+        val bg = rgb(13, 19, 34)
+        surf.clear(bg)
+        surf.draw_rounded_rect(10, 10, 100, 28, 6, rgba(16, 88, 60, 232))
+        surf.draw_top_specular(10, 10, 100, 6)
+        surf.draw_text_centered(10, 10, 100, 28, "Ready", rgb(248, 250, 252), 11)
+        surf.draw_mono_label(12, 48, "cpu 2.5% rss 164MB", rgb(241, 245, 249), 12)
+        val fin = surf.finish()
+
+        expect(fin.checksum != 0).to_be(true)
+        val badge_b = _bright_text_bounds(fin.pixels, 240, 10, 10, 100, 28, 165)
+        expect(badge_b[0] > 8).to_be(true)
+        val mono_b = _bright_text_bounds(fin.pixels, 240, 10, 44, 220, 28, 150)
+        expect(mono_b[0] > 12).to_be(true)
+
+    it "preserves exact clickable hit-test parity in cs_gui_native_host for Min, Max, roster, composer, and Send":
+        var st = cs_native_state_new("caret-hit-parity", "software", true)
+        val init_checksum = json_field_int(cs_native_snapshot_json(st), "checksum", 0)
+        expect(init_checksum != 0).to_be(true)
+
+        # Min button (576..630, 10..38)
+        val r_min = cs_native_click(st, 603, 24)
+        st = r_min.0
+        expect(r_min.1).to_equal("minimize_button")
+        expect(json_field_text(cs_native_snapshot_json(st), "pane_mode")).to_equal("minimized")
+        st = cs_native_click(st, 603, 24).0
+        expect(json_field_text(cs_native_snapshot_json(st), "pane_mode")).to_equal("split")
+
+        # Max button (636..690, 10..38)
+        val r_max = cs_native_click(st, 663, 24)
+        st = r_max.0
+        expect(r_max.1).to_equal("maximize_button")
+        expect(json_field_text(cs_native_snapshot_json(st), "pane_mode")).to_equal("maximized")
+        st = cs_native_click(st, 663, 24).0
+        expect(json_field_text(cs_native_snapshot_json(st), "pane_mode")).to_equal("split")
+
+        # Roster cards (12..264, y=82..140 and y=148..206)
+        val r_card1 = cs_native_click(st, 138, 177)
+        st = r_card1.0
+        expect(r_card1.1).to_equal("roster_card_1")
+        expect(json_field_int(cs_native_snapshot_json(st), "selected_index", -1)).to_equal(1)
+
+        # Composer input (290..854, 528..562) and Send button (864..946, 528..562)
+        val r_inp = cs_native_click(st, 420, 545)
+        st = r_inp.0
+        expect(r_inp.1).to_equal("composer_input")
+        st = cs_native_type(st, "/capabilities")
+        val r_send = cs_native_click(st, 905, 545)
+        st = r_send.0
+        expect(r_send.1).to_equal("send_button")
+        val final_checksum = json_field_int(cs_native_snapshot_json(st), "checksum", 0)
+        expect(final_checksum != init_checksum).to_be(true)

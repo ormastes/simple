@@ -1,0 +1,236 @@
+# Regression specification for HIR module-surface freeze temporary scratch
+# release and zero-allocation absolute key resolution.
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, hir, perf, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file_text}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.module_surface.{
+    ModuleSurface,
+    ModuleSurfaceBuilder,
+    ModuleSurfacesByName
+}
+use compiler.hir.hir_lowering.module_surface_types.{
+    ModuleSurfaceExportCategoryV1,
+    ModuleSurfaceExportSelectionStateV1
+}
+use compiler.hir.hir_lowering.module_surface_registry_index.{
+    module_surface_registry_index,
+    module_surface_resolve_absolute_key,
+    module_surface_import_resolution_trace_with_generation_v1,
+    module_surface_stable_resolution_generation_v1,
+    module_surfaces_frozen_alignment,
+    module_surface_release_sorted_scratch_v1,
+    module_surface_freeze_release_temps_v1
+}
+use compiler.hir.hir_lowering.module_surface_selected_exports_v1.{
+    module_surface_selected_export_lookup_v1
+}
+
+val REGISTRY_PATH = "src/compiler/20.hir/hir_lowering/module_surface_registry.spl"
+val REGISTRY_INDEX_PATH = "src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl"
+
+fn add_parsed_module(builder: ModuleSurfaceBuilder, name: text, path: text, body: text, idx: i64):
+    val parsed = parse_and_build_module(body, path)
+    val source = SourceFile(path: path, content: body, module_name: name)
+    val res = builder.add_parsed(parsed, source, idx)
+    expect(res.is_ok()).to_equal(true)
+
+describe "HIR module surface freeze temporary scratch release":
+    it "releases builder scratch on finish while preserving frozen registry lookups and exports":
+        var builder = ModuleSurfaceBuilder.new()
+        add_parsed_module(
+            builder,
+            "pkg.alpha",
+            "scratch_release/pkg/alpha.spl",
+            "pub fn alpha_val() -> i64:\n    7\nexport alpha_val\n",
+            0
+        )
+        add_parsed_module(
+            builder,
+            "pkg.beta",
+            "scratch_release/pkg/beta.spl",
+            "use pkg.alpha.\{alpha_val\}\npub fn beta_val() -> i64:\n    alpha_val() + 1\nexport beta_val\n",
+            1
+        )
+        expect(builder.surfaces.len()).to_equal(2)
+        expect(builder.index_by_path_keys.len()).to_equal(2)
+        expect(builder.index_by_path_hash_buckets.len()).to_equal(4096)
+
+        # Calling release_scratch before freeze must be a safe no-op.
+        builder.release_scratch()
+        expect(builder.surfaces.len()).to_equal(2)
+        expect(builder.index_by_path_keys.len()).to_equal(2)
+
+        val finished = builder.finish()
+        expect(finished.is_ok()).to_equal(true)
+        val registry = finished.unwrap()
+
+        # Builder scratch tables and duplicate handles are released.
+        expect(builder.frozen).to_equal(true)
+        expect(builder.surfaces.len()).to_equal(0)
+        expect(builder.ordered_names.len()).to_equal(0)
+        expect(builder.ordered_indices.len()).to_equal(0)
+        expect(builder.index_by_name.len()).to_equal(0)
+        expect(builder.index_by_path.len()).to_equal(0)
+        expect(builder.index_by_path_keys.len()).to_equal(0)
+        expect(builder.index_by_path_values.len()).to_equal(0)
+        expect(builder.index_by_path_hash_buckets.len()).to_equal(0)
+        expect(builder.index_by_path_hash_next.len()).to_equal(0)
+        expect(builder.index_by_path_hash_mask).to_equal(0)
+
+        # Repeated release_scratch after freeze is idempotent.
+        builder.release_scratch()
+        expect(builder.surfaces.len()).to_equal(0)
+
+        # Frozen registry stays completely intact and aligned.
+        expect(module_surfaces_frozen_alignment(registry)).to_equal(true)
+        expect(registry.surfaces.len()).to_equal(2)
+        expect(module_surface_registry_index(registry, "pkg.alpha")).to_equal(0)
+        expect(module_surface_registry_index(registry, "pkg.beta")).to_equal(1)
+        expect(module_surface_registry_index(registry, "pkg.missing")).to_equal(-1)
+
+        val sel = module_surface_selected_export_lookup_v1(
+            registry, 0, ModuleSurfaceExportCategoryV1.Function, "alpha_val")
+        expect(sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(sel.terminal_surface).to_equal(0)
+        expect(sel.terminal_name).to_equal("alpha_val")
+        expect(registry.surfaces[1].import_target_indices).to_equal([0])
+        expect(registry.surfaces[1].import_resolution_traces[0].selected).to_equal("pkg.alpha")
+
+    it "releases builder scratch on finish_into while preserving caller-owned registry":
+        var builder = ModuleSurfaceBuilder.new()
+        add_parsed_module(
+            builder,
+            "pkg.gamma",
+            "scratch_release/pkg/gamma.spl",
+            "pub fn gamma_val() -> i64:\n    11\nexport gamma_val\n",
+            0
+        )
+        add_parsed_module(
+            builder,
+            "pkg.delta",
+            "scratch_release/pkg/delta.spl",
+            "use pkg.gamma.\{gamma_val\}\npub fn delta_val() -> i64:\n    gamma_val()\nexport delta_val\n",
+            1
+        )
+        val registry = ModuleSurfacesByName.empty()
+        val err = builder.finish_into(registry)
+        expect(err).to_equal("")
+        expect(builder.frozen).to_equal(true)
+        expect(builder.surfaces.len()).to_equal(0)
+        expect(builder.index_by_path_keys.len()).to_equal(0)
+        expect(builder.index_by_path_hash_buckets.len()).to_equal(0)
+        expect(builder.index_by_path.len()).to_equal(0)
+
+        expect(module_surfaces_frozen_alignment(registry)).to_equal(true)
+        expect(registry.surfaces.len()).to_equal(2)
+        expect(module_surface_registry_index(registry, "pkg.gamma")).to_equal(0)
+        expect(module_surface_registry_index(registry, "pkg.delta")).to_equal(1)
+        expect(registry.surfaces[1].import_target_indices).to_equal([0])
+        expect(registry.selected_exports_v1.frozen).to_equal(true)
+        expect(registry.selected_exports_v1.snapshot_digest.byte_len()).to_equal(64)
+        val gamma_sel = module_surface_selected_export_lookup_v1(
+            registry, 0, ModuleSurfaceExportCategoryV1.Function, "gamma_val")
+        expect(gamma_sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(gamma_sel.terminal_surface).to_equal(0)
+        expect(gamma_sel.terminal_name).to_equal("gamma_val")
+
+    it "preserves absolute key resolution precedence and import traces after temp release":
+        var builder = ModuleSurfaceBuilder.new()
+        var surfaces: [ModuleSurface] = []
+        val names = [
+            "app.entry",
+            "app.pkg.__init__",
+            "lib.util",
+            "lib.common.math",
+            "std.common.time.__init__",
+            "std.nogc_sync_mut.io"
+        ]
+        var idx = 0
+        while idx < names.len():
+            expect(builder.add_indexed_name(names[idx], idx).is_ok()).to_equal(true)
+            surfaces = surfaces.push(ModuleSurface.empty(names[idx]))
+            idx = idx + 1
+        builder.surfaces = surfaces
+        val registry_res = builder.finish()
+        expect(registry_res.is_ok()).to_equal(true)
+        val registry = registry_res.unwrap()
+
+        expect(module_surface_resolve_absolute_key(registry, "app.entry")).to_equal("app.entry")
+        expect(module_surface_resolve_absolute_key(registry, "app.pkg")).to_equal("app.pkg.__init__")
+        expect(module_surface_resolve_absolute_key(registry, "std.util")).to_equal("lib.util")
+        expect(module_surface_resolve_absolute_key(registry, "std.math")).to_equal("lib.common.math")
+        expect(module_surface_resolve_absolute_key(registry, "std.time")).to_equal("std.common.time.__init__")
+        expect(module_surface_resolve_absolute_key(registry, "std.io")).to_equal("std.nogc_sync_mut.io")
+        # Non-std names must never fall back to lib.<name>.
+        expect(module_surface_resolve_absolute_key(registry, "util")).to_equal("")
+        expect(module_surface_resolve_absolute_key(registry, "std.absent_mod")).to_equal("")
+
+        val stable_gen = module_surface_stable_resolution_generation_v1(registry)
+        expect(stable_gen.byte_len()).to_equal(64)
+        val trace = module_surface_import_resolution_trace_with_generation_v1(
+            registry, registry.surfaces[0], "std.util", stable_gen)
+        expect(trace.selected).to_equal("lib.util")
+        expect(trace.selected_count).to_equal(1)
+        expect(trace.dir_generation).to_equal("module-surfaces-" + stable_gen)
+        expect(trace.probes.len() > 4).to_equal(true)
+        var found_lib_util = false
+        for probe in trace.probes:
+            if probe.path == "lib.util" and probe.found:
+                found_lib_util = true
+        expect(found_lib_util).to_equal(true)
+
+    it "handles empty, single, and multi-row scratch release helpers safely":
+        val empty_rows: [text] = []
+        module_surface_release_sorted_scratch_v1(empty_rows, empty_rows, true)
+        val single_rows = ["only=a.spl"]
+        module_surface_release_sorted_scratch_v1(single_rows, single_rows, true)
+        val src_rows = ["b=b.spl", "a=a.spl"]
+        val sorted_rows = ["a=a.spl", "b=b.spl"]
+        module_surface_release_sorted_scratch_v1(src_rows, sorted_rows, false)
+        expect(src_rows.len()).to_equal(2)
+        expect(sorted_rows[0]).to_equal("a=a.spl")
+        val scratch = ["cand_a", "cand_b"]
+        module_surface_freeze_release_temps_v1(scratch, false)
+        expect(scratch.len()).to_equal(2)
+
+    it "keeps deterministic semantic digests and avoids scratch candidate arrays in index lookup":
+        val names = ["pkg.one", "pkg.two"]
+        val bodies = [
+            "pub fn one() -> i64:\n    1\nexport one\n",
+            "use pkg.one.\{one\}\npub fn two() -> i64:\n    one() + 1\nexport two\n"
+        ]
+        var b1 = ModuleSurfaceBuilder.new()
+        add_parsed_module(b1, names[0], "det/pkg/one.spl", bodies[0], 0)
+        add_parsed_module(b1, names[1], "det/pkg/two.spl", bodies[1], 1)
+        val r1 = b1.finish().unwrap()
+
+        var b2 = ModuleSurfaceBuilder.new()
+        add_parsed_module(b2, names[0], "det/pkg/one.spl", bodies[0], 0)
+        add_parsed_module(b2, names[1], "det/pkg/two.spl", bodies[1], 1)
+        val r2 = b2.finish().unwrap()
+
+        expect(r1.selected_exports_v1.snapshot_digest.byte_len()).to_equal(64)
+        expect(r1.selected_exports_v1.snapshot_digest).to_equal(r2.selected_exports_v1.snapshot_digest)
+        expect(r1.selected_exports_v1.surface_digests).to_equal(r2.selected_exports_v1.surface_digests)
+        expect(r1.surfaces[1].semantic_hash0).to_equal(r2.surfaces[1].semantic_hash0)
+        expect(r1.surfaces[1].semantic_hash1).to_equal(r2.surfaces[1].semantic_hash1)
+        expect(r1.surfaces[1].semantic_hash2).to_equal(r2.surfaces[1].semantic_hash2)
+        expect(r1.surfaces[1].semantic_hash3).to_equal(r2.surfaces[1].semantic_hash3)
+
+        val reg_src = read_file_text(REGISTRY_PATH)
+        val idx_src = read_file_text(REGISTRY_INDEX_PATH)
+        expect(reg_src.len() > 4000).to_equal(true)
+        expect(idx_src.len() > 4000).to_equal(true)
+        expect(reg_src).to_contain("me release_scratch():")
+        expect(reg_src).to_contain("self.release_scratch()")
+        expect(idx_src).to_contain("pub(package) fn module_surface_release_sorted_scratch_v1(")
+        expect(idx_src).to_contain("pub(package) fn module_surface_freeze_release_temps_v1(")
+        expect(idx_src).to_contain("module_surface_freeze_release_temps_v1(candidates, true)")
+        expect(idx_src).to_contain("module_surface_freeze_release_temps_v1(seen, true)")
+        val abs_body = idx_src.split("pub(package) fn module_surface_resolve_absolute_key(")[1].split("pub(package) fn module_surface_resolve_relative_key(")[0]
+        expect(abs_body.index_of("candidates = candidates.push(")).to_equal(-1)
+        expect(abs_body.index_of("var candidates:")).to_equal(-1)

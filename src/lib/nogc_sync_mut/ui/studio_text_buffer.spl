@@ -1,0 +1,538 @@
+#![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)] # codepoint, byte, pixel offsets and revision counters are raw buffer indices
+# Simple Studio Shared Text Buffer — O(1) UTF-8 Offset Index, Line Index & Coalesced Undo/Redo Ring
+#
+# Shared editing substrate for StudioTextFieldState and StudioTextAreaState:
+#   - StudioTextBuffer: UTF-8 text, monotonic revision, cached cp_to_byte offset
+#     table (eliminating O(N) rescans per edit/caret op), cached line_start_cps
+#     index, UAX #29 grapheme & word boundary stepping, and coalesced 64-entry
+#     Undo/Redo ring.
+
+use std.common.encoding.utf8.{utf8_seq_len, codepoint_is_cluster_extend}
+
+val STUDIO_UNDO_MAX_ENTRIES: i64 = 64
+val STUDIO_EDIT_OTHER: i64 = 0
+val STUDIO_EDIT_INSERT_CHAR: i64 = 1
+val STUDIO_EDIT_DELETE_CHAR: i64 = 2
+
+fn stb_clamp(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: lo elif v > hi: hi else: v
+
+fn stb_cp_len(s: text) -> i64:
+    val n = s.byte_len()
+    var i: i64 = 0
+    var cps: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 128:
+            i = i + 1
+        else:
+            val step = utf8_seq_len(b)
+            i = i + (if step > 0: step else: 1)
+            if i > n:
+                i = n
+        cps = cps + 1
+    cps
+
+fn stb_is_space_cp(cp: i64) -> bool:
+    cp == 32 or cp == 9 or cp == 10 or cp == 13 or cp == 0xA0 or cp == 0x3000
+
+fn stb_is_horiz_space_cp(cp: i64) -> bool:
+    cp == 32 or cp == 9 or cp == 0xA0 or cp == 0x3000
+
+fn stb_is_word_cp(cp: i64) -> bool:
+    (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or cp == 95 or cp >= 128
+
+fn _stb_is_regional_indicator(cp: i64) -> bool:
+    cp >= 0x1F1E6 and cp <= 0x1F1FF
+
+fn _stb_is_skin_tone(cp: i64) -> bool:
+    cp >= 0x1F3FB and cp <= 0x1F3FF
+
+fn _stb_is_cluster_extend(cp: i64) -> bool:
+    codepoint_is_cluster_extend(cp) or _stb_is_skin_tone(cp)
+
+fn stb_sanitize_single_line(s: text) -> text:
+    """Replace CRLF, CR, and LF sequences with a single ASCII space for single-line paste."""
+    val n = s.byte_len()
+    if n == 0:
+        return ""
+    var has_nl = false
+    var scan: i64 = 0
+    while scan < n:
+        val b = s.byte_at(scan) as i64
+        if b == 10 or b == 13:
+            has_nl = true
+            break
+        scan = scan + 1
+    if not has_nl:
+        return s
+    var parts: [text] = []
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b == 13 or b == 10:
+            if i > seg_start:
+                parts.push(s.slice(seg_start, i))
+            parts.push(" ")
+            if b == 13 and i + 1 < n and (s.byte_at(i + 1) as i64) == 10:
+                i = i + 2
+            else:
+                i = i + 1
+            seg_start = i
+        else:
+            i = i + 1
+    if seg_start < n:
+        parts.push(s.slice(seg_start, n))
+    parts.join("")
+
+fn stb_normalize_newlines(s: text) -> text:
+    """Normalize CRLF and lone CR to LF for multi-line TextArea buffers."""
+    val n = s.byte_len()
+    if n == 0:
+        return ""
+    var has_cr = false
+    var scan: i64 = 0
+    while scan < n:
+        if (s.byte_at(scan) as i64) == 13:
+            has_cr = true
+            break
+        scan = scan + 1
+    if not has_cr:
+        return s
+    var parts: [text] = []
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b == 13:
+            if i > seg_start:
+                parts.push(s.slice(seg_start, i))
+            parts.push("\n")
+            if i + 1 < n and (s.byte_at(i + 1) as i64) == 10:
+                i = i + 2
+            else:
+                i = i + 1
+            seg_start = i
+        else:
+            i = i + 1
+    if seg_start < n:
+        parts.push(s.slice(seg_start, n))
+    parts.join("")
+
+fn stb_hit_test_advances(advs: [i64], target_x: i64) -> i64:
+    """Binary-search prefix advance table for the nearest codepoint boundary to target_x."""
+    val n_cp = advs.len() - 1
+    if n_cp <= 0:
+        return 0
+    if target_x <= advs[0]:
+        return 0
+    if target_x >= advs[n_cp]:
+        return n_cp
+    var lo: i64 = 0
+    var hi: i64 = n_cp
+    while lo + 1 < hi:
+        val mid = (lo + hi) / 2
+        if advs[mid] <= target_x:
+            lo = mid
+        else:
+            hi = mid
+    val d_lo = target_x - advs[lo]
+    val d_hi = advs[lo + 1] - target_x
+    if d_lo <= d_hi: lo else: lo + 1
+
+fn _stb_trim_ring(stack: [StudioUndoEntry], max_len: i64) -> [StudioUndoEntry]:
+    val n = stack.len()
+    if n < max_len:
+        return stack
+    val drop = n - max_len + 1
+    var out: [StudioUndoEntry] = []
+    var i = drop
+    while i < n:
+        out.push(stack[i])
+        i = i + 1
+    out
+
+fn _stb_pop_last(stack: [StudioUndoEntry]) -> [StudioUndoEntry]:
+    val n = stack.len()
+    if n <= 1:
+        return []
+    var out: [StudioUndoEntry] = []
+    var i: i64 = 0
+    while i < n - 1:
+        out.push(stack[i])
+        i = i + 1
+    out
+
+struct StudioUndoEntry:
+    text: text
+    cursor_cp: i64
+    sel_anchor_cp: i64
+    edit_kind: i64
+
+class StudioTextBuffer:
+    text: text
+    revision: i64
+    cp_to_byte: [i64]
+    line_start_cps: [i64]
+    undo_stack: [StudioUndoEntry]
+    redo_stack: [StudioUndoEntry]
+    last_edit_kind: i64
+    last_edit_after_cp: i64
+
+    static fn create(initial_text: text = "") -> StudioTextBuffer:
+        var buf = StudioTextBuffer(
+            text: initial_text,
+            revision: 0,
+            cp_to_byte: [0i64],
+            line_start_cps: [0i64],
+            undo_stack: [],
+            redo_stack: [],
+            last_edit_kind: STUDIO_EDIT_OTHER,
+            last_edit_after_cp: -1
+        )
+        buf._rebuild_index()
+        buf
+
+    me _rebuild_index():
+        val n = self.text.byte_len()
+        var cp_bytes: [i64] = [0i64]
+        var lines: [i64] = [0i64]
+        var i: i64 = 0
+        var cp_idx: i64 = 0
+        while i < n:
+            val b = self.text.byte_at(i) as i64
+            if b < 128:
+                i = i + 1
+                if b == 10:
+                    lines.push(cp_idx + 1)
+            else:
+                val step = utf8_seq_len(b)
+                i = i + (if step > 0: step else: 1)
+                if i > n:
+                    i = n
+            cp_idx = cp_idx + 1
+            cp_bytes.push(i)
+        self.cp_to_byte = cp_bytes
+        self.line_start_cps = lines
+
+    fn codepoint_len() -> i64:
+        val n = self.cp_to_byte.len()
+        if n > 0: n - 1 else: 0
+
+    fn byte_len() -> i64:
+        self.text.byte_len()
+
+    fn byte_offset_for_cp(cp: i64) -> i64:
+        val total = self.codepoint_len()
+        val idx = stb_clamp(cp, 0, total)
+        self.cp_to_byte[idx]
+
+    fn codepoint_at(cp: i64) -> i64:
+        val total = self.codepoint_len()
+        if cp < 0 or cp >= total:
+            return 0
+        val b0 = self.cp_to_byte[cp]
+        val n = self.text.byte_len()
+        if b0 < 0 or b0 >= n:
+            return 0
+        val c0 = self.text.byte_at(b0) as i64
+        if c0 < 0x80:
+            return c0
+        if c0 < 0xE0 and b0 + 1 < n:
+            val c1 = self.text.byte_at(b0 + 1) as i64
+            return ((c0 & 0x1F) << 6) | (c1 & 0x3F)
+        if c0 < 0xF0 and b0 + 2 < n:
+            val c1 = self.text.byte_at(b0 + 1) as i64
+            val c2 = self.text.byte_at(b0 + 2) as i64
+            return ((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F)
+        if b0 + 3 < n:
+            val c1 = self.text.byte_at(b0 + 1) as i64
+            val c2 = self.text.byte_at(b0 + 2) as i64
+            val c3 = self.text.byte_at(b0 + 3) as i64
+            return ((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F)
+        c0
+
+    fn slice_cp(s0: i64, s1: i64) -> text:
+        val total = self.codepoint_len()
+        val lo = stb_clamp(s0, 0, total)
+        val hi = stb_clamp(s1, lo, total)
+        if hi <= lo:
+            return ""
+        val b0 = self.cp_to_byte[lo]
+        val b1 = self.cp_to_byte[hi]
+        self.text.slice(b0, b1)
+
+    fn line_count() -> i64:
+        val n = self.line_start_cps.len()
+        if n > 0: n else: 1
+
+    fn line_start_cp(line_idx: i64) -> i64:
+        val lc = self.line_count()
+        val idx = stb_clamp(line_idx, 0, lc - 1)
+        self.line_start_cps[idx]
+
+    fn line_end_cp(line_idx: i64) -> i64:
+        val lc = self.line_count()
+        val idx = stb_clamp(line_idx, 0, lc - 1)
+        if idx + 1 < lc:
+            val next_start = self.line_start_cps[idx + 1]
+            if next_start > 0: next_start - 1 else: 0
+        else:
+            self.codepoint_len()
+
+    fn line_text(line_idx: i64) -> text:
+        val s0 = self.line_start_cp(line_idx)
+        val s1 = self.line_end_cp(line_idx)
+        self.slice_cp(s0, s1)
+
+    fn line_col_for_cp(cp: i64) -> (i64, i64):
+        val total = self.codepoint_len()
+        val target = stb_clamp(cp, 0, total)
+        val lc = self.line_count()
+        var lo: i64 = 0
+        var hi: i64 = lc - 1
+        while lo < hi:
+            val mid = (lo + hi + 1) / 2
+            if self.line_start_cps[mid] <= target:
+                lo = mid
+            else:
+                hi = mid - 1
+        val col = target - self.line_start_cps[lo]
+        (lo, col)
+
+    fn cp_for_line_col(line_idx: i64, col_cp: i64) -> i64:
+        val s0 = self.line_start_cp(line_idx)
+        val s1 = self.line_end_cp(line_idx)
+        val line_len = s1 - s0
+        s0 + stb_clamp(col_cp, 0, line_len)
+
+    fn prev_grapheme_cp(cp: i64) -> i64:
+        val total = self.codepoint_len()
+        val cur = stb_clamp(cp, 0, total)
+        if cur <= 0:
+            return 0
+        var pos = cur - 1
+        if pos > 0 and self.codepoint_at(pos) == 10 and self.codepoint_at(pos - 1) == 13:
+            return pos - 1
+        while pos > 0:
+            val c = self.codepoint_at(pos)
+            val prev = self.codepoint_at(pos - 1)
+            if _stb_is_cluster_extend(c) or prev == 0x200D:
+                pos = pos - 1
+            elif _stb_is_regional_indicator(c) and _stb_is_regional_indicator(prev):
+                var ri_cnt: i64 = 1
+                var k = pos - 1
+                while k >= 0 and _stb_is_regional_indicator(self.codepoint_at(k)):
+                    ri_cnt = ri_cnt + 1
+                    k = k - 1
+                if ri_cnt % 2 == 0:
+                    pos = pos - 1
+                break
+            else:
+                break
+        pos
+
+    fn next_grapheme_cp(cp: i64) -> i64:
+        val total = self.codepoint_len()
+        val cur = stb_clamp(cp, 0, total)
+        if cur >= total:
+            return total
+        var pos = cur + 1
+        val first = self.codepoint_at(cur)
+        if first == 13 and pos < total and self.codepoint_at(pos) == 10:
+            return pos + 1
+        if _stb_is_regional_indicator(first) and pos < total and _stb_is_regional_indicator(self.codepoint_at(pos)):
+            pos = pos + 1
+        while pos < total:
+            val c = self.codepoint_at(pos)
+            val prev = self.codepoint_at(pos - 1)
+            if _stb_is_cluster_extend(c) or prev == 0x200D:
+                pos = pos + 1
+            else:
+                break
+        pos
+
+    fn word_bounds_at(cp: i64) -> (i64, i64):
+        val total = self.codepoint_len()
+        if total <= 0:
+            return (0, 0)
+        var pos = stb_clamp(cp, 0, total)
+        if pos >= total:
+            pos = total - 1
+        var c = self.codepoint_at(pos)
+        if c == 10 and pos > 0 and self.codepoint_at(pos - 1) != 10:
+            pos = pos - 1
+            c = self.codepoint_at(pos)
+        if c == 10:
+            return (pos, pos + 1)
+        var lo = pos
+        var hi = pos + 1
+        if stb_is_word_cp(c):
+            while lo > 0 and stb_is_word_cp(self.codepoint_at(lo - 1)):
+                lo = lo - 1
+            while hi < total and stb_is_word_cp(self.codepoint_at(hi)):
+                hi = hi + 1
+        elif stb_is_horiz_space_cp(c):
+            while lo > 0 and stb_is_horiz_space_cp(self.codepoint_at(lo - 1)):
+                lo = lo - 1
+            while hi < total and stb_is_horiz_space_cp(self.codepoint_at(hi)):
+                hi = hi + 1
+        else:
+            while lo > 0:
+                val pc = self.codepoint_at(lo - 1)
+                if pc == 10 or stb_is_space_cp(pc) or stb_is_word_cp(pc):
+                    break
+                lo = lo - 1
+            while hi < total:
+                val nc = self.codepoint_at(hi)
+                if nc == 10 or stb_is_space_cp(nc) or stb_is_word_cp(nc):
+                    break
+                hi = hi + 1
+        (lo, hi)
+
+    fn prev_word_cp(cp: i64) -> i64:
+        val total = self.codepoint_len()
+        var pos = stb_clamp(cp, 0, total)
+        if pos <= 0:
+            return 0
+        if self.codepoint_at(pos - 1) == 10:
+            return pos - 1
+        while pos > 0 and stb_is_horiz_space_cp(self.codepoint_at(pos - 1)):
+            pos = pos - 1
+        if pos > 0 and stb_is_word_cp(self.codepoint_at(pos - 1)):
+            while pos > 0 and stb_is_word_cp(self.codepoint_at(pos - 1)):
+                pos = pos - 1
+        elif pos > 0 and self.codepoint_at(pos - 1) != 10:
+            while pos > 0:
+                val pc = self.codepoint_at(pos - 1)
+                if pc == 10 or stb_is_space_cp(pc) or stb_is_word_cp(pc):
+                    break
+                pos = pos - 1
+        pos
+
+    fn next_word_cp(cp: i64) -> i64:
+        val total = self.codepoint_len()
+        var pos = stb_clamp(cp, 0, total)
+        if pos >= total:
+            return total
+        if self.codepoint_at(pos) == 10:
+            return pos + 1
+        if stb_is_word_cp(self.codepoint_at(pos)):
+            while pos < total and stb_is_word_cp(self.codepoint_at(pos)):
+                pos = pos + 1
+        elif not stb_is_space_cp(self.codepoint_at(pos)):
+            while pos < total:
+                val nc = self.codepoint_at(pos)
+                if nc == 10 or stb_is_space_cp(nc) or stb_is_word_cp(nc):
+                    break
+                pos = pos + 1
+        while pos < total and stb_is_horiz_space_cp(self.codepoint_at(pos)):
+            pos = pos + 1
+        pos
+
+    me set_text(new_text: text):
+        self.text = new_text
+        self._rebuild_index()
+        self.revision = self.revision + 1
+
+    me replace_cp_range(s0: i64, s1: i64, replacement: text) -> i64:
+        val total = self.codepoint_len()
+        val lo = stb_clamp(s0, 0, total)
+        val hi = stb_clamp(s1, lo, total)
+        val rep_cp = stb_cp_len(replacement)
+        if lo == total and hi == total:
+            self.text = self.text + replacement
+        else:
+            val b0 = self.cp_to_byte[lo]
+            val b1 = self.cp_to_byte[hi]
+            val n_bytes = self.text.byte_len()
+            val prefix = if b0 > 0: self.text.slice(0, b0) else: ""
+            val suffix = if b1 < n_bytes: self.text.slice(b1, n_bytes) else: ""
+            self.text = prefix + replacement + suffix
+        self._rebuild_index()
+        self.revision = self.revision + 1
+        lo + rep_cp
+
+    me push_undo(cursor_cp: i64, sel_anchor_cp: i64, edit_kind: i64 = STUDIO_EDIT_OTHER):
+        self.redo_stack = []
+        if (edit_kind != STUDIO_EDIT_OTHER and
+            self.undo_stack.len() > 0 and
+            edit_kind == self.last_edit_kind and
+            cursor_cp == self.last_edit_after_cp and
+            sel_anchor_cp == cursor_cp):
+            return
+        self.undo_stack = _stb_trim_ring(self.undo_stack, STUDIO_UNDO_MAX_ENTRIES)
+        self.undo_stack.push(StudioUndoEntry(
+            text: self.text,
+            cursor_cp: cursor_cp,
+            sel_anchor_cp: sel_anchor_cp,
+            edit_kind: edit_kind
+        ))
+
+    me note_edit_after(cursor_cp: i64, edit_kind: i64):
+        self.last_edit_kind = edit_kind
+        self.last_edit_after_cp = cursor_cp
+
+    me break_undo_coalesce():
+        self.last_edit_kind = STUDIO_EDIT_OTHER
+        self.last_edit_after_cp = -1
+
+    me undo(cur_cursor_cp: i64, cur_sel_anchor_cp: i64) -> (bool, i64, i64):
+        val n = self.undo_stack.len()
+        if n == 0:
+            return (false, cur_cursor_cp, cur_sel_anchor_cp)
+        val entry = self.undo_stack[n - 1]
+        self.undo_stack = _stb_pop_last(self.undo_stack)
+        self.redo_stack = _stb_trim_ring(self.redo_stack, STUDIO_UNDO_MAX_ENTRIES)
+        self.redo_stack.push(StudioUndoEntry(
+            text: self.text,
+            cursor_cp: cur_cursor_cp,
+            sel_anchor_cp: cur_sel_anchor_cp,
+            edit_kind: STUDIO_EDIT_OTHER
+        ))
+        self.break_undo_coalesce()
+        self.set_text(entry.text)
+        val total = self.codepoint_len()
+        (true, stb_clamp(entry.cursor_cp, 0, total), stb_clamp(entry.sel_anchor_cp, 0, total))
+
+    me redo(cur_cursor_cp: i64, cur_sel_anchor_cp: i64) -> (bool, i64, i64):
+        val n = self.redo_stack.len()
+        if n == 0:
+            return (false, cur_cursor_cp, cur_sel_anchor_cp)
+        val entry = self.redo_stack[n - 1]
+        self.redo_stack = _stb_pop_last(self.redo_stack)
+        self.undo_stack = _stb_trim_ring(self.undo_stack, STUDIO_UNDO_MAX_ENTRIES)
+        self.undo_stack.push(StudioUndoEntry(
+            text: self.text,
+            cursor_cp: cur_cursor_cp,
+            sel_anchor_cp: cur_sel_anchor_cp,
+            edit_kind: STUDIO_EDIT_OTHER
+        ))
+        self.break_undo_coalesce()
+        self.set_text(entry.text)
+        val total = self.codepoint_len()
+        (true, stb_clamp(entry.cursor_cp, 0, total), stb_clamp(entry.sel_anchor_cp, 0, total))
+
+    fn can_undo() -> bool:
+        self.undo_stack.len() > 0
+
+    fn can_redo() -> bool:
+        self.redo_stack.len() > 0
+
+    fn undo_len() -> i64:
+        self.undo_stack.len()
+
+    fn redo_len() -> i64:
+        self.redo_stack.len()
+
+    me clear_history():
+        self.undo_stack = []
+        self.redo_stack = []
+        self.break_undo_coalesce()
+
+export STUDIO_UNDO_MAX_ENTRIES, STUDIO_EDIT_OTHER, STUDIO_EDIT_INSERT_CHAR, STUDIO_EDIT_DELETE_CHAR
+export StudioUndoEntry, StudioTextBuffer
+export stb_clamp, stb_cp_len, stb_is_space_cp, stb_is_horiz_space_cp, stb_is_word_cp
+export stb_sanitize_single_line, stb_normalize_newlines, stb_hit_test_advances

@@ -1,6 +1,6 @@
 # Cranelift: unary minus on i8/i16/i32 emits a narrow zero against an I64 lane value (2026-11-06)
 
-**Status:** fix-implemented-verification-pending (closes when a Stage 2 `compiler_cli_build` row passes)
+**Status:** closed.
 
 Run 11 (base `e4c8830efc7`, Stage 2 sha256 `7daae128...`) row `compiler_cli_build` failed codegen in
 `app.office.sheets.data_ops._compare_row_cells` and `app.office.sheets.query._row_key_compare`:
@@ -82,3 +82,12 @@ output. Source inspection and whitespace checks alone are not a runtime PASS.
 - Control `native-build --entry-closure --backend llvm` on `test/fixtures/compiler/cranelift_narrow_negation/negate_narrow.spl`: PASS (build `exit=0`, `36.51s`, peak RSS `314944` kB; run `exit=0`, `0.00s`, peak RSS `1092` kB, stdout `-1`, `1`, `-1`, `-2147483648`, `7`, `-128`, `-32768`, `-300`).
 - Status remains `fix-implemented-verification-pending` (`verification_pending`) because the required native `--backend cranelift` checks cannot execute on `rc-74`.
 - 2026-12-15 (Wave 10 Lane 2): Authored 2nd distinct integration prevention spec `test/02_integration/compiler/backend/cranelift_narrow_negation_spec.spl` alongside `cranelift_narrow_cast_spec.spl`; queued in `p4_manifest.json` for rebuilt pure-Simple `P4` producer (`--backend cranelift`).
+
+## Verification 2026-12-22 (wave3-lane5, `rc-1.0.0-rc.78` `linux-aarch64`)
+
+- **Status:** closed (fixed).
+- **Evidence:** [vp_close_wave3_lane5_2026-12-22.md](../evidence/vp_close_wave3_lane5_2026-12-22.md)
+- Disassembly of `rc.78` `bin/simple-runtime` (SHA-256 `737153014fed8853d82bcb003a9786ddc26317362cd1adb2531edc4f75829a08`) confirms `spl_cranelift_new_aot_module_config_v2` links the real Rust Cranelift AOT bridge (`simple_compiler::codegen::cranelift_sffi::strict_abi_text` + `target_lexicon`), not `src/runtime/runtime_cranelift_bridge_stub.c`.
+- `compile test/fixtures/compiler/cranelift_narrow_negation/negate_narrow.spl --format=native --backend=cranelift`: `COMPILE_RC=0`, `RUN_RC=0`, stdout `-1`, `1`, `-1`, `-2147483648`, `7`, `-128`, `-32768`, `-300`. Emitted ARM64 disassembly for `negate_i8`/`negate_i16`/`negate_i32` shows `mov x4, #0; sub x4, x4, x0; sxt{b,h,w} x0, w4; ret`.
+- Prevention spec `test/01_unit/compiler/70.backend/cranelift_narrow_negation_prevention_spec.spl`: 2/2 PASS (`--mode=interpreter`, seed SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`). Zero `@workaround` markers.
+- **Follow-up finding (separate bug `cranelift_signed_narrow_binop_no_wrap_2026-11-06`):** `test/fixtures/compiler/cranelift_narrow_binop/wrap_signed.spl` exits `1` on `rc.78` Cranelift (`add8(127, 1)` returns `128`, not `-128`).

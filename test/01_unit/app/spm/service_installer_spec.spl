@@ -1,0 +1,50 @@
+use std.spec.{describe, it, expect}
+use app.spm.builtin_catalog.{builtin_catalog_find}
+use app.spm.service_installer.{
+    render_freebsd_rc_script,
+    render_launchd_plist,
+    render_simpleos_service_sdn,
+    render_systemd_unit,
+    service_daemon_config,
+    service_deregister,
+    service_list,
+    service_register,
+    service_status
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+describe "spm service_installer":
+    it "registers, aligns with daemon_base, preserves foreign owners, and deregisters":
+        val root = secure_temp_dir("/tmp", "spm-svc-test-").unwrap()
+        val desc = builtin_catalog_find("redis-server").unwrap()
+
+        val reg = service_register(root, desc, "/opt/simple/bin/redis_server", "redis-server").unwrap()
+        expect(reg.service_name).to_equal("simple-redis")
+        val dcfg = service_daemon_config(reg)
+        expect(dcfg.pid_path).to_contain("simple-redis.pid")
+        expect(dcfg.socket_path).to_contain("simple-redis.sock")
+        expect(service_list(root).len()).to_equal(1)
+
+        # Foreign package cannot overwrite or delete owned service
+        expect(service_register(root, desc, "/evil/bin", "other-pkg").is_err()).to_be(true)
+        expect(service_deregister(root, "simple-redis", "other-pkg").is_err()).to_be(true)
+        expect(service_status(root, "simple-redis").is_some()).to_be(true)
+
+        # Owner can deregister cleanly; second deregister is a no-op returning false
+        expect(service_deregister(root, "simple-redis", "redis-server").unwrap()).to_be(true)
+        expect(service_deregister(root, "simple-redis", "redis-server").unwrap()).to_be(false)
+        dir_remove_all(root)
+
+    it "renders portable systemd, launchd, FreeBSD rc.d, and SimpleOS units":
+        val desc = builtin_catalog_find("cache-daemon").unwrap()
+        val systemd = render_systemd_unit(desc, "/usr/local/bin/cache_daemon", "/var/lib/simple/cache")
+        expect(systemd).to_contain("[Service]")
+        expect(systemd).to_contain("ExecStart=/usr/local/bin/cache_daemon")
+        val plist = render_launchd_plist(desc, "/usr/local/bin/cache_daemon", "/var/lib/simple/cache")
+        expect(plist).to_contain("<key>Label</key>")
+        expect(plist).to_contain("org.simple-lang.simple-cache-daemon")
+        val rc = render_freebsd_rc_script(desc, "/usr/local/bin/cache_daemon", "/var/lib/simple/cache")
+        expect(rc).to_contain("# PROVIDE: simple_cache_daemon")
+        val sos = render_simpleos_service_sdn(desc, "/sys/bin/cache_daemon", "/var/simple/cache")
+        expect(sos).to_contain("schema: simpleos-service-manifest/1")

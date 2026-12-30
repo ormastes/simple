@@ -1,0 +1,108 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec for module-level `var` vs `val` HIR symbol mutability
+
+Covers `hir_module_global_symbol_never_marked_mutable_2026-12-23`:
+- Mutating module-level `var` globals executes cleanly in the HIR interpreter
+  and passes strict type checking when optional globals use `if val` / `.unwrap()`
+- Immutable module-level `val` optional globals continue to narrow after a guard
+- Same-module and imported module globals agree on `symbol.is_mutable`
+- `lower_hir_const_decl` fallback (when pre-declaration is absent) also preserves
+  `const_.is_mutable`
+- A mutable module-level `var` integer global is not folded as an immutable
+  constant pattern or default-parameter scalar constant.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+use compiler.hir.hir_types.{HirSymbol}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+describe "Module-level var vs val HIR symbol mutability (prevention)":
+    it "allows mutating module-level var globals and safe optional unwrapping":
+        step("Type-check and interpret a module mutating scalar and optional module-level var globals")
+        val src = """
+struct Item:
+    n: i64
+
+var counter: i64 = 1
+var current: Item? = None
+val fixed_item: Item? = Some(Item(n: 5))
+
+fn detail(it: Item) -> i64:
+    it.n
+
+fn read_fixed() -> i64:
+    if fixed_item.is_none():
+        return 0
+    detail(fixed_item)
+
+fn bump_and_read() -> i64:
+    counter = counter + 4
+    current = Some(Item(n: counter))
+    var got = 0
+    if val item = current:
+        got = detail(item)
+    current = None
+    got + read_fixed()
+
+fn main() -> i64:
+    bump_and_read()
+"""
+        val module = parse_full_frontend(src, "mod_var_prev.spl", "mod_var_prev", Logger(level: 0))
+        var lowering = HirLowering.with_filename("mod_var_prev.spl")
+        val hir = lowering.lower_module(module)
+        expect(lowering.errors.len()).to_equal(0)
+        val errors = collect_module_typecheck_receipt_v1("mod_var_prev", hir, TypecheckPassSeverity.Deny).errors
+        expect(errors).to_equal([])
+        var backend = InterpreterBackendImpl.new()
+        val res = backend.interpret_hir_module(hir)
+        val out = match res:
+            case Ok(BackendResult.Value(Value.Int(n))): n
+            case _: -1
+        expect(out).to_equal(10)
+
+    it "agrees on is_mutable between same-module and imported module globals":
+        step("Check HirSymbol.is_mutable for imported var and val symbols alongside local ones")
+        val log = Logger(level: 0)
+        val dep_src = "pub var dep_var: i64 = 1\npub val dep_val: i64 = 2\n"
+        val main_src = "use lib.dep.\{dep_var, dep_val\}\nvar local_var: i64 = 3\nval local_val: i64 = 4\nfn f() -> i64:\n    dep_var + dep_val + local_var + local_val\n"
+        var builder = ModuleSurfaceBuilder.new()
+        val dep_parsed = parse_full_frontend(dep_src, "src/lib/dep.spl", "lib.dep", log)
+        val main_parsed = parse_full_frontend(main_src, "src/app/main.spl", "app.main", log)
+        expect(builder.add_parsed_canonical(dep_parsed, SourceFile(path: "src/lib/dep.spl", content: dep_src, module_name: "lib.dep"), 0, "src/lib/dep.spl").is_ok()).to_equal(true)
+        expect(builder.add_parsed_canonical(main_parsed, SourceFile(path: "src/app/main.spl", content: main_src, module_name: "app.main"), 1, "src/app/main.spl").is_ok()).to_equal(true)
+        var lowering = hirlowering_for_module("app.main", builder.finish().unwrap())
+        val hir = lowering.lower_module(main_parsed)
+        expect(lowering.errors.len()).to_equal(0)
+        val dep_var_sym: HirSymbol = hir.symbols.symbols[hir.symbols.lookup_or_invalid("dep_var").id]
+        val dep_val_sym: HirSymbol = hir.symbols.symbols[hir.symbols.lookup_or_invalid("dep_val").id]
+        val local_var_sym: HirSymbol = hir.symbols.symbols[hir.symbols.lookup_or_invalid("local_var").id]
+        val local_val_sym: HirSymbol = hir.symbols.symbols[hir.symbols.lookup_or_invalid("local_val").id]
+        expect(dep_var_sym.is_mutable).to_equal(true)
+        expect(local_var_sym.is_mutable).to_equal(true)
+        expect(dep_val_sym.is_mutable).to_equal(false)
+        expect(local_val_sym.is_mutable).to_equal(false)
+
+    it "preserves is_mutable in lower_hir_const_decl when called without pre-declaration":
+        step("Invoke lower_hir_const_decl directly for a var and a val constant")
+        val src = "var dyn_g: i64 = 7\nval fix_g: i64 = 8\n"
+        val parsed = parse_full_frontend(src, "direct_const.spl", "direct_const", Logger(level: 0))
+        var lowering = HirLowering.with_filename("direct_const.spl")
+        val dyn_hir = lowering.lower_hir_const_decl(parsed.constants["dyn_g"])
+        val fix_hir = lowering.lower_hir_const_decl(parsed.constants["fix_g"])
+        val dyn_sym: HirSymbol = lowering.symbols.symbols[dyn_hir.symbol.id]
+        val fix_sym: HirSymbol = lowering.symbols.symbols[fix_hir.symbol.id]
+        expect(dyn_sym.is_mutable).to_equal(true)
+        expect(fix_sym.is_mutable).to_equal(false)
+        expect(lowering.resolve_scalar_default_const_expr_v1(dyn_hir.symbol.id, "dyn_g", dyn_hir.span).is_none()).to_equal(true)

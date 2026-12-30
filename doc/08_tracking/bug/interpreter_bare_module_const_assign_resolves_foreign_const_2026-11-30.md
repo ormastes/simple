@@ -1,6 +1,6 @@
 # interpreter_bare_module_const_assign_resolves_foreign_const_2026-11-30
 
-**Status:** verification_pending (2026-12-19 `L2-rust-seed-verify`: imported-module specs 6/6 PASS + `declare_bare_top_level_assignments` Cargo unit tests 3/3 PASS; HELD on `.md` "Residual (blocks `closed`)" — entry-file twin `main6.spl:2:7: cannot assign to const 'FOO_K'` and defining-file diagnostic path attribution remain open on HEAD `5e148303bae56e4b7d2a67a10274367f72cb6ee9`) · **Filed:** 2026-11-30 by lane p3-x5 · **Binary:**
+**Status: CLOSED (P3)** (2026-12-21 `wave-n1-rust-bare-module-const`: entry-file twin, glob-import guard, defining-file diagnostic attribution, and lowercase/trailing-underscore mutability preservation all verified passing on rebuilt seed `a8f042a865d3ff529da55ac11b299f76e706df66f61d987166fbea1752ef39e1`; evidence: [wave_n1_rust_bare_module_const_2026-12-21.md](../evidence/wave_n1_rust_bare_module_const_2026-12-21.md)) · **Filed:** 2026-11-30 by lane p3-x5 · **Binary:**
 `C:/dev/keep/seeds/simple-local-20261127l.exe` (Rust seed, interpreter lane)
 
 ## Symptom
@@ -135,3 +135,21 @@ same-module const reassignment is still reported at the entry or spec path.
   - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib declare_bare_top_level_assignments`: `3 passed; 0 failed` (`sha256:8e894cbbee3378e78640fd202cacbce8c2ad6f4b4cbc72f63c5b64a9bd80e58c`).
 - **Reason held (`blk_entry_twin_and_diag_residuals`):** The **Residual (blocks `closed`)** and **Entry-file twin** acceptance items above remain unfixed in HEAD `src/compiler_rust` (`module_loader.rs:5227` still guards `declare_bare_top_level_assignments` with `if importing_capabilities.is_some()`, and live probe `use pkg_a.{a_get}; FOO_K = 1` on built HEAD seed `sha256:6f266f64d0f08b2b7c702622484cc97f3737eff029c9a8fb28482e4a5a84b3e9` still fails with `error: semantic: main6.spl:2:7: cannot assign to const 'FOO_K'`; flattened-import const reassignment diagnostics also still report the entry/spec path).
 - Evidence report: [doc/08_tracking/evidence/rel100_noboot_2026-12-19_L2.md](../evidence/rel100_noboot_2026-12-19_L2.md).
+
+---
+
+## 2026-12-21 Closure (`wave-n1-rust-bare-module-const`)
+
+- **Status:** `CLOSED (P3)` (base SHA `04dc9bed529771fc80356190a9f4af5b0a2c8e00`, host `linux_aarch64`, rebuilt seed SHA-256 `a8f042a865d3ff529da55ac11b299f76e706df66f61d987166fbea1752ef39e1`).
+- **Residuals resolved:**
+  1. **Entry-file twin (`src/compiler_rust/compiler/src/pipeline/module_loader.rs`, `src/compiler_rust/compiler/src/interpreter_eval.rs`):** `declare_bare_top_level_assignments_with_options` now runs on the entry module (`entry_immutable_pattern = importing_capabilities.is_none()`): unbound `ALL_CAPS` non-trailing-`_` bare assignments (`FOO_K = 1`) rewrite to `Node::Let(Mutability::Immutable)`, trailing-`_` unbound bare assignments (`FOO_ = 1`, `x_ = 1`) rewrite to `Node::Let(Mutability::Mutable)` on both entry and imported modules, and entry unbound lowercase non-`_` bare assignments (`x = 1`) are isolated from foreign `CONST_NAMES`/`MODULE_GLOBALS`/`env` in `interpreter_eval.rs` (skipping `is_all_caps_ident`, `entry_imported_names` from `Glob`/`Group`/`Single`/`Aliased`, cycle-safe `entry_glob_exports_name`, and `owner_bindings`) while preserving `IMMUTABLE_VARS` diagnostics (`cannot reassign to immutable variable 'x'`).
+  2. **Glob-import guard (`src/compiler_rust/compiler/src/pipeline/module_loader.rs`):** Added cycle-safe, cached `collect_glob_import_bindings` + `collect_exported_global_names_from_path` (gated by `has_candidate_bare_top_level_assignment`, covering `val`/`var`/`const`/`static`, re-exports, and bare top-level assignments, with `.shs` auto-import ordered ahead of analysis) so bare assignments to glob-imported names stay `Node::Assignment` and hit `cannot assign to const`.
+  3. **Defining-file diagnostic attribution:** Verified already fixed at base (`error.rs:680` + `interpreter_eval.rs:1163`); pinned for both `const` (`bad_const.spl:2:7`) and `val` (`bad_val.spl:2:9`) reassignments.
+- **Verification:**
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib pipeline::module_loader -- --test-threads=1`: `69 passed; 0 failed; 1 ignored`.
+  - `bare_module_const_assign_owner_spec.spl` (`--mode=interpreter`): `3/3 PASS`.
+  - `bare_module_const_assign_transitive_spec.spl` (`--mode=interpreter`): `3/3 PASS`.
+  - `bare_module_const_assign_entry_and_diag_spec.spl` (`--mode=interpreter`, default `TMPDIR` and `TMPDIR=/tmp/`): `13/13 PASS`, `0` leaked temp dirs, `0` brace warnings.
+  - 8 adjacent interpreter specs: `33/33 PASS`.
+  - Note: under `SIMPLE_EXECUTION_MODE=jit`, `src/compiler_rust/driver/src/exec_core.rs:1827` checks `jit_entry_skipped_statements` on the raw unflattened AST before `module_loader.rs` rewrites entry `FOO_K = 1`, so it safely falls back to the interpreter and prints `a=10 e=1` (`rc=0`).
+- Evidence report: [doc/08_tracking/evidence/wave_n1_rust_bare_module_const_2026-12-21.md](../evidence/wave_n1_rust_bare_module_const_2026-12-21.md).

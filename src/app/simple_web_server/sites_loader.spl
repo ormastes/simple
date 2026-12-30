@@ -1,0 +1,85 @@
+"""Loads durable web site mounts from `$SIMPLE_WEB_SITES_DIR` into LocationConfigs.
+
+Additive helper used by `hosted_web_server_config_with_sites(cli, sites_dir)`
+without changing `hosted_web_server_config(cli)` defaults or existing behavior.
+"""
+
+use std.common.string_core.{str_to_lower}
+use std.http_server.types.{LocationConfig, default_location_config}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+
+struct LoadedWebSite:
+    site_id: text
+    host: text
+    path_prefix: text
+    mount_kind: text
+    upstream_port: i64
+    static_root: text
+
+fn _parse_site_kv(content: text) -> Dict<text, text>:
+    var map: Dict<text, text> = {}
+    for raw in content.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        val sep = line.find(":")
+        if sep > 0:
+            val k = line.substring(0, sep).trim()
+            var v = line.substring(sep + 1, line.byte_len()).trim()
+            if v.byte_len() >= 2 and v.starts_with("\"") and v.ends_with("\""):
+                v = v.substring(1, v.byte_len() - 1)
+            map[k] = v
+    map
+
+fn _is_reserved_prefix(prefix: text) -> bool:
+    val p = str_to_lower(prefix.trim())
+    p == "/management" or p.starts_with("/management/") or
+        p == "/boot" or p.starts_with("/boot/")
+
+fn load_web_sites_from_dir(sites_dir: text) -> [LoadedWebSite]:
+    var out: [LoadedWebSite] = []
+    val root = sites_dir.trim()
+    if root == "" or not is_dir(root):
+        return out
+    var entries = dir_list(root)
+    entries.sort()
+    for name in entries:
+        if not name.ends_with(".sdn") or name == "sites_index.sdn":
+            continue
+        val full = "{root}/{name}"
+        if not file_exists(full):
+            continue
+        val kv = _parse_site_kv(file_read(full))
+        val site_id = if kv.contains_key("site_id"): kv["site_id"] else: ""
+        val prefix = if kv.contains_key("path_prefix"): kv["path_prefix"] else: ""
+        if site_id == "" or prefix == "" or not prefix.starts_with("/"):
+            continue
+        if _is_reserved_prefix(prefix) or prefix.contains("..") or prefix.contains("\\"):
+            continue
+        val port = if kv.contains_key("upstream_port"): kv["upstream_port"].to_int() ?? 0 else: 0
+        out.push(LoadedWebSite(
+            site_id: site_id,
+            host: if kv.contains_key("host"): kv["host"] else: "localhost",
+            path_prefix: prefix,
+            mount_kind: str_to_lower(if kv.contains_key("mount_kind"): kv["mount_kind"] else: "static"),
+            upstream_port: port,
+            static_root: if kv.contains_key("static_root"): kv["static_root"] else: ""
+        ))
+    out
+
+fn site_to_location_config(site: LoadedWebSite, default_ssr_handler: text) -> LocationConfig:
+    var loc = default_location_config()
+    loc.pattern = site.path_prefix
+    loc.match_type = "prefix"
+    if site.mount_kind == "proxy" and site.upstream_port > 0 and site.upstream_port <= 65535:
+        loc.handler_type = "proxy"
+        loc.proxy_pass = "http://127.0.0.1:{site.upstream_port}"
+    elif site.mount_kind == "ssr":
+        loc.handler_type = default_ssr_handler
+    else:
+        loc.handler_type = "static"
+        loc.root = site.static_root
+    loc
+
+export LoadedWebSite, load_web_sites_from_dir, site_to_location_config

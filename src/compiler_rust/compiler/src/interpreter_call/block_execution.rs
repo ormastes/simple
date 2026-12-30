@@ -3,7 +3,7 @@
 use super::super::interpreter_control::{assert_stmt_failure, is_condition_present, optional_let_binding_condition, LetBind};
 use super::super::interpreter_helpers::{
     bind_for_pattern_value, bind_pattern_value, handle_method_call_with_self_update,
-    range_object_values, restore_pattern_scope, save_pattern_scope,
+    range_fields_values, restore_pattern_scope, save_pattern_scope,
 };
 use super::bdd::{BDD_AFTER_ALL, BDD_AFTER_EACH, BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_INDENT};
 use crate::error::{codes, CompileError, ErrorContext};
@@ -313,11 +313,7 @@ fn get_iterator_values(iterable: &Value) -> Result<Vec<Value>, CompileError> {
         }
         Value::Object { class, fields } => {
             if class == "Range" || class == BUILTIN_RANGE {
-                let start = fields.get("start").and_then(|v| v.as_int().ok()).unwrap_or(0);
-                let end = fields.get("end").and_then(|v| v.as_int().ok()).unwrap_or(0);
-                let inclusive = fields.get("inclusive").map(|v| v.truthy()).unwrap_or(false);
-                let step = fields.get("step").and_then(|v| v.as_int().ok()).unwrap_or(1);
-                return Ok(range_object_values(start, end, inclusive, step));
+                return Ok(range_fields_values(fields));
             }
             let ctx = ErrorContext::new()
                 .with_code(codes::TYPE_MISMATCH)
@@ -1064,7 +1060,7 @@ pub(super) fn exec_block_closure_into(
                 for arm in &match_stmt.arms {
                     crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, local_env)?;
                     let mut bindings = std::collections::HashMap::new();
-                    if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject, &mut bindings, enums, classes)? {
+                    if crate::interpreter::interpreter_patterns::match_arm_matches_in_env(&arm.pattern, &subject, &mut bindings, enums, classes, local_env)? {
                         if let Some(guard) = &arm.guard {
                             let mut guard_env = local_env.clone();
                             for (name, value) in &bindings {
@@ -2040,7 +2036,7 @@ fn exec_block_closure_mut_inner<'a>(
                 for arm in &match_stmt.arms {
                     crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, local_env)?;
                     let mut bindings = std::collections::HashMap::new();
-                    if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject, &mut bindings, enums, classes)? {
+                    if crate::interpreter::interpreter_patterns::match_arm_matches_in_env(&arm.pattern, &subject, &mut bindings, enums, classes, local_env)? {
                         if let Some(guard) = &arm.guard {
                             let mut guard_env = local_env.clone();
                             for (name, value) in &bindings {

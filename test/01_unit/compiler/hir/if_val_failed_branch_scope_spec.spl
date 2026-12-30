@@ -1,0 +1,74 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# The name of `if val x` belongs to the success branch only
+
+Bug if_val_same_name_failed_branch_reads_absent_binding_not_outer_2026-12-24:
+the `elif` and `else` arms read the absent binding instead of the outer `x`.
+Every program runs in this tree's interpreter and as a native program, and both
+must print the value worked out from the language rule.
+"""
+
+# @tag: unit, compiler, hir, optional
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run, ae_native_ir}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source + "fn main() -> text: \"\{answer(0)\} \{answer(1)\} \{answer(2)\} \{answer(3)\}\"\n", "ifval.spl", "ifval", Logger(level: 0))
+    var lowering = HirLowering.with_filename("ifval.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        return "refused: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+fn both(source: text, name: text, expected: text):
+    expect(interpreted(source)).to_equal(expected)
+    if host_os() == "linux":
+        expect(ae_run(source + "fn main():\n    print \"\{answer(0)\} \{answer(1)\} \{answer(2)\} \{answer(3)\}\"\n", "ifval_" + name)).to_equal(expected + "\n")
+
+describe "the outer name of `if val x`":
+    it "is read in an else after a failed `if val x`":
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i + 5)\nfn f(i: i64) -> i64:\n    val x = 1\n    if val x = opt(i):\n        x\n    else:\n        x + 40\npub fn answer(k: i64) -> i64:\n    f(k)\n", "a", "5 41 7 41")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i + 5)\nfn f(i: i64) -> i64:\n    val x = \"abc\"\n    if val x = opt(i):\n        x\n    else:\n        x.len() + 40\npub fn answer(k: i64) -> i64:\n    f(k)\n", "h", "5 43 7 43")
+        both("struct R:\n    n: i64\nfn mk(i: i64) -> R?:\n    if i % 2 == 0: Some(R(n: i)) else: None\nfn f(i: i64) -> i64:\n    val x = R(n: 70 + i)\n    if val x = mk(i): x.n\n    else: x.n + 1\npub fn answer(k: i64) -> i64: f(k)\n", "n17", "0 72 2 74")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn g(x: i64, i: i64) -> i64:\n    if val x = opt(i): x\n    else: x + 1\nfn f(i: i64) -> i64: g(i * 100, i)\npub fn answer(k: i64) -> i64: f(k)\n", "n3", "5 101 7 301")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nval base = 700\nfn f(i: i64) -> i64:\n    if val base = opt(i): base\n    else: base + i\npub fn answer(k: i64) -> i64: f(k)\n", "n4", "5 701 7 703")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    var sum = 0\n    for x in 0..(i + 3):\n        if val x = opt(x): sum = sum * 10 + x\n        else: sum = sum * 10 + x\n    sum\npub fn answer(k: i64) -> i64: f(k)\n", "n6", "517 5173 51739 517395")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 30\n    val r = if val x = opt(i): x else: x + 4\n    r * 2\npub fn answer(k: i64) -> i64: f(k)\n", "n11", "10 68 14 68")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 30\n    if var x = opt(i):\n        x = x + 1\n        return x\n    else:\n        return x + 4\npub fn answer(k: i64) -> i64: f(k)\n", "n12", "6 34 8 34")
+
+    it "is read in an elif after a failed `if val x`":
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i + 5)\nfn f(i: i64) -> i64:\n    val x = 1\n    if val x = opt(i):\n        x\n    elif x == 1:\n        x + 40\n    else:\n        900\npub fn answer(k: i64) -> i64:\n    f(k)\n", "d", "5 41 7 41")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = i\n    if val x = opt(i): x\n    elif x == 1: 100\n    elif val x = opt(x + 1): x * 1000 + i\n    else: 7\npub fn answer(k: i64) -> i64: f(k)\n", "n8", "5 100 7 9003")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 3\n    if val x = opt(i): x\n    elif val x = opt(x + 1): x * 10\n    else: x\npub fn answer(k: i64) -> i64: f(k)\n", "n9", "5 90 7 90")
+
+    it "is read in nested bindings of one name":
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 100\n    if val x = opt(i):\n        x\n    else:\n        if val x = opt(i + i):\n            x * 1000 + i\n        else:\n            x + 1\npub fn answer(k: i64) -> i64: f(k)\n", "n1", "5 7001 7 11003")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 100\n    if val x = opt(i):\n        x\n    else:\n        if val x = opt(i + 2):\n            x\n        else:\n            x + i\npub fn answer(k: i64) -> i64: f(k)\n", "n2", "5 101 7 103")
+
+    it "is read in an optional that is its own initializer":
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i + 5)\nfn f(x: i64?) -> i64:\n    if val x = x:\n        x\n    else:\n        (x ?? 7) + 40\npub fn answer(k: i64) -> i64:\n    f(opt(k))\n", "e", "5 47 7 47")
+
+    it "is read in a write in the else branch, a lambda in it, and the code after `while val x`":
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    var x = 10\n    if val x = opt(i):\n        val y = x\n    else:\n        x = x + i\n    x\npub fn answer(k: i64) -> i64: f(k)\n", "n7", "10 11 10 13")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nvar seen = 10\nfn f(i: i64) -> i64:\n    if val seen = opt(i): return seen\n    else: seen = seen + i\n    seen\npub fn answer(k: i64) -> i64: f(k)\n", "n5", "5 11 7 14")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 30\n    if val x = opt(i): x\n    else:\n        val h = \\j: x + j\n        h(i)\npub fn answer(k: i64) -> i64: f(k)\n", "n13", "5 31 7 33")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 50\n    var n = i * 2\n    var s = 0\n    while val x = opt(n):\n        s = s + x\n        n = n + 1\n    s + x\npub fn answer(k: i64) -> i64: f(k)\n", "n10", "55 57 59 61")
+
+    it "is apart from the inner one in lambdas, interpolations and calls":
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    val x = 30\n    if val x = opt(i):\n        val h = \\j: x + j\n        val xs = [1, 2].map(\\j: x * j)\n        if val x = opt(i + 2):\n            val s = \"\{x\}\"\n            return h(1) * 10000 + xs[1] * 100 + x + s.len()\n        x\n    else:\n        val s = \"\{x\}\"\n        val g = \\j: x * j\n        g(3) + s.len()\npub fn answer(k: i64) -> i64: f(k)\n", "n18", "61008 92 81410 92")
+        both("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn seven() -> i64: 7\nfn f(i: i64) -> i64:\n    if val seven = opt(i): seven\n    else: seven() + 1\npub fn answer(k: i64) -> i64: f(k)\n", "n19", "5 8 7 8")
+
+describe "a name that is bound by `if val` alone":
+    it "is unknown in the else branch":
+        expect(interpreted("fn opt(i: i64) -> i64?:\n    if i % 2 == 0: Some(i + 5) else: None\nfn f(i: i64) -> i64:\n    if val y = opt(i): y\n    else: y + 1\npub fn answer(k: i64) -> i64: f(k)\n")).to_contain("refused: ")

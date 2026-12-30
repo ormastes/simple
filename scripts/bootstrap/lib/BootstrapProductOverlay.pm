@@ -173,11 +173,11 @@ sub materialize_product_overlay {
     verify_product_overlay($source, $overlay, $manifest);
 }
 sub verify_product_overlay {
-    my ($source, $overlay, $manifest, $completed_scv) = @_;
+    my ($source, $overlay, $manifest, $completed_scv, $overlay_head) = @_;
     my $scv_members = {};
     if ($completed_scv) {
         require BootstrapProductScv;
-        $scv_members = BootstrapProductScv::verified_product_scv_members($overlay);
+        $scv_members = BootstrapProductScv::verified_product_scv_members($overlay, $overlay_head);
     }
     my $plan = plan($source);
     bytes($manifest) eq encoded($plan) or die "overlay catalog/source binding differs\n";

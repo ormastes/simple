@@ -1,0 +1,69 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/block_and_asm_lowering.spl
+# doc/08_tracking/bug/db/docstring_text_built_on_every_call_2026-12-24.sdn
+#
+# Discarded string-literal statements (docstrings in non-tail position of a
+# value block, or any position of a unit block) must be omitted during HIR
+# lowering so compiled code never calls rt_string_new_literal for unused text.
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.common.config.{Logger}
+
+fn lower_fn(name: text, src: text) -> (HirFunction, [text]):
+    val parsed = parse_full_frontend(src, name, name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name)
+    val mod = lowering.lower_parser_module_unstub(parsed, false)
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs.push(e.message)
+    val f: HirFunction = mod.functions.values()[0]
+    (f, errs)
+
+fn count_string_lit_stmts(stmts: [HirStmt]) -> i64:
+    var count = 0
+    for s_ in stmts:
+        val s: HirStmt = s_
+        match s.kind:
+            case HirStmtKind.Expr(e):
+                match e.kind:
+                    case HirExprKind.StringLit(_, _):
+                        count = count + 1
+                    case _: ()
+            case _: ()
+    count
+
+describe "discarded docstring omission in HIR block lowering":
+    it "omits a docstring in a value-returning function while keeping tail value":
+        val src = "fn seven() -> i64:\n    \"\"\"Returns seven.\"\"\"\n    7\n"
+        val (f, errs) = lower_fn("doc_val.spl", src)
+        expect(errs.len()).to_equal(0)
+        expect(count_string_lit_stmts(f.body.stmts)).to_equal(0)
+        expect(f.body.has).to_equal(true)
+
+    it "omits a docstring with ${missing} interpolation without errors":
+        val src = "fn seven() -> i64:\n    \"\"\"Example: $" + r"{" + "missing" + r"}" + "\"\"\"\n    7\n"
+        val (f, errs) = lower_fn("doc_interp.spl", src)
+        expect(errs.len()).to_equal(0)
+        expect(count_string_lit_stmts(f.body.stmts)).to_equal(0)
+
+    it "omits bare docstring statements in a unit function":
+        val src = "fn noop():\n    \"\"\"Does nothing.\"\"\"\n"
+        val (f, errs) = lower_fn("doc_unit.spl", src)
+        expect(errs.len()).to_equal(0)
+        expect(count_string_lit_stmts(f.body.stmts)).to_equal(0)
+
+    it "keeps a tail string literal return value and omits only preceding docstrings":
+        val src = "fn greet(who: text) -> text:\n    \"\"\"Greets who.\"\"\"\n    \"hi " + r"{" + "who" + r"}" + "\"\n"
+        val (f, errs) = lower_fn("doc_tail_str.spl", src)
+        expect(errs.len()).to_equal(0)
+        expect(count_string_lit_stmts(f.body.stmts)).to_equal(0)
+        expect(f.body.has).to_equal(true)
+        val tail_interp_count = match f.body.value.kind:
+            case HirExprKind.StringLit(_, interps):
+                if interps.?: interps.unwrap().len() else: 0
+            case _: -1
+        expect(tail_interp_count).to_equal(1)

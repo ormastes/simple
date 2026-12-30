@@ -2,7 +2,7 @@
 
 - **ID:** `native_c_runtime_io_file_contract_sentinel_vs_raise_2026-12-09`
 - **Severity:** P3
-- **Status:** verification_pending (2026-12-15: option 1 implemented — the C arms panic with the seed texts; see the shard note and `src/runtime/test/rt_io_file_contract_raise_selfcheck.c`. Needs a rebuilt runtime archive for native Simple-level verification.)
+- **Status:** closed (fixed; verified 2026-12-22 in Wave 3 Lane 13 via C selfcheck 12/12, real `rc.78` Cranelift AOT Simple-level panic probe, and two unit specs).
 - **Layer:** `src/runtime/runtime_native.c` (`rt_io_file_open`, `rt_io_file_seek`, `rt_io_file_read`, `rt_io_file_read_all*`, `rt_io_file_close`)
 - **Split from:** `selfhosted_interpreter_io_arms_sentinel_vs_seed_raise_2026-12-09` (interpreter lane fixed)
 
@@ -61,3 +61,13 @@ Needs an owner choice between 1-3 before implementation.
 - **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
 - `clang -c -std=gnu11 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_PROCESS_OWNED_STRING_FREE=1 -Isrc/runtime -Isrc/runtime/platform src/runtime/runtime_native.c`: `rc=0`.
 - **Reason kept `verification_pending`:** `src/runtime/test/rt_io_file_contract_raise_selfcheck.c` uses POSIX `fork()`/`<sys/wait.h>`/`<unistd.h>` (skipped on Windows), and Simple-level compiled probe requires `native-runtime-archive-rebuild` + 2 `_spec.spl` close-evidence files.
+
+## Closure
+
+Closed `fixed` on 2026-12-22 (Wave 3 Lane 13, `source_sha=00279b0fb9386a68931319686e5c8c3165749879`):
+
+- `src/runtime/test/rt_io_file_contract_raise_selfcheck.c` (`clang` + `lld`): 12/12 PASS (9/9 raise + 3/3 OS sentinel, `rc=0`).
+- Real `rc-1.0.0-rc.78` `linux-aarch64` Cranelift AOT Simple-level probe (`rt_io_file_open` with invalid mode `99`): compiled `rc=0`, exited `rc=1` with `PANIC: rt_io_file_open: invalid mode 99`.
+- `test/01_unit/runtime/rt_io_file_contract_raise_repro_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+- `test/01_unit/runtime/rt_io_file_contract_raise_prevention_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane13_2026-12-22.md`.

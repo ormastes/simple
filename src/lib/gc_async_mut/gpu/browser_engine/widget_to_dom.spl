@@ -9,6 +9,7 @@ use common.ui.glass.theme.{is_glass_theme}
 use common.ui.theme_registry.{ThemeId, theme_id_key}
 use common.string_builder.{StringBuilder}
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_limits.{HTML_MAX_TREE_DEPTH, HTML_MAX_NODES}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_tag, be_dom_add_child}
 # =========================================================================
 # Attribute-routed identity/classes
@@ -111,8 +112,9 @@ pub fn html_string_to_dom(html: text) -> BeDomNode:
     var stack: [BeDomNode] = [root]
     var pos = 0
     val len = html.byte_len()
+    var node_count: i64 = 1
 
-    while pos < len:
+    while pos < len and node_count < HTML_MAX_NODES:
         val ch = html.substring(pos, pos + 1)
 
         if ch == "<":
@@ -126,6 +128,7 @@ pub fn html_string_to_dom(html: text) -> BeDomNode:
                     var parent = stack[stack.len() - 1]
                     parent.add_child(txt)
                     stack[stack.len() - 1] = parent
+                    node_count = node_count + 1
                 break
 
             val tag_content = html.slice(pos + 1, tag_end)
@@ -137,7 +140,7 @@ pub fn html_string_to_dom(html: text) -> BeDomNode:
                     var new_stack: [BeDomNode] = []
                     var si = 0
                     while si < stack.len() - 1:
-                        new_stack = new_stack + [stack[si]]
+                        new_stack.push(stack[si])
                         si = si + 1
                     stack = new_stack
                     if stack.len() > 0:
@@ -148,7 +151,7 @@ pub fn html_string_to_dom(html: text) -> BeDomNode:
                 # Opening tag
                 val is_self_closing = tag_content.ends_with("/")
                 var clean_content = tag_content.trim()
-                if is_self_closing:
+                if is_self_closing and tag_content.byte_len() >= 1:
                     val w2d_trimmed = tag_content.slice(0, tag_content.byte_len() - 1)
                     clean_content = w2d_trimmed.trim()
 
@@ -156,15 +159,17 @@ pub fn html_string_to_dom(html: text) -> BeDomNode:
                 var new_node = parsed
 
                 val w2d_tag = be_dom_get_tag(new_node)
-                if is_self_closing or is_void_element(w2d_tag):
-                    # Self-closing: add directly to parent
+                if is_self_closing or is_void_element(w2d_tag) or stack.len() >= HTML_MAX_TREE_DEPTH:
+                    # Self-closing or at depth cap: add directly to parent
                     if stack.len() > 0:
                         var parent = stack[stack.len() - 1]
                         parent.add_child(new_node)
                         stack[stack.len() - 1] = parent
+                        node_count = node_count + 1
                 else:
                     # Opening: push onto stack
-                    stack = stack + [new_node]
+                    stack.push(new_node)
+                    node_count = node_count + 1
 
             pos = tag_end + 1
         else:
@@ -179,6 +184,7 @@ pub fn html_string_to_dom(html: text) -> BeDomNode:
                     var parent = stack[stack.len() - 1]
                     parent.add_child(txt)
                     stack[stack.len() - 1] = parent
+                    node_count = node_count + 1
 
             pos = end_pos
 
@@ -188,7 +194,7 @@ pub fn html_string_to_dom(html: text) -> BeDomNode:
         var new_stack: [BeDomNode] = []
         var si = 0
         while si < stack.len() - 1:
-            new_stack = new_stack + [stack[si]]
+            new_stack.push(stack[si])
             si = si + 1
         stack = new_stack
         if stack.len() > 0:
@@ -222,10 +228,11 @@ fn parse_tag(content: text) -> BeDomNode:
             val key = part.slice(0, eq_pos)
             var value = part.slice(eq_pos + 1, part.byte_len())
             # Strip quotes
-            if value.starts_with("\"") and value.ends_with("\""):
-                value = value.slice(1, value.byte_len() - 1)
-            elif value.starts_with("'") and value.ends_with("'"):
-                value = value.slice(1, value.byte_len() - 1)
+            if value.byte_len() >= 2:
+                if value.starts_with("\"") and value.ends_with("\""):
+                    value = value.slice(1, value.byte_len() - 1)
+                elif value.starts_with("'") and value.ends_with("'"):
+                    value = value.slice(1, value.byte_len() - 1)
 
             if key == "id":
                 node.set_attr("id", value)

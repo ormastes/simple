@@ -5,16 +5,47 @@
 #
 # Install: apt install nsis
 
-use std.io_runtime (process_run, file_exists, file_read, file_write, dir_create)
+use std.io_runtime (process_run, file_exists, file_read, file_write, file_delete, dir_create)
 
 use lib.gc_async_mut.package.installer.types (InstallerConfig, InstallerResult, InstallerPlatform)
 use lib.gc_async_mut.package.installer.staging (create_staging_dir, clean_staging_dir)
 
 
+fn _has_nsis_forbidden(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n") or s.contains("\"") or s.contains("$") or s.contains(";")
+
+fn _is_safe_nsis_segment(s: text) -> bool:
+    if s == "" or s.starts_with("-") or _has_nsis_forbidden(s):
+        return false
+    if s.contains("/") or s.contains("\\") or s.contains(".."):
+        return false
+    true
+
+fn _validate_nsis_config(config: InstallerConfig) -> Result<bool, text>:
+    if not _is_safe_nsis_segment(config.package_name):
+        return Err("Invalid package_name for NSIS build")
+    if not _is_safe_nsis_segment(config.version):
+        return Err("Invalid version for NSIS build")
+    if (_has_nsis_forbidden(config.description) or _has_nsis_forbidden(config.maintainer) or
+            _has_nsis_forbidden(config.homepage) or _has_nsis_forbidden(config.output_dir)):
+        return Err("NSIS metadata or output_dir contains forbidden characters")
+    if config.output_dir == "" or config.output_dir.starts_with("-"):
+        return Err("Invalid output_dir for NSIS build")
+    Ok(true)
+
 fn build_with_nsis(config: InstallerConfig) -> InstallerResult:
     """Build a Windows .exe installer using NSIS."""
 
     val platform = InstallerPlatform.WindowsExe
+
+    val cfg_ok = _validate_nsis_config(config)
+    if cfg_ok.is_err():
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: cfg_ok.err()
+        )
 
     # Create staging directory
     val staging_result = create_staging_dir(config, platform)
@@ -29,7 +60,23 @@ fn build_with_nsis(config: InstallerConfig) -> InstallerResult:
     val staging_path = staging_result.ok()
 
     # Ensure output directory exists
-    dir_create(config.output_dir, recursive: true)
+    if not dir_create(config.output_dir, recursive: true):
+        clean_staging_dir(config, platform)
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: "Failed to create output directory: {config.output_dir}"
+        )
+
+    if _has_nsis_forbidden(staging_path):
+        clean_staging_dir(config, platform)
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: "Staging path contains forbidden characters for NSIS"
+        )
 
     # Read and process NSIS template
     val template_path = "config/packaging/windows/simple.nsi"
@@ -57,7 +104,14 @@ fn build_with_nsis(config: InstallerConfig) -> InstallerResult:
 
     # Write processed script
     val script_path = "{config.output_dir}/simple-installer.nsi"
-    file_write(script_path, script)
+    if not file_write(script_path, script):
+        clean_staging_dir(config, platform)
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: "Failed to write NSIS script: {script_path}"
+        )
 
     # Output file path
     val output_file = "{config.output_dir}/{config.package_name}-{config.version}-setup.exe"
@@ -70,6 +124,8 @@ fn build_with_nsis(config: InstallerConfig) -> InstallerResult:
     ])
 
     # Clean up staging and temp script
+    if file_exists(script_path):
+        val _ = file_delete(script_path)
     clean_staging_dir(config, platform)
 
     if code != 0:

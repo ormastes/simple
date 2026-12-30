@@ -1,0 +1,166 @@
+# Native check of std.common.ftp and of the remote path check, built with the
+# pure-Simple compiler. Usage: ftp_wire_main <host:port of an FTP server>
+# Prints one line per failed check and a verdict; exit 0 only when all pass.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use std.common.ftp.reply.{FtpReply, ftp_reply_parse, ftp_reply_render}
+use std.common.ftp.command.{ftp_command_parse, ftp_command_render}
+use std.common.ftp.data_addr.{
+    FtpDataAddr, ftp_pasv_parse, ftp_port_parse, ftp_port_render, ftp_epsv_parse, ftp_eprt_parse,
+    ftp_eprt_render, ftp_data_addr_admitted
+}
+use std.common.ftp.listing.{
+    FtpListEntry, FtpEntryKind, ftp_entry_kind_name, ftp_list_line_parse, ftp_list_line_render,
+    ftp_mlsd_line_parse, ftp_mlsd_line_render, ftp_time_parse, ftp_time_render
+}
+use std.common.ftp.path.{ftp_path_quote, ftp_path_unquote, ftp_path_resolve, ftp_entry_name_admitted, ftp_local_name}
+use std.common.ftp.wire_text.{ftp_display_text}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_async_mut.remote_fs.remote_fs.{remote_path_normalize}
+
+class Tally:
+    checked: i64
+    failed: i64
+
+    me same(what: text, seen: text, wanted: text):
+        self.checked = self.checked + 1
+        if seen != wanted:
+            self.failed = self.failed + 1
+            print "not ok: {what}: got <{ftp_display_text(seen)}> wanted <{ftp_display_text(wanted)}>"
+
+fn reply_shown(bytes: [u8]) -> text:
+    match ftp_reply_parse(bytes):
+        case Err(_): "err"
+        case Ok(step):
+            if val parsed = step:
+                val (reply, used) = parsed
+                "{reply.code}/{reply.lines.len()}/{used}/{reply.lines[0]}"
+            else:
+                "need"
+
+fn command_shown(line: text) -> text:
+    match ftp_command_parse(text_to_bytes(line)):
+        case Err(_): "err"
+        case Ok(parsed):
+            val (verb, argument) = parsed
+            "{verb}|{argument}"
+
+fn rendered(verb: text, argument: text) -> text:
+    match ftp_command_render(verb, argument):
+        case Err(_): "err"
+        case Ok(bytes): bytes_to_text(bytes)
+
+fn addr_shown(result: Result<FtpDataAddr, text>) -> text:
+    match result:
+        case Ok(addr): "{addr.host} {addr.port}"
+        case Err(_): "err"
+
+fn text_shown(result: Result<text, text>) -> text:
+    match result:
+        case Ok(value): value
+        case Err(_): "err"
+
+fn port_shown(result: Result<i64, text>) -> text:
+    match result:
+        case Ok(port): "{port}"
+        case Err(_): "err"
+
+fn entry_shown(entry: FtpListEntry) -> text:
+    "{ftp_entry_kind_name(entry.kind)}|{entry.name}|{entry.size}|{ftp_time_render(entry.mtime_us)}|{entry.mode}"
+
+fn listed(line: text, now_us: i64) -> text:
+    match ftp_list_line_parse(line, now_us):
+        case Err(_): "err"
+        case Ok(found):
+            if val entry = found: entry_shown(entry) else: "none"
+
+fn machine(line: text) -> text:
+    match ftp_mlsd_line_parse(line):
+        case Err(_): "err"
+        case Ok(entry): entry_shown(entry)
+
+fn jailed(base: text, path: text) -> text:
+    match remote_path_normalize(base, path):
+        case Ok(full): full
+        case Err(_): "err"
+
+fn greeting(addr: text) -> text:
+    match TcpStream.connect_timeout(addr, 5000):
+        case Err(_): "no connection"
+        case Ok(opened):
+            var stream = opened
+            stream.set_read_timeout(Some(5000))
+            var buffer: [u8] = []
+            var shown = "need"
+            while shown == "need":
+                match stream.read(4096):
+                    case Err(_): shown = "read error"
+                    case Ok(part):
+                        for b in part:
+                            buffer.push(b)
+                        shown = if part.len() == 0: "closed" else: reply_shown(buffer)
+            stream.close()
+            shown
+
+fn check_wire(t: Tally):
+    t.same("partial reply", reply_shown(text_to_bytes("211-a\r\n b\r\n211 ")), "need")
+    t.same("multi-line reply", reply_shown(text_to_bytes("211-a\r\n b\r\n211 End\r\n226 x\r\n")), "211/3/20/a")
+    t.same("4096-byte line", reply_shown(text_to_bytes("220 " + "a".repeat(4092) + "\r\n")).substring(0, 11), "220/1/4098/")
+    t.same("4097-byte line", reply_shown(text_to_bytes("220 " + "a".repeat(4093) + "\r\n")), "err")
+    t.same("reply NUL", reply_shown(text_to_bytes("220 a\0b\r\n")), "err")
+    t.same("reply render", bytes_to_text(ftp_reply_render(FtpReply(code: 211, lines: ["a", "1\r\nb", "End"]))),
+           "211-a\r\n 1  b\r\n211 End\r\n")
+    t.same("command", command_shown("retr  a b \r\n"), "RETR| a b ")
+    t.same("command CR", command_shown("CWD a\rb"), "err")
+    t.same("command render", rendered("DELE", "a b"), "DELE a b\r\n")
+    t.same("command injection", rendered("DELE", "a\r\nRMD b"), "err")
+    t.same("227", addr_shown(ftp_pasv_parse("Entering Passive Mode (192,168,1,2,7,138).")), "192.168.1.2 1930")
+    t.same("227 octet", addr_shown(ftp_pasv_parse("(256,0,0,1,4,1)")), "err")
+    t.same("PORT", addr_shown(ftp_port_parse("127,0,0,1,4,1")), "127.0.0.1 1025")
+    t.same("PORT render", text_shown(ftp_port_render(FtpDataAddr(host: "127.0.0.1", port: 1025))), "127,0,0,1,4,1")
+    t.same("229", port_shown(ftp_epsv_parse("x (|||6446|)")), "6446")
+    t.same("229 port", port_shown(ftp_epsv_parse("x (|||65536|)")), "err")
+    t.same("EPRT", addr_shown(ftp_eprt_parse("|2|::1|5282|")), "::1 5282")
+    t.same("EPRT render", text_shown(ftp_eprt_render(FtpDataAddr(host: "1.2.3.4", port: 5282))), "|1|1.2.3.4|5282|")
+    t.same("same peer", "{ftp_data_addr_admitted("[::ffff:10.0.0.5]:4000", "10.0.0.5:2000")}", "true")
+    t.same("other peer", "{ftp_data_addr_admitted("10.0.0.5:4000", "10.0.0.6:2000")}", "false")
+    t.same("low port", "{ftp_data_addr_admitted("10.0.0.5:4000", "10.0.0.5:22")}", "false")
+
+fn check_listing(t: Tally):
+    val now_us = ftp_time_parse("20261222140000")
+    t.same("LIST", listed("-rw-r--r--   1 root      root   11 Dec 22 13:36  a  b", now_us), "file| a  b|11|20261222133600|420")
+    t.same("LIST last year", listed("drwxr-xr-x 1 u g 1 Dec 30 10:00 d", now_us), "dir|d|1|20251230100000|493")
+    t.same("LIST DOS", listed("01-05-20  10:07PM       <DIR>          P F", now_us), "dir|P F|-1|20200105220700|-1")
+    t.same("LIST total", listed("total 12", now_us), "none")
+    t.same("LIST junk", listed("ls: x: Permission denied", now_us), "err")
+    t.same("LIST date", listed("-rw-r--r-- 1 u g 1 Feb 31 2020 f", now_us), "err")
+    val entry = FtpListEntry(name: "a; b", kind: FtpEntryKind.File, size: 5, mtime_us: ftp_time_parse("20200105000000"), mode: 416)
+    t.same("LIST render", listed(ftp_list_line_render(entry, now_us), now_us), entry_shown(entry))
+    t.same("MLSD render", ftp_mlsd_line_render(entry), "type=file;size=5;modify=20200105000000;UNIX.mode=0640; a; b")
+    t.same("MLSD", machine(ftp_mlsd_line_render(entry)), entry_shown(entry))
+    t.same("MLSD no type", machine("size=1; a"), "err")
+    t.same("quoted path", ftp_path_unquote(ftp_path_quote("/a\"b") + " created"), "/a\"b")
+    t.same("resolved path", ftp_path_resolve("/a/b", "../c/./d//e"), "/a/c/d/e")
+    t.same("dotdot entry", "{ftp_entry_name_admitted("..")}", "false")
+    t.same("local name", text_shown(ftp_local_name("/pub/r.pdf")), "r.pdf")
+    t.same("local drive", text_shown(ftp_local_name("/pub/c:x")), "err")
+    t.same("jail", jailed("/home/u", "a/../b"), "/home/u/b")
+    t.same("jail escape", jailed("/home/u", "../u2/x"), "err")
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 2:
+        print "usage: ftp_wire_main <host:port>"
+        return 2
+    var t = Tally(checked: 0, failed: 0)
+    check_wire(t)
+    check_listing(t)
+    val hello = greeting(args[1])
+    print "greeting: {ftp_display_text(hello)}"
+    t.same("greeting of a real server", hello.substring(0, 6), "220/1/")
+    if t.failed > 0:
+        print "FAIL - {t.failed} of {t.checked} checks failed"
+        return 1
+    print "PASS - {t.checked} checks"
+    0

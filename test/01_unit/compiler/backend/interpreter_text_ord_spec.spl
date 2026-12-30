@@ -1,0 +1,54 @@
+# The pure-Simple HIR (backend) interpreter must bind `text.ord` and
+# `text.to_f64`, as the seed interpreter does. Without `ord`, eight specs of
+# simple-engineering aborted on 1.0.0-rc.88 with "unresolved method call: ord
+# (receiver kind text)"; the compiled lanes already had it.
+#
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn od_lower(src: text) -> HirModule:
+    val module = parse_full_frontend(src, "od_text.spl", "od_text", Logger(level: 0))
+    var lowering = HirLowering.with_filename("od_text.spl")
+    lowering.lower_module(module)
+
+fn od_run(src: text) -> text:
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(od_lower(src)):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter text.ord":
+    it "returns the code point of the first character":
+        expect(od_run("fn main() -> i64:\n    \"A\".ord()\n")).to_equal("int:65")
+        expect(od_run("fn main() -> i64:\n    \"한글\".ord()\n")).to_equal("int:54620")
+
+    it "works on an indexed character and on the characters of a loop":
+        expect(od_run("fn main() -> i64:\n    val s = \"x7\"\n    s[1].ord()\n")).to_equal("int:55")
+        expect(od_run("fn main() -> i64:\n    var sum = 0\n    for c in \"ab\".chars():\n        sum = sum + c.ord()\n    sum\n")).to_equal("int:195")
+
+    it "returns 0 for empty text":
+        expect(od_run("fn main() -> i64:\n    \"\".ord()\n")).to_equal("int:0")
+
+describe "HIR interpreter text.to_f64":
+    it "reads a decimal like to_float":
+        expect(od_run("fn main() -> i64:\n    (\"2.5\".to_f64() * 4.0) as i64\n")).to_equal("int:10")
+
+describe "HIR interpreter text to a fixed-width integer":
+    it "parses the text and wraps it to the width":
+        expect(od_run("fn main() -> i64:\n    \"-7\".to_i32() as i64\n")).to_equal("int:-7")
+        expect(od_run("fn main() -> i64:\n    \"5000000000\".to_i32() as i64\n")).to_equal("int:705032704")
+        expect(od_run("fn main() -> i64:\n    \"300\".to_i8() as i64\n")).to_equal("int:44")
+        expect(od_run("fn main() -> i64:\n    \"40000\".to_i16() as i64\n")).to_equal("int:-25536")
+        expect(od_run("fn main() -> i64:\n    \"70000\".to_u16() as i64\n")).to_equal("int:4464")
+        expect(od_run("fn main() -> i64:\n    \"-1\".to_u32() as i64\n")).to_equal("int:4294967295")
+        expect(od_run("fn main() -> i64:\n    \"42\".to_u64() as i64\n")).to_equal("int:42")

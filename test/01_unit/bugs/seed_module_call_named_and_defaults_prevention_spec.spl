@@ -1,0 +1,62 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/import_loader.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: module-qualified calls reject unknown names, missing args, and excess arity
+
+Prevention spec for `seed_jit_module_call_ignores_argument_names_and_defaults_2026-12-25`:
+- Unknown named argument on a module-qualified call is refused with exact diagnostic in both interpreter and JIT.
+- Missing required argument is refused with exact diagnostic in both interpreter and JIT.
+- Excess positional argument is refused with exact diagnostic in both interpreter and JIT.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid}
+
+fn write_pkg(dir: text):
+    dir_create_all("{dir}/pkg")
+    file_write(
+        "{dir}/pkg/five.spl",
+        "pub fn pair(a: i64, b: i64) -> i64:\n    a * 10 + b\n" +
+        "pub fn opt(a: i64, b: i64 = 7) -> i64:\n    a * 10 + b\n"
+    )
+
+fn run_in(mode: text, path: text) -> (text, text, i64):
+    process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", "SIMPLE_JIT_STRICT_ALL=1", simple_binary(), "run", path])
+
+describe "module-qualified call arity and name rejection prevention":
+    it "refuses unknown named argument with exact diagnostic in both interpreter and JIT":
+        val dir = "build/test/mod_call_prev_unk_{getpid()}"
+        write_pkg(dir)
+        val entry = "{dir}/main.spl"
+        file_write(entry, "use pkg.five\nfn main():\n    print five.pair(a: 1, z: 2)\n")
+        for mode in ["interpreter", "jit"]:
+            val (out, err, code) = run_in(mode, entry)
+            expect(code != 0).to_equal(true)
+            expect(out.trim()).to_equal("")
+            expect(err).to_contain("pair")
+            expect(err).to_contain("unknown")
+            expect(err).to_contain("z")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+
+    it "refuses missing required argument and excess positional argument with exact diagnostics in both engines":
+        val dir = "build/test/mod_call_prev_arity_{getpid()}"
+        write_pkg(dir)
+        val missing = "{dir}/missing.spl"
+        val excess = "{dir}/excess.spl"
+        file_write(missing, "use pkg.five\nfn main():\n    print five.pair(1)\n")
+        file_write(excess, "use pkg.five\nfn main():\n    print five.opt(1, 2, 3)\n")
+        for mode in ["interpreter", "jit"]:
+            val (o1, e1, c1) = run_in(mode, missing)
+            expect(c1 != 0).to_equal(true)
+            expect(o1.trim()).to_equal("")
+            expect(e1).to_contain("pair")
+            expect(e1.contains("expects argument for parameter 'b'") or e1.contains("requires argument(s) b")).to_equal(true)
+            val (o2, e2, c2) = run_in(mode, excess)
+            expect(c2 != 0).to_equal(true)
+            expect(o2.trim()).to_equal("")
+            expect(e2).to_contain("opt")
+            expect(e2).to_contain("2 argument(s), but 3 were provided")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)

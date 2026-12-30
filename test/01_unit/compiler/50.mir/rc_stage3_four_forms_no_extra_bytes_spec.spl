@@ -1,0 +1,796 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @cover src/compiler/50.mir/array_move/boxed_number_rc_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Stage-3 RC (`SIMPLE_NATIVE_TEXT_RC=3`): zero extra kept bytes on all 4 forms + adversarial aliasing/escaping safety
+
+Bug: `native_text_rc3_keeps_more_for_some_forms_2026-12-26`.
+
+Verifies all four forms from `test/fixtures/repro/native_kept_memory/forms.spl`
+(class instance with one method call, slice of `[u8]`, enum with a number,
+and `[u8] + [u8]`) plus adversarial aliasing, escaping, mutation, and negative
+safety cases at both the MIR level and native LLVM AOT execution under
+`MALLOC_PERTURB_=165 SIMPLE_MEM_HARDEN=1 SIMPLE_ARRAY_FREE_QUARANTINE=1`.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_write, file_exists, dir_create_all, process_run_timeout, getpid, time_now_unix_micros, host_arch}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.array_move.rc_retain_v1.{rc_text_release_v1}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1}
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.entry_point.{generate_entry_point_ir}
+use compiler.backend.runtime_compiler.{compile_runtime_objects}
+
+fn host_codegen_target() -> CodegenTarget:
+    val arch = host_arch()
+    if arch == "aarch64" or arch == "arm64":
+        CodegenTarget.AArch64
+    else:
+        CodegenTarget.X86_64
+
+val FOUR_FORMS_PROBE_SRC = """
+extern fn rt_process_rss_kib() -> i64
+
+struct Item:
+    path: text
+    size: i64
+
+class Counter:
+    name: text
+    items: [Item]
+
+    fn count(i: i64) -> i64:
+        self.name.len() + i
+
+    fn get_name() -> text:
+        self.name
+
+    fn get_items() -> [Item]:
+        self.items
+
+    fn ret_self() -> Counter:
+        self
+
+    me add_item(x: i64) -> i64:
+        self.items.push(Item(path: "m", size: x))
+        self.items.len()
+
+enum Step:
+    Wait
+    Done(size: i64)
+    Msg(label: text)
+    Bytes(data: [u8])
+
+fn step_num(i: i64) -> Step:
+    Step.Done(size: i)
+
+fn step_wait() -> Step:
+    Step.Wait
+
+fn step_msg(i: i64) -> Step:
+    Step.Msg(label: "msg-{i}")
+
+fn step_bytes(i: i64) -> Step:
+    val b = "byte-{i}".bytes()
+    Step.Bytes(data: b)
+
+fn id_step(s: Step) -> Step:
+    s
+
+fn f_class(i: i64) -> i64:
+    val s = Counter(name: "s", items: [])
+    s.count(i)
+
+fn f_class_wide_int_step(i: i64) -> i64:
+    val s = Counter(name: "s", items: [])
+    val n = s.count(i)
+    9007199254740993 + n
+
+fn f_class_twice(i: i64) -> i64:
+    val s = Counter(name: "abc", items: [])
+    s.count(i) + s.count(i + 1)
+
+fn f_class_get_name(i: i64) -> text:
+    val s = Counter(name: "dyn-{i}", items: [])
+    s.get_name()
+
+fn f_class_get_items(i: i64) -> [Item]:
+    var xs: [Item] = []
+    xs.push(Item(path: "p", size: i))
+    val s = Counter(name: "s", items: xs)
+    s.get_items()
+
+fn f_class_escape_ret(i: i64) -> Counter:
+    val s = Counter(name: "esc-{i}", items: [])
+    val _n = s.count(i)
+    s
+
+fn f_class_ret_self(i: i64) -> Counter:
+    val s = Counter(name: "self-{i}", items: [])
+    s.ret_self()
+
+fn f_class_mut(i: i64) -> i64:
+    var s = Counter(name: "mut", items: [])
+    s.add_item(i)
+
+fn f_byte_slice(i: i64) -> i64:
+    val b = "a longer b c".bytes()
+    val c = b.slice(2, 9)
+    c.len()
+
+fn f_byte_slice_ret(i: i64) -> [u8]:
+    val b = "prefix-{i}-suffix".bytes()
+    b.slice(7, 12)
+
+fn f_byte_slice_overwrite(i: i64) -> i64:
+    var b = "abcdefghij-{i}".bytes()
+    b = b.slice(1, 9)
+    b = b.slice(1, 6)
+    b.len()
+
+fn f_text_slice_negative(i: i64) -> text:
+    var xs: [text] = ["keep-{i}", "other"]
+    val sl = xs[0:1]
+    xs[0] = "replaced"
+    val _churn = "churn-{i}-{i + 1}"
+    sl[0]
+
+fn f_enum(i: i64) -> i64:
+    match step_num(i):
+        Step.Done(n): n
+        _: 0
+
+fn f_enum_discard(i: i64) -> i64:
+    val _ignored = step_num(i)
+    i
+
+fn f_enum_msg_extract(i: i64) -> text:
+    match step_msg(i):
+        Step.Msg(m): m
+        _: ""
+
+fn f_enum_bytes_extract(i: i64) -> [u8]:
+    match step_bytes(i):
+        Step.Bytes(d): d
+        _: []
+
+fn f_enum_param_roundtrip(i: i64) -> i64:
+    val a = step_num(i)
+    val b = id_step(a)
+    val x = match b:
+        Step.Done(n): n
+        _: -1
+    val y = match a:
+        Step.Done(n): n
+        _: -1
+    x + y
+
+fn maybe_replace_step(s: Step, flag: bool) -> i64:
+    if flag:
+        s = step_num(99)
+    match s:
+        Step.Done(n): n
+        _: -1
+
+fn maybe_replace_step_ret(s: Step, flag: bool) -> Step:
+    if flag:
+        s = step_num(7777)
+    s
+
+fn loop_replace_step(s: Step, n: i64) -> i64:
+    var i = 0
+    while i < n:
+        val tmp = step_num(i + 5000)
+        if i % 2 == 0:
+            s = tmp
+        i = i + 1
+    match s:
+        Step.Done(v): v
+        _: -1
+
+fn maybe_replace_bytes(b: [u8], flag: bool) -> i64:
+    if flag:
+        val src = "replaced-slice-src".bytes()
+        b = src.slice(2, 9)
+    b.len()
+
+fn loop_replace_bytes(b: [u8], n: i64) -> i64:
+    var i = 0
+    while i < n:
+        val src = "loop-slice-{i}-abcdef".bytes()
+        val tmp = src.slice(2, 10)
+        if i % 2 == 0:
+            b = tmp
+        i = i + 1
+    b.len()
+
+fn f_byte_add(i: i64) -> i64:
+    var b: [u8] = "ab".bytes()
+    b = b + "cd".bytes()
+    b.len()
+
+fn make_item(i: i64) -> Item:
+    Item(path: "item-{i}", size: i)
+
+fn f_real_struct_not_enum(i: i64) -> i64:
+    val it = make_item(i)
+    it.size
+
+fn churn_heap(seed: i64) -> i64:
+    var acc = 0
+    var k = 0
+    while k < 16:
+        val t = "churn-pad-{seed}-{k}-abcdef"
+        val b = t.bytes()
+        acc = acc + b.len()
+        k = k + 1
+    acc
+
+fn bench_delta(kind: i64, iters: i64) -> (i64, i64):
+    var sum = 0
+    var w = 0
+    while w < 2000:
+        if kind == 1:
+            sum = sum + f_class(w)
+        elif kind == 2:
+            sum = sum + f_byte_slice(w)
+        elif kind == 3:
+            sum = sum + f_enum(w + 10000)
+        else:
+            sum = sum + f_byte_add(w)
+        w = w + 1
+    val r0 = rt_process_rss_kib()
+    var i = 0
+    while i < iters:
+        if kind == 1:
+            sum = sum + f_class(i)
+        elif kind == 2:
+            sum = sum + f_byte_slice(i)
+        elif kind == 3:
+            sum = sum + f_enum(i + 20000)
+        else:
+            sum = sum + f_byte_add(i)
+        i = i + 1
+    val r1 = rt_process_rss_kib()
+    (r1 - r0, sum)
+
+fn check_adversarial() -> i64:
+    var bad = 0
+    # 1. [u8] slice escaping, overwrite, storing in [[u8]], empty slice, [text] slice negative safety
+    var held_slices: [[u8]] = []
+    var i = 0
+    while i < 200:
+        val sl = f_byte_slice_ret(i)
+        val _c = churn_heap(i)
+        if sl.len() != 5:
+            bad = bad + 1
+        held_slices.push(sl)
+        if f_byte_slice_overwrite(i) != 5:
+            bad = bad + 1
+        val empty_sl = "abcd".bytes().slice(3, 1)
+        if empty_sl.len() != 0:
+            bad = bad + 1
+        val kept_txt = f_text_slice_negative(i)
+        val _c2 = churn_heap(i + 1000)
+        if kept_txt != "keep-{i}":
+            bad = bad + 1
+        i = i + 1
+    if held_slices.len() != 200 or held_slices[0].len() != 5 or held_slices[199].len() != 5:
+        bad = bad + 1
+
+    # 2. Nominal enum payloads, parameter roundtrip, stored in array, singletons/interned, loop overwrite, discard
+    var held_enums: [Step] = []
+    var loop_e = step_num(0)
+    i = 0
+    while i < 300:
+        val msg = f_enum_msg_extract(i + 5000)
+        val _c = churn_heap(i + 2000)
+        if msg != "msg-{i + 5000}":
+            bad = bad + 1
+        val bs = f_enum_bytes_extract(i + 5000)
+        val _c2 = churn_heap(i + 3000)
+        if bs.len() != 9:
+            bad = bad + 1
+        if f_enum_param_roundtrip(i + 6000) != (i + 6000) * 2:
+            bad = bad + 1
+        val w = step_wait()
+        val wv = match w:
+            Step.Wait: 1
+            _: 0
+        if wv != 1:
+            bad = bad + 1
+        val interned = step_num(1)
+        val iv = match interned:
+            Step.Done(n): n
+            _: 0
+        if iv != 1:
+            bad = bad + 1
+        loop_e = step_num(i + 7000)
+        if f_enum_discard(i + 8000) != i + 8000:
+            bad = bad + 1
+        held_enums.push(step_msg(i + 9000))
+        i = i + 1
+    val last_v = match loop_e:
+        Step.Done(n): n
+        _: -1
+    if last_v != 7299:
+        bad = bad + 1
+    val stored_ok = match held_enums[150]:
+        Step.Msg(m): m == "msg-9150"
+        _: false
+    if not stored_ok:
+        bad = bad + 1
+
+    # 2b. Conditional and loop parameter reassignment for nominal enums & [u8] slices (P0-1 regression guard)
+    i = 0
+    while i < 100:
+        val orig = step_num(i + 12000)
+        val r_keep = maybe_replace_step(orig, false)
+        val _c0 = churn_heap(i + 7000)
+        val orig_after_keep = match orig:
+            Step.Done(n): n
+            _: -1
+        if r_keep != i + 12000 or orig_after_keep != i + 12000:
+            bad = bad + 1
+        val r_rep = maybe_replace_step(orig, true)
+        val _c1 = churn_heap(i + 7500)
+        val orig_after_rep = match orig:
+            Step.Done(n): n
+            _: -1
+        if r_rep != 99 or orig_after_rep != i + 12000:
+            bad = bad + 1
+        val ret_keep = maybe_replace_step_ret(orig, false)
+        val ret_rep = maybe_replace_step_ret(orig, true)
+        val _c2 = churn_heap(i + 8000)
+        val rk_v = match ret_keep:
+            Step.Done(n): n
+            _: -1
+        val rr_v = match ret_rep:
+            Step.Done(n): n
+            _: -1
+        if rk_v != i + 12000 or rr_v != 7777:
+            bad = bad + 1
+        # Loop reassignment: n=10 -> last even i is 8 -> 5008; odd i=9 overwrites tmp!
+        val lr_v = loop_replace_step(orig, 10)
+        val _c3 = churn_heap(i + 8500)
+        val orig_after_loop = match orig:
+            Step.Done(n): n
+            _: -1
+        if lr_v != 5008 or orig_after_loop != i + 12000:
+            bad = bad + 1
+        val orig_b = "orig-bytes-{i}".bytes()
+        val bl_keep = maybe_replace_bytes(orig_b, false)
+        val bl_rep = maybe_replace_bytes(orig_b, true)
+        val bl_loop = loop_replace_bytes(orig_b, 10)
+        val _c4 = churn_heap(i + 9000)
+        if bl_keep != orig_b.len() or bl_rep != 7 or bl_loop != 8:
+            bad = bad + 1
+        i = i + 1
+
+    # 3. Class read-only leaf methods returning fields, sequential calls, escaping/mutating negative safety
+    var held_counters: [Counter] = []
+    i = 0
+    while i < 200:
+        if f_class_twice(i) != (3 + i) + (3 + i + 1):
+            bad = bad + 1
+        val nm = f_class_get_name(i)
+        val _c = churn_heap(i + 4000)
+        if nm != "dyn-{i}":
+            bad = bad + 1
+        val items = f_class_get_items(i)
+        val _c2 = churn_heap(i + 5000)
+        if items.len() != 1 or items[0].size != i:
+            bad = bad + 1
+        val esc = f_class_escape_ret(i)
+        val esc2 = f_class_ret_self(i)
+        val _c3 = churn_heap(i + 6000)
+        if esc.name != "esc-{i}" or esc2.name != "self-{i}":
+            bad = bad + 1
+        held_counters.push(esc)
+        if f_class_mut(i) != 1:
+            bad = bad + 1
+        if f_real_struct_not_enum(i) != i:
+            bad = bad + 1
+        i = i + 1
+    if held_counters[100].name != "esc-100":
+        bad = bad + 1
+
+    # 4. Cross-pass ABA guard: class drop (rc_m6_slot / rc_slot) interleaved with wide boxed ints (9007199254740993)
+    var held_wide: [i64] = []
+    i = 0
+    while i < 500:
+        val w = f_class_wide_int_step(i)
+        val _cw = churn_heap(i + 9500)
+        if w != 9007199254740993 + 1 + i:
+            bad = bad + 1
+        held_wide.push(w)
+        i = i + 1
+    if held_wide[0] != 9007199254740994 or held_wide[499] != 9007199254741493:
+        bad = bad + 1
+    bad
+
+fn main() -> i64:
+    val n = 120000
+    val (d1, s1) = bench_delta(1, n)
+    val (d2, s2) = bench_delta(2, n)
+    val (d3, s3) = bench_delta(3, n)
+    val (d4, s4) = bench_delta(4, n)
+    val bad = check_adversarial()
+    print "d1={d1} s1={s1} d2={d2} s2={s2} d3={d3} s3={s3} d4={d4} s4={s4} bad={bad}"
+    0
+"""
+
+fn lower_probe_with_rc(rc_level: text, enable_m6: bool) -> MirModule:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    val _s = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+    val ast = parse_full_frontend(FOUR_FORMS_PROBE_SRC, "app/four_forms.spl", "app.four_forms", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.four_forms"] = ast
+    val sources = [SourceFile(path: "app/four_forms.spl", content: FOUR_FORMS_PROBE_SRC, module_name: "app.four_forms")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.four_forms", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.four_forms"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = true
+    mir_lowering.m6_release_drops_enabled = enable_m6
+    mir_lowering.prescan_module_struct_names(providers, "app.four_forms")
+    val mir = mir_lowering.lower_module(hir)
+    if had:
+        val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _u = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    mir
+
+fn count_zero_init_on_local(f: MirFunction, local_id: i64) -> i64:
+    var count = 0
+    for b in f.blocks:
+        if b.id.id == f.entry_block.id:
+            for inst in b.instructions:
+                match inst.kind:
+                    case Const(dest, MirConstValue.Zero, _):
+                        if dest.id == local_id:
+                            count = count + 1
+                    case _: ()
+    count
+
+fn find_arg_local_id(f: MirFunction, arg_idx: i64) -> i64:
+    for l in f.locals:
+        match l.kind:
+            case LocalKind.Arg(idx):
+                if idx == arg_idx:
+                    return l.id.id
+            case _: ()
+    -1
+
+fn find_fn(mir: MirModule, target: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == target or f.name.ends_with(".{target}") or f.name.ends_with("__{target}"):
+            return Some(f)
+    nil
+
+fn count_calls(f: MirFunction, target: text) -> i64:
+    var count = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, callee, _):
+                    match callee.kind:
+                        case Const(MirConstValue.Str(n), _):
+                            if n == target:
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+fn operand_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn count_rc_on_local(f: MirFunction, target: text, local_id: i64) -> i64:
+    var count = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, callee, args):
+                    val hit = match callee.kind:
+                        case Const(MirConstValue.Str(n), _): n == target
+                        case _: false
+                    if hit and args.len() > 0 and operand_local_id(args[0]) == local_id:
+                        count = count + 1
+                case _: ()
+    count
+
+fn count_rc_on_prefix_locals(f: MirFunction, name_prefix: text, target: text) -> i64:
+    var ids: Dict<i64, bool> = {}
+    for l in f.locals:
+        if val nm = l.name:
+            if nm.starts_with(name_prefix):
+                ids[l.id.id] = true
+    var count = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, callee, args):
+                    val hit = match callee.kind:
+                        case Const(MirConstValue.Str(n), _): n == target
+                        case _: false
+                    if hit and args.len() > 0 and ids.contains(operand_local_id(args[0])):
+                        count = count + 1
+                case _: ()
+    count
+
+fn find_call_dest(f: MirFunction, suffix: text) -> i64:
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(dest, callee, _):
+                    val hit = match callee.kind:
+                        case Const(MirConstValue.Str(n), _): n == suffix or n.ends_with(".{suffix}")
+                        case _: false
+                    if hit:
+                        if val d = dest:
+                            return d.id
+                case _: ()
+    -1
+
+fn parse_kv_int(line: text, key: text) -> i64:
+    val prefix = key + "="
+    for tok in line.trim().split(" "):
+        if tok.starts_with(prefix):
+            return tok.substring(prefix.len(), tok.len()).to_int() ?? -999999
+    -999999
+
+describe "native RC stage 3 four-forms extra-bytes fix":
+    it "emits balanced RC/drop MIR for all 4 forms and preserves negative safety guards (M6 on and off)":
+        val mir3 = lower_probe_with_rc("3", true)
+        val mir3_nom6 = lower_probe_with_rc("3", false)
+
+        # Form 1 (both M6=true and M6=false): Counter is freed AND its RC field `items` is released.
+        # Cross-pass ABA guard: boxed_number_rc_v1 MUST NOT emit rt_num_box_rc_retain/release on rc_m6_slot_* / rc_slot_*.
+        val fn_class = find_fn(mir3, "f_class").unwrap()
+        expect(count_calls(fn_class, "rt_free")).to_equal(1)
+        expect(count_calls(fn_class, "rt_rc_release_value") >= 2).to_equal(true)
+        expect(count_rc_on_prefix_locals(fn_class, "rc_m6_slot_", "rt_num_box_rc_retain")).to_equal(0)
+        expect(count_rc_on_prefix_locals(fn_class, "rc_m6_slot_", "rt_num_box_rc_release")).to_equal(0)
+        val fn_class_nom6 = find_fn(mir3_nom6, "f_class").unwrap()
+        expect(count_calls(fn_class_nom6, "rt_free")).to_equal(1)
+        expect(count_calls(fn_class_nom6, "rt_rc_release_value") >= 2).to_equal(true)
+        expect(count_rc_on_prefix_locals(fn_class_nom6, "rc_slot_", "rt_num_box_rc_retain")).to_equal(0)
+        expect(count_rc_on_prefix_locals(fn_class_nom6, "rc_slot_", "rt_num_box_rc_release")).to_equal(0)
+
+        # Negative safety: escaping / ret_self class instances MUST NOT emit rt_free (M6 on or off);
+        # mutating `me` class instances MUST NOT be dropped by rcs_tuple_drops (M6=false).
+        expect(count_calls(find_fn(mir3, "f_class_escape_ret").unwrap(), "rt_free")).to_equal(0)
+        expect(count_calls(find_fn(mir3, "f_class_ret_self").unwrap(), "rt_free")).to_equal(0)
+        expect(count_calls(find_fn(mir3_nom6, "f_class_escape_ret").unwrap(), "rt_free")).to_equal(0)
+        expect(count_calls(find_fn(mir3_nom6, "f_class_ret_self").unwrap(), "rt_free")).to_equal(0)
+        expect(count_calls(find_fn(mir3_nom6, "f_class_mut").unwrap(), "rt_free")).to_equal(0)
+
+        # Form 2 (M6=false): [u8] rt_slice shares fresh slice and borrows [u8] receiver (no leaked retain).
+        # Under M6=true, M6 emits explicit rt_array_free on both `b` and `c` and RC=3 stands down cleanly.
+        val fn_bslice = find_fn(mir3_nom6, "f_byte_slice").unwrap()
+        val slice_dest = find_call_dest(fn_bslice, "rt_slice")
+        expect(slice_dest >= 0).to_equal(true)
+        expect(count_rc_on_local(fn_bslice, "rt_rc_share_fresh_value", slice_dest)).to_equal(1)
+        expect(count_rc_on_local(fn_bslice, "rt_rc_release_value", slice_dest)).to_equal(1)
+        expect(count_calls(find_fn(mir3, "f_byte_slice").unwrap(), "rt_array_free") >= 2).to_equal(true)
+
+        # Negative safety: [text] rt_slice MUST NOT share-fresh its result as a [u8] slice.
+        val fn_tslice = find_fn(mir3_nom6, "f_text_slice_negative").unwrap()
+        val tslice_dest = find_call_dest(fn_tslice, "rt_slice")
+        expect(tslice_dest >= 0).to_equal(true)
+        expect(count_rc_on_local(fn_tslice, "rt_rc_share_fresh_value", tslice_dest)).to_equal(0)
+
+        # Form 3 (both M6=true and M6=false): nominal enum result from step_num is released in f_enum AND f_enum_discard.
+        val fn_enum = find_fn(mir3, "f_enum").unwrap()
+        val step_dest = find_call_dest(fn_enum, "step_num")
+        expect(step_dest >= 0).to_equal(true)
+        expect(count_rc_on_local(fn_enum, "rt_rc_release_value", step_dest)).to_equal(1)
+
+        val fn_edisc = find_fn(mir3, "f_enum_discard").unwrap()
+        val disc_dest = find_call_dest(fn_edisc, "step_num")
+        expect(disc_dest >= 0).to_equal(true)
+        expect(count_rc_on_local(fn_edisc, "rt_rc_release_value", disc_dest)).to_equal(1)
+
+        # P0-1 regression guard: reassigned nominal-enum parameter MUST NOT be zero-initialized
+        # at entry or released without an entry retain, and MUST retain on reassignment.
+        val fn_rep_step = find_fn(mir3, "maybe_replace_step").unwrap()
+        val step_arg_id = find_arg_local_id(fn_rep_step, 0)
+        expect(step_arg_id >= 0).to_equal(true)
+        expect(count_zero_init_on_local(fn_rep_step, step_arg_id)).to_equal(0)
+        expect(count_rc_on_local(fn_rep_step, "rt_rc_release_value", step_arg_id)).to_equal(0)
+        expect(count_rc_on_local(fn_rep_step, "rt_rc_retain_value", step_arg_id) >= 1).to_equal(true)
+
+        val fn_loop_step = find_fn(mir3, "loop_replace_step").unwrap()
+        val loop_arg_id = find_arg_local_id(fn_loop_step, 0)
+        expect(loop_arg_id >= 0).to_equal(true)
+        expect(count_zero_init_on_local(fn_loop_step, loop_arg_id)).to_equal(0)
+        expect(count_rc_on_local(fn_loop_step, "rt_rc_release_value", loop_arg_id)).to_equal(0)
+        expect(count_rc_on_local(fn_loop_step, "rt_rc_retain_value", loop_arg_id) >= 1).to_equal(true)
+
+        # Standalone MIR P0-1 guard: erased i64 arg reassigned via Move from [u8] rt_slice temp
+        # must NEVER get entry Const(Zero) or unmatched release, and MUST retain on Move write.
+        val u8_arr_ty = MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+        val slice_callee = MirOperand(
+            kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_slice"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+            ),
+            call_origin: MirCallOrigin.Runtime
+        )
+        val i64_arg_fn = MirFunction(
+            symbol: SymbolId(id: 991),
+            name: "erased_i64_slice_arg_move",
+            signature: MirSignature(params: [MirType.i64(), u8_arr_ty], return_type: MirType.i64(), is_variadic: false),
+            locals: [
+                MirLocal(id: LocalId(id: 0), name: Some("x"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("b"), type_: u8_arr_ty, kind: LocalKind.Arg(1), is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("sl"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            blocks: [
+                MirBlock(
+                    id: BlockId(id: 0),
+                    label: Some("entry"),
+                    instructions: [
+                        MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), slice_callee, [
+                            MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))),
+                            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64())),
+                            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(4), MirType.i64())),
+                            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64()))
+                        ]), span: nil),
+                        MirInst(kind: MirInstKind.Move(LocalId(id: 0), LocalId(id: 2)), span: nil)
+                    ],
+                    terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)))))
+                )
+            ],
+            entry_block: BlockId(id: 0),
+            span: Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0),
+            generic_params: [],
+            is_generic_template: false,
+            specialization_of: nil,
+            type_bindings: {},
+            layout_phase: nil,
+            is_kernel: false,
+            gpu_target: "",
+            gpu_backend_order: "",
+            is_export_c: false,
+            export_name: "",
+            cold: function_cold_attrs_v1(None, None, None, None),
+            has_fast_math: false,
+            unroll_factor: 0,
+            pipeline_ii: 0,
+            memory_banks: 0
+        )
+        val out_erased = rc_text_release_v1(i64_arg_fn, 3, {}, true)
+        expect(count_zero_init_on_local(out_erased, 0)).to_equal(0)
+        expect(count_rc_on_local(out_erased, "rt_rc_release_value", 0)).to_equal(0)
+        expect(count_rc_on_local(out_erased, "rt_rc_retain_value", 0) >= 1).to_equal(true)
+
+        # Negative safety: real struct returned by user call MUST NOT be released as an enum box.
+        val fn_struct = find_fn(mir3, "f_real_struct_not_enum").unwrap()
+        val item_dest = find_call_dest(fn_struct, "make_item")
+        expect(item_dest >= 0).to_equal(true)
+        expect(count_rc_on_local(fn_struct, "rt_rc_release_value", item_dest)).to_equal(0)
+
+        # Form 4: [u8] + [u8] shares fresh rt_array_concat result and releases it (M6=false) or M6 frees via rt_array_free (M6=true).
+        val fn_badd = find_fn(mir3_nom6, "f_byte_add").unwrap()
+        val concat_dest = find_call_dest(fn_badd, "rt_array_concat")
+        expect(concat_dest >= 0).to_equal(true)
+        expect(count_rc_on_local(fn_badd, "rt_rc_share_fresh_value", concat_dest)).to_equal(1)
+        expect(count_rc_on_local(fn_badd, "rt_rc_release_value", concat_dest)).to_equal(1)
+        expect(count_calls(find_fn(mir3, "f_byte_add").unwrap(), "rt_array_free") >= 2).to_equal(true)
+
+    it "keeps RSS flat on all 4 forms and passes adversarial aliasing/escaping checks under hardened malloc (M6+RC=3)":
+        val mir3 = lower_probe_with_rc("3", true)
+        val mir0 = lower_probe_with_rc("0", true)
+
+        val clang_bin = if file_exists("/usr/lib/llvm-18/bin/clang"): "/usr/lib/llvm-18/bin/clang" else: "clang"
+        val rt_objs_res = compile_runtime_objects(false, 2, false, clang_bin)
+        expect(rt_objs_res.is_ok()).to_equal(true)
+        val rt_objs = rt_objs_res.unwrap()
+
+        val work_dir = "build/test/rc3_four_forms_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(work_dir)).to_equal(true)
+        val target = host_codegen_target()
+        val entry_ll = work_dir + "/entry.ll"
+        expect(file_write(entry_ll, generate_entry_point_ir("app.four_forms"))).to_equal(true)
+
+        var tr3 = MirToLlvm.create("app.four_forms", target, None)
+        val ir3 = tr3.translate_module_with_entry(mir3, true)
+        val ll3 = work_dir + "/probe_rc3.ll"
+        val bin3 = work_dir + "/probe_rc3"
+        expect(file_write(ll3, ir3)).to_equal(true)
+        var link3: [text] = ["-O1", "-Wno-override-module", ll3, entry_ll]
+        for obj in rt_objs:
+            link3.push(obj)
+        link3.push("-Wl,--allow-multiple-definition")
+        link3.push("-lm")
+        link3.push("-lpthread")
+        link3.push("-ldl")
+        link3.push("-o")
+        link3.push(bin3)
+        val (_c3o, c3e, c3c) = process_run_timeout(clang_bin, link3, 120000)
+        if c3c != 0:
+            print "clang rc3 link stderr: {c3e}"
+        expect(c3c).to_equal(0)
+
+        var tr0 = MirToLlvm.create("app.four_forms", target, None)
+        val ir0 = tr0.translate_module_with_entry(mir0, true)
+        val ll0 = work_dir + "/probe_rc0.ll"
+        val bin0 = work_dir + "/probe_rc0"
+        expect(file_write(ll0, ir0)).to_equal(true)
+        var link0: [text] = ["-O1", "-Wno-override-module", ll0, entry_ll]
+        for obj in rt_objs:
+            link0.push(obj)
+        link0.push("-Wl,--allow-multiple-definition")
+        link0.push("-lm")
+        link0.push("-lpthread")
+        link0.push("-ldl")
+        link0.push("-o")
+        link0.push(bin0)
+        val (_c0o, c0e, c0c) = process_run_timeout(clang_bin, link0, 120000)
+        if c0c != 0:
+            print "clang rc0 link stderr: {c0e}"
+        expect(c0c).to_equal(0)
+
+        val (out3, err3, code3) = process_run_timeout("env", [
+            "MALLOC_PERTURB_=165",
+            "SIMPLE_MEM_HARDEN=1",
+            "SIMPLE_ARRAY_FREE_QUARANTINE=1",
+            "./" + bin3
+        ], 120000)
+        if code3 != 0:
+            print "probe_rc3 stderr: {err3}"
+        expect(code3).to_equal(0)
+
+        val (out0, err0, code0) = process_run_timeout("./" + bin0, [], 120000)
+        if code0 != 0:
+            print "probe_rc0 stderr: {err0}"
+        expect(code0).to_equal(0)
+
+        print "RC=3 four-forms probe: {out3.trim()}"
+        print "RC=0 four-forms probe: {out0.trim()}"
+
+        # Zero adversarial corruption/UAF failures under hardened malloc.
+        expect(parse_kv_int(out3, "bad")).to_equal(0)
+        expect(parse_kv_int(out0, "bad")).to_equal(0)
+
+        # Exact semantic parity across all 4 forms.
+        expect(parse_kv_int(out3, "s1")).to_equal(parse_kv_int(out0, "s1"))
+        expect(parse_kv_int(out3, "s2")).to_equal(parse_kv_int(out0, "s2"))
+        expect(parse_kv_int(out3, "s3")).to_equal(parse_kv_int(out0, "s3"))
+        expect(parse_kv_int(out3, "s4")).to_equal(parse_kv_int(out0, "s4"))
+
+        # Flat RSS on all 4 forms at RC=3 under M6+RC=3 (<= 2048 KiB), and never more than RC=0.
+        # Under M6=true, RC=0 still leaks Counter.items (d1 > 4096 KiB) and Step enum boxes (d3 > 4096 KiB),
+        # while M6 frees byte arrays directly (d2=0, d4=0).
+        expect(parse_kv_int(out3, "d1")).to_be_less_than(2049)
+        expect(parse_kv_int(out3, "d2")).to_be_less_than(2049)
+        expect(parse_kv_int(out3, "d3")).to_be_less_than(2049)
+        expect(parse_kv_int(out3, "d4")).to_be_less_than(2049)
+        expect(parse_kv_int(out0, "d1")).to_be_greater_than(4096)
+        expect(parse_kv_int(out0, "d3")).to_be_greater_than(4096)

@@ -14,6 +14,8 @@
 # Reference: FIPS 197 (AES)
 # Reference: NIST SP 800-38D (GCM)
 
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
+
 extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
 
 fn _u8_at(buf: [u8], idx: u64) -> u8:
@@ -237,6 +239,8 @@ fn _aes_add_round_key(state: [u8], round_keys: [u8], round: u64) -> [u8]:
 
 fn aes128_key_expansion(key: [u8]) -> [u8]:
     """Expand 16-byte AES-128 key into 176 round-key bytes."""
+    if key.len() != 16:
+        return []
     val sb = _aes_gcm_aes_sbox_table()
     val nk: u64 = 4
     val total_words: u64 = 44
@@ -292,6 +296,8 @@ fn aes128_key_expansion(key: [u8]) -> [u8]:
 
 fn aes256_key_expansion(key: [u8]) -> [u8]:
     """Expand 32-byte AES-256 key into 240 round-key bytes (15 round keys)."""
+    if key.len() != 32:
+        return []
     val sb = _aes_gcm_aes_sbox_table()
     val nk: u64 = 8
     val total_words: u64 = 60
@@ -353,6 +359,8 @@ fn aes256_key_expansion(key: [u8]) -> [u8]:
 
 fn aes192_key_expansion(key: [u8]) -> [u8]:
     """Expand 24-byte AES-192 key into 208 round-key bytes (13 round keys)."""
+    if key.len() != 24:
+        return []
     val sb = _aes_gcm_aes_sbox_table()
     val nk: u64 = 6
     val total_words: u64 = 52
@@ -420,14 +428,20 @@ fn _aes_encrypt_block(sb: [u8], plaintext: [u8], round_keys: [u8], num_rounds: u
 
 fn aes128_encrypt_block(plaintext: [u8], round_keys: [u8]) -> [u8]:
     """Encrypt one 16-byte block with AES-128 (pre-expanded 176-byte schedule)."""
+    if plaintext.len() != 16 or round_keys.len() != 176:
+        return []
     _aes_encrypt_block(_aes_gcm_aes_sbox_table(), plaintext, round_keys, 10)
 
 fn aes192_encrypt_block(plaintext: [u8], round_keys: [u8]) -> [u8]:
     """Encrypt one 16-byte block with AES-192 (pre-expanded 208-byte schedule)."""
+    if plaintext.len() != 16 or round_keys.len() != 208:
+        return []
     _aes_encrypt_block(_aes_gcm_aes_sbox_table(), plaintext, round_keys, 12)
 
 fn aes256_encrypt_block(plaintext: [u8], round_keys: [u8]) -> [u8]:
     """Encrypt one 16-byte block with AES-256 (pre-expanded 240-byte schedule)."""
+    if plaintext.len() != 16 or round_keys.len() != 240:
+        return []
     _aes_encrypt_block(_aes_gcm_aes_sbox_table(), plaintext, round_keys, 14)
 
 # ============================================================================
@@ -638,14 +652,20 @@ fn _aes_decrypt_block(isb: [u8], ciphertext: [u8], round_keys: [u8], num_rounds:
 
 fn aes128_decrypt_block(ciphertext: [u8], round_keys: [u8]) -> [u8]:
     """Decrypt one 16-byte block with AES-128 (pre-expanded 176-byte schedule)."""
+    if ciphertext.len() != 16 or round_keys.len() != 176:
+        return []
     _aes_decrypt_block(_aes_gcm_aes_inv_sbox_table(), ciphertext, round_keys, 10)
 
 fn aes192_decrypt_block(ciphertext: [u8], round_keys: [u8]) -> [u8]:
     """Decrypt one 16-byte block with AES-192 (pre-expanded 208-byte schedule)."""
+    if ciphertext.len() != 16 or round_keys.len() != 208:
+        return []
     _aes_decrypt_block(_aes_gcm_aes_inv_sbox_table(), ciphertext, round_keys, 12)
 
 fn aes256_decrypt_block(ciphertext: [u8], round_keys: [u8]) -> [u8]:
     """Decrypt one 16-byte block with AES-256 (pre-expanded 240-byte schedule)."""
+    if ciphertext.len() != 16 or round_keys.len() != 240:
+        return []
     _aes_decrypt_block(_aes_gcm_aes_inv_sbox_table(), ciphertext, round_keys, 14)
 
 # S-box tables for callers that process many blocks (std.common.aes.table_cbc)
@@ -745,6 +765,37 @@ fn _aesgcm_append_bytes(a: [u8], b: [u8]) -> [u8]:
         i = i + 1
     out
 
+# NIST SP 800-38D §5.2.1.1 payload limit: (2^32 - 2) * 16 bytes.
+# AAD bound prevents signed i64 overflow in `aad.len() * 8`.
+val _AES_GCM_MAX_PAYLOAD_BYTES: i64 = 68719476704
+val _AES_GCM_MAX_AAD_BYTES: i64 = 1152921504606846975
+
+fn _aes_gcm_ghash_stream(h: [u8], y_in: [u8], data: [u8]) -> [u8]:
+    """Feed arbitrary-length data into GHASH without copying the full buffer."""
+    var y = y_in
+    val total = data.len().to_u64()
+    var i: u64 = 0
+    while i + 16 <= total:
+        var block: [u8] = []
+        var j: u64 = 0
+        while j < 16:
+            block.push(_u8_at(data, i + j))
+            j = j + 1
+        y = _aes_gcm_ghash_block(h, y, block)
+        i = i + 16
+    val rem = total - i
+    if rem > 0:
+        var block: [u8] = []
+        var j: u64 = 0
+        while j < rem:
+            block.push(_u8_at(data, i + j))
+            j = j + 1
+        while j < 16:
+            block.push(0x00u8)
+            j = j + 1
+        y = _aes_gcm_ghash_block(h, y, block)
+    y
+
 fn _aes_gcm_ghash(h: [u8], aad: [u8], ciphertext: [u8]) -> [u8]:
     """Compute GHASH for GCM: pad(A) || pad(C) || len(A)||len(C)."""
     var y: [u8] = []
@@ -753,29 +804,8 @@ fn _aes_gcm_ghash(h: [u8], aad: [u8], ciphertext: [u8]) -> [u8]:
         y.push(0x00u8)
         i = i + 1
 
-    # Process padded AAD blocks
-    val padded_aad = _aes_gcm_pad_to_16(aad)
-    i = 0
-    while i < padded_aad.len().to_u64():
-        var block: [u8] = []
-        var j: u64 = 0
-        while j < 16:
-            block.push(_u8_at(padded_aad, i + j))
-            j = j + 1
-        y = _aes_gcm_ghash_block(h, y, block)
-        i = i + 16
-
-    # Process padded ciphertext blocks
-    val padded_ct = _aes_gcm_pad_to_16(ciphertext)
-    i = 0
-    while i < padded_ct.len().to_u64():
-        var block: [u8] = []
-        var j: u64 = 0
-        while j < 16:
-            block.push(_u8_at(padded_ct, i + j))
-            j = j + 1
-        y = _aes_gcm_ghash_block(h, y, block)
-        i = i + 16
+    y = _aes_gcm_ghash_stream(h, y, aad)
+    y = _aes_gcm_ghash_stream(h, y, ciphertext)
 
     # Final block: len(A) || len(C) in bits, each as 64-bit big-endian
     # Use i64 for shifts to avoid Cranelift u32/u64 miscompile on wide shifts
@@ -897,6 +927,10 @@ fn aes128_gcm_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8
         panic("AES-128 key must be 16 bytes")
     if nonce.len() != 12:
         panic("GCM nonce must be 12 bytes")
+    if (plaintext.len() as i64) > _AES_GCM_MAX_PAYLOAD_BYTES:
+        panic("GCM plaintext too long")
+    if (aad.len() as i64) > _AES_GCM_MAX_AAD_BYTES:
+        panic("GCM AAD too long")
     val round_keys = aes128_key_expansion(key)
 
     var zero_block: [u8] = []
@@ -935,6 +969,10 @@ fn aes128_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: 
         return AesGcmResult.Err("GCM nonce must be 12 bytes")
     if tag.len() != 16:
         return AesGcmResult.Err("GCM tag must be 16 bytes")
+    if (ciphertext.len() as i64) > _AES_GCM_MAX_PAYLOAD_BYTES:
+        return AesGcmResult.Err("GCM ciphertext too long")
+    if (aad.len() as i64) > _AES_GCM_MAX_AAD_BYTES:
+        return AesGcmResult.Err("GCM AAD too long")
 
     val round_keys = aes128_key_expansion(key)
 
@@ -949,14 +987,7 @@ fn aes128_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: 
     val s = _aes_gcm_ghash(h, aad, ciphertext)
     val expected_tag = _gctr(round_keys, j0, s, 10)
 
-    # Constant-time tag comparison
-    var diff: u8 = 0x00
-    i = 0
-    while i < 16:
-        diff = diff | (_u8_at(expected_tag, i) ^ _u8_at(tag, i))
-        i = i + 1
-
-    if diff != 0:
+    if not constant_time_compare_bytes(expected_tag, tag):
         return AesGcmResult.Err("authentication tag mismatch")
 
     val icb = _aes_gcm_inc32(j0)
@@ -978,6 +1009,10 @@ fn aes256_gcm_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8
         panic("AES-256 key must be 32 bytes")
     if nonce.len() != 12:
         panic("GCM nonce must be 12 bytes")
+    if (plaintext.len() as i64) > _AES_GCM_MAX_PAYLOAD_BYTES:
+        panic("GCM plaintext too long")
+    if (aad.len() as i64) > _AES_GCM_MAX_AAD_BYTES:
+        panic("GCM AAD too long")
     val round_keys = aes256_key_expansion(key)
 
     var zero_block: [u8] = []
@@ -1008,6 +1043,10 @@ fn aes256_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: 
         return AesGcmResult.Err("GCM nonce must be 12 bytes")
     if tag.len() != 16:
         return AesGcmResult.Err("GCM tag must be 16 bytes")
+    if (ciphertext.len() as i64) > _AES_GCM_MAX_PAYLOAD_BYTES:
+        return AesGcmResult.Err("GCM ciphertext too long")
+    if (aad.len() as i64) > _AES_GCM_MAX_AAD_BYTES:
+        return AesGcmResult.Err("GCM AAD too long")
 
     val round_keys = aes256_key_expansion(key)
 
@@ -1022,14 +1061,7 @@ fn aes256_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: 
     val s = _aes_gcm_ghash(h, aad, ciphertext)
     val expected_tag = _gctr(round_keys, j0, s, 14)
 
-    # Constant-time tag comparison
-    var diff: u8 = 0x00
-    var i2: u64 = 0
-    while i2 < 16:
-        diff = diff | (_u8_at(expected_tag, i2) ^ _u8_at(tag, i2))
-        i2 = i2 + 1
-
-    if diff != 0:
+    if not constant_time_compare_bytes(expected_tag, tag):
         return AesGcmResult.Err("authentication tag mismatch")
 
     val icb = _aes_gcm_inc32(j0)
@@ -1051,6 +1083,10 @@ fn aes192_gcm_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8
         panic("AES-192 key must be 24 bytes")
     if nonce.len() != 12:
         panic("GCM nonce must be 12 bytes")
+    if (plaintext.len() as i64) > _AES_GCM_MAX_PAYLOAD_BYTES:
+        panic("GCM plaintext too long")
+    if (aad.len() as i64) > _AES_GCM_MAX_AAD_BYTES:
+        panic("GCM AAD too long")
     val round_keys = aes192_key_expansion(key)
 
     var zero_block: [u8] = []
@@ -1081,6 +1117,10 @@ fn aes192_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: 
         return AesGcmResult.Err("GCM nonce must be 12 bytes")
     if tag.len() != 16:
         return AesGcmResult.Err("GCM tag must be 16 bytes")
+    if (ciphertext.len() as i64) > _AES_GCM_MAX_PAYLOAD_BYTES:
+        return AesGcmResult.Err("GCM ciphertext too long")
+    if (aad.len() as i64) > _AES_GCM_MAX_AAD_BYTES:
+        return AesGcmResult.Err("GCM AAD too long")
 
     val round_keys = aes192_key_expansion(key)
 
@@ -1095,14 +1135,7 @@ fn aes192_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: 
     val s = _aes_gcm_ghash(h, aad, ciphertext)
     val expected_tag = _gctr(round_keys, j0, s, 12)
 
-    # Constant-time tag comparison
-    var diff: u8 = 0x00
-    var i2: u64 = 0
-    while i2 < 16:
-        diff = diff | (_u8_at(expected_tag, i2) ^ _u8_at(tag, i2))
-        i2 = i2 + 1
-
-    if diff != 0:
+    if not constant_time_compare_bytes(expected_tag, tag):
         return AesGcmResult.Err("authentication tag mismatch")
 
     val icb = _aes_gcm_inc32(j0)

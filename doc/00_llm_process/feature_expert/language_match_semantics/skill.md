@@ -60,3 +60,12 @@ Spec: `test/01_unit/compiler/control_flow/match_no_arm_fails_spec.spl`.
   match). Do not write specs that pin a silent fall-through.
 - Writing code: add the missing arm, or `case _: pass` with a comment when
   ignoring the rest is intended.
+
+## A bare `None` arm tests for absence (2026-12-25)
+
+- Over a scrutinee without a declared option type, pattern lowering gives a bare
+  `None` arm as a `Binding` named `None`. Every consumer of `HirPatternKind`
+  must treat that as the None test, not as a catch-all.
+- The self-hosted if-chain (`match_desugaring.spl`, `bare_none_binding`) emits
+  the enum variant test for it. Spec: `interpreter_none_arm_literal_chain_spec`.
+- A literal arm never matches an option: `match Some("b")` skips `case "b"`.

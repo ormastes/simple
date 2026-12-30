@@ -1,0 +1,43 @@
+# @tag: unit, text, font
+# @cover src/lib/nogc_sync_mut/text_layout/ui_symbol_glyph.spl 60%
+#
+# The two places that draw a UI symbol without a font give the same pixels: the
+# raster page painter and the glyph the Draw IR lanes put into their atlas.
+
+use std.spec.*
+use std.nogc_sync_mut.text_layout.ui_symbol_glyph.{ui_symbol_glyph}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{ClipRect, _pgt_paint_ui_symbol_clip_in_place}
+
+describe "UI symbols in the two text painters":
+    it "equals the raster page painter":
+        val cps: [i32] = [0x2713, 0x2714, 0x2715, 0x00D7, 0x2022, 0x25B2, 0x25B4, 0x25B6, 0x25B8, 0x25BC, 0x25BE, 0x25C0, 0x25C2]
+        var worst: i64 = 0
+        var inked: i64 = 0
+        for size in [9, 12, 14, 16, 21, 28, 64]:
+            for cp in cps:
+                val g = ui_symbol_glyph(cp, size)
+                var fb: [u32] = [0xFF000000u32; 160 * 160]
+                val clip = ClipRect(x0: 0, y0: 0, x1: 160, y1: 160)
+                fb = _pgt_paint_ui_symbol_clip_in_place(fb, 160, 160, 40, 100, size, g.advance, cp as i64, 0xFFFFFFFFu32, 255, false, clip)
+                val left: i64 = 40 + (g.bearing_x as i64)
+                val top: i64 = 100 - (g.bearing_y as i64) - (g.height as i64)
+                var y: i64 = 0
+                while y < 160:
+                    var x: i64 = 0
+                    while x < 160:
+                        var want: i64 = 0
+                        if x >= left and x < left + (g.width as i64) and y >= top and y < top + (g.height as i64):
+                            want = g.pixels[(y - top) * (g.width as i64) + x - left] as i64
+                        val have: i64 = (fb[y * 160 + x] & 255u32) as i64
+                        if have > 0:
+                            inked = inked + 1
+                        val gap: i64 = have - want
+                        if gap > worst:
+                            worst = gap
+                        if 0 - gap > worst:
+                            worst = 0 - gap
+                        x = x + 1
+                    y = y + 1
+        expect(inked > 1000).to_equal(true)
+        # One step of 255 at most: the painter adds the pen before it rounds.
+        expect(worst <= 1).to_equal(true)

@@ -1,0 +1,279 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/boxed_number_rc_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_types.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+# @cover src/compiler/80.driver/driver_mir_target.spl
+# @cover src/compiler/70.backend/backend/cranelift_codegen_adapter.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Native f64 / wide-int function-slot adapter boxed-number RC prevention
+
+Bug: doc/08_tracking/bug/db/native_f64_function_slot_call_keeps_one_box_per_call_2026-12-25.sdn
+
+Verifies:
+  1. `driver_mir_frees_boxed_numbers` enables `boxed_number_rc_v1` on hosted
+     AOT LLVM, hosted AOT/SMF Cranelift, and Cranelift JIT, while excluding
+     `llvm-lib`, baremetal/wasm, and non-native backends.
+  2. Under Cranelift/SMF passes (`returned_structs = false`, `boxed_number_rc = true`),
+     lifted adapters for `fn(f64) -> i64`, `fn(i64) -> i64`, `fn(u64) -> i64`,
+     and nested lambda lifts emit balanced `rt_num_box_rc_share_fresh` +
+     `rt_num_box_rc_release` around boxed arguments.
+  3. Indirect-call closure/fn-ptr diamond join slots (`Alloc`/`Store`/`Load`)
+     track ownership via an entry-zeroed shadow local (`bnr_slot_shadow_*`) and
+     release on overwrite/exit rather than leaking `+1` via escaping `Store`,
+     and `rt_closure_func_ptr` emits no spurious retain/release.
+  4. `@noalloc` functions (non-vacuously contrasted against a normal twin) and
+     baremetal/wasm targets emit zero `rt_num_box_rc_*`.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.backend.static_jit_lane.{installed_k1_jit_lane_name_v1}
+use compiler.driver.driver_mir_target.{driver_mir_frees_boxed_numbers, driver_mir_frees_returned_structs, driver_mir_release_passes}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_lowering_types.{MirLowering, MirReleasePasses}
+use compiler.mir._MirLowering.module_lowering.*
+
+val SLOT_SRC: text = """
+fn k(v) -> i64:
+    7
+
+fn box_f64(x: f64) -> Any:
+    x
+
+fn ap_f64_i64(f: fn(f64) -> i64, x: f64) -> i64:
+    f(x)
+
+fn ap_f64_any(f: fn(f64) -> Any, x: f64) -> Any:
+    f(x)
+
+fn ap_i64_i64(f: fn(i64) -> i64, x: i64) -> i64:
+    f(x)
+
+fn ap_u64_i64(f: fn(u64) -> i64, x: u64) -> i64:
+    f(x)
+
+fn caller_f64() -> i64:
+    ap_f64_i64(k, 2.5)
+
+fn caller_wide_i64() -> i64:
+    ap_i64_i64(k, 4000000000000000000)
+
+fn caller_wide_u64() -> i64:
+    ap_u64_i64(k, 4000000000000000000 as u64)
+
+fn caller_any() -> Any:
+    ap_f64_any(box_f64, 2.5)
+
+fn caller_nested_lift() -> i64:
+    val outer: fn(f64) -> i64 = \x: ap_f64_i64(k, x)
+    outer(3.5)
+
+fn alloc_id(x: i64) -> i64:
+    x
+
+@noalloc
+fn noalloc_id(x: i64) -> i64:
+    x
+"""
+
+fn fn_short(name: text) -> text:
+    val dot = name.rfind(".")
+    val s = if dot >= 0: name.substring(dot + 1, name.len()) else: name
+    var last = s
+    for part in s.split("::"):
+        last = part
+    last
+
+fn call_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(v, _):
+            match v:
+                case Str(s): s
+                case _: ""
+        case _: ""
+
+fn count_fn_calls(f: MirFunction, target: text) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, fo, _):
+                    if call_name(fo) == target:
+                        n = n + 1
+                case _: ()
+    n
+
+fn has_local_prefix(f: MirFunction, prefix: text) -> bool:
+    for l in f.locals:
+        if val nm = l.name:
+            if nm.starts_with(prefix):
+                return true
+    false
+
+fn lower_slot_module(mod_name: text, passes: MirReleasePasses, os_name: text = "linux", arch_name: text = "x86_64", backend_name: text = "cranelift") -> [MirFunction]:
+    var hl = HirLowering.with_filename("{mod_name}.spl")
+    val hir = hl.lower_module(parse_full_frontend(SLOT_SRC, "{mod_name}.spl", mod_name, Logger(level: 0)))
+    var mods: Dict<text, HirModule> = {}
+    mods[mod_name] = hir
+    val target = mir_target_context_from("", arch_name, os_name, backend_name, -1)
+    var ml = MirLowering.new_for_target(hir.symbols, target)
+    ml.use_release_passes(passes)
+    ml.prescan_module_struct_names(mods, mod_name)
+    ml.prescan_literal_lend_closure_v1(mods)
+    val mir_mod = ml.lower_module(hir)
+    var out: [MirFunction] = []
+    for f in mir_mod.functions.values():
+        out.push(f)
+    out
+
+fn find_fn(fns: [MirFunction], short_name: text) -> MirFunction?:
+    for f in fns:
+        if fn_short(f.name) == short_name:
+            return Some(f)
+    None
+
+describe "native f64/wide-int fn-slot boxed-number RC prevention":
+    it "enables boxed_number_rc on hosted LLVM, Cranelift AOT/SMF, and Cranelift JIT but not llvm-lib/baremetal/wasm":
+        var llvm_aot = CompileOptions.default()
+        llvm_aot.mode = CompileMode.Aot
+        llvm_aot.backend = "llvm"
+        expect(driver_mir_frees_boxed_numbers(llvm_aot)).to_equal(true)
+        expect(driver_mir_release_passes(llvm_aot).boxed_number_rc).to_equal(true)
+
+        var cl_aot = CompileOptions.default()
+        cl_aot.mode = CompileMode.Aot
+        cl_aot.backend = "cranelift"
+        expect(driver_mir_frees_returned_structs(cl_aot)).to_equal(false)
+        expect(driver_mir_frees_boxed_numbers(cl_aot)).to_equal(true)
+        expect(driver_mir_release_passes(cl_aot).boxed_number_rc).to_equal(true)
+
+        var jit_opts = CompileOptions.default()
+        jit_opts.mode = CompileMode.Jit
+        jit_opts.backend = "cranelift"
+        expect(driver_mir_frees_boxed_numbers(jit_opts)).to_equal(installed_k1_jit_lane_name_v1() == "cranelift")
+
+        var llvmlib_aot = CompileOptions.default()
+        llvmlib_aot.mode = CompileMode.Aot
+        llvmlib_aot.backend = "llvm-lib"
+        expect(driver_mir_frees_boxed_numbers(llvmlib_aot)).to_equal(false)
+
+        var wasm_aot = CompileOptions.default()
+        wasm_aot.mode = CompileMode.Aot
+        wasm_aot.backend = "llvm"
+        wasm_aot.native_target = "wasm32-unknown-unknown"
+        expect(driver_mir_frees_boxed_numbers(wasm_aot)).to_equal(false)
+
+        var bare_aot = CompileOptions.default()
+        bare_aot.mode = CompileMode.Aot
+        bare_aot.backend = "cranelift"
+        bare_aot.native_target = "riscv64-unknown-none"
+        expect(driver_mir_frees_boxed_numbers(bare_aot)).to_equal(false)
+
+        var c_aot = CompileOptions.default()
+        c_aot.mode = CompileMode.Aot
+        c_aot.backend = "c"
+        expect(driver_mir_frees_boxed_numbers(c_aot)).to_equal(false)
+
+    it "emits balanced share_fresh and release in direct and nested lifted f64/wide-int adapters under Cranelift/SMF passes":
+        val cl_passes = MirReleasePasses(
+            param_struct_copies: false,
+            returned_structs: false,
+            literal_object_locals: false,
+            boxed_number_rc: true
+        )
+        val fns = lower_slot_module("app.bug11_cl_slot", cl_passes, "linux", "x86_64", "cranelift")
+        var f64_adapters: i64 = 0
+        var wide_i64_adapters: i64 = 0
+        var wide_u64_adapters: i64 = 0
+        for f in fns:
+            if f.name.contains("__lambda_lift_"):
+                val has_float = count_fn_calls(f, "rt_value_float") > 0
+                val has_wide_i = count_fn_calls(f, "rt_value_int_wide") > 0
+                val has_wide_u = count_fn_calls(f, "rt_value_u64_compact") > 0
+                if has_float:
+                    f64_adapters = f64_adapters + 1
+                    expect(count_fn_calls(f, "rt_num_box_rc_share_fresh")).to_be_greater_than(0)
+                    expect(count_fn_calls(f, "rt_num_box_rc_release")).to_be_greater_than(0)
+                if has_wide_i:
+                    wide_i64_adapters = wide_i64_adapters + 1
+                    expect(count_fn_calls(f, "rt_num_box_rc_share_fresh")).to_be_greater_than(0)
+                    expect(count_fn_calls(f, "rt_num_box_rc_release")).to_be_greater_than(0)
+                if has_wide_u:
+                    wide_u64_adapters = wide_u64_adapters + 1
+                    expect(count_fn_calls(f, "rt_num_box_rc_share_fresh")).to_be_greater_than(0)
+                    expect(count_fn_calls(f, "rt_num_box_rc_release")).to_be_greater_than(0)
+        # Both caller_f64's direct adapter AND caller_nested_lift's nested adapter
+        # must be instrumented via native_bnr_lifts.
+        expect(f64_adapters).to_be_greater_than(1)
+        expect(wide_i64_adapters).to_be_greater_than(0)
+        expect(wide_u64_adapters).to_be_greater_than(0)
+
+    it "tracks indirect-call Alloc join slot via shadow local and skips retain on rt_closure_func_ptr":
+        val cl_passes = MirReleasePasses(
+            param_struct_copies: false,
+            returned_structs: false,
+            literal_object_locals: false,
+            boxed_number_rc: true
+        )
+        val fns = lower_slot_module("app.bug11_ap_shadow", cl_passes, "linux", "x86_64", "cranelift")
+        val ap_any = find_fn(fns, "ap_f64_any").unwrap()
+        # Shadow slot local owns the Alloc slot's +1 and releases on exit/overwrite.
+        expect(has_local_prefix(ap_any, "bnr_slot_shadow_")).to_equal(true)
+        # rt_closure_func_ptr is in BNR_NON_BOX_RETURN_FNS, so its result must NOT be retained.
+        var closure_ptr_local: i64 = -1
+        for b in ap_any.blocks:
+            for inst in b.instructions:
+                match inst.kind:
+                    case Call(dest, fo, _):
+                        if call_name(fo) == "rt_closure_func_ptr":
+                            if val d = dest:
+                                closure_ptr_local = d.id
+                    case _: ()
+        expect(closure_ptr_local >= 0).to_equal(true)
+        var retained_closure_ptr = false
+        for b in ap_any.blocks:
+            for inst in b.instructions:
+                match inst.kind:
+                    case Call(_, fo, args):
+                        if call_name(fo) == "rt_num_box_rc_retain" and args.len() == 1:
+                            match args[0].kind:
+                                case Copy(lid) | Move(lid):
+                                    if lid.id == closure_ptr_local:
+                                        retained_closure_ptr = true
+                                case _: ()
+                    case _: ()
+        expect(retained_closure_ptr).to_equal(false)
+
+    it "suppresses boxed_number_rc on @noalloc functions (non-vacuously) and baremetal/wasm targets":
+        val cl_passes = MirReleasePasses(
+            param_struct_copies: false,
+            returned_structs: false,
+            literal_object_locals: false,
+            boxed_number_rc: true
+        )
+        val wasm_fns = lower_slot_module("app.bug11_wasm_off", cl_passes, "wasm", "wasm32", "wasm")
+        var wasm_bnr_calls: i64 = 0
+        for f in wasm_fns:
+            wasm_bnr_calls = wasm_bnr_calls + count_fn_calls(f, "rt_num_box_rc_share_fresh")
+            wasm_bnr_calls = wasm_bnr_calls + count_fn_calls(f, "rt_num_box_rc_retain")
+            wasm_bnr_calls = wasm_bnr_calls + count_fn_calls(f, "rt_num_box_rc_release")
+        expect(wasm_bnr_calls).to_equal(0)
+
+        val hosted_fns = lower_slot_module("app.bug11_hosted_attrs", cl_passes, "linux", "x86_64", "cranelift")
+        val normal_id = find_fn(hosted_fns, "alloc_id").unwrap()
+        val na_id = find_fn(hosted_fns, "noalloc_id").unwrap()
+        # Non-vacuity guard: identical body without @noalloc retains borrowed word arg on return.
+        expect(count_fn_calls(normal_id, "rt_num_box_rc_retain")).to_be_greater_than(0)
+        expect(count_fn_calls(na_id, "rt_num_box_rc_share_fresh")).to_equal(0)
+        expect(count_fn_calls(na_id, "rt_num_box_rc_retain")).to_equal(0)
+        expect(count_fn_calls(na_id, "rt_num_box_rc_release")).to_equal(0)

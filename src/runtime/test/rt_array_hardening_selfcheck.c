@@ -121,6 +121,14 @@ int main(void) {
     CHECK(rt_push(rv(w), rt_value_int(big)) == rv(w));          /* wide box */
     CHECK(rt_push(rv(w), rt_value_u64((int64_t)-1)) == rv(w));  /* u64 box */
     CHECK(rt_index_set(rv(w), rt_value_int(-4), rt_value_int(8)));
+    /* a position in a u64 box (an untyped receiver) is a position too */
+    CHECK(rt_index_set(rv(w), rt_value_u64(2), rt_value_int(77)));
+    CHECK(rt_index_get(rv(w), rt_value_u64(2)) == rt_value_int(77));
+    CHECK(rt_index_set(rv(w), rt_value_u64(2), rt_value_int(9)));
+    CHECK(!rt_index_set(rv(w), rt_value_u64(5), rt_value_int(1)));
+    CHECK(!rt_index_set(rv(w), rt_value_u64((int64_t)-1), rt_value_int(1)));
+    CHECK(rt_index_get(rt_string_new((const uint8_t*)"xyz", 3), rt_value_u64(1)) ==
+          rt_index_get(rt_string_new((const uint8_t*)"xyz", 3), rt_value_int(1)));
     const uint64_t want_words[] = {56, 8, 9, (uint64_t)big, UINT64_MAX};
     CHECK(rt_array_len(w) == 5);
     for (int i = 0; i < 5; i++) CHECK(rt_typed_words_u64_at(w, i) == (int64_t)want_words[i]);

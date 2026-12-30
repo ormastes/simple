@@ -1,0 +1,226 @@
+# @req REQ-SSPEC-APP
+# @cover src/app/ui.web/server.spl 30%
+"""The window manager page connects: the entry program that `simple ui web` loads
+runs as a process of its own in shared window manager mode, and this spec sends
+it what the login page, the window manager page and wm.js send, in their order.
+
+The server answers one connection at a time. The page may therefore open one
+WebSocket only: while it is open, no other request of the page is answered."""
+
+use std.spec
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.io_runtime.{file_delete, getpid, read_file}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_is_running, process_kill, process_spawn_session}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use ui_web_login_fixture.{request_text, ws_request, cookie_of, json_text}
+
+val WAIT_MS = 60000
+val HELLO = r"""{"t":"hello","v":1,"s":null,"payload":{"protocol_version":1,"client_caps":0}}"""
+
+class WmServer:
+    port: text
+    pid: i64
+    log: text
+    grant: text
+    cookie: text
+    token: text
+
+    fn request(method: text, path: text, extra: text, body: text) -> text:
+        """What the fixture writes, for the port of this server."""
+        request_text(method, path, extra, body).replace(":18999", ":{self.port}")
+
+    fn origin() -> text:
+        "Origin: http://127.0.0.1:{self.port}\r\n"
+
+    fn login(extra: text, body: text) -> text:
+        answer_of(self.port, self.request("POST", "/ui/login", "{self.origin()}{extra}", body)).text()
+
+    fn upgrade(origin: text, protocols: text) -> text:
+        """The upgrade of a browser that has the session cookie."""
+        ws_request("{origin}Cookie: {self.cookie}\r\nSec-WebSocket-Protocol: {protocols}\r\n").replace(":18999", ":{self.port}")
+
+class Answer:
+    head: text
+    body: [u8]
+    length: i64     # Content-Length, -1 without it
+
+    fn body_text() -> text:
+        bytes_to_text_checked(self.body) ?? "(not UTF-8)"
+
+    fn text() -> text:
+        "{self.head}\r\n\r\n{self.body_text()}"
+
+val server = WmServer(port: "", pid: 0, log: "", grant: "", cookie: "", token: "")
+
+fn free_port() -> text:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val address = listener.local_addr().unwrap()
+    val _closed = listener.close()
+    address.split(":")[1]
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
+        val configured = env_get(name) ?? ""
+        if configured != "": return configured
+    "/proc/{getpid()}/exe"
+
+fn head_end(bytes: [u8]) -> i64:
+    var i = 0
+    while i + 3 < bytes.len():
+        if bytes[i] == 13u8 and bytes[i + 1] == 10u8 and bytes[i + 2] == 13u8 and bytes[i + 3] == 10u8:
+            return i
+        i = i + 1
+    -1
+
+fn content_length(head: text) -> i64:
+    for line in head.split("\r\n"):
+        if line.lower().starts_with("content-length:"):
+            return line.slice(15, line.byte_len()).trim().to_int() ?? -1
+    -1
+
+# As a browser reads: the head, then Content-Length bytes, counted as bytes.
+fn answer_of(port: text, request: text) -> Answer:
+    val client = TcpStream.connect("127.0.0.1:{port}").unwrap()
+    val _timed = client.set_read_timeout_status(WAIT_MS)
+    val _sent = client.write_text(request)
+    var bytes: [u8] = []
+    var end = -1
+    var head = ""
+    var length = -1
+    var reading = true
+    while reading:
+        match client.read(65536):
+            Err(_): reading = false
+            Ok(chunk):
+                if chunk.len() == 0: reading = false
+                for b in chunk: bytes.push(b)
+                if end < 0:
+                    end = head_end(bytes)
+                    if end >= 0:
+                        head = bytes_to_text_checked(bytes.slice(0, end)) ?? ""
+                        length = content_length(head)
+                if end >= 0 and bytes.len() >= end + 4 + length: reading = false
+    val _closed = client.close()
+    if end < 0: return Answer(head: "no answer", body: [], length: -1)
+    Answer(head: head, body: bytes.slice(end + 4, bytes.len()), length: length)
+
+# Sends a text frame as a browser does; the mask key is zero.
+fn send_frame(client: TcpStream, message: text) -> bool:
+    val payload = message.bytes()
+    var frame: [u8] = [129u8, (128 + payload.len()) as u8, 0u8, 0u8, 0u8, 0u8]
+    for b in payload: frame.push(b)
+    client.write_all(frame).is_ok()
+
+# Reads until `mark` arrives and returns everything, frame bytes as "?".
+fn read_until(client: TcpStream, mark: text) -> text:
+    var seen = ""
+    while not seen.contains(mark):
+        match client.read(65536):
+            Err(_): return "{seen} (no {mark})"
+            Ok(chunk):
+                if chunk.len() == 0: return "{seen} (closed before {mark})"
+                var ascii: [u8] = []
+                for b in chunk: ascii.push(if b < 128u8: b else: 63u8)
+                seen = seen + (bytes_to_text_checked(ascii) ?? "?")
+    seen
+
+describe "the window manager page of a running server":
+    it "gets a start URL from the entry program":
+        step("Start backend_entry_web.spl in shared window manager mode")
+        server.port = free_port()
+        server.log = "/tmp/simple_ui_web_wm_connect_{server.port}.log"
+        server.pid = process_spawn_session("sh", ["-c", "exec env SIMPLE_LIB=src SIMPLE_EXECUTION_MODE=interpret SIMPLE_UI_WEB_SHARED_WM=1 SIMPLE_UI_WEB_PORT={server.port} SIMPLE_UI_WEB_ALLOWED_ORIGINS= SIMPLE_UI_WEB_TOKEN_SECRET=spec-secret-0123456789abcdef timeout 900 \"$0\" run src/app/ui/backend_entry_web.spl > {server.log} 2>&1", simple_binary()]).unwrap()
+        expect(server.pid > 0).to_equal(true)
+        var printed = ""
+        var tries = 0
+        while tries < 600 and not printed.contains("Press Ctrl+C") and not printed.contains("\nerror"):
+            sleep_ms(200)
+            printed = read_file(server.log)
+            tries = tries + 1
+        val url = "http://127.0.0.1:{server.port}/#login="
+        val at = printed.index_of(url)
+        if at < 0:
+            expect("no start URL: {printed.slice(printed.byte_len() - 600, printed.byte_len())}").to_equal("")
+        server.grant = printed.slice(at + url.byte_len(), printed.byte_len()).split(" ")[0]
+        expect(server.grant.byte_len()).to_equal(64)
+
+    it "logs in through the start URL":
+        step("Open the start URL without a session: the login page, not the desktop")
+        val before = answer_of(server.port, server.request("GET", "/", "", ""))
+        expect(before.head).to_start_with("HTTP/1.1 403")
+        expect(before.body_text()).to_contain("capability_grant: secret")
+        step("Post the secret of the start URL as that page does")
+        val login = server.login("", "{{\"capability_grant\":\"{server.grant}\"}}")
+        expect(login).to_start_with("HTTP/1.1 200")
+        server.cookie = cookie_of(login)
+        expect(server.cookie).to_start_with("simple_ui_{server.port}=")
+
+    it "gets the whole page, with one place that connects":
+        val page = answer_of(server.port, server.request("GET", "/", "Cookie: {server.cookie}\r\n", ""))
+        expect(page.head).to_start_with("HTTP/1.1 200")
+        expect(page.length).to_equal(page.body.len())
+        val html = page.body_text()
+        # Otherwise a length in characters would pass here.
+        expect(html.chars().len() < page.body.len()).to_equal(true)
+        expect(html).to_end_with("</script>\n</body>\n</html>")
+        expect(html.contains(read_file("src/app/ui.web/wm.js"))).to_equal(true)
+        val scripts = html.split("<script>")
+        val boot = scripts[scripts.len() - 1]
+        expect(boot).to_contain("new SimpleWindowManager()")
+        step("Leave login and WebSocket to wm.js: a second socket would never be served")
+        expect(boot.contains("WebSocket(")).to_equal(false)
+        expect(boot.contains("fetch(")).to_equal(false)
+
+    it "gets the scripts whole":
+        for name in ["wm.js", "retained_renderer.js"]:
+            val script = answer_of(server.port, server.request("GET", "/{name}", "Cookie: {server.cookie}\r\n", ""))
+            expect(script.head).to_start_with("HTTP/1.1 200")
+            expect(script.length).to_equal(script.body.len())
+            expect(script.body_text() == read_file("src/app/ui.web/{name}")).to_equal(true)
+
+    it "gives wm.js a token for the session cookie only":
+        expect(server.login("", "{}")).to_contain("login_required")
+        val login = server.login("Cookie: {server.cookie}\r\n", "{}")
+        expect(login).to_start_with("HTTP/1.1 200")
+        # as encodeURIComponent does it
+        server.token = json_text(login, "token").replace("%", "%25").replace(":", "%3A").replace("/", "%2F")
+        expect(server.token != "").to_equal(true)
+
+    it "refuses the WebSocket without the token or from another origin":
+        for request in [
+            server.upgrade(server.origin(), "simple-ui"),
+            server.upgrade(server.origin(), "simple-ui, bearer.null"),
+            server.upgrade("", "simple-ui, bearer.{server.token}"),
+            server.upgrade("Origin: http://evil.example\r\n", "simple-ui, bearer.{server.token}")]:
+            expect(answer_of(server.port, request).head).to_start_with("HTTP/1.1 403")
+
+    it "opens the WebSocket of wm.js and answers its hello, also after a reload":
+        for _ in 0..2:
+            val client = TcpStream.connect("127.0.0.1:{server.port}").unwrap()
+            val _timed = client.set_read_timeout_status(WAIT_MS)
+            val _sent = client.write_text(server.upgrade(server.origin(), "simple-ui, bearer.{server.token}"))
+            val opened = read_until(client, "\"snapshot\"")
+            expect(opened).to_start_with("HTTP/1.1 101")
+            # The value that RFC 6455 gives for the key of the fixture.
+            expect(opened).to_contain("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+            expect(opened).to_contain("Sec-WebSocket-Protocol: simple-ui\r\n")
+            expect(send_frame(client, HELLO)).to_equal(true)
+            expect(read_until(client, "window_gesture")).to_contain("\"capabilities\"")
+            val _closed = client.close()
+
+    it "ends with its process":
+        step("End its session: the server and the timeout program around it")
+        val ran = process_is_running(server.pid)
+        val killed = process_kill(server.pid)
+        val _deleted = file_delete(server.log)
+        var open = true
+        var tries = 0
+        while open and tries < 50:
+            sleep_ms(100)
+            open = process_is_running(server.pid) or TcpStream.connect("127.0.0.1:{server.port}").is_ok()
+            tries = tries + 1
+        expect(ran).to_equal(true)
+        expect(killed).to_equal(true)
+        expect(open).to_equal(false)

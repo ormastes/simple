@@ -11,7 +11,7 @@
 #   provider symbols while keeping the producer's compiled-in list as fallback.
 
 use std.spec.*
-use std.io_runtime.{file_read}
+use std.io_runtime.{file_read, process_run}
 use compiler.backend.stage4_symbol_closure.{
     stage4_validate_process_provider_symbol_contract,
     stage4_validate_process_provider_symbol_contract_from_source
@@ -86,3 +86,20 @@ describe "Stage4 provider ABI producer/source skew reproducer":
         )
         val target_res = stage4_validate_process_provider_symbol_contract_from_source(future_nm, "elf", patched_target_source)
         expect(target_res.is_ok()).to_equal(true)
+
+    it "lists every function that this host's runtime_process.c defines":
+        val (os_name, _, _) = process_run("uname", ["-s"])
+        val format = if os_name.starts_with("Darwin"): "macho" elif os_name.starts_with("MINGW"): "coff-mingw" else: "elf"
+        val (dir_out, _, _) = process_run("mktemp", ["-d"])
+        val dir = dir_out.trim()
+        expect(dir.len() > 0).to_equal(true)
+        val object = dir + "/runtime_process.o"
+        val (_, cc_err, cc_code) = process_run("clang", ["-c", "-DSIMPLE_CORE_C_STANDALONE=1", "-Isrc/runtime", "-o", object, "src/runtime/runtime_process.c"])
+        expect("{cc_code} {cc_err}").to_start_with("0 ")
+        val (symbols, _, nm_code) = process_run("nm", ["-g", object])
+        expect(nm_code).to_equal(0)
+        expect(symbols).to_contain("rt_process_exists")
+        val checked = stage4_validate_process_provider_symbol_contract(symbols, format)
+        val message = if checked.is_err(): checked.unwrap_err() else: "ok"
+        process_run("rm", ["-rf", dir])
+        expect(message).to_equal("ok")

@@ -9,7 +9,7 @@ native diagnostic and is not merged. It is not substituted here.
 
 Move the existing Ed25519 sign/low-level verification bodies to
 `std.common.jwt.eddsa`. Existing `sign.jwt_sign_eddsa` and
-`sign.jwt_verify_eddsa` signatures remain compatibility forwarding APIs.
+`sign.jwt_verify_signature_eddsa` signatures remain compatibility forwarding APIs.
 The signing bytes, header, payload and signature encoding are unchanged;
 the exact original byte loop has a shared owner in JWT encode. SSOD
 issuance selects the dedicated signer.
@@ -26,9 +26,9 @@ compact/header parser. It is a potential component of the separate SSOD
 ingress draft, which must still enforce strict typed header and claim
 parsing, purpose/audience/issuer checks and session admission; neither
 helper is itself session authority. The raw
-legacy `jwt_verify_eddsa` helper is not a strict header-aware admission
-operation and must not be used for that role. Preserve its existing
-signature-only behavior, rather than silently changing its public contract.
+`jwt_verify_signature_eddsa` helper (`jwt_verify_eddsa` until 2026-12-23) checks
+the signature and refuses a header with another `alg` or with `crit`. It is not
+a strict header-aware admission operation and must not be used for that role.
 No new cryptography, new trust source, alternative verifier, or RSA stub.
 
 A focused native diagnostic identified an inherited raw-helper issue: untyped

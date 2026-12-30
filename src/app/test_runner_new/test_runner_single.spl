@@ -39,7 +39,7 @@ use std.io_runtime.{host_os}
 # Files skipped by a host-OS @platform tag in this process (directory summary).
 var _single_platform_skips: i64 = 0
 use app.test_runner.nogc_async_mut.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES, TestRunOutcome, test_run_outcome_exit_code}
-use app.test_runner_new.client_arg_shape.{client_tag_value, client_select_tagged, client_dropped_execution_flags}
+use app.test_runner_new.client_arg_shape.{client_tag_value, client_select_tagged, client_dropped_execution_flags, client_env_selects_spl_doctest}
 use app.test_runner_new.spec_timeout.{spec_declared_timeout, spec_declared_exec_limit, spec_has_jit_entry}
 use app.test_runner_new.client_death_watch.{client_death_watch_arm}
 use app.test_runner_new.timeout_budget.{client_default_timeout_secs}
@@ -419,7 +419,7 @@ fn parse_child_run(args: [text]) -> ChildRun:
         return ChildRun(path: path, timeout_secs: timeout_secs, list_only: list_only, valid: false, error: "test file not found")
     ChildRun(path: path, timeout_secs: timeout_secs, list_only: list_only, valid: true, error: "", compiler: compiler)
 
-fn find_simple_binary() -> text:
+fn _trs_find_simple_binary() -> text:
     # Use the same cross-platform current-executable authority as the CLI.
     # This covers macOS without /proc and makes SIMPLE_BINARY a strict identity
     # binding: an explicit path that does not canonicalize to the invoking
@@ -475,10 +475,10 @@ fn spec_has_slow_it_from_source(content: text) -> bool:
     content.contains("slow_it ")
 
 fn file_has_di_test_tag_from_source(content: text) -> bool:
-    """Pure variant of `file_has_di_test_tag` operating on preloaded source."""
+    """Pure variant of `_trs_file_has_di_test_tag` operating on preloaded source."""
     content.contains("# @di_test")
 
-fn file_has_di_test_tag(file_path: text) -> bool:
+fn _trs_file_has_di_test_tag(file_path: text) -> bool:
     """Check if file has # @di_test tag, allowing DI modifications in system tests.
 
     Mirrors app.test_runner.nogc_async_mut.test_runner_files.file_has_di_test_tag. Duplicated
@@ -571,16 +571,18 @@ fn print_test_file_summary(path: text, passed: i64, failed: i64, skipped: i64, p
     print "Files: 1"
     print "Passed: {passed}"
     print "Failed: {failed}"
-    # Skips and blocked examples are appended to the AUTHORITATIVE results line,
-    # not left to a secondary line. A skip that is only visible on a secondary
-    # line is a skip the aggregate verdict does not carry, which is how
-    # capability-probe skips were laundered into passes. `total` stays
-    # passed + failed (the parsers' canonical-Results invariant).
+    # Skips, blocked examples, and post-pass process errors are appended to the
+    # AUTHORITATIVE results line, not left to a secondary line. A skip or
+    # process error that is only visible on a secondary line is not carried by
+    # the Results line, which lets a failing run read as a clean pass. `total`
+    # stays passed + failed (the parsers' canonical-Results invariant).
     var results = "Results: {passed + failed} total, {passed} passed, {failed} failed"
     if skipped > 0:
         results = results + ", {skipped} skipped"
     if blocked > 0:
         results = results + ", {blocked} blocked"
+    if process_error:
+        results = results + ", 1 error"
     print results
     if skipped > 0:
         print "Skipped: {skipped}"
@@ -622,7 +624,7 @@ fn print_test_file_summary(path: text, passed: i64, failed: i64, skipped: i64, p
 # false-failed 10-99-example specs with "no parseable summary". Mirrors
 # test_executor_parsing.find_raw (b19fc038); see
 # doc/08_tracking/bug/jit_option_i64_value3_reads_as_none_2026-07-24.md.
-fn find_raw(s: text, keyword: text) -> i64:
+fn _trs_find_raw(s: text, keyword: text) -> i64:
     val klen = keyword.len()
     if klen == 0:
         return 0
@@ -634,8 +636,8 @@ fn find_raw(s: text, keyword: text) -> i64:
         i = i + 1
     -1
 
-fn extract_number_before(s: text, keyword: text) -> i64:
-    val idx = find_raw(s, keyword)
+fn _trs_extract_number_before(s: text, keyword: text) -> i64:
+    val idx = _trs_find_raw(s, keyword)
     if idx < 0:
         return -1
     val prefix = s[0:idx]
@@ -664,8 +666,8 @@ fn extract_number_before(s: text, keyword: text) -> i64:
 fn extract_number_after(s: text, keyword: text) -> i64:
     """Digits immediately following `keyword` (-1 when absent/no digits).
 
-    Mirror of extract_number_before for `key=<n>` shaped fields."""
-    val idx = find_raw(s, keyword)
+    Mirror of _trs_extract_number_before for `key=<n>` shaped fields."""
+    val idx = _trs_find_raw(s, keyword)
     if idx < 0:
         return -1
     var pos = idx + keyword.len()
@@ -782,11 +784,12 @@ fn count_real_skips(output: text) -> (i64, i64):
     from real coverage.
 
     Markers recognised, matching what the interpreter and std.spec actually
-    emit: `○ <name> (skipped)` (interpreter pending(), bdd.rs), `... skipped`
+    emit: `○ <name> (skipped)` (interpreter pending(), bdd.rs), `○ <name>
+    (skip in body)` (skip() called inside the example), `... skipped`
     (std.spec skip()/skip_it()) and `... pending` (std.spec pending()). Counted
     separately so a deliberate skip and an unimplemented pending stay
     distinguishable in the verdict."""
-    val skipped = count_lines_containing(output, "(skipped)") + count_lines_containing(output, "... skipped")
+    val skipped = count_lines_containing(output, "(skipped)") + count_lines_containing(output, "... skipped") + count_lines_containing(output, "(skip in body)")
     val pending = count_lines_containing(output, "... pending")
     (skipped, pending)
 
@@ -799,8 +802,8 @@ fn parse_child_example_summary(output: text) -> (i64, i64, i64):
     val lines = output.split("\n")
     for line in lines:
         if line.contains("example") and line.contains("failure"):
-            val parsed_examples = extract_number_before(line, "example")
-            val parsed_failures = extract_number_before(line, "failure")
+            val parsed_examples = _trs_extract_number_before(line, "example")
+            val parsed_failures = _trs_extract_number_before(line, "failure")
             if parsed_examples >= 0 and parsed_failures >= 0:
                 if examples < 0:
                     examples = 0
@@ -995,17 +998,17 @@ fn _cov_targets(spec_src: text) -> [text]:
     for raw in spec_src.split("\n"):
         val t = raw.trim()
         var path = ""
-        val cov_idx = find_raw(t, "@cover ")
+        val cov_idx = _trs_find_raw(t, "@cover ")
         if cov_idx >= 0:
             val rest = t.substring(cov_idx + 7).trim()
-            val sp = find_raw(rest, " ")
+            val sp = _trs_find_raw(rest, " ")
             path = if sp >= 0: rest.substring(0, sp) else: rest
         elif t.starts_with("use "):
             var module = t.substring(4)
-            val sp = find_raw(module, " ")
+            val sp = _trs_find_raw(module, " ")
             if sp >= 0:
                 module = module.substring(0, sp)
-            val brace = find_raw(module, ".{{")
+            val brace = _trs_find_raw(module, ".{{")
             if brace >= 0:
                 module = module.substring(0, brace)
             var rel = ""
@@ -1597,6 +1600,8 @@ fn _run_single_target_impl(args: [text]) -> i64:
         return 2
     if args.contains("--spl-doctest") and not _single_has_md_target(args):
         return _single_run_spl_doctest(args)
+    if client_env_selects_spl_doctest(args, env_get("SIMPLE_SDOCTEST_SPL") ?? ""):
+        return _single_run_spl_doctest(args)
     if _single_is_md_run(args):
         return _single_run_md(args)
     var run = parse_child_run(args)
@@ -1681,7 +1686,7 @@ fn _run_single_target_impl(args: [text]) -> i64:
     else:
         env_set("SIMPLE_DI_TEST", "0")
 
-    var binary = find_simple_binary()
+    var binary = _trs_find_simple_binary()
     # --compiler=phase2: execute the spec through the verified phase2 full CLI.
     # Missing CLI/hash or a sha256 mismatch refuses to run (exit 2).
     match select_test_child_binary(run.compiler):
@@ -1982,7 +1987,10 @@ fn _run_single_target_impl(args: [text]) -> i64:
         passed = blocked_passed
         failed = 0
         blocked_count = blocked_total
-    elif real_executed == 0 and real_failed == 0 and real_skipped > 0 and code == 0 and not was_truncated and (has_summary == 0 or summary_failed == 0) and (has_verdict == 0 or (verdict_executed == 0 and verdict_failed == 0 and verdict_dropped == 0)):
+    elif real_executed == 0 and real_failed == 0 and real_skipped > 0 and code == 0 and not was_truncated and (has_summary == 0 or summary_failed == 0) and has_verdict == 1 and verdict_passed == 0 and verdict_failed == 0 and verdict_dropped == 0 and (verdict_executed == 0 or verdict_executed == real_skipped):
+        # Without the child's verdict line the file is never skipped: a top-level
+        # exit(0) after the skips would hide the examples behind it.
+        # A verdict line counts an example that skips in its body as executed.
         # ALL-SKIPPED: every declared example was deliberately deferred
         # (skip_if / skip / `return "skip: ..."` -- the `... skipped (reason)`
         # and `○ ... (skipped)` markers count_real_skips() recognises) and
@@ -1997,7 +2005,7 @@ fn _run_single_target_impl(args: [text]) -> i64:
         # markers (`... pending`) stay in the fail-closed branch, because an
         # unimplemented example is an authoring gap, not a deferral with a
         # reason. The `code == 0`, no-truncation, clean-summary, and
-        # clean-or-absent-verdict conjuncts keep this from softening any run
+        # clean-verdict conjuncts keep this from softening any run
         # that carries real failure evidence. Placed ahead of the
         # structured-evidence and --assert-ran branches so a deliberately
         # all-skipped file reports the same SKIP verdict on every lane;
@@ -2006,11 +2014,6 @@ fn _run_single_target_impl(args: [text]) -> i64:
         passed = 0
         failed = 0
         all_skipped = true
-        if not has_verdict_line(combined):
-            # outcome=NOT_RUN matches the platform-os-mismatch skip precedent
-            # above; `reason=all-examples-skipped` plus `skipped=` carry the
-            # distinction sweeps need.
-            print "SPEC FILE VERDICT: {run.path} outcome=NOT_RUN declared>={real_skipped} executed=0 passed=0 failed=0 in_development=0 blocked=0 dropped=0 skipped={real_skipped} reason=all-examples-skipped"
     elif has_evidence == 1 and evidence_passed + evidence_failed == 0:
         failed = 1
         passed = 0
@@ -2021,6 +2024,11 @@ fn _run_single_target_impl(args: [text]) -> i64:
         if code != 0 and failed == 0:
             process_error = true
             print "error: test-runner: child exited {code} after an authenticated BDD pass"
+        if has_verdict == 0 and failed == 0 and not process_error:
+            # The driver prints the verdict line last. Without it the file ended
+            # early, for example with exit(0), and examples behind that never ran.
+            failed = 1
+            print "error: test-runner: the spec ended without its verdict line"
         if failed > 0:
             print "error: test-runner: spec failed"
     elif assert_ran:
@@ -2147,6 +2155,11 @@ fn _run_single_target_impl(args: [text]) -> i64:
                 failed = real_failed
         if not exit_ok and failed == 0:
             failed = 1
+        if has_verdict == 0 and failed == 0:
+            # The driver prints the verdict line last. Without it the file ended
+            # early, for example with exit(0), and examples behind that never ran.
+            failed = 1
+            print "error: test-runner: the spec ended without its verdict line"
         if failed > 0:
             print "error: test-runner: spec failed"
     # (real_skipped / real_pending are counted up front, next to

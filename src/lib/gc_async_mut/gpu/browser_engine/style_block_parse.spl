@@ -13,6 +13,7 @@ use std.gc_async_mut.gpu.browser_engine.dom_color.{
 use std.gc_async_mut.gpu.browser_engine.style.supports.{eval_supports_query}
 use std.gc_async_mut.gpu.browser_engine.style.custom_properties.{has_var_reference, parse_var_function}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{Keyframe, CSSValue, CSSDeclaration}
+use std.gc_async_mut.gpu.browser_engine.style.transform_interpolation.{parse_transform_parts}
 use std.common.color.types.{from_rgba}
 use std.gc_async_mut.gpu.browser_engine.style_block.{
     CssRule, CssDecl,
@@ -26,6 +27,9 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 
 val MAX_KEYFRAMES_PER_RULE: i32 = 256
 val MAX_KEYFRAME_RULES: i32 = 1024
+val MAX_CSS_RULES: i32 = 16384
+val MAX_CSS_VAR_RESOLVED_BYTES: i64 = 65536
+val MAX_NESTED_SELECTOR_BYTES: i64 = 1024
 
 pub class KeyframeEntry:
     name: text
@@ -41,7 +45,33 @@ pub class KeyframeRegistry:
     me add(name: text, frames: [Keyframe]):
         self.entries.push(KeyframeEntry(name: name, frames: frames))
 
+fn _ascii_eq_ci(b: i64, lower_byte: i64) -> bool:
+    b == lower_byte or b == (lower_byte - 32)
+
+fn _has_keyframes_keyword_ci(css: text) -> bool:
+    val n = css.byte_len()
+    if n < 10:
+        return false
+    var i: i64 = 0
+    val limit = n - 10
+    while i <= limit:
+        if (css.byte_at(i) as i64) == 64:
+            if (_ascii_eq_ci(css.byte_at(i + 1) as i64, 107) and
+                _ascii_eq_ci(css.byte_at(i + 2) as i64, 101) and
+                _ascii_eq_ci(css.byte_at(i + 3) as i64, 121) and
+                _ascii_eq_ci(css.byte_at(i + 4) as i64, 102) and
+                _ascii_eq_ci(css.byte_at(i + 5) as i64, 114) and
+                _ascii_eq_ci(css.byte_at(i + 6) as i64, 97) and
+                _ascii_eq_ci(css.byte_at(i + 7) as i64, 109) and
+                _ascii_eq_ci(css.byte_at(i + 8) as i64, 101) and
+                _ascii_eq_ci(css.byte_at(i + 9) as i64, 115)):
+                return true
+        i = i + 1
+    false
+
 pub fn extract_keyframes(css: text) -> KeyframeRegistry:
+    if not _has_keyframes_keyword_ci(css):
+        return KeyframeRegistry.new()
     val clean_css = css_strip_comments(css)
     val registry = KeyframeRegistry.new()
     val lower = clean_css.lower()
@@ -180,15 +210,24 @@ fn keyframe_css_value(property: text, raw: text) -> CSSValue?:
                 (rgba_val & 255u32).to_i64()
             ))
         return None
+    if lower_property == "transform":
+        if val Some(parts) = parse_transform_parts(value):
+            return CSSValue.Transform(parts: parts)
+        return CSSValue.Keyword(v: value)
+    # Function lists and shadow lists can end in "%" or "px" as well.
+    if (
+        lower_property == "box-shadow" or
+        lower_property == "animation-timing-function"
+    ):
+        return CSSValue.Keyword(v: value)
     if value.ends_with("%"):
-        return CSSValue.Percentage(
-            v: value.slice(0, value.byte_len() - 1).trim().to_f64()
-        )
+        val number = value.slice(0, value.byte_len() - 1).trim()
+        if _keyframe_number_token_is_valid(number.lower()):
+            return CSSValue.Percentage(v: number.to_f64())
     if value.ends_with("px"):
-        return CSSValue.Length(
-            v: value.slice(0, value.byte_len() - 2).trim().to_f64(),
-            unit: "px"
-        )
+        val number = value.slice(0, value.byte_len() - 2).trim()
+        if _keyframe_number_token_is_valid(number.lower()):
+            return CSSValue.Length(v: number.to_f64(), unit: "px")
     if (
         lower_property == "opacity" or lower_property == "z-index" or
         lower_property == "flex-grow" or lower_property == "flex-shrink"
@@ -304,6 +343,12 @@ pub fn extract_style_blocks(html: text) -> [text]:
         val style_open = sb_find(lower, "<style", pos)
         if style_open >= 999999999:
             break
+        val after_name = style_open + 6
+        if after_name < lower_blen:
+            val nb = lower.byte_at(after_name) as i64
+            if nb != 62 and nb != 32 and nb != 9 and nb != 10 and nb != 13 and nb != 47:
+                pos = after_name
+                continue
         val gt = sb_find(html, ">", style_open)
         if gt >= 999999999:
             break
@@ -351,7 +396,7 @@ pub fn parse_css_rules(css_text: text) -> [CssRule]:
     val normalized_css = flatten_simple_nested_rules(flatten_layer_blocks(after_keyframes))
     val len = normalized_css.byte_len()
 
-    while pos < len:
+    while pos < len and rules.len() < MAX_CSS_RULES:
         pos = sb_skip_ws_comments(normalized_css, pos)
         if pos >= len:
             break
@@ -371,7 +416,7 @@ pub fn parse_css_rules(css_text: text) -> [CssRule]:
         val declarations = parse_declarations(decl_text)
         val selectors = sb_split_selector_list(selector_text)
         var sel_idx = 0
-        while sel_idx < selectors.len():
+        while sel_idx < selectors.len() and rules.len() < MAX_CSS_RULES:
             val sel = selectors[sel_idx]
             sel_idx = sel_idx + 1
             val trimmed = sel.trim()
@@ -394,6 +439,12 @@ fn flatten_layer_blocks(css_text: text) -> text:
             break
         out = out + css_text.slice(pos, layer_pos)
         val open = sb_find(css_text, "{", layer_pos)
+        val semi = sb_find(css_text, ";", layer_pos)
+        if semi < open and semi < 999999999:
+            # Statement form (`@layer reset, base, utilities;`): drop the
+            # ordering statement instead of eating up to the next rule's `{`.
+            pos = semi + 1
+            continue
         if open >= 999999999:
             out = out + css_text.slice(layer_pos, css_text_blen)
             break
@@ -469,9 +520,15 @@ fn last_nested_selector_start(body: text, start: i32, nested_open: i32) -> i32:
 
 fn combine_nested_selector(parent: text, nested_selector: text) -> text:
     val nested = nested_selector.trim()
+    val parent_trim = parent.trim()
     if nested.len() == 0 or nested.starts_with("@") or not nested.contains("&"):
         return ""
-    nested.replace("&", parent.trim()).trim()
+    if nested.byte_len() > MAX_NESTED_SELECTOR_BYTES or parent_trim.byte_len() > MAX_NESTED_SELECTOR_BYTES:
+        return ""
+    val combined = nested.replace("&", parent_trim).trim()
+    if combined.byte_len() > MAX_NESTED_SELECTOR_BYTES:
+        return ""
+    combined
 
 pub fn parse_declarations(text_val: text) -> [CssDecl]:
     var decls: [CssDecl] = []
@@ -554,13 +611,22 @@ fn _find_var_call_end(value: text, var_start: i64) -> i64:
     999999999
 
 fn _lookup_css_var(name: text, vars: [CssDecl]) -> text:
+    var last_important = ""
+    var found_important = false
+    var last_normal = ""
     var vi = 0
     while vi < vars.len():
         val v = vars[vi]
         vi = vi + 1
         if v.property == name:
-            return v.value
-    ""
+            if v.important:
+                last_important = v.value
+                found_important = true
+            else:
+                last_normal = v.value
+    if found_important:
+        return last_important
+    last_normal
 
 fn resolve_css_vars_in_value(value: text, vars: [CssDecl]) -> text:
     var resolved = value
@@ -588,6 +654,8 @@ fn resolve_css_vars_in_value(value: text, vars: [CssDecl]) -> text:
             break
         val before = resolved.slice(0, var_start)
         val after = resolved.slice(var_end + 1, resolved.byte_len())
+        if before.byte_len().to_i64() + replacement.byte_len().to_i64() + after.byte_len().to_i64() > MAX_CSS_VAR_RESOLVED_BYTES:
+            break
         resolved = before + replacement + after
     resolved
 

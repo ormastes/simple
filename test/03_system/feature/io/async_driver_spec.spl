@@ -1,5 +1,3 @@
-# @tag:in-development
-# Tracks: doc/08_tracking/bug/local_skip_on_interpreter_shadow_discards_block_false_green_2026-08-17.md (helper now runs its block; failures are counted in-development skips, never green)
 # @cover src/compiler/80.driver/driver.spl 60%
 # Purpose and audience: executable specification evidence for the owning engineering team.
 # @req REQ-SSPEC-SYSTEM
@@ -23,69 +21,74 @@ correctly multiplexed and that callbacks fire with the right results.
 # **Category:** Runtime
 # **Status:** In Progress
 # **Design:** doc/05_design/async_io_nginx_perf_optimization.md
-#
-# NOTE: IoDriver requires rt_driver_create FFI function which is not
-# available in interpreter mode. Tests skip in interpreter mode.
 
-
-use std.spec.step
-
-fn skip_on_interpreter(name: text, block: fn()):
-    block()
+use std.spec.{describe, it, expect, step}
+use std.nogc_async_mut.io.driver.{IoDriver}
 
 describe "IoDriver Lifecycle":
     # @manual scenario evidence
-    it "skips driver tests in interpreter mode":
+    it "creates a driver with default queue depth":
         # @req REQ-SSPEC-SYSTEM
-        step("skips driver tests in interpreter mode")
-        var compiled_block_ran = false
-        skip_on_interpreter "creates a driver with default queue depth":
-            compiled_block_ran = true
-            print "Would test IoDriver.new()"
-        skip_on_interpreter "creates a driver with custom queue depth":
-            compiled_block_ran = true
-            print "Would test IoDriver.with_depth(1024)"
-        skip_on_interpreter "close sets handle to -1":
-            compiled_block_ran = true
-            print "Would test driver.close()"
-        expect(compiled_block_ran).to_equal(false)
+        step("Create a driver and submit two operations")
+        var driver = IoDriver.new()
+        expect(driver.submit_timeout(1000)).to_equal(1)
+        expect(driver.submit_timeout(1000)).to_equal(2)
+        driver.close()
+
+    it "creates a driver with custom queue depth":
+        # @req REQ-SSPEC-SYSTEM
+        step("Create a driver with a depth and submit an operation")
+        var driver = IoDriver.with_depth(1024)
+        expect(driver.submit_timeout(1000)).to_equal(1)
+        expect(driver.flush()).to_equal(1)
+        driver.close()
+
+    it "close drops the pending operations":
+        # @req REQ-SSPEC-SYSTEM
+        step("Close a driver that has a pending operation")
+        var driver = IoDriver.new()
+        driver.submit_timeout(1000)
+        driver.close()
+        expect(driver.flush()).to_equal(0)
 
 describe "IoDriver Backend":
-    it "skips backend tests in interpreter mode":
+    it "reports a valid backend name":
         # @req REQ-SSPEC-SYSTEM
-        step("skips backend tests in interpreter mode")
-        var compiled_block_ran = false
-        skip_on_interpreter "reports a valid backend name":
-            compiled_block_ran = true
-            print "Would test driver.backend_name()"
-        expect(compiled_block_ran).to_equal(false)
+        step("Ask the driver for its backend")
+        var driver = IoDriver.new()
+        expect(driver.backend_name()).to_equal("pure-simple")
+        driver.close()
 
 describe "IoDriver Timeout":
-    it "skips timeout tests in interpreter mode":
+    it "submits a timeout and gets completion":
         # @req REQ-SSPEC-SYSTEM
-        step("skips timeout tests in interpreter mode")
-        var compiled_block_ran = false
-        skip_on_interpreter "submits a timeout and gets completion":
-            compiled_block_ran = true
-            print "Would test driver.submit_timeout()"
-        expect(compiled_block_ran).to_equal(false)
+        step("Submit a short timeout and poll for it")
+        var driver = IoDriver.new()
+        val timer = driver.submit_timeout(5)
+        val done = driver.poll(8, 2000)
+        expect(done.len()).to_equal(1)
+        expect(done[0].id).to_equal(timer)
+        expect(driver.flush()).to_equal(0)
+        driver.close()
 
 describe "IoDriver Cancel":
-    it "skips cancel tests in interpreter mode":
+    it "cancels a pending timeout":
         # @req REQ-SSPEC-SYSTEM
-        step("skips cancel tests in interpreter mode")
-        var compiled_block_ran = false
-        skip_on_interpreter "cancels a pending timeout":
-            compiled_block_ran = true
-            print "Would test driver.cancel()"
-        expect(compiled_block_ran).to_equal(false)
+        step("Cancel one of two timeouts")
+        var driver = IoDriver.new()
+        val first = driver.submit_timeout(5)
+        val second = driver.submit_timeout(5)
+        expect(driver.cancel(first)).to_equal(true)
+        expect(driver.cancel(first)).to_equal(false)
+        val done = driver.poll(8, 2000)
+        expect(done.len()).to_equal(1)
+        expect(done[0].id).to_equal(second)
+        driver.close()
 
 describe "IoDriver Flush":
-    it "skips flush tests in interpreter mode":
+    it "flush with no pending ops returns 0":
         # @req REQ-SSPEC-SYSTEM
-        step("skips flush tests in interpreter mode")
-        var compiled_block_ran = false
-        skip_on_interpreter "flush with no pending ops returns 0":
-            compiled_block_ran = true
-            print "Would test driver.flush()"
-        expect(compiled_block_ran).to_equal(false)
+        step("Flush a new driver")
+        var driver = IoDriver.new()
+        expect(driver.flush()).to_equal(0)
+        driver.close()

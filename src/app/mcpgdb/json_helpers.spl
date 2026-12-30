@@ -7,7 +7,7 @@ use std.common.string_core.{char_from_code}
 # only keeps its JSON-lines fallback (bug unwired_extractions_audit_2026-08-11).
 use std.editor.services.lsp_transport.{lsp_frame_message, lsp_parse_content_length_header}
 
-extern fn stdin_read_char() -> text
+use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_line_raw, stdin_read_text}
 extern fn print_raw(s: text)
 
 fn Q() -> text:
@@ -207,27 +207,10 @@ fn make_tool_error(id: text, message: text) -> text:
 var USE_JSON_LINES = false
 
 fn _read_line() -> text:
-    var result = ""
-    while true:
-        val ch = stdin_read_char()
-        if ch == "":
-            if result == "":
-                return ""
-            return result
-        result = result + ch
-        if ch == "\n":
-            return result
+    stdin_read_line_raw()
 
 fn _read_chars(count: i64) -> text:
-    var result = ""
-    var i = 0
-    while i < count:
-        val ch = stdin_read_char()
-        if ch == "":
-            break
-        result = result + ch
-        i = i + 1
-    result
+    stdin_read_text(count)
 
 fn _strip_line_end(line: text) -> text:
     if line.ends_with("\r\n"):
@@ -238,25 +221,71 @@ fn _strip_line_end(line: text) -> text:
         return line.substring(0, line.byte_len() - 1)
     line
 
+val MCPGDB_MAX_CONTENT_LENGTH: i64 = 67108864
+val MCPGDB_MAX_HEADER_LINES: i64 = 64
+
+fn _is_safe_sleep_duration(seconds: text) -> bool:
+    val n = seconds.byte_len()
+    if n == 0 or n > 16:
+        return false
+    var saw_digit = false
+    var saw_dot = false
+    var i: i64 = 0
+    while i < n:
+        val b = seconds.byte_at(i) as i64
+        if b >= 48 and b <= 57:
+            saw_digit = true
+        elif b == 46 and not saw_dot:
+            saw_dot = true
+        else:
+            return false
+        i = i + 1
+    saw_digit
+
+fn _has_control_byte(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 fn read_stdin_message() -> text:
-    var content_length = 0
+    var content_length: i64 = 0
+    var has_content_length = false
+    var header_lines: i64 = 0
     while true:
         var line = _read_line()
         if line == "":
-            if content_length > 0:
-                break
+            if content_length > 0 or header_lines > 0:
+                return ""
             return ""
         if line == "\r\n" or line == "\n" or line == "\r":
             if content_length > 0:
                 break
+            if header_lines > 0:
+                return ""
             continue
         line = _strip_line_end(line)
         if line.starts_with(LB()):
+            if header_lines > 0:
+                return ""
             USE_JSON_LINES = true
             return line
-        if line.starts_with("Content-Length:"):
-            content_length = lsp_parse_content_length_header(line)
-    if content_length <= 0:
+        header_lines = header_lines + 1
+        if header_lines > MCPGDB_MAX_HEADER_LINES:
+            return ""
+        if line.starts_with("Content-Length:") or line.lower().starts_with("content-length:"):
+            if has_content_length:
+                return ""
+            val parsed = lsp_parse_content_length_header(line)
+            if parsed <= 0 or parsed > MCPGDB_MAX_CONTENT_LENGTH:
+                return ""
+            content_length = parsed
+            has_content_length = true
+    if content_length <= 0 or content_length > MCPGDB_MAX_CONTENT_LENGTH:
         return ""
     _read_chars(content_length)
 
@@ -270,7 +299,9 @@ fn shell_quote(value: text) -> text:
     "'" + value.replace("'", "'\\''") + "'"
 
 fn shell_sleep(seconds: text):
-    process_run(shell_bin(), ["-c", "sleep " + seconds])
+    if not _is_safe_sleep_duration(seconds):
+        return
+    process_run("sleep", [seconds])
 
 fn shell_bin() -> text:
     if file_exists("/usr/bin/sh"):
@@ -279,10 +310,12 @@ fn shell_bin() -> text:
 
 fn find_binary(env_name: text, names: [text]) -> text:
     val env_value = env_get(env_name) ?? ""
-    if env_value != "":
+    if env_value != "" and not _has_control_byte(env_value):
         return env_value
     for name in names:
-        val (stdout, _stderr, code) = process_run(shell_bin(), ["-c", "which " + shell_quote(name) + " 2>/dev/null"])
+        if name == "" or name.starts_with("-") or _has_control_byte(name):
+            continue
+        val (stdout, _stderr, code) = process_run("which", [name])
         if code == 0 and stdout.trim() != "":
             return stdout.trim()
     ""

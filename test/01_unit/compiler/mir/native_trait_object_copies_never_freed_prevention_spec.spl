@@ -1,0 +1,185 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+"""
+Prevention spec for `native_trait_object_copies_never_freed_2026-12-23`.
+
+Verifies:
+1. MIR emits `rt_free` for non-escaping trait objects (`via`, `call_via_loop`,
+   `local_trait_loop`, `copy_trait_loop`).
+2. MIR omits `rt_free` when a trait object escapes (returned from a function,
+   pushed into a list, or downcast via `as OtherTrait`).
+3. Native execution under glibc `M_PERTURB=165` preserves:
+   - `test/fixtures/compiler/trait_containers/values.spl` (structs, classes,
+     dicts, fields, slices, remove, any/all, grow, optional)
+   - shared class instances coerced in a loop (`table[1] == 1` skips data free)
+   - outer struct coerced inside a loop (`m6_child_fresh_for_site` skips outer data free)
+   - trait downcast `a as Other` and escaping trait returns.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn lower_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+val TRAIT_PREV_FIXTURE = """
+trait Area:
+    fn area() -> i64
+
+trait Named:
+    fn tag() -> i64
+
+struct Sq:
+    s: i64
+
+class Re:
+    a: i64
+    b: i64
+
+unit Meter: i64
+
+impl Area for Sq:
+    fn area() -> i64: self.s * self.s
+
+impl Named for Sq:
+    fn tag() -> i64: self.s + 100
+
+impl Area for Re:
+    fn area() -> i64: self.a * self.b
+
+impl Area for Meter:
+    fn area() -> i64: self.value * 2
+
+fn via(r: Area) -> i64:
+    r.area()
+
+fn call_via_loop(n: i64) -> i64:
+    var acc = 0
+    for i in 0..n:
+        acc = acc + via(Sq(s: i))
+    acc
+
+fn local_trait_loop(n: i64) -> i64:
+    var acc = 0
+    for i in 0..n:
+        val t: Area = Sq(s: i)
+        acc = acc + t.area()
+    acc
+
+fn copy_trait_loop(a: Area, n: i64) -> i64:
+    var acc = 0
+    for i in 0..n:
+        val b: Area = a
+        acc = acc + b.area()
+    acc
+
+fn escape_return_trait(s: i64) -> Area:
+    val t: Area = Sq(s: s)
+    t
+
+fn escape_downcast(s: i64) -> i64:
+    val t: Area = Sq(s: s)
+    if val x = t as Named:
+        x.tag() + t.area()
+    else:
+        -1
+
+fn outer_struct_in_loop() -> i64:
+    val sq = Sq(s: 5)
+    var acc = 0
+    for i in 0..4:
+        val t: Area = sq
+        acc = acc + t.area()
+    acc + sq.s
+
+fn class_in_loop() -> i64:
+    val r = Re(a: 2, b: 3)
+    var acc = 0
+    for i in 0..4:
+        val t: Area = r
+        acc = acc + t.area()
+    r.a = 9
+    acc + r.area()
+
+fn unit_trait_copies() -> i64:
+    val m = Meter(value: 8)
+    var acc = 0
+    for i in 0..5:
+        val u1: Area = m
+        val u2: Area = u1
+        val u3: Area = Meter(value: 8)
+        acc = acc + u2.area() + u3.area()
+    acc + m.area()
+
+fn main() -> i64:
+    val a: Area = Sq(s: 3)
+    val esc = escape_return_trait(6)
+    print "{call_via_loop(4)} {local_trait_loop(4)} {copy_trait_loop(a, 3)} {esc.area()} {escape_downcast(7)} {outer_struct_in_loop()} {class_in_loop()} {unit_trait_copies()} {a.area()}"
+    0
+"""
+
+describe "native trait object copy reclaim prevention":
+    it "emits rt_free for non-escaping trait objects and omits it on return/downcast escapes":
+        val mir = lower_mir(TRAIT_PREV_FIXTURE)
+        expect(count_calls(mir, "via", "rt_free")).to_be_greater_than(0)
+        expect(count_calls(mir, "call_via_loop", "rt_free")).to_be_greater_than(0)
+        expect(count_calls(mir, "local_trait_loop", "rt_free")).to_be_greater_than(0)
+        expect(count_calls(mir, "copy_trait_loop", "rt_free")).to_be_greater_than(0)
+        expect(count_calls(mir, "escape_return_trait", "rt_free")).to_equal(0)
+        expect(count_calls(mir, "escape_downcast", "rt_free")).to_equal(0)
+
+    if host_os() == "linux":
+        it "preserves escaping returns, downcasts, outer structs, shared classes, scalar units (value 8), and values.spl under M_PERTURB=165":
+            val out = native_program_output(TRAIT_PREV_FIXTURE, "w4p_prev_trait_safe")
+            expect(out).to_equal("14 14 27 36 156 105 51 176 9\n")
+
+            val values_src = file_read("test/fixtures/compiler/trait_containers/values.spl")
+            val vout = native_program_output(values_src, "w4p_prev_trait_values")
+            expect(vout).to_contain("copy 9 9 100\n")
+            expect(vout).to_contain("class 15\n")
+            expect(vout).to_contain("grown 16 9\n")

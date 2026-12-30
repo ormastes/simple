@@ -1,0 +1,99 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/layout_readback.spl
+"""
+## Purpose and audience
+A CSS transition from style change to pixels without a browser session: detect
+it, hand it to the renderer, read the painted pixel. Readers: maintainers of
+the CSS animation clock.
+## Operator workflow
+bin/simple test test/01_unit/browser_engine/css_transition_render_spec.spl
+## Compatibility and limitations
+Uses the render call of `BrowserSession.render`. Red over white at opacity 1,
+0.8 and 0.6 leaves 0, 51 and 102 in the green channel. The negative control
+renders the same page and times with an empty transition list.
+"""
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{
+    CssTransitionState, layout_compute_dom_readback, layout_detect_transitions, layout_transition_overlays}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images}
+
+val TR_W: i32 = 64
+val TR_H: i32 = 48
+val TR_BOX_PIXEL: i64 = 10 * 64 + 10
+
+fn tr_page(opacity: text, transition: text) -> text:
+    "<!DOCTYPE html><html><head><style>html,body{{margin:0;background:#ffffff}} #b{{width:32px;height:32px;background-color:#ff0000;" + transition + "}}</style></head><body><div id=\"b\" style=\"opacity:" + opacity + "\"></div></body></html>"
+
+# The transitions the style change `before` -> `after` starts at time 0.
+fn tr_detect(before: text, after: text) -> [CssTransitionState]:
+    val old_res = layout_compute_dom_readback(html_tree_builder_build(before), before, TR_W, TR_H, 0, [], [], 0, 0, 0)
+    val new_res = layout_compute_dom_readback(html_tree_builder_build(after), after, TR_W, TR_H, 0, [], [], 0, 0, 0)
+    layout_detect_transitions(old_res.snapshots, new_res.snapshots, new_res.snapshot_index_by_node_id, [], 0)
+
+fn tr_frame(html: text, transitions: [CssTransitionState], time_ms: i64) -> [u32]:
+    val pixels = simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images(
+        html, TR_W, TR_H, "software", time_ms,
+        layout_transition_overlays(transitions, time_ms, time_ms), []).pixels
+    expect(pixels.len()).to_equal(TR_W * TR_H)
+    pixels
+
+fn tr_green(pixels: [u32]) -> i64:
+    if pixels.len().to_i64() <= TR_BOX_PIXEL:
+        return -1
+    ((pixels[TR_BOX_PIXEL] >> 8) & 255u32).to_i64()
+
+fn tr_differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var count: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            count = count + 1
+        i = i + 1
+    count
+
+describe "a CSS transition handed to the renderer":
+    it "paints the start, the middle and the end of an opacity transition":
+        val before = tr_page("1", "transition:opacity 200ms linear")
+        val after = tr_page("0.6", "transition:opacity 200ms linear")
+        val running = tr_detect(before, after)
+        expect(running.len()).to_equal(1)
+        expect(tr_green(tr_frame(after, running, 0))).to_equal(0)
+        expect(tr_green(tr_frame(after, running, 100))).to_equal(51)
+        expect(tr_green(tr_frame(after, running, 200))).to_equal(102)
+
+    it "negative control: the same page and times without transitions never change":
+        val after = tr_page("0.6", "transition:opacity 200ms linear")
+        val first = tr_frame(after, [], 0)
+        expect(tr_green(first)).to_equal(102)
+        expect(tr_differing(first, tr_frame(after, [], 100))).to_equal(0)
+        expect(tr_differing(first, tr_frame(after, [], 200))).to_equal(0)
+
+    it "detects no transition when the page declares none":
+        expect(tr_detect(tr_page("1", ""), tr_page("0.6", "")).len()).to_equal(0)
+
+    it "keeps fractional opacities and lengths exact":
+        step("0.25 to 0.75 and 0.5px to 10.5px, read every 50 ms of 200 ms")
+        val fade = tr_detect(
+            tr_page("0.25", "transition:opacity 200ms linear"), tr_page("0.75", "transition:opacity 200ms linear"))
+        expect(fade.len()).to_equal(1)
+        val grow = tr_detect(
+            tr_page("1;width:0.5px", "transition:width 200ms linear"), tr_page("1;width:10.5px", "transition:width 200ms linear"))
+        expect(grow.len()).to_equal(1)
+        var opacities: [text] = []
+        var widths: [text] = []
+        for ms in [0, 50, 100, 150, 200]:
+            opacities.push(fade[0].current_css_text(ms.to_i64()))
+            widths.push(grow[0].current_css_text(ms.to_i64()))
+        expect(opacities.join(" ")).to_equal("0.25 0.375 0.5 0.625 0.75")
+        expect(widths.join(" ")).to_equal("0.5px 3px 5.5px 8px 10.5px")
+
+    it "paints a fractional opacity the overlay wrote as text":
+        # Style keeps opacity in whole percent, so the painted steps are too.
+        val after = tr_page("0.6", "transition:opacity 200ms linear")
+        val running = tr_detect(tr_page("0.2", "transition:opacity 200ms linear"), after)
+        expect(tr_green(tr_frame(after, running, 0))).to_equal(204)
+        expect(tr_green(tr_frame(after, running, 100))).to_equal(153)

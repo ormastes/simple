@@ -10,15 +10,19 @@
 use common.text_advanced.{escape_json}
 use common.ui.access_cli_grammar.{AccessError}
 use std.nogc_sync_mut.io.tcp.{TcpStream, tcp_fd_set_read_timeout, tcp_fd_write_text, tcp_fd_read_line_or_empty, tcp_fd_read_text_or_empty, tcp_fd_close}
-use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
+use std.nogc_async_mut.io_runtime.{getpid, time_now_unix_micros}
+use std.nogc_sync_mut.ui_test.http.{ui_token_header_from_env}
 use app.io.cli_ops.{cli_get_args}
+use std.nogc_sync_mut.sffi.diag.{stdout_write as stdout_write_bytes}
 
-extern fn stdout_write(data: text)
+fn stdout_write(data: text):
+    _ = stdout_write_bytes(data.bytes())
 
 val LIVE_UI_SOURCE = "simple_ui"
 val LIVE_UI_DEFAULT_PORT: i32 = 3000
 val LIVE_UI_DEFAULT_TIMEOUT_MS: i64 = 2000
 val LIVE_UI_MAX_TIMEOUT_MS: i64 = 30000
+val LIVE_UI_MAX_RESPONSE_BYTES: i64 = 16777216
 # Phase-3 native lowering does not reliably retain writes to mutable
 # module-scalar text globals across function boundaries.  Keep the request
 # result in one array and replace the whole value after each state change;
@@ -177,9 +181,48 @@ fn _live_route(operation: text, args: [text]) -> Result<text, AccessError>:
     val revision = _live_value(args, "--revision")
     if canonical == "" or not canonical.contains("#"):
         return Err(AccessError.create("invalid_argument", "act requires --canonical surface#widget"))
-    if action == "" or revision == "":
-        return Err(AccessError.create("invalid_argument", "act requires --action and --revision"))
+    if action == "" or not _live_is_nonneg_digits(revision):
+        return Err(AccessError.create("invalid_argument", "act requires --action and a non-negative integer --revision"))
     Ok("/api/test/ui/act")
+
+fn _live_is_nonneg_digits(raw: text) -> bool:
+    val n = raw.byte_len()
+    if n == 0 or n > 19:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val ch = raw.slice(i, i + 1)
+        if ch < "0" or ch > "9":
+            return false
+        i = i + 1
+    true
+
+fn _live_parse_content_length(raw: text) -> i64:
+    val trimmed = raw.trim()
+    val n = trimmed.byte_len()
+    if n == 0 or n > 9:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val ch = trimmed.slice(i, i + 1)
+        if ch < "0" or ch > "9":
+            return -1
+        var digit: i64 = 0
+        if ch == "1": digit = 1
+        elif ch == "2": digit = 2
+        elif ch == "3": digit = 3
+        elif ch == "4": digit = 4
+        elif ch == "5": digit = 5
+        elif ch == "6": digit = 6
+        elif ch == "7": digit = 7
+        elif ch == "8": digit = 8
+        elif ch == "9": digit = 9
+        acc = acc * 10 + digit
+        i = i + 1
+    if acc > LIVE_UI_MAX_RESPONSE_BYTES:
+        return -1
+    acc
 
 fn _live_action_body(args: [text], request_id: text) -> text:
     "{\"surface_id\":\"" + escape_json(_live_value(args, "--surface")) +
@@ -202,8 +245,14 @@ fn _live_http(method: text, route: text, body: text, port: i32, timeout_ms: i64,
         tcp_fd_close(fd)
         _live_set_http_error("source_unavailable", "failed to configure live UI read timeout", "")
         return false
-    val content_headers = if method == "POST": "Content-Type: application/json\r\nContent-Length: " + body.len().to_text() + "\r\n" else: ""
-    val request = method + " " + route + " HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_text() + "\r\nAccept: " + accept + "\r\n" + content_headers + "Connection: close\r\n\r\n" + body
+    val content_headers = if method == "POST": "Content-Type: application/json\r\nContent-Length: " + body.byte_len().to_text() + "\r\n" else: ""
+    val token_header = ui_token_header_from_env()
+    if token_header.contains("\r") or token_header.contains("\n") or token_header.contains("\0"):
+        tcp_fd_close(fd)
+        _live_set_http_error("invalid_argument", "token header contains invalid control characters", "")
+        return false
+    val token_line = if token_header == "": "" else: token_header + "\r\n"
+    val request = method + " " + route + " HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_text() + "\r\nAccept: " + accept + "\r\n" + token_line + content_headers + "Connection: close\r\n\r\n" + body
     if not tcp_fd_write_text(fd, request):
         tcp_fd_close(fd)
         _live_set_http_error("source_unavailable", "failed to write live UI request", "")
@@ -214,21 +263,39 @@ fn _live_http(method: text, route: text, body: text, port: i32, timeout_ms: i64,
         _live_set_http_error("source_unavailable", "live UI service closed without a response", "")
         return false
     val status_code = _live_status_code(status_line)
-    var content_length = 0
-    while true:
+    var content_length: i64 = -1
+    var header_count: i64 = 0
+    while header_count < 128:
         val line = tcp_fd_read_line_or_empty(fd)
         if line == "" or line == "\r\n" or line == "\n": break
         val lower = line.to_lower()
+        if lower.starts_with("transfer-encoding:"):
+            tcp_fd_close(fd)
+            _live_set_http_error("invalid_response", "unsupported transfer-encoding in live UI response", "")
+            return false
         if lower.starts_with("content-length:"):
-            content_length = line.slice(line.index_of(":") + 1, line.byte_len()).trim().to_i32()
+            val colon = line.index_of(":")
+            val parsed_len = if colon >= 0: _live_parse_content_length(line.slice(colon + 1, line.byte_len())) else: -1
+            if content_length >= 0 or parsed_len < 0:
+                tcp_fd_close(fd)
+                _live_set_http_error("invalid_response", "invalid content-length in live UI response", "")
+                return false
+            content_length = parsed_len
+        header_count = header_count + 1
     var response_body = ""
     if content_length > 0:
-        response_body = tcp_fd_read_text_or_empty(fd, content_length)
-    else:
+        response_body = tcp_fd_read_text_or_empty(fd, content_length.to_i32())
+    elif content_length < 0:
         var body_parts: [text] = []
+        var body_bytes: i64 = 0
         loop:
             val body_line = tcp_fd_read_line_or_empty(fd)
             if body_line == "": break
+            body_bytes = body_bytes + body_line.byte_len()
+            if body_bytes > LIVE_UI_MAX_RESPONSE_BYTES:
+                tcp_fd_close(fd)
+                _live_set_http_error("invalid_response", "live UI response exceeded size limit", "")
+                return false
             body_parts = body_parts.push(body_line)
         response_body = body_parts.join("")
     tcp_fd_close(fd)
@@ -241,7 +308,7 @@ fn _live_http(method: text, route: text, body: text, port: i32, timeout_ms: i64,
 
 fn _live_status_code(status_line: text) -> i64:
     val parts = status_line.trim().split(" ")
-    if parts.len() < 2: return 0
+    if parts.len() < 2 or not _live_is_nonneg_digits(parts[1]): return 0
     parts[1].to_i64()
 
 fn _live_emit(operation: text, payload: text, request_id: text, returned: i64) -> i64:
@@ -280,7 +347,7 @@ fn _live_value(args: [text], name: text) -> text:
     var i = 0
     while i < args.len():
         if args[i] == name and i + 1 < args.len(): return args[i + 1]
-        if args[i].starts_with(name + "="): return args[i][name.len() + 1:]
+        if args[i].starts_with(name + "="): return args[i].slice(name.byte_len() + 1, args[i].byte_len())
         i = i + 1
     ""
 
@@ -309,7 +376,11 @@ fn _live_url_encode(value: text) -> text:
     out = out.replace("?", "%3F")
     out = out.replace("&", "%26")
     out = out.replace("=", "%3D")
-    out.replace("+", "%2B")
+    out = out.replace("+", "%2B")
+    out = out.replace("\r", "%0D")
+    out = out.replace("\n", "%0A")
+    out = out.replace("\0", "%00")
+    out
 
 fn _live_surface_from_canonical(canonical: text) -> text:
     val at = canonical.index_of("#")

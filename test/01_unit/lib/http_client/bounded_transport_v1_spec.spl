@@ -3,7 +3,7 @@ use std.spec
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1,
     bounded_http_ipv4_v1, bounded_http_bearer_valid_v1}
 use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_http_post_v1,
-    bounded_http_post_with_request_limit_v1}
+    bounded_http_post_with_request_limit_v1, bounded_hls_get_bytes}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1,
     bounded_http_response_length_v1, BOUNDED_HTTP_HEADER_LIMIT_V1}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
@@ -77,3 +77,17 @@ describe "strict bounded response framing":
         expect(reader.feed(oversized).unwrap_err()).to_equal("http_header_limit")
         var declared = BoundedHttpReadV1.create(2)
         expect(declared.feed(text_to_bytes_linear(bounded_fixture_head("3"))).is_err()).to_equal(true)
+
+describe "bounded HLS GET policy":
+    it "refuses non-HLS MIME types and invalid timeout or body bounds":
+        val target = bounded_http_target_v1("http://127.0.0.1:1/media/master.m3u8", "", true).unwrap()
+        expect(bounded_hls_get_bytes(target, "application/octet-stream", 500, 65536).unwrap_err()).to_equal("http_hls_media_refused")
+        expect(bounded_hls_get_bytes(target, "text/plain", 500, 65536).unwrap_err()).to_equal("http_hls_media_refused")
+        expect(bounded_hls_get_bytes(target, "application/vnd.apple.mpegurl", 0, 65536).unwrap_err()).to_equal("http_timeout_invalid")
+        expect(bounded_hls_get_bytes(target, "video/mp2t", 500, -1).unwrap_err()).to_equal("http_body_limit")
+
+    it "rejects non-loopback plaintext HLS targets before connecting":
+        expect(bounded_http_target_v1("http://example.com/media/master.m3u8", "", true).is_err()).to_equal(true)
+        val raw = bounded_http_target_v1("http://127.0.0.1:1/media/master.m3u8", "", true).unwrap()
+        expect(raw.tls).to_equal(false)
+        expect(bounded_hls_get_bytes(raw, "application/vnd.apple.mpegurl", 500, 65536).unwrap_err()).to_equal("http_connect_failed")

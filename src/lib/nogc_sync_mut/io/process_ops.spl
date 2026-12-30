@@ -1202,18 +1202,21 @@ pub fn _resolve_posix_tool(cmd: text, args: [text]) -> (text, [text]):
         return (cmd, args)
     val sh_norm = sh.replace("\\", "/")
     var git_root = ""
-    if sh_norm.ends_with("/usr/bin/sh.exe") or sh_norm.ends_with("/usr/bin/bash.exe"):
+    if sh_norm.ends_with("/usr/bin/bash.exe"):
+        git_root = sh_norm.substring(0, sh_norm.byte_len() - 17)
+    elif sh_norm.ends_with("/usr/bin/sh.exe"):
         git_root = sh_norm.substring(0, sh_norm.byte_len() - 15)
-    elif sh_norm.ends_with("/bin/sh.exe") or sh_norm.ends_with("/bin/bash.exe"):
-        git_root = sh_norm.substring(0, sh_norm.byte_len() - 10)
+    elif sh_norm.ends_with("/bin/bash.exe"):
+        git_root = sh_norm.substring(0, sh_norm.byte_len() - 13)
+    elif sh_norm.ends_with("/bin/sh.exe"):
+        git_root = sh_norm.substring(0, sh_norm.byte_len() - 11)
     if git_root != "":
         val candidate = "{git_root}/usr/bin/{name}.exe"
         if file_exists(candidate):
             return (candidate, args)
         if name == "sh" or name == "bash":
             return (sh, args)
-    var sh_args: [text] = ["-c", "{name} \"$@\""]
-    sh_args = sh_args.push("_")
+    var sh_args: [text] = ["-c", "cmd=\"$1\"; shift; \"$cmd\" \"$@\"", "_", name]
     for a in args:
         sh_args = sh_args.push(a)
     (sh, sh_args)
@@ -1239,6 +1242,9 @@ pub fn _resolve_posix_tool(cmd: text, args: [text]) -> (text, [text]):
 # thread-serialized -- the same contract the LSP server already relies on for
 # this exact variable (std/nogc_sync_mut/lsp/lsp_handlers.spl save/set/restore
 # around its subprocess hop).
+# The runner's SIMPLE_MCDC_MODE is scrubbed the same way: it is on by default,
+# and a native-build started by an example would build with probes. "off" stays:
+# it exists only with a waiver, which a nested runner must see.
 # ---------------------------------------------------------------------------
 
 pub val SIMPLE_TEST_CHILD_ENV_SCRUB_ENV: text = "SIMPLE_TEST_CHILD_ENV_SCRUB"
@@ -1246,10 +1252,11 @@ pub val SIMPLE_TEST_CHILD_ENV_SCRUB_ENV: text = "SIMPLE_TEST_CHILD_ENV_SCRUB"
 pub struct TestChildEnvScrubSave:
     exec_mode: text?
     runtime_mode: text?
+    mcdc_mode: text?
     marker: text?
 
 pub fn _test_child_env_scrub_empty_save() -> TestChildEnvScrubSave:
-    TestChildEnvScrubSave(exec_mode: None, runtime_mode: None, marker: None)
+    TestChildEnvScrubSave(exec_mode: None, runtime_mode: None, mcdc_mode: None, marker: None)
 
 pub fn _test_child_env_scrub_active() -> bool:
     (env_get(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV) ?? "") == "1"
@@ -1268,7 +1275,7 @@ pub fn _test_child_env_scrub_active() -> bool:
 pub val SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV: text = "SIMPLE_TEST_CHILD_ENV_EXPLICIT"
 
 fn _test_child_env_is_mode_pin(key: text) -> bool:
-    key == "SIMPLE_EXECUTION_MODE" or key == "SIMPLE_RUNTIME_MODE"
+    key == "SIMPLE_EXECUTION_MODE" or key == "SIMPLE_RUNTIME_MODE" or key == "SIMPLE_MCDC_MODE"
 
 fn _test_child_env_explicit_keys() -> [text]:
     val prefix = "{getpid()}:"
@@ -1337,6 +1344,7 @@ pub fn _test_child_env_scrub_take() -> TestChildEnvScrubSave:
     val saved = TestChildEnvScrubSave(
         exec_mode: env_get_nullable("SIMPLE_EXECUTION_MODE"),
         runtime_mode: env_get_nullable("SIMPLE_RUNTIME_MODE"),
+        mcdc_mode: env_get_nullable("SIMPLE_MCDC_MODE"),
         marker: env_get_nullable(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV))
     val explicit = _test_child_env_explicit_keys()
     val keep_exec = explicit.contains("SIMPLE_EXECUTION_MODE")
@@ -1345,6 +1353,8 @@ pub fn _test_child_env_scrub_take() -> TestChildEnvScrubSave:
         val _ = env_remove_process("SIMPLE_EXECUTION_MODE")
     if not keep_runtime:
         val _ = env_remove_process("SIMPLE_RUNTIME_MODE")
+    if not explicit.contains("SIMPLE_MCDC_MODE") and (saved.mcdc_mode ?? "") != "off":
+        val _ = env_remove_process("SIMPLE_MCDC_MODE")
     val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV)
     saved
 
@@ -1360,6 +1370,7 @@ pub fn _test_child_env_scrub_restore(saved: TestChildEnvScrubSave):
     # not record the restore as an explicit request; the marker returns last.
     _test_child_env_scrub_put_back("SIMPLE_EXECUTION_MODE", saved.exec_mode)
     _test_child_env_scrub_put_back("SIMPLE_RUNTIME_MODE", saved.runtime_mode)
+    _test_child_env_scrub_put_back("SIMPLE_MCDC_MODE", saved.mcdc_mode)
     _test_child_env_scrub_put_back(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, saved.marker)
 
 struct WindowsPosixPathSave:
@@ -2449,7 +2460,9 @@ pub fn process_run_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_
         return ("", "command not found: " + cmd, -1)
     var remaining_ms = timeout_ms
     if timeout_ms > 0:
-        val deadline = started + timeout_ms * 1000
+        val max_timeout_ms = (9223372036854775807 - started) / 1000
+        val clamped_ms = if timeout_ms > max_timeout_ms: max_timeout_ms else: timeout_ms
+        val deadline = started + clamped_ms * 1000
         if not proc_slot_acquire_until(deadline):
             return ("", "NOT_RUN: process admission deadline expired; no child launched", -1)
         remaining_ms = (deadline - time_now_micros()) / 1000
@@ -2489,7 +2502,7 @@ pub fn process_run_bounded_environment_v1(command: text, args: [text], environme
     if environment.len() > 65536: return Err("child environment entry bound exceeded")
     for (key, value) in environment:
         if not process_environment_key_valid_v1(key) or value.contains("\u{0}"): return Err("child environment contains an invalid name/value")
-        total = total + key.len() + value.len()
+        total = total + key.byte_len() + value.byte_len()
         if total > 4194304: return Err("child environment byte bound exceeded")
         flattened = flattened.push(key + "=" + value)
     proc_slot_acquire()
@@ -2529,10 +2542,10 @@ fn process_admitted_capture_v1(command: text, args: [text], environment: [text],
     if not host_path_is_absolute(command) or command.contains("\u{0}") or args.len() > 32768 or
             timeout_ms <= 0 or max_output_bytes <= 0 or max_output_bytes > 16777216 or expires_at_unix_ms <= 0:
         return Err("launch-admission-invalid-input-before-effect")
-    var size = command.len()
+    var size = command.byte_len()
     for arg in args:
-        if arg.contains("\u{0}") or arg.len() > 16777216: return Err("launch-admission-invalid-argument-before-effect")
-        size = size + arg.len()
+        if arg.contains("\u{0}") or arg.byte_len() > 16777216: return Err("launch-admission-invalid-argument-before-effect")
+        size = size + arg.byte_len()
         if size > 4194304: return Err("launch-admission-argument-byte-limit-before-effect")
     proc_slot_acquire()
     val sampled_micros = time_sample_unix_micros_or_failure()
@@ -2575,10 +2588,10 @@ pub fn process_run_bounded_observed_v1(command: text, args: [text], timeout_ms: 
     if not host_path_is_absolute(command) or command.contains("\u{0}") or args.len() > 32768 or
             timeout_ms <= 0 or max_output_bytes <= 0 or max_output_bytes > 16777216:
         return Err("observed-capture-invalid-input-before-effect")
-    var size = command.len()
+    var size = command.byte_len()
     for arg in args:
-        if arg.contains("\u{0}") or arg.len() > 16777216: return Err("observed-capture-invalid-argument-before-effect")
-        size = size + arg.len()
+        if arg.contains("\u{0}") or arg.byte_len() > 16777216: return Err("observed-capture-invalid-argument-before-effect")
+        size = size + arg.byte_len()
         if size > 4194304: return Err("observed-capture-argument-byte-limit-before-effect")
     proc_slot_acquire()
     val outcome = process_capture_observed_native_v1(host_path_native(command), args, timeout_ms, max_output_bytes)
@@ -2604,7 +2617,7 @@ pub fn process_run_bounded_environment_admitted_v1(command: text, args: [text], 
     for (key, value) in environment:
         if not process_environment_key_valid_v1(key) or value.contains("\u{0}"):
             return Err("launch-admission-invalid-environment-before-effect")
-        size = size + key.len() + value.len()
+        size = size + key.byte_len() + value.byte_len()
         if size > 4194304: return Err("launch-admission-environment-byte-limit-before-effect")
         flattened.push(key + "=" + value)
     process_admitted_capture_v1(command, args, flattened, 1, timeout_ms, max_output_bytes, expires_at_unix_ms)
@@ -3191,17 +3204,18 @@ pub fn process_run_timeout_unix(cmd: text, args: [text], timeout_ms: i64) -> (te
     val stdout_file = "{temp_dir}/simple_out_{pid_str}_{time_str}.txt"
     val stderr_file = "{temp_dir}/simple_err_{pid_str}_{time_str}.txt"
 
-    var command_parts: [text] = []
-    val cmd_escaped = cmd.replace("'", "'\\''")
-    command_parts.push("'{cmd_escaped}'")
+    # POSIX dash (/bin/sh on Debian/Ubuntu) rejects `exec --` with exit 127
+    # (`exec: --: not found`). Redirect stdout/stderr first, fail closed on
+    # empty, `-`, or `-*=*` (which POSIX `env --` would treat as `-i` or an
+    # env assignment), prefix relative `-*/*` paths with `./`, route other
+    # `-*` names via `exec env --` so bash/zsh `exec` cannot parse them as
+    # options, and exec normal commands directly with zero extra process hop.
+    var shell_args: [text] = ["-c", "out=\"$1\"; err=\"$2\"; shift 2; exec > \"$out\" 2> \"$err\"; case \"$1\" in \"\") exit 127 ;; -*/*) c=\"./$1\"; shift; exec \"$c\" \"$@\" ;; -|-*=*) exit 127 ;; -*) exec env -- \"$@\" ;; *) exec \"$@\" ;; esac", "_", stdout_file, stderr_file, cmd]
     for arg in args:
-        val arg_escaped = arg.replace("'", "'\\''")
-        command_parts.push("'{arg_escaped}'")
-    val command_line = command_parts.join(" ")
-    val redirected_cmd = "exec {command_line} > '{stdout_file}' 2> '{stderr_file}'"
+        shell_args.push(arg)
 
     proc_slot_acquire()
-    val pid = _process_spawn_async_raw("/bin/sh", ["-c", redirected_cmd])
+    val pid = _process_spawn_async_raw("/bin/sh", shell_args)
     val exit_code = if pid <= 0: -1 else: _process_wait_raw(pid, effective_timeout)
     val timed_out = pid > 0 and (exit_code == -2 or (exit_code == -1 and _process_is_running_raw(pid)))
     if timed_out:
@@ -3752,9 +3766,11 @@ pub fn shell_output_trimmed(command: text, default: text) -> text:
     val (stdout, _stderr, code) = _process_run_raw(shell_path, shell_args)
     proc_slot_release()
     if code == 0:
-        stdout.trim()
-    else:
-        default
+        val trimmed = stdout.trim()
+        if trimmed == "":
+            return default
+        return trimmed
+    default
 
 pub fn shell_lines(command: text) -> [text]:
     val (shell_path, shell_args) = _shell_command_args(command)
@@ -3914,11 +3930,15 @@ pub fn process_is_running(pid: i64) -> bool:
 
     Returns: true if running, false if exited or invalid pid
     """
+    if pid <= 0:
+        return false
     if pid >= WINDOWS_REDIRECTED_TOKEN_BASE:
         return windows_redirected_is_running(pid)
     if _session_owned(pid):
         return _process_session_is_running_raw(pid) == 1
-    _process_is_running_raw(pid)
+    if _process_is_running_raw(pid):
+        return true
+    _process_exists_raw(pid)
 
 pub fn process_kill(pid: i64) -> bool:
     """

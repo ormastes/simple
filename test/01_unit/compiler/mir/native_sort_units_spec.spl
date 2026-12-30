@@ -1,0 +1,94 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# Native LLVM reproducer & prevention spec for sort_of_units_leaves_the_order_unchanged_2026-12-25:
+# sort(), sorted(), min(), and max() on unit arrays order by the unit's
+# underlying field across i64, u64, f64, and text (including > 16 elements).
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val UNIT_I64_SRC = """unit Dist: i64
+
+fn main() -> i64:
+    var a = [Dist(value: 9), Dist(value: 4), Dist(value: 5)]
+    val b = a.sorted()
+    val lo = a.min()!
+    val hi = a.max()!
+    val orig0 = a[0] as i64
+    a.sort()
+    print "{orig0} {a[0] as i64}{a[1] as i64}{a[2] as i64} {b[0] as i64}{b[1] as i64}{b[2] as i64} {lo as i64} {hi as i64}"
+    0
+"""
+
+val UNIT_TEXT_SRC = """unit Label: text
+
+fn main() -> i64:
+    var ls = [Label(value: "c0"), Label(value: "a0"), Label(value: "b0")]
+    val qs = ls.sorted()
+    val lo = ls.min()!
+    val hi = ls.max()!
+    ls.sort()
+    print "{ls[0] as text},{ls[1] as text},{ls[2] as text} {qs[0] as text},{qs[1] as text},{qs[2] as text} {lo as text} {hi as text}"
+    0
+"""
+
+val UNIT_F64_SRC = """unit Temp: f64
+
+fn main() -> i64:
+    var ts = [Temp(value: 9.5), Temp(value: 4.0), Temp(value: 5.2)]
+    val qs = ts.sorted()
+    val lo = ts.min()!
+    val hi = ts.max()!
+    ts.sort()
+    val ok1 = (ts[0] as f64) < (ts[1] as f64) and (ts[1] as f64) < (ts[2] as f64)
+    val ok2 = (qs[0] as f64) < (qs[1] as f64) and (qs[1] as f64) < (qs[2] as f64)
+    val ok3 = (lo as f64) == 4.0 and (hi as f64) == 9.5
+    if ok1 and ok2 and ok3:
+        print "OK"
+    else:
+        print "BAD"
+    0
+"""
+
+val UNIT_U64_AND_LARGE_SRC = """unit Big: u64
+unit Dist: i64
+
+fn main() -> i64:
+    var us = [Big(value: 18446744073709551615u64), Big(value: 2u64), Big(value: 1u64)]
+    us.sort()
+    val u_ok = (us[0] as u64) == 1u64 and (us[1] as u64) == 2u64 and (us.min()! as u64) == 1u64
+    var ds: [Dist] = []
+    var i = 20
+    while i >= 1:
+        ds.push(Dist(value: i))
+        i = i - 1
+    ds.sort()
+    var l_ok = true
+    var k = 0
+    while k < ds.len():
+        if (ds[k] as i64) != k + 1:
+            l_ok = false
+        k = k + 1
+    var empty: [Dist] = []
+    empty.sort()
+    val e_ok = empty.len() == 0 and not empty.min().? and not empty.max().?
+    if u_ok and l_ok and e_ok:
+        print "OK"
+    else:
+        print "BAD"
+    0
+"""
+
+describe "native unit array sort/sorted/min/max":
+    if host_os() == "linux":
+        it "orders i64 units in sort(), sorted(), min(), and max()":
+            expect(native_program_output(UNIT_I64_SRC, "native_sort_units_i64")).to_equal("9 459 459 4 9\n")
+
+        it "orders text units in sort(), sorted(), min(), and max()":
+            expect(native_program_output(UNIT_TEXT_SRC, "native_sort_units_text")).to_equal("a0,b0,c0 a0,b0,c0 a0 c0\n")
+
+        it "orders f64 units in sort(), sorted(), min(), and max()":
+            expect(native_program_output(UNIT_F64_SRC, "native_sort_units_f64")).to_equal("OK\n")
+
+        it "orders u64 units unsigned, handles > 16 units, and keeps empty unit arrays safe":
+            expect(native_program_output(UNIT_U64_AND_LARGE_SRC, "native_sort_units_u64_large")).to_equal("OK\n")

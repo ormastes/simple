@@ -6,7 +6,7 @@
 > - `doc/05_design/nvfs_design_v2.md` — NVFS native driver; the POSIX shim sits above it.
 > - `doc/05_design/fs_driver_interface.md` — defines `DriverInstance::NvfsPosix`,
 >   `Capability::PosixCompat`, and `Extension::PosixCompat(PosixCompatExt)`.
-> - `doc/05_design/nvfs/svllm_requirements.md` §120 — svllm explicitly does NOT need POSIX
+> - `doc/05_design/os/nvfs/slang_requirements.md` §120 — slang explicitly does NOT need POSIX
 >   semantics and will not use this shim.
 
 ---

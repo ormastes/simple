@@ -1,0 +1,73 @@
+# Prevention spec for file_worker_direct_unit_pool_regression_spec_red_2026-12-25.
+# Pins:
+#   1. Canonical inventory files published via hir_shard_recovery_inventory
+#      (no trailing newline) drive drained short-circuiting without extra
+#      subprocess fallbacks.
+#   2. Malformed inventories containing an empty trailing row fail closed
+#      (never falsely report drained).
+#   3. native_build_main.spl retains both HIR child peak and per-slot PID
+#      subtree + cgroup RSS accounting.
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, file_exists, file_read, file_write}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_inventory}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_drained_path_v1}
+use app.cli.native_file_worker_direct_unit_v1.{
+    NativeFileUnitDirectInvokerV1,
+    native_file_unit_direct_ledger_drained_v1
+}
+
+class PrevFallbackCounter:
+    count: i64
+
+fn prev_root(tag: text) -> text:
+    val root = "build/test_tmp/direct_unit_prev_" + tag + "_" + getpid().to_text() + "_" + time_now_unix_micros().to_text()
+    expect(dir_create_all(root + "/hir")).to_equal(true)
+    expect(dir_create_all(root + "/mir")).to_equal(true)
+    root
+
+describe "file worker direct unit pool inventory and PID accounting prevention":
+    it "short-circuits drained canonical inventory and fails closed on trailing empty row":
+        val root = prev_root("canon")
+        val hir_q = root + "/hir"
+        val mir_q = root + "/mir"
+
+        expect(hir_shard_recovery_inventory(hir_q, "inv-key", ["a.spl"])).to_equal(true)
+        expect(native_file_unit_direct_ledger_drained_v1(hir_q)).to_equal(false)
+        expect(hir_shard_recovery_claim(hir_q, "0/1@0~h0", "a.spl", "k")).to_equal(1)
+        expect(native_file_unit_direct_ledger_drained_v1(hir_q)).to_equal(true)
+
+        val counter = PrevFallbackCounter(count: 0)
+        val invoker = NativeFileUnitDirectInvokerV1(
+            simple_bin: "unused",
+            args: ["--file-worker=0/1"],
+            spec: "0/1",
+            hir_queue: hir_q,
+            mir_queue: mir_q,
+            batch: 1,
+            mode: "auto",
+            single_round_closure: false,
+            subprocess_fallback: \h_own, m_own:
+                counter.count = counter.count + 1
+                0
+        )
+        expect(invoker.run_unit("0/1@0~h1", "0/1@0+fork-m1")).to_equal(0)
+        expect(counter.count).to_equal(0)
+        expect(file_exists(worker_unit_drained_path_v1(hir_q, "0/1@0~h1"))).to_equal(true)
+
+        # Malformed inventory with trailing newline must fail closed (not drained).
+        val bad_root = prev_root("trailing")
+        val bad_hir = bad_root + "/hir"
+        expect(file_write(bad_hir + "/inventory", "inv-key\na.spl\n")).to_equal(true)
+        expect(hir_shard_recovery_claim(bad_hir, "0/1@0~h0", "a.spl", "k")).to_equal(1)
+        expect(native_file_unit_direct_ledger_drained_v1(bad_hir)).to_equal(false)
+
+        val _rm1 = dir_remove_all(root)
+        val _rm2 = dir_remove_all(bad_root)
+
+    it "keeps HIR child peak and per-slot PID subtree RSS watchdog accounting in native_build_main":
+        val main_src = file_read("src/app/cli/native_build_main.spl")
+        expect(main_src).to_contain("native_build_live_children_peak_kib_v1(native_build_proc_children_v1(getpid()))")
+        expect(main_src).to_contain("native_build_proc_subtree_rss_kib_v1(slot_pid)")
+        expect(main_src).to_contain("shard_cgroup_used_kib_v1(pids)")

@@ -1,0 +1,150 @@
+"""
+## Purpose and audience
+Purpose: Regression and reproducer spec for fat32_directory_handle_after_rmdir_2026-12-24.
+Proves that an open FAT32 directory handle keeps its clusters until its last close
+so rmdir + mkdir/create never allows readdir on the old handle to list another directory.
+"""
+
+# @req: REQ-LIB-FAT32-DIR-HANDLE-RMDIR-001
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.fat32_core.{Fat32Core}
+use std.fs_driver.fat32_stub.{fat32_driver_new}
+use std.fs_driver.types.{DirHandle, FileHandle, MountOptions, OpenFlags, Path}
+
+val DH_FAT: i64 = 32
+val DH_DATA: i64 = 36
+val DH_SECTORS: i64 = 128
+
+var _dh_sectors: [[u8]] = []
+
+fn _dh_put(data: [u8], off: i64, value: i64) -> [u8]:
+    var out = data
+    for i in 0..4:
+        out[off + i] = ((value >> (i * 8)) & 0xFF).to_u8()
+    out
+
+class DhDevice:
+    id: i64
+
+impl BlockDevice for DhDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        Ok(_dh_sectors[lba.to_i64()])
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        _dh_sectors[lba.to_i64()] = data
+        Ok(true)
+
+    fn sector_size() -> u32:
+        512u32
+
+    me fn flush() -> Result<bool, text>:
+        Ok(true)
+
+fn _dh_format_disk():
+    var zero: [u8] = []
+    while zero.len() < 512:
+        zero.push(0u8)
+    _dh_sectors = []
+    while _dh_sectors.len() < DH_SECTORS:
+        _dh_sectors.push(zero)
+    var boot = zero
+    boot[12] = 2u8
+    boot[13] = 1u8
+    boot[14] = 32u8
+    boot[16] = 2u8
+    boot = _dh_put(_dh_put(_dh_put(boot, 32, DH_SECTORS), 36, 2), 44, 2)
+    boot[510] = 0x55u8
+    boot[511] = 0xAAu8
+    _dh_sectors[0] = boot
+    _dh_sectors[DH_FAT] = _dh_put(_dh_put(_dh_put(zero, 0, 0x0FFFFFF8), 4, 0x0FFFFFFF), 8, 0x0FFFFFFF)
+    _dh_sectors[DH_FAT + 2] = _dh_sectors[DH_FAT]
+
+describe "FAT32 directory handle after rmdir":
+    it "never lists another directory created after rmdir and frees clusters on last close":
+        _dh_format_disk()
+        var driver = fat32_driver_new("disk", DhDevice(id: 1))
+        expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+        val initial_free = driver.inner.count_free_clusters().unwrap()
+
+        expect(driver.mkdir(Path(raw: "/OLD"), 0o755u32).is_ok()).to_equal(true)
+        val dh = driver.opendir(Path(raw: "/OLD")).unwrap()
+
+        # Remove /OLD while dh is still open; its cluster must remain reserved.
+        expect(driver.rmdir(Path(raw: "/OLD")).is_ok()).to_equal(true)
+        val free_while_open = driver.inner.count_free_clusters().unwrap()
+        expect(free_while_open).to_equal(initial_free - 1u32)
+
+        # Creating a new directory and file must NOT reuse /OLD's cluster.
+        expect(driver.mkdir(Path(raw: "/OTHER"), 0o755u32).is_ok()).to_equal(true)
+        val fh = driver.open(Path(raw: "/OTHER/SECRET.TXT"), OpenFlags(bits: 64)).unwrap()
+        expect(driver.write(fh, 0, [65u8, 66u8, 67u8]).is_ok()).to_equal(true)
+        expect(driver.close(fh).is_ok()).to_equal(true)
+
+        # readdir on the old handle must still see the removed empty directory,
+        # never /OTHER's entries.
+        val old_entries = driver.readdir(dh).unwrap()
+        expect(old_entries.len()).to_equal(0)
+
+        # /OTHER itself still lists SECRET.TXT cleanly.
+        val other_dh = driver.opendir(Path(raw: "/OTHER")).unwrap()
+        val other_entries = driver.readdir(other_dh).unwrap()
+        expect(other_entries.len()).to_equal(1)
+        expect(other_entries[0].name).to_equal("secret.txt")
+        expect(driver.closedir(other_dh).is_ok()).to_equal(true)
+
+        # Closing the removed directory's handle releases its cluster and
+        # invalidates further readdir calls on the handle.
+        val free_before_close = driver.inner.count_free_clusters().unwrap()
+        expect(driver.closedir(dh).is_ok()).to_equal(true)
+        expect(driver.inner.count_free_clusters().unwrap()).to_equal(free_before_close + 1u32)
+        expect(driver.readdir(dh).is_err()).to_equal(true)
+
+    it "keeps removed directory clusters until the last of multiple open handles closes":
+        _dh_format_disk()
+        var driver = fat32_driver_new("disk", DhDevice(id: 1))
+        expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+        val initial_free = driver.inner.count_free_clusters().unwrap()
+
+        expect(driver.mkdir(Path(raw: "/D"), 0o755u32).is_ok()).to_equal(true)
+        val dh1 = driver.opendir(Path(raw: "/D")).unwrap()
+        val dh2 = driver.opendir(Path(raw: "/D")).unwrap()
+        expect(driver.rmdir(Path(raw: "/D")).is_ok()).to_equal(true)
+
+        expect(driver.close(FileHandle(id: dh1.id)).is_ok()).to_equal(true)
+        expect(driver.inner.count_free_clusters().unwrap()).to_equal(initial_free - 1u32)
+        expect(driver.readdir(dh2).unwrap().len()).to_equal(0)
+
+        expect(driver.close(FileHandle(id: dh2.id)).is_ok()).to_equal(true)
+        expect(driver.inner.count_free_clusters().unwrap()).to_equal(initial_free)
+        expect(driver.readdir(dh2).is_err()).to_equal(true)
+
+    it "works through Fat32Core open/readdir_handle/close and keeps root inode readdir compatible":
+        _dh_format_disk()
+        var core = Fat32Core.new(DhDevice(id: 1))
+        expect(core.mount().is_ok()).to_equal(true)
+        val initial_free = core.count_free_clusters().unwrap()
+
+        expect(core.mkdir("/A").is_ok()).to_equal(true)
+        val h = core.open("/A").unwrap()
+        expect(core.rmdir("/A").is_ok()).to_equal(true)
+        expect(core.mkdir("/B").is_ok()).to_equal(true)
+        val f = core.create_file("/B/X.TXT").unwrap()
+        expect(core.close(f).is_ok()).to_equal(true)
+
+        expect(core.readdir_handle(h).unwrap().len()).to_equal(0)
+        expect(core.close(h).is_ok()).to_equal(true)
+        expect(core.readdir_handle(h).is_err()).to_equal(true)
+        expect(core.unlink("/B/X.TXT").is_ok()).to_equal(true)
+        expect(core.rmdir("/B").is_ok()).to_equal(true)
+        expect(core.count_free_clusters().unwrap()).to_equal(initial_free)
+
+        # Legacy raw root inode id in FsFat32Driver.readdir stays supported.
+        var driver = fat32_driver_new("disk", DhDevice(id: 1))
+        expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+        val root_id = driver.root().unwrap().id
+        expect(driver.readdir(DirHandle(id: root_id)).is_ok()).to_equal(true)
+        # An unknown non-root handle id is refused.
+        expect(driver.readdir(DirHandle(id: 99u64)).is_err()).to_equal(true)

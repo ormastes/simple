@@ -20,6 +20,7 @@
 # - Buffering for small reads/writes
 
 use common.string_builder.{StringBuilder}
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
 
 # ============================================================================
 # ByteOrder - Endianness
@@ -45,7 +46,7 @@ impl ByteOrder:
         """
         # Most platforms are little-endian
         # SFFI function returns true if little-endian
-        if is_little_endian():
+        if _host_is_little_endian():
             ByteOrder.LittleEndian
         else:
             ByteOrder.BigEndian
@@ -55,7 +56,7 @@ impl ByteOrder:
         match self:
             case ByteOrder.LittleEndian: true
             case ByteOrder.BigEndian: false
-            case ByteOrder.Native: is_little_endian()
+            case ByteOrder.Native: _host_is_little_endian()
 
     me fn is_big_endian() -> bool:
         """Check if this byte order is big-endian."""
@@ -311,7 +312,7 @@ class BinaryReader:
         Returns:
             Some(bytes) if successful, nil if insufficient bytes
         """
-        if self.remaining() < count:
+        if count < 0 or self.remaining() < count:
             return None
 
         val bytes = self.buffer[self.position : self.position + count]
@@ -325,14 +326,20 @@ class BinaryReader:
             length: Number of bytes to read
 
         Returns:
-            Some(string) if successful, nil if insufficient bytes
+            Some(string) if successful, None if there are fewer bytes left or
+            they are not valid UTF-8. The position moves only on success, so
+            read_bytes can still take a refused run.
         """
-        val bytes = self.read_bytes(length)
-        match bytes:
-            Some(raw):
-                Some(bytes_to_string(raw))
-            None:
-                nil
+        if length < 0 or self.remaining() < length:
+            return None
+
+        # Validated first, as external_text.bytes_to_text_checked does; this module
+        # is below std.common.encoding and cannot import it.
+        val bytes = self.buffer[self.position : self.position + length]
+        if not utf8_bytes_valid(bytes):
+            return None
+        self.position = self.position + length
+        Some(bytes_to_text(bytes))
 
     me skip(count: usize) -> bool:
         """Skip specified number of bytes.
@@ -343,7 +350,7 @@ class BinaryReader:
         Returns:
             true if successful, false if insufficient bytes
         """
-        if self.remaining() < count:
+        if count < 0 or self.remaining() < count:
             return false
 
         self.position = self.position + count
@@ -358,7 +365,7 @@ class BinaryReader:
         Returns:
             true if successful, false if out of bounds
         """
-        if position > self.buffer.len():
+        if position < 0 or position > self.buffer.len():
             return false
 
         self.position = position
@@ -687,8 +694,11 @@ class BinaryBufferedWriter:
 # link reference (and a silent nil under interpretation). Every Simple target
 # architecture -- x86_64, aarch64 and riscv64, on windows/linux/macos/freebsd/
 # simpleos -- runs little-endian; a big-endian target must change this answer.
-fn is_little_endian() -> bool:
+fn _host_is_little_endian() -> bool:
     true
+
+fn is_little_endian() -> bool:
+    _host_is_little_endian()
 
 # Byte conversion (little-endian)
 fn bytes_to_u16_le(b0: u8, b1: u8) -> u16:
@@ -980,11 +990,15 @@ pub fn f32_to_bits(value: f32) -> u32:
 # native linker to fabricate an alias.  Freestanding array layouts differ by
 # provider; use the same typed-u8/raw-codepoint path proven by DBFS rather than
 # letting the C runtime reinterpret those layouts.
-fn bytes_to_string(bytes: [u8]) -> text:
+# It maps each byte to the character of that value (Latin-1), which is not UTF-8
+# decoding: use bytes_to_text_checked for text. The CAS readers need the total
+# byte-wise form because they feed it unverified object bytes.
+pub fn bytes_to_string(bytes: [u8]) -> text:
     var out = StringBuilder.new()
     var i: i64 = 0
-    while i < bytes.len() as i64:
-        out.push(bytes[i as i32].chr())
+    val n = bytes.len() as i64
+    while i < n:
+        out.push(bytes[i].chr())
         i = i + 1
     out.to_text()
 pub fn string_to_bytes(text: text) -> [u8]:

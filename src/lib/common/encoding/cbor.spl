@@ -118,7 +118,7 @@ fn _cb_payload_available(data: [u8], offset: i64, hdr_consumed: i64, blen: i64) 
     val payload_start = offset + hdr_consumed
     if payload_start < 0 or payload_start > data.len():
         return false
-    payload_start + blen <= data.len()
+    blen <= data.len() - payload_start
 
 # ============================================================================
 # Internal big-endian integer helpers
@@ -188,6 +188,8 @@ fn _cb_append(dest: [u8], src: [u8]) -> [u8]:
 # major_type must already be the high-3-bit value shifted left (e.g., 0x00, 0x20, 0x40 ...)
 
 fn _cb_head_len(n: i64) -> i64:
+    if n < 0:
+        return 0
     if n <= 23:
         return 1
     if n <= 255:
@@ -211,6 +213,8 @@ fn _cb_encode_head(major: i64, n: i64) -> [u8]:
       n in [65536, 2^32-1] → 5 bytes: major | 26, n (BE32)
       else                → 9 bytes: major | 27, n (BE64)
     """
+    if n < 0:
+        return []
     if n <= 23:
         return [_cb_mask8(major | n).to_u8()]
     if n <= 255:
@@ -266,7 +270,7 @@ fn cbor_encode_negint(n: i64) -> [u8]:
     if n >= 0:
         _cb_encode_head(0x20, 0)
     else:
-        _cb_encode_head(0x20, -1 - n)
+        _cb_encode_head(0x20, -(n + 1))
 
 fn cbor_encode_int(n: i64) -> [u8]:
     """Encode a signed integer as CBOR.
@@ -277,7 +281,7 @@ fn cbor_encode_int(n: i64) -> [u8]:
     if n >= 0:
         _cb_encode_head(0x00, n)
     else:
-        _cb_encode_head(0x20, -1 - n)
+        _cb_encode_head(0x20, -(n + 1))
 
 fn _cb_encode_prefixed(major: i64, data: [u8], dlen: i64) -> [u8]:
     val hdr_len = _cb_head_len(dlen)
@@ -321,11 +325,7 @@ fn cbor_encode_bytes(data: [u8]) -> [u8]:
     _cb_encode_prefixed(0x40, data, data.len())
 
 fn cbor_encode_text(s: text) -> [u8]:
-    """Encode a text string as CBOR major type 3 (tstr).
-
-    Uses ASCII encoding (ch.ord() per character). Full multi-byte UTF-8
-    codepoint encoding is deferred pending a unicode codepoint API.
-    """
+    """Encode a text string as CBOR major type 3 (tstr) as raw UTF-8 bytes."""
     val utf8_len = s.byte_len()
     val hdr_len = _cb_head_len(utf8_len)
     var result: [u8] = [0u8; hdr_len + utf8_len]
@@ -356,42 +356,7 @@ fn cbor_encode_text(s: text) -> [u8]:
         result[8] = _cb_mask8(utf8_len).to_u8()
     var i = 0
     while i < utf8_len:
-        val b = s.byte_at(i)
-        if b >= 128:
-            var body: [u8] = [0u8; utf8_len]
-            var k = 0
-            while k < i:
-                body[k] = result[hdr_len + k]
-                k = k + 1
-            var blen = i
-            var p = i
-            while p < utf8_len:
-                val b0 = s.byte_at(p)
-                if b0 < 0x80:
-                    body[blen] = b0.to_u8()
-                    blen = blen + 1
-                    p = p + 1
-                elif b0 < 0xE0 and p + 1 < utf8_len:
-                    val cp = ((b0 & 0x1F) << 6) | (s.byte_at(p + 1) & 0x3F)
-                    body[blen] = _cb_mask8(cp).to_u8()
-                    blen = blen + 1
-                    p = p + 2
-                elif b0 < 0xF0 and p + 2 < utf8_len:
-                    val cp = ((b0 & 0x0F) << 12) | ((s.byte_at(p + 1) & 0x3F) << 6) | (s.byte_at(p + 2) & 0x3F)
-                    body[blen] = _cb_mask8(cp).to_u8()
-                    blen = blen + 1
-                    p = p + 3
-                elif p + 3 < utf8_len:
-                    val cp = ((b0 & 0x07) << 18) | ((s.byte_at(p + 1) & 0x3F) << 12) | ((s.byte_at(p + 2) & 0x3F) << 6) | (s.byte_at(p + 3) & 0x3F)
-                    body[blen] = _cb_mask8(cp).to_u8()
-                    blen = blen + 1
-                    p = p + 4
-                else:
-                    body[blen] = _cb_mask8(b0).to_u8()
-                    blen = blen + 1
-                    p = p + 1
-            return _cb_encode_prefixed(0x60, body, blen)
-        result[hdr_len + i] = b.to_u8()
+        result[hdr_len + i] = _cb_mask8(s.byte_at(i)).to_u8()
         i = i + 1
     result
 
@@ -458,22 +423,23 @@ fn cbor_decode_type(data: [u8], offset: i64) -> list:
     val fb = _cb_read_u8(data, offset)
     val major = (fb >> 5) & 0x07
     val additional = fb & 0x1F
+    val rem = dlen - offset
     if additional <= 23:
         return [major, additional, additional, 1]
     if additional == 24:
-        if offset + 1 >= dlen:
+        if rem < 2:
             return [-1, -1, -1, 0]
         return [major, 24, _cb_read_u8(data, offset + 1), 2]
     if additional == 25:
-        if offset + 2 >= dlen:
+        if rem < 3:
             return [-1, -1, -1, 0]
         return [major, 25, _cb_decode_u16_be(data, offset + 1), 3]
     if additional == 26:
-        if offset + 4 >= dlen:
+        if rem < 5:
             return [-1, -1, -1, 0]
         return [major, 26, _cb_decode_u32_be(data, offset + 1), 5]
     if additional == 27:
-        if offset + 8 >= dlen:
+        if rem < 9:
             return [-1, -1, -1, 0]
         return [major, 27, _cb_decode_u64_be(data, offset + 1), 9]
     # unsupported additional info (28-31: reserved / indefinite)
@@ -491,7 +457,7 @@ fn cbor_decode_int(data: [u8], offset: i64) -> list:
     val major = r[0]
     val raw = r[2]
     val consumed = r[3]
-    if consumed == 0:
+    if consumed == 0 or raw < 0:  # an i64 cannot hold 2^63 or more
         return [-1, 0]
     if major == 0:
         return [raw, consumed]
@@ -542,31 +508,14 @@ fn cbor_decode_bytes(data: [u8], offset: i64) -> list:
 # entry point for structured CBOR data (arrays, maps, tagged values).
 
 fn _cb_decode_text_value(data: [u8], offset: i64, hdr_consumed: i64, blen: i64) -> text:
-    """Decode text payload bytes into a string."""
+    """Decode UTF-8 text payload bytes into a string."""
     if blen <= 0:
         return ""
     val payload_start = offset + hdr_consumed
     var out: [u8] = [0u8; blen]
     var i = 0
     while i < blen:
-        val b = _cb_read_u8(data, payload_start + i)
-        if b >= 128:
-            var utf8: [u8] = []
-            var k = 0
-            while k < i:
-                utf8.push(out[k])
-                k = k + 1
-            var p = i
-            while p < blen:
-                val bp = _cb_read_u8(data, payload_start + p)
-                if bp < 128:
-                    utf8.push(bp.to_u8())
-                else:
-                    utf8.push((0xC0 | (bp >> 6)).to_u8())
-                    utf8.push((0x80 | (bp & 0x3F)).to_u8())
-                p = p + 1
-            return bytes_to_text(utf8)
-        out[i] = b.to_u8()
+        out[i] = _cb_read_u8(data, payload_start + i).to_u8()
         i = i + 1
     bytes_to_text(out)
 
@@ -590,14 +539,29 @@ fn cbor_decode(data: [u8], offset: i64) -> (CborValue, i64):
     and tagged values.
 
     On error (e.g., truncated data), returns (CborValue.Null, offset) —
-    i.e., no progress is made.
+    i.e., no progress is made. More than 128 levels of arrays, maps and tags
+    are an error.
     """
+    _cb_decode_within(data, offset, 128)
+
+fn _cb_decode_within(data: [u8], offset: i64, levels: i64) -> (CborValue, i64):
     val r = cbor_decode_type(data, offset)
     val major = r[0]
     val raw_val = r[2]
     val hdr_consumed = r[3]
 
     if hdr_consumed == 0:
+        return (CborValue.Null, offset)
+    # An i64 cannot hold 2^63 or more. Major type 7 has the bits of a float.
+    if major != 7 and raw_val < 0:
+        return (CborValue.Null, offset)
+    if major >= 4 and major <= 6 and levels <= 0:
+        return (CborValue.Null, offset)
+    # Each array item needs at least 1 byte; each map entry needs at least 2 bytes.
+    val remaining = data.len() - (offset + hdr_consumed)
+    if major == 4 and raw_val > remaining:
+        return (CborValue.Null, offset)
+    if major == 5 and raw_val > remaining / 2:
         return (CborValue.Null, offset)
 
     # Major type 0: unsigned integer
@@ -630,7 +594,7 @@ fn cbor_decode(data: [u8], offset: i64) -> (CborValue, i64):
         var pos = offset + hdr_consumed
         var idx = 0
         while idx < count:
-            val item_result = cbor_decode(data, pos)
+            val item_result = _cb_decode_within(data, pos, levels - 1)
             val item_val = item_result.0
             val item_end = item_result.1
             if item_end == pos:
@@ -648,12 +612,12 @@ fn cbor_decode(data: [u8], offset: i64) -> (CborValue, i64):
         var pos = offset + hdr_consumed
         var idx = 0
         while idx < pair_count:
-            val key_result = cbor_decode(data, pos)
+            val key_result = _cb_decode_within(data, pos, levels - 1)
             val key_val = key_result.0
             val key_end = key_result.1
             if key_end == pos:
                 return (CborValue.Null, offset)
-            val val_result = cbor_decode(data, key_end)
+            val val_result = _cb_decode_within(data, key_end, levels - 1)
             val val_val = val_result.0
             val val_end = val_result.1
             if val_end == key_end:
@@ -666,7 +630,7 @@ fn cbor_decode(data: [u8], offset: i64) -> (CborValue, i64):
     # Major type 6: tag
     if major == 6:
         val tag_number = raw_val
-        val tagged_result = cbor_decode(data, offset + hdr_consumed)
+        val tagged_result = _cb_decode_within(data, offset + hdr_consumed, levels - 1)
         val tagged_val = tagged_result.0
         val tagged_end = tagged_result.1
         if tagged_end == offset + hdr_consumed:

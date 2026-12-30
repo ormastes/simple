@@ -1,0 +1,170 @@
+pub enum AvcNalLengthWidth:
+    OneByte
+    TwoBytes
+    FourBytes
+
+pub struct AvcSampleByteLimit:
+    value: i64
+
+pub struct AvcNalCountLimit:
+    value: i64
+
+pub struct AvcSampleBudget:
+    max_sample_bytes: AvcSampleByteLimit
+    max_nal_units: AvcNalCountLimit
+
+pub struct AvcSampleOffset:
+    value: i64
+
+pub struct AvcNalUnitType:
+    value: i64
+
+pub struct AvcNalReferencePriority:
+    value: i64
+
+pub struct AvcNalUnit:
+    start: AvcSampleOffset
+    end_exclusive: AvcSampleOffset
+    unit_type: AvcNalUnitType
+    reference_priority: AvcNalReferencePriority
+
+pub enum AvcInputError:
+    InvalidBudget
+    SampleByteLimitExceeded
+    NalCountLimitExceeded
+    TruncatedLengthPrefix
+    InvalidNalLength
+    ForbiddenHeaderBit
+    UnsupportedNalUnitType
+    InvalidEmulationPreventionByte
+    MissingEmulationPreventionByte
+    InvalidBitOffset
+    TruncatedGolombCode
+    GolombCodeTooWide
+
+pub fn avc_parse_length_prefixed_sample(
+    sample: [u8],
+    length_width: AvcNalLengthWidth,
+    budget: AvcSampleBudget
+) -> Result<[AvcNalUnit], AvcInputError>:
+    """Index AVC NAL units in an MP4 sample. Returned spans include the NAL header.
+
+    This validates framing and the byte header. Slice and parameter-set syntax
+    decoding belong to consumers of these spans.
+    """
+    val max_bytes = budget.max_sample_bytes.value
+    val max_nals = budget.max_nal_units.value
+    if max_bytes < 0 or max_nals < 0:
+        return Err(AvcInputError.InvalidBudget)
+    if sample.len() > max_bytes:
+        return Err(AvcInputError.SampleByteLimitExceeded)
+    val width = match length_width:
+        case AvcNalLengthWidth.OneByte: 1
+        case AvcNalLengthWidth.TwoBytes: 2
+        case AvcNalLengthWidth.FourBytes: 4
+    var units: [AvcNalUnit] = []
+    var cursor: i64 = 0
+    while cursor < sample.len():
+        if units.len() >= max_nals:
+            return Err(AvcInputError.NalCountLimitExceeded)
+        if width > sample.len() - cursor:
+            return Err(AvcInputError.TruncatedLengthPrefix)
+        var length: i64 = 0
+        var remaining = width
+        while remaining > 0:
+            length = (length << 8) | (sample[cursor] as i64)
+            cursor = cursor + 1
+            remaining = remaining - 1
+        if length == 0 or length > sample.len() - cursor:
+            return Err(AvcInputError.InvalidNalLength)
+        val header = sample[cursor] as i64
+        val unit_type = header & 31
+        if (header & 128) != 0:
+            return Err(AvcInputError.ForbiddenHeaderBit)
+        if unit_type == 0 or unit_type >= 24:
+            return Err(AvcInputError.UnsupportedNalUnitType)
+        val end = cursor + length
+        units.push(AvcNalUnit(
+            start: AvcSampleOffset(value: cursor),
+            end_exclusive: AvcSampleOffset(value: end),
+            unit_type: AvcNalUnitType(value: unit_type),
+            reference_priority: AvcNalReferencePriority(value: (header >> 5) & 3)
+        ))
+        cursor = end
+    Ok(units)
+
+pub fn avc_unescape_rbsp(ebsp: [u8], limit: AvcSampleByteLimit) -> Result<[u8], AvcInputError>:
+    """Remove emulation-prevention bytes from an AVC NAL payload after its header."""
+    if limit.value < 0:
+        return Err(AvcInputError.InvalidBudget)
+    if ebsp.len() > limit.value:
+        return Err(AvcInputError.SampleByteLimitExceeded)
+    var rbsp: [u8] = []
+    var zeros: i64 = 0
+    var cursor: i64 = 0
+    while cursor < ebsp.len():
+        val byte = ebsp[cursor]
+        if zeros == 2 and byte <= 3u8:
+            if byte != 3u8:
+                return Err(AvcInputError.MissingEmulationPreventionByte)
+            # A terminal marker can encode the trailing cabac_zero_word.
+            if ebsp.len() - cursor >= 2 and ebsp[cursor + 1] > 3u8:
+                return Err(AvcInputError.InvalidEmulationPreventionByte)
+            zeros = 0
+        else:
+            rbsp.push(byte)
+            if byte == 0u8:
+                zeros = zeros + 1
+            else:
+                zeros = 0
+        cursor = cursor + 1
+    Ok(rbsp)
+
+pub struct AvcRbspBitOffset:
+    value: i64
+
+pub struct AvcUnsignedGolombValue:
+    value: i64
+
+pub struct AvcUnsignedGolomb:
+    code: AvcUnsignedGolombValue
+    next_bit: AvcRbspBitOffset
+
+fn _avc_rbsp_bit(rbsp: [u8], offset: i64) -> Result<i64, AvcInputError>:
+    val byte_index = offset / 8
+    if byte_index >= rbsp.len():
+        return Err(AvcInputError.TruncatedGolombCode)
+    val shift = 7 - offset % 8
+    Ok(((rbsp[byte_index] as i64) >> shift) & 1)
+
+pub fn avc_read_unsigned_golomb(
+    rbsp: [u8],
+    start: AvcRbspBitOffset
+) -> Result<AvcUnsignedGolomb, AvcInputError>:
+    """Read a ue(v) code with at most 31 leading zero bits."""
+    val max_code_bits: i64 = 63
+    if start.value < 0 or start.value > 9223372036854775807 - max_code_bits:
+        return Err(AvcInputError.InvalidBitOffset)
+    var cursor = start.value
+    var leading_zeros: i64 = 0
+    var prefix_done = false
+    while not prefix_done:
+        val bit = _avc_rbsp_bit(rbsp, cursor)
+        if val Err(error) = bit:
+            return Err(error)
+        cursor = cursor + 1
+        prefix_done = bit.unwrap() == 1
+        if not prefix_done:
+            leading_zeros = leading_zeros + 1
+            if leading_zeros > 31:
+                return Err(AvcInputError.GolombCodeTooWide)
+    var code: i64 = 1
+    var remaining = leading_zeros
+    while remaining > 0:
+        val bit = _avc_rbsp_bit(rbsp, cursor)
+        if val Err(error) = bit:
+            return Err(error)
+        code = (code << 1) | bit.unwrap()
+        cursor = cursor + 1
+        remaining = remaining - 1
+    Ok(AvcUnsignedGolomb(code: AvcUnsignedGolombValue(value: code - 1), next_bit: AvcRbspBitOffset(value: cursor)))

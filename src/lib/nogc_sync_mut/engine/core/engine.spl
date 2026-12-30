@@ -27,7 +27,7 @@ use std.gc_async_mut.gpu.context.{Context}
 use std.nogc_sync_mut.engine.render.gpu_pipeline.{GpuRenderer2D}
 use std.nogc_sync_mut.engine.render.vector.{VectorRenderer}
 use std.nogc_sync_mut.engine.resource.manager.{ResourceManager}
-use std.nogc_sync_mut.io.window_ffi.{
+use std.nogc_sync_mut.io.window_sffi.{
     SdlEventLoop, Window,
     window_create_event_loop, window_create, window_destroy,
     window_destroy_event_loop
@@ -46,6 +46,15 @@ impl RendererMode:
         match self:
             Software: "Software"
             Gpu: "Gpu"
+
+val MAX_ENGINE2D_DIMENSION: i64 = 8192
+
+fn _clamp_engine2d_dimension(value: i64) -> i64:
+    if value <= 0:
+        return 1
+    if value > MAX_ENGINE2D_DIMENSION:
+        return MAX_ENGINE2D_DIMENSION
+    value
 
 # ============================================================================
 # Engine2D
@@ -106,9 +115,12 @@ impl Engine2D:
         Returns:
             A fully initialized Engine2D
         """
+        val safe_w = _clamp_engine2d_dimension(width)
+        val safe_h = _clamp_engine2d_dimension(height)
+
         # Create window system
         val event_loop = window_create_event_loop()
-        val window = window_create(event_loop, width, height, title)
+        val window = window_create(event_loop, safe_w, safe_h, title)
 
         # Create all subsystems
         val nodes = NodeStore.new()
@@ -116,9 +128,9 @@ impl Engine2D:
         val physics = PhysicsWorld2D.create(physics_config)
         val input = InputManager.create(event_loop.handle)
         val audio = AudioManager.create(audio_config)
-        val renderer = SoftwareRenderer.create(width, height)
+        val renderer = SoftwareRenderer.create(safe_w, safe_h)
         val gpu_ctx = Context.default()
-        val gpu_renderer = GpuRenderer2D.create(width, height)
+        val gpu_renderer = GpuRenderer2D.create(safe_w, safe_h)
         val resources = ResourceManager.create("assets")
         val vector = VectorRenderer.create()
 
@@ -206,9 +218,12 @@ impl Engine2D:
         Args:
             mode: RendererMode.Software or RendererMode.Gpu
         """
-        self.renderer_mode = mode
         if val RendererMode.Gpu = mode:
-            self.gpu_renderer.init_gpu(self.gpu_ctx, self.window_handle)
+            if not self.gpu_renderer.is_available():
+                if not self.gpu_renderer.init_gpu(self.gpu_ctx, self.window_handle):
+                    self.renderer_mode = RendererMode.Software
+                    return
+        self.renderer_mode = mode
 
     fn get_renderer_mode() -> RendererMode:
         """Get the current renderer mode."""
@@ -227,14 +242,20 @@ impl Engine2D:
         self.input.destroy()
         self.physics.destroy()
         self.audio.destroy()
+        val loop_handle = self.event_loop_handle
+        val win_handle = self.window_handle
+        self.window_handle = 0
+        self.event_loop_handle = 0
         val event_loop = SdlEventLoop(
-            handle: self.event_loop_handle,
-            is_valid: self.event_loop_handle != 0
+            handle: loop_handle,
+            is_valid: loop_handle != 0
         )
         val window = Window(
-            handle: self.window_handle,
+            handle: win_handle,
             event_loop: event_loop,
-            is_valid: self.window_handle != 0
+            is_valid: win_handle != 0
         )
-        window_destroy(window)
-        window_destroy_event_loop(event_loop)
+        if window.is_valid:
+            window_destroy(window)
+        if event_loop.is_valid:
+            window_destroy_event_loop(event_loop)

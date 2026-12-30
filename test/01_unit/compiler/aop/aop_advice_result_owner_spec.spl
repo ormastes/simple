@@ -1,0 +1,50 @@
+# @cover src/compiler/80.driver/driver_aop_advice_targets.spl
+# @req REQ-AOP-MIRINJ-003
+"""
+# Which advice makes the Result it returns
+
+A denied function returns the Err of the advice. When the advice writes every
+`Ok(..)` and `Err(..)` itself, the Err belongs to that call and is passed on.
+Any other advice may hand out an Err it keeps, so the function returns a new one.
+Row: `denied_result_of_stored_err_is_freed_by_caller_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.driver.driver_aop_advice_targets.{aop_advice_targets_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_aop_injection.{AopAdviceErrorV1}
+
+val OWNER_CASES = [
+    ("a written Err", "    Err(\"no\")\n", "text made"),
+    ("a branch for each result", "    if LIMIT > 3: Ok(1) else: Err(\"no\")\n", "text made"),
+    ("an early return", "    if LIMIT > 3:\n        return Err(\"no\")\n    Ok(1)\n", "text made"),
+    ("a stored Err", "    KEPT\n", "text kept"),
+    ("a stored Err in one branch", "    if LIMIT > 3:\n        return KEPT\n    Ok(1)\n", "text kept"),
+    ("a written Err with a stored text", "    Err(REASON)\n", "text made"),
+    ("a match with a stored Err in one arm", "    match LIMIT:\n        case 5: KEPT\n        case _: Err(\"no\")\n", "text kept"),
+    ("a match, which the check does not open", "    match LIMIT:\n        case 5: Ok(1)\n        case _: Err(\"no\")\n", "text kept"),
+    ("a loop with a stored early return", "    for i in 0..LIMIT:\n        if i > 3:\n            return KEPT\n    Err(\"no\")\n", "text kept"),
+    ("a local", "    val e: Result<i64, text> = Err(\"no\")\n    e\n", "text kept"),
+    ("the result of a call", "    helper()\n", "text kept"),
+    ("an Err passed on by ?", "    val v = helper()?\n    Ok(v)\n", "text kept")]
+
+fn owner_of(body: text) -> text:
+    val source = "val LIMIT = 5\nval REASON = \"why\"\nval KEPT: Result<i64, text> = Err(\"kept\")\n\nfn helper() -> Result<i64, text>: KEPT\n\nfn deny() -> Result<i64, text>:\n" + body + "\non pc\{ execution(* target(..)) \} use deny before priority 50\n"
+    var lowering = HirLowering.with_filename("m.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source, "m.spl", "m", Logger(level: 0)))
+    for error in lowering.errors:
+        return "hir: " + error.message
+    val found = aop_advice_targets_v1({"m": hir}, "m")
+    for name in found.error_types.keys():
+        val advice: AopAdviceErrorV1 = found.error_types[name]
+        return advice.error_type + (if advice.makes_result: " made" else: " kept")
+    "no advice"
+
+describe "The Result an advice returns":
+    for (name, body, wanted) in OWNER_CASES:
+        it "is made for the call or may be kept: {name}":
+            step("Read the advice function of a rule, compare the decision")
+            expect(owner_of(body)).to_equal(wanted)

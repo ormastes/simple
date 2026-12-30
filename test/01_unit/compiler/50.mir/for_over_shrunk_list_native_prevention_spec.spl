@@ -1,0 +1,108 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: `for x in r` snapshot semantics across pop/push/clear/rebind/field/types + zero-copy read-only loops
+
+Prevents regressions of `native_for_over_list_shrunk_in_body_reads_past_end_2026-12-25`
+covering `r = [...]`, `r.clear()`, `r.pop()`, `r.push(...)`, `r[i] = ...`, class field
+`self.items.clear()`, `[text]`, and `[f64]`, and verifies that read-only local loops
+elide the `rt_array_copy` snapshot.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV_SRC =
+    "class Bag:\n" +
+    "    items: [i64]\n" +
+    "fn sum_readonly(xs: [i64]) -> i64:\n" +
+    "    var total = 0\n" +
+    "    for x in xs:\n" +
+    "        total = total + x + xs.len()\n" +
+    "    total\n" +
+    "fn main() -> i64:\n" +
+    "    var r_pop = [1, 2, 3]\n" +
+    "    var out_pop: [i64] = []\n" +
+    "    for x in r_pop:\n" +
+    "        out_pop.push(x)\n" +
+    "        val _ = r_pop.pop()\n" +
+    "    var r_push = [1, 2, 3]\n" +
+    "    var out_push: [i64] = []\n" +
+    "    for x in r_push:\n" +
+    "        out_push.push(x)\n" +
+    "        r_push.push(x * 10)\n" +
+    "    var r_set = [1, 2, 3]\n" +
+    "    var out_set: [i64] = []\n" +
+    "    for x in r_set:\n" +
+    "        out_set.push(x)\n" +
+    "        r_set[2] = 99\n" +
+    "    var r_txt = [\"a\", \"b\", \"c\"]\n" +
+    "    var out_txt = \"\"\n" +
+    "    for s in r_txt:\n" +
+    "        out_txt = out_txt + s\n" +
+    "        r_txt.clear()\n" +
+    "    var r_f64 = [1.5, 2.5, 3.5]\n" +
+    "    var sum_f64 = 0.0\n" +
+    "    for f in r_f64:\n" +
+    "        sum_f64 = sum_f64 + f\n" +
+    "        r_f64 = [0.0]\n" +
+    "    val bag = Bag(items: [10, 20, 30])\n" +
+    "    var bag_sum = 0\n" +
+    "    for v in bag.items:\n" +
+    "        bag_sum = bag_sum + v\n" +
+    "        bag.items.clear()\n" +
+    "    print(\"pop \{out_pop[0]\} \{out_pop[1]\} \{out_pop[2]\} rem=\{r_pop.len()\}\")\n" +
+    "    print(\"push \{out_push[0]\} \{out_push[1]\} \{out_push[2]\} len=\{r_push.len()\}\")\n" +
+    "    print(\"set \{out_set[0]\} \{out_set[1]\} \{out_set[2]\} tail=\{r_set[2]\}\")\n" +
+    "    print(\"txt \{out_txt\} rem=\{r_txt.len()\}\")\n" +
+    "    print(\"f64 \{sum_f64\} rem=\{r_f64.len()\}\")\n" +
+    "    print(\"bag \{bag_sum\} rem=\{bag.items.len()\}\")\n" +
+    "    print(\"ro \{sum_readonly([1, 2, 3])\}\")\n" +
+    "    0\n"
+
+describe "for loop over mutated list prevention":
+    it "elides rt_array_copy for read-only local loops":
+        val ast = parse_full_frontend(PREV_SRC, "for_ro_mir.spl", "for_ro_mir", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("for_ro_mir.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        expect(mir_lowering.errors.len()).to_equal(0)
+        var ro_copies = 0
+        for func in mir.functions.values():
+            if not func.name.ends_with(".sum_readonly") and func.name != "sum_readonly":
+                continue
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(sym_name), _):
+                                    if sym_name == "rt_array_copy":
+                                        ro_copies = ro_copies + 1
+                                case _: ()
+                        case _: ()
+        expect(ro_copies).to_equal(0)
+
+    if host_os() != "linux":
+        skip("snapshots pop, push, set, clear, rebind, field, text, and f64 loops natively", "the link line uses Linux linker flags")
+    else:
+        it "snapshots pop, push, set, clear, rebind, field, text, and f64 loops natively":
+            val expected =
+                "pop 1 2 3 rem=0\n" +
+                "push 1 2 3 len=6\n" +
+                "set 1 2 3 tail=99\n" +
+                "txt abc rem=0\n" +
+                "f64 7.5 rem=1\n" +
+                "bag 60 rem=0\n" +
+                "ro 15\n"
+            expect(native_program_output(PREV_SRC, "c8_for_shrunk_list_prev")).to_equal(expected)

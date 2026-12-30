@@ -1,0 +1,186 @@
+# Purpose and audience: compiler engineers verifying Decision 34 error enforcement for `T?` into plain `T` places.
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/30.types/type_infer/inference_expr_calls.spl
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# @cover src/compiler/90.tools/lint/semantic_check.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: Decision 34 `T?` into plain `T` error enforcement (without SIMPLE_OPTION_CENSUS)
+
+Verifies `option_into_plain_place_accepted_silently_2026-12-24` under default builds
+(with `SIMPLE_OPTION_CENSUS=0`):
+- Rejects unguarded `T?` in bindings, module constants, named fields, array/repeat/dict/tuple
+  elements, record `push`, function arguments, positional and named method arguments, and
+  `if`/`match` branches with `error[E1003] [E-OPTION-INTO-PLAIN]`.
+- Fails closed in `collect_module_fn_value_receipt_v1`, `collect_module_typecheck_receipt_v1`
+  (Advisory & Deny, with zero duplicate errors under Deny), and `simple_semantic_check_source`.
+- Downgrades cleanly to a counted warning under `SIMPLE_BOOTSTRAP=1` until Stage-2/P4
+  bootstrap confirms zero closure hits.
+- Preserves zero false positives for guarded copies (`if pm.is_none(): return; val parsed = pm`),
+  diverging coalesce (`val s = st ?? return None`), `if val`, `??`, `.unwrap()`, presence guards,
+  and literal array repeats (`[0; 4]`, `[0.0; 4]`).
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:type_infer
+# @tag:option
+
+use std.spec.{describe, it, expect, before_each}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1, HirTypecheckReceiptV1}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use std.nogc_async_mut.io.env_ops.{env_set}
+
+val PREV_PRE =
+    "struct S:\n" +
+    "    v: i64\n\n" +
+    "struct P:\n" +
+    "    x: i64\n" +
+    "    t: text\n" +
+    "    s: S\n\n" +
+    "class C:\n" +
+    "    n: i64\n" +
+    "    me put(a: i64, b: text):\n" +
+    "        self.n = a\n\n" +
+    "enum K:\n" +
+    "    Opt(p: T)\n" +
+    "    Other\n\n" +
+    "struct T:\n" +
+    "    k: K\n\n" +
+    "fn g(a: i64) -> i64: a\n" +
+    "fn gt(a: text, b: S) -> i64: 1\n" +
+    "fn take_t(t: T) -> bool: true\n" +
+    "fn mk() -> i64?: Some(3)\n\n"
+
+fn prev_wrap(body: text) -> text:
+    PREV_PRE + "fn f(o: i64?, t: text?, s: S?, z: S, c: C, b: bool) -> i64:\n" + body + "\n"
+
+fn prev_lower(src: text) -> HirModule:
+    var lowering = HirLowering.with_filename("oip_prev.spl")
+    lowering.lower_module(parse_and_build_module(src, "oip_prev.spl"))
+
+fn prev_default(src: text) -> HirTypecheckReceiptV1:
+    collect_module_fn_value_receipt_v1("oip_prev", prev_lower(src))
+
+fn prev_advisory(src: text) -> HirTypecheckReceiptV1:
+    collect_module_typecheck_receipt_v1("oip_prev", prev_lower(src), TypecheckPassSeverity.Advisory)
+
+fn prev_deny(src: text) -> HirTypecheckReceiptV1:
+    collect_module_typecheck_receipt_v1("oip_prev", prev_lower(src), TypecheckPassSeverity.Deny)
+
+describe "Decision 34 E-OPTION-INTO-PLAIN default-build prevention":
+    before_each:
+        env_set("SIMPLE_OPTION_CENSUS", "0")
+        env_set("SIMPLE_BOOTSTRAP", "0")
+
+    it "rejects every plain place in default builds without SIMPLE_OPTION_CENSUS":
+        val cases = [
+            prev_wrap("    val n: i64 = o\n    n"),
+            prev_wrap("    val n: S = s\n    0"),
+            prev_wrap("    P(x: o, t: \"a\", s: z).x"),
+            prev_wrap("    val xs: [i64] = [o]\n    0"),
+            prev_wrap("    val xs: [S] = [s; 2]\n    0"),
+            prev_wrap("    val d: Dict<text, i64> = \{\"a\": o\}\n    0"),
+            prev_wrap("    val d: Dict<text, i64> = \{\"a\": 1, \"b\": o\}\n    0"),
+            prev_wrap("    val tup: (i64, i64) = (o, 1)\n    0"),
+            prev_wrap("    var ys = [z]\n    ys.push(s)\n    0"),
+            prev_wrap("    g(o)"),
+            prev_wrap("    c.put(o, \"a\")\n    0"),
+            prev_wrap("    c.put(a: o, b: \"a\")\n    0"),
+            prev_wrap("    return if b: o else: 3"),
+            prev_wrap("    if b: 3 else: o"),
+            prev_wrap("    val n: i64 = if b: o else: 3\n    n"),
+            prev_wrap("    return match b:\n        case true: o\n        case false: 3"),
+            PREV_PRE + "val N: i64 = mk()\nfn f() -> i64: N\n"
+        ]
+        for src in cases:
+            val r_def = prev_default(src)
+            expect(r_def.errors.len()).to_be_greater_than(0)
+            expect(r_def.errors[0]).to_contain("error[E1003] [E-OPTION-INTO-PLAIN]")
+            val r_adv = prev_advisory(src)
+            expect(r_adv.errors.len()).to_be_greater_than(0)
+            expect(r_adv.errors[0]).to_contain("error[E1003] [E-OPTION-INTO-PLAIN]")
+
+    it "does not duplicate errors under Deny or simple check, while catching method args":
+        val binding_src = prev_wrap("    val n: S = s\n    0")
+        expect(prev_deny(binding_src).errors.len()).to_equal(1)
+        val sc_bind = simple_semantic_check_source(binding_src, "oip_prev.spl")
+        expect(sc_bind.diagnostics.len()).to_equal(1)
+
+        val method_src = prev_wrap("    c.put(a: o, b: \"a\")\n    0")
+        val r_deny_m = prev_deny(method_src)
+        expect(r_deny_m.errors.len()).to_equal(1)
+        expect(r_deny_m.errors[0]).to_contain("error[E1003] [E-OPTION-INTO-PLAIN]")
+        val sc_m = simple_semantic_check_source(method_src, "oip_prev.spl")
+        expect(sc_m.diagnostics.len()).to_equal(1)
+        expect(sc_m.diagnostics[0]).to_contain("error[E1003]")
+
+    it "preserves narrowing across unannotated copies of guarded optionals":
+        val guarded_copy =
+            PREV_PRE +
+            "fn f(pm: T?) -> bool:\n" +
+            "    if pm.is_none():\n" +
+            "        return false\n" +
+            "    val parsed = pm\n" +
+            "    take_t(parsed)\n"
+        expect(prev_default(guarded_copy).errors).to_equal([])
+        expect(prev_advisory(guarded_copy).errors).to_equal([])
+        expect(prev_deny(guarded_copy).errors).to_equal([])
+
+        # An explicit `: T?` annotation still keeps the copy optional and rejects plain use.
+        val explicit_opt_copy =
+            PREV_PRE +
+            "fn f(pm: T?) -> bool:\n" +
+            "    if pm.is_none():\n" +
+            "        return false\n" +
+            "    val parsed: T? = pm\n" +
+            "    take_t(parsed)\n"
+        val r_exp = prev_default(explicit_opt_copy)
+        expect(r_exp.errors.len()).to_equal(1)
+        expect(r_exp.errors[0]).to_contain("error[E1003] [E-OPTION-INTO-PLAIN]")
+
+    it "unwraps diverging coalesce (`x ?? return None` / `x ?? return 0`) cleanly":
+        val coalesce_match =
+            PREV_PRE +
+            "fn f(st: T?) -> T?:\n" +
+            "    val subject = st ?? return None\n" +
+            "    val inner: T = match subject.k:\n" +
+            "        case K.Opt(p): p\n" +
+            "        case _: return None\n" +
+            "    Some(inner)\n"
+        val coalesce_diff_ret =
+            PREV_PRE +
+            "fn f(o: i64?) -> text:\n" +
+            "    val n: i64 = o ?? return \"none\"\n" +
+            "    if g(n) > 0: \"ok\" else: \"no\"\n"
+        expect(prev_default(coalesce_match).errors).to_equal([])
+        expect(prev_advisory(coalesce_match).errors).to_equal([])
+        expect(prev_default(coalesce_diff_ret).errors).to_equal([])
+        expect(prev_advisory(coalesce_diff_ret).errors).to_equal([])
+
+    it "keeps literal array repeats ([0; 4] for [u8], [0.0; 4] for [f32]) valid":
+        val repeat_ok =
+            PREV_PRE +
+            "fn f() -> i64:\n" +
+            "    val bytes: [u8] = [0; 4]\n" +
+            "    val floats: [f32] = [0.0; 4]\n" +
+            "    0\n"
+        expect(prev_default(repeat_ok).errors).to_equal([])
+        expect(prev_deny(repeat_ok).errors).to_equal([])
+
+    it "downgrades E-OPTION-INTO-PLAIN to a counted warning under SIMPLE_BOOTSTRAP=1":
+        val hir = prev_lower(prev_wrap("    g(o)"))
+        env_set("SIMPLE_BOOTSTRAP", "1")
+        val r_boot = collect_module_fn_value_receipt_v1("oip_prev", hir)
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        expect(r_boot.errors).to_equal([])
+        expect(r_boot.warnings.len()).to_equal(1)
+        expect(r_boot.warnings[0]).to_contain("error[E1003] [E-OPTION-INTO-PLAIN]")

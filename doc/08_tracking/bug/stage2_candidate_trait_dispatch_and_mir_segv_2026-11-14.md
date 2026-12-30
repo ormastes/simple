@@ -1,6 +1,7 @@
 # Stage-2 candidate regressions at b5d93e48cd8 (test-runner trait dispatch; CLI MIR SIGSEGV)
 
 Date: 2026-11-14
+**Status:** open
 Lane: work/release-1.0.0-mcp-local (MSVC), receipt-authorized full run (cycle 24d)
 Baseline comparison: 189dabae8e3 (cycle 24b) — HIR fully green, MIR reached 79%
 (1832/3148) before the 48 GiB ceiling; see
@@ -263,3 +264,11 @@ Fixes, in cost order:
 
 The whole-program route ALSO validated per-module MIR error isolation: one
 module (controller_dispatch_owner_v3) failed MIR and the row continued.
+
+## 2026-12-27 W11-F verification update (linux_x86_64, base `39a27eacf55`)
+
+- **Regression 1 (`AttrOwnerV1` trait dispatch object safety in `src/compiler/00.common/data/attribute_schema_v1.spl`):** verified **FIXED** on `release/1.0.0`:
+  - `test/01_unit/compiler/data/attribute_schema_v1_spec.spl`: **9/9 PASS**.
+  - `test/01_unit/compiler/mir/generic_trait_object_optional_slot_spec.spl`: **18/18 PASS** (including bootstrap HIR mode).
+- **Regression 2 (`compiler_cli_build` status 139 on Windows MSVC Stage 2):** per addendum 4 above, caused by Hyper-V dynamic-memory commit exhaustion (OOM: `SIGABRT` allocation failure in cycle 29), outside Linux host scope.
+- Kept **open** pending Windows MSVC pagefile/memory verification.

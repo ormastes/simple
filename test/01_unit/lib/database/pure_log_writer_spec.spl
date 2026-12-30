@@ -1,0 +1,396 @@
+# Rows written to the log of a database by PureLogWriterV1 are what the database
+# shows when it is opened; what a crash cuts short is dropped, other damage is not.
+use std.spec.*
+use std.database.pure_sql.{PureDatabase, PureLogWriterV1}
+use std.database.sql.types.{DbValue}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_append_text, file_delete, file_exists, getpid, shell, shell_output, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_lock, file_read, file_unlock}
+
+fn _new_path() -> text:
+    "/tmp/pure_log_writer_{getpid()}_{time_now_unix_micros()}.sdb"
+
+fn _remove(path: text):
+    shell("rm -f {path} {path}.wal* {path}.commit.lock")
+
+# The logs that were put aside.
+fn _kept(path: text) -> [text]:
+    shell_output("ls {path}.wal.of-*").split("\n").filter(\name: name != "")
+
+fn _row(key: text, value: text) -> [DbValue]:
+    [DbValue.Text(value: key), DbValue.Text(value: value)]
+
+# A folded database with a=1 and b=2.
+fn _made(path: text):
+    var db = PureDatabase.open_deferred(path).unwrap()
+    db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+    db.put("t", _row("a", "1")).unwrap()
+    db.put("t", _row("b", "2")).unwrap()
+    db.checkpoint().unwrap()
+
+# Every row as "key=value", in the order of the keys, or why it cannot be opened.
+fn _shown(path: text) -> text:
+    match PureDatabase.open_deferred(path):
+        case Ok(opened):
+            var db = opened
+            var out: [text] = []
+            for row in db.query("SELECT k, v FROM t ORDER BY k", []).unwrap():
+                out.push(row.values[0].to_text() + "=" + row.values[1].to_text())
+            out.join(" ")
+        case Err(_): "refused"
+
+# File modes do not bind root, so these cases would show nothing then. They are
+# not run and not counted.
+fn _not_as_root(name: text, block: fn()):
+    if shell_output("id -u").trim() == "0":
+        print "    it {name} ... not run (root)"
+    else:
+        it(name, block)
+
+describe "PureLogWriterV1":
+    it "puts, replaces and removes rows, and the database shows them when it is opened":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        expect(log.bytes()).to_equal(0)
+        log.commit([_row("c", "3|x\ny"), _row("a", "4")], [DbValue.Text(value: "b")]).unwrap()
+        log.commit([_row("a", "5")], [DbValue.Text(value: "never there")]).unwrap()
+        expect(_shown(path)).to_equal("a=5 c=3|x\ny")
+        # A second writer goes on where the first one stopped.
+        var next = PureLogWriterV1.open(path, "t", 0).unwrap()
+        expect(next.bytes()).to_equal(log.bytes())
+        next.commit([_row("d", "6")], []).unwrap()
+        expect(_shown(path)).to_equal("a=5 c=3|x\ny d=6")
+        _remove(path)
+
+    it "keeps the rows when the database folds the log, and then wants to be opened again":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.commit([_row("a", "7")], []).unwrap()
+        val before = file_read(path + ".wal")
+        PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+        expect(file_exists(path + ".wal")).to_equal(false)
+        expect(_shown(path)).to_equal("a=7 b=2")
+        expect(log.commit([_row("a", "8")], []).is_err()).to_equal(true)
+        expect(_shown(path)).to_equal("a=7 b=2")
+        # A crash after the new image and before the log goes: the image has it all.
+        PureLogWriterV1.open(path, "t", 0).unwrap().commit([_row("a", "9")], []).unwrap()
+        PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+        file_atomic_write(path + ".wal", before)
+        expect(_shown(path)).to_equal("a=9 b=2")
+        _remove(path)
+
+    it "goes on when it finds the log of another image, and keeps that log once":
+        # The power failed after the new image and before the old log was gone; or
+        # somebody put an older image back, and the log has changes it lacks.
+        val path = _new_path()
+        _made(path)
+        PureLogWriterV1.open(path, "t", 0).unwrap().commit([_row("a", "7")], []).unwrap()
+        val before = file_read(path + ".wal")
+        PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+        file_atomic_write(path + ".wal", before)
+        # The database alone neither reads it nor can remove it.
+        PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.commit([_row("c", "8")], []).unwrap()
+        log.commit([_row("d", "9")], []).unwrap()
+        expect(_shown(path)).to_equal("a=7 b=2 c=8 d=9")
+        val kept = _kept(path)
+        expect(kept.len()).to_equal(1)
+        expect(file_read(kept[0])).to_equal(before)
+        # The database does the same when it is the one that writes; a second log
+        # of the same image does not replace the first.
+        log.fold().unwrap()
+        file_atomic_write(path + ".wal", before)
+        var db = PureDatabase.open_deferred(path).unwrap()
+        db.put("t", _row("e", "10")).unwrap()
+        db.commit_wal().unwrap()
+        expect(_shown(path)).to_equal("a=7 b=2 c=8 d=9 e=10")
+        expect(_kept(path).len()).to_equal(2)
+        expect(PureLogWriterV1.open(path, "t", 0).is_ok()).to_equal(true)
+        _remove(path)
+
+    it "keeps the log of another image that an earlier version wrote":
+        val path = _new_path()
+        _made(path)
+        PureLogWriterV1.open(path, "t", 0).unwrap().commit([_row("a", "7")], []).unwrap()
+        val lines = file_read(path + ".wal").split("\n")
+        val before = "#puredb-wal-v1|" + lines[0].split("|")[1] + "\n" + lines[1] + "\n"
+        # Of its own image: the database renews the header.
+        file_atomic_write(path + ".wal", before)
+        expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+        PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+        expect(_shown(path)).to_equal("a=7 b=2")
+        expect(_kept(path).len()).to_equal(0)
+        # A crash between the new image and the end of the old log.
+        file_atomic_write(path + ".wal", before)
+        PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.commit([_row("c", "8")], []).unwrap()
+        expect(_shown(path)).to_equal("a=7 b=2 c=8")
+        expect(_kept(path).len()).to_equal(1)
+        expect(file_read(_kept(path)[0])).to_equal(before)
+        _remove(path)
+
+    it "loses nothing when the image is larger than one read of text":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        # Characters of two bytes, so that a part can end inside one.
+        val large = "x" + "\u{00e4}".repeat(524288)
+        for number in 0..17:
+            log.commit([_row("large{number}", large)], []).unwrap()
+        log.fold().unwrap()
+        expect(file_read(path)).to_equal("")
+        log.commit([_row("a", "after the fold")], []).unwrap()
+        var next = PureLogWriterV1.open(path, "t", 0).unwrap()
+        expect(next.bytes()).to_equal(log.bytes())
+        next.commit([_row("b", "after a start")], []).unwrap()
+        var db = PureDatabase.open_deferred(path).unwrap()
+        val found = db.query("SELECT v FROM t WHERE k = 'a' OR k = 'b' OR k = 'large16' ORDER BY k", []).unwrap()
+        expect(found[0].values[0].to_text()).to_equal("after the fold")
+        expect(found[1].values[0].to_text()).to_equal("after a start")
+        expect(found[2].values[0].to_text() == large).to_equal(true)
+        _remove(path)
+
+    it "loses nothing when the log is larger than one read of text":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        val large = "x" + "\u{00e4}".repeat(524288)
+        for number in 0..17:
+            log.commit([_row("large{number}", large)], []).unwrap()
+        log.commit([_row("a", "last")], []).unwrap()
+        var db = PureDatabase.open_deferred(path).unwrap()
+        expect(db.query("SELECT v FROM t WHERE k = 'a'", []).unwrap()[0].values[0].to_text()).to_equal("last")
+        _remove(path)
+
+    it "refuses what the database could not open again":
+        val path = _new_path()
+        _made(path)
+        var db = PureDatabase.open_deferred(path).unwrap()
+        db.exec("CREATE TABLE bare (k TEXT, v TEXT)", []).unwrap()
+        db.exec("CREATE TABLE late (v TEXT, k TEXT PRIMARY KEY)", []).unwrap()
+        db.checkpoint().unwrap()
+        for wrong in [("none", 0), ("bare", 0), ("t", 1), ("t", 2), ("late", 0)]:
+            expect("{wrong.0} {wrong.1} {PureLogWriterV1.open(path, wrong.0, wrong.1).is_err()}").to_equal("{wrong.0} {wrong.1} true")
+        expect(PureLogWriterV1.open(path, "late", 1).is_ok()).to_equal(true)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        expect(log.commit([_row("a", "3"), [DbValue.Text(value: "b")]], []).is_err()).to_equal(true)
+        expect(log.commit([[DbValue.Text(value: "b"), DbValue.Text(value: "4"), DbValue.Text(value: "5")]], []).is_err()).to_equal(true)
+        expect(log.commit([[DbValue.Null, DbValue.Text(value: "6")]], []).is_err()).to_equal(true)
+        expect(log.commit([], [DbValue.Null]).is_err()).to_equal(true)
+        expect(log.bytes()).to_equal(0)
+        log.commit([_row("a", "7")], []).unwrap()
+        expect(_shown(path)).to_equal("a=7 b=2")
+        _remove(path)
+
+    _not_as_root(
+        "refuses every further commit when it could not append to a log in use",
+        fn():
+            val path = _new_path()
+            _made(path)
+            var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+            log.commit([_row("a", "3")], []).unwrap()
+            shell("chmod 444 {path}.wal")
+            expect(log.commit([_row("a", "4")], []).is_err()).to_equal(true)
+            shell("chmod 644 {path}.wal")
+            expect(_shown(path)).to_equal("a=3 b=2")
+            # The system may have dropped what was not written; nothing goes behind it.
+            expect(log.commit([_row("b", "5")], []).unwrap_err().message()).to_contain("an earlier write to the log failed")
+            expect(_shown(path)).to_equal("a=3 b=2")
+            PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+            log = PureLogWriterV1.open(path, "t", 0).unwrap()
+            log.commit([_row("b", "5")], []).unwrap()
+            expect(_shown(path)).to_equal("a=3 b=5")
+            _remove(path)
+    )
+
+    it "goes on when the first line of a log could not be written":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        # No space, and nothing that can be synced.
+        for device in ["/dev/full", "/dev/null"]:
+            log.fold().unwrap()
+            shell("ln -s {device} {path}.wal")
+            expect("{device} {log.commit([_row("a", "6")], []).is_err()}").to_equal("{device} true")
+            log.commit([_row("a", device)], []).unwrap()
+            expect(_shown(path)).to_equal("a={device} b=2")
+        _remove(path)
+
+    it "goes on behind a line that was taken back":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.commit([_row("a", "3")], []).unwrap()
+        log.commit([_row("a", "4")], []).unwrap()
+        file_append_text(path + ".wal", "VOID\n")
+        expect(_shown(path)).to_equal("a=3 b=2")
+        PureLogWriterV1.open(path, "t", 0).unwrap().commit([_row("b", "5")], []).unwrap()
+        expect(_shown(path)).to_equal("a=3 b=5")
+        _remove(path)
+
+    _not_as_root(
+        "keeps the log when it cannot fold it, and goes on",
+        fn():
+            val place = _new_path() + ".d"
+            val path = place + "/t.sdb"
+            shell("mkdir {place}")
+            _made(path)
+            var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+            log.commit([_row("a", "3")], []).unwrap()
+            shell("chmod 444 {path}; chmod 555 {place}")
+            expect(log.fold().is_err()).to_equal(true)
+            log.commit([_row("b", "4")], []).unwrap()
+            shell("chmod 755 {place}; chmod 644 {path}")
+            expect(_shown(path)).to_equal("a=3 b=4")
+            log.fold().unwrap()
+            log.commit([_row("b", "5")], []).unwrap()
+            expect(_shown(path)).to_equal("a=3 b=5")
+            shell("rm -rf {place}")
+    )
+
+    _not_as_root(
+        "loses nothing when the image is new and the old log could not be removed",
+        fn():
+            # The image lies in a directory of its own; that of the log is read-only.
+            val place = _new_path() + ".d"
+            val path = place + "/log/t.sdb"
+            shell("mkdir -p {place}/log {place}/image; touch {place}/image/t.sdb")
+            _made(place + "/image/t.sdb.new")
+            shell("mv {place}/image/t.sdb.new {place}/image/t.sdb; ln -s ../image/t.sdb {path}")
+            var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+            log.commit([_row("a", "3")], []).unwrap()
+            shell("chmod 555 {place}/log")
+            val folded = log.fold()
+            expect(file_exists(path + ".wal")).to_equal(true)
+            # Written behind the old header it would be ignored at the next start.
+            expect(log.commit([_row("a", "4")], []).is_err()).to_equal(true)
+            expect(_shown(path)).to_equal("a=3 b=2")
+            shell("chmod 755 {place}/log")
+            log.commit([_row("a", "5")], []).unwrap()
+            log.commit([_row("b", "6")], []).unwrap()
+            expect(_shown(path)).to_equal("a=5 b=6")
+            shell("rm -rf {place}")
+    )
+
+    it "waits for the one that is writing before it reads":
+        val path = _new_path()
+        _made(path)
+        val lock = file_lock(path + ".commit.lock", 10)
+        expect(lock >= 0).to_equal(true)
+        expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+        file_unlock(lock)
+        expect(PureLogWriterV1.open(path, "t", 0).is_ok()).to_equal(true)
+        _remove(path)
+
+    _not_as_root(
+        "refuses a log that cannot be read instead of dropping it",
+        fn():
+            val path = _new_path()
+            _made(path)
+            PureLogWriterV1.open(path, "t", 0).unwrap().commit([_row("a", "3")], []).unwrap()
+            shell("chmod 000 {path}.wal")
+            expect(_shown(path)).to_equal("refused")
+            expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+            shell("chmod 644 {path}.wal")
+            expect(_shown(path)).to_equal("a=3 b=2")
+            _remove(path)
+    )
+
+    it "adds to a log in which an earlier version wrote a zero byte as it is":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.commit([_row("a", "x\0y")], []).unwrap()
+        val lines = file_read(path + ".wal").split("\n")
+        val payload = lines[1].split("|")[3].replace("%2500", "\0").replace("%00", "\0")
+        expect(payload.contains("\0")).to_equal(true)
+        val old = lines[0] + "\nTX|{payload.byte_len()}|" + sha256_text(payload) + "|" + payload + "\n"
+        expect(file_atomic_write(path + ".wal", old)).to_equal(true)
+        # As the last line, and then as an earlier one.
+        expect(_shown(path)).to_equal("a=x\0y b=2")
+        PureLogWriterV1.open(path, "t", 0).unwrap().commit([_row("b", "3")], []).unwrap()
+        expect(_shown(path)).to_equal("a=x\0y b=3")
+        PureLogWriterV1.open(path, "t", 0).unwrap().fold().unwrap()
+        expect(_shown(path)).to_equal("a=x\0y b=3")
+        _remove(path)
+
+    it "folds the log itself and goes on writing behind the new image":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.commit([_row("a", "20")], []).unwrap()
+        log.fold().unwrap()
+        expect(log.bytes()).to_equal(0)
+        expect(_shown(path)).to_equal("a=20 b=2")
+        log.commit([_row("b", "21")], []).unwrap()
+        log.commit([_row("c", "22")], []).unwrap()
+        expect(_shown(path)).to_equal("a=20 b=21 c=22")
+        log.fold().unwrap()
+        # Nothing to fold is no error.
+        log.fold().unwrap()
+        log.commit([_row("d", "23")], []).unwrap()
+        expect(_shown(path)).to_equal("a=20 b=21 c=22 d=23")
+        expect(PureLogWriterV1.open(path, "t", 0).unwrap().bytes()).to_equal(log.bytes())
+        _remove(path)
+
+    it "has one place to append: a database that was opened before a commit can neither fold nor write":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.commit([_row("a", "24")], []).unwrap()
+        var db = PureDatabase.open_deferred(path).unwrap()
+        log.commit([_row("b", "25")], []).unwrap()
+        expect(db.checkpoint().is_err()).to_equal(true)
+        db.put("t", _row("x", "lost")).unwrap()
+        expect(db.commit_wal().is_err()).to_equal(true)
+        log.commit([_row("c", "26")], []).unwrap()
+        expect(_shown(path)).to_equal("a=24 b=25 c=26")
+        # And the other way round: the database wrote, so the writer is refused.
+        PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+        expect(log.commit([_row("a", "27")], []).is_err()).to_equal(true)
+        expect(log.fold().is_err()).to_equal(true)
+        expect(_shown(path)).to_equal("a=24 b=25 c=26")
+        _remove(path)
+
+    it "loses nothing but the line that a crash cut short, wherever it was cut":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.commit([_row("a", "10")], []).unwrap()
+        val sound = file_read(path + ".wal")
+        log.commit([_row("b", "11")], []).unwrap()
+        val whole = file_read(path + ".wal")
+        for cut in [sound.byte_len() + 1, sound.byte_len() + 40, whole.byte_len() - 1]:
+            file_atomic_write(path + ".wal", whole.slice(0, cut))
+            expect(_shown(path)).to_equal("a=10 b=2")
+            # Appending behind the cut line would damage both.
+            expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+        _remove(path)
+
+    it "is refused as a whole when a line that was acknowledged is damaged":
+        val path = _new_path()
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.commit([_row("a", "12")], []).unwrap()
+        val sound = file_read(path + ".wal")
+        log.commit([_row("b", "13")], []).unwrap()
+        val whole = file_read(path + ".wal")
+        val rest = whole.slice(sound.byte_len(), whole.byte_len())
+        file_atomic_write(path + ".wal", sound.slice(0, sound.byte_len() - 3) + "??\n" + rest)
+        expect(_shown(path)).to_equal("refused")
+        _remove(path)
+
+    it "writes nothing when somebody else wrote to the log, and needs a database":
+        val path = _new_path()
+        expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+        _made(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        var other = PureLogWriterV1.open(path, "t", 0).unwrap()
+        other.commit([_row("a", "14")], []).unwrap()
+        expect(log.commit([_row("a", "15")], []).is_err()).to_equal(true)
+        expect(_shown(path)).to_equal("a=14 b=2")
+        _remove(path)

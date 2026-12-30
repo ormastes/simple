@@ -1,0 +1,147 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @tag: unit, compiler, mir, interpreter
+"""
+# Reproducer: `text as <int>` contract across pure-Simple MIR and HIR interpreter
+
+Reproducer spec for `text_cast_to_int_differs_by_lane_2026-12-25`:
+- Single Unicode scalar text (`"6"`, `"é"`, `"😀"`, `s[0]`, `s.char_at(0)`) casts to
+  its code point in the self-hosted HIR interpreter and narrows to target width.
+- Empty (`""`), multi-character digits (`"123"`), multi-character text (`"ab"`),
+  out-of-range `s.char_at(9)`, and erased/unannotated parameter `v as i32` reject
+  non-single-char text with a cast error (never silent 0 or decimal parse).
+- Pure-Simple MIR lowers erased `any as <int>` through `rt_any_cast_int_checked`
+  with exact signed/unsigned width codes (`i8=8`, `i16=16`, `i32=32`, `i64=64`,
+  `u8=-8`, `u16=-16`, `u32=-32`, `u64=-64`), never `rt_any_to_int`.
+- Pure-Simple MIR lowers typed `text as <int>` through `rt_string_char_count` +
+  `rt_panic` + `__simple_rt_string_char_code_at`, never `rt_string_to_int_lenient`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn interp_eval(src: text) -> text:
+    val parsed = parse_full_frontend(src, "text_cast_repro.spl", "text_cast_repro", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error: {parser_get_errors().join(" ")}"
+    var lowering = HirLowering.with_filename("text_cast_repro.spl")
+    val module = lowering.lower_parser_module_unstub(parsed, false)
+    for error in lowering.errors:
+        match error.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: return "hir error: {error.message}"
+    val empty_providers: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(module, empty_providers, empty_providers):
+        case Ok(BackendResult.Value(value)):
+            match value:
+                case Value.Int(n): "{n}"
+                case Value.Float(f): "{f}"
+                case Value.String(s): s
+                case Value.Bool(b): "{b}"
+                case _: "other:{value.type_name()}"
+        case Ok(_): "no value"
+        case Err(error): "error: " + error.message
+
+fn lower_mir_module(source: text) -> MirModule:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/tcast.spl", "app.tcast", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.tcast"] = ast
+    val sources = [SourceFile(path: "app/tcast.spl", content: source, module_name: "app.tcast")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.tcast", surfaces)
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    ml.lower_module(hir, [])
+
+fn count_helper_calls(mir: MirModule, target: text, helper: text) -> i64:
+    var count = 0
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == helper:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+fn count_checked_int_width(source: text, target: text, expected_code: i64) -> i64:
+    val mir = lower_mir_module(source)
+    var count = 0
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            var const_ints: Dict<i64, i64> = {}
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Const(dest, MirConstValue.Int(v), _):
+                            const_ints[dest.id] = v
+                        case MirInstKind.Call(_, callee, args):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_any_cast_int_checked" and args.len() == 2:
+                                        match args[1].kind:
+                                            case MirOperandKind.Const(MirConstValue.Int(v), _):
+                                                if v == expected_code:
+                                                    count = count + 1
+                                            case MirOperandKind.Copy(lid) | MirOperandKind.Move(lid):
+                                                if val v = const_ints.get(lid.id):
+                                                    if v == expected_code:
+                                                        count = count + 1
+                                            case _: ()
+                                case _: ()
+                        case _: ()
+    count
+
+describe "text as integer reproducer across pure-Simple interpreter and MIR":
+    it "decodes single-character ASCII and multi-byte UTF-8 scalars in HIR interpreter":
+        expect(interp_eval("fn main() -> i64:\n    val d: text = \"6\"\n    d as i64\n")).to_equal("54")
+        expect(interp_eval("fn main() -> i64:\n    val e: text = \"é\"\n    e as i64\n")).to_equal("233")
+        expect(interp_eval("fn main() -> i64:\n    val w: text = \"😀\"\n    (w as i32) as i64\n")).to_equal("128512")
+        expect(interp_eval("fn main() -> i64:\n    val s: text = \"ab\"\n    (s[0] as u64) as i64\n")).to_equal("97")
+        expect(interp_eval("fn main() -> i64:\n    val s: text = \"ab\"\n    (s.char_at(1) as u8) as i64\n")).to_equal("98")
+
+    it "rejects empty, digits, multi-char, erased, and past-end text in HIR interpreter":
+        expect(interp_eval("fn main() -> i64:\n    val s: text = \"\"\n    s as i64\n")).to_contain("cannot cast")
+        expect(interp_eval("fn main() -> i64:\n    val s: text = \"123\"\n    s as i64\n")).to_contain("cannot cast")
+        expect(interp_eval("fn main() -> i64:\n    val s: text = \"ab\"\n    (s as u8) as i64\n")).to_contain("cannot cast")
+        expect(interp_eval("fn erased(v) -> i32:\n    v as i32\nfn main() -> i64:\n    erased(\"ab\") as i64\n")).to_contain("cannot cast")
+        expect(interp_eval("fn main() -> i64:\n    val s: text = \"ab\"\n    s.char_at(9) as i64\n")).to_contain("cannot cast")
+
+    it "lowers erased any-to-int casts to rt_any_cast_int_checked with exact signed and unsigned width codes":
+        expect(count_checked_int_width("fn f(v) -> i8: v as i8\n", "f", 8)).to_equal(1)
+        expect(count_checked_int_width("fn f(v) -> i16: v as i16\n", "f", 16)).to_equal(1)
+        expect(count_checked_int_width("fn f(v) -> i32: v as i32\n", "f", 32)).to_equal(1)
+        expect(count_checked_int_width("fn f(v) -> i64: v as i64\n", "f", 64)).to_equal(1)
+        expect(count_checked_int_width("fn f(v) -> u8: v as u8\n", "f", -8)).to_equal(1)
+        expect(count_checked_int_width("fn f(v) -> u16: v as u16\n", "f", -16)).to_equal(1)
+        expect(count_checked_int_width("fn f(v) -> u32: v as u32\n", "f", -32)).to_equal(1)
+        expect(count_checked_int_width("fn f(v) -> u64: v as u64\n", "f", -64)).to_equal(1)
+        val mir = lower_mir_module("fn f(v) -> i64: v as i64\n")
+        expect(count_helper_calls(mir, "f", "rt_any_to_int")).to_equal(0)
+
+    it "lowers typed text-to-int casts through char-count check rather than lenient string parse":
+        val mir = lower_mir_module("fn f(s: text) -> i64: s as i64\n")
+        expect(count_helper_calls(mir, "f", "rt_string_char_count")).to_equal(1)
+        expect(count_helper_calls(mir, "f", "rt_panic")).to_equal(1)
+        expect(count_helper_calls(mir, "f", "__simple_rt_string_char_code_at")).to_equal(1)
+        expect(count_helper_calls(mir, "f", "rt_string_to_int_lenient")).to_equal(0)

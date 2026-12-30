@@ -1,0 +1,144 @@
+# @jit_spec_entry
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/simd.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/collections.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @cover src/compiler_rust/compiler/src/interpreter/expr.rs
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/fast_fn.rs
+# @cover src/compiler_rust/compiler/src/interpreter_method/special/objects.rs
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: static methods, named/mixed args, traits, fast_fn, concrete/any bool? sinks, imported bool? params, and non-bool slots
+
+Bug: seed_presence_test_of_false_or_zero_in_bool_slot_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use test.fixtures.compiler.seed_presence_bool_slot_import.opt_helper as oh
+
+trait BoolSink:
+    fn accept(flag: bool) -> bool
+
+class StaticAndInstance:
+    fn accept(flag: bool) -> bool:
+        flag
+
+    fn take_named(prefix: text, flag: bool) -> text:
+        "{prefix}:{flag}"
+
+    static fn check_static(flag: bool) -> bool:
+        flag
+
+    static fn check_named(tag: text, flag: bool) -> text:
+        "{tag}={flag}"
+
+    static fn check_mixed(tag: text, flag: bool, extra: i64) -> text:
+        "{tag}:{flag}:{extra}"
+
+impl BoolSink for StaticAndInstance:
+    fn accept(flag: bool) -> bool:
+        flag
+
+class OptSink:
+    fn accept(flag: bool?) -> text:
+        if val v = flag:
+            "{v}"
+        else:
+            "nil"
+
+fn free_named(tag: text, flag: bool) -> text:
+    "{tag}={flag}"
+
+fn take_bool_ret_bool(b: bool) -> bool:
+    b
+
+fn pass_to_trait(sink: BoolSink, f: bool?, z: i64?, n: bool?) -> text:
+    "{sink.accept(f.?)} {sink.accept(z.?)} {sink.accept(n.?)}"
+
+fn call_any_opt_sink(sink: any, f: bool?, n: bool?) -> text:
+    "{sink.accept(f.?)} {sink.accept(n.?)}"
+
+class MutableFlag:
+    flag: bool
+
+describe "seed presence test of false or zero in bool slots prevention":
+    it "evaluates .? as presence bool in static method calls (positional, named, mixed), named args, and fast_fn":
+        val f: bool? = false
+        val z: i64? = 0
+        val n: bool? = nil
+        val t: i64? = 3
+        expect(StaticAndInstance.check_static(f.?)).to_equal(true)
+        expect(StaticAndInstance.check_static(z.?)).to_equal(true)
+        expect(StaticAndInstance.check_static(n.?)).to_equal(false)
+        expect(StaticAndInstance.check_named(flag: f.?, tag: "f")).to_equal("f=true")
+        expect(StaticAndInstance.check_named(flag: z.?, tag: "z")).to_equal("z=true")
+        expect(StaticAndInstance.check_named(flag: n.?, tag: "n")).to_equal("n=false")
+        expect(StaticAndInstance.check_mixed(tag: "mx", f.?, 7)).to_equal("mx:true:7")
+        expect(StaticAndInstance.check_mixed(tag: "mn", n.?, 7)).to_equal("mn:false:7")
+        expect(free_named(flag: f.?, tag: "fn")).to_equal("fn=true")
+        expect(free_named(flag: z.?, tag: "zn")).to_equal("zn=true")
+        expect(free_named(flag: n.?, tag: "nn")).to_equal("nn=false")
+        expect(take_bool_ret_bool(f.?)).to_equal(true)
+        expect(take_bool_ret_bool(z.?)).to_equal(true)
+        expect(take_bool_ret_bool(n.?)).to_equal(false)
+        expect(take_bool_ret_bool(t.?)).to_equal(true)
+        val inst = StaticAndInstance()
+        expect(inst.take_named(flag: f.?, prefix: "m")).to_equal("m:true")
+        expect(inst.take_named(flag: z.?, prefix: "m")).to_equal("m:true")
+        expect(inst.take_named(flag: n.?, prefix: "m")).to_equal("m:false")
+
+    it "evaluates .? as presence bool through trait calls and var/field reassignments without corrupting OptSink or any receivers":
+        val f: bool? = false
+        val z: i64? = 0
+        val n: bool? = nil
+        val inst = StaticAndInstance()
+        expect(pass_to_trait(inst, f, z, n)).to_equal("true true false")
+
+        val os = OptSink()
+        expect(os.accept(f.?)).to_equal("false")
+        expect(os.accept(n.?)).to_equal("nil")
+        expect(call_any_opt_sink(os, f, n)).to_equal("false nil")
+
+        expect(oh.opt_flag(f.?)).to_equal("false")
+        expect(oh.opt_flag(n.?)).to_equal("nil")
+        expect(oh.req_flag(f.?)).to_equal("true")
+        expect(oh.req_flag(n.?)).to_equal("false")
+        expect(oh.mixed_flag(prefix: "q", f.?, n.?)).to_equal("q:true:nil")
+
+        var local_flag: bool = false
+        local_flag = f.?
+        expect(local_flag).to_equal(true)
+        local_flag = n.?
+        expect(local_flag).to_equal(false)
+        local_flag = z.?
+        expect(local_flag).to_equal(true)
+
+        var holder = MutableFlag(flag: false)
+        holder.flag = f.?
+        expect(holder.flag).to_equal(true)
+        holder.flag = n.?
+        expect(holder.flag).to_equal(false)
+        holder.flag = z.?
+        expect(holder.flag).to_equal(true)
+
+    it "keeps non-bool slots, conditions, and logical combinators regression-free":
+        val f: bool? = false
+        val z: i64? = 0
+        val n: bool? = nil
+        val untyped_f = f.?
+        val untyped_z = z.?
+        val untyped_n = n.?
+        val out_f = if val v = untyped_f: "{v}" else: "nil"
+        val out_z = if val v = untyped_z: "{v}" else: "nil"
+        val out_n = if val v = untyped_n: "{v}" else: "nil"
+        expect(out_f).to_equal("false")
+        expect(out_z).to_equal("0")
+        expect(out_n).to_equal("nil")
+        expect(if f.?: true else: false).to_equal(true)
+        expect(if z.?: true else: false).to_equal(true)
+        expect(if n.?: true else: false).to_equal(false)
+        expect(not f.?).to_equal(false)
+        expect(not n.?).to_equal(true)
+        expect(f.? and z.?).to_equal(true)
+        expect(f.? and n.?).to_equal(false)

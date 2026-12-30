@@ -1,5 +1,7 @@
 # Native Result Ok record loses array field type after try
 
+Status: closed. (2026-12-22, Wave 3 Lane 4 — `rc.78` ARM64 Cranelift native ELF `b05_b2.spl` `PASS resultrecord` + `result_ok_record_with_array_spec.spl` 2/2 + `result_ok_record_err_prevention_spec.spl` 2/2; zero `@workaround` markers in `native_group_provisional_runtime.spl`.)
+
 Provisional bug ID: `native-result-ok-record-inference-20261018`. Qualified
 bug DB reconciliation is pending a working full CLI.
 

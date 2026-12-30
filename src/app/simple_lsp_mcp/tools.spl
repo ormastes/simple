@@ -18,7 +18,7 @@ use .lsp_query_inproc.{lsp_query_inproc_dispatch_v1, lsp_query_inproc_command_te
 use .lsp_diagnostics_structured_v1.{lsp_collect_structured_diagnostics_v1, lsp_make_structured_tool_response_v1}
 use .lsp_perf_agent_ops_v1.{lsp_handle_perf_agent_tool_call_v1}
 use compiler.common.cache_contract.virtual_source_read_registry_v1.{VirtualSourceRegistrationStatusV1, lsp_virtual_source_read_registered_v1}
-use std.nogc_sync_mut.sffi.transient.{transient_promote}
+use std.nogc_async_mut.sffi.transient.{transient_promote}
 
 use std.common.encoding.external_text.{bytes_to_text_checked}
 
@@ -59,7 +59,27 @@ fn run_query_command(args: [text]) -> text:
             return run_command_text(executable, args)
     run_command_text(find_simple_binary(), args)
 
+fn _lsp_is_safe_cli_value(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
+fn _lsp_is_safe_positional_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n == 0:
+        return false
+    if (path.byte_at(0) as i64) == 45:
+        return false
+    _lsp_is_safe_cli_value(path)
+
 fn run_lsp_query(subcmd: text, file: text, line0: i64, char0: i64) -> text:
+    if not _lsp_is_safe_positional_path(file):
+        return "command failed with exit code 1: invalid file path"
     # In-process first (L9 gate G1): a readable workspace file needs no `simple`
     # child — the adapter calls the same engine cores the one-shot wraps. The
     # bounded command owner remains the fallback for declines (unsupported
@@ -70,10 +90,14 @@ fn run_lsp_query(subcmd: text, file: text, line0: i64, char0: i64) -> text:
     run_query_command([lsp_query_path(), subcmd, file, str(line0 + 1), str(char0 + 1)])
 
 fn run_visibility_query(subcmd: text, file: text, line0: i64, char0: i64) -> text:
+    if not _lsp_is_safe_positional_path(file):
+        return "command failed with exit code 1: invalid file path"
     run_query_command([query_visibility_path(), subcmd, file, str(line0 + 1), str(char0 + 1)])
 
 # hover with an explicit requester location (`path[:line]`); "" = no requester.
 fn run_visibility_hover(file: text, line0: i64, char0: i64, requester: text) -> text:
+    if not _lsp_is_safe_positional_path(file) or not _lsp_is_safe_cli_value(requester):
+        return "command failed with exit code 1: invalid file path"
     run_query_command([query_visibility_path(), "hover", file, str(line0 + 1), str(char0 + 1), "--requester", requester])
 
 fn run_lsp_symbols(file: text) -> text:
@@ -95,16 +119,24 @@ fn run_visibility_symbols(file: text, requester: text, visibility: text, feature
 # layer across features) or by query; same reveal levels and hidden summary.
 fn run_visibility_workspace_symbols(query: text, visibility: text, feature: text, layer: text, root: text) -> text:
     val base = if root == "": "src" else: root
+    if not _lsp_is_safe_positional_path(base) or not _lsp_is_safe_cli_value(query) or not _lsp_is_safe_cli_value(visibility) or not _lsp_is_safe_cli_value(feature) or not _lsp_is_safe_cli_value(layer):
+        return "command failed with exit code 1: invalid workspace symbols argument"
     run_query_command([query_visibility_path(), "workspace-symbols", "--query", query, "--visibility", visibility, "--feature", feature, "--layer", layer, "--root", base])
 
 # Two-set view (layerPublic / featurePublic) for a requester location.
 fn run_visibility_sets(file: text, requester: text, source: text) -> text:
+    if (file != "" and not _lsp_is_safe_positional_path(file)) or not _lsp_is_safe_cli_value(requester) or not _lsp_is_safe_cli_value(source):
+        return "command failed with exit code 1: invalid visibility argument"
     run_query_command([query_visibility_path(), "visibility", file, "--requester", requester, "--requester-source", source])
 
 fn run_saml_analyze(file: text, spec_dir: text) -> text:
+    if not _lsp_is_safe_positional_path(file):
+        return "command failed with exit code 1: invalid file path"
     # An explicit spec directory enables external coverage analysis.
     if spec_dir.trim() == "":
         return run_query_command([saml_cli_path(), "analyze", file])
+    if not _lsp_is_safe_positional_path(spec_dir):
+        return "command failed with exit code 1: invalid spec_dir path"
     run_query_command([saml_cli_path(), "analyze", file, "--specs", spec_dir])
 
 fn run_lsp_diagnostics(file: text) -> text:
@@ -120,6 +152,8 @@ fn run_lsp_diagnostics(file: text) -> text:
     val enabled = env_get("SIMPLE_LSP_ENABLE_DIAGNOSTICS") ?? ""
     if enabled != "1":
         return "diagnostics unavailable in source mode (process_run deadlocks on the `simple check` subcommand spawn). Run `simple check " + file + "` directly, or set SIMPLE_LSP_ENABLE_DIAGNOSTICS=1 on a working native build."
+    if not _lsp_is_safe_positional_path(file):
+        return "command failed with exit code 1: invalid file path"
     # `simple check` may spawn a delegate. The bounded owner terminates the
     # process tree on timeout and caps captured output, including descendants.
     val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), ["check", file], 10000, LSP_COMMAND_OUTPUT_CAPTURE_BYTES)
@@ -312,12 +346,14 @@ fn arg_int_field(args: text, key: text) -> i64:
     var i = start
     if (args.byte_at(i) as i64) == 34:
         i = i + 1
-    var result = 0
+    var result: i64 = 0
     var seen = false
     while i < args_n:
         val d = _digit_byte_val(args.byte_at(i) as i64)
         if d < 0:
             break
+        if result > 922337203685477580 or (result == 922337203685477580 and d > 7):
+            return -1
         result = result * 10 + d
         seen = true
         i = i + 1
@@ -326,13 +362,15 @@ fn arg_int_field(args: text, key: text) -> i64:
     result
 
 fn parse_nonnegative_int_or_minus_one(value: text) -> i64:
-    var result = 0
+    var result: i64 = 0
     var seen = false
     val n = value.byte_len()
     var i = 0
     while i < n:
         val d = _digit_byte_val(value.byte_at(i) as i64)
         if d < 0:
+            return -1
+        if result > 922337203685477580 or (result == 922337203685477580 and d > 7):
             return -1
         result = result * 10 + d
         seen = true

@@ -43,15 +43,17 @@ use common.window_protocol.geometry.{Size}
 use nogc_sync_mut.ui.session.{UISession}
 use os.compositor.host_compositor_entry.{HostCompositor}
 use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
-use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
-use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use os.compositor.wm_theme_bootstrap.{wm_theme_install_default}
+use common.ui.window_scene.{shared_wm_content_insets}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme, wm_theme_chrome_present, wm_theme_chrome_unchecked}
+use common.ui.wm_theme_chrome_layout.{wm_theme_corner_inside}
 use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
 use std.gc_async_mut.ui.gui_content_renderer.{
     gui_session_content_frame_on_backend
 }
-use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
 
 extern fn rt_is_jit_runtime() -> bool
 
@@ -61,13 +63,11 @@ val WIN_X: i32 = 660
 val WIN_Y: i32 = 40
 val WIN_W: i32 = 600
 val WIN_H: i32 = 500
-# Window 600x500 -> content 592x464 (8 px frame, 36 px title + border): one
-# JIT frame is 2,146 KB of array capacity.
-val CONTENT_W: i32 = 592
-val CONTENT_H: i32 = 464
+# Content dimensions are resolved per active theme via `shared_wm_content_insets(28)`
+# (default `liquid_light`: 586x452 -> 2,069 KB per JIT frame; fallback: 592x464 -> 2,146 KB).
 val WARM_FRAMES: i64 = 4
 val STEADY_FRAMES: i64 = 50
-# Direct lane: a quarter of one content frame (measured 216).
+# Direct lane: a quarter of one content frame.
 val MAX_CAPACITY_KB_PER_FRAME: i64 = 536
 # Both Draw IR lanes: a quarter of one content frame. A surviving content
 # frame, mirror seed, or the former ~612 KB of per-draw scratch fails this.
@@ -81,23 +81,33 @@ fn scene_tree(checked: bool) -> UITree:
         checkbox("remember", "Remember me", checked),
     ]))
 
-fn oracle_pixels(checked: bool, backend: text) -> [u32]:
+fn oracle_pixels(checked: bool, backend: text, cw: i32, ch: i32) -> [u32]:
     var session = UISession.new(scene_tree(checked))
-    session.dispatch(UIEvent.Resize(CONTENT_W, CONTENT_H))
+    session.dispatch(UIEvent.Resize(cw, ch))
     gui_session_content_frame_on_backend(
-        session, "1", "", 0, 0, CONTENT_W, CONTENT_H, 1, 1, [], backend).frame.pixels
+        session, "1", "", 0, 0, cw, ch, 1, 1, [], backend).frame.pixels
 
-fn content_mismatches(desktop: [u32], oracle: [u32]) -> i64:
-    if desktop.len() != (DESK_W * DESK_H).to_i64() or oracle.len() != (CONTENT_W * CONTENT_H).to_i64():
+fn content_mismatches(desktop: [u32], oracle: [u32], cx: i32, cy: i32, cw: i32, ch: i32, top_r: i32, bot_r: i32) -> i64:
+    if desktop.len() != (DESK_W * DESK_H).to_i64() or oracle.len() != (cw * ch).to_i64():
         # A malformed frame has no comparable pixels. A negative sentinel
         # would cancel a real pixel mismatch in the accumulated total.
-        return (CONTENT_W * CONTENT_H).to_i64()
+        return (cw * ch).to_i64()
     var bad: i64 = 0
     var row_i: i32 = 0
-    while row_i < CONTENT_H:
-        var col: i32 = 0
-        while col < CONTENT_W:
-            if desktop[(WIN_Y + 32 + row_i) * DESK_W + WIN_X + 4 + col] != oracle[row_i * CONTENT_W + col]:
+    while row_i < ch:
+        var margin: i32 = 0
+        if top_r > 0 and row_i < top_r:
+            val cut = wm_theme_corner_inside(top_r, row_i)
+            if cut > margin:
+                margin = cut
+        if bot_r > 0 and row_i >= ch - bot_r:
+            val cut = wm_theme_corner_inside(bot_r, ch - 1 - row_i)
+            if cut > margin:
+                margin = cut
+        var col: i32 = margin
+        val col_end = cw - margin
+        while col < col_end:
+            if desktop[(cy + row_i) * DESK_W + cx + col] != oracle[row_i * cw + col]:
                 bad = bad + 1
             col = col + 1
         row_i = row_i + 1
@@ -121,11 +131,22 @@ fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backen
     val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
     expect(is_jit).to_equal(true)
     var c = comp
-    val oracle_on = oracle_pixels(true, oracle_backend)
-    val oracle_off = oracle_pixels(false, oracle_backend)
+    val insets = shared_wm_content_insets(28)
+    val cx = WIN_X + insets.left
+    val cy = WIN_Y + insets.top
+    val cw = WIN_W - insets.left - insets.right
+    val ch = WIN_H - insets.top - insets.bottom
+    var top_r: i32 = 0
+    var bot_r: i32 = 0
+    if executor_backend != "" and wm_theme_chrome_present():
+        val chrome = wm_theme_chrome_unchecked()
+        top_r = chrome.content_radius_top_px
+        bot_r = chrome.content_radius_bottom_px
+    val oracle_on = oracle_pixels(true, oracle_backend, cw, ch)
+    val oracle_off = oracle_pixels(false, oracle_backend, cw, ch)
     val missing: [u32] = []
-    expect(content_mismatches(missing, oracle_on) > 0).to_equal(true)
-    expect(content_mismatches(oracle_off, missing) > 0).to_equal(true)
+    expect(content_mismatches(missing, oracle_on, cx, cy, cw, ch, top_r, bot_r) > 0).to_equal(true)
+    expect(content_mismatches(oracle_off, missing, cx, cy, cw, ch, top_r, bot_r) > 0).to_equal(true)
     var executors: [Engine2dCompositorBackend] = []
     if executor_backend != "":
         executors.push(Engine2dCompositorBackend.create_named(DESK_W, DESK_H, executor_backend))
@@ -159,21 +180,31 @@ fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backen
                 off_lane = off_lane + 1
         if n >= WARM_FRAMES:
             grown = grown + (after - before)
+        val snap = c.pure_simple_pixel_buffer()
         mismatches = mismatches + content_mismatches(
-            c.pure_simple_pixel_buffer(), if on: oracle_on else: oracle_off)
+            snap, if on: oracle_on else: oracle_off, cx, cy, cw, ch, top_r, bot_r)
+        if c.native_pixel_lane and snap.len() > 0:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(snap)
         n = n + 1
     c.release_gui_content_engines()
     if executors.len() > 0:
         executors[0].shutdown()
+    if oracle_on.len() > 0:
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(oracle_on)
+    if oracle_off.len() > 0:
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(oracle_off)
     val cap_kb = grown / 1024 / STEADY_FRAMES
-    val frame_kb = (CONTENT_W.to_i64() * CONTENT_H.to_i64() * 8) / 1024
-    print "[host-frame-memory] lane={lane} {CONTENT_W}x{CONTENT_H}: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} frame_kb={frame_kb} mismatches={mismatches} refused={refused} off_lane={off_lane}"
+    val frame_kb = (cw.to_i64() * ch.to_i64() * 8) / 1024
+    print "[host-frame-memory] lane={lane} {cw}x{ch}: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} frame_kb={frame_kb} mismatches={mismatches} refused={refused} off_lane={off_lane}"
     [cap_kb, mismatches, refused, off_lane]
 
 describe "Hosted compositor GUI-session frames":
     it "keeps array capacity flat over 50 direct render_frame frames":
         # @req REQ-2D-OFFLOAD-002
-        val _theme = install_default_host_wm_theme()
+        val _theme = wm_theme_install_default()
         step("50 steady frames on the direct lane, GUI content on the CPU engine")
         val got = drive(new_host(), "direct", "", "cpu", true, "")
         expect(got[1]).to_equal(0)
@@ -182,7 +213,7 @@ describe "Hosted compositor GUI-session frames":
 
     it "keeps no compositor frame over 50 render_frame_engine2d frames on software":
         # @req REQ-2D-OFFLOAD-002
-        val _theme = install_default_host_wm_theme()
+        val _theme = wm_theme_install_default()
         step("50 steady frames through a software Draw IR executor")
         val got = drive(new_host(), "engine2d-software", "software", "software", true, "")
         expect(got[2]).to_equal(0)
@@ -195,7 +226,7 @@ describe "Hosted compositor GUI-session frames":
         if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
             print "[host-frame-memory] lane=engine2d-vulkan: not exercised (probe not initialized)"
         else:
-            val _theme = install_default_host_wm_theme()
+            val _theme = wm_theme_install_default()
             step("50 steady frames through a Vulkan Draw IR executor")
             val got = drive(new_host(), "engine2d-vulkan", "vulkan", "software", true, "vulkan")
             expect(got[3]).to_equal(0)

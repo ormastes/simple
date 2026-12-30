@@ -4,6 +4,11 @@
 # High-level entry point that auto-selects the best available rendering
 # backend and delegates all drawing operations to it.
 #
+# Canonical core 4-backend set for Simple 2D (used by Simple Web):
+#   vulkan, metal, cpu (software), simd (cpu_simd)
+# Extended/non-core backends remain registered below for existing callers and
+# tests (cuda, rocm/hip, qualcomm, directx, opencl, opengl, intel, webgpu,
+# baremetal, virtio_gpu).
 # Backend priority: metal > cuda > rocm/hip > qualcomm > vulkan > directx > opencl > opengl > intel > webgpu > cpu_simd > software > cpu
 #
 # Usage:
@@ -20,6 +25,7 @@ use std.gpu.engine2d.color.{color_r, color_g, color_b, color_a, rgba, blend}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_composite_region, css_opacity_group_alpha8_milli}
 use std.gc_async_mut.gpu.engine2d.backend_emu_adv.{emu_draw_shadow_rect_outside}
 use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables, engine2d_gray_preblend, engine2d_gray_preblend_for}
+use std.gc_async_mut.gpu.engine2d.gradient_image_cache.{gradient_layer_image}
 use std.gpu.engine2d.backend_emu.{
     emu_draw_text_bg,
     emu_draw_ellipse, emu_draw_ellipse_filled,
@@ -27,8 +33,8 @@ use std.gpu.engine2d.backend_emu.{
     emu_draw_polygon_filled, emu_draw_polyline,
     emu_draw_rect_thick, emu_draw_circle_thick, emu_draw_rounded_rect_outline,
     emu_draw_gradient_rect_h, emu_draw_radial_gradient,
-    emu_draw_linear_gradient_stops, emu_draw_radial_gradient_stops, radial_gradient_pixels,
-    linear_gradient_pixels, radial_gradient_device_tables, linear_gradient_device_tables,
+    emu_draw_linear_gradient_stops, emu_draw_radial_gradient_stops,
+    radial_gradient_device_tables, linear_gradient_device_tables,
     emu_draw_rect_blend, emu_draw_image_blend,
     emu_draw_image_scaled, emu_draw_image_scaled_blend,
     emu_draw_triangle_outline,
@@ -36,14 +42,7 @@ use std.gpu.engine2d.backend_emu.{
     emu_draw_image_transform,
     emu_draw_rect_blend_mode
 }
-use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
-use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
-use std.gpu.engine2d.backend_cpu.{CpuBackend}
-use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error}
-use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d, probe_cuda_vulkan_2d_with_retry}
-use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
-use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
-use std.gc_async_mut.gpu.engine2d.cuda_session.{CUDA_FONT_PTX_MAX_BYTES}
+# --- Core 4-backend set: vulkan, metal, cpu/software, simd/cpu_simd ---
 use std.gpu.engine2d.backend_vulkan.{VulkanBackend, VulkanFrameReceipt, vulkan_submitted_framebuffer_handle, vulkan_submitted_device_identity, vulkan_submitted_generation, vulkan_accepted_compute_submits, vulkan_framebuffer_ownership_handle, vulkan_cancel_submitted_present_source}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{vulkan_rect_upload_last_mode, vulkan_rect_upload_last_reason,
     vulkan_image_upload_last_mode, vulkan_image_upload_last_reason,
@@ -51,16 +50,25 @@ use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{vulkan_rect_upload_las
 use std.gpu.engine2d.backend_vulkan_font
 use std.gpu.engine2d.backend_vulkan_font_types.{VulkanFontCompositeEvidence}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{vulkan_font_promote_flushed_batch_for}
-use std.gpu.engine2d.helpers_text.{text_aa_blit_buffer}
 use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession, vulkan_shared_session, vulkan_shared_session_with_retry}
-use std.gpu.engine2d.backend_directx.{DirectXBackend, DirectXFrameReceipt}
-use std.gpu.engine2d.backend_opencl.{OpenClBackend}
-use std.gpu.engine2d.backend_opengl.{OpenGLBackend}
+use std.gpu.engine2d.backend_metal.{MetalBackend, probe_metal}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
+use std.gpu.engine2d.backend_cpu.{CpuBackend}
 use std.gpu.engine2d.backend_software.{SoftwareBackend, TILE_SIZE}
 use std.gpu.engine2d.simd_kernels.{native_pixel_rows_enabled, active_arch_text, active_feature_text}
 use std.nogc_sync_mut.gpu.engine2d.simd_native_rows.{engine2d_simd_native_hits}
-use std.gpu.engine2d.backend_metal.{MetalBackend, probe_metal}
-use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
+use std.gpu.engine2d.helpers_text.{text_aa_blit_buffer}
+# --- Extended / non-core backends (retained for existing callers and tests) ---
+use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
+use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
+use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d, probe_cuda_vulkan_2d_with_retry}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
+use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CUDA_FONT_PTX_MAX_BYTES}
+use std.gpu.engine2d.backend_directx.{DirectXBackend, DirectXFrameReceipt}
+use std.gpu.engine2d.backend_opencl.{OpenClBackend}
+use std.gpu.engine2d.backend_opengl.{OpenGLBackend}
 use std.gpu.engine2d.backend_rocm.{RocmBackend}
 use std.gpu.engine2d.backend_intel.{IntelBackend}
 use std.gpu.engine2d.backend_webgpu.{WebGpuBackend}
@@ -80,7 +88,7 @@ use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name, file_exists, 
 use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array, heap_release_sole_u32_array}
 use std.gc_async_mut.text_layout.font_renderer.{
-    FontCacheStats, FontGlyphRun, FontRenderBatch, FontRenderConfig, FontRenderQuad, FontRenderer,
+    FontCacheStats, FontGlyphRun, FontRenderBatch, FontAtlasPixels, font_atlas_pixel_count, font_atlas_pixel_at, FontRenderConfig, FontRenderQuad, FontRenderer,
     FontExecutionPolicy,
     font_execution_plan, font_execution_plan_into, font_render_config_selection_supported,
     font_renderer_registered_selected_bytes_only
@@ -110,7 +118,7 @@ use std.gc_async_mut.gpu.engine2d.vulkan_context_admission.{
     vulkan_context_admission_without_backend
 }
 use std.common.render_scene.executor.{effect_engine_override_code}
-use std.common.encoding.sfnt.{OtFont, OtTable}
+use std.common.encoding.sfnt.{OtFont, OtTable, font_face_spec_path, font_face_spec_index, sfnt_is_ttc, parse_ttc_offset_table}
 use std.common.encoding.sfnt_kern.{sfnt_blob_line_metric_units, sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.sfnt_glyf.{
     SFNT_GLYF_MOVE, SFNT_GLYF_LINE, SFNT_GLYF_QUAD, SFNT_GLYF_CLOSE,
@@ -122,6 +130,7 @@ use std.common.encoding.sfnt_glyf.{
     sfnt_rasterize_glyph_baseline_aligned
 }
 use std.common.encoding.utf8.{text_codepoints}
+use std.common.string_core.{text_is_ascii}
 
 # @allow(primitive_api): shared destructive-failure predicate for the vulkan and cuda_vulkan font arms
 pub fn engine2d_vulkan_font_evidence_destructive(evidence: VulkanFontCompositeEvidence) -> bool:
@@ -169,6 +178,17 @@ pub fn engine2d_vulkan_font_batch_admits(status: text, quad_count: i64,
         return quad_count == batch_quads
     (status == "executed" or status == "recorded" or status == "promoted") and
         quad_count == batch_quads and dispatch_count > 0
+
+# Canonical core 4-backend set for Simple 2D: vulkan, metal, cpu (software), simd (cpu_simd).
+pub val ENGINE2D_CORE_BACKENDS: [text] = ["vulkan", "metal", "cpu", "simd"]
+
+# @allow(primitive_api): boolean predicate checking canonical core 4-backend membership
+pub fn engine2d_is_core_backend(backend_name: text) -> bool:
+    """True when `backend_name` resolves to one of the core 4 backends: vulkan, metal, cpu/software, simd/cpu_simd."""
+    val canonical = backend_canonical_name(backend_name)
+    (canonical == "vulkan" or canonical == "metal" or
+        canonical == "cpu" or canonical == "software" or
+        canonical == "cpu_simd" or canonical == "simd")
 
 pub fn engine2d_env_backend_override() -> text:
     """Config/environment override for the auto-selected 2D backend.
@@ -292,12 +312,29 @@ pub fn engine2d_scale_pixel_alpha(pixels: [u32], opacity_milli: i32) -> [u32]:
     change), used by draw_engine_opacity() to fade an embedded surface before
     compositing it into a parent Engine2D."""
     val count = pixels.len()
+    if count == 0:
+        return []
     var out: [u32] = [0u32; count]
     var i = 0
+    if opacity_milli <= 0:
+        while i < count:
+            out[i] = pixels[i] & 0x00FFFFFFu32
+            i = i + 1
+        return out
+    if opacity_milli == 1000:
+        while i < count:
+            out[i] = pixels[i]
+            i = i + 1
+        return out
     while i < count:
         val p = pixels[i]
-        val scaled_a = (color_a(p) * opacity_milli) / 1000
-        out[i] = rgba(color_r(p), color_g(p), color_b(p), scaled_a)
+        val a = ((p >> 24u32) & 0xFFu32) as i32
+        var scaled_a = (a * opacity_milli) / 1000
+        if scaled_a < 0:
+            scaled_a = 0
+        elif scaled_a > 255:
+            scaled_a = 255
+        out[i] = (p & 0x00FFFFFFu32) | ((scaled_a as u32) << 24u32)
         i = i + 1
     out
 
@@ -317,19 +354,25 @@ pub fn engine2d_composite_region_milli(src: [u32], fb: [u32], fb_width: i32, fb_
     # the sole caller (draw_ir_composite_readback) guarantees
     # src.len() == w*h, so sizing to the region -- not src.len() -- keeps the
     # array exactly the written extent.
-    val total = (width.to_i64() * height.to_i64()).to_i32()
+    val total64 = width.to_i64() * height.to_i64()
+    if width <= 0 or height <= 0 or total64 <= 0 or total64 > 2147483647 or src.len().to_i64() < total64:
+        return []
+    val fb_len = fb.len().to_i64()
+    val total = total64.to_i32()
     var out: [u32] = [0u32; total]
     var row = 0
     while row < height:
         var col = 0
         while col < width:
-            val idx = (row * width + col).to_i64()
+            val idx = row.to_i64() * width.to_i64() + col.to_i64()
             val s = src[idx]
-            val fx = dst_x + col
-            val fy = dst_y + row
+            val fx = dst_x.to_i64() + col.to_i64()
+            val fy = dst_y.to_i64() + row.to_i64()
             var d = 0u32
-            if fx >= 0 and fx < fb_width and fy >= 0 and fy < fb_height:
-                d = fb[(fy * fb_width + fx).to_i64()]
+            if fx >= 0 and fx < fb_width.to_i64() and fy >= 0 and fy < fb_height.to_i64():
+                val fb_idx = fy * fb_width.to_i64() + fx
+                if fb_idx >= 0 and fb_idx < fb_len:
+                    d = fb[fb_idx]
             # The layer's own per-pixel alpha scales the group opacity: a
             # transparent child pixel leaves the parent untouched. ece10b378c8
             # dropped this (the replaced alpha-scale path kept it), so a
@@ -381,13 +424,15 @@ fn engine2d_lcd_quad_has_lcd_cell(atlas_pixels: [u32], atlas_width: i32, atlas_x
 fn _engine2d_font_batch_has_lcd_cell(batch: FontRenderBatch) -> bool:
     for quad in batch.quads:
         if quad.width > 0 and quad.height > 0 and engine2d_lcd_quad_has_lcd_cell(
-                batch.atlas_pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
+                batch.atlas.pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
                 quad.width, quad.height):
             return true
     false
 
+# `dst` is only read; `mut` keeps compiled callers that release `dst` afterwards
+# from cloning the quad readback buffer.
 fn engine2d_lcd_quad_composite(atlas_pixels: [u32], atlas_width: i32, atlas_x: i32, atlas_y: i32,
-                               width: i32, height: i32, color: u32, dst: [u32]) -> [u32]:
+                               width: i32, height: i32, color: u32, mut dst: [u32]) -> [u32]:
     val count = width.to_i64() * height.to_i64()
     if width <= 0 or height <= 0 or dst.len() != count:
         return []
@@ -573,7 +618,38 @@ var _glyph_quad_memo_lcd: [bool] = []
 # through `_engine2d_glyph_quad_over`'s. Rows equal to `bg` are skipped by a
 # native compare. Empty when a destination pixel is translucent (the LCD
 # composite declines those; the caller falls back to the per-pixel paths).
-fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64, bg: u32,
+# Skia's A8 gray-glyph mask composite over an opaque destination
+# (`SkBlitMask_D32_A8` / `D32_A8_Opaque_Color` -> `SkBlendARGB32` in
+# Skia's `SkBlitMask_D32.cpp` / `SkColorPriv.h`):
+#   sc  = sa + 1        (SkAlpha255To256)
+#   ds  = 256 - sa      (256 - SkAlphaMul(255, sc))
+#   out = ((src_c * sc) >> 8) + ((dst_c * ds) >> 8)   per channel
+# Using `blend()` (`round(s*a/255) + div255r(d*(255-a))`) rounded the source
+# term up by 1/255 on critical A8 coverages (e.g. #172033 on white at
+# preblended coverage 119 painted rgb(147,151,160) instead of Chrome 159's
+# rgb(146,151,159), pushing row 349 of 14px k=4 submit labels above the <160
+# ink threshold). Over translucent destinations or an active effect-engine
+# override this falls back to `blend()`.
+fn _engine2d_blend_a8_opaque(color: u32, coverage: u32, dst: u32) -> u32:
+    val color_alpha = (color >> 24) & 0xFFu32
+    val sa = (coverage * color_alpha + 127u32) / 255u32
+    if sa == 0u32:
+        return dst
+    val rgb = color & 0x00FFFFFFu32
+    if effect_engine_override_code() != 0 or (dst >> 24) != 0xFFu32:
+        return blend((sa << 24) | rgb, dst)
+    if sa == 255u32:
+        return 0xFF000000u32 | rgb
+    val sc = sa.to_i64() + 1
+    val ds = 256 - sa.to_i64()
+    val out_r = ((((color >> 16) & 0xFFu32).to_i64() * sc) >> 8) + ((((dst >> 16) & 0xFFu32).to_i64() * ds) >> 8)
+    val out_g = ((((color >> 8) & 0xFFu32).to_i64() * sc) >> 8) + ((((dst >> 8) & 0xFFu32).to_i64() * ds) >> 8)
+    val out_b = (((color & 0xFFu32).to_i64() * sc) >> 8) + (((dst & 0xFFu32).to_i64() * ds) >> 8)
+    0xFF000000u32 | (out_r.to_u32() << 16) | (out_g.to_u32() << 8) | out_b.to_u32()
+
+# `cells` and `dst` are only read; `mut` keeps compiled `_draw_glyph_quad_memo`
+# from cloning them before releasing them right after the call.
+fn _engine2d_glyph_quad_patch(composed: [u32], mut cells: [u32], mut dst: [u32], w: i64, bg: u32,
                               color: u32, kind_lcd: bool, preblend: bool) -> [u32]:
     val n = composed.len()
     var out: [u32] = [0u32; n]
@@ -601,6 +677,10 @@ fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64,
                 val d = dst[i]
                 if d != bg:
                     if (d >> 24) != 0xFFu32:
+                        unsafe(capabilities: [ffi]):
+                            heap_release_sole_u32_array(out)
+                            heap_release_sole_u32_array(bg_row)
+                            heap_release_sole_u32_array(row_buf)
                         return []
                     val cell = cells[i]
                     if kind_lcd:
@@ -626,10 +706,12 @@ fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64,
                             out[i] = 0xFF000000u32 | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
                     else:
                         val coverage = gray_pre[((cell >> 24) & 0xFFu32).to_i64()].to_u32()
-                        val alpha = (coverage * color_alpha + 127u32) / 255u32
-                        out[i] = if coverage == 0u32 or alpha == 0u32: d else: blend((alpha << 24) | rgb, d)
+                        out[i] = if coverage == 0u32: d else: _engine2d_blend_a8_opaque(color, coverage, d)
                 i = i + 1
         row_at = row_at + w
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(bg_row)
+        heap_release_sole_u32_array(row_buf)
     out
 
 # One gray glyph quad composited over an opaque `bg`, pixel for pixel what
@@ -662,8 +744,7 @@ fn _engine2d_glyph_quad_over(cells: [u32], color: u32, bg: u32, preblend: bool) 
             val slot = coverage.to_i64()
             var composed = table[slot]
             if composed == 0u32:
-                val alpha = (pre[slot].to_u32() * color_alpha + 127u32) / 255u32
-                composed = if alpha == 0u32: bg else: blend((alpha << 24) | rgb, bg)
+                composed = _engine2d_blend_a8_opaque(color, pre[slot].to_u32(), bg)
                 table[slot] = composed
             out[i] = composed
         i = i + 1
@@ -736,6 +817,8 @@ val _E2D_ATLAS_TILE_PX: i32 = 512
 val _E2D_TAG_HEAD: u32 = 1751474532u32
 val _E2D_TAG_HHEA: u32 = 1751672161u32
 val _E2D_TAG_HMTX: u32 = 1752003704u32
+val _E2D_TAG_GLYF: u32 = 1735162214u32
+val _E2D_TAG_LOCA: u32 = 1819239265u32
 
 class _E2dSfntSlot:
     path: text
@@ -945,9 +1028,19 @@ fn _e2d_ceil_i32(v: f64) -> i32:
 fn _e2d_abs_f64(v: f64) -> f64:
     if v < 0.0: 0.0 - v else: v
 
+fn _e2d_font_path_safe(path: text) -> bool:
+    if path == "" or path.contains("\u0000"):
+        return false
+    val norm = path.replace("\\", "/")
+    if norm == ".." or norm.starts_with("../") or norm.ends_with("/..") or norm.contains("/../"):
+        return false
+    true
+
 pub fn engine2d_sfnt_resolve_path(font_path: text) -> text:
     if font_path != "":
-        if file_exists(font_path):
+        if not _e2d_font_path_safe(font_path):
+            return ""
+        if file_exists(font_face_spec_path(font_path)):
             return font_path
         return ""
     val reg_path = selected_font_asset_local_path_for_identity("NOTOSANS")
@@ -961,8 +1054,63 @@ pub fn engine2d_sfnt_resolve_path(font_path: text) -> text:
         return bungee_path
     ""
 
+# ponytail: resolved once per process, so a font installed later needs a restart;
+# drop the memo on a font-change event if one is added.
+var _e2d_hangul_face_checked: bool = false
+var _e2d_hangul_face: text = ""
+
+fn _e2d_sfnt_slot_has_glyf(slot_idx: i64) -> bool:
+    if slot_idx < 0 or slot_idx >= _e2d_sfnt_cache.len():
+        return false
+    val font = _e2d_sfnt_cache[slot_idx].font
+    val has_glyf = match sfnt_glyf_find_table(font, _E2D_TAG_GLYF):
+        Some(_): true
+        None: false
+    if not has_glyf:
+        return false
+    match sfnt_glyf_find_table(font, _E2D_TAG_LOCA):
+        Some(_): true
+        None: false
+
+fn _e2d_hangul_face_path() -> text:
+    if _e2d_hangul_face_checked:
+        return _e2d_hangul_face
+    _e2d_hangul_face_checked = true
+    for face in [
+        "assets/fonts/google-fonts/ofl/notosanskr/NotoSansKR[wght].ttf",
+        "assets/fonts/google-fonts/ofl/notosanskr/NotoSansKR-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+        "C:/Windows/Fonts/malgun.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc#1"
+    ]:
+        val slot_idx = _e2d_sfnt_load_slot(face)
+        if slot_idx >= 0 and _e2d_sfnt_slot_has_glyf(slot_idx):
+            _e2d_hangul_face = face
+            return face
+    for face in [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#1",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc#0"
+    ]:
+        if _e2d_sfnt_load_slot(face) >= 0:
+            _e2d_hangul_face = face
+            return face
+    ""
+
+pub fn engine2d_sfnt_resolve_text_path(primary: text, value: text) -> text:
+    if text_is_ascii(value):
+        return primary
+    for cp in text_codepoints(value):
+        if (cp >= 0x1100 and cp <= 0x11ff) or
+            (cp >= 0x3130 and cp <= 0x318f) or
+            (cp >= 0xa960 and cp <= 0xa97f) or
+            (cp >= 0xac00 and cp <= 0xd7ff):
+            val face = _e2d_hangul_face_path()
+            return if face == "": primary else: face
+    primary
+
 fn _e2d_sfnt_load_slot(path: text) -> i64:
-    if path == "":
+    if not _e2d_font_path_safe(path):
         return -1
     var ci: i64 = 0
     while ci < _e2d_sfnt_cache.len():
@@ -970,14 +1118,17 @@ fn _e2d_sfnt_load_slot(path: text) -> i64:
             return ci
         ci = ci + 1
     var blob: [u8] = []
-    match file_read_bytes_result(path):
+    match file_read_bytes_result(font_face_spec_path(path)):
         Ok(b):
             blob = b
         Err(_):
             return -1
     if blob.len() < 12:
         return -1
-    val font_opt = sfnt_glyf_parse_offset_table(blob)
+    val font_opt = if sfnt_is_ttc(blob):
+        parse_ttc_offset_table(blob, font_face_spec_index(path))
+    else:
+        sfnt_glyf_parse_offset_table(blob)
     var parsed_font = OtFont(blob: [], tables: [])
     var has_font = false
     match font_opt:
@@ -1195,10 +1346,12 @@ fn _e2d_sfnt_xform_y(lx: f64, ly: f64, use_ctm: bool, m10: f64, m11: f64, m12: f
         ly
 
 fn _e2d_sfnt_rasterize_edges_cov(ex0: [f64], ey0: [f64], ex1: [f64], ey1: [f64], gx0: i32, gy0: i32, gw: i32, gh: i32) -> [i32]:
-    val total = (gw as i64) * (gh as i64)
-    var cov: [i32] = [0i32; total]
     if gw <= 0 or gh <= 0 or ex0.len() == 0:
-        return cov
+        return []
+    val total = (gw as i64) * (gh as i64)
+    if total <= 0 or total > 67108864:
+        return []
+    var cov: [i32] = [0i32; total]
     val edge_count = ex0.len()
     var row: i32 = 0
     while row < gh:
@@ -2302,7 +2455,7 @@ class Engine2D with DrawIrRenderTarget:
         # offscreen's software rasterizer and skip the two full-surface scratch
         # buffers draw_engine_opacity() would otherwise allocate per translucent
         # window (the residual first-frame heap pressure).
-        Engine2D(backend: sw, capability: capability, baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: None, vulkan_backend: None, vulkan_font_state_unknown: false, last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None, opencl_backend: None, rocm_backend: None, software_backend: sw, font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [], last_font_execution_target: "", w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software")
+        Engine2D(backend: sw, capability: capability, baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: None, vulkan_backend: None, vulkan_font_state_unknown: false, last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None, opencl_backend: None, rocm_backend: None, software_backend: Some(sw), font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [], last_font_execution_target: "", w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software")
 
     me create_shared_vulkan_offscreen(width: i32, height: i32) -> Result<Engine2D, text>:
         """Create one transparent child framebuffer on this engine's Vulkan session."""
@@ -2341,23 +2494,37 @@ class Engine2D with DrawIrRenderTarget:
         val pixel_count = width.to_i64() * height.to_i64()
         if width <= 0 or height <= 0 or pixel_count <= 0 or pixel_count > 2147483647:
             return Err("invalid-shared-vulkan-surface-size")
-        val active = self.vulkan_backend
-        if active.is_none():
+        # An explicit payload: `Some(parent)` below wraps an unproven one twice.
+        if self.vulkan_backend.is_none():
             return Err("shared-vulkan-parent-required")
-        # todo 907: `active` is is_none()-guarded above (narrowed val), so it
-        # binds as the proven payload without an unwrap.
-        var parent = active
+        var parent: VulkanBackend = self.vulkan_backend.unwrap()
         if not parent.owns_session or not parent.session.is_valid():
             return Err("shared-vulkan-session-required")
         val scratch_fb = parent.acquire_embed_scratch_fb(width, height)
         if scratch_fb <= 0:
             return self.create_shared_vulkan_offscreen(width, height)
+        var vulkan = VulkanBackend.create()
+        var parked_reused = false
+        if parent.embed_scratch_layer.len() == 1:
+            var parked = parent.embed_scratch_layer[0]
+            parent.embed_scratch_layer = []
+            if parked.w == width and parked.h == height:
+                # Parked flushed and without a framebuffer; the scratch buffer
+                # of this size is the one it drew into before.
+                parked.d_framebuffer = scratch_fb
+                parked.host_mirror_valid = false
+                parked.clear_clip()
+                parked.clear_mask()
+                vulkan = parked
+                parked_reused = true
+            else:
+                parked.shutdown()
         self.vulkan_backend = Some(parent)
         self.backend = parent
-        var vulkan = VulkanBackend.create()
-        if not vulkan.init_with_session_borrowed_fb(width, height, parent.session, scratch_fb):
-            return self.create_shared_vulkan_offscreen(width, height)
-        vulkan.enable_frame_batching()
+        if not parked_reused:
+            if not vulkan.init_with_session_borrowed_fb(width, height, parent.session, scratch_fb):
+                return self.create_shared_vulkan_offscreen(width, height)
+            vulkan.enable_frame_batching()
         val capability = vulkan.capability()
         var child = Engine2D(
             backend: vulkan, capability: capability,
@@ -2370,19 +2537,36 @@ class Engine2D with DrawIrRenderTarget:
             last_font_execution_target: "",
             w: width, h: height, pacing: make_frame_pacing_counters(),
             selected_backend_name: "vulkan")
+        # The layer draws with this engine's font renderer, as the CPU layers
+        # do. Its own would load the face and rasterize the glyphs into a new
+        # atlas for every layer of every frame.
+        self.ensure_font_renderer()
+        child.adopt_font_owner(self.font_owner)
         child.clear(0x00000000u32)
         Ok(child)
 
     me release_shared_vulkan_offscreen_pooled(layer: Engine2D):
         """Release a pooled offscreen wrapper without freeing the parent's scratch framebuffer."""
+        # Before `shutdown`, which unloads the face of the renderer it holds.
+        self.adopt_font_owner(layer.take_font_owner())
         if val Some(lvk) = layer.vulkan_backend:
             val parent_owns = if val Some(pvk) = self.vulkan_backend:
                 pvk.embed_scratch_fb > 0 and pvk.embed_scratch_fb == lvk.d_framebuffer
             else:
                 false
             if parent_owns:
-                val _flushed = lvk._flush_pending_compute_at("release-pooled-offscreen")
+                val flushed = lvk._flush_pending_compute_at("release-pooled-offscreen")
                 lvk.d_framebuffer = 0
+                # A layer that drew on the device throughout is kept for the
+                # next one, with its font atlas buffers.
+                if flushed == 1 and not lvk.completion_unknown and not lvk.cpu_fallback_used:
+                    if val Some(keeper) = self.vulkan_backend:
+                        for older in keeper.embed_scratch_layer:
+                            older.shutdown()
+                        keeper.embed_scratch_layer = [lvk]
+                        self.vulkan_backend = Some(keeper)
+                        self.backend = keeper
+                        return
         layer.shutdown()
 
     me create_shared_cuda_vulkan_offscreen(width: i32, height: i32) -> Result<Engine2D, text>:
@@ -2678,13 +2862,15 @@ class Engine2D with DrawIrRenderTarget:
             var cpu_simd = CpuBackend.create_simd()
             if not cpu_simd.init(width, height):
                 return Err("backend unavailable: cpu_simd init failed")
-            return Ok(Engine2D(backend: cpu_simd, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu_simd"))
+            val sw_simd = cpu_simd.sw
+            return Ok(Engine2D(backend: sw_simd, capability: sw_simd.capability(), software_backend: Some(sw_simd), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu_simd"))
 
         if requested_backend == "cpu":
             var cpu = CpuBackend.create()
             if not cpu.init(width, height):
                 return Err("backend unavailable: cpu init failed")
-            return Ok(Engine2D(backend: cpu, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu"))
+            val sw_cpu = cpu.sw
+            return Ok(Engine2D(backend: sw_cpu, capability: sw_cpu.capability(), software_backend: Some(sw_cpu), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu"))
 
         Err("backend unavailable: " + requested_backend)
 
@@ -3603,6 +3789,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.clear(color)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.clear(color)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.clear(color)
 
@@ -3633,6 +3824,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_rect(x, y, w, h, color)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_rect(x, y, w, h, color)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_rect(x, y, w, h, color)
 
@@ -3663,6 +3859,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_rect_filled(x, y, w, h, color)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_rect_filled(x, y, w, h, color)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_rect_filled(x, y, w, h, color)
 
@@ -3774,6 +3975,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_line(x1, y1, x2, y2, color, thickness)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_line(x1, y1, x2, y2, color, thickness)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_line(x1, y1, x2, y2, color, thickness)
 
@@ -3804,6 +4010,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_circle(cx, cy, r, color)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_circle(cx, cy, r, color)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_circle(cx, cy, r, color)
 
@@ -3834,11 +4045,16 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_circle_filled(cx, cy, r, color)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_circle_filled(cx, cy, r, color)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_circle_filled(cx, cy, r, color)
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
-        """Draw a rounded rectangle outline."""
+        """Draw a rounded rectangle, filled."""
         if val Some(vg) = self.virtio_gpu_backend:
             vg.draw_rounded_rect(x, y, w, h, radius, color)
         elif val Some(bm) = self.baremetal_backend:
@@ -3864,6 +4080,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_rounded_rect(x, y, w, h, radius, color)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_rounded_rect(x, y, w, h, radius, color)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_rounded_rect(x, y, w, h, radius, color)
 
@@ -3894,6 +4115,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
 
@@ -3924,6 +4150,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
 
@@ -3939,7 +4170,7 @@ class Engine2D with DrawIrRenderTarget:
     # staging and every backend receipt reported success), and compositing it
     # paints nothing while claiming cpu:success.
     fn _engine2d_font_quad_atlas_ink(batch: FontRenderBatch, quad: FontRenderQuad) -> i64:
-        if batch.atlas_pixels.len() == 0 or quad.width <= 0 or quad.height <= 0:
+        if font_atlas_pixel_count(batch.atlas) == 0 or quad.width <= 0 or quad.height <= 0:
             return 0
         val aw = batch.atlas_width.to_i64()
         val ah = batch.atlas_height.to_i64()
@@ -3953,7 +4184,7 @@ class Engine2D with DrawIrRenderTarget:
             var col: i64 = 0
             val base = (ay + row) * aw + ax
             while col < quad.width.to_i64():
-                if ((batch.atlas_pixels[base + col] >> 24) & 0xFFu32) > 0u32:
+                if ((font_atlas_pixel_at(batch.atlas, (base + col) as i64) >> 24) & 0xFFu32) > 0u32:
                     ink = ink + 1
                 col = col + 1
             row = row + 1
@@ -4118,7 +4349,7 @@ class Engine2D with DrawIrRenderTarget:
                 dst_y_i64 >= -2147483648 and dst_y_i64 <= 2147483647 and
                 dst_y_end >= -2147483648 and dst_y_end <= 2147483647)
             if dst_in_range and memo_ok and self._draw_glyph_quad_memo(
-                    dst_x_i64 as i32, dst_y_i64 as i32, batch.atlas_pixels,
+                    dst_x_i64 as i32, dst_y_i64 as i32, batch.atlas.pixels,
                     batch.atlas_width, batch.atlas_height, quad, lcd_active):
                 quad_index = quad_index + 1
                 continue
@@ -4133,8 +4364,8 @@ class Engine2D with DrawIrRenderTarget:
                     quad.atlas_x >= 0 and quad.atlas_y >= 0 and
                     quad.atlas_x.to_i64() + quad.width.to_i64() <= batch.atlas_width.to_i64() and
                     quad.atlas_y.to_i64() + quad.height.to_i64() <= batch.atlas_height.to_i64() and
-                    batch.atlas_pixels.len() >= batch.atlas_width.to_i64() * batch.atlas_height.to_i64() and
-                    (memo_ok or engine2d_lcd_quad_has_lcd_cell(batch.atlas_pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y, quad.width, quad.height)):
+                    font_atlas_pixel_count(batch.atlas) >= batch.atlas_width.to_i64() * batch.atlas_height.to_i64() and
+                    (memo_ok or engine2d_lcd_quad_has_lcd_cell(batch.atlas.pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y, quad.width, quad.height)):
                 # The software surfaces answer the rows alone; the readback
                 # identity's checksum is an interpreted pass over the quad.
                 val dst = if memo_ok:
@@ -4142,7 +4373,7 @@ class Engine2D with DrawIrRenderTarget:
                 else:
                     self.read_pixels_region(dst_x_i64 as i32, dst_y_i64 as i32, quad.width, quad.height).pixels
                 val lcd_pixels = engine2d_lcd_quad_composite(
-                    batch.atlas_pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
+                    batch.atlas.pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
                     quad.width, quad.height, quad.color, dst)
                 if lcd_pixels.len() > 0:
                     # Opaque over an opaque destination: with no mask the
@@ -4160,11 +4391,11 @@ class Engine2D with DrawIrRenderTarget:
                 continue
             val pixels = if self.gray_preblend:
                 engine2d_font_atlas_subrect_pixels(
-                    batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+                    batch.atlas.pixels, batch.atlas_width, batch.atlas_height,
                     quad.atlas_x, quad.atlas_y, quad.width, quad.height, quad.color)
             else:
                 font_atlas_subrect_pixels(
-                    batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+                    batch.atlas.pixels, batch.atlas_width, batch.atlas_height,
                     quad.atlas_x, quad.atlas_y, quad.width, quad.height, quad.color)
             if _VEC_TEXT_PROBE and _vec_blit_probe_count < 8:
                 _vec_blit_probe_count = _vec_blit_probe_count + 1
@@ -4247,9 +4478,9 @@ class Engine2D with DrawIrRenderTarget:
             self.last_font_execution_attempts = ["nothing-to-draw:" + staged_reject]
             self.last_font_execution_target = ""
             return false
-        var atlas: [u32] = []
+        var atlas = FontAtlasPixels(pixels: [])
         if not self.font_owner.active[0].staged_atlas_empty:
-            atlas = self.font_owner.active[0].atlas_live.pixels
+            atlas = self.font_owner.active[0].atlas_live
         val batch = FontRenderBatch(
             program_version: self.font_owner.active[0].staged_program_version,
             transform_identity: self.font_owner.active[0].staged_transform_identity,
@@ -4258,7 +4489,7 @@ class Engine2D with DrawIrRenderTarget:
             valid: self.font_owner.active[0].staged_valid,
             atlas_width: self.font_owner.active[0].staged_atlas_width,
             atlas_height: self.font_owner.active[0].staged_atlas_height,
-            atlas_pixels: atlas, quads: self.font_owner.active[0].staged_quads,
+            atlas: atlas, quads: self.font_owner.active[0].staged_quads,
             atlas_generation: self.font_owner.active[0].staged_atlas_generation,
             dirty_rects: self.font_owner.active[0].staged_dirty_rects,
             atlas_owner_generation: self.font_owner.active[0].staged_atlas_owner_generation,
@@ -4311,13 +4542,13 @@ class Engine2D with DrawIrRenderTarget:
                     var col = 0
                     while col < fq.width:
                         val idx = (fq.atlas_y + row) * batch.atlas_width + fq.atlas_x + col
-                        if idx.to_i64() >= 0 and idx.to_i64() < batch.atlas_pixels.len():
-                            val px = batch.atlas_pixels[idx]
+                        if idx.to_i64() >= 0 and idx.to_i64() < font_atlas_pixel_count(batch.atlas):
+                            val px = font_atlas_pixel_at(batch.atlas, (idx) as i64)
                             if ((px >> 24) & 0xFFu32) > 0u32:
                                 nz = nz + 1
                         col = col + 1
                     row = row + 1
-            print("[vec-text-probe] consumer valid={batch.valid} material_supported={material_ok} n_quads={n_quads} atlas_len={batch.atlas_pixels.len()} first_w={first_w} first_h={first_h} first_ax={first_ax} first_ay={first_ay} first_cov_nz={nz} color_a={first_color_a}")
+            print("[vec-text-probe] consumer valid={batch.valid} material_supported={material_ok} n_quads={n_quads} atlas_len={font_atlas_pixel_count(batch.atlas)} first_w={first_w} first_h={first_h} first_ax={first_ax} first_ay={first_ay} first_cov_nz={nz} color_a={first_color_a}")
         if not material_ok or plan.len() == 0:
             return false
         # Fail-CLOSED on a degenerate batch (acceptance item 4). Counted
@@ -4644,6 +4875,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_text(x, y, text_val, color, font_size)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_text(x, y, text_val, color, font_size)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_text(x, y, text_val, color, font_size)
 
@@ -4770,7 +5006,7 @@ class Engine2D with DrawIrRenderTarget:
         if not advances_drawn and self.font_owner.active[0].staged_overflowed_atlas():
             advances_drawn = self._draw_text_atlas_tiles(x, y, text_val, advance_widths, color, config, effective_plan, pen_origin_milli, size_milli, letter_milli, word_milli)
         if not advances_drawn:
-            print("[e2d-batch] advances-draw-failed text='{text_val}' advances={advance_widths.len()} batch_valid={self.font_owner.active[0].staged_valid} quads={self.font_owner.active[0].staged_quads.len()}")
+            print("[e2d-batch] advances-draw-failed text='{text_val}' advances={advance_widths.len()} batch_valid={self.font_owner.active[0].staged_valid} quads={self.font_owner.active[0].staged_quads.len()} skip={self.last_font_skip_reason} target={self.last_font_execution_target} attempts={self.last_font_execution_attempts.join(",")}")
         advances_drawn
 
     # A run whose glyphs do not fit one glyph atlas (a glyph above ~1000
@@ -5321,6 +5557,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_image(x, y, w, h, pixels)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_image(x, y, w, h, pixels)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.draw_image(x, y, w, h, pixels)
 
@@ -5540,17 +5781,12 @@ class Engine2D with DrawIrRenderTarget:
             self._store_cuda_vulkan(cv)
         elif val Some(metal) = self._metal_primitive_target():
             var metal_typed: MetalBackend = metal
-            emu_draw_rounded_rect_outline(metal_typed, x, y, w, h, radius, color, thickness)
+            metal_typed.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
             self._store_metal(metal_typed)
         elif val Some(directx) = self._directx_primitive_target():
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
             self._store_directx(directx_typed)
-        elif val Some(sw) = self.software_backend:
-            var sw_typed: SoftwareBackend = sw
-            sw_typed.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
-            self.software_backend = Some(sw_typed)
-            self.backend = sw_typed
         else:
             emu_draw_rounded_rect_outline(self.backend, x, y, w, h, radius, color, thickness)
 
@@ -5732,9 +5968,9 @@ class Engine2D with DrawIrRenderTarget:
             if self._draw_gradient_layer_on_device(x0, y0, x1 - x0, y1 - y0, 0, tables):
                 return
         _e2d_host_gradient_evals = _e2d_host_gradient_evals + 1
-        val pixels = radial_gradient_pixels(x0, y0, x1 - x0, y1 - y0, cx_q, cy_q, rx_q, ry_q, stop_colors, stop_positions)
-        if pixels.len() > 0:
-            self.draw_image_blend(x0, y0, x1 - x0, y1 - y0, pixels)
+        val image = gradient_layer_image(true, x0, y0, x1 - x0, y1 - y0, cx_q, cy_q, rx_q, ry_q, stop_colors, stop_positions)
+        if image.pixels.len() > 0:
+            self.draw_image_blend(x0, y0, x1 - x0, y1 - y0, image.pixels)
 
     # CSS linear gradient along the line (sx, sy) -> (ex, ey) (Q10 px)
     # composited src-over the paint rect: the radial twin above (Vulkan: the
@@ -5757,9 +5993,9 @@ class Engine2D with DrawIrRenderTarget:
             if self._draw_gradient_layer_on_device(x0, y0, x1 - x0, y1 - y0, 1, tables):
                 return
         _e2d_host_gradient_evals = _e2d_host_gradient_evals + 1
-        val pixels = linear_gradient_pixels(x0, y0, x1 - x0, y1 - y0, sx_q, sy_q, ex_q, ey_q, stop_colors, stop_positions)
-        if pixels.len() > 0:
-            self.draw_image_blend(x0, y0, x1 - x0, y1 - y0, pixels)
+        val image = gradient_layer_image(false, x0, y0, x1 - x0, y1 - y0, sx_q, sy_q, ex_q, ey_q, stop_colors, stop_positions)
+        if image.pixels.len() > 0:
+            self.draw_image_blend(x0, y0, x1 - x0, y1 - y0, image.pixels)
 
     me draw_rect_blend(x: i32, y: i32, w: i32, h: i32, color: u32):
         if val Some(vg) = self.virtio_gpu_backend:
@@ -5788,11 +6024,6 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_rect_blend(x, y, w, h, color)
             self._store_directx(directx_typed)
-        elif val Some(sw) = self.software_backend:
-            var sw_typed: SoftwareBackend = sw
-            sw_typed.draw_rect_blend(x, y, w, h, color)
-            self.software_backend = Some(sw_typed)
-            self.backend = sw_typed
         else:
             emu_draw_rect_blend(self.backend, x, y, w, h, color)
 
@@ -5829,11 +6060,6 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_image_blend(x, y, w, h, pixels)
             self._store_directx(directx_typed)
-        elif val Some(sw) = self.software_backend:
-            var sw_typed: SoftwareBackend = sw
-            sw_typed.draw_image_blend(x, y, w, h, pixels)
-            self.software_backend = Some(sw_typed)
-            self.backend = sw_typed
         else:
             # emu_* free-function route like draw_image_scaled: the AOT lane
             # also flags the `self.backend.<method>` trait-object call as a
@@ -6023,7 +6249,6 @@ class Engine2D with DrawIrRenderTarget:
                 return false
             return self.draw_directx_image_blend_checked(
                 dst_x, dst_y, width, height, readback.pixels, opacity_milli)
-        var pixels = readback.pixels
         if opacity_milli < 1000:
             # Milli composite (alpha rounded, (a*milli+500)/1000, then the
             # Chrome image rule) against the current framebuffer, then an
@@ -6035,12 +6260,19 @@ class Engine2D with DrawIrRenderTarget:
             # pixels past the framebuffer edge read 0u32 here, exactly the
             # value the old full-frame bounds check produced.
             val fb = self.read_pixels_region(dst_x, dst_y, width, height)
-            pixels = engine2d_composite_region_milli(
-                pixels, fb.pixels, width, height,
+            val composed = engine2d_composite_region_milli(
+                readback.pixels, fb.pixels, width, height,
                 0, 0, width, height, opacity_milli)
-            self.draw_image(dst_x, dst_y, width, height, pixels)
+            self.draw_image(dst_x, dst_y, width, height, composed)
+            val target = self.backend_name()
+            if target == "baremetal" or target == "software":
+                # Both arrays were made for this call, and these backends
+                # have read them when draw_image returns.
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(composed)
+                    heap_release_sole_u32_array(fb.pixels)
             return true
-        self.draw_image_blend(dst_x, dst_y, width, height, pixels)
+        self.draw_image_blend(dst_x, dst_y, width, height, readback.pixels)
         true
 
     me draw_ir_composite_device_css_group(layer: Engine2D, dst_x: i32, dst_y: i32, width: i32, height: i32, opacity_milli: i32) -> bool:
@@ -6053,6 +6285,8 @@ class Engine2D with DrawIrRenderTarget:
             return false
         if self._cuda_vulkan_primitive_target().is_some():
             return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, true)
+        if self.backend_name() == "metal" and layer.backend_name() == "metal":
+            return self._metal_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, true)
         if self.backend_name() == "directx" and layer.backend_name() == "directx":
             if val Some(ldx) = layer._directx_primitive_target():
                 var ldx_typed: DirectXBackend = ldx
@@ -6103,12 +6337,48 @@ class Engine2D with DrawIrRenderTarget:
             return restored
         false
 
+    # reason: internal DrawIR round-clip device hook; blocks is flat [x,y,w,h,...], cover_words is 0..255 per pixel
+    # @allow(primitive_api)
+    me round_clip_begin_device(blocks: [i32], cover_words: [u32]) -> i64:
+        """Save pre-draw corner pixels on Vulkan/CUDA-Vulkan device without host readback."""
+        if val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val h = cv.round_clip_begin_device(blocks, cover_words)
+            self._store_cuda_vulkan(cv)
+            return h
+        if val Some(vk) = self._vulkan_primitive_target():
+            val h = vk.round_clip_begin_device(blocks, cover_words)
+            self.vulkan_backend = Some(vk)
+            self.backend = vk
+            return h
+        0
+
+    # reason: internal DrawIR round-clip device hook matching round_clip_begin_device
+    # @allow(primitive_api)
+    me round_clip_end_device(handle: i64, blocks: [i32], color: u32) -> bool:
+        """Apply rounded overflow clip coverage on Vulkan/CUDA-Vulkan device."""
+        if handle <= 0:
+            return false
+        if val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val ok = cv.round_clip_end_device(handle, blocks, color)
+            self._store_cuda_vulkan(cv)
+            return ok
+        if val Some(vk) = self._vulkan_primitive_target():
+            val ok = vk.round_clip_end_device(handle, blocks, color)
+            self.vulkan_backend = Some(vk)
+            self.backend = vk
+            return ok
+        false
+
     me draw_ir_composite_device_milli(layer: Engine2D, dst_x: i32, dst_y: i32, width: i32, height: i32, opacity_milli: i32) -> bool:
         """Composite a rendered Vulkan offscreen layer directly onto this surface on the device."""
         if width <= 0 or height <= 0 or opacity_milli <= 0 or opacity_milli > 1000:
             return false
         if self._cuda_vulkan_primitive_target().is_some():
             return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, false)
+        if self.backend_name() == "metal" and layer.backend_name() == "metal":
+            return self._metal_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, false)
         if self.backend_name() == "directx" and layer.backend_name() == "directx":
             if val Some(ldx) = layer._directx_primitive_target():
                 var ldx_typed: DirectXBackend = ldx
@@ -6142,6 +6412,21 @@ class Engine2D with DrawIrRenderTarget:
                     lvk.d_framebuffer, dst_x, dst_y, width, height, opacity_milli)
                 self.vulkan_backend = Some(vk)
                 self.backend = vk
+                return restored
+        false
+
+    # Metal twin of the device layer composites: both surfaces share one device.
+    # False before submission leaves the framebuffer untouched.
+    me _metal_composite_layer(layer: Engine2D, dst_x: i32, dst_y: i32, width: i32, height: i32, opacity_milli: i32, css_group: bool) -> bool:
+        if val Some(lmetal) = layer._metal_primitive_target():
+            if val Some(metal) = self._metal_primitive_target():
+                var lmetal_typed: MetalBackend = lmetal
+                var metal_typed: MetalBackend = metal
+                if lmetal_typed.w != width or lmetal_typed.h != height:
+                    return false
+                val restored = metal_typed.draw_layer_device(lmetal_typed, dst_x, dst_y, opacity_milli, css_group)
+                layer._store_metal(lmetal_typed)
+                self._store_metal(metal_typed)
                 return restored
         false
 
@@ -6248,7 +6533,7 @@ class Engine2D with DrawIrRenderTarget:
             self.backend = vulkan_typed
         elif val Some(metal) = self._metal_primitive_target():
             var metal_typed: MetalBackend = metal
-            emu_draw_image_scaled_blend(metal_typed, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            metal_typed.draw_image_scaled_blend(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
             self._store_metal(metal_typed)
         elif val Some(directx) = self._directx_primitive_target():
             var directx_typed: DirectXBackend = directx
@@ -6309,11 +6594,6 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_blur_rect(x, y, w, h, radius)
             self._store_directx(directx_typed)
-        elif val Some(sw) = self.software_backend:
-            var sw_typed: SoftwareBackend = sw
-            sw_typed.draw_blur_rect(x, y, w, h, radius)
-            self.software_backend = Some(sw_typed)
-            self.backend = sw_typed
         else:
             emu_draw_blur_rect(self.backend, x, y, w, h, radius)
 
@@ -6340,7 +6620,12 @@ class Engine2D with DrawIrRenderTarget:
             self._store_cuda_vulkan(cv_typed)
         elif val Some(metal) = self._metal_primitive_target():
             var metal_typed: MetalBackend = metal
-            emu_draw_shadow_rect(metal_typed, x, y, w, h, offset_x, offset_y, blur_r, color)
+            if not metal_typed.draw_shadow_rect_device(x, y, w, h, offset_x, offset_y, blur_r, color):
+                if metal_typed.initialized:
+                    emu_draw_shadow_rect(metal_typed, x, y, w, h, offset_x, offset_y, blur_r, color)
+                else:
+                    # A lost device: a mirrored backend still paints its mirror.
+                    metal_typed.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
             self._store_metal(metal_typed)
         elif val Some(directx) = self._directx_primitive_target():
             var directx_typed: DirectXBackend = directx
@@ -6462,6 +6747,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.set_mask(mask_pixels, w, h)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.set_mask(mask_pixels, w, h)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.set_mask(mask_pixels, w, h)
 
@@ -6493,6 +6783,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.clear_mask()
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.clear_mask()
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.clear_mask()
 
@@ -6524,6 +6819,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.set_clip(x, y, w, h)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.set_clip(x, y, w, h)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.set_clip(x, y, w, h)
 
@@ -6555,6 +6855,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.clear_clip()
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.clear_clip()
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.clear_clip()
 
@@ -6585,6 +6890,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.present()
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.present()
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             self.backend.present()
 
@@ -6931,9 +7241,6 @@ class Engine2D with DrawIrRenderTarget:
             val pixels = directx_typed.read_pixels_region_raw(rx, ry, rw, rh)
             self._store_directx(directx_typed)
             return pixels
-        elif val Some(sw) = self.software_backend:
-            var sw_typed: SoftwareBackend = sw
-            return sw_typed.read_pixels_region_raw(rx, ry, rw, rh)
         else:
             return self.backend.read_pixels_region_raw(rx, ry, rw, rh)
 
@@ -7238,7 +7545,9 @@ class Engine2D with DrawIrRenderTarget:
             if val Some(rocm) = self.rocm_backend:
                 rocm.shutdown()
                 return
-        if self.selected_backend_name == "software":
+        if (self.selected_backend_name == "software" or
+            self.selected_backend_name == "cpu" or
+            self.selected_backend_name == "cpu_simd"):
             if val Some(software) = self.software_backend:
                 # todo 611: the seed JIT never frees a shut-down engine's
                 # framebuffer, so give it back here. This engine is the

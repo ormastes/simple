@@ -35,7 +35,27 @@ use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_published_v1}
 use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_nominals_v1, unit_tldr_nominal_hir_required_v1}
 use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name}
 use compiler.frontend.core.interpreter.module_loader_resolve.{resolve_module_path}
-use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1, module_surface_tldr_reject_reason_v1}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use compiler.frontend.retained_parse_owners_v1.{frontend_promote_retained_parse_owners_v1}
+use compiler.frontend.flat_ast_bridge.{
+    flat_pool_capture_registry_promote_transient_owner_v1,
+    flat_pool_capture_release_parse_scratch_v1}
+use compiler.core.parser.{parser_initialization_generation_v1}
+use compiler.frontend.core.representation_declarations_v1.{representation_parser_release_frames_v1}
+use compiler.frontend.core._Ast.decl_nodes.{decl_pools_release_parse_scratch_v1}
+use compiler.core.ast.{ast_reset, ast_prepare_persistent_owner_v1}
+use compiler.core.ast_coverage_inventory.{compiler_coverage_inventory_release_parse_scratch}
+use compiler.frontend.desugar.placeholder_lambda.{placeholder_release_parse_scratch}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
+use compiler.frontend.core.string_interpolation_expand.{interp_brace_warnings_reset}
+use compiler.frontend.core.parser_preprocessor.{pp_release_parse_scratch}
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_strip_pub_v1}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{
+    module_surface_from_tldr_v1, module_surface_tldr_reject_reason_v1,
+    module_surface_tldr_stub_source_with_reason_v1,
+    module_surface_from_tldr_stub_with_reason_v1}
+use compiler.hir.hir_lowering.module_surface_registry.{module_surface_promote}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path,
     module_surface_content_hash, module_surface_admitted_roots_v1,
@@ -270,6 +290,43 @@ pub fn unit_tldr_plan_offload_facts_from_plan_v1(plan: UnitTldrPlanV1) -> UnitTl
         transitive_import_ids: [],
         import_hir_lowered_zero_proven: zero_proven)
 
+fn _unit_tldr_rows_need_hir_v1(rows: [text], required_nominals: [text]) -> (bool, bool):
+    var row_needs_class_hir = required_nominals.len() > 0
+    var row_needs_decl_hir = false
+    for row in rows:
+        if row.starts_with("impl|"):
+            row_needs_class_hir = true
+        elif row.starts_with("trait|") or row.starts_with("const|") or
+                row.starts_with("decl|trait ") or row.starts_with("decl|const "):
+            row_needs_decl_hir = true
+        elif row.starts_with("layout|"):
+            val hdr = module_tldr_strip_pub_v1(row.substring(7).trim()).trim()
+            if hdr.starts_with("enum "):
+                row_needs_decl_hir = true
+        elif row.starts_with("decl|type "):
+            val sig_at = row.index_of(" sig=")
+            if sig_at >= 0:
+                val hdr = module_tldr_strip_pub_v1(row.substring(sig_at + 5).trim()).trim()
+                if hdr.starts_with("enum "):
+                    row_needs_decl_hir = true
+        if row_needs_class_hir and row_needs_decl_hir:
+            return (true, true)
+    (row_needs_class_hir, row_needs_decl_hir)
+
+fn _unit_tldr_end_transient_scope_v1() -> bool:
+    # Exact teardown order matching driver_end_transient_parse_scope: end the
+    # transient scope BEFORE replacing any process-lifetime frontend globals.
+    val ended = transient_scope_end()
+    flat_pool_capture_release_parse_scratch_v1()
+    compiler_coverage_inventory_release_parse_scratch()
+    placeholder_release_parse_scratch()
+    lexer_release_parse_source_globals()
+    interp_brace_warnings_reset()
+    pp_release_parse_scratch()
+    core_token_text_intern_reset()
+    ast_reset()
+    ended
+
 fn _unit_tldr_plan_core_v1(unit_id: text, root: text, picked: [text], module_paths: Dict<text, text>,
         source_contents: Dict<text, text>, hir_shard_queue: text,
         emit_fallback_logs: bool, packs: [TldrPackViewV1] = [],
@@ -329,6 +386,7 @@ fn _unit_tldr_plan_core_v1(unit_id: text, root: text, picked: [text], module_pat
                 frontier.push(module_id)
     var pos = 0
     var summaries = 0
+    ast_prepare_persistent_owner_v1()
     while pos < frontier.len():
         val module_id = frontier[pos]
         pos = pos + 1
@@ -353,16 +411,24 @@ fn _unit_tldr_plan_core_v1(unit_id: text, root: text, picked: [text], module_pat
         if seen_paths.contains_key(path_key):
             continue
         seen_paths[path_key] = true
-        var built_list: [ModuleSurface] = []
-        var fallback_reason = "no-summary-surface"
-        var fact_reason = "no-summary-surface"
+        var iter_had_summary = false
+        var iter_has_fallback_row = false
+        var iter_missing_hirkey = false
+        var has_kept_surface = false
+        var kept_surface: ModuleSurface? = None
+        var has_required_nominals = false
+        var iter_required_nominals: [text] = []
+        var iter_fallback_reason = "no-summary-surface"
+        var iter_fact_reason = "no-summary-surface"
         # A package `__init__.spl` row never takes a summary surface in the
         # streaming loop (it is parsed for its manifest facts), so a summary
         # here left the row a placeholder and every importer unready (bug
         # per_file_unit_closure_incomplete_2026-11-22). Parse it as a fallback.
         if _unit_tldr_is_init_path_v1(src_path):
-            fact_reason = "init-module"
+            iter_fact_reason = "init-module"
         else:
+            val parser_generation = parser_initialization_generation_v1()
+            val scope_owned = transient_scope_begin()
             var summary_rows: [text]? = None
             if ir_shm_active and packs.len() > 0:
                 summary_rows = unit_tldr_lookup_in_packs_v1(packs, module_id, source)
@@ -370,79 +436,133 @@ fn _unit_tldr_plan_core_v1(unit_id: text, root: text, picked: [text], module_pat
                 summary_rows = tldr_summary_ensure_v1(root, module_id, source)
             match summary_rows:
                 case Option.Some(rows):
-                    summaries = summaries + 1
+                    iter_had_summary = true
                     var has_summary_fallback_row = false
                     for r in rows:
                         if r.starts_with("fallback|"):
                             has_summary_fallback_row = true
                             break
                     if has_summary_fallback_row:
-                        summary_fallback_rows_count = summary_fallback_rows_count + 1
-                    val required_nominals = unit_tldr_required_nominals_v1(rows)
-                    # A summary surface gives MIR free-function call origins only -- no
-                    # method origins, no class/struct layout, and no provider HIR globals,
-                    # enums, or traits (`provider.constants`, `provider.enums`,
-                    # `provider.traits` are read from provider `HirModule`s during MIR
-                    # lowering). Until its unit publishes the `.hirkey` interface-HIR
-                    # sidecar, parse its source (bugs
-                    # per_file_unit_imported_class_method_origin_2026-11-22 and
-                    # per_file_unit_imported_const_enum_trait_provider_2026-11-25).
-                    if val summary = module_surface_from_tldr_v1(module_id, rows):
-                        # Rejected target-neutral summaries may contain inactive
-                        # configured declarations; their parsed source owns HIR.
-                        if required_nominals.len() > 0:
-                            required_nominals_by_path[src_path] = required_nominals
-                        val needs_class_hir = unit_tldr_nominal_hir_required_v1(
-                            required_nominals, summary.composite_values.len(), summary.impls.len())
-                        val needs_decl_hir = summary.constant_values.len() > 0 or summary.enum_values.len() > 0 or summary.trait_values.len() > 0
-                        val has_fpt2_iface = ir_shm_active and fpt2_provider_modules.contains_key(module_id)
-                        if (needs_class_hir or needs_decl_hir) and
-                                not has_fpt2_iface and
-                                not hir_shard_key_sidecar_published_v1(effective_queue, src_path):
-                            fallback_reason = if needs_class_hir: "class-without-interface-hir" else: "decl-without-interface-hir"
-                            fact_reason = fallback_reason
-                            missing_hirkey_modules.push(module_id)
-                        else:
-                            built_list.push(summary)
-                    elif has_summary_fallback_row:
-                        fact_reason = "summary-fallback-rows"
+                        iter_has_fallback_row = true
+                        iter_fact_reason = "summary-fallback-rows"
                     else:
-                        # Clean summary the stub builder still refused: name why.
-                        fact_reason = "summary-rejected:" + module_surface_tldr_reject_reason_v1(module_id, rows)
+                        val (stub_text, stub_reject) = module_surface_tldr_stub_source_with_reason_v1(rows)
+                        if stub_reject != "":
+                            iter_fact_reason = "summary-rejected:" + stub_reject
+                        else:
+                            val required_nominals = unit_tldr_required_nominals_v1(rows)
+                            # A summary surface gives MIR free-function call origins only -- no
+                            # method origins, no class/struct layout, and no provider HIR globals,
+                            # enums, or traits (`provider.constants`, `provider.enums`,
+                            # `provider.traits` are read from provider `HirModule`s during MIR
+                            # lowering). Until its unit publishes the `.hirkey` interface-HIR
+                            # sidecar, parse its source without wasting a stub parse (bugs
+                            # per_file_unit_imported_class_method_origin_2026-11-22 and
+                            # per_file_unit_imported_const_enum_trait_provider_2026-11-25).
+                            val has_fpt2_iface = ir_shm_active and fpt2_provider_modules.contains_key(module_id)
+                            val (row_needs_class_hir, row_needs_decl_hir) = _unit_tldr_rows_need_hir_v1(rows, required_nominals)
+                            if (row_needs_class_hir or row_needs_decl_hir) and
+                                    not has_fpt2_iface and
+                                    not hir_shard_key_sidecar_published_v1(effective_queue, src_path):
+                                if required_nominals.len() > 0:
+                                    iter_required_nominals = required_nominals
+                                    has_required_nominals = true
+                                iter_fallback_reason = if row_needs_class_hir: "class-without-interface-hir" else: "decl-without-interface-hir"
+                                iter_fact_reason = iter_fallback_reason
+                                iter_missing_hirkey = true
+                            else:
+                                val (built_opt, build_reject) = module_surface_from_tldr_stub_with_reason_v1(module_id, stub_text)
+                                if built_opt.is_some():
+                                    val summary = built_opt.unwrap()
+                                    if required_nominals.len() > 0:
+                                        iter_required_nominals = required_nominals
+                                        has_required_nominals = true
+                                    val needs_class_hir = unit_tldr_nominal_hir_required_v1(
+                                        required_nominals, summary.composite_values.len(), summary.impls.len())
+                                    val needs_decl_hir = summary.constant_values.len() > 0 or summary.enum_values.len() > 0 or summary.trait_values.len() > 0
+                                    if (needs_class_hir or needs_decl_hir) and
+                                            not has_fpt2_iface and
+                                            not hir_shard_key_sidecar_published_v1(effective_queue, src_path):
+                                        iter_fallback_reason = if needs_class_hir: "class-without-interface-hir" else: "decl-without-interface-hir"
+                                        iter_fact_reason = iter_fallback_reason
+                                        iter_missing_hirkey = true
+                                    else:
+                                        # The summary surface is built from the module id, so its
+                                        # canonical path is synthetic (<cwd>/<module/path>.spl). Bind
+                                        # it to the admitted source row: the worker readiness walk keys
+                                        # on surface.canonical_path (bug per_file_lane_unit_mir_physical_
+                                        # ownership_missing_hir_2026-11-12, layer 2).
+                                        var bound: ModuleSurface = summary
+                                        bound.canonical_path = path_key
+                                        val admitted_logical = module_surface_admitted_logical_id_v1(src_path, admitted_roots)
+                                        val derived_logical = if admitted_logical != "":
+                                            admitted_logical
+                                        else:
+                                            module_logical_name_from_path(src_path)
+                                        if derived_logical != "" and not derived_logical.contains("/"):
+                                            bound.logical_name = derived_logical
+                                            bound.canonical_name = module_canonical_fold_name(derived_logical)
+                                        # Bind the physical content identity too: a second admitted row
+                                        # for the same file (lib.X / std.X twin) takes the registry's
+                                        # alias lane, which rejects a surface whose length/hash differ
+                                        # from the row's source ("conflicting physical source"). The
+                                        # summary builder leaves both at 0.
+                                        bound.content_length = source.byte_len()
+                                        bound.content_hash = module_surface_content_hash(source)
+                                        kept_surface = Some(bound)
+                                        has_kept_surface = true
+                                else:
+                                    iter_fact_reason = "summary-rejected:" + build_reject
                 case Option.None:
-                    fact_reason = "missing-or-unverified-tldr"
-        if built_list.len() > 0:
-            # The summary surface is built from the module id, so its
-            # canonical path is synthetic (<cwd>/<module/path>.spl). Bind
-            # it to the admitted source row: the worker readiness walk keys
-            # on surface.canonical_path (bug per_file_lane_unit_mir_physical_
-            # ownership_missing_hir_2026-11-12, layer 2).
-            var bound: ModuleSurface = built_list[0]
-            bound.canonical_path = path_key
-            val admitted_logical = module_surface_admitted_logical_id_v1(src_path, admitted_roots)
-            val derived_logical = if admitted_logical != "":
-                admitted_logical
-            else:
-                module_logical_name_from_path(src_path)
-            if derived_logical != "" and not derived_logical.contains("/"):
-                bound.logical_name = derived_logical
-                bound.canonical_name = module_canonical_fold_name(derived_logical)
-            # Bind the physical content identity too: a second admitted row
-            # for the same file (lib.X / std.X twin) takes the registry's
-            # alias lane, which rejects a surface whose length/hash differ
-            # from the row's source ("conflicting physical source"). The
-            # summary builder leaves both at 0.
-            bound.content_length = source.byte_len()
-            bound.content_hash = module_surface_content_hash(source)
-            surfaces.push(bound)
-        else:
+                    iter_fact_reason = "missing-or-unverified-tldr"
+            if scope_owned:
+                val parser_entered = parser_initialization_generation_v1() != parser_generation
+                if parser_entered:
+                    representation_parser_release_frames_v1()
+                decl_pools_release_parse_scratch_v1()
+                if not transient_scope_pause():
+                    val _ended_err = _unit_tldr_end_transient_scope_v1()
+                    panic("unit TLDR transient scope pause failed for {src_path}")
+                val frontend_ok = frontend_promote_retained_parse_owners_v1(parser_entered)
+                val capture_ok = flat_pool_capture_registry_promote_transient_owner_v1()
+                if not (frontend_ok and capture_ok):
+                    val _ended_err = _unit_tldr_end_transient_scope_v1()
+                    panic("unit TLDR frontend owner promotion failed for {src_path}: frontend={frontend_ok} capture={capture_ok}")
+                if has_kept_surface:
+                    val ks = kept_surface.unwrap()
+                    if not module_surface_promote(ks):
+                        val _ended_err = _unit_tldr_end_transient_scope_v1()
+                        panic("unit TLDR module surface promotion failed for {src_path}")
+                    surfaces.push(ks)
+                if has_required_nominals and not transient_promote(iter_required_nominals):
+                    val _ended_err = _unit_tldr_end_transient_scope_v1()
+                    panic("unit TLDR required nominals promotion failed for {src_path}")
+                if not transient_promote(iter_fallback_reason):
+                    val _ended_err = _unit_tldr_end_transient_scope_v1()
+                    panic("unit TLDR fallback reason promotion failed for {src_path}")
+                if not transient_promote(iter_fact_reason):
+                    val _ended_err = _unit_tldr_end_transient_scope_v1()
+                    panic("unit TLDR fact reason promotion failed for {src_path}")
+                if not _unit_tldr_end_transient_scope_v1():
+                    panic("unit TLDR transient scope end failed for {src_path}")
+            elif has_kept_surface:
+                surfaces.push(kept_surface.unwrap())
+        if iter_had_summary:
+            summaries = summaries + 1
+        if iter_has_fallback_row:
+            summary_fallback_rows_count = summary_fallback_rows_count + 1
+        if has_required_nominals:
+            required_nominals_by_path[src_path] = iter_required_nominals
+        if iter_missing_hirkey:
+            missing_hirkey_modules.push(module_id)
+        if not has_kept_surface:
             fallback_modules.push(module_id)
-            fallback_reasons_by_module[module_id] = fact_reason
+            fallback_reasons_by_module[module_id] = iter_fact_reason
             if not parse_path_set.contains_key(src_path):
                 parse_path_set[src_path] = true
                 parse_paths.push(src_path)
             if emit_fallback_logs:
-                eprint("[tldr-fallback] module={module_id} reason={fallback_reason} fact={fact_reason} source-load=1")
+                eprint("[tldr-fallback] module={module_id} reason={iter_fallback_reason} fact={iter_fact_reason} source-load=1")
         for spec in tldr_route_import_specs_v1(source, true):
             val next_id = unit_tldr_relative_module_id_v1(spec.0, src_path)
             if next_id == "":

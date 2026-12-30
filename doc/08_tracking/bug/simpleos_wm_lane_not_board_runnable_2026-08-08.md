@@ -1,7 +1,7 @@
 # SimpleOS WM/render lane is component-evidence only — not an integrated runnable WM, not board-runnable
 
 Date: 2026-08-08
-Status: OPEN (P2) — moved from BLOCKED (2026-12-19; qmp_w3_stage4 software/image blocker, not purely HW-blocked)
+Status: VERIFICATION_PENDING (P2) — 2026-12-26 o6-qemu-ci-fw-fpga: fixed `check-simpleos-arm64-wm-qemu-readiness.shs` ramfb probe (now `ready`, RC=0 on thor); `x86-64` readiness dry_run_parse=true (`grub`); `check-kv260-simpleos-boot-release.shs` exits 2 (not vacuous 0); awaits Stage-4 WM kernel ELF + physical board
 Rule invoked: `.claude/rules/board-runnable.md`
 
 ## Verdict

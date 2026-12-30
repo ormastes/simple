@@ -1,0 +1,171 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl
+# @cover src/compiler/80.driver/driver_aop_advice_targets.spl
+"""
+# Returned struct free: user-defined fn Ok / fn Err / fn Some is not a builtin wrapper
+
+Regression spec for `function_named_ok_or_err_is_accepted_2026-12-24`:
+`rsf_is_result_literal_v1` and `rsf_wrapper_ctor_name_v1` previously recognized a
+freshly allocated Result/Option box by bare callee name (`Ok`, `Err`, `Some`, `None`).
+If a module declared its own `fn Err(...)` / `fn Ok(...)` / `fn Some(...)` returning
+a stored value, release analysis misclassified callers of a function returning that
+call as owning a fresh box and emitted `rt_free` on a still-live value.
+
+Both helpers now check the callee symbol's `builtin_method_tag`
+(`BUILTIN_METHOD_RESULT_OK` / `BUILTIN_METHOD_RESULT_ERR` /
+`BUILTIN_METHOD_OPTION_SOME` / `BUILTIN_METHOD_OPTION_NONE`), which HIR lowering
+stamps only on unresolved builtin constructors, never on user/imported functions.
+"""
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.{rsf_makes_every_result_v1}
+use compiler.mir.mir_instructions.*
+
+fn _lower_hir_and_mir(src: text) -> (HirModule, MirModule):
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = true
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    (hir, mir)
+
+fn _find_hir_fn(hir: HirModule, name: text) -> HirFunction?:
+    for func in hir.functions.values():
+        if func.name == name and not func.is_method:
+            return Some(func)
+    None
+
+fn _rt_free_calls_in(mir: MirModule, mir_function_name: text) -> i64:
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+val _SHADOW_ERR_SRC =
+    "struct Memo:\n" +
+    "    v: i64\n" +
+    "var STORED: [Result<Memo, text>] = []\n" +
+    "fn Err(msg: text) -> Result<Memo, text>:\n" +
+    "    STORED[0]\n" +
+    "fn advice_like(flag: bool) -> Result<Memo, text>:\n" +
+    "    if flag:\n" +
+    "        return Ok(Memo(v: 1))\n" +
+    "    Err(\"bad\")\n" +
+    "fn call_advice_like() -> i64:\n" +
+    "    val r = advice_like(false)\n" +
+    "    if r.is_ok():\n" +
+    "        return r.unwrap().v\n" +
+    "    0\n"
+
+val _SHADOW_OK_SRC =
+    "struct Memo:\n" +
+    "    v: i64\n" +
+    "var STORED: [Result<Memo, text>] = []\n" +
+    "fn Ok(m: Memo) -> Result<Memo, text>:\n" +
+    "    STORED[0]\n" +
+    "fn make_wrapped(n: i64) -> Result<Memo, text>:\n" +
+    "    Ok(Memo(v: n))\n" +
+    "fn drop_wrapped() -> i64:\n" +
+    "    val r = make_wrapped(7)\n" +
+    "    if r.is_ok():\n" +
+    "        return r.unwrap().v\n" +
+    "    0\n"
+
+val _SHADOW_SOME_SRC =
+    "struct Memo:\n" +
+    "    v: i64\n" +
+    "var STORED_OPT: [Option<Memo>] = []\n" +
+    "fn Some(m: Memo) -> Option<Memo>:\n" +
+    "    STORED_OPT[0]\n" +
+    "fn make_opt(n: i64) -> Option<Memo>:\n" +
+    "    if n < 0:\n" +
+    "        return None\n" +
+    "    Some(Memo(v: n))\n" +
+    "fn read_opt() -> i64:\n" +
+    "    val r = make_opt(3)\n" +
+    "    if r.is_some():\n" +
+    "        return r.unwrap().v\n" +
+    "    0\n"
+
+val _GENUINE_BUILTIN_SRC =
+    "struct Memo:\n" +
+    "    v: i64\n" +
+    "fn make_res(flag: bool) -> Result<Memo, text>:\n" +
+    "    if flag:\n" +
+    "        return Ok(Memo(v: 1))\n" +
+    "    Err(\"bad\")\n" +
+    "fn read_res() -> i64:\n" +
+    "    val r = make_res(true)\n" +
+    "    if r.is_ok():\n" +
+    "        return r.unwrap().v\n" +
+    "    0\n" +
+    "fn make_opt(n: i64) -> Option<Memo>:\n" +
+    "    if n < 0:\n" +
+    "        return None\n" +
+    "    Some(Memo(v: n))\n" +
+    "fn read_opt() -> i64:\n" +
+    "    val r = make_opt(3)\n" +
+    "    if r.is_some():\n" +
+    "        return r.unwrap().v\n" +
+    "    0\n"
+
+describe "returned_struct_free_v1 ignores shadowed user fn Ok / fn Err / fn Some":
+    it "refuses to classify a function calling a user-defined fn Err as making a fresh Result":
+        val (hir, mir) = _lower_hir_and_mir(_SHADOW_ERR_SRC)
+        val fn_def = _find_hir_fn(hir, "advice_like").unwrap()
+        expect(rsf_makes_every_result_v1(fn_def, Some(hir.symbols))).to_equal(false)
+        expect(_rt_free_calls_in(mir, "call_advice_like")).to_equal(0)
+
+    it "refuses to classify a function calling a user-defined fn Ok as making a fresh Result":
+        val (hir, mir) = _lower_hir_and_mir(_SHADOW_OK_SRC)
+        val fn_def = _find_hir_fn(hir, "make_wrapped").unwrap()
+        expect(rsf_makes_every_result_v1(fn_def, Some(hir.symbols))).to_equal(false)
+        expect(_rt_free_calls_in(mir, "drop_wrapped")).to_equal(0)
+
+    it "refuses to classify a function calling a user-defined fn Some as making a fresh Option":
+        val (_hir, mir) = _lower_hir_and_mir(_SHADOW_SOME_SRC)
+        expect(_rt_free_calls_in(mir, "read_opt")).to_equal(0)
+
+    it "fails closed when rsf_makes_every_result_v1 is called without a symbol table":
+        val (hir, _mir) = _lower_hir_and_mir(_GENUINE_BUILTIN_SRC)
+        val fn_def = _find_hir_fn(hir, "make_res").unwrap()
+        expect(rsf_makes_every_result_v1(fn_def)).to_equal(false)
+
+    it "still recognizes genuine unshadowed builtin Ok / Err / Some / None":
+        val (hir, mir) = _lower_hir_and_mir(_GENUINE_BUILTIN_SRC)
+        val fn_def = _find_hir_fn(hir, "make_res").unwrap()
+        expect(rsf_makes_every_result_v1(fn_def, Some(hir.symbols))).to_equal(true)
+        expect(_rt_free_calls_in(mir, "read_res") > 0).to_equal(true)
+        expect(_rt_free_calls_in(mir, "read_opt") > 0).to_equal(true)

@@ -1,0 +1,174 @@
+# Hardening regression spec for JSON, YAML, and crypto validation/bounds/perf fixes.
+
+use std.spec.{describe, it, expect}
+use std.common.json.parser.{json_parse_with_error, json_parse_strict_with_error, json_parse_strict_bounded_with_error, json_parse_limits_default}
+use std.common.json.serializer.{json_indent, json_serialize}
+use std.common.json.path_ops.{json_path_get, json_path_set, json_path_delete, json_path_has}
+use std.common.json.validation.{json_deep_equals, json_deep_clone, json_validate_schema}
+use std.common.json.jsonl.{jsonl_content_is_valid}
+use std.common.json.types.{json_object, json_number, json_string, json_array, json_to_number, json_to_string}
+use std.common.yaml.parse.{yaml_parse, yaml_parse_scalar, yaml_parse_flow_mapping, yaml_parse_block}
+use std.common.yaml.serialize.{yaml_serialize}
+use std.common.yaml.validate.{yaml_parse_documents, yaml_create_anchor, yaml_create_alias, yaml_resolve_aliases}
+use std.common.yaml.types.{is_yaml_null, is_yaml_number, is_yaml_string, is_yaml_mapping, yaml_get_mapping_pairs, yaml_get_scalar_content, yaml_string}
+use std.common.crypto.chacha20_poly1305_dyn_abi.{simple_dyn_chacha20_poly1305_encrypt_v1}
+use std.common.sffi.dyn_bytes_abi.{dyn_bytes_abi_pack_lens, DYN_BYTES_ABI_ERR_ARGS}
+use std.common.crypto.purpose_release_stream.{tagged_digest_parse, streaming_release_digest_new}
+use lib.common.crypto.x25519_mlkem768.runner_artifact_provenance.{
+    X25519_MLKEM768_RUNNER_ARTIFACT_PROVENANCE_SCHEMA,
+    x25519_mlkem768_parse_runner_artifact_provenance}
+use lib.common.crypto.x25519_mlkem768.evidence_contract.{x25519_mlkem768_constant_time_list_equal}
+use lib.common.crypto.x25519_mlkem768.raw_workload_binding.{x25519_mlkem768_raw_workload_sha256}
+
+fn _prov_envelope() -> text:
+    val sha = "a" * 64
+    "schema=" + X25519_MLKEM768_RUNNER_ARTIFACT_PROVENANCE_SCHEMA + "\n" +
+    "status=pass\nbackend=cuda\n" +
+    "artifact_path=build/evidence/runner\n" +
+    "artifact_sha256=" + sha + "\n" +
+    "source_path=src/app/runner.spl\n" +
+    "source_sha256=" + sha + "\n" +
+    "compiler_artifact_sha256=" + sha + "\n" +
+    "compiler_provenance_sha256=" + sha + "\n" +
+    "build_command_sha256=" + sha + "\n" +
+    "completed_gate=native-runner-build\n"
+
+fn _make_deep_json_array(depth: i64) -> any:
+    var v = json_number(1)
+    var i = 0
+    while i < depth:
+        v = json_array([v])
+        i = i + 1
+    v
+
+fn _make_deep_yaml_block(depth: i64) -> text:
+    var lines: [text] = []
+    var i = 0
+    while i < depth:
+        lines.push(" ".repeat(i * 2) + "k" + i.to_text() + ":")
+        i = i + 1
+    lines.push(" ".repeat(depth * 2) + "leaf: ok")
+    lines.join("\n")
+
+describe "JSON hardening":
+    it "rejects deeply nested JSON in non-bounded entrypoints":
+        val deep = "[".repeat(300) + "]".repeat(300)
+        val r1 = json_parse_with_error(deep)
+        expect(r1.1).to_contain("max_depth")
+        val r2 = json_parse_strict_with_error(deep)
+        expect(r2.1).to_contain("max_depth")
+        val r3 = json_parse_strict_bounded_with_error(deep, json_parse_limits_default())
+        expect(r3.1).to_contain("max_depth")
+
+    it "caps json_indent safely without overflow":
+        expect(json_indent(1000000, 1000000).byte_len()).to_equal(4096)
+        expect(json_indent(2, 3)).to_equal("      ")
+
+    it "guards json_serialize, json_deep_equals, and json_deep_clone at max depth":
+        val deep = _make_deep_json_array(260)
+        expect(json_serialize(deep)).to_contain("null")
+        expect(json_deep_equals(deep, deep)).to_equal(false)
+        expect(json_deep_clone(deep).is_none()).to_equal(true)
+
+    it "keeps json_path_delete from inserting missing intermediate keys":
+        val obj = json_object({"a": json_number(1)})
+        val after = json_path_delete(obj, "missing.nested.leaf")
+        expect(json_path_has(after, "missing")).to_equal(false)
+        expect(json_to_number(json_path_get(after, "a"))).to_equal(1.0)
+        val non_obj_mid = json_path_delete(obj, "a.b.c")
+        expect(json_to_number(json_path_get(non_obj_mid, "a"))).to_equal(1.0)
+
+    it "supports json_path_set across nested paths cleanly":
+        val updated = json_path_set(json_object({}), "x.y.z", json_string("ok"))
+        expect(json_to_string(json_path_get(updated, "x.y.z"))).to_equal("ok")
+
+    it "validates json_validate_schema and jsonl_content_is_valid":
+        val s_ok = json_validate_schema(json_number(1), json_object({"type": json_string("number")}))
+        expect(s_ok.0).to_equal(true)
+        val s_bad = json_validate_schema(json_string("hi"), json_object({"type": json_string("number")}))
+        expect(s_bad.0).to_equal(false)
+        expect(jsonl_content_is_valid(None)).to_equal(false)
+        expect(jsonl_content_is_valid(Some("{{\"a\":1}}\n{{\"b\":2}}"))).to_equal(true)
+
+describe "YAML hardening":
+    it "rejects malformed numeric scalars and keeps valid ones":
+        expect(is_yaml_number(yaml_parse_scalar("42"))).to_equal(true)
+        expect(is_yaml_number(yaml_parse_scalar("-3.14"))).to_equal(true)
+        expect(is_yaml_number(yaml_parse_scalar("1.5e-2"))).to_equal(true)
+        expect(is_yaml_string(yaml_parse_scalar("+"))).to_equal(true)
+        expect(is_yaml_string(yaml_parse_scalar("-"))).to_equal(true)
+        expect(is_yaml_string(yaml_parse_scalar("1.2.3"))).to_equal(true)
+        expect(is_yaml_string(yaml_parse_scalar("1e2e3"))).to_equal(true)
+
+    it "preserves colons inside flow mapping values":
+        val m = yaml_parse_flow_mapping("{url: https://example.com:8443/path}")
+        expect(is_yaml_mapping(m)).to_equal(true)
+        val pairs = yaml_get_mapping_pairs(m)
+        expect(pairs.len()).to_equal(1)
+        expect(yaml_get_scalar_content(pairs[0].1)).to_equal("https://example.com:8443/path")
+
+    it "handles blank line before indented child block and caps nesting depth":
+        val with_blank = "parent:\n\n  child: value\n"
+        val parsed = yaml_parse_block(with_blank)
+        expect(is_yaml_mapping(parsed)).to_equal(true)
+        val top_pairs = yaml_get_mapping_pairs(parsed)
+        expect(top_pairs.len()).to_equal(1)
+        expect(is_yaml_mapping(top_pairs[0].1)).to_equal(true)
+
+        val too_deep = yaml_parse_block(_make_deep_yaml_block(135))
+        expect(is_yaml_mapping(too_deep)).to_equal(true)
+        expect(yaml_serialize(too_deep, "flow")).to_contain("null")
+
+    it "preserves multi-byte UTF-8 in yaml_parse_documents and skips non-anchor entries":
+        val docs = yaml_parse_documents("msg: café 日本語\n---\nmsg: 😀")
+        expect(docs.len()).to_equal(2)
+        val p0 = yaml_get_mapping_pairs(docs[0])
+        expect(yaml_get_scalar_content(p0[0].1)).to_equal("café 日本語")
+        val p1 = yaml_get_mapping_pairs(docs[1])
+        expect(yaml_get_scalar_content(p1[0].1)).to_equal("😀")
+
+        val alias = yaml_create_alias("target")
+        val anchor = yaml_create_anchor("target", yaml_string("hit"))
+        val resolved = yaml_resolve_aliases(alias, [yaml_string("not-an-anchor"), anchor])
+        expect(yaml_get_scalar_content(resolved)).to_equal("hit")
+
+describe "Crypto hardening":
+    it "rejects invalid frames in chacha20_poly1305 dyn ABI before output":
+        val lens = dyn_bytes_abi_pack_lens(0, 16)
+        expect(simple_dyn_chacha20_poly1305_encrypt_v1(0, 0, lens)).to_equal(DYN_BYTES_ABI_ERR_ARGS)
+
+    it "uses byte offsets in tagged_digest_parse and rejects UTF-8 prefix":
+        val bad = "é:" + ("a" * 64)
+        expect(tagged_digest_parse(bad).is_err()).to_equal(true)
+        val good = "sha256:" + ("a" * 64)
+        expect(tagged_digest_parse(good).is_ok()).to_equal(true)
+        var s = streaming_release_digest_new()
+        s.update([1u8, 2u8, 3u8])
+        expect(s.total_bytes()).to_equal(3)
+
+    it "rejects leading/trailing whitespace and traversal paths in runner provenance":
+        val base = _prov_envelope()
+        expect(x25519_mlkem768_parse_runner_artifact_provenance(base).is_ok()).to_equal(true)
+        expect(x25519_mlkem768_parse_runner_artifact_provenance("\n" + base).is_err()).to_equal(true)
+        expect(x25519_mlkem768_parse_runner_artifact_provenance(" " + base).is_err()).to_equal(true)
+        expect(x25519_mlkem768_parse_runner_artifact_provenance(
+            base.replace("artifact_path=build/evidence/runner", "artifact_path=build/..")).is_err()).to_equal(true)
+        expect(x25519_mlkem768_parse_runner_artifact_provenance(
+            base.replace("artifact_path=build/evidence/runner", "artifact_path=./runner")).is_err()).to_equal(true)
+        expect(x25519_mlkem768_parse_runner_artifact_provenance(
+            base.replace("artifact_path=build/evidence/runner", "artifact_path=build/ev\trunner")).is_err()).to_equal(true)
+
+    it "handles extreme i64 differences in constant-time list compare without overflow":
+        expect(x25519_mlkem768_constant_time_list_equal([0, 1], [0, 1])).to_equal(true)
+        expect(x25519_mlkem768_constant_time_list_equal([0], [9223372036854775807])).to_equal(false)
+
+    it "computes raw workload binding digest deterministically for valid 32-byte inputs":
+        val b32 = [1u8; 32]
+        var l32 = []
+        var i = 0
+        while i < 32:
+            l32.push(i)
+            i = i + 1
+        val d1 = x25519_mlkem768_raw_workload_sha256(b32, l32, l32, b32, l32)
+        expect(d1.is_ok()).to_equal(true)
+        expect(d1.unwrap().byte_len()).to_equal(64)

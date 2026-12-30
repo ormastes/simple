@@ -1,0 +1,315 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-TEXTFIELD-TEXTAREA-P1E
+# @cover src/lib/common/ui/widget_draw_ir.spl 80%
+# @cover src/lib/common/ui/widget_hit.spl 80%
+# @cover src/lib/nogc_sync_mut/ui/studio_chrome_primitives.spl 80%
+# @cover src/app/ui_showcase/showcase_core.spl 80%
+# @cover src/app/ui_showcase/hosts/host_gui.spl 80%
+"""
+# Widget TextArea Draw-IR, Drag-Selection, Focus Retention & Inline Chrome Spec
+
+Verifies Lane P1-E deliverables:
+1. `WidgetKind.Textarea` emits opaque Studio content-well Draw-IR commands with
+   multi-line rows clipped to bounds, active selection highlight rects, focused
+   2px accent border, and caret at cursor row/col.
+2. `widget_hit` supports UTF-8 codepoint-safe editing, type-to-replace selection,
+   backspace/delete active selection, and LTR/RTL pointer drag-selection.
+3. `showcase_core` focuses text inputs on `pointer_down`, retains focus and
+   selection on drag-out release, and handles `Cmd/Ctrl+C/X/V/A` alongside
+   `host_gui` shortcut decoding.
+4. `studio_draw_address_field` and `studio_draw_find_bar` draw the caret,
+   selection highlight, and IME preedit at the true cursor codepoint position
+   while preserving backwards-compatible call signatures.
+"""
+
+use std.spec.{describe, it, expect, step}
+use common.ui.builder.{column, textarea, text_field, with_height, build_tree_with_title}
+use common.ui.widget.{WidgetNode, WidgetRect}
+use common.ui.layout.{compute_layout, find_rect}
+use common.ui.draw_ir.{DrawIrComposition, DrawIrCommand}
+use common.ui.widget_draw_ir.{widget_tree_to_draw_ir_cpu}
+use common.ui.widget_hit.{
+    widget_dispatch_key,
+    widget_dispatch_pointer_down,
+    widget_dispatch_pointer_move,
+    widget_dispatch_pointer_up,
+    widget_selected_text,
+    widget_select_all
+}
+use common.ui.host_input_event.{
+    HostInputEvent, HOST_BTN_LEFT, HOST_MOD_CTRL, HOST_MOD_META,
+    host_pointer_down, host_pointer_move, host_pointer_up, host_key_down
+}
+use common.ui.key_code.{CANON_A, CANON_C, CANON_V, CANON_X}
+use app.ui_showcase.showcase_core.{
+    showcase_build, showcase_apply, SC_PROBE_INPUT
+}
+use app.ui_showcase.hosts.host_gui.{gui_event_to_host, gui_shortcut_action}
+use nogc_sync_mut.ui.gui_renderer.{GuiWindowEvent, GUI_EVT_KEYBOARD}
+use nogc_sync_mut.ui.studio_font_kit.{studio_resolve_multiscript_fonts, studio_prefix_advances_px}
+use nogc_sync_mut.ui.studio_chrome_primitives.{
+    studio_compute_inline_field_layout,
+    studio_draw_address_field,
+    studio_draw_find_bar
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgba}
+
+fn _all_cmds(comp: DrawIrComposition) -> [DrawIrCommand]:
+    var out: [DrawIrCommand] = []
+    for batch in comp.batches:
+        for cmd in batch.commands:
+            out.push(cmd)
+    out
+
+fn _find_cmd(cmds: [DrawIrCommand], id: text) -> DrawIrCommand?:
+    for cmd in cmds:
+        if cmd.component_id == id:
+            return Some(cmd)
+    None
+
+fn _node_rect(root: WidgetNode, id: text, w: i32, h: i32) -> WidgetRect:
+    val rects = compute_layout(root, 0, 0, w, h)
+    match find_rect(rects, id):
+        case Some(r): r
+        case None: WidgetRect.new(id, 0, 0, 0, 0)
+
+describe "Widget Draw-IR — Textarea multi-line emission":
+
+    it "emits opaque content well, focus border, clipped multi-line rows, selection rects, and row/col caret":
+        step("Build a focused multi-line textarea with selection spanning two lines and 6 rows inside a 64px box")
+        val ta = with_height(
+            textarea("ta_draw", "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta", "Notes...", 4),
+            64
+        )
+        ta.set_prop("ui_focus", "true")
+        ta.set_prop("selection_start", "2")
+        ta.set_prop("selection_end", "8")
+        ta.set_prop("caret", "8")
+        val tree = build_tree_with_title(column("ta_root", [ta]), "ta", "liquid_dark")
+        val cmds = _all_cmds(widget_tree_to_draw_ir_cpu(tree.root_node(), 240, 120))
+
+        step("Verify opaque field well, interactive hit rect, and 2px focus border")
+        val outer_opt = _find_cmd(cmds, "ta_draw")
+        expect(outer_opt.is_some()).to_equal(true)
+        expect(outer_opt!.hit_rect.present).to_equal(true)
+        val focus_opt = _find_cmd(cmds, "ta_draw-focus-border")
+        expect(focus_opt.is_some()).to_equal(true)
+        val field_opt = _find_cmd(cmds, "ta_draw-field")
+        expect(field_opt.is_some()).to_equal(true)
+        expect((field_opt!.color >> 24) & 0xFFu32).to_equal(0xFFu32)
+
+        step("Verify visible lines are emitted and overflow lines are clipped out")
+        val line0 = _find_cmd(cmds, "ta_draw-line-0")
+        val line1 = _find_cmd(cmds, "ta_draw-line-1")
+        val line5 = _find_cmd(cmds, "ta_draw-line-5")
+        expect(line0.is_some()).to_equal(true)
+        expect(line0!.text_value).to_equal("alpha")
+        expect(line0!.clip_rect.present).to_equal(true)
+        expect(line1.is_some()).to_equal(true)
+        expect(line1!.text_value).to_equal("beta")
+        expect(line1!.y).to_be_greater_than(line0!.y)
+        expect(line5.is_some()).to_equal(false)
+
+        step("Verify multi-line selection highlight rects and caret at row 1 col 2")
+        val sel0 = _find_cmd(cmds, "ta_draw-sel-0")
+        val sel1 = _find_cmd(cmds, "ta_draw-sel-1")
+        expect(sel0.is_some()).to_equal(true)
+        expect(sel1.is_some()).to_equal(true)
+        expect(sel0!.width).to_be_greater_than(0)
+        expect(sel1!.width).to_be_greater_than(0)
+        val caret = _find_cmd(cmds, "ta_draw-caret")
+        expect(caret.is_some()).to_equal(true)
+        expect(caret!.width).to_equal(2)
+        expect(caret!.y).to_be_greater_than(line0!.y)
+
+describe "widget_hit — selection replacement, UTF-8 safety & drag selection":
+
+    it "replaces active selection when typing a char (LTR and RTL) and deletes selection on backspace/delete":
+        step("Type a character with LTR selection [1, 4) in 'hello'")
+        val tf = text_field("sel_tf", "hello", "")
+        tf.set_prop("selection_start", "1")
+        tf.set_prop("selection_end", "4")
+        tf.set_prop("caret", "4")
+        widget_dispatch_key("sel_tf", "X")
+        expect(tf.get_prop("value")).to_equal("hXo")
+        expect(tf.get_prop("caret")).to_equal("2")
+        expect(tf.get_prop("selection_start")).to_equal("2")
+        expect(tf.get_prop("selection_end")).to_equal("2")
+
+        step("Backspace with RTL selection [4, 1) deletes range and positions caret at min=1")
+        tf.set_prop("value", "abcdef")
+        tf.set_prop("selection_start", "4")
+        tf.set_prop("selection_end", "1")
+        tf.set_prop("caret", "1")
+        widget_dispatch_key("sel_tf", "backspace")
+        expect(tf.get_prop("value")).to_equal("aef")
+        expect(tf.get_prop("caret")).to_equal("1")
+
+        step("Delete with active selection [0, 2) deletes selected range")
+        tf.set_prop("selection_start", "0")
+        tf.set_prop("selection_end", "2")
+        tf.set_prop("caret", "2")
+        widget_dispatch_key("sel_tf", "delete")
+        expect(tf.get_prop("value")).to_equal("f")
+        expect(tf.get_prop("caret")).to_equal("0")
+
+    it "keeps multi-byte UTF-8 codepoints intact across selection replace and backspace":
+        step("Edit Korean+ASCII string '한글ab테스트' using codepoint indices")
+        val tf = text_field("utf8_tf", "한글ab테스트", "")
+        tf.set_prop("selection_start", "2")
+        tf.set_prop("selection_end", "4")
+        tf.set_prop("caret", "4")
+        widget_dispatch_key("utf8_tf", "!")
+        expect(tf.get_prop("value")).to_equal("한글!테스트")
+        expect(tf.get_prop("caret")).to_equal("3")
+        widget_dispatch_key("utf8_tf", "backspace")
+        expect(tf.get_prop("value")).to_equal("한글테스트")
+        expect(tf.get_prop("caret")).to_equal("2")
+        widget_dispatch_key("utf8_tf", "backspace")
+        expect(tf.get_prop("value")).to_equal("한테스트")
+        expect(tf.get_prop("caret")).to_equal("1")
+
+    it "supports LTR and RTL pointer drag-selection in textfield and multi-line textarea":
+        step("Drag LTR across 'abcdef' in textfield")
+        val tf = with_height(text_field("drag_tf", "abcdef", ""), 32)
+        val ta = with_height(textarea("drag_ta", "one\ntwo", "", 3), 64)
+        val root = column("drag_root", [tf, ta])
+        val r_tf = _node_rect(root, "drag_tf", 300, 140)
+        val r_ta = _node_rect(root, "drag_ta", 300, 140)
+
+        # Anchor at cp 1 (x + 5 + 7 = x + 12), drag right to cp 5 (x + 5 + 35 = x + 40)
+        widget_dispatch_pointer_down(root, 300, 140, r_tf.x + 12, r_tf.y + 10)
+        widget_dispatch_pointer_move(root, 300, 140, r_tf.x + 40, r_tf.y + 10)
+        widget_dispatch_pointer_up(root, 300, 140, r_tf.x + 40, r_tf.y + 10)
+        expect(tf.get_prop("ui_focus")).to_equal("true")
+        expect(widget_selected_text("drag_tf")).to_equal("bcde")
+
+        step("Drag RTL from cp 5 back to cp 1 in textfield")
+        widget_dispatch_pointer_down(root, 300, 140, r_tf.x + 40, r_tf.y + 10)
+        widget_dispatch_pointer_move(root, 300, 140, r_tf.x + 12, r_tf.y + 10)
+        widget_dispatch_pointer_up(root, 300, 140, r_tf.x + 12, r_tf.y + 10)
+        expect(widget_selected_text("drag_tf")).to_equal("bcde")
+        expect(tf.get_prop("caret")).to_equal("1")
+
+        step("Drag across two lines in textarea ('one\\ntwo')")
+        widget_dispatch_pointer_down(root, 300, 140, r_ta.x + 14, r_ta.y + 10)
+        widget_dispatch_pointer_move(root, 300, 140, r_ta.x + 21, r_ta.y + 28)
+        widget_dispatch_pointer_up(root, 300, 140, r_ta.x + 21, r_ta.y + 28)
+        expect(ta.get_prop("ui_focus")).to_equal("true")
+        expect(widget_selected_text("drag_ta")).to_equal("ne\ntw")
+
+describe "showcase_core & host_gui — pointer_down focus retention & shortcuts":
+
+    it "focuses text input on pointer_down and retains focus + selection when dragging outside the box":
+        step("Seed probe input with text and press inside it")
+        var st = showcase_build("sc_drag")
+        val target_id = "sc_drag{SC_PROBE_INPUT}"
+        val node = WidgetNode(id: target_id)
+        node.set_prop("value", "hello world")
+        val rect = _node_rect(st.tree.root_node(), target_id, 800, 600)
+
+        st = showcase_apply(st, host_pointer_down(rect.x + 12, rect.y + 8, HOST_BTN_LEFT), 800, 600)
+        expect(st.focused_id).to_equal(target_id)
+        expect(node.get_prop("ui_focus")).to_equal("true")
+
+        step("Drag far outside the input box and release at (0, 0)")
+        st = showcase_apply(st, host_pointer_move(rect.x + 200, rect.y + 8), 800, 600)
+        st = showcase_apply(st, host_pointer_up(0, 0, HOST_BTN_LEFT), 800, 600)
+        expect(st.focused_id).to_equal(target_id)
+        expect(node.get_prop("ui_focus")).to_equal("true")
+        expect(widget_selected_text(target_id)).to_equal("ello world")
+
+        step("Typing replaces the dragged selection cleanly")
+        st = showcase_apply(st, host_key_down(65, "i", 0), 800, 600)
+        expect(node.get_prop("value")).to_equal("hi")
+
+    it "handles Cmd/Ctrl+A/C/X/V shortcuts cleanly without leaking literal letters":
+        step("Verify host_gui decodes Cmd/Ctrl chords with empty ch and shortcut action")
+        val cmd_c_ev = gui_event_to_host(GuiWindowEvent(
+            native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 67,
+            btn: 0, pressed: true, x: 0.0, y: 0.0, mods: HOST_MOD_META
+        ))
+        expect(cmd_c_ev.is_some()).to_equal(true)
+        expect(gui_shortcut_action(cmd_c_ev!)).to_equal("copy")
+        match cmd_c_ev!:
+            HostInputEvent.Key(code, ch, down, mods):
+                expect(code).to_equal(CANON_C)
+                expect(ch).to_equal("")
+            _:
+                expect(false).to_equal(true)
+
+        step("Run Cmd+A, Cmd+C, Ctrl+X, Cmd+V inside showcase_core")
+        var st = showcase_build("sc_clip")
+        val target_id = "sc_clip{SC_PROBE_INPUT}"
+        val node = WidgetNode(id: target_id)
+        node.set_prop("value", "simple")
+        val rect = _node_rect(st.tree.root_node(), target_id, 800, 600)
+        st = showcase_apply(st, host_pointer_down(rect.x + 12, rect.y + 8, HOST_BTN_LEFT), 800, 600)
+        st = showcase_apply(st, host_pointer_up(rect.x + 12, rect.y + 8, HOST_BTN_LEFT), 800, 600)
+
+        st = showcase_apply(st, host_key_down(CANON_A, "", HOST_MOD_META), 800, 600)
+        expect(widget_selected_text(target_id)).to_equal("simple")
+        st = showcase_apply(st, host_key_down(CANON_C, "", HOST_MOD_META), 800, 600)
+        st = showcase_apply(st, host_key_down(CANON_X, "", HOST_MOD_CTRL), 800, 600)
+        expect(node.get_prop("value")).to_equal("")
+        st = showcase_apply(st, host_key_down(CANON_V, "", HOST_MOD_META), 800, 600)
+        expect(node.get_prop("value")).to_equal("simple")
+
+describe "studio_chrome_primitives — cursor-accurate address field & find bar":
+
+    it "places caret at true cursor_cp and renders selection + preedit accurately":
+        step("Compute inline layout for 'https://example.org' at cursor_cp=5 vs end")
+        val fonts = studio_resolve_multiscript_fonts()
+        val url = "https://example.org"
+        val advs = studio_prefix_advances_px(url, fonts, 13)
+        val mid_layout = studio_compute_inline_field_layout(url, fonts, 13, 20, 260, 5, 2, 7, "")
+        val end_layout = studio_compute_inline_field_layout(url, fonts, 13, 20, 260, -1, -1, -1, "")
+        expect(mid_layout.caret_x).to_equal(20 + advs[5])
+        expect(end_layout.caret_x).to_equal(20 + advs[19])
+        expect(mid_layout.caret_x < end_layout.caret_x).to_equal(true)
+        expect(mid_layout.sel_x0).to_equal(20 + advs[2])
+        expect(mid_layout.sel_x1).to_equal(20 + advs[7])
+
+        step("Verify IME preedit splices at cursor_cp with non-empty underline span")
+        val ime_layout = studio_compute_inline_field_layout("hello", fonts, 13, 20, 260, 2, -1, -1, "한")
+        expect(ime_layout.display_text).to_equal("he한llo")
+        expect(ime_layout.preedit_x1 > ime_layout.preedit_x0).to_equal(true)
+
+        step("Render studio_draw_address_field to Engine2D CPU canvas with both legacy and cursor-accurate calls")
+        var eng = Engine2D.create_with_backend(340, 50, "cpu")
+        val bg = rgba(245, 247, 250, 255)
+        val brd = rgba(190, 198, 210, 255)
+        val accent = rgba(10, 132, 255, 255)
+        val fg = rgba(20, 24, 31, 255)
+        val dim = rgba(110, 118, 130, 255)
+        eng.clear(bg)
+        # Legacy signature (zero optional args) compiles and runs cleanly
+        studio_draw_address_field(
+            eng, fonts, 0, 0, 0, 0, 10, 8, 300, 32,
+            false, false, "site_info", "", bg, url, bg, brd, accent, fg
+        )
+        # Cursor-accurate signature with cursor_cp=5
+        eng.clear(bg)
+        studio_draw_address_field(
+            eng, fonts, 0, 0, 0, 0, 10, 8, 300, 32,
+            false, true, "site_info", "", bg, url, bg, brd, accent, fg,
+            5, 2, 7, ""
+        )
+        val px = eng.read_pixels()
+        val caret_x = 10 + 12 + advs[5]
+        val end_x = 10 + 12 + advs[19]
+        val sample_y = 24
+        val at_caret = px[sample_y * 340 + caret_x]
+        val at_end = px[sample_y * 340 + end_x]
+        expect(at_caret).to_equal(accent)
+        expect(at_end != accent).to_equal(true)
+
+        # Also verify studio_draw_find_bar compiles & runs with cursor_cp
+        studio_draw_find_bar(
+            eng, fonts, 0, 0, 340, 44, 8, 6, 220, 30,
+            234, 6, 30, 30, 268, 6, 30, 30, 302, 6, 30, 30,
+            true, true, "search", 0, 3, bg, bg, bg, brd, accent, fg, dim,
+            3, 1, 4, ""
+        )
+        expect(eng.read_pixels().len()).to_equal(340 * 50)

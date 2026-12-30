@@ -1,10 +1,13 @@
 //! Direct and indirect function call expression lowering.
 
 use super::lowering_core::{MirLowerError, MirLowerResult, MirLowerer};
-use crate::hir::{DispatchMode, HirExpr, HirExprKind, HirType, TypeId};
+use crate::hir::{DispatchMode, HirExpr, HirExprKind, HirStmt, HirType, TypeId};
 use crate::method_registry::GLOBAL_REGISTRY;
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, VReg};
+
+/// Frees a float box after a call unless it is the call's result.
+const FLOAT_RELEASE_UNLESS_RETURNED: &str = "rt_float_release_fresh_unless_returned";
 
 impl<'a> MirLowerer<'a> {
     pub(super) fn split_enum_qualified_name<'b>(name: &'b str) -> Option<(&'b str, &'b str)> {
@@ -367,7 +370,7 @@ impl<'a> MirLowerer<'a> {
             _ => None,
         };
         self.copy_pending_struct_array_args(callee_name, args, arg_regs)?;
-        self.coerce_args_for_param_slots_impl(&params, args, arg_regs, true, None, coerce_options_for_any)?;
+        self.coerce_args_for_param_slots_impl(&params, args, arg_regs, true, None, coerce_options_for_any, false)?;
         Ok(())
     }
 
@@ -412,7 +415,37 @@ impl<'a> MirLowerer<'a> {
         arg_regs: &mut [VReg],
         bool_params_already_decoded: bool,
     ) -> MirLowerResult<()> {
-        self.coerce_args_for_param_slots_impl(params, args, arg_regs, bool_params_already_decoded, None, true)?;
+        self.coerce_args_for_param_slots_impl(params, args, arg_regs, bool_params_already_decoded, None, true, false)?;
+        Ok(())
+    }
+
+    /// A `nil` argument is the tagged word 3 in a `ConstInt`, which gives its
+    /// register the type i64: a call that goes to the interpreter
+    /// (`compile_interp_call`) then tagged it again as the integer 3. The cast
+    /// copies the word and gives the register the type `any`.
+    fn mark_nil_args_tagged(
+        &mut self,
+        params: &[TypeId],
+        args: &[HirExpr],
+        arg_regs: &mut [VReg],
+    ) -> MirLowerResult<()> {
+        for (i, (arg, reg)) in args.iter().zip(arg_regs.iter_mut()).enumerate() {
+            let raw_slot = params.get(i).is_some_and(|ty| Self::is_raw_scalar_type(*ty));
+            if raw_slot || !matches!(arg.kind, HirExprKind::Nil) {
+                continue;
+            }
+            let source = *reg;
+            *reg = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                    dest,
+                    source,
+                    from_ty: TypeId::ANY,
+                    to_ty: TypeId::ANY,
+                });
+                dest
+            })?;
+        }
         Ok(())
     }
 
@@ -424,10 +457,13 @@ impl<'a> MirLowerer<'a> {
         bool_params_already_decoded: bool,
         release_for: Option<&str>,
         coerce_options_for_any: bool,
-    ) -> MirLowerResult<Vec<VReg>> {
+        forward_opt: bool,
+    ) -> MirLowerResult<(Vec<(&'static str, Vec<VReg>)>, Vec<(&'static str, Vec<VReg>)>)> {
         let mut release_tokens = Vec::new();
+        let mut forwarded_tokens = Vec::new();
+        self.mark_nil_args_tagged(params, args, arg_regs)?;
         if params.is_empty() {
-            return Ok(release_tokens);
+            return Ok((release_tokens, forwarded_tokens));
         }
         for (i, arg_reg) in arg_regs.iter_mut().enumerate() {
             let Some(param_ty) = params.get(i).copied() else {
@@ -481,38 +517,95 @@ impl<'a> MirLowerer<'a> {
             // both agree with the interpreter.
             // seed_jit_erased_f64_option_some_binds_raw_bits_2026-11-27
             // parse_family_strips_option_jit_native_2026-08-02
+            let from_array_elem = self.is_array_optional_element(arg_expr);
+            let coerce_options_for_any =
+                coerce_options_for_any && !self.is_plain_scalar_join(arg_expr) && !from_array_elem;
             if param_ty == TypeId::ANY && self.is_f64_optional(arg_expr) {
                 let track = release_for
                     .is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()));
-                let (value, token) =
-                    self.f64_option_some_as_tagged_float(*arg_reg, track, coerce_options_for_any)?;
+                let release_source = self.struct_releases
+                    && !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && self.is_fresh_f64_option_temp(arg_expr);
+                let wrap_some = coerce_options_for_any || from_array_elem;
+                let wrap_flat = coerce_options_for_any;
+                let (value, tokens) = self.f64_option_some_as_tagged_float(
+                    *arg_reg,
+                    track,
+                    wrap_some,
+                    wrap_flat,
+                    release_source,
+                )?;
                 *arg_reg = value;
-                release_tokens.extend(token);
+                release_tokens.extend(tokens);
+                continue;
+            }
+            // `A?` of a type parameter reads a tagged payload, not the raw
+            // bits of the float.
+            if self.is_optional_any(param_ty) && self.is_f64_optional(arg_expr) {
+                let track_here = release_for
+                    .is_some_and(|name| self.borrow_summary.param_only_answered(name, i, args.len()));
+                let track_fwd = !track_here
+                    && forward_opt
+                    && release_for.is_some_and(|name| {
+                        self.borrow_summary.option_param_only_answered(name, i, args.len())
+                    });
+                let track = track_here || track_fwd;
+                let release_source = self.struct_releases
+                    && !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && self.is_fresh_f64_option_temp(arg_expr);
+                let (value, tokens) =
+                    self.f64_option_some_as_tagged_float(*arg_reg, track, true, false, release_source)?;
+                *arg_reg = value;
+                if track_fwd {
+                    forwarded_tokens.extend(tokens);
+                } else {
+                    // The callee may answer the float box, never the option.
+                    release_tokens.extend(tokens.into_iter().map(|(release, tokens)| match release {
+                        "rt_float_release_fresh" => (FLOAT_RELEASE_UNLESS_RETURNED, tokens),
+                        _ => (release, tokens),
+                    }));
+                }
                 continue;
             }
             if coerce_options_for_any && param_ty == TypeId::ANY && self.is_non_float_optional_for_any(arg_expr.ty) {
-                let source = *arg_reg;
-                *arg_reg = self.with_func(|func, current_block| {
-                    let dest = func.new_vreg();
-                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                        dest: Some(dest),
-                        target: CallTarget::from_name("rt_box_tagged_option_for_any"),
-                        args: vec![source],
-                    });
-                    dest
-                })?;
+                let track = self.releases_coerced_option_box()
+                    && release_for
+                        .is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()));
+                let (value, tokens) = self.tagged_option_for_any(*arg_reg, track)?;
+                *arg_reg = value;
+                release_tokens.extend(tokens);
+                continue;
+            }
+            if let Some(boxed) = self.box_int_for_optional_float(param_ty, arg_expr.ty, *arg_reg)? {
+                *arg_reg = boxed;
                 continue;
             }
             // `Any?` params are tagged-value slots too -- see
             // `slot_holds_tagged_value`.
             if self.slot_holds_tagged_value(param_ty) {
-                let is_erased_float_arg = param_ty == TypeId::ANY
+                let is_erased_float_arg = (param_ty == TypeId::ANY || self.is_optional_any(param_ty))
                     && (matches!(arg_expr.ty, TypeId::F32 | TypeId::F64)
                         || (arg_expr.ty == TypeId::ANY && matches!(arg_expr.kind, HirExprKind::Float(_))));
                 *arg_reg = self.box_arg_for_any_param(*arg_reg, arg_expr)?;
-                if is_erased_float_arg
-                    && release_for.is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()))
-                {
+                let mut forward_float_token = false;
+                let release = release_for.filter(|_| is_erased_float_arg).and_then(|name| {
+                    if self.borrow_summary.any_param_non_escaping(name, i, args.len()) {
+                        Some("rt_float_release_fresh")
+                    } else if self.borrow_summary.param_only_answered(name, i, args.len()) {
+                        Some(FLOAT_RELEASE_UNLESS_RETURNED)
+                    } else if forward_opt
+                        && self.is_optional_any(param_ty)
+                        && self.borrow_summary.option_param_only_answered(name, i, args.len())
+                    {
+                        forward_float_token = true;
+                        Some("rt_float_release_fresh")
+                    } else {
+                        None
+                    }
+                });
+                if let Some(release) = release {
                     let token = self.with_func(|func, id| {
                         let token = func.new_vreg();
                         func.block_mut(id).unwrap().instructions.push(MirInst::Call {
@@ -522,7 +615,11 @@ impl<'a> MirLowerer<'a> {
                         });
                         token
                     })?;
-                    release_tokens.push(token);
+                    if forward_float_token {
+                        forwarded_tokens.push((release, vec![token]));
+                    } else {
+                        release_tokens.push((release, vec![token]));
+                    }
                 }
                 continue;
             }
@@ -540,7 +637,7 @@ impl<'a> MirLowerer<'a> {
             }
             *arg_reg = self.unbox_scalar_for_raw_slot(param_ty, arg_expr.ty, *arg_reg)?;
         }
-        Ok(release_tokens)
+        Ok((release_tokens, forwarded_tokens))
     }
 
     /// Decode a DYNAMIC (`any`-typed) argument bound to a declared `bool`
@@ -628,7 +725,10 @@ impl<'a> MirLowerer<'a> {
                 }
             }
         }
-        let ty = arg.ty;
+        self.is_f64_optional_type(arg.ty)
+    }
+
+    pub(super) fn is_f64_optional_type(&self, ty: TypeId) -> bool {
         let Some(tr) = self.type_registry else {
             return false;
         };
@@ -636,6 +736,208 @@ impl<'a> MirLowerer<'a> {
             || matches!(tr.get(ty), Some(HirType::Enum { name, variants, .. })
                 if name.as_str() == "Option"
                     && variants.iter().any(|(v, p)| v == "Some" && matches!(p.as_deref(), Some([TypeId::F64 | TypeId::F32]))))
+    }
+
+    /// True when `ty` is an optional scalar pointer (`i64?`, `f64?`, `bool?`, ...).
+    pub(super) fn is_optional_scalar_pointer(&self, ty: TypeId) -> bool {
+        matches!(
+            self.type_registry.and_then(|tr| tr.get(ty)),
+            Some(HirType::Pointer { inner, .. }) if Self::is_raw_scalar_type(*inner)
+        )
+    }
+
+    /// True when `expr` reads an element from an array/list of optional scalars
+    /// (`o[i]`, a local bound to `o[i]`, or the loop variable of `for x in o`).
+    /// Array slots already hold their exact runtime value (bare tagged scalar or
+    /// `nil` for `[1, nil]`, or `Option::Some`/`Option::None` for `[Some(1), None]`),
+    /// so formatting and erased `any` boundaries must preserve the slot as-is
+    /// rather than synthetically wrapping it as `Option::Some`/`Option::None`.
+    pub(super) fn is_array_optional_element(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Local(index) => self.array_elem_option_locals.contains(index),
+            HirExprKind::Index { receiver, .. } => self
+                .type_registry
+                .and_then(|tr| tr.get(receiver.ty))
+                .is_some_and(|ty| match ty {
+                    HirType::Array { element, .. } => self.is_optional_scalar_pointer(*element),
+                    HirType::Struct { name, fields, .. } if name == "List" || name.starts_with("List<") => fields
+                        .iter()
+                        .find(|(fname, _)| fname == "items")
+                        .and_then(|(_, fty)| self.type_registry.and_then(|tr| tr.get(*fty)))
+                        .is_some_and(|fty| {
+                            matches!(fty, HirType::Array { element, .. } if self.is_optional_scalar_pointer(*element))
+                        }),
+                    _ => false,
+                }),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                matches!(stmts.last(), Some(HirStmt::Expr(v)) if self.is_array_optional_element(v))
+            }
+            HirExprKind::LetIn { body, .. } => self.is_array_optional_element(body),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                let then_arr = self.is_array_optional_element(then_branch);
+                let else_arr = self.is_array_optional_element(else_branch);
+                (then_arr || then_branch.ty == TypeId::NIL)
+                    && (else_arr || else_branch.ty == TypeId::NIL)
+                    && (then_arr || else_arr)
+            }
+            _ => false,
+        }
+    }
+
+    /// `if c: 3 else: nil`, or a local that holds one: HIR types it `i64?` to
+    /// keep nil apart from 3, but no `Some` was written. An erased place takes
+    /// the bare value or nil, as the interpreter gives it, not an `Option`.
+    /// The first arm with a value decides: `if c: opt() else: 3` is an `Option`.
+    pub(super) fn is_plain_scalar_join(&self, expr: &HirExpr) -> bool {
+        self.first_value_is_plain(expr) == Some(true)
+    }
+
+    /// Recognizes the `If { condition: rt_is_present(Local(local_idx)), else_branch: Nil }`
+    /// body emitted by `lower_exists_check` (`x.?` in value position).
+    /// `x.?` yields the bare payload or `nil` (never `Option::Some(...)` / `Option::None`).
+    fn is_exists_check_body(local_idx: usize, body: &HirExpr) -> bool {
+        matches!(
+            &body.kind,
+            HirExprKind::If {
+                condition,
+                else_branch: Some(else_branch),
+                ..
+            } if else_branch.ty == TypeId::NIL
+                && matches!(
+                    &condition.kind,
+                    HirExprKind::BuiltinCall { name, args }
+                        if name == "rt_is_present"
+                            && matches!(
+                                args.as_slice(),
+                                [arg] if matches!(arg.kind, HirExprKind::Local(idx) if idx == local_idx)
+                            )
+                )
+        )
+    }
+
+    /// Recognizes the full `LetIn(s, subject, If(rt_is_present(s), rt_unwrap_or_self(s), Nil))`
+    /// shape emitted by HIR's `lower_exists_check` (`x.?` in value position) when
+    /// the result type is a value struct.
+    ///
+    /// Restricts `then_branch` to `rt_unwrap_or_self(Local(local_idx))` so
+    /// `Result` and float-option wrappers are excluded.
+    pub(super) fn exists_check_value_struct_subject<'e>(&self, expr: &'e HirExpr) -> Option<&'e HirExpr> {
+        let HirExprKind::LetIn {
+            local_idx,
+            value,
+            body,
+        } = &expr.kind
+        else {
+            return None;
+        };
+        if !self.copies_as_value_struct(expr.ty) {
+            return None;
+        }
+        let is_exact_exists_if = matches!(
+            &body.kind,
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch: Some(else_branch),
+            } if matches!(else_branch.kind, HirExprKind::Nil)
+                && matches!(
+                    &condition.kind,
+                    HirExprKind::BuiltinCall { name, args }
+                        if name == "rt_is_present"
+                            && matches!(
+                                args.as_slice(),
+                                [arg] if matches!(arg.kind, HirExprKind::Local(idx) if idx == *local_idx)
+                            )
+                )
+                && matches!(
+                    &then_branch.kind,
+                    HirExprKind::BuiltinCall { name, args }
+                        if name == "rt_unwrap_or_self"
+                            && matches!(
+                                args.as_slice(),
+                                [arg] if matches!(arg.kind, HirExprKind::Local(idx) if idx == *local_idx)
+                            )
+                )
+        );
+        is_exact_exists_if.then_some(value.as_ref())
+    }
+
+    /// `None`: `expr` gives only nil, or no value at all.
+    fn first_value_is_plain(&self, expr: &HirExpr) -> Option<bool> {
+        fn tail(this: &MirLowerer<'_>, stmts: &[HirStmt]) -> Option<bool> {
+            match stmts.last() {
+                Some(HirStmt::Expr(value)) => this.first_value_is_plain(value),
+                Some(HirStmt::If {
+                    then_block,
+                    else_block: Some(else_block),
+                    ..
+                }) => tail(this, then_block).or_else(|| tail(this, else_block)),
+                _ => None,
+            }
+        }
+        match &expr.kind {
+            HirExprKind::Local(index) if self.plain_join_locals.contains(index) => Some(true),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => tail(self, stmts),
+            HirExprKind::LetIn { local_idx, body, .. } => {
+                if Self::is_exists_check_body(*local_idx, body) {
+                    return Some(true);
+                }
+                self.first_value_is_plain(body)
+            }
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => self
+                .first_value_is_plain(then_branch)
+                .or_else(|| self.first_value_is_plain(else_branch)),
+            // `fn id<A>(x: A) -> A` gives back what it took.
+            HirExprKind::Call { func, args } if !Self::is_raw_scalar_type(expr.ty) && expr.ty != TypeId::NIL => {
+                let params = self.callee_param_types(func);
+                Some(args.iter().zip(params).any(|(arg, param)| {
+                    param == TypeId::ANY && arg.ty == expr.ty && self.is_plain_scalar_join(arg)
+                }))
+            }
+            _ if expr.ty == TypeId::NIL => None,
+            _ => Some(Self::is_raw_scalar_type(expr.ty)),
+        }
+    }
+
+    /// True when `arg` is a freshly allocated `f64?`/`f32?` temporary that no
+    /// other binding holds: a direct `Some(<float>)` literal or a direct call
+    /// to a function proven to return a fresh float option.
+    pub(super) fn is_fresh_f64_option_temp(&self, arg: &HirExpr) -> bool {
+        if super::returned_struct_free::is_direct_float_some(arg) {
+            return true;
+        }
+        if let HirExprKind::Call { func, .. } = &arg.kind {
+            if let HirExprKind::Global(name) = &func.kind {
+                return self.fresh_float_opt_returns.contains(name);
+            }
+        }
+        false
+    }
+
+    /// `A?` of a type parameter, or `any?`.
+    pub(super) fn is_optional_any(&self, ty: TypeId) -> bool {
+        let Some(tr) = self.type_registry else {
+            return false;
+        };
+        if tr.optional_inner(ty) == Some(TypeId::ANY) {
+            return true;
+        }
+        matches!(
+            tr.get(ty),
+            Some(HirType::Enum { name, variants, .. })
+                if name.as_str() == "Option"
+                    && variants
+                        .iter()
+                        .any(|(v, p)| v == "Some" && matches!(p.as_deref(), Some([TypeId::ANY])))
+        )
     }
 
     fn is_non_float_optional_for_any(&self, ty: TypeId) -> bool {
@@ -666,6 +968,14 @@ impl<'a> MirLowerer<'a> {
         if is_rt {
             return Ok(value);
         }
+        let plain_join = self.is_plain_scalar_join(expr);
+        let from_array_elem = self.is_array_optional_element(expr);
+        if plain_join && self.is_f64_optional(expr) {
+            return Ok(self.f64_option_some_as_tagged_float(value, false, false, false, false)?.0);
+        }
+        if from_array_elem && self.is_f64_optional(expr) {
+            return Ok(self.f64_option_some_as_tagged_float(value, false, true, false, false)?.0);
+        }
         if self.is_f64_optional(expr) {
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
@@ -677,7 +987,7 @@ impl<'a> MirLowerer<'a> {
                 dest
             });
         }
-        if self.is_non_float_optional_for_any(expr.ty) {
+        if !plain_join && !from_array_elem && self.is_non_float_optional_for_any(expr.ty) {
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
@@ -691,20 +1001,110 @@ impl<'a> MirLowerer<'a> {
         Ok(value)
     }
 
+    /// Whether the `Option` box the runtime builds for an erased parameter is
+    /// released after the call. JIT lane only: the Rust runtime allocates one
+    /// per call, while the C runtime of a native build interns them, where the
+    /// release would be a refused call on every iteration.
+    fn releases_coerced_option_box(&self) -> bool {
+        self.block_array_release
+    }
+
+    /// `rt_box_tagged_option_for_any(v)` and, with `track`, the box to release
+    /// after the call. The coercion returns a `Some` box as it is and allocates
+    /// an `Option` box for every other value (`None`, a flat payload), so its
+    /// result is the caller's temporary exactly when it is not `v` itself; the
+    /// token slot stays zero otherwise.
+    /// seed_jit_option_wrapper_per_call_not_released_2026-12-22
+    fn tagged_option_for_any(
+        &mut self,
+        value: VReg,
+        track: bool,
+    ) -> MirLowerResult<(VReg, Vec<(&'static str, Vec<VReg>)>)> {
+        use crate::mir::effects::LocalKind;
+        use crate::mir::function::MirLocal;
+
+        let coerced = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_box_tagged_option_for_any"),
+                args: vec![value],
+            });
+            dest
+        })?;
+        if !track {
+            return Ok((coerced, Vec::new()));
+        }
+        let (token_addr, fresh_id, merge_id) = self.with_func(|func, current_block| {
+            let index = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("$opt_any_token_{index}"),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            let slot = func.new_vreg();
+            let zero = func.new_vreg();
+            let same = func.new_vreg();
+            let fresh_id = func.new_block();
+            let merge_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr { dest: slot, local_index: index });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::Store { addr: slot, value: zero, ty: TypeId::I64 });
+            block.instructions.push(MirInst::BinOp {
+                dest: same,
+                op: crate::hir::BinOp::Is,
+                left: coerced,
+                right: value,
+            });
+            block.terminator = crate::mir::Terminator::Branch {
+                cond: same,
+                then_block: merge_id,
+                else_block: fresh_id,
+            };
+            (slot, fresh_id, merge_id)
+        })?;
+        self.set_current_block(fresh_id)?;
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Store {
+                addr: token_addr,
+                value: coerced,
+                ty: TypeId::I64,
+            });
+        })?;
+        self.finalize_block_jump(merge_id)?;
+        self.set_current_block(merge_id)?;
+        let token = self.with_func(|func, current_block| {
+            let token = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Load {
+                dest: token,
+                addr: token_addr,
+                ty: TypeId::I64,
+            });
+            token
+        })?;
+        Ok((coerced, vec![("rt_enum_release_fresh", vec![token])]))
+    }
+
     /// `if rt_enum_check_variant(v, Option, Some): Option::Some(BoxFloat(payload bits))
-    /// else: rt_box_flat_f64_option_for_any(v)` (when `wrap_for_any`), or raw
+    /// else: rt_box_flat_f64_option_for_any(v)` (when `wrap_for_any`; without
+    /// `wrap_flat` a flat word stays as it is, for an `A?` slot), or raw
     /// `BoxFloat` / passthrough for `extern fn` calls.
-    fn f64_option_some_as_tagged_float(
+    pub(super) fn f64_option_some_as_tagged_float(
         &mut self,
         value: VReg,
         track: bool,
         wrap_for_any: bool,
-    ) -> MirLowerResult<(VReg, Option<VReg>)> {
+        wrap_flat: bool,
+        release_source: bool,
+    ) -> MirLowerResult<(VReg, Vec<(&'static str, Vec<VReg>)>)> {
         use crate::mir::effects::LocalKind;
         use crate::mir::function::MirLocal;
 
         let some_disc = Self::enum_variant_discriminant("Some");
-        let (slot_addr, token_addr, then_id, else_id, merge_id) = self.with_func(|func, current_block| {
+        let track_coerced = track && wrap_flat && self.releases_coerced_option_box();
+        let (slot_addr, token_addrs, coerced_payload_addr, then_id, else_id, merge_id) = self.with_func(|func, current_block| {
             let id_reg = func.new_vreg();
             let disc_reg = func.new_vreg();
             let is_some = func.new_vreg();
@@ -716,9 +1116,36 @@ impl<'a> MirLowerer<'a> {
                 is_ghost: false,
             });
             let addr = func.new_vreg();
-            // A pass-through tagged float belongs to the caller. Its branch
-            // leaves zero in the token slot; only Some's fresh box writes it.
-            let token_addr = track.then(|| {
+            // A value passed through as it is belongs to the caller: the else
+            // branch of an `extern fn` call leaves zero in the token slots.
+            // The Some branch builds the float box (and the `Option::Some`
+            // around it) and writes both. With `wrap_for_any` the else branch
+            // gets an `Option` box from the runtime; unless that is the
+            // argument itself, it writes the wrapper slot, and the box's
+            // payload into a slot of its own. The wrapper is released before
+            // the payload it points to.
+            let releases: &[&'static str] = match (track, wrap_for_any) {
+                (false, _) => &[],
+                (true, false) => &["rt_float_release_fresh"],
+                (true, true) => &["rt_enum_release_fresh", "rt_float_release_fresh"],
+            };
+            let token_addrs: Vec<(&'static str, VReg)> = releases.iter().map(|release| {
+                let index = func.params.len() + func.locals.len();
+                func.locals.push(MirLocal {
+                    name: format!("$f64_opt_token_{index}"),
+                    ty: TypeId::I64,
+                    kind: LocalKind::Local,
+                    is_ghost: false,
+                });
+                let slot = func.new_vreg();
+                let zero = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr { dest: slot, local_index: index });
+                block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+                block.instructions.push(MirInst::Store { addr: slot, value: zero, ty: TypeId::I64 });
+                (*release, slot)
+            }).collect();
+            let coerced_payload_addr = track_coerced.then(|| {
                 let index = func.params.len() + func.locals.len();
                 func.locals.push(MirLocal {
                     name: format!("$f64_opt_token_{index}"),
@@ -757,14 +1184,14 @@ impl<'a> MirLowerer<'a> {
                 then_block: then_id,
                 else_block: else_id,
             };
-            (addr, token_addr, then_id, else_id, merge_id)
+            (addr, token_addrs, coerced_payload_addr, then_id, else_id, merge_id)
         })?;
         self.set_current_block(then_id)?;
         self.with_func(|func, current_block| {
             let bits = func.new_vreg();
             let float = func.new_vreg();
             let boxed = func.new_vreg();
-            let token_slot = token_addr.map(|addr| (func.new_vreg(), addr));
+            let token_slot = token_addrs.last().map(|(_, addr)| (func.new_vreg(), *addr));
             let wrapped_opt = wrap_for_any.then(|| func.new_vreg());
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Call {
@@ -772,6 +1199,13 @@ impl<'a> MirLowerer<'a> {
                 target: CallTarget::from_name("rt_option_float_bits"),
                 args: vec![value],
             });
+            if release_source {
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_float_option_release_word"),
+                    args: vec![value],
+                });
+            }
             // Same lossless reinterpret as the typed f64 payload reader.
             block.instructions.push(MirInst::Cast {
                 dest: float,
@@ -796,6 +1230,9 @@ impl<'a> MirLowerer<'a> {
                     dest: wrapped,
                     value: boxed,
                 });
+                if let [(_, addr), _] = token_addrs[..] {
+                    block.instructions.push(MirInst::Store { addr, value: wrapped, ty: TypeId::I64 });
+                }
                 wrapped
             } else {
                 boxed
@@ -808,25 +1245,93 @@ impl<'a> MirLowerer<'a> {
         })?;
         self.finalize_block_jump(merge_id)?;
         self.set_current_block(else_id)?;
-        self.with_func(|func, current_block| {
-            let stored = if wrap_for_any {
+        let coerced_fresh = self.with_func(|func, current_block| {
+            let (stored, fresh) = if wrap_flat {
                 let coerced = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
                     dest: Some(coerced),
                     target: CallTarget::from_name("rt_box_flat_f64_option_for_any"),
                     args: vec![value],
                 });
-                coerced
+                let fresh = coerced_payload_addr.map(|_| {
+                    let same = func.new_vreg();
+                    let fresh_id = func.new_block();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::BinOp {
+                        dest: same,
+                        op: crate::hir::BinOp::Is,
+                        left: coerced,
+                        right: value,
+                    });
+                    (same, fresh_id, coerced)
+                });
+                (coerced, fresh)
             } else {
-                value
+                if track && release_source {
+                    if let Some(&(_, float_addr)) = token_addrs.last() {
+                        let token = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(token),
+                            target: CallTarget::from_name("rt_float_unscoped_token"),
+                            args: vec![value],
+                        });
+                        block.instructions.push(MirInst::Store {
+                            addr: float_addr,
+                            value: token,
+                            ty: TypeId::I64,
+                        });
+                    }
+                }
+                (value, None)
             };
-            func.block_mut(current_block).unwrap().instructions.push(MirInst::Store {
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Store {
                 addr: slot_addr,
                 value: stored,
                 ty: TypeId::ANY,
             });
+            fresh.map(|(same, fresh_id, coerced)| {
+                block.terminator = crate::mir::Terminator::Branch {
+                    cond: same,
+                    then_block: merge_id,
+                    else_block: fresh_id,
+                };
+                (fresh_id, coerced)
+            })
         })?;
         self.finalize_block_jump(merge_id)?;
+        if let (Some((fresh_id, coerced)), Some(&(_, wrapper_addr)), Some(payload_addr)) =
+            (coerced_fresh, token_addrs.first(), coerced_payload_addr)
+        {
+            self.set_current_block(fresh_id)?;
+            self.with_func(|func, current_block| {
+                let payload = func.new_vreg();
+                let token_opt = if release_source { Some(func.new_vreg()) } else { None };
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Store { addr: wrapper_addr, value: coerced, ty: TypeId::I64 });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(payload),
+                    target: CallTarget::from_name("rt_enum_payload"),
+                    args: vec![coerced],
+                });
+                let stored_payload = if let Some(token) = token_opt {
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(token),
+                        target: CallTarget::from_name("rt_float_unscoped_token"),
+                        args: vec![payload],
+                    });
+                    token
+                } else {
+                    payload
+                };
+                block.instructions.push(MirInst::Store {
+                    addr: payload_addr,
+                    value: stored_payload,
+                    ty: TypeId::I64,
+                });
+            })?;
+            self.finalize_block_jump(merge_id)?;
+        }
         self.set_current_block(merge_id)?;
         self.with_func(|func, current_block| {
             let dest = func.new_vreg();
@@ -835,12 +1340,23 @@ impl<'a> MirLowerer<'a> {
                 addr: slot_addr,
                 ty: TypeId::ANY,
             });
-            let token = token_addr.map(|addr| {
+            let mut tokens: Vec<_> = token_addrs.iter().map(|&(release, addr)| {
                 let token = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Load { dest: token, addr, ty: TypeId::I64 });
-                token
-            });
-            (dest, token)
+                (release, vec![token])
+            }).collect();
+            // The coerced box holds either the float box the runtime made for
+            // it or the argument itself (a boxed float the caller owns).
+            if let Some(addr) = coerced_payload_addr {
+                let token = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Load { dest: token, addr, ty: TypeId::I64 });
+                if release_source {
+                    tokens.push(("rt_float_release_fresh", vec![token]));
+                } else {
+                    tokens.push((FLOAT_RELEASE_UNLESS_RETURNED, vec![token, value]));
+                }
+            }
+            (dest, tokens)
         })
     }
 
@@ -998,7 +1514,61 @@ impl<'a> MirLowerer<'a> {
                 )));
             }
         }
-        Ok(result)
+        match &callee.kind {
+            HirExprKind::Global(name) if self.fresh_float_opt_returns.contains(name) => {
+                self.own_fresh_float_option(result, expr_ty)
+            }
+            _ => Ok(result),
+        }
+    }
+
+    /// Puts the fresh `f64?` of a call into a local of its own.
+    /// `float_option_inline` frees the box of such a local, so that
+    /// `use(last_of(a))` frees it as `val p = last_of(a)` does.
+    fn own_fresh_float_option(&mut self, value: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        if !self
+            .type_registry
+            .is_some_and(|tr| crate::mir::float_option_inline::is_float_option_type(tr, ty))
+        {
+            return Ok(value);
+        }
+        self.with_func(|func, current_block| {
+            let local_index = func.params.len() + func.locals.len();
+            func.locals.push(crate::mir::function::MirLocal {
+                name: format!("$fresh_float_option_{local_index}"),
+                ty,
+                kind: crate::mir::effects::LocalKind::Local,
+                is_ghost: false,
+            });
+            let (addr, owned) = (func.new_vreg(), func.new_vreg());
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr { dest: addr, local_index });
+            block.instructions.push(MirInst::Store { addr, value, ty: TypeId::ANY });
+            block.instructions.push(MirInst::Load { dest: owned, addr, ty: TypeId::ANY });
+            owned
+        })
+    }
+
+    fn copy_wrapped_struct_payload_if_shared(
+        &mut self,
+        arg_expr: Option<&HirExpr>,
+        value: VReg,
+        arg_ty: TypeId,
+        call_is_return_value: bool,
+        is_option_or_result: bool,
+    ) -> MirLowerResult<VReg> {
+        let Some(arg_expr) = arg_expr else {
+            return Ok(value);
+        };
+        if (call_is_return_value || is_option_or_result) && self.expr_is_still_held_at_return(arg_expr) {
+            return self.copy_returned_value_if_needed(value, arg_ty);
+        }
+        let needs_copy = !call_is_return_value && self.hir_expr_yields_shared_struct(arg_expr);
+        if needs_copy || self.pending_struct_array_copies.contains_key(&value) {
+            self.copy_if_value_type(value, arg_ty)
+        } else {
+            Ok(value)
+        }
     }
 
     fn lower_call_expr_dispatch(
@@ -1007,6 +1577,8 @@ impl<'a> MirLowerer<'a> {
         args: &[HirExpr],
         expr_ty: TypeId,
     ) -> MirLowerResult<VReg> {
+        let call_is_return_value = std::mem::replace(&mut self.current_call_is_return_value, false);
+        let forward_opt = std::mem::take(&mut self.track_forwarded_opt_tokens);
         if let HirExprKind::Global(name) = &callee.kind {
             if let Some((receiver_name, method_name)) = name.rsplit_once('.') {
                 if matches!(method_name, "push" | "append" | "len") {
@@ -1060,9 +1632,38 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
+        let direct_callee_name = match &callee.kind {
+            HirExprKind::Global(name)
+                if self.struct_releases
+                    && !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && !self.extern_fn_name_set.contains(name.as_str()) =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        };
+        let direct_params = direct_callee_name.map(|_| self.callee_param_types(callee));
         let mut arg_regs = Vec::new();
-        for arg in args {
-            arg_regs.push(self.lower_expr(arg)?);
+        for (i, arg) in args.iter().enumerate() {
+            let param_is_opt = direct_params
+                .as_ref()
+                .and_then(|p| p.get(i).copied())
+                .is_some_and(|pty| self.is_optional_any(pty));
+            let can_forward = direct_callee_name.is_some_and(|name| {
+                matches!(arg.kind, HirExprKind::Call { .. })
+                    && self.is_optional_any(arg.ty)
+                    && (self.borrow_summary.any_param_non_escaping(name, i, args.len())
+                        || (param_is_opt && self.borrow_summary.param_only_answered(name, i, args.len()))
+                        || (forward_opt
+                            && param_is_opt
+                            && self.borrow_summary.option_param_only_answered(name, i, args.len())))
+            });
+            let prev_forward = self.track_forwarded_opt_tokens;
+            self.track_forwarded_opt_tokens = can_forward;
+            let reg_res = self.lower_expr(arg);
+            self.track_forwarded_opt_tokens = prev_forward;
+            arg_regs.push(reg_res?);
         }
         // Todo 1125: each argument's own register, before any coercion.
         let raw_arg_regs = arg_regs.clone();
@@ -1072,7 +1673,8 @@ impl<'a> MirLowerer<'a> {
             match (name.as_str(), arg_regs.as_slice()) {
                 ("Some", [value]) => {
                     let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                    let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                    let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
+                    let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                     let value = self.mark_typed_f64_option_payload(value, arg_ty)?;
                     return self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
@@ -1083,7 +1685,8 @@ impl<'a> MirLowerer<'a> {
                 }
                 ("Ok", [value]) => {
                     let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                    let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                    let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
+                    let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                     return self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
@@ -1093,7 +1696,8 @@ impl<'a> MirLowerer<'a> {
                 }
                 ("Err", [value]) => {
                     let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                    let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                    let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
+                    let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                     return self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
@@ -1139,7 +1743,7 @@ impl<'a> MirLowerer<'a> {
 
             // Check if this is an enum variant constructor (e.g., "Color::Blue" or "Color.Blue")
             if let Some((enum_name, variant_name)) = Self::split_enum_qualified_name(name) {
-                if arg_regs.len() == 1 {
+                if arg_regs.len() == 1 && !self.function_param_types.contains_key(name) {
                     let receiver = args.first();
                     match variant_name {
                         "unwrap" => {
@@ -1206,7 +1810,8 @@ impl<'a> MirLowerer<'a> {
                 match (enum_name, variant_name, arg_regs.as_slice()) {
                     ("Option", "Some" | "some", [value]) => {
                         let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                        let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                        let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
+                        let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                         let value = self.mark_typed_f64_option_payload(value, arg_ty)?;
                         return self.with_func(|func, current_block| {
                             let dest = func.new_vreg();
@@ -1225,7 +1830,8 @@ impl<'a> MirLowerer<'a> {
                     }
                     ("Result", "Ok", [value]) => {
                         let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                        let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                        let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
+                        let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                         return self.with_func(|func, current_block| {
                             let dest = func.new_vreg();
                             let block = func.block_mut(current_block).unwrap();
@@ -1235,7 +1841,8 @@ impl<'a> MirLowerer<'a> {
                     }
                     ("Result", "Err", [value]) => {
                         let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                        let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                        let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
+                        let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                         return self.with_func(|func, current_block| {
                             let dest = func.new_vreg();
                             let block = func.block_mut(current_block).unwrap();
@@ -1326,7 +1933,7 @@ impl<'a> MirLowerer<'a> {
                                 boxed
                             })?
                         } else {
-                            arg_regs[0]
+                            self.copy_wrapped_struct_payload_if_shared(args.first(), arg_regs[0], arg_ty, call_is_return_value, false)?
                         }
                     } else {
                         // The native rt_array_new ABI takes one capacity argument.
@@ -1401,7 +2008,7 @@ impl<'a> MirLowerer<'a> {
                                     boxed
                                 })?
                             } else {
-                                *arg
+                                self.copy_wrapped_struct_payload_if_shared(args.get(i), *arg, arg_ty, call_is_return_value, false)?
                             };
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
@@ -1606,10 +2213,10 @@ impl<'a> MirLowerer<'a> {
                      parameters were summarized as borrowed"
                 )));
             }
-            let release_tokens = if self.extern_fn_name_set.contains(name.as_str()) {
+            let (mut release_tokens, mut forwarded_tokens) = if self.extern_fn_name_set.contains(name.as_str()) {
                 self.box_args_for_any_params_with_options(callee, args, &mut arg_regs, false)?;
                 self.mark_extern_scalar_out_slots(args, &arg_regs)?;
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else {
                 // Before boxing: a struct argument is a heap word either way.
                 // A plain call routed to a struct instantiation of a generic fn
@@ -1627,7 +2234,42 @@ impl<'a> MirLowerer<'a> {
                     .then_some(name.as_str());
                 let params = self.callee_param_types(callee);
                 let coerce_options = !name.starts_with("rt_");
-                self.coerce_args_for_param_slots_impl(&params, args, &mut arg_regs, true, release_for, coerce_options)?
+                let (mut rel, mut fwd) = self.coerce_args_for_param_slots_impl(
+                    &params,
+                    args,
+                    &mut arg_regs,
+                    true,
+                    release_for,
+                    coerce_options,
+                    forward_opt,
+                )?;
+                if let Some(rname) = release_for {
+                    for (pos, raw_reg) in raw_arg_regs.iter().enumerate() {
+                        if arg_regs[pos] != *raw_reg {
+                            continue;
+                        }
+                        if let Some(child_fwd) = self.forwarded_opt_tokens.remove(raw_reg) {
+                            let param_is_opt = params
+                                .get(pos)
+                                .copied()
+                                .is_some_and(|pty| self.is_optional_any(pty));
+                            if self.borrow_summary.any_param_non_escaping(rname, pos, args.len()) {
+                                rel.extend(child_fwd);
+                            } else if param_is_opt && self.borrow_summary.param_only_answered(rname, pos, args.len()) {
+                                rel.extend(child_fwd.into_iter().map(|(release, toks)| match release {
+                                    "rt_float_release_fresh" => (FLOAT_RELEASE_UNLESS_RETURNED, toks),
+                                    _ => (release, toks),
+                                }));
+                            } else if forward_opt
+                                && param_is_opt
+                                && self.borrow_summary.option_param_only_answered(rname, pos, args.len())
+                            {
+                                fwd.extend(child_fwd);
+                            }
+                        }
+                    }
+                }
+                (rel, fwd)
             };
 
             // Todo 1125: a fresh text argument only this call holds, passed
@@ -1650,6 +2292,51 @@ impl<'a> MirLowerer<'a> {
             } else {
                 Vec::new()
             };
+            // A fresh scalar-array argument only this call holds (from a
+            // `returns_fresh` callee or scalar array literal), passed
+            // unconverted to a parameter every definition of `name` only
+            // borrows (`BorrowSummary::param_borrows`), dies with the call.
+            let array_arg_drops: Vec<VReg> = if self.block_array_release
+                && specialized_call_target == call_target_name
+                && !self.extern_fn_name_set.contains(name.as_str())
+            {
+                args.iter()
+                    .enumerate()
+                    .filter(|(pos, arg)| {
+                        if arg_regs[*pos] != raw_arg_regs[*pos] {
+                            return false;
+                        }
+                        let Some(HirType::Array { element, .. }) = self.type_registry.and_then(|r| r.get(arg.ty))
+                        else {
+                            return false;
+                        };
+                        if !super::array_move::is_release_scalar(*element)
+                            || !self
+                                .borrow_summary
+                                .holder_mut_copied_array_arg(name, *pos, args.len(), *element)
+                        {
+                            return false;
+                        }
+                        match &arg.kind {
+                            HirExprKind::Call { func: inner_fn, .. } => matches!(
+                                &inner_fn.kind,
+                                HirExprKind::Global(callee)
+                                    if self.borrow_summary.returns_fresh(callee) == Some(*element)
+                            ),
+                            HirExprKind::Array(items) => {
+                                items.is_empty() || items.iter().all(|it| super::array_move::is_release_scalar(it.ty))
+                            }
+                            HirExprKind::ArrayRepeat { value: item, .. } => {
+                                super::array_move::is_release_scalar(item.ty)
+                            }
+                            _ => false,
+                        }
+                    })
+                    .map(|(pos, _)| raw_arg_regs[pos])
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let call_target = CallTarget::from_name(&specialized_call_target);
             let dest = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
@@ -1665,15 +2352,47 @@ impl<'a> MirLowerer<'a> {
                         ty: TypeId::STRING,
                     });
                 }
-                for token in release_tokens {
+                for value in array_arg_drops {
                     block.instructions.push(MirInst::Call {
                         dest: None,
-                        target: CallTarget::from_name("rt_float_release_fresh"),
-                        args: vec![token],
+                        target: CallTarget::from_name("rt_array_free"),
+                        args: vec![value],
+                    });
+                }
+                for (release, mut tokens) in release_tokens {
+                    if release == FLOAT_RELEASE_UNLESS_RETURNED && tokens.len() == 1 {
+                        tokens.push(dest);
+                    }
+                    block.instructions.push(MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name(release),
+                        args: tokens,
                     });
                 }
                 dest
             })?;
+            if !forwarded_tokens.is_empty() && dup_resolved.is_none() && specialized_call_target == call_target_name {
+                self.forwarded_opt_tokens.insert(dest, std::mem::take(&mut forwarded_tokens));
+            }
+            // The ABI leaves the upper bits of a narrow C result undefined, and a
+            // zero-extended `-1` read as 4294967295 (`close(fd) < 0` was false).
+            // seed_i32_extern_return_not_sign_extended_2026-12-22
+            let dest = if matches!(expr_ty, TypeId::I8 | TypeId::I16 | TypeId::I32)
+                && self.extern_fn_name_set.contains(name.as_str())
+            {
+                self.with_func(|func, current_block| {
+                    let narrow = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                        dest: narrow,
+                        source: dest,
+                        from_ty: TypeId::I64,
+                        to_ty: expr_ty,
+                    });
+                    narrow
+                })?
+            } else {
+                dest
+            };
             // Recorded only when the call went to `name` itself (or the
             // `$dupN` definition of it that matches the arguments).
             self.last_plain_call = (specialized_call_target == call_target_name).then(|| (name.clone(), dest));

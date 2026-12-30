@@ -1,0 +1,83 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR symbols of module-level `var` declarations are marked mutable
+
+Reproducer for `hir_module_global_symbol_never_marked_mutable_2026-12-23`:
+Module-level `var` declarations were always defined in `SymbolTable` with
+`is_mutable: false`, so the type checker treated mutable globals like
+immutable `val` bindings and unsoundly narrowed them after a presence check
+inside a function even though a call or assignment could clear them.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirSymbol}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+fn lower_module_for_mutability(src: text) -> HirModule:
+    val module = parse_full_frontend(src, "mod_var_mut.spl", "mod_var_mut", Logger(level: 0))
+    var lowering = HirLowering.with_filename("mod_var_mut.spl")
+    val hir = lowering.lower_module(module)
+    expect(lowering.errors.len()).to_equal(0)
+    hir
+
+describe "Module-level var vs val HIR symbol mutability (reproducer)":
+    it "marks module-level var symbols mutable and val symbols immutable":
+        step("Lower a module with typed and untyped var and val globals and inspect HirSymbol.is_mutable")
+        val src = """
+var mutable_count: i64 = 0
+var mutable_untyped = "init"
+val immutable_limit: i64 = 10
+val immutable_untyped = "fixed"
+
+fn main() -> i64:
+    mutable_count = mutable_count + 1
+    mutable_count + immutable_limit
+"""
+        val hir = lower_module_for_mutability(src)
+        val var_typed_id = hir.symbols.lookup_or_invalid("mutable_count")
+        val var_untyped_id = hir.symbols.lookup_or_invalid("mutable_untyped")
+        val val_typed_id = hir.symbols.lookup_or_invalid("immutable_limit")
+        val val_untyped_id = hir.symbols.lookup_or_invalid("immutable_untyped")
+        expect(var_typed_id.is_valid()).to_equal(true)
+        expect(var_untyped_id.is_valid()).to_equal(true)
+        expect(val_typed_id.is_valid()).to_equal(true)
+        expect(val_untyped_id.is_valid()).to_equal(true)
+        val var_typed_sym: HirSymbol = hir.symbols.symbols[var_typed_id.id]
+        val var_untyped_sym: HirSymbol = hir.symbols.symbols[var_untyped_id.id]
+        val val_typed_sym: HirSymbol = hir.symbols.symbols[val_typed_id.id]
+        val val_untyped_sym: HirSymbol = hir.symbols.symbols[val_untyped_id.id]
+        expect(var_typed_sym.is_mutable).to_equal(true)
+        expect(var_untyped_sym.is_mutable).to_equal(true)
+        expect(val_typed_sym.is_mutable).to_equal(false)
+        expect(val_untyped_sym.is_mutable).to_equal(false)
+
+    it "does not unsoundly narrow a mutable module global after a presence check":
+        step("Type-check a function that checks var pending.is_none() then passes pending directly to a non-optional parameter")
+        val src = """
+struct Item:
+    n: i64
+
+var pending: Item? = None
+
+fn clear_pending():
+    pending = None
+
+fn detail(it: Item) -> i64:
+    it.n
+
+fn unsafe_use() -> i64:
+    if pending.is_none():
+        return 0
+    clear_pending()
+    detail(pending)
+"""
+        val hir = lower_module_for_mutability(src)
+        val errors = collect_module_typecheck_receipt_v1("mod_var_mut", hir, TypecheckPassSeverity.Deny).errors
+        expect(errors.len() > 0).to_equal(true)

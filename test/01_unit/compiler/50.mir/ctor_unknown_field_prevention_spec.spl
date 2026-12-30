@@ -1,0 +1,95 @@
+# @req ctor_misspelt_argument_name_dropped_in_silence_2026-12-24
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl 80%
+"""
+# Constructor unknown named argument prevention (MIR + HIR mapping)
+
+Prevention for `ctor_misspelt_argument_name_dropped_in_silence_2026-12-24`:
+verifies that MIR `lower_struct_construct_core` emits a fatal error naming the
+unknown field and declared fields, that `constructor_argument_fields_v1` never
+maps an unknown named argument onto a declared field slot, and that valid
+named/positional/spread/defaulted constructions still produce zero errors.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_definitions.{HirCallArg, HirExpr, HirExprKind, constructor_argument_fields_v1}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+fn lower_mir_errors(src: text, tag: text) -> [text]:
+    val file = "testdata/ctor_unknown_prev_{tag}.spl"
+    val parsed = parse_full_frontend(src, file, "ctor_unknown_prev_{tag}", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val _mir = lowering.lower_module(hir)
+    var out: [text] = []
+    for e in lowering.errors:
+        out.push(e.message)
+    out
+
+fn dummy_arg(has_name: bool, name: text) -> HirCallArg:
+    val sp = Span.empty()
+    val ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+    val expr = HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: true, type_: ty, span: sp)
+    HirCallArg(has_name: has_name, name: name, value: expr, span: sp)
+
+describe "constructor unknown named field prevention":
+    it "emits fatal MIR error for unknown named argument in struct construction":
+        val src = """
+struct S:
+    b: i64
+    v: i64?
+
+struct U:
+    n: i64
+    b: i64 = 9
+
+fn bad(k: i64) -> i64:
+    val s = S(b: 1, vv: Some(k + 5))
+    val u = U(n: 1, bb: 7)
+    s.b + u.b
+"""
+        val errs = lower_mir_errors(src, "bad_optional_default")
+        expect(errs.len()).to_be_greater_than(1)
+        expect(errs[0]).to_contain("E_CTOR_UNKNOWN_FIELD")
+        expect(errs[0]).to_contain("'vv'")
+        expect(errs[0]).to_contain("declared fields: b, v")
+        expect(errs[1]).to_contain("E_CTOR_UNKNOWN_FIELD")
+        expect(errs[1]).to_contain("'bb'")
+        expect(errs[1]).to_contain("declared fields: n, b")
+
+    it "produces zero MIR errors for valid named, positional, omitted optional, and defaulted constructions":
+        val src = """
+struct S:
+    b: i64
+    v: i64?
+
+struct U:
+    n: i64
+    b: i64 = 9
+
+fn ok(k: i64) -> i64:
+    val s1 = S(b: 1)
+    val s2 = S(b: 1, v: Some(k))
+    val s3 = S(2, None)
+    val u1 = U(n: 3)
+    val u2 = U(n: 3, b: 10)
+    s1.b + s2.b + s3.b + u1.n + u2.b
+"""
+        val errs = lower_mir_errors(src, "valid_ctors")
+        expect(errs.len()).to_equal(0)
+
+    it "maps unknown named arguments to empty string in constructor_argument_fields_v1":
+        val args = [dummy_arg(true, "b"), dummy_arg(true, "vv"), dummy_arg(false, "")]
+        val mapped = constructor_argument_fields_v1(args, ["b", "v"])
+        expect(mapped.len()).to_equal(3)
+        expect(mapped[0]).to_equal("b")
+        expect(mapped[1]).to_equal("")
+        expect(mapped[2]).to_equal("v")

@@ -1,0 +1,63 @@
+"""
+Prevention spec for core_interpreter_pattern_type_name_hides_the_enum_2026-12-26.
+
+Verifies that rl_register_pattern_names in core interpreter resolve.spl never
+registers type/variant prefixes from qualified enum payload patterns (both
+Type.Variant(x) and Type::Variant(x)) as local variables across multiple enums,
+nested matches, repeated constructor calls, and explicit local shadowing.
+"""
+use std.spec.{describe, it, expect}
+use compiler.core.interpreter.mod.{core_interpret}
+use compiler.core.interpreter.eval.{eval_has_error}
+use compiler.core.interpreter.value.{val_get_int}
+
+val ENUMS = "enum Ticket:\n    Ready(value: i64)\n    Empty\n\nenum Color:\n    Rgb(r: i64, g: i64, b: i64)\n    Mono(level: i64)\n"
+
+fn eval_int(body: text, name: text) -> i64:
+    val result = core_interpret(ENUMS + "fn main() -> i64:\n" + body, name)
+    if eval_has_error(): return -999
+    val_get_int(result)
+
+describe "core interpreter qualified pattern type-name preservation":
+    it "keeps multiple enum type names usable when only payload arms appear":
+        val body = "    val t = Ticket.Ready(10)\n" +
+            "    val c = Color.Rgb(2, 3, 4)\n" +
+            "    val a = match t:\n" +
+            "        case Ticket.Ready(v): v\n" +
+            "        case _: 0\n" +
+            "    val b = match c:\n" +
+            "        case Color.Rgb(r, g, b): r + g + b\n" +
+            "        case _: 0\n" +
+            "    val t2 = Ticket.Ready(a + b)\n" +
+            "    match t2:\n" +
+            "        case Ticket::Ready(total): total\n" +
+            "        case _: 0\n"
+        expect(eval_int(body, "multi_enum_payload_only.spl")).to_equal(19)
+
+    it "keeps the enum type resolvable in nested matches and post-match constructors":
+        val body = "    var acc = 0\n" +
+            "    match Ticket.Ready(5):\n" +
+            "        case Ticket.Ready(x):\n" +
+            "            match Color.Mono(x * 3):\n" +
+            "                case Color.Mono(m): acc = m\n" +
+            "                case _: acc = -1\n" +
+            "        case _: acc = -2\n" +
+            "    match Ticket.Ready(acc + 1):\n" +
+            "        case Ticket.Ready(final_v): final_v\n" +
+            "        case _: -3\n"
+        expect(eval_int(body, "nested_enum_pattern.spl")).to_equal(16)
+
+    it "preserves an explicit local binding whose name matches an enum type":
+        val source = ENUMS +
+            "fn build_ticket(n: i64) -> Ticket:\n" +
+            "    Ticket.Ready(n)\n" +
+            "fn main() -> i64:\n" +
+            "    val Ticket = 20\n" +
+            "    val Color = 7\n" +
+            "    val x = match build_ticket(4):\n" +
+            "        case Ticket.Ready(v): v + Ticket\n" +
+            "        case _: 0\n" +
+            "    x + Color\n"
+        val result = core_interpret(source, "explicit_local_shadow.spl")
+        expect(eval_has_error()).to_equal(false)
+        expect(val_get_int(result)).to_equal(31)

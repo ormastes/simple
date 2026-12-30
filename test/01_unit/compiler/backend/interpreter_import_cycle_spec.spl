@@ -1,0 +1,110 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Import cycle: an unbound top-level val never reads as a function value
+
+Reproducer and prevention for
+`interpreter_import_cycle_binding_reads_as_function_2026-12-23`.
+Uses `test/fixtures/compiler/import_cycle/{main,first,second}.spl`: `first`
+initializes `seen = second_read()`, which reads `second.late`; `second` also
+imports `first.seen`. On the first pass `late` is not initialized yet, so
+reading it must fail as undefined (letting `run_module_initializers` retry
+`first` after `second` binds `late = 9`) rather than returning a synthetic
+`Value.Function`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val CYCLE_DIR = "test/fixtures/compiler/import_cycle"
+val CYCLE_PREFIX = "test.fixtures.compiler.import_cycle."
+
+fn run_cycle(entry_body: text, names: [text]) -> text:
+    val log = Logger(level: 0)
+    var sources: [SourceFile] = []
+    for name in names:
+        val content = if name == "main":
+            entry_body
+        else:
+            file_read("{CYCLE_DIR}/{name}.spl")
+        sources.push(SourceFile(path: "{CYCLE_DIR}/{name}.spl", content: content, module_name: CYCLE_PREFIX + name))
+    var modules: Dict<text, ParserModule> = {}
+    for source_ in sources:
+        val source: SourceFile = source_
+        modules[source.module_name] = parse_full_frontend(source.content, source.path, source.module_name, log)
+        if parser_has_errors():
+            return "parse error in {source.module_name}: {parser_get_errors().join(" ")}"
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for source_ in sources:
+        val source: SourceFile = source_
+        var lowering = hirlowering_for_module(source.path, surfaces)
+        val mod = lowering.lower_parser_module_unstub(modules[source.module_name], lowered.len() == 0)
+        for error in lowering.errors:
+            match error.kind:
+                case LoweringErrorKind.Recovered: ()
+                case _: return "hir error in {source.module_name}: {error.message}"
+        lowered[source.module_name] = mod
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[CYCLE_PREFIX + "main"], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(BackendResult.Value(Value.String(value))): "str:{value}"
+        case Ok(BackendResult.Value(Value.Function(fv))): "fn:{fv.name}"
+        case Ok(BackendResult.Value(_)): "other"
+        case Ok(_): "no value"
+        case Err(error): "error: " + error.message
+
+describe "HIR interpreter import cycle initialization":
+    it "retries first.seen after second.late binds instead of reading a function value":
+        val main_src = "use test.fixtures.compiler.import_cycle.first.\{seen\}\nfn main() -> i64:\n    seen\n"
+        expect(run_cycle(main_src, ["main", "first", "second"])).to_equal("int:9")
+        expect(run_cycle(main_src, ["main", "second", "first"])).to_equal("int:9")
+
+    it "also returns 9 when main imports second directly":
+        val main_src = "use test.fixtures.compiler.import_cycle.first.\{seen\}\nuse test.fixtures.compiler.import_cycle.second.\{late\}\nfn main() -> i64:\n    seen\n"
+        expect(run_cycle(main_src, ["main", "first", "second"])).to_equal("int:9")
+        expect(run_cycle(main_src, ["main", "second", "first"])).to_equal("int:9")
+
+    it "keeps exact main.spl fixture returning the bound integer value":
+        val main_src = file_read("{CYCLE_DIR}/main.spl").replace("print \"seen \{seen\}\"", "seen")
+        expect(run_cycle(main_src, ["main", "first", "second"])).to_equal("int:9")
+
+    it "does not return a function value in a mutual initializer cycle regardless of order":
+        val first_src = "use test.fixtures.compiler.import_cycle.second.\{second_read\}\nval seen = second_read()\nfn first_seen() -> i64: seen\n"
+        val second_src = "use test.fixtures.compiler.import_cycle.first.\{seen, first_seen\}\nfn nine() -> i64: 9\nval late = nine()\nval echo = first_seen()\nfn second_read() -> i64: late\n"
+        val main_src = "use test.fixtures.compiler.import_cycle.first.\{seen\}\nuse test.fixtures.compiler.import_cycle.second.\{echo\}\nfn main() -> i64:\n    seen * 10 + echo\n"
+        val log = Logger(level: 0)
+        val sources = [
+            SourceFile(path: "{CYCLE_DIR}/main.spl", content: main_src, module_name: CYCLE_PREFIX + "main"),
+            SourceFile(path: "{CYCLE_DIR}/first.spl", content: first_src, module_name: CYCLE_PREFIX + "first"),
+            SourceFile(path: "{CYCLE_DIR}/second.spl", content: second_src, module_name: CYCLE_PREFIX + "second")
+        ]
+        var modules: Dict<text, ParserModule> = {}
+        for source_ in sources:
+            val source: SourceFile = source_
+            modules[source.module_name] = parse_full_frontend(source.content, source.path, source.module_name, log)
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var lowered: Dict<text, HirModule> = {}
+        for source_ in sources:
+            val source: SourceFile = source_
+            var lowering = hirlowering_for_module(source.path, surfaces)
+            lowered[source.module_name] = lowering.lower_parser_module_unstub(modules[source.module_name], lowered.len() == 0)
+        val none: Dict<text, HirModule> = {}
+        val got = match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[CYCLE_PREFIX + "main"], none, lowered):
+            case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+            case Ok(BackendResult.Value(Value.Function(fv))): "fn:{fv.name}"
+            case Ok(BackendResult.Value(_)): "other"
+            case Ok(_): "no value"
+            case Err(error): "error: " + error.message
+        expect(got).to_equal("int:99")

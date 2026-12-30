@@ -25,6 +25,10 @@ static void fv_selfcheck_panic(const char *message)
 #define SIMPLEOS_FV_PANIC(message) fv_selfcheck_panic(message)
 #include "../../../examples/09_embedded/simple_os/arch/common/boot/freestanding_value_registry_impl.h"
 
+/* The kernel runtime owns these two; here they cover the wide values only. */
+RuntimeValue rt_value_int(RuntimeValue value) { return simpleos_word_value((uint64_t)value); }
+RuntimeValue rt_value_as_int(RuntimeValue value) { return rt_value_unbox_int(value); }
+
 static int checks;
 
 #define CHECK(cond)                                                        \

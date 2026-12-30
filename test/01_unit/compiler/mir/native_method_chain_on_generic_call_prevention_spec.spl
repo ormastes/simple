@@ -1,0 +1,65 @@
+# @cover src/compiler/20.hir/return_type_interface_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Method chains on generic call results resolve from argument types (prevention)
+
+Prevention for `native_method_chain_on_generic_call_result_e_rti_003_2026-12-26`:
+Verifies user-defined classes with method names overlapping builtins (`trim`,
+`len`) always dispatch to the user class via instantiated argument types rather
+than falling back by method name, alongside nested generic calls (`id(id(x))`),
+multi-step struct chains, and non-interpolated bindings.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val GENERIC_CHAIN_PREV_PROGRAM = r"""class CustomWord:
+    body: text
+
+impl CustomWord:
+    fn trim() -> CustomWord:
+        CustomWord(body: "custom")
+
+    fn len() -> i64:
+        777
+
+struct Vec2:
+    x: i64
+    y: i64
+
+impl Vec2:
+    fn twice() -> Vec2:
+        Vec2(x: self.x * 2, y: self.y * 2)
+
+    fn sum() -> i64:
+        self.x + self.y
+
+fn id<T>(a: T) -> T:
+    a
+
+fn main() -> i64:
+    val cw = CustomWord(body: "raw")
+    val n1 = id(cw).len()
+    val n2 = id(cw).trim().len()
+    val s1 = id(cw).trim().body
+    val n3 = id(id("  hello  ")).trim().len()
+    val v = Vec2(x: 3, y: 4)
+    val s2 = id(v).twice().twice().sum()
+    val n4 = id("a:b:c:d").split(":").len()
+    val n5 = id(12345).to_text().len()
+    print "{n1} {n2} {s1} {n3} {s2} {n4} {n5}"
+    0
+"""
+
+describe "Method chains on generic call results (prevention, native)":
+    if host_os() != "linux":
+        skip("dispatches user class methods without builtin shadowing and handles nested generic calls", "the link line uses Linux linker flags")
+    else:
+        it "dispatches user class methods without builtin shadowing and handles nested generic calls":
+            step("Compile and execute user-class overlap, nested id(id(...)), and multi-step chains natively")
+            val out = native_program_output(GENERIC_CHAIN_PREV_PROGRAM, "generic_method_chain_prev")
+            expect(out.trim()).to_equal("777 777 custom 5 28 4 5")

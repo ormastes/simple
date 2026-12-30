@@ -8,8 +8,10 @@
 # allowed to consume it.  It never resolves a callee from a textual MIR name.
 
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
-use compiler.mir.mir_instruction_graph.{MirFunction, MirModule}
-use compiler.mir.mir_instructions.{MirInstKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir_instruction_graph.{MirFunction, MirModule, mir_module_functions_sorted}
+use compiler.mir.mir_instructions.{BlockId, MirCallOrigin, MirInstKind, MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue, MirTypeKind}
 use compiler.mir.mir_json.{serialize_mir_function, serialize_mir_signature}
 use compiler.mir.verification_call_identity.{ResolvedDirectCallBindingV1,
     ResolvedDirectCallManifestV1, resolved_direct_call_module_hash_v1,
@@ -23,8 +25,56 @@ pub struct ResolvedDirectCallCaptureV1:
     callee_symbol_id: text
 
     fn site_key() -> text:
-        self.owner_symbol_id + "|" + self.block_id.to_string() + "|" +
-            self.instruction_index.to_string()
+        finalizer_site_key_v1(self.owner_symbol_id, self.block_id, self.instruction_index)
+
+fn finalizer_site_key_v1(owner_symbol_id: text, block_id: i64, instruction_index: i64) -> text:
+    owner_symbol_id + "|" + block_id.to_string() + "|" + instruction_index.to_string()
+
+pub struct UnboundRuntimeDirectCallV1:
+    owner_symbol_id: text
+    block_id: BlockId
+    instruction_index: text
+    site_hash: text
+    callee_name: text
+    signature_hash: text
+    span: Span?
+
+pub struct UnboundRuntimeDirectCallsV1:
+    module_hash: text
+    sites: [UnboundRuntimeDirectCallV1]
+
+pub fn unbound_runtime_direct_calls_v1(module: MirModule,
+    captures: [ResolvedDirectCallCaptureV1]
+) -> UnboundRuntimeDirectCallsV1:
+    """Observe typed Runtime call sites without a resolver capture. This creates no bindings."""
+    var captured: Dict<text, bool> = {}
+    for capture in captures:
+        captured[capture.site_key()] = true
+    var sites: [UnboundRuntimeDirectCallV1] = []
+    for owner in mir_module_functions_sorted(module):
+        val owner_id = owner.symbol.id.to_string()
+        for block_index in 0..owner.blocks.len():
+            val block = owner.blocks[block_index]
+            for inst_index in 0..block.instructions.len():
+                val instruction = block.instructions[inst_index]
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        if callee.call_origin != MirCallOrigin.Runtime: continue
+                        val key = finalizer_site_key_v1(owner_id, block.id.id, inst_index)
+                        if captured.contains_key(key): continue
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), type_):
+                                match type_.kind:
+                                    case MirTypeKind.FuncPtr(signature):
+                                        sites.push(UnboundRuntimeDirectCallV1(
+                                            owner_symbol_id: owner_id, block_id: block.id,
+                                            instruction_index: inst_index.to_string(), callee_name: name,
+                                            site_hash: resolved_direct_call_site_hash_v1(owner, block_index, inst_index),
+                                            signature_hash: sha256_text(serialize_mir_signature(signature)), span: instruction.span))
+                                    case _: ()
+                            case _: ()
+                    case _: ()
+    UnboundRuntimeDirectCallsV1(module_hash: resolved_direct_call_module_hash_v1(module), sites: sites)
 
 fn finalizer_function_by_symbol_v1(module: MirModule,
     symbol_id: text

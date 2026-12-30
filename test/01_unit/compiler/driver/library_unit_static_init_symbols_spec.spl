@@ -1,0 +1,338 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{
+    file_exists, file_write, file_delete, dir_create_all, dir_remove_all,
+    process_run, env_get, host_os, host_arch, getpid
+}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_unset}
+use compiler.backend.runtime_compiler.{find_c_compiler}
+use compiler.backend.llvm_native_link_hosted_support.{
+    compile_entry_point_c_with_receipt_v2, cleanup_entry_object_v1
+}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.common.driver_core_types.{CompileOptions}
+use compiler.driver.driver_aot_optional_packaging_v1.{driver_aot_package_dynlib_units_v1}
+use compiler.driver.driver_build.library_unit_archive_v1.{
+    LibraryUnitReceiptV1,
+    LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1,
+    library_unit_archiver_v1,
+    library_unit_receipt_path_v1,
+    library_unit_receipt_read_v1,
+    library_unit_receipt_publish_v1
+}
+use compiler.driver.driver_build.library_unit_link_v1.{
+    LIBRARY_UNITS_ENV_V1,
+    LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1,
+    LIBRARY_UNITS_DYNLIB_EXPLICIT_ENV_V1,
+    STAGE3_LIB_DYNLIB_ENV_V1
+}
+use compiler.driver.driver_build.library_unit_dynlib_v1.{
+    LibraryUnitClosureModuleRowV1,
+    LibraryUnitClosurePackageRequestV1
+}
+use compiler.driver.driver_build.library_unit_static_v1.{
+    library_unit_partition_and_archive_closure_v1
+}
+use compiler.frontend.trace_policy.{
+    frontend_trace_suppressed,
+    frontend_trace_suppression_set,
+    frontend_compiler_trace_scope_enter,
+    frontend_compiler_trace_scope_exit,
+    frontend_compiler_trace_enabled
+}
+
+fn _compile_c_obj(cc: text, src_path: text, obj_path: text, code: text) -> bool:
+    if not file_write(src_path, code):
+        return false
+    val (_out, _err, rc) = process_run(cc, ["-c", "-fPIC", "-O1", src_path, "-o", obj_path])
+    rc == 0 and file_exists(obj_path)
+
+fn _setup_static_inits_fixture(root: text, cc: text) -> bool:
+    val _clean = dir_remove_all(root)
+    for d in [
+        "src/lib/nogc_sync_mut/http",
+        "src/compiler/00.common",
+        "src/compiler/80.driver",
+        "src/app/cli",
+        "src/compiler_rust",
+        "objs",
+        "dist"
+    ]:
+        if not dir_create_all("{root}/{d}"):
+            return false
+
+    val manifests_ok = (
+        file_write("{root}/src/compiler_rust/simple.sdn",
+            "project:\n  name: simple-rust-runtime\n  version: 1.0.0\n  type: runtime\n  root: .\n") and
+        file_write("{root}/src/lib/simple.sdn",
+            "project:\n  name: simple-std\n  version: 1.0.0\n  type: library\n  root: .\n  dependencies:\n    - project: ../compiler_rust\n") and
+        file_write("{root}/src/compiler/00.common/simple.sdn",
+            "project:\n  name: simple-compiler-common\n  version: 1.0.0\n  type: library\n  root: .\n  dependencies:\n    - project: ../../lib\n") and
+        file_write("{root}/src/compiler/simple.sdn",
+            "project:\n  name: simple-compiler\n  version: 1.0.0\n  type: library\n  root: .\n  sources:\n    include: [\"**/*.spl\"]\n    exclude: [\"00.common/**\"]\n  dependencies:\n    - project: ./00.common\n    - project: ../lib\n    - project: ../compiler_rust\n") and
+        file_write("{root}/src/app/simple.sdn",
+            "project:\n  name: simple-app\n  version: 1.0.0\n  type: application\n  root: .\n  dependencies:\n    - project: ../compiler\n    - project: ../lib\n    - project: ../compiler_rust\n")
+    )
+    if not manifests_ok:
+        return false
+
+    val sources_ok = (
+        file_write("{root}/src/lib/nogc_sync_mut/http/client.spl", "pub fn std_fn() -> i64: 1\n") and
+        file_write("{root}/src/compiler/00.common/types.spl", "pub fn common_fn() -> i64: 2\n") and
+        file_write("{root}/src/compiler/80.driver/driver.spl", "pub fn compiler_fn() -> i64: 3\n") and
+        file_write("{root}/src/app/cli/helper.spl", "pub fn app_fn() -> i64: 4\n") and
+        file_write("{root}/src/app/cli/main.spl", "fn main() -> i64: 0\n")
+    )
+    if not sources_ok:
+        return false
+
+    # Each static library unit defines a __module_init_* function that records
+    # its initialization order into a shared counter. __simple_main() returns 0
+    # ONLY if every static unit init ran in dependency-first order before main.
+    val std_c =
+        "int g_init_seq = 0;\n" +
+        "int g_std_order = 0;\n" +
+        "void __module_init_std_client(void) { g_std_order = ++g_init_seq; }\n"
+    val common_c =
+        "extern int g_init_seq;\n" +
+        "int g_common_order = 0;\n" +
+        "void __module_init_common_types(void) { g_common_order = ++g_init_seq; }\n"
+    val comp_c =
+        "extern int g_init_seq;\n" +
+        "int g_comp_order = 0;\n" +
+        "void __module_init_compiler_driver(void) { g_comp_order = ++g_init_seq; }\n"
+    val app_c =
+        "extern int g_init_seq;\n" +
+        "int g_app_order = 0;\n" +
+        "void __module_init_app_helper(void) { g_app_order = ++g_init_seq; }\n"
+    val entry_c =
+        "extern int g_std_order;\n" +
+        "extern int g_common_order;\n" +
+        "extern int g_comp_order;\n" +
+        "extern int g_app_order;\n" +
+        "void spl_init_args(int argc, char** argv) { (void)argc; (void)argv; }\n" +
+        "void rt_browser_renderer_preinit_enter(int argc, char** argv, char** envp) { (void)argc; (void)argv; (void)envp; }\n" +
+        "void __simple_runtime_init(void) {}\n" +
+        "void __simple_runtime_shutdown(void) {}\n" +
+        "long long __simple_main(void) {\n" +
+        "    if (g_std_order == 1 && g_common_order == 2 && g_comp_order == 3 && g_app_order == 4) return 0;\n" +
+        "    return 1;\n" +
+        "}\n"
+
+    (_compile_c_obj(cc, "{root}/objs/std_mod.c", "{root}/objs/std_mod.o", std_c) and
+     _compile_c_obj(cc, "{root}/objs/common_mod.c", "{root}/objs/common_mod.o", common_c) and
+     _compile_c_obj(cc, "{root}/objs/compiler_mod.c", "{root}/objs/compiler_mod.o", comp_c) and
+     _compile_c_obj(cc, "{root}/objs/app_helper.c", "{root}/objs/app_helper.o", app_c) and
+     _compile_c_obj(cc, "{root}/objs/entry_main.c", "{root}/objs/entry_main.o", entry_c))
+
+describe "library_unit_static_v1 module initializer collection and propagation":
+    it "collects __module_init_* symbols in dependency order on cold build, warm reuse, and legacy receipt recovery":
+        val cc = find_c_compiler()
+        val ar_res = library_unit_archiver_v1()
+        if host_os() != "windows" and cc != "" and ar_res.is_ok():
+            val root = "build/spec_lu_static_inits_closure_{getpid()}"
+            expect(_setup_static_inits_fixture(root, cc)).to_equal(true)
+
+            val rows = [
+                LibraryUnitClosureModuleRowV1(module_name: "std.nogc_sync_mut.http.client", source_path: "{root}/src/lib/nogc_sync_mut/http/client.spl", object_path: "{root}/objs/std_mod.o"),
+                LibraryUnitClosureModuleRowV1(module_name: "compiler.common.types", source_path: "{root}/src/compiler/00.common/types.spl", object_path: "{root}/objs/common_mod.o"),
+                LibraryUnitClosureModuleRowV1(module_name: "compiler.driver.driver", source_path: "{root}/src/compiler/80.driver/driver.spl", object_path: "{root}/objs/compiler_mod.o"),
+                LibraryUnitClosureModuleRowV1(module_name: "app.cli.helper", source_path: "{root}/src/app/cli/helper.spl", object_path: "{root}/objs/app_helper.o"),
+                LibraryUnitClosureModuleRowV1(module_name: "app.cli.main", source_path: "{root}/src/app/cli/main.spl", object_path: "{root}/objs/entry_main.o")
+            ]
+            val req = LibraryUnitClosurePackageRequestV1(
+                repo_root: root,
+                entry_source: "{root}/src/app/cli/main.spl",
+                output_path: "{root}/dist/static_app",
+                cache_root: "{root}/cache",
+                producer_identity: "static-inits-spec-v1",
+                scope_key: "static-inits-scope-v1",
+                target_or_os: "",
+                rows: rows)
+
+            val expected_inits = [
+                "__module_init_std_client",
+                "__module_init_common_types",
+                "__module_init_compiler_driver",
+                "__module_init_app_helper"
+            ]
+
+            val old_s3 = env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? ""
+            env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+
+            # 1. Cold archive build collects init symbols in dependency-first order and persists them in receipt.sdn.
+            val cold_res = library_unit_partition_and_archive_closure_v1(req, "")
+            expect(cold_res.is_ok()).to_equal(true)
+            val cold = cold_res.unwrap()
+            expect(cold.unit_init_symbols).to_equal(expected_inits)
+            for art in cold.unit_artifacts:
+                expect(art.reused).to_equal(false)
+                expect(art.init_symbols.len()).to_equal(1)
+                val rcpt = library_unit_receipt_read_v1(art.unit_dir)
+                expect(rcpt.is_ok()).to_equal(true)
+                expect(rcpt.unwrap().init_symbols).to_equal(art.init_symbols)
+
+            # 2. Warm archive reuse preserves all init symbols from receipt.sdn in identical order.
+            val warm_res = library_unit_partition_and_archive_closure_v1(req, "")
+            expect(warm_res.is_ok()).to_equal(true)
+            val warm = warm_res.unwrap()
+            expect(warm.unit_init_symbols).to_equal(expected_inits)
+            for art in warm.unit_artifacts:
+                expect(art.reused).to_equal(true)
+
+            # 3. Pre-fix legacy cache recovery: if receipt.sdn had empty init_symbols, reuse still recovers them.
+            val first_art = warm.unit_artifacts[0]
+            val old_rcpt = library_unit_receipt_read_v1(first_art.unit_dir).unwrap()
+            val legacy_rcpt = LibraryUnitReceiptV1(
+                unit: old_rcpt.unit, unit_key: old_rcpt.unit_key, scope_key: old_rcpt.scope_key,
+                producer_identity: old_rcpt.producer_identity, source_digest: old_rcpt.source_digest,
+                iface_digest: old_rcpt.iface_digest, deps: old_rcpt.deps, objects: old_rcpt.objects,
+                verdict: old_rcpt.verdict, failed_modules: old_rcpt.failed_modules,
+                artifact_kind: LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1, init_symbols: [])
+            expect(file_delete(library_unit_receipt_path_v1(first_art.unit_dir))).to_equal(true)
+            expect(library_unit_receipt_publish_v1(first_art.unit_dir, legacy_rcpt).is_ok()).to_equal(true)
+
+            val legacy_res = library_unit_partition_and_archive_closure_v1(req, "")
+            expect(legacy_res.is_ok()).to_equal(true)
+            val legacy = legacy_res.unwrap()
+            expect(legacy.unit_init_symbols).to_equal(expected_inits)
+            for art in legacy.unit_artifacts:
+                expect(art.reused).to_equal(true)
+
+            env_set("SIMPLE_BOOTSTRAP_STAGE3", old_s3)
+            val _rm = dir_remove_all(root)
+
+    it "populates DriverDynlibUnitPlanV1.dynlib_unit_inits in StaticUnits mode and runs them before __simple_main":
+        val cc = find_c_compiler()
+        val ar_res = library_unit_archiver_v1()
+        if host_os() != "windows" and cc != "" and ar_res.is_ok():
+            val root = "build/spec_lu_static_inits_driver_{getpid()}"
+            expect(_setup_static_inits_fixture(root, cc)).to_equal(true)
+
+            val mod_keys = [
+                "std.nogc_sync_mut.http.client",
+                "compiler.common.types",
+                "compiler.driver.driver",
+                "app.cli.helper",
+                "app.cli.main"
+            ]
+            val mod_srcs = [
+                "{root}/src/lib/nogc_sync_mut/http/client.spl",
+                "{root}/src/compiler/00.common/types.spl",
+                "{root}/src/compiler/80.driver/driver.spl",
+                "{root}/src/app/cli/helper.spl",
+                "{root}/src/app/cli/main.spl"
+            ]
+            val mod_objs = [
+                "{root}/objs/std_mod.o",
+                "{root}/objs/common_mod.o",
+                "{root}/objs/compiler_mod.o",
+                "{root}/objs/app_helper.o",
+                "{root}/objs/entry_main.o"
+            ]
+            var opts = CompileOptions.default()
+            opts.input_files = ["{root}/src/app/cli/main.spl"]
+            val ctx = CompileContext.create(opts)
+
+            val old_s3 = env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? ""
+            val old_s4 = env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? ""
+            val old_dyn = env_get(LIBRARY_UNITS_DYNLIB_EXPLICIT_ENV_V1) ?? ""
+            val old_stat = env_get(LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1) ?? ""
+            val old_lu = env_get(LIBRARY_UNITS_ENV_V1) ?? ""
+            val old_s3_dyn = env_get(STAGE3_LIB_DYNLIB_ENV_V1) ?? ""
+            val old_entry = env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
+            val old_linker = env_get("SIMPLE_LINKER") ?? ""
+
+            env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+            env_set("SIMPLE_BOOTSTRAP_STAGE4", "")
+            env_set(LIBRARY_UNITS_DYNLIB_EXPLICIT_ENV_V1, "0")
+            env_set(LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1, "1")
+            env_set(LIBRARY_UNITS_ENV_V1, "1")
+            env_set(STAGE3_LIB_DYNLIB_ENV_V1, "0")
+            env_set("SIMPLE_NATIVE_BUILD_ENTRY", "{root}/src/app/cli/main.spl")
+            env_set("SIMPLE_LINKER", "")
+
+            val out_bin = "{root}/dist/static_driver_app"
+            val plan_res = driver_aot_package_dynlib_units_v1(
+                ctx, out_bin, "", "one-binary", "",
+                "{root}/cache", "static-driver-scope-v1", "static-driver-prod-v1",
+                "", mod_objs, mod_keys, mod_objs, mod_srcs, [], false, false, false)
+
+            env_set("SIMPLE_BOOTSTRAP_STAGE3", old_s3)
+            env_set("SIMPLE_BOOTSTRAP_STAGE4", old_s4)
+            env_set(LIBRARY_UNITS_DYNLIB_EXPLICIT_ENV_V1, old_dyn)
+            env_set(LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1, old_stat)
+            env_set(LIBRARY_UNITS_ENV_V1, old_lu)
+            env_set(STAGE3_LIB_DYNLIB_ENV_V1, old_s3_dyn)
+            env_set("SIMPLE_NATIVE_BUILD_ENTRY", old_entry)
+            env_set("SIMPLE_LINKER", old_linker)
+
+            expect(plan_res.is_ok()).to_equal(true)
+            val plan = plan_res.unwrap()
+            val expected_inits = [
+                "__module_init_std_client",
+                "__module_init_common_types",
+                "__module_init_compiler_driver",
+                "__module_init_app_helper"
+            ]
+            expect(plan.dynlib_unit_files.len()).to_equal(0)
+            expect(plan.dynlib_unit_inits).to_equal(expected_inits)
+            expect(plan.effective_link_objects).to_equal(["{root}/objs/entry_main.o"])
+
+            # Compile the real entry point with extra_init_symbols = plan.dynlib_unit_inits,
+            # link with the static archives, and execute to prove main() invokes every
+            # static library unit initializer in dependency order before __simple_main().
+            val entry_res = compile_entry_point_c_with_receipt_v2(
+                plan.effective_link_objects, getpid(), false, 1, cc, "", false, false,
+                plan.dynlib_unit_inits)
+            expect(entry_res.is_ok()).to_equal(true)
+            val entry_obj = entry_res.unwrap().object_path
+
+            var link_argv: [text] = [entry_obj]
+            for eo in plan.effective_link_objects:
+                link_argv.push(eo)
+            for fl in plan.dynlib_extra_flags:
+                link_argv.push(fl)
+            link_argv.push("-o")
+            link_argv.push(out_bin)
+            val (l_out, l_err, l_code) = process_run(cc, link_argv)
+            val _clean_entry = cleanup_entry_object_v1(entry_obj)
+            if l_code != 0:
+                expect("{l_err}{l_out}").to_equal("")
+            expect(l_code).to_equal(0)
+
+            val (_run_out, _run_err, run_code) = process_run(out_bin, [])
+            expect(run_code).to_equal(0)
+
+            val _rm = dir_remove_all(root)
+
+describe "frontend trace_policy scalar defense-in-depth":
+    it "nests and restores trace scope and suppression state with zero array allocation":
+        val old_env = env_get("SIMPLE_COMPILER_TRACE") ?? ""
+        val old_sup = frontend_trace_suppression_set(false)
+        env_set("SIMPLE_COMPILER_TRACE", "1")
+        val outer = frontend_compiler_trace_scope_enter()
+        expect(frontend_compiler_trace_enabled()).to_equal(true)
+
+        # Changing env inside an active scope keeps the snapshotted value.
+        env_set("SIMPLE_COMPILER_TRACE", "")
+        val inner = frontend_compiler_trace_scope_enter()
+        expect(frontend_compiler_trace_enabled()).to_equal(true)
+
+        # Suppression overrides enabled state and restores cleanly.
+        val prev_sup = frontend_trace_suppression_set(true)
+        expect(prev_sup).to_equal(false)
+        expect(frontend_trace_suppressed()).to_equal(true)
+        expect(frontend_compiler_trace_enabled()).to_equal(false)
+        val _restore_sup = frontend_trace_suppression_set(prev_sup)
+        expect(frontend_compiler_trace_enabled()).to_equal(true)
+
+        frontend_compiler_trace_scope_exit(inner)
+        expect(frontend_compiler_trace_enabled()).to_equal(true)
+        frontend_compiler_trace_scope_exit(outer)
+        expect(frontend_compiler_trace_enabled()).to_equal(false)
+
+        val _final_sup = frontend_trace_suppression_set(old_sup)
+        if old_env == "":
+            env_unset("SIMPLE_COMPILER_TRACE")
+        else:
+            env_set("SIMPLE_COMPILER_TRACE", old_env)

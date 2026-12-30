@@ -4,8 +4,14 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN
+**Status:** OPEN (reopened 2026-12-23, vpclean-l1). Modules that five specs import are still absent. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+**Previous status:** OPEN
 **Found:** 2026-08-04
+**Correction 2026-12-23:** "code that was never written" is not true for most of them. The census of 2026-11-30 below
+found that `fcbec1c3b62` and `e9da588ee61` set the modules aside (its date 2026-08-30 is wrong, the commits are from
+2026-08-27). The commits, the refs that keep them and the full list for all of `test/` are in
+`specs_import_modules_missing_from_tree_2026-12-23.md`.
 **Severity:** medium — these are not broken tests, they are tests for code that
 was never written; they cost a red suite and hide the specs that fail for a
 real reason
@@ -233,6 +239,10 @@ Dispositions:
 | set aside 2026-08-30, re-merge pending | 25 specs (postgres_mimic x6, pure_sql debug_query_v1, fat32_cache, file_block_device, browser_http_transport, ssr_* x3, cuda_web_layout, placement_backends, hosted_volatile u8/u16, hal_device_callback_capsule, rt_hal x4, component_resolver_kernel, bootstrap_stage_split, viz canonical typed surface) | `# @tag:in-development` plus a `# Tracks:` line naming the missing module(s) and the set-aside commits |
 | never in any branch history | t32_version_detect, gc_async_mut driver facade, gc_async_mut fs_driver facade, game_engine effects, ml tracking run_spec | `# @tag:in-development` (+ `# Tracks:`) |
 | deleted, owner decision | `gc_async_mut/gpu/session/adapter_honesty_spec` (4 `backend_*_adapter` modules deleted by `88aac2ffe28`, 2026-10-01 release transplant); `engine/signal_spec` (`common.engine.signal.event_bus`) and `math/field/fe25519_spec` (`common.math.field.fe25519`), whose newest non-merge deletion is `2cca0bc59c4` (2026-05-13). `--diff-filter=D` skips merge commits, so a later merge-side loss of the 2026-08-04 implementation is not ruled out | **left red, not tagged.** A deleted module is not in-development. Restore it or delete the spec (owner) |
+
+Update 2026-12-22: `std.fs_driver.file_block_device` is back and `file_block_device_spec` is no
+longer tagged (14/14 on the seed interpreter). `file_block_device_owner_contract_spec` stays red:
+it pins an authority table and a no-follow open mode that the new module does not use.
 
 Notes:
 - `web_ui` `EventBus` (`create()`/listeners) and `common/crypto/ed25519_field.spl`

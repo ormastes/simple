@@ -1,0 +1,155 @@
+# @req REQ-COMPILER-MIR-GPU-U32-RETAKE
+# Reproducer for mir_lower_binary_expr_gpu_u32_local_retake_drops_casts_2026-12-20.
+# Exercises MirLowering.lower_binary_expr with prefers_u32_indexing GPU caps active
+# and mixed f32/f64/u32 operands to verify emitted f32->f64 cast instructions are
+# retained on self.builder and their dest local ids are never reused.
+use std.spec.*
+use compiler.common.gpu_target_metadata.{gpu_kernel_lowering_caps}
+use compiler.core.lexer_types.{LexSpan}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolTable}
+use compiler.mir.mir_data.{MirInst, MirInstKind}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_types.{MirTypeKind}
+
+fn test_span() -> LexSpan:
+    LexSpan(start: 0, end_pos: 0, line: 1, col: 1)
+
+fn cast_float_expr(value: f64, bits: i64) -> HirExpr:
+    val span = test_span()
+    val lit = HirExpr(
+        kind: HirExprKind.FloatLit(value, None),
+        has_type_: true,
+        type_: HirType(kind: HirTypeKind.Float(64), span: span),
+        span: span
+    )
+    val target = HirType(kind: HirTypeKind.Float(bits), span: span)
+    HirExpr(
+        kind: HirExprKind.Cast(lit, target),
+        has_type_: true,
+        type_: target,
+        span: span
+    )
+
+fn make_uint_expr(value: i64, bits: i64) -> HirExpr:
+    val span = test_span()
+    val lit = HirExpr(
+        kind: HirExprKind.IntLit(value, None),
+        has_type_: true,
+        type_: HirType(kind: HirTypeKind.Int(64, true), span: span),
+        span: span
+    )
+    val target = HirType(kind: HirTypeKind.Int(bits, false), span: span)
+    HirExpr(
+        kind: HirExprKind.Cast(lit, target),
+        has_type_: true,
+        type_: target,
+        span: span
+    )
+
+fn make_binary_expr(op: HirBinOp, left: HirExpr, right: HirExpr) -> HirExpr:
+    val span = test_span()
+    HirExpr(
+        kind: HirExprKind.Binary(op, left, right),
+        has_type_: true,
+        type_: HirType(kind: HirTypeKind.Float(64), span: span),
+        span: span
+    )
+
+fn count_f64_casts(insts: [MirInst]) -> i64:
+    var count = 0
+    for inst in insts:
+        match inst.kind:
+            case MirInstKind.Cast(_, _, target):
+                if target.kind == MirTypeKind.F64:
+                    count = count + 1
+            case _:
+                ()
+    count
+
+fn collect_cast_and_binop_dests(insts: [MirInst]) -> [i64]:
+    var dests: [i64] = []
+    for inst in insts:
+        match inst.kind:
+            case MirInstKind.Cast(dest, _, _):
+                dests.push(dest.id)
+            case MirInstKind.BinOp(dest, _, _, _):
+                dests.push(dest.id)
+            case _:
+                ()
+    dests
+
+fn has_duplicate_id(ids: [i64]) -> bool:
+    var i = 0
+    while i < ids.len():
+        var j = i + 1
+        while j < ids.len():
+            if ids[i] == ids[j]:
+                return true
+            j = j + 1
+        i = i + 1
+    false
+
+describe "MIR lower_binary_expr gpu_u32_local retake reproducer":
+    it "preserves f32->f64 cast and unique local ids for f32 + u32 under vulkan caps":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val caps = gpu_kernel_lowering_caps("vulkan")
+        expect(caps.prefers_u32_indexing).to_equal(true)
+        lowering.current_gpu_lowering_caps = caps
+        var builder = lowering.builder
+        builder.begin_simple_function("gpu_f32_plus_u32", "unit")
+        lowering.builder = builder
+        val left = cast_float_expr(1.5, 32)
+        val right = make_uint_expr(2, 32)
+        val bin = make_binary_expr(HirBinOp.Add, left, right)
+        val result = lowering.lower_binary_expr(bin, HirBinOp.Add, left, right)
+        expect(lowering.errors.len()).to_equal(0)
+        val insts = lowering.builder.instructions
+        expect(count_f64_casts(insts)).to_be_greater_than(0)
+        val dests = collect_cast_and_binop_dests(insts)
+        expect(dests.len()).to_be_greater_than(2)
+        expect(has_duplicate_id(dests)).to_equal(false)
+        expect(result.id).to_be_greater_than(0)
+
+    it "preserves f32->f64 cast and unique local ids for u32 + f32 under directx caps":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val caps = gpu_kernel_lowering_caps("directx")
+        expect(caps.prefers_u32_indexing).to_equal(true)
+        lowering.current_gpu_lowering_caps = caps
+        var builder = lowering.builder
+        builder.begin_simple_function("gpu_u32_plus_f32", "unit")
+        lowering.builder = builder
+        val left = make_uint_expr(3, 32)
+        val right = cast_float_expr(2.5, 32)
+        val bin = make_binary_expr(HirBinOp.Add, left, right)
+        val result = lowering.lower_binary_expr(bin, HirBinOp.Add, left, right)
+        expect(lowering.errors.len()).to_equal(0)
+        val insts = lowering.builder.instructions
+        expect(count_f64_casts(insts)).to_be_greater_than(0)
+        val dests = collect_cast_and_binop_dests(insts)
+        expect(dests.len()).to_be_greater_than(2)
+        expect(has_duplicate_id(dests)).to_equal(false)
+        expect(result.id).to_be_greater_than(0)
+
+    it "preserves f32->f64 cast and F64 result for mixed f32 + f64 under vulkan caps":
+        var lowering = MirLowering.new(SymbolTable.new())
+        lowering.current_gpu_lowering_caps = gpu_kernel_lowering_caps("vulkan")
+        var builder = lowering.builder
+        builder.begin_simple_function("gpu_f32_plus_f64", "unit")
+        lowering.builder = builder
+        val left = cast_float_expr(1.25, 32)
+        val right = cast_float_expr(2.75, 64)
+        val bin = make_binary_expr(HirBinOp.Add, left, right)
+        val result = lowering.lower_binary_expr(bin, HirBinOp.Add, left, right)
+        expect(lowering.errors.len()).to_equal(0)
+        val insts = lowering.builder.instructions
+        expect(count_f64_casts(insts)).to_be_greater_than(0)
+        val dests = collect_cast_and_binop_dests(insts)
+        expect(has_duplicate_id(dests)).to_equal(false)
+        val res_ty = lowering.local_mir_type_of(result)
+        expect(res_ty.is_some()).to_equal(true)
+        val is_f64 = match res_ty.unwrap().kind:
+            case MirTypeKind.F64: true
+            case _: false
+        expect(is_f64).to_equal(true)

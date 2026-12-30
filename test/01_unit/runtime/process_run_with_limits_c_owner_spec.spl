@@ -1,0 +1,72 @@
+# @req REQ-RUNTIME-PROCESS-LIMITS
+# Prevention spec for rt_process_run_with_limits_no_c_owner_2026-10-25.
+# Verifies that the C runtime, Rust runtime twin, symbol tables, and both
+# pure-Simple AOT backend redirects own rt_process_run_with_limits and
+# rt_process_run_with_limits_tuple, that the standalone C selfcheck compiles
+# cleanly under -Wall -Wextra -Werror, and (when SIMPLE_CORE_C_RUNTIME_ARCHIVE
+# points to a built core-C libsimple_runtime.a) links and executes all 5 cases.
+use std.spec.{describe, it, expect}
+use std.io.{file_read, env_get, process_run, file_delete}
+
+val RUNTIME_H = "src/runtime/runtime.h"
+val RUNTIME_PROCESS_C = "src/runtime/runtime_process.c"
+val RUNTIME_NATIVE_C = "src/runtime/runtime_native.c"
+val SELFCHECK_C = "src/runtime/test/process_run_with_limits_selfcheck.c"
+val TEXT_EXTERN_ABI = "src/compiler/50.mir/text_extern_abi.spl"
+val LLVM_HELPERS = "src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl"
+val STAGE4_CLOSURE = "src/compiler/70.backend/backend/stage4_symbol_closure.spl"
+val RUST_SYMBOLS = "src/compiler_rust/common/src/runtime_symbols.rs"
+val RUST_SFFI = "src/compiler_rust/compiler/src/codegen/runtime_sffi.rs"
+val RUST_ELF = "src/compiler_rust/compiler/src/elf_utils.rs"
+val RUST_OWNER = "src/compiler_rust/runtime/src/value/sffi/env_process.rs"
+
+describe "rt_process_run_with_limits core-C and tuple facade ownership":
+    it "declares and defines both C owners across POSIX and Windows branches":
+        val hdr = file_read(RUNTIME_H)
+        val proc_c = file_read(RUNTIME_PROCESS_C)
+        val nat_c = file_read(RUNTIME_NATIVE_C)
+        expect(hdr).to_contain("SplArray* rt_process_run_with_limits(")
+        expect(hdr).to_contain("int64_t* rt_process_run_with_limits_tuple(")
+        expect(proc_c).to_contain("rt_process_run_with_limits: process limits are not supported on this host")
+        expect(proc_c).to_contain("posix_apply_rlimit_v1(RLIMIT_NOFILE, max_fds)")
+        expect(nat_c).to_contain("int64_t* rt_process_run_with_limits_tuple(")
+        expect(nat_c).to_contain("return rt_process_result_to_tuple(rt_process_run_with_limits(")
+
+    it "registers backend routing and Rust runtime twin symbol tables":
+        val abi = file_read(TEXT_EXTERN_ABI)
+        val llvm = file_read(LLVM_HELPERS)
+        val closure = file_read(STAGE4_CLOSURE)
+        val syms = file_read(RUST_SYMBOLS)
+        val sffi = file_read(RUST_SFFI)
+        val elf = file_read(RUST_ELF)
+        val owner = file_read(RUST_OWNER)
+        expect(abi).to_contain("if word_count == 8: return \"rt_process_run_with_limits_tuple\"")
+        expect(llvm).to_contain("declare ptr @rt_process_run_with_limits_tuple(i64, i64, ptr, i64, i64, i64, i64, i64)")
+        expect(closure).to_contain("\"rt_process_run_with_limits\", \"rt_process_run_with_limits_tuple\"")
+        expect(syms).to_contain("\"rt_process_run_with_limits\"")
+        expect(syms).to_contain("\"rt_process_run_with_limits_tuple\"")
+        expect(sffi).to_contain("RuntimeFuncSpec::new(\"rt_process_run_with_limits_tuple\"")
+        expect(elf).to_contain("\"rt_process_run_with_limits_tuple\" => value::sffi::rt_process_run_with_limits_tuple")
+        expect(owner).to_contain("pub unsafe extern \"C\" fn rt_process_run_with_limits_tuple(")
+
+    it "syntax-checks the standalone C selfcheck and executes it when an archive is supplied":
+        val cc_raw = env_get("CC") ?? ""
+        val cc = if cc_raw != "": cc_raw else: "clang"
+        val (_so, se, sc) = process_run(cc, ["-fsyntax-only", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Isrc/runtime", SELFCHECK_C])
+        if sc != 0:
+            expect(se).to_equal("")
+        expect(sc).to_equal(0)
+        val archive = env_get("SIMPLE_CORE_C_RUNTIME_ARCHIVE") ?? ""
+        if archive != "":
+            val bin_path = "build/process_run_with_limits_selfcheck_bin"
+            val (_lo, le, lc) = process_run(cc, ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-Isrc/runtime", SELFCHECK_C, archive, "-lpthread", "-lm", "-ldl", "-o", bin_path])
+            if lc != 0:
+                file_delete(bin_path)
+                expect(le).to_equal("")
+            expect(lc).to_equal(0)
+            val (ro, re, rc) = process_run(bin_path, [])
+            file_delete(bin_path)
+            if rc != 0:
+                expect(re).to_equal("")
+            expect(rc).to_equal(0)
+            expect(ro).to_contain("CORE_C_PROCESS_RUN_WITH_LIMITS: ALL PASS (5/5)")

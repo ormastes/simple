@@ -1,0 +1,51 @@
+# Targeted regression spec for SFFI boundary hardening in
+# src/lib/nogc_sync_mut/sffi/**.
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.admission.{SFFI_ADMISSION_MAX_TEXT, parse_sffi_admission_v1}
+use std.nogc_sync_mut.sffi.process_capture.{process_capture_unbounded_native, process_capture_bounded_native}
+use std.nogc_sync_mut.sffi.process_environment_capture.{
+    process_environment_capture_native_v1,
+    process_capture_admitted_native_v1,
+    process_capture_observed_native_v1
+}
+use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_text}
+use std.nogc_sync_mut.sffi.llvm_loader.{llvm_make_array, _llvm_make_array_owned}
+
+describe "SFFI boundary hardening regressions":
+    it "enforces admission receipt size limit in UTF-8 bytes":
+        # 524,289 four-byte UTF-8 chars (~2.1 MiB) is below SFFI_ADMISSION_MAX_TEXT codepoints
+        # when measured with .len(), but exceeds SFFI_ADMISSION_MAX_TEXT bytes.
+        var chunk = "\u{1F600}"
+        var i = 0
+        while i < 19:
+            chunk = chunk + chunk
+            i = i + 1
+        val oversized = chunk + "\u{1F600}\n"
+        expect(oversized.len() < SFFI_ADMISSION_MAX_TEXT).to_equal(true)
+        expect(oversized.byte_len() > SFFI_ADMISSION_MAX_TEXT).to_equal(true)
+        val res = parse_sffi_admission_v1(oversized)
+        expect(res.is_err()).to_equal(true)
+
+    it "rejects embedded NUL bytes in process capture command names":
+        val u = process_capture_unbounded_native("echo\0bad", [])
+        expect(u.2).to_equal(-1)
+        expect(u.1).to_contain("NUL")
+        val b = process_capture_bounded_native("echo\0bad", [], 1000, 1024)
+        expect(b.2).to_equal(-1)
+        expect(b.1).to_contain("NUL")
+        val e = process_environment_capture_native_v1("echo\0bad", [], [], 0, 1000, 1024)
+        expect(e.is_err()).to_equal(true)
+        val a = process_capture_admitted_native_v1("echo\0bad", [], [], 0, 1000, 1024, 0)
+        expect(a.is_err()).to_equal(true)
+        val o = process_capture_observed_native_v1("echo\0bad", [], 1000, 1024)
+        expect(o.is_err()).to_equal(true)
+
+    it "bounds stdin_read_text against negative and oversized lengths":
+        expect(stdin_read_text(0)).to_equal("")
+        expect(stdin_read_text(-5)).to_equal("")
+        expect(stdin_read_text(999999999)).to_equal("\u{FFFD}")
+
+    it "handles empty arrays safely in LLVM array helpers":
+        expect(llvm_make_array([])).to_equal(0)
+        expect(_llvm_make_array_owned([])).to_equal(0)

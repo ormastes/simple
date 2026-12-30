@@ -17,17 +17,18 @@
 #   - main_static_tools.spl    — _mcp_static_tools_result (tools/list cache)
 
 use std.io_runtime.{env_get, file_exists, exit, get_args}
-use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 use std.nogc_sync_mut.storage_roots.tooling_paths.{tooling_storage_roots, tooling_storage_roots_promote}
-use app.protocol.framing.{frame_strip_line_end, frame_parse_decimal, frame_line_is_jsonl_payload, frame_content_length_of, FRAME_MAX_CONTENT_LENGTH, FRAME_MAX_HEADER_LINES}
-use app.protocol.mcp_request_envelope.{mcp_parse_request_envelope_v1}
+use app.protocol.framing.{frame_strip_line_end, frame_parse_decimal, frame_line_is_jsonl_payload, frame_content_length_of, FRAME_MAX_HEADER_LINES}
+use app.protocol.mcp_request_envelope.{McpRequestEnvelopeV1, mcp_parse_request_envelope_v1}
 use std.common.json.tokenizer.{json_tokenizer_table}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
 use .mcp_log_options
 use app.io.minimal_runtime_ops.{stdin_read_line_text, stdin_read_chars_text, file_read_text}
+use app.io.minimal_runtime_ops.{file_size, file_is_regular_no_follow}
 use .parent_watch.{mcp_parent_watch_install}
 use .main_stdio_fallback.{mcp_needs_stdin_fallback, mcp_fallback_read_line, mcp_fallback_read_chars, mcp_fallback_line_too_long}
-use app.protocol.wire_stdout.{wire_stdout_write as print_raw}
+use app.protocol.wire_stdout.{wire_stdout_write}
 use std.nogc_sync_mut.sffi.diag.{stdout_flush as sosix_stdout_flush}
 
 var _MCP_TRANSPORT_MODE = "framed"
@@ -165,6 +166,10 @@ fn _mcp_colon_byte_offset(line: text) -> i64:
 fn _mcp_read_manifest_generation(path: text) -> Result<text, text>:
     if not file_exists(path):
         return Err("pack_manifest.sdn missing at " + path)
+    if not file_is_regular_no_follow(path):
+        return Err("pack_manifest.sdn must be a regular non-symlink file at " + path)
+    if file_size(path) > _MCP_MAX_PACK_MANIFEST_BYTES:
+        return Err("pack_manifest.sdn exceeds size limit at " + path)
     val content = file_read_text(path)
     if content.trim() == "":
         return Err("pack_manifest.sdn unreadable or empty at " + path)
@@ -434,33 +439,45 @@ fn _mcp_get_tool_set() -> text:
     _MCP_TOOL_SET
 
 # Read tool-set selection from environment and argv.
-# Env var SIMPLE_MCP_TOOL_SET ("auto" | "core" | "all") is checked first;
-# --tool-set=<set> argv flag overrides it.  Unknown values fall back to "auto".
+# Env var SIMPLE_MCP_TOOL_SET ("auto" | "core" | "all" | "code-mode"),
+# SIMPLE_MCP_CODE_MODE ("1" | "true"), or SIMPLE_MCP_PROFILE ("code-mode")
+# is checked first; --tool-set=<set>, --code-mode, or --profile=code-mode
+# argv flags override it. Unknown values fall back to "auto".
 fn _mcp_init_tool_set(args: [text]):
     val env_set = env_get("SIMPLE_MCP_TOOL_SET") ?? ""
-    if env_set == "auto" or env_set == "core" or env_set == "all":
+    if env_set == "auto" or env_set == "core" or env_set == "all" or env_set == "code-mode":
         _MCP_TOOL_SET = env_set
+    elif env_set == "code_mode":
+        _MCP_TOOL_SET = "code-mode"
     elif env_set != "":
         _MCP_TOOL_SET = "auto"
+    val env_cm = (env_get("SIMPLE_MCP_CODE_MODE") ?? "").trim().to_lower()
+    val env_prof = (env_get("SIMPLE_MCP_PROFILE") ?? "").trim().to_lower()
+    if env_cm == "1" or env_cm == "true" or env_cm == "yes" or env_prof == "code-mode" or env_prof == "code_mode":
+        _MCP_TOOL_SET = "code-mode"
     var i = 0
     while i < args.len():
         val arg = args[i]
-        if arg.starts_with("--tool-set="):
+        if arg == "--code-mode" or arg == "--profile=code-mode" or arg == "--profile=code_mode":
+            _MCP_TOOL_SET = "code-mode"
+        elif arg.starts_with("--tool-set="):
             val v = arg.replace("--tool-set=", "")
-            if v == "auto" or v == "core" or v == "all":
+            if v == "auto" or v == "core" or v == "all" or v == "code-mode":
                 _MCP_TOOL_SET = v
+            elif v == "code_mode":
+                _MCP_TOOL_SET = "code-mode"
             else:
                 _MCP_TOOL_SET = "auto"
         i = i + 1
 
-# Strip --tool-set=... flags from the arg list so the unknown-arg check in
-# main() does not reject them.
+# Strip --tool-set=... / --code-mode / --profile=code-mode flags from the arg
+# list so the unknown-arg check in main() does not reject them.
 fn mcp_strip_tool_set_args(args: [text]) -> [text]:
     var out: [text] = []
     var i = 0
     while i < args.len():
         val arg = args[i]
-        if not arg.starts_with("--tool-set="):
+        if not arg.starts_with("--tool-set=") and arg != "--code-mode" and arg != "--profile=code-mode" and arg != "--profile=code_mode":
             out.push(arg)
         i = i + 1
     out
@@ -488,6 +505,8 @@ fn _mcp_emit_flag_value() -> i64:
 # Delegates via main_lazy_dispatch to main_static_tools._mcp_static_tools_result_cached
 # so startup does not eagerly parse tool_table.spl or main_static_tools.spl.
 fn _mcp_tools_list_payload() -> text:
+    if _MCP_TOOL_SET == "code-mode":
+        return mcp_lazy_code_mode_tools_list_json()
     if _MCP_TOOL_SET == "auto":
         if _mcp_upgraded_value() == 0:
             _MCP_LIST_UPGRADED = 1
@@ -525,6 +544,8 @@ fn _mcp_initialize_result() -> text:
     var result = LB()
     result = result + jp("protocolVersion", js("2025-06-18"))
     result = result + "," + jp("capabilities", caps)
+    if _MCP_TOOL_SET == "code-mode":
+        result = result + "," + jp("instructions", js(escape_json_text(mcp_lazy_code_mode_instructions())))
     result = result + "," + jp("serverInfo", info)
     result = result + RB()
     result
@@ -547,9 +568,12 @@ fn _mcp_strip_line_end(line: text) -> text:
 fn _mcp_parse_decimal_raw(s: text) -> i64:
     frame_parse_decimal(s)
 
-# Hard cap on a single Content-Length frame (64 MiB, matching _CTX_CAPTURE_HARD_MAX_BYTES)
-# so a corrupt header cannot ask stdin_read_chars_text to malloc gigabytes upfront.
-const _MCP_MAX_CONTENT_LENGTH: i64 = FRAME_MAX_CONTENT_LENGTH
+# Hard cap on a single Content-Length frame (64 MiB, matching FRAME_MAX_CONTENT_LENGTH
+# and _CTX_CAPTURE_HARD_MAX_BYTES) so a corrupt header cannot ask stdin_read_chars_text
+# to malloc gigabytes upfront. Keep as an integer literal rather than a cross-module
+# `const` alias: LLVM release codegen folds a local `const` initialized from an imported
+# `const` to 0, rejecting every header line and letting DCE strip `_mcp_read_chars`.
+const _MCP_MAX_CONTENT_LENGTH: i64 = 67108864
 
 fn _mcp_fail_framing(msg: text) -> text:
     _mcp_set_framing_error_flag(1)
@@ -586,6 +610,8 @@ fn _mcp_read_message() -> text:
             return _mcp_fail_framing("header line count exceeded 64")
         val cl = frame_content_length_of(line)
         if cl >= 0:
+            if saw_content_length == 1 and cl != content_length:
+                return _mcp_fail_framing("conflicting duplicate Content-Length header")
             content_length = cl
             saw_content_length = 1
     if content_length <= 0 or content_length > _MCP_MAX_CONTENT_LENGTH:
@@ -598,12 +624,12 @@ fn _mcp_read_message() -> text:
 
 fn _mcp_write_message(body: text):
     if _MCP_TRANSPORT_MODE == "jsonl":
-        print_raw(body + "\n")
+        wire_stdout_write(body + "\n")
         sosix_stdout_flush()
         return
     val nl = "\n"
-    print_raw("Content-Length: " + str(body.byte_len()) + "\r" + nl + "\r" + nl)
-    print_raw(body)
+    wire_stdout_write("Content-Length: " + body.byte_len().to_string() + "\r" + nl + "\r" + nl)
+    wire_stdout_write(body)
     sosix_stdout_flush()
 
 fn main() -> i64:
@@ -620,7 +646,8 @@ fn main() -> i64:
     val option_error = mcp_cli_option_error(args)
     if option_error != "":
         if log_opts.log_mode == "json":
-            print "{\"command\":\"mcp\",\"status\":\"error\",\"message\":\"{option_error}\"}"
+            val escaped_err = escape_json_text(option_error)
+            print "{\"command\":\"mcp\",\"status\":\"error\",\"message\":\"{escaped_err}\"}"
         else:
             _mcp_error("mcp", option_error)
         return 1
@@ -638,7 +665,7 @@ fn main() -> i64:
     # full handshake and unit specs verify the manifest content.
     if args.len() > 0 and args[0] == "--probe":
         val active_set = _mcp_get_tool_set()
-        print "simple-mcp probe ok version=" + SERVER_VERSION + " tools=" + str(mcp_lazy_probe_tool_count()) + " tool_set=" + active_set
+        print "simple-mcp probe ok version=" + SERVER_VERSION + " tools=" + mcp_lazy_probe_tool_count().to_string() + " tool_set=" + active_set
         return 0
     if raw_args.len() > 0 and mcp_has_explicit_json_ready_arg(raw_args):
         print "{\"command\":\"mcp\",\"status\":\"ready\",\"tool\":\"Simple MCP Server\",\"version\":\"{SERVER_VERSION}\"}"
@@ -705,6 +732,9 @@ fn _mcp_end_request_scope(scoped: bool, touched_log_level: bool, touched_static_
 @allow(primitive_api)
 pub fn mcp_handle_message(msg: text) -> text:
     val envelope = mcp_parse_request_envelope_v1(msg)
+    mcp_handle_message_with_envelope(msg, envelope)
+
+fn mcp_handle_message_with_envelope(msg: text, envelope: McpRequestEnvelopeV1) -> text:
     if not envelope.valid:
         val reason = if envelope.error_code == -32700: "Parse error" else: "Invalid Request"
         return make_error(envelope.request_id_raw, envelope.error_code, reason)
@@ -750,6 +780,8 @@ pub fn mcp_handle_message(msg: text) -> text:
             val extracted_args = _mcp_request_obj(params, "arguments")
             if extracted_args != "":
                 args_raw = extracted_args
+        if tool_name == "code_search" or tool_name == "code_describe" or tool_name == "code_run":
+            return mcp_lazy_code_mode_dispatch(id, tool_name, args_raw)
         if tool_name.starts_with("debug_"):
             _mcp_set_dap_touched_flag(1)
         return _mcp_dispatch_tool_lazy(id, tool_name, args_raw)
@@ -772,6 +804,8 @@ pub fn mcp_handle_message(msg: text) -> text:
     if method == "logging/setLevel":
         val level = extract_nested(msg, "level")
         if level != "":
+            if log_level_to_int(level) < 0:
+                return make_error(id, -32602, "Invalid log level: " + level)
             _mcp_log_level_set(level)
         return make_json_result(id, jo1(jp("level", js(_mcp_log_level_get()))))
     if method == "roots/list":
@@ -805,7 +839,7 @@ fn _mcp_serve_one_iteration(request_scope_enabled: bool) -> bool:
         if params != "":
             touched_tool_name = extract_field(json: params, key: "name")
 
-    val response = mcp_handle_message(msg)
+    val response = mcp_handle_message_with_envelope(msg, envelope)
     if response != "":
         _mcp_write_message(response)
         if envelope.valid and envelope.has_id and _mcp_take_emit_list_changed():

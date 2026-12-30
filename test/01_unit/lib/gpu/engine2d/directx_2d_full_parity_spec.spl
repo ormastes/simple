@@ -7,7 +7,7 @@
 """Hardware parity, optimization, and compute residency spec for DirectX 2D Engine."""
 
 use std.spec.{describe, it, expect, step}
-use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{dx_sffi_init}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{DirectXTimestampSample, dx_sffi_init}
 use std.common.gpu.directx_2d_web_gui_offload_contract.{
     DIRECTX_RESIDENT_2D_KERNEL_ENTRY,
     DIRECTX_RESIDENT_2D_SEMANTIC_KEY,
@@ -24,6 +24,7 @@ use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendProber, BackendStatus}
 use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
 use std.gc_async_mut.gpu.engine2d.backend_directx.{DirectXBackend}
 use std.gc_async_mut.gpu.engine2d.backend_directx_hlsl.{
+    DX_HLSL_TOTAL_SLOTS,
     dx_hlsl_slot_count, dx_hlsl_total_slot_count,
     dx_hlsl_entry_for_slot, dx_hlsl_source_for_slot,
     DX_SLOT_IMAGE_TRANSFORM, DX_SLOT_RECT_BLEND_MODE,
@@ -36,8 +37,13 @@ use std.gc_async_mut.gpu.engine2d.backend_accel_directx.{DirectXAccelBackend}
 use std.gc_async_mut.gpu.engine2d.directx_glyph_outline_raster.{
     directx_glyph_outline_from_rows, directx_rasterize_glyph_outline
 }
+use std.common.gpu.engine2d.gpu_epoch.{
+    Engine2dGpuDeviceEvidence,
+    engine2d_gpu_device_evidence_qualifies
+}
 use std.gc_async_mut.gpu.engine2d.directx_resident_2d.{
     ENGINE2D_DIRECTX_CORE_CAPABILITIES,
+    engine2d_directx_resident_apply_timestamp_sample,
     engine2d_directx_resident_slice_run
 }
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig}
@@ -126,7 +132,10 @@ describe "DirectX 2D Full Parity and Optimization":
         val rects: [i32] = [2, 2, 12, 12, 10, 10, 14, 14, 18, 4, 10, 10]
         val colors: [u32] = [0xFFFF2030u32, 0x8020FF40u32, 0xFF3080FFu32]
         dx.draw_rect_list_filled(rects, colors)
-        sw.draw_rect_list_filled(rects, colors)
+        var ri = 0
+        while ri < colors.len():
+            sw.draw_rect_filled(rects[ri * 4], rects[ri * 4 + 1], rects[ri * 4 + 2], rects[ri * 4 + 3], colors[ri])
+            ri = ri + 1
         expect(_all_pixels_close(dx.read_pixels(), sw.read_pixels(), 2)).to_equal(true)
         expect(dx.directx_cpu_fallback_reason()).to_equal("")
 
@@ -199,7 +208,8 @@ describe "DirectX 2D Full Parity and Optimization":
     it "integrates Engine2D DirectX facade, offscreen pool, glass material, and device layer composite":
         var eng = Engine2D.create_with_backend(48, 32, "directx")
         if eng.backend_name() != "directx":
-            expect(eng.backend_name()).to_equal("cpu")
+            val fallback_ok = eng.backend_name() == "directx-software-emulation" or eng.backend_name() == "cpu"
+            expect(fallback_ok).to_equal(true)
             eng.shutdown()
             return
         eng.begin_frame()
@@ -292,3 +302,85 @@ describe "DirectX 2D Full Parity and Optimization":
             val rast = directx_rasterize_glyph_outline(edges, 8, 16, 16, 32)
             expect(rast.ok).to_equal(true)
             expect(rast.coverage.len()).to_equal(16 * 32)
+
+    it "qualifies resident device evidence only with a valid non-disjoint GPU timestamp sample":
+        val base = Engine2dGpuDeviceEvidence(
+            binary_identity: "directx11-d3dcompiler",
+            device_name: "Test GPU",
+            device_type: "directx11-gpu",
+            driver_identity: "driver-1",
+            host_submit_ns: 1000,
+            host_complete_ns: 2000,
+            device_timestamp_available: false,
+            device_begin_ticks: 0,
+            device_end_ticks: 0,
+            transfer_bytes: 24,
+            negative_control_passed: true
+        )
+        expect(engine2d_gpu_device_evidence_qualifies(base)).to_equal(false)
+
+        val valid_ts = DirectXTimestampSample(
+            valid: true,
+            elapsed_ns: 500000,
+            t0: 1000,
+            t1: 6000,
+            frequency_hz: 10000000,
+            disjoint: false
+        )
+        val qualified = engine2d_directx_resident_apply_timestamp_sample(base, valid_ts)
+        expect(qualified.device_timestamp_available).to_equal(true)
+        expect(qualified.device_begin_ticks).to_equal(1000)
+        expect(qualified.device_end_ticks).to_equal(6000)
+        expect(engine2d_gpu_device_evidence_qualifies(qualified)).to_equal(true)
+
+        val unavailable_ts = DirectXTimestampSample(
+            valid: false,
+            elapsed_ns: 0,
+            t0: 1000,
+            t1: 6000,
+            frequency_hz: 10000000,
+            disjoint: false
+        )
+        val unavail_ev = engine2d_directx_resident_apply_timestamp_sample(base, unavailable_ts)
+        expect(unavail_ev.device_timestamp_available).to_equal(false)
+        expect(unavail_ev.device_begin_ticks).to_equal(0)
+        expect(unavail_ev.device_end_ticks).to_equal(0)
+        expect(engine2d_gpu_device_evidence_qualifies(unavail_ev)).to_equal(false)
+
+        val disjoint_ts = DirectXTimestampSample(
+            valid: true,
+            elapsed_ns: 0,
+            t0: 1000,
+            t1: 6000,
+            frequency_hz: 10000000,
+            disjoint: true
+        )
+        val disjoint_ev = engine2d_directx_resident_apply_timestamp_sample(base, disjoint_ts)
+        expect(disjoint_ev.device_timestamp_available).to_equal(false)
+        expect(disjoint_ev.device_begin_ticks).to_equal(0)
+        expect(disjoint_ev.device_end_ticks).to_equal(0)
+        expect(engine2d_gpu_device_evidence_qualifies(disjoint_ev)).to_equal(false)
+
+        val zero_freq_ts = DirectXTimestampSample(
+            valid: true,
+            elapsed_ns: 0,
+            t0: 1000,
+            t1: 6000,
+            frequency_hz: 0,
+            disjoint: false
+        )
+        val zero_freq_ev = engine2d_directx_resident_apply_timestamp_sample(base, zero_freq_ts)
+        expect(zero_freq_ev.device_timestamp_available).to_equal(false)
+        expect(engine2d_gpu_device_evidence_qualifies(zero_freq_ev)).to_equal(false)
+
+        val reversed_ts = DirectXTimestampSample(
+            valid: true,
+            elapsed_ns: 0,
+            t0: 6000,
+            t1: 1000,
+            frequency_hz: 10000000,
+            disjoint: false
+        )
+        val reversed_ev = engine2d_directx_resident_apply_timestamp_sample(base, reversed_ts)
+        expect(reversed_ev.device_timestamp_available).to_equal(false)
+        expect(engine2d_gpu_device_evidence_qualifies(reversed_ev)).to_equal(false)

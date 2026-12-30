@@ -1,0 +1,59 @@
+# Reproducer spec for seed_native_mut_reference_to_aliased_struct_stops_2026-12-25
+#
+# Verifies that a native build of a caller calling `turn(p)` where `turn(s: &mut P)`
+# uses `type P = Slot` (struct) without the caller importing `Slot` or `P` runs
+# cleanly without stopping with "left no new value for &mut parameter 1".
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed native &mut parameter to aliased struct reproducer":
+    it "resolves borrowed param kinds in the callee module in native_project/imports.rs":
+        val imports_rs = file_read("src/compiler_rust/compiler/src/pipeline/native_project/imports.rs")
+        val calls_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/calls.rs")
+        expect(imports_rs).to_contain("fn resolve_borrowed_param_in_module")
+        expect(imports_rs).to_contain("BorrowedParam::InPlace")
+        expect(calls_rs).to_contain("BorrowedParam::List | BorrowedParam::InPlace => return true")
+
+    it "builds and runs native-build for `type P = Slot; fn turn(s: &mut P)` when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            dir_create_all("build/_w2_mut_alias_repro")
+            val mod_path = "build/_w2_mut_alias_repro/m.spl"
+            val entry_path = "build/_w2_mut_alias_repro/main.spl"
+            val out_bin = "build/_w2_mut_alias_repro/prog"
+            val mod_src = "struct Slot:\n    a: i64\n    b: i64\ntype P = Slot\npub fn slot() -> Slot:\n    Slot(a: 1, b: 2)\npub fn turn(s: &mut P):\n    s = Slot(a: s.b, b: s.a)\npub fn raise(s: &mut P):\n    s.b = s.b + 10\n"
+            val entry_src = "use m." + "{" + "slot, turn, raise" + "}\nfn main():\n    var p = slot()\n    turn(p)\n    raise(p)\n    print(p.a.to_string() + \",\" + p.b.to_string())\n"
+            file_write(mod_path, mod_src)
+            file_write(entry_path, entry_src)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_native = env_get("SIMPLE_NATIVE_BUILD_RUST") ?? ""
+            val prev_boot = env_get("SIMPLE_BOOTSTRAP") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+            env_set("SIMPLE_BOOTSTRAP", "1")
+            val (b_out, b_err, b_code) = process_run_bounded(seed_bin, [
+                "native-build", "--source", "build/_w2_mut_alias_repro",
+                "--entry-closure", "--entry", entry_path, "--output", out_bin
+            ], 120000, 131072)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_NATIVE_BUILD_RUST", prev_native)
+            env_set("SIMPLE_BOOTSTRAP", prev_boot)
+            if b_code != 0:
+                print b_out
+                print b_err
+            expect(b_code).to_equal(0)
+            val (r_out, r_err, r_code) = process_run_bounded(out_bin, [], 30000, 65536)
+            file_delete(out_bin)
+            file_delete(entry_path)
+            file_delete(mod_path)
+            if r_code != 0:
+                print r_err
+            expect(r_code).to_equal(0)
+            expect(r_out.trim()).to_equal("2,11")
+        else:
+            val tests_rs = file_read("src/compiler_rust/compiler/src/pipeline/native_project/tests.rs")
+            expect(tests_rs).to_contain("fn build_import_map_resolves_borrowed_param_kind_in_callee_module()")

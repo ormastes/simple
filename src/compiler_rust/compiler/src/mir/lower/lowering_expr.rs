@@ -217,10 +217,27 @@ impl<'a> MirLowerer<'a> {
                 return Ok(reg);
             }
         }
-        if !pending && !temp && !arg_temp && !text_receiver {
+        let is_return_leaf = !self.return_value_exprs.is_empty()
+            && self.return_value_exprs.contains(&key)
+            && !matches!(
+                expr.kind,
+                HirExprKind::If { .. }
+                    | HirExprKind::LetIn { .. }
+                    | HirExprKind::Block(_)
+                    | HirExprKind::UnsafeBlock { .. }
+            );
+        if !pending && !temp && !arg_temp && !text_receiver && !is_return_leaf {
             return self.lower_expr_kind(expr);
         }
-        let reg = self.lower_expr_kind(expr)?;
+        let mut reg = self.lower_expr_kind(expr)?;
+        if is_return_leaf && self.expr_is_still_held_at_return(expr) {
+            let copy_ty = if expr.ty == TypeId::ANY {
+                self.current_return_value_type().unwrap_or(expr.ty)
+            } else {
+                expr.ty
+            };
+            reg = self.copy_returned_value_if_needed(reg, copy_ty)?;
+        }
         if text_receiver {
             let block = self.with_func(|_, current_block| current_block)?;
             self.fresh_text_receiver = Some((key, Some((reg, block))));
@@ -252,7 +269,15 @@ impl<'a> MirLowerer<'a> {
 
         match &expr.kind {
             HirExprKind::Integer(n) => self.lower_typed_integer_expr(*n, expr_ty),
-            HirExprKind::Float(f) => self.lower_float_expr(*f),
+            HirExprKind::Float(f) => {
+                let wide = self.lower_float_expr(*f)?;
+                // `0.1f32` as an operand must already have f32 width, or
+                // `x == 0.1f32` compares against the f64 value.
+                if expr_ty == TypeId::F32 {
+                    return Ok(self.convert_float_for_slot(TypeId::F32, TypeId::F64, wide)?.0);
+                }
+                Ok(wide)
+            }
             HirExprKind::Bool(b) => self.lower_bool_expr(*b),
             HirExprKind::String(s) => self.lower_string_expr(s.clone()),
             HirExprKind::Nil => self.lower_nil_expr(),
@@ -266,6 +291,8 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Cast { expr: inner, target } => self.lower_cast_expr(inner, *target),
 
             HirExprKind::Call { func: callee, args } => {
+                self.current_call_is_return_value =
+                    self.return_value_exprs.contains(&(expr as *const HirExpr as usize));
                 let reg = self.lower_call_expr(callee, args, expr_ty)?;
                 if self.consumes_temp_objects(expr) {
                     let plain = self.last_plain_call.clone();

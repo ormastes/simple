@@ -331,6 +331,7 @@ pub extern "C" fn rt_path_probe(path_id: u64, block_id: u32) {
 
 /// Exit the process with the given exit code
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_exit(code: i32) -> ! {
     std::process::exit(code)
 }
@@ -349,6 +350,7 @@ pub extern "C" fn sys_exit_alias(code: i64) -> ! {
 
 /// Get environment variable value
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_env_get(name_ptr: *const u8, name_len: u64) -> RuntimeValue {
     env_get_counter_note_call();
     let Some(name) = ptr_string(name_ptr, name_len, 4095) else {
@@ -433,6 +435,7 @@ pub unsafe extern "C" fn rt_env_get_raw(name_ptr: *const u8, name_len: u64) -> R
 
 /// Set environment variable
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_env_set(name_ptr: *const u8, name_len: u64, value_ptr: *const u8, value_len: u64) -> bool {
     let Some(name) = ptr_string(name_ptr, name_len, 4095) else {
         return false;
@@ -831,11 +834,159 @@ fn finish_child_output(started: CaptureChild, timeout_ms: i64) -> std::io::Resul
     Ok((stdout, stderr, exit_code))
 }
 
+const RT_PROCESS_RUN_OUTPUT_LIMIT: usize = 256 * 1024 * 1024;
+const RT_PROCESS_RUN_OUTPUT_LIMIT_MSG: &str = "process output is larger than the limit";
+
+fn spawn_limited_output_reader<R>(
+    reader: Option<R>,
+    max_bytes: usize,
+    overflow: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::mpsc::Receiver<Vec<u8>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        if let Some(mut pipe) = reader {
+            while !overflow.load(Ordering::Acquire) {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if buf.len().saturating_add(count) > max_bytes {
+                            overflow.store(true, Ordering::Release);
+                            buf.clear();
+                            drop(pipe);
+                            let _ = sender.send(Vec::new());
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..count]);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = sender.send(buf);
+    });
+    receiver
+}
+
+fn finish_child_output_with_limit(
+    started: CaptureChild,
+    max_output_bytes: usize,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, i64, bool)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::TryRecvError;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    crate::child_peak_rss::reset();
+    #[cfg(windows)]
+    let CaptureChild { mut child, job } = started;
+    #[cfg(not(windows))]
+    let CaptureChild { mut child } = started;
+
+    let child_pid = child.id();
+    let overflow = Arc::new(AtomicBool::new(false));
+    let stdout = spawn_limited_output_reader(child.stdout.take(), max_output_bytes, Arc::clone(&overflow));
+    let stderr = spawn_limited_output_reader(child.stderr.take(), max_output_bytes, Arc::clone(&overflow));
+    let mut status = None;
+    let mut stdout_bytes = None;
+    let mut stderr_bytes = None;
+    let mut pause = Duration::from_micros(100);
+
+    loop {
+        if overflow.load(Ordering::Acquire) {
+            #[cfg(windows)]
+            let _ = job.terminate();
+            #[cfg(unix)]
+            {
+                if unsafe { libc::kill(-(child_pid as i32), libc::SIGKILL) } != 0 && status.is_none() {
+                    let _ = child.kill();
+                }
+            }
+            #[cfg(not(unix))]
+            if status.is_none() {
+                let _ = child.kill();
+            }
+            if status.is_none() {
+                let _ = crate::child_peak_rss::reap(&mut child, false);
+            }
+            if stdout_bytes.is_none() {
+                let _ = stdout.recv_timeout(Duration::from_millis(100));
+            }
+            if stderr_bytes.is_none() {
+                let _ = stderr.recv_timeout(Duration::from_millis(100));
+            }
+            return Ok((
+                Vec::new(),
+                RT_PROCESS_RUN_OUTPUT_LIMIT_MSG.as_bytes().to_vec(),
+                -1,
+                true,
+            ));
+        }
+
+        if status.is_none() {
+            match crate::child_peak_rss::reap(&mut child, true) {
+                Ok(child_status) => status = child_status,
+                Err(error) => {
+                    #[cfg(windows)]
+                    let _ = job.terminate();
+                    #[cfg(unix)]
+                    {
+                        if unsafe { libc::kill(-(child_pid as i32), libc::SIGKILL) } != 0 {
+                            let _ = child.kill();
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            }
+        }
+        if stdout_bytes.is_none() {
+            match stdout.try_recv() {
+                Ok(bytes) => stdout_bytes = Some(bytes),
+                Err(TryRecvError::Disconnected) => stdout_bytes = Some(Vec::new()),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if stderr_bytes.is_none() {
+            match stderr.try_recv() {
+                Ok(bytes) => stderr_bytes = Some(bytes),
+                Err(TryRecvError::Disconnected) => stderr_bytes = Some(Vec::new()),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if status.is_some() && stdout_bytes.is_some() && stderr_bytes.is_some() {
+            if overflow.load(Ordering::Acquire) {
+                continue;
+            }
+            #[cfg(windows)]
+            let _ = job.terminate();
+            return Ok((
+                stdout_bytes.take().unwrap_or_default(),
+                stderr_bytes.take().unwrap_or_default(),
+                status.take().and_then(|s| s.code()).unwrap_or(-1) as i64,
+                false,
+            ));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(10));
+    }
+}
+
 /// Execute a command and capture output
 /// Returns tuple (stdout: String, stderr: String, exit_code: Int)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run(cmd_ptr: *const u8, cmd_len: u64, args: RuntimeValue) -> RuntimeValue {
-    use std::process::Command;
     crate::value::sffi::file_io::file_ops::invalidate_all_read_caches();
 
     if cmd_ptr.is_null() {
@@ -864,7 +1015,6 @@ pub unsafe extern "C" fn rt_process_run(cmd_ptr: *const u8, cmd_len: u64, args: 
     // Build command with arguments
     let mut command = script_command(cmd_str);
     clear_simple_child_stack_env(&mut command);
-    configure_timeout_child_process_group(&mut command);
 
     // Extract args from List[String]
     let args_len = rt_array_len(args);
@@ -883,16 +1033,25 @@ pub unsafe extern "C" fn rt_process_run(cmd_ptr: *const u8, cmd_len: u64, args: 
         }
     }
 
-    // Close stdin so child never blocks reading the parent's stdin
-    // (critical when parent is an MCP server using stdin for JSON-RPC)
-    command.stdin(std::process::Stdio::null());
+    // Spawn with piped stdio, null stdin, and host tree-kill group/job, then
+    // drain both streams under RT_PROCESS_RUN_OUTPUT_LIMIT so runaway output
+    // kills and reaps the child instead of OOM-stopping the caller.
+    let child = match spawn_capture_child(&mut command) {
+        Ok(c) => c,
+        Err(_) => {
+            let empty_str = rt_string_new(b"".as_ptr(), 0);
+            let tuple = rt_tuple_new(3);
+            rt_tuple_set(tuple, 0, empty_str);
+            rt_tuple_set(tuple, 1, empty_str);
+            rt_tuple_set(tuple, 2, RuntimeValue::from_int(-1));
+            return tuple;
+        }
+    };
 
-    // Execute command
-    match command.output() {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            let exit_code = output.status.code().unwrap_or(-1) as i64;
+    match finish_child_output_with_limit(child, RT_PROCESS_RUN_OUTPUT_LIMIT) {
+        Ok((stdout_bytes, stderr_bytes, exit_code, _overflow)) => {
+            let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
 
             let stdout_val = rt_string_new(stdout.as_ptr(), stdout.len() as u64);
             let stderr_val = rt_string_new(stderr.as_ptr(), stderr.len() as u64);
@@ -1042,6 +1201,7 @@ pub unsafe extern "C" fn rt_process_spawn_async_value(cmd: RuntimeValue, args: R
 /// Returns process ID (pid) or -1 on error.
 /// The child is stored internally so it can be waited on or killed later.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_spawn_async(cmd_ptr: *const u8, cmd_len: u64, args: RuntimeValue) -> i64 {
     use std::process::{Command, Stdio};
 
@@ -1528,6 +1688,7 @@ pub unsafe extern "C" fn rt_process_execute(cmd_ptr: *const u8, cmd_len: u64, ar
 /// Returns tuple (stdout: String, stderr: String, exit_code: Int)
 /// exit_code = -1 on timeout or spawn failure
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run_timeout(
     cmd_ptr: *const u8,
     cmd_len: u64,
@@ -1626,6 +1787,7 @@ pub unsafe extern "C" fn rt_process_run_timeout(
 /// Retains the beginning and end of truncated streams and kills the child process
 /// group on timeout so descendants cannot keep the capture pipes open.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run_bounded(
     cmd_ptr: *const u8,
     cmd_len: u64,
@@ -1692,6 +1854,7 @@ pub unsafe extern "C" fn rt_process_run_bounded(
 /// Raw bounded prefix capture. Bytes remain arrays until the Simple text
 /// boundary performs strict admission; no RuntimeString contains invalid UTF-8.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run_bounded_bytes(
     cmd_ptr: *const u8,
     cmd_len: u64,
@@ -1758,6 +1921,7 @@ pub unsafe extern "C" fn rt_process_run_bounded_bytes(
 /// - max_fds: RLIMIT_NOFILE limit (0 = no limit)
 /// - max_procs: RLIMIT_NPROC limit (0 = no limit)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run_with_limits(
     cmd_ptr: *const u8,
     cmd_len: u64,
@@ -1937,7 +2101,7 @@ pub extern "C" fn rt_platform_name() -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_package_host_evidence() -> RuntimeValue {
     let arch = match std::env::consts::ARCH {
-        "x86_64" => "x86_64", "aarch64" => "aarch64", "x86" => "i686", "riscv64" => "riscv64",
+        "x86_64" => "x86_64", "aarch64" => "aarch64", "x86" => "i686", "riscv64" => "riscv64", "riscv32" => "riscv32",
         _ => return rt_string_new(b"".as_ptr(), 0),
     };
     let platform = if cfg!(all(target_os = "windows", target_env = "msvc")) { "pc-windows-msvc" }
@@ -1945,8 +2109,11 @@ pub extern "C" fn rt_package_host_evidence() -> RuntimeValue {
         else if cfg!(target_os = "macos") { "apple-darwin" }
         else if cfg!(target_os = "freebsd") { "unknown-freebsd" }
         else if cfg!(all(target_os = "linux", target_env = "gnu")) { "unknown-linux-gnu" }
+        else if cfg!(all(target_os = "linux", target_env = "musl")) { "unknown-linux-musl" }
         else { return rt_string_new(b"".as_ptr(), 0); };
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    let (libc, version) = ("musl", String::from("-"));
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), all(target_os = "linux", target_env = "musl"))))]
     let (libc, version) = ("-", String::from("-"));
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let (libc, version) = {
@@ -1974,8 +2141,9 @@ mod package_host_evidence_tests {
         if length == 0 {
             // Unknown ABI/libc is unsupported, never guessed from OS alone.
             assert!(!cfg!(any(all(target_os = "windows", any(target_env = "msvc", target_env = "gnu")),
-                target_os = "macos", target_os = "freebsd", all(target_os = "linux", target_env = "gnu"))) ||
-                !matches!(std::env::consts::ARCH, "x86_64" | "aarch64" | "x86" | "riscv64"));
+                target_os = "macos", target_os = "freebsd",
+                all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))) ||
+                !matches!(std::env::consts::ARCH, "x86_64" | "aarch64" | "x86" | "riscv64" | "riscv32"));
             return;
         }
         assert!(!pointer.is_null());
@@ -1993,7 +2161,9 @@ mod package_host_evidence_tests {
             let native = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_str().unwrap();
             assert_eq!(fields[3], native);
         }
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        assert_eq!(&fields[2..], &["musl", "-"]);
+        #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), all(target_os = "linux", target_env = "musl"))))]
         assert_eq!(&fields[2..], &["-", "-"]);
     }
 }
@@ -2062,6 +2232,7 @@ pub struct RtCpuidResult {
 /// Raw CPUID. A non-x86 host reports all-zero — the C twin's behaviour — so a
 /// caller's feature bits read as "absent" instead of as uninitialised memory.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_cpuid(leaf: i32, subleaf: i32) -> RtCpuidResult {
     #[cfg(target_arch = "x86_64")]
     {
@@ -3861,4 +4032,50 @@ fn os_hostname_string() -> String {
 pub extern "C" fn rt_hostname() -> RuntimeValue {
     let host = os_hostname_string();
     unsafe { rt_string_new(host.as_ptr(), host.len() as u64) }
+}
+
+#[cfg(all(test, unix))]
+mod process_run_limit_tests {
+    use super::*;
+
+    fn run_sh(script: &str, limit: usize) -> (String, String, i64, bool) {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(script);
+        let child = spawn_capture_child(&mut cmd).expect("spawn sh");
+        let (out, err, code, overflow) = finish_child_output_with_limit(child, limit).expect("finish");
+        (
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+            code,
+            overflow,
+        )
+    }
+
+    #[test]
+    fn process_run_output_limit_kills_and_reaps_runaway_children() {
+        let (out, err, code, overflow) = run_sh("echo out; echo err >&2; exit 7", 65536);
+        assert!(!overflow);
+        assert_eq!(code, 7);
+        assert_eq!(out, "out\n");
+        assert_eq!(err, "err\n");
+
+        let (out, err, code, overflow) = run_sh("head -c 65536 /dev/zero | tr '\\0' x", 65536);
+        assert!(!overflow);
+        assert_eq!(code, 0);
+        assert_eq!(out.len(), 65536);
+        assert!(err.is_empty());
+
+        let (out, err, code, overflow) = run_sh("trap '' PIPE; exec yes", 65536);
+        assert!(overflow);
+        assert_eq!(code, -1);
+        assert!(out.is_empty());
+        assert_eq!(err, RT_PROCESS_RUN_OUTPUT_LIMIT_MSG);
+
+        let (out, err, code, overflow) =
+            run_sh("trap '' PIPE; while :; do printf '0123456789abcdef\\n' >&2; done", 65536);
+        assert!(overflow);
+        assert_eq!(code, -1);
+        assert!(out.is_empty());
+        assert_eq!(err, RT_PROCESS_RUN_OUTPUT_LIMIT_MSG);
+    }
 }

@@ -1,6 +1,6 @@
 # Bug Database
 
-The bug database is stored in `doc/08_tracking/bug/bug_db.sdn`, an SDN file with CRC32 integrity checking.
+Canonical mutable bug records live in per-bug sealed shards under `doc/08_tracking/bug/db/<bug_id>.sdn`, each sealed by **exactly one** `*.xxh3_*.csm` sidecar. `doc/08_tracking/bug/bug_db.sdn` (+ its `.xxh3_*.csm` sidecar) is **frozen legacy forever** — never append, edit, or prune rows in `bug_db.sdn`. On load (`src/lib/nogc_sync_mut/database/bug.spl`), each shard overrides any legacy row with the same `id`; counting only `db/*.sdn` misses the few unsharded "mono-only" legacy rows still in `bug_db.sdn`, so canonical totals always load `bug_db.sdn` + shard overrides (see [bug_db_shards.md](../../05_design/infra/tracking/bug_db_shards.md) and [bug_db_counting.md](../../07_guide/infra/tracking/bug_db_counting.md)).
 
 ## Tables
 
@@ -72,19 +72,21 @@ All non-closed bugs (status != closed/fixed/invalid/resolved-*) must have at lea
 
 This is enforced by the coverage check in `scripts/check/check-bug-difficulty-coverage.shs`, which is integrated into the CI gates.
 
-## Integrity
+## Integrity & `.csm` Seals
 
-The file begins with a CRC32 checksum header:
-```
-#sdn-crc32:NNNNNNNNNN
-```
+Every bug shard `doc/08_tracking/bug/db/<bug_id>.sdn` (and frozen legacy `bug_db.sdn`) is sealed by **exactly one** anchored `.csm` sidecar (`<bug_id>.xxh3_<hex>.csm`; legacy `#sdn-crc32:` headers are deprecated and stripped on reseal).
 
-After hand-editing, reseal with:
+Never hand-edit or reseal frozen `doc/08_tracking/bug/bug_db.sdn`. After editing a per-bug shard, always reseal that shard:
 ```bash
-sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/bug/bug_db.sdn
+sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/bug/db/<bug_id>.sdn
 ```
 
-The checksum is fail-CLOSED: a mismatch makes the entire database load as nil.
+Seal verification (`src/lib/nogc_sync_mut/database/csm_seal.spl`, `scripts/check/check-sdn-crc32-sealed.shs`, and `sh scripts/check/bug-db-shard.shs check`) is fail-CLOSED: a content/sidecar mismatch or duplicate `.csm` sidecar makes the file load as `nil` and fails CI.
+
+## Split-Repo Ownership & Superseded Closures
+
+- **Root-cause ownership (§6):** Compiler, toolchain, bootstrap seed, runtime, shared `src/lib/` stdlib, and `ormastes/simple`-owned P5 CI bugs **stay in `ormastes/simple`** (with cross-links to product repos). Product-only bugs belong in their canonical satellite repo's `doc/08_tracking/bug/db/` (`ormastes/simple-os`, `ormastes/simple-ide`, `ormastes/simple-browser`, `ormastes/simple-caret-suite`, `ormastes/simple-spostgre`, `ormastes/svllm`, `ormastes/simple-erp`, `ormastes/simple-payment`, `ormastes/simple-restaurant`, `ormastes/simple.nvim`).
+- **Migration & closure gate:** Transfer product-only bugs via `simple tracking migrate-repo --mode=<plan|export|supersede>` (see [repo_split_db_migration.md](../../07_guide/infra/tracking/repo_split_db_migration.md) and `doc/03_plan/infra/ecosystem_presentation/repo_split_db_migration_receipt_2026-12-22.sdn`). Donor shards close with `status=closed` + `bug_disposition=superseded` + immutable 40-hex GitHub blob URL (`https://github.com/ormastes/<dest_repo>/blob/<40-hex-sha>/doc/08_tracking/bug/db/<id>.sdn`), enforced fail-closed by `scripts/check/check-bug-close-evidence.shs` (all non-`superseded` closures require `close_evidence reproducer=<path>_spec.spl prevention=<path>_spec.spl`).
 
 ## Filing New Bugs
 

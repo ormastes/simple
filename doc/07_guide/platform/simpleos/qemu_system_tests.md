@@ -868,6 +868,10 @@ Run the following commands from the repository root with an AArch64-capable Clan
 |---|---|
 | `sh scripts/check/check-simpleos-arm64-ram-fd.shs` | Access modes, shared file size, zero fill, descriptor width, seek limits, and unlinked files held open |
 | `sh scripts/check/check-simpleos-arm64-ram-fd.shs --open-flags-only` | Exclusive creation, truncation and append after seeking |
+| `sh scripts/check/check-simpleos-arm64-file-permission.shs` | Refused open, delete and rename; per-program descriptors, closed on exit. The permission owner is a stand-in; the real one is covered by `test/01_unit/os/kernel/abi/arm64_file_path_authorize_spec.spl` |
+| `sh scripts/check/check-simpleos-x86_64-bare-exec-file-permission.shs` | The same for the x86_64 bare-exec handlers, plus program-supplied addresses, a root file reached through a folder name, `/dev/urandom`, and a second program that must see none of the first one's files. The permission owner is a stand-in |
+| `sh scripts/check/check-simpleos-x86_64-user-port-io.shs` | An x86_64 program can use none of the 65536 I/O ports and cannot change the interrupt flag, halt the CPU or read the kernel image, whatever flags its launcher passes. It comes back from a system call during which the kernel makes system calls of its own |
+| `SIMPLE_BIN=<compiler> sh scripts/check/check-simpleos-x86_64-user-range.shs` | An x86_64 program can place pages only at 0x40000000-0x4FFFFFFF or from 0x8000000000 up, never over the kernel; its pages are invisible to other programs and its teardown frees only its own tables. Link programs with `--image-base=0x40000000` (`-Ttext` alone leaves the headers at 0x200000, which is refused) |
 | `sh scripts/check/check-simpleos-arm64-fat32-preopen.shs` | Bounded data write, failed flush and retry, whole-image comparison, grant cleanup and read-only reboot |
 | `sh scripts/check/check-simpleos-arm64-mmap-exhaustion.shs` | Physical and page-table exhaustion followed by a smaller successful allocation at the original address |
 
@@ -890,3 +894,86 @@ The single-owner boot allocator checks the entire requested range and remaining 
 Use `sh scripts/check/check-simpleos-arm64-fat32-reject.shs` to exercise six rejection cases on scratch images. The kernel requires both FAT copies to indicate clean shutdown and no recorded hard error. It also checks the BIOS parameter block, conflicting directory entries, writable media and device flush support. Each rejection must leave the next descriptor slot available and the complete disk unchanged. Passing a single case name selects one boot. Supported names are `dirty`, `hard-error`, `alias`, `bpb`, `readonly` and `no-flush`.
 
 Use `sh scripts/check/check-simpleos-arm64-fd-flags.shs` to check descriptor flags through the EL0 syscall vector. The boot table initializes `FD_CLOEXEC` from `O_CLOEXEC`. `F_GETFD` and `F_SETFD` act on one descriptor independently of `F_GETFL`. Close clears the slot. This check covers flag storage only. The standalone boot launcher has no process-image replacement step that consumes the flag.
+
+## ARM64 VirtIO network buffers
+
+Run `sh scripts/check/check-simpleos-arm64-virtio-net-dhcp.shs --arp-array`
+to check the Simple runtime array interface. The 1 GiB ARM64 guest creates a
+42-byte request in tagged array slots, polls an empty queue, then checks the
+gateway reply for both Ethernet addresses, ARP reply fields and IPv4 addresses.
+The guest uses QEMU user networking with a guest address of `10.0.2.15` and a
+gateway at `10.0.2.2`. Omit the flag to exercise DHCP with packed C buffers.
+The runner uses Clang when available and otherwise uses AArch64 Linux GCC.
+Set `QEMU_SYSTEM_AARCH64` to select the emulator.
+
+Use `send_frame_bytes` and `recv_frame_bytes_poll` for Simple byte arrays.
+The ARM64 queue copies convert each tagged slot directly to or from a wire byte.
+The raw-address entry points retain their packed buffer contract. The C guests
+exercise the runtime and device. Boot `virtio_net_probe_entry.spl` separately
+to verify the Simple compiler's array calling convention and packet parser.
+
+## FAT32 replacement after interruption
+
+A replacement can return an I/O error after the journal has reached disk.
+Stop namespace mutations on that volume and call `fat32_atomic_replace_recover()`
+before constructing another replacement. A new commit cannot supersede a
+pending COMMITTED or RECLAIM record. Recovery refreshes the cached first root
+cluster even when the latest record is already DONE. Reopen affected paths
+and rebuild the replacement request from the refreshed directory.
+
+If recovery fails and `fat32_mount_ready()` is false, remount the volume before
+use. An unsupported recovery request on an ordinary unprovisioned volume
+returns an error and leaves that mount available. An I/O error on a previously
+admitted journal is a separate failure and withdraws the mount.
+
+### Power-cut matrix
+
+`scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs` records every
+write and flush of one `/SERVER.DB` replacement with QEMU `blklogwrites`. It then
+boots a fresh guest on each disk a power cut could leave: every subset of the
+unflushed writes, and a torn copy of each written sector. It does the same for
+one interrupted recovery. Each guest must recover, and the disk outside the
+journal must equal the OLD or NEW disk that the script built itself.
+
+Build the guest, then run the matrix. It needs `mkfs.fat`, `fsck.fat` and LLVM 23.
+
+```sh
+SIMPLE_LIB=src SIMPLE_BOOT_MINIMAL=1 <simple> native-build --entry-closure \
+  --source src/os --source src/lib --source test/fixtures/os --backend llvm \
+  --entry test/fixtures/os/arm64_fat32_replace_probe_entry.spl \
+  --target aarch64-unknown-none --output build/far-probe.elf \
+  --linker-script examples/09_embedded/simple_os/arch/arm64/linker.ld
+PROBE_ELF=build/far-probe.elf \
+  sh scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs
+```
+
+`native-build` can restore an old kernel after a change to the boot C files
+([bug](../../../08_tracking/bug/native_build_link_reuse_ignores_simpleos_boot_c_2026-12-22.md)).
+Build to a new output path after such a change.
+
+On 2026-12-22, 138 of 139 states recovered, so the script reports `FAIL`. A torn
+first journal header still
+[blocks the mount](../../../08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md).
+
+Run it on an idle disk. The driver times out by poll count, so a host flush of
+about one second also shows up as a failed mount. Rerun such a state alone before
+treating it as a recovery failure.
+
+The matrix assumes 512-byte sectors and boots with QEMU `-kernel`. It does not
+cover the public database protocol, real firmware or a physical board.
+
+## ARM64 string lifetime
+
+Run `sh scripts/check/check-simpleos-arm64-runtime-owner-contract.shs --string-lifetime`
+with Clang, LLD and QEMU for AArch64 available. The 1 GiB guest checks reuse
+of short and large allocations, literal protection, an explicit retain, invalid
+and repeated releases, and aliases held by arrays or returned by repeat.
+The default invocation checks symbol ownership with llvm-nm.
+
+The single-owner boot arena tracks live strings without changing the offsets
+of their lengths or bytes. Short blocks return to size-specific lists. Large
+blocks return to the arena allocator. A release returns 1 only on reclamation.
+Interned literals and values stored in containers without matching release
+hooks stay allocated for the arena lifetime. A handle must never be used
+after a successful release. Pointer handles cannot distinguish an old handle
+from a new allocation that reuses the same address.

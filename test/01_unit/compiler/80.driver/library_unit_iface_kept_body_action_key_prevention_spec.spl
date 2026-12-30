@@ -1,0 +1,55 @@
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_build.library_unit_iface_v1.{
+    library_unit_module_iface_digest_v1,
+    library_unit_iface_skeleton_of_module_v1}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    UnitActionDepV1,
+    unit_action_key_new_v1,
+    unit_canonical_flags_digest_v1,
+    unit_action_key_digest_v1}
+
+# Regression prevention for library_unit_iface_digest_ignores_kept_bodies_2026-12-10:
+# Editing a body kept inside the iface skeleton (trait default method or
+# inferred-return function) must move both the dependency module iface digest
+# and a dependent unit's UnitActionKeyV1 digest. Editing a stripped body
+# (explicit return type, non-generic/non-inline/non-const) must leave both
+# digests unchanged.
+
+fn consumer_action_key_for_dep(dep_src: text) -> text:
+    val iface_d = library_unit_module_iface_digest_v1(dep_src)
+    val dep = UnitActionDepV1(
+        module_id: "pkg.dep",
+        iface_digest: iface_d,
+        spec_facts_digest: sha256_text("dep-spec-v1"))
+    val flags = unit_canonical_flags_digest_v1(["--backend", "llvm", "--release"])
+    val key = unit_action_key_new_v1(
+        "pkg.consumer", "src/pkg/consumer.spl", sha256_text("consumer-src-v1"),
+        "comp-v1", "aarch64-unknown-linux-gnu", "generic", "release", "checked",
+        flags, sha256_text("fwd-v1"), [dep])
+    unit_action_key_digest_v1(key)
+
+describe "kept-body iface digest drives dependent UnitActionKeyV1":
+    val DEP_SRC = "trait Greeter:\n    fn greet() -> i64:\n        1\n\nfn untyped():\n    40 + 2\n\nfn typed() -> i64:\n    7\n"
+
+    it "moves the dependent action key when a trait default method body changes":
+        val edited = DEP_SRC.replace("        1\n", "        9\n")
+        expect(edited == DEP_SRC).to_equal(false)
+        expect(library_unit_module_iface_digest_v1(edited) == library_unit_module_iface_digest_v1(DEP_SRC)).to_equal(false)
+        expect(consumer_action_key_for_dep(edited) == consumer_action_key_for_dep(DEP_SRC)).to_equal(false)
+
+    it "moves the dependent action key when an inferred-return fn body changes":
+        val edited = DEP_SRC.replace("40 + 2", "40 + 3")
+        expect(edited == DEP_SRC).to_equal(false)
+        expect(library_unit_module_iface_digest_v1(edited) == library_unit_module_iface_digest_v1(DEP_SRC)).to_equal(false)
+        expect(consumer_action_key_for_dep(edited) == consumer_action_key_for_dep(DEP_SRC)).to_equal(false)
+
+    it "keeps the dependent action key unchanged when a stripped typed fn body changes":
+        val edited = DEP_SRC.replace("    7\n", "    8\n")
+        expect(edited == DEP_SRC).to_equal(false)
+        expect(library_unit_module_iface_digest_v1(edited)).to_equal(library_unit_module_iface_digest_v1(DEP_SRC))
+        expect(consumer_action_key_for_dep(edited)).to_equal(consumer_action_key_for_dep(DEP_SRC))
+        val sk = library_unit_iface_skeleton_of_module_v1("dep.spl", DEP_SRC).skeleton
+        expect(sk.contains("40 + 2")).to_equal(true)
+        expect(sk.contains("        1")).to_equal(true)
+        expect(sk.contains("    7")).to_equal(false)

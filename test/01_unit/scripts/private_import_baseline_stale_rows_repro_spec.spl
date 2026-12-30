@@ -1,0 +1,78 @@
+"""
+## Purpose and audience
+Reproducer spec for bug `private_import_baseline_stale_rows_block_all_prs_2026_11_10`.
+Exercises `scripts/check/check-private-import-baseline.shs` in `--range` mode on
+disposable Git repositories to verify that stale-only rows (promoted or deleted
+private functions) report `INFO` and exit 0, while newly added baseline rows
+still fail non-zero.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{process_run, resolve_shell_argv, is_posix_shell_argv}
+
+fn _run_sh_with_arg(script: text, arg1: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(script)
+    expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+    var args: [text] = []
+    for a in sh_args:
+        args.push(a)
+    args.push("_")
+    args.push(arg1)
+    process_run(sh_bin, args)
+
+describe "private-import baseline stale rows reproducer":
+    it "reports INFO and exits 0 on stale-only promoted and deleted rows in --range mode":
+        step("Build a disposable git repo with a promoted fn and a deleted fn, then run --range")
+        val script = """set -u
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES PRIVATE_IMPORT_STRICT_STALE
+check_script=$1
+d=$(mktemp -d) || exit 2
+trap 'rm -rf -- "$d"' EXIT INT TERM HUP
+mkdir -p "$d/scripts/check" "$d/lib" || exit 2
+printf 'fn live() -> i64:\n    1\n' > "$d/lib/m.spl"
+printf 'lib/m.spl|live\n' > "$d/scripts/check/private_import_baseline.txt"
+(cd "$d" && git init -q && git config core.autocrlf false && git config user.email t@t && git config user.name t && git add -A && git commit -qm base) || exit 2
+b0=$(git -C "$d" rev-parse HEAD) || exit 2
+printf 'pub fn live() -> i64:\n    1\n' > "$d/lib/m.spl"
+git -C "$d" commit -qam promote || exit 2
+b1=$(git -C "$d" rev-parse HEAD) || exit 2
+promo_out=$(sh "$check_script" --root "$d" --range "$b0..$b1" 2>&1)
+promo_rc=$?
+printf '=== PROMO_RC=%s ===\n%s\n' "$promo_rc" "$promo_out"
+git -C "$d" rm -q lib/m.spl || exit 2
+git -C "$d" commit -qm delete || exit 2
+b2=$(git -C "$d" rev-parse HEAD) || exit 2
+del_out=$(sh "$check_script" --root "$d" --range "$b1..$b2" 2>&1)
+del_rc=$?
+printf '=== DEL_RC=%s ===\n%s\n' "$del_rc" "$del_out"
+[ "$promo_rc" -eq 0 ] && [ "$del_rc" -eq 0 ]"""
+        val (out, _err, rc) = _run_sh_with_arg(script, "scripts/check/check-private-import-baseline.shs")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("=== PROMO_RC=0 ===")
+        expect(out).to_contain("=== DEL_RC=0 ===")
+        expect(out).to_contain("INFO - 1 stale baseline row(s)")
+        expect(out).to_contain("1 stale (non-blocking)")
+
+    it "exits non-zero when --range introduces a new baseline row":
+        step("Build a disposable git repo that adds a new baseline row, then run --range")
+        val script = """set -u
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES PRIVATE_IMPORT_STRICT_STALE
+check_script=$1
+d=$(mktemp -d) || exit 2
+trap 'rm -rf -- "$d"' EXIT INT TERM HUP
+mkdir -p "$d/scripts/check" "$d/lib" || exit 2
+printf 'fn live() -> i64:\n    1\n' > "$d/lib/m.spl"
+printf 'lib/m.spl|live\n' > "$d/scripts/check/private_import_baseline.txt"
+(cd "$d" && git init -q && git config core.autocrlf false && git config user.email t@t && git config user.name t && git add -A && git commit -qm base) || exit 2
+b0=$(git -C "$d" rev-parse HEAD) || exit 2
+printf 'fn live() -> i64:\n    1\nfn leak() -> i64:\n    2\n' > "$d/lib/m.spl"
+printf 'lib/m.spl|live\nlib/m.spl|leak\n' > "$d/scripts/check/private_import_baseline.txt"
+git -C "$d" commit -qam leak || exit 2
+b1=$(git -C "$d" rev-parse HEAD) || exit 2
+sh "$check_script" --root "$d" --range "$b0..$b1" 2>&1"""
+        val (out, _err, rc) = _run_sh_with_arg(script, "scripts/check/check-private-import-baseline.shs")
+        expect(rc).to_equal(1)
+        expect(out).to_contain("FAIL")
+        expect(out).to_contain("baseline gained 1 line(s)")
+        expect(out).to_contain("lib/m.spl|leak")

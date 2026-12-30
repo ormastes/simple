@@ -15,8 +15,8 @@
 #     std-archive-refused: tier-mismatch: <have> != <want>
 #     std-archive-refused: sha256-mismatch: <path>
 
-use std.nogc_sync_mut.io_runtime.{file_exists, file_read, file_hash_sha256_or_empty}
-use std.nogc_sync_mut.io.dir_ops.{dir_walk, is_dir}
+use std.nogc_async_mut.io_runtime.{file_exists, file_read, file_hash_sha256_or_empty}
+use std.nogc_async_mut.io.dir_ops.{dir_walk, is_dir}
 use app.io.env_ops.{env_get}
 use compiler.driver.libver.sidecar.{sdn_unquote}
 use compiler.driver.libver.prebuilt.{
@@ -126,19 +126,10 @@ fn _base_name(path: text) -> text:
 fn _refuse(code: text) -> StdArchiveAdmit:
     StdArchiveAdmit(false, "std-archive-refused: " + code)
 
-fn std_archive_admit(archive_path: text, triple: text, cpu_tier: text) -> StdArchiveAdmit:
-    """Link-time admission of a prebuilt archive for (triple, cpu_tier).
-
-    Delegates full PrebuiltSidecarV1 sidecars to `libver_parse_prebuilt_sidecar_v1` +
-    `prebuilt_admit_archive_v1` while preserving backward compatibility for legacy
-    9-field `StdArchiveSidecar` fixtures."""
-    if not file_exists(archive_path):
-        return _refuse("missing-archive: " + archive_path)
-    val sidecar_path = std_archive_sidecar_path(archive_path)
-    if not file_exists(sidecar_path):
-        return _refuse("missing-sidecar: " + sidecar_path)
-    val sidecar_text = file_read(sidecar_path)
+fn _std_archive_admit_with_sidecar(archive_path: text, sidecar_path: text, sidecar_text: text, triple: text, cpu_tier: text) -> StdArchiveAdmit:
     val archive_sha = file_hash_sha256_or_empty(archive_path)
+    if archive_sha.len() == 0:
+        return _refuse("sha256-mismatch: " + archive_path)
     val archive_name = _base_name(archive_path)
 
     val pre_opt = libver_parse_prebuilt_sidecar_v1(sidecar_text)
@@ -195,12 +186,32 @@ fn std_archive_admit(archive_path: text, triple: text, cpu_tier: text) -> StdArc
         return _refuse("sha256-mismatch: " + archive_path)
     StdArchiveAdmit(true, "")
 
+fn std_archive_admit(archive_path: text, triple: text, cpu_tier: text) -> StdArchiveAdmit:
+    """Link-time admission of a prebuilt archive for (triple, cpu_tier).
+
+    Delegates full PrebuiltSidecarV1 sidecars to `libver_parse_prebuilt_sidecar_v1` +
+    `prebuilt_admit_archive_v1` while preserving backward compatibility for legacy
+    9-field `StdArchiveSidecar` fixtures."""
+    if not file_exists(archive_path):
+        return _refuse("missing-archive: " + archive_path)
+    val sidecar_path = std_archive_sidecar_path(archive_path)
+    if not file_exists(sidecar_path):
+        return _refuse("missing-sidecar: " + sidecar_path)
+    val sidecar_text = file_read(sidecar_path)
+    _std_archive_admit_with_sidecar(archive_path, sidecar_path, sidecar_text, triple, cpu_tier)
+
 pub fn std_archive_admit_strict_v1(archive_path: text, triple: text, cpu_tier: text) -> StdArchiveAdmit:
     """Link-time admission requiring a real canonical iface_digest (not 'unknown')."""
-    val base = std_archive_admit(archive_path, triple, cpu_tier)
+    if not file_exists(archive_path):
+        return _refuse("missing-archive: " + archive_path)
+    val sidecar_path = std_archive_sidecar_path(archive_path)
+    if not file_exists(sidecar_path):
+        return _refuse("missing-sidecar: " + sidecar_path)
+    val sidecar_text = file_read(sidecar_path)
+    val base = _std_archive_admit_with_sidecar(archive_path, sidecar_path, sidecar_text, triple, cpu_tier)
     if not base.ok:
         return base
-    val s = std_archive_parse_sidecar(file_read(std_archive_sidecar_path(archive_path)))
+    val s = std_archive_parse_sidecar(sidecar_text)
     if s.iface_digest == "unknown" or s.iface_digest == "":
         return _refuse("placeholder-iface-digest: " + archive_path)
     base

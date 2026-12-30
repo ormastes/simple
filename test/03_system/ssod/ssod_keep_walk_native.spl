@@ -1,0 +1,195 @@
+# Native walk-time and memory proof for `ssod` on ServicePump.new_with_keep (D2 step h).
+#
+#   ssod_keep_walk_native <audit.log>
+#
+# Measures `_end_scope()` CPU time of the real `SsodServiceV1` + `SsodHttpFront`
+# + `ServicePump.new_with_keep` + `preallocate_slots` at 0 and 4,096 stored
+# sessions (plus a `full_keep = true` control at 4,096 sessions).
+# Hard requirement: median `_end_scope()` CPU time at 0 and 4,096 logins <= 5 ms (5000 us).
+# Run both plain and under MALLOC_PERTURB_=165 GLIBC_TUNABLES=glibc.malloc.tcache_count=0.
+
+use std.common.account.{AccountStore, AccountRecord}
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.common.text_bytes.{text_to_bytes}
+use std.io_runtime.{file_read}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.nogc_async_mut.service.event_reclaim.{event_begin}
+use std.nogc_sync_mut.io.sysinfo_ops.{process_rss_kb}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SsodLimitsV1}
+use std.nogc_sync_mut.sffi.host_heap.{heap_registry_count}
+use std.sffi.cli_args.{cli_get_args}
+use app.ssod.service.{SsodServiceV1}
+use app.ssod.http_front.{SsodHttpFront, ssod_front_limits_default}
+
+val _MAX_CONNS: i64 = 16
+val _ROUNDS: i64 = 15
+val _LIMIT_US: i64 = 5000
+val _NOW_MS: i64 = 1800000000000
+
+fn _seed(tag: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag as i64 + i * 7) % 256).to_u8())
+        i = i + 1
+    out
+
+fn _cpu_us() -> i64:
+    if file_read("/proc/self/stat") == "":
+        return -1
+    match file_read("/proc/self/schedstat").split(" ")[0].to_int():
+        case Some(ns): ns / 1000
+        case None: -1
+
+fn _median(values: [i64]) -> i64:
+    val count = values.len()
+    for at in 0..count:
+        var below = 0
+        var same = 0
+        for other in 0..count:
+            if values[other] < values[at]: below = below + 1
+            if values[other] == values[at]: same = same + 1
+        if below <= count / 2 and below + same > count / 2:
+            return values[at]
+    -1
+
+fn _make_service() -> SsodServiceV1:
+    var srv = SsodServerV1.new(
+        "local.lan",
+        "https://sso.local.lan",
+        _seed(11u8),
+        _seed(22u8),
+        _seed(33u8),
+        _seed(44u8),
+        "sso.local.lan",
+        ["https://sso.local.lan"]
+    ).unwrap()
+    srv.set_limits_v1(SsodLimitsV1(sessions: 4096, families: 4096, codes: 2048))
+    var records: [AccountRecord] = []
+    var u = 0
+    while u < 80:
+        records.push(AccountRecord(name: "u{u}", password_verifier: "", authorized_keys: [], home: "/u{u}", roles: [], disabled: false))
+        u = u + 1
+    SsodServiceV1.new(srv, AccountStore(records: records)).unwrap()
+
+fn _fill_sessions(service: SsodServiceV1, target: i64):
+    while service.server.store.session_rows.len() < target:
+        val idx = service.server.store.session_rows.len()
+        val principal = "u{idx % 80}"
+        val res = service.server.store.create_session(principal, "dev-{idx}", "oidc-pkce", _NOW_MS, 28800000)
+        if res.is_err():
+            print "WARN: create_session stopped at {idx}: {res.unwrap_err()}"
+            return
+
+fn _make_garbage(count: i64) -> i64:
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < count:
+        val s = "garbage-payload-{i}-abcdefghijklmnopqrstuvwxyz"
+        sum = sum + s.byte_len()
+        i = i + 1
+    sum
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 2:
+        print "usage: ssod_keep_walk_native <audit.log>"
+        return 2
+    if _cpu_us() < 0:
+        print "ERROR: /proc/self/schedstat unavailable"
+        return 2
+    match svc_audit_open(args[1], false):
+        case Ok(_): pass_do_nothing
+        case Err(msg):
+            print "ERROR: audit open failed: {msg}"
+            return 2
+
+    var service = _make_service()
+    val _seen = service.see_time_v1(_NOW_MS)
+    var limits = ssod_front_limits_default()
+    limits.max_connections = _MAX_CONNS
+    limits.max_connections_per_peer = _MAX_CONNS
+    var front = SsodHttpFront.new(_MAX_CONNS)
+    var pump = front.make_pump(service, limits, server_lifecycle_v1_new("ssod", server_lifecycle_default_quota()))
+    if not pump.reclaim.functional:
+        print "ERROR: event reclaim is not functional"
+        return 2
+
+    # Clear startup lasting flag so steady-state rounds measure delta-only walk.
+    pump.batch_began = event_begin(pump.reclaim)
+    front._end_scope(pump, service)
+
+    print "prealloc: slots={pump.core.conns.len()} root_proven={pump.reclaim.root_proven} grew={pump.core.grew} full_keep={pump.full_keep}"
+    var failed: i64 = 0
+    if not pump.reclaim.root_proven or pump.core.grew or pump.full_keep:
+        print "FAIL: prealloc invariant violated"
+        failed = failed + 1
+
+    var cpu_0: i64 = 0
+    var cpu_4096: i64 = 0
+    var freed_0: i64 = 0
+    var freed_4096: i64 = 0
+
+    for wanted in [0, 4096]:
+        if wanted > 0:
+            pump.batch_began = event_begin(pump.reclaim)
+            _fill_sessions(service, wanted)
+            front._end_scope(pump, service)
+        # Warm 2 rounds.
+        for _w in 0..2:
+            pump.batch_began = event_begin(pump.reclaim)
+            val _g = _make_garbage(200)
+            front._end_scope(pump, service)
+
+        var cpus: [i64] = []
+        var freed: [i64] = []
+        for _r in 0.._ROUNDS:
+            pump.batch_began = event_begin(pump.reclaim)
+            val _g = _make_garbage(200)
+            # Touch slot 0 to include a real slot box walk (must NOT reach service/store).
+            pump.core._touch(0)
+            # Verify early_parsed runs cleanly inside the event scope.
+            val _p = service.early_v1("GET /.well-known/jwks.json HTTP/1.1\r\nHost: sso.local.lan\r\n\r\n", "127.0.0.1:40000", _NOW_MS)
+            val objs0 = heap_registry_count()
+            val c0 = _cpu_us()
+            front._end_scope(pump, service)
+            val c1 = _cpu_us()
+            val objs1 = heap_registry_count()
+            cpus.push(c1 - c0)
+            freed.push(objs0 - objs1)
+
+        val med_cpu = _median(cpus)
+        val med_freed = _median(freed)
+        if wanted == 0:
+            cpu_0 = med_cpu
+            freed_0 = med_freed
+        else:
+            cpu_4096 = med_cpu
+            freed_4096 = med_freed
+        print "logins={service.server.store.session_rows.len()}: end_scope_cpu_median_us={med_cpu} freed_objs_median={med_freed} rss_kb={process_rss_kb()} samples={cpus}"
+        if med_cpu > _LIMIT_US:
+            print "FAIL: logins={wanted} end_scope CPU {med_cpu} us > {_LIMIT_US} us"
+            failed = failed + 1
+
+    # Control: full_keep=true at 4096 logins to confirm the walk detector sees the store.
+    pump.full_keep = true
+    var ctrl_cpus: [i64] = []
+    for _c in 0..5:
+        pump.batch_began = event_begin(pump.reclaim)
+        val _g = _make_garbage(200)
+        val c0 = _cpu_us()
+        pump._end_scope()
+        val c1 = _cpu_us()
+        ctrl_cpus.push(c1 - c0)
+    pump.full_keep = false
+    val ctrl_med = _median(ctrl_cpus)
+    print "control full_keep=true logins={service.server.store.session_rows.len()}: end_scope_cpu_median_us={ctrl_med} samples={ctrl_cpus}"
+    print "summary: cpu_0_us={cpu_0} cpu_4096_us={cpu_4096} ctrl_full_keep_us={ctrl_med} freed_0={freed_0} freed_4096={freed_4096} healthy={pump.memory_healthy()} grew={pump.core.grew}"
+    if pump.core.grew or not pump.memory_healthy():
+        failed = failed + 1
+    if failed == 0:
+        print "PASS ssod_keep_walk_native"
+        return 0
+    print "FAIL ssod_keep_walk_native ({failed} failed)"
+    1

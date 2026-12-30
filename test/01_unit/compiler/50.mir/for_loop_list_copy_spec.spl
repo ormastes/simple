@@ -1,0 +1,86 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A `for` loop copies its list only when the body may change it, and frees the copy
+
+`native_for_loop_copies_every_list_and_keeps_it_2026-12-26`: every loop over a field, an
+indexed element or a global copied the list and kept the copy until the program ended.
+The functions of the fixture say in their names what the loop body does.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val SOURCE = "test/fixtures/repro/for_loop_list_copy/loops.spl"
+val NAME = "for_loop_list_copy"
+
+fn calls_of(func: MirFunction, wanted: text) -> i64:
+    var found = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == wanted: found = found + 1
+                        case _: ()
+                case _: ()
+    found
+
+describe "the list of a for loop":
+    it "is copied only when the body may change it, and freed on every exit":
+        val ast = parse_full_frontend(file_read(SOURCE), "loops.spl", "loops", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("loops.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        expect(mir_lowering.errors.len()).to_equal(0)
+        # name -> copies, frees: one free after the loop and one per `return` or `?` inside it.
+        val frees = {"write_return": 2, "write_first": 2, "write_try": 2, "try_first": 3}
+        var wrong: [text] = []
+        var reads = 0
+        var writes = 0
+        for func in mir.functions.values():
+            val name = func.name.split(".").last() ?? func.name
+            val copies = calls_of(func, "rt_array_copy")
+            val freed = calls_of(func, "rt_array_free")
+            if name.starts_with("read_"):
+                reads = reads + 1
+                if copies != 0: wrong.push("{name}: {copies} copies")
+            if (name.starts_with("write_") and name != "write_nested_return") or name == "try_first":
+                writes = writes + 1
+                val expected = frees.get(name) ?? 1
+                if copies != 1 or freed != expected: wrong.push("{name}: {copies} copies, {freed} frees")
+            if name == "write_nested_return" and (copies != 2 or freed != 4):
+                wrong.push("{name}: {copies} copies, {freed} frees")
+        expect(wrong.join("; ")).to_equal("")
+        expect(reads).to_equal(10)
+        expect(writes).to_equal(17)
+
+    if host_os() != "linux":
+        skip("gives every round the items from before the loop, within 1 GB", "the link line uses Linux linker flags")
+    else:
+        it "gives every round the items from before the loop, within 1 GB":
+            expect(native_program_build(file_read(SOURCE), NAME)).to_equal("")
+            expect(native_program_run_case(NAME, 0)).to_equal(
+                "read a of 3\nread b of 3\nread c of 3\n" +
+                "read 21 1 2 abc 36\n" +
+                "read 6 3 9 6 6\n" +
+                "write 123 123 123 1236\n" +
+                "write 123 123 6\n" +
+                "write 123 123 123 123\n" +
+                "leave 12 12 13\n" +
+                "try three\n" +
+                "nested a1 a2 b1 b\n")
+            val program = cwd_process() + "/build/test/native_program_run/" + NAME + "/main.exe"
+            val (out, err, rc) = process_run_timeout("/bin/sh", ["-c", "ulimit -v 1000000; exec \"$0\" 1", program], 120000)
+            expect("{rc} {out}{err}").to_equal("0 rounds done 1000000\n")

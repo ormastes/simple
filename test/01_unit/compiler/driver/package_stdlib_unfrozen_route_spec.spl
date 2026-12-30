@@ -1,0 +1,326 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Native builds without a published closure request verify the packaged stdlib
+
+`compile --source` walks the closure in its own process and hands the driver no
+closure request. The walk checks every package file it admits, and the driver
+checks the bytes it loaded again, so a change in between is refused too.
+"""
+
+# @tag: unit, compiler, driver, native-build
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.io_runtime.{dir_create_all, file_write, file_read, getpid}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
+use std.nogc_sync_mut.sffi.path_absolute.{path_absolute}
+use app.io._CliCompile.native_build_closure.{_native_build_entry_closure, native_build_package_source_error_v1}
+use compiler.driver.driver_build.package_stdlib_authority_v1.*
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_source_pipeline_loading.*
+use compiler.driver.driver_entry_closure_core.{driver_entry_scan_cache_release,
+    driver_entry_sync_resolver_cwd_v1, _driver_resolve_entry_import, driver_package_stdlib_prepare_v1}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+
+val MODULE = "/src/lib/common/string_core.spl"
+val HELPER = "pub fn width2() -> i64:\n    2\n"
+
+fn fixture(label: text) -> text:
+    package_stdlib_request_release_v1()
+    package_stdlib_prepare_v1("")
+    val root = path_absolute(".") + "/build/test-artifacts/package-route-{label}-{getpid()}"
+    dir_create_all(root + "/src/lib/common")
+    dir_create_all(root + "-project/src")
+    file_write(root + "-project/src/main.spl", "use std.common.string_core.*\nfn main() -> i64:\n    len2()\n")
+    val content = "pub fn len2() -> i64:\n    2\n"
+    file_write(root + MODULE, content)
+    file_write(root + "/STDLIB_INVENTORY",
+        "simple-stdlib-inventory/1\nsrc/lib/common/string_core.spl|sha256_{sha256_text(content)}|{content.byte_len()}\n")
+    root
+
+# The runner turns MC/DC on; its probe owner is not in these projects and would
+# stop every walk before it reaches the package.
+fn enter(root: text, request: text, project: text = "") -> text:
+    val mcdc = env_get("SIMPLE_MCDC_MODE") ?? ""
+    env_set("SIMPLE_MCDC_MODE", "")
+    env_set("SIMPLE_ASSET_ROOT", root)
+    env_set("SIMPLE_PARSE_CLOSURE_REQUEST", request)
+    env_set_cwd_raw(if project == "": root + "-project" else: project)
+    mcdc
+
+fn leave(home: text, mcdc: text):
+    env_set_cwd_raw(home)
+    env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
+    env_set("SIMPLE_ASSET_ROOT", "")
+    env_set("SIMPLE_MCDC_MODE", mcdc)
+
+# The closure walk in a directory without version control, as `compile --source`.
+fn walk(root: text, request: text = "", project: text = "") -> [text]:
+    val home = env_cwd_raw()
+    val mcdc = enter(root, request, project)
+    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "1")
+    val paths = _native_build_entry_closure("src/main.spl", ["src"], "")
+    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "")
+    leave(home, mcdc)
+    paths
+
+# A refused walk returns no paths; the reason is what its package check says.
+fn refusal(root: text) -> text:
+    val paths = walk(root)
+    if paths.len() != 0: "walked {paths.len()}" else: native_build_package_source_error_v1(root + MODULE)
+
+fn load(root: text, paths: [text], request: text = "", project: text = "") -> text:
+    val home = env_cwd_raw()
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Aot
+    options.input_files = paths
+    val mcdc = enter(root, request, project)
+    driver_entry_scan_cache_release()
+    var driver = CompilerDriver.create(options)
+    val (ctx, ok) = driver.load_sources_impl(nil)
+    leave(home, mcdc)
+    if ok: "ok {ctx.source_paths_owner.len()}" else: ctx.errors.join("; ")
+
+# A package whose string_core imports `module_path`, provided by the listed file
+# `listed`; "" lists none.
+fn importing_fixture(label: text, module_path: text, listed: text) -> text:
+    val root = fixture(label)
+    val module = "use {module_path}.*\npub fn len2() -> i64:\n    2\n"
+    file_write(root + MODULE, module)
+    var rows = ["src/lib/common/string_core.spl|sha256_{sha256_text(module)}|{module.byte_len()}"]
+    if listed != "":
+        put(root + "/" + listed)
+        rows = [listed + "|sha256_{sha256_text(HELPER)}|{HELPER.byte_len()}"] + rows
+    file_write(root + "/STDLIB_INVENTORY", "simple-stdlib-inventory/1\n" + rows.sort().join("\n") + "\n")
+    root
+
+fn put(path: text, content: text = HELPER):
+    dir_create_all(path.substring(0, path.rfind("/")))
+    file_write(path, content)
+
+describe "files of a package outside its src directory":
+    it "never replace the listed file a packaged module imports":
+        for (label, module_path, listed, planted) in [
+                ("numbered", "compiler.common.width", "src/compiler/00.common/width.spl", "compiler/00.common/width.spl"),
+                ("plain", "compiler.common.width", "src/compiler/00.common/width.spl", "compiler/common/width.spl"),
+                ("std", "std.common.width", "src/lib/common/width.spl", "std/common/width.spl"),
+                ("lib", "lib.common.width", "src/lib/common/width.spl", "lib/common/width.spl"),
+                ("bare", "common.width", "src/lib/common/width.spl", "common/width.spl")]:
+            val root = importing_fixture("shadow-" + label, module_path, listed)
+            put(root + "/" + planted, "pub fn width2() -> i64:\n    666\n")
+            val paths = walk(root)
+            expect(label + " " + paths.join(" ")).to_equal(
+                label + " src/main.spl " + root + MODULE + " " + root + "/" + listed)
+            expect(load(root, paths)).to_equal("ok 3")
+
+    it "do not provide a layer the package does not list":
+        val root = importing_fixture("core", "compiler.core.width", "")
+        put(root + "/compiler/core/width.spl")
+        put(root + "/compiler/10.frontend/core/width.spl")
+        expect(walk(root).len()).to_equal(0)
+        # Unlisted below src: found, then refused by name.
+        val inner = root + "/src/compiler/10.frontend/core/width.spl"
+        put(inner)
+        expect(walk(root).len()).to_equal(0)
+        expect(native_build_package_source_error_v1(inner)).to_equal("package-source-outside-stdlib: " + inner)
+
+    it "are not reached through the TRACE32 application aliases":
+        val root = importing_fixture("app-alias", "app.t32_cli.width", "")
+        put(root + "/examples/10_tooling/trace32_tools/t32_cli/width.spl")
+        expect(walk(root).len()).to_equal(0)
+
+    it "are not reached by a relative import, nor is the project":
+        val root = fixture("relative")
+        put(root + "/width.spl")
+        put(root + "-project/width.spl")
+        val home = env_cwd_raw()
+        val mcdc = enter(root, "")
+        driver_package_stdlib_prepare_v1()
+        driver_entry_sync_resolver_cwd_v1()
+        val climbed = _driver_resolve_entry_import("....width", root + "/src/lib/common")
+        val sibling = _driver_resolve_entry_import(".string_core", root + "/src/lib/common")
+        leave(home, mcdc)
+        expect(climbed).to_equal("")
+        expect(sibling).to_equal(root + MODULE)
+
+    it "stay usable as sources of a project that lies below the package":
+        # A package unpacked into $HOME: the files belong to the project.
+        val root = fixture("inside")
+        val project = root + "/home/work"
+        put(project + "/src/main.spl", "use std.common.string_core.*\nuse compiler.common.width.*\nfn main() -> i64:\n    len2()\n")
+        put(project + "/compiler/common/width.spl")
+        val paths = walk(root, "", project)
+        expect(paths.join(" ")).to_equal("src/main.spl " + root + MODULE + " compiler/common/width.spl")
+        expect(load(root, paths, "", project)).to_equal("ok 3")
+        # The same project named by absolute paths, from outside the package.
+        val absolute = [project + "/src/main.spl", root + MODULE, project + "/compiler/common/width.spl"]
+        expect(load(root, absolute)).to_equal("ok 3")
+
+describe "a native build without a closure request":
+    it "admits listed package files":
+        val root = fixture("ok")
+        val paths = walk(root)
+        expect(paths.len()).to_equal(2)
+        expect(paths[1]).to_equal(root + MODULE)
+        expect(load(root, paths)).to_equal("ok 2")
+
+    it "admits the compiler.common files a packaged std module imports":
+        val root = fixture("common")
+        dir_create_all(root + "/src/compiler/00.common")
+        val module = "use compiler.common.width.*\npub fn len2() -> i64:\n    width2()\n"
+        val shared = "pub fn width2() -> i64:\n    2\n"
+        file_write(root + MODULE, module)
+        file_write(root + "/src/compiler/00.common/width.spl", shared)
+        file_write(root + "/STDLIB_INVENTORY",
+            "simple-stdlib-inventory/1\nsrc/compiler/00.common/width.spl|sha256_{sha256_text(shared)}|{shared.byte_len()}\n" +
+            "src/lib/common/string_core.spl|sha256_{sha256_text(module)}|{module.byte_len()}\n")
+        val paths = walk(root)
+        expect(paths.len()).to_equal(3)
+        expect(paths[2]).to_equal(root + "/src/compiler/00.common/width.spl")
+        expect(load(root, paths)).to_equal("ok 3")
+        file_write(root + "/src/compiler/00.common/width.spl", "pub fn width2() -> i64:\n    3\n")
+        expect(load(root, paths)).to_equal("package-source-changed: " + root + "/src/compiler/00.common/width.spl")
+
+    it "refuses changed files, unlisted policies and packages without an inventory":
+        val root = fixture("refused")
+        expect(walk(root).len()).to_equal(2)
+        file_write(root + "/src/lib/common/__init__.spl", "pub mod string_core\n")
+        expect(refusal(root)).to_equal("package-policy-not-listed: " + root + "/src/lib/common/__init__.spl")
+        process_run("rm", [root + "/src/lib/common/__init__.spl"])
+        expect(walk(root).len()).to_equal(2)
+        file_write(root + MODULE, "pub fn len2() -> i64:\n    3\n")
+        expect(refusal(root)).to_equal("package-source-changed: " + root + MODULE)
+        val old = fixture("old")
+        val paths = walk(old)
+        expect(paths.len()).to_equal(2)
+        process_run("rm", [old + "/STDLIB_INVENTORY"])
+        package_stdlib_prepare_v1("")
+        expect(refusal(old)).to_start_with("package-stdlib-inventory-missing: " + old)
+        expect(load(old, paths)).to_start_with("package-stdlib-inventory-missing: " + old)
+
+    it "refuses bytes or policies changed between the walk and the load":
+        val changed = fixture("late")
+        val paths = walk(changed)
+        expect(paths.len()).to_equal(2)
+        expect(load(changed, paths)).to_equal("ok 2")
+        file_write(changed + MODULE, "pub fn len2() -> i64:\n    3\n")
+        expect(load(changed, paths)).to_equal("package-source-changed: " + changed + MODULE)
+        val policy = fixture("late-policy")
+        val admitted = walk(policy)
+        expect(admitted.len()).to_equal(2)
+        file_write(policy + "/src/lib/common/__init__.spl", "pub mod string_core\n")
+        expect(load(policy, admitted)).to_equal("package-policy-not-listed: " + policy + "/src/lib/common/__init__.spl")
+
+    it "refuses a load when the package could not be pinned":
+        val root = fixture("scratch-pin")
+        val paths = walk(root)
+        expect(paths.len()).to_equal(2)
+        file_write(root + MODULE, "pub fn len2() -> i64:\n    3\n")
+        package_stdlib_prepare_v1("")
+        # A pin must not be born in scratch: no root is kept, only the reason.
+        expect(transient_scope_begin()).to_equal(true)
+        package_stdlib_prepare_v1(root)
+        transient_scope_pause()
+        transient_scope_end()
+        expect(package_stdlib_root_v1()).to_equal("")
+        # The import resolver still finds the package through the environment.
+        val home = env_cwd_raw()
+        val mcdc = enter(root, "")
+        driver_entry_sync_resolver_cwd_v1()
+        val found = _driver_resolve_entry_import("std.common.string_core", "src")
+        leave(home, mcdc)
+        expect(found).to_equal(root + MODULE)
+        expect(load(root, paths)).to_equal("package-stdlib-pin-in-scratch")
+        # A project that needs no package clears that state and loads.
+        package_stdlib_prepare_v1("")
+        expect(load(root, [paths[0]])).to_equal("ok 1")
+
+    it "never takes the package from the environment under an unopened request":
+        val root = fixture("bogus")
+        expect(walk(root).len()).to_equal(2)
+        file_write(root + MODULE, "pub fn len2() -> i64:\n    3\n")
+        # As in a new process: nothing chosen or loaded yet.
+        package_stdlib_prepare_v1("")
+        expect(walk(root, "/bogus.v1").len()).to_equal(0)
+        # The walk stopped at an unresolved import, not at an unrelated check.
+        val home = env_cwd_raw()
+        val mcdc = enter(root, "/bogus.v1")
+        driver_entry_sync_resolver_cwd_v1()
+        val found = _driver_resolve_entry_import("std.common.string_core", "src")
+        leave(home, mcdc)
+        expect(found).to_equal("")
+        expect(package_stdlib_root_v1()).to_equal("")
+
+    it "refuses to load sources under a request that nothing here opened":
+        val root = fixture("unopened-load")
+        val paths = walk(root)
+        expect(paths.len()).to_equal(2)
+        file_write(root + MODULE, "pub fn len2() -> i64:\n    3\n")
+        # As in a new process: nothing chosen or loaded yet.
+        package_stdlib_request_release_v1()
+        package_stdlib_prepare_v1("")
+        expect(load(root, paths, "/bogus.v1")).to_equal("package-stdlib-request-not-opened: /bogus.v1")
+        # Own sources only: refused too, the request is still unknown.
+        expect(load(root, [paths[0]], "/bogus.v1")).to_equal("package-stdlib-request-not-opened: /bogus.v1")
+        # Opened, and pinned to no package: the load goes on.
+        expect(package_stdlib_pin_request_v1("", "")).to_equal("")
+        expect(load(root, [paths[0]], "/opened.v1")).to_equal("ok 1")
+        package_stdlib_request_release_v1()
+        # The coordinator that wrote the request knows its own package.
+        package_stdlib_request_published_v1()
+        expect(package_stdlib_request_error_v1("/own.v1")).to_equal("")
+        package_stdlib_request_release_v1()
+        expect(package_stdlib_request_error_v1("/own.v1")).to_equal("package-stdlib-request-not-opened: /own.v1")
+        expect(package_stdlib_request_error_v1("")).to_equal("")
+
+    it "finds the package after a cache release inside a transient scope":
+        # The published closure walk (--entry-closure) does exactly this.
+        val root = fixture("scoped")
+        val home = env_cwd_raw()
+        val mcdc = enter(root, "")
+        driver_package_stdlib_prepare_v1()
+        driver_entry_sync_resolver_cwd_v1()
+        val scoped = transient_scope_begin()
+        driver_entry_scan_cache_release()
+        val hit = _driver_resolve_entry_import("std.common.string_core", "src") == root + MODULE
+        val none = _driver_resolve_entry_import("std.common.absent", "src") == ""
+        transient_scope_end()
+        driver_entry_scan_cache_release()
+        leave(home, mcdc)
+        expect(scoped).to_equal(true)
+        expect(hit).to_equal(true)
+        expect(none).to_equal(true)
+
+    it "keeps a synced project without a package away from an earlier package":
+        val root = fixture("stale")
+        val home = env_cwd_raw()
+        val mcdc = enter(root, "")
+        driver_package_stdlib_prepare_v1()
+        # The next project in this process has a stdlib of its own.
+        dir_create_all(root + "-project/src/lib/common")
+        file_write(root + "-project" + MODULE, "pub fn own() -> i64:\n    1\n")
+        file_write(root + "/src/lib/common/only_packaged.spl", "pub fn x() -> i64:\n    1\n")
+        # No new prepare: the resolver's own sync must end the released state.
+        driver_entry_scan_cache_release()
+        val found = _driver_resolve_entry_import("std.common.only_packaged", "src")
+        leave(home, mcdc)
+        expect(found).to_equal("")
+
+    it "notices a project's own stdlib after a release under an unchanged package":
+        val root = fixture("released")
+        val home = env_cwd_raw()
+        val mcdc = enter(root, "")
+        driver_package_stdlib_prepare_v1()
+        # Syncs root and epoch, so that only the released flag is left to act on.
+        driver_entry_sync_resolver_cwd_v1()
+        dir_create_all(root + "-project/src/lib/common")
+        file_write(root + "-project" + MODULE, "pub fn own() -> i64:\n    1\n")
+        file_write(root + "/src/lib/common/only_packaged.spl", "pub fn x() -> i64:\n    1\n")
+        driver_entry_scan_cache_release()
+        val found = _driver_resolve_entry_import("std.common.only_packaged", "src")
+        leave(home, mcdc)
+        expect(found).to_equal("")

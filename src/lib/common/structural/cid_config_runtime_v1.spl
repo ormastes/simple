@@ -138,15 +138,22 @@ fn _parse_int_strict(raw: text) -> i64?:
             return None
         neg = true
         i = 1
+    val min_i64: i64 = (-9223372036854775807) - 1
     var acc: i64 = 0
     while i < n:
         val b = raw.byte_at(i)
         if b < 48 or b > 57:
             return None
-        acc = acc * 10 + (b - 48)
+        val digit: i64 = b - 48
+        if neg:
+            if acc < (min_i64 + digit) / 10:
+                return None
+            acc = acc * 10 - digit
+        else:
+            if acc > (9223372036854775807 - digit) / 10:
+                return None
+            acc = acc * 10 + digit
         i = i + 1
-    if neg:
-        return Some(-acc)
     Some(acc)
 
 fn _validate_item_value(
@@ -373,12 +380,12 @@ pub class CidConfigGroupRuntimeV1:
         match intent:
             case ConfigAcquireIntentV1.CachedFailure(reason):
                 return Err([reason])
-            case ConfigAcquireIntentV1.AlreadyReady(gen):
-                return self._issue_lease(idx, gen)
-            case ConfigAcquireIntentV1.JoinInFlight(gen):
-                return self._issue_lease(idx, gen)
-            case ConfigAcquireIntentV1.ShouldLoad(gen):
-                match cid_resolve_group_layers_v1(self.bundle, group_id, layers, self.locks, gen, None):
+            case ConfigAcquireIntentV1.AlreadyReady(generation):
+                return self._issue_lease(idx, generation)
+            case ConfigAcquireIntentV1.JoinInFlight(generation):
+                return self._issue_lease(idx, generation)
+            case ConfigAcquireIntentV1.ShouldLoad(generation):
+                match cid_resolve_group_layers_v1(self.bundle, group_id, layers, self.locks, generation, None):
                     case Err(errs):
                         var slot = self.slots[idx]
                         slot.state = ConfigGroupLoadStateV1.Failed
@@ -391,15 +398,15 @@ pub class CidConfigGroupRuntimeV1:
                         slot.last_error = ""
                         slot.snapshots.push(snap)
                         self.slots[idx] = slot
-                        return self._issue_lease(idx, gen)
+                        return self._issue_lease(idx, generation)
 
-    me _issue_lease(slot_idx: i64, gen: i64) -> Result<ConfigGroupLeaseV1, [text]>:
-        if slot_idx < 0:
+    me _issue_lease(slot_idx: i64, generation: i64) -> Result<ConfigGroupLeaseV1, [text]>:
+        if slot_idx < 0 or slot_idx >= self.slots.len():
             return Err(["CONFIG_UNKNOWN_GROUP_IDX"])
         var slot = self.slots[slot_idx]
         val lease = ConfigGroupLeaseV1(
             group_id: slot.group_id,
-            generation: gen,
+            generation: generation,
             lease_id: self.next_lease_id,
             released: false
         )

@@ -6,7 +6,7 @@ use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use compiler.driver.driver_entry_closure_core.{DriverEntryResolverIndexV1,
     DriverEntryResolverOutcomeV1, DriverEntryResolverSelectionKindV1,
     driver_required_bare_imports_v1, driver_missing_bare_import_error_v1,
-    driver_entry_resolver_index_prepare_v1, driver_resolve_relative_entry_import_indexed_v1}
+    driver_entry_resolver_index_prepare_v1, driver_packaged_name_conflict_v1, driver_resolve_relative_entry_import_indexed_v1}
 use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestReadV1,
     VisibilityManifestEvidenceV1, visibility_manifest_reads_v1,
     visibility_manifest_roots_valid_v1, visibility_manifest_reads_prevalidated_v1}
@@ -33,8 +33,9 @@ use compiler.driver.driver_build.native_source_root_handoff.{
     native_source_root_paths_v1, native_source_root_loaded_owner_error_v1}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.frontend.frontend.{parse_full_frontend, parse_full_frontend_stage4_streaming}
-use compiler.driver.driver_entry_closure_core.{_driver_collect_requested_entry_source}
+use compiler.driver.driver_entry_closure_core.{_driver_collect_requested_entry_source, _driver_set_requested_entry_test_tree_v1}
 use compiler.driver.driver_source_loading.{
+    driver_overlay_select_rows_v1,
     driver_set_spec_prelude_entry,
     _driver_module_name_from_path,
     _driver_collect_sources,
@@ -75,6 +76,10 @@ use compiler.driver.driver_build.native_full_inventory_sources.{
     native_full_inventory_source_paths_v1,
     native_full_inventory_requires_cold_index_v1,
     native_cold_entry_snapshot_path_v1, native_cold_source_roots_snapshot_v1}
+use compiler.driver.driver_build.package_stdlib_authority_v1.{
+    package_stdlib_path_v1, package_stdlib_identity_v1, package_stdlib_active_v1, package_stdlib_root_v1,
+    package_stdlib_snapshot_id_v1, package_stdlib_judges_v1, package_stdlib_loaded_error_v1,
+    package_stdlib_visibility_reads_v1, package_stdlib_request_error_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{
     NativeEntryClosureRequestV1, native_entry_closure_request_driver_inputs_v1,
     NativeEntryClosureDriverInputsV1, native_entry_closure_handoff_take_prepared_v1,
@@ -191,6 +196,32 @@ fn _driver_source_has_rt_annotation(content: text) -> bool:
         if line.starts_with("@rt(") or line == "@rt":
             return true
     false
+
+pub fn driver_single_entry_needs_closure_v1(mode: CompileMode, cli_mode_text: text) -> bool:
+    """Return true when a lone `.spl` entry must walk its transitive import closure.
+
+    When `cli_mode_text` is non-empty it takes precedence over `mode` (because
+    `driver_core_compile_options_default()` initializes `mode: CompileMode.Jit`
+    with `cli_mode_text: ""`).
+    """
+    if cli_mode_text != "":
+        return (cli_mode_text == "interpret" or
+            cli_mode_text == "check" or
+            cli_mode_text == "jit")
+    (mode == CompileMode.Interpret or
+        mode == CompileMode.Check or
+        mode == CompileMode.Jit)
+
+pub fn driver_single_entry_uses_spec_prelude_v1(mode: CompileMode, cli_mode_text: text) -> bool:
+    """Return true when a lone `.spl` entry may receive the implicit spec prelude.
+
+    Only `interpret` and `check` routes inject `use std.spec.*`; JIT routes keep
+    the prelude empty so `*_spec.spl` files compiled as JIT `main()` are never
+    polluted.
+    """
+    if cli_mode_text != "":
+        return cli_mode_text == "interpret" or cli_mode_text == "check"
+    mode == CompileMode.Interpret or mode == CompileMode.Check
 
 impl CompilerDriver:
     # Positive manifests are authenticated policy inputs, not implicit compile
@@ -347,6 +378,15 @@ impl CompilerDriver:
             val handoff = native_entry_closure_handoff_take_prepared_v1()
             handoff_list = handoff.requests
             prepared_inputs = handoff.inputs
+        # A named request that nothing here opened must not fall through to a
+        # load that knows no package and so would verify none.
+        if handoff_list.len() == 0:
+            val unopened_request = package_stdlib_request_error_v1(
+                sosix_env_get_nullable("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "")
+            if unopened_request != "":
+                self.ctx.add_error(unopened_request)
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
         if post_mir_source_proof_requested and handoff_list.len() != 1:
             self.ctx.add_error("post-MIR source proof requires authenticated preclosed request")
             return (self.ctx, false)
@@ -408,6 +448,7 @@ impl CompilerDriver:
         var visibility_snapshot_selected: Dict<text, text> = {}
         var visibility_snapshot_id = ""
         var visibility_resolver_index: DriverEntryResolverIndexV1? = None
+        var package_resolver_index: DriverEntryResolverIndexV1? = None
         var preclosed_row_by_identity: Dict<text, i64> = {}
         # Array handoff, not `Option<Struct>`: binding a struct-payload optional
         # across compiled Stage 2 frames caused SEGV while opening the request.
@@ -450,10 +491,19 @@ impl CompilerDriver:
                 driver_entry_scan_cache_release()
                 return (self.ctx, false)
             visibility_resolver_index = Some(prepared_visibility_index.unwrap())
+            # Packaged stdlib policies resolve against the package's own index.
+            for package in package_stdlib_active_v1():
+                val prepared_package_index = driver_entry_resolver_index_prepare_v1(
+                    package.root, package_stdlib_snapshot_id_v1(package), package.digests)
+                if prepared_package_index.is_err():
+                    self.ctx.add_error(prepared_package_index.unwrap_err())
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                package_resolver_index = Some(prepared_package_index.unwrap())
             driver_inputs = []
             var selected_row = 0
             for identity in inputs.selection.identities:
-                driver_inputs = driver_inputs.push(preclosed_snapshot_root + "/" + identity)
+                driver_inputs = driver_inputs.push(package_stdlib_path_v1(preclosed_snapshot_root, identity))
                 preclosed_row_by_identity[identity] = selected_row
                 selected_row = selected_row + 1
             log_phase("phase1:load_sources:preclosed:admitted selected={driver_inputs.len()} closure_walks=0", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
@@ -481,15 +531,27 @@ impl CompilerDriver:
         # load_sources total=1, 2026-09-25). Route it through the same
         # entry-closure walk native-build --entry uses; that walk loads only
         # the transitive imports, not the bulk trees.
-        val is_interpret_mode = (self.ctx.options.mode == CompileMode.Interpret or
-            self.ctx.options.cli_mode_text == "interpret")
+        # `check <file.spl>` needs the same walk: without it every named import was
+        # reported as a missing module surface.
+        # Single-file `jit_file` / `SIMPLE_JIT_STRICT=1` (`CompileMode.Jit` or
+        # `cli_mode_text == "jit"`) also needs the same walk: otherwise it loaded
+        # only the lone entry source and failed phase 3 with missing module surface
+        # for every braced import (llvm_plugin_specs_windows_surface_missing_and_timeout_2026-12-24).
+        val is_interpret_mode = driver_single_entry_needs_closure_v1(
+            self.ctx.options.mode, self.ctx.options.cli_mode_text)
         val interpret_single_entry =
             if is_interpret_mode and driver_inputs.len() == 1 and
                     driver_inputs[0].ends_with(".spl"):
                 driver_inputs[0]
             else:
                 ""
-        driver_set_spec_prelude_entry(interpret_single_entry)
+        val spec_prelude_entry = if (interpret_single_entry != "" and
+                driver_single_entry_uses_spec_prelude_v1(
+                    self.ctx.options.mode, self.ctx.options.cli_mode_text)):
+            interpret_single_entry
+        else:
+            ""
+        driver_set_spec_prelude_entry(spec_prelude_entry)
         val interpret_entry_closure = interpret_single_entry != ""
         val native_entry_env = sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
         val native_entry_input = if native_entry_env != "": native_entry_env else: interpret_single_entry
@@ -1048,7 +1110,8 @@ impl CompilerDriver:
             # API admits the exact authored source graph without those filters.
             val loaded = if admitted_preclosed.is_some():
                 val selected = admitted_preclosed.unwrap()
-                val identity = input_path.substring(preclosed_snapshot_root.byte_len() + 1)
+                val package_identity = package_stdlib_identity_v1(input_path)
+                val identity = if package_identity != "": package_identity else: input_path.substring(preclosed_snapshot_root.byte_len() + 1)
                 if not preclosed_row_by_identity.has(identity):
                     self.ctx.add_error("preclosed source identity missing")
                     return (self.ctx, false)
@@ -1094,6 +1157,8 @@ impl CompilerDriver:
                     input_path == interpret_single_entry or
                     native_group_inputs.contains(input_path)):
                 if explicit_entry_closure or interpret_entry_closure or native_group_inputs.len() > 0:
+                    if input_path == cold_entry_input or input_path == interpret_single_entry:
+                        _driver_set_requested_entry_test_tree_v1(input_path)
                     _driver_collect_explicit_compiler_source(input_path)
                 else:
                     _driver_collect_requested_entry_source(input_path)
@@ -1103,7 +1168,14 @@ impl CompilerDriver:
                 var open_execution = self.ctx.demand_compile_execution!
                 demand_compile_source_open_v1(&mut open_execution)
                 self.ctx.demand_compile_execution = Some(open_execution)
-            for s in loaded:
+            var named_rows: [SourceFile] = []
+            match driver_overlay_select_rows_v1(loaded, closure_source_roots):
+                case Ok(overlay): named_rows = overlay.rows
+                case Err(reason):
+                    self.ctx.add_error(reason)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+            for s in named_rows:
                 if full_inventory_mode and s.path != input_path:
                     self.ctx.add_error(
                         "frozen full inventory source alias changed path: {input_path}")
@@ -1205,6 +1277,7 @@ impl CompilerDriver:
                 closure_loaded_paths[loaded_module_name] = all_sources[closure_preidx].path
                 closure_preidx = closure_preidx + 1
             var closure_seen_mods = _driver_text_bucket_set_new(512)
+            var closure_seen_target_path: Dict<text, text> = {}
             var closure_scan_sources = _driver_unique_physical_sources(all_sources)
             var closure_queued_paths = _driver_text_bucket_set_new(512)
             for queued_source in closure_scan_sources:
@@ -1212,6 +1285,7 @@ impl CompilerDriver:
             # Coordinator/worker parity (debug): files this walk adds beyond its
             # seeds, excluding those reached only through synthetic ABI edges.
             var closure_parity_exempt = _driver_text_bucket_set_new(64)
+            var closure_parity_exempt_edges: Dict<text, [text]> = {}
             var closure_walk_added: [text] = []
             # Spellings bound through an alias row, keyed to the importer
             # directory whose (possibly sibling) binding registered them.
@@ -1239,6 +1313,7 @@ impl CompilerDriver:
                     log_phase(
                         "phase1:load_sources:closure:progress index={closure_idx} physical={closure_scan_sources.len()} logical={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 val closure_src = closure_scan_sources[closure_idx]
+                val closure_src_physical_key = _driver_physical_source_key(closure_src.path)
                 if trace_closure_file:
                     log_build_progress("source_closure", "files", closure_idx,
                         closure_scan_sources.len(), closure_src.path,
@@ -1305,6 +1380,29 @@ impl CompilerDriver:
                     # spelling from another directory must be resolved again.
                     val closure_seen_key = closure_dir + "|" + closure_mp
                     if closure_seen_mods.contains_key(closure_seen_key):
+                        if closure_seen_target_path.contains_key(closure_seen_key):
+                            val seen_phys_key = closure_seen_target_path[closure_seen_key]
+                            val seen_is_synthetic = driver_closure_synthetic_spec_v1(closure_mp_input)
+                            val seen_src_exempt = driver_closure_parity_exempt_v1(closure_parity_exempt, closure_src.path)
+                            val seen_edge_exempt = seen_is_synthetic or seen_src_exempt
+                            if seen_src_exempt and not seen_is_synthetic:
+                                if seen_phys_key != closure_src_physical_key and closure_parity_exempt.contains_key(seen_phys_key) and closure_parity_exempt[seen_phys_key]:
+                                    var prev_children: [text] = if closure_parity_exempt_edges.contains_key(closure_src_physical_key): closure_parity_exempt_edges[closure_src_physical_key] else: []
+                                    prev_children.push(seen_phys_key)
+                                    closure_parity_exempt_edges[closure_src_physical_key] = prev_children
+                            elif not seen_edge_exempt and closure_parity_exempt.contains_key(seen_phys_key) and closure_parity_exempt[seen_phys_key]:
+                                var unexempt_q: [text] = [seen_phys_key]
+                                var unexempt_i = 0
+                                while unexempt_i < unexempt_q.len():
+                                    val uk = unexempt_q[unexempt_i]
+                                    unexempt_i = unexempt_i + 1
+                                    if closure_parity_exempt.contains_key(uk) and closure_parity_exempt[uk]:
+                                        closure_parity_exempt[uk] = false
+                                        if closure_parity_exempt_edges.contains_key(uk):
+                                            val uk_children: [text] = closure_parity_exempt_edges[uk]
+                                            for uc in uk_children:
+                                                if closure_parity_exempt.contains_key(uc) and closure_parity_exempt[uc]:
+                                                    unexempt_q.push(uc)
                         continue
                     val selected_source = match driver_library_mode_selected_v1(
                             closure_mp_input, closure_source_roots, closure_dir,
@@ -1370,6 +1468,7 @@ impl CompilerDriver:
                     closure_seen_mods[closure_seen_key] = true
                     closure_file = driver_library_mode_native_owner_v1(closure_file, closure_mp_input, closure_dir,
                         self.ctx.options.library_mode, closure_src.module_name)
+                    closure_seen_target_path[closure_seen_key] = _driver_physical_source_key(closure_file)
                     # Unit-aware admission (semantic_library_units.md §5 item 5).
                     val closure_unit_error = driver_library_unit_import_check_v1(closure_src.path, closure_file, closure_mp_input)
                     if closure_unit_error != "":
@@ -1377,17 +1476,47 @@ impl CompilerDriver:
                         log_phase(closure_unit_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                         driver_entry_scan_cache_release()
                         return (self.ctx, false)
-                    val closure_edge_exempt = driver_closure_synthetic_spec_v1(closure_mp_input) or
-                        driver_closure_parity_exempt_v1(closure_parity_exempt, closure_src.path)
+                    val closure_is_synthetic = driver_closure_synthetic_spec_v1(closure_mp_input)
+                    val closure_src_exempt = driver_closure_parity_exempt_v1(closure_parity_exempt, closure_src.path)
+                    val closure_edge_exempt = closure_is_synthetic or closure_src_exempt
                     # Dedup by physical file, never by spelling: a spelling
                     # already loaded from ANOTHER file still contributes this one.
                     var closure_name_collision = false
                     if closure_loaded_mods.contains_key(closure_mp):
                         val loaded_owner = closure_loaded_paths.get(closure_mp) ?? ""
                         if loaded_owner == "" or _driver_physical_source_key(loaded_owner) == _driver_physical_source_key(closure_file):
+                            val loaded_phys_key = _driver_physical_source_key(closure_file)
+                            if closure_src_exempt and not closure_is_synthetic:
+                                if loaded_phys_key != closure_src_physical_key and closure_parity_exempt.contains_key(loaded_phys_key) and closure_parity_exempt[loaded_phys_key]:
+                                    var prev_children: [text] = if closure_parity_exempt_edges.contains_key(closure_src_physical_key): closure_parity_exempt_edges[closure_src_physical_key] else: []
+                                    prev_children.push(loaded_phys_key)
+                                    closure_parity_exempt_edges[closure_src_physical_key] = prev_children
+                            elif not closure_edge_exempt and closure_parity_exempt.contains_key(loaded_phys_key) and closure_parity_exempt[loaded_phys_key]:
+                                # An authored import reaches an already-loaded file
+                                # that was first discovered via an exempt edge:
+                                # clear its exemption and propagate transitively
+                                # across non-synthetic exempt edges.
+                                var unexempt_q: [text] = [loaded_phys_key]
+                                var unexempt_i = 0
+                                while unexempt_i < unexempt_q.len():
+                                    val uk = unexempt_q[unexempt_i]
+                                    unexempt_i = unexempt_i + 1
+                                    if closure_parity_exempt.contains_key(uk) and closure_parity_exempt[uk]:
+                                        closure_parity_exempt[uk] = false
+                                        if closure_parity_exempt_edges.contains_key(uk):
+                                            val uk_children: [text] = closure_parity_exempt_edges[uk]
+                                            for uc in uk_children:
+                                                if closure_parity_exempt.contains_key(uc) and closure_parity_exempt[uc]:
+                                                    unexempt_q.push(uc)
                             log_phase(
                                 "phase1:load_sources:closure:already-loaded module={closure_mp} used_in={closure_src.path}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                             continue
+                        val package_conflict = driver_packaged_name_conflict_v1(closure_mp, closure_dir, closure_file, loaded_owner)
+                        if package_conflict != "":
+                            self.ctx.add_error(package_conflict)
+                            log_phase(package_conflict, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                            driver_entry_scan_cache_release()
+                            return (self.ctx, false)
                         closure_name_collision = true
                         log_phase(
                             "phase1:load_sources:closure:spelling-collision module={closure_mp} used_in={closure_src.path} loaded={loaded_owner} file={closure_file}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
@@ -1404,6 +1533,12 @@ impl CompilerDriver:
                         log_phase(
                             "phase1:load_sources:closure:excluded module={closure_mp} used_in={closure_src.path} file={closure_file}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                         continue
+                    match driver_overlay_select_rows_v1(closure_loaded, closure_source_roots):
+                        case Ok(overlay): closure_loaded = overlay.rows
+                        case Err(reason):
+                            self.ctx.add_error(reason)
+                            driver_entry_scan_cache_release()
+                            return (self.ctx, false)
                     var closure_has_exact = false
                     for cs in closure_loaded:
                         if cs.module_name == closure_mp:
@@ -1423,11 +1558,31 @@ impl CompilerDriver:
                             closure_scan_sources.append(cs)
                             if closure_edge_exempt:
                                 closure_parity_exempt[closure_physical_key] = true
+                                if closure_src_exempt and not closure_is_synthetic and closure_physical_key != closure_src_physical_key:
+                                    var prev_children: [text] = if closure_parity_exempt_edges.contains_key(closure_src_physical_key): closure_parity_exempt_edges[closure_src_physical_key] else: []
+                                    prev_children.push(closure_physical_key)
+                                    closure_parity_exempt_edges[closure_src_physical_key] = prev_children
                             else:
                                 closure_walk_added.push(cs.path)
-                        elif not closure_edge_exempt and closure_parity_exempt.contains_key(closure_physical_key):
+                        elif closure_src_exempt and not closure_is_synthetic:
+                            if closure_physical_key != closure_src_physical_key and closure_parity_exempt.contains_key(closure_physical_key) and closure_parity_exempt[closure_physical_key]:
+                                var prev_children: [text] = if closure_parity_exempt_edges.contains_key(closure_src_physical_key): closure_parity_exempt_edges[closure_src_physical_key] else: []
+                                prev_children.push(closure_physical_key)
+                                closure_parity_exempt_edges[closure_src_physical_key] = prev_children
+                        elif not closure_edge_exempt and closure_parity_exempt.contains_key(closure_physical_key) and closure_parity_exempt[closure_physical_key]:
                             # An authored import also reaches it: the coordinator counts it.
-                            closure_parity_exempt[closure_physical_key] = false
+                            var unexempt_q: [text] = [closure_physical_key]
+                            var unexempt_i = 0
+                            while unexempt_i < unexempt_q.len():
+                                val uk = unexempt_q[unexempt_i]
+                                unexempt_i = unexempt_i + 1
+                                if closure_parity_exempt.contains_key(uk) and closure_parity_exempt[uk]:
+                                    closure_parity_exempt[uk] = false
+                                    if closure_parity_exempt_edges.contains_key(uk):
+                                        val uk_children: [text] = closure_parity_exempt_edges[uk]
+                                        for uc in uk_children:
+                                            if closure_parity_exempt.contains_key(uc) and closure_parity_exempt[uc]:
+                                                unexempt_q.push(uc)
                     if not closure_has_exact and not closure_name_collision:
                         # The path-derived module name differs from the import
                         # path (e.g. an entry-directory-relative import). Alias
@@ -1609,9 +1764,27 @@ impl CompilerDriver:
         # The complete inventory proves negatives. Positive policy source
         # bytes are bounded-read and SHA-checked independently of compile
         # sources, then parsed once and shared through reference owners.
+        # No root but a kept error: every file is refused, as in the closure walk.
+        if package_stdlib_root_v1() != "" or package_stdlib_judges_v1(""):
+            val frozen_root = self.ctx.options.native_source_snapshot_root
+            for source_row in 0..owned_paths.len():
+                val path = owned_paths[source_row]
+                if not package_stdlib_judges_v1(path) or
+                        (frozen_root != "" and path.starts_with(frozen_root + "/")): continue
+                var package_error = package_stdlib_loaded_error_v1(path, owned_identities[source_row])
+                # Without a published request no evidence is built below, so
+                # the policy files are verified here.
+                if package_error == "" and visibility_snapshot_id == "":
+                    val observed = package_stdlib_visibility_reads_v1(path)
+                    if observed.is_err(): package_error = observed.unwrap_err()
+                if package_error != "":
+                    self.ctx.add_error(package_error)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
         if visibility_snapshot_id != "":
             for source_row in 0..owned_paths.len():
                 val path = owned_paths[source_row]
+                if package_stdlib_identity_v1(path) != "": continue
                 if not visibility_snapshot_selected.contains_key(path) or
                         visibility_snapshot_selected[path] != owned_identities[source_row]:
                     self.ctx.add_error("manifest observation source digest mismatch: " + path)
@@ -1624,7 +1797,10 @@ impl CompilerDriver:
         for source_row in 0..owned_paths.len():
             var evidence = VisibilityManifestEvidenceV1()
             if visibility_snapshot_id != "":
-                val observed = if visibility_roots_prevalidated:
+                val from_package = package_stdlib_identity_v1(owned_paths[source_row]) != ""
+                val observed = if from_package:
+                    package_stdlib_visibility_reads_v1(owned_paths[source_row])
+                elif visibility_roots_prevalidated:
                     visibility_manifest_reads_prevalidated_v1(owned_paths[source_row],
                         preclosed_snapshot_root, visibility_snapshot_id,
                         visibility_inventory, visibility_snapshot_selected)
@@ -1640,12 +1816,14 @@ impl CompilerDriver:
                 for row in observations.reads:
                     if not row.exists: continue
                     if not visibility_policies.contains_key(row.manifest_path):
-                        if not visibility_resolver_index.?:
+                        val policy_index = if from_package: package_resolver_index else: visibility_resolver_index
+                        val policy_selected = if from_package: package_stdlib_active_v1()[0].digests else: visibility_snapshot_selected
+                        if not policy_index.?:
                             self.ctx.add_error("manifest resolver index unavailable")
                             driver_entry_scan_cache_release()
                             return (self.ctx, false)
                         val loaded = self.load_visibility_manifest_policy_v1(row,
-                            observations.root, visibility_resolver_index!, visibility_snapshot_selected)
+                            observations.root, policy_index!, policy_selected)
                         if loaded.is_err():
                             self.ctx.add_error(loaded.unwrap_err())
                             driver_entry_scan_cache_release()

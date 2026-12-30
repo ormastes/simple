@@ -5,7 +5,7 @@ use app.cli._CliMain.args_and_os_commands.{GlobalFlags, get_cli_args, get_versio
 use app.cli._CliMain.startup_policy.{str_eq,
     CLI_STATIC_FAST_PATH_NONE, CLI_STATIC_FAST_PATH_HELP, CLI_STATIC_FAST_PATH_VERSION,
     cli_static_fast_path_kind, cli_test_child_args,
-    cli_outer_timeout_secs_for_args,
+    cli_test_command_prefix, cli_without_consumed_test_modes,
     CLI_USAGE_ERROR_EXIT_CODE, cli_dispatch_fallthrough_exit_code,
     cli_internal_flag_action, cli_inherited_test_child_eligible_v1}
 export use app.cli._CliMain.startup_policy.{str_eq,
@@ -22,13 +22,17 @@ use app.io.aspect_params_env.{aspect_params_from_env}
 use common.plugin.aspect_params.{aspect_coverage_cutover_policy_v1}
 use common.plugin.instrumentation_aspect_pack.{
     COVERAGE_RUNTIME_COLLECTOR_V1, activate_instrumentation_coverage_startup_v1}
-use std.sffi.coverage.{coverage_enabled}
+use std.nogc_async_mut.sffi.coverage.{coverage_enabled}
 use std.io_runtime.{getpid}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_async_mut.io.file_ops.{file_atomic_write}
+use std.common.fs.host_path.{host_is_windows_host}
 use std.common.mem_infra.config.{resolve_mem_infra, mem_infra_env_assignments}
 use app.io.cli_ops.{cli_current_exe_path, cli_file_exists, _cli_eprint, _cli_print_raw, cli_execution_intent_rejected_v1}
+use app.io._CliCommands.bundled_source_path.{cli_installed_asset_root_v1}
 use app.io.cli_compile.{cli_compile, cli_native_build}
 use app.cli._CliMain.script_argv.{cli_script_argv_v1}
+use app.cli._CliMain.restriction_gate.{cli_command_line_restriction_v1}
+use app.cli._CliMain.unenforced_restriction.{cli_unenforced_restriction_error_v1}
 use app.io.cli_commands.{cli_run_code, cli_run_file, cli_run_file_with_links, cli_run_repl,
     cli_run_verify,
     cli_run_migrate, cli_run_mcp, cli_run_caret, cli_run_lsp, cli_run_diff, cli_constr, cli_run_query, cli_info,
@@ -56,7 +60,7 @@ use app.compiler_entrypoint.admission.{
     CompilerEntrypointAdmissionV1,
     compiler_entrypoint_admit_v1,
     compiler_entrypoint_inherited_admit_v1}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_uncovered_root_v1}
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_uncovered_root_v1, compiler_source_authority_resolve_checkout_root_v1}
 use app.cli.standalone_run.{ordinary_standalone_run, run_ordinary_standalone}
 use app.io._CliCompile.native_variant_profile.{native_build_variant_profile_plan_v1}
 use app.cli.bootstrap_internal_worker_routing.{
@@ -70,7 +74,8 @@ use app.cli.native_build_main.{run_native_build_worker}
 use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
 use app.cli.native_build_direct_warm_v1.{run_native_build_direct_warm_v1}
 use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
-use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
+use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_is_informational_v1, cli_srcless_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_entry_and_sources_v1, native_build_is_value_consuming_flag}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode, bootstrap_stage4_backend_shared_output_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_arg_value}
@@ -179,6 +184,74 @@ pub fn cli_native_build_uses_coordinator_v1(args: [text], worker_env: text, pars
     cli_native_build_uses_coordinator_policy_v1(args, worker_env, parse_shard,
         hir_shard, mir_shard, hir_sharding, mir_sharding)
 
+# reason: CLI argv inspection for build subcommand SCV snapshot admission
+@allow(primitive_api)
+fn _cli_build_is_subcommand_or_named_target_v1(build_args: [text]) -> bool:
+    if build_args.len() == 0:
+        return true
+    val subcmd = build_args[0]
+    if (subcmd == "" or subcmd == "help" or subcmd == "--help" or subcmd == "-h" or
+            subcmd == "lint" or subcmd == "fmt" or subcmd == "check" or
+            subcmd == "simpleos" or subcmd == "bootstrap" or subcmd == "doctor" or
+            subcmd == "units" or subcmd == "sources" or subcmd == "submodule-verify" or
+            subcmd == "explain"):
+        return true
+    var i = 0
+    while i < build_args.len():
+        val a = build_args[i]
+        if a == "--":
+            break
+        if a == "--explain":
+            return true
+        if a == "--profile" and i + 1 < build_args.len():
+            if build_args[i + 1] == "analytic":
+                return true
+            i = i + 2
+            continue
+        if a == "--profile=analytic":
+            return true
+        if a == "--target" and i + 1 < build_args.len():
+            val target_val = build_args[i + 1]
+            if target_val.len() > 0 and target_val.split("-").len() < 3:
+                return true
+            i = i + 2
+            continue
+        if a.starts_with("--target="):
+            val target_val = a.substring(9)
+            if target_val.len() > 0 and target_val.split("-").len() < 3:
+                return true
+            i = i + 1
+            continue
+        if native_build_is_value_consuming_flag(a) and i + 1 < build_args.len():
+            i = i + 2
+            continue
+        i = i + 1
+    false
+
+# reason: build SCV admission transports raw argv and canonical source selectors matching cli_native_build_admission_roots_v1
+@allow(primitive_api)
+pub fn cli_build_admission_roots_v1(args: [text], checkout_root: text,
+        profile_roots: [text]) -> Result<[text], text>:
+    """Compute SCV snapshot admission roots for `simple build ...`.
+
+    Read-only and named-target subcommands keep the default `["src"]` root.
+    Broad `simple build` invocations that forward to `native-build` reuse
+    `cli_native_build_admission_roots_v1` so entries and `--source` directories
+    outside `src/` receive full SCV snapshot admission.
+    """
+    val fallback = if profile_roots.len() > 0: profile_roots else: ["src"]
+    if args.len() <= 1 or not str_eq(args[0], "build"):
+        return Ok(fallback)
+    val build_args = _cli_args_from(args, 1)
+    if _cli_build_is_subcommand_or_named_target_v1(build_args):
+        return Ok(fallback)
+    if native_build_entry_and_sources_v1(build_args).len() == 0:
+        return Ok(fallback)
+    var nb_args: [text] = ["native-build"]
+    for a in build_args:
+        nb_args.push(a)
+    cli_native_build_admission_roots_v1(nb_args, checkout_root, profile_roots)
+
 fn run_native_build_coordinator_v1(args: [text]) -> i64:
     val worker_args = _cli_args_from(args, 1)
     if worker_args.len() == 0:
@@ -271,7 +344,7 @@ fn _cli_run_script_v1(script: text, args: [text], flags: GlobalFlags) -> i64:
     if plan.error != "":
         print_error(plan.error)
         return 1
-    cli_run_file_with_links(script, plan.program_args, flags.gc_log, flags.gc_off, plan.link_libs, script_argv: true)
+    cli_run_file_with_links(script, plan.program_args, flags.gc_log, flags.gc_off, plan.link_libs)
 
 fn _cli_args_from(args: [text], start_idx: i64) -> [text]:
     var tail: [text] = []
@@ -358,6 +431,13 @@ fn _cli_try_inherited_test_child_admit_v1(
     None
 
 fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepared_args: [text]) -> i64:
+    # Fail closed before any route can start a program: this binary enforces
+    # none of the seed's restriction options (unenforced_restriction.spl).
+    val restriction = cli_command_line_restriction_v1(
+        cli_clean_log_args(if has_prepared_args: prepared_args else: get_cli_args()))
+    if restriction != "":
+        _cli_eprint(cli_unenforced_restriction_error_v1(restriction))
+        return CLI_USAGE_ERROR_EXIT_CODE
     val selected_k1_policy = selected_k1_backend_policy_v1()
     # env_get is total (unset -> ""), so `??` never supplied this default: an
     # unset SIMPLE_KERNEL_K1_POLICY made every command of a correctly
@@ -435,6 +515,13 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
         print "ERROR: {log_opts.error}"
         return 1
 
+    # The package launcher sets this. Windows packages have no launcher; elsewhere
+    # a compiler in /tmp/bin must not trust /tmp/src/lib. A checkout has its own library.
+    if host_is_windows_host() and (env_get("SIMPLE_ASSET_ROOT") ?? "") == "" and not cli_file_exists("src/lib/common/string_core.spl"):
+        val asset_root = cli_installed_asset_root_v1(cli_current_exe_path())
+        if asset_root != "":
+            env_set("SIMPLE_ASSET_ROOT", asset_root)
+
     var args = cli_clean_log_args(raw_args)
     var native_profile_roots: [text] = []
     if args.len() > 0 and str_eq(args[0], "native-build") and not force_interpreter:
@@ -447,7 +534,9 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
                 return 2
     # The interpreter checks the dispatch command before source admission.
     # Keep that filtered argument list for dispatch as well.
-    val entry_args = if force_interpreter: filter_internal_flags(args) else: args
+    val (test_command_index, pre_test_timeout, consumed_test_modes) = cli_test_command_prefix(args)
+    val dispatch_args = cli_without_consumed_test_modes(args, consumed_test_modes)
+    val entry_args = if force_interpreter: filter_internal_flags(dispatch_args) else: dispatch_args
     if force_interpreter and entry_args.len() > 0:
         val command = entry_args[0]
         if str_eq(command, "--compile") or str_eq(command, "compile") or str_eq(command, "build") or str_eq(command, "native-build"):
@@ -466,29 +555,41 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
         return optional_tool_dispatch_v1("build-progress", _cli_args_from(args, 1))
 
     val standalone_run = ordinary_standalone_run(args)
-    if not standalone_run and args.len() > 0 and (str_eq(args[0], "check") or
-            str_eq(args[0], "compile") or str_eq(args[0], "build") or
-            str_eq(args[0], "run") or str_eq(args[0], "test") or
-            str_eq(args[0], "native-build") or
-            str_eq(args[0], "mcp") or str_eq(args[0], "lsp") or
-            str_eq(args[0], "query")):
-        var admission_roots: [text] = if str_eq(args[0], "test"): ["src", "test"] else: ["src"]
-        if str_eq(args[0], "native-build"):
+    val admission_command = if test_command_index >= 0: "test" elif args.len() > 0: args[0] else: ""
+    if not standalone_run and (str_eq(admission_command, "check") or
+            str_eq(admission_command, "compile") or str_eq(admission_command, "build") or
+            str_eq(admission_command, "run") or str_eq(admission_command, "test") or
+            str_eq(admission_command, "native-build") or
+            str_eq(admission_command, "mcp") or str_eq(admission_command, "lsp") or
+            str_eq(admission_command, "query")):
+        var admission_roots: [text] = if str_eq(admission_command, "test"): ["src", "test"] else: ["src"]
+        if str_eq(admission_command, "native-build"):
             val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
             match cli_native_build_admission_roots_v1(args, root, native_profile_roots):
                 case Ok(roots): admission_roots = roots
                 case Err(reason):
                     _cli_eprint("SCV-E-ADMISSION: " + reason)
                     return CLI_USAGE_ERROR_EXIT_CODE
-        val admission = if val reused = _cli_try_inherited_test_child_admit_v1(args, admission_roots):
-            reused
-        else:
-            compiler_entrypoint_admit_v1(admission_roots)
-        if not admission.valid:
-            val admission_reason = "SCV-E-ADMISSION: " + admission.reason
-            _cli_eprint(admission_reason)
-            val _r = native_build_worker_publish_failure_receipt_v1(args, 1, admission_reason)
-            return 1
+        elif str_eq(admission_command, "build"):
+            val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+            match cli_build_admission_roots_v1(args, root, native_profile_roots):
+                case Ok(roots): admission_roots = roots
+                case Err(reason):
+                    _cli_eprint("SCV-E-ADMISSION: " + reason)
+                    return CLI_USAGE_ERROR_EXIT_CODE
+        match compiler_source_authority_resolve_checkout_root_v1():
+            case Ok(checkout): admission_roots = cli_srcless_admission_roots_v1(args, checkout, admission_roots)
+            case Err(_): pass
+        if not (str_eq(admission_command, "native-build") and cli_native_build_is_informational_v1(args)):
+            val admission = if val reused = _cli_try_inherited_test_child_admit_v1(args, admission_roots):
+                reused
+            else:
+                compiler_entrypoint_admit_v1(admission_roots)
+            if not admission.valid:
+                val admission_reason = "SCV-E-ADMISSION: " + admission.reason
+                _cli_eprint(admission_reason)
+                val _r = native_build_worker_publish_failure_receipt_v1(args, 1, admission_reason)
+                return 1
 
     if args.len() == 0:
         if str_eq(log_opts.log_mode, "json"):
@@ -503,13 +604,14 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
         if check_self_contained():
             return 0
 
-    var flags = parse_global_flags(args)
+    var flags = parse_global_flags(args, Some(test_command_index))
     if force_interpreter:
         flags.force_interpret = true
         flags.no_jit = true
         # This compiled product must execute its own admitted interpreter.
         env_set("SIMPLE_NO_BOOTSTRAP_DELEGATE", "1")
-    flags.timeout_secs = cli_outer_timeout_secs_for_args(args, flags.timeout_secs, force_interpreter)
+    if not force_interpreter and test_command_index >= 0:
+        flags.timeout_secs = pre_test_timeout
     apply_fault_detection(flags)
     if flags.allow_deprecated:
         env_set("SIMPLE_ALLOW_DEPRECATED", "1")
@@ -541,7 +643,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     if mem_infra_exit != 0:
         return mem_infra_exit
 
-    val filtered_args = if force_interpreter: entry_args else: filter_internal_flags(args)
+    val filtered_args = if force_interpreter: entry_args else: filter_internal_flags(dispatch_args)
 
     # Startup dynload hop for the ordinary post-filter dispatch chain: load any
     # custom aspect packs named by SIMPLE_ASPECT_PACKS before dispatch.
@@ -624,7 +726,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
             env_set("SIMPLE_BINARY", cli_current_exe_path())
         # `filtered_args` drops --timeout (a global fault flag); the runner owns
         # its own wall-clock budget, so forward both forms from `args`.
-        val test_child_args = if force_interpreter: _cli_args_from(filtered_args, 1) else: cli_test_child_args(args)
+        val test_child_args = if force_interpreter: _cli_args_from(filtered_args, 1) else: cli_test_child_args(dispatch_args)
         return optional_tool_dispatch_v1("test", test_child_args)
     elif str_eq(first, "test-daemon"):
         return optional_tool_dispatch_v1("test-daemon", _cli_args_from(filtered_args, 1))
@@ -754,7 +856,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "plugin"):
         return cli_run_file("src/app/plugin/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "desugar"):
-        return cli_run_file("src/app/desugar/mod.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/desugar/mod.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "dashboard"):
         return run_dashboard(_cli_args_from(filtered_args, 1))
     elif str_eq(first, "agents"):
@@ -808,7 +910,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "add"):
         return cli_run_file("src/app/add/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "remove"):
-        return cli_run_file("src/app/remove/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/remove/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "pkg"):
         return cli_run_file("src/app/pkg/main.spl", filtered_args, flags.gc_log, flags.gc_off, true)
     elif str_eq(first, "spm"):
@@ -829,17 +931,17 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "release"):
         if filtered_args.len() > 1 and str_eq(filtered_args[1], "products"):
             return cli_run_file("src/app/release/product_inventory_cli.spl", filtered_args, flags.gc_log, flags.gc_off, forward_program_args: true)
-        return cli_run_file("src/app/release/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/release/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "list"):
         return cli_run_file("src/app/list/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "tree"):
         return cli_run_file("src/app/tree/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "cache"):
-        return cli_run_file("src/app/cache/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/cache/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "scv"):
         return cli_run_file("src/app/scv/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "env"):
-        return cli_run_file("src/app/env/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/env/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "run"):
         if standalone_run: return run_ordinary_standalone(args, flags.gc_off, flags.gc_log)
         return cli_handle_run(_cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
@@ -874,7 +976,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "theme-sync"):
         return optional_tool_dispatch_v1("theme-sync", _cli_args_from(filtered_args, 1))
     elif str_eq(first, "optimize"):
-        return cli_run_file("src/app/optimize/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/optimize/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     # ---------------------------------------------------------------------
     # Commands declared in src/app/cli/dispatch/table.spl that had no
     # executing branch (measured 2026-08-11: 24 unreachable table entries).

@@ -1,0 +1,34 @@
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# A module value of a scalar optional holds its value
+
+`val H: i64? = 3` read as absent in native code: the value was folded to the
+plain word 3, which is also the word of nil. A `u8?` did not build, and an
+`f64` given by a generic function kept its tagged word.
+
+Bug: native_module_value_of_scalar_optional_reads_three_as_absent_2026-12-25
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val PROGRAM = "test/fixtures/repro/rel100_c21f/module_scalar_options.spl"
+val LIB = "fn same<T>(x: T) -> T: x\npub val I: i64? = 3\npub val Z: i64? = 0\npub val N: i64? = nil\npub val U: u8? = 3\npub val B: bool? = false\npub val F: f64? = same(1.5)\npub var V: i64? = 3\npub val W: u64? = 9223372036854775808\npub fn put(x: i64?): V = x\n"
+val APP = "use pkg.lib.\{I, Z, N, U, B, F, V, W, put\}\nfn main() -> i64:\n    print \"\{I ?? 9} \{Z ?? 9} \{N ?? 9} \{U ?? 9u8} \{B ?? true} \{F ?? 9.0} \{V ?? 9} \{W ?? 9u64}\"\n    put(nil)\n    print \"\{V ?? 9}\"\n    put(3)\n    print \"\{V ?? 9}\"\n    0\n"
+
+describe "a module value of a scalar optional":
+    if host_os() != "linux":
+        skip("compiled", "the link line uses Linux linker flags")
+    else:
+        it "holds 0, 3, false and large values, as val, var and default, compiled":
+            step("Compile and run module_scalar_options.spl")
+            expect(native_program_output(file_read(PROGRAM), "module_scalar_options_native")).to_equal("")
+        it "and a text given by a generic function is that text, compiled":
+            step("Compile and run module_text_of_generic_call.spl")
+            expect(native_program_output(file_read("test/fixtures/repro/rel100_c21f/module_text_of_generic_call.spl"), "module_text_of_generic_call")).to_equal("")
+        it "reads the same from another module, compiled":
+            step("Compile an owner and an importer")
+            expect(native_modules_output(["pkg.lib", "pkg.app"], [LIB, APP], "module_scalar_options_import")).to_equal("3 0 9 3 false 1.5 3 9223372036854775808\n9\n3\n")

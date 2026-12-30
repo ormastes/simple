@@ -101,6 +101,17 @@ class ServerConfig:
     tls_key_path: text
     tls_min_version: text
     drain_timeout_ms: i64
+    # HTTP/2 with prior knowledge (h2c). Its requests skip middleware and
+    # handlers, so it is refused unless asked for.
+    http2: bool = false
+    # Addresses of the proxies in front of this server. Their clients share one
+    # address, so such an address may use the whole of a worker's limits, and the
+    # rate limit believes its X-Forwarded-For.
+    trusted_proxies: [text] = []
+    # Run a background supervisor thread while started so failed workers are
+    # settled and restarted without calling wait() or supervise(). Set false
+    # when a caller drives supervise(now_ms) explicitly (e.g. deterministic tests).
+    auto_supervise: bool = true
 
 class LocationConfig:
     """Maps a URL pattern to a handler."""
@@ -130,6 +141,9 @@ class UpstreamServer:
 # Parsed HTTP Request Data
 # ============================================================================
 
+fn _byte_count(bytes: [u8]) -> i64:
+    bytes.len()
+
 class HttpRequestData:
     """Parsed HTTP request ready for routing."""
     method: text
@@ -137,9 +151,24 @@ class HttpRequestData:
     query: text
     version: text
     headers: [(text, text)]
+    # The text of the body, "" when it is not UTF-8 (a picture, an archive).
     body: text
     params: Dict<text, text>
     peer_addr: text
+    # The exact body. The servers always fill it, so a request has no body when
+    # this is empty, and a body that is not text when only `body` is empty.
+    body_bytes: [u8] = []
+
+    fn body_byte_len() -> i64:
+        """Length of the body in bytes, also for a request built from text alone.
+
+        `body` wins when both fields are set and disagree.
+        """
+        if self.body == "": _byte_count(self.body_bytes) else: self.body.byte_len()
+
+    fn body_is_text() -> bool:
+        """False when `body` is empty because the body is not UTF-8."""
+        self.body != "" or self.body_bytes.len() == 0
 
 class HttpResponseData:
     """HTTP response to serialize and send."""

@@ -37,7 +37,9 @@
 
 use std::io::{self, Write};
 
-use super::header::{SmfHeader, SMF_MAGIC};
+use simple_common::target::TargetArch;
+
+use super::header::{Arch, SmfHeader, SMF_MAGIC};
 use super::section::{SectionType, SmfSection, SECTION_FLAG_EXEC, SECTION_FLAG_READ};
 
 /// Bytecode section magic marker.
@@ -113,15 +115,25 @@ pub struct SmfBytecodeWriter {
     functions: Vec<BytecodeFunction>,
     /// String constants (string table).
     strings: Vec<String>,
+    /// Architecture stamped into the SMF header (defaults to the host arch so
+    /// `ModuleLoader` accepts bytecode modules written on any host).
+    arch: Arch,
 }
 
 impl SmfBytecodeWriter {
-    /// Create a new writer.
+    /// Create a new writer targeting the host architecture.
     pub fn new() -> Self {
         Self {
             functions: Vec::new(),
             strings: Vec::new(),
+            arch: Arch::from_target_arch(TargetArch::host()),
         }
+    }
+
+    /// Override the architecture stamped into the SMF header.
+    pub fn with_arch(mut self, arch: Arch) -> Self {
+        self.arch = arch;
+        self
     }
 
     /// Add a compiled function.
@@ -225,8 +237,8 @@ impl SmfBytecodeWriter {
             magic: *SMF_MAGIC,
             version_major: 1,
             version_minor: 1,
-            platform: 0,   // Any
-            arch: 0,       // x86_64
+            platform: 0, // Any
+            arch: self.arch as u8,
             flags: 0x0001, // SMF_FLAG_EXECUTABLE
             compression: 0,
             compression_level: 0,
@@ -413,5 +425,29 @@ mod tests {
 
         let data = writer.write_to_vec().expect("Write failed");
         assert!(!data.is_empty());
+    }
+
+    #[test]
+    fn test_write_stamps_host_arch_and_respects_with_arch() {
+        let writer = SmfBytecodeWriter::new();
+        let data = writer.write_to_vec().expect("Write failed");
+        let mut cursor = std::io::Cursor::new(&data);
+        let header = SmfHeader::read(&mut cursor).expect("Read header failed");
+        assert_eq!(header.arch, Arch::from_target_arch(TargetArch::host()) as u8);
+        assert!(header.is_compatible_arch(TargetArch::host()));
+
+        let aarch64_writer = SmfBytecodeWriter::new().with_arch(Arch::Aarch64);
+        let aarch64_data = aarch64_writer.write_to_vec().expect("Write failed");
+        let mut cursor = std::io::Cursor::new(&aarch64_data);
+        let aarch64_header = SmfHeader::read(&mut cursor).expect("Read header failed");
+        assert_eq!(aarch64_header.arch, Arch::Aarch64 as u8);
+        assert_eq!(aarch64_header.target_arch(), Some(TargetArch::Aarch64));
+
+        let riscv64_writer = SmfBytecodeWriter::new().with_arch(Arch::Riscv64);
+        let riscv64_data = riscv64_writer.write_to_vec().expect("Write failed");
+        let mut cursor = std::io::Cursor::new(&riscv64_data);
+        let riscv64_header = SmfHeader::read(&mut cursor).expect("Read header failed");
+        assert_eq!(riscv64_header.arch, Arch::Riscv64 as u8);
+        assert_eq!(riscv64_header.target_arch(), Some(TargetArch::Riscv64));
     }
 }

@@ -15,29 +15,25 @@ describe "Pure-Simple LLVM explicit unsigned float casts":
     it "converts an unsigned-valid F64 signed-boundary value to U32":
         step("Emit the real explicit F64 to U32 cast")
         val ir = numeric_cast_ir(MirConstValue.Float(2147483648.0), MirTypeKind.F64, MirTypeKind.U32)
-        expect(ir).to_contain(" = fptoui double ")
-        expect(ir).to_contain(" to i32")
+        expect(ir).to_contain(" = call i32 @llvm.fptoui.sat.i32.f64(double ")
         expect(ir.contains("fptosi")).to_equal(false)
 
     it "converts an unsigned-valid F64 signed-boundary value to U64":
         step("Emit the real explicit F64 to U64 cast")
         val ir = numeric_cast_ir(MirConstValue.Float(9223372036854775808.0), MirTypeKind.F64, MirTypeKind.U64)
-        expect(ir).to_contain(" = fptoui double ")
-        expect(ir).to_contain(" to i64")
+        expect(ir).to_contain(" = call i64 @llvm.fptoui.sat.i64.f64(double ")
         expect(ir.contains("fptosi")).to_equal(false)
 
     it "preserves the signed F64 to I32 conversion":
         step("Emit the signed I32 destination control")
         val ir = numeric_cast_ir(MirConstValue.Float(-3.75), MirTypeKind.F64, MirTypeKind.I32)
-        expect(ir).to_contain(" = fptosi double ")
-        expect(ir).to_contain(" to i32")
+        expect(ir).to_contain(" = call i32 @llvm.fptosi.sat.i32.f64(double ")
         expect(ir.contains("fptoui")).to_equal(false)
 
     it "preserves the signed F64 to I64 conversion":
         step("Emit the signed I64 destination control")
         val ir = numeric_cast_ir(MirConstValue.Float(-3.75), MirTypeKind.F64, MirTypeKind.I64)
-        expect(ir).to_contain(" = fptosi double ")
-        expect(ir).to_contain(" to i64")
+        expect(ir).to_contain(" = call i64 @llvm.fptosi.sat.i64.f64(double ")
         expect(ir.contains("fptoui")).to_equal(false)
 
     it "preserves the unsigned U32 to F64 conversion":
@@ -73,7 +69,7 @@ describe "Pure-Simple LLVM explicit unsigned float casts":
         translator.value_types["%source"] = "double"
         val result = translator.value_as_type_signed("%source", "i64", "i32", false, true)
         val ir = translator.builder.build()
-        expect(ir).to_contain(" = fptoui double %source to i32")
+        expect(ir).to_contain(" = call i32 @llvm.fptoui.sat.i32.f64(double %source)")
         expect(result.starts_with("%")).to_equal(true)
         expect(ir.contains("trunc i64")).to_equal(false)
 
@@ -86,4 +82,27 @@ describe "Pure-Simple LLVM explicit unsigned float casts":
         var signed_translator = MirToLlvm.create("test.llvm.cast_compatibility", CodegenTarget.X86_64, nil)
         val signed = signed_translator.value_as_type_signed("%source", "double", "i32", false)
         expect(signed.starts_with("%")).to_equal(true)
-        expect(signed_translator.builder.build()).to_contain(" = fptosi double %source to i32")
+        expect(signed_translator.builder.build()).to_contain(" = call i32 @llvm.fptosi.sat.i32.f64(double %source)")
+
+describe "Pure-Simple LLVM float casts at the edge of the target":
+    it "emits no conversion that is undefined outside the range, at any width":
+        step("Cast F64 and F32 to each integer width")
+        for (target, sign, width) in [
+            (MirTypeKind.I8, "s", "i8"), (MirTypeKind.I16, "s", "i16"),
+            (MirTypeKind.I32, "s", "i32"), (MirTypeKind.I64, "s", "i64"),
+            (MirTypeKind.U8, "u", "i8"), (MirTypeKind.U16, "u", "i16"),
+            (MirTypeKind.U32, "u", "i32"), (MirTypeKind.U64, "u", "i64")
+        ]:
+            val wide = numeric_cast_ir(MirConstValue.Float(300.7), MirTypeKind.F64, target)
+            expect(wide).to_contain(" = call {width} @llvm.fpto{sign}i.sat.{width}.f64(double ")
+            expect(wide.contains(" to {width}")).to_equal(false)
+            val narrow = numeric_cast_ir(MirConstValue.Float(300.5), MirTypeKind.F32, target)
+            expect(narrow).to_contain("@llvm.fpto{sign}i.sat.{width}.f32(float ")
+
+    it "declares the conversion with its exact signature":
+        step("Ask for the declaration of a used conversion")
+        val translator = MirToLlvm.create("test.llvm.float_cast_declaration", CodegenTarget.X86_64, nil)
+        val operand = MirOperand(kind: MirOperandKind.Const(MirConstValue.Float(300.7), MirType(kind: MirTypeKind.F64)))
+        translator.translate_cast_dispatch(LocalId(id: 0), operand, MirType(kind: MirTypeKind.U8))
+        expect(translator.unknown_func_decls.has("llvm.fptoui.sat.i8.f64")).to_equal(true)
+        expect(translator.external_declare_line("llvm.fptoui.sat.i8.f64")).to_equal("declare i8 @llvm.fptoui.sat.i8.f64(double) nounwind memory(none) willreturn")

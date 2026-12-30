@@ -1,21 +1,34 @@
-# Pooled and Resumable Byte-Range Transfer Coordinator (#786)
+# Pooled and Resumable Byte-Range Transfer Coordinator (#786 / #787)
 #
 # Provides origin-pinned connection pool accounting and crash-consistent
-# HTTP Range / Content-Range + ETag resumable spool transfers with exact
-# SHA-256 readback verification before publishing the final artifact.
+# HTTP Range / Content-Range + ETag resumable spool transfers with bounded
+# O(64 KiB) streaming SHA-256 readback verification (zero whole-archive RAM
+# buffering) before publishing the final artifact.
 
-use std.io_runtime.{file_exists, file_read, file_delete, dir_create_all}
+use std.io_runtime.{file_exists, file_read, file_delete, dir_create_all, getpid, time_now_unix_micros}
 use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{
+    directory_fsync,
     file_atomic_write,
     file_atomic_write_bytes_durable,
     file_fsync,
     file_is_regular_no_follow,
-    file_read_regular_no_follow_bounded_bytes
+    file_rename
 }
 use std.nogc_sync_mut.io.file.{FileHandle}
+use std.nogc_sync_mut.io.retained_file.{
+    RetainedFile,
+    retained_file_identity_unchanged,
+    retained_file_open,
+    retained_file_read_exact_at,
+    retained_file_sync
+}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.package.stream_archive.{read_file_exact_streaming}
+
+const RESUMABLE_SPOOL_STREAM_CHUNK_BYTES: i64 = 65536
+const RESUMABLE_SPOOL_MAX_BYTES: i64 = 536870912
 
 fn _append_chunk_durable(path: text, chunk: [u8]) -> bool:
     if not file_is_regular_no_follow(path):
@@ -29,6 +42,102 @@ fn _append_chunk_durable(path: text, chunk: [u8]) -> bool:
         case Err(_):
             false
 
+fn _parent_dir_of(path: text) -> text:
+    val slash = path.rfind("/")
+    if slash <= 0:
+        return ""
+    path.substring(0, slash)
+
+fn _retained_regular_size(path: text, max_open_bytes: u64) -> Result<i64, text>:
+    var rf: RetainedFile = retained_file_open(path, max_open_bytes, false)?
+    val observed = rf.size as i64
+    val closed = rf.close()
+    if not closed:
+        return Err("Failed to close retained spool size probe")
+    Ok(observed)
+
+fn _stream_copy_prefix_durable(source_path: text, dest_path: text, prefix_bytes: i64,
+        max_source_open_bytes: u64, expected_sha256: text) -> Result<(), text>:
+    """Copy exact prefix_bytes from source_path to dest_path in bounded 64 KiB chunks,
+    optionally enforcing expected_sha256 over the streamed prefix before atomic rename."""
+    if prefix_bytes < 0:
+        return Err("Negative spool prefix length")
+    var reader: RetainedFile = retained_file_open(source_path, max_source_open_bytes, false)?
+    if (reader.size as i64) < prefix_bytes:
+        val _c = reader.close()
+        return Err("Source spool shorter than requested prefix ({reader.size} < {prefix_bytes})")
+
+    val stage_path = dest_path + ".spool-stage-" + "{time_now_unix_micros()}" + "-" + "{getpid()}"
+    if file_exists(stage_path):
+        file_delete(stage_path)
+
+    var writer: RetainedFile = match retained_file_open(stage_path, prefix_bytes as u64, true):
+        case Ok(w): w
+        case Err(reason):
+            val _c = reader.close()
+            return Err("Failed to open private spool stage: " + reason)
+
+    var hasher = sha256_stream_v1_new()
+    var offset: i64 = 0
+    var failure = ""
+
+    while offset < prefix_bytes and failure == "":
+        val remaining = prefix_bytes - offset
+        val step = if remaining < RESUMABLE_SPOOL_STREAM_CHUNK_BYTES: remaining else: RESUMABLE_SPOOL_STREAM_CHUNK_BYTES
+        match retained_file_read_exact_at(reader, offset as u64, step):
+            case Err(reason):
+                failure = "Spool streaming read failed: " + reason
+            case Ok(chunk):
+                if (chunk.len() as i64) != step:
+                    failure = "Spool streaming short read"
+                elif not hasher.update(chunk):
+                    failure = "Spool streaming SHA-256 update failed"
+                else:
+                    match writer.write(chunk):
+                        case Ok(accepted):
+                            if not accepted:
+                                failure = "Spool stage write refused"
+                            else:
+                                offset = offset + step
+                        case Err(reason):
+                            failure = "Spool stage write failed: " + reason
+
+    if failure == "":
+        match retained_file_identity_unchanged(reader):
+            case Ok(unchanged):
+                if not unchanged:
+                    failure = "Spool file changed during streaming verification"
+            case Err(reason):
+                failure = "Spool identity recheck failed: " + reason
+
+    if failure == "" and expected_sha256 != "":
+        val actual_sha = hasher.finish_hex() ?? ""
+        if actual_sha != expected_sha256:
+            failure = "Spool SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
+
+    if failure == "" and not retained_file_sync(writer):
+        failure = "Failed to sync staged spool output"
+
+    val writer_closed = writer.close()
+    val reader_closed = reader.close()
+    if failure == "" and (not writer_closed or not reader_closed):
+        failure = "Failed to close retained spool handles"
+
+    if failure != "":
+        if file_exists(stage_path):
+            file_delete(stage_path)
+        return Err(failure)
+
+    if not file_rename(stage_path, dest_path):
+        if file_exists(stage_path):
+            file_delete(stage_path)
+        return Err("Failed to atomically publish verified spool output: {dest_path}")
+
+    val parent = _parent_dir_of(dest_path)
+    if parent != "" and dir_is_real_no_follow(parent):
+        val _synced = directory_fsync(parent)
+    Ok(())
+
 @allow(primitive_api) # reason: explicit connection, chunk, total-byte, and retry bounds
 pub struct TransferPoolConfig:
     max_connections: i64
@@ -41,7 +150,7 @@ impl TransferPoolConfig:
         TransferPoolConfig(
             max_connections: 4,
             max_chunk_bytes: 65536,
-            max_total_bytes: 536870912,
+            max_total_bytes: RESUMABLE_SPOOL_MAX_BYTES,
             max_retries: 3
         )
 
@@ -195,6 +304,16 @@ fn _valid_transfer_id(id: text) -> bool:
         i = i + 1
     true
 
+fn _has_ctl_or_nul(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 fn _parse_checkpoint_kv(content: text) -> Dict<text, text>:
     var kv: Dict<text, text> = {}
     for raw_line in content.split("\n"):
@@ -208,25 +327,27 @@ fn _parse_checkpoint_kv(content: text) -> Dict<text, text>:
             kv[k] = v
     kv
 
-@allow(primitive_api) # reason: durable spool transfer state tracks exact received byte offset
+@allow(primitive_api) # reason: durable spool transfer state tracks exact received byte offset on disk without buffering payload in RAM
 pub class ResumableSpoolTransfer:
     spool_dir: text
     transfer_id: text
     checkpoint_path: text
     part_path: text
     var checkpoint: ResumableTransferCheckpoint
-    var buffer: [u8]
+    var max_chunk_bytes_seen: i64
 
     @allow(primitive_api) # reason: explicit expected byte count for resumable spool transfer
     static fn begin_or_resume(spool_dir: text, transfer_id: text, origin: text,
             resource_path: text, expected_total_bytes: i64, expected_sha256: text,
             etag: text) -> Result<ResumableSpoolTransfer, text>:
-        """Start a new resumable transfer or resume from a verified durable checkpoint."""
+        """Start a new resumable transfer or resume from a verified durable checkpoint without loading partial bytes into RAM."""
         if not _valid_transfer_id(transfer_id):
             return Err("Invalid transfer_id: '{transfer_id}'")
         if origin == "" or not origin.starts_with("https://") or resource_path == "":
             return Err("Resumable transfer requires explicit https:// origin and resource_path")
-        if expected_total_bytes < 1 or expected_total_bytes > 536870912:
+        if _has_ctl_or_nul(origin) or _has_ctl_or_nul(resource_path) or _has_ctl_or_nul(etag):
+            return Err("Resumable transfer metadata must not contain control characters")
+        if expected_total_bytes < 1 or expected_total_bytes > RESUMABLE_SPOOL_MAX_BYTES:
             return Err("Invalid expected_total_bytes for resumable transfer")
         if not sha256_lower_hex_valid(expected_sha256):
             return Err("Resumable transfer requires a valid 64-hex lowercase expected_sha256")
@@ -240,6 +361,7 @@ pub class ResumableSpoolTransfer:
 
         val ckpt_path = spool_dir + "/" + transfer_id + ".resume.sdn"
         val ppath = spool_dir + "/" + transfer_id + ".part"
+        val open_ceiling = (expected_total_bytes + 16777216) as u64
 
         if file_exists(ckpt_path):
             if not file_is_regular_no_follow(ckpt_path):
@@ -256,23 +378,18 @@ pub class ResumableSpoolTransfer:
                 return Err("Resume checkpoint identity mismatch; refusing cross-resource or ETag-drifted resume")
             if saved_recv < 0 or saved_recv > expected_total_bytes:
                 return Err("Corrupt resume checkpoint bytes_received")
-            var existing_bytes: [u8] = []
             if saved_recv > 0:
                 if not file_exists(ppath) or not file_is_regular_no_follow(ppath):
                     return Err("Resume partial spool file missing or invalid")
-                existing_bytes = file_read_regular_no_follow_bounded_bytes(ppath, expected_total_bytes)?
-                if (existing_bytes.len() as i64) > saved_recv:
-                    # Torn tail from a crash after append but before checkpoint: trim to the checkpoint.
-                    var trimmed: [u8] = []
-                    var ti = 0
-                    while (ti as i64) < saved_recv:
-                        trimmed.push(existing_bytes[ti])
-                        ti = ti + 1
-                    if not file_atomic_write_bytes_durable(ppath, trimmed):
-                        return Err("Failed to trim resume partial spool to checkpoint length ({saved_recv})")
-                    existing_bytes = trimmed
-                if (existing_bytes.len() as i64) != saved_recv:
-                    return Err("Resume partial spool length ({existing_bytes.len()}) differs from checkpoint ({saved_recv})")
+                val observed_size = _retained_regular_size(ppath, open_ceiling)?
+                if observed_size > saved_recv:
+                    # Torn tail from a crash after append but before checkpoint: stream-trim in 64 KiB chunks.
+                    _stream_copy_prefix_durable(ppath, ppath, saved_recv, open_ceiling, "")?
+                elif observed_size < saved_recv:
+                    return Err("Resume partial spool length ({observed_size}) differs from checkpoint ({saved_recv})")
+            elif file_exists(ppath):
+                if not file_delete(ppath):
+                    return Err("Failed to remove torn zero-offset partial spool file")
             val ckpt = ResumableTransferCheckpoint(
                 origin: origin,
                 resource_path: resource_path,
@@ -287,7 +404,7 @@ pub class ResumableSpoolTransfer:
                 checkpoint_path: ckpt_path,
                 part_path: ppath,
                 checkpoint: ckpt,
-                buffer: existing_bytes
+                max_chunk_bytes_seen: 0
             ))
 
         val fresh = ResumableTransferCheckpoint(
@@ -304,7 +421,7 @@ pub class ResumableSpoolTransfer:
             checkpoint_path: ckpt_path,
             part_path: ppath,
             checkpoint: fresh,
-            buffer: []
+            max_chunk_bytes_seen: 0
         )
         inst._persist_checkpoint()?
         Ok(inst)
@@ -335,7 +452,7 @@ pub class ResumableSpoolTransfer:
 
     me accept_range_chunk(content_range_header: text, response_etag: text,
             chunk_bytes: [u8]) -> Result<i64, text>:
-        """Validate Content-Range + ETag continuity, append chunk durably, and update checkpoint."""
+        """Validate Content-Range + ETag continuity, append chunk durably without buffering prior chunks in RAM, and update checkpoint."""
         if response_etag != self.checkpoint.etag:
             return Err("ETag changed mid-transfer: expected '{self.checkpoint.etag}', got '{response_etag}'")
         val cr = parse_content_range(content_range_header)?
@@ -346,18 +463,23 @@ pub class ResumableSpoolTransfer:
         val expected_chunk_len = (cr.end_inclusive - cr.start) + 1
         if (chunk_bytes.len() as i64) != expected_chunk_len:
             return Err("Short or oversized range chunk: header spans {expected_chunk_len} bytes, got {chunk_bytes.len()}")
+        val prior_recv = self.checkpoint.bytes_received
+        val open_ceiling = (self.checkpoint.expected_total_bytes + 16777216) as u64
         # First chunk replaces any stale spool; later chunks append only their own bytes.
-        if self.buffer.len() == 0:
+        if prior_recv == 0:
             if not file_atomic_write_bytes_durable(self.part_path, chunk_bytes):
                 return Err("Failed to durably write partial spool file")
         elif not _append_chunk_durable(self.part_path, chunk_bytes):
-            # Drop any torn tail so a retry appends at the checkpointed offset.
-            if not file_atomic_write_bytes_durable(self.part_path, self.buffer):
-                return Err("Failed to durably append partial spool file and failed to roll back torn tail; transfer spool is unusable, discard and restart")
+            # Stream-trim any torn tail back to the checkpointed offset without reading the whole file into RAM.
+            if file_exists(self.part_path) and file_is_regular_no_follow(self.part_path):
+                match _stream_copy_prefix_durable(self.part_path, self.part_path, prior_recv, open_ceiling, ""):
+                    case Ok(_): ()
+                    case Err(_):
+                        return Err("Failed to durably append partial spool file and failed to roll back torn tail; transfer spool is unusable, discard and restart")
             return Err("Failed to durably append partial spool file")
-        for b in chunk_bytes:
-            self.buffer.push(b)
-        val new_recv = self.buffer.len() as i64
+        if expected_chunk_len > self.max_chunk_bytes_seen:
+            self.max_chunk_bytes_seen = expected_chunk_len
+        val new_recv = prior_recv + expected_chunk_len
         self.checkpoint = ResumableTransferCheckpoint(
             origin: self.checkpoint.origin,
             resource_path: self.checkpoint.resource_path,
@@ -373,25 +495,44 @@ pub class ResumableSpoolTransfer:
     fn is_complete() -> bool:
         self.checkpoint.bytes_received == self.checkpoint.expected_total_bytes
 
-    me finalize_verified(dest_path: text) -> Result<[u8], text>:
-        """Verify complete exact byte count and physical SHA-256 readback before publishing dest_path."""
+    @allow(primitive_api) # reason: bounded streaming telemetry reports the largest chunk observed in memory
+    fn max_chunk_observed() -> i64:
+        self.max_chunk_bytes_seen
+
+    @allow(primitive_api) # reason: returns exact verified byte count published to dest_path without allocating the full archive in RAM
+    me finalize_verified_to_path(dest_path: text) -> Result<i64, text>:
+        """Verify complete exact byte count and physical SHA-256 readback in 64 KiB chunks before publishing dest_path."""
         if not self.is_complete():
             return Err("Cannot finalize incomplete transfer: {self.checkpoint.bytes_received}/{self.checkpoint.expected_total_bytes} bytes")
-        val verified = read_file_exact_streaming(
+        val total = self.checkpoint.expected_total_bytes
+        val observed = _retained_regular_size(self.part_path, (total + 16777216) as u64)?
+        if observed != total:
+            return Err("Finalized spool byte length mismatch: expected {total}, observed {observed}")
+        _stream_copy_prefix_durable(
             self.part_path,
-            16384,
-            self.checkpoint.expected_total_bytes,
+            dest_path,
+            total,
+            total as u64,
             self.checkpoint.expected_sha256
         )?
-        if (verified.len() as i64) != self.checkpoint.expected_total_bytes:
-            return Err("Finalized spool byte length mismatch")
-        if not file_atomic_write_bytes_durable(dest_path, verified):
-            return Err("Failed to publish verified transfer output: {dest_path}")
         if file_exists(self.part_path):
             file_delete(self.part_path)
         if file_exists(self.checkpoint_path):
             file_delete(self.checkpoint_path)
-        Ok(verified)
+        Ok(total)
+
+    me finalize_verified(dest_path: text) -> Result<[u8], text>:
+        """Verify and publish dest_path via bounded 64 KiB streaming, then read back bounded bytes for callers expecting [u8]."""
+        val total = self.finalize_verified_to_path(dest_path)?
+        read_file_exact_streaming(dest_path, RESUMABLE_SPOOL_STREAM_CHUNK_BYTES, total, self.checkpoint.expected_sha256)
+
+    me abort_and_cleanup() -> Result<(), text>:
+        """Remove partial spool and checkpoint artifacts cleanly on cancelled transfer."""
+        if file_exists(self.part_path) and not file_delete(self.part_path):
+            return Err("Failed to delete aborted partial spool file")
+        if file_exists(self.checkpoint_path) and not file_delete(self.checkpoint_path):
+            return Err("Failed to delete aborted transfer checkpoint")
+        Ok(())
 
 export TransferPoolConfig, PooledConnectionLease, TransferConnectionPool
 export ContentRangeHeader, parse_content_range

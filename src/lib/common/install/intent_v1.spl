@@ -1,0 +1,699 @@
+# reason: Universal installer intent/plan/receipt contract exposes numeric sizes, schema versions, and validation predicates
+#![allow(primitive_api)]
+# Universal Installer Core Intent, Plan, and Receipt Contract (v1)
+#
+# Defines `InstallOperationKindV1`, `InstallScopeV1`, `InstallTargetKindV1`,
+# `ComponentRoleV1`, `InstallIntentV1`, `InstallPlanV1`, `InstallReceiptV1`,
+# `InstallErrorV1`, domain-separated SHA-256 plan digests, and strict SDN
+# encode/decode with validation rejecting empty/invalid IDs, path traversal,
+# control bytes, unknown schema fields, and stale/mismatched digests.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse}
+
+pub val INSTALL_CONTRACT_VERSION_V1 = "install.simple/v1"
+pub val INSTALL_DOMAIN_INTENT_V1 = "simple.install.intent.v1\n"
+pub val INSTALL_DOMAIN_PLAN_V1 = "simple.install.plan.v1\n"
+pub val INSTALL_DOMAIN_RECEIPT_V1 = "simple.install.receipt.v1\n"
+pub val INSTALL_MAX_ID_BYTES = 128
+pub val INSTALL_MAX_PATH_BYTES = 512
+pub val INSTALL_MAX_TEXT_BYTES = 4096
+
+pub enum InstallOperationKindV1:
+    Install
+    Upgrade
+    Repair
+    Remove
+    Rollback
+    Inspect
+
+pub enum InstallScopeV1:
+    Project
+    User
+    Machine
+    Image
+    Device
+
+pub enum InstallTargetKindV1:
+    HostTarget
+    DeviceTarget
+    FirmwareTarget
+
+pub enum ComponentRoleV1:
+    App
+    Library
+    Daemon
+    WebHost
+    WebComponent
+    Plugin
+    Runtime
+    Driver
+    Firmware
+
+pub enum InstallStatusV1:
+    Discovered
+    Resolved
+    Verified
+    Planned
+    Authorized
+    Staged
+    Committing
+    HealthCheck
+    Committed
+    Aborted
+    Recovering
+    RolledBack
+    NeedsOperator
+    PendingExternal
+
+pub enum RollbackClassV1:
+    ReversibleGeneration
+    ReversibleSnapshot
+    CompensatingOnly
+    Irreversible
+
+pub enum InstallErrorKindV1:
+    InvalidId
+    InvalidVersion
+    InvalidDigest
+    PathTraversal
+    ControlByte
+    StalePlan
+    DigestMismatch
+    SchemaError
+    ForeignOwnership
+    UnsupportedTarget
+    Denied
+    Conflict
+    IoFailure
+    IncompleteRecovery
+    IncompatibleAbi
+    RebootRequired
+    ExternalActionRequired
+
+pub struct InstallErrorV1:
+    kind: InstallErrorKindV1
+    field: text
+    message: text
+
+pub struct InstallTargetV1:
+    kind: InstallTargetKindV1
+    triple: text
+    abi: text
+    host_id: text
+
+pub struct InstallIntentV1:
+    operation_id: text
+    operation: InstallOperationKindV1
+    component_id: text
+    exact_version: text
+    target: InstallTargetV1
+    scope: InstallScopeV1
+    channel: text
+    config_ref: text
+    retention_policy: text
+    release_digest: text
+    relative_root: text
+    role: ComponentRoleV1
+
+pub struct InstallPlanV1:
+    intent_digest: text
+    release_digest: text
+    owner: text
+    platform: text
+    preconditions: [text]
+    ordered_steps: [text]
+    expected_effects: [text]
+    required_capabilities: [text]
+    plan_digest: text
+
+pub struct InstallReceiptV1:
+    operation_id: text
+    plan_digest: text
+    artifact_digests: [text]
+    owner: text
+    target_identity: text
+    previous_generation: text
+    active_generation: text
+    status: InstallStatusV1
+    owned_files: [text]
+    native_package_ids: [text]
+    service_ids: [text]
+    retained_data: [text]
+    health_evidence: [text]
+    rollback_class: RollbackClassV1
+
+pub fn install_error_v1(kind: InstallErrorKindV1, field: text, message: text) -> InstallErrorV1:
+    InstallErrorV1(kind: kind, field: field, message: message)
+
+pub fn install_error_kind_name_v1(kind: InstallErrorKindV1) -> text:
+    match kind:
+        case InstallErrorKindV1.InvalidId: "invalid_id"
+        case InstallErrorKindV1.InvalidVersion: "invalid_version"
+        case InstallErrorKindV1.InvalidDigest: "invalid_digest"
+        case InstallErrorKindV1.PathTraversal: "path_traversal"
+        case InstallErrorKindV1.ControlByte: "control_byte"
+        case InstallErrorKindV1.StalePlan: "stale_plan"
+        case InstallErrorKindV1.DigestMismatch: "digest_mismatch"
+        case InstallErrorKindV1.SchemaError: "schema_error"
+        case InstallErrorKindV1.ForeignOwnership: "foreign_ownership"
+        case InstallErrorKindV1.UnsupportedTarget: "unsupported_target"
+        case InstallErrorKindV1.Denied: "denied"
+        case InstallErrorKindV1.Conflict: "conflict"
+        case InstallErrorKindV1.IoFailure: "io_failure"
+        case InstallErrorKindV1.IncompleteRecovery: "incomplete_recovery"
+        case InstallErrorKindV1.IncompatibleAbi: "incompatible_abi"
+        case InstallErrorKindV1.RebootRequired: "reboot_required"
+        case InstallErrorKindV1.ExternalActionRequired: "external_action_required"
+
+pub fn install_operation_name_v1(op: InstallOperationKindV1) -> text:
+    match op:
+        case InstallOperationKindV1.Install: "install"
+        case InstallOperationKindV1.Upgrade: "upgrade"
+        case InstallOperationKindV1.Repair: "repair"
+        case InstallOperationKindV1.Remove: "remove"
+        case InstallOperationKindV1.Rollback: "rollback"
+        case InstallOperationKindV1.Inspect: "inspect"
+
+pub fn install_operation_parse_v1(raw: text) -> Result<InstallOperationKindV1, InstallErrorV1>:
+    match raw:
+        case "install": Ok(InstallOperationKindV1.Install)
+        case "upgrade": Ok(InstallOperationKindV1.Upgrade)
+        case "repair": Ok(InstallOperationKindV1.Repair)
+        case "remove": Ok(InstallOperationKindV1.Remove)
+        case "rollback": Ok(InstallOperationKindV1.Rollback)
+        case "inspect": Ok(InstallOperationKindV1.Inspect)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "operation", "unknown operation: " + raw))
+
+pub fn install_scope_name_v1(scope: InstallScopeV1) -> text:
+    match scope:
+        case InstallScopeV1.Project: "project"
+        case InstallScopeV1.User: "user"
+        case InstallScopeV1.Machine: "machine"
+        case InstallScopeV1.Image: "image"
+        case InstallScopeV1.Device: "device"
+
+pub fn install_scope_parse_v1(raw: text) -> Result<InstallScopeV1, InstallErrorV1>:
+    match raw:
+        case "project": Ok(InstallScopeV1.Project)
+        case "user": Ok(InstallScopeV1.User)
+        case "machine": Ok(InstallScopeV1.Machine)
+        case "image": Ok(InstallScopeV1.Image)
+        case "device": Ok(InstallScopeV1.Device)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "scope", "unknown scope: " + raw))
+
+pub fn install_target_kind_name_v1(kind: InstallTargetKindV1) -> text:
+    match kind:
+        case InstallTargetKindV1.HostTarget: "host"
+        case InstallTargetKindV1.DeviceTarget: "device"
+        case InstallTargetKindV1.FirmwareTarget: "firmware"
+
+pub fn install_target_kind_parse_v1(raw: text) -> Result<InstallTargetKindV1, InstallErrorV1>:
+    match raw:
+        case "host": Ok(InstallTargetKindV1.HostTarget)
+        case "device": Ok(InstallTargetKindV1.DeviceTarget)
+        case "firmware": Ok(InstallTargetKindV1.FirmwareTarget)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "target_kind", "unknown target kind: " + raw))
+
+pub fn component_role_name_v1(role: ComponentRoleV1) -> text:
+    match role:
+        case ComponentRoleV1.App: "app"
+        case ComponentRoleV1.Library: "library"
+        case ComponentRoleV1.Daemon: "daemon"
+        case ComponentRoleV1.WebHost: "web_host"
+        case ComponentRoleV1.WebComponent: "web_component"
+        case ComponentRoleV1.Plugin: "plugin"
+        case ComponentRoleV1.Runtime: "runtime"
+        case ComponentRoleV1.Driver: "driver"
+        case ComponentRoleV1.Firmware: "firmware"
+
+pub fn component_role_parse_v1(raw: text) -> Result<ComponentRoleV1, InstallErrorV1>:
+    match raw:
+        case "app": Ok(ComponentRoleV1.App)
+        case "library": Ok(ComponentRoleV1.Library)
+        case "daemon": Ok(ComponentRoleV1.Daemon)
+        case "web_host": Ok(ComponentRoleV1.WebHost)
+        case "web_component": Ok(ComponentRoleV1.WebComponent)
+        case "plugin": Ok(ComponentRoleV1.Plugin)
+        case "runtime": Ok(ComponentRoleV1.Runtime)
+        case "driver": Ok(ComponentRoleV1.Driver)
+        case "firmware": Ok(ComponentRoleV1.Firmware)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "role", "unknown component role: " + raw))
+
+pub fn install_status_name_v1(status: InstallStatusV1) -> text:
+    match status:
+        case InstallStatusV1.Discovered: "discovered"
+        case InstallStatusV1.Resolved: "resolved"
+        case InstallStatusV1.Verified: "verified"
+        case InstallStatusV1.Planned: "planned"
+        case InstallStatusV1.Authorized: "authorized"
+        case InstallStatusV1.Staged: "staged"
+        case InstallStatusV1.Committing: "committing"
+        case InstallStatusV1.HealthCheck: "health_check"
+        case InstallStatusV1.Committed: "committed"
+        case InstallStatusV1.Aborted: "aborted"
+        case InstallStatusV1.Recovering: "recovering"
+        case InstallStatusV1.RolledBack: "rolled_back"
+        case InstallStatusV1.NeedsOperator: "needs_operator"
+        case InstallStatusV1.PendingExternal: "pending_external"
+
+pub fn install_status_parse_v1(raw: text) -> Result<InstallStatusV1, InstallErrorV1>:
+    match raw:
+        case "discovered": Ok(InstallStatusV1.Discovered)
+        case "resolved": Ok(InstallStatusV1.Resolved)
+        case "verified": Ok(InstallStatusV1.Verified)
+        case "planned": Ok(InstallStatusV1.Planned)
+        case "authorized": Ok(InstallStatusV1.Authorized)
+        case "staged": Ok(InstallStatusV1.Staged)
+        case "committing": Ok(InstallStatusV1.Committing)
+        case "health_check": Ok(InstallStatusV1.HealthCheck)
+        case "committed": Ok(InstallStatusV1.Committed)
+        case "aborted": Ok(InstallStatusV1.Aborted)
+        case "recovering": Ok(InstallStatusV1.Recovering)
+        case "rolled_back": Ok(InstallStatusV1.RolledBack)
+        case "needs_operator": Ok(InstallStatusV1.NeedsOperator)
+        case "pending_external": Ok(InstallStatusV1.PendingExternal)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "status", "unknown status: " + raw))
+
+pub fn rollback_class_name_v1(cls: RollbackClassV1) -> text:
+    match cls:
+        case RollbackClassV1.ReversibleGeneration: "reversible_generation"
+        case RollbackClassV1.ReversibleSnapshot: "reversible_snapshot"
+        case RollbackClassV1.CompensatingOnly: "compensating_only"
+        case RollbackClassV1.Irreversible: "irreversible"
+
+pub fn rollback_class_parse_v1(raw: text) -> Result<RollbackClassV1, InstallErrorV1>:
+    match raw:
+        case "reversible_generation": Ok(RollbackClassV1.ReversibleGeneration)
+        case "reversible_snapshot": Ok(RollbackClassV1.ReversibleSnapshot)
+        case "compensating_only": Ok(RollbackClassV1.CompensatingOnly)
+        case "irreversible": Ok(RollbackClassV1.Irreversible)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "rollback_class", "unknown rollback class: " + raw))
+
+# --- Shared Strict Validators ---
+
+pub fn install_has_control_bytes_v1(raw: text) -> bool:
+    val n = raw.byte_len()
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+pub fn install_validate_text_no_ctrl_v1(raw: text, field: text, max_len: i64) -> Result<text, InstallErrorV1>:
+    if raw.byte_len() > max_len:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, field, "text exceeds max length"))
+    if install_has_control_bytes_v1(raw):
+        return Err(install_error_v1(InstallErrorKindV1.ControlByte, field, "control byte rejected"))
+    Ok(raw)
+
+pub fn install_validate_id_v1(raw: text, field: text) -> Result<text, InstallErrorV1>:
+    val n = raw.byte_len()
+    if n == 0:
+        return Err(install_error_v1(InstallErrorKindV1.InvalidId, field, "identifier must not be empty"))
+    if n > INSTALL_MAX_ID_BYTES:
+        return Err(install_error_v1(InstallErrorKindV1.InvalidId, field, "identifier exceeds 128 bytes"))
+    if install_has_control_bytes_v1(raw):
+        return Err(install_error_v1(InstallErrorKindV1.ControlByte, field, "control byte in identifier"))
+    val first = raw.byte_at(0)
+    if first == 45 or first == 46:
+        return Err(install_error_v1(InstallErrorKindV1.InvalidId, field, "identifier cannot start with '-' or '.'"))
+    if raw.contains(".."):
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, field, "identifier must not contain '..'"))
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46 or b == 64
+        if not ok:
+            return Err(install_error_v1(InstallErrorKindV1.InvalidId, field, "invalid character in identifier"))
+        i = i + 1
+    Ok(raw)
+
+pub fn install_validate_relative_path_v1(raw: text, field: text) -> Result<text, InstallErrorV1>:
+    val n = raw.byte_len()
+    if n == 0:
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, field, "relative path must not be empty"))
+    if n > INSTALL_MAX_PATH_BYTES:
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, field, "relative path exceeds 512 bytes"))
+    if install_has_control_bytes_v1(raw):
+        return Err(install_error_v1(InstallErrorKindV1.ControlByte, field, "control byte in path"))
+    if raw.starts_with("/"):
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, field, "leading '/' forbidden in relative path"))
+    if raw.contains("\\"):
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, field, "backslash forbidden in relative path"))
+    if raw.contains(":"):
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, field, "':' forbidden in relative path"))
+    if raw.contains("//"):
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, field, "empty segment '//' forbidden in relative path"))
+    val parts = raw.split("/")
+    for seg in parts:
+        if seg == "" or seg == "." or seg == "..":
+            return Err(install_error_v1(InstallErrorKindV1.PathTraversal, field, "traversal or empty segment in relative path"))
+    Ok(raw)
+
+pub fn install_validate_sha256_hex_v1(raw: text, field: text) -> Result<text, InstallErrorV1>:
+    val n = raw.byte_len()
+    if n != 64:
+        return Err(install_error_v1(InstallErrorKindV1.InvalidDigest, field, "SHA-256 digest must be 64 lowercase hex chars"))
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        val ok = (b >= 48 and b <= 57) or (b >= 97 and b <= 102)
+        if not ok:
+            return Err(install_error_v1(InstallErrorKindV1.InvalidDigest, field, "SHA-256 digest must be lowercase hex"))
+        i = i + 1
+    Ok(raw)
+
+pub fn install_validate_target_v1(target: InstallTargetV1) -> Result<bool, InstallErrorV1>:
+    install_validate_id_v1(target.triple, "target.triple")?
+    install_validate_id_v1(target.abi, "target.abi")?
+    install_validate_id_v1(target.host_id, "target.host_id")?
+    Ok(true)
+
+pub fn install_validate_intent_v1(intent: InstallIntentV1) -> Result<bool, InstallErrorV1>:
+    install_validate_id_v1(intent.operation_id, "operation_id")?
+    install_validate_id_v1(intent.component_id, "component_id")?
+    install_validate_id_v1(intent.exact_version, "exact_version")?
+    install_validate_target_v1(intent.target)?
+    install_validate_id_v1(intent.channel, "channel")?
+    install_validate_text_no_ctrl_v1(intent.config_ref, "config_ref", INSTALL_MAX_PATH_BYTES)?
+    if intent.config_ref != "":
+        install_validate_relative_path_v1(intent.config_ref, "config_ref")?
+    install_validate_id_v1(intent.retention_policy, "retention_policy")?
+    install_validate_sha256_hex_v1(intent.release_digest, "release_digest")?
+    if intent.relative_root != "":
+        install_validate_relative_path_v1(intent.relative_root, "relative_root")?
+    Ok(true)
+
+pub fn install_validate_string_list_v1(items: [text], field: text, require_rel_path: bool) -> Result<bool, InstallErrorV1>:
+    for item in items:
+        if require_rel_path:
+            install_validate_relative_path_v1(item, field)?
+        else:
+            install_validate_text_no_ctrl_v1(item, field, INSTALL_MAX_TEXT_BYTES)?
+    Ok(true)
+
+# --- Canonical SDN Builders ---
+
+fn _sdn_str_array(items: [text]) -> SdnValue:
+    var out: [SdnValue] = []
+    for item in items:
+        out.push(SdnValue.String(item))
+    SdnValue.Array(out)
+
+fn _intent_to_dict(intent: InstallIntentV1) -> Dict<text, SdnValue>:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["operation_id"] = SdnValue.String(intent.operation_id)
+    d["operation"] = SdnValue.String(install_operation_name_v1(intent.operation))
+    d["component_id"] = SdnValue.String(intent.component_id)
+    d["exact_version"] = SdnValue.String(intent.exact_version)
+    d["target_kind"] = SdnValue.String(install_target_kind_name_v1(intent.target.kind))
+    d["target_triple"] = SdnValue.String(intent.target.triple)
+    d["target_abi"] = SdnValue.String(intent.target.abi)
+    d["target_host_id"] = SdnValue.String(intent.target.host_id)
+    d["scope"] = SdnValue.String(install_scope_name_v1(intent.scope))
+    d["channel"] = SdnValue.String(intent.channel)
+    d["config_ref"] = SdnValue.String(intent.config_ref)
+    d["retention_policy"] = SdnValue.String(intent.retention_policy)
+    d["release_digest"] = SdnValue.String(intent.release_digest)
+    d["relative_root"] = SdnValue.String(intent.relative_root)
+    d["role"] = SdnValue.String(component_role_name_v1(intent.role))
+    d
+
+fn _plan_body_dict(plan: InstallPlanV1) -> Dict<text, SdnValue>:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["intent_digest"] = SdnValue.String(plan.intent_digest)
+    d["release_digest"] = SdnValue.String(plan.release_digest)
+    d["owner"] = SdnValue.String(plan.owner)
+    d["platform"] = SdnValue.String(plan.platform)
+    d["preconditions"] = _sdn_str_array(plan.preconditions)
+    d["ordered_steps"] = _sdn_str_array(plan.ordered_steps)
+    d["expected_effects"] = _sdn_str_array(plan.expected_effects)
+    d["required_capabilities"] = _sdn_str_array(plan.required_capabilities)
+    d
+
+fn _receipt_to_dict(receipt: InstallReceiptV1) -> Dict<text, SdnValue>:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["operation_id"] = SdnValue.String(receipt.operation_id)
+    d["plan_digest"] = SdnValue.String(receipt.plan_digest)
+    d["artifact_digests"] = _sdn_str_array(receipt.artifact_digests)
+    d["owner"] = SdnValue.String(receipt.owner)
+    d["target_identity"] = SdnValue.String(receipt.target_identity)
+    d["previous_generation"] = SdnValue.String(receipt.previous_generation)
+    d["active_generation"] = SdnValue.String(receipt.active_generation)
+    d["status"] = SdnValue.String(install_status_name_v1(receipt.status))
+    d["owned_files"] = _sdn_str_array(receipt.owned_files)
+    d["native_package_ids"] = _sdn_str_array(receipt.native_package_ids)
+    d["service_ids"] = _sdn_str_array(receipt.service_ids)
+    d["retained_data"] = _sdn_str_array(receipt.retained_data)
+    d["health_evidence"] = _sdn_str_array(receipt.health_evidence)
+    d["rollback_class"] = SdnValue.String(rollback_class_name_v1(receipt.rollback_class))
+    d
+
+# --- Domain-Separated Digests ---
+
+pub fn install_intent_digest_v1(intent: InstallIntentV1) -> text:
+    val canon = sdn_encode_canonical(SdnValue.Dict(_intent_to_dict(intent)))
+    sha256_text(INSTALL_DOMAIN_INTENT_V1 + canon)
+
+pub fn install_plan_compute_digest_v1(plan: InstallPlanV1) -> text:
+    val canon = sdn_encode_canonical(SdnValue.Dict(_plan_body_dict(plan)))
+    sha256_text(INSTALL_DOMAIN_PLAN_V1 + canon)
+
+pub fn install_receipt_digest_v1(receipt: InstallReceiptV1) -> text:
+    val canon = sdn_encode_canonical(SdnValue.Dict(_receipt_to_dict(receipt)))
+    sha256_text(INSTALL_DOMAIN_RECEIPT_V1 + canon)
+
+pub fn install_build_plan_v1(
+    intent: InstallIntentV1,
+    owner: text,
+    preconditions: [text],
+    ordered_steps: [text],
+    expected_effects: [text],
+    required_capabilities: [text]
+) -> Result<InstallPlanV1, InstallErrorV1>:
+    install_validate_intent_v1(intent)?
+    install_validate_id_v1(owner, "owner")?
+    install_validate_string_list_v1(preconditions, "preconditions", false)?
+    install_validate_string_list_v1(ordered_steps, "ordered_steps", false)?
+    install_validate_string_list_v1(expected_effects, "expected_effects", false)?
+    install_validate_string_list_v1(required_capabilities, "required_capabilities", false)?
+    val i_digest = install_intent_digest_v1(intent)
+    val draft = InstallPlanV1(
+        intent_digest: i_digest,
+        release_digest: intent.release_digest,
+        owner: owner,
+        platform: intent.target.triple,
+        preconditions: preconditions,
+        ordered_steps: ordered_steps,
+        expected_effects: expected_effects,
+        required_capabilities: required_capabilities,
+        plan_digest: ""
+    )
+    val p_digest = install_plan_compute_digest_v1(draft)
+    Ok(InstallPlanV1(
+        intent_digest: draft.intent_digest,
+        release_digest: draft.release_digest,
+        owner: draft.owner,
+        platform: draft.platform,
+        preconditions: draft.preconditions,
+        ordered_steps: draft.ordered_steps,
+        expected_effects: draft.expected_effects,
+        required_capabilities: draft.required_capabilities,
+        plan_digest: p_digest
+    ))
+
+pub fn install_verify_plan_digest_v1(plan: InstallPlanV1, expected_digest: text) -> Result<bool, InstallErrorV1>:
+    install_validate_sha256_hex_v1(expected_digest, "expected_plan_digest")?
+    val computed = install_plan_compute_digest_v1(plan)
+    if plan.plan_digest != computed:
+        return Err(install_error_v1(InstallErrorKindV1.DigestMismatch, "plan_digest", "plan digest does not match computed body digest"))
+    if expected_digest != computed:
+        return Err(install_error_v1(InstallErrorKindV1.StalePlan, "plan_digest", "plan digest does not match expected approval digest"))
+    Ok(true)
+
+# --- Strict SDN Decode Helpers (reusable across install contracts) ---
+
+pub fn install_sdn_parse_dict_v1(source: text, allowed_keys: [text]) -> Result<Dict<text, SdnValue>, InstallErrorV1>:
+    if install_has_control_bytes_v1(source.replace("\n", "").replace("\r", "").replace("\t", "")):
+        return Err(install_error_v1(InstallErrorKindV1.ControlByte, "sdn", "control byte in SDN input"))
+    val parsed = parse(source)
+    match parsed:
+        case Err(msg):
+            return Err(install_error_v1(InstallErrorKindV1.SchemaError, "sdn", "SDN parse failed: " + msg))
+        case Ok(value):
+            match value:
+                case SdnValue.Dict(fields):
+                    for k in fields.keys():
+                        var known = false
+                        for ak in allowed_keys:
+                            if k == ak:
+                                known = true
+                        if not known:
+                            return Err(install_error_v1(InstallErrorKindV1.SchemaError, k, "unknown field in strict SDN document"))
+                    return Ok(fields)
+                case _:
+                    return Err(install_error_v1(InstallErrorKindV1.SchemaError, "sdn", "expected top-level SDN dict"))
+
+pub fn install_sdn_req_text_v1(fields: Dict<text, SdnValue>, key: text) -> Result<text, InstallErrorV1>:
+    if not fields.contains_key(key):
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, key, "missing required text field"))
+    match fields[key]:
+        case SdnValue.String(s):
+            install_validate_text_no_ctrl_v1(s, key, INSTALL_MAX_TEXT_BYTES)
+        case _:
+            Err(install_error_v1(InstallErrorKindV1.SchemaError, key, "expected text field"))
+
+pub fn install_sdn_req_bool_v1(fields: Dict<text, SdnValue>, key: text) -> Result<bool, InstallErrorV1>:
+    if not fields.contains_key(key):
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, key, "missing required bool field"))
+    match fields[key]:
+        case SdnValue.Bool(b): Ok(b)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, key, "expected bool field"))
+
+pub fn install_sdn_req_i64_v1(fields: Dict<text, SdnValue>, key: text) -> Result<i64, InstallErrorV1>:
+    if not fields.contains_key(key):
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, key, "missing required int field"))
+    match fields[key]:
+        case SdnValue.Int(v): Ok(v)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, key, "expected int field"))
+
+pub fn install_sdn_req_text_list_v1(fields: Dict<text, SdnValue>, key: text) -> Result<[text], InstallErrorV1>:
+    if not fields.contains_key(key):
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, key, "missing required text list field"))
+    match fields[key]:
+        case SdnValue.Array(items):
+            var out: [text] = []
+            for item in items:
+                match item:
+                    case SdnValue.String(s):
+                        val clean = install_validate_text_no_ctrl_v1(s, key, INSTALL_MAX_TEXT_BYTES)?
+                        out.push(clean)
+                    case _:
+                        return Err(install_error_v1(InstallErrorKindV1.SchemaError, key, "expected string element in list"))
+            return Ok(out)
+        case _:
+            Err(install_error_v1(InstallErrorKindV1.SchemaError, key, "expected array field"))
+
+# --- Public SDN Encoders / Decoders ---
+
+pub fn install_encode_intent_sdn_v1(intent: InstallIntentV1) -> text:
+    sdn_encode_canonical(SdnValue.Dict(_intent_to_dict(intent))) + "\n"
+
+pub fn install_decode_intent_sdn_v1(source: text) -> Result<InstallIntentV1, InstallErrorV1>:
+    val allowed = [
+        "api_version", "operation_id", "operation", "component_id",
+        "exact_version", "target_kind", "target_triple", "target_abi",
+        "target_host_id", "scope", "channel", "config_ref",
+        "retention_policy", "release_digest", "relative_root", "role"
+    ]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version: " + api_ver))
+    val op = install_operation_parse_v1(install_sdn_req_text_v1(fields, "operation")?)?
+    val t_kind = install_target_kind_parse_v1(install_sdn_req_text_v1(fields, "target_kind")?)?
+    val scope = install_scope_parse_v1(install_sdn_req_text_v1(fields, "scope")?)?
+    val role = component_role_parse_v1(install_sdn_req_text_v1(fields, "role")?)?
+    val intent = InstallIntentV1(
+        operation_id: install_sdn_req_text_v1(fields, "operation_id")?,
+        operation: op,
+        component_id: install_sdn_req_text_v1(fields, "component_id")?,
+        exact_version: install_sdn_req_text_v1(fields, "exact_version")?,
+        target: InstallTargetV1(
+            kind: t_kind,
+            triple: install_sdn_req_text_v1(fields, "target_triple")?,
+            abi: install_sdn_req_text_v1(fields, "target_abi")?,
+            host_id: install_sdn_req_text_v1(fields, "target_host_id")?
+        ),
+        scope: scope,
+        channel: install_sdn_req_text_v1(fields, "channel")?,
+        config_ref: install_sdn_req_text_v1(fields, "config_ref")?,
+        retention_policy: install_sdn_req_text_v1(fields, "retention_policy")?,
+        release_digest: install_sdn_req_text_v1(fields, "release_digest")?,
+        relative_root: install_sdn_req_text_v1(fields, "relative_root")?,
+        role: role
+    )
+    install_validate_intent_v1(intent)?
+    Ok(intent)
+
+pub fn install_encode_plan_sdn_v1(plan: InstallPlanV1) -> text:
+    var d = _plan_body_dict(plan)
+    d["plan_digest"] = SdnValue.String(plan.plan_digest)
+    sdn_encode_canonical(SdnValue.Dict(d)) + "\n"
+
+pub fn install_decode_plan_sdn_v1(source: text) -> Result<InstallPlanV1, InstallErrorV1>:
+    val allowed = [
+        "api_version", "intent_digest", "release_digest", "owner", "platform",
+        "preconditions", "ordered_steps", "expected_effects",
+        "required_capabilities", "plan_digest"
+    ]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version: " + api_ver))
+    val plan = InstallPlanV1(
+        intent_digest: install_sdn_req_text_v1(fields, "intent_digest")?,
+        release_digest: install_sdn_req_text_v1(fields, "release_digest")?,
+        owner: install_sdn_req_text_v1(fields, "owner")?,
+        platform: install_sdn_req_text_v1(fields, "platform")?,
+        preconditions: install_sdn_req_text_list_v1(fields, "preconditions")?,
+        ordered_steps: install_sdn_req_text_list_v1(fields, "ordered_steps")?,
+        expected_effects: install_sdn_req_text_list_v1(fields, "expected_effects")?,
+        required_capabilities: install_sdn_req_text_list_v1(fields, "required_capabilities")?,
+        plan_digest: install_sdn_req_text_v1(fields, "plan_digest")?
+    )
+    install_validate_sha256_hex_v1(plan.intent_digest, "intent_digest")?
+    install_validate_sha256_hex_v1(plan.release_digest, "release_digest")?
+    install_validate_id_v1(plan.owner, "owner")?
+    install_validate_id_v1(plan.platform, "platform")?
+    install_verify_plan_digest_v1(plan, plan.plan_digest)?
+    Ok(plan)
+
+pub fn install_encode_receipt_sdn_v1(receipt: InstallReceiptV1) -> text:
+    sdn_encode_canonical(SdnValue.Dict(_receipt_to_dict(receipt))) + "\n"
+
+pub fn install_decode_receipt_sdn_v1(source: text) -> Result<InstallReceiptV1, InstallErrorV1>:
+    val allowed = [
+        "api_version", "operation_id", "plan_digest", "artifact_digests",
+        "owner", "target_identity", "previous_generation", "active_generation",
+        "status", "owned_files", "native_package_ids", "service_ids",
+        "retained_data", "health_evidence", "rollback_class"
+    ]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version: " + api_ver))
+    val status = install_status_parse_v1(install_sdn_req_text_v1(fields, "status")?)?
+    val rb_cls = rollback_class_parse_v1(install_sdn_req_text_v1(fields, "rollback_class")?)?
+    val receipt = InstallReceiptV1(
+        operation_id: install_sdn_req_text_v1(fields, "operation_id")?,
+        plan_digest: install_sdn_req_text_v1(fields, "plan_digest")?,
+        artifact_digests: install_sdn_req_text_list_v1(fields, "artifact_digests")?,
+        owner: install_sdn_req_text_v1(fields, "owner")?,
+        target_identity: install_sdn_req_text_v1(fields, "target_identity")?,
+        previous_generation: install_sdn_req_text_v1(fields, "previous_generation")?,
+        active_generation: install_sdn_req_text_v1(fields, "active_generation")?,
+        status: status,
+        owned_files: install_sdn_req_text_list_v1(fields, "owned_files")?,
+        native_package_ids: install_sdn_req_text_list_v1(fields, "native_package_ids")?,
+        service_ids: install_sdn_req_text_list_v1(fields, "service_ids")?,
+        retained_data: install_sdn_req_text_list_v1(fields, "retained_data")?,
+        health_evidence: install_sdn_req_text_list_v1(fields, "health_evidence")?,
+        rollback_class: rb_cls
+    )
+    install_validate_id_v1(receipt.operation_id, "operation_id")?
+    install_validate_sha256_hex_v1(receipt.plan_digest, "plan_digest")?
+    install_validate_id_v1(receipt.owner, "owner")?
+    install_validate_id_v1(receipt.target_identity, "target_identity")?
+    for ad in receipt.artifact_digests:
+        install_validate_sha256_hex_v1(ad, "artifact_digests")?
+    install_validate_string_list_v1(receipt.owned_files, "owned_files", true)?
+    Ok(receipt)

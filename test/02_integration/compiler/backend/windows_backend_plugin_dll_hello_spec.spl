@@ -1,0 +1,57 @@
+# @platform: windows
+# Acceptance for bug windows_production_dynamic_backend_provider_incomplete_2026-10-05
+# (TODO 1292): the production LLVM and Cranelift provider DLLs must be built on
+# Windows and a hello program must compile and run through EACH DLL, not through
+# the in-process fallback backend.
+# Needs WINDOWS_BACKEND_PLUGIN_COMPILER (a latest-source Windows MSVC Stage 4
+# simple.exe) and WINDOWS_BACKEND_PLUGIN_RC_DIR (the --out directory of
+# `sh scripts/release/native-platform-rc.shs --platform windows-x86_64-msvc
+# --compiler <compiler> --out <dir> --backends llvm,cranelift --skip-bin --verify`).
+# Without them the example is BLOCKED (counted, never a pass).
+# @cover src/runtime/runtime_backend_plugin.c
+# @cover scripts/release/native-platform-rc.shs
+use std.spec.*
+use std.spec.step
+use std.env.env_get
+use std.process.run
+use std.io_runtime.{file_read}
+use app.io.mod.{cwd, secure_temp_dir, dir_remove_all, file_exists}
+
+val HELLO = "test/fixtures/repro/rel100_c21f_b/hello.spl"
+val TRIPLE = "x86_64-pc-windows-msvc"
+
+fn _plugin_args(backend: text, dll: text, out: text) -> [text]:
+    var args: [text] = ["native-build", HELLO, "--backend", backend]
+    if backend == "cranelift":
+        args.push("--runtime-bundle")
+        args.push("core-c-bootstrap")
+    args.push("--backend-plugin")
+    args.push(dll)
+    args.push("-o")
+    args.push(out)
+    args
+
+describe "Windows production backend provider DLLs":
+    it "builds both provider DLLs and builds and runs hello through each":
+        val compiler = env_get("WINDOWS_BACKEND_PLUGIN_COMPILER")
+        val rc_dir = env_get("WINDOWS_BACKEND_PLUGIN_RC_DIR")
+        if compiler == "" or rc_dir == "":
+            pending("BLOCKED: WINDOWS_BACKEND_PLUGIN_COMPILER / WINDOWS_BACKEND_PLUGIN_RC_DIR are unset; run scripts/release/native-platform-rc.shs --backends llvm,cranelift --verify first")
+        else:
+            step("Check native-platform-rc recorded both providers as built")
+            val status = file_read(rc_dir + "/lib/STATUS")
+            expect(status).to_contain("backend_llvm=ok")
+            expect(status).to_contain("backend_cranelift=ok")
+            val root = secure_temp_dir(cwd(), "win-backend-plugin-hello").unwrap()
+            for backend in ["llvm", "cranelift"]:
+                step("Build and run hello through the {backend} provider DLL")
+                val dll = rc_dir + "/lib/libbackend_{backend}-{TRIPLE}-v1.dll"
+                expect(file_exists(dll)).to_be(true)
+                val exe = root + "/hello_{backend}.exe"
+                val built = run(compiler, _plugin_args(backend, dll, exe))
+                expect(built.exit_code).to_equal(0)
+                expect(file_exists(exe)).to_be(true)
+                val ran = run(exe, [])
+                expect(ran.exit_code).to_equal(0)
+                expect(ran.stdout).to_contain("hello native")
+            dir_remove_all(root)

@@ -1,6 +1,6 @@
 # Gen2 Stateful Frontend Needs an Architectural Retirement Producer Contract
 
-Status: wait-verify
+**Status:** OPEN (2026-12-23): the contract and its specs exist, but no emitter code uses it. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
 
 ## Observation
 

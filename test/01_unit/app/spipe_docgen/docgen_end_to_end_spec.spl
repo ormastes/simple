@@ -43,8 +43,13 @@ use app.spipe_docgen.spipe_docgen.generator.{generate_feature_doc}
 use app.spipe_docgen.spipe_docgen.main.{run_spipe_docgen}
 use app.spipe_docgen.manual_main.{generate_plain_manual}
 
+use std.nogc_sync_mut.platform.{is_windows}
+use std.nogc_sync_mut.sffi.env.{env_cwd_raw}
 use std.io_runtime.{dir_create_all}
+use std.io_runtime.{dir_exists}
+use std.io_runtime.{dir_remove_all}
 use std.io_runtime.{file_exists}
+use std.io_runtime.{file_write}
 use std.io_runtime.{read_file_text}
 
 describe "spipe-docgen generates a page for a real committed spec":
@@ -107,6 +112,41 @@ describe "spipe-docgen generates a page for a real committed spec":
         expect(index).to_contain("| Scenarios | Doc Score |")
         expect(index).to_contain("01_unit/app/spipe_docgen/spec_kw_line_spec.md")
 
+    it "preserves a nested test directory for each checkout-local path spelling":
+        # @req: REQ-APP-SPIPEDOCGEN-001
+        val source = "test/01_unit/app/test/aggregate_task_options_spec.spl"
+        val root = env_cwd_raw().replace("\\", "/")
+        val prefix = if root.ends_with("/"): root else: root + "/"
+        val absolute = prefix + source
+        var spellings = [source, "./" + source, absolute, prefix + "./" + source]
+        if is_windows():
+            spellings.push(absolute.replace("/", "\\"))
+        val published = "01_unit/app/test/aggregate_task_options_spec.md"
+        var variant = 0
+        for spelling in spellings:
+            val out_dir = ".build/spipe_docgen_nested_path_{variant}"
+            expect(run_spipe_docgen([spelling, "--output", out_dir])).to_equal(0)
+            val page = read_file_text(out_dir + "/" + published)
+            expect(page).to_contain("aggregate requested jobs")
+            expect(read_file_text(out_dir + "/INDEX.md")).to_contain("](" + published + ")")
+            variant = variant + 1
+
+    it "keeps a title with an inline-code pipe in one index link":
+        # @req: REQ-APP-SPIPEDOCGEN-001
+        step("Generate the index and manual for the committed aspect-decl spec")
+        val source = "test/01_unit/compiler/aop/aspect_decl_section_v1_spec.spl"
+        val out_dir = ".build/spipe_docgen_index_pipe_spec"
+        val relative_manual = "01_unit/compiler/aop/aspect_decl_section_v1_spec.md"
+        expect(file_exists(source)).to_equal(true)
+        expect(run_spipe_docgen([source, "--output", out_dir])).to_equal(0)
+        val index = read_file_text(out_dir + "/INDEX.md")
+        val index_title = "`aspect-decl\\|`: the advice declarations a module publishes in its TLDR"
+        expect(index).to_contain("| [{index_title}]({relative_manual}) |")
+        val manual = out_dir + "/" + relative_manual
+        expect(file_exists(manual)).to_equal(true)
+        expect(read_file_text(manual)).to_contain(
+            "# `aspect-decl|`: the advice declarations a module publishes in its TLDR")
+
     it "fails when an explicitly requested index cannot be written":
         # @req: REQ-APP-SPIPEDOCGEN-001
         step("Block the index file and compare indexed and index-free generation")
@@ -115,3 +155,51 @@ describe "spipe-docgen generates a page for a real committed spec":
         dir_create_all(out_dir + "/INDEX.md")
         expect(run_spipe_docgen([source, "--output", out_dir, "--no-index"])).to_equal(0)
         expect(run_spipe_docgen([source, "--output", out_dir])).to_equal(1)
+
+    it "refuses an input that collides with INDEX.md unless --no-index is passed":
+        # @req: REQ-APP-SPIPEDOCGEN-001
+        val fix_dir = ".build/spipe_docgen_index_collision_in/test"
+        val blocked_out = ".build/spipe_docgen_index_collision_blocked_out"
+        val allowed_out = ".build/spipe_docgen_index_collision_allowed_out"
+        if dir_exists(blocked_out):
+            dir_remove_all(blocked_out)
+        if dir_exists(allowed_out):
+            dir_remove_all(allowed_out)
+        dir_create_all(fix_dir)
+        val index_spec = fix_dir + "/INDEX.spl"
+        file_write(index_spec, "describe \"index collision\":\n    it \"checks collision\":\n        expect(1 + 1).to_equal(2)\n")
+        # Negative control: with index generation enabled, refuse before creating output_dir or writing INDEX.md
+        expect(run_spipe_docgen([index_spec, "--output", blocked_out])).to_equal(1)
+        expect(dir_exists(blocked_out)).to_equal(false)
+        expect(file_exists(blocked_out + "/INDEX.md")).to_equal(false)
+        # Positive control: --no-index allows publishing INDEX.md directly
+        expect(run_spipe_docgen([index_spec, "--output", allowed_out, "--no-index"])).to_equal(0)
+        expect(file_exists(allowed_out + "/INDEX.md")).to_equal(true)
+        expect(read_file_text(allowed_out + "/INDEX.md")).to_contain("# INDEX Specification")
+
+    it "refuses distinct inputs that normalize to the same output path":
+        # @req: REQ-APP-SPIPEDOCGEN-001
+        val out_dir = ".build/spipe_docgen_dup_dest_out"
+        val distinct_out = ".build/spipe_docgen_distinct_out"
+        if dir_exists(out_dir):
+            dir_remove_all(out_dir)
+        if dir_exists(distinct_out):
+            dir_remove_all(distinct_out)
+        val dir_a = ".build/spipe_docgen_dup_a/test"
+        val dir_b = ".build/spipe_docgen_dup_b/test"
+        dir_create_all(dir_a)
+        dir_create_all(dir_b)
+        val spec_a = dir_a + "/same_spec.spl"
+        val spec_b = dir_b + "/same_spec.spl"
+        val spec_c = dir_b + "/other_spec.spl"
+        file_write(spec_a, "describe \"dup a\":\n    it \"a\":\n        expect(1 + 1).to_equal(2)\n")
+        file_write(spec_b, "describe \"dup b\":\n    it \"b\":\n        expect(1 + 1).to_equal(2)\n")
+        file_write(spec_c, "describe \"other\":\n    it \"c\":\n        expect(1 + 1).to_equal(2)\n")
+        # Negative control: two distinct inputs normalizing to same_spec.md refuse before creating output_dir or writing
+        expect(run_spipe_docgen([spec_a, spec_b, "--output", out_dir, "--no-index"])).to_equal(1)
+        expect(dir_exists(out_dir)).to_equal(false)
+        expect(file_exists(out_dir + "/same_spec.md")).to_equal(false)
+        # Positive control: distinct destinations succeed
+        expect(run_spipe_docgen([spec_a, spec_c, "--output", distinct_out, "--no-index"])).to_equal(0)
+        expect(file_exists(distinct_out + "/same_spec.md")).to_equal(true)
+        expect(file_exists(distinct_out + "/other_spec.md")).to_equal(true)

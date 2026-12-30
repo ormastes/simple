@@ -39,6 +39,14 @@ use compiler.mir.mir_types.{MirSignature, MirType, MirTypeKind}
 
 fn text_arg_indices(func_name: text) -> [i64]?:
     match func_name:
+        # Privilege-dropping spawn (runtime_privdrop_v1.c): path, argument,
+        # environment entry, cgroup leaf and user name cross as (ptr, len).
+        case "rt_privspawn_new_v1" | "rt_privcred_from_user_v1":
+            return Some([0])
+        case "rt_privspawn_arg_v1" | "rt_privspawn_env_v1" | "rt_value_format_string":
+            return Some([1])
+        case "rt_privspawn_join_procs_v1":
+            return Some([2])
         # Linux process-owner C boundary: arrays and scalar limits remain
         # single operands; each semantic text contributes pointer + length.
         case "rt_linux_group_available_capacity_v1":
@@ -167,17 +175,17 @@ fn text_arg_indices(func_name: text) -> [i64]?:
         # runtime_native.c rt_host_dynlib_*, runtime_cache_host_authority_v1.c,
         # runtime_process{,_owned}.c pin owners. Unlisted, the pointer bridge
         # passed one word and every later argument shifted by one register.
-        case "rt_shared_parse_cell_read_v1" | "rt_host_dynlib_open" | "rt_cache_host_open_root_v1" | "rt_process_observation_v4_pin_cwd_value" | "rt_process_pin_executable_owned_value":
+        case "rt_shared_parse_cell_read_v1" | "rt_cache_daemon_route_v1" | "rt_cache_daemon_serve_v1" | "rt_counterpart_probe_abi" | "rt_host_dynlib_open" | "rt_cache_host_open_root_v1" | "rt_process_observation_v4_pin_cwd_value" | "rt_process_pin_executable_owned_value":
             return Some([0])
         case "rt_host_dynlib_symbol" | "rt_cache_host_open_read_v1" | "rt_cache_host_open_child_v1" | "rt_cache_host_open_cas_kind_v1" | "rt_cache_host_open_cas_shard_v1" | "rt_cache_host_open_cas_leaf_v1" | "rt_cache_host_publish_noreplace_v1" | "rt_cache_host_publish_retained_noreplace_v2":
             return Some([1])
-        case "rt_cache_host_open_pinned_cas_v1":
+        case "rt_cache_host_open_pinned_cas_v1" | "rt_counterpart_invoke":
             return Some([1, 2])
         case "rt_cache_host_quarantine_v1":
             return Some([2])
         case "rt_dir_create" | "rt_dir_create_all" | "rt_dir_remove":
             return Some([0])
-        case "rt_file_find":
+        case "rt_file_find" | "rt_counterpart_open":
             return Some([0, 1])
         case "rt_driver_submit_open":
             return Some([1])
@@ -330,12 +338,13 @@ fn boxed_text_arg_indices(func_name: text) -> [i64]?:
         # entrypoints consume tagged text handles, never borrowed C strings.
         # Keep byte extents (including NUL) and the TCP address owner intact.
         case "rt_text_to_bytes" | "rt_io_tcp_bind": return Some([0])
-        case "rt_io_tcp_write_text": return Some([1])
+        case "rt_io_tcp_write_text" | "rt_pty_write": return Some([1])
         # Every other socket-address owner decodes the same tagged handle
         # (runtime_native.c rt_extract_cstr). Unlisted, the default bridge
         # handed rt_io_tcp_connect a bare char* and the Windows Stage 2
         # loadgen failed every connect in 0 us before creating a socket.
-        case "rt_io_tcp_connect" | "rt_io_tcp_connect_timeout" | "rt_io_udp_bind": return Some([0])
+        case "rt_io_tcp_connect" | "rt_io_tcp_connect_start" | "rt_io_tcp_connect_timeout" | "rt_io_udp_bind": return Some([0])
+        case "rt_dns_lookup_start": return Some([0])
         case "rt_io_tcp_bind_fd" | "rt_io_udp_connect" | "rt_io_udp_join_multicast" | "rt_io_udp_leave_multicast": return Some([1])
         case "rt_io_udp_send_to": return Some([2])
         # Atomic writers decode both operands as owned RuntimeValue text.
@@ -464,10 +473,11 @@ fn tagged_text_value_arg_is_identity(func_name: text) -> bool:
         case "rt_string_free" | "rt_heap_ref_wellformed": true
         case _: false
 
-# Externs whose `[u8]` argument(s) are lowered to their raw contiguous byte
-# buffer pointer (`rt_array_data_ptr`) before backend call emission. These
-# C/Rust runtime owners take `uint8_t*` / `const uint8_t*` paired with a
-# caller-supplied length word rather than a `SplArray*` / tagged handle.
+# Externs whose `[u8]` argument(s) are lowered to their packed contiguous byte
+# buffer pointer (`rt_array_bytes_basis_ptr`, returning 0 for unpacked arrays)
+# before backend call emission. These C/Rust runtime owners take `uint8_t*` /
+# `const uint8_t*` paired with a caller-supplied length word rather than a
+# `SplArray*` / tagged handle and fail closed on NULL.
 fn byte_array_data_ptr_arg_indices(func_name: text) -> [i64]?:
     match func_name:
         case "rt_cache_host_pread_receipt_v1" | "rt_cache_host_write_temp_v1":

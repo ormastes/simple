@@ -1,0 +1,191 @@
+# Real frontend -> HIR -> MIR -> LLVM regression for native slice forms
+# (bug: doc/08_tracking/bug/db/native_slice_forms_refused_2026-12-26.sdn),
+# plus compiled runtime assertions for Stage 2 proof.
+# @req REQ-SSPEC-COMPILER
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn slice_form_artifacts(source: text, target: text) -> (text, text):
+    val filename = "native_slice_forms_" + target + ".spl"
+    val module = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var serialized = ""
+    for error in hir_lowering.errors:
+        serialized = serialized + "HIR_ERROR:" + error.message + "\n"
+    for error in lowering.errors:
+        serialized = serialized + "MIR_ERROR:" + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with("." + target):
+            serialized = serialized + serialize_mir_function(function)
+    if hir_lowering.errors.len() != 0 or lowering.errors.len() != 0:
+        return (serialized, "")
+    var translator = MirToLlvm.create(filename, CodegenTarget.X86_64, nil)
+    (serialized, translator.translate_module(mir))
+
+fn count_hits(haystack: text, needle: text) -> i64:
+    haystack.split(needle).len() - 1
+
+describe "native slice forms MIR and LLVM lowering":
+    it "lowers methods on slices of inferred lists":
+        val len_art = slice_form_artifacts(
+            "fn pick() -> i64:\n    val n = [3, 1, 2, 5]\n    n[1..3].len()\n", "pick")
+        expect(len_art.0.contains("HIR_ERROR:")).to_equal(false)
+        expect(len_art.0.contains("MIR_ERROR:")).to_equal(false)
+        expect(len_art.0).to_contain("\"rt_slice\"")
+        expect(len_art.0).to_contain("rt_array_len")
+        expect(len_art.1).to_contain("call i64 @rt_slice(i64 ")
+        val empty_art = slice_form_artifacts(
+            "fn pick() -> bool:\n    val n = [3, 1, 2, 5]\n    n[2..2].is_empty()\n", "pick")
+        expect(empty_art.0.contains("HIR_ERROR:")).to_equal(false)
+        expect(empty_art.0.contains("MIR_ERROR:")).to_equal(false)
+        expect(empty_art.0).to_contain("\"rt_slice\"")
+
+    it "lowers inclusive range slices on inferred and typed lists and text":
+        val inferred = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n = [3, 1, 2, 5]\n    n[1..=2]\n", "pick")
+        val typed = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n: [i64] = [3, 1, 2, 5]\n    n[1..=2]\n", "pick")
+        val open_start = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n = [3, 1, 2, 5]\n    n[0..=2]\n", "pick")
+        val neg_end = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n = [3, 1, 2, 5]\n    n[1..=-1]\n", "pick")
+        val text_incl = slice_form_artifacts(
+            "fn pick(s: text) -> text:\n    s[1..=2]\n", "pick")
+        val text_open = slice_form_artifacts(
+            "fn pick(s: text) -> text:\n    s[0..=1]\n", "pick")
+        val text_neg = slice_form_artifacts(
+            "fn pick(s: text) -> text:\n    s[1..=-1]\n", "pick")
+        val text_len = slice_form_artifacts(
+            "fn pick(s: text) -> i64:\n    s[1..=2].len()\n", "pick")
+        for art in [inferred, typed, open_start, neg_end, text_incl, text_open, text_neg, text_len]:
+            expect(art.0.contains("HIR_ERROR:")).to_equal(false)
+            expect(art.0.contains("MIR_ERROR:")).to_equal(false)
+            expect(art.0).to_contain("\"rt_slice\"")
+            expect(art.0).to_contain("slice_incl_max")
+            expect(art.1).to_contain("call i64 @rt_slice(i64 ")
+        expect(text_incl.0.contains("rt_slice_text_bytes")).to_equal(false)
+
+    it "rejects non-integer inclusive bounds":
+        val bad_bound = slice_form_artifacts(
+            "fn pick(xs: [i64]) -> [i64]:\n    xs[1..=\"bad\"]\n", "pick")
+        expect(bad_bound.0).to_contain("MIR_ERROR:array slice bound must be an integer")
+        expect(bad_bound.0.contains("\"rt_slice\"")).to_equal(false)
+
+    it "lowers .sum() on typed inferred float byte and empty slices":
+        val typed_sum = slice_form_artifacts(
+            "fn pick() -> i64:\n    val n: [i64] = [3, 1, 2, 5]\n    n[1..].sum()\n", "pick")
+        val inferred_sum = slice_form_artifacts(
+            "fn pick() -> i64:\n    val n = [3, 1, 2, 5]\n    n[1..].sum()\n", "pick")
+        val empty_sum = slice_form_artifacts(
+            "fn pick() -> i64:\n    val n = [3, 1, 2, 5]\n    n[2..2].sum()\n", "pick")
+        val f64_sum = slice_form_artifacts(
+            "fn pick() -> f64:\n    val f: [f64] = [1.5, 2.5, 3.0]\n    f[0..2].sum()\n", "pick")
+        val u8_sum = slice_form_artifacts(
+            "fn pick() -> i64:\n    val b: [u8] = [1u8, 255u8]\n    b[0..2].sum()\n", "pick")
+        for art in [typed_sum, inferred_sum, empty_sum, f64_sum, u8_sum]:
+            expect(art.0.contains("HIR_ERROR:")).to_equal(false)
+            expect(art.0.contains("MIR_ERROR:")).to_equal(false)
+            expect(art.0).to_contain("\"rt_slice\"")
+            expect(art.0).to_contain("sum_cond")
+            expect(art.1).to_contain("call i64 @rt_slice(i64 ")
+        val text_sum = slice_form_artifacts(
+            "fn pick(xs: [text]) -> i64:\n    xs[0..1].sum()\n", "pick")
+        expect(text_sum.0).to_contain("unsupported in stage2: array.sum()")
+
+    it "lowers .skip() on typed inferred empty out-of-range negative and unsigned slices":
+        val typed_skip = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n: [i64] = [3, 1, 2, 5]\n    n[0..4].skip(1)\n", "pick")
+        val inferred_skip = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n = [3, 1, 2, 5]\n    n[0..4].skip(1)\n", "pick")
+        val empty_skip = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n = [3, 1, 2, 5]\n    n[2..2].skip(1)\n", "pick")
+        val over_skip = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n = [3, 1, 2, 5]\n    n[0..4].skip(99)\n", "pick")
+        val neg_skip = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n = [3, 1, 2, 5]\n    n[0..4].skip(-2)\n", "pick")
+        for art in [typed_skip, inferred_skip, empty_skip, over_skip, neg_skip]:
+            expect(art.0.contains("HIR_ERROR:")).to_equal(false)
+            expect(art.0.contains("MIR_ERROR:")).to_equal(false)
+            expect(count_hits(art.0, "\"rt_slice\"")).to_equal(2)
+            expect(art.0).to_contain("array_skip_signed_clamp")
+            expect(art.1).to_contain("call i64 @rt_slice(i64 ")
+        val unsigned_skip = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n: [i64] = [3, 1, 2, 5]\n    n[0..4].skip(1u8)\n", "pick")
+        expect(unsigned_skip.0.contains("HIR_ERROR:")).to_equal(false)
+        expect(unsigned_skip.0.contains("MIR_ERROR:")).to_equal(false)
+        expect(unsigned_skip.0).to_contain("array_skip_unsigned_clamp")
+        val bad_skip = slice_form_artifacts(
+            "fn pick() -> [i64]:\n    val n: [i64] = [3, 1, 2, 5]\n    n[0..4].skip(\"bad\")\n", "pick")
+        expect(bad_skip.0).to_contain("MIR_ERROR:array skip count must be an integer")
+
+    it "lowers the complete slice_forms_refused repro cleanly to LLVM IR":
+        val repro = "fn main():\n" +
+            "    val n = [3, 1, 2, 5]\n" +
+            "    print n[1..3].len()\n" +
+            "    print n[1..=2]\n" +
+            "    print n[1..].sum()\n" +
+            "    print n[0..4].skip(1)\n"
+        val art = slice_form_artifacts(repro, "main")
+        expect(art.0.contains("HIR_ERROR:")).to_equal(false)
+        expect(art.0.contains("MIR_ERROR:")).to_equal(false)
+        expect(art.1).to_contain("call i64 @rt_slice(i64 ")
+
+    it "refuses slice assignment cleanly instead of emitting invalid LLVM IR":
+        val typed = slice_form_artifacts(
+            "fn pick():\n    var m: [i64] = [1, 2, 3, 4]\n    m[0..2] = [8, 9]\n", "pick")
+        val inferred = slice_form_artifacts(
+            "fn pick():\n    var m = [1, 2, 3, 4]\n    m[0..2] = [8, 9]\n", "pick")
+        val inclusive = slice_form_artifacts(
+            "fn pick():\n    var m: [i64] = [1, 2, 3, 4]\n    m[1..=2] = [8, 9]\n", "pick")
+        val compound = slice_form_artifacts(
+            "fn pick():\n    var m: [i64] = [1, 2, 3, 4]\n    m[0..2] += [8, 9]\n", "pick")
+        val text_assign = slice_form_artifacts(
+            "fn pick():\n    var s = \"abcd\"\n    s[0..2] = \"xy\"\n", "pick")
+        for art in [typed, inferred, inclusive, compound, text_assign]:
+            expect(art.0).to_contain("MIR_ERROR:unsupported slice assignment")
+            expect(art.0.contains("rt_array_set")).to_equal(false)
+            expect(art.1).to_equal("")
+
+describe "native slice forms runtime values", tag: ["only-compiled"]:
+    it "matches interpreter results for all four forms and edge cases":
+        val n = [3, 1, 2, 5]
+        val nt: [i64] = [3, 1, 2, 5]
+        expect(n[1..3].len()).to_equal(2)
+        expect(n[1..=2]).to_equal([1, 2])
+        expect(nt[1..=2]).to_equal([1, 2])
+        # Open-start `..=2` / `..=1` is tracked separately in
+        # selfhosted_slice_without_start_refused_and_silent_in_text_2026-12-26.
+        expect(n[0..=2]).to_equal([3, 1, 2])
+        expect(n[1..=-1]).to_equal([1, 2, 5])
+        expect(n[2..=1].len()).to_equal(0)
+        expect("abcd"[1..=2]).to_equal("bc")
+        expect("abcd"[0..=1]).to_equal("ab")
+        expect("abcd"[1..=-1]).to_equal("bcd")
+        expect("a😀b"[1..=1]).to_equal("😀")
+        expect(n[1..].sum()).to_equal(8)
+        expect(nt[1..].sum()).to_equal(8)
+        expect(n[2..2].sum()).to_equal(0)
+        val f: [f64] = [1.5, 2.25, 4.0]
+        expect(f[0..2].sum()).to_equal(3.75)
+        val b: [u8] = [1u8, 255u8]
+        expect(b[0..2].sum()).to_equal(256)
+        expect(n[0..4].skip(1)).to_equal([1, 2, 5])
+        expect(nt[0..4].skip(1)).to_equal([1, 2, 5])
+        expect(n[0..4].skip(0)).to_equal([3, 1, 2, 5])
+        expect(n[0..4].skip(-2)).to_equal([3, 1, 2, 5])
+        expect(n[0..4].skip(99).len()).to_equal(0)
+        expect(n[2..2].skip(1).len()).to_equal(0)

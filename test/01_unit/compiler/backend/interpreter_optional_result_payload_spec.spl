@@ -1,0 +1,221 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/env.spl
+"""Decision 34 on the self-hosted HIR interpreter: `Ok(p)` / `Err(p)` /
+`Result.Ok(p)` / `Result.Err(p)` with an optional `p: T?` in a `Result<T, E>`
+slot opens `p` for every plain payload type across all places, stops when `p`
+is absent, and preserves non-plain payloads (`Result<T?, E>`, `Result<(), E>`).
+
+Bug: interp_optional_payload_of_result_keeps_option_2026-12-25
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+struct ResultCase:
+    name: text
+    body: text
+    shown: text
+
+val PRELUDE = """struct R:
+    x: i64
+class K:
+    n: i64
+enum E:
+    A(i64)
+    B
+struct G:
+    var r: Result<i64, text>
+struct GE:
+    r: Result<E, text>
+struct S2:
+    r: Result<i64, text>
+    x: i64?
+struct S2B:
+    x: i64?
+    r: Result<i64, text>
+fn yes(b: bool) -> text:
+    if b: "1" else: "0"
+fn take2(r: Result<i64, text>, x: i64?) -> i64: r.unwrap()
+fn take2b(x: i64?, r: Result<i64, text>) -> i64: r.unwrap()
+fn ok_if_nil_neq(a: [i64]) -> Result<i64, text>:
+    if nil != a.last(): Ok(None) else: Ok(1)
+fn ok_if_nil_eq(a: [i64]) -> Result<i64, text>:
+    if nil == a.last(): Ok(None) else: Ok(1)
+fn ok_tuple_after_last(a: [i64]) -> Result<i64, text>:
+    (a.last(), Ok(None)).1
+fn ret_some_ok_last(xs: [i64]) -> Result<i64, text>?:
+    return Some(Ok(xs.last()))
+fn ret_ok_ok_last(xs: [i64]) -> Result<Result<i64, text>, text>:
+    return Ok(Ok(xs.last()))
+fn gen_list<T>(p: T?) -> [Result<T, text>]:
+    val xs: [Result<T, text>] = [Ok(p)]
+    xs
+fn gen_dict<T>(p: T?) -> Dict<text, Result<T, text>>:
+    val d: Dict<text, Result<T, text>> = {"k": Ok(p)}
+    d
+fn ok_i64(p: i64?) -> Result<i64, text>: Ok(p)
+fn ok_i64_ret(p: i64?) -> Result<i64, text>:
+    return Ok(p)
+fn rok_i64(p: i64?) -> Result<i64, text>: Result.Ok(p)
+fn err_i64(p: i64?) -> Result<text, i64>: Err(p)
+fn rerr_i64(p: i64?) -> Result<text, i64>:
+    return Result.Err(p)
+fn ok_f64(p: f64?) -> Result<f64, text>: Ok(p)
+fn ok_bool(p: bool?) -> Result<bool, text>: Ok(p)
+fn ok_u8(p: u8?) -> Result<u8, text>: Ok(p)
+fn ok_text(p: text?) -> Result<text, text>: Ok(p)
+fn ok_struct(p: R?) -> Result<R, text>: Ok(p)
+fn ok_class(p: K?) -> Result<K, text>: Ok(p)
+fn ok_enum(p: E?) -> Result<E, text>: Ok(p)
+fn ok_list(p: [i64]?) -> Result<[i64], text>: Ok(p)
+fn ok_dict(p: Dict<text, i64>?) -> Result<Dict<text, i64>, text>: Ok(p)
+fn ok_tuple(p: (i64, text)?) -> Result<(i64, text), text>: Ok(p)
+fn opened_i64(r: Result<i64, text>) -> i64: r.unwrap()
+fn opened_enum(r: Result<E, text>) -> i64:
+    match r.unwrap():
+        case E.A(n): n
+        case E.B: 0
+fn ok_last(xs: [i64]) -> Result<i64, text>: Ok(xs.last())
+fn ok_last_ret(xs: [i64]) -> Result<i64, text>:
+    return Ok(xs.last())
+fn ok_last_opt_elem(xs: [i64?]) -> Result<i64, text>: Ok(xs.last())
+fn ok_dict_get(d: Dict<text, text>, k: text) -> Result<text, text>: Ok(d.get(k))
+fn keep_opt(p: i64?) -> Result<i64?, text>: Ok(p)
+fn keep_opt_last(xs: [i64]) -> Result<i64?, text>: Ok(xs.last())
+fn keep_unit() -> Result<(), text>: Ok(())
+fn opt_res_some(p: i64?) -> Result<i64, text>?: Some(Ok(p))
+fn opt_res_bare(p: i64?) -> Result<i64, text>?: Ok(p)
+fn opt_res_keep(p: i64?) -> Result<i64?, text>?: Some(Ok(p))
+fn nested_ok(p: i64?) -> Result<Result<i64, text>, text>: Ok(Ok(p))
+fn generic_ok<T>(p: T?) -> Result<T, text>: Ok(p)
+fn no_stale_accessor(xs: [i64]) -> Result<i64, text>:
+    if xs.last().is_none():
+        return Ok(None)
+    Ok(1)
+"""
+
+fn run_case(c: ResultCase) -> text:
+    val src = PRELUDE + "fn main() -> text:\n" + c.body + "\n"
+    var lowering = HirLowering.with_filename("result_opt_payload.spl")
+    val hir = lowering.lower_module(parse_full_frontend(src, "result_opt_payload.spl", "result_opt_payload", Logger(level: 0)))
+    if lowering.errors.len() > 0:
+        return c.name + ": hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): c.name + ": " + s
+        case Ok(_): c.name + ": no text"
+        case Err(e): c.name + ": error: " + e.message
+
+fn run_all(cases: [ResultCase]) -> [text]: cases.map(\c: run_case(c))
+fn expected_all(cases: [ResultCase]) -> [text]: cases.map(\c: c.name + ": " + c.shown)
+
+val PRESENT_TYPES: [ResultCase] = [
+    ResultCase(name: "i64 ok/ret/rok/err/rerr", body: "    val q: i64? = Some(3)\n    val z: i64? = Some(0)\n    \"\{ok_i64(q).unwrap()\} \{ok_i64(z).unwrap()\} \{ok_i64_ret(q).unwrap()\} \{rok_i64(q).unwrap()\} \{err_i64(q).unwrap_err()\} \{rerr_i64(q).unwrap_err()\}\"", shown: "3 0 3 3 3 3"),
+    ResultCase(name: "f64", body: "    val q: f64? = Some(2.5)\n    \"\{ok_f64(q).unwrap()\}\"", shown: "2.5"),
+    ResultCase(name: "bool", body: "    val q: bool? = Some(false)\n    \"\{ok_bool(q).unwrap()\}\"", shown: "false"),
+    ResultCase(name: "u8", body: "    val q: u8? = Some(200u8)\n    \"\{ok_u8(q).unwrap()\}\"", shown: "200"),
+    ResultCase(name: "text", body: "    val q: text? = Some(\"ab\")\n    ok_text(q).unwrap()", shown: "ab"),
+    ResultCase(name: "struct", body: "    \"\{ok_struct(Some(R(x: 4))).unwrap().x\}\"", shown: "4"),
+    ResultCase(name: "class", body: "    \"\{ok_class(Some(K(n: 5))).unwrap().n\}\"", shown: "5"),
+    ResultCase(name: "enum match on unwrap", body: "    val r1 = ok_enum(Some(E.A(9)))\n    val r2 = ok_enum(Some(E.B))\n    val a = match r1.unwrap():\n        case E.A(n): n\n        case E.B: -1\n    val b = match r2.unwrap():\n        case E.A(n): n\n        case E.B: 7\n    \"\{a\} \{b\}\"", shown: "9 7"),
+    ResultCase(name: "list", body: "    \"\{ok_list(Some([1, 2])).unwrap().len()\}\"", shown: "2"),
+    ResultCase(name: "dict", body: "    \"\{ok_dict(Some(\{\"a\": 6\})).unwrap()[\"a\"]\}\"", shown: "6"),
+    ResultCase(name: "tuple", body: "    val t = ok_tuple(Some((8, \"t\"))).unwrap()\n    \"\{t.0\} \{t.1\}\"", shown: "8 t"),
+    ResultCase(name: "accessors present", body: "    val d: Dict<text, text> = \{\"a\": \"x\"\}\n    \"\{ok_last([1, 3]).unwrap()\} \{ok_last_ret([2, 4]).unwrap()\} \{ok_dict_get(d, \"a\").unwrap()\}\"", shown: "3 4 x"),
+    ResultCase(name: "generic return", body: "    val q: i64? = Some(11)\n    \"\{generic_ok(q).unwrap()\}\"", shown: "11")
+]
+
+val PRESENT_PLACES: [ResultCase] = [
+    ResultCase(name: "val binding", body: "    val p: E? = Some(E.A(4))\n    val r: Result<E, text> = Ok(p)\n    val out = match r.unwrap():\n        case E.A(n): n\n        case E.B: 0\n    \"\{out\}\"", shown: "4"),
+    ResultCase(name: "struct field init", body: "    val p: E? = Some(E.A(5))\n    val g = GE(r: Ok(p))\n    val out = match g.r.unwrap():\n        case E.A(n): n\n        case E.B: 0\n    \"\{out\}\"", shown: "5"),
+    ResultCase(name: "function arg", body: "    val p: E? = Some(E.A(6))\n    \"\{opened_enum(Ok(p))\}\"", shown: "6"),
+    ResultCase(name: "closure arg", body: "    val p: E? = Some(E.A(7))\n    val f = fn(r: Result<E, text>) -> i64:\n        match r.unwrap():\n            case E.A(n): n\n            case E.B: 0\n    \"\{f(Ok(p))\}\"", shown: "7"),
+    ResultCase(name: "var and field assignment", body: "    val p: i64? = Some(8)\n    var r: Result<i64, text> = Ok(1)\n    r = Ok(p)\n    var g = G(r: Ok(1))\n    g.r = Ok(p)\n    \"\{r.unwrap()\} \{g.r.unwrap()\}\"", shown: "8 8"),
+    ResultCase(name: "array element store and push and literal", body: "    val p: E? = Some(E.A(9))\n    var xs: [Result<E, text>] = [Ok(p)]\n    val a = match xs[0].unwrap():\n        case E.A(n): n\n        case E.B: 0\n    val q: E? = Some(E.A(10))\n    xs[0] = Ok(q)\n    val b = match xs[0].unwrap():\n        case E.A(n): n\n        case E.B: 0\n    val r: E? = Some(E.A(11))\n    xs.push(Ok(r))\n    val c = match xs[1].unwrap():\n        case E.A(n): n\n        case E.B: 0\n    \"\{a\} \{b\} \{c\}\"", shown: "9 10 11"),
+    ResultCase(name: "dict literal and entry assignment", body: "    val p: E? = Some(E.A(12))\n    var d: Dict<text, Result<E, text>> = \{\"a\": Ok(p)\}\n    val a = match d[\"a\"].unwrap():\n        case E.A(n): n\n        case E.B: 0\n    val q: E? = Some(E.A(13))\n    d[\"b\"] = Ok(q)\n    val b = match d[\"b\"].unwrap():\n        case E.A(n): n\n        case E.B: 0\n    \"\{a\} \{b\}\"", shown: "12 13"),
+    ResultCase(name: "Some(Ok(p)) and bare Ok(p) into Result?", body: "    val p: i64? = Some(14)\n    val pe: E? = Some(E.A(14))\n    val r1: Result<i64, text>? = Some(Ok(p))\n    val r2: Result<E, text>? = Ok(pe)\n    val b1 = if val x = opt_res_bare(p): x.unwrap() else: 0\n    val b2 = if val x = r2:\n        match x.unwrap():\n            case E.A(n): n\n            case E.B: 0\n    else: 0\n    \"\{opt_res_some(p).unwrap().unwrap()\} \{b1\} \{r1.unwrap().unwrap()\} \{b2\}\"", shown: "14 14 14 14"),
+    ResultCase(name: "nested Result<Result<i64, text>, text>", body: "    val p: i64? = Some(15)\n    \"\{nested_ok(p).unwrap().unwrap()\}\"", shown: "15"),
+    ResultCase(name: "bare Ok(Ok(p)) and Err(Ok(p)) in Result<Result<E, text>?, text>", body: "    val p1: E? = Some(E.A(21))\n    val p2: E? = Some(E.A(22))\n    val r1: Result<Result<E, text>?, text> = Ok(Ok(p1))\n    val r2: Result<text, Result<E, text>?> = Err(Ok(p2))\n    val a = if val inner1 = r1.unwrap():\n        match inner1.unwrap():\n            case E.A(n): n\n            case E.B: 0\n    else: 0\n    val b = if val inner2 = r2.unwrap_err():\n        match inner2.unwrap():\n            case E.A(n): n\n            case E.B: 0\n    else: 0\n    \"\{a\} \{b\}\"", shown: "21 22"),
+    ResultCase(name: "generic list and dict literal with T = i64", body: "    val q: i64? = Some(19)\n    val xs = gen_list(q)\n    val d = gen_dict(q)\n    \"\{xs[0].unwrap()\} \{d[\"k\"].unwrap()\}\"", shown: "19 19")
+]
+
+val ABSENT_STOPS: [ResultCase] = [
+    ResultCase(name: "Ok(None) tail return", body: "    yes(ok_i64(None).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Ok(None) early return", body: "    yes(ok_i64_ret(None).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Result.Ok(None) return", body: "    yes(rok_i64(None).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Err(None) return", body: "    yes(err_i64(None).is_err())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Result.Err(None) early return", body: "    yes(rerr_i64(None).is_err())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Ok(None) into Result<f64, text>", body: "    yes(ok_f64(None).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Ok(nil) into Result<f64, text>", body: "    val r: Result<f64, text> = Ok(nil)\n    yes(r.is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Ok(None) into Result<text, text>", body: "    yes(ok_text(None).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Ok(None) into Result<E, text>", body: "    yes(ok_enum(None).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Ok(xs.last()) on empty array", body: "    yes(ok_last([]).is_ok())", shown: "error: last on empty array"),
+    ResultCase(name: "return Ok(xs.last()) on empty array", body: "    yes(ok_last_ret([]).is_ok())", shown: "error: last on empty array"),
+    ResultCase(name: "Ok(xs.last()) on [None]", body: "    val xs: [i64?] = [None]\n    yes(ok_last_opt_elem(xs).is_ok())", shown: "error: last: element is None"),
+    ResultCase(name: "Ok(d.get(missing))", body: "    val d: Dict<text, text> = \{\"a\": \"x\"\}\n    yes(ok_dict_get(d, \"missing\").is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "val binding absent", body: "    val p: i64? = None\n    val r: Result<i64, text> = Ok(p)\n    yes(r.is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "struct field absent", body: "    val p: i64? = None\n    val g = G(r: Ok(p))\n    yes(g.r.is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "fn arg absent", body: "    val p: i64? = None\n    \"\{opened_i64(Ok(p))\}\"", shown: "error: unwrap called on None"),
+    ResultCase(name: "assignment absent", body: "    val p: i64? = None\n    var r: Result<i64, text> = Ok(1)\n    r = Ok(p)\n    yes(r.is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "array element store absent", body: "    val p: i64? = None\n    var xs: [Result<i64, text>] = [Ok(1)]\n    xs[0] = Ok(p)\n    yes(xs[0].is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "array element store empty last", body: "    val e: [i64] = []\n    var xs: [Result<i64, text>] = [Ok(1)]\n    xs[0] = Ok(e.last())\n    yes(xs[0].is_ok())", shown: "error: last on empty array"),
+    ResultCase(name: "array push absent", body: "    val p: i64? = None\n    var xs: [Result<i64, text>] = []\n    xs.push(Ok(p))\n    yes(xs[0].is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "array literal absent", body: "    val p: i64? = None\n    val xs: [Result<i64, text>] = [Ok(p)]\n    yes(xs[0].is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "Some(Ok(None)) into Result?", body: "    yes(opt_res_some(None).is_some())", shown: "error: unwrap called on None"),
+    ResultCase(name: "bare Ok(None) into Result?", body: "    yes(opt_res_bare(None).is_some())", shown: "error: unwrap called on None"),
+    ResultCase(name: "nested Ok(Ok(None))", body: "    yes(nested_ok(None).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "generic Ok(None)", body: "    val p: i64? = None\n    yes(generic_ok(p).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "no stale accessor after is_none", body: "    yes(no_stale_accessor([]).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 array lit [Ok(None), Ok(a.last())] non-empty", body: "    val a: [i64] = [1]\n    val xs: [Result<i64, text>] = [Ok(None), Ok(a.last())]\n    yes(xs[0].is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 array lit [Ok(None), Ok(a.last())] empty", body: "    val a: [i64] = []\n    val xs: [Result<i64, text>] = [Ok(None), Ok(a.last())]\n    yes(xs[0].is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 array lit [Ok(1), Ok(a.last())] empty still reports last", body: "    val a: [i64] = []\n    val xs: [Result<i64, text>] = [Ok(1), Ok(a.last())]\n    yes(xs[1].is_ok())", shown: "error: last on empty array"),
+    ResultCase(name: "P1-1 dict lit Ok(None) beside Ok(a.last()) non-empty", body: "    val a: [i64] = [1]\n    val d: Dict<text, Result<i64, text>> = \{\"a\": Ok(None), \"b\": Ok(a.last())\}\n    yes(d[\"a\"].is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 dict lit Ok(None) beside Ok(a.last()) empty", body: "    val a: [i64] = []\n    val d: Dict<text, Result<i64, text>> = \{\"a\": Ok(None), \"b\": Ok(a.last())\}\n    yes(d[\"a\"].is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 take2(Ok(None), a.last()) non-empty", body: "    val a: [i64] = [1]\n    \"\{take2(Ok(None), a.last())\}\"", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 take2(Ok(None), a.last()) empty", body: "    val a: [i64] = []\n    \"\{take2(Ok(None), a.last())\}\"", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 take2b(a.last(), Ok(None)) non-empty", body: "    val a: [i64] = [1]\n    \"\{take2b(a.last(), Ok(None))\}\"", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 take2b(a.last(), Ok(None)) empty", body: "    val a: [i64] = []\n    \"\{take2b(a.last(), Ok(None))\}\"", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 struct S2(r: Ok(None), x: a.last()) non-empty", body: "    val a: [i64] = [1]\n    val s = S2(r: Ok(None), x: a.last())\n    yes(s.r.is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 struct S2(r: Ok(None), x: a.last()) empty", body: "    val a: [i64] = []\n    val s = S2(r: Ok(None), x: a.last())\n    yes(s.r.is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 struct S2B(x: a.last(), r: Ok(None)) non-empty", body: "    val a: [i64] = [1]\n    val s = S2B(x: a.last(), r: Ok(None))\n    yes(s.r.is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 struct S2B(x: a.last(), r: Ok(None)) empty", body: "    val a: [i64] = []\n    val s = S2B(x: a.last(), r: Ok(None))\n    yes(s.r.is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 if nil != a.last(): Ok(None) non-empty", body: "    yes(ok_if_nil_neq([1]).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 if nil == a.last(): Ok(None) empty", body: "    yes(ok_if_nil_eq([]).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-1 tuple (a.last(), Ok(None)).1 empty", body: "    yes(ok_tuple_after_last([]).is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-2 bare Ok(Ok(None)) in Result<Result<i64, text>?, text>", body: "    val r: Result<Result<i64, text>?, text> = Ok(Ok(None))\n    yes(r.is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P1-2 bare Err(Ok(None)) in Result<text, Result<i64, text>?>", body: "    val r: Result<text, Result<i64, text>?> = Err(Ok(None))\n    yes(r.is_err())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P2-2 return Some(Ok(xs.last())) empty", body: "    yes(ret_some_ok_last([]).is_some())", shown: "error: last on empty array"),
+    ResultCase(name: "P2-2 return Ok(Ok(xs.last())) empty", body: "    yes(ret_ok_ok_last([]).is_ok())", shown: "error: last on empty array"),
+    ResultCase(name: "P2-3 generic list literal absent with T = i64", body: "    val p: i64? = None\n    val xs = gen_list(p)\n    yes(xs[0].is_ok())", shown: "error: unwrap called on None"),
+    ResultCase(name: "P2-3 generic dict literal absent with T = i64", body: "    val p: i64? = None\n    val d = gen_dict(p)\n    yes(d[\"k\"].is_ok())", shown: "error: unwrap called on None")
+]
+
+val PRESERVED_NON_PLAIN: [ResultCase] = [
+    ResultCase(name: "Result<i64?, text> keeps Ok(Some(3)) and Ok(None)", body: "    val p: i64? = Some(3)\n    val r1 = keep_opt(p)\n    val r2 = keep_opt(None)\n    val r3: Result<i64?, text> = Ok(None)\n    \"\{r1.unwrap() ?? 9\} \{r2.unwrap() ?? 9\} \" + yes(r2.is_ok()) + yes(r3.is_ok())", shown: "3 9 11"),
+    ResultCase(name: "Result<i64?, text> keeps empty xs.last()", body: "    val r = keep_opt_last([])\n    yes(r.is_ok()) + \" \{r.unwrap() ?? 9\}\"", shown: "1 9"),
+    ResultCase(name: "Result<(), text> keeps Ok(())", body: "    val r = keep_unit()\n    val r2: Result<(), text> = Ok(())\n    yes(r.is_ok()) + yes(r2.is_ok())", shown: "11"),
+    ResultCase(name: "Result<i64?, text>? keeps Some(Ok(None))", body: "    val r = opt_res_keep(None)\n    yes(r.is_some()) + yes(r.unwrap().is_ok()) + \" \{r.unwrap().unwrap() ?? 9\}\"", shown: "11 9"),
+    ResultCase(name: "generic_ok<i64?> keeps Ok(None) and Ok(Some(3))", body: "    val p1: i64?? = Some(None)\n    val p2: i64?? = Some(Some(3))\n    val r1: Result<i64?, text> = generic_ok(p1)\n    val r2: Result<i64?, text> = generic_ok(p2)\n    yes(r1.is_ok()) + \" \{r1.unwrap() ?? 9\} \{r2.unwrap() ?? 9\}\"", shown: "1 9 3")
+]
+
+describe "Decision 34: optional payload inside Result (self-hosted HIR interpreter)":
+    it "opens present Ok/Err/Result.Ok/Result.Err across all payload types":
+        expect(run_all(PRESENT_TYPES)).to_equal(expected_all(PRESENT_TYPES))
+    it "opens present optional Result payloads across all 7 places and optional/nested wrappers":
+        expect(run_all(PRESENT_PLACES)).to_equal(expected_all(PRESENT_PLACES))
+    it "stops on absent optional payloads in Result across all places and sources":
+        expect(run_all(ABSENT_STOPS)).to_equal(expected_all(ABSENT_STOPS))
+    it "preserves non-plain payloads (Result<T?, E>, Result<(), E>)":
+        expect(run_all(PRESERVED_NON_PLAIN)).to_equal(expected_all(PRESERVED_NON_PLAIN))

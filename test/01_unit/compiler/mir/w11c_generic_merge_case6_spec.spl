@@ -1,0 +1,67 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic call result merged beside a scalar struct field
+
+Regression spec for subcases (1), (3), (4), (5), and (6) of
+`native_generic_result_merge_leftovers_2026-12-24` (subcase (2) stays open and
+is intentionally not pinned here).
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val GENERIC_MERGE_SRC =
+    "struct Cell<T>:\n" +
+    "    held: T\n" +
+    "struct Plain:\n" +
+    "    n: i64\n" +
+    "fn idg<T>(x: T) -> T:\n" +
+    "    x\n" +
+    "fn case1(c: bool) -> i64:\n" +
+    "    val r: Result<i8, text> = if c: Ok(idg(7i8)) else: Err(\"e\")\n" +
+    "    match r:\n" +
+    "        case Ok(v): v as i64\n" +
+    "        case Err(_): -1\n" +
+    "fn case3(c: bool) -> i64:\n" +
+    "    val x = if c: idg(x: 127i8) else: 0i8\n" +
+    "    (x + 1i8) as i64\n" +
+    "fn case4(c: bool) -> f64:\n" +
+    "    if c: idg(3i8) else: 1.5\n" +
+    "fn case5<V>(m: Dict<text, V>, a: text, b: text, d: V) -> V:\n" +
+    "    m.get(a) ?? m.get(b) ?? d\n" +
+    "fn case6(c: bool, cell: Cell<i64>) -> i64:\n" +
+    "    val x = if c: idg(1) else: cell.held\n" +
+    "    x + 1\n" +
+    "fn case6_rev(c: bool, cell: Cell<i64>) -> i64:\n" +
+    "    val x = if c: cell.held else: idg(1)\n" +
+    "    x + 1\n" +
+    "fn case6_plain(c: bool, p: Plain) -> i64:\n" +
+    "    val x = if c: idg(1) else: p.n\n" +
+    "    x + 1\n" +
+    "fn main():\n" +
+    "    print \"c1=\{case1(true)}\"\n" +
+    "    print \"c3=\{case3(true)}\"\n" +
+    "    print \"c4_f=\{case4(false)}\"\n" +
+    "    val m: Dict<text, i64> = {\"a\": 3}\n" +
+    "    val m2: Dict<text, i64> = {\"b\": 3}\n" +
+    "    val m3: Dict<text, i64> = {}\n" +
+    "    print \"c5_i=\{case5(m, \"a\", \"b\", 9)} \{case5(m2, \"a\", \"b\", 9)} \{case5(m3, \"a\", \"b\", 9)}\"\n" +
+    "    val ms: Dict<text, text> = {\"a\": \"hi\"}\n" +
+    "    val ms2: Dict<text, text> = {\"b\": \"yo\"}\n" +
+    "    val ms3: Dict<text, text> = {}\n" +
+    "    print \"c5_s=\{case5(ms, \"a\", \"b\", \"no\")} \{case5(ms2, \"a\", \"b\", \"no\")} \{case5(ms3, \"a\", \"b\", \"no\")}\"\n" +
+    "    val cell = Cell(held: 41)\n" +
+    "    val p = Plain(n: 41)\n" +
+    "    print \"c6=\{case6(true, cell)} \{case6(false, cell)}\"\n" +
+    "    print \"c6r=\{case6_rev(true, cell)} \{case6_rev(false, cell)}\"\n" +
+    "    print \"c6p=\{case6_plain(true, p)} \{case6_plain(false, p)}\"\n"
+
+describe "generic call result merged beside scalar struct fields natively":
+    if host_os() != "linux":
+        skip("decodes generic call arm beside scalar struct field", "the link line uses Linux linker flags")
+    else:
+        it "decodes generic call arm in subcases 1, 3, 4, 5, and 6":
+            val want = "c1=7\nc3=-128\nc4_f=1.5\nc5_i=3 3 9\nc5_s=hi yo no\nc6=2 42\nc6r=42 2\nc6p=2 42\n"
+            expect(native_program_output(GENERIC_MERGE_SRC, "w11c_generic_merge_case6")).to_equal(want)

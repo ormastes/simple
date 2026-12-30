@@ -1,0 +1,53 @@
+"""Exit status and first lines of the `scv snapshot` command.
+
+Section 1.1 of doc/07_guide/compiler/simple_cache_scv.md tells scripts to
+expect exactly this. `SIMPLE_BINARY`, default `bin/simple`, runs the command
+from source, which takes most of a minute per case.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all, env_get, cwd, getpid, process_run}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use compiler.driver.scv.store.{scv_init_repo}
+use compiler.driver.scv.file_history.{scv_snapshot_with_identity}
+use compiler.driver.scv.identity.{scv_identity_seq_path}
+
+fn new_root(tag: text) -> text:
+    val dir = "{cwd()}/build/spec_scv_exit_{tag}_{getpid()}"
+    dir_create_all(dir)
+    file_write("{dir}/one.txt", "one\n")
+    dir
+
+fn snapshot_command(dir: text) -> (text, i64):
+    val configured = env_get("SIMPLE_BINARY")
+    val simple = if configured == "": "{cwd()}/bin/simple" else: configured
+    val (out, err, code) = process_run("sh", ["-c", "cd '{dir}' && SIMPLE_LIB='{cwd()}/src' '{simple}' run '{cwd()}/src/app/scv/main.spl' snapshot 2>/dev/null"])
+    dir_remove_all(dir)
+    (out, code.to_i64())
+
+describe "scv snapshot command":
+    it "exits 0 and prints the snapshot when every file has an id":
+        val dir = new_root("ok")
+        scv_init_repo(dir)
+        val (out, code) = snapshot_command(dir)
+        expect(out.starts_with("snapshot ")).to_equal(true)
+        expect(code).to_equal(0)
+
+    it "exits 1 but says recorded when a file got no id":
+        val dir = new_root("noid")
+        scv_init_repo(dir)
+        val hints: [text] = []
+        scv_snapshot_with_identity(dir, hints)
+        file_write(scv_identity_seq_path(dir), "-5")
+        file_write("{dir}/two.txt", "two\n")
+        val (out, code) = snapshot_command(dir)
+        val lines = out.split("\n")
+        expect(lines[0]).to_equal("ERROR snapshot: recorded, but not every file has an identity")
+        expect(lines[1].starts_with("snapshot ")).to_equal(true)
+        expect(out).to_contain("ERROR identity:")
+        expect(code).to_equal(1)
+
+    it "exits 1 and does not say recorded without a repository":
+        val (out, code) = snapshot_command(new_root("norepo"))
+        expect(out.starts_with("ERROR ")).to_equal(true)
+        expect(out.contains("recorded")).to_equal(false)
+        expect(code).to_equal(1)

@@ -1,0 +1,499 @@
+# Purpose and audience: executable unit specification for Caret Suite Phase 4
+# StudioTextAreaState composer, 2D drag-selection, clipboard, and multilingual IME rollout.
+# @req REQ-CARET-COMPOSER-TEXTAREA
+# @req REQ-CARET-COMPOSER-IME
+
+use std.spec.step
+use std.nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer,
+    GuiWindowEvent,
+    GUI_EVT_UNFOCUSED,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_TEXT_INPUT,
+    GUI_EVT_IME_PREEDIT,
+    GUI_EVT_MOUSE_BUTTON,
+    GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_INPUT_OVERFLOW
+}
+use common.ui.key_code.{
+    CANON_BACKSPACE,
+    CANON_TAB,
+    CANON_ENTER,
+    CANON_LEFT,
+    CANON_UP,
+    CANON_RIGHT,
+    CANON_DOWN,
+    CANON_HOME,
+    CANON_END,
+    CANON_DELETE,
+    CANON_A,
+    CANON_C,
+    CANON_V,
+    CANON_X,
+    CANON_Z
+}
+use std.nogc_sync_mut.ui.studio_text_buffer.{StudioTextBuffer}
+use app.llm_caret.gui_native_model.{
+    CARET_MOD_SHIFT,
+    CARET_MOD_CTRL,
+    CARET_MOD_META,
+    caret_native_state,
+    caret_native_insert_text,
+    caret_native_set_ime_preedit,
+    caret_native_key_with_mods,
+    caret_native_pointer_down,
+    caret_native_pointer_drag,
+    caret_native_pointer_up,
+    caret_native_blur,
+    caret_native_apply_response
+}
+use app.llm_caret.cs_dashboard_model.{CsAgent, cs_dashboard_new}
+use app.llm_caret.cs_gui.{
+    _cs_fit_text,
+    cs_gui_composer_rect,
+    cs_render_gui_frame_with_composer,
+    CS_GUI_COMP_PAD_X,
+    CS_GUI_COMP_PAD_Y
+}
+use app.llm_caret.cs_gui_native_host.{
+    CsNativeState,
+    cs_native_state_from_dashboard,
+    cs_native_handle_key_mods,
+    cs_native_apply_window_event,
+    cs_native_composer_caret_area,
+    cs_native_ime_preedit,
+    cs_native_unfocused,
+    cs_native_type
+}
+
+fn _make_test_native_state() -> CsNativeState:
+    var dash = cs_dashboard_new("caret-composer-unit")
+    dash.agents = [
+        CsAgent(
+            agent_id: "claude-1",
+            spec: "claude/sonnet",
+            status: "ready",
+            pid: 1001,
+            pane_id: "",
+            cpu_pct: 1.0,
+            rss_mb: 128,
+            detail: "Primary lane"
+        )
+    ]
+    dash.selected = 0
+    dash.screen = ["Ready"]
+    cs_native_state_from_dashboard(dash, "software", false)
+
+fn _key_ev(keycode: i64, mods: i64) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 0,
+        kind: GUI_EVT_KEYBOARD,
+        scancode: 0,
+        keycode: keycode,
+        btn: 0,
+        pressed: true,
+        x: 0.0,
+        y: 0.0,
+        mods: mods
+    )
+
+fn _key_up_ev(keycode: i64, mods: i64) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 0,
+        kind: GUI_EVT_KEYBOARD,
+        scancode: 0,
+        keycode: keycode,
+        btn: 0,
+        pressed: false,
+        x: 0.0,
+        y: 0.0,
+        mods: mods
+    )
+
+fn _text_ev(s: text, mods: i64 = 0) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 0,
+        kind: GUI_EVT_TEXT_INPUT,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: true,
+        x: 0.0,
+        y: 0.0,
+        mods: mods,
+        text_ch: s
+    )
+
+fn _ime_ev(preedit: text, byte_start: i64, byte_end: i64) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 0,
+        kind: GUI_EVT_IME_PREEDIT,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: false,
+        x: 0.0,
+        y: 0.0,
+        text_ch: preedit,
+        ime_cursor_start: byte_start,
+        ime_cursor_end: byte_end
+    )
+
+fn _mouse_btn_ev(x: f64, y: f64, pressed: bool, mods: i64 = 0) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 0,
+        kind: GUI_EVT_MOUSE_BUTTON,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: pressed,
+        x: x,
+        y: y,
+        mods: mods
+    )
+
+fn _mouse_move_ev(x: f64, y: f64) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 0,
+        kind: GUI_EVT_MOUSE_MOVED,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: false,
+        x: x,
+        y: y
+    )
+
+describe "Caret Suite StudioTextAreaState composer & multilingual IME":
+    it "inserts newline on Shift+Enter and atomically flushes IME preedit on plain Enter":
+        step("Insert line 1, press Shift+Enter for newline, compose right-edge Hangul syllable, then submit on Enter")
+        var st = caret_native_state()
+        st = caret_native_insert_text(st, "안녕")
+        val nl_step = caret_native_key_with_mods(st, CANON_ENTER, CARET_MOD_SHIFT)
+        expect(nl_step.submit_prompt).to_equal("")
+        st = nl_step.state
+        expect(st.prompt).to_equal("안녕\n")
+        expect(st.composer.text).to_equal("안녕\n")
+        expect(st.composer.line_count()).to_equal(2)
+
+        st = caret_native_insert_text(st, "세상")
+        st = caret_native_set_ime_preedit(st, "아", 0, 1)
+        expect(st.composer.ime_preedit).to_equal("아")
+        expect(st.prompt).to_equal("안녕\n세상")
+
+        val submit_step = caret_native_key_with_mods(st, CANON_ENTER, 0)
+        expect(submit_step.submit_prompt).to_equal("안녕\n세상아")
+        expect(submit_step.state.prompt).to_equal("안녕\n세상아")
+        expect(submit_step.state.composer.ime_preedit).to_equal("")
+
+        val after_resp = caret_native_apply_response(submit_step.state, submit_step.submit_prompt, "ok")
+        expect(after_resp.prompt).to_equal("")
+        expect(after_resp.composer.text).to_equal("")
+
+    it "supports Shift+Enter newline and paired TEXT_INPUT suppression in CsNativeState":
+        step("Drive CsNativeState with TEXT_INPUT, Shift+Enter, and IME preedit flush on /capabilities submit")
+        var g = GuiRenderer.empty()
+        var st = _make_test_native_state()
+
+        st = cs_native_apply_window_event(g, st, _text_ev("hello"), false).0
+        expect(st.dash.input).to_equal("hello")
+        expect(st.composer.text).to_equal("hello")
+
+        # Shift+Enter inserts newline and suppresses any paired TEXT_INPUT("\n")
+        st = cs_native_apply_window_event(g, st, _key_ev(CANON_ENTER, CARET_MOD_SHIFT), false).0
+        st = cs_native_apply_window_event(g, st, _text_ev("\n"), false).0
+        expect(st.dash.input).to_equal("hello\n")
+        expect(st.composer.line_count()).to_equal(2)
+
+        st = cs_native_apply_window_event(g, st, _text_ev("world"), false).0
+        expect(st.dash.input).to_equal("hello\nworld")
+
+        # Verify IME cursor area is anchored inside composer bounds
+        val rect = cs_gui_composer_rect(st.dash.pane_mode, 960, 600)
+        val area = cs_native_composer_caret_area(st)
+        expect(area.0 >= rect.0 + CS_GUI_COMP_PAD_X).to_equal(true)
+        expect(area.1 >= rect.1 + CS_GUI_COMP_PAD_Y).to_equal(true)
+        expect(area.2).to_equal(2)
+        expect(area.3).to_equal(18)
+
+        # Plain Enter on /capabilitie + IME preedit "s" flushes preedit atomically before submit
+        var st2 = _make_test_native_state()
+        st2 = cs_native_apply_window_event(g, st2, _text_ev("/capabilitie"), false).0
+        st2 = cs_native_apply_window_event(g, st2, _ime_ev("s", 0, 1), false).0
+        expect(st2.composer.ime_preedit).to_equal("s")
+        val sub_res = cs_native_apply_window_event(g, st2, _key_ev(CANON_ENTER, 0), false)
+        st2 = sub_res.0
+        expect(sub_res.1).to_equal(true)
+        expect(st2.dash.input).to_equal("")
+        expect(st2.composer.text).to_equal("")
+        expect(st2.composer.ime_preedit).to_equal("")
+        expect(st2.dash.log.join("\n")).to_contain("/capabilities")
+
+    it "supports 2D mouse drag-selection, type-to-replace, Delete/Backspace, and Up/Down navigation":
+        step("Drag across two composer lines, replace selection by typing, then test Backspace/Delete and Up/Down")
+        var g = GuiRenderer.empty()
+        var st = _make_test_native_state()
+        st = cs_native_apply_window_event(g, st, _text_ev("alpha beta"), false).0
+        st = cs_native_apply_window_event(g, st, _key_ev(CANON_ENTER, CARET_MOD_SHIFT), false).0
+        st = cs_native_apply_window_event(g, st, _text_ev("gamma delta"), false).0
+        expect(st.dash.input).to_equal("alpha beta\ngamma delta")
+
+        val rect = cs_gui_composer_rect(st.dash.pane_mode, 960, 600)
+        val x_start = (rect.0 + CS_GUI_COMP_PAD_X + 24) as f64
+        val y_row0 = (rect.1 + CS_GUI_COMP_PAD_Y + 6) as f64
+        val x_end = (rect.0 + CS_GUI_COMP_PAD_X + 48) as f64
+        val y_row1 = (rect.1 + CS_GUI_COMP_PAD_Y + 24) as f64
+
+        st = cs_native_apply_window_event(g, st, _mouse_btn_ev(x_start, y_row0, true), false).0
+        expect(st.composer.is_dragging).to_equal(true)
+        st = cs_native_apply_window_event(g, st, _mouse_move_ev(x_end, y_row1), false).0
+        st = cs_native_apply_window_event(g, st, _mouse_btn_ev(x_end, y_row1, false), false).0
+        expect(st.composer.is_dragging).to_equal(false)
+        expect(st.composer.has_selection()).to_equal(true)
+        expect(st.composer.selected_text()).to_contain("\n")
+
+        # Type-to-replace selected region
+        val sel_before = st.composer.selected_text()
+        st = cs_native_apply_window_event(g, st, _text_ev("X"), false).0
+        expect(st.composer.has_selection()).to_equal(false)
+        expect(st.dash.input).to_equal(st.composer.text)
+        expect(st.dash.input).to_contain("X")
+        expect(st.dash.input.contains(sel_before)).to_equal(false)
+
+        # Up/Down + Delete + Backspace region deletion
+        var st2 = _make_test_native_state()
+        st2 = cs_native_apply_window_event(g, st2, _text_ev("abcde"), false).0
+        st2 = cs_native_apply_window_event(g, st2, _key_ev(CANON_ENTER, CARET_MOD_SHIFT), false).0
+        st2 = cs_native_apply_window_event(g, st2, _text_ev("12345"), false).0
+        val line1_cp = st2.composer.cursor_cp
+        st2 = cs_native_apply_window_event(g, st2, _key_ev(CANON_UP, 0), false).0
+        expect(st2.composer.cursor_cp < line1_cp).to_equal(true)
+        st2 = cs_native_apply_window_event(g, st2, _key_ev(CANON_DOWN, 0), false).0
+        expect(st2.composer.cursor_cp >= 6).to_equal(true)
+
+        st2 = cs_native_apply_window_event(g, st2, _key_ev(CANON_HOME, 0), false).0
+        st2 = cs_native_apply_window_event(g, st2, _key_ev(CANON_DELETE, 0), false).0
+        expect(st2.dash.input).to_equal("abcde\n2345")
+
+        # Select 2 chars right and delete region via Backspace
+        st2 = cs_native_apply_window_event(g, st2, _key_ev(CANON_RIGHT, CARET_MOD_SHIFT), false).0
+        st2 = cs_native_apply_window_event(g, st2, _key_ev(CANON_RIGHT, CARET_MOD_SHIFT), false).0
+        expect(st2.composer.selected_text()).to_equal("23")
+        st2 = cs_native_apply_window_event(g, st2, _key_ev(CANON_BACKSPACE, 0), false).0
+        expect(st2.dash.input).to_equal("abcde\n45")
+
+    it "supports Cmd/Ctrl+A/C/X/V/Z, clipboard round-trip, and suppresses paired shortcut TEXT_INPUT":
+        step("Run Select All, Copy, Cut, Paste (OS clipboard round-trip), Undo, and Redo")
+        var g = GuiRenderer.empty()
+        var st = _make_test_native_state()
+        st = cs_native_apply_window_event(g, st, _text_ev("hello caret"), false).0
+
+        # Cmd+A select all + paired TEXT_INPUT("a") must NOT overwrite text
+        st = cs_native_apply_window_event(g, st, _key_ev(CANON_A, CARET_MOD_META), false).0
+        st = cs_native_apply_window_event(g, st, _text_ev("a"), false).0
+        expect(st.dash.input).to_equal("hello caret")
+        expect(st.composer.selected_text()).to_equal("hello caret")
+
+        # Cmd+C copy returns clipboard payload and preserves text
+        val copy_res = cs_native_handle_key_mods(st, CANON_C, CARET_MOD_META, "")
+        st = copy_res.0
+        expect(copy_res.1).to_equal(true)
+        expect(copy_res.2).to_equal("hello caret")
+        expect(st.local_clip).to_equal("hello caret")
+        st = cs_native_apply_window_event(g, st, _text_ev("c"), false).0
+        expect(st.dash.input).to_equal("hello caret")
+
+        # Ctrl+X cut clears composer and emits cut clipboard payload
+        val cut_res = cs_native_handle_key_mods(st, CANON_X, CARET_MOD_CTRL, "")
+        st = cut_res.0
+        expect(cut_res.2).to_equal("hello caret")
+        expect(st.dash.input).to_equal("")
+        expect(st.composer.text).to_equal("")
+
+        # Ctrl+V pastes from OS clipboard (multilingual UTF-8 round-trip)
+        val clip_payload = "한글 日本語 中文 العربية"
+        val paste_res = cs_native_handle_key_mods(st, CANON_V, CARET_MOD_CTRL, clip_payload)
+        st = paste_res.0
+        expect(st.dash.input).to_equal(clip_payload)
+        expect(st.composer.text).to_equal(clip_payload)
+
+        # Cmd+Z undoes paste -> empty, Cmd+Z again undoes cut -> "hello caret", Cmd+Shift+Z redoes cut -> ""
+        st = cs_native_handle_key_mods(st, CANON_Z, CARET_MOD_META, "").0
+        expect(st.dash.input).to_equal("")
+        st = cs_native_handle_key_mods(st, CANON_Z, CARET_MOD_META, "").0
+        expect(st.dash.input).to_equal("hello caret")
+        st = cs_native_handle_key_mods(st, CANON_Z, CARET_MOD_META | CARET_MOD_SHIFT, "").0
+        expect(st.dash.input).to_equal("")
+
+    it "handles Korean Hangul, Japanese/Chinese CJK preedit, Arabic RTL visual arrows, and focus/blur flush":
+        step("Verify Korean Hangul and CJK preedit UTF-8 byte-to-codepoint conversion and rendered checksum delta")
+        var g = GuiRenderer.empty()
+        var st = _make_test_native_state()
+        val base_checksum = st.last_frame.checksum
+
+        # Korean Hangul: "한글" is 6 UTF-8 bytes (2 codepoints)
+        st = cs_native_apply_window_event(g, st, _ime_ev("한글", 0, 6), false).0
+        expect(st.composer.ime_preedit).to_equal("한글")
+        expect(st.composer.ime_cursor_start_cp).to_equal(0)
+        expect(st.composer.ime_cursor_end_cp).to_equal(2)
+        expect(st.last_frame.checksum != base_checksum).to_equal(true)
+
+        # Window blur (GUI_EVT_UNFOCUSED) flushes Hangul preedit atomically without dropping syllable
+        val blur_ev = GuiWindowEvent(native_id: 0, kind: GUI_EVT_UNFOCUSED, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+        st = cs_native_apply_window_event(g, st, blur_ev, false).0
+        expect(st.composer.ime_preedit).to_equal("")
+        expect(st.dash.input).to_equal("한글")
+        expect(st.composer.text).to_equal("한글")
+
+        # Japanese & Chinese CJK preedit + GUI_EVT_INPUT_OVERFLOW flushes and ends active drag
+        st = cs_native_apply_window_event(g, st, _text_ev(" 日本語"), false).0
+        st = cs_native_ime_preedit(st, "中文拼音", 0, 6)
+        expect(st.composer.ime_preedit).to_equal("中文拼音")
+        expect(st.composer.ime_cursor_start_cp).to_equal(0)
+        expect(st.composer.ime_cursor_end_cp).to_equal(2)
+        val overflow_ev = GuiWindowEvent(native_id: 0, kind: GUI_EVT_INPUT_OVERFLOW, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+        st = cs_native_apply_window_event(g, st, overflow_ev, false).0
+        expect(st.composer.ime_preedit).to_equal("")
+        expect(st.composer.is_dragging).to_equal(false)
+        expect(st.dash.input).to_equal("한글 日本語中文拼音")
+
+        step("Verify Arabic RTL visual ArrowLeft / ArrowRight navigation")
+        var rtl = caret_native_state()
+        rtl = caret_native_insert_text(rtl, "مرحبا")
+        expect(rtl.composer.cursor_cp).to_equal(5)
+        # In RTL text, caret at end (cp=5) is on the visual LEFT edge; visual Right moves toward cp=0
+        val rtl_right = caret_native_key_with_mods(rtl, CANON_RIGHT, 0).state
+        expect(rtl_right.composer.cursor_cp < 5).to_equal(true)
+        val rtl_left = caret_native_key_with_mods(rtl_right, CANON_LEFT, 0).state
+        expect(rtl_left.composer.cursor_cp).to_equal(5)
+
+        # CaretNativeState blur flushes pending IME preedit and clears focused flag
+        var blur_st = caret_native_state()
+        blur_st = caret_native_insert_text(blur_st, "한국")
+        blur_st = caret_native_set_ime_preedit(blur_st, "어", 0, 1)
+        blur_st = caret_native_blur(blur_st)
+        expect(blur_st.focused).to_equal(false)
+        expect(blur_st.composer.ime_preedit).to_equal("")
+        expect(blur_st.prompt).to_equal("한국어")
+
+    it "truncates Hangul/CJK/Arabic on UTF-8 codepoint boundaries and handles multi-byte cs_native_type":
+        step("Verify _cs_fit_text slices multi-byte Hangul, CJK, and Arabic cleanly with valid UTF-8 and ellipsis")
+        val hangul = "안녕하세요반갑습니다세계"
+        val fitted_ko = _cs_fit_text(hangul, 7)
+        expect(fitted_ko).to_equal("안녕하세...")
+        expect(fitted_ko.ends_with("...")).to_equal(true)
+        expect(StudioTextBuffer.create(fitted_ko).codepoint_len()).to_equal(7)
+
+        val fitted_ko_short = _cs_fit_text(hangul, 3)
+        expect(fitted_ko_short).to_equal("안녕하")
+        expect(StudioTextBuffer.create(fitted_ko_short).codepoint_len()).to_equal(3)
+        expect(_cs_fit_text(hangul, 0)).to_equal("")
+
+        val mixed = "日本語テスト中文العربيةمرحبا"
+        val fitted_mixed = _cs_fit_text(mixed, 10)
+        expect(fitted_mixed).to_equal("日本語テスト中...")
+        expect(StudioTextBuffer.create(fitted_mixed).codepoint_len()).to_equal(10)
+
+        val arabic = "مرحبابالعالمالعربي"
+        val fitted_ar = _cs_fit_text(arabic, 8)
+        expect(fitted_ar).to_equal("مرحبا...")
+        expect(StudioTextBuffer.create(fitted_ar).codepoint_len()).to_equal(8)
+
+        step("Verify cs_render_gui_frame_with_composer with long Hangul/CJK/Arabic sent line and cs_native_type trailing newline")
+        var st = _make_test_native_state()
+        val long_msg = "Sent to claude-1: 한글메시지테스트日本語の文章テスト中文测试文本العربيةرسالةطويلةجدا"
+        var dash = st.dash
+        dash.screen = [long_msg]
+        val rendered = cs_render_gui_frame_with_composer(dash, st.composer, 960, 600, "software", st.mfonts)
+        expect(rendered.0.width).to_equal(960)
+        expect(rendered.0.height).to_equal(600)
+        expect(rendered.0.checksum != 0).to_equal(true)
+
+        val mb_nl = "한글 日本語 العربية\n"
+        expect(mb_nl.slice(0, mb_nl.byte_len() - 1)).to_equal("한글 日本語 العربية")
+        st = cs_native_type(st, "한글 日本語 العربية")
+        expect(st.dash.input).to_equal("한글 日本語 العربية")
+        var st_cap = _make_test_native_state()
+        st_cap = cs_native_type(st_cap, "/capabilities\n")
+        expect(st_cap.dash.input).to_equal("")
+        expect(st_cap.dash.log.join("\n")).to_contain("/capabilities")
+
+    it "clears suppress_next_text on key release, mouse press, IME preedit, and cs_native_type":
+        step("Verify Cmd+A KeyDown + KeyUp followed by TEXT_INPUT('a') does not swallow 'a'")
+        var g = GuiRenderer.empty()
+        var st = _make_test_native_state()
+        st = cs_native_apply_window_event(g, st, _text_ev("hello"), false).0
+        st = cs_native_apply_window_event(g, st, _key_ev(CANON_A, CARET_MOD_META), false).0
+        expect(st.suppress_next_text).to_equal("a")
+        st = cs_native_apply_window_event(g, st, _key_up_ev(CANON_A, CARET_MOD_META), false).0
+        expect(st.suppress_next_text).to_equal("")
+        st = cs_native_apply_window_event(g, st, _text_ev("a"), false).0
+        expect(st.dash.input).to_equal("a")
+        expect(st.composer.text).to_equal("a")
+
+        step("Verify mouse press, IME preedit, and cs_native_type also clear stale suppress_next_text")
+        val rect = cs_gui_composer_rect(st.dash.pane_mode, 960, 600)
+        val cx = (rect.0 + CS_GUI_COMP_PAD_X + 12) as f64
+        val cy = (rect.1 + CS_GUI_COMP_PAD_Y + 6) as f64
+        st = cs_native_apply_window_event(g, st, _key_ev(CANON_A, CARET_MOD_META), false).0
+        expect(st.suppress_next_text).to_equal("a")
+        st = cs_native_apply_window_event(g, st, _mouse_btn_ev(cx, cy, true), false).0
+        expect(st.suppress_next_text).to_equal("")
+        st = cs_native_apply_window_event(g, st, _mouse_btn_ev(cx, cy, false), false).0
+
+        st = cs_native_apply_window_event(g, st, _key_ev(CANON_A, CARET_MOD_META), false).0
+        expect(st.suppress_next_text).to_equal("a")
+        st = cs_native_apply_window_event(g, st, _ime_ev("가", 0, 3), false).0
+        expect(st.suppress_next_text).to_equal("")
+
+        st = cs_native_apply_window_event(g, st, _key_ev(CANON_A, CARET_MOD_META), false).0
+        expect(st.suppress_next_text).to_equal("a")
+        st = cs_native_type(st, "z")
+        expect(st.suppress_next_text).to_equal("")
+
+    it "guards composer shortcuts when unfocused and refocuses on Tab with non-empty draft":
+        step("Click background to blur composer, verify Backspace/Cmd+X/Arrows do not mutate draft, then Tab refocuses")
+        var g = GuiRenderer.empty()
+        var st = _make_test_native_state()
+        st = cs_native_apply_window_event(g, st, _text_ev("keep draft"), false).0
+        expect(st.composer.focused).to_equal(true)
+        expect(st.dash.input).to_equal("keep draft")
+
+        # Click background inside main pane (away from header, sidebar, composer, and Send button)
+        st = cs_native_apply_window_event(g, st, _mouse_btn_ev(400.0, 200.0, true), false).0
+        st = cs_native_apply_window_event(g, st, _mouse_btn_ev(400.0, 200.0, false), false).0
+        expect(st.last_hit).to_equal("background")
+        expect(st.composer.focused).to_equal(false)
+
+        val cursor_before = st.composer.cursor_cp
+        val bs_res = cs_native_apply_window_event(g, st, _key_ev(CANON_BACKSPACE, 0), false)
+        st = bs_res.0
+        expect(bs_res.1).to_equal(false)
+        expect(st.dash.input).to_equal("keep draft")
+        expect(st.composer.text).to_equal("keep draft")
+
+        val cut_res = cs_native_apply_window_event(g, st, _key_ev(CANON_X, CARET_MOD_META), false)
+        st = cut_res.0
+        expect(cut_res.1).to_equal(false)
+        expect(st.dash.input).to_equal("keep draft")
+
+        val left_res = cs_native_apply_window_event(g, st, _key_ev(CANON_LEFT, 0), false)
+        st = left_res.0
+        expect(left_res.1).to_equal(false)
+        expect(st.composer.cursor_cp).to_equal(cursor_before)
+
+        val enter_res = cs_native_apply_window_event(g, st, _key_ev(CANON_ENTER, 0), false)
+        st = enter_res.0
+        expect(enter_res.1).to_equal(false)
+        expect(st.dash.input).to_equal("keep draft")
+
+        # Pressing Tab refocuses composer even when draft is non-empty
+        val tab_res = cs_native_apply_window_event(g, st, _key_ev(CANON_TAB, 0), false)
+        st = tab_res.0
+        expect(tab_res.1).to_equal(true)
+        expect(st.composer.focused).to_equal(true)
+        expect(st.dash.input).to_equal("keep draft")
+
+        # Composer now accepts edits again
+        st = cs_native_apply_window_event(g, st, _text_ev("!"), false).0
+        expect(st.dash.input).to_equal("keep draft!")

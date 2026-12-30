@@ -1,0 +1,55 @@
+# Regression & prevention spec for
+# selfhosted_interp_if_val_bool_binds_presence_2026-12-24.
+#
+# `if val v = a` with `a: bool?` must bind the PAYLOAD of `a`. The self-hosted
+# HIR interpreter bound the presence bit instead whenever the base expression
+# carried no recorded type (a local, a parameter, a field, an element), so
+# `Some(false)` read as `true`. Native MIR (mir_lowering_stmts.spl) and the
+# seed interpreter bind the payload.
+#
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @req REQ-SSPEC-UNIT
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn ivb_result_text(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn ivb_run(name: text) -> text:
+    # The fixtures are whole programs whose `main` answers an exit status;
+    # the spec reads their `score()` so a failure names the wrong cell.
+    val path = "test/fixtures/repro/if_val_bool/" + name + ".spl"
+    val src = file_read(path).replace("fn main() -> i64:", "fn fixture_main() -> i64:") + "\nfn main() -> i64:\n    score()\n"
+    val module = parse_full_frontend(src, path, "ivb_" + name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    val entry = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    ivb_result_text(backend.interpret_hir_module(entry))
+
+describe "HIR interpreter: if val on bool? binds the payload":
+    it "binds the payload in if val, elif val, while val, let-else, if val x = a.? and ?. chains":
+        expect(ivb_run("forms")).to_equal("int:123123123123123123")
+
+    it "binds the payload for a local, call result, field, array element, dict.get and nested bool??":
+        expect(ivb_run("bases")).to_equal("int:123123123123123123")
+
+    it "leaves a written .? on a bool? in a declared bool slot of a plain val as presence":
+        expect(ivb_run("presence")).to_equal("int:110110110110")
+
+    it "keeps a written .? in a declared bool slot as presence for text? and i64?":
+        expect(ivb_run("presence_guard")).to_equal("int:101010110")
+
+    it "leaves an undeclared plain val of a written .? on a bool? as payload or nil":
+        expect(ivb_run("plain_val")).to_equal("int:100100100")

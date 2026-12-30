@@ -4,7 +4,7 @@
 # helpers used during the self-hosted bootstrap process.
 
 use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind}
-use std.io_runtime.{file_copy, file_delete}
+use std.io_runtime.{file_copy, file_delete, file_move_cross_device}
 use std.env.{env_get}
 use compiler.hir.hir.*
 use compiler.mir.mir.*
@@ -75,6 +75,15 @@ pub fn bootstrap_llvm_success_cleanup_paths_with_policy(
         []
     else:
         bootstrap_llvm_success_cleanup_paths(obj_path, keep_ir)
+
+fn _bootstrap_publish_llvm_object(bootstrap_obj: text, obj_path: text) -> bool:
+    if bootstrap_obj == "":
+        return false
+    val keep_intermediates = env_get("SIMPLE_KEEP_BUILD_INTERMEDIATES") == "1"
+    if keep_intermediates:
+        file_copy(bootstrap_obj, obj_path)
+    else:
+        file_move_cross_device(bootstrap_obj, obj_path)
 
 fn bootstrap_cleanup_llvm_success_artifacts(obj_path: text):
     val keep_intermediates = env_get("SIMPLE_KEEP_BUILD_INTERMEDIATES") == "1"
@@ -189,7 +198,7 @@ pub fn bootstrap_lower_to_mir_context(ctx: CompileContext) -> (CompileContext, b
             bootstrap_set_entry_hir_module(entry_hir)
             bootstrap_register_fn_ret_types_module(entry_hir)
         case _:
-            val mapped_entry_hir = ctx.hir_modules[entry_module_name]
+            val mapped_entry_hir = ctx.hir_modules.get(entry_module_name)
             # Presence does not unwrap: bind concrete before the concrete-param calls
             # (same ABI defect class as 4710b22a991).
             if val present_entry_hir = mapped_entry_hir:
@@ -397,7 +406,7 @@ pub fn bootstrap_emit_real_llvm_object(output: text, opt_level_i64: i64) -> Comp
         return CompileResult.CodegenError(bootstrap_llvm_phase_message("llc", "ir={temp_ir} obj={temp_obj}", err))
     val bootstrap_obj = temp_obj
     val obj_path = output + ".app.cli.bootstrap_main.o"
-    if bootstrap_obj != "" and file_copy(bootstrap_obj, obj_path):
+    if _bootstrap_publish_llvm_object(bootstrap_obj, obj_path):
         bootstrap_cleanup_llvm_success_artifacts(bootstrap_obj)
         log_phase("aot:bootstrap_real_llvm:copied_obj")
         return CompileResult.Success(obj_path)
@@ -457,7 +466,7 @@ pub fn bootstrap_emit_real_llvm_module_object(module: MirModule, output: text, o
         return CompileResult.CodegenError(bootstrap_llvm_phase_message("llc", "ir={temp_ir} obj={temp_obj}", err))
     val bootstrap_obj = temp_obj
     val obj_path = output + ".app.cli.bootstrap_main.o"
-    if bootstrap_obj != "" and file_copy(bootstrap_obj, obj_path):
+    if _bootstrap_publish_llvm_object(bootstrap_obj, obj_path):
         bootstrap_cleanup_llvm_success_artifacts(bootstrap_obj)
         log_phase("aot:bootstrap_real_llvm_module:copied_obj")
         return CompileResult.Success(obj_path)
@@ -508,7 +517,7 @@ pub fn compile_bootstrap_context_to_native(ctx: CompileContext, backend_name: te
                 bootstrap_llvm_phase_message("worker", "backend={backend_name} output={obj_path}", err.message)
             )
         val bootstrap_obj = llvm_bootstrap_last_object_path()
-        if bootstrap_obj != "" and file_copy(bootstrap_obj, obj_path):
+        if _bootstrap_publish_llvm_object(bootstrap_obj, obj_path):
             bootstrap_cleanup_llvm_success_artifacts(bootstrap_obj)
             log_phase("aot:bootstrap_native_context:copied_obj")
         else:
@@ -582,7 +591,7 @@ pub fn bootstrap_compile_context_to_native_local(ctx: CompileContext, backend_na
                 bootstrap_llvm_phase_message("worker", "backend={backend_name} output={obj_path}", err.message)
             )
         val bootstrap_obj = llvm_bootstrap_last_object_path()
-        if bootstrap_obj != "" and file_copy(bootstrap_obj, obj_path):
+        if _bootstrap_publish_llvm_object(bootstrap_obj, obj_path):
             bootstrap_cleanup_llvm_success_artifacts(bootstrap_obj)
             log_phase("aot:bootstrap_native_local_real:copied_obj")
         else:

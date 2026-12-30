@@ -1,6 +1,6 @@
 """Linux LLVM runtime link planning; no profile admission is inferred."""
 use std.spec.*
-use compiler.driver.driver_xray_llvm_link.{xray_llvm_target_is_windows_v1, xray_llvm_windows_compile_args_v1, xray_llvm_link_needed_v1, xray_llvm_link_libraries_v1, xray_llvm_link_libraries_for_target_v1, xray_llvm_adapter_flags_v1, xray_llvm_runtime_query_args_v1, xray_llvm_runtime_archive_path_valid_v1, xray_llvm_runtime_arch_name_v1, xray_llvm_runtime_arch_path_valid_v1, xray_llvm_resident_args_v1, xray_llvm_semantic_link_flags_v1, xray_llvm_semantic_link_flags_for_target_v1}
+use compiler.driver.driver_xray_llvm_link.{xray_llvm_target_is_windows_v1, xray_llvm_windows_compile_args_v1, xray_llvm_is_debug_spy_plugin_v1, xray_llvm_link_needed_v1, xray_llvm_link_needed_for_plugin_v1, xray_llvm_link_objects_for_plugin_v1, xray_llvm_link_libraries_v1, xray_llvm_link_libraries_for_target_v1, xray_llvm_adapter_flags_v1, xray_llvm_runtime_query_args_v1, xray_llvm_runtime_archive_path_valid_v1, xray_llvm_runtime_arch_name_v1, xray_llvm_runtime_arch_path_valid_v1, xray_llvm_resident_args_v1, xray_llvm_semantic_link_flags_v1, xray_llvm_semantic_link_flags_for_target_v1}
 
 describe "LLVM XRay executable runtime link":
     it "does not inspect an unresolved target for Off or native backend":
@@ -115,3 +115,27 @@ describe "LLVM architecture-suffixed runtime archive discovery":
         expect(xray_llvm_runtime_arch_path_valid_v1("/llvm/libclang_rt.xray-aarch64.a", "x86_64-unknown-linux-gnu")).to_equal(false)
         expect(xray_llvm_runtime_arch_path_valid_v1("/llvm/libclang_rt.xray-basic-aarch64.a", "aarch64-unknown-linux-gnu")).to_equal(false)
         expect(xray_llvm_runtime_arch_path_valid_v1("/llvm/\nlibclang_rt.xray-aarch64.a", "aarch64-unknown-linux-gnu")).to_equal(false)
+
+
+describe "P4a debug spy plugin shared-library XRay policy":
+    it "classifies non-release plugin provider entries as debug spy plugins":
+        expect(xray_llvm_is_debug_spy_plugin_v1(true, false, "src/plugins/backend_c/provider_entry.spl")).to_equal(true)
+        expect(xray_llvm_is_debug_spy_plugin_v1(true, false, "/abs/src/plugins/backend_wasm/provider_entry.spl")).to_equal(true)
+        expect(xray_llvm_is_debug_spy_plugin_v1(true, true, "src/plugins/backend_c/provider_entry.spl")).to_equal(false)
+        expect(xray_llvm_is_debug_spy_plugin_v1(false, false, "src/plugins/backend_c/provider_entry.spl")).to_equal(false)
+        expect(xray_llvm_is_debug_spy_plugin_v1(true, false, "src/app/cli/main.spl")).to_equal(false)
+
+    it "passes ELF shared debug-spy plugin objects unchanged while keeping non-plugin shared builds fail-closed":
+        val objs = ["a.o", "b.o"]
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "x86_64-unknown-linux-gnu", true, true).unwrap()).to_equal(true)
+        val linux_plugin = xray_llvm_link_objects_for_plugin_v1(objs, true, "llvm", "x86_64-unknown-linux-gnu", true, true)
+        expect(linux_plugin.is_ok()).to_equal(true)
+        expect(linux_plugin.unwrap()).to_equal(objs)
+
+        val bsd_plugin = xray_llvm_link_objects_for_plugin_v1(objs, true, "llvm", "x86_64-unknown-freebsd", true, true)
+        expect(bsd_plugin.is_ok()).to_equal(true)
+        expect(bsd_plugin.unwrap()).to_equal(objs)
+
+        val linux_non_plugin = xray_llvm_link_objects_for_plugin_v1(objs, true, "llvm", "x86_64-unknown-linux-gnu", true, false)
+        expect(linux_non_plugin.is_err()).to_equal(true)
+        expect(linux_non_plugin.unwrap_err()).to_contain("XRAY-E-LLVM-IMAGE")

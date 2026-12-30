@@ -39,6 +39,11 @@ fn _qmp_sffi_close(fd: i64) -> bool:
     unsafe(capabilities: [ffi]):
         rt_fd_close(fd)
 use std.io_runtime.{thread_sleep}
+use std.common.json.serializer.{json_escape_string}
+
+val QMP_MAX_LINE_BYTES: i64 = 65536
+val QMP_MAX_PATH_BYTES: i64 = 4096
+val QMP_MAX_SNAPSHOT_NAME_BYTES: i64 = 128
 
 # ============================================================================
 # QMP Client
@@ -52,16 +57,78 @@ struct QmpClient:
 # Internal helpers
 # ============================================================================
 
+fn _qmp_has_control(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn qmp_is_valid_snapshot_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n <= 0 or n > QMP_MAX_SNAPSHOT_NAME_BYTES:
+        return false
+    if name.starts_with("-") or name.starts_with(".") or name.contains(".."):
+        return false
+    var i = 0
+    while i < n:
+        val b = name.byte_at(i)
+        val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val is_digit = b >= 48 and b <= 57
+        val is_punct = b == 95 or b == 45 or b == 46
+        if not is_alpha and not is_digit and not is_punct:
+            return false
+        i = i + 1
+    true
+
+fn qmp_is_safe_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n <= 0 or n > QMP_MAX_PATH_BYTES:
+        return false
+    if path.starts_with("-") or _qmp_has_control(path):
+        return false
+    if path.contains("\"") or path.contains("\\"):
+        return false
+    if path == ".." or path.starts_with("../") or path.contains("/../") or path.ends_with("/.."):
+        return false
+    true
+
+fn qmp_build_hmc_json(command_line: text) -> text:
+    val escaped = json_escape_string(command_line)
+    "{" + "\"execute\": \"human-monitor-command\", \"arguments\": " + "{" + "\"command-line\": \"" + escaped + "\"" + "}" + "}"
+
 fn qmp_write_line(fd: i64, json: text) -> bool:
     """Write a JSON line (appends newline) to the socket fd."""
+    if fd < 0:
+        return false
+    val payload_bytes = json.byte_len()
+    if payload_bytes <= 0 or payload_bytes > QMP_MAX_LINE_BYTES:
+        return false
+    if json.contains("\n") or json.contains("\r") or _qmp_has_control(json):
+        return false
     val line = "{json}\n"
     val n = _qmp_sffi_write(fd, line, line.byte_len())
     n >= 0
 
+# One line to a guest socket that has no greeting (a serial port).
+# @allow(primitive_api)  # reason: a socket path and a line are text; the line is sent or not
+pub fn qemu_socket_send_line(socket_path: text, line: text) -> bool:
+    val fd = _qmp_sffi_connect(socket_path)
+    if fd < 0:
+        return false
+    val ok = qmp_write_line(fd, line)
+    val _ = _qmp_sffi_close(fd)
+    ok
+
 fn qmp_read_line(fd: i64) -> text:
     """Read one newline-terminated JSON response (up to 64 KB)."""
+    if fd < 0:
+        return ""
     # stop_byte = 10 = '\n'
-    _qmp_sffi_read_until(fd, 10, 65536)
+    _qmp_sffi_read_until(fd, 10, QMP_MAX_LINE_BYTES)
 
 fn qmp_read_reply(fd: i64) -> text:
     """Read until a concrete QMP reply is seen.
@@ -92,6 +159,9 @@ fn qmp_connect(socket_path: text) -> QmpClient:
     qmp_capabilities so the session enters command mode.
     Returns a QmpClient with fd >= 0 on success, fd == -1 on failure.
     """
+    if socket_path.byte_len() == 0 or socket_path.byte_len() > QMP_MAX_PATH_BYTES or _qmp_has_control(socket_path):
+        print "[qmp] invalid socket path"
+        return QmpClient(socket_path: "", fd: -1)
     var attempt: i64 = 0
     var last_error = "connect failed"
     while attempt < 25:
@@ -114,7 +184,7 @@ fn qmp_connect(socket_path: text) -> QmpClient:
                 else:
                     # Read capabilities ACK ({"return": {}})
                     val ack = qmp_read_reply(fd)
-                    if ack.contains("error"):
+                    if ack.contains("\"error\""):
                         last_error = "qmp_capabilities error: {ack}"
                     elif ack.len() > 0:
                         return QmpClient(socket_path: socket_path, fd: fd)
@@ -143,7 +213,7 @@ fn qmp_disconnect(client: QmpClient) -> bool:
 # Internal: Send QMP Command on persistent fd
 # ============================================================================
 
-fn qmp_send(client: QmpClient, json_payload: text) -> (text, text, i64):
+pub fn qmp_send(client: QmpClient, json_payload: text) -> (text, text, i64):
     """Send a QMP JSON command on the persistent fd.
 
     Returns (response_line, "", 0) on success, ("", error_text, 1) on failure.
@@ -164,7 +234,7 @@ fn qmp_send_check(client: QmpClient, json_payload: text, label: text) -> bool:
     if exit_code != 0:
         print "[qmp] {label} failed: {err}"
         return false
-    if out.contains("error"):
+    if out.contains("\"error\""):
         print "[qmp] {label} error: {out}"
         return false
     true
@@ -174,13 +244,17 @@ fn qmp_send_check(client: QmpClient, json_payload: text, label: text) -> bool:
 # ============================================================================
 
 fn qmp_savevm(client: QmpClient, name: text) -> bool:
-    val hmc = "savevm {name}"
-    val json = "{\"execute\": \"human-monitor-command\", \"arguments\": {\"command-line\": \"{hmc}\"" + "}" + "}"
+    if not qmp_is_valid_snapshot_name(name):
+        print "[qmp] savevm rejected invalid snapshot name"
+        return false
+    val json = qmp_build_hmc_json("savevm " + name)
     qmp_send_check(client, json, "savevm '{name}'")
 
 fn qmp_loadvm(client: QmpClient, name: text) -> bool:
-    val hmc = "loadvm {name}"
-    val json = "{\"execute\": \"human-monitor-command\", \"arguments\": {\"command-line\": \"{hmc}\"" + "}" + "}"
+    if not qmp_is_valid_snapshot_name(name):
+        print "[qmp] loadvm rejected invalid snapshot name"
+        return false
+    val json = qmp_build_hmc_json("loadvm " + name)
     qmp_send_check(client, json, "loadvm '{name}'")
 
 # ============================================================================
@@ -188,14 +262,13 @@ fn qmp_loadvm(client: QmpClient, name: text) -> bool:
 # ============================================================================
 
 fn qmp_query_status(client: QmpClient) -> text:
-    val (out, err, exit_code) = qmp_send(client, "{\"execute\": \"query-status\"}")
+    val (out, err, exit_code) = qmp_send(client, "{" + "\"execute\": \"query-status\"" + "}")
     if exit_code != 0:
         return "error: {err}"
     out
 
 fn qmp_system_reset(client: QmpClient) -> bool:
-    val (out, err, exit_code) = qmp_send(client, "{\"execute\": \"system_reset\"}")
-    exit_code == 0
+    qmp_send_check(client, "{" + "\"execute\": \"system_reset\"" + "}", "system_reset")
 
 # ============================================================================
 # Screenshot Capture
@@ -214,10 +287,15 @@ fn qmp_screendump(client: QmpClient, filename: text, format: text) -> bool:
     Returns:
         true if screendump was successful, false on error
     """
-    if client.socket_path.len() == 0:
+    if client.socket_path.byte_len() == 0:
         print "[qmp] screendump failed: empty socket path"
         return false
-    val _format_hint = format
-    val hmc = "screendump {filename}"
-    val json = "{\"execute\": \"human-monitor-command\", \"arguments\": {\"command-line\": \"{hmc}\"" + "}" + "}"
+    if not qmp_is_safe_path(filename):
+        print "[qmp] screendump failed: invalid output path"
+        return false
+    val fmt = format.trim().lower()
+    if fmt != "" and fmt != "png" and fmt != "ppm":
+        print "[qmp] screendump failed: unsupported format"
+        return false
+    val json = qmp_build_hmc_json("screendump " + filename)
     qmp_send_check(client, json, "screendump")

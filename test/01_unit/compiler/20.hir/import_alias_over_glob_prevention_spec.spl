@@ -1,0 +1,79 @@
+# Purpose and audience: compiler engineers who own cross-module symbol identity
+# in HIR lowering.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl
+"""
+# An aliased import wins over earlier glob imports of the same name
+
+Prevention for `selfhost_import_alias_lost_to_glob_bound_type_2026-12-22`.
+`import_alias_same_named_class_spec.spl` holds the reported shape, one class
+behind one glob. This spec covers what else a glob can bind: a struct, an
+enum, and two globs before the alias. It also pins the other side: without an
+alias the glob's own type stays.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# @tag:imports
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+
+val shared_src = "pub struct Shared:\n    n: i64\n"
+val probe_src = "\nfn probe(d: Core) -> i64:\n    1\n"
+
+fn owner_of_core(core_src: text, imports: text) -> text:
+    """`module::name` of the type that `Core` names in app.main, plus any HIR error."""
+    val log = Logger(level: 0)
+    val names = ["lib.core", "lib.extra", "lib.shared", "app.main"]
+    val texts = [core_src, "pub struct Core:\n    e: i64\n", shared_src, imports + probe_src]
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for i in 0..names.len():
+        val path = names[i].replace(".", "/") + ".spl"
+        modules[names[i]] = parse_full_frontend(texts[i], path, names[i], log)
+        sources = sources + [SourceFile(path: path, content: texts[i], module_name: names[i])]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(modules["app.main"])
+    var owner = "<no probe>"
+    for f in hir.functions.values():
+        if f.name == "probe":
+            match f.params[0].type_.kind:
+                case HirTypeKind.Named(sym, _):
+                    val found: HirSymbol = hir.symbols.symbols[sym.id]
+                    owner = (found.defining_module ?? "?") + "::" + found.name
+                case _: owner = "<not named>"
+    for e in lowering.errors:
+        owner = owner + " error: " + e.message
+    owner
+
+val STRUCT_CORE = "pub struct Core:\n    a: i64\n"
+val ENUM_CORE = "pub enum Core:\n    A\n    B\n"
+val GLOB = "use lib.core.*\n"
+val ALIAS = "use lib.shared.\{Shared as Core\}\n"
+
+describe "an aliased import after a glob":
+    it "names its own type when the glob brings a struct":
+        step("glob with a struct Core, then the alias")
+        expect(owner_of_core(STRUCT_CORE, GLOB + ALIAS)).to_equal("lib.shared::Shared")
+
+    it "names its own type when the glob brings an enum":
+        step("glob with an enum Core, then the alias")
+        expect(owner_of_core(ENUM_CORE, GLOB + ALIAS)).to_equal("lib.shared::Shared")
+
+    it "names its own type after two globs":
+        step("two globs with a Core each, then the alias")
+        expect(owner_of_core(STRUCT_CORE, GLOB + "use lib.extra.*\n" + ALIAS)).to_equal("lib.shared::Shared")
+
+    it "leaves the glob's type alone when nothing is aliased":
+        step("glob and a plain import of another name")
+        expect(owner_of_core(STRUCT_CORE, GLOB + "use lib.shared.\{Shared\}\n")).to_equal("lib.core::Core")

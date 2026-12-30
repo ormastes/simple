@@ -1,0 +1,252 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native `[Trait]` list equality with untyped mixed literals
+
+Reproducer and prevention spec for:
+`native_equality_with_untyped_mixed_literal_2026-12-24`
+
+Verifies MIR lowering and LLVM IR generation so `==` / `!=` between a typed
+`[Trait]` / `[[Trait]]` / `[Trait?]` list and an untyped mixed array literal
+(or `if` / `match` yielding untyped literals) propagates the peer's `[Trait]`
+expected element type, boxes each concrete element into a trait fat-object,
+and compares elements via trait vtable `CallIndirect` (never raw `rt_native_eq`).
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+val SHAPES_PRELUDE = r"""trait Shape:
+    fn area() -> i64
+
+class Sq:
+    w: i64
+
+struct Pt:
+    x: i64
+
+impl Shape for Sq:
+    fn area() -> i64:
+        self.w
+
+impl Shape for Pt:
+    fn area() -> i64:
+        self.x
+"""
+
+struct TraitListEqAudit:
+    parse_error: text
+    hir_errors: i64
+    mir_errors: i64
+    llvm_errors: i64
+    fn_count: i64
+    indirect_calls: i64
+    array_len_calls: i64
+    runtime_eq_calls: [text]
+    llvm_ir: text
+
+fn audit_trait_list_eq(src: text, mod_name: text, fn_match: text) -> TraitListEqAudit:
+    val file = "testdata/" + mod_name + ".spl"
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return TraitListEqAudit(
+            parse_error: parser_get_errors().join("; "),
+            hir_errors: 0,
+            mir_errors: 0,
+            llvm_errors: 0,
+            fn_count: 0,
+            indirect_calls: 0,
+            array_len_calls: 0,
+            runtime_eq_calls: [],
+            llvm_ir: ""
+        )
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = mir_lowering.lower_module(hir)
+    var fn_count = 0
+    var indirect_calls = 0
+    var array_len_calls = 0
+    var runtime_eq_calls: [text] = []
+    for func in mir.functions.values():
+        if func.name == fn_match or func.name.ends_with("." + fn_match):
+            fn_count = fn_count + 1
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.CallIndirect(_, _, _, _):
+                            indirect_calls = indirect_calls + 1
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == "rt_array_len":
+                                        array_len_calls = array_len_calls + 1
+                                    if ["rt_native_eq", "rt_contains", "rt_array_index_of"].contains(cname):
+                                        runtime_eq_calls = runtime_eq_calls.push(cname)
+                                case _: ()
+                        case _: ()
+    var llvm = MirToLlvm.create(mod_name, CodegenTarget.X86_64, None)
+    val ir = llvm.translate_module(mir)
+    TraitListEqAudit(
+        parse_error: "",
+        hir_errors: hir_lowering.errors.len(),
+        mir_errors: mir_lowering.errors.len(),
+        llvm_errors: llvm.codegen_errors.len(),
+        fn_count: fn_count,
+        indirect_calls: indirect_calls,
+        array_len_calls: array_len_calls,
+        runtime_eq_calls: runtime_eq_calls,
+        llvm_ir: ir
+    )
+
+describe "native [Trait] equality with untyped mixed literals":
+    it "lowers open_mixed_literal.spl fixture using trait table equality for both typed and untyped comparisons":
+        val fixture = file_read("test/fixtures/compiler/trait_object_equality/open_mixed_literal.spl")
+        val a = audit_trait_list_eq(fixture, "open_mixed_literal_fixture", "main")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(a.fn_count).to_equal(1)
+        expect(a.runtime_eq_calls).to_equal([])
+        expect(a.indirect_calls >= 2).to_equal(true)
+        expect(a.array_len_calls >= 4).to_equal(true)
+        expect(a.llvm_ir).to_contain("__simple_trait_eq_")
+        expect(a.llvm_ir).to_contain("@rt_array_len")
+
+    it "boxes untyped mixed literal on RHS and LHS of == and !=":
+        val rhs_eq = SHAPES_PRELUDE + "\nfn target(xs: [Shape], a: Sq) -> bool:\n    xs == [a, Pt(x: 1)]\n"
+        val a1 = audit_trait_list_eq(rhs_eq, "trait_list_rhs_eq", "target")
+        expect(a1.parse_error).to_equal("")
+        expect(a1.hir_errors).to_equal(0)
+        expect(a1.mir_errors).to_equal(0)
+        expect(a1.llvm_errors).to_equal(0)
+        expect(a1.fn_count).to_equal(1)
+        expect(a1.runtime_eq_calls).to_equal([])
+        expect(a1.indirect_calls > 0).to_equal(true)
+
+        val lhs_eq = SHAPES_PRELUDE + "\nfn target(xs: [Shape], a: Sq) -> bool:\n    [a, Pt(x: 1)] == xs\n"
+        val a2 = audit_trait_list_eq(lhs_eq, "trait_list_lhs_eq", "target")
+        expect(a2.parse_error).to_equal("")
+        expect(a2.hir_errors).to_equal(0)
+        expect(a2.mir_errors).to_equal(0)
+        expect(a2.llvm_errors).to_equal(0)
+        expect(a2.fn_count).to_equal(1)
+        expect(a2.runtime_eq_calls).to_equal([])
+        expect(a2.indirect_calls > 0).to_equal(true)
+
+        val rhs_ne = SHAPES_PRELUDE + "\nfn target(xs: [Shape], a: Sq) -> bool:\n    xs != [a, Pt(x: 1)]\n"
+        val a3 = audit_trait_list_eq(rhs_ne, "trait_list_rhs_ne", "target")
+        expect(a3.parse_error).to_equal("")
+        expect(a3.hir_errors).to_equal(0)
+        expect(a3.mir_errors).to_equal(0)
+        expect(a3.llvm_errors).to_equal(0)
+        expect(a3.fn_count).to_equal(1)
+        expect(a3.runtime_eq_calls).to_equal([])
+        expect(a3.indirect_calls > 0).to_equal(true)
+
+        val lhs_ne = SHAPES_PRELUDE + "\nfn target(xs: [Shape], a: Sq) -> bool:\n    [a, Pt(x: 1)] != xs\n"
+        val a4 = audit_trait_list_eq(lhs_ne, "trait_list_lhs_ne", "target")
+        expect(a4.parse_error).to_equal("")
+        expect(a4.hir_errors).to_equal(0)
+        expect(a4.mir_errors).to_equal(0)
+        expect(a4.llvm_errors).to_equal(0)
+        expect(a4.fn_count).to_equal(1)
+        expect(a4.runtime_eq_calls).to_equal([])
+        expect(a4.indirect_calls > 0).to_equal(true)
+
+    it "handles empty literal [] on either side of [Trait] == and !=":
+        val rhs_empty = SHAPES_PRELUDE + "\nfn target(xs: [Shape]) -> bool:\n    xs == []\n"
+        val a1 = audit_trait_list_eq(rhs_empty, "trait_list_rhs_empty", "target")
+        expect(a1.parse_error).to_equal("")
+        expect(a1.hir_errors).to_equal(0)
+        expect(a1.mir_errors).to_equal(0)
+        expect(a1.llvm_errors).to_equal(0)
+        expect(a1.fn_count).to_equal(1)
+        expect(a1.runtime_eq_calls).to_equal([])
+        expect(a1.array_len_calls >= 2).to_equal(true)
+
+        val lhs_empty = SHAPES_PRELUDE + "\nfn target(xs: [Shape]) -> bool:\n    [] != xs\n"
+        val a2 = audit_trait_list_eq(lhs_empty, "trait_list_lhs_empty", "target")
+        expect(a2.parse_error).to_equal("")
+        expect(a2.hir_errors).to_equal(0)
+        expect(a2.mir_errors).to_equal(0)
+        expect(a2.llvm_errors).to_equal(0)
+        expect(a2.fn_count).to_equal(1)
+        expect(a2.runtime_eq_calls).to_equal([])
+        expect(a2.array_len_calls >= 2).to_equal(true)
+
+    it "propagates [Trait], [[Trait]], and [Trait?] through if/match and nested/optional literals":
+        val if_rhs = SHAPES_PRELUDE + "\nfn target(xs: [Shape], a: Sq, c: bool) -> bool:\n    xs == (if c: [a, Pt(x: 1)] else: [Pt(x: 2)])\n"
+        val a1 = audit_trait_list_eq(if_rhs, "trait_list_if_rhs", "target")
+        expect(a1.parse_error).to_equal("")
+        expect(a1.hir_errors).to_equal(0)
+        expect(a1.mir_errors).to_equal(0)
+        expect(a1.llvm_errors).to_equal(0)
+        expect(a1.runtime_eq_calls).to_equal([])
+        expect(a1.indirect_calls > 0).to_equal(true)
+
+        val match_rhs = SHAPES_PRELUDE + "\nfn target(xs: [Shape], a: Sq, k: i64) -> bool:\n    xs == (match k:\n        case 0: [a, Pt(x: 1)]\n        case _: []\n    )\n"
+        val a2 = audit_trait_list_eq(match_rhs, "trait_list_match_rhs", "target")
+        expect(a2.parse_error).to_equal("")
+        expect(a2.hir_errors).to_equal(0)
+        expect(a2.mir_errors).to_equal(0)
+        expect(a2.llvm_errors).to_equal(0)
+        expect(a2.runtime_eq_calls).to_equal([])
+        expect(a2.indirect_calls > 0).to_equal(true)
+
+        val nested_rhs = SHAPES_PRELUDE + "\nfn target(xss: [[Shape]], a: Sq) -> bool:\n    xss == [[a, Pt(x: 1)], [Pt(x: 2)]] and xss != []\n"
+        val a3 = audit_trait_list_eq(nested_rhs, "trait_list_nested_rhs", "target")
+        expect(a3.parse_error).to_equal("")
+        expect(a3.hir_errors).to_equal(0)
+        expect(a3.mir_errors).to_equal(0)
+        expect(a3.llvm_errors).to_equal(0)
+        expect(a3.runtime_eq_calls).to_equal([])
+        expect(a3.indirect_calls > 0).to_equal(true)
+
+        val opt_rhs = SHAPES_PRELUDE + "\nfn target(opts: [Shape?], a: Sq) -> bool:\n    opts == [a, nil, Pt(x: 1)]\n"
+        val a4 = audit_trait_list_eq(opt_rhs, "trait_list_opt_rhs", "target")
+        expect(a4.parse_error).to_equal("")
+        expect(a4.hir_errors).to_equal(0)
+        expect(a4.mir_errors).to_equal(0)
+        expect(a4.llvm_errors).to_equal(0)
+        expect(a4.runtime_eq_calls).to_equal([])
+        expect(a4.indirect_calls > 0).to_equal(true)
+
+    it "covers mismatched element/length comparisons and keeps plain [i64] equality on rt_native_eq (negative controls)":
+        val mismatch_elem = SHAPES_PRELUDE + "\nfn target(xs: [Shape], a: Sq) -> bool:\n    xs == [a, Pt(x: 99)] or xs == [a]\n"
+        val a1 = audit_trait_list_eq(mismatch_elem, "trait_list_mismatch_ctrl", "target")
+        expect(a1.parse_error).to_equal("")
+        expect(a1.hir_errors).to_equal(0)
+        expect(a1.mir_errors).to_equal(0)
+        expect(a1.llvm_errors).to_equal(0)
+        expect(a1.runtime_eq_calls).to_equal([])
+        expect(a1.indirect_calls >= 2).to_equal(true)
+        expect(a1.array_len_calls >= 4).to_equal(true)
+
+        val plain_ints = "fn target(xs: [i64]) -> bool:\n    xs == [1, 2]\n"
+        val a2 = audit_trait_list_eq(plain_ints, "plain_int_list_eq_ctrl", "target")
+        expect(a2.parse_error).to_equal("")
+        expect(a2.hir_errors).to_equal(0)
+        expect(a2.mir_errors).to_equal(0)
+        expect(a2.llvm_errors).to_equal(0)
+        expect(a2.runtime_eq_calls).to_equal(["rt_native_eq"])
+        expect(a2.indirect_calls).to_equal(0)

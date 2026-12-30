@@ -1,0 +1,58 @@
+# @cover src/compiler_rust/compiler/src/interpreter_extern/posix_abi.rs
+# @cover src/compiler_rust/compiler/src/interpreter_extern/file_io.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: Linux directory-storage POSIX externs (mkdirat, fchmod, linkat, renameat, unlinkat, flock)
+# and errno capture remain bridged in the seed interpreter
+
+Bug: seed_interp_mkdirat_extern_missing_2026-12-23
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists}
+use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1}
+use std.nogc_sync_mut.io.linux_protected_storage_abi_v1.{
+    mkdirat, fchmod, linkat, renameat, unlinkat, flock, __errno_location,
+    openat, close, free, anchored_linux_directory_flags_v1, anchored_linux_name_v1
+}
+use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u32}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+@when(os="linux"):
+describe "seed interpreter mkdirat extern prevention":
+    it "serves mkdirat, fchmod, linkat, renameat, unlinkat, and flock with real errno":
+        val root = secure_temp_dir(get_temp_dir().replace("\\", "/"), ".simple-mkdirat-prev-").unwrap()
+        var anchor = retained_directory_open_trusted_v1(root).unwrap()
+        var staged = anchor.stage_directory_v1("dir_a", true).unwrap()
+        expect(staged.stage_file_identified_v1("leaf.txt", [65u8, 66u8]).is_ok()).to_be(true)
+        # Duplicate exclusive create must fail closed rather than silently adopting.
+        expect(anchor.stage_directory_v1("dir_a", true).is_err()).to_be(true)
+        expect(file_exists(root + "/dir_a/leaf.txt")).to_be(true)
+
+        val dir_name = anchored_linux_name_v1(root)
+        expect(dir_name != 0).to_be(true)
+        val dfd = openat(-100, dir_name, anchored_linux_directory_flags_v1(), 0u32)
+        free(dir_name)
+        expect(dfd >= 0).to_be(true)
+
+        val sub_name = anchored_linux_name_v1("dir_b")
+        expect(mkdirat(dfd, sub_name, 448u32)).to_equal(0)
+        expect(mkdirat(dfd, sub_name, 448u32)).to_equal(-1)
+        expect(volatile_read_u32(__errno_location())).to_equal(17)
+        expect(fchmod(dfd, 448u32)).to_equal(0)
+        expect(flock(dfd, 6)).to_equal(0)
+        expect(flock(dfd, 8)).to_equal(0)
+        val src_name = anchored_linux_name_v1("dir_a/leaf.txt")
+        val lnk_name = anchored_linux_name_v1("dir_b/linked.txt")
+        val ren_name = anchored_linux_name_v1("dir_b/renamed.txt")
+        expect(linkat(dfd, src_name, dfd, lnk_name, 0)).to_equal(0)
+        expect(renameat(dfd, lnk_name, dfd, ren_name)).to_equal(0)
+        expect(unlinkat(dfd, ren_name, 0)).to_equal(0)
+        expect(unlinkat(dfd, sub_name, 512)).to_equal(0)
+        expect(close(dfd)).to_equal(0)
+        free(sub_name)
+        free(src_name)
+        free(lnk_name)
+        free(ren_name)
+        expect(staged.close()).to_be(true)
+        expect(anchor.close()).to_be(true)
+@end

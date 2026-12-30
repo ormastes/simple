@@ -6,6 +6,7 @@ use std.nogc_async_mut.smtp.mime.{
     mime_generate_boundary, mime_boundary_start, mime_boundary_end
 }
 use std.nogc_async_mut.smtp.utilities.{base64_encode_with_line_breaks}
+use std.common.base_encoding.utilities.{base_encoding_text_to_bytes}
 # Header lines are built by the SMTP owner (config/api/capability_owners.sdn
 # `mail_smtp` = std.nogc_sync_mut.smtp): header_field checks the field name and
 # keeps the value to one line, header_param_quoted escapes a quoted parameter,
@@ -38,16 +39,28 @@ fn email_is_valid_char(ch: text) -> bool:
     var is_digit = ch >= "0" and ch <= "9"
     return is_digit
 
+val SMTP_MAX_RECIPIENTS: i64 = 1000
+val SMTP_MAX_EMAIL_BYTES: i64 = 254
+
 fn email_validate(email: text) -> bool:
+    var len = email.byte_len()
+    if len == 0 or len > SMTP_MAX_EMAIL_BYTES:
+        return false
+
     var at_pos = email.index_of("@")
     if at_pos == -1:
         return false
 
+    val raw_bytes = base_encoding_text_to_bytes(email)
+    for raw in raw_bytes:
+        val b = raw as i64
+        if b <= 32 or b == 127 or b == 60 or b == 62 or b == 59 or b == 44 or b == 34 or b == 92:
+            return false
+
     var at_count = 0
     var i = 0
-    var len = email.length()
     while i < len:
-        var ch = email.char_at(i)
+        var ch = email.substring(i, i + 1)
         if ch == "@":
             at_count = at_count + 1
         i = i + 1
@@ -59,13 +72,15 @@ fn email_validate(email: text) -> bool:
     var domain_part_start = at_pos + 1
     var domain_part = email.substring(domain_part_start, len)
 
-    if local_part.length() == 0:
+    if local_part.byte_len() == 0:
         return false
-    if domain_part.length() == 0:
+    if domain_part.byte_len() == 0:
         return false
 
     var dot_pos = domain_part.index_of(".")
     if dot_pos == -1:
+        return false
+    if domain_part.starts_with(".") or domain_part.ends_with(".") or domain_part.contains(".."):
         return false
 
     return true
@@ -104,10 +119,15 @@ fn email_parse_address(full_address: text) -> text:
     var start_pos = start_bracket + 1
     return full_address.substring(start_pos, end_bracket)
 
+fn _email_strip_ctl(value: text) -> text:
+    value.replace("\r", "").replace("\n", "").replace("\0", "")
+
 fn email_format_address(email: text, display_name: text) -> text:
-    if display_name.length() == 0:
-        return email
-    return "{display_name} <{email}>"
+    val clean_email = _email_strip_ctl(email)
+    val clean_name = _email_strip_ctl(display_name)
+    if clean_name.length() == 0:
+        return clean_email
+    return "{clean_name} <{clean_email}>"
 
 fn email_list_to_recipients(emails: text) -> [text]:
     var parts = emails.split(",")
@@ -115,7 +135,7 @@ fn email_list_to_recipients(emails: text) -> [text]:
     var i = 0
     var count = parts.length()
 
-    while i < count:
+    while i < count and result.length() < SMTP_MAX_RECIPIENTS:
         var email = parts.get(i)
         var trimmed = email.trim()
         if trimmed.length() > 0:
@@ -125,12 +145,13 @@ fn email_list_to_recipients(emails: text) -> [text]:
     return result
 
 fn email_sanitize_subject(subject: text) -> text:
-    var result = subject.replace("\r", "")
-    var result2 = result.replace("\n", "")
-    return result2
+    return _email_strip_ctl(subject)
 
 fn email_sanitize_body(body: text) -> text:
-    var result = body.replace("\n.\n", "\n..\n")
+    var result = body
+    if result.starts_with(".\r\n") or result.starts_with(".\n") or result == ".":
+        result = "." + result
+    result = result.replace("\n.\n", "\n..\n")
     var result2 = result.replace("\r\n.\r\n", "\r\n..\r\n")
     return result2
 
@@ -185,6 +206,8 @@ pub fn header_custom(name: text, value: text) -> text:
 # Header Folding (RFC 5322)
 
 fn header_fold_line(header: text, max_length: i64) -> text:
+    if max_length <= 0:
+        return header
     var len = header.length()
     if len <= max_length:
         return header
@@ -329,7 +352,7 @@ fn message_build_forward(original_from: text, from: text, to: text, subject: tex
     parts.push(preamble)
     parts.push("\r\n\r\n")
     parts.push("---------- Forwarded message ---------\r\n")
-    parts.push("From: {original_from}\r\n")
+    parts.push(header_from(original_from))
     parts.push("\r\n")
     parts.push(original_body)
     parts.push("\r\n")
@@ -372,7 +395,8 @@ fn message_has_header(message: text, header_name: text) -> bool:
 fn message_id_generate(domain: text) -> text:
     var timestamp = "1234567890"
     var random = "abcdef"
-    return "{timestamp}.{random}@{domain}"
+    var clean_domain = _email_strip_ctl(domain)
+    return "{timestamp}.{random}@{clean_domain}"
 
 fn date_rfc5322_format(timestamp: i64) -> text:
     return "Mon, 01 Jan 2024 12:00:00 +0000"

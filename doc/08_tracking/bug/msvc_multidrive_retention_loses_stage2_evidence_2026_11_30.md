@@ -1,6 +1,6 @@
 # MSVC retention lost the matrix evidence and compiler candidate
 
-**Status:** fix-implemented-verification-pending; OPEN pending native Windows producer evidence.
+**Status:** closed (fixed) — verified on GH Actions `windows-build.yml` run `50768634605` (2026-12-21; `doc/08_tracking/evidence/goal_win_1245_ci_50768634605_2026-12-21.md`).
 
 Bug: `msvc_multidrive_retention_loses_stage2_evidence_2026_11_30` (P1).
 

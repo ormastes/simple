@@ -303,3 +303,10 @@ they stand un-re-run (per runaway guard, prior PASS evidence is not re-executed)
 ## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
 
 **BLOCKED (confirmed)** — Rungs 1-2 re-verified green on refreshed seed (51/51, 25/25 per ne2). Board rung needs physical aarch64 hardware; rung 4 full-kernel gate needs an aarch64 Linux + AAVMF QEMU host. Both outside this lane.
+
+## 2026-12-27 W15-ARM re-check (thor, `d79c435f3f6`)
+
+**OPEN (held)** — Re-ran `scripts/check/check-simpleos-arm64-unified-boot-contract.shs` with `/usr/share/AAVMF/AAVMF_CODE.fd` and `vendor/limine/BOOTAA64.EFI`. Both serial logs printed all 10 markers including `[probe] SIMPLEOS-ARM64-REALFW-BOOT-OK`:
+- Real firmware (`protocol: linux`): printed `[BOOT] ARM64 relocating to link address` and `[BOOT] ARM64 relocated` plus all 10 markers.
+- Legacy `-kernel`: printed all 10 markers with no relocation (outer wrapper hit `timeout -k 5 180`, exit 124, while legacy QEMU sat in `wfe`).
+- Remaining items from Next steps still absent: KEEP-root section GC, `lld -O1` string-merge order, `scripts/check/check-boot-layout-parity.shs`, rung-4 full-kernel ELF, and physical A9 board hardware.

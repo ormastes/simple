@@ -2851,3 +2851,474 @@ fn main() -> i64:
     assert!(before > 0 && after > 0);
     assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
 }
+
+#[test]
+fn live_scope_inline_main_loop_reclaims_class_and_struct_objects() {
+    let _guard = SERIAL.lock().unwrap();
+    for kind in ["class", "struct"] {
+        let source = format!(
+            r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+{kind} BoxItem:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+
+fn main() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    var i: i64 = 0
+    var acc: i64 = 0
+    while i < 500000:
+        val item = BoxItem(a: i, b: i + 1, c: i + 2, d: i + 3)
+        acc = acc + item.a + item.d
+        i = i + 1
+    if not rt_transient_array_scope_end():
+        return -2
+    if acc != 250001000000:
+        return -3
+    0
+"#
+        );
+        let jit = compile(&source, true, |module| {
+            let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+            let count = |name: &str| {
+                main.blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == name))
+                    .count()
+            };
+            assert_eq!(count("rt_object_unscoped"), 1, "{kind}: rt_object_unscoped");
+            assert_eq!(count("rt_object_release_ok"), 1, "{kind}: rt_object_release_ok");
+            assert_eq!(count("rt_free"), 1, "{kind}: rt_free");
+            assert_eq!(count("rt_array_free"), 0, "{kind}: must not emit unguarded rt_array_free");
+        })
+        .unwrap();
+        let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+        let status = unsafe { jit.call_i64_void("main") }.unwrap();
+        let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+        assert_eq!(status, 0, "{kind} checksum");
+        assert!(before > 0 && after > 0);
+        assert!(
+            after - before < 32 * 1024,
+            "{kind} inline while-loop RSS grew from {before} to {after} KiB"
+        );
+    }
+}
+
+#[test]
+fn scope_ended_mid_block_and_early_exits_in_same_function_stay_safe() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+class BoxItem:
+    a: i64
+    b: i64
+
+fn main() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val outer = BoxItem(a: 10, b: 20)
+    var acc: i64 = outer.a + outer.b
+    # End the scope while `outer` is still in scope, then reopen a fresh scope
+    # before block exit so `rt_object_release_ok` must reject `outer`'s retired token.
+    if not rt_transient_array_scope_end():
+        return -2
+    if not rt_transient_array_scope_begin():
+        return -3
+    var i: i64 = 0
+    while i < 100:
+        val item = BoxItem(a: i, b: 1)
+        if i % 2 == 0:
+            acc = acc + item.a
+            i = i + 1
+            continue
+        if i == 51:
+            acc = acc + item.b
+            break
+        acc = acc + item.b
+        i = i + 1
+    if not rt_transient_array_scope_end():
+        return -4
+    acc
+"#;
+    let jit = compile(source, true, |module| {
+        let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+        let ok_calls = main
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_object_release_ok"))
+            .count();
+        assert!(ok_calls >= 3, "expected guarded fallthrough + exit releases, got {ok_calls}");
+    })
+    .unwrap();
+    // outer: 30; evens 0,2,...,50 (26 terms, sum = 26*25 = 650); odds 1,3,...,51 (26 terms * 1 = 26)
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 706);
+}
+
+#[test]
+fn scope_controlling_function_skips_unguarded_array_and_owned_field_frees() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+class Holder:
+    xs: [i64]
+    tag: i64
+
+fn end_scope_and_tag() -> i64:
+    val _ = rt_transient_array_scope_end()
+    7
+
+fn main() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val tmp = [1, 2, 3]
+    val n = tmp.len()
+    val h = Holder(xs: [4, 5], tag: end_scope_and_tag())
+    n + h.tag
+"#;
+    let jit = compile(source, true, |module| {
+        let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+        let array_frees = main
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_array_free"))
+            .count();
+        assert_eq!(
+            array_frees, 0,
+            "scope-controlling function must not emit unguarded rt_array_free for locals or owned fields"
+        );
+    })
+    .unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 10);
+}
+
+#[test]
+fn scope_controlling_function_with_defer_stays_poisoned() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+class BoxItem:
+    a: i64
+
+fn main() -> i64:
+    val _ = rt_transient_array_scope_begin()
+    defer:
+        val _e = rt_transient_array_scope_end()
+    val item = BoxItem(a: 42)
+    item.a
+"#;
+    let jit = compile(source, true, |module| {
+        let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+        let frees = main
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_free"))
+            .count();
+        assert_eq!(frees, 0, "defer must still poison block-local object releases");
+    })
+    .unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 42);
+}
+
+#[test]
+fn factory_calling_scope_end_helper_is_not_released_in_scope_controlling_function() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+class BoxItem:
+    a: i64
+    b: i64
+
+class Maker:
+    tag: i64
+
+    fn make_and_close() -> BoxItem:
+        val b = BoxItem(a: self.tag, b: 20)
+        close_scope()
+        b
+
+fn close_scope():
+    val _ = rt_transient_array_scope_end()
+
+fn make_and_close() -> BoxItem:
+    val b = BoxItem(a: 10, b: 20)
+    close_scope()
+    b
+
+fn run_free_factory() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val x = make_and_close()
+    0
+
+fn run_method_factory(m: Maker) -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val x = m.make_and_close()
+    0
+
+fn main() -> i64:
+    val m = Maker(tag: 10)
+    run_free_factory() + run_method_factory(m)
+"#;
+    let jit = compile(source, true, |module| {
+        for fn_name in ["run_free_factory", "run_method_factory"] {
+            let f = module.functions.iter().find(|f| f.name == fn_name).unwrap();
+            let frees = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_free"))
+                .count();
+            assert_eq!(
+                frees, 0,
+                "{fn_name}: summarized factory call must not be released in a scope-controlling function"
+            );
+        }
+    })
+    .unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 0);
+}
+
+#[test]
+fn lambda_calling_scope_end_disables_unguarded_array_free() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+fn close_in_lambda() -> i64:
+    val tmp = [1, 2, 3]
+    val n = tmp.len()
+    val closer = \: rt_transient_array_scope_end()
+    val _ = closer()
+    n
+
+fn close_in_block_lambda() -> i64:
+    val tmp = [4, 5, 6, 7]
+    val n = tmp.len()
+    val closer = \:
+        val ok = rt_transient_array_scope_end()
+        ok
+    val _ = closer()
+    n
+
+fn main() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val a = close_in_lambda()
+    if not rt_transient_array_scope_begin():
+        return -2
+    val b = close_in_block_lambda()
+    a + b
+"#;
+    let jit = compile(source, true, |module| {
+        for fn_name in ["close_in_lambda", "close_in_block_lambda"] {
+            let f = module.functions.iter().find(|f| f.name == fn_name).unwrap();
+            let array_frees = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_array_free"))
+                .count();
+            assert_eq!(
+                array_frees, 0,
+                "{fn_name}: lambda body invoking rt_transient_array_scope_end must mark has_transient_scope"
+            );
+        }
+    })
+    .unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 7);
+}
+
+#[test]
+fn returned_wide_scalar_option_and_local_wrapped_array_reclaim_in_jit() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"var STASH_WIDE: [i64?] = []
+var G_WIDE: i64? = Some((1 << 62) + 99)
+var STASH_FLOAT: [f64?] = []
+var G_FLOAT_ANY: any = 3.25
+var G_FLOAT_OPT: f64? = Some(4.5)
+
+fn wide(i: i64) -> i64?:
+    if i < 0:
+        return nil
+    Some(i + (1 << 62))
+
+fn wide_u64(i: i64) -> u64?:
+    if i < 0:
+        return nil
+    Some(((1 as u64) << 62) + (i as u64))
+
+fn wide_forward(i: i64) -> i64?:
+    val r: i64? = wide(i)
+    r
+
+fn wide_stashed(i: i64) -> i64?:
+    val o: i64? = Some(i + (1 << 62))
+    STASH_WIDE.push(o)
+    o
+
+fn wide_param(p: i64?) -> i64?:
+    p
+
+fn wide_global() -> i64?:
+    G_WIDE
+
+fn float_stashed(i: i64) -> f64?:
+    val o: f64? = Some(1.5 + (i as f64))
+    STASH_FLOAT.push(o)
+    o
+
+fn float_any_wrap() -> f64?:
+    Some(G_FLOAT_ANY)
+
+fn float_param(p: f64?) -> f64?:
+    p
+
+fn float_global() -> f64?:
+    G_FLOAT_OPT
+
+fn pos_returned_wide_loop(n: i64) -> i64:
+    var i: i64 = 0
+    var hits: i64 = 0
+    while i < n:
+        val o = wide(i)
+        if o.is_some():
+            hits = hits + 1
+        var r: i64? = None
+        r = wide_forward(i)
+        if val v = r:
+            if (v - (1 << 62)) == i:
+                hits = hits + 1
+        val uo = wide_u64(i)
+        if uo.is_some():
+            hits = hits + 1
+        val tmp = wide(i).unwrap()
+        if (tmp - (1 << 62)) == i:
+            hits = hits + 1
+        i = i + 1
+    hits
+
+fn pos_local_wrapped_array_loop(n: i64) -> i64:
+    var i: i64 = 0
+    var hits: i64 = 0
+    while i < n:
+        val lo: [i64]? = Some([i, i + 1, i + 2])
+        if lo.is_some():
+            hits = hits + 1
+        val ro: Result<[i64], text> = Result.Ok([i, i + 2])
+        if ro.is_ok():
+            hits = hits + 1
+        i = i + 1
+    hits
+
+fn neg_escaped_returned_wide(n: i64) -> i64:
+    val a = wide_stashed(n)
+    val b = wide_param(G_WIDE)
+    val c = wide_global()
+    var acc: i64 = 0
+    if a.is_some():
+        acc = acc + 1
+    if b.is_some():
+        acc = acc + 1
+    if c.is_some():
+        acc = acc + 1
+    val s = STASH_WIDE[0]
+    if val v = s:
+        acc = acc + (v - (1 << 62))
+    acc
+
+fn neg_escaped_returned_float() -> i64:
+    val sf = float_stashed(10)
+    val af = float_any_wrap()
+    val pf = float_param(G_FLOAT_OPT)
+    val gf = float_global()
+    var acc: i64 = 0
+    if sf.is_some() and af.is_some() and pf.is_some() and gf.is_some():
+        acc = acc + 1
+    val stashed = STASH_FLOAT[0]
+    if (stashed ?? 0.0) == 11.5 and (G_FLOAT_ANY as f64) == 3.25:
+        acc = acc + 1
+    acc
+
+fn neg_aliased_and_unwrapped_list_opt() -> i64:
+    val xs = [10, 20, 30]
+    val aliased: [i64]? = Some(xs)
+    var acc: i64 = if aliased.is_some(): 1 else: 0
+    val unwrapped: [i64]? = Some([4, 5, 6])
+    val got = unwrapped.unwrap()
+    acc + xs[2] + got[1]
+
+fn main() -> i64:
+    val a = pos_returned_wide_loop(200000)
+    val b = pos_local_wrapped_array_loop(200000)
+    val c = neg_escaped_returned_wide(7)
+    val d = neg_aliased_and_unwrapped_list_opt()
+    val e = neg_escaped_returned_float()
+    if a != 800000 or b != 400000 or c != 10 or d != 36 or e != 2:
+        return -1
+    a + b + c + d + e
+"#;
+    let jit = compile(source, true, |module| {
+        let calls = |fn_name: &str, target_name: &str| {
+            module
+                .functions
+                .iter()
+                .find(|f| f.name == fn_name)
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                .count()
+        };
+        assert!(
+            calls("pos_returned_wide_loop", "rt_option_release_local") >= 4,
+            "expected rt_option_release_local for returned wide i64/u64, reassigned, and unwrap temp"
+        );
+        assert!(
+            calls("pos_local_wrapped_array_loop", "rt_enum_release_fresh") >= 2,
+            "expected rt_enum_release_fresh for local Option<[i64]> and Result<[i64], text>"
+        );
+        assert!(
+            calls("pos_local_wrapped_array_loop", "rt_array_free") >= 2,
+            "expected rt_array_free for local wrapped array literals"
+        );
+        assert_eq!(
+            calls("neg_escaped_returned_wide", "rt_option_release_local"),
+            0,
+            "stashed/param/global returned options must not be released"
+        );
+        assert_eq!(
+            calls("neg_escaped_returned_float", "rt_float_option_release_word"),
+            0,
+            "stashed/any-wrapped/param/global returned float options must not be released"
+        );
+        assert_eq!(
+            calls("neg_aliased_and_unwrapped_list_opt", "rt_enum_release_fresh"),
+            0,
+            "aliased local array or unwrapped list option must not be released"
+        );
+    })
+    .unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let res = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    assert_eq!(res, 1_200_048);
+    assert!(before > 0 && after > 0);
+    assert!(
+        after - before < 32 * 1024,
+        "returned wide + local wrapped array RSS grew from {before} to {after} KiB"
+    );
+}

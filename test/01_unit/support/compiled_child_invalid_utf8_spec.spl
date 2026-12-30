@@ -1,0 +1,62 @@
+# The compiled-child test helpers decode raw bytes with rt_bytes_to_text, which
+# returns nil for invalid UTF-8. Each decoder must name the refusal instead of
+# passing that nil on as text (bug nil_return_non_optional_deferred_2026-10-31).
+use std.spec.*
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.io_runtime.{env_get, env_set, file_write_bytes, file_write, process_run_timeout}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use test.support.compiled_child_authority_v1.{test_compiled_child_authority_v1, test_compiled_child_text_v1}
+
+val INVALID: [u8] = [0xE2u8, 0x28u8, 0xA1u8]
+
+fn _temp() -> text:
+    secure_temp_dir(get_temp_dir(), "child-utf8-").unwrap()
+
+# Set every pair and return the previous values for _set_env to restore.
+fn _set_env(pairs: [(text, text)]) -> [(text, text)]:
+    var saved: [(text, text)] = []
+    for pair in pairs:
+        saved.push((pair.0, env_get(pair.0)))
+        env_set(pair.0, pair.1)
+    saved
+
+fn _run_source(path: text) -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    val binary = if configured == "": "bin/simple" else: configured
+    val (out, err, _code) = process_run_timeout(binary, ["run", path], 120000)
+    out + err
+
+describe "compiled child helpers on invalid UTF-8":
+    it "refuses an owner receipt that is not text":
+        val receipt = _temp() + "/owner.env"
+        expect(file_write_bytes(receipt, INVALID)).to_equal(true)
+        val saved = _set_env([
+            ("SIMPLE_NO_BOOTSTRAP_DELEGATE", "1"),
+            ("SIMPLE_NO_STUB_FALLBACK", "1"),
+            ("SIMPLE_TEST_COMMAND_OWNER_RECEIPT", receipt),
+            ("SIMPLE_TEST_COMMAND_OWNER_RECEIPT_SHA256", sha256_u8_hex(INVALID)),
+            ("SIMPLE_TEST_CHILD_EVIDENCE_DIR", get_temp_dir())])
+        val refused = test_compiled_child_authority_v1("compiler_cli")
+        _set_env(saved)
+        expect(refused.is_err()).to_equal(true)
+        expect(refused.unwrap_err()).to_equal("compiled child owner receipt is not valid UTF-8")
+
+    it "keeps valid child output and aborts on undecodable output":
+        expect(test_compiled_child_text_v1([79u8, 75u8])).to_equal("OK")
+        val output = _run_source("test/fixtures/compiled_child_authority/undecodable_output.spl")
+        expect(output).to_contain("compiled child output is not valid UTF-8 (3 bytes)")
+        expect(output.contains("REACHED")).to_equal(false)
+
+    it "refuses a framed protocol payload that is not text":
+        val dir = _temp()
+        val receipt = "status=complete\nexit_status=0\nquiescent=1\nobserver_errors=0\nmax_rss_kib=5859375\nrss_cap_mode=enforce\n"
+        expect(file_write(dir + "/process.env", receipt)).to_equal(true)
+        expect(file_write_bytes(dir + "/stdout.bin", "Content-Length: 3\r\n\r\n".bytes() + INVALID)).to_equal(true)
+        val saved = _set_env([
+            ("QUALIFICATION_PROTOCOL", "mcp"),
+            ("QUALIFICATION_PROCESS_RECEIPT", dir + "/process.env"),
+            ("QUALIFICATION_STDOUT", dir + "/stdout.bin")])
+        val output = _run_source("test/fixtures/compiled_tool_protocol/verify.spl")
+        _set_env(saved)
+        expect(output).to_contain("protocol qualification framing failed: payload is not valid UTF-8")

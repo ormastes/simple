@@ -3,9 +3,13 @@
 # Core PlatformConfig struct that describes any platform's properties
 # (host, remote target, network peer, cross-compilation target).
 #
-# Auto-detects host platform using existing std.common.target and std.platform.
+# The host is read from the runtime (architecture and OS of the running
+# program); std.common.target only maps the names, because the pure tier cannot
+# ask the runtime.
 
-use std.common.target.{TargetArch, TargetOS, Endian}
+use std.common.target.{TargetArch, TargetOS, Endian, target_arch_from_host_name, target_os_from_host_name}
+use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
+use std.nogc_sync_mut.rt_path_prims.{host_os}
 
 
 # A PlatformConfig describes any platform's properties
@@ -20,18 +24,34 @@ impl PlatformConfig:
     fn to_text() -> text:
         "{self.arch.name()}-{self.os.name()} ({self.endian.name()}, ptr={self.pointer_bytes}, nl={self.newline.len()})"
 
-# Auto-detect host platform (called once, cached)
+# The platform this program runs on: the architecture and OS its runtime was
+# built for (a cross-built program reports its target, not the build machine).
+# An architecture the runtime cannot name is a panic, never a guessed x86_64;
+# an OS outside TargetOS is TargetOS.Unknown.
 fn host_config() -> PlatformConfig:
-    val arch = TargetArch.host()
-    val os = TargetOS.host()
-    val nl = if os == TargetOS.Windows: "\r\n" else: "\n"
-    PlatformConfig(
-        arch: arch,
-        os: os,
-        endian: arch.endianness(),
-        pointer_bytes: arch.pointer_bytes(),
-        newline: nl
-    )
+    match host_config_from(compiled_host_arch_v1() ?? "", host_os()):
+        case Ok(config): config
+        case Err(message): panic(message)
+
+# host_config() for a named host. Err when the architecture name is not a
+# known host architecture.
+# @allow(primitive_api) reason: host names arrive as the runtime's canonical name text
+pub fn host_config_from(arch_name: text, os_name: text) -> Result<PlatformConfig, text>:
+    match target_arch_from_host_name(arch_name):
+        case Some(arch): Ok(make_config(arch, target_os_from_host_name(os_name)))
+        case None: Err("host_config: unknown host architecture '{arch_name}' (os '{os_name}')")
+
+# The newline convention of an OS, by its host_os() name.
+# @allow(primitive_api) reason: OS names arrive as the runtime's canonical name text and a newline is text
+pub fn newline_for_os_name(os_name: text) -> text:
+    if os_name == "windows": "\r\n" else: "\n"
+
+# The newline convention of the OS this program runs on. It never asks for the
+# architecture, so text I/O keeps working on a host whose architecture the
+# runtime cannot name (32-bit, wasm), where host_config() panics.
+# @allow(primitive_api) reason: a newline is text
+pub fn host_newline() -> text:
+    newline_for_os_name(host_os())
 
 # Create config for a known target (cross-compilation, remote peer)
 fn make_config(arch: TargetArch, os: TargetOS) -> PlatformConfig:

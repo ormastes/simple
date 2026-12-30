@@ -33,22 +33,36 @@ fn uint_wrap_width(left: &Value, right: &Value) -> Option<u8> {
     }
 }
 
-/// Width selection for `+ - *`. Like `uint_wrap_width`, but a plain `Int`
-/// operand that cannot be represented in the unsigned operand's width
-/// cannot have been a same-typed literal/value, so it is a wider signed
-/// operand (`u8 * i64`); the operation then stays in i64 instead of
-/// narrowing both sides to the u8 width (`18u8 * 65536` must not become 0).
-fn uint_arith_wrap_width(left: &Value, right: &Value) -> Option<u8> {
-    fn fits(width: u8, v: &Value) -> bool {
-        match (width, v) {
-            (64, _) => true,
-            (w, Value::Int(n)) if w < 64 => *n >= 0 && (*n as u64) < (1u64 << w),
+/// Width selection for binary arithmetic, division, modulo, power, and bitwise
+/// ops involving `Value::UInt`.
+///
+/// A plain `Value::Int` adopts a narrow (`u8`/`u16`/`u32`) unsigned peer's
+/// width only when the `Int` comes from an untyped integer literal whose value
+/// fits in that narrow unsigned range (`200u8 + 100`, `0 + b`, `x * 2`). Any
+/// computed or variable `Value::Int` — including widened `u8 << n` / `u16 << n`
+/// results and `i64` bindings — stays signed `i64` without narrowing to the
+/// narrow unsigned peer (`(b << 1) + 255u8 == 257`, `~((b << 1) | c) == -4`,
+/// `18u8 * 65536 == 1179653`, `200u8 / -3 == -66`). `u64` peers keep 64-bit
+/// unsigned arithmetic.
+///
+/// See doc/08_tracking/bug/seed_interp_widened_u8_shift_is_unsigned_2026-12-23.sdn.
+fn uint_arith_wrap_width(left_expr: &Expr, left: &Value, right_expr: &Expr, right: &Value) -> Option<u8> {
+    fn fits_narrow_literal(width: u8, expr: &Expr, v: &Value) -> bool {
+        match (width, expr, v) {
+            (64, _, _) => true,
+            (w, Expr::Integer(_), Value::Int(n)) if w < 64 => *n >= 0 && (*n as u64) < (1u64 << w),
+            (w, _, Value::Int(_)) if w < 64 => false,
             _ => true,
         }
     }
     match (left, right) {
-        (Value::UInt { width, .. }, other @ Value::Int(_)) | (other @ Value::Int(_), Value::UInt { width, .. })
-            if !fits(*width, other) =>
+        (Value::UInt { width, .. }, other @ Value::Int(_))
+            if !fits_narrow_literal(*width, right_expr, other) =>
+        {
+            None
+        }
+        (other @ Value::Int(_), Value::UInt { width, .. })
+            if !fits_narrow_literal(*width, left_expr, other) =>
         {
             None
         }
@@ -172,6 +186,119 @@ pub(crate) enum StaticIntWidth {
 }
 
 pub(crate) fn static_int_width(expr: &Expr, env: &Env) -> StaticIntWidth {
+    static_int_width_with_fns(expr, env, None)
+}
+
+fn optional_inner_narrow_width(ty: &simple_parser::ast::Type) -> Option<u8> {
+    use simple_parser::ast::Type;
+    let resolved = crate::interpreter::resolve_generic_type_in_scope(ty);
+    match &resolved {
+        Type::Optional(inner) => Env::narrow_signed_width_of(Some(inner)),
+        Type::Generic { name, args } if name == "Option" || name == "Result" => {
+            args.first().and_then(|inner| Env::narrow_signed_width_of(Some(inner)))
+        }
+        Type::Capability { inner, .. } => optional_inner_narrow_width(inner),
+        _ => None,
+    }
+}
+
+fn call_return_narrow_width(
+    callee: &Expr,
+    args: &[simple_parser::ast::Argument],
+    env: &Env,
+    functions: Option<&HashMap<String, Arc<FunctionDef>>>,
+    unwrap_optional: bool,
+) -> StaticIntWidth {
+    use simple_parser::ast::Type;
+    let Some(functions) = functions else {
+        return StaticIntWidth::Wide;
+    };
+    let Expr::Identifier(fn_name) = callee else {
+        return StaticIntWidth::Wide;
+    };
+    let Some(func) = functions.get(fn_name) else {
+        return StaticIntWidth::Wide;
+    };
+    let Some(ret_ty) = func.return_type.as_ref() else {
+        return StaticIntWidth::Wide;
+    };
+    if unwrap_optional {
+        if let Some(w) = optional_inner_narrow_width(ret_ty) {
+            return StaticIntWidth::Narrow(w);
+        }
+    } else if let Some(w) = Env::narrow_signed_width_of(Some(ret_ty)) {
+        return StaticIntWidth::Narrow(w);
+    }
+    // Generic function whose return type is a type parameter `T` (or `T?` when
+    // unwrapping): infer width from the matching argument's static width.
+    let target_tp = if unwrap_optional {
+        match ret_ty {
+            Type::Optional(inner) => match inner.as_ref() {
+                Type::Simple(tp) if func.generic_params.iter().any(|gp| gp == tp) => Some(tp.as_str()),
+                _ => None,
+            },
+            Type::Generic { name, args: targs } if name == "Option" || name == "Result" => {
+                targs.first().and_then(|inner| match inner {
+                    Type::Simple(tp) if func.generic_params.iter().any(|gp| gp == tp) => Some(tp.as_str()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        match ret_ty {
+            Type::Simple(tp) if func.generic_params.iter().any(|gp| gp == tp) => Some(tp.as_str()),
+            _ => None,
+        }
+    };
+    let Some(tp) = target_tp else {
+        return StaticIntWidth::Wide;
+    };
+    for (idx, param) in func.params.iter().enumerate() {
+        let param_matches = matches!(param.ty.as_ref(), Some(Type::Simple(pt)) if pt == tp);
+        if !param_matches {
+            continue;
+        }
+        let arg_expr = args
+            .iter()
+            .find(|a| a.name.as_deref() == Some(param.name.as_str()))
+            .or_else(|| args.get(idx))
+            .map(|a| &a.value);
+        if let Some(arg_expr) = arg_expr {
+            let w = static_int_width_with_fns(arg_expr, env, Some(functions));
+            if matches!(w, StaticIntWidth::Narrow(_)) {
+                return w;
+            }
+        }
+    }
+    StaticIntWidth::Wide
+}
+
+fn tuple_slot_narrow_width(
+    receiver: &Expr,
+    index: usize,
+    env: &Env,
+    functions: Option<&HashMap<String, Arc<FunctionDef>>>,
+) -> StaticIntWidth {
+    use simple_parser::ast::Type;
+    match receiver {
+        Expr::Tuple(elems) => elems
+            .get(index)
+            .map_or(StaticIntWidth::Wide, |e| static_int_width_with_fns(e, env, functions)),
+        Expr::Identifier(name) => match env.declared_slot_type(name) {
+            Some(Type::Tuple(elem_tys)) => Env::narrow_signed_width_of(elem_tys.get(index))
+                .map_or(StaticIntWidth::Wide, StaticIntWidth::Narrow),
+            _ => StaticIntWidth::Wide,
+        },
+        _ => StaticIntWidth::Wide,
+    }
+}
+
+pub(crate) fn static_int_width_with_fns(
+    expr: &Expr,
+    env: &Env,
+    functions: Option<&HashMap<String, Arc<FunctionDef>>>,
+) -> StaticIntWidth {
     use simple_parser::NumericSuffix;
     match expr {
         Expr::Integer(_) => StaticIntWidth::Literal,
@@ -185,16 +312,64 @@ pub(crate) fn static_int_width(expr: &Expr, env: &Env) -> StaticIntWidth {
             let resolved = crate::interpreter::resolve_generic_type_in_scope(target_type);
             Env::narrow_signed_width_of(Some(&resolved)).map_or(StaticIntWidth::Wide, StaticIntWidth::Narrow)
         }
+        Expr::UnwrapOrReturn { expr: inner, .. }
+        | Expr::Coalesce { expr: inner, .. }
+        | Expr::UnwrapOr { expr: inner, .. }
+        | Expr::UnwrapElse { expr: inner, .. } => {
+            let unwrapped = match inner.as_ref() {
+                Expr::Identifier(name) => env
+                    .declared_slot_type(name)
+                    .and_then(optional_inner_narrow_width)
+                    .map_or(StaticIntWidth::Wide, StaticIntWidth::Narrow),
+                Expr::Call { callee, args } => call_return_narrow_width(callee, args, env, functions, true),
+                other => static_int_width_with_fns(other, env, functions),
+            };
+            if matches!(unwrapped, StaticIntWidth::Narrow(_)) {
+                unwrapped
+            } else if let Expr::Coalesce { default, .. } | Expr::UnwrapOr { default, .. } = expr {
+                let default_width = static_int_width_with_fns(default, env, functions);
+                if matches!(default_width, StaticIntWidth::Narrow(_)) || matches!(inner.as_ref(), Expr::Nil) {
+                    default_width
+                } else {
+                    StaticIntWidth::Wide
+                }
+            } else {
+                StaticIntWidth::Wide
+            }
+        }
+        Expr::Call { callee, args } => call_return_narrow_width(callee, args, env, functions, false),
+        Expr::TupleIndex { receiver, index } => tuple_slot_narrow_width(receiver, *index, env, functions),
+        Expr::FieldAccess { receiver, field } => field
+            .parse::<usize>()
+            .ok()
+            .map_or(StaticIntWidth::Wide, |idx| tuple_slot_narrow_width(receiver, idx, env, functions)),
+        Expr::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } => match (
+            static_int_width_with_fns(then_branch, env, functions),
+            static_int_width_with_fns(else_branch, env, functions),
+        ) {
+            (StaticIntWidth::Narrow(w), StaticIntWidth::Literal)
+            | (StaticIntWidth::Literal, StaticIntWidth::Narrow(w)) => StaticIntWidth::Narrow(w),
+            (StaticIntWidth::Narrow(a), StaticIntWidth::Narrow(b)) if a == b => StaticIntWidth::Narrow(a),
+            _ => StaticIntWidth::Wide,
+        },
+        Expr::DoBlock(stmts) => match stmts.last() {
+            Some(simple_parser::ast::Node::Expression(e)) => static_int_width_with_fns(e, env, functions),
+            _ => StaticIntWidth::Wide,
+        },
         Expr::Unary {
             op: UnaryOp::Neg | UnaryOp::BitNot,
             operand,
-        } => static_int_width(operand, env),
+        } => static_int_width_with_fns(operand, env, functions),
         // A shift has the type of its left operand.
         Expr::Binary {
             op: BinOp::ShiftLeft | BinOp::ShiftRight,
             left,
             ..
-        } => static_int_width(left, env),
+        } => static_int_width_with_fns(left, env, functions),
         Expr::Binary {
             op:
                 BinOp::Add
@@ -208,7 +383,10 @@ pub(crate) fn static_int_width(expr: &Expr, env: &Env) -> StaticIntWidth {
                 | BinOp::BitXor,
             left,
             right,
-        } => match (static_int_width(left, env), static_int_width(right, env)) {
+        } => match (
+            static_int_width_with_fns(left, env, functions),
+            static_int_width_with_fns(right, env, functions),
+        ) {
             (StaticIntWidth::Literal, StaticIntWidth::Literal) => StaticIntWidth::Literal,
             (StaticIntWidth::Narrow(w), StaticIntWidth::Literal)
             | (StaticIntWidth::Literal, StaticIntWidth::Narrow(w)) => StaticIntWidth::Narrow(w),
@@ -262,7 +440,7 @@ fn fast_int_binop(op: &BinOp, left: i64, right: i64) -> Result<Option<Value>, Co
                     ctx,
                 ));
             }
-            Value::Int(left.wrapping_pow(right as u32))
+            Value::Int(crate::semantics::wrapping_int_pow(left, right as u64))
         }
         BinOp::BitAnd => Value::Int(left & right),
         BinOp::BitOr => Value::Int(left | right),
@@ -272,6 +450,20 @@ fn fast_int_binop(op: &BinOp, left: i64, right: i64) -> Result<Option<Value>, Co
         _ => return Ok(None),
     };
     Ok(Some(value))
+}
+
+/// Unwrap single-layer `Option::Some(...)` on one or both sides when at
+/// least one operand is `Option::Some(...)` and neither unwrapped payload is
+/// nil-like, so `Some(CustomEq) == Some(CustomEq)` (and `!=`) dispatches to
+/// the inner class's `__eq__`/`__ne__` method just like `nullable_eq`.
+fn unwrap_option_some_pair<'a>(left: &'a Value, right: &'a Value) -> Option<(&'a Value, &'a Value)> {
+    let l = left.unwrap_option_payload();
+    let r = right.unwrap_option_payload();
+    if (std::ptr::eq(l, left) && std::ptr::eq(r, right)) || l.is_nil_like() || r.is_nil_like() {
+        None
+    } else {
+        Some((l, r))
+    }
 }
 
 /// Try to dispatch a binary operator to a method on an Object value.
@@ -299,6 +491,33 @@ fn try_object_binop_method(
             });
         if let Some(method) = method {
             let self_ctx = Some((class.as_str(), fields));
+            return Some(super::super::interpreter_call::exec_function_with_values_and_self(
+                &method,
+                std::slice::from_ref(right),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+                self_ctx,
+            ));
+        }
+    } else if let Value::ClassInstance(instance) = left {
+        let class_name = instance.class();
+        let method = classes
+            .get(class_name)
+            .and_then(|cd| cd.methods.iter().find(|m| m.name == method_name).cloned())
+            .map(Arc::new)
+            .or_else(|| {
+                impl_methods
+                    .get(class_name)
+                    .and_then(|ms| ms.iter().find(|m| m.name == method_name).cloned())
+            });
+        if let Some(method) = method {
+            let mut self_fields = HashMap::new();
+            self_fields.insert("self".to_string(), left.clone());
+            let self_fields = Arc::new(self_fields);
+            let self_ctx = Some((class_name, &self_fields));
             return Some(super::super::interpreter_call::exec_function_with_values_and_self(
                 &method,
                 std::slice::from_ref(right),
@@ -352,15 +571,45 @@ fn try_dunder_unaryop(
     None
 }
 
-/// Equality between a 64-bit `Value::UInt` and a NEGATIVE `Value::Int`.
+/// True when `expr` is an unsuffixed integer literal above `i64::MAX`, which
+/// the lexer encodes as a negative `Expr::Integer(n)` (negative source literals
+/// parse as `Expr::Unary { op: UnaryOp::Neg, .. }`).
+pub(crate) fn is_high_bit_unsuffixed_int_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Integer(n) if *n < 0)
+}
+
+/// Equality between a 64-bit `Value::UInt` and a NEGATIVE `Value::Int`
+/// produced specifically by an unsuffixed literal above `i64::MAX`.
 ///
 /// An unsuffixed literal above `i64::MAX` (`0xFFFF_FFFF_FFFF_FFF0`) lexes to
-/// its 64-bit pattern stored as a negative `i64`, so `u64_field == 0xFFFF...`
-/// compared `UInt` against `Int(-16)` and was always false, while the JIT and
-/// native lanes compare the machine words and say true
-/// (interp_u64_above_i64_max_signed_compare_and_print_2026-11-03). Compare
-/// the bit patterns for exactly that shape, as the compiled lanes do; every
-/// other pair keeps `Value` equality.
+/// its 64-bit pattern stored as a negative `Expr::Integer(-16)`, so
+/// `u64_field == 0xFFFF...` compares the bit patterns as compiled lanes do
+/// (interp_u64_above_i64_max_signed_compare_and_print_2026-11-03). A signed
+/// `i64` variable or expression (`val n: i64 = 0 - 1; n == u64_max`) is NOT an
+/// unsuffixed high-bit literal and must compare mathematically (`false`).
+pub(crate) fn uint64_literal_word_eq(
+    left_expr: &Expr,
+    left: &Value,
+    right_expr: &Expr,
+    right: &Value,
+) -> Option<bool> {
+    match (left, right) {
+        (Value::UInt { value, width: 64 }, Value::Int(i))
+            if *i < 0 && is_high_bit_unsuffixed_int_literal(right_expr) =>
+        {
+            Some(*value == *i as u64)
+        }
+        (Value::Int(i), Value::UInt { value, width: 64 })
+            if *i < 0 && is_high_bit_unsuffixed_int_literal(left_expr) =>
+        {
+            Some(*value == *i as u64)
+        }
+        _ => None,
+    }
+}
+
+/// Equality between a 64-bit `Value::UInt` and a NEGATIVE `Value::Int`
+/// (value-only helper for explicit high-bit literal matcher checks).
 pub(crate) fn uint64_word_eq(left: &Value, right: &Value) -> Option<bool> {
     match (left, right) {
         (Value::UInt { value, width: 64 }, Value::Int(i)) | (Value::Int(i), Value::UInt { value, width: 64 })
@@ -493,6 +742,7 @@ pub(super) fn eval_op_expr(
             let mut pre_evaluated: Option<(Value, Value)> = None;
             match op {
                 BinOp::AndSuspend => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     let left_result = is_condition_present(left, &left_val);
 
@@ -508,6 +758,7 @@ pub(super) fn eval_op_expr(
                     return Ok(Some(Value::Bool(right_result)));
                 }
                 BinOp::OrSuspend => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     let left_result = is_condition_present(left, &left_val);
 
@@ -523,6 +774,7 @@ pub(super) fn eval_op_expr(
                     return Ok(Some(Value::Bool(right_result)));
                 }
                 BinOp::And | BinOp::Or if crate::interpreter::is_coverage_enabled() => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     // A standalone `and`/`or` is its own decision; record its
                     // operands as conditions. Same short-circuit semantics.
                     return crate::interpreter::eval_and_or_decision(
@@ -536,6 +788,7 @@ pub(super) fn eval_op_expr(
                     .map(Some);
                 }
                 BinOp::And => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     if !is_condition_present(left, &left_val) {
                         return Ok(Some(Value::Bool(false)));
@@ -544,6 +797,7 @@ pub(super) fn eval_op_expr(
                     return Ok(Some(Value::Bool(is_condition_present(right, &right_val))));
                 }
                 BinOp::Or => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     if is_condition_present(left, &left_val) {
                         return Ok(Some(Value::Bool(true)));
@@ -552,6 +806,7 @@ pub(super) fn eval_op_expr(
                     return Ok(Some(Value::Bool(is_condition_present(right, &right_val))));
                 }
                 BinOp::ShiftRight | BinOp::ShiftLeft | BinOp::Compose => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     // Compose operators: f >> g → \__c0..: g(f(__c0..)),
                     // f << g → \__c0..: f(g(__c0..)). The lambda takes what the
                     // inner function takes (todo 1126).
@@ -595,6 +850,7 @@ pub(super) fn eval_op_expr(
                     pre_evaluated = Some((left_val, right_val));
                 }
                 BinOp::PipeForward => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     // Pipe forward: x |> f → f(x), x |> f(a) → f(x, a)
                     // Must intercept BEFORE evaluating right side to prepend left as first arg
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
@@ -626,14 +882,19 @@ pub(super) fn eval_op_expr(
                                     env: lambda_env,
                                 } => {
                                     let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&lambda_env);
-                                    let mut local_env = Env::clone(&lambda_env);
-                                    for (i, param_name) in params.iter().enumerate() {
-                                        if let Some(arg) = all_args.get(i) {
-                                            local_env.insert(param_name.clone(), arg.clone());
-                                        }
-                                    }
-                                    let result =
-                                        evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                                        &lambda_env,
+                                        &params,
+                                        &all_args,
+                                    );
+                                    let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                                        &body,
+                                        &mut local_env,
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
                                     return Ok(Some(result));
                                 }
                                 _ => {
@@ -685,12 +946,19 @@ pub(super) fn eval_op_expr(
                                     env: lambda_env,
                                 } => {
                                     let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&lambda_env);
-                                    let mut local_env = Env::clone(&lambda_env);
-                                    if let Some(param_name) = params.first() {
-                                        local_env.insert(param_name.clone(), left_val);
-                                    }
-                                    let result =
-                                        evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                                        &lambda_env,
+                                        &params,
+                                        &[left_val],
+                                    );
+                                    let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                                        &body,
+                                        &mut local_env,
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
                                     return Ok(Some(result));
                                 }
                                 _ => {
@@ -727,10 +995,12 @@ pub(super) fn eval_op_expr(
 
             let (mut left_val, mut right_val) = match pre_evaluated {
                 Some(values) => values,
-                None if !matches!(left.as_ref(), Expr::Float(_)) && !matches!(right.as_ref(), Expr::Float(_)) => (
-                    evaluate_expr(left, env, functions, classes, enums, impl_methods)?,
-                    evaluate_expr(right, env, functions, classes, enums, impl_methods)?,
-                ),
+                None if !matches!(left.as_ref(), Expr::Float(_)) && !matches!(right.as_ref(), Expr::Float(_)) => {
+                    let _g = crate::interpreter::push_expected_target_type(None);
+                    let lv = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
+                    let rv = evaluate_expr(right, env, functions, classes, enums, impl_methods)?;
+                    (lv, rv)
+                }
                 None => {
                     // An untyped float literal beside an `f32` operand takes the
                     // `f32` width, matching HIR literal typing on the JIT/native
@@ -756,6 +1026,7 @@ pub(super) fn eval_op_expr(
                         let _g = crate::interpreter::push_expected_target_type(f32_expected());
                         evaluate_expr(left, env, functions, classes, enums, impl_methods)?
                     } else {
+                        let _g = crate::interpreter::push_expected_target_type(None);
                         evaluate_expr(left, env, functions, classes, enums, impl_methods)?
                     };
                     let left_now_f32 = left_is_f32 || matches!(left_val, Value::Float32(_));
@@ -763,6 +1034,7 @@ pub(super) fn eval_op_expr(
                         let _g = crate::interpreter::push_expected_target_type(f32_expected());
                         evaluate_expr(right, env, functions, classes, enums, impl_methods)?
                     } else {
+                        let _g = crate::interpreter::push_expected_target_type(None);
                         evaluate_expr(right, env, functions, classes, enums, impl_methods)?
                     };
                     (left_val, right_val)
@@ -1051,7 +1323,9 @@ pub(super) fn eval_op_expr(
                         // the static width walk runs only off the hot small-int path.
                         if let Value::Int(r) = value {
                             if !(i8::MIN as i64..=i8::MAX as i64).contains(&r) {
-                                if let StaticIntWidth::Narrow(w) = static_int_width(expr, env) {
+                                if let StaticIntWidth::Narrow(w) =
+                                    static_int_width_with_fns(expr, env, Some(functions))
+                                {
                                     return Ok(Some(Value::Int(wrap_signed(r, w))));
                                 }
                             }
@@ -1105,19 +1379,27 @@ pub(super) fn eval_op_expr(
                         joined.extend_from_slice(b);
                         Ok(Value::ByteArray(Arc::new(joined)))
                     }
-                    (Value::Array(a), Value::ByteArray(b) | Value::FrozenByteArray(b))
-                        if a.iter().all(|v| matches!(v.as_int(), Ok(0..=255))) =>
-                    {
-                        let mut joined: Vec<u8> = a.iter().map(|v| v.as_int().unwrap_or(0) as u8).collect();
-                        joined.extend_from_slice(b);
-                        Ok(Value::ByteArray(Arc::new(joined)))
+                    (Value::Array(a), Value::ByteArray(b) | Value::FrozenByteArray(b)) => {
+                        if a.iter().all(|v| matches!(v.as_int(), Ok(0..=255))) {
+                            let mut joined: Vec<u8> = a.iter().map(|v| v.as_int().unwrap_or(0) as u8).collect();
+                            joined.extend_from_slice(b);
+                            Ok(Value::ByteArray(Arc::new(joined)))
+                        } else {
+                            let mut joined = a.to_vec();
+                            joined.extend(Value::byte_array_values(b));
+                            Ok(Value::array(joined))
+                        }
                     }
-                    (Value::ByteArray(a) | Value::FrozenByteArray(a), Value::Array(b))
-                        if b.iter().all(|v| matches!(v.as_int(), Ok(0..=255))) =>
-                    {
-                        let mut joined = a.as_ref().clone();
-                        joined.extend(b.iter().map(|v| v.as_int().unwrap_or(0) as u8));
-                        Ok(Value::ByteArray(Arc::new(joined)))
+                    (Value::ByteArray(a) | Value::FrozenByteArray(a), Value::Array(b)) => {
+                        if b.iter().all(|v| matches!(v.as_int(), Ok(0..=255))) {
+                            let mut joined = a.as_ref().clone();
+                            joined.extend(b.iter().map(|v| v.as_int().unwrap_or(0) as u8));
+                            Ok(Value::ByteArray(Arc::new(joined)))
+                        } else {
+                            let mut joined = Value::byte_array_values(a);
+                            joined.extend(b.iter().cloned());
+                            Ok(Value::array(joined))
+                        }
                     }
                     _ if use_f32 => Ok(Value::Float32(as_f32(&left_val)? + as_f32(&right_val)?)),
                     _ if use_float => Ok(Value::Float(left_val.as_float()? + right_val.as_float()?)),
@@ -1144,13 +1426,13 @@ pub(super) fn eval_op_expr(
                             impl_methods,
                         ) {
                             result
-                        } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                        } else if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                             // Unsigned wrap: u32/u16/u8/u64 + ... applies modulo-2^width.
                             let lhs = left_val.as_int()? as u64;
                             let rhs = right_val.as_int()? as u64;
                             Ok(wrap_uint(lhs.wrapping_add(rhs), width))
                         } else {
-                            Ok(Value::Int(left_val.as_int()? + right_val.as_int()?))
+                            Ok(Value::Int(left_val.as_int()?.wrapping_add(right_val.as_int()?)))
                         }
                     }
                 },
@@ -1181,13 +1463,13 @@ pub(super) fn eval_op_expr(
                         impl_methods,
                     ) {
                         result
-                    } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                    } else if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                         // Unsigned wrap: 0u32 - 1u32 yields 0xFFFFFFFF, not -1.
                         let lhs = left_val.as_int()? as u64;
                         let rhs = right_val.as_int()? as u64;
                         Ok(wrap_uint(lhs.wrapping_sub(rhs), width))
                     } else {
-                        Ok(Value::Int(left_val.as_int()? - right_val.as_int()?))
+                        Ok(Value::Int(left_val.as_int()?.wrapping_sub(right_val.as_int()?)))
                     }
                 }
                 BinOp::Mul => {
@@ -1232,12 +1514,12 @@ pub(super) fn eval_op_expr(
                                 impl_methods,
                             ) {
                                 result
-                            } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                            } else if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                                 let lhs = left_val.as_int()? as u64;
                                 let rhs = right_val.as_int()? as u64;
                                 Ok(wrap_uint(lhs.wrapping_mul(rhs), width))
                             } else {
-                                Ok(Value::Int(left_val.as_int()? * right_val.as_int()?))
+                                Ok(Value::Int(left_val.as_int()?.wrapping_mul(right_val.as_int()?)))
                             }
                         }
                     }
@@ -1286,37 +1568,24 @@ pub(super) fn eval_op_expr(
                             Err(CompileError::semantic_with_context("division by zero".to_string(), ctx))
                         } else {
                             // Unsigned operands divide as u64: `u64::MAX / 2` must not be `-1 / 2 == 0`.
-                            Ok(match uint_wrap_width(&left_val, &right_val) {
+                            Ok(match uint_arith_wrap_width(left, &left_val, right, &right_val) {
                                 Some(width) => wrap_uint((left_val.as_int()? as u64) / (r as u64), width),
-                                None => Value::Int(left_val.as_int()? / r),
+                                None => Value::Int(left_val.as_int()?.wrapping_div(r)),
                             })
                         }
                     }
                 }
                 BinOp::Mod => {
                     if use_f32 {
-                        let r = as_f32(&right_val)?;
-                        if r == 0.0 {
-                            let ctx = ErrorContext::new()
-                                .with_code(codes::DIVISION_BY_ZERO)
-                                .with_help("cannot perform modulo by zero")
-                                .with_note("check that the divisor is not zero before modulo operation");
-                            Err(CompileError::semantic_with_context("modulo by zero".to_string(), ctx))
-                        } else {
-                            Ok(Value::Float32(as_f32(&left_val)? % r))
-                        }
+                        // IEEE 754: float remainder by zero yields NaN (not an
+                        // error), matching float division and the JIT/self-hosted
+                        // compiler. Only integer modulo by zero raises.
+                        Ok(Value::Float32(as_f32(&left_val)? % as_f32(&right_val)?))
                     } else if use_float {
-                        let r = right_val.as_float()?;
-                        if r == 0.0 {
-                            // E3001 - Division By Zero (includes modulo)
-                            let ctx = ErrorContext::new()
-                                .with_code(codes::DIVISION_BY_ZERO)
-                                .with_help("cannot perform modulo by zero")
-                                .with_note("check that the divisor is not zero before modulo operation");
-                            Err(CompileError::semantic_with_context("modulo by zero".to_string(), ctx))
-                        } else {
-                            Ok(Value::Float(left_val.as_float()? % r))
-                        }
+                        // IEEE 754: float remainder by zero yields NaN (not an
+                        // error), matching float division and the JIT/self-hosted
+                        // compiler. Only integer modulo by zero raises.
+                        Ok(Value::Float(left_val.as_float()? % right_val.as_float()?))
                     } else if let Some(result) = try_object_binop_method(
                         "__mod__",
                         &left_val,
@@ -1338,9 +1607,9 @@ pub(super) fn eval_op_expr(
                                 .with_note("check that the divisor is not zero before modulo operation");
                             Err(CompileError::semantic_with_context("modulo by zero".to_string(), ctx))
                         } else {
-                            Ok(match uint_wrap_width(&left_val, &right_val) {
+                            Ok(match uint_arith_wrap_width(left, &left_val, right, &right_val) {
                                 Some(width) => wrap_uint((left_val.as_int()? as u64) % (r as u64), width),
-                                None => Value::Int(left_val.as_int()? % r),
+                                None => Value::Int(left_val.as_int()?.wrapping_rem(r)),
                             })
                         }
                     }
@@ -1351,10 +1620,14 @@ pub(super) fn eval_op_expr(
                     // them so `opt == nil` works whether `opt` is a bare nil or a
                     // function-returned Option::None. Checked before __eq__ so a
                     // user enum's operator overload can't shadow nil semantics.
-                    if let Some(eq) = uint64_word_eq(&left_val, &right_val) {
+                    if let Some(eq) = uint64_literal_word_eq(left, &left_val, right, &right_val) {
                         Ok(Value::Bool(eq))
                     } else if left_val.is_nil_like() || right_val.is_nil_like() {
                         Ok(Value::Bool(left_val.is_nil_like() && right_val.is_nil_like()))
+                    } else if let Some(result) = unwrap_option_some_pair(&left_val, &right_val).and_then(|(l, r)| {
+                        try_object_binop_method("__eq__", l, r, env, functions, classes, enums, impl_methods)
+                    }) {
+                        result
                     } else if let Some(result) = try_object_binop_method(
                         "__eq__",
                         &left_val,
@@ -1377,10 +1650,18 @@ pub(super) fn eval_op_expr(
                 }
                 BinOp::NotEq => {
                     // See BinOp::Eq above: nil literal and Option::None compare equal.
-                    if let Some(eq) = uint64_word_eq(&left_val, &right_val) {
+                    if let Some(eq) = uint64_literal_word_eq(left, &left_val, right, &right_val) {
                         Ok(Value::Bool(!eq))
                     } else if left_val.is_nil_like() || right_val.is_nil_like() {
                         Ok(Value::Bool(!(left_val.is_nil_like() && right_val.is_nil_like())))
+                    } else if let Some(result) = unwrap_option_some_pair(&left_val, &right_val).and_then(|(l, r)| {
+                        try_object_binop_method("__ne__", l, r, env, functions, classes, enums, impl_methods)
+                            .or_else(|| {
+                                try_object_binop_method("__eq__", l, r, env, functions, classes, enums, impl_methods)
+                                    .map(|res| res.map(|v| Value::Bool(!v.truthy())))
+                            })
+                    }) {
+                        result
                     } else if let Some(result) = try_object_binop_method(
                         "__ne__",
                         &left_val,
@@ -1392,6 +1673,17 @@ pub(super) fn eval_op_expr(
                         impl_methods,
                     ) {
                         result
+                    } else if let Some(result) = try_object_binop_method(
+                        "__eq__",
+                        &left_val,
+                        &right_val,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    ) {
+                        result.map(|v| Value::Bool(!v.truthy()))
                     } else {
                         // See BinOp::Eq above: also bridge Some(payload) vs payload.
                         Ok(Value::Bool(!left_val.nullable_eq(&right_val)))
@@ -1592,7 +1884,8 @@ pub(super) fn eval_op_expr(
                     } else {
                         let base = left_val.as_int()?;
                         let exp = right_val.as_int()?;
-                        if exp < 0 {
+                        // `as_int` shows a u64 of 2^63 or more as a negative number.
+                        if exp < 0 && !matches!(right_val, Value::UInt { .. }) {
                             let ctx = ErrorContext::new()
                                 .with_code(codes::INVALID_OPERATION)
                                 .with_help("use float exponentiation for negative exponents");
@@ -1600,15 +1893,15 @@ pub(super) fn eval_op_expr(
                                 "invalid operation: negative exponent not supported for integers",
                                 ctx,
                             ))
-                        } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
-                            Ok(wrap_uint((base as u64).wrapping_pow(exp as u32), width))
+                        } else if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
+                            Ok(wrap_uint(crate::semantics::wrapping_int_pow(base, exp as u64) as u64, width))
                         } else {
-                            Ok(Value::Int(base.wrapping_pow(exp as u32)))
+                            Ok(Value::Int(crate::semantics::wrapping_int_pow(base, exp as u64)))
                         }
                     }
                 }
                 BinOp::BitAnd => {
-                    if let Some(width) = uint_wrap_width(&left_val, &right_val) {
+                    if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                         let lhs = left_val.as_int()? as u64;
                         let rhs = right_val.as_int()? as u64;
                         Ok(wrap_uint(lhs & rhs, width))
@@ -1617,7 +1910,7 @@ pub(super) fn eval_op_expr(
                     }
                 }
                 BinOp::BitOr => {
-                    if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                    if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                         let lhs = left_val.as_int()? as u64;
                         let rhs = right_val.as_int()? as u64;
                         Ok(wrap_uint(lhs | rhs, width))
@@ -1626,7 +1919,7 @@ pub(super) fn eval_op_expr(
                     }
                 }
                 BinOp::BitXor => {
-                    if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                    if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                         let lhs = left_val.as_int()? as u64;
                         let rhs = right_val.as_int()? as u64;
                         Ok(wrap_uint(lhs ^ rhs, width))
@@ -1636,14 +1929,20 @@ pub(super) fn eval_op_expr(
                 }
                 BinOp::ShiftLeft => {
                     // Shift width is always derived from LHS (the value being shifted).
-                    // u8/u16 promote to u64 width (C-style) so `b0 << 8` keeps its high bits and a
-                    // following `| b1` (mixed-width bitor adopts the wider width) does not re-narrow it.
+                    // u8/u16 widen to signed `i64` (matching HIR, the seed JIT, and
+                    // the self-hosted compiler) so `-(b << 8)`, `(b << 8) - 40000`,
+                    // `(b << 1) / 2 - 200`, and `~((b << 8) | c)` stay signed i64,
+                    // while `uint_arith_wrap_width` prevents `(b << 1) + 255u8` from
+                    // re-narrowing to u8.
                     if let Value::UInt { value: lv, width } = &left_val {
                         let rhs = right_val.as_int()? as u64;
-                        let out_width = if *width < 32 { 64 } else { *width };
-                        Ok(wrap_uint(lv.wrapping_shl(rhs as u32), out_width))
+                        if *width < 32 {
+                            Ok(Value::Int(lv.wrapping_shl(rhs as u32) as i64))
+                        } else {
+                            Ok(wrap_uint(lv.wrapping_shl(rhs as u32), *width))
+                        }
                     } else {
-                        Ok(Value::Int(left_val.as_int()? << right_val.as_int()?))
+                        Ok(Value::Int(left_val.as_int()?.wrapping_shl(right_val.as_int()? as u32)))
                     }
                 }
                 BinOp::ShiftRight => {
@@ -1909,7 +2208,12 @@ pub(super) fn eval_op_expr(
                 }
             }
 
-            let val = evaluate_expr(operand, env, functions, classes, enums, impl_methods)?;
+            let val = if matches!(op, UnaryOp::Neg) {
+                evaluate_expr(operand, env, functions, classes, enums, impl_methods)?
+            } else {
+                let _clear = crate::interpreter::push_expected_target_type(None);
+                evaluate_expr(operand, env, functions, classes, enums, impl_methods)?
+            };
 
             // Check for unit type safety
             if let Value::Unit { value, suffix, family } = &val {
@@ -2037,14 +2341,32 @@ pub(super) fn eval_op_expr(
                         // instead of raising "integer negation overflow".
                         let int_value = val.as_int()?;
                         let negated = int_value.wrapping_neg();
-                        Value::Int(match static_int_width(operand, env) {
+                        Value::Int(match static_int_width_with_fns(operand, env, Some(functions)) {
                             StaticIntWidth::Narrow(width) => wrap_signed(negated, width),
                             _ => negated,
                         })
                     }
                 }
                 UnaryOp::Not => Value::Bool(!is_condition_present(operand, &val)),
-                UnaryOp::BitNot => Value::Int(!val.as_int()?),
+                UnaryOp::BitNot => match &val {
+                    Value::UInt { value, width } => Value::UInt {
+                        value: match *width {
+                            8 => (!(*value as u8)) as u64,
+                            16 => (!(*value as u16)) as u64,
+                            32 => (!(*value as u32)) as u64,
+                            64 => !*value,
+                            _ => !*value,
+                        },
+                        width: *width,
+                    },
+                    _ => {
+                        let inverted = !val.as_int()?;
+                        Value::Int(match static_int_width_with_fns(operand, env, Some(functions)) {
+                            StaticIntWidth::Narrow(width) => wrap_signed(inverted, width),
+                            _ => inverted,
+                        })
+                    }
+                },
                 UnaryOp::Ref => Value::Borrow(BorrowValue::new(val)),
                 UnaryOp::RefMut => Value::BorrowMut(BorrowMutValue::new(val)),
                 UnaryOp::Deref => val.deref_pointer(),
@@ -2086,7 +2408,7 @@ pub(super) fn eval_op_expr(
             target_type,
         } => {
             let val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
-            Ok(Some(cast_value(val, target_type)?))
+            Ok(Some(cast_value(val, target_type, enums)?))
         }
         _ => Ok(None),
     }
@@ -2734,5 +3056,139 @@ fn probe() -> i64:
 main = probe()
 ";
         assert_eq!(run_main(src), 7);
+    }
+
+    #[test]
+    fn u64_high_bit_range_and_mixed_i64_equality_are_unsigned() {
+        let src = "\
+fn probe() -> i64:
+    var r = 0
+    val a: u64 = 18446744073709551615u64
+    val b: u64 = 10u64
+    if min(a, b) == 10u64 and max(a, b) == a:
+        r = r + 1
+    var from_top = 0
+    for i in a..3u64:
+        from_top = from_top + 1
+    if from_top == 0:
+        r = r + 2
+    var to_top = 0
+    for i in (a - 2u64)..a:
+        to_top = to_top + 1
+    if to_top == 2:
+        r = r + 4
+    var inc_top = 0
+    for i in (a - 2u64)..=a:
+        inc_top = inc_top + 1
+    if inc_top == 3:
+        r = r + 8
+    val n: i64 = 0 - 1
+    if not (n == a) and (n != a):
+        r = r + 16
+    if not (-1 == a) and (-1 != a):
+        r = r + 32
+    if a == 0xFFFF_FFFF_FFFF_FFFF:
+        r = r + 64
+    var lit_top = 0
+    for i in 18446744073709551615u64..3u64:
+        lit_top = lit_top + 1
+    if lit_top == 0:
+        r = r + 128
+    r
+main = probe()
+";
+        assert_eq!(run_main(src), 255);
+    }
+
+    #[test]
+    fn u8_into_i64_list_and_narrow_array_fill_span_coerce_elements() {
+        let src = "\
+struct BoxI64:
+    xs: [i64]
+class HolderI64:
+    xs: [i64]
+fn probe() -> i64:
+    var r = 0
+    var xs: [i64] = []
+    xs.push(200u8)
+    if xs[0] + 100 == 300:
+        r = r + 1
+    var ys: [i64] = [1]
+    ys.insert(0, 200u8)
+    if ys[0] + 100 == 300:
+        r = r + 2
+    var zs: [i64] = [1]
+    zs[0] = 200u8
+    if zs[0] + 100 == 300:
+        r = r + 4
+    var fs: [i64] = [1]
+    fs.fill_span(0, 1, 200u8)
+    if fs[0] + 100 == 300:
+        r = r + 8
+    var bx = BoxI64(xs: [1])
+    bx.xs.push(200u8)
+    bx.xs.fill_span(0, 1, 200u8)
+    if bx.xs[0] + 100 == 300 and bx.xs[1] + 100 == 300:
+        r = r + 16
+    var h = HolderI64(xs: [1])
+    h.xs.push(200u8)
+    h.xs.fill_span(0, 1, 200u8)
+    if h.xs[0] + 100 == 300 and h.xs[1] + 100 == 300:
+        r = r + 32
+    var bytes: [u8] = [1, 2]
+    val n: i64 = 300
+    bytes.fill_span(0, 1, n)
+    if (bytes[0] as i64) == 44:
+        r = r + 64
+    r
+main = probe()
+";
+        assert_eq!(run_main(src), 127);
+    }
+
+    #[test]
+    fn widened_u8_and_u16_shifts_produce_signed_i64_and_do_not_renarrow() {
+        let src = "\
+fn probe() -> i64:
+    var r = 0
+    val b: u8 = 129
+    val c: u8 = 1
+    if (b << 8) - 40000 == -6976 and \"{((b << 8) - 40000)}\" == \"-6976\":
+        r = r + 1
+    if -(b << 8) == -33024 and \"{-(b << 8)}\" == \"-33024\":
+        r = r + 2
+    if (b << 1) / 2 - 200 == -71 and \"{(b << 1) / 2 - 200}\" == \"-71\":
+        r = r + 4
+    if ~(b << 8) == -33025 and \"{~(b << 8)}\" == \"-33025\":
+        r = r + 8
+    if ~((b << 8) | c) == -33026 and \"{~((b << 8) | c)}\" == \"-33026\":
+        r = r + 16
+    val small: u8 = 1
+    if (small << 1) + 255u8 == 257:
+        r = r + 32
+    val saved = small << 1
+    if saved + 255u8 == 257:
+        r = r + 64
+    if ~((small << 1) | c) == -4 and \"{~((small << 1) | c)}\" == \"-4\":
+        r = r + 128
+    val w: u16 = 300
+    if (w << 8) - 100000 == -23200 and -(w << 8) == -76800:
+        r = r + 256
+    val w1: u16 = 1
+    if (w1 << 1) + 65535u16 == 65537:
+        r = r + 512
+    # Regression guard: fitting literals with narrow unsigned still wrap.
+    val x: u8 = 200u8
+    val thirty: u8 = 30u8
+    if x + 100 == 44 and x * 2 == 144 and (0 + thirty) * 10 == 44 and (thirty + 0) * 10 == 44:
+        r = r + 1024
+    # Regression guard: u32 << n stays unsigned 32-bit.
+    val u: u32 = 1u32
+    if \"{-(u << 31)}\" == \"2147483648\":
+        r = r + 2048
+    r
+main = probe()
+";
+        assert_eq!(run_main(src), 4095);
     }
 }

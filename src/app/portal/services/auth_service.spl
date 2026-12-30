@@ -12,7 +12,9 @@ use std.database.sql.codec.{DbCodec}
 use std.bcrypt.hash.{bcrypt_hash}
 use std.bcrypt.verify.{bcrypt_verify}
 use std.crypto.hmac.{hmac_sha256}
-use std.common.binary_inspect.{bytes_to_hex_canonical}
+use std.common.math.financial.{days_from_civil}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+use std.io_runtime.{time_now_unix_micros}
 use app.portal.models.user.{User, UserCodec, new_user}
 use app.portal.models.api_token.{ApiToken, ApiTokenCodec, new_api_token}
 
@@ -218,9 +220,8 @@ fn create_api_token(db: Database, user_id: i64, name: text, scopes: text) -> Res
     Returns:
         Ok(raw_token) to display to user (only shown once)
     """
-    val raw_token = generate_token()
-    val token_hash_bytes = hmac_sha256("portal-token", raw_token)
-    val token_hash = bytes_to_hex_canonical(token_hash_bytes)
+    val raw_token = generate_token()?
+    val token_hash = api_token_hash(raw_token)
 
     val sql = "INSERT INTO api_tokens (user_id, name, token_hash, scopes) VALUES (?, ?, ?, ?)"
     val params: [DbValue] = [
@@ -244,8 +245,7 @@ pub fn verify_api_token(db: Database, raw_token: text) -> Result<ApiToken, text>
     Returns:
         Ok(ApiToken) if valid, Err otherwise
     """
-    val token_hash_bytes = hmac_sha256("portal-token", raw_token)
-    val token_hash = bytes_to_hex_canonical(token_hash_bytes)
+    val token_hash = api_token_hash(raw_token)
 
     val sql = "SELECT * FROM api_tokens WHERE token_hash = ? LIMIT 1"
     val params: [DbValue] = [DbValue.Text(value: token_hash)]
@@ -259,6 +259,8 @@ pub fn verify_api_token(db: Database, raw_token: text) -> Result<ApiToken, text>
             val token_result = codec.decode(rows[0])
             match token_result:
                 Ok(token):
+                    if api_token_expired(token.expires_at, time_now_unix_micros() / 1000000):
+                        return Err("API token has expired")
                     # Update last_used_at
                     val update_sql = "UPDATE api_tokens SET last_used_at = datetime('now') WHERE id = ?"
                     val update_params: [DbValue] = [DbValue.Integer(value: token.id)]
@@ -270,66 +272,45 @@ pub fn verify_api_token(db: Database, raw_token: text) -> Result<ApiToken, text>
             Err("Database error verifying token")
 
 # ============================================================================
-# Session Cookies
-#
-# Stateless, HMAC-signed session values — no server-side session store or
-# database row is needed since the signature is recomputed on every
-# request. This mirrors the API-token approach above (fixed HMAC key,
-# `hmac_sha256`) but is scoped to a single trusted username rather than a
-# database-verified identity, which is enough for the portal's minimal
-# PORTAL_AUTH admin gate (see app.portal.server).
-# ============================================================================
-
-pub fn sign_session_cookie(username: text, secret: text) -> text:
-    """Build a signed session-cookie value for `username`.
-
-    Format is `username|hex(hmac_sha256(secret, username))`.
-    """
-    "{username}|{hmac_sha256(secret, username)}"
-
-pub fn verify_session_cookie(cookie_value: text, secret: text) -> text?:
-    """Verify a signed session-cookie value, returning the username if the
-    signature matches, or None if the cookie is missing, malformed, or has
-    been tampered with."""
-    val sep = cookie_value.index_of("|")
-    if sep <= 0:
-        return None
-    val username = cookie_value[0:sep]
-    val given_sig = cookie_value[sep + 1:]
-    val expected_sig = hmac_sha256(secret, username)
-    if given_sig == expected_sig:
-        Some(username)
-    else:
-        None
-
-# ============================================================================
 # Helpers
 # ============================================================================
 
-fn generate_token() -> text:
-    """Generate a random-looking API token.
+fn generate_token() -> Result<text, text>:
+    """A new API token: 32 bytes from the OS random source, or an error."""
+    match random_hex(32):
+        case Some(value): Ok("spl_" + value)
+        case None: Err("no secure random source, no API token created")
 
-    Uses timestamp and hash for uniqueness. In production,
-    this would use a CSPRNG.
-    """
-    val ts = current_timestamp()
-    var parts: [text] = []
-    var n = ts
-    var i = 0
-    while i < 32:
-        val digit = (n * 2654435761) % 16
-        n = n + digit + i + 13
-        if digit < 10:
-            parts.push("{digit}")
-        else:
-            match digit:
-                10: parts.push("a")
-                11: parts.push("b")
-                12: parts.push("c")
-                13: parts.push("d")
-                14: parts.push("e")
-                _: parts.push("f")
-        i = i + 1
-    "spl_" + parts.join("")
+# Only this hash is stored. The key was "portal-token" while tokens were made
+# from the clock; with a new key none of those guessable tokens is accepted.
+fn api_token_hash(raw_token: text) -> text:
+    hmac_sha256("portal-token-v2", raw_token)
 
-extern fn current_timestamp() -> i64
+fn _expiry_digits(value: text, start: i64, count: i64) -> i64:
+    """The number at `start`, or -1 when a character is not a digit."""
+    var number: i64 = 0
+    for i in start..start + count:
+        val digit = value.byte_at(i) as i64 - 48
+        if digit < 0 or digit > 9:
+            return -1
+        number = number * 10 + digit
+    number
+
+fn api_token_expired(expires_at: text, now_sec: i64) -> bool:
+    """`expires_at` is empty (never) or UTC "YYYY-MM-DD HH:MM:SS". A value that
+    cannot be read counts as expired."""
+    if expires_at == "":
+        return false
+    if expires_at.byte_len() != 19:
+        return true
+    val year = _expiry_digits(expires_at, 0, 4)
+    val month = _expiry_digits(expires_at, 5, 2)
+    val day = _expiry_digits(expires_at, 8, 2)
+    val hour = _expiry_digits(expires_at, 11, 2)
+    val minute = _expiry_digits(expires_at, 14, 2)
+    val second = _expiry_digits(expires_at, 17, 2)
+    if year < 0 or month < 1 or month > 12 or day < 1 or day > 31:
+        return true
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59:
+        return true
+    days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second <= now_sec

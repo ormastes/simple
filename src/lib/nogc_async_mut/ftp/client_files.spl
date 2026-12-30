@@ -1,0 +1,146 @@
+#![allow(primitive_api)] # an option flag and the byte count of a finished transfer
+# Whole-file transfers between the FTP client and the local file system.
+
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_channel.{ftp_release_chunk}
+use std.nogc_async_mut.ftp.client_upload.{FtpUpload}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file.{FileHandle}
+use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace, file_rename, secure_temp_dir}
+
+val _CHUNK_BYTES: i64 = 65536
+# Safe default upper bound on a whole-file download when the caller specifies
+# none, so an unbounded server response without SIZE cannot fill the local disk.
+pub val FTP_DEFAULT_MAX_DOWNLOAD_BYTES: i64 = 1073741824
+
+# The caller wants out: drop the connection instead of waiting for a server.
+fn _is_cancelled(client: FtpClient) -> bool:
+    val cancelled = client.cancelled
+    if not cancelled():
+        return false
+    client.close()
+    true
+
+fn _parent(path: text) -> text:
+    val slash = path.last_index_of("/")
+    if slash < 0: "." elif slash == 0: "/" else: path.substring(0, slash)
+
+fn _receive(client: FtpClient, file: FileHandle, max_bytes: i64) -> Result<i64, FsError>:
+    var total = 0
+    var more = true
+    while more:
+        val remaining = max_bytes - total
+        val want = if remaining < _CHUNK_BYTES: remaining + 1 else: _CHUNK_BYTES
+        # The chunk is used inside the arm: compiled code copies a [u8] that is
+        # the value of a `match`, and the copy would be freed instead of it.
+        match client.retrieve_read(want):
+            case Err(error): return Err(if _is_cancelled(client): FsError.Interrupted else: error)
+            case Ok(part):
+                more = part.len() > 0
+                if more:
+                    if part.len() > remaining:
+                        ftp_release_chunk(part)
+                        client.retrieve_abort()
+                        client.control.detail = "download exceeds limit of {max_bytes} bytes"
+                        return Err(FsError.TooLarge)
+                    if file.write_all(part).is_err():
+                        ftp_release_chunk(part)
+                        client.retrieve_abort()
+                        return Err(FsError.NoSpace)
+                    total = total + part.len()
+                    ftp_release_chunk(part)
+                    if _is_cancelled(client):
+                        return Err(FsError.Interrupted)
+    Ok(total)
+
+fn _publish(staged: text, local_path: text, replace: bool) -> Result<(), FsError>:
+    if replace:
+        return if file_rename(staged, local_path): Ok(()) else: Err(FsError.Permission)
+    match file_publish_noreplace(staged, local_path):
+        case Ok(published): if published: Ok(()) else: Err(FsError.AlreadyExists)
+        case Err(_): Err(FsError.Permission)
+
+pub fn ftp_download_file(client: FtpClient, remote_path: text, local_path: text, replace: bool) -> Result<i64, FsError>:
+    """Download into a private directory next to `local_path` and rename when
+    the server confirmed the whole file. Enforces FTP_DEFAULT_MAX_DOWNLOAD_BYTES
+    as a safe default upper bound; use ftp_download_file_limited to choose a
+    different byte limit. A failed download leaves nothing behind and does not
+    touch an existing file; only a killed process leaves its `.ftp-part-*`
+    directory. Returns the bytes received."""
+    ftp_download_file_limited(client, remote_path, local_path, replace, FTP_DEFAULT_MAX_DOWNLOAD_BYTES)
+
+pub fn ftp_download_file_limited(client: FtpClient, remote_path: text, local_path: text, replace: bool, max_bytes: i64) -> Result<i64, FsError>:
+    """Like ftp_download_file, bounded to at most `max_bytes` bytes even when
+    the server reports no SIZE. Fails with FsError.InvalidArg if `max_bytes < 0`
+    and FsError.TooLarge if the remote file announces or sends more than
+    `max_bytes` bytes, removing the temporary directory and leaving `local_path`
+    untouched."""
+    if max_bytes < 0:
+        client.control.detail = "download byte limit must not be negative"
+        return Err(FsError.InvalidArg)
+    client.retrieve_open(remote_path, 0)?
+    if client._expected_bytes > max_bytes:
+        client.retrieve_abort()
+        client.control.detail = "download exceeds limit of {max_bytes} bytes"
+        return Err(FsError.TooLarge)
+    val folder = match secure_temp_dir(_parent(local_path), ".ftp-part-"):
+        case Ok(made): made
+        case Err(_):
+            client.retrieve_abort()
+            return Err(FsError.Permission)
+    val staged = "{folder}/data"
+    val result = match FileHandle.create(staged):
+        case Err(_): Err(FsError.Permission)
+        case Ok(opened):
+            var file = opened
+            val received = _receive(client, file, max_bytes)
+            val closed = file.close()
+            match received:
+                case Err(error): Err(error)
+                case Ok(total):
+                    if closed.is_err():
+                        Err(FsError.NoSpace)
+                    else:
+                        match _publish(staged, local_path, replace):
+                            case Ok(_): Ok(total)
+                            case Err(error): Err(error)
+    dir_remove_all(folder)
+    result
+
+pub fn ftp_upload_file(client: FtpClient, local_path: text, remote_path: text, append: bool) -> Result<i64, FsError>:
+    """Upload a local file, see FtpUpload. An existing remote file is replaced
+    only by the complete new one; after a failure it is as it was, except that
+    bytes already appended stay. Returns the bytes sent."""
+    match FileHandle.read_file(local_path):
+        case Err(_): Err(FsError.NotFound)
+        case Ok(opened):
+            var file = opened
+            val upload = if append: FtpUpload.append(client, remote_path) else: FtpUpload.open(client, remote_path, 0, true)
+            val sent = match upload:
+                case Err(error): Err(error)
+                case Ok(started): _send(client, file, started)
+            file.close()
+            sent
+
+fn _send(client: FtpClient, file: FileHandle, upload: FtpUpload) -> Result<i64, FsError>:
+    var total = 0
+    var more = true
+    while more:
+        match file.read(_CHUNK_BYTES):
+            case Err(_):
+                upload.abandon()
+                client.control.detail = "cannot read the local file; {client.last_error()}"
+                return Err(FsError.IoError(code: 5))
+            case Ok(part):
+                more = part.len() > 0
+                if more:
+                    val written = upload.write(part)
+                    total = total + part.len()
+                    ftp_release_chunk(part)
+                    if not upload.is_open():
+                        return Err(FsError.Interrupted)       # cancelled, and cleaned up
+                    more = written.is_ok()
+    match upload.finish():
+        case Ok(_): Ok(total)
+        case Err(error): Err(error)

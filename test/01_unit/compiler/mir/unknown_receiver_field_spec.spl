@@ -1,0 +1,66 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""A field of a receiver whose class is not known fails closed with E-FIELD-UNKNOWN-RECEIVER.
+
+The search for the slot of a field previously ended with `0`, silently reading
+the first field. Decision 50 promotes this fallback to the unconditional fatal
+MIR lowering error `E-FIELD-UNKNOWN-RECEIVER`, removing `W-FIELD-UNKNOWN-RECEIVER`
+from `mir_lowering_advisory_ids()` so `SIMPLE_MIR_VERIFY_LEVELS="*=off"` cannot
+silence it.
+Bug: `native_parameter_struct_fields_all_read_at_offset_zero_2026-12-24`,
+`native_field_of_untyped_object_reads_slot_zero_2026-12-23`.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_lowering_advisory_ids, mir_verify_levels_from_spec}
+use test.helpers.native_program_run.{native_program_output}
+
+val RECORD: text = "struct Rec:\n    a: i64\n    b: i64\n\n"
+val UNKNOWN: text = RECORD + "fn second(items) -> i64:\n    items[0].b\n\nfn main() -> i64:\n    print \"\{second([Rec(a: 1, b: 2)])}\"\n    0\n"
+
+fn lowered(source: text, disable_advisories: bool = false) -> [text]:
+    """What the lowering says about fields: its advisories, then its errors."""
+    val hir = HirLowering.with_filename("unknown_receiver.spl").lower_module(parse_full_frontend(source, "unknown_receiver.spl", "unknown_receiver", Logger(level: 0)))
+    var lowering = MirLowering.new(hir.symbols)
+    if disable_advisories:
+        lowering.mir_advisory_levels = mir_verify_levels_from_spec("*=off").levels
+        lowering.mir_advisory_levels_loaded = true
+    lowering.lower_module(hir)
+    val said = lowering.mir_advisories.map(\a: "warning " + a.message) + lowering.errors.map(\e: "error " + e.message)
+    said.filter(\line: line.contains("FIELD-UNKNOWN-RECEIVER"))
+
+describe "a field of a value of unknown class":
+    it "is promoted out of mir_lowering_advisory_ids so it is unconditionally fatal":
+        expect(mir_lowering_advisory_ids().contains("W-FIELD-UNKNOWN-RECEIVER")).to_equal(false)
+        expect(mir_lowering_advisory_ids().contains("E-FIELD-UNKNOWN-RECEIVER")).to_equal(false)
+
+    it "fails closed with the field name and receiver":
+        val said = lowered(UNKNOWN)
+        expect(said.len()).to_equal(1)
+        expect(said[0]).to_start_with("error E-FIELD-UNKNOWN-RECEIVER: field 'b' of ")
+
+    it "cannot be silenced by SIMPLE_MIR_VERIFY_LEVELS=*=off":
+        val said = lowered(UNKNOWN, true)
+        expect(said.len()).to_equal(1)
+        expect(said[0]).to_start_with("error E-FIELD-UNKNOWN-RECEIVER: field 'b' of ")
+
+    it "is not reported when the parameter is annotated":
+        expect(lowered(UNKNOWN.replace("items)", "items: [Rec])")).len()).to_equal(0)
+
+describe "a field of a value":
+    if host_os() != "linux":
+        skip("is read natively", "the link line uses Linux linker flags")
+    else:
+        it "is read from a unit parameter by the declared type":
+            expect(native_program_output("unit Len: i64\n\nfn word(l: Len) -> i64:\n    l.value\n\nfn main() -> i64:\n    print \"\{word(Len(value: 7))}\"\n    0\n", "unit_receiver")).to_equal("7\n")
+
+        it "is read from a captured value inside a lambda":
+            expect(native_program_output(RECORD + "fn main() -> i64:\n    val r = Rec(a: 1, b: 2)\n    val xs = [10, 20].map(\\x: x + r.b)\n    print \"\{xs[0]} \{xs[1]}\"\n    0\n", "captured_receiver")).to_equal("12 22\n")

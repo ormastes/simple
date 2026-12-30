@@ -1,0 +1,169 @@
+# Purpose and audience: privileged ssod endpoints need the ssod.admin scope held by a current administrator.
+# @req REQ-SSOD-HARDENING-ADMIN
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (section 6.4)
+
+use std.spec.{describe, it, expect}
+use std.common.contracts.security.authority_v1.{DeviceId, PrincipalId, RealmId}
+use std.common.contracts.security.authority_descriptor_v1.{EnrollmentReceiptV1, EnrollmentStatusV1}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.jwt.encode.{base64url_encode_bytes}
+use std.nogc_sync_mut.security.sso.pkce_v1.{create_pkce_pair}
+use std.nogc_sync_mut.security.ssod.access_session_v1.{ssod_access_scope_v1}
+use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{approve_pending_enrollment}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_secret_digest_v1, ssod_secret_token_v1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SSOD_MAX_CLIENTS_V1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{_require_admin_scope_v1, SsodClientRegistrationV1, SsodHttpRequestV1, SsodServerV1}
+
+fn _fixture_seed(tag: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag + i * 5) % 256).to_u8())
+        i = i + 1
+    out
+
+fn _server() -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", _fixture_seed(1), _fixture_seed(2),
+        _fixture_seed(3), _fixture_seed(4), "sso.corp.local", ["https://app.corp.local"]).unwrap()
+    srv.store.register_principal("alice")
+    srv.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: "http://127.0.0.1:49152/cb",
+        allowed_scopes: ["openid"], is_public_client: true))
+    srv.store.register_principal("root-admin")
+    srv.register_client(SsodClientRegistrationV1(client_id: "ssod-admin", redirect_uri: "http://127.0.0.1:49152/cb",
+        allowed_scopes: ["openid", "ssod.admin"], is_public_client: true))
+    srv.set_admin_principals(["root-admin"])
+    srv
+
+fn _challenge() -> text:
+    create_pkce_pair("verifier-0123456789012345678901234567890123456789").unwrap().code_challenge
+
+
+fn _access(mut srv: SsodServerV1, client: text, principal: text, scope: text) -> text:
+    val code = srv.authorize_pkce(client, "http://127.0.0.1:49152/cb", "s", "n", _challenge(), "S256", principal, scope, 1800002000).unwrap()
+    srv.exchange_authorization_code(client, "http://127.0.0.1:49152/cb", code, "verifier-0123456789012345678901234567890123456789", 1800002001).unwrap().access_token
+
+fn _post(mut srv: SsodServerV1, path: text, body: text, bearer: text) -> i64:
+    srv.handle_request_v1(SsodHttpRequestV1(peer: "192.0.2.1:5000", method: "POST", path: path, body: body, login_principal: "", bearer_token: bearer), 1800002002).status
+
+fn _pending(principal: text) -> EnrollmentReceiptV1:
+    EnrollmentReceiptV1(device_id: DeviceId(value: "dev-9"), realm: RealmId(value: "corp.local"),
+        principal: PrincipalId(value: principal), device_pubkey_hex: "00", key_fingerprint: "fp", role: "developer",
+        status: EnrollmentStatusV1.PendingApproval, trust_revision: 1, issued_at_sec: 1800000000)
+
+val _CLIENT = "{\"client_id\":\"new\",\"redirect_uri\":\"http://127.0.0.1:5000/cb\",\"scope\":\"openid\"}"
+
+# A token shape with this scope claim. The gate reads it after the signature check.
+fn _scoped(scope: text) -> text:
+    "h." + base64url_encode_bytes(crypto_text_to_bytes("{\"scope\":\"" + scope + "\"}")) + ".s"
+
+describe "ssod.admin":
+    it "refuses revoke, approval and client registration without the admin scope":
+        var srv = _server()
+        val user_token = _access(srv, "cli", "alice", "openid")
+        val session_id = srv.store.session_rows.keys()[0]
+        for bearer in ["", "junk", user_token]:
+            expect(_post(srv, "/ssod/v1/sessions/revoke", "{\"session_id\":\"" + session_id + "\"}", bearer)).to_equal(403)
+            expect(_post(srv, "/ssod/v1/enrollments/approve", "{\"device_id\":\"dev-1\"}", bearer)).to_equal(403)
+            expect(_post(srv, "/ssod/v1/clients", _CLIENT, bearer)).to_equal(403)
+        expect(srv.store.session_rows.at(session_id).revoked).to_equal(false)
+        expect(srv.clients.contains_key("new")).to_equal(false)
+
+    it "does not count an admin login that did not ask for the scope":
+        var srv = _server()
+        expect(_post(srv, "/ssod/v1/clients", _CLIENT, _access(srv, "ssod-admin", "root-admin", "openid"))).to_equal(403)
+
+    it "lets an administrator act and stops at once when the role is removed":
+        var srv = _server()
+        _access(srv, "cli", "alice", "openid")
+        val session_id = srv.store.session_rows.keys()[0]
+        val token = _access(srv, "ssod-admin", "root-admin", "openid ssod.admin")
+        expect(_post(srv, "/ssod/v1/clients", _CLIENT, token)).to_equal(200)
+        expect(_post(srv, "/ssod/v1/sessions/revoke", "{\"session_id\":\"" + session_id + "\"}", token)).to_equal(200)
+        expect(srv.store.session_rows.at(session_id).revoked).to_equal(true)
+        srv.set_admin_principals([])
+        expect(_post(srv, "/ssod/v1/clients", _CLIENT, token)).to_equal(403)
+
+    it "refuses a client beyond the maximum and keeps the others":
+        var srv = _server()
+        while srv.clients.len() as i64 < SSOD_MAX_CLIENTS_V1:
+            srv.register_client(SsodClientRegistrationV1(client_id: "app{srv.clients.len()}", redirect_uri: "http://127.0.0.1:1/cb",
+                allowed_scopes: ["openid"], is_public_client: true))
+        val token = _access(srv, "ssod-admin", "root-admin", "openid ssod.admin")
+        expect(_post(srv, "/ssod/v1/clients", _CLIENT, token)).to_equal(400)
+        expect(srv.clients.contains_key("new")).to_equal(false)
+        expect(_access(srv, "cli", "alice", "openid") == "").to_equal(false)
+
+    it "never issues the scope to a non-administrator or an unregistered client":
+        var srv = _server()
+        expect(srv.authorize_pkce("ssod-admin", "http://127.0.0.1:49152/cb", "s", "n", _challenge(), "S256", "alice", "openid ssod.admin", 1800002000).is_err()).to_equal(true)
+        expect(srv.authorize_pkce("cli", "http://127.0.0.1:49152/cb", "s", "n", _challenge(), "S256", "root-admin", "openid ssod.admin", 1800002000).is_err()).to_equal(true)
+
+    it "admits by the scope gate itself only an exact ssod.admin":
+        expect(_require_admin_scope_v1(_scoped("openid ssod.admin")).is_ok()).to_equal(true)
+        expect(_require_admin_scope_v1(_scoped("ssod.admin")).is_ok()).to_equal(true)
+        for scope in ["openid", "", " ", "ssod.administrator", "openid ssod.administrator", "xssod.admin", "ssod.admin.read", "SSOD.ADMIN"]:
+            expect(_require_admin_scope_v1(_scoped(scope)).is_err()).to_equal(true)
+        # The scope cannot be read at all: ssod_access_scope_v1 itself is Err.
+        for token in ["", "a.b", "a.b.c.d", "h." + base64url_encode_bytes(crypto_text_to_bytes("ssod.admin")) + ".s"]:
+            expect(ssod_access_scope_v1(token).is_err()).to_equal(true)
+            expect(_require_admin_scope_v1(token).is_err()).to_equal(true)
+
+    it "reads the scope claim strictly, whatever the principal is called":
+        var srv = _server()
+        val odd = "x\",\"scope\":\"ssod.admin"
+        srv.store.register_principal(odd)
+        srv.set_admin_principals(["root-admin", odd])
+        expect(_post(srv, "/ssod/v1/clients", _CLIENT, _access(srv, "ssod-admin", odd, "openid"))).to_equal(403)
+
+    it "approves a recorded enrollment over HTTP once":
+        var srv = _server()
+        srv.store.pending_devices["dev-9"] = _pending("alice")
+        val token = _access(srv, "ssod-admin", "root-admin", "openid ssod.admin")
+        expect(_post(srv, "/ssod/v1/enrollments/approve", "{\"device_id\":\"dev-9\"}", token)).to_equal(200)
+        expect(srv.store.devices.contains_key("dev-9")).to_equal(true)
+        expect(srv.store.pending_devices.contains_key("dev-9")).to_equal(false)
+
+describe "ssod secrets and grants":
+    it "keeps the granted scope across refresh":
+        var srv = _server()
+        val code = srv.authorize_pkce("cli", "http://127.0.0.1:49152/cb", "s", "n", _challenge(), "S256", "alice", "openid", 1800002000).unwrap()
+        val first = srv.exchange_authorization_code("cli", "http://127.0.0.1:49152/cb", code, "verifier-0123456789012345678901234567890123456789", 1800002001).unwrap()
+        expect(srv.store.refresh_families.at(first.refresh_family_id).scope).to_equal("openid")
+        expect(srv.store.refresh_families.at(first.refresh_family_id).current_token == first.refresh_token).to_equal(false)
+        expect(srv.exchange_refresh_token("cli", first.refresh_family_id, first.refresh_token, 1800002002).is_ok()).to_equal(true)
+        expect(srv.exchange_refresh_token("cli", first.refresh_family_id, first.refresh_token, 1800002003).is_err()).to_equal(true)
+        expect(srv.store.refresh_families.at(first.refresh_family_id).revoked).to_equal(true)
+
+    it "gives 1000 distinct 32-byte tokens":
+        var seen: Dict<text, bool> = {}
+        var i = 0
+        while i < 1000:
+            val token = ssod_secret_token_v1().unwrap()
+            if token.byte_len() == 43:
+                seen[token] = true
+            i = i + 1
+        expect(seen.keys().len()).to_equal(1000)
+
+    it "issues device and user codes that are not counters and refuses unknown clients":
+        var srv = _server()
+        val one = srv.device_flow.begin_device_authorization("cli", "openid", "https://sso.corp.local", 1800002000, 600, "192.0.2.1").unwrap()
+        val two = srv.device_flow.begin_device_authorization("cli", "openid", "https://sso.corp.local", 1800002000, 600, "192.0.2.1").unwrap()
+        expect(one.device_code.byte_len()).to_equal(43)
+        expect(one.user_code.byte_len()).to_equal(9)
+        expect(one.user_code == two.user_code).to_equal(false)
+        expect(srv.device_flow.rows.has(one.device_code)).to_equal(false)
+        expect(srv.device_flow.rows.has(ssod_secret_digest_v1(one.device_code))).to_equal(true)
+        expect(_post(srv, "/oauth2/device_authorization", "{\"client_id\":\"ghost\",\"scope\":\"openid\"}", "")).to_equal(400)
+
+    it "approves only the enrollment the authority itself recorded":
+        var srv = _server()
+        expect(approve_pending_enrollment(srv.store, _pending("alice"), PrincipalId(value: "root-admin"), 1800002000).is_err()).to_equal(true)
+        expect(srv.store.devices.keys().len()).to_equal(0)
+
+    it "refuses an SSH certificate for a session revoked after the snapshot was taken":
+        var srv = _server()
+        val session = srv.store.create_session("alice", "dev-1", "password", 1800002000000, 3600000).unwrap()
+        expect(srv.ssh_ca.issue_user_certificate(srv.store, session, 1, _fixture_seed(9), ["alice"], "alice", true, 1800002000, 600).is_ok()).to_equal(true)
+        expect(srv.ssh_ca.issue_user_certificate(srv.store, session, 1, _fixture_seed(9), ["alice,root"], "", true, 1800002000, 600).is_err()).to_equal(true)
+        srv.store.revoke_session(session.session_id.value)
+        expect(srv.ssh_ca.issue_user_certificate(srv.store, session, 1, _fixture_seed(9), ["alice"], "alice", true, 1800002000, 600).is_err()).to_equal(true)

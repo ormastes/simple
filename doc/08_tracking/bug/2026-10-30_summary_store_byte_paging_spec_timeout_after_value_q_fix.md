@@ -1,6 +1,6 @@
 # summary_store_byte_paging_spec times out (>900s) once `value?` parses
 
-- Status: VERIFICATION_PENDING (P2) 2026-12-17 (Linux seed tip PASS 4/4; macOS pure-Simple native/interpreter + Oct-23 seed FAIL)
+- Status: CLOSED (fixed) 2026-12-24: the native spec passes 4/4 in 3.51 s on macOS arm64 with the admitted Stage 2 `26ae7c85553b` (source `afe3fab680b`); the seed passes 4/4 on Linux and macOS
 - Component: interpreter/seed runtime performance, or spec sizing
 - Spec: `test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl`
 - Found by: verification of PR #5478 (seed parser: trailing `?` glued onto member names)
@@ -93,3 +93,30 @@ full run was not repeated. Native timing remains open.
 - macOS Rust seed (`target/bootstrap.generations/8f950c49.../simple`, sha256 `59de8c475ac8e364ebbd082d080e435a7aaffb4606d8fbc276a5372dcb3f87e6`, `Simple Language v1.0.0-rc.1`): fails fast at tip parse (`src/lib/common/types.spl: Unexpected token: expected As, found Newline`, `0.09s`).
 - Sibling spec `test/01_unit/compiler/cache/virtual_source_unavailable_store_v1_spec.spl`: PASS `1/1` in `34417ms` (`39.48s` wall, `1163149312` B max RSS).
 - Bug remains `verification_pending` (not closed).
+
+## 2026-12-23 macOS
+
+- Rust seed, interpreter: PASS 4/4 in 708 s. The spec no longer times out on macOS.
+- Native, with a new Stage 2 (`72d7cd48b12`): the spec does not build. MIR lowering
+  refuses `unwrap().value?.rendered_size` (70:55) and `unwrap().value?.bytes` (145:24)
+  as fields of an erased generic value, and three lambdas (56:42, 57:76, 110:83).
+- Still `verification_pending`: the native criterion needs those lowering faults fixed.
+
+## 2026-12-23 macOS, native run after the lowering fixes
+
+- Compiler: release `99b482682fd` plus PR #19996, LLVM. The spec builds and runs in 3.68 s
+  at 173.6 MB. 1 of 4 cases passes, so the time limit is no longer the problem.
+- Cause 1: `to_equal(nil)` in the `std.spec` library rejects `None`. The seed has its own
+  matcher, which accepts it, so the interpreter run passes. Fixed in `_check_equal`: a native
+  probe spec fails `None` against `nil` before the change and passes after it.
+- Cause 2: text fields read from the store (`content_digest`) print as raw numbers. Not found yet.
+
+## 2026-12-23 linux aarch64, native build with rc.78
+
+- rc.78 (sha256 `737153014fed`), `native-build --entry-closure --backend llvm --threads 2 --runtime-bundle core-c-bootstrap` of the
+  spec's program, 4 GB limit, empty cache, other builds running on the host: stopped at the 2700 s limit, not finished.
+- The build has 235 modules. When it stopped, 53 worker processes had been started, each for a batch of at most 8 modules
+  (mostly 4), and each worker reads the whole snapshot (22,486 records) and lowers its imports again. The last lines of the
+  log are HIR lowering of a new worker. How many of the 235 modules were finished is not in the log.
+- For comparison, same compiler and host: a native build of the SQL engine took 1504 s, one of nvfs_posix 2026 s.
+- Not measured: the native running time of the spec, which this record asks for.

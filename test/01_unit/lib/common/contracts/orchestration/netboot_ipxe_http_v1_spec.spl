@@ -1,0 +1,131 @@
+# @req REQ-ORCH-NETBOOT-004
+# @req REQ-ORCH-NETBOOT-005
+# @cover src/lib/common/contracts/orchestration/netboot_ipxe_http_v1.spl
+use std.spec.{describe, it, expect}
+use std.common.text_bytes.text_to_utf8_bytes
+use std.common.contracts.orchestration.netboot_profile_v1.{
+    BootProfileV1, OsImageV1, NetbootModeV1, NetbootArchV1, DiskWritePolicyV1
+}
+use std.common.contracts.orchestration.netboot_ipxe_http_v1.{
+    HttpRangeResponseCheckV1, NoCloudConfigV1, FreeBsdInstallConfigV1,
+    netboot_sha256_bytes_hex_v1, netboot_ipxe_script_generate_v1,
+    netboot_chunk_manifest_build_v1, netboot_chunk_range_request_v1,
+    netboot_chunk_verify_http_206_v1, netboot_nocloud_render_v1,
+    netboot_freebsd_bsdinstall_render_v1, netboot_uefi_http_boot_response_v1,
+    netboot_wol_magic_packet_v1
+}
+
+describe "netboot_ipxe_http_v1 scripts, HTTP 206 chunks, autoinstall, and WoL":
+    it "verifies HTTP 206 chunk ranges and rejects HTTP 200 or tampered bytes":
+        val data = text_to_utf8_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        val manifest = netboot_chunk_manifest_build_v1("img-alpha", data, 10, "\"etag-r1\"").unwrap()
+        expect(manifest.chunks.len()).to_equal(3)
+        val req2 = netboot_chunk_range_request_v1(manifest, 2).unwrap()
+        expect(req2.range_header).to_equal("bytes=20-25")
+        val good_body = text_to_utf8_bytes("UVWXYZ")
+        val ok_resp = HttpRangeResponseCheckV1(
+            status_code: 206,
+            content_range: "bytes 20-25/26",
+            etag: "\"etag-r1\"",
+            body: good_body
+        )
+        val verified = netboot_chunk_verify_http_206_v1(req2, manifest, ok_resp).unwrap()
+        expect(verified.len()).to_equal(6)
+        val bad_200 = HttpRangeResponseCheckV1(
+            status_code: 200,
+            content_range: "",
+            etag: "\"etag-r1\"",
+            body: data
+        )
+        expect(netboot_chunk_verify_http_206_v1(req2, manifest, bad_200).is_err()).to_equal(true)
+        val bad_etag = HttpRangeResponseCheckV1(
+            status_code: 206,
+            content_range: "bytes 20-25/26",
+            etag: "\"etag-r2\"",
+            body: good_body
+        )
+        expect(netboot_chunk_verify_http_206_v1(req2, manifest, bad_etag).is_err()).to_equal(true)
+        val bad_bytes = HttpRangeResponseCheckV1(
+            status_code: 206,
+            content_range: "bytes 20-25/26",
+            etag: "\"etag-r1\"",
+            body: text_to_utf8_bytes("UVWXY!")
+        )
+        expect(netboot_chunk_verify_http_206_v1(req2, manifest, bad_bytes).is_err()).to_equal(true)
+
+    it "generates #!ipxe scripts for Linux and SimpleOS and blocks cmdline injection":
+        val payload = text_to_utf8_bytes("kernel-bytes")
+        val digest = netboot_sha256_bytes_hex_v1(payload)
+        val img = OsImageV1(
+            image_id: "simpleos-r1",
+            os_family: "simpleos",
+            release: "1.0",
+            arch: NetbootArchV1.SimpleOsX86_64,
+            digest_sha256: digest,
+            byte_length: payload.len() as i64,
+            installer_type: "simpleos",
+            chunk_size: payload.len() as i64,
+            chunk_count: 1,
+            license_policy: "mit",
+            signed_manifest_ref: "manifests/simpleos.sdn"
+        )
+        val prof = BootProfileV1(
+            name: "sos-diskless",
+            mode: NetbootModeV1.DisklessImage,
+            os_image_ref: "simpleos-r1",
+            boot_server_ref: "lab-boot",
+            host_ref: "node-1",
+            target_disk_ref: "",
+            state_volume_ref: "state-1",
+            cache_profile_ref: "",
+            disk_write_policy: DiskWritePolicyV1.DenyAllLocalWrites,
+            boot_after: "network",
+            root_overlay: "bounded_tmpfs",
+            cache_missing: "",
+            post_boot_package_lock: "",
+            state_policy: "require_private_mount"
+        )
+        val script = netboot_ipxe_script_generate_v1(prof, img, "https://192.0.2.10/boot", "simpleos/kernel.elf", "simpleos/initrd.img", "").unwrap()
+        expect(script).to_start_with("#!ipxe")
+        expect(script).to_contain("simpleos.image_sha256=")
+        expect(netboot_ipxe_script_generate_v1(prof, img, "https://192.0.2.10/boot", "simpleos/kernel.elf", "", "token=secret").is_err()).to_equal(true)
+        expect(netboot_ipxe_script_generate_v1(prof, img, "https://192.0.2.10/boot", "simpleos/kernel.elf", "", "a;rm -rf /").is_err()).to_equal(true)
+
+    it "renders Ubuntu NoCloud & FreeBSD bsdinstall configs with stable disk matching":
+        val nc = NoCloudConfigV1(
+            instance_id: "inst-lab-c",
+            hostname: "lab-c",
+            target_disk_serial: "wwn-0x5000c50011223344",
+            enrollment_url: "https://192.0.2.10/enroll",
+            authorized_ssh_pubkey: "",
+            locale: "en_US.UTF-8",
+            keyboard_layout: "us",
+            timezone: "UTC",
+            package_lock_ref: "locks/lab.lock.sdn"
+        )
+        val rendered = netboot_nocloud_render_v1(nc).unwrap()
+        expect(rendered.0).to_contain("serial: \"wwn-0x5000c50011223344\"")
+        expect(rendered.1).to_contain("instance-id: \"inst-lab-c\"")
+        val fbsd = FreeBsdInstallConfigV1(
+            hostname: "fbsd-lab",
+            target_disk_serial: "serial:VM-DISK-001",
+            fs_type: "zfs",
+            distribution_sets: ["base.txz", "kernel.txz"],
+            mirror_url: "https://download.freebsd.org/releases/amd64/14.2-RELEASE/",
+            enrollment_url: "https://192.0.2.10/enroll"
+        )
+        val fb_script = netboot_freebsd_bsdinstall_render_v1(fbsd).unwrap()
+        expect(fb_script).to_contain("ZFSBOOT_DISKS='serial:VM-DISK-001'")
+
+    it "builds UEFI HTTP Boot response and exact 102-byte Wake-on-LAN magic packet":
+        val resp = netboot_uefi_http_boot_response_v1("https://192.0.2.10/boot/ipxe.efi", 2048, "\"v1\"").unwrap()
+        expect(resp.status_code).to_equal(200)
+        expect(resp.content_type).to_equal("application/efi")
+        val wol = netboot_wol_magic_packet_v1("AA:BB:CC:DD:EE:FF").unwrap()
+        expect(wol.len()).to_equal(102)
+        expect(wol[0] as i64).to_equal(0xff)
+        expect(wol[5] as i64).to_equal(0xff)
+        expect(wol[6] as i64).to_equal(0xaa)
+        expect(wol[11] as i64).to_equal(0xff)
+        expect(wol[96] as i64).to_equal(0xaa)
+        expect(wol[101] as i64).to_equal(0xff)

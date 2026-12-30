@@ -9,12 +9,12 @@
 
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
-use compiler.core.ast.{DECL_FN, decl_get, decl_get_is_async, decl_get_param_muts, decl_get_type_params, expr_get, stmts_contain_yield}
+use compiler.core.ast.{DECL_FN, decl_body_stmts_at, decl_get_is_async, decl_get_is_value_type, decl_get_param_muts, decl_get_type_params, decl_name_at, decl_param_names_at, decl_param_types_at, decl_tag_at, decl_count, stmts_contain_yield}
 use compiler.core.ast_expr.{EXPR_BINARY, EXPR_BOOL_LIT, EXPR_FIELD_ACCESS, EXPR_IDENT, EXPR_IF, EXPR_INT_LIT, EXPR_NIL_LIT, EXPR_STRING_LIT, EXPR_UNARY}
-use compiler.core.ast_expr.{expr_get_arg_names, expr_get_extra, expr_get_int, expr_get_left, expr_get_right, expr_get_span, expr_get_str, expr_get_tag, expr_owner_int}
+use compiler.core.ast_expr.{expr_get_arg_names, expr_get_args, expr_get_extra, expr_get_int, expr_get_left, expr_get_right, expr_get_span, expr_get_str, expr_get_tag, expr_owner_int}
 use compiler.core.ast_stmt.{STMT_ASSIGN, STMT_EXPR, STMT_RETURN}
 use compiler.core.{stmt_get_expr, stmt_get_tag}
-use compiler.core.interpreter.env.{env_assign, env_define, env_has_frame, env_lookup, env_pop_frame, env_pop_scope, env_push_frame}
+use compiler.core.interpreter.env.{env_assign, env_define, env_define_type_tag, env_has_frame, env_lookup, env_pop_frame, env_pop_scope, env_push_frame}
 use compiler.core.interpreter.env.{env_push_scope, env_set_local}
 use compiler.core.interpreter.eval_state.{EVAL_MAX_CALL_DEPTH, eval_call_depth, eval_current_decl_id, eval_defer_depth, eval_had_error, eval_implicit_new_stack, eval_post_call_trap_active, eval_return_value, eval_returning, eval_trace_enabled, eval_yield_stack, interp_charge_fuel_step, interp_set_depth_overflow}
 use compiler.core.interpreter.eval.{eval_caller_file, eval_expr, eval_run_scope_defers, eval_set_error, eval_set_error_at, interp_coverage_enabled, type_check_value}
@@ -27,7 +27,7 @@ use compiler.core.interpreter.eval_ops.{eval_enum_variant_call, eval_struct_cons
 use compiler.core.interpreter._EvalOps.call_method_eval.{eval_host_gpu_lane_call, ordered_argument_check_v1}
 use compiler.core.interpreter.eval_stmts.{eval_stmt}
 use compiler.core.interpreter.eval_tables.{enum_table_lookup_in, func_flat_lookup_for_caller, func_module_namespace_lookup, func_resolve_for_caller, func_resolve_module_member_for_caller}
-use compiler.core.interpreter.eval_tables.{FUNC_LOOKUP_AMBIGUOUS, func_ambiguous_call_message, func_owners_of}
+use compiler.core.interpreter.eval_tables.{FUNC_LOOKUP_AMBIGUOUS, FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS, func_star_import_message, func_star_import_pick, func_ambiguous_call_message, func_owners_of}
 use compiler.core.interpreter.eval_tables.{FUNC_LOOKUP_OWN_IMPORT_AMBIGUOUS, func_own_import_ambiguous_message, func_own_import_pair}
 use compiler.core.ast.{decl_get_param_defaults, decl_get_param_types}
 use compiler.core.ast_expr.{EXPR_INT_LIT, EXPR_FLOAT_LIT, EXPR_STRING_LIT, EXPR_BOOL_LIT}
@@ -71,6 +71,11 @@ fn _call_ic_ensure():
 
 var leaf_ic_decls: [i64] = []
 var leaf_ic_exprs: [i64] = []
+var mut_param_ic_decls: [i64] = []
+var mut_param_ic_flags: [i64] = []
+var call_arg_stack: [i64] = []
+var call_arg_top: i64 = 0
+var leaf_inline_hit: bool = false
 
 fn _leaf_ic_ensure():
     if leaf_ic_decls.len() == CALL_IC_SIZE:
@@ -81,6 +86,15 @@ fn _leaf_ic_ensure():
         leaf_ic_exprs.push(-1)
         i = i + 1
 
+fn _mut_param_ic_ensure():
+    if mut_param_ic_decls.len() == CALL_IC_SIZE:
+        return
+    var i: i64 = 0
+    while i < CALL_IC_SIZE:
+        mut_param_ic_decls.push(-1)
+        mut_param_ic_flags.push(0)
+        i = i + 1
+
 pub fn eval_call_cache_reset():
     call_ic_eids = []
     call_ic_decls = []
@@ -89,6 +103,46 @@ pub fn eval_call_cache_reset():
     call_ic_resolutions = 0
     leaf_ic_decls = []
     leaf_ic_exprs = []
+    mut_param_ic_decls = []
+    mut_param_ic_flags = []
+
+pub fn eval_call_stack_reset():
+    call_arg_stack = []
+    call_arg_top = 0
+    leaf_inline_hit = false
+
+fn _decl_has_mut_param(decl_id: i64) -> bool:
+    if decl_id < 0 or decl_id >= decl_count():
+        return false
+    if mut_param_ic_decls.len() == CALL_IC_SIZE:
+        val slot = decl_id & CALL_IC_MASK
+        if mut_param_ic_decls[slot] == decl_id:
+            return mut_param_ic_flags[slot] != 0
+    var has_mut = false
+    val param_count = decl_param_names_at(decl_id).len()
+    if param_count > 0:
+        val flags = decl_get_param_muts(decl_id)
+        val types = decl_param_types_at(decl_id)
+        var idx: i64 = 0
+        while idx < param_count:
+            if _parameter_needs_writeback(flags, types, idx):
+                has_mut = true
+                break
+            idx = idx + 1
+    _mut_param_ic_ensure()
+    val slot = decl_id & CALL_IC_MASK
+    mut_param_ic_decls[slot] = decl_id
+    mut_param_ic_flags[slot] = if has_mut: 1 else: 0
+    has_mut
+
+fn _has_any_named_arg(arg_names: [text]) -> bool:
+    var i: i64 = 0
+    val n = arg_names.len()
+    while i < n:
+        if arg_names[i] != "":
+            return true
+        i = i + 1
+    false
 
 fn _leaf_expr_is_pure(eid: i64, param_names: [text], depth: i64) -> bool:
     if eid < 0 or depth > 16:
@@ -123,32 +177,29 @@ fn _parameter_needs_writeback(flags: [i64], types: [i64], index: i64) -> bool:
     index < types.len() and is_exclusive_tag(types[index])
 
 fn _leaf_inline_body_expr(decl_id: i64) -> i64:
-    if decl_id < 0:
+    if decl_id < 0 or decl_id >= decl_count():
         return -1
     if leaf_ic_decls.len() == CALL_IC_SIZE:
         val slot = decl_id & CALL_IC_MASK
         if leaf_ic_decls[slot] == decl_id:
             return leaf_ic_exprs[slot]
-    val d_node = decl_get(decl_id)
     var found_expr: i64 = -2
-    if d_node.tag == DECL_FN and d_node.param_names.len() <= 4 and decl_get_type_params(decl_id).len() == 0 and decl_get_is_async(decl_id) == 0:
-        var has_mut = false
-        val flags = decl_get_param_muts(decl_id)
-        for index in 0..d_node.param_names.len():
-            if _parameter_needs_writeback(flags, d_node.param_types, index):
-                has_mut = true
-                break
+    val d_tag = decl_tag_at(decl_id)
+    val d_param_names = decl_param_names_at(decl_id)
+    if d_tag == DECL_FN and d_param_names.len() <= 4 and decl_get_type_params(decl_id).len() == 0 and decl_get_is_async(decl_id) == 0:
+        val has_mut = _decl_has_mut_param(decl_id)
         var has_default = false
         for pd in decl_get_param_defaults(decl_id):
             if pd >= 0:
                 has_default = true
                 break
-        if not has_mut and not has_default and d_node.body_stmts.len() == 1:
-            val sid = d_node.body_stmts[0]
+        val d_body = decl_body_stmts_at(decl_id)
+        if not has_mut and not has_default and d_body.len() == 1:
+            val sid = d_body[0]
             val stag = stmt_get_tag(sid)
             if stag == STMT_RETURN or stag == STMT_EXPR:
                 val body_eid = stmt_get_expr(sid)
-                if _leaf_expr_is_pure(body_eid, d_node.param_names, 0):
+                if _leaf_expr_is_pure(body_eid, d_param_names, 0):
                     found_expr = body_eid
     _leaf_ic_ensure()
     val slot = decl_id & CALL_IC_MASK
@@ -156,7 +207,7 @@ fn _leaf_inline_body_expr(decl_id: i64) -> i64:
     leaf_ic_exprs[slot] = found_expr
     found_expr
 
-fn _eval_leaf_expr(eid: i64, param_names: [text], arg_values: [i64]) -> i64:
+fn _eval_leaf_expr_scalars(eid: i64, param_names: [text], argc: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64:
     if eval_post_call_trap_active():
         return -1
     val tag = expr_get_tag(eid)
@@ -170,16 +221,15 @@ fn _eval_leaf_expr(eid: i64, param_names: [text], arg_values: [i64]) -> i64:
         return val_make_nil()
     if tag == EXPR_IDENT:
         val name = expr_get_str(eid)
-        var pi: i64 = 0
-        while pi < param_names.len() and pi < arg_values.len():
-            if param_names[pi] == name:
-                return arg_values[pi]
-            pi = pi + 1
+        if argc > 0 and param_names[0] == name: return a0
+        if argc > 1 and param_names[1] == name: return a1
+        if argc > 2 and param_names[2] == name: return a2
+        if argc > 3 and param_names[3] == name: return a3
         eval_set_error("undefined variable: " + name)
         return -1
     if tag == EXPR_UNARY:
         val op = expr_get_int(eid)
-        val operand = _eval_leaf_expr(expr_get_left(eid), param_names, arg_values)
+        val operand = _eval_leaf_expr_scalars(expr_get_left(eid), param_names, argc, a0, a1, a2, a3)
         if eval_post_call_trap_active(): return -1
         val res = val_unary_op(op, operand)
         if res < 0:
@@ -189,13 +239,13 @@ fn _eval_leaf_expr(eid: i64, param_names: [text], arg_values: [i64]) -> i64:
         return res
     if tag == EXPR_BINARY:
         val op = expr_get_int(eid)
-        val left = _eval_leaf_expr(expr_get_left(eid), param_names, arg_values)
+        val left = _eval_leaf_expr_scalars(expr_get_left(eid), param_names, argc, a0, a1, a2, a3)
         if eval_post_call_trap_active(): return -1
         if op == 55 and val_is_truthy(left) == false:
             return val_make_bool(false)
         if op == 56 and val_is_truthy(left):
             return val_make_bool(true)
-        val right = _eval_leaf_expr(expr_get_right(eid), param_names, arg_values)
+        val right = _eval_leaf_expr_scalars(expr_get_right(eid), param_names, argc, a0, a1, a2, a3)
         if eval_post_call_trap_active(): return -1
         val res = val_binary_op(op, left, right)
         if res < 0:
@@ -204,67 +254,100 @@ fn _eval_leaf_expr(eid: i64, param_names: [text], arg_values: [i64]) -> i64:
                 eval_set_error_at(err, expr_get_span(eid))
         return res
     if tag == EXPR_IF:
-        val cond_val = _eval_leaf_expr(expr_get_left(eid), param_names, arg_values)
+        val cond_val = _eval_leaf_expr_scalars(expr_get_left(eid), param_names, argc, a0, a1, a2, a3)
         if eval_post_call_trap_active(): return -1
         if val_is_truthy(cond_val):
-            return _eval_leaf_expr(expr_get_right(eid), param_names, arg_values)
+            return _eval_leaf_expr_scalars(expr_get_right(eid), param_names, argc, a0, a1, a2, a3)
         val else_eid = expr_get_extra(eid)
         if else_eid >= 0:
-            return _eval_leaf_expr(else_eid, param_names, arg_values)
+            return _eval_leaf_expr_scalars(else_eid, param_names, argc, a0, a1, a2, a3)
         return val_make_nil()
     -1
 
-@allow(primitive_api) # reason: core-interpreter bounded leaf-function inline fast-path helper shared with _EvalOps
-pub fn eval_try_leaf_inline_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> (bool, i64):
+fn _eval_try_leaf_inline_fast(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i64:
+    leaf_inline_hit = false
     if interp_coverage_enabled() or eval_trace_enabled:
-        return (false, -1)
+        return -1
     if eval_post_call_trap_active():
-        return (true, -1)
-    for an in arg_names:
-        if an != "":
-            return (false, -1)
+        leaf_inline_hit = true
+        return -1
+    if _has_any_named_arg(arg_names):
+        return -1
     val expr_eid = _leaf_inline_body_expr(decl_id)
     if expr_eid < 0:
-        return (false, -1)
-    val d_node = decl_get(decl_id)
-    val param_names = d_node.param_names
-    if arg_eids.len() != param_names.len():
-        return (false, -1)
-    if jit_is_enabled() and jit_is_compiled(d_node.name):
-        return (false, -1)
+        return -1
+    if decl_id < 0 or decl_id >= decl_count():
+        return -1
+    val param_names = decl_param_names_at(decl_id)
+    val argc = arg_eids.len()
+    if argc != param_names.len() or argc > 4:
+        return -1
+    val fn_name = decl_name_at(decl_id)
+    if jit_is_enabled() and jit_is_compiled(fn_name):
+        return -1
 
     if jit_is_enabled():
-        jit_record_call(d_node.name)
+        jit_record_call(fn_name)
 
-    var arg_values: [i64] = []
-    for aeid in arg_eids:
-        val av = eval_expr(aeid)
+    var a0: i64 = -1
+    var a1: i64 = -1
+    var a2: i64 = -1
+    var a3: i64 = -1
+    if argc > 0:
+        val v0 = eval_expr(arg_eids[0])
         if eval_post_call_trap_active():
-            return (true, -1)
-        arg_values.push(val_copy_for_parameter(av))
+            leaf_inline_hit = true
+            return -1
+        a0 = val_copy_for_parameter(v0)
+    if argc > 1:
+        val v1 = eval_expr(arg_eids[1])
+        if eval_post_call_trap_active():
+            leaf_inline_hit = true
+            return -1
+        a1 = val_copy_for_parameter(v1)
+    if argc > 2:
+        val v2 = eval_expr(arg_eids[2])
+        if eval_post_call_trap_active():
+            leaf_inline_hit = true
+            return -1
+        a2 = val_copy_for_parameter(v2)
+    if argc > 3:
+        val v3 = eval_expr(arg_eids[3])
+        if eval_post_call_trap_active():
+            leaf_inline_hit = true
+            return -1
+        a3 = val_copy_for_parameter(v3)
 
-    val param_types = d_node.param_types
-    if param_types.len() > 0:
+    val param_types = decl_param_types_at(decl_id)
+    val pt_len = param_types.len()
+    if pt_len > 0:
         var pi: i64 = 0
-        for av in arg_values:
-            if pi < param_types.len():
-                val expected_type = param_types[pi]
-                if expected_type != 0:
-                    val type_matches = ordered_argument_check_v1(av, expected_type, decl_id)
-                    if not type_matches:
-                        eval_set_error("type error: argument '" + param_names[pi] + "' in function '" + d_node.name + "' type mismatch")
-                        return (true, -1)
+        while pi < argc and pi < pt_len:
+            val expected_type = param_types[pi]
+            if expected_type != 0:
+                val av = if pi == 0: a0 elif pi == 1: a1 elif pi == 2: a2 else: a3
+                val type_matches = ordered_argument_check_v1(av, expected_type, decl_id)
+                if not type_matches:
+                    eval_set_error("type error: argument '" + param_names[pi] + "' in function '" + fn_name + "' type mismatch")
+                    leaf_inline_hit = true
+                    return -1
             pi = pi + 1
 
     val prev_decl_id = eval_current_decl_id
     eval_current_decl_id = decl_id
     eval_call_depth = eval_call_depth + 1
-    val res = _eval_leaf_expr(expr_eid, param_names, arg_values)
+    val res = _eval_leaf_expr_scalars(expr_eid, param_names, argc, a0, a1, a2, a3)
     eval_call_depth = eval_call_depth - 1
     eval_current_decl_id = prev_decl_id
+    leaf_inline_hit = true
     if eval_post_call_trap_active():
-        return (true, -1)
-    (true, val_copy_if_value_struct(res))
+        return -1
+    val_copy_if_value_struct(res)
+
+@allow(primitive_api) # reason: core-interpreter bounded leaf-function inline fast-path helper shared with _EvalOps
+pub fn eval_try_leaf_inline_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> (bool, i64):
+    val res = _eval_try_leaf_inline_fast(decl_id, arg_eids, arg_names)
+    (leaf_inline_hit, res)
 
 @allow(primitive_api) # reason: core-interpreter telemetry counter returns raw i64 resolution count
 pub fn eval_call_resolution_count() -> i64:
@@ -275,18 +358,16 @@ pub fn eval_call_resolution_count() -> i64:
 # reason: core-interpreter node ids are raw i64 arena handles; API moved unchanged from _EvalOps (single owner)
 @allow(primitive_api)
 pub fn eval_call(eid: i64) -> i64:
-    val e_node = expr_get(eid)
-    val callee_eid = e_node.left
-    val arg_eids = e_node.args
+    val callee_eid = expr_get_left(eid)
+    val arg_eids = expr_get_args(eid)
     val arg_names = expr_get_arg_names(eid)
 
-    # Evaluate callee
-    val callee_node = expr_get(callee_eid)
-    val callee_tag = callee_node.tag
+    # Evaluate callee using scalar accessors (no CoreExpr struct/list build).
+    val callee_tag = expr_get_tag(callee_eid)
 
     # Direct function call by name
     if callee_tag == EXPR_IDENT:
-        val name = callee_node.s_val
+        val name = expr_get_str(callee_eid)
         val caller_file = eval_caller_file()
 
         if name == "host" or name == "gpu":
@@ -322,14 +403,13 @@ pub fn eval_call(eid: i64) -> i64:
                 # arguments still fall through to ordinary field assembly.
                 if arg_eids.len() == 0:
                     val new_decl = struct_member_decl(struct_decl, struct_name, "new")
-                    if new_decl >= 0:
-                        val new_node = decl_get(new_decl)
+                    if new_decl >= 0 and new_decl < decl_count():
                         var new_is_active = false
                         for active_decl in eval_implicit_new_stack:
                             if active_decl == new_decl:
                                 new_is_active = true
                                 break
-                        if new_node.param_names.len() == 0 and not new_is_active:
+                        if decl_param_names_at(new_decl).len() == 0 and not new_is_active:
                             eval_implicit_new_stack.push(new_decl)
                             val new_res = eval_function_call(new_decl, arg_eids, arg_names)
                             eval_implicit_new_stack.pop()
@@ -348,6 +428,11 @@ pub fn eval_call(eid: i64) -> i64:
         # Check function table
         call_ic_resolutions = call_ic_resolutions + 1
         var decl_id = func_resolve_for_caller(caller_file, name)
+        if decl_id >= 0:
+            decl_id = func_star_import_pick(caller_file, name, decl_id)
+        if decl_id == FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS:
+            eval_set_error(func_star_import_message(caller_file, name))
+            return -1
         var has_own_import_pair = false
         if decl_id >= 0:
             val decl_id_pair = func_own_import_pair(caller_file, name)
@@ -389,6 +474,11 @@ pub fn eval_call(eid: i64) -> i64:
         if forced_ok == 1:
             eval_call_cache_reset()
             var decl_id2 = func_resolve_for_caller(caller_file, name)
+            if decl_id2 >= 0:
+                decl_id2 = func_star_import_pick(caller_file, name, decl_id2)
+            if decl_id2 == FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS:
+                eval_set_error(func_star_import_message(caller_file, name))
+                return -1
             var has_own_import_pair2 = false
             if decl_id2 >= 0:
                 val decl_id2_pair = func_own_import_pair(caller_file, name)
@@ -437,12 +527,11 @@ pub fn eval_call(eid: i64) -> i64:
 
     # Path call: Type.method(args) or Enum.Variant(args)
     if callee_tag == EXPR_FIELD_ACCESS:
-        val base_eid = callee_node.left
-        val member_name = callee_node.s_val
-        val base_node = expr_get(base_eid)
-        val base_tag = base_node.tag
+        val base_eid = expr_get_left(callee_eid)
+        val member_name = expr_get_str(callee_eid)
+        val base_tag = expr_get_tag(base_eid)
         if base_tag == EXPR_IDENT:
-            val type_name = base_node.s_val
+            val type_name = expr_get_str(base_eid)
             val namespace_owner = func_module_namespace_lookup(
                 eval_caller_file(), type_name)
             if namespace_owner != "":
@@ -520,7 +609,11 @@ pub fn eval_call(eid: i64) -> i64:
                         return ev2_res
                 # Retry static method
                 val static_fn2 = type_name + "__" + member_name
-                val static_decl2 = func_table_lookup(static_fn2)
+                val path_struct2 = struct_resolve_for_caller(eval_caller_file(), type_name)
+                val static_decl2 = if path_struct2 >= 0:
+                    struct_member_decl(path_struct2, struct_decl_name_for(path_struct2, type_name), member_name)
+                else:
+                    func_table_lookup(static_fn2)
                 if static_decl2 >= 0:
                     val sd2_fn_res = eval_function_call(static_decl2, arg_eids, arg_names)
                     if eval_post_call_trap_active(): return -1
@@ -596,15 +689,15 @@ fn _own_import_score(decl_id: i64, arg_eids: [i64], has_named: bool) -> i64:
     var score: i64 = 0
     var i: i64 = 0
     while i < arg_eids.len():
-        val node = expr_get(arg_eids[i])
-        val tag = node.tag
+        val aeid = arg_eids[i]
+        val tag = expr_get_tag(aeid)
         val literal = tag == EXPR_INT_LIT or tag == EXPR_FLOAT_LIT or tag == EXPR_STRING_LIT or tag == EXPR_BOOL_LIT
         var v: i64 = -1
         if types[i] != 0 and literal:
-            v = eval_expr(arg_eids[i])
+            v = eval_expr(aeid)
             if eval_post_call_trap_active(): return -1
         elif types[i] != 0 and tag == EXPR_IDENT:
-            v = env_lookup(node.s_val)
+            v = env_lookup(expr_get_str(aeid))
         if v < 0:
             score = score + 1
         elif type_check_value(v, types[i]):
@@ -619,35 +712,151 @@ fn _own_import_score(decl_id: i64, arg_eids: [i64], has_named: bool) -> i64:
 pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i64:
     if eval_post_call_trap_active(): return -1
     if not interp_charge_fuel_step(): return -1
+    if decl_id < 0 or decl_id >= decl_count(): return -1
 
-    val d_node = decl_get(decl_id)
-    val fn_name = d_node.name
+    val fn_name = decl_name_at(decl_id)
     if eval_call_depth >= EVAL_MAX_CALL_DEPTH:
         interp_set_depth_overflow("runtime error: maximum call depth exceeded in '" + fn_name + "'")
         return -1
 
-    val leaf_fast = eval_try_leaf_inline_call(decl_id, arg_eids, arg_names)
-    if leaf_fast.0:
-        return leaf_fast.1
+    val leaf_res = _eval_try_leaf_inline_fast(decl_id, arg_eids, arg_names)
+    if leaf_inline_hit:
+        return leaf_res
 
-    val param_names = d_node.param_names
-    val param_types = d_node.param_types
-    val body_stmts = d_node.body_stmts
+    val param_names = decl_param_names_at(decl_id)
+    val param_types = decl_param_types_at(decl_id)
+    val body_stmts = decl_body_stmts_at(decl_id)
 
     # Record call for JIT threshold tracking
     if jit_is_enabled():
         jit_record_call(fn_name)
 
-    # Evaluate arguments
+    val has_named_args = _has_any_named_arg(arg_names)
+    val has_mut_param = _decl_has_mut_param(decl_id)
+
+    # Fast zero-list-allocation path for plain positional non-mut calls
+    # (no InterpreterCallArguments, no InterpreterValuePlace, no target/mut arrays).
+    if not has_named_args and not has_mut_param:
+        val arg_count = arg_eids.len()
+        val arg_base = call_arg_top
+        call_arg_top = arg_base + arg_count
+        while call_arg_stack.len() < call_arg_top:
+            call_arg_stack.push(-1)
+        var ai: i64 = 0
+        while ai < arg_count:
+            val av = eval_expr(arg_eids[ai])
+            if eval_post_call_trap_active():
+                call_arg_top = arg_base
+                return -1
+            call_arg_stack[arg_base + ai] = val_copy_for_parameter(av)
+            ai = ai + 1
+
+        val pt_len = param_types.len()
+        if pt_len > 0:
+            var tpi: i64 = 0
+            while tpi < arg_count and tpi < pt_len:
+                val expected_type = param_types[tpi]
+                if expected_type != 0:
+                    val av = call_arg_stack[arg_base + tpi]
+                    val type_matches = ordered_argument_check_v1(av, expected_type, decl_id)
+                    if not type_matches:
+                        val param_name = param_names[tpi]
+                        call_arg_top = arg_base
+                        eval_set_error("type error: argument '" + param_name + "' in function '" + fn_name + "' type mismatch")
+                        return -1
+                tpi = tpi + 1
+
+        if jit_is_compiled(fn_name):
+            var raw_args: [i64] = []
+            var ji: i64 = 0
+            while ji < arg_count:
+                val av = call_arg_stack[arg_base + ji]
+                if val_is_int(av):
+                    raw_args.push(val_get_int(av))
+                else:
+                    raw_args.push(av)
+                ji = ji + 1
+            val jit_exec = jit_try_execute_checked(fn_name, raw_args)
+            if jit_exec.0:
+                call_arg_top = arg_base
+                return val_make_int(jit_exec.1)
+
+        val local_count = resolve_cached_local_count(decl_id)
+        val prev_decl_id = eval_current_decl_id
+        eval_current_decl_id = decl_id
+        eval_call_depth = eval_call_depth + 1
+        if local_count > 0:
+            env_push_frame(local_count)
+        env_push_scope()
+        eval_defer_depth = eval_defer_depth + 1
+        val my_depth = eval_defer_depth
+        val pn_len = param_names.len()
+        var pi: i64 = 0
+        while pi < pn_len:
+            val pname = param_names[pi]
+            val pval = if pi < arg_count: call_arg_stack[arg_base + pi] else: val_make_nil()
+            env_define(pname, pval)
+            if pi < pt_len and param_types[pi] > 0:
+                env_define_type_tag(pname, param_types[pi])
+            if local_count > 0:
+                val is_shadowed = resolve_is_slot_shadowed(decl_id, pi)
+                if is_shadowed == false:
+                    env_set_local(pi, pval)
+            pi = pi + 1
+        # Parameters are now bound in env/frame; release arg stack slice before body runs.
+        call_arg_top = arg_base
+
+        var is_gen = false
+        val cached_yield = func_yield_cache_get(decl_id)
+        if cached_yield >= 0:
+            is_gen = cached_yield == 1
+        else:
+            is_gen = stmts_contain_yield(body_stmts)
+            func_yield_cache_set(decl_id, is_gen)
+        if is_gen:
+            eval_yield_stack.push([])
+
+        var last_val = val_make_nil()
+        val body_len = body_stmts.len()
+        var bi: i64 = 0
+        while bi < body_len:
+            if eval_post_call_trap_active(): break
+            if eval_returning: break
+            last_val = eval_stmt(body_stmts[bi])
+            bi = bi + 1
+
+        var had_explicit_return = false
+        if eval_returning:
+            last_val = eval_return_value
+            eval_returning = false
+            eval_return_value = -1
+            had_explicit_return = true
+
+        if is_gen:
+            val ys_ref = eval_yield_stack
+            val ys_len = ys_ref.len()
+            val yielded = ys_ref[ys_len - 1]
+            eval_yield_stack = ys_ref[0:ys_len - 1]
+            if had_explicit_return == false:
+                last_val = val_make_array(yielded)
+
+        last_val = val_copy_if_value_struct(last_val)
+        eval_run_scope_defers(my_depth)
+        val trapped = eval_post_call_trap_active()
+        env_pop_scope()
+        if local_count > 0:
+            env_pop_frame()
+        eval_call_depth = eval_call_depth - 1
+        eval_current_decl_id = prev_decl_id
+        if trapped:
+            return -1
+        return last_val
+
+    # Full path for calls with named arguments or mut/exclusive parameters.
     val argument_context = eval_prepare_call_arguments(decl_id, arg_eids, arg_names, 0)
     if eval_post_call_trap_active(): return -1
     var arg_values: [i64] = argument_context.values
 
-    var has_named_args = false
-    for arg_name in arg_names:
-        if arg_name != "":
-            has_named_args = true
-            break
     if has_named_args:
         if arg_values.len() > param_names.len():
             eval_set_error("too many arguments for function '" + fn_name + "'")
@@ -733,6 +942,8 @@ pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i
         # Supplied arguments already hold their values in evaluation order.
         val pval = if pi < arg_values.len(): arg_values[pi] else: val_make_nil()
         env_define(pname, pval)
+        if pi < param_types.len() and param_types[pi] > 0:
+            env_define_type_tag(pname, param_types[pi])
         # LOAD_FAST: set fast local for non-shadowed params
         if local_count > 0:
             val is_shadowed = resolve_is_slot_shadowed(decl_id, pi)
@@ -818,9 +1029,9 @@ fn interp_struct_is_value_type(vid: i64) -> bool:
     # value struct in one owner module and a class in another.
     val own_decl = val_get_struct_decl(vid)
     val decl_id = if own_decl >= 0: own_decl else: struct_table_lookup(val_get_struct_name(vid))
-    if decl_id < 0:
+    if decl_id < 0 or decl_id >= decl_count():
         return false
-    decl_get(decl_id).is_value_type
+    decl_get_is_value_type(decl_id) != 0
 
 fn val_struct_deep_copy(vid: i64) -> i64:
     """Copy value-struct fields, forking array descriptors instead of their
@@ -945,8 +1156,8 @@ fn eval_argument_targets(parameter_names: [text], argument_names: [text], count:
     targets
 
 pub fn eval_prepare_call_arguments(declaration: i64, argument_eids: [i64], argument_names: [text], offset: i64) -> InterpreterCallArguments:
-    val node = decl_get(declaration)
-    val parameter_names = node.param_names
+    val parameter_names = if declaration >= 0 and declaration < decl_count(): decl_param_names_at(declaration) else: []
+    val parameter_types = if declaration >= 0 and declaration < decl_count(): decl_param_types_at(declaration) else: []
     val parameter_mutability = decl_get_param_muts(declaration)
     val targets = eval_argument_targets(parameter_names, argument_names, argument_eids.len(), offset)
     val prepared = InterpreterCallArguments(values: [], places: [], targets: targets,
@@ -956,7 +1167,7 @@ pub fn eval_prepare_call_arguments(declaration: i64, argument_eids: [i64], argum
         val place = eval_prepare_value_place(argument_eids[index])
         if eval_post_call_trap_active(): return prepared
         val target = targets[index]
-        val is_mut = _parameter_needs_writeback(parameter_mutability, node.param_types, target)
+        val is_mut = _parameter_needs_writeback(parameter_mutability, parameter_types, target)
         if is_mut and val_is_array(place.value) and place.root_name == "" and place.kinds.len() == 0:
             eval_set_error("mut array argument requires a writable place")
             return prepared

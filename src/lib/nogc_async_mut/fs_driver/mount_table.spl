@@ -924,7 +924,7 @@ impl MountTable:
         """Read through one live MountTable virtual handle without a cursor."""
         if file_object_id == 0 or length > POSITIONED_DRIVER_MAX_BYTES:
             return Err(FsError.InvalidArg)
-        if offset > 0x7fffffffffffffffu64 or offset + length < offset:
+        if offset > 0x7fffffffffffffffu64 - length:
             return Err(FsError.InvalidArg)
         val binding_opt = self._file_binding(FileHandle(id: file_object_id))
         match binding_opt:
@@ -965,7 +965,7 @@ impl MountTable:
         val length = data.len() as u64
         if file_object_id == 0 or length > POSITIONED_DRIVER_MAX_BYTES:
             return Err(FsError.InvalidArg)
-        if offset > 0x7fffffffffffffffu64 or offset + length < offset:
+        if offset > 0x7fffffffffffffffu64 - length:
             return Err(FsError.InvalidArg)
         val binding_opt = self._file_binding(FileHandle(id: file_object_id))
         match binding_opt:
@@ -1107,7 +1107,7 @@ impl MountTable:
     ) -> Result<[u8], FsError>:
         """Return one owned 1..64-KiB chunk, or exact empty EOF."""
         if length == 0u64 or length > STABLE_SNAPSHOT_MAX_READ_BYTES or
-           offset > 0x7fffffffffffffffu64 or offset + length < offset:
+           offset > 0x7fffffffffffffffu64 - length:
             return Err(FsError.InvalidArg)
         val snapshot = match self._stable_snapshot_binding(lease):
             case None: return Err(FsError.StaleHandle)
@@ -2075,6 +2075,25 @@ pub fn mount_table_debug_fat32_scan_v1(table: MountTable, target: text) -> text:
             d.inner.debug_dir_scan_v1(d.inner.root_cluster, target)
         case _:
             "<not-fat32>"
+
+impl MountTable:
+    me fn refresh_fat32_caches_if_generation_changed(generation: u64) -> i64:
+        """Invalidate caches on mounted FAT32 drivers whose observed external
+        write generation differs from `generation`. Returns the count of
+        mounts refreshed."""
+        var refreshed: i64 = 0
+        var i: i32 = 0
+        while i < self.mounts.len() as i32:
+            match self.mounts[i].driver:
+                case DriverInstance.Fat32(d):
+                    var mutable_d = d
+                    if mutable_d.refresh_if_generation_changed(generation):
+                        self.mounts[i].driver = DriverInstance.Fat32(mutable_d)
+                        refreshed = refreshed + 1
+                case _:
+                    pass_do_nothing("non-FAT32 mount has no shared kernel FAT32 cache")
+            i = i + 1
+        refreshed
 
 export PositionedDriverKind, StableFileSnapshotLeaseV1, StableFileSnapshotInfoV1, StableFileSnapshotSealV1
 export DbfsRootMountSealV1, DbfsRootMountSealInfoV1

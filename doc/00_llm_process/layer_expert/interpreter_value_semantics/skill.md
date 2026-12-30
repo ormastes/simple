@@ -271,3 +271,30 @@ still loses the push (interpreter 2, JIT 3); a closure replacing a captured
 struct field is `seed_closure_captured_struct_field_replacement_not_visible_2026-12-16`.
 Twins: `test/01_unit/compiler/backend/seed_by_value_param_whole_reassignment_spec.spl`
 and `test/01_unit/compiler/95.interp/interpreter/jit_by_value_param_whole_reassignment_spec.spl`.
+
+## 2026-12-23 - methods that another module adds to a type (self-hosted HIR)
+
+Importing a type registers only the methods of its own module. For `impl Table` in another module, HIR lowering records the
+declared return type under `#foreign#{module}.{Type}::{method}` in `class_method_return_types_by_name`
+(`note_foreign_method_return`, `module_reexport_materialization.spl`), so a local bound to the result is typed. Only the type
+is recorded; the call finds the method as before. The impl counts if the calling module reaches its module through imports.
+The seed counts every loaded impl, but a HIR shard worker has only empty placeholders outside the import closure. No type for
+generic types, traits or methods, or if two reachable modules add the same method.
+Spec: `test/01_unit/compiler/hir/foreign_impl_return_type_spec.spl`.
+A returned `Self` is lowered as the receiver's type.
+
+The result type of any plain method comes from one place, `plain_method_return_type`, called by
+`instantiated_method_call_return_kind`, which types the receiver expression once. Do not type the receiver a second time in
+`binding_kind_type`: each link of a chain would double the time. An array literal of
+instances takes its type from `binding_narrow_cast_array_type`, `t?.rec()` from the block of its desugaring.
+
+A type belongs to its module. If several loaded modules declare one name, `Environment.note_type_declaration` marks it and a
+value of that type carries `Name\u001fmodule` (`interp_type_identity`), as enum values always do. Pass that text on to
+`call_method_by_key` and `resolve_decl_fields_for_type`; cut the module off only for display. A name declared once stays
+plain, so its lookups keep the direct path. `index_owned_methods` finds the owner of a method from the type symbol of its impl
+block, so an impl under an import alias counts too. Spec: `test/01_unit/compiler/backend/interpreter_same_named_types_spec.spl`.
+
+A builtin array or dict method that changes its receiver must call `write_back` in its `case` of `interpreter_control.spl` and, if it
+hands the array back, stand in `interp_method_hands_back_receiver` (`interpreter_places.spl`). Without the first the change is lost
+without a message (`reverse`, `fill`, `sort_by`); without the second `a.fill(7).push(4)` loses the push. A stored value goes through
+`narrow_for_receiver`. Specs: `interpreter_array_reverse_spec.spl`, `interpreter_array_fill_sort_by_spec.spl`.

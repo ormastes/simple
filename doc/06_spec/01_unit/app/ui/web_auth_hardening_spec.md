@@ -143,6 +143,32 @@ expect(strict_guard.check("Origin: http://localhost:8080\n").is_err()).to_be(tru
 
 </details>
 
+#### refuses a public host behind user info that looks like a loopback port
+
+- refuses a public host behind user info that looks like a loopback port
+   - Expected: `http://localhost:80@evil.example:80` is refused; `localhost`, `127.0.0.1` and `[::1]` with or without a port are accepted
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+val guard = OriginGuard(allowed: ["https://localhost", "http://localhost"])
+for origin in ["http://localhost:80@evil.example:80", "http://127.0.0.1:x@evil.example:443", "https://[::1]:1@evil.example:1",
+        "http://localhost.evil.example:80", "http://localhost:80:80"]:
+    step("Send a request from {origin}")
+    expect(guard.check("Origin: {origin}\n").is_err()).to_be(true)
+for origin in ["http://localhost", "http://localhost:3000", "https://127.0.0.1:8443", "http://127.0.0.1", "http://[::1]", "https://[::1]:8443"]:
+    step("Send a request from {origin}")
+    expect(guard.check("Origin: {origin}\n").is_ok()).to_be(true)
+```
+
+</details>
+
 #### parses explicit origin allowlists as trimmed exact entries
 
 <details>

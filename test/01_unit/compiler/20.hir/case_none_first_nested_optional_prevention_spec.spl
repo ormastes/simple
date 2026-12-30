@@ -1,0 +1,123 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: `case None` never degrades to a catch-all binding across untyped/nested patterns
+
+Covers arm-order symmetry on `i64??` and `text??`, untyped subject `match`,
+nested `case Some(None):`, or-pattern `case None | Some(0):`, and verifies
+that `case None:` on an unrelated user enum is still rejected as an unknown
+variant.
+"""
+
+# @tag: unit, compiler, hir
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendError, BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val OB = "{"
+val CB = "}"
+
+fn interp_run(src: text) -> text:
+    val module = parse_full_frontend(src, "nested_opt_none_prev.spl", "nested_opt_none_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("nested_opt_none_prev.spl")
+    val hir = lowering.lower_module(module)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+describe "Prevention: bare None pattern across untyped and nested optionals":
+    it "matches both arm orders identically on i64?? (interpreter + native) and text?? (interpreter)":
+        val i64_body = "fn none_first(o: i64??) -> text:\n" +
+            "    match o:\n" +
+            "        case Some(inner):\n" +
+            "            match inner:\n" +
+            "                case None: \"none\"\n" +
+            "                case Some(w): \"some:" + OB + "w" + CB + "\"\n" +
+            "        case None: \"outer-none\"\n" +
+            "fn some_first(o: i64??) -> text:\n" +
+            "    match o:\n" +
+            "        case Some(inner):\n" +
+            "            match inner:\n" +
+            "                case Some(w): \"some:" + OB + "w" + CB + "\"\n" +
+            "                case None: \"none\"\n" +
+            "        case None: \"outer-none\"\n" +
+            "fn run() -> text:\n" +
+            "    val a = none_first(Some(Some(9))) + \",\" + none_first(Some(None)) + \",\" + none_first(None)\n" +
+            "    val b = some_first(Some(Some(9))) + \",\" + some_first(Some(None)) + \",\" + some_first(None)\n" +
+            "    a + \"|\" + b\n"
+        expect(interp_run(i64_body + "fn main() -> text:\n    run()\n")).to_equal("some:9,none,outer-none|some:9,none,outer-none")
+        if host_os() == "linux":
+            expect(ae_run(i64_body + "fn main():\n    print run()\n", "case_none_first_prev_i64_order")).to_equal("some:9,none,outer-none|some:9,none,outer-none\n")
+
+        val text_body = "fn none_first_t(o: text??) -> text:\n" +
+            "    match o:\n" +
+            "        case Some(inner):\n" +
+            "            match inner:\n" +
+            "                case None: \"none\"\n" +
+            "                case Some(w): \"some:\" + w\n" +
+            "        case None: \"outer-none\"\n" +
+            "fn main() -> text:\n" +
+            "    none_first_t(Some(Some(\"hi\"))) + \",\" + none_first_t(Some(None)) + \",\" + none_first_t(None)\n"
+        expect(interp_run(text_body)).to_equal("some:hi,none,outer-none")
+
+    it "handles case None first on an untyped parameter and in or-patterns":
+        val untyped_src = "fn check_untyped(o) -> text:\n" +
+            "    match o:\n" +
+            "        case None: \"none\"\n" +
+            "        case Some(w): \"some:" + OB + "w" + CB + "\"\n" +
+            "fn main() -> text:\n" +
+            "    check_untyped(Some(7)) + \"|\" + check_untyped(None)\n"
+        expect(interp_run(untyped_src)).to_equal("some:7|none")
+
+        val or_body = "fn check_or(o: i64??) -> text:\n" +
+            "    match o:\n" +
+            "        case Some(inner):\n" +
+            "            match inner:\n" +
+            "                case None | Some(0): \"zero-or-none\"\n" +
+            "                case Some(w): \"pos:" + OB + "w" + CB + "\"\n" +
+            "        case None: \"outer-none\"\n" +
+            "fn run() -> text:\n" +
+            "    check_or(Some(Some(5))) + \"|\" + check_or(Some(Some(0))) + \"|\" + check_or(Some(None)) + \"|\" + check_or(None)\n"
+        expect(interp_run(or_body + "fn main() -> text:\n    run()\n")).to_equal("pos:5|zero-or-none|zero-or-none|outer-none")
+        if host_os() == "linux":
+            expect(ae_run(or_body + "fn main():\n    print run()\n", "case_none_first_prev_or")).to_equal("pos:5|zero-or-none|zero-or-none|outer-none\n")
+
+    it "handles nested Some(None) before Some(Some(w))":
+        val body = "fn check_nested(o: i64??) -> text:\n" +
+            "    match o:\n" +
+            "        case Some(None): \"some-none\"\n" +
+            "        case Some(Some(w)): \"some-some:" + OB + "w" + CB + "\"\n" +
+            "        case None: \"outer-none\"\n" +
+            "fn run() -> text:\n" +
+            "    check_nested(Some(Some(4))) + \"|\" + check_nested(Some(None)) + \"|\" + check_nested(None)\n"
+        expect(interp_run(body + "fn main() -> text:\n    run()\n")).to_equal("some-some:4|some-none|outer-none")
+        if host_os() == "linux":
+            expect(ae_run(body + "fn main():\n    print run()\n", "case_none_first_prev_some_none")).to_equal("some-some:4|some-none|outer-none\n")
+
+    it "still rejects case None on an unrelated user enum":
+        val bad_src = "enum Color:\n" +
+            "    Red\n" +
+            "    Green\n" +
+            "fn f(c: Color) -> i64:\n" +
+            "    match c:\n" +
+            "        case None: 0\n" +
+            "        case Color.Red: 1\n" +
+            "        case Color.Green: 2\n"
+        val module = parse_full_frontend(bad_src, "bad_none_enum.spl", "bad_none_enum", Logger(level: 0))
+        var lowering = HirLowering.with_filename("bad_none_enum.spl")
+        val _hir = lowering.lower_module(module)
+        expect(lowering.errors.len() > 0).to_equal(true)

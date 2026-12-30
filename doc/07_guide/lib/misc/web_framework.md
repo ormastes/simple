@@ -497,8 +497,6 @@ Current status:
 - TLS 1.2 record-layer (decrypt/encrypt): **implemented**
 - TLS 1.3 and ALPN negotiation: **in progress**
 
-For low-level TLS details (record framing, cipher suites, handshake state machine) see [`doc/07_guide/library/tls_baremetal.md`](tls_baremetal.md).
-
 ---
 
 ## Security Lint Rules
@@ -513,6 +511,45 @@ The compiler includes 6 security lint rules (activated by `bin/simple build lint
 | Raw HTML | SEC-XSS001-003 | warn | Unescaped HTML output |
 | Missing Auth | SEC-AUTH001 | warn | Handler without security annotation |
 | SSRF | SEC-SSRF001-002 | warn | User input in URL fetch |
+
+---
+
+## Portal Credentials
+
+`src/app/portal` has no default for any credential:
+
+| Variable | Needed |
+|----------|--------|
+| `PORTAL_AUTH=1` | turns the login on |
+| `PORTAL_AUTH_USER`, `PORTAL_AUTH_PASSWORD` | with `PORTAL_AUTH=1` |
+| `PORTAL_AUTH_SECRET` | with `PORTAL_AUTH=1`; signs the session cookie, at least 32 bytes, for example from `openssl rand -hex 32` |
+
+Without them `PortalServer.start()` returns an error and binds no port.
+
+A login lasts 12 hours at most and ends at logout and at a restart of the server.
+
+The cookie is `Secure`, so put a TLS proxy in front. Over plain HTTP on any
+address other than this machine's own, the browser drops the cookie and the login
+returns to `/login` without a message. Safari may do so on 127.0.0.1 too (not
+tested).
+
+After five wrong logins an address has to wait until a minute has passed since
+the first of them. An IPv6 network of 64 bits counts as one address. Behind a
+proxy all users share the address of the proxy, so five wrong logins by anyone
+stop the others too. A browser that has logged in since the last restart has
+five tries a minute of its own, for 30 days: it keeps its cookie after the session
+has ended. Limit the login path at the proxy as well.
+
+**API tokens made before 2026-12-23 are not accepted any more.** They were made
+from the clock and could be guessed. Create new ones. `expires_at` is UTC in the
+form `YYYY-MM-DD HH:MM:SS`, empty means never; a value that cannot be read counts
+as expired.
+
+`src/app/simple_portal` listens on 127.0.0.1 unless `SIMPLE_PORTAL_HOST` names
+another address. Its playground endpoint does not execute anything: it stores the
+submitted source as an audit file and answers 202. It does so only when
+`SIMPLE_PORTAL_RUN_TOKEN` is set and the request carries it. There is no default
+token.
 
 ---
 

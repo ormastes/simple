@@ -1,0 +1,62 @@
+use std.spec.{describe, it, expect}
+use app.simple_web_server.cli.{default_hosted_web_cli}
+use app.simple_web_server.config.{hosted_web_server_config, hosted_web_server_config_with_sites}
+use app.spm.install_descriptor.{InstallPackageKind, WebServerMountSpec, make_basic_descriptor}
+use app.spm.web_mount_installer.{
+    is_reserved_mount_prefix,
+    normalize_mount_prefix,
+    web_mount_install,
+    web_mount_list,
+    web_mount_uninstall
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, secure_temp_dir}
+
+fn _web_desc(pkg_id: text, site_id: text, host: text, prefix: text, port: i64) -> app.spm.install_descriptor.SpmInstallDescriptor:
+    var d = make_basic_descriptor(
+        pkg_id, "1.0.0", InstallPackageKind.WebServer, "main.spl", "src/app/{pkg_id}", "stable",
+        pkg_id, "web site", "web", ["web"], "https://github.com/ormastes/simple", "Apache-2.0", "spm web mount {pkg_id}"
+    )
+    d.has_web_server = true
+    d.web_server = WebServerMountSpec(
+        site_id: site_id, host: host, path_prefix: prefix,
+        mount_kind: "proxy", upstream_port: port, static_root: "",
+        health_path: "/health", tls_enabled: false
+    )
+    d
+
+describe "spm web_mount_installer and simple_web_server sites_loader":
+    it "guards reserved /management/ and /boot/ prefixes and detects normalized conflicts":
+        expect(normalize_mount_prefix("//docs///")).to_equal("/docs")
+        expect(is_reserved_mount_prefix("/management/v1")).to_be(true)
+        expect(is_reserved_mount_prefix("/boot/ipxe")).to_be(true)
+        expect(is_reserved_mount_prefix("/appstore")).to_be(false)
+
+        val root = secure_temp_dir("/tmp", "spm-web-test-").unwrap()
+        val mgmt = _web_desc("bad-mgmt", "bad-mgmt", "localhost", "/management/api", 9001)
+        expect(web_mount_install(root, mgmt, "bad-mgmt").is_err()).to_be(true)
+        val boot = _web_desc("bad-boot", "bad-boot", "localhost", "/boot/kernel", 9002)
+        expect(web_mount_install(root, boot, "bad-boot").is_err()).to_be(true)
+
+        val site_a = _web_desc("site-a", "site-a", "LocalHost", "/docs/", 9101)
+        expect(web_mount_install(root, site_a, "site-a").is_ok()).to_be(true)
+        expect(file_exists("{root}/sites_index.sdn")).to_be(true)
+
+        # Normalized conflict on localhost/docs
+        val site_b = _web_desc("site-b", "site-b", "localhost", "//docs", 9102)
+        expect(web_mount_install(root, site_b, "site-b").is_err()).to_be(true)
+
+        # Foreign owner cannot unmount site-a
+        expect(web_mount_uninstall(root, "site-a", "site-b").is_err()).to_be(true)
+
+        # Additive config loader preserves base location and appends mounted site
+        val cli = default_hosted_web_cli()
+        val base_cfg = hosted_web_server_config(cli)
+        val with_sites = hosted_web_server_config_with_sites(cli, root)
+        expect(base_cfg.locations.len()).to_equal(1)
+        expect(with_sites.locations.len()).to_equal(2)
+        expect(with_sites.locations[1].pattern).to_equal("/docs")
+
+        expect(web_mount_uninstall(root, "site-a", "site-a").unwrap()).to_be(true)
+        expect(web_mount_list(root).len()).to_equal(0)
+        dir_remove_all(root)

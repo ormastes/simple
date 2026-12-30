@@ -1,0 +1,59 @@
+# Native regression for a source path interned while a transient scope is open.
+# The table's key and its path text were freed with the scope; a later copy of
+# the same path could take the key's address, and the lookup then returned the
+# freed path (bug span_intern_path_freed_with_transient_scope_2026-12-24).
+use compiler.common.diagnostics.span_intern_v1.*
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
+    transient_scope_end}
+
+fn source_path(index: i64) -> text:
+    "src/interned/path/{index}/file.spl"
+
+fn main():
+    var wrong = 0
+    var index = 100
+    while index < 164:
+        assert(transient_scope_begin())
+        val scoped = span_intern_file_str_v1(source_path(index))
+        assert(scoped == source_path(index))
+        assert(transient_scope_pause())
+        assert(transient_scope_end())
+        # Texts of the same size take the freed blocks. The number of other
+        # paths before the same path varies, so that some round puts the same
+        # path on the key's block and another one on the path text's block.
+        var kept: [text] = []
+        var others = 0
+        while others < index % 32:
+            kept = kept.push(source_path(index + 300 + others))
+            others = others + 1
+        val again = source_path(index)
+        val found = span_intern_file_str_v1(again)
+        if found != again:
+            wrong = wrong + 1
+        assert(kept.len() == index % 32)
+        index = index + 1
+    # A paused scope: the path text was made in the scope before the pause, so
+    # it must not enter the table either. The slot list is what a parser holds.
+    val before = span_intern_count_v1()
+    index = 500
+    while index < 564:
+        assert(transient_scope_begin())
+        val slot = [source_path(index)]
+        assert(transient_scope_pause())
+        assert(span_intern_file_str_v1(slot[0]) == source_path(index))
+        assert(span_intern_count_v1() == before + index - 500)
+        assert(transient_scope_end())
+        var kept: [text] = []
+        var others = 0
+        while others < index % 32:
+            kept = kept.push(source_path(index + 300 + others))
+            others = others + 1
+        val again = source_path(index)
+        if span_intern_file_str_v1(again) != again:
+            wrong = wrong + 1
+        assert(kept.len() == index % 32)
+        index = index + 1
+    if wrong != 0:
+        print "FAIL: {wrong} interned paths were freed texts"
+    assert(wrong == 0)
+    print "PASS: interned paths survive the scope, count={span_intern_count_v1()}"

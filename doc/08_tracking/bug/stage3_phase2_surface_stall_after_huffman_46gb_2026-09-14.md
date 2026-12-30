@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: LIVE (triaged 2026-11-11, lanes boot14/int10/int11) — **BLOCKED
+- Status: VERIFICATION_PENDING (2026-12-24, vpclean-l2). Missing: a full Stage 3 run; see blk_vpl2_stage3_surface_full_run. Earlier: LIVE (triaged 2026-11-11, lanes boot14/int10/int11) — **BLOCKED
   (stage-chain probe).**
   Root cause proven (Rust `rt_transient_heap_promote` O(N) `Vec::retain` per call); the
   pure-Simple call-count batching mitigation **is present in-tree** (source-checked by

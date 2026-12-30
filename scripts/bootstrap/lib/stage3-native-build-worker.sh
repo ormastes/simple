@@ -34,7 +34,7 @@ observation_budget_ms=${13}
 # forwarded in that order as SIMPLE_FILE_WORKERS, SIMPLE_NATIVE_GO_TO_END and
 # SIMPLE_MIR_SHARD_COUNT (systemd does not
 # inherit, and the compiler runs under env -i).
-bootstrap_flag=1 whole_program_env= per_file_env=
+bootstrap_flag=1 whole_program_env= per_file_env= per_file_fw_disabled=0
 if [ "$worker_arg_count" -ge 34 ]; then
   case "${14}" in
     per-file|per-file:*)
@@ -43,10 +43,14 @@ if [ "$worker_arg_count" -ge 34 ]; then
         lane_rest=${lane_rest#:} lane_item=${lane_rest%%:*}
         lane_rest=${lane_rest#"$lane_item"}
         case "$lane_item" in
-          fw=0|fw=1) per_file_env="$per_file_env SIMPLE_FILE_WORKERS=${lane_item#fw=}" ;;
+          fw=0)
+            echo 'stage3 worker: fw=0 (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (fw=1) is supported' >&2
+            exit 64 ;;
+          fw=1) per_file_env="$per_file_env SIMPLE_FILE_WORKERS=1" ;;
           gte=0|gte=1) per_file_env="$per_file_env SIMPLE_NATIVE_GO_TO_END=${lane_item#gte=}" ;;
           msc=[1-9]|msc=[1-9][0-9]|msc=1[01][0-9]|msc=12[0-8])
-            per_file_env="$per_file_env SIMPLE_MIR_SHARD_COUNT=${lane_item#msc=}" ;;
+            echo 'stage3 worker: msc=* (phased HIR/MIR/OBJ sharding) is permanently disabled; only file -> obj is supported' >&2
+            exit 64 ;;
           *) echo "stage3 worker: invalid lowering lane" >&2; exit 64 ;;
         esac
       done ;;
@@ -209,26 +213,22 @@ stage3_streaming_surfaces=0
 mir_interface_hir_env=
 mir_shard_count_env=
 if [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = 1 ]; then
-  stage3_streaming_surfaces=1
-  mir_interface_hir_env="SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
-  # Per-file lanes already carry one shard-count row. Duplicate names make
-  # the transcript writer fail closed before the compiler can start.
-  if [ -n "$whole_program_env" ]; then
-    mir_shard_count_env="SIMPLE_MIR_SHARD_COUNT=${SIMPLE_MIR_SHARD_COUNT:-8}"
-  fi
+  echo 'stage3 worker: SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj is supported' >&2
+  exit 64
 fi
 file_worker_batch_env=
 if [ -n "${SIMPLE_FILE_WORKER_BATCH:-}" ]; then
   file_worker_batch_env="SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH}"
 fi
-# W24/W27 Windows shard-worker workaround: the launcher forwards these two
-# explicitly (empty = unset). Re-validated here so the transcribed invocation
-# carries exactly the words the args hash recorded; unset keeps the pinned argv.
 mir_sharding_env= frontend_cache=1
 case "${SIMPLE_MIR_SHARDING:-}" in
   '') ;;
-  0|1) mir_sharding_env="SIMPLE_MIR_SHARDING=$SIMPLE_MIR_SHARDING" ;;
-  *) echo 'stage3 worker: SIMPLE_MIR_SHARDING must be unset, 0 or 1' >&2; exit 64 ;;
+  0) mir_sharding_env="SIMPLE_MIR_SHARDING=0" ;;
+  1)
+    echo 'stage3 worker: SIMPLE_MIR_SHARDING=1 (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj is supported' >&2
+    exit 64
+    ;;
+  *) echo 'stage3 worker: SIMPLE_MIR_SHARDING must be unset or 0' >&2; exit 64 ;;
 esac
 case "${SIMPLE_FRONTEND_CACHE:-}" in
   '') ;;
@@ -243,9 +243,13 @@ case "${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
   1) lib_units_env=SIMPLE_LIB_UNITS_ACTIVATE=1 ;;
   *) echo 'stage3 worker: SIMPLE_LIB_UNITS_ACTIVATE must be unset or exactly 1' >&2; exit 64 ;;
 esac
+single_low_mem_env=
+if [ -z "$whole_program_env" ] && [ "$per_file_fw_disabled" != 1 ] && [ "$threads" -le 1 ]; then
+  single_low_mem_env=SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+fi
 bootstrap_stage3_run_transcribed "$transcript" "$root" "$log" \
   "$worker_home" "$worker_tmp" "$worker_path" RUST_LOG=error LIBRARY_PATH= \
-  SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent SIMPLE_BOOTSTRAP="${bootstrap_flag}" ${whole_program_env} ${lib_units_env} ${per_file_env} \
+  SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent SIMPLE_BOOTSTRAP="${bootstrap_flag}" ${whole_program_env} ${lib_units_env} ${per_file_env} ${single_low_mem_env} \
   ${lib_units_env:+SIMPLE_BOOTSTRAP_STAGE3=1} \
   SIMPLE_ABI_POLICY="$abi_policy" SIMPLE_ABI_ADMISSION_RECEIPT="$abi_receipt" \
   SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_STAGE3_STREAMING_SURFACES="$stage3_streaming_surfaces" \

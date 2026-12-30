@@ -1,0 +1,170 @@
+# @cover src/lib/nogc_sync_mut/ui/studio_font_kit.spl
+"""
+# Studio Font Kit — Multilingual Font Resolution, SFNT glyf Guard & Codepoint Routing Spec
+
+Verifies:
+- `studio_sfnt_has_glyf_table` detects TrueType `glyf`+`loca` tables vs CFF `.ttc` faces
+- `studio_resolve_multiscript_fonts` resolves distinct `cjk_sc`, `arabic`, and `hangul` slots
+- `studio_select_font_for_codepoint` routes Hangul, Hiragana/Katakana, CJK Kanji/Hanzi,
+  Fullwidth punctuation, Arabic base, Arabic Presentation Forms-A/B, and Latin accurately
+- `studio_prefix_advances_px` gives 0 advance for Arabic combining Harakat (`U+0650` kasra)
+  and positive advances for Korean, Japanese, Chinese, and Arabic shaped strings
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists}
+use std.common.encoding.utf8.{char_from_codepoint}
+use std.nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_sfnt_has_glyf_table,
+    studio_sfnt_default_weight_is_thin,
+    studio_resolve_multiscript_fonts,
+    studio_select_font_for_codepoint,
+    studio_prefix_advances_px,
+    studio_draw_multiscript_text_ephemeral
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.sffi.host_heap.{heap_aux_live_bytes}
+
+describe "studio_sfnt_has_glyf_table":
+
+    it "returns true for bundled TrueType NotoSansSC and NotoSansArabic fonts":
+        val sc_path = "assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf"
+        val ar_path = "assets/fonts/google-fonts/ofl/notosansarabic/NotoSansArabic[wdth,wght].ttf"
+        expect(studio_sfnt_has_glyf_table(sc_path)).to_equal(true)
+        expect(studio_sfnt_has_glyf_table(ar_path)).to_equal(true)
+        # Repeat query hits the memoized cache
+        expect(studio_sfnt_has_glyf_table(sc_path)).to_equal(true)
+
+    it "returns false for missing paths and CFF AppleSDGothicNeo.ttc when present on host":
+        expect(studio_sfnt_has_glyf_table("")).to_equal(false)
+        expect(studio_sfnt_has_glyf_table("nonexistent/font.ttf")).to_equal(false)
+        val apple_sd = "/System/Library/Fonts/AppleSDGothicNeo.ttc"
+        if file_exists(apple_sd):
+            expect(studio_sfnt_has_glyf_table(apple_sd)).to_equal(false)
+            expect(studio_sfnt_has_glyf_table(apple_sd + "#0")).to_equal(false)
+
+    it "distinguishes thin variable masters (wght<350) from regular/medium faces":
+        val sc_path = "assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf"
+        val ar_path = "assets/fonts/google-fonts/ofl/notosansarabic/NotoSansArabic[wdth,wght].ttf"
+        expect(studio_sfnt_default_weight_is_thin(sc_path)).to_equal(true)
+        expect(studio_sfnt_default_weight_is_thin(ar_path)).to_equal(false)
+
+describe "studio_resolve_multiscript_fonts":
+
+    it "resolves verified glyf cjk_sc/cjk_jp, arabic (NotoSansArabic), and non-empty hangul slots":
+        val fonts = studio_resolve_multiscript_fonts()
+        expect(fonts.cjk_sc != "").to_equal(true)
+        expect(studio_sfnt_has_glyf_table(fonts.cjk_sc)).to_equal(true)
+        expect(fonts.cjk_jp != "").to_equal(true)
+        expect(studio_sfnt_has_glyf_table(fonts.cjk_jp)).to_equal(true)
+        expect(fonts.arabic).to_contain("NotoSansArabic")
+        expect(fonts.hangul != "").to_equal(true)
+        expect(fonts.cjk_hangul).to_equal(fonts.hangul)
+
+describe "studio_select_font_for_codepoint":
+
+    it "routes Hangul, Hiragana, Kanji/Hanzi, Fullwidth, Arabic base & Presentation Forms-B, and Latin":
+        val fonts = StudioMultiScriptFonts(
+            ui_sans: "latin.ttf",
+            code_mono: "mono.ttf",
+            cjk_hangul: "legacy_cjk.ttf",
+            arabic: "arabic.ttf",
+            devanagari: "devanagari.ttf",
+            hangul: "hangul.ttf",
+            cjk_jp: "cjk_jp.ttf",
+            cjk_sc: "cjk_sc.ttf",
+            cjk_tc: "cjk_tc.ttf"
+        )
+        # Hangul syllable U+D55C (한)
+        expect(studio_select_font_for_codepoint(0xD55C, fonts)).to_equal("hangul.ttf")
+        # Hiragana U+3042 (あ)
+        expect(studio_select_font_for_codepoint(0x3042, fonts)).to_equal("cjk_jp.ttf")
+        # CJK Unified Ideographs: U+4E2D (中), U+7F16 (编), U+8907 (複), and Plane-2 Ext B U+20000
+        expect(studio_select_font_for_codepoint(0x4E2D, fonts)).to_equal("cjk_sc.ttf")
+        expect(studio_select_font_for_codepoint(0x7F16, fonts)).to_equal("cjk_sc.ttf")
+        expect(studio_select_font_for_codepoint(0x8907, fonts)).to_equal("cjk_sc.ttf")
+        expect(studio_select_font_for_codepoint(0x20000, fonts)).to_equal("cjk_sc.ttf")
+        # Fullwidth exclamation U+FF01 (！)
+        expect(studio_select_font_for_codepoint(0xFF01, fonts)).to_equal("cjk_sc.ttf")
+        # Arabic base U+0639 (ع)
+        expect(studio_select_font_for_codepoint(0x0639, fonts)).to_equal("arabic.ttf")
+        # Arabic Presentation Forms-B: U+FECC (ﻌ), U+FEFB (ﻻ)
+        expect(studio_select_font_for_codepoint(0xFECC, fonts)).to_equal("arabic.ttf")
+        expect(studio_select_font_for_codepoint(0xFEFB, fonts)).to_equal("arabic.ttf")
+        # Latin U+0041 (A)
+        expect(studio_select_font_for_codepoint(0x41, fonts)).to_equal("latin.ttf")
+
+    it "preserves backward compatibility when script-specific fields default to empty":
+        val legacy = StudioMultiScriptFonts(
+            ui_sans: "latin.ttf",
+            code_mono: "mono.ttf",
+            cjk_hangul: "legacy_cjk.ttf",
+            arabic: "arabic.ttf",
+            devanagari: "devanagari.ttf"
+        )
+        expect(studio_select_font_for_codepoint(0xD55C, legacy)).to_equal("legacy_cjk.ttf")
+        expect(studio_select_font_for_codepoint(0x3042, legacy)).to_equal("legacy_cjk.ttf")
+        expect(studio_select_font_for_codepoint(0x4E2D, legacy)).to_equal("legacy_cjk.ttf")
+        expect(studio_select_font_for_codepoint(0xFECC, legacy)).to_equal("arabic.ttf")
+
+describe "studio_prefix_advances_px multiscript metrics":
+
+    it "gives zero advance for Arabic combining Harakat (kasra U+0650) and positive advances for multilingual strings":
+        val fonts = studio_resolve_multiscript_fonts()
+        # Base Arabic letter U+0639 followed by combining kasra U+0650
+        val ar_with_kasra = char_from_codepoint(0x0639) + char_from_codepoint(0x0650)
+        val kasra_advs = studio_prefix_advances_px(ar_with_kasra, fonts, 20)
+        expect(kasra_advs.len()).to_equal(3)
+        expect(kasra_advs[0]).to_equal(0)
+        expect(kasra_advs[1]).to_be_greater_than(0)
+        expect(kasra_advs[2]).to_equal(kasra_advs[1])
+
+        # Korean, Japanese, Chinese, and Arabic shaped (Presentation Forms-B) strings
+        val ko_advs = studio_prefix_advances_px("한글", fonts, 20)
+        expect(ko_advs[ko_advs.len() - 1]).to_be_greater_than(0)
+
+        val jp_advs = studio_prefix_advances_px("あいう漢字", fonts, 20)
+        expect(jp_advs[jp_advs.len() - 1]).to_be_greater_than(0)
+
+        val zh_advs = studio_prefix_advances_px("中文编程複雜", fonts, 20)
+        expect(zh_advs[zh_advs.len() - 1]).to_be_greater_than(0)
+
+        val ar_shaped = char_from_codepoint(0xFECC) + char_from_codepoint(0xFEFB)
+        val ar_advs = studio_prefix_advances_px(ar_shaped, fonts, 20)
+        expect(ar_advs.len()).to_equal(3)
+        expect(ar_advs[1]).to_be_greater_than(0)
+        expect(ar_advs[2]).to_be_greater_than(ar_advs[1])
+
+describe "studio_draw_multiscript_text_ephemeral":
+
+    it "paints the same pixels at every position":
+        val fonts = studio_resolve_multiscript_fonts()
+        var eng = Engine2D.create_with_backend(200, 90, "software")
+        eng.clear(0xFFFFFFFFu32)
+        studio_draw_multiscript_text_ephemeral(eng, fonts, 9, 4, 24, "Moved", 0xFF102030u32, 17)
+        studio_draw_multiscript_text_ephemeral(eng, fonts, 72, 45, 24, "Moved", 0xFF102030u32, 17)
+        val shown = eng.read_pixels()
+        var differ = 0
+        var ink = 0
+        for y in 0..40:
+            for x in 0..62:
+                val a = shown[(y + 4) * 200 + x + 9]
+                if a != 0xFFFFFFFFu32:
+                    ink = ink + 1
+                if a != shown[(y + 45) * 200 + x + 72]:
+                    differ = differ + 1
+        expect(ink > 100).to_equal(true)
+        expect(differ).to_equal(0)
+
+    it "keeps no bitmap copy when the same text moves":
+        val fonts = studio_resolve_multiscript_fonts()
+        var eng = Engine2D.create_with_backend(400, 90, "software")
+        val line = "The same line of text at another place"
+        studio_draw_multiscript_text_ephemeral(eng, fonts, 4, 4, 24, line, 0xFF102030u32, 17)
+        val before = heap_aux_live_bytes()
+        for y in 5..55:
+            studio_draw_multiscript_text_ephemeral(eng, fonts, 4, y, 24, line, 0xFF102030u32, 17)
+        val kept = heap_aux_live_bytes() - before
+        print "50 moves kept {kept} bytes"
+        expect(kept).to_be_less_than(200000)

@@ -18,6 +18,7 @@ git init -q "$repo"
 git -C "$repo" config user.name Fixture
 git -C "$repo" config user.email fixture@example.com
 git -C "$repo" config core.autocrlf input
+git -C "$repo" config maintenance.auto false # it may prune the linked worktree while it is made
 for path in "$spec" "$controller" config/traceability/policy.sdn "$decl" "$registry" \
         doc/08_tracking/trace/features/simple_traceability_sdn_slop.sdn \
         doc/04_architecture/caret_suite_traceability_proposal_2026-12-05.md \
@@ -80,8 +81,40 @@ for root in test/03_system/app/traceability/ doc/06_spec/03_system/app/traceabil
 done
 echo 'PASS - trace namespace registry declaration integrity'
 
-# Docgen uses fourth-level headings. Check their anchors independently of any
-# result data, and reject code, comments and duplicate headings.
+# Use staged Git blobs even when the working copy has been repaired.
+git -C "$repo" show "$candidate:$decl" > "$tmp/formal-decl"
+sed 's/+queue_ctrl_apply_cmd_v1//' "$tmp/formal-decl" > "$repo/$decl"
+git -C "$repo" add -- "$decl"
+cat "$tmp/formal-decl" > "$repo/$decl"
+check_trace 1 "rule=R-QUEUE-FORMAL-WRITERS msg=\"missing authored writer queue_ctrl_apply_cmd_v1\" repair=\"$decl\"" --staged
+sed 's/queue_ctrl_init_v1+/QueueCtrlV1.init+/' "$tmp/formal-decl" > "$repo/$decl"
+git -C "$repo" add -- "$decl"
+cat "$tmp/formal-decl" > "$repo/$decl"
+check_trace 1 "rule=R-QUEUE-FORMAL-WRITERS msg=\"unexpected authored writer QueueCtrlV1.init\" repair=\"$decl\"" --staged
+printf '\n# Repaired authored writer linkage\n' >> "$repo/$decl"
+git -C "$repo" add -- "$decl"
+check_trace 0 'PASS (governed=1, docs_read=3)' --staged
+git -C "$repo" restore --staged --worktree -- "$decl"
+
+# A controller-only change also checks the unchanged declaration.
+git -C "$repo" show "$candidate:$controller" > "$tmp/controller"
+sed 's/^pub fn queue_ctrl_apply_cmd_v1(/pub fn queue_ctrl_renamed_dispatch_v1(/' "$tmp/controller" > "$repo/$controller"
+git -C "$repo" add -- "$controller"
+cat "$tmp/controller" > "$repo/$controller"
+check_trace 1 "rule=R-QUEUE-FORMAL-WRITERS msg=\"expected one exported controller symbol queue_ctrl_apply_cmd_v1\" repair=\"$controller\"" --staged
+git -C "$repo" restore --staged -- "$controller"
+git -C "$repo" rm -q -- "$controller"
+mkdir -p "$repo/$(dirname "$controller")"
+cat "$tmp/controller" > "$repo/$controller"
+check_trace 1 "rule=R-QUEUE-FORMAL-WRITERS msg=\"missing controller source $controller\" repair=\"$controller\"" --staged
+printf '\n# Repaired controller writer linkage\n' >> "$repo/$controller"
+git -C "$repo" add -- "$controller"
+check_trace 0 'PASS (governed=0, docs_read=1)' --staged
+git -C "$repo" restore --staged --worktree -- "$controller"
+echo 'PASS - authored queue writer linkage'
+
+# Check authored and generated sections independently of any result data.
+# Docgen uses fourth-level headings, requirement lines and acceptance steps.
 git -C "$repo" show "$candidate:$manual" > "$tmp/manual"
 mode=--queue-result
 input=$tmp/missing-result
@@ -93,11 +126,22 @@ done
 { printf '### S2-reset-pending\n\n'; cat "$tmp/manual"; } > "$repo/$manual"
 check_trace 1 'rule=R-QUEUE-ANCHOR-S2' --worktree
 {
-    printf '~~~\n## S1-reset-idle\n~~~\n<!--\n## s2 reset pending\n-->\n'
+    printf '~~~\n## S1-reset-idle\nS2 reset pending\n---\n~~~\n<!--\n## s2 reset pending\nS1 reset idle\n===\n-->\n\n'
+    printf 'Reference heading with a second line\nS2 reset pending\n---\n\n'
     sed 's/^## \(S[12] \)/#### \1/' "$tmp/manual"
-} | awk '{ printf "%s\r\n", $0 }' > "$repo/$manual"
+} | awk '
+    /^\*\*REQ-QUEUE-0042 / {
+        print "_Requirements: `REQ-QUEUE-0042`_\r\n\r\n- AC-QUEUE-01 reset a busy controller\r"
+        next
+    }
+    /^\*\*REQ-QUEUE-0043 / {
+        print "---\r\n\r\n_Requirements: `REQ-QUEUE-0043`_\r\n\r\n- AC-QUEUE-02 complete one command\r"
+        next
+    }
+    { printf "%s\r\n", $0 }
+' > "$repo/$manual"
 git -C "$repo" -c core.autocrlf=false add -- "$manual"
-git -C "$repo" commit -qm 'generated heading level and CRLF'
+git -C "$repo" commit -qm 'generated headings, section IDs and CRLF'
 check_trace 0 'PASS (governed=1, docs_read=3)' --range "$base..HEAD"
 check_gate 2 R-QUEUE-MISSING
 awk '/^## S1 reset idle$/ { print "~~~markdown\n#### S1 reset idle\n~~~"; next } { print }' \
@@ -128,6 +172,63 @@ GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$broken" QUEUE_BASE_SHA="$candidate" Q
 check_trace 0 'PASS (governed=1, docs_read=3)' --worktree
 git -C "$repo" restore -- "$manual"
 git -C "$repo" checkout -q --detach "$candidate"
+
+# A visible Setext heading takes the first rendered anchor even with the
+# original ATX heading and its section IDs retained.
+{ printf 'S2 reset pending\n---\n\n'; cat "$tmp/manual"; } > "$repo/$manual"
+git -C "$repo" commit -qam 'add a competing S2 Setext heading'
+check_trace 1 "$diag" --range "$candidate..HEAD"
+check_gate 2 R-QUEUE-ANCHOR-S2
+awk '
+    /^\*\*REQ-QUEUE-0043 / { print "Unrelated section\n---\n" }
+    { print }
+' "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'move the visible S2 ID pair into a different Setext section'
+setext_manual=$(git -C "$repo" rev-parse HEAD)
+check_trace 1 "rule=R-QUEUE-MANUAL-BINDING-S2" --range "$candidate..HEAD"
+check_gate 2 R-QUEUE-MANUAL-BINDING-S2
+cat "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'restore the S2 heading and section structure'
+check_trace 0 'PASS (governed=1, docs_read=3)' --range "$setext_manual..HEAD"
+check_gate 2 R-QUEUE-MISSING
+git -C "$repo" checkout -q --detach "$candidate"
+
+# A committed manual-only AC swap leaves both original headings intact. A
+# correct pair quoted in a figure or in an unrelated section is insufficient.
+awk '
+    /^\*\*REQ-QUEUE-0043 / {
+        sub(/AC-QUEUE-02/, "AC-QUEUE-01")
+        print
+        print "\n~~~markdown\n**REQ-QUEUE-0043 · AC-QUEUE-02**.\n~~~"
+        next
+    }
+    { print }
+    END { print "\n## Reference example\n\n**REQ-QUEUE-0043 · AC-QUEUE-02**." }
+' "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'swap only the S2 manual acceptance ID'
+diag="TRACE_DIAG code=TRACE-REF path=$manual rule=R-QUEUE-MANUAL-BINDING-S2"
+check_trace 1 "$diag" --range "$candidate..HEAD"
+check_gate 2 R-QUEUE-MANUAL-BINDING-S2
+awk '
+    /^\*\*REQ-QUEUE-0043 / {
+        print "This note <!-- already closed --> hides the ID pair <!--"
+        print "continued hidden note --> with another <!--"
+        print
+        print "-->"
+        next
+    }
+    { print }
+' "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'hide the S2 manual IDs in a multiline inline comment'
+stale_manual=$(git -C "$repo" rev-parse HEAD)
+check_trace 1 "$diag" --range "$candidate..HEAD"
+check_gate 2 R-QUEUE-MANUAL-BINDING-S2
+cat "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'restore the S2 manual acceptance ID'
+check_trace 0 'PASS (governed=1, docs_read=3)' --range "$stale_manual..HEAD"
+check_gate 2 R-QUEUE-MISSING
+git -C "$repo" checkout -q --detach "$candidate"
+
 git -C "$repo" show "$candidate:$decl" | sed 's/#s1-reset-idle/#s1-stale/' > "$repo/$decl"
 git -C "$repo" commit -qam 'break only the S1 declaration'
 check_trace 1 "TRACE_DIAG code=TRACE-REF path=$decl rule=R-QUEUE-MAPPING-S1" --range "$candidate..HEAD"
@@ -242,6 +343,21 @@ chmod +x "$tmp/worker"
 mode=--run-queue
 input=$tmp/worker
 check_gate 0 "source_sha=$candidate executed_count=2 scenarios=S1,S2 result=pass"
+
+# Clean executable inputs still need index entries that Git will verify.
+invocations=$(wc -l < "$tmp/worker-invocations")
+git -C "$repo" update-index --assume-unchanged -- "$spec"
+check_gate 2 "path=$spec rule=R-QUEUE-SOURCE-INDEX"
+git -C "$repo" update-index --no-assume-unchanged -- "$spec"
+git -C "$repo" update-index --skip-worktree -- "$controller"
+check_gate 2 "path=$controller rule=R-QUEUE-SOURCE-INDEX"
+git -C "$repo" update-index --no-skip-worktree -- "$controller"
+[ "$(wc -l < "$tmp/worker-invocations")" -eq "$invocations" ]
+
+# The manual is verified from Git, so sparse checkout metadata is fine there.
+git -C "$repo" update-index --skip-worktree -- "$manual"
+check_gate 0 "source_sha=$candidate executed_count=2 scenarios=S1,S2 result=pass"
+git -C "$repo" update-index --no-skip-worktree -- "$manual"
 
 # A linked checkout with local changes must stay dirty even when the caller
 # points Git at a separate, clean worktree for the same commit.

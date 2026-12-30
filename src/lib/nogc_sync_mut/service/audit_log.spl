@@ -8,9 +8,9 @@
 use std.io_runtime
 
 use std.io_runtime.{time_now_unix_micros}
-use std.io_runtime.{read_file_text}
-use std.io_runtime.{file_write}
 use std.io_runtime.{mkdir_p}
+use std.common.encoding.external_text.{utf8_format}
+use std.nogc_sync_mut.io.external_file.{file_append_encoded_text}
 # Real stderr, direct. The `eprint` reroute that originally forced this
 # (eprint rebound to `print "[STDERR] ..."` for importers of std.io_runtime) is
 # FIXED -- see process_ops.spl and
@@ -35,7 +35,34 @@ fn _parent_dir(path: text) -> text:
     while i < parts.len() - 1i64:
         out.push(parts[i])
         i = i + 1i64
+    if out.len() == 1i64 and out[0i64] == "":
+        return "/"
     out.join("/")
+
+fn _has_control_byte(value: text) -> bool:
+    for i in 0..value.byte_len():
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+    false
+
+fn _sanitize_audit_field(value: text) -> text:
+    var parts: [text] = []
+    for i in 0..value.byte_len():
+        val b = value.byte_at(i) as i64
+        if b == 92:
+            parts.push("\\\\")
+        elif b == 10:
+            parts.push("\\n")
+        elif b == 13:
+            parts.push("\\r")
+        elif b == 9:
+            parts.push("\\t")
+        elif b < 32 or b == 127:
+            parts.push("?")
+        else:
+            parts.push(value.substring(i, i + 1))
+    parts.join("")
 
 # Append one record. Returns whether the record actually reached the log.
 #
@@ -51,20 +78,22 @@ fn _parent_dir(path: text) -> text:
 #
 # doc/08_tracking/bug/logging_surfaces_that_suppress_errors_by_default_family_2026-08-10.md (OPEN 3)
 fn audit_append(log: AuditLog, event: text, detail: text) -> bool:
+    if log.path == "" or _has_control_byte(log.path):
+        stderr_write("[ERROR] [audit_log] invalid audit log path -- record was NOT written\n")
+        return false
     val parent = _parent_dir(log.path)
     if not mkdir_p(parent):
         stderr_write("[ERROR] [audit_log] cannot create audit directory '{parent}' for '{log.path}' -- audit record {event} was NOT written\n")
         return false
     val ts = time_now_unix_micros()
-    val line = "{ts}\t{event}\t{detail}\n"
-    val existing = read_file_text(log.path)
-    var ok = false
-    if existing.len() > 0i64:
-        ok = file_write(log.path, existing + line)
-    else:
-        ok = file_write(log.path, line)
+    val safe_event = _sanitize_audit_field(event)
+    val safe_detail = _sanitize_audit_field(detail)
+    val line = "{ts}\t{safe_event}\t{safe_detail}\n"
+    val ok = match file_append_encoded_text(log.path, line, utf8_format()):
+        case Ok(_): true
+        case Err(_): false
     if not ok:
-        stderr_write("[ERROR] [audit_log] failed to write audit record {event} to '{log.path}' -- the audit trail is INCOMPLETE\n")
+        stderr_write("[ERROR] [audit_log] failed to write audit record {safe_event} to '{log.path}' -- the audit trail is INCOMPLETE\n")
     ok
 
 fn audit_lease_granted(log: AuditLog, lease_id: text, pid: i64, kind: text) -> bool:

@@ -30,19 +30,23 @@ impl NumericKind {
     }
 
     pub(crate) fn from_type(ty: &Type) -> Option<Self> {
-        match ty {
-            Type::Simple(name) => match name.as_str() {
-                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => Some(Self::INTEGER),
-                "f32" => Some(Self::F32),
-                "f64" => Some(Self::F64),
+        fn from_resolved(ty: &Type) -> Option<NumericKind> {
+            match ty {
+                Type::Simple(name) => match name.as_str() {
+                    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => Some(NumericKind::INTEGER),
+                    "f32" => Some(NumericKind::F32),
+                    "f64" => Some(NumericKind::F64),
+                    _ => None,
+                },
+                Type::Array { element, .. } if matches!(element.as_ref(), Type::Simple(ty) if ty == "any") => {
+                    Some(NumericKind::ERASED_ARRAY)
+                }
+                Type::Array { element, .. } => from_resolved(element)?.array(),
                 _ => None,
-            },
-            Type::Array { element, .. } if matches!(element.as_ref(), Type::Simple(ty) if ty == "any") => {
-                Some(Self::ERASED_ARRAY)
             }
-            Type::Array { element, .. } => Self::from_type(element)?.array(),
-            _ => None,
         }
+        let resolved = super::resolve_declared_type_alias(ty);
+        from_resolved(&resolved)
     }
 
     pub(crate) fn array(self) -> Option<Self> {
@@ -58,6 +62,10 @@ impl NumericKind {
 
     pub(crate) fn float_element(self) -> Option<Self> {
         self.element().filter(|elem| matches!(*elem, Self::F32 | Self::F64))
+    }
+
+    pub(crate) fn scalar_element(self) -> Option<Self> {
+        self.element().filter(|elem| matches!(*elem, Self::INTEGER | Self::F32 | Self::F64))
     }
 
     /// Context supplied to an array literal assigned after a binding's
@@ -91,18 +99,49 @@ impl NumericKind {
         Some(Self(self.0.max(other.0)))
     }
 
+    pub(crate) fn float_array_kind(self) -> Option<crate::value::FloatArrayKind> {
+        match self {
+            Self::F32 => Some(crate::value::FloatArrayKind::F32),
+            Self::F64 => Some(crate::value::FloatArrayKind::F64),
+            _ => None,
+        }
+    }
+
     /// Validate the evaluated operand before publishing a new floating element.
-    /// An erased operand may arrive as any numeric representation.
-    pub(crate) fn checked_element(self, value: Value) -> Result<Value, crate::error::CompileError> {
+    /// Decided 2026-12-25 (Fable): statically typed integers (`allow_int_widen`)
+    /// widen to the target float width, while `any` never converts an integer
+    /// implicitly — only a runtime float value is accepted there.
+    pub(crate) fn checked_element(
+        self,
+        value: Value,
+        allow_int_widen: bool,
+    ) -> Result<Value, crate::error::CompileError> {
         use crate::error::{codes, CompileError, ErrorContext};
-        if matches!(self, Self::F32 | Self::F64)
-            && !matches!(value, Value::Int(_) | Value::UInt { .. } | Value::Float32(_) | Value::Float(_))
-        {
-            let ty = if self == Self::F32 { "f32" } else { "f64" };
-            return Err(CompileError::semantic_with_context(
-                format!("expected a numeric value for [{ty}] element, got {}", value.type_name()),
-                ErrorContext::new().with_code(codes::TYPE_MISMATCH),
-            ));
+        if matches!(self, Self::F32 | Self::F64) {
+            let value = match value {
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(inner),
+                } if enum_name == "Option" && variant == "Some" => *inner,
+                other => other,
+            };
+            let allowed = match &value {
+                Value::Float(_) | Value::Float32(_) => true,
+                Value::Int(_) | Value::UInt { .. } => allow_int_widen,
+                _ => false,
+            };
+            if !allowed {
+                let ty = if self == Self::F32 { "f32" } else { "f64" };
+                return Err(CompileError::semantic_with_context(
+                    format!(
+                        "f64 array store: only a float can be stored into a [{ty}] array (an integer behind `any` is not converted), got {}",
+                        value.type_name()
+                    ),
+                    ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+                ));
+            }
+            return Ok(self.store(value));
         }
         Ok(self.store(value))
     }
@@ -130,6 +169,24 @@ fn method_result<'a>(class: &'a super::ClassDef, method: &str) -> Option<&'a Typ
     let mut candidates = class.methods.iter().filter(|f| f.name == method);
     let result = candidates.next()?.return_type.as_ref()?;
     candidates.all(|f| f.return_type.as_ref() == Some(result)).then_some(result)
+}
+
+/// True when `receiver` is a field that its class declares as `[u8]`. The kind
+/// marks do not tell `u8` from the wider integers.
+pub(crate) fn is_byte_list_field(
+    receiver: &Expr,
+    env: &Env,
+    functions: &std::collections::HashMap<String, std::sync::Arc<super::FunctionDef>>,
+    classes: &std::collections::HashMap<String, std::sync::Arc<super::ClassDef>>,
+) -> bool {
+    let Expr::FieldAccess { receiver, field } = receiver else { return false };
+    static_class(receiver, env, functions, classes)
+        .is_some_and(|class| class.fields.iter().any(|f| &f.name == field && is_byte_list(&f.ty)))
+}
+
+pub(crate) fn is_byte_list(ty: &Type) -> bool {
+    let resolved = super::resolve_declared_type_alias(ty);
+    matches!(resolved, Type::Array { element, .. } if matches!(element.as_ref(), Type::Simple(name) if name == "u8"))
 }
 
 /// Resolve a declared receiver class without consulting its current runtime
@@ -316,10 +373,14 @@ mod tests {
     #[test]
     fn floating_storage_checks_erased_values_before_they_are_written() {
         let unsigned = Value::UInt { value: 7, width: 16 };
-        assert_eq!(NumericKind::F32.checked_element(unsigned).unwrap(), Value::Float32(7.0));
-        assert_eq!(NumericKind::F64.checked_element(Value::Int(-9)).unwrap(), Value::Float(-9.0));
-        for value in [Value::Nil, Value::Bool(true), Value::array(vec![])] {
-            assert!(NumericKind::F64.checked_element(value).is_err());
+        // Statically typed integers widen when allow_int_widen = true.
+        assert_eq!(NumericKind::F32.checked_element(unsigned.clone(), true).unwrap(), Value::Float32(7.0));
+        assert_eq!(NumericKind::F64.checked_element(Value::Int(-9), true).unwrap(), Value::Float(-9.0));
+        // Erased `any` values (allow_int_widen = false) accept floats only; integers and other types fail.
+        assert_eq!(NumericKind::F64.checked_element(Value::Float(2.5), false).unwrap(), Value::Float(2.5));
+        assert_eq!(NumericKind::F32.checked_element(Value::Float(2.5), false).unwrap(), Value::Float32(2.5));
+        for value in [Value::Int(-9), unsigned, Value::Nil, Value::Bool(true), Value::array(vec![])] {
+            assert!(NumericKind::F64.checked_element(value, false).is_err());
         }
     }
 
@@ -379,5 +440,48 @@ mod tests {
         env.exit_block_local("y");
         env.exit_block_local("x");
         assert!(!env.is_local("x"));
+    }
+
+    #[test]
+    fn cyclic_wrapper_type_aliases_do_not_stack_overflow() {
+        use simple_parser::ast::Type;
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::record_declared_type_alias(
+            "CyclicArr",
+            &Type::Array {
+                element: Box::new(Type::Simple("CyclicArr".into())),
+                size: None,
+            },
+        );
+        crate::interpreter::record_declared_type_alias(
+            "CyclicOpt",
+            &Type::Optional(Box::new(Type::Simple("CyclicOpt".into()))),
+        );
+        crate::interpreter::record_declared_type_alias(
+            "CyclicGenOpt",
+            &Type::Generic {
+                name: "Option".into(),
+                args: vec![Type::Simple("CyclicGenOpt".into())],
+            },
+        );
+        crate::interpreter::record_declared_type_alias(
+            "ByteSliceAlias",
+            &Type::Array {
+                element: Box::new(Type::Simple("u8".into())),
+                size: None,
+            },
+        );
+
+        assert!(!crate::interpreter::has_coercible_slot_type(&Type::Simple("CyclicArr".into())));
+        assert!(!crate::interpreter::has_coercible_slot_type(&Type::Simple("CyclicOpt".into())));
+        assert!(!crate::interpreter::has_coercible_slot_type(&Type::Simple("CyclicGenOpt".into())));
+        assert_eq!(NumericKind::from_type(&Type::Simple("CyclicArr".into())), None);
+
+        let opt_bytes = Type::Generic {
+            name: "Option".into(),
+            args: vec![Type::Simple("ByteSliceAlias".into())],
+        };
+        assert!(crate::interpreter::has_coercible_slot_type(&opt_bytes));
+        crate::interpreter::clear_interpreter_state();
     }
 }

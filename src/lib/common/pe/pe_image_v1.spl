@@ -29,22 +29,24 @@ pub const PE_OPTIONAL_MAGIC_PE32_PLUS_V1 = 0x20b
 pub const PE_DIRECTORY_EXCEPTION_V1 = 3
 
 pub fn pe_u16_le_v1(data: [u8], offset: i64) -> i64:
-    if offset < 0 or offset + 2 > data.len(): return -1
+    if offset < 0 or data.len() < 2 or offset > data.len() - 2: return -1
     (data[offset] as i64) | ((data[offset + 1] as i64) << 8)
 
 pub fn pe_u32_le_v1(data: [u8], offset: i64) -> i64:
-    if offset < 0 or offset + 4 > data.len(): return -1
+    if offset < 0 or data.len() < 4 or offset > data.len() - 4: return -1
     (data[offset] as i64) | ((data[offset + 1] as i64) << 8) |
         ((data[offset + 2] as i64) << 16) | ((data[offset + 3] as i64) << 24)
 
 pub fn pe_u64_le_v1(data: [u8], offset: i64) -> i64:
-    if offset < 0 or offset + 8 > data.len(): return -1
+    if offset < 0 or data.len() < 8 or offset > data.len() - 8: return -1
     pe_u32_le_v1(data, offset) | (pe_u32_le_v1(data, offset + 4) << 32)
 
 # NUL-terminated (or `count`-bounded) name, decoded as one byte slice.
 pub fn pe_fixed_name_v1(data: [u8], offset: i64, count: i64) -> text:
-    if offset < 0 or offset >= data.len(): return ""
-    val limit = if offset + count < data.len(): offset + count else: data.len()
+    if offset < 0 or count <= 0 or offset >= data.len(): return ""
+    val remaining = data.len() - offset
+    val span = if count < remaining: count else: remaining
+    val limit = offset + span
     var end = offset
     while end < limit and data[end] != 0:
         end = end + 1
@@ -184,7 +186,10 @@ pub fn pe_image_v1(data: [u8]) -> Result<PeImageV1, text>:
         exception_rva = pe_u32_le_v1(data, optional + 112 + PE_DIRECTORY_EXCEPTION_V1 * 8)
         exception_size = pe_u32_le_v1(data, optional + 116 + PE_DIRECTORY_EXCEPTION_V1 * 8)
     val table = optional + optional_size
-    if table + section_count * PE_SECTION_HEADER_BYTES_V1 > data.len():
+    if optional_size > data.len() - optional:
+        return Err("truncated optional header")
+    val section_bytes = section_count * PE_SECTION_HEADER_BYTES_V1
+    if section_bytes > data.len() - table:
         return Err("section table out of bounds")
     var sections: [PeSectionHeaderV1] = []
     for index in 0..section_count:
@@ -201,10 +206,15 @@ pub fn pe_image_section_by_name_v1(image: PeImageV1, name: text) -> PeSectionHea
 
 # File offset of an image RVA, through the section that maps it.
 pub fn pe_image_rva_to_offset_v1(image: PeImageV1, rva: i64) -> i64?:
+    if rva < 0: return None
     for section in image.sections:
+        if section.virtual_address < 0 or section.raw_pointer < 0 or section.raw_size < 0:
+            continue
         val span = if section.virtual_size > section.raw_size: section.virtual_size else: section.raw_size
-        if rva >= section.virtual_address and rva < section.virtual_address + span:
+        if span <= 0: continue
+        if rva >= section.virtual_address and (rva - section.virtual_address) < span:
             val delta = rva - section.virtual_address
             if delta >= section.raw_size: return None
+            if section.raw_pointer > 9223372036854775807 - delta: return None
             return Some(section.raw_pointer + delta)
     None

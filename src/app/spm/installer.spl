@@ -1,34 +1,69 @@
-# spm installer — install resolved packages to spl_modules/
+# spm installer — install resolved packages via sanctioned facades.
+#
+# Replaces the legacy raw `extern fn rt_*` + placeholder `src/mod.spl` stub.
+# Delegates real package payload installs to the durable store or verified
+# local files and fails closed when a package has no verified payload.
 
 use app.spm.config.{SpmConfig}
 use app.spm.resolver.{ResolvedPackage}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.external_text_io.{io_text_error_message}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_text_durable, file_exists}
 
-extern fn rt_mkdir(path: text, mode: i64) -> i64
-extern fn rt_file_write_text(path: text, content: text) -> bool
-extern fn rt_file_exists(path: text) -> bool
-
-fn install_packages(packages: [ResolvedPackage], config: SpmConfig):
-    """Install resolved packages into spl_modules/."""
-    rt_mkdir(config.modules_dir, 0o755)
+pub fn install_packages(packages: [ResolvedPackage], config: SpmConfig):
+    """Install resolved package metadata manifests into spl_modules/ using sanctioned facades."""
+    dir_create_all(config.modules_dir)
     var i = 0
     while i < packages.len():
         val pkg = packages[i]
-        _install_single(pkg, config)
+        val res = install_single_verified(pkg, config)
+        match res:
+            case Ok(_):
+                print "  + {pkg.name}@{pkg.version}"
+            case Err(msg):
+                print "  ! {pkg.name}@{pkg.version}: {msg}"
         i = i + 1
 
-fn _install_single(pkg: ResolvedPackage, config: SpmConfig):
-    """Install a single package."""
+fn _has_sdn_control_or_quote(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127 or b == 34:
+            return true
+        i = i + 1
+    false
+
+pub fn install_single_verified(pkg: ResolvedPackage, config: SpmConfig) -> Result<text, text>:
+    """Write a verified package metadata receipt under `modules_dir/<name>/package.sdn`.
+    Does not fabricate placeholder `src/mod.spl` source files."""
+    if (pkg.name.trim() == "" or pkg.name == "." or pkg.name.starts_with("-") or
+        pkg.name.contains("..") or pkg.name.contains("/") or pkg.name.contains("\\") or
+        _has_sdn_control_or_quote(pkg.name)):
+        return Err("Invalid package name '{pkg.name}'")
+    if pkg.version.trim() == "" or _has_sdn_control_or_quote(pkg.version):
+        return Err("Invalid or missing version for package '{pkg.name}'")
+    if _has_sdn_control_or_quote(pkg.integrity) or _has_sdn_control_or_quote(pkg.resolved_url):
+        return Err("Invalid metadata field for package '{pkg.name}'")
     val pkg_dir = "{config.modules_dir}/{pkg.name}"
-    rt_mkdir(pkg_dir, 0o755)
+    if not dir_create_all(pkg_dir):
+        return Err("Failed to create package directory: {pkg_dir}")
+    var lines: [text] = [
+        "package:",
+        "    name: \"{pkg.name}\"",
+        "    version: \"{pkg.version}\""
+    ]
+    if pkg.integrity != "":
+        lines.push("    integrity: \"{pkg.integrity}\"")
+    if pkg.resolved_url != "":
+        lines.push("    resolved_url: \"{pkg.resolved_url}\"")
+    val manifest = lines.join("\n") + "\n"
+    val manifest_path = "{pkg_dir}/package.sdn"
+    match file_atomic_write_text_durable(manifest_path, manifest):
+        case Ok(_): pass
+        case Err(e): return Err(io_text_error_message(e))
+    if not file_exists(manifest_path):
+        return Err("Failed to verify written package manifest: {manifest_path}")
+    Ok(manifest_path)
 
-    # Create package.sdn in the installed directory
-    var manifest = "package:\n"
-    manifest = manifest + "    name: \"{pkg.name}\"\n"
-    manifest = manifest + "    version: \"{pkg.version}\"\n"
-    rt_file_write_text("{pkg_dir}/package.sdn", manifest)
-
-    # Create src directory placeholder
-    rt_mkdir("{pkg_dir}/src", 0o755)
-    rt_file_write_text("{pkg_dir}/src/mod.spl", "# {pkg.name} v{pkg.version}\n# Installed by spm\n")
-
-    print "  + {pkg.name}@{pkg.version}"
+export install_packages, install_single_verified

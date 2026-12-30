@@ -1,0 +1,400 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/cuda_session.spl 80%
+# @tag: unit, gpu, engine2d, cuda, session, retirement
+
+"""
+## Purpose and audience
+Verifies CudaSession retirement ownership across synchronization quarantine,
+uncertain cuCtxDestroy failures, pre-call retirement refusals, out-of-band
+detached native retirement confirmation, and normal multi-generation lifecycles.
+Audience: engineers maintaining CUDA session ownership and processing/rendering callers.
+"""
+
+use std.spec.step
+use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_ENTRY}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{
+    CudaProcessingCompanion,
+    CudaSession,
+    CudaSessionDriverHooks
+}
+
+val SAMPLE_PTX: text = """
+.version 7.0
+.target sm_52
+.address_size 64
+.visible .entry kernel_clear() {
+    ret;
+}
+"""
+
+val SAMPLE_EXT_PTX: text = """
+.version 7.0
+.target sm_52
+.address_size 64
+.visible .entry kernel_ext() {
+    ret;
+}
+"""
+
+val SAMPLE_WINDOW_PTX: text = """
+.version 7.0
+.target sm_52
+.address_size 64
+.visible .entry window_u32_sum() {
+    ret;
+}
+"""
+
+val SAMPLE_FONT_BODY: text = """() {
+    ret;
+}
+"""
+
+fn _sample_font_ptx() -> text:
+    ".version 7.0\n.target sm_52\n.address_size 64\n.visible .entry " + FONT_ATLAS_COMPOSITE_ENTRY + SAMPLE_FONT_BODY
+
+# @req: REQ-ENGINE2D-CudaSessionRetirementOwner-001
+describe "CudaSession unconfirmed retirement ownership":
+
+    it "retains the context owner on injected sync failure, refuses reuse, and prevents premature clear":
+        # @req: REQ-ENGINE2D-CudaSessionRetirementOwner-001
+        step("Initialize a hooked session, install modules, allocate device memory, and succeed on first sync")
+        var hooks = CudaSessionDriverHooks.create()
+        hooks.sync_results = [0, 700]
+        var session = CudaSession.create_with_driver_hooks(hooks)
+
+        expect(session.init()).to_equal(0)
+        val ctx_handle = session.ctx
+        expect(ctx_handle).to_equal(4100)
+        expect(session.generation).to_equal(1)
+        expect(session.is_valid()).to_equal(true)
+
+        val mod_handle = session.load_module(SAMPLE_PTX)
+        expect(mod_handle).to_equal(5100)
+        expect(session.install_processing_module(CudaProcessingCompanion.WindowU32, SAMPLE_WINDOW_PTX)).to_equal(true)
+        expect(session.install_font_module(_sample_font_ptx())).to_equal(true)
+        expect(session.ensure_ext_module(SAMPLE_EXT_PTX)).to_equal(5103)
+        val dev_ptr = session.alloc(256)
+        expect(dev_ptr).to_equal(61000)
+        expect(session.sync()).to_equal(0)
+
+        step("Trigger injected sync failure and verify quarantine retains the owner handle")
+        expect(session.synchronize()).to_equal(700)
+        expect(session.completion_unknown).to_equal(true)
+        expect(session.destroy_attempted).to_equal(false)
+        expect(session.ctx_destroy_attempts).to_equal(0)
+        expect(session.has_retained_unconfirmed_owner()).to_equal(true)
+        expect(session.is_valid()).to_equal(false)
+        expect(session.ctx).to_equal(ctx_handle)
+        expect(session.module_cache).to_equal(mod_handle)
+        expect(session.generation).to_equal(1)
+
+        step("Verify every re-init, adoption, activation, allocation, module load, free, and launch path refuses work")
+        expect(session.init()).to_equal(1)
+        expect(session.init_with_retry()).to_equal(1)
+        val adopted_while_quarantined = unsafe(capabilities: [ffi]):
+            session.adopt_owned_detached_context(9999)
+        expect(adopted_while_quarantined).to_equal(false)
+        expect(session.activate()).to_equal(1)
+        expect(session.alloc(64)).to_equal(0)
+        expect(session.load_module(SAMPLE_PTX)).to_equal(0)
+        expect(session.install_processing_module(CudaProcessingCompanion.WindowU32, SAMPLE_WINDOW_PTX)).to_equal(false)
+        expect(session.install_font_module(_sample_font_ptx())).to_equal(false)
+        expect(session.ensure_ext_module(SAMPLE_EXT_PTX)).to_equal(0)
+        expect(session.launch_kernel("kernel_clear", 1, 1, 1, 1)).to_equal(1)
+        expect(session.launch_kernel_args("kernel_clear", 1, 1, 1, 1, 1, 1, 4096)).to_equal(1)
+        expect(session.launch_processing_module(CudaProcessingCompanion.WindowU32, "window_u32_sum", 1, 64, 4096)).to_equal(1)
+        expect(session.launch_font_kernel_args(1, 1, 1, 1, 1, 1, 4096)).to_equal(1)
+        expect(session.launch_ext_kernel_args("kernel_ext", 1, 1, 1, 1, 1, 1, 4096)).to_equal(1)
+        expect(session.fill_kernel(16, 16, 4096)).to_equal(1)
+        expect(session.sync()).to_equal(1)
+        session.free(dev_ptr)
+        expect(hooks.freed_ptrs.len()).to_equal(0)
+
+        step("Verify retire_owned_native_context, release, and shutdown retain the owner without unloading or destroying")
+        expect(session.retire_owned_native_context()).to_equal(false)
+        expect(session.retirement_unconfirmed).to_equal(true)
+        expect(session.destroy_attempted).to_equal(false)
+        expect(session.ctx_destroy_attempts).to_equal(0)
+        expect(hooks.destroyed_contexts.len()).to_equal(0)
+        expect(hooks.unloaded_modules.len()).to_equal(0)
+        expect(session.ctx).to_equal(ctx_handle)
+        expect(session.generation).to_equal(1)
+
+        session.release()
+        session.shutdown()
+        expect(hooks.destroyed_contexts.len()).to_equal(0)
+        expect(hooks.unloaded_modules.len()).to_equal(0)
+        expect(session.ctx).to_equal(ctx_handle)
+        expect(session.module_cache).to_equal(mod_handle)
+        expect(session.has_retained_unconfirmed_owner()).to_equal(true)
+        expect(session.generation).to_equal(1)
+
+    it "retains the owner on injected retire_owned_native_context failure and never retries cuCtxDestroy":
+        # @req: REQ-ENGINE2D-CudaSessionRetirementOwner-001
+        step("Configure first cuCtxDestroy to fail with 700 and a hypothetical second call to return 0")
+        var hooks = CudaSessionDriverHooks.create()
+        hooks.destroy_results = [700, 0]
+        var session = CudaSession.create_with_driver_hooks(hooks)
+
+        expect(session.init()).to_equal(0)
+        val ctx_handle = session.ctx
+        val mod_handle = session.load_module(SAMPLE_PTX)
+        val dev_ptr = session.alloc(128)
+        expect(mod_handle).to_equal(5100)
+        expect(dev_ptr).to_equal(61000)
+
+        step("First retirement attempt fails cuCtxDestroy and quarantines the retained context owner")
+        expect(session.retire_owned_native_context()).to_equal(false)
+        expect(hooks.destroyed_contexts.len()).to_equal(1)
+        expect(hooks.destroyed_contexts[0]).to_equal(ctx_handle)
+        expect(session.destroy_attempted).to_equal(true)
+        expect(session.retirement_unconfirmed).to_equal(true)
+        expect(session.ctx_destroy_attempts).to_equal(1)
+        expect(session.last_destroy_status).to_equal(700)
+        expect(session.has_retained_unconfirmed_owner()).to_equal(true)
+        expect(session.is_valid()).to_equal(false)
+        expect(session.ctx).to_equal(ctx_handle)
+        expect(session.is_initialized).to_equal(true)
+        expect(session.ref_count).to_equal(1)
+        expect(session.generation).to_equal(1)
+
+        step("Subsequent work, free, retirement retry, release, and shutdown are refused without duplicate destroy")
+        expect(session.init()).to_equal(1)
+        expect(session.activate()).to_equal(1)
+        expect(session.alloc(64)).to_equal(0)
+        expect(session.load_module(SAMPLE_PTX)).to_equal(0)
+        expect(session.launch_kernel_args("kernel_clear", 1, 1, 1, 1, 1, 1, 4096)).to_equal(1)
+        session.free(dev_ptr)
+        expect(hooks.freed_ptrs.len()).to_equal(0)
+
+        expect(session.retire_owned_native_context()).to_equal(false)
+        session.release()
+        session.shutdown()
+        expect(session.retire_owned_native_context()).to_equal(false)
+
+        expect(hooks.destroyed_contexts.len()).to_equal(1)
+        expect(hooks.unloaded_modules.len()).to_equal(0)
+        expect(session.ctx_destroy_attempts).to_equal(1)
+        expect(session.ctx).to_equal(ctx_handle)
+        expect(session.has_retained_unconfirmed_owner()).to_equal(true)
+        expect(session.generation).to_equal(1)
+
+    it "retains the owner on injected _cleanup destroy failure and blocks duplicate destroy on shutdown or release":
+        # @req: REQ-ENGINE2D-CudaSessionRetirementOwner-001
+        step("Retain a second reference, release to zero with a failing cuCtxDestroy, and verify owner retention")
+        var hooks = CudaSessionDriverHooks.create()
+        hooks.destroy_results = [201, 0]
+        var session = CudaSession.create_with_driver_hooks(hooks)
+
+        expect(session.init()).to_equal(0)
+        val ctx_handle = session.ctx
+        val mod_handle = session.load_module(SAMPLE_PTX)
+        expect(mod_handle).to_equal(5100)
+        val _ = session.retain()
+        expect(session.ref_count).to_equal(2)
+
+        session.release()
+        expect(session.ref_count).to_equal(1)
+        expect(hooks.destroyed_contexts.len()).to_equal(0)
+        expect(session.is_valid()).to_equal(true)
+
+        session.release()
+        expect(hooks.unloaded_modules.len()).to_equal(1)
+        expect(hooks.unloaded_modules[0]).to_equal(mod_handle)
+        expect(hooks.destroyed_contexts.len()).to_equal(1)
+        expect(hooks.destroyed_contexts[0]).to_equal(ctx_handle)
+        expect(session.destroy_attempted).to_equal(true)
+        expect(session.retirement_unconfirmed).to_equal(true)
+        expect(session.ctx_destroy_attempts).to_equal(1)
+        expect(session.last_destroy_status).to_equal(201)
+        expect(session.has_retained_unconfirmed_owner()).to_equal(true)
+        expect(session.is_valid()).to_equal(false)
+        expect(session.ctx).to_equal(ctx_handle)
+        expect(session.is_initialized).to_equal(true)
+        expect(session.generation).to_equal(1)
+
+        step("Verify repeated release, shutdown, and retire_owned_native_context never retry cuCtxDestroy")
+        session.release()
+        session.shutdown()
+        expect(session.retire_owned_native_context()).to_equal(false)
+        expect(hooks.destroyed_contexts.len()).to_equal(1)
+        expect(hooks.unloaded_modules.len()).to_equal(1)
+        expect(session.ctx_destroy_attempts).to_equal(1)
+        expect(session.ctx).to_equal(ctx_handle)
+        expect(session.generation).to_equal(1)
+
+    it "allows retry after a proven pre-call refusal where cuCtxDestroy was never issued":
+        # @req: REQ-ENGINE2D-CudaSessionRetirementOwner-001
+        step("Refuse retire_owned_native_context pre-call while ref_count is 2, then succeed once exclusive")
+        var hooks = CudaSessionDriverHooks.create()
+        var session = CudaSession.create_with_driver_hooks(hooks)
+
+        expect(session.init()).to_equal(0)
+        val ctx_handle = session.ctx
+        val _ = session.retain()
+        expect(session.ref_count).to_equal(2)
+
+        expect(session.retire_owned_native_context()).to_equal(false)
+        expect(session.destroy_attempted).to_equal(false)
+        expect(session.retirement_unconfirmed).to_equal(false)
+        expect(session.ctx_destroy_attempts).to_equal(0)
+        expect(hooks.destroyed_contexts.len()).to_equal(0)
+        expect(session.is_valid()).to_equal(true)
+
+        session.release()
+        expect(session.ref_count).to_equal(1)
+        expect(session.retire_owned_native_context()).to_equal(true)
+        expect(hooks.destroyed_contexts.len()).to_equal(1)
+        expect(hooks.destroyed_contexts[0]).to_equal(ctx_handle)
+        expect(session.ctx).to_equal(0)
+        expect(session.ref_count).to_equal(0)
+        expect(session.is_initialized).to_equal(false)
+        expect(session.has_retained_unconfirmed_owner()).to_equal(false)
+        expect(session.generation).to_equal(2)
+
+    it "finalizes confirmed detached retirement exactly once across healthy, quarantined, and unconfirmed states":
+        # @req: REQ-ENGINE2D-CudaSessionRetirementOwner-001
+        step("Healthy detached adoption refuses mismatched context/generation/non-exclusive ref_count and retires once")
+        var hooks = CudaSessionDriverHooks.create()
+        hooks.destroy_results = [-8]
+        var session = CudaSession.create_with_driver_hooks(hooks)
+
+        val adopted1 = unsafe(capabilities: [ffi]):
+            session.adopt_owned_detached_context(8100)
+        expect(adopted1).to_equal(true)
+        expect(session.ctx).to_equal(8100)
+        expect(session.generation).to_equal(1)
+        expect(session.is_valid()).to_equal(true)
+
+        val bad_zero = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(0, 1)
+        val bad_ctx = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(8101, 1)
+        val bad_gen = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(8100, 2)
+        expect(bad_zero).to_equal(false)
+        expect(bad_ctx).to_equal(false)
+        expect(bad_gen).to_equal(false)
+
+        val _ = session.retain()
+        val non_exclusive = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(8100, 1)
+        expect(non_exclusive).to_equal(false)
+        expect(session.generation).to_equal(1)
+        session.release()
+        expect(session.ref_count).to_equal(1)
+
+        val retired1 = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(8100, 1)
+        val retired1_dup_old = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(8100, 1)
+        val retired1_dup_new = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(8100, 2)
+        expect(retired1).to_equal(true)
+        expect(retired1_dup_old).to_equal(false)
+        expect(retired1_dup_new).to_equal(false)
+        expect(session.ctx).to_equal(0)
+        expect(session.ref_count).to_equal(0)
+        expect(session.is_initialized).to_equal(false)
+        expect(session.generation).to_equal(2)
+
+        step("Detached context quarantined by completion_unknown finalizes once when native teardown is proved")
+        val adopted2 = unsafe(capabilities: [ffi]):
+            session.adopt_owned_detached_context(8200)
+        expect(adopted2).to_equal(true)
+        expect(session.generation).to_equal(3)
+        session.quarantine_completion_unknown()
+        expect(session.retire_owned_native_context()).to_equal(false)
+        expect(session.has_retained_unconfirmed_owner()).to_equal(true)
+
+        val wrong_gen_quarantined = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(8200, 2)
+        expect(wrong_gen_quarantined).to_equal(false)
+        expect(session.ctx).to_equal(8200)
+
+        val retired2 = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(8200, 3)
+        val retired2_dup = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(8200, 3)
+        expect(retired2).to_equal(true)
+        expect(retired2_dup).to_equal(false)
+        expect(session.ctx).to_equal(0)
+        expect(session.completion_unknown).to_equal(false)
+        expect(session.retirement_unconfirmed).to_equal(false)
+        expect(session.has_retained_unconfirmed_owner()).to_equal(false)
+        expect(session.generation).to_equal(4)
+
+        step("Session with unconfirmed destroy (-8) and shutdown finalizes once when native teardown is proved")
+        expect(session.init()).to_equal(0)
+        val ctx3 = session.ctx
+        expect(ctx3).to_equal(4100)
+        expect(session.generation).to_equal(5)
+        expect(session.retire_owned_native_context()).to_equal(false)
+        session.shutdown()
+        expect(session.destroy_attempted).to_equal(true)
+        expect(session.retirement_unconfirmed).to_equal(true)
+        expect(session.ctx).to_equal(ctx3)
+        expect(session.generation).to_equal(5)
+
+        val retired3 = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(ctx3, 5)
+        val retired3_dup = unsafe(capabilities: [ffi]):
+            session.record_retired_native_context(ctx3, 5)
+        expect(retired3).to_equal(true)
+        expect(retired3_dup).to_equal(false)
+        expect(session.ctx).to_equal(0)
+        expect(session.destroy_attempted).to_equal(false)
+        expect(session.retirement_unconfirmed).to_equal(false)
+        expect(session.is_initialized).to_equal(false)
+        expect(session.ref_count).to_equal(0)
+        expect(session.generation).to_equal(6)
+        expect(hooks.destroyed_contexts.len()).to_equal(1)
+
+    it "preserves the normal healthy multi-generation lifecycle untouched":
+        # @req: REQ-ENGINE2D-CudaSessionRetirementOwner-001
+        step("Run a full healthy generation through release() cleanup and a second generation through retire_owned_native_context()")
+        var hooks = CudaSessionDriverHooks.create()
+        var session = CudaSession.create_with_driver_hooks(hooks)
+
+        expect(session.init()).to_equal(0)
+        expect(session.ctx).to_equal(4100)
+        expect(session.generation).to_equal(1)
+        expect(session.activate()).to_equal(0)
+        val mod1 = session.load_module(SAMPLE_PTX)
+        expect(mod1).to_equal(5100)
+        val ptr1 = session.alloc(512)
+        expect(ptr1).to_equal(61000)
+        expect(session.launch_kernel_args("kernel_clear", 2, 1, 1, 32, 1, 1, 4096)).to_equal(0)
+        expect(session.sync()).to_equal(0)
+        session.free(ptr1)
+        expect(hooks.freed_ptrs.len()).to_equal(1)
+        expect(hooks.freed_ptrs[0]).to_equal(ptr1)
+
+        session.release()
+        expect(session.ctx).to_equal(0)
+        expect(session.ref_count).to_equal(0)
+        expect(session.is_initialized).to_equal(false)
+        expect(session.is_valid()).to_equal(false)
+        expect(session.has_retained_unconfirmed_owner()).to_equal(false)
+        expect(session.generation).to_equal(2)
+        expect(hooks.unloaded_modules.len()).to_equal(1)
+        expect(hooks.destroyed_contexts.len()).to_equal(1)
+
+        # Idempotent trailing cleanup must not double-destroy or advance generation again.
+        session.release()
+        session.shutdown()
+        expect(session.retire_owned_native_context()).to_equal(true)
+        expect(session.generation).to_equal(2)
+        expect(hooks.destroyed_contexts.len()).to_equal(1)
+
+        # Second healthy generation re-initializes and retires cleanly.
+        expect(session.init()).to_equal(0)
+        expect(session.ctx).to_equal(4101)
+        expect(session.generation).to_equal(3)
+        expect(session.ctx_destroy_attempts).to_equal(0)
+        expect(session.retire_owned_native_context()).to_equal(true)
+        expect(session.ctx).to_equal(0)
+        expect(session.generation).to_equal(4)
+        expect(session.ctx_destroy_attempts).to_equal(1)
+        expect(hooks.destroyed_contexts.len()).to_equal(2)
+        expect(hooks.destroyed_contexts[1]).to_equal(4101)

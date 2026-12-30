@@ -1,0 +1,86 @@
+# @cover src/compiler/50.mir/_MirLowering/declaration_default_bindings_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Named call with omitted default skips pre-call `&mut` load when no default reads it
+
+Reproducer for `mir_named_call_loads_mut_reference_for_defaults_nobody_reads_2026-12-25`:
+`fn free_opt(x: mut i64, delta: i64 = 1)` called as `free_opt(x: n)` must emit
+only 1 `Load` in the caller (the post-call write-back load), never an unused
+pre-call default-binding load, and must execute identically natively.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_verify.{mir_verify_module}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_SRC =
+    "fn free_opt(x: mut i64, delta: i64 = 1):\n" +
+    "    x = x + delta\n\n" +
+    "fn main() -> i64:\n" +
+    "    var n = 41\n" +
+    "    free_opt(x: n)\n" +
+    "    print \"\{n}\"\n" +
+    "    0\n"
+
+fn lower_repro(src: text) -> MirModule:
+    val parsed = parse_full_frontend(src, "mut_ref_unread_repro.spl", "mut_ref_unread_repro", Logger(level: 0))
+    var hl = HirLowering.with_filename("mut_ref_unread_repro.spl")
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    ml.trait_impl_closure_complete = true
+    ml.lower_module(hir)
+
+fn find_fn_repro(module: MirModule, name: text) -> MirFunction?:
+    for entry in module.functions.values():
+        val f: MirFunction = entry
+        if f.name == name or f.name.ends_with("." + name):
+            return Some(f)
+    None
+
+fn count_loads_repro(f: MirFunction) -> i64:
+    var count = 0
+    for block in f.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Load(_, _): count = count + 1
+                case _: ()
+    count
+
+fn count_pre_call_loads_repro(f: MirFunction) -> i64:
+    var count = 0
+    var saw_call = false
+    for block in f.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, _, _): saw_call = true
+                case MirInstKind.Load(_, _):
+                    if not saw_call: count = count + 1
+                case _: ()
+    count
+
+describe "MIR named call skips unused &mut default load (reproducer)":
+    it "emits only the post-call write-back load when no omitted default reads x":
+        val mod = lower_repro(REPRO_SRC)
+        expect(mir_verify_module(mod).findings.len()).to_equal(0)
+        val main_opt = find_fn_repro(mod, "main")
+        expect(main_opt.?).to_equal(true)
+        val main_fn = main_opt.unwrap()
+        expect(count_pre_call_loads_repro(main_fn)).to_equal(0)
+        expect(count_loads_repro(main_fn)).to_equal(1)
+
+    if host_os() != "linux":
+        skip("preserves native execution parity for free_opt(x: n)", "the link line uses Linux linker flags")
+    else:
+        it "preserves native execution parity for free_opt(x: n)":
+            expect(native_program_output(REPRO_SRC, "mut_ref_unread_default_repro")).to_equal("42\n")

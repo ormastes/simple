@@ -1,0 +1,71 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, parser
+"""
+# `expect(x).not` is the negation step `expect(x).not_()`
+
+**Category:** Syntax / Self-hosted frontend parity
+
+Bug: doc/08_tracking/bug/db/selfhosted_run_expect_not_chain_field_access_2026-12-23.sdn
+
+`expect(3).not.to_equal(4)` stopped a self-hosted `run` with "field access on
+non-struct value": the pure-Simple parser kept `.not` as a field read, and the
+HIR pipeline has no rule for it (std.spec's `expect` returns an i64 whose
+negation step is the method `not_()`). The seed and the core interpreter know
+the short form. The parser now writes the method call itself, only directly
+after a call of the name `expect`.
+
+This spec drives the pure-Simple parser source (`parser_init` +
+`parse_statement`) and compares trees.
+"""
+use std.spec.*
+use compiler.core.parser.{parser_init, parser_error_count, par_kind_get, parse_module, parser_has_errors}
+use compiler.core.parser_stmts.{parse_statement}
+use compiler.core.ast.{stmt_get_expr, expr_get_tag, expr_get_left, expr_get_right, expr_get_str, expr_get_args}
+
+const TAG_FIELD_ACCESS = 11
+const TAG_METHOD_CALL = 12
+const TOK_NEWLINE_KIND = 180
+
+fn shape(eid: i64) -> text:
+    if eid < 0:
+        return "_"
+    val tag = expr_get_tag(eid)
+    var out = "t" + str(tag) + ":" + expr_get_str(eid)
+    if tag >= 7 and tag <= TAG_METHOD_CALL:
+        out = out + "<" + shape(expr_get_left(eid)) + "," + shape(expr_get_right(eid)) + ">"
+    val args = expr_get_args(eid)
+    if args.len() > 0:
+        out = out + "("
+        for a in args:
+            out = out + shape(a) + ";"
+        out = out + ")"
+    out
+
+fn tree_of(src: text) -> text:
+    parser_init(src + "\n")
+    val stmt = parse_statement()
+    if parser_error_count() > 0:
+        return "<parse error>"
+    if par_kind_get() != TOK_NEWLINE_KIND:
+        return "<stops before the line end>"
+    shape(stmt_get_expr(stmt))
+
+describe "expect(x).not":
+    it "is the method call not_() before a matcher":
+        expect(tree_of("expect(3).not.to_equal(4)")).to_equal(tree_of("expect(3).not_().to_equal(4)"))
+        expect(tree_of("expect(xs).not.to_contain(4)")).to_equal(tree_of("expect(xs).not_().to_contain(4)"))
+        expect(tree_of("expect(a == b).not.to_be_nil()")).to_equal(tree_of("expect(a == b).not_().to_be_nil()"))
+
+    it "is the same inside an expression and after a bare subject comparison":
+        expect(tree_of("check(expect(3).not.to_equal(4))")).to_equal(tree_of("check(expect(3).not_().to_equal(4))"))
+        expect(tree_of("expect(3).not.to_equal(4)")).to_contain("t" + str(TAG_METHOD_CALL) + ":not_")
+
+    it "leaves a field named not on any other receiver alone":
+        expect(tree_of("x.not.to_equal(4)")).to_contain("t" + str(TAG_FIELD_ACCESS) + ":not")
+        expect(tree_of("spec.expect(3).not.to_equal(4)")).to_contain("t" + str(TAG_FIELD_ACCESS) + ":not")
+        expect(tree_of("expected(3).not.to_equal(4)")).to_contain("t" + str(TAG_FIELD_ACCESS) + ":not")
+        expect(tree_of("expect(3).note.to_equal(4)")).to_contain("t" + str(TAG_FIELD_ACCESS) + ":note")
+
+    it "parses in a module body":
+        parse_module("use std.spec.*\n\ndescribe \"d\":\n    it \"i\":\n        expect(3).not.to_equal(4)\n", "expect_not_module.spl")
+        expect(parser_has_errors()).to_equal(false)

@@ -1,0 +1,122 @@
+"""A length that the data cannot hold, in formats whose lengths have up to 64
+bits. Added to the position such a length can wrap, so every decoder compares
+it with the bytes that are left."""
+
+use std.spec
+use std.common.encoding.protobuf.{pb_decode_field}
+use std.common.encoding.protobuf_wire.{pb_bytes_slice, pb_bytes_to_text, pb_read_field}
+use std.common.encoding.msgpack.{msgpack_decode_str}
+use std.common.structural.wire.{wire_has}
+use std.common.aspect_pack.{ApkModuleSourceV2, apk_build_pack_v2, apk_open_pack_v1, apk_load_module_v1, APK_HEADER_SIZE_V1}
+use std.common.aspect_pack.{ApkCatalogEntryV2, ApkProfileRecordV1, apk_build_catalog_v3, apk_open_catalog_v1, apk_catalog_select_profile_v1, APK_CATALOG_HEADER_SIZE_V1, APK_ENTRY_FACET, APK_ACT_MANUAL}
+use std.common.aspect_pack.{_apk_crc, _apk_push_text, _apk_push_u64, _apk_push_u32}
+use std.nogc_sync_mut.ldap.parse.{ldap_read_tlv_header}
+use std.gc_async_mut.slang.model_executor.model_loader.safetensors.{parse_safetensors_header}
+use std.gc_async_mut.gpu.browser_engine.webgpu_resources.{GPUBufferHandle, GPUTextureHandle, webgpu_validate_bind_group_buffer_range, webgpu_validate_texture_view_descriptor}
+
+val LARGEST: i64 = 9223372036854775807
+
+fn u64_le(value: i64) -> [u8]:
+    var out: [u8] = []
+    for index in 0..8: out.push(((value >> (index * 8)) & 255) as u8)
+    out
+
+fn with_u64(data: [u8], at: i64, value: i64) -> [u8]:
+    data[0:at] + u64_le(value) + data[at + 8:]
+
+fn varint(value: i64) -> [u8]:
+    """Ten bytes for a negative value, nine for the largest one."""
+    var out: [u8] = []
+    var rest = value
+    for _ in 0..(if value < 0: 9 else: 8):
+        out.push(((rest & 127) | 128) as u8)
+        rest = (rest >> 7) & 0x1FFFFFFFFFFFFFF
+    out.push((rest & 127) as u8)
+    out
+
+fn as_i64(data: [u8]) -> [i64]:
+    var out: [i64] = []
+    for byte in data: out.push(byte as i64)
+    out
+
+describe "a length that the data cannot hold":
+    it "is refused in a protobuf field":
+        expect(pb_decode_field([0x0A, 0x02, 0x68, 0x69], 0)[3]).to_equal(4)
+        for length in [-1, -100, LARGEST, LARGEST - 3]:
+            val data: [u8] = [0x0A] + varint(length) + [0x68, 0x69]
+            # The position stays behind the tag: no byte of the field was read.
+            expect(pb_decode_field(data, 0)[3]).to_equal(1)
+            expect(pb_read_field(as_i64(data), 0).3).to_equal(0)
+
+    it "is refused by the protobuf byte helpers":
+        for length in [LARGEST, LARGEST - 1, 3]:
+            expect(pb_bytes_slice([104, 105, 106], 1, length).len()).to_equal(0)
+            expect(pb_bytes_to_text([104, 105, 106], 1, length)).to_equal("")
+        expect(pb_bytes_to_text([104, 105, 106], 1, 2)).to_equal("ij")
+
+    it "is refused in an LDAP header":
+        expect(ldap_read_tlv_header([0x04, 0x82, 0x00, 0x01, 0x41], 0).next_offset).to_equal(5)
+        for octet in [0x7F, 0xFF]:
+            val data: [u8] = [0x04, 0x88, octet as u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x41]
+            expect(ldap_read_tlv_header(data, 0).ok).to_equal(false)
+        # Nine octets: the first one would fall out of a u64.
+        expect(ldap_read_tlv_header([0x04, 0x89, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x41], 0).ok).to_equal(false)
+
+    it "is refused in an aspect pack":
+        val module = ApkModuleSourceV2(module_id: "m", aspect_id: "a", module_abi_hash: "", required_core_public_abi_hash: "", variant_fingerprint: "", payload: [1, 2, 3, 4])
+        val pack = apk_build_pack_v2([module]).bytes
+        expect(apk_load_module_v1(pack, apk_open_pack_v1(pack), "m").payload).to_equal([1, 2, 3, 4])
+        # Two names of one byte and five empty texts are in front of the frame:
+        # its offset and size, the size of the content, the member.
+        val frame = APK_HEADER_SIZE_V1 + 5 + 5 + 5 * 4
+        for size in [-1, LARGEST]:
+            val bad_frame = with_u64(pack, frame + 8, size)
+            expect(apk_load_module_v1(bad_frame, apk_open_pack_v1(bad_frame), "m").error_code).to_equal("APK_TRUNCATED_PACK")
+            val bad_directory = with_u64(pack, 16, size)
+            expect(apk_open_pack_v1(bad_directory).error_code).to_equal("APK_TRUNCATED_PACK")
+        val bad_member = with_u64(with_u64(pack, frame + 24, 1), frame + 32, LARGEST)
+        expect(apk_load_module_v1(bad_member, apk_open_pack_v1(bad_member), "m").error_code).to_equal("APK_CLUSTER_CORRUPT")
+
+    it "is refused in the profile of an aspect catalog":
+        val entry = ApkCatalogEntryV2(facet_key: "f", pack_path: "p", module_id: "m", entry_kind: APK_ENTRY_FACET, activation: APK_ACT_MANUAL, abi_hash: "")
+        val good = apk_build_catalog_v3([entry], [ApkProfileRecordV1(profile_id: "x", entry_start: 0, entry_count: 1)]).bytes
+        expect(apk_catalog_select_profile_v1(good, apk_open_catalog_v1(good), "x").ok).to_equal(true)
+        # The record is the length and text of the id, start, count, checksum.
+        val at = APK_CATALOG_HEADER_SIZE_V1
+        for range in [(LARGEST, LARGEST), (1, LARGEST), (0, 2)]:
+            var record: [u8] = []
+            _apk_push_text(record, "x")
+            _apk_push_u64(record, range.0)
+            _apk_push_u64(record, range.1)
+            _apk_push_u32(record, _apk_crc(record))
+            val bad = good[0:at] + record + good[at + record.len():]
+            expect(apk_catalog_select_profile_v1(bad, apk_open_catalog_v1(bad), "x").error_code).to_equal("APK_PROFILE_RANGE")
+            val built = apk_build_catalog_v3([entry], [ApkProfileRecordV1(profile_id: "x", entry_start: range.0, entry_count: range.1)])
+            expect(built.error_code).to_equal("APK_PROFILE_RANGE")
+
+    it "is refused in a safetensors file":
+        val empty_header: [u8] = [0x7B, 0x7D]
+        expect(parse_safetensors_header(u64_le(2) + empty_header).is_ok()).to_equal(true)
+        for length in [LARGEST, LARGEST - 7, 3, -1]:
+            expect(parse_safetensors_header(u64_le(length) + empty_header).is_err()).to_equal(true)
+        expect(parse_safetensors_header(u64_le(0)[0:7]).is_err()).to_equal(true)
+        expect(parse_safetensors_header([]).is_err()).to_equal(true)
+
+    it "is refused by the shared helpers of msgpack and the structural codecs":
+        expect(wire_has([1, 2, 3], 1, 2)).to_equal(true)
+        for need in [3, LARGEST, -1]:
+            expect(wire_has([1, 2, 3], 1, need)).to_equal(false)
+        expect(msgpack_decode_str([0xDB, 0xFF, 0xFF, 0xFF, 0xFF, 0x41], 0)[1]).to_equal(0)
+
+    it "is refused as the range of a GPU buffer":
+        val buffer = GPUBufferHandle(id: 1, label: "b", size: 256, usage: 64, valid: true, error: "")
+        expect(webgpu_validate_bind_group_buffer_range(buffer, 16, 240)).to_equal("")
+        for size in [241, LARGEST]:
+            expect(webgpu_validate_bind_group_buffer_range(buffer, 16, size)).to_equal("GPUBindGroup buffer binding range exceeds buffer size")
+
+    it "is refused as the range of a GPU texture view":
+        val texture = GPUTextureHandle(id: 1, label: "t", width: 8, height: 8, depth_or_layers: 6, format: "rgba8unorm", usage: 4, dimension: "2d", mip_level_count: 4, sample_count: 1, valid: true, error: "")
+        expect(webgpu_validate_texture_view_descriptor(texture, "", "", 1, 3, 1, 5)).to_equal("")
+        for count in [2147483647, 6]:
+            expect(webgpu_validate_texture_view_descriptor(texture, "", "", 1, count, 0, 1)).to_equal("GPUTextureView mip range exceeds texture mip levels")
+            expect(webgpu_validate_texture_view_descriptor(texture, "", "", 0, 1, 1, count)).to_equal("GPUTextureView array layer range exceeds texture layers")

@@ -1,0 +1,67 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 5%
+# @tag: unit, gpu, vulkan, glass
+"""The device glass count comes from the draw that ran, not from the command.
+
+The same glass command is drawn twice on Vulkan. The first time the device
+draws it. The second time a mask is active, which the device glass kernel
+declines, so the CPU twin draws it and the device count must stay 0.
+Needs a Vulkan device (a software device is enough).
+"""
+
+use std.spec.{describe, it, expect, step}
+use common.ui.draw_ir.{
+    DrawIrComposition,
+    draw_ir_batch,
+    draw_ir_box_with_style,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_no_rect,
+    draw_ir_style_prop
+}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+fn _glass_scene() -> DrawIrComposition:
+    val box = draw_ir_box_with_style(
+        "glass-box", 0, 0, 8, 8, 0xFF22C55Eu32,
+        draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(),
+        [
+            draw_ir_style_prop("wm-material-request", "window-surface-glass"),
+            draw_ir_style_prop("wm-material-surface-alpha-milli", "800"),
+            draw_ir_style_prop("background-color", "4280468830"),
+            draw_ir_style_prop("background-image", "none"),
+            draw_ir_style_prop("border-radius", "0"),
+            draw_ir_style_prop("backdrop-filter", "blur(2px) saturate(100%)"),
+            draw_ir_style_prop("backdrop-filter-realized-blur-radius-px", "2"),
+            draw_ir_style_prop("backdrop-filter-realized-saturation-milli", "1000"),
+            draw_ir_style_prop("backdrop-filter-capability", "engine2d-composited-glass-material-v1"),
+            draw_ir_style_prop("backdrop-filter-fallback-target", "cpu-scalar-glass-v1")
+        ])
+    draw_ir_composition("glass-count", "scene", "vulkan", [draw_ir_batch(
+        "glass-window", "vulkan",
+        draw_ir_embedding_config("surface", "window", 2, 2, 8, 8, 1, 1000, true), [box])])
+
+describe "device glass count on Vulkan":
+    it "is 1 when the device drew the glass":
+        step("draw one glass command")
+        var engine = Engine2D.create_with_backend(16, 16, "vulkan")
+        expect(engine.backend_name()).to_equal("vulkan")
+        engine.clear(0xFF336699u32)
+        val result = engine2d_draw_ir_adv_composition(engine, _glass_scene(), true)
+        expect(result.metal_device_glass_material_count).to_equal(1)
+        expect(result.cpu_composited_material_count).to_equal(0)
+        expect(result.glass_execution_target).to_equal("vulkan-device-glass-v1")
+        engine.shutdown()
+
+    it "is 0 when the device declined the same command":
+        step("draw it with a mask, which the device kernel does not support")
+        var engine = Engine2D.create_with_backend(16, 16, "vulkan")
+        expect(engine.backend_name()).to_equal("vulkan")
+        engine.clear(0xFF336699u32)
+        val all: [u8] = [255u8; 256]
+        engine.set_mask(all, 16, 16)
+        val result = engine2d_draw_ir_adv_composition(engine, _glass_scene(), true)
+        expect(result.metal_device_glass_material_count).to_equal(0)
+        expect(result.cpu_composited_material_count).to_equal(1)
+        expect(result.glass_execution_target).to_equal("cpu-scalar-glass-v1")
+        engine.shutdown()

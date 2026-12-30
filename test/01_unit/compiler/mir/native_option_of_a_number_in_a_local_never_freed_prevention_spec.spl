@@ -1,0 +1,102 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+Prevention spec for `native_option_of_a_number_in_a_local_never_freed_2026-12-26`.
+
+Verifies:
+1. MIR emits `rt_enum_release_fresh` for non-escaping `i64?` locals from `if`,
+   `match`, `var`, and fresh-returning helpers.
+2. MIR omits `rt_enum_release_fresh` when `i64?` escapes via return or comes
+   from an aliasing identity function `fn id_opt(x: i64?) -> i64?: x`.
+3. Escaping/aliased `i64?` values (including payload `3` vs `nil` and large
+   uninterned integers) survive intact natively under `M_PERTURB=165`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn lower_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+val OPT_PREV_FIXTURE = """
+fn make_opt(i: i64) -> i64?:
+    if i % 5 != 0: i + 100000 else: nil
+
+fn id_opt(x: i64?) -> i64?:
+    x
+
+fn local_opt_loop(n: i64) -> i64:
+    var sum = 0
+    for i in 0..n:
+        val w: i64? = if i % 2 == 0: i + 100000 else: nil
+        if val x = w:
+            sum = sum + x
+    sum
+
+fn use_aliased_opt(x: i64?) -> i64:
+    val y = id_opt(x)
+    (y ?? 0) + (x ?? 0)
+
+fn main() -> i64:
+    val big: i64? = make_opt(7)
+    val three: i64? = Some(3)
+    val absent: i64? = nil
+    print "{local_opt_loop(4)} {use_aliased_opt(big)} {three ?? -1} {absent ?? -1}"
+    0
+"""
+
+describe "native scalar option local reclaim prevention":
+    it "emits rt_enum_release_fresh for fresh local options and omits it for escaping or aliased options":
+        val mir = lower_mir(OPT_PREV_FIXTURE)
+        expect(count_calls(mir, "local_opt_loop", "rt_enum_release_fresh")).to_be_greater_than(0)
+        expect(count_calls(mir, "make_opt", "rt_enum_release_fresh")).to_equal(0)
+        expect(count_calls(mir, "use_aliased_opt", "rt_enum_release_fresh")).to_equal(0)
+
+    if host_os() == "linux":
+        it "preserves escaping, aliased, and payload-3 vs nil options under M_PERTURB=165":
+            val out = native_program_output(OPT_PREV_FIXTURE, "w4n_prev_opt_escape")
+            expect(out).to_equal("200002 200014 3 -1\n")

@@ -1,0 +1,182 @@
+"""
+## Purpose and audience
+Purpose: Unit and regression guards for Wave 23B — verifies that `FtpDial`,
+`FtpControl`, and `FtpDataChannel` transport run over a shared `NetClient`
+(with `adopt_descriptor` compatibility shims for `over(TcpStream, ...)`),
+wipe PASS bytes through `begin_write_secret`, detect EOF/data via `probe_peer`
+and `begin_read`, and shut down cleanly with no leaked handles.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+# @cover src/lib/nogc_async_mut/ftp/client_channel.spl
+# @cover src/lib/nogc_async_mut/ftp/client.spl
+
+use std.spec.*
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_channel.{FtpControl, FtpDataChannel, FtpDataState, FtpDial, FtpTurn}
+use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
+use std.nogc_async_mut.net_service.client.{NetClient, net_client_limits_default}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+fn _try_read_nonblock(stream: TcpStream, max_bytes: i64) -> [u8]:
+    match probe_tcp_peer(stream.fd):
+        case TcpPeerProbe.DataPending:
+            match stream.read(max_bytes):
+                case Ok(bytes): bytes
+                case Err(_): []
+        case _: []
+
+fn _pump_control(control: FtpControl, accepted: TcpStream, reply: text) -> Result<FtpTurn, text>:
+    var sent_reply = false
+    var i = 0
+    while i < 200:
+        match control.poll():
+            case Err(_): return Err(control.detail)
+            case Ok(FtpTurn.Done): return Ok(FtpTurn.Done)
+            case Ok(_): pass_do_nothing
+        if not sent_reply:
+            val bytes = _try_read_nonblock(accepted, 512)
+            if bytes.len() > 0:
+                accepted.write(text_to_bytes(reply))
+                sent_reply = true
+        i = i + 1
+    Err("timeout")
+
+fn _pair() -> (TcpListener, TcpStream, TcpStream):
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val addr = listener.local_addr().unwrap()
+    val client = TcpStream.connect_timeout(addr, 2000).unwrap()
+    val server = listener.accept_timeout(2000).unwrap()
+    (listener, client, server)
+
+describe "FTP channels over shared NetClient (Wave 23B)":
+    it "routes client_channel.spl through NetClient without direct io.driver imports":
+        val chan = file_read_text("src/lib/nogc_async_mut/ftp/client_channel.spl")
+        expect(chan.contains("io.driver")).to_equal(false)
+        expect(chan.contains("probe_tcp_peer(")).to_equal(false)
+        expect(chan).to_contain("net.adopt_descriptor(")
+        expect(chan).to_contain("self._net.begin_write_secret(")
+        expect(chan).to_contain("self._net.probe_peer(")
+        expect(chan).to_contain("self._net.begin_read(")
+        expect(chan).to_contain("self._net.begin_write(")
+        expect(chan).to_contain("self._net.step(")
+
+    it "keeps shared NetClient alive when FtpDial.on(net) closes":
+        val net = NetClient.standalone(net_client_limits_default())
+        val dial = FtpDial.on(net)
+        expect(dial._owns_net).to_equal(false)
+        expect(dial.conn).to_equal(0)
+        dial.close()
+        expect(net.ended).to_equal(false)
+        expect(dial.conn).to_equal(0)
+        net.shutdown()
+        expect(net.ended).to_equal(true)
+
+    it "shuts down the shared NetClient on FtpClient.close()":
+        val client = FtpClient.unconnected("127.0.0.1:21", 1000)
+        expect(client._dial._owns_net).to_equal(false)
+        expect(client.control._owns_net).to_equal(false)
+        expect(client._data._owns_net).to_equal(false)
+        expect(client._net.ended).to_equal(false)
+        client.close()
+        expect(client._net.ended).to_equal(true)
+        expect(client._dial._net.ended).to_equal(true)
+        expect(client.control._net.ended).to_equal(true)
+        expect(client._data._net.ended).to_equal(true)
+
+    it "exchanges NOOP and secret PASS over FtpControl.over(TcpStream) via NetClient":
+        val (listener, c_stream, s_stream) = _pair()
+        val control = FtpControl.over(c_stream, 2000)
+        expect(control._owns_net).to_equal(true)
+        expect(control.is_open()).to_equal(true)
+
+        control.ask("NOOP", "").unwrap()
+        val r1 = _pump_control(control, s_stream, "200 OK\r\n")
+        expect(r1.is_ok()).to_equal(true)
+        val rep1 = control.take_reply().unwrap()
+        expect(rep1.code).to_equal(200)
+
+        var pw = text_to_bytes("wave23-secret")
+        control.ask_secret("PASS", pw).unwrap()
+        var saw_pass = false
+        var got_reply = false
+        var turns = 0
+        while turns < 200 and not got_reply:
+            match control.poll():
+                case Ok(FtpTurn.Done):
+                    got_reply = true
+                    break
+                case Err(_): break
+                case Ok(_): pass_do_nothing
+            if not saw_pass:
+                val bytes = _try_read_nonblock(s_stream, 512)
+                if bytes.len() > 0:
+                    expect(bytes_to_text(bytes)).to_contain("PASS wave23-secret")
+                    saw_pass = true
+                    s_stream.write(text_to_bytes("230 Logged in\r\n"))
+            turns = turns + 1
+        expect(saw_pass).to_equal(true)
+        expect(got_reply).to_equal(true)
+        expect(control._unsent.len()).to_equal(0)
+        expect(control._unsent_secret).to_equal(false)
+        expect(control._secret_wipes >= 1).to_equal(true)
+        val rep2 = control.take_reply().unwrap()
+        expect(rep2.code).to_equal(230)
+
+        control.close()
+        expect(control.is_open()).to_equal(false)
+        expect(control._conn).to_equal(0)
+        expect(control.stream.fd).to_equal(-1)
+        expect(control._net.ended).to_equal(true)
+        s_stream.close()
+        listener.close()
+
+    it "transfers bytes and detects clean EOF on FtpDataChannel.over(TcpStream) via NetClient":
+        val (listener, c_stream, s_stream) = _pair()
+        val data = FtpDataChannel.over(c_stream, 2000)
+        data.resume()
+
+        # Write client -> server
+        val out_bytes = text_to_bytes("hello-wave23-upload")
+        var off = 0
+        var turns = 0
+        while off < out_bytes.len() and turns < 200:
+            val n = data.write(out_bytes, off).unwrap()
+            off = off + n
+            turns = turns + 1
+        expect(off).to_equal(out_bytes.len())
+        var recv_up: [u8] = []
+        turns = 0
+        while recv_up.len() < out_bytes.len() and turns < 200:
+            val chunk = _try_read_nonblock(s_stream, 512)
+            for b in chunk:
+                recv_up.push(b)
+            turns = turns + 1
+        expect(bytes_to_text(recv_up)).to_equal("hello-wave23-upload")
+
+        # Write server -> client and read until EOF
+        s_stream.write(text_to_bytes("hello-wave23-download"))
+        s_stream.close()
+        var recv_down: [u8] = []
+        var saw_eof = false
+        turns = 0
+        while not saw_eof and turns < 200:
+            match data.look():
+                case Ok(FtpDataState.Data):
+                    val chunk = data.read(8).unwrap()
+                    for b in chunk:
+                        recv_down.push(b)
+                case Ok(FtpDataState.Over):
+                    saw_eof = true
+                case Ok(FtpDataState.Quiet): pass_do_nothing
+                case Err(_): break
+            turns = turns + 1
+        expect(bytes_to_text(recv_down)).to_equal("hello-wave23-download")
+        expect(saw_eof).to_equal(true)
+
+        data.close()
+        expect(data._conn).to_equal(0)
+        expect(data.stream.fd).to_equal(-1)
+        expect(data._net.ended).to_equal(true)
+        listener.close()

@@ -19,7 +19,7 @@ use compiler.frontend.core.region_kinds.{match_region_header_kind_v1}
 use app.cli._QueryVisibility.symbol_views.{visibility_class_from_facts, visibility_level_or_error,
     layer_id_of, symbol_view_admits, symbol_view_summary, symbol_view_summary_json, symbol_view_summary_entry}
 use std.nogc_sync_mut.source.visibility_view.{SourceVisibleSymbolV1}
-use std.nogc_sync_mut.io.dir_ops.{dir_walk, is_dir}
+use std.nogc_async_mut.io.dir_ops.{dir_walk, is_dir}
 
 fn query_visibility_nonnegative_int_or_zero(value: text) -> i64:
     val trimmed = value.trim()
@@ -939,9 +939,42 @@ pub fn query_visibility_sets(file: text, requester_spec: text, requester_source:
     print "{\"requester\":{" + req_parts.join(",") + "},\"target\":" + json_text(target) + ",\"layerModule\":" + json_text(layer_module) + ",\"feature\":" + json_text(feature) + ",\"layerPublic\":[" + layer_items.join(",") + "],\"featurePublic\":[" + feature_items.join(",") + "]}"
     0
 
+fn _qv_has_control_byte(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _escape_ere_literal(value: text) -> text:
+    var parts: [text] = []
+    val n = value.byte_len()
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        val is_meta = b == 92 or b == 46 or b == 94 or b == 36 or b == 42 or b == 43 or b == 63 or b == 40 or b == 41 or b == 91 or b == 93 or b == 123 or b == 125 or b == 124
+        if is_meta:
+            if i > span_start:
+                parts.push(value.substring(span_start, i))
+            parts.push("\\")
+            parts.push(value.substring(i, i + 1))
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(value.substring(span_start, n))
+    parts.join("")
+
 fn grep_workspace_symbol_candidates(root: text, query: text) -> [ParsedSymbol]:
-    val pattern = "^(pub\\(peer\\)|pub\\(up\\)|pub\\(friend\\)|pub\\(package\\)|pub|pri)?[[:space:]]*(fn|me|class|struct|enum|trait|val|var)[[:space:]]+.*" + query
-    val (stdout, stderr, code) = query_process_run("grep", ["-RInE", pattern, root, "--include=*.spl"])
+    if root == "" or _qv_has_control_byte(root) or _qv_has_control_byte(query) or query.byte_len() > 256:
+        return []
+    val safe_root = if root.starts_with("-"): "./" + root else: root
+    val escaped_query = _escape_ere_literal(query)
+    val pattern = "^(pub\\(peer\\)|pub\\(up\\)|pub\\(friend\\)|pub\\(package\\)|pub|pri)?[[:space:]]*(fn|me|class|struct|enum|trait|val|var)[[:space:]]+.*" + escaped_query
+    val (stdout, stderr, code) = query_process_run("grep", ["-RInE", "--include=*.spl", "-e", pattern, "--", safe_root])
     if stdout.trim() == "":
         return []
     var items: [ParsedSymbol] = []

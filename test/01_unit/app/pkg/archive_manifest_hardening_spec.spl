@@ -1,0 +1,309 @@
+use std.spec.*
+use std.common.archive.ustar.{UstarEntryHeader}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_write, secure_temp_dir}
+use app.pkg.add_manifest.{package_add_request}
+use app.pkg.install.{do_remove}
+use app.pkg.archive_integrity.{require_package_writer_member_layout_v1}
+use app.pkg.archive_lifecycle.{
+    link_active_generation_entrypoints,
+    rollback_package_generation,
+    uninstall_package_generation
+}
+use app.pkg.archive_paths.{validate_archive_path}
+use app.pkg.digest_contract.{
+    PackageDigestRef,
+    package_bytes_sha512,
+    package_file_dual_digest_streaming,
+    package_object_path_v2
+}
+use app.pkg.downloads_manifest.{
+    SdkSelectionQueryV1,
+    parse_downloads_index_v1,
+    parse_downloads_manifest_v1,
+    select_qualified_download_row_v1
+}
+use app.pkg.git_update_plan.{GitUpdateDevSelection, GitUpdateMode, prepare_git_update_inputs}
+use app.pkg.lock_codec.{LockEntry, generate_lock_content, parse_lock}
+use app.pkg.manifest.{generate_manifest, parse_manifest}
+use app.pkg.pack_spk.{SpkPackRequest, pack_spk_container}
+use app.pkg.registry_trust_v2.{default_v2_trust_floor}
+
+fn _manifest_with_byte_length(raw_len: text) -> text:
+    "schema: simple-downloads-v1\n" +
+    "release_tag: v1.0.0\n" +
+    "version: 1.0.0\n" +
+    "channel: stable\n" +
+    "source_revision: abcdef0123456789\n" +
+    "rows:\n" +
+    "  - id: r1\n" +
+    "    product_id: simple-sdk\n" +
+    "    profile: sdk\n" +
+    "    platform: linux-x86_64\n" +
+    "    triple: x86_64-unknown-linux-gnu\n" +
+    "    abi: gnu\n" +
+    "    tier: t1\n" +
+    "    variant: standard\n" +
+    "    phase: pure\n" +
+    "    state: qualified\n" +
+    "    asset_name: simple-sdk.tar.gz\n" +
+    "    asset_url: https://example.com/simple-sdk.tar.gz\n" +
+    "    byte_length: " + raw_len + "\n" +
+    "    sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n" +
+    "    runtime_abi: r1\n" +
+    "    stdlib_id: s1\n"
+
+fn _git_manifest(url: text, branch: text) -> text:
+    "name: consumer\nversion: 1.0.0\ndependencies:\n    dep:\n        git: " +
+        sdn_encode_canonical(SdnValue.String(url)) + "\n        branch: " +
+        sdn_encode_canonical(SdnValue.String(branch)) + "\n"
+
+fn _git_lock(manifest_src: text, url: text) -> text:
+    val entry = LockEntry(
+        name: "dep",
+        version: "1.0.0",
+        source_type: "git",
+        git_url: url,
+        git_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        path: ""
+    )
+    generate_lock_content([entry], "include_dev=false\n" + manifest_src)
+
+describe "package archive and manifest hardening":
+    it "rejects oversized archive paths and out-of-range writer modes":
+        val long_path = "a".repeat(4097)
+        expect(validate_archive_path(long_path).is_err()).to_equal(true)
+        val neg_entry = UstarEntryHeader(path: "bin/app", mode: -1, size: 1)
+        expect(require_package_writer_member_layout_v1(neg_entry, 2, "").is_err()).to_equal(true)
+        val suid_entry = UstarEntryHeader(path: "bin/app", mode: 2541, size: 1)
+        expect(require_package_writer_member_layout_v1(suid_entry, 2, "").is_err()).to_equal(true)
+
+    it "rejects unsafe archive lifecycle paths and verifies rollback and uninstall":
+        val root = secure_temp_dir("/tmp", "simple-pkg-harden-").unwrap()
+        val floor = default_v2_trust_floor(1, 1)
+
+        # link_active_generation_entrypoints rejects traversal, control bytes, bad slug
+        expect(link_active_generation_entrypoints(root, root, "pkg", ["../evil"]).is_err()).to_equal(true)
+        expect(link_active_generation_entrypoints(root, root, "pkg\nrm -rf /", ["bin/app"]).is_err()).to_equal(true)
+        expect(link_active_generation_entrypoints(root + "\n", root, "pkg", ["bin/app"]).is_err()).to_equal(true)
+
+        # rollback_package_generation rejects traversal generation and unsafe package names
+        expect(rollback_package_generation(root, "pkg", "../../evil", floor).is_err()).to_equal(true)
+        expect(rollback_package_generation(root, "..", "gen-1", floor).is_err()).to_equal(true)
+
+        # rollback rejects receipt with traversal member path and empty members list
+        val slot = root + "/store/safe_pkg"
+        val gen_dir = slot + "/gen-1"
+        dir_create_all(gen_dir)
+        file_write(root + "/outside.txt", "secret")
+        val outside_sha = package_bytes_sha512(text_to_bytes_linear("secret")).unwrap()
+        val bad_receipt = sdn_encode_canonical(SdnValue.Dict({
+            "schema": SdnValue.String("simple-package-generation/2"),
+            "generation": SdnValue.String("gen-1"),
+            "registry": SdnValue.String("simple.official"),
+            "package": SdnValue.String("@safe/pkg"),
+            "version": SdnValue.String("1.0.0"),
+            "snapshot_generation": SdnValue.Int(1),
+            "rollback_epoch": SdnValue.Int(1),
+            "members": SdnValue.Array([SdnValue.Dict({
+                "path": SdnValue.String("../../outside.txt"),
+                "sha512": SdnValue.String(outside_sha)
+            })])
+        }))
+        file_write(slot + "/gen-1.sdn", bad_receipt)
+        expect(rollback_package_generation(root, "@safe/pkg", "gen-1", floor).is_err()).to_equal(true)
+
+        val empty_receipt = sdn_encode_canonical(SdnValue.Dict({
+            "schema": SdnValue.String("simple-package-generation/2"),
+            "generation": SdnValue.String("gen-1"),
+            "registry": SdnValue.String("simple.official"),
+            "package": SdnValue.String("@safe/pkg"),
+            "version": SdnValue.String("1.0.0"),
+            "snapshot_generation": SdnValue.Int(1),
+            "rollback_epoch": SdnValue.Int(1),
+            "members": SdnValue.Array([])
+        }))
+        file_write(slot + "/gen-1.sdn", empty_receipt)
+        expect(rollback_package_generation(root, "@safe/pkg", "gen-1", floor).is_err()).to_equal(true)
+
+        # rollback succeeds with a valid member path and streaming SHA-512 verification
+        file_write(gen_dir + "/app.bin", "payload-data")
+        val app_sha = package_bytes_sha512(text_to_bytes_linear("payload-data")).unwrap()
+        val good_receipt = sdn_encode_canonical(SdnValue.Dict({
+            "schema": SdnValue.String("simple-package-generation/2"),
+            "generation": SdnValue.String("gen-1"),
+            "registry": SdnValue.String("simple.official"),
+            "package": SdnValue.String("@safe/pkg"),
+            "version": SdnValue.String("1.0.0"),
+            "snapshot_generation": SdnValue.Int(1),
+            "rollback_epoch": SdnValue.Int(1),
+            "members": SdnValue.Array([SdnValue.Dict({
+                "path": SdnValue.String("app.bin"),
+                "sha512": SdnValue.String(app_sha)
+            })])
+        }))
+        file_write(slot + "/gen-1.sdn", good_receipt)
+        val rolled = rollback_package_generation(root, "@safe/pkg", "gen-1", floor).unwrap()
+        expect(rolled.status).to_equal("rolled_back")
+
+        # uninstall refuses to delete entrypoints outside {prefix_dir}/bin/
+        dir_create_all(root + "/bin")
+        val keep_file = root + "/keep.txt"
+        val owned_bin = root + "/bin/owned-tool"
+        file_write(keep_file, "keep-me")
+        file_write(owned_bin, "#!/bin/sh\n")
+        val active_sdn = sdn_encode_canonical(SdnValue.Dict({
+            "schema": SdnValue.String("simple-package-active/2"),
+            "generation": SdnValue.String("gen-1"),
+            "entrypoints": SdnValue.Array([
+                SdnValue.String(keep_file),
+                SdnValue.String(owned_bin)
+            ])
+        }))
+        file_write(slot + "/active.sdn", active_sdn)
+        val uninstalled = uninstall_package_generation(root, "@safe/pkg", [], []).unwrap()
+        expect(uninstalled.status).to_equal("uninstalled")
+        expect(file_exists(keep_file)).to_equal(true)
+        expect(file_exists(owned_bin)).to_equal(false)
+
+        dir_remove_all(root)
+
+    it "rejects unsafe object suffixes and non-regular streaming digest targets":
+        val hex = "a".repeat(128)
+        val ref_v2 = PackageDigestRef(algo: "sha512", hex: hex)
+        expect(package_object_path_v2(ref_v2, "\\evil").is_err()).to_equal(true)
+        expect(package_object_path_v2(ref_v2, ".").is_err()).to_equal(true)
+        expect(package_object_path_v2(ref_v2, ".spk\n").is_err()).to_equal(true)
+        expect(package_object_path_v2(ref_v2, ".spk ").is_err()).to_equal(true)
+        expect(package_object_path_v2(ref_v2, ".spk").unwrap()).to_equal("objects/sha512/" + hex + ".spk")
+        expect(package_file_dual_digest_streaming("/tmp", 1024).is_err()).to_equal(true)
+
+    it "rejects traversal and reserved installer paths in SPK packing":
+        val root = secure_temp_dir("/tmp", "simple-spk-harden-").unwrap()
+        val host_file = root + "/data.bin"
+        file_write(host_file, "abc")
+        val bad_req = SpkPackRequest(
+            format: "library",
+            output: root + "/out.spk",
+            target: "",
+            stub_path: "",
+            settlement_path: "",
+            manifest_toml_path: "",
+            archive_path: "",
+            resource_specs: ["../escape=" + host_file],
+            closure_specs: [],
+            compress_resources: false,
+            simd_tier: "scalar",
+            standalone: false
+        )
+        expect(pack_spk_container(bad_req).is_err()).to_equal(true)
+        val stub_file = root + "/stub.bin"
+        file_write(stub_file, "stub")
+        val reserved_req = SpkPackRequest(
+            format: "installer",
+            output: root + "/inst.spk",
+            target: "",
+            stub_path: stub_file,
+            settlement_path: "",
+            manifest_toml_path: "",
+            archive_path: host_file,
+            resource_specs: ["installer/override=" + host_file],
+            closure_specs: [],
+            compress_resources: false,
+            simd_tier: "scalar",
+            standalone: true
+        )
+        expect(pack_spk_container(reserved_req).is_err()).to_equal(true)
+        dir_remove_all(root)
+
+    it "rejects integer overflow and malformed URLs/assets in downloads manifests":
+        expect(parse_downloads_manifest_v1(_manifest_with_byte_length("99999999999999999999999")).is_err()).to_equal(true)
+        val bad_asset_m = parse_downloads_manifest_v1(
+            _manifest_with_byte_length("100").replace("simple-sdk.tar.gz", "simple:sdk.tar.gz")
+        ).unwrap()
+        val q = SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk",
+            platform: "linux-x86_64", abi: "gnu", variant: "standard"
+        )
+        expect(select_qualified_download_row_v1(bad_asset_m, q).is_err()).to_equal(true)
+        val bad_url_m = parse_downloads_manifest_v1(
+            _manifest_with_byte_length("100").replace("https://example.com/simple-sdk.tar.gz", "https:///no-host/a.tar.gz")
+        ).unwrap()
+        expect(select_qualified_download_row_v1(bad_url_m, q).is_err()).to_equal(true)
+        expect(parse_downloads_index_v1(" ".repeat(4194305)).is_err()).to_equal(true)
+
+    it "prevents SDN injection in generated manifests and lockfiles and bounds input size":
+        val injected = generate_manifest("app\ndependencies:", "1.0.0", "desc \"quoted\"\nevil: 1", "a\\b", "MIT\nfoo: bar")
+        val parsed = parse_manifest(injected, true).unwrap()
+        expect(parsed.name).to_equal("app\ndependencies:")
+        expect(parsed.description).to_equal("desc \"quoted\"\nevil: 1")
+        expect(parsed.dependencies.len()).to_equal(0)
+        expect(parse_manifest("a".repeat(1048577)).is_err()).to_equal(true)
+        expect(parse_lock("a".repeat(4194305)).is_err()).to_equal(true)
+        val bad_lock = "version: 2\ninput_source: \"\"\npackages:\n    \"bad\\nname\":\n        version: 1.0.0\n        source: registry\n"
+        expect(parse_lock(bad_lock).is_err()).to_equal(true)
+
+    it "rejects Git transport helpers, leading dashes, and unsafe branch refs":
+        var failed: [text] = []
+        if not package_add_request("dep", "ext::sh -c id", "", "", "", false).is_err(): failed.push("add-ext-lower")
+        if not package_add_request("dep", "EXT::sh -c id", "", "", "", false).is_err(): failed.push("add-ext-upper")
+        if not package_add_request("dep", "fd::3", "", "", "", false).is_err(): failed.push("add-fd")
+        if not package_add_request("dep", "--upload-pack=evil", "", "", "", false).is_err(): failed.push("add-dash-url")
+        if not package_add_request("dep", "https://example.com/r.git", "-bad", "", "", false).is_err(): failed.push("add-dash-branch")
+        if not package_add_request("dep", "https://example.com/r.git", "", "-bad", "", false).is_err(): failed.push("add-dash-tag")
+
+        val ext_m = _git_manifest("ext::sh -c id", "main")
+        if not prepare_git_update_inputs(ext_m, _git_lock(ext_m, "ext::sh -c id"), ["dep"],
+            GitUpdateDevSelection.Exclude, GitUpdateMode.FollowBranches).is_err(): failed.push("upd-ext")
+        for bad_branch in ["-flag", "a..b", "refs//bad", "bad.lock", r"bad@{0}", "bad~1"]:
+            val url = "https://example.com/r.git"
+            val m = _git_manifest(url, bad_branch)
+            if not prepare_git_update_inputs(m, _git_lock(m, url), ["dep"],
+                GitUpdateDevSelection.Exclude, GitUpdateMode.FollowBranches).is_err(): failed.push("upd-branch-" + bad_branch)
+        expect(failed.join(",")).to_equal("")
+
+    it "removes tab-indented multi-line dependencies and nested tab-indented sections":
+        val root = secure_temp_dir("/tmp", "simple-pkg-remove-tabs-").unwrap()
+        val manifest_path = root + "/package.sdn"
+
+        val multi_manifest =
+            "name: consumer\n" +
+            "version: 1.0.0\n" +
+            "dependencies:\n" +
+            "\tfoo:\n" +
+            "\t\tgit: https://example.com/foo.git\n" +
+            "\t\tbranch: main\n" +
+            "\tbar: 2.0.0\n"
+        file_write(manifest_path, multi_manifest)
+        expect(do_remove(root, "foo", false)).to_equal(0)
+        val after_multi = file_read(manifest_path)
+        expect(after_multi.contains("foo:")).to_equal(false)
+        expect(after_multi.contains("git:")).to_equal(false)
+        expect(after_multi.contains("branch:")).to_equal(false)
+        expect(after_multi.contains("\tbar: 2.0.0")).to_equal(true)
+
+        val nested_manifest =
+            "project:\n" +
+            "\tname: nested-consumer\n" +
+            "\tdependencies:\n" +
+            "\t\tabcd: 1.0.0\n" +
+            "\t\tmulti:\n" +
+            "\t\t\tgit: https://example.com/multi.git\n" +
+            "\t\t\tbranch: main\n" +
+            "\t\tkeep: 2.0.0\n"
+        file_write(manifest_path, nested_manifest)
+        expect(do_remove(root, "abcd", false)).to_equal(0)
+        val after_nested = file_read(manifest_path)
+        expect(after_nested.contains("abcd:")).to_equal(false)
+        expect(after_nested.contains("\t\tkeep: 2.0.0")).to_equal(true)
+        expect(do_remove(root, "multi", false)).to_equal(0)
+        val after_nested_multi = file_read(manifest_path)
+        expect(after_nested_multi.contains("multi:")).to_equal(false)
+        expect(after_nested_multi.contains("git:")).to_equal(false)
+        expect(after_nested_multi.contains("branch:")).to_equal(false)
+        expect(after_nested_multi.contains("\t\tkeep: 2.0.0")).to_equal(true)
+
+        dir_remove_all(root)

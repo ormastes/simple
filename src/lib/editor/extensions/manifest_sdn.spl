@@ -16,7 +16,11 @@
 #                  view_containers: [{id, title, location, order}],
 #                  views: [{id, kind, container, provider}],
 #                  panels: [{id, kind, default_dock}],
-#                  status_items: [{id, priority}]
+#                  status_items: [{id, priority}],
+#                  viewports: [{id, title, document_kinds: [...], available,
+#                               disabled_reason, tool_palette, asset_palette,
+#                               outliner, inspector}], each slot being
+#                               {command, label, available, disabled_reason}
 #
 # All decode problems are collected into diagnostics (no first-error abort).
 # Legacy quote-style manifests (flat "name"/"version"/"main" JSON-ish files)
@@ -84,7 +88,7 @@ pub fn extension_manifest_decode(content: text) -> ExtensionManifestLoad:
     # Judge by the first content line so a leading `#` comment does not
     # bypass the route.
     val first_content = _manifest_first_content_line(content)
-    if first_content.starts_with("{") and not first_content.starts_with("{{"):
+    if first_content.starts_with("{") and not first_content.starts_with(r"{{"):
         return _extension_manifest_decode_legacy(content)
     match parse_with_spans_and_issues(content):
         case Ok(r):
@@ -202,6 +206,7 @@ fn _extension_manifest_decode_v1(root: SdnValue, spans: Dict<text, SdnSpan>, par
 
     # contributes section
     m.contributes_commands = _decode_commands(root, issues)
+    m.contributes_tools = _decode_tools(root, issues)
     m.contributes_languages = _decode_languages(root, issues)
     m.contributes_custom_editors = _decode_custom_editors(root, issues)
     m.contributes_keybindings = _decode_keybindings(root, issues)
@@ -214,6 +219,7 @@ fn _extension_manifest_decode_v1(root: SdnValue, spans: Dict<text, SdnSpan>, par
         m.contributes_panels = _decode_panels(root, issues)
         m.contributes_status_items = _decode_status_items(root, issues)
         m.contributes_a2ui_screens = _decode_a2ui_screens(root, m.contributes_views, issues)
+        m.contributes_viewports = _decode_viewports(root, m.contributes_commands, issues)
         m.authority_policy = _decode_authority_policy(root, issues)
     else:
         match root.get_path("authority_policy"):
@@ -253,6 +259,45 @@ fn _decode_commands(root: SdnValue, issues: SdnDecodeIssues) -> [ExtensionComman
                     else:
                         seen.push(id)
                         out.push(ExtensionCommand(id: id, title: if title == "" then id else: title, category: category, when: when_clause))
+                idx = idx + 1
+        case None:
+            pass_do_nothing
+    out
+
+fn _decode_tools(root: SdnValue, issues: SdnDecodeIssues) -> [ExtensionToolContribution]:
+    var out: [ExtensionToolContribution] = []
+    var seen: [text] = []
+    match sdn_get_array(root, "contributes.tools", issues):
+        case Some(items):
+            var idx = 0
+            for item in items:
+                val sub = SdnDecodeIssues.new()
+                val id = _req_text(item, "id", sub)
+                val name = _opt_text(item, "name", sub)
+                val ns = _opt_text(item, "namespace", sub)
+                val summary = _opt_text(item, "summary", sub)
+                val effect = _opt_text(item, "effect", sub)
+                val approval = _opt_text(item, "approval", sub)
+                val command_ref = _opt_text(item, "command_ref", sub)
+                val input_schema = _opt_text(item, "input_schema", sub)
+                val when_clause = _opt_text(item, "when", sub)
+                _merge_item_issues(issues, sub, "contributes.tools", idx)
+                if id != "":
+                    if _text_in(seen, id):
+                        issues.add("contributes.tools." + idx.to_text() + ".id", "duplicate tool id '" + id + "'")
+                    else:
+                        seen.push(id)
+                        out.push(ExtensionToolContribution(
+                            id: id,
+                            name: if name != "": name else: id,
+                            namespace: ns,
+                            summary: if summary != "": summary else: id,
+                            effect: if effect != "": effect else: "read_only",
+                            approval: approval,
+                            command_ref: if command_ref != "": command_ref else: id,
+                            input_schema_json: input_schema,
+                            when: when_clause
+                        ))
                 idx = idx + 1
         case None:
             pass_do_nothing
@@ -364,8 +409,8 @@ fn _text_in(items: [text], s: text) -> bool:
 # Every key under `contributes` must be a known section; v2-only sections are
 # an error unless the manifest declares the v2 schema.
 fn _check_contribution_sections(root: SdnValue, schema: text, issues: SdnDecodeIssues):
-    val v1_sections = ["commands", "languages", "custom_editors", "keybindings", "themes", "debug_adapters"]
-    val v2_sections = ["view_containers", "views", "panels", "status_items", "a2ui_screens"]
+    val v1_sections = ["commands", "tools", "languages", "custom_editors", "keybindings", "themes", "debug_adapters"]
+    val v2_sections = ["view_containers", "views", "panels", "status_items", "a2ui_screens", "viewports"]
     match sdn_get_dict(root, "contributes", issues):
         case Some(d):
             for key in d.keys():
@@ -528,6 +573,83 @@ fn _decode_a2ui_screens(root: SdnValue, views: [ExtensionView], issues: SdnDecod
             pass_do_nothing
     out
 
+fn _viewport_slot_names() -> [text]:
+    ["tool_palette", "asset_palette", "outliner", "inspector"]
+
+# Unknown fields are reported and skipped; the contribution still loads.
+fn _check_viewport_fields(v: SdnValue, known: [text], what: text, sub: SdnDecodeIssues):
+    if val Some(d) = v.as_dict():
+        for key in d.keys():
+            if not _text_in(known, key):
+                sub.add(key, "unknown " + what + " field '" + key + "'")
+
+# `available` defaults to true. A disabled contribution has to say why.
+fn _decode_availability(v: SdnValue, what: text, sub: SdnDecodeIssues) -> ExtensionAvailability:
+    val reason = _opt_text(v, "disabled_reason", sub)
+    val available = sdn_get_bool(v, "available", sub) ?? true
+    if available:
+        if reason != "":
+            sub.add("disabled_reason", "reason given but the " + what + " is available")
+        return ExtensionAvailability.Available
+    if reason == "":
+        sub.add("disabled_reason", "missing reason for a disabled " + what)
+        return ExtensionAvailability.Unavailable(reason: "unavailable")
+    ExtensionAvailability.Unavailable(reason: reason)
+
+fn _decode_viewport_slot(item: SdnValue, name: text, commands: [ExtensionCommand], issues: SdnDecodeIssues) -> ExtensionViewportSlot?:
+    match item.get_path(name):
+        case None: None
+        case Some(v):
+            val sub = SdnDecodeIssues.new()
+            _check_viewport_fields(v, ["command", "label", "available", "disabled_reason"], "viewport slot", sub)
+            val command = _req_text(v, "command", sub)
+            val label = _opt_text(v, "label", sub)
+            val availability = _decode_availability(v, "slot", sub)
+            var declared = false
+            for c in commands:
+                if c.id == command:
+                    declared = true
+            if command != "" and not declared:
+                sub.add("command", "viewport slot names undeclared command '" + command + "'")
+            _merge_section_issues(issues, sub, name)
+            if not declared:
+                return None
+            Some(ExtensionViewportSlot(command: command, label: if label == "" then command else: label, availability: availability))
+
+fn _decode_viewports(root: SdnValue, commands: [ExtensionCommand], issues: SdnDecodeIssues) -> [ExtensionViewport]:
+    var out: [ExtensionViewport] = []
+    var seen: [text] = []
+    match sdn_get_array(root, "contributes.viewports", issues):
+        case Some(items):
+            var idx = 0
+            for item in items:
+                val sub = SdnDecodeIssues.new()
+                _check_viewport_fields(item, ["id", "title", "document_kinds", "available", "disabled_reason"] + _viewport_slot_names(), "viewport", sub)
+                val id = _req_text(item, "id", sub)
+                val title = _opt_text(item, "title", sub)
+                var kinds: [text] = []
+                if val Some(declared_kinds) = sdn_require_text_array(item, "document_kinds", sub):
+                    kinds = declared_kinds
+                    if kinds.len() == 0:
+                        sub.add("document_kinds", "a viewport accepts at least one document kind")
+                val availability = _decode_availability(item, "viewport", sub)
+                val tool_palette = _decode_viewport_slot(item, "tool_palette", commands, sub)
+                val asset_palette = _decode_viewport_slot(item, "asset_palette", commands, sub)
+                val outliner = _decode_viewport_slot(item, "outliner", commands, sub)
+                val inspector = _decode_viewport_slot(item, "inspector", commands, sub)
+                if _text_in(seen, id):
+                    sub.add("id", "duplicate viewport id '" + id + "'")
+                elif id != "" and kinds.len() > 0:
+                    seen.push(id)
+                    out.push(ExtensionViewport(id: id, title: if title == "" then id else: title, document_kinds: kinds,
+                        availability: availability, tool_palette: tool_palette, asset_palette: asset_palette,
+                        outliner: outliner, inspector: inspector))
+                _merge_item_issues(issues, sub, "contributes.viewports", idx)
+                idx = idx + 1
+        case None:
+            pass_do_nothing
+    out
+
 fn _decode_authority_policy(root: SdnValue, issues: SdnDecodeIssues) -> ExtensionAuthorityPolicyRef:
     match sdn_get_dict(root, "authority_policy", issues):
         case Some(_):
@@ -579,9 +701,9 @@ fn _locate_with_parents(issues: SdnDecodeIssues, spans: Dict<text, SdnSpan>) -> 
     out
 
 fn _last_dot(path: text) -> i64:
-    var i = path.len() - 1
+    var i = path.byte_len() - 1
     while i >= 0:
-        if path.char_at(i) == ".":
+        if path.substring(i, i + 1) == ".":
             return i
         i = i - 1
     -1

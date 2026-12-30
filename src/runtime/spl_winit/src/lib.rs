@@ -39,7 +39,7 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::pump_events::EventLoopExtPumpEvents;
-use winit::window::{Fullscreen, ResizeDirection, Window, WindowId};
+use winit::window::{Fullscreen, ImePurpose, ResizeDirection, Window, WindowId};
 
 // ---- Event type constants (must match the seed's winit_sffi/mod.rs) ---------
 const EVENT_WINDOW_RESIZED: i64 = 1;
@@ -55,6 +55,10 @@ const EVENT_IME_PREEDIT: i64 = 12;
 const EVENT_MOUSE_BUTTON: i64 = 20;
 const EVENT_MOUSE_MOVED: i64 = 21;
 const EVENT_MOUSE_WHEEL: i64 = 22;
+const EVENT_INPUT_OVERFLOW: i64 = 23;
+const MAX_PENDING_EVENTS: usize = 1024;
+const MAX_LEASED_EVENTS: usize = 4096;
+const MAX_EVENT_TEXT_BYTES: usize = 4096;
 
 // ---- Native surface kind constants -----------------------------------------
 const SURFACE_KIND_XLIB: i64 = 1;
@@ -67,6 +71,12 @@ const MOD_SHIFT: i64 = 1;
 const MOD_CTRL: i64 = 2;
 const MOD_ALT: i64 = 4;
 const MOD_META: i64 = 8;
+
+fn keyboard_modifiers_allow_text(modifiers: i64) -> bool {
+    // Meta and unambiguous Ctrl chords are shortcuts. Alt can select a
+    // printable layout level, including Ctrl+Alt representations of AltGr.
+    (modifiers & MOD_META) == 0 && ((modifiers & MOD_CTRL) == 0 || (modifiers & MOD_ALT) != 0)
+}
 
 fn modifiers_bitmask(state: ModifiersState) -> i64 {
     let mut mask: i64 = 0;
@@ -83,6 +93,19 @@ fn modifiers_bitmask(state: ModifiersState) -> i64 {
         mask |= MOD_META;
     }
     mask
+}
+
+/// Unit of a stored wheel delta, read by `rt_winit_event_wheel_unit`. Must match
+/// HOST_WHEEL_UNIT_LINE / HOST_WHEEL_UNIT_PIXEL in `common.ui.host_input_event`,
+/// which owns the single line->pixel conversion (`host_wheel_scroll_px`).
+const WHEEL_UNIT_LINE: i64 = 0;
+const WHEEL_UNIT_PIXEL: i64 = 1;
+
+fn wheel_delta_unit(delta: &MouseScrollDelta) -> i64 {
+    match delta {
+        MouseScrollDelta::LineDelta(..) => WHEEL_UNIT_LINE,
+        MouseScrollDelta::PixelDelta(_) => WHEEL_UNIT_PIXEL,
+    }
 }
 
 /// Extract winit scroll deltas preserving winit's raw transport sign (`+up`).
@@ -119,6 +142,9 @@ enum StoredEvent {
         y: i64,
     },
     Close {
+        window_id: i64,
+    },
+    InputOverflow {
         window_id: i64,
     },
     Focused {
@@ -169,6 +195,7 @@ enum StoredEvent {
         window_id: i64,
         x: f64,
         y: f64,
+        unit: i64,
         modifiers: i64,
     },
 }
@@ -179,6 +206,7 @@ impl StoredEvent {
             StoredEvent::Resized { .. } => EVENT_WINDOW_RESIZED,
             StoredEvent::Moved { .. } => EVENT_WINDOW_MOVED,
             StoredEvent::Close { .. } => EVENT_WINDOW_CLOSE_REQUESTED,
+            StoredEvent::InputOverflow { .. } => EVENT_INPUT_OVERFLOW,
             StoredEvent::Focused { focused: true, .. } => EVENT_WINDOW_FOCUSED,
             StoredEvent::Focused { focused: false, .. } => EVENT_WINDOW_UNFOCUSED,
             StoredEvent::ScaleFactor { .. } => EVENT_WINDOW_SCALE_FACTOR_CHANGED,
@@ -196,6 +224,7 @@ impl StoredEvent {
             StoredEvent::Resized { window_id, .. }
             | StoredEvent::Moved { window_id, .. }
             | StoredEvent::Close { window_id }
+            | StoredEvent::InputOverflow { window_id }
             | StoredEvent::Focused { window_id, .. }
             | StoredEvent::ScaleFactor { window_id, .. }
             | StoredEvent::RedrawRequested { window_id }
@@ -258,6 +287,7 @@ fn commit_staged_rect(
     staging: &[u32],
     staging_w: u32,
     staging_h: u32,
+    argb: bool,
     sx0: usize,
     sy0: usize,
     sx1: usize,
@@ -273,8 +303,8 @@ fn commit_staged_rect(
         return;
     }
     if committed.len() != want || *committed_w != staging_w || *committed_h != staging_h {
-        committed.clear();
-        committed.extend_from_slice(staging);
+        committed.resize(want, 0);
+        copy_staged_row(committed, staging, argb);
         *committed_w = staging_w;
         *committed_h = staging_h;
         return;
@@ -288,16 +318,22 @@ fn commit_staged_rect(
         return;
     }
     if x0 == 0 && y0 == 0 && x1 == stride && y1 == staging_h as usize {
-        committed.copy_from_slice(staging);
+        copy_staged_row(committed, staging, argb);
         return;
     }
     for row in y0..y1 {
         let off = row * stride;
-        committed[off + x0..off + x1].copy_from_slice(&staging[off + x0..off + x1]);
+        copy_staged_row(
+            &mut committed[off + x0..off + x1],
+            &staging[off + x0..off + x1],
+            argb,
+        );
     }
 }
 
 struct WindowSlot {
+    #[cfg(target_os = "linux")]
+    clipboard: Option<clipboard::Read>,
     window: Arc<Window>,
     /// Lazily initialized only when a CPU softbuffer present path is invoked,
     /// so DirectX HWND swapchain windows allocate zero redundant softbuffers.
@@ -312,9 +348,660 @@ struct WindowSlot {
     staging_w: u32,
     staging_h: u32,
     dirty_rect: Option<(u32, u32, u32, u32)>,
+    /// Bounded history of recent successfully presented damage rectangles (newest
+    /// at back) used to repair aged softbuffer swapchain buffers (`Buffer::age()`).
+    damage_history: VecDeque<(u32, u32, u32, u32)>,
+    last_scale_factor_milli: i64,
     committed: Vec<u32>,
     committed_w: u32,
     committed_h: u32,
+    frame_mode: FrameMode,
+    chrome_hit_map: ChromeHitMap,
+}
+
+const MAX_DAMAGE_HISTORY: usize = 8;
+
+/// Compute the required repair rectangle for a softbuffer back-buffer of age `buffer_age`.
+///
+/// Per softbuffer semantics:
+/// - `age == 0` (fresh/unknown buffer) or `age - 1 > history.len()`: repair full surface.
+/// - `age >= 1`: union `current_dirty` with the `age - 1` most recent successful damage rects.
+fn compute_buffer_age_repair_rect(
+    current_dirty: (u32, u32, u32, u32),
+    buffer_age: u8,
+    history: &VecDeque<(u32, u32, u32, u32)>,
+    full_w: u32,
+    full_h: u32,
+) -> (u32, u32, u32, u32) {
+    if full_w == 0 || full_h == 0 {
+        return (0, 0, 0, 0);
+    }
+    if buffer_age == 0 {
+        return (0, 0, full_w, full_h);
+    }
+    let prior_needed = (buffer_age as usize).saturating_sub(1);
+    if prior_needed > history.len() {
+        return (0, 0, full_w, full_h);
+    }
+    let (mut rx0, mut ry0, mut rx1, mut ry1) = current_dirty;
+    for &(hx0, hy0, hx1, hy1) in history.iter().rev().take(prior_needed) {
+        rx0 = rx0.min(hx0);
+        ry0 = ry0.min(hy0);
+        rx1 = rx1.max(hx1);
+        ry1 = ry1.max(hy1);
+    }
+    (rx0.min(full_w), ry0.min(full_h), rx1.min(full_w), ry1.min(full_h))
+}
+
+fn csd_enabled_from_value(val: Option<&str>) -> bool {
+    match val {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+        }
+        // Unset resolves to `auto` -> default native host frame ownership.
+        None => false,
+    }
+}
+
+// ============================================================================
+// UI-04 Cross-Platform Frame Adapter, Capabilities & ChromeHitMap Contract
+// ============================================================================
+
+pub const FRAME_CAP_API_VERSION: u32 = 1;
+pub const FRAME_CAP_FLAG_INTEGRATED_TITLEBAR: i32 = 1 << 0;
+pub const FRAME_CAP_FLAG_NATIVE_DRAG: i32 = 1 << 1;
+pub const FRAME_CAP_FLAG_NATIVE_RESIZE: i32 = 1 << 2;
+pub const FRAME_CAP_FLAG_REQUIRES_CSD: i32 = 1 << 3;
+pub const FRAME_CAP_FLAG_XDG_DECORATION: i32 = 1 << 4;
+pub const FRAME_CAP_FLAG_EWMH_MOVERESIZE: i32 = 1 << 5;
+const MAX_CHROME_HIT_RECTS: usize = 512;
+
+/// Outer window frame ownership mode (Section 6 of Simple UI cross-platform plan).
+#[repr(i64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameMode {
+    #[default]
+    Auto = 0,
+    Native = 1,
+    Integrated = 2,
+    Client = 3,
+    None = 4,
+}
+
+impl FrameMode {
+    pub fn from_code(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Native),
+            2 => Some(Self::Integrated),
+            3 => Some(Self::Client),
+            4 => Some(Self::None),
+            _ => Option::None,
+        }
+    }
+
+    pub fn to_code(self) -> i64 {
+        self as i64
+    }
+}
+
+/// Host-reported frame capabilities, mandatory exclusions, and confirmed frame mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostFrameCapabilities {
+    pub api_version: u32,
+    pub surface_kind: i64,
+    pub supports_integrated_titlebar: bool,
+    pub supports_native_drag: bool,
+    pub supports_native_resize: bool,
+    pub supports_xdg_decoration: bool,
+    pub supports_ewmh_moveresize: bool,
+    pub requires_client_decorations: bool,
+    pub confirmed_frame_mode: FrameMode,
+    pub left_reserved_px: u32,
+    pub right_reserved_px: u32,
+    pub top_reserved_px: u32,
+}
+
+impl HostFrameCapabilities {
+    pub fn flags_bitmask(&self) -> i32 {
+        let mut flags = 0_i32;
+        if self.supports_integrated_titlebar {
+            flags |= FRAME_CAP_FLAG_INTEGRATED_TITLEBAR;
+        }
+        if self.supports_native_drag {
+            flags |= FRAME_CAP_FLAG_NATIVE_DRAG;
+        }
+        if self.supports_native_resize {
+            flags |= FRAME_CAP_FLAG_NATIVE_RESIZE;
+        }
+        if self.requires_client_decorations {
+            flags |= FRAME_CAP_FLAG_REQUIRES_CSD;
+        }
+        if self.supports_xdg_decoration {
+            flags |= FRAME_CAP_FLAG_XDG_DECORATION;
+        }
+        if self.supports_ewmh_moveresize {
+            flags |= FRAME_CAP_FLAG_EWMH_MOVERESIZE;
+        }
+        flags
+    }
+}
+
+/// Resolve outer window `FrameMode` deterministically:
+/// - Explicit `Native`, `Client`, `None` are honored directly.
+/// - Explicit `Integrated` falls back cleanly to `Native` when the host does not support
+///   an integrated titlebar extension area.
+/// - `Auto` honors legacy `SIMPLE_GUI_CSD=0` (`Native`) and `=1` (`Client`), else uses
+///   `Client` only when a Wayland compositor requires client decorations, `Integrated`
+///   when header controls exist on a qualified host (macOS/Win32), or `Native` by default.
+pub fn resolve_frame_mode(
+    requested: FrameMode,
+    has_header_controls: bool,
+    supports_integrated: bool,
+    requires_client_decorations: bool,
+    env_csd: Option<&str>,
+) -> FrameMode {
+    match requested {
+        FrameMode::Native => FrameMode::Native,
+        FrameMode::Client => FrameMode::Client,
+        FrameMode::None => FrameMode::None,
+        FrameMode::Integrated => {
+            if supports_integrated {
+                FrameMode::Integrated
+            } else {
+                FrameMode::Native
+            }
+        }
+        FrameMode::Auto => {
+            if let Some(raw) = env_csd {
+                let norm = raw.trim();
+                if norm == "0"
+                    || norm.eq_ignore_ascii_case("false")
+                    || norm.eq_ignore_ascii_case("off")
+                {
+                    return FrameMode::Native;
+                }
+                if norm == "1"
+                    || norm.eq_ignore_ascii_case("true")
+                    || norm.eq_ignore_ascii_case("on")
+                {
+                    return FrameMode::Client;
+                }
+            }
+            if requires_client_decorations {
+                FrameMode::Client
+            } else if has_header_controls && supports_integrated {
+                FrameMode::Integrated
+            } else {
+                FrameMode::Native
+            }
+        }
+    }
+}
+
+/// Compute `HostFrameCapabilities` for a native surface kind and host state.
+pub fn query_surface_frame_capabilities(
+    surface_kind: i64,
+    requested: FrameMode,
+    has_header_controls: bool,
+    wayland_xdg_decoration: bool,
+    wayland_server_decorated: bool,
+    env_csd: Option<&str>,
+    scale_factor: f64,
+    macos_traffic_light_px: Option<u32>,
+) -> HostFrameCapabilities {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let is_macos = surface_kind == SURFACE_KIND_APPKIT;
+    let is_win32 = surface_kind == SURFACE_KIND_WIN32;
+    let is_wayland = surface_kind == SURFACE_KIND_WAYLAND;
+    let is_x11 = surface_kind == SURFACE_KIND_XLIB;
+
+    let supports_integrated = is_macos || is_win32;
+    let supports_xdg_decoration = is_wayland && wayland_xdg_decoration;
+    let supports_ewmh_moveresize = is_x11;
+    let requires_csd = is_wayland && !wayland_server_decorated;
+    let confirmed = resolve_frame_mode(
+        requested,
+        has_header_controls,
+        supports_integrated,
+        requires_csd,
+        env_csd,
+    );
+
+    let host_owns_buttons = matches!(confirmed, FrameMode::Native | FrameMode::Integrated);
+    let left_reserved_px = if is_macos && host_owns_buttons {
+        macos_traffic_light_px.unwrap_or_else(|| (80.0 * scale).round() as u32)
+    } else {
+        0
+    };
+    let right_reserved_px = if is_win32 && host_owns_buttons {
+        (138.0 * scale).round() as u32
+    } else {
+        0
+    };
+
+    HostFrameCapabilities {
+        api_version: FRAME_CAP_API_VERSION,
+        surface_kind,
+        supports_integrated_titlebar: supports_integrated,
+        supports_native_drag: is_macos || is_win32 || is_wayland || is_x11,
+        supports_native_resize: is_macos || is_win32 || is_wayland || is_x11,
+        supports_xdg_decoration,
+        supports_ewmh_moveresize,
+        requires_client_decorations: requires_csd,
+        confirmed_frame_mode: confirmed,
+        left_reserved_px,
+        right_reserved_px,
+        top_reserved_px: 0,
+    }
+}
+
+/// Canonical hit-routing zones shared across Pure-Simple chrome, Win32 `WM_NCHITTEST`,
+/// Wayland `xdg_toplevel` move/resize, X11 EWMH `_NET_WM_MOVERESIZE`, and macOS titlebars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleBarHitZone {
+    Client,
+    Caption,
+    Close,
+    Minimize,
+    Maximize,
+    ResizeEdge(u8),
+    InteractiveWidget,
+}
+
+impl TitleBarHitZone {
+    pub fn from_wire_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Client),
+            1 => Some(Self::Caption),
+            2 => Some(Self::Close),
+            3 => Some(Self::Minimize),
+            4 => Some(Self::Maximize),
+            5 => Some(Self::InteractiveWidget),
+            101..=108 => Some(Self::ResizeEdge((code - 100) as u8)),
+            _ => Option::None,
+        }
+    }
+
+    pub fn to_wire_code(self) -> i64 {
+        match self {
+            Self::Client => 0,
+            Self::Caption => 1,
+            Self::Close => 2,
+            Self::Minimize => 3,
+            Self::Maximize => 4,
+            Self::InteractiveWidget => 5,
+            Self::ResizeEdge(dir) => 100 + i64::from(dir),
+        }
+    }
+}
+
+/// Half-open `[x, x + width) x [y, y + height)` rectangle in window surface pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChromeHitRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl ChromeHitRect {
+    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self { x, y, width, height }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width <= 0 || self.height <= 0
+    }
+
+    pub fn right(&self) -> i64 {
+        i64::from(self.x) + i64::from(self.width)
+    }
+
+    pub fn bottom(&self) -> i64 {
+        i64::from(self.y) + i64::from(self.height)
+    }
+
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let px64 = i64::from(px);
+        let py64 = i64::from(py);
+        px64 >= i64::from(self.x)
+            && px64 < self.right()
+            && py64 >= i64::from(self.y)
+            && py64 < self.bottom()
+    }
+
+    pub fn intersects(&self, other: &Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        i64::from(self.x) < other.right()
+            && i64::from(other.x) < self.right()
+            && i64::from(self.y) < other.bottom()
+            && i64::from(other.y) < self.bottom()
+    }
+
+    /// Exact 2D half-open subtraction `self \ blocker` producing up to 4 disjoint rects.
+    pub fn subtract(&self, blocker: &Self) -> Vec<Self> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        if !self.intersects(blocker) {
+            return vec![*self];
+        }
+        let ax0 = i64::from(self.x);
+        let ay0 = i64::from(self.y);
+        let ax1 = self.right();
+        let ay1 = self.bottom();
+
+        let ix0 = ax0.max(i64::from(blocker.x));
+        let iy0 = ay0.max(i64::from(blocker.y));
+        let ix1 = ax1.min(blocker.right());
+        let iy1 = ay1.min(blocker.bottom());
+
+        let mut pieces = Vec::with_capacity(4);
+        // Top band above intersection
+        if iy0 > ay0 {
+            pieces.push(Self::new(
+                ax0 as i32,
+                ay0 as i32,
+                (ax1 - ax0) as i32,
+                (iy0 - ay0) as i32,
+            ));
+        }
+        // Bottom band below intersection
+        if iy1 < ay1 {
+            pieces.push(Self::new(
+                ax0 as i32,
+                iy1 as i32,
+                (ax1 - ax0) as i32,
+                (ay1 - iy1) as i32,
+            ));
+        }
+        // Middle-left band
+        if ix0 > ax0 && iy1 > iy0 {
+            pieces.push(Self::new(
+                ax0 as i32,
+                iy0 as i32,
+                (ix0 - ax0) as i32,
+                (iy1 - iy0) as i32,
+            ));
+        }
+        // Middle-right band
+        if ix1 < ax1 && iy1 > iy0 {
+            pieces.push(Self::new(
+                ix1 as i32,
+                iy0 as i32,
+                (ax1 - ix1) as i32,
+                (iy1 - iy0) as i32,
+            ));
+        }
+        pieces
+    }
+}
+
+/// Authoritative title-bar & resize hit-map for a window frame revision.
+///
+/// Precedence order is strictly deterministic:
+///   1. Reserved host / client caption buttons (`Close`, `Minimize`, `Maximize`)
+///   2. Interactive (and disabled-but-visible) header widgets (`InteractiveWidget`)
+///   3. Resize edges (`ResizeEdge(1..=8)`)
+///   4. Sanitized blank drag caption rectangles (`Caption`)
+///   5. Client content area (`Client`)
+///
+/// Construction carves every caption button, interactive widget, and resize edge
+/// out of `drag_caption_rects` so interactive widgets and drag caption have ZERO overlap.
+#[derive(Debug, Clone, Default)]
+pub struct ChromeHitMap {
+    pub revision: i64,
+    pub frame_mode: FrameMode,
+    pub caption_buttons: Vec<(TitleBarHitZone, ChromeHitRect)>,
+    pub interactive_widgets: Vec<ChromeHitRect>,
+    pub resize_edges: Vec<(u8, ChromeHitRect)>,
+    pub drag_caption_rects: Vec<ChromeHitRect>,
+}
+
+impl ChromeHitMap {
+    pub fn from_entries(
+        revision: i64,
+        frame_mode: FrameMode,
+        entries: &[(TitleBarHitZone, ChromeHitRect)],
+    ) -> Self {
+        let mut caption_buttons = Vec::new();
+        let mut interactive_widgets = Vec::new();
+        let mut resize_edges = Vec::new();
+        let mut raw_drag_rects = Vec::new();
+
+        for &(zone, rect) in entries {
+            if rect.is_empty() {
+                continue;
+            }
+            match zone {
+                TitleBarHitZone::Close
+                | TitleBarHitZone::Minimize
+                | TitleBarHitZone::Maximize => caption_buttons.push((zone, rect)),
+                TitleBarHitZone::InteractiveWidget => interactive_widgets.push(rect),
+                TitleBarHitZone::ResizeEdge(dir) if (1..=8).contains(&dir) => {
+                    resize_edges.push((dir, rect));
+                }
+                TitleBarHitZone::Caption => raw_drag_rects.push(rect),
+                TitleBarHitZone::Client | TitleBarHitZone::ResizeEdge(_) => {}
+            }
+        }
+
+        // Subtract every non-drag blocker from drag_caption_rects so ZERO overlap can exist.
+        let mut blockers = Vec::with_capacity(
+            caption_buttons.len() + interactive_widgets.len() + resize_edges.len(),
+        );
+        for &(_, r) in &caption_buttons {
+            blockers.push(r);
+        }
+        blockers.extend_from_slice(&interactive_widgets);
+        for &(_, r) in &resize_edges {
+            blockers.push(r);
+        }
+
+        let mut sanitized_drag = raw_drag_rects;
+        for blocker in &blockers {
+            let mut next = Vec::with_capacity(sanitized_drag.len());
+            for drag_r in &sanitized_drag {
+                next.extend(drag_r.subtract(blocker));
+            }
+            sanitized_drag = next;
+        }
+
+        Self {
+            revision,
+            frame_mode,
+            caption_buttons,
+            interactive_widgets,
+            resize_edges,
+            drag_caption_rects: sanitized_drag,
+        }
+    }
+
+    pub fn hit_test(&self, px: i32, py: i32) -> TitleBarHitZone {
+        for &(zone, rect) in &self.caption_buttons {
+            if rect.contains(px, py) {
+                return zone;
+            }
+        }
+        for rect in &self.interactive_widgets {
+            if rect.contains(px, py) {
+                return TitleBarHitZone::InteractiveWidget;
+            }
+        }
+        for &(dir, rect) in &self.resize_edges {
+            if rect.contains(px, py) {
+                return TitleBarHitZone::ResizeEdge(dir);
+            }
+        }
+        for rect in &self.drag_caption_rects {
+            if rect.contains(px, py) {
+                return TitleBarHitZone::Caption;
+            }
+        }
+        TitleBarHitZone::Client
+    }
+
+    /// Verify invariant: zero intersection between `drag_caption_rects` and any
+    /// interactive widget, caption button, or resize edge.
+    pub fn verify_zero_overlap(&self) -> bool {
+        for drag in &self.drag_caption_rects {
+            for (_, btn) in &self.caption_buttons {
+                if drag.intersects(btn) {
+                    return false;
+                }
+            }
+            for widget in &self.interactive_widgets {
+                if drag.intersects(widget) {
+                    return false;
+                }
+            }
+            for (_, edge) in &self.resize_edges {
+                if drag.intersects(edge) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+// ---- Win32 WM_NCHITTEST / DwmDefWindowProc hit-zone adapter -----------------
+pub const WIN32_HTCLIENT: i32 = 1;
+pub const WIN32_HTCAPTION: i32 = 2;
+pub const WIN32_HTMINBUTTON: i32 = 8;
+pub const WIN32_HTMAXBUTTON: i32 = 9;
+pub const WIN32_HTLEFT: i32 = 10;
+pub const WIN32_HTRIGHT: i32 = 11;
+pub const WIN32_HTTOP: i32 = 12;
+pub const WIN32_HTTOPLEFT: i32 = 13;
+pub const WIN32_HTTOPRIGHT: i32 = 14;
+pub const WIN32_HTBOTTOM: i32 = 15;
+pub const WIN32_HTBOTTOMLEFT: i32 = 16;
+pub const WIN32_HTBOTTOMRIGHT: i32 = 17;
+pub const WIN32_HTCLOSE: i32 = 20;
+
+pub fn win32_nchittest_from_zone(zone: TitleBarHitZone) -> i32 {
+    match zone {
+        TitleBarHitZone::Client | TitleBarHitZone::InteractiveWidget => WIN32_HTCLIENT,
+        TitleBarHitZone::Caption => WIN32_HTCAPTION,
+        TitleBarHitZone::Minimize => WIN32_HTMINBUTTON,
+        TitleBarHitZone::Maximize => WIN32_HTMAXBUTTON,
+        TitleBarHitZone::Close => WIN32_HTCLOSE,
+        TitleBarHitZone::ResizeEdge(1) => WIN32_HTTOP,
+        TitleBarHitZone::ResizeEdge(2) => WIN32_HTBOTTOM,
+        TitleBarHitZone::ResizeEdge(3) => WIN32_HTRIGHT,
+        TitleBarHitZone::ResizeEdge(4) => WIN32_HTLEFT,
+        TitleBarHitZone::ResizeEdge(5) => WIN32_HTTOPRIGHT,
+        TitleBarHitZone::ResizeEdge(6) => WIN32_HTTOPLEFT,
+        TitleBarHitZone::ResizeEdge(7) => WIN32_HTBOTTOMRIGHT,
+        TitleBarHitZone::ResizeEdge(8) => WIN32_HTBOTTOMLEFT,
+        TitleBarHitZone::ResizeEdge(_) => WIN32_HTCLIENT,
+    }
+}
+
+/// Resolve a Win32 `WM_NCHITTEST` query: `DwmDefWindowProc` hits (native caption
+/// buttons / Snap layout hover) win first; remaining points consult `ChromeHitMap`
+/// so interactive header widgets receive `HTCLIENT` rather than `HTCAPTION`.
+pub fn resolve_win32_nchittest(
+    dwm_def_window_proc_ht: Option<i32>,
+    hit_map: &ChromeHitMap,
+    local_x: i32,
+    local_y: i32,
+) -> i32 {
+    if let Some(ht) = dwm_def_window_proc_ht {
+        if ht != 0 {
+            return ht;
+        }
+    }
+    win32_nchittest_from_zone(hit_map.hit_test(local_x, local_y))
+}
+
+// ---- Wayland xdg-decoration & X11 EWMH move/resize adapter intents ---------
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaylandDecorationIntent {
+    ServerSide,
+    ClientSide,
+}
+
+pub fn negotiate_wayland_decoration(
+    requested: FrameMode,
+    compositor_supports_ssd: bool,
+    env_csd: Option<&str>,
+) -> WaylandDecorationIntent {
+    let resolved = resolve_frame_mode(
+        requested,
+        false,
+        false,
+        !compositor_supports_ssd,
+        env_csd,
+    );
+    match resolved {
+        FrameMode::Client | FrameMode::None => WaylandDecorationIntent::ClientSide,
+        FrameMode::Native | FrameMode::Integrated | FrameMode::Auto => {
+            if compositor_supports_ssd {
+                WaylandDecorationIntent::ServerSide
+            } else {
+                WaylandDecorationIntent::ClientSide
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMoveResizeIntent {
+    None,
+    InteractiveMove,
+    InteractiveResize(ResizeDirection),
+}
+
+pub fn host_move_resize_intent_for_zone(zone: TitleBarHitZone) -> HostMoveResizeIntent {
+    match zone {
+        TitleBarHitZone::Caption => HostMoveResizeIntent::InteractiveMove,
+        TitleBarHitZone::ResizeEdge(code) => match resize_direction_from_code(i64::from(code)) {
+            Some(dir) => HostMoveResizeIntent::InteractiveResize(dir),
+            Option::None => HostMoveResizeIntent::None,
+        },
+        _ => HostMoveResizeIntent::None,
+    }
+}
+
+/// X11 EWMH `_NET_WM_MOVERESIZE` direction constants (freedesktop wm-spec 1.5).
+pub const X11_EWMH_MOVERESIZE_SIZE_TOPLEFT: u32 = 0;
+pub const X11_EWMH_MOVERESIZE_SIZE_TOP: u32 = 1;
+pub const X11_EWMH_MOVERESIZE_SIZE_TOPRIGHT: u32 = 2;
+pub const X11_EWMH_MOVERESIZE_SIZE_RIGHT: u32 = 3;
+pub const X11_EWMH_MOVERESIZE_SIZE_BOTTOMRIGHT: u32 = 4;
+pub const X11_EWMH_MOVERESIZE_SIZE_BOTTOM: u32 = 5;
+pub const X11_EWMH_MOVERESIZE_SIZE_BOTTOMLEFT: u32 = 6;
+pub const X11_EWMH_MOVERESIZE_SIZE_LEFT: u32 = 7;
+pub const X11_EWMH_MOVERESIZE_MOVE: u32 = 8;
+
+pub fn x11_ewmh_moveresize_direction(zone: TitleBarHitZone) -> Option<u32> {
+    match zone {
+        TitleBarHitZone::Caption => Some(X11_EWMH_MOVERESIZE_MOVE),
+        TitleBarHitZone::ResizeEdge(1) => Some(X11_EWMH_MOVERESIZE_SIZE_TOP),
+        TitleBarHitZone::ResizeEdge(2) => Some(X11_EWMH_MOVERESIZE_SIZE_BOTTOM),
+        TitleBarHitZone::ResizeEdge(3) => Some(X11_EWMH_MOVERESIZE_SIZE_RIGHT),
+        TitleBarHitZone::ResizeEdge(4) => Some(X11_EWMH_MOVERESIZE_SIZE_LEFT),
+        TitleBarHitZone::ResizeEdge(5) => Some(X11_EWMH_MOVERESIZE_SIZE_TOPRIGHT),
+        TitleBarHitZone::ResizeEdge(6) => Some(X11_EWMH_MOVERESIZE_SIZE_TOPLEFT),
+        TitleBarHitZone::ResizeEdge(7) => Some(X11_EWMH_MOVERESIZE_SIZE_BOTTOMRIGHT),
+        TitleBarHitZone::ResizeEdge(8) => Some(X11_EWMH_MOVERESIZE_SIZE_BOTTOMLEFT),
+        _ => Option::None,
+    }
 }
 
 impl WindowSlot {
@@ -328,7 +1015,7 @@ impl WindowSlot {
         });
     }
 
-    fn record_committed_rect(&mut self, sx0: usize, sy0: usize, sx1: usize, sy1: usize) {
+    fn record_committed_rect(&mut self, argb: bool, sx0: usize, sy0: usize, sx1: usize, sy1: usize) {
         commit_staged_rect(
             &mut self.committed,
             &mut self.committed_w,
@@ -336,6 +1023,7 @@ impl WindowSlot {
             &self.staging,
             self.staging_w,
             self.staging_h,
+            argb,
             sx0,
             sy0,
             sx1,
@@ -430,20 +1118,25 @@ struct CreateReq {
 }
 
 #[derive(Default)]
+struct WindowInputState {
+    last_cursor: (f64, f64),
+    pressed_buttons: HashSet<i64>,
+    hover_continues: bool,
+}
+
+#[derive(Default)]
 struct Inner {
     windows: HashMap<i64, WindowSlot>,
     id_map: HashMap<WindowId, i64>,
-    pending_events: VecDeque<i64>,
+    pending_events: VecDeque<StoredEvent>,
+    window_input: HashMap<i64, WindowInputState>,
+    overflow_pending: HashSet<i64>,
+    close_pending: HashSet<i64>,
     stored_events: HashMap<i64, StoredEvent>,
     next_event_id: i64,
     create_requests: Vec<CreateReq>,
     create_results: HashMap<i64, i64>,
     activated: bool,
-    /// Last CursorMoved position. winit's MouseInput/MouseWheel records carry
-    /// no pointer coordinates, so button/wheel stored events are stamped with
-    /// this instead of (0, 0) -- otherwise every click hit-tests at the
-    /// top-left corner of the window.
-    last_cursor: (f64, f64),
 }
 
 struct PumpState {
@@ -471,13 +1164,8 @@ thread_local! {
 
 fn csd_enabled_from_env() -> bool {
     match std::env::var("SIMPLE_GUI_CSD") {
-        Ok(val) => {
-            let trimmed = val.trim();
-            !(trimmed == "0"
-                || trimmed.eq_ignore_ascii_case("false")
-                || trimmed.eq_ignore_ascii_case("off"))
-        }
-        Err(_) => true,
+        Ok(val) => csd_enabled_from_value(Some(val.as_str())),
+        Err(_) => csd_enabled_from_value(None),
     }
 }
 
@@ -495,6 +1183,15 @@ fn resize_direction_from_code(dir_code: i64) -> Option<ResizeDirection> {
     }
 }
 
+fn ime_purpose_from_code(purpose: i64) -> Option<ImePurpose> {
+    match purpose {
+        0 => Some(ImePurpose::Normal),
+        1 => Some(ImePurpose::Password),
+        2 => Some(ImePurpose::Terminal),
+        _ => None,
+    }
+}
+
 fn unpack_i32_pair(packed: i64) -> (i64, i64) {
     let hi = ((packed >> 32) as i32) as i64;
     let lo = ((packed & 0xFFFF_FFFF) as i32) as i64;
@@ -503,12 +1200,95 @@ fn unpack_i32_pair(packed: i64) -> (i64, i64) {
 
 impl Inner {
     fn store_event(&mut self, ev: StoredEvent) {
-        let id = next_native_id();
-        if id == 0 {
+        self.push_event(ev, false);
+    }
+
+    // Only change adjacent absolute observations. The queue owns these values
+    // until a reader polls them, so replacement cannot mutate a leased event.
+    fn push_event(&mut self, ev: StoredEvent, merge_hover: bool) {
+        let window_id = ev.window_id();
+        // Keep at most one close and one refusal notice per live window, even
+        // when the ordinary lane is full. Accepted entries stay in order.
+        if matches!(&ev, StoredEvent::Close { .. }) {
+            if self.close_pending.insert(window_id) {
+                self.pending_events.push_back(ev);
+            }
             return;
         }
-        self.stored_events.insert(id, ev);
-        self.pending_events.push_back(id);
+        if self.overflow_pending.contains(&window_id) || self.close_pending.contains(&window_id) {
+            return;
+        }
+        if let Some(tail) = self.pending_events.back_mut() {
+            let interchangeable = match (&*tail, &ev) {
+                (StoredEvent::Resized { .. }, StoredEvent::Resized { .. })
+                | (StoredEvent::Moved { .. }, StoredEvent::Moved { .. }) => true,
+                (StoredEvent::MouseMoved { .. }, StoredEvent::MouseMoved { .. }) => merge_hover,
+                _ => false,
+            };
+            if interchangeable && tail.window_id() == ev.window_id() {
+                *tail = ev;
+                return;
+            }
+        }
+        let oversized = matches!(&ev,
+            StoredEvent::Text { text, .. } | StoredEvent::ImePreedit { text, .. }
+                if text.len() > MAX_EVENT_TEXT_BYTES);
+        if self.pending_events.len() >= MAX_PENDING_EVENTS || oversized {
+            self.overflow_pending.insert(window_id);
+            self.pending_events.push_back(StoredEvent::InputOverflow { window_id });
+            return;
+        }
+        self.pending_events.push_back(ev);
+    }
+
+    fn lease_next_event(&mut self, window: Option<i64>) -> i64 {
+        if self.stored_events.len() >= MAX_LEASED_EVENTS {
+            return -1;
+        }
+        let event = match window {
+            Some(id) => self.pending_events.iter().position(|event| event.window_id() == id)
+                .and_then(|position| self.pending_events.remove(position)),
+            None => self.pending_events.pop_front(),
+        };
+        self.publish_event(event)
+    }
+
+    fn publish_event(&mut self, event: Option<StoredEvent>) -> i64 {
+        let Some(event) = event else { return 0 };
+        let id = next_native_id();
+        if id == 0 {
+            return -1;
+        }
+        match &event {
+            StoredEvent::InputOverflow { window_id } => { self.overflow_pending.remove(window_id); }
+            StoredEvent::Close { window_id } => { self.close_pending.remove(window_id); }
+            _ => {}
+        }
+        self.stored_events.insert(id, event);
+        id
+    }
+
+    fn pointer_moved(&mut self, window_id: i64, x: f64, y: f64) {
+        let pointer = self.window_input.entry(window_id).or_default();
+        pointer.last_cursor = (x, y);
+        let hover = pointer.pressed_buttons.is_empty();
+        let merge_hover = hover && pointer.hover_continues;
+        pointer.hover_continues = hover;
+        let modifiers = self.windows.get(&window_id).map_or(0, |slot| slot.modifiers);
+        self.push_event(StoredEvent::MouseMoved { window_id, x, y, modifiers }, merge_hover);
+    }
+
+    fn pointer_button(&mut self, window_id: i64, button: i64, pressed: bool) -> StoredEvent {
+        let pointer = self.window_input.entry(window_id).or_default();
+        pointer.hover_continues = false;
+        if pressed {
+            pointer.pressed_buttons.insert(button);
+        } else {
+            pointer.pressed_buttons.remove(&button);
+        }
+        let (x, y) = pointer.last_cursor;
+        let modifiers = self.windows.get(&window_id).map_or(0, |slot| slot.modifiers);
+        StoredEvent::MouseButton { window_id, button, pressed, x, y, modifiers }
     }
 
     /// Create any queued windows using the active event loop, then activate.
@@ -575,7 +1355,7 @@ impl Inner {
                 apply_macos_csd(&window, true);
             }
             window.set_visible(true);
-            window.set_ime_allowed(true);
+            window.set_ime_allowed(false);
             window.focus_window();
 
             // Defer softbuffer::Context / Surface creation until present_rgba /
@@ -590,6 +1370,8 @@ impl Inner {
             self.windows.insert(
                 wid,
                 WindowSlot {
+                    #[cfg(target_os = "linux")]
+                    clipboard: None,
                     window: window.clone(),
                     softbuf_context: None,
                     surface: None,
@@ -600,9 +1382,13 @@ impl Inner {
                     staging_w: 0,
                     staging_h: 0,
                     dirty_rect: None,
+                    damage_history: VecDeque::with_capacity(MAX_DAMAGE_HISTORY),
+                    last_scale_factor_milli: (window.scale_factor() * 1000.0).round() as i64,
                     committed: Vec::new(),
                     committed_w: 0,
                     committed_h: 0,
+                    frame_mode: if csd { FrameMode::Client } else { FrameMode::Native },
+                    chrome_hit_map: ChromeHitMap::default(),
                 },
             );
             self.create_results.insert(req.req_id, wid);
@@ -637,15 +1423,15 @@ impl Inner {
                 y: pos.y as i64,
             }),
             WindowEvent::Focused(focused) => {
+                let input = self.window_input.entry(wid).or_default();
+                input.hover_continues = false;
                 if !focused {
                     if let Some(slot) = self.windows.get_mut(&wid) {
                         slot.modifiers = 0;
                     }
+                    input.pressed_buttons.clear();
                 }
-                Some(StoredEvent::Focused {
-                    window_id: wid,
-                    focused,
-                })
+                Some(StoredEvent::Focused { window_id: wid, focused })
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 Some(StoredEvent::ScaleFactor {
@@ -654,6 +1440,8 @@ impl Inner {
                 })
             }
             WindowEvent::ModifiersChanged(modifiers) => {
+                let input = self.window_input.entry(wid).or_default();
+                input.hover_continues = false;
                 if let Some(slot) = self.windows.get_mut(&wid) {
                     slot.modifiers = modifiers_bitmask(modifiers.state());
                 }
@@ -675,7 +1463,7 @@ impl Inner {
                         modifiers: mods,
                     });
                 }
-                if origin_pressed {
+                if origin_pressed && keyboard_modifiers_allow_text(mods) {
                     if let Some(text) = event.text {
                         if !text.is_empty() {
                             self.store_event(StoredEvent::Text {
@@ -701,40 +1489,40 @@ impl Inner {
                     cursor_end,
                 })
             }
+            WindowEvent::Ime(Ime::Enabled) | WindowEvent::Ime(Ime::Disabled) => {
+                Some(StoredEvent::ImePreedit {
+                    window_id: wid,
+                    text: String::new(),
+                    cursor_start: -1,
+                    cursor_end: -1,
+                })
+            }
             WindowEvent::Ime(Ime::Commit(text)) if !text.is_empty() => Some(StoredEvent::Text {
                 window_id: wid,
                 text,
                 origin_keycode: 0,
                 origin_pressed: false,
             }),
+            WindowEvent::CursorEntered { .. } | WindowEvent::CursorLeft { .. } => {
+                self.window_input.entry(wid).or_default().hover_continues = false;
+                None
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                self.last_cursor = (position.x, position.y);
-                let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
-                Some(StoredEvent::MouseMoved {
-                    window_id: wid,
-                    x: position.x,
-                    y: position.y,
-                    modifiers: mods,
-                })
+                self.pointer_moved(wid, position.x, position.y);
+                None
             }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
-                Some(StoredEvent::MouseButton {
-                    window_id: wid,
-                    button: mouse_button_to_simple(button),
-                    pressed: state == ElementState::Pressed,
-                    x: self.last_cursor.0,
-                    y: self.last_cursor.1,
-                    modifiers: mods,
-                })
-            }
+            WindowEvent::MouseInput { state, button, .. } => Some(self.pointer_button(
+                wid, mouse_button_to_simple(button), state == ElementState::Pressed,
+            )),
             WindowEvent::MouseWheel { delta, .. } => {
+                let unit = wheel_delta_unit(&delta);
                 let (x, y) = raw_wheel_delta(delta);
                 let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
                 Some(StoredEvent::MouseWheel {
                     window_id: wid,
                     x,
                     y,
+                    unit,
                     modifiers: mods,
                 })
             }
@@ -785,13 +1573,21 @@ fn pump_once(timeout_ms: u64) -> bool {
     })
 }
 
-// ---- macOS activation -------------------------------------------------------
+// ---- macOS activation & frame-mode adapter ----------------------------------
 #[cfg(target_os = "macos")]
-fn apply_macos_csd(window: &Window, csd: bool) {
+fn apply_macos_frame_mode(window: &Window, mode: FrameMode) {
     use objc2::msg_send;
     use objc2::runtime::{AnyObject, Bool};
     use objc2_app_kit::{NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if matches!(mode, FrameMode::None) {
+        window.set_decorations(false);
+        return;
+    }
+    window.set_decorations(true);
+    let fullsize_content = matches!(mode, FrameMode::Client | FrameMode::Integrated);
+    let hide_traffic_lights = matches!(mode, FrameMode::Client);
 
     if let Ok(handle) = window.window_handle() {
         if let RawWindowHandle::AppKit(h) = handle.as_raw() {
@@ -802,15 +1598,17 @@ fn apply_macos_csd(window: &Window, csd: bool) {
                     let cur_mask: usize = msg_send![ns_window, styleMask];
                     let full_size_bit = NSWindowStyleMask::FullSizeContentView.bits();
                     let titled_bit = NSWindowStyleMask::Titled.bits();
-                    let next_mask = if csd {
+                    let next_mask = if fullsize_content {
                         cur_mask | titled_bit | full_size_bit
                     } else {
                         (cur_mask | titled_bit) & !full_size_bit
                     };
                     let _: () = msg_send![ns_window, setStyleMask: next_mask];
-                    let _: () =
-                        msg_send![ns_window, setTitlebarAppearsTransparent: Bool::new(csd)];
-                    let vis = if csd {
+                    let _: () = msg_send![
+                        ns_window,
+                        setTitlebarAppearsTransparent: Bool::new(fullsize_content)
+                    ];
+                    let vis = if fullsize_content {
                         NSWindowTitleVisibility::NSWindowTitleHidden
                     } else {
                         NSWindowTitleVisibility::NSWindowTitleVisible
@@ -823,18 +1621,71 @@ fn apply_macos_csd(window: &Window, csd: bool) {
                     ] {
                         let b: *mut AnyObject = msg_send![ns_window, standardWindowButton: btn];
                         if !b.is_null() {
-                            let _: () = msg_send![b, setHidden: Bool::new(csd)];
+                            let _: () = msg_send![b, setHidden: Bool::new(hide_traffic_lights)];
                         }
                     }
                     let fs_btn: *mut AnyObject = msg_send![ns_window, standardWindowButton: 7usize];
                     if !fs_btn.is_null() {
-                        let _: () = msg_send![fs_btn, setHidden: Bool::new(csd)];
+                        let _: () = msg_send![fs_btn, setHidden: Bool::new(hide_traffic_lights)];
                     }
                     let _: () = msg_send![ns_window, setHasShadow: Bool::new(true)];
                 }
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_csd(window: &Window, csd: bool) {
+    apply_macos_frame_mode(
+        window,
+        if csd {
+            FrameMode::Client
+        } else {
+            FrameMode::Native
+        },
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_traffic_light_left_px(window: &Window) -> Option<u32> {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::NSWindowButton;
+    use objc2_foundation::NSRect;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return Option::None;
+    };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return Option::None;
+    };
+    let ns_view: *mut AnyObject = h.ns_view.as_ptr().cast();
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return Option::None;
+        }
+        let zoom_btn: *mut AnyObject =
+            msg_send![ns_window, standardWindowButton: NSWindowButton::NSWindowZoomButton];
+        if zoom_btn.is_null() {
+            return Option::None;
+        }
+        let frame: NSRect = msg_send![zoom_btn, frame];
+        let max_x_pt = frame.origin.x + frame.size.width + 8.0;
+        if max_x_pt > 0.0 && max_x_pt.is_finite() {
+            let px = (max_x_pt * window.scale_factor()).round() as u32;
+            Some(px)
+        } else {
+            Option::None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_macos_traffic_light_left_px(_window: &Window) -> Option<u32> {
+    Option::None
 }
 
 #[cfg(target_os = "macos")]
@@ -1005,8 +1856,15 @@ mod sided_modifier_tests {
 /// One event loop per provider thread. Its opaque handle is never reused.
 #[no_mangle]
 pub extern "C" fn rt_winit_event_loop_new() -> i64 {
-    let already = PUMP.with(|cell| cell.borrow().as_ref().map(|ps| ps.loop_id));
-    if let Some(loop_id) = already {
+    let existing = PUMP.with(|cell| {
+        let mut pump = cell.borrow_mut();
+        let state = pump.as_mut()?;
+        if state.loop_id == 0 {
+            state.loop_id = next_native_id();
+        }
+        Some(state.loop_id)
+    });
+    if let Some(loop_id) = existing {
         return loop_id;
     }
     let loop_id = next_native_id();
@@ -1050,6 +1908,8 @@ pub extern "C" fn rt_winit_event_loop_new() -> i64 {
     }));
     match built {
         Ok(Ok(event_loop)) => {
+            #[cfg(target_os = "macos")]
+            open_files::install();
             PUMP.with(|cell| {
                 *cell.borrow_mut() = Some(PumpState {
                     loop_id,
@@ -1075,7 +1935,7 @@ pub extern "C" fn rt_winit_event_loop_poll_events(el: i64, max: i64) -> i64 {
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(ps) = borrow.as_mut() {
-            ps.inner.pending_events.pop_front().unwrap_or(0)
+            ps.inner.lease_next_event(None)
         } else {
             -1
         }
@@ -1096,12 +1956,7 @@ pub extern "C" fn rt_winit_window_poll_event(win: i64, max: i64) -> i64 {
         if !ps.inner.windows.contains_key(&win) {
             return (false, false);
         }
-        let has_ev = ps.inner.pending_events.iter().any(|event_id| {
-            ps.inner
-                .stored_events
-                .get(event_id)
-                .is_some_and(|event| event.window_id() == win)
-        });
+        let has_ev = ps.inner.pending_events.iter().any(|event| event.window_id() == win);
         (true, has_ev)
     });
     if !known {
@@ -1113,11 +1968,7 @@ pub extern "C" fn rt_winit_window_poll_event(win: i64, max: i64) -> i64 {
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ps) = borrow.as_mut() else { return -1; };
-        let index = ps.inner.pending_events.iter().position(|event_id| {
-            ps.inner.stored_events.get(event_id)
-                .is_some_and(|event| event.window_id() == win)
-        });
-        index.and_then(|position| ps.inner.pending_events.remove(position)).unwrap_or(0)
+        ps.inner.lease_next_event(Some(win))
     })
 }
 
@@ -1129,7 +1980,7 @@ pub extern "C" fn rt_winit_event_loop_wait_events(el: i64, timeout_ms: i64) -> i
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(ps) = borrow.as_mut() {
-            ps.inner.pending_events.pop_front().unwrap_or(0)
+            ps.inner.lease_next_event(None)
         } else {
             -1
         }
@@ -1141,22 +1992,32 @@ pub extern "C" fn rt_winit_event_loop_window_count(el: i64) -> i64 {
     PUMP.with(|cell| {
         let borrow = cell.borrow();
         match borrow.as_ref() {
-            Some(ps) if ps.loop_id == el => ps.inner.windows.len() as i64,
+            Some(ps) if el > 0 && ps.loop_id == el => ps.inner.windows.len() as i64,
             _ => -1,
         }
     })
+}
+
+/// The caller must keep one mapping open for the process once it starts Winit.
+#[no_mangle]
+pub extern "C" fn rt_winit_event_loop_retains_pump() -> i64 {
+    1
 }
 
 #[no_mangle]
 pub extern "C" fn rt_winit_event_loop_free(el: i64) -> bool {
     PUMP.with(|cell| {
         let mut state = cell.borrow_mut();
-        if el <= 0 || state.as_ref().is_none_or(|ps|
-            ps.loop_id != el || !ps.inner.windows.is_empty() ||
-            !ps.inner.create_requests.is_empty()) {
+        let Some(pump) = state.as_mut() else { return false; };
+        if el <= 0 || pump.loop_id != el || !pump.inner.windows.is_empty()
+            || !pump.inner.create_requests.is_empty() {
             return false;
         }
-        *state = None;
+        // Winit permits one physical loop per process. Drop the retired
+        // window/event state and invalidate its ABI handle, not the idle loop.
+        pump.loop_id = 0;
+        pump.inner = Inner::default();
+        LAST_STAGING_WIN.with(|last| last.set(0));
         true
     })
 }
@@ -1514,6 +2375,26 @@ pub extern "C" fn rt_winit_window_stage_fill_rect(
 /// nearest-neighbour upscaling to the current window size, and present.
 #[no_mangle]
 pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i64 {
+    present_staged(win, w, h, false)
+}
+
+/// Present packed ARGB; softbuffer owns opaque XRGB and ignores source alpha.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_present_argb_staged(win: i64, w: i64, h: i64) -> i64 {
+    present_staged(win, w, h, true)
+}
+
+fn copy_staged_row(dst: &mut [u32], src: &[u32], argb: bool) {
+    if argb {
+        for (dst, src) in dst.iter_mut().zip(src) {
+            *dst = *src & 0x00FF_FFFF;
+        }
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
+fn present_staged(win: i64, w: i64, h: i64, argb: bool) -> i64 {
     let ok = PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ps) = borrow.as_mut() else {
@@ -1535,27 +2416,42 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
         ) else {
             return false;
         };
-        if slot.surface_w != surf_w || slot.surface_h != surf_h {
-            let nz_w = NonZeroU32::new(surf_w).unwrap();
-            let nz_h = NonZeroU32::new(surf_h).unwrap();
-            if surface.resize(nz_w, nz_h).is_err() {
-                return false;
+        let scale_milli = (slot.window.scale_factor() * 1000.0).round() as i64;
+        if slot.surface_w != surf_w || slot.surface_h != surf_h || slot.last_scale_factor_milli != scale_milli {
+            if slot.surface_w != surf_w || slot.surface_h != surf_h {
+                let nz_w = NonZeroU32::new(surf_w).unwrap();
+                let nz_h = NonZeroU32::new(surf_h).unwrap();
+                if surface.resize(nz_w, nz_h).is_err() {
+                    return false;
+                }
+                slot.surface_w = surf_w;
+                slot.surface_h = surf_h;
             }
-            slot.surface_w = surf_w;
-            slot.surface_h = surf_h;
+            slot.last_scale_factor_milli = scale_milli;
+            slot.damage_history.clear();
             slot.dirty_rect = Some((0, 0, slot.staging_w, slot.staging_h));
         }
-        let dirty = slot.dirty_rect.take();
-        let Some((sx0_u, sy0_u, sx1_u, sy1_u)) = dirty else {
+        // Keep `dirty_rect` intact until AFTER both buffer acquisition AND present succeed
+        // so failed acquire or failed present never loses pending damage.
+        let Some(current_dirty) = slot.dirty_rect else {
             return true;
         };
-        if sx1_u <= sx0_u || sy1_u <= sy0_u {
+        if current_dirty.2 <= current_dirty.0 || current_dirty.3 <= current_dirty.1 {
+            slot.dirty_rect = None;
             return true;
         }
         let mut buffer = match surface.buffer_mut() {
             Ok(b) => b,
             Err(_) => return false,
         };
+        let buffer_age = buffer.age();
+        let (sx0_u, sy0_u, sx1_u, sy1_u) = compute_buffer_age_repair_rect(
+            current_dirty,
+            buffer_age,
+            &slot.damage_history,
+            slot.staging_w,
+            slot.staging_h,
+        );
         let src_w = slot.staging_w.max(1) as usize;
         let src_h = slot.staging_h.max(1) as usize;
         let dst_w = surf_w as usize;
@@ -1564,15 +2460,18 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
         let sy0 = (sy0_u as usize).min(src_h);
         let sx1 = (sx1_u as usize).min(src_w);
         let sy1 = (sy1_u as usize).min(src_h);
-        let presented = if slot.staging.len() == dst_w * dst_h {
+        let presented = if src_w == dst_w && src_h == dst_h && slot.staging.len() == dst_w * dst_h {
             if sx0 == 0 && sy0 == 0 && sx1 == dst_w && sy1 == dst_h {
-                buffer.copy_from_slice(&slot.staging);
+                copy_staged_row(&mut buffer, &slot.staging, argb);
                 buffer.present().is_ok()
             } else {
                 for row in sy0..sy1 {
                     let off = row * dst_w;
-                    buffer[off + sx0..off + sx1]
-                        .copy_from_slice(&slot.staging[off + sx0..off + sx1]);
+                    copy_staged_row(
+                        &mut buffer[off + sx0..off + sx1],
+                        &slot.staging[off + sx0..off + sx1],
+                        argb,
+                    );
                 }
                 let dmg = softbuffer::Rect {
                     x: sx0 as u32,
@@ -1589,7 +2488,8 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
             let dy1 = ((sy1 * dst_h + src_h - 1) / src_h).min(dst_h);
             if dx1 <= dx0 || dy1 <= dy0 {
                 drop(buffer);
-                slot.record_committed_rect(sx0, sy0, sx1, sy1);
+                slot.dirty_rect = None;
+                slot.record_committed_rect(argb, sx0, sy0, sx1, sy1);
                 return true;
             }
             let x_step = ((src_w as u64) << 32) / (dst_w as u64);
@@ -1605,7 +2505,8 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
                 for dst_px in dst_slice.iter_mut() {
                     let sx = ((x_fp >> 32) as usize).min(src_w - 1);
                     x_fp += x_step;
-                    *dst_px = unsafe { *src_row.get_unchecked(sx) };
+                    let pixel = unsafe { *src_row.get_unchecked(sx) };
+                    *dst_px = if argb { pixel & 0x00FF_FFFF } else { pixel };
                 }
             }
             if dx0 == 0 && dy0 == 0 && dx1 == dst_w && dy1 == dst_h {
@@ -1623,7 +2524,12 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
             buffer.present().is_ok()
         };
         if presented {
-            slot.record_committed_rect(sx0, sy0, sx1, sy1);
+            slot.dirty_rect = None;
+            if slot.damage_history.len() >= MAX_DAMAGE_HISTORY {
+                slot.damage_history.pop_front();
+            }
+            slot.damage_history.push_back(current_dirty);
+            slot.record_committed_rect(argb, sx0, sy0, sx1, sy1);
         }
         presented
     });
@@ -1657,13 +2563,11 @@ pub extern "C" fn rt_winit_window_free(win: i64) -> bool {
         if let Some(ps) = borrow.as_mut() {
             if let Some(slot) = ps.inner.windows.remove(&win) {
                 ps.inner.id_map.remove(&slot.window.id());
-                let stale: HashSet<i64> = ps.inner.stored_events.iter()
-                    .filter_map(|(id, event)| (event.window_id() == win).then_some(*id))
-                    .collect();
-                ps.inner.pending_events.retain(|id| !stale.contains(id));
-                for id in stale {
-                    ps.inner.stored_events.remove(&id);
-                }
+                ps.inner.window_input.remove(&win);
+                ps.inner.overflow_pending.remove(&win);
+                ps.inner.close_pending.remove(&win);
+                ps.inner.pending_events.retain(|event| event.window_id() != win);
+                ps.inner.stored_events.retain(|_, event| event.window_id() != win);
                 return true;
             }
         }
@@ -1747,13 +2651,75 @@ pub extern "C" fn rt_winit_window_is_fullscreen(win: i64) -> i64 {
     })
 }
 
+/// Enable or disable OS IME composition for `win`. Returns 1 on success, 0 if invalid.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_set_ime_allowed(win: i64, allowed: i64) -> i64 {
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&win)) else {
+            return 0;
+        };
+        slot.window.set_ime_allowed(allowed != 0);
+        1
+    })
+}
+
+/// Set OS IME cursor anchor area in physical pixels.
+/// `xy_packed` = `(x << 32) | (y & 0xFFFFFFFF)`, `wh_packed` = `(w << 32) | (h & 0xFFFFFFFF)`.
+/// Returns 1 on success, 0 on invalid window or negative dimensions.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_set_ime_cursor_area(
+    win: i64,
+    xy_packed: i64,
+    wh_packed: i64,
+) -> i64 {
+    let (x, y) = unpack_i32_pair(xy_packed);
+    let (w, h) = unpack_i32_pair(wh_packed);
+    if w < 0 || h < 0 {
+        return 0;
+    }
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&win)) else {
+            return 0;
+        };
+        slot.window.set_ime_cursor_area(
+            PhysicalPosition::new(x as i32, y as i32),
+            PhysicalSize::new(w as u32, h as u32),
+        );
+        1
+    })
+}
+
+/// Set OS IME input purpose hint (`0=Normal`, `1=Password`, `2=Terminal`).
+/// Returns 1 on success, 0 on invalid window or unknown purpose code.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_set_ime_purpose(win: i64, purpose: i64) -> i64 {
+    let Some(ime_purpose) = ime_purpose_from_code(purpose) else {
+        return 0;
+    };
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&win)) else {
+            return 0;
+        };
+        slot.window.set_ime_purpose(ime_purpose);
+        1
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn spl_winit_window_set_decorations(window_id: i64, decorated: i64) -> i64 {
     let on = decorated != 0;
     let ok = PUMP.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&window_id)) else {
+        let mut borrow = cell.borrow_mut();
+        let Some(slot) = borrow.as_mut().and_then(|ps| ps.inner.windows.get_mut(&window_id)) else {
             return 0;
+        };
+        slot.frame_mode = if on {
+            FrameMode::Native
+        } else {
+            FrameMode::Client
         };
         #[cfg(target_os = "macos")]
         {
@@ -1779,6 +2745,277 @@ pub extern "C" fn spl_winit_window_set_decorations(window_id: i64, decorated: i6
 #[no_mangle]
 pub extern "C" fn rt_winit_window_set_decorations(window_id: i64, decorated: i64) -> i64 {
     spl_winit_window_set_decorations(window_id, decorated)
+}
+
+fn detect_window_surface_kind(window: &Window) -> i64 {
+    match (window.display_handle(), window.window_handle()) {
+        (Ok(display), Ok(win))
+            if matches!(display.as_raw(), RawDisplayHandle::Xlib(_))
+                && matches!(win.as_raw(), RawWindowHandle::Xlib(_)) =>
+        {
+            SURFACE_KIND_XLIB
+        }
+        (Ok(display), Ok(win))
+            if matches!(display.as_raw(), RawDisplayHandle::Wayland(_))
+                && matches!(win.as_raw(), RawWindowHandle::Wayland(_)) =>
+        {
+            SURFACE_KIND_WAYLAND
+        }
+        (_, Ok(win)) if matches!(win.as_raw(), RawWindowHandle::Win32(_)) => SURFACE_KIND_WIN32,
+        (_, Ok(win)) if matches!(win.as_raw(), RawWindowHandle::AppKit(_)) => SURFACE_KIND_APPKIT,
+        _ => 0,
+    }
+}
+
+fn apply_frame_mode_to_slot(slot: &mut WindowSlot, confirmed: FrameMode) {
+    slot.frame_mode = confirmed;
+    #[cfg(target_os = "macos")]
+    {
+        apply_macos_frame_mode(&slot.window, confirmed);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let native_decorated = matches!(confirmed, FrameMode::Native | FrameMode::Integrated);
+        slot.window.set_decorations(native_decorated);
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowExtWindows;
+            slot.window
+                .set_undecorated_shadow(matches!(confirmed, FrameMode::Client));
+        }
+    }
+}
+
+/// Query versioned `HostFrameCapabilities` for a live window handle.
+/// Writes 8 `i32` slots to `out_ptr` (`out_cap_i32 >= 8`):
+///   `[0]` = `api_version` (1)
+///   `[1]` = `flags` bitmask (`FRAME_CAP_FLAG_*`)
+///   `[2]` = `confirmed_frame_mode` (`FrameMode::to_code()`)
+///   `[3]` = `left_reserved_px`
+///   `[4]` = `right_reserved_px`
+///   `[5]` = `top_reserved_px`
+///   `[6]` = `surface_kind`
+///   `[7]` = `0` (reserved)
+/// Returns `1` on success, `0` on invalid window, unknown mode code, null pointer, or small buffer.
+#[no_mangle]
+pub extern "C" fn spl_winit_query_frame_capabilities(
+    window_id: i64,
+    requested_mode: i64,
+    has_header_controls: i64,
+    out_ptr: i64,
+    out_cap_i32: i64,
+) -> i64 {
+    if window_id <= 0 || out_ptr == 0 || out_cap_i32 < 8 {
+        return 0;
+    }
+    let Some(req_mode) = FrameMode::from_code(requested_mode) else {
+        return 0;
+    };
+    let env_csd = std::env::var("SIMPLE_GUI_CSD").ok();
+    let caps = PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let slot = borrow.as_ref()?.inner.windows.get(&window_id)?;
+        let surf_kind = detect_window_surface_kind(&slot.window);
+        let scale = slot.window.scale_factor();
+        let wayland_ssd = slot.window.is_decorated();
+        let mac_tl = query_macos_traffic_light_left_px(&slot.window);
+        Some(query_surface_frame_capabilities(
+            surf_kind,
+            req_mode,
+            has_header_controls != 0,
+            surf_kind == SURFACE_KIND_WAYLAND,
+            wayland_ssd,
+            env_csd.as_deref(),
+            scale,
+            mac_tl,
+        ))
+    });
+    let Some(caps) = caps else {
+        return 0;
+    };
+    let out_slice =
+        unsafe { std::slice::from_raw_parts_mut(out_ptr as usize as *mut i32, 8usize) };
+    out_slice[0] = caps.api_version as i32;
+    out_slice[1] = caps.flags_bitmask();
+    out_slice[2] = caps.confirmed_frame_mode.to_code() as i32;
+    out_slice[3] = caps.left_reserved_px as i32;
+    out_slice[4] = caps.right_reserved_px as i32;
+    out_slice[5] = caps.top_reserved_px as i32;
+    out_slice[6] = caps.surface_kind as i32;
+    out_slice[7] = 0;
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_query_frame_capabilities(
+    window_id: i64,
+    requested_mode: i64,
+    has_header_controls: i64,
+    out_ptr: i64,
+    out_cap_i32: i64,
+) -> i64 {
+    spl_winit_query_frame_capabilities(
+        window_id,
+        requested_mode,
+        has_header_controls,
+        out_ptr,
+        out_cap_i32,
+    )
+}
+
+/// Resolve and apply a requested `FrameMode` onto a live window handle.
+/// Returns the confirmed `FrameMode` code (`1..=4`), or `0` on invalid window/mode.
+#[no_mangle]
+pub extern "C" fn spl_winit_apply_frame_mode(
+    window_id: i64,
+    requested_mode: i64,
+    has_header_controls: i64,
+) -> i64 {
+    if window_id <= 0 {
+        return 0;
+    }
+    let Some(req_mode) = FrameMode::from_code(requested_mode) else {
+        return 0;
+    };
+    let env_csd = std::env::var("SIMPLE_GUI_CSD").ok();
+    let confirmed = PUMP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let slot = borrow.as_mut()?.inner.windows.get_mut(&window_id)?;
+        let surf_kind = detect_window_surface_kind(&slot.window);
+        let wayland_ssd = slot.window.is_decorated();
+        let caps = query_surface_frame_capabilities(
+            surf_kind,
+            req_mode,
+            has_header_controls != 0,
+            surf_kind == SURFACE_KIND_WAYLAND,
+            wayland_ssd,
+            env_csd.as_deref(),
+            slot.window.scale_factor(),
+            Option::None,
+        );
+        apply_frame_mode_to_slot(slot, caps.confirmed_frame_mode);
+        Some(caps.confirmed_frame_mode)
+    });
+    match confirmed {
+        Some(mode) => {
+            pump_once(2);
+            mode.to_code()
+        }
+        Option::None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_apply_frame_mode(
+    window_id: i64,
+    requested_mode: i64,
+    has_header_controls: i64,
+) -> i64 {
+    spl_winit_apply_frame_mode(window_id, requested_mode, has_header_controls)
+}
+
+/// Publish a revisioned `ChromeHitMap` for `window_id` from a flat `i32` array of
+/// 5-tuple records `[zone_code, x, y, width, height]` (`rect_count * 5` `i32`s).
+/// Rejects negative/excessive `rect_count`, invalid zone codes, null pointers when
+/// `rect_count > 0`, and stale revisions (`revision < current`).
+/// Returns `1` on success, `0` on failure.
+#[no_mangle]
+pub extern "C" fn spl_winit_set_chrome_hit_rects(
+    window_id: i64,
+    revision: i64,
+    frame_mode: i64,
+    rects_ptr: i64,
+    rect_count: i64,
+) -> i64 {
+    if window_id <= 0 || revision < 0 || rect_count < 0 || rect_count as usize > MAX_CHROME_HIT_RECTS
+    {
+        return 0;
+    }
+    if rect_count > 0 && rects_ptr == 0 {
+        return 0;
+    }
+    let Some(mode) = FrameMode::from_code(frame_mode) else {
+        return 0;
+    };
+    let count = rect_count as usize;
+    let mut entries = Vec::with_capacity(count);
+    if count > 0 {
+        let raw =
+            unsafe { std::slice::from_raw_parts(rects_ptr as usize as *const i32, count * 5) };
+        for chunk in raw.chunks_exact(5) {
+            let Some(zone) = TitleBarHitZone::from_wire_code(chunk[0]) else {
+                return 0;
+            };
+            entries.push((
+                zone,
+                ChromeHitRect::new(chunk[1], chunk[2], chunk[3], chunk[4]),
+            ));
+        }
+    }
+    let hit_map = ChromeHitMap::from_entries(revision, mode, &entries);
+    let updated = PUMP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(slot) = borrow
+            .as_mut()
+            .and_then(|ps| ps.inner.windows.get_mut(&window_id))
+        else {
+            return false;
+        };
+        if revision < slot.chrome_hit_map.revision {
+            return false;
+        }
+        slot.chrome_hit_map = hit_map;
+        if mode != FrameMode::Auto && mode != slot.frame_mode {
+            apply_frame_mode_to_slot(slot, mode);
+        }
+        true
+    });
+    if updated {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_set_chrome_hit_rects(
+    window_id: i64,
+    revision: i64,
+    frame_mode: i64,
+    rects_ptr: i64,
+    rect_count: i64,
+) -> i64 {
+    spl_winit_set_chrome_hit_rects(window_id, revision, frame_mode, rects_ptr, rect_count)
+}
+
+/// Hit-test `(x, y)` against the window's active `ChromeHitMap`.
+/// Returns `TitleBarHitZone::to_wire_code()` (`>= 0`), or `-1` on invalid window.
+#[no_mangle]
+pub extern "C" fn spl_winit_hit_test_chrome(window_id: i64, x: i64, y: i64) -> i64 {
+    if window_id <= 0 {
+        return -1;
+    }
+    let Ok(px) = i32::try_from(x) else {
+        return -1;
+    };
+    let Ok(py) = i32::try_from(y) else {
+        return -1;
+    };
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow
+            .as_ref()
+            .and_then(|ps| ps.inner.windows.get(&window_id))
+        else {
+            return -1;
+        };
+        slot.chrome_hit_map.hit_test(px, py).to_wire_code()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_hit_test_chrome(window_id: i64, x: i64, y: i64) -> i64 {
+    spl_winit_hit_test_chrome(window_id, x, y)
 }
 
 #[no_mangle]
@@ -2145,6 +3382,38 @@ pub extern "C" fn rt_winit_event_text_byte(ev: i64, index: i64) -> i64 {
     .unwrap_or(-1)
 }
 
+fn copy_stored_event_text(ev: &StoredEvent, dst: *mut u8, cap: i64) -> i64 {
+    if cap < 0 || (cap > 0 && dst.is_null()) {
+        return -1;
+    }
+    match ev {
+        StoredEvent::Text { text, .. } | StoredEvent::ImePreedit { text, .. } => {
+            let bytes = text.as_bytes();
+            let n = bytes.len().min(cap as usize);
+            if n > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+                }
+            }
+            n as i64
+        }
+        _ => -1,
+    }
+}
+
+/// Bulk-copy UTF-8 bytes of a `Text` or `ImePreedit` event into `dst` (up to `cap`)
+/// in a single FFI call. Returns bytes copied (`>= 0`), or `-1` on error.
+///
+/// # Safety
+/// When `cap > 0`, `dst` must point to `cap` writable bytes for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn rt_winit_event_text_copy(ev: i64, dst: *mut u8, cap: i64) -> i64 {
+    if cap < 0 || (cap > 0 && dst.is_null()) {
+        return -1;
+    }
+    with_event(ev, |e| copy_stored_event_text(e, dst, cap)).unwrap_or(-1)
+}
+
 #[no_mangle]
 pub extern "C" fn rt_winit_event_ime_cursor_start(ev: i64) -> i64 {
     with_event(ev, |e| match e {
@@ -2221,6 +3490,15 @@ pub extern "C" fn rt_winit_event_wheel_y_milli(ev: i64) -> i64 {
         _ => i64::MIN,
     })
     .unwrap_or(i64::MIN)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_event_wheel_unit(ev: i64) -> i64 {
+    with_event(ev, |e| match e {
+        StoredEvent::MouseWheel { unit, .. } => *unit,
+        _ => -1,
+    })
+    .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -3082,6 +4360,118 @@ mod sffi_contract_tests {
     use super::*;
 
     #[test]
+    fn hover_flood_keeps_latest_position_and_stops_at_ordered_edges() {
+        let mut inner = Inner::default();
+        for x in 0..10_000 {
+            inner.pointer_moved(1, f64::from(x), 3.0);
+        }
+        assert_eq!(inner.pending_events.len(), 1);
+        assert!(matches!(inner.pending_events.front(), Some(StoredEvent::MouseMoved { x: 9999.0, .. })));
+        let press = inner.pointer_button(1, 0, true);
+        inner.store_event(press);
+        inner.pointer_moved(1, 10.0, 4.0);
+        inner.pointer_moved(1, 11.0, 5.0);
+        let release = inner.pointer_button(1, 0, false);
+        inner.store_event(release);
+        inner.pointer_moved(1, 12.0, 6.0);
+        inner.pointer_moved(1, 13.0, 7.0);
+        assert_eq!(inner.pending_events.len(), 6);
+        assert!(matches!(inner.pending_events.get(1), Some(StoredEvent::MouseButton { pressed: true, x: 9999.0, .. })));
+        assert!(matches!(inner.pending_events.get(2), Some(StoredEvent::MouseMoved { x: 10.0, .. })));
+        assert!(matches!(inner.pending_events.get(3), Some(StoredEvent::MouseMoved { x: 11.0, .. })));
+        assert!(matches!(inner.pending_events.get(4), Some(StoredEvent::MouseButton { pressed: false, x: 11.0, .. })));
+        assert!(matches!(inner.pending_events.get(5), Some(StoredEvent::MouseMoved { x: 13.0, .. })));
+    }
+
+    #[test]
+    fn windows_keep_pointer_positions_and_queue_order_separate() {
+        let mut inner = Inner::default();
+        inner.pointer_moved(1, 11.0, 12.0);
+        inner.pointer_moved(2, 21.0, 22.0);
+        inner.pointer_moved(1, 13.0, 14.0);
+        assert_eq!(inner.pending_events.len(), 3);
+        let click = inner.pointer_button(2, 0, true);
+        assert!(matches!(click, StoredEvent::MouseButton { window_id: 2, x: 21.0, y: 22.0, .. }));
+    }
+
+    #[test]
+    fn leased_event_remains_unchanged_when_a_new_observation_arrives() {
+        let mut inner = Inner::default();
+        inner.pointer_moved(1, 1.0, 2.0);
+        assert!(inner.stored_events.is_empty());
+        let event = inner.pending_events.pop_front();
+        let lease = inner.publish_event(event);
+        assert!(lease > 0);
+        inner.pointer_moved(1, 3.0, 4.0);
+        inner.pointer_moved(1, 5.0, 6.0);
+        assert!(matches!(inner.stored_events.get(&lease), Some(StoredEvent::MouseMoved { x: 1.0, y: 2.0, .. })));
+        assert!(matches!(inner.pending_events.front(), Some(StoredEvent::MouseMoved { x: 5.0, y: 6.0, .. })));
+        assert_eq!(inner.pending_events.len(), 1);
+    }
+
+    #[test]
+    fn pressure_delivers_accepted_edges_before_one_refusal_and_close() {
+        let mut inner = Inner::default();
+        for keycode in 0..MAX_PENDING_EVENTS {
+            inner.store_event(StoredEvent::Keyboard {
+                window_id: 1, scancode: 0, keycode: keycode as i64, pressed: true, modifiers: 0,
+            });
+        }
+        for _ in 0..10_000 {
+            inner.store_event(StoredEvent::Text {
+                window_id: 1, text: "refused".into(), origin_keycode: 0, origin_pressed: false,
+            });
+            inner.store_event(StoredEvent::Close { window_id: 1 });
+        }
+        assert_eq!(inner.pending_events.len(), MAX_PENDING_EVENTS + 2);
+        for keycode in 0..MAX_PENDING_EVENTS {
+            let id = inner.lease_next_event(Some(1));
+            assert!(matches!(inner.stored_events.remove(&id),
+                             Some(StoredEvent::Keyboard { keycode: k, .. }) if k == keycode as i64));
+        }
+        let overflow = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&overflow), Some(StoredEvent::InputOverflow { window_id: 1 })));
+        let close = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&close), Some(StoredEvent::Close { window_id: 1 })));
+        assert_eq!(inner.lease_next_event(Some(1)), 0);
+    }
+
+    #[test]
+    fn queued_text_is_bounded_and_resumes_after_an_owner_reads_its_notice() {
+        let mut inner = Inner::default();
+        for length in [MAX_EVENT_TEXT_BYTES, MAX_EVENT_TEXT_BYTES + 1, 1] {
+            inner.store_event(StoredEvent::Text {
+                window_id: 1, text: "a".repeat(length), origin_keycode: 0, origin_pressed: false,
+            });
+        }
+        inner.pointer_moved(2, 1.0, 2.0);
+        assert_eq!(inner.pending_events.len(), 3);
+        let first = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&first),
+                         Some(StoredEvent::Text { text, .. }) if text.len() == MAX_EVENT_TEXT_BYTES));
+        let overflow = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&overflow), Some(StoredEvent::InputOverflow { .. })));
+        inner.pointer_moved(1, 3.0, 4.0);
+        assert_eq!(inner.pending_events.len(), 2);
+    }
+
+    #[test]
+    fn lease_pressure_does_not_remove_a_pending_event() {
+        let mut inner = Inner::default();
+        for _ in 0..MAX_LEASED_EVENTS {
+            inner.store_event(StoredEvent::Moved { window_id: 1, x: 0, y: 0 });
+            assert!(inner.lease_next_event(None) > 0);
+        }
+        inner.store_event(StoredEvent::Close { window_id: 1 });
+        assert_eq!(inner.lease_next_event(None), -1);
+        assert_eq!(inner.pending_events.len(), 1);
+        let first = *inner.stored_events.keys().next().unwrap();
+        inner.stored_events.remove(&first);
+        let close = inner.lease_next_event(None);
+        assert!(matches!(inner.stored_events.get(&close), Some(StoredEvent::Close { window_id: 1 })));
+    }
+
+    #[test]
     fn invalid_window_reads_use_disjoint_sentinels() {
         assert_eq!(rt_winit_window_inner_width(i64::MAX), -1);
         assert_eq!(rt_winit_window_inner_height(i64::MAX), -1);
@@ -3120,6 +4510,7 @@ mod sffi_contract_tests {
         assert_eq!(rt_winit_event_mouse_x_milli(stale), i64::MIN);
         assert_eq!(rt_winit_event_mouse_y_milli(stale), i64::MIN);
         assert_eq!(rt_winit_event_wheel_y_milli(stale), i64::MIN);
+        assert_eq!(rt_winit_event_wheel_unit(stale), -1);
         assert_eq!(rt_winit_event_window_x(stale), i64::MIN);
         assert_eq!(rt_winit_event_window_y(stale), i64::MIN);
         assert_eq!(rt_winit_window_has_softbuffer(stale), -1);
@@ -3150,6 +4541,22 @@ mod sffi_contract_tests {
     }
 
     #[test]
+    fn oversized_preedit_uses_the_same_refusal_lane_as_text() {
+        let mut inner = Inner::default();
+        inner.store_event(StoredEvent::ImePreedit {
+            window_id: 1,
+            text: "a".repeat(MAX_EVENT_TEXT_BYTES + 1),
+            cursor_start: 0,
+            cursor_end: 0,
+        });
+        let id = inner.lease_next_event(Some(1));
+        assert!(matches!(
+            inner.stored_events.remove(&id),
+            Some(StoredEvent::InputOverflow { window_id: 1 })
+        ));
+    }
+
+    #[test]
     fn ime_preedit_and_resize_focus_clearing_work_in_inner() {
         let mut inner = Inner::default();
         let id = next_native_id();
@@ -3160,7 +4567,7 @@ mod sffi_contract_tests {
             cursor_end: 6,
         });
         assert!(id > 0);
-        let ev_id = inner.pending_events.pop_front().expect("ime event queued");
+        let ev_id = inner.lease_next_event(Some(1));
         let ev = inner.stored_events.get(&ev_id).expect("stored event present");
         assert_eq!(ev.type_code(), EVENT_IME_PREEDIT);
         match ev {
@@ -3175,6 +4582,11 @@ mod sffi_contract_tests {
         assert_eq!(SURFACE_KIND_APPKIT, 4);
         assert_eq!(raw_wheel_delta(MouseScrollDelta::LineDelta(1.5, 3.0)), (1.5, 3.0));
         assert_eq!(raw_wheel_delta(MouseScrollDelta::LineDelta(0.0, -2.0)), (0.0, -2.0));
+        assert_eq!(wheel_delta_unit(&MouseScrollDelta::LineDelta(0.0, 1.0)), WHEEL_UNIT_LINE);
+        assert_eq!(
+            wheel_delta_unit(&MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 8.0))),
+            WHEEL_UNIT_PIXEL
+        );
     }
 
     #[test]
@@ -3182,6 +4594,17 @@ mod sffi_contract_tests {
         assert_eq!(rt_winit_window_surface_kind(i64::MAX), 0);
         assert_eq!(rt_winit_window_surface_display(i64::MAX), 0);
         assert_eq!(rt_winit_window_surface_window(i64::MAX), 0);
+    }
+
+    #[test]
+    fn argb_staging_discards_alpha_and_keeps_rgb() {
+        let source = [0xFF12_3456, 0x8011_2233, 0x0044_5566];
+        let mut destination = [0; 3];
+        copy_staged_row(&mut destination, &source, true);
+        assert_eq!(destination, [0x0012_3456, 0x0011_2233, 0x0044_5566]);
+        copy_staged_row(&mut destination, &source, false);
+        assert_eq!(destination, source);
+        assert_eq!(rt_winit_window_present_argb_staged(i64::MAX, 1, 1), 0);
     }
 
     #[test]
@@ -3251,13 +4674,35 @@ mod sffi_contract_tests {
     }
 
     #[test]
+    fn packed_argb_redraw_retains_only_presented_rgb() {
+        let mut frame = Vec::new();
+        let (mut w, mut h) = (0, 0);
+        let staging = [0xff123456, 0x80112233];
+        commit_staged_rect(&mut frame, &mut w, &mut h, &staging, 2, 1, true, 0, 0, 2, 1);
+        assert_eq!(frame, [0x123456, 0x112233]);
+        let changed = [0xff000000, 0x40abcdef];
+        commit_staged_rect(&mut frame, &mut w, &mut h, &changed, 2, 1, true, 1, 0, 2, 1);
+        assert_eq!(frame, [0x123456, 0xabcdef]);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_do_not_commit_printable_text() {
+        for modifiers in [MOD_CTRL, MOD_CTRL | MOD_SHIFT, MOD_META, MOD_META | MOD_ALT] {
+            assert!(!keyboard_modifiers_allow_text(modifiers));
+        }
+        for modifiers in [0, MOD_SHIFT, MOD_ALT, MOD_CTRL | MOD_ALT] {
+            assert!(keyboard_modifiers_allow_text(modifiers));
+        }
+    }
+
+    #[test]
     fn committed_frame_retention_and_redraw_blit_preserve_last_commit() {
         let mut committed = Vec::new();
         let mut cw = 0u32;
         let mut ch = 0u32;
         let mut staging = vec![0xFF112233u32, 0xFF445566, 0xFF778899, 0xFFAABBCC];
 
-        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, 0, 0, 2, 2);
+        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, false, 0, 0, 2, 2);
         assert_eq!((cw, ch), (2, 2));
         assert_eq!(committed, staging);
 
@@ -3269,7 +4714,7 @@ mod sffi_contract_tests {
 
         // Committing a partial dirty rect updates only that subrect.
         staging[3] = 0xFFDEADBE;
-        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, 1, 1, 2, 2);
+        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, false, 1, 1, 2, 2);
         assert_eq!(committed, vec![0xFF112233, 0xFF445566, 0xFF778899, 0xFFDEADBE]);
 
         // 1:1 redraw blit
@@ -3290,4 +4735,355 @@ mod sffi_contract_tests {
         assert!(!blit_committed_frame(&mut wrong, 2, 2, &committed, 2, 2));
         assert!(!blit_committed_frame(&mut out_1x, 0, 2, &committed, 2, 2));
     }
+
+    #[test]
+    fn bulk_event_text_copy_and_ime_controls_contract() {
+        let txt_ev = StoredEvent::Text {
+            window_id: 1,
+            text: "한글 Hello 😀".to_string(),
+            origin_keycode: 0,
+            origin_pressed: false,
+        };
+        let expected = "한글 Hello 😀".as_bytes();
+        let mut buf = vec![0u8; expected.len()];
+        assert_eq!(
+            copy_stored_event_text(&txt_ev, buf.as_mut_ptr(), buf.len() as i64),
+            expected.len() as i64
+        );
+        assert_eq!(buf.as_slice(), expected);
+
+        let mut partial = [0u8; 6];
+        assert_eq!(
+            copy_stored_event_text(&txt_ev, partial.as_mut_ptr(), 6),
+            6
+        );
+        assert_eq!(&partial, &expected[..6]);
+
+        let preedit_ev = StoredEvent::ImePreedit {
+            window_id: 1,
+            text: "日本語".to_string(),
+            cursor_start: 0,
+            cursor_end: 9,
+        };
+        let mut jp = vec![0u8; 9];
+        assert_eq!(copy_stored_event_text(&preedit_ev, jp.as_mut_ptr(), 9), 9);
+        assert_eq!(jp.as_slice(), "日本語".as_bytes());
+
+        let empty_ev = StoredEvent::ImePreedit {
+            window_id: 1,
+            text: String::new(),
+            cursor_start: -1,
+            cursor_end: -1,
+        };
+        assert_eq!(copy_stored_event_text(&empty_ev, std::ptr::null_mut(), 0), 0);
+        assert_eq!(copy_stored_event_text(&txt_ev, std::ptr::null_mut(), 4), -1);
+        assert_eq!(copy_stored_event_text(&txt_ev, buf.as_mut_ptr(), -1), -1);
+
+        let non_text = StoredEvent::Close { window_id: 1 };
+        assert_eq!(copy_stored_event_text(&non_text, buf.as_mut_ptr(), 4), -1);
+
+        unsafe {
+            assert_eq!(rt_winit_event_text_copy(i64::MAX, buf.as_mut_ptr(), 4), -1);
+            assert_eq!(rt_winit_event_text_copy(1, std::ptr::null_mut(), 4), -1);
+            assert_eq!(rt_winit_event_text_copy(1, buf.as_mut_ptr(), -1), -1);
+        }
+
+        assert_eq!(ime_purpose_from_code(0), Some(ImePurpose::Normal));
+        assert_eq!(ime_purpose_from_code(1), Some(ImePurpose::Password));
+        assert_eq!(ime_purpose_from_code(2), Some(ImePurpose::Terminal));
+        assert_eq!(ime_purpose_from_code(-1), None);
+        assert_eq!(ime_purpose_from_code(3), None);
+
+        assert_eq!(rt_winit_window_set_ime_allowed(i64::MAX, 1), 0);
+        assert_eq!(rt_winit_window_set_ime_cursor_area(i64::MAX, 0, 0), 0);
+        assert_eq!(
+            rt_winit_window_set_ime_cursor_area(1, 0, ((-1_i64 & 0xFFFF_FFFF) << 32) | 10),
+            0
+        );
+        assert_eq!(rt_winit_window_set_ime_purpose(i64::MAX, 0), 0);
+        assert_eq!(rt_winit_window_set_ime_purpose(1, 99), 0);
+    }
+
+    #[test]
+    fn csd_env_defaults_to_auto_native_and_honors_explicit_flags() {
+        assert!(!csd_enabled_from_value(None));
+        assert!(!csd_enabled_from_value(Some("0")));
+        assert!(!csd_enabled_from_value(Some("false")));
+        assert!(!csd_enabled_from_value(Some("off")));
+        assert!(csd_enabled_from_value(Some("1")));
+        assert!(csd_enabled_from_value(Some("true")));
+        assert!(csd_enabled_from_value(Some("on")));
+    }
+
+    #[test]
+    fn buffer_age_repair_handles_ages_0_1_2_3_and_expired_history() {
+        let mut history: VecDeque<(u32, u32, u32, u32)> = VecDeque::new();
+        // Frame 1 presented rect (10, 10, 50, 50)
+        history.push_back((10, 10, 50, 50));
+        // Frame 2 presented rect (200, 100, 260, 140)
+        history.push_back((200, 100, 260, 140));
+        let cur = (300, 200, 340, 230);
+
+        // Age 0 (fresh / unknown buffer) -> full repair
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 0, &history, 800, 600),
+            (0, 0, 800, 600)
+        );
+        // Age 1 (same backbuffer as last present) -> current damage only
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 1, &history, 800, 600),
+            cur
+        );
+        // Age 2 (double-buffered alternating) -> union cur + previous 1
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 2, &history, 800, 600),
+            (200, 100, 340, 230)
+        );
+        // Age 3 (triple-buffered) -> union cur + previous 2
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 3, &history, 800, 600),
+            (10, 10, 340, 230)
+        );
+        // Age 4 (> history.len() + 1, expired history) -> full repair
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 4, &history, 800, 600),
+            (0, 0, 800, 600)
+        );
+    }
+
+    #[test]
+    fn frame_mode_and_platform_capabilities_resolve_with_native_fallback() {
+        // macOS (AppKit): supports Integrated titlebar + preserves scaled left traffic-light reservation
+        let mac_auto_plain = query_surface_frame_capabilities(
+            SURFACE_KIND_APPKIT,
+            FrameMode::Auto,
+            false,
+            false,
+            true,
+            Option::None,
+            2.0,
+            Option::None,
+        );
+        assert!(mac_auto_plain.supports_integrated_titlebar);
+        assert_eq!(mac_auto_plain.confirmed_frame_mode, FrameMode::Native);
+        assert_eq!(mac_auto_plain.left_reserved_px, 160);
+        assert_eq!(mac_auto_plain.right_reserved_px, 0);
+
+        let mac_auto_controls = query_surface_frame_capabilities(
+            SURFACE_KIND_APPKIT,
+            FrameMode::Auto,
+            true,
+            false,
+            true,
+            Option::None,
+            1.0,
+            Some(84),
+        );
+        assert_eq!(mac_auto_controls.confirmed_frame_mode, FrameMode::Integrated);
+        assert_eq!(mac_auto_controls.left_reserved_px, 84);
+
+        // Windows (Win32): Integrated with controls, right caption reservation scaled
+        let win_integrated = query_surface_frame_capabilities(
+            SURFACE_KIND_WIN32,
+            FrameMode::Auto,
+            true,
+            false,
+            true,
+            Option::None,
+            1.5,
+            Option::None,
+        );
+        assert_eq!(win_integrated.confirmed_frame_mode, FrameMode::Integrated);
+        assert_eq!(win_integrated.right_reserved_px, 207);
+        assert_eq!(win_integrated.left_reserved_px, 0);
+
+        // X11: Integrated falls back cleanly to Native + client-space toolbar; EWMH supported
+        let x11_fallback = query_surface_frame_capabilities(
+            SURFACE_KIND_XLIB,
+            FrameMode::Integrated,
+            true,
+            false,
+            true,
+            Option::None,
+            1.0,
+            Option::None,
+        );
+        assert!(!x11_fallback.supports_integrated_titlebar);
+        assert!(x11_fallback.supports_ewmh_moveresize);
+        assert_eq!(x11_fallback.confirmed_frame_mode, FrameMode::Native);
+
+        // Wayland: SSD available -> Native; SSD absent -> requires CSD -> Client
+        let wl_ssd = query_surface_frame_capabilities(
+            SURFACE_KIND_WAYLAND,
+            FrameMode::Auto,
+            true,
+            true,
+            true,
+            Option::None,
+            1.0,
+            Option::None,
+        );
+        assert!(wl_ssd.supports_xdg_decoration);
+        assert!(!wl_ssd.requires_client_decorations);
+        assert_eq!(wl_ssd.confirmed_frame_mode, FrameMode::Native);
+        assert_eq!(
+            negotiate_wayland_decoration(FrameMode::Auto, true, Option::None),
+            WaylandDecorationIntent::ServerSide
+        );
+
+        let wl_csd = query_surface_frame_capabilities(
+            SURFACE_KIND_WAYLAND,
+            FrameMode::Auto,
+            true,
+            false,
+            false,
+            Option::None,
+            1.0,
+            Option::None,
+        );
+        assert!(wl_csd.requires_client_decorations);
+        assert_eq!(wl_csd.confirmed_frame_mode, FrameMode::Client);
+        assert_eq!(
+            negotiate_wayland_decoration(FrameMode::Auto, false, Option::None),
+            WaylandDecorationIntent::ClientSide
+        );
+
+        // Legacy SIMPLE_GUI_CSD=1 and =0 overrides on Auto
+        assert_eq!(
+            resolve_frame_mode(FrameMode::Auto, false, true, false, Some("1")),
+            FrameMode::Client
+        );
+        assert_eq!(
+            resolve_frame_mode(FrameMode::Auto, true, true, true, Some("0")),
+            FrameMode::Native
+        );
+    }
+
+    #[test]
+    fn chrome_hit_map_enforces_precedence_and_zero_widget_drag_overlap() {
+        // Deliberately supply a full-width drag caption rect (0..1000, 0..38) that
+        // overlaps caption buttons, interactive widgets, and top resize edge to prove
+        // ChromeHitMap carves out every blocker and guarantees ZERO overlap.
+        let entries = [
+            (TitleBarHitZone::Caption, ChromeHitRect::new(0, 0, 1000, 38)),
+            (TitleBarHitZone::ResizeEdge(1), ChromeHitRect::new(8, 0, 984, 4)),
+            (TitleBarHitZone::ResizeEdge(6), ChromeHitRect::new(0, 0, 8, 8)),
+            (TitleBarHitZone::Minimize, ChromeHitRect::new(874, 2, 28, 24)),
+            (TitleBarHitZone::Maximize, ChromeHitRect::new(910, 2, 28, 24)),
+            (TitleBarHitZone::Close, ChromeHitRect::new(946, 2, 28, 24)),
+            (TitleBarHitZone::InteractiveWidget, ChromeHitRect::new(16, 6, 240, 28)), // Tabs
+            (TitleBarHitZone::InteractiveWidget, ChromeHitRect::new(264, 6, 224, 28)), // Search
+            (TitleBarHitZone::InteractiveWidget, ChromeHitRect::new(496, 6, 48, 28)), // Disabled Share
+        ];
+        let map = ChromeHitMap::from_entries(7, FrameMode::Client, &entries);
+        assert!(map.verify_zero_overlap());
+
+        // 1. Caption buttons win even at py=3 inside top resize border band!
+        assert_eq!(map.hit_test(950, 3), TitleBarHitZone::Close);
+        assert_eq!(map.hit_test(915, 3), TitleBarHitZone::Maximize);
+        assert_eq!(map.hit_test(880, 3), TitleBarHitZone::Minimize);
+
+        // 2. Interactive (and disabled) header widgets win and NEVER report Caption
+        assert_eq!(map.hit_test(100, 18), TitleBarHitZone::InteractiveWidget);
+        assert_eq!(map.hit_test(320, 18), TitleBarHitZone::InteractiveWidget);
+        assert_eq!(map.hit_test(510, 18), TitleBarHitZone::InteractiveWidget);
+
+        // 3. Resize edges win outside caption buttons & widgets
+        assert_eq!(map.hit_test(2, 2), TitleBarHitZone::ResizeEdge(6));
+        assert_eq!(map.hit_test(600, 2), TitleBarHitZone::ResizeEdge(1));
+
+        // 4. Blank titlebar space resolves to Caption drag
+        assert_eq!(map.hit_test(650, 20), TitleBarHitZone::Caption);
+
+        // 5. Below titlebar resolves to Client
+        assert_eq!(map.hit_test(400, 120), TitleBarHitZone::Client);
+    }
+
+    #[test]
+    fn win32_nchittest_wayland_and_x11_ewmh_intents_map_deterministically() {
+        let entries = [
+            (TitleBarHitZone::Caption, ChromeHitRect::new(0, 0, 800, 38)),
+            (TitleBarHitZone::InteractiveWidget, ChromeHitRect::new(80, 6, 200, 26)),
+            (TitleBarHitZone::ResizeEdge(7), ChromeHitRect::new(792, 592, 8, 8)),
+            (TitleBarHitZone::Close, ChromeHitRect::new(756, 6, 32, 26)),
+        ];
+        let map = ChromeHitMap::from_entries(1, FrameMode::Integrated, &entries);
+
+        // DwmDefWindowProc hit (e.g. Windows 11 Snap layout maximize button) takes top priority
+        assert_eq!(
+            resolve_win32_nchittest(Some(WIN32_HTMAXBUTTON), &map, 700, 12),
+            WIN32_HTMAXBUTTON
+        );
+        // Header widget returns HTCLIENT so Simple receives click/IME rather than HTCAPTION drag
+        assert_eq!(resolve_win32_nchittest(Option::None, &map, 120, 16), WIN32_HTCLIENT);
+        // Empty titlebar returns HTCAPTION
+        assert_eq!(resolve_win32_nchittest(Option::None, &map, 420, 16), WIN32_HTCAPTION);
+        // Resize corner returns HTBOTTOMRIGHT
+        assert_eq!(
+            resolve_win32_nchittest(Option::None, &map, 796, 596),
+            WIN32_HTBOTTOMRIGHT
+        );
+        assert_eq!(resolve_win32_nchittest(Option::None, &map, 760, 12), WIN32_HTCLOSE);
+
+        // Wayland & X11 move/resize intents
+        assert_eq!(
+            host_move_resize_intent_for_zone(TitleBarHitZone::Caption),
+            HostMoveResizeIntent::InteractiveMove
+        );
+        assert_eq!(
+            host_move_resize_intent_for_zone(TitleBarHitZone::ResizeEdge(5)),
+            HostMoveResizeIntent::InteractiveResize(ResizeDirection::NorthEast)
+        );
+        assert_eq!(
+            host_move_resize_intent_for_zone(TitleBarHitZone::InteractiveWidget),
+            HostMoveResizeIntent::None
+        );
+        assert_eq!(
+            x11_ewmh_moveresize_direction(TitleBarHitZone::Caption),
+            Some(X11_EWMH_MOVERESIZE_MOVE)
+        );
+        assert_eq!(
+            x11_ewmh_moveresize_direction(TitleBarHitZone::ResizeEdge(6)),
+            Some(X11_EWMH_MOVERESIZE_SIZE_TOPLEFT)
+        );
+        assert_eq!(
+            x11_ewmh_moveresize_direction(TitleBarHitZone::InteractiveWidget),
+            Option::None
+        );
+    }
+
+    #[test]
+    fn frame_capabilities_and_chrome_hit_ffi_fail_closed_on_invalid_inputs() {
+        let mut out = [0_i32; 8];
+        assert_eq!(
+            spl_winit_query_frame_capabilities(0, 0, 0, out.as_mut_ptr() as i64, 8),
+            0
+        );
+        assert_eq!(
+            spl_winit_query_frame_capabilities(i64::MAX, 0, 0, out.as_mut_ptr() as i64, 8),
+            0
+        );
+        assert_eq!(spl_winit_query_frame_capabilities(1, 0, 0, 0, 8), 0);
+        assert_eq!(
+            spl_winit_query_frame_capabilities(1, 0, 0, out.as_mut_ptr() as i64, 7),
+            0
+        );
+        assert_eq!(
+            spl_winit_query_frame_capabilities(1, 99, 0, out.as_mut_ptr() as i64, 8),
+            0
+        );
+        assert_eq!(spl_winit_apply_frame_mode(i64::MAX, 0, 0), 0);
+        assert_eq!(spl_winit_apply_frame_mode(1, 99, 0), 0);
+        assert_eq!(spl_winit_set_chrome_hit_rects(0, 1, 1, 0, 0), 0);
+        assert_eq!(spl_winit_set_chrome_hit_rects(1, 1, 1, 0, 1), 0);
+        assert_eq!(
+            spl_winit_set_chrome_hit_rects(1, 1, 1, out.as_ptr() as i64, 1000),
+            0
+        );
+        assert_eq!(spl_winit_hit_test_chrome(0, 10, 10), -1);
+        assert_eq!(spl_winit_hit_test_chrome(i64::MAX, 10, 10), -1);
+    }
 }
+
+mod clipboard;
+mod open_files;

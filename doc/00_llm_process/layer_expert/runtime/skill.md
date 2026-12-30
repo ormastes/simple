@@ -220,3 +220,41 @@ outer `Option` box (`src/runtime/test/rt_option_release_local_selfcheck.c`).
 - **Registry mutex & generation claim lifecycle (`core_array.spl`):** All `array_registry_head` and `snapshot_array_index` mutations run under `array_registry_enter()`/`array_registry_leave()` (slot 1), never overlapping slot-0 `core_runtime_allocation_generation_{register,live,claim,cancel,finish}_v1`.
 - **O(1) invocation array unlink (`core_array.spl`, `core_snapshot_transfer.spl`):** Extended invocation headers (`owner != 0`) allocate 56 bytes (`@48` predecessor link) and register into `snapshot_array_index`, checked via `snapshot_array_owner_indexed`.
 - **Split timed/file-view Linux AArch64 runtime:** `core_file_view_*_linux_aarch64.spl`, `core_timed_*_linux_aarch64.spl`, `core_process_*_linux_aarch64.spl`, and `core_runtime_*_linux_aarch64.spl` compose cleanly with `simple-core-array-ops-authority.shs` and `simple-core-bdd-authority.shs`.
+
+## Isolated-thread worker arguments (2026-12-22)
+
+A raw i64 worker needs both boxed integer forms undone: the immediate `v << 3`
+and the heap box of |v| >= 2^60. `rt_native_worker_arg`
+(`src/runtime/runtime_thread.c`) does it once, on the spawner thread, because the
+box can belong to the spawner's transient scope. Coverage:
+`src/runtime/test/rt_thread_raw_worker_arg_selfcheck.c`, run by
+`check-rt-thread-owner-contract.shs`. The Rust twin is `native_worker_arg` in
+`executor.rs`, covered by `executor_tests.rs`. Never allocate a runtime object
+inside a `with_typed_ptr` closure: it holds a registry shard lock.
+An object a thread uses later must be pinned (`heap_pin` in `value/objects.rs`):
+the spawner's transient scope may end first. Tests that need exact live-object
+counts, or that cannot be undone, use `own_process_test.rs`, never `fork`.
+
+The closure word of a spawn or pool submit must name code or a readable record of
+code. `spl_native_callable_shape` (`rt_native_code_probe_private.h`) is the one check;
+spawn and `rt_pool_submit` return 0 for anything else, state submits -3. Callers must
+test the handle: 0 never ran the closure. On Linux that needs `/proc/self/maps`, because JIT code
+is in no ELF segment. The BSDs cannot tell and take the word as given. `done` is
+release/acquire and `joined` is swapped: keep any new field of `RtThreadData`
+either atomic or written before the handle is published. Reach it only through
+`spl_thread_data_acquire`, which holds a reference: another thread may free the handle
+during a join. The Rust twins are `native_callable` and `thread_of` in `executor.rs`;
+isolated and limited threads share one table there.
+
+## Tables keyed by an object's address (2026-12-30)
+
+`rt_pointer_hash` (`src/runtime/rt_pointer_hash_private.h`) keeps the objects of one
+kilobyte together, so neighbours in memory share cache lines in the table; a hash that
+scatters each object cost 44 % of a rendered web page. A wider window clusters too much:
+with 4 KiB a miss takes three times as long at 70 % load. Not for the heap
+registry: `core_dict_scope_read_heap_v1` gives up after 64 slots, so it needs short runs. Tables and arrays from 4 MB up
+ask for huge pages (`rt_huge_pages`, `runtime_oom_private.h`). A changing 1280x800 web
+page went from 65 to 49 ms and at 4K from 116 to 86 ms, with the same pixels, together
+with fewer copies in the font renderer and in `_html_draw_ir_resolved_text_command`.
+On the hosted native lane a changing web frame still keeps about 36 MB: objects are not
+freed there.

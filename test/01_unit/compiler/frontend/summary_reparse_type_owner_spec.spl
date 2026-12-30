@@ -1,0 +1,80 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+"""
+# Summary re-parse: a type keeps the module that declared it
+
+## Overview
+
+Prevention spec of bug `stage2_parse_shard_segv_named_type_find_2026-11-13`.
+The crash read `named_type_modules`, the list that says which module declared
+each named type, after its memory was reclaimed. The fix parses the summary on
+fresh pools and puts the caller's pools back, that list included. If the list
+or the current module is lost on the way back, a type name that two modules
+share resolves to the wrong one. `public_summary_validation_parse_isolation_spec`
+checks the size of the pools; this spec checks who owns the types.
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.snapshot_contract_v1.{LogicalSourcePathV1, PathSemanticsV1}
+use compiler.frontend.cache_artifact.*
+use compiler.core.types.{reset_all_pools, named_type_register, named_type_find, named_type_set_current_module,
+    flat_pool_state_take, flat_pool_state_install, TYPE_I64, TYPE_TEXT}
+
+fn fact(kind: FrontendPublicFactKindV1, bytes: text) -> FrozenPublicFactV1:
+    FrozenPublicFactV1(
+        fact_kind: kind,
+        stable_symbol_id: "sym:other",
+        canonical_bytes: bytes,
+        is_public: true,
+        contains_executable_body: false,
+        contains_private_source: false,
+        dependency_symbol_ids: [],
+    )
+
+# A summary that names a type `Foo` of its own.
+fn summary_input() -> PublicSummaryProjectionInputV1:
+    val decl = "pub extern fn other(value: Foo) -> Foo"
+    PublicSummaryProjectionInputV1(
+        snapshot_id: sha256_text("snapshot"),
+        logical_path: LogicalSourcePathV1(
+            repository_namespace_digest: sha256_text("repo"),
+            module_relative_utf8: "pkg/third.spl",
+            path_semantics: PathSemanticsV1.CaseSensitiveNfc,
+        ),
+        source_blob_digest: sha256_text("source"),
+        compiler_owner_digest: sha256_text("compiler"),
+        grammar_digest: sha256_text("grammar"),
+        facts: [fact(FrontendPublicFactKindV1.ForwardDeclaration, decl),
+                fact(FrontendPublicFactKindV1.Declaration, decl)],
+    )
+
+# Registers `Foo` in two modules and leaves the first one current.
+fn two_owners() -> [i64]:
+    reset_all_pools()
+    named_type_set_current_module("pkg/first.spl")
+    val first = named_type_register("Foo", ["x"], [TYPE_I64])
+    named_type_set_current_module("pkg/second.spl")
+    val second = named_type_register("Foo", ["y"], [TYPE_TEXT])
+    named_type_set_current_module("pkg/first.spl")
+    [first, second]
+
+describe "declaring module of a named type across the summary re-parse":
+    it "keeps the current module and both owners when a summary is validated":
+        val ids = two_owners()
+        expect(ids[0] == ids[1]).to_equal(false)
+        expect(project_public_summary_v1(summary_input()).is_ok()).to_equal(true)
+        val state = flat_pool_state_take()
+        flat_pool_state_install(state)
+        expect(state.named_type_current_module).to_equal("pkg/first.spl")
+        expect(state.named_type_modules).to_equal(["pkg/first.spl", "pkg/second.spl"])
+        reset_all_pools()
+
+    it "resolves a shared type name by module after the pools are put back":
+        val ids = two_owners()
+        val state = flat_pool_state_take()
+        flat_pool_state_install(state)
+        expect(named_type_find("Foo")).to_equal(ids[0])
+        named_type_set_current_module("pkg/second.spl")
+        expect(named_type_find("Foo")).to_equal(ids[1])
+        reset_all_pools()

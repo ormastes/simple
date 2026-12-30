@@ -128,18 +128,31 @@ fn local_use_count_in_function(func: MirFunction, local_id: i64) -> i64:
             return count
     count
 
-pub fn detect_gemm_add_pair(func: MirFunction, matmul_inst: MirInst, add_inst: MirInst) -> GemmAddFusion?:
+# Opcode check alone, for callers that ask about every adjacent pair: passing
+# the MirFunction to detect_gemm_add_pair copies it.
+# reason: yes/no opcode predicate over two MIR instructions; no domain value is carried
+@allow(primitive_api)
+pub fn is_gemm_add_candidate(matmul_inst: MirInst, add_inst: MirInst) -> bool:
     gemm_ensure_discriminants()
     if rt_enum_discriminant(matmul_inst.kind) != _gemm_binop_disc_cached or rt_enum_discriminant(add_inst.kind) != _gemm_binop_disc_cached:
+        return false
+    match matmul_inst.kind:
+        case BinOp(_, matmul_op, _, _):
+            if rt_enum_discriminant(matmul_op) != rt_enum_discriminant(MirBinOp.MatMul):
+                return false
+            match add_inst.kind:
+                case BinOp(_, add_op, _, _):
+                    rt_enum_discriminant(add_op) == rt_enum_discriminant(MirBinOp.BroadcastAdd)
+                case _: false
+        case _: false
+
+pub fn detect_gemm_add_pair(func: MirFunction, matmul_inst: MirInst, add_inst: MirInst) -> GemmAddFusion?:
+    if not is_gemm_add_candidate(matmul_inst, add_inst):
         return None
     match matmul_inst.kind:
-        case BinOp(matmul_dest, matmul_op, matmul_left, matmul_right):
-            if rt_enum_discriminant(matmul_op) != rt_enum_discriminant(MirBinOp.MatMul):
-                return None
+        case BinOp(matmul_dest, _, matmul_left, matmul_right):
             match add_inst.kind:
-                case BinOp(add_dest, add_op, add_left, add_right):
-                    if rt_enum_discriminant(add_op) != rt_enum_discriminant(MirBinOp.BroadcastAdd):
-                        return None
+                case BinOp(add_dest, _, add_left, add_right):
                     if not local_is_temp(func, matmul_dest.id):
                         return None
                     if local_use_count_in_function(func, matmul_dest.id) != 1:

@@ -11,7 +11,7 @@ use compiler.hir.primitive_method_identity.{hir_primitive_owner_name, hir_primit
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_definitions.*
 use compiler.frontend.parser_types.*
-use compiler.frontend.parser_types.{ParserFunction, ImportItem, Param}
+use compiler.frontend.parser_types.{ParserFunction, ParserFunctionAlias, ImportItem, Param}
 use compiler.frontend.parser_types_expr.*
 use compiler.frontend.parser_types_expr.{StmtKind, Expr}  # explicit: a glob is not an import-origin for surface projection
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
@@ -268,14 +268,14 @@ impl HirLowering:
         var idx = 0
         while idx < cls_keys.len():
             val name = cls_keys[idx]
-            val class_symbol = self.define_own_module_type(name, SymbolKind.Class, decl_span, decl_visibility, mod_name)
-            self.bind_source_declaration_origin_v1(source_intents, class_symbol, "class", name)
             # Cycle-153: guard-first double access (the 10/10 extraction form);
             # the bare annotated dict-value bind drew the corrupting copy.
             if not module_classes.has(name):
                 idx = idx + 1
                 continue
             val class_decl: ParserClass = module_classes[name]
+            val class_symbol = self.define_own_module_type(name, SymbolKind.Class, class_decl.span, decl_visibility, mod_name)
+            self.bind_source_declaration_origin_v1(source_intents, class_symbol, "class", name)
             self.register_nominal_type_template(class_symbol, class_decl.type_params, self.module_filename)
             if class_decl.type_params.len() == 0:
                 self.nongeneric_record_owners[class_symbol.id] = true
@@ -287,14 +287,14 @@ impl HirLowering:
         idx = 0
         while idx < str_keys.len():
             val name = str_keys[idx]
-            val struct_symbol = self.define_own_module_type(name, SymbolKind.Struct, decl_span, decl_visibility, mod_name)
-            self.bind_source_declaration_origin_v1(source_intents, struct_symbol, "struct", name)
-            self.publish_own_struct_identity(name, struct_symbol, decl_span)
             # Cycle-153: guard-first double access.
             if not module_structs.has(name):
                 idx = idx + 1
                 continue
             val struct_decl: ParserStruct = module_structs[name]
+            val struct_symbol = self.define_own_module_type(name, SymbolKind.Struct, struct_decl.span, decl_visibility, mod_name)
+            self.bind_source_declaration_origin_v1(source_intents, struct_symbol, "struct", name)
+            self.publish_own_struct_identity(name, struct_symbol, struct_decl.span)
             self.register_nominal_type_template(struct_symbol, struct_decl.type_params, self.module_filename)
             if struct_decl.type_params.len() == 0:
                 self.nongeneric_record_owners[struct_symbol.id] = true
@@ -306,7 +306,11 @@ impl HirLowering:
         idx = 0
         while idx < enum_keys.len():
             val name = enum_keys[idx]
-            val enum_symbol = self.define_own_module_type(name, SymbolKind.Enum, decl_span, decl_visibility, mod_name)
+            var enum_span = decl_span
+            if module_enums.has(name):
+                val enum_decl_span_src: ParserEnum = module_enums[name]
+                enum_span = enum_decl_span_src.span
+            val enum_symbol = self.define_own_module_type(name, SymbolKind.Enum, enum_span, decl_visibility, mod_name)
             self.bind_source_declaration_origin_v1(source_intents, enum_symbol, "enum", name)
             if module_enums.has(name):
                 val enum_decl: ParserEnum = module_enums[name]
@@ -375,6 +379,8 @@ impl HirLowering:
             if is_own_alias:
                 self.bind_source_declaration_origin_v1(source_intents, alias_id, "type_alias", name)
                 self.register_type_alias_template(alias_id, alias_decl.type_, alias_decl.type_params, self.module_filename)
+                if alias_decl.is_deprecated:
+                    self.deprecated_symbol_ids[alias_id.id] = alias_decl.deprecated_message
                 # Alias formals never reach lower_type_param, so reject a const
                 # formal here: it would otherwise expand as a type parameter.
                 for parameter in alias_decl.type_params:
@@ -393,6 +399,58 @@ impl HirLowering:
         val module_functions = module.functions
         var fn_keys = module_functions.keys()
         fn_keys.sort()
+        idx = 0
+        while idx < fn_keys.len():
+            val pre_name = fn_keys[idx]
+            if module_functions.has(pre_name):
+                val pre_fn: ParserFunction = module_functions[pre_name]
+                if pre_fn.type_params.len() == 0 and pre_fn.has_return_type:
+                    val pre_ret: Type = pre_fn.return_type
+                    if parser_type_kind_named_name(pre_ret.kind) != "tuple":
+                        self.class_method_return_types_by_name["#local_fn_ret#" + pre_name] = self.lower_type(pre_ret)
+            idx = idx + 1
+        # Prescan non-generic same-module class/struct/enum/impl method declared
+        # return types so untyped functions ending in a method call (`d.get_b()`)
+        # resolve the declared return type before body lowering.
+        var pre_impl_idx = 0
+        while pre_impl_idx < module.impls.len():
+            val pre_impl: Impl = module.impls[pre_impl_idx]
+            if pre_impl.type_params.len() == 0:
+                val pre_owner_name = parser_type_kind_named_name(pre_impl.type_.kind)
+                if pre_owner_name != "":
+                    val pre_local_owner = self.symbols.lookup_qualified_type_raw(self.module_filename, pre_owner_name)
+                    val pre_owner_sym = if pre_local_owner >= 0: SymbolId(id: pre_local_owner) else: self.symbols.lookup_or_invalid(pre_owner_name)
+                    if pre_owner_sym.is_valid():
+                        if val pre_owner_info = self.symbols.get_symbol_raw(pre_owner_sym.id):
+                            val pre_is_nominal = pre_owner_info.kind == SymbolKind.Struct or pre_owner_info.kind == SymbolKind.Class or pre_owner_info.kind == SymbolKind.Enum
+                            val pre_is_own = hir_symbol_owner_module(pre_owner_info.defining_module ?? "") == hir_symbol_owner_module(self.module_filename)
+                            if pre_is_nominal and pre_is_own and self.owner_type_param_names_raw(pre_owner_sym.id).len() == 0:
+                                val pre_saved_self_type = self.current_method_self_type
+                                val pre_saved_self_id = self.current_method_self_symbol_id
+                                self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(pre_owner_sym, []), span: decl_span))
+                                self.current_method_self_symbol_id = pre_owner_sym.id
+                                var pre_mkeys = pre_impl.methods.keys()
+                                pre_mkeys.sort()
+                                var pre_mi = 0
+                                while pre_mi < pre_mkeys.len():
+                                    val pre_mname = pre_mkeys[pre_mi]
+                                    if pre_impl.methods.has(pre_mname):
+                                        val pre_method: ParserFunction = pre_impl.methods[pre_mname]
+                                        if not pre_method.is_static and pre_method.type_params.len() == 0 and pre_method.has_return_type:
+                                            val pre_mret: Type = pre_method.return_type
+                                            if parser_type_kind_named_name(pre_mret.kind) != "tuple":
+                                                val lowered_mret = self.lower_type(pre_mret)
+                                                val bare_mkey = pre_owner_name + "::" + pre_mname
+                                                if not self.class_method_return_types_by_name.has(bare_mkey):
+                                                    self.class_method_return_types_by_name[bare_mkey] = lowered_mret
+                                                if self.module_filename != "":
+                                                    val qual_mkey = self.module_filename + "." + bare_mkey
+                                                    if not self.class_method_return_types_by_name.has(qual_mkey):
+                                                        self.class_method_return_types_by_name[qual_mkey] = lowered_mret
+                                    pre_mi = pre_mi + 1
+                                self.current_method_self_type = pre_saved_self_type
+                                self.current_method_self_symbol_id = pre_saved_self_id
+            pre_impl_idx = pre_impl_idx + 1
         idx = 0
         while idx < fn_keys.len():
             val name = fn_keys[idx]
@@ -426,11 +484,92 @@ impl HirLowering:
                     val bare_elems = self.bare_tuple_return_elements_v1(fn_decl)
                     if bare_elems.len() > 0:
                         self.fn_tuple_returns[name] = bare_elems
-            val declared_function = self.symbols.define(name, SymbolKind.Function, fn_type, decl_span, decl_visibility, false, mod_name)
+            elif fn_decl.type_params.len() == 0:
+                if val inferred_sig = fn_type:
+                    match inferred_sig.kind:
+                        case HirTypeKind.Function(_, inferred_ret, _):
+                            match inferred_ret.kind:
+                                case HirTypeKind.Tuple(inferred_elems):
+                                    if inferred_elems.len() > 0:
+                                        self.fn_tuple_returns[name] = inferred_elems
+                                case _: ()
+                        case _: ()
+            val declared_function = self.symbols.define(name, SymbolKind.Function, fn_type, fn_decl.span, decl_visibility, false, mod_name)
             self.record_fn_receiver_copy_metadata(declared_function.id, fn_decl, false)
             self.symbols.mark_generic_callable(declared_function, fn_decl.type_params.len())
             self.prescan_generic_function_return(declared_function, fn_decl)
             self.bind_source_declaration_origin_v1(source_intents, declared_function, "function", name)
+            idx = idx + 1
+
+        # Resolve external/imported/builtin function aliases (same-module targets
+        # were already synthesized into module.functions by the flat AST bridge)
+        # and record @deprecated alias metadata for call-site warnings.
+        val module_fn_aliases = module.function_aliases
+        var fn_alias_keys = module_fn_aliases.keys()
+        fn_alias_keys.sort()
+        idx = 0
+        while idx < fn_alias_keys.len():
+            val fa_name = fn_alias_keys[idx]
+            val fa_decl: ParserFunctionAlias = module_fn_aliases[fa_name]
+            if module_functions.has(fa_name):
+                if fa_decl.is_deprecated:
+                    val synth_sym_id = self.symbols.lookup_or_invalid(fa_name)
+                    if synth_sym_id.is_valid():
+                        self.deprecated_symbol_ids[synth_sym_id.id] = fa_decl.deprecated_message
+                idx = idx + 1
+                continue
+            if fa_decl.target == "":
+                idx = idx + 1
+                continue
+            var fa_cur = fa_decl.target
+            var fa_seen: [text] = [fa_name]
+            var fa_cyclic = false
+            while module_fn_aliases.contains_key(fa_cur):
+                if fa_seen.contains(fa_cur):
+                    fa_cyclic = true
+                    break
+                fa_seen.push(fa_cur)
+                val next_fa: ParserFunctionAlias = module_fn_aliases[fa_cur]
+                fa_cur = next_fa.target
+            if fa_cyclic:
+                self.error("cyclic function alias `" + fa_name + "`", fa_decl.span)
+                idx = idx + 1
+                continue
+            val target_sym_id = self.symbols.lookup_or_invalid(fa_cur)
+            if target_sym_id.is_valid():
+                if val target_sym = self.symbols.get_symbol_raw(target_sym_id.id):
+                    val alias_sym = self.symbols.define(fa_name, target_sym.kind, target_sym.type_, fa_decl.span, fa_decl.visibility, target_sym.is_mutable, target_sym.defining_module)
+                    self.symbols.rename_symbol(alias_sym, target_sym.name)
+                    if target_sym.generic_param_count > 0:
+                        self.symbols.mark_generic_callable(alias_sym, target_sym.generic_param_count)
+                    # Copy call-arity, parameter types, generic return, free-me, and handle
+                    # metadata from the target symbol so imported/extern function aliases
+                    # preserve default args, named args, and arity/mutability validation.
+                    self.copy_call_arity_row(target_sym_id.id, alias_sym.id)
+                    if val target_decl_params = target_sym.declared_param_types_v1:
+                        self.symbols.mark_declared_callable_params_v1(alias_sym, Some(target_decl_params))
+                    val target_key = target_sym_id.id.to_text()
+                    val alias_key = alias_sym.id.to_text()
+                    if self.class_method_return_types_by_name.has("#fn_ret#" + target_key):
+                        self.class_method_return_types_by_name["#fn_ret#" + alias_key] = self.class_method_return_types_by_name["#fn_ret#" + target_key]
+                    if self.struct_type_param_names_by_name.has("#fn_tp#" + target_key):
+                        self.struct_type_param_names_by_name["#fn_tp#" + alias_key] = self.struct_type_param_names_by_name["#fn_tp#" + target_key]
+                    if self.free_me_function_symbols.contains_key(target_sym_id.id):
+                        self.free_me_function_symbols[alias_sym.id] = true
+                    if self.callable_return_handles.contains_key(target_sym_id.id):
+                        val ret_handle_spec = self.callable_return_handles[target_sym_id.id]
+                        self.callable_return_handles[alias_sym.id] = ret_handle_spec
+                        self.callable_return_handles_by_name[fa_name] = ret_handle_spec
+                    if fa_decl.is_deprecated:
+                        self.deprecated_symbol_ids[alias_sym.id] = fa_decl.deprecated_message
+                else:
+                    self.error("unresolved function alias target `" + fa_cur + "` for `" + fa_name + "`", fa_decl.span)
+            elif fa_cur == "print" or fa_cur == "eprint" or fa_cur == "len" or fa_cur == "sqrt" or fa_cur == "floor" or fa_cur == "ceil" or fa_cur == "abs" or fa_cur == "exit" or fa_cur == "panic" or fa_cur == "str" or fa_cur == "int" or fa_cur == "float" or fa_cur == "bool" or fa_cur == "assert":
+                self.builtin_function_aliases[fa_name] = fa_cur
+                if fa_decl.is_deprecated:
+                    self.deprecated_aliases[fa_name] = fa_decl.deprecated_message
+            else:
+                self.error("unresolved function alias target `" + fa_cur + "` for `" + fa_name + "`", fa_decl.span)
             idx = idx + 1
 
         val module_constants = module.constants
@@ -451,14 +590,16 @@ impl HirLowering:
                     val shape_t = self.unannotated_const_type(constant.value, decl_span)
                     if hir_const_type_settled(shape_t):
                         constant_type = Some(shape_t)
-            val declared_constant = self.symbols.define(name, SymbolKind.Const, constant_type, decl_span, decl_visibility, false, mod_name)
+            val declared_constant = self.symbols.define(name, SymbolKind.Const, constant_type, decl_span, decl_visibility, constant.is_mutable, mod_name)
             self.local_annotation_provenance[declared_constant.id] = constant.has_type_
+            self.module_const_spans[declared_constant.id] = constant.span
+            self.note_parser_const_callback_v1(declared_constant, constant.value)
             self.bind_source_declaration_origin_v1(source_intents, declared_constant, "constant", name)
             val scalar_default_const = module_surface_extract_scalar_const_v1(constant)
             self.record_scalar_default_const_v1(
                 declared_constant.id,
                 name,
-                scalar_default_const.has_scalar_literal,
+                not constant.is_mutable and scalar_default_const.has_scalar_literal,
                 scalar_default_const.kind,
                 scalar_default_const.int_val,
                 scalar_default_const.float_val,
@@ -473,6 +614,15 @@ impl HirLowering:
                         self.scalar_const_pattern_symbols = self.scalar_const_pattern_symbols.push(declared_constant.id)
                         self.scalar_const_pattern_values = self.scalar_const_pattern_values.push(constant_value)
                     case _: ()
+            idx = idx + 1
+
+        idx = 0
+        while idx < const_keys.len():
+            val alias_name = const_keys[idx]
+            val alias_const: ParserConst = module_constants[alias_name]
+            val alias_sym = self.symbols.lookup_or_invalid(alias_name)
+            if alias_sym.is_valid():
+                self.note_parser_const_callback_v1(alias_sym, alias_const.value)
             idx = idx + 1
 
         # Predeclare trait methods before function/class/struct bodies lower so
@@ -498,12 +648,16 @@ impl HirLowering:
                             val method_kind = if method.is_static: SymbolKind.Function else: SymbolKind.Method
                             var method_type: HirType? = None
                             if trait_decl.type_params.len() == 0:
+                                self.typing_trait_method = true
                                 method_type = self.declared_callable_type(method, Some(trait_sym))
-                            val declared_trait_method = self.symbols.define(method_name, method_kind, method_type, method.span, decl_visibility, false, mod_name)
+                                self.typing_trait_method = false
+                            val declared_trait_method = self.symbols.define(method_name, method_kind, method_type, method.span, decl_visibility, method.is_mutable and not method.is_static, mod_name)
                             self.record_call_arity_row(declared_trait_method.id, method, not method.is_static)
                     self.current_method_self_type = saved_trait_self
                     val _ = self.swap_current_trait_assoc_names_in_place(saved_trait_assoc_names)
             trait_method_idx = trait_method_idx + 1
+
+        self.record_trait_unit_methods_v1(module.impls, module_traits)
 
         # Declare impl methods
         var impl_idx = 0
@@ -582,9 +736,39 @@ impl HirLowering:
                 # actual generic scope.
                 var method_type: HirType? = None
                 if impl_.type_params.len() == 0:
+                    self.typing_trait_method = self.trait_unit_methods.contains_key("{owner_name}::{name}")
                     method_type = self.declared_callable_type(method, owner_context)
-                val declared_method = self.symbols.define(symbol_name, symbol_kind, method_type, decl_span, decl_visibility, false, mod_name)
+                    self.typing_trait_method = false
+                val declared_method = self.symbols.define(symbol_name, symbol_kind, method_type, method.span, decl_visibility, method.is_mutable and not method.is_static, mod_name)
                 self.record_call_arity_row(declared_method.id, method, not method.is_static)
+                if impl_.type_params.len() > 0 and method.type_params.len() == 0 and not self.registering_import_symbols:
+                    val saved_impl_tp = self.prescan_type_parameters
+                    self.prescan_type_parameters = {}
+                    self.symbols.push_scope(ScopeKind.Impl)
+                    for impl_tp in impl_.type_params:
+                        val lowered_tp = self.lower_type_param(impl_tp)
+                        self.prescan_type_parameters[lowered_tp.symbol.id] = HirType(
+                            kind: HirTypeKind.TypeParam(lowered_tp.name, lowered_tp.bounds),
+                            span: lowered_tp.span)
+                    var generic_params: [HirType] = []
+                    val saved_any_depth = self.written_any_unsafe_depth
+                    self.written_any_unsafe_depth = saved_any_depth + 1
+                    var gpi = 0
+                    if not method.is_static and method.params.len() > 0:
+                        val first_gp: Param = method.params[0]
+                        if first_gp.name == "self" or first_gp.name == "me":
+                            gpi = 1
+                    while gpi < method.params.len():
+                        val gp: Param = method.params[gpi]
+                        if gp.has_type_:
+                            generic_params.push(self.lower_type(gp.type_))
+                        else:
+                            generic_params.push(HirType(kind: HirTypeKind.Error, span: gp.span))
+                        gpi = gpi + 1
+                    self.written_any_unsafe_depth = saved_any_depth
+                    self.symbols.pop_scope()
+                    self.prescan_type_parameters = saved_impl_tp
+                    self.generic_impl_method_params_v1[declared_method.id] = generic_params
                 if method.is_mutable and not method.is_static:
                     self.mutable_method_symbols[declared_method.id] = true
                     if owner_name != "":
@@ -615,8 +799,10 @@ impl HirLowering:
                             val owner_context: SymbolId? = if owner_symbol.is_valid() and primitive_default_symbol == "": Some(owner_symbol) else: None
                             var method_type: HirType? = None
                             if impl_.type_params.len() == 0:
+                                self.typing_trait_method = true
                                 method_type = self.declared_callable_type(trait_method, owner_context)
-                            val declared_default = self.symbols.define(method_symbol, symbol_kind, method_type, decl_span, decl_visibility, false, mod_name)
+                                self.typing_trait_method = false
+                            val declared_default = self.symbols.define(method_symbol, symbol_kind, method_type, trait_method.span, decl_visibility, trait_method.is_mutable and not trait_method.is_static, mod_name)
                             self.record_call_arity_row(declared_default.id, trait_method, not trait_method.is_static)
                             if trait_method.is_mutable and not trait_method.is_static:
                                 self.mutable_method_symbols[declared_default.id] = true

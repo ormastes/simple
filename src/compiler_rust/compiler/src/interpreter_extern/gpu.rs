@@ -1693,6 +1693,10 @@ pub fn rt_cuda_ctx_synchronize_fn(_args: &[Value]) -> Result<Value, CompileError
     #[cfg(not(feature = "cuda"))]
     {
         if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let r = unsafe { (fns.ctx_synchronize)() };
             return Ok(Value::Int(r as i64));
         }
@@ -2420,6 +2424,10 @@ pub fn rt_cuda_memcpy_dtod_fn(args: &[Value]) -> Result<Value, CompileError> {
                 if size < 0 {
                     return Ok(Value::Int(-1));
                 }
+                let ctx_rc = dl_ensure_context(fns);
+                if ctx_rc != 0 {
+                    return Ok(Value::Int(ctx_rc));
+                }
                 let r = unsafe { memcpy_dtod(dst as u64, src as u64, size as usize) };
                 return Ok(Value::Int(cuda_driver_status(r)));
             }
@@ -2439,6 +2447,10 @@ pub fn rt_cuda_memset_fn(args: &[Value]) -> Result<Value, CompileError> {
     #[cfg(not(feature = "cuda"))]
     {
         if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let r = unsafe { (fns.memset_d8)(ptr as u64, value as u8, size as usize) };
             return Ok(Value::Int(r as i64));
         }
@@ -2463,6 +2475,10 @@ pub fn rt_cuda_memset_d32_fn(args: &[Value]) -> Result<Value, CompileError> {
     #[cfg(not(feature = "cuda"))]
     {
         if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let r = unsafe { (fns.memset_d32)(ptr as u64, pattern as u32, count as usize) };
             return Ok(Value::Int(r as i64));
         }
@@ -2944,6 +2960,10 @@ pub fn rt_cuda_module_load_fn(args: &[Value]) -> Result<Value, CompileError> {
         if let Some(fns) = get_cuda_dl() {
             if let Some(module_load) = fns.module_load {
                 let c_path = c_string_or_error(path, "rt_cuda_module_load")?;
+                let ctx_rc = dl_ensure_context(fns);
+                if ctx_rc != 0 {
+                    return Ok(Value::Int(ctx_rc));
+                }
                 let mut module: *mut std::os::raw::c_void = std::ptr::null_mut();
                 let r = unsafe { module_load(&mut module, c_path.as_ptr()) };
                 if r == 0 {
@@ -2970,6 +2990,10 @@ pub fn rt_cuda_module_load_data_fn(args: &[Value]) -> Result<Value, CompileError
     {
         if let Some(fns) = get_cuda_dl() {
             let c_ptx = c_string_or_error(ptx, "rt_cuda_module_load_data")?;
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let mut module: *mut std::os::raw::c_void = std::ptr::null_mut();
             let r = unsafe { (fns.module_load_data)(&mut module, c_ptx.as_ptr() as *const std::os::raw::c_void) };
             if r == 0 {
@@ -3004,6 +3028,10 @@ pub fn rt_cuda_module_load_data_bytes_fn(args: &[Value]) -> Result<Value, Compil
             if ptx_ptr == 0 || ptx_len < 0 {
                 return Ok(Value::Int(-1));
             }
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let bytes = unsafe { std::slice::from_raw_parts(ptx_ptr as *const u8, ptx_len as usize) };
             // cuModuleLoadData accepts either NUL-terminated PTX text or a binary cubin/
             // fatbin image (self-describing via its header). CString::new() rejects any
@@ -3035,6 +3063,10 @@ pub fn rt_cuda_module_unload_fn(args: &[Value]) -> Result<Value, CompileError> {
     #[cfg(not(feature = "cuda"))]
     {
         if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let r = unsafe { (fns.module_unload)(module as *mut std::os::raw::c_void) };
             return Ok(Value::Int(r as i64));
         }
@@ -3054,6 +3086,10 @@ pub fn rt_cuda_module_get_function_fn(args: &[Value]) -> Result<Value, CompileEr
     {
         if let Some(fns) = get_cuda_dl() {
             let c_name = c_string_or_error(func_name, "rt_cuda_module_get_function")?;
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let mut func: *mut std::os::raw::c_void = std::ptr::null_mut();
             let r = unsafe {
                 (fns.module_get_function)(&mut func, module as *mut std::os::raw::c_void, c_name.as_ptr().cast())
@@ -3097,6 +3133,10 @@ pub fn rt_cuda_launch_kernel_fn(args: &[Value]) -> Result<Value, CompileError> {
     {
         if let Some(fns) = get_cuda_dl() {
             let c_name = c_string_or_error(func_name, "rt_cuda_launch_kernel")?;
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let mut func: *mut std::os::raw::c_void = std::ptr::null_mut();
             let r = unsafe {
                 (fns.module_get_function)(&mut func, module as *mut std::os::raw::c_void, c_name.as_ptr().cast())
@@ -3133,6 +3173,10 @@ pub fn rt_cuda_sync_fn(_args: &[Value]) -> Result<Value, CompileError> {
     #[cfg(not(feature = "cuda"))]
     {
         if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let r = unsafe { (fns.ctx_synchronize)() };
             return Ok(Value::Int(r as i64));
         }

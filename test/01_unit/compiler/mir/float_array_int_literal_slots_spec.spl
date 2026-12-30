@@ -1,0 +1,51 @@
+# @cover src/compiler/20.hir/hir_lowering/types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Integer literals in a slot declared as an array of floats, both lanes
+
+`native_int_literals_in_float_array_raw_bits_2026-12-23`: an integer literal
+that is an element or the fill of an array whose declared element type is f32
+or f64 is the float value at every slot whose declared type is known
+(declaration, assignment, return, tail, argument, field, added element,
+optional), on the interpreter as in native code. One fixture runs on both.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val FA_SLOTS = "slots 108 108 108 108 | calls 108 106 108 108 108 | fields 108 108 | more 108 108 108"
+
+fn fa_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "fa.spl", "fa", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("fa.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "Integer literals in a float array slot":
+    it "are floats on the interpreter":
+        val slots = file_read("test/fixtures/compiler/float_array_int_lit/slots.spl")
+        expect(fa_interpret(slots + "\nfn main() -> text:\n    report()\n")).to_equal(FA_SLOTS)
+
+    if host_os() != "linux":
+        skip("are floats in native code", "the link line uses Linux linker flags")
+    else:
+        it "are floats in native code":
+            val slots = file_read("test/fixtures/compiler/float_array_int_lit/slots.spl")
+            expect(native_program_output(slots + "\nfn main() -> i64:\n    print report()\n    0\n", "float_array_int_literal_slots")).to_equal(FA_SLOTS + "\n")

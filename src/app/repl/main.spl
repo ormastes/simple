@@ -4,7 +4,7 @@
 # Statements and binding RHS execute exactly once; pure declarations and
 # committed binding values persist across submissions without replaying side effects.
 
-extern fn stdin_read_char() -> text
+use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_line_raw}
 extern fn print_raw(s: text)
 
 fn _repl_stdout_write(value: text):
@@ -21,6 +21,8 @@ use app.io.mod.{env_get}
 use app.repl.session.{ReplSession, repl_eval_submission}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
+# Loaded, where the runtime defers imports, only at the call after the first prompt.
+use lazy app.spm.updates.session_hook.{updates_after_first_prompt}
 
 # Module-level session state
 var REPL_SESSION: ReplSession = ReplSession.create("bin/simple", "/tmp/simple_repl_init.spl")
@@ -30,6 +32,8 @@ var REPL_CONTINUATION: text = ""
 var REPL_IN_MULTILINE: bool = false
 var REPL_TEMP_PATH: text = ""
 var REPL_HISTORY_TEXT: text = ""
+# Quiet and machine log modes start with this already set.
+var REPL_UPDATE_HOOK_DONE: bool = false
 
 fn repl_init_temp_path():
     val pid = getpid()
@@ -82,14 +86,11 @@ fn repl_find_simple_binary() -> text:
 fn repl_read_line(prompt: text) -> text:
     _repl_stdout_write(prompt)
     stdout_flush()
-    var parts: [text] = []
-    while true:
-        val ch = stdin_read_char()
-        if ch == "":
-            return parts.join("")
-        parts.push(ch)
-        if ch == "\n":
-            return parts.join("")
+    # The first prompt is visible: this is the readiness point, once per session.
+    if not REPL_UPDATE_HOOK_DONE:
+        REPL_UPDATE_HOOK_DONE = true
+        updates_after_first_prompt(prompt)
+    stdin_read_line_raw()
 
 fn repl_print_banner():
     print "Simple Language REPL v0.2.0"
@@ -361,5 +362,8 @@ fn main() -> i64:
         if progress != "":
             print progress
             return 0
+        # Any explicit log option (--quiet, --llm, ...) selects a non-default
+        # output contract, so no notice is added to it.
+        REPL_UPDATE_HOOK_DONE = true
 
     run_repl()

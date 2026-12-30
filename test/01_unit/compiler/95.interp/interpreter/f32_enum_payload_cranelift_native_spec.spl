@@ -1,0 +1,95 @@
+# Cranelift native AOT regression for BUG-CRANELIFT-F32-ENUM-PAYLOAD-ZERO-20261210.
+#
+# Verifies that `compile --native --backend=cranelift` produces a standalone
+# native binary where `f32` enum payload bindings and mixed `f32`/`f64` tail
+# match merge slots return their exact values instead of `0.0 0.0`.
+use std.spec.engine_probe.{simple_binary}
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{write_file, file_delete, env_get, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.process_ops.{process_run_timeout}
+
+fn compiler_bin() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "":
+        return env_bin
+    simple_binary()
+
+fn compile_and_run_cranelift_native(tag: text, source: text) -> (text, text, i64):
+    val dir = get_temp_dir().replace("\\", "/")
+    val base = "{dir}/f32_cl_native_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val src_path = "{base}.spl"
+    val bin_path = "{base}.bin"
+    expect(write_file(src_path, source)).to_equal(true)
+    val (_cout, cerr, crc) = process_run_timeout(
+        compiler_bin(),
+        ["compile", src_path, "--native", "--backend=cranelift", "-o", bin_path],
+        120000
+    )
+    if crc != 0:
+        val _ = file_delete(src_path)
+        return ("", cerr, crc)
+    val (rout, rerr, rrc) = process_run_timeout(bin_path, [], 60000)
+    val _ = file_delete(src_path)
+    val _ = file_delete(bin_path)
+    (rout.replace("\r\n", "\n").trim(), rerr, rrc)
+
+val EXACT_REPRO_SOURCE =
+    "enum E:\n" +
+    "    A(f32)\n" +
+    "    B\n" +
+    "fn pay(e: E) -> f32:\n" +
+    "    match e:\n" +
+    "        E.A(v): v\n" +
+    "        E.B: 0.5\n" +
+    "fn main():\n" +
+    "    val g: f32 = 1.25\n" +
+    "    print(\"" + r"{pay(E.A(g))} {pay(E.B)}" + "\")\n"
+
+val MERGE_SHAPES_SOURCE =
+    "enum Shape:\n" +
+    "    Rect(i64, f32, f64)\n" +
+    "    Dot(f64)\n" +
+    "    Empty\n" +
+    "fn rect_width(s: Shape) -> f32:\n" +
+    "    match s:\n" +
+    "        Shape.Rect(_, w, _): w\n" +
+    "        Shape.Dot(_): 0.25\n" +
+    "        Shape.Empty: 0.75\n" +
+    "enum Tri:\n" +
+    "    A(f32)\n" +
+    "    C(f32)\n" +
+    "    B\n" +
+    "fn tri_payloads_first(t: Tri) -> f32:\n" +
+    "    match t:\n" +
+    "        Tri.A(v): v\n" +
+    "        Tri.C(w): w\n" +
+    "        Tri.B: 0.5\n" +
+    "fn tri_literal_first(t: Tri) -> f32:\n" +
+    "    match t:\n" +
+    "        Tri.B: 0.5\n" +
+    "        Tri.A(v): v\n" +
+    "        Tri.C(w): w\n" +
+    "fn main():\n" +
+    "    val g: f32 = 1.25\n" +
+    "    val h: f32 = 2.75\n" +
+    "    val w: f32 = 3.5\n" +
+    "    print(\"" + r"{tri_payloads_first(Tri.A(g))} {tri_payloads_first(Tri.C(h))} {tri_payloads_first(Tri.B)}" + "\")\n" +
+    "    print(\"" + r"{tri_literal_first(Tri.A(g))} {tri_literal_first(Tri.C(h))} {tri_literal_first(Tri.B)}" + "\")\n" +
+    "    print(\"" + r"{rect_width(Shape.Rect(7, w, 9.75))} {rect_width(Shape.Dot(1.0))} {rect_width(Shape.Empty)}" + "\")\n"
+
+describe "f32 enum payload under Cranelift native AOT":
+    it "prints 1.25 0.5 for the two-arm f32 payload and f64 literal tail match":
+        # @req REQ-SSPEC-UNIT
+        step("compile and run the exact f32 enum payload reproducer with --native --backend=cranelift")
+        val (out, _err, rc) = compile_and_run_cranelift_native("repro", EXACT_REPRO_SOURCE)
+        expect(rc).to_equal(0)
+        expect(out).to_equal("1.25 0.5")
+
+    it "preserves multi-field and three-arm mixed f32/f64 merge shapes in Cranelift native code":
+        # @req REQ-SSPEC-UNIT
+        step("compile and run multi-field and three-arm f32/f64 tail match shapes with --native --backend=cranelift")
+        val (out, _err, rc) = compile_and_run_cranelift_native("shapes", MERGE_SHAPES_SOURCE)
+        expect(rc).to_equal(0)
+        expect(out).to_equal("1.25 2.75 0.5\n1.25 2.75 0.5\n3.5 0.25 0.75")

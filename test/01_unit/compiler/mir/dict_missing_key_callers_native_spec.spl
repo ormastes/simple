@@ -1,0 +1,156 @@
+# @cover src/compiler/80.driver/shb/shb_string_table.spl 60%
+"""`d[key]` of a missing key is 0, false or an empty value in compiled code, so
+a caller that asks whether the key is there uses `get` or `contains`. These
+cases compile the real source of such callers."""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.platform.{is_linux}
+use test.helpers.native_program_run.{native_program_output}
+
+fn between(source: text, first: text, after: text) -> text:
+    """The part of `source` from `first` up to `after`; it must be there."""
+    val start = source.index_of(first).unwrap()
+    val rest = source.substring(start)
+    rest.substring(0, rest.index_of(after).unwrap())
+
+describe "compiled callers that ask a dictionary for a missing key":
+    it "gives each SHB string its own offset":
+        if is_linux():
+            val table = between(file_read("src/compiler/80.driver/shb/shb_string_table.spl"), "class ShbStringTable:", "    # Write the string table to a BinaryWriter")
+            step("Add alpha, beta and alpha again, then ask for a string that is not there")
+            val out = native_program_output(table + """
+fn main():
+    var t = ShbStringTable.create()
+    val a = t.add("alpha")
+    val b = t.add("beta")
+    val again = t.add("alpha")
+    print "{a} {b} {again} size {t.size()} empty {t.get_offset("")} missing {t.get_offset("no")}"
+""", "dict_missing_shb_strings")
+            expect(out).to_equal("1 7 1 size 12 empty 0 missing -1\n")
+
+    it "reads the interface hash of a source that is not in memory from its file":
+        if is_linux():
+            val method = between(file_read("src/compiler/80.driver/shb/shb_cache.spl"), "    fn get_interface_hash(", "    fn is_dependency_stale(")
+            step("One hash is in memory, the other only in the file")
+            val out = native_program_output("""fn file_exists(path: text) -> bool:
+    path == "disk.shb"
+struct ShbReader:
+    path: text
+    static fn open(path: text) -> ShbReader: ShbReader(path: path)
+    fn is_valid() -> bool: true
+    fn interface_hash() -> i64: 77
+class Manager:
+    interface_hashes: {text: i64}
+    fn source_to_shb_path(source: text) -> text: source + ".shb"
+""" + method + """
+fn main():
+    val m = Manager(interface_hashes: {"memory": 5})
+    print "{m.get_interface_hash("memory")} {m.get_interface_hash("disk")} {m.get_interface_hash("none")}"
+""", "dict_missing_shb_hash")
+            expect(out).to_equal("5 77 0\n")
+
+    it "hands out agent pool tests that are neither done nor in progress":
+        if is_linux():
+            val info = between(file_read("src/app/test_daemon/types.spl") + "\n\n", "struct AgentInfo:", "\n\n")
+            val file = file_read("src/app/test_daemon/agent_pool.spl")
+            val pool = file.substring(file.index_of("class AgentPool:").unwrap())
+            step("Load two tests, ask as an unknown agent, claim, finish one and load again")
+            val out = native_program_output("fn rt_time_now_unix_micros() -> i64: 5\n" + info + "\n\n" + pool + """
+fn main():
+    var p = agent_pool_new(5)
+    p.load_pending_tests(["a", "b"])
+    print "pending {p.pending_count()} beat {p.heartbeat("ghost")} ghost {p.claim_batch("ghost").len()}"
+    p.register_agent("one", "linux")
+    print "claimed {p.claim_batch("one").len()} left {p.pending_count()}"
+    print "done {p.report_result("one", "a", 0, 1, 0, 1, "")} {p.completed_count()}"
+    p.load_pending_tests(["a", "b", "c"])
+    print "pending {p.pending_count()}"
+    print "gone {p.deregister_agent("ghost")} {p.deregister_agent("one")} pending {p.pending_count()}"
+""", "dict_missing_agent_pool")
+            expect(out).to_equal("pending 2 beat false ghost 0\nclaimed 2 left 0\ndone true 1\npending 1\ngone false true pending 2\n")
+
+    it "resolves an LLVM function that is not in the cache yet":
+        if is_linux():
+            val resolve = between(file_read("src/lib/nogc_sync_mut/sffi/llvm_loader.spl"), "fn _llvm_resolve(", "@unsafe(reason: \"invokes")
+            step("Resolve one name twice and count the library lookups")
+            val out = native_program_output("""var _fptr_cache: {text: i64} = {}
+var lookups = 0
+fn env_get(name: text) -> text: ""
+struct Lib:
+    base: i64
+    fn sym_checked(name: text) -> Result<i64, text>:
+        lookups = lookups + 1
+        Ok(self.base + name.len())
+fn llvm_lib() -> Lib: Lib(base: 4096)
+""" + resolve + """
+fn main():
+    val first = _llvm_resolve("add")
+    val again = _llvm_resolve("add")
+    print "{first} {again} lookups {lookups}"
+""", "dict_missing_llvm_resolve")
+            expect(out).to_equal("4099 4099 lookups 1\n")
+
+    it "runs a daemon request that no other client is waiting for":
+        if is_linux():
+            val check = between(file_read("src/app/test_daemon/daemon.spl"), "        # Dedup check\n", "        # Change detection")
+            step("Ask first, ask again from another client, and once more when the first is done")
+            val out = native_program_output("""val TRESP_QUEUED = 4
+struct Request:
+    id: text
+class Response:
+    id: text
+    kind: i64
+    fields: {text: text}
+fn daemon_response_new(id: text, kind: i64) -> Response: Response(id: id, kind: kind, fields: {})
+fn hash_text(path: text) -> i64: path.len()
+class Daemon:
+    active_requests: {text: text}
+    fn handle(req: Request, test_path: text) -> Response:
+""" + check + """        daemon_response_new(req.id, 1)
+fn main():
+    val d = Daemon(active_requests: {})
+    val first = d.handle(Request(id: "r1"), "a.spl")
+    val second = d.handle(Request(id: "r2"), "a.spl")
+    d.active_requests["5"] = ""
+    val third = d.handle(Request(id: "r3"), "a.spl")
+    print "{first.kind} {second.kind} {second.fields["redirect"]} {third.kind}"
+""", "dict_missing_daemon_request")
+            expect(out).to_equal("1 4 r1 1\n")
+
+    it "reads array elements and heap cells of the MIR interpreter":
+        if is_linux():
+            val method = between(file_read("src/compiler/95.interp/mir_interpreter.spl"), "    fn get_local(", "        -1\n\n")
+            step("One address is a local, one an array element, one a heap cell, one unknown")
+            val out = native_program_output("""val MIR_DENSE_ID_CAP = 4096
+struct LocalId:
+    id: i64
+class Interp:
+    locals: {i64: i64}
+    dense_locals: [i64]
+    dense_locals_set: [bool]
+    heap_cells: {i64: i64}
+    runtime_arrays: {i64: [i64]}
+    array_slots: {i64: (i64, i64)}
+""" + method + """        -1
+
+fn main():
+    val m = Interp(locals: {-5: 11}, dense_locals: [], dense_locals_set: [], heap_cells: {-7: 33}, runtime_arrays: {1: [21, 22]}, array_slots: {-6: (1, 1)})
+    print "{m.get_local(LocalId(id: -5))} {m.get_local(LocalId(id: -6))} {m.get_local(LocalId(id: -7))} {m.get_local(LocalId(id: -8))}"
+""", "dict_missing_mir_local")
+            expect(out).to_equal("11 22 33 -1\n")
+
+    it "groups items and drops repeated ones":
+        if is_linux():
+            val file = file_read("src/lib/nogc_async_immut/combinators/__init__.spl")
+            # An untyped `key_fn` cannot be called in compiled code yet.
+            step("Group six numbers by their remainder and list the distinct ones")
+            val out = native_program_output(between(file, "fn pgroup_by(", "# Partition into").replace("(items, key_fn)", "(items: [i64], key_fn: fn(i64) -> i64)") + "\n" + between(file, "fn pdistinct(", "    return result\n") + """    return result
+
+fn third(n: i64) -> i64: n % 3
+fn main():
+    val groups = pgroup_by([1, 2, 3, 4, 5, 4], third)
+    print "groups {groups.len()}"
+    for g in groups: print "{g}"
+    print "distinct {pdistinct([1, 2, 1, 3, 2])}"
+""", "dict_missing_combinators")
+            expect(out).to_equal("groups 3\n[1, [1, 4, 4]]\n[2, [2, 5]]\n[0, [3]]\ndistinct [1, 2, 3]\n")

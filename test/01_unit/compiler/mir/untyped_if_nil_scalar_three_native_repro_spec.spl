@@ -1,0 +1,50 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Untyped if/match scalar-or-nil join preserves payload 3
+
+Reproducer for `native_untyped_if_with_nil_arm_reads_three_as_nil_2026-12-24`:
+`val x = if n == 1: k + 0 else: nil` (and the equivalent `match`) without a type
+annotation left the bare scalar word beside `nil` (whose bit pattern is `3`),
+so `x ?? -1` gave `-1` for `k = 3`, and pushing the absent `x` into `[i64?]`
+read back as `Some(3)`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val repro_source = """
+fn pick_if(n: i64, k: i64) -> i64:
+    val x = if n == 1: k + 0 else: nil
+    x ?? -1
+
+fn pick_match(n: i64, k: i64) -> i64:
+    val x = match n:
+        case 1: k + 0
+        case _: nil
+    x ?? -1
+
+fn push_into_opt_list(n: i64, k: i64) -> i64:
+    val x = if n == 1: k + 0 else: nil
+    var xs: [i64?] = []
+    xs.push(x)
+    xs[0] ?? -1
+
+fn main() -> i64:
+    print "if {pick_if(1, 3)} {pick_if(1, 5)} {pick_if(0, 3)}"
+    print "match {pick_match(1, 3)} {pick_match(1, 5)} {pick_match(0, 3)}"
+    print "push {push_into_opt_list(1, 3)} {push_into_opt_list(0, 3)}"
+    0
+"""
+
+describe "Untyped scalar-or-nil if/match join, native":
+    if host_os() != "linux":
+        skip("distinguishes payload 3 from nil across coalesce and [i64?] push", "the link line uses Linux linker flags")
+    else:
+        it "distinguishes payload 3 from nil across coalesce and [i64?] push":
+            step("Compile and run untyped if/match scalar-or-nil join with k=3, k=5, absent, and [i64?] push")
+            expect(native_program_output(repro_source, "untyped_if_nil_scalar_three_repro")).to_equal("if 3 5 -1\nmatch 3 5 -1\npush 3 -1\n")

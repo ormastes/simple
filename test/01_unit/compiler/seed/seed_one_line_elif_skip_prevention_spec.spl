@@ -1,0 +1,36 @@
+# Prevention spec for seed_one_line_elif_skip_read_as_a_name_2026-12-25
+#
+# Prevents accepting `skip` as a no-op statement inside value-producing
+# `if`/`elif`/`else` expressions (`val x = if a: 1 else: skip`), and ensures a
+# bound variable named `skip` stays a variable in `elif b: skip`.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed one-line elif skip prevention":
+    it "keeps expression-position parse_if_expr rejecting unbound skip as a statement":
+        val helpers_rs = file_read("src/compiler_rust/parser/src/expressions/helpers.rs")
+        expect(helpers_rs).to_contain("self.parse_if_expr_with_skip_stmt(false)")
+        expect(helpers_rs).to_contain("self.parse_if_expr_with_skip_stmt(true)")
+        val test_rs = file_read("src/compiler_rust/parser/tests/contextual_keyword_identifiers.rs")
+        expect(test_rs).to_contain("fn one_line_elif_skip_stays_variable_when_bound_or_in_value_if_expr()")
+
+    it "keeps bound skip as a variable and rejects val x = if a: 1 else: skip when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val bound_prog = "fn pick(skip: i64, a: bool, b: bool) -> i64:\n    if a: 1\n    elif b: skip\n    else: 2\nfn main():\n    print(pick(42, false, true))\n"
+            val val_if_prog = "fn bad(a: bool) -> i64:\n    val x = if a: 1 else: skip\n    x\nfn main():\n    print(bad(false))\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            val (b_out, _b_err, b_code) = process_run_bounded(seed_bin, ["-c", bound_prog], 30000, 65536)
+            val (_v_out, _v_err, v_code) = process_run_bounded(seed_bin, ["-c", val_if_prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            expect(b_code).to_equal(0)
+            expect(b_out.trim()).to_equal("42")
+            expect(v_code != 0).to_equal(true)
+        else:
+            val test_rs = file_read("src/compiler_rust/parser/tests/contextual_keyword_identifiers.rs")
+            expect(test_rs).to_contain("val x = if a: 1 else: skip")

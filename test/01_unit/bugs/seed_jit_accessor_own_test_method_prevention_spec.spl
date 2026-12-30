@@ -1,0 +1,94 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# Tracks: doc/08_tracking/bug/db/seed_jit_accessor_of_result_or_own_test_method_element_reads_as_option_2026-12-24.sdn
+use std.spec.{describe, it, expect}
+
+struct E:
+    n: i64
+    fn expect(s: text) -> i64:
+        self.n + 100
+
+struct W:
+    n: i64
+    fn is_some() -> bool:
+        self.n == 7
+    fn is_none() -> bool:
+        self.n == 8
+    fn unwrap() -> i64:
+        self.n + 100
+
+fn mk_res(n: i64) -> Result<i64, text>:
+    if n == 0:
+        return Err("z")
+    Ok(n)
+
+fn check_empty_e_presence() -> (bool, bool):
+    val empty_e: [E] = []
+    (empty_e.last().is_none(), empty_e.first() == nil)
+
+fn check_bound_e_expect() -> (bool, i64):
+    val nonempty_e: [E] = [E(n: 0)]
+    val b = nonempty_e.last()
+    (b.is_some(), b.expect("m"))
+
+fn check_bound_w() -> (bool, bool, i64):
+    val a: [W] = [W(n: 1), W(n: 7)]
+    val p = a.last()
+    (p.is_some(), p.is_none(), p.unwrap())
+
+fn check_bound_result() -> (bool, i64, bool, i64):
+    val r: [Result<i64, text>] = [mk_res(3), mk_res(0), mk_res(5)]
+    val f = r.first()
+    val f_ok = f.is_ok()
+    val f_val = f.unwrap()
+    val empty_r: [Result<i64, text>] = []
+    val z = empty_r.last()
+    val z_none = z.is_none()
+    val z_def = z.unwrap_or(mk_res(7)).unwrap()
+    (f_ok, f_val, z_none, z_def)
+
+enum MyBox:
+    Val(i64)
+    Empty
+    fn unwrap() -> i64:
+        match self:
+            case MyBox.Val(n): n + 200
+            case MyBox.Empty: 999
+
+fn check_user_enum_own_unwrap() -> (i64, i64):
+    var es: [MyBox] = [MyBox.Val(5)]
+    var eb: [MyBox] = [MyBox.Empty]
+    (es.last().unwrap(), eb.pop().unwrap())
+
+fn check_optional_element_array_is_some() -> (bool, bool):
+    val opt_none: [W?] = [None]
+    val opt_some: [W?] = [Some(W(n: 1))]
+    (opt_none.last().is_some(), opt_some.last().is_some())
+
+describe "element-own vs Option-presence accessor prevention":
+    it "keeps presence tests for methods the element type does not declare":
+        val (e_none, e_nil) = check_empty_e_presence()
+        expect(e_none).to_equal(true)
+        expect(e_nil).to_equal(true)
+        val (b_some, b_val) = check_bound_e_expect()
+        expect(b_some).to_equal(true)
+        expect(b_val).to_equal(100)
+
+    it "keeps bound Result and own-method semantics aligned with presence checks":
+        val (p_some, p_none, p_val) = check_bound_w()
+        expect(p_some).to_equal(true)
+        expect(p_none).to_equal(false)
+        expect(p_val).to_equal(107)
+        val (f_ok, f_val, z_none, z_def) = check_bound_result()
+        expect(f_ok).to_equal(true)
+        expect(f_val).to_equal(3)
+        expect(z_none).to_equal(true)
+        expect(z_def).to_equal(7)
+
+    it "dispatches user enum own unwrap and keeps [W?].last().is_some() as Option presence":
+        val (v1, v2) = check_user_enum_own_unwrap()
+        expect(v1).to_equal(205)
+        expect(v2).to_equal(999)
+        val (none_some, some_some) = check_optional_element_array_is_some()
+        expect(none_some).to_equal(false)
+        expect(some_some).to_equal(true)

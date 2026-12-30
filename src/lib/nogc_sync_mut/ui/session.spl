@@ -5,7 +5,7 @@
 # All state transitions flow through the session, enabling
 # shared state across CLI, TUI, and GUI backends.
 
-use common.ui.widget.{WidgetNode, UITree, UIState, UIEvent, UIMode}
+use common.ui.widget.{WidgetNode, UITree, UIState, UIEvent, UIMode, release_scoped_widgets}
 use common.ui.draw_ir.{DrawIrComposition, draw_ir_next_composition_generation}
 use common.ui.widget_store.{WidgetStore}
 use common.ui.viewport.{Viewport, default_viewport}
@@ -43,6 +43,33 @@ struct UiDrawIrEvent:
     input_key: text
     event: UIEvent
 
+@allow(primitive_api)  # reason: presentation target dimensions in logical units/cells and capability flags
+pub struct PresentationTargetCapability:
+    backend: text
+    available: bool
+    reason: text
+    width: i32
+    height: i32
+    software_fallback: bool
+
+@allow(primitive_api)  # reason: transactional switch outcome with generation counter and status flags
+pub struct PresentationSwitchResult:
+    committed: bool
+    previous_backend: text
+    active_backend: text
+    generation: i64
+    reason: text
+    preserved_focus_id: text
+    ime_cancelled: bool
+    terminal_restored: bool
+    rollback_performed: bool
+
+fn _is_tui_backend(name: text) -> bool:
+    name == "tui" or name == "terminal"
+
+fn _is_gui_backend(name: text) -> bool:
+    name != "" and name != "none" and not _is_tui_backend(name)
+
 class UiAccessPersistence:
     insert_event_fn: fn(UiAccessEvent) -> Result<(), text>
     persist_snapshot_fn: fn(UiAccessSnapshot) -> Result<(), text>
@@ -70,7 +97,12 @@ class UISession:
     submitted_draw_ir_composition_id: text
     submitted_draw_ir_scene_key: text
     submitted_draw_ir_input_keys: [text]
-    host_wm_press_origin: text
+    presentation_generation: i64
+    ime_preedit_active: bool
+    ime_preedit_text: text
+    terminal_modes_active: bool
+    access_snapshot_dirty: bool
+    coalesced_persistence_count: i64
 
     static fn new(tree: UITree) -> UISession:
         """Create a session with a main tree and default settings."""
@@ -98,7 +130,12 @@ class UISession:
             submitted_draw_ir_composition_id: "",
             submitted_draw_ir_scene_key: "",
             submitted_draw_ir_input_keys: [],
-            host_wm_press_origin: ""
+            presentation_generation: 1,
+            ime_preedit_active: false,
+            ime_preedit_text: "",
+            terminal_modes_active: false,
+            access_snapshot_dirty: false,
+            coalesced_persistence_count: 0
         )
 
     static fn new_with_store(tree: UITree, store: WidgetStore) -> UISession:
@@ -126,7 +163,12 @@ class UISession:
             submitted_draw_ir_composition_id: "",
             submitted_draw_ir_scene_key: "",
             submitted_draw_ir_input_keys: [],
-            host_wm_press_origin: ""
+            presentation_generation: 1,
+            ime_preedit_active: false,
+            ime_preedit_text: "",
+            terminal_modes_active: false,
+            access_snapshot_dirty: false,
+            coalesced_persistence_count: 0
         )
 
     static fn new_with_policy(tree: UITree, policy: CapabilityPolicy) -> UISession:
@@ -155,7 +197,12 @@ class UISession:
             submitted_draw_ir_composition_id: "",
             submitted_draw_ir_scene_key: "",
             submitted_draw_ir_input_keys: [],
-            host_wm_press_origin: ""
+            presentation_generation: 1,
+            ime_preedit_active: false,
+            ime_preedit_text: "",
+            terminal_modes_active: false,
+            access_snapshot_dirty: false,
+            coalesced_persistence_count: 0
         )
 
 # =========================================================================
@@ -433,12 +480,15 @@ impl UISession:
             UIEvent.CompositionUpdate(text):
                 event_kind = "composition_update"
                 payload = text
+                self.ime_preedit_active = text != ""
+                self.ime_preedit_text = text
             UIEvent.CompositionCommit(text):
                 event_kind = "composition_commit"
                 payload = text
+                self.ime_preedit_active = false
+                self.ime_preedit_text = ""
         self.state = update_state(self.state, event)
-        self.surfaces.update_tree(surface_id, self.state.tree)
-        self.surfaces.update_focus(surface_id, self.state.focused_id)
+        self.surfaces.update_tree_focus(surface_id, self.state.tree, self.state.focused_id)
         if target_widget_id == "":
             target_widget_id = self.state.focused_id
         self.access_sequence = self.access_sequence + 1
@@ -450,15 +500,28 @@ impl UISession:
             event_kind,
             payload
         )
-        self._persist_latest_access_event()
-        self._sync_access_store_snapshot()
-        # Check for resize events and trigger profile switching
+        # Section 10 P1: Coalesce optional snapshot persistence during high-rate
+        # transient pointer/touch/drag motion; keep semantic state current in
+        # memory and flush immediately on any discrete event or explicit flush.
+        val is_transient_motion = (
+            event_kind == "mouse_move" or
+            event_kind == "touch_move" or
+            event_kind == "drag_move"
+        )
+        if is_transient_motion:
+            self.access_snapshot_dirty = true
+            self.coalesced_persistence_count = self.coalesced_persistence_count + 1
+        else:
+            self._persist_latest_access_event()
+            self._sync_access_store_snapshot()
+            self.access_snapshot_dirty = false
+        # Check for resize events and trigger profile switching on ANY size-class or orientation change
         match event:
             UIEvent.Resize(width, height):
-                val old_orientation = self.profile_resolver.orientation()
+                val old_profile = self.profile_resolver.current_profile()
                 self.set_viewport(width, height, self.viewport.active_backend)
                 self.profile_resolver.update(self.viewport)
-                if self.profile_resolver.orientation_changed(old_orientation):
+                if self.profile_resolver.profile_changed(old_profile):
                     self._apply_profiles(self.profile_resolver.orientation())
             _:
                 pass_dn
@@ -469,8 +532,9 @@ impl UISession:
         """Route physical key commands before committed text."""
         if ctrl:
             if key == "a" or key == "A":
-                val node = self.state.tree.find_widget(self.state.focused_id)
-                if node != nil:
+                val focused = self.state.tree.find_widget(self.state.focused_id)
+                if focused.is_some():
+                    val node = focused.unwrap()
                     val value = node.get_prop("value")
                     node.set_prop("selection_start", "0")
                     node.set_prop(
@@ -494,13 +558,13 @@ impl UISession:
     me dispatch_semantic_command(command: SemanticUiCommand) -> SemanticUiDispatchResult:
         """Dispatch a shared semantic UI command through the existing event pipeline."""
         val event = semantic_ui_command_to_event(command)
-        if event == nil:
+        if event.is_none():
             return SemanticUiDispatchResult.failure(command, "unsupported_semantic_command", self.access_sequence)
         if command.surface_id != "":
             if not self.surfaces.has(command.surface_id):
                 return SemanticUiDispatchResult.failure(command, "surface_not_found", self.access_sequence)
             self.set_active_surface(command.surface_id)
-        self.dispatch(event)
+        self.dispatch(event.unwrap())
         var affected_id = command.target_id
         if affected_id == "":
             affected_id = self.state.focused_id
@@ -513,8 +577,8 @@ impl UISession:
         val surface_id = "main"
         val old_tree = self.surfaces.get(surface_id)
         val new_root = new_tree.root_node()
-        if old_tree != nil:
-            val old_root = old_tree.root_node()
+        if old_tree.is_some():
+            val old_root = old_tree.unwrap().root_node()
             val patches = if self.store.get_node(old_root.id).is_some() or self.store.get_node(new_root.id).is_some():
                 diff_trees_with(old_root, new_root, self.store)
             else:
@@ -552,11 +616,162 @@ impl UISession:
             )
 
     me set_active_backend(name: text):
-        """Set which backend is the active renderer."""
+        """Set which backend is the active renderer without carrying terminal cell
+        dimensions as GUI pixels (or vice versa)."""
+        val prev = self.viewport.active_backend
+        var next_w = self.viewport.width
+        var next_h = self.viewport.height
+        if (_is_tui_backend(prev) or prev == "none") and _is_gui_backend(name):
+            if next_w <= 160 and next_h <= 60:
+                next_w = 1280
+                next_h = 720
+        elif _is_gui_backend(prev) and _is_tui_backend(name):
+            if next_w > 400 or next_h > 200:
+                next_w = 80
+                next_h = 24
         self.viewport = Viewport(
-            width: self.viewport.width,
-            height: self.viewport.height,
+            width: next_w,
+            height: next_h,
             active_backend: name
+        )
+        self.terminal_modes_active = _is_tui_backend(name)
+        self.profile_resolver.update(self.viewport)
+
+    me set_active_backend_with_size(name: text, width: i32, height: i32):
+        """Attach a backend with its explicit dimensions and update layout profile."""
+        val safe_w = if width > 0: width else: self.viewport.width
+        val safe_h = if height > 0: height else: self.viewport.height
+        self.viewport = Viewport(
+            width: safe_w,
+            height: safe_h,
+            active_backend: name
+        )
+        self.terminal_modes_active = _is_tui_backend(name)
+        self.profile_resolver.update(self.viewport)
+
+    me flush_access_persistence() -> bool:
+        """Flush any coalesced optional access snapshot writes on explicit sync/suspend."""
+        if not self.access_snapshot_dirty:
+            return false
+        self._persist_latest_access_event()
+        self._sync_access_store_snapshot()
+        self.access_snapshot_dirty = false
+        true
+
+    fn accept_generation_callback(generation: i64) -> bool:
+        """Accept host callbacks only for the currently committed presentation generation."""
+        generation == self.presentation_generation
+
+    me switch_presentation(target: PresentationTargetCapability, first_frame_ok: bool) -> PresentationSwitchResult:
+        """Transactionally switch presentation host (e.g. TUI <-> GUI) while preserving
+        domain state, focused semantic ID, drafts, and undo history.
+
+        1. Probe target availability without disturbing the active host.
+        2. Cancel active IME preedit (never replay provisional preedit as committed text).
+        3. Stage new viewport/profile with fresh generation.
+        4. Commit only on first_frame_ok; otherwise roll back cleanly to prior host."""
+        val prev_backend = self.viewport.active_backend
+        val prev_w = self.viewport.width
+        val prev_h = self.viewport.height
+        val prev_focus = self.state.focused_id
+        val prev_gen = self.presentation_generation
+        val prev_terminal = self.terminal_modes_active
+
+        if not target.available:
+            val why = if target.reason != "": target.reason else: "TargetUnavailable"
+            return PresentationSwitchResult(
+                committed: false,
+                previous_backend: prev_backend,
+                active_backend: prev_backend,
+                generation: prev_gen,
+                reason: why,
+                preserved_focus_id: prev_focus,
+                ime_cancelled: false,
+                terminal_restored: false,
+                rollback_performed: false
+            )
+
+        var ime_cancelled = false
+        if self.ime_preedit_active or self.ime_preedit_text != "":
+            self.ime_preedit_active = false
+            self.ime_preedit_text = ""
+            ime_cancelled = true
+
+        val next_w = if target.width > 0: target.width elif _is_tui_backend(target.backend): 80 else: 1280
+        val next_h = if target.height > 0: target.height elif _is_tui_backend(target.backend): 24 else: 720
+        self.viewport = Viewport(
+            width: next_w,
+            height: next_h,
+            active_backend: target.backend
+        )
+        self.profile_resolver.update(self.viewport)
+
+        if not first_frame_ok:
+            # Rollback cleanly without bumping generation or losing domain/focus state
+            self.viewport = Viewport(
+                width: prev_w,
+                height: prev_h,
+                active_backend: prev_backend
+            )
+            self.terminal_modes_active = prev_terminal
+            self.profile_resolver.update(self.viewport)
+            self.state = UIState(
+                tree: self.state.tree,
+                mode: self.state.mode,
+                focused_id: prev_focus,
+                command_buffer: self.state.command_buffer
+            )
+            return PresentationSwitchResult(
+                committed: false,
+                previous_backend: prev_backend,
+                active_backend: prev_backend,
+                generation: prev_gen,
+                reason: "FirstPresentFailed",
+                preserved_focus_id: prev_focus,
+                ime_cancelled: ime_cancelled,
+                terminal_restored: false,
+                rollback_performed: true
+            )
+
+        val next_gen = prev_gen + 1
+        self.presentation_generation = next_gen
+        val term_restored = _is_tui_backend(prev_backend) and not _is_tui_backend(target.backend)
+        self.terminal_modes_active = _is_tui_backend(target.backend)
+        # Preserve nearest visible semantic focus
+        var next_focus = prev_focus
+        if next_focus != "":
+            val found = self.state.tree.find_widget(next_focus)
+            if found.is_none():
+                next_focus = self.state.tree.root_node().id
+        self.state = UIState(
+            tree: self.state.tree,
+            mode: self.state.mode,
+            focused_id: next_focus,
+            command_buffer: self.state.command_buffer
+        )
+        val active_surf = self.surfaces.active()
+        self.surfaces.update_tree_focus(active_surf, self.state.tree, next_focus)
+        self.access_sequence = self.access_sequence + 1
+        self.access_events = ui_access_record_action(
+            self.access_events,
+            self.access_sequence,
+            active_surf,
+            next_focus,
+            "presentation_switch",
+            "{prev_backend}->{target.backend}@g{next_gen}"
+        )
+        self._persist_latest_access_event()
+        self._sync_access_store_snapshot()
+        PresentationSwitchResult(
+            committed: true,
+            previous_backend: prev_backend,
+            active_backend: target.backend,
+            generation: next_gen,
+            reason: if target.software_fallback: "software_fallback" else: "ok",
+            preserved_focus_id: next_focus,
+            ime_cancelled: ime_cancelled,
+            terminal_restored: term_restored,
+            rollback_performed: false
         )
 
     # -- Surface lifecycle ---------------------------------------------------
@@ -584,6 +799,7 @@ impl UISession:
         val was_active = self.surfaces.active() == handle.id
         val closed = self.surfaces.close(handle)
         if closed:
+            release_scoped_widgets(self.draw_ir_session_nonce, handle.id)
             if was_active:
                 self._load_surface_state(self.surfaces.active())
             self.window_surfaces.clear_surface(handle.id)
@@ -614,12 +830,14 @@ impl UISession:
 
     me set_surface_widget_value(surface_id: text, widget_id: text, value: text) -> bool:
         """Set the live value prop for a widget on a surface."""
-        val tree = self.surfaces.get(surface_id)
-        if tree == nil:
+        val found_tree = self.surfaces.get(surface_id)
+        if found_tree.is_none():
             return false
-        val node = tree.find_widget(widget_id)
-        if node == nil:
+        val tree = found_tree.unwrap()
+        val found_node = tree.find_widget(widget_id)
+        if found_node.is_none():
             return false
+        val node = found_node.unwrap()
         node.set_prop("value", value)
         self.access_sequence = self.access_sequence + 1
         self.access_events = ui_access_record_action(
@@ -641,12 +859,14 @@ impl UISession:
         the generic prop store. All successful writes record an `update` access
         event so ui.web clients can reconcile from the retained event stream.
         """
-        val tree = self.surfaces.get(surface_id)
-        if tree == nil:
+        val found_tree = self.surfaces.get(surface_id)
+        if found_tree.is_none():
             return false
-        val node = tree.find_widget(widget_id)
-        if node == nil:
+        val tree = found_tree.unwrap()
+        val found_node = tree.find_widget(widget_id)
+        if found_node.is_none():
             return false
+        val node = found_node.unwrap()
         if key == "visible":
             node.set_visible(value != "false")
         else:
@@ -669,10 +889,11 @@ impl UISession:
         if not self.surfaces.has(id):
             return
         val previous = self.surfaces.active()
-        self.surfaces.update_tree(previous, self.state.tree)
-        self.surfaces.update_focus(previous, self.state.focused_id)
-        self.surfaces.set_active(id)
-        self._load_surface_state(id)
+        self.surfaces.update_tree_focus(previous, self.state.tree, self.state.focused_id)
+        # Re-activating the active surface: its state is the one just stored.
+        if previous != id:
+            self.surfaces.set_active(id)
+            self._load_surface_state(id)
         self.access_sequence = self.access_sequence + 1
         self.access_events = ui_access_record_action(
             self.access_events,
@@ -698,13 +919,11 @@ impl UISession:
         if previous == id:
             self.dispatch(event)
             return
-        self.surfaces.update_tree(previous, self.state.tree)
-        self.surfaces.update_focus(previous, self.state.focused_id)
+        self.surfaces.update_tree_focus(previous, self.state.tree, self.state.focused_id)
         self.surfaces.set_active(id)
         self._load_surface_state(id)
         self.dispatch(event)
-        self.surfaces.update_tree(id, self.state.tree)
-        self.surfaces.update_focus(id, self.state.focused_id)
+        self.surfaces.update_tree_focus(id, self.state.tree, self.state.focused_id)
         self.surfaces.set_active(previous)
         self._load_surface_state(previous)
         # dispatch() synced the access store while `id` was active; re-sync
@@ -716,11 +935,11 @@ impl UISession:
         return self.surfaces.active()
 
     me _load_surface_state(id: text):
-        val tree = self.surfaces.get(id)
-        if tree == nil:
+        val found = self.surfaces.get(id)
+        if found.is_none():
             return
         self.state = UIState(
-            tree: tree,
+            tree: found.unwrap(),
             mode: self.state.mode,
             focused_id: self.surfaces.focused(id),
             command_buffer: self.state.command_buffer
@@ -746,9 +965,10 @@ impl UISession:
 
     me update_window_surface_title(surface_id: text, title: text) -> bool:
         """Update the runtime title metadata for a bound surface."""
-        val binding = self.window_surfaces.for_surface(surface_id)
-        if binding == nil:
+        val found_binding = self.window_surfaces.for_surface(surface_id)
+        if found_binding.is_none():
             return false
+        val binding = found_binding.unwrap()
         self.window_surfaces.bind_with_kind(
             binding.window_id,
             surface_id,
@@ -775,9 +995,9 @@ impl UISession:
         if not self.surfaces.validate_handle(handle):
             return
         val old_tree = self.surfaces.get(handle.id)
-        if old_tree == nil:
+        if old_tree.is_none():
             return
-        val old_root = old_tree.root_node()
+        val old_root = old_tree.unwrap().root_node()
         val new_root = new_tree.root_node()
         # Diff and emit
         val patches = if self.store.get_node(old_root.id).is_some() or self.store.get_node(new_root.id).is_some():
@@ -900,9 +1120,9 @@ impl UISession:
 
     fn check_cap(cap: Capability) -> Result<bool, text>:
         """Check if a capability is allowed by this session's policy."""
-        if self.capability_policy.is_none():
-            return Ok(true)
-        return check_capability(self.capability_policy, cap)
+        if val policy = self.capability_policy:
+            return check_capability(policy, cap)
+        return Ok(true)
 
     me set_capability_policy(policy: CapabilityPolicy):
         """Replace the session's capability policy."""
@@ -924,14 +1144,13 @@ impl UISession:
         val id = self.state.focused_id
         if id == "":
             return ""
-        val node = self.state.tree.find_widget(id)
-        if node == nil:
-            return ""
-        var value = widget_selected_text(id)
-        if value == "":
-            value = node.get_prop("value")
-        self.clipboard.copy("text/plain", value)
-        return value
+        if val node = self.state.tree.find_widget(id):
+            var value = widget_selected_text(id)
+            if value == "":
+                value = node.get_prop("value")
+            self.clipboard.copy("text/plain", value)
+            return value
+        return ""
 
     me _clipboard_cut_focused() -> text:
         if self.check_cap(Capability.ClipboardWrite).is_err():
@@ -939,21 +1158,20 @@ impl UISession:
         val id = self.state.focused_id
         if id == "":
             return ""
-        val node = self.state.tree.find_widget(id)
-        if node == nil:
-            return ""
-        val selected = widget_selected_text(id)
-        if selected != "":
-            self.clipboard.cut("text/plain", selected)
-            widget_replace_selection(id, "")
-            return selected
-        val value = node.get_prop("value")
-        self.clipboard.cut("text/plain", value)
-        node.set_prop("value", "")
-        node.set_prop("caret", "0")
-        node.set_prop("selection_start", "0")
-        node.set_prop("selection_end", "0")
-        return value
+        if val node = self.state.tree.find_widget(id):
+            val selected = widget_selected_text(id)
+            if selected != "":
+                self.clipboard.cut("text/plain", selected)
+                widget_replace_selection(id, "")
+                return selected
+            val value = node.get_prop("value")
+            self.clipboard.cut("text/plain", value)
+            node.set_prop("value", "")
+            node.set_prop("caret", "0")
+            node.set_prop("selection_start", "0")
+            node.set_prop("selection_end", "0")
+            return value
+        return ""
 
     me _clipboard_paste_focused() -> text:
         if self.check_cap(Capability.ClipboardRead).is_err():
@@ -961,14 +1179,11 @@ impl UISession:
         val id = self.state.focused_id
         if id == "":
             return ""
-        val node = self.state.tree.find_widget(id)
-        if node == nil:
-            return ""
-        val entry = self.clipboard.paste()
-        if entry == nil:
-            return ""
-        widget_replace_selection(id, entry.data)
-        return entry.data
+        if val node = self.state.tree.find_widget(id):
+            if val entry = self.clipboard.paste():
+                widget_replace_selection(id, entry.data)
+                return entry.data
+        return ""
 
     me _clipboard_paste_history_focused(index: i32) -> text:
         if self.check_cap(Capability.ClipboardRead).is_err():
@@ -976,20 +1191,17 @@ impl UISession:
         val id = self.state.focused_id
         if id == "":
             return ""
-        val node = self.state.tree.find_widget(id)
-        if node == nil:
-            return ""
-        val entry = self.clipboard.paste_from_history(index)
-        if entry == nil:
-            return ""
-        widget_replace_selection(id, entry.data)
-        return entry.data
+        if val node = self.state.tree.find_widget(id):
+            if val entry = self.clipboard.paste_from_history(index):
+                widget_replace_selection(id, entry.data)
+                return entry.data
+        return ""
 
     me open_surface_gated(id: text, tree: UITree, required_cap: Capability) -> Result<SurfaceHandle, text>:
         """Open a surface only if the required capability is granted."""
-        if self.capability_policy.is_none():
-            return Ok(self.open_surface(id, tree))
-        val cap_check = check_capability(self.capability_policy, required_cap)
-        match cap_check:
-            Ok(_): Ok(self.open_surface(id, tree))
-            Err(msg): Err(msg)
+        if val policy = self.capability_policy:
+            val cap_check = check_capability(policy, required_cap)
+            match cap_check:
+                Ok(_): return Ok(self.open_surface(id, tree))
+                Err(msg): return Err(msg)
+        return Ok(self.open_surface(id, tree))

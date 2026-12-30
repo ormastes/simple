@@ -1,0 +1,571 @@
+#![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)]
+# Simple Pure-Simple Chinese Pinyin IME Engine
+#
+# Features:
+#   - Maximal-munch Mandarin Pinyin syllable segmenter over full valid syllable inventory
+#   - Explicit `'` apostrophe disambiguation (`xi'an` -> ["xi", "an"] -> 西安 vs `xian` -> ["xian"] -> 先)
+#   - Initial abbreviations (`nh` -> 你好, `zw` -> 中文, `sj` -> 世界, `sr` -> 输入, `py` -> 拼音)
+#   - Full-width Chinese punctuation mapping (, . ? ! ( ) : ;)
+#   - Paged candidate selection (page_size = 5) with partial-prefix commit & remaining preedit
+#   - Embedded core lexicon + optional merge from `assets/ime/cjk_core_lexicon.sdn`
+
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.nogc_sync_mut.ui.ime.candidate_popup.{
+    CjkImeUpdate,
+    cjk_merge_sdn_lexicon
+}
+
+var _zh_ready: bool = false
+var _zh_lexicon: Dict<text, [text]> = {}
+var _zh_syllables: Dict<text, bool> = {}
+
+fn _zh_cp_len(s: text) -> i64:
+    if s == "":
+        return 0
+    text_codepoints(s).len()
+
+fn _zh_to_lower_ascii(s: text) -> text:
+    val n = s.byte_len()
+    var has_upper = false
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            has_upper = true
+            break
+        i = i + 1
+    if not has_upper:
+        return s
+    var parts: [text] = []
+    var j: i64 = 0
+    while j < n:
+        val b = s.byte_at(j) as i64
+        if b >= 65 and b <= 90:
+            parts.push(char_from_codepoint(b + 32))
+        else:
+            parts.push(s.slice(j, j + 1))
+        j = j + 1
+    parts.join("")
+
+fn _zh_is_ascii_letter(ch: text) -> bool:
+    if ch.byte_len() != 1:
+        return false
+    val b = ch.byte_at(0) as i64
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90)
+
+fn _zh_add_syllables(space_sep: text):
+    val n = space_sep.byte_len()
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= n:
+        if i == n or (space_sep.byte_at(i) as i64) == 32:
+            if i > start:
+                _zh_syllables[space_sep.slice(start, i)] = true
+            start = i + 1
+        i = i + 1
+
+fn _zh_ensure_tables():
+    if _zh_ready:
+        return
+    _zh_ready = true
+    # Full standard Mandarin Pinyin syllable set
+    _zh_add_syllables("a ai an ang ao e ei en eng er o ou")
+    _zh_add_syllables("ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu")
+    _zh_add_syllables("pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu")
+    _zh_add_syllables("ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu")
+    _zh_add_syllables("fa fan fang fei fen feng fo fou fu")
+    _zh_add_syllables("da dai dan dang dao de dei den deng di dian diao die ding diu dong dou du duan dui dun duo")
+    _zh_add_syllables("ta tai tan tang tao te teng ti tian tiao tie ting tong tou tu tuan tui tun tuo")
+    _zh_add_syllables("na nai nan nang nao ne nei nen neng ni nian niang niao nie nin ning niu nong nou nu nv nuan nue nve nuo")
+    _zh_add_syllables("la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu lo long lou lu lv luan lue lve lun luo")
+    _zh_add_syllables("ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo")
+    _zh_add_syllables("ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo")
+    _zh_add_syllables("ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui hun huo")
+    _zh_add_syllables("ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun")
+    _zh_add_syllables("qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun")
+    _zh_add_syllables("xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun")
+    _zh_add_syllables("zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo")
+    _zh_add_syllables("cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo")
+    _zh_add_syllables("sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang shui shun shuo")
+    _zh_add_syllables("ran rang rao re ren reng ri rong rou ru ruan rui run ruo")
+    _zh_add_syllables("za zai zan zang zao ze zei zen zeng zi zong zou zu zuan zui zun zuo")
+    _zh_add_syllables("ca cai can cang cao ce cen ceng ci cong cou cu cuan cui cun cuo")
+    _zh_add_syllables("sa sai san sang sao se sen seng si song sou su suan sui sun suo")
+    _zh_add_syllables("ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun")
+    _zh_add_syllables("wa wai wan wang wei wen weng wo wu")
+
+    # Embedded core lexicon (works identically headless / without CWD asset root)
+    _zh_lexicon["ni"] = ["你", "泥", "拟", "逆", "妮", "尼", "霓", "腻", "匿"]
+    _zh_lexicon["hao"] = ["好", "号", "豪", "耗", "浩", "毫", "郝"]
+    _zh_lexicon["nihao"] = ["你好", "拟好"]
+    _zh_lexicon["zhong"] = ["中", "重", "种", "众", "终", "钟", "忠", "肿"]
+    _zh_lexicon["wen"] = ["文", "问", "温", "稳", "闻", "纹", "吻"]
+    _zh_lexicon["zhongwen"] = ["中文", "仲文"]
+    _zh_lexicon["shijie"] = ["世界", "视界", "时节"]
+    _zh_lexicon["shuru"] = ["输入", "书入"]
+    _zh_lexicon["shurufa"] = ["输入法"]
+    _zh_lexicon["pinyin"] = ["拼音", "品音"]
+    _zh_lexicon["hanzi"] = ["汉字", "汉子"]
+    _zh_lexicon["xian"] = ["先", "现", "线", "显", "县", "限", "献", "鲜"]
+    _zh_lexicon["xi'an"] = ["西安", "喜安"]
+    _zh_lexicon["xi"] = ["西", "系", "息", "喜", "希", "细", "习", "戏"]
+    _zh_lexicon["an"] = ["安", "按", "暗", "案", "岸", "胺"]
+    _zh_lexicon["wo"] = ["我", "握", "卧", "窝", "沃"]
+    _zh_lexicon["men"] = ["们", "门", "闷"]
+    _zh_lexicon["women"] = ["我们"]
+    _zh_lexicon["shi"] = ["是", "时", "事", "市", "十", "世", "试", "使", "实", "式"]
+    _zh_lexicon["de"] = ["的", "得", "地", "德"]
+    _zh_lexicon["bu"] = ["不", "部", "步", "布", "补"]
+    _zh_lexicon["ren"] = ["人", "任", "认", "忍", "仁"]
+    _zh_lexicon["da"] = ["大", "打", "达", "答", "搭"]
+    _zh_lexicon["xiao"] = ["小", "笑", "效", "校", "消", "晓"]
+    _zh_lexicon["duo"] = ["多", "夺", "朵", "躲"]
+    _zh_lexicon["hang"] = ["行", "航", "杭"]
+    _zh_lexicon["wenben"] = ["文本", "文奔"]
+    _zh_lexicon["bianji"] = ["编辑", "边际", "便计"]
+    _zh_lexicon["bianjiqi"] = ["编辑器"]
+    _zh_lexicon["sousuo"] = ["搜索"]
+    _zh_lexicon["ce"] = ["测", "策", "侧", "册"]
+    _zh_lexicon["ceshi"] = ["测试"]
+    _zh_lexicon["chengxu"] = ["程序"]
+    _zh_lexicon["daima"] = ["代码"]
+    _zh_lexicon["jian"] = ["简", "见", "建", "件", "键", "间", "检"]
+    _zh_lexicon["dan"] = ["单", "但", "淡", "蛋", "担"]
+    _zh_lexicon["jiandan"] = ["简单"]
+    _zh_lexicon["yuyan"] = ["语言"]
+    _zh_lexicon["ziti"] = ["字体"]
+    _zh_lexicon["fanyi"] = ["翻译"]
+    _zh_lexicon["zhichi"] = ["支持"]
+    _zh_lexicon["nh"] = ["你好", "男孩", "能耗", "泥河"]
+    _zh_lexicon["zw"] = ["中文", "站位", "正文", "作为"]
+    _zh_lexicon["sj"] = ["世界", "时间", "数据", "设计"]
+    _zh_lexicon["sr"] = ["输入", "收入", "私人"]
+    _zh_lexicon["py"] = ["拼音", "朋友", "培养"]
+    _zh_lexicon["fa"] = ["法", "发", "罚", "阀"]
+    _zh_lexicon["han"] = ["汉", "含", "寒", "汗", "喊"]
+    _zh_lexicon["zi"] = ["字", "自", "子", "资", "紫"]
+    _zh_lexicon["jie"] = ["界", "解", "节", "接", "街"]
+    _zh_lexicon["shu"] = ["输", "书", "数", "树", "属"]
+    _zh_lexicon["ru"] = ["入", "如", "乳", "儒"]
+    _zh_lexicon["pin"] = ["拼", "品", "频", "贫"]
+    _zh_lexicon["yin"] = ["音", "因", "引", "印", "银"]
+    _zh_lexicon["ben"] = ["本", "奔", "笨"]
+    _zh_lexicon["bian"] = ["编", "边", "变", "便", "遍"]
+    _zh_lexicon["ji"] = ["辑", "机", "级", "记", "计", "集"]
+    _zh_lexicon["qi"] = ["器", "起", "期", "气", "其"]
+    _zh_lexicon["sou"] = ["搜", "艘"]
+    _zh_lexicon["suo"] = ["索", "所", "缩", "锁"]
+    _zh_lexicon["cheng"] = ["程", "成", "城", "称", "乘"]
+    _zh_lexicon["xu"] = ["序", "需", "许", "续", "虚"]
+    _zh_lexicon["dai"] = ["代", "带", "待", "袋", "戴"]
+    _zh_lexicon["ma"] = ["码", "吗", "马", "妈", "嘛"]
+    _zh_lexicon["yu"] = ["语", "与", "于", "雨", "遇"]
+    _zh_lexicon["yan"] = ["言", "研", "眼", "演", "严"]
+    _zh_lexicon["ti"] = ["体", "提", "题", "替", "踢"]
+    _zh_lexicon["fan"] = ["翻", "反", "泛", "范", "饭"]
+    _zh_lexicon["yi"] = ["译", "一", "以", "已", "意", "义"]
+    _zh_lexicon["zhi"] = ["支", "之", "知", "直", "只", "制"]
+    _zh_lexicon["chi"] = ["持", "吃", "池", "尺", "迟"]
+    _zh_lexicon = cjk_merge_sdn_lexicon(_zh_lexicon, "chinese")
+
+pub fn chinese_fullwidth_punct(ch: text) -> text:
+    """Map ASCII punctuation to Chinese full-width equivalents, or empty string if unmapped."""
+    if ch == ",": return "，"
+    if ch == ".": return "。"
+    if ch == "?": return "？"
+    if ch == "!": return "！"
+    if ch == "(": return "（"
+    if ch == ")": return "）"
+    if ch == ":": return "："
+    if ch == ";": return "；"
+    ""
+
+fn _zh_segment_chunk(chunk: text) -> [text]:
+    var out: [text] = []
+    val n = chunk.byte_len()
+    var pos: i64 = 0
+    while pos < n:
+        var matched: i64 = 0
+        var max_l = n - pos
+        if max_l > 6:
+            max_l = 6
+        var l = max_l
+        while l >= 1:
+            val sub = chunk.slice(pos, pos + l)
+            if _zh_syllables.has(sub):
+                matched = l
+                break
+            l = l - 1
+        if matched > 0:
+            out.push(chunk.slice(pos, pos + matched))
+            pos = pos + matched
+        else:
+            # Keep consonant digraphs (zh/ch/sh) together while typing
+            if pos + 2 <= n:
+                val d2 = chunk.slice(pos, pos + 2)
+                if d2 == "zh" or d2 == "ch" or d2 == "sh":
+                    out.push(d2)
+                    pos = pos + 2
+                    continue
+            out.push(chunk.slice(pos, pos + 1))
+            pos = pos + 1
+    out
+
+pub fn chinese_pinyin_segment(raw: text) -> [text]:
+    """Segment Pinyin with explicit `'` boundaries + maximal munch over Mandarin syllables."""
+    _zh_ensure_tables()
+    val low = _zh_to_lower_ascii(raw)
+    val n = low.byte_len()
+    if n == 0:
+        return []
+    var out: [text] = []
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= n:
+        if i == n or (low.byte_at(i) as i64) == 39:
+            if i > start:
+                val sub = _zh_segment_chunk(low.slice(start, i))
+                var j: i64 = 0
+                while j < sub.len():
+                    out.push(sub[j])
+                    j = j + 1
+            start = i + 1
+        i = i + 1
+    out
+
+fn _zh_contains_apostrophe(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        if (s.byte_at(i) as i64) == 39:
+            return true
+        i = i + 1
+    false
+
+fn _zh_add_unique_cands(mut texts: [text], mut consumed_list: [i64], items: [text], consumed_syls: i64):
+    var i: i64 = 0
+    while i < items.len():
+        val cand = items[i]
+        var exists = false
+        var j: i64 = 0
+        while j < texts.len():
+            if texts[j] == cand:
+                exists = true
+                break
+            j = j + 1
+        if not exists:
+            texts.push(cand)
+            consumed_list.push(consumed_syls)
+        i = i + 1
+
+struct ChinesePinyinIme:
+    raw_buf: text
+    syllables: [text]
+    all_cands: [text]
+    all_consumed_syls: [i64]
+    selected_abs_idx: i64
+    page_size: i64
+
+impl ChinesePinyinIme:
+    static fn create(page_size: i64 = 5) -> ChinesePinyinIme:
+        _zh_ensure_tables()
+        val eff_ps = if page_size > 0: page_size else: 5
+        ChinesePinyinIme(
+            raw_buf: "",
+            syllables: [],
+            all_cands: [],
+            all_consumed_syls: [],
+            selected_abs_idx: 0,
+            page_size: eff_ps
+        )
+
+    fn is_composing() -> bool:
+        self.raw_buf != ""
+
+    me reset():
+        self.raw_buf = ""
+        self.syllables = []
+        self.all_cands = []
+        self.all_consumed_syls = []
+        self.selected_abs_idx = 0
+
+    me _refresh_candidates():
+        _zh_ensure_tables()
+        if self.raw_buf == "":
+            self.syllables = []
+            self.all_cands = []
+            self.all_consumed_syls = []
+            self.selected_abs_idx = 0
+            return
+        self.syllables = chinese_pinyin_segment(self.raw_buf)
+        val n_syl = self.syllables.len()
+        var c_texts: [text] = []
+        var c_cons: [i64] = []
+        val has_apos = _zh_contains_apostrophe(self.raw_buf)
+
+        # 1. Exact raw lookup (covers explicit apostrophe entries like `xi'an` and abbreviations like `nh`)
+        if _zh_lexicon.has(self.raw_buf):
+            _zh_add_unique_cands(c_texts, c_cons, _zh_lexicon[self.raw_buf], n_syl)
+
+        # 2. Longest syllable-prefix lookup from n_syl down to 1
+        var k = n_syl
+        while k >= 1:
+            var parts: [text] = []
+            var p: i64 = 0
+            while p < k:
+                parts.push(self.syllables[p])
+                p = p + 1
+            val joined = parts.join("")
+            # Respect explicit `'` boundary: do not conflate e.g. `xi'an` with single-syllable `xian`
+            val blocked_by_apos = has_apos and k > 1 and _zh_syllables.has(joined)
+            if not blocked_by_apos:
+                if _zh_lexicon.has(joined):
+                    _zh_add_unique_cands(c_texts, c_cons, _zh_lexicon[joined], k)
+                # Also check apostrophe-joined prefix key (e.g. `xi'an` inside `xi'anren`)
+                if k >= 2:
+                    val apos_key = parts.join("'")
+                    if _zh_lexicon.has(apos_key):
+                        _zh_add_unique_cands(c_texts, c_cons, _zh_lexicon[apos_key], k)
+            k = k - 1
+
+        # 3. Fallback to raw Latin if no lexicon match yet (mid-syllable typing)
+        if c_texts.len() == 0:
+            c_texts.push(self.raw_buf)
+            c_cons.push(n_syl)
+
+        self.all_cands = c_texts
+        self.all_consumed_syls = c_cons
+        self.selected_abs_idx = 0
+
+    fn _display_reading() -> text:
+        if self.syllables.len() > 0:
+            return self.syllables.join("'")
+        self.raw_buf
+
+    fn _build_update(committed: text, consumed: bool) -> CjkImeUpdate:
+        if self.raw_buf == "":
+            return CjkImeUpdate(
+                committed: committed,
+                preedit: "",
+                active_start_cp: 0,
+                active_end_cp: 0,
+                candidates: [],
+                selected_candidate: 0,
+                page_index: 0,
+                page_count: 0,
+                reading: "",
+                consumed: consumed
+            )
+        val disp = self._display_reading()
+        val dlen = _zh_cp_len(disp)
+        val total = self.all_cands.len()
+        val eff_ps = if self.page_size > 0: self.page_size else: 5
+        val page_count = if total > 0: (total + eff_ps - 1) / eff_ps else: 0
+        var abs_sel = self.selected_abs_idx
+        if abs_sel < 0 or abs_sel >= total:
+            abs_sel = 0
+        val page_idx = if total > 0: abs_sel / eff_ps else: 0
+        val start = page_idx * eff_ps
+        var end = start + eff_ps
+        if end > total:
+            end = total
+        var page_cands: [text] = []
+        var i = start
+        while i < end:
+            page_cands.push(self.all_cands[i])
+            i = i + 1
+        CjkImeUpdate(
+            committed: committed,
+            preedit: disp,
+            active_start_cp: 0,
+            active_end_cp: dlen,
+            candidates: page_cands,
+            selected_candidate: abs_sel - start,
+            page_index: page_idx,
+            page_count: page_count,
+            reading: disp,
+            consumed: consumed
+        )
+
+    me feed_char(ch: text) -> CjkImeUpdate:
+        if ch == "":
+            return self._build_update("", false)
+
+        # Full-width Chinese punctuation
+        val fw = chinese_fullwidth_punct(ch)
+        if fw != "":
+            if self.raw_buf != "":
+                val committed_hanzi = self.flush()
+                return CjkImeUpdate(
+                    committed: committed_hanzi + fw,
+                    preedit: "",
+                    active_start_cp: 0,
+                    active_end_cp: 0,
+                    candidates: [],
+                    selected_candidate: 0,
+                    page_index: 0,
+                    page_count: 0,
+                    reading: "",
+                    consumed: true
+                )
+            return CjkImeUpdate(
+                committed: fw,
+                preedit: "",
+                active_start_cp: 0,
+                active_end_cp: 0,
+                candidates: [],
+                selected_candidate: 0,
+                page_index: 0,
+                page_count: 0,
+                reading: "",
+                consumed: true
+            )
+
+        # Space commits current highlighted candidate when composing
+        if ch == " ":
+            if self.raw_buf != "":
+                val eff_ps = if self.page_size > 0: self.page_size else: 5
+                val local_idx = self.selected_abs_idx % eff_ps
+                return self.select_candidate(local_idx)
+            return CjkImeUpdate.empty(false)
+
+        # Digit 1..9 selects candidate on current page when composing
+        if self.raw_buf != "" and ch.byte_len() == 1:
+            val b = ch.byte_at(0) as i64
+            if b >= 49 and b <= 57:
+                val d_idx = b - 49
+                val eff_ps = if self.page_size > 0: self.page_size else: 5
+                if d_idx < eff_ps:
+                    return self.select_candidate(d_idx)
+
+        # Explicit apostrophe separator while composing
+        if ch == "'" and self.raw_buf != "":
+            if not self.raw_buf.ends_with("'"):
+                self.raw_buf = self.raw_buf + "'"
+                self._refresh_candidates()
+            return self._build_update("", true)
+
+        # ASCII Pinyin letters
+        if _zh_is_ascii_letter(ch):
+            self.raw_buf = self.raw_buf + _zh_to_lower_ascii(ch)
+            self._refresh_candidates()
+            return self._build_update("", true)
+
+        self._build_update("", false)
+
+    me feed_text(s: text) -> CjkImeUpdate:
+        if s == "":
+            return self._build_update("", false)
+        val cps = text_codepoints(s)
+        var committed_parts: [text] = []
+        var any_consumed = false
+        var i: i64 = 0
+        while i < cps.len():
+            val u = self.feed_char(char_from_codepoint(cps[i]))
+            if u.committed != "":
+                committed_parts.push(u.committed)
+            if u.consumed:
+                any_consumed = true
+            i = i + 1
+        self._build_update(committed_parts.join(""), any_consumed)
+
+    me select_candidate(idx_in_page: i64) -> CjkImeUpdate:
+        if self.raw_buf == "" or self.all_cands.len() == 0:
+            return CjkImeUpdate.empty(false)
+        val eff_ps = if self.page_size > 0: self.page_size else: 5
+        val cur_page = self.selected_abs_idx / eff_ps
+        val abs_idx = cur_page * eff_ps + idx_in_page
+        if idx_in_page < 0 or idx_in_page >= eff_ps or abs_idx >= self.all_cands.len():
+            return self._build_update("", false)
+        val chosen = self.all_cands[abs_idx]
+        val consumed_syls = self.all_consumed_syls[abs_idx]
+        val n_syl = self.syllables.len()
+        if consumed_syls >= n_syl or n_syl == 0:
+            self.reset()
+            return self._build_update(chosen, true)
+        # Partial multi-syllable consumption: commit chosen Hanzi and keep remaining syllables in preedit
+        var rem_parts: [text] = []
+        var i = consumed_syls
+        while i < n_syl:
+            rem_parts.push(self.syllables[i])
+            i = i + 1
+        self.raw_buf = rem_parts.join("")
+        self._refresh_candidates()
+        self._build_update(chosen, true)
+
+    me move_candidate(delta: i64) -> CjkImeUpdate:
+        if self.raw_buf == "" or self.all_cands.len() == 0:
+            return self._build_update("", false)
+        val total = self.all_cands.len()
+        var next_sel = (self.selected_abs_idx + delta) % total
+        if next_sel < 0:
+            next_sel = next_sel + total
+        self.selected_abs_idx = next_sel
+        self._build_update("", true)
+
+    me page_candidates(delta: i64) -> CjkImeUpdate:
+        if self.raw_buf == "" or self.all_cands.len() == 0:
+            return self._build_update("", false)
+        val total = self.all_cands.len()
+        val eff_ps = if self.page_size > 0: self.page_size else: 5
+        val page_count = (total + eff_ps - 1) / eff_ps
+        val cur_page = self.selected_abs_idx / eff_ps
+        var next_page = cur_page + delta
+        if next_page < 0:
+            next_page = 0
+        if next_page >= page_count:
+            next_page = page_count - 1
+        self.selected_abs_idx = next_page * eff_ps
+        self._build_update("", true)
+
+    me backspace() -> CjkImeUpdate:
+        if self.raw_buf == "":
+            return CjkImeUpdate.empty(false)
+        val n = self.raw_buf.byte_len()
+        self.raw_buf = if n > 1: self.raw_buf.slice(0, n - 1) else: ""
+        self._refresh_candidates()
+        self._build_update("", true)
+
+    me commit_raw_latin() -> CjkImeUpdate:
+        if self.raw_buf == "":
+            return CjkImeUpdate.empty(false)
+        val raw = self.raw_buf
+        self.reset()
+        CjkImeUpdate(
+            committed: raw,
+            preedit: "",
+            active_start_cp: 0,
+            active_end_cp: 0,
+            candidates: [],
+            selected_candidate: 0,
+            page_index: 0,
+            page_count: 0,
+            reading: "",
+            consumed: true
+        )
+
+    me cancel_escape() -> CjkImeUpdate:
+        if self.raw_buf == "":
+            return CjkImeUpdate.empty(false)
+        self.reset()
+        CjkImeUpdate.empty(true)
+
+    me flush() -> text:
+        if self.raw_buf == "":
+            return ""
+        var out_parts: [text] = []
+        var guard: i64 = 0
+        while self.raw_buf != "" and guard < 64:
+            guard = guard + 1
+            val eff_ps = if self.page_size > 0: self.page_size else: 5
+            val local_idx = self.selected_abs_idx % eff_ps
+            val u = self.select_candidate(local_idx)
+            if u.committed != "":
+                out_parts.push(u.committed)
+            else:
+                out_parts.push(self.raw_buf)
+                self.reset()
+        out_parts.join("")
+
+export ChinesePinyinIme, chinese_pinyin_segment, chinese_fullwidth_punct

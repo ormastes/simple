@@ -9,6 +9,27 @@ shapes are present, while keeping the live-wiring prerequisite visible.
 use std.spec
 use std.io_runtime.{file_read}
 
+# Every `extern fn` declaration in `source`, continuation lines joined.
+fn _extern_declarations(source: text) -> [text]:
+    var out: [text] = []
+    var open = ""
+    for raw in source.split("\n"):
+        val line = raw.trim()
+        if open != "":
+            open = open + " " + line
+        elif line.starts_with("extern fn "):
+            open = line
+        if open != "" and open.contains(")"):
+            out.push(open)
+            open = ""
+    out
+
+fn _any_contains(declarations: [text], needle: text) -> bool:
+    for declaration in declarations:
+        if declaration.contains(needle):
+            return true
+    false
+
 describe "Postgres mimic isolated scalar dispatch adapter":
     it "keeps the database dispatch gate on the parent owner":
         val owner = file_read(
@@ -39,10 +60,13 @@ describe "Postgres mimic isolated scalar dispatch adapter":
     it "does not expose aggregate values through extern declarations":
         val adapter = file_read(
             "src/lib/nogc_async_mut/database/postgres_mimic/scalar_dispatch_adapter.spl")
-        expect(adapter.contains("extern fn .*PgScalarFrontendResult")).to_equal(false)
-        expect(adapter.contains("extern fn .*-> [u8]")).to_equal(false)
-        expect(adapter.contains("extern fn .*-> text")).to_equal(false)
-        expect(adapter.contains("extern fn .*-> bool")).to_equal(false)
+        # `contains` takes a literal, so the declarations are collected first.
+        val externs = _extern_declarations(adapter)
+        expect(_any_contains(externs, "fn rt_pg_dispatch_port_new() -> i64")).to_equal(true)
+        expect(_any_contains(externs, "PgScalarFrontendResult")).to_equal(false)
+        expect(_any_contains(externs, "-> [u8]")).to_equal(false)
+        expect(_any_contains(externs, "-> text")).to_equal(false)
+        expect(_any_contains(externs, "-> bool")).to_equal(false)
 
     it "documents the exact live-wiring boundary still outstanding":
         val adapter = file_read(
@@ -73,7 +97,7 @@ describe "Postgres mimic isolated scalar dispatch adapter":
         expect(adapter).to_contain("if self.released: return false")
         expect(adapter.contains("PgDispatchGate")).to_equal(false)
         expect(adapter.contains("PgWireServerConfig")).to_equal(false)
-        expect(adapter.contains("extern fn .*Any")).to_equal(false)
+        expect(_any_contains(_extern_declarations(adapter), "Any")).to_equal(false)
 
     it "requires shutdown to invalidate claims and result blobs before port reuse":
         val runtime = file_read("src/runtime/runtime_db.c")

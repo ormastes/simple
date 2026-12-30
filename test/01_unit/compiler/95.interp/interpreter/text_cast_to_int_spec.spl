@@ -1,0 +1,42 @@
+"""
+# Text cast to an integer
+
+Only a character is a number. Text of exactly one character gives its code
+point; empty or longer text is a type error, with the same report in the seed
+JIT and in the interpreter. The JIT used to answer 0, or to parse "123".
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+
+val FIXTURE = "test/fixtures/compiler/text_cast/"
+
+fn run_fixture(mode: text, name: text) -> text:
+    """Exit status and the last lines the program itself wrote. A run that left the JIT says so."""
+    val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+    val (out, err, code) = process_run_timeout("env", ["SIMPLE_EXECUTION_MODE=" + mode, compiler, "run", FIXTURE + name + ".spl"], 60000)
+    if err.contains("engine-demotion"):
+        return "not run by the JIT: {err}"
+    val report = err.split("\n").filter(\line: line.starts_with("error: ")).join("|")
+    "{code} {out.trim()}{report}"
+
+fn refused(target: text) -> text:
+    "1 error: semantic: type mismatch: cannot cast str to " + target
+
+fn both(name: text) -> [text]:
+    [run_fixture("jit", name), run_fixture("interpret", name)]
+
+describe "text as an integer type, in the JIT and in the interpreter":
+    it "takes exactly one character":
+        val answer = "0 54 233 128512 97 98 97 98 97 -7 1 2"
+        expect(both("one_character")).to_equal([answer, answer])
+
+    it "refuses empty text":
+        expect(both("empty")).to_equal([refused("i64"), refused("i64")])
+
+    it "refuses several characters, digits too":
+        expect(both("digits")).to_equal([refused("i64"), refused("i64")])
+        expect(both("narrow")).to_equal([refused("u8"), refused("u8")])
+
+    it "refuses them behind an unannotated parameter and past the end":
+        expect(both("erased")).to_equal([refused("i32"), refused("i32")])
+        expect(both("past_end")).to_equal([refused("i64"), refused("i64")])

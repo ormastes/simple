@@ -1,0 +1,1072 @@
+# `contains`, `index_of` and `==` for arrays whose elements the runtime cannot
+# compare: structs, classes and tuples are raw aggregates without a type, so
+# `rt_contains` and `rt_native_eq` compare their addresses. The element type is
+# known here, so each element goes through the normal `==`.
+# doc/08_tracking/bug/db/native_container_struct_tuple_equality_by_address_2026-12-23.sdn
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{LocalId, LocalKind, MirType}
+use compiler.mir.mir_instruction_support.{MirBinOp, mir_operand_copy}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
+use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_symbol_free}
+use compiler.mir.hir_declaration_types_v1.{MirHirDeclarationRepositoryV1, MirHirModuleDeclarationsV1, MirHirNominalDeclarationV1, MirHirFieldDeclarationV1}
+
+fn bare_layout_leaf_name_v1(layout: text) -> text:
+    val colon_at = layout.last_index_of("::")
+    if colon_at >= 0:
+        return layout.substring(colon_at + 2)
+    val dot_at = layout.last_index_of(".")
+    if dot_at >= 0:
+        return layout.substring(dot_at + 1)
+    layout
+
+fn hir_type_is_array_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Array(_, _): true
+        case _: false
+
+fn hir_type_is_optional_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Optional(_): true
+        case _: false
+
+fn hir_optional_inner_v1(type_: HirType) -> HirType:
+    """`T` for `T?`, and `T` itself for any other `T`."""
+    match type_.kind:
+        case HirTypeKind.Optional(inner): inner
+        case _: type_
+
+fn provider_type_has_foreign_trait_v1(type_: HirType, provider: SymbolTable) -> bool:
+    """True when `type_` names a Trait symbol in `provider` (used to preserve
+    the refusal of unowned cross-module trait fields)."""
+    match type_.kind:
+        case HirTypeKind.Named(id, targs):
+            if provider.symbols.has(id.id):
+                if val sym_opt = provider.get_symbol_raw(id.id):
+                    val sym: HirSymbol = sym_opt
+                    if sym.kind == SymbolKind.Trait:
+                        return true
+            for arg in targs:
+                if provider_type_has_foreign_trait_v1(arg, provider):
+                    return true
+            false
+        case HirTypeKind.DynTrait(_): true
+        case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Optional(inner):
+            provider_type_has_foreign_trait_v1(inner, provider)
+        case HirTypeKind.Dict(k, v):
+            provider_type_has_foreign_trait_v1(k, provider) or provider_type_has_foreign_trait_v1(v, provider)
+        case HirTypeKind.Result(o, e):
+            provider_type_has_foreign_trait_v1(o, provider) or provider_type_has_foreign_trait_v1(e, provider)
+        case HirTypeKind.Tuple(items):
+            for item in items:
+                if provider_type_has_foreign_trait_v1(item, provider):
+                    return true
+            false
+        case _: false
+
+fn relocated_field_type_resolved_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _):
+            false
+        case HirTypeKind.Named(_, targs):
+            for arg in targs:
+                if not relocated_field_type_resolved_v1(arg):
+                    return false
+            true
+        case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Optional(inner):
+            relocated_field_type_resolved_v1(inner)
+        case HirTypeKind.Dict(k, v):
+            relocated_field_type_resolved_v1(k) and relocated_field_type_resolved_v1(v)
+        case HirTypeKind.Result(o, e):
+            relocated_field_type_resolved_v1(o) and relocated_field_type_resolved_v1(e)
+        case HirTypeKind.Tuple(items):
+            for item in items:
+                if not relocated_field_type_resolved_v1(item):
+                    return false
+            true
+        case _: true
+
+fn result_types_joined_v1(left: HirType, right: HirType) -> HirType:
+    """The `Result` type of a compared pair: each payload type from the side that knows it."""
+    match (left.kind, right.kind):
+        case (HirTypeKind.Result(left_ok, left_err), HirTypeKind.Result(right_ok, right_err)):
+            val ok = if relocated_field_type_resolved_v1(left_ok): left_ok else: right_ok
+            val err = if relocated_field_type_resolved_v1(left_err): left_err else: right_err
+            HirType(kind: HirTypeKind.Result(ok, err), span: left.span)
+        case _: left
+
+impl MirLowering:
+    me element_needs_typed_eq_v1(element: HirType) -> bool:
+        """The runtime equality of two array slots is wrong for `element`."""
+        self.element_needs_typed_eq_in_v1(element, [])
+
+    me element_needs_typed_eq_in_v1(element: HirType, visiting: [text]) -> bool:
+        """The same, inside the payload of the enums `visiting`."""
+        match element.kind:
+            case HirTypeKind.Float(_): true
+            case HirTypeKind.Tuple(members): members.len() > 0
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+                self.is_scalar_optional_type(inner) or self.element_needs_typed_eq_in_v1(inner, visiting)
+            case HirTypeKind.Optional(inner): self.element_needs_typed_eq_in_v1(inner, visiting)
+            case HirTypeKind.Dict(_, _): true
+            case HirTypeKind.Result(ok, err): self.enum_eq_slot_needs_structural_v1(ok, visiting) or self.enum_eq_slot_needs_structural_v1(err, visiting)
+            case HirTypeKind.Named(sym, _):
+                val unit_l = self.struct_symbol_layout_v1(sym)
+                if self.layout_is_unit_v1(unit_l):
+                    return self.element_needs_typed_eq_in_v1(self.struct_field_hir_type[unit_l][0], visiting)
+                self.enum_eq_slot_needs_structural_v1(element, visiting)
+            case _: false
+
+    me common_element_type_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId) -> HirType?:
+        """The element type that both arrays are known to have."""
+        if val element = self.builtin_array_elem_hir_type(left, left_local):
+            if val other = self.builtin_array_elem_hir_type(right, right_local):
+                if hir_types_equal(element, other):
+                    return Some(element)
+        None
+
+    me common_dict_types_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId) -> (HirType, HirType)?:
+        """The key and value types that both dictionaries are known to have."""
+        # No loop over optional records in this file: see optional_inner_eq_type_v1.
+        var lk: HirType? = None
+        var lv: HirType? = None
+        val left_declared = self.receiver_declared_or_result_type(left, left_local)
+        val left_held = self.find_local_hir_type(left_local.id)
+        if val left_first = left_declared:
+            lk = self.runtime_dict_key_hir_type(left_first)
+            lv = self.runtime_dict_value_hir_type(left_first)
+        if val left_second = left_held:
+            if not lk.?: lk = self.runtime_dict_key_hir_type(left_second)
+            if not lv.?: lv = self.runtime_dict_value_hir_type(left_second)
+        var rk: HirType? = None
+        var rv: HirType? = None
+        val right_declared = self.receiver_declared_or_result_type(right, right_local)
+        val right_held = self.find_local_hir_type(right_local.id)
+        if val right_first = right_declared:
+            rk = self.runtime_dict_key_hir_type(right_first)
+            rv = self.runtime_dict_value_hir_type(right_first)
+        if val right_second = right_held:
+            if not rk.?: rk = self.runtime_dict_key_hir_type(right_second)
+            if not rv.?: rv = self.runtime_dict_value_hir_type(right_second)
+        if val lk_t = lk:
+            if val lv_t = lv:
+                if val rk_t = rk:
+                    if val rv_t = rv:
+                        if hir_types_equal(lk_t, rk_t):
+                            if hir_types_equal(lv_t, rv_t):
+                                return Some((lk_t, lv_t))
+                            match lv_t.kind:
+                                case HirTypeKind.Optional(l_inner):
+                                    if hir_types_equal(l_inner, rv_t):
+                                        return Some((lk_t, lv_t))
+                                case _: ()
+                            match rv_t.kind:
+                                case HirTypeKind.Optional(r_inner):
+                                    if hir_types_equal(lv_t, r_inner):
+                                        return Some((lk_t, rv_t))
+                                case _: ()
+        None
+
+
+    me value_has_element_type_v1(expression: HirExpr, local: LocalId, element: HirType) -> bool:
+        """Proof that `local`, the value of `expression`, is a native `element`.
+        An `any` or an erased value is a tagged word: reading its fields as those
+        of a record crashes, so without proof the runtime comparison stays."""
+        val declared = self.receiver_declared_or_result_type(expression, local)
+        val scrutinee = self.enum_match_expr_type(expression)
+        if val declared_type = declared:
+            match declared_type.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case HirTypeKind.Nil:
+                    match element.kind:
+                        case HirTypeKind.Optional(_): return true
+                        case _: return false
+                case _: return hir_types_equal(declared_type, element)
+        if val scrutinee_type = scrutinee:
+            match scrutinee_type.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case HirTypeKind.Nil:
+                    match element.kind:
+                        case HirTypeKind.Optional(_): return true
+                        case _: return false
+                case _: return hir_types_equal(scrutinee_type, element)
+        match element.kind:
+            case HirTypeKind.Tuple(members): self.tuple_eq_arity_v1(expression, local, None) == members.len()
+            case HirTypeKind.Optional(_):
+                match expression.kind:
+                    case HirExprKind.NilLit: true
+                    case _: false
+            case HirTypeKind.Named(symbol, _):
+                val held = self.struct_value_syms.get(local.id) ?? ""
+                held != "" and self.declared_struct_layout_key(held) == self.declared_struct_layout_key(self.enum_eq_resolve_struct_key_v1(symbol))
+            case _: false
+
+    me typed_needle_v1(expression: HirExpr, local: LocalId, element: HirType) -> LocalId?:
+        """The value searched in a `[element]`, ready for the element `==`.
+        None keeps the runtime comparison."""
+        if self.native_trait_value_type(element):
+            if val type_ = self.trait_eq_side_type_v1(expression, local):
+                if self.trait_eq_side_owner_v1(type_, element) != "":
+                    self.remember_local_hir_type(local.id, type_, self.local_hir_type_isolation_state(local.id), self.local_hir_type_resource_state(local.id))
+                    return Some(local)
+            return None
+        if self.value_has_element_type_v1(expression, local, element): Some(local) else: None
+
+    me trait_value_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
+        """`Trait` or `Trait?` when that is the static type of `expression`."""
+        val compared = self.nil_compare_operand_hir_type(expression, local)
+        val scrutinee = self.enum_match_expr_type(expression)
+        val container_read = self.declared_container_read_type(expression)
+        if val compared_type = compared:
+            if self.native_trait_value_type(compared_type):
+                return Some(compared_type)
+        if val scrutinee_type = scrutinee:
+            if self.native_trait_value_type(scrutinee_type):
+                return Some(scrutinee_type)
+        if val container_read_type = container_read:
+            if self.native_trait_value_type(container_read_type):
+                return Some(container_read_type)
+        None
+
+    me trait_eq_side_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
+        """Static type of one side of a comparison with a trait value: the trait
+        type, else the type that a conversion to a trait would start from."""
+        if val type_ = self.trait_value_type_v1(expression, local): return Some(type_)
+        self.native_trait_declared_source_type(local, expression)
+
+    me trait_eq_side_owner_v1(type_: HirType, other: HirType) -> text:
+        """The owner that `lower_native_trait_eq_v1` needs for a side of type
+        `type_`: its trait, or the class or struct that implements the trait of
+        `other`. Empty when the two cannot be compared through a trait."""
+        val inner = hir_optional_inner_v1(type_)
+        val owner = self.native_trait_owner_for_type(inner)
+        if owner != "": return owner
+        self.native_trait_concrete_owner_v1(self.native_trait_owner_for_type(hir_optional_inner_v1(other)), inner)
+
+    me lower_trait_operands_eq_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId, negate: bool) -> LocalId?:
+        """`==` / `!=` when one side is a `Trait` or `Trait?` value. None leaves
+        every other pair, and a test against nil, to the other forms."""
+        for side in [left, right]:
+            match side.kind:
+                case HirExprKind.NilLit: return None
+                case _: ()
+        if self.option_none_locals.contains(left_local.id) or self.option_none_locals.contains(right_local.id):
+            return None
+        if self.trait_value_type_v1(left, left_local) == None and self.trait_value_type_v1(right, right_local) == None:
+            return None
+        if val left_type = self.trait_eq_side_type_v1(left, left_local):
+            if val right_type = self.trait_eq_side_type_v1(right, right_local):
+                val left_owner = self.trait_eq_side_owner_v1(left_type, right_type)
+                val right_owner = self.trait_eq_side_owner_v1(right_type, left_type)
+                if left_owner != "" and right_owner != "":
+                    return Some(self.negated_v1(self.lower_trait_sides_eq_v1(left_local, left_type, left_owner, right_local, right_type, right_owner), negate))
+        None
+
+    me lower_trait_sides_eq_v1(left: LocalId, left_type: HirType, left_owner: text, right: LocalId, right_type: HirType, right_owner: text) -> LocalId:
+        """`==` of two sides, each a value or an optional value: both absent, or
+        both present and equal. Nothing is allocated."""
+        val left_optional = hir_type_is_optional_v1(left_type)
+        val right_optional = hir_type_is_optional_v1(right_type)
+        if not left_optional and not right_optional:
+            return self.lower_native_trait_eq_v1(left, left_owner, right, right_owner)
+        val left_none = self.trait_eq_side_absent_v1(left, left_optional)
+        val right_none = self.trait_eq_side_absent_v1(right, right_optional)
+        var b = self.builder
+        val result_slot = b.emit_entry_alloc(MirType.bool())
+        val same_presence = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_none), mir_operand_copy(right_none), MirType.bool())
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(same_presence))
+        val any_none = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(left_none), mir_operand_copy(right_none), MirType.bool())
+        val present = b.new_block(Some("trait_eq_present"))
+        val done = b.new_block(Some("trait_eq_sides_done"))
+        b.terminate_if(mir_operand_copy(any_none), done, present)
+        b.switch_to_block(present)
+        self.builder = b
+        val left_value = self.trait_eq_side_value_v1(left, left_optional)
+        val right_value = self.trait_eq_side_value_v1(right, right_optional)
+        val equal = self.lower_native_trait_eq_v1(left_value, left_owner, right_value, right_owner)
+        b = self.builder
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(equal))
+        b.terminate_goto(done)
+        b.switch_to_block(done)
+        val result = b.emit_load(mir_operand_copy(result_slot), MirType.bool())
+        self.builder = b
+        result
+
+    me trait_eq_side_absent_v1(value: LocalId, optional: bool) -> LocalId:
+        val bit = self.presence_word_bit(value.id)
+        if optional and bit < 0:
+            return self.scalar_optional_is_none_v1(value)
+        var b = self.builder
+        var absent = LocalId(id: bit)
+        if optional:
+            absent = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(LocalId(id: bit)), MirType.bool())
+        else:
+            absent = b.new_temp(MirType.bool())
+            b.emit_const(absent, MirConstValue.Bool(false), MirType.bool())
+        self.builder = b
+        absent
+
+    me trait_eq_side_value_v1(value: LocalId, optional: bool) -> LocalId:
+        # A word with a presence bit is its own payload.
+        if optional and self.presence_word_bit(value.id) < 0: self.option_payload_or_self(value) else: value
+
+    fn canonical_layout_module_name_v1(name: text) -> text:
+        mir_layout_canonical_module_name(name)
+
+    fn layout_owner_module_v1(layout: text) -> text:
+        """Canonical defining module of `layout`, or `""` when local/unknown.
+        Recovers the module of bare layouts (`Table`) via `struct_bare_layout_owner`
+        or the consumer symbol table's imported `defining_module`."""
+        var end = layout.last_index_of("::")
+        if end < 0:
+            end = layout.last_index_of(".")
+        if end >= 0:
+            return mir_layout_canonical_module_name(layout.substring(0, end))
+        val bare_owner = self.struct_bare_layout_owner.get(layout) ?? ""
+        if bare_owner != "" and bare_owner != layout:
+            var b_end = bare_owner.last_index_of("::")
+            if b_end < 0:
+                b_end = bare_owner.last_index_of(".")
+            if b_end >= 0:
+                return mir_layout_canonical_module_name(bare_owner.substring(0, b_end))
+        if val exact_sym = self.symbols.lookup_exact_type(layout):
+            val dm = self.symbols.symbol_defining_module_scalar_raw(exact_sym.id)
+            if dm != "":
+                return mir_layout_canonical_module_name(dm)
+        ""
+
+    fn layout_of_this_module_v1(layout: text) -> bool:
+        """Whether the type ids in the fields of `layout` belong to this module."""
+        val owner_mod = self.layout_owner_module_v1(layout)
+        owner_mod == "" or owner_mod == mir_layout_canonical_module_name(self.current_module_id)
+
+    me rebind_provider_type_with_owner_v1(type_: HirType, default_owner_mod: text, provider: SymbolTable) -> HirType?:
+        """Recursively rebind `type_` from `provider` into `self.symbols`, using
+        `default_owner_mod` when local symbols in `provider` have empty `defining_module`."""
+        match type_.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _) | HirTypeKind.DynTrait(_):
+                return None
+            case HirTypeKind.Named(id, targs):
+                if not provider.symbols.has(id.id):
+                    return None
+                val opt_src: HirSymbol? = provider.get_symbol_raw(id.id)
+                if opt_src == None:
+                    return None
+                var next_args: [HirType] = []
+                for arg in targs:
+                    if val rarg = self.rebind_provider_type_with_owner_v1(arg, default_owner_mod, provider):
+                        next_args = next_args.push(rarg)
+                    else:
+                        return None
+                if val present_src = opt_src:
+                    val src: HirSymbol = present_src
+                    match src.kind:
+                        case SymbolKind.Struct | SymbolKind.Class | SymbolKind.Enum: ()
+                        case _: return None
+                    val raw_dm = src.defining_module ?? ""
+                    val leaf_mod = if raw_dm != "": mir_layout_canonical_module_name(raw_dm) else: default_owner_mod
+                    val owner_key = if leaf_mod != "": "{leaf_mod}::{src.name}" else: src.name
+                    val probe = HirType(kind: HirTypeKind.Named(id, next_args), span: type_.span)
+                    val direct = self.rebind_named_type_owner(probe, owner_key)
+                    if direct.kind != HirTypeKind.Error:
+                        self.provider_layout_demand_v1(src.name)
+                        return Some(direct)
+                    if raw_dm != "":
+                        val rel_sym = self.relocate_provider_type_symbol(id, provider)
+                        if rel_sym.id >= 0:
+                            return Some(HirType(kind: HirTypeKind.Named(rel_sym, next_args), span: type_.span))
+                    if leaf_mod != "":
+                        val existing_q = self.symbols.lookup_qualified_type_raw(leaf_mod, src.name)
+                        if existing_q >= 0:
+                            self.provider_layout_demand_v1(src.name)
+                            return Some(HirType(kind: HirTypeKind.Named(SymbolId(id: existing_q), next_args), span: type_.span))
+                        val alloc_name = "{leaf_mod}::{src.name}"
+                        val relocated = self.symbols.define_with_binding(alloc_name, src.kind, None,
+                            src.span, src.visibility, src.is_mutable, Some(leaf_mod), false)
+                        if val copied_opt = self.symbols.get_symbol_raw(relocated.id):
+                            var copied: HirSymbol = copied_opt
+                            copied.name = src.name
+                            self.symbols.symbols[relocated.id] = copied
+                        self.symbols.bind_qualified_type(leaf_mod, src.name, relocated)
+                        self.provider_layout_demand_v1(src.name)
+                        return Some(HirType(kind: HirTypeKind.Named(relocated, next_args), span: type_.span))
+                return None
+            case HirTypeKind.Array(inner, sz):
+                if val ri = self.rebind_provider_type_with_owner_v1(inner, default_owner_mod, provider):
+                    return Some(HirType(kind: HirTypeKind.Array(ri, sz), span: type_.span))
+                return None
+            case HirTypeKind.Slice(inner):
+                if val ri = self.rebind_provider_type_with_owner_v1(inner, default_owner_mod, provider):
+                    return Some(HirType(kind: HirTypeKind.Slice(ri), span: type_.span))
+                return None
+            case HirTypeKind.Optional(inner):
+                if val ri = self.rebind_provider_type_with_owner_v1(inner, default_owner_mod, provider):
+                    return Some(HirType(kind: HirTypeKind.Optional(ri), span: type_.span))
+                return None
+            case HirTypeKind.Dict(k, v):
+                if val rk = self.rebind_provider_type_with_owner_v1(k, default_owner_mod, provider):
+                    if val rv = self.rebind_provider_type_with_owner_v1(v, default_owner_mod, provider):
+                        return Some(HirType(kind: HirTypeKind.Dict(rk, rv), span: type_.span))
+                return None
+            case HirTypeKind.Result(o, e):
+                if val ro = self.rebind_provider_type_with_owner_v1(o, default_owner_mod, provider):
+                    if val re = self.rebind_provider_type_with_owner_v1(e, default_owner_mod, provider):
+                        return Some(HirType(kind: HirTypeKind.Result(ro, re), span: type_.span))
+                return None
+            case HirTypeKind.Tuple(items):
+                var next_items: [HirType] = []
+                for item in items:
+                    if val ritem = self.rebind_provider_type_with_owner_v1(item, default_owner_mod, provider):
+                        next_items = next_items.push(ritem)
+                    else:
+                        return None
+                return Some(HirType(kind: HirTypeKind.Tuple(next_items), span: type_.span))
+            case _:
+                return Some(type_)
+
+    me provider_original_field_type_v1(provider_index: i64, bare_leaf: text, index: i64) -> HirType?:
+        """Unrelocated field `HirType` directly from `provider_method_modules[provider_index]`
+        (immune to `register_provider_struct` overwriting `struct_field_hir_type`
+        in-place with consumer `SymbolId`s)."""
+        if bare_leaf == "" or index < 0:
+            return None
+        val struct_keys = self.provider_layout_keys_v1(provider_index, false)
+        var si = 0
+        while si < struct_keys.len():
+            val sdef: HirStruct = self.provider_method_modules[provider_index].structs[struct_keys[si]]
+            si = si + 1
+            if sdef != None and sdef.name == bare_leaf and index < sdef.fields.len():
+                val sf: HirField = sdef.fields[index]
+                return Some(HirType(kind: sf.type_.kind, span: sf.span))
+        val class_keys = self.provider_layout_keys_v1(provider_index, true)
+        var ci = 0
+        while ci < class_keys.len():
+            val cdef: HirClass = self.provider_method_modules[provider_index].classes[class_keys[ci]]
+            ci = ci + 1
+            if cdef != None and cdef.name == bare_leaf and index < cdef.fields.len():
+                val cf: HirField = cdef.fields[index]
+                return Some(HirType(kind: cf.type_.kind, span: cf.span))
+        None
+
+    me decl_repo_original_field_type_v1(mod_decl: MirHirModuleDeclarationsV1, bare_leaf: text, index: i64) -> HirType?:
+        if bare_leaf == "" or index < 0:
+            return None
+        var si = 0
+        while si < mod_decl.structs.len():
+            val sdef: MirHirNominalDeclarationV1 = mod_decl.structs[si]
+            si = si + 1
+            if sdef.name == bare_leaf and index < sdef.fields.len():
+                val sf: MirHirFieldDeclarationV1 = sdef.fields[index]
+                return Some(HirType(kind: sf.type_.kind, span: sf.span))
+        var ci = 0
+        while ci < mod_decl.classes.len():
+            val cdef: MirHirNominalDeclarationV1 = mod_decl.classes[ci]
+            ci = ci + 1
+            if cdef.name == bare_leaf and index < cdef.fields.len():
+                val cf: MirHirFieldDeclarationV1 = cdef.fields[index]
+                return Some(HirType(kind: cf.type_.kind, span: cf.span))
+        None
+
+    me field_type_consumer_owned_non_trait_v1(type_: HirType) -> bool:
+        """True when every `Named` symbol in `type_` already lives in `self.symbols`
+        as a Struct/Class/Enum with a resolved layout/enum owner (never a Trait)."""
+        match type_.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _) | HirTypeKind.DynTrait(_):
+                false
+            case HirTypeKind.Named(id, targs):
+                if not self.symbols.symbols.has(id.id):
+                    return false
+                if val sym_opt = self.symbols.get_symbol_raw(id.id):
+                    val sym: HirSymbol = sym_opt
+                    match sym.kind:
+                        case SymbolKind.Struct | SymbolKind.Class:
+                            self.provider_layout_demand_v1(sym.name)
+                            val key = self.declared_struct_layout_key(self.composite_layout_key(sym))
+                            if not self.struct_field_order.has(key) and not self.struct_field_order.has(sym.name):
+                                return false
+                        case SymbolKind.Enum: ()
+                        case _: return false
+                else:
+                    return false
+                for arg in targs:
+                    if not self.field_type_consumer_owned_non_trait_v1(arg):
+                        return false
+                true
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Optional(inner):
+                self.field_type_consumer_owned_non_trait_v1(inner)
+            case HirTypeKind.Dict(k, v):
+                self.field_type_consumer_owned_non_trait_v1(k) and self.field_type_consumer_owned_non_trait_v1(v)
+            case HirTypeKind.Result(o, e):
+                self.field_type_consumer_owned_non_trait_v1(o) and self.field_type_consumer_owned_non_trait_v1(e)
+            case HirTypeKind.Tuple(items):
+                for item in items:
+                    if not self.field_type_consumer_owned_non_trait_v1(item):
+                        return false
+                true
+            case _: true
+
+    me rebind_field_type_to_current_module_v1(layout: text, index: i64, declared: HirType) -> HirType?:
+        """Rebind `declared` (a struct field's HIR type) into `self.symbols`.
+        Handles both current-module fields and cross-module composite fields
+        (Dict, Tuple, Result, Optional, Array) via provider symbol relocation."""
+        if self.layout_of_this_module_v1(layout):
+            return Some(self.declared_field_type_in_current_table(layout, index, declared))
+        if mir_hir_type_is_symbol_free(declared):
+            return Some(declared)
+        val direct_rebound = self.declared_field_type_in_current_table(layout, index, declared)
+        val owner = self.struct_field_ownership_key_at(layout, index)
+        if owner != "":
+            match direct_rebound.kind:
+                case HirTypeKind.Named(dsym, dargs):
+                    if dargs.len() == 0 and self.symbol_matches_ownership_key(dsym.id, owner):
+                        return Some(direct_rebound)
+                case HirTypeKind.Optional(opt_in):
+                    match opt_in.kind:
+                        case HirTypeKind.Named(osym, oargs):
+                            if oargs.len() == 0 and self.symbol_matches_ownership_key(osym.id, owner):
+                                return Some(direct_rebound)
+                        case _: ()
+                case HirTypeKind.Array(arr_in, _):
+                    match arr_in.kind:
+                        case HirTypeKind.Named(asym, aargs):
+                            if aargs.len() == 0 and self.symbol_matches_ownership_key(asym.id, owner):
+                                return Some(direct_rebound)
+                        case _: ()
+                case _: ()
+        val owner_mod = self.layout_owner_module_v1(layout)
+        if owner_mod == "":
+            return None
+        val bare_leaf = bare_layout_leaf_name_v1(layout)
+        var pi = 0
+        while pi < self.provider_method_modules.len():
+            if mir_layout_canonical_module_name(self.provider_method_modules[pi].name) == owner_mod:
+                val prov_syms: SymbolTable = self.provider_method_modules[pi].symbols
+                val source_field_type = self.provider_original_field_type_v1(pi, bare_leaf, index) ?? declared
+                if provider_type_has_foreign_trait_v1(source_field_type, prov_syms):
+                    return None
+                if val rebound = self.rebind_provider_type_with_owner_v1(source_field_type, owner_mod, prov_syms):
+                    return Some(rebound)
+                if self.field_type_consumer_owned_non_trait_v1(declared):
+                    return Some(declared)
+                return None
+            pi = pi + 1
+        if val repo_opt = self.declaration_repository:
+            val repo: MirHirDeclarationRepositoryV1 = repo_opt
+            for mod_key in repo.ordered_modules:
+                val mod_decl: MirHirModuleDeclarationsV1 = repo.modules[mod_key]
+                if mir_layout_canonical_module_name(mod_decl.name) == owner_mod:
+                    val decl_syms: SymbolTable = mod_decl.symbols
+                    val source_field_type = self.decl_repo_original_field_type_v1(mod_decl, bare_leaf, index) ?? declared
+                    if provider_type_has_foreign_trait_v1(source_field_type, decl_syms):
+                        return None
+                    if val rebound = self.rebind_provider_type_with_owner_v1(source_field_type, owner_mod, decl_syms):
+                        return Some(rebound)
+                    if self.field_type_consumer_owned_non_trait_v1(declared):
+                        return Some(declared)
+                    return None
+        if self.field_type_consumer_owned_non_trait_v1(declared):
+            return Some(declared)
+        None
+
+    me trait_field_type_v1(layout: text, index: i64, declared: HirType) -> HirType?:
+        """`Trait` or `Trait?` in this module's symbols when that is the type of
+        a field. No owner is recorded for the trait of a `Trait?` field, so such
+        a field of another module's record is not known here."""
+        if self.struct_field_ownership_key_at(layout, index) == "" and not self.layout_of_this_module_v1(layout):
+            return None
+        val known = self.declared_field_type_in_current_table(layout, index, declared)
+        if self.native_trait_value_type(known): Some(known) else: None
+
+    me lower_trait_slot_eq_v1(left: LocalId, right: LocalId, type_: HirType) -> LocalId:
+        """`==` of two slots that hold the trait value `type_`, `Trait` or `Trait?`."""
+        match type_.kind:
+            case HirTypeKind.Optional(inner): self.lower_optional_eq_v1(left, right, inner, false, type_.span)
+            case _:
+                val owner = self.native_trait_owner_for_type(type_)
+                self.lower_native_trait_eq_v1(left, owner, right, owner)
+
+    me negated_v1(value: LocalId, negate: bool) -> LocalId:
+        if not negate: return value
+        var b = self.builder
+        val result = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(value), MirType.bool())
+        self.builder = b
+        result
+
+    me array_field_typed_element_v1(layout: text, index: i64, declared: HirType) -> HirType?:
+        """The element type of an array field that needs `lower_typed_array_eq_v1`,
+        in this module's symbols. None keeps the runtime comparison: for a
+        nested type whose owner this module cannot name."""
+        var element = declared
+        match declared.kind:
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): element = inner
+            case _: return None
+        val same_mod = self.layout_of_this_module_v1(layout)
+        match element.kind:
+            case HirTypeKind.Named(symbol, arguments):
+                val owner = self.struct_field_ownership_key_at(layout, index)
+                if owner == "" and same_mod and self.native_trait_value_type(element):
+                    return Some(element)
+                if owner != "":
+                    if self.symbol_matches_ownership_key(symbol.id, owner):
+                        ()
+                    elif arguments.len() == 0:
+                        element = self.rebind_named_type_owner(element, owner)
+                    elif not same_mod:
+                        if val rebound_arr = self.rebind_field_type_to_current_module_v1(layout, index, declared):
+                            match rebound_arr.kind:
+                                case HirTypeKind.Array(ri, _) | HirTypeKind.Slice(ri): element = ri
+                                case _: return None
+                        else:
+                            return None
+                elif not same_mod:
+                    if val rebound_arr = self.rebind_field_type_to_current_module_v1(layout, index, declared):
+                        match rebound_arr.kind:
+                            case HirTypeKind.Array(ri, _) | HirTypeKind.Slice(ri): element = ri
+                            case _: return None
+                    else:
+                        return None
+            case _:
+                if not same_mod and not self.hir_type_is_plain_tuple_v1(element) and not mir_hir_type_is_symbol_free(element):
+                    if val rebound_arr = self.rebind_field_type_to_current_module_v1(layout, index, declared):
+                        match rebound_arr.kind:
+                            case HirTypeKind.Array(ri, _) | HirTypeKind.Slice(ri): element = ri
+                            case _: return None
+                    else:
+                        return None
+        if self.is_scalar_optional_type(element) or self.element_needs_typed_eq_v1(element): Some(element) else: None
+
+    me hir_type_mentions_recursive_layout_v1(type_: HirType, same_mod: bool, outer: [text]) -> bool:
+        """True if `type_` reaches any struct/class layout already in `outer` or
+        forming a cycle. Uses current-module symbols only when `same_mod`."""
+        match type_.kind:
+            case HirTypeKind.Named(sym, _):
+                if not same_mod:
+                    return false
+                val target = self.enum_eq_resolve_struct_key_v1(sym)
+                if target != "" and self.struct_field_order.has(self.declared_struct_layout_key(target)):
+                    return self.struct_eq_is_recursive_v1(target, outer)
+                false
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Optional(inner):
+                self.hir_type_mentions_recursive_layout_v1(inner, same_mod, outer)
+            case HirTypeKind.Dict(key_t, val_t):
+                self.hir_type_mentions_recursive_layout_v1(key_t, same_mod, outer) or self.hir_type_mentions_recursive_layout_v1(val_t, same_mod, outer)
+            case HirTypeKind.Result(ok_t, err_t):
+                self.hir_type_mentions_recursive_layout_v1(ok_t, same_mod, outer) or self.hir_type_mentions_recursive_layout_v1(err_t, same_mod, outer)
+            case HirTypeKind.Tuple(members):
+                for member in members:
+                    if self.hir_type_mentions_recursive_layout_v1(member, same_mod, outer):
+                        return true
+                false
+            case _: false
+
+    me struct_eq_is_recursive_v1(owner: text, outer: [text]) -> bool:
+        """True when comparing `owner` structurally can reach `owner` or any
+        recursive struct/class cycle (directly or via Option/Array/Dict/Tuple/Result)."""
+        if self.record_is_class_for_eq_v1(owner):
+            return false
+        val layout = self.declared_struct_layout_key(owner)
+        if outer.contains(layout):
+            return true
+        self.provider_layout_demand_v1(owner)
+        val next_outer = outer + [layout]
+        val owners = self.struct_field_type_ownership_key.get(layout) ?? []
+        val declared_types = self.struct_field_hir_type.get(layout) ?? []
+        val same_mod = self.layout_of_this_module_v1(layout)
+        val field_count = if owners.len() > declared_types.len(): owners.len() else: declared_types.len()
+        var fi = 0
+        while fi < field_count:
+            val inner_owner = if fi < owners.len(): owners[fi] else: ""
+            if inner_owner != "" and inner_owner != "__no_struct_element__":
+                if self.struct_eq_is_recursive_v1(inner_owner, next_outer):
+                    return true
+            elif fi < declared_types.len():
+                if same_mod:
+                    if self.hir_type_mentions_recursive_layout_v1(declared_types[fi], true, next_outer):
+                        return true
+                elif val rebound_rec_field = self.rebind_field_type_to_current_module_v1(layout, fi, declared_types[fi]):
+                    if self.hir_type_mentions_recursive_layout_v1(rebound_rec_field, true, next_outer):
+                        return true
+            fi = fi + 1
+        false
+
+    me layout_contains_itself_v1(owner: text, outer: [text]) -> bool:
+        val layout = self.declared_struct_layout_key(owner)
+        if outer.contains(layout):
+            return true
+        self.provider_layout_demand_v1(owner)
+        for inner in self.struct_field_type_ownership_key.get(layout) ?? []:
+            if inner != "" and inner != "__no_struct_element__" and self.layout_contains_itself_v1(inner, outer + [layout]):
+                return true
+        false
+
+    me bound_operand_v1(value: LocalId, type_: HirType) -> HirExpr:
+        """An expression that names an already evaluated `value` of `type_`."""
+        var local = value
+        if hir_type_is_array_v1(type_):
+            # An element read picks its form by the type of the local.
+            val array_mir = self.lower_type(type_)
+            local = self.builder.new_local(None, array_mir, LocalKind.Var)
+            self.builder.emit_copy(local, value)
+        val symbol = self.symbols.define("__element_eq", SymbolKind.Variable, None, type_.span, Visibility.Private, false, None)
+        self.bind_local(symbol.id, local)
+        if self.find_local_hir_type(local.id).is_none():
+            self.remember_local_hir_type(local.id, type_, 0, 0)
+        HirExpr(kind: HirExprKind.Var(symbol), has_type_: true, type_: type_, span: type_.span)
+
+    me lower_first_element_match_v1(arr: LocalId, other: LocalId, element: HirType, other_is_array: bool) -> LocalId:
+        """Index of the first element of `arr` equal to the value `other`, else
+        -1. With `other_is_array`: index of the first element that differs from
+        the element of `other` at the same place; both have the same length."""
+        val array_type = HirType(kind: HirTypeKind.Array(element, None), span: element.span)
+        val int_type = HirType(kind: HirTypeKind.Int(64, true), span: element.span)
+        val array_ref = self.bound_operand_v1(arr, array_type)
+        # In a list of trait values the searched value may be a plain class or struct.
+        val searched_type = if self.native_trait_value_type(element): self.find_local_hir_type(other.id) ?? element else: element
+        val other_ref = self.bound_operand_v1(other, if other_is_array: array_type else: searched_type)
+        var b = self.builder
+        val length = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(arr)], MirType.i64())
+        val found = b.new_local(None, MirType.i64(), LocalKind.Var)
+        b.emit_copy(found, b.emit_const_int(-1))
+        val at = b.new_local(None, MirType.i64(), LocalKind.Var)
+        b.emit_copy(at, b.emit_const_int(0))
+        val head = b.new_block(Some("element_eq_head"))
+        val body = b.new_block(Some("element_eq_body"))
+        val hit = b.new_block(Some("element_eq_hit"))
+        val next = b.new_block(Some("element_eq_next"))
+        val done = b.new_block(Some("element_eq_done"))
+        b.terminate_goto(head)
+        b.switch_to_block(head)
+        val in_range = b.emit_binop(MirBinOp.Lt, mir_operand_copy(at), mir_operand_copy(length), MirType.bool())
+        b.terminate_if(mir_operand_copy(in_range), body, done)
+        b.switch_to_block(body)
+        self.builder = b
+        val index = self.bound_operand_v1(at, int_type)
+        val left = HirExpr(kind: HirExprKind.Index(array_ref, index), has_type_: true, type_: element, span: element.span)
+        val right = if other_is_array: HirExpr(kind: HirExprKind.Index(other_ref, index), has_type_: true, type_: element, span: element.span) else: other_ref
+        val op = if other_is_array: HirBinOp.NotEq else: HirBinOp.Eq
+        val matches = self.lower_expr(HirExpr(kind: HirExprKind.Binary(op, left, right), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: element.span), span: element.span))
+        b = self.builder
+        b.terminate_if(mir_operand_copy(matches), hit, next)
+        b.switch_to_block(hit)
+        b.emit_copy(found, at)
+        b.terminate_goto(done)
+        b.switch_to_block(next)
+        val one = b.emit_const_int(1)
+        b.emit_copy(at, b.emit_binop(MirBinOp.Add, mir_operand_copy(at), mir_operand_copy(one), MirType.i64()))
+        b.terminate_goto(head)
+        b.switch_to_block(done)
+        self.builder = b
+        found
+
+    me lower_typed_array_eq_v1(left: LocalId, right: LocalId, element: HirType, negate: bool) -> LocalId:
+        """`==` / `!=` of two arrays: the same length and no element that differs."""
+        if self.is_scalar_optional_type(element):
+            return self.lower_optional_array_eq_v1(left, right, element, negate)
+        var b = self.builder
+        val equal = b.new_local(None, MirType.bool(), LocalKind.Var)
+        val left_length = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(left)], MirType.i64())
+        val right_length = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(right)], MirType.i64())
+        val same_length = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_length), mir_operand_copy(right_length), MirType.bool())
+        b.emit_copy(equal, same_length)
+        val elements = b.new_block(Some("array_eq_elements"))
+        val done = b.new_block(Some("array_eq_done"))
+        b.terminate_if(mir_operand_copy(same_length), elements, done)
+        b.switch_to_block(elements)
+        self.builder = b
+        val differs = self.lower_first_element_match_v1(left, right, element, true)
+        b = self.builder
+        val zero = b.emit_const_int(0)
+        b.emit_copy(equal, b.emit_binop(MirBinOp.Lt, mir_operand_copy(differs), mir_operand_copy(zero), MirType.bool()))
+        b.terminate_goto(done)
+        b.switch_to_block(done)
+        val result = if negate: b.emit_unary(MirUnaryOp.Not, mir_operand_copy(equal), MirType.bool()) else: equal
+        self.builder = b
+        result
+
+    me lower_typed_dict_eq_v1(left: LocalId, right: LocalId, key_type: HirType, value_type: HirType, negate: bool) -> LocalId:
+        """`==` / `!=` of two dictionaries: equal length, and every key of `left`
+        is present in `right` with a structurally equal value."""
+        val dict_type = HirType(kind: HirTypeKind.Dict(key_type, value_type), span: value_type.span)
+        val bool_type = HirType(kind: HirTypeKind.Bool, span: value_type.span)
+        val len_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_dict_len"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val keys_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_dict_keys"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val contains_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_dict_contains"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val equal = b.new_local(None, MirType.bool(), LocalKind.Var)
+        val left_len = b.emit_call_value(len_fn, [mir_operand_copy(left)], MirType.i64())
+        val right_len = b.emit_call_value(len_fn, [mir_operand_copy(right)], MirType.i64())
+        val same_len = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_len), mir_operand_copy(right_len), MirType.bool())
+        b.emit_copy(equal, same_len)
+        val entries_block = b.new_block(Some("dict_eq_entries"))
+        val head = b.new_block(Some("dict_eq_head"))
+        val body = b.new_block(Some("dict_eq_body"))
+        val val_block = b.new_block(Some("dict_eq_val"))
+        val miss_block = b.new_block(Some("dict_eq_miss"))
+        val next_block = b.new_block(Some("dict_eq_next"))
+        val done = b.new_block(Some("dict_eq_done"))
+        b.terminate_if(mir_operand_copy(same_len), entries_block, done)
+        b.switch_to_block(entries_block)
+        val keys = b.emit_call_value(keys_fn, [mir_operand_copy(left)], MirType.i64())
+        val key_count = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(keys)], MirType.i64())
+        val at = b.new_local(None, MirType.i64(), LocalKind.Var)
+        b.emit_copy(at, b.emit_const_int(0))
+        b.terminate_goto(head)
+        b.switch_to_block(head)
+        val in_range = b.emit_binop(MirBinOp.Lt, mir_operand_copy(at), mir_operand_copy(key_count), MirType.bool())
+        b.terminate_if(mir_operand_copy(in_range), body, done)
+        b.switch_to_block(body)
+        val raw_key = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(keys), mir_operand_copy(at)], MirType.i64())
+        val has_raw = b.emit_call_value(contains_fn, [mir_operand_copy(right), mir_operand_copy(raw_key)], MirType(kind: MirTypeKind.I8))
+        val zero_has = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType(kind: MirTypeKind.I8)))
+        val has_key = b.emit_binop(MirBinOp.Ne, mir_operand_copy(has_raw), zero_has, MirType.bool())
+        b.terminate_if(mir_operand_copy(has_key), val_block, miss_block)
+        b.switch_to_block(val_block)
+        self.builder = b
+        val left_ref = self.bound_operand_v1(left, dict_type)
+        val right_ref = self.bound_operand_v1(right, dict_type)
+        val val_is_opt = self.is_optional_type_v1(value_type)
+        val lv = self.lower_dict_runtime_read(left_ref, left, raw_key, val_is_opt)
+        val rv = self.lower_dict_runtime_read(right_ref, right, raw_key, val_is_opt)
+        val lv_ref = self.bound_operand_v1(lv, value_type)
+        val rv_ref = self.bound_operand_v1(rv, value_type)
+        val vals_eq = self.lower_expr(HirExpr(kind: HirExprKind.Binary(HirBinOp.Eq, lv_ref, rv_ref), has_type_: true, type_: bool_type, span: value_type.span))
+        b = self.builder
+        b.terminate_if(mir_operand_copy(vals_eq), next_block, miss_block)
+        b.switch_to_block(miss_block)
+        val dict_false = b.new_temp(MirType.bool())
+        b.emit_const(dict_false, MirConstValue.Bool(false), MirType.bool())
+        b.emit_copy(equal, dict_false)
+        b.terminate_goto(done)
+        b.switch_to_block(next_block)
+        val one_step = b.emit_const_int(1)
+        b.emit_copy(at, b.emit_binop(MirBinOp.Add, mir_operand_copy(at), mir_operand_copy(one_step), MirType.i64()))
+        b.terminate_goto(head)
+        b.switch_to_block(done)
+        val result = if negate: b.emit_unary(MirUnaryOp.Not, mir_operand_copy(equal), MirType.bool()) else: equal
+        self.builder = b
+        result
+
+    me result_eq_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
+        """The type of `expression` when it is a `Result`."""
+        val compared = self.nil_compare_operand_hir_type(expression, local)
+        val scrutinee = self.enum_match_expr_type(expression)
+        if val compared_type = compared:
+            match compared_type.kind:
+                case HirTypeKind.Result(_, _): return Some(compared_type)
+                case _: ()
+        if val scrutinee_type = scrutinee:
+            match scrutinee_type.kind:
+                case HirTypeKind.Result(_, _): return Some(scrutinee_type)
+                case _: ()
+        if val held = self.find_local_hir_type(local.id):
+            match held.kind:
+                case HirTypeKind.Result(_, _): return Some(held)
+                case _: ()
+        if self.untyped_result_ctor_locals.contains(local.id):
+            # `Ok(x)` / `Err(x)` alone names one side of its type.
+            val unknown = HirType(kind: HirTypeKind.Error, span: expression.span)
+            val ok = self.untyped_ok_ctor_payload_types.get(local.id) ?? unknown
+            val err = self.untyped_err_ctor_payload_types.get(local.id) ?? unknown
+            return Some(HirType(kind: HirTypeKind.Result(ok, err), span: expression.span))
+        None
+
+    me result_peer_type_v1(operand: HirExpr, peer: HirExpr) -> HirType?:
+        """The `Result` type of `peer` (or its inner `Result` when `peer` is `Result<T, E>?`)
+        when `operand` is `Ok(..)` or `Err(..)`, which has none of its own."""
+        val constructor = self.rsf_wrapper_ctor_name_v1(operand)
+        if constructor != "Ok" and constructor != "Err":
+            return None
+        if val direct = self.result_eq_type_v1(peer, LocalId(id: -1)):
+            return Some(direct)
+        if val inner = self.optional_inner_eq_type_v1(peer, LocalId(id: -1)):
+            match inner.kind:
+                case HirTypeKind.Result(_, _): return Some(inner)
+                case _: ()
+        None
+
+    me lower_result_peer_operand_v1(operand: HirExpr, peer_type: HirType) -> LocalId:
+        """Build the constructor `operand` with the payload types of the value it is compared with."""
+        val built = self.lower_expr_for_slot(operand, peer_type)
+        if self.find_local_hir_type(built.id).is_none():
+            self.remember_local_hir_type(built.id, peer_type, 0, 0)
+        built
+
+    me result_pair_type_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId) -> HirType?:
+        """The one type of two compared `Result` values. A side that is not known takes the type of the
+        other; None when no side, or only one beside a known other type, is a `Result`."""
+        val left_result = self.result_eq_type_v1(left, left_local)
+        val right_result = self.result_eq_type_v1(right, right_local)
+        if val left_type = left_result:
+            if val right_type = right_result:
+                return Some(result_types_joined_v1(left_type, right_type))
+            return if self.eq_operand_type_unknown_v1(right, right_local): Some(left_type) else: None
+        if val only_right = right_result:
+            return if self.eq_operand_type_unknown_v1(left, left_local): Some(only_right) else: None
+        None
+
+    me eq_operand_type_unknown_v1(expression: HirExpr, local: LocalId) -> bool:
+        if self.nil_locals.contains(local.id) or self.option_value_locals.contains(local.id):
+            return false
+        if val static_type = self.enum_match_expr_type(expression):
+            return not relocated_field_type_resolved_v1(static_type)
+        if val held = self.nil_compare_operand_hir_type(expression, local):
+            return not relocated_field_type_resolved_v1(held)
+        true
+
+    me lower_result_eq_v1(left: LocalId, right: LocalId, ok: HirType, err: HirType, negate: bool) -> LocalId:
+        """`==` / `!=` of two `Result<ok, err>`: the same variant with equal contents."""
+        val signature = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        val variant_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_discriminant"), signature), call_origin: MirCallOrigin.Runtime)
+        val payload_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_payload"), signature), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val result_slot = b.emit_entry_alloc(MirType.bool())
+        val left_variant = b.emit_call_value(variant_fn, [mir_operand_copy(left)], MirType.i64())
+        val right_variant = b.emit_call_value(variant_fn, [mir_operand_copy(right)], MirType.i64())
+        val same_variant = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_variant), mir_operand_copy(right_variant), MirType.bool())
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(same_variant))
+        val contents = b.new_block(Some("result_eq_contents"))
+        val ok_block = b.new_block(Some("result_eq_ok"))
+        val err_block = b.new_block(Some("result_eq_err"))
+        val done = b.new_block(Some("result_eq_done"))
+        b.terminate_if(mir_operand_copy(same_variant), contents, done)
+        b.switch_to_block(contents)
+        val left_payload = b.emit_call_value(payload_fn, [mir_operand_copy(left)], MirType.i64())
+        val right_payload = b.emit_call_value(payload_fn, [mir_operand_copy(right)], MirType.i64())
+        val zero = b.emit_const_int(0)
+        val is_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_variant), mir_operand_copy(zero), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_ok), ok_block, err_block)
+        b.switch_to_block(ok_block)
+        self.builder = b
+        val ok_equal = self.enum_eq_slot_compare_v1(left_payload, right_payload, ok, false)
+        b = self.builder
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(ok_equal))
+        b.terminate_goto(done)
+        b.switch_to_block(err_block)
+        self.builder = b
+        val err_equal = self.enum_eq_slot_compare_v1(left_payload, right_payload, err, false)
+        b = self.builder
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(err_equal))
+        b.terminate_goto(done)
+        b.switch_to_block(done)
+        val result = b.emit_load(mir_operand_copy(result_slot), MirType.bool())
+        self.builder = b
+        self.negated_v1(result, negate)
+
+    me optional_inner_eq_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
+        """Element type inside a proven Optional operand (handles `Some(x)`,
+        declared `T?`, and indexed `[T?]` reads)."""
+        # No loop over a list of the two: a compiler without the fix of
+        # native_for_loop_copies_option_handle_as_record_2026-12-25 miscompiles
+        # it, and such a compiler builds this file.
+        val compared = self.nil_compare_operand_hir_type(expression, local)
+        val scrutinee = self.enum_match_expr_type(expression)
+        if val compared_type = compared:
+            match compared_type.kind:
+                case HirTypeKind.Optional(inner): return Some(inner)
+                case _: ()
+        if val scrutinee_type = scrutinee:
+            match scrutinee_type.kind:
+                case HirTypeKind.Optional(inner): return Some(inner)
+                case _: ()
+        None
+
+    me lower_optional_eq_v1(left: LocalId, right: LocalId, inner: HirType, negate: bool, span: Span) -> LocalId:
+        """`==` / `!=` of two proven `Optional<inner>` values: both absent, or
+        both present with structurally equal payloads."""
+        val is_none_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_none"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var pb = self.builder
+        val result_slot = pb.emit_entry_alloc(MirType.bool())
+        val left_none = pb.emit_call(is_none_fn, [mir_operand_copy(left)], MirType.bool()) ?? LocalId(id: 0)
+        val right_none = pb.emit_call(is_none_fn, [mir_operand_copy(right)], MirType.bool()) ?? LocalId(id: 0)
+        val same_presence = pb.emit_binop(MirBinOp.Eq, mir_operand_copy(left_none), mir_operand_copy(right_none), MirType.bool())
+        val same_block = pb.new_block(Some("opt_eq_same"))
+        val diff_block = pb.new_block(Some("opt_eq_diff"))
+        val absent_block = pb.new_block(Some("opt_eq_absent"))
+        val present_block = pb.new_block(Some("opt_eq_present"))
+        val merge_block = pb.new_block(Some("opt_eq_merge"))
+        pb.terminate_if(mir_operand_copy(same_presence), same_block, diff_block)
+        pb.switch_to_block(diff_block)
+        val opt_false = pb.new_temp(MirType.bool())
+        pb.emit_const(opt_false, MirConstValue.Bool(false), MirType.bool())
+        pb.emit_store(mir_operand_copy(result_slot), mir_operand_copy(opt_false))
+        pb.terminate_goto(merge_block)
+        pb.switch_to_block(same_block)
+        pb.terminate_if(mir_operand_copy(left_none), absent_block, present_block)
+        pb.switch_to_block(absent_block)
+        val opt_true = pb.new_temp(MirType.bool())
+        pb.emit_const(opt_true, MirConstValue.Bool(true), MirType.bool())
+        pb.emit_store(mir_operand_copy(result_slot), mir_operand_copy(opt_true))
+        pb.terminate_goto(merge_block)
+        pb.switch_to_block(present_block)
+        self.builder = pb
+        val ul = self.option_payload_or_self(left)
+        val ur = self.option_payload_or_self(right)
+        val inner_eq = match inner.kind:
+            case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                if self.is_scalar_optional_type(elem):
+                    self.lower_optional_array_eq_v1(ul, ur, elem, false)
+                elif self.element_needs_typed_eq_v1(elem):
+                    self.lower_typed_array_eq_v1(ul, ur, elem, false)
+                else:
+                    self.emit_runtime_word_eq(ul, ur)
+            case HirTypeKind.Tuple(members):
+                val tl = self.recover_eq_tuple_payload_v1(ul, inner)
+                val tr = self.recover_eq_tuple_payload_v1(ur, inner)
+                self.lower_tuple_eq_v1(tl, tr, None, None, members.len(), false, span)
+            case HirTypeKind.Optional(nested):
+                self.lower_optional_eq_v1(ul, ur, nested, false, span)
+            case HirTypeKind.Dict(key_t, value_t):
+                self.lower_typed_dict_eq_v1(ul, ur, key_t, value_t, false)
+            case _:
+                self.enum_eq_slot_compare_v1(ul, ur, inner, false)
+        var mb = self.builder
+        mb.emit_store(mir_operand_copy(result_slot), mir_operand_copy(inner_eq))
+        mb.terminate_goto(merge_block)
+        mb.switch_to_block(merge_block)
+        var result = mb.emit_load(mir_operand_copy(result_slot), MirType.bool())
+        if negate:
+            result = mb.emit_unary(MirUnaryOp.Not, mir_operand_copy(result), MirType.bool())
+        self.builder = mb
+        result

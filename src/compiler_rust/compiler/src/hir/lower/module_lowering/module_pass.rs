@@ -190,6 +190,80 @@ pub(crate) fn try_const_eval(expr: &Expr) -> Option<i64> {
     }
 }
 
+/// A module variable that the startup code sets, and the globals its
+/// initializer reads.
+struct DynamicGlobal {
+    name: String,
+    owner: Option<String>,
+    reads: Vec<String>,
+}
+
+/// The globals that evaluating `expr` reads. The body of a lambda runs later,
+/// and a read inside a called function or a statement block is not seen.
+fn collect_global_reads(expr: &HirExpr, out: &mut Vec<String>) {
+    match &expr.kind {
+        HirExprKind::Global(name) => out.push(name.clone()),
+        HirExprKind::Binary { left: a, right: b, .. }
+        | HirExprKind::Index { receiver: a, index: b }
+        | HirExprKind::ArrayRepeat { value: a, count: b } => {
+            collect_global_reads(a, out);
+            collect_global_reads(b, out);
+        }
+        HirExprKind::Unary { operand: inner, .. }
+        | HirExprKind::FieldAccess { receiver: inner, .. }
+        | HirExprKind::PointerNew { value: inner, .. }
+        | HirExprKind::Cast { expr: inner, .. } => collect_global_reads(inner, out),
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            collect_global_reads(receiver, out);
+            args.iter().for_each(|arg| collect_global_reads(arg, out));
+        }
+        HirExprKind::Call { args: parts, .. }
+        | HirExprKind::BuiltinCall { args: parts, .. }
+        | HirExprKind::StructInit { fields: parts, .. }
+        | HirExprKind::Tuple(parts)
+        | HirExprKind::Array(parts)
+        | HirExprKind::VecLiteral(parts) => parts.iter().for_each(|part| collect_global_reads(part, out)),
+        HirExprKind::Dict(pairs) => pairs.iter().for_each(|(key, value)| {
+            collect_global_reads(key, out);
+            collect_global_reads(value, out);
+        }),
+        HirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_global_reads(condition, out);
+            collect_global_reads(then_branch, out);
+            if let Some(branch) = else_branch {
+                collect_global_reads(branch, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `val a = b + 1` before `val b = f()` read `b` as 0 without a message. The
+/// interpreter refuses it too. Only within one module: between modules the
+/// order of the imports decides.
+fn refuse_early_global_reads(initialized: &[DynamicGlobal]) -> LowerResult<()> {
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    for (index, global) in initialized.iter().enumerate() {
+        first.entry(&global.name).or_insert(index);
+    }
+    for (index, global) in initialized.iter().enumerate() {
+        for read in &global.reads {
+            let Some(&set_at) = first.get(read.as_str()) else { continue };
+            if set_at >= index && initialized[set_at].owner == global.owner {
+                return Err(LowerError::Unsupported(format!(
+                    "{LOWERING_TYPE_ERROR_TAG} the initializer of `{name}` reads `{read}`, which gets its value later; move `{name}` below it",
+                    name = global.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Static initializer bytes for a module-global `bool` literal.
 ///
 /// Module-global slots are baked as **raw/native** values by both backends, not
@@ -210,6 +284,65 @@ pub(crate) fn try_const_eval(expr: &Expr) -> Option<i64> {
 /// See doc/08_tracking/bug/cranelift_unannotated_module_bool_global_tagbox_truthy_2026-07-27.md
 fn bool_global_init(val: bool) -> i64 {
     i64::from(val)
+}
+
+/// The word a module-level slot of type `ty` starts with when its initializer
+/// is an integer, bool or nil constant. `None` leaves the initializer to the
+/// dynamic module initializer.
+///
+/// An `any` slot and an optional scalar hold a tagged value: the raw word 3 of
+/// `var limit: i64? = 3` read as nil, and 4 as a broken heap address
+/// (seed_module_optional_constant_untagged_2026-12-23).
+fn const_slot_word(types: &crate::hir::types::TypeRegistry, ty: TypeId, value: &Expr) -> Option<i64> {
+    let raw = match value {
+        Expr::Bool(val) => bool_global_init(*val),
+        _ => try_const_eval(value)?,
+    };
+    let inner = match types.get(ty) {
+        _ if ty == TypeId::ANY => TypeId::ANY,
+        // As `slot_holds_tagged_value` (mir/lower/lowering_core.rs).
+        Some(HirType::Pointer { inner, .. })
+            if *inner == TypeId::ANY
+                || matches!(
+                    types.get(*inner),
+                    Some(HirType::Bool | HirType::Int { .. } | HirType::Float { .. })
+                ) =>
+        {
+            *inner
+        }
+        Some(HirType::Enum { name, variants, .. }) if name == "Option" => {
+            let payload = variants.iter().find_map(|(variant, payload)| match (variant.as_str(), payload) {
+                ("Some", Some(payload)) if payload.len() == 1 => Some(payload[0]),
+                _ => None,
+            });
+            match payload {
+                Some(inner)
+                    if inner == TypeId::ANY
+                        || matches!(
+                            types.get(inner),
+                            Some(HirType::Bool | HirType::Int { .. } | HirType::Float { .. })
+                        ) =>
+                {
+                    inner
+                }
+                _ => return Some(raw),
+            }
+        }
+        _ => return Some(raw),
+    };
+    let tagged = match value {
+        Expr::Nil => return Some(raw),
+        Expr::Bool(val) if matches!(inner, TypeId::ANY | TypeId::BOOL) => {
+            simple_runtime::RuntimeValue::from_bool(*val).to_raw() as i64
+        }
+        // A float is boxed, so it is made at run time.
+        _ if matches!(inner, TypeId::F32 | TypeId::F64) => return None,
+        // Unsigned 64-bit values with bit 63 set do not fit in 61-bit signed
+        // TAG_INT; leave them to dynamic init (`box_u64_runtime_value`).
+        _ if inner == TypeId::U64 && raw < 0 => return None,
+        _ => raw.checked_mul(8)?,
+    };
+    Some(tagged)
 }
 
 /// Const-eval a float initializer. Globals are stored as i64 RuntimeValues and
@@ -455,7 +588,13 @@ fn record_struct_literal_init(
         };
         inits.push(init);
     }
-    map.insert(name.to_string(), HirGlobalStructInit { fields: inits });
+    map.insert(
+        name.to_string(),
+        HirGlobalStructInit {
+            struct_name: Some(ty_name.clone()),
+            fields: inits,
+        },
+    );
 }
 
 fn record_function_init(
@@ -585,6 +724,7 @@ impl Lowerer {
                 type_name_hint: None,
                 trait_dispatch_owner: None,
                 mutability: ast::Mutability::Immutable,
+                borrowed_mut: false,
                 inject: false,
                 is_ghost: false,
             })
@@ -649,18 +789,25 @@ impl Lowerer {
                 // cross-module same-named function keeps its own return type.
                 let owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
                 let symbol = self.flatten_emitted_symbol(owner.as_deref(), &f.name);
+                if super::is_erased_runtime_value_wrapper(f) {
+                    self.erased_runtime_value_fns.insert(symbol.clone());
+                    if owner.is_none() {
+                        self.erased_runtime_value_fns.insert(f.name.clone());
+                    }
+                }
                 self.globals.insert(symbol.clone(), ret_ty);
                 self.local_globals.insert(symbol.clone());
                 if owner.is_none() && f.generic_params.is_empty() {
                     let params: Vec<TypeId> = f
                         .params
                         .iter()
-                        .map(|p| match &p.ty {
-                            Some(t) => self.resolve_type(t).unwrap_or(TypeId::ANY),
-                            None => TypeId::ANY,
-                        })
+                        .map(|p| self.signature_param_type(p.ty.as_ref()))
                         .collect();
                     let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
+                    let borrowed = Self::borrowed_param_row(&f.params, &f.generic_params);
+                    if borrowed.iter().any(Option::is_some) {
+                        self.fn_type_borrowed_params.insert(fn_ty, borrowed);
+                    }
                     if self.declared_function_value_types.insert(f.name.clone(), fn_ty).is_some() {
                         self.overloaded_function_names.insert(f.name.clone());
                     }
@@ -701,6 +848,7 @@ impl Lowerer {
             }
             Node::Enum(e) => {
                 self.check_not_builtin_type_name("enum", &e.name, &e.attributes)?;
+                self.record_enum_payload_field_names(e);
                 let variants: Vec<_> = e
                     .variants
                     .iter()
@@ -722,7 +870,7 @@ impl Lowerer {
                 });
 
                 // Use update_named to update the placeholder created in Pass 0
-                self.module.types.update_named(
+                let updated_enum_id = self.module.types.update_named(
                     e.name.clone(),
                     HirType::Enum {
                         name: e.name.clone(),
@@ -732,6 +880,8 @@ impl Lowerer {
                         type_bindings: std::collections::HashMap::new(), // Will be filled during specialization
                     },
                 );
+                let int_values = crate::hir::compute_enum_variant_int_values(&e.variants);
+                self.module.types.set_enum_variant_int_values(updated_enum_id, int_values);
 
                 // Register enum name in globals so that Backend.Native can be resolved
                 // The enum name acts as a namespace for variant constructors
@@ -764,15 +914,29 @@ impl Lowerer {
                 self.local_globals.insert(bf.name.clone());
             }
             Node::TypeAlias(ta) => {
-                self.register_type_alias(ta)?;
+                if self.module.types.lookup(&ta.name).is_none() {
+                    self.register_type_alias(ta)?;
+                }
             }
             Node::Unit(u) => {
                 self.register_record_unit_scalar(u);
             }
             Node::ClassAlias(ca) => {
                 self.check_not_builtin_type_name("type", &ca.name, &[])?;
+                if ca.name == ca.target {
+                    return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", ca.name)));
+                }
                 // Register class/struct/enum alias mapping
                 self.register_type_alias_mapping(ca.name.clone(), ca.target.clone());
+                let alias_ty = ca
+                    .target_type
+                    .clone()
+                    .unwrap_or_else(|| ast::Type::Simple(ca.target.clone()));
+                if let Ok(base_type) = self.resolve_type(&alias_ty) {
+                    if base_type != TypeId::ANY {
+                        self.module.types.register_alias(ca.name.clone(), base_type);
+                    }
+                }
 
                 // Check for @deprecated decorator
                 for decorator in &ca.decorators {
@@ -794,6 +958,9 @@ impl Lowerer {
                 }
             }
             Node::FunctionAlias(fa) => {
+                if fa.name == fa.target {
+                    return Err(LowerError::Unsupported(format!("cyclic function alias `{}`", fa.name)));
+                }
                 // Register function alias mapping
                 self.register_function_alias(fa.name.clone(), fa.target.clone());
 
@@ -926,7 +1093,17 @@ impl Lowerer {
                     TypeId::I64
                 } else if matches!(&s.value, Expr::String(_) | Expr::FString { .. }) {
                     TypeId::STRING
-                } else if let Some(inferred) = infer_const_array_type(&mut self.module.types, &s.value) {
+                } else if let Expr::Call { callee, .. } = &s.value {
+                    // Match `Node::Let` below and `import_loader.rs`: inherit
+                    // the callee's declared return type when registered so the
+                    // declaring module and importers agree on the global's
+                    // representation (raw vs tagged).
+                    if let Expr::Identifier(fn_name) = callee.as_ref() {
+                        self.globals.get(fn_name.as_str()).copied().unwrap_or(TypeId::ANY)
+                    } else {
+                        TypeId::ANY
+                    }
+                } else if let Some(inferred) = self.infer_module_global_array_type(&s.value) {
                     inferred
                 } else {
                     TypeId::ANY
@@ -953,7 +1130,7 @@ impl Lowerer {
                         };
                         self.global_init_values.insert(s.name.clone(), bits);
                     }
-                } else if let Some(val) = try_const_eval(&s.value) {
+                } else if let Some(val) = const_slot_word(&self.module.types, ty, &s.value) {
                     self.global_init_values.insert(s.name.clone(), val);
                 } else if let Expr::String(val) = &s.value {
                     self.global_init_strings.insert(s.name.clone(), val.clone());
@@ -965,8 +1142,6 @@ impl Lowerer {
                             self.global_init_strings.insert(s.name.clone(), val.clone());
                         }
                     }
-                } else if let Expr::Bool(val) = &s.value {
-                    self.global_init_values.insert(s.name.clone(), bool_global_init(*val));
                 }
                 record_const_array_init(
                     &mut self.global_init_arrays,
@@ -1022,7 +1197,7 @@ impl Lowerer {
                         };
                         self.global_init_values.insert(c.name.clone(), bits);
                     }
-                } else if let Some(val) = try_const_eval(&c.value) {
+                } else if let Some(val) = const_slot_word(&self.module.types, ty, &c.value) {
                     self.global_init_values.insert(c.name.clone(), val);
                 } else if let Expr::String(val) = &c.value {
                     self.global_init_strings.insert(c.name.clone(), val.clone());
@@ -1034,8 +1209,6 @@ impl Lowerer {
                             self.global_init_strings.insert(c.name.clone(), val.clone());
                         }
                     }
-                } else if let Expr::Bool(val) = &c.value {
-                    self.global_init_values.insert(c.name.clone(), bool_global_init(*val));
                 }
                 record_const_array_init(
                     &mut self.global_init_arrays,
@@ -1123,7 +1296,7 @@ impl Lowerer {
                     } else if let Some(inferred) = l
                         .value
                         .as_ref()
-                        .and_then(|v| infer_const_array_type(&mut self.module.types, v))
+                        .and_then(|v| self.infer_module_global_array_type(v))
                     {
                         inferred
                     } else {
@@ -1146,7 +1319,11 @@ impl Lowerer {
                             };
                             self.global_init_values.insert(n.clone(), bits);
                         }
-                    } else if let Some(val) = l.value.as_ref().and_then(try_const_eval) {
+                    } else if let Some(val) = l
+                        .value
+                        .as_ref()
+                        .and_then(|value| const_slot_word(&self.module.types, ty, value))
+                    {
                         self.global_init_values.insert(n.clone(), val);
                     } else if let Some(Expr::String(val)) = &l.value {
                         self.global_init_strings.insert(n.clone(), val.clone());
@@ -1158,8 +1335,6 @@ impl Lowerer {
                                 self.global_init_strings.insert(n.clone(), val.clone());
                             }
                         }
-                    } else if let Some(Expr::Bool(val)) = &l.value {
-                        self.global_init_values.insert(n.clone(), bool_global_init(*val));
                     }
                     record_const_array_init(
                         &mut self.global_init_arrays,
@@ -1772,12 +1947,26 @@ impl Lowerer {
         }
     }
 
-    /// `Kind` / `dyn Kind` / `Kind?` / `(dyn Kind)?` -> `Some("Kind")`; every other shape -> `None`.
+    /// Whether a parameter type is spelled as an optional (`T?` or `Option<T>`).
+    pub(crate) fn is_optional_param_type(ty: Option<&simple_parser::ast::Type>) -> bool {
+        use simple_parser::ast::Type;
+        match ty {
+            Some(Type::Optional(_)) => true,
+            Some(Type::Generic { name, args }) if name == "Option" && args.len() == 1 => true,
+            _ => false,
+        }
+    }
+
+    /// `Kind` / `dyn Kind` / `Kind?` / `(dyn Kind)?` / `Option<Kind>` -> `Some("Kind")`; every other shape -> `None`.
     pub(crate) fn simple_param_type_name(ty: Option<&simple_parser::ast::Type>) -> Option<String> {
         use simple_parser::ast::Type;
         match ty? {
             Type::Simple(name) | Type::DynTrait(name) => Some(name.clone()),
             Type::Optional(inner) => match inner.as_ref() {
+                Type::Simple(name) | Type::DynTrait(name) => Some(name.clone()),
+                _ => None,
+            },
+            Type::Generic { name, args } if name == "Option" && args.len() == 1 => match &args[0] {
                 Type::Simple(name) | Type::DynTrait(name) => Some(name.clone()),
                 _ => None,
             },
@@ -1806,7 +1995,23 @@ impl Lowerer {
             Some(existing) if *existing != row => Vec::new(),
             _ => row,
         };
-        self.method_param_names.insert(key, row);
+        self.method_param_names.insert(key.clone(), row);
+        let borrowed = self
+            .qualified_import_functions
+            .as_ref()
+            .and_then(|m| m.get(&key))
+            .and_then(|mangled| {
+                self.project_borrowed_params
+                    .as_ref()
+                    .and_then(|p| p.methods.get(mangled))
+            })
+            .cloned()
+            .unwrap_or_else(|| Self::borrowed_param_row(user_params, &[]));
+        let borrowed = match self.method_param_borrowed.get(&key) {
+            Some(existing) if *existing != borrowed => Vec::new(),
+            _ => borrowed,
+        };
+        self.method_param_borrowed.insert(key, borrowed);
     }
 
     pub(crate) fn record_method_param_type_names(
@@ -1839,7 +2044,7 @@ impl Lowerer {
         } else {
             user_params
                 .iter()
-                .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+                .map(|p| Self::is_optional_param_type(p.ty.as_ref()))
                 .collect()
         };
         let trait_row: Vec<bool> = if is_variadic {
@@ -1888,6 +2093,45 @@ impl Lowerer {
         }
     }
 
+    /// Borrowed classification for a single declared parameter type (`&mut T`).
+    pub(crate) fn borrowed_param_of_type(
+        ty: &simple_parser::ast::Type,
+        generics: &[String],
+    ) -> Option<crate::hir::lower::BorrowedParam> {
+        use crate::hir::lower::BorrowedParam;
+        use simple_parser::ast::{PointerKind, ReferenceCapability, Type};
+        match ty {
+            Type::Pointer {
+                kind: PointerKind::BorrowMut,
+                inner,
+            }
+            | Type::Capability {
+                capability: ReferenceCapability::Exclusive,
+                inner,
+            } => Some(match inner.as_ref() {
+                Type::Simple(name) if generics.contains(name) => BorrowedParam::Generic,
+                Type::Simple(name) | Type::Generic { name, .. } => BorrowedParam::Named(name.clone()),
+                Type::Array { .. } => BorrowedParam::List,
+                _ => BorrowedParam::Other,
+            }),
+            _ => None,
+        }
+    }
+
+    /// One entry per parameter: `Some` for `&mut T` and `mut T` types.
+    pub(crate) fn borrowed_param_row(
+        params: &[simple_parser::ast::Parameter],
+        generics: &[String],
+    ) -> Vec<Option<crate::hir::lower::BorrowedParam>> {
+        if params.iter().any(|p| p.variadic) {
+            return Vec::new();
+        }
+        params
+            .iter()
+            .map(|p| p.ty.as_ref().and_then(|ty| Self::borrowed_param_of_type(ty, generics)))
+            .collect()
+    }
+
     pub(crate) fn merge_fn_param_signature_rows(
         &mut self,
         key: String,
@@ -1922,6 +2166,12 @@ impl Lowerer {
             if let Node::Function(f) = item {
                 let owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
                 let symbol = self.flatten_emitted_symbol(owner.as_deref(), &f.name);
+                if super::is_erased_runtime_value_wrapper(f) {
+                    self.erased_runtime_value_fns.insert(symbol.clone());
+                    if owner.is_none() {
+                        self.erased_runtime_value_fns.insert(f.name.clone());
+                    }
+                }
                 // An all-None vector is authoritative too: a declaration with
                 // no defaults must not borrow an imported namesake's defaults.
                 self.fn_param_names
@@ -1937,6 +2187,8 @@ impl Lowerer {
                 // `lower_call`'s static bool-argument admission.
                 let array_row = self.numeric_array_param_row(&f.params);
                 self.fn_param_array_elems.insert(symbol.clone(), array_row);
+                self.fn_param_borrowed
+                    .insert(symbol.clone(), Self::borrowed_param_row(&f.params, &f.generic_params));
                 self.fn_param_type_names.insert(
                     symbol.clone(),
                     if f.params.iter().any(|p| p.variadic) {
@@ -1952,7 +2204,7 @@ impl Lowerer {
                     } else {
                         f.params
                             .iter()
-                            .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+                            .map(|p| Self::is_optional_param_type(p.ty.as_ref()))
                             .collect()
                     },
                 );
@@ -1970,6 +2222,17 @@ impl Lowerer {
                     );
                 } else {
                     self.fn_param_trait_slots.remove(&symbol);
+                }
+                let fn_has_inject = f.decorators.iter().any(|dec| {
+                    matches!(&dec.name, Expr::Identifier(n) if n == "inject" || n == "sys_inject")
+                });
+                if !f.params.iter().any(|p| p.variadic) && (fn_has_inject || f.params.iter().any(|p| p.inject)) {
+                    self.fn_inject_params.insert(
+                        symbol.clone(),
+                        f.params.iter().map(|p| fn_has_inject || p.inject).collect(),
+                    );
+                } else {
+                    self.fn_inject_params.remove(&symbol);
                 }
                 self.fn_param_bool.insert(
                     symbol,
@@ -2009,6 +2272,7 @@ impl Lowerer {
             }
             if let Node::Class(class) = item {
                 self.record_method_callback_param_types(&class.name, &class.generic_params, &class.methods);
+                self.record_initializer_new(&class.name, &class.methods);
                 let module_owner = Self::flatten_owner_of(class.attributes.iter().map(|a| a.name.as_str()));
                 for method in &class.methods {
                     let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
@@ -2025,6 +2289,7 @@ impl Lowerer {
             }
             if let Node::Struct(struct_) = item {
                 self.record_method_callback_param_types(&struct_.name, &struct_.generic_params, &struct_.methods);
+                self.record_initializer_new(&struct_.name, &struct_.methods);
                 let module_owner = Self::flatten_owner_of(struct_.attributes.iter().map(|a| a.name.as_str()));
                 for method in &struct_.methods {
                     let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
@@ -2048,7 +2313,7 @@ impl Lowerer {
                     let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
                         &method.params[1..]
                     } else { &method.params[..] };
-                    self.record_method_param_names(&enum_.name, &method.name, user_params);
+                    self.record_method_param_type_names(&enum_.name, &method.name, user_params, method.is_static);
                     if user_params.iter().any(|p| p.default.is_some()) {
                         self.fn_param_defaults.insert(
                             format!("{}.{}", enum_.name, method.name),
@@ -2063,6 +2328,64 @@ impl Lowerer {
                         &method.params[1..]
                     } else { &method.params[..] };
                     self.record_method_param_type_names(&trait_.name, &method.name, user_params, method.is_static);
+                }
+                self.record_trait_defaulted_methods(&trait_.methods);
+            }
+        }
+    }
+
+    pub(in crate::hir::lower) fn record_initializer_new(&mut self, type_name: &str, methods: &[ast::FunctionDef]) {
+        if methods.iter().any(|m| m.name == "new" && m.return_type.is_none()) {
+            self.initializer_new_types.insert(type_name.to_string());
+        }
+    }
+
+    pub(in crate::hir::lower) fn record_trait_defaulted_methods(&mut self, methods: &[ast::FunctionDef]) {
+        for method in methods {
+            let params = user_params(method);
+            if params.iter().any(|p| p.default.is_some()) {
+                let arity = self.trait_defaulted_method_arity.entry(method.name.clone()).or_default();
+                *arity = params.len().max(*arity);
+            }
+        }
+    }
+
+    /// `T.method` rows of the trait default methods the types of this module inherit,
+    /// so an omitting call is filled like a call of an own method. Without a row the
+    /// slot stayed unset and read back as tagged nil. An own method of `T`, in any
+    /// body or `impl` block, already has a names row and wins.
+    fn collect_inherited_default_rows(&mut self, items: &[Node]) {
+        for item in items {
+            let (type_name, trait_names, methods) = match item {
+                Node::Impl(b) => (Self::impl_target_type_name(&b.target_type), b.trait_name.iter().cloned().collect(), &b.methods),
+                Node::Class(c) => (Some(c.name.clone()), c.mixins.iter().map(|m| m.name.clone()).collect(), &c.methods),
+                Node::Struct(s) => (Some(s.name.clone()), struct_implements_trait(s).into_iter().collect::<Vec<_>>(), &s.methods),
+                _ => continue,
+            };
+            let Some(type_name) = type_name else { continue };
+            let own: std::collections::HashSet<&str> = methods.iter().map(|m| m.name.as_str()).collect();
+            for trait_name in trait_names {
+                let Some((trait_def, source)) = self.select_impl_trait_or_imported(items, &trait_name, &own, methods) else {
+                    continue;
+                };
+                let owner = methods_owner(&trait_def.methods);
+                for method in trait_def.methods.iter().filter(|m| !m.is_abstract) {
+                    let key = format!("{type_name}.{}", method.name);
+                    let params = user_params(method);
+                    if self.method_param_names.contains_key(&key) || params.iter().all(|p| p.default.is_none()) {
+                        continue;
+                    }
+                    self.record_method_param_type_names(&type_name, &method.name, params, method.is_static);
+                    // The native project's row has the constants of the trait's file
+                    // resolved. Without one, a trait read from another file keeps the
+                    // names in its defaults: they are not this module's constants.
+                    let project_row = self.global_method_param_defaults.as_ref().and_then(|rows| rows.get(&key)).cloned();
+                    let defaults = match project_row {
+                        Some(row) => row,
+                        None if source.is_some() => params.iter().map(|p| p.default.clone()).collect(),
+                        None => self.call_site_defaults(owner.as_deref(), params),
+                    };
+                    self.fn_param_defaults.insert(key, defaults);
                 }
             }
         }
@@ -2107,7 +2430,10 @@ impl Lowerer {
 
     fn collect_own_declared_function_names(&mut self, ast_module: &Module) {
         let flattened = ast_module.items.iter().any(|item| match item {
-            Node::Const(c) => crate::interpreter::decode_import_binding_marker(&c.name).is_some(),
+            Node::Const(c) => {
+                crate::interpreter::decode_import_binding_marker(&c.name).is_some()
+                    || crate::interpreter::decode_module_namespace_marker(&c.name).is_some()
+            }
             _ => false,
         });
         if flattened {
@@ -2214,6 +2540,50 @@ impl Lowerer {
     /// ANY slot and in a typed slot alike, so the global's representation and
     /// its initializer are unchanged. A scalar result keeps ANY (the slot
     /// stays tagged).
+    /// Infer a concrete `HirType::Array` for a module-level global initializer
+    /// such as `[1.5]` or `a.concat(b)` (including chained array-preserving
+    /// methods on already-typed array globals/literals). Without this, an
+    /// unannotated module global `var k = a.concat(b)` stayed `TypeId::ANY` and
+    /// `k.sum()` missed the typed array lowering (bug:
+    /// seed_jit_f64_list_sum_without_annotation_not_found_2026-12-25).
+    fn infer_module_global_array_type(&mut self, expr: &Expr) -> Option<TypeId> {
+        if let Some(ty) = infer_const_array_type(&mut self.module.types, expr) {
+            return Some(ty);
+        }
+        match expr {
+            Expr::Identifier(name) => {
+                let ty = *self.globals.get(name.as_str())?;
+                matches!(self.module.types.get(ty), Some(HirType::Array { .. })).then_some(ty)
+            }
+            Expr::MethodCall {
+                receiver, method, args, ..
+            } => {
+                let recv_ty = self.infer_module_global_array_type(receiver)?;
+                let (element, size) = match self.module.types.get(recv_ty) {
+                    Some(HirType::Array { element, size }) => (*element, *size),
+                    _ => return None,
+                };
+                match method.as_str() {
+                    "concat" if args.len() == 1 => Some(if size.is_none() {
+                        recv_ty
+                    } else {
+                        self.module.types.register(HirType::Array { element, size: None })
+                    }),
+                    "slice" | "filter" | "take" | "skip" | "drop" | "insert" | "reverse" | "rev" | "reversed" | "sort"
+                    | "sorted" | "sort_desc" => {
+                        Some(if size.is_none() {
+                            recv_ty
+                        } else {
+                            self.module.types.register(HirType::Array { element, size: None })
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn refine_module_global_types(&mut self, ast_module: &Module) {
         for item in &ast_module.items {
             let Node::Let(l) = item else { continue };
@@ -2409,6 +2779,7 @@ impl Lowerer {
         // `flatten_global_owner::declaration_owners`).
         let mut marked_owner: Option<String> = None;
         let mut marked_stmt_owner: Option<String> = None;
+        let mut initialized: Vec<DynamicGlobal> = Vec::new();
         for item in &ast_module.items {
             let declaring_owner = marked_owner.take();
             let stmt_owner = marked_stmt_owner.take();
@@ -2486,12 +2857,19 @@ impl Lowerer {
             // defines nor imports it").
             let initializer_owner =
                 self.flatten_global_symbol_owners.get(&name).cloned().flatten().or(declaring_owner);
-            let previous_owner = std::mem::replace(&mut self.current_function_owner, initializer_owner);
+            let previous_owner = std::mem::replace(&mut self.current_function_owner, initializer_owner.clone());
             let previous_type_scope = self.enter_flatten_struct_scope();
             let hir_val = self.lower_expr(value, &mut dyn_ctx);
             self.module.types.replace_scope_aliases(previous_type_scope);
             self.current_function_owner = previous_owner;
             let hir_val = hir_val?;
+            let mut reads = Vec::new();
+            collect_global_reads(&hir_val, &mut reads);
+            initialized.push(DynamicGlobal {
+                name: name.clone(),
+                owner: initializer_owner,
+                reads,
+            });
             // Codegen decides whether a global's backing data is writable
             // by consulting `dynamic_init_globals` (mirrors the same
             // check for global_init_strings/arrays/functions/structs) --
@@ -2511,6 +2889,7 @@ impl Lowerer {
                 chunks.push((full_ctx, std::mem::take(&mut dyn_body)));
             }
         }
+        refuse_early_global_reads(&initialized)?;
         if !dyn_body.is_empty() {
             chunks.push((dyn_ctx, dyn_body));
         }
@@ -2662,6 +3041,7 @@ impl Lowerer {
         super::validation::validate_no_duplicate_impl_methods(ast_module)?;
         // Same-named globals of different flattened modules get owner-exact
         // symbols before any registration (see `flatten_global_owner.rs`).
+        self.flatten_all_global_owners = super::flatten_global_owner::all_global_owners(&ast_module.items);
         self.flatten_const_literals = super::flatten_global_owner::const_literal_census(&ast_module.items);
         let qualified = self.qualify_flattened_globals(ast_module);
         let ast_module: &Module = qualified.as_ref().unwrap_or(ast_module);
@@ -2769,6 +3149,84 @@ impl Lowerer {
         // their home module was loaded (now that all imports are registered).
         self.populate_global_fn_return_types();
 
+        // Pass 0.5d: Pre-register TypeAlias / ClassAlias chains in fixpoint order
+        // so forward-declared aliases (`type Num2 = Num1; type Num1 = i64`,
+        // `alias P2 = P1; alias P1 = Point`) resolve before struct/fn signatures
+        // and mutual alias cycles are rejected deterministically.
+        {
+            let mut alias_edges: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+            let mut pending_type_aliases: Vec<&ast::TypeAliasDef> = Vec::new();
+            for item in &ast_module.items {
+                match item {
+                    Node::TypeAlias(ta) => {
+                        if let ast::Type::Simple(target) = &ta.ty {
+                            if target == &ta.name {
+                                return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", ta.name)));
+                            }
+                            alias_edges.insert(ta.name.as_str(), target.as_str());
+                        }
+                        pending_type_aliases.push(ta);
+                    }
+                    Node::ClassAlias(ca) => {
+                        if ca.name == ca.target {
+                            return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", ca.name)));
+                        }
+                        alias_edges.insert(ca.name.as_str(), ca.target.as_str());
+                    }
+                    _ => {}
+                }
+            }
+            for (&start, &first_target) in &alias_edges {
+                let mut cur = first_target;
+                let mut visited = std::collections::HashSet::new();
+                visited.insert(start);
+                while let Some(&next) = alias_edges.get(cur) {
+                    if !visited.insert(cur) {
+                        return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", start)));
+                    }
+                    cur = next;
+                }
+                if visited.contains(cur) {
+                    return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", start)));
+                }
+            }
+            while !pending_type_aliases.is_empty() {
+                let mut next_pending: Vec<&ast::TypeAliasDef> = Vec::new();
+                let mut progressed = false;
+                for ta in pending_type_aliases {
+                    if self.resolve_type(&ta.ty).is_ok() {
+                        self.register_type_alias(ta)?;
+                        progressed = true;
+                    } else {
+                        next_pending.push(ta);
+                    }
+                }
+                if !progressed {
+                    // Let remaining unresolved aliases report their exact error in Pass 1
+                    // (or if they reference a later bitfield/unit registered in Pass 1).
+                    break;
+                }
+                pending_type_aliases = next_pending;
+            }
+            for item in &ast_module.items {
+                if let Node::ClassAlias(ca) = item {
+                    let mut cur = ca.target.as_str();
+                    while let Some(&next) = alias_edges.get(cur) {
+                        cur = next;
+                    }
+                    let alias_ty = ca
+                        .target_type
+                        .clone()
+                        .unwrap_or_else(|| ast::Type::Simple(cur.to_string()));
+                    if let Ok(base_type) = self.resolve_type(&alias_ty) {
+                        if base_type != TypeId::ANY {
+                            self.module.types.register_alias(ca.name.clone(), base_type);
+                        }
+                    }
+                }
+            }
+        }
+
         // First pass: collect type and function declarations (with full field resolution)
         for item in &ast_module.items {
             self.register_declarations_from_node(item)?;
@@ -2858,6 +3316,56 @@ impl Lowerer {
             }
         }
 
+        // Resolve forward-declared ClassAlias targets and reject alias cycles now
+        // that all nominal declarations and function aliases have been registered.
+        for item in &ast_module.items {
+            match item {
+                Node::ClassAlias(ca) => {
+                    let mut cur = ca.target.as_str();
+                    let mut visited = std::collections::HashSet::new();
+                    visited.insert(ca.name.as_str());
+                    while let Some(next) = self.type_aliases.get(cur) {
+                        if !visited.insert(cur) {
+                            return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", ca.name)));
+                        }
+                        cur = next.as_str();
+                    }
+                    let alias_ty = ca
+                        .target_type
+                        .clone()
+                        .unwrap_or_else(|| ast::Type::Simple(cur.to_string()));
+                    if let Ok(base_type) = self.resolve_type(&alias_ty) {
+                        if base_type != TypeId::ANY {
+                            self.module.types.register_alias(ca.name.clone(), base_type);
+                        }
+                    }
+                }
+                Node::FunctionAlias(fa) => {
+                    let Some(terminal) = self.resolve_function_alias(&fa.name).map(str::to_string) else {
+                        return Err(LowerError::Unsupported(format!("cyclic function alias `{}`", fa.name)));
+                    };
+                    let is_known_builtin = matches!(
+                        terminal.as_str(),
+                        "print" | "eprint" | "len" | "sqrt" | "floor" | "ceil" | "abs" | "exit" | "panic" | "str" | "int" | "float" | "bool" | "assert"
+                    );
+                    let target_exists = is_known_builtin
+                        || self.globals.contains_key(&terminal)
+                        || self.declared_function_value_types.contains_key(&terminal)
+                        || self.imported_function_names.contains(&terminal)
+                        || self.extern_fn_names.contains(&terminal)
+                        || self.method_return_types.contains_key(&terminal)
+                        || self.own_declared_function_names.contains(&terminal);
+                    if !target_exists {
+                        return Err(LowerError::Unsupported(format!(
+                            "unresolved function alias target `{}` for `{}`",
+                            terminal, fa.name
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Pre-register method return types (before lowering bodies)
         for item in &ast_module.items {
             match item {
@@ -2875,7 +3383,7 @@ impl Lowerer {
                     {
                         let min_arity = f.params.iter().filter(|p| p.default.is_none()).count();
                         let max_arity = f.params.len();
-                        let first_param_ty = self.resolve_type_opt(&f.params[0].ty).unwrap_or(TypeId::ANY);
+                        let first_param_ty = self.signature_param_type(f.params[0].ty.as_ref());
                         let sig = (min_arity, max_arity, first_param_ty, ret_ty);
                         self.local_free_fn_ufcs_sigs
                             .entry(f.name.clone())
@@ -2978,6 +3486,7 @@ impl Lowerer {
             }
         }
 
+        self.collect_inherited_default_rows(&ast_module.items);
         self.refine_module_global_types(ast_module);
         Self::reject_unsound_field_defaults(ast_module)?;
 
@@ -3153,6 +3662,12 @@ impl Lowerer {
         // Copy extern function names to HirModule for codegen
         self.module.extern_fn_names = self.extern_fn_names.clone();
         self.module.imported_function_names = self.imported_function_names.clone();
+        self.module.imported_readonly_params = self
+            .imported_readonly_params
+            .iter()
+            .filter(|(_, row)| row.iter().any(|&b| b))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
 
         // Module-init dynamic pass (chunked; see lower_dynamic_module_init).
         self.lower_dynamic_module_init(ast_module)?;
@@ -3225,6 +3740,7 @@ impl Lowerer {
         // Absence keeps codegen's existing builtin inference available; ANY
         // placeholders are not authoritative result-type declarations.
         self.method_return_types.retain(|_, ty| *ty != TypeId::ANY);
+        self.backfill_unimported_value_struct_metadata();
         self.judge_pending_uninferred_uses()?;
         self.judge_pending_fn_result_checks()?;
         super::super::lenient_global_diag::record_batch_for_link_diagnostics(&self.lenient_globals);
@@ -3242,6 +3758,7 @@ impl Lowerer {
         super::validation::validate_no_duplicate_impl_methods(ast_module)?;
         // Same-named globals of different flattened modules get owner-exact
         // symbols before any registration (see `flatten_global_owner.rs`).
+        self.flatten_all_global_owners = super::flatten_global_owner::all_global_owners(&ast_module.items);
         self.flatten_const_literals = super::flatten_global_owner::const_literal_census(&ast_module.items);
         let qualified = self.qualify_flattened_globals(ast_module);
         let ast_module: &Module = qualified.as_ref().unwrap_or(ast_module);
@@ -3335,6 +3852,7 @@ impl Lowerer {
             self.register_declarations_from_node(item)?;
         }
 
+        self.collect_inherited_default_rows(&ast_module.items);
         self.refine_module_global_types(ast_module);
         Self::reject_unsound_field_defaults(ast_module)?;
 
@@ -3466,7 +3984,14 @@ impl Lowerer {
         // Copy extern function names to HirModule for codegen
         self.module.extern_fn_names = self.extern_fn_names.clone();
         self.module.imported_function_names = self.imported_function_names.clone();
+        self.module.imported_readonly_params = self
+            .imported_readonly_params
+            .iter()
+            .filter(|(_, row)| row.iter().any(|&b| b))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
 
+        self.backfill_unimported_value_struct_metadata();
         self.judge_pending_uninferred_uses()?;
         self.judge_pending_fn_result_checks()?;
 
@@ -3877,6 +4402,14 @@ impl Lowerer {
     }
 }
 
+/// Parameters a caller passes: all but `self`.
+fn user_params(method: &ast::FunctionDef) -> &[ast::Parameter] {
+    match method.params.first() {
+        Some(first) if first.name == "self" => &method.params[1..],
+        _ => &method.params,
+    }
+}
+
 /// Owning module of a flattened impl/struct/trait, read from the owner tag the
 /// flattener puts on each of its methods. None outside the flattened lane.
 fn methods_owner(methods: &[simple_parser::ast::FunctionDef]) -> Option<String> {
@@ -4083,6 +4616,70 @@ fn select_implicit_struct_trait<'a>(
         return candidates.first().copied();
     }
     None
+}
+
+impl super::super::Lowerer {
+    /// Backfill `type_value_kinds` and empty placeholder struct field layouts
+    /// for value structs reached transitively without an explicit `use` of the
+    /// struct type itself (`seed_native_struct_copy_lost_when_type_not_imported_2026-12-25`).
+    fn backfill_unimported_value_struct_metadata(&mut self) {
+        // This table has one kind for each bare name. When a loaded module has a
+        // struct and another one a class of that name, a copy can take a class for
+        // a small struct. Unknown means no copy. `value_kinds` below leaves such
+        // names out as well.
+        for name in &self.mixed_kind_type_names {
+            if !self.own_declared_type_names.contains(name) {
+                self.module.type_value_kinds.remove(name);
+            }
+        }
+        if let Some(project) = self.project_borrowed_params.as_ref() {
+            for (name, &is_value) in &project.value_kinds {
+                self.module
+                    .type_value_kinds
+                    .entry(name.clone())
+                    .or_insert(is_value);
+            }
+        }
+        let empty_value_structs: Vec<String> = self
+            .module
+            .types
+            .iter()
+            .filter_map(|(_, hir_ty)| match hir_ty {
+                HirType::Struct {
+                    name,
+                    fields,
+                    is_generic_template: false,
+                    ..
+                } if fields.is_empty() && self.module.type_value_kinds.get(name) == Some(&true) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for struct_name in empty_value_structs {
+            let Some(ast_fields) = self.global_struct_fields_for_name(&struct_name).cloned() else {
+                continue;
+            };
+            if ast_fields.is_empty() {
+                continue;
+            }
+            let resolved_fields: Vec<(String, TypeId)> = ast_fields
+                .iter()
+                .map(|(fname, fty)| (fname.clone(), self.resolve_type(fty).unwrap_or(TypeId::ANY)))
+                .collect();
+            self.module.types.update_named(
+                struct_name.clone(),
+                HirType::Struct {
+                    name: struct_name,
+                    fields: resolved_fields,
+                    has_snapshot: false,
+                    generic_params: Vec::new(),
+                    is_generic_template: false,
+                    type_bindings: HashMap::new(),
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ use std.nogc_sync_mut.io_runtime.{
 use compiler.backend.llvm_capability.{
     find_nm_portable, find_objcopy_portable, find_tool_portable
 }
+use compiler.interp.interpreter.llvm.tools.{find_clang_for_target}
 
 struct BaremetalFreestandingPlan:
     arch: text
@@ -92,17 +93,23 @@ fn _baremetal_compiler_bin() -> text:
         return "bin/simple.exe"
     ""
 
-fn _baremetal_find_clang() -> text:
+fn _baremetal_find_clang_for_target(target_triple: text) -> text:
     val configured = env_get("CLANG") ?? ""
     if configured != "":
         return configured
     val simple_cc = env_get("SIMPLE_CC") ?? ""
     if simple_cc != "" and simple_cc.contains("clang"):
         return simple_cc
+    val targeted = find_clang_for_target(target_triple)
+    if targeted != "":
+        return targeted
     find_tool_portable([
         "clang-22", "clang-21", "clang-20", "clang-19",
         "clang-18", "clang-17", "clang-16", "clang"
     ])
+
+fn _baremetal_find_clang() -> text:
+    _baremetal_find_clang_for_target("")
 
 pub fn baremetal_link_arch_v1(target: text, host_arch: text) -> text:
     """Architecture of a freestanding link target, or "" for a hosted one."""
@@ -360,7 +367,7 @@ fn _baremetal_prepare_crt0(plan: BaremetalFreestandingPlan) -> Result<text, text
             return Ok(candidate_crt0)
     if plan.crt0_source == "" or not file_exists(plan.crt0_source):
         return Err("baremetal link ({plan.arch}): missing freestanding crt0 source {plan.crt0_source}")
-    val clang = _baremetal_find_clang()
+    val clang = _baremetal_find_clang_for_target(plan.clang_target)
     if clang == "":
         return Err("baremetal link ({plan.arch}): clang is required to assemble {plan.crt0_source}")
     val flags_key = plan.clang_target + "|" + plan.clang_extra_flags.join(" ") + "|" + clang
@@ -378,7 +385,9 @@ fn _baremetal_prepare_crt0(plan: BaremetalFreestandingPlan) -> Result<text, text
     val (_out, err, code) = process_run(clang, argv)
     if code != 0 or not file_exists(tmp_obj):
         val _rm = file_delete(tmp_obj)
-        return Err("baremetal link ({plan.arch}): crt0 assembly failed ({clang}): {err}")
+        val detail = err.trim()
+        val reason = if detail != "": ": {detail}" elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("baremetal link ({plan.arch}): crt0 assembly failed ('{clang}' exit code {code}){reason}")
     _baremetal_commit_cache_object(tmp_obj, cached, plan.arch, "crt0")
 
 fn _baremetal_prepare_rt_object(plan: BaremetalFreestandingPlan) -> Result<text, text>:
@@ -417,11 +426,15 @@ fn _baremetal_prepare_rt_object(plan: BaremetalFreestandingPlan) -> Result<text,
     val (c_out, c_err, c_code) = process_run(simple_bin, compile_args)
     if c_code != 0 or not file_exists(raw_tmp):
         val _rm = file_delete(raw_tmp)
-        return Err("baremetal link ({plan.arch}): freestanding runtime compile failed: {c_err}{c_out}")
+        val detail = "{c_err}{c_out}".trim()
+        val reason = if detail != "": ": {detail}" elif c_code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("baremetal link ({plan.arch}): freestanding runtime compile failed ('{simple_bin}' exit code {c_code}){reason}")
     val (nm_out, nm_err, nm_code) = process_run(nm, ["--defined-only", raw_tmp])
     if nm_code != 0:
         val _rm = file_delete(raw_tmp)
-        return Err("baremetal link ({plan.arch}): runtime symbol scan failed ({nm}): {nm_err}")
+        val detail = nm_err.trim()
+        val reason = if detail != "": ": {detail}" elif nm_code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("baremetal link ({plan.arch}): runtime symbol scan failed ('{nm}' exit code {nm_code}){reason}")
     val redef_args = match baremetal_redefine_sym_args_v1(nm_out, plan.rt_module, plan.redef_prefix):
         case Ok(args): args
         case Err(msg):
@@ -431,7 +444,9 @@ fn _baremetal_prepare_rt_object(plan: BaremetalFreestandingPlan) -> Result<text,
     val _rm_raw = file_delete(raw_tmp)
     if oc_code != 0 or not file_exists(abi_tmp):
         val _rm_abi = file_delete(abi_tmp)
-        return Err("baremetal link ({plan.arch}): runtime symbol redefine failed ({objcopy}): {oc_err}")
+        val detail = oc_err.trim()
+        val reason = if detail != "": ": {detail}" elif oc_code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("baremetal link ({plan.arch}): runtime symbol redefine failed ('{objcopy}' exit code {oc_code}){reason}")
     _baremetal_commit_cache_object(abi_tmp, cached, plan.arch, "runtime")
 
 pub fn baremetal_resolve_runtime_inputs_v1(arch: text, objects: [text],
@@ -516,27 +531,90 @@ fn _baremetal_find_lld() -> text:
         return found
     "ld.lld"
 
+fn _baremetal_strip_wl_script_v1(flag: text) -> text:
+    if not flag.starts_with("-Wl,"):
+        return ""
+    val pieces = flag.substring(4).split(",")
+    var i = 0
+    var found = ""
+    while i < pieces.len():
+        val piece = pieces[i]
+        if (piece == "-T" or piece == "--script") and i + 1 < pieces.len():
+            found = pieces[i + 1]
+            i = i + 2
+            continue
+        if piece.starts_with("-T") and piece.byte_len() > 2:
+            found = piece.substring(2)
+        elif piece.starts_with("--script="):
+            found = piece.substring(9)
+        i = i + 1
+    found
+
+pub fn baremetal_explicit_linker_script_v1(linker_flags: [text]) -> text:
+    """Extract the last caller-supplied linker script path from `linker_flags`, or ""."""
+    var found = ""
+    var i = 0
+    while i < linker_flags.len():
+        val flag = linker_flags[i]
+        if (flag == "-T" or flag == "--script") and i + 1 < linker_flags.len():
+            found = linker_flags[i + 1]
+            i = i + 2
+            continue
+        if flag.starts_with("-T") and flag.byte_len() > 2:
+            found = flag.substring(2)
+        elif flag.starts_with("--script="):
+            found = flag.substring(9)
+        elif flag.starts_with("-Wl,"):
+            val wl_script = _baremetal_strip_wl_script_v1(flag)
+            if wl_script != "":
+                found = wl_script
+        i = i + 1
+    found
+
+pub fn baremetal_resolve_linker_script_v1(linker_flags: [text]) -> text:
+    """Resolve an environment-supplied linker script when `linker_flags` has none."""
+    if baremetal_explicit_linker_script_v1(linker_flags) != "":
+        return ""
+    val board_script = env_get("SIMPLE_BAREMETAL_LINKER_SCRIPT") ?? ""
+    if board_script != "":
+        return board_script
+    val native_script = env_get("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT") ?? ""
+    if native_script != "":
+        return native_script
+    env_get("SIMPLE_LINKER_SCRIPT") ?? ""
+
+pub fn baremetal_effective_linker_flags_v1(linker_flags: [text]) -> [text]:
+    """Append `-T <script>` from the environment when `linker_flags` does not supply one."""
+    val env_script = baremetal_resolve_linker_script_v1(linker_flags)
+    if env_script != "":
+        return linker_flags + ["-T", env_script]
+    linker_flags
+
 pub fn link_baremetal_native_v1(objects: [text], output: text, arch: text,
         linker_flags: [text]) -> Result<text, text>:
-    val script = output + ".baremetal.ld"
-    if not file_write(script, baremetal_default_linker_script_v1(arch)):
-        return Err("baremetal link: cannot write linker script {script}")
+    val flags = baremetal_effective_linker_flags_v1(linker_flags)
+    val explicit_script = baremetal_explicit_linker_script_v1(flags)
+    if explicit_script != "" and not file_exists(explicit_script):
+        return Err("baremetal link ({arch}): linker script not found: {explicit_script}")
+    val script = if explicit_script != "": "" else: output + ".baremetal.ld"
+    if script != "":
+        if not file_write(script, baremetal_default_linker_script_v1(arch)):
+            return Err("baremetal link: cannot write linker script {script}")
     val lld = _baremetal_find_lld()
-    # The CLI does not fill native_linker_flags; SIMPLE_BAREMETAL_LINKER_SCRIPT
-    # is the CLI-reachable way to supply a board script.
-    val board_script = env_get("SIMPLE_BAREMETAL_LINKER_SCRIPT") ?? ""
-    val flags = if board_script != "": linker_flags + ["-T", board_script] else: linker_flags
     val runtime_inputs = baremetal_resolve_runtime_inputs_v1(arch, objects, flags)?
     val argv = baremetal_link_with_runtime_inputs_argv_v1(
         runtime_inputs, objects, output, script, flags)
     val (_out, err, code) = process_run(lld, argv)
     val cmd = argv.join(" ")
     if code != 0:
-        return Err("baremetal link ({arch}) failed: {lld} {cmd}: {err}")
+        val detail = err.trim()
+        val reason = if detail != "": ": {detail}" elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("baremetal link ({arch}) failed ('{lld}' exit code {code}) {cmd}{reason}")
     Ok(output)
 
 export BaremetalFreestandingPlan, BaremetalRuntimeNeeds, BaremetalRuntimeInputs
 export baremetal_link_arch_v1, baremetal_default_linker_script_v1
+export baremetal_explicit_linker_script_v1, baremetal_resolve_linker_script_v1, baremetal_effective_linker_flags_v1
 export baremetal_link_argv_v1, baremetal_link_with_runtime_inputs_argv_v1
 export baremetal_runtime_symbol_names_v1, baremetal_freestanding_plan_v1
 export baremetal_redefine_sym_args_v1, baremetal_defined_symbol_set_v1

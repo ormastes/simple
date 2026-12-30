@@ -1,7 +1,7 @@
 # BUG: the markdown and comment doctest surfaces are wired but effectively execute nothing
 
 - **id:** doctest_surfaces_registered_but_not_executed_2026-09-19
-- **status:** fix-implemented-verification-pending (2026-11-09: config/sdoctest.sdn `sdoctest: path_runs: include|exclude`; include widens an implicit path-scoped run to the configured sources, default exclude; explicit --sdoctest and .md targets stay narrow)
+- **status:** fix-implemented-verification-pending (2026-12-23: `SIMPLE_SDOCTEST_SPL=1 simple test <file.spl>` now runs that file's comment doctests; still needed: a recorded choice for `path_runs` in config/sdoctest.sdn, now `exclude`, and a doctest run on a self-hosted full CLI; see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`)
 - **severity:** P2 — a whole declared test surface is inert; no wrong answers, but 1,632 markdown examples and 89 comment examples are unverified while appearing to be "part of the maintained test surface"
 - **found:** 2026-09-19, while running the four test surfaces end to end
 
@@ -151,4 +151,17 @@ Four discriminating regression cases cover ordinary-hash/nested indentation, dou
   - `README.md` sdoctest: `1/1 PASS` (`rc=0`, `57ms`).
 - **Active live failure:** `SIMPLE_LIB=src SIMPLE_SDOCTEST_SPL=1 <tip-seed> test src/compiler/15.blocks/blocks/mod.spl --mode=interpreter` still fails with `outcome=ERROR declared>=1 executed=0 passed=0 failed=1 dropped=1 unrun=1 reason=zero-examples` (`rc=1`), and `config/sdoctest.sdn` remains `path_runs: exclude` (`unknown_reason=root_cause_unknown`).
 - Evidence: `doc/08_tracking/evidence/wave_m2_p1_p3_seed_vp_2026-12-21.md`.
+
+## Verification Update (2026-12-22, Wave P2, `linux_aarch64`, `F_BASE=5f1e910f36e351bc89c58959a4b08dbde7eb362b`)
+
+- **Disposition:** HELD `verification_pending` (narrowed blocker).
+- Frozen seed (`sha256: b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`):
+  - `SIMPLE_BIN=<tip-seed> SIMPLE_LIB=src <tip-seed> test --spl-doctest src/compiler/15.blocks/blocks/mod.spl --mode=interpreter`: **`4 passed, 0 failed, 0 skipped`** (`1955ms`, `rc=0`). Wave M2 receipt `rcpt_m2_b3_spl_comment_fail_20261221` (which omitted `--spl-doctest`) is marked `stale`.
+  - `test/01_unit/app/test_runner_new/sdoctest_discovery_spec.spl`: `27/27 PASS` (`rc=0`).
+  - `test/01_unit/app/test_runner_new/spl_doctest_discovery_spec.spl`: `17/17 PASS` (`rc=0`).
+  - `test/01_unit/app/test_runner_new/doctest_source_owner_spec.spl`: `4/4 PASS` (`rc=0`).
+  - `test/02_integration/app/test_runner_sdoctest_md_lane_only_spec.spl`: `3/3 PASS` (`rc=0`).
+  - `README.md` sdoctest: `1/1 PASS` (`41ms`, `rc=0`).
+- **Remaining blocker (narrowed):** markdown-scope policy decision for `config/sdoctest.sdn` (`path_runs: exclude`) and full-CLI `selfhosted_cli` qualification (`crit_p2_b1_md_scope_and_full_cli`, `not_run`).
+- Evidence: `doc/08_tracking/evidence/wave_p2_vp_bug_drain_2026-12-22.md`.
 

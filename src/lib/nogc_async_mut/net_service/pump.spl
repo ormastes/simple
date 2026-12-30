@@ -1,0 +1,888 @@
+#![allow(primitive_api)] # plan section 4.1 interface: listener and connection ids, pump-clock milliseconds and byte counts cross to every service
+# Service pump: IoDriver shell around the pump core (plan section 4.1).
+#
+# One thread, one IoDriver, any number of listeners and connections. A service
+# gives a session factory, opens the audit chain and then loops on run_once();
+# on shutdown it calls run_until_drained().
+#
+# Sending: a `Send` goes into the connection's queue of `max_send_queue_bytes`
+# (default 64 KB); one that does not fit closes the connection, and the audit
+# entry names the limit. Send anything long in pieces of at most
+# SVC_SEND_PIECE_BYTES (32 KB, limits.spl): one more piece fits whenever
+# `on_sent(bytes, queued, now_ms)`, which is called each time the client took
+# some, reports `queued` <= SVC_SEND_PIECE_BYTES. An answer to `on_bytes` that
+# is no longer than the input fits, too: the pump never reads more than the free
+# part of the queue. That holds when the session queues nothing else between two
+# inputs and has not paused reading.
+# svc_program_run prints svc_limits_memory_note(limits) in the start log.
+#
+# Memory: every run_once() is one event of std.nogc_async_mut.service
+# .event_reclaim with the pump as its root. The wait for readiness happens
+# before the event and allocates nothing; all work on connections happens
+# inside it and is freed at its end, except what the pump, its slots and the
+# sessions hold. Nothing here keeps a per-connection object: sockets,
+# listeners and connects are rows in tables that are reused.
+
+use std.common.contracts.execution.simpleos_server_v1.{
+    ServerLifecycleV1, ServerLifecycleState, ServerLifecycleReceipt
+}
+use std.common.text_ascii.{text_from_bytes_pure}
+use std.nogc_async_mut.io.driver.{IoDriver, IO_REFUSED, IO_LISTENER_OVER}
+use std.nogc_async_mut.io.tcp_backend.{
+    tcp_backend_accept, tcp_backend_bind_fd, tcp_backend_close, tcp_backend_listen,
+    tcp_backend_local_addr, tcp_backend_set_nodelay, tcp_backend_set_nonblocking,
+    tcp_backend_set_reuseaddr, tcp_backend_socket_create
+}
+use std.nogc_async_mut.io.time_ops.{current_time_ms, time_now_nanos, sleep_ms}
+use std.nogc_async_mut.net_service.audit.{svc_audit, svc_audit_is_open, svc_audit_waiting, svc_audit_sync, svc_audit_lost, svc_audit_tell_lost}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_error}
+use std.nogc_async_mut.net_service.pump_core.{PumpCore, PUMP_SLOT_SPAN, PUMP_RECV_MAX_BYTES}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPool, PasswordPoolConfig}
+use std.nogc_async_mut.net_service.pump_types.{SvcPeer, SvcChildPhase, SvcSession, PumpOp}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end_start, event_end_keep, event_end_finish, event_over_high_water}
+use std.sffi.system_env_core.{env_get_nilable}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+export use std.nogc_async_mut.net_service.pump_types.{
+    SvcAction, SvcPeer, SvcSocket, SvcChildEvent, SvcChildPhase, SvcSession, SvcDeadline
+}
+
+val PUMP_IDLE_SLEEP_MS: i64 = 10
+# A batch that allocated this much ends its scope early (a key derivation).
+val PUMP_SCOPE_HIGH_WATER_BYTES: i64 = 8388608
+# Connections accepted in one round, so that a round's logins share one sync.
+val PUMP_ACCEPTS_PER_ROUND: i64 = 64
+# What the pump may keep beyond its slots before it reports unhealthy memory.
+val PUMP_RETAINED_SLACK_BYTES: i64 = 67108864
+val PUMP_SHELL_MAX_I64: i64 = 9223372036854775807
+val PUMP_MAX_NOTE_BYTES: i64 = 512
+val PUMP_MAX_BACKLOG: i64 = 4096
+val PUMP_MAX_FD_TRACK: i64 = 1048576
+
+fn _shell_sat_add(a: i64, b: i64) -> i64:
+    if b <= 0:
+        return a
+    if a > PUMP_SHELL_MAX_I64 - b:
+        return PUMP_SHELL_MAX_I64
+    a + b
+
+# A row of the listener table, reused.
+class PumpListener:
+    active: bool
+    listener_id: i64
+    parent_id: i64
+    kind: i64
+    fd: i64
+    accept_op: i64
+    # It accepted a connection in this round: more may wait, see _accept_more.
+    burst: bool
+    addr: [u8]
+
+fn _budget_bytes(limits: SvcLimits, session_bytes: i64) -> i64:
+    val safe_session = if session_bytes < 0: 0 else: session_bytes
+    if limits.max_connections <= 0 or limits.max_send_queue_bytes <= 0:
+        return PUMP_RETAINED_SLACK_BYTES
+    val recv_pair = 2 * PUMP_RECV_MAX_BYTES
+    val per_conn = _shell_sat_add(_shell_sat_add(limits.max_send_queue_bytes, recv_pair), safe_session)
+    val total_conn = if limits.max_connections > PUMP_SHELL_MAX_I64 / per_conn: PUMP_SHELL_MAX_I64 else: limits.max_connections * per_conn
+    _shell_sat_add(total_conn, PUMP_RETAINED_SLACK_BYTES)
+
+fn _peer_addr_of(fd: i64) -> text:
+    match TcpStream.from_accepted_fd(fd).peer_addr():
+        case Ok(addr): addr
+        case Err(_): ""
+
+pub class ServicePump:
+    core: PumpCore
+    lifecycle: ServerLifecycleV1
+    driver: IoDriver
+    reclaim: EventReclaim
+    batch_began: bool
+    # Clock at the start of the round, see _run_scoped.
+    round_ms: i64
+    # The event scope was renewed within the round.
+    renewed: bool
+    health_reported: bool
+    # Bytes that the service's sessions hold, for each connection.
+    session_bytes: i64
+    budget_reported: bool
+    listeners: [PumpListener]
+    dial_op: [i64]
+    dial_parent: [i64]
+    dial_kind: [i64]
+    next_listener_id: i64
+    start_wall_ms: i64
+    start_mono_ms: i64
+    # Message of a failed listener reported by the event loop, as bytes changed in place.
+    error_note: [u8]
+    # Connections whose login entry waits for the sync of this round.
+    unsynced: [i64]
+    # One of those entries could not be written.
+    unwritten: bool
+    # Login entries cannot be stored at the moment; why, as bytes changed in place.
+    audit_fault: bool
+    audit_note: [u8]
+    # Slot + 1 of each descriptor (4 bytes each), changed in place.
+    fd_slot: [u8]
+    # SIMPLE_NET_SERVICE_FULL_KEEP=1: keep the whole pump at every batch end.
+    full_keep: bool
+    # Sessions are told of a drain inside the next batch, not from begin_drain.
+    drain_announced: bool
+    # Its core is also core.passwords.
+    password_workers: PasswordPool
+    # Optional caller-supplied keep hook run inside _end_scope() between
+    # event_end_start and event_end_finish. Must not allocate and must remain
+    # immutable after construction.
+    has_keep_hook: bool
+    keep_hook: fn(EventReclaim) -> ()
+
+    static fn _create(service_id: text, limits: SvcLimits, lifecycle: ServerLifecycleV1, new_session: fn(i64) -> SvcSession, has_keep_hook: bool, keep_hook: fn(EventReclaim) -> ()) -> ServicePump:
+        ServicePump(core: PumpCore.new(service_id, limits, new_session), lifecycle: lifecycle,
+            driver: IoDriver.new(),
+            reclaim: EventReclaim.new(_budget_bytes(limits, 0)),
+            batch_began: false, round_ms: 0, renewed: false, health_reported: false, session_bytes: 0, budget_reported: false,
+            listeners: [],
+            dial_op: [], dial_parent: [], dial_kind: [], next_listener_id: 1,
+            start_wall_ms: current_time_ms(), start_mono_ms: time_now_nanos() / 1000000,
+            error_note: [], unsynced: [], unwritten: false, audit_fault: false, audit_note: [], fd_slot: [], full_keep: (env_get_nilable("SIMPLE_NET_SERVICE_FULL_KEEP") ?? "") == "1",
+            drain_announced: true, password_workers: PasswordPool.none(),
+            has_keep_hook: has_keep_hook, keep_hook: keep_hook)
+
+    # `new_session(slot)` is called once per connection slot, the first time
+    # the slot is used; `on_open` then starts every connection that gets it.
+    static fn new(service_id: text, limits: SvcLimits, lifecycle: ServerLifecycleV1, new_session: fn(i64) -> SvcSession) -> ServicePump:
+        ServicePump._create(service_id, limits, lifecycle, new_session, false, \_reclaim: ())
+
+    # Like `new`, plus one caller-supplied `keep_hook` run inside _end_scope()
+    # between event_end_start and event_end_finish. It must allocate nothing and
+    # keep only the caller's small changed/delta containers via event_end_keep.
+    #
+    # Decoupled store pattern: sessions created by `new_session(slot)` must hold
+    # no reference or closure reaching an external store. Instead, each slot owns
+    # a small reusable request/answer box; `on_bytes` fills the request box, the
+    # service handles it outside session closures and writes the answer back, and
+    # `keep_hook` keeps only the service's small delta containers. Touched slots
+    # then never walk the store, so event-end cost stays O(1) in stored rows.
+    static fn new_with_keep(service_id: text, limits: SvcLimits, lifecycle: ServerLifecycleV1, new_session: fn(i64) -> SvcSession, keep_hook: fn(EventReclaim) -> ()) -> ServicePump:
+        ServicePump._create(service_id, limits, lifecycle, new_session, true, keep_hook)
+
+    # Preallocates up to `count` connection slots (capped at max_connections)
+    # and proves the event scope root before the first request, so steady-state
+    # batches never trigger a full walk from `core.grew` or first-event proof.
+    me preallocate_slots(count: i64):
+        self.core.preallocate_slots(count)
+        if not self.reclaim.root_proven and self.reclaim.functional:
+            self._end_scope()
+
+    # What one session of the service keeps for itself at most, beside the
+    # queues of its connection. Call it before listen(): without it a server
+    # with many connections meets its memory budget early.
+    me sessions_hold(bytes: i64):
+        val safe_bytes = if bytes < 0: 0 else: bytes
+        self.session_bytes = safe_bytes
+        self.reclaim.budget_bytes = _budget_bytes(self.core.limits, safe_bytes)
+
+    # Wall time at start plus monotonic progress: never steps.
+    fn now_ms() -> i64:
+        self.start_wall_ms + time_now_nanos() / 1000000 - self.start_mono_ms
+
+    # False: memory is not being reclaimed (the runtime cannot or a step
+    # failed), or the budget is used up. In the first case a long-lived service
+    # should be restarted; in the second it goes on without new places.
+    fn memory_healthy() -> bool:
+        self.reclaim.healthy()
+
+    # ---- service API ----
+
+    # Starts the workers for SvcAction.CheckPassword. Before listen() and before
+    # the service gives up root rights. Err: every check will be Unavailable.
+    # `late` gets the answers of connections that have ended: conn_id, job,
+    # answer, now. It must not hold the pump.
+    me check_passwords_with(config: PasswordPoolConfig, late: fn(i64, i64, PasswordAnswer, i64) -> ()) -> Result<(), text>:
+        if self.lifecycle.state != ServerLifecycleState.Created or self.password_workers.pids.len() > 0:
+            return Err("password workers start once, before listen()")
+        match PasswordPool.start(config, self.driver, self.now_ms()):
+            case Err(problem): Err(problem)
+            case Ok(pool):
+                self.password_workers = pool
+                self.core.passwords = pool.core
+                self.core.late.give = late
+                Ok(())
+
+    # Opens a service listener and returns its id. The first one moves the
+    # lifecycle to Ready.
+    me listen(addr: text, kind: i64) -> Result<i64, text>:
+        val state = self.lifecycle.state
+        if state != ServerLifecycleState.Created and state != ServerLifecycleState.Validated and state != ServerLifecycleState.Ready:
+            return Err("service is not accepting listeners")
+        val bad = svc_limits_error(self.core.limits)
+        if bad != "":
+            return Err("limit {bad}")
+        if self.core.limits.max_connections > self.lifecycle.quota.max_connections:
+            return Err("limit max_connections exceeds the lifecycle quota")
+        if self.core.limits.max_connections >= PUMP_SLOT_SPAN:
+            return Err("limit max_connections must be below {PUMP_SLOT_SPAN}")
+        if not svc_audit_is_open():
+            return Err("audit chain is not open")
+        if state == ServerLifecycleState.Created and self.lifecycle.validate(self.lifecycle.generation).is_err():
+            return Err("service lifecycle is not valid")
+        val index = self._open_listener(0, addr, kind)
+        if index < 0:
+            return Err("cannot listen on {addr}")
+        val listener_id = self.listeners[index].listener_id
+        if self.lifecycle.state == ServerLifecycleState.Validated:
+            val local = self.listener_addr(listener_id)
+            if self.lifecycle.bind(local, self.lifecycle.generation).is_err() or
+                self.lifecycle.mark_ready("listening {local}", "listener {listener_id}", self.lifecycle.generation).is_err():
+                self._drop_listener(0, listener_id)
+                return Err("service lifecycle refused {addr}")
+        Ok(listener_id)
+
+    fn listener_addr(listener_id: i64) -> text:
+        var i = 0
+        while i < self.listeners.len():
+            if self.listeners[i].active and self.listeners[i].listener_id == listener_id:
+                return text_from_bytes_pure(self.listeners[i].addr)
+            i = i + 1
+        ""
+
+    # Told once, when the memory budget is used up; "" otherwise. From then on a
+    # connection is only accepted into a place that was in use before, so strangers
+    # who open connections can neither end the server nor take its memory.
+    me budget_trouble() -> text:
+        if not self.core.memory_full or self.budget_reported:
+            return ""
+        self.budget_reported = true
+        "memory for connections is used up ({self.reclaim.retained_bytes() / 1048576} of {self.reclaim.budget_bytes / 1048576} MB, {self.core.conns.len()} places of max_connections {self.core.limits.max_connections}): no more places are made"
+
+    # Processes at most `max_events` completions, waiting up to `timeout_ms`
+    # (sooner when a deadline is due). Returns the number processed. Err means
+    # the service must stop or repair: it is not running, or memory is no
+    # longer reclaimed (reported once); connections stay open and the next call
+    # continues. A lost audit entry is no Err: the pump's entries tell what
+    # strangers cause, and on a full disk they would end the server. Nobody gets
+    # the answer to a login whose entry was lost; audit_trouble tells it.
+    me run_once(max_events: i64, timeout_ms: i64) -> Result<i64, text>:
+        val state = self.lifecycle.state
+        if state != ServerLifecycleState.Ready and state != ServerLifecycleState.Draining:
+            return Err("service is not running")
+        self._wait(timeout_ms)
+        val budget = self.reclaim.budget_bytes
+        val retained = self.reclaim.retained_bytes()
+        self.core.memory_full = self.reclaim.functional and self.reclaim.over_budget()
+        if self.budget_reported and budget > 0 and (if budget > PUMP_SHELL_MAX_I64 / 4: retained < (budget / 4) * 3 else: retained * 4 < budget * 3):
+            self.budget_reported = false
+        self.batch_began = event_begin(self.reclaim)
+        val count = self._run_scoped(max_events)
+        self.core.worked(self.round_ms, self.now_ms(), self.renewed)
+        self._end_scope()
+        if self.error_note.len() > 0:
+            val message = text_from_bytes_pure(self.error_note)
+            self.error_note.clear()
+            return Err(message)
+        val post_retained = self.reclaim.retained_bytes()
+        if self.budget_reported and budget > 0 and (if budget > PUMP_SHELL_MAX_I64 / 4: post_retained < (budget / 4) * 3 else: post_retained * 4 < budget * 3):
+            self.budget_reported = false
+        if self.reclaim.functional and budget > 0 and budget <= PUMP_SHELL_MAX_I64 / 2 and post_retained > 2 * budget:
+            return Err("retained memory exceeded hard ceiling ({post_retained / 1048576} > {2 * budget / 1048576} MB)")
+        if self.reclaim.functional and not self.health_reported and not self.reclaim.reclaims():
+            self.health_reported = true
+            return Err("memory is no longer reclaimed: restart the service")
+        Ok(count)
+
+    # Why audit entries could not be stored, once for each such period; "" when
+    # there is nothing new to tell.
+    me audit_trouble() -> text:
+        if self.audit_note.len() == 0:
+            return ""
+        val why = text_from_bytes_pure(self.audit_note)
+        self.audit_note.clear()
+        why
+
+    # Blocks until a descriptor is ready, a deadline is due or the time is up.
+    # Runs outside the event scope and allocates nothing.
+    me _wait(timeout_ms: i64):
+        # Requests that are already queued (listeners to close at the start
+        # of a drain) do not wait for a descriptor.
+        if self.core.ops.len() > 0 or self.core.passwords.has_verdict():
+            return
+        var wait = timeout_ms
+        val next = self.core.next_deadline()
+        if next > 0:
+            val now = self.now_ms()
+            val left = if next > now: next - now else: 0
+            if wait < 0 or left < wait:
+                wait = left
+        if self.driver.flush() == 0:
+            # Nothing is pending, so the driver would return at once.
+            sleep_ms(if wait < 0 or wait > PUMP_IDLE_SLEEP_MS: PUMP_IDLE_SLEEP_MS else: wait)
+        else:
+            self.driver.wait_ready(wait)
+
+    # One event: deadlines, then whatever is ready now. Holds only numbers in
+    # its locals, so the scope may be renewed between completions.
+    me _run_scoped(max_events: i64) -> i64:
+        # Every deadline of this round is held against this clock. It is read
+        # before the input is collected, so whatever a client sent by then is
+        # served first, and a limit that runs out while the round works is
+        # looked at in the next round, which starts at once.
+        # Limit: a round serves at most `max_events` results. After a standstill
+        # with more clients than that waiting, one that was idle nearly to its
+        # limit before may still be ended with its bytes unread.
+        self.round_ms = self.now_ms()
+        self.renewed = false
+        var now = self.round_ms
+        if not self.drain_announced:
+            self.drain_announced = true
+            self.core.announce_drain(now)
+        self._perform(now)
+        # Answers leave in a poll only.
+        self._sync_audit(now)
+        val count = self.driver.poll_count(max_events, 0)
+        now = self.now_ms()
+        self._end_reset_waiting(now)
+        # Closes their sockets before an accept below can take their slots.
+        self._perform(now)
+        var i = 0
+        while i < count:
+            # Not the time of a check that ran just before.
+            now = self.now_ms()
+            self._complete(i, now)
+            self._perform(now)
+            i = i + 1
+            self._checkpoint(i, count)
+        # After every other result of this round: a client that left has given
+        # back its place, and nobody who is connected waits for a newcomer.
+        # They count like the other results, so a busy round takes few more.
+        val left = max_events - count
+        self._accept_more(if left < PUMP_ACCEPTS_PER_ROUND: left else: PUMP_ACCEPTS_PER_ROUND, count)
+        # The driver looks at 64 descriptors at most and takes them in turn.
+        self.core.passwords.all_seen = count < max_events and count < 64
+        # Answers first: a check that is finished counts, also when the login
+        # time ran out while the service was busy.
+        self.core.answer_passwords(self.now_ms())
+        self.core.tick_round(self.round_ms, self.now_ms())
+        self.password_workers.step(self.driver, self.round_ms, self.now_ms())
+        for note in self.password_workers.notes:
+            self.core.report("password_worker", note)
+        self.password_workers.notes.clear()
+        self._perform(self.now_ms())
+        # Here and not only before the next poll: the pump may wait in between.
+        self._sync_audit(self.now_ms())
+        # No result of this poll is left: forget the accepts of dropped listeners.
+        i = 0
+        while i < self.listeners.len():
+            if not self.listeners[i].active:
+                self.listeners[i].accept_op = 0
+            i = i + 1
+        # The driver would keep received blocks until its next poll.
+        self.driver.release_completions()
+        self.lifecycle.set_active_connections(self.core.active)
+        count
+
+    # A client that reset its connection while its password check waits is gone:
+    # its place is free for the next one. Such a socket has no peer address any
+    # more; asking for it reads nothing. A client that only ended its input may
+    # still wait for the answer, so it keeps its place.
+    me _end_reset_waiting(now_ms: i64):
+        var i = 0
+        while i < self.core.passwords.count:
+            val conn_id = self.core.passwords.waiting_conn(i)
+            val slot = self.core.find(conn_id)
+            if slot >= 0 and _peer_addr_of(self.core.conns[slot].socket.fd) == "":
+                self.core.finish(conn_id, "peer_reset", now_ms)
+            else:
+                i = i + 1
+
+    # Ends the batch's scope. What survives it is what the kept parts reach:
+    # the fixed part of the pump, one keep per field (the pump itself would
+    # lead into every slot), and the slots the core marked as touched. Idle
+    # connections are not walked, so a batch costs the same beside any number
+    # of them. The same holds for a batch that created a slot: it also keeps
+    # what the function that made the session reaches.
+    #
+    # A session must not hold the pump (no closure of a service captures
+    # it): its slot would then reach every other slot and each batch would
+    # walk them all. What a session needs from its connection is in SvcPeer.
+    #
+    # Every array and object field of ServicePump and PumpCore that a batch
+    # may change must be listed here. Numbers and flags are stored in place.
+    # The password pool says itself whether it changed (`used`).
+    # A text or closure field must not be assigned during a batch: the
+    # runtime keeps nothing for such a value. Nothing is allocated between
+    # start and finish.
+    me _end_scope():
+        if event_end_start(self.reclaim, self.batch_began, self):
+            if self.full_keep:
+                event_end_keep(self.reclaim, self)
+            else:
+                event_end_keep(self.reclaim, self.driver)
+                event_end_keep(self.reclaim, self.lifecycle)
+                event_end_keep(self.reclaim, self.reclaim)
+                event_end_keep(self.reclaim, self.listeners)
+                event_end_keep(self.reclaim, self.dial_op)
+                event_end_keep(self.reclaim, self.dial_parent)
+                event_end_keep(self.reclaim, self.dial_kind)
+                event_end_keep(self.reclaim, self.error_note)
+                event_end_keep(self.reclaim, self.unsynced)
+                event_end_keep(self.reclaim, self.audit_note)
+                event_end_keep(self.reclaim, self.fd_slot)
+                event_end_keep(self.reclaim, self.core.ops)
+                event_end_keep(self.reclaim, self.core.touched)
+                if self.core.passwords.used:
+                    event_end_keep(self.reclaim, self.password_workers)
+                # A new slot is among the touched ones; the list of slots grows
+                # in place, its memory belongs to no event.
+                if self.core.grew:
+                    event_end_keep(self.reclaim, self.core.maker)
+                # What the service's function changed is reached from here only.
+                if self.core.late.used:
+                    event_end_keep(self.reclaim, self.core.late)
+                var k = 0
+                while k < self.core.touched.len():
+                    event_end_keep(self.reclaim, self.core.conns[self.core.touched[k]])
+                    k = k + 1
+                if self.has_keep_hook:
+                    val keep = self.keep_hook
+                    keep(self.reclaim)
+            event_end_finish(self.reclaim)
+        self.core.clear_touched()
+        self.core.late.used = false
+        self.core.passwords.used = false
+        self.batch_began = false
+
+    # Between two completions: a batch that allocated much (a key
+    # derivation) ends its scope early and opens the next. The results from
+    # `next` to `count` are not served yet.
+    me _checkpoint(next: i64, count: i64):
+        if not self.batch_began:
+            if self.reclaim.root_proven or not self.reclaim.functional:
+                return
+            # First batch of this pump: prove the root, then start reclaiming.
+            if not self._stash_unread(next, count):
+                return
+            self._end_scope()
+            self.renewed = true
+            self.batch_began = event_begin(self.reclaim)
+            return
+        if event_over_high_water(self.reclaim, PUMP_SCOPE_HIGH_WATER_BYTES) and self._stash_unread(next, count):
+            self._end_scope()
+            self.renewed = true
+            self.batch_began = event_begin(self.reclaim)
+
+    # Before a scope ends in the middle of a round: received blocks that nobody
+    # has read yet would survive it and then never be freed, one for each client
+    # that sent something. They move into the buffers their connections have for
+    # held input; `received` serves them from there when their turn comes.
+    # False when one belongs to no connection (a password worker's answer): the
+    # scope then goes on until that result is served, a few results later.
+    me _stash_unread(next: i64, count: i64) -> bool:
+        var i = next
+        while i < count:
+            if self.driver.poll_recv_bytes(i).len() > 0 and not self._receives(i):
+                return false
+            i = i + 1
+        i = next
+        while i < count:
+            if self._receives(i):
+                val slot = self._slot_of_fd(self.driver.poll_fd(i))
+                val conn_id = self.core.conns[slot].sock_conn
+                if not self.core.stash(conn_id, self.driver.poll_recv_bytes(i)):
+                    self.core.finish(conn_id, "receive_overflow", self.now_ms())
+            i = i + 1
+        self.driver.drop_recv_bytes()
+        true
+
+    # Whether result `index` is the receive of a connection with room for it.
+    fn _receives(index: i64) -> bool:
+        val slot = self._slot_of_fd(self.driver.poll_fd(index))
+        slot >= 0 and self.core.conns[slot].sock_conn != 0 and
+            self.core.conns[slot].sock_recv == self.driver.poll_id(index) and self.core.conns[slot].held.len() == 0
+
+    # Stops accepting; open connections continue.
+    me begin_drain():
+        if self.lifecycle.begin_drain(self.lifecycle.generation).is_ok():
+            self.core.begin_drain()
+            self.drain_announced = false
+
+    # Drains (starting the drain if needed), closes what is left at the quota's
+    # drain_timeout_ms and closes the lifecycle.
+    me run_until_drained() -> Result<ServerLifecycleReceipt, text>:
+        if self.lifecycle.state == ServerLifecycleState.Ready:
+            self.begin_drain()
+        if self.lifecycle.state != ServerLifecycleState.Draining:
+            return Err("service is not running")
+        val end = _shell_sat_add(self.now_ms(), self.lifecycle.quota.drain_timeout_ms)
+        var left = self.lifecycle.quota.drain_timeout_ms
+        while (self.core.active > 0 or self.core.passwords.is_working()) and left > 0:
+            # A failed audit write must not keep a draining service alive.
+            if self._drain_turn(left):
+                left = end - self.now_ms()
+            else:
+                left = 0
+        self.batch_began = event_begin(self.reclaim)
+        self._close_all()
+        self._end_scope()
+        self.driver.close()
+        self.lifecycle.set_active_connections(0)
+        if self.lifecycle.close(self.lifecycle.generation).is_err():
+            return Err("service lifecycle did not close")
+        Ok(self.lifecycle.receipt())
+
+    me _drain_turn(left: i64) -> bool:
+        self.run_once(64, left).is_ok()
+
+    me _close_all():
+        val now = self.now_ms()
+        self.core.finish_all("drain_timeout", now)
+        self.password_workers.stop(self.driver, now)
+        self.core.answer_passwords(now)
+        self._perform(now)
+        self._sync_audit(now)
+        # The last chance to tell of lost entries.
+        match svc_audit_tell_lost(current_time_ms()):
+            case Ok(_): pass_do_nothing
+            case Err(message): self._entry_lost(message)
+        var i = 0
+        while i < self.dial_op.len():
+            self.driver.cancel(self.dial_op[i])
+            i = i + 1
+        # Only socket closes are pending now.
+        while self.driver.flush() > 0:
+            self.driver.poll_count(64, 0)
+        self.driver.release_completions()
+
+    fn active_connections() -> i64:
+        self.core.active
+
+    fn receipt() -> ServerLifecycleReceipt:
+        self.lifecycle.receipt()
+
+    # ---- core requests ----
+
+    me _perform(now_ms: i64):
+        var ops = self.core.take_ops()
+        while ops.len() > 0:
+            for op in ops:
+                match op:
+                    case PumpOp.Recv(conn_id, size):
+                        val s = self._socket(conn_id)
+                        if s >= 0:
+                            self.core.conns[s].sock_recv = self.driver.submit_recv_raw(self.core.conns[s].sock_fd, size)
+                    case PumpOp.Write(conn_id, size):
+                        val s = self._socket(conn_id)
+                        if s >= 0:
+                            # Straight from the slot's queue: no block is
+                            # allocated that could outlive this event.
+                            self.core.conns[s].sock_write = self.driver.submit_send_span(self.core.conns[s].sock_fd,
+                                self.core.conns[s].out.buf, self.core.conns[s].out.head, size)
+                    case PumpOp.Drop(conn_id):
+                        self._drop_socket(conn_id)
+                    case PumpOp.OpenListener(parent_id, addr, kind):
+                        if self.core.find(parent_id) >= 0:
+                            val index = self._open_listener(parent_id, addr, kind)
+                            if index < 0:
+                                self.core.child_event(parent_id, SvcChildPhase.Failed, kind, -1, -1, addr, "", "listen failed", now_ms)
+                            else:
+                                val listener_id = self.listeners[index].listener_id
+                                self.core.child_event(parent_id, SvcChildPhase.Listening, kind, listener_id, -1, self.listener_addr(listener_id), "", "", now_ms)
+                    case PumpOp.DropListener(parent_id, listener_id):
+                        self._drop_listener(parent_id, listener_id)
+                    case PumpOp.DropListenersOf(parent_id):
+                        self._drop_listener(parent_id, -1)
+                    case PumpOp.Dial(parent_id, addr, kind, timeout_ms):
+                        self.dial_op.push(self.driver.submit_connect_timeout(addr, timeout_ms))
+                        self.dial_parent.push(parent_id)
+                        self.dial_kind.push(kind)
+                    case PumpOp.Audit(event):
+                        match svc_audit(event, current_time_ms()):
+                            case Ok(_): pass_do_nothing
+                            # What it tells happened anyway and gives nobody
+                            # anything, and strangers can cause it: go on.
+                            case Err(message): self._entry_lost(message)
+                    case PumpOp.AuditLogin(conn_id, event):
+                        self.unsynced.push(conn_id)
+                        match svc_audit_waiting(event, current_time_ms()):
+                            case Ok(_): pass_do_nothing
+                            case Err(message):
+                                self.unwritten = true
+                                self._entry_lost(message)
+                    case PumpOp.AuditWaiting(event):
+                        match svc_audit_waiting(event, current_time_ms()):
+                            # Slot 0 triggers end-of-round sync without closing a connection on failure.
+                            case Ok(_): self.unsynced.push(0)
+                            case Err(message): self._entry_lost(message)
+            ops = self.core.take_ops()
+
+    # Told once until an entry is stored again.
+    me _entry_lost(message: text):
+        if not self.audit_fault:
+            self.audit_fault = true
+            self.audit_note.clear()
+            val mbytes = message.bytes()
+            val mlen = if mbytes.len() > PUMP_MAX_NOTE_BYTES: PUMP_MAX_NOTE_BYTES else: mbytes.len()
+            var mi = 0
+            while mi < mlen:
+                self.audit_note.push(mbytes[mi])
+                mi = mi + 1
+
+    # Puts the login entries of this round on disk. When that fails, their
+    # connections end without an answer: closing cancels what is queued.
+    me _sync_audit(now_ms: i64):
+        if self.unsynced.len() > 0:
+            match svc_audit_sync(current_time_ms()):
+                case Ok(_): pass_do_nothing
+                case Err(message):
+                    self.unwritten = true
+                    self._entry_lost(message)
+        if svc_audit_lost() == 0:
+            self.audit_fault = false
+        if self.unsynced.len() == 0:
+            return
+        if self.unwritten:
+            var i = 0
+            while i < self.unsynced.len():
+                self.core.finish(self.unsynced[i], "audit_failed", now_ms)
+                i = i + 1
+        self.unwritten = false
+        self.unsynced.clear()
+        self._perform(now_ms)
+
+    # Takes more of the connections that wait at a listener which just accepted
+    # one. Stops at the first refusal and when every place is taken: whoever is
+    # still in the queue is served as before, one per round, so a client that
+    # leaves meanwhile makes room. Holds only numbers, like _run_scoped.
+    me _accept_more(limit: i64, count: i64):
+        var left = limit
+        var i = 0
+        while i < self.listeners.len():
+            while self.listeners[i].burst:
+                self.listeners[i].burst = false
+                val room = self.core.active < self.core.limits.max_connections
+                if left > 0 and room and self.listeners[i].active:
+                    val fd = tcp_backend_accept(self.listeners[i].fd)
+                    if fd >= 0:
+                        left = left - 1
+                        val now = self.now_ms()
+                        val taken = self._adopt(fd, self.listeners[i].listener_id, self.listeners[i].parent_id, self.listeners[i].kind, now)
+                        self.listeners[i].burst = taken
+                        self._perform(now)
+                        self._checkpoint(count, count)
+            i = i + 1
+
+    # Returns the row of the new listener, or -1.
+    me _open_listener(parent_id: i64, addr: text, kind: i64) -> i64:
+        if addr.trim() == "":
+            return -1
+        val family = if addr.contains("["): 1 else: 0
+        val fd = tcp_backend_socket_create(family)
+        if fd < 0:
+            return -1
+        tcp_backend_set_reuseaddr(fd, true)
+        val raw_backlog = if self.core.limits.max_connections > 128: self.core.limits.max_connections else: 128
+        val backlog = if raw_backlog > PUMP_MAX_BACKLOG: PUMP_MAX_BACKLOG else: raw_backlog
+        if not tcp_backend_bind_fd(fd, addr) or not tcp_backend_listen(fd, backlog):
+            tcp_backend_close(fd)
+            return -1
+        var index = 0
+        while index < self.listeners.len() and (self.listeners[index].active or self.listeners[index].accept_op != 0):
+            index = index + 1
+        if index == self.listeners.len():
+            self.listeners.push(PumpListener(active: false, listener_id: 0, parent_id: 0, kind: 0, fd: -1, accept_op: 0, burst: false, addr: []))
+        var listener = self.listeners[index]
+        listener.active = true
+        listener.listener_id = self.next_listener_id
+        self.next_listener_id = self.next_listener_id + 1
+        listener.parent_id = parent_id
+        listener.kind = kind
+        listener.fd = fd
+        listener.burst = false
+        listener.accept_op = self.driver.submit_accept(fd)
+        listener.addr.clear()
+        for byte in (tcp_backend_local_addr(fd) ?? addr).bytes():
+            listener.addr.push(byte)
+        index
+
+    # listener_id -1 drops every listener of the parent.
+    me _drop_listener(parent_id: i64, listener_id: i64):
+        var i = 0
+        while i < self.listeners.len():
+            var listener = self.listeners[i]
+            if listener.active and listener.parent_id == parent_id and (listener_id < 0 or listener.listener_id == listener_id):
+                self.driver.cancel_fd(listener.fd)
+                self.driver.submit_close(listener.fd)
+                # accept_op stays until the batch ends: its completion may
+                # already be among the results of this poll.
+                listener.active = false
+                listener.fd = -1
+                self.listeners[i] = listener
+            i = i + 1
+
+    # Slot of the socket of a live connection, or -1.
+    # Slot whose socket is descriptor `fd`, or -1.
+    fn _slot_of_fd(fd: i64) -> i64:
+        if fd < 0 or fd * 4 + 4 > self.fd_slot.len():
+            return -1
+        val base = fd * 4
+        self.fd_slot[base].to_i64() + self.fd_slot[base + 1].to_i64() * 256 + self.fd_slot[base + 2].to_i64() * 65536 - 1
+
+    me _set_slot_of_fd(fd: i64, slot: i64):
+        if fd < 0 or fd >= PUMP_MAX_FD_TRACK:
+            return
+        val stored = slot + 1
+        if stored < 0 or stored > 16777215:
+            return
+        while self.fd_slot.len() < fd * 4 + 4:
+            self.fd_slot.push(0u8)
+        val base = fd * 4
+        self.fd_slot[base] = (stored % 256).to_u8()
+        self.fd_slot[base + 1] = (stored / 256 % 256).to_u8()
+        self.fd_slot[base + 2] = (stored / 65536).to_u8()
+
+    fn _socket(conn_id: i64) -> i64:
+        val slot = conn_id % PUMP_SLOT_SPAN
+        if conn_id <= 0 or slot >= self.core.conns.len() or self.core.conns[slot].sock_conn != conn_id:
+            return -1
+        slot
+
+    me _drop_socket(conn_id: i64):
+        val s = self._socket(conn_id)
+        if s < 0:
+            return
+        self.driver.cancel_fd(self.core.conns[s].sock_fd)
+        self.driver.submit_close(self.core.conns[s].sock_fd)
+        self._set_slot_of_fd(self.core.conns[s].sock_fd, -1)
+        self.core.conns[s].sock_conn = 0
+        self.core.conns[s].sock_fd = -1
+        self.core.conns[s].sock_recv = 0
+        self.core.conns[s].sock_write = 0
+
+    # ---- driver completions ----
+
+    # An operation of an ended connection matches no row and is dropped:
+    # ending a connection cancels its operations and clears its row.
+    me _complete(index: i64, now_ms: i64):
+        val op_id = self.driver.poll_id(index)
+        val result = self.driver.poll_result(index)
+        # The slot comes from the descriptor: no search over the connections.
+        var i = self._slot_of_fd(self.driver.poll_fd(index))
+        if i >= 0 and self.core.conns[i].sock_conn != 0:
+            if self.core.conns[i].sock_recv == op_id:
+                self.core.conns[i].sock_recv = 0
+                if result > 0:
+                    self.core.received(self.core.conns[i].sock_conn, self.driver.poll_recv_bytes(index), now_ms)
+                elif result == 0:
+                    self.core.peer_eof(self.core.conns[i].sock_conn, now_ms)
+                else:
+                    self.core.finish(self.core.conns[i].sock_conn, self._failed_io_reason(index), now_ms)
+                return
+            if self.core.conns[i].sock_write == op_id:
+                self.core.conns[i].sock_write = 0
+                if result > 0:
+                    self.core.sent(self.core.conns[i].sock_conn, result, now_ms)
+                else:
+                    self.core.finish(self.core.conns[i].sock_conn, self._failed_io_reason(index), now_ms)
+                return
+        if self.password_workers.completed(op_id, result, self.driver.poll_recv_bytes(index), self.driver, now_ms):
+            return
+        i = 0
+        while i < self.listeners.len():
+            var listener = self.listeners[i]
+            if listener.accept_op == op_id:
+                if not listener.active:
+                    # Dropped earlier in this batch (its parent ended): the
+                    # accepted descriptor belongs to nobody.
+                    listener.accept_op = 0
+                    if result >= 0:
+                        tcp_backend_close(result)
+                    return
+                if self.driver.poll_flags(index) == IO_LISTENER_OVER:
+                    self._listener_over(i, now_ms)
+                    return
+                listener.accept_op = self.driver.submit_accept(listener.fd)
+                if result >= 0:
+                    listener.burst = self._adopt(result, listener.listener_id, listener.parent_id, listener.kind, now_ms)
+                else:
+                    val local = self.listener_addr(listener.listener_id)
+                    val reason = if self.driver.poll_flags(index) == IO_REFUSED: "event_loop_refused" else: "accept_failed"
+                    self.core.accept_dropped(listener.listener_id, listener.parent_id, listener.kind, local, "", reason, now_ms)
+                return
+            i = i + 1
+        i = 0
+        while i < self.dial_op.len():
+            if self.dial_op[i] == op_id:
+                val parent_id = self.dial_parent[i]
+                val kind = self.dial_kind[i]
+                val last = self.dial_op.len() - 1
+                self.dial_op[i] = self.dial_op[last]
+                self.dial_parent[i] = self.dial_parent[last]
+                self.dial_kind[i] = self.dial_kind[last]
+                self.dial_op.pop()
+                self.dial_parent.pop()
+                self.dial_kind.pop()
+                if result < 0:
+                    self.core.child_event(parent_id, SvcChildPhase.Failed, kind, -1, -1, "", "", "connect failed", now_ms)
+                elif self.core.find(parent_id) < 0:
+                    tcp_backend_close(result)
+                else:
+                    self._adopt(result, -1, parent_id, kind, now_ms)
+                return
+            i = i + 1
+
+    # The peer has reset a connection only when the event loop took its socket.
+    fn _failed_io_reason(index: i64) -> text:
+        if self.driver.poll_flags(index) == 0: "peer_reset" else: "event_loop_refused"
+
+    # The event loop refuses the listener for good. Its parent is told, or for
+    # a listener of the service the caller of the pump.
+    me _listener_over(i: i64, now_ms: i64):
+        val parent_id = self.listeners[i].parent_id
+        val listener_id = self.listeners[i].listener_id
+        val kind = self.listeners[i].kind
+        val addr = self.listener_addr(listener_id)
+        self._drop_listener(parent_id, listener_id)
+        self.listeners[i].accept_op = 0
+        if parent_id > 0:
+            self.core.child_event(parent_id, SvcChildPhase.Failed, kind, listener_id, -1, addr, "", "listen failed", now_ms)
+        else:
+            self.error_note.clear()
+            val ebytes = "the event loop refuses the listener on {addr}".bytes()
+            val elen = if ebytes.len() > PUMP_MAX_NOTE_BYTES: PUMP_MAX_NOTE_BYTES else: ebytes.len()
+            var ei = 0
+            while ei < elen:
+                self.error_note.push(ebytes[ei])
+                ei = ei + 1
+
+    # False: refused by a limit, or the client has left; its socket is closed.
+    me _adopt(fd: i64, listener_id: i64, parent_id: i64, kind: i64, now_ms: i64) -> bool:
+        val peer_addr = _peer_addr_of(fd)
+        val local_addr = tcp_backend_local_addr(fd) ?? self.listener_addr(listener_id)
+        # Without O_NONBLOCK one peer that stops reading would block the pump.
+        if peer_addr == "":
+            tcp_backend_close(fd)
+            self.core.accept_dropped(listener_id, parent_id, kind, local_addr, "", "peer_gone_before_accept", now_ms)
+            return false
+        if not tcp_backend_set_nonblocking(fd, true):
+            tcp_backend_close(fd)
+            self.core.accept_dropped(listener_id, parent_id, kind, local_addr, peer_addr, "set_nonblocking_failed", now_ms)
+            return false
+        if fd < 0 or fd >= PUMP_MAX_FD_TRACK:
+            tcp_backend_close(fd)
+            self.core.accept_dropped(listener_id, parent_id, kind, local_addr, peer_addr, "fd_out_of_range", now_ms)
+            return false
+        tcp_backend_set_nodelay(fd, true)
+        self.core.accept_fd = fd
+        val conn_id = self.core.accepted(listener_id, parent_id, kind, peer_addr, local_addr, now_ms)
+        self.core.accept_fd = -1
+        if conn_id == 0:
+            tcp_backend_close(fd)
+            return false
+        val slot = conn_id % PUMP_SLOT_SPAN
+        if self.core.conns[slot].sock_conn != 0:
+            # The slot held an evicted connection whose Drop op has not run yet.
+            self._drop_socket(self.core.conns[slot].sock_conn)
+        self.core.conns[slot].sock_conn = conn_id
+        self.core.conns[slot].sock_fd = fd
+        self._set_slot_of_fd(fd, slot)
+        true
+
+export ServicePump

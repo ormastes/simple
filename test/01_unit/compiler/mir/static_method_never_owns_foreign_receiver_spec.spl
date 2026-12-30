@@ -1,0 +1,84 @@
+"""A method call reaches a static method only through the type that declares it.
+
+MIR took any static method whose bare name was unique in the symbol table when
+it could not name the receiver's type. `ROWS[0].total()` then called
+`Counter.total()`: valid programs printed 111 where the interpreter prints 10,
+and `Event.new()` with an unresolved `Event` called `Loop.new()`.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val TYPES = "type CAlias = Counter\ntype GAlias = GBox<i64>\n\nstruct GBox<T>:\n    v: T\n\nimpl<T> GBox<T>:\n    static fn only(v: T) -> GBox<T>: GBox(v: v)\n    fn peek() -> T: self.v\n\nstruct Counter:\n    n: i64\n    static fn total() -> i64: 111\n    static fn make(n: i64) -> Counter: Counter(n: n)\n\nclass Box:\n    n: i64\n    static fn make(n: i64) -> Box: Box(n: n)\n\nstruct Bare:\n    n: i64\n\nstruct Row:\n    n: i64\n    fn total() -> i64: self.n * 10\n\nval ROWS: [Row] = [Row(n: 1), Row(n: 2)]\nval BARE: [Bare] = [Bare(n: 1)]\nval BY_NAME: Dict<text, Row> = {\"a\": Row(n: 3)}\nval PAIR: (Row, i64) = (Row(n: 4), 0)\n\n"
+
+# (rendered body of `probe`, HIR and MIR error messages)
+fn lower_probe(expression: text) -> (text, text):
+    val source = TYPES + "fn probe() -> i64:\n    " + expression + "\n\nfn main():\n    print probe()\n"
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    var lowering = hirlowering_for_module("app.main", module_surfaces_from_modules(modules, sources).unwrap())
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["main_hir"] = hir
+    mir_lowering.prescan_module_struct_names(prescan, "main_hir")
+    val mir = mir_lowering.lower_module(hir, [hir])
+    var errors = ""
+    for error in lowering.errors:
+        errors = errors + error.message + "\n"
+    for error in mir_lowering.errors:
+        errors = errors + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name.ends_with("probe"):
+            return ("{function.blocks}", errors)
+    ("", errors)
+
+describe "static method owner":
+    it "sends an instance call to the receiver's own type, whatever holds the receiver":
+        for receiver in ["ROWS[0]", "BY_NAME[\"a\"]", "PAIR.0", "(if ROWS.len() > 0: ROWS[1] else: ROWS[0])"]:
+            val (body, errors) = lower_probe(receiver + ".total()")
+            expect(receiver + errors).to_equal(receiver)
+            expect(receiver + body.contains("Counter.total").to_text()).to_equal(receiver + "false")
+            expect(receiver + body.contains("Row.total").to_text()).to_equal(receiver + "true")
+
+    it "refuses a method the receiver's type does not have":
+        for receiver in ["BARE[0]", "BARE"]:
+            val (body, errors) = lower_probe(receiver + ".total()")
+            expect(errors).to_contain("unresolved method call: total")
+            expect(body.contains("Counter.total")).to_equal(false)
+
+    it "never calls another type's static for an unresolved type name":
+        val (body, errors) = lower_probe("Event.total()")
+        expect(errors).to_contain("unresolved name: Event")
+        expect(body.contains("Counter.total")).to_equal(false)
+
+    it "still calls the named type's own static":
+        val (unique, unique_errors) = lower_probe("Counter.total()")
+        expect(unique_errors).to_equal("")
+        expect(unique).to_contain("Counter.total")
+        val (shared, shared_errors) = lower_probe("Box.make(3).n")
+        expect(shared_errors).to_equal("")
+        expect(shared).to_contain("Box.make")
+        expect(shared.contains("Counter.make")).to_equal(false)
+
+    it "calls the static of the type that an alias names":
+        for expression in ["CAlias.total()", "CAlias.make(2).n"]:
+            val (body, errors) = lower_probe(expression)
+            expect(expression + errors).to_equal(expression)
+            expect(body).to_contain("Counter.")
+        val (generic, generic_errors) = lower_probe("GAlias.only(5).peek()")
+        expect(generic_errors).to_equal("")
+        expect(generic).to_contain("GBox.only")

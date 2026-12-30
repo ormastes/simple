@@ -40,10 +40,10 @@ use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
 use std.gc_async_mut.gpu.engine2d.web_render_session.{WebRenderSession, WebRenderSessionMode}
 use std.gc_async_mut.gpu.engine2d.web_wm_session.{RenderSurfaceSession, WmSessionPolicy, WmBackendSession}
 use std.gc_async_mut.gpu.engine2d.color.{rgb, color_r, color_g, color_b}
-use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_scene}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_draw_ir}
 
 # NOTE: no CSS `{...}` braces in this literal — `{ident}` interpolates.
-val HTML: text = "<html><body style='background:#336699'><main><p>offload</p></main></body></html>"
+val HTML: text = "<html><body style='margin:0;background:#336699'><div style='width:20px;height:10px;background-color:#ff8000'></div></body></html>"
 
 fn pixel_mismatches(a: [u32], b: [u32]) -> i64:
     var m = 0
@@ -183,18 +183,18 @@ describe "Engine2D web renderer GPU offload":
         # @req REQ-SSPEC-INTEGRATION
         step("web HTML scene offloaded through the WebGPU backend matches the CPU oracle")
         step("Produce the web draw command scene from HTML")
-        val scene = simple_web_render_html_to_scene(HTML, 48, 32)
-        expect(scene.commands.len() > 0).to_be(true)
+        # Every opaque filled rectangle of the page, as the web renderer emits it.
+        val page = simple_web_layout_render_html_draw_ir(HTML, 48, 32)
+        expect(page.batches.len()).to_be_greater_than(0)
 
         step("Submit the scene's fill commands to the WebGPU backend")
         var backend = WebGpuBackend.create()
         backend.init(48, 32)
         backend.clear(0xFFFFFFFFu32)
-        var i = 0
-        while i < scene.commands.len():
-            if scene.commands[i].kind == "fill_rect":
-                backend.draw_rect_filled(0, 0, 48, 32, scene.commands[i].color | 0xFF000000u32)
-            i = i + 1
+        for batch in page.batches:
+            for r in batch.commands:
+                if r.kind == "rect" and r.color >= 0xFF000000u32:
+                    backend.draw_rect_filled(r.x, r.y, r.width, r.height, r.color)
         backend.present()
         val px = backend.read_pixels()
 
@@ -202,12 +202,15 @@ describe "Engine2D web renderer GPU offload":
         var sw = SoftwareBackend.create()
         sw.init(48, 32)
         sw.clear(0xFFFFFFFFu32)
-        var j = 0
-        while j < scene.commands.len():
-            if scene.commands[j].kind == "fill_rect":
-                sw.draw_rect_filled(0, 0, 48, 32, scene.commands[j].color | 0xFF000000u32)
-            j = j + 1
+        for batch in page.batches:
+            for r in batch.commands:
+                if r.kind == "rect" and r.color >= 0xFF000000u32:
+                    sw.draw_rect_filled(r.x, r.y, r.width, r.height, r.color)
         val oracle = sw.read_pixels()
+
+        step("The oracle is the page: its box on its background")
+        expect(oracle[5 * 48 + 10]).to_equal(0xFFFF8000u32)
+        expect(oracle[20 * 48 + 30]).to_equal(0xFF336699u32)
 
         step("Pixel-for-pixel parity with the CPU oracle (hard)")
         expect(px.len()).to_equal(48 * 32)

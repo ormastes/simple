@@ -1,5 +1,8 @@
 # True per-file pipeline v1 — one job per source file, src → parse → HIR → MIR → obj, no phase barrier
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 **Status:** FIXED design (2026-10-25, release/1.0.0 @ `b9fd03115ad`); per-file pipeline default off by latest user direction 2026-10-26. Owner: Fable lead;
 implementers listed in §6. Supersedes nothing: it is the execution contract for
 rule 1 of `src_based_tldr_build_v1.md` ("per-file jobs, no stage barrier") and

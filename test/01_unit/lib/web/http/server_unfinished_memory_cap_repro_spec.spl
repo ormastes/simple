@@ -1,0 +1,143 @@
+"""
+Reproducer for web_http_server_memory_for_unfinished_requests_is_not_bounded_2026-12-24.
+
+Before this fix, `std.web.http.server` kept every partially received request
+in its reading table with no common memory cap across concurrent connections,
+allowing many unfinished requests to accumulate memory without bound.
+
+This spec exercises `UnfinishedRequestTable` with multiple concurrent partial
+requests hitting the shared byte cap, verifies rejection with 503 and bounded
+total memory, and verifies full recovery once in-flight requests complete.
+"""
+use std.spec.{describe, it, expect}
+use std.web.http.server.{
+    HttpServer, HttpRequest, HttpResponse,
+    HttpByteLimit, HttpConnectionLimit, HttpConnSlot, HttpTimeMs,
+    HttpServerLimits, UnfinishedRequestTable, ReadingAdmit, ReadingStep
+}
+
+fn _echo_len(req: HttpRequest) -> HttpResponse:
+    HttpResponse.ok().text_body("len={req.body_bytes.len()}")
+
+fn _step_response(step: ReadingStep) -> text:
+    match step:
+        ReadingStep.Respond(body): body
+        _: ""
+
+fn _step_is_continue(step: ReadingStep) -> bool:
+    match step:
+        ReadingStep.ContinueReading: true
+        _: false
+
+fn _admit_ok(res: ReadingAdmit) -> bool:
+    match res:
+        ReadingAdmit.Admitted: true
+        _: false
+
+describe "std.web.http.server shared unfinished-request memory cap (repro)":
+    it "rejects concurrent partial requests that exceed the shared cap and recovers when requests finish":
+        var server = HttpServer.localhost(0)
+        server = server.handler(_echo_len)
+        val limits = HttpServerLimits(
+            max_unfinished_bytes: HttpByteLimit(bytes: 260),
+            max_body_bytes: HttpByteLimit(bytes: 260),
+            max_reading_connections: HttpConnectionLimit(count: 8)
+        )
+        var table = UnfinishedRequestTable.create(limits)
+
+        val c1 = HttpConnSlot(fd: 101)
+        val c2 = HttpConnSlot(fd: 102)
+        val c3 = HttpConnSlot(fd: 103)
+        val c4 = HttpConnSlot(fd: 104)
+        val t0 = HttpTimeMs(ms: 1000)
+
+        expect(_admit_ok(table.admit(c1, t0))).to_equal(true)
+        expect(_admit_ok(table.admit(c2, t0))).to_equal(true)
+        expect(_admit_ok(table.admit(c3, t0))).to_equal(true)
+
+        # Partial request 1: 48-byte head + 60 of 100 body bytes = 108 bytes held.
+        val head100 = "POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n"
+        val p1_part1 = (head100 + "A".repeat(60)).bytes()
+        val s1 = table.feed_bytes(c1, p1_part1, t0, server)
+        expect(_step_is_continue(s1)).to_equal(true)
+        val held1 = table.held_for(c1).bytes
+        expect(held1).to_equal(p1_part1.len())
+        expect(table.unfinished_bytes().bytes).to_equal(held1)
+
+        # Partial request 2: another 108 bytes -> total 216 <= 260.
+        val p2_part1 = (head100 + "B".repeat(60)).bytes()
+        val s2 = table.feed_bytes(c2, p2_part1, t0, server)
+        expect(_step_is_continue(s2)).to_equal(true)
+        expect(table.unfinished_bytes().bytes).to_equal(held1 + p2_part1.len())
+        expect(table.active_connections().count).to_equal(3)
+
+        # Partial request 3 tries to add 80 bytes -> 216 + 80 = 296 > 260 cap!
+        # Must reject with 503 and release c3 without disturbing c1/c2.
+        val p3_part1 = (head100 + "C".repeat(30)).bytes()
+        val s3 = table.feed_bytes(c3, p3_part1, t0, server)
+        expect(_step_response(s3)).to_start_with("HTTP/1.1 503")
+        expect(table.unfinished_bytes().bytes <= 260).to_equal(true)
+        expect(table.unfinished_bytes().bytes).to_equal(held1 + p2_part1.len())
+        expect(table.held_for(c3).bytes).to_equal(0)
+        expect(table.active_connections().count).to_equal(2)
+
+        # Complete request 1 (40 more bytes: 216 + 40 = 256 <= 260 -> completes & frees c1!).
+        val s1_done = table.feed_bytes(c1, "A".repeat(40).bytes(), HttpTimeMs(ms: 1050), server)
+        val ans1 = _step_response(s1_done)
+        expect(ans1).to_start_with("HTTP/1.1 200")
+        expect(ans1).to_contain("len=100")
+        expect(table.held_for(c1).bytes).to_equal(0)
+        expect(table.unfinished_bytes().bytes).to_equal(p2_part1.len())
+        expect(table.active_connections().count).to_equal(1)
+
+        # Recovery: c4 now fits inside the freed budget and completes cleanly.
+        expect(_admit_ok(table.admit(c4, HttpTimeMs(ms: 1100)))).to_equal(true)
+        val req4 = "POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nDONE".bytes()
+        val s4 = table.feed_bytes(c4, req4, HttpTimeMs(ms: 1100), server)
+        val ans4 = _step_response(s4)
+        expect(ans4).to_start_with("HTTP/1.1 200")
+        expect(ans4).to_contain("len=4")
+        expect(table.unfinished_bytes().bytes).to_equal(p2_part1.len())
+
+        # Complete request 2 -> unfinished budget returns to exactly 0.
+        val s2_done = table.feed_bytes(c2, "B".repeat(40).bytes(), HttpTimeMs(ms: 1150), server)
+        expect(_step_response(s2_done)).to_contain("len=100")
+        expect(table.unfinished_bytes().bytes).to_equal(0)
+        expect(table.active_connections().count).to_equal(0)
+
+    it "releases already-held bytes when an in-flight connection's follow-up chunk overflows the cap":
+        var server = HttpServer.localhost(0)
+        server = server.handler(_echo_len)
+        val limits = HttpServerLimits(
+            max_unfinished_bytes: HttpByteLimit(bytes: 200),
+            max_body_bytes: HttpByteLimit(bytes: 200),
+            max_reading_connections: HttpConnectionLimit(count: 4)
+        )
+        var table = UnfinishedRequestTable.create(limits)
+        val c1 = HttpConnSlot(fd: 201)
+        val c2 = HttpConnSlot(fd: 202)
+        val t0 = HttpTimeMs(ms: 2000)
+
+        expect(_admit_ok(table.admit(c1, t0))).to_equal(true)
+        expect(_admit_ok(table.admit(c2, t0))).to_equal(true)
+
+        val head120 = "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 120\r\n\r\n"
+        val c1_p1 = (head120 + "X".repeat(30)).bytes()
+        val c2_p1 = (head120 + "Y".repeat(30)).bytes()
+        expect(_step_is_continue(table.feed_bytes(c1, c1_p1, t0, server))).to_equal(true)
+        expect(_step_is_continue(table.feed_bytes(c2, c2_p1, t0, server))).to_equal(true)
+        val held_c1 = table.held_for(c1).bytes
+        expect(table.unfinished_bytes().bytes).to_equal(held_c1 + c2_p1.len())
+
+        # c2 sends 60 more bytes -> total would exceed 200 -> c2 rejected & its bytes freed.
+        val s2_over = table.feed_bytes(c2, "Y".repeat(60).bytes(), t0, server)
+        expect(_step_response(s2_over)).to_start_with("HTTP/1.1 503")
+        expect(table.held_for(c2).bytes).to_equal(0)
+        expect(table.unfinished_bytes().bytes).to_equal(held_c1)
+        expect(table.active_connections().count).to_equal(1)
+
+        # c1 can now finish its remaining 90 bytes (held_c1 + 90 <= 200).
+        val s1_done = table.feed_bytes(c1, "X".repeat(90).bytes(), t0, server)
+        expect(_step_response(s1_done)).to_contain("len=120")
+        expect(table.unfinished_bytes().bytes).to_equal(0)
+        expect(table.active_connections().count).to_equal(0)

@@ -1,215 +1,149 @@
-"""
-## Purpose and audience
-Purpose: Verify SHB Cache.
-Audience: compiler and tooling engineers who maintain this spec.
-## Operator workflow
-Run this spec with the test runner and read the per-scenario verdict lines;
-a failing scenario pinpoints the behavior that regressed.
-## Compatibility and limitations
-Covers the pinned behavior only; fixture data is local to this spec.
-Troubleshooting: a red scenario here means the pinned contract changed —
-check verification guidance in the linked design docs before editing oracles.
-# @manual: primary
-REQ-COMPILER-SHB-001
-doc/01_research/local/REQ-COMPILER-SHB-001.md
-doc/03_plan/sys_test/REQ-COMPILER-SHB-001.md
-doc/04_architecture/REQ-COMPILER-SHB-001.md
-doc/05_design/REQ-COMPILER-SHB-001.md
-"""
+# @cover src/compiler/80.driver/shb/shb_cache.spl 60%
 # @req: REQ-COMPILER-SHB-001
+"""The interface cache on real files: the two-level decision (source, then
+interface), `validate_shb`, the dependency check and the batch run.
+Another module is parsed before every case step: the cache has to parse the
+source it is asked about, not describe the module that was parsed last.
 
-# SHB Cache Manager Test
-#
-# Self-contained tests for two-level hash cache,
-# stale detection, and dependency validation.
+Bug: shb_cache_process_file_never_parses_the_source_2026-12-25"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read_bytes, file_write, file_write_bytes, file_delete, mkdir_p, getpid}
+use compiler.core.ast.{ast_reset}
+use compiler.core.parser.{parse_module}
+use compiler.core.types.{reset_all_pools}
+use compiler.driver.cache.cache_types.{CACHE_FRESH, CACHE_STALE, CACHE_MISSING, CACHE_ERROR}
+use compiler.driver.cache.cache_validator.{validate_shb}
+use compiler.shb.shb_cache.{ShbCacheManager, ShbCacheConfig, ShbCacheResult, ShbChangeEvent, compile_changed_to_shb, shb_batch_has_interface_changes, shb_batch_summary, shb_cache_config_default, SHB_CACHE_NEW, SHB_CACHE_UNCHANGED, SHB_CACHE_BODY_ONLY, SHB_CACHE_INTERFACE, SHB_CACHE_ERROR}
+use compiler.shb.shb_reader.{ShbReader}
+use compiler.shb.shb_types.{ShbDependencyEntry, shb_module_interface_new}
+use compiler.shb.shb_writer.{shb_write}
 
-use std.spec.step
+val DIR = "build/test/shb_cache_{getpid()}"
+val MTIME_AT = 56
+val ONE_NAME = "pub enum Color:\n    Red\n    Green\n"
+val SAME_NAMES = "# a comment\npub enum Color:\n    Red\n    Green\n"
+val MORE_NAMES = "pub enum Color:\n    Red\n    Green\n    Blue\n"
 
-describe "SHB Cache":
-    # @manual scenario evidence
-    describe "Cache Config":
-        it "default cache dir is .build/headers":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: default cache dir is .build/headers")
-            val cache_dir = ".build/headers"
-            expect(cache_dir).to_equal(".build/headers")
+fn no_hash(path: text) -> i64: 0
 
-        it "default config is enabled":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: default config is enabled")
-            val enabled = true
-            expect(enabled).to_equal(true)
+fn new_cache() -> ShbCacheManager:
+    ShbCacheManager.create(ShbCacheConfig(cache_dir: DIR, enabled: true))
 
-    describe "Cache Manager":
-        it "creates with default config":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: creates with default config")
-            val cache_dir = ".build/headers"
-            expect(cache_dir.starts_with(".build")).to_equal(true)
+fn save(name: text, source: text) -> text:
+    val path = "{DIR}/{name}.spl"
+    expect(file_write(path, source)).to_equal(true)
+    reset_all_pools()
+    ast_reset()
+    parse_module("pub enum Unrelated:\n    One\n", "unrelated.spl")
+    path
 
-        it "converts source path to shb path":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: converts source path to shb path")
-            # src/app/cli/main.spl => .build/headers/src_app_cli_main.shb
-            val source = "src/app/cli/main.spl"
-            var step1 = source.replace("/", "_")
-            var step2 = step1.replace(".spl", "")
-            expect(step2).to_equal("src_app_cli_main")
+# A file without a stored source time is compared by its source hash.
+fn forget_mtime(shb_path: text):
+    var bytes = file_read_bytes(shb_path) ?? []
+    for i in MTIME_AT..(MTIME_AT + 8):
+        bytes[i] = 0u8
+    expect(file_write_bytes(shb_path, bytes)).to_equal(true)
 
-        it "converts nested paths correctly":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: converts nested paths correctly")
-            val source = "src/compiler/shb/shb_types.spl"
-            var step1 = source.replace("/", "_")
-            var step2 = step1.replace(".spl", "")
-            expect(step2).to_equal("src_compiler_shb_shb_types")
+describe "the interface cache":
+    it "stores <dir>/<path with _>.shb, by default under .build/headers":
+        val config = shb_cache_config_default()
+        expect(config.cache_dir).to_equal(".build/headers")
+        expect(config.enabled).to_equal(true)
+        expect(new_cache().source_to_shb_path("src/app/cli/main.spl")).to_equal(DIR + "/src_app_cli_main.shb")
 
-    describe "Two-Level Cache Logic":
-        it "returns UNCHANGED when source hash matches":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: returns UNCHANGED when source hash matches")
-            # source_hash == .shb.source_hash => skip
-            val status_unchanged = 0
-            expect(status_unchanged).to_equal(0)  # oracle: 0 — named expected value from the requirement
+    it "tells new, unchanged, body-only and interface changes apart":
+        val cache = new_cache()
+        step("No cache file yet")
+        val path = save("levels", ONE_NAME)
+        val shb = cache.source_to_shb_path(path)
+        val first = cache.process_file(path)
+        expect(first.status).to_equal(SHB_CACHE_NEW)
+        expect(first.old_interface_hash).to_equal(0)
+        expect(file_exists(shb)).to_equal(true)
+        expect(file_exists(shb + ".tmp")).to_equal(false)
+        val stored = ShbReader.open(shb).read_all().enums
+        expect(stored.len()).to_equal(1)
+        expect(stored[0].name).to_equal("Color")
+        step("Same source: by file time, then by source hash")
+        expect(cache.process_file(path).status).to_equal(SHB_CACHE_UNCHANGED)
+        forget_mtime(shb)
+        expect(cache.process_file(path).status).to_equal(SHB_CACHE_UNCHANGED)
+        step("Other source, same public names")
+        save("levels", SAME_NAMES)
+        val body = cache.process_file(path)
+        expect(body.status).to_equal(SHB_CACHE_BODY_ONLY)
+        expect(body.interface_hash).to_equal(first.interface_hash)
+        step("One more public name, saved within the same second")
+        save("levels", MORE_NAMES)
+        val changed = cache.process_file(path)
+        expect(changed.status).to_equal(SHB_CACHE_INTERFACE)
+        expect(changed.old_interface_hash).to_equal(first.interface_hash)
+        expect(changed.interface_hash == first.interface_hash).to_equal(false)
+        expect(ShbReader.open(shb).interface_hash()).to_equal(changed.interface_hash)
 
-        it "returns BODY_ONLY when interface hash matches":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: returns BODY_ONLY when interface hash matches")
-            # source changed, interface same => recompile this file only
-            val status_body = 1
-            expect(status_body).to_equal(1)  # oracle: 1 — named expected value from the requirement
+    it "answers an error for a source it cannot read":
+        val result = new_cache().process_file(DIR + "/absent.spl")
+        expect(result.status).to_equal(SHB_CACHE_ERROR)
+        expect(result.interface_hash).to_equal(0)
 
-        it "returns INTERFACE when interface hash differs":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: returns INTERFACE when interface hash differs")
-            # interface changed => recompile this + dependents
-            val status_iface = 2
-            expect(status_iface).to_equal(2)  # oracle: 2 — named expected value from the requirement
+    it "answers an error for a source that does not parse and keeps the last good file":
+        val cache = new_cache()
+        val path = save("broken", ONE_NAME)
+        val shb = cache.source_to_shb_path(path)
+        val good = cache.process_file(path)
+        save("broken", "pub enum Color:\n    Red\npub fn (:\n")
+        expect(cache.process_file(path).status).to_equal(SHB_CACHE_ERROR)
+        expect(ShbReader.open(shb).interface_hash()).to_equal(good.interface_hash)
+        step("Repaired again: the file is still right")
+        save("broken", ONE_NAME)
+        expect(cache.process_file(path).status).to_equal(SHB_CACHE_UNCHANGED)
 
-        it "returns NEW when no cache exists":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: returns NEW when no cache exists")
-            val status_new = 3
-            expect(status_new).to_equal(3)  # oracle: 3 — named expected value from the requirement
+    it "validate_shb answers missing, fresh, stale and error":
+        val cache = new_cache()
+        val path = save("validate", ONE_NAME)
+        val shb = cache.source_to_shb_path(path)
+        expect(validate_shb(path, shb, no_hash).status).to_equal(CACHE_MISSING)
+        cache.process_file(path)
+        expect(validate_shb(path, shb, no_hash).status).to_equal(CACHE_FRESH)
+        forget_mtime(shb)
+        expect(validate_shb(path, shb, no_hash).status).to_equal(CACHE_FRESH)
+        save("validate", SAME_NAMES)
+        expect(validate_shb(path, shb, no_hash).status).to_equal(CACHE_STALE)
+        expect(file_write(shb, "no cache file")).to_equal(true)
+        expect(validate_shb(path, shb, no_hash).status).to_equal(CACHE_ERROR)
 
-        it "returns ERROR on read failure":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: returns ERROR on read failure")
-            val status_error = -1
-            expect(status_error).to_equal(-1)  # oracle: -1 — named expected value from the requirement
+    it "accepts a file only while each dependency has the recorded interface":
+        val cache = new_cache()
+        val dep = save("dep", ONE_NAME)
+        val hash = cache.process_file(dep).interface_hash
+        expect(cache.is_dependency_stale(dep, hash)).to_equal(false)
+        expect(cache.is_dependency_stale(dep, hash + 1)).to_equal(true)
+        expect(cache.is_dependency_stale(DIR + "/absent.spl", hash)).to_equal(true)
+        step("The same through a file that records the dependency")
+        val user = DIR + "/user.shb"
+        var iface = shb_module_interface_new(1, 2)
+        iface.dependencies = [ShbDependencyEntry(module_path: dep, interface_hash: hash)]
+        expect(shb_write(iface, user)).to_equal(true)
+        expect(cache.validate_dependencies(user)).to_equal(true)
+        expect(new_cache().validate_dependencies(user)).to_equal(true)
+        iface.dependencies = [ShbDependencyEntry(module_path: dep, interface_hash: hash + 1)]
+        expect(shb_write(iface, user)).to_equal(true)
+        expect(cache.validate_dependencies(user)).to_equal(false)
+        expect(cache.validate_dependencies(DIR + "/absent.shb")).to_equal(false)
 
-    describe "Stale Detection":
-        it "detects stale when no cache exists":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: detects stale when no cache exists")
-            # No .shb file => stale
-            val cache_exists = false
-            expect(cache_exists).to_equal(false)
-
-        it "detects stale when hash mismatches":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: detects stale when hash mismatches")
-            # Expected hash 42 but actual hash 99 => stale
-            expect(42 != 99).to_equal(true)
-
-        it "not stale when hash matches":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: not stale when hash matches")
-            # Expected 42, actual 42 => not stale
-            expect(42 == 42).to_equal(true)
-
-    describe "Dependency Validation":
-        it "validates when all dep hashes match":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: validates when all dep hashes match")
-            val expected_hash = 42
-            val actual_hash = 42
-            expect(actual_hash).to_equal(expected_hash)
-
-        it "fails when any dep hash mismatches":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: fails when any dep hash mismatches")
-            val expected_hash = 42
-            val actual_hash = 99
-            expect(actual_hash != expected_hash).to_equal(true)
-
-        it "fails when dep file not found":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: fails when dep file not found")
-            val dep_exists = false
-            expect(dep_exists).to_equal(false)
-
-    describe "Batch Processing":
-        it "empty batch produces zero counts":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: empty batch produces zero counts")
-            val unchanged = 0
-            val errors = 0
-            expect(unchanged).to_equal(0)  # oracle: 0 — named expected value from the requirement
-            expect(errors).to_equal(0)  # oracle: 0 — named expected value from the requirement
-
-        it "skips non-spl files":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: skips non-spl files")
-            # readme.md is not .spl => skipped
-            val path = "readme.md"
-            val is_spl = path.ends_with(".spl")
-            expect(is_spl).to_equal(false)
-
-        it "skips deleted files":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: skips deleted files")
-            val event_type = "deleted"
-            val should_skip = event_type == "deleted"
-            expect(should_skip).to_equal(true)
-
-        it "detects interface changes in batch":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: detects interface changes in batch")
-            val iface_changed = 1
-            val has_changes = iface_changed > 0
-            expect(has_changes).to_equal(true)
-
-        it "reports no interface changes when body-only":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: reports no interface changes when body-only")
-            val iface_changed = 0
-            val has_changes = iface_changed > 0
-            expect(has_changes).to_equal(false)
-
-    describe "Batch Summary":
-        it "formats counts correctly":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: formats counts correctly")
-            # "5 unchanged, 2 body-only, 1 interface changed"
-            val summary = "5 unchanged, 2 body-only, 1 interface changed"
-            expect(summary).to_contain("2 body-only")
-
-    describe "Atomic Write Safety":
-        it "writes to temp file first":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: writes to temp file first")
-            # path.tmp is written, then renamed to path
-            val temp_path = ".build/headers/module.shb.tmp"
-            expect(temp_path).to_end_with(".tmp")
-
-        it "rename is atomic on same filesystem":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: rename is atomic on same filesystem")
-            # Linux guarantees atomic rename
-            val source_dir = ".build/headers"
-            val target_dir = ".build/headers"
-            expect(source_dir).to_equal(target_dir)
-
-    describe "Watcher Integration":
-        it "converts FileChangeEvent to ShbChangeEvent":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: converts FileChangeEvent to ShbChangeEvent")
-            val event = "src/app/main.spl:modified"
-            expect(event).to_contain("modified")
-
-        it "shb_mode flag enables SHB generation":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: shb_mode flag enables SHB generation")
-            val shb_mode = true
-            expect(shb_mode).to_equal(true)
+    it "counts a batch and leaves out deleted and other files":
+        val cache = new_cache()
+        val empty = compile_changed_to_shb([], cache)
+        expect(empty.results.len()).to_equal(0)
+        expect(shb_batch_summary(empty)).to_equal("")
+        val path = save("batch", ONE_NAME)
+        val changes = [ShbChangeEvent(path: "readme.md", event_type: "modified"), ShbChangeEvent(path: DIR + "/gone.spl", event_type: "deleted"), ShbChangeEvent(path: path, event_type: "modified"), ShbChangeEvent(path: DIR + "/absent.spl", event_type: "modified")]
+        val first = compile_changed_to_shb(changes, cache)
+        expect(first.results.len()).to_equal(2)
+        expect(shb_batch_summary(first)).to_equal("1 new, 1 errors")
+        expect(shb_batch_has_interface_changes(first)).to_equal(false)
+        forget_mtime(cache.source_to_shb_path(path))
+        save("batch", MORE_NAMES)
+        val second = compile_changed_to_shb(changes, cache)
+        expect(shb_batch_summary(second)).to_equal("1 interface changed, 1 errors")
+        expect(shb_batch_has_interface_changes(second)).to_equal(true)

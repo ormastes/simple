@@ -37,6 +37,8 @@ mechanically checkable; unenforceable advice was left out on purpose.
    (`check-runtime-api-regression-push.shs:404`). The escape recentres ONE axis
    for ONE run and prints the accepted number; no flag or env var disables a
    check.
+   When CI must see the same number, it travels in the commit: the tree-size
+   guard reads an `Expected-Tree-Files: <n>` trailer on the last commit of the PR.
 6. **Multiple independent invariants over one clever one.** The tree-size guard
    runs a size band, duplicate-entry, `src/` entry band and path floors — the
    duplicate-entry corruption had a HIGHER file count than healthy, so a

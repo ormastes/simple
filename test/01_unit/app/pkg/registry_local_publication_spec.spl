@@ -16,18 +16,18 @@ Run the focused scenario file with the admitted Linux FullCLI and `--mode=interp
 **Design:** doc/05_design/infra/registry_local_publication_v1.md
 **Research:** N/A
 """
-use std.spec.{describe, it, expect, step}
+use std.spec.{describe, it, expect, step, after_each}
 use app.pkg.registry_snapshot_publication.{PackageSnapshotPublicationApprovalV1, PackageRegistryPublicationStateV1,
     PackageRegistrySnapshotPublicationPlanV1, plan_package_snapshot_publication_v1}
 use app.pkg.registry_snapshot_signing.{PackageSnapshotSigningScope, PackageSnapshotRoleSeeds,
-    PackageSnapshotDetachedSignatures, sign_package_snapshot_export}
+    PackageSnapshotDetachedSignatures}
 use app.pkg.registry_snapshot_export.{PackageReviewedArtifactLocation, PackageReviewedReleaseExport, PackageSnapshotExportInput,
     PackageUnsignedSnapshotExport, export_unsigned_package_snapshot}
 use app.pkg.registry_binding.{PackageRegistryBinding, PackageSnapshotSignatureRoute}
 use app.pkg.registry_local_publication.{PackageLocalPublicationRootsV1, PackageLocalPublicationWindowV1,
     PackageLocalPublicationOutcomeV1, PackageHostedLocalReadbackV1, package_local_publication_approval_bytes_v1,
     package_hosted_local_publication_approval_bytes_v1, publish_package_snapshot_locally_v1,
-    publish_package_snapshot_locally_hosted_v1}
+    publish_package_snapshot_locally_hosted_v1, sign_package_snapshot_export_checked_v1}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
@@ -36,7 +36,8 @@ use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.binary_inspect.{hex_char_value}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists, file_lock, file_unlock, file_read_under_root_bytes, file_write_bytes_under_root}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists, file_delete, file_lock, file_unlock, file_read_under_root_bytes, file_write_bytes_under_root}
 use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
@@ -93,7 +94,7 @@ fn _publication_fixture(generation: i64 = 1, artifact_url: text = "https://publi
     val scope = PackageSnapshotSigningScope(registry: "simple.fixture", generation: generation, policy_revision: 1, now_unix_seconds: now,
         snapshot_sha256: unsigned.snapshot.sha256, denial_content_sha256: unsigned.denial_content_sha256,
         snapshot_public_key: root, release_shard_public_key: shard)
-    val signed = match sign_package_snapshot_export(unsigned, scope, PackageSnapshotRoleSeeds(
+    val signed = match sign_package_snapshot_export_checked_v1(unsigned, scope, PackageSnapshotRoleSeeds(
             snapshot_seed: _publication_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
             release_shard_seed: _publication_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))):
         case Ok(value): value
@@ -107,8 +108,11 @@ fn _publication_plan(fixture: PublicationFixture, current: PackageRegistryPublic
         case Ok(value): value
         case Err(reason): panic(reason)
 
+var _pending_fixture_roots: [text] = []
+
 fn _local_fixture_roots() -> Result<PackageLocalPublicationRootsV1, text>:
     val root = secure_temp_dir(TMP_ROOT, ".simple-registry-publication-spec-")?
+    _pending_fixture_roots.push(root)
     var anchor = retained_directory_open_trusted_v1(root)?
     var public_owner = anchor.stage_directory_v1("public", true)?
     public_owner.stage_file_identified_v1(".publication.lock", [])?
@@ -121,6 +125,46 @@ fn _local_fixture_roots() -> Result<PackageLocalPublicationRootsV1, text>:
         objects.close(), public_owner.close(), anchor.close()]
     if closed.contains(false): return Err("Cannot close prepared local publication fixture")
     Ok(PackageLocalPublicationRootsV1(public_root: root + "/public", private_root: root + "/private"))
+
+fn _cleanup_retained_leaf_dir_v1(dir_path: text, strict: bool):
+    match retained_directory_open_trusted_v1(dir_path):
+        case Ok(owner_val):
+            var owner = owner_val
+            val closed = owner.close()
+            if strict:
+                expect(closed).to_be(true)
+            for entry in dir_list(dir_path):
+                if entry != "" and entry != "." and entry != ".." and not entry.contains("/"):
+                    val unlinked = file_delete(dir_path + "/" + entry)
+                    if strict:
+                        expect(unlinked).to_be(true)
+            val removed = dir_remove(dir_path, false)
+            if strict:
+                expect(removed).to_be(true)
+        case Err(_): ()
+
+fn _cleanup_pending_fixture_roots(strict: bool):
+    if _pending_fixture_roots.len() == 0:
+        return
+    val roots = _pending_fixture_roots
+    _pending_fixture_roots = []
+    for root in roots:
+        if not root.contains("/.simple-registry-publication-spec-"):
+            continue
+        for subdir in [
+            root + "/public/objects/sha256",
+            root + "/public/objects",
+            root + "/public",
+            root + "/private/approvals",
+            root + "/private/receipts",
+            root + "/private"
+        ]:
+            _cleanup_retained_leaf_dir_v1(subdir, strict)
+        _cleanup_retained_leaf_dir_v1(root, strict)
+
+fn _cleanup_fixture_roots(roots: PackageLocalPublicationRootsV1):
+    val _unused = roots.public_root
+    _cleanup_pending_fixture_roots(true)
 
 fn _fixture_approval(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
         fixture: PublicationFixture, expected: PackageRegistryPublicationStateV1) -> Result<PackageSnapshotPublicationApprovalV1, text>:
@@ -139,6 +183,8 @@ fn _fixture_approval(roots: PackageLocalPublicationRootsV1, window: PackageLocal
 
 @when(os="linux"):
 describe "protected local registry publication":
+    after_each(fn(): _cleanup_pending_fixture_roots(false))
+
     it "requires distinct nonempty retained root identities when forming operator approval":
         step("Prepare signed metadata and separate local root directories")
         val roots = _local_fixture_roots().unwrap()
@@ -163,6 +209,7 @@ describe "protected local registry publication":
         expect(package_local_publication_approval_bytes_v1(roots, window, fixture.approval, empty,
             public_identity, [], plan.immutable_set_sha256).unwrap_err()).to_equal("local_root_identities_invalid_or_equal")
         expect(file_exists(roots.public_root + "/snapshot.sdn")).to_be(false)
+        _cleanup_fixture_roots(roots)
 
     it "binds hosted readback to the approved writer and rejects a local-only receipt before writes":
         step("Prepare signed metadata and an existing local-only approval")
@@ -203,6 +250,7 @@ describe "protected local registry publication":
         expect(file_exists(roots.private_root + "/receipts/" + fixture.unsigned.snapshot.sha256 + ".sdn")).to_equal(false)
         for put in plan.immutable_puts:
             expect(file_exists(roots.public_root + "/" + put.object.relative_path)).to_equal(false)
+        _cleanup_fixture_roots(roots)
 
     it "rejects a publication or state root directly beneath the filesystem root":
         step("Prepare a signed fixture and a bounded publication window")
@@ -246,6 +294,7 @@ describe "protected local registry publication":
         expect(file_exists(roots.private_root + "/receipts/" + fixture.unsigned.snapshot.sha256 + ".sdn")).to_equal(false)
         for put in plan.immutable_puts:
             expect(file_exists(roots.public_root + "/" + put.object.relative_path)).to_equal(false)
+        _cleanup_fixture_roots(roots)
 
     it "requires private approval, refuses a held lock or stale base, then activates and replays exact bytes":
         val roots = _local_fixture_roots().unwrap()
@@ -283,6 +332,25 @@ describe "protected local registry publication":
         expect(file_write_bytes_under_root(roots.public_root, object, [0u8])).to_be(true)
         expect(publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, repeat_approval, current).is_err()).to_be(true)
         expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()).to_equal(recorded)
+        _cleanup_fixture_roots(roots)
+
+    it "returns the lock leaf's own read error, and refuses a lock leaf that has content":
+        val roots = _local_fixture_roots().unwrap()
+        val fixture = _publication_fixture()
+        val now = fixture.approval.signing_scope.now_unix_seconds
+        val window = PackageLocalPublicationWindowV1(not_before_unix_seconds: now, expires_unix_seconds: now + 600)
+        val empty = PackageRegistryPublicationStateV1.Uninitialized
+        val approval = _fixture_approval(roots, window, fixture, empty).unwrap()
+        step("Give the lock leaf content")
+        expect(file_write_bytes_under_root(roots.public_root, ".publication.lock", [1u8])).to_equal(true)
+        val filled = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty)
+        expect(filled.unwrap_err()).to_equal("local_lock_leaf_invalid")
+        step("Remove the lock leaf")
+        expect(file_delete(roots.public_root + "/.publication.lock")).to_equal(true)
+        val missing = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty)
+        expect(missing.unwrap_err()).to_equal("SCVDB_FILE_OPEN")
+        expect(file_exists(roots.public_root + "/snapshot.sdn")).to_equal(false)
+        _cleanup_fixture_roots(roots)
 
     it "activates a second generation and refuses a competing approval before writing its objects":
         val roots = _local_fixture_roots().unwrap()
@@ -335,4 +403,5 @@ describe "protected local registry publication":
             expect(file_exists(roots.public_root + "/" + path)).to_be(false)
         expect(file_exists(roots.private_root + "/receipts/" + contender.unsigned.snapshot.sha256 + ".sdn")).to_be(false)
         expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()).to_equal(second.unsigned.snapshot.bytes)
+        _cleanup_fixture_roots(roots)
 @end

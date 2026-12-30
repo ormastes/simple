@@ -43,6 +43,26 @@ fn track_static_overload(mangled: &str, method: &Arc<FunctionDef>) {
     });
 }
 
+/// Stamps the declaring module on a type, as the flattening loader does: a type
+/// without methods has no other carrier, and its field defaults need it.
+fn tag_type_owner_attr(attributes: &mut Vec<Attribute>, span: simple_parser::Span, owner_attr: Option<&str>) {
+    let Some(name) = owner_attr else {
+        return;
+    };
+    if !attributes
+        .iter()
+        .any(|attr| attr.name.starts_with(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+    {
+        attributes.push(Attribute {
+            span,
+            name: name.to_string(),
+            value: None,
+            args: None,
+            named_args: None,
+        });
+    }
+}
+
 fn tag_methods_owner_attr(methods: &mut [FunctionDef], owner_attr: Option<&str>) {
     let Some(attr_name) = owner_attr else {
         return;
@@ -105,6 +125,31 @@ fn record_owned_global(module_path: Option<&Path>, name: &str, value: &Value) {
             .or_default()
             .insert(name.to_owned(), value.clone());
     });
+}
+
+/// The live globals of a module that the loader put into the entry unit
+/// (`FLATTENED_OWNERS`): that unit runs its initializers. Building the
+/// export table of the module must not run them again. Their side effects
+/// happened twice and the importer got objects of its own
+/// (seed_interpreter_imported_val_evaluated_twice_2026-12-23).
+struct InitializedGlobals(Option<Arc<HashMap<String, Value>>>);
+
+impl InitializedGlobals {
+    fn of(module_path: Option<&Path>) -> Self {
+        Self(
+            module_owner(module_path)
+                .filter(|owner| crate::interpreter::is_flattened_owner(owner))
+                .and_then(|owner| MODULE_GLOBALS_BY_OWNER.with(|cell| cell.borrow().get(&owner).cloned())),
+        )
+    }
+
+    /// A lambda is made again: it captures the names of its own module.
+    fn get(&self, name: &str, init: Option<&Expr>) -> Option<Value> {
+        if matches!(init, Some(Expr::Lambda { .. })) {
+            return None;
+        }
+        self.0.as_ref()?.get(name).cloned()
+    }
 }
 
 fn imported_binding(source_owner: &Arc<str>, source_name: &str) -> (Arc<str>, String) {
@@ -317,6 +362,9 @@ pub(super) fn register_definitions(
     for item in ordered_items {
         match item {
             Node::Function(f) => {
+                if (f.is_abstract || f.body.statements.is_empty()) && local_functions.contains_key(&f.name) {
+                    continue;
+                }
                 let arc_f = Arc::new(f.clone());
                 record_function_owner(&arc_f, module_ident.as_ref());
                 local_functions.insert(f.name.clone(), Arc::clone(&arc_f));
@@ -332,6 +380,7 @@ pub(super) fn register_definitions(
             Node::Class(c) => {
                 let mut class = c.clone();
                 tag_methods_owner_attr(&mut class.methods, owner_attr_name.as_deref());
+                tag_type_owner_attr(&mut class.attributes, c.span, owner_attr_name.as_deref());
                 let identity = lazy_class_identity(&c.name, module_ident.as_ref());
                 class.name = identity.clone();
                 let arc_c = Arc::new(class);
@@ -370,6 +419,7 @@ pub(super) fn register_definitions(
                 // Include struct methods so they're available for method calls
                 let mut class_def = crate::interpreter::core_types::struct_def_to_class_def(s);
                 tag_methods_owner_attr(&mut class_def.methods, owner_attr_name.as_deref());
+                tag_type_owner_attr(&mut class_def.attributes, s.span, owner_attr_name.as_deref());
                 let identity = lazy_class_identity(&s.name, module_ident.as_ref());
                 class_def.name = identity.clone();
                 let arc_class_def = Arc::new(class_def);
@@ -654,12 +704,13 @@ pub(super) fn register_definitions(
             Node::Trait(t) => {
                 TRAITS.with(|cell| {
                     let mut registry = cell.borrow_mut();
+                    // Default methods stay code of this module in every `impl`.
+                    let mut owned = t.clone();
+                    tag_methods_owner(&mut owned.methods, module_ident.as_ref());
                     if let Some(owner) = &module_ident {
-                        let mut owned = t.clone();
-                        tag_methods_owner(&mut owned.methods, Some(owner));
-                        registry.insert(format!("{owner}::{}", t.name), owned);
+                        registry.insert(format!("{owner}::{}", t.name), owned.clone());
                     }
-                    registry.insert(t.name.clone(), t.clone());
+                    registry.insert(t.name.clone(), owned);
                 });
                 // Export trait as TraitType so trait exports work
                 let trait_type = Value::TraitType {
@@ -670,10 +721,24 @@ pub(super) fn register_definitions(
                 env.insert(t.name.clone(), trait_type);
             }
             Node::TypeAlias(t) => {
+                crate::interpreter::record_declared_type_alias(&t.name, &t.ty);
                 // Type aliases are a type-check-time feature, but the alias name still
                 // needs to exist so package re-exports don't warn spuriously.
                 exports.insert(t.name.clone(), Value::Nil);
                 env.insert(t.name.clone(), Value::Nil);
+            }
+            Node::ClassAlias(ca) => {
+                let target_ty = ca
+                    .target_type
+                    .clone()
+                    .unwrap_or_else(|| Type::Simple(ca.target.clone()));
+                crate::interpreter::record_declared_type_alias(&ca.name, &target_ty);
+                exports.insert(ca.name.clone(), Value::Nil);
+                env.insert(ca.name.clone(), Value::Nil);
+            }
+            Node::FunctionAlias(fa) => {
+                exports.insert(fa.name.clone(), Value::Nil);
+                env.insert(fa.name.clone(), Value::Nil);
             }
             _ => {}
         }
@@ -708,7 +773,9 @@ pub(super) fn process_imports_and_assignments(
     // A lazy first-use load runs top-level code like the eager (flattened)
     // lane: initializer errors propagate and top-level statements execute.
     // Otherwise this per-module path keeps its historical lenient behaviour.
-    let strict = crate::interpreter::interpreter_module::lazy_init_strict();
+    // The entry unit runs the top level of the modules that are in it.
+    let in_entry_unit = module_owner(module_path).is_some_and(|owner| crate::interpreter::is_flattened_owner(&owner));
+    let strict = crate::interpreter::interpreter_module::lazy_init_strict() && !in_entry_unit;
     // Errors raised while evaluating a top-level item are positioned at that
     // item (as the eager module loop does, interpreter_eval.rs); the caller's
     // statement span is restored afterwards, on error returns too.
@@ -718,6 +785,7 @@ pub(super) fn process_imports_and_assignments(
             crate::interpreter::set_current_node_span(self.0.take());
         }
     }
+    let initialized = InitializedGlobals::of(module_path);
     let _restore_span = strict.then(|| RestoreSpan(crate::interpreter::get_current_node_span()));
     for item in items.iter() {
         if strict {
@@ -740,8 +808,18 @@ pub(super) fn process_imports_and_assignments(
                 )?;
             }
             Node::Let(stmt) => {
+                // The initializer is written here: its names resolve through the
+                // imports of this module, not those of the module that loads it.
+                let _exec_owner = enter_module_exec_owner(module_path);
                 if let Some(message) = crate::impl_duplicate_check::let_integer_literal_range_mismatch(stmt) {
                     return Err(CompileError::semantic(message));
+                }
+                if let Some(name) = get_pattern_name(&stmt.pattern) {
+                    if let Some(value) = initialized.get(&name, stmt.value.as_ref()) {
+                        env.insert(name.clone(), value.clone());
+                        exports.insert(name, value);
+                        continue;
+                    }
                 }
                 // Evaluate module-level let statements (for global variables)
                 if let Some(init) = &stmt.value {
@@ -834,8 +912,14 @@ pub(super) fn process_imports_and_assignments(
                 }
             }
             Node::Const(stmt) => {
+                let _exec_owner = enter_module_exec_owner(module_path);
                 crate::impl_duplicate_check::check_declared_integer_literal(stmt.ty.as_ref(), &stmt.value)
                     .map_err(CompileError::semantic)?;
+                if let Some(value) = initialized.get(&stmt.name, Some(&stmt.value)) {
+                    env.insert(stmt.name.clone(), value.clone());
+                    exports.insert(stmt.name.clone(), value);
+                    continue;
+                }
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
@@ -850,8 +934,14 @@ pub(super) fn process_imports_and_assignments(
                 record_owned_global(module_path, &stmt.name, &value);
             }
             Node::Static(stmt) => {
+                let _exec_owner = enter_module_exec_owner(module_path);
                 crate::impl_duplicate_check::check_declared_integer_literal(stmt.ty.as_ref(), &stmt.value)
                     .map_err(CompileError::semantic)?;
+                if let Some(value) = initialized.get(&stmt.name, Some(&stmt.value)) {
+                    env.insert(stmt.name.clone(), value.clone());
+                    exports.insert(stmt.name.clone(), value);
+                    continue;
+                }
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
@@ -872,7 +962,13 @@ pub(super) fn process_imports_and_assignments(
             }
             Node::Assignment(stmt) => {
                 // Evaluate module-level assignments
+                let _exec_owner = enter_module_exec_owner(module_path);
                 if let Expr::Identifier(name) = &stmt.target {
+                    if let Some(value) = initialized.get(name, Some(&stmt.value)) {
+                        env.insert(name.clone(), value.clone());
+                        exports.insert(name.clone(), value);
+                        continue;
+                    }
                     if stmt.op == simple_parser::ast::AssignOp::Assign {
                         if let Some(slot_ty) = crate::interpreter::global_declared_slot_type(env, name) {
                             crate::impl_duplicate_check::check_declared_integer_literal(Some(&slot_ty), &stmt.value)
@@ -902,7 +998,6 @@ pub(super) fn process_imports_and_assignments(
                     }
                 } else if strict {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
-                    let _exec_owner = enter_module_exec_owner(module_path);
                     crate::interpreter::exec_node(
                         item,
                         env,
@@ -937,6 +1032,12 @@ pub(super) fn process_imports_and_assignments(
                     impl_methods,
                 )?;
             }
+            Node::AopAdvice(advice) => {
+                if !in_entry_unit {
+                    let funcs = init_functions.view(local_functions);
+                    crate::interpreter::interpreter_call::aop_runtime::register_module_advice(advice, funcs)?;
+                }
+            }
             Node::ExportUseStmt(export_stmt) => {
                 init_classes_cache = None;
                 process_export_stmt(
@@ -963,33 +1064,129 @@ pub(super) fn process_imports_and_assignments(
             _ => {}
         }
     }
-    // Third step: resolve `type X = Y` aliases once imports are bound, so that
-    // `X.new()` / `X.static()` dispatch to the target type instead of seeing nil
-    // (bug type_alias_static_dispatch_unresolved_2026-08-04). Done after the
-    // loop because the target may be imported or declared after the alias.
+    // Third step: resolve `type X = Y`, `alias X = Y`, and `fn a = b` aliases once
+    // imports are bound, rejecting direct/mutual cycles and following chains.
+    let mut mod_type_alias_links: HashMap<String, String> = HashMap::new();
+    let mut mod_fn_alias_links: HashMap<String, String> = HashMap::new();
     for item in items.iter() {
-        if let Node::TypeAlias(t) = item {
-            let target = match &t.ty {
-                Type::Simple(name) => Some(name.as_str()),
-                Type::Generic { name, .. } => Some(name.as_str()),
-                _ => None,
-            };
-            let Some(target) = target else { continue };
-            let resolved = if local_classes.contains_key(target) || global_classes.contains_key(target) {
-                Some(Value::Constructor {
-                    class_name: target.to_string(),
-                })
-            } else if local_enums.contains_key(target) || global_enums.contains_key(target) {
-                Some(Value::EnumType {
-                    enum_name: target.to_string(),
-                })
-            } else {
-                None
-            };
-            if let Some(value) = resolved {
-                exports.insert(t.name.clone(), value.clone());
-                env.insert(t.name.clone(), value);
+        match item {
+            Node::TypeAlias(t) => {
+                if let Type::Simple(tgt) = &t.ty {
+                    mod_type_alias_links.insert(t.name.clone(), tgt.clone());
+                }
             }
+            Node::ClassAlias(ca) => {
+                if !ca.target.is_empty() {
+                    mod_type_alias_links.insert(ca.name.clone(), ca.target.clone());
+                }
+            }
+            Node::FunctionAlias(fa) => {
+                mod_fn_alias_links.insert(fa.name.clone(), fa.target.clone());
+            }
+            _ => {}
+        }
+    }
+    for (alias_name, target) in &mod_type_alias_links {
+        let mut cur = target.as_str();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(alias_name.as_str());
+        while let Some(next) = mod_type_alias_links.get(cur) {
+            if !seen.insert(cur) {
+                return Err(CompileError::semantic(format!("cyclic type alias `{alias_name}`")));
+            }
+            cur = next.as_str();
+        }
+    }
+    for (alias_name, target) in &mod_fn_alias_links {
+        let mut cur = target.as_str();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(alias_name.as_str());
+        while let Some(next) = mod_fn_alias_links.get(cur) {
+            if !seen.insert(cur) {
+                return Err(CompileError::semantic(format!("cyclic function alias `{alias_name}`")));
+            }
+            cur = next.as_str();
+        }
+    }
+    for item in items.iter() {
+        match item {
+            Node::TypeAlias(t) => {
+                let resolved_ty = crate::interpreter::resolve_declared_type_alias(&t.ty);
+                let target = match &resolved_ty {
+                    Type::Simple(name) => Some(name.as_str()),
+                    Type::Generic { name, .. } => Some(name.as_str()),
+                    _ => None,
+                };
+                let Some(target) = target else { continue };
+                let resolved = if local_classes.contains_key(target) || global_classes.contains_key(target) {
+                    Some(Value::Constructor {
+                        class_name: target.to_string(),
+                    })
+                } else if local_enums.contains_key(target) || global_enums.contains_key(target) {
+                    Some(Value::EnumType {
+                        enum_name: target.to_string(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(value) = resolved {
+                    exports.insert(t.name.clone(), value.clone());
+                    env.insert(t.name.clone(), value);
+                }
+            }
+            Node::ClassAlias(ca) => {
+                let raw_ty = ca
+                    .target_type
+                    .clone()
+                    .unwrap_or_else(|| Type::Simple(ca.target.clone()));
+                let resolved_ty = crate::interpreter::resolve_declared_type_alias(&raw_ty);
+                let target = match &resolved_ty {
+                    Type::Simple(name) => Some(name.as_str()),
+                    Type::Generic { name, .. } => Some(name.as_str()),
+                    _ => if !ca.target.is_empty() { Some(ca.target.as_str()) } else { None },
+                };
+                let Some(target) = target else { continue };
+                let resolved = if local_classes.contains_key(target) || global_classes.contains_key(target) {
+                    Some(Value::Constructor {
+                        class_name: target.to_string(),
+                    })
+                } else if local_enums.contains_key(target) || global_enums.contains_key(target) {
+                    Some(Value::EnumType {
+                        enum_name: target.to_string(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(value) = resolved {
+                    exports.insert(ca.name.clone(), value.clone());
+                    env.insert(ca.name.clone(), value);
+                }
+            }
+            Node::FunctionAlias(fa) => {
+                let mut terminal = fa.target.as_str();
+                while let Some(next) = mod_fn_alias_links.get(terminal) {
+                    terminal = next.as_str();
+                }
+                if let Some(target_fn) = local_functions
+                    .get(terminal)
+                    .or_else(|| global_functions.get(terminal))
+                    .cloned()
+                {
+                    local_functions.insert(fa.name.clone(), target_fn.clone());
+                    global_functions.insert(fa.name.clone(), target_fn.clone());
+                    let val = Value::Function {
+                        name: target_fn.name.clone(),
+                        def: target_fn,
+                        captured_env: Arc::new(Env::new()),
+                    };
+                    exports.insert(fa.name.clone(), val.clone());
+                    env.insert(fa.name.clone(), val);
+                } else if let Some(existing) = env.get(terminal).cloned() {
+                    exports.insert(fa.name.clone(), existing.clone());
+                    env.insert(fa.name.clone(), existing);
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1301,6 +1498,9 @@ fn process_use_stmt(
                         record_import_layer(module_path, source_owner.as_ref(), &view.table);
                     }
                     ImportTarget::Group(items) => {
+                        if let (Some(importer), Some(owner)) = (importing_owner(module_path), source_owner.as_ref()) {
+                            crate::interpreter::record_selective_import_source(importer, Arc::clone(owner));
+                        }
                         for item in items {
                             let (local_name, source_name, aliased) = match item {
                                 ImportTarget::Single(name) => (name, name, false),
@@ -1421,6 +1621,9 @@ fn process_export_stmt(
             match &export_stmt.target {
                 ImportTarget::Single(name) => {
                     if let Some(value) = source_exports.get(name) {
+                        if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                            crate::interpreter::record_extern_reexport(&importer, name, src, name);
+                        }
                         record_reexport_binding(module_path, name, source_owner.as_ref(), name, global_functions);
                         exports.insert(name.clone(), value.clone());
                         env.insert(name.clone(), value.clone());
@@ -1428,6 +1631,9 @@ fn process_export_stmt(
                 }
                 ImportTarget::Aliased { name, alias } => {
                     if let Some(value) = source_exports.get(name) {
+                        if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                            crate::interpreter::record_extern_reexport(&importer, alias, src, name);
+                        }
                         record_reexport_binding(module_path, alias, source_owner.as_ref(), name, global_functions);
                         exports.insert(alias.clone(), value.clone());
                         env.insert(alias.clone(), value.clone());
@@ -1435,16 +1641,25 @@ fn process_export_stmt(
                 }
                 ImportTarget::Glob => {
                     // Export everything from the source module, by reference.
+                    if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                        crate::interpreter::record_extern_reexport(&importer, "*", src, "*");
+                    }
                     exports.push_layer(Arc::clone(&source_exports.table));
                     record_import_layer(module_path, source_owner.as_ref(), &source_exports.table);
                     env.push_import_layer(source_exports.clone());
                 }
                 ImportTarget::Group(items) => {
                     // Export specific items
+                    if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                        crate::interpreter::record_selective_import_source(importer, Arc::clone(src));
+                    }
                     for item in items {
                         match item {
                             ImportTarget::Single(name) => {
                                 if let Some(value) = source_exports.get(name) {
+                                    if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                                        crate::interpreter::record_extern_reexport(&importer, name, src, name);
+                                    }
                                     record_reexport_binding(module_path, name, source_owner.as_ref(), name, global_functions);
                                     exports.insert(name.clone(), value.clone());
                                     env.insert(name.clone(), value.clone());
@@ -1452,6 +1667,9 @@ fn process_export_stmt(
                             }
                             ImportTarget::Aliased { name, alias } => {
                                 if let Some(value) = source_exports.get(name) {
+                                    if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                                        crate::interpreter::record_extern_reexport(&importer, alias, src, name);
+                                    }
                                     record_reexport_binding(module_path, alias, source_owner.as_ref(), name, global_functions);
                                     exports.insert(alias.clone(), value.clone());
                                     env.insert(alias.clone(), value.clone());

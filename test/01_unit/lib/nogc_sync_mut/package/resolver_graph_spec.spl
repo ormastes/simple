@@ -332,3 +332,174 @@ describe "Transitive Dependency Resolver and Graph-Lock (#784)":
         val mac_target = TargetSpec(os: "macos", arch: "aarch64")
         val mac_res = resolve_dependency_graph_for_target(root, catalog, target_tags, mac_target, None, ResolveOptions.defaults())
         expect(mac_res.is_success()).to_equal(false)
+
+
+describe "Plan A acceptance matrix: conflicts, deterministic ordering, prerelease, frozen replay (#784)":
+    it "collects and reports every violated constraint edge from the search":
+        step("construct parents whose constraints on one package are mutually unsatisfiable")
+        var catalog = RegistryCatalog.empty()
+        catalog.add_release(RegistryPackageRelease(
+            name: "c", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("x", _c("^2.0.0"))]
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "e", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false,
+            dependencies: [Dependency.registry("x", _c("=2.5.0"))]
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "x", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "x", version: _v("2.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false, dependencies: []
+        ))
+        val root = _root_manifest([
+            Dependency.registry("x", _c("*")),
+            Dependency.registry("c", _c("^1.0.0")),
+            Dependency.registry("e", _c("^1.0.0"))
+        ])
+        val res = resolve_dependency_graph(root, catalog, nil, ResolveOptions.defaults())
+        expect(res.is_success()).to_equal(false)
+        expect(res.conflicts.len()).to_equal(2)
+        expect(res.conflicts[0]).to_contain("Version conflict for 'x'")
+        expect(res.conflicts[0]).to_contain("'e@1.0.0'")
+        expect(res.conflicts[0]).to_contain("incompatible with already selected 2.0.0")
+        expect(res.conflicts[1]).to_contain("Version conflict for 'x'")
+        expect(res.conflicts[1]).to_contain("'c@1.0.0'")
+        expect(res.conflicts[1]).to_contain("incompatible with already selected 1.0.0")
+
+    it "breaks equal-version ties by ascending digest and replays identically across catalog orders":
+        step("publish two digests of lib@1.0.0 plus a lower stable release")
+        var cat_first = RegistryCatalog.empty()
+        cat_first.add_release(RegistryPackageRelease(
+            name: "lib", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+        cat_first.add_release(RegistryPackageRelease(
+            name: "lib", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false, dependencies: []
+        ))
+        cat_first.add_release(RegistryPackageRelease(
+            name: "lib", version: _v("0.9.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false, dependencies: []
+        ))
+        val root = _root_manifest([Dependency.registry("lib", _c("^1.0.0"))])
+        val first = resolve_dependency_graph(root, cat_first, nil, ResolveOptions.defaults())
+        expect(first.is_success()).to_equal(true)
+        expect(first.lockfile.unwrap().find_package("lib").unwrap().checksum).to_equal(_hash_a())
+        step("insert the same releases in reverse order and require identical lock bytes")
+        var cat_second = RegistryCatalog.empty()
+        cat_second.add_release(RegistryPackageRelease(
+            name: "lib", version: _v("0.9.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false, dependencies: []
+        ))
+        cat_second.add_release(RegistryPackageRelease(
+            name: "lib", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false, dependencies: []
+        ))
+        cat_second.add_release(RegistryPackageRelease(
+            name: "lib", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+        val second = resolve_dependency_graph(root, cat_second, None, ResolveOptions.defaults())
+        expect(second.is_success()).to_equal(true)
+        expect(lockfile_to_string(first.lockfile.unwrap())).to_equal(lockfile_to_string(second.lockfile.unwrap()))
+
+    it "applies allow_prerelease transitively and keeps strict resolution on stable releases":
+        step("offer only prereleases above the last stable release")
+        var catalog = RegistryCatalog.empty()
+        catalog.add_release(RegistryPackageRelease(
+            name: "pre", version: _v("1.0.0-rc.1"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false, dependencies: []
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "pre", version: _v("1.0.0-rc.2"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false, dependencies: []
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "pre", version: _v("0.9.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+        val root = _root_manifest([Dependency.registry("pre", _c("*"))])
+        val strict = resolve_dependency_graph(root, catalog, nil, ResolveOptions.defaults())
+        expect(strict.is_success()).to_equal(true)
+        expect(strict.lockfile.unwrap().find_package("pre").unwrap().version.to_string()).to_equal("0.9.0")
+        val preview_opts = ResolveOptions(include_dev: false, allow_prerelease: true, allow_yanked: false, max_steps: 2048)
+        val preview = resolve_dependency_graph(root, catalog, nil, preview_opts)
+        expect(preview.is_success()).to_equal(true)
+        expect(preview.lockfile.unwrap().find_package("pre").unwrap().version.to_string()).to_equal("1.0.0-rc.2")
+
+    it "replays frozen locks and refuses catalog checksum drift or yanked releases":
+        step("solve a two-node graph and replay it frozen")
+        var catalog = RegistryCatalog.empty()
+        catalog.add_release(RegistryPackageRelease(
+            name: "web", version: _v("1.2.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("tls", _c("^2.0.0"))]
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "tls", version: _v("2.1.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false, dependencies: []
+        ))
+        val root = _root_manifest([Dependency.registry("web", _c("^1.0.0"))])
+        val solved = resolve_dependency_graph(root, catalog, nil, ResolveOptions.defaults())
+        expect(solved.is_success()).to_equal(true)
+        val lock = solved.lockfile.unwrap()
+        expect(resolve_frozen_lockfile(root, catalog, lock, false, false).is_success()).to_equal(true)
+        step("drift the catalog checksum and require frozen refusal")
+        var drift_cat = RegistryCatalog.empty()
+        drift_cat.add_release(RegistryPackageRelease(
+            name: "web", version: _v("1.2.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("tls", _c("^2.0.0"))]
+        ))
+        drift_cat.add_release(RegistryPackageRelease(
+            name: "tls", version: _v("2.1.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+        val drifted = resolve_frozen_lockfile(root, drift_cat, lock, false, false)
+        expect(drifted.is_success()).to_equal(false)
+        expect(drifted.conflicts[0]).to_contain("checksum")
+        step("yank the catalog release and require frozen refusal")
+        var yanked_cat = RegistryCatalog.empty()
+        yanked_cat.add_release(RegistryPackageRelease(
+            name: "web", version: _v("1.2.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("tls", _c("^2.0.0"))]
+        ))
+        yanked_cat.add_release(RegistryPackageRelease(
+            name: "tls", version: _v("2.1.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: true, dependencies: []
+        ))
+        val yanked = resolve_frozen_lockfile(root, yanked_cat, lock, false, false)
+        expect(yanked.is_success()).to_equal(false)
+        expect(yanked.conflicts[0]).to_contain("yanked")
+
+    it "refuses un-lockable descriptors and yanked-only catalogs with diagnostics":
+        step("offer a release with an invalid checksum")
+        var bad_cat = RegistryCatalog.empty()
+        bad_cat.add_release(RegistryPackageRelease(
+            name: "badpkg", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: "sha256:not-a-valid-hex-digest", yanked: false, dependencies: []
+        ))
+        val bad_res = resolve_dependency_graph(
+            _root_manifest([Dependency.registry("badpkg", _c("^1.0.0"))]),
+            bad_cat, nil, ResolveOptions.defaults()
+        )
+        expect(bad_res.is_success()).to_equal(false)
+        expect(bad_res.conflicts[0]).to_contain("Un-lockable")
+        step("offer only a yanked release")
+        var yanked_cat = RegistryCatalog.empty()
+        yanked_cat.add_release(RegistryPackageRelease(
+            name: "gone", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: true, dependencies: []
+        ))
+        val yanked_res = resolve_dependency_graph(
+            _root_manifest([Dependency.registry("gone", _c("*"))]),
+            yanked_cat, nil, ResolveOptions.defaults()
+        )
+        expect(yanked_res.is_success()).to_equal(false)
+        expect(yanked_res.conflicts[0]).to_contain("yanked")

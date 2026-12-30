@@ -1,0 +1,407 @@
+# Regression spec for MirLowering class conversion, read-only site-J entry-param
+# M6 container-clone elision, and MirToLlvm pure-reader fn helpers.
+
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{
+    HirModule, HirFunction, HirParam, HirStruct, HirField, HirBlock,
+    HirStmt, HirStmtKind, HirExpr, HirExprKind, HirCallArg, HirMatchArm,
+    HirPattern, HirPatternKind
+}
+use compiler.hir.hir_types.{SymbolTable, SymbolId, SymbolKind, HirType, HirTypeKind, MethodResolution}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue}
+use compiler.mir._MirLowering.returned_struct_free_v1.{rsf_param_is_container_read_only_v1}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+extern fn rt_file_read_text(path: text) -> text?
+
+val RO_VS_MUT_ENTRY_PROGRAM = """
+var g_names: [text] = []
+
+struct Holder:
+    items: [i64]
+    tags: Dict<text, i64>
+
+struct Snap:
+    names: [text]
+    families: [text]
+    count: i64
+
+struct Mod:
+    items: [i64]
+    aliases: Dict<text, i64>
+
+struct ModBox:
+    aliases: Dict<text, i64>
+
+fn read_items(h: Holder) -> i64:
+    h.items.len() + h.tags.len()
+
+fn mut_items(h: Holder) -> i64:
+    h.items.push(9)
+    h.items.len()
+
+fn index_items(h: Holder) -> i64:
+    h.items[0] = 42
+    h.items.len()
+
+fn replace_items(h: Holder, other: [i64]) -> i64:
+    h.items = other
+    h.items.len()
+
+fn touch_count(n: i64) -> i64:
+    n + 1
+
+fn restore_globals(snap: Snap) -> i64:
+    g_names = snap.names
+    touch_count(snap.count)
+
+fn rebuild_mod(m: Mod) -> Mod:
+    Mod(items: m.items, aliases: m.aliases)
+
+struct NestedTextHolder:
+    items: [i64]
+    rows: [[text]]
+
+fn mut_nested_text(h: NestedTextHolder) -> i64:
+    h.items.push(5)
+    h.items.len()
+
+fn branch_names(snap: Snap, k: i64) -> [text]:
+    if k == 0:
+        snap.names
+    elif k == 1:
+        snap.families
+    else:
+        []
+
+fn wrap_mod(m: Mod) -> ModBox:
+    val a = m.aliases
+    ModBox(aliases: a)
+"""
+
+fn _s() -> Span:
+    Span.empty()
+
+fn _ty_i64() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: _s())
+
+fn _ty_str() -> HirType:
+    HirType(kind: HirTypeKind.Str, span: _s())
+
+fn _ty_unit() -> HirType:
+    HirType(kind: HirTypeKind.Unit, span: _s())
+
+fn _ty_arr_i64() -> HirType:
+    HirType(kind: HirTypeKind.Array(_ty_i64(), None), span: _s())
+
+fn _ty_arr_arr_i64() -> HirType:
+    HirType(kind: HirTypeKind.Array(_ty_arr_i64(), None), span: _s())
+
+fn _ty_dict_str_arr() -> HirType:
+    HirType(kind: HirTypeKind.Dict(_ty_str(), _ty_arr_i64()), span: _s())
+
+fn _expr(kind: HirExprKind, ty: HirType) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: ty, span: _s())
+
+fn _count_call_name(mir_fn_blocks, callee_name: text) -> i64:
+    var count = 0
+    for blk in mir_fn_blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == callee_name:
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+describe "MirLowering class ownership and read-only site-J container elision":
+    it "declares MirLowering as class and keeps MirToLlvm read helpers as fn":
+        val types_src = rt_file_read_text("src/compiler/50.mir/mir_lowering_types.spl") ?? ""
+        val class_def_src = rt_file_read_text("src/compiler/70.backend/backend/_MirToLlvm/class_def.spl") ?? ""
+        val codegen_src = rt_file_read_text("src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl") ?? ""
+        expect(types_src.contains("class MirLowering:")).to_equal(true)
+        expect(types_src.contains("struct MirLowering:")).to_equal(false)
+        expect(class_def_src.contains("fn llvm_pointer_element_type(")).to_equal(true)
+        expect(class_def_src.contains("fn llvm_type_text(")).to_equal(true)
+        expect(codegen_src.contains("fn get_operand_type(")).to_equal(true)
+        expect(codegen_src.contains("fn get_operand_unsigned(")).to_equal(true)
+
+    it "elides M6 container clones on read-only entry struct params and rejects all mutation/escape bypasses":
+        var syms = SymbolTable.new()
+        val holder_sym = syms.define("Holder", SymbolKind.Struct, None, _s(), true, true, None)
+        val holder_ty = HirType(kind: HirTypeKind.Named(holder_sym, []), span: _s())
+        val sub_sym = syms.define("Sub", SymbolKind.Struct, None, _s(), true, true, None)
+        val sub_ty = HirType(kind: HirTypeKind.Named(sub_sym, []), span: _s())
+        val helper_sym = syms.define("Helper", SymbolKind.Struct, None, _s(), true, true, None)
+        val helper_ty = HirType(kind: HirTypeKind.Named(helper_sym, []), span: _s())
+        val p_ro_sym = syms.define("h", SymbolKind.Parameter, Some(holder_ty), _s(), false, false, None)
+        val p_mut_sym = syms.define("h2", SymbolKind.Parameter, Some(holder_ty), _s(), false, false, None)
+
+        # 1. Pure read-only builtin container method -> true
+        val field_items_ro = _expr(
+            HirExprKind.Field(_expr(HirExprKind.Var(p_ro_sym), holder_ty), "items", None),
+            _ty_arr_i64()
+        )
+        val ro_len_call = _expr(
+            HirExprKind.MethodCall(field_items_ro, "len", [], MethodResolution.Unresolved),
+            _ty_i64()
+        )
+        val ro_body = HirBlock(stmts: [], has: true, value: ro_len_call, span: _s())
+        expect(rsf_param_is_container_read_only_v1(ro_body, p_ro_sym.id, syms)).to_equal(true)
+
+        # 2. Direct container mutation p.items.push(7) -> false
+        val field_items_mut = _expr(
+            HirExprKind.Field(_expr(HirExprKind.Var(p_mut_sym), holder_ty), "items", None),
+            _ty_arr_i64()
+        )
+        val push_call = _expr(
+            HirExprKind.MethodCall(
+                field_items_mut,
+                "push",
+                [HirCallArg(name: None, value: _expr(HirExprKind.IntLit(7, None), _ty_i64()), span: _s())],
+                MethodResolution.Unresolved
+            ),
+            _ty_unit()
+        )
+        val mut_body = HirBlock(
+            stmts: [HirStmt(kind: HirStmtKind.Expr(push_call), span: _s())],
+            has: false,
+            value: _expr(HirExprKind.UnitLit, _ty_unit()),
+            span: _s()
+        )
+        expect(rsf_param_is_container_read_only_v1(mut_body, p_mut_sym.id, syms)).to_equal(false)
+
+        # 3. Direct tail return of container field -> false
+        val ret_escape_body = HirBlock(stmts: [], has: true, value: field_items_ro, span: _s())
+        expect(rsf_param_is_container_read_only_v1(ret_escape_body, p_ro_sym.id, syms)).to_equal(false)
+
+        # 4. Nested for-loop mutation (`for mat in p.cube: for row in mat: row.push(1)`) -> false
+        val field_cube = _expr(
+            HirExprKind.Field(_expr(HirExprKind.Var(p_ro_sym), holder_ty), "cube", None),
+            _ty_arr_arr_i64()
+        )
+        val mat_sym = syms.define("mat", SymbolKind.Variable, Some(_ty_arr_arr_i64()), _s(), false, false, None)
+        val row_sym = syms.define("row", SymbolKind.Variable, Some(_ty_arr_i64()), _s(), false, false, None)
+        val inner_for_body = HirBlock(
+            stmts: [
+                HirStmt(
+                    kind: HirStmtKind.Expr(_expr(
+                        HirExprKind.MethodCall(
+                            _expr(HirExprKind.Var(row_sym), _ty_arr_i64()),
+                            "push",
+                            [HirCallArg(name: None, value: _expr(HirExprKind.IntLit(1, None), _ty_i64()), span: _s())],
+                            MethodResolution.Unresolved
+                        ),
+                        _ty_unit()
+                    )),
+                    span: _s()
+                )
+            ],
+            has: false,
+            value: _expr(HirExprKind.UnitLit, _ty_unit()),
+            span: _s()
+        )
+        val inner_for = _expr(HirExprKind.For(row_sym, _expr(HirExprKind.Var(mat_sym), _ty_arr_arr_i64()), inner_for_body, None), _ty_unit())
+        val outer_for_body = HirBlock(
+            stmts: [HirStmt(kind: HirStmtKind.Expr(inner_for), span: _s())],
+            has: false,
+            value: _expr(HirExprKind.UnitLit, _ty_unit()),
+            span: _s()
+        )
+        val outer_for = _expr(HirExprKind.For(mat_sym, field_cube, outer_for_body, None), _ty_unit())
+        val nested_for_root = HirBlock(
+            stmts: [HirStmt(kind: HirStmtKind.Expr(outer_for), span: _s())],
+            has: false,
+            value: _expr(HirExprKind.UnitLit, _ty_unit()),
+            span: _s()
+        )
+        expect(rsf_param_is_container_read_only_v1(nested_for_root, p_ro_sym.id, syms)).to_equal(false)
+
+        # 5. MatchCase / `if val bucket = p.buckets.get(k): bucket.push(1)` -> false
+        val field_buckets = _expr(
+            HirExprKind.Field(_expr(HirExprKind.Var(p_ro_sym), holder_ty), "buckets", None),
+            _ty_dict_str_arr()
+        )
+        val get_call = _expr(
+            HirExprKind.MethodCall(
+                field_buckets,
+                "get",
+                [HirCallArg(name: None, value: _expr(HirExprKind.StringLit("k", None), _ty_str()), span: _s())],
+                MethodResolution.Unresolved
+            ),
+            HirType(kind: HirTypeKind.Optional(_ty_arr_i64()), span: _s())
+        )
+        val bucket_sym = syms.define("bucket", SymbolKind.Variable, Some(_ty_arr_i64()), _s(), false, false, None)
+        val arm_body = HirBlock(
+            stmts: [
+                HirStmt(
+                    kind: HirStmtKind.Expr(_expr(
+                        HirExprKind.MethodCall(
+                            _expr(HirExprKind.Var(bucket_sym), _ty_arr_i64()),
+                            "push",
+                            [HirCallArg(name: None, value: _expr(HirExprKind.IntLit(1, None), _ty_i64()), span: _s())],
+                            MethodResolution.Unresolved
+                        ),
+                        _ty_unit()
+                    )),
+                    span: _s()
+                )
+            ],
+            has: false,
+            value: _expr(HirExprKind.UnitLit, _ty_unit()),
+            span: _s()
+        )
+        val match_expr = _expr(
+            HirExprKind.MatchCase(
+                get_call,
+                [HirMatchArm(
+                    pattern: HirPattern(kind: HirPatternKind.Binding(bucket_sym, false), type_: _ty_arr_i64(), span: _s()),
+                    guard: None,
+                    body: arm_body,
+                    span: _s()
+                )]
+            ),
+            _ty_unit()
+        )
+        val match_body = HirBlock(
+            stmts: [HirStmt(kind: HirStmtKind.Expr(match_expr), span: _s())],
+            has: false,
+            value: _expr(HirExprKind.UnitLit, _ty_unit()),
+            span: _s()
+        )
+        expect(rsf_param_is_container_read_only_v1(match_body, p_ro_sym.id, syms)).to_equal(false)
+
+        # 6. StaticCall `Helper.mutate(p.items)` -> false
+        val static_call_expr = _expr(
+            HirExprKind.StaticCall(
+                helper_ty,
+                "mutate",
+                [HirCallArg(name: None, value: field_items_ro, span: _s())],
+                MethodResolution.Unresolved
+            ),
+            _ty_unit()
+        )
+        val static_call_body = HirBlock(
+            stmts: [HirStmt(kind: HirStmtKind.Expr(static_call_expr), span: _s())],
+            has: false,
+            value: _expr(HirExprKind.UnitLit, _ty_unit()),
+            span: _s()
+        )
+        expect(rsf_param_is_container_read_only_v1(static_call_body, p_ro_sym.id, syms)).to_equal(false)
+
+        # 7. User struct `me get()` spoofing (`p.sub.get(0)`) -> false (receiver is Named struct, not Array/Dict/Str)
+        val field_sub = _expr(
+            HirExprKind.Field(_expr(HirExprKind.Var(p_ro_sym), holder_ty), "sub", None),
+            sub_ty
+        )
+        val spoof_get_call = _expr(
+            HirExprKind.MethodCall(
+                field_sub,
+                "get",
+                [HirCallArg(name: None, value: _expr(HirExprKind.IntLit(0, None), _ty_i64()), span: _s())],
+                MethodResolution.Unresolved
+            ),
+            _ty_i64()
+        )
+        val spoof_body = HirBlock(stmts: [], has: true, value: spoof_get_call, span: _s())
+        expect(rsf_param_is_container_read_only_v1(spoof_body, p_ro_sym.id, syms)).to_equal(false)
+
+    it "lowers read-only Holder param without entry container clones while preserving them on mutating Holder param":
+        val ast = parse_full_frontend(RO_VS_MUT_ENTRY_PROGRAM, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: RO_VS_MUT_ENTRY_PROGRAM, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hl = hirlowering_for_module("app.main", surfaces)
+        val hir = hl.lower_module(ast)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var lowering = MirLowering.new(hir.symbols)
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        lowering.prescan_module_struct_names(providers, "app.main")
+        val mir_mod = lowering.lower_module(hir)
+        var ro_array_clones = -1
+        var ro_container_frees = -1
+        var ro_struct_frees = -1
+        var mut_array_clones = -1
+        var mut_exit_array_frees = -1
+        var mut_dict_frees = -1
+        var idx_exit_array_frees = -1
+        var idx_dict_frees = -1
+        var replace_exit_array_frees = -1
+        var replace_dict_frees = -1
+        var restore_exit_array_frees = -1
+        var restore_array_clones = -1
+        var restore_struct_frees = -1
+        var rebuild_exit_array_frees = -1
+        var rebuild_dict_frees = -1
+        var wrap_exit_array_frees = -1
+        var wrap_dict_frees = -1
+        var branch_exit_array_frees = -1
+        var nested_text_deep_frees = -1
+        var nested_text_shallow_frees = -1
+        for mfn in mir_mod.functions.values():
+            val dict_key_temps = _count_call_name(mfn.blocks, "rt_dict_keys")
+            val exit_af = _count_call_name(mfn.blocks, "rt_array_free") + _count_call_name(mfn.blocks, "rt_array_free_deep") - dict_key_temps
+            val df = _count_call_name(mfn.blocks, "rt_dict_clear") + _count_call_name(mfn.blocks, "rt_dict_free_deep")
+            if mfn.name == "read_items" or mfn.name.ends_with(".read_items") or mfn.name.ends_with("::read_items"):
+                ro_array_clones = _count_call_name(mfn.blocks, "rt_array_new") + _count_call_name(mfn.blocks, "rt_dict_new")
+                ro_container_frees = exit_af + df
+                ro_struct_frees = _count_call_name(mfn.blocks, "rt_free")
+            elif mfn.name == "mut_items" or mfn.name.ends_with(".mut_items") or mfn.name.ends_with("::mut_items"):
+                mut_array_clones = _count_call_name(mfn.blocks, "rt_array_new") + _count_call_name(mfn.blocks, "rt_dict_new")
+                mut_exit_array_frees = exit_af
+                mut_dict_frees = df
+            elif mfn.name == "index_items" or mfn.name.ends_with(".index_items") or mfn.name.ends_with("::index_items"):
+                idx_exit_array_frees = exit_af
+                idx_dict_frees = df
+            elif mfn.name == "replace_items" or mfn.name.ends_with(".replace_items") or mfn.name.ends_with("::replace_items"):
+                replace_exit_array_frees = exit_af
+                replace_dict_frees = df
+            elif mfn.name == "restore_globals" or mfn.name.ends_with(".restore_globals") or mfn.name.ends_with("::restore_globals"):
+                restore_exit_array_frees = exit_af
+                restore_array_clones = _count_call_name(mfn.blocks, "rt_array_new")
+                restore_struct_frees = _count_call_name(mfn.blocks, "rt_free")
+            elif mfn.name == "rebuild_mod" or mfn.name.ends_with(".rebuild_mod") or mfn.name.ends_with("::rebuild_mod"):
+                rebuild_exit_array_frees = exit_af
+                rebuild_dict_frees = df
+            elif mfn.name == "wrap_mod" or mfn.name.ends_with(".wrap_mod") or mfn.name.ends_with("::wrap_mod"):
+                wrap_exit_array_frees = exit_af
+                wrap_dict_frees = df
+            elif mfn.name == "branch_names" or mfn.name.ends_with(".branch_names") or mfn.name.ends_with("::branch_names"):
+                branch_exit_array_frees = exit_af
+            elif mfn.name == "mut_nested_text" or mfn.name.ends_with(".mut_nested_text") or mfn.name.ends_with("::mut_nested_text"):
+                nested_text_deep_frees = _count_call_name(mfn.blocks, "rt_array_free_deep")
+                nested_text_shallow_frees = _count_call_name(mfn.blocks, "rt_array_free")
+        expect(ro_array_clones).to_equal(0)
+        expect(ro_container_frees).to_equal(0)
+        expect(ro_struct_frees > 0).to_equal(true)
+        expect(mut_array_clones > 0).to_equal(true)
+        expect(mut_exit_array_frees > 0).to_equal(true)
+        expect(mut_dict_frees > 0).to_equal(true)
+        expect(idx_exit_array_frees > 0).to_equal(true)
+        expect(idx_dict_frees > 0).to_equal(true)
+        expect(replace_exit_array_frees).to_equal(0)
+        expect(replace_dict_frees).to_equal(0)
+        expect(restore_exit_array_frees).to_equal(0)
+        expect(restore_array_clones > 0).to_equal(true)
+        expect(restore_struct_frees > 0).to_equal(true)
+        expect(rebuild_exit_array_frees).to_equal(0)
+        expect(rebuild_dict_frees).to_equal(0)
+        expect(wrap_exit_array_frees).to_equal(0)
+        expect(wrap_dict_frees).to_equal(0)
+        expect(branch_exit_array_frees).to_equal(0)
+        expect(nested_text_deep_frees).to_equal(0)
+        expect(nested_text_shallow_frees > 0).to_equal(true)

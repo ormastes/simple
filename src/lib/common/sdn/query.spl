@@ -1,7 +1,7 @@
 # Pure native SDN query & structured inspection engine.
 # Zero filesystem I/O: operates strictly over source text and caller scope.
 
-use std.common.sdn.parser.{parse}
+use std.common.sdn.parser.{parse_untrusted}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 
@@ -57,13 +57,70 @@ fn _scalar_text(v: SdnValue) -> text:
         case SdnValue.String(s): s
         case _: sdn_encode_canonical(v)
 
+fn _json_hex_digit(n: i64) -> text:
+    val d = n & 0xF
+    if d < 10:
+        d.to_text()
+    elif d == 10:
+        "a"
+    elif d == 11:
+        "b"
+    elif d == 12:
+        "c"
+    elif d == 13:
+        "d"
+    elif d == 14:
+        "e"
+    else:
+        "f"
+
 fn _json_esc(s: text) -> text:
-    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "").replace("\t", " ")
+    val n = s.byte_len()
+    var parts: [text] = []
+    var run_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i) & 0xFF
+        var esc = ""
+        if b == 92:
+            esc = "\\\\"
+        elif b == 34:
+            esc = "\\\""
+        elif b == 10:
+            esc = "\\n"
+        elif b == 13:
+            esc = "\\r"
+        elif b == 9:
+            esc = "\\t"
+        elif b == 8:
+            esc = "\\b"
+        elif b == 12:
+            esc = "\\f"
+        elif b < 32:
+            esc = "\\u00" + _json_hex_digit((b >> 4) & 0xF) + _json_hex_digit(b & 0xF)
+        if esc != "":
+            if i > run_start:
+                parts.push(s.substring(run_start, i))
+            parts.push(esc)
+            run_start = i + 1
+        i = i + 1
+    if run_start == 0:
+        return s
+    if n > run_start:
+        parts.push(s.substring(run_start, n))
+    parts.join("")
 
 fn _json_str(s: text) -> text:
     "\"" + _json_esc(s) + "\""
 
+val _SDN_QUERY_MAX_JSON_DEPTH: i64 = 64
+
 fn _sdn_to_json_text(v: SdnValue) -> text:
+    _sdn_to_json_text_depth(v, 0)
+
+fn _sdn_to_json_text_depth(v: SdnValue, depth: i64) -> text:
+    if depth > _SDN_QUERY_MAX_JSON_DEPTH:
+        return "null"
     match v:
         case SdnValue.Null: "null"
         case SdnValue.Bool(b): if b: "true" else: "false"
@@ -73,12 +130,12 @@ fn _sdn_to_json_text(v: SdnValue) -> text:
         case SdnValue.Array(items):
             var parts: [text] = []
             for item in items:
-                parts.push(_sdn_to_json_text(item))
+                parts.push(_sdn_to_json_text_depth(item, depth + 1))
             "[" + parts.join(",") + "]"
         case SdnValue.Dict(d):
             var parts: [text] = []
             for k in d.keys():
-                parts.push(_json_str(k) + ":" + _sdn_to_json_text(d[k]))
+                parts.push(_json_str(k) + ":" + _sdn_to_json_text_depth(d[k], depth + 1))
             "{" + parts.join(",") + "}"
         case SdnValue.Table(headers, rows):
             var row_objs: [text] = []
@@ -86,17 +143,16 @@ fn _sdn_to_json_text(v: SdnValue) -> text:
                 var fields: [text] = []
                 var c = 0
                 while c < headers.len() and c < row.len():
-                    fields.push(_json_str(headers[c]) + ":" + _sdn_to_json_text(row[c]))
+                    fields.push(_json_str(headers[c]) + ":" + _sdn_to_json_text_depth(row[c], depth + 1))
                     c = c + 1
                 row_objs.push("{" + fields.join(",") + "}")
             "[" + row_objs.join(",") + "]"
 
 fn _has_binary_probe(source: text) -> bool:
-    val n = if source.byte_len() > 256: 256 else: source.byte_len()
+    val n = source.byte_len()
     var i = 0
     while i < n:
-        val b = source.byte_at(i)
-        if b == 0:
+        if source.byte_at(i) == 0:
             return true
         i = i + 1
     false
@@ -104,7 +160,7 @@ fn _has_binary_probe(source: text) -> bool:
 fn _parse_sdn_checked(source: text, op: text, path: text, snap: text) -> Result<SdnValue, FileInspectResult>:
     if _has_binary_probe(source):
         return Err(_err_result("corrupt", "sdn.corrupt_binary", op, path, snap, "binary NUL byte detected in SDN input"))
-    match parse(source):
+    match parse_untrusted(source):
         case Err(reason):
             Err(_err_result("corrupt", "sdn.corrupt", op, path, snap, "parse error: " + reason))
         case Ok(v):
@@ -219,23 +275,23 @@ fn _parse_jq_segments(jq_path: text) -> Result<[text], text>:
     var i: i64 = 0
     val n = p.byte_len()
     while i < n:
-        val ch = p.slice(i, i + 1)
-        if ch == ".":
+        val b = p.byte_at(i)
+        if b == 46:
             i = i + 1
             continue
-        if ch == "\"":
+        if b == 34:
             i = i + 1
             val start = i
-            while i < n and p.slice(i, i + 1) != "\"":
+            while i < n and p.byte_at(i) != 34:
                 i = i + 1
             if i >= n:
                 return Err("unterminated_quoted_key")
             segs.push(p.slice(start, i))
             i = i + 1
-        elif ch == "[":
+        elif b == 91:
             i = i + 1
             val start = i
-            while i < n and p.slice(i, i + 1) != "]":
+            while i < n and p.byte_at(i) != 93:
                 i = i + 1
             if i >= n:
                 return Err("unterminated_index")
@@ -246,7 +302,7 @@ fn _parse_jq_segments(jq_path: text) -> Result<[text], text>:
             i = i + 1
         else:
             val start = i
-            while i < n and p.slice(i, i + 1) != "." and p.slice(i, i + 1) != "[":
+            while i < n and p.byte_at(i) != 46 and p.byte_at(i) != 91:
                 i = i + 1
             val seg = p.slice(start, i)
             if seg != "":
@@ -254,15 +310,21 @@ fn _parse_jq_segments(jq_path: text) -> Result<[text], text>:
     Ok(segs)
 
 fn _parse_digits(s: text) -> i64:
-    if s.byte_len() == 0:
+    val n = s.byte_len()
+    if n == 0:
         return -1
-    var i = 0
-    while i < s.byte_len():
-        val ch = s.slice(i, i + 1)
-        if ch < "0" or ch > "9":
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
             return -1
+        val d = b - 48
+        if acc > 922337203685477580 or (acc == 922337203685477580 and d > 7):
+            return -1
+        acc = acc * 10 + d
         i = i + 1
-    int(s)
+    acc
 
 pub fn sdn_query_get(source: text, path: text, jq_path: text) -> FileInspectResult:
     val snap = sdn_compute_snapshot_token(source)
@@ -474,17 +536,23 @@ pub fn file_inspect_render(res: FileInspectResult, format: text) -> text:
 
     if fmt == "sdn":
         var lines: [text] = []
-        lines.push("status: " + res.status)
-        lines.push("kind: " + res.kind)
-        lines.push("operation: " + res.operation)
-        lines.push("snapshot: " + res.snapshot)
+        lines.push("status: " + _json_str(res.status))
+        lines.push("kind: " + _json_str(res.kind))
+        lines.push("operation: " + _json_str(res.operation))
+        lines.push("snapshot: " + _json_str(res.snapshot))
         lines.push("returned: " + res.returned.to_text())
         if res.diagnostic != "":
-            lines.push("diagnostic: " + res.diagnostic)
+            lines.push("diagnostic: " + _json_str(res.diagnostic))
         if res.columns.len() > 0:
-            lines.push("result |" + res.columns.join(", ") + "|")
+            var cols: [text] = []
+            for c in res.columns:
+                cols.push(_json_str(c))
+            lines.push("result |" + cols.join(", ") + "|")
             for r in res.rows:
-                lines.push("    " + r.join(", "))
+                var cells: [text] = []
+                for cell in r:
+                    cells.push(_json_str(cell))
+                lines.push("    " + cells.join(", "))
         return lines.join("\n")
 
     # Default: table

@@ -8,7 +8,7 @@
 # - Architecture-specific test helpers
 
 use std.qemu.mod.{QemuArch, QemuConfig, QemuInstance, ExitCodeResult, interpret_exit_code}
-use std.nogc_sync_mut.io.process_ops.{shell, ProcessResult}
+use std.nogc_sync_mut.io.process_ops.{process_run_direct}
 
 
 # ===========================================================================
@@ -38,7 +38,8 @@ impl BootTestConfig:
     me expect_output(pattern: text):
         self.expected_output = pattern
     me set_timeout(ms: i64):
-        self.timeout_ms = ms
+        if ms > 0:
+            self.timeout_ms = ms
     me set_machine(machine_type: text):
         self.machine = Some(machine_type)
     me add_args(args: [text]):
@@ -122,11 +123,8 @@ impl BootTestRunner:
         )
 
         # Override machine if specified
-        match cfg.machine:
-            Some(machine):
-                qemu_config.machine = machine
-            nil:
-                pass
+        if val machine = cfg.machine:
+            qemu_config.machine = machine
 
         # Set timeout
         qemu_config.timeout_ms = cfg.timeout_ms
@@ -138,15 +136,10 @@ impl BootTestRunner:
 
         # Start QEMU
         val start_result = QemuInstance.start(qemu_config)
-        var instance = match start_result.ok:
-            Some(value):
+        var instance = match start_result:
+            Ok(value):
                 value
-            nil:
-                val err_msg = match start_result.err:
-                    Some(err):
-                        err
-                    nil:
-                        "unknown error"
+            Err(err_msg):
                 return BootTestResult.failure(
                     "Failed to start QEMU: {err_msg}",
                     "",
@@ -168,14 +161,10 @@ impl BootTestRunner:
         self.cleanup_output_file()
 
         # Check result
-        if not wait_result.is_ok():
-            # Timeout
-            return BootTestResult.timeout(output, cfg.timeout_ms)
-
-        val exit_code = match wait_result.ok:
-            Some(value):
+        val exit_code = match wait_result:
+            Ok(value):
                 value
-            nil:
+            Err(_):
                 return BootTestResult.timeout(output, cfg.timeout_ms)
 
         # Interpret exit code
@@ -197,13 +186,16 @@ impl BootTestRunner:
         # Success
         BootTestResult.success(output, duration)
     fn read_output_file() -> text:
-        val read_result = shell("cat {self.output_file} 2>/dev/null")
-        if read_result.exit_code == 0:
-            read_result.stdout
+        if self.output_file.len() == 0:
+            return ""
+        val (stdout, _stderr, exit_code) = process_run_direct("cat", [self.output_file])
+        if exit_code == 0:
+            stdout
         else:
             ""
     fn cleanup_output_file():
-        shell("rm -f {self.output_file} 2>/dev/null")
+        if self.output_file.len() > 0:
+            process_run_direct("rm", ["-f", self.output_file])
 # ===========================================================================
 # Convenience API
 # ===========================================================================
@@ -276,10 +268,9 @@ fn run_riscv64_boot_test(kernel: text, expected_uart: text) -> BootTestResult:
 
 # Get current timestamp in milliseconds
 fn get_timestamp_ms() -> i64:
-    # Use shell to get nanosecond timestamp and convert to ms
-    val result = shell("date +%s%3N")
-    if result.exit_code == 0:
-        parse_i64(result.stdout.trim())
+    val (stdout, _stderr, exit_code) = process_run_direct("date", ["+%s%3N"])
+    if exit_code == 0:
+        parse_i64(stdout.trim())
     else:
         0
 
@@ -292,9 +283,15 @@ fn parse_i64(s: text) -> i64:
         negative = true
         chars = chars[1:]
 
+    val limit_div: i64 = 922337203685477580
     for c in chars:
         if c >= '0' and c <= '9':
-            result = result * 10 + (c as i64 - 48)
+            val digit = (c as i64) - 48
+            if result > limit_div or (result == limit_div and digit > 7):
+                if negative:
+                    return -9223372036854775807 - 1
+                return 9223372036854775807
+            result = result * 10 + digit
         else:
             break
 
@@ -306,11 +303,10 @@ fn parse_i64(s: text) -> i64:
 
 fn is_qemu_available() -> bool:
     """Check if QEMU is installed and available on the system."""
-    # Try to run qemu-system-x86_64 --version
-    val result = shell("which qemu-system-x86_64 > /dev/null 2>&1")
-    result.exit_code == 0
+    val (_out, _err, exit_code) = process_run_direct("which", ["qemu-system-x86_64"])
+    exit_code == 0
 
 fn is_gdb_available() -> bool:
     """Check if GDB is installed and available on the system."""
-    val result = shell("which gdb > /dev/null 2>&1")
-    result.exit_code == 0
+    val (_out, _err, exit_code) = process_run_direct("which", ["gdb"])
+    exit_code == 0

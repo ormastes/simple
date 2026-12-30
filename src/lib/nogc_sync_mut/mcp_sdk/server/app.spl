@@ -11,12 +11,22 @@
 # Interpreter note: match Some(x): assignment to outer var silently fails;
 # use dedicated unwrap helpers (direct return) or == nil guards instead.
 
-use std.mcp_sdk.core.json.{LB, RB, jp, js, jo3, escape_json}
+use std.mcp_sdk.core.json.{LB, RB, jp, js, jo3, escape_json, extract_top_level_field_raw, is_valid_json_id, unescape_json_string}
 use std.mcp_sdk.core.jsonrpc.{jsonrpc_result, jsonrpc_error, error_code_method_not_found}
 use std.mcp_sdk.core.types.{make_tool_result, make_tool_error}
-use std.mcp_sdk.server.registry.{registry_register, registry_list_json, registry_call, registry_reset}
+use std.mcp_sdk.server.registry.{
+    registry_register, registry_set_read_only, registry_schema_for_tool,
+    registry_build_code_mode_snapshot, registry_list_json, registry_call, registry_reset
+}
 use std.mcp_sdk.server.method_detect.{has_method}
 use std.mcp_sdk.transport.transport.{Transport}
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{
+    cm_is_code_mode_tool, cm_code_mode_instructions,
+    cm_code_mode_tools_list_result_json, cm_handle_mcp_tool_call,
+    cm_json_extract_str, cm_json_extract_str_array
+}
 
 # --- Module-level server metadata ---
 
@@ -30,6 +40,11 @@ var APP_INIT_CACHE = ""
 var APP_RESULT_NAMES: [text] = []
 var APP_RESULT_HANDLERS: [fn(text) -> Result<text, text>] = []
 
+# Opt-in Code Mode profile state (disabled by default to preserve direct mode).
+var APP_CODE_MODE: bool = false
+var APP_CODE_MODE_WORKSPACE: text = "ws:default"
+var APP_CODE_MODE_ALLOW_MUTATING: bool = false
+
 # Protocol version used in initialize responses
 fn app_protocol_version() -> text:
     "2025-06-18"
@@ -39,7 +54,7 @@ fn app_protocol_version() -> text:
 fn app_unwrap_text(opt: text?) -> text:
     match opt:
         Some(v): return v
-        nil: return ""
+        None: return ""
 
 # --- Low-level JSON field extraction (no index_of match binding) ---
 
@@ -104,27 +119,17 @@ fn app_extract_str(msg: text, key: text) -> text:
             escaped = true
             end = end + 1
         elif b == 34:
-            return after.substring(0, end)
+            return unescape_json_string(after.substring(0, end))
         else:
             end = end + 1
-    after
+    ""
 
-# Extract the raw JSON-RPC id (number or quoted string) for use in responses.
+# Extract the raw JSON-RPC id (string, number, or "null") from the top-level object.
 fn app_extract_id(msg: text) -> text:
-    val after = app_extract_after(msg, "\"id\":")
-    if after == "":
-        return "null"
-    val trimmed = after.trim()
-    if trimmed == "":
-        return "null"
-    val tlen = trimmed.byte_len()
-    var end = 0
-    while end < tlen:
-        val b = trimmed.byte_at(end)
-        if b == 44 or b == 125 or b == 93:
-            return trimmed.substring(0, end).trim()
-        end = end + 1
-    trimmed.trim()
+    val raw = extract_top_level_field_raw(msg, "id")
+    if is_valid_json_id(raw):
+        return raw
+    "null"
 
 # Extract a JSON object value for a key: "key":{...} → the {...} text.
 fn app_extract_obj(msg: text, key: text) -> text:
@@ -169,6 +174,90 @@ fn mcp_server_init(name: text, version: text):
     APP_SERVER_VERSION = version
     APP_INIT_CACHE = ""
 
+# Enable or disable opt-in Code Mode on this McpServer instance.
+fn mcp_server_enable_code_mode(enabled: bool):
+    APP_CODE_MODE = enabled
+    APP_INIT_CACHE = ""
+
+fn mcp_server_is_code_mode() -> bool:
+    APP_CODE_MODE
+
+fn mcp_server_set_code_mode_policy(workspace: text, allow_mutating: bool):
+    if workspace != "":
+        APP_CODE_MODE_WORKSPACE = workspace
+    APP_CODE_MODE_ALLOW_MUTATING = allow_mutating
+
+fn mcp_server_set_tool_read_only(name: text, read_only: bool):
+    registry_set_read_only(name, read_only)
+
+fn mcp_server_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    registry_build_code_mode_snapshot(APP_SERVER_NAME, APP_CODE_MODE_WORKSPACE)
+
+fn _app_dispatch_direct_result(tool_name: text, args_raw: text) -> Result<text, text>:
+    var result_index = 0
+    while result_index < APP_RESULT_NAMES.len():
+        if APP_RESULT_NAMES[result_index] == tool_name:
+            val handler = APP_RESULT_HANDLERS[result_index]
+            return handler(args_raw)
+        result_index = result_index + 1
+    val raw = registry_call(tool_name, args_raw)
+    if raw.starts_with("error: tool not found: "):
+        return Err(raw)
+    Ok(raw)
+
+fn _app_snapshot_with_described_schemas(base: ToolCatalogSnapshotV1, args_raw: text) -> ToolCatalogSnapshotV1:
+    var req_ids = cm_json_extract_str_array(args_raw, "tool_ids")
+    val single_id = cm_json_extract_str(args_raw, "tool_id")
+    if single_id != "":
+        req_ids.push(single_id)
+    if req_ids.len() == 0:
+        return base
+    var enriched: [ToolDescriptorV1] = []
+    for d in base.descriptors:
+        var wanted = false
+        for rid in req_ids:
+            if rid == d.operation_id or rid == d.tool_name or rid == d.simple_fn_name or rid == (d.namespace_alias + "." + d.simple_fn_name):
+                wanted = true
+                break
+        if wanted:
+            val lazy_schema = registry_schema_for_tool(d.tool_name)
+            enriched.push(ToolDescriptorV1(
+                provider_instance_id: d.provider_instance_id,
+                operation_id: d.operation_id,
+                tool_name: d.tool_name,
+                namespace_alias: d.namespace_alias,
+                simple_fn_name: d.simple_fn_name,
+                summary: d.summary,
+                tags: d.tags,
+                params: d.params,
+                input_schema_json: if lazy_schema != "": lazy_schema else: d.input_schema_json,
+                output_schema_json: d.output_schema_json,
+                effect: d.effect,
+                approval: d.approval,
+                placement: d.placement,
+                required_grants: d.required_grants,
+                timeout_ms: d.timeout_ms,
+                max_result_bytes: d.max_result_bytes,
+                binding_kind: d.binding_kind,
+                binding_ref: d.binding_ref,
+                read_only: d.read_only,
+                destructive: d.destructive,
+                idempotent: d.idempotent,
+                open_world: d.open_world
+            ))
+        else:
+            enriched.push(d)
+    ToolCatalogSnapshotV1(
+        schema_version: base.schema_version,
+        schema_generation: base.schema_generation,
+        provider_generation: base.provider_generation,
+        policy_epoch: base.policy_epoch,
+        revision: base.revision,
+        workspace_handle: base.workspace_handle,
+        descriptors: enriched,
+        alias_collisions: base.alias_collisions
+    )
+
 # Register one tool — delegates to the lazy registry.
 fn mcp_server_tool(
     name: text,
@@ -187,14 +276,17 @@ fn mcp_server_tool_result(
     schema_builder: fn() -> text,
     handler: fn(text) -> Result<text, text>
 ):
-    var names: [text] = []
-    for prior in APP_RESULT_NAMES: names.push(prior)
-    names.push(name)
-    APP_RESULT_NAMES = names
-    var handlers: [fn(text) -> Result<text, text>] = []
-    for prior in APP_RESULT_HANDLERS: handlers.push(prior)
-    handlers.push(handler)
-    APP_RESULT_HANDLERS = handlers
+    var idx = 0
+    var updated = false
+    while idx < APP_RESULT_NAMES.len():
+        if APP_RESULT_NAMES[idx] == name:
+            APP_RESULT_HANDLERS[idx] = handler
+            updated = true
+            break
+        idx = idx + 1
+    if not updated:
+        APP_RESULT_NAMES.push(name)
+        APP_RESULT_HANDLERS.push(handler)
     registry_register(name, description, schema_builder,
         fn(args: text) -> text: _app_result_text(handler(args)))
 
@@ -215,11 +307,21 @@ fn app_build_init_result() -> text:
     val tools_cap = LB() + RB()
     val caps = LB() + jp("tools", tools_cap) + RB()
     val info = LB() + jp("name", js(APP_SERVER_NAME)) + "," + jp("version", js(APP_SERVER_VERSION)) + RB()
-    val result = jo3(
-        jp("protocolVersion", js(app_protocol_version())),
-        jp("capabilities", caps),
-        jp("serverInfo", info)
-    )
+    var result = ""
+    if APP_CODE_MODE:
+        val instr = cm_code_mode_instructions(if APP_SERVER_NAME != "": APP_SERVER_NAME else: "simple-mcp")
+        result = LB()
+            + jp("protocolVersion", js(app_protocol_version()))
+            + "," + jp("capabilities", caps)
+            + "," + jp("instructions", js(escape_json(instr)))
+            + "," + jp("serverInfo", info)
+            + RB()
+    else:
+        result = jo3(
+            jp("protocolVersion", js(app_protocol_version())),
+            jp("capabilities", caps),
+            jp("serverInfo", info)
+        )
     APP_INIT_CACHE = result
     result
 
@@ -227,17 +329,19 @@ fn app_build_init_result() -> text:
 
 # Dispatch one JSON-RPC message. Returns nil for notifications (no response).
 fn _app_strip_leading_bom_ws(s: text) -> text:
-    var cur = s
-    while cur.byte_len() > 0:
-        if cur.starts_with("\u{feff}"):
-            cur = cur.substring("\u{feff}".byte_len())
+    val slen = s.byte_len()
+    var start = 0
+    while start < slen:
+        val b = s.byte_at(start)
+        if b == 32 or b == 9 or b == 13 or b == 10:
+            start = start + 1
+        elif b == 239 and start + 2 < slen and s.byte_at(start + 1) == 187 and s.byte_at(start + 2) == 191:
+            start = start + 3
         else:
-            val b = cur.byte_at(0)
-            if b == 32 or b == 9 or b == 13 or b == 10:
-                cur = cur.substring(1)
-            else:
-                break
-    cur
+            break
+    if start == 0:
+        return s
+    s.substring(start)
 
 fn mcp_server_handle(raw_msg: text) -> text?:
     val msg = _app_strip_leading_bom_ws(raw_msg)
@@ -254,6 +358,8 @@ fn mcp_server_handle(raw_msg: text) -> text?:
         return Some(jsonrpc_result(id, "{}"))
 
     if has_method(msg, "tools/list"):
+        if APP_CODE_MODE:
+            return Some(jsonrpc_result(id, cm_code_mode_tools_list_result_json()))
         # Extract optional cursor from params
         var cursor = ""
         val params = app_extract_obj(msg, "params")
@@ -272,6 +378,17 @@ fn mcp_server_handle(raw_msg: text) -> text?:
             val a = app_extract_obj(params, "arguments")
             if a != "":
                 args_raw = a
+        if cm_is_code_mode_tool(tool_name):
+            val base_snap = mcp_server_code_mode_snapshot()
+            val active_snap = if tool_name == "code_describe":
+                _app_snapshot_with_described_schemas(base_snap, args_raw)
+            else:
+                base_snap
+            val dispatch_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+                _app_dispatch_direct_result(inner_name, inner_args)
+            match cm_handle_mcp_tool_call(active_snap, tool_name, args_raw, dispatch_cb, APP_CODE_MODE_ALLOW_MUTATING):
+                Ok(value): return Some(make_tool_result(id, value))
+                Err(reason): return Some(make_tool_error(id, reason))
         var result_index = 0
         while result_index < APP_RESULT_NAMES.len():
             if APP_RESULT_NAMES[result_index] == tool_name:
@@ -283,27 +400,30 @@ fn mcp_server_handle(raw_msg: text) -> text?:
         val handler_result = registry_call(tool_name, args_raw)
         return Some(make_tool_result(id, handler_result))
 
-    # Swallow all other notifications silently
-    if msg.contains("\"method\":\"notifications/"):
-        return None
+    # Swallow all other notifications silently (top-level method only)
+    val raw_method = extract_top_level_field_raw(msg, "method")
+    if raw_method.byte_len() >= 2 and raw_method.starts_with("\"") and raw_method.ends_with("\""):
+        val method_name = unescape_json_string(raw_method.substring(1, raw_method.byte_len() - 1))
+        if method_name.starts_with("notifications/"):
+            return None
 
     # Unknown method → JSON-RPC error -32601
     Some(jsonrpc_error(id, error_code_method_not_found(), "Method not found"))
 
 # --- Serve loop ---
 
-# Read messages from t until EOF (read_message returns nil), dispatch each,
-# write non-nil responses back. No timeouts (design rule D3).
-fn mcp_serve(t: Transport):
+# Read messages from t until EOF (read_message returns None), dispatch each,
+# write non-None responses back. No timeouts (design rule D3).
+fn mcp_serve(mut t: Transport):
     var running = true
     while running:
         val msg_opt = t.read_message()
-        if msg_opt == nil:
+        if msg_opt == None:
             running = false
         else:
             val msg = app_unwrap_text(msg_opt)
             val resp_opt = mcp_server_handle(msg)
-            if resp_opt != nil:
+            if resp_opt != None:
                 val resp = app_unwrap_text(resp_opt)
                 t.write_message(resp)
 
@@ -315,11 +435,19 @@ fn mcp_server_reset():
     APP_SERVER_NAME = ""
     APP_SERVER_VERSION = ""
     APP_INIT_CACHE = ""
+    APP_CODE_MODE = false
+    APP_CODE_MODE_WORKSPACE = "ws:default"
+    APP_CODE_MODE_ALLOW_MUTATING = false
     registry_reset()
 
 # --- Exports ---
 
 export mcp_server_init
+export mcp_server_enable_code_mode
+export mcp_server_is_code_mode
+export mcp_server_set_code_mode_policy
+export mcp_server_set_tool_read_only
+export mcp_server_code_mode_snapshot
 export mcp_server_tool
 export mcp_server_tool_result
 export mcp_server_handle

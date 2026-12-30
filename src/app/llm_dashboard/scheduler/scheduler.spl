@@ -21,6 +21,51 @@ use std.io_runtime.{getpid}
 val SCHED_DIR = ".build/llm_dashboard/schedules"
 val RESULTS_DIR = ".build/llm_dashboard/results"
 
+fn _is_safe_task_id(task_id: text) -> bool:
+    val n = task_id.byte_len()
+    if n < 1 or n > 128:
+        return false
+    var i = 0
+    while i < n:
+        val b = task_id.byte_at(i)
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _kv_escape(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+
+fn _kv_unescape(value: text) -> text:
+    val n = value.byte_len()
+    if not value.contains("\\"):
+        return value
+    var parts: [text] = []
+    var seg_start = 0
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 92 and i + 1 < n:
+            if i > seg_start:
+                parts.push(value.slice(seg_start, i))
+            val next_b = value.byte_at(i + 1)
+            if next_b == 110:
+                parts.push("\n")
+            elif next_b == 114:
+                parts.push("\r")
+            elif next_b == 92:
+                parts.push("\\")
+            else:
+                parts.push(value.slice(i + 1, i + 2))
+            i = i + 2
+            seg_start = i
+        else:
+            i = i + 1
+    if seg_start < n:
+        parts.push(value.slice(seg_start, n))
+    parts.join("")
+
 # =========================================================================
 # Scheduler API
 # =========================================================================
@@ -28,12 +73,13 @@ val RESULTS_DIR = ".build/llm_dashboard/results"
 fn scheduler_create_loop(prompt: text, interval_sec: i64) -> ManagedTask:
     """Create a new loop task that runs a prompt on a fixed interval."""
     val now_ms = time_now_unix_micros() / 1000
+    val safe_interval = if interval_sec > 0: interval_sec else: 1
     val id = "loop_{now_ms}"
     var task = ManagedTask.new(id, TaskKind.Loop, "loop: {text_truncate_bytes(prompt, 40)}", prompt)
-    task.interval_seconds = interval_sec
+    task.interval_seconds = safe_interval
     task.state = TaskState.Active
     task.created_at = now_ms
-    task.next_run_time = now_ms + (interval_sec * 1000)
+    task.next_run_time = interval_next_time(safe_interval, now_ms)
     _save_task(task)
     return task
 
@@ -51,6 +97,8 @@ fn scheduler_create_schedule(prompt: text, cron_expr: text) -> ManagedTask:
 
 fn scheduler_cancel(task_id: text):
     """Cancel a task by ID."""
+    if not _is_safe_task_id(task_id):
+        return
     val tasks = match scheduler_list_tasks():
         case Ok(value): value
         case Err(_): return
@@ -69,7 +117,7 @@ fn scheduler_list_tasks() -> Result<[ManagedTask], text>:
     val files = dir_list_or_empty(SCHED_DIR)
     var result: [ManagedTask] = []
     for fname in files:
-        if fname.ends_with(".task"):
+        if fname.ends_with(".task") and not fname.contains("/") and not fname.contains(".."):
             val path = "{SCHED_DIR}/{fname}"
             val content = match read_file_text_result(path):
                 case Ok(value): value
@@ -100,15 +148,23 @@ fn _is_due(task: ManagedTask, now_ms: i64) -> bool:
     if task.interval_seconds > 0:
         return now_ms >= task.next_run_time
     if task.cron_expr != "":
+        if task.next_run_time > 0 and now_ms < task.next_run_time:
+            return false
         return cron_matches(task.cron_expr, now_ms)
     return false
 
+# The shell only redirects the output. Its line is fixed; the prompt and the
+# file are parameters, which it does not read as commands.
+fn _task_arguments(prompt: text, result_file: text) -> [text]:
+    ["-c", r"""exec claude --print -- "$1" > "$2" 2>&1""", "sh", prompt, result_file]
+
 fn _run_task(task: ManagedTask, now_ms: i64):
     """Execute a task and update its state."""
+    if not _is_safe_task_id(task.id):
+        return
     dir_create(RESULTS_DIR, true)
     val result_file = "{RESULTS_DIR}/{task.id}.out"
-    val cmd = "claude --print \"{task.command}\" > {result_file} 2>&1"
-    val pid = process_spawn_async("/bin/sh", ["-c", cmd])
+    val pid = process_spawn_async("/bin/sh", _task_arguments(task.command, result_file))
 
     var updated = task
     updated.last_run_time = now_ms
@@ -122,6 +178,8 @@ fn _run_task(task: ManagedTask, now_ms: i64):
 
 fn _save_task(task: ManagedTask):
     """Persist a task to disk."""
+    if not _is_safe_task_id(task.id):
+        return
     dir_create(SCHED_DIR, true)
     val path = "{SCHED_DIR}/{task.id}.task"
     val content = _serialize_task(task)
@@ -136,12 +194,16 @@ fn _serialize_task(task: ManagedTask) -> text:
         TaskState.Completed: "done"
         TaskState.Failed: "failed"
         TaskState.Cancelled: "cancelled"
-    return "id={task.id}\nkind={kind}\nname={task.name}\ncommand={task.command}\ninterval_seconds={task.interval_seconds}\ncron_expr={task.cron_expr}\nstate={state_val}\nlast_run_time={task.last_run_time}\nnext_run_time={task.next_run_time}\nrun_count={task.run_count}\ntotal_tokens={task.total_tokens}\ncreated_at={task.created_at}\nagent_id={task.agent_id}\n"
+    val safe_name = _kv_escape(task.name)
+    val safe_cmd = _kv_escape(task.command)
+    val safe_cron = _kv_escape(task.cron_expr)
+    val safe_agent = _kv_escape(task.agent_id)
+    return "id={task.id}\nkind={kind}\nname={safe_name}\ncommand={safe_cmd}\ninterval_seconds={task.interval_seconds}\ncron_expr={safe_cron}\nstate={state_val}\nlast_run_time={task.last_run_time}\nnext_run_time={task.next_run_time}\nrun_count={task.run_count}\ntotal_tokens={task.total_tokens}\ncreated_at={task.created_at}\nagent_id={safe_agent}\n"
 
 fn _load_task(content: text) -> ManagedTask:
     """Deserialize a task from key=value format."""
     val id = _kv_get(content, "id")
-    if id == "":
+    if not _is_safe_task_id(id):
         return ManagedTask.new("", TaskKind.Loop, "", "")
     val kind_str = _kv_get(content, "kind")
     val kind = match kind_str:
@@ -149,11 +211,11 @@ fn _load_task(content: text) -> ManagedTask:
         "remote" => TaskKind.RemoteControl
         "daemon" => TaskKind.Daemon
         _ => TaskKind.Loop
-    val name = _kv_get(content, "name")
-    val command = _kv_get(content, "command")
+    val name = _kv_unescape(_kv_get(content, "name"))
+    val command = _kv_unescape(_kv_get(content, "command"))
     var task = ManagedTask.new(id, kind, name, command)
     task.interval_seconds = _kv_get(content, "interval_seconds").to_int() ?? 0
-    task.cron_expr = _kv_get(content, "cron_expr")
+    task.cron_expr = _kv_unescape(_kv_get(content, "cron_expr"))
     val state_str = _kv_get(content, "state")
     task.state = match state_str:
         "paused" => TaskState.Paused
@@ -166,16 +228,13 @@ fn _load_task(content: text) -> ManagedTask:
     task.run_count = _kv_get(content, "run_count").to_int() ?? 0
     task.total_tokens = _kv_get(content, "total_tokens").to_int() ?? 0
     task.created_at = _kv_get(content, "created_at").to_int() ?? 0
-    task.agent_id = _kv_get(content, "agent_id")
+    task.agent_id = _kv_unescape(_kv_get(content, "agent_id"))
     return task
 
 fn _kv_get(content: text, key: text) -> text:
     val needle = "{key}="
-    val idx = content.index_of(needle)
-    if idx < 0:
-        return ""
-    val after = content.slice(idx + needle.byte_len())
-    val end = after.index_of("\n")
-    if end < 0:
-        return after.trim()
-    return after.slice(0, end).trim()
+    for raw_line in content.split("\n"):
+        val line = raw_line.replace("\r", "")
+        if line.starts_with(needle):
+            return line.slice(needle.byte_len(), line.byte_len()).trim()
+    ""

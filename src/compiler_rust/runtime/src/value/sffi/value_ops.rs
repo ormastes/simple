@@ -12,7 +12,45 @@ pub extern "C" fn rt_value_u64(bits: i64) -> RuntimeValue {
     RuntimeValue::from_u64(bits as u64)
 }
 #[no_mangle]
-pub extern "C" fn rt_value_as_u64(v: RuntimeValue) -> i64 {
+pub extern "C" fn rt_value_u64_compact(bits: i64) -> RuntimeValue {
+    let u = bits as u64;
+    if u <= (i64::MAX >> 3) as u64 {
+        RuntimeValue::from_int(u as i64)
+    } else {
+        RuntimeValue::from_u64(u)
+    }
+}
+#[no_mangle]
+pub extern "C" fn rt_value_is_u64(v: RuntimeValue) -> bool {
+    v.as_heap_u64().is_some()
+}
+#[no_mangle]
+pub extern "C" fn rt_value_unit(unit_type_id: i64, inner_tagged_val: RuntimeValue) -> RuntimeValue {
+    RuntimeValue::from_unit(unit_type_id as u64, inner_tagged_val)
+}
+#[no_mangle]
+pub extern "C" fn rt_value_is_unit(v: RuntimeValue) -> bool {
+    v.as_heap_unit().is_some()
+}
+#[no_mangle]
+pub extern "C" fn rt_unit_type_id(v: RuntimeValue) -> i64 {
+    v.as_heap_unit().map_or(0, |(uid, _)| uid as i64)
+}
+#[no_mangle]
+pub extern "C" fn rt_unit_inner(v: RuntimeValue) -> RuntimeValue {
+    v.as_heap_unit().map_or(RuntimeValue::NIL, |(_, inner)| inner)
+}
+#[no_mangle]
+pub extern "C" fn rt_value_as_u64(mut v: RuntimeValue) -> i64 {
+    for _ in 0..32 {
+        let Some((uid, inner)) = v.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 {
+            break;
+        }
+        v = inner;
+    }
     v.as_heap_u64()
         .or_else(|| v.as_heap_i64().map(|value| value as u64))
         .unwrap_or_else(|| v.as_int() as u64) as i64
@@ -30,7 +68,23 @@ pub extern "C" fn rt_value_nil() -> RuntimeValue {
     RuntimeValue::NIL
 }
 #[no_mangle]
-pub extern "C" fn rt_value_as_int(v: RuntimeValue) -> i64 {
+#[inline(never)] // a mixed link redirects this symbol to the C owner
+pub extern "C" fn rt_value_as_int(mut v: RuntimeValue) -> i64 {
+    extern "C" {
+        fn rt_struct_receiver_valid(receiver: i64, byte_offset: i64, access_width: i64) -> i8;
+    }
+    // [S8] Unwrap HeapUnit with depth cap; trap on non-scalar units.
+    for depth in 0..32 {
+        let Some((uid, inner)) = v.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31 {
+            crate::sandbox_exit::before_fatal();
+            eprintln!("error: semantic: type mismatch: cannot cast unit to i64");
+            std::process::exit(1);
+        }
+        v = inner;
+    }
     // TEXT reaching an integer cast must be DECODED, not bit-shifted.
     // `as_int()` is an unconditional `(self.0 as i64) >> 3` — correct for a
     // tagged int, pure garbage for a heap value. Single-codepoint text yields
@@ -53,7 +107,60 @@ pub extern "C" fn rt_value_as_int(v: RuntimeValue) -> i64 {
         }
         return crate::value::collections::rt_string_to_int_lenient(v);
     }
-    v.as_heap_u64().map_or_else(|| v.as_int(), |value| value as i64)
+    if let Some(wide) = v.as_heap_i64() {
+        return wide;
+    }
+    if let Some(u) = v.as_heap_u64() {
+        return u as i64;
+    }
+    if v.is_float() {
+        return v.as_float() as i64;
+    }
+    if v.to_raw() == 11 {
+        return 1;
+    }
+    if v.to_raw() == 19 {
+        return 0;
+    }
+    if v.tag() == tags::TAG_HEAP {
+        let cand = v.to_raw() & !tags::TAG_MASK;
+        if cand >= 4096
+            && (v.heap_type().is_some()
+                || unsafe { rt_struct_receiver_valid(v.to_raw() as i64, 0, 1) } != 0)
+        {
+            crate::sandbox_exit::before_fatal();
+            eprintln!("error: semantic: type mismatch: cannot cast heap object to i64");
+            std::process::exit(1);
+        }
+    }
+    v.as_int()
+}
+
+/// Mirror unbox for wide signed integers, matching `src/runtime/runtime_native.c`:
+/// - heap-boxed wide signed int (`HeapObjectType::Int`) -> its full 64-bit value
+/// - any other `TAG_HEAP` handle (string/float/array/class/etc.) -> passed through unchanged
+/// - tagged immediate / special sentinel -> arithmetic `>> 3`
+#[no_mangle]
+pub extern "C" fn rt_value_as_int_wide(mut v: RuntimeValue) -> i64 {
+    for _ in 0..32 {
+        let Some((uid, inner)) = v.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 {
+            break;
+        }
+        v = inner;
+    }
+    if let Some(value) = v.as_heap_i64() {
+        return value;
+    }
+    if let Some(value) = v.as_heap_u64() {
+        return value as i64;
+    }
+    if v.tag() == tags::TAG_HEAP {
+        return v.to_raw() as i64;
+    }
+    (v.to_raw() as i64) >> 3
 }
 // `rt_to_int_dynamic` lives in `crate::value::collections` (see its definition
 // there, which carries the 2026-09-07 `native_build_shard_threads` incident
@@ -76,7 +183,17 @@ pub extern "C" fn rt_value_as_int(v: RuntimeValue) -> i64 {
 /// Safe on ANY input, including a raw untagged i64.
 /// Bug: doc/08_tracking/bug/int61_bit_truncation_jit_scalars_and_native_container_boxing_2026-08-09.md
 #[no_mangle]
-pub extern "C" fn rt_value_unbox_int(v: RuntimeValue) -> i64 {
+#[inline(never)] // a mixed link redirects this symbol to the C owner
+pub extern "C" fn rt_value_unbox_int(mut v: RuntimeValue) -> i64 {
+    for _ in 0..32 {
+        let Some((uid, inner)) = v.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 {
+            break;
+        }
+        v = inner;
+    }
     // Signed wide box FIRST: `from_int` produces `HeapObjectType::Int`, and
     // both arms are total, so ordering only documents intent.
     if let Some(value) = v.as_heap_i64() {

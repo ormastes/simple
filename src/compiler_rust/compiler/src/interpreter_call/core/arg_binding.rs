@@ -247,6 +247,150 @@ pub(crate) fn reject_typed_literal_args_for_slice(params: &[Parameter], args: &[
     reject_typed_literal_args_with_self(params, args, false)
 }
 
+/// `f(a.pop())` (also `first`, `last`) into a parameter of the plain type `T`:
+/// refused, also for a full array (decision 21, amendment 1). The text is the
+/// one of the self-hosted MIR and of the JIT. Runs before the arguments are
+/// evaluated. ponytail: the receiver must be a name, a field of one or an array
+/// literal; the array of `f().pop()` is not known here without calling `f`.
+pub(crate) fn reject_accessor_args(
+    callee: &str,
+    params: &[Parameter],
+    args: &[Argument],
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+) -> Result<(), CompileError> {
+    if !args.iter().any(|arg| accessor_call(&arg.value).is_some()) || args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+        return Ok(());
+    }
+    let mut positional = params
+        .iter()
+        .filter(|p| p.name != METHOD_SELF && !args.iter().any(|a| a.name.as_deref() == Some(p.name.as_str())));
+    for (index, arg) in args.iter().enumerate() {
+        let param = match &arg.name {
+            Some(name) => params.iter().find(|p| &p.name == name),
+            None => positional.next(),
+        };
+        let Some(param) = param else { break };
+        if param.variadic {
+            break;
+        }
+        if let Some(ty) = &param.ty {
+            reject_accessor_arg(callee, index, ty, &arg.value, env, classes, enums)?;
+        }
+    }
+    Ok(())
+}
+
+/// The payload slots of an enum variant follow the same rule.
+pub(crate) fn reject_accessor_payload(
+    enum_def: &EnumDef,
+    variant_name: &str,
+    args: &[Argument],
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+) -> Result<(), CompileError> {
+    if !args.iter().any(|arg| accessor_call(&arg.value).is_some()) {
+        return Ok(());
+    }
+    let fields = enum_def.variants.iter().find(|v| v.name == variant_name).and_then(|v| v.fields.as_ref());
+    for (index, (arg, field)) in args.iter().zip(fields.into_iter().flatten()).enumerate() {
+        let callee = format!("{}.{variant_name}", enum_def.name);
+        reject_accessor_arg(&callee, index, &field.ty, &arg.value, env, classes, enums)?;
+    }
+    Ok(())
+}
+
+/// The receiver and the name of a call `a.pop()`, `a.first()` or `a.last()`.
+fn accessor_call(expr: &Expr) -> Option<(&Expr, &str)> {
+    match expr {
+        Expr::MethodCall { receiver, method, args, .. }
+            if args.is_empty() && matches!(method.as_str(), "pop" | "first" | "last") =>
+        {
+            Some((receiver.as_ref(), method.as_str()))
+        }
+        _ => None,
+    }
+}
+
+fn reject_accessor_arg(
+    callee: &str,
+    index: usize,
+    declared: &Type,
+    arg: &Expr,
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+) -> Result<(), CompileError> {
+    let Some((receiver, method)) = accessor_call(arg) else { return Ok(()) };
+    fn peel_capability(ty: &Type) -> &Type {
+        match ty {
+            Type::Capability { inner, .. } => inner.as_ref(),
+            other => other,
+        }
+    }
+    let resolved = crate::interpreter::resolve_declared_type_alias(peel_capability(declared));
+    let declared = peel_capability(&resolved);
+    // A plain type: a number, bool, char, text, or a declared class or non-Option
+    // enum (after resolving type aliases). An optional, `any`, and a type
+    // parameter take the value as it is.
+    let Type::Simple(name) = declared else { return Ok(()) };
+    let plain = name != "Option"
+        && (matches!(
+            name.as_str(),
+            "i8" | "i16"
+                | "i32"
+                | "i64"
+                | "isize"
+                | "int"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "usize"
+                | "uint"
+                | "f32"
+                | "f64"
+                | "float"
+                | "bool"
+                | "char"
+                | "text"
+                | "str"
+                | "String"
+        ) || classes.contains_key(name)
+            || enums.contains_key(name)
+            || crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().contains_key(name)));
+    if !plain || !names_an_array(receiver, env) {
+        return Ok(());
+    }
+    Err(CompileError::semantic(format!(
+        "call '{callee}': argument type mismatch at {index}: optional '{name}?' value from `.{method}()` into non-optional \
+         parameter (declared '{name}'); unwrap it first (`if val`, or `.unwrap()` under a length guard)"
+    )))
+}
+
+fn names_an_array(expr: &Expr, env: &Env) -> bool {
+    fn read(expr: &Expr, env: &Env) -> Option<Value> {
+        match expr {
+            Expr::Identifier(name) => env.get(name).cloned().or_else(|| {
+                crate::interpreter::MODULE_GLOBALS.with(|cell| cell.borrow().get(name.as_str()).cloned())
+            }),
+            Expr::FieldAccess { receiver, field } => match read(receiver, env)? {
+                Value::Object { fields, .. } => fields.get(field).cloned(),
+                Value::ClassInstance(instance) => instance.field(field),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    matches!(expr, Expr::Array(_))
+        || matches!(
+            read(expr, env),
+            Some(Value::Array(_) | Value::FrozenArray(_) | Value::ByteArray(_) | Value::FrozenByteArray(_))
+        )
+}
+
 // Value-type (struct) arguments are passed by copy. Until 2026-08-21 every
 // bind built a `HashSet` of ALL value-type class names by iterating and
 // cloning every entry of `classes` (thousands in the self-hosted compiler) on
@@ -466,7 +610,8 @@ pub(crate) fn name_callee(err: CompileError, func: &FunctionDef) -> CompileError
 
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(crate) fn bind_args(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Argument],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -476,7 +621,8 @@ pub(crate) fn bind_args(
     self_mode: SelfMode,
 ) -> Result<HashMap<String, Value>, CompileError> {
     bind_args_with_injected(
-        params,
+        func,
+        captured_env,
         args,
         outer_env,
         functions,
@@ -490,7 +636,8 @@ pub(crate) fn bind_args(
 
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(crate) fn bind_args_with_injected(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Argument],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -500,7 +647,19 @@ pub(crate) fn bind_args_with_injected(
     self_mode: SelfMode,
     injected: &HashMap<String, Value>,
 ) -> Result<HashMap<String, Value>, CompileError> {
-    bind_args_impl(params, args, outer_env, functions, classes, enums, impl_methods, self_mode, injected, None)
+    bind_args_impl(
+        func,
+        captured_env,
+        args,
+        outer_env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+        self_mode,
+        injected,
+        None,
+    )
 }
 
 /// `bind_args`, also returning the caller place of each argument for the
@@ -509,7 +668,8 @@ pub(crate) fn bind_args_with_injected(
 /// `evaluate_argument_with_place`).
 #[allow(clippy::too_many_arguments)] // reason: mirrors bind_args
 pub(crate) fn bind_args_with_places(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Argument],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -520,7 +680,8 @@ pub(crate) fn bind_args_with_places(
 ) -> Result<(HashMap<String, Value>, Vec<Option<crate::interpreter::place::Place>>), CompileError> {
     let mut places = Vec::with_capacity(args.len());
     let bound = bind_args_impl(
-        params,
+        func,
+        captured_env,
         args,
         outer_env,
         functions,
@@ -536,7 +697,8 @@ pub(crate) fn bind_args_with_places(
 
 #[allow(clippy::too_many_arguments)]
 fn bind_args_impl(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Argument],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -547,6 +709,7 @@ fn bind_args_impl(
     injected: &HashMap<String, Value>,
     mut places: Option<&mut Vec<Option<crate::interpreter::place::Place>>>,
 ) -> Result<HashMap<String, Value>, CompileError> {
+    let params = &func.params;
     let params_to_bind: Vec<_> = params
         .iter()
         .filter(|p| !(self_mode.should_skip_self() && p.name == METHOD_SELF))
@@ -570,6 +733,8 @@ fn bind_args_impl(
     }
 
     let coerce_param = |value: Value, ty: Option<&Type>| -> Value {
+        let resolved_ty = ty.map(crate::interpreter::resolve_declared_type_alias);
+        let ty = resolved_ty.as_ref();
         // Unsigned-int coercion for u8..u64 parameter types.
         let value = match ty {
             Some(Type::Simple(type_name)) if matches!(type_name.as_str(), "u8" | "u16" | "u32" | "u64") => {
@@ -703,21 +868,34 @@ fn bind_args_impl(
             }
         } else {
             // Normal argument (not spread)
-            // A literal argument inherits its parameter's element type before
-            // evaluation. Once integer elements have widened, a later [any]
-            // parameter binding cannot recover their original tags.
-            let _array_target = if matches!(arg.value, Expr::Array(_) | Expr::ArrayRepeat { .. }) {
+            // A literal array or `bool`-typed parameter inherits its expected
+            // target type before evaluation (so `[a.?, false]` / `a.?` /
+            // `if c: a.? else: false` see `bool` presence, while non-bool
+            // params clear any outer `bool` target).
+            let matched_param_ty = {
                 let param = if let Some(name) = &arg.name {
                     params_to_bind.iter().copied().find(|p| &p.name == name)
                 } else {
-                    params_to_bind.iter().skip(positional_idx).copied().find(|p| !named_params.contains(p.name.as_str()))
+                    params_to_bind
+                        .iter()
+                        .skip(positional_idx)
+                        .copied()
+                        .find(|p| !named_params.contains(p.name.as_str()))
                 };
-                param.and_then(|p| p.ty.as_ref())
-                    .filter(|ty| matches!(ty, Type::Array { .. }))
-                    .map(|ty| crate::interpreter::push_expected_target_type(Some(ty.clone())))
-            } else {
-                None
+                param.and_then(|p| p.ty.as_ref()).and_then(|ty| {
+                    let resolved = crate::interpreter::resolve_declared_type_alias(ty);
+                    if matches!(resolved, Type::Simple(ref n) if n == "bool") {
+                        Some(resolved)
+                    } else if matches!(arg.value, Expr::Array(_) | Expr::ArrayRepeat { .. })
+                        && matches!(resolved, Type::Array { .. })
+                    {
+                        Some(resolved)
+                    } else {
+                        None
+                    }
+                })
             };
+            let _arg_expected_target = crate::interpreter::push_expected_target_type(matched_param_ty);
             let val = match places.as_deref_mut() {
                 Some(places) => {
                     let (val, place) = super::function_exec::evaluate_argument_with_place(
@@ -867,7 +1045,16 @@ fn bind_args_impl(
             if let Some(default_expr) = &param.default {
                 crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
                     .map_err(CompileError::semantic)?;
-                let v = evaluate_expr(default_expr, outer_env, functions, classes, enums, impl_methods)?;
+                let v = super::function_exec::evaluate_default(
+                    default_expr,
+                    super::function_exec::function_module_owner(func).as_ref(),
+                    captured_env,
+                    outer_env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?;
                 let v = coerce_param(wrap_trait_object!(v, param.ty.as_ref()), param.ty.as_ref());
                 validate_unit!(
                     &v,
@@ -910,7 +1097,8 @@ fn bind_args_impl(
 
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(crate) fn bind_args_with_values(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Value],
     outer_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -920,7 +1108,8 @@ pub(crate) fn bind_args_with_values(
     self_mode: SelfMode,
 ) -> Result<HashMap<String, Value>, CompileError> {
     bind_args_with_values_named(
-        params,
+        func,
+        captured_env,
         args,
         &[],
         outer_env,
@@ -942,7 +1131,8 @@ pub(crate) fn bind_args_with_values(
 /// `15 - 50`. Pass an empty slice for a call with no labels.
 #[allow(clippy::too_many_arguments)] // reason: mirrors bind_args_with_values' locked signature
 pub(crate) fn bind_args_with_values_named(
-    params: &[Parameter],
+    func: &FunctionDef,
+    captured_env: Option<&Env>,
     args: &[Value],
     arg_exprs: &[Argument],
     outer_env: &mut Env,
@@ -952,6 +1142,7 @@ pub(crate) fn bind_args_with_values_named(
     impl_methods: &ImplMethods,
     self_mode: SelfMode,
 ) -> Result<HashMap<String, Value>, CompileError> {
+    let params = &func.params;
     let skip_self = self_mode.should_skip_self();
     let is_bindable = |p: &&Parameter| !(skip_self && p.name == METHOD_SELF);
     // Counted without materialising the parameter list: the `Vec` below is
@@ -982,6 +1173,8 @@ pub(crate) fn bind_args_with_values_named(
     }
 
     let coerce_param = |value: Value, ty: Option<&Type>| -> Value {
+        let resolved_ty = ty.map(crate::interpreter::resolve_declared_type_alias);
+        let ty = resolved_ty.as_ref();
         // Unsigned-int coercion for u8..u64 parameter types.
         let value = match ty {
             Some(Type::Simple(type_name)) if matches!(type_name.as_str(), "u8" | "u16" | "u32" | "u64") => {
@@ -1172,7 +1365,16 @@ pub(crate) fn bind_args_with_values_named(
         } else if let Some(default_expr) = &param.default {
             crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
                 .map_err(CompileError::semantic)?;
-            evaluate_expr(default_expr, outer_env, functions, classes, enums, impl_methods)?
+            super::function_exec::evaluate_default(
+                default_expr,
+                super::function_exec::function_module_owner(func).as_ref(),
+                captured_env,
+                outer_env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
         } else {
             let ctx = ErrorContext::new()
                 .with_code(codes::ARGUMENT_COUNT_MISMATCH)

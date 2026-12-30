@@ -1,0 +1,137 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# Bug: interp_accessor_match_literal_and_repeat_count_2026-12-24
+"""
+`match xs.pop():` (also `last`, `first`) over a `[T]` array, HIR interpreter:
+a literal, or-pattern, binding or guarded arm sees the element (decision 21),
+a `None` / `Some(x)` arm the option. Before, a literal arm was compared with
+the option and never matched: `case 3:` answered the wildcard arm, silently.
+`[v; xs.pop()]` built an empty array for the same reason. Text, bool, float,
+char and range arms are lowered to an if-chain over a temp, which now holds
+the present element.
+Expected values are the answers of the Rust seed interpreter (release
+03346e3afad) for the same program, but for the two stop examples: an option
+is no repeat count (the seed refuses that program), and on an empty array a
+match of literal arms only has no arm and a repeat count has no element (the
+seed refuses or reads nil as 0). A bare name or `_` arm takes an empty array
+without a stop, as on the seed: `case n:` gives nil.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn lm_run(src: text) -> text:
+    val module = parse_full_frontend(src, "lm_main.spl", "lm_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("lm_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: match arms and repeat count over an array accessor":
+    it "an integer literal arm sees the element of pop, last and first":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:three")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.last():\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:three")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.first():\n        case 1: out = \"one\"\n        case _: out = \"other\"\n    out")).to_equal("str:one")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 7: out = \"seven\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 3: out = \"three\"\n        case 2: out = \"two\"\n    out")).to_equal("str:three")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case _: out = \"wild\"\n        case 3: out = \"three\"\n    out")).to_equal("str:wild")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    out = match xs.pop():\n        case 3: \"three\"\n        case _: \"other\"\n    out")).to_equal("str:three")
+    it "or-pattern, binding and guarded arms see the element":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 2 | 3: out = \"hit\"\n        case _: out = \"other\"\n    out")).to_equal("str:hit")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 2: out = \"two\"\n        case n: out = \"n={{n + 1}}\"\n    out")).to_equal("str:n=4")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case n: out = \"n={{n + 1}}\"\n    out")).to_equal("str:n=4")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case n if n > 2: out = \"big\"\n        case _: out = \"small\"\n    out")).to_equal("str:big")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 3 if xs.len() == 2: out = \"g\"\n        case _: out = \"other\"\n    out")).to_equal("str:g")
+    it "a None or Some arm beside a literal arm, in both orders":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case None: out = \"none\"\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:three")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 3: out = \"three\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:three")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 7: out = \"seven\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 3: out = \"three\"\n        case Some(n): out = \"some\"\n        case None: out = \"none\"\n    out")).to_equal("str:three")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case Some(3): out = \"some3\"\n        case Some(n): out = \"some\"\n        case None: out = \"none\"\n    out")).to_equal("str:some3")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.pop():\n        case None: out = \"none\"\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:none")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.pop():\n        case 3: out = \"three\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:none")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.pop():\n        case 3: out = \"three\"\n        case Some(n): out = \"some\"\n        case None: out = \"none\"\n    out")).to_equal("str:none")
+    it "text, bool, float, char and range arms (the if-chain lowering)":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [text] = [\"a\", \"b\"]\n    match xs.pop():\n        case \"b\": out = \"bee\"\n        case _: out = \"other\"\n    out")).to_equal("str:bee")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [bool] = [false, true]\n    match xs.pop():\n        case true: out = \"t\"\n        case false: out = \"f\"\n    out")).to_equal("str:t")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [bool] = [true, false]\n    match xs.pop():\n        case true: out = \"t\"\n        case false: out = \"f\"\n    out")).to_equal("str:f")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [f64] = [1.5, 2.5]\n    match xs.pop():\n        case 2.5: out = \"hit\"\n        case _: out = \"other\"\n    out")).to_equal("str:hit")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [char] = ['a', 'b']\n    match xs.pop():\n        case 'b': out = \"bee\"\n        case _: out = \"other\"\n    out")).to_equal("str:bee")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    match xs.pop():\n        case 2..5: out = \"in\"\n        case _: out = \"out\"\n    out")).to_equal("str:in")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 9]\n    match xs.pop():\n        case 2..5: out = \"in\"\n        case _: out = \"out\"\n    out")).to_equal("str:out")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [bool] = [false, true]\n    match xs.pop():\n        case true: out = \"t\"\n        case _: out = \"w\"\n    out")).to_equal("str:t")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [text] = [\"a\", \"b\"]\n    match xs.pop():\n        case \"a\": out = \"ay\"\n        case s: out = \"s=\" + s\n    out")).to_equal("str:s=b")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [text] = [\"a\", \"b\"]\n    match xs.pop():\n        case \"b\": out = \"bee\"\n        case Some(n): out = \"some\"\n        case None: out = \"none\"\n    out")).to_equal("str:bee")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [text] = [\"b\", \"a\"]\n    match xs.pop():\n        case \"b\": out = \"bee\"\n        case Some(n): out = \"some \" + n\n        case None: out = \"none\"\n    out")).to_equal("str:some a")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [text] = [\"a\", \"b\"]\n    match xs.pop():\n        case \"b\": out = \"bee\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:bee")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [f64] = [1.5, 2.5]\n    match xs.last():\n        case 2.5: out = \"hit\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:hit")
+    it "an empty array with a wildcard arm takes the default arm; with a None arm it takes None":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.pop():\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.pop():\n        case 7: out = \"seven\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.pop():\n        case _: out = \"wild\"\n        case 3: out = \"three\"\n    out")).to_equal("str:wild")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.pop():\n        case 2 | 3: out = \"hit\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [text] = []\n    match xs.pop():\n        case \"b\": out = \"bee\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [f64] = []\n    match xs.pop():\n        case 2.5: out = \"hit\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [char] = []\n    match xs.pop():\n        case 'b': out = \"bee\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [bool] = []\n    match xs.pop():\n        case true: out = \"t\"\n        case _: out = \"w\"\n    out")).to_equal("str:w")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [text] = []\n    match xs.pop():\n        case \"b\": out = \"bee\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:none")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [f64] = []\n    match xs.last():\n        case 2.5: out = \"hit\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:none")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.pop():\n        case 3 if xs.len() == 2: out = \"g\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+    it "an element that is itself an option keeps its arms":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64?] = [Some(1), Some(3)]\n    match xs.pop():\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64?] = []\n    match xs.pop():\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64?] = [Some(1), Some(3)]\n    match xs.pop():\n        case Some(3): out = \"some3\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:some3")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64?] = [Some(1), None]\n    match xs.pop():\n        case Some(3): out = \"some3\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:none")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64?] = [Some(1), Some(3)]\n    match xs.pop():\n        case None: out = \"none\"\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64?] = [Some(1), None]\n    match xs.pop():\n        case None: out = \"none\"\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:none")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [text?] = [Some(\"a\"), Some(\"b\")]\n    match xs.pop():\n        case \"b\": out = \"bee\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [text?] = [Some(\"a\"), None]\n    match xs.pop():\n        case \"b\": out = \"bee\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    val p: i64? = Some(3)\n    match p:\n        case 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:three")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    val p = Some(3)\n    match p:\n        case 3: out = \"three\"\n        case None: out = \"none\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+    it "the count of an array repeat is the element":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    val z = [0; xs.pop()]\n    out = \"{{z.len()}}\"\n    out")).to_equal("str:3")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    val z = [\"x\"; xs.last()]\n    out = \"{{z.len()}}\"\n    out")).to_equal("str:3")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 3]\n    val k = xs.pop()\n    val z = [0; k]\n    out = \"{{z.len()}}\"\n    out")).to_equal("str:3")
+    it "a repeat count from an element that is itself an option stops (the seed refuses the program)":
+        expect(lm_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var os: [i64?] = [Some(1), Some(3)]\n    val z = [0; os.pop()]\n    out = \"{{z.len()}}\"\n    out")).to_equal("err:array repeat count must be an integer")
+    it "Some(v) and None arms over last() in both orders, non-empty and empty; a literal arm over an inferred list":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 7]\n    match xs.last():\n        case Some(v): out = \"some {{v}}\"\n        case None: out = \"none\"\n    out")).to_equal("str:some 7")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = [1, 2, 7]\n    match xs.last():\n        case None: out = \"none\"\n        case Some(v): out = \"some {{v}}\"\n    out")).to_equal("str:some 7")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.last():\n        case Some(v): out = \"some {{v}}\"\n        case None: out = \"none\"\n    out")).to_equal("str:none")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.last():\n        case None: out = \"none\"\n        case Some(v): out = \"some {{v}}\"\n    out")).to_equal("str:none")
+        expect(lm_run("fn main() -> text:\n    val xs = [7, 8]\n    match xs.last():\n        case None: \"6 last none-first: WRONG\"\n        case Some(v): \"6 last none-first: ok {{v}}\"")).to_equal("str:6 last none-first: ok 8")
+        expect(lm_run("fn main() -> text:\n    val xs = [7, 8]\n    match xs.last():\n        case Some(v): \"7 last some-first: ok {{v}}\"\n        case None: \"7 last some-first: WRONG\"")).to_equal("str:7 last some-first: ok 8")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs = [\"a\", \"b\"]\n    match xs.pop():\n        case \"b\": out = \"bee\"\n        case _: out = \"other\"\n    out")).to_equal("str:bee")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs = [1, 2]\n    match xs.pop():\n        case 2: out = \"two\"\n        case _: out = \"other\"\n    out")).to_equal("str:two")
+    it "a bare name or wildcard arm takes an empty array without a stop":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    var ts: [text] = []\n    match xs.pop():\n        case n: out = \"{{n}}\"\n    out")).to_equal("str:nil")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    var ts: [text] = []\n    match xs.pop():\n        case 1: out = \"one\"\n        case n: out = \"{{n}}\"\n    out")).to_equal("str:nil")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    var ts: [text] = []\n    match xs.last():\n        case 1 | 2: out = \"low\"\n        case n: out = \"b {{n}}\"\n    out")).to_equal("str:b nil")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    var ts: [text] = []\n    match xs.pop():\n        case 1: out = \"one\"\n        case _: out = \"wild\"\n    out")).to_equal("str:wild")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    var ts: [text] = []\n    match ts.pop():\n        case \"a\": out = \"ay\"\n        case s: out = \"{{s}}\"\n    out")).to_equal("str:nil")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    var ts: [text] = []\n    match xs.pop():\n        case n if n == 3: out = \"three\"\n        case _: out = \"other\"\n    out")).to_equal("str:other")
+    it "an empty array stops where a literal arm alone or a repeat count needs the element":
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    match xs.pop():\n        case 3: out = \"three\"\n        case 2: out = \"two\"\n    out")).to_equal("err:pop on empty array")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    val z = [0; xs.pop()]\n    out = \"{{z.len()}}\"\n    out")).to_equal("err:pop on empty array")
+        expect(lm_run("fn main() -> text:\n    var out = \"-\"\n    var xs: [i64] = []\n    val z = [\"x\"; xs.last()]\n    out = \"{{z.len()}}\"\n    out")).to_equal("err:last on empty array")
+    it "regressions fixed over release/1.0.0: nil arm, repeat order, bool/text/tuple/nested and tested name arms":
+        expect(lm_run("fn main() -> text:\n    var xs: [i64] = [4]\n    match xs.last():\n        case nil: \"nil\"\n        case 4: \"four\"\n        case _: \"other\"")).to_equal("str:four")
+        expect(lm_run("fn main() -> text:\n    var xs: [i64] = [1, 4]\n    val z = [xs.last(); xs.pop()]\n    \"{{z.len()}} {{z[0]}}\"")).to_equal("str:4 1")
+        expect(lm_run("fn main() -> text:\n    var xs: [bool] = [false]\n    match xs.pop():\n        case false: \"f\"\n        case None: \"none\"\n        case _: \"t\"")).to_equal("str:f")
+        expect(lm_run("fn main() -> text:\n    var xs: [i64] = [1, 2, 3, 2]\n    var out = \"\"\n    while xs.len() > 0:\n        match xs.pop():\n            case 2: out = out + \"t\"\n            case 1 | 3: out = out + \"o\"\n            case _: out = out + \"x\"\n    out")).to_equal("str:toto")
+        expect(lm_run("fn main() -> text:\n    var xs: [text] = [\"a\", \"b\"]\n    match xs.last():\n        case \"a\" | \"b\": \"ab\"\n        case _: \"other\"")).to_equal("str:ab")
+        expect(lm_run("fn main() -> text:\n    var xs: [text] = [\"a\", \"bb\"]\n    match xs.pop():\n        case s if s.len() == 2: \"two\"\n        case s: \"len{{s.len()}}\"")).to_equal("str:two")
+        expect(lm_run("fn main() -> text:\n    var xs: [[i64]] = [[1], [2, 3]]\n    match xs.pop():\n        case ys: \"{{ys.len()}}\"")).to_equal("str:2")
+        expect(lm_run("fn main() -> text:\n    var xs: [i64] = [1, 9]\n    match xs.pop():\n        case Some(1): \"one\"\n        case 9: \"nine\"\n        case _: \"other\"")).to_equal("str:nine")
+        expect(lm_run("fn main() -> text:\n    var xs: [(i64, i64)] = [(1, 2), (3, 4)]\n    match xs.pop():\n        case (3, b): \"three {{b}}\"\n        case _: \"other\"")).to_equal("str:three 4")
+        expect(lm_run("fn main() -> text:\n    var xs: [(i64, i64)] = [(1, 2), (3, 4)]\n    match xs.pop():\n        case (a, b): \"{{a}}-{{b}}\"")).to_equal("str:3-4")
+        expect(lm_run("fn main() -> text:\n    var xs: [text] = [\"a\"]\n    match xs.last():\n        case \"q\": \"q\"\n        case n:\n            if n.is_some(): \"some\"\n            else: \"none\"")).to_equal("str:some")
+        expect(lm_run("fn main() -> text:\n    var xs: [i64] = []\n    match xs.last():\n        case n:\n            if n.is_some(): \"some\"\n            else: \"none\"")).to_equal("str:none")

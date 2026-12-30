@@ -1,0 +1,90 @@
+"""
+# Compile `--native` Backend Routing & C-Route Diagnostic Prevention Specification
+
+Prevention coverage for `selfhosted_compile_native_c_route_fails_empty_2026-12-23`:
+- Default `compile --native` (unspecified / `auto` backend) routes to the real
+  in-process native backend (`llvm` / `cranelift` / `native`) instead of falling
+  through to the broken C subprocess route (`aot_c_file`).
+- Explicit `aot_c_file` (`--backend=c`) failures never return an empty diagnostic;
+  they name the unavailable C backend and suggest `--backend=llvm` or `--backend=cranelift`.
+"""
+# @req REQ-SSPEC-COMPILER
+
+use std.spec
+use std.spec.step
+use compiler.driver.driver_public_compile_backends.{
+    aot_c_file,
+    aot_default_native_compile_flags_v1,
+    aot_c_backend_failure_diagnostic_v1
+}
+use app.io.cli_compile.{
+    cli_compile,
+    cli_native_default_backend_v1,
+    cli_native_uses_in_process_driver_v1
+}
+use std.io_runtime.{env_get_nullable, env_set}
+
+val REPRO_FIXTURE = "test/fixtures/repro/bugclose_c1/plain_main.spl"
+
+describe "compile --native default backend routing":
+    it "routes unspecified or auto backend flags to --backend=llvm --native":
+        step("Verify default native compile flags for empty and auto backends")
+        expect(aot_default_native_compile_flags_v1("")).to_equal(["--backend=llvm", "--native"])
+        expect(aot_default_native_compile_flags_v1("auto")).to_equal(["--backend=llvm", "--native"])
+        expect(aot_default_native_compile_flags_v1("cranelift")).to_equal(["--backend=cranelift", "--native"])
+        expect(aot_default_native_compile_flags_v1("llvm")).to_equal(["--backend=llvm", "--native"])
+
+    it "resolves compile --native default backend to llvm in CLI dispatch":
+        step("Verify CLI default backend resolution for --native vs non-native emits")
+        expect(cli_native_default_backend_v1("auto", "native")).to_equal("llvm")
+        expect(cli_native_default_backend_v1("", "native")).to_equal("llvm")
+        expect(cli_native_default_backend_v1("cranelift", "native")).to_equal("cranelift")
+        expect(cli_native_default_backend_v1("native", "native")).to_equal("native")
+        expect(cli_native_default_backend_v1("auto", "elf")).to_equal("auto")
+
+    it "routes default --native, llvm, cranelift, and native backends in-process":
+        step("Verify in-process driver routing without spawning a C subprocess")
+        expect(cli_native_uses_in_process_driver_v1("auto", "native", false)).to_equal(true)
+        expect(cli_native_uses_in_process_driver_v1("", "native", false)).to_equal(true)
+        expect(cli_native_uses_in_process_driver_v1("llvm", "native", false)).to_equal(true)
+        expect(cli_native_uses_in_process_driver_v1("llvm-lib", "native", false)).to_equal(true)
+        expect(cli_native_uses_in_process_driver_v1("cranelift", "native", false)).to_equal(true)
+        expect(cli_native_uses_in_process_driver_v1("native", "native", false)).to_equal(true)
+        expect(cli_native_uses_in_process_driver_v1("auto", "elf", false)).to_equal(false)
+
+    it "validates unsupported --native options before compiling":
+        step("Verify CLI refuses unsupported options on the default --native route")
+        for opt in ["--lto", "--march=native", "--format=bogus", "--coverage-output=cov.sdn"]:
+            expect(cli_compile([REPRO_FIXTURE, "--native", opt])).to_equal(1)
+
+describe "aot_c_file explicit --backend=c failure diagnostic":
+    it "never returns an empty error message and suggests llvm or cranelift":
+        step("Verify diagnostic formatting for empty and populated failure strings")
+        val empty_diag = aot_c_backend_failure_diagnostic_v1("")
+        expect(empty_diag != "").to_equal(true)
+        expect(empty_diag).to_contain("--backend=c")
+        expect(empty_diag).to_contain("--backend=llvm")
+        expect(empty_diag).to_contain("--backend=cranelift")
+
+        val detail_diag = aot_c_backend_failure_diagnostic_v1("PLUG-E-NOTFOUND: backend c is not in the host-only binary")
+        expect(detail_diag).to_contain("PLUG-E-NOTFOUND")
+        expect(detail_diag).to_contain("--backend=llvm")
+        expect(detail_diag).to_contain("--backend=cranelift")
+
+    it "returns a non-empty actionable diagnostic when aot_c_file fails":
+        step("Invoke aot_c_file with an unstartable child binary and inspect the diagnostic")
+        val saved_binary = env_get_nullable("SIMPLE_BINARY") ?? ""
+        val saved_marker = env_get_nullable("SIMPLE_COMPILE_DELEGATED") ?? ""
+        env_set("SIMPLE_BINARY", "lane-c60-no-such-simple")
+        env_set("SIMPLE_COMPILE_DELEGATED", "")
+        val result = aot_c_file(REPRO_FIXTURE, "/tmp/lane_c60_aot_c_out.c")
+        env_set("SIMPLE_BINARY", saved_binary)
+        env_set("SIMPLE_COMPILE_DELEGATED", saved_marker)
+
+        expect(result.is_success()).to_equal(false)
+        val errors = result.get_errors()
+        expect(errors.len()).to_equal(1)
+        expect(errors[0].trim() != "").to_equal(true)
+        expect(errors[0]).to_contain("--backend=c")
+        expect(errors[0]).to_contain("--backend=llvm")
+        expect(errors[0]).to_contain("--backend=cranelift")

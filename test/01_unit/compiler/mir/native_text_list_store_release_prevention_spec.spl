@@ -1,0 +1,224 @@
+# @cover src/compiler/50.mir/array_move/text_array_elem_release_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Adversarial aliasing and lifetime safety for sole-owner `[text]` element release
+
+Verifies under glibc `M_PERTURB=165` (plus `SIMPLE_MEM_HARDEN=1` and
+`SIMPLE_ARRAY_FREE_QUARANTINE=1`) that `text_array_elem_release_v1` fails closed
+and never causes UAF, double-free, or corruption when:
+- an element read (`val t = o[0]`) survives across an overwrite or block boundary,
+- the array is aliased (`val q = o`),
+- the stored RHS local survives after overwrite (`val s = "fresh{i}"; o[0] = s; ...; print s`),
+- the same fresh string local is stored in two slots (`o[0] = s; o[1] = s`),
+- a loop-invariant fresh string is stored across iterations,
+- a non-shared repeat fill (`["hello..."; 4]`) aliases across slots,
+- self-overwrite (`o[0] = o[0]`) occurs,
+- shared string literals (`o[0] = "literal"`, `""`) are stored and overwritten, or
+- an element read is shared into a second list (`o2[0] = o[0]`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+
+fn taer_block_labels(mir: MirModule, suffix: text) -> [text]:
+    var found: [text] = []
+    for k in mir.functions.keys():
+        val f = mir.functions[k]
+        if f.name == suffix or f.name.ends_with("." + suffix):
+            for b in f.blocks:
+                if val lbl = b.label:
+                    found.push(lbl)
+    found
+
+describe "Text list element release adversarial safety, native":
+    if host_os() != "linux":
+        skip("never UAFs or corrupts aliased text elements under M_PERTURB=165", "the link line uses Linux linker flags")
+    else:
+        it "preserves exact values across all adversarial aliasing and lifetime hazards":
+            step("Run 500 rounds of all adversarial cases under M_PERTURB=165")
+            val src = r"""fn case_read_across_overwrite(i: i64) -> text:
+    var o: [text] = ["initial-{i}-01234567890123456"]
+    val t = o[0]
+    o[0] = "fresh-{i}-98765432109876543"
+    val noise = "noise-{i}-zzzzzzzzzzzzzzzzz"
+    "{t}|{o[0]}|{noise.len()}"
+
+fn case_array_aliased(i: i64) -> text:
+    var o: [text] = ["base-{i}-01234567890123456789"]
+    val q = o
+    val before = q[0]
+    o[0] = "updated-{i}-01234567890123456"
+    "{before}|{q[0]}|{o[0]}"
+
+fn case_rhs_survives_overwrite(i: i64) -> text:
+    var o: [text] = [""]
+    val s = "survive-{i}-01234567890123456"
+    o[0] = s
+    o[0] = "other-{i}-9876543210987654321"
+    val noise = "pad-{i}-aaaaaaaaaaaaaaaaaaaa"
+    "{s}|{o[0]}|{noise.len()}"
+
+fn case_two_slots_same_fresh(i: i64) -> text:
+    var o: [text] = ["", ""]
+    val s = "dupslot-{i}-01234567890123456"
+    o[0] = s
+    o[1] = s
+    o[0] = "other-{i}-9876543210987654321"
+    val noise = "pad-{i}-bbbbbbbbbbbbbbbbbbbb"
+    "{o[0]}|{o[1]}|{noise.len()}"
+
+fn case_hoisted_fresh_in_loop(i: i64) -> text:
+    var o: [text] = ["", ""]
+    val s = "hoist-{i}-0123456789012345678"
+    for k in 0..2:
+        o[k] = s
+    o[0] = "replaced-{i}-0123456789012345"
+    "{o[0]}|{o[1]}"
+
+fn case_nonshared_repeat_fill(i: i64) -> text:
+    var o: [text] = ["repeat-fill-non-shared-012345"; 3]
+    o[0] = "fresh-{i}-0123456789012345678"
+    "{o[0]}|{o[1]}|{o[2]}"
+
+fn case_self_overwrite(i: i64) -> text:
+    var o: [text] = ["self-{i}-01234567890123456789"]
+    o[0] = o[0]
+    o[0] = o[0]
+    o[0]
+
+fn case_shared_literals(i: i64) -> text:
+    var o: [text] = ["", "x"]
+    for k in 0..5:
+        o[0] = "literal"
+        o[1] = ""
+        o[0] = "dyn-{i}-{k}-012345678901234"
+        o[0] = "literal"
+    "{o[0]}|{o[1]}"
+
+fn case_cross_block_read(i: i64) -> text:
+    var o: [text] = ["xblock-{i}-012345678901234567"]
+    val t = o[0]
+    if i >= 0:
+        o[0] = "changed-{i}-01234567890123456"
+    "{t}|{o[0]}"
+
+fn case_read_into_second_list(i: i64) -> text:
+    var o1: [text] = ["from1-{i}-0123456789012345678"]
+    var o2: [text] = [""]
+    o2[0] = o1[0]
+    o1[0] = "new1-{i}-98765432109876543210"
+    "{o1[0]}|{o2[0]}"
+
+fn case_self_concat_overwrite(i: i64) -> text:
+    var o: [text] = ["s{i}"]
+    for k in 0..4:
+        o[0] = o[0] + "-{k}"
+    o[0]
+
+fn run_all(i: i64) -> text:
+    val r1 = case_read_across_overwrite(i)
+    val r2 = case_array_aliased(i)
+    val r3 = case_rhs_survives_overwrite(i)
+    val r4 = case_two_slots_same_fresh(i)
+    val r5 = case_hoisted_fresh_in_loop(i)
+    val r6 = case_nonshared_repeat_fill(i)
+    val r7 = case_self_overwrite(i)
+    val r8 = case_shared_literals(i)
+    val r9 = case_cross_block_read(i)
+    val r10 = case_read_into_second_list(i)
+    val r11 = case_self_concat_overwrite(i)
+    "{r1} / {r2} / {r3} / {r4} / {r5} / {r6} / {r7} / {r8} / {r9} / {r10} / {r11}"
+
+fn main():
+    val expected = run_all(7)
+    var mismatches = 0
+    for round in 0..500:
+        val got = run_all(7)
+        if got != expected:
+            mismatches = mismatches + 1
+    print "mismatches={mismatches} r11={case_self_concat_overwrite(7)} r4={case_two_slots_same_fresh(7)}"
+"""
+            expect(native_program_output(src, "text_list_adversarial_safety")).to_equal(
+                "mismatches=0 r11=s7-0-1-2-3 r4=other-7-9876543210987654321|dupslot-7-01234567890123456|26\n"
+            )
+
+        it "emits taer_set_free/taer_drop_body only for proven sole-owner arrays and rejects all hazards":
+            step("Inspect lowered MIR block labels for sole-owner vs disqualified hazard functions")
+            val ir_src = r"""fn sole_owner_fresh(n: i64) -> text:
+    var o: [text] = [""]
+    for i in 0..n:
+        o[0] = "n{i}-0123456789"
+    o[0] + "!"
+
+fn hazard_read_across(n: i64) -> text:
+    var o: [text] = ["init-{n}"]
+    val t = o[0]
+    o[0] = "fresh-{n}"
+    t + o[0]
+
+fn hazard_aliased_array(n: i64) -> text:
+    var o: [text] = ["init-{n}"]
+    val q = o
+    o[0] = "fresh-{n}"
+    q[0] + o[0]
+
+fn hazard_rhs_survives(n: i64) -> text:
+    var o: [text] = [""]
+    val s = "fresh-{n}"
+    o[0] = s
+    o[0] = "other-{n}"
+    s + o[0]
+
+fn hazard_two_slots(n: i64) -> text:
+    var o: [text] = ["", ""]
+    val s = "fresh-{n}"
+    o[0] = s
+    o[1] = s
+    o[0] = "other-{n}"
+    o[1] + o[0]
+
+fn hazard_hoisted_loop(n: i64) -> text:
+    var o: [text] = ["", ""]
+    val s = "fresh-{n}"
+    for i in 0..2:
+        o[i] = s
+    o[0] = "other-{n}"
+    o[1] + o[0]
+
+fn hazard_nonshared_repeat(n: i64) -> text:
+    var o: [text] = ["non-shared-repeat-fill"; 3]
+    o[0] = "fresh-{n}"
+    o[1] + o[0]
+
+fn hazard_self_overwrite(n: i64) -> text:
+    var o: [text] = ["self-{n}"]
+    o[0] = o[0]
+    o[0] + "!"
+
+fn main():
+    print sole_owner_fresh(3)
+"""
+            val ast = parse_full_frontend(ir_src, "taer_prev.spl", "taer_prev", Logger(level: 0))
+            var hl = HirLowering.with_filename("taer_prev.spl")
+            val hir = hl.lower_module(ast)
+            var ml = MirLowering.new(hir.symbols)
+            ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+            ml.prescan_module_struct_names({"taer_prev": hir}, "taer_prev")
+            val mir = ml.lower_module(hir)
+            val sole_labels = taer_block_labels(mir, "sole_owner_fresh")
+            expect(sole_labels.contains("taer_set_free")).to_equal(true)
+            expect(sole_labels.contains("taer_drop_body")).to_equal(true)
+            for hname in ["hazard_read_across", "hazard_aliased_array", "hazard_rhs_survives", "hazard_two_slots", "hazard_hoisted_loop", "hazard_nonshared_repeat", "hazard_self_overwrite"]:
+                val hlabels = taer_block_labels(mir, hname)
+                expect(hlabels.contains("taer_set_free")).to_equal(false)
+                expect(hlabels.contains("taer_drop_body")).to_equal(false)

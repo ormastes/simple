@@ -1,0 +1,252 @@
+"""
+## Purpose and audience
+Purpose: Pin when an unchanged page may be shown again without painting. Every
+input that could change the picture has an example that must paint.
+Audience: browser-engine maintainers.
+
+doc/08_tracking/bug/web_unchanged_page_painted_again_2026-12-23.md
+
+Each negative example first proves that the unchanged frame IS shown, so only
+the one input under test refuses. The pixels are checked by
+web_unchanged_frame_repeat_spec.spl, which needs the whole renderer.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/web_shown_frame.spl
+use std.spec.*
+use common.ui.draw_ir.{
+    DrawIrBatch, DrawIrCommand, DrawIrComposition, DrawIrEmbeddingConfig, DrawIrStyleProp,
+    draw_ir_affine2d, draw_ir_affine_rect, draw_ir_batch, draw_ir_composition, draw_ir_embedding_config,
+    draw_ir_fractional_rect,
+    draw_ir_rect, draw_ir_rect_bounds, draw_ir_style_prop, draw_ir_text_styled
+}
+use common.ui.draw_ir_v4_state.{DRAW_IR_RASTER_COVERAGE_AA}
+use std.gc_async_mut.gpu.browser_engine.web_shown_frame.{
+    WebFrameConditions, WebShownFrame, web_frame_may_repeat
+}
+
+# The engine slot of the renderer in small: a class in a module array.
+class Slot:
+    shown: WebShownFrame
+
+var slots: [Slot] = []
+
+fn conditions() -> WebFrameConditions:
+    WebFrameConditions(
+        width: 40, height: 30, device_scale: 1, scroll_y: 0,
+        animation_time_ms: 0, running_animations: 0, image_resources: 0,
+        text_overlay_target: "", caret_visible: false,
+        lcd_text: "", effect_engine: "")
+
+fn embedding() -> DrawIrEmbeddingConfig:
+    draw_ir_embedding_config("page", "root", 0, 0, 40, 30, 0, 1000, false)
+
+fn list_of(commands: [DrawIrCommand]) -> DrawIrComposition:
+    draw_ir_composition("page", "scene", "cpu", [draw_ir_batch("b0", "cpu", embedding(), commands)])
+
+fn box(color: u32) -> DrawIrCommand:
+    draw_ir_rect("box", 0, 0, 10, 10, color, "")
+
+fn label(value: text, weight: text) -> DrawIrCommand:
+    draw_ir_text_styled("label", 2, 2, value, 0xff000000u32,
+        [draw_ir_style_prop("font-size", "12px"), draw_ir_style_prop("font-weight", weight)], "")
+
+# Built anew on every call: equal content, other objects, other generation.
+fn page() -> DrawIrComposition:
+    list_of([box(0xff0000ffu32), label("text", "400")])
+
+# The examples reach the slot only through functions: a compiled closure sees a
+# module variable as it was when the closure was made.
+fn forget():
+    slots = [Slot(shown: WebShownFrame.unknown())]
+
+# As the renderer does it: the slot is taken out of the pool first.
+fn touch():
+    val user = slots[0]
+    user.shown.touched()
+
+fn paint_over(frame: WebFrameConditions, composition: DrawIrComposition):
+    slots[0].shown.touched()
+    slots[0].shown.painted(frame, composition)
+
+fn paint(frame: WebFrameConditions, composition: DrawIrComposition):
+    forget()
+    slots[0].shown.painted(frame, composition)
+
+fn shows(frame: WebFrameConditions, composition: DrawIrComposition) -> bool:
+    slots[0].shown.shows(frame, composition)
+
+# The page is painted, and it would be repeated.
+fn painted_and_repeatable() -> bool:
+    paint(conditions(), page())
+    shows(conditions(), page())
+
+# Refused both as the asked frame and as the painted one.
+fn never_repeats(frame: WebFrameConditions) -> bool:
+    if web_frame_may_repeat(frame) or not painted_and_repeatable():
+        return false
+    if shows(frame, page()):
+        return false
+    paint(frame, page())
+    not shows(frame, page()) and not shows(conditions(), page())
+
+# Same surface, one list painted, the other asked for, in both directions.
+fn tells_apart(a: DrawIrComposition, b: DrawIrComposition) -> bool:
+    paint(conditions(), a)
+    if not shows(conditions(), a) or shows(conditions(), b):
+        return false
+    paint(conditions(), b)
+    shows(conditions(), b) and not shows(conditions(), a)
+
+describe "a surface shows the frame asked for":
+    it "when the same page was painted, as often as asked":
+        expect(painted_and_repeatable()).to_equal(true)
+        expect(shows(conditions(), page())).to_equal(true)
+        expect(shows(conditions(), page())).to_equal(true)
+
+    it "when an equal display list was built anew":
+        val a = page()
+        val b = page()
+        expect(a.generation == b.generation).to_equal(false)
+        paint(conditions(), a)
+        expect(shows(conditions(), b)).to_equal(true)
+
+    it "never before anything was painted":
+        forget()
+        expect(shows(conditions(), page())).to_equal(false)
+
+describe "the display list decides by content":
+    it "colour":
+        expect(tells_apart(page(), list_of([box(0xffff0000u32), label("text", "400")]))).to_equal(true)
+
+    it "a single letter of a text":
+        expect(tells_apart(page(), list_of([box(0xff0000ffu32), label("texT", "400")]))).to_equal(true)
+
+    it "a style value deep in the last command":
+        expect(tells_apart(page(), list_of([box(0xff0000ffu32), label("text", "700")]))).to_equal(true)
+
+    it "position by one pixel":
+        val moved = draw_ir_rect("box", 1, 0, 10, 10, 0xff0000ffu32, "")
+        expect(tells_apart(page(), list_of([moved, label("text", "400")]))).to_equal(true)
+
+    it "the clip of a command":
+        var clipped = box(0xff0000ffu32)
+        clipped.clip_rect = draw_ir_rect_bounds(0, 0, 5, 5)
+        expect(tells_apart(page(), list_of([clipped, label("text", "400")]))).to_equal(true)
+
+    it "a rotation":
+        var turned = box(0xff0000ffu32)
+        turned.has_transform = true
+        turned.rotation_deg_milli = 45000
+        expect(tells_apart(page(), list_of([turned, label("text", "400")]))).to_equal(true)
+
+    it "a fraction of a pixel":
+        val a = list_of([draw_ir_fractional_rect("box", 0.25, 0.0, 10.0, 10.0, 0xff0000ffu32, "")])
+        val b = list_of([draw_ir_fractional_rect("box", 0.5, 0.0, 10.0, 10.0, 0xff0000ffu32, "")])
+        expect(tells_apart(a, b)).to_equal(true)
+
+    it "an affine matrix":
+        val a = list_of([draw_ir_affine_rect("box", 10.0, 10.0, 0xff0000ffu32,
+            draw_ir_affine2d(1.0, 0.0, 0.0, 1.0, 0.0, 0.0), DRAW_IR_RASTER_COVERAGE_AA, "")])
+        val b = list_of([draw_ir_affine_rect("box", 10.0, 10.0, 0xff0000ffu32,
+            draw_ir_affine2d(1.0, 0.0, 0.0, 1.0, 0.0, 2.0), DRAW_IR_RASTER_COVERAGE_AA, "")])
+        expect(tells_apart(a, b)).to_equal(true)
+
+    it "the paint order":
+        expect(tells_apart(page(), list_of([label("text", "400"), box(0xff0000ffu32)]))).to_equal(true)
+
+    it "a command more or less":
+        expect(tells_apart(page(), list_of([box(0xff0000ffu32)]))).to_equal(true)
+        val none: [DrawIrCommand] = []
+        expect(tells_apart(page(), list_of(none))).to_equal(true)
+
+    it "a batch more":
+        val more = draw_ir_composition("page", "scene", "cpu", [
+            draw_ir_batch("b0", "cpu", embedding(), [box(0xff0000ffu32), label("text", "400")]),
+            draw_ir_batch("b1", "cpu", embedding(), [box(0xff0000ffu32)])])
+        expect(tells_apart(page(), more)).to_equal(true)
+
+describe "a frame is painted":
+    it "when the page changed and changed back":
+        val red = list_of([box(0xffff0000u32), label("text", "400")])
+        expect(painted_and_repeatable()).to_equal(true)
+        # The other page takes the engine and paints.
+        expect(shows(conditions(), red)).to_equal(false)
+        paint_over(conditions(), red)
+        expect(shows(conditions(), page())).to_equal(false)
+        paint_over(conditions(), page())
+        expect(shows(conditions(), page())).to_equal(true)
+
+    it "when the changed page was not painted completely, and changed back":
+        expect(painted_and_repeatable()).to_equal(true)
+        # Taken by the other page, whose painting was not recorded.
+        touch()
+        expect(shows(conditions(), page())).to_equal(false)
+
+    it "when somebody used the engine since":
+        expect(painted_and_repeatable()).to_equal(true)
+        touch()
+        expect(shows(conditions(), page())).to_equal(false)
+
+    it "when the width or the height changed":
+        expect(painted_and_repeatable()).to_equal(true)
+        var wider = conditions()
+        wider.width = 41
+        var higher = conditions()
+        higher.height = 31
+        var turned = conditions()
+        turned.width = 30
+        turned.height = 40
+        expect(shows(wider, page())).to_equal(false)
+        expect(shows(higher, page())).to_equal(false)
+        expect(shows(turned, page())).to_equal(false)
+
+    it "when the device scale changed on a surface of the same size":
+        expect(painted_and_repeatable()).to_equal(true)
+        var sharper = conditions()
+        sharper.device_scale = 2
+        expect(shows(sharper, page())).to_equal(false)
+
+    it "when the animation clock moved":
+        expect(painted_and_repeatable()).to_equal(true)
+        var later = conditions()
+        later.animation_time_ms = 16
+        expect(shows(later, page())).to_equal(false)
+
+    it "when a switch of the painter changed":
+        expect(painted_and_repeatable()).to_equal(true)
+        var lcd = conditions()
+        lcd.lcd_text = "1"
+        var effects = conditions()
+        effects.effect_engine = "1"
+        expect(shows(lcd, page())).to_equal(false)
+        expect(shows(effects, page())).to_equal(false)
+
+describe "a frame is painted every time":
+    it "while an animation runs":
+        var frame = conditions()
+        frame.running_animations = 1
+        expect(never_repeats(frame)).to_equal(true)
+
+    it "while the page is scrolled":
+        var down = conditions()
+        down.scroll_y = 5
+        expect(never_repeats(down)).to_equal(true)
+        var up = conditions()
+        up.scroll_y = -5
+        expect(never_repeats(up)).to_equal(true)
+
+    it "with a text input overlay, its caret shown or hidden":
+        var frame = conditions()
+        frame.text_overlay_target = "field"
+        expect(never_repeats(frame)).to_equal(true)
+        frame.caret_visible = true
+        expect(never_repeats(frame)).to_equal(true)
+
+    it "with a caret alone":
+        var frame = conditions()
+        frame.caret_visible = true
+        expect(never_repeats(frame)).to_equal(true)
+
+    it "with image resources, whose pixels may change in place":
+        var frame = conditions()
+        frame.image_resources = 1
+        expect(never_repeats(frame)).to_equal(true)

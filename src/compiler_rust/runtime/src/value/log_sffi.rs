@@ -54,6 +54,7 @@ pub extern "C" fn scope_levels_dot_has(scope: RuntimeValue) -> bool {
 
 /// Set global log level (0-10)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_log_set_global_level(level: i64) {
     let level = level.clamp(0, 10) as u8;
     if let Ok(mut global) = GLOBAL_LEVEL.lock() {
@@ -63,6 +64,7 @@ pub extern "C" fn rt_log_set_global_level(level: i64) {
 
 /// Get global log level
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_log_get_global_level() -> i64 {
     GLOBAL_LEVEL.lock().map(|g| *g as i64).unwrap_or(4)
 }
@@ -97,6 +99,7 @@ pub extern "C" fn rt_log_set_scope_level(scope_ptr: *const u8, scope_len: u64, l
 
 /// Get log level for a specific scope (returns scope level or global if not set)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_log_get_scope_level(scope_ptr: *const u8, scope_len: u64) -> i64 {
     if scope_ptr.is_null() || scope_len == 0 {
         return rt_log_get_global_level();
@@ -115,6 +118,7 @@ pub extern "C" fn rt_log_get_scope_level(scope_ptr: *const u8, scope_len: u64) -
 
 /// Clear scope-specific log levels
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_log_clear_scope_levels() {
     if let Ok(mut levels) = scope_levels().lock() {
         levels.clear();
@@ -132,6 +136,7 @@ pub extern "C" fn rt_log_clear_scope_levels() {
 /// - `scope_ptr`, `scope_len`: Scope name (e.g., "parser", "gc")
 /// - `msg_ptr`, `msg_len`: Message to log
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_log_emit(level: i64, scope_ptr: *const u8, scope_len: u64, msg_ptr: *const u8, msg_len: u64) {
     // Get current log level for scope
     let current_level = rt_log_get_scope_level(scope_ptr, scope_len);

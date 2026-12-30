@@ -15,6 +15,7 @@
 #ifndef SPL_RUNTIME_MEMTRACK_H
 #define SPL_RUNTIME_MEMTRACK_H
 
+#include "runtime_oom_private.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -92,20 +93,21 @@ void spl_memtrack_clear_listener(void);
 /* ===== Tracked allocation wrappers ===== */
 
 static inline void* spl_rt_malloc(size_t size, const char* tag) {
-    void* p = malloc(size);
-    if (g_memtrack_enabled && p)
+    void* p = rt_oom_malloc(tag, size);
+    if (g_memtrack_enabled)
         spl_memtrack_record(p, (int64_t)size, tag);
     return p;
 }
 
 static inline void* spl_rt_calloc(size_t n, size_t sz, const char* tag) {
-    void* p = calloc(n, sz);
-    if (g_memtrack_enabled && p)
+    void* p = rt_oom_calloc(tag, n, sz);
+    if (g_memtrack_enabled)
         spl_memtrack_record(p, (int64_t)(n * sz), tag);
     return p;
 }
 
-static inline void* spl_rt_realloc(void* ptr, size_t size, const char* tag) {
+/* NULL when memory ran out: for a caller that must release a lock first. */
+static inline void* spl_rt_try_realloc(void* ptr, size_t size, const char* tag) {
     if (g_memtrack_enabled && ptr)
         spl_memtrack_unrecord(ptr);
     void* p = realloc(ptr, size);
@@ -114,11 +116,17 @@ static inline void* spl_rt_realloc(void* ptr, size_t size, const char* tag) {
     return p;
 }
 
+static inline void* spl_rt_realloc(void* ptr, size_t size, const char* tag) {
+    void* p = spl_rt_try_realloc(ptr, size ? size : 1, tag);
+    if (RT_OOM_UNLIKELY(!p)) rt_oom_panic(tag, size);
+    return p;
+}
+
 static inline char* spl_rt_strdup(const char* s, const char* tag) {
     size_t size = strlen(s) + 1;
-    char* p = (char*)malloc(size);
-    if (p) memcpy(p, s, size);
-    if (g_memtrack_enabled && p)
+    char* p = (char*)rt_oom_malloc(tag, size);
+    memcpy(p, s, size);
+    if (g_memtrack_enabled)
         spl_memtrack_record(p, (int64_t)size, tag);
     return p;
 }

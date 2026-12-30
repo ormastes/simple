@@ -1,0 +1,326 @@
+# Native checks of IoDriver behaviour the service pump depends on.
+#
+# 1. Finished byte sends leave no row (they did until 2026-12-22, and every
+#    send scanned them), so the time per send stays flat.
+# 2. driver.spl `_OP_CONNECT` calls the blocking connect inside poll_count, so
+#    one unanswered connect stalls every other operation for its timeout (open).
+# 3. `reuse`: a connection that gets the descriptor number of an ended one sees
+#    none of its bytes, operations or decoder state. Odd rounds end by a peer
+#    reset during a large send, even rounds by cancel_fd and close as the pump
+#    does. Exit 1 on the first violation.
+# 4. `receive raw|text`: accepts one connection, receives until it ends and
+#    prints bytes and time, to compare the two kinds of receive.
+# 5. `idle`: after a send and a receive finished in one poll, an idle
+#    connection must not wake the poll. Exit 1 when it does.
+# 6. `pingpong <host:port> <count> <command>`: a client. Sends the command
+#    line, then <count> times one byte and waits for it to come back, so the
+#    server performs <count> separate reads (TCP would merge bytes that are
+#    sent without waiting). Exit 1 when a byte does not come back unchanged.
+# 7. `pasvleak <host:port> <rounds>`: a client. Each round asks the server
+#    for a child listener ("PASV" -> "PORT <addr>"), connects to it twice and
+#    closes the control connection at once, so the accepts of the children
+#    complete in the batch in which their parent ends. The caller counts the
+#    server's descriptors before and after.
+# Usage: iodriver_defects_main <sends> <unanswering host:port>
+#        iodriver_defects_main reuse <rounds>
+#        iodriver_defects_main receive raw|text
+#        iodriver_defects_main idle <seconds>
+#        iodriver_defects_main pingpong <host:port> <count> <command>
+#        iodriver_defects_main hold <host:port> <count> <stop file>   (idle connections)
+#        iodriver_defects_main pasvleak <host:port> <rounds>
+
+use std.common.text_ascii.{text_from_bytes_pure}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_local_addr, tcp_backend_close, tcp_backend_set_nonblocking}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.sffi.cli_args.{cli_get_args}
+use std.io_runtime.{file_exists}
+
+fn block_of(count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(65u8)
+        i = i + 1
+    out
+
+fn next_result(driver: IoDriver) -> i64:
+    if driver.poll_count(8, 1000) == 1: driver.poll_result(0) else: -100
+
+# Ends one connection with a large send and a receive pending, then uses its
+# descriptor number for a second one. Returns "" or what went wrong.
+fn reuse_round(driver: IoDriver, listen_fd: i64, addr: text, block: [u8], reset: bool) -> text:
+    driver.submit_connect_timeout(addr, 1000)
+    val client = next_result(driver)
+    driver.submit_accept(listen_fd)
+    val server = next_result(driver)
+    if client < 0 or server < 0: return "first connection failed"
+    tcp_backend_set_nonblocking(server, true)
+    # A partial UTF-8 scalar at the end leaves decoder state behind.
+    driver.submit_send_bytes(client, [83u8, 0xEDu8])
+    next_result(driver)
+    driver.submit_recv(server, 64)
+    if next_result(driver) != 2: return "first connection did not receive"
+    if driver._utf8_fds.len() != 1: return "no decoder state to test with"
+    var blocked = false
+    while not blocked:
+        driver.submit_send_bytes(server, block)
+        blocked = driver.poll_count(8, 50) == 0
+    driver.submit_recv(server, 64)
+    if driver._bytes_pending_ids.len() != 1: return "no send pending"
+    if reset:
+        # Closing with unread input makes the kernel send a reset.
+        tcp_backend_close(client)
+        var ended = 0
+        var polls = 0
+        while ended < 2 and polls < 20:
+            val count = driver.poll_count(8, 100)
+            var i = 0
+            while i < count:
+                if driver.poll_result(i) > 0: return "an operation succeeded after the reset"
+                i = i + 1
+            ended = ended + count
+            polls = polls + 1
+        if ended != 2: return "{2 - ended} operation(s) still pending after the reset"
+        if driver._bytes_pending_ids.len() != 0: return "the send row survived the reset"
+    driver.cancel_fd(server)
+    if driver._bytes_pending_ids.len() != 0: return "the send row survived cancel_fd"
+    driver.submit_close(server)
+    driver.poll_count(8, 100)
+    if not reset: tcp_backend_close(client)
+
+    driver.submit_connect_timeout(addr, 1000)
+    val client2 = next_result(driver)
+    driver.submit_accept(listen_fd)
+    val server2 = next_result(driver)
+    if server2 != server and client2 != server: return "descriptor {server} was not reused"
+    if driver._utf8_fds.len() != 0: return "decoder state survived"
+    driver.submit_recv(server2, 64)
+    driver.submit_recv(client2, 64)
+    if driver.poll_count(8, 20) != 0: return "the new connection received something nobody sent"
+    driver.submit_send_bytes(client2, [66u8])
+    driver.submit_send_bytes(server2, [67u8])
+    var seen = 0
+    var polls2 = 0
+    while seen < 4 and polls2 < 20:
+        val count2 = driver.poll_count(8, 100)
+        var k = 0
+        while k < count2:
+            if driver.poll_result(k) != 1: return "wrong length {driver.poll_result(k)}"
+            val got = driver.poll_recv_bytes(k)
+            if got.len() > 0:
+                val expected = if driver.poll_fd(k) == server2: 66u8 else: 67u8
+                if got.len() != 1 or got[0] != expected or driver.poll_data(k).len() != 1:
+                    return "foreign bytes on descriptor {driver.poll_fd(k)}"
+            k = k + 1
+        seen = seen + count2
+        polls2 = polls2 + 1
+    if seen != 4: return "exchange incomplete: {seen} of 4"
+    driver.cancel_fd(server2)
+    driver.cancel_fd(client2)
+    tcp_backend_close(server2)
+    tcp_backend_close(client2)
+    ""
+
+fn check_reuse(rounds: i64) -> i64:
+    var driver = IoDriver.new()
+    val listen_fd = tcp_backend_bind("127.0.0.1:0")
+    val addr = tcp_backend_local_addr(listen_fd) ?? ""
+    val block = block_of(1048576)
+    var n = 1
+    while n <= rounds:
+        val problem = reuse_round(driver, listen_fd, addr, block, n % 2 == 1)
+        if problem != "":
+            print "FAIL — round {n}: {problem}"
+            return 1
+        n = n + 1
+    print "PASS — {rounds} descriptor reuse round(s) checked"
+    0
+
+fn receive_all(raw: bool) -> i64:
+    var driver = IoDriver.new()
+    val listen_fd = tcp_backend_bind("127.0.0.1:0")
+    val addr = tcp_backend_local_addr(listen_fd) ?? ""
+    print "listening {addr}"
+    driver.submit_accept(listen_fd)
+    while driver.poll_count(8, 1000) == 0:
+        pass_do_nothing
+    val fd = driver.poll_result(0)
+    val started = time_now_nanos()
+    var total = 0
+    var got = 1
+    while got > 0:
+        if raw:
+            driver.submit_recv_raw(fd, 65536)
+        else:
+            driver.submit_recv(fd, 65536)
+        while driver.poll_count(8, 1000) == 0:
+            pass_do_nothing
+        got = driver.poll_result(0)
+        if got > 0:
+            total = total + got
+    print "raw={raw} bytes={total} ms={(time_now_nanos() - started) / 1000000}"
+    0
+
+fn check_idle(seconds: i64) -> i64:
+    var driver = IoDriver.new()
+    val listen_fd = tcp_backend_bind("127.0.0.1:0")
+    driver.submit_connect_timeout(tcp_backend_local_addr(listen_fd) ?? "", 1000)
+    val client = next_result(driver)
+    driver.submit_accept(listen_fd)
+    val server = next_result(driver)
+    driver.submit_send_bytes(client, [66u8])
+    next_result(driver)
+    driver.submit_recv_raw(server, 64)
+    driver.submit_send_bytes(server, [67u8])
+    if driver.poll_count(8, 1000) != 2:
+        print "FAIL — the send and the receive did not finish in one poll"
+        return 1
+    driver.submit_accept(listen_fd)
+    val started = time_now_nanos()
+    var polls = 0
+    while time_now_nanos() - started < seconds * 1000000000:
+        driver.poll_count(8, 500)
+        polls = polls + 1
+    if polls > seconds * 2 + 2:
+        print "FAIL — {polls} polls of 500 ms returned in {seconds} s"
+        return 1
+    print "PASS — {polls} polls of 500 ms in {seconds} s"
+    0
+
+# Receives until `want` bytes arrived; returns the last one, or -1.
+fn receive_exactly(driver: IoDriver, fd: i64, want: i64) -> i64:
+    var got = 0
+    var last = -1
+    while got < want:
+        driver.submit_recv_raw(fd, 64)
+        if driver.poll_count(8, 5000) != 1 or driver.poll_result(0) <= 0:
+            return -1
+        val part = driver.poll_recv_bytes(0)
+        got = got + part.len()
+        last = part[part.len() - 1].to_i64()
+    last
+
+fn pingpong(addr: text, count: i64, command: text) -> i64:
+    var driver = IoDriver.new()
+    driver.submit_connect_timeout(addr, 2000)
+    val fd = next_result(driver)
+    if fd < 0:
+        print "FAIL — cannot connect to {addr}"
+        return 1
+    driver.submit_send_bytes(fd, "{command}\n".bytes())
+    next_result(driver)
+    if receive_exactly(driver, fd, 3) != 10:
+        print "FAIL — no GO line"
+        return 1
+    val started = time_now_nanos()
+    var n = 0
+    while n < count:
+        val byte = 33 + n % 90
+        driver.submit_send_bytes(fd, [byte.to_u8()])
+        if next_result(driver) != 1 or receive_exactly(driver, fd, 1) != byte:
+            print "FAIL — byte {n} did not come back"
+            return 1
+        n = n + 1
+    print "PASS — {count} one-byte round trips in {(time_now_nanos() - started) / 1000000} ms"
+    tcp_backend_close(fd)
+    0
+
+# Opens `count` connections and holds them idle until `stop_file` exists.
+fn hold(addr: text, count: i64, stop_file: text) -> i64:
+    var driver = IoDriver.new()
+    var fds: [i64] = []
+    while fds.len() < count:
+        driver.submit_connect_timeout(addr, 5000)
+        val fd = next_result(driver)
+        if fd < 0:
+            print "FAIL — connection {fds.len()} of {count} refused"
+            return 1
+        fds.push(fd)
+    print "holding {fds.len()}"
+    while not file_exists(stop_file):
+        driver.submit_timeout(100)
+        next_result(driver)
+    for fd in fds:
+        tcp_backend_close(fd)
+    0
+
+fn pasvleak(addr: text, rounds: i64) -> i64:
+    var driver = IoDriver.new()
+    var n = 0
+    while n < rounds:
+        driver.submit_connect_timeout(addr, 2000)
+        val control = next_result(driver)
+        if control < 0:
+            print "FAIL — cannot connect to {addr}"
+            return 1
+        driver.submit_send_bytes(control, "PASV\n".bytes())
+        next_result(driver)
+        # "PORT 127.0.0.1:<port>\n"
+        var line: [u8] = []
+        while line.len() == 0 or line[line.len() - 1].to_i64() != 10:
+            driver.submit_recv_raw(control, 64)
+            if driver.poll_count(8, 5000) != 1 or driver.poll_result(0) <= 0:
+                print "FAIL — no PORT line in round {n}"
+                return 1
+            for byte in driver.poll_recv_bytes(0):
+                line.push(byte)
+        val port_addr = text_from_bytes_pure(line[5:line.len() - 1])
+        driver.submit_connect_timeout(port_addr, 2000)
+        val first = next_result(driver)
+        driver.submit_connect_timeout(port_addr, 2000)
+        val second = next_result(driver)
+        tcp_backend_close(control)
+        if first >= 0:
+            tcp_backend_close(first)
+        if second >= 0:
+            tcp_backend_close(second)
+        n = n + 1
+    print "PASS — {rounds} round(s) of child listener, two connections and a closed parent"
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 3:
+        print "usage: iodriver_defects_main <sends> <unanswering host:port>"
+        return 2
+    if args[1] == "receive":
+        return receive_all(args[2] == "raw")
+    if args[1] == "pingpong" and args.len() > 4:
+        return pingpong(args[2], args[3].to_int() ?? 0, args[4])
+    if args[1] == "hold" and args.len() > 4:
+        return hold(args[2], args[3].to_int() ?? 0, args[4])
+    if args[1] == "pasvleak" and args.len() > 3:
+        return pasvleak(args[2], args[3].to_int() ?? 0)
+    if args[1] == "idle":
+        return check_idle(args[2].to_int() ?? 5)
+    if args[1] == "reuse":
+        return check_reuse(args[2].to_int() ?? 1)
+    val sends = args[1].to_int() ?? 0
+    var driver = IoDriver.new()
+    val listen_fd = tcp_backend_bind("127.0.0.1:0")
+    driver.submit_connect_timeout(tcp_backend_local_addr(listen_fd) ?? "", 1000)
+    driver.poll_count(8, 1000)
+    val client = driver.poll_result(0)
+    driver.submit_accept(listen_fd)
+    driver.poll_count(8, 1000)
+    val peer = driver.poll_result(0)
+    var done = 0
+    var started = time_now_nanos()
+    while done < sends:
+        driver.submit_send_bytes(client, "x".bytes())
+        driver.poll_count(8, 1000)
+        driver.submit_recv(peer, 64)
+        driver.poll_count(8, 1000)
+        done = done + 1
+        if done % (sends / 4) == 0:
+            val now = time_now_nanos()
+            print "sends={done} retained_rows={driver._bytes_pending_ids.len()} quarter_ms={(now - started) / 1000000}"
+            started = now
+    driver.submit_accept(listen_fd)
+    driver.submit_connect_timeout(args[2], 2000)
+    started = time_now_nanos()
+    driver.poll_count(8, 10)
+    print "poll_count(timeout 10 ms) with one pending connect took {(time_now_nanos() - started) / 1000000} ms"
+    driver.close()
+    0

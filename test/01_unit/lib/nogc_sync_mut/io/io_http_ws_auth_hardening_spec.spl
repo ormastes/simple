@@ -1,0 +1,222 @@
+# @req REQ-SSPEC-LIB
+# Focused regression spec for S25 IO HTTP, WS, Auth, SFFI, and Ed25519 hardening.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.http_client_core.{
+    rt_http_client_set_header, http_client_default_headers, http_client_forget_headers,
+    http_request_raw, http_request_raw_timeout, rt_http_upload,
+    win_https_get_bounded_raw_v1, _http_split_header_lines, _http_select_upload_boundary,
+    _http_mime_param_valid
+}
+use std.nogc_sync_mut.io.http_server_core.{
+    rt_http_server_create, rt_http_server_route, rt_http_server_static,
+    rt_http_server_destroy, http_server_echo_response
+}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, http_method_from_text}
+use std.nogc_sync_mut.io.ws_client_core.{
+    _ws_split_url, ws_fd_write_frame, ws_fd_read_frame
+}
+use std.nogc_sync_mut.io.browser_net_runtime.{
+    browser_dns_lookup, browser_tls_connect, browser_tls_connect_address,
+    browser_tls_write, browser_tls_write_timeout, browser_tls_read,
+    browser_tls_read_timeout, browser_tls_read_bytes_timeout
+}
+use std.nogc_sync_mut.io.ftp_sffi.{ftp_connect_timeout}
+use std.nogc_sync_mut.io.crypto_sffi.{entropy_hex_valid_for}
+use std.nogc_sync_mut.io.dh_sffi.{dh_curve25519_shared_secret}
+use std.nogc_sync_mut.io.compress_sffi.{_archive_path_safe}
+use std.nogc_sync_mut.io.ipc_frame_v1.{ipc_frame_declared_len_v1, ipc_frame_decode_v1, ipc_frame_encode_v1}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_async_mut.concurrent.thread.{thread_spawn_with_args}
+use std.common.crypto.ed25519.{pure_ed25519_self_test, pure_ed25519_verify}
+
+fn _send_raw_ws_bytes(listen_fd: i64, payload: [u8]) -> i64:
+    val listener = TcpListener(fd: listen_fd, open: true)
+    val fd = listener.accept_fd_timeout(5000)
+    if fd < 0:
+        return -1
+    var stream = TcpStream.from_accepted_fd(fd)
+    val _w = stream.write_all(payload)
+    val _c = stream.close()
+    0
+
+fn _read_ws_frame_from_raw(raw: [u8]) -> (i64, bool, [u8]):
+    val listener = match TcpListener.bind("127.0.0.1:0"):
+        Err(e): panic("bind failed: {e.message}")
+        Ok(l): l
+    val addr = match listener.local_addr():
+        Err(e): panic("local_addr failed: {e.message}")
+        Ok(a): a
+    var server = thread_spawn_with_args(listener.fd, raw, \lfd, data:
+        _send_raw_ws_bytes(lfd, data)
+    )
+    val fd = TcpStream.connect_fd_timeout(addr, 5000)
+    val frame = ws_fd_read_frame(fd)
+    var s = TcpStream.from_accepted_fd(fd)
+    val _sc = s.close()
+    val _j = server.join()
+    var l = listener
+    val _lc = l.close()
+    frame
+
+describe "HTTP client and server hardening":
+    it "rejects CRLF, NUL, and whitespace header injection":
+        val cid: i64 = 99001
+        http_client_forget_headers(cid)
+        expect(rt_http_client_set_header(cid, "X-Good", "ok")).to_equal(true)
+        expect(rt_http_client_set_header(cid, "X-Bad\r", "v")).to_equal(false)
+        expect(rt_http_client_set_header(cid, "X-Bad\n", "v")).to_equal(false)
+        expect(rt_http_client_set_header(cid, "X-Bad\0", "v")).to_equal(false)
+        expect(rt_http_client_set_header(cid, "X Bad", "v")).to_equal(false)
+        expect(rt_http_client_set_header(cid, "X\tBad", "v")).to_equal(false)
+        expect(rt_http_client_set_header(cid, "X-Ok", "a\rb")).to_equal(false)
+        expect(rt_http_client_set_header(cid, "X-Ok", "a\nb")).to_equal(false)
+        expect(rt_http_client_set_header(cid, "X-Ok", "a\0b")).to_equal(false)
+        expect(http_client_default_headers(cid).len()).to_equal(1)
+        http_client_forget_headers(cid)
+
+    it "caps per-client default headers at 256":
+        val cid: i64 = 99002
+        http_client_forget_headers(cid)
+        var i: i64 = 0
+        while i < 256:
+            expect(rt_http_client_set_header(cid, "X-H-{i}", "v")).to_equal(true)
+            i = i + 1
+        expect(rt_http_client_set_header(cid, "X-Overflow", "v")).to_equal(false)
+        http_client_forget_headers(cid)
+
+    it "normalizes CRLF header text and rejects bare CR and NUL":
+        val ok = _http_split_header_lines("A: 1\r\nB: 2\r\n\n").unwrap()
+        expect(ok.len()).to_equal(2)
+        expect(ok[0]).to_equal("A: 1")
+        expect(ok[1]).to_equal("B: 2")
+        expect(_http_split_header_lines("A: 1\r2").is_err()).to_equal(true)
+        expect(_http_split_header_lines("A: 1\0" + "2").is_err()).to_equal(true)
+        expect(http_request_raw("GET", "http://127.0.0.1:1/", "A: 1\r2", "").0).to_equal(-1)
+        expect(http_request_raw_timeout("GET", "http://127.0.0.1:1/", "A: 1\0", "", 100).0).to_equal(-1)
+
+    it "rejects negative WinHTTP bounds and unsafe upload params":
+        expect(win_https_get_bounded_raw_v1("https://127.0.0.1/", "127.0.0.1", [], -1, 10).0).to_equal(-1)
+        expect(win_https_get_bounded_raw_v1("https://127.0.0.1/", "127.0.0.1", [], 100, -1).0).to_equal(-1)
+        expect(_http_mime_param_valid("file")).to_equal(true)
+        expect(_http_mime_param_valid("")).to_equal(false)
+        expect(_http_mime_param_valid("a\"b")).to_equal(false)
+        expect(_http_mime_param_valid("a\rb")).to_equal(false)
+        expect(_http_mime_param_valid("a\nb")).to_equal(false)
+        expect(_http_mime_param_valid("a\0b")).to_equal(false)
+        expect(rt_http_upload("http://127.0.0.1:1/", "/no/such/file", "bad\"name").0).to_equal(0)
+        val b = _http_select_upload_boundary("contains ------SimpleUploadBoundary7d1f marker")
+        expect(b).to_equal("----SimpleUploadBoundary7d1f_1")
+
+    it "rejects CTL chars in server route/static and echoes headers cleanly":
+        val srv = rt_http_server_create(0)
+        expect(srv).to_be_greater_than(0)
+        expect(rt_http_server_route(srv, "GET\r\n", "/", "ok")).to_equal(false)
+        expect(rt_http_server_route(srv, "GET", "/a\nb", "ok")).to_equal(false)
+        expect(rt_http_server_route(srv, "GET", "/a\0b", "ok")).to_equal(false)
+        expect(rt_http_server_static(srv, "/s\r", "./pub")).to_equal(false)
+        expect(rt_http_server_static(srv, "/s", "./p\0ub")).to_equal(false)
+        rt_http_server_destroy(srv)
+        val req = HttpRequest(
+            method: http_method_from_text("GET"),
+            path: "/echo",
+            query: "",
+            version: "HTTP/1.1",
+            headers: [("X-A", "1"), ("X-B", "2")],
+            body: "hi"
+        )
+        val resp = http_server_echo_response(req)
+        expect(resp.body).to_contain("X-A: 1\nX-B: 2\n\nhi")
+
+describe "WebSocket client hardening":
+    it "rejects CRLF, whitespace, userinfo, backslash, and bad ports in URLs":
+        expect(_ws_split_url("ws://127.0.0.1:80/\r\nX-Evil: 1").0).to_equal("")
+        expect(_ws_split_url("ws://127.0.0.1:80/a b").0).to_equal("")
+        expect(_ws_split_url("ws://127.0.0.1:80/a\0b").0).to_equal("")
+        expect(_ws_split_url("ws://user@127.0.0.1:80/").0).to_equal("")
+        expect(_ws_split_url("ws://127.0.0.1\\evil/").0).to_equal("")
+        expect(_ws_split_url("ws://127.0.0.1:0/").0).to_equal("")
+        expect(_ws_split_url("ws://127.0.0.1:65536/").0).to_equal("")
+        expect(_ws_split_url("ws://127.0.0.1:abc/").0).to_equal("")
+        val v6 = _ws_split_url("ws://[::1]/chat#frag")
+        expect(v6.0).to_equal("[::1]:80")
+        expect(v6.1).to_equal("[::1]")
+        expect(v6.2).to_equal("/chat")
+        val v6p = _ws_split_url("ws://[::1]:9000/ws")
+        expect(v6p.0).to_equal("[::1]:9000")
+        expect(v6p.2).to_equal("/ws")
+
+    it "rejects invalid write opcodes and oversized control frames":
+        expect(ws_fd_write_frame(1, 16, [], true)).to_equal(false)
+        expect(ws_fd_write_frame(1, -1, [], true)).to_equal(false)
+        var big: [u8] = []
+        var i: i64 = 0
+        while i < 126:
+            big.push(65u8)
+            i = i + 1
+        expect(ws_fd_write_frame(1, 9, big, true)).to_equal(false)
+
+    it "rejects malformed RFC 6455 frames including 64-bit DoS lengths":
+        # RSV1 bit set
+        expect(_read_ws_frame_from_raw([0xC1u8, 0x00u8]).0).to_equal(-1)
+        # Reserved opcode 3
+        expect(_read_ws_frame_from_raw([0x83u8, 0x00u8]).0).to_equal(-1)
+        # Fragmented PING
+        expect(_read_ws_frame_from_raw([0x09u8, 0x00u8]).0).to_equal(-1)
+        # Control frame > 125 bytes
+        expect(_read_ws_frame_from_raw([0x89u8, 126u8, 0x00u8, 126u8]).0).to_equal(-1)
+        # 64-bit length exceeding WS_MAX_FRAME_BYTES (32 MiB)
+        expect(_read_ws_frame_from_raw([0x82u8, 127u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]).0).to_equal(-1)
+
+describe "browser_net, ftp, crypto, dh, compress, ipc, and ed25519 hardening":
+    it "validates browser_net_runtime arguments":
+        expect(browser_dns_lookup("")).to_equal("")
+        expect(browser_dns_lookup("example.com\r\n")).to_equal("")
+        expect(browser_tls_connect("example.com", 0, "example.com").is_err()).to_equal(true)
+        expect(browser_tls_connect("example.com", 65536, "example.com").is_err()).to_equal(true)
+        expect(browser_tls_connect("bad\nhost", 443, "example.com").is_err()).to_equal(true)
+        expect(browser_tls_connect_address("127.0.0.1", 443, "sni", -1).is_err()).to_equal(true)
+        expect(browser_tls_write(-1, "x").is_err()).to_equal(true)
+        expect(browser_tls_write_timeout(1, "x", -1).is_err()).to_equal(true)
+        expect(browser_tls_read(-1, 16).is_err()).to_equal(true)
+        expect(browser_tls_read(1, -1).is_err()).to_equal(true)
+        expect(browser_tls_read_timeout(1, 16, -5).is_err()).to_equal(true)
+        expect(browser_tls_read_bytes_timeout(1, -1, 100).is_err()).to_equal(true)
+
+    it "validates ftp_connect_timeout host, port, and timeout":
+        expect(ftp_connect_timeout("", 21, 1000).is_valid).to_equal(false)
+        expect(ftp_connect_timeout("host\r\n", 21, 1000).is_valid).to_equal(false)
+        expect(ftp_connect_timeout("127.0.0.1", 0, 1000).is_valid).to_equal(false)
+        expect(ftp_connect_timeout("127.0.0.1", 70000, 1000).is_valid).to_equal(false)
+        expect(ftp_connect_timeout("127.0.0.1", 21, 0).is_valid).to_equal(false)
+
+    it "prevents overflow and byte/char unit mismatch in entropy_hex_valid_for":
+        expect(entropy_hex_valid_for("01", 4611686018427387904)).to_equal(false)
+        expect(entropy_hex_valid_for("0123456789abcdef\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9", 16)).to_equal(false)
+
+    it "rejects out-of-range peer public key bytes in dh_curve25519_shared_secret":
+        var bad_pub: [i64] = []
+        var i: i64 = 0
+        while i < 32:
+            bad_pub.push(0)
+            i = i + 1
+        bad_pub[0] = 256
+        expect(dh_curve25519_shared_secret(1, bad_pub).is_err()).to_equal(true)
+        bad_pub[0] = -1
+        expect(dh_curve25519_shared_secret(1, bad_pub).is_err()).to_equal(true)
+
+    it "rejects archive traversal paths in compress_sffi":
+        expect(_archive_path_safe("data/file.txt")).to_equal(true)
+        expect(_archive_path_safe("")).to_equal(false)
+        expect(_archive_path_safe("/etc/passwd")).to_equal(false)
+        expect(_archive_path_safe("\\windows\\win.ini")).to_equal(false)
+        expect(_archive_path_safe("C:\\evil")).to_equal(false)
+        expect(_archive_path_safe("../escape")).to_equal(false)
+        expect(_archive_path_safe("a/../b")).to_equal(false)
+        expect(_archive_path_safe("a\0b")).to_equal(false)
+
+    it "rejects oversized ipc frames and passes ed25519 self-test":
+        expect(ipc_frame_declared_len_v1([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])).to_equal(-2)
+        expect(ipc_frame_decode_v1([0x01u8, 0x00u8, 0x00u8, 0x01u8]).is_err()).to_equal(true)
+        expect(ipc_frame_encode_v1([]).is_ok()).to_equal(true)
+        expect(pure_ed25519_self_test().is_ok()).to_equal(true)
+        expect(pure_ed25519_verify([], [], [])).to_equal(false)

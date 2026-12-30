@@ -1,0 +1,139 @@
+"""Escaped text means the same to a check and to the code behind it: the path
+that a proxy forwards, the query of a request and a form."""
+
+use std.spec
+use std.gc_async_mut.http_server.handler.{parse_query_params}
+use std.gc_sync_mut.http_server.handler.{url_decode as gc_sync_url_decode}
+use std.gc_sync_mut.oauth.utilities.{url_decode as oauth_url_decode}
+use std.http_server.config.{parse_config_text}
+use std.http_server.error.{error_message}
+use std.http_server.proxy.{async_proxy_plan, async_proxy_serialize_request}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{HttpServer}
+use std.http_server.shared.{parse_http_request}
+use std.nogc_sync_mut.http_server.proxy.{reverse_proxy_route_with_limits, reverse_proxy_stream}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer}
+use std.nogc_sync_mut.http_server.types.{HttpRequest}
+use std.nogc_sync_mut.io.tcp.{Shutdown, TcpListener, TcpStream}
+use std.nogc_async_mut.web_framework.router.{WebRouter}
+use std.nogc_sync_mut.web_framework.form_parser.{parse_url_encoded, parse_url_encoded_utf8}
+use std.nogc_sync_mut.web_framework.route_types.{RouteEntry, RouteMethod}
+use std.gc_async_mut.security.sanitize.{is_path_traversal as gc_is_path_traversal}
+use std.nogc_async_mut.security.sanitize.{is_path_traversal, sanitize_path}
+use std.nogc_sync_mut.security.sanitize.{is_path_traversal as sync_is_path_traversal}
+
+# "/admin" is kept away from the server behind the proxy.
+val KEPT = ["/admin", "/%61dmin", "/%61%64%6D%69%6e/users", "/admin%2Fusers"]
+val FORWARDED = [("/public/a", "/public/a"), ("/%70ublic/%7ea?q=%61%2f", "/public/~a?q=%61%2f"), ("/public%2fa", "/public%2Fa"), ("/public/%2561dmin", "/public/%2561dmin")]
+
+val PROXY_CONFIG = """
+server:
+  listen: "127.0.0.1:0"
+  worker_count: 1
+  locations:
+    - pattern: "/admin"
+      handler: kept
+    - pattern: "/"
+      handler: proxy
+      proxy_pass: "behind"
+  upstreams:
+    - name: "behind"
+      servers:
+        - addr: "127.0.0.1:1"
+"""
+
+fn head(path: text) -> text:
+    "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+
+fn first_line(wire: text) -> text:
+    wire.split("\r\n")[0]
+
+fn through_sync_proxy(path: text) -> text:
+    """The request line that the server behind a synchronous proxy gets, else the
+    status line of the client. The server behind never answers."""
+    val behind = TcpListener.bind("127.0.0.1:0").unwrap()
+    val route = reverse_proxy_route_with_limits("/", behind.local_addr().unwrap(), 1000, 50, 65536)
+    fn forward(req: HttpRequest, stream: TcpStream) -> bool:
+        if req.path.starts_with("/admin"):
+            stream.write_text("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        else:
+            reverse_proxy_stream(stream, req, route)
+        true
+    val front = TcpListener.bind("127.0.0.1:0").unwrap()
+    val client = TcpStream.connect(front.local_addr().unwrap()).unwrap()
+    client.write_all(head(path).bytes())
+    client.shutdown(Shutdown.Write)
+    SimpleHttpServer.new("127.0.0.1", 0, Router.new()).with_stream_handler(forward).handle_connection(front.accept().unwrap())
+    var seen = text.from_bytes(client.read(65536).unwrap())
+    if not seen.contains("403"):
+        seen = text.from_bytes(behind.accept().unwrap().read(65536).unwrap())
+    client.close()
+    front.close()
+    behind.close()
+    first_line(seen)
+
+fn through_async_proxy(path: text) -> text:
+    """The same for the location that the asynchronous router chooses."""
+    val config = parse_config_text(PROXY_CONFIG).unwrap()
+    val request = parse_http_request(head(path)).unwrap()
+    val found = AsyncRouter.new(config.locations).route(request).unwrap()
+    val target = async_proxy_plan(found.0, request, config.upstreams, 0)
+    if target.ok: first_line(async_proxy_serialize_request(request, target.upstream_addr)) else: found.0.handler_type
+
+describe "a path that is kept away from the server behind a proxy":
+    it "is kept in every spelling by the synchronous server":
+        for path in KEPT:
+            expect("{path} {through_sync_proxy(path)}").to_equal("{path} HTTP/1.1 403 Forbidden")
+
+    it "is kept in every spelling by the asynchronous server":
+        for path in KEPT:
+            expect("{path} {through_async_proxy(path)}").to_equal("{path} kept")
+
+    it "does not change what the other paths mean":
+        for pair in FORWARDED:
+            expect(through_sync_proxy(pair.0)).to_equal("GET {pair.1} HTTP/1.1")
+            expect(through_async_proxy(pair.0)).to_equal("GET {pair.1} HTTP/1.1")
+
+describe "a location that lists middlewares":
+    it "stops the start, because the server would not run them":
+        val source = PROXY_CONFIG.replace("      handler: kept\n", "      handler: kept\n      middlewares: [auth, limit]\n")
+        val server = HttpServer.new(parse_config_text(source).unwrap())
+        match server.start():
+            Ok(_):
+                server.stop()
+                fail("the server started")
+            Err(error):
+                expect(error_message(error)).to_contain("location '/admin' lists middlewares (auth, limit)")
+
+    it "also for a second route of the same pattern":
+        var router = WebRouter.new().get("/a", "a", "show")
+        router.routes.push(RouteEntry(method: RouteMethod.POST, pattern: "/a", controller_name: "a", action_name: "save", middlewares: ["auth"]))
+        var config = parse_config_text(PROXY_CONFIG).unwrap()
+        config.locations = router.to_location_configs()
+        val server = HttpServer.new(config)
+        match server.start():
+            Ok(_):
+                server.stop()
+                fail("the server started")
+            Err(error):
+                expect(error_message(error)).to_contain("location '/a' lists middlewares (auth)")
+
+describe "is_path_traversal":
+    it "finds every mix of plain and escaped dots":
+        for path in ["/a/../b", "/a/.%2e/b", "/a/%2e./b", "/a/%2E%2e/b", "/a/%252e%252E/b", "/a/.%252e/b", "/a/%252e%2e/b", "a\\..\\b", "/a%00"]:
+            expect("{path} {is_path_traversal(path)} {gc_is_path_traversal(path)} {sync_is_path_traversal(path)}").to_equal("{path} true true true")
+        for path in ["/a/.b", "/a/%2eb", "/v1.2/a.b"]:
+            expect("{path} {is_path_traversal(path)} {gc_is_path_traversal(path)} {sync_is_path_traversal(path)}").to_equal("{path} false false false")
+        expect(sanitize_path("a/%2e./b").is_err()).to_equal(true)
+
+describe "escaped values":
+    it "are decoded once and as UTF-8 in a query":
+        val pairs = parse_query_params("a=%252F&b=%2f&c=caf%C3%A9+x&d=%FF")
+        expect(pairs.map(\pair: pair[1])).to_equal(["%2F", "/", "café x", "\u{FFFD}"])
+        expect(gc_sync_url_decode("%252F")).to_equal("%2F")
+        expect(oauth_url_decode("4%2F0A%2b")).to_equal("4/0A+")
+
+    it "are the same for both form parsers":
+        for value in ["%252F", "caf%C3%A9+x", "%FF", "a%zz", "a%"]:
+            expect(parse_url_encoded_utf8("v={value}")["v"]).to_equal(parse_url_encoded("v={value}")["v"])

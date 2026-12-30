@@ -1,0 +1,34 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/hir/lower/lowerer.rs
+"""Regression guard for jit_caret_392_unregistered_externs_hybrid_splice_2026-11-13.
+
+`use abi.{labs as native_abs}` in a DEPENDENCY module links the declared name.
+The alias name used to reach codegen as an undefined symbol, so strict JIT
+refused the whole program (`src/app/llm_caret/main.spl --help`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+describe "seed JIT aliased extern in a dependency module":
+    it "links the declared extern, as the interpreter does":
+        val dir = get_temp_dir() + "/jit_dep_alias_{getpid()}_{time_now_unix_micros()}"
+        val _ = dir_create_all(dir)
+        val _ = file_write(dir + "/abi.spl", "pub extern fn labs(value: i64) -> i64\n")
+        val _ = file_write(dir + "/dep.spl",
+            "use abi.\{labs as native_abs}\n\npub fn magnitude(value: i64) -> i64:\n    unsafe:\n        native_abs(value)\n")
+        val main_path = dir + "/main.spl"
+        val _ = file_write(main_path, "use dep.\{magnitude}\n\nfn main():\n    print \"magnitude=\{magnitude(-7)}\"\n")
+        val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+        env_set("SIMPLE_JIT_STRICT", "1")
+        val (out, err, rc) = run_under_engine(main_path, "jit")
+        if prev == "":
+            val _ = env_remove_process("SIMPLE_JIT_STRICT")
+        else:
+            env_set("SIMPLE_JIT_STRICT", prev)
+        val _ = dir_remove_all(dir)
+        if rc != 0: print "jit failed rc={rc} out={out} err={err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("magnitude=7")

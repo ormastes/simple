@@ -1,0 +1,75 @@
+#!/bin/sh
+# Run the actual workflow step on synthetic PR merges.
+# Bug: tree_size_gate_accepts_merge_of_damaged_head_2026-12-23
+# usage: merge_tree_size_base_test.shs [damaged|stated|promotion]  (default: all)
+set -eu
+cd "$(dirname "$0")/../../.."
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+want=${1:-all}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export RUNNER_TEMP="$tmp"
+awk '
+  /^      - name: Check the size of the merged tree against the base$/ { step=1; next }
+  /^      - name:/ { step=0 }
+  step && /^        run: [|]$/ { body=1; next }
+  step && body && /^          / { print substr($0,11) }
+' .github/workflows/required-gates.yml > "$tmp/gate"
+[ -s "$tmp/gate" ] || { echo "FAIL — the workflow has no merged-tree size step"; exit 1; }
+
+mkdir -p "$tmp/repo/scripts/check"
+# Only the thresholds change: a 200-file tree stands in for 167,000 files.
+sed -e 's/^CFG_ABS_MIN=.*/CFG_ABS_MIN=100/' -e 's/^CFG_ABS_MAX=.*/CFG_ABS_MAX=400/' \
+    -e 's/^CFG_TOL_PERMILLE=.*/CFG_TOL_PERMILLE=150/' -e 's/^CFG_SRC_MIN=.*/CFG_SRC_MIN=1/' \
+    -e "s/^CFG_PATHS=.*/CFG_PATHS='src:5'/" \
+    scripts/check/check-tree-size-push.shs > "$tmp/repo/scripts/check/check-tree-size-push.shs"
+cd "$tmp/repo"
+git init -q
+git config user.email fixture@example.invalid
+git config user.name fixture
+git config commit.gpgsign false
+mkdir -p src/a seals
+i=0
+while [ "$i" -lt 100 ]; do : > "src/a/$i"; : > "seals/$i.csm"; i=$((i + 1)); done
+git add .
+git commit -qm base
+BASE_SHA=$(git rev-parse HEAD)
+export BASE_SHA
+
+# check <name> <expected exit> <expected text>; the index holds the PR head tree
+check() {
+    git commit -qm "$4"
+    merge=$(git commit-tree 'HEAD^{tree}' -p "$BASE_SHA" -p HEAD -m merge)
+    git checkout -q --detach "$merge"
+    code=0
+    sh "$tmp/gate" > "$tmp/out" 2>&1 || code=$?
+    if [ "$code" != "$2" ] || ! grep -Fq "$3" "$tmp/out"; then
+        echo "FAIL $1: expected exit $2 and '$3', got $code"
+        tail -8 "$tmp/out"
+        exit 1
+    fi
+    git checkout -q --detach "$BASE_SHA"
+}
+if [ "$want" = all ] || [ "$want" = damaged ]; then
+    git rm -q 'seals/1*.csm'
+    check damaged 1 'does not match 201 file(s)' 'lose eleven seals'
+fi
+if [ "$want" = all ] || [ "$want" = stated ]; then
+    git rm -q 'seals/1*.csm'
+    check stated 0 'stated via Expected-Tree-Files' "retire eleven seals
+
+Expected-Tree-Files: 190"
+    git rm -q 'seals/1*.csm'
+    check misstated 1 'does not match 150 file(s)' "retire eleven seals
+
+Expected-Tree-Files: 150"
+    git rm -q 'seals/1.csm'
+    check ordinary 0 'PASS' 'retire one seal'
+fi
+if [ "$want" = all ] || [ "$want" = promotion ]; then
+    echo admitted > "$tmp/release-promotion-admitted"
+    git rm -q 'seals/1*.csm'
+    check promotion 0 'admitted release promotion' 'promote'
+    rm -f "$tmp/release-promotion-admitted"
+fi
+echo "PASS — merged tree is sized against its base ($want)"

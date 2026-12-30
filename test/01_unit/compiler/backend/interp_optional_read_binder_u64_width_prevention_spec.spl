@@ -1,0 +1,98 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `interp_optional_read_binder_loses_u64_width_2026-12-24`:
+Self-hosted interpreter preserves sized integer widths (`u64`, `u32`, `u16`, `u8`)
+when binding or coalescing builtin optional reads (`d.get(k)`, `a.first()`,
+`a.last()`, `a.pop()`) across `if val`, `elif val`, `while val`, unannotated `val`,
+and `??`, while keeping signed `i64` values signed.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn eval_main_text(label: text, body: text) -> text:
+    val source = "fn yes(b: bool) -> text:\n    if b: \"1\" else: \"0\"\nfn main() -> text:\n" + body + "\n"
+    var lowering = HirLowering.with_filename(label + ".spl")
+    val hir = lowering.lower_module(parse_full_frontend(source, label + ".spl", label, Logger(level: 0)))
+    if lowering.errors.len() > 0:
+        return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+val U64_FORMS_BODY = r"""    val big: u64 = 18446744073709551615
+    val edge: u64 = 9223372036854775808
+    val d: {text: u64} = {"max": big, "edge": edge}
+    var p1 = "miss"
+    if val w = d.get("max"):
+        p1 = yes(w == big) + yes(w > 7u64) + yes((w >> 63) == 1u64) + yes((w / 2u64) == 9223372036854775807u64) + ":{w}"
+    var p2 = "miss"
+    if val absent = d.get("none"):
+        p2 = "bad:{absent}"
+    elif val e = d.get("edge"):
+        p2 = yes(e == edge) + yes(e > 0u64) + ":{e}"
+    var xs: [u64] = [edge, big]
+    var p3 = "miss"
+    if val f = xs.first():
+        p3 = yes(f == edge) + ":{f}"
+    val last_u = xs.last()
+    val p4 = yes(last_u == big) + ":{last_u}"
+    var popped = ""
+    while val pw = xs.pop():
+        popped = popped + "{pw},"
+    p1 + "|" + p2 + "|" + p3 + "|" + p4 + "|" + popped"""
+
+val NARROW_AND_COALESCE_BODY = r"""    val d8: {text: u8} = {"k": 250u8}
+    var r8 = "miss"
+    if val v8 = d8.get("k"):
+        r8 = yes(v8 == 250u8) + yes(v8 > 128u8) + ":{v8}"
+    val xs16: [u16] = [10u16, 65535u16]
+    var r16 = "miss"
+    if val v16 = xs16.last():
+        r16 = yes(v16 == 65535u16) + yes(v16 > 1000u16) + ":{v16}"
+    val xs32: [u32] = [4294967295u32, 7u32]
+    var r32 = "miss"
+    if val v32 = xs32.first():
+        r32 = yes(v32 == 4294967295u32) + yes(v32 > 7u32) + ":{v32}"
+    val big: u64 = 18446744073709551615
+    val d64: {text: u64} = {"max": big}
+    val hit64 = d64.get("max") ?? 0u64
+    val miss64 = d64.get("none") ?? big
+    val rc = yes(hit64 == big) + yes(miss64 == big) + ":{hit64}:{miss64}"
+    r8 + "|" + r16 + "|" + r32 + "|" + rc"""
+
+val SIGNED_CONTROL_BODY = r"""    val ds: {text: i64} = {"neg": -1}
+    var s1 = "miss"
+    if val v = ds.get("neg"):
+        s1 = yes(v < 0) + yes(v == -1) + ":{v}"
+    val ys: [i64] = [-42, -1]
+    var s2 = "miss"
+    if val f = ys.first():
+        s2 = yes(f < 0) + ":{f}"
+    s1 + "|" + s2"""
+
+describe "self-hosted interpreter optional read binder integer width prevention":
+    it "preserves u64 high-bit width and unsigned operations across if val, elif val, while val, and unannotated val":
+        expect(eval_main_text("u64_forms", U64_FORMS_BODY)).to_equal(
+            "1111:18446744073709551615|11:9223372036854775808|1:9223372036854775808|1:18446744073709551615|18446744073709551615,9223372036854775808,"
+        )
+
+    it "preserves u8, u16, and u32 element widths on builtin optional reads and coalesce":
+        expect(eval_main_text("narrow_coalesce", NARROW_AND_COALESCE_BODY)).to_equal(
+            "11:250|11:65535|11:4294967295|11:18446744073709551615:18446744073709551615"
+        )
+
+    it "keeps signed negative i64 elements signed across optional reads (non-vacuity control)":
+        expect(eval_main_text("signed_control", SIGNED_CONTROL_BODY)).to_equal(
+            "11:-1|1:-42"
+        )

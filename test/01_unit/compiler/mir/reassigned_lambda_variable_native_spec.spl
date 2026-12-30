@@ -1,0 +1,115 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A `var` that starts with a lambda calls the function that stands in it now
+
+Bug reassigned_lambda_variable_calls_first_lambda_native_2026-12-24: the
+lowering wrote the body of the first lambda into every call of the variable, so
+`var g = \\k: 0`, `g = f`, `g(1)` gave 0 natively and the value of `f` in the
+interpreter. Each program is compiled by this tree, linked and run. The direct
+call stays for a `val` and for a `var` that is never assigned again.
+"""
+
+# @tag: unit, compiler, mir, lambda
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run, ae_native_ir}
+
+val HEAD = "struct H:\n    f: fn(i64) -> i64\nfn keep(f: fn(i64) -> i64) -> fn(i64) -> i64: f\n"
+
+fn shows(body: text, main_line: text, name: text) -> text:
+    ae_run(HEAD + body + "fn main():\n    print \"" + main_line + "\"\n", "relam_" + name)
+
+describe "a var bound to a lambda and assigned again":
+    it "calls the lambda assigned last":
+        if host_os() != "linux":
+            return
+        expect(shows("fn t(n: i64) -> i64:\n    var g = \\k: 0\n    val f = \\k: n + k\n    g = f\n    g(1)\n", "\{t(4)\}", "plain")).to_equal("5\n")
+        expect(shows("fn t(n: i64) -> i64:\n    var g = \\k: k\n    val before = g(7)\n    g = \\k: n * k\n    before * 100 + g(3)\n", "\{t(4)\}", "literal")).to_equal("712\n")
+        expect(shows("fn t(n: i64) -> i64:\n    var g: fn(i64) -> i64 = \\k: 0\n    val f = \\k: n + k\n    g = keep(f)\n    g(1)\n", "\{t(4)\}", "typed")).to_equal("5\n")
+        expect(shows("fn t(n: i64) -> i64:\n    var g = \\k: 0\n    val h = H(f: \\k: n + k)\n    g = h.f\n    g(1)\n", "\{t(4)\}", "field")).to_equal("5\n")
+
+    it "calls it after a branch, a loop and a nested block":
+        if host_os() != "linux":
+            return
+        expect(shows("fn t(n: i64) -> i64:\n    var g = \\k: 0\n    if n > 3:\n        g = keep(\\k: n + k)\n    g(1)\n", "\{t(4)\} \{t(2)\}", "branch")).to_equal("5 0\n")
+        # The call stands before the assignment in the text, but not in the second round.
+        expect(shows("fn t(n: i64) -> i64:\n    var g = \\k: k\n    var sum = 0\n    var i = 0\n    while i < n:\n        sum = sum * 10 + g(1)\n        val step = i + 5\n        g = \\k: k + step\n        i = i + 1\n    sum\n", "\{t(3)\}", "loop")).to_equal("167\n")
+        expect(shows("fn t(n: i64) -> i64:\n    var g = \\k: 0\n    for i in 0..n:\n        if i == 1:\n            match n:\n                case 3: g = \\k: k + 40\n                case _: g = \\k: k + 50\n    g(1)\n", "\{t(3)\} \{t(4)\} \{t(1)\}", "nested")).to_equal("41 51 0\n")
+
+    it "gives a lambda that captures it the function of that moment":
+        if host_os() != "linux":
+            return
+        expect(shows("fn t(n: i64) -> i64:\n    var g = \\k: 0\n    g = \\k: n + k\n    val outer = \\k: g(k) * 2\n    g = \\k: 9\n    outer(1) * 100 + g(1)\n", "\{t(4)\}", "captured")).to_equal("1009\n")
+        expect(shows("fn t(n: i64) -> i64:\n    val outer = \\m:\n        var g = \\k: 0\n        g = \\k: m + k\n        g(1)\n    outer(n)\n", "\{t(4)\}", "inside")).to_equal("5\n")
+
+    it "calls the current function of a module variable":
+        if host_os() != "linux":
+            return
+        expect(shows("fn zero(k: i64) -> i64: 0\nvar G: fn(i64) -> i64 = zero\nfn put(n: i64):\n    G = \\k: k + n\n", "\{G(1)\}\"\n    put(4)\n    print \"\{G(1)\}", "module")).to_equal("0\n5\n")
+
+    it "takes every kind of value after the assignment":
+        if host_os() != "linux":
+            return
+        # f64, text, bool, two parameters, a constant
+        expect(shows("fn t(n: f64) -> f64:\n    var g = \\x: x * 2.0\n    val a = g(n)\n    g = \\x: x + 0.5\n    a + g(n)\nfn typed(n: f64) -> f64:\n    var g: fn(f64) -> f64 = \\x: x * 2.0\n    val a = g(n)\n    g = \\x: x + 0.5\n    a + g(n)\n", "\{t(1.5)\} \{typed(1.5)\}", "floats")).to_equal("5.0 5.0\n")
+        expect(shows("fn t(n: text) -> text:\n    var g = \\s: s + \"x\"\n    val a = g(n)\n    g = \\s: \"y\" + s\n    a + g(n)\n", "\{t(\"q\")\}", "text")).to_equal("qxyq\n")
+        expect(shows("fn t(n: i64) -> bool:\n    var g = \\x: x > 2\n    val a = g(n)\n    g = \\x: x < 2\n    a and not g(n)\nfn u() -> i64:\n    var g = \\a, b: a - b\n    val r = g(9, 2)\n    g = \\a, b: a * b\n    r * 100 + g(3, 4)\nfn c() -> i64:\n    var g = \\s: s.len()\n    val r = g(\"abc\")\n    g = \\s: 0\n    r * 10 + g(\"q\")\n", "\{t(3)\} \{u()\} \{c()\}", "scalars")).to_equal("true 712 30\n")
+
+    it "takes a record, a list, a captured text and an interpolation":
+        if host_os() != "linux":
+            return
+        expect(shows("struct P:\n    n: i64\nfn r() -> i64:\n    var g = \\p: p.n\n    val a = g(P(n: 4))\n    g = \\p: p.n * 2\n    a * 100 + g(P(n: 5))\nfn l() -> i64:\n    var g = \\xs: xs.len()\n    val a = g([1, 2, 3])\n    g = \\xs: xs[0]\n    a * 10 + g([7, 8])\n", "\{r()\} \{l()\}", "records")).to_equal("410 37\n")
+        expect(shows("fn t(n: text) -> text:\n    var g = \\s: \"none\"\n    val f = \\s: n + s\n    g = f\n    g(\"z\") + f(\"w\")\nfn i() -> text:\n    var g = \\s: \"<\{s\}>\"\n    val a = g(\"t\")\n    g = \\s: \"[\{s\}]\"\n    a + g(\"u\")\n", "\{t(\"q\")\} \{i()\}", "captures")).to_equal("qzqw <t>[u]\n")
+
+    it "keeps the type through a branch, a loop and a second assignment":
+        if host_os() != "linux":
+            return
+        expect(shows("fn b(n: text, c: bool) -> text:\n    var g = \\s: \"none\"\n    if c:\n        g = \\s: n + s\n    g(\"z\")\nfn l() -> f64:\n    var g = \\x: x\n    var sum = 0.0\n    for i in 0..3:\n        sum = sum + g(1.5)\n        g = \\x: x * 2.0\n    sum\nfn w() -> text:\n    var g: fn(text) -> text = \\s: s\n    g = \\s: s + \"1\"\n    val a = g(\"a\")\n    g = \\s: s + \"2\"\n    a + g(\"b\")\n", "\{b(\"q\", true)\} \{b(\"q\", false)\} \{l()\} \{w()\}", "flow")).to_equal("qz none 7.5 a1b2\n")
+
+    it "calls the current function among top-level statements":
+        if host_os() != "linux":
+            return
+        expect(ae_run("var g = \\s: s\nprint g(\"a\")\ng = \\s: s + \"b\"\nprint g(\"a\")\n", "relam_top")).to_equal("a\nab\n")
+
+    it "takes its type from the place that it goes to":
+        if host_os() != "linux":
+            return
+        expect(shows("fn ap(f: fn(text) -> text) -> text: f(\"x\")\nfn ge<T>(f: fn(T) -> T, v: T) -> T: f(v)\nfn t() -> text:\n    var g = \\s: s\n    g = \\s: s + \"b\"\n    val h: fn(text) -> text = g\n    ap(g) + ge(g, \"y\") + h(\"z\")\n", "\{t()\}", "places")).to_equal("xbybzb\n")
+        expect(shows("fn t(s: text) -> text:\n    var g = \\k: k\n    for ch in s:\n        g = \\k: ch + k\n    g(\"x\")\n", "\{t(\"abc\")\}", "chars")).to_equal("cx\n")
+        expect(ae_run(HEAD + "fn main():\n    val g = \\s: s + \"b\"\n    print late(g, \"x\")\nfn late<T>(f: fn(T) -> T, v: T) -> T: f(v)\n", "relam_late")).to_equal("xb\n")
+
+    it "makes no value when nothing reads it":
+        if host_os() != "linux":
+            return
+        expect(shows("fn t() -> i64:\n    val n = 3\n    var g = \\x: x\n    g = \\x: n\n    n\n", "\{t()\}", "unread")).to_equal("3\n")
+
+    it "is refused when its functions have no common type or an unknown one":
+        val refused = "[E-HIR-LAMBDA-VARIABLE-001] `g` starts with a lambda"
+        for body in ["    g = \\x: \"a\"\n    val r = g(1)\n", "    val r = g(\"a\")\n    val q = g(1)\n    g = \\x: x\n", "    g = \\x, y: x\n    val r = g(1, 2)\n"]:
+            expect(ae_native_ir("fn main():\n    var g = \\x: x\n" + body)).to_contain(refused)
+        expect(ae_native_ir("fn main():\n    var g: fn(i64) -> i64 = \\x: x\n    g = \\x: \"a\"\n")).to_contain("its result is `int` in one place and `text` in another")
+        # Written types decide the width of a literal; one that never changes is left alone.
+        expect(ae_native_ir("fn main():\n    var g: fn(i32) -> i32 = \\x: 0\n    g = \\x: 1\n    var h = \\x: x\n").contains("E-HIR-LAMBDA")).to_equal(false)
+
+describe "a lambda variable that never changes":
+    it "is still called without a function value":
+        for binding in ["val", "var"]:
+            val ir = ae_native_ir("fn t(n: i64) -> i64:\n    " + binding + " g = \\k: n + k\n    g(1)\nfn main():\n    print \"\{t(4)\}\"\n")
+            val start = ir.index_of("@ae.t(i64 %") ?? 0
+            val body = ir.substring(start, start + (ir.substring(start, ir.len()).index_of("\n}") ?? 0))
+            expect(body).to_contain("add nsw i64")
+            expect(body.contains("call ")).to_equal(false)
+
+    it "keeps the direct call inside a lambda that is a value":
+        if host_os() != "linux":
+            return
+        val source = HEAD + "fn t(n: i64) -> i64:\n    val f = keep(\\m:\n        var g = \\k: m + k\n        g(1))\n    f(n)\nfn main():\n    print \"\{t(4)\}\"\n"
+        expect(ae_run(source, "relam_lifted")).to_equal("5\n")
+        # The outer lambda adds itself: it does not call through a function value.
+        val ir = ae_native_ir(source)
+        val start = ir.index_of("define i64 @ae.__lambda_lift_") ?? 0
+        val rest = ir.substring(start, ir.len())
+        val outer = rest.substring(0, rest.index_of("\n}") ?? 0)
+        expect(outer).to_contain("add nsw i64")
+        expect(outer.contains("rt_closure_func_ptr")).to_equal(false)

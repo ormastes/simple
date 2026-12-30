@@ -167,7 +167,7 @@ impl<'a> MirLowerer<'a> {
             | "to_i64" => TypeId::I64,
             "find" if args.len() == 1 && !arg_is_callable => TypeId::I64,
             "get" | "remove" | "slice" | "pop" | "keys" | "values" | "items" | "entries" | "unwrap"
-            | "unwrap_or" | "expect" | "map" | "and_then" | "or_else" | "to_int" | "parse_f64"
+            | "unwrap_or" | "unwrap_or_else" | "expect" | "map" | "and_then" | "or_else" | "to_int" | "parse_f64"
             | "parse_float" | "parse_f64_safe" => TypeId::ANY,
             "to_string" | "to_text" => TypeId::STRING,
             "to_i8" => TypeId::I8,
@@ -236,6 +236,7 @@ impl<'a> MirLowerer<'a> {
                     | TypeId::U16
                     | TypeId::U32
                     | TypeId::U64
+                    | TypeId::BOOL
             )
         {
             let needle = self.box_runtime_key_by_hir_type(arg_regs[0], args[0].ty)?;
@@ -563,7 +564,7 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    fn receiver_is_array(&self, receiver: &HirExpr, recovered_ty: Option<TypeId>) -> bool {
+    pub(super) fn receiver_is_array(&self, receiver: &HirExpr, recovered_ty: Option<TypeId>) -> bool {
         let Some(registry) = self.type_registry else {
             return false;
         };
@@ -862,27 +863,109 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
-    /// Todo 898 (a): the receiver of a one-argument `push` / `append`. For
-    /// the chain a `push_copy_lets` binding lowers (`var u = q.push(a).push(b)`)
-    /// the inner push returns `q`'s own buffer and the rest of the chain
-    /// appends to a private copy of it, so `q` keeps only its own push, as on
-    /// the interpreter. The copy is released with the bound local.
-    pub(super) fn lower_push_receiver(&mut self, receiver: &HirExpr) -> MirLowerResult<VReg> {
+    /// Emit the in-place `receiver.insert(idx, item)`; returns the receiver.
+    pub(super) fn lower_array_insert(
+        &mut self,
+        receiver: &HirExpr,
+        args: &[HirExpr],
+        receiver_local_ty: Option<TypeId>,
+    ) -> MirLowerResult<VReg> {
         let receiver_reg = self.lower_expr(receiver)?;
-        if self.push_chain_copy_head != Some(receiver as *const HirExpr as usize) {
-            return Ok(receiver_reg);
-        }
-        self.push_chain_copy_head = None;
+        let idx_reg = self.lower_expr(&args[0])?;
+        let item_lowered = self.lower_expr(&args[1])?;
+        // Narrow integer element types (`[u8]`, `[i8]`, `[u16]`, `[i16]`,
+        // `[u32]`, `[i32]`) truncate inserted integers to the element width.
+        let receiver_elem_ty = [Some(receiver.ty), receiver_local_ty]
+            .into_iter()
+            .flatten()
+            .find_map(|ty| self.type_registry.and_then(|tr| tr.get_array_element(ty)));
+        let receiver_elem_f64 = receiver_elem_ty == Some(TypeId::F64);
+        let item_reg_raw = if receiver_elem_f64 {
+            self.float_slot_from_int_literal(TypeId::F64, &args[1], item_lowered)?
+        } else {
+            item_lowered
+        };
+
+        // Box the inserted item exactly like `.push()` does — array
+        // elements are stored TAG-BOXED, and `rt_array_insert` stores
+        // by that convention.
+        let item_ty = if item_reg_raw != item_lowered { TypeId::F64 } else { args[1].ty };
+        let needs_item_int_boxing = matches!(
+            item_ty,
+            TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::BOOL
+        );
+        let needs_item_float_boxing = matches!(item_ty, TypeId::F32 | TypeId::F64);
+        let item_reg = if item_ty == TypeId::U64
+            && !receiver_elem_ty.is_some_and(Self::is_narrow_int_array_element)
+        {
+            self.box_u64_runtime_value(item_reg_raw)?
+        } else if needs_item_int_boxing && item_ty == TypeId::BOOL {
+            // Canonical tagged bool RuntimeValue (matches push/literals/index_of),
+            // so inserting a bool into `[u8]` traps as non-integer instead of 1.
+            self.box_scalar_for_tagged_slot(TypeId::ANY, item_ty, item_reg_raw)?
+        } else if needs_item_int_boxing || needs_item_float_boxing {
+            let use_float = needs_item_float_boxing;
+            let raw_val = if !use_float && item_ty != TypeId::BOOL {
+                match receiver_elem_ty {
+                    Some(elem_ty) if Self::is_narrow_int_array_element(elem_ty) => {
+                        self.narrow_int_for_array_element(elem_ty, item_reg_raw, item_ty)?
+                    }
+                    _ => item_reg_raw,
+                }
+            } else {
+                item_reg_raw
+            };
+            self.with_func(|func, current_block| {
+                let boxed = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                if use_float {
+                    block.instructions.push(MirInst::BoxFloat {
+                        dest: boxed,
+                        value: raw_val,
+                    });
+                } else {
+                    block.instructions.push(MirInst::BoxInt {
+                        dest: boxed,
+                        value: raw_val,
+                    });
+                }
+                boxed
+            })?
+        } else if item_ty == TypeId::ANY
+            && receiver_elem_ty.is_some_and(|et| Self::is_narrow_int_array_element(et) && et != TypeId::U8)
+        {
+            let elem_ty = receiver_elem_ty.unwrap();
+            let unboxed = self.unbox_scalar_for_raw_slot(elem_ty, TypeId::ANY, item_reg_raw)?;
+            let narrowed = self.narrow_int_for_array_element(elem_ty, unboxed, TypeId::I64)?;
+            self.with_func(|func, current_block| {
+                let boxed = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::BoxInt {
+                    dest: boxed,
+                    value: narrowed,
+                });
+                boxed
+            })?
+        } else {
+            self.copy_pushed_value_struct_place(item_reg_raw, &args[1])?
+        };
         self.with_func(|func, current_block| {
-            let dest = func.new_vreg();
+            let inserted = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Call {
-                dest: Some(dest),
-                target: crate::mir::effects::CallTarget::from_name("rt_array_copy"),
-                args: vec![receiver_reg],
+                dest: Some(inserted),
+                target: crate::mir::effects::CallTarget::from_name("rt_array_insert"),
+                args: vec![receiver_reg, idx_reg, item_reg],
             });
-            dest
-        })
+        })?;
+        Ok(receiver_reg)
     }
 
     /// Todo 1125: `receiver.method()` reads a string only this call holds
@@ -1132,6 +1215,173 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
+        // `Option<T>.expect(msg)` / `(T?).expect(msg)` / `Result<T, E>.expect(msg)`
+        // lowered directly in MIR using only core runtime primitives
+        // (`rt_is_some` / `rt_enum_check_variant` + `rt_unwrap_or_self` /
+        // `rt_enum_payload` + `rt_panic`). `rt_expect_or_trap` does not exist in
+        // the C runtime (`runtime_native.c`), so Cranelift AOT failed to link
+        // `rt_expect_or_trap` and LLVM AOT failed with undefined symbol `expect`
+        // (seed_aot_optional_unwrap_or_and_expect_wrong_2026-12-24).
+        if method == "expect" && args.len() == 1 {
+            let effective_ty = receiver_local_ty.unwrap_or(receiver.ty);
+            let is_source_opt = self.receiver_is_source_optional(receiver.ty, effective_ty);
+            let is_result = !is_source_opt
+                && self.type_registry.is_some_and(|registry| {
+                    matches!(registry.get(receiver.ty), Some(HirType::Enum { name, .. }) if name == "Result")
+                        || matches!(registry.get(effective_ty), Some(HirType::Enum { name, .. }) if name == "Result")
+                        || registry.get_type_name(receiver.ty) == Some("Result")
+                        || registry.get_type_name(effective_ty) == Some("Result")
+                });
+            let is_explicit_option = is_source_opt
+                || self.type_registry.is_some_and(|registry| {
+                    matches!(registry.get(receiver.ty), Some(HirType::Enum { name, .. }) if name == "Option")
+                        || matches!(registry.get(effective_ty), Some(HirType::Enum { name, .. }) if name == "Option")
+                        || registry.get_type_name(receiver.ty) == Some("Option")
+                        || registry.get_type_name(effective_ty) == Some("Option")
+                });
+            let is_option = is_explicit_option
+                || (!is_result && self.receiver_is_builtin_result_or_option(receiver.ty, Some(effective_ty)));
+            if is_result || is_option {
+                let recv_reg = self.lower_expr(receiver)?;
+                let msg_reg = self.lower_expr(&args[0])?;
+                let slot_ty = TypeId::ANY;
+                let (present, is_res_flag) = if is_result && !is_explicit_option {
+                    let owned = self.type_registry.and_then(|registry| {
+                        registry
+                            .owned_variant_discriminant(receiver.ty, None, "Ok")
+                            .or_else(|| registry.owned_variant_discriminant(effective_ty, None, "Ok"))
+                    });
+                    let disc = owned.unwrap_or_else(|| Self::enum_variant_discriminant("Ok"));
+                    let ok = self.with_func(|func, current_block| {
+                        let eid = func.new_vreg();
+                        let exp = func.new_vreg();
+                        let cond = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::ConstInt { dest: eid, value: 0 });
+                        block.instructions.push(MirInst::ConstInt { dest: exp, value: disc });
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(cond),
+                            target: crate::mir::effects::CallTarget::from_name("rt_enum_check_variant"),
+                            args: vec![recv_reg, eid, exp],
+                        });
+                        cond
+                    })?;
+                    (ok, true)
+                } else {
+                    let ok = self.with_func(|func, current_block| {
+                        let cond = func.new_vreg();
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                            dest: Some(cond),
+                            target: crate::mir::effects::CallTarget::from_name("rt_is_some"),
+                            args: vec![recv_reg],
+                        });
+                        cond
+                    })?;
+                    (ok, false)
+                };
+                let (slot_addr, hit_id, miss_id, merge_id) = self.with_func(|func, current_block| {
+                    let idx = func.params.len() + func.locals.len();
+                    func.locals.push(MirLocal {
+                        name: format!("$expect_val_{idx}"),
+                        ty: slot_ty,
+                        kind: LocalKind::Local,
+                        is_ghost: false,
+                    });
+                    let addr = func.new_vreg();
+                    let hit_id = func.new_block();
+                    let miss_id = func.new_block();
+                    let merge_id = func.new_block();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::LocalAddr {
+                        dest: addr,
+                        local_index: idx,
+                    });
+                    block.terminator = Terminator::Branch {
+                        cond: present,
+                        then_block: hit_id,
+                        else_block: miss_id,
+                    };
+                    (addr, hit_id, miss_id, merge_id)
+                })?;
+                self.set_current_block(hit_id)?;
+                let helper = if is_res_flag { "rt_enum_payload" } else { "rt_unwrap_or_self" };
+                self.with_func(|func, current_block| {
+                    let payload = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(payload),
+                        target: crate::mir::effects::CallTarget::from_name(helper),
+                        args: vec![recv_reg],
+                    });
+                    block.instructions.push(MirInst::Store {
+                        addr: slot_addr,
+                        value: payload,
+                        ty: slot_ty,
+                    });
+                })?;
+                self.finalize_block_jump(merge_id)?;
+
+                self.set_current_block(miss_id)?;
+                self.with_func(|func, current_block| {
+                    let panic_res = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(panic_res),
+                        target: crate::mir::effects::CallTarget::from_name("rt_panic"),
+                        args: vec![msg_reg],
+                    });
+                    block.instructions.push(MirInst::Store {
+                        addr: slot_addr,
+                        value: panic_res,
+                        ty: slot_ty,
+                    });
+                })?;
+                self.finalize_block_jump(merge_id)?;
+
+                self.set_current_block(merge_id)?;
+                return self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Load {
+                        dest,
+                        addr: slot_addr,
+                        ty: slot_ty,
+                    });
+                    dest
+                });
+            }
+        }
+
+        // `Option<T>.map(f)` / `(T?).map(f)` lowered directly in MIR so the
+        // payload is decoded according to the callback's parameter type (raw
+        // float/bool/int vs tagged text/struct) and the mapped result is
+        // re-boxed into a canonical `Option::Some` / `Option::None` — matching
+        // `Some(...)` and avoiding the untyped `rt_option_map` ABI mismatch
+        // (seed_jit_optional_map_of_present_value_2026-12-24).
+        if method == "map" && args.len() == 1 {
+            let effective_ty = receiver_local_ty.unwrap_or(receiver.ty);
+            let option_payload_ty = [receiver.ty, effective_ty].into_iter().find_map(|ty| {
+                let tr = self.type_registry?;
+                if let Some(inner) = tr.optional_inner(ty) {
+                    return Some(inner);
+                }
+                if let Some(HirType::Enum { name, variants, .. }) = tr.get(ty) {
+                    if name == "Option" {
+                        return variants.iter().find_map(|(v, p)| {
+                            if v == "Some" {
+                                p.as_deref().and_then(|ps| ps.first().copied())
+                            } else {
+                                None
+                            }
+                        }).or(Some(TypeId::ANY));
+                    }
+                }
+                None
+            });
+            if let Some(payload_ty) = option_payload_ty {
+                return self.lower_option_map_call(receiver, &args[0], payload_ty);
+            }
+        }
+
         // A tuple `.get(constant_index)` is the same positional read as tuple
         // indexing, but the generic dotted-name path emits bare
         // `rt_tuple_get`. That runtime call intentionally returns the stored
@@ -1263,7 +1513,9 @@ impl<'a> MirLowerer<'a> {
 
         // A typed array's set(index, value) uses the same raw-double write as
         // indexed assignment. Boxing here would allocate a float that a packed
-        // destination immediately unboxes.
+        // destination immediately unboxes. For non-f64-lane typed arrays, box
+        // scalar values consistently with `lower_array_insert` and call
+        // `rt_array_set(array, raw_index, tagged_value)`.
         if let ("set", [index, item]) = (method, args) {
             if self.is_f64_lane_array(receiver.ty) && index.ty == TypeId::I64 && item.ty == TypeId::F64 {
                 let array = self.lower_expr(receiver)?;
@@ -1275,6 +1527,80 @@ impl<'a> MirLowerer<'a> {
                         dest: Some(dest),
                         target: crate::mir::CallTarget::from_name("rt_typed_f64_set"),
                         args: vec![array, index, value],
+                    });
+                    dest
+                });
+            }
+            if self.receiver_is_array(receiver, receiver_local_ty) {
+                let array = self.lower_expr(receiver)?;
+                let idx_reg = self.lower_expr(index)?;
+                let item_lowered = self.lower_expr(item)?;
+                let receiver_elem_ty = [Some(receiver.ty), receiver_local_ty]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|ty| self.type_registry.and_then(|tr| tr.get_array_element(ty)));
+                let receiver_elem_f64 = receiver_elem_ty == Some(TypeId::F64);
+                let item_reg_raw = if receiver_elem_f64 {
+                    self.float_slot_from_int_literal(TypeId::F64, item, item_lowered)?
+                } else {
+                    item_lowered
+                };
+                let item_ty = if item_reg_raw != item_lowered { TypeId::F64 } else { item.ty };
+                let needs_int_boxing = matches!(
+                    item_ty,
+                    TypeId::I8
+                        | TypeId::I16
+                        | TypeId::I32
+                        | TypeId::I64
+                        | TypeId::U8
+                        | TypeId::U16
+                        | TypeId::U32
+                        | TypeId::U64
+                        | TypeId::BOOL
+                );
+                let needs_float_boxing = matches!(item_ty, TypeId::F32 | TypeId::F64);
+                let item_reg = if item_ty == TypeId::U64
+                    && !receiver_elem_ty.is_some_and(Self::is_narrow_int_array_element)
+                {
+                    self.box_u64_runtime_value(item_reg_raw)?
+                } else if item_ty == TypeId::BOOL {
+                    self.box_scalar_for_tagged_slot(TypeId::ANY, item_ty, item_reg_raw)?
+                } else if needs_int_boxing || needs_float_boxing {
+                    let raw_val = if !needs_float_boxing {
+                        match receiver_elem_ty {
+                            Some(elem_ty) if Self::is_narrow_int_array_element(elem_ty) => {
+                                self.narrow_int_for_array_element(elem_ty, item_reg_raw, item_ty)?
+                            }
+                            _ => item_reg_raw,
+                        }
+                    } else {
+                        item_reg_raw
+                    };
+                    self.with_func(|func, current_block| {
+                        let boxed = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        if needs_float_boxing {
+                            block.instructions.push(MirInst::BoxFloat {
+                                dest: boxed,
+                                value: raw_val,
+                            });
+                        } else {
+                            block.instructions.push(MirInst::BoxInt {
+                                dest: boxed,
+                                value: raw_val,
+                            });
+                        }
+                        boxed
+                    })?
+                } else {
+                    item_reg_raw
+                };
+                return self.with_func(|func, current| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::CallTarget::from_name("rt_array_set"),
+                        args: vec![array, idx_reg, item_reg],
                     });
                     dest
                 });
@@ -1345,24 +1671,37 @@ impl<'a> MirLowerer<'a> {
             let receiver_reg = self.lower_expr(receiver)?;
 
             let raw_key_reg = self.lower_expr(&args[0])?;
-            let key_reg = if args[0].ty == TypeId::U64 {
-                self.box_u64_runtime_value(raw_key_reg)?
-            } else if needs_int_boxing(args[0].ty) {
+            let key_reg = self.box_runtime_key_by_hir_type(raw_key_reg, args[0].ty)?;
+
+            let raw_value_reg = self.lower_expr(&args[1])?;
+            let dict_float_bits = self
+                .type_registry
+                .and_then(|tr| tr.get(receiver.ty))
+                .and_then(|ty| match ty {
+                    crate::hir::HirType::Dict { value: TypeId::F32, .. } => Some(-32i64),
+                    crate::hir::HirType::Dict { value: TypeId::F64, .. } => Some(-64i64),
+                    _ => None,
+                });
+            let value_reg = if let (Some(bits), true) = (
+                dict_float_bits,
+                args[1].ty == TypeId::ANY && self.signed_word_lane,
+            ) {
                 self.with_func(|func, current_block| {
+                    let bits_reg = func.new_vreg();
                     let boxed = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::BoxInt {
-                        dest: boxed,
-                        value: raw_key_reg,
+                    block.instructions.push(MirInst::ConstInt {
+                        dest: bits_reg,
+                        value: bits,
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(boxed),
+                        target: crate::mir::effects::CallTarget::from_name("rt_any_cast_float_checked"),
+                        args: vec![raw_value_reg, bits_reg],
                     });
                     boxed
                 })?
-            } else {
-                raw_key_reg
-            };
-
-            let raw_value_reg = self.lower_expr(&args[1])?;
-            let value_reg = if !value_is_heap && args[1].ty == TypeId::U64 {
+            } else if !value_is_heap && args[1].ty == TypeId::U64 {
                 self.box_u64_runtime_value(raw_value_reg)?
             } else if !value_is_heap && needs_int_boxing(args[1].ty) {
                 self.with_func(|func, current_block| {
@@ -1482,13 +1821,6 @@ impl<'a> MirLowerer<'a> {
             use crate::mir::effects::LocalKind;
             use crate::mir::function::MirLocal;
 
-            fn needs_int_boxing(t: TypeId) -> bool {
-                matches!(
-                    t,
-                    TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
-                )
-            }
-
             let value_ty = self
                 .type_registry
                 .and_then(|tr| {
@@ -1504,21 +1836,7 @@ impl<'a> MirLowerer<'a> {
             let receiver_reg = self.lower_expr(receiver)?;
 
             let raw_key_reg = self.lower_expr(&args[0])?;
-            let key_reg = if args[0].ty == TypeId::U64 {
-                self.box_u64_runtime_value(raw_key_reg)?
-            } else if needs_int_boxing(args[0].ty) {
-                self.with_func(|func, current_block| {
-                    let boxed = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::BoxInt {
-                        dest: boxed,
-                        value: raw_key_reg,
-                    });
-                    boxed
-                })?
-            } else {
-                raw_key_reg
-            };
+            let key_reg = self.box_runtime_key_by_hir_type(raw_key_reg, args[0].ty)?;
 
             // The interpreter (`interpreter_method/collections.rs` "get_or")
             // evaluates `default` EAGERLY, unconditionally, before checking
@@ -1801,6 +2119,28 @@ impl<'a> MirLowerer<'a> {
             return self.lower_text_count(receiver_reg, needle_reg, direct, release);
         }
 
+        if method == "count" && self.receiver_is_array(receiver, receiver_local_ty) {
+            if args.len() != 1 {
+                return Err(MirLowerError::Unsupported(
+                    "type error: count takes a predicate function; pass a function such as `\\x: x == value`"
+                        .to_string(),
+                ));
+            }
+            let arg_is_callable = matches!(args[0].kind, HirExprKind::Lambda { .. })
+                || self.type_registry.is_some_and(|reg| {
+                    matches!(
+                        reg.get(args[0].ty),
+                        Some(HirType::Function { .. } | HirType::Any)
+                    )
+                });
+            if !arg_is_callable {
+                return Err(MirLowerError::Unsupported(
+                    "type error: count takes a predicate function, not a value; pass a function such as `\\x: x == value`"
+                        .to_string(),
+                ));
+            }
+        }
+
         // `s.appended(x)` / `s.prepended(x)` on a String: the interpreter
         // (interpreter_method/string.rs "appended"/"prepended") is exactly
         // `concat(s, x)` / `concat(x, s)` — `rt_string_concat` (runtime/
@@ -1836,206 +2176,14 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
-        // `arr.insert(idx, item)` on an Array<T>: the interpreter
-        // (interpreter_method/collections.rs "insert") — `idx <= len` ->
-        // insert `item` at `idx` (idx == len means append); `idx > len` ->
-        // return an UNCHANGED COPY of the receiver (no error, no
-        // truncation). Always returns a brand-new array (never mutates the
-        // receiver) — same non-mutating shape as `concat`/`merge` just
-        // below. There is no `rt_array_insert` runtime symbol (confirmed
-        // absent from runtime/src/value/collections.rs and
-        // codegen/runtime_sffi.rs — the entry in method_registry/builtins.rs
-        // is aspirational metadata only, not wired to codegen) and the task
-        // brief forbids adding new runtime Rust for this lane, so this
-        // expands over EXISTING runtime calls: `rt_slice` (splits the
-        // receiver into its `0..idx` and `idx..len` halves), `rt_array_new`
-        // + `rt_array_push` (wraps the inserted item as a 1-element array so
-        // it can be spliced back in), and `rt_array_concat` (recombines the
-        // three pieces). Follows the SAME then/else-branch/merge-block shape
-        // `Dict.get_or` uses above (task: dict_get_or_jit_not_found) for the
-        // `idx <= len` test.
+        // `arr.insert(idx, item)` changes the array in place, as `push` does,
+        // so a field or an element keeps it too; `idx > len` changes nothing
+        // (`rt_array_insert`). Its value is a copy of the array after the
+        // change, as in the interpreter; a statement skips the copy
+        // (`lower_array_insert`).
         if method == "insert" && args.len() == 2 && self.receiver_is_array(receiver, receiver_local_ty) {
-            use crate::mir::effects::LocalKind;
-            use crate::mir::function::MirLocal;
-
-            let receiver_reg = self.lower_expr(receiver)?;
-            let idx_reg = self.lower_expr(&args[0])?;
-            let item_lowered = self.lower_expr(&args[1])?;
-            // An int literal inserted into a `[f64]` is the float constant, as
-            // for push and index store (owner decision 2026-11-13); boxed as an
-            // int it would be a non-float element of the f64 array.
-            let receiver_elem_f64 = [Some(receiver.ty), receiver_local_ty].into_iter().flatten().any(|ty| {
-                self.type_registry
-                    .and_then(|tr| tr.get(ty))
-                    .is_some_and(|t| matches!(t, HirType::Array { element, .. } if *element == TypeId::F64))
-            });
-            let item_reg_raw = if receiver_elem_f64 {
-                self.float_slot_from_int_literal(TypeId::F64, &args[1], item_lowered)?
-            } else {
-                item_lowered
-            };
-
-            // Box the inserted item exactly like `.push()` does — array
-            // elements are stored TAG-BOXED, and `rt_array_push` (used to
-            // build the 1-element splice array below) stores by that
-            // convention.
-            let item_ty = if item_reg_raw != item_lowered { TypeId::F64 } else { args[1].ty };
-            let needs_item_int_boxing = matches!(
-                item_ty,
-                TypeId::I8
-                    | TypeId::I16
-                    | TypeId::I32
-                    | TypeId::I64
-                    | TypeId::U8
-                    | TypeId::U16
-                    | TypeId::U32
-                    | TypeId::U64
-                    | TypeId::BOOL
-            );
-            let needs_item_float_boxing = matches!(item_ty, TypeId::F32 | TypeId::F64);
-            let item_reg = if item_ty == TypeId::U64 {
-                self.box_u64_runtime_value(item_reg_raw)?
-            } else if needs_item_int_boxing || needs_item_float_boxing {
-                let use_float = needs_item_float_boxing;
-                self.with_func(|func, current_block| {
-                    let boxed = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    if use_float {
-                        block.instructions.push(MirInst::BoxFloat {
-                            dest: boxed,
-                            value: item_reg_raw,
-                        });
-                    } else {
-                        block.instructions.push(MirInst::BoxInt {
-                            dest: boxed,
-                            value: item_reg_raw,
-                        });
-                    }
-                    boxed
-                })?
-            } else {
-                self.copy_pushed_value_struct_place(item_reg_raw, &args[1])?
-            };
-
-            let len_reg = self.with_func(|func, current_block| {
-                let dest = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::Call {
-                    dest: Some(dest),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_len"),
-                    args: vec![receiver_reg],
-                });
-                dest
-            })?;
-
-            // cond = idx <= len (i8, Branch-ready — see codegen/instr/core.rs
-            // `IntCC::SignedLessThanOrEqual` -> `icmp` returning i8).
-            let cond_reg = self.with_func(|func, current_block| {
-                let dest = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::BinOp {
-                    dest,
-                    op: BinOp::LtEq,
-                    left: idx_reg,
-                    right: len_reg,
-                });
-                dest
-            })?;
-
-            // Merge-value temp local, same pattern as `Dict.get_or` above.
-            let temp_local_index = self.with_func(|func, _| {
-                let index = func.params.len() + func.locals.len();
-                func.locals.push(MirLocal {
-                    name: format!("$array_insert_merge_{}", index),
-                    ty: receiver.ty,
-                    kind: LocalKind::Local,
-                    is_ghost: false,
-                });
-                index
-            })?;
-            let temp_addr = self.with_func(|func, current_block| {
-                let addr = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::LocalAddr {
-                    dest: addr,
-                    local_index: temp_local_index,
-                });
-                addr
-            })?;
-
-            let (then_id, else_id, merge_id) = self.with_func(|func, current_block| {
-                let then_id = func.new_block();
-                let else_id = func.new_block();
-                let merge_id = func.new_block();
-                let block = func.block_mut(current_block).unwrap();
-                block.terminator = crate::mir::Terminator::Branch {
-                    cond: cond_reg,
-                    then_block: then_id,
-                    else_block: else_id,
-                };
-                (then_id, else_id, merge_id)
-            })?;
-
-            // then: idx <= len — splice: slice(0,idx) ++ [item] ++ slice(idx,len).
-            self.set_current_block(then_id)?;
-            let inserted = self.with_func(|func, current_block| {
-                let zero = func.new_vreg();
-                let one = func.new_vreg();
-                let left = func.new_vreg();
-                let right = func.new_vreg();
-                let item_arr = func.new_vreg();
-                let pushed = func.new_vreg();
-                let spliced = func.new_vreg();
-                let result = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
-                block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
-                block.instructions.push(MirInst::Call {
-                    dest: Some(left),
-                    target: crate::mir::effects::CallTarget::from_name("rt_slice"),
-                    args: vec![receiver_reg, zero, idx_reg, one],
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: Some(right),
-                    target: crate::mir::effects::CallTarget::from_name("rt_slice"),
-                    args: vec![receiver_reg, idx_reg, len_reg, one],
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: Some(item_arr),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_new"),
-                    args: vec![one],
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: Some(pushed),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_push"),
-                    args: vec![item_arr, item_reg],
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: Some(spliced),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_concat"),
-                    args: vec![left, item_arr],
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: Some(result),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_concat"),
-                    args: vec![spliced, right],
-                });
-                let _ = pushed;
-                result
-            })?;
-            self.with_func(|func, current_block| {
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::Store {
-                    addr: temp_addr,
-                    value: inserted,
-                    ty: receiver.ty,
-                });
-            })?;
-            self.finalize_block_jump(merge_id)?;
-
-            // else: idx > len — unchanged copy of the receiver.
-            self.set_current_block(else_id)?;
-            let copied = self.with_func(|func, current_block| {
+            let receiver_reg = self.lower_array_insert(receiver, args, receiver_local_ty)?;
+            return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Call {
@@ -2043,46 +2191,6 @@ impl<'a> MirLowerer<'a> {
                     target: crate::mir::effects::CallTarget::from_name("rt_array_copy"),
                     args: vec![receiver_reg],
                 });
-                dest
-            })?;
-            self.with_func(|func, current_block| {
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::Store {
-                    addr: temp_addr,
-                    value: copied,
-                    ty: receiver.ty,
-                });
-            })?;
-            self.finalize_block_jump(merge_id)?;
-
-            // merge: load the result. When the receiver is a local binding,
-            // write the new array back into it: the interpreter's
-            // `var a = [1, 3]; a.insert(1, 2)` leaves `a == [1, 2, 3]`, so a
-            // statement-form insert must update the binding, not drop the
-            // spliced copy. doc/08_tracking/bug/jit_primitive_method_parity_gaps_2026-11-13.md
-            self.set_current_block(merge_id)?;
-            let write_back_local = match &receiver.kind {
-                HirExprKind::Local(idx) => Some(*idx),
-                _ => None,
-            };
-            return self.with_func(|func, current_block| {
-                let dest = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::Load {
-                    dest,
-                    addr: temp_addr,
-                    ty: receiver.ty,
-                });
-                if let Some(local_index) = write_back_local {
-                    let addr = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::LocalAddr { dest: addr, local_index });
-                    block.instructions.push(MirInst::Store {
-                        addr,
-                        value: dest,
-                        ty: receiver.ty,
-                    });
-                }
                 dest
             });
         }
@@ -2464,11 +2572,7 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
-        let mut receiver_reg = if matches!(method, "push" | "append") && args.len() == 1 {
-            self.lower_push_receiver(receiver)?
-        } else {
-            self.lower_expr(receiver)?
-        };
+        let mut receiver_reg = self.lower_expr(receiver)?;
         let mut arg_regs = Vec::new();
         for arg in args {
             arg_regs.push(self.lower_expr(arg)?);
@@ -2686,6 +2790,75 @@ impl<'a> MirLowerer<'a> {
                         | TypeId::BOOL
                 );
                 let needs_float_unbox = matches!(element_ty, TypeId::F32 | TypeId::F64);
+                // HIR typed the call `T?`: the reader tests for presence, so
+                // build the Option from the slot before the scalar unbox loses
+                // the difference between nil and 3.
+                if args.is_empty()
+                    && (needs_int_unbox || needs_float_unbox)
+                    && self.type_registry.is_some_and(|tr| {
+                        tr.optional_inner(expr_ty).is_some()
+                            || matches!(tr.get(expr_ty), Some(HirType::Enum { name, .. }) if name == "Option")
+                    })
+                {
+                    let is_flat = self.type_registry.is_some_and(|tr| tr.optional_inner(expr_ty).is_some());
+                    // A packed `[u64]` hands its word out as a signed integer.
+                    if element_ty == TypeId::U64 && is_flat && self.signed_word_lane {
+                        return self.lower_raw_array_accessor(receiver_reg, method, TypeId::U64, TypeId::ANY);
+                    }
+                    // The slot word of an integer or bool is already what a
+                    // `T?` holds: the tagged value, or nil. An Option around it
+                    // would be made in every loop pass and never freed. A float
+                    // still gets one where it escapes: `expect` and `map`
+                    // misread a bare float.
+                    // An erased `A?` place reads the tagged word of any type.
+                    if self.type_registry.is_some_and(|tr| {
+                        tr.optional_inner(expr_ty).is_some_and(|inner| needs_int_unbox || inner == TypeId::ANY)
+                    }) {
+                        return self.with_func(|func, current_block| {
+                            let stored = func.new_vreg();
+                            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                                dest: Some(stored),
+                                target: crate::mir::effects::CallTarget::from_name(rt_name),
+                                args: vec![receiver_reg],
+                            });
+                            stored
+                        });
+                    }
+                    // The merge slot has the type of the optional, so that
+                    // `float_option_inline` keeps it as a (tag, bits) pair and
+                    // makes the Option only where the value leaves the function.
+                    let slot_ty = if self
+                        .type_registry
+                        .is_some_and(|tr| crate::mir::float_option_inline::is_f64_option_type(tr, expr_ty))
+                    {
+                        expr_ty
+                    } else {
+                        TypeId::ANY
+                    };
+                    if element_ty == TypeId::F64 && slot_ty != TypeId::ANY && self.signed_word_lane {
+                        return self.lower_raw_array_accessor(receiver_reg, method, TypeId::F64, slot_ty);
+                    }
+                    let (stored, present) = self.with_func(|func, current_block| {
+                        let stored = func.new_vreg();
+                        let present = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(stored),
+                            target: crate::mir::effects::CallTarget::from_name(rt_name),
+                            args: vec![receiver_reg],
+                        });
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(present),
+                            target: crate::mir::effects::CallTarget::from_name("rt_is_some"),
+                            args: vec![stored],
+                        });
+                        (stored, present)
+                    })?;
+                    // Absent, the slot is the nil word, as `None` is: `x != nil` of
+                    // an `Option<T>` compares the word.
+                    let absent = if slot_ty == TypeId::ANY { stored } else { self.nil_word()? };
+                    return self.lower_present_option(present, element_ty, slot_ty, Some(absent), true, |_| Ok(stored));
+                }
                 if needs_int_unbox || needs_float_unbox {
                     // `remove` passes its index through; the others are nullary.
                     // NOTE the ABI difference: this calls `rt_array_remove`
@@ -2737,10 +2910,22 @@ impl<'a> MirLowerer<'a> {
 
         if is_array_append_method
             && args.len() == 1
-            && self
-                .type_registry
-                .and_then(|tr| tr.get(receiver.ty))
-                .is_some_and(|ty| matches!(ty, crate::hir::HirType::Array { element, .. } if *element == TypeId::U8))
+            && matches!(
+                args[0].ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+            && [Some(receiver.ty), receiver_local_ty].into_iter().flatten().any(|ty| {
+                self.type_registry
+                    .and_then(|tr| tr.get(ty))
+                    .is_some_and(|t| matches!(t, crate::hir::HirType::Array { element, .. } if *element == TypeId::U8))
+            })
         {
             // The typed push stores the argument's low byte. An `ANY` element
             // (`out.push(block_out[k])` with `block_out` from an `[Any]` slot)
@@ -2883,6 +3068,10 @@ impl<'a> MirLowerer<'a> {
         // See doc/08_tracking/bug/interp_me_method_first_param_times8_conditional_2026-06-29.md.
         if is_array_append_method && !args.is_empty() && self.receiver_is_array(receiver, receiver_local_ty) {
             let push_arg_ty = args[0].ty;
+            let receiver_elem_ty = [Some(receiver.ty), receiver_local_ty]
+                .into_iter()
+                .flatten()
+                .find_map(|ty| self.type_registry.and_then(|tr| tr.get_array_element(ty)));
             let receiver_element_is_function =
                 self.type_registry.and_then(|tr| tr.get(receiver.ty)).is_some_and(|ty| {
                     if let crate::hir::HirType::Array { element, .. } = ty {
@@ -2913,7 +3102,9 @@ impl<'a> MirLowerer<'a> {
             // See doc/08_tracking/bug/seed_f64_array_element_precision_mask_2026-07-19.md.
             let needs_push_float_boxing =
                 matches!(push_arg_ty, TypeId::F32 | TypeId::F64) && !receiver_element_is_function;
-            if push_arg_ty == TypeId::U64 {
+            if push_arg_ty == TypeId::U64
+                && !receiver_elem_ty.is_some_and(Self::is_narrow_int_array_element)
+            {
                 arg_regs[0] = self.box_u64_runtime_value(arg_regs[0])?;
             } else if needs_push_boxing && push_arg_ty == TypeId::BOOL {
                 // Array literals and index stores encode typed bools as the
@@ -2921,7 +3112,16 @@ impl<'a> MirLowerer<'a> {
                 // BoxInt would encode true/false as integer values instead.
                 arg_regs[0] = self.box_scalar_for_tagged_slot(TypeId::ANY, push_arg_ty, arg_regs[0])?;
             } else if needs_push_boxing || needs_push_float_boxing {
-                let raw_arg = arg_regs[0];
+                let raw_arg = if !needs_push_float_boxing {
+                    match receiver_elem_ty {
+                        Some(elem_ty) if Self::is_narrow_int_array_element(elem_ty) => {
+                            self.narrow_int_for_array_element(elem_ty, arg_regs[0], push_arg_ty)?
+                        }
+                        _ => arg_regs[0],
+                    }
+                } else {
+                    arg_regs[0]
+                };
                 let use_float = needs_push_float_boxing;
                 let boxed_arg = self.with_func(|func, current_block| {
                     let boxed = func.new_vreg();
@@ -2940,6 +3140,21 @@ impl<'a> MirLowerer<'a> {
                     boxed
                 })?;
                 arg_regs[0] = boxed_arg;
+            } else if push_arg_ty == TypeId::ANY
+                && !receiver_element_is_function
+                && receiver_elem_ty.is_some_and(|et| Self::is_narrow_int_array_element(et) && et != TypeId::U8)
+            {
+                let elem_ty = receiver_elem_ty.unwrap();
+                let unboxed = self.unbox_scalar_for_raw_slot(elem_ty, TypeId::ANY, arg_regs[0])?;
+                let narrowed = self.narrow_int_for_array_element(elem_ty, unboxed, TypeId::I64)?;
+                arg_regs[0] = self.with_func(|func, current_block| {
+                    let boxed = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::BoxInt {
+                        dest: boxed,
+                        value: narrowed,
+                    });
+                    boxed
+                })?;
             } else {
                 arg_regs[0] = self.copy_pushed_value_struct_place(arg_regs[0], &args[0])?;
             }
@@ -3052,9 +3267,13 @@ impl<'a> MirLowerer<'a> {
         // pattern as an int and `[i64].reduce(10, ..)` started from a
         // different word; the codegen arg table boxes no reduce argument. See
         // doc/08_tracking/bug/array_reduce_f64_returns_box_bits_native_2026-12-01.md
+        let receiver_is_range = matches!(
+            &receiver.kind,
+            HirExprKind::BuiltinCall { name, .. } if name == "rt_range" || name == "rt_range_inclusive"
+        );
         if matches!(method, "reduce" | "fold")
             && args.len() == 2
-            && self.receiver_is_array(receiver, receiver_local_ty)
+            && (self.receiver_is_array(receiver, receiver_local_ty) || receiver_is_range)
         {
             arg_regs[0] = self.box_arg_for_any_param(arg_regs[0], &args[0])?;
         }
@@ -3133,27 +3352,111 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
-        // Array merge/concat/extend: in-place append the other array's elements
+        // Array concat answers a new array and leaves its receiver alone, like `+`.
+        if method == "concat" && args.len() == 1 && self.receiver_is_array(receiver, receiver_local_ty) {
+            // Two lists of one known element type need no check. Freestanding and
+            // WASM runtimes do not define the checked entry.
+            let types = self.type_registry;
+            let element = |ty| match types.and_then(|registry| registry.get(ty)) {
+                Some(HirType::Array { element, .. }) if *element != TypeId::ANY => Some(*element),
+                _ => None,
+            };
+            let left = element(receiver.ty).or_else(|| receiver_local_ty.and_then(element));
+            let right = element(args[0].ty).or_else(|| self.recover_receiver_type(&args[0]).and_then(element));
+            if let Some(elem_ty) = left.filter(|&et| {
+                Self::is_narrow_int_array_element(et)
+                    && right != Some(et)
+                    && matches!(
+                        right,
+                        Some(
+                            TypeId::I8
+                                | TypeId::I16
+                                | TypeId::I32
+                                | TypeId::I64
+                                | TypeId::U8
+                                | TypeId::U16
+                                | TypeId::U32
+                                | TypeId::U64
+                        )
+                    )
+            }) {
+                if !self.array_push_returns_header {
+                    let dest = if elem_ty == TypeId::U8 {
+                        self.with_func(|func, current_block| {
+                            let cap = func.new_vreg();
+                            let dest = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::ConstInt { dest: cap, value: 4 });
+                            block.instructions.push(MirInst::Call {
+                                dest: Some(dest),
+                                target: crate::mir::effects::CallTarget::from_name("rt_byte_array_new"),
+                                args: vec![cap],
+                            });
+                            dest
+                        })?
+                    } else {
+                        self.with_func(|func, current_block| {
+                            let cap = func.new_vreg();
+                            let dest = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::ConstInt { dest: cap, value: 4 });
+                            block.instructions.push(MirInst::Call {
+                                dest: Some(dest),
+                                target: crate::mir::effects::CallTarget::from_name("rt_array_new"),
+                                args: vec![cap],
+                            });
+                            dest
+                        })?
+                    };
+                    self.emit_narrow_int_array_extend(dest, receiver_reg, elem_ty)?;
+                    self.emit_narrow_int_array_extend(dest, arg_regs[0], elem_ty)?;
+                    return Ok(dest);
+                }
+            }
+            let floats = matches!(left, Some(TypeId::F32 | TypeId::F64));
+            let checked = self.signed_word_lane && (left.is_none() || right.is_none() || (floats && left != right));
+            return self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                let mut call_args = vec![receiver_reg, arg_regs[0]];
+                let flag = checked.then(|| func.new_vreg());
+                let block = func.block_mut(current_block).unwrap();
+                if let Some(flag) = flag {
+                    block.instructions.push(MirInst::ConstInt { dest: flag, value: i64::from(floats) });
+                    call_args.push(flag);
+                }
+                block.instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::effects::CallTarget::from_name(if checked {
+                        "rt_array_concat_checked"
+                    } else {
+                        "rt_array_concat"
+                    }),
+                    args: call_args,
+                });
+                dest
+            });
+        }
+
+        // Array merge/extend: in-place append the other array's elements
         // (mirrors codegen's `("Array","merge")` arm — rt_array_len + extend).
         // Without this the call falls through to a static `Array.merge` symbol
         // call → rt_function_not_found at runtime. Latent in the compiled path;
         // exposed when adaa700d4e5 routed `run` through JIT/compiled by default.
-        // Gated on receiver_is_array so String.concat is unaffected.
-        if matches!(method, "merge" | "concat" | "extend")
+        if matches!(method, "merge" | "extend")
             && args.len() == 1
             && self.receiver_is_array(receiver, receiver_local_ty)
         {
+            let types = self.type_registry;
+            let element = |ty| match types.and_then(|registry| registry.get(ty)) {
+                Some(HirType::Array { element, .. }) => Some(*element),
+                _ => None,
+            };
+            let dst_element = element(receiver.ty).or_else(|| receiver_local_ty.and_then(element));
+            let source_element = element(args[0].ty)
+                .or_else(|| self.recover_receiver_type(&args[0]).and_then(element));
             if method == "extend" {
-                let types = self.type_registry;
-                let element = |ty| match types.and_then(|registry| registry.get(ty)) {
-                    Some(HirType::Array { element, .. }) => Some(*element),
-                    _ => None,
-                };
-                let dst_element = element(receiver.ty).or_else(|| receiver_local_ty.and_then(element));
                 if matches!(dst_element, Some(TypeId::F32 | TypeId::F64)) {
                     let bits = if dst_element == Some(TypeId::F32) { 32 } else { 64 };
-                    let source_element = element(args[0].ty)
-                        .or_else(|| self.recover_receiver_type(&args[0]).and_then(element));
                     if !self.signed_word_lane && dst_element != source_element {
                         return Err(MirLowerError::Unsupported(
                             "floating array extend requires checked element conversion unavailable on this target".into(),
@@ -3181,14 +3484,37 @@ impl<'a> MirLowerer<'a> {
                     }
                 }
             }
+            if let Some(elem_ty) = dst_element.filter(|&et| {
+                Self::is_narrow_int_array_element(et)
+                    && et != TypeId::U8
+                    && source_element != Some(et)
+                    && matches!(
+                        source_element,
+                        Some(
+                            TypeId::I8
+                                | TypeId::I16
+                                | TypeId::I32
+                                | TypeId::I64
+                                | TypeId::U8
+                                | TypeId::U16
+                                | TypeId::U32
+                                | TypeId::U64
+                        )
+                    )
+            }) {
+                if !self.array_push_returns_header {
+                    self.emit_narrow_int_array_extend(receiver_reg, arg_regs[0], elem_ty)?;
+                    return Ok(receiver_reg);
+                }
+            }
             return self.with_func(|func, current_block| {
                 let count = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::Call {
-                    dest: Some(count),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_len"),
-                    args: vec![arg_regs[0]],
-                });
+                // Pass -1 ("all elements of src") instead of calling
+                // `rt_array_len(arg)` first: the inlined `rt_array_len`
+                // dereferences non-pointer tagged ints/bools before
+                // `rt_array_extend_i64` can validate and trap.
+                block.instructions.push(MirInst::ConstInt { dest: count, value: -1 });
                 block.instructions.push(MirInst::Call {
                     dest: None,
                     target: crate::mir::effects::CallTarget::from_name("rt_array_extend_i64"),
@@ -3968,39 +4294,420 @@ mod enum_discriminant_abi_tests {
 }
 
 impl<'a> MirLowerer<'a> {
+    fn expr_contains_return(expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => false,
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                Self::stmts_contain_return(stmts)
+            }
+            _ => {
+                let mut children = Vec::new();
+                super::array_move::expr_children(expr, &mut children);
+                children.into_iter().any(Self::expr_contains_return)
+            }
+        }
+    }
+
+    fn stmts_contain_return(stmts: &[crate::hir::HirStmt]) -> bool {
+        stmts.iter().any(|stmt| {
+            matches!(stmt, crate::hir::HirStmt::Return(_))
+                || super::array_move::stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .any(Self::expr_contains_return)
+                || super::array_move::child_stmt_lists(stmt)
+                    .into_iter()
+                    .any(Self::stmts_contain_return)
+        })
+    }
+
+    fn lower_option_map_call(
+        &mut self,
+        receiver: &HirExpr,
+        callback: &HirExpr,
+        payload_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        use crate::mir::effects::{CallTarget, Effect};
+        use crate::mir::function::MirLocal;
+
+        let receiver_reg = self.lower_expr(receiver)?;
+
+        let inline_lambda = match &callback.kind {
+            HirExprKind::Lambda {
+                params,
+                param_local_indices,
+                body,
+                ..
+            } if params.len() == 1
+                && param_local_indices.len() == 1
+                && !Self::expr_contains_return(body) =>
+            {
+                Some((params[0].1, param_local_indices[0], body.as_ref()))
+            }
+            _ => None,
+        };
+        let direct_fn_name = match &callback.kind {
+            HirExprKind::Global(name)
+                if self.hir_functions_by_name.contains_key(name)
+                    && self
+                        .hir_functions_by_name
+                        .get(name)
+                        .is_some_and(|f| f.params.len() == 1) =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        };
+
+        let (param_ty, ret_ty) = if let Some((lp_ty, _, body)) = inline_lambda {
+            (lp_ty, body.ty)
+        } else if let Some(name) = direct_fn_name {
+            let f = &self.hir_functions_by_name[name];
+            (f.params[0].ty, f.return_type)
+        } else {
+            match self.type_registry.and_then(|tr| tr.get(callback.ty)) {
+                Some(HirType::Function { params, ret }) => (
+                    params.first().copied().unwrap_or(payload_ty),
+                    *ret,
+                ),
+                _ => (payload_ty, TypeId::ANY),
+            }
+        };
+
+        let closure_reg = if inline_lambda.is_none() && direct_fn_name.is_none() {
+            Some(self.lower_expr(callback)?)
+        } else {
+            None
+        };
+
+        let is_some = self.with_func(|func, current_block| {
+            let cond = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(cond),
+                target: CallTarget::from_name("rt_is_some"),
+                args: vec![receiver_reg],
+            });
+            cond
+        })?;
+
+        let (slot_addr, hit_id, miss_id, merge_id) = self.with_func(|func, current_block| {
+            let slot_index = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("$opt_map_{slot_index}"),
+                ty: TypeId::ANY,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            let slot_addr = func.new_vreg();
+            let hit_id = func.new_block();
+            let miss_id = func.new_block();
+            let merge_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: slot_addr,
+                local_index: slot_index,
+            });
+            block.terminator = crate::mir::Terminator::Branch {
+                cond: is_some,
+                then_block: hit_id,
+                else_block: miss_id,
+            };
+            (slot_addr, hit_id, miss_id, merge_id)
+        })?;
+
+        self.set_current_block(hit_id)?;
+        let arg_val = if matches!(param_ty, TypeId::F32 | TypeId::F64) {
+            self.read_present_float_option_payload(receiver_reg, param_ty)?
+        } else if param_ty == TypeId::ANY && matches!(payload_ty, TypeId::F32 | TypeId::F64) {
+            let raw_f = self.read_present_float_option_payload(receiver_reg, payload_ty)?;
+            self.with_func(|func, current_block| {
+                let boxed = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::BoxFloat {
+                    dest: boxed,
+                    value: raw_f,
+                });
+                boxed
+            })?
+        } else {
+            let unwrapped = self.with_func(|func, current_block| {
+                let val = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(val),
+                    target: CallTarget::from_name("rt_unwrap_or_self"),
+                    args: vec![receiver_reg],
+                });
+                val
+            })?;
+            if matches!(
+                param_ty,
+                TypeId::BOOL
+                    | TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::CHAR
+            ) {
+                self.unbox_scalar_for_raw_slot(param_ty, TypeId::ANY, unwrapped)?
+            } else {
+                unwrapped
+            }
+        };
+
+        let mapped = if let Some((_, param_local_index, body)) = inline_lambda {
+            self.with_func(|func, current_block| {
+                let addr = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index: param_local_index,
+                });
+                block.instructions.push(MirInst::Store {
+                    addr,
+                    value: arg_val,
+                    ty: param_ty,
+                });
+            })?;
+            self.lower_expr(body)?
+        } else if let Some(fn_name) = direct_fn_name {
+            let fn_name = fn_name.to_string();
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: CallTarget::from_name(&fn_name),
+                    args: vec![arg_val],
+                });
+                dest
+            })?
+        } else {
+            let closure_reg = closure_reg.unwrap();
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::IndirectCall {
+                    dest: Some(dest),
+                    callee: closure_reg,
+                    param_types: vec![param_ty],
+                    return_type: ret_ty,
+                    args: vec![arg_val],
+                    effect: Effect::Compute,
+                    signature_declared: false,
+                });
+                dest
+            })?
+        };
+        let boxed = self.box_enum_payload_if_needed(mapped, ret_ty)?;
+        let boxed = self.mark_typed_f64_option_payload(boxed, ret_ty)?;
+        self.with_func(|func, current_block| {
+            let some = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::OptionSome {
+                dest: some,
+                value: boxed,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: slot_addr,
+                value: some,
+                ty: TypeId::ANY,
+            });
+        })?;
+        self.finalize_block_jump(merge_id)?;
+
+        self.set_current_block(miss_id)?;
+        self.with_func(|func, current_block| {
+            let none = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::OptionNone { dest: none });
+            block.instructions.push(MirInst::Store {
+                addr: slot_addr,
+                value: none,
+                ty: TypeId::ANY,
+            });
+        })?;
+        self.finalize_block_jump(merge_id)?;
+
+        self.set_current_block(merge_id)?;
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Load {
+                dest,
+                addr: slot_addr,
+                ty: TypeId::ANY,
+            });
+            dest
+        })
+    }
+
     /// `Dict.get(k)` on a typed `Dict<K, V>`: a canonical `Option`
     /// (`Some(v)` on a hit, `None` on a miss), built from the
     /// existing `rt_dict_contains` / `rt_dict_get` runtime pair so a stored
     /// value equal to the nil sentinel is still present
     /// (jit_dict_get_option_presence_in_string_interp_2026-11-03).
+    /// When `V` is already an optional type (`Dict<K, T?>`), keep the stored
+    /// `T?` without double-wrapping it into `Some(Some(x))`
+    /// (seed_jit_dict_get_optional_float_keeps_option_2026-12-24).
     fn lower_dict_get_option(&mut self, dict: VReg, key: VReg, value_ty: TypeId) -> MirLowerResult<VReg> {
-        use crate::mir::effects::{CallTarget, LocalKind};
+        use crate::mir::effects::CallTarget;
+
+        let already_optional = self.type_registry.is_some_and(|tr| {
+            tr.optional_inner(value_ty).is_some()
+                || matches!(tr.get(value_ty), Some(HirType::Enum { name, .. }) if name == "Option")
+        });
+        let present = self.with_func(|func, current_block| {
+            let present = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(present),
+                target: CallTarget::from_name("rt_dict_contains"),
+                args: vec![dict, key],
+            });
+            present
+        })?;
+        self.lower_present_option(present, value_ty, TypeId::ANY, None, !already_optional, |this| {
+            this.with_func(|func, current_block| {
+                let stored = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(stored),
+                    target: CallTarget::from_name("rt_dict_get"),
+                    args: vec![dict, key],
+                });
+                stored
+            })
+        })
+    }
+
+    fn nil_word(&mut self) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let nil = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: nil, value: 3 });
+            nil
+        })
+    }
+
+    /// `first` / `last` / `pop` of an `[f64]` or `[u64]` as an optional, read
+    /// raw as `a[i]` does. The packed array holds raw words: `rt_array_last`
+    /// makes a box for each double that nothing frees (a boxed array owns the
+    /// box it answers, so the caller cannot free it either), and it answers a
+    /// `u64` of 2^63 or more as a negative integer.
+    fn lower_raw_array_accessor(
+        &mut self,
+        array: VReg,
+        method: &str,
+        element_ty: TypeId,
+        slot_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        use crate::mir::effects::CallTarget;
+
+        let nil = self.nil_word()?;
+        let (len, present) = self.with_func(|func, current_block| {
+            let (len, zero, present) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(len),
+                target: CallTarget::from_name("rt_array_len"),
+                args: vec![array],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::BinOp {
+                dest: present,
+                op: BinOp::Gt,
+                left: len,
+                right: zero,
+            });
+            (len, present)
+        })?;
+        // `ANY` as the value type: the word needs no decoding.
+        let wrap = element_ty == TypeId::F64;
+        self.lower_present_option(present, TypeId::ANY, slot_ty, Some(nil), wrap, |this| {
+            let value = this.with_func(|func, current_block| {
+                let (index, value) = (func.new_vreg(), func.new_vreg());
+                let (one, header, rest) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt {
+                    dest: index,
+                    value: if method == "first" { 0 } else { -1 },
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(value),
+                    target: CallTarget::from_name(if element_ty == TypeId::F64 {
+                        "rt_typed_f64_at"
+                    } else {
+                        "rt_typed_words_u64_at"
+                    }),
+                    args: vec![array, index],
+                });
+                if method == "pop" {
+                    // All that `rt_array_pop` does besides making the box.
+                    block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+                    block.instructions.push(MirInst::BinOp {
+                        dest: rest,
+                        op: BinOp::Sub,
+                        left: len,
+                        right: one,
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(header),
+                        target: CallTarget::from_name("rt_array_header_ptr"),
+                        args: vec![array],
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name("rt_array_set_len_known"),
+                        args: vec![header, rest],
+                    });
+                }
+                value
+            })?;
+            if wrap {
+                Ok(value)
+            } else {
+                this.box_u64_runtime_value(value)
+            }
+        })
+    }
+
+    /// `Some(<collection slot>)` when `present`, else `None`. `read` gives the
+    /// tagged slot word and runs only on the present side. `absent` is the word
+    /// to give in place of a `None` object. `slot_ty` is the type of the merge
+    /// slot: a float optional, or `ANY` for the one-word form. Without `wrap`
+    /// a present value stays the bare tagged word.
+    fn lower_present_option(
+        &mut self,
+        present: VReg,
+        value_ty: TypeId,
+        slot_ty: TypeId,
+        absent: Option<VReg>,
+        wrap: bool,
+        read: impl FnOnce(&mut Self) -> MirLowerResult<VReg>,
+    ) -> MirLowerResult<VReg> {
+        use crate::mir::effects::LocalKind;
         use crate::mir::function::MirLocal;
 
         let slot = self.with_func(|func, _| {
             let index = func.params.len() + func.locals.len();
             func.locals.push(MirLocal {
                 name: format!("$dict_get_option_{}", index),
-                ty: TypeId::ANY,
+                ty: slot_ty,
                 kind: LocalKind::Local,
                 is_ghost: false,
             });
             index
         })?;
-        let (slot_addr, present) = self.with_func(|func, current_block| {
+        let slot_addr = self.with_func(|func, current_block| {
             let addr = func.new_vreg();
-            let present = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::LocalAddr {
                 dest: addr,
                 local_index: slot,
             });
-            block.instructions.push(MirInst::Call {
-                dest: Some(present),
-                target: CallTarget::from_name("rt_dict_contains"),
-                args: vec![dict, key],
-            });
-            (addr, present)
+            addr
         })?;
         let (hit_id, miss_id, merge_id) = self.with_func(|func, current_block| {
             let hit_id = func.new_block();
@@ -4016,16 +4723,7 @@ impl<'a> MirLowerer<'a> {
         })?;
 
         self.set_current_block(hit_id)?;
-        let stored = self.with_func(|func, current_block| {
-            let stored = func.new_vreg();
-            let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::Call {
-                dest: Some(stored),
-                target: CallTarget::from_name("rt_dict_get"),
-                args: vec![dict, key],
-            });
-            stored
-        })?;
+        let stored = read(self)?;
         // Decode the stored word to V's native form exactly as `d[k]` does
         // (lower_index_expr), then box it the way `Some(v)` boxes a V payload,
         // so the Option matches what every Option consumer expects.
@@ -4059,17 +4757,24 @@ impl<'a> MirLowerer<'a> {
                 });
                 unboxed
             })?
+        } else if value_ty == TypeId::U64 {
+            self.unbox_u64_runtime_value(stored)?
         } else {
             stored
         };
-        let payload = self.box_enum_payload_if_needed(decoded, value_ty)?;
+        let mut payload = self.box_enum_payload_if_needed(decoded, value_ty)?;
+        if slot_ty != TypeId::ANY {
+            payload = self.mark_typed_f64_option_payload(payload, TypeId::F64)?;
+        }
         self.with_func(|func, current_block| {
-            let some = func.new_vreg();
+            let some = if wrap { func.new_vreg() } else { payload };
             let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::OptionSome {
-                dest: some,
-                value: payload,
-            });
+            if wrap {
+                block.instructions.push(MirInst::OptionSome {
+                    dest: some,
+                    value: payload,
+                });
+            }
             block.instructions.push(MirInst::Store {
                 addr: slot_addr,
                 value: some,
@@ -4080,9 +4785,11 @@ impl<'a> MirLowerer<'a> {
 
         self.set_current_block(miss_id)?;
         self.with_func(|func, current_block| {
-            let none = func.new_vreg();
+            let none = absent.unwrap_or_else(|| func.new_vreg());
             let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::OptionNone { dest: none });
+            if absent.is_none() {
+                block.instructions.push(MirInst::OptionNone { dest: none });
+            }
             block.instructions.push(MirInst::Store {
                 addr: slot_addr,
                 value: none,

@@ -198,6 +198,39 @@ class FeatureDatabase:
         self.db.set_table("features", features_table)
         true
 
+    # Decode one valid SDN row into a Feature (shared by get_feature and all_features).
+    fn _row_to_feature(row: SdnRow, id: text) -> Feature:
+        val category = row.get("category") ?? ""
+        val name = row.get("name") ?? ""
+        val description = row.get("description") ?? ""
+        # Support both column names: "spec" (SDN actual) and "spec_file" (legacy)
+        val spec_file = row.get("spec") ?? row.get("spec_file") ?? ""
+        # Support both schemas: single "status" column or per-mode columns
+        val status_str = row.get("status") ?? "planned"
+        val pure_status_str = row.get("pure_status") ?? status_str
+        val hybrid_status_str = row.get("hybrid_status") ?? status_str
+        val llvm_status_str = row.get("llvm_status") ?? status_str
+        val created_at = row.get("created_at") ?? ""
+        val updated_at = row.get("updated_at") ?? ""
+        val valid_opt = row.get("valid")
+        val valid = match valid_opt:
+            case Some(value): value == "true"
+            case None: true
+
+        Feature(
+            id: id,
+            category: category,
+            name: name,
+            description: description,
+            spec_file: spec_file,
+            pure_status: parse_status(pure_status_str),
+            hybrid_status: parse_status(hybrid_status_str),
+            llvm_status: parse_status(llvm_status_str),
+            created_at: created_at,
+            updated_at: updated_at,
+            valid: valid
+        )
+
     # Get feature
     fn get_feature(id: text) -> Feature?:
         val features_table_opt = self.db.get_table("features")
@@ -205,43 +238,13 @@ class FeatureDatabase:
             return None
         val features_table = match features_table_opt:
             case Some(table): table
-            case None: return nil
+            case None: return None
         for candidate in features_table.valid_rows():
             if candidate.get("id") == Some(id):
-                val row = candidate
-                val category = row.get("category") ?? ""
-                val name = row.get("name") ?? ""
-                val description = row.get("description") ?? ""
-                # Support both column names: "spec" (SDN actual) and "spec_file" (legacy)
-                val spec_file = row.get("spec") ?? row.get("spec_file") ?? ""
-                # Support both schemas: single "status" column or per-mode columns
-                val status_str = row.get("status") ?? "planned"
-                val pure_status_str = row.get("pure_status") ?? status_str
-                val hybrid_status_str = row.get("hybrid_status") ?? status_str
-                val llvm_status_str = row.get("llvm_status") ?? status_str
-                val created_at = row.get("created_at") ?? ""
-                val updated_at = row.get("updated_at") ?? ""
-                val valid_opt = row.get("valid")
-                val valid = match valid_opt:
-                    case Some(value): value == "true"
-                    case None: true
+                return Some(self._row_to_feature(candidate, id))
+        None
 
-                return Some(Feature(
-                    id: id,
-                    category: category,
-                    name: name,
-                    description: description,
-                    spec_file: spec_file,
-                    pure_status: parse_status(pure_status_str),
-                    hybrid_status: parse_status(hybrid_status_str),
-                    llvm_status: parse_status(llvm_status_str),
-                    created_at: created_at,
-                    updated_at: updated_at,
-                    valid: valid
-                ))
-        nil
-
-    # Get all features
+    # Get all features (single pass, O(N))
     fn all_features() -> [Feature]:
         val features_table_opt = self.db.get_table("features")
         if not features_table_opt.?:
@@ -249,7 +252,7 @@ class FeatureDatabase:
         val features_table = match features_table_opt:
             case Some(table): table
             case None: return []
-        var result = []
+        var result: [Feature] = []
 
         for row in features_table.valid_rows():
             val id_opt = row.get("id")
@@ -258,13 +261,7 @@ class FeatureDatabase:
             val id = match id_opt:
                 case Some(value): value
                 case None: continue
-            val feature_opt = self.get_feature(id)
-            if not feature_opt.?:
-                continue
-            val feature = match feature_opt:
-                case Some(value): value
-                case None: continue
-            result.push(feature)
+            result.push(self._row_to_feature(row, id))
 
         result
 
@@ -298,13 +295,15 @@ class FeatureDatabase:
         else:
             []
 
-    # Get all categories
+    # Get all categories (O(N) deduplication)
     fn all_categories() -> [text]:
         val features = self.all_features()
-        var categories = []
+        var seen: Dict<text, bool> = {}
+        var categories: [text] = []
 
         for feature in features:
-            if not categories.contains(feature.category):
+            if not seen.contains_key(feature.category):
+                seen[feature.category] = true
                 categories.push(feature.category)
 
         categories

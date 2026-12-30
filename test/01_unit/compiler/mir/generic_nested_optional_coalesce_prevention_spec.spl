@@ -1,0 +1,74 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: generic `f<T>(...) -> T?` coalesced at call site when `T` is optional (`text?`, `bool?`, `f64?`, `i64?`)
+
+Prevention spec for `native_generic_result_of_optional_element_coalesce_is_address_2026-12-24`:
+when a generic function returns `T?` and is instantiated with an optional element
+type (`text?`, `bool?`, `f64?`, or `i64?` carrying sentinel values `0` and `3`),
+`f(xs, idx) ?? fallback` opens exactly one `Option` level, preserving inner `Some`
+and inner `None` without leaking raw `Option` heap addresses.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val NESTED_OPT_TEXT_AND_BOOL = r"""
+fn at_opt<T>(xs: [T], idx: i64) -> T?:
+    if idx < 0 or idx >= xs.len():
+        return None
+    Some(xs[idx])
+
+fn main():
+    val ts: [text?] = [Some("hi"), None, Some("")]
+    val t0 = at_opt(ts, 0) ?? "fallback"
+    val t1 = at_opt(ts, 1) ?? "fallback"
+    val t2 = at_opt(ts, 2) ?? "fallback"
+    val t_oob = at_opt(ts, 9) ?? "fallback"
+    val t_nil = at_opt(ts, 9) ?? nil
+    print "text0={t0.is_some()}:{t0 ?? "miss"} text1={t1.is_none()}:{t1 ?? "miss"} text2={t2.is_some()}:[{t2 ?? "miss"}] oob={t_oob.is_some()}:{t_oob ?? "miss"} nil={t_nil.is_none()}"
+
+    val bs: [bool?] = [Some(false), Some(true), None]
+    val b0 = at_opt(bs, 0) ?? true
+    val b1 = at_opt(bs, 1) ?? false
+    val b2 = at_opt(bs, 2) ?? true
+    val b_oob = at_opt(bs, 5) ?? false
+    print "bool0={b0.is_some()}:{b0 ?? true} bool1={b1.is_some()}:{b1 ?? false} bool2={b2.is_none()} boob={b_oob.is_some()}:{b_oob ?? true}"
+"""
+
+val NESTED_OPT_FLOAT_AND_CHAIN = r"""
+fn at_opt<T>(xs: [T], idx: i64) -> T?:
+    if idx < 0 or idx >= xs.len():
+        return None
+    Some(xs[idx])
+
+fn main():
+    val fs: [f64?] = [Some(0.0), Some(2.5), None]
+    val f0 = at_opt(fs, 0) ?? 9.5
+    val f1 = at_opt(fs, 1) ?? 9.5
+    val f2 = at_opt(fs, 2) ?? 9.5
+    val f_oob = at_opt(fs, 4) ?? 1.25
+    print "float0={f0.is_some()}:{f0 ?? -1.0} float1={f1 ?? -1.0} float2={f2.is_none()}:{f2 ?? -1.0} foob={f_oob ?? -1.0}"
+
+    val ns: [i64?] = [Some(0), Some(3), None]
+    val c0 = (at_opt(ns, 0) ?? 99) ?? -1
+    val c3 = (at_opt(ns, 1) ?? 99) ?? -1
+    val cn = (at_opt(ns, 2) ?? 99) ?? -1
+    val coob = (at_opt(ns, 8) ?? 3) ?? -1
+    print "chain={c0}:{c3}:{cn}:{coob}"
+"""
+
+describe "Prevention: generic T?? single-level coalesce across optional element types":
+    if host_os() != "linux":
+        skip("unwraps one level of T?? for text?, bool?, f64?, and chained i64?", "the link line uses Linux linker flags")
+    else:
+        it "preserves inner Some/None for text? and bool? without address leakage":
+            val expected = "text0=true:hi text1=true:miss text2=true:[] oob=true:fallback nil=true\nbool0=true:false bool1=true:true bool2=true boob=true:false\n"
+            expect(native_program_output(NESTED_OPT_TEXT_AND_BOOL, "nested_opt_prev_text_bool")).to_equal(expected)
+
+        it "preserves inner Some(0.0), Some(3), and inner None across f64? and two-step coalesce":
+            val expected = "float0=true:0.0 float1=2.5 float2=true:-1.0 foob=1.25\nchain=0:3:-1:3\n"
+            expect(native_program_output(NESTED_OPT_FLOAT_AND_CHAIN, "nested_opt_prev_float_chain")).to_equal(expected)

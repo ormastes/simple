@@ -278,6 +278,7 @@ impl LlvmEmitter<'_> {
             "len" => Some("rt_len"),
             "push" => Some("rt_array_push"),
             "pop" => Some("rt_array_pop"),
+            "sum" => Some("rt_array_sum"),
             "clear" => Some("rt_clear"),
             "reserve" => Some("rt_array_reserve"),
             // Receiver-polymorphic. `rt_array_reverse` reverses IN PLACE and
@@ -382,6 +383,7 @@ impl LlvmEmitter<'_> {
             // would abort on the very receiver it exists to read.
             "unwrap" => Some("rt_unwrap_or_trap"),
             "unwrap_or" => Some("rt_unwrap_or_value"),
+            "unwrap_or_else" => Some("rt_unwrap_or_else"),
             "unwrap_err" => Some("rt_enum_payload"),
             _ => None,
         }
@@ -453,7 +455,7 @@ impl CodegenEmitter for LlvmEmitter<'_> {
         dest: VReg,
         src: VReg,
         byte_size: u32,
-        _type_name: Option<&str>,
+        type_name: Option<&str>,
         owner_has_vtable: Option<bool>,
         deep_fields: &[crate::mir::AggregateFieldCopy],
     ) -> Result<(), String> {
@@ -462,6 +464,7 @@ impl CodegenEmitter for LlvmEmitter<'_> {
                 dest,
                 src,
                 byte_size,
+                type_name,
                 owner_has_vtable,
                 deep_fields,
                 self.vreg_map,
@@ -485,7 +488,7 @@ impl CodegenEmitter for LlvmEmitter<'_> {
         let val = self.get(operand)?;
         let result = self
             .backend
-            .compile_unaryop(op, val, self.builder)
+            .compile_unaryop(op, val, None, self.builder)
             .map_err(|e| e.to_string())?;
         self.set(dest, result);
         Ok(())
@@ -2058,12 +2061,19 @@ impl CodegenEmitter for LlvmEmitter<'_> {
                     .build_int_truncate(int_val, rv_type, "trunc")
                     .map_err(|e| format!("trunc failed: {}", e))?;
             }
-            let three = rv_type.const_int(3, false);
-            let boxed = self
-                .builder
-                .build_left_shift(int_v, three, "box_shl")
-                .map_err(|e| format!("shl failed: {}", e))?;
-            self.set(dest, boxed.into());
+            let boxed = if rv_width == 64 {
+                // Delegate to runtime `rt_value_int` so inline values keep
+                // `(i << 3) | TAG_INT(0)` and wide (>61-bit signed) values are
+                // heap-boxed without truncation, matching `functions.rs`.
+                self.call_runtime("rt_value_int", &[int_v.into()])?
+            } else {
+                let three = rv_type.const_int(3, false);
+                self.builder
+                    .build_left_shift(int_v, three, "box_shl")
+                    .map_err(|e| format!("shl failed: {}", e))?
+                    .into()
+            };
+            self.set(dest, boxed);
         } else {
             self.set(dest, val);
         }
@@ -2333,6 +2343,9 @@ mod tests {
         // dropped `d` entirely; `rt_unwrap_or_value` is the two-argument one.
         assert_eq!(LlvmEmitter::runtime_method_name("unwrap_or"), Some("rt_unwrap_or_value"));
         assert_ne!(LlvmEmitter::runtime_method_name("unwrap_or"), Some("rt_enum_payload"));
+
+        assert_eq!(LlvmEmitter::runtime_method_name("unwrap_or_else"), Some("rt_unwrap_or_else"));
+        assert_ne!(LlvmEmitter::runtime_method_name("unwrap_or_else"), Some("rt_enum_payload"));
 
         assert_eq!(LlvmEmitter::runtime_method_name("unwrap_err"), Some("rt_enum_payload"));
     }

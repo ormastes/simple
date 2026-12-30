@@ -1,0 +1,107 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: accessor options in branch, unary, match, char arg, Ok(p), Some(p), pl(p)
+
+Bug: native_accessor_option_in_branch_unary_match_char_wrong_2026-12-24
+Covers every reproducer row from the bug report:
+1. `val x: i64 = if c: e.first() else: 9` -> `1`
+2. `-e.first()` -> `-1`
+3. `match t.first(): case 3: ... case _: ...` -> matches `3` (never misses to `_`)
+4. `use_(cs.pop())` with `fn use_(c: char)` -> refused at native compile time (decision 21 amendment 1)
+5. `Ok(p)` for `Result<i64, text>` with tested `p = xs.get(1)` -> `6`
+6. `val s = Some(p); s.is_some()` with tested `p = xs.get(1)` -> `true`
+7. `pl(p)` with `fn pl(n: i64) -> i64` and absent tested `p = xs.get(7)` -> stops with `called on None`
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run, aa_expect_stop}
+
+val PRESENT_SRC = """
+fn r_ok(xs: [i64]) -> Result<i64, text>:
+    val p = xs.get(1)
+    if p.is_none(): return Err("none")
+    Ok(p)
+
+fn all() -> text:
+    val e = [1, 2]
+    val c = true
+    val x: i64 = if c: e.first() else: 9
+    val neg = -e.first()
+    val t = [3, 2]
+    val m = match t.first():
+        case 3: "three"
+        case _: "other"
+    val xs = [5, 6]
+    val p = xs.get(1)
+    val h = p.is_some()
+    val s = Some(p)
+    "«x»|«neg»|«m»|«r_ok([5, 6]).unwrap()»|«h»|«s.is_some()»"
+""".replace("«", "\{").replace("»", "\}")
+
+val ABSENT_PL_SRC = """
+fn pl(n: i64) -> i64: n + 1
+fn all() -> text:
+    val xs = [5, 6]
+    val p = xs.get(7)
+    val h = p.is_none()
+    "«h» «pl(p)»"
+""".replace("«", "\{").replace("»", "\}")
+
+val CHAR_POP_UNTYPED_SRC = """
+fn use_(c: char) -> text: "«c»"
+fn main():
+    var cs = ['a', 'b']
+    print use_(cs.pop())
+""".replace("«", "\{").replace("»", "\}")
+
+val CHAR_POP_TYPED_SRC = """
+fn use_(c: char) -> text: "«c»"
+fn main():
+    var cs: [char] = ['a', 'b']
+    print use_(cs.pop())
+""".replace("«", "\{").replace("»", "\}")
+
+fn run_interp(source: text) -> text:
+    var lowering = HirLowering.with_filename("accessor_repro.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source + "\nfn main() -> text: all()\n", "accessor_repro.spl", "accessor_repro", Logger(level: 0)))
+    if lowering.errors.len() > 0: return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "non-string"
+        case Err(e): "err: " + e.message
+
+describe "accessor option in branch, unary, match, char, Ok(p), Some(p), pl(p) reproducer":
+    it "matches expected values and traps on absent pl(p) in HIR interpreter":
+        step("Run branch, unary, match, Ok(p), Some(p) and absent pl(p) in HIR interpreter")
+        expect(run_interp(PRESENT_SRC)).to_equal("1|-1|three|6|true|true")
+        expect(run_interp(ABSENT_PL_SRC)).to_contain("called on None")
+
+    if host_os() != "linux":
+        skip("native LLVM", "the link line uses Linux linker flags")
+    else:
+        it "fixes branch, unary, match, Ok(p), Some(p), absent pl(p), and refuses direct char accessor arg in native LLVM":
+            step("Build C runtime once and run all native reproducer cases")
+            expect(aa_build_runtime("accessor_option_repro")).to_equal("")
+            expect(aa_run(PRESENT_SRC + "\nfn main(): print all()\n").trim()).to_equal("1|-1|three|6|true|true")
+            aa_expect_stop(ABSENT_PL_SRC + "\nfn main(): print all()\n", "called on None")
+            val untyped_refusal = aa_run(CHAR_POP_UNTYPED_SRC)
+            expect(untyped_refusal).to_contain("argument type mismatch at 0")
+            expect(untyped_refusal).to_contain("from `.pop()` into non-optional parameter (declared 'char')")
+            val typed_refusal = aa_run(CHAR_POP_TYPED_SRC)
+            expect(typed_refusal).to_contain("argument type mismatch at 0")
+            expect(typed_refusal).to_contain("optional 'char?' value from `.pop()` into non-optional parameter (declared 'char')")

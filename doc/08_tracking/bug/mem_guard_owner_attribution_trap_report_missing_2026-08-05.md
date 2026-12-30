@@ -1,7 +1,7 @@
 # M2 guard-page trap has no owner-attribution report on either backend
 
 **Date:** 2026-08-05
-Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (P3) -- 2026-11-04, see "Fix 2026-11-04" at the end
+Status: CLOSED (P3) -- 2026-12-23, see "Verification 2026-12-23" at the end
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 fixed" below).
 **Severity:** Medium. Not a false-safety claim like the guard-row bug this
@@ -207,3 +207,15 @@ Rust-seed `report_tests` need a seed build; neither can execute on this
 Windows host. Status stays FIX-IMPLEMENTED-VERIFICATION-PENDING with the
 pending scope narrowed to those two items (plus the already-listed
 free-site-capture gap).
+
+## Verification 2026-12-23 (macOS aarch64)
+
+Apple M4, macOS 26.5, source `d3ecc24891f`:
+
+- `rt_mem_guard_owner_report_selfcheck.c`, Apple clang 17: 10 of 10, including the forked child that prints the
+  report and dies by a memory fault.
+- `cargo test -p simple-compiler --lib mem_guard`: 9 of 9.
+
+Linux aarch64 passed both on 2026-12-22, so every required platform has run. New spec:
+`test/01_unit/runtime/mem_guard_owner_report_spec.spl`. Still absent, and not part of the acceptance: the report
+does not name the free site of a use-after-free.

@@ -1,0 +1,90 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Named enum payload fields with defaults are filled when omitted
+
+Reproducer and prevention for
+`enum_named_payload_omitted_default_refused_2026-12-23`:
+`enum_payload_argument_slots` assumed payload fields had no defaults and
+`enum_positional_payload_reason` rejected constructors that omitted defaulted
+fields with `payload arity mismatch`.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn mir_errors_of(source: text) -> [text]:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val _ = mir_lowering.lower_module(hir, [hir])
+    var errs: [text] = []
+    for e in mir_lowering.errors:
+        errs.push(e.message)
+    errs
+
+describe "named enum payload defaults":
+    it "refuses a constructor that omits a required field":
+        val src =
+            "enum Payload:\n" +
+            "    Second(required: text, value: i64 = 9)\n" +
+            "fn main():\n" +
+            "    val _ = Payload.Second(value: 7)\n"
+        val errs = mir_errors_of(src)
+        expect(errs.len() > 0).to_equal(true)
+        expect(errs.join("; ")).to_contain("missing required argument: required")
+
+    it "refuses an unknown named argument on a variant with defaults":
+        val src =
+            "enum Payload:\n" +
+            "    Second(required: text, value: i64 = 9)\n" +
+            "fn main():\n" +
+            "    val _ = Payload.Second(required: \"x\", bogus: 1)\n"
+        val errs = mir_errors_of(src)
+        expect(errs.len() > 0).to_equal(true)
+        expect(errs.join("; ")).to_contain("unknown named argument: bogus")
+
+    if host_os() != "linux":
+        skip("runs enum_named_default.spl natively", "the link line uses Linux linker flags")
+    else:
+        it "runs enum_named_default.spl natively":
+            expect(native_program_output(file_read("test/fixtures/repro/vpclean_l2/enum_named_default.spl"), "enum_named_default_repro")).to_equal("PASS enum named default checks=3\n")
+
+        it "handles omitted defaults with positional, reordered, and single-field variants":
+            val src =
+                "enum Payload:\n" +
+                "    Pair(label: text, value: i64 = 9)\n" +
+                "    Solo(n: i64 = 5)\n" +
+                "fn main():\n" +
+                "    val a = Payload.Pair(\"p\")\n" +
+                "    val b = Payload.Pair(value: 4, label: \"r\")\n" +
+                "    val c = Payload.Solo()\n" +
+                "    var out = \"\"\n" +
+                "    match a:\n" +
+                "        case Payload.Pair(label, value): out = out + label + \":\" + value.to_text()\n" +
+                "        case _: ()\n" +
+                "    match b:\n" +
+                "        case Payload.Pair(label, value): out = out + \"|\" + label + \":\" + value.to_text()\n" +
+                "        case _: ()\n" +
+                "    match c:\n" +
+                "        case Payload.Solo(n): out = out + \"|\" + n.to_text()\n" +
+                "        case _: ()\n" +
+                "    print out\n"
+            expect(native_program_output(src, "enum_named_default_extra")).to_equal("p:9|r:4|5\n")

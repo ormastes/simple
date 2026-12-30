@@ -1,0 +1,108 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for native_own_function_loses_to_conversion_name_2026-12-26:
+- Unshadowed primitive conversion names (`float`, `int`, `f64`, `i64`, `i32`,
+  `f32`, `u8`) still lower to `HirExprKind.ConvertCall`.
+- Glob-imported functions (`use mod.*`) and local/parameter bindings win over
+  `HirExprKind.ConvertCall`.
+- Multi-argument calls, named-argument calls, and method calls are unaffected.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_definitions.{HirModule, HirExpr, HirExprKind}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+
+fn tail_expr(hir: HirModule, fn_name: text) -> HirExpr?:
+    for f in hir.functions.values():
+        if f.name == fn_name and f.body.has:
+            return Some(f.body.value)
+    nil
+
+fn expr_kind_tag(expr_opt: HirExpr?) -> text:
+    if val expr = expr_opt:
+        match expr.kind:
+            case HirExprKind.ConvertCall(_, _): "convert"
+            case HirExprKind.Call(_, _, _): "call"
+            case HirExprKind.MethodCall(_, _, _, _): "method"
+            case _: "other"
+    else:
+        "missing"
+
+describe "primitive conversion shadowing prevention (HIR)":
+    it "keeps ConvertCall when no function or binding shadows the name":
+        step("Lower unshadowed 1-arg primitive casts and verify all remain ConvertCall")
+        val src =
+            "fn c_float(x: i64) -> f64: float(x)\n" +
+            "fn c_int(x: f64) -> i64: int(x)\n" +
+            "fn c_f64(x: i64) -> f64: f64(x)\n" +
+            "fn c_i64(x: f64) -> i64: i64(x)\n" +
+            "fn c_i32(x: i64) -> i32: i32(x)\n" +
+            "fn c_f32(x: f64) -> f32: f32(x)\n" +
+            "fn c_u8(x: i64) -> u8: u8(x)\n"
+        val parsed = parse_full_frontend(src, "own_conv_prev_plain.spl", "own_conv_prev_plain", Logger(level: 0))
+        var hl = HirLowering.with_filename("own_conv_prev_plain.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        expect(expr_kind_tag(tail_expr(hir, "c_float"))).to_equal("convert")
+        expect(expr_kind_tag(tail_expr(hir, "c_int"))).to_equal("convert")
+        expect(expr_kind_tag(tail_expr(hir, "c_f64"))).to_equal("convert")
+        expect(expr_kind_tag(tail_expr(hir, "c_i64"))).to_equal("convert")
+        expect(expr_kind_tag(tail_expr(hir, "c_i32"))).to_equal("convert")
+        expect(expr_kind_tag(tail_expr(hir, "c_f32"))).to_equal("convert")
+        expect(expr_kind_tag(tail_expr(hir, "c_u8"))).to_equal("convert")
+
+    it "lets a glob-imported function and a parameter win over ConvertCall":
+        step("Lower a module with glob-imported float/int and a parameter named f64")
+        val log = Logger(level: 0)
+        val lib_src =
+            "pub fn float(n: i64) -> f64: (n as f64) + 1000.0\n" +
+            "pub fn int(n: i64) -> i64: n + 2000\n"
+        val main_src =
+            "use conv_prev.lib.*\n" +
+            "fn g_float() -> f64: float(4)\n" +
+            "fn g_int() -> i64: int(4)\n" +
+            "fn p_f64(f64: fn(i64) -> f64) -> f64: f64(4)\n"
+        var modules: Dict<text, ParserModule> = {}
+        modules["conv_prev.lib"] = parse_full_frontend(lib_src, "conv_prev/lib.spl", "conv_prev.lib", log)
+        modules["conv_prev.main"] = parse_full_frontend(main_src, "conv_prev/main.spl", "conv_prev.main", log)
+        val sources = [
+            SourceFile(path: "conv_prev/lib.spl", content: lib_src, module_name: "conv_prev.lib"),
+            SourceFile(path: "conv_prev/main.spl", content: main_src, module_name: "conv_prev.main")
+        ]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hl = hirlowering_for_module("conv_prev/main.spl", surfaces)
+        val hir = hl.lower_module(modules["conv_prev.main"])
+        expect(hl.errors.len()).to_equal(0)
+        expect(expr_kind_tag(tail_expr(hir, "g_float"))).to_equal("call")
+        expect(expr_kind_tag(tail_expr(hir, "g_int"))).to_equal("call")
+        expect(expr_kind_tag(tail_expr(hir, "p_f64"))).to_equal("call")
+
+    it "keeps multi-arg, named-arg, and method calls out of ConvertCall":
+        step("Lower 2-arg, named-arg, and method forms of conversion names")
+        val src =
+            "struct Box:\n" +
+            "    n: i64\n" +
+            "impl Box:\n" +
+            "    fn float(k: i64) -> i64: self.n + k\n" +
+            "    fn int(k: i64) -> i64: self.n + k\n" +
+            "fn float(n: i64, k: i64) -> f64: (n + k) as f64\n" +
+            "fn int(n: i64) -> i64: n + 2000\n" +
+            "fn call_two() -> f64: float(1, 2)\n" +
+            "fn call_named() -> i64: int(n: 4)\n" +
+            "fn call_m_float(b: Box) -> i64: b.float(4)\n" +
+            "fn call_m_int(b: Box) -> i64: b.int(4)\n"
+        val parsed = parse_full_frontend(src, "own_conv_prev_forms.spl", "own_conv_prev_forms", Logger(level: 0))
+        var hl = HirLowering.with_filename("own_conv_prev_forms.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        expect(expr_kind_tag(tail_expr(hir, "call_two"))).to_equal("call")
+        expect(expr_kind_tag(tail_expr(hir, "call_named"))).to_equal("call")
+        expect(expr_kind_tag(tail_expr(hir, "call_m_float"))).to_equal("method")
+        expect(expr_kind_tag(tail_expr(hir, "call_m_int"))).to_equal("method")

@@ -20,6 +20,7 @@ use os.kernel.types.device_mem_types.{DeviceGrant}
 use os.kernel.boot.mmio.{mmio_read8, mmio_read16, mmio_read32, mmio_write8, mmio_write16, mmio_write32, mmio_write64, mmio_read64}
 use os.kernel.boot.cpu.{port_inb, port_outb, port_inw, port_outw, port_inl, port_outl}
 use os.userlib.syscall_raw.{syscall}
+use os.drivers.dma.dma_answer_cell.{dma_answer_address, dma_answer_cell, dma_answer_word}
 use os.drivers.pci.pci.{pci_read_config, pci_write_config}
 use std.gpu.engine2d.virtio_gpu_surface.{VirtioGpu2DSurface}
 use os.drivers.virtio.virtio_gpu_types.{
@@ -73,6 +74,8 @@ use os.drivers.virtio.virtio_gpu_regs.{
     ram_write16, ram_write32, ram_write64,
     ram_write16_raw, ram_write32_raw, ram_write64_raw
 }
+
+val _VIRTIO_GPU_CMD_TRACE: bool = false
 
 extern fn rt_memory_barrier()
 extern fn rt_mmio_read_u32(addr: u64) -> u32
@@ -562,11 +565,14 @@ impl VirtioGpuDriver:
         so the raw aligned allocator is used (identity map, allocation id 0).
         """
         if self.kernel_dma_available:
-            var result_pair: [u64; 2] = [0, 0]
-            val result = syscall(84, size, &result_pair as u64, self.device_bdf, DMA_CACHE_COHERENT as u64, 0)
-            if result <= 0 or result_pair[0] == 0 or result_pair[1] == 0:
+            val cell = dma_answer_cell()
+            val at = dma_answer_address(cell)
+            val result = if at == 0: -14 else: syscall(84, size, at, self.device_bdf, DMA_CACHE_COHERENT as u64, 0)
+            val phys = dma_answer_word(cell, 0)
+            val allocation_id = dma_answer_word(cell, 1)
+            if result <= 0 or phys == 0 or allocation_id == 0:
                 return GpuDmaAllocResult(virt: 0, phys: 0, device: 0, size: 0, cache_policy: DMA_CACHE_COHERENT, allocation_id: 0, owner_device: self.device_bdf, ok: false)
-            return GpuDmaAllocResult(virt: result as u64, phys: result_pair[0], device: result_pair[0], size: size, cache_policy: DMA_CACHE_COHERENT, allocation_id: result_pair[1], owner_device: self.device_bdf, ok: true)
+            return GpuDmaAllocResult(virt: result as u64, phys: phys, device: phys, size: size, cache_policy: DMA_CACHE_COHERENT, allocation_id: allocation_id, owner_device: self.device_bdf, ok: true)
         val aligned = rt_alloc_page_aligned(size)
         if aligned == 0:
             return GpuDmaAllocResult(virt: 0, phys: 0, device: 0, size: 0, cache_policy: DMA_CACHE_COHERENT, allocation_id: 0, owner_device: 0, ok: false)
@@ -685,43 +691,44 @@ impl VirtioGpuDriver:
         val avail_idx = ram_read16(self.ctrl_avail_virt + 2)
         val ring_slot = rt_virtq_avail_slot_addr(self.ctrl_avail_virt, avail_idx.to_u64(), self.ctrl_queue_size.to_u64())
         ram_write16_raw(ring_slot, d0.to_u64())
-        val ring_slot_readback = ram_read16(ring_slot)
         ram_write16_raw(self.ctrl_avail_virt + 2, (avail_idx + 1).to_u64())
-        val avail_idx_after = ram_read16(self.ctrl_avail_virt + 2)
-        log_info("[virtio] " + "[virtio-gpu] desc d0 addr=0x{self.cmd_buf_phys} len={cmd_size} tail=0x{ram_read32(d0_off + 12)}")
-        log_info("[virtio] " + "[virtio-gpu] desc d1 addr=0x{self.resp_buf_phys} len={resp_size} tail=0x{ram_read32(d1_off + 12)}")
-        log_info("[virtio] " + "[virtio-gpu] avail slot=0x{ring_slot} wrote={d0} readback={ring_slot_readback} idx_before={avail_idx} idx_after={avail_idx_after}")
-        log_info("[virtio] " + "[virtio-gpu] used idx before notify={ram_read16(self.ctrl_used_virt + 2)}")
-
-        # Notify device (controlq = queue 0)
-        val d0_desc_lo = ram_read32(d0_off)
-        val d0_desc_hi = ram_read32(d0_off + 4)
-        val d0_desc_len = ram_read32(d0_off + 8)
-        val d0_desc_flags = ram_read32(d0_off + 12)
-        val d1_desc_lo = ram_read32(d1_off)
-        val d1_desc_hi = ram_read32(d1_off + 4)
-        val d1_desc_len = ram_read32(d1_off + 8)
-        val d1_desc_flags = ram_read32(d1_off + 12)
-        val avail_flags = ram_read16(self.ctrl_avail_virt)
-        val avail_hdr_idx = ram_read16(self.ctrl_avail_virt + 2)
-        val avail_ring0 = ram_read16(self.ctrl_avail_virt + 4)
-        val used_flags = ram_read16(self.ctrl_used_virt)
-        val used_hdr_idx = ram_read16(self.ctrl_used_virt + 2)
-        log_info("[virtio] " + "[virtio-gpu] pre-notify desc[d0] lo=0x{d0_desc_lo} hi=0x{d0_desc_hi} len={d0_desc_len} flags=0x{d0_desc_flags}")
-        log_info("[virtio] " + "[virtio-gpu] pre-notify desc[d1] lo=0x{d1_desc_lo} hi=0x{d1_desc_hi} len={d1_desc_len} flags=0x{d1_desc_flags}")
-        log_info("[virtio] " + "[virtio-gpu] pre-notify avail flags=0x{avail_flags} idx={avail_hdr_idx} ring0={avail_ring0}")
-        log_info("[virtio] " + "[virtio-gpu] pre-notify used flags=0x{used_flags} idx={used_hdr_idx}")
-        log_info("[virtio] " + "[virtio-gpu] send_command notify d0={d0} d1={d1} avail_idx={avail_idx} cmd_phys=0x{self.cmd_buf_phys} resp_phys=0x{self.resp_buf_phys}")
+        if _VIRTIO_GPU_CMD_TRACE:
+            val ring_slot_readback = ram_read16(ring_slot)
+            val avail_idx_after = ram_read16(self.ctrl_avail_virt + 2)
+            log_info("[virtio] " + "[virtio-gpu] desc d0 addr=0x{self.cmd_buf_phys} len={cmd_size} tail=0x{ram_read32(d0_off + 12)}")
+            log_info("[virtio] " + "[virtio-gpu] desc d1 addr=0x{self.resp_buf_phys} len={resp_size} tail=0x{ram_read32(d1_off + 12)}")
+            log_info("[virtio] " + "[virtio-gpu] avail slot=0x{ring_slot} wrote={d0} readback={ring_slot_readback} idx_before={avail_idx} idx_after={avail_idx_after}")
+            log_info("[virtio] " + "[virtio-gpu] used idx before notify={ram_read16(self.ctrl_used_virt + 2)}")
+            val d0_desc_lo = ram_read32(d0_off)
+            val d0_desc_hi = ram_read32(d0_off + 4)
+            val d0_desc_len = ram_read32(d0_off + 8)
+            val d0_desc_flags = ram_read32(d0_off + 12)
+            val d1_desc_lo = ram_read32(d1_off)
+            val d1_desc_hi = ram_read32(d1_off + 4)
+            val d1_desc_len = ram_read32(d1_off + 8)
+            val d1_desc_flags = ram_read32(d1_off + 12)
+            val avail_flags = ram_read16(self.ctrl_avail_virt)
+            val avail_hdr_idx = ram_read16(self.ctrl_avail_virt + 2)
+            val avail_ring0 = ram_read16(self.ctrl_avail_virt + 4)
+            val used_flags = ram_read16(self.ctrl_used_virt)
+            val used_hdr_idx = ram_read16(self.ctrl_used_virt + 2)
+            log_info("[virtio] " + "[virtio-gpu] pre-notify desc[d0] lo=0x{d0_desc_lo} hi=0x{d0_desc_hi} len={d0_desc_len} flags=0x{d0_desc_flags}")
+            log_info("[virtio] " + "[virtio-gpu] pre-notify desc[d1] lo=0x{d1_desc_lo} hi=0x{d1_desc_hi} len={d1_desc_len} flags=0x{d1_desc_flags}")
+            log_info("[virtio] " + "[virtio-gpu] pre-notify avail flags=0x{avail_flags} idx={avail_hdr_idx} ring0={avail_ring0}")
+            log_info("[virtio] " + "[virtio-gpu] pre-notify used flags=0x{used_flags} idx={used_hdr_idx}")
+            log_info("[virtio] " + "[virtio-gpu] send_command notify d0={d0} d1={d1} avail_idx={avail_idx} cmd_phys=0x{self.cmd_buf_phys} resp_phys=0x{self.resp_buf_phys}")
         # Barrier: ensure avail ring write is visible before doorbell write
         rt_memory_barrier()
         self.notify_queue(VIRTIO_GPU_CONTROLQ)
-        log_info("[virtio] " + "[virtio-gpu] send_command notified")
+        if _VIRTIO_GPU_CMD_TRACE:
+            log_info("[virtio] " + "[virtio-gpu] send_command notified")
 
         # Poll used ring for completion
         val used_idx = rt_wait_u16_change(self.ctrl_used_virt + 2, self.ctrl_last_used.to_u64(), 2000000)
         if used_idx != self.ctrl_last_used.to_u64():
             self.ctrl_last_used = used_idx.to_u16()
-            log_info("[virtio] " + "[virtio-gpu] send_command complete used_idx={used_idx}")
+            if _VIRTIO_GPU_CMD_TRACE:
+                log_info("[virtio] " + "[virtio-gpu] send_command complete used_idx={used_idx}")
         else:
             log_info("[virtio] " + "[virtio-gpu] send_command timeout")
             _ = self._sync_allocation_for_cpu(self.resp_buf_allocation_id)

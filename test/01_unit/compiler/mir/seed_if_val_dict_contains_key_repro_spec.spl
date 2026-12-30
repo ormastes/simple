@@ -1,0 +1,40 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: `contains_key` on a `Dict` bound by `if val` returns a real `bool`
+
+Regression spec for `seed_if_val_dict_contains_key_bool_mistyped_2026-12-24`.
+Runs `test/fixtures/repro/bugclose_c1/if_val_dict_contains_key.spl` across
+interpreter, Cranelift JIT, and Cranelift native-build and asserts that hits
+print `true`, misses print `false`, and the negative branch is never taken.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{dir_create_all, process_run, remove_file_if_exists}
+use app.io.sysinfo_ops.{getpid}
+
+val FIXTURE = "test/fixtures/repro/bugclose_c1/if_val_dict_contains_key.spl"
+val EXPECTED = "contains a true want true\ncontains b false want false\nhas b false want false"
+
+describe "if val Dict? contains_key bool typing reproducer":
+    for mode in ["interpreter", "jit"]:
+        it "prints typed booleans in " + mode:
+            val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE=" + mode, simple_binary(), "run", FIXTURE])
+            expect(code).to_equal(0)
+            expect(out.replace("\r\n", "\n").trim()).to_equal(EXPECTED)
+
+    it "prints typed booleans in a Cranelift native-build binary":
+        val dir = "build/tmp/seed_if_val_dict_repro_" + getpid().to_text()
+        expect(dir_create_all(dir)).to_equal(true)
+        val bin = dir + "/probe"
+        expect(remove_file_if_exists(bin)).to_equal(true)
+        val (bout, berr, bcode) = process_run("env", [
+            "SIMPLE_BOOTSTRAP=1",
+            "SIMPLE_NATIVE_BUILD_RUST=1",
+            simple_binary(), "native-build", "--entry", FIXTURE, "-o", bin
+        ])
+        expect(bcode).to_equal(0)
+        val (out, err, code) = process_run(bin, [])
+        expect(code).to_equal(0)
+        expect(out.replace("\r\n", "\n").trim()).to_equal(EXPECTED)

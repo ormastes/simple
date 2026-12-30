@@ -1,0 +1,55 @@
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl 0%
+
+"""A caller can stop a long statement; nothing it changed is kept."""
+
+use std.spec.*
+use std.database.pure_sql.{PureDatabase}
+use std.database.sql.types.{DbValue}
+
+# 3000 rows: more than the engine reads between two questions.
+fn filled() -> PureDatabase:
+    var db = PureDatabase.memory().unwrap()
+    db.exec_sql("CREATE TABLE n (id INTEGER, k INTEGER)").unwrap()
+    for part in 0..30:
+        var rows = ""
+        for i in 0..100: rows = rows + (if i == 0: "" else: ", ") + "({part * 100 + i}, {i % 7})"
+        db.exec_sql("INSERT INTO n VALUES {rows}").unwrap()
+    db
+
+fn total(db: PureDatabase) -> text:
+    val row = db.query("SELECT count(*), sum(id), sum(k) FROM n", []).unwrap()[0]
+    "{row.values[0].to_text()} {row.values[1].to_text()} {row.values[2].to_text()}"
+
+describe "PureDatabase.stop_statements_when":
+    it "ends queries of every shape and keeps no partial result":
+        val db = filled()
+        db.stop_statements_when(\: true)
+        for sql in ["SELECT id FROM n WHERE k = 9", "SELECT k, count(*) FROM n GROUP BY k", "SELECT DISTINCT k FROM n",
+                "SELECT id FROM n ORDER BY k, id DESC", "SELECT count(*) FROM n a CROSS JOIN n b CROSS JOIN n c"]:
+            match db.query(sql, []):
+                Ok(rows): fail("{sql} returned {rows.len()} rows")
+                Err(reason): expect(reason.message()).to_contain("canceling statement")
+        db.stop_statements_when(\: false)
+        expect(db.query("SELECT DISTINCT k FROM n", []).unwrap().len()).to_equal(7)
+        expect(db.query("SELECT id FROM n ORDER BY k, id DESC", []).unwrap()[0].values[0].to_text()).to_equal("2998")
+
+    it "undoes a write that was stopped part way":
+        val db = filled()
+        val before = total(db)
+        # The search passes two questions; the third comes while rows change.
+        for sql in ["UPDATE n SET id = id + 1, k = 0", "DELETE FROM n"]:
+            for allowed in [0, 2, 3]:
+                val answers = Countdown(left: allowed)
+                db.stop_statements_when(\: answers.stop())
+                match db.exec(sql, []):
+                    Ok(count): fail("{sql} changed {count} rows")
+                    Err(reason): expect(reason.message()).to_contain("canceling statement")
+                db.stop_statements_when(\: false)
+                expect(total(db)).to_equal(before)
+        expect(db.exec("DELETE FROM n WHERE k = 0", []).unwrap()).to_equal(450)
+
+class Countdown:
+    left: i64
+    me stop() -> bool:
+        self.left = self.left - 1
+        self.left < 0

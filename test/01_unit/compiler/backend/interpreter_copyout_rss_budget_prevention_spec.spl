@@ -1,0 +1,145 @@
+# Prevention spec for interpreter_copyout_specs_near_6gb_2026-12-15
+#
+# Satisfies blk_r3c_memory_check_20261225: runs one of the two copy-out specs
+# with a self-hosted compiler under /usr/bin/time -v and fails if peak RSS
+# exceeds the 6 GiB (6291456 KiB) budget, plus unit-tests the RSS parser and
+# budget boundary so a regression above 6291456 KiB is guaranteed to fail.
+
+use std.spec.{describe, it, expect, skip}
+use std.io_runtime.{
+    env_get, file_exists, file_read, process_run_bounded
+}
+
+val COPYOUT_RSS_BUDGET_KIB: i64 = 6291456
+
+fn _digit_value(ch: text) -> i64:
+    if ch == "0": return 0
+    if ch == "1": return 1
+    if ch == "2": return 2
+    if ch == "3": return 3
+    if ch == "4": return 4
+    if ch == "5": return 5
+    if ch == "6": return 6
+    if ch == "7": return 7
+    if ch == "8": return 8
+    if ch == "9": return 9
+    return -1
+
+fn _parse_max_rss_kib(time_output: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    val idx = time_output.index_of(marker)
+    if idx < 0:
+        return -1
+    var pos = idx + marker.len()
+    val total = time_output.len()
+    while pos < total:
+        val ch = time_output.slice(pos, pos + 1)
+        if ch == " " or ch == "\t":
+            pos = pos + 1
+        else:
+            break
+    var acc: i64 = 0
+    var saw_digit = false
+    while pos < total:
+        val ch = time_output.slice(pos, pos + 1)
+        val d = _digit_value(ch)
+        if d < 0:
+            break
+        acc = acc * 10 + d
+        saw_digit = true
+        pos = pos + 1
+    if not saw_digit:
+        return -1
+    acc
+
+fn _rss_within_budget(peak_kib: i64, limit_kib: i64) -> bool:
+    peak_kib > 0 and peak_kib <= limit_kib
+
+fn _resolve_selfhosted_compiler() -> text:
+    val s2 = env_get("SIMPLE_STAGE2_BIN")
+    if s2.len() > 0:
+        return s2
+    val inherited = env_get("SIMPLE_BINARY")
+    if inherited.len() > 0:
+        return inherited
+    val simple_bin = env_get("SIMPLE_BIN")
+    if simple_bin.len() > 0:
+        return simple_bin
+    if file_exists("bin/release/x86_64-unknown-linux-gnu/simple"):
+        return "bin/release/x86_64-unknown-linux-gnu/simple"
+    if file_exists("bin/release/aarch64-unknown-linux-gnu/simple"):
+        return "bin/release/aarch64-unknown-linux-gnu/simple"
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    ""
+
+fn _has_linux_gnu_time() -> bool:
+    file_exists("/proc/self/stat") and file_exists("/usr/bin/time") and file_exists("/usr/bin/env")
+
+describe "Interpreter copy-out specs 6 GiB RSS budget prevention":
+    it "parses /usr/bin/time -v max RSS and rejects peaks above 6291456 KiB":
+        val passing_sample = "\tElapsed (wall clock) time: 1:14.33\n\tMaximum resident set size (kbytes): 2254440\n\tExit status: 0\n"
+        val parsed_ok = _parse_max_rss_kib(passing_sample)
+        expect(parsed_ok).to_equal(2254440)
+        expect(_rss_within_budget(parsed_ok, COPYOUT_RSS_BUDGET_KIB)).to_equal(true)
+        expect(_rss_within_budget(COPYOUT_RSS_BUDGET_KIB, COPYOUT_RSS_BUDGET_KIB)).to_equal(true)
+
+        val over_by_one_sample = "\tMaximum resident set size (kbytes): 6291457\n"
+        val parsed_over = _parse_max_rss_kib(over_by_one_sample)
+        expect(parsed_over).to_equal(6291457)
+        expect(_rss_within_budget(parsed_over, COPYOUT_RSS_BUDGET_KIB)).to_equal(false)
+
+        val dec19_regression_sample = "\tMaximum resident set size (kbytes): 8034536\n"
+        val parsed_reg = _parse_max_rss_kib(dec19_regression_sample)
+        expect(parsed_reg).to_equal(8034536)
+        expect(_rss_within_budget(parsed_reg, COPYOUT_RSS_BUDGET_KIB)).to_equal(false)
+
+        expect(_parse_max_rss_kib("no rss line here")).to_equal(-1)
+        expect(_rss_within_budget(0, COPYOUT_RSS_BUDGET_KIB)).to_equal(false)
+        expect(_rss_within_budget(-1, COPYOUT_RSS_BUDGET_KIB)).to_equal(false)
+
+    it "keeps both copy-out specs free of in-process compiler closure imports":
+        val transfer_src = file_read("test/01_unit/compiler/backend/interpreter_transfer_err_exit_spec.spl")
+        val copyout_src = file_read("test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl")
+        expect(transfer_src.contains("use compiler.")).to_equal(false)
+        expect(copyout_src.contains("use compiler.")).to_equal(false)
+        expect(transfer_src.contains("process_run_bounded")).to_equal(true)
+        expect(copyout_src.contains("process_run_bounded")).to_equal(true)
+
+    val explicit_s2 = env_get("SIMPLE_STAGE2_BIN")
+    val resolved_compiler = _resolve_selfhosted_compiler()
+    val has_time = _has_linux_gnu_time()
+    val should_run_live = explicit_s2.len() > 0 or (resolved_compiler.len() > 0 and file_exists(resolved_compiler) and has_time)
+
+    if not should_run_live:
+        skip(
+            "runs interpreter_transfer_err_exit_spec on the self-hosted compiler within 6291456 KiB",
+            "requires Linux /usr/bin/time -v and a self-hosted compiler binary via SIMPLE_STAGE2_BIN, SIMPLE_BINARY, SIMPLE_BIN, or bin/release/*/simple"
+        )
+    else:
+        it "runs interpreter_transfer_err_exit_spec on the self-hosted compiler within 6291456 KiB":
+            expect(has_time).to_equal(true)
+            expect(resolved_compiler.len() > 0).to_equal(true)
+            expect(file_exists(resolved_compiler)).to_equal(true)
+            val (stdout, stderr, code) = process_run_bounded(
+                "/usr/bin/env",
+                [
+                    "SIMPLE_LIB=src",
+                    "SIMPLE_BIN=" + resolved_compiler,
+                    "/usr/bin/time",
+                    "-v",
+                    resolved_compiler,
+                    "run",
+                    "test/01_unit/compiler/backend/interpreter_transfer_err_exit_spec.spl"
+                ],
+                300000,
+                4194304
+            )
+            val combined = stdout + "\n" + stderr
+            expect(code).to_equal(0)
+            expect(combined.contains("E-SFFI-TIME-003")).to_equal(false)
+            expect(combined.contains("SPEC FILE VERDICT: test/01_unit/compiler/backend/interpreter_transfer_err_exit_spec.spl outcome=OK")).to_equal(true)
+            expect(combined.contains("passed=2 failed=0")).to_equal(true)
+            val peak_kib = _parse_max_rss_kib(combined)
+            expect(peak_kib > 0).to_equal(true)
+            expect(_rss_within_budget(peak_kib, COPYOUT_RSS_BUDGET_KIB)).to_equal(true)

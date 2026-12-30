@@ -1,0 +1,180 @@
+#![allow(primitive_api)] # audit API takes wall-clock milliseconds and reports open/closed as bool, as the audit chain below it does
+# One audit event shape for every service, stored in the hash chain
+# (plan section D5). The chain is process-wide with a single writer.
+
+use std.nogc_async_mut.security.audit_chain.{audit_chain_init, audit_chain_append, audit_chain_append_waiting, audit_chain_sync, audit_chain_verify}
+use std.nogc_async_mut.security.types.{AuditEntry, AuditConfig, SecurityEvent, SecuritySeverity}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_create_v1, secret_file_restrict_v1}
+use std.io_runtime.{file_exists}
+
+val AUDIT_FIELD_MAX_BYTES: i64 = 256
+val AUDIT_HEX: text = "0123456789ABCDEF"
+val AUDIT_MAX_I64: i64 = 9223372036854775807
+
+fn _audit_has_ctrl(value: text) -> bool:
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) & 255
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+pub struct SvcAuditEvent:
+    service: text
+    peer_addr: text
+    principal: text
+    action: text
+    target: text
+    outcome: text
+    reason: text
+
+var _svc_audit_path: text = ""
+# Entries that are not stored for certain since the log worked last, and when that
+# began; 0 = none. The next entry that can be stored is preceded by one that
+# tells it.
+var _svc_audit_lost: i64 = 0
+var _svc_audit_lost_since_ms: i64 = 0
+# Entries of svc_audit_waiting that no sync has confirmed yet.
+var _svc_audit_unconfirmed: i64 = 0
+
+# Opens the chain. An existing chain must verify: appending to a damaged file
+# would restart its sequence and hide the damage. The log names accounts and
+# addresses: it is for the owner only, also when it was created otherwise before.
+pub fn svc_audit_open(path: text, fsync_each: bool) -> Result<(), text>:
+    if path.trim() == "":
+        return Err("audit path is empty")
+    if _audit_has_ctrl(path):
+        return Err("audit path contains control character")
+    if file_exists(path):
+        if audit_chain_verify(path) < 0:
+            return Err("audit chain is damaged: {path}")
+        if not secret_file_restrict_v1(path):
+            return Err("cannot make {path} private")
+    else:
+        match secret_file_create_v1(path, []):
+            case Ok(_): pass_do_nothing
+            case Err(why): return Err("audit file cannot be created: {why}")
+    audit_chain_init(path, fsync_each)?
+    _svc_audit_path = path
+    _svc_audit_lost = 0
+    _svc_audit_unconfirmed = 0
+    Ok(())
+
+pub fn svc_audit_is_open() -> bool:
+    _svc_audit_path != ""
+
+# Percent-encodes every byte outside a small safe set: peer-controlled text
+# must not be able to forge a field, a JSON token or a line.
+pub fn svc_audit_escape(value: text) -> text:
+    var parts: [text] = []
+    var i = 0
+    val n = value.byte_len()
+    val end = if n > AUDIT_FIELD_MAX_BYTES: AUDIT_FIELD_MAX_BYTES else: n
+    while i < end:
+        val b = value.byte_at(i) & 255
+        val safe = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
+            b == 45 or b == 46 or b == 95 or b == 47 or b == 58 or b == 64
+        if safe:
+            parts.push(value.slice(i, i + 1))
+        else:
+            val hi = b / 16
+            val lo = b % 16
+            parts.push("%")
+            parts.push(AUDIT_HEX.slice(hi, hi + 1))
+            parts.push(AUDIT_HEX.slice(lo, lo + 1))
+        i = i + 1
+    if n > end:
+        parts.push("...")
+    parts.join("")
+
+pub fn svc_audit_line(event: SvcAuditEvent) -> text:
+    "peer=" + svc_audit_escape(event.peer_addr) + " principal=" + svc_audit_escape(event.principal) +
+        " action=" + svc_audit_escape(event.action) + " target=" + svc_audit_escape(event.target) +
+        " outcome=" + svc_audit_escape(event.outcome) + " reason=" + svc_audit_escape(event.reason)
+
+# Appends one entry. Err means it is not safely stored; a service must not
+# treat the audited action as recorded. `now_ms` is wall-clock time.
+# With fsync_each it is on disk before this returns, and with it every entry
+# that svc_audit_waiting wrote before.
+pub fn svc_audit(event: SvcAuditEvent, now_ms: i64) -> Result<(), text>:
+    if not svc_audit_is_open():
+        return Err("audit chain is not open")
+    val stored = _svc_append(event, now_ms)
+    match stored:
+        # It took the waiting entries with it.
+        case Ok(_): _svc_audit_unconfirmed = 0
+        case Err(_): _svc_count_lost(1, now_ms)
+    stored
+
+# For the pump: appends an entry that may wait for svc_audit_sync at the end of
+# the round. Allowed for an accepted or refused connection and for the result of
+# a login, whose only effect is the answer, which leaves after that sync.
+pub fn svc_audit_waiting(event: SvcAuditEvent, now_ms: i64) -> Result<(), text>:
+    if not svc_audit_is_open():
+        return Err("audit chain is not open")
+    val written = _svc_append_waiting(event, now_ms)
+    match written:
+        case Ok(_):
+            if _svc_audit_unconfirmed < AUDIT_MAX_I64:
+                _svc_audit_unconfirmed = _svc_audit_unconfirmed + 1
+        case Err(_): _svc_count_lost(1, now_ms)
+    written
+
+# Err: entries that waited may be lost; nobody may hear their answers.
+pub fn svc_audit_sync(now_ms: i64) -> Result<(), text>:
+    val synced = audit_chain_sync()
+    match synced:
+        case Ok(_): pass_do_nothing
+        case Err(_): _svc_count_lost(_svc_audit_unconfirmed, now_ms)
+    _svc_audit_unconfirmed = 0
+    synced
+
+# Entries lost since the log worked last; 0 when it works.
+pub fn svc_audit_lost() -> i64:
+    _svc_audit_lost
+
+# Stores the entry about lost ones now, if there are any and the log works
+# again. Otherwise it comes with the next entry.
+pub fn svc_audit_tell_lost(now_ms: i64) -> Result<(), text>:
+    if _svc_audit_lost == 0:
+        return Ok(())
+    audit_chain_append(_svc_entry(SvcAuditEvent(service: "audit", peer_addr: "", principal: "", action: "audit", target: "",
+        outcome: "error", reason: "lost:{_svc_audit_lost} since:{_svc_audit_lost_since_ms}"), now_ms), _svc_config())?
+    _svc_audit_lost = 0
+    Ok(())
+
+fn _svc_append(event: SvcAuditEvent, now_ms: i64) -> Result<(), text>:
+    svc_audit_tell_lost(now_ms)?
+    audit_chain_append(_svc_entry(event, now_ms), _svc_config())
+
+fn _svc_append_waiting(event: SvcAuditEvent, now_ms: i64) -> Result<(), text>:
+    svc_audit_tell_lost(now_ms)?
+    audit_chain_append_waiting(_svc_entry(event, now_ms), _svc_config())
+
+fn _svc_count_lost(count: i64, now_ms: i64):
+    if count <= 0:
+        return
+    if _svc_audit_lost == 0:
+        _svc_audit_lost_since_ms = now_ms
+    if _svc_audit_lost > AUDIT_MAX_I64 - count:
+        _svc_audit_lost = AUDIT_MAX_I64
+    else:
+        _svc_audit_lost = _svc_audit_lost + count
+
+fn _svc_config() -> AuditConfig:
+    AuditConfig(enabled: true, log_file: _svc_audit_path, log_to_stdout: false,
+        min_severity: SecuritySeverity.Info, mask_secrets: false)
+
+fn _svc_entry(event: SvcAuditEvent, now_ms: i64) -> AuditEntry:
+    var entry = AuditEntry.new(
+        SecurityEvent.RequestProcessed(svc_audit_escape(event.action), 0, if event.outcome == "ok": 0 else: 1),
+        svc_audit_line(event), svc_audit_escape(event.service))
+    entry.timestamp_ms = now_ms
+    if event.outcome != "ok":
+        entry.severity = SecuritySeverity.Warning
+    entry
+
+export SvcAuditEvent, svc_audit_open, svc_audit_is_open, svc_audit_escape, svc_audit_line, svc_audit
+export svc_audit_waiting, svc_audit_sync, svc_audit_lost, svc_audit_tell_lost

@@ -37,10 +37,12 @@ Requirement: REQ-004 in doc/02_requirements/feature/scv_full_phase2_2026-10-27.m
 
 use std.spec.*
 use std.spec.step
-use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
+use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_is_informational_v1, cli_srcless_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1}
 use app.io._CliCompile.native_variant_profile.{native_build_variant_profile_plan_v1}
 use app.io.file_ops.{path_absolute, file_read}
+use std.io_runtime.{dir_create_all, file_write}
+use std.nogc_async_mut.io.env_ops.{env_get, env_set}
 use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
 
 fn native_admission_checkout() -> text:
@@ -55,7 +57,10 @@ describe "Full CLI native source admission":
         val entry = "test/04_smoke/bootstrap_hello_world.spl"
         val args = ["native-build", "--source", "test/04_smoke", "--entry", entry]
         val root = native_admission_checkout()
+        val prev_mcdc = env_get("SIMPLE_MCDC_MODE") ?? ""
+        val _ = env_set("SIMPLE_MCDC_MODE", "")
         val selected = native_build_authority_source_roots_v1(args[1:], root)
+        val _ = env_set("SIMPLE_MCDC_MODE", prev_mcdc)
         expect(selected).to_equal(["test/04_smoke", entry])
         val admitted = cli_native_build_admission_roots_v1(args, root, []).unwrap()
         expect(admitted).to_equal(["src", "test/04_smoke", entry])
@@ -105,12 +110,36 @@ describe "Full CLI native source admission":
         expect(replay.admission_roots.len()).to_equal(0)
         expect(cli_native_build_admission_roots_v1(replay.args, root, []).unwrap()).to_equal(admitted)
 
+    it "admits named files and existing roots when the project has no src":
+        # @req REQ-004
+        step("Select roots for a checkout whose sources live outside src")
+        val base = native_admission_checkout() + "/build/tests/srcless-admission-roots"
+        expect(dir_create_all(base + "/tests")).to_equal(true)
+        expect(dir_create_all(base + "/test")).to_equal(true)
+        val check = base + "/tests/check.spl"
+        expect(file_write(check, "fn main(): pass\n")).to_equal(true)
+        expect(cli_srcless_admission_roots_v1(["compile", check, "-o", "x.smf"], base, ["src"])).to_equal(["tests/check.spl"])
+        expect(cli_srcless_admission_roots_v1(["test"], base, ["src", "test"])).to_equal(["test"])
+        expect(cli_srcless_admission_roots_v1(["compile", "missing.spl"], base, ["src"])).to_equal(["src"])
+        val outside = native_admission_checkout() + "/build/tests/srcless-outside.spl"
+        expect(file_write(outside, "fn main(): pass\n")).to_equal(true)
+        expect(cli_srcless_admission_roots_v1(["compile", outside], base, ["src"])).to_equal(["src"])
+        expect(cli_srcless_admission_roots_v1(["compile", base + "/../srcless-outside.spl"], base, ["src"])).to_equal(["src"])
+        val with_src = native_admission_checkout()
+        expect(cli_srcless_admission_roots_v1(["compile", check], with_src, ["src"])).to_equal(["src"])
+
     it "keeps informational native requests available without an entry":
         # @req REQ-004
-        step("Preserve help and optimization inspection without building code")
+        step("Preserve help, profile explanation, and optimization inspection without building code")
         val root = native_admission_checkout()
         expect(cli_native_build_admission_roots_v1(["native-build", "--help"], root, []).unwrap()).to_equal(["src"])
         expect(cli_native_build_admission_roots_v1(["native-build", "--list-optimizations"], root, []).unwrap()).to_equal(["src"])
+        expect(cli_native_build_admission_roots_v1(["native-build", "--backend", "llvm", "--explain-profile"], root, []).unwrap()).to_equal(["src"])
+        expect(cli_native_build_is_informational_v1(["native-build"])).to_equal(true)
+        expect(cli_native_build_is_informational_v1(["native-build", "--help"])).to_equal(true)
+        expect(cli_native_build_is_informational_v1(["native-build", "--backend", "llvm", "--explain-profile"])).to_equal(true)
+        expect(cli_native_build_is_informational_v1(["native-build", "--output", "--explain-profile", "--entry", "test/04_smoke/bootstrap_hello_world.spl"])).to_equal(false)
+        expect(cli_native_build_uses_coordinator_policy_v1(["native-build", "--threads", "2", "--explain-profile"], "", "", "", "", "", "")).to_equal(false)
 
     it "routes an ordinary one-thread refresh to the existing coordinator":
         # @req REQ-004
@@ -141,7 +170,7 @@ describe "Full CLI native source admission":
         expect(start).to_be_greater_than(0)
         val flow = source.substring(start)
         val selection = flow.index_of("match cli_native_build_admission_roots_v1(args, root, native_profile_roots):") ?? -1
-        val publication = flow.index_of("val admission = compiler_entrypoint_admit_v1(admission_roots)") ?? -1
+        val publication = flow.index_of("compiler_entrypoint_admit_v1(admission_roots)") ?? -1
         expect(selection).to_be_greater_than(0)
         expect(publication).to_be_greater_than(selection)
         expect(flow).to_contain("case Ok(roots): admission_roots = roots")
@@ -149,7 +178,7 @@ describe "Full CLI native source admission":
         expect(source).to_contain("cli_native_build_uses_coordinator_policy_v1(args, worker_env, parse_shard,")
         val coordinator = file_read("src/app/cli/native_build_main.spl")
         expect(coordinator).to_contain(r"use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1")
-        expect(coordinator.contains("export use ")).to_equal(false)
+        expect(coordinator.contains("export use app.io._CliCompile.native_build_snapshot_roots")).to_equal(false)
         val output_plan = file_read("src/app/cli/native_build_output_plan.spl")
         expect(output_plan).to_contain(r"use app.io._CliCompile.native_build_snapshot_roots.{native_build_is_value_consuming_flag, native_build_entry_and_sources_v1}")
         expect(output_plan.contains("export use ")).to_equal(false)

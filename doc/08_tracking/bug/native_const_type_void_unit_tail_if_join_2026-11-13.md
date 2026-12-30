@@ -109,3 +109,9 @@ the next occurrence.
 - **Root cause:** `ssa_alloca_transform_blocks` (`src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl`) initialized `next_id = ssa_max_local_from_blocks(blocks) + 1` (`47` in `unit_decl.p1_exact`), ignoring higher-ID unused `Unit`-typed `Temp` locals (`_47`, `_48` from `mad(d)`/`rst()`) in `fn_.locals`. Slotting `_14` used `slot_id = 47` and `ssa_alloca_apply_def_store` rewrote `Const(dest=14, 0, i64)` to `new_dest = 48`, colliding with `core_codegen.spl`'s pre-primed `local_types[48] == "void"`.
 - **Fix:** Advanced `next_id` past every local id in `mir_locals`, and added a `p1_exact` `ssa_alloca_transform_blocks` + `MirToLlvm` regression test to `test/01_unit/compiler/50.mir/native_const_type_void_unit_tail_if_join_spec.spl` (`13/13 PASS` on `SEED_TIP --mode=interpreter`).
 - **Disposition:** Kept `verification_pending` until a Stage-2/3 binary rebuilt past `adc5865be3932f27a98ea000e3619e7196d949fa` verifies `unit_decl.p1_exact` under `native-build --backend llvm`.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Still `verification_pending`. native-build --backend llvm of test/fixtures/native_const_void_join/main.spl now builds and runs with exit 0 (it failed on 2026-12-19). mir_lowering_stmts.spl, the owner file, changed after this compiler was built, so the run must be repeated on a newer Stage 2 before the recorded fail receipt can be superseded.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

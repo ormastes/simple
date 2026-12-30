@@ -4,7 +4,7 @@
 #   fat32_parsers.spl     — 8.3 name parsing, path splitting, LE read helpers
 #   fat32_test_device.spl — test device registry and per-device wrappers
 
-use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.block_device.{BlockDevice, block_flush_unsupported}
 use std.fs_driver.types.{FileHandle, DirEntry, Inode}
 use std.fs_driver.direct_io.{DirectIoExtent}
 use std.common.text_bytes.{text_byte_buffer}
@@ -13,11 +13,14 @@ use std.fs_driver.fat32_parsers.{
     _to_lower_byte, _read_u32_le, _read_u16_le, _parse_short_name, _parse_lfn_slot,
     _lfn_slot_metadata_valid, _lfn_short_name_checksum, _split_path, _lower_text
 }
-use std.fs_driver.fat32_dir_ops.{fat32_create_file, fat32_mkdir, fat32_unlink, fat32_rename}
+use std.fs_driver.fat32_dir_ops.{
+    fat32_create_file, fat32_mkdir, fat32_unlink, fat32_rmdir, fat32_rename, fat32_finish_cut_renames
+}
 use std.fs_driver.fat32_consts.{
-    FAT32_FREE, FAT32_EOC, FAT32_DIR_ENTRY_SIZE, FAT32_ATTR_DIRECTORY, FAT32_ATTR_LONG_NAME,
+    FAT32_FREE, FAT32_EOC, FAT32_CLEAN_VOLUME, FAT32_DIR_ENTRY_SIZE, FAT32_ATTR_DIRECTORY, FAT32_ATTR_LONG_NAME,
     FAT32_MAX_OPEN_FILES, FAT32_MAX_FILE_GENERATIONS, FAT32_FILE_GENERATION_MAX,
-    FAT32_HANDLE_GEN_SHIFT, FAT32_HANDLE_SLOT_MASK, FAT32_HANDLE_MAX_GENERATION, FAT32_MAX_PATH_BYTES
+    FAT32_HANDLE_GEN_SHIFT, FAT32_HANDLE_SLOT_MASK, FAT32_HANDLE_MAX_GENERATION, FAT32_MAX_PATH_BYTES,
+    FAT32_NO_RENAME_MARKS, FAT32_CHANGES_BLOCKED, FAT32_CUT_RENAME_REPAIRED
 }
 
 @repr(C)
@@ -55,6 +58,10 @@ struct OpenFile:
     is_open: bool
     generation: u32
     file_generation_slot: i32
+    # Where the directory entry is: first cluster of the directory and byte offset
+    # in it. 0: unknown, or the file has no name any more.
+    entry_dir: u32
+    entry_offset: i64
 
 struct Fat32FileGeneration:
     """Persistent content epoch for one FAT cluster identity."""
@@ -72,6 +79,27 @@ fn _fat32_saved_open_files(files: [OpenFile], idx: i32, of: OpenFile) -> [OpenFi
     var updated = files
     updated[idx] = of
     updated
+
+fn fat32_own_open_file(of: OpenFile) -> OpenFile:
+    """A record of its own, to change before the disk has the change. In some
+    compilers `var of = files[i]` is still the element itself."""
+    OpenFile(
+        start_cluster: of.start_cluster,
+        current_cluster: of.current_cluster,
+        position: of.position,
+        size: of.size,
+        is_dir: of.is_dir,
+        is_open: of.is_open,
+        generation: of.generation,
+        file_generation_slot: of.file_generation_slot,
+        entry_dir: of.entry_dir,
+        entry_offset: of.entry_offset
+    )
+
+# Copies of written clusters, at most this many bytes. A file being written is
+# often read again before it is closed, so the limit is above a usual file.
+val _FAT32_CLUSTER_CACHE_BYTES: i64 = 8388608
+val _FAT32_CACHE_WAYS: i64 = 4
 
 fn _fat32_packed_buffer(capacity: i64) -> [u8]:
     """Empty byte-packed [u8] with capacity reserved. An empty literal grows by
@@ -111,8 +139,8 @@ fn _fat32_path_valid(path: text) -> bool:
     if (path.len() == 0 or path.len() > FAT32_MAX_PATH_BYTES or
         path.contains("\\") or path.contains("\0") or path.contains("\n") or path.contains("\r")):
         return false
-    if (path == "." or path == ".." or path.contains("//") or
-        path.contains("/./") or path.ends_with("/.") or
+    if (path == "." or path == ".." or path.starts_with("./") or path.starts_with("../") or
+        path.contains("//") or path.contains("/./") or path.ends_with("/.") or
         path.contains("/../") or path.ends_with("/..")):
         return false
     true
@@ -131,19 +159,37 @@ class Fat32Core:
     durable_flush_supported: bool
     open_files: [OpenFile]
     file_generations: [Fat32FileGeneration]
+    _gone_generation: u64       # the highest one of a file that is gone
     _dcache_cluster: u32
     _dcache_entries: [DirEntry]
     _dcache_valid: bool
+    _dir_img_cluster: u32
+    _dir_img_chain: [u32]
+    _dir_img_bytes: [u8]
+    _dir_img_valid: bool
     _chain_start: u32
     _chain_values: [u32]
     _chain_valid: bool
+    _chain_before_start: u32    # the chain used before that one; 0: none
+    _chain_before_values: [u32]
     _cluster_cache_keys: [u32]
     _cluster_cache_values: [[u8]]
     _dirty_clusters: [u32]
     _block_cache_start: u32
     _block_cache_blocks: [[u8]]
     _block_cache_valid: bool
+    _fat_cache_sector: u64
+    _fat_cache_bytes: [u8]
+    _fat_cache_valid: bool
     _next_free_hint: u32
+    _fs_info_sector: u32        # 0: the volume has none
+    _free_count: i64            # free clusters; -1 means unknown
+    _free_count_saved: i64      # the same number as the disk has it
+    _no_rename_marks: bool      # the disk says FAT32_NO_RENAME_MARKS
+    # See FAT32_CHANGES_BLOCKED.
+    _changes_blocked: bool
+    _device_failed: bool        # a sector could not be read since this was reset
+    _external_write_gen: u64    # last external writer generation observed by caches
 
 impl Fat32Core:
     static fn new(device: BlockDevice) -> Fat32Core:
@@ -161,19 +207,36 @@ impl Fat32Core:
             durable_flush_supported: false,
             open_files: [],
             file_generations: [],
+            _gone_generation: 0u64,
             _dcache_cluster: 0,
             _dcache_entries: [],
             _dcache_valid: false,
+            _dir_img_cluster: 0,
+            _dir_img_chain: [],
+            _dir_img_bytes: [],
+            _dir_img_valid: false,
             _chain_start: 0,
             _chain_values: [],
             _chain_valid: false,
+            _chain_before_start: 0,
+            _chain_before_values: [],
             _cluster_cache_keys: [],
             _cluster_cache_values: [],
             _dirty_clusters: [],
             _block_cache_start: 0,
             _block_cache_blocks: [],
             _block_cache_valid: false,
-            _next_free_hint: 2
+            _fat_cache_sector: 0u64,
+            _fat_cache_bytes: [],
+            _fat_cache_valid: false,
+            _next_free_hint: 2,
+            _fs_info_sector: 0,
+            _free_count: -1,
+            _free_count_saved: -1,
+            _no_rename_marks: false,
+            _changes_blocked: false,
+            _device_failed: false,
+            _external_write_gen: 0u64
         )
 
     fn _zero_sector(size: u32) -> [u8]:
@@ -194,12 +257,18 @@ impl Fat32Core:
         var dev: BlockDevice = self.device
         val result = dev.read_sector(lba)
         self.device = dev
+        # To read behind the end of a short sector gives zeros: free entries.
+        if result.is_err() or result.unwrap().len() != self.bytes_per_sector.to_i64():
+            self._device_failed = true
+            return Err("failed to read sector {lba}")
         result
 
     me fn _device_write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
         var dev: BlockDevice = self.device
         val result = dev.write_sector(lba, data)
         self.device = dev
+        if result.is_ok() and not result.unwrap():
+            return Err("device refused to write sector {lba}")
         result
 
     me fn _device_flush() -> Result<bool, text>:
@@ -212,6 +281,8 @@ impl Fat32Core:
         val sector_size = self._device_sector_size()
         if sector_size < 512:
             return Err("FAT32 boot sector must be at least 512 bytes")
+        # Until the boot sector is read, only the device knows the size.
+        self.bytes_per_sector = sector_size
         val rc = self._device_read_sector(0)
         if rc.is_err():
             return Err("failed to read FAT32 boot sector")
@@ -302,6 +373,8 @@ impl Fat32Core:
         val bpb = self._parse_bpb(boot)
         if not self._geometry_is_valid(bpb):
             return Err("invalid FAT32 geometry")
+        if (bpb.ext_flags.to_u32() & 0x80u32) != 0u32:
+            return Err("FAT32 volume uses only one of its FATs")
         if self._device_sector_size() != bpb.bytes_per_sector as u32:
             return Err("FAT32 logical sector size does not match backing device")
 
@@ -320,22 +393,34 @@ impl Fat32Core:
             return Err("invalid FAT32 geometry")
 
         self.total_clusters = (total_sectors - self.data_start_sector) / self.sectors_per_cluster
+        # A cluster that the table has no entry for cannot be used.
+        val fat_entries = self.fat_size.to_u64() * self.bytes_per_sector.to_u64() / 4u64
+        if fat_entries < 2u64:
+            return Err("invalid FAT32 geometry")
+        val fat_clusters = fat_entries - 2u64
+        if self.total_clusters as u64 > fat_clusters:
+            self.total_clusters = fat_clusters as u32
+        # From 0x0FFFFFF7 on a number in the table is a mark, not a cluster.
+        if self.total_clusters > 0x0FFFFFF5u32:
+            self.total_clusters = 0x0FFFFFF5u32
         if self.total_clusters == 0u32 or self.root_cluster as u64 >= self.total_clusters as u64 + 2u64:
             return Err("invalid FAT32 root cluster")
+        # A disk without flush is used as it is. One whose flush fails would lose
+        # the order of all later writes, so it is not used.
         val flush_probe = self._device_flush()
-        self.durable_flush_supported = match flush_probe:
-            Ok(acknowledged): acknowledged
-            Err(_): false
+        self.durable_flush_supported = flush_probe.is_ok() and flush_probe.unwrap()
+        if flush_probe.is_err() and not block_flush_unsupported(flush_probe.unwrap_err()):
+            return Err("failed to flush the disk: " + flush_probe.unwrap_err())
         self.mounted = true
+        self._load_free_count(bpb.fs_info_sector.to_u32())
+        fat32_finish_cut_renames(self)
         Ok(())
 
     me fn unmount() -> Result<(), text>:
         if self.mounted:
             self.flush_dirty_clusters()?
-            if self.durable_flush_supported:
-                val durable = self._device_flush()?
-                if not durable:
-                    return Err("FAT32 device rejected durable flush")
+            self._save_free_count()
+            self._order_writes()?
         self.mounted = false
         self.durable_flush_supported = false
         self.bytes_per_sector = 512
@@ -348,33 +433,65 @@ impl Fat32Core:
         self.total_clusters = 0
         self.open_files = []
         self.file_generations = []
+        self._gone_generation = 0u64
+        self.invalidate_caches()
+        self._dirty_clusters = []
+        self._next_free_hint = 2
+        self._fs_info_sector = 0
+        self._free_count = -1
+        self._free_count_saved = -1
+        self._no_rename_marks = false
+        self._changes_blocked = false
+        self._external_write_gen = 0u64
+        Ok(())
+
+    me fn invalidate_caches():
+        """Drop all cached directory, chain, cluster, and block metadata so
+        subsequent reads observe external writes made by another engine."""
         self._dcache_cluster = 0
         self._dcache_entries = []
         self._dcache_valid = false
-        self._chain_start = 0
-        self._chain_values = []
-        self._chain_valid = false
+        self._drop_dir_image_cache()
+        self._drop_chains()
         self._cluster_cache_keys = []
         self._cluster_cache_values = []
-        self._dirty_clusters = []
         self._block_cache_start = 0
         self._block_cache_blocks = []
         self._block_cache_valid = false
-        self._next_free_hint = 2
-        Ok(())
+        self._fat_cache_sector = 0u64
+        self._fat_cache_bytes = []
+        self._fat_cache_valid = false
+
+    me fn sync_external_generation(generation: u64) -> bool:
+        """Invalidate all caches when an external writer generation advances.
+        Returns true when caches were invalidated."""
+        if generation != self._external_write_gen:
+            self.invalidate_caches()
+            self._external_write_gen = generation
+            return true
+        false
 
     me fn read_fat_entry(cluster: u32) -> Result<u32, text>:
         if not self.mounted:
             return Err("filesystem not mounted")
-        val fat_offset = cluster * 4
-        val fat_sector = self.reserved_sectors.to_u64() + (fat_offset / self.bytes_per_sector).to_u64()
-        val entry_offset = (fat_offset % self.bytes_per_sector).to_i32()
-        val rc = self._device_read_sector(fat_sector)
-        if rc.is_err():
-            return Err("failed to read FAT")
-        val buffer = match rc:
-            Ok(value): value
-            Err(_): return Err("failed to read FAT")
+        if self.bytes_per_sector == 0u32 or cluster >= 0x10000000u32:
+            return Err("invalid FAT offset")
+        val fat_offset = cluster.to_u64() * 4u64
+        val fat_sector = self.reserved_sectors.to_u64() + (fat_offset / self.bytes_per_sector.to_u64())
+        val entry_offset = (fat_offset % self.bytes_per_sector.to_u64()).to_i32()
+        var buffer: [u8] = []
+        if self._fat_cache_valid and self._fat_cache_sector == fat_sector:
+            buffer = self._fat_cache_bytes
+        else:
+            val rc = self._device_read_sector(fat_sector)
+            if rc.is_err():
+                return Err("failed to read FAT")
+            buffer = match rc:
+                Ok(value): value
+                Err(_): return Err("failed to read FAT")
+            self._fat_cache_sector = fat_sector
+            self._fat_cache_bytes = buffer
+            self._fat_cache_valid = true
         if entry_offset < 0 or (entry_offset + 3) >= buffer.len():
             return Err("invalid FAT offset")
         val entry = ((buffer[entry_offset + 3].to_u32() << 24) |
@@ -394,42 +511,175 @@ impl Fat32Core:
         while cluster < limit:
             val entry_rc = self.read_fat_entry(cluster)
             if entry_rc.is_err():
-                return Ok(free_count)
-            val entry = match entry_rc:
-                Ok(value): value
-                Err(_): return Ok(free_count)
+                return entry_rc
+            val entry = entry_rc.unwrap()
             if entry == FAT32_FREE:
                 free_count = free_count + 1
             cluster = cluster + 1
         Ok(free_count)
 
+    # FSInfo holds the number of free clusters, for disk checkers and for systems
+    # that do not count themselves. It is only advice, so an error here is no
+    # error of the operation, and nothing in this engine relies on it.
+
+    me fn _load_free_count(sector: u32):
+        if sector == 0 or sector >= self.reserved_sectors:
+            return
+        self._fs_info_sector = sector
+        val read = self._read_fs_info()
+        if read.is_err():
+            return
+        if read.unwrap().len() == 0:
+            self._fs_info_sector = 0
+            return
+        val info = read.unwrap()
+        self._no_rename_marks = _read_u32_le(info, 496) == FAT32_NO_RENAME_MARKS
+        val count = _read_u32_le(info, 488).to_i64()
+        if count <= self.total_clusters.to_i64():
+            self._free_count = count
+            self._free_count_saved = count
+
+    me fn _read_fs_info() -> Result<[u8], text>:
+        """The FSInfo sector; empty when the volume has none, or when its
+        signature is damaged. A read error is no such answer: the sector can hold
+        a note that must be removed."""
+        if self._fs_info_sector == 0:
+            return Ok([])
+        val info = self._device_read_sector(self._fs_info_sector.to_u64())?
+        if info.len() < 512 or _read_u32_le(info, 0) != 0x41615252 or _read_u32_le(info, 484) != 0x61417272:
+            return Ok([])
+        Ok(info)
+
+    me fn _allow_changes() -> Result<(), text>:
+        """Refuse a change while a cut rename waits for its repair, and try that
+        repair. The change is refused even when it works: the caller has seen both
+        names, and could delete the one that is now the only one."""
+        if not self._changes_blocked:
+            return Ok(())
+        fat32_finish_cut_renames(self)
+        Err(if self._changes_blocked: FAT32_CHANGES_BLOCKED else: FAT32_CUT_RENAME_REPAIRED)
+
+    me fn _save_free_count():
+        if self._free_count == self._free_count_saved:
+            return
+        # The second number is the cluster that was given out last.
+        var numbers: [u32] = [self._free_count.to_u32()]
+        if self._next_free_hint > 2:
+            numbers.push(self._next_free_hint - 1)
+        if self._write_fs_info(488, numbers).is_ok():
+            self._free_count_saved = self._free_count
+
+    me fn _set_no_rename_marks(none: bool) -> Result<(), text>:
+        """Write or remove the note, so that a volume which stays "not clean" is
+        searched only once.
+
+        The note does not hide a marked entry while one engine uses the volume.
+        Only this engine and the SimpleOS kernel engine mark entries, and both first
+        remove the note, flush, and only then mark. The note is written only after a search that left no mark. Another
+        system can keep the note or clear the reserved bytes. If it keeps it, it
+        has still added no marks; if it clears it, the next mount searches again.
+        The sector is read here each time, because the other engine can have
+        written the note since our mount.
+        Limit: two engines that have the volume open at the same time. When one of
+        them searches, the other marks an entry, the first writes the note and the
+        other is cut, then the mark stays until the next rename removes the note.
+        """
+        val info = self._read_fs_info()?
+        if info.len() == 0:
+            self._no_rename_marks = false
+            if self._fs_info_sector == 0 or none:
+                return Ok(())
+            # It was good at mount, so the note can be there and come back.
+            return Err("FAT32 FSInfo sector is damaged")
+        if (_read_u32_le(info, 496) == FAT32_NO_RENAME_MARKS) == none:
+            self._no_rename_marks = none
+            return Ok(())
+        self._write_fs_info(496, [if none: FAT32_NO_RENAME_MARKS else: 0u32])?
+        self._no_rename_marks = none
+        Ok(())
+
+    me fn _write_fs_info(offset: i64, numbers: [u32]) -> Result<(), text>:
+        var info = self._read_fs_info()?
+        if info.len() == 0:
+            return Err("FAT32 volume has no FSInfo sector")
+        var i = 0
+        while i < numbers.len() * 4:
+            info[offset + i] = ((numbers[i / 4] >> ((i % 4) * 8).to_u32()) & 0xFF).to_u8()
+            i = i + 1
+        val written = self._device_write_sector(self._fs_info_sector.to_u64(), info)
+        if written.is_err() or not written.unwrap():
+            return Err("failed to write FSInfo")
+        Ok(())
+
     # --- Cluster chain helpers ---
 
     me fn cluster_to_sector(cluster: u32) -> u64:
-        (self.data_start_sector + (cluster - 2) * self.sectors_per_cluster).to_u64()
+        if cluster < 2u32:
+            return self.data_start_sector.to_u64()
+        self.data_start_sector.to_u64() + (cluster - 2u32).to_u64() * self.sectors_per_cluster.to_u64()
 
     me fn _cluster_cache_lookup(cluster: u32) -> [u8]:
-        var i = 0
-        while i < self._cluster_cache_keys.len():
-            if self._cluster_cache_keys[i] == cluster:
-                return self._cluster_cache_values[i]
-            i = i + 1
-        []
+        val slot = self._cluster_cache_slot(cluster)
+        if slot < 0: [] else: self._cluster_cache_values[slot]
+
+    fn _cluster_cache_slot(cluster: u32) -> i64:
+        """A cluster can be in one of four slots, so a search costs the same for
+        a cache of any size. -1: it is not there."""
+        val slots = self._cluster_cache_keys.len()
+        if slots == 0 or cluster < 2:
+            return -1
+        val first = (cluster.to_i64() % (slots / _FAT32_CACHE_WAYS)) * _FAT32_CACHE_WAYS
+        for way in 0.._FAT32_CACHE_WAYS:
+            if self._cluster_cache_keys[first + way] == cluster:
+                return first + way
+        -1
 
     me fn _cluster_cache_put(cluster: u32, data: [u8]):
-        if cluster >= 2:
-            val direct_i = (cluster - 2).to_i32()
-            if direct_i >= 0 and direct_i < self._cluster_cache_keys.len() and self._cluster_cache_keys[direct_i] == cluster:
-                self._cluster_cache_values[direct_i] = data
-                return
-        var i = 0
-        while i < self._cluster_cache_keys.len():
-            if self._cluster_cache_keys[i] == cluster:
-                self._cluster_cache_values[i] = data
-                return
-            i = i + 1
-        self._cluster_cache_keys.push(cluster)
-        self._cluster_cache_values.push(data)
+        if cluster < 2:
+            return
+        val known = self._cluster_cache_slot(cluster)
+        if known >= 0:
+            self._cluster_cache_values[known] = data
+            return
+        if self._cluster_cache_keys.len() == 0:
+            self._cluster_cache_resize(_FAT32_CACHE_WAYS)
+        val cluster_bytes = (self.bytes_per_sector * self.sectors_per_cluster).to_i64()
+        while not self._cluster_cache_add(cluster, data):
+            val doubled = self._cluster_cache_keys.len() * 2
+            if doubled * cluster_bytes > _FAT32_CLUSTER_CACHE_BYTES:
+                # The oldest of the four goes; the disk has it already.
+                val first = (cluster.to_i64() % (doubled / 2 / _FAT32_CACHE_WAYS)) * _FAT32_CACHE_WAYS
+                for way in 1.._FAT32_CACHE_WAYS:
+                    self._cluster_cache_keys[first + way - 1] = self._cluster_cache_keys[first + way]
+                    self._cluster_cache_values[first + way - 1] = self._cluster_cache_values[first + way]
+                self._cluster_cache_keys[first + _FAT32_CACHE_WAYS - 1] = 0
+            else:
+                self._cluster_cache_resize(doubled)
+
+    me fn _cluster_cache_add(cluster: u32, data: [u8]) -> bool:
+        """False when the four slots are in use."""
+        val first = (cluster.to_i64() % (self._cluster_cache_keys.len() / _FAT32_CACHE_WAYS)) * _FAT32_CACHE_WAYS
+        for way in 0.._FAT32_CACHE_WAYS:
+            if self._cluster_cache_keys[first + way] == 0:
+                self._cluster_cache_keys[first + way] = cluster
+                self._cluster_cache_values[first + way] = data
+                return true
+        false
+
+    me fn _cluster_cache_resize(slots: i64):
+        val old_keys = self._cluster_cache_keys
+        val old_values = self._cluster_cache_values
+        var keys: [u32] = []
+        var values: [[u8]] = []
+        for i in 0..slots:
+            keys.push(0)
+            values.push([])
+        self._cluster_cache_keys = keys
+        self._cluster_cache_values = values
+        # Four slots become two times four, so each entry has a place.
+        for i in 0..old_keys.len():
+            if old_keys[i] != 0:
+                val _placed = self._cluster_cache_add(old_keys[i], old_values[i])
 
     me fn read_cluster(cluster: u32) -> Result<[u8], text>:
         val cached = self._cluster_cache_lookup(cluster)
@@ -462,6 +712,9 @@ impl Fat32Core:
         Ok(data)
 
     me fn mark_cluster_dirty(cluster: u32):
+        # Nothing is written from this list, so it need not name every cluster.
+        if self._dirty_clusters.len() >= 16:
+            return
         var i = 0
         while i < self._dirty_clusters.len():
             if self._dirty_clusters[i] == cluster:
@@ -489,25 +742,40 @@ impl Fat32Core:
         Ok(())
 
     me fn write_cluster(cluster: u32, data: [u8]) -> Result<(), text>:
-        self._cluster_cache_put(cluster, data)
-        val raw_write = self.write_cluster_raw(cluster, data)
-        if raw_write.is_err():
-            return raw_write
+        self.write_cluster_clean(cluster, data)?
         self.mark_cluster_dirty(cluster)
         Ok(())
 
     me fn write_cluster_clean(cluster: u32, data: [u8]) -> Result<(), text>:
+        val written = self.write_cluster_raw(cluster, data)
+        if written.is_err():
+            # Perhaps a part is written, so an old copy must not answer.
+            self._drop_cluster_cache()
+            return written
+        if self._dir_img_valid and self._dir_img_chain.contains(cluster):
+            self._drop_dir_image_cache()
         self._cluster_cache_put(cluster, data)
-        self.write_cluster_raw(cluster, data)
+        Ok(())
+
+    me fn _drop_dir_image_cache():
+        self._dir_img_cluster = 0
+        self._dir_img_chain = []
+        self._dir_img_bytes = []
+        self._dir_img_valid = false
+
+    me fn _drop_data_cluster_cache():
+        self._cluster_cache_keys = []
+        self._cluster_cache_values = []
+
+    me fn _drop_cluster_cache():
+        self._cluster_cache_keys = []
+        self._cluster_cache_values = []
+        self._drop_dir_image_cache()
 
     me fn write_cluster_from(cluster: u32, data: [u8], source_offset: i64) -> Result<(), text>:
         val cluster_bytes = self.bytes_per_sector * self.sectors_per_cluster
-        if source_offset == 0:
-            val data_len = data.len()
-            val cluster_len = _fat32_cluster_bytes_to_i32(self.bytes_per_sector, self.sectors_per_cluster)
-            if data_len == cluster_len:
-                return self.write_cluster(cluster, data)
         val end_offset = source_offset + cluster_bytes.to_i64()
+        # Always a list of its own: the cache keeps it, and the caller can use `data` again.
         if end_offset <= data.len().to_i64():
             val cluster_data = data[source_offset.to_i32():end_offset.to_i32()]
             val full_write = self.write_cluster(cluster, cluster_data)
@@ -523,32 +791,28 @@ impl Fat32Core:
         self.write_cluster(cluster, cluster_data)
 
     me fn flush_dirty_clusters() -> Result<(), text>:
-        var i = 0
-        while i < self._dirty_clusters.len():
-            val cluster = self._dirty_clusters[i]
-            val cached = self._cluster_cache_lookup(cluster)
-            if cached.len() > 0:
-                val rc = self.write_cluster_raw(cluster, cached)
-                if rc.is_err():
-                    return match rc:
-                        Ok(_): Err("failed to flush dirty cluster")
-                        Err(err): Err(err)
-            i = i + 1
+        """write_cluster has written them already. To write a copy again could
+        undo a later direct write, so this only lets go of the data cluster
+        copies while keeping the write-through active directory image cache."""
         self._dirty_clusters = []
+        self._drop_data_cluster_cache()
         Ok(())
 
     me fn sync() -> Result<(), text>:
-        self.flush_dirty_clusters()
+        """After this a power cut loses nothing, if the device has a flush."""
+        self.flush_dirty_clusters()?
+        self._drop_dir_image_cache()
+        self._save_free_count()
+        self._order_writes()
 
     me fn sync_durable(handle: FileHandle) -> Result<(), text>:
         self.get_open_file(handle)?
         if not self.durable_flush_supported:
             return Err("FAT32 durable flush unavailable")
         self.flush_dirty_clusters()?
-        val durable = self._device_flush()?
-        if not durable:
-            return Err("FAT32 device rejected durable flush")
-        Ok(())
+        self._drop_dir_image_cache()
+        self._save_free_count()
+        self._order_writes()
 
     me fn dirty_cluster_count_for_test() -> i32:
         self._dirty_clusters.len()
@@ -556,11 +820,27 @@ impl Fat32Core:
     me fn follow_chain(start_cluster: u32) -> Result<[u32], text>:
         if self._chain_valid and self._chain_start == start_cluster:
             return Ok(self._chain_values)
+        if start_cluster >= 2 and self._chain_before_start == start_cluster:
+            # A local: the interpreter passes a field itself, and _keep_chain sets it.
+            val kept = self._chain_before_values
+            self._keep_chain(start_cluster, kept)
+            return Ok(self._chain_values)
         var chain: [u32] = []
         var current = start_cluster
         val cluster_limit = self.total_clusters + 2
-        while current >= 2 and current < FAT32_EOC and current < cluster_limit:
+        if start_cluster >= cluster_limit:
+            return Err("FAT32 cluster number is outside the volume")
+        # A damaged chain can loop. Compare each cluster with a marker that moves
+        # to 1, 2, 4, 8 ... steps; inside a loop the walk meets the marker again.
+        var marker: u32 = 0
+        var marker_steps: i64 = 1
+        while current >= 2 and current < cluster_limit:
+            if current == marker:
+                return Err("FAT32 cluster chain loops")
             chain.push(current)
+            if chain.len() == marker_steps:
+                marker = current
+                marker_steps = marker_steps * 2
             val next_rc = self.read_fat_entry(current)
             if next_rc.is_err():
                 return match next_rc:
@@ -569,17 +849,58 @@ impl Fat32Core:
             current = match next_rc:
                 Ok(value): value
                 Err(err): return Err(err)
+        # Only an end mark ends a chain. A free, bad or impossible cluster means
+        # that the rest is lost, and a part must not pass for the whole.
+        if start_cluster != 0 and current < FAT32_EOC:
+            return Err("FAT32 cluster chain is damaged")
+        self._keep_chain(start_cluster, chain)
+        Ok(self._chain_values)
+
+    me fn _drop_chains():
+        self._chain_start = 0
+        self._chain_values = []
+        self._chain_valid = false
+        self._chain_before_start = 0
+        self._chain_before_values = []
+
+    me fn _keep_chain(start_cluster: u32, chain: [u32]):
+        """Two chains are kept: a copy reads one file and writes another in turn."""
+        if self._chain_valid and self._chain_start != start_cluster:
+            self._chain_before_start = self._chain_start
+            self._chain_before_values = self._chain_values
+        elif self._chain_before_start == start_cluster:
+            self._chain_before_start = 0
+            self._chain_before_values = []
         self._chain_start = start_cluster
         self._chain_values = chain
         self._chain_valid = true
-        Ok(self._chain_values)
+
+    me fn _drop_changed_chains(cluster: u32, old_value: u32):
+        """This FAT entry changes. A free cluster is in no chain, and an end mark
+        only in the chain that ends there."""
+        if cluster < 2 or old_value == FAT32_FREE:
+            return
+        if old_value < FAT32_EOC:
+            self._drop_chains()
+            return
+        # Not through a local: that copies the list on SimpleOS, for each cluster.
+        val before = self._chain_before_values.len()
+        if before > 0 and self._chain_before_values[before - 1] == cluster:
+            self._chain_before_start = 0
+            self._chain_before_values = []
+        val last = self._chain_values.len()
+        if self._chain_valid and last > 0 and self._chain_values[last - 1] == cluster:
+            self._chain_valid = false
 
     me fn write_fat_entry(cluster: u32, value: u32) -> Result<(), text>:
         if not self.mounted:
             return Err("filesystem not mounted")
-        val fat_offset = cluster * 4
-        val fat_sector = self.reserved_sectors.to_u64() + (fat_offset / self.bytes_per_sector).to_u64()
-        val entry_offset = (fat_offset % self.bytes_per_sector).to_i32()
+        if self.bytes_per_sector == 0u32 or cluster.to_u64() >= self.total_clusters.to_u64() + 2u64 or cluster >= 0x10000000u32:
+            return Err("FAT32 cluster number is outside the volume")
+        self._allow_changes()?
+        val fat_offset = cluster.to_u64() * 4u64
+        val fat_sector = self.reserved_sectors.to_u64() + (fat_offset / self.bytes_per_sector.to_u64())
+        val entry_offset = (fat_offset % self.bytes_per_sector.to_u64()).to_i32()
         val read_rc = self._device_read_sector(fat_sector)
         if read_rc.is_err():
             return Err("failed to read FAT for write")
@@ -587,14 +908,36 @@ impl Fat32Core:
             Ok(value): value
             Err(_): return Err("failed to read FAT for write")
         val masked = value & 0x0FFFFFFF
+        val old_value = _read_u32_le(buffer, entry_offset) & 0x0FFFFFFF
+        val was_free = old_value == FAT32_FREE
         buffer[entry_offset] = (masked & 0xFF).to_u8()
         buffer[entry_offset + 1] = ((masked >> 8) & 0xFF).to_u8()
         buffer[entry_offset + 2] = ((masked >> 16) & 0xFF).to_u8()
-        buffer[entry_offset + 3] = ((masked >> 24) & 0xFF).to_u8()
-        val write_rc = self._device_write_sector(fat_sector, buffer)
-        if write_rc.is_err():
-            return Err("failed to write FAT entry")
-        self._chain_valid = false
+        # The top four bits are reserved and must stay as they are.
+        buffer[entry_offset + 3] = (((masked >> 24) & 0x0F) | (buffer[entry_offset + 3].to_u32() & 0xF0)).to_u8()
+        val counts = cluster >= 2 and self._free_count >= 0 and was_free != (masked == FAT32_FREE)
+        if counts and self._free_count == self._free_count_saved:
+            # Unknown until _save_free_count; a cut must not leave a wrong count.
+            val _unknown = self._write_fs_info(488, [0xFFFFFFFF])
+            self._free_count_saved = -1
+        self._drop_changed_chains(cluster, old_value)
+        self._fat_cache_valid = false
+        self._fat_cache_bytes = []
+        if self._dir_img_valid and self._dir_img_chain.contains(cluster):
+            self._drop_dir_image_cache()
+        # Reads use the first FAT, so it is written first; the others are copies.
+        # Only "clean" goes there last: an error between two writes must leave
+        # "not clean" for the next mount.
+        val marks_clean = cluster == 1 and (masked & FAT32_CLEAN_VOLUME) != 0
+        var fat: u32 = 0
+        while fat < self.num_fats:
+            val copy = if marks_clean: self.num_fats - 1 - fat else: fat
+            val write_rc = self._device_write_sector(fat_sector + copy.to_u64() * self.fat_size.to_u64(), buffer)
+            if write_rc.is_err():
+                return Err("failed to write FAT entry")
+            if fat == 0 and counts:
+                self._free_count = self._free_count + (if was_free: -1 else: 1)
+            fat = fat + 1
         Ok(())
 
     me fn alloc_cluster() -> Result<u32, text>:
@@ -652,7 +995,7 @@ use std.fs_driver.fat32_owned_io.{fat32_close, fat32_write, fat32_write_4k_overw
 export FAT32_FREE, FAT32_EOC, FAT32_DIR_ENTRY_SIZE, FAT32_ATTR_DIRECTORY, FAT32_ATTR_LONG_NAME
 export FAT32_MAX_OPEN_FILES, FAT32_HANDLE_MAX_GENERATION
 export Fat32Bpb, OpenFile, Fat32FileGeneration, Fat32ExecuteObservationV1, Fat32Core
-export _fat32_pack_handle, _fat32_handle_index, _fat32_saved_open_files
+export _fat32_pack_handle, _fat32_handle_index, _fat32_saved_open_files, fat32_own_open_file
 export _fat32_path_valid
 export _fat32_cluster_bytes_to_i32, _fat32_packed_buffer
 export fat32_close, fat32_write, fat32_write_4k_overwrite

@@ -1,0 +1,42 @@
+"""
+# Reproducer spec for fixed_macos_minimum_versions_ignore_deployment_target_2026-12-24
+
+Verifies that:
+1. scripts/check/lib/stage4-retained-manual.py passes its self-evidence unit suite
+   (including test_macos_deployment_target_matches_compiler_grammar).
+2. src/compiler_rust/compiler/src/linker/native.rs and src/compiler_rust/runtime/build.rs
+   resolve MACOSX_DEPLOYMENT_TARGET rather than hardcoding 11.0 in -platform_version
+   or -mmacosx-version-min.
+"""
+# @req REQ-MACOS-FIXED-MINOS-REPRO
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, file_read}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+describe "macOS deployment target minos reproducer contract":
+    it "passes stage4_retained_self_evidence_test.py including deployment target grammar":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for Python unit check")
+        else:
+            step("Run python3 test/00_unit/scripts/stage4_retained_self_evidence_test.py -v")
+            val (sh_bin, sh_args) = resolve_shell_argv("python3 test/00_unit/scripts/stage4_retained_self_evidence_test.py -v")
+            val (out, err, exit_code) = process_run(sh_bin, sh_args)
+            val combined = out + "\n" + err
+            expect(exit_code).to_equal(0)
+            expect(combined).to_contain("test_macos_deployment_target_matches_compiler_grammar")
+            expect(combined).to_contain("OK")
+
+    it "resolves MACOSX_DEPLOYMENT_TARGET in native.rs linker and runtime/build.rs Objective-C build":
+        step("Inspect native.rs and runtime/build.rs for dynamic MACOSX_DEPLOYMENT_TARGET resolution")
+        val native_rs = file_read("src/compiler_rust/compiler/src/linker/native.rs")
+        val build_rs = file_read("src/compiler_rust/runtime/build.rs")
+        expect(native_rs).to_contain("std::env::var(\"MACOSX_DEPLOYMENT_TARGET\")")
+        expect(native_rs).to_contain("resolve_macos_deployment_target")
+        expect(build_rs).to_contain("env::var(\"MACOSX_DEPLOYMENT_TARGET\")")
+        expect(build_rs).to_contain("resolve_macos_deployment_target")

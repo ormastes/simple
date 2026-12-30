@@ -30,6 +30,7 @@
 #endif
 
 /* POSIX headers */
+#include "../runtime_oom_private.h"
 #include <ftw.h>
 #include <sys/file.h>
 #include <fcntl.h>
@@ -52,7 +53,10 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE /* private on iOS */
 #include <libproc.h>
+#endif
 #include <crt_externs.h>
 #include "runtime_spawn_async_macos.h"
 #endif
@@ -149,12 +153,7 @@ const char** rt_dir_list_cpath(const char* path, int64_t* out_count) {
     }
     
     if (count == 0) {
-        const char** empty = malloc(sizeof(char*));
-        if (!empty) {
-            closedir(dir);
-            *out_count = 0;
-            return NULL;
-        }
+        const char** empty = rt_oom_malloc("directory listing", sizeof(char*));
         empty[0] = NULL;
         closedir(dir);
         *out_count = 0;
@@ -162,19 +161,14 @@ const char** rt_dir_list_cpath(const char* path, int64_t* out_count) {
     }
     
     /* Allocate array (null-terminated) */
-    const char** result = malloc(sizeof(char*) * (count + 1));
-    if (!result) {
-        closedir(dir);
-        *out_count = 0;
-        return NULL;
-    }
+    const char** result = rt_oom_malloc("directory listing", sizeof(char*) * (count + 1));
     
     /* Read entries again */
     rewinddir(dir);
     int64_t i = 0;
     while ((ent = readdir(dir)) != NULL && i < count) {
         if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
-            result[i++] = strdup(ent->d_name);
+            result[i++] = rt_oom_strdup("directory listing", ent->d_name);
         }
     }
     result[count] = NULL;
@@ -271,11 +265,7 @@ SPL_RUNTIME_NATIVE_TWIN const char* rt_file_read_text_at(const char* path, int64
     if (fd < 0) return "";
 
     /* Allocate buffer with null terminator */
-    char* buffer = (char*)malloc((size_t)size + 1);
-    if (!buffer) {
-        close(fd);
-        return "";
-    }
+    char* buffer = (char*)rt_oom_malloc("file read", (size_t)size + 1);
 
     ssize_t bytes_read = pread(fd, buffer, (size_t)size, (off_t)offset);
     close(fd);
@@ -519,9 +509,9 @@ void spl_env_set(const char* key, const char* value) {
 char* rt_getcwd(void) {
     char buf[PATH_MAX];
     if (getcwd(buf, sizeof(buf))) {
-        return strdup(buf);
+        return rt_oom_strdup("text", buf);
     }
-    return strdup(".");
+    return rt_oom_strdup("text", ".");
 }
 
 bool rt_is_dir(const char* path) {
@@ -547,15 +537,6 @@ int64_t rt_getpid(void) {
     return (int64_t)getpid();
 }
 
-char* rt_hostname(void) {
-    char buf[256];
-    if (gethostname(buf, sizeof(buf)) == 0) {
-        buf[sizeof(buf) - 1] = '\0';
-        return strdup(buf);
-    }
-    return strdup("localhost");
-}
-
 int64_t rt_thread_available_parallelism(void) {
     long count = sysconf(_SC_NPROCESSORS_ONLN);
     return count > 0 ? (int64_t)count : 1;
@@ -576,15 +557,19 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_time_now_unix_micros(void) {
  * Process Async
  * ---------------------------------------------------------------- */
 
+/* The argument gate of both spawn functions, as in runtime_legacy_core.c. */
+static bool rt_unix_spawn_args_ok(const char* cmd, const char** args, int64_t arg_count) {
+    if (!cmd || !*cmd || arg_count < 0 || arg_count > 32768 || (arg_count > 0 && !args)) return false;
+    for (int64_t i = 0; i < arg_count; i++) if (!args[i]) return false;
+    return true;
+}
+
 int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_count) {
-    if (!cmd || !*cmd || arg_count < 0 ||
-            (arg_count > 0 && !args)) return -1;
+    if (!rt_unix_spawn_args_ok(cmd, args, arg_count)) return -1;
 
 #if defined(__APPLE__)
     /* Prepare argv in the parent. A multithreaded macOS runtime must not do
      * malloc/execvp work in a forked child before exec. */
-    if (arg_count > 32768) return -1;
-    for (int64_t i = 0; i < arg_count; i++) if (!args[i]) return -1;
     char** argv = (char**)calloc((size_t)arg_count + 2, sizeof(char*));
     if (!argv) return -1;
     argv[0] = (char*)cmd;
@@ -632,7 +617,7 @@ static void rt_guarded_stop_group(pid_t worker, bool worker_live) {
 /* Supervise ordinary descendants; a child that deliberately calls setsid()
  * escapes this process-group ownership contract. */
 int64_t rt_process_spawn_guarded(const char* cmd, const char** args, int64_t arg_count) {
-    if (!cmd) return -1;
+    if (!rt_unix_spawn_args_ok(cmd, args, arg_count)) return -1;
     pid_t expected_parent = getpid();
     pid_t guardian = fork();
     if (guardian < 0) return -1;
@@ -689,9 +674,11 @@ static int64_t rt_unix_wait_status_to_code(int status) {
 
 /* SPL_RUNTIME_OWNER_TWIN: runtime_process.c's body also records the reaped
  * child's rusage for rt_process_last_child_peak_rss_kib; it must win wherever
- * both are linked. */
+ * both are linked.
+ * A larger pid wraps as pid_t: 4294967295 becomes -1, and kill(-1) signals
+ * every process of the user. The three functions below refuse it. */
 SPL_RUNTIME_OWNER_TWIN int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) {
-    if (pid <= 0) return -1;
+    if (pid <= 0 || pid > INT32_MAX) return -1;
 
     int status = 0;
     if (timeout_ms <= 0) {
@@ -728,7 +715,7 @@ SPL_RUNTIME_OWNER_TWIN int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) 
 }
 
 SPL_RUNTIME_NATIVE_TWIN bool rt_process_is_running(int64_t pid) {
-    if (pid <= 0) return false;
+    if (pid <= 0 || pid > INT32_MAX) return false;
 
     /* Try waitpid(WNOHANG) first: this correctly handles direct children.
      * - Returns 0: child still running.
@@ -781,7 +768,7 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_process_start_identity(int64_t pid) {
     unsigned long long value = strtoull(cursor, &end, 10);
     if (errno != 0 || end == cursor || value > INT64_MAX) return 0;
     return (int64_t)value;
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
     struct proc_bsdinfo info;
     int bytes = proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info));
     if (bytes != sizeof(info)) return 0;
@@ -795,7 +782,7 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_process_start_identity(int64_t pid) {
 }
 
 SPL_RUNTIME_NATIVE_TWIN bool rt_process_kill(int64_t pid) {
-    if (pid <= 0) return false;
+    if (pid <= 0 || pid > INT32_MAX) return false;
 
     /* Send SIGTERM first */
     if (kill((pid_t)pid, SIGTERM) != 0) {
@@ -830,30 +817,6 @@ SPL_RUNTIME_NATIVE_TWIN bool rt_process_kill(int64_t pid) {
 #include <sys/socket.h>
 #include <sys/un.h>
 
-/* Connect to a Unix-domain stream socket. Returns fd >= 0 on success, -1 on error. */
-int64_t rt_unix_socket_connect(const uint8_t* path_ptr, uint64_t path_len) {
-    if (!path_ptr || path_len == 0) return -1;
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (path_len >= sizeof(addr.sun_path) || memchr(path_ptr, '\0', (size_t)path_len) != NULL) {
-        return -1;
-    }
-
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-
-    memcpy(addr.sun_path, path_ptr, (size_t)path_len);
-    addr.sun_path[path_len] = '\0';
-
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-    return (int64_t)fd;
-}
-
 /* Write all of data to an open fd. Returns bytes written or -1. */
 SPL_RUNTIME_NATIVE_TWIN int64_t rt_fd_write(int64_t fd, const char* data, int64_t len) {
     if (fd < 0 || !data || len < 0) return -1;
@@ -872,8 +835,7 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_fd_write(int64_t fd, const char* data, int64_
 SPL_RUNTIME_NATIVE_TWIN const char* rt_fd_read_until(int64_t fd, uint8_t stop_byte, int64_t max) {
     if (fd < 0 || max <= 0) return "";
 
-    char* buf = (char*)malloc((size_t)max + 1);
-    if (!buf) return "";
+    char* buf = (char*)rt_oom_malloc("file read", (size_t)max + 1);
 
     int64_t total = 0;
     while (total < max) {

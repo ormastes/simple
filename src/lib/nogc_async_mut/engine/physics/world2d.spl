@@ -20,6 +20,7 @@ use std.nogc_async_mut.engine.physics.data.solver_body2d.{SolverBodyStore2D}
 use std.nogc_async_mut.engine.physics.data.constraint.{ContactConstraintSoA}
 use std.nogc_async_mut.engine.physics.narrowphase.shapes2d.{Collider2D, ColliderStore2D, ShapeType2D}
 use std.nogc_async_mut.engine.physics.narrowphase.collision2d.{collide_pair, NarrowContact}
+use std.nogc_async_mut.engine.physics.solver.tgs_solver.{record_bounce}
 use std.nogc_async_mut.engine.physics.backend_cpu.scalar_solver.{CpuScalarSolver}
 use std.nogc_async_mut.engine.physics.backend_cpu.simd_solver.{CpuSimdSolver}
 use std.nogc_async_mut.engine.physics.broadphase.bvh2d.{DynamicBvh2D, AABB2D}
@@ -106,14 +107,14 @@ impl PhysicsWorld2D:
         idx
 
     me add_box_collider(node_id: NodeId, half_w: f64, half_h: f64) -> i64:
-        val body_idx = self.node_to_body[node_id.to_index()]
+        val body_idx = self.body_of(node_id)
         val c = Collider2D.box_shape(body_idx, node_id, half_w, half_h)
         val idx = self.colliders.add(c)
         self.node_to_collider[node_id.to_index()] = idx
         idx
 
     me add_circle_collider(node_id: NodeId, radius: f64) -> i64:
-        val body_idx = self.node_to_body[node_id.to_index()]
+        val body_idx = self.body_of(node_id)
         val c = Collider2D.circle(body_idx, node_id, radius)
         val idx = self.colliders.add(c)
         self.node_to_collider[node_id.to_index()] = idx
@@ -124,7 +125,7 @@ impl PhysicsWorld2D:
     # they should not collide (bitmask test, plus any explicit override
     # rules registered on self.collision_matrix).
     me set_collider_filter(node_id: NodeId, filter: CollisionFilter):
-        val idx = self.node_to_collider[node_id.to_index()]
+        val idx = self.collider_of(node_id)
         val c = self.colliders.colliders[idx]
         self.colliders.colliders[idx] = Collider2D(
             body_index: c.body_index,
@@ -143,7 +144,7 @@ impl PhysicsWorld2D:
     # are reported via get_trigger_events() instead of being pushed into the
     # solver as solid contacts.
     me set_trigger(node_id: NodeId, is_trigger: bool):
-        val idx = self.node_to_collider[node_id.to_index()]
+        val idx = self.collider_of(node_id)
         val c = self.colliders.colliders[idx]
         self.colliders.colliders[idx] = Collider2D(
             body_index: c.body_index,
@@ -159,14 +160,24 @@ impl PhysicsWorld2D:
         )
 
     me step(dt: f64):
-        self.accumulator = self.accumulator + dt
+        if dt != dt or dt - dt != 0.0 or dt <= 0.0:
+            return
         val fixed_dt = self.config.fixed_timestep
-        while self.accumulator >= fixed_dt:
+        if fixed_dt != fixed_dt or fixed_dt - fixed_dt != 0.0 or fixed_dt <= 0.0:
+            return
+        self.accumulator = self.accumulator + dt
+        var steps = 0
+        while self.accumulator >= fixed_dt and steps < 64:
             self.bodies.save_prev_transforms()
             self.fixed_step(fixed_dt)
             self.accumulator = self.accumulator - fixed_dt
+            steps = steps + 1
+        if steps >= 64 and self.accumulator > fixed_dt:
+            self.accumulator = 0.0
 
     me fixed_step(dt: f64):
+        if self.config.sub_steps <= 0 or dt != dt or dt - dt != 0.0 or dt <= 0.0:
+            return
         val sub_dt = dt / self.config.sub_steps.to_f64()
         var sub = 0
         while sub < self.config.sub_steps:
@@ -273,6 +284,7 @@ impl PhysicsWorld2D:
             i = i + 1
 
     me solve_contacts():
+        record_bounce(self.bodies, self.constraints)
         self.solve_velocity_inline(self.scalar_solver.velocity_iterations)
         self.solve_position_inline(self.scalar_solver.position_iterations, self.scalar_solver.baumgarte, self.scalar_solver.slop)
 
@@ -302,9 +314,7 @@ impl PhysicsWorld2D:
                 val rb_cross_n = rb_x * ny - rb_y * nx
                 val eff_mass = self.bodies.inv_mass[a] + self.bodies.inv_mass[b] + (ra_cross_n * ra_cross_n * self.bodies.inv_inertia[a]) + (rb_cross_n * rb_cross_n * self.bodies.inv_inertia[b])
                 if eff_mass > 0.0:
-                    val restitution = self.constraints.restitution[ci]
-                    val bias = if vn < -1.0: restitution * vn else: 0.0
-                    val lambda_raw = -(vn + bias) / eff_mass
+                    val lambda_raw = -(vn + self.constraints.bounce[ci]) / eff_mass
                     val old_lambda = self.constraints.lambda_n[ci]
                     var new_lambda = old_lambda + lambda_raw
                     if new_lambda < 0.0:
@@ -403,27 +413,27 @@ impl PhysicsWorld2D:
         result
 
     me get_position(node_id: NodeId) -> Vec2:
-        val idx = self.node_to_body[node_id.to_index()]
+        val idx = self.body_of(node_id)
         self.bodies.get_position(idx)
 
     me get_velocity(node_id: NodeId) -> Vec2:
-        val idx = self.node_to_body[node_id.to_index()]
+        val idx = self.body_of(node_id)
         self.bodies.get_velocity(idx)
 
     me set_position(node_id: NodeId, x: f64, y: f64):
-        val idx = self.node_to_body[node_id.to_index()]
+        val idx = self.body_of(node_id)
         self.bodies.set_position(idx, x, y)
 
     me set_velocity(node_id: NodeId, vx: f64, vy: f64):
-        val idx = self.node_to_body[node_id.to_index()]
+        val idx = self.body_of(node_id)
         self.bodies.set_velocity(idx, vx, vy)
 
     me apply_force(node_id: NodeId, fx: f64, fy: f64):
-        val idx = self.node_to_body[node_id.to_index()]
+        val idx = self.body_of(node_id)
         self.bodies.apply_force_at(idx, fx, fy)
 
     me apply_impulse(node_id: NodeId, ix: f64, iy: f64):
-        val idx = self.node_to_body[node_id.to_index()]
+        val idx = self.body_of(node_id)
         self.bodies.apply_impulse_at(idx, ix, iy)
 
     me body_count() -> i64:
@@ -440,7 +450,22 @@ impl PhysicsWorld2D:
 
     # --- Private ---
 
+    # The map holds -1 for a node without a body, and -1 as an index names the last one.
+    me body_of(node_id: NodeId) -> i64:
+        val node = node_id.to_index()
+        val body = if node >= 0 and node < self.node_to_body.len(): self.node_to_body[node] else: -1
+        if body < 0: panic("physics: node {node} has no body")
+        body
+
+    me collider_of(node_id: NodeId) -> i64:
+        val node = node_id.to_index()
+        val collider = if node >= 0 and node < self.node_to_collider.len(): self.node_to_collider[node] else: -1
+        if collider < 0: panic("physics: node {node} has no collider")
+        collider
+
     me ensure_node_map(idx: i64):
+        if idx < 0:
+            return
         while self.node_to_body.len() <= idx:
             self.node_to_body.push(-1)
             self.node_to_collider.push(-1)

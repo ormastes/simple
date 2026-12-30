@@ -1,0 +1,82 @@
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: a field read opens an optional record that is present
+
+Reproducer for `stage2_interp_option_record_field_read_fails_2026-12-23`. A
+function that returns `T?` wraps its record in `Some`. After a `!= None` test
+the caller reads fields of it directly.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn option_field_run(src: text) -> text:
+    val module = parse_full_frontend(src, "option_field.spl", "option_field", Logger(level: 0))
+    var lowering = HirLowering.with_filename("option_field.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter field read of an optional record":
+    it "reads a struct returned as T? after a not-None test":
+        step("walk a two-node list whose head comes from a function")
+        val program = r"""struct Node:
+    key: i64
+    left: Node?
+
+fn wrap(key: i64) -> Node?:
+    val leaf = Node(key: 1, left: None)
+    Node(key: key, left: leaf)
+
+fn main() -> i64:
+    var current = wrap(20)
+    var sum = 0
+    while current != None:
+        sum = sum + current.key
+        current = current.left
+    sum
+"""
+        expect(option_field_run(program)).to_equal("int:21")
+
+    it "reads a class instance returned as T?":
+        step("the payload is an object handle, not a struct value")
+        val program = r"""class Cell:
+    n: i64
+
+fn cell(n: i64) -> Cell?:
+    Cell(n: n)
+
+fn main() -> i64:
+    val c = cell(7)
+    if c == None:
+        return 0
+    c.n
+"""
+        expect(option_field_run(program)).to_equal("int:7")
+
+    it "still refuses a field read of None":
+        step("the absent case must stay an error")
+        val program = r"""struct Node:
+    key: i64
+
+fn none_node(want: bool) -> Node?:
+    if want:
+        return Node(key: 1)
+    None
+
+fn main() -> i64:
+    val n = none_node(false)
+    n.key
+"""
+        expect(option_field_run(program)).to_equal("err:field access on non-struct value")

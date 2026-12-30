@@ -1,0 +1,58 @@
+"""
+# Prevention spec for seed_stamp_omits_macos_deployment_target_2026-12-24
+
+Guards congruence between scripts/check/lib/bootstrap-stage3/authority.shs
+(bootstrap_stage3_seed_inputs_fingerprint hashing macosx-deployment-target=)
+and scripts/bootstrap/bootstrap-from-scratch.sh (forwarding
+MACOSX_DEPLOYMENT_TARGET on macOS and binding it in the Cargo cache key).
+"""
+# @req REQ-BOOTSTRAP-SEED-MACOS-TARGET-PREVENTION
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh_file(script_body: text) -> (text, text, i64):
+    val tmp_dir = "build/native_probe/seed-macos-target-prev-{getpid()}-{time_now_unix_micros()}"
+    val _ok = dir_create_all(tmp_dir)
+    val script_path = tmp_dir + "/run.sh"
+    val _wrote = file_write(script_path, script_body)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + script_path)
+    val res = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(tmp_dir)
+    res
+
+describe "bootstrap Rust seed MACOSX_DEPLOYMENT_TARGET authority and forwarding prevention":
+    it "binds macosx-deployment-target= with unset sentinel inside bootstrap_stage3_seed_inputs_fingerprint":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for authority shell check")
+        else:
+            step("Verify bootstrap_stage3_seed_inputs_fingerprint hashes macosx-deployment-target= in authority.shs")
+            val body = r"""set -eu
+block=$(awk '/^bootstrap_stage3_seed_inputs_fingerprint\(\)/ { active=1 }
+             active { print }
+             /^bootstrap_stage3_unit_bundle_digest\(\)/ { exit }' \
+        ./scripts/check/lib/bootstrap-stage3/authority.shs)
+[ -n "$block" ]
+printf '%s\n' "$block" | grep -Fq 'macosx-deployment-target=%s'
+printf '%s\n' "$block" | grep -Fq '"${MACOSX_DEPLOYMENT_TARGET-<unset>}"'
+printf 'AUTHORITY_MACOS_TARGET_BOUND=1\n'
+"""
+            val (out, _err, exit_code) = run_sh_file(body)
+            expect(exit_code).to_equal(0)
+            expect(out).to_contain("AUTHORITY_MACOS_TARGET_BOUND=1")
+
+    it "forwards MACOSX_DEPLOYMENT_TARGET into env -i on macOS only and binds Cargo cache key":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for bootstrap forwarding check")
+        else:
+            step("Run sh test/01_unit/scripts/bootstrap_rust_macos_deployment_target_test.shs")
+            val (sh_bin, sh_args) = resolve_shell_argv("sh test/01_unit/scripts/bootstrap_rust_macos_deployment_target_test.shs")
+            val (out, _err, exit_code) = process_run(sh_bin, sh_args)
+            expect(exit_code).to_equal(0)
+            expect(out).to_contain("PASS: 5 checks")

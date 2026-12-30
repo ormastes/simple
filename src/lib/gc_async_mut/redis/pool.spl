@@ -80,15 +80,20 @@ impl RedisPool:
     me release(client: RedisClient):
         """Return a connection to the pool.
 
-        If the pool is full, the connection is dropped (closed implicitly).
+        If the pool is full or the connection is dead, close it explicitly
+        so the underlying socket descriptor is not leaked.
 
         Args:
             client: RedisClient to return
         """
-        if not client.is_alive():
+        var c = client
+        if not c.is_alive():
+            c.close()
             return
-        if self.connections.len() < self.max_size:
-            self.connections.push(client)
+        if self.max_size > 0 and self.connections.len() < self.max_size:
+            self.connections.push(c)
+        else:
+            c.close()
 
     me health_check() -> Result<(), IoError>:
         """Verify pool connectivity by pinging one connection.
@@ -97,10 +102,13 @@ impl RedisPool:
         """
         var client = self.get()?
         val result = client.ping()
-        self.release(client)
         match result:
-            Ok(_): Ok(())
-            Err(e): Err(e)
+            Ok(_):
+                self.release(client)
+                Ok(())
+            Err(e):
+                client.close()
+                Err(e)
 
     me size() -> i64:
         """Number of idle connections currently in the pool."""

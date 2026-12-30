@@ -1,0 +1,230 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+"""
+# MIR lowering: filter/slice/reversed/sorted/concat -> map on record/enum/tuple arrays does not emit rt_value_as_int_wide
+
+Chained array-returning HOFs such as `args.filter(\a: a.has_name).map(\a: a.name)`
+over `[Struct]`, `[Class]`, `[Enum]`, and `[(text, i64)]` (including multi-stage
+`.filter(...).filter(...).map(...)` and sibling array-returning operations like
+`.slice()`, `.take()`, `.skip()`, `.reversed()`, `.sorted()`, `.concat()`) must
+preserve element record/HIR/MIR metadata across the intermediate array result so
+downstream `.map(...)` does NOT decode pointer elements via `rt_value_as_int_wide`
+(`ptr >> 3` -> SIGSEGV). Meanwhile `[i64].filter(...).map(...)` must continue to
+unbox tagged integers via `rt_value_as_int_wide`.
+"""
+
+# @tag: unit, compiler, mir, array, filter, map, hof
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir.*
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct FilterMapHofLowered:
+    fatal: [text]
+    rt_calls: [text]
+    host_fields: [i64]
+    lifted_fields: [i64]
+
+fn lower_filter_map_hof(src: text, target_fn_substr: text) -> FilterMapHofLowered:
+    val file = "testdata/fixture_filter_map_record_array_hof.spl"
+    val parsed = parse_full_frontend(src, file, "fixture_filter_map_record_array_hof", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var fatal: [text] = []
+    for e in hir_lowering.errors:
+        fatal = fatal.push("hir: " + e.message)
+    for e in lowering.errors:
+        if e.fatal:
+            fatal = fatal.push("mir: " + e.message)
+    var rt_calls: [text] = []
+    var host_fields: [i64] = []
+    var lifted_fields: [i64] = []
+    for function in mir.functions.values():
+        val is_lifted = function.name.contains("__lambda_lift_")
+        if not function.name.contains(target_fn_substr) and not is_lifted:
+            continue
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(cv, _):
+                                match cv:
+                                    case MirConstValue.Str(callee_name):
+                                        if callee_name.starts_with("rt_"):
+                                            rt_calls = rt_calls.push(callee_name)
+                                    case _: ()
+                            case _: ()
+                    case MirInstKind.GetField(_, _, field_index):
+                        if is_lifted:
+                            lifted_fields = lifted_fields.push(field_index)
+                        else:
+                            host_fields = host_fields.push(field_index)
+                    case _: ()
+    print "target={target_fn_substr} rt_calls={rt_calls} host_fields={host_fields} lifted_fields={lifted_fields} fatal={fatal}"
+    FilterMapHofLowered(fatal: fatal, rt_calls: rt_calls, host_fields: host_fields, lifted_fields: lifted_fields)
+
+describe "filter-map record array HOF lowering":
+    it "struct array filter.map does not emit rt_value_as_int_wide":
+        val src = """
+struct CallArg:
+    has_name: bool
+    name: text
+    pos: i64
+
+fn go_struct_filter_map(args: [CallArg], fields: [text]) -> [text]:
+    args.filter(\a: a.has_name and fields.contains(a.name)).map(\a: a.name)
+"""
+        val low = lower_filter_map_hof(src, "go_struct_filter_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low.host_fields).to_equal([1])
+        expect(low.lifted_fields).to_equal([0, 1])
+
+    it "class array filter.map does not emit rt_value_as_int_wide":
+        val src = """
+class CallArgCls:
+    has_name: bool
+    name: text
+    pos: i64
+
+fn go_class_filter_map(args: [CallArgCls]) -> [text]:
+    args.filter(\a: a.has_name).map(\a: a.name)
+"""
+        val low = lower_filter_map_hof(src, "go_class_filter_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low.host_fields).to_equal([1])
+        expect(low.lifted_fields).to_equal([0])
+
+    it "enum array filter.map does not emit rt_value_as_int_wide":
+        val src = """
+enum Color:
+    Red
+    Green
+    Blue
+
+fn is_warm(c: Color) -> bool:
+    match c:
+        case Color.Red: true
+        case _: false
+
+fn color_name(c: Color) -> text:
+    match c:
+        case Color.Red: "red"
+        case Color.Green: "green"
+        case Color.Blue: "blue"
+
+fn go_enum_filter_map(items: [Color]) -> [text]:
+    items.filter(\c: is_warm(c)).map(\c: color_name(c))
+"""
+        val low = lower_filter_map_hof(src, "go_enum_filter_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "tuple array (text, i64) filter.map does not emit rt_value_as_int_wide":
+        val src = """
+fn go_tuple_filter_map(pairs: [(text, i64)]) -> [text]:
+    pairs.filter(\p: p.1 > 0).map(\p: p.0)
+"""
+        val low = lower_filter_map_hof(src, "go_tuple_filter_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "chained struct array filter.filter.map does not emit rt_value_as_int_wide":
+        val src = """
+struct CallArg:
+    has_name: bool
+    name: text
+    pos: i64
+
+fn go_chained_filter_filter_map(args: [CallArg]) -> [text]:
+    args.filter(\a: a.has_name).filter(\a: a.pos > 0).map(\a: a.name)
+"""
+        val low = lower_filter_map_hof(src, "go_chained_filter_filter_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low.host_fields).to_equal([1])
+        expect(low.lifted_fields).to_equal([0, 2])
+
+    it "sibling array-returning HOFs (slice, take, skip, reversed, sorted, concat) -> map on [Struct] do not emit rt_value_as_int_wide":
+        val src = """
+struct CallArg:
+    has_name: bool
+    name: text
+    pos: i64
+
+fn go_siblings(args: [CallArg], more: [CallArg]) -> [text]:
+    val a = args.slice(0, 2).map(\x: x.name)
+    val b = args.take(1).map(\x: x.name)
+    val c = args.skip(1).map(\x: x.name)
+    val d = args.reversed().map(\x: x.name)
+    val e = args.sorted().map(\x: x.name)
+    val f = args.concat(more).map(\x: x.name)
+    if a.len() + b.len() + c.len() + d.len() + e.len() > 0: f else: a
+"""
+        val low = lower_filter_map_hof(src, "go_siblings")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low.host_fields).to_equal([1, 1, 1, 1, 1, 1])
+
+    it "struct-field array filter.map does not emit rt_value_as_int_wide":
+        val src = """
+struct FieldDecl:
+    name: text
+    tag: i64
+
+struct StructDecl:
+    name: text
+    fields: [FieldDecl]
+
+fn go_field_filter_map(s: StructDecl) -> [text]:
+    s.fields.filter(\f: f.tag > 0).map(\f: f.name)
+"""
+        val low = lower_filter_map_hof(src, "go_field_filter_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low.lifted_fields).to_equal([1])
+
+    it "copy/reversed -> filter -> map on [Struct] does not emit rt_value_as_int_wide":
+        val src = """
+struct CallArg:
+    has_name: bool
+    name: text
+    pos: i64
+
+fn go_copy_rev_filter_map(args: [CallArg]) -> [text]:
+    val a = args.copy().filter(\x: x.has_name).map(\x: x.name)
+    val b = args.reversed().filter(\x: x.pos > 0).map(\x: x.name)
+    if a.len() > 0: a else: b
+"""
+        val low = lower_filter_map_hof(src, "go_copy_rev_filter_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low.host_fields).to_equal([1, 1])
+        expect(low.lifted_fields).to_equal([0, 2])
+
+    it "f64 array filter.map preserves f64 elements without rt_value_as_int_wide":
+        val src = """
+fn go_f64_filter_map(xs: [f64]) -> [f64]:
+    xs.filter(\x: x > 0.0).map(\x: x + 1.0)
+"""
+        val low = lower_filter_map_hof(src, "go_f64_filter_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "negative control: [i64].filter.map still decodes integers via rt_value_as_int_wide":
+        val src = """
+fn go_int_filter_map(xs: [i64]) -> [i64]:
+    xs.filter(\x: x > 0).map(\x: x + 1)
+"""
+        val low = lower_filter_map_hof(src, "go_int_filter_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(true)

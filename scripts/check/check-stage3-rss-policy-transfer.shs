@@ -27,11 +27,38 @@ import tempfile
 # The fixtures rely on dash-style option parsing (`sh -I` must be accepted,
 # matching the dash /bin/sh of the CI host); Git Bash's sh is bash and
 # rejects -I, so prefer dash when present, then any sh, then /bin/sh.
-SH = shutil.which('dash') or shutil.which('sh') or '/bin/sh'
+# Skip any repo-local `bin/dash` wrapper (Simple's Dashboard CLI), which shadows
+# POSIX dash whenever `<repo>/bin` precedes `/usr/bin` on PATH.
+_WINDOWS_SHELL = os.environ.get('STAGE3_HOST_OS') == 'windows'
+root = pathlib.Path(sys.argv[1])
+_ROOT_SH = pathlib.PureWindowsPath(str(root)).as_posix() if _WINDOWS_SHELL else str(root)
+def _find_posix_dash():
+    if not _WINDOWS_SHELL:
+        for cand in ('/bin/dash', '/usr/bin/dash'):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    for directory in os.environ.get('PATH', '').split(os.pathsep):
+        if not directory:
+            continue
+        for name in ('dash.exe', 'dash') if _WINDOWS_SHELL else ('dash',):
+            cand = os.path.join(directory, name)
+            if not (os.path.isfile(cand) and os.access(cand, os.X_OK)):
+                continue
+            try:
+                # Reject Simple's `bin/dash` launcher script (not a POSIX shell).
+                with open(cand, 'rb') as fh:
+                    head = fh.read(256)
+                if b'Simple runtime found for dash' in head or b'SCRIPT_DIR=' in head:
+                    continue
+            except OSError:
+                continue
+            return cand
+    return None
+_dash = _find_posix_dash()
+SH = _dash or (shutil.which('sh') if _WINDOWS_SHELL else ('/bin/sh' if os.path.isfile('/bin/sh') else shutil.which('sh'))) or '/bin/sh'
 # The fixture interpreter is exec'd as a command word *inside* the MSYS
 # shell, which needs a forward-slash path (backslashes are eaten).
-_dash = shutil.which('dash')
-DASH_OR_SH = pathlib.PureWindowsPath(_dash).as_posix() if _dash else '/bin/sh'
+DASH_OR_SH = pathlib.PureWindowsPath(_dash).as_posix() if (_dash and _WINDOWS_SHELL) else (_dash or '/bin/sh')
 # Path arguments that the fixture shell consumes as *paths* (dot-command
 # targets, normalized-absolute receipts) must be POSIX form on Windows hosts:
 # dash's `.` PATH-searches any name without a forward slash, and the worker
@@ -41,9 +68,6 @@ DASH_OR_SH = pathlib.PureWindowsPath(_dash).as_posix() if _dash else '/bin/sh'
 # share independent of the RSS cap mode (monitor leaves the default budget),
 # while non-Windows shells skip the frontend path and keep the shard budget
 # at 0 in monitor mode. Detect the host OS family once via scripts/lib/host.shs.
-_WINDOWS_SHELL = os.environ.get('STAGE3_HOST_OS') == 'windows'
-root = pathlib.Path(sys.argv[1])
-_ROOT_SH = pathlib.PureWindowsPath(str(root)).as_posix() if _WINDOWS_SHELL else str(root)
 def sh_path(path):
     s = str(path)
     if _WINDOWS_SHELL:

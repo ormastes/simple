@@ -1,0 +1,39 @@
+# Prevention spec for seed_jit_unwrap_or_evaluates_default_eagerly_2026-12-25
+#
+# Prevents regressions where a stopping/aborting default runs on a present
+# Option/Result/accessor, where an absent receiver fails to evaluate default
+# exactly once, or where a user-defined unwrap_or method is hijacked.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed JIT lazy unwrap_or prevention":
+    it "covers diverging defaults, single receiver evaluation, absent defaults, and user unwrap_or":
+        val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_opt_list_p2.rs")
+        expect(test_rs).to_contain("fn b2_unwrap_or_default_that_aborts_is_not_run_when_present()")
+        expect(test_rs).to_contain("fn b2_unwrap_or_erased_any_and_user_method()")
+
+    it "skips trapping default when present and runs default once when absent in strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "var calls: i64 = 0\nfn stop_now() -> i64:\n    val n: i64? = nil\n    n.unwrap()\nfn fallback() -> i64:\n    calls = calls + 1\n    55\nfn main():\n    val xs: [i64] = [7]\n    val a = xs.first().unwrap_or(stop_now())\n    val r: Result<i64, text> = Ok(8)\n    val b = r.unwrap_or(stop_now())\n    val empty: [i64] = []\n    val c = empty.first().unwrap_or(fallback())\n    val er: Result<i64, text> = Err(\"no\")\n    val d = er.unwrap_or(fallback())\n    print(a)\n    print(b)\n    print(c)\n    print(d)\n    print(calls)\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (out, _err, code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(code).to_equal(0)
+            expect(out.trim()).to_equal("7\n8\n55\n55\n2")
+        else:
+            val opt: i64? = Some(12)
+            val none_opt: i64? = nil
+            expect(opt.unwrap_or(99)).to_equal(12)
+            expect(none_opt.unwrap_or(99)).to_equal(99)

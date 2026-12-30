@@ -1,0 +1,75 @@
+# @cover src/app/test_runner/nogc_sync_mut/test_runner_args.spl
+# @cover src/app/test_runner_new/test_runner_args.spl
+# @cover src/app/test_runner_new/test_runner_main.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Session daemon non-interpreter mode routing prevention matrix
+
+Prevention for `test_mode_jit_and_remote_dropped_by_session_daemon_2026-12-24`:
+Verifies every non-interpreter execution mode without `--native-backend` bypasses
+the interpreter-only session daemon across both `test_runner` and `test_runner_new`
+argument resolvers, while preserving interpreter daemon routing and pinned
+`--native-backend` daemon routing, and keeping defense-in-depth guards in
+`test_runner_main.spl`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.test_runner.nogc_async_mut.test_runner_args.{
+    parse_test_args,
+    resolve_session_daemon_options,
+    should_use_session_daemon_for_run
+}
+use app.test_runner_new.test_runner_args.{
+    parse_test_args as app_parse_test_args,
+    resolve_session_daemon_options as app_resolve_session_daemon_options
+}
+
+describe "session daemon non-interpreter mode prevention matrix":
+    it "bypasses the interpreter-only session daemon for every non-interpreter mode without --native-backend":
+        step("Verify compiled and composite modes all resolve session_daemon=false and session_share=false")
+        val non_interp_modes = [
+            ["--mode=native"],
+            ["--mode=smf"],
+            ["--mode=compile"],
+            ["--compile"],
+            ["--mode=jit"],
+            ["--mode=baremetal(riscv32)"],
+            ["--mode=remote(baremetal(stm32h7))"],
+            ["--mode=jit(remote(baremetal(stm32h7)))"],
+            ["--mode=container(alpine)"],
+            ["--mode=smf(baremetal(riscv32))"],
+            ["--mode=native(baremetal(riscv32))"]
+        ]
+        for mode_flags in non_interp_modes:
+            for extra in [[], ["--session-daemon"], ["--session-share"]]:
+                val argv = mode_flags + extra + ["test/01_unit/"]
+                val opts = parse_test_args(argv)
+                val resolved = resolve_session_daemon_options(opts, "linux")
+                expect(resolved.session_daemon).to_equal(false)
+                expect(resolved.session_share).to_equal(false)
+                expect(should_use_session_daemon_for_run(opts, "linux", 4, true)).to_equal(false)
+
+                val app_resolved = app_resolve_session_daemon_options(app_parse_test_args(argv), "linux")
+                expect(app_resolved.session_daemon).to_equal(false)
+                expect(app_resolved.session_share).to_equal(false)
+
+    it "preserves interpreter mode and pinned --native-backend daemon routing":
+        step("Verify default interpreter mode still uses daemon for multi-file Linux and explicit --session-daemon")
+        val interp_multi = parse_test_args(["test/01_unit/"])
+        expect(should_use_session_daemon_for_run(interp_multi, "linux", 2, false)).to_equal(true)
+        val interp_explicit = parse_test_args(["--mode=interpreter", "--session-daemon", "test/01_unit/a_spec.spl"])
+        expect(should_use_session_daemon_for_run(interp_explicit, "linux", 1, false)).to_equal(true)
+
+        step("Verify --mode=native --native-backend=llvm still routes to the native daemon lane")
+        val pinned_native = parse_test_args(["--mode=native", "--native-backend=llvm", "test/01_unit/"])
+        val pinned_resolved = resolve_session_daemon_options(pinned_native, "linux")
+        expect(pinned_resolved.session_daemon).to_equal(true)
+        expect(should_use_session_daemon_for_run(pinned_native, "linux", 2, false)).to_equal(true)
+
+    it "keeps defense-in-depth non-interpreter guards in test_runner_main":
+        step("Verify run_tests_via_daemon and safe_mode guard non-interpreter modes in test_runner_main.spl")
+        val main_src = file_read("src/app/test_runner_new/test_runner_main.spl") ?? ""
+        expect(main_src).to_contain("fn _mode_not_interpreter(mode: TestExecutionMode) -> bool:")
+        expect(main_src).to_contain("if options.native_backend == \"\" and _mode_not_interpreter(options.mode):")
+        expect(main_src).to_contain("if effective_options.safe_mode and _mode_not_interpreter(effective_options.mode):")

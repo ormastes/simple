@@ -1,0 +1,41 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @tag: unit, compiler, mir
+"""
+# Untyped-return-function array `len()` dispatch spec
+
+TODO 1587 / `native_untyped_return_fn_drops_tail_value_2026-09-13`.
+Previously `method_calls_literals.spl` rewrote `rt_len` to
+`rt_string_char_count` whenever a receiver was neither
+`local_is_unbound_type_param_word` nor `local_is_runtime_array`. That routed
+arrays returned from functions with no declared return type (`Any` without the
+unbound-type-param bit) into `rt_string_char_count`, returning `0` instead of
+`1`. Both C and Simple core `rt_len` dispatch on the runtime handle tag for
+strings (code points), arrays, and dicts.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+describe "untyped-return-function array len() dispatch":
+    it "only rewrites rt_len to rt_string_char_count for proven string receivers":
+        val mc = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl")
+        expect(mc).to_contain("if len_symbol == \"rt_len\" and (self.local_is_str(receiver_local) or self.local_hir_type_is_str(receiver_local)):")
+        expect(mc.contains("if len_symbol == \"rt_len\" and not self.local_is_unbound_type_param_word(receiver_local) and not self.local_is_runtime_array(receiver_local):")).to_equal(false)
+
+    it "keeps rt_len polymorphic over strings, arrays, and dicts in both C and Simple core runtimes":
+        val c_rt = file_read("src/runtime/runtime_native.c")
+        val c_pos = c_rt.find("int64_t rt_len(int64_t value)") ?? -1
+        expect(c_pos).to_be_greater_than(-1)
+        val c_body = c_rt[c_pos:c_pos + 400]
+        expect(c_body).to_contain("spl_core_string_cp_len(s)")
+        expect(c_body).to_contain("if (a) return a->len;")
+        expect(c_body).to_contain("return d ? d->len : 0;")
+
+        val s_rt = file_read("src/runtime/simple_core/core_string.spl")
+        val s_pos = s_rt.find("pub fn rt_len(value: i64) -> i64:") ?? -1
+        expect(s_pos).to_be_greater_than(-1)
+        val s_body = s_rt[s_pos:s_pos + 500]
+        expect(s_body).to_contain("text_cp_len_bytes(")
+        expect(s_body).to_contain("if kind == 2:")
+        expect(s_body).to_contain("if kind == 6:")

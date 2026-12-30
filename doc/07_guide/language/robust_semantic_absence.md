@@ -203,6 +203,64 @@ fn execute(cmd: Command<Ready>) -> Completion
 
 The representation must be backed by real all-path proof and private constructors. A later `Ready` method cannot simply call `.assume_init()` on unverified memory. If an asynchronous DMA engine can revoke the state, the proof must be invalidated or replaced with a runtime enum; retaining a stale static handle is an error.
 
+## An optional value does not go into a plain place
+
+`T?` is not `T`. A `T?` given to a binding with a written type, a field, an element, an argument or a branch of a returned
+`if` where `T` is expected gives the warning `W-OPTION-INTO-PLAIN` (an error later); `return o` and `n = o` are errors
+already. Open the value there:
+
+```simple
+val n: i64 = o ?? 0
+val m: i64 = o.unwrap()          # stops if it is absent
+if val v = o:
+    use(v)
+if o.is_none(): return 0         # from here on `o` is an i64
+use(o)
+```
+
+A guard counts for an immutable local only. A `var`, a field and an index can change after the test: bind them with
+`if val`. A guard is `.is_some()`, `.is_none()`, `.?` or a comparison with `None`; it also holds for the right side of `and`
+and `or` in the same condition. No guard, so all of these still warn: `o != nil` and `o == nil`, a `match o` with
+`case None: return 0` before the use, a stored test (`val h = o.is_some()`, then `if h`), and a copy `val p = o` made after
+the guard. Use `if val` there. `SIMPLE_OPTION_CENSUS=1` (with a new `SIMPLE_CACHE_SCOPE`) also counts behind an error that ends the check of a
+function; it is slower. State and count: `doc/08_tracking/bug/option_into_plain_place_accepted_silently_2026-12-24.md`.
+
+The same value as an operand (`o + 1`, `o < 3`, `o += 1`, `d.get(k) + "x"`) is read as its `T`: the program stops with
+"unwrap called on None" when it is absent, and `W-OPTION-OPERAND` (an error later) names the place. An untested
+`val w = xs.last()` is the element already, so `w + 1` does not warn; into a `list` without an element type goes the
+element, and an empty array stops at the binding.
+
+The same holds where a number is needed: a range bound (`0..o`), `-o`, `~o` and a method of the number
+(`o.to_string()`); `W-OPTION-OPERAND` names the operators and the bounds, not the methods. Beside a plain value in a
+list without a declared type, `[o, 1]`, the option stays: the list is a `[i64?]`, and an absent `o` is an absent element.
+Beside an optional float an integer is a float. An element of another kind, `[o, "a"]`, is refused in native code.
+
+`xs.min()` and `xs.max()` follow the same rule: `?? d`, `.?` and `if val` work, an untested binding, an operand or
+a method of the element (`xs.min().floor()`) stops with "min on empty array". The elements are integers, floats or texts.
+
+A function that gives back another type than it declares gets the warning `W-RETURN-TYPE`: an early `return`, the last
+value, a last `return`, and a `?` whose operand fails with another error type. `?` does not convert the error; match it
+and return an error of your own type (`case Err(_): return Err("ConfigSyntax")`). An integer for a float result is fine.
+For two different plain types (integer, float, bool, text) it becomes an error.
+
+## A dictionary key is never absent
+
+An absent value has no entry in a `Dict<K, V>`: not one of its own, and not "not found" either. A key of static type
+`K?` gives the warning `W-DICT-OPTIONAL-KEY` (an error later) at a read, a store, a method, `in` and a literal. Say
+what the absent case means instead:
+
+```simple
+if val k = key:            # do nothing for an absent key
+    d[k] = v
+val v = d[key ?? "none"]   # use a key of your own
+val w = d[key.unwrap()]    # it cannot be absent here; stops if it is
+```
+
+A guard is `.is_some()`, `.is_none()` or `.?`, not `!= nil`. `Dict<K?, V>` is refused as a type too: use an enum key, or
+keep the value for the absent case beside the dictionary. A struct key with an optional field is an ordinary value.
+Where the key type is not known at compile time the operation is to stop at run time; which lanes do so already is in
+`doc/08_tracking/bug/dict_absent_key_differs_per_lane_2026-12-24.md`.
+
 ## Migration checklist
 
 Before changing an existing public declaration:

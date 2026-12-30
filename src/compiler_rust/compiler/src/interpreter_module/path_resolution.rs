@@ -487,8 +487,8 @@ fn stdlib_relative_parts(parts: &[String]) -> &[String] {
 
 fn preferred_stdlib_variant(base_dir: &Path) -> Option<&'static str> {
     const VARIANTS: &[&str] = &[
-        "nogc_sync_mut",
         "nogc_async_mut",
+        "nogc_sync_mut",
         "nogc_async_immut",
         "gc_async_mut",
         "nogc_async_mut_noalloc",
@@ -1099,8 +1099,8 @@ fn resolve_module_path_uncached_with(
                 {
                     const STDLIB_SUBDIRS: &[&str] = &[
                         "common",
-                        "nogc_sync_mut",
                         "nogc_async_mut",
+                        "nogc_sync_mut",
                         "nogc_async_immut",
                         "gc_async_mut",
                         "nogc_async_mut_noalloc",
@@ -1790,7 +1790,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn stdlib_family_preference_accepts_windows_and_mixed_separators() {
-        for variant in ["nogc_sync_mut", "nogc_async_mut", "nogc_async_immut", "gc_async_mut", "nogc_async_mut_noalloc", "common"] {
+        for variant in ["nogc_async_mut", "nogc_sync_mut", "nogc_async_immut", "gc_async_mut", "nogc_async_mut_noalloc", "common"] {
             let native = format!(r"C:\repo\src\lib\{variant}\module");
             let mixed = format!(r"C:\repo/src/lib\{variant}/module");
             let family_root = format!(r"C:\repo\src\lib\{variant}");

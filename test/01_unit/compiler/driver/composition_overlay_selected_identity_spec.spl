@@ -1,0 +1,133 @@
+# A selected composition overlay is module M, but its file stays its file
+# (p3a_k1_composition_symbols_keep_composition_path_prefix_2026-11-30):
+# tables keyed by file, cache keys, module state and the collision message.
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.sosix.environment.{sosix_cwd}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, CompileResult}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.frontend.join_point_attr_registry.{join_point_attr_names_of, join_point_attr_reset}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.cache.native_prelower_object_key.{NativePrelowerKeyInputsV1, native_prelower_object_key_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_closure_digest, hir_cache_key}
+use compiler.driver.driver_api_interpret.{driver_interpret_compile_options_v1}
+use compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
+use compiler.driver.driver_source_loading.{
+    driver_overlay_select_rows_v1, _driver_entry_import_dirname,
+    _driver_collect_explicit_compiler_source, _driver_module_name_collision}
+use compiler.driver.driver_entry_closure_core.{
+    driver_closure_original_sources_v2, driver_module_owner_filename_v1}
+
+extern fn rt_getpid() -> i64
+extern fn rt_time_now_unix_micros() -> i64
+extern fn rt_dir_create(path: text, recursive: bool) -> bool
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+fn fresh_root(label: text) -> text:
+    val root = sosix_cwd() + "/build/test_tmp/overlay-identity-{label}-{rt_getpid()}-{rt_time_now_unix_micros()}/snapshots/rev1"
+    expect(rt_dir_create(root, true)).to_equal(true)
+    root
+
+fn write(root: text, relative: text, content: text) -> text:
+    val path = root + "/" + relative
+    expect(rt_dir_create(_driver_entry_import_dirname(path), true)).to_equal(true)
+    expect(rt_file_write_text(path, content)).to_equal(true)
+    path
+
+val OV = "src/compositions/zzov/zzpkg/sel.spl"
+val OTHER = "src/compositions/zzother/zzpkg/sel.spl"
+val COUNTER = "pub var hits: i64 = 0\n\npub fn bump() -> i64:\n    hits = hits + 1\n    hits\n"
+
+# The first row of the worker loader, or of the coordinator's closure walk.
+fn row(path: text, roots: [text], coordinator: bool) -> SourceFile:
+    val rows = if coordinator: driver_closure_original_sources_v2(path) else: _driver_collect_explicit_compiler_source(path)
+    val selection = driver_overlay_select_rows_v1(rows, roots)
+    expect(selection.is_ok()).to_equal(true)
+    selection.unwrap().rows[0]
+
+fn parsed(sources: [SourceFile]) -> Dict<text, ParserModule>:
+    var modules: Dict<text, ParserModule> = {}
+    for source in sources:
+        modules[source.module_name] = parse_full_frontend(source.content, source.path, source.module_name, Logger(level: 0))
+    modules
+
+fn surfaces_of(sources: [SourceFile]) -> ModuleSurfacesByName:
+    val built = module_surfaces_from_modules(parsed(sources), sources)
+    expect(built.is_ok()).to_equal(true)
+    built.unwrap()
+
+fn cache_keys(sources: [SourceFile], index: i64) -> [text]:
+    val source = sources[index]
+    var others: [text] = []
+    for other in sources:
+        if other.module_name != source.module_name: others.push(other.module_name + "=d")
+    val object_key = native_prelower_object_key_v1(NativePrelowerKeyInputsV1(
+        module_name: source.module_name, source_digest: "s", dependency_digests: others,
+        producer_identity: "p", cache_lane: "l"))
+    [hir_cache_key(source.path, hir_cache_closure_digest(surfaces_of(sources)), false), object_key.0]
+
+describe "a selected composition overlay keeps its file identity":
+    it "records function attributes under the file that readers ask for":
+        val root = fresh_root("attr")
+        val ov = write(root, OV, "@pure\npub fn f() -> i64:\n    1\n")
+        val other = write(root, OTHER, "@audited\npub fn f() -> i64:\n    2\n")
+        val roots = [root + "/src/compositions/zzov", root + "/src"]
+        val sources = [row(ov, roots, false), row(other, roots, false)]
+        expect(sources[0].module_name).to_equal("zzpkg.sel")
+        expect(sources[1].module_name).to_equal("compositions.zzother.zzpkg.sel")
+        val modules = parsed(sources)
+        val surfaces = surfaces_of(sources)
+        join_point_attr_reset()
+        var paths: [text] = []
+        for source in sources:
+            var lowering = hirlowering_for_module(driver_module_owner_filename_v1(source.module_name, source.path), surfaces)
+            val hir = lowering.lower_module(modules[source.module_name])
+            expect(lowering.errors.len()).to_equal(0)
+            paths.push(hir.path)
+        expect(paths[0]).to_equal(ov)
+        expect(paths[1]).to_equal(other)
+        expect(join_point_attr_names_of(paths[0], "f")).to_equal(["pure"])
+        expect(join_point_attr_names_of(paths[1], "f")).to_equal(["audited"])
+
+    it "gives coordinator and worker the same cache keys, and swapped roots other keys":
+        val root = fresh_root("keys")
+        val ov = write(root, OV, COUNTER)
+        val other = write(root, OTHER, COUNTER)
+        val a = root + "/src/compositions/zzov"
+        val b = root + "/src/compositions/zzother"
+        for index in [0, 1]:
+            val worker = cache_keys([row(ov, [a, b], false), row(other, [a, b], false)], index)
+            val coordinator = cache_keys([row(ov, [a, b], true), row(other, [a, b], true)], index)
+            val swapped = cache_keys([row(ov, [b, a], false), row(other, [b, a], false)], index)
+            for key in [0, 1]:
+                expect(worker[key].len()).to_equal(64)
+                expect(coordinator[key]).to_equal(worker[key])
+                expect(swapped[key] == worker[key]).to_equal(false)
+
+    it "keeps one module state behind both import spellings":
+        val root = fresh_root("counter")
+        write(root, OV, COUNTER)
+        val entry = write(root, "src/zzapp/main.spl",
+            "use zzpkg.sel.\{bump\}\nuse compositions.zzov.zzpkg.sel.\{bump as bump2\}\n\n" +
+            "fn main() -> i64:\n    val first = bump()\n    val second = bump2()\n    first * 10 + second\n")
+        var options = driver_interpret_compile_options_v1(entry)
+        options.native_source_roots = ["src/compositions/zzov", "src"]
+        options.native_source_snapshot_root = root
+        options.capture_interpreter_command_status = true
+        match compiler_driver_run_compile(compiler_driver_create(options)):
+            case CompileResult.Success(status): expect(status ?? "none").to_equal("12")
+            case other_result: expect("{other_result}").to_equal("Success")
+
+    it "names both files and their source roots when the replaced file is compiled too":
+        val root = fresh_root("both")
+        val ov = write(root, OV, COUNTER)
+        val base = write(root, "src/zzpkg/sel.spl", COUNTER)
+        val roots = [root + "/src/compositions/zzov", root + "/src"]
+        for order in [[ov, base], [base, ov]]:
+            val message = _driver_module_name_collision([row(order[0], roots, false), row(order[1], roots, false)])
+            expect(message).to_contain("'{ov}' is a composition overlay selected by source root '{root}/src/compositions/zzov'")
+            expect(message).to_contain("replaces '{base}' of source root '{root}/src'")
+            expect(message.contains("rename")).to_equal(false)

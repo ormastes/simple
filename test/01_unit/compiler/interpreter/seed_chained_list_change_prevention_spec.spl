@@ -1,0 +1,42 @@
+"""
+# Seed: chained mutating list calls preserve both updates and let-binding isolation (prevention)
+
+Bug: doc/08_tracking/bug/db/seed_chained_list_change_loses_the_second_2026-12-26.sdn
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, file_write, dir_create_all, dir_remove_all, getpid}
+
+fn resolve_compiler() -> text:
+    val spec_c = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_c != "":
+        return spec_c
+    val seed_c = env_get("SIMPLE_SEED_BINARY")
+    if seed_c != "":
+        return seed_c
+    val bin_c = env_get("SIMPLE_BINARY")
+    if bin_c != "":
+        return bin_c
+    "bin/simple"
+
+fn temp_dir(tag: text) -> text:
+    val tmp = env_get("TMPDIR")
+    val root = if tmp != "": tmp else: "/tmp"
+    val dir = "{root}/simple-chained-list-{tag}-{getpid()}"
+    dir_create_all(dir)
+    dir
+
+describe "seed_chained_list_change_loses_the_second_2026-12-26 prevention":
+    it "keeps all chained mutations in interpreter and preserves bound copy isolation":
+        val dir = temp_dir("prev")
+        val main_src = "fn source(xs: [i64]) -> [i64]:\n    xs\nfn main():\n    var a = [1]\n    a.push(2).push(3).push(4)\n    val orig = [10]\n    val u = source(orig).push(20).push(30)\n    var b = [1, 2]\n    b.insert(0, 0).push(3)\n    print \"\{a}|\{orig}|\{u}|\{b}\"\n"
+        val ok = file_write("{dir}/main.spl", main_src)
+        val compiler = resolve_compiler()
+        val (out, err, code) = process_run_timeout(
+            "env",
+            ["SIMPLE_EXECUTION_MODE=interpreter", compiler, "run", "{dir}/main.spl"],
+            60000
+        )
+        dir_remove_all(dir)
+        expect(ok).to_equal(true)
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal("[1, 2, 3, 4]|[10]|[10, 20, 30]|[0, 1, 2, 3]")

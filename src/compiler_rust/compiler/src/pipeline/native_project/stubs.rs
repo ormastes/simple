@@ -51,6 +51,7 @@ fn has_equivalent_defined_symbol(sym: &str, defined: &std::collections::HashSet<
 }
 
 fn is_optional_weak_hook_symbol(sym: &str) -> bool {
+    let bare = sym.strip_prefix('_').unwrap_or(sym);
     matches!(
         sym,
         "spl_main"
@@ -58,6 +59,15 @@ fn is_optional_weak_hook_symbol(sym: &str) -> bool {
             | "__simple_runtime_init"
             | "__simple_runtime_shutdown"
             | "__simple_call_module_inits"
+    ) || matches!(
+        bare,
+        // Optional C runtime weak / weak_import hooks guarded by NULL checks
+        // and linked with `-Wl,-U,_<name>` on Mach-O (see linker.rs
+        // MACOS_OPTIONAL_WEAK_RUNTIME_HOOKS). Never fabricate nil stubs for them.
+        "worker_loop_entry"
+            | "simple_note_user_threads_started"
+            | "spl_immortal_registry_freeze_for_fork_child_v1"
+            | "rt_heap_set_external_ptr_checker"
     )
 }
 
@@ -116,11 +126,44 @@ const RT_OPTIONAL_SYMBOLS: &[&str] = &[
     "rt_set_args",
 ];
 
+/// Runtime symbols whose C ABI returns 0 on success (or mode fallback), so a
+/// fabricated weak zero-returning stub would silently report success or corrupt
+/// file permissions (`status_zero_callers_left_alone_2026-12-23`). Never stub.
+fn is_status_zero_refused_rt_symbol(sym: &str) -> bool {
+    let bare = sym.trim_start_matches('_');
+    matches!(
+        bare,
+        "rt_snapshot_symlink_create_nofollow_v1"
+            | "rt_snapshot_symlink_match_nofollow_v1"
+            | "rt_snapshot_readonly_nofollow_v1"
+            | "rt_linux_group_cancel_v1"
+            | "rt_linux_group_parent_release_v1"
+            | "rt_linux_group_stream_admit_v2"
+            | "rt_linux_group_stream_release_inherited_v2"
+            | "rt_linux_group_stream_collect_no_child_v2"
+            | "rt_linux_group_stream_admit_profiled_v3"
+            | "rt_linux_group_stream_verify_broker_profiled_v3"
+            | "rt_process_validate_piped_ref_v1"
+            | "rt_process_validate_piped_owned_v2"
+            | "rt_process_validate_byte_endpoint_v1"
+            | "rt_windows_private_publish_v1"
+            | "rt_windows_private_file_write_v1"
+            | "rt_sosix_directory_pair_revalidate_v1"
+            | "rt_sosix_directory_pair_check_v1"
+            | "rt_sosix_directory_pair_close_v1"
+            | "rt_sosix_directory_pair_snapshot_v1"
+            | "rt_file_mode"
+    )
+}
+
 /// Core runtime symbols a bootstrap/stub-missing link must never weak-stub: a
 /// fabricated body returns 0, which silently corrupts every value that flows
 /// through it (e.g. a stale archive without `rt_option_float_bits` would make
 /// every typed `f64?` read 0.0 or a denormal). Refuse the link instead.
 fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
+    if is_status_zero_refused_rt_symbol(sym) {
+        return true;
+    }
     matches!(
         sym,
         "rt_enum_new"
@@ -145,6 +188,8 @@ fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
             | "rt_box_flat_f64_option_for_any"
             | "rt_box_tagged_option_for_any"
             | "rt_opt_f64_value_to_string"
+            | "rt_mut_param_set"
+            | "rt_mut_param_take"
     )
 }
 
@@ -327,6 +372,46 @@ fn partition_fabricated_against_baseline(
     (known, new_syms)
 }
 
+/// Functions the compiler calls to release an object it proved dead, or to ask
+/// whether it may. A body that returns 0 is a silent leak of every such object.
+const RELEASE_FUNCTIONS: &[&str] = &[
+    "rt_array_free",
+    "rt_closure_release_fresh",
+    "rt_closure_unscoped",
+    "rt_enum_box_free",
+    "rt_enum_release_fresh",
+    "rt_float_option_release_word",
+    "rt_float_release_fresh",
+    "rt_float_release_fresh_unless_returned",
+    "rt_float_unscoped_token",
+    "rt_free",
+    "rt_object_release_ok",
+    "rt_object_unscoped",
+    "rt_option_release_local",
+    "rt_rc_release",
+    "rt_string_builder_free",
+    "rt_string_free",
+    "rt_string_release_fresh",
+    "rt_string_unscoped",
+];
+
+/// The text for a link that fabricates release functions, baselined or not.
+fn fabricated_release_report(entry_key: &str, fabricated: &[String]) -> Option<String> {
+    let names: Vec<&str> = fabricated
+        .iter()
+        .map(String::as_str)
+        .filter(|name| RELEASE_FUNCTIONS.contains(name))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "[E-FABRICATED-RELEASE]: '{}' has no {} -- the compiler calls these to free objects; \
+             a stub that returns 0 leaks every one of them. Implement them in the target's runtime.",
+            entry_key,
+            names.join(", ")
+        )
+    })
+}
+
 /// Report every symbol about to be weak-stubbed, and fail on NEW ones.
 ///
 /// Reporting is unconditional and names every symbol: silence is the defect
@@ -353,6 +438,12 @@ fn check_fabricated_stub_ratchet(project_root: &Path, output: &Path, fabricated:
     }
     for sym in &new_syms {
         eprintln!("  FABRICATED-NEW {} {}", entry_key, sym);
+    }
+
+    // A warning, never a verdict: the rules below decide, and they already fail
+    // a new symbol on a baselined entry and any symbol on an unbaselined strict one.
+    if let Some(msg) = fabricated_release_report(&entry_key, fabricated) {
+        eprintln!("warning{}", msg);
     }
 
     if std::env::var("SIMPLE_FABRICATED_STUB_BASELINE_WRITE").as_deref() == Ok("1") {
@@ -599,6 +690,62 @@ fabricate a weak nil-returning stub.",
     ))
 }
 
+/// Emit freestanding C trap definitions for unresolved symbols.
+///
+/// A missing runtime function must never answer 0/nil silently (decision of
+/// 2026-12-04): each weak stub records its exact symbol name and halts via
+/// `rt_panic` (when defined in the link set), `serial_puts` (when defined in
+/// the link set), and `__builtin_trap()` + an infinite halt loop.
+pub(crate) fn freestanding_unresolved_stub_source(
+    unresolved: &[String],
+    defined: &std::collections::HashSet<String>,
+) -> String {
+    if unresolved.is_empty() {
+        return String::new();
+    }
+    let has_rt_panic = defined.contains("rt_panic");
+    let has_serial_puts = !has_rt_panic && defined.contains("serial_puts");
+    let mut code = String::new();
+    code.push_str("volatile const char *__simple_freestanding_missing_symbol = 0;\n");
+    if has_rt_panic {
+        code.push_str("extern void rt_panic(const char *msg, __stub_i64 len);\n");
+    } else if has_serial_puts {
+        code.push_str("extern void serial_puts(const char *msg);\n");
+    }
+    code.push_str(
+        "static __attribute__((noreturn, cold, noinline)) void __simple_freestanding_missing_trap(\n\
+         \x20   const char *msg,\n\
+         \x20   __stub_i64 msg_len,\n\
+         \x20   const char *name\n\
+         ) {\n\
+         \x20   (void)msg;\n\
+         \x20   (void)msg_len;\n\
+         \x20   __simple_freestanding_missing_symbol = name;\n",
+    );
+    if has_rt_panic {
+        code.push_str("    rt_panic(msg, msg_len);\n");
+    } else if has_serial_puts {
+        code.push_str("    serial_puts(\"[PANIC] \");\n    serial_puts(msg);\n    serial_puts(\"\\n\");\n");
+    }
+    code.push_str("    __builtin_trap();\n    for (;;) {}\n}\n\n");
+    for (i, sym) in unresolved.iter().enumerate() {
+        let wrapper = format!("__stub_fs_{}", i);
+        let msg = format!("freestanding target has no {sym}");
+        let msg_len = msg.len();
+        code.push_str(&format!(
+            "__attribute__((weak)) __stub_i64 {wrap}(void) __asm__(\"{sym}\");\n\
+             __attribute__((weak)) __stub_i64 {wrap}(void) {{\n\
+             \x20   __simple_freestanding_missing_trap(\"{msg}\", {msg_len}, \"{sym}\");\n\
+             }}\n\n",
+            wrap = wrapper,
+            sym = sym,
+            msg = msg,
+            msg_len = msg_len
+        ));
+    }
+    code
+}
+
 /// Generate a legacy stub object file for a FREESTANDING (cross) target.
 ///
 /// Unlike `generate_stub_object`, this does not emit asm using host instructions
@@ -776,7 +923,9 @@ pub(crate) fn generate_stub_object_freestanding(
     }
 
     let stub_c = temp_dir.join("_stubs_freestanding.c");
-    let mut code = String::from("/* Auto-generated freestanding stubs — weak definitions return 0 */\n");
+    let mut code = String::from(
+        "/* Auto-generated freestanding stubs — weak trap definitions stop and name the missing function */\n",
+    );
     code.push_str("typedef long long __stub_i64;\n\n");
     if compat_symbols.contains("str.repeat") {
         code.push_str(
@@ -918,19 +1067,9 @@ pub(crate) fn generate_stub_object_freestanding(
     }
     if matches!(unresolved_mode, FreestandingUnresolvedMode::EmitStubs) {
         // Guard at the fabrication site: report every symbol about to get a
-        // weak nil-returning body, and fail on any that is not baselined debt.
+        // weak trap body, and fail on any that is not baselined debt.
         check_fabricated_stub_ratchet(project_root, output, &unresolved)?;
-        for (i, sym) in unresolved.iter().enumerate() {
-            // Sanitize C identifier for the wrapper name; keep the external symbol
-            // name exact via an __asm__ label so the linker sees the mangled form.
-            let wrapper = format!("__stub_fs_{}", i);
-            code.push_str(&format!(
-                "__attribute__((weak)) __stub_i64 {wrap}(void) __asm__(\"{sym}\");\n\
-                 __attribute__((weak)) __stub_i64 {wrap}(void) {{ return 0; }}\n\n",
-                wrap = wrapper,
-                sym = sym
-            ));
-        }
+        code.push_str(&freestanding_unresolved_stub_source(&unresolved, &defined));
     }
 
     std::fs::write(&stub_c, &code).map_err(|e| format!("write freestanding stubs: {e}"))?;
@@ -1296,60 +1435,117 @@ or set {}=1 to bypass at your own risk.",
             simple_symbols.insert(mangled.clone());
         }
     }
-    // A bare trait-method name (`implementation_identity`) reaches the link when
-    // a method call on an erased/trait receiver was lowered by NAME. No object
-    // defines a bare method symbol, so unless a real definition is aliasable the
-    // fabricated body would return nil for every call. Treat it like any other
-    // internal Simple symbol with no implementation: refuse by default.
-    // doc/08_tracking/bug/trait_receiver_cross_unit_bare_call_stubbed_2026-10-20.md
-    let is_unresolved_trait_method = |sym: &str| {
-        let bare = if target.os == TargetOS::MacOS { sym.strip_prefix('_').unwrap_or(sym) } else { sym };
-        imports.trait_method_names.contains(bare) && resolve_defined_suffix_alias(sym, &defined).is_none()
+    let is_legacy_rt_trampoline = |sym: &str| {
+        let bare = sym.strip_prefix('_').unwrap_or(sym);
+        let rt_sym = format!("_rt_{}", bare);
+        matches!(
+            bare,
+            "array_len"
+                | "array_new"
+                | "array_get"
+                | "array_set"
+                | "array_append"
+                | "array_push"
+                | "array_pop"
+                | "array_slice"
+                | "array_contains"
+                | "string_new"
+                | "string_len"
+                | "string_concat"
+                | "string_eq"
+                | "string_slice"
+                | "string_char_at"
+                | "string_data"
+                | "string_split"
+                | "string_replace"
+                | "string_find"
+                | "string_rfind"
+                | "alloc"
+                | "free"
+                | "print_str"
+                | "println_str"
+                | "print_value"
+                | "println_value"
+        ) && defined.contains(&rt_sym)
     };
-    let internal_missing: Vec<String> = needs_stub
+    let has_real_trampoline_target = |sym: &str| {
+        if cfg!(target_os = "macos") && sym.starts_with("___builtin_") {
+            return true;
+        }
+        let resolved_alias = if target.os == TargetOS::Windows {
+            resolve_windows_compat_alias(sym, &defined)
+        } else {
+            resolve_defined_suffix_alias(sym, &defined)
+        };
+        resolved_alias.is_some() || is_legacy_rt_trampoline(sym)
+    };
+    // FAIL CLOSED on every symbol that has no real definition or trampoline
+    // target and would otherwise be fabricated into `asm_ret_nil` (returning
+    // the tagged-nil sentinel 3). This catches both declared-but-unimplemented
+    // symbols (externs, bare trait methods) AND calls to names that no module
+    // defines or declares (e.g. missing exports or wrong-module imports).
+    // Under bootstrap/stub-missing-runtime lanes, genuinely missing `rt_*`
+    // runtime helpers stay exempt so incomplete bootstrap runtimes can still
+    // link, while undefined non-runtime user symbols still fail closed.
+    let fabricated_missing: Vec<String> = needs_stub
         .iter()
-        .filter(|sym| simple_symbols.contains(*sym) || is_unresolved_trait_method(sym))
+        .filter(|sym| plat_config.is_valid_asm_label(sym))
+        .filter(|sym| !has_real_trampoline_target(sym))
+        .filter(|sym| !(stub_missing_runtime && is_runtime_owned_symbol(sym)))
         .cloned()
         .collect();
 
-    let is_bootstrap = std::env::var("SIMPLE_BOOTSTRAP").as_deref() == Ok("1");
     let strict_no_stub_fallback = require_real_providers
         || std::env::var("SIMPLE_NO_STUB_FALLBACK").as_deref() == Ok("1");
     let is_freestanding = effective_target().os == simple_common::target::TargetOS::None;
-    if !is_bootstrap && !strict_no_stub_fallback && !is_freestanding && !internal_missing.is_empty() {
-        // FAIL CLOSED. These are Simple-level symbols (including `extern fn`
-        // declarations) with no implementation anywhere in the linked object
-        // set, the runtime libraries, or the system libraries. This hosted path
-        // fabricates ASSEMBLY (`_stubs.s`), not C: `asm_helpers::asm_ret_nil`
-        // emits `movq $3, %rax; retq` on x86_64 -- the TAGGED-NIL sentinel 3,
-        // not 0. Fabricating that body produced a binary that ran and printed
-        // garbage with exit 0 — a silent wrong answer, not a build. The
-        // freestanding path guards this with `check_fabricated_stub_ratchet`;
-        // this hosted path only ever warned, so the ratchet never saw these
-        // symbols. Escape hatch mirrors the freestanding one.
+    if !strict_no_stub_fallback && !is_freestanding && !fabricated_missing.is_empty() {
+        // FAIL CLOSED. These are unresolved symbols (including `extern fn`
+        // declarations, bare trait-method names, and calls to undefined names
+        // that no module defines) with no implementation anywhere in the linked
+        // object set, the runtime libraries, or the system libraries. This
+        // hosted path fabricates ASSEMBLY (`_stubs.s`), not C:
+        // `asm_helpers::asm_ret_nil` emits `movq $3, %rax; retq` on x86_64 --
+        // the TAGGED-NIL sentinel 3, not 0. Fabricating that body produced a
+        // binary that ran and printed garbage with exit 0 -- a silent wrong
+        // answer, not a build. Escape hatch mirrors the freestanding one.
         let allow = std::env::var("SIMPLE_ALLOW_INTERNAL_STUBS").as_deref() == Ok("1");
-        let preview = internal_missing.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
-        let ellipsis = if internal_missing.len() > 12 { " ..." } else { "" };
+        let preview = fabricated_missing.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+        let ellipsis = if fabricated_missing.len() > 12 { " ..." } else { "" };
         if allow {
             eprintln!(
-                "Warning: {} internal Simple symbol(s) will be stubbed: {}{}",
-                internal_missing.len(),
+                "Warning: {} unresolved symbol(s) will be stubbed: {}{}",
+                fabricated_missing.len(),
                 preview,
                 ellipsis
             );
         } else {
-            return Err(format!(
-                "{} internal Simple symbol(s) have no implementation and would be \
-fabricated as weak stubs returning the tagged-nil sentinel 3: {}{}\n\
-  An `extern fn` (or other Simple declaration) with no definition in any linked \
+            let mut declared_note = String::new();
+            let has_declared_or_trait = fabricated_missing.iter().any(|sym| {
+                let bare = if target.os == TargetOS::MacOS {
+                    sym.strip_prefix('_').unwrap_or(sym)
+                } else {
+                    sym
+                };
+                simple_symbols.contains(sym) || imports.trait_method_names.contains(bare)
+            });
+            if has_declared_or_trait {
+                declared_note.push_str(
+                    " An `extern fn` (or other Simple declaration) with no definition in any linked \
 object, runtime library, or system library cannot be linked into a correct \
 binary. A bare trait-method name means a method call on an untyped or \
-trait-typed receiver was lowered by name with no implementation in the link. \
-Implement the symbol, or set SIMPLE_ALLOW_INTERNAL_STUBS=1 to restore \
-the old fabricating behaviour.",
-                internal_missing.len(),
+trait-typed receiver was lowered by name with no implementation in the link.",
+                );
+            }
+            return Err(format!(
+                "{} unresolved symbol(s) have no implementation and would be \
+fabricated as weak stubs returning the tagged-nil sentinel 3: {}{}\n\
+  No linked object, runtime library, or system library defines these symbol(s).{}\n\
+  Fix the missing definition/export/import, or set SIMPLE_ALLOW_INTERNAL_STUBS=1 \
+to restore the old fabricating behaviour.",
+                fabricated_missing.len(),
                 preview,
-                ellipsis
+                ellipsis,
+                declared_note
             ));
         }
     }
@@ -1662,38 +1858,9 @@ the old fabricating behaviour.",
                 continue;
             }
 
-            let bare = sym.strip_prefix('_').unwrap_or(sym.as_str());
-            let rt_sym = format!("_rt_{}", bare);
-            if matches!(
-                bare,
-                "array_len"
-                    | "array_new"
-                    | "array_get"
-                    | "array_set"
-                    | "array_append"
-                    | "array_push"
-                    | "array_pop"
-                    | "array_slice"
-                    | "array_contains"
-                    | "string_new"
-                    | "string_len"
-                    | "string_concat"
-                    | "string_eq"
-                    | "string_slice"
-                    | "string_char_at"
-                    | "string_data"
-                    | "string_split"
-                    | "string_replace"
-                    | "string_find"
-                    | "string_rfind"
-                    | "alloc"
-                    | "free"
-                    | "print_str"
-                    | "println_str"
-                    | "print_value"
-                    | "println_value"
-            ) && defined.contains(&rt_sym)
-            {
+            if is_legacy_rt_trampoline(sym) {
+                let bare = sym.strip_prefix('_').unwrap_or(sym.as_str());
+                let rt_sym = format!("_rt_{}", bare);
                 asm_code.push_str(&plat_config.generate_builtin_trampoline_asm(sym, jmp_prefix, &rt_sym));
                 continue;
             }
@@ -1998,6 +2165,13 @@ mod coff_gc_parity_tests {
     fn typed_float_option_reader_is_never_weak_stubbed() {
         assert!(is_unstubbable_core_runtime_symbol("rt_option_float_bits"));
         assert!(is_unstubbable_core_runtime_symbol("rt_enum_payload"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_mut_param_take"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_snapshot_symlink_create_nofollow_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("_rt_process_validate_byte_endpoint_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_sosix_directory_pair_check_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_windows_private_publish_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_linux_group_parent_release_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_file_mode"));
         assert!(!is_unstubbable_core_runtime_symbol("rt_array_filter"));
     }
 
@@ -2402,6 +2576,16 @@ mod tests {
     }
 
     #[test]
+    fn fabricated_release_functions_are_reported_by_name() {
+        let quiet = ["rt_cuda_mem_free".to_string(), "rt_known".to_string()];
+        assert_eq!(fabricated_release_report("kernel.elf", &quiet), None);
+        let leaky = ["rt_known".to_string(), "rt_free".to_string(), "rt_enum_release_fresh".to_string()];
+        let msg = fabricated_release_report("kernel.elf", &leaky).expect("release stubs must be reported");
+        assert!(msg.contains("E-FABRICATED-RELEASE") && msg.contains("rt_free, rt_enum_release_fresh"), "{msg}");
+        assert!(!msg.contains("rt_known"), "{msg}");
+    }
+
+    #[test]
     fn entry_key_is_the_output_basename() {
         assert_eq!(
             fabricated_stub_entry_key(Path::new("/a/b/simple_wm_kernel.elf")),
@@ -2434,15 +2618,148 @@ mod tests {
         let with_new = ["rt_known".to_string(), "rt_probe_new_symbol".to_string()];
         let fired = check_fabricated_stub_ratchet(&dir, Path::new("kernel.elf"), &with_new);
 
+        // Strict accepts a baselined release function, rejects a new one, and
+        // does not stop the baseline from being written.
+        std::fs::write(&baseline, "kernel.elf rt_string_builder_free\n").unwrap();
+        std::env::set_var("SIMPLE_STRICT_FABRICATED_STUB_RATCHET", "1");
+        let old_release = ["rt_string_builder_free".to_string()];
+        let strict_known = check_fabricated_stub_ratchet(&dir, Path::new("kernel.elf"), &old_release);
+        let new_release = ["rt_string_builder_free".to_string(), "rt_rc_release".to_string()];
+        let strict_new = check_fabricated_stub_ratchet(&dir, Path::new("kernel.elf"), &new_release);
+        let strict_unbaselined = check_fabricated_stub_ratchet(&dir, Path::new("other.elf"), &old_release);
+        std::env::set_var("SIMPLE_FABRICATED_STUB_BASELINE_WRITE", "1");
+        let strict_write = check_fabricated_stub_ratchet(&dir, Path::new("kernel.elf"), &new_release);
+        let written = std::fs::read_to_string(&baseline).unwrap();
+        std::env::remove_var("SIMPLE_FABRICATED_STUB_BASELINE_WRITE");
+        std::env::remove_var("SIMPLE_STRICT_FABRICATED_STUB_RATCHET");
+
         std::env::remove_var("SIMPLE_FABRICATED_STUB_BASELINE");
         let _ = std::fs::remove_dir_all(&dir);
 
+        assert!(strict_known.is_ok(), "strict must accept a baselined release: {strict_known:?}");
+        assert!(strict_new.expect_err("strict must reject a new release").contains("rt_rc_release"));
+        assert!(strict_unbaselined.is_err(), "strict must reject an unbaselined entry");
+        assert!(strict_write.is_ok() && written.contains("kernel.elf rt_rc_release"), "{strict_write:?} {written}");
         assert!(ok.is_ok(), "known-only fabricated set must pass: {ok:?}");
         let err = fired.expect_err("a NEW fabricated symbol on a baselined entry must fail the link");
         assert!(
             err.contains("rt_probe_new_symbol"),
             "ratchet error must name the new symbol: {err}"
         );
+    }
+
+    #[test]
+    fn freestanding_unresolved_stubs_trap_and_name_missing_symbol() {
+        let syms = vec!["rt_missing_alpha".to_string(), "rt_missing_beta".to_string()];
+
+        // Bare link set (no rt_panic, no serial_puts): records symbol name and traps; never returns 0.
+        let bare = freestanding_unresolved_stub_source(&syms, &HashSet::new());
+        assert!(!bare.contains("return 0;"), "must never fabricate a 0-returning stub:\n{bare}");
+        assert!(bare.contains("__builtin_trap();"), "{bare}");
+        assert!(bare.contains("freestanding target has no rt_missing_alpha"), "{bare}");
+        assert!(bare.contains("freestanding target has no rt_missing_beta"), "{bare}");
+        assert!(bare.contains("__asm__(\"rt_missing_alpha\")"), "{bare}");
+        assert!(bare.contains("__asm__(\"rt_missing_beta\")"), "{bare}");
+        assert!(!bare.contains("rt_panic("), "{bare}");
+        assert!(!bare.contains("serial_puts("), "{bare}");
+
+        // Link set defining rt_panic: routes through rt_panic(msg, msg_len) before trap.
+        let with_panic = freestanding_unresolved_stub_source(&syms, &HashSet::from(["rt_panic".to_string()]));
+        assert!(with_panic.contains("extern void rt_panic(const char *msg, __stub_i64 len);"), "{with_panic}");
+        assert!(with_panic.contains("rt_panic(msg, msg_len);"), "{with_panic}");
+        assert!(!with_panic.contains("return 0;"), "{with_panic}");
+
+        // Link set defining serial_puts (without rt_panic): prints message via serial_puts before trap.
+        let with_serial = freestanding_unresolved_stub_source(&syms, &HashSet::from(["serial_puts".to_string()]));
+        assert!(with_serial.contains("extern void serial_puts(const char *msg);"), "{with_serial}");
+        assert!(with_serial.contains("serial_puts(\"[PANIC] \");"), "{with_serial}");
+        assert!(!with_serial.contains("return 0;"), "{with_serial}");
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use std::process::Command;
+
+            let dir = tempfile::tempdir().unwrap();
+            // 1. Bare trap probe: calling the missing symbol terminates via trap, never exit 0.
+            let stub_c = dir.path().join("stub_bare.c");
+            let stub_o = dir.path().join("stub_bare.o");
+            let main_c = dir.path().join("main_bare.c");
+            let bin_bare = dir.path().join("probe_bare");
+            std::fs::write(
+                &stub_c,
+                format!("typedef long long __stub_i64;\n{bare}"),
+            )
+            .unwrap();
+            let c1 = Command::new("cc")
+                .args(["-c", "-ffreestanding", "-nostdlib", "-fno-pie", "-ffunction-sections", "-fdata-sections"])
+                .arg(&stub_c)
+                .arg("-o")
+                .arg(&stub_o)
+                .output()
+                .unwrap();
+            assert!(c1.status.success(), "{}", String::from_utf8_lossy(&c1.stderr));
+            std::fs::write(
+                &main_c,
+                "extern long long rt_missing_alpha(void);\nint main(void) { return (int)rt_missing_alpha(); }\n",
+            )
+            .unwrap();
+            let l1 = Command::new("cc")
+                .arg("-no-pie")
+                .arg(&main_c)
+                .arg(&stub_o)
+                .arg("-o")
+                .arg(&bin_bare)
+                .output()
+                .unwrap();
+            assert!(l1.status.success(), "{}", String::from_utf8_lossy(&l1.stderr));
+            let run1 = Command::new(&bin_bare).output().unwrap();
+            assert!(
+                !run1.status.success(),
+                "calling a freestanding missing-function stub must stop the program, not return 0"
+            );
+
+            // 2. rt_panic probe: calling the missing symbol passes its exact name to rt_panic.
+            let stub_p_c = dir.path().join("stub_panic.c");
+            let stub_p_o = dir.path().join("stub_panic.o");
+            let main_p_c = dir.path().join("main_panic.c");
+            let bin_panic = dir.path().join("probe_panic");
+            std::fs::write(
+                &stub_p_c,
+                format!("typedef long long __stub_i64;\n{with_panic}"),
+            )
+            .unwrap();
+            let c2 = Command::new("cc")
+                .args(["-c", "-ffreestanding", "-nostdlib", "-fno-pie", "-ffunction-sections", "-fdata-sections"])
+                .arg(&stub_p_c)
+                .arg("-o")
+                .arg(&stub_p_o)
+                .output()
+                .unwrap();
+            assert!(c2.status.success(), "{}", String::from_utf8_lossy(&c2.stderr));
+            std::fs::write(
+                &main_p_c,
+                "#include <stdio.h>\n#include <stdlib.h>\n\
+                 extern long long rt_missing_alpha(void);\n\
+                 void rt_panic(const char *msg, long long len) { fwrite(msg, 1, (size_t)len, stderr); fputc('\\n', stderr); fflush(stderr); exit(77); }\n\
+                 int main(void) { return (int)rt_missing_alpha(); }\n",
+            )
+            .unwrap();
+            let l2 = Command::new("cc")
+                .arg("-no-pie")
+                .arg(&main_p_c)
+                .arg(&stub_p_o)
+                .arg("-o")
+                .arg(&bin_panic)
+                .output()
+                .unwrap();
+            assert!(l2.status.success(), "{}", String::from_utf8_lossy(&l2.stderr));
+            let run2 = Command::new(&bin_panic).output().unwrap();
+            assert_eq!(run2.status.code(), Some(77));
+            assert_eq!(
+                String::from_utf8_lossy(&run2.stderr).trim(),
+                "freestanding target has no rt_missing_alpha"
+            );
+        }
     }
 
     #[test]
@@ -2497,6 +2814,27 @@ mod tests {
         .collect();
         let _ = std::fs::remove_dir_all(&sdk);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn optional_weak_hook_symbols_match_macos_weak_runtime_hooks() {
+        for sym in [
+            "worker_loop_entry",
+            "_worker_loop_entry",
+            "simple_note_user_threads_started",
+            "_simple_note_user_threads_started",
+            "spl_immortal_registry_freeze_for_fork_child_v1",
+            "_spl_immortal_registry_freeze_for_fork_child_v1",
+            "rt_heap_set_external_ptr_checker",
+            "_rt_heap_set_external_ptr_checker",
+        ] {
+            assert!(
+                is_optional_weak_hook_symbol(sym),
+                "optional weak runtime hook {sym} must be exempted from nil-stub fabrication"
+            );
+        }
+        assert!(!is_optional_weak_hook_symbol("user_missing_symbol"));
+        assert!(!is_optional_weak_hook_symbol("_user_missing_symbol"));
     }
 
     #[cfg(target_os = "macos")]

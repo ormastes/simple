@@ -56,6 +56,68 @@ simpleos_qemu_firmware_file() {
     return 1
 }
 
+simpleos_qemu_ovmf_descriptor_field() {
+    # Read "executable" or "nvram-template" filename from a QEMU firmware
+    # descriptor JSON (e.g. 60-edk2-x86_64.json) without requiring jq/python.
+    _sqd_json="$1"
+    _sqd_key="$2"
+    [ -f "$_sqd_json" ] || return 1
+    _sqd_val="$(awk -v key="\"$_sqd_key\"" '
+        $0 ~ key {
+            inside=1
+            rest=$0
+            sub(".*" key, "", rest)
+            if (rest ~ /"filename"[[:space:]]*:/) {
+                sub(/.*"filename"[[:space:]]*:[[:space:]]*"/, "", rest)
+                sub(/".*/, "", rest)
+                print rest
+                exit
+            }
+            next
+        }
+        inside && /"filename"[[:space:]]*:/ {
+            line=$0
+            sub(/.*"filename"[[:space:]]*:[[:space:]]*"/, "", line)
+            sub(/".*/, "", line)
+            print line
+            exit
+        }
+        inside && /}/ { inside=0 }
+    ' "$_sqd_json" 2>/dev/null)"
+    [ -n "$_sqd_val" ] && [ -f "$_sqd_val" ] || return 1
+    simpleos_qemu_host_path "$_sqd_val"
+}
+
+simpleos_qemu_resolve_x86_64_ovmf() {
+    # Usage: simpleos_qemu_resolve_x86_64_ovmf <qemu-bin> <code|vars>
+    # Searches QEMU-adjacent edk2 images, then ~/.local/share/qemu/firmware/
+    # 60-edk2-x86_64.json, then ~/.local/share/qemu/edk2-{x86_64-code,i386-vars}.fd.
+    _sqr_bin="$1"
+    _sqr_kind="$2"
+    case "$_sqr_kind" in
+        code) _sqr_file="edk2-x86_64-code.fd"; _sqr_key="executable" ;;
+        vars) _sqr_file="edk2-i386-vars.fd";   _sqr_key="nvram-template" ;;
+        *) return 1 ;;
+    esac
+    if _sqr_found="$(simpleos_qemu_firmware_file "$_sqr_bin" "$_sqr_file")"; then
+        printf '%s\n' "$_sqr_found"
+        return 0
+    fi
+    if [ -n "${HOME:-}" ]; then
+        _sqr_json="$HOME/.local/share/qemu/firmware/60-edk2-x86_64.json"
+        if _sqr_found="$(simpleos_qemu_ovmf_descriptor_field "$_sqr_json" "$_sqr_key")"; then
+            printf '%s\n' "$_sqr_found"
+            return 0
+        fi
+        _sqr_direct="$HOME/.local/share/qemu/$_sqr_file"
+        if [ -f "$_sqr_direct" ]; then
+            simpleos_qemu_host_path "$_sqr_direct"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 simpleos_qemu_x86_64_cpu() {
     case "$1" in
         hvf|kvm) echo host ;;
@@ -214,6 +276,15 @@ simpleos_qemu_host_selftest() {
     # Fixture 4: an unknown binary is not found.
     _st_got="$(simpleos_qemu_firmware_file "$_st_root/none/qemu-fake" edk2-x86_64-code.fd || echo MISSING)"
     _st_check absent-binary "$_st_got" MISSING
+    # Fixture 4b: descriptor JSON reader resolves executable and nvram-template.
+    mkdir -p "$_st_root/desc"
+    : > "$_st_root/desc/code.fd"
+    : > "$_st_root/desc/vars.fd"
+    printf '{\n  "mapping": {\n    "executable": { "filename": "%s/desc/code.fd" },\n    "nvram-template": { "filename": "%s/desc/vars.fd" }\n  }\n}\n' "$_st_root" "$_st_root" > "$_st_root/desc/60.json"
+    _st_got="$(simpleos_qemu_ovmf_descriptor_field "$_st_root/desc/60.json" executable || echo MISSING)"
+    _st_check descriptor-code "$_st_got" "$(simpleos_qemu_host_path "$_st_root/desc/code.fd")"
+    _st_got="$(simpleos_qemu_ovmf_descriptor_field "$_st_root/desc/60.json" nvram-template || echo MISSING)"
+    _st_check descriptor-vars "$_st_got" "$(simpleos_qemu_host_path "$_st_root/desc/vars.fd")"
     # Fixture 5: a binary that does not list whpx never selects it.
     _st_whpx whpx-not-listed "$_st_root/win/qemu-fake" unusable
     # Fixture 6: whpx listed but the machine exits at once (feature off).

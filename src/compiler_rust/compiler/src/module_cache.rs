@@ -55,6 +55,11 @@ pub const PARSED_SOURCE_CACHE_COMPILE_MAX_DEFAULT: usize = 24;
 /// Retention limit for `PROBE_SOURCE_CACHE`; `SIMPLE_PROBE_SOURCE_CACHE_MAX`
 /// overrides, `0` means unbounded.
 pub const PROBE_SOURCE_CACHE_MAX_DEFAULT: usize = 4096;
+/// Retention limit for `PROBE_SOURCE_CACHE` on persistent native-compile
+/// worker threads. `SIMPLE_PROBE_SOURCE_CACHE_MAX` overrides when set; kept
+/// small because up to `N_threads` workers stay live across the whole build
+/// and each entry retains a whole source file string (`Arc<String>`).
+pub const PROBE_SOURCE_CACHE_COMPILE_MAX_DEFAULT: usize = 64;
 /// Retention limit for `PATH_KEY_CACHE`; `SIMPLE_PATH_KEY_CACHE_MAX`
 /// overrides, `0` means unbounded.
 pub const PATH_KEY_CACHE_MAX_DEFAULT: usize = 16384;
@@ -76,6 +81,16 @@ pub fn parsed_source_cache_compile_max() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         limit_from_env("SIMPLE_PARSED_SOURCE_CACHE_MAX", PARSED_SOURCE_CACHE_COMPILE_MAX_DEFAULT)
+    })
+}
+
+/// Limit a native-compile worker should set on its thread-local
+/// `PROBE_SOURCE_CACHE`: the env override when present, else the modest
+/// compile-phase default.
+pub fn probe_source_cache_compile_max() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        limit_from_env("SIMPLE_PROBE_SOURCE_CACHE_MAX", PROBE_SOURCE_CACHE_COMPILE_MAX_DEFAULT)
     })
 }
 
@@ -634,6 +649,7 @@ pub fn clear_module_cache() {
     MODULE_ENV_BY_OWNER.with(|cache| cache.borrow_mut().clear());
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cache| cache.borrow_mut().clear());
     FUNCTION_MODULE_OWNER.with(|cache| cache.borrow_mut().clear());
+    crate::interpreter::interpreter_call::aop_runtime::clear_advice();
     crate::interpreter::interpreter_call::clear_plain_method_self_writes();
     FUNCTION_OVERLOADS.with(|cache| cache.borrow_mut().clear());
     crate::interpreter::clear_overload_table_tracking();
@@ -2075,6 +2091,22 @@ fn flattened_owner_of(class_def: &ClassDef) -> Option<Arc<str>> {
         })
 }
 
+/// Module that declares `class_def`, for the names its field defaults use.
+/// `None` for a type declared inside a block: its defaults may name locals of
+/// that block. The entry's types are known by declaration, not by allocation:
+/// they are registered more than once.
+pub fn class_declaring_module(class_def: &ClassDef) -> Option<Arc<str>> {
+    flattened_owner_of(class_def).or_else(|| {
+        FLATTEN_OWNER_CLASSES.with(|t| {
+            t.borrow()
+                .get(ENTRY_OWNER)?
+                .get(crate::interpreter::flatten_owner_source_name(&class_def.name))
+                .is_some_and(|entry| entry.span == class_def.span)
+                .then(|| Arc::from(ENTRY_OWNER))
+        })
+    })
+}
+
 /// Record a class declared by the entry/root script under [`ENTRY_OWNER`],
 /// so a bare name used from the entry resolves to the entry's own definition
 /// even when an imported module declares the same name. In the flattened
@@ -2304,11 +2336,14 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Arm the owner-qualified class probes and record the unit's whole-module
-/// import namespaces (`(importer, local, source_owner)`).
-pub(crate) fn enable_owner_qualified_classes<'a>(namespaces: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
+/// Arm the owner-qualified class probes.
+pub(crate) fn enable_owner_qualified_classes() {
     OWNER_QUALIFIED_CLASSES.with(|flag| flag.set(true));
     note_renamed_class();
+}
+
+/// Record the unit's whole-module imports (`(importer, local, source_owner)`).
+pub(crate) fn record_module_namespaces<'a>(namespaces: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
     FLATTEN_MODULE_NAMESPACES.with(|table| {
         let mut table = table.borrow_mut();
         for (importer, local, source) in namespaces {
@@ -2316,6 +2351,12 @@ pub(crate) fn enable_owner_qualified_classes<'a>(namespaces: impl IntoIterator<I
             table.entry(Arc::<str>::from(importer)).or_default().insert(local.to_string(), Arc::<str>::from(source));
         }
     });
+}
+
+/// The module that `namespace` names in the executing module (`use m`,
+/// `use m as namespace`).
+pub(crate) fn module_namespace_source(namespace: &str) -> Option<Arc<str>> {
+    FLATTEN_MODULE_NAMESPACES.with(|table| table.borrow().get(&current_owner())?.get(namespace).cloned())
 }
 
 /// Whether any flattened unit renamed a class for a same-name collision (the
@@ -2454,8 +2495,7 @@ pub fn owner_qualified_namespace_class_symbol(namespace: &str, name: &str) -> Op
     if !OWNER_QUALIFIED_CLASSES.with(|flag| flag.get()) {
         return None;
     }
-    let owner = current_owner();
-    let source = FLATTEN_MODULE_NAMESPACES.with(|table| table.borrow().get(&owner)?.get(namespace).cloned())?;
+    let source = module_namespace_source(namespace)?;
     let def = FLATTEN_OWNER_CLASSES.with(|t| t.borrow().get(&source).and_then(|m| m.get(name).cloned()))?;
     owner_qualified_symbol(&def, name)
 }

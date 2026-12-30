@@ -1,7 +1,9 @@
 # Native Dict with a tuple key holding a struct compares the struct by ADDRESS
 
 - **Date:** 2026-11-16
-- **Status:** OPEN (pre-existing; recorded, not fixed, by `work/native-struct-keyed-dict-generic-20261115`)
+- **Status:** FIX IMPLEMENTED, NATIVE VERIFICATION PENDING (2026-12-24): such a key is refused at compile time
+  (`E-MIR-STRUCT-DICT-KEY`, `tuple_dict_key_v1.spl`), and the two live sites below no longer use one. `TraitSolver`
+  keeps its answers and its open proofs under the id of the trait and compares the types with `hir_types_equal`.
 - **Severity:** P2 (silent miss; live in the compiler's trait solver cache)
 - **Lanes:** native cranelift + llvm (pure-Simple Stage 2). Seed interpreter is correct.
 

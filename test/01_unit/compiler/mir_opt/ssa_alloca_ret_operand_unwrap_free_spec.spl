@@ -38,7 +38,7 @@
 # back, and it failed before the fix and passes after.
 #
 # Vacuity: the source read must be non-trivial (> 2000 bytes) and all three
-# `case Ret(value):` arms must be FOUND, or the example FAILS. "No `.unwrap()`
+# `case MirTerminator.Ret(value):` arms must be FOUND, or the example FAILS. "No `.unwrap()`
 # in a file we could not read" is not a pass.
 
 use std.spec.step
@@ -75,7 +75,7 @@ fn loop_carried_value_return() -> [MirBlock]:
             id: BlockId.new(0), label: "bb0",
             instructions: [
                 MirInst(kind: MirInstKind.Call(Some(local(13)), cop(0), [cop(0)]), span: nil),
-                MirInst(kind: MirInstKind.Copy(local(14), cop(13)), span: nil)
+                MirInst(kind: MirInstKind.Copy(local(14), local(13)), span: nil)
             ],
             terminator: MirTerminator.Goto(BlockId.new(1))
         ),
@@ -90,7 +90,7 @@ fn loop_carried_value_return() -> [MirBlock]:
             id: BlockId.new(2), label: "bb2",
             instructions: [
                 MirInst(kind: MirInstKind.Call(Some(local(25)), cop(0), [cop(14)]), span: nil),
-                MirInst(kind: MirInstKind.Copy(local(14), cop(25)), span: nil)
+                MirInst(kind: MirInstKind.Copy(local(14), local(25)), span: nil)
             ],
             terminator: MirTerminator.Goto(BlockId.new(1))
         ),
@@ -136,12 +136,12 @@ fn duplicate_def_count(blocks: [MirBlock]) -> i64:
 
 fn ret_arm_count(source: text) -> i64:
     var n = 0
-    for piece in source.split("case Ret(value):"):
+    for piece in source.split("case MirTerminator.Ret(value):"):
         n = n + 1
     n - 1
 
 fn ret_arm_unwrap_count(source: text) -> i64:
-    # An arm's body is whatever follows its `case Ret(value):` header up to the
+    # An arm's body is whatever follows its `case MirTerminator.Ret(value):` header up to the
     # next `case ` at the same nesting, which is close enough for a fence: the
     # spelling under test is `value.unwrap()`, and it appears nowhere else.
     var n = 0
@@ -161,16 +161,11 @@ describe "SSA alloca slotting reads the Ret operand without .unwrap()":
         assert_true(source.len() > 2000)
         val arms = ret_arm_count(source)
         assert_true(arms >= 3)
-        # Known limit, stated rather than papered over: this counts
-        # `value.unwrap()` over the WHOLE file, so removing one phi-path read
-        # and re-adding one on the alloca path would slip through. It is a
-        # ratchet on the population, not a per-arm fence.
         # RED before the fix: three `value.unwrap()` reads on the alloca path
         # (the admission gate, the cross-block-live use scan, and the terminator
-        # rewrite). The two remaining ones live on the phi FALLBACK path
-        # (ssa_rewrite_term / ssa_replace_term_operands_for_local), which the
-        # bootstrap LLVM lane never takes; they are named in the bug record.
-        assert_true(ret_arm_unwrap_count(source) <= 2)
+        # rewrite). The phi fallback path has since dropped its two as well, so
+        # none may come back anywhere in the file.
+        assert_equal(ret_arm_unwrap_count(source), 0)
 
     it "admits a loop-carried multi-def local in a value-returning function":
         # @req REQ-SSPEC-UNIT

@@ -1,0 +1,41 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, driver, tldr
+#
+# Prevention spec for summary_misses_callback_split_or_triple_quoted_call_2026-12-24:
+# - Negative controls: ordinary docstrings without `|>`, bare param returned as
+#   a value (`f`), field access (`f.x`), and normal typed `-> i64:` headers stay
+#   stub-eligible without false `calls-bare-param` fallbacks.
+# - Wire format bump (`tldr-summary-v1.11`, `TLDRP1_VERSION_V1 == 5`) forces
+#   cached v1.10 summaries that missed these forms to regenerate automatically.
+
+use std.spec.{describe, it, expect}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1, tldr_summary_produce_v1, TLDRP1_VERSION_V1}
+use compiler.driver.cache.module_surface_skeleton_v1.{module_surface_skeleton_v1}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_tldr_stub_source_with_reason_v1}
+
+fn summary_has_bare_call(source: text) -> bool:
+    for row in tldr_summary_entries_v1("app.lib", source):
+        if row.starts_with("fallback|") and row.contains("calls-bare-param"):
+            return true
+    false
+
+describe "summary callback split/triple-quoted/tab forms (prevention)":
+    it "does not false-positive on docstrings without |> or bare value returns":
+        val doc_only = "pub fn id(value) -> i64:\n    \"\"\"Plain docstring.\"\"\"\n    0\n"
+        val bare_ret = "pub fn id(f) -> i64:\n    f\n"
+        val field_acc = "pub fn id(f) -> i64:\n    f.len()\n"
+        expect(summary_has_bare_call(doc_only)).to_equal(false)
+        expect(summary_has_bare_call(bare_ret)).to_equal(false)
+        expect(summary_has_bare_call(field_acc)).to_equal(false)
+        expect(module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", doc_only)).1).to_equal("")
+        expect(module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", bare_ret)).1).to_equal("")
+        expect(module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", field_acc)).1).to_equal("")
+
+    it "still stubs plain bare-value returns in module_surface_skeleton_v1":
+        val bare_ret = "pub fn id(f) -> i64:\n    f\n"
+        expect(module_surface_skeleton_v1(bare_ret)).to_contain("pass_do_nothing")
+
+    it "bumps summary magic and TLDRP1 version so prior v1.10 caches regenerate":
+        val produced = tldr_summary_produce_v1("app.lib", "pub fn ok(x: i64) -> i64:\n    x\n")
+        expect(produced.starts_with("tldr-summary-v1.11\n")).to_equal(true)
+        expect(TLDRP1_VERSION_V1).to_equal(5)

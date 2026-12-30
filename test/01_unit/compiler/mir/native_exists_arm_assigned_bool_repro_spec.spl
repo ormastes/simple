@@ -1,0 +1,41 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Assigned and condition-joined `x.?` arms read absent options as false in native code
+
+Reproducer for `native_exists_arm_assigned_to_bool_reads_absent_as_true_2026-12-24`:
+`m = if c: a.? else: false` with `m: bool`, and `(if c: a.? else: false) and true`
+used directly as a condition, previously read an absent `a` as `true` because the
+join lowered `a.?` to the non-zero `RT_NIL` word (3) instead of presence.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+
+describe "Assigned and condition-joined x.? arm in native code":
+    if host_os() != "linux":
+        skip("reads absent option as false in native code", "the link line uses Linux linker flags")
+    else:
+        it "reads absent option as false in m = if c: a.? else: false":
+            step("Assign an if-join containing a.? to a bool variable")
+            val src = "fn assign_form(c: bool, a: i64?) -> bool:\n" +
+                "    var m: bool = false\n" +
+                "    m = if c: a.? else: false\n" +
+                "    m\n" +
+                "fn main():\n" +
+                "    print \"\{assign_form(true, None)\} \{assign_form(true, Some(0))\} \{assign_form(true, Some(5))\} \{assign_form(false, Some(5))\}\"\n"
+            expect(ae_run(src, "exists_arm_assign_repro")).to_equal("false true true false\n")
+
+        it "reads absent option as false in (if c: a.? else: false) and true":
+            step("Use an if-join containing a.? directly as a condition with and")
+            val src = "fn cond_form(c: bool, a: i64?) -> bool:\n" +
+                "    if (if c: a.? else: false) and true:\n" +
+                "        true\n" +
+                "    else:\n" +
+                "        false\n" +
+                "fn main():\n" +
+                "    print \"\{cond_form(true, None)\} \{cond_form(true, Some(0))\} \{cond_form(true, Some(5))\} \{cond_form(false, Some(5))\}\"\n"
+            expect(ae_run(src, "exists_arm_cond_repro")).to_equal("false true true false\n")

@@ -1,0 +1,91 @@
+# @cover src/app/spm/install_descriptor.spl 80%
+# @cover src/app/spm/store_manager.spl 80%
+# @cover src/app/spm/builtin_catalog.spl 80%
+# @cover src/app/spm/service_installer.spl 80%
+# @cover src/app/spm/web_mount_installer.spl 80%
+# @cover src/app/portal/controllers/management_controller.spl 80%
+
+use std.spec.{describe, it, expect}
+use app.portal.controllers.management_controller.{action_management_capabilities, action_management_operations_create}
+use app.portal.controllers.packages_controller.{action_api_appstore_catalog}
+use app.simple_web_server.cli.{default_hosted_web_cli}
+use app.simple_web_server.config.{hosted_web_server_config_with_sites}
+use app.spm.builtin_catalog.{builtin_catalog_entries, builtin_catalog_find}
+use app.spm.install_descriptor.{decode_install_descriptor_sdn, encode_install_descriptor_sdn, validate_install_descriptor}
+use app.spm.service_installer.{render_systemd_unit, service_deregister, service_register}
+use app.spm.store_manager.{store_gc, store_install_files, store_rollback, store_verify}
+use app.spm.web_mount_installer.{web_mount_install, web_mount_uninstall}
+use std.http_server.types.{HttpMethod, HttpRequestData}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.package.store.{StoreFileSpec}
+use std.web_framework.controller.{make_context}
+
+fn _bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+describe "SPipe System: SPM Store and Ecosystem Install":
+    it "REQ-SPM-ECO-001 validates canonical descriptor round-trip and rejects traversal":
+        val desc = builtin_catalog_find("simple-web-server").unwrap()
+        val decoded = decode_install_descriptor_sdn(encode_install_descriptor_sdn(desc)).unwrap()
+        expect(decoded.pkg_id).to_equal("simple-web-server")
+        expect(validate_install_descriptor(decoded).is_ok()).to_be(true)
+        var bad = decoded
+        bad.entry_path = "../escape"
+        expect(validate_install_descriptor(bad).is_err()).to_be(true)
+
+    it "REQ-SPM-ECO-002 commits durable store generations with rollback and GC":
+        val root = secure_temp_dir("/tmp", "spm-sys-store-").unwrap()
+        val desc = builtin_catalog_find("spm").unwrap()
+        store_install_files(root, desc, "gen-1", [StoreFileSpec(path: "main.spl", data: _bytes("v1"))]).unwrap()
+        store_install_files(root, desc, "gen-2", [StoreFileSpec(path: "main.spl", data: _bytes("v2"))]).unwrap()
+        store_install_files(root, desc, "gen-3", [StoreFileSpec(path: "main.spl", data: _bytes("v3"))]).unwrap()
+        expect(store_gc(root, "spm").unwrap().len()).to_equal(1)
+        expect(store_rollback(root, "spm").unwrap()).to_equal("gen-2")
+        expect(store_verify(root, "spm").unwrap().generation).to_equal("gen-2")
+        dir_remove_all(root)
+
+    it "REQ-SPM-ECO-003 ships all 64 validated built-in ecosystem catalog entries":
+        val entries = builtin_catalog_entries()
+        expect(entries.len()).to_equal(64)
+        expect(builtin_catalog_find("std-core").is_some()).to_be(true)
+        expect(builtin_catalog_find("simple-caret-suite").is_some()).to_be(true)
+
+    it "REQ-SPM-ECO-004 registers daemons with foreign-owner protection and renders systemd unit":
+        val root = secure_temp_dir("/tmp", "spm-sys-svc-").unwrap()
+        val desc = builtin_catalog_find("cache-daemon").unwrap()
+        service_register(root, desc, "/opt/simple/cache_daemon", "cache-daemon").unwrap()
+        expect(service_deregister(root, "simple-cache-daemon", "attacker").is_err()).to_be(true)
+        expect(render_systemd_unit(desc, "/opt/simple/cache_daemon", root)).to_contain("ExecStart=/opt/simple/cache_daemon")
+        expect(service_deregister(root, "simple-cache-daemon", "cache-daemon").unwrap()).to_be(true)
+        dir_remove_all(root)
+
+    it "REQ-SPM-ECO-005 manages web mounts with reserved-path guards and additive web config":
+        val root = secure_temp_dir("/tmp", "spm-sys-web-").unwrap()
+        val desc = builtin_catalog_find("web-dashboard").unwrap()
+        web_mount_install(root, desc, "web-dashboard").unwrap()
+        val cfg = hosted_web_server_config_with_sites(default_hosted_web_cli(), root)
+        expect(cfg.locations.len()).to_equal(2)
+        expect(web_mount_uninstall(root, "web-dashboard", "web-dashboard").unwrap()).to_be(true)
+        dir_remove_all(root)
+
+    it "REQ-SPM-ECO-006 serves live AppStore catalog and management v1 endpoints with idempotency":
+        val req_cat = HttpRequestData(method: HttpMethod.Get, path: "/api/v1/appstore/catalog", version: "HTTP/1.1", headers: [], body: "", query: "")
+        val cat_res = action_api_appstore_catalog(make_context(req_cat, {}, [], {"per_page": "200"}, None))
+        expect(cat_res.status).to_equal(200)
+        expect(cat_res.body).to_contain("\"per_page\":100")
+
+        val req_cap = HttpRequestData(method: HttpMethod.Get, path: "/management/v1/capabilities", version: "HTTP/1.1", headers: [], body: "", query: "")
+        expect(action_management_capabilities(make_context(req_cap, {}, [], {}, None)).status).to_equal(200)
+
+        val root = secure_temp_dir("/tmp", "spm-sys-mgmt-").unwrap()
+        val req1 = HttpRequestData(method: HttpMethod.Post, path: "/management/v1/operations", version: "HTTP/1.1", headers: [("Idempotency-Key", "sys-k1")], body: "plan-a", query: "")
+        val req2 = HttpRequestData(method: HttpMethod.Post, path: "/management/v1/operations", version: "HTTP/1.1", headers: [("Idempotency-Key", "sys-k1")], body: "plan-b", query: "")
+        expect(action_management_operations_create(make_context(req1, {}, [], {"services_dir": root}, None)).status).to_equal(202)
+        expect(action_management_operations_create(make_context(req2, {}, [], {"services_dir": root}, None)).status).to_equal(409)
+        dir_remove_all(root)

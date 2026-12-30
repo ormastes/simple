@@ -1,0 +1,137 @@
+# Shared structural check for the exact RV32 BRAM layout. This never establishes provenance.
+rv32_bram_read_headers() {
+  if command -v llvm-readobj >/dev/null 2>&1; then
+    LC_ALL=C llvm-readobj --elf-output-style=GNU --file-header --program-headers "$1"
+  else
+    LC_ALL=C readelf --wide --file-header --program-headers "$1"
+  fi
+}
+
+rv32_bram_elf_layout() (
+  image=$1
+  nm=$2
+  profile=$3
+  case "$profile" in layout|service) ;; *) exit 2 ;; esac
+  image_bytes=$(wc -c <"$image") || exit 1
+  layout=$(rv32_bram_read_headers "$image") || {
+    echo "ERROR: could not read prebuilt ELF header and segments" >&2; exit 1;
+  }
+  load_ranges=$(printf '%s\n' "$layout" | awk -v image_bytes="$image_bytes" '
+    function hex(text,    digits, i, digit, value) {
+      sub(/^0x/, "", text)
+      if (length(text) < 1 || length(text) > 8 || text ~ /[^[:xdigit:]]/) return -1
+      digits = "0123456789abcdef"
+      text = tolower(text)
+      for (i = 1; i <= length(text); i++) {
+        digit = index(digits, substr(text, i, 1)) - 1
+        value = 16 * value + digit
+      }
+      return value
+    }
+    BEGIN { base = hex("80000000"); limit = hex("80010000") }
+    $1 == "Class:" { is32 = ($2 == "ELF32") }
+    $1 == "Data:" { little = ($0 ~ /little endian[[:space:]]*$/) }
+    $1 == "Type:" { executable = ($2 == "EXEC") }
+    $1 == "Machine:" { risc = ($2 == "RISC-V") }
+    $1 == "Flags:" {
+      sub(/,$/, "", $2)
+      flags = hex($2)
+      ilp32 = (flags == 0 || flags == 1)
+    }
+    $1 == "Entry" && $2 == "point" && $3 == "address:" { entry = hex($4) }
+    $1 == "LOAD" {
+      offset = hex($2); va = hex($3); pa = hex($4); file = hex($5); mem = hex($6)
+      if (va < base || va >= limit || pa != va ||
+          offset < 0 || file < 0 || mem < file || va + mem > limit || pa + mem > limit ||
+          (file > 0 && offset + file > image_bytes)) bad = 1
+      executable_load = 0; writable_load = 0
+      for (i = 7; i < NF; i++) {
+        if ($i ~ /E/) executable_load = 1
+        if ($i ~ /W/) writable_load = 1
+      }
+      if (executable_load && va == base && pa == base && file > 0) reset_file = 1
+      printf "%.0f %.0f %.0f %d %d\n", va, file, mem, executable_load, writable_load
+    }
+    END { exit !(is32 && little && executable && risc && ilp32 && entry == base && reset_file && !bad) }
+  ') || {
+    echo "ERROR: expected a little-endian ELF32 RV32 ILP32 executable at 0x80000000 with flat BRAM-bounded LOAD segments" >&2
+    exit 1
+  }
+  symbols=$(LC_ALL=C "$nm" -n --defined-only "$image") || {
+    echo "ERROR: could not read prebuilt ELF symbols" >&2; exit 1;
+  }
+  stack=$(printf '%s\n' "$symbols" | awk '
+    $NF == "_start" || $NF == "_rv32_direct_entry" {
+      reset[$NF]++
+      if (NF != 3 || $2 != "T" || tolower($1) != "80000000" || reset[$NF] != 1) bad = 1
+      starts++
+    }
+    $NF == "_stack_top" {
+      stacks++
+      if (NF != 3 || length($1) != 8 || $1 ~ /[^[:xdigit:]]/) bad = 1
+      stack = tolower($1)
+    }
+    END {
+      if (bad || starts < 1 || stacks != 1) exit 1
+      print stack
+    }
+  ') || {
+    echo "ERROR: expected a unique defined stack top and matching reset symbol(s) at 0x80000000" >&2
+    exit 1
+  }
+  [ "$((0x$stack))" -gt "$((0x80000000))" ] &&
+    [ "$((0x$stack))" -le "$((0x80010000))" ] &&
+    [ "$((0x$stack % 16))" -eq 0 ] || {
+      echo "ERROR: prebuilt stack is outside the 64 KiB BRAM window or misaligned: $stack" >&2
+      exit 1
+    }
+  if [ "$profile" = "service" ]; then
+    nand=$(printf '%s\n' "$symbols" | awk '
+      $NF == "_nandram_start" || $NF == "_nandram_end" || $NF == "nvme_fw_rv32_service_once" {
+        if (NF != 3 || length($1) != 8 || $1 ~ /[^[:xdigit:]]/ || ++seen[$NF] != 1) bad = 1
+        if ($NF == "nvme_fw_rv32_service_once" && $2 != "T") bad = 1
+        sym[$NF] = tolower($1)
+      }
+      END {
+        if (bad || !sym["_nandram_start"] || !sym["_nandram_end"] || !sym["nvme_fw_rv32_service_once"]) exit 1
+        print sym["_nandram_start"], sym["_nandram_end"], sym["nvme_fw_rv32_service_once"]
+      }
+    ') || {
+      echo "ERROR: service ELF requires a unique service entry and NAND RAM endpoints" >&2
+      exit 1
+    }
+    set -- $nand
+    [ "$((0x$1))" -ge "$((0x80000000))" ] &&
+      [ "$((0x$1 % 16))" -eq 0 ] &&
+      [ "$((0x$2 - 0x$1))" -eq 256 ] &&
+      [ "$((0x$2))" -le "$((0x$stack))" ] &&
+      [ "$((0x$3))" -ge "$((0x80000000))" ] &&
+      [ "$((0x$3))" -lt "$((0x$1))" ] || {
+        echo "ERROR: service code and its aligned 256-byte NAND RAM interval must lie within BRAM" >&2
+        exit 1
+      }
+    printf '%s\n' "$load_ranges" | awk -v code="$((0x$3))" -v nand_start="$((0x$1))" -v nand_end="$((0x$2))" '
+      $4 == 1 && $1 <= code && code + 2 <= $1 + $2 { service_mapped = 1 }
+      $5 == 1 && $1 <= nand_start && nand_end <= $1 + $3 { nand_mapped = 1 }
+      END { exit !(service_mapped && nand_mapped) }
+    ' || {
+      echo "ERROR: service entry requires file-backed executable memory and NAND RAM requires writable mapped memory" >&2
+      exit 1
+    }
+    printf '%s %s %s\n' "$stack" "$1" "$2"
+  else
+    printf '%s\n' "$stack"
+  fi
+)
+
+rv32_stage_service_elf() (
+  source_image=$1
+  staged_image=$2
+  [ ! -d "$staged_image" ] && [ ! -L "$staged_image" ] || exit 1
+  stage_tmp=$(mktemp "$(dirname -- "$staged_image")/.firmware.XXXXXX") || exit 1
+  trap 'rm -f -- "$stage_tmp"' EXIT
+  cp -- "$source_image" "$stage_tmp" || exit 1
+  staged_layout=$(rv32_bram_elf_layout "$stage_tmp" "$3" service) || exit 1
+  mv -f -- "$stage_tmp" "$staged_image" || exit 1
+  printf '%s\n' "$staged_layout"
+)

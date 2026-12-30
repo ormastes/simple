@@ -1,0 +1,40 @@
+"""A missing dictionary key is reported as the program wrote it.
+
+The interpreter stores keys encoded (an int as tab, `i`, digits). A message
+must show the key of the program, not that encoding, for a read and for a
+compound assignment alike.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn error_of(body: text) -> text:
+    val module = parse_full_frontend(body, "mk_main.spl", "mk_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("mk_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(_): "no error"
+        case Err(e): e.message
+
+fn read_error(key_type: text, key: text) -> text:
+    error_of("fn main() -> i64:\n    val d: Dict<" + key_type + ", i64> = \{\}\n    d[" + key + "]\n")
+
+fn compound_error(key_type: text, key: text) -> text:
+    error_of("fn main() -> i64:\n    var d: Dict<" + key_type + ", i64> = \{\}\n    d[" + key + "] += 1\n    0\n")
+
+describe "missing dictionary key":
+    it "names an int key without its encoding":
+        expect(read_error("i64", "-7")).to_equal("dict key not found: -7")
+        expect(compound_error("i64", "-7")).to_equal("no such key: -7")
+
+    it "names a text key as written":
+        expect(read_error("text", "\"two words\"")).to_equal("dict key not found: two words")
+        expect(compound_error("text", "\"two words\"")).to_equal("no such key: two words")
+
+    it "names a text key that starts like an encoded one":
+        expect(read_error("text", "\"\\ti1\"")).to_equal("dict key not found: \ti1")
+        expect(compound_error("text", "\"\\ti1\"")).to_equal("no such key: \ti1")

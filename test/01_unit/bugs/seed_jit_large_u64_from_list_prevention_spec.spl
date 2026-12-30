@@ -1,0 +1,44 @@
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# @cover src/compiler_rust/runtime/src/value/core.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: [u64] >= 2^63 stays unsigned across pop, remove, min, max, concat, insert while [i64] stays signed
+
+Bug: seed_jit_large_u64_from_list_prints_negative_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val FIXTURE = "test/fixtures/compiler/seed_jit_collections_p2/u64_list_prevention.spl"
+val EXPECTED = (
+    "list [18446744073709551615, 9223372036854775808]\n" +
+    "minmax 9223372036854775808 18446744073709551615\n" +
+    "pop 18446744073709551615\n" +
+    "remove 18446744073709551615\n" +
+    "concat [1, 18446744073709551615, 9223372036854775808]\n" +
+    "insert 18446744073709551615 [1, 18446744073709551615]\n" +
+    "signed -1 [-1, -9223372036854775807]"
+)
+
+fn compiler_path() -> text:
+    env_get("SIMPLE_BINARY") ?? self_exe_path() ?? env_get("SIMPLE_SPEC_COMPILER") ?? "bin/simple"
+
+fn run_mode(mode: text) -> text:
+    val (out, err, code) = process_run_timeout(
+        "env",
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=" + mode, "SIMPLE_JIT_STRICT_ALL=1", compiler_path(), "run", FIXTURE],
+        60000
+    )
+    if err.contains("jit-fallback"):
+        return "jit-fallback: {err}"
+    if code != 0:
+        return "rc={code}: {out}{err}"
+    out.trim()
+
+describe "large u64 list operations and signed i64 control":
+    it "preserves unsigned u64 and signed i64 in strict JIT":
+        expect(run_mode("jit")).to_equal(EXPECTED)
+
+    it "preserves unsigned u64 and signed i64 in the interpreter":
+        expect(run_mode("interpret")).to_equal(EXPECTED)

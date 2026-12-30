@@ -24,6 +24,18 @@ static void check(int condition, const char* message) {
     }
 }
 
+/* A check that could not run is named and counted, never dropped silently. */
+static int skipped = 0;
+
+static void skip(int required, const char* message) {
+    if (required) {
+        check(0, message);
+        return;
+    }
+    printf("  SKIP %s\n", message);
+    skipped++;
+}
+
 static clock_t time_empty_scopes(int count) {
     clock_t start = clock();
     if (start == (clock_t)-1) return (clock_t)-1;
@@ -231,12 +243,125 @@ static void check_generic_argument_owner_identity(void) {
           "text whose boundary copy was promoted is freed (the defect)");
 }
 
+/* rt_free / rt_realloc on the header of a text. Its registry entry must go
+ * too: the scope end would free the text a second time, and a raw block that
+ * gets the address would be taken for the text. "--freed-text-only" runs this
+ * alone, for the address sanitizer (it delays the reuse of an address, unless
+ * ASAN_OPTIONS=quarantine_size_mb=0:thread_local_quarantine_size_kb=0). */
+static int64_t* text_header(int64_t text) { return (int64_t*)((uintptr_t)text & ~(uintptr_t)7); }
+
+static void check_text_freed_by_rt_free(int needs_reuse) {
+    enum { SIZE = 2048 };
+    char letters[SIZE];
+    memset(letters, 'x', sizeof(letters));
+    const uint64_t length = SIZE - 17; /* 16 bytes header, 1 end byte */
+    const int64_t base = rt_heap_registry_count();
+
+    check(rt_transient_array_scope_begin() == 1, "freed-text scope begins");
+    rt_free(text_header(rt_string_new((const uint8_t*)letters, length)));
+    check(rt_heap_registry_count() == base, "rt_free removes the entry of a scope-born text");
+    int64_t* moved = (int64_t*)rt_realloc(
+        text_header(rt_string_new((const uint8_t*)letters, length)), 4 * SIZE);
+    check(rt_heap_registry_count() == base, "rt_realloc removes the entry of a scope-born text");
+    check(rt_transient_array_scope_end() == 1, "freed-text scope ends");
+    check(moved != NULL && ((const char*)moved)[16] == 'x', "the moved bytes are not freed by the scope end");
+    rt_free(moved);
+
+    int64_t text = rt_string_new((const uint8_t*)letters, length);
+    int64_t* freed = text_header(text);
+    int64_t header = freed[0];
+    rt_free(freed);
+    int64_t* blocks[256];
+    int count = 0;
+    do {
+        blocks[count] = (int64_t*)rt_alloc(SIZE);
+    } while (blocks[count++] != freed && count < 256);
+    int64_t* raw = blocks[count - 1];
+    if (raw == freed) {
+        memset(raw, 0, SIZE);
+        raw[0] = header;           /* looks like the header of a text */
+        raw[1] = (int64_t)1 << 40; /* of a terabyte */
+        check(rt_string_len((int64_t)((uintptr_t)raw | 1)) < SIZE, "a raw block at the address is no text");
+        check(rt_string_free((int64_t)((uintptr_t)raw | 1)) == 0, "a raw block at the address is not freed as a text");
+        check(rt_heap_registry_count() == base, "the address has no entry");
+    } else {
+        skip(needs_reuse, "raw block at the address of a freed text (3 checks): the address did not come back");
+    }
+    while (count > 0) rt_free(blocks[--count]);
+}
+
+/* The count row goes with the text, and a text somebody else holds stays. */
+static void check_counted_text_freed_by_rt_free(int needs_reuse) {
+    enum { SIZE = 2048 };
+    char letters[SIZE];
+    memset(letters, 'y', sizeof(letters));
+    const uint64_t length = SIZE - 17;
+    const int64_t base = rt_heap_registry_count();
+
+    int64_t first = rt_string_new((const uint8_t*)letters, length);
+    check(rt_rc_share(first) == 1, "a text is counted");
+    rt_free(text_header(first));
+    check(rt_heap_registry_count() == base, "rt_free frees a text with one count");
+
+    check(rt_transient_array_scope_begin() == 1, "counted-text scope begins");
+    int64_t texts[256];
+    int count = 0;
+    do {
+        texts[count] = rt_string_new((const uint8_t*)letters, length);
+    } while (texts[count++] != first && count < 256);
+    int64_t again = texts[count - 1];
+    if (again == first) {
+        check(rt_rc_count(again) == -1, "a text at the address has no count");
+        check(rt_rc_share(again) == 1, "a text at the address is counted");
+    }
+    check(rt_transient_array_scope_end() == 1, "counted-text scope ends");
+    if (again == first) {
+        check(rt_heap_registry_count() == base + 1, "the scope end keeps the counted text");
+        if (rt_heap_registry_count() == base + 1) rt_string_free(again);
+    } else {
+        skip(needs_reuse, "counted text at the address of a freed text (3 checks): the address did not come back");
+    }
+
+    int64_t held = rt_string_new((const uint8_t*)letters, length);
+    check(rt_rc_share(held) == 1 && rt_rc_retain(held) == 1, "a text has two counts");
+    check(rt_realloc(text_header(held), 4 * SIZE) == NULL, "rt_realloc refuses a counted text");
+    check(rt_rc_count(held) == 2, "a refused rt_realloc keeps both counts");
+    rt_free(text_header(held));
+    check(rt_rc_count(held) == 1 && rt_string_len(held) == (int64_t)length, "rt_free drops one of two counts");
+    rt_free(text_header(held));
+    check(rt_heap_registry_count() == base, "rt_free frees the text with the last count");
+
+    static const uint8_t literal[] = "a literal of the program";
+    int64_t cached[2] = {rt_string_new((const uint8_t*)"z", 1), rt_string_new_literal(literal, sizeof(literal) - 1)};
+    const int64_t with_cached = rt_heap_registry_count();
+    for (int i = 0; i < 2; i++) {
+        check(rt_realloc(text_header(cached[i]), 4 * SIZE) == NULL, "rt_realloc refuses a cached text");
+        rt_free(text_header(cached[i]));
+    }
+    check(rt_heap_registry_count() == with_cached, "rt_free refuses a cached text");
+    check(rt_string_len(rt_string_new((const uint8_t*)"z", 1)) == 1, "the short text stays readable");
+    check(rt_string_len(rt_string_new_literal(literal, sizeof(literal) - 1)) == (int64_t)sizeof(literal) - 1,
+          "the literal stays readable");
+}
+
+static void report_skipped(void) {
+    if (skipped) printf("SELFCHECK SKIPPED (%d)\n", skipped);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--freed-text-only") == 0) {
+        check_text_freed_by_rt_free(1);
+        check_counted_text_freed_by_rt_free(1);
+        printf("SELFCHECK %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--retained-text-array-only") == 0) {
         check_retained_text_array();
         printf("SELFCHECK %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
         return failures ? 1 : 0;
     }
+    check_text_freed_by_rt_free(0);
+    check_counted_text_freed_by_rt_free(0);
     const int64_t baseline = rt_heap_registry_count();
 
     check(rt_transient_array_scope_begin() == 1, "unpromoted scope begins");
@@ -497,6 +622,7 @@ int main(int argc, char **argv) {
     check_raw_text_data_pointer_promotes();
     check_generic_argument_owner_identity();
 
+    report_skipped();
     printf("%s (%d failure%s)\n", failures ? "SELFCHECK FAILED" : "SELFCHECK PASSED",
            failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

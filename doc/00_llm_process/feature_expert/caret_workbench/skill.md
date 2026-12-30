@@ -262,8 +262,10 @@ the clean 3-CLI run: #17781, #17818; PTY driver for specs: `src/lib/nogc_sync_mu
 Evidence class: two processes, one host, loopback, shared bearer token,
 plaintext. No second machine, network, filesystem or arch is involved.
 `cs_orchestrator_second_worker_live_spec` (slow_it) starts a second
-`caret-serve --worker-id sim-a --disable-direct-local` (own runtime dir and
-smux session), drives `cs`: `/orchestrator start` -> `register-worker sim-a
+`caret-serve --worker-id sim-a --controller-id <id> --disable-direct-local`
+(own runtime dir and smux session; for `<id>` use the `controllerId` that
+`/orchestrator status` prints, by default `caret-controller-<cs session>`),
+drives `cs`: `/orchestrator start` -> `register-worker sim-a
 <addr> <token from its server.sdn>` -> `probe-host sim-a --live` -> `status`
 (`workerCount:2`) -> 65 s wait -> `launch-plan` with `workerId: sim-a` ->
 `stop`. It asserts the receipt carries sim-a's `smuxSession`, the stub
@@ -296,6 +298,15 @@ pre-placement probe can block the serve loop past the cs client's 10 s read),
 `caret_auto_place_skips_stale_second_worker_2026-12-16` (P3),
 `caret_orchestrator_stop_no_drain_opt_in_2026-12-16` (feature; Ruling R-a: stop
 correctly leaves workers it did not start).
+
+## Restriction options
+
+`simple cs` exits 2 on `--sandbox`, `--read-only` and the other restriction
+options (`src/app/cli/_CliMain/unenforced_restriction.spl`), because `cs` enforces
+none. Words after `--ctl`, `--monitor` and `--screen` are not checked: `/launch`
+hands them to the agent program. The launchers `bin/cs` and `bin/caret_suite` (check in
+`bin/caret`) and their `.cmd` forms refuse the same options; `caret_launcher_restriction_options_spec`
+compares their list with the CLI's.
 
 ## cs command sweep (verified 2026-12-16; line loop/stdin and control port only; keybindings and mouse not exercised, no pty)
 
@@ -346,3 +357,6 @@ Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.s
   screen: no roster rect while maximized or narrow+remote (a click there must
   never `/switch`), full-width roster when minimized or narrow, and no header
   buttons while maximized (`cs_header_buttons(cols, pane_mode)`).
+- A new `cs` top-level option must be added to `cs_options.spl`: `cs` exits 2 on
+  an option it does not have. Words after `--ctl N`, `--monitor N`, `--screen N`
+  and `/launch` are not checked; an agent program's own `--sandbox` is real.

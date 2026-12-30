@@ -35,7 +35,7 @@ val IFVAL_SRC = "impl Holder:\n    fn via_if_val() -> i64:\n        if val b = s
 val MISSING_SRC = "impl Holder:\n    fn missing() -> i64:\n        if self.inner == nil:\n            return 0\n        self.inner.no_such_method()\n\nfn main() -> i64:\n    0\n"
 # trait-impl method on the optional class (the engine2d RenderBackend shape)
 val TRAIT_IMPL_SRC = "impl Holder:\n    fn via_trait_impl() -> i64:\n        if self.inner == nil:\n            return 0\n        self.inner.area()\n\nfn main() -> i64:\n    0\n"
-# negative: a struct payload is a copy, so it is not unwrapped for dispatch
+# an optional struct field: the option slot is the storage place of the struct
 val STRUCT_SRC = "struct Pt:\n    x: i64\n\n    fn get_x() -> i64:\n        self.x\n\nclass PtHolder:\n    p: Pt?\n\nimpl PtHolder:\n    fn via_struct() -> i64:\n        if self.p == nil:\n            return 0\n        self.p.get_x()\n\nfn main() -> i64:\n    0\n"
 # negative: an Option API name stays Option-owned even when the class declares it
 val OPTION_API_SRC = "class Note:\n    v: i64\n\n    fn expect(m: text) -> i64:\n        self.v\n\nclass NoteHolder:\n    n: Note?\n\nimpl NoteHolder:\n    fn via_option_api() -> i64:\n        if self.n == nil:\n            return 0\n        self.n.expect(\"x\")\n\nfn main() -> i64:\n    0\n"
@@ -44,6 +44,15 @@ val PRIM_SRC = "fn bad(x: i64?) -> i64:\n    x.no_such_method()\n\nfn main() -> 
 
 # Option presence vs a same-named user method / top-level fn (non-bool is_some)
 val PRESENCE_SRC = "class Maybe:\n    v: i64\n\n    fn is_some() -> i64:\n        self.v\n\n    fn is_none() -> bool:\n        false\n\nclass MHolder:\n    m: Maybe?\n\nimpl MHolder:\n    fn field_some() -> bool:\n        self.m.is_some()\n\nfn is_some(x: i64?) -> bool:\n    false\n\nfn param_some(p: Maybe?) -> bool:\n    p.is_some()\n\nfn param_none(p: Maybe?) -> bool:\n    p.is_none()\n\nfn prim_some(x: i64?) -> bool:\n    x.is_some()\n\nfn plain(c: Maybe) -> i64:\n    c.is_some()\n\nfn main() -> i64:\n    0\n"
+
+# Annotated optional class local initialized from a non-optional constructor
+val ANNOTATED_CLASS_LOCAL_SRC = "class Counter:\n    n: i64\n\n    me bump():\n        self.n = self.n + 1\n\n    fn read() -> i64:\n        self.n\n\nfn main() -> i64:\n    var s: Counter? = Counter(n: 50)\n    if s == None:\n        return 0\n    s.bump()\n    s.read()\n"
+
+# Optional struct local from a -> Pt? call result (native_optional_struct_method_gets_option_box_2026-12-23)
+val CALL_STRUCT_LOCAL_SRC = "struct Pt:\n    x: i64\n\n    fn get_x() -> i64:\n        self.x\n\nfn make_pt(x: i64) -> Pt?:\n    Pt(x: x)\n\nfn main() -> i64:\n    var p = make_pt(8)\n    if p == None:\n        return 0\n    p.get_x()\n"
+
+# Annotated optional struct local initialized from a non-optional constructor
+val ANNOTATED_STRUCT_LOCAL_SRC = "struct Pt:\n    x: i64\n\n    fn get_x() -> i64:\n        self.x\n\nfn main() -> i64:\n    var q: Pt? = Pt(x: 3)\n    if q == None:\n        return 0\n    q.get_x()\n"
 
 struct Lowered:
     errors: [text]
@@ -131,11 +140,11 @@ describe "stage2 MIR method call on an optional class receiver":
         expect(lowered.errors).to_equal([])
         expect(count_matching(lowered.callees, "Box.area")).to_equal(1)
 
-    it "does not unwrap an optional struct receiver for dispatch":
+    it "dispatches a guarded call on an optional struct field":
+        # Fable decision 2026-12-23: the option slot is the storage place of the struct.
         val lowered = lower_source(STRUCT_SRC)
-        expect(count_matching(lowered.callees, "Pt.get_x")).to_equal(0)
-        expect(lowered.errors.len()).to_equal(1)
-        expect(lowered.errors[0]).to_contain("unresolved method call: get_x")
+        expect(lowered.errors).to_equal([])
+        expect(count_matching(lowered.callees, "Pt.get_x")).to_equal(1)
 
     it "keeps an Option API name away from a same-named class method":
         val lowered = lower_source(OPTION_API_SRC)
@@ -150,3 +159,21 @@ describe "stage2 MIR method call on an optional class receiver":
         expect(count_matching(lowered.callees, "Maybe.is_some")).to_equal(1)
         expect(count_matching(lowered.callees, "Maybe.is_none")).to_equal(0)
         expect(count_user_presence_fn(lowered.callees)).to_equal(0)
+
+    it "unwraps an annotated optional class local initialized from a constructor":
+        val lowered = lower_source(ANNOTATED_CLASS_LOCAL_SRC)
+        expect(lowered.errors).to_equal([])
+        expect(count_matching(lowered.callees, "Counter.bump")).to_equal(1)
+        expect(count_matching(lowered.callees, "Counter.read")).to_equal(1)
+        expect(count_matching(lowered.callees, "rt_is_some") >= 2).to_equal(true)
+        expect(count_matching(lowered.callees, "rt_panic")).to_equal(2)
+
+    it "dispatches a method call on an optional struct local returned by a call":
+        val lowered = lower_source(CALL_STRUCT_LOCAL_SRC)
+        expect(lowered.errors).to_equal([])
+        expect(count_matching(lowered.callees, "Pt.get_x")).to_equal(1)
+
+    it "dispatches a method call on an annotated optional struct local":
+        val lowered = lower_source(ANNOTATED_STRUCT_LOCAL_SRC)
+        expect(lowered.errors).to_equal([])
+        expect(count_matching(lowered.callees, "Pt.get_x")).to_equal(1)

@@ -3,6 +3,10 @@ use compiler.common.data.collection_site_select_v1.{COLLECTION_SITE_MIR_EXTERN_F
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_set_v1, site_alt_pools_promote_v1}
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
 use compiler.common.gpu_target_metadata.{gpu_kernel_lowering_caps_none}
+use compiler.common.value_access.{rt_enum_discriminant}
+use compiler.hir.module_initialization_order.{module_initializers_by_need, module_initializers_by_need_in_module, module_initializer_cycle_with_functions, module_initializer_cycle_in_module}
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+use compiler.mir.mir_instruction_support.{MirBinOp, MirCallOrigin}
 use compiler.mir.canonical_type_symbol_id_v1.{canonical_type_symbol_id_v1, canonical_type_symbol_table_sorted_v1}
 use compiler.mir.struct_scalar_word_mask_v1.{mir_declared_scalar_word_mask_v1}
 use compiler.mir._MirLowering.verification_calls_v1.*
@@ -10,6 +14,7 @@ use compiler.mir._MirLowering.declaration_enum_metadata_v1.*
 use compiler.mir._MirLoweringExpr.result_err_record_owner.*
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
 use compiler.hir.hir_operators.{HirBinOp}
+use compiler.frontend.core.unit_constraint.{unit_mark_method_v1}
 use compiler.hir.hir_codec.{hir_fn_scalars_at_v1, hir_fn_scalars_at_key_v1,
     hir_module_function_keys_in_v1, hir_fn_scalars_with_keys_in_v1}
 use compiler.hir.return_type_interface_v1.{rti_rows_from_hir_v1, ReturnTypeInterfaceTable}
@@ -42,8 +47,12 @@ use compiler.mir._MirLowering.declaration_providers_v1.*
 use compiler.mir._MirLowering.exact_extern_provenance.*
 use compiler.mir._MirLowering.provider_globals.*
 use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.script_main_v1.*
 use compiler.mir._MirLowering.function_lowering.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 use compiler.mir._MirLowering.generic_struct_spec_v1.*
 use compiler.mir._MirLowering.short_call_contracts.*
 use compiler.mir._MirLowering.native_trait_registration.*
@@ -112,6 +121,7 @@ fn mir_abort_reverse_reference_scope_v1(token: i64) -> bool:
     val ended = transient_array_scope_end_v1()
     # Drop any unpromoted transient entries written into cross-module global
     # dicts after the scope ends so replacement handles live outside the scope.
+    bootstrap_fn_registries_discard_delta_v1()
     mir_lambda_lift_counters_discard_if_dirty_v1()
     mir_no_mangle_leaf_owners_discard_if_dirty_v1()
     aborted and ended
@@ -123,6 +133,37 @@ pub fn module_lowering_publish_initializer_dependency_v1(subject: text,
 use compiler.mir.mir_types.{MirConstant, MirFieldDef, MirStatic, MirTypeDefKind}
 use compiler.mir.mir_static_storage.{mir_static_storage_finalize}
 use std.io_runtime.{env_get_opt}
+
+# Scalar-only state for per-chunk transient scope checkpointing inside
+# lower_module_emit_checkpointed_v1 (bug mir_lowering_hir_codec_generated_file_over_10gb_2026-12-24).
+# Zero heap references: never adds a root to transient_owner.spl or MirLowering.
+var _mir_fn_checkpoint_reverse_token_v1: i64 = 0
+var _mir_fn_checkpoint_rti_epoch_v1: i64 = 0
+var _mir_fn_checkpoint_failed_v1: bool = false
+var _mir_fn_checkpoint_count_v1: i64 = 0
+
+# @allow(primitive_api) reason: internal MIR lowering checkpoint knob/counter exposed for unit specs
+@allow(primitive_api)
+pub fn mir_fn_scope_checkpoint_interval_v1(raw_env: text) -> i64:
+    """Functions lowered per transient-scope checkpoint in large modules.
+    Default 16: zero overhead on normal <=16-fn modules, ~21x peak transient
+    arena reduction on 340-fn generated modules such as hir_codec.spl.
+    Set SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL=0 (or off/false) to disable."""
+    val trimmed = raw_env.trim().to_lower()
+    if trimmed == "":
+        return 16
+    if trimmed == "0" or trimmed == "off" or trimmed == "false":
+        return 0
+    val parsed = trimmed.to_int() ?? 16
+    if parsed > 0: parsed else: 16
+
+# @allow(primitive_api) reason: internal MIR lowering checkpoint counter exposed for unit specs
+@allow(primitive_api)
+pub fn mir_fn_scope_checkpoint_count_v1() -> i64:
+    _mir_fn_checkpoint_count_v1
+
+pub fn mir_fn_scope_checkpoint_count_reset_v1():
+    _mir_fn_checkpoint_count_v1 = 0
 
 # The canonical runtime contract yields nil for both unset and explicitly empty
 # values. Every call below treats that state as disabled.
@@ -150,6 +191,23 @@ fn _text_list_eq(a: [text], b: [text]) -> bool:
     true
 
 
+fn mir_provider_unit_underlying_type_v1(symbol_id: i64, provider_symbols: SymbolTable, depth: i64) -> HirType?:
+    if depth > 16 or symbol_id < 0:
+        return None
+    if val mark_sym = provider_symbols.lookup_method_in_type_raw(symbol_id, unit_mark_method_v1()):
+        if val mark_info = provider_symbols.get_symbol_raw(mark_sym.id):
+            if val mark_ty = mark_info.type_:
+                match mark_ty.kind:
+                    case HirTypeKind.Function(_, ret_ty, _):
+                        match ret_ty.kind:
+                            case HirTypeKind.Named(inner_sym, _):
+                                if val nested = mir_provider_unit_underlying_type_v1(inner_sym.id, provider_symbols, depth + 1):
+                                    return Some(nested)
+                            case _: ()
+                        return Some(ret_ty)
+                    case _: ()
+    None
+
 # Provider-table view for mir_method_receiver_handle_word_kind_v1: the owner of
 # a `self: Named(owner)` receiver, read from the DEFINING module's symbols.
 fn mir_method_receiver_is_handle_word_v1(receiver: HirParam, provider_symbols: SymbolTable) -> bool:
@@ -160,36 +218,23 @@ fn mir_method_receiver_is_handle_word_v1(receiver: HirParam, provider_symbols: S
             if val owner = provider_symbols.get_symbol_raw(owner_symbol.id):
                 val owner_info: HirSymbol = owner
                 owner_kind = Some(owner_info.kind)
-                var bare = owner_info.name
-                val colon = bare.last_index_of("::")
-                if colon >= 0: bare = bare.substring(colon + 2)
-                val dot = bare.last_index_of(".")
-                if dot >= 0: bare = bare.substring(dot + 1)
-                owner_custom = custom_primitive_is_name(bare) or
-                    custom_primitive_underlying_type_tag_by_symbol(owner_symbol.id) >= 0
+                owner_custom = mir_provider_unit_underlying_type_v1(owner_symbol.id, provider_symbols, 0).is_some() or custom_primitive_tag_of_symbol_v1(provider_symbols, owner_symbol.id) >= 0
         case _: return false
     mir_method_receiver_handle_word_kind_v1(receiver.name, owner_kind, owner_custom)
 
 # Symbol-free ABI stand-in for a provider-local `Named` parameter type, read
 # from the DEFINING module's symbols: the handle word for a plain
-# class/struct/enum, the underlying scalar for a unit/newtype -- the register
-# class lower_type's Named arm gives the real type. Returned UNCHANGED (still
-# Named, so the registry rejects it) when the provider's table does not prove
-# either: an unknown id, another symbol kind, or a unit/newtype whose name- and
-# symbol-keyed records disagree (the symbol-keyed record is bound per name, so
-# a foreign table's id may collide).
+# class/struct/enum, or the underlying type for a #[repr(transparent)]
+# unit/newtype -- matching lower_type. Returned UNCHANGED (still Named, so the
+# registry rejects it) when the provider's table does not prove either.
 fn mir_abi_named_param_stand_in_v1(type_: HirType, symbol_id: i64, provider_symbols: SymbolTable) -> HirType:
     if val owner = provider_symbols.get_symbol_raw(symbol_id):
         val owner_info: HirSymbol = owner
-        var bare = owner_info.name
-        val colon = bare.last_index_of("::")
-        if colon >= 0: bare = bare.substring(colon + 2)
-        val dot = bare.last_index_of(".")
-        if dot >= 0: bare = bare.substring(dot + 1)
-        val name_custom = custom_primitive_is_name(bare)
-        val symbol_tag = custom_primitive_underlying_type_tag_by_symbol(symbol_id)
-        if name_custom or symbol_tag >= 0:
-            if not name_custom or symbol_tag != custom_primitive_underlying_type_tag_by_name(bare):
+        if val unit_under = mir_provider_unit_underlying_type_v1(symbol_id, provider_symbols, 0):
+            return mir_abi_param_stand_in_v1(unit_under, provider_symbols)
+        if custom_primitive_tag_of_symbol_v1(provider_symbols, symbol_id) >= 0:
+            val symbol_tag = custom_primitive_tag_of_bound_symbol_v1(provider_symbols, symbol_id)
+            if symbol_tag < 0:
                 return type_
             if symbol_tag == TYPE_BOOL:
                 return HirType(kind: HirTypeKind.Bool, span: type_.span)
@@ -330,11 +375,11 @@ pub fn mir_dynamic_module_init_name(module_name_path: text, bootstrap_module_ind
     elif bootstrap_module_index >= 0:
         unique_name = unique_name + "_" + bootstrap_module_index.to_text()
     "__module_init_" + unique_name + "_dynamic"
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, custom_primitive_is_name}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_symbol_v1, custom_primitive_tag_of_bound_symbol_v1}
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 
 # Import struct definitions from types module
-use compiler.mir.mir_lowering_types.{MirLowering, MirError}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirReleasePasses, text_map_without}
 use compiler.common.mir_target_context.{MirTargetContext, mir_target_context_from}
 use compiler.mir.mir_target_hir_layout.{mir_target_aware_struct_layout, mir_target_hir_live_struct_layout}
 use compiler.mir.mir_target_hir_select.{mir_target_hir_mode_from_env}
@@ -342,10 +387,41 @@ use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_ledger_legacy, m
 
 # Import split modules so their impl blocks are linked
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringStmts.assignments_v1.*
+use compiler.mir._MirLoweringStmts.call_args_v1.*
+use compiler.mir._MirLoweringStmts.typed_slots_v1.*
+use compiler.mir._MirLoweringStmts.arm_joins_v1.*
+use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 use compiler.mir.mir_lowering_ml.*
 
 fn string_literal_has_runtime_interpolations(interps: [HirInterpolation]?) -> bool:
@@ -377,6 +453,19 @@ fn mir_exact_extern_pointee_v1(type_: HirType) -> bool:
         case HirTypeKind.Unit: true
         case HirTypeKind.Ptr(inner, _): mir_exact_extern_pointee_v1(inner)
         case _: false
+
+# The LLVM backend gives these two externs an inline bitcast body, but only for
+# a recorded fixed signature. Other f64 externs keep `declared_params`: it also
+# carries the int-literal coercion marks that Cranelift refuses imports by.
+fn mir_float_bits_extern_v1(declaration: HirFunction) -> bool:
+    if declaration.params.len() != 1:
+        return false
+    val parameter: HirParam = declaration.params[0]
+    if declaration.name == "spl_f64_to_bits":
+        return parameter.type_.kind == HirTypeKind.Float(64) and declaration.return_type.kind == HirTypeKind.Int(64, true)
+    if declaration.name == "spl_bits_to_f64":
+        return parameter.type_.kind == HirTypeKind.Int(64, true) and declaration.return_type.kind == HirTypeKind.Float(64)
+    false
 
 # Local diagnostic decisions only; cleanup/abort return values are not counted.
 # Bits1/2/4/8/16/32/64/128/256: normal begin/pause/module/owner/MIRregistry/
@@ -456,7 +545,8 @@ impl MirLowering:
             return Some(typed)
         # Module-static array concatenation (`val ALL = A + B`): a settled HIR
         # array type is admissible storage evidence, never a scalar guess.
-        if val settled_type = expr.type_:
+        if expr.has_type_:
+            val settled_type = expr.type_
             match settled_type.kind:
                 case HirTypeKind.Array(_, _): return Some(self.lower_type(settled_type))
                 case _: ()
@@ -525,11 +615,15 @@ impl MirLowering:
                 # `T?` on the left is direct evidence. Otherwise only a text or
                 # bool default is admissible: those literal kinds never coerce,
                 # whereas `?? 0` beside an unproven `f64?` would relabel it i64.
-                if val left_settled = left.type_:
-                    val left_concrete: HirType = left_settled
+                if left.has_type_:
+                    val left_concrete: HirType = left.type_
                     match left_concrete.kind:
                         case HirTypeKind.Optional(payload):
                             if val payload_type = self.static_scalar_type_from_hir(payload):
+                                if payload_type.kind == MirTypeKind.F32:
+                                    if val right_static = self.infer_unfolded_static_expr_type_bounded(right, depth + 1, visit_budget):
+                                        if right_static.kind == MirTypeKind.F64:
+                                            return Some(MirType.f64())
                                 return Some(payload_type)
                         case _: ()
                 if val default_type = self.infer_unfolded_static_expr_type_bounded(right, depth + 1, visit_budget):
@@ -617,6 +711,12 @@ fn hir_type_is_array(type_: HirType) -> bool:
         case _: false
 
 fn runtime_module_initializer_supported(const_: HirConst) -> bool:
+    # A top-level statement of any kind (`if`, `for`, `while`, a call).
+    if hir_const_is_unit_typed(const_):
+        return true
+    # `val H: i64? = 3`: the option is made at run time, never a plain constant.
+    if hir_type_is_scalar_option_v1(const_.type_):
+        return true
     match const_.value.kind:
         case IntLit(_, _) | FloatLit(_, _) | FloatLexeme(_, _) | BoolLit(_): false
         # A signed or bit-inverted numeric literal (`val NEG = -1`,
@@ -715,9 +815,138 @@ fn runtime_module_initializer_type_fallback(const_: HirConst) -> bool:
         # here; `lower_runtime_module_initializers_named` lowers `None` with
         # the ordinary expression path, giving a none-initialized slot.
         case Optional(_): true
+        # No type: the name of a function or a type stays what it is, any other
+        # expression is a value.
+        case Infer(_, _) | Error | Any | Function(_, _, _):
+            module_initializer_reads_value_v1(const_.value.kind)
+        case Unit | Char: false
+        # A record, list, dict or tuple named by, or taken out of, another
+        # module value. Without a slot each read evaluated the initializer
+        # again and saw what the other one holds by then.
+        case _:
+            match const_.value.kind:
+                case Lambda(_, _, _): false
+                case _: true
+
+fn module_initializer_reads_value_v1(kind: HirExprKind) -> bool:
+    match kind:
+        case Field(_, _, _) | Index(_, _) | TupleIndex(_, _) | Unwrap(_) | NullCoalesce(_, _) | OptionalChain(_, _): true
+        case If(_, _, _) | IfChain(_, _) | MatchCase(_, _) | Block(_) | StructLit(_, _): true
         case _: false
 
-fn runtime_module_initializers_in_declaration_order(consts: [HirConst]) -> [HirConst]:
+fn mir_dynamic_local_prereqs_v1(dynamic: [HirConst], functions: [HirFunction]) -> [[i64]]:
+    """For each dynamic initializer at index `i` (already sorted by need), return
+    the sorted earlier indices `j < i` of same-module initializers or top-level
+    statements that `dynamic[i]` depends on directly or through local functions."""
+    var sym_to_idx: Dict<i64, i64> = {}
+    var idx = 0
+    while idx < dynamic.len():
+        val item: HirConst = dynamic[idx]
+        sym_to_idx[item.symbol.id] = idx
+        idx = idx + 1
+    var fn_by_id: Dict<i64, i64> = {}
+    var fn_by_name: Dict<text, [i64]> = {}
+    var fi = 0
+    while fi < functions.len():
+        val fn_: HirFunction = functions[fi]
+        fn_by_id[fn_.symbol.id] = fi
+        var by_name: [i64] = fn_by_name.get(fn_.name) ?? []
+        by_name.push(fi)
+        fn_by_name[fn_.name] = by_name
+        fi = fi + 1
+    # Track which top-level statements (`_expr_*`) touch each dynamic global.
+    var stmt_touches: Dict<i64, [i64]> = {}
+    var si = 0
+    while si < dynamic.len():
+        val st: HirConst = dynamic[si]
+        if st.name.starts_with("_expr_"):
+            var sq: [HirNode] = [HirNode.Expr(st.value)]
+            var sqi = 0
+            while sqi < sq.len():
+                val node: HirNode = sq[sqi]
+                sqi = sqi + 1
+                match node:
+                    case HirNode.Expr(expr):
+                        if expr == None:
+                            continue
+                        match expr.kind:
+                            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                                if sym_to_idx.has(sym.id):
+                                    var list: [i64] = stmt_touches.get(sym.id) ?? []
+                                    if not list.contains(si):
+                                        list.push(si)
+                                        stmt_touches[sym.id] = list
+                            case _: ()
+                    case _: ()
+                for child in hir_children_of(node):
+                    sq.push(child)
+        si = si + 1
+    var out: [[i64]] = []
+    var i = 0
+    while i < dynamic.len():
+        val cur: HirConst = dynamic[i]
+        var needed: Dict<i64, bool> = {}
+        var visited_fns: Dict<i64, bool> = {}
+        var pending: [HirNode] = [HirNode.Expr(cur.value)]
+        var pi = 0
+        while pi < pending.len():
+            val node: HirNode = pending[pi]
+            pi = pi + 1
+            match node:
+                case HirNode.Expr(expr):
+                    if expr == None:
+                        continue
+                    match expr.kind:
+                        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                            if sym_to_idx.has(sym.id):
+                                val dep_idx = sym_to_idx[sym.id]
+                                if dep_idx < i and not needed.has(dep_idx):
+                                    needed[dep_idx] = true
+                                    val dep_const: HirConst = dynamic[dep_idx]
+                                    pending.push(HirNode.Expr(dep_const.value))
+                                if stmt_touches.has(sym.id):
+                                    for st_idx in stmt_touches[sym.id]:
+                                        if st_idx < i and not needed.has(st_idx):
+                                            needed[st_idx] = true
+                                            val st_const: HirConst = dynamic[st_idx]
+                                            pending.push(HirNode.Expr(st_const.value))
+                            if fn_by_id.has(sym.id) and not visited_fns.has(sym.id):
+                                visited_fns[sym.id] = true
+                                val callee_fn: HirFunction = functions[fn_by_id[sym.id]]
+                                for cn in hir_children_of_block(callee_fn.body):
+                                    pending.push(cn)
+                        case HirExprKind.MethodCall(_, method, _, resolution) | HirExprKind.StaticCall(_, method, _, resolution):
+                            match resolution:
+                                case MethodResolution.InstanceMethod(_, mid) | MethodResolution.TraitMethod(_, mid) | MethodResolution.FreeFunction(mid) | MethodResolution.StaticMethod(_, mid):
+                                    if fn_by_id.has(mid.id) and not visited_fns.has(mid.id):
+                                        visited_fns[mid.id] = true
+                                        val mfn: HirFunction = functions[fn_by_id[mid.id]]
+                                        for cn in hir_children_of_block(mfn.body):
+                                            pending.push(cn)
+                                case MethodResolution.Unresolved:
+                                    if fn_by_name.has(method):
+                                        for mfi in fn_by_name[method]:
+                                            val mfn: HirFunction = functions[mfi]
+                                            if not visited_fns.has(mfn.symbol.id):
+                                                visited_fns[mfn.symbol.id] = true
+                                                for cn in hir_children_of_block(mfn.body):
+                                                    pending.push(cn)
+                                case _: ()
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                pending.push(child)
+        var ordered: [i64] = []
+        var j = 0
+        while j < i:
+            if needed.has(j):
+                ordered.push(j)
+            j = j + 1
+        out.push(ordered)
+        i = i + 1
+    out
+
+fn runtime_module_initializers_in_declaration_order(consts: [HirConst], script_steps: Dict<i64, text> = {}) -> [HirConst]:
     # Sort INDICES over parallel scalar key arrays, never moving composite
     # HirConst elements between array slots. The previous insertion sort
     # read AND rewrote `dynamic[j + 1]` element-wise; Stage-2 stores array
@@ -735,7 +964,7 @@ fn runtime_module_initializers_in_declaration_order(consts: [HirConst]) -> [HirC
     var di = 0
     while di < consts.len():
         val const_: HirConst = consts[di]
-        if runtime_module_initializer_supported(const_):
+        if script_steps.contains_key(const_.symbol.id) or runtime_module_initializer_supported(const_):
             order.push(di)
             # Retained-HIR decode can nil-fill trailing fields of an
             # old-schema receipt (span included); a nil span must not reach
@@ -812,6 +1041,12 @@ fn mir_layout_canonical_module_name(name: text) -> text:
 pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetContext) -> MirLowering:
     val empty_loop_stack: [(BlockId, BlockId)] = []
     val empty_errors: [MirError] = []
+    # Keep every MirLowering field up through target_context explicitly
+    # initialized in exact declaration order (zero omissions): pre-2026-12-24
+    # bootstrap producers (e.g. rc85) index struct_field_type_name positionally
+    # in prescan_expr_for_struct_types, so omitting any field before a nested
+    # struct shifts its type entry onto a scalar slot and SIGSEGVs in
+    # copy_struct_value_recursive on non-`me` methods.
     MirLowering(
         builder: MirBuilder.new(),
         symbols: symbols,
@@ -845,6 +1080,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         native_trait_cast_id_first: {},
         native_trait_cast_id_second: {},
         native_trait_thunks: [],
+        native_trait_tables: [],
         composite_layout_digests: {},
         composite_layout_owner_counts: {},
         external_layout_traces: [],
@@ -878,8 +1114,8 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         struct_field_type_ownership_key: {},
         struct_field_type_name: {},
         struct_field_type_param: {},
-        struct_field_over_type_param: {},
         struct_type_param_names: {},
+        struct_field_over_type_param: {},
         generic_instance_field_types: {},
         generic_instance_field_struct_names: {},
         erased_callback_record_bindings: {},
@@ -905,7 +1141,10 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         trait_impl_owner_seen: {},
         trait_impl_methods: {},
         trait_impl_closure_complete: false,
+        mark_field_access: false,
         devirtualized_calls: 0,
+        trait_impl_provider_index_builds: 0,
+        trait_impl_provider_relocations: 0,
         trait_impl_provider_modules: [],
         enum_payload_struct_names: {},
         enum_single_payload_types: {},
@@ -918,6 +1157,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         runtime_array_locals: {},
         runtime_dict_locals: {},
         collection_literal_operands: {},
+        fresh_tuple_keys: [],
         collection_literal_ordinals: {},
         runtime_elem_value_type: {},
         inferred_array_elem_state: {},
@@ -926,12 +1166,16 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         tagged_text_locals: {},
         fresh_text_temps: {},
         decoded_text_option_locals: {},
+        erased_scalar_result_types: {},
         exists_collection_locals: {},
         exists_scalar_word_locals: {},
+        kept_exists_int_locals: {},
         presence_word_locals: {},
         option_none_locals: {},
         empty_array_lit_locals: {},
         option_value_locals: {},
+        native_trait_concrete_option_locals: {},
+        erased_flat_opt_tuple_slots: {},
         nil_locals: {},
         untyped_result_ctor_locals: {},
         untyped_ok_ctor_payload_types: {},
@@ -949,13 +1193,21 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         enum_runtime_id_names: {},
         lambda_bindings: {},
         lambda_capture_snapshot: {},
+        lambda_scope_body: [],
+        outside_function_body: false,
+        module_var_ids: {},
         current_has_vhdl_metadata: false,
         current_gpu_kernel_target: "",
         current_gpu_lowering_caps: gpu_kernel_lowering_caps_none(),
         current_fn_returns_bool: false,
         current_fn_is_method: false,
         expected_enum_construct_hir_type: None,
+        current_rti_consumer_params: [],
         canonical_type_symbols: {},
+        canonical_type_symbol_names: {},
+        canonical_type_reverse_scan_rows: 0,
+        canonical_type_symbols_epoch: 0,
+        canonical_type_symbols_promoted_epoch: -1,
         global_symbol_ids: {},
         imported_global_initializers: {},
         # mcp_native_build_post_mono_nil_contains_2026-09-01: these two were
@@ -983,6 +1235,8 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         callable_text_value_abi: {},
         module_fn_params: {},
         lowering_entry_module: false,
+        script_init_steps: {},
+        script_main_never_runs: false,
         declaration_repository: None,
         declaration_enum_provider_keys: {},
         declaration_enum_positions: {},
@@ -990,7 +1244,17 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         declaration_parameter_defaults: {},
         declaration_parameter_defaults_ambiguous: {},
         declaration_field_defaults: {},
-        declaration_field_default_owners: {}
+        declaration_field_default_owners: {},
+        m6_release_drops_enabled: false,
+        current_fn_is_no_alloc: false,
+        m6_pointer_identity_depth: 0,
+        m6_dead_store_sites: {},
+        m6_owned_local_array_syms: {},
+        m6_copied_array_locals: {},
+        m6_array_copy_depth: 0,
+        m6_fresh_struct_prim_fields: {},
+        m6_struct_ctor_copy_params: {},
+        rsf_body_flags_cache: {}
     )
 
 impl MirLowering:
@@ -1000,6 +1264,13 @@ impl MirLowering:
 
     static fn new_for_target(symbols: SymbolTable, target_context: MirTargetContext) -> MirLowering:
         mir_lowering_for_target(symbols, target_context)
+
+    me use_release_passes(passes: MirReleasePasses):
+        self.free_param_struct_copies = passes.param_struct_copies
+        self.free_returned_structs = passes.returned_structs
+        self.free_literal_object_locals = passes.literal_object_locals
+        self.free_boxed_numbers = passes.boxed_number_rc or passes.returned_structs
+        self.m6_release_drops_enabled = passes.returned_structs or passes.value_ownership
 
     me use_explicit_semantic_policy():
         self.allow_ambient_bootstrap_policy = false
@@ -1213,11 +1484,17 @@ impl MirLowering:
         var owner = mir_layout_canonical_module_name(self.symbols.symbol_defining_module_scalar_raw(symbol.id))
         var key = "{owner}::{info_name}"
         var owner_count = 0
+        # An enum has no composite layout; a namesake struct is another type.
+        if self.symbols.symbol_is_enum_declaration_scalar_raw(symbol.id):
+            return
         # Imported type symbols can retain the consumer filename in older HIR
         # transports. Resolve that lossy spelling only against layouts actually
         # prescanned in this lowering session, and retain ambiguity explicitly.
-        if owner == "" or owner == self.current_module_id or
-           not self.composite_layout_digests.has(key):
+        # A named foreign owner is exact: never look for its type elsewhere.
+        # Nor for a type this module declares itself.
+        if owner == self.current_module_id and self.composite_layout_digests.has(key):
+            return
+        if owner == "" or owner == self.current_module_id:
             val suffix = "::{info_name}"
             for candidate in self.composite_layout_digests.keys():
                 if candidate.ends_with(suffix) and
@@ -1228,7 +1505,12 @@ impl MirLowering:
                         owner = candidate[0:candidate.len() - suffix.len()]
         if owner_count == 0 and self.composite_layout_digests.has(key):
             owner_count = self.composite_layout_owner_counts[key]
-        if owner == "" or owner == self.current_module_id or owner_count == 0:
+        if owner == "" or owner == self.current_module_id:
+            return
+        # A foreign struct or class without a registered layout is recorded with
+        # owner count 0: the native module witness then refuses to reuse the
+        # module, because a change of that layout could not be seen.
+        if owner_count == 0 and not self.symbols.symbol_is_type_declaration_scalar_raw(symbol.id):
             return
         for raw_trace in self.external_layout_traces:
             val trace: MirExternalLayoutTraceV1 = raw_trace
@@ -1237,7 +1519,7 @@ impl MirLowering:
         self.external_layout_traces.push(MirExternalLayoutTraceV1(
             consumer_module_id: self.current_module_id,
             owner_module_id: owner, type_id: info_name,
-            layout_digest: self.composite_layout_digests[key],
+            layout_digest: if owner_count == 0: "" else: self.composite_layout_digests[key],
             owner_count: owner_count))
 
     me attach_external_layout_traces():
@@ -1606,11 +1888,22 @@ impl MirLowering:
                         pti = pti + 1
                 case HirVariantKind.Struct(payload_fields):
                     payload_kind = "struct"
+                    var default_flags: [bool] = []
+                    var default_exprs: [HirExpr] = []
                     var pfi = 0
                     while pfi < payload_fields.len():
                         full_types.push(payload_fields[pfi].type_)
                         full_names.push(payload_fields[pfi].name)
+                        default_flags.push(payload_fields[pfi].has_default)
+                        default_exprs.push(payload_fields[pfi].default)
                         pfi = pfi + 1
+                    val def_bare_key = "enum_payload::{enum_def_r.name}::{variant.name}"
+                    self.struct_field_has_default[def_bare_key] = default_flags
+                    self.struct_field_default_expr[def_bare_key] = default_exprs
+                    if enum_def_r.runtime_name != "":
+                        val def_qual_key = "enum_payload::{enum_def_r.runtime_name}::{variant.name}"
+                        self.struct_field_has_default[def_qual_key] = default_flags
+                        self.struct_field_default_expr[def_qual_key] = default_exprs
                 case _: ()
             if had_bare_enum and store_payload_types and not prior_bare_diverged:
                 val bare_vk = "{enum_def_r.name}::{variant.name}"
@@ -2511,6 +2804,21 @@ impl MirLowering:
     # param spill); the tiny caller now reads every needed field off the
     # for-in element as EXPRESSIONS (the has_rt_hal class) and only
     # scalars/small composites cross.
+    me register_link_param_defaults_v1(link_name: text, params: [HirParam], owner: text):
+        """Record a function's parameters under every spelling of its link name
+        that a call site looks up (`pad_trailing_default_args`).
+
+        The importing side spells the module path with `-` as `_`, and
+        `symbol_to_operand` rewrites "Owner::method" to "Owner.method" before
+        the lookup, so a row under the raw link name alone would be missed."""
+        bootstrap_fn_param_defaults_register(link_name, params, owner)
+        val sanitized = link_name.replace("-", "_")
+        if sanitized != link_name:
+            bootstrap_fn_param_defaults_register(sanitized, params, owner)
+        val dotted = link_name.replace("::", ".")
+        if dotted != link_name:
+            bootstrap_fn_param_defaults_register(dotted, params, owner)
+
     me prescan_one_function_v1(module_name: text, module_symbols: SymbolTable, fn_symbol: SymbolId,
             fn_name: text, fn_is_extern: bool, fn_is_method: bool,
             fn_is_static: bool, fn_has_export_attr: bool,
@@ -2664,21 +2972,9 @@ impl MirLowering:
         val default_owner = mir_layout_canonical_module_name(module_name)
         bootstrap_fn_param_defaults_register(fn_name, fn_params, default_owner)
         if prescan_call_name != fn_name:
-            bootstrap_fn_param_defaults_register(prescan_call_name, fn_params, default_owner)
-            val prescan_defaults_sanitized = prescan_call_name.replace("-", "_")
-            if prescan_defaults_sanitized != prescan_call_name:
-                bootstrap_fn_param_defaults_register(prescan_defaults_sanitized, fn_params, default_owner)
-        # `symbol_to_operand` (method_calls_literals.spl:3207) ALWAYS
-        # rewrites the symbol's raw "Owner::method" spelling to
-        # "Owner.method" before it ever reaches `direct_call_extern_name`,
-        # so a method-call lookup against the raw "::" spelling above
-        # would miss even for a SAME-module instance/static method.
-        # Register the dot-joined spelling too so the pad's lookup key
-        # matches exactly what the call site actually looks up.
-        if prescan_call_name.contains("::"):
-            val prescan_defaults_dotted = prescan_call_name.replace("::", ".")
-            if prescan_defaults_dotted != prescan_call_name:
-                bootstrap_fn_param_defaults_register(prescan_defaults_dotted, fn_params, default_owner)
+            self.register_link_param_defaults_v1(prescan_call_name, fn_params, default_owner)
+        elif fn_name.contains("::"):
+            bootstrap_fn_param_defaults_register(fn_name.replace("::", "."), fn_params, default_owner)
         if not fn_is_method:
             bootstrap_fn_ret_hir_type_register(fn_name, fn_return_type)
         # Cross-module METHOD return types (native_build_cross_module_
@@ -2698,18 +2994,31 @@ impl MirLowering:
             # with `_hir_symbol_owner_module`-sanitized module segments
             # (dashes -> underscores), while the defining module's own
             # symbol keeps the raw directory-derived name. Register the
-            # sanitized spelling too so the importing-side name-keyed
-            # lookup hits.
+            # sanitized and dotted spellings too so qualified lookups hit.
             val prescan_sanitized_name = prescan_call_name.replace("-", "_")
             if prescan_sanitized_name != prescan_call_name:
                 bootstrap_fn_ret_hir_type_register(prescan_sanitized_name, fn_return_type)
+            val prescan_dotted_name = prescan_call_name.replace("::", ".")
+            if prescan_dotted_name != prescan_call_name:
+                bootstrap_fn_ret_hir_type_register(prescan_dotted_name, fn_return_type)
+                val prescan_dotted_sanitized = prescan_dotted_name.replace("-", "_")
+                if prescan_dotted_sanitized != prescan_dotted_name and prescan_dotted_sanitized != prescan_sanitized_name:
+                    bootstrap_fn_ret_hir_type_register(prescan_dotted_sanitized, fn_return_type)
             var prescan_param_tys: [HirType] = []
             for prescan_param in fn_params:
                 prescan_param_tys.push(prescan_param.type_)
-            bootstrap_fn_param_hir_types_register(fn_name, prescan_param_tys)
+            if not fn_is_method:
+                bootstrap_fn_param_hir_types_register(fn_name, prescan_param_tys)
             # Relocated callables use this exact admitted link, not the bare name.
             # Keep symbol-free admission and ambiguity checks in the registry.
             bootstrap_fn_param_hir_types_register(prescan_call_name, prescan_param_tys)
+            if prescan_sanitized_name != prescan_call_name:
+                bootstrap_fn_param_hir_types_register(prescan_sanitized_name, prescan_param_tys)
+            if prescan_dotted_name != prescan_call_name:
+                bootstrap_fn_param_hir_types_register(prescan_dotted_name, prescan_param_tys)
+                val prescan_param_dotted_sanitized = prescan_dotted_name.replace("-", "_")
+                if prescan_param_dotted_sanitized != prescan_dotted_name and prescan_param_dotted_sanitized != prescan_sanitized_name:
+                    bootstrap_fn_param_hir_types_register(prescan_param_dotted_sanitized, prescan_param_tys)
             # ABI param record for importers that see no callable type (no `->`,
             # module_callable_types.spl declared_imported_surface_callable_type
             # returns nil). The lists above hold provider-local SymbolIds --
@@ -2748,6 +3057,78 @@ impl MirLowering:
                 return false
             case _: return false
 
+    me hir_type_is_plainly_free_of_t_v1(ty: HirType, symbols: SymbolTable) -> bool:
+        """No value of a type parameter can come out of `ty`. False where that is not
+        plain: hir_type_mentions_type_param_v1 does not look into a function type."""
+        match ty.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: true
+            case HirTypeKind.Unit: true
+            case HirTypeKind.Named(_, args): self.hir_types_are_plainly_free_of_t_v1(args, symbols) and not self.hir_type_mentions_type_param_v1(ty, symbols)
+            case HirTypeKind.Tuple(items): self.hir_types_are_plainly_free_of_t_v1(items, symbols)
+            case HirTypeKind.Function(params, ret, _): self.hir_types_are_plainly_free_of_t_v1(params, symbols) and self.hir_type_is_plainly_free_of_t_v1(ret, symbols)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
+            case HirTypeKind.Dict(key, value) | HirTypeKind.Result(key, value): self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_plainly_free_of_t_v1(value, symbols)
+            case _: false
+
+    me hir_types_are_plainly_free_of_t_v1(types: [HirType], symbols: SymbolTable) -> bool:
+        for ty in types:
+            if not self.hir_type_is_plainly_free_of_t_v1(ty, symbols): return false
+        true
+
+    me hir_type_is_erased_dict_param_safe_v1(ty: HirType, symbols: SymbolTable) -> bool:
+        """True when a parameter of an `#erased-dict-class` method can only
+        carry values compatible with the tagged RuntimeValue `T` ABI after the
+        call-site argument encoder runs (`encode_erased_dict_arg_v1`): concrete
+        plain values, bare `T`, `T?`, `[..]`, `Dict<K, ..>`, `Result<.., ..>`,
+        tuples, and generic structs/classes/enums whose `T` slots are encoded
+        on a copy at the call site. A function is one when each `T` in its type
+        is bare: a callback returns a concrete raw `T?`."""
+        if self.hir_type_is_plainly_free_of_t_v1(ty, symbols): return true
+        if self.hir_type_is_bare_type_param_v1(ty, symbols): return true
+        match ty.kind:
+            case HirTypeKind.Optional(inner):
+                return self.hir_type_is_erased_dict_param_safe_v1(inner, symbols)
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+                return self.hir_type_is_erased_dict_param_safe_v1(inner, symbols)
+            case HirTypeKind.Dict(key, value):
+                return self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_erased_dict_param_safe_v1(value, symbols)
+            case HirTypeKind.Result(ok_ty, err_ty):
+                return self.hir_type_is_erased_dict_param_safe_v1(ok_ty, symbols) and self.hir_type_is_erased_dict_param_safe_v1(err_ty, symbols)
+            case HirTypeKind.Tuple(elems):
+                for elem in elems:
+                    if not self.hir_type_is_erased_dict_param_safe_v1(elem, symbols): return false
+                return true
+            case HirTypeKind.Named(sym, type_args):
+                if type_args.len() == 2:
+                    if val dict_info = symbols.get_symbol_raw(sym.id):
+                        if dict_info.name == "Dict":
+                            return self.hir_type_is_plainly_free_of_t_v1(type_args[0], symbols) and self.hir_type_is_erased_dict_param_safe_v1(type_args[1], symbols)
+                if type_args.len() > 0:
+                    if val info = symbols.get_symbol_raw(sym.id):
+                        if info.kind == SymbolKind.Struct or info.kind == SymbolKind.Class or info.kind == SymbolKind.Enum:
+                            for arg_ty in type_args:
+                                if not self.hir_type_is_erased_dict_param_safe_v1(arg_ty, symbols): return false
+                            return true
+                return false
+            case HirTypeKind.Function(params, ret, _):
+                for param in params + [ret]:
+                    if not self.hir_type_is_bare_type_param_v1(param, symbols) and not self.hir_type_is_plainly_free_of_t_v1(param, symbols): return false
+                return true
+            case _: return false
+
+    me hir_type_fn_mentions_type_param_v1(ty: HirType, symbols: SymbolTable) -> bool:
+        match ty.kind:
+            case HirTypeKind.Function(params, ret, _):
+                for p in params:
+                    if self.hir_type_mentions_type_param_v1(p, symbols) or self.hir_type_fn_mentions_type_param_v1(p, symbols):
+                        return true
+                return self.hir_type_mentions_type_param_v1(ret, symbols) or self.hir_type_fn_mentions_type_param_v1(ret, symbols)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+                return self.hir_type_fn_mentions_type_param_v1(inner, symbols)
+            case HirTypeKind.Dict(k, v) | HirTypeKind.Result(k, v):
+                return self.hir_type_fn_mentions_type_param_v1(k, symbols) or self.hir_type_fn_mentions_type_param_v1(v, symbols)
+            case _: return false
+
     me hir_type_is_bare_type_param_v1(ty: HirType, symbols: SymbolTable) -> bool:
         match ty.kind:
             case HirTypeKind.TypeParam(_, _): return true
@@ -2767,8 +3148,13 @@ impl MirLowering:
         param there would turn a coherent field round-trip into a x8."""
         if class_def.type_params.len() == 0: return
         var has_dict_t = false
+        var only_dicts = true
         for field in class_def.fields:
-            if not self.hir_type_mentions_type_param_v1(field.type_, symbols): continue
+            if self.hir_type_fn_mentions_type_param_v1(field.type_, symbols):
+                return
+            if not self.hir_type_mentions_type_param_v1(field.type_, symbols):
+                if not self.hir_type_is_plainly_free_of_t_v1(field.type_, symbols): only_dicts = false
+                continue
             match field.type_.kind:
                 case HirTypeKind.Dict(key, value):
                     if self.hir_type_mentions_type_param_v1(key, symbols): return
@@ -2789,6 +3175,8 @@ impl MirLowering:
             # another module is distinct (see erased_method_owner_key_v1).
             if val class_info = symbols.get_symbol_raw(class_def.symbol.id):
                 bootstrap_fn_ret_err_shape_register((class_info.defining_module ?? "") + "|" + class_info.name + "#erased-dict-class", "1")
+                if only_dicts:
+                    bootstrap_fn_ret_err_shape_register((class_info.defining_module ?? "") + "|" + class_info.name + "#erased-dict-class-only", "1")
 
     me erased_method_owner_name_v1(method_symbol_name: text) -> text:
         """Module-qualified owner class of a method symbol name
@@ -2815,6 +3203,18 @@ impl MirLowering:
         if owner == "": return
         if (bootstrap_fn_ret_err_shape_lookup(class_marker) ?? "") != "1":
             return
+        # A result with a `T` inside (`T?`, `Result<T, E>`, `(i64, T)`, ..) where
+        # every parameter is compatible with the tagged dict-class `T` ABI
+        # (concrete, bare `T`, `T?`, `[T]`, `Dict<K, T>`), in a class whose
+        # other fields are plainly free of `T`: each `T` is a tagged
+        # RuntimeValue word, which the caller decodes (decode_erased_dict_result_v1).
+        var stored_word = self.hir_type_mentions_type_param_v1(fn_return_type, module_symbols) and not self.hir_type_is_bare_type_param_v1(fn_return_type, module_symbols) and (bootstrap_fn_ret_err_shape_lookup(class_marker + "-only") ?? "") == "1"
+        for word_param in fn_params:
+            if word_param.name != "self" and not self.hir_type_is_erased_dict_param_safe_v1(word_param.type_, module_symbols):
+                stored_word = false
+        if stored_word:
+            bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name), "1")
+            bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name.replace("::", ".")), "1")
         var erased_flags = ""
         var erased_any = false
         for erased_param in fn_params:
@@ -2822,7 +3222,16 @@ impl MirLowering:
                 erased_any = true
                 erased_flags = erased_flags + "1"
             else:
-                erased_flags = erased_flags + "0"
+                var is_erased_opt = false
+                match erased_param.type_.kind:
+                    case HirTypeKind.Optional(opt_p_inner):
+                        is_erased_opt = self.hir_type_is_bare_type_param_v1(opt_p_inner, module_symbols)
+                    case _: ()
+                if is_erased_opt:
+                    erased_any = true
+                    erased_flags = erased_flags + "2"
+                else:
+                    erased_flags = erased_flags + "0"
         if erased_any:
             val dotted = call_name.replace("::", ".")
             bootstrap_fn_ret_err_shape_register(mir_method_erased_params_key_v1(call_name), erased_flags)
@@ -3046,6 +3455,11 @@ impl MirLowering:
         val scoped_archive_symbols: [i64]? = None
         val scoped_archive_globals: MirModule? = None
         val scoped_archive_thunks: [MirFunction] = []
+        # A previous module that aborted after begin never promoted its
+        # registry journal/staging delta; discard defensively outside any
+        # active scope (`state == 0`) so replacement handles live outside
+        # any doomed arena and unscoped fallbacks never read stale staged rows.
+        bootstrap_fn_registries_discard_delta_v1()
         if not transient_array_scope_begin_v1():
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 0))
             # Loud, unconditional: an unscoped module retains its whole
@@ -3056,13 +3470,11 @@ impl MirLowering:
                 scoped_archive_globals, scoped_archive_thunks))
         scope_decisions = scope_decisions | 1
         # Stores into `rti` bump its epoch; read it once the scope is live.
-        val rti_epoch_at_begin = self.rti.mutation_epoch
-        # A previous module that aborted after begin never promoted its
-        # registry journal; those rows died with its scope.
-        bootstrap_fn_registries_discard_delta_v1()
-        val reverse_token = reverse_reference_module_begin_v1()
+        var rti_epoch_at_begin = self.rti.mutation_epoch
+        var reverse_token = reverse_reference_module_begin_v1()
         if reverse_token < 0:
             val _ended = transient_array_scope_end_v1()
+            bootstrap_fn_registries_discard_delta_v1()
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 1))
             return Err("transient MIR scope reverse-reference owner unavailable for {module.name}")
         # Provider type copies relocated into this module's table during THIS
@@ -3072,15 +3484,64 @@ impl MirLowering:
         val retract_provider_types = self.retract_provider_type_relocations or
             (mir_lower_env_get("SIMPLE_MIR_RETRACT_PROVIDER_TYPES") ?? "") == "1"
         self.journal_provider_type_relocations = retract_provider_types
-        val lowered: MirModule = self.lower_module(module, providers, is_entry_module, scoped_archive_symbols,
-            scoped_archive_globals, scoped_archive_thunks)
+        # Structured 3-phase scoped lowering invariant:
+        # `transient_array_scope_end_v1()` (inside `checkpoint_fn_transient_scope_v1`)
+        # MUST NEVER run while any inner frame that allocated by-value struct
+        # parameter copies (`HirModule`, `guarded_module`, etc.) inside Scope #1
+        # is still active on the call stack (otherwise its epilogue
+        # `free_param_struct_copies` / `free_returned_structs` double-frees
+        # pointers already freed by `transient_array_scope_end_v1()`).
+        #
+        # Phase 1 (`lower_module_setup_for_emit_v1` -> `lower_module_guarded_setup_v1`)
+        # runs cfg/script-main guards and module setup inside Scope #1 and
+        # RETURNS ONLY SCALARS before any checkpoint runs, so every inner
+        # `HirModule` copy is cleanly freed by its own epilogue while Scope #1
+        # is still live.
+        # Phase 2 (`lower_module_emit_checkpointed_v1`) takes ZERO struct
+        # parameters (only scalars + `me self`) and runs the per-function emit
+        # and checkpoint loop directly beneath `lower_module_transient_scoped`
+        # (whose own `module` param copy was allocated BEFORE Scope #1 on the
+        # persistent heap).
+        # Phase 3 runs post-emit hooks, short-call contracts, and ledger
+        # resolution inside the final live transient scope before final pause/end.
+        _mir_fn_checkpoint_reverse_token_v1 = reverse_token
+        _mir_fn_checkpoint_rti_epoch_v1 = rti_epoch_at_begin
+        _mir_fn_checkpoint_failed_v1 = false
+        val saved_trace_scope_depth = mir_trace_scope_enter()
+        val (setup_status, fn_values_count, bootstrap_trace, trace_enabled) =
+            self.lower_module_setup_for_emit_v1(module, providers, is_entry_module,
+                scoped_archive_symbols, scoped_archive_globals, scoped_archive_thunks)
+        var emit_ok = true
+        if setup_status == 0:
+            emit_ok = self.lower_module_emit_checkpointed_v1(
+                fn_values_count, bootstrap_trace, trace_enabled)
+        reverse_token = _mir_fn_checkpoint_reverse_token_v1
+        rti_epoch_at_begin = _mir_fn_checkpoint_rti_epoch_v1
         self.journal_provider_type_relocations = false
+        if not emit_ok or _mir_fn_checkpoint_failed_v1:
+            _mir_fn_checkpoint_failed_v1 = false
+            mir_trace_scope_exit(saved_trace_scope_depth)
+            return Err("transient MIR per-function checkpoint failed for {module.name}")
+        if setup_status == 0:
+            self.lower_module_finish_non_bootstrap_v1(bootstrap_trace)
+        if self.verification_capture_error == "":
+            self.publish_short_call_contracts(module)
+        if setup_status == 0:
+            self.release_per_function_working_data_v1()
+        val symbol_writes = mir_symbol_write_ledger_resolve(self.symbol_write_ledger)
+        if symbol_writes.is_err():
+            self.error_fatal(symbol_writes.unwrap_err(), None)
+        self.symbol_write_ledger = mir_symbol_write_ledger_legacy()
+        mir_trace_scope_exit(saved_trace_scope_depth)
+        var lowered: MirModule = self.builder.module
+        lowered.attr_sites = module.attr_sites
         mir_section_profile_mark("s1_lowered", module.name)
-        # Function-local lookup tables are scratch. The completed MIR owns its
+        # Function-local lookup tables and builder scratch buffers are dead
+        # once the module finishes lowering. The completed MIR owns its
         # locals/blocks, while cross-module declaration/default/layout facts
         # have separate retained roots. Clear these before promotion so the
-        # last function's transient indexes can be reclaimed with this scope.
-        self.reset_function_local_tracking()
+        # last function's transient buffers/indexes can be reclaimed with this scope.
+        self.release_per_function_working_data_v1()
         self.vm_stmt_match_keys = {}
         self.vm_reported = {}
         # These consumer-local trait lookup tables are rebuilt at the start of
@@ -3136,13 +3597,16 @@ impl MirLowering:
             self.global_statics_by_id = {}
             self.global_constants_by_id = {}
             self.global_const_exprs = {}
+            self.module_var_ids = {}
             self.exact_extern_signatures = {}
             self.runtime_value_extern_abis = {}
             self.adapted_file_write_bytes_externs = {}
             self.collection_literal_operands = {}
+            self.fresh_tuple_keys = []
             self.collection_literal_ordinals = {}
             self.module_fn_declared_returns = {}
             self.module_fn_params = {}
+        self.module_me_methods = {}
         if not self.ambient_bootstrap_enabled():
             self.field_map = {}
             self.bitfield_map = {}
@@ -3314,21 +3778,22 @@ impl MirLowering:
         # adapted text signatures must retain their existing lowering.
         if not declaration.is_extern or declaration.is_method or declaration.is_async or declaration.type_params.len() != 0 or declaration.is_generic_template:
             return
-        if not mir_exact_extern_type_v1(declaration.return_type, true):
+        val float_bits = mir_float_bits_extern_v1(declaration)
+        if not float_bits and not mir_exact_extern_type_v1(declaration.return_type, true):
             return
         var parameters: [MirType] = []
         for raw_parameter in declaration.params:
             val parameter: HirParam = raw_parameter
-            if parameter.has_default or not mir_exact_extern_type_v1(parameter.type_, false):
+            if parameter.has_default or (not float_bits and not mir_exact_extern_type_v1(parameter.type_, false)):
                 return
             parameters.push(self.lower_type(parameter.type_))
         if declaration.symbol.id < 0:
             return
-        var signatures = self.exact_extern_signatures
-        signatures[declaration.symbol.id] = MirSignature(params: parameters,
+        # Through the field, as the runtime-value row above: storing a bound
+        # dict back copies the table for every extern declaration.
+        self.exact_extern_signatures[declaration.symbol.id] = MirSignature(params: parameters,
             return_type: self.lower_type(declaration.return_type), is_variadic: false,
             params_known: true)
-        self.exact_extern_signatures = signatures
 
     me lower_module(module: HirModule, providers: [HirModule] = [], is_entry_module: bool = true,
             archive_function_symbols: [i64]? = None, archive_primary_globals: MirModule? = None,
@@ -3338,7 +3803,7 @@ impl MirLowering:
         # enter/exit pair wraps the guarded body so every early return there
         # restores the scope depth; nested lowering inherits the outer decision.
         val saved_trace_scope_depth = mir_trace_scope_enter()
-        val guarded_module = self.apply_decl_cfg_guards(module)
+        val guarded_module = self.script_main_prepare_v1(self.apply_decl_cfg_guards(module), is_entry_module)
         var result = self.lower_module_guarded_v1(guarded_module, providers, is_entry_module,
             archive_function_symbols, archive_primary_globals, archive_trait_thunks)
         # Attribute access sites ride along as metadata (data plan W2b).
@@ -3352,10 +3817,53 @@ impl MirLowering:
         mir_trace_scope_exit(saved_trace_scope_depth)
         result
 
+    me lower_module_setup_for_emit_v1(module: HirModule, providers: [HirModule],
+            is_entry_module: bool, archive_function_symbols: [i64]?,
+            archive_primary_globals: MirModule?,
+            archive_trait_thunks: [MirFunction]) -> (i64, i64, bool, bool):
+        """Phase 1 of lower_module_transient_scoped: run cfg/script-main guards
+        and module setup up to populating `self.lower_emit_fn_values`. Returns
+        ONLY scalars so this frame and `lower_module_guarded_setup_v1` exit (and
+        run their struct-param / returned-struct epilogue frees) while Scope #1
+        is still live, before any per-function checkpoint can end Scope #1."""
+        val guarded_module = self.script_main_prepare_v1(self.apply_decl_cfg_guards(module), is_entry_module)
+        self.lower_module_guarded_setup_v1(guarded_module, providers, is_entry_module,
+            archive_function_symbols, archive_primary_globals, archive_trait_thunks)
+
+    me lower_module_finish_non_bootstrap_v1(bootstrap_trace: bool):
+        """Post-emit tail shared by lower_module_guarded_v1 and Phase 3 of
+        lower_module_transient_scoped."""
+        if bootstrap_trace:
+            print "[mir-lower] lower_module:done"
+        self.publish_native_trait_thunks(false)
+        self.attach_external_layout_traces()
+
     me lower_module_guarded_v1(module: HirModule, providers: [HirModule] = [], is_entry_module: bool = true,
             archive_function_symbols: [i64]? = None, archive_primary_globals: MirModule? = None,
             archive_trait_thunks: [MirFunction] = []) -> MirModule:
-        """Lower HIR module to MIR."""
+        """Lower HIR module to MIR (non-checkpointed path)."""
+        val (setup_status, _fn_values_count, bootstrap_trace, trace_enabled) = self.lower_module_guarded_setup_v1(
+            module, providers, is_entry_module,
+            archive_function_symbols, archive_primary_globals, archive_trait_thunks)
+        if setup_status != 0:
+            return self.builder.module
+        self.lower_module_emit_all_v1(module, archive_function_symbols, bootstrap_trace, trace_enabled)
+        self.lower_module_finish_non_bootstrap_v1(bootstrap_trace)
+        self.publish_short_call_contracts(module)
+        self.release_per_function_working_data_v1()
+        self.builder.module
+
+    me lower_module_guarded_setup_v1(module: HirModule, providers: [HirModule] = [], is_entry_module: bool = true,
+            archive_function_symbols: [i64]? = None, archive_primary_globals: MirModule? = None,
+            archive_trait_thunks: [MirFunction] = []) -> (i64, i64, bool, bool):
+        """Lower HIR module setup through prescan, generic-spec arming, and
+        `self.lower_emit_fn_values` population.
+
+        Returns `(status, fn_values_count, bootstrap_trace, trace_enabled)`:
+        - status == 0: normal non-bootstrap setup complete; ready to emit
+        - status == 1: ambient bootstrap-flat path already completed
+        - status == 2: verification-capture error early exit
+        """
         # A lowering instance can serve strict and legacy modules in sequence.
         # Assign both true and false so policy never leaks between consumers.
         self.nogc_strict = module.nogc_strict
@@ -3382,6 +3890,7 @@ impl MirLowering:
             eprint("[enum-reg] lower-module-start module={module.name} functions={module.functions.len()} enums={module.enums.len()}")
         self.external_layout_traces = []
         self.collection_literal_operands = {}
+        self.fresh_tuple_keys = []
         self.collection_literal_ordinals = {}
         # Refresh before any expression can reach lower_expr_impl. This is a
         # per-module lowering session, not a process-lifetime trace cache.
@@ -3444,6 +3953,7 @@ impl MirLowering:
             val thunk: MirFunction = raw_thunk
             retained_thunks.push(thunk)
         self.native_trait_thunks = retained_thunks
+        self.native_trait_tables = []
         self.register_native_trait_declarations(module)
         if provider_session_ready:
             val trait_decl_indices: [i64] = self.provider_layout_rows_by_name.get("|mir_session|trait_decl") ?? []
@@ -3495,6 +4005,8 @@ impl MirLowering:
             val declaration: HirFunction = raw_declaration
             self.module_fn_declared_returns[declaration.symbol.id] = declaration.return_type
             self.module_fn_params[declaration.symbol.id] = declaration.params
+            if declaration.is_mutable and not declaration.is_static:
+                self.module_me_methods[declaration.symbol.id] = true
             if declaration.type_params.len() > 0:
                 val decl_call_name = mir_provider_callable_identity(self.current_module_id, declaration.name)
                 mir_register_fn_type_param_names_v1(self.current_module_id, declaration.name, decl_call_name, declaration.type_params)
@@ -3527,6 +4039,16 @@ impl MirLowering:
                 func.is_static, cold_has_export_attr_v1(func.cold), func.func_attr, is_entry_module, func.extern_link_name)
             val provider_call_name = mir_provider_function_name(module.name, module.symbols, func, is_entry_module)
             function_names.push(provider_call_name)
+            # A module loaded for its interface only reaches the prescan
+            # without its unreferenced private functions
+            # (hir_cache_interface_dead_weight_prune_v1); its full HIR is
+            # loaded again just before this lowering. Record those functions
+            # now, or a call that omits a trailing default is emitted short.
+            # Not under the bare name: two modules may share it, and a late
+            # second owner would make the row ambiguous. The declaration
+            # repository route never reads these rows.
+            if self.declaration_repository == None and provider_call_name != func.name:
+                self.register_link_param_defaults_v1(provider_call_name, func.params, self.current_module_id)
             if func.is_method and not func.is_static:
                 self.register_erased_method_params_v1(module.symbols, func.symbol, provider_call_name, func.params, func.return_type)
                 self.register_local_generic_method_params_v1(module.name, module.symbols, func, provider_call_name)
@@ -3781,6 +4303,7 @@ impl MirLowering:
         self.global_statics_by_id = {}
         self.global_constants_by_id = {}
         self.global_const_exprs = {}
+        self.module_var_ids = {}
         val bootstrap_mode = self.ambient_bootstrap_enabled()
         val trace_enabled = mir_lower_trace_enabled()
         val bootstrap_trace = bootstrap_mode and trace_enabled
@@ -3931,7 +4454,7 @@ impl MirLowering:
             # after the accumulator reset so its init function is kept, and
             # before any body is lowered -- same order as the non-bootstrap
             # path. Bug mir_bootstrap_dict_global_no_binding_2026-10-25.
-            self.lower_runtime_module_initializers(module, bs_const_vals, 0)
+            self.lower_runtime_module_initializers(module, bs_const_vals, 0, providers)
             self.rsf_ensure_bootstrap_composites_v1(module)
             self.compute_fresh_struct_returns_v1(module)
             val bootstrap_function_values: [HirFunction] = module.functions.values()
@@ -3990,6 +4513,7 @@ impl MirLowering:
                     bldr_module.functions = functions
                     bldr.module = bldr_module
                     self.builder = bldr
+                    self.release_per_function_working_data_v1()
                     if bootstrap_trace:
                         print "[mir-lower] function:added"
                 bootstrap_fni = bootstrap_fni + 1
@@ -4002,7 +4526,7 @@ impl MirLowering:
             self.publish_native_trait_thunks(true)
             self.attach_external_layout_traces()
             bootstrap_mir_modules_add(self.builder.module)
-            return self.builder.module
+            return (1, 0, bootstrap_trace, trace_enabled)
 
         # Module-local SymbolId-keyed tables must not leak across sequential
         # consumers lowered on a shared MirLowering instance.
@@ -4198,15 +4722,15 @@ impl MirLowering:
                     # HirImpl.method_return_struct_names doc comment) so a
                     # chained `.m2()` on this call's RESULT can resolve too
                     # (consumed in method_calls_literals.spl's Unresolved arm).
-                    var impl_ret_struct_name = impl_def.method_return_struct_names.get(impl_method_name)
+                    var impl_ret_struct_name: text = impl_def.method_return_struct_names.get(impl_method_name) ?? ""
                     # A leaf shared by another declaration in the closure
                     # (`Fat32Bpb` in fat32_core and fat32_hardening) is
                     # ambiguous to every field reader; record the declaring
                     # module's layout key (mir_result_ok_payload_bare_owner_2026-11-22).
                     val impl_method_sid = self.symbol_id_value(impl_method_id)
                     if local_method_return_owner.has(impl_method_sid):
-                        impl_ret_struct_name = Some(local_method_return_owner[impl_method_sid])
-                    if (impl_ret_struct_name ?? "") != "":
+                        impl_ret_struct_name = local_method_return_owner[impl_method_sid]
+                    if impl_ret_struct_name != "":
                         self.struct_method_return_names["{impl_type_name}::{impl_method_name}"] = impl_ret_struct_name
                         if impl_type_key != impl_type_name:
                             self.struct_method_return_names["{impl_type_key}::{impl_method_name}"] = impl_ret_struct_name
@@ -4214,13 +4738,16 @@ impl MirLowering:
                     # whether the method returns an Array/Slice so the call
                     # result registers into runtime_array_locals (see
                     # HirImpl.method_return_is_array doc comment).
-                    val impl_ret_is_array = impl_def.method_return_is_array.get(impl_method_name)
-                    if impl_ret_is_array != None and impl_ret_is_array:
+                    # `?? false`, never `flag != None and flag`: compiled code reads a
+                    # present `Some(false)` as true there, which marked every static
+                    # method's i64 or bool result as an array and an Option.
+                    val impl_ret_is_array: bool = impl_def.method_return_is_array.get(impl_method_name) ?? false
+                    if impl_ret_is_array:
                         self.struct_method_return_is_array["{impl_type_name}::{impl_method_name}"] = true
                         if impl_type_key != impl_type_name:
                             self.struct_method_return_is_array["{impl_type_key}::{impl_method_name}"] = true
-                    val impl_ret_is_optional = impl_def.method_return_is_optional.get(impl_method_name)
-                    if impl_ret_is_optional != None and impl_ret_is_optional:
+                    val impl_ret_is_optional: bool = impl_def.method_return_is_optional.get(impl_method_name) ?? false
+                    if impl_ret_is_optional:
                         self.struct_method_return_is_optional["{impl_type_name}::{impl_method_name}"] = true
                         if impl_type_key != impl_type_name:
                             self.struct_method_return_is_optional["{impl_type_key}::{impl_method_name}"] = true
@@ -4292,6 +4819,7 @@ impl MirLowering:
                 local_is_trait, local_is_inherent, local_is_trait or local_is_inherent)
 
         val bitfield_values = module.bitfields.values()
+        val current_mod_canon_bf = mir_layout_canonical_module_name(module.name)
         var bi = 0
         while bi < bitfield_values.len():
             val bitfield_def: HirBitfield = bitfield_values[bi]
@@ -4299,7 +4827,45 @@ impl MirLowering:
             # Key by direct .id access: symbol_id_value's match-destructure
             # of SymbolId returns nil in the interpreter, silently keying
             # the whole map by nil.
-            self.bitfield_map[sym_id.id] = self.hir_bitfield_fields(bitfield_def)
+            val bf_fields = self.hir_bitfield_fields(bitfield_def)
+            self.bitfield_map[sym_id.id] = bf_fields
+            val canonical_bf_sym = self.canonical_mir_type_symbol(sym_id)
+            if canonical_bf_sym.id >= 0:
+                self.bitfield_map[canonical_bf_sym.id] = bf_fields
+            if val bf_sym_info = module.symbols.get_symbol(Some(sym_id)):
+                val bf_owner_canon = mir_layout_canonical_module_name(bf_sym_info.defining_module ?? "")
+                val bf_owned_here = bf_owner_canon == "" or current_mod_canon_bf == "" or bf_owner_canon == current_mod_canon_bf
+                if bf_owned_here:
+                    var bf_backing = "other"
+                    match bitfield_def.backing_type.kind:
+                        case HirTypeKind.Int(bits, signed):
+                            bf_backing = if signed: "i{bits}" else: "u{bits}"
+                        case HirTypeKind.Float(fbits):
+                            bf_backing = "f{fbits}"
+                        case HirTypeKind.Bool:
+                            bf_backing = "bool"
+                        case HirTypeKind.Char:
+                            bf_backing = "char"
+                        case HirTypeKind.Str:
+                            bf_backing = "text"
+                        case HirTypeKind.Unit:
+                            bf_backing = "()"
+                        case HirTypeKind.Nil:
+                            bf_backing = "nil"
+                        case HirTypeKind.Named(nsym, _):
+                            if val ninfo = module.symbols.get_symbol(Some(nsym)):
+                                bf_backing = "named:{ninfo.name}"
+                            else:
+                                bf_backing = "named#{nsym.id}"
+                        case HirTypeKind.Infer(infer_id, infer_level):
+                            bf_backing = "infer:{infer_id}:{infer_level}"
+                        case _:
+                            bf_backing = "other"
+                    var bf_rows: [text] = ["bitfield={bitfield_def.name};backing={bf_backing}"]
+                    for raw_bf_f in bf_fields:
+                        val bf_f: HirBitfieldField = raw_bf_f
+                        bf_rows.push("field={bf_f.name};offset={bf_f.bit_offset};width={bf_f.bit_width};reserved={bf_f.is_reserved}")
+                    self.register_composite_layout_digest_v1(bf_sym_info, sha256_text(bf_rows.join("\n")))
             bi = bi + 1
 
         # Lower type definitions so headers/export wrappers can consume real MIR types.
@@ -4363,6 +4929,7 @@ impl MirLowering:
                 val id = const_.symbol.id
                 if id >= 0:
                     self.global_symbol_ids[id] = true
+                    if const_.is_mutable: self.module_var_ids[id] = true
                     if hir_const_is_unit_typed(const_):
                         self.global_const_exprs[id] = HirExpr(kind: HirExprKind.UnitLit,
                             has_type_: true, type_: const_.type_, span: const_.value.span)
@@ -4385,7 +4952,7 @@ impl MirLowering:
                 self.lower_static(const_pass)
                 coni = coni + 1
 
-            self.lower_runtime_module_initializers(module, const_vals)
+            self.lower_runtime_module_initializers(module, const_vals, -1, providers)
         # Order-independent pre-pass: walk every function body (read-only,
         # no MIR emitted) to seed struct_field_type_name from its real
         # construction sites BEFORE any function is actually lowered. See
@@ -4448,17 +5015,118 @@ impl MirLowering:
         # dict walks draw corrupted inside lower_module itself.
         if self.verification_capture_enabled:
             self.verification_prepare_calls_v1(module)
-            if self.verification_capture_error != "": return self.builder.module
+            if self.verification_capture_error != "":
+                return (2, 0, bootstrap_trace, trace_enabled)
         self.compute_fresh_struct_returns_v1(module)
-        self.lower_module_emit_all_v1(module, archive_function_symbols, bootstrap_trace, trace_enabled)
+        self.generic_spec_begin_v1(archive_function_symbols)
+        self.lower_emit_fn_values = module.functions.values()
+        val fn_values_count: i64 = self.lower_emit_fn_values.len()
+        (0, fn_values_count, bootstrap_trace, trace_enabled)
 
-        if bootstrap_trace:
-            print "[mir-lower] lower_module:done"
-        self.publish_native_trait_thunks(false)
-        self.attach_external_layout_traces()
-        self.publish_short_call_contracts(module)
+    me release_per_function_working_data_v1():
+        """Release per-function builder buffers and scratch caches after a function finishes lowering.
+
+        Preserves module-level declarations, globals, types, trait/method metadata,
+        and every function already stored in `self.builder.module.functions`.
+        """
         self.reset_function_local_tracking()
-        self.builder.module
+        var bldr = self.builder
+        bldr.current_function = None
+        bldr.current_block = BlockId.entry()
+        bldr.next_local_id = 0
+        bldr.next_block_id = 1
+        bldr.locals = []
+        bldr.blocks = []
+        bldr.instructions = []
+        bldr.current_span = None
+        bldr.enum_semantic_recording = false
+        bldr.enum_semantic_site_blocks = []
+        bldr.enum_semantic_site_indices = []
+        bldr.enum_semantic_site_calls = []
+        bldr.enum_semantic_site_nodes = []
+        bldr.enum_semantic_node = -1
+        bldr.enum_semantic_term_blocks = []
+        bldr.enum_semantic_terms = []
+        bldr.enum_semantic_term_nodes = []
+        bldr.enum_semantic_site_overflow = false
+        bldr.mut_ref_param_ptrs = []
+        bldr.mut_ref_param_values = []
+        self.builder = bldr
+        self.collection_literal_operands = {}
+        self.fresh_tuple_keys = []
+        self.erased_callback_record_bindings = {}
+        self.loop_stack = []
+        self.unsafe_depth = 0
+        self.lambda_bindings = {}
+        self.lambda_capture_snapshot = {}
+        self.lambda_scope_body = []
+        self.array_move_let_symbols = {}
+        self.array_borrow_body = None
+        self.accessor_tests_body = None
+        self.accessor_tests_result = HirType(kind: HirTypeKind.Infer(0, 0), span: Span.empty())
+        self.accessor_tests_known = false
+        self.accessor_tested_syms = {}
+        self.accessor_plain_sites = {}
+        self.array_literal_move_syms = {}
+        self.array_release_syms = {}
+        self.array_release_owned = {}
+        self.array_lit_owned = {}
+        self.fresh_fold_array_locals = {}
+        self.array_release_inner_syms = {}
+        self.array_overwrite_syms = {}
+        self.reset_array_field_overwrite_state_v1()
+        self.push_copy_let_syms = {}
+        self.push_chain_copy_depth = 0
+        self.push_chain_copied = false
+        self.last_struct_value_copy_local = -1
+        self.last_array_value_copy_local = -1
+        self.param_copy_lend_planned = {}
+        self.param_copy_lend_confirmed = {}
+        self.param_copy_lend_layout = {}
+        self.param_copy_lend_bad = {}
+        self.param_copy_bind_lets = {}
+        self.literal_bind_params = {}
+        self.arg_temp_enabled = false
+        self.lit_arg_temp_enabled = false
+        self.element_alias_lines = {}
+        self.mut_param_syms = {}
+        self.element_alias_places = {}
+        self.element_alias_changed = {}
+        self.literal_object_release_syms = {}
+        self.literal_object_owned_field_plan = {}
+        self.last_literal_object_local = -1
+        self.last_literal_object_owned_indices = []
+        self.last_literal_object_owned_names = []
+        self.factory_object_release_syms = {}
+        self.object_lend_expected = {}
+        self.object_lend_confirmed = {}
+        self.object_release_emitted_syms = {}
+        self.object_release_revoked_syms = {}
+        self.literal_object_dest_locals = {}
+        self.current_fresh_object_symbol = -1
+        self.object_borrow_proof_syms = {}
+        self.object_lend_symbol = {}
+        self.object_lend_skipped = {}
+        self.object_temp_enabled = false
+        self.object_temp_suppress = false
+        self.plain_literal_object_symbols = {}
+        self.plain_object_factory_locals = {}
+        self.returned_struct_release_frame_loops = []
+        self.vm_stmt_match_keys = {}
+        self.mcdc_active_tokens = []
+        self.mcdc_active_decision_semantic = ""
+        self.mir_tag_probe_active_function = ""
+        self.mir_tag_probe_pending_site = ""
+        self.mir_tag_probe_pending_caller_disc = -2
+        self.type_transport_owner = ""
+        self.type_transport_context = ""
+        self.type_transport_param_index = -1
+        self.type_transport_caller_disc = -2
+        self.current_rti_consumer_params = []
+        self.verification_default_frames = []
+        self.verification_default_symbols = []
+        self.verification_default_indices = []
+        self.verification_default_depth = 0
 
     # Cycle-97: lower_module's per-function emission loop, hosted in a fresh
     # method. Receipts from the cycle-97 binary proved the loop's dict walks
@@ -4470,6 +5138,179 @@ impl MirLowering:
     # draw inside lower_module corrupts (values+index: cycle-94 crash;
     # keys+index: cycle-97 silent mismatch). The module crosses by value
     # (proven transport); no large composite crosses back.
+    # Periodic transient-scope checkpoint during large-module function emission
+    # (bug mir_lowering_hir_codec_generated_file_over_10gb_2026-12-24).
+    # Promotes ONLY the newly-lowered chunk of MirFunctions + owner delta, ends
+    # the transient arena to immediately reclaim dead per-function intermediates,
+    # and drains the promoted MirFunctions into a persistent list (avoiding O(N^2)
+    # re-walks on subsequent checkpoints). Returns WHILE NO TRANSIENT SCOPE IS
+    # ACTIVE so the caller's tuple-unpack/array-copy of `persisted_fns` stays on
+    # the persistent heap; the caller immediately invokes reopen_fn_transient_scope_v1.
+    me checkpoint_fn_transient_scope_v1(emit_fn_values_persisted: bool,
+            persisted_fns: [MirFunction]) -> ([MirFunction], bool):
+        self.release_per_function_working_data_v1()
+        self.vm_stmt_match_keys = {}
+        self.vm_reported = {}
+        if not transient_array_scope_pause_v1():
+            val _aborted = mir_abort_reverse_reference_scope_v1(_mir_fn_checkpoint_reverse_token_v1)
+            _mir_fn_checkpoint_failed_v1 = true
+            return (persisted_fns, false)
+        # Paused: detach borrowed persistent HIR graphs so promote_transient_owner
+        # never re-walks closure HIR or previously-promoted emit_fn_values.
+        val borrowed_trait_providers: [HirModule] = self.trait_impl_provider_modules
+        self.trait_impl_provider_modules = []
+        val borrowed_method_modules: [HirModule] = self.provider_method_modules
+        self.provider_method_modules = []
+        val borrowed_emit_fns: [HirFunction] = if emit_fn_values_persisted: self.lower_emit_fn_values else: []
+        if emit_fn_values_persisted:
+            self.lower_emit_fn_values = []
+        val borrowed_rti: ReturnTypeInterfaceTable = self.rti
+        if self.rti.mutation_epoch == _mir_fn_checkpoint_rti_epoch_v1:
+            self.rti = self.rti_promote_spare_v1
+        val _share_opened = transient_heap_promote_share_begin_v1()
+        val owner_ok = self.promote_transient_owner()
+        self.rti = borrowed_rti
+        val _share_closed = transient_heap_promote_share_end_v1()
+        var ok = owner_ok
+        if ok: ok = bootstrap_mir_registries_promote()
+        if ok and self.extern_fn_symbols_alt >= 0: ok = site_alt_pools_promote_v1()
+        if ok: ok = bootstrap_fn_registries_promote()
+        if ok: ok = mir_lambda_lift_counters_promote_v1()
+        if ok: ok = mir_no_mangle_leaf_owners_promote_v1()
+        if ok: ok = reverse_reference_module_seal_v1(_mir_fn_checkpoint_reverse_token_v1)
+        if not ok:
+            self.trait_impl_provider_modules = borrowed_trait_providers
+            self.provider_method_modules = borrowed_method_modules
+            if emit_fn_values_persisted:
+                self.lower_emit_fn_values = borrowed_emit_fns
+            val _aborted = mir_abort_reverse_reference_scope_v1(_mir_fn_checkpoint_reverse_token_v1)
+            _mir_fn_checkpoint_failed_v1 = true
+            return (persisted_fns, false)
+        if not transient_array_scope_end_v1():
+            self.trait_impl_provider_modules = borrowed_trait_providers
+            self.provider_method_modules = borrowed_method_modules
+            if emit_fn_values_persisted:
+                self.lower_emit_fn_values = borrowed_emit_fns
+            val _aborted = reverse_reference_module_abort_v1(_mir_fn_checkpoint_reverse_token_v1)
+            bootstrap_fn_registries_discard_delta_v1()
+            _mir_fn_checkpoint_failed_v1 = true
+            return (persisted_fns, false)
+        self.trait_impl_provider_modules = borrowed_trait_providers
+        self.provider_method_modules = borrowed_method_modules
+        if emit_fn_values_persisted:
+            self.lower_emit_fn_values = borrowed_emit_fns
+        if not reverse_reference_module_publish_v1(_mir_fn_checkpoint_reverse_token_v1):
+            val _aborted = reverse_reference_module_abort_v1(_mir_fn_checkpoint_reverse_token_v1)
+            _mir_fn_checkpoint_failed_v1 = true
+            return (persisted_fns, false)
+        self.provider_session_needs_promotion = false
+        _mir_fn_checkpoint_rti_epoch_v1 = self.rti.mutation_epoch
+        # Outside any transient scope (persistent heap): allocate the persistent
+        # accumulator on the first checkpoint so it never lives in a doomed arena,
+        # and drain this chunk's promoted MirFunctions into it.
+        var next_persisted: [MirFunction] = if emit_fn_values_persisted: persisted_fns else: []
+        val chunk_fns: [MirFunction] = self.builder.module.functions.values()
+        var ci = 0
+        while ci < chunk_fns.len():
+            val cf_opt: MirFunction? = chunk_fns[ci]
+            if val cf = cf_opt:
+                next_persisted.push(cf)
+            ci = ci + 1
+        (next_persisted, true)
+
+    me reopen_fn_transient_scope_v1() -> bool:
+        """Open the next chunk's transient scope after the caller stores `persisted_fns`."""
+        if not transient_array_scope_begin_v1():
+            _mir_fn_checkpoint_failed_v1 = true
+            return false
+        val next_tok = reverse_reference_module_begin_v1()
+        if next_tok < 0:
+            val _ended = transient_array_scope_end_v1()
+            _mir_fn_checkpoint_failed_v1 = true
+            return false
+        # Allocate the fresh empty chunk dict INSIDE the newly opened transient
+        # scope (root_class != 0) so promote_transient_owner walks and promotes
+        # the next chunk's MirFunctions instead of treating an immortal root as
+        # a no-op (runtime_native.c:4563).
+        var bldr_clear = self.builder
+        var bldr_clear_mod = bldr_clear.module
+        bldr_clear_mod.functions = {}
+        bldr_clear.module = bldr_clear_mod
+        self.builder = bldr_clear
+        _mir_fn_checkpoint_reverse_token_v1 = next_tok
+        _mir_fn_checkpoint_count_v1 = _mir_fn_checkpoint_count_v1 + 1
+        true
+
+    me lower_module_emit_checkpointed_v1(fn_values_count: i64,
+            bootstrap_trace: bool, trace_enabled: bool) -> bool:
+        """Phase 2 of lower_module_transient_scoped: emit functions in chunks with
+        periodic transient-scope checkpoints.
+
+        INVARIANT: Takes ZERO by-value struct parameters (only scalars + `me self`)
+        and directly calls `checkpoint_fn_transient_scope_v1` /
+        `reopen_fn_transient_scope_v1` so transient-scope control disables all
+        returned-struct/array/tuple epilogue frees on this frame. Every inner
+        frame holding by-value `HirModule` copies has already returned in Phase 1,
+        and `lower_module_transient_scoped`'s own `module` copy was allocated
+        BEFORE Scope #1 on the persistent heap."""
+        if bootstrap_trace:
+            print "[mir-lower] function-keys"
+        if (mir_lower_env_get("SIMPLE_ENUM_REG_TRACE") ?? "") == "1":
+            eprint("[enum-reg] fn-keys: module={self.current_module_id} values_len={fn_values_count}")
+        val cp_interval = mir_fn_scope_checkpoint_interval_v1(
+            mir_lower_env_get("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL") ?? "")
+        val use_checkpoint = cp_interval > 0 and fn_values_count > cp_interval
+        var persisted_fns: [MirFunction] = []
+        var emit_fns_persisted = false
+        var emitted_since_cp: i64 = 0
+        var fni = 0
+        while fni < fn_values_count:
+            # workaround(p2_add): values() draws corrupt PER READ (smoke8: the
+            # nil record passed the check-draw and faulted the use-draw at
+            # lower_module_emit_fn_v1's first field read). Bind ONE draw into
+            # an optional, unwrap via if val, pass that binding.
+            val emit_element: HirFunction? = self.lower_emit_fn_values[fni]
+            if val emit_fn = emit_element:
+                val no_archive_symbols: [i64]? = None
+                self.lower_module_emit_fn_named_v1(self.current_module_id, emit_fn,
+                        no_archive_symbols, bootstrap_trace, trace_enabled, fni)
+                emitted_since_cp = emitted_since_cp + 1
+            fni = fni + 1
+            if use_checkpoint and emitted_since_cp >= cp_interval and fni < fn_values_count:
+                val (next_persisted, cp_ok) = self.checkpoint_fn_transient_scope_v1(
+                    emit_fns_persisted, persisted_fns)
+                persisted_fns = next_persisted
+                if not cp_ok:
+                    return false
+                if not self.reopen_fn_transient_scope_v1():
+                    return false
+                emit_fns_persisted = true
+                emitted_since_cp = 0
+        self.generic_spec_drain_v1()
+        if use_checkpoint and emit_fns_persisted:
+            val (all_persisted, final_ok) = self.checkpoint_fn_transient_scope_v1(
+                true, persisted_fns)
+            if not final_ok:
+                return false
+            if not self.reopen_fn_transient_scope_v1():
+                return false
+            # Rebuilt inside the freshly opened final transient scope so
+            # downstream publish_native_trait_thunks and lower_module_transient_scoped
+            # promote the merged dict cleanly while skipping already-promoted MirFunctions.
+            var merged_fns: Dict<SymbolId, MirFunction> = {}
+            var mi = 0
+            while mi < all_persisted.len():
+                val mf_opt: MirFunction? = all_persisted[mi]
+                if val mf = mf_opt:
+                    merged_fns[mf.symbol] = mf
+                mi = mi + 1
+            var bldr_merge = self.builder
+            var bldr_merge_mod = bldr_merge.module
+            bldr_merge_mod.functions = merged_fns
+            bldr_merge.module = bldr_merge_mod
+            self.builder = bldr_merge
+        true
+
     me lower_module_emit_all_v1(module: HirModule, archive_function_symbols: [i64]?,
             bootstrap_trace: bool, trace_enabled: bool):
         # Cycle-98: values+index (the ORIGINAL main-loop shape, and the same
@@ -4506,7 +5347,7 @@ impl MirLowering:
             # an optional, unwrap via if val, pass that binding.
             val emit_element: HirFunction? = self.lower_emit_fn_values[fni]
             if val emit_fn = emit_element:
-                self.lower_module_emit_fn_v1(module, emit_fn,
+                self.lower_module_emit_fn_named_v1(self.current_module_id, emit_fn,
                         archive_function_symbols, bootstrap_trace, trace_enabled, fni)
             fni = fni + 1
         self.generic_spec_drain_v1()
@@ -4515,6 +5356,12 @@ impl MirLowering:
     # fn_ is the by-value param (callee-prologue copy, the proven
     # class); no named bind of the array element at any call site.
     me lower_module_emit_fn_v1(module: HirModule, fn_: HirFunction,
+        archive_function_symbols: [i64]?, bootstrap_trace: bool,
+        trace_enabled: bool, index: i64):
+        self.lower_module_emit_fn_named_v1(module.name, fn_,
+            archive_function_symbols, bootstrap_trace, trace_enabled, index)
+
+    me lower_module_emit_fn_named_v1(module_name: text, fn_: HirFunction,
         archive_function_symbols: [i64]?, bootstrap_trace: bool,
         trace_enabled: bool, index: i64):
         var selected_for_emission = true
@@ -4539,14 +5386,14 @@ impl MirLowering:
             # keys materialization AND the skip chain passed; absence with
             # fn-keys nonzero means a skip branch misfired.
             if (mir_lower_env_get("SIMPLE_ENUM_REG_TRACE") ?? "") == "1":
-                eprint("[enum-reg] fn-emit: module={module.name} fn={fn_.name} idx={index}")
+                eprint("[enum-reg] fn-emit: module={module_name} fn={fn_.name} idx={index}")
             if bootstrap_trace:
                 print "[mir-lower] function:start"
             # SIMPLE_ENUM_REG_TRACE=1 progression receipt: names the
             # function whose lowering follows. On a livelock the LAST
             # fn-start line in the log is the spinning function.
             if (mir_lower_env_get("SIMPLE_ENUM_REG_TRACE") ?? "") == "1":
-                eprint("[enum-reg] fn-start module={module.name} fn={fn_.name} idx={index}/{self.lower_emit_fn_values.len()}")
+                eprint("[enum-reg] fn-start module={module_name} fn={fn_.name} idx={index}/{self.lower_emit_fn_values.len()}")
             var mir_fn = self.lower_function(fn_)
             if cold_has_vhdl_metadata_v1(fn_.cold):
                 mir_fn.cold = cold_with_vhdl_metadata_v1(mir_fn.cold, Some(cold_vhdl_metadata_v1(fn_.cold)))
@@ -4563,6 +5410,7 @@ impl MirLowering:
             bldr_module.functions = functions
             bldr.module = bldr_module
             self.builder = bldr
+            self.release_per_function_working_data_v1()
             if bootstrap_trace:
                 print "[mir-lower] function:added"
 
@@ -4601,7 +5449,7 @@ impl MirLowering:
         # lower_runtime_module_initializers_named).
         if hir_const_is_unit_typed(const_):
             return
-        var folded = self.lower_const_expr(const_.value)
+        var folded = self.folded_binding_v1(const_)
         match const_.value.kind:
             case StringLit(_, _):
                 if runtime_module_initializer_supported(const_):
@@ -4610,6 +5458,9 @@ impl MirLowering:
         if folded.?:
             if not const_.is_mutable and const_.visibility.is_private():
                 return
+        elif self.script_init_steps.contains_key(const_.symbol.id):
+            # Its step creates the storage from the lowered value.
+            return
         elif not runtime_module_initializer_supported(const_):
             return
         else:
@@ -4626,6 +5477,11 @@ impl MirLowering:
             # registered `global_symbol_ids` for this symbol, unconditionally.
             match const_.value.kind:
                 case DictLit(_, _, _): return
+                case _: ()
+            # The same for a value whose type only its lowering knows.
+            match const_.type_.kind:
+                case Infer(_, _) | Error | Any | Function(_, _, _):
+                    if module_initializer_reads_value_v1(const_.value.kind): return
                 case _: ()
         val static_type = match folded:
             case Some(const_value):
@@ -4722,32 +5578,122 @@ impl MirLowering:
         if sym_id >= 0:
             self.global_statics_by_id[sym_id] = lowered_static
 
-    me lower_runtime_module_initializers(module: HirModule, consts: [HirConst], bootstrap_module_index: i64 = -1):
-        self.lower_runtime_module_initializers_named(module.name, consts, bootstrap_module_index)
+    me lower_runtime_module_initializers(module: HirModule, consts: [HirConst], bootstrap_module_index: i64 = -1, providers: [HirModule] = []):
+        self.lower_runtime_module_initializers_named(module.name, consts, bootstrap_module_index, module.functions.values(), Some(module), providers)
 
     me hir_const_is_function_slot(const_: HirConst) -> bool:
         """True for a module-level `var` whose initializer NAMES a top-level
-        function -- a function-pointer slot (`var cleanup: fn() =
-        default_cleanup`).
+        function or is a lambda -- a function-pointer/closure slot
+        (`var cleanup: fn() = default_cleanup` or `var G: fn(i64) -> i64 = \\k: 0`).
 
         Such a binding is not a compile-time constant and `const_.type_.kind`
-        arrives as `Any` (the `fn()` annotation does not survive HIR
-        lowering), so `runtime_module_initializer_supported`'s type-driven
-        fallback rejects it and it used to get NO static slot at all: the
-        assignment in another function was dropped and every call through the
-        slot was bound DIRECTLY at lowering time. Bug
-        module_global_fn_pointer_lowered_as_direct_call_2026-08-21.
+        may arrive as `Any` or `Function`, so `runtime_module_initializer_supported`'s
+        type-driven fallback rejects it and it used to get NO static slot at all:
+        the assignment in another function stopped with "assignment target has no
+        local binding" or calls were bound directly. Bugs:
+        module_global_fn_pointer_lowered_as_direct_call_2026-08-21,
+        module_variable_with_lambda_initializer_cannot_be_assigned_native_2026-12-24.
         """
         if not const_.is_mutable:
             return false
         match const_.value.kind:
             case NamedVar(symbol, name): self.is_known_top_level_function(name, symbol)
+            case Lambda(_, _, _):
+                val declared_fn = self.lambda_variable_type_v1(const_.symbol.id, Some(const_.type_))
+                if val fn_ty = declared_fn:
+                    match fn_ty.kind:
+                        case HirTypeKind.Function(_, _, _): return true
+                        case _: ()
+                not self.lambda_words_are_no_integers_v1(const_.value, false)
             case _: false
 
-    me lower_runtime_module_initializers_named(module_name_raw: text, consts: [HirConst], bootstrap_module_index: i64 = -1):
+    me lower_module_initializer_v1(const_: HirConst, module_name_raw: text) -> MirStatic?:
+        """Evaluate one module initializer in the current function and store it;
+        returns its storage, or None for a Unit value."""
+        # Recover a HIR-settled function type on a mutable module lambda when
+        # const_.type_ still carries Infer/Error/Any, without stripping Optional.
+        var init_declared = const_.type_
+        match const_.type_.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                if val sym_info = self.symbols.get_symbol_raw(const_.symbol.id):
+                    if val sym_ty = sym_info.type_:
+                        match sym_ty.kind:
+                            case HirTypeKind.Function(_, _, _):
+                                init_declared = sym_ty
+                            case _: ()
+            case _: ()
+        # A typed trait val (`val t: Tag = Alpha(..)`) converts here
+        # exactly as an in-function typed let does (lower_let_stmt); a
+        # no-op for every non-trait declared type.
+        var value = self.coerce_native_trait_assignment(self.lower_outside_body_v1(self.list_slot_value_v1(const_.value, init_declared), init_declared), const_.value.kind, init_declared, const_.value.span)
+        # `val OLD = list`: a list and a record are values, as in a function.
+        if mir_expr_kind_may_alias_place(const_.value.kind):
+            if val record_copy = self.maybe_copy_struct_value(value, self.struct_value_syms.get(value.id), true):
+                value = record_copy
+            elif val list_copy = self.maybe_copy_array_value(value, self.lookup_local_type(value), true):
+                value = list_copy
+        var value_type = self.lookup_local_type(value)
+        # A dict initializer's SSA local is an i64 handle, but its MIR type
+        # is `Dict(K, V)`, which the LLVM backend declares as `ptr`. Storing
+        # the handle into that global is rejected by llc ("'%l1' defined
+        # with type 'i64' but expected 'ptr'"). Declare the storage as what
+        # is actually stored.
+        match const_.value.kind:
+            case DictLit(_, _, _): value_type = MirType.i64()
+            case _: ()
+        self.register_local_dict_const_symbol_type_v1(const_)
+        # The size of the literal is only the first size of the array: any
+        # function of the module may shorten it, through a `val` name as well,
+        # so a read must not take that size for a proof. HIR does not keep the
+        # n of a declared `[T; n]`, so such an array loses the proof too.
+        match value_type.kind:
+            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, 0))
+            case _: pass_do_nothing
+        # A Unit-valued initializer (a top-level `main()` statement,
+        # lowered as `_expr_N`) runs for its side effects only: the call
+        # was just emitted above. Unit has no storage -- LLVM would emit
+        # `global void` (rejected by llc) and Cranelift has no Unit
+        # static -- so no static and no StoreGlobal.
+        if mir_type_is_unit(value_type) or hir_const_is_unit_typed(const_):
+            return None
+        var value_builder = self.builder
+        var value_module = value_builder.module
+        var statics = value_module.statics
+        var runtime_global_owner = module_name_raw
+        if val runtime_symbol_info = self.symbols.get_symbol_raw(const_.symbol.id):
+            if val runtime_defining_module = runtime_symbol_info.defining_module:
+                if runtime_defining_module != "":
+                    runtime_global_owner = self.canonical_module_owner_v1(runtime_defining_module)
+        val runtime_global_link_name = mir_global_storage_name(runtime_global_owner, const_.name)
+        val runtime_static = MirStatic(
+            symbol: const_.symbol,
+            name: runtime_global_link_name,
+            type_: value_type,
+            init: None,
+            is_mutable: const_.is_mutable,
+            alignment: 0,
+            visibility: const_.visibility,
+            is_external: false
+        )
+        statics[const_.symbol] = runtime_static
+        # Same mirror contract as `lower_static` above: this pass
+        # OVERWRITES the static with the type of the lowered initializer,
+        # so the i64 index must be re-pointed at the new entry or
+        # `find_global_static` would keep handing out the placeholder type
+        # (or nothing at all, for a runtime-only initializer).
+        if const_.symbol.id >= 0:
+            self.global_statics_by_id[const_.symbol.id] = runtime_static
+        value_module.statics = statics
+        value_builder.module = value_module
+        value_builder.emit(MirInst(kind: MirInstKind.StoreGlobal(const_.symbol, mir_operand_copy(value)), span: Some(const_.span)))
+        self.builder = value_builder
+        Some(runtime_static)
+
+    me lower_runtime_module_initializers_named(module_name_raw: text, consts: [HirConst], bootstrap_module_index: i64 = -1, functions: [HirFunction] = [], owner_module: HirModule? = None, providers: [HirModule] = []):
         # Bootstrap helpers invoke this entry before lower_function, and its
         # initializer bodies lower expressions directly.
         self.begin_expr_trace_session()
+        self.reset_array_field_overwrite_state_v1()
         val initializer_errors_before = self.errors.len()
         var unplanned_builder = self.builder
         var unplanned_module = unplanned_builder.module
@@ -4755,7 +5701,14 @@ impl MirLowering:
         unplanned_builder.module = unplanned_module
         self.builder = unplanned_builder
         reverse_reference_owner_mark_known_v1("initializer-dependent")
-        var dynamic = runtime_module_initializers_in_declaration_order(consts)
+        # A folded constant needs no step: its storage is set at compile time.
+        for raw_folded in consts:
+            val folded_const: HirConst = raw_folded
+            if self.script_init_steps.contains_key(folded_const.symbol.id) and
+                    not runtime_module_initializer_supported(folded_const) and
+                    self.folded_binding_v1(folded_const).?:
+                self.script_init_steps = text_map_without(self.script_init_steps, folded_const.symbol.id)
+        var dynamic = runtime_module_initializers_in_declaration_order(consts, self.script_init_steps)
         # Function-pointer slots need the same runtime-initialized global
         # storage, but cannot be recognised by the free type-driven predicate
         # above (it has no view of the module's function names). Appended
@@ -4774,12 +5727,51 @@ impl MirLowering:
                         slot_already = true
                 if not slot_already:
                     dynamic = dynamic.push(slot_const)
+        if self.script_init_steps.len() > 0:
+            # The program's own `main` runs these, each at its binding.
+            var script_statics: [MirStatic] = []
+            var startup: [HirConst] = []
+            val script_init_name = mir_dynamic_module_init_name(module_name_raw, bootstrap_module_index)
+            for raw_step in dynamic:
+                val step_const: HirConst = raw_step
+                if self.script_init_steps.contains_key(step_const.symbol.id):
+                    if val step_static = self.lower_script_init_step_v1(step_const, module_name_raw, script_init_name, bootstrap_module_index):
+                        script_statics.push(step_static)
+                else:
+                    startup.push(step_const)
+            var script_builder = self.builder
+            var script_module = script_builder.module
+            script_module.statics = mir_static_storage_finalize(script_module.statics, script_statics)
+            script_builder.module = script_module
+            self.builder = script_builder
+            dynamic = startup
+        # Reject initializer cycles through functions/methods (and cross-module
+        # callbacks), matching direct name cycles (`module_initializer_cycle`).
+        val init_cycle = if val mod_val = owner_module:
+            module_initializer_cycle_in_module(dynamic, mod_val, providers)
+        else:
+            module_initializer_cycle_with_functions(dynamic, functions)
+        if val cycle = init_cycle:
+            if cycle.first.symbol.id == cycle.second.symbol.id:
+                self.error_fatal("the module value `{cycle.first.name}` needs itself for its first value", Some(cycle.first.span))
+            else:
+                self.error_fatal("the module values `{cycle.first.name}` and `{cycle.second.name}` need each other for their first value", Some(cycle.first.span))
+        # Indices again, as in runtime_module_initializers_in_declaration_order.
+        val init_order = if val mod_val = owner_module:
+            module_initializers_by_need_in_module(dynamic, mod_val, providers)
+        else:
+            module_initializers_by_need(dynamic, functions)
+        var by_need: [HirConst] = []
+        for position in init_order.positions:
+            val needed: HirConst = dynamic[position]
+            by_need.push(needed)
+        dynamic = by_need
         var initializer_steps: [MirInitializerStepV1] = []
         for raw_planned in dynamic:
             val planned: HirConst = raw_planned
             initializer_steps.push(MirInitializerStepV1(symbol_id: planned.symbol.id, name: planned.name))
         if dynamic.len() == 0:
-            if self.errors.len() == initializer_errors_before:
+            if not self.fatal_errors_since_v1(initializer_errors_before):
                 var empty_builder = self.builder
                 var empty_module = empty_builder.module
                 empty_module.initializer_plan_v1 = Some(MirInitializerPlanV1(
@@ -4804,75 +5796,159 @@ impl MirLowering:
             module_name_raw, bootstrap_module_index)
         var symbols = self.symbols
         val init_symbol = symbols.define(init_name, SymbolKind.Function, None, Span.empty(), Visibility.Private, false, None)
+        val mod_state_name = "{init_name}$state"
+        val mod_state_sym = symbols.define(mod_state_name, SymbolKind.Const, None, Span.empty(), Visibility.Private, true, None)
+        val target_name = "{init_name}$target$state"
+        val target_sym = symbols.define(target_name, SymbolKind.Const, None, Span.empty(), Visibility.Private, true, None)
+        var val_state_syms: [SymbolId] = []
+        var val_state_names: [text] = []
+        var vi = 0
+        while vi < dynamic.len():
+            val vname = "{init_name}$val_{vi}$state"
+            val_state_names.push(vname)
+            val_state_syms.push(symbols.define(vname, SymbolKind.Const, None, Span.empty(), Visibility.Private, true, None))
+            vi = vi + 1
         self.symbols = symbols
+
+        var state_bldr = self.builder
+        var state_mod = state_bldr.module
+        var state_statics = state_mod.statics
+        state_statics[mod_state_sym] = MirStatic(
+            symbol: mod_state_sym, name: mod_state_name, type_: MirType.i64(),
+            init: Some(MirConstant(symbol: mod_state_sym, name: mod_state_name, type_: MirType.i64(), value: MirConstValue.Int(0))),
+            is_mutable: true, alignment: 8, visibility: Visibility.Private, is_external: false)
+        state_statics[target_sym] = MirStatic(
+            symbol: target_sym, name: target_name, type_: MirType.i64(),
+            init: Some(MirConstant(symbol: target_sym, name: target_name, type_: MirType.i64(), value: MirConstValue.Int(-1))),
+            is_mutable: true, alignment: 8, visibility: Visibility.Private, is_external: false)
+        var vsi = 0
+        while vsi < val_state_syms.len():
+            val vsym = val_state_syms[vsi]
+            val vname = val_state_names[vsi]
+            state_statics[vsym] = MirStatic(
+                symbol: vsym, name: vname, type_: MirType.i64(),
+                init: Some(MirConstant(symbol: vsym, name: vname, type_: MirType.i64(), value: MirConstValue.Int(0))),
+                is_mutable: true, alignment: 8, visibility: Visibility.Private, is_external: false)
+            vsi = vsi + 1
+        state_mod.statics = state_statics
+        state_bldr.module = state_mod
+        self.builder = state_bldr
 
         self.reset_function_local_tracking()
 
         val signature = MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)
         var bldr = self.builder
         bldr.begin_function(init_symbol, init_name, signature, Span.empty())
+        val saved_target = bldr.new_temp(MirType.i64())
+        bldr.emit(MirInst(kind: MirInstKind.LoadGlobal(saved_target, target_sym), span: None))
+        val neg_one = bldr.emit_const_int(-1)
+        bldr.emit(MirInst(kind: MirInstKind.StoreGlobal(target_sym, mir_operand_copy(neg_one)), span: None))
+        val is_full = bldr.emit_binop(MirBinOp.Eq, mir_operand_copy(saved_target), mir_operand_copy(neg_one), MirType.bool())
+
+        val full_check = bldr.new_block(Some("initializer_check"))
+        val initializer_done = bldr.new_block(Some("initializer_done"))
+        val initializer_start = bldr.new_block(Some("initializer_start"))
+
+        # Pre-create step blocks in source order before lowering any step body
+        # so straight-line steps stay ordered ahead of branch blocks created
+        # inside individual statement initializers.
+        var step_entries: [BlockId] = []
+        var step_checks: [BlockId] = []
+        var step_cycles: [BlockId] = []
+        var step_runs: [BlockId] = []
+        var step_afters: [BlockId] = []
+        var dispatch_blocks: [BlockId] = []
+        var bi = 0
+        while bi < dynamic.len():
+            step_entries.push(bldr.new_block(Some("initializer_step_entry_{bi}")))
+            step_checks.push(bldr.new_block(Some("initializer_step_check_{bi}")))
+            step_cycles.push(bldr.new_block(Some("initializer_step_cycle_{bi}")))
+            step_runs.push(bldr.new_block(Some("initializer_step_run_{bi}")))
+            step_afters.push(bldr.new_block(Some("initializer_step_after_{bi}")))
+            bi = bi + 1
+        var di = 0
+        while di < dynamic.len():
+            dispatch_blocks.push(bldr.new_block(Some("initializer_dispatch_{di}")))
+            di = di + 1
+        val full_finish = bldr.new_block(Some("initializer_finish"))
+
+        bldr.terminate_if(mir_operand_copy(is_full), full_check, dispatch_blocks[0])
+
+        bldr.switch_to_block(full_check)
+        val mod_cur = bldr.new_temp(MirType.i64())
+        bldr.emit(MirInst(kind: MirInstKind.LoadGlobal(mod_cur, mod_state_sym), span: None))
+        val mod_two = bldr.emit_const_int(2)
+        val is_mod_done = bldr.emit_binop(MirBinOp.Eq, mir_operand_copy(mod_cur), mir_operand_copy(mod_two), MirType.bool())
+        bldr.terminate_if(mir_operand_copy(is_mod_done), initializer_done, initializer_start)
+
+        bldr.switch_to_block(initializer_done)
+        bldr.terminate_return(None)
+
+        bldr.switch_to_block(initializer_start)
+        bldr.terminate_goto(step_entries[0])
+
+        var dj = 0
+        while dj < dynamic.len():
+            bldr.switch_to_block(dispatch_blocks[dj])
+            val idx_const = bldr.emit_const_int(dj)
+            val is_this = bldr.emit_binop(MirBinOp.Eq, mir_operand_copy(saved_target), mir_operand_copy(idx_const), MirType.bool())
+            val next_dispatch = if dj + 1 < dynamic.len(): dispatch_blocks[dj + 1] else: initializer_done
+            bldr.terminate_if(mir_operand_copy(is_this), step_entries[dj], next_dispatch)
+            dj = dj + 1
+
         self.builder = bldr
 
         var finalized_statics: [MirStatic] = []
-        val initializer_guard = self.begin_global_initializer_guard(init_name)
+        var si = 0
+        while si < dynamic.len():
+            val const_: HirConst = dynamic[si]
+            val vstate_sym = val_state_syms[si]
+            var sb = self.builder
+            sb.switch_to_block(step_entries[si])
+            val vcur = sb.new_temp(MirType.i64())
+            sb.emit(MirInst(kind: MirInstKind.LoadGlobal(vcur, vstate_sym), span: None))
+            val vtwo = sb.emit_const_int(2)
+            val vis_done = sb.emit_binop(MirBinOp.Eq, mir_operand_copy(vcur), mir_operand_copy(vtwo), MirType.bool())
+            sb.terminate_if(mir_operand_copy(vis_done), step_afters[si], step_checks[si])
 
-        for raw_const in dynamic:
-            val const_: HirConst = raw_const
-            # A typed trait val (`val t: Tag = Alpha(..)`) converts here
-            # exactly as an in-function typed let does (lower_let_stmt); a
-            # no-op for every non-trait declared type.
-            val value = self.coerce_native_trait_assignment(self.lower_expr(const_.value), const_.value.kind, const_.type_, const_.value.span)
-            var value_type = self.lookup_local_type(value)
-            # A dict initializer's SSA local is an i64 handle, but its MIR type
-            # is `Dict(K, V)`, which the LLVM backend declares as `ptr`. Storing
-            # the handle into that global is rejected by llc ("'%l1' defined
-            # with type 'i64' but expected 'ptr'"). Declare the storage as what
-            # is actually stored.
-            match const_.value.kind:
-                case DictLit(_, _, _): value_type = MirType.i64()
-                case _: ()
-            # A Unit-valued initializer (a top-level `main()` statement,
-            # lowered as `_expr_N`) runs for its side effects only: the call
-            # was just emitted above. Unit has no storage -- LLVM would emit
-            # `global void` (rejected by llc) and Cranelift has no Unit
-            # static -- so no static and no StoreGlobal.
-            if mir_type_is_unit(value_type) or hir_const_is_unit_typed(const_):
-                continue
-            var value_builder = self.builder
-            var value_module = value_builder.module
-            var statics = value_module.statics
-            var runtime_global_owner = module_name_raw
-            if val runtime_symbol_info = self.symbols.get_symbol_raw(const_.symbol.id):
-                if val runtime_defining_module = runtime_symbol_info.defining_module:
-                    if runtime_defining_module != "":
-                        runtime_global_owner = self.canonical_module_owner_v1(runtime_defining_module)
-            val runtime_global_link_name = mir_global_storage_name(runtime_global_owner, const_.name)
-            val runtime_static = MirStatic(
-                symbol: const_.symbol,
-                name: runtime_global_link_name,
-                type_: value_type,
-                init: None,
-                is_mutable: const_.is_mutable,
-                alignment: 0,
-                visibility: const_.visibility,
-                is_external: false
-            )
-            statics[const_.symbol] = runtime_static
-            finalized_statics = finalized_statics.push(runtime_static)
-            # Same mirror contract as `lower_static` above: this pass
-            # OVERWRITES the static with the type of the lowered initializer,
-            # so the i64 index must be re-pointed at the new entry or
-            # `find_global_static` would keep handing out the placeholder type
-            # (or nothing at all, for a runtime-only initializer).
-            if const_.symbol.id >= 0:
-                self.global_statics_by_id[const_.symbol.id] = runtime_static
-            value_module.statics = statics
-            value_builder.module = value_module
-            value_builder.emit(MirInst(kind: MirInstKind.StoreGlobal(const_.symbol, mir_operand_copy(value)), span: Some(const_.span)))
-            self.builder = value_builder
+            sb.switch_to_block(step_checks[si])
+            val vone = sb.emit_const_int(1)
+            val vis_active = sb.emit_binop(MirBinOp.Eq, mir_operand_copy(vcur), mir_operand_copy(vone), MirType.bool())
+            sb.terminate_if(mir_operand_copy(vis_active), step_cycles[si], step_runs[si])
 
-        self.finish_global_initializer_guard(initializer_guard)
+            sb.switch_to_block(step_cycles[si])
+            val cycle_msg_text = "cyclic module-global initialization: {init_name} ({const_.name})"
+            val cycle_msg = sb.emit_const_str(cycle_msg_text)
+            val cycle_msg_len = sb.emit_const_int(cycle_msg_text.byte_len())
+            val cycle_msg_ty = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.I8), false))
+            val cycle_panic_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_panic"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [cycle_msg_ty, MirType.i64()], return_type: MirType.unit(), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+            sb.emit_call(cycle_panic_fn, [mir_operand_copy(cycle_msg), mir_operand_copy(cycle_msg_len)], MirType.unit())
+            sb.terminate_return(None)
+
+            sb.switch_to_block(step_runs[si])
+            val vbegun = sb.emit_const_int(1)
+            sb.emit(MirInst(kind: MirInstKind.StoreGlobal(vstate_sym, mir_operand_copy(vbegun)), span: None))
+            self.builder = sb
+
+            if val storage = self.lower_module_initializer_v1(const_, module_name_raw):
+                finalized_statics = finalized_statics.push(storage)
+
+            sb = self.builder
+            val vdone = sb.emit_const_int(2)
+            sb.emit(MirInst(kind: MirInstKind.StoreGlobal(vstate_sym, mir_operand_copy(vdone)), span: None))
+            sb.terminate_goto(step_afters[si])
+
+            sb.switch_to_block(step_afters[si])
+            val next_step = if si + 1 < dynamic.len(): step_entries[si + 1] else: full_finish
+            sb.terminate_if(mir_operand_copy(is_full), next_step, initializer_done)
+            self.builder = sb
+            si = si + 1
+
         var finish = self.builder
+        finish.switch_to_block(full_finish)
+        val mod_done = finish.emit_const_int(2)
+        finish.emit(MirInst(kind: MirInstKind.StoreGlobal(mod_state_sym, mir_operand_copy(mod_done)), span: None))
         finish.terminate_return(None)
         var init_function = finish.end_function()
         # The native startup owner discovers this canonical C ABI name.
@@ -4885,15 +5961,65 @@ impl MirLowering:
         # once per initializer: work stays linear in static storage count.
         result_module.statics = mir_static_storage_finalize(
             result_module.statics, finalized_statics)
-        var functions = result_module.functions
-        functions[init_function.symbol] = init_function
-        result_module.functions = functions
+        var functions_map = result_module.functions
+        functions_map[init_function.symbol] = init_function
+        result_module.functions = functions_map
         finish.module = result_module
         self.builder = finish
         if bootstrap_module_index >= 0:
             bootstrap_mir_functions_add(init_function.name, init_function, bootstrap_module_index)
         self.lower_global_initializer_wrapper(module_name_raw, init_name, bootstrap_module_index)
-        if self.errors.len() == initializer_errors_before:
+        val prereq_functions = if functions.len() > 0:
+            functions
+        elif val owner_mod = owner_module:
+            owner_mod.functions.values()
+        else:
+            []
+        val local_prereqs = mir_dynamic_local_prereqs_v1(dynamic, prereq_functions)
+        var wi = 0
+        while wi < dynamic.len():
+            val wrap_const: HirConst = dynamic[wi]
+            if wrap_const.name != "" and not wrap_const.name.starts_with("_expr_") and not hir_const_is_unit_typed(wrap_const):
+                val val_wrap_name = mir_global_initializer_wrapper_name(module_name_raw) + "__val_" + wrap_const.name
+                val wrap_span = Span.empty()
+                var wrap_syms = self.symbols
+                val wrap_sym = wrap_syms.define(val_wrap_name, SymbolKind.Function, None, wrap_span, Visibility.Public, false, None)
+                self.symbols = wrap_syms
+                var wb = self.builder
+                val wrap_sig = MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)
+                wb.begin_function(wrap_sym, val_wrap_name, wrap_sig, wrap_span)
+                val wcur = wb.new_temp(MirType.i64())
+                wb.emit(MirInst(kind: MirInstKind.LoadGlobal(wcur, val_state_syms[wi]), span: None))
+                val wdone_const = wb.emit_const_int(2)
+                val wis_done = wb.emit_binop(MirBinOp.Eq, mir_operand_copy(wcur), mir_operand_copy(wdone_const), MirType.bool())
+                val wdone_block = wb.new_block(Some("val_init_done"))
+                val wrun_block = wb.new_block(Some("val_init_run"))
+                wb.terminate_if(mir_operand_copy(wis_done), wdone_block, wrun_block)
+                wb.switch_to_block(wdone_block)
+                wb.terminate_return(None)
+                wb.switch_to_block(wrun_block)
+                val wcallee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(init_name), MirType(kind: MirTypeKind.FuncPtr(wrap_sig))))
+                for prereq_idx in local_prereqs[wi]:
+                    val prereq_val = wb.emit_const_int(prereq_idx)
+                    wb.emit(MirInst(kind: MirInstKind.StoreGlobal(target_sym, mir_operand_copy(prereq_val)), span: None))
+                    wb.emit_call(wcallee, [], MirType.unit())
+                val widx_val = wb.emit_const_int(wi)
+                wb.emit(MirInst(kind: MirInstKind.StoreGlobal(target_sym, mir_operand_copy(widx_val)), span: None))
+                wb.emit_call(wcallee, [], MirType.unit())
+                wb.terminate_return(None)
+                var val_wrapper = wb.end_function()
+                val_wrapper.is_export_c = true
+                val_wrapper.export_name = val_wrap_name
+                var wmod = wb.module
+                var wfns = wmod.functions
+                wfns[val_wrapper.symbol] = val_wrapper
+                wmod.functions = wfns
+                wb.module = wmod
+                self.builder = wb
+                if bootstrap_module_index >= 0:
+                    bootstrap_mir_functions_add(val_wrap_name, val_wrapper, bootstrap_module_index)
+            wi = wi + 1
+        if not self.fatal_errors_since_v1(initializer_errors_before):
             var planned_builder = self.builder
             var planned_module = planned_builder.module
             planned_module.initializer_plan_v1 = Some(MirInitializerPlanV1(
@@ -4939,7 +6065,7 @@ impl MirLowering:
             val field_offset: i64 = declared_offsets[fi]
             val errors_before = self.errors.len()
             val lowered_field_type = self.lower_type(hir_field.type_)
-            if self.errors.len() > errors_before:
+            if self.fatal_errors_since_v1(errors_before):
                 # Interpolating an enum value prints an opaque `<enum@0x..>`
                 # handle, which names nothing. Print the runtime discriminant
                 # too -- it is DefaultHasher(variant-name) truncated to u32, so
@@ -4965,7 +6091,8 @@ impl MirLowering:
             is_export_c: false,
             export_name: "",
             alignment: layout.align,
-            scalar_word_mask: mir_declared_scalar_word_mask_v1(struct_def.fields, struct_def.has_layout_attr)
+            scalar_word_mask: mir_declared_scalar_word_mask_v1(struct_def.fields, struct_def.has_layout_attr),
+            is_value_struct: true
         )
         module.types = types
         bldr.module = module
@@ -5156,19 +6283,27 @@ impl MirLowering:
                         return ""
                 if name != "" and self.struct_field_order.has(name):
                     val field_names = self.struct_field_order[name]
+                    val declared_types = self.struct_field_hir_type.get(name) ?? []
                     var field_type_names: [text] = []
+                    # An omitted field must not take the class of another argument.
+                    # Bugs: ctor_omitted_field_takes_other_argument_class_2026-12-24,
+                    # ctor_spread_counts_as_argument_in_class_scan_2026-12-24
+                    val set_fields = constructor_argument_fields_v1(args, field_names)
                     var fi = 0
                     while fi < field_names.len():
                         val want = field_names[fi]
-                        var chosen_idx = if fi < args.len(): fi else: -1
+                        var chosen_idx = -1
                         var ai = 0
                         while ai < args.len():
-                            if args[ai].has_name and args[ai].name == want:
-                                chosen_idx = ai
+                            if set_fields[ai] == want: chosen_idx = ai
                             ai = ai + 1
                         var nested = ""
                         if chosen_idx >= 0 and chosen_idx < args.len():
                             nested = self.prescan_expr_for_struct_types(args[chosen_idx].value)
+                        # The class one instance puts into `v: T` is not the
+                        # field's: every instance shares this table.
+                        # Bug: ctor_type_parameter_field_class_in_scan_2026-12-24
+                        if fi < declared_types.len() and self.hir_type_is_bare_type_param(declared_types[fi]): nested = ""
                         field_type_names.push(nested)
                         fi = fi + 1
                     if not self.struct_field_type_name.has(name):

@@ -44,46 +44,72 @@ and `.csm` seals atomically.
 
 ## What it does
 
-`doc/08_tracking/bug/bug_db.sdn` and `doc/08_tracking/todo/todo_db.sdn` are
+The sharded bug DB (`doc/08_tracking/bug/db/<id>.sdn` overriding frozen legacy
+`doc/08_tracking/bug/bug_db.sdn`) and `doc/08_tracking/todo/todo_db.sdn` are
 supposed to mirror the record files that are the real source of truth (per-bug
 `.md` docs; the `# TODO:`/`# FIXME:` comments in source and tracking docs). In
 practice they drift apart by hand edits, and on 2026-09-12 five separate agents
 independently re-derived the same diff by hand to unblock their own lanes. This
 tool automates exactly that reconciliation, one-way, status-column-only:
 
-- **Bug side:** for every row of the `bugs` / `bugs_active` tables whose id has
-  a matching `doc/08_tracking/bug/<id>.md`, read the record's first
-  status-bearing line (same extraction `check-bug-status-consistency.shs`
-  uses — same regex, same "Generated:"-doc skip, same markdown-emphasis
-  strip) and map it: `RESOLVED`/`FIXED` -> `fixed`; `CLOSED`/`CLOSED-STALE`/
-  `WONTFIX`/`DUPLICATE`/`SUPERSEDED` -> `closed`; `OPEN` or anything else ->
-  leave the row alone. Only the `status` column of a matching row is ever
-  written; no other column, no row added or removed.
+- **Bug side (sharded view; frozen legacy untouched):** `bug_db.sdn` is **frozen
+  legacy forever** (never append, edit, or prune rows there). Using
+  `scripts/check/bug-db-shard.shs` (matching `src/lib/nogc_sync_mut/database/bug.spl`),
+  the tool reads the merged view (`bug_db.sdn` + `doc/08_tracking/bug/db/<id>.sdn`
+  shard overrides, so unsharded mono-only legacy rows are still inspected). For
+  every row of `bugs` / `bugs_active` whose `id` has a matching
+  `doc/08_tracking/bug/<id>.md`, it reads the record's first status-bearing line
+  (same extraction `check-bug-status-consistency.shs` uses — same regex, same
+  "Generated:"-doc skip, same markdown-emphasis strip) and maps it:
+  `RESOLVED`/`FIXED` -> `fixed`; `CLOSED`/`CLOSED-STALE`/`WONTFIX`/`DUPLICATE`/
+  `SUPERSEDED` -> `closed`; `OPEN` or anything else -> leave the row alone. Only
+  the `status` column of a matching row is ever updated, materialized strictly
+  into the per-bug shard `doc/08_tracking/bug/db/<id>.sdn` (never mutating
+  `bug_db.sdn`).
 - **Todo side:** todo-scan itself is broken (segfaults after DB write and
   renumbers ids — see
   `doc/08_tracking/bug/todo_scan_segfaults_after_db_write_and_renumbers_ids_2026-09-12.md`)
-  so it cannot be used to re-derive `todo_db.sdn`. Instead: for every row, if
-  its `file` no longer exists, or exists but no longer contains the row's
-  `description` text anywhere in it (quote-style drift and a stable leading
-  `(tag)` anchor are both tolerated — see Known limitation below), the row is
-  closed. A row whose marker is still findable is left untouched even if its
-  current status looks wrong; the tool only ever closes, never reopens, and
-  never renumbers or adds rows.
-- **Reseal:** `bug_db.sdn` is CRC-32/ISO-HDLC-stamped
-  (`#sdn-crc32:<n>` header, see `reseal-sdn-crc32.shs`) and a hand-edited body
-  that isn't resealed makes the whole db load as nil. `todo_db.sdn` carries no
-  such header. The tool detects this at runtime (checks the actual first line)
-  rather than assuming it, and reseals only a db that is actually stamped.
+  so it cannot be used to re-derive `todo_db.sdn` (numeric TODO IDs and
+  `feature_db.sdn` feature IDs must **never** be renumbered or deleted).
+  Instead: for every row, if its `file` no longer exists, or exists but no
+  longer contains the row's `description` text anywhere in it (quote-style drift
+  and a stable leading `(tag)` anchor are both tolerated — see Known limitation
+  below), the row is closed. A row whose marker is still findable is left
+  untouched even if its current status looks wrong; the tool only ever closes,
+  never reopens, and never renumbers or adds rows.
+- **Reseal & `.csm` sidecars:** Every bug shard `doc/08_tracking/bug/db/<id>.sdn`
+  (plus frozen `bug_db.sdn`) and `doc/08_tracking/todo/todo_db.sdn` is sealed by
+  **exactly one** anchored `.xxh3_*.csm` sidecar (legacy `#sdn-crc32:` headers
+  are deprecated; `doc/08_tracking/feature/feature_db.sdn` currently carries no
+  `.csm` sidecar). Any edited `.sdn` file without a matching `.csm` sidecar
+  loads fail-closed as `nil`. The tool reseals every touched bug shard and
+  `todo_db.sdn` via `sh scripts/check/reseal-sdn-crc32.shs <path.sdn>`.
 
 ## When to run it
 
 - After a batch of bug docs got their `Status:` line updated (fix landed,
-  triaged closed/duplicate/wontfix/superseded) without the corresponding
-  `bug_db.sdn` row being touched.
+  triaged closed/duplicate/wontfix) without the corresponding
+  `doc/08_tracking/bug/db/<id>.sdn` shard being updated (note: ordinary bug
+  closures in CI also require `close_evidence` specs per
+  `scripts/check/check-bug-close-evidence.shs`).
 - After code/doc edits removed `# TODO:` comments that `todo_db.sdn` still
   lists as `open`.
 - Routinely as a dry-run health check (`--dry-run` never writes anything) to
   see how far the dbs have drifted, before deciding whether to apply.
+- **Never use status-sync for split-repo transfers:** Compiler, toolchain,
+  bootstrap seed, runtime, shared `src/lib/`, and `ormastes/simple`-owned P5 CI
+  records stay in `ormastes/simple` (§6), while product-only items move to their
+  canonical satellite repo (`ormastes/simple-os`, `ormastes/simple-ide`,
+  `ormastes/simple-browser`, `ormastes/simple-caret-suite`,
+  `ormastes/simple-spostgre`, `ormastes/svllm`, `ormastes/simple-erp`,
+  `ormastes/simple-payment`, `ormastes/simple-restaurant`,
+  `ormastes/simple.nvim`). Cross-repo migrations must use
+  `simple tracking migrate-repo --mode=<plan|export|supersede>` so donor items
+  record `status=closed` + `*_disposition=superseded` + the destination repo's
+  immutable 40-hex GitHub blob URL (plus `external_system=github`,
+  `external_id=<dest_repo>:<id>`, `external_url` on `feature_db.sdn`; see
+  [repo_split_db_migration.md](repo_split_db_migration.md) and
+  `doc/03_plan/infra/ecosystem_presentation/repo_split_db_migration_receipt_2026-12-22.sdn`).
 
 Always run `--dry-run` first and read the change list; `--selftest` (which
 also runs automatically before every real invocation) proves the fixed/closed
@@ -91,11 +117,11 @@ mapping, the todo marker-gone->closed path, and the reseal.
 
 ## Why hand edits drift
 
-Both dbs are hand-maintained tables inside a plain-text SDN file, edited by
-whichever agent happens to be fixing the underlying bug or todo at the time.
-Nothing enforces that a `Status:` edit in a `.md` doc also touches
-`bug_db.sdn`, or that removing a `# TODO:` comment also flips its `todo_db.sdn`
-row to `closed` — there is no single writer, and (for todos) the one tool that
+Both dbs are maintained as plain-text SDN tables (sharded `doc/08_tracking/bug/db/<id>.sdn`
+and `doc/08_tracking/todo/todo_db.sdn`), edited by whichever agent happens to be
+fixing the underlying bug or todo at the time. Nothing enforces that a `Status:`
+edit in a `.md` doc also updates the `doc/08_tracking/bug/db/<id>.sdn` shard, or
+that removing a `# TODO:` comment also flips its `todo_db.sdn` row to `closed` — there is no single writer, and (for todos) the one tool that
 could re-derive the table mechanically is currently broken. The db and the
 record files are two independent artifacts that happen to describe the same
 fact, and independent artifacts drift unless something periodically

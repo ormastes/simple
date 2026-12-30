@@ -108,7 +108,7 @@ landable now and change no behaviour.
 | `build_supervised` (`parallel.spl:680`) | fully written, commented, **never executed** — no caller, spec unrun. Correctness UNVERIFIED. |
 | `interface_digest_of` (`cache/action_key.spl:199`) | one definition, **zero call sites**. Other two grep hits are a schema row (`cache/schema/cache_protocol.sdn:844`) and a comment (`cache/block/block_key.spl:10`) — so "one line in the tree" was slightly overstated, "zero callers" is correct. |
 | `src/lib/simple.sdn` `dependencies:` | real edges; no build path traverses them (unchanged). |
-| `SmfManifest` | **CORRECTION to CLAUDE.md.** "written but never verified on load" is wrong for the interpret path: `driver_api_interpret.spl:55` calls `smf_manifest_entry_matches_source`. What *is* unwired is `smf_manifest_entry_verifies` (`watcher/smf_manifest.spl:134`) — exported, zero callers. |
+| `SmfManifest` | **CORRECTION to CLAUDE.md.** "written but never verified on load" is wrong for the interpret path: `driver_api_interpret.spl:55` calls `smf_manifest_entry_matches_source`. The unused whole-entry wrapper `smf_manifest_entry_verifies` was deleted on 2026-12-23. |
 | `DependencyEntry.needs_recompile` | **CORRECTION:** now at `driver_build/incremental.spl:280`, not `203-226`. Still one-hop, still never called from a build path. |
 
 ## 5. Recommendation

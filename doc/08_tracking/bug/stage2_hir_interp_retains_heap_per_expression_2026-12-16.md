@@ -3,7 +3,7 @@
 - **Date:** 2026-12-16
 - **Status:** OPEN (P2)
 - **Shard:** `doc/08_tracking/bug/db/stage2_hir_interp_retains_heap_per_expression_2026-12-16.sdn`
-- **Owner / Location:** `src/compiler/70.backend/backend/env.spl:78`
+- **Owner / Location:** `src/compiler/70.backend/backend/env.spl`
 
 ## Summary
 
@@ -41,3 +41,51 @@ In native no-GC Stage 2 (`50.mir/` lowering), per-iteration heap retention in no
 - `test/01_unit/compiler/backend/interp_env_in_place_scope_and_retention_spec.spl`: 6/6 regression checks covering scoping, shadowing, mutation, `store_owned_array_binding`, `free_declared_types` pooling, loop index stores, typed calls, closures, and E1003 range checks.
 
 Remains **OPEN** awaiting a Phase 3 Stage-2 `run` binary on host to re-measure Max RSS on `test/fixtures/stage2_interp_retention/{scalar_loop,index_store,call}_32000.spl` (the host `simple` binary is a Phase 1 `simple-bootstrap` compiler-only build with no `run`/`test` subcommands).
+
+## Scope Dict Copies (2026-12-22)
+
+The x86-64 compiler from CI run 50945219814 (published as rc.81, built by the
+Rust seed) kept about 15 KB per pass of a loop that misses the scalar fast path.
+An allocation trace and its disassembly show `rt_dict_copy` in
+`Environment.lookup` and `Environment.assign`, right after the `rt_array_get` of
+`val scope: Dict<text, Value> = self.scopes[i]`. The seed copies the Dict read
+from the index and nothing frees the copy.
+
+`Environment.scopes` now holds `EnvScope` objects (a class with one `vars`
+Dict), so the binding shares the scope and needs no write-back.
+
+Same access patterns, 8-entry Dict, 50,000 operations (each lookup scans one
+scope), current seed, JIT, max RSS (39,632 KB with no operations):
+
+| | before | after |
+|---|---|---|
+| lookup | 68,628 KB | 40,904 KB |
+| assign | 68,068 KB | 40,852 KB |
+
+### Measured on a rebuilt Stage 2 (2026-12-23): most of the leak remains
+
+Stage 2 `b34f156d5b6e6c2d` (built by the seed from `ee8bcf1389a`, which has the
+`EnvScope` change) against rc.81, max RSS:
+
+| fixture | rc.81 | rebuilt |
+|---|---|---|
+| `scalar_loop_32000` | 49,448 KB | 89,208 KB |
+| `index_store_32000` | 627,512 KB | 605,700 KB |
+| `call_32000` | 1,815,780 KB | 1,764,520 KB |
+
+The two binaries are not the same product (rc.81 is the full CLI), so the
+`scalar_loop` rise may be start-up cost; not investigated.
+
+`rt_dict_copy` is gone from `lookup` and `assign`, but it was a small share. A
+trace that includes `calloc` shows about 230 allocations per `index_store` pass
+and 490 per `call` pass, nearly all of about 40 bytes and never freed: Value,
+Option and Result boxes and struct copies made in `eval_expr`, `exec_stmt`,
+`exec_assign_stmt`, `eval_while`, `eval_block_body_mode` and
+`call_hir_function`. The runtime heap registry grows with them (tens of MB).
+`set_declared_type` and `_recycle_popped_declared_types` still copy a Dict on
+each typed call.
+
+The "15 KB per pass" above is the total per pass, not the share of the Dict
+copies.
+
+Still **OPEN**: seed-compiled code does not free these temporaries.

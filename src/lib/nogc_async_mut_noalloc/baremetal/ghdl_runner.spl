@@ -14,34 +14,104 @@
 # Requires: ghdl, riscv64-linux-gnu-objcopy, python3
 
 use std.io.{file_exists}
-use std.nogc_sync_mut.io.process_ops.{shell, shell_bool}
-use std.io_runtime.{get_args, exit, shell_output}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_run_timeout}
+use std.io_runtime.{get_args, exit}
+
+val MAX_GHDL_TIMEOUT_SECS: i64 = 3600
+val MAX_BINARY_PATH_LEN: i64 = 4096
+
+fn parse_timeout_arg(arg: text) -> i64:
+    """Parse --timeout=<secs> without invoking a shell; returns -1 on invalid input."""
+    if not arg.starts_with("--timeout="):
+        return -1
+    val raw = arg.substring(10).trim()
+    if raw == "":
+        return -1
+    var value: i64 = 0
+    for ch in raw:
+        val code = ch.ord()
+        if code < 48 or code > 57:
+            return -1
+        val digit = (code - 48).to_i64()
+        if value > (MAX_GHDL_TIMEOUT_SECS - digit) / 10:
+            return -1
+        value = value * 10 + digit
+    if value <= 0 or value > MAX_GHDL_TIMEOUT_SECS:
+        return -1
+    value
+
+fn is_safe_binary_path(path: text) -> bool:
+    """Reject empty, option-like, overly long, or control-byte binary paths."""
+    if path == "" or path.len() > MAX_BINARY_PATH_LEN:
+        return false
+    if path.starts_with("-"):
+        return false
+    for ch in path:
+        val code = ch.ord()
+        if code < 32 or code == 127:
+            return false
+    true
+
+fn parse_nonneg_int(raw: text) -> i64:
+    """Parse a non-negative ASCII decimal integer; returns -1 on invalid input."""
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return -1
+    var value: i64 = 0
+    for ch in trimmed:
+        val code = ch.ord()
+        if code < 48 or code > 57:
+            return -1
+        val digit = (code - 48).to_i64()
+        if value > (0x7FFFFFFFFFFFFFFF - digit) / 10:
+            return -1
+        value = value * 10 + digit
+    value
+
+fn is_command_available(cmd: text) -> bool:
+    val (_out, _err, code) = process_run("/bin/sh", ["-c", "command -v \"$1\" >/dev/null 2>&1", "_", cmd])
+    code == 0
 
 fn get_rtl_dir() -> text:
-    val pwd = shell_output("pwd").trim()
-    pwd + "/examples/09_embedded/fpga_riscv/rtl"
+    val (pwd_out, _err, _code) = process_run("pwd", [])
+    pwd_out.trim() + "/examples/09_embedded/fpga_riscv/rtl"
 
 fn is_ghdl_available() -> bool:
-    shell_bool("command -v ghdl") and
-    shell_bool("command -v riscv64-linux-gnu-objcopy") and
-    shell_bool("command -v python3")
+    is_command_available("ghdl") and
+    is_command_available("riscv64-linux-gnu-objcopy") and
+    is_command_available("python3")
+
+fn cleanup_tmp_dir(tmp_dir: text):
+    if tmp_dir != "" and tmp_dir.starts_with("/tmp/ghdl_runner."):
+        process_run("rm", ["-rf", "--", tmp_dir])
+
+fn finish(tmp_dir: text, code: i32):
+    cleanup_tmp_dir(tmp_dir)
+    exit(code)
 
 fn main():
-    var timeout_secs = 30
+    var timeout_secs: i64 = 30
     var binary = ""
 
     val args = get_args()
     for i in 0..args.len():
         val arg = args[i]
         if arg.starts_with("--timeout="):
-            val timeout_str = shell_output("echo '" + arg + "' | cut -d= -f2")
-            timeout_secs = int(timeout_str.trim())
+            val parsed = parse_timeout_arg(arg)
+            if parsed <= 0:
+                print "Error: Invalid timeout value (expected 1..{MAX_GHDL_TIMEOUT_SECS}): " + arg
+                exit(1)
+            timeout_secs = parsed
         else:
             if binary == "":
                 binary = arg
 
     if binary == "":
         print "Usage: bin/simple run src/lib/nogc_async_mut_noalloc/baremetal/ghdl_runner.spl <binary.elf> [--timeout=N]"
+        exit(1)
+
+    if not is_safe_binary_path(binary):
+        print "Error: Invalid binary path"
         exit(1)
 
     if file_exists(binary) == false:
@@ -52,8 +122,8 @@ fn main():
         print "Error: Required tools not found (ghdl, riscv64-linux-gnu-objcopy, python3)"
         exit(1)
 
-    # Verify it's RISC-V
-    val file_info = shell_output("file '" + binary + "' 2>/dev/null")
+    # Verify it's RISC-V (argv-based, no shell interpolation)
+    val (file_info, _file_err, _file_code) = process_run("file", ["--", binary])
     if file_info.contains("RISC-V") == false:
         print "Error: Not a RISC-V binary: " + binary
         exit(1)
@@ -62,44 +132,82 @@ fn main():
     print "[GHDL] Timeout: " + timeout_secs.to_text() + "s"
     print "----------------------------------------"
 
-    # Step 1: Convert ELF to raw binary
-    val tmp_bin = "/tmp/ghdl_runner_test.bin"
-    val tmp_pkg = "/tmp/ghdl_runner_pkg.vhd"
-    val tmp_dir = "/tmp/ghdl_runner_work"
-    shell("mkdir -p " + tmp_dir)
-    val objcopy_result = shell("riscv64-linux-gnu-objcopy -O binary '" + binary + "' " + tmp_bin + " 2>&1")
-    if objcopy_result.exit_code != 0:
-        print "Error: objcopy failed: " + objcopy_result.stdout
+    # Create a private temporary directory instead of predictable /tmp paths
+    val (mktemp_out, mktemp_err, mktemp_code) = process_run("mktemp", ["-d", "/tmp/ghdl_runner.XXXXXX"])
+    val tmp_dir = mktemp_out.trim()
+    if mktemp_code != 0 or not tmp_dir.starts_with("/tmp/ghdl_runner."):
+        print "Error: Failed to create temporary directory: " + mktemp_err
         exit(1)
 
-    # Step 2: Generate VHDL memory init package
-    val gen_cmd = "python3 -c \"\nimport struct\ndata = open('" + tmp_bin + "', 'rb').read()\nwhile len(data) % 4 != 0: data += b'\\x00'\nwords = [struct.unpack('<I', data[i:i+4])[0] for i in range(0, len(data), 4)]\nprint('library ieee;')\nprint('use ieee.std_logic_1164.all;')\nprint('package test_program is')\nprint('    type word_array_t is array (natural range <>) of std_logic_vector(31 downto 0);')\nprint('    constant PROGRAM_SIZE : integer := %d;' % len(words))\nprint('    constant PROGRAM_DATA : word_array_t(0 to %d) := (' % (len(words)-1))\nfor i, w in enumerate(words):\n    comma = ',' if i < len(words)-1 else ''\n    print('        x\\\"%08x\\\"%s' % (w, comma))\nprint('    );')\nprint('end package test_program;')\n\" > " + tmp_pkg
-    val gen_result = shell(gen_cmd)
-    if gen_result.exit_code != 0:
-        print "Error: VHDL package generation failed"
-        exit(1)
+    val tmp_bin = tmp_dir + "/program.bin"
+    val tmp_pkg = tmp_dir + "/program_pkg.vhd"
+
+    # Step 1: Convert ELF to raw binary
+    val (obj_out, obj_err, obj_code) = process_run("riscv64-linux-gnu-objcopy", ["-O", "binary", "--", binary, tmp_bin])
+    if obj_code != 0:
+        print "Error: objcopy failed: " + obj_out + obj_err
+        finish(tmp_dir, 1)
+
+    # Step 2: Generate VHDL memory init package (paths passed as argv, not interpolated)
+    val py_script = "import struct, sys\n" +
+        "data = open(sys.argv[1], 'rb').read()\n" +
+        "if not data: data = b'\\x00\\x00\\x00\\x00'\n" +
+        "while len(data) % 4 != 0: data += b'\\x00'\n" +
+        "words = [struct.unpack('<I', data[i:i+4])[0] for i in range(0, len(data), 4)]\n" +
+        "with open(sys.argv[2], 'w') as out:\n" +
+        "    out.write('library ieee;\\nuse ieee.std_logic_1164.all;\\npackage test_program is\\n')\n" +
+        "    out.write('    type word_array_t is array (natural range <>) of std_logic_vector(31 downto 0);\\n')\n" +
+        "    out.write('    constant PROGRAM_SIZE : integer := %d;\\n' % len(words))\n" +
+        "    out.write('    constant PROGRAM_DATA : word_array_t(0 to %d) := (\\n' % (len(words)-1))\n" +
+        "    for i, w in enumerate(words):\n" +
+        "        comma = ',' if i < len(words)-1 else ''\n" +
+        "        out.write('        x\"%08x\"%s\\n' % (w, comma))\n" +
+        "    out.write('    );\\nend package test_program;\\n')\n"
+    val (_gen_out, gen_err, gen_code) = process_run("python3", ["-c", py_script, tmp_bin, tmp_pkg])
+    if gen_code != 0:
+        print "Error: VHDL package generation failed: " + gen_err
+        finish(tmp_dir, 1)
 
     # Step 3: Compile GHDL
     val rtl = get_rtl_dir()
-    val compile_cmd = "cd " + tmp_dir + " && ghdl -a --std=08 " + rtl + "/rv32i_pkg.vhd " + rtl + "/regfile.vhd " + rtl + "/alu.vhd " + rtl + "/decoder.vhd " + rtl + "/rv32i_core.vhd " + tmp_pkg + " " + rtl + "/tb_semi_run.vhd && ghdl -e --std=08 tb_semi_run 2>&1"
-    val compile_result = shell(compile_cmd)
-    if compile_result.exit_code != 0:
+    val ghdl_a_args: [text] = [
+        "-c", "cd \"$1\" && shift && exec \"$@\"", "_", tmp_dir,
+        "ghdl", "-a", "--std=08",
+        rtl + "/rv32i_pkg.vhd",
+        rtl + "/regfile.vhd",
+        rtl + "/alu.vhd",
+        rtl + "/decoder.vhd",
+        rtl + "/rv32i_core.vhd",
+        tmp_pkg,
+        rtl + "/tb_semi_run.vhd"
+    ]
+    val (ana_out, ana_err, ana_code) = process_run("/bin/sh", ghdl_a_args)
+    if ana_code != 0:
         print "Error: GHDL compilation failed:"
-        print compile_result.stdout
-        exit(1)
+        print ana_out + ana_err
+        finish(tmp_dir, 1)
 
-    # Step 4: Run simulation with timeout
+    val (elab_out, elab_err, elab_code) = process_run("/bin/sh", ["-c", "cd \"$1\" && shift && exec \"$@\"", "_", tmp_dir, "ghdl", "-e", "--std=08", "tb_semi_run"])
+    if elab_code != 0:
+        print "Error: GHDL elaboration failed:"
+        print elab_out + elab_err
+        finish(tmp_dir, 1)
+
+    # Step 4: Run simulation with timeout (bounded: timeout_secs <= 3600)
     val stop_time_ms = timeout_secs * 1000
-    val run_cmd = "cd " + tmp_dir + " && timeout " + timeout_secs.to_text() + " ghdl -r --std=08 tb_semi_run --stop-time=" + stop_time_ms.to_text() + "ms 2>&1"
-    val run_result = shell(run_cmd)
+    val run_args: [text] = [
+        "-c", "cd \"$1\" && shift && exec \"$@\"", "_", tmp_dir,
+        "ghdl", "-r", "--std=08", "tb_semi_run", "--stop-time=" + stop_time_ms.to_text() + "ms"
+    ]
+    val (run_out, run_err, run_code) = process_run_timeout("/bin/sh", run_args, stop_time_ms)
+    val timed_out = run_err.contains("[TIMEOUT:") or run_code == 124
 
     # Step 5: Parse results
-    val output = run_result.stdout
+    val output = run_out + "\n" + run_err
     var semi_output = ""
-    var exit_code = -1
-    var cycles = 0
+    var exit_code: i64 = -1
+    var cycles: i64 = 0
 
-    # Parse OUTPUT: line
     val lines = output.split("\n")
     for line in lines:
         if line.contains("OUTPUT:"):
@@ -109,13 +217,15 @@ fn main():
         if line.contains("EXIT_CODE:"):
             val idx = line.index_of("EXIT_CODE: ")
             if idx >= 0:
-                val code_str = line.substring(idx + 11).trim()
-                exit_code = int(code_str)
+                val parsed_code = parse_nonneg_int(line.substring(idx + 11))
+                if parsed_code >= 0:
+                    exit_code = parsed_code
         if line.contains("CYCLES:"):
             val idx = line.index_of("CYCLES: ")
             if idx >= 0:
-                val cycles_str = line.substring(idx + 8).trim()
-                cycles = int(cycles_str)
+                val parsed_cycles = parse_nonneg_int(line.substring(idx + 8))
+                if parsed_cycles >= 0:
+                    cycles = parsed_cycles
 
     # Print semihosting output
     if semi_output != "":
@@ -125,21 +235,18 @@ fn main():
     print "----------------------------------------"
     print "[GHDL] Cycles: " + cycles.to_text()
 
-    # Check results
-    if run_result.exit_code == 124:
+    # Check results and always clean up temp directory before exiting
+    if timed_out:
         print "[GHDL] Test TIMEOUT after " + timeout_secs.to_text() + "s"
-        exit(124)
+        finish(tmp_dir, 124)
     elif exit_code == 0:
         print "[GHDL] Test PASSED (exit code 0)"
-        exit(0)
+        finish(tmp_dir, 0)
     elif exit_code > 0:
         print "[GHDL] Test FAILED (exit code " + exit_code.to_text() + ")"
-        exit(1)
+        finish(tmp_dir, 1)
     else:
         print "[GHDL] Test completed (no SYS_EXIT detected)"
-        exit(0)
-
-    # Cleanup
-    shell("rm -rf " + tmp_dir + " " + tmp_bin + " " + tmp_pkg)
+        finish(tmp_dir, 0)
 
 main()

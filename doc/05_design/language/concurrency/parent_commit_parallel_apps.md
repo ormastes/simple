@@ -6,10 +6,11 @@
 `TransferEnvelopeV1`, `StorageLayoutPlanV1`, and the parallel-commit result/receipt types are versioned common contracts. Transfer decisions are structural and include origin (`ParentOwned`, `ChildFresh`, `SharedImmutable`, `SharedSynchronized`, or external resource), boundary, source invalidation, and codec/lease requirement.
 
 The runtime's smaller scalar-only actor record is named
-`InlineValueEnvelopeV1`; it is an adapter for inline `RuntimeValue` words, not a
+`InlineValueEnvelopeV1` (that name is not in `src` today); it is an adapter for inline `RuntimeValue` words, not a
 second definition of `TransferEnvelopeV1`. Scalar channel symbols are C-owned
-under `rt_channel_*`; Rust object channels use `rt_value_channel_*`. Both are
-finite and expose nonblocking backpressure. Process/remote object handles remain
+under `rt_channel_*`; the Rust runtime has channels under the same names. A C
+channel from `rt_channel_new` grows without a limit; `rt_channel_new_bounded`
+sets one. The Rust default is 256. Process/remote object handles remain
 non-admitting until an owner-scoped capability registry validates generation,
 token, owner context, and revocation.
 
@@ -55,9 +56,16 @@ The planner resolves ABI constraints first, then assurance/profile overrides, de
 
 Required future SSpec flow helpers are `step_create_parent_snapshot`, `step_send_child_result`, `step_commit_results_in_order`, and `check_no_raw_pointer_transport`. Unwired scaffolds fail with `fail("parallel ownership contract not wired")`.
 
-## Concrete structured owner/task API (2026-08-12)
+## Structured owner/task API (design of 2026-08-12, not in the tree)
 
-The first executable API is split by ownership responsibility:
+**The owner, task group, worker and wire types of this section are not in `src`
+(checked 2026-12-22); `ResultEnvelopeV1` is.** Commit
+`fcbec1c3b62` removed the task group modules. Code that uses them does not
+compile. `ParentCommitOwnerV1` is what works today; see
+`doc/07_guide/language/parallel_apps.md`. The rest of this section describes the
+design as it was planned.
+
+The API is split by ownership responsibility:
 
 - `StructuredOwnerV1.snapshot()` returns copied values, revision, owner ID,
   deterministic digest, and an opaque scalar frozen-input token.

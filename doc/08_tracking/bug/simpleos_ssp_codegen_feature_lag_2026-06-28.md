@@ -1,4 +1,7 @@
 # SimpleOS SSP (Stack-Smashing Protector) Codegen — Feature Lag
+
+**Status:** BLOCKED (P2) — all host clang/LLVM SSP policies, linkage checks, and unit specs PASS on `linux_aarch64_thor` (2026-12-26); blocked on `blk_cranelift_ssp_codegen_20261218` (Cranelift 0.116 lacks stack-canary prologue/epilogue codegen; fails closed with `E-BACKEND-CRANELIFT-SSP`) and `blk_qemu_simpleos_harden_guest_20261218` (probe ELF not built).
+
 ## Open — hosted source policy added 2026-09-22; guest evidence pending
 
 The old 2026-09-16 closure heading was a bookkeeping error. The bug database

@@ -28,7 +28,7 @@ use std.common.cache_host_authority_v1.{
     cache_host_close_temp_v1, cache_host_close_root_v1}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.io_runtime.{
-    file_copy, file_delete, file_exists, file_hash_sha256_or_empty,
+    cwd, file_copy, file_delete, file_exists, file_hash_sha256_or_empty,
     file_write_exact}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
 use std.nogc_sync_mut.io.file_ops.{
@@ -39,6 +39,7 @@ use std.nogc_sync_mut.io.file_ops.{
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
 use std.io_runtime.{env_get_nullable, process_run}
 use std.nogc_sync_mut.path.{basename, dirname}
+use std.nogc_sync_mut.platform.host.{path_sep}
 use std.nogc_async_mut.io.env_ops.{host_arch, host_os}
 use compiler.backend.linker.archive_response_file.{
     archive_command_build, archive_is_system_ar}
@@ -47,6 +48,8 @@ use compiler.backend.llvm_capability.{find_archive_portable}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler_for_target}
 use compiler.backend.llvm_native_link.{NativeLinkOptions}
 use compiler.backend.linker.smf_writer.{SmfWriter, smf_build_aspect_pack_image}
+use compiler.common.cache.darwin_runtime_provider_manifest.{
+    darwin_runtime_provider_manifest_v1}
 use compiler.common.config.{Logger}
 use compiler.frontend.aspect_registry.{
     aspect_registry_claim_keys, aspect_claim_path, aspect_claim_fn,
@@ -54,6 +57,7 @@ use compiler.frontend.aspect_registry.{
     aspect_registry_mode_of_key, aspect_registry_readonly_of_key,
     aspect_registry_noalloc_of_key, aspect_registry_bounded_time_of_key
 }
+use compiler.driver.cache.native_build_environment_identity.{native_build_path_list_v1}
 use compiler.driver.driver_build.go_to_end.{go_to_end_enabled_v1}
 use compiler.driver.driver_build.go_to_end_trial_link_v1.{
     go_to_end_trial_link_run_v1, go_to_end_trial_manifest_block_v1,
@@ -80,9 +84,12 @@ use compiler.driver.driver_source_provider_shared_link_v1.{
     driver_source_provider_shared_object_v1}
 use compiler.driver.driver_types.{CompileContext, CompileResult}
 use compiler.common.driver_core_types.{CompileOptions}
+use compiler.driver.driver_api_types.{child_failure_text}
 use compiler.driver.driver_xray_link.{xray_link_with_runtime_v1}
 use compiler.driver.driver_xray_llvm_link.{
-    xray_llvm_cleanup_link_objects_v1, xray_llvm_link_needed_v1, xray_llvm_link_objects_v1}
+    xray_llvm_cleanup_link_objects_v1, xray_llvm_is_debug_spy_plugin_v1,
+    xray_llvm_link_needed_v1, xray_llvm_link_needed_for_plugin_v1,
+    xray_llvm_link_objects_v1, xray_llvm_link_objects_for_plugin_v1}
 use compiler.driver.native_relocatable_link.{
     NativeRelocatableLink, native_relocatable_link_plan,
     native_relocatable_linker_version_admissible}
@@ -134,13 +141,64 @@ fn driver_native_entry_object_receipt_barrier_v1(root: CacheRootAuthorityV1,
         reason = "entry-object-original-receipt-close-failed"
     reason
 
+fn _driver_entry_object_is_abs_root_v1(dir: text) -> bool:
+    if dir.starts_with("/"):
+        return true
+    if dir.byte_len() >= 3 and dir.substring(1, 3) == ":/":
+        val ch = dir.substring(0, 1)
+        return (ch >= "A" and ch <= "Z") or (ch >= "a" and ch <= "z")
+    false
+
+# Anchor relative parent directories to cwd without lexically collapsing `..`
+# so cache_host_open_root_v1 keeps enforcing absolute, no-follow, no-traversal
+# root opening for both relative and absolute entry-object paths.
+fn _driver_entry_object_root_dir_v1(path: text) -> text:
+    if path == "" or path.ends_with("/") or path.ends_with("\\"):
+        return ""
+    val norm_path = path.replace("\\", "/")
+    if not _driver_entry_object_is_abs_root_v1(norm_path) and
+            norm_path.byte_len() >= 2 and norm_path.substring(1, 2) == ":":
+        val drive = norm_path.substring(0, 1)
+        if (drive >= "A" and drive <= "Z") or (drive >= "a" and drive <= "z"):
+            return ""
+    val leaf = basename(norm_path)
+    if leaf == "" or leaf == "." or leaf == "..":
+        return ""
+    val raw_parent = dirname(norm_path)
+    if raw_parent == "":
+        return ""
+    if _driver_entry_object_is_abs_root_v1(raw_parent):
+        return raw_parent
+    var clean_parts: [text] = []
+    for part in raw_parent.split("/"):
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            return ""
+        if clean_parts.len() == 0 and part.byte_len() >= 2 and part.substring(1, 2) == ":":
+            val drive = part.substring(0, 1)
+            if (drive >= "A" and drive <= "Z") or (drive >= "a" and drive <= "z"):
+                return ""
+        clean_parts = clean_parts.push(part)
+    var base = cwd().replace("\\", "/")
+    while base.byte_len() > 1 and base.ends_with("/"):
+        if base.byte_len() == 3 and base.substring(1, 3) == ":/":
+            break
+        base = base.substring(0, base.byte_len() - 1)
+    if not _driver_entry_object_is_abs_root_v1(base):
+        return ""
+    if clean_parts.len() == 0:
+        return base
+    val sep = if base.ends_with("/"): "" else: "/"
+    base + sep + clean_parts.join("/")
+
 # reason: preserves existing driver_aot_native_output entry-object copy API
 @allow(primitive_api)
 pub fn driver_native_entry_object_copy_v1(source_path: text, requested_path: text,
     expected_digest: text, expected_size: i64, original_capsule_identity: text
 ) -> Result<text, text>:
-    val source_parent = if dirname(source_path) == "": "." else: dirname(source_path)
-    val requested_parent = if dirname(requested_path) == "": "." else: dirname(requested_path)
+    val source_parent = _driver_entry_object_root_dir_v1(source_path)
+    val requested_parent = _driver_entry_object_root_dir_v1(requested_path)
     val source_root = cache_host_open_root_v1(source_parent)
     if not cache_host_root_valid_v1(source_root): return Err("entry-object-source-root-unavailable")
     val destination_root = cache_host_open_root_v1(requested_parent)
@@ -166,7 +224,7 @@ pub fn driver_native_entry_object_copy_v1(source_path: text, requested_path: tex
     else:
         Err(receipt_reason)
     if result.is_ok():
-        if source_path == requested_path:
+        if source_parent == requested_parent and basename(source_path) == basename(requested_path):
             result = driver_native_entry_object_stream_v1(source, None, expected_size, expected_digest)
         else:
             val temp = cache_host_secure_temp_v1(destination_root)
@@ -378,7 +436,8 @@ pub fn driver_aot_emit_relocatable_object_v1(
         if link_code != 0:
             return driver_native_collection_link_cleanup_error_v1(
                 collection_link_input_dir,
-                CompileResult.CodegenError("emit-object relocatable link failed ({linker}): {link_stderr}{link_stdout}"))
+                CompileResult.CodegenError("emit-object relocatable link failed (SIMPLE_RELOCATABLE_LD selects another linker): " +
+                    child_failure_text(linker, link_code, link_stderr + link_stdout)))
     log.info("Native object written to {output}")
     driver_native_success_with_launch_metadata(ctx, output, collection_bindings, object_files, collection_link_input_dir, "", false)
 
@@ -411,13 +470,13 @@ pub fn driver_aot_emit_archive_v1(
             return driver_native_collection_link_cleanup_error_v1(
                 collection_link_input_dir,
                 CompileResult.CodegenError("emit-archive cannot write response file: {archive_cmd.response_path}"))
-    val (_stdout, stderr, code) = process_run(archiver, archive_cmd.argv)
+    val (stdout, stderr, code) = process_run(archiver, archive_cmd.argv)
     if archive_cmd.response_path != "":
         val _rsp_deleted = file_delete(archive_cmd.response_path)
     if code != 0:
         return driver_native_collection_link_cleanup_error_v1(
             collection_link_input_dir,
-            CompileResult.CodegenError("emit-archive failed: {stderr}"))
+            CompileResult.CodegenError("emit-archive failed: " + child_failure_text(archiver, code, stderr + stdout)))
     log.info("Native archive written to {output}")
     val archive_result = driver_native_success_with_launch_metadata(ctx, output, collection_bindings, object_files, collection_link_input_dir, "", false)
     match archive_result:
@@ -432,10 +491,16 @@ pub fn driver_aot_emit_shared_library_v1(
     collection_link_input_dir: text
 ) -> CompileResult:
     val provider_entry = env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
-    # The LLVM stage-1 adapter rejects packed DSO IDs on Linux; Darwin Mach-O
-    # shared libraries and 64-bit Windows COFF DLLs support flag-guard XRay linking.
+    val debug_spy_plugin = xray_llvm_is_debug_spy_plugin_v1(
+        ctx.options.xray_enabled, ctx.options.release, provider_entry)
+    # Wave 0 debug-spy plugins (P4a debug backend dynlibs) lift the Linux/BSD
+    # shared-library refusal while keeping non-plugin shared builds fail-closed.
     var llvm_xray_shared_needed = false
-    match xray_llvm_link_needed_v1(ctx.options.xray_enabled, effective_backend, native_target, true):
+    val shared_needed_res = if debug_spy_plugin:
+        xray_llvm_link_needed_for_plugin_v1(ctx.options.xray_enabled, effective_backend, native_target, true, true)
+    else:
+        xray_llvm_link_needed_v1(ctx.options.xray_enabled, effective_backend, native_target, true)
+    match shared_needed_res:
         case Err(reason):
             return driver_native_collection_link_cleanup_error_v1(collection_link_input_dir, CompileResult.CodegenError(reason))
         case Ok(needed):
@@ -448,12 +513,9 @@ pub fn driver_aot_emit_shared_library_v1(
     shared_config.libraries = ctx.options.native_libraries
     shared_config.library_paths = ctx.options.native_library_paths
     shared_config.extra_flags = ctx.options.native_linker_flags
-    val env_lib_paths = env_get_nullable("SIMPLE_LINK_LIBRARY_PATHS") ?? ""
-    if env_lib_paths != "":
-        for lp in env_lib_paths.split(":"):
-            val trimmed = lp.trim()
-            if trimmed != "" and not shared_config.library_paths.contains(trimmed):
-                shared_config.library_paths = shared_config.library_paths.push(trimmed)
+    for lib_dir in native_build_path_list_v1(env_get_nullable("SIMPLE_LINK_LIBRARY_PATHS") ?? "", path_sep()):
+        if not shared_config.library_paths.contains(lib_dir):
+            shared_config.library_paths = shared_config.library_paths.push(lib_dir)
     shared_config.runtime_path = env_get_nullable("SIMPLE_RUNTIME_PATH") ?? ""
     shared_config.runtime_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
     if not driver_native_collection_link_inputs_current_v1(
@@ -491,7 +553,11 @@ pub fn driver_aot_emit_shared_library_v1(
                     collection_link_input_dir, CompileResult.CodegenError(xray_error))
         if llvm_xray_shared_needed:
             llvm_xray_base_count = shared_link_objects.len()
-            match xray_llvm_link_objects_v1(shared_link_objects, true, effective_backend, native_target, true):
+            val linked_res = if debug_spy_plugin:
+                xray_llvm_link_objects_for_plugin_v1(shared_link_objects, true, effective_backend, native_target, true, true)
+            else:
+                xray_llvm_link_objects_v1(shared_link_objects, true, effective_backend, native_target, true)
+            match linked_res:
                 case Ok(linked):
                     llvm_xray_linked_objects = linked
                     shared_link_objects = linked
@@ -509,6 +575,73 @@ pub fn driver_aot_emit_shared_library_v1(
                 collection_link_input_dir, CompileResult.CodegenError(reason))
     if provider_object != "":
         shared_link_objects.push(provider_object)
+    val shared_host_os = host_os()
+    val shared_is_darwin_target = native_target == "" or native_target == "host" or native_target == "native" or
+        native_target.contains("darwin") or native_target.contains("macos")
+    if (shared_host_os == "macos" or shared_host_os == "darwin") and shared_is_darwin_target:
+        val shared_arch_raw = if native_target == "" or native_target == "host" or native_target == "native":
+            host_arch()
+        else:
+            native_target.split("-")[0]
+        val shared_arch = if shared_arch_raw == "arm64":
+            "aarch64"
+        elif shared_arch_raw == "amd64" or shared_arch_raw == "x64":
+            "x86_64"
+        else:
+            shared_arch_raw
+        val configured_cache_root = env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""
+        val runtime_manifest_root = if configured_cache_root == "":
+            "build/native_cache"
+        else:
+            configured_cache_root
+        val snapshot_root = runtime_manifest_root + "/darwin_link_inputs"
+        var snapshotted_inputs: [text] = []
+        var snapshot_err = ""
+        if not dir_create_all(snapshot_root):
+            snapshot_err = "darwin-shared-link-input-snapshot-directory-failed"
+        else:
+            for input_path in shared_link_objects:
+                val input_digest = file_hash_sha256_or_empty(input_path)
+                if input_digest.len() != 64:
+                    snapshot_err = "darwin-shared-link-input-digest-failed:" + input_path
+                    break
+                val snap_dir = snapshot_root + "/" + input_digest + ".d"
+                val snap_path = snap_dir + "/" + basename(input_path)
+                if not dir_create_all(snap_dir):
+                    snapshot_err = "darwin-shared-link-input-snapshot-directory-failed:" + snap_dir
+                    break
+                if not file_exists(snap_path):
+                    if not file_copy(input_path, snap_path):
+                        snapshot_err = "darwin-shared-link-input-snapshot-copy-failed:" + input_path
+                        break
+                snapshotted_inputs.push(snap_path)
+        if snapshot_err != "":
+            xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
+            driver_source_provider_link_cleanup_v1(provider_directory)
+            cleanup_runtime_objects(compiled_rt_objects)
+            return driver_native_collection_link_cleanup_error_v1(
+                collection_link_input_dir,
+                CompileResult.CodegenError("Darwin shared-library link-input snapshot failed: " + snapshot_err))
+        shared_link_objects = snapshotted_inputs
+        val shared_manifest = match darwin_runtime_provider_manifest_v1(shared_link_objects, shared_arch):
+            case Ok(body): body
+            case Err(manifest_err):
+                xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
+                driver_source_provider_link_cleanup_v1(provider_directory)
+                cleanup_runtime_objects(compiled_rt_objects)
+                return driver_native_collection_link_cleanup_error_v1(
+                    collection_link_input_dir,
+                    CompileResult.CodegenError("Darwin shared-library runtime/provider admission failed: " + manifest_err))
+        if not dir_create_all(runtime_manifest_root) or not file_atomic_write(
+            runtime_manifest_root + "/native_runtime_provider_manifest.receipt",
+            shared_manifest
+        ):
+            xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
+            driver_source_provider_link_cleanup_v1(provider_directory)
+            cleanup_runtime_objects(compiled_rt_objects)
+            return driver_native_collection_link_cleanup_error_v1(
+                collection_link_input_dir,
+                CompileResult.CodegenError("Darwin shared-library runtime/provider manifest publication failed"))
     val shared_res = native_shared_link_with_receipt_v1(shared_link_objects, output, shared_config)
     xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
     driver_source_provider_link_cleanup_v1(provider_directory)
@@ -642,6 +775,7 @@ pub fn driver_aot_package_dynlib_units_v1(
                 match library_unit_partition_and_archive_closure_v1(closure_req, linker_env):
                     case Ok(static_plan):
                         effective_link_objects = static_plan.effective_link_objects
+                        dynlib_unit_inits = static_plan.unit_init_symbols
                         dynlib_extra_flags = static_plan.extra_linker_flags
                     case Err(unit_err):
                         if unit_err.starts_with("no-library-units:"):

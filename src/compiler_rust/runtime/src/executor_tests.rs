@@ -8,17 +8,15 @@ fn test_threaded_mode() {
     executor.set_worker_count(2);
     executor.start();
 
-    let counter = Arc::new(AtomicI32::new(0));
-    let counter_clone = counter.clone();
+    let (ran, ran_rx) = std::sync::mpsc::channel();
+    executor.submit(move || ran.send(1).unwrap());
 
-    executor.submit(move || {
-        counter_clone.fetch_add(1, Ordering::SeqCst);
-    });
-
-    // Wait a bit for the task to complete
-    thread::sleep(Duration::from_millis(100));
-
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    assert_eq!(ran_rx.recv_timeout(Duration::from_secs(60)), Ok(1));
+    // The task is gone, and its sender with it: it ran exactly once.
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(60)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
     executor.shutdown();
 }
 
@@ -28,21 +26,37 @@ fn test_threaded_mode_current_task_id() {
     executor.set_worker_count(1);
     executor.start();
 
-    let observed = Arc::new(AtomicI64::new(0));
-    let observed_clone = observed.clone();
+    let (observed, observed_rx) = std::sync::mpsc::channel();
+    let task_id = executor.submit(move || observed.send(rt_executor_current_task_id()).unwrap());
 
-    let task_id = executor.submit(move || {
-        observed_clone.store(rt_executor_current_task_id(), Ordering::SeqCst);
-    });
-
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    while observed.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    assert_eq!(observed.load(Ordering::SeqCst), task_id as i64);
+    assert_eq!(observed_rx.recv_timeout(Duration::from_secs(60)), Ok(task_id as i64));
     assert_eq!(rt_executor_current_task_id(), 0);
     executor.shutdown();
+}
+
+/// The test plays a worker that has read the shutdown flag as false and still
+/// holds the queue lock when another thread shuts the executor down. Its wait
+/// must be woken; the old shutdown set the flag and notified without the lock.
+/// bug: executor_shutdown_lost_wakeup_2026-12-22
+#[test]
+fn shutdown_wakes_a_worker_that_is_about_to_wait() {
+    let executor = Arc::new(FutureExecutor::new(AsyncMode::Manual)); // no workers of its own
+    let (lock, cvar) = &*executor.task_queue;
+    let queue = lock.lock().unwrap();
+    assert!(!executor.shutdown.load(Ordering::SeqCst));
+    let stopper = thread::spawn({
+        let executor = executor.clone();
+        move || executor.shutdown()
+    });
+    // Time for an unlocked shutdown to finish; a locked one waits for us.
+    let start = std::time::Instant::now();
+    while !stopper.is_finished() && start.elapsed() < Duration::from_millis(300) {
+        thread::yield_now();
+    }
+    let (queue, wait) = cvar.wait_timeout(queue, Duration::from_secs(20)).unwrap();
+    assert!(!wait.timed_out(), "the worker missed the shutdown wakeup");
+    drop(queue);
+    stopper.join().unwrap();
 }
 
 #[test]
@@ -125,8 +139,12 @@ fn test_worker_survives_panicking_task() {
         panic!("W2-1-sentinel-panic-7f3a2b");
     });
 
-    // Give the worker time to process the panic.
-    thread::sleep(Duration::from_millis(100));
+    // Worker must still be alive: the only worker runs this after the panic was
+    // recorded, so no fixed wait is needed. The limit is only for a hang.
+    let (ran, wait) = std::sync::mpsc::channel();
+    executor.submit(move || ran.send(()).unwrap());
+    wait.recv_timeout(Duration::from_secs(60))
+        .expect("worker did not survive panicking task");
 
     // The panic message must have been recorded.
     let recorded = take_last_task_panic();
@@ -134,23 +152,6 @@ fn test_worker_survives_panicking_task() {
         recorded.as_deref().unwrap_or("").contains("W2-1-sentinel-panic-7f3a2b"),
         "expected sentinel in last-panic slot, got: {:?}",
         recorded
-    );
-
-    // Worker must still be alive: submit a normal task and verify it runs.
-    let counter = Arc::new(std::sync::atomic::AtomicI32::new(0));
-    let counter_clone = counter.clone();
-    executor.submit(move || {
-        counter_clone.fetch_add(1, Ordering::SeqCst);
-    });
-
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    while counter.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(
-        counter.load(Ordering::SeqCst),
-        1,
-        "worker did not survive panicking task"
     );
 
     executor.shutdown();
@@ -456,6 +457,216 @@ fn test_isolated_thread_classifier_follows_kind_not_value() {
     }
 }
 
+// Worker arguments arrive bit-exact whatever the i64 looks like. `from_int`
+// boxes a value outside the 61-bit immediate on the heap; a raw i64 worker must
+// receive the number, never the box handle. Same value classes as the C twin,
+// src/runtime/test/rt_thread_raw_worker_arg_selfcheck.c.
+fn mix_words(a: i64, b: i64) -> u64 {
+    (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(23)
+}
+
+extern "C" fn raw_mix1(a: i64) -> RuntimeValue {
+    RuntimeValue(mix_words(a, 77))
+}
+
+extern "C" fn raw_mix2(a: i64, b: i64) -> RuntimeValue {
+    RuntimeValue(mix_words(a, b))
+}
+
+extern "C" fn raw_record_mix1(env: u64, a: i64) -> RuntimeValue {
+    RuntimeValue(mix_words(a, 77).wrapping_add(env))
+}
+
+extern "C" fn raw_record_mix2(env: u64, a: i64, b: i64) -> RuntimeValue {
+    RuntimeValue(mix_words(a, b).wrapping_add(env))
+}
+
+extern "C" fn value_record_mix2(env: u64, a: RuntimeValue, b: RuntimeValue) -> RuntimeValue {
+    RuntimeValue(mix_words(a.as_int(), b.as_int()).wrapping_add(env))
+}
+
+fn adversarial_i64_values() -> Vec<i64> {
+    let live = Box::leak(Box::new([0u64; 2])).as_ptr() as i64;
+    let code = raw_mix2 as *const () as i64;
+    let mut values = vec![0, 1, -1, 2, 3, 7, 8, 9, 11, 19, -7, -8, -9, 4095, 4096, 4097, 80, 256];
+    values.extend([(1 << 60) - 1, 1 << 60, -(1 << 60), -(1 << 60) - 1, 1 << 61, 1 << 62]);
+    values.extend([i64::MAX, i64::MIN, i64::MIN + 1, 1_798_000_000_000_000_000]);
+    values.extend([live, live | 1, live | 3, live << 3, -live, live >> 3, code, code | 1]);
+    // The handle word of a live wide box, passed as a plain integer.
+    values.push(RuntimeValue::from_int(i64::MAX).0 as i64);
+    values
+}
+
+/// Join every (handle, expected word) and return how many results were wrong.
+fn count_wrong_results(spawned: Vec<(u64, u64)>) -> usize {
+    let mut wrong = 0;
+    // Reverse order, so joins do not follow spawn order.
+    for (handle, want) in spawned.into_iter().rev() {
+        assert_ne!(handle, 0, "spawn rejected");
+        wrong += usize::from(rt_thread_join(handle).0 != want);
+        rt_thread_free(handle);
+    }
+    wrong
+}
+
+#[test]
+fn test_isolated_thread_raw_record_args_are_exact_for_any_i64() {
+    let values = adversarial_i64_values();
+    let (mut checked, mut wrong) = (0, 0);
+    for (i, &a) in values.iter().enumerate() {
+        let b = values[(i * 7 + 3) % values.len()];
+        let (va, vb) = (RuntimeValue::from_int(a), RuntimeValue::from_int(b));
+        let direct1 = native_direct_function_record(raw_mix1 as *const ());
+        let direct2 = native_direct_function_record(raw_mix2 as *const ());
+        let record1 = native_closure_record(raw_record_mix1 as *const ());
+        let record2 = native_closure_record(raw_record_mix2 as *const ());
+        let word = |record: &[u64; 2]| (record.as_ptr() as u64) << 3;
+        let env = |record: &[u64; 2]| record.as_ptr() as u64;
+        let (one, two) = (mix_words(a, 77), mix_words(a, b));
+        let spawned = vec![
+            (rt_thread_spawn_isolated(word(&direct1), va), one),
+            (rt_thread_spawn_isolated_with_args(word(&direct2), va, vb), two),
+            (
+                rt_thread_spawn_isolated(word(&record1), va),
+                one.wrapping_add(env(&record1)),
+            ),
+            (
+                rt_thread_spawn_isolated_with_args(word(&record2), va, vb),
+                two.wrapping_add(env(&record2)),
+            ),
+            (rt_thread_spawn_limited(word(&direct1), va, -1, -1, -1, -1), one),
+            (
+                rt_thread_spawn_limited_with_args(word(&direct2), va, vb, -1, -1, -1, -1),
+                two,
+            ),
+        ];
+        checked += spawned.len();
+        wrong += count_wrong_results(spawned);
+    }
+    assert_eq!(wrong, 0, "{wrong} of {checked} raw-record results wrong");
+}
+
+#[test]
+fn test_isolated_thread_bare_code_address_runs_with_exact_raw_args() {
+    // Natively compiled code passes a non-capturing fn value as its bare entry
+    // address; the C twin accepts it, so this one must too.
+    let values = adversarial_i64_values();
+    let (entry1, entry2) = (raw_mix1 as *const () as u64, raw_mix2 as *const () as u64);
+    let (mut checked, mut wrong) = (0, 0);
+    for (i, &a) in values.iter().enumerate() {
+        let b = values[(i * 5 + 1) % values.len()];
+        let (va, vb) = (RuntimeValue::from_int(a), RuntimeValue::from_int(b));
+        let spawned = vec![
+            (rt_thread_spawn_isolated(entry1, va), mix_words(a, 77)),
+            (rt_thread_spawn_isolated_with_args(entry2, va, vb), mix_words(a, b)),
+            (rt_thread_spawn_limited(entry1, va, -1, -1, -1, -1), mix_words(a, 77)),
+            (
+                rt_thread_spawn_limited_with_args(entry2, va, vb, -1, -1, -1, -1),
+                mix_words(a, b),
+            ),
+        ];
+        checked += spawned.len();
+        wrong += count_wrong_results(spawned);
+    }
+    assert_eq!(wrong, 0, "{wrong} of {checked} bare-entry results wrong");
+}
+
+#[test]
+fn test_isolated_thread_value_abi_args_are_exact_for_any_i64() {
+    let values = adversarial_i64_values();
+    let (mut checked, mut wrong) = (0, 0);
+    for (i, &a) in values.iter().enumerate() {
+        let b = values[(i * 3 + 5) % values.len()];
+        let record = native_closure_record(value_record_mix2 as *const ());
+        let addr = record.as_ptr() as u64;
+        let (va, vb) = (RuntimeValue::from_int(a), RuntimeValue::from_int(b));
+        let want = mix_words(a, b).wrapping_add(addr);
+        let spawned = vec![
+            (rt_thread_spawn_isolated_with_args(addr | 1, va, vb), want),
+            (
+                rt_thread_spawn_isolated_with_args_kind(RT_WORKER_CLOSURE_ADDRESS, addr, va, vb),
+                want,
+            ),
+        ];
+        checked += spawned.len();
+        wrong += count_wrong_results(spawned);
+    }
+    assert_eq!(wrong, 0, "{wrong} of {checked} RuntimeValue-ABI results wrong");
+}
+
+#[test]
+fn test_isolated_thread_raw_wide_arg_outlives_spawner_scope() {
+    // The spawner's transient scope frees the box before the worker is joined,
+    // so the value must be decoded at spawn time.
+    let record = native_direct_function_record(raw_mix2 as *const ());
+    let word = (record.as_ptr() as u64) << 3;
+    let mut wrong = 0;
+    for i in 0..64i64 {
+        assert!(crate::value::rt_transient_array_scope_begin());
+        let (a, b) = (i64::MAX - i, i64::MIN + i);
+        let handle = rt_thread_spawn_isolated_with_args(word, RuntimeValue::from_int(a), RuntimeValue::from_int(b));
+        assert!(crate::value::rt_transient_array_scope_end());
+        wrong += count_wrong_results(vec![(handle, mix_words(a, b))]);
+    }
+    assert_eq!(wrong, 0, "{wrong} of 64 scoped results wrong");
+}
+
+#[test]
+fn test_isolated_thread_raw_abi_passes_heap_values_as_handles() {
+    // Only boxed i64 forms are decoded on the raw path. Unlike the C twin,
+    // which shares the handle, this owner deep-copies text, float, enum and u64
+    // values (same content, new handle) and rejects a mutable array.
+    use crate::value::{rt_array_free, rt_array_new, rt_enum_new, rt_string_new, HeapObjectType};
+    extern "C" fn describe(value: RuntimeValue, tag: i64) -> RuntimeValue {
+        assert_eq!(tag, i64::MAX);
+        let ok = match value.heap_type() {
+            Some(HeapObjectType::String) => {
+                crate::value::rt_string_eq(value, rt_string_new(b"worker text".as_ptr(), 11)) != 0
+            }
+            Some(HeapObjectType::Float) => value.as_float() == 0.1,
+            Some(HeapObjectType::UInt) => value.as_heap_u64() == Some(0x8000_0000_0000_0001),
+            Some(HeapObjectType::Enum) => crate::value::rt_enum_discriminant(value) == 1,
+            _ => false,
+        };
+        RuntimeValue::from_bool(ok)
+    }
+    let direct = native_direct_function_record(describe as *const ());
+    let words = [(direct.as_ptr() as u64) << 3, describe as *const () as u64];
+    let wide = RuntimeValue::from_int(i64::MAX);
+    let values = [
+        ("text", rt_string_new(b"worker text".as_ptr(), 11)),
+        ("float", RuntimeValue::from_float(0.1)),
+        ("u64", RuntimeValue::from_u64(0x8000_0000_0000_0001)),
+        ("enum", rt_enum_new(7, 1, RuntimeValue::NIL)),
+    ];
+    for word in words {
+        for (what, value) in values {
+            for handle in [
+                rt_thread_spawn_isolated_with_args(word, value, wide),
+                rt_thread_spawn_limited_with_args(word, value, wide, -1, -1, -1, -1),
+            ] {
+                assert_ne!(handle, 0, "{what}: spawn rejected");
+                assert_eq!(rt_thread_join(handle), RuntimeValue::TRUE, "{what}");
+                rt_thread_free(handle);
+            }
+        }
+        let array = rt_array_new(4);
+        assert_eq!(rt_thread_spawn_isolated_with_args(word, array, wide), 0);
+        assert_eq!(rt_thread_spawn_limited_with_args(word, array, wide, -1, -1, -1, -1), 0);
+        rt_array_free(array);
+    }
+}
+
+#[test]
+fn test_isolated_thread_raw_abi_keeps_non_integer_values() {
+    let direct = native_direct_function_record(raw_mix2 as *const ());
+    let word = (direct.as_ptr() as u64) << 3;
+    for value in [RuntimeValue::NIL, RuntimeValue::TRUE, RuntimeValue::FALSE] {
+        let handle = rt_thread_spawn_isolated_with_args(word, value, RuntimeValue::from_int(5));
+        assert_eq!(count_wrong_results(vec![(handle, mix_words(value.0 as i64, 5))]), 0);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn test_isolated_thread_unmapped_word_fails_closed() {
@@ -688,6 +899,74 @@ fn test_isolated_thread_is_done() {
     assert_eq!(rt_thread_is_done(handle), 1);
 
     rt_thread_free(handle);
+}
+
+#[test]
+fn test_isolated_thread_error_non_blocking_and_captures_panic() {
+    extern "C" fn clean_work(_closure: u64, v: RuntimeValue) -> RuntimeValue {
+        v
+    }
+
+    let ok_closure = native_closure_record(clean_work as *const ());
+    let ok_handle =
+        rt_thread_spawn_isolated_kind(RT_WORKER_CLOSURE_ADDRESS, ok_closure.as_ptr() as u64, RuntimeValue::from_int(7));
+    let _ = rt_thread_join(ok_handle);
+    let ok_err = rt_thread_error(ok_handle);
+    assert_eq!(crate::value::rt_string_len(ok_err), 0);
+    rt_thread_free(ok_handle);
+
+    // Exercise the real `WorkerCall::spawn()` panic path across multiple tight
+    // iterations, verifying that `DoneGuard` publishes `done = true` strictly
+    // AFTER `worker_error` is populated so `rt_thread_error(h)` is non-empty
+    // the exact instant `rt_thread_is_done(h) == 1`.
+    for iter in 0..16 {
+        let call = WorkerCall::prepare(
+            RT_WORKER_CLOSURE_ADDRESS,
+            ok_closure.as_ptr() as u64,
+            &[RuntimeValue::from_int(iter)],
+        )
+        .expect("WorkerCall::prepare should succeed for clean_work");
+        let bad_id = call.spawn("panic-order-test", None, move || {
+            panic!("runtime worker panic sentinel 20261227 iter={iter}");
+        });
+        while rt_thread_is_done(bad_id) == 0 {
+            std::hint::spin_loop();
+        }
+        let err_val = rt_thread_error(bad_id);
+        let err_len = crate::value::rt_string_len(err_val) as usize;
+        assert!(
+            err_len > 0,
+            "iter {iter}: expected non-empty error immediately when rt_thread_is_done == 1"
+        );
+        let err_ptr = crate::value::rt_string_data(err_val);
+        let err_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(err_ptr, err_len)) };
+        let expected = format!("runtime worker panic sentinel 20261227 iter={iter}");
+        assert!(
+            err_str.contains(&expected),
+            "iter {iter}: unexpected error text: {err_str}"
+        );
+        rt_thread_free(bad_id);
+        assert_eq!(crate::value::rt_string_len(rt_thread_error(bad_id)), 0);
+    }
+}
+
+#[test]
+fn test_byte_array_from_hex_and_boxed_array_from_hex() {
+    let hex_str = "00010f7f80feff";
+    let hex_rv = unsafe { crate::value::rt_string_new(hex_str.as_ptr(), hex_str.len() as u64) };
+    let packed = crate::value::rt_byte_array_from_hex(hex_rv);
+    assert_eq!(crate::value::rt_array_len(packed), 7);
+    assert_eq!(crate::value::rt_bytes_u8_at(packed, 0), 0x00);
+    assert_eq!(crate::value::rt_bytes_u8_at(packed, 3), 0x7F);
+    assert_eq!(crate::value::rt_bytes_u8_at(packed, 4), 0x80);
+    assert_eq!(crate::value::rt_bytes_u8_at(packed, 6), 0xFF);
+
+    let boxed = crate::value::rt_array_from_hex_bytes(hex_rv);
+    assert_eq!(crate::value::rt_array_len(boxed), 7);
+    assert_eq!(crate::value::rt_array_get(boxed, 0).as_int(), 0x00);
+    assert_eq!(crate::value::rt_array_get(boxed, 3).as_int(), 0x7F);
+    assert_eq!(crate::value::rt_array_get(boxed, 4).as_int(), 0x80);
+    assert_eq!(crate::value::rt_array_get(boxed, 6).as_int(), 0xFF);
 }
 
 #[test]

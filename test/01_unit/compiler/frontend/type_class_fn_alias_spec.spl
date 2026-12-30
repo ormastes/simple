@@ -1,0 +1,489 @@
+# @req REQ-SSPEC-COMPILER
+# Comprehensive unit tests for Type Alias, Class Alias, and Function Alias
+# across the Pure-Simple parser, flat AST bridge, flat-pool cache, HIR lowering,
+# and HIR interpreter backend.
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.flat_ast_bridge.{
+    parse_and_build_module_checked_reference_v1,
+    parse_and_build_module_scoped,
+    flat_pool_capture_arm,
+    flat_pool_capture_take,
+    build_module_from_flat_pool_blob
+}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parser_has_errors}
+use compiler.frontend.parser_types.{ParserModule, ParserFunctionAlias, ParserTypeAlias}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_declarations.{ModuleSurfaceParserOwner, module_surface_owner_value}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend_types.{BackendResult, Value}
+
+fn eval_alias_program(src: text, fname: text) -> (text, i64, text):
+    val parsed = parse_and_build_module_checked_reference_v1(src, fname)
+    if parsed.is_err():
+        return ("PARSE_ERR", 0, parsed.unwrap_err())
+    val mod_ = parsed.unwrap()
+    var mods: Dict<text, ParserModule> = {}
+    mods["entry"] = mod_
+    val surfaces_res = module_surfaces_from_modules(mods, [SourceFile(path: fname, content: src, module_name: "entry")])
+    if surfaces_res.is_err():
+        return ("SURFACE_ERR", 0, surfaces_res.unwrap_err())
+    var lowering = hirlowering_for_module(fname, surfaces_res.unwrap())
+    val hir = lowering.lower_module(mod_)
+    if lowering.errors.len() > 0:
+        return ("HIR_ERR", lowering.warnings.len(), lowering.diagnostic_messages.join(" | "))
+    val interp = InterpreterBackendImpl.with_program_args([])
+    var hir_mods: Dict<text, HirModule> = {}
+    hir_mods[hir.name] = hir
+    match interp.interpret_verified_hir_module_with_live_providers(hir, hir_mods):
+        case Ok(res):
+            match res:
+                case BackendResult.Value(v):
+                    match v:
+                        case Value.Int(n): ("OK", lowering.warnings.len(), n.to_text())
+                        case Value.String(s): ("OK", lowering.warnings.len(), s)
+                        case Value.Bool(b): ("OK", lowering.warnings.len(), if b: "true" else: "false")
+                        case _: ("OK", lowering.warnings.len(), "other")
+                case _: ("OK", lowering.warnings.len(), "unit")
+        case Err(e):
+            ("RUNTIME_ERR", lowering.warnings.len(), e.message)
+
+fn eval_alias_program_full_frontend(src: text, fname: text) -> (text, i64, text):
+    val mod_ = parse_full_frontend(src, fname, "entry", Logger(level: 0))
+    if parser_has_errors():
+        return ("PARSE_ERR", 0, "parser error")
+    var mods: Dict<text, ParserModule> = {}
+    mods["entry"] = mod_
+    val surfaces_res = module_surfaces_from_modules(mods, [SourceFile(path: fname, content: src, module_name: "entry")])
+    if surfaces_res.is_err():
+        return ("SURFACE_ERR", 0, surfaces_res.unwrap_err())
+    var lowering = hirlowering_for_module(fname, surfaces_res.unwrap())
+    val hir = lowering.lower_module(mod_)
+    if lowering.errors.len() > 0:
+        return ("HIR_ERR", lowering.warnings.len(), lowering.diagnostic_messages.join(" | "))
+    val interp = InterpreterBackendImpl.with_program_args([])
+    var hir_mods: Dict<text, HirModule> = {}
+    hir_mods[hir.name] = hir
+    match interp.interpret_verified_hir_module_with_live_providers(hir, hir_mods):
+        case Ok(res):
+            match res:
+                case BackendResult.Value(v):
+                    match v:
+                        case Value.Int(n): ("OK", lowering.warnings.len(), n.to_text())
+                        case Value.String(s): ("OK", lowering.warnings.len(), s)
+                        case Value.Bool(b): ("OK", lowering.warnings.len(), if b: "true" else: "false")
+                        case _: ("OK", lowering.warnings.len(), "other")
+                case _: ("OK", lowering.warnings.len(), "unit")
+        case Err(e):
+            ("RUNTIME_ERR", lowering.warnings.len(), e.message)
+
+describe "Function Alias (parser, flat AST, HIR, interpreter)":
+    it "parses, lowers, and executes simple and chained function aliases":
+        val src = """fn add(a: i64, b: i64) -> i64:
+    a + b
+
+fn sum = add
+fn total = sum
+pub fn exported_total = total
+
+fn main() -> i64:
+    sum(3, 4) + total(10, 20) + exported_total(1, 2)
+"""
+        val (status, warns, detail) = eval_alias_program(src, "fn_basic.spl")
+        expect(status).to_equal("OK")
+        expect(warns).to_equal(0)
+        expect(detail).to_equal("40")
+
+    it "supports forward-declared function aliases in any declaration order":
+        val src = """fn total = sum
+fn sum = add
+
+fn add(a: i64, b: i64) -> i64:
+    a + b
+
+fn main() -> i64:
+    total(15, 27)
+"""
+        val (status, _, detail) = eval_alias_program(src, "fn_forward.spl")
+        expect(status).to_equal("OK")
+        expect(detail).to_equal("42")
+
+    it "supports generic function aliases, callbacks, and default/named arguments":
+        val src = """fn id<T>(x: T) -> T:
+    x
+
+fn same = id
+
+fn scale(x: i64, factor: i64 = 2) -> i64:
+    x * factor
+
+fn mult = scale
+
+fn apply2(f: fn(i64, i64) -> i64, a: i64, b: i64) -> i64:
+    f(a, b)
+
+fn add(a: i64, b: i64) -> i64:
+    a + b
+
+fn sum = add
+
+fn main() -> i64:
+    val a = same(10)
+    val b = mult(5)
+    val c = mult(x: 4, factor: 3)
+    val d = apply2(sum, 6, 4)
+    a + b + c + d
+"""
+        val (status, _, detail) = eval_alias_program(src, "fn_generic_cb.spl")
+        expect(status).to_equal("OK")
+        expect(detail).to_equal("42")
+
+    it "supports builtin function aliases (len, print)":
+        val src = """fn size = len
+fn println = print
+
+fn main() -> i64:
+    val xs = [10, 20, 30, 40]
+    size(xs)
+"""
+        val (status, _, detail) = eval_alias_program(src, "fn_builtin.spl")
+        expect(status).to_equal("OK")
+        expect(detail).to_equal("4")
+
+    it "emits deprecation warning for @deprecated function aliases while still executing":
+        val src = """fn add(a: i64, b: i64) -> i64:
+    a + b
+
+@deprecated("Use sum instead")
+fn old_add = add
+
+fn sum = old_add
+
+fn main() -> i64:
+    old_add(20, 22)
+"""
+        val (status, warns, detail) = eval_alias_program(src, "fn_deprecated.spl")
+        expect(status).to_equal("OK")
+        expect(detail).to_equal("42")
+        expect(warns).to_be_greater_than(0)
+
+    it "supports method aliases inside impl blocks including chains":
+        val src = """struct Counter:
+    n: i64
+
+impl Counter:
+    fn value() -> i64:
+        self.n
+    fn get = value
+    fn read = get
+
+fn main() -> i64:
+    val c = Counter(n: 21)
+    c.get() + c.read()
+"""
+        val (status, _, detail) = eval_alias_program(src, "fn_method_alias.spl")
+        expect(status).to_equal("OK")
+        expect(detail).to_equal("42")
+
+    it "round-trips function aliases through flat-pool snapshot cache":
+        val src = "fn add(a: i64, b: i64) -> i64:\n    a + b\npub fn sum = add\n"
+        flat_pool_capture_arm()
+        val orig = parse_and_build_module_scoped(src, "fn_cache.spl", false)
+        expect(parser_has_errors()).to_equal(false)
+        expect(orig.function_aliases.contains_key("sum")).to_equal(true)
+        expect(orig.functions.contains_key("sum")).to_equal(true)
+        val blob = flat_pool_capture_take()
+        expect(blob.len()).to_be_greater_than(0)
+        val restored_opt = build_module_from_flat_pool_blob(blob, src, "fn_cache.spl")
+        expect(restored_opt.is_some()).to_equal(true)
+        val restored = restored_opt.unwrap()
+        expect(restored.function_aliases.contains_key("sum")).to_equal(true)
+        expect(restored.functions.contains_key("sum")).to_equal(true)
+        val fa: ParserFunctionAlias = restored.function_aliases["sum"]
+        expect(fa.target).to_equal("add")
+        expect(fa.is_public).to_equal(true)
+
+    it "rejects self-referential and mutual function alias cycles":
+        val (s1, _, d1) = eval_alias_program("fn loop_fn = loop_fn\nfn main() -> i64:\n    0\n", "fn_self_cycle.spl")
+        expect(s1).to_equal("PARSE_ERR")
+        expect(d1).to_contain("cyclic function alias")
+
+        val (s2, _, d2) = eval_alias_program("fn a = b\nfn b = a\nfn main() -> i64:\n    0\n", "fn_mut_cycle.spl")
+        expect(s2).to_equal("PARSE_ERR")
+        expect(d2).to_contain("cyclic function alias")
+
+    it "rejects unknown function alias target, duplicate alias, conflict, and missing RHS":
+        val (s1, _, d1) = eval_alias_program("fn ghost = no_such_fn\nfn main() -> i64:\n    0\n", "fn_missing.spl")
+        expect(s1).to_equal("HIR_ERR")
+        expect(d1).to_contain("unresolved function alias target")
+
+        val (s2, _, d2) = eval_alias_program("fn a() -> i64:\n    1\nfn b() -> i64:\n    2\nfn dup = a\nfn dup = b\n", "fn_dup.spl")
+        expect(s2).to_equal("PARSE_ERR")
+        expect(d2).to_contain("duplicate function alias")
+
+        val (s3, _, d3) = eval_alias_program("fn existing() -> i64:\n    1\nfn other() -> i64:\n    2\nfn existing = other\n", "fn_conflict.spl")
+        expect(s3).to_equal("PARSE_ERR")
+        expect(d3).to_contain("conflicts with existing function")
+
+        val (s4, _, d4) = eval_alias_program("fn bad =\nfn main() -> i64:\n    0\n", "fn_no_rhs.spl")
+        expect(s4).to_equal("PARSE_ERR")
+        expect(d4).to_contain("expected target function name")
+
+describe "Type Alias & Class Alias (parser, HIR, constructors, static receivers, generics)":
+    it "executes type aliases as types, constructors, static receivers, and enum variants":
+        val src = """struct Point:
+    x: i64
+    y: i64
+
+impl Point:
+    static fn make(x: i64, y: i64) -> Point:
+        Point(x: x, y: y)
+
+enum Color:
+    Red
+    Blue
+
+struct Box<T>:
+    value: T
+
+type ErrorCode = i64
+type Code2 = ErrorCode
+type Point2D = Point
+type IntBox = Box<i64>
+type Handler = fn(i64) -> i64
+type MyColor = Color
+
+fn inc(n: Code2) -> ErrorCode:
+    n + 1
+
+fn run_handler(h: Handler, v: i64) -> i64:
+    h(v)
+
+fn main() -> i64:
+    val p: Point2D = Point2D(x: 10, y: 12)
+    val q = Point2D.make(3, 4)
+    val b: IntBox = IntBox(value: 8)
+    val c = MyColor.Red
+    val tag = match c:
+        case Color.Red: 1
+        case Color.Blue: 0
+    p.x + p.y + q.x + q.y + b.value + run_handler(inc, 3) + tag
+"""
+        val (status, warns, detail) = eval_alias_program(src, "type_full.spl")
+        expect(status).to_equal("OK")
+        expect(warns).to_equal(0)
+        expect(detail).to_equal("42")
+
+    it "executes class aliases (simple, pub, chained, generic, bare generic, @deprecated)":
+        val src = """struct Point:
+    x: i64
+    y: i64
+
+impl Point:
+    static fn make(x: i64, y: i64) -> Point:
+        Point(x: x, y: y)
+
+struct Box<T>:
+    value: T
+
+alias Point2 = Point
+pub alias PublicPoint = Point2
+alias IntBox = Box<i64>
+alias Optional = Option
+alias MyBox = Box
+
+@deprecated("Use PublicPoint instead")
+alias OldPoint = Point
+
+fn main() -> i64:
+    val p1: Point2 = Point2(x: 2, y: 3)
+    val p2 = PublicPoint.make(4, 5)
+    val b1: IntBox = IntBox(value: 6)
+    val b2: MyBox<i64> = MyBox(value: 7)
+    val opt: Optional<i64> = Some(10)
+    val p3 = OldPoint(x: 2, y: 3)
+    val alias = 0
+    p1.x + p1.y + p2.x + p2.y + b1.value + b2.value + opt.unwrap() + p3.x + p3.y + alias
+"""
+        val (status, warns, detail) = eval_alias_program(src, "class_full.spl")
+        expect(status).to_equal("OK")
+        expect(detail).to_equal("42")
+        expect(warns).to_be_greater_than(0)
+
+    it "rejects cyclic class/type aliases and malformed alias syntax":
+        val (s1, _, d1) = eval_alias_program("alias A = B\nalias B = A\nfn f(x: A) -> i64:\n    0\n", "class_cycle.spl")
+        expect(s1).to_equal("HIR_ERR")
+        expect(d1).to_contain("cyclic type alias")
+
+        val (s2, _, d2) = eval_alias_program("alias Broken =\nfn main() -> i64:\n    0\n", "class_no_rhs.spl")
+        expect(s2).to_equal("PARSE_ERR")
+        expect(d2).to_contain("expected target type")
+
+        val (s3, _, d3) = eval_alias_program("type MissingTarget =\nfn main() -> i64:\n    0\n", "type_no_rhs.spl")
+        expect(s3).to_equal("PARSE_ERR")
+        expect(d3).to_contain("expected target type")
+
+describe "Alias Pipeline Integrity, Shadowing, and Edge Cases (P0-P2 regressions)":
+    it "preserves function_aliases through parse_full_frontend, desugar_module, ModuleSurfaceParserOwner, and semantic projection":
+        val builtin_src = """@deprecated("Use len instead")
+fn old_size = len
+
+fn main() -> i64:
+    old_size([1, 2, 3, 4])
+"""
+        val (s1, w1, d1) = eval_alias_program_full_frontend(builtin_src, "full_fe_builtin.spl")
+        expect(s1).to_equal("OK")
+        expect(d1).to_equal("4")
+        expect(w1).to_equal(1)
+
+        val missing_src = """fn ghost = no_such_fn
+
+fn main() -> i64:
+    0
+"""
+        val (s2, _, d2) = eval_alias_program_full_frontend(missing_src, "full_fe_missing.spl")
+        expect(s2).to_equal("HIR_ERR")
+        expect(d2).to_contain("unresolved function alias target")
+
+        # Verify ModuleSurfaceParserOwner round-trip preserves function_aliases
+        val mod_a = parse_full_frontend("pub fn size = len\n", "owner_rt.spl", "owner_rt", Logger(level: 0))
+        expect(mod_a.function_aliases.contains_key("size")).to_equal(true)
+        val owner = ModuleSurfaceParserOwner.new(mod_a)
+        val roundtrip = module_surface_owner_value(owner)
+        expect(roundtrip.function_aliases.contains_key("size")).to_equal(true)
+        expect(roundtrip.function_aliases["size"].target).to_equal("len")
+
+        # Verify semantic projection digest invalidates when function_aliases or type_alias deprecation changes
+        val mod_b = parse_full_frontend("pub fn size = print\n", "owner_rt.spl", "owner_rt", Logger(level: 0))
+        val dig_a = module_surface_semantic_projection(mod_a)
+        val dig_b = module_surface_semantic_projection(mod_b)
+        expect(dig_a == dig_b).to_equal(false)
+
+        val mod_t1 = parse_full_frontend("type A = i64\n", "t_dep.spl", "t_dep", Logger(level: 0))
+        val mod_t2 = parse_full_frontend("@deprecated(\"old\")\ntype A = i64\n", "t_dep.spl", "t_dep", Logger(level: 0))
+        val dig_t1 = module_surface_semantic_projection(mod_t1)
+        val dig_t2 = module_surface_semantic_projection(mod_t2)
+        expect(dig_t1 == dig_t2).to_equal(false)
+
+    it "respects lexical shadowing for builtin/deprecated aliases and emits single deprecation warning per call":
+        val shadow_src = """fn size = len
+
+fn add(a: i64, b: i64) -> i64:
+    a + b
+
+@deprecated("Use add instead")
+fn old_v = add
+
+fn render(size: i64, old_v: i64) -> i64:
+    size + old_v
+
+fn main() -> i64:
+    render(20, 22)
+"""
+        val (s1, w1, d1) = eval_alias_program(shadow_src, "shadow_test.spl")
+        expect(s1).to_equal("OK")
+        expect(d1).to_equal("42")
+        expect(w1).to_equal(0)
+
+        val single_warn_src = """struct Point:
+    x: i64
+    y: i64
+
+@deprecated("Use Point instead")
+alias OldPoint = Point
+
+fn main() -> i64:
+    val p = OldPoint(x: 20, y: 22)
+    p.x + p.y
+"""
+        val (s2, w2, d2) = eval_alias_program(single_warn_src, "single_warn.spl")
+        expect(s2).to_equal("OK")
+        expect(d2).to_equal("42")
+        expect(w2).to_equal(1)
+
+    it "rejects dotted function alias targets and avoids bogus Export entries for builtin pub fn aliases":
+        val (s1, _, d1) = eval_alias_program("fn f = mod.g\nfn main() -> i64:\n    0\n", "fn_dotted.spl")
+        expect(s1).to_equal("PARSE_ERR")
+        expect(d1).to_contain("simple identifier")
+
+        val mod_pub = parse_and_build_module_checked_reference_v1("pub fn println = print\nfn main() -> i64:\n    0\n", "pub_builtin.spl").unwrap()
+        expect(mod_pub.exports.len()).to_equal(0)
+        expect(mod_pub.function_aliases.contains_key("println")).to_equal(true)
+
+    it "handles duplicate method alias errors, zero-arg generic fn aliases, and top-level alias-ident expressions":
+        val dup_method_src = """struct C:
+    n: i64
+
+impl C:
+    fn value() -> i64:
+        self.n
+    fn get = value
+    fn get = value
+"""
+        val (s1, _, d1) = eval_alias_program(dup_method_src, "dup_method.spl")
+        expect(s1).to_equal("PARSE_ERR")
+        expect(d1).to_contain("duplicate method alias")
+
+        val zero_arg_generic_src = """fn empty<T>() -> [T]:
+    []
+
+fn mk_empty = empty
+
+fn main() -> i64:
+    val xs: [i64] = mk_empty()
+    xs.len()
+"""
+        val (s2, _, d2) = eval_alias_program(zero_arg_generic_src, "zero_generic.spl")
+        expect(s2).to_equal("OK")
+        expect(d2).to_equal("0")
+
+        val alias_expr_src = """val alias = true
+
+fn check_flag() -> bool:
+    alias and true
+
+fn main() -> i64:
+    if check_flag(): 42 else: 0
+"""
+        val (s3, _, d3) = eval_alias_program(alias_expr_src, "alias_expr.spl")
+        expect(s3).to_equal("OK")
+        expect(d3).to_equal("42")
+
+        val static_method_alias_src = """struct Boxed:
+    v: i64
+
+impl Boxed:
+    static fn make(x: i64) -> Boxed:
+        Boxed(v: x)
+
+    pub fn build = make
+
+    fn value() -> i64:
+        self.v
+
+    fn get = value
+
+fn main() -> i64:
+    val b = Boxed.build(42)
+    b.get()
+"""
+        val (s4, _, d4) = eval_alias_program(static_method_alias_src, "static_method_alias.spl")
+        expect(s4).to_equal("OK")
+        expect(d4).to_equal("42")
+
+        val dotted_method_alias_src = """struct D:
+    n: i64
+
+impl D:
+    fn g = mod.f
+"""
+        val (s5, _, d5) = eval_alias_program(dotted_method_alias_src, "dotted_method_alias.spl")
+        expect(s5).to_equal("PARSE_ERR")
+        expect(d5).to_contain("simple identifier")

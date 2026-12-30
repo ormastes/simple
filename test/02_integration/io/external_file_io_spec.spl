@@ -22,7 +22,7 @@ qualified on POSIX hosts):
   contract has no honest Windows provider.
 """
 use std.spec.*
-use std.common.encoding.external_text.{Encoding, TextByteOrder, BomPolicy, ExternalFormat, utf8_format}
+use std.common.encoding.external_text.{Encoding, TextByteOrder, BomPolicy, ExternalFormat, utf8_format, bytes_to_text_checked}
 use std.common.string_core.{text_to_bytes}
 use std.nogc_sync_mut.env.platform.{is_windows}
 use std.nogc_sync_mut.spec.{skip}
@@ -186,6 +186,32 @@ describe "Declared external text on actual files":
         step("Exclusive creation refuses an existing path and preserves its contents")
         expect(file_create_encoded_text_exclusive(path, "changed", utf8_format()).is_err()).to_equal(true)
         expect(file_read_bytes_result(path).unwrap()).to_equal([240u8, 159u8, 152u8, 128u8])
+        expect(file_delete(path)).to_equal(true)
+
+    it "writes the exact UTF-8 payload atomically for every signature rule":
+        # @req: REQ-EXTERNAL-IO-003
+        val path = external_io_scratch()
+        val signed: [u8] = [239u8, 187u8, 191u8, 97u8, 0u8, 195u8, 169u8]
+        val body: [u8] = [97u8, 0u8, 195u8, 169u8]
+        step("A signature and a NUL inside kept text are content")
+        val kept = bytes_to_text_checked(signed).unwrap()
+        expect(file_atomic_write_encoded_text(path, kept, utf8_format()).is_ok()).to_equal(true)
+        expect(file_read_bytes_result(path).unwrap()).to_equal(signed)
+        step("A forbidden signature is refused and the file keeps its bytes")
+        val forbid = ExternalFormat(encoding: Encoding.Utf8, byte_order: TextByteOrder.NotApplicable, bom: BomPolicy.Forbid)
+        expect(file_atomic_write_encoded_text(path, kept, forbid).is_err()).to_equal(true)
+        expect(file_read_bytes_result(path).unwrap()).to_equal(signed)
+        step("A UTF-8 format with a byte order is refused")
+        val odd = ExternalFormat(encoding: Encoding.Utf8, byte_order: TextByteOrder.BigEndian, bom: BomPolicy.Preserve)
+        expect(file_atomic_write_encoded_text(path, "x", odd).is_err()).to_equal(true)
+        expect(file_read_bytes_result(path).unwrap()).to_equal(signed)
+        step("A required signature is added once")
+        val required = ExternalFormat(encoding: Encoding.Utf8, byte_order: TextByteOrder.NotApplicable, bom: BomPolicy.Require)
+        expect(file_atomic_write_encoded_text(path, bytes_to_text_checked(body).unwrap(), required).is_ok()).to_equal(true)
+        expect(file_read_bytes_result(path).unwrap()).to_equal(signed)
+        step("Empty text gives an empty file")
+        expect(file_atomic_write_encoded_text(path, "", utf8_format()).is_ok()).to_equal(true)
+        expect(file_read_bytes_result(path).unwrap().len()).to_equal(0)
         expect(file_delete(path)).to_equal(true)
 
     val mode_bits_unsupported = external_io_mode_bits_unsupported()

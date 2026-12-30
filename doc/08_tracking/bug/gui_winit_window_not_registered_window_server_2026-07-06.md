@@ -2,7 +2,7 @@
 
 - **Date:** 2026-07-06
 - **Severity:** HIGH — blocks ALL live GUI interaction on macOS (clicks, typing, drag, programmatic control)
-- **Status:** open
+- **Status:** verification_pending
 - **Area:** GUI / winit runtime / macOS launch path
 - **Fix owner:** GuiRenderer / spl_winit work (task #25)
 - **Related:** `doc/08_tracking/bug/macos_winit_window_not_displayed_2026-05-28.md` (predecessor: window not displayed at all; this bug is the residue after the .app-bundle workaround makes it display)
@@ -196,3 +196,10 @@ unobstructed close click. Status: open (source repair live-confirmed except clos
   - `smf_elf_rela_text_section_spec.spl` (`7/7`), `smf_elf_relocated_data_section_spec.spl` (`9/9`), `smf_record_parts_scoped_codegen_spec.spl` (`1/1`), `smf_elf_passthrough_spec.spl` (`5/5`)
   - `sh scripts/gui/macos-gui-run.shs --self-test`, `sh test/01_unit/scripts/macos_gui_run_contract_test.shs` (`6 cases`), `sh test/01_unit/scripts/macos_gui_live_window_evidence_contract_test.shs` (`2 cases`) -> `PASS`
 - **Remaining gap:** Rebuilding/deploying the host `simple` binary with the updated SMF driver + `smf-run` / multi-module object merging / `libspl_winit.dylib` for full end-to-end WindowServer SMF execution remains open. `Status: open` (aligned with `.sdn`).
+
+## 2026-12-21 GPU Separated Lane — Multi-Part SMF Validation & Packaging (`IMPL_SHA=84b4d3bc83478281388d6a97ea01e24de2943196`)
+
+- Added `pub fn smf_object_spool_part_names_v1` (`src/compiler/80.driver/driver_build/smf_object_spool_v1.spl`) and `smf_package_spooled_parts_v1` (`src/compiler/80.driver/driver_aot_smf_output.spl`) to validate every spooled module `.o` part via `smf_object_packaging_error` before assembly, extract and concatenate `.text` / `__TEXT,__text` across all sorted parts for multi-module `code_only` SMF output, and fail closed on corrupt parts or multi-part `elf_embedded`/`reloc_sections`.
+- Added `test/01_unit/compiler/driver/smf_multipart_packaging_spec.spl`.
+- Verified: `macos-gui-run.shs --self-test` **PASS**, `macos_gui_run_contract_test.shs` **PASS** (6 cases), `macos_gui_live_window_evidence_contract_test.shs` **PASS** (2 cases), `winit-lifecycle-contract.shs` **PASS**, `smf_macho_packaging_spec.spl` **6/6 PASS**, `smf_multipart_packaging_spec.spl` **3/3 PASS**, `macos_gui_live_window_gate_source_spec.spl` **7/7 PASS**.
+- Status: **verification_pending** (pending live macOS Aqua WindowServer check with rebuilt binary and `libspl_winit.dylib`). Evidence: `doc/08_tracking/evidence/gpu_lane_rel100_2026-12-21.md`.

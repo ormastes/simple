@@ -81,10 +81,12 @@ fn _dbfs_file_stat_for_inode(inode: DbFsInode) -> FileStat:
     val is_dir = inode.kind == DbFsKind.Dir
     val type_mode: u32 = if is_dir: 0o040000 else: 0o100000
     val permission_mode: u32 = if is_dir: 0o755 else: 0o644
+    val safe_size: u64 = if inode.size > 0: inode.size as u64 else: 0u64
+    val blocks: u64 = if safe_size == 0u64: 0u64 else: ((safe_size - 1u64) / 4096u64) + 1u64
     FileStat(
         inode: inode.id,
-        size: inode.size as u64,
-        blocks: ((inode.size as u64) + 4095u64) / 4096u64,
+        size: safe_size,
+        blocks: blocks,
         block_size: 4096,
         mode: type_mode | permission_mode,
         uid: 0,
@@ -110,12 +112,16 @@ fn _dbfs_push_inode_locked(item: DbFsInode):
     _dbfs_inodes.push(item)
 
 fn _dbfs_remove_inode_locked(idx: i32):
+    if idx < 0 or idx >= _dbfs_inodes.len() as i32:
+        return
     _dbfs_inodes.remove(idx)
 
 fn _dbfs_push_fd_locked(item: DbFsFd):
     _dbfs_fds.push(item)
 
 fn _dbfs_remove_fd_locked(idx: i32):
+    if idx < 0 or idx >= _dbfs_fds.len() as i32:
+        return
     _dbfs_fds.remove(idx)
 
 fn _dbfs_close_dir_fd_locked(fd_idx: i32):
@@ -165,13 +171,24 @@ struct DbFsDriver:
 # --- Module-level store helpers ---
 
 fn _dbfs_canonical_path(path: text) -> text:
-    """Absolute form of an inode path.
+    """Absolute normalized form of an inode path.
 
     VFS dispatch hands a root-mounted driver mount-relative paths
     (`sbin/init`), while the device namespace checkpoint only admits absolute
     entry paths (`_valid_entry_shape`). Both spellings name the same inode.
     """
-    if path.starts_with("/"): path else: "/" + path
+    var p = if path.starts_with("/"): path else: "/" + path
+    while p.contains("//"):
+        p = p.replace("//", "/")
+    while p.byte_len() > 1 and p.ends_with("/"):
+        p = p.substring(0, p.byte_len() - 1)
+    p
+
+fn _dbfs_path_safe(path: text) -> bool:
+    if path == "" or path.contains("\0") or path.contains("\n") or path.contains("\r") or path.contains("|"):
+        return false
+    val p = _dbfs_canonical_path(path)
+    not p.contains("/../") and not p.ends_with("/..") and not p.contains("/./") and not p.ends_with("/.")
 
 fn _find_inode_idx_locked(inst_id: i64, path: text) -> i32:
     """Return index in _dbfs_inodes for (inst_id, path), or -1.
@@ -540,6 +557,7 @@ impl DbFsDriver:
     fn transactional_replace_ready() -> bool:
         """DBFS rename commits one replacement checkpoint under this owner."""
         self.arena_base >= 0 and self.arena_block_count >= 4 and
+            dbfs_device_serialization_ready() and
             dbfs_device_instance_registered(self.inst_id)
 
     fn issue_server_data_root_mount_identity() -> Result<(i64, u64, u64), FsError>:

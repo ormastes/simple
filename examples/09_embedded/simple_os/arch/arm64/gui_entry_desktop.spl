@@ -1,6 +1,7 @@
 # codex-impl
 # Canonical ARM64 production desktop entry for QEMU virt ramfb.
 
+use std.common.format.{format_hex}
 use std.nogc_sync_mut.ptr.raw.{raw_alloc}
 use os.kernel.arch.arm64.ramfb.{
     ARM64_RAMFB_HEIGHT,
@@ -38,11 +39,12 @@ use os.compositor.arm64_virtio_input_backend.{Arm64VirtioInputBackend}
 use os.compositor.compositor.{Compositor}
 use os.compositor.cursor.{CursorShape, CURSOR_WIDTH, CURSOR_HEIGHT, cursor_bitmap}
 use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
-use os.desktop.shell_types.{APP_ID_SHELL, APP_ID_EDITOR, APP_ID_CALCULATOR, APP_ID_FILE_MANAGER}
+use os.desktop.shell_types.{APP_ID_SHELL, APP_ID_EDITOR, APP_ID_CALCULATOR, APP_ID_FILE_MANAGER, APP_ID_SIMPLE_BROWSER}
 
 use arch.arm64.desktop_platform.{
     arm64_desktop_bind_scanout, arm64_desktop_idle,
-    arm64_desktop_heap_bytes, arm64_desktop_allocations
+    arm64_desktop_heap_bytes, arm64_desktop_allocations,
+    arm64_desktop_scanout_checksum
 }
 use os.compositor.engine2d_baremetal_core.{
     baremetal_simd_fill_enabled,
@@ -52,10 +54,14 @@ use os.compositor.engine2d_baremetal_core.{
 }
 use os.compositor.engine2d_display.{create_fb_engine_sized}
 use os.compositor.engine2d_wm_frame_executor.{Engine2dWmFrameExecutor}
-use os.compositor.simpleos_wm_theme_bootstrap.{install_generated_simpleos_wm_theme, apply_simpleos_css_theme_override}
+use os.compositor.wm_theme_bootstrap.{WmThemeOverrideStatus, wm_theme_install_default, wm_theme_apply_css_override}
 use os.desktop.shell.{DesktopShell}
+use os.services.wm.wm_service_protocol.{wm_key_log_enable}
+use os.sosix.simpleos_process_launch_backend.{sosix_simpleos_process_launch_install_quiet}
+use os.sosix.simpleos_shell_runtime_backend.{sosix_simpleos_shell_runtime_install}
 use os.desktop.font_bootstrap.{simpleos_desktop_register_selected_fonts_from_vfs, simpleos_desktop_registered_font_count, simpleos_desktop_selected_font_count, simpleos_desktop_font_failure_summary, simpleos_desktop_default_font_registered}
 use os.services.vfs.vfs_init.{vfs_boot_init_virtio_fat32, g_vfs_read_file_text}
+use os.services.netstack.netstack_init.{net_boot_init_arm64_mmio}
 use os.kernel.ipc.host_gpu_ivshmem_map.{
     map_qemu_host_gpu_ivshmem_bar2,
     qemu_host_gpu_ivshmem_window_base
@@ -136,7 +142,8 @@ fn _arm64_focused_is_text_tool(compositor: Compositor) -> bool:
     val app_id = compositor.surfaces[idx].app_id
     (app_id == "terminal" or app_id == APP_ID_SHELL or
      app_id == "editor" or app_id == APP_ID_EDITOR or
-     app_id == "calculator" or app_id == APP_ID_CALCULATOR)
+     app_id == "calculator" or app_id == APP_ID_CALCULATOR or
+     app_id == "browser" or app_id == APP_ID_SIMPLE_BROWSER)
 
 fn arm64_emit_ramfb_visual_commit(
     input_sequence: i64,
@@ -151,14 +158,14 @@ fn arm64_emit_ramfb_visual_commit(
         )
         return 0
     val checksum_started_us = boot_monotonic_now_us()
-    val checksum = arm64_ramfb_scanout_checksum(
+    val checksum = arm64_desktop_scanout_checksum(
         framebuffer_address,
         ARM64_RAMFB_WIDTH,
         ARM64_RAMFB_HEIGHT,
         ARM64_RAMFB_WIDTH * 4u32
     )
     val checksum_finished_us = boot_monotonic_now_us()
-    if checksum_finished_us <= checksum_started_us:
+    if checksum_finished_us < checksum_started_us:
         uart_writeln(
             "[ramfb-visual-commit] input_seq={input_sequence} status=failed reason=scanout-checksum-timer"
         )
@@ -172,7 +179,7 @@ fn arm64_emit_ramfb_visual_commit(
     # Engine2D recomposes and presents the complete scene for this lane, so the
     # truthful committed region is the full RAMFB surface.
     uart_writeln(
-        "[ramfb-visual-commit] input_seq={input_sequence} address={framebuffer_address} width={ARM64_RAMFB_WIDTH} height={ARM64_RAMFB_HEIGHT} stride={ARM64_RAMFB_WIDTH * 4u32} format=bgra8888 rendered_revision={rendered_revision} frame_id={frame_id} checksum={checksum:x} checksum_us={checksum_us} damage_kind=conservative-full-frame damage_bound_x=0 damage_bound_y=0 damage_bound_width={ARM64_RAMFB_WIDTH} damage_bound_height={ARM64_RAMFB_HEIGHT} status=success"
+        "[ramfb-visual-commit] input_seq={input_sequence} address={framebuffer_address} width={ARM64_RAMFB_WIDTH} height={ARM64_RAMFB_HEIGHT} stride={ARM64_RAMFB_WIDTH * 4u32} format=bgra8888 rendered_revision={rendered_revision} frame_id={frame_id} checksum={format_hex(checksum as i64)} checksum_us={checksum_us} damage_kind=conservative-full-frame damage_bound_x=0 damage_bound_y=0 damage_bound_width={ARM64_RAMFB_WIDTH} damage_bound_height={ARM64_RAMFB_HEIGHT} status=success"
     )
     checksum
 
@@ -184,7 +191,8 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
     val FRAMEBUFFER_SIZE = framebuffer_size + ARM64_RAMFB_SCRATCH_BYTES
 
     uart_writeln("[desktop-gui-arm64] boot")
-    val theme_snapshot = install_generated_simpleos_wm_theme()
+    wm_key_log_enable()
+    val theme_snapshot = wm_theme_install_default()
     uart_writeln("[theme-evidence] id={theme_snapshot.id} source_manifest_sha256={theme_snapshot.source_manifest_sha256} material_sha256={theme_snapshot.material_sha256}")
     val framebuffer_address = raw_alloc(FRAMEBUFFER_SIZE.to_i64())
     if framebuffer_address == 0:
@@ -214,7 +222,9 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
     else:
         ""
     val theme_override_applied = if vfs_mounted:
-        apply_simpleos_css_theme_override(theme_css)
+        match wm_theme_apply_css_override(theme_css):
+            WmThemeOverrideStatus.Applied: true
+            WmThemeOverrideStatus.Unchanged: false
     else:
         false
     uart_writeln("[theme-override] path=/THEME.CSS mount={vfs_mounted} bytes={theme_css.len()} applied={theme_override_applied}")
@@ -268,20 +278,30 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
         return
     compositor.focus_window(editor_id.to_i32())
 
+    val _sosix_launch_cap = sosix_simpleos_process_launch_install_quiet()
+    val _sosix_shell_cap = sosix_simpleos_shell_runtime_install()
     var shell = DesktopShell.new(compositor)
     shell.init_baremetal()
+    val net_ready = net_boot_init_arm64_mmio()
+    if net_ready:
+        uart_writeln("[desktop-gui-arm64] virtio-net ready (slirp-proxy=10.0.2.2:8080 tls=stub dns=absent)")
+    else:
+        uart_writeln("[desktop-gui-arm64] virtio-net unavailable; continuing offline")
+    var init_browser = shell.browser_tool
+    init_browser.set_network_ready(net_ready)
+    shell.browser_tool = init_browser
 
     boot_monotonic_prepare()
     val mapped_slot = map_qemu_host_gpu_ivshmem_bar2()
     val host_gpu_base = qemu_host_gpu_ivshmem_window_base(mapped_slot)
     val negotiation_started_us = boot_monotonic_now_us()
-    var wm_frame_executor = Engine2dWmFrameExecutor.create(engine, framebuffer, 0, 0, baremetal_simd_fill_enabled())
+    var wm_frame_executor = Engine2dWmFrameExecutor.create(engine, framebuffer, screen_width.to_i64(), screen_height.to_i64(), baremetal_simd_fill_enabled())
     if host_gpu_base != 0u64 or backend_required:
         wm_frame_executor = Engine2dWmFrameExecutor.create_host_gpu(
             engine, framebuffer, host_gpu_base,
             SIMPLEOS_HOST_GPU_ISA_AARCH64,
             preferred_backend_code,
-            0, 0, negotiation_started_us, baremetal_simd_fill_enabled(),
+            screen_width.to_i64(), screen_height.to_i64(), negotiation_started_us, baremetal_simd_fill_enabled(),
             backend_required
         )
 
@@ -389,6 +409,7 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
     var event_count = 0
     var observed_key_sequence: i64 = 0
     var observed_pointer_sequence: i64 = 0
+    var meta_held = false
     var showcase_animation_tick: i64 = 0
     var showcase_animation_next_us = boot_monotonic_now_us() + 16667
     var cursor_saved_patch: [u32] = [0u32; CURSOR_WIDTH * CURSOR_HEIGHT]
@@ -437,6 +458,7 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
         var key_alt = false
         var key_chord = ""
         var tool_key_char = ""
+        var launch_browser_pending = false
         var animation_event_pending = false
 
         if virtio_input_enabled:
@@ -451,6 +473,8 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                 key_shift = input_backend.shift_held()
                 key_ctrl = input_backend.ctrl_held()
                 key_alt = input_backend.alt_held()
+                if key_code == 125u16 or key_code == 126u16:
+                    meta_held = key_value != 0u32
                 if (key_value != 0u32 and key_code == 15u16 and
                     key_ctrl and key_alt):
                     key_chord = "ctrl-alt-tab"
@@ -496,15 +520,25 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                                 input_compositor.maximize_window(fwid)
                             changed = true
                     elif key_value != 0u32 and key_alt and key_code == 62u16:
-                        # Alt+F4 close focused window
-                        action = WmAction.Close
-                    elif text_tool_focused and not key_alt and not key_ctrl:
-                        match key_event:
-                            case KeyEvent.Press(pressed_key):
-                                if val Some(ch) = input_backend.key_to_char(pressed_key):
-                                    tool_key_char = ch
-                            case KeyEvent.Release(_k):
-                                pass
+                        # Alt+F4 already closed the focused window inside
+                        # input_compositor.apply_polled_input_backend_event ->
+                        # Compositor._apply_host_event. Mark changed=true so we
+                        # re-render once instead of closing a second window.
+                        changed = true
+                    elif key_value != 0u32 and meta_held and key_code == 17u16:
+                        # Meta+w opens/focuses Simple Browser (matches shell_types.spl)
+                        launch_browser_pending = true
+                        changed = true
+                    elif text_tool_focused and not key_alt and not key_ctrl and not meta_held:
+                        if key_value != 0u32 and key_code == 1u16:
+                            tool_key_char = "\x1b"
+                        else:
+                            match key_event:
+                                case KeyEvent.Press(pressed_key):
+                                    if val Some(ch) = input_backend.key_to_char(pressed_key):
+                                        tool_key_char = ch
+                                case KeyEvent.Release(_k):
+                                    pass
                     else:
                         action = arm64_wm_action_from_virtio_key(key_event)
             if input_backend.delivered_mouse_sequence > observed_pointer_sequence:
@@ -600,6 +634,9 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
             if pointer_event_pending or key_event_pending:
                 event_count = event_count + 1
             shell.compositor = input_compositor
+            if launch_browser_pending:
+                if shell.open_builtin_primitive_tool("Simple Browser"):
+                    changed = true
             if tool_key_char != "":
                 if shell.handle_focused_tool_key(tool_key_char):
                     changed = true
@@ -646,7 +683,7 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                     cursor_saved_y = shell.compositor.cursor.y
                     cursor_saved_valid = true
                     rendered_revision = cur_scene_rev
-                elif scene_dirty or pointer_kind_code == 1 or key_event_pending:
+                elif scene_dirty or pointer_kind_code == 1:
                     _arm64_cursor_restore(framebuffer, cursor_saved_x, cursor_saved_y, cursor_saved_patch, cursor_saved_valid)
                     cursor_saved_valid = false
                     rendered_revision = shell.render_baremetal_frame(wm_frame_executor)

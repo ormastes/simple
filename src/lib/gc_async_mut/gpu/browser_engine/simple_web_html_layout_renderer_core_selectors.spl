@@ -34,27 +34,27 @@ pub fn _first_top_level_colon(sel: text) -> i32:
     var paren = 0
     var i = 0
     while i < n:  # cpu-lane-loop-ok: single byte scan of ONE compound selector for top-level pseudo colon
-        val b = sel.byte_at(i)
+        val ch = sel.byte_at(i) as i64
         if quote != 0:
-            if b == 92:
+            if ch == 92:
                 i = i + 1
-            elif b == quote:
+            elif ch == quote:
                 quote = 0
-        elif b == 92:
+        elif ch == 92:
             i = i + 1
-        elif b == 34 or b == 39:
-            quote = b
-        elif b == 91:
+        elif ch == 34 or ch == 39:
+            quote = ch
+        elif ch == 91:
             bracket = bracket + 1
-        elif b == 93:
+        elif ch == 93:
             if bracket > 0:
                 bracket = bracket - 1
-        elif b == 40:
+        elif ch == 40:
             paren = paren + 1
-        elif b == 41:
+        elif ch == 41:
             if paren > 0:
                 paren = paren - 1
-        elif b == 58 and bracket == 0 and paren == 0:
+        elif ch == 58 and bracket == 0 and paren == 0:
             return i
         i = i + 1
     0 - 1
@@ -97,21 +97,21 @@ pub fn _find_unquoted_char(s: text, target: text, start_at: i32) -> i32:
     val n = s.byte_len()
     if target.byte_len() != 1:
         return 0 - 1
-    val tb = target.byte_at(0)
+    val wanted = target.byte_at(0) as i64
     var quote: i64 = 0
     var i = start_at
     while i < n:  # cpu-lane-loop-ok: quote/escape-aware byte scan of ONE selector fragment
-        val b = s.byte_at(i)
+        val ch = s.byte_at(i) as i64
         if quote != 0:
-            if b == 92:
+            if ch == 92:
                 i = i + 1
-            elif b == quote:
+            elif ch == quote:
                 quote = 0
-        elif b == 92:
+        elif ch == 92:
             i = i + 1
-        elif b == 34 or b == 39:
-            quote = b
-        elif b == tb:
+        elif ch == 34 or ch == 39:
+            quote = ch
+        elif ch == wanted:
             return i
         i = i + 1
     0 - 1
@@ -132,31 +132,35 @@ pub fn _find_paren_close(s: text, open_at: i32) -> i32:
     var bracket = 0
     var i = open_at + 1
     while i < n and depth > 0:  # cpu-lane-loop-ok: quote/bracket/escape-aware paren scan of ONE functional pseudo argument
-        val b = s.byte_at(i)
+        val ch = s.byte_at(i) as i64
         if quote != 0:
-            if b == 92:
+            if ch == 92:
                 i = i + 1
-            elif b == quote:
+            elif ch == quote:
                 quote = 0
-        elif b == 92:
+        elif ch == 92:
             i = i + 1
-        elif b == 34 or b == 39:
-            quote = b
-        elif b == 91:
+        elif ch == 34 or ch == 39:
+            quote = ch
+        elif ch == 91:
             bracket = bracket + 1
-        elif b == 93:
+        elif ch == 93:
             if bracket > 0:
                 bracket = bracket - 1
-        elif bracket == 0 and b == 40:
+        elif bracket == 0 and ch == 40:
             depth = depth + 1
             if depth > 32:
                 return 0 - 1
-        elif bracket == 0 and b == 41:
+        elif bracket == 0 and ch == 41:
             depth = depth - 1
         i = i + 1
     if depth != 0:
         return 0 - 1
     i
+
+# `[lang=""]` needs the attribute: the value of one that is absent also reads as "".
+fn _attr_is_there(attrs: text, name: text, want: text) -> bool:
+    want.byte_len() > 0 or attr_name_present(attrs, name)
 
 fn attr_selector_matches(attrs: text, expr: text) -> bool:
     var raw = expr.trim()
@@ -221,6 +225,8 @@ fn attr_selector_matches(attrs: text, expr: text) -> bool:
         if prev == "|":
             val name = raw.substring(0, eq_pos - 1).trim()
             val actual = attr_value(attrs, name)
+            if not _attr_is_there(attrs, name, want):
+                return false
             if case_insensitive:
                 val a = actual.lower()
                 val w = want.lower()
@@ -228,8 +234,8 @@ fn attr_selector_matches(attrs: text, expr: text) -> bool:
             return actual == want or actual.starts_with(want + "-")
         val name = raw.substring(0, eq_pos).trim()
         if case_insensitive:
-            return attr_value(attrs, name).lower() == want.lower()
-        return attr_value(attrs, name) == want
+            return attr_value(attrs, name).lower() == want.lower() and _attr_is_there(attrs, name, want)
+        return attr_value(attrs, name) == want and _attr_is_there(attrs, name, want)
     # Bare [name]: CSS presence semantics. A valueless boolean attribute
     # (`<div data-tone>`) and an empty-valued one (`data-tone=""`) both
     # match; attr_value alone cannot see either, so check for the name
@@ -438,7 +444,16 @@ fn _option_needs_ctx(opt: text) -> bool:
         opt.contains(":nth-") or opt.contains(":first-child") or
         opt.contains(":last-child") or opt.contains(":only-child") or
         opt.contains("-of-type") or
-        opt.contains(":empty") or opt.contains(":has(")
+        opt.contains(":empty") or opt.contains(":has(") or
+        # Decided from the ancestors. Outside a context match (`_sel_depth`
+        # 0, `::selection` hosts) there is no later phase to defer to.
+        (_sel_depth > 0 and (
+            opt.contains(":disabled") or
+            (_sel_states_live and (
+                opt.contains(":hover") or opt.contains(":active") or
+                opt.contains(":focus")
+            ))
+        ))
     )
 
 fn _pseudo_list_matches(
@@ -581,6 +596,12 @@ fn simple_match(
             # is the element's initial checkedness.
             if not _element_is_checked(tag, attrs):
                 return false
+        elif pseudo == "disabled":
+            if not _disabled_base_matches(tag, attr_selector_matches(attrs.lower(), "disabled")):
+                return false
+        elif _state_pseudo_deferred(pseudo):
+            # Decided by _pseudo_ctx_matches() from the pass's state bits.
+            pass
         elif _is_interaction_state_pseudo(pseudo, attrs):
             return false
         elif pseudo == "root":
@@ -615,8 +636,100 @@ fn _element_is_checked(tag: text, attrs: text) -> bool:
         return attr_selector_matches(lowered, "selected")
     false
 
+# Elements HTML can disable; `:disabled` matches no other element, whatever
+# attributes it carries.
+fn _tag_can_be_disabled(tag: text) -> bool:
+    (
+        tag == "button" or tag == "input" or tag == "select" or
+        tag == "textarea" or tag == "fieldset" or tag == "optgroup" or
+        tag == "option"
+    )
+
+# Context-free half of `:disabled`. During a context match only the element
+# type is decided here and _node_is_disabled() decides the rest; without one
+# the element's own attribute is all there is.
+fn _disabled_base_matches(tag: text, has_attr: bool) -> bool:
+    _tag_can_be_disabled(tag) and (has_attr or _sel_depth > 0)
+
+# `:disabled` (HTML "actually disabled"): the element's own attribute, for an
+# option its parent optgroup's, for the other controls any disabled ancestor
+# fieldset's, unless the element sits in that fieldset's first legend.
+fn _node_is_disabled(nodes: [HNode], ctx: SelectorContext, idx: i32) -> bool:
+    val tag = nodes[idx].tag
+    if not _tag_can_be_disabled(tag):
+        return false
+    if (nodes[idx].attr_mask & HNODE_ATTR_DISABLED_BIT) != 0u32:
+        return true
+    var child = idx
+    var anc = nodes[idx].parent as i32
+    if tag == "option" or tag == "optgroup":
+        return (
+            tag == "option" and anc >= 0 and nodes[anc].tag == "optgroup" and
+            (nodes[anc].attr_mask & HNODE_ATTR_DISABLED_BIT) != 0u32
+        )
+    while anc >= 0:  # cpu-lane-loop-ok: ancestor walk of ONE form control for a `:disabled` rule; bound is its tree depth
+        if nodes[anc].tag == "fieldset" and (nodes[anc].attr_mask & HNODE_ATTR_DISABLED_BIT) != 0u32:
+            var legend = ctx.child_index.first_child[anc]
+            while legend >= 0 and nodes[legend].tag != "legend":  # cpu-lane-loop-ok: finds the first legend among ONE disabled fieldset's children
+                legend = ctx.child_index.next_sibling[legend]
+            if legend != child:
+                return true
+        child = anc
+        anc = nodes[anc].parent as i32
+    false
+
+# Interaction state of one style pass (:hover, :active, :focus...): one bit set
+# per node in SelectorContext.state_bits, filled by the caller from the live
+# session. `_sel_states_live` is on only while a pass WITH such bits runs; in
+# every other pass these pseudo-classes parse and match exactly as unsatisfied
+# ones, so a page without state costs and yields what it always did.
+val STATE_HOVER: i32 = 1
+val STATE_ACTIVE: i32 = 2
+val STATE_FOCUS: i32 = 4
+val STATE_FOCUS_VISIBLE: i32 = 8
+val STATE_FOCUS_WITHIN: i32 = 16
+var _sel_states_live: bool = false
+
+# Brackets a style pass. Must be set before the pass parses its selectors.
+# reason: internal switch between the style pass and the selector matcher.
+# @allow(primitive_api)
+pub fn selector_states_set_live(live: bool):
+    _sel_states_live = live
+
+# Whether the selectors parsed now are for a pass with state.
+# reason: internal switch between the style pass and the selector memo.
+# @allow(primitive_api)
+pub fn selector_states_live() -> bool:
+    _sel_states_live
+
+# The state bit a pseudo-class name tests, 0 for every other name.
+# reason: internal bit code shared with the oracle and specs.
+# @allow(primitive_api)
+pub fn selector_state_bit(pseudo: text) -> i32:
+    if pseudo == "hover":
+        return STATE_HOVER
+    if pseudo == "active":
+        return STATE_ACTIVE
+    if pseudo == "focus":
+        return STATE_FOCUS
+    if pseudo == "focus-visible":
+        return STATE_FOCUS_VISIBLE
+    if pseudo == "focus-within":
+        return STATE_FOCUS_WITHIN
+    0
+
+# Without a document context (`_sel_depth` 0) no node is known, so the
+# pseudo-class stays unsatisfied there.
+fn _state_pseudo_deferred(pseudo: text) -> bool:
+    _sel_states_live and _sel_depth > 0 and selector_state_bit(pseudo) != 0
+
+fn _node_has_state(ctx: SelectorContext, idx: i32, bit: i32) -> bool:
+    if idx < 0 or idx >= ctx.state_bits.len():
+        return false
+    (ctx.state_bits[idx] & bit) != 0
+
 # Interaction/UA-state pseudo-classes a static renderer must treat as
-# unsatisfied. `:disabled` honors an actual disabled attribute when present.
+# unsatisfied. (`:disabled` never gets here from simple_match().)
 fn _is_interaction_state_pseudo(pseudo: text, attrs: text) -> bool:
     if pseudo == "hover":
         return true
@@ -1189,13 +1302,18 @@ fn _pseudo_ctx_matches(sel: text, nodes: [HNode], ctx: SelectorContext, idx: i32
                 j = j + 1
             if not matched:
                 return false
+        elif pseudo == "disabled":
+            if not _node_is_disabled(nodes, ctx, idx):
+                return false
+        elif _state_pseudo_deferred(pseudo):
+            if not _node_has_state(ctx, idx, selector_state_bit(pseudo)):
+                return false
         elif not (
             pseudo == "root" or pseudo == "hover" or pseudo == "active" or
             pseudo == "focus" or pseudo == "focus-visible" or
             pseudo == "focus-within" or pseudo == "visited" or
             pseudo == "target" or pseudo == "checked" or
-            pseudo == "placeholder-shown" or pseudo == "autofill" or
-            pseudo == "disabled"
+            pseudo == "placeholder-shown" or pseudo == "autofill"
         ):
             # The state pseudo-classes above were decided by simple_match();
             # any other name is unknown.
@@ -1240,8 +1358,7 @@ fn simple_match_ctx(sel: text, tag: text, cls: text, class_words: [text], id: te
 # splitting/scanning code the text matcher uses, and `dead` is set ONLY for
 # the cases where the text path returns `false` regardless of the node
 # (a `::` pseudo-element, a malformed attribute/pseudo/functional argument,
-# an unknown pseudo-class name, and every interaction-state pseudo --
-# `:disabled` included, see _pseudo_code_for for why that one is subtle).
+# an unknown pseudo-class name, and every interaction-state pseudo).
 # Node-dependent arms (`:root`, `:root[...]`) stay runtime.
 # Equivalence is pinned by web_selector_parsed_equivalence_spec.spl, which
 # runs BOTH paths over every selector of the 8 catalog stylesheets and an
@@ -1270,6 +1387,10 @@ val PSEUDO_CHECKED: i32 = 15
 val PSEUDO_FIRST_OF_TYPE: i32 = 16
 val PSEUDO_LAST_OF_TYPE: i32 = 17
 val PSEUDO_ONLY_OF_TYPE: i32 = 18
+val PSEUDO_DISABLED: i32 = 19
+# Interaction states: this base plus the state bit. Only parsed as such while
+# a pass has state (see _sel_states_live); otherwise the part is dead.
+val PSEUDO_STATE_BASE: i32 = 100
 
 # Attribute operators, in the order `attr_selector_matches` probes them.
 val ATTR_OP_PRESENT: i32 = 0     # bare [name]
@@ -1468,11 +1589,15 @@ fn parsed_attr_matches(attrs: text, t: ParsedAttr) -> bool:
         return false
     if t.op == ATTR_OP_DASH:
         val actual = attr_value(attrs, t.name)
+        if not _attr_is_there(attrs, t.name, t.want):
+            return false
         if t.ci:
             val a = actual.lower()
             return a == t.want_lower or a.starts_with(t.want_lower + "-")
         return actual == t.want or actual.starts_with(t.want + "-")
     if t.op == ATTR_OP_EXACT:
+        if not _attr_is_there(attrs, t.name, t.want):
+            return false
         if t.ci:
             return attr_value(attrs, t.name).lower() == t.want_lower
         return attr_value(attrs, t.name) == t.want
@@ -1483,10 +1608,9 @@ fn parsed_attr_matches(attrs: text, t: ParsedAttr) -> bool:
 
 # Split a functional pseudo argument on top-level commas outside quotes,
 # escapes, parentheses, and attribute brackets. Returns an empty list on
-# unbalanced delimiters, unclosed quotes, >16 options, or empty options.
+# unbalanced delimiters, unclosed quotes, or empty options.
 fn _split_pseudo_options(arg: text) -> [text]:
     var options: [text] = []
-    var opt_count = 0
     var paren_depth = 0
     var bracket_depth = 0
     var quote = ""
@@ -1521,19 +1645,16 @@ fn _split_pseudo_options(arg: text) -> [text]:
             if bracket_depth < 0:
                 return []
         elif ch == "," and paren_depth == 0 and bracket_depth == 0:
-            if opt_count >= 64:
-                return []
             val option = arg.substring(option_start, i).trim()
             if option.byte_len() == 0:
                 return []
             options.push(option)
-            opt_count = opt_count + 1
             option_start = i + 1
         i = i + 1
     if paren_depth != 0 or bracket_depth != 0 or quote != "":
         return []
     val tail = arg.substring(option_start, arg_len).trim()
-    if tail.byte_len() == 0 or opt_count >= 64:
+    if tail.byte_len() == 0:
         return []
     options.push(tail)
     options
@@ -1569,34 +1690,28 @@ fn _pseudo_code_for(name: text) -> i32:
         return PSEUDO_ONLY_OF_TYPE
     if name == "checked":
         return PSEUDO_CHECKED
+    if name == "disabled":
+        return PSEUDO_DISABLED
     if name == "has":
         return PSEUDO_HAS
-    # hover/active/focus/focus-visible/focus-within/visited/target/
-    # placeholder-shown/autofill are unconditionally unsatisfied for a static
-    # render, and every other name is unknown; both make the part dead.
-    #
-    # `:disabled` is in that same dead set, which is NOT obvious from
-    # _is_interaction_state_pseudo() and was caught only by the adversarial
-    # half of web_selector_parsed_equivalence_spec.spl. In simple_match()'s
-    # elif-chain, `:disabled` on an element WITHOUT the attribute takes the
-    # `_is_interaction_state_pseudo` arm (which answers `not
-    # attrs.contains("disabled")` = true) and returns false; on an element
-    # WITH the attribute that arm answers false, so the chain falls through
-    # to the final `pseudo != empty/first-child/last-child/only-child/
-    # nth-child/has` arm -- which is also true -- and returns false again.
-    # So `:disabled` never matches on EITHER branch. That is pre-existing
-    # renderer behaviour, and this pre-parse reproduces it exactly rather
-    # than quietly "fixing" it; see the round 9 metrics record.
+    if _sel_states_live:
+        val state_bit = selector_state_bit(name)
+        if state_bit != 0:
+            return PSEUDO_STATE_BASE + state_bit
+    # visited/target/placeholder-shown/autofill (and hover/active/focus... in a
+    # pass without state) are unsatisfied, and every other name is unknown;
+    # both make the part dead.
     0 - 1
 
 # Pre-decode an An+B argument with the shared evaluator (css_nth.spl):
 # [kind, a, b] where kind 2 is a valid argument and -1 an invalid one, which
-# matches nothing.
+# matches nothing. Casts, not `2_i32`: a suffixed literal is not equal to a
+# plain 2 on the interpreter, so every `:nth-*` rule would match nothing there.
 fn _parse_nth(expr: text) -> [i32]:
     val parsed = css_nth_parse(expr)
     if not parsed.valid:
-        return [0 - 1, 0, 0]
-    [2, parsed.a as i32, parsed.b as i32]
+        return [(0 - 1) as i32, 0 as i32, 0 as i32]
+    [2 as i32, parsed.a as i32, parsed.b as i32]
 
 fn _nth_matches_parsed(kind: i32, a: i32, b: i32, pos: i32) -> bool:
     kind == 2 and css_nth_index_matches(a as i64, b as i64, pos as i64)
@@ -1677,6 +1792,7 @@ fn parse_selector_part(part: text) -> ParsedSel:
     var pseudo_codes: [i32] = []
     var pseudo_root_attrs: [text] = []
     var pseudo_opts: [[text]] = []
+    var pseudo_opt_sels: [[ParsedSel]] = []
     var pseudo_nth_kind: [i32] = []
     var pseudo_nth_a: [i32] = []
     var pseudo_nth_b: [i32] = []
@@ -1766,6 +1882,7 @@ fn parse_selector_part(part: text) -> ParsedSel:
             pseudo_codes.push(code)
             pseudo_root_attrs.push(root_attr)
             pseudo_opts.push(opts)
+            pseudo_opt_sels.push(if code == PSEUDO_NOT or code == PSEUDO_ANY: _parse_plain_options(opts) else: [])
             pseudo_nth_kind.push(nth_kind)
             pseudo_nth_a.push(nth_a)
             pseudo_nth_b.push(nth_b)
@@ -1775,8 +1892,27 @@ fn parse_selector_part(part: text) -> ParsedSel:
         attr_tests: attr_tests, pseudo_codes: pseudo_codes,
         pseudo_root_attrs: pseudo_root_attrs, pseudo_opts: pseudo_opts,
         pseudo_nth_kind: pseudo_nth_kind, pseudo_nth_a: pseudo_nth_a,
-        pseudo_nth_b: pseudo_nth_b, src: part
+        pseudo_nth_b: pseudo_nth_b, src: part, pseudo_opt_sels: pseudo_opt_sels
     )
+
+# `:is(.a, .b[c])` as parsed compounds, or [] when one option has a pseudo-class or
+# -element: those depend on the phase and stay with `simple_match`.
+fn _parse_plain_options(opts: [text]) -> [ParsedSel]:
+    var out: [ParsedSel] = []
+    for opt in opts:  # cpu-lane-loop-ok: the <=16 options of ONE list, at parse time
+        if opt.contains(":") or _option_needs_ctx(opt):
+            return []
+        out.push(parse_selector_part(opt))
+    out
+
+fn _any_plain_option_matches(options: [ParsedSel], nd: HNode) -> bool:
+    var j = 0
+    val count = options.len()
+    while j < count:  # cpu-lane-loop-ok: the <=16 options of ONE list for ONE node
+        if simple_match_parsed_node(options[j], nd):
+            return true
+        j = j + 1
+    false
 
 fn parse_selector_group(parts: [text]) -> [ParsedSel]:
     var out: [ParsedSel] = []
@@ -1834,6 +1970,12 @@ fn simple_match_parsed(
         elif code == PSEUDO_CHECKED:
             if not _element_is_checked(tag, attrs):
                 return false
+        elif code == PSEUDO_DISABLED:
+            if not _disabled_base_matches(tag, attr_selector_matches(attrs.lower(), "disabled")):
+                return false
+        elif code > PSEUDO_STATE_BASE:
+            if _sel_depth == 0:
+                return false
         elif code == PSEUDO_ROOT:
             if tag != "html":
                 return false
@@ -1886,7 +2028,8 @@ fn _pseudo_ctx_matches_parsed(
             ):
                 return false
         elif code == PSEUDO_NOT or code == PSEUDO_ANY:
-            if not _list_ctx_matches(code == PSEUDO_NOT, p.pseudo_opts[pi], nodes, ctx, idx):
+            # A list of plain options was decided by simple_match_parsed_node.
+            if p.pseudo_opt_sels[pi].len() == 0 and not _list_ctx_matches(code == PSEUDO_NOT, p.pseudo_opts[pi], nodes, ctx, idx):
                 return false
         elif code == PSEUDO_HAS:
             val opts = p.pseudo_opts[pi]
@@ -1897,6 +2040,12 @@ fn _pseudo_ctx_matches_parsed(
                 matched = _has_option_matches(nodes, ctx, idx, opts[j])
                 j = j + 1
             if not matched:
+                return false
+        elif code == PSEUDO_DISABLED:
+            if not _node_is_disabled(nodes, ctx, idx):
+                return false
+        elif code > PSEUDO_STATE_BASE:
+            if not _node_has_state(ctx, idx, code - PSEUDO_STATE_BASE):
                 return false
         pi = pi + 1
     not _sel_budget_blown()
@@ -1926,7 +2075,10 @@ pub fn simple_match_parsed_node(p: ParsedSel, nd: HNode) -> bool:
     val pseudo_count = p.pseudo_codes.len()
     while pi < pseudo_count:
         val code = p.pseudo_codes[pi]
-        if code == PSEUDO_NOT:
+        if (code == PSEUDO_NOT or code == PSEUDO_ANY) and p.pseudo_opt_sels[pi].len() > 0:
+            if _any_plain_option_matches(p.pseudo_opt_sels[pi], nd) == (code == PSEUDO_NOT):
+                return false
+        elif code == PSEUDO_NOT:
             val opts = p.pseudo_opts[pi]
             var j = 0
             val opt_count = opts.len()
@@ -1946,6 +2098,12 @@ pub fn simple_match_parsed_node(p: ParsedSel, nd: HNode) -> bool:
                 return false
         elif code == PSEUDO_CHECKED:
             if not _element_is_checked_node(nd):
+                return false
+        elif code == PSEUDO_DISABLED:
+            if not _disabled_base_matches(nd.tag, (nd.attr_mask & HNODE_ATTR_DISABLED_BIT) != 0u32):
+                return false
+        elif code > PSEUDO_STATE_BASE:
+            if _sel_depth == 0:
                 return false
         elif code == PSEUDO_ROOT:
             if nd.tag != "html":
@@ -2184,66 +2342,62 @@ fn split_selector_groups(sel: text) -> [text]:
     var depth = 0
     var i = 0
     val sel_len = sel.byte_len()
-    var quote = ""
+    var quote: i64 = 0
     var group_count = 0
     var group_start = 0
     while i < sel_len:  # cpu-lane-loop-ok: counting pass over ONE selector's characters to size the comma-group array; bound is that selector's length
-        val ch = sel.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = sel.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
             if depth > 32:
                 return []
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             depth = depth - 1
             if depth < 0:
                 return []
-        elif ch == "," and depth == 0:
+        elif ch == 44 and depth == 0:
             if sel.substring(group_start, i).trim().byte_len() == 0:
                 return []
             group_count = group_count + 1
-            if group_count >= CSS_SELECTOR_GROUP_CAP:
-                return []
             group_start = i + 1
         i = i + 1
-    if depth != 0 or quote != "":
+    if depth != 0 or quote != 0:
         return []
     if sel.substring(group_start, sel_len).trim().byte_len() == 0:
         return []
     group_count = group_count + 1
-    if group_count == 0 or group_count > CSS_SELECTOR_GROUP_CAP:
-        return []
     var groups: [text] = [""; group_count]
     depth = 0
-    quote = ""
+    quote = 0
     i = 0
     var group_i = 0
     group_start = 0
-    while i < sel_len and group_i < group_count:  # cpu-lane-loop-ok: emit pass over the same selector, filling the <=CSS_SELECTOR_GROUP_CAP group array
-        val ch = sel.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+    while i < sel_len and group_i < group_count:  # cpu-lane-loop-ok: emit pass over the same selector, filling the group array
+        val ch = sel.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if depth > 0:
                 depth = depth - 1
-        elif ch == "," and depth == 0:
+        elif ch == 44 and depth == 0:
             groups[group_i] = sel.substring(group_start, i).trim()
             group_i = group_i + 1
             group_start = i + 1
@@ -2260,27 +2414,28 @@ fn split_selector_groups(sel: text) -> [text]:
 fn normalize_child_combinators(group: text) -> text:
     var i = 0
     val group_len = group.byte_len()
+    # Bytes, not texts of one letter: a kernel makes a text for each of those.
     var depth = 0
-    var quote = ""
+    var quote: i64 = 0
     var combinator_count = 0
     while i < group_len and combinator_count <= CSS_SELECTOR_PART_CAP:  # cpu-lane-loop-ok: counting pass over ONE selector group's characters; bound is that group's length
-        val ch = group.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = group.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             # A backslash escapes the next character (`.a\+b` is one class).
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if depth > 0:
                 depth = depth - 1
-        elif (ch == ">" or ch == "+" or ch == "~") and depth == 0:
+        elif (ch == 62 or ch == 43 or ch == 126) and depth == 0:
             combinator_count = combinator_count + 1
         i = i + 1
     if combinator_count > CSS_SELECTOR_PART_CAP:
@@ -2293,27 +2448,27 @@ fn normalize_child_combinators(group: text) -> text:
     var start = 0
     i = 0
     depth = 0
-    quote = ""
+    quote = 0
     while i < group_len:  # cpu-lane-loop-ok: emit pass over the same group, splitting it around each top-level combinator
-        val ch = group.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = group.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if depth > 0:
                 depth = depth - 1
-        elif (ch == ">" or ch == "+" or ch == "~") and depth == 0:
+        elif (ch == 62 or ch == 43 or ch == 126) and depth == 0:
             chunks[chunk_i] = group.substring(start, i)
             chunk_i = chunk_i + 1
-            chunks[chunk_i] = " " + ch + " "
+            chunks[chunk_i] = " " + group.substring(i, i + 1) + " "
             chunk_i = chunk_i + 1
             start = i + 1
         i = i + 1
@@ -2347,41 +2502,41 @@ fn selector_group_parts(group: text) -> [text]:
     # First pass: count tokens
     var token_count = 0
     var depth = 0
-    var quote = ""
+    var quote: i64 = 0
     var in_token = false
     var pi = 0
     while pi < norm_len and token_count <= CSS_SELECTOR_PART_CAP:  # cpu-lane-loop-ok: token-counting pass over ONE normalized selector group; bound is that group's length, capped at CSS_SELECTOR_PART_CAP tokens
-        val ch = normalized.substring(pi, pi + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = normalized.byte_at(pi) as i64
+        if quote != 0:
+            if ch == 92:
                 pi = pi + 1
             elif ch == quote:
-                quote = ""
+                quote = 0
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
-        elif ch == "\\":
+        elif ch == 92:
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
             pi = _css_escape_end_idx(normalized, pi as i32)
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if depth > 0:
                 depth = depth - 1
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
-        elif ch == " " and depth == 0:
+        elif ch == 32 and depth == 0:
             in_token = false
         else:
             if not in_token:
@@ -2395,42 +2550,42 @@ fn selector_group_parts(group: text) -> [text]:
     var parts: [text] = [""; token_count]
     var part_i = 0
     depth = 0
-    quote = ""
+    quote = 0
     in_token = false
     var token_start = -1
     pi = 0
     while pi < norm_len:  # cpu-lane-loop-ok: token-emit pass over the same normalized group, slicing each depth-0 whitespace-separated part
-        val ch = normalized.substring(pi, pi + 1)
-        if quote != "":
+        val ch = normalized.byte_at(pi) as i64
+        if quote != 0:
             if not in_token:
                 token_start = pi
                 in_token = true
-            if ch == "\\":
+            if ch == 92:
                 pi = pi + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             if not in_token:
                 token_start = pi
                 in_token = true
             pi = _css_escape_end_idx(normalized, pi as i32)
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             if not in_token:
                 token_start = pi
                 in_token = true
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             if not in_token:
                 token_start = pi
             depth = depth + 1
             in_token = true
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if not in_token:
                 token_start = pi
             if depth > 0:
                 depth = depth - 1
             in_token = true
-        elif ch == " " and depth == 0:
+        elif ch == 32 and depth == 0:
             if in_token:
                 if part_i < token_count:
                     parts[part_i] = normalized.substring(token_start, pi).trim()
@@ -2650,10 +2805,15 @@ fn _selection_parse_fg(decls: text) -> (bool, u32):
     (false, 0u32)
 
 fn _selection_parse_style_block(css_raw: text):
+    _selection_parse_style_block_d(css_raw, 0)
+
+fn _selection_parse_style_block_d(css_raw: text, nest_depth: i32):
+    if nest_depth > 32 or _selection_css_rules.len() >= CSS_SCAN_CANDIDATE_CAP:
+        return
     val css = _selection_strip_comments(css_raw)
     val n = css.byte_len()
     var pos: i64 = 0
-    while pos < n:  # cpu-lane-loop-ok: scans CSS rules inside one <style> block for ::selection; bound is block length
+    while pos < n and _selection_css_rules.len() < CSS_SCAN_CANDIDATE_CAP:  # cpu-lane-loop-ok: scans CSS rules inside one <style> block for ::selection; bound is block length and CSS_SCAN_CANDIDATE_CAP
         val brace = find_from(css, "{", pos)
         if brace < 0:
             break
@@ -2672,7 +2832,7 @@ fn _selection_parse_style_block(css_raw: text):
         pos = j
         if sel_raw.starts_with("@"):
             if sel_raw.lower().contains("screen") or sel_raw.lower().contains("all"):
-                _selection_parse_style_block(decls)
+                _selection_parse_style_block_d(decls, nest_depth + 1)
             continue
         if not sel_raw.lower().contains("::selection"):
             continue
@@ -2681,6 +2841,8 @@ fn _selection_parse_style_block(css_raw: text):
         if not bg_set and not fg_set:
             continue
         for grp in split_selector_groups(sel_raw):  # cpu-lane-loop-ok: walks comma-separated selector groups of one ::selection rule
+            if _selection_css_rules.len() >= CSS_SCAN_CANDIDATE_CAP:
+                return
             if not grp.lower().contains("::selection"):
                 continue
             val parts = selector_group_parts(grp)
@@ -2708,6 +2870,13 @@ fn _selection_parse_style_block(css_raw: text):
                 fg_set: fg_set,
                 fg: fg
             ))
+
+pub fn selection_css_rules_now() -> [SelectionCssRule]:
+    _selection_css_rules
+
+pub fn selection_css_rules_use(rules: [SelectionCssRule]):
+    """Take rules that selection_css_rules_now gave earlier."""
+    _selection_css_rules = rules
 
 pub fn selection_css_rules_clear():
     _selection_css_rules = []

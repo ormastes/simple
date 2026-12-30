@@ -1,0 +1,45 @@
+"""
+# The HTTP worker while a TLS client takes its time
+
+A handshake runs inside the worker. It ends at the read timeout, and what
+other connections receive meanwhile is still there afterwards.
+"""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{default_server_config}
+use std.http_server.worker.{Worker}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_async_mut.io.tls_common.{TlsConfig}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
+
+describe "accepting a TLS client that stays silent":
+    it "ends at the read timeout and leaves the other connections their bytes":
+        var config = default_server_config()
+        config.listen_addr = "127.0.0.1:0"
+        config.read_timeout_ms = 300
+        var worker = Worker.create(0, config, AsyncRouter.empty(), MiddlewarePipeline.new(), HandlerRegistry.new(), channel_new()).unwrap()
+        worker.tls_config = Some(TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: "", key_type: "rsa")))
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val address = listener.local_addr().unwrap()
+        val other = TcpStream.connect(address).unwrap()
+        val other_side = listener.accept().unwrap()
+        val silent = TcpStream.connect(address).unwrap()
+        val silent_side = listener.accept().unwrap()
+
+        val received = worker.driver.submit_recv_raw(other_side.fd, 100)
+        val _sent = other.write_all("asked".bytes())
+        val started = current_time_ms()
+        worker.handle_tls_accept(silent_side.fd, started)
+        expect(current_time_ms() - started).to_be_less_than(5000)
+
+        expect(worker.driver.poll_count(8, 1000)).to_equal(1)
+        expect(worker.driver.poll_id(0)).to_equal(received)
+        expect(worker.driver.poll_recv_bytes(0)).to_equal("asked".bytes())
+        for stream in [other, silent]: stream.close()
+        worker.abort_start()
+        listener.close()

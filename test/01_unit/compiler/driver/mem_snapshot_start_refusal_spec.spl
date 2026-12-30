@@ -1,0 +1,71 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A memory snapshot path that cannot be claimed is refused before the compile
+
+The link worker opens SIMPLE_MEM_SNAPSHOT_FILE with O_EXCL. On 2026-12-23 a
+file left by a start-up check made it fail after 15 hours of compiling.
+"""
+
+# @tag:unit
+# @tag:compiler
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_delete, file_exists}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, env_get_nullable, env_set}
+use compiler.driver.driver_mem_snapshot.{mem_snapshot_begin, mem_snapshot_begin_error,
+    mem_snapshot_start_refusal_v1}
+
+val DIR: text = "build/test_tmp/mem_snapshot_start_refusal"
+
+# The answer of `mem_snapshot_start_refusal_v1` with the variable set to `path`.
+fn refusal_for(path: text) -> text:
+    val prior = env_get_nullable("SIMPLE_MEM_SNAPSHOT_FILE")
+    val _set = env_set("SIMPLE_MEM_SNAPSHOT_FILE", path)
+    val answer = mem_snapshot_start_refusal_v1()
+    val _old = env_set("SIMPLE_MEM_SNAPSHOT_FILE", prior ?? "")
+    answer
+
+describe "mem_snapshot_start_refusal_v1":
+    it "accepts no path and a path that is free, and creates nothing":
+        expect(dir_create_all(DIR)).to_equal(true)
+        val free = DIR + "/free.log"
+        val _gone = file_delete(free)
+        expect(refusal_for("")).to_equal("")
+        expect(refusal_for(free)).to_equal("")
+        expect(file_exists(free)).to_equal(false)
+
+    it "names an existing file and leaves it alone":
+        expect(dir_create_all(DIR)).to_equal(true)
+        val taken = DIR + "/taken.log"
+        expect(file_write(taken, "rows of the start-up check\n")).to_equal(true)
+        val answer = refusal_for(taken)
+        expect(answer).to_contain("already exists (O_EXCL)")
+        expect(answer).to_contain(taken)
+        expect(file_read(taken)).to_equal("rows of the start-up check\n")
+
+    it "names a directory that is missing":
+        val answer = refusal_for(DIR + "/missing-dir/mem.log")
+        expect(answer).to_contain("cannot open")
+        expect(answer).to_contain("missing-dir")
+
+    # The Rust providers of rt_mem_snapshot_open answer -1 for every failure,
+    # the C runtime -2 for an existing file.
+    it "says already exists also at the open itself, with every provider":
+        expect(dir_create_all(DIR)).to_equal(true)
+        val taken = DIR + "/taken-at-open.log"
+        expect(file_write(taken, "x\n")).to_equal(true)
+        val prior = env_get_nullable("SIMPLE_MEM_SNAPSHOT_FILE")
+        val _set = env_set("SIMPLE_MEM_SNAPSHOT_FILE", taken)
+        val rc = mem_snapshot_begin()
+        val message = mem_snapshot_begin_error()
+        val _old = env_set("SIMPLE_MEM_SNAPSHOT_FILE", prior ?? "")
+        expect(rc).to_equal(-2)
+        expect(message).to_contain("already exists (O_EXCL)")
+
+    it "is asked by the build coordinator before any shard work":
+        val main_src = file_read("src/app/cli/native_build_main.spl")
+        val body_at = main_src.index_of("pub fn native_build_focused_capsule_shards_v1(")
+        val body = main_src.substring(body_at, main_src.len())
+        val asked = body.index_of("mem_snapshot_start_refusal_v1()")
+        expect(asked).to_be_greater_than(0)
+        expect(asked).to_be_less_than(body.index_of("_native_build_focused_capsule_shards_run_v1("))

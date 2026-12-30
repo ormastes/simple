@@ -1,0 +1,115 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec for narrowed record-field arithmetic `.to_i64()` lowering
+
+Complements `field_arithmetic_to_int_spec.spl` for
+`native_field_arithmetic_to_int_parses_as_text_2026-12-30`.
+
+Checks LLVM IR emitted by `MirToLlvm` and full C-runtime native execution on
+Linux for:
+- compound arithmetic across `i32`, `i64`, `u32`, `u8`, and `f64` fields of
+  narrowed optional structs and classes never emits `rt_string_to_int_lenient`;
+- a narrowed `text` field still routes through `rt_string_to_int_lenient`;
+- optional `i64?` field arithmetic after `is_none()` / `!= nil` / `if val`
+  narrowing unwraps and computes numerically rather than yielding 0.
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.native_program_run.{native_program_output}
+
+fn emit_llvm_ir(name: text, source: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "error: hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "error: mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "error: llvm: " + llvm.codegen_errors[0]
+    ir
+
+describe "field arithmetic to_int LLVM IR provenance guard":
+    it "never calls rt_string_to_int_lenient for narrowed numeric field arithmetic":
+        val src = (
+            "struct Rec:\n" +
+            "    row: i32\n" +
+            "    big: i64\n" +
+            "    size: f64\n" +
+            "    label: text\n" +
+            "\n" +
+            "pub fn f(r: Rec?) -> i64:\n" +
+            "    if r.is_none(): return -1\n" +
+            "    val a = r.big + 1\n" +
+            "    val b = r.row - 1\n" +
+            "    a.to_i64() * b.to_i64() + (r.size + 0.5).to_i64()\n"
+        )
+        val ir = emit_llvm_ir("prev_numeric_field", src)
+        expect(ir.starts_with("error: ")).to_equal(false)
+        expect(ir.contains("rt_string_to_int_lenient")).to_equal(false)
+
+    it "still calls rt_string_to_int_lenient for a narrowed text field":
+        val src = (
+            "struct Rec:\n" +
+            "    big: i64\n" +
+            "    label: text\n" +
+            "\n" +
+            "pub fn f(r: Rec?) -> i64:\n" +
+            "    if r.is_none(): return -1\n" +
+            "    r.label.to_i64()\n"
+        )
+        val ir = emit_llvm_ir("prev_text_field", src)
+        expect(ir.starts_with("error: ")).to_equal(false)
+        expect(ir.contains("rt_string_to_int_lenient")).to_equal(true)
+
+describe "field arithmetic to_int compound native execution":
+    if host_os() == "linux":
+        it "evaluates compound narrowed struct, class, and optional numeric arithmetic":
+            val src = (
+                "struct Rec:\n" +
+                "    row: i32\n" +
+                "    big: i64\n" +
+                "    opt: i64?\n" +
+                "    size: f64\n" +
+                "    label: text\n" +
+                "\n" +
+                "class Boxed:\n" +
+                "    row: i32\n" +
+                "    big: i64\n" +
+                "\n" +
+                "fn make_rec(flag: i64) -> Rec?:\n" +
+                "    if flag == 0: return None\n" +
+                "    Some(Rec(row: 4, big: 7, opt: Some(9), size: 3.7, label: \"15\"))\n" +
+                "\n" +
+                "fn main():\n" +
+                "    val r = make_rec(1)\n" +
+                "    if r.is_none():\n" +
+                "        print \"none\"\n" +
+                "        return\n" +
+                "    val prod = (r.big + 1).to_i64() * (r.row - 1).to_i64()\n" +
+                "    val opt_sum = (r.opt + 1).to_i64()\n" +
+                "    val b: Boxed? = Some(Boxed(row: 5, big: 10))\n" +
+                "    if val u = b:\n" +
+                "        val bc = (u.big - u.row.to_i64() + 2).to_i64()\n" +
+                "        print prod.to_text() + \" \" + opt_sum.to_text() + \" \" + bc.to_text() + \" \" + r.label.to_i64().to_text() + \" \" + (r.size + 0.5).to_i64().to_text()\n"
+            )
+            expect(native_program_output(src, "field_arithmetic_to_int_prevention")).to_equal("24 10 7 15 4\n")
+    else:
+        skip("evaluates compound narrowed struct, class, and optional numeric arithmetic", "the link line uses Linux linker flags")

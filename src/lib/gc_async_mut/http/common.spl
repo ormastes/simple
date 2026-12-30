@@ -2,7 +2,8 @@
 #
 # Shared utility functions used across HTTP modules to avoid code duplication.
 
-use common.text.{parse_i64}
+# Renamed on import: bug imported_function_loses_to_seed_name_list_2026-12-25.
+use common.text.{parse_i64 as text_to_i64}
 
 # ============================================================================
 # Header Parsing (shared by request and response modules)
@@ -44,6 +45,29 @@ fn parse_header(line: text) -> (text, text):
 
     return (name, value)
 
+fn _has_crlf_or_nul(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = (s.byte_at(i) as i64) & 0xff
+        if b == 0 or b == 10 or b == 13:
+            return true
+        i = i + 1
+    false
+
+fn _is_invalid_header_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return true
+    var i = 0
+    while i < n:
+        val b = (name.byte_at(i) as i64) & 0xff
+        # Reject NUL, CR, LF, SP, HTAB, and ':'
+        if b == 0 or b == 9 or b == 10 or b == 13 or b == 32 or b == 58:
+            return true
+        i = i + 1
+    false
+
 # Format headers list into HTTP header text
 fn format_headers(headers: []) -> text:
     var parts: [text] = []
@@ -53,9 +77,12 @@ fn format_headers(headers: []) -> text:
         val name = header[0]
         val value = header[1]
 
-        parts.push(name + ": " + value)
+        if not _is_invalid_header_name(name) and not _has_crlf_or_nul(value):
+            parts.push(name + ": " + value)
 
         i = i + 1
+    if parts.length() == 0:
+        return ""
     return parts.join("\r\n") + "\r\n"
 
 # ============================================================================
@@ -64,7 +91,7 @@ fn format_headers(headers: []) -> text:
 
 # Parse integer from text
 fn parse_int(text: text) -> i64:
-    parse_i64(text)
+    text_to_i64(text)
 
 # Convert hex digit to integer (RFC 5234 HEXDIG, plus lowercase a-f)
 #
@@ -74,14 +101,15 @@ fn parse_int(text: text) -> i64:
 # including plain "0"-"9". See http1.spl:130 for the same note. Non-hex input
 # still yields 0, matching the original contract.
 fn hex_to_int(ch: text) -> i64:
-    val lower = index_of(text: "0123456789abcdef", substring: ch, start: 0)
-    if lower >= 0:
-        return lower
-
-    val upper = index_of(text: "0123456789ABCDEF", substring: ch, start: 0)
-    if upper >= 0:
-        return upper
-
+    if ch.byte_len() != 1:
+        return 0
+    val b = (ch.byte_at(0) as i64) & 0xff
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 97 + 10
+    if b >= 65 and b <= 70:
+        return b - 65 + 10
     return 0
 
 # ============================================================================
@@ -93,7 +121,14 @@ fn index_of(text: text, substring: text, start: i64) -> i64:
     val sub_len = substring.byte_len()
     val txt_len = text.byte_len()
     var i = if start < 0: 0 else: start
-    while i <= txt_len - sub_len:
+    if sub_len > txt_len:
+        return -1
+    if sub_len == 0:
+        if i <= txt_len:
+            return i
+        return -1
+    val limit = txt_len - sub_len
+    while i <= limit:
         var matched = true
         var j = 0
         while j < sub_len:

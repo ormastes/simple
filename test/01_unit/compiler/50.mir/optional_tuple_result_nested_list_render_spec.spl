@@ -1,0 +1,275 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native rendering of optional tuples, optional Results, and nested optionals
+
+Reproducer and prevention spec for:
+`native_optional_tuple_or_result_list_prints_placeholder_2026-12-26`
+
+Verifies MIR lowering and LLVM IR generation for:
+1. `[(i64, text)?]` and `[Result<i64, text>?]` and `[i64??]` in string
+   interpolation and `print` (no `<?>` placeholders; proper presence check,
+   `Option::None` for absent elements, tuple / `Result` / inner Option
+   formatting for present elements).
+2. Standalone `(i64, text)?`, `Result<i64, text>?`, and `i64??` / `text??`
+   under both bare `"{x}"` and debug `"{x:?}"`.
+3. Edge cases: empty tuple `()?`, nested tuples `((i64, bool), text)?`, and
+   generic `Result<T, E>?` fallback to `<result>` without `<?>`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+struct RenderShape:
+    parse_error: text
+    hir_errors: i64
+    mir_errors: i64
+    llvm_errors: i64
+    callees: [text]
+    labels: [text]
+    strings: [text]
+    get_fields: i64
+    llvm_ir: text
+
+fn count_str(lst: [text], item: text) -> i64:
+    var n = 0
+    for x in lst:
+        if x == item:
+            n = n + 1
+    n
+
+fn lower_and_emit(src: text, mod_name: text) -> RenderShape:
+    val file = "testdata/" + mod_name + ".spl"
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return RenderShape(
+            parse_error: parser_get_errors().join("; "),
+            hir_errors: 0,
+            mir_errors: 0,
+            llvm_errors: 0,
+            callees: [],
+            labels: [],
+            strings: [],
+            get_fields: 0,
+            llvm_ir: ""
+        )
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = mir_lowering.lower_module(hir)
+    var callees: [text] = []
+    var labels: [text] = []
+    var strings: [text] = []
+    var get_fields = 0
+    for func in mir.functions.values():
+        if func.name == "f" or func.name.ends_with(".f"):
+            for block in func.blocks:
+                if val label = block.label:
+                    labels = labels.push(label)
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    callees = callees.push(name)
+                                case _: ()
+                        case MirInstKind.Const(_, MirConstValue.Str(lit), _):
+                            strings = strings.push(lit)
+                        case MirInstKind.GetField(_, _, _):
+                            get_fields = get_fields + 1
+                        case _: ()
+    var llvm = MirToLlvm.create(mod_name, CodegenTarget.X86_64, None)
+    val ir = llvm.translate_module(mir)
+    RenderShape(
+        parse_error: "",
+        hir_errors: hir_lowering.errors.len(),
+        mir_errors: mir_lowering.errors.len(),
+        llvm_errors: llvm.codegen_errors.len(),
+        callees: callees,
+        labels: labels,
+        strings: strings,
+        get_fields: get_fields,
+        llvm_ir: ir
+    )
+
+describe "native optional tuple, Result, and nested optional list rendering":
+    it "renders [(i64, text)?] in interpolation with tuple elements and Option::None, never <?>":
+        val src = "fn f() -> text:\n    val b: [(i64, text)?] = [(1, \"z\"), None]\n    \"\{b\}\"\n"
+        val s = lower_and_emit(src, "opt_tup_list_interp")
+        expect(s.parse_error).to_equal("")
+        expect(s.hir_errors).to_equal(0)
+        expect(s.mir_errors).to_equal(0)
+        expect(s.llvm_errors).to_equal(0)
+        expect(count_str(s.strings, "<?>")).to_equal(0)
+        expect(count_str(s.labels, "interp_opt_some")).to_be_greater_than(0)
+        expect(count_str(s.labels, "interp_opt_none")).to_be_greater_than(0)
+        expect(count_str(s.strings, "Option::None")).to_be_greater_than(0)
+        expect(count_str(s.strings, "(")).to_be_greater_than(0)
+        expect(count_str(s.strings, ", ")).to_be_greater_than(0)
+        expect(count_str(s.strings, ")")).to_be_greater_than(0)
+        expect(count_str(s.callees, "rt_is_none")).to_be_greater_than(0)
+        expect(count_str(s.callees, "rt_raw_i64_to_string")).to_be_greater_than(0)
+        expect(s.get_fields).to_be_greater_than(0)
+        expect(s.llvm_ir).to_contain("@rt_is_none")
+        expect(s.llvm_ir).to_contain("@rt_unwrap_or_self")
+        expect(s.llvm_ir).to_contain("@rt_raw_i64_to_string")
+
+    it "renders [Result<i64, text>?] in interpolation with Result variants and Option::None, never <?>":
+        val src = "fn f() -> text:\n    val a: [Result<i64, text>?] = [Ok(3), None, Err(\"bad\")]\n    \"\{a\}\"\n"
+        val s = lower_and_emit(src, "opt_res_list_interp")
+        expect(s.parse_error).to_equal("")
+        expect(s.hir_errors).to_equal(0)
+        expect(s.mir_errors).to_equal(0)
+        expect(s.llvm_errors).to_equal(0)
+        expect(count_str(s.strings, "<?>")).to_equal(0)
+        expect(count_str(s.labels, "interp_opt_some")).to_be_greater_than(0)
+        expect(count_str(s.labels, "interp_opt_none")).to_be_greater_than(0)
+        expect(count_str(s.labels, "interp_result_ok")).to_be_greater_than(0)
+        expect(count_str(s.labels, "interp_result_err")).to_be_greater_than(0)
+        expect(count_str(s.strings, "Option::None")).to_be_greater_than(0)
+        expect(count_str(s.strings, "Result::Ok(")).to_be_greater_than(0)
+        expect(count_str(s.strings, "Result::Err(")).to_be_greater_than(0)
+        expect(count_str(s.callees, "rt_is_none")).to_be_greater_than(0)
+        expect(count_str(s.callees, "rt_enum_discriminant")).to_be_greater_than(0)
+        expect(count_str(s.callees, "rt_raw_i64_to_string")).to_be_greater_than(0)
+        expect(s.llvm_ir).to_contain("@rt_is_none")
+        expect(s.llvm_ir).to_contain("@rt_enum_discriminant")
+
+    it "renders [Option<i64?>] in interpolation with nested Option branches, never <?>":
+        val src = "fn f() -> text:\n    val c: [Option<i64?>] = [Some(Some(1)), Some(None), None]\n    \"\{c\}\"\n"
+        val s = lower_and_emit(src, "opt_nested_list_interp")
+        expect(s.parse_error).to_equal("")
+        expect(s.hir_errors).to_equal(0)
+        expect(s.mir_errors).to_equal(0)
+        expect(s.llvm_errors).to_equal(0)
+        expect(count_str(s.strings, "<?>")).to_equal(0)
+        expect(count_str(s.labels, "interp_opt_some")).to_be_greater_than(1)
+        expect(count_str(s.labels, "interp_opt_none")).to_be_greater_than(1)
+        expect(count_str(s.strings, "Option::Some(")).to_be_greater_than(1)
+        expect(count_str(s.strings, "Option::None")).to_be_greater_than(1)
+        expect(count_str(s.callees, "rt_raw_i64_to_string")).to_be_greater_than(0)
+        expect(s.llvm_ir).to_contain("@rt_is_none")
+        expect(s.llvm_ir).to_contain("@rt_unwrap_or_self")
+
+    it "routes direct print of [(i64, text)?] and [Result<i64, text>?] through element rendering":
+        val src_t = "fn f(b: [(i64, text)?]):\n    print b\n"
+        val st = lower_and_emit(src_t, "opt_tup_list_print")
+        expect(st.mir_errors).to_equal(0)
+        expect(st.llvm_errors).to_equal(0)
+        expect(count_str(st.strings, "<?>")).to_equal(0)
+        expect(count_str(st.callees, "rt_array_len")).to_equal(1)
+        expect(count_str(st.strings, "Option::None")).to_be_greater_than(0)
+        val src_r = "fn f(a: [Result<i64, text>?]):\n    print a\n"
+        val sr = lower_and_emit(src_r, "opt_res_list_print")
+        expect(sr.mir_errors).to_equal(0)
+        expect(sr.llvm_errors).to_equal(0)
+        expect(count_str(sr.strings, "<?>")).to_equal(0)
+        expect(count_str(sr.callees, "rt_array_len")).to_equal(1)
+        expect(count_str(sr.strings, "Result::Ok(")).to_be_greater_than(0)
+
+describe "standalone optional tuple, optional Result, and nested optional interpolation":
+    it "renders (i64, text)? bare and debug by presence":
+        val bare = lower_and_emit("fn f(t: (i64, text)?) -> text:\n    \"\{t\}\"\n", "opt_tup_bare")
+        expect(bare.mir_errors).to_equal(0)
+        expect(bare.llvm_errors).to_equal(0)
+        expect(count_str(bare.strings, "<?>")).to_equal(0)
+        expect(count_str(bare.labels, "interp_opt_some")).to_equal(1)
+        expect(count_str(bare.labels, "interp_opt_none")).to_equal(1)
+        expect(count_str(bare.strings, "nil")).to_equal(1)
+        expect(count_str(bare.strings, "Option::None")).to_equal(0)
+        expect(count_str(bare.strings, "(")).to_equal(1)
+        expect(count_str(bare.callees, "rt_raw_i64_to_string")).to_equal(1)
+
+        val dbg = lower_and_emit("fn f(t: (i64, text)?) -> text:\n    \"\{t:?\}\"\n", "opt_tup_dbg")
+        expect(dbg.mir_errors).to_equal(0)
+        expect(dbg.llvm_errors).to_equal(0)
+        expect(count_str(dbg.strings, "<?>")).to_equal(0)
+        expect(count_str(dbg.strings, "Option::Some(")).to_equal(1)
+        expect(count_str(dbg.strings, "Option::None")).to_equal(1)
+        expect(count_str(dbg.strings, "nil")).to_equal(0)
+
+    it "renders Result<i64, text>? bare and debug by presence":
+        val bare = lower_and_emit("fn f(r: Result<i64, text>?) -> text:\n    \"\{r\}\"\n", "opt_res_bare")
+        expect(bare.mir_errors).to_equal(0)
+        expect(bare.llvm_errors).to_equal(0)
+        expect(count_str(bare.strings, "<?>")).to_equal(0)
+        expect(count_str(bare.labels, "interp_opt_some")).to_equal(1)
+        expect(count_str(bare.labels, "interp_opt_none")).to_equal(1)
+        expect(count_str(bare.labels, "interp_result_ok")).to_equal(1)
+        expect(count_str(bare.labels, "interp_result_err")).to_equal(1)
+        expect(count_str(bare.strings, "nil")).to_equal(1)
+        expect(count_str(bare.strings, "Result::Ok(")).to_equal(1)
+        expect(count_str(bare.strings, "Result::Err(")).to_equal(1)
+
+        val dbg = lower_and_emit("fn f(r: Result<i64, text>?) -> text:\n    \"\{r:?\}\"\n", "opt_res_dbg")
+        expect(dbg.mir_errors).to_equal(0)
+        expect(dbg.llvm_errors).to_equal(0)
+        expect(count_str(dbg.strings, "Option::Some(")).to_equal(1)
+        expect(count_str(dbg.strings, "Option::None")).to_equal(1)
+        expect(count_str(dbg.strings, "Result::Ok(")).to_equal(1)
+
+    it "renders nested Option<i64?> and Option<text?> bare and debug with nested presence checks":
+        val n_int = lower_and_emit("fn f(x: Option<i64?>) -> text:\n    \"\{x:?\}\"\n", "opt_nested_int_dbg")
+        expect(n_int.mir_errors).to_equal(0)
+        expect(n_int.llvm_errors).to_equal(0)
+        expect(count_str(n_int.strings, "<?>")).to_equal(0)
+        expect(count_str(n_int.labels, "interp_opt_some")).to_equal(2)
+        expect(count_str(n_int.labels, "interp_opt_none")).to_equal(2)
+        expect(count_str(n_int.strings, "Option::Some(")).to_equal(2)
+        expect(count_str(n_int.strings, "Option::None")).to_equal(2)
+        expect(count_str(n_int.callees, "rt_raw_i64_to_string")).to_equal(1)
+
+        val n_txt = lower_and_emit("fn f(x: Option<text?>) -> text:\n    \"\{x\}\"\n", "opt_nested_txt_bare")
+        expect(n_txt.mir_errors).to_equal(0)
+        expect(n_txt.llvm_errors).to_equal(0)
+        expect(count_str(n_txt.strings, "<?>")).to_equal(0)
+        expect(count_str(n_txt.labels, "interp_opt_some")).to_equal(2)
+        expect(count_str(n_txt.strings, "nil")).to_equal(2)
+
+    it "handles nested tuples, unit optionals, and generic Result<T, E>? edge cases cleanly":
+        val nested_tup = lower_and_emit("fn f(t: ((i64, bool), text)?) -> text:\n    \"\{t:?\}\"\n", "opt_nested_tup")
+        expect(nested_tup.mir_errors).to_equal(0)
+        expect(nested_tup.llvm_errors).to_equal(0)
+        expect(count_str(nested_tup.strings, "<?>")).to_equal(0)
+        expect(count_str(nested_tup.callees, "rt_raw_i64_to_string")).to_equal(1)
+        expect(count_str(nested_tup.callees, "rt_raw_bool_to_string")).to_equal(1)
+
+        val nested_opt_tup = lower_and_emit("fn f(u: Option<(i64, text)?>) -> text:\n    \"\{u:?\}\"\n", "opt_nested_opt_tup")
+        expect(nested_opt_tup.mir_errors).to_equal(0)
+        expect(nested_opt_tup.llvm_errors).to_equal(0)
+        expect(count_str(nested_opt_tup.strings, "<?>")).to_equal(0)
+        expect(count_str(nested_opt_tup.labels, "interp_opt_some")).to_equal(2)
+        expect(count_str(nested_opt_tup.labels, "interp_opt_none")).to_equal(2)
+        expect(count_str(nested_opt_tup.strings, "(")).to_equal(1)
+        expect(count_str(nested_opt_tup.callees, "rt_raw_i64_to_string")).to_equal(1)
+
+        val nested_opt_res = lower_and_emit("fn f(r: Option<Result<i64, text>?>) -> text:\n    \"\{r:?\}\"\n", "opt_nested_opt_res")
+        expect(nested_opt_res.mir_errors).to_equal(0)
+        expect(nested_opt_res.llvm_errors).to_equal(0)
+        expect(count_str(nested_opt_res.strings, "<?>")).to_equal(0)
+        expect(count_str(nested_opt_res.labels, "interp_opt_some")).to_equal(2)
+        expect(count_str(nested_opt_res.labels, "interp_result_ok")).to_equal(1)
+        expect(count_str(nested_opt_res.labels, "interp_result_err")).to_equal(1)
+
+        val gen_res = lower_and_emit("fn f<T, E>(r: Result<T, E>?) -> text:\n    \"\{r:?\}\"\n", "opt_gen_res")
+        expect(gen_res.mir_errors).to_equal(0)
+        expect(gen_res.llvm_errors).to_equal(0)
+        expect(count_str(gen_res.strings, "<?>")).to_equal(0)
+        expect(count_str(gen_res.strings, "<result>")).to_equal(1)
+        expect(count_str(gen_res.strings, "Option::None")).to_equal(1)

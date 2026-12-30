@@ -1,0 +1,65 @@
+# Do the readers of AuthorityStoreV1.sessions still see the truth? (native)
+#
+#   session_readers_native
+#
+# DevHub and Caret read `store.sessions[id]`, a Dict, and are not changed here
+# (src/app/devhub and src/app/llm_caret are frozen). The store holds its sessions
+# in a table now and writes that Dict beside it. Both programs must accept a live
+# session, refuse one that was revoked, pushed out or has expired, and refuse
+# every session of a store made for a server, which keeps no such Dict.
+use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1, devhub_project_current_session_v1}
+use app.llm_caret.auth.security_service_v1.{CaretSecurityServiceV1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SsodLimitsV1}
+
+val _NOW: i64 = 1800000000000
+
+fn _login(mut store: AuthorityStoreV1) -> AuthenticatedSessionV1:
+    store.create_session("alice", "device", "local", _NOW, 60000).unwrap()
+
+fn _devhub(store: AuthorityStoreV1, session: AuthenticatedSessionV1, now_ms: i64) -> bool:
+    val scope = DevHubProjectScopeV1(realm: RealmId(value: store.realm), project_id: "docs", policy_revision: store.policy_revision)
+    devhub_project_current_session_v1(store, session, scope, DevHubProjectOperationV1.Read, now_ms).is_ok()
+
+fn _caret(store: AuthorityStoreV1, session: AuthenticatedSessionV1, now_ms: i64) -> bool:
+    var service = CaretSecurityServiceV1.new()
+    service.unlock(store, session.session_id.value, 1, now_ms).is_ok()
+
+fn _expect(name: text, store: AuthorityStoreV1, session: AuthenticatedSessionV1, now_ms: i64, active: bool) -> i64:
+    val devhub = _devhub(store, session, now_ms)
+    val caret = _caret(store, session, now_ms)
+    print "{name}: DevHub {devhub}, Caret {caret}"
+    if devhub == active and caret == active: 0 else: 1
+
+fn main() -> i64:
+    var store = AuthorityStoreV1.new("north")
+    store.register_principal("alice")
+    var wrong = 0
+    var first = _login(store)
+    val second = _login(store)
+    wrong = wrong + _expect("a live session", store, first, _NOW + 1, true)
+    wrong = wrong + _expect("after its end", store, first, _NOW + 60001, false)
+    store.revoke_session(second.session_id.value)
+    wrong = wrong + _expect("revoked", store, second, _NOW + 1, false)
+    # What the store gave out is not what it keeps.
+    val mine = store.session_snapshot_v1(first.session_id.value).unwrap()
+    first.revoked = true
+    wrong = wrong + _expect("the caller changed its own copy", store, mine, _NOW + 1, true)
+    var made = 2
+    while store.session_rows.contains_key(first.session_id.value) and made < 1000:
+        _login(store)
+        made = made + 1
+    wrong = wrong + _expect("pushed out by {made} logins", store, mine, _NOW + 1, false)
+    var same = store.sessions.keys().len() == store.session_rows.keys().len()
+    for id in store.session_rows.keys():
+        if not store.sessions.contains_key(id): same = false
+    print "the Dict has the sessions of the table: {same}"
+    if not same: wrong = wrong + 1
+    var server = AuthorityStoreV1.sized("north", SsodLimitsV1(sessions: 64, families: 64, codes: 64))
+    server.register_principal("alice")
+    val held = _login(server)
+    wrong = wrong + _expect("a store made for a server", server, held, _NOW + 1, false)
+    if server.sessions.keys().len() != 0 or not server.session_rows.contains_key(held.session_id.value): wrong = wrong + 1
+    print "wrong={wrong}"
+    if wrong == 0: 0 else: 1

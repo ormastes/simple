@@ -1,0 +1,81 @@
+# @cover src/app/compiler_schema/grammar_extract.spl 60%
+"""The grammar registry of a small parser tree is the same from the compiled
+extractor and from the interpreted one."""
+# @req: REQ-APP-COMPILER-SCHEMA-001
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{cwd, dir_create_all, file_read, file_write}
+use std.nogc_sync_mut.platform.{is_linux}
+use app.compiler_schema.grammar_extract.{build_grammar_model, render_grammar, GRAMMAR_ROOT, GRAMMAR_AUX_ROOTS}
+use test.helpers.native_program_run.{native_program_output}
+
+# EXPR_UNIT is only reached by its number, EXPR_COPY only through another
+# constructor, EXPR_LOST by nothing, and DECL_CLASS is a reserved tag.
+val NODES = """const EXPR_UNIT = 33
+const EXPR_CALL = 34
+const EXPR_LOST = 35
+const EXPR_CALL = 36
+const DECL_CLASS = 7
+const STMT_RETURN = 4
+
+fn expr_unit(span: i64) -> i64:
+    node_alloc(33, span)
+
+fn expr_call(callee: i64) -> i64:
+    node_alloc(EXPR_CALL, callee)
+
+fn expr_call_twice(callee: i64) -> i64:
+    expr_call(callee)
+"""
+
+val PARSER = """fn parse_module_silent(p: i64) -> i64:
+    parse_call(p)
+
+fn parse_call(p: i64) -> i64:
+    if kind(p) == TOK_LPAREN: return expr_unit(p)
+    expr_call_twice(parse_name(p))
+
+fn parse_name(p: i64) -> i64:
+    p
+
+fn parse_dead(p: i64) -> i64:
+    parse_dead(p)
+
+fn parse_return(p: i64) -> i64:
+    stmt_alloc(STMT_RETURN, parse_call(p))
+"""
+
+val DESUGAR = """fn rebuild(p: i64) -> i64:
+    expr_call(p)
+
+fn helper(p: i64) -> i64:
+    p
+"""
+
+describe "the compiled grammar extractor":
+    it "writes the registry the interpreted one writes":
+        if is_linux():
+            step("Extract the small tree with the interpreter")
+            val repo = cwd() + "/build/test/grammar_extract_native"
+            val core = repo + "/" + GRAMMAR_ROOT
+            val desugar = repo + "/" + GRAMMAR_AUX_ROOTS[0]
+            expect(dir_create_all(core) and dir_create_all(desugar)).to_equal(true)
+            expect(file_write(core + "/nodes.spl", NODES) and file_write(core + "/parser.spl", PARSER) and file_write(desugar + "/rebuild.spl", DESUGAR)).to_equal(true)
+            val expected = render_grammar(build_grammar_model(repo))
+            for line in ["tag: EXPR_LOST", "tag: DECL_CLASS", "core/parser.spl:parse_dead\n", "subject: parse_module_silent_checked", "produces: EXPR_CALL EXPR_UNIT", "entry_point: yes"]:
+                expect(expected).to_contain(line)
+            step("Extract the same texts with the compiled extractor")
+            val quote = "\"\"\""
+            val source = file_read("src/app/compiler_schema/grammar_extract.spl").replace("use std.io_runtime.{read_file_text, file_exists, file_write, dir_create_all, dir_walk}\n", "")
+            val out = native_program_output(source + "\nval NODES = " + quote + NODES + quote + "\nval PARSER = " + quote + PARSER + quote + "\nval DESUGAR = " + quote + DESUGAR + quote + """
+fn dir_walk(dir: text) -> [text]:
+    if dir.ends_with("/core"): ["r/src/compiler/10.frontend/core/parser.spl", "r/src/compiler/10.frontend/core/nodes.spl"] else: ["r/src/compiler/10.frontend/desugar/rebuild.spl"]
+fn file_exists(path: text) -> bool: path != ""
+fn read_file_text(path: text) -> text:
+    if path.ends_with("nodes.spl"): return NODES
+    if path.ends_with("parser.spl"): PARSER else: DESUGAR
+fn file_write(path: text, body: text) -> bool: false
+fn dir_create_all(path: text) -> bool: false
+fn main():
+    print render_grammar(build_grammar_model("r"))
+""", "grammar_extract_native")
+            expect(out).to_equal(expected + "\n")

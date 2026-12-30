@@ -1,0 +1,167 @@
+# Purpose and audience: executable specification for script_snapshot_job_list.
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script_snapshot_job_list.spl
+
+"""
+Feature: script_snapshot_job_list parsing, script seek snapshots, transition timelines, and ExitCode return
+Category: browser_engine / script_snapshot_job_list
+Status: Active
+
+Verifies numeric validation, transition job line validation (field count,
+positive dimensions, valid step verbs, JS-escape rejection), script seek
+snapshot execution, CSS transition timeline capture over time, and ExitCode
+return values (0, 1, 2) without terminating the caller process.
+"""
+
+use std.spec.*
+use std.common.types.{ExitCode}
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, file_write, file_read, file_exists,
+    file_delete, file_read_bytes_i64, getpid
+}
+use std.gc_async_mut.gpu.browser_engine.script_snapshot_job_list.{
+    script_snapshot_jobs_run, ssj_is_number, ssj_transition_line_problem
+}
+
+fn _ssj_tmp_dir() -> text:
+    "build/tmp_script_snapshot_job_list_spec_{getpid()}"
+
+describe "script_snapshot_job_list validation":
+    it "checks every byte of a whole-number field":
+        expect(ssj_is_number("0")).to_equal(true)
+        expect(ssj_is_number("250")).to_equal(true)
+        expect(ssj_is_number("999999999")).to_equal(true)
+        expect(ssj_is_number("")).to_equal(false)
+        expect(ssj_is_number("1000000000")).to_equal(false)
+        expect(ssj_is_number("-10")).to_equal(false)
+        expect(ssj_is_number("12ms")).to_equal(false)
+        expect(ssj_is_number("1.5")).to_equal(false)
+
+    it "validates transition job fields and rejects malformed lines":
+        val tmp_dir = _ssj_tmp_dir()
+        val _ = dir_create_all(tmp_dir)
+        val page = tmp_dir + "/validate_page.html"
+        expect(file_write(page, r"<html><body><div id='box'></div></body></html>")).to_equal(true)
+
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover@100>press", "box", "0,100,200", tmp_dir + "/p"])).to_equal("")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "add:active>remove:active", "box/0", "0,50", tmp_dir + "/p"])).to_equal("")
+        expect(ssj_transition_line_problem(["transition", page, "32"])).to_contain("want 8 fields")
+        expect(ssj_transition_line_problem(["transition", tmp_dir + "/missing.html", "32", "24", "hover", "box", "0", tmp_dir + "/p"])).to_equal("page not found")
+        expect(ssj_transition_line_problem(["transition", page, "32x", "24", "hover", "box", "0", tmp_dir + "/p"])).to_equal("size is not a whole number")
+        expect(ssj_transition_line_problem(["transition", page, "0", "24", "hover", "box", "0", tmp_dir + "/p"])).to_equal("width and height must be at least 1")
+        expect(ssj_transition_line_problem(["transition", page, "32", "0", "hover", "box", "0", tmp_dir + "/p"])).to_equal("width and height must be at least 1")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover", "", "0", tmp_dir + "/p"])).to_equal("bad target or step")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "", "box", "0", tmp_dir + "/p"])).to_equal("bad target or step")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "add:a'b", "box", "0", tmp_dir + "/p"])).to_equal("bad target or step")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", r"add:a\b", "box", "0", tmp_dir + "/p"])).to_equal("bad target or step")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover", r"box\0", "0", tmp_dir + "/p"])).to_equal("bad target or step")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover", "box/bad", "0", tmp_dir + "/p"])).to_equal("bad child number")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover@bad>press", "box", "0", tmp_dir + "/p"])).to_contain("bad hold time")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "click", "box", "0", tmp_dir + "/p"])).to_equal("unknown step click")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover>", "box", "0", tmp_dir + "/p"])).to_equal("unknown step ")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "add:", "box", "0", tmp_dir + "/p"])).to_equal("unknown step add:")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "remove:", "box", "0", tmp_dir + "/p"])).to_equal("unknown step remove:")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover", "box", "0,abc", tmp_dir + "/p"])).to_equal("time is not a whole number")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover", "box", "100,100", tmp_dir + "/p"])).to_equal("times must rise")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover", "box", "100,50", tmp_dir + "/p"])).to_equal("times must rise")
+        expect(ssj_transition_line_problem(["transition", page, "32", "24", "hover", "box", "0", ""])).to_equal("no out prefix")
+
+        val _ = dir_remove_all(tmp_dir)
+
+describe "script_snapshot_jobs_run execution and ExitCode return":
+    it "returns ExitCode(2) on missing or empty lists and ExitCode(1) on failing jobs":
+        val tmp_dir = _ssj_tmp_dir()
+        val _ = dir_create_all(tmp_dir)
+
+        val rc_empty_path: ExitCode = script_snapshot_jobs_run("")
+        expect(rc_empty_path.value).to_equal(2)
+
+        val rc_missing: ExitCode = script_snapshot_jobs_run(tmp_dir + "/no_such.jobs")
+        expect(rc_missing.value).to_equal(2)
+
+        val empty_list = tmp_dir + "/empty.jobs"
+        expect(file_write(empty_list, "# only comments\n\n")).to_equal(true)
+        val rc_empty_list: ExitCode = script_snapshot_jobs_run(empty_list)
+        expect(rc_empty_list.value).to_equal(2)
+
+        val page = tmp_dir + "/fail_page.html"
+        expect(file_write(page, r"<html><body><div id='x'></div></body></html>")).to_equal(true)
+        val bad_jobs = tmp_dir + "/failing.jobs"
+        val bad_content = (
+            "{page}|0|\n" +
+            "|0|{tmp_dir}/unused.html\n" +
+            "transition|{page}|32\n"
+        )
+        expect(file_write(bad_jobs, bad_content)).to_equal(true)
+        val rc_fail: ExitCode = script_snapshot_jobs_run(bad_jobs)
+        expect(rc_fail.value).to_equal(1)
+
+        val _ = dir_remove_all(tmp_dir)
+
+    it "runs script seek jobs sharing one session and returns ExitCode(0)":
+        val tmp_dir = _ssj_tmp_dir()
+        val _ = dir_create_all(tmp_dir)
+        val page = tmp_dir + "/seek_page.html"
+        val out0 = tmp_dir + "/seek_t0.html"
+        val out250 = tmp_dir + "/seek_t250.html"
+        val jobs = tmp_dir + "/seek.jobs"
+        val html = (
+            r"<!doctype html><html><body>" +
+            r"<div id='target' data-seek='init'>hello</div>" +
+            r"<script>" +
+            r"window.__simpleMotion = { seek: function(ms) {" +
+            r"  var el = document.getElementById('target');" +
+            r"  el.setAttribute('data-seek', 't' + ms);" +
+            r"} };" +
+            r"</script></body></html>"
+        )
+        expect(file_write(page, html)).to_equal(true)
+        val list_text = "# comment line\n\n{page}|0|{out0}\n{page}|250|{out250}\n"
+        expect(file_write(jobs, list_text)).to_equal(true)
+
+        val rc: ExitCode = script_snapshot_jobs_run(jobs)
+        expect(rc.value).to_equal(0)
+        expect(file_exists(out0)).to_equal(true)
+        expect(file_exists(out250)).to_equal(true)
+        expect(file_read(out0)).to_contain("t0")
+        expect(file_read(out250)).to_contain("t250")
+
+        val _ = dir_remove_all(tmp_dir)
+
+    it "captures before and timed ARGB8888 frames for a transition timeline job":
+        val tmp_dir = _ssj_tmp_dir()
+        val _ = dir_create_all(tmp_dir)
+        val page = tmp_dir + "/transition_page.html"
+        val prefix = tmp_dir + "/trans_hover"
+        val jobs = tmp_dir + "/transition.jobs"
+        val html = (
+            r"<!doctype html><html><head><style>" +
+            r"body { margin: 0; background: #101010; }" +
+            r"#box { width: 32px; height: 24px; background-color: rgb(200, 20, 20); transition: background-color 200ms linear; }" +
+            r"#box:hover { background-color: rgb(20, 40, 220); }" +
+            r"</style></head><body><div id='box'></div></body></html>"
+        )
+        expect(file_write(page, html)).to_equal(true)
+        val job_line = "transition|{page}|32|24|none@100>hover|box|0,100,200|{prefix}\n"
+        expect(file_write(jobs, job_line)).to_equal(true)
+
+        val rc: ExitCode = script_snapshot_jobs_run(jobs)
+        expect(rc.value).to_equal(0)
+
+        val header_len = "ARGB8888 32 24\n".bytes().len()
+        val expected_len = header_len + 32 * 24 * 4
+        val before_file = prefix + ".before.argb"
+        val t0_file = prefix + ".t0.argb"
+        val t100_file = prefix + ".t100.argb"
+        val t200_file = prefix + ".t200.argb"
+
+        expect(file_exists(before_file)).to_equal(true)
+        expect(file_exists(t0_file)).to_equal(true)
+        expect(file_exists(t100_file)).to_equal(true)
+        expect(file_exists(t200_file)).to_equal(true)
+
+        expect(file_read_bytes_i64(before_file).len()).to_equal(expected_len)
+        expect(file_read_bytes_i64(t0_file).len()).to_equal(expected_len)
+        expect(file_read_bytes_i64(t100_file).len()).to_equal(expected_len)
+        expect(file_read_bytes_i64(t200_file).len()).to_equal(expected_len)
+
+        val _ = dir_remove_all(tmp_dir)

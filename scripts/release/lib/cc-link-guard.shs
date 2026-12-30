@@ -1,0 +1,410 @@
+#!/bin/sh
+# Shared release helper:
+# 1. Generates a POSIX CC wrapper that runs compile invocations (-c/-E/-S/-M)
+#    at full concurrency with zero lock overhead, while serializing link
+#    invocations to SIMPLE_RELEASE_LINK_JOBS (default 1) via an atomic lockdir
+#    and capping LLD link threads via -Wl,--threads=SIMPLE_RELEASE_LINK_THREADS
+#    (default 1) so heavy links do not OOM CI runners or workstations.
+# 2. Computes a sensible default SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB from host
+#    RAM when unset, preventing shard_mem_clamp from falling back to its stale
+#    6 GiB 1-worker default on 16+ GiB CI runners and multi-core workstations.
+#
+# Usage:
+#   . scripts/release/lib/cc-link-guard.shs
+#   sh scripts/release/lib/cc-link-guard.shs --selftest
+
+resolve_release_tree_memory_budget_kib() {
+  if [ -n "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" ]; then
+    printf '%s\n' "$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB"
+    return 0
+  fi
+  # Callers load scripts/lib/host.shs first; without it the 6 GiB default applies.
+  _mem_mib=$(host_mem_total 2>/dev/null || true)
+  case "$_mem_mib" in
+    ''|*[!0-9]*|0)
+      printf '%s\n' "6291456"
+      return 0
+      ;;
+  esac
+  _mem_kib=$((_mem_mib * 1024))
+  # 70% of host RAM, clamped to [6 GiB, 32 GiB]
+  _budget=$(((_mem_kib * 70) / 100))
+  [ "$_budget" -lt 6291456 ] && _budget=6291456
+  [ "$_budget" -gt 33554432 ] && _budget=33554432
+  printf '%s\n' "$_budget"
+}
+
+_cc_guard_sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# write_guarded_cc_wrapper <wrapper_path> <lock_root> <link_jobs> <link_threads> <lld_mode:lld|darwin|none> <real_cc> [fixed_args...]
+write_guarded_cc_wrapper() {
+  _w_path=$1
+  _w_lock_root=$2
+  _w_link_jobs=$3
+  _w_link_threads=$4
+  _w_lld_mode=$5
+  _w_real_cc=$6
+  shift 6
+
+  case "$_w_link_jobs" in
+    ''|*[!0-9]*|0) _w_link_jobs=1 ;;
+  esac
+  case "$_w_link_threads" in
+    ''|*[!0-9]*) _w_link_threads=1 ;;
+  esac
+
+  _w_fixed=""
+  for _w_arg in "$@"; do
+    _w_fixed="$_w_fixed $(_cc_guard_sh_quote "$_w_arg")"
+  done
+
+  _w_q_real=$(_cc_guard_sh_quote "$_w_real_cc")
+  _w_q_lock=$(_cc_guard_sh_quote "$_w_lock_root")
+  _w_q_mode=$(_cc_guard_sh_quote "$_w_lld_mode")
+
+  mkdir -p "$(dirname -- "$_w_path")"
+  cat > "$_w_path" <<EOF
+#!/bin/sh
+set -eu
+_is_compile=0
+_has_threads=0
+_is_dynamiclib=0
+_has_u_worker=0
+_has_u_threads=0
+_has_u_fork=0
+_has_u_heap=0
+for _a in "\$@"; do
+  case "\$_a" in
+    -c|-E|-S|-M|-MM|-MG|-MP|-MT|-MQ|-fsyntax-only|--version|-v|-dumpversion|-dumpmachine|-###|--help|-print-*)
+      _is_compile=1
+      ;;
+    -Wl,--threads=*|-Wl,--threads|--threads=*|--threads)
+      _has_threads=1
+      ;;
+    -dynamiclib|-shared)
+      _is_dynamiclib=1
+      ;;
+    -Wl,-U,_worker_loop_entry)
+      _has_u_worker=1
+      ;;
+    -Wl,-U,_simple_note_user_threads_started)
+      _has_u_threads=1
+      ;;
+    -Wl,-U,_spl_immortal_registry_freeze_for_fork_child_v1)
+      _has_u_fork=1
+      ;;
+    -Wl,-U,_rt_heap_set_external_ptr_checker)
+      _has_u_heap=1
+      ;;
+  esac
+done
+
+if [ "\$_is_compile" -eq 1 ]; then
+  exec ${_w_q_real}${_w_fixed} "\$@"
+fi
+
+_lock_root=${_w_q_lock}
+_link_jobs=${_w_link_jobs}
+_link_threads=${_w_link_threads}
+_lld_mode=${_w_q_mode}
+mkdir -p "\$_lock_root" 2>/dev/null || true
+
+_slot_dir=""
+_waited=0
+while [ -z "\$_slot_dir" ]; do
+  _i=0
+  while [ "\$_i" -lt "\$_link_jobs" ]; do
+    _cand="\$_lock_root/slot-\${_i}.lock"
+    if mkdir "\$_cand" 2>/dev/null; then
+      printf '%s\n' "\$\$" > "\$_cand/pid.\$\$" 2>/dev/null && mv -f "\$_cand/pid.\$\$" "\$_cand/pid" 2>/dev/null || true
+      _slot_dir="\$_cand"
+      break
+    fi
+    if [ -f "\$_cand/pid" ]; then
+      _owner=\$(cat "\$_cand/pid" 2>/dev/null || true)
+      case "\$_owner" in
+        ''|*[!0-9]*) ;;
+        *)
+          if ! kill -0 "\$_owner" 2>/dev/null; then
+            _reap="\$_cand.reap.\$\$"
+            if mv "\$_cand" "\$_reap" 2>/dev/null; then
+              _reap_owner=\$(cat "\$_reap/pid" 2>/dev/null || true)
+              if [ "\$_reap_owner" = "\$_owner" ]; then
+                rm -rf "\$_reap" 2>/dev/null || true
+              else
+                mv "\$_reap" "\$_cand" 2>/dev/null || rm -rf "\$_reap" 2>/dev/null || true
+              fi
+            fi
+          fi
+          ;;
+      esac
+    fi
+    _i=\$((\$_i + 1))
+  done
+  if [ -z "\$_slot_dir" ]; then
+    sleep 1
+    _waited=\$((\$_waited + 1))
+    if [ "\$_waited" -ge 3600 ]; then
+      echo "cc-link-guard: timed out waiting 3600s for link slot under \$_lock_root" >&2
+      exit 1
+    fi
+  fi
+done
+
+_cleanup_link_slot() {
+  if [ -n "\$_slot_dir" ]; then
+    rm -rf "\$_slot_dir" 2>/dev/null || true
+  fi
+}
+trap _cleanup_link_slot EXIT HUP INT TERM
+
+_rc=0
+if [ "\$_lld_mode" = "lld" ] && [ "\$_link_threads" -gt 0 ] && [ "\$_has_threads" -eq 0 ]; then
+  ${_w_q_real}${_w_fixed} "\$@" "-Wl,--threads=\$_link_threads" || _rc=\$?
+elif [ "\$_lld_mode" = "darwin" ] && [ "\$_is_dynamiclib" -eq 1 ]; then
+  set -- "\$@"
+  [ "\$_has_u_worker" -eq 0 ] && set -- "\$@" -Wl,-U,_worker_loop_entry
+  [ "\$_has_u_threads" -eq 0 ] && set -- "\$@" -Wl,-U,_simple_note_user_threads_started
+  [ "\$_has_u_fork" -eq 0 ] && set -- "\$@" -Wl,-U,_spl_immortal_registry_freeze_for_fork_child_v1
+  [ "\$_has_u_heap" -eq 0 ] && set -- "\$@" -Wl,-U,_rt_heap_set_external_ptr_checker
+  ${_w_q_real}${_w_fixed} "\$@" || _rc=\$?
+  # Prebuilt Darwin RC compilers prior to the driver_aot_optional_packaging_v1 /
+  # shared_linking.spl fix omit the two Darwin admission receipts on --emit-shared.
+  # Backfill them from the real linked Mach-O inputs and real cc binary when missing.
+  if [ "\$_rc" -eq 0 ] && [ -n "\${SIMPLE_NATIVE_BUILD_CACHE_DIR:-}" ] && command -v python3 >/dev/null 2>&1; then
+    _cache_dir="\$SIMPLE_NATIVE_BUILD_CACHE_DIR"
+    if [ ! -f "\$_cache_dir/native_link_tool_identity.receipt" ] || [ ! -f "\$_cache_dir/native_runtime_provider_manifest.receipt" ]; then
+      python3 - "\$_cache_dir" ${_w_q_real} "\$@" <<'PY' || true
+import hashlib, os, platform, shlex, shutil, struct, sys
+
+cache_dir = sys.argv[1]
+real_cc = sys.argv[2]
+argv = sys.argv[3:]
+os.makedirs(cache_dir, exist_ok=True)
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+def atomic_write(path: str, content: str) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+# 1. native_link_tool_identity.receipt (matches publish_darwin_link_tool_identity)
+tool_rcp = os.path.join(cache_dir, "native_link_tool_identity.receipt")
+if not os.path.exists(tool_rcp):
+    resolved = shutil.which(real_cc) if not os.path.isabs(real_cc) else real_cc
+    if resolved and os.path.isfile(resolved):
+        resolved = os.path.realpath(resolved)
+        art = sha256_file(resolved)
+        beh = sha256_bytes(f"simple-darwin-link-tool-behavior-v1|artifact=64:{art}|policy=darwin-dead-strip-v1".encode())
+        ident = sha256_bytes(f"simple-darwin-link-tool-identity-v1|artifact=64:{art}|behavior=64:{beh}".encode())
+        atomic_write(tool_rcp,
+            f"simple-darwin-link-tool-identity-v1\npath={resolved}\nartifact={art}\nbehavior={beh}\nidentity={ident}\npolicy=darwin-dead-strip-v1\n")
+
+# 2. native_runtime_provider_manifest.receipt (matches darwin_runtime_provider_manifest_v1)
+manifest_rcp = os.path.join(cache_dir, "native_runtime_provider_manifest.receipt")
+if not os.path.exists(manifest_rcp):
+    arch = ""
+    raw_inputs = []
+    expanded = []
+    for a in argv:
+        if a.startswith("@") and os.path.isfile(a[1:]):
+            with open(a[1:], 'r', encoding='utf-8', errors='replace') as rf:
+                expanded.extend(shlex.split(rf.read()))
+        else:
+            expanded.append(a)
+    skip_next = False
+    for i, a in enumerate(expanded):
+        if skip_next:
+            skip_next = False
+            continue
+        if a in ("-o", "-isysroot", "-arch", "-L", "-l", "-install_name", "-compatibility_version", "-current_version", "-framework", "-F"):
+            if a == "-arch" and i + 1 < len(expanded):
+                arch = expanded[i + 1]
+            skip_next = True
+            continue
+        if a.startswith("--target="):
+            arch = a.split("=", 1)[1].split("-", 1)[0]
+            continue
+        if a.startswith("-"):
+            continue
+        if os.path.isfile(a) and a.endswith((".o", ".a", ".dylib")):
+            raw_inputs.append(a)
+    if not arch:
+        m = platform.machine().lower()
+        arch = "aarch64" if m in ("arm64", "aarch64") else ("x86_64" if m in ("x86_64", "amd64") else m)
+    elif arch == "arm64":
+        arch = "aarch64"
+    elif arch in ("amd64", "x64"):
+        arch = "x86_64"
+    if raw_inputs:
+        snap_root = os.path.join(cache_dir, "darwin_link_inputs")
+        os.makedirs(snap_root, exist_ok=True)
+        body = f"simple-darwin-runtime-provider-manifest-v1\narchitecture={arch}\n"
+        portable = f"simple-darwin-runtime-provider-content-v1|architecture={len(arch)}:{arch}"
+        idx = 0
+        for p in raw_inputs:
+            with open(p, 'rb') as f:
+                data = f.read()
+            if len(data) < 8:
+                continue
+            is_ar = data[:8] == b"!<arch>\n"
+            magic = struct.unpack(">I", data[:4])[0]
+            is_macho = magic in (0xfeedfacf, 0xfeedface, 0xcffaedfe, 0xcefaedfe, 0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca)
+            if not is_ar and not is_macho:
+                continue
+            dig = sha256_bytes(data)
+            sdir = os.path.join(snap_root, f"{dig}.d")
+            os.makedirs(sdir, exist_ok=True)
+            spath = os.path.join(sdir, os.path.basename(p))
+            if not os.path.exists(spath):
+                tmp_s = f"{spath}.tmp.{os.getpid()}"
+                with open(tmp_s, 'wb') as sf:
+                    sf.write(data)
+                os.replace(tmp_s, spath)
+            body += f"artifact={idx}|path={len(spath)}:{spath}|digest={dig}\n"
+            portable += f"|artifact={idx}|digest=64:{dig}"
+            if is_ar:
+                off = 8
+                val_idx = 0
+                while off + 60 <= len(data):
+                    msize = int(data[off + 48:off + 58].decode('ascii').strip())
+                    poff = off + 60
+                    psize = msize
+                    hdr_name = data[off:off + 16]
+                    slash_meta = hdr_name.startswith((b"/ ", b"//", b"/SYM64/"))
+                    legacy_meta = hdr_name.startswith(b"__.SYMDEF")
+                    if hdr_name.startswith(b"#1/"):
+                        nlen = int(hdr_name[3:16].decode('ascii').strip())
+                        legacy_meta = data[poff:poff + nlen].startswith(b"__.SYMDEF")
+                        poff += nlen
+                        psize -= nlen
+                    if not slash_meta and not legacy_meta and psize > 0:
+                        mdig = sha256_bytes(data[poff:poff + psize])
+                        body += f"member={idx}:{val_idx}|size={psize}|digest={mdig}\n"
+                        val_idx += 1
+                    off += 60 + msize
+                    if off % 2 != 0:
+                        off += 1
+            idx += 1
+        if idx > 0:
+            body += f"content-identity={sha256_bytes(portable.encode())}\n"
+            atomic_write(manifest_rcp, body)
+PY
+    fi
+  fi
+else
+  ${_w_q_real}${_w_fixed} "\$@" || _rc=\$?
+fi
+exit "\$_rc"
+EOF
+  chmod +x "$_w_path"
+}
+
+_cc_link_guard_selftest() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/cc-link-guard-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+
+  cat > "$_st_tmp/mock-cc" <<'MOCK'
+#!/bin/sh
+printf '%s\n' "$*" >> "${MOCK_CC_LOG:?}"
+exit 0
+MOCK
+  chmod +x "$_st_tmp/mock-cc"
+
+  # 1. LLD wrapper: compile (-c) gets NO -Wl,--threads; link gets -Wl,--threads=1 and cleans up slot lock
+  write_guarded_cc_wrapper "$_st_tmp/cc-lld" "$_st_tmp/locks" 1 1 lld "$_st_tmp/mock-cc" --target=x86_64-unknown-linux-gnu -fuse-ld=lld
+  MOCK_CC_LOG="$_st_tmp/compile.log" "$_st_tmp/cc-lld" -O2 -c foo.c -o foo.o
+  if grep -Fq -- '--threads=' "$_st_tmp/compile.log"; then
+    echo "SELFTEST FAIL: compile invocation must not append -Wl,--threads" >&2
+    exit 1
+  fi
+  MOCK_CC_LOG="$_st_tmp/link.log" "$_st_tmp/cc-lld" foo.o -o app
+  grep -Fq -- '-Wl,--threads=1' "$_st_tmp/link.log" || {
+    echo "SELFTEST FAIL: link invocation missing -Wl,--threads=1" >&2
+    exit 1
+  }
+  if [ -d "$_st_tmp/locks/slot-0.lock" ]; then
+    echo "SELFTEST FAIL: link lock dir leaked after exit" >&2
+    exit 1
+  fi
+
+  # 2. Explicit caller --threads is preserved without duplicate
+  MOCK_CC_LOG="$_st_tmp/link-explicit.log" "$_st_tmp/cc-lld" foo.o -Wl,--threads=2 -o app
+  if grep -Fq -- '-Wl,--threads=1' "$_st_tmp/link-explicit.log"; then
+    echo "SELFTEST FAIL: explicit -Wl,--threads=2 must not be overridden" >&2
+    exit 1
+  fi
+
+  # 3. Darwin wrapper: executable link gets neither --threads nor -Wl,-U;
+  #    -dynamiclib/-shared appends only the missing Darwin weak-import hook flags.
+  write_guarded_cc_wrapper "$_st_tmp/cc-darwin" "$_st_tmp/locks-mac" 1 1 darwin "$_st_tmp/mock-cc"
+  MOCK_CC_LOG="$_st_tmp/mac-link.log" "$_st_tmp/cc-darwin" foo.o -o app
+  if grep -Fq -- '--threads=' "$_st_tmp/mac-link.log"; then
+    echo "SELFTEST FAIL: darwin wrapper must not pass -Wl,--threads to Apple ld" >&2
+    exit 1
+  fi
+  if grep -Fq -- '-Wl,-U,_worker_loop_entry' "$_st_tmp/mac-link.log"; then
+    echo "SELFTEST FAIL: darwin executable link must not inject -dynamiclib -Wl,-U flags" >&2
+    exit 1
+  fi
+  MOCK_CC_LOG="$_st_tmp/mac-dylib.log" "$_st_tmp/cc-darwin" -dynamiclib foo.o -o libfoo.dylib
+  for _u in _worker_loop_entry _simple_note_user_threads_started _spl_immortal_registry_freeze_for_fork_child_v1 _rt_heap_set_external_ptr_checker; do
+    grep -Fq -- "-Wl,-U,$_u" "$_st_tmp/mac-dylib.log" || {
+      echo "SELFTEST FAIL: darwin -dynamiclib link missing -Wl,-U,$_u" >&2
+      exit 1
+    }
+  done
+  MOCK_CC_LOG="$_st_tmp/mac-dylib-partial.log" "$_st_tmp/cc-darwin" -shared -Wl,-U,_worker_loop_entry foo.o -o libfoo2.dylib
+  _u_cnt=$(grep -o -- '-Wl,-U,_worker_loop_entry' "$_st_tmp/mac-dylib-partial.log" | wc -l | tr -d ' ')
+  [ "$_u_cnt" -eq 1 ] || {
+    echo "SELFTEST FAIL: darwin -shared duplicated pre-supplied -Wl,-U,_worker_loop_entry (count=$_u_cnt)" >&2
+    exit 1
+  }
+  grep -Fq -- '-Wl,-U,_rt_heap_set_external_ptr_checker' "$_st_tmp/mac-dylib-partial.log" || {
+    echo "SELFTEST FAIL: darwin -shared omitted remaining -Wl,-U flags when one was pre-supplied" >&2
+    exit 1
+  }
+
+  # 4. Stale lock recovery
+  mkdir -p "$_st_tmp/locks-stale/slot-0.lock"
+  printf '99999999\n' > "$_st_tmp/locks-stale/slot-0.lock/pid"
+  write_guarded_cc_wrapper "$_st_tmp/cc-stale" "$_st_tmp/locks-stale" 1 1 lld "$_st_tmp/mock-cc"
+  MOCK_CC_LOG="$_st_tmp/stale.log" "$_st_tmp/cc-stale" foo.o -o app
+  grep -Fq -- '-Wl,--threads=1' "$_st_tmp/stale.log" || {
+    echo "SELFTEST FAIL: stale lock was not recovered" >&2
+    exit 1
+  }
+
+  # 5. Memory budget helper preserves explicit env and computes bounded default
+  _b_exp=$(SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=14680064 resolve_release_tree_memory_budget_kib)
+  [ "$_b_exp" = "14680064" ] || { echo "SELFTEST FAIL: explicit budget not preserved" >&2; exit 1; }
+  _b_def=$(env -u SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB sh -c '. "$2"; . "$1"; host_mem_total >/dev/null && resolve_release_tree_memory_budget_kib' _ "$0" "$(dirname "$0")/../../lib/host.shs")
+  [ "$_b_def" -ge 6291456 ] && [ "$_b_def" -le 33554432 ] || {
+    echo "SELFTEST FAIL: default budget out of range: $_b_def" >&2
+    exit 1
+  }
+
+  echo "PASS — cc-link-guard selftest (compile passthrough, link lock + -Wl,--threads=1, darwin ld safety, stale lock recovery, tree memory budget)"
+}
+
+case "${0##*/}" in
+  cc-link-guard.shs)
+    if [ "${1:-}" = "--selftest" ]; then
+      set -eu
+      _cc_link_guard_selftest
+      exit 0
+    fi
+    ;;
+esac

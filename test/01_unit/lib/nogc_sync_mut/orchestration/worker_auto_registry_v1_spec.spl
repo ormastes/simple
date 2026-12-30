@@ -1,0 +1,228 @@
+# @cover src/lib/nogc_sync_mut/orchestration/worker_auto_registry_v1.spl
+use std.spec.*
+use std.common.crypto.sha256.sha256_text
+use std.common.config_core.server_policy_types_v1.*
+use std.common.contracts.orchestration.worker_auto_registration_v1.*
+use std.nogc_sync_mut.orchestration.worker_auto_registry_v1.*
+use std.nogc_sync_mut.sosix.host.{file_remove, sosix_getpid}
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
+
+fn _policy_controller_enabled() -> ServerMachinePolicyV1:
+    var p = default_server_machine_policy_v1()
+    p.allow_inbound_controller = true
+    p.allow_worker_auto_join = true
+    p
+
+fn _caps(os_name: text = "linux", arch: text = "x86_64", slots: i64 = 2) -> WorkerCapabilitiesV1:
+    WorkerCapabilitiesV1(
+        os_name: os_name,
+        arch: arch,
+        runtime_class: "podman-rootless",
+        cpu_capacity_millis: 8000,
+        mem_capacity_mib: 32768,
+        gpu_summary: "radeon-8060s",
+        max_concurrent_launches: slots,
+        package_version: "1.0.0-rc.1",
+        package_digest: sha256_text("worker-pkg-1")
+    )
+
+fn _grant(grant_id: text, worker_id: text, fp: text, generation: i64, expires_ms: i64,
+        principals: [text]) -> WorkerEnrollmentGrantV1:
+    WorkerEnrollmentGrantV1(
+        grant_id: grant_id,
+        worker_id: worker_id,
+        expected_host_key_fp: fp,
+        controller_id: "xeon-controller",
+        controller_generation: generation,
+        issued_at_unix_ms: 1000000,
+        expires_at_unix_ms: expires_ms,
+        allowed_os: "linux",
+        allowed_arch: "x86_64",
+        allowed_runtime_class: "podman-rootless",
+        authorized_principals: principals
+    )
+
+fn _hello(worker_id: text, boot_id: text, nonce: text, fp: text,
+        grant_id: text, generation: i64) -> WorkerChannelHelloV1:
+    WorkerChannelHelloV1(
+        protocol_version: 1,
+        worker_id: worker_id,
+        boot_id: boot_id,
+        controller_id: "xeon-controller",
+        controller_generation: generation,
+        session_nonce: nonce,
+        host_key_fp: fp,
+        grant_id: grant_id,
+        capabilities: _caps()
+    )
+
+describe "worker auto-registration durable registry and agent state machine":
+    it "enforces inbound policy, one-use expiring grants, and host key binding":
+        val fp = "SHA256:WorkerHostKeyFingerprintValue0123456789abc"
+        val wrong_fp = "SHA256:DifferentHostKeyFingerprintValue012345678"
+        var reg = worker_auto_registry_new_v1("xeon-controller", 1).unwrap()
+        val g = _grant("grant-w1", "worker-b", fp, 1, 2000000, ["alice"])
+        reg = worker_auto_registry_issue_grant_v1(reg, g).unwrap()
+
+        # Denied policy blocks registration immediately.
+        val h1 = _hello("worker-b", "boot-1", "session-nonce-1001", fp, "grant-w1", 1)
+        expect(worker_auto_registry_register_channel_v1(reg, default_server_machine_policy_v1(), h1, 1500000, 1000).unwrap_err()).to_equal("server-policy-denied:inbound-controller")
+
+        val policy = _policy_controller_enabled()
+        # Unenrolled without grant fails.
+        val h_no_grant = _hello("worker-b", "boot-1", "session-nonce-1001", fp, "", 1)
+        expect(worker_auto_registry_register_channel_v1(reg, policy, h_no_grant, 1500000, 1000).unwrap_err()).to_equal("worker-enrollment-grant-required")
+        # Expired grant fails.
+        expect(worker_auto_registry_register_channel_v1(reg, policy, h1, 2000000, 1000).unwrap_err()).to_equal("worker-enrollment-grant-expired")
+        # Host key mismatch fails.
+        val h_bad_fp = _hello("worker-b", "boot-1", "session-nonce-1001", wrong_fp, "grant-w1", 1)
+        expect(worker_auto_registry_register_channel_v1(reg, policy, h_bad_fp, 1500000, 1000).unwrap_err()).to_equal("worker-host-identity-mismatch")
+
+        # Valid enrollment succeeds and consumes grant atomically.
+        val (reg2, ack) = worker_auto_registry_register_channel_v1(reg, policy, h1, 1500000, 1000).unwrap()
+        expect(ack.ok).to_equal(true)
+        expect(ack.status).to_equal("enrolled")
+        expect(reg2.grants["grant-w1"].consumed).to_equal(true)
+
+        # Grant cannot be replayed by another worker.
+        val h_replay = _hello("worker-c", "boot-x", "session-nonce-1002", fp, "grant-w1", 1)
+        expect(worker_auto_registry_register_channel_v1(reg2, policy, h_replay, 1500000, 2000).unwrap_err()).to_equal("worker-enrollment-grant-consumed")
+
+        # Enrolled worker reconnecting with mismatched fingerprint fails.
+        expect(worker_auto_registry_register_channel_v1(reg2, policy, h_bad_fp, 1600000, 3000).unwrap_err()).to_equal("worker-host-identity-mismatch")
+
+    it "tracks reconnect, reboot boot_id invalidation, monotonic liveness, and immediate link loss":
+        val fp = "SHA256:WorkerHostKeyFingerprintValue0123456789abc"
+        val policy = _policy_controller_enabled()
+        var reg = worker_auto_registry_new_v1("xeon-controller", 1).unwrap()
+        reg = worker_auto_registry_issue_grant_v1(reg, _grant("grant-b", "worker-b", fp, 1, 9000000, ["alice"])).unwrap()
+        val (r1, _) = worker_auto_registry_register_channel_v1(reg, policy, _hello("worker-b", "boot-1", "session-nonce-2001", fp, "grant-b", 1), 1500000, 10000).unwrap()
+        expect(worker_auto_registry_check_placeable_v1(r1, "worker-b", "alice", 1000, 1024, "x86_64", 10000).unwrap()).to_equal(true)
+        expect(worker_auto_registry_check_placeable_v1(r1, "worker-b", "bob", 1000, 1024, "x86_64", 10000).unwrap_err()).to_equal("worker-unauthorized")
+
+        # Heartbeat renews lease and rejects stale sequence.
+        val hb1 = WorkerHeartbeatV1(
+            worker_id: "worker-b", boot_id: "boot-1", session_nonce: "session-nonce-2001",
+            controller_generation: 1, seq: 1, active_launches: 1,
+            cpu_reserved_millis: 2000, mem_reserved_mib: 4096, free_slots: 1
+        )
+        val r2 = worker_auto_registry_record_heartbeat_v1(r1, hb1, 1515000, 25000).unwrap()
+        expect(worker_auto_registry_record_heartbeat_v1(r2, hb1, 1520000, 30000).unwrap_err()).to_equal("worker-heartbeat-seq-stale")
+        # Stale after 45000ms without heartbeat (25000 + 45001 = 70001).
+        expect(worker_auto_registry_check_placeable_v1(r2, "worker-b", "alice", 1000, 1024, "x86_64", 70000).unwrap()).to_equal(true)
+        expect(worker_auto_registry_check_placeable_v1(r2, "worker-b", "alice", 1000, 1024, "x86_64", 70001).unwrap_err()).to_equal("worker-stale")
+
+        # Stale link-loss nonce does not drop active channel; matching nonce drops immediately.
+        val r_ignored = worker_auto_registry_on_link_loss_v1(r2, "worker-b", "session-nonce-old1")
+        expect(r_ignored.workers["worker-b"].active_channel_open).to_equal(true)
+        val r_lost = worker_auto_registry_on_link_loss_v1(r2, "worker-b", "session-nonce-2001")
+        expect(worker_auto_registry_check_placeable_v1(r_lost, "worker-b", "alice", 1000, 1024, "x86_64", 26000).unwrap_err()).to_equal("worker-unreachable")
+
+        # Reboot with new boot_id refreshes same worker_id without duplicating and resets seq.
+        val (r_reboot, ack_reboot) = worker_auto_registry_register_channel_v1(r_lost, policy, _hello("worker-b", "boot-2", "session-nonce-2002", fp, "", 1), 1530000, 40000).unwrap()
+        expect(ack_reboot.status).to_equal("rejoined-new-boot")
+        expect(r_reboot.workers.len()).to_equal(1)
+        expect(r_reboot.workers["worker-b"].last_heartbeat_seq).to_equal(0)
+        # Old boot_id heartbeat is rejected.
+        val hb_old_boot = WorkerHeartbeatV1(
+            worker_id: "worker-b", boot_id: "boot-1", session_nonce: "session-nonce-2002",
+            controller_generation: 1, seq: 1, active_launches: 0,
+            cpu_reserved_millis: 0, mem_reserved_mib: 0, free_slots: 2
+        )
+        expect(worker_auto_registry_record_heartbeat_v1(r_reboot, hb_old_boot, 1535000, 45000).unwrap_err()).to_equal("worker-boot-id-mismatch")
+
+    it "classifies principal-scoped redacted roster states accurately":
+        val fp1 = "SHA256:WorkerOneKeyFingerprintValue0123456789abc"
+        val fp2 = "SHA256:WorkerTwoKeyFingerprintValue0123456789abc"
+        val fp3 = "SHA256:WorkerThreeKeyFingerprintValue0123456789a"
+        val policy = _policy_controller_enabled()
+        var reg = worker_auto_registry_new_v1("xeon-controller", 1).unwrap()
+        reg = worker_auto_registry_issue_grant_v1(reg, _grant("g1", "w-busy", fp1, 1, 9000000, ["alice"])).unwrap()
+        reg = worker_auto_registry_issue_grant_v1(reg, _grant("g2", "w-drain", fp2, 1, 9000000, ["alice"])).unwrap()
+        reg = worker_auto_registry_issue_grant_v1(reg, _grant("g3", "w-secret", fp3, 1, 9000000, ["admin"])).unwrap()
+        val (r1, _) = worker_auto_registry_register_channel_v1(reg, policy, _hello("w-busy", "b1", "session-nonce-3001", fp1, "g1", 1), 1500000, 10000).unwrap()
+        val (r2, _) = worker_auto_registry_register_channel_v1(r1, policy, _hello("w-drain", "b2", "session-nonce-3002", fp2, "g2", 1), 1500000, 10000).unwrap()
+        val (r3, _) = worker_auto_registry_register_channel_v1(r2, policy, _hello("w-secret", "b3", "session-nonce-3003", fp3, "g3", 1), 1500000, 10000).unwrap()
+        val hb_full = WorkerHeartbeatV1(
+            worker_id: "w-busy", boot_id: "b1", session_nonce: "session-nonce-3001",
+            controller_generation: 1, seq: 1, active_launches: 2,
+            cpu_reserved_millis: 4000, mem_reserved_mib: 8192, free_slots: 0
+        )
+        var r4 = worker_auto_registry_record_heartbeat_v1(r3, hb_full, 1510000, 20000).unwrap()
+        r4 = worker_auto_registry_drain_v1(r4, "w-drain", true).unwrap()
+        val roster = worker_auto_registry_list_roster_v1(r4, "alice", true, "linux", "x86_64", 64000, 128000, "podman-rootless", 20000)
+        expect(roster.entries.len()).to_equal(3)
+        expect(roster.entries[0].worker_id).to_equal("local")
+        expect(roster.entries[0].state).to_equal("Local")
+        expect(roster.entries[1].worker_id).to_equal("w-busy")
+        expect(roster.entries[1].state).to_equal("Busy")
+        expect(roster.entries[1].lease_verified).to_equal(true)
+        expect(roster.entries[2].worker_id).to_equal("w-drain")
+        expect(roster.entries[2].state).to_equal("Draining")
+        expect(roster.entries[2].lease_verified).to_equal(true)
+        # Encoded roster carries no internal address or secret fields.
+        val enc = worker_roster_reply_encode_v1(roster)
+        expect(enc.contains("w-secret")).to_equal(false)
+        expect(enc.contains("listenAddr")).to_equal(false)
+        expect(enc.contains("token")).to_equal(false)
+
+    it "persists revocations, drains, and consumed grants across restart and clears live leases":
+        val fp = "SHA256:PersistHostKeyFingerprintValue0123456789ab"
+        val policy = _policy_controller_enabled()
+        var reg = worker_auto_registry_new_v1("xeon-controller", 3).unwrap()
+        reg = worker_auto_registry_issue_grant_v1(reg, _grant("g-keep", "worker-r", fp, 3, 9000000, ["alice"])).unwrap()
+        val (r1, _) = worker_auto_registry_register_channel_v1(reg, policy, _hello("worker-r", "b-r", "session-nonce-4001", fp, "g-keep", 3), 1500000, 5000).unwrap()
+        val r2 = worker_auto_registry_revoke_v1(r1, "worker-r", "decommissioned").unwrap()
+        val path = "/tmp/skydive_worker_reg_" + sosix_getpid().to_text() + "_" + sosix_time_now_unix_micros().to_text() + ".sdn"
+        expect(worker_auto_registry_save_v1(path, r2).unwrap()).to_equal(true)
+        val loaded = worker_auto_registry_load_v1(path).unwrap()
+        val _rm = file_remove(path)
+        expect(loaded.controller_generation).to_equal(3)
+        expect(loaded.grants["g-keep"].consumed).to_equal(true)
+        expect(loaded.workers["worker-r"].revoked).to_equal(true)
+        expect(loaded.workers["worker-r"].active_channel_open).to_equal(false)
+        expect(loaded.workers["worker-r"].lease_expires_mono_ms).to_equal(0)
+        # Revoked worker cannot resurrect after controller restart.
+        expect(worker_auto_registry_register_channel_v1(loaded, policy, _hello("worker-r", "b-r2", "session-nonce-4002", fp, "", 3), 1600000, 6000).unwrap_err()).to_equal("worker-revoked")
+
+    it "fences stale controller generations on both controller and outbound worker agent":
+        val fp = "SHA256:FenceHostKeyFingerprintValue0123456789abcd"
+        val policy = _policy_controller_enabled()
+        var reg = worker_auto_registry_new_v1("xeon-controller", 2).unwrap()
+        reg = worker_auto_registry_issue_grant_v1(reg, _grant("g-f", "worker-f", fp, 2, 9000000, ["alice"])).unwrap()
+        val (r1, ack2) = worker_auto_registry_register_channel_v1(reg, policy, _hello("worker-f", "boot-f", "session-nonce-5001", fp, "g-f", 2), 1500000, 1000).unwrap()
+
+        # Worker agent rejects connect when worker-auto-join policy is off.
+        var agent = worker_agent_state_new_v1("worker-f", "boot-f", "xeon-controller", 2).unwrap()
+        expect(worker_agent_begin_connect_v1(agent, default_server_machine_policy_v1(), "session-nonce-5001", 1000).unwrap_err()).to_equal("server-policy-denied:worker-auto-join")
+        agent = worker_agent_begin_connect_v1(agent, policy, "session-nonce-5001", 1000).unwrap()
+        agent = worker_agent_accept_ack_v1(agent, ack2, 1000).unwrap()
+        expect(agent.connected).to_equal(true)
+        expect(worker_agent_heartbeat_due_v1(agent, 15999)).to_equal(false)
+        expect(worker_agent_heartbeat_due_v1(agent, 16000)).to_equal(true)
+        val (agent2, hb) = worker_agent_next_heartbeat_v1(agent, 0, 0, 0, 2, 16000).unwrap()
+        expect(hb.seq).to_equal(1)
+        expect(agent2.heartbeat_seq).to_equal(1)
+
+        # Advance controller generation (§9 cutover); old generation dropped & rejected.
+        val r_cut = worker_auto_registry_advance_generation_v1(r1)
+        expect(r_cut.controller_generation).to_equal(3)
+        expect(r_cut.workers["worker-f"].active_channel_open).to_equal(false)
+        expect(worker_auto_registry_record_heartbeat_v1(r_cut, hb, 1516000, 16000).unwrap_err()).to_equal("worker-controller-generation-mismatch")
+
+        # Worker disconnects with backoff, then rejects stale generation 1 ack.
+        val agent_disc = worker_agent_on_disconnect_v1(agent2, 17000, 20)
+        expect(agent_disc.connected).to_equal(false)
+        expect(worker_agent_begin_connect_v1(agent_disc, policy, "session-nonce-5002", 17500).unwrap_err()).to_equal("worker-reconnect-backoff-active")
+        var agent_re = worker_agent_begin_connect_v1(agent_disc, policy, "session-nonce-5002", 18000).unwrap()
+        val stale_ack = WorkerChannelAckV1(
+            ok: true, status: "reconnected", code: "",
+            worker_id: "worker-f", controller_id: "xeon-controller",
+            controller_generation: 1, session_nonce: "session-nonce-5002",
+            heartbeat_interval_ms: 15000, stale_after_ms: 45000, placement_lease_ms: 60000
+        )
+        expect(worker_agent_accept_ack_v1(agent_re, stale_ack, 18000).unwrap_err()).to_equal("worker-stale-controller-generation")
+        val (_, ack3) = worker_auto_registry_register_channel_v1(r_cut, policy, _hello("worker-f", "boot-f", "session-nonce-5002", fp, "", 3), 1520000, 18000).unwrap()
+        agent_re = worker_agent_accept_ack_v1(agent_re, ack3, 18000).unwrap()
+        expect(agent_re.min_controller_generation).to_equal(3)
+        expect(agent_re.connected).to_equal(true)

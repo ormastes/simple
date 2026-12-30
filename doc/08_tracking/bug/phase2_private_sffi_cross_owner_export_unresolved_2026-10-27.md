@@ -1,7 +1,7 @@
 # Phase 2: private SFFI helper imports reach the linker undeclared
 
 Canonical ID: `phase2_private_sffi_cross_owner_export_unresolved_2026-10-27`.
-Status: fix-implemented-verification-pending. Resolution (owner decision 7: cross-module private access is an error): the proper path is public owner facades (driver_parse_*_v1) with explicit imports, now the permanent design, not a workaround; private-inline wildcard export is intentionally unsupported. Compile retry pending.
+Status: OPEN (2026-12-24: the fault is reproduced on a rebuilt affected seed; the current seed refuses the call instead of building it, and the import rule for `_` names waits for the user, see the last section). The consumers use public owner facades (driver_parse_*_v1) with explicit imports, and that design stays.
 Severity: build-blocking. DB reconciliation pending: no admitted full CLI is
 available to update the authoritative bug DB in this lane.
 
@@ -60,4 +60,51 @@ evidence; a successful public-facade build does not prove the language bug fixed
 Evidence (2026-11-09): test/01_unit/compiler/driver/source_parse_public_boundary_spec.spl pins the decision (public driver_parse_*_v1 facades exist; selected/streaming/retained consumers use explicit imports, no wildcard import, no consumer SFFI aliases). Run from a worktree of this head (CWD=worktree): GREEN outcome=OK executed=1 passed=1; RED with `pub` removed from driver_parse_exit_v1: outcome=ERROR failed=1. Compile retry of the Phase 2 command still pending (hence verification-pending).
 
 ## Status 2026-11-25 — stale `@workaround` tags removed (permanent public facade retained)
-- Per owner decision 7, the public `driver_parse_*_v1` facades and explicit imports in `driver_source_parse_{support,retained,selected,streaming}.spl` are permanent architecture (pinned by `source_parse_public_boundary_spec.spl`, 1/1 PASS). Replaced the 4 stale `@workaround` comments with normal design comments.
+- The public `driver_parse_*_v1` facades and explicit imports in `driver_source_parse_{support,retained,selected,streaming}.spl` are permanent architecture (pinned by `source_parse_public_boundary_spec.spl`, 1/1 PASS). Replaced the 4 stale `@workaround` comments with normal design comments.
+
+## 2026-12-23: the original form on an admitted Stage 2
+
+`test/fixtures/repro/vpclean_l2/private_original/` has the original form: private `@always_inline` helpers whose names
+start with `_sffi_`, an explicit `export` of them, and a consumer in the same directory with `use owner.*`. It was copied
+out of `test/`, because an importer below `test/` is exempt from the private import rule.
+
+Compiler: admitted Stage 2, sha256 `12300caf1aed`, source `eefba6a212f`.
+
+| Command | Result |
+|---|---|
+| `native-build --entry-closure --backend llvm` | exit 0, program prints PASS |
+| `compile --format=native --backend=cranelift` | exit 0, program prints PASS |
+| the same `compile` with `SIMPLE_STRICT_PRIVATE_IMPORTS=1` | exit 0, program prints PASS |
+
+No log has an undeclared global. The fixture has two of the seven helpers, calls the externs directly, and was never seen
+failing on an affected producer. The row stays held until a regression spec builds this form, and a run on an affected
+producer fails or the owner accepts the passing run alone.
+
+This record cited an "owner decision 7" for the rule that cross-module private access is an error. No owner document with
+that decision was found, so the citation is removed here. Four comments in `driver_source_parse_*.spl` still have it.
+
+## 2026-12-24: reproduced
+
+A Rust seed was built from the affected source `bd7ce676d81`. The one-owner fixture is green on it, so that fixture never had the fault.
+What was missing is a second module in the program with a private helper of the same name. Each of the seven helpers above has two to five
+definitions in the affected source. `use owner.*` skips names that start with `_`; the seed then finds such a name only while it is unique
+in the whole program.
+
+`test/fixtures/repro/vpclean_l3/private_two_owners` has that form:
+
+| Compiler | Result |
+|---|---|
+| affected seed (`bd7ce676d81`) | the original error: `_sffi_env_get` "reached the linker undeclared because HIR lowering resolved it to nothing" |
+| seed of release `4741e5d4982` | refused at compile time: "ambiguous private call `_sffi_env_get` in `main` must be imported explicitly" |
+| admitted Stage 2 S2C | builds, right value |
+
+`test/01_unit/compiler/driver/private_inline_wildcard_native_spec.spl` has both forms: red on the affected seed, green on the other two.
+It accepts the right value or the refusal.
+
+Open question to the user: may `use owner.*` reach a private function whose name starts with `_` when the owner lists it in `export`?
+Then the seed must build this form. Or is the refusal the rule? Then this record can close on the spec. It is part of the open question
+in `compiler_interpreter_integration_real_gaps_found_2026-09-06.md`: "The `_` rule cannot be enforced before an owner decides on it: 656
+imports in 392 files break it."
+
+A silent fault close to this one: `seed_native_private_helper_of_other_module_called_2026-12-24`.
+Results: `doc/08_tracking/evidence/vpclean_l3g_2026-12-24.md`.

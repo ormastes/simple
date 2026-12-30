@@ -1,0 +1,60 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/match_desugaring.spl
+# Bug: hir_match_if_chain_bare_none_arm_takes_present_2026-12-24
+"""
+A match with a text, bool, float or char literal arm and no `Some` arm is
+lowered to an if-chain. Where the scrutinee has no declared option type, its
+bare `None` arm arrives there as a binding named None, which took every value:
+a present value answered the None arm. Every expected line is the answer of the
+Rust seed interpreter for the same program.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn nlc_run(src: text) -> text:
+    val module = parse_full_frontend(src, "nlc_main.spl", "nlc_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("nlc_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+fn nlc_pop(decl: text, arms: text) -> text:
+    nlc_run("fn main() -> text:\n    var xs: " + decl + "\n    match xs.pop():\n" + arms)
+
+# pick over an untyped parameter: the scrutinee holds a bare value or nothing.
+fn nlc_pick(arg: text, arms: text) -> text:
+    nlc_run("fn pick(p) -> text:\n    match p:\n" + arms + "fn main() -> text:\n    pick(" + arg + ")\n")
+
+describe "match lowered to an if-chain: a bare None arm":
+    it "does not take a present value, in either arm order":
+        val last = "        case \"b\": \"bee\"\n        case None: \"none\"\n        case _: \"other\"\n"
+        val first = "        case None: \"none\"\n        case \"b\": \"bee\"\n        case _: \"other\"\n"
+        for arms in [last, first]:
+            expect(nlc_pick("\"b\"", arms)).to_equal("str:bee")
+            expect(nlc_pick("\"a\"", arms)).to_equal("str:other")
+            expect(nlc_pick("\"\"", arms)).to_equal("str:other")
+            expect(nlc_pick("None", arms)).to_equal("str:none")
+            expect(nlc_pop("[text] = [\"b\", \"a\"]", arms)).to_equal("str:other")
+            expect(nlc_pop("[text] = []", arms)).to_equal("str:none")
+            expect(nlc_pop("[text?] = [Some(\"b\"), Some(\"a\")]", arms)).to_equal("str:other")
+            expect(nlc_pop("[text?] = [Some(\"a\"), None]", arms)).to_equal("str:none")
+    it "with a bool literal arm keeps a present false":
+        val arms = "        case None: \"none\"\n        case true: \"yes\"\n        case _: \"other\"\n"
+        expect(nlc_pick("false", arms)).to_equal("str:other")
+        expect(nlc_pick("true", arms)).to_equal("str:yes")
+        expect(nlc_pick("None", arms)).to_equal("str:none")
+    it "inside a tuple pattern":
+        val arms = "        case (None, \"b\"): \"none_b\"\n        case (_, \"b\"): \"any_b\"\n        case _: \"other\"\n"
+        expect(nlc_pick("(1, \"b\")", arms)).to_equal("str:any_b")
+        expect(nlc_pick("(None, \"b\")", arms)).to_equal("str:none_b")
+    it "an ordinary binding arm still takes every value":
+        expect(nlc_pop("[text] = [\"a\"]", "        case \"b\": \"bee\"\n        case other: \"else\"\n")).to_equal("str:else")

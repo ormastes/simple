@@ -1,0 +1,151 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/10.frontend/core/interpreter/eval.spl
+# @req REQ-SSPEC-UNIT
+"""Repro spec for `unit_cast_between_different_underlying_types_accepted_2026-12-25`.
+
+Decision 48 point 3:
+- A cast between two units is allowed ONLY when both have the exact same underlying type.
+- `v as T` for a unit/newtype `T` is allowed ONLY for a value of the exact underlying type of `T`
+  (matching integer bit-width and signedness, float width, and non-scalar struct/array/tuple/enum types).
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_to_text}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+
+val BASE_UNITS: text = r"""
+unit Dist: i64
+unit Len: i64
+unit Rat: f64
+unit Small: i32
+unit Big: u64
+unit Gain: f32
+struct Point:
+    x: i64
+struct Other:
+    y: i64
+enum Color:
+    Red
+    Blue
+enum Shape:
+    Circle
+newtype WrapPoint = Point
+newtype WrapOther = Other
+newtype WrapList = [i64]
+newtype WrapPair = (i64, text)
+newtype WrapColor = Color
+"""
+
+fn hir_interp(source: text) -> text:
+    val module = parse_full_frontend(source, "unit_cast_repro.spl", "unit_cast_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_cast_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "{n}"
+        case Ok(_): "other"
+        case Err(e): "ERR:" + e.message
+
+fn core_interp(source: text) -> text:
+    val result = core_interpret(source + "\n", "unit_cast_repro_core.spl")
+    val err = eval_get_error()
+    if err != "": "ERR:" + err else: val_to_text(result)
+
+fn mir_refusal(source: text) -> text:
+    val module = parse_full_frontend(source, "unit_cast_repro_mir.spl", "unit_cast_repro_mir", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("unit_cast_repro_mir.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val _mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        if error.fatal:
+            return error.message
+    ""
+
+describe "unit cast underlying type enforcement (repro)":
+    it "refuses casting between units with different underlying types in all lanes":
+        val prog = BASE_UNITS + "\nfn main() -> i64:\n    val r = (4 as Dist) as Rat\n    0\n"
+        expect(hir_interp(prog)).to_contain("ERR:cannot cast unit `Dist` to unit `Rat`: underlying types differ")
+        expect(mir_refusal(prog)).to_contain("underlying types differ")
+        expect(core_interp("unit Dist: i64\nunit Rat: f64\n(4 as Dist) as Rat")).to_contain("ERR:cannot cast unit `Dist` to unit `Rat`: underlying types differ")
+
+    it "refuses 2.5 as Dist and 4 as Rat in all lanes":
+        val f2i = BASE_UNITS + "\nfn main() -> i64:\n    val d = 2.5 as Dist\n    d as i64\n"
+        val i2f = BASE_UNITS + "\nfn main() -> i64:\n    val r = 4 as Rat\n    0\n"
+        expect(hir_interp(f2i)).to_contain("ERR:")
+        expect(mir_refusal(f2i)).to_contain("does not match underlying type")
+        expect(core_interp("unit Dist: i64\n2.5 as Dist")).to_contain("ERR:")
+        expect(hir_interp(i2f)).to_contain("ERR:")
+        expect(mir_refusal(i2f)).to_contain("does not match underlying type")
+        expect(core_interp("unit Rat: f64\n4 as Rat")).to_contain("ERR:")
+
+    it "refuses integer width and signedness mismatches into a unit (open limit a)":
+        val i32_to_i64 = BASE_UNITS + "\nfn conv(n: i32) -> i64:\n    val d = n as Dist\n    d as i64\n\nfn main() -> i64:\n    conv(4)\n"
+        val u64_to_i64 = BASE_UNITS + "\nfn conv(n: u64) -> i64:\n    val d = n as Dist\n    d as i64\n\nfn main() -> i64:\n    conv(4)\n"
+        val unit_i32_to_i64 = BASE_UNITS + "\nfn conv(s: Small) -> i64:\n    val d = s as Dist\n    d as i64\n\nfn main() -> i64:\n    conv(4 as Small)\n"
+        val f32_to_f64 = BASE_UNITS + "\nfn conv(f: f32) -> i64:\n    val r = f as Rat\n    0\n\nfn main() -> i64:\n    conv(2.5)\n"
+        expect(hir_interp(i32_to_i64)).to_contain("ERR:")
+        expect(mir_refusal(i32_to_i64)).to_contain("does not match underlying type")
+        expect(core_interp("unit Dist: i64\nval n: i32 = 4\nn as Dist")).to_contain("ERR:")
+        expect(hir_interp(u64_to_i64)).to_contain("ERR:")
+        expect(mir_refusal(u64_to_i64)).to_contain("does not match underlying type")
+        expect(core_interp("unit Dist: i64\nval n: u64 = 4\nn as Dist")).to_contain("ERR:")
+        expect(hir_interp(unit_i32_to_i64)).to_contain("ERR:cannot cast unit `Small` to unit `Dist`: underlying types differ")
+        expect(mir_refusal(unit_i32_to_i64)).to_contain("underlying types differ")
+        expect(core_interp("unit Small: i32\nunit Dist: i64\n(4 as Small) as Dist")).to_contain("ERR:cannot cast unit `Small` to unit `Dist`: underlying types differ")
+        expect(hir_interp(f32_to_f64)).to_contain("ERR:")
+        expect(mir_refusal(f32_to_f64)).to_contain("does not match underlying type")
+
+    it "compares non-scalar underlying types (struct, array, tuple, enum) (open limit b)":
+        val ok_struct = BASE_UNITS + "\nfn main() -> text:\n    val w = Point(x: 9) as WrapPoint\n    \"\{w.value.x\}\"\n"
+        val bad_struct = BASE_UNITS + "\nfn main() -> i64:\n    val w = Other(y: 9) as WrapPoint\n    0\n"
+        val bad_unit_struct = BASE_UNITS + "\nfn main() -> i64:\n    val w = (Point(x: 9) as WrapPoint) as WrapOther\n    0\n"
+        val ok_array = BASE_UNITS + "\nfn main() -> text:\n    val xs: [i64] = [3, 4]\n    val w = xs as WrapList\n    \"\{w.value[1]\}\"\n"
+        val bad_array = BASE_UNITS + "\nfn main() -> i64:\n    val ys: [text] = [\"a\"]\n    val w = ys as WrapList\n    0\n"
+        val ok_tuple = BASE_UNITS + "\nfn main() -> text:\n    val p: (i64, text) = (7, \"ok\")\n    val w = p as WrapPair\n    \"\{w.value.0\}:\{w.value.1\}\"\n"
+        val bad_tuple = BASE_UNITS + "\nfn main() -> i64:\n    val p: (i64, i64) = (7, 8)\n    val w = p as WrapPair\n    0\n"
+        val ok_enum = BASE_UNITS + "\nfn main() -> text:\n    val w = Color.Red as WrapColor\n    match w.value:\n        case Color.Red: \"red\"\n        case Color.Blue: \"blue\"\n"
+        val bad_enum = BASE_UNITS + "\nfn main() -> i64:\n    val w = Shape.Circle as WrapColor\n    0\n"
+
+        expect(hir_interp(ok_struct)).to_equal("9")
+        expect(hir_interp(bad_struct)).to_contain("ERR:")
+        expect(hir_interp(bad_unit_struct)).to_contain("ERR:cannot cast unit `WrapPoint` to unit `WrapOther`: underlying types differ")
+        expect(mir_refusal(bad_struct)).to_contain("does not match underlying type")
+        expect(mir_refusal(bad_unit_struct)).to_contain("underlying types differ")
+        expect(core_interp("struct Point:\n    x: i64\nstruct Other:\n    y: i64\nnewtype WrapPoint = Point\n(Other(y: 1) as WrapPoint)")).to_contain("ERR:")
+
+        expect(hir_interp(ok_array)).to_equal("4")
+        expect(hir_interp(bad_array)).to_contain("ERR:")
+        expect(mir_refusal(bad_array)).to_contain("does not match underlying type")
+        expect(core_interp("newtype WrapList = [i64]\nval ys: [text] = [\"a\"]\nys as WrapList")).to_contain("ERR:")
+
+        expect(hir_interp(ok_tuple)).to_equal("7:ok")
+        expect(hir_interp(bad_tuple)).to_contain("ERR:")
+        expect(mir_refusal(bad_tuple)).to_contain("does not match underlying type")
+        expect(core_interp("newtype WrapPair = (i64, text)\n(7, 8) as WrapPair")).to_contain("ERR:")
+
+        expect(hir_interp(ok_enum)).to_equal("red")
+        expect(hir_interp(bad_enum)).to_contain("ERR:")
+        expect(mir_refusal(bad_enum)).to_contain("does not match underlying type")
+
+    if host_os() != "linux":
+        skip("confirms native build rejects mismatched unit casts and runs matching casts", "the link line uses Linux linker flags")
+    else:
+        it "confirms native build rejects mismatched unit casts and runs matching casts":
+            val bad_native = BASE_UNITS + "\nfn main() -> i64:\n    val r = (4 as Dist) as Rat\n    0\n"
+            expect(native_program_build(bad_native, "unit_cast_bad_native")).to_contain("mir:")
+            val ok_native = BASE_UNITS + "\nfn main() -> i64:\n    val l = (4 as Dist) as Len\n    val w = Point(x: 9) as WrapPoint\n    print \"\{l as i64\} \{w.value.x\}\"\n    0\n"
+            expect(native_program_output(ok_native, "unit_cast_ok_native")).to_equal("4 9\n")

@@ -1,0 +1,372 @@
+# BuildRunner Local Scheduler Client & Early-Bootstrap CLI (v1)
+#
+# Provides typed client RPC wrappers over std.daemon_sdk and CLI subcommands:
+#   buildrunner scheduler-daemon [--dir DIR] [--managed-mem-mib N] [--max-jobs N] [--idle-exit-ms N]
+#   buildrunner scheduler-status [--dir DIR]
+#   buildrunner scheduler-grant  [--dir DIR] --session ID --action ID [--class C] [--cpu-slots N] [--est-ram-mib N] [--wait-ms N]
+#   buildrunner scheduler-release [--dir DIR] --generation N --grant-id ID [--exit-code N] [--termination CAUSE] [--peak-ram-mib N] [--duration-ms N]
+#   buildrunner scheduler-stop   [--dir DIR]
+
+use std.daemon_sdk.types.{DaemonRequest, DaemonResponse, daemon_request_new}
+use std.daemon_sdk.client.{daemon_submit_and_wait, daemon_stop}
+use std.io_runtime.{env_get, getpid, thread_sleep, time_now_unix_micros}
+use app.buildrunner.local_scheduler_types_v1.{
+    SCHED_PROTOCOL_VERSION_V1,
+    SCHED_REQ_PING, SCHED_REQ_REGISTER_SESSION, SCHED_REQ_SUBMIT_ACTION,
+    SCHED_REQ_ACK_LAUNCH, SCHED_REQ_HEARTBEAT, SCHED_REQ_COMPLETE_ACTION,
+    SCHED_REQ_CANCEL_SESSION, SCHED_REQ_QUERY_STATUS, SCHED_REQ_CLOSE_SESSION,
+    ACTION_CLASS_BOOTSTRAP_COARSE,
+    ADMIT_GRANTED, ADMIT_QUEUED,
+    SchedulerActionSpecV1, SchedulerSessionV1,
+    scheduler_config_default_v1
+}
+use app.buildrunner.local_scheduler_daemon_v1.{
+    local_scheduler_daemon_config_v1, local_scheduler_daemon_run_v1
+}
+use app.buildrunner.local_scheduler_probe_v1.{
+    scheduler_probe_host_capacity_v1, scheduler_provider_qualified_default_v1
+}
+use app.buildrunner.local_scheduler_ipc_v1.{
+    local_scheduler_ipc_roundtrip_v1
+}
+
+fn _client_rpc_v1(scheduler_dir: text, req: DaemonRequest, timeout_ms: i64) -> DaemonResponse:
+    val unix_resp = local_scheduler_ipc_roundtrip_v1(scheduler_dir, req, timeout_ms)
+    if unix_resp.is_some():
+        return unix_resp.unwrap()
+    daemon_submit_and_wait(req, local_scheduler_daemon_config_v1(scheduler_dir), timeout_ms)
+
+pub fn local_scheduler_default_dir_v1() -> text:
+    val explicit = env_get("SIMPLE_LOCAL_SCHEDULER_DIR") ?? ""
+    if explicit.trim() != "":
+        return explicit.trim()
+    val xdg = env_get("XDG_RUNTIME_DIR") ?? ""
+    if xdg.trim() != "":
+        return xdg.trim() + "/simple/local_scheduler"
+    val cache = env_get("XDG_CACHE_HOME") ?? ""
+    if cache.trim() != "":
+        return cache.trim() + "/simple/local_scheduler"
+    val home = env_get("HOME") ?? (env_get("USERPROFILE") ?? "")
+    if home.trim() != "":
+        return home.trim() + "/.cache/simple/local_scheduler"
+    "/tmp/simple_local_scheduler"
+
+@allow(primitive_api) # reason: IPC timeout in milliseconds
+pub fn local_scheduler_client_ping_v1(scheduler_dir: text, timeout_ms: i64 = 2000) -> DaemonResponse:
+    var req = daemon_request_new(SCHED_REQ_PING)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    _client_rpc_v1(scheduler_dir, req, timeout_ms)
+
+@allow(primitive_api) # reason: IPC timeout in milliseconds
+pub fn local_scheduler_client_register_v1(scheduler_dir: text,
+        session: SchedulerSessionV1, timeout_ms: i64 = 5000) -> DaemonResponse:
+    var req = daemon_request_new(SCHED_REQ_REGISTER_SESSION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("session_id", session.session_id)
+    req.set_field("client_pid", "{session.client_pid}")
+    req.set_field("worktree_root", session.worktree_root)
+    req.set_field("output_root", session.output_root)
+    req.set_field("producer_id", session.producer_id)
+    req.set_field("weight_x100", "{session.weight_x100}")
+    req.set_field("threads_cap", "{session.threads_cap}")
+    _client_rpc_v1(scheduler_dir, req, timeout_ms)
+
+@allow(primitive_api) # reason: IPC timeout in milliseconds
+pub fn local_scheduler_client_submit_v1(scheduler_dir: text,
+        action: SchedulerActionSpecV1, timeout_ms: i64 = 5000) -> DaemonResponse:
+    var req = daemon_request_new(SCHED_REQ_SUBMIT_ACTION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("session_id", action.session_id)
+    req.set_field("action_id", action.action_id)
+    req.set_field("idempotency_key", action.idempotency_key)
+    req.set_field("action_class", action.action_class)
+    req.set_field("min_cpu_slots", "{action.min_cpu_slots}")
+    req.set_field("max_cpu_slots", "{action.max_cpu_slots}")
+    req.set_field("est_ram_kib", "{action.est_ram_kib}")
+    req.set_field("expected_duration_ms", "{action.expected_duration_ms}")
+    req.set_field("has_duration_evidence", if action.has_duration_evidence: "true" else: "false")
+    req.set_field("link_slots", "{action.link_slots}")
+    req.set_field("priority", "{action.priority}")
+    req.set_field("output_lock_key", action.output_lock_key)
+    req.set_field("parent_grant_id", action.parent_grant_id)
+    req.set_field("replayable", if action.replayable: "true" else: "false")
+    req.set_field("has_estimate", if action.has_estimate: "true" else: "false")
+    req.set_field("producer_id", action.producer_id)
+    req.set_field("backend", action.backend)
+    req.set_field("target", action.target)
+    req.set_field("profile", action.profile)
+    req.set_field("size_bucket", action.size_bucket)
+    req.set_field("lower_memory_hint", action.lower_memory_hint)
+    _client_rpc_v1(scheduler_dir, req, timeout_ms)
+
+@allow(primitive_api) # reason: wait timeout in milliseconds
+pub fn local_scheduler_client_wait_grant_v1(scheduler_dir: text,
+        action: SchedulerActionSpecV1, wait_timeout_ms: i64 = 30000) -> DaemonResponse:
+    val start_ms = time_now_unix_micros() / 1000
+    val deadline_ms = start_ms + (if wait_timeout_ms > 0: wait_timeout_ms else: 0)
+    var last = local_scheduler_client_submit_v1(scheduler_dir, action, 5000)
+    while last.request_id != "" and last.get_field("outcome") == ADMIT_QUEUED:
+        val now_ms = time_now_unix_micros() / 1000
+        if now_ms >= deadline_ms:
+            break
+        thread_sleep(100)
+        last = local_scheduler_client_submit_v1(scheduler_dir, action, 5000)
+    last
+
+@allow(primitive_api) # reason: IPC timeout in milliseconds
+pub fn local_scheduler_client_ack_launch_v1(scheduler_dir: text,
+        grant_id: text, scope_id: text, timeout_ms: i64 = 5000) -> DaemonResponse:
+    var req = daemon_request_new(SCHED_REQ_ACK_LAUNCH)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("grant_id", grant_id)
+    req.set_field("scope_id", scope_id)
+    _client_rpc_v1(scheduler_dir, req, timeout_ms)
+
+@allow(primitive_api) # reason: KiB RAM telemetry and CPU lending count
+pub fn local_scheduler_client_heartbeat_v1(scheduler_dir: text,
+        grant_id: text, current_ram_kib: i64, peak_ram_kib: i64,
+        lending_parent_cpu: i64 = 0, timeout_ms: i64 = 5000) -> DaemonResponse:
+    var req = daemon_request_new(SCHED_REQ_HEARTBEAT)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("grant_id", grant_id)
+    req.set_field("current_ram_kib", "{current_ram_kib}")
+    req.set_field("peak_ram_kib", "{peak_ram_kib}")
+    req.set_field("lending_parent_cpu", "{lending_parent_cpu}")
+    _client_rpc_v1(scheduler_dir, req, timeout_ms)
+
+@allow(primitive_api) # reason: generation, exit code, KiB peak, duration ms receipt
+pub fn local_scheduler_client_complete_v1(scheduler_dir: text, generation: i64,
+        grant_id: text, exit_code: i64, termination_cause: text,
+        peak_ram_kib: i64, duration_ms: i64, timeout_ms: i64 = 5000) -> DaemonResponse:
+    var req = daemon_request_new(SCHED_REQ_COMPLETE_ACTION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("daemon_generation", "{generation}")
+    req.set_field("grant_id", grant_id)
+    req.set_field("exit_code", "{exit_code}")
+    req.set_field("termination_cause", termination_cause)
+    req.set_field("peak_ram_kib", "{peak_ram_kib}")
+    req.set_field("duration_ms", "{duration_ms}")
+    _client_rpc_v1(scheduler_dir, req, timeout_ms)
+
+@allow(primitive_api) # reason: IPC timeout in milliseconds
+pub fn local_scheduler_client_cancel_session_v1(scheduler_dir: text,
+        session_id: text, timeout_ms: i64 = 5000) -> DaemonResponse:
+    var req = daemon_request_new(SCHED_REQ_CANCEL_SESSION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("session_id", session_id)
+    _client_rpc_v1(scheduler_dir, req, timeout_ms)
+
+@allow(primitive_api) # reason: IPC timeout in milliseconds
+pub fn local_scheduler_client_status_v1(scheduler_dir: text, timeout_ms: i64 = 5000) -> DaemonResponse:
+    var req = daemon_request_new(SCHED_REQ_QUERY_STATUS)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    _client_rpc_v1(scheduler_dir, req, timeout_ms)
+
+@allow(primitive_api) # reason: IPC timeout in milliseconds
+pub fn local_scheduler_client_close_session_v1(scheduler_dir: text,
+        session_id: text, timeout_ms: i64 = 5000) -> DaemonResponse:
+    var req = daemon_request_new(SCHED_REQ_CLOSE_SESSION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("session_id", session_id)
+    _client_rpc_v1(scheduler_dir, req, timeout_ms)
+
+fn _cli_opt_v1(args: [text], name: text, default_val: text) -> text:
+    var i: i64 = 1
+    while i + 1 < args.len():
+        if args[i] == name:
+            return args[i + 1]
+        i = i + 1
+    default_val
+
+fn _print_response_sdn_v1(resp: DaemonResponse):
+    val keys = resp.fields.keys()
+    for k in keys:
+        val v = resp.fields[k] ?? ""
+        print "{k}: \"{v}\""
+
+# Early-bootstrap and operator CLI dispatch for scheduler-* subcommands.
+@allow(primitive_api) # reason: CLI entrypoint returning process exit status code
+pub fn local_scheduler_cli_dispatch_v1(args: [text]) -> i64:
+    if args.len() == 0:
+        return 2
+    val cmd = args[0]
+    val dir = _cli_opt_v1(args, "--dir", local_scheduler_default_dir_v1())
+    if cmd == "scheduler-daemon":
+        var cfg = scheduler_config_default_v1()
+        val mg_mib = _cli_opt_v1(args, "--managed-mem-mib", "0").to_int() ?? 0
+        if mg_mib > 0:
+            cfg.managed_mem_limit_kib = mg_mib * 1024
+        val max_jobs = _cli_opt_v1(args, "--max-jobs", "0").to_int() ?? 0
+        if max_jobs > 0:
+            cfg.configured_max_jobs = max_jobs
+        val idle_ms = _cli_opt_v1(args, "--idle-exit-ms", "0").to_int() ?? 0
+        val poll_ms = _cli_opt_v1(args, "--poll-ms", "100").to_int() ?? 100
+        return local_scheduler_daemon_run_v1(dir, cfg, poll_ms, idle_ms, 0)
+    if cmd == "scheduler-status":
+        val resp = local_scheduler_client_status_v1(dir, 5000)
+        if resp.request_id == "":
+            print "status: \"unreachable\""
+            return 2
+        _print_response_sdn_v1(resp)
+        return if resp.status == 0: 0 else: 2
+    if cmd == "scheduler-stop":
+        val ok = daemon_stop(local_scheduler_daemon_config_v1(dir))
+        print "stopped: {ok}"
+        return if ok: 0 else: 2
+    if cmd == "scheduler-grant":
+        val sid = _cli_opt_v1(args, "--session", "")
+        val aid = _cli_opt_v1(args, "--action", "")
+        if sid == "" or aid == "":
+            print "error: \"scheduler-grant requires --session and --action\""
+            return 2
+        val cls = _cli_opt_v1(args, "--class", ACTION_CLASS_BOOTSTRAP_COARSE)
+        val cpu_slots = _cli_opt_v1(args, "--cpu-slots", "1").to_int() ?? 1
+        val est_mib = _cli_opt_v1(args, "--est-ram-mib", "0").to_int() ?? 0
+        val wait_ms = _cli_opt_v1(args, "--wait-ms", "30000").to_int() ?? 30000
+        val idem = _cli_opt_v1(args, "--idempotency-key", "{sid}:{aid}")
+        val parent = _cli_opt_v1(args, "--parent-grant-id", "")
+        val lock_key = _cli_opt_v1(args, "--output-lock-key", "")
+        val sess = SchedulerSessionV1(
+            session_id: sid, client_pid: getpid(),
+            worktree_root: "", output_root: lock_key,
+            producer_id: "bootstrap", weight_x100: 100,
+            threads_cap: 0, registered_at_ms: 0, closed: false
+        )
+        val _reg = local_scheduler_client_register_v1(dir, sess, 5000)
+        val act = SchedulerActionSpecV1(
+            action_id: aid, session_id: sid, idempotency_key: idem,
+            action_class: cls, min_cpu_slots: 1, max_cpu_slots: cpu_slots,
+            est_ram_kib: est_mib * 1024, expected_duration_ms: 0,
+            has_duration_evidence: false, link_slots: 0, priority: 0,
+            output_lock_key: lock_key, parent_grant_id: parent,
+            replayable: true, has_estimate: est_mib > 0,
+            producer_id: "bootstrap", backend: "default", target: "host",
+            profile: "default", size_bucket: "std",
+            lower_memory_hint: "", submitted_at_ms: 0
+        )
+        val resp = local_scheduler_client_wait_grant_v1(dir, act, wait_ms)
+        if resp.request_id == "":
+            print "outcome: \"unreachable\""
+            return 2
+        _print_response_sdn_v1(resp)
+        return if resp.get_field("outcome") == ADMIT_GRANTED: 0 else: 1
+    if cmd == "scheduler-release":
+        val gen = _cli_opt_v1(args, "--generation", "0").to_int() ?? 0
+        val gid = _cli_opt_v1(args, "--grant-id", "")
+        if gid == "" or gen <= 0:
+            print "error: \"scheduler-release requires --generation and --grant-id\""
+            return 2
+        val exit_code = _cli_opt_v1(args, "--exit-code", "0").to_int() ?? 0
+        val cause = _cli_opt_v1(args, "--termination", "exited")
+        val peak_mib = _cli_opt_v1(args, "--peak-ram-mib", "0").to_int() ?? 0
+        val dur_ms = _cli_opt_v1(args, "--duration-ms", "0").to_int() ?? 0
+        val resp = local_scheduler_client_complete_v1(dir, gen, gid, exit_code, cause, peak_mib * 1024, dur_ms, 5000)
+        if resp.request_id == "":
+            print "ok: \"false\""
+            return 2
+        _print_response_sdn_v1(resp)
+        return if resp.status == 0: 0 else: 1
+    if cmd == "scheduler-bench":
+        val iters_raw = _cli_opt_v1(args, "--iterations", "50").to_int() ?? 50
+        val iters = if iters_raw > 0: iters_raw else: 50
+        val sid = "bench-{getpid()}"
+        var ping_probe = daemon_request_new(SCHED_REQ_PING)
+        ping_probe.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+        val transport = if local_scheduler_ipc_roundtrip_v1(dir, ping_probe, 500).is_some(): "loopback_tcp" else: "file_spool"
+        val sess = SchedulerSessionV1(
+            session_id: sid, client_pid: getpid(),
+            worktree_root: "", output_root: "",
+            producer_id: "bench", weight_x100: 100,
+            threads_cap: 0, registered_at_ms: 0, closed: false
+        )
+        val reg = local_scheduler_client_register_v1(dir, sess, 5000)
+        if reg.request_id == "" or reg.status != 0:
+            print "error: \"scheduler unreachable\""
+            return 2
+        var samples: [i64] = []
+        for i in 0..iters:
+            val act = SchedulerActionSpecV1(
+                action_id: "b-{i}", session_id: sid, idempotency_key: "{sid}:b-{i}",
+                action_class: ACTION_CLASS_BOOTSTRAP_COARSE, min_cpu_slots: 1, max_cpu_slots: 1,
+                est_ram_kib: 64 * 1024, expected_duration_ms: 0,
+                has_duration_evidence: false, link_slots: 0, priority: 0,
+                output_lock_key: "", parent_grant_id: "",
+                replayable: true, has_estimate: true,
+                producer_id: "bench", backend: "default", target: "host",
+                profile: "default", size_bucket: "std",
+                lower_memory_hint: "", submitted_at_ms: 0
+            )
+            val t0 = time_now_unix_micros()
+            val gr = local_scheduler_client_submit_v1(dir, act, 5000)
+            val outc = gr.get_field("outcome")
+            if outc != ADMIT_GRANTED:
+                print "error: \"bench grant failed at {i}: {outc}\""
+                return 1
+            val gen = gr.get_field("daemon_generation").to_int() ?? 1
+            val gid = gr.get_field("grant_id")
+            val rel = local_scheduler_client_complete_v1(dir, gen, gid, 0, "exited", 64 * 1024, 1, 5000)
+            if rel.status != 0:
+                print "error: \"bench release failed at {i}\""
+                return 1
+            val t1 = time_now_unix_micros()
+            samples.push(t1 - t0)
+        val _ = local_scheduler_client_close_session_v1(dir, sid, 5000)
+        # Insertion sort (small N)
+        var sorted: [i64] = samples
+        for i in 1..sorted.len():
+            val key = sorted[i]
+            var j = i - 1
+            while j >= 0 and sorted[j] > key:
+                sorted[j + 1] = sorted[j]
+                j = j - 1
+            sorted[j + 1] = key
+        val min_us = sorted[0]
+        val p50_us = sorted[(sorted.len() - 1) / 2]
+        val p95_idx = ((sorted.len() - 1) * 95) / 100
+        val p95_us = sorted[p95_idx]
+        val max_us = sorted[sorted.len() - 1]
+        print "transport: \"{transport}\""
+        print "iterations: \"{iters}\""
+        print "min_us: \"{min_us}\""
+        print "p50_us: \"{p50_us}\""
+        print "p95_us: \"{p95_us}\""
+        print "max_us: \"{max_us}\""
+        print "min_ms: \"{min_us / 1000}\""
+        print "p50_ms: \"{p50_us / 1000}\""
+        print "p95_ms: \"{p95_us / 1000}\""
+        print "max_ms: \"{max_us / 1000}\""
+        return 0
+    print "error: \"unknown scheduler subcommand\""
+    2
+
+# Resolve effective scheduler directory with opt-out, explicit strict mode,
+# and qualified-Linux default attach (offline-safe standalone fallback).
+@allow(primitive_api) # reason: returns (scheduler_dir, strict_required, mode_reason)
+pub fn local_scheduler_resolve_effective_dir_v1(explicit_dir: text,
+        no_local_scheduler: bool) -> (text, bool, text):
+    val toggle = (env_get("SIMPLE_LOCAL_SCHEDULER") ?? "").trim().to_lower()
+    if no_local_scheduler or toggle == "0" or toggle == "off" or toggle == "false":
+        return ("", false, "disabled")
+    if explicit_dir.trim() != "":
+        return (explicit_dir.trim(), true, "explicit_flag")
+    val env_dir = (env_get("SIMPLE_LOCAL_SCHEDULER_DIR") ?? "").trim()
+    if env_dir != "":
+        return (env_dir, true, "explicit_env")
+    val cap = scheduler_probe_host_capacity_v1(0, 0, 0, 0, 0)
+    val qual = scheduler_provider_qualified_default_v1(cap)
+    if not qual.0:
+        return ("", false, qual.1)
+    val default_dir = local_scheduler_default_dir_v1()
+    val ping = local_scheduler_client_ping_v1(default_dir, 400)
+    if ping.request_id != "" and ping.status == 0:
+        return (default_dir, false, "default_qualified_linux_attached")
+    ("", false, "default_qualified_linux_standalone_fallback")
+
+export local_scheduler_default_dir_v1
+export local_scheduler_resolve_effective_dir_v1
+export local_scheduler_client_ping_v1, local_scheduler_client_register_v1
+export local_scheduler_client_submit_v1, local_scheduler_client_wait_grant_v1
+export local_scheduler_client_ack_launch_v1, local_scheduler_client_heartbeat_v1
+export local_scheduler_client_complete_v1, local_scheduler_client_cancel_session_v1
+export local_scheduler_client_status_v1, local_scheduler_client_close_session_v1
+export local_scheduler_cli_dispatch_v1

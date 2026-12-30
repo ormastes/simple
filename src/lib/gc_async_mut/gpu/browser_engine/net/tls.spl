@@ -224,6 +224,7 @@ pub fn classify_tls_cipher_suite(cipher: text) -> TlsFailureKind:
     if (upper.contains("NULL") or upper.contains("EXPORT") or
             upper.contains("RC4") or upper.contains("3DES") or
             upper.contains("_DES_") or upper.contains("-DES-") or
+            upper.starts_with("DES-") or upper.starts_with("DES_") or
             upper.contains("MD5") or upper.contains("ANON")):
         return TlsFailureKind.WeakCipherSuite
     TlsFailureKind.None
@@ -281,11 +282,11 @@ fn _cert_has_metadata(cert_desc: text) -> bool:
 
 fn _parse_non_neg_i64(raw: text) -> i64?:
     val t = raw.trim()
-    if t.len() == 0:
+    val n = t.byte_len()
+    if n == 0 or n > 18:
         return None
     var acc: i64 = 0
     var i = 0
-    val n = t.byte_len()
     while i < n:
         val b = t.byte_at(i) as i64
         if b < 48 or b > 57:
@@ -315,14 +316,13 @@ fn _cert_matches_hostname(leaf_cert: text, hostname: text) -> bool:
         return false
     if not _cert_has_metadata(leaf_cert):
         return check_hostname(_normalize_tls_host_for_match(leaf_cert), norm_host)
+    # RFC 6125 section 6.4.4: match only subjectAltName (san); never fall back to CN.
     if val Some(san_raw) = _cert_field_value(leaf_cert, "san"):
         for raw_entry in san_raw.split(","):
             val entry = _normalize_tls_host_for_match(_strip_san_prefix(raw_entry))
             if entry != "" and check_hostname(entry, norm_host):
                 return true
         return false
-    if val Some(cn_raw) = _cert_field_value(leaf_cert, "cn"):
-        return check_hostname(_normalize_tls_host_for_match(cn_raw), norm_host)
     false
 
 fn _cert_leaf_identity_name(leaf_cert: text) -> text:
@@ -458,7 +458,10 @@ pub fn check_hostname(cert_cn: text, hostname: text) -> bool:
 
     if cn.starts_with("*."):
         val wildcard_base = cn.slice(2, cn.byte_len())
-        if not contains_char(wildcard_base, "."):
+        if (not contains_char(wildcard_base, ".") or
+                wildcard_base.starts_with(".") or
+                wildcard_base.ends_with(".") or
+                wildcard_base.contains("..")):
             return false
 
         if not host.ends_with(wildcard_base):

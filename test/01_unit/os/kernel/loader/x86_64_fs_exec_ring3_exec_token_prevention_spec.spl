@@ -1,0 +1,80 @@
+# Prevention spec for simpleos_x86_64_ring3_loader_installs_no_exit_token_2026-12-24
+# Guards caller-installed token compatibility, fail-closed slot/result handling,
+# non-public loader exports, and boot-entry streaming/heap wiring.
+# @req REQ-SSPEC-OS-KERNEL
+
+use std.spec.{describe, it, expect, step}
+use std.io.{file_read}
+
+val LOADER_PATH: text = "src/os/kernel/loader/x86_64_fs_exec_ring3.spl"
+
+fn _find_from(hay: text, needle: text, start: i64) -> i64:
+    if start < 0 or start >= hay.len():
+        return -1
+    val sub = hay.slice(start, hay.len())
+    val rel = sub.index_of(needle) ?? -1
+    if rel < 0:
+        return -1
+    start + rel
+
+describe "x86_64 ring-3 loader exec token guards (prevention)":
+    it "preserves caller-installed tokens and releases its own unused slot":
+        step("verify own_token gates both unused-slot release and take/cancel ownership")
+        val src = file_read(LOADER_PATH)
+        val gen_pos = _find_from(src, "val token_gen: u64 = if space.id != 0u64: space.id else: 1u64", 0)
+        val own_pos = _find_from(src, "val own_token = rt_x86_exec_token_install(fs_exec_task.id, token_gen, space.phys_root) == 1", gen_pos)
+        val not_own_pos = _find_from(src, "if not own_token:", own_pos)
+        val unused_rel_pos = _find_from(src, "rt_x86_exec_token_result_slot_release_v2(output)", not_own_pos)
+        val enter_pos = _find_from(src, "x86_64_enter_user_task(ctx, space.phys_root)", unused_rel_pos)
+        val take_guard_pos = _find_from(src, "if own_token:", enter_pos)
+        val take_pos = _find_from(src, "rt_x86_exec_token_take_result_v2(", take_guard_pos)
+        val cancel_pos = _find_from(src, "rt_x86_exec_token_cancel(fs_exec_task.id, token_gen, space.phys_root)", take_pos)
+        val fail_closed_pos = _find_from(src, "exit_rc = -1", cancel_pos)
+
+        expect(gen_pos).to_be_greater_than(0)
+        expect(own_pos).to_be_greater_than(gen_pos)
+        expect(not_own_pos).to_be_greater_than(own_pos)
+        expect(unused_rel_pos).to_be_greater_than(not_own_pos)
+        expect(enter_pos).to_be_greater_than(unused_rel_pos)
+        expect(take_guard_pos).to_be_greater_than(enter_pos)
+        expect(take_pos).to_be_greater_than(take_guard_pos)
+        expect(cancel_pos).to_be_greater_than(take_pos)
+        expect(fail_closed_pos).to_be_greater_than(cancel_pos)
+
+    it "fails closed and tears down task and address space when output slot is busy":
+        step("verify zero slot returns -16 after cleaning up adopted task and address space")
+        val src = file_read(LOADER_PATH)
+        val busy_pos = _find_from(src, "if output == 0u64:", 0)
+        val exit_pos = _find_from(src, "g_shim_scheduler.exit_task_by_id(fs_exec_task, -16)", busy_pos)
+        val dev_pos = _find_from(src, "release_task_devices(fs_exec_task)", exit_pos)
+        val finish_pos = _find_from(src, "g_shim_scheduler.finish_adopted_user_task_v1(fs_exec_task, prev_task, -16)", dev_pos)
+        val destroy_pos = _find_from(src, "destroy_loaded_user_address_space(space)", finish_pos)
+        val ret_pos = _find_from(src, "return -16", destroy_pos)
+
+        expect(busy_pos).to_be_greater_than(0)
+        expect(exit_pos).to_be_greater_than(busy_pos)
+        expect(dev_pos).to_be_greater_than(exit_pos)
+        expect(finish_pos).to_be_greater_than(dev_pos)
+        expect(destroy_pos).to_be_greater_than(finish_pos)
+        expect(ret_pos).to_be_greater_than(destroy_pos)
+
+    it "keeps x86_64_fs_exec_ring3 free of public raw entrypoint exports":
+        step("verify no pub fn or export for raw image/stream/blob handoffs exists")
+        val src = file_read(LOADER_PATH)
+        expect(src.contains("pub fn x86_64_fs_exec_enter_")).to_equal(false)
+        expect(src.contains("pub fn _x86_64_fs_exec_enter_ring3")).to_equal(false)
+        expect(src.contains("export _x86_64_fs_exec_enter_ring3")).to_equal(false)
+
+    it "wires the 4 boot entries with matching stream and heap flags":
+        step("verify general/prod are non-stream/no-heap, stream is stream/no-heap, clang is stream/heap")
+        val general = file_read("examples/09_embedded/simple_os/arch/x86_64/fs_exec_general_ring3_entry.spl")
+        val prod = file_read("examples/09_embedded/simple_os/arch/x86_64/fs_exec_prod_ring3_entry.spl")
+        val stream = file_read("examples/09_embedded/simple_os/arch/x86_64/fs_exec_stream_ring3_entry.spl")
+        val clang = file_read("examples/09_embedded/simple_os/arch/x86_64/fs_exec_clang_stream_ring3_entry.spl")
+
+        expect(general).to_contain("fsize_u, fsize_u, false, false, [], []")
+        expect(general).to_contain("image.binary_path")
+        expect(prod).to_contain("fsize_u, fsize_u, false, false, [], []")
+        expect(prod).to_contain("image.binary_path")
+        expect(stream).to_contain("hdr_n.to_u64(), fsize.to_u64(), true, false, [], []")
+        expect(clang).to_contain("hdr_n.to_u64(), fsize.to_u64(), true, true, argv, envp")

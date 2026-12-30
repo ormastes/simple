@@ -1,0 +1,49 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/imports.rs
+# Tracks: doc/08_tracking/bug/db/seed_native_private_helper_of_other_module_called_2026-12-24.sdn
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, env_set_process, file_exists, file_read, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+val FIXTURE = "test/fixtures/repro/vpclean_l3/private_wrong_owner"
+
+describe "selective import private helper isolation prevention in native-build":
+    it "refuses reversed import order without calling other's private helper, and runs owner's helper when imported explicitly":
+        val producer = env_get("SIMPLE_BINARY") ?? ""
+        expect(producer).to_not_equal("")
+        expect(file_exists(producer)).to_equal(true)
+        if (env_get("SIMPLE_NATIVE_BUILD_RUST") ?? "") == "":
+            expect(env_set_process("SIMPLE_NATIVE_BUILD_RUST", "1")).to_equal(true)
+
+        val root_rev = "build/tmp/private_wrong_owner_rev_{getpid()}"
+        expect(dir_create_all(root_rev)).to_equal(true)
+        expect(file_write(root_rev + "/owner.spl", file_read(FIXTURE + "/owner.spl"))).to_equal(true)
+        expect(file_write(root_rev + "/other.spl", file_read(FIXTURE + "/other.spl"))).to_equal(true)
+        val rev_main = 'use other.{other_value}' + "\n" + 'use owner.*' + "\n\n" + 'fn main() -> i64:' + "\n" + '    val stored = _sffi_env_set("VPL2_PRIVATE_REV", "forty-one")' + "\n" + '    val value = _sffi_env_get("VPL2_PRIVATE_REV") ?? "missing"' + "\n" + '    print "stored={stored} value={value} other={other_value()}"' + "\n" + '    0' + "\n"
+        expect(file_write(root_rev + "/main.spl", rev_main)).to_equal(true)
+
+        val (out_rev, err_rev, code_rev) = process_run_timeout(producer, ["native-build", "--source", root_rev,
+            "--entry-closure", "--entry", root_rev + "/main.spl", "--cache-dir", root_rev + "/cache",
+            "-o", root_rev + "/probe"], 900000)
+        if code_rev == 0:
+            val (run_out, _run_err, run_code) = process_run_timeout(root_rev + "/probe", [], 30000)
+            expect(run_out.replace("\r\n", "\n").trim()).to_equal("stored=true value=forty-one other=none")
+            expect(run_code).to_equal(0)
+        else:
+            expect(out_rev + err_rev).to_contain("ambiguous private call `_sffi_env_get`")
+
+        val root_exp = "build/tmp/private_wrong_owner_exp_{getpid()}"
+        expect(dir_create_all(root_exp)).to_equal(true)
+        expect(file_write(root_exp + "/owner.spl", file_read(FIXTURE + "/owner.spl"))).to_equal(true)
+        expect(file_write(root_exp + "/other.spl", file_read(FIXTURE + "/other.spl"))).to_equal(true)
+        val exp_main = 'use owner.{_sffi_env_get, _sffi_env_set}' + "\n" + 'use other.{other_value}' + "\n\n" + 'fn main() -> i64:' + "\n" + '    val stored = _sffi_env_set("VPL2_PRIVATE_EXP", "forty-one")' + "\n" + '    val value = _sffi_env_get("VPL2_PRIVATE_EXP") ?? "missing"' + "\n" + '    print "stored={stored} value={value} other={other_value()}"' + "\n" + '    0' + "\n"
+        expect(file_write(root_exp + "/main.spl", exp_main)).to_equal(true)
+
+        val (_out_exp, _err_exp, code_exp) = process_run_timeout(producer, ["native-build", "--source", root_exp,
+            "--entry-closure", "--entry", root_exp + "/main.spl", "--cache-dir", root_exp + "/cache",
+            "-o", root_exp + "/probe"], 900000)
+        expect(code_exp).to_equal(0)
+        val (run_exp_out, _run_exp_err, run_exp_code) = process_run_timeout(root_exp + "/probe", [], 30000)
+        expect(run_exp_out.replace("\r\n", "\n").trim()).to_equal("stored=true value=forty-one other=none")
+        expect(run_exp_code).to_equal(0)

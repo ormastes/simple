@@ -21,6 +21,10 @@ use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.parser.{parse_safe}
 
+val MAX_DOCUMENT_REGISTRY_UNDO_DEPTH: i64 = 256
+val MAX_DOCUMENT_REGISTRY_VIEWS_PER_DOC: i64 = 256
+val MAX_DOCUMENT_REGISTRY_DOCS: i64 = 2048
+
 # One view's registration against a document: an fn-value callback invoked
 # with the post-transaction version number every time apply()/undo() lands.
 # Mirrors the fn-value idiom in
@@ -112,6 +116,8 @@ impl DocumentRegistry:
         var handle = self.handles[uri]
         handle.model = document_transaction_apply(tx, handle.model)
         handle.undo_stack.push(document_transaction_inverse(tx))
+        if handle.undo_stack.len() > MAX_DOCUMENT_REGISTRY_UNDO_DEPTH:
+            handle.undo_stack = handle.undo_stack.slice(handle.undo_stack.len() - MAX_DOCUMENT_REGISTRY_UNDO_DEPTH, handle.undo_stack.len())
         handle.version = handle.version + 1
         handle.dirty = true
         self.handles[uri] = handle
@@ -157,6 +163,8 @@ impl DocumentRegistry:
         if not self.handles.contains_key(uri):
             return Disposable(id: "", kind: "view-noop", owner: view_id)
         var handle = self.handles[uri]
+        if handle.views.len() >= MAX_DOCUMENT_REGISTRY_VIEWS_PER_DOC:
+            return Disposable(id: "", kind: "view-noop", owner: view_id)
         val disposable_id = "view-" + self.next_view_id.to_text()
         self.next_view_id = self.next_view_id + 1
         handle.views.push(DocumentViewRegistration(
@@ -242,6 +250,8 @@ impl DocumentRegistry:
         sdn_encode_canonical(SdnValue.Dict(root))
 
     me _restore_one(item: SdnValue):
+        if self.handles.len() >= MAX_DOCUMENT_REGISTRY_DOCS:
+            return
         var uri = ""
         var content = ""
         var version = 0
@@ -255,13 +265,13 @@ impl DocumentRegistry:
                 content = s
         if val Some(version_val) = item.get("version"):
             if val Some(i) = version_val.as_i64():
-                version = i
+                version = if i < 0: 0 else: i
         if val Some(dirty_val) = item.get("dirty"):
             if val Some(b) = dirty_val.as_bool():
                 dirty = b
         if val Some(undo_val) = item.get("undo_depth"):
             if val Some(i) = undo_val.as_i64():
-                undo_depth = i
+                undo_depth = if i < 0: 0 else: i
         if uri == "":
             return
         val handle = DocumentHandle(

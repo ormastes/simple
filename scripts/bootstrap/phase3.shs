@@ -23,7 +23,7 @@ automatically for llvm on darwin/linux x86_64+aarch64 and windows-x86_64
 
 Options:
   --backend=llvm|cranelift         Compiler backend (default: llvm)
-  --build-mode=file|phased         Build mode (default: file)
+  --build-mode=file                Build mode (file -> obj only)
   --composition=auto|default|core-host-slim
                                    Phase 3 composition overlay (default: auto -> core-host-slim if present)
   --needed-backends=auto|all|none|csv
@@ -42,12 +42,26 @@ EOF
 want_help=0
 want_dry_run=0
 want_path_check=0
+_p3_prev=""
 for _p3_arg in "$@"; do
+  if [ -n "$_p3_prev" ]; then
+    case "$_p3_prev:$_p3_arg" in
+      --build-mode:phased|--compile-mode:shard|--compile-mode:phase|--file-workers:0)
+        echo "phase3: only file -> obj build mode is allowed; phased/shard/whole-program mode is removed" >&2
+        exit 64 ;;
+    esac
+    _p3_prev=""
+    continue
+  fi
   case "$_p3_arg" in
     --) break ;;
     --help|-h) want_help=1 ;;
     --dry-run) want_dry_run=1 ;;
     --path-check) want_path_check=1 ;;
+    --build-mode|--compile-mode|--file-workers) _p3_prev="$_p3_arg" ;;
+    --build-mode=phased|--compile-mode=shard|--compile-mode=phase|--file-workers=0|--no-file-workers|--parse-sharding|--parse-sharding=1)
+      echo "phase3: only file -> obj build mode is allowed; phased/shard/whole-program mode is removed" >&2
+      exit 64 ;;
   esac
 done
 
@@ -55,6 +69,27 @@ if [ "$want_help" -eq 1 ]; then
   usage
   exit 0
 fi
+
+if [ "${SIMPLE_FILE_WORKERS:-}" = "0" ] || [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || \
+   [ -n "${SIMPLE_MIR_SHARDING:-}" ] || \
+   [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "phase3: only file -> obj build mode is allowed; phased/shard/whole-program env override is removed" >&2
+  exit 64
+fi
+case "${SIMPLE_MIR_SHARD_COUNT:-}" in
+  ""|0) ;;
+  *)
+    echo "phase3: only file -> obj build mode is allowed; SIMPLE_MIR_SHARD_COUNT is removed" >&2
+    exit 64 ;;
+esac
+case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
+  ""|0) ;;
+  *)
+    echo "phase3: only file -> obj build mode is allowed; SIMPLE_BOOTSTRAP_WHOLE_PROGRAM is removed" >&2
+    exit 64 ;;
+esac
+unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR SIMPLE_BOOTSTRAP_WHOLE_PROGRAM 2>/dev/null || :
+export SIMPLE_FILE_WORKERS=1
 
 phase4_script="$script_dir/phase4.shs"
 if [ ! -f "$phase4_script" ]; then

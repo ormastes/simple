@@ -29,9 +29,26 @@ fn _sdn_quote(value: text) -> text:
     val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
     "\"" + escaped + "\""
 
+fn _sdn_has_unquoted_pipe(line: text) -> bool:
+    var quoted = false
+    var escaped = false
+    for ch in line.chars():
+        if escaped:
+            escaped = false
+        elif quoted:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                quoted = false
+        elif ch == "\"":
+            quoted = true
+        elif ch == "|":
+            return true
+    false
+
 fn _sdn_split_row(line: text) -> Result<[text], text>:
     var fields: [text] = []
-    var current = ""
+    var current_parts: [text] = []
     var quoted = false
     var escaped = false
     var closed = false
@@ -39,11 +56,11 @@ fn _sdn_split_row(line: text) -> Result<[text], text>:
     for ch in line.chars():
         if escaped:
             match ch:
-                case "n": current = current + "\n"
-                case "r": current = current + "\r"
-                case "t": current = current + "\t"
-                case "\\": current = current + "\\"
-                case "\"": current = current + "\""
+                case "n": current_parts.push("\n")
+                case "r": current_parts.push("\r")
+                case "t": current_parts.push("\t")
+                case "\\": current_parts.push("\\")
+                case "\"": current_parts.push("\"")
                 case _: return Err("invalid escape sequence in incident SDN row")
             escaped = false
         elif quoted:
@@ -53,28 +70,30 @@ fn _sdn_split_row(line: text) -> Result<[text], text>:
                 quoted = false
                 closed = true
             else:
-                current = current + ch
+                current_parts.push(ch)
         elif ch == ",":
-            fields.push(if closed: current else: current.trim())
-            current = ""
+            val cell = current_parts.join("")
+            fields.push(if closed: cell else: cell.trim())
+            current_parts = []
             started = false
             closed = false
         elif ch == "\"":
             if started or closed:
                 return Err("unexpected quote in incident SDN row")
-            current = ""
+            current_parts = []
             started = true
             quoted = true
         elif closed:
             if ch != " " and ch != "\t":
                 return Err("trailing characters after closing quote in incident SDN row")
         else:
-            current = current + ch
+            current_parts.push(ch)
             if ch != " " and ch != "\t":
                 started = true
     if quoted or escaped:
         return Err("unterminated string literal in incident SDN row")
-    fields.push(if closed: current else: current.trim())
+    val last = current_parts.join("")
+    fields.push(if closed: last else: last.trim())
     Ok(fields)
 
 fn _validate_text_field(name: text, value: text, required: bool, max_bytes: i64) -> Result<(), text>:
@@ -193,6 +212,8 @@ pub fn incident_decode_sdn_v1(raw: text) -> Result<IncidentRecordV1, text>:
     val lines = raw.replace("\r\n", "\n").split("\n")
     var section = ""
     var saw_main_header = false
+    var saw_frames_header = false
+    var saw_events_header = false
     var saw_main_row = false
     var main_fields: [text] = []
     var frames: [text] = []
@@ -208,12 +229,18 @@ pub fn incident_decode_sdn_v1(raw: text) -> Result<IncidentRecordV1, text>:
             section = "main"
             continue
         if trimmed == _HEADER_FRAMES:
+            if saw_frames_header:
+                return Err("duplicate incident_frames_v1 header")
+            saw_frames_header = true
             section = "frames"
             continue
         if trimmed == _HEADER_EVENTS:
+            if saw_events_header:
+                return Err("duplicate incident_events_v1 header")
+            saw_events_header = true
             section = "events"
             continue
-        if trimmed.contains("|"):
+        if _sdn_has_unquoted_pipe(trimmed):
             return Err("unexpected incident SDN table header: {trimmed}")
         if section == "main":
             if saw_main_row:

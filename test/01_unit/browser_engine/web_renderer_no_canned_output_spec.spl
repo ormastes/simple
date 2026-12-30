@@ -1,0 +1,161 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_layout.spl
+"""
+## Purpose and audience
+The web renderer draws what the page says and nothing else. No element is
+painted from a guess about which site it belongs to, and no page is swapped
+for a hardcoded picture because of a marker in its markup. Audience: anyone
+changing image layout, form-control styling or the Engine2D page entry.
+## Operator workflow
+bin/simple test test/01_unit/browser_engine/web_renderer_no_canned_output_spec.spl
+## Compatibility and limitations
+An image without pixels follows HTML "Rendering: Images": its alt text is
+shown in the box its dimensions give it, or in a box sized to the text when it
+has none. The alt text is laid out as one atomic box; it does not break across
+the lines of the surrounding paragraph.
+## Verification guidance and troubleshooting
+A `_glogo_` command id or a rectangle colour that is not in the HTML means a
+canned painter is back.
+"""
+# @manual_section: web-renderer-honesty
+
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir,
+    simple_web_layout_debug_layout_by_id
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels}
+use std.gc_async_mut.gpu.browser_engine.simple_web_engine2d_renderer.{
+    simple_web_engine2d_render_html_pixels
+}
+
+# Every painted string of the page, joined with "|".
+fn _painted_text(html: text, w: i32, h: i32) -> text:
+    var out: [text] = []
+    for batch in simple_web_layout_render_html_draw_ir(html, w, h).batches:
+        for command in batch.commands:
+            if command.text_value != "":
+                out.push(command.text_value)
+    out.join("|")
+
+fn _count_ids(html: text, w: i32, h: i32, part: text) -> i32:
+    var n = 0
+    for batch in simple_web_layout_render_html_draw_ir(html, w, h).batches:
+        for command in batch.commands:
+            if command.component_id.contains(part):
+                n = n + 1
+    n
+
+fn _count_color(pixels: [u32], color: u32) -> i32:
+    var n = 0
+    for p in pixels:
+        if p == color:
+            n = n + 1
+    n
+
+fn _layout(html: text, id: text, field: text) -> text:
+    simple_web_layout_debug_layout_by_id(html, 400, 200, id, field)
+
+describe "images without pixels":
+    it "shows the alt text of an id=logo image, not a Google wordmark":
+        # @req REQ-WEB-RENDER-001
+        step("Lay out a company page whose logo image has not loaded")
+        val html = "<html><body style='margin:0'><img id='logo' src='acme.png' alt='Acme' width='200' height='80'></body></html>"
+        step("Verify the page paints its own alt text and no wordmark letters")
+        expect(_painted_text(html, 400, 200)).to_equal("Acme")
+        expect(_count_ids(html, 400, 200, "_glogo_")).to_equal(0)  # oracle: the page has no wordmark
+        step("Verify the box keeps the width and height attributes")
+        expect(_layout(html, "logo", "w")).to_equal("200")
+        expect(_layout(html, "logo", "h")).to_equal("80")
+
+    it "inks the alt text inside the image box and nowhere else":
+        # @req REQ-WEB-RENDER-001
+        step("Render the same page to pixels")
+        val html = "<html><body style='margin:0'><img id='logo' src='acme.png' alt='Acme' width='200' height='80'></body></html>"
+        val pixels = simple_web_render_html_to_pixels(html, 400, 200)
+        var inside = 0
+        var outside = 0
+        var i = 0
+        while i < pixels.len():
+            if pixels[i] != 0xFFFFFFFFu32:
+                if i % 400 < 200 and i / 400 < 80:
+                    inside = inside + 1
+                else:
+                    outside = outside + 1
+            i = i + 1
+        step("Verify the ink is there and stays in the box")
+        expect(inside).to_be_greater_than(50)
+        expect(outside).to_equal(0)
+
+    it "paints the alt text of a page that holds only an image":
+        # @req REQ-WEB-RENDER-001
+        step("Render an image-only page through the Engine2D page entry, with and without alt")
+        val with_alt = simple_web_engine2d_render_html_pixels("<html><body style='margin:0'><img src='acme.png' alt='Acme' width='200' height='80'></body></html>", 240, 100, "software")
+        val without = simple_web_engine2d_render_html_pixels("<html><body style='margin:0'><img src='acme.png' width='200' height='80'></body></html>", 240, 100, "software")
+        step("Verify only the page with an alt has ink")
+        expect(with_alt.len()).to_equal(240 * 100)
+        expect(240 * 100 - _count_color(with_alt, 0xFFFFFFFFu32)).to_be_greater_than(50)
+        expect(_count_color(without, 0xFFFFFFFFu32)).to_equal(240 * 100)
+
+    it "treats a googlelogo src and alt=google like any other image":
+        # @req REQ-WEB-RENDER-001
+        step("Lay out the markup the removed special case matched on")
+        val html = "<html><body style='margin:0'><img id='hplogo' src='/images/googlelogo_272x92dp.png' alt='Google' width='272' height='92'></body></html>"
+        step("Verify the alt text is one run, not six coloured letters")
+        expect(_painted_text(html, 400, 200)).to_equal("Google")
+
+    it "sizes an image with no dimensions to its alt text":
+        # @req REQ-WEB-RENDER-001
+        step("Lay out a dimensionless id=logo image with a short alt text")
+        val html = "<html><body style='margin:0'><img id='logo' src='a.png' alt='Acme'><span id='s'>Acme</span></body></html>"
+        step("Verify it is as wide as the same words in a span, not 272 px")
+        val img_w = _layout(html, "logo", "w").to_i64()
+        val span_w = _layout(html, "s", "w").to_i64()
+        expect(img_w - span_w).to_be_greater_than(-2)
+        expect(span_w - img_w).to_be_greater_than(-2)
+        expect(_painted_text(html, 400, 200)).to_equal("Acme|Acme")
+        step("Verify it sits on the text line, as Chromium places it")
+        expect(_layout(html, "logo", "y")).to_equal(_layout(html, "s", "y"))
+
+    it "wraps a long alt text inside the image box":
+        # @req REQ-WEB-RENDER-001
+        step("Lay out a 60 px wide image whose alt text needs several lines")
+        val html = "<html><body style='margin:0'><img id='i' src='a.png' alt='alpha bravo charlie' width='60' height='80'></body></html>"
+        step("Verify each word is painted on its own line")
+        expect(_painted_text(html, 400, 200)).to_equal("alpha|bravo|charlie")
+
+    it "paints nothing for an empty or absent alt":
+        # @req REQ-WEB-RENDER-001
+        step("Lay out a decorative image and one with no alt attribute")
+        val html = "<html><body style='margin:0'><img id='logo' src='a.png' alt='' width='50' height='40'><img id='b' src='b.png' width='50' height='40'></body></html>"
+        step("Verify no text is invented for either")
+        expect(_painted_text(html, 400, 200)).to_equal("")
+
+describe "form controls on a search page":
+    it "sizes a q field and a /search button like any other form's controls":
+        # @req REQ-WEB-RENDER-001
+        step("Lay out the same controls in a search form and in a neutral form")
+        val search = "<html><body style='margin:0'><form action='/search'><input id='f' name='q'><input id='b' type='submit' name='btnK' value='Go'></form></body></html>"
+        val plain = "<html><body style='margin:0'><form action='/save'><input id='f' name='title'><input id='b' type='submit' name='ok' value='Go'></form></body></html>"
+        step("Verify every box matches")
+        expect(_layout(search, "f", "w")).to_equal(_layout(plain, "f", "w"))
+        expect(_layout(search, "f", "h")).to_equal(_layout(plain, "f", "h"))
+        expect(_layout(search, "b", "w")).to_equal(_layout(plain, "b", "w"))
+        expect(_layout(search, "b", "h")).to_equal(_layout(plain, "b", "h"))
+
+    it "leaves ds and lsbb class names to the author stylesheet":
+        # @req REQ-WEB-RENDER-001
+        step("Lay out a span whose class name Google also uses")
+        val html = "<html><body style='margin:0'><span class='ds'><span id='x' class='lsbb'>btn</span></span></body></html>"
+        val plain = "<html><body style='margin:0'><span class='aa'><span id='x' class='bb'>btn</span></span></body></html>"
+        step("Verify it gets no height of its own")
+        expect(_layout(html, "x", "h")).to_equal(_layout(plain, "x", "h"))
+
+describe "pages carrying a showcase marker":
+    it "renders the page's own boxes instead of a hardcoded picture":
+        # @req REQ-WEB-RENDER-001
+        step("Render a marked page holding one 30x20 magenta box")
+        val html = "<html><body class='simple-web-engine2d-toolbar-modal-grid' style='margin:0;background-color:#0e1116'><div style='width:30px;height:20px;background-color:#ff00ff'></div></body></html>"
+        val pixels = simple_web_engine2d_render_html_pixels(html, 96, 64, "software")
+        step("Verify the box and the background fill the frame exactly")
+        expect(_count_color(pixels, 0xFFFF00FFu32)).to_equal(30 * 20)
+        expect(_count_color(pixels, 0xFF0E1116u32)).to_equal(96 * 64 - 30 * 20)

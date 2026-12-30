@@ -9,6 +9,7 @@
 # 3. Pack functions into 4KB bins using First-Fit Decreasing
 # 4. Generate ordered symbol list with phase boundaries and alignment
 
+use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir_data.{MirModule, MirFunction}
 use compiler.mir.mir_types.{LayoutPhase}
 use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted}
@@ -493,9 +494,24 @@ pub fn layout_optimize_module(module: MirModule) -> MirModule:
     each group's first function carries the 4 KiB alignment. The emitter then
     orders by those phases with no flag of its own, and both land in the MIR
     identity (layout=, align=) that keys the native caches."""
-    var functions = module.functions
+    # Build a fresh Dict keyed by the original SymbolId objects: Dict keys
+    # compare structs by raw pointer identity in the native C runtime, so
+    # assigning `functions[f.symbol] = f` into a copy of `module.functions`
+    # inserts a second entry when `f` (and its SymbolId) was copied by
+    # layout_link_order, causing `__simple_main` to be emitted twice.
+    val orig_keys = module.functions.keys()
+    var key_index_by_id: Dict<i64, i64> = {}
+    var ki = 0
+    while ki < orig_keys.len():
+        key_index_by_id[orig_keys[ki].id] = ki
+        ki = ki + 1
+    var functions: Dict<SymbolId, MirFunction> = {}
     for f in layout_link_order(mir_module_functions_sorted(module), true):
-        functions[f.symbol] = f
+        val key_id = f.symbol.id
+        if key_index_by_id.contains_key(key_id):
+            functions[orig_keys[key_index_by_id[key_id]]] = f
+        else:
+            functions[f.symbol] = f
     var out = module
     out.functions = functions
     out

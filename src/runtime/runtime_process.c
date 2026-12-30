@@ -121,8 +121,18 @@ static int64_t piped_tail_take(struct PipedUtf8Tail* tail, uint8_t* out, int64_t
  * performs initialize/tools-list, so leaving the symbols absent makes a fresh
  * native server abort in dyld before main.
  */
+/* A pid that fits the OS type. 4294967295 would become -1 as pid_t, and
+ * kill(-1) signals every process of the user. */
+static bool rt_pid_is_valid(int64_t pid) {
+#ifdef _WIN32
+    return pid > 0 && pid <= UINT32_MAX;
+#else
+    return pid > 0 && pid <= INT32_MAX;
+#endif
+}
+
 bool rt_process_is_running(int64_t pid) {
-    if (pid <= 0) return false;
+    if (!rt_pid_is_valid(pid)) return false;
 #ifdef _WIN32
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
     if (!process) return false;
@@ -142,12 +152,28 @@ bool rt_process_is_running(int64_t pid) {
 /* One owner for the pid-reuse guard's birth identity: the per-OS arms
  * (Linux, macOS, FreeBSD, Windows) live in runtime_process_tree.c and are
  * shared with runtime_process_owned.c. */
-int64_t rt_process_start_identity(int64_t pid) {
-    return rt_proc_start_time(pid);
+/* Any pid, not only a child. Here because the default native link and the
+ * core-C link both take this file. */
+bool rt_process_exists(int64_t pid) {
+    if (!rt_pid_is_valid(pid)) return false;
+#if defined(_WIN32)
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
+    /* Not the exit code: exit 259 would read as STILL_ACTIVE forever. */
+    DWORD status = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return status == WAIT_TIMEOUT;
+#else
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#endif
 }
 
+/* rt_process_start_identity lives next to rt_proc_start_time in
+ * runtime_process_tree.c so Rust-seed builds (which exclude runtime_process.c
+ * but compile runtime_process_tree.c) export it without a Windows trap stub. */
+
 bool rt_process_kill(int64_t pid) {
-    if (pid <= 0) return false;
+    if (!rt_pid_is_valid(pid)) return false;
 #ifdef _WIN32
     HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)pid);
     if (!process) return false;
@@ -297,11 +323,39 @@ struct WinCapture {
     size_t tail_len;
     size_t tail_start;
     int raw_prefix;
+    int fail_on_overflow;
+    int overflowed;
 };
 
 #define WIN_CAPTURE_MARKER_MAX 96U
 
 static int win_capture_append(struct WinCapture* capture, const char* bytes, size_t len) {
+    if (capture->fail_on_overflow) {
+        if (UINT64_MAX - capture->total < len) capture->total = UINT64_MAX;
+        else capture->total += (uint64_t)len;
+        if (capture->total > (uint64_t)capture->limit) {
+            capture->overflowed = 1;
+            return 1;
+        }
+        size_t needed = capture->len + len + 1;
+        if (needed > capture->cap) {
+            size_t max_cap = capture->limit + 1;
+            size_t new_cap = capture->cap ? capture->cap : 4096;
+            while (new_cap < needed) {
+                if (new_cap > max_cap / 2) { new_cap = max_cap; break; }
+                new_cap *= 2;
+            }
+            if (new_cap > max_cap) new_cap = max_cap;
+            char* grown = (char*)realloc(capture->data, new_cap);
+            if (!grown) return 0;
+            capture->data = grown;
+            capture->cap = new_cap;
+        }
+        memcpy(capture->data + capture->len, bytes, len);
+        capture->len += len;
+        capture->data[capture->len] = '\0';
+        return 1;
+    }
     if (capture->raw_prefix) {
         size_t keep = capture->limit - capture->len;
         if (len > keep) len = keep;
@@ -357,7 +411,7 @@ static int win_capture_append(struct WinCapture* capture, const char* bytes, siz
 }
 
 static void win_capture_finish(struct WinCapture* capture) {
-    if (capture->raw_prefix) return;
+    if (capture->raw_prefix || capture->fail_on_overflow) return;
     if (capture->limit == SIZE_MAX || !capture->data) return;
     size_t head_limit = capture->limit / 2U + capture->limit % 2U;
     char* tail = capture->data + head_limit;
@@ -395,6 +449,7 @@ static int win_capture_drain(HANDLE pipe, struct WinCapture* capture, size_t bud
         }
         drained += (size_t)read_count;
         if (!win_capture_append(capture, bytes, (size_t)read_count)) return 0;
+        if (capture->overflowed) return 1;
         if (read_count == 0) return 1;
     }
 }
@@ -445,7 +500,7 @@ static int win_launch_admission_check_v1(int64_t expires_at_unix_ms) {
 static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_t cmd_len, SplArray* args,
                                          int64_t timeout_ms, int64_t max_output_bytes, int raw_bytes,
         const wchar_t* child_environment, int explicit_environment, int64_t* flags,
-        int64_t expires_at_unix_ms) {
+        int64_t expires_at_unix_ms, int fail_on_overflow) {
     if(flags)*flags=8; /* provider failure until the complete owner finishes */
     const char* failure = NULL;
     const char** child_args = NULL;
@@ -470,6 +525,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     int assigned_to_job = 0;
     int process_done = 0;
     int timed_out = 0;
+    int overflow = 0;
     int usercode_may_run = 0;
     int64_t admission_outcome = 0;
     int64_t code = -1;
@@ -488,6 +544,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     stdout_capture.limit = max_output_bytes < 0 ? SIZE_MAX : (size_t)max_output_bytes;
     stderr_capture.limit = stdout_capture.limit;
     stdout_capture.raw_prefix = stderr_capture.raw_prefix = raw_bytes;
+    stdout_capture.fail_on_overflow = stderr_capture.fail_on_overflow = fail_on_overflow;
     cmd_c = (char*)malloc((size_t)cmd_len + 1);
     if (!cmd_c) return process_capture_result("", 0, raw_bytes ? "" : "process spawn failed", raw_bytes ? 0 : 20, -1, 0, timeout_ms, raw_bytes, max_output_bytes);
     memcpy(cmd_c, cmd, (size_t)cmd_len);
@@ -620,6 +677,11 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
             failure = "process capture failed";
             break;
         }
+        if (fail_on_overflow && (stdout_capture.overflowed || stderr_capture.overflowed)) {
+            overflow = 1;
+            failure = "process output is larger than the limit";
+            break;
+        }
 
         DWORD wait_result = WaitForSingleObject(process.hProcess, 0);
         if (wait_result == WAIT_FAILED) {
@@ -687,8 +749,14 @@ finish:
     win_close_handle(&stdout_write);
     win_close_handle(&stderr_write);
     win_close_handle(&null_input);
-    if (stdout_read) (void)win_capture_drain(stdout_read, &stdout_capture, 1048576);
-    if (stderr_read) (void)win_capture_drain(stderr_read, &stderr_capture, 1048576);
+    if (!overflow) {
+        if (stdout_read) (void)win_capture_drain(stdout_read, &stdout_capture, 1048576);
+        if (stderr_read) (void)win_capture_drain(stderr_read, &stderr_capture, 1048576);
+        if (fail_on_overflow && (stdout_capture.overflowed || stderr_capture.overflowed)) {
+            overflow = 1;
+            failure = "process output is larger than the limit";
+        }
+    }
     win_capture_finish(&stdout_capture);
     win_capture_finish(&stderr_capture);
 
@@ -700,12 +768,14 @@ finish:
             *flags = admission_outcome == 32 ? 32 : 8 | 64;
         }
     }
+    const char* result_out = overflow ? "" : stdout_capture.data;
+    size_t result_out_len = overflow ? 0 : stdout_capture.len;
     const char* result_error = failure ? failure : stderr_capture.data;
     SplArray* result = raw_bytes
-        ? process_capture_result(stdout_capture.data, stdout_capture.len, stderr_capture.data,
+        ? process_capture_result(result_out, result_out_len, stderr_capture.data,
             stderr_capture.len, failure ? -1 : code,
             0, timeout_ms, 1, max_output_bytes)
-        : process_capture_result(stdout_capture.data, stdout_capture.len,
+        : process_capture_result(result_out, result_out_len,
             result_error, failure ? strlen(failure) : stderr_capture.len,
             failure ? -1 : code, timed_out, timeout_ms, 0, -1);
     win_close_handle(&stdout_read);
@@ -728,7 +798,13 @@ finish:
 static SplArray* win_process_run_capture(const char* cmd,uint64_t cmd_len,SplArray* args,
         int64_t timeout_ms,int64_t max_output_bytes,int raw_bytes) {
     return win_process_run_capture_environment_v1(cmd,cmd_len,args,timeout_ms,
-        max_output_bytes,raw_bytes,NULL,0,NULL,0);
+        max_output_bytes,raw_bytes,NULL,0,NULL,0,0);
+}
+
+SplArray* rt_process_run_win_limited(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                     int64_t max_output_bytes) {
+    return win_process_run_capture_environment_v1(cmd, cmd_len, args, 0,
+        max_output_bytes, 0, NULL, 0, NULL, 0, 1);
 }
 
 /* Borrow immutable UTF8 assignments only while making a private UTF16 block. */
@@ -777,7 +853,7 @@ int64_t* rt_process_run_bounded_environment_tuple_v1(const char* cmd,uint64_t cm
     }
     copied=win_child_env_array_v1(environment,mode,&error);
     if(!copied)goto rejected;
-    result=win_process_run_capture_environment_v1(cmd,cmd_len,args,timeout_ms,max_output_bytes,0,copied,1,&flags,0);
+    result=win_process_run_capture_environment_v1(cmd,cmd_len,args,timeout_ms,max_output_bytes,0,copied,1,&flags,0,0);
     free(copied);
     if(!result)return block;
     block[0]=rt_array_get(result,0);block[1]=rt_array_get(result,1);
@@ -816,7 +892,7 @@ int64_t* rt_process_run_bounded_admitted_tuple_v1(const char* cmd, uint64_t cmd_
     } else if (environment && rt_array_len(environment) != 0) return block;
     int64_t flags = 8 | 64;
     SplArray* result = win_process_run_capture_environment_v1(cmd, cmd_len, args,
-        timeout_ms, max_output_bytes, 0, copied, mode == 1, &flags, expires_at_unix_ms);
+        timeout_ms, max_output_bytes, 0, copied, mode == 1, &flags, expires_at_unix_ms, 0);
     free(copied);
     if (!result) { block[3] = 8; return block; }
     block[0] = rt_array_get(result, 0); block[1] = rt_array_get(result, 1);
@@ -835,7 +911,7 @@ int64_t* rt_process_run_bounded_observed_tuple_v1(const char* cmd, uint64_t cmd_
             timeout_ms <= 0 || max_output_bytes <= 0 || max_output_bytes > 16777216) return block;
     int64_t flags = 8;
     SplArray* result = win_process_run_capture_environment_v1(cmd, cmd_len, args,
-        timeout_ms, max_output_bytes, 0, NULL, 0, &flags, 0);
+        timeout_ms, max_output_bytes, 0, NULL, 0, &flags, 0, 0);
     if (!result) { block[3] = 8; return block; }
     block[0] = rt_array_get(result, 0); block[1] = rt_array_get(result, 1);
     block[2] = rt_value_as_int(rt_array_get(result, 2)); block[3] = flags;
@@ -2149,12 +2225,24 @@ static bool proc_pipe_cloexec(int fds[2]) {
     return true;
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static bool proc_renderer_socketpair(int stdin_pipe[2], int stdout_pipe[2]) {
     int sockets[2];
+#ifdef SOCK_CLOEXEC
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) {
         return false;
     }
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+        return false;
+    }
+    if (fcntl(sockets[0], F_SETFD, FD_CLOEXEC) != 0 ||
+        fcntl(sockets[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close(sockets[0]);
+        close(sockets[1]);
+        return false;
+    }
+#endif
     int parent_read = fcntl(
         sockets[0], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
     int child_write = fcntl(
@@ -2189,13 +2277,15 @@ static bool proc_move_pipe_fds_above_stdio(int fds[2]) {
 static pid_t proc_spawn_piped_apple(
         const char* cmd, char** argv, char* const* envp,
         const int stdin_pipe[2], const int stdout_pipe[2],
-        const int* stderr_pipe /* NULL = inherit the parent's stderr */) {
+        const int* stderr_pipe /* NULL = inherit the parent's stderr */,
+        bool sandboxed_renderer) {
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attributes;
     bool actions_initialized = false;
     bool attributes_initialized = false;
     pid_t pid = -1;
     sigset_t defaults;
+    char* empty_environment[] = {NULL};
 
     if (posix_spawn_file_actions_init(&actions) != 0) goto done;
     actions_initialized = true;
@@ -2203,12 +2293,28 @@ static pid_t proc_spawn_piped_apple(
     attributes_initialized = true;
 
     if (posix_spawn_file_actions_adddup2(
-            &actions, stdin_pipe[0], STDIN_FILENO) != 0 ||
-        posix_spawn_file_actions_adddup2(
+            &actions, stdin_pipe[0], STDIN_FILENO) != 0) {
+        goto done;
+    }
+    if (sandboxed_renderer) {
+        if (posix_spawn_file_actions_addopen(
+                &actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
+            posix_spawn_file_actions_addopen(
+                &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
+#if defined(__APPLE__) && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+            posix_spawn_file_actions_addchdir(&actions, "/") != 0) {
+#else
+            posix_spawn_file_actions_addchdir_np(&actions, "/") != 0) {
+#endif
+            goto done;
+        }
+    } else if (posix_spawn_file_actions_adddup2(
             &actions, stdout_pipe[1], STDOUT_FILENO) != 0) {
         goto done;
     }
-    if (stderr_pipe) {
+    if (sandboxed_renderer) {
+        /* STDOUT/STDERR already bound to /dev/null above. */
+    } else if (stderr_pipe) {
         if (posix_spawn_file_actions_adddup2(
                 &actions, stderr_pipe[1], STDERR_FILENO) != 0 ||
             posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]) != 0 ||
@@ -2244,7 +2350,14 @@ static pid_t proc_spawn_piped_apple(
         goto done;
     }
 
-    if (posix_spawnp(
+    if (sandboxed_renderer) {
+        argv[0] = (char*)"simple-browser-renderer";
+        if (posix_spawn(
+                &pid, cmd, &actions, &attributes, argv,
+                empty_environment) != 0) {
+            pid = -1;
+        }
+    } else if (posix_spawnp(
             &pid, cmd, &actions, &attributes, argv,
             envp ? (char**)envp : *_NSGetEnviron()) != 0) {
         pid = -1;
@@ -2430,7 +2543,7 @@ static int64_t proc_spawn_piped_argv_owned_v1(
     if (!cmd || !*cmd) return -1;
     /* Split stderr is only offered on the ordinary execvp lane. */
     if (split_stderr && (sandboxed_renderer || pinned_executable_fd >= 0)) return -1;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
     if (sandboxed_renderer) return -1;
 #else
     if (sandboxed_renderer && cmd[0] != '/') return -1;
@@ -2445,7 +2558,7 @@ static int64_t proc_spawn_piped_argv_owned_v1(
     /* stdout_pipe[0] = parent reads, stdout_pipe[1] = child writes */
     int stdout_pipe[2];
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     if (sandboxed_renderer) {
         if (!proc_renderer_socketpair(stdin_pipe, stdout_pipe)) {
             proc_free(slot);
@@ -2517,7 +2630,8 @@ static int64_t proc_spawn_piped_argv_owned_v1(
 
 #ifdef __APPLE__
     pid_t pid = proc_spawn_piped_apple(
-        cmd, argv, envp, stdin_pipe, stdout_pipe, split_stderr ? stderr_pipe : NULL);
+        cmd, argv, envp, stdin_pipe, stdout_pipe,
+        split_stderr ? stderr_pipe : NULL, sandboxed_renderer);
 #else
     pid_t expected_parent = getpid();
     pid_t pid = fork();
@@ -2570,7 +2684,7 @@ static int64_t proc_spawn_piped_argv_owned_v1(
         signal(SIGPIPE, SIG_DFL);
 
         if (sandboxed_renderer) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
             char* empty_environment[] = {NULL};
             argv[0] = (char*)"simple-browser-renderer";
             if (chdir("/") != 0) _exit(127);
@@ -2882,7 +2996,7 @@ static struct RtProcSlot* proc_ref_v1(int64_t pid, int64_t generation) {
 
 int64_t rt_browser_renderer_spawn_sandboxed(
         const char* cmd, SplArray* args) {
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
     (void)cmd;
     (void)args;
     return -1;
@@ -3946,7 +4060,7 @@ int64_t rt_browser_renderer_write_stdout_some(
 int64_t rt_browser_renderer_write_protocol_some(
         const char* data, int64_t data_len, int64_t offset,
         int64_t max_bytes) {
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
     (void)data;
     (void)data_len;
     (void)offset;
@@ -4506,6 +4620,38 @@ bool rt_browser_renderer_sandbox_enter(void) {
     return true;
 }
 
+#elif defined(__APPLE__)
+
+extern int sandbox_init(const char* profile, uint64_t flags, char** errorbuf);
+extern void sandbox_free_error(char* errorbuf);
+
+bool rt_browser_renderer_sandbox_enter(void) {
+    static const char k_macos_renderer_profile[] =
+        "(version 1)"
+        "(deny default)"
+        "(allow process-info* (target self))"
+        "(allow sysctl-read)"
+        "(allow file-read-metadata)"
+        "(deny network*)"
+        "(deny file-write*)"
+        "(deny process-fork)"
+        "(deny process-exec*)";
+    char* errbuf = NULL;
+    if (sandbox_init(k_macos_renderer_profile, 0, &errbuf) != 0) {
+        if (errbuf) sandbox_free_error(errbuf);
+        return false;
+    }
+    return true;
+}
+
+bool rt_browser_renderer_sandbox_netns_active(void) {
+    return false;
+}
+
+void rt_browser_renderer_preinit_enter(int argc, char** argv, char** envp) {
+    (void)argc; (void)argv; (void)envp;
+}
+
 #else
 
 bool rt_browser_renderer_sandbox_enter(void) {
@@ -4991,7 +5137,7 @@ static pid_t posix_wait_record_peak(pid_t pid, int* status, int options) {
 }
 
 int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) {
-    if (pid <= 0) return -1;
+    if (pid <= 0 || pid > INT32_MAX) return -1;
     if (timeout_ms <= 0) {
         int status = 0;
         pid_t waited;

@@ -1,0 +1,73 @@
+"""
+## Purpose and audience
+Prevention spec for bug `private_import_baseline_stale_rows_block_all_prs_2026_11_10`.
+Exercises `scripts/check/check-private-import-baseline.shs` `--strict-stale` and
+`--prune` modes on disposable Git repositories to verify that strict mode still
+fails on stale baseline rows and `--prune` drops stale rows cleanly while
+retaining live rows.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{process_run, resolve_shell_argv, is_posix_shell_argv}
+
+fn _run_sh_with_arg(script: text, arg1: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(script)
+    expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+    var args: [text] = []
+    for a in sh_args:
+        args.push(a)
+    args.push("_")
+    args.push(arg1)
+    process_run(sh_bin, args)
+
+describe "private-import baseline stale rows prevention":
+    it "fails non-zero under --strict-stale when a baseline row is stale":
+        step("Build a disposable git repo with a promoted private fn and run --range --strict-stale")
+        val script = """set -u
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES PRIVATE_IMPORT_STRICT_STALE
+check_script=$1
+d=$(mktemp -d) || exit 2
+trap 'rm -rf -- "$d"' EXIT INT TERM HUP
+mkdir -p "$d/scripts/check" "$d/lib" || exit 2
+printf 'fn live() -> i64:\n    1\n' > "$d/lib/m.spl"
+printf 'lib/m.spl|live\n' > "$d/scripts/check/private_import_baseline.txt"
+(cd "$d" && git init -q && git config core.autocrlf false && git config user.email t@t && git config user.name t && git add -A && git commit -qm base) || exit 2
+b0=$(git -C "$d" rev-parse HEAD) || exit 2
+printf 'pub fn live() -> i64:\n    1\n' > "$d/lib/m.spl"
+git -C "$d" commit -qam promote || exit 2
+b1=$(git -C "$d" rev-parse HEAD) || exit 2
+sh "$check_script" --root "$d" --range "$b0..$b1" --strict-stale 2>&1"""
+        val (out, _err, rc) = _run_sh_with_arg(script, "scripts/check/check-private-import-baseline.shs")
+        expect(rc).to_equal(1)
+        expect(out).to_contain("FAIL")
+        expect(out).to_contain("1 stale")
+        expect(out).to_contain("lib/m.spl|live")
+
+    it "drops stale rows cleanly and keeps live rows under --prune":
+        step("Build a disposable git repo with one live row and one stale row, run --prune twice")
+        val script = """set -u
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES PRIVATE_IMPORT_STRICT_STALE
+check_script=$1
+d=$(mktemp -d) || exit 2
+trap 'rm -rf -- "$d"' EXIT INT TERM HUP
+mkdir -p "$d/scripts/check" "$d/lib" || exit 2
+printf 'fn live() -> i64:\n    1\n' > "$d/lib/m.spl"
+printf 'lib/m.spl|live\nlib/m.spl|ghost\n' > "$d/scripts/check/private_import_baseline.txt"
+(cd "$d" && git init -q && git config core.autocrlf false && git config user.email t@t && git config user.name t && git add -A && git commit -qm base) || exit 2
+prune1_out=$(sh "$check_script" --root "$d" --prune 2>&1)
+prune1_rc=$?
+after1=$(cat "$d/scripts/check/private_import_baseline.txt")
+prune2_out=$(sh "$check_script" --root "$d" --prune 2>&1)
+prune2_rc=$?
+after2=$(cat "$d/scripts/check/private_import_baseline.txt")
+printf '=== PRUNE1_RC=%s ===\n%s\n=== AFTER1 ===\n%s\n=== PRUNE2_RC=%s ===\n%s\n=== AFTER2 ===\n%s\n' "$prune1_rc" "$prune1_out" "$after1" "$prune2_rc" "$prune2_out" "$after2"
+[ "$prune1_rc" -eq 0 ] && [ "$prune2_rc" -eq 0 ]"""
+        val (out, _err, rc) = _run_sh_with_arg(script, "scripts/check/check-private-import-baseline.shs")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("=== PRUNE1_RC=0 ===")
+        expect(out).to_contain("1 stale pruned")
+        expect(out).to_contain("=== AFTER1 ===\nlib/m.spl|live\n=== PRUNE2_RC=0 ===")
+        expect(out).to_contain("0 stale, nothing pruned")
+        expect(out).to_contain("=== AFTER2 ===\nlib/m.spl|live\n")
+        expect(out.find("ghost")).to_equal(-1)

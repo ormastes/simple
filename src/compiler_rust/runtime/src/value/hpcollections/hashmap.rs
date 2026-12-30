@@ -41,10 +41,7 @@ pub extern "C" fn rt_hashmap_new() -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeHashMap;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("hash map", layout) as *mut RuntimeHashMap;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::HashMap, size as u32);
         (*ptr).registry_id = registry_id;

@@ -1,0 +1,57 @@
+# @cover src/compiler/70.backend/inline_asm.spl
+# @cover src/compiler/70.backend/backend/arm_asm.spl
+# @cover src/compiler/70.backend/backend/riscv_asm.spl
+# @cover src/compiler/70.backend/backend/riscv32_asm.spl
+# @cover src/compiler/70.backend/backend/x86_asm.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Per-architecture inline assembly helpers carry their target architecture
+
+Regression for `inline_asm_new_always_x86_64_2026-12-23`:
+`InlineAsm.new` previously hardcoded `TargetArch.X86_64` for every helper
+file, so ARM, RISC-V 64, and RISC-V 32 blocks carried the wrong `arch`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.target.{TargetArch}
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.inline_asm.{InlineAsm, AsmRegister}
+use compiler.backend.backend.arm_asm.{cpsid, nop_arm, dmb, isb}
+use compiler.backend.backend.riscv_asm.{nop_riscv, fence, ecall, mret}
+use compiler.backend.backend.riscv32_asm.{rv32_lw, rv32_sw}
+use compiler.backend.backend.x86_asm.{nop, cli, mfence}
+
+describe "inline assembly helper target architectures":
+    it "tags ARM helper blocks with TargetArch.ARM":
+        val b = cpsid()
+        expect(b.arch).to_equal(TargetArch.ARM)
+        expect(nop_arm().arch).to_equal(TargetArch.ARM)
+        expect(dmb().arch).to_equal(TargetArch.ARM)
+        expect(isb().arch).to_equal(TargetArch.ARM)
+        expect(AsmRegister.R0.is_valid_for_arch(b.arch)).to_equal(true)
+        expect(AsmRegister.Rax.is_valid_for_arch(b.arch)).to_equal(false)
+
+    it "tags RISC-V 64 helper blocks with TargetArch.RiscV64":
+        val b = nop_riscv()
+        expect(b.arch).to_equal(TargetArch.RiscV64)
+        expect(fence().arch).to_equal(TargetArch.RiscV64)
+        expect(ecall().arch).to_equal(TargetArch.RiscV64)
+        expect(mret().arch).to_equal(TargetArch.RiscV64)
+        expect(AsmRegister.X0.is_valid_for_arch(b.arch)).to_equal(true)
+        expect(AsmRegister.Rax.is_valid_for_arch(b.arch)).to_equal(false)
+
+    it "tags RISC-V 32 helper blocks with TargetArch.RiscV32":
+        val b = rv32_lw("a0", 0, "a1")
+        expect(b.arch).to_equal(TargetArch.RiscV32)
+        expect(rv32_sw("a1", 0, "a0").arch).to_equal(TargetArch.RiscV32)
+        expect(AsmRegister.X0.is_valid_for_arch(b.arch)).to_equal(true)
+        expect(AsmRegister.R0.is_valid_for_arch(b.arch)).to_equal(false)
+
+    it "keeps x86 helper blocks and InlineAsm.new default on TargetArch.X86_64":
+        val b = nop()
+        expect(b.arch).to_equal(TargetArch.X86_64)
+        expect(cli().arch).to_equal(TargetArch.X86_64)
+        expect(mfence().arch).to_equal(TargetArch.X86_64)
+        expect(InlineAsm.new(["nop"], Span.empty()).arch).to_equal(TargetArch.X86_64)
+        expect(AsmRegister.Rax.is_valid_for_arch(b.arch)).to_equal(true)
+        expect(AsmRegister.X0.is_valid_for_arch(b.arch)).to_equal(false)

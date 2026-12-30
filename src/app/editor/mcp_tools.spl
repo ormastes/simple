@@ -2,7 +2,14 @@
 #
 # IDE feature checks need a pure registry surface that does not initialize the
 # editor controller, shell out, or touch files. Runtime dispatch remains owned by
-# the full editor app; this module exposes the stable tool catalog.
+# the full editor app (editor_mcp_dispatch in mcp_tools_helpers.spl); this module
+# exposes the stable tool catalog. Every tool listed here is dispatched there.
+
+use std.common.code_mode.contracts.{
+    ToolParamV1, ToolDescriptorV1, ToolCatalogSnapshotV1,
+    cm_param, cm_tool_descriptor_from_mcp
+}
+use std.common.code_mode.catalog.{cm_catalog_build}
 
 struct McpToolDef:
     name: text
@@ -21,32 +28,131 @@ fn mcp_tool(name: text, description: text) -> McpToolDef:
         params: []
     )
 
-fn mcp_tool_with_param(name: text, description: text, param_name: text, param_type: text) -> McpToolDef:
-    McpToolDef(
-        name: name,
-        description: description,
-        params: [McpToolParam(name: param_name, param_type: param_type, required: true)]
-    )
+# Required parameters come first, in the order of the arguments.
+fn mcp_tool_with_params(name: text, description: text, required: [text], optional: [text]) -> McpToolDef:
+    var params: [McpToolParam] = []
+    for param in required:
+        params.push(McpToolParam(name: param, param_type: "text", required: true))
+    for param in optional:
+        params.push(McpToolParam(name: param, param_type: "text", required: false))
+    McpToolDef(name: name, description: description, params: params)
 
 fn editor_mcp_tools() -> [McpToolDef]:
     [
-        mcp_tool_with_param("editor.open_file", "Open a file in the editor", "path", "text"),
+        mcp_tool_with_params("editor.open_file", "Open a file in the editor", ["path"], []),
         mcp_tool("editor.read_buffer", "Read the current buffer content"),
-        mcp_tool_with_param("editor.edit", "Edit text at cursor position", "text", "text"),
-        mcp_tool_with_param("editor.search", "Search for text in the current buffer", "query", "text"),
-        mcp_tool("editor.diagnostics", "Get diagnostics for the current file"),
+        mcp_tool("editor.list_open_files", "List all open files in the editor"),
+        mcp_tool_with_params("editor.run_command", "Execute an editor command by name", ["command"], []),
         mcp_tool("editor.goto_definition", "Go to definition of the symbol at cursor"),
         mcp_tool("editor.lsp_references", "Find references for the symbol at cursor"),
         mcp_tool("editor.lsp_selection_ranges", "Request selection ranges at cursor"),
         mcp_tool("editor.lsp_document_symbols", "List document symbols for the active file"),
         mcp_tool("editor.lsp_prepare_rename", "Validate rename at the active symbol"),
+        mcp_tool_with_params("editor.lsp_rename", "Request rename edits for the symbol at cursor", ["new_name"], []),
         mcp_tool("editor.lsp_formatting", "Request formatting edits for the active file"),
         mcp_tool("editor.lsp_range_formatting", "Request range formatting edits"),
         mcp_tool("editor.lsp_signature_help", "Request signature help at cursor"),
         mcp_tool("editor.lsp_document_links", "Request document links for the active file"),
         mcp_tool("editor.lsp_folding_ranges", "Request folding ranges for the active file"),
-        mcp_tool("editor.lsp_workspace_symbols", "Request workspace symbols"),
-        mcp_tool_with_param("editor.wiki_search", "Search workspace wiki pages", "query", "text"),
-        mcp_tool_with_param("editor.wiki_open", "Open a workspace wiki page", "page", "text"),
-        mcp_tool("editor.wiki_backlinks", "List backlinks for the current wiki page")
+        mcp_tool_with_params("editor.lsp_workspace_symbols", "Request workspace symbols", [], ["query"]),
+        mcp_tool("editor.lsp_semantic_tokens", "Request semantic tokens for the active file"),
+        mcp_tool("editor.lsp_inlay_hints", "Request inlay hints for the active file"),
+        mcp_tool("editor.lsp_code_lens", "Request code lens entries for the active file"),
+        mcp_tool_with_params("editor.lsp_code_lens_resolve", "Resolve a code lens item JSON payload", ["item_json"], []),
+        mcp_tool("editor.lsp_call_hierarchy", "Request call hierarchy roots for the active symbol"),
+        mcp_tool_with_params("editor.lsp_call_hierarchy_incoming", "Request incoming calls for a call hierarchy item JSON payload", ["item_json"], []),
+        mcp_tool_with_params("editor.lsp_call_hierarchy_outgoing", "Request outgoing calls for a call hierarchy item JSON payload", ["item_json"], []),
+        mcp_tool_with_params("editor.wiki_search", "Search the content of open notes", ["query"], []),
+        mcp_tool_with_params("editor.wiki_open", "Switch to an open wiki note by its title", ["page"], []),
+        mcp_tool_with_params("editor.wiki_backlinks", "List wiki backlinks for the active or given note", [], ["path"]),
+        mcp_tool("editor.wiki_unresolved", "List unresolved wiki links in open notes"),
+        mcp_tool_with_params("editor.wiki_tags", "List open notes that contain a tag", ["tag"], []),
+        mcp_tool_with_params("editor.wiki_properties", "List frontmatter properties of the active or given note", [], ["path"]),
+        mcp_tool_with_params("editor.wiki_tasks", "List tasks in open notes: open, done or all", [], ["state"]),
+        mcp_tool_with_params("editor.wiki_quick_switch", "Search titles and paths of open notes", ["query"], []),
+        mcp_tool_with_params("editor.wiki_embeds", "List note embeds in open notes", [], ["path"]),
+        mcp_tool_with_params("editor.wiki_callouts", "List callout blocks in open notes", [], ["path"]),
+        mcp_tool_with_params("editor.wiki_attachments", "List image and attachment embeds in open notes", [], ["path"]),
+        mcp_tool_with_params("editor.wiki_graph_edges", "List wiki graph edges from links and embeds in open notes", [], ["path"]),
+        mcp_tool_with_params("editor.wiki_vault_backlinks", "List wiki backlinks across a vault root", ["root", "path"], []),
+        mcp_tool_with_params("editor.wiki_vault_unresolved", "List unresolved wiki links across a vault root", ["root"], []),
+        mcp_tool_with_params("editor.wiki_vault_tags", "List vault notes that contain a tag", ["root", "tag"], []),
+        mcp_tool_with_params("editor.wiki_vault_properties", "List frontmatter properties of a note in a vault root", ["root", "path"], []),
+        mcp_tool_with_params("editor.wiki_vault_tasks", "List tasks across a vault root: open, done or all", ["root"], ["state"]),
+        mcp_tool_with_params("editor.wiki_vault_quick_switch", "Search note titles and paths across a vault root", ["root", "query"], []),
+        mcp_tool_with_params("editor.wiki_vault_embeds", "List note embeds across a vault root", ["root"], ["path"]),
+        mcp_tool_with_params("editor.wiki_vault_callouts", "List callout blocks across a vault root", ["root"], ["path"]),
+        mcp_tool_with_params("editor.wiki_vault_attachments", "List image and attachment embeds across a vault root", ["root"], ["path"]),
+        mcp_tool_with_params("editor.wiki_vault_graph_edges", "List wiki graph edges across a vault root", ["root"], ["path"]),
+        mcp_tool_with_params("editor.wiki_vault_search", "Search note content across a vault root", ["root", "query"], []),
+        mcp_tool_with_params("editor.wiki_set_property", "Set a frontmatter property in a note on disk", ["path", "key"], ["value"]),
+        mcp_tool_with_params("editor.wiki_create_note", "Create and open a wiki note", ["path"], ["title"]),
+        mcp_tool_with_params("editor.wiki_attachment_insert", "Append an attachment embed to a note", ["target_path", "attachment_path"], ["label", "storage_dir"]),
+        mcp_tool_with_params("editor.wiki_template_preview", "Preview a template with title, date and custom variables", ["template", "title", "date"], ["vars"]),
+        mcp_tool_with_params("editor.wiki_template_list", "List Markdown templates in a folder", ["folder"], []),
+        mcp_tool_with_params("editor.wiki_template_insert", "Render a template file and append it to a note", ["template_path", "target_path", "title", "date"], ["vars"]),
+        mcp_tool_with_params("editor.wiki_daily_note", "Preview path and content of a daily note", ["date"], ["folder", "template", "title_format", "extension"]),
+        mcp_tool_with_params("editor.wiki_daily_note_create", "Create and open a daily note", ["date"], ["folder", "template", "title_format", "extension"])
     ]
+
+fn _editor_tool_is_read_only(name: text) -> bool:
+    if name == "editor.run_command" or name == "editor.lsp_rename" or name == "editor.lsp_formatting" or name == "editor.lsp_range_formatting":
+        return false
+    if name == "editor.wiki_set_property" or name == "editor.wiki_create_note" or name == "editor.wiki_attachment_insert" or name == "editor.wiki_template_insert" or name == "editor.wiki_daily_note_create":
+        return false
+    true
+
+# Project the full Editor MCP tool catalog into the shared Code Mode snapshot
+# without initializing the editor controller or activating extensions.
+pub fn editor_mcp_tools_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    val defs = editor_mcp_tools()
+    var descs: [ToolDescriptorV1] = []
+    for td in defs:
+        var params: [ToolParamV1] = []
+        var prop_parts: [text] = []
+        var req_parts: [text] = []
+        for p in td.params:
+            val json_ty = if p.param_type == "text": "string" else: p.param_type
+            params.push(cm_param(p.name, json_ty, p.name, p.required))
+            prop_parts.push("\"" + p.name + "\":{\"type\":\"" + json_ty + "\"}")
+            if p.required:
+                req_parts.push("\"" + p.name + "\"")
+        val schema = "{\"type\":\"object\",\"properties\":{" + prop_parts.join(",") + "},\"required\":[" + req_parts.join(",") + "]}"
+        val is_ro = _editor_tool_is_read_only(td.name)
+        val base = cm_tool_descriptor_from_mcp(
+            "editor-mcp",
+            "editor",
+            td.name,
+            td.description,
+            schema,
+            is_ro,
+            false,
+            is_ro,
+            false,
+            ["editor"]
+        )
+        descs.push(ToolDescriptorV1(
+            provider_instance_id: base.provider_instance_id,
+            operation_id: base.operation_id,
+            tool_name: base.tool_name,
+            namespace_alias: base.namespace_alias,
+            simple_fn_name: base.simple_fn_name,
+            summary: base.summary,
+            tags: base.tags,
+            params: params,
+            input_schema_json: base.input_schema_json,
+            output_schema_json: base.output_schema_json,
+            effect: base.effect,
+            approval: base.approval,
+            placement: base.placement,
+            required_grants: base.required_grants,
+            timeout_ms: base.timeout_ms,
+            max_result_bytes: base.max_result_bytes,
+            binding_kind: base.binding_kind,
+            binding_ref: base.binding_ref,
+            read_only: base.read_only,
+            destructive: base.destructive,
+            idempotent: base.idempotent,
+            open_world: base.open_world
+        ))
+    cm_catalog_build("editor-mcp-tools-v1", "policy-v1", "ws:editor", descs)

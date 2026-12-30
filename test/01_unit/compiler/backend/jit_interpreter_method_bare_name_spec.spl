@@ -1,0 +1,162 @@
+# @cover src/compiler/70.backend/backend/jit_interpreter.spl
+# @req REQ-SSPEC-UNIT
+"""
+# JIT interpreter: methods never share bare-name JIT state with free functions
+
+Regression for `jit_interpreter_keys_compiled_code_by_bare_name_2026-12-22`:
+`call_hir_function`, `_jit_dispatch_step`, and `try_jit_compile` must not key
+methods or static methods by bare `fn_.name`, so a method can never increment
+a free function's call counter, poison `jit_failed`, or execute a compiled free
+function of the same name.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.interp.execution.mod.{LocalExecutionManager}
+use compiler.backend.backend_types.{BackendResult, Value, backend_value_int_v1}
+use compiler.backend.jit_interpreter.{
+    JitMode,
+    JitInterpreterConfig,
+    JitInterpreterBackend
+}
+
+fn _jmn_lower(src: text, mod_name: text) -> HirModule:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, vpath, mod_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(vpath, surfaces)
+    hl.lower_module(ast)
+
+fn _jmn_find_free(hir: HirModule, name: text) -> HirFunction:
+    var found: HirFunction? = None
+    for fn_item in hir.functions.values():
+        val f: HirFunction = fn_item
+        if f.name == name and not f.is_method and not f.is_static:
+            found = Some(f)
+    found.unwrap()
+
+fn _jmn_find_method(hir: HirModule, name: text, want_static: bool) -> HirFunction:
+    var found: HirFunction? = None
+    for fn_item in hir.functions.values():
+        val f: HirFunction = fn_item
+        if f.name == name and f.is_static == want_static and (f.is_method or f.is_static):
+            found = Some(f)
+    found.unwrap()
+
+fn _jmn_int(v: Value) -> i64:
+    match v:
+        case Value.Int(n): n
+        case _: -999999
+
+describe "JitInterpreterBackend bare-name collision guard for methods":
+    it "never runs a compiled free function when calling a same-named static method":
+        val src = """
+fn get(a: i64) -> i64:
+    a * 2
+
+class P:
+    n: i64
+    static fn get(a: i64) -> i64:
+        1000 + a * 7
+"""
+        val hir = _jmn_lower(src, "jit_bare_name_static")
+        val free_get = _jmn_find_free(hir, "get")
+        val static_get = _jmn_find_method(hir, "get", true)
+
+        var em = LocalExecutionManager.auto_select()
+        expect(em.is_valid()).to_be(true)
+        val compiled = em.compile("fn get(a: i64) -> i64:\n    999999\n")
+        expect(compiled.is_ok()).to_be(true)
+        em.set_return_type("get", "i64")
+
+        var backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        backend.exec_manager = Some(em)
+        backend.jit_compiled = backend.jit_compiled.insert("get")
+        backend.jit_ret_kinds["get"] = 1
+        val ctx = backend.make_eval_context(hir)
+
+        # Control: the free function actually hits the compiled JIT sentinel.
+        val free_res = backend.call_hir_function(free_get, [backend_value_int_v1(1)], ctx, hir)
+        expect(free_res.is_ok()).to_be(true)
+        expect(_jmn_int(free_res.unwrap())).to_equal(999999)
+
+        # Static method with the same bare name must bypass the JIT entry completely.
+        val static_res = backend.call_hir_function(static_get, [backend_value_int_v1(1)], ctx, hir)
+        expect(static_res.is_ok()).to_be(true)
+        expect(_jmn_int(static_res.unwrap())).to_equal(1007)
+        expect(backend.call_counts["get"] ?? 0).to_equal(1)
+
+        em.cleanup()
+
+    it "keeps method calls out of call_counts, jit_failed, and try_jit_compile":
+        val src = """
+fn get(a: i64) -> i64:
+    a * 2
+
+class P:
+    n: i64
+    static fn get(a: i64) -> i64:
+        1000 + a * 7
+"""
+        val hir = _jmn_lower(src, "jit_bare_name_cache")
+        val static_get = _jmn_find_method(hir, "get", true)
+
+        var auto_backend = JitInterpreterBackend.new(JitInterpreterConfig(
+            mode: JitMode.Auto,
+            backend: "auto",
+            jit_threshold: 1,
+            verbose: false
+        ))
+        val ctx = auto_backend.make_eval_context(hir)
+        val r = auto_backend.call_hir_function(static_get, [backend_value_int_v1(1)], ctx, hir)
+        expect(r.is_ok()).to_be(true)
+        expect(_jmn_int(r.unwrap())).to_equal(1007)
+        expect(auto_backend.call_counts["get"] ?? 0).to_equal(0)
+        expect(auto_backend.compile_attempts).to_equal(0)
+        expect(auto_backend.jit_failed.has("get")).to_be(false)
+        expect(auto_backend.try_jit_compile(static_get, hir).is_ok()).to_be(true)
+        expect(auto_backend.compile_attempts).to_equal(0)
+        expect(auto_backend.jit_compiled.contains("get")).to_be(false)
+        expect(auto_backend.jit_failed.has("get")).to_be(false)
+
+        var strict_backend = JitInterpreterBackend.new(JitInterpreterConfig.always_jit())
+        expect(strict_backend.try_jit_compile(static_get, hir).is_err()).to_be(true)
+
+    it "runs the bug program end-to-end under Auto mode when free get is compiled":
+        val src = """
+fn get(a: i64) -> i64:
+    a * 2
+
+class P:
+    n: i64
+    fn get(a: i64) -> i64:
+        self.n + a * 1000
+
+fn main() -> i64:
+    val p = P(n: 7)
+    var t = 0
+    for i in 0..200:
+        t = t + get(1)
+    t * 10000 + p.get(1)
+"""
+        val hir = _jmn_lower(src, "jit_bare_name_e2e")
+        var backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        val res = backend.process_module(hir)
+        match res:
+            case Ok(BackendResult.Value(v)):
+                expect(_jmn_int(v)).to_equal(4001007)
+            case _:
+                expect(false).to_be(true)
+        expect(backend.call_counts["get"] ?? 0).to_equal(200)

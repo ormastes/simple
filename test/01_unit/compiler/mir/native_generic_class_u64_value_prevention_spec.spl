@@ -1,0 +1,72 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic class u64 bare fields, field writes, literal fallbacks, and i64 sibling (prevention)
+
+Prevention spec for `native_generic_class_u64_value_read_signed_2026-12-26`:
+Tests bare `T` field construction/read/write (`Cell<u64>`), unsuffixed literal
+arguments into `u64` `V` slots (`get_or(2, 40)`), high-bit u64 ordering, and
+confirms `Box<i64, i64>` signed values remain unaffected.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV_SRC = r"""
+class Cell<T>:
+    v: T
+
+    fn read() -> T:
+        self.v
+
+    me write(x: T):
+        self.v = x
+
+class Box<K, V>:
+    k: K?
+    v: V?
+
+    fn get(key: K) -> V?:
+        if self.k == Some(key):
+            return self.v
+        None
+
+    fn get_or(key: K, d: V) -> V:
+        self.get(key) ?? d
+
+    me set(key: K, val_: V):
+        self.k = Some(key)
+        self.v = Some(val_)
+
+fn main() -> i64:
+    val hi: u64 = 16000000000000000000u64
+    var c: Cell<u64> = Cell(v: hi)
+    val c1 = c.v
+    val c2 = c.read()
+    c.v = 40
+    val c3 = c.read()
+    c.write(hi)
+    val c4 = c.v > 100u64
+
+    var b: Box<i64, u64> = Box(k: None, v: None)
+    val fb = b.get_or(9, 40)
+
+    var bi: Box<i64, i64> = Box(k: Some(1), v: Some(-7))
+    val si = bi.get_or(1, 0)
+    bi.set(1, -42)
+    val si2 = bi.get_or(1, 0)
+    print "{c1} {c2} {c3} {c4} {fb} {si} {si2}"
+    0
+"""
+
+describe "Generic class u64 bare fields and signed i64 sibling (prevention), native":
+    if host_os() != "linux":
+        skip("preserves u64 in Cell<u64> and literal fallbacks while keeping Box<i64, i64> signed", "the link line uses Linux linker flags")
+    else:
+        it "preserves u64 in Cell<u64> and literal fallbacks while keeping Box<i64, i64> signed":
+            step("Compile and run generic class u64 prevention cases natively")
+            expect(native_program_output(PREV_SRC, "native_generic_class_u64_prev")).to_equal("16000000000000000000 16000000000000000000 40 true 40 -7 -42\n")

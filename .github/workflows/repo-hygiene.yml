@@ -2,14 +2,20 @@ name: Repo Hygiene Gate
 
 on:
   push:
-    branches: [main, master, develop, release_windows, release_phase3, 'release/**']
+    branches: [main, master, develop, release_windows, release_phase3]
   # pull_request removed 2026-09-27: the required job moved to
   # required-gates.yml; these advisory jobs no longer run per PR.
   workflow_dispatch:
 
+# main pushes are never cancelled (2026-09-28 / 2026-12-23): merges land every
+# few minutes, so with cancel-in-progress true no run finished on main. Release
+# branches cancel superseded push runs so rapid PR merges do not starve the
+# runner pool; the latest release push still runs to completion. The group is
+# per ref with no run id, so GitHub keeps at most one running plus one pending
+# run (a newer push replaces the PENDING one). Manual dispatches still cancel.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
   chromium-oracle-builder-contract:
@@ -540,8 +546,6 @@ jobs:
           run_guard editor-sdl-sffi-contract.shs
           run_guard error-sffi-owner-authority.shs
           run_guard fast-db-sffi-contracts.shs
-          run_guard ftp-sffi-authority.shs
-          run_guard ftp-sffi-contracts.shs
           run_guard game2d-winit-contract.shs
           run_guard glfw-sffi-contract.shs
           run_guard graphics2d-lyon-sffi-authority.shs
@@ -628,6 +632,7 @@ jobs:
           run_guard check-llm-feature-db-reference-integrity.shs
           run_guard check-llm-tooling-public-absence-rendering.shs
           run_guard check-runtime-https-openssl.shs
+          run_guard check-runtime-tls-engine.shs
           run_guard check-vulkan-provider-archive-retention.shs
           run_guard check-windows-msvc-sdk-discovery.shs
           run_guard riscv-fpga-preflight-common.shs --self-test
@@ -641,7 +646,7 @@ jobs:
           run_guard check-coupling-snapshot.shs --selftest
           run_guard check-duplicate-pub-fn-names.shs --selftest
           run_guard check-enterprise-suite-enumeration.shs --selftest
-          run_guard check-interp-builtin-list-sync.shs --selftest
+          run_guard check-interp-builtin-list-sync.shs
           run_guard check-no-new-fail-open.shs --selftest
           run_guard check-no-phantom-deep-stdlib-imports.shs --selftest
           run_guard check-spec-lane.shs --selftest
@@ -681,6 +686,44 @@ jobs:
           # textual-credits frozen-baseline guard check-llm-caret-native-closure.shs.
           run_guard check-llm-caret-claude-cli-trace.shs
           run_guard check-stage2-env-canonical-native-incremental.shs
+          # -------------------------------------------------------------------
+          # Wired 2026-12-23 (guard-wiring ratchet, lane gw-e): three guards a
+          # 2026-12-20..22 lane land left unwired. Each was RUN by hand first:
+          #   check-watchdog-proc-stat-detached-zombie  PASS — 21 detached-task
+          #       and exited-leader cases verified (perl-only fixture control;
+          #       perl ships on the hosted image)
+          #   test-windows-p4-link-capture              "Windows P4 link capture
+          #       dispatcher controls passed" (fully offline; synthesizes its
+          #       own fixture commands and capsule roots, no Windows host needed)
+          #   check-freebsd-pkg-staging                 stages fake-SDK FreeBSD
+          #       pkgs with tar + host_sha256_file only; the SDK path links
+          #       ../libexec/simple-sdk/bin/spm with a REAL symlink, which the
+          #       Windows triage host cannot create (ln: Operation not
+          #       permitted) -- plain `ln -s` on this ubuntu runner works.
+          #       First CI run confirms.
+          # -------------------------------------------------------------------
+          run_guard check-watchdog-proc-stat-detached-zombie.shs
+          run_guard test-windows-p4-link-capture.shs
+          run_guard check-freebsd-pkg-staging.shs
+          # Wired 2026-12-27 (guard-wiring ratchet, lane w5-guards):
+          # sdk-observer-evidence-v1.shs was orphaned when 0a949b9017 retired
+          # sdk-worker-observer-cycle1.yml; exercise all 30 bind+records cases.
+          ran=$((ran + 1))
+          echo "--- sdk-observer-evidence-v1.shs (30 regression cases) ---"
+          if ! SDK_OBSERVER_EVIDENCE="sh scripts/check/sdk-observer-evidence-v1.shs" \
+              sh test/01_unit/scripts/sdk_observer_evidence_test.shs; then
+            echo "ADVISORY FAIL: sdk-observer-evidence-v1.shs"
+            failed=$((failed + 1))
+          fi
+          # Wired 2026-12-30 (Wave 5F-39, guard_wiring_optout_false_exemptions_2026-08-06):
+          # 2 newly added green POSIX-shell audit guards plus the repaired
+          # runtime bundle duplicate-symbol ratchet and its 9-case selftest.
+          run_guard simple-web-2d-layer-guard.shs --selftest
+          run_guard simple-web-2d-layer-guard.shs
+          run_guard wm-single-codebase-guard.shs --selftest
+          run_guard wm-single-codebase-guard.shs
+          run_guard check-runtime-bundle-duplicate-symbols.shs --selftest
+          run_guard check-runtime-bundle-duplicate-symbols.shs
           rm -rf "$_optout_tmp"
           echo ""
           echo "newly_wired_guards_run=$ran"
@@ -690,6 +733,33 @@ jobs:
             exit 1
           fi
           echo "PASS — all $ran newly wired guard(s) passed."
+
+      # ud2 trap-stub gate exercised on real fixtures. The guard's production
+      # call site is scripts/os/build-simpleos-x86-64-desktop-engine2d-kernel.shs,
+      # whose kernel-build lane has no hosted-CI owner yet, so this step
+      # assembles two tiny x86-64 objects with the clang installed above and
+      # requires the guard to FAIL the stub fixture (rc=1, fail-closed) and
+      # PASS the clean one. Verified by hand 2026-12-23 on a clang host:
+      #   stub.o  -> rc=1, "1 function(s) compiled to 'push rbp; mov rbp,rsp; ud2' stubs"
+      #   clean.o -> rc=0, ud2_stub_count=0
+      - name: ud2 trap-stub guard exercised on assembled fixtures
+        if: ${{ !cancelled() }}
+        shell: sh
+        run: |
+          set -eu
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s\n' '.intel_syntax noprefix' '.text' \
+            '.globl stub_a' 'stub_a:' 'push rbp' 'mov rbp, rsp' 'ud2' > "$tmp/stub.s"
+          printf '%s\n' '.intel_syntax noprefix' '.text' \
+            '.globl good' 'good:' 'push rbp' 'mov rbp, rsp' 'xor eax, eax' 'pop rbp' 'ret' > "$tmp/clean.s"
+          clang --target=x86_64-unknown-none-elf -c "$tmp/stub.s" -o "$tmp/stub.o"
+          clang --target=x86_64-unknown-none-elf -c "$tmp/clean.s" -o "$tmp/clean.o"
+          if sh scripts/check/check-elf-no-ud2-stubs.shs "$tmp/stub.o"; then
+            echo 'check-elf-no-ud2-stubs missed the assembled ud2 stub fixture' >&2
+            exit 1
+          fi
+          sh scripts/check/check-elf-no-ud2-stubs.shs "$tmp/clean.o"
 
       - name: Modern SSpec lane shape gate
         if: ${{ !cancelled() }}

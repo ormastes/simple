@@ -1,0 +1,73 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Bare `Ok`/`Err` arms on the result of an imported trait method
+
+Reproducer for mir_bare_ok_imported_trait_method_return_2026_10_27: the
+consumer knows the imported trait type but not the declared return of its
+methods, so `match m.compile_module(..): case Ok(x)` was reported as
+"bare variant 'Ok' is ambiguous" when another enum declares `Ok`/`Err`.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_pair_errors(provider: text, consumer: text) -> text:
+    val log = Logger(level: 0)
+    val data_ast = parse_full_frontend(provider, "lib/api.spl", "lib.api", log)
+    val consumer_ast = parse_full_frontend(consumer, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.api"] = data_ast
+    val sources = [SourceFile(path: "lib/api.spl", content: provider, module_name: "lib.api")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var data_lowering = hirlowering_for_module("lib.api", surfaces)
+    var consumer_lowering = hirlowering_for_module("app.main", surfaces)
+    val data_hir = data_lowering.lower_module(data_ast)
+    val consumer_hir = consumer_lowering.lower_module(consumer_ast)
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["data_hir"] = data_hir
+    prescan["consumer_hir"] = consumer_hir
+    mir_lowering.prescan_module_struct_names(prescan, "data_hir")
+    mir_lowering.prescan_module_struct_names(prescan, "consumer_hir")
+    mir_lowering.prescan_module_functions_v1(prescan, "data_hir", "lib.api", data_hir.symbols)
+    val mir = mir_lowering.lower_module(consumer_hir, [data_hir, consumer_hir])
+    var out = ""
+    # A harness that lowers no function proves nothing.
+    if mir.functions.len() == 0:
+        out = out + "harness: zero MIR functions lowered\n"
+    for e in data_lowering.errors:
+        out = out + "provider hir: " + e.message + "\n"
+    for e in consumer_lowering.errors:
+        out = out + "hir: " + e.message + "\n"
+    for e in mir_lowering.errors:
+        out = out + "mir: " + e.message + "\n"
+    out
+
+val provider = "pub struct CodeOut:\n    size: i64\n\npub struct CodeErr:\n    msg: text\n\npub trait CodeMaker:\n    fn compile_module(name: text, n: i64) -> Result<CodeOut, CodeErr>\n"
+val collision = "use lib.api.*\n\nenum Reply:\n    Ok(i64)\n    Err(i64)\n\n"
+
+describe "imported trait method result as a match subject":
+    it "types bare Ok and Err arms from the declared return":
+        val body = "fn size_of(m: CodeMaker, name: text) -> i64:\n    match m.compile_module(name, 1):\n        case Ok(out): out.size\n        case Err(e): e.msg.len()\n"
+        expect(lower_pair_errors(provider, collision + body)).to_equal("")
+
+    it "types the arms when the receiver is a struct field":
+        val body = "struct Backend:\n    codegen: CodeMaker\n\nfn size_of(b: Backend, name: text) -> i64:\n    match b.codegen.compile_module(name, 1):\n        case Ok(out): out.size\n        case Err(e): e.msg.len()\n"
+        expect(lower_pair_errors(provider, collision + body)).to_equal("")
+
+    it "still reports the arms as ambiguous when the trait declares no return type":
+        val untyped = provider.replace(" -> Result<CodeOut, CodeErr>", "")
+        val body = "fn size_of(m: CodeMaker, name: text) -> i64:\n    match m.compile_module(name, 1):\n        case Ok(out): 1\n        case Err(e): 2\n"
+        expect(lower_pair_errors(untyped, collision + body).contains("bare variant 'Ok' is ambiguous")).to_equal(true)

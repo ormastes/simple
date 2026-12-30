@@ -4,7 +4,9 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: wait-verify (2026-12-08: interpreter `dict_struct_key_structural_identity_spec.spl` 6/6 + `dict_native_shape_differential_spec.spl` 6/6 PASS, `ClassInstance` arm verified in `value_impl.rs`; native/JIT layout registration decision pending)
+- Status: FIXED (2026-12-27: todo #1221 CRuby RBasic.flags-style out-of-band value-struct marker + field-layout descriptor landed across C runtime, seed Cranelift/LLVM, and pure-Simple LLVM/Cranelift; rt_dict_struct_key_hash_selfcheck.c 13/13 PASS including asserted G1-G6 while preserving class identity C1-C4)
+- Status before 2026-12-27: open (2026-12-23: a copied struct key still misses in the C runtime; native `compile` now refuses a multi-field struct key; see the shard)
+- Status before 2026-12-23: wait-verify (2026-12-08: interpreter `dict_struct_key_structural_identity_spec.spl` 6/6 + `dict_native_shape_differential_spec.spl` 6/6 PASS, `ClassInstance` arm verified in `value_impl.rs`; native/JIT layout registration decision pending)
 - Found: bootstrap lane BOOT-8 while measuring site 8
   (`stage2_stage3_route_segv_mir_json_shadow_witness_2026-09-13.md`), which this defect caused.
 - Severity: silent wrong answer. A lookup with a structurally-identical key returns nil, and
@@ -201,3 +203,40 @@ never compares equal under `rt_native_eq`.
 - `SEED` (`7822808a`) `test/01_unit/lib/common/dict_native_shape_differential_spec.spl`: `6 total, 6 passed, 0 failed`.
 - C runtime selfcheck (`src/runtime/test/rt_dict_struct_key_hash_selfcheck.c` built with `clang-23` against `src/runtime/runtime_native.c`, sha256 `b1c565cf`): `P0 PASS`, `C1 PASS`, `C2 PASS`, `C3 PASS`, `G1 struct copy lookup (known gap, not asserted): miss`, `G2 insert via struct copy (known gap, not asserted): len=2` (`RESULT: PASS (0 failure(s))`).
 - `STAGE2` (`519d0a72`) interpreter probe (`dict_struct_probe.spl`): fails at runtime with `Interpret error: dict key must be text or int at :0:0` (`exit 1`).
+
+## 2026-12-23: what is still wrong
+
+No language route tested on this date misses silently. Stage 2 `run` (built
+from `eefba6a212f`) finds a copied struct key, and Stage 2 `compile` refuses a
+struct-keyed dict with `E-MIR-STRUCT-DICT-KEY`. The open fault is in the C
+runtime: `runtime_native.c` keys a struct by address, so its selfcheck still
+reports `G1 miss` and `G2 len=2`. A native route that supports struct keys
+needs the marker from todo 1221 first.
+
+## 2026-12-23, later: correction
+
+"No language route tested misses silently" is wrong. Programs built by the seed miss, with the JIT and with `compile --native`.
+
+| Key used for the lookup (seed, `compile --native`, Cranelift) | Result |
+|---|---|
+| the same local, a loop key from `keys()`, `keys()[i]` used directly | found |
+| a `val` copy, `val k = keys()[i]`, a parameter, a copied struct field, a new equal struct | not found |
+| an equal tuple of integers | found |
+| an equal tuple that holds a struct | not found |
+
+A Stage 2 is built by the seed, so its own code has the fault. Its Dict calls go to the Rust runtime. That runtime can hash a
+registered struct by value (`value_struct_layout.rs`), but only the JIT registers layouts. Known results on Stage 2
+`12300caf1aed`: `compile --layout-optimize` doubled every function, and `@no_gc(strict)` programs are refused
+(`test/fixtures/repro/bugclose_c1/strict_two_functions.spl`; the site is from reading).
+
+Code that this Stage 2 generates is right: a struct with exactly one 64-bit integer field is keyed by value (Cranelift and
+`run`). `compile` refuses other struct keys. The sites in the compiler are listed in
+`doc/08_tracking/evidence/bugclose_c1c_2026-12-23.md`.
+
+## 2026-12-27 Closure Addendum (`t1-l6`, linux-x86_64)
+
+- **Verdict: `FIXED` (`todo #1221` landed across C runtime, Rust seed Cranelift/LLVM, and pure-Simple LLVM/Cranelift)**
+- Out-of-band CRuby `RBasic.flags`-style 64-bit header flags (`RT_BASIC_STRUCT_HEADER = 0x9100000000000000ULL | fnv1a56(name)`) and packed 42-bit field-layout descriptor (`RT_STRUCT_SIZE_HAS_LAYOUT_BIT`, skipping any `vtable_ptr` slot 0 and distinguishing `RAW64`/`BOOL`/`F64`/`F32`/`AUTO` without writing in-band tags at `[ptr + 0]` or running raw `memcmp`) are now recorded on both struct construction and struct copy (`AggregateCopy`, propagating `rt_struct_type_id(src)` when nominal type is unimported/erased).
+- `rt_core_dict_hash`, `rt_core_dict_key_eq`, and `rt_native_eq` in `src/runtime/runtime_native.c` (plus `src/runtime/runtime_memory.c`, `src/runtime/simple_core/core_{memory,string}.spl`, and Rust `src/compiler_rust/runtime/src/value/{value_struct_layout,sffi/equality}.rs`) hash and compare marked value structs structurally by field while keeping `CLASS` strictly pointer-identity keyed.
+- `src/runtime/test/rt_dict_struct_key_hash_selfcheck.c`: **13/13 PASS** in both standalone and `-DSIMPLE_RUNTIME_MEMORY_OWNER=1` composed modes (`H1`-`H2`, `P0`, `C1`-`C4`, and asserted `G1`-`G6`).
+- Seed Cranelift + LLVM integration suite `src/compiler_rust/compiler/tests/seed_struct_copy_and_dict_key_marker.rs`: **3/3 PASS**, unblocking and landing together with `seed_native_struct_copy_lost_when_type_not_imported_2026-12-25`, `seed_returned_struct_field_is_not_copied_2026-12-25`, and `seed_struct_in_list_tuple_or_optional_is_not_copied_2026-12-25`.

@@ -1,0 +1,68 @@
+"""Unit tests for macOS user-space Homebrew prefix resolution in native/shared linking."""
+
+use compiler.backend.linker.linker_wrapper.{
+    macos_homebrew_prefix,
+    macos_homebrew_prefix_from_llvm_path,
+    macos_homebrew_prefix_from_path_llvm_entries,
+    resolve_macos_homebrew_prefix_with_env
+}
+use std.io_runtime.{file_read}
+use testing.{describe, it, expect}
+
+describe "macOS user-space Homebrew prefix resolution":
+    it "preserves explicit HOMEBREW_PREFIX (stripping trailing slashes) and architecture defaults":
+        expect(macos_homebrew_prefix("/Users/yoon/h", "aarch64")).to_equal("/Users/yoon/h")
+        expect(macos_homebrew_prefix("/Users/yoon/h/", "aarch64")).to_equal("/Users/yoon/h")
+        expect(macos_homebrew_prefix("", "aarch64")).to_equal("/opt/homebrew")
+        expect(macos_homebrew_prefix("", "x86_64")).to_equal("/usr/local")
+
+    it "extracts custom Homebrew prefix from LLVM opt and Cellar paths":
+        expect(macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm")).to_equal("/Users/yoon/h")
+        expect(macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm/")).to_equal("/Users/yoon/h")
+        expect(macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm@23/bin")).to_equal("/Users/yoon/h")
+        expect(macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/Cellar/llvm/23.1.8/lib/libLLVM.dylib")).to_equal("/Users/yoon/h")
+        expect(macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/Cellar/llvm@23/23.1.8/bin/llvm-config")).to_equal("/Users/yoon/h")
+
+    it "extracts custom Homebrew prefix from Stage 3 PATH Cellar LLVM entries without <brew>/bin":
+        expect(macos_homebrew_prefix_from_path_llvm_entries(
+            "/usr/local/bin:/Users/yoon/h/Cellar/llvm/23.1.8/bin:/usr/bin:/bin"
+        )).to_equal("/Users/yoon/h")
+        expect(macos_homebrew_prefix_from_path_llvm_entries(
+            "/usr/bin:/bin"
+        )).to_equal("")
+
+    it "rejects root-level, relative, or non-LLVM opt/Cellar segments":
+        expect(macos_homebrew_prefix_from_llvm_path("")).to_equal("")
+        expect(macos_homebrew_prefix_from_llvm_path("/opt/llvm")).to_equal("")
+        expect(macos_homebrew_prefix_from_llvm_path("/Cellar/llvm/23.1.8")).to_equal("")
+        expect(macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm_other")).to_equal("")
+        expect(macos_homebrew_prefix_from_llvm_path("relative/opt/llvm")).to_equal("")
+
+    it "resolves precedence: HOMEBREW_PREFIX -> LLVM_SYS_231_PREFIX -> SIMPLE_LLVM_ROOT -> SIMPLE_LLVM_PATH -> arch default":
+        expect(resolve_macos_homebrew_prefix_with_env(
+            "/explicit/brew/", "/Users/yoon/h/opt/llvm", "/other/opt/llvm", "/third/Cellar/llvm/23", "aarch64"
+        )).to_equal("/explicit/brew")
+        expect(resolve_macos_homebrew_prefix_with_env(
+            "", "/Users/yoon/h/opt/llvm", "/other/opt/llvm", "/third/Cellar/llvm/23", "aarch64"
+        )).to_equal("/Users/yoon/h")
+        expect(resolve_macos_homebrew_prefix_with_env(
+            "", "", "/Users/yoon/h/opt/llvm", "/third/Cellar/llvm/23", "aarch64"
+        )).to_equal("/Users/yoon/h")
+        expect(resolve_macos_homebrew_prefix_with_env(
+            "", "", "", "/Users/yoon/h/Cellar/llvm/23.1.8/lib/libLLVM.dylib", "aarch64"
+        )).to_equal("/Users/yoon/h")
+        expect(resolve_macos_homebrew_prefix_with_env(
+            "", "", "", "", "aarch64"
+        )).to_equal("/opt/homebrew")
+        expect(resolve_macos_homebrew_prefix_with_env(
+            "", "", "", "", "x86_64"
+        )).to_equal("/usr/local")
+
+    it "wires detect_macos_homebrew_prefix into native, internal Mach-O, and shared linkers":
+        val native_src = file_read("src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl")
+        val shared_src = file_read("src/compiler/70.backend/linker/_LinkerWrapper/shared_linking.spl")
+        expect(native_src).to_contain("val brew_lib = detect_macos_homebrew_prefix(host_arch()) + \"/lib\"")
+        expect(native_src).to_contain("val brew_prefix = detect_macos_homebrew_prefix(host_arch())")
+        expect(native_src).to_contain("parent != \"/\" and parent != \"/usr\"")
+        expect(native_src).to_contain("if host != \"macos\" and host != \"darwin\":")
+        expect(shared_src).to_contain("detect_macos_homebrew_prefix(arch)")

@@ -1,0 +1,159 @@
+# Pure, off-by-default protected machine policy for optional LAN services.
+# Enforces independent feature gates and narrows user preferences without
+# performing any environment, filesystem, DNS, credential, or network IO.
+use std.common.config_core.server_context_types_v1.*
+use std.common.config_core.server_context_resolve_v1.*
+
+# reason: Each boolean represents one independent on/off capability gate from the Sky Dive machine policy.
+@allow(primitive_api)
+pub struct ServerMachinePolicyV1:
+    allow_outbound_scv: bool
+    allow_outbound_orchestrator: bool
+    allow_outbound_lan_inference: bool
+    allow_outbound_usage_sync: bool
+    allow_inbound_scv: bool
+    allow_inbound_controller: bool
+    allow_inbound_inference: bool
+    allow_worker_auto_join: bool
+    allow_github_publish: bool
+
+pub fn default_server_machine_policy_v1() -> ServerMachinePolicyV1:
+    ServerMachinePolicyV1(
+        allow_outbound_scv: false,
+        allow_outbound_orchestrator: false,
+        allow_outbound_lan_inference: false,
+        allow_outbound_usage_sync: false,
+        allow_inbound_scv: false,
+        allow_inbound_controller: false,
+        allow_inbound_inference: false,
+        allow_worker_auto_join: false,
+        allow_github_publish: false
+    )
+
+# reason: Predicate returns bool to match server_consumer_valid_v1 in server_context_types_v1.
+@allow(primitive_api)
+pub fn server_policy_feature_valid_v1(feature: text) -> bool:
+    [
+        "outbound-scv",
+        "outbound-orchestrator",
+        "outbound-lan-inference",
+        "outbound-usage-sync",
+        "inbound-scv",
+        "inbound-controller",
+        "inbound-inference",
+        "worker-auto-join",
+        "github-publish"
+    ].contains(feature)
+
+# User preferences may only narrow machine permissions, never widen a denial.
+pub fn server_policy_narrow_v1(machine: ServerMachinePolicyV1,
+        user: ServerMachinePolicyV1) -> ServerMachinePolicyV1:
+    ServerMachinePolicyV1(
+        allow_outbound_scv: machine.allow_outbound_scv and user.allow_outbound_scv,
+        allow_outbound_orchestrator: machine.allow_outbound_orchestrator and user.allow_outbound_orchestrator,
+        allow_outbound_lan_inference: machine.allow_outbound_lan_inference and user.allow_outbound_lan_inference,
+        allow_outbound_usage_sync: machine.allow_outbound_usage_sync and user.allow_outbound_usage_sync,
+        allow_inbound_scv: machine.allow_inbound_scv and user.allow_inbound_scv,
+        allow_inbound_controller: machine.allow_inbound_controller and user.allow_inbound_controller,
+        allow_inbound_inference: machine.allow_inbound_inference and user.allow_inbound_inference,
+        allow_worker_auto_join: machine.allow_worker_auto_join and user.allow_worker_auto_join,
+        allow_github_publish: machine.allow_github_publish and user.allow_github_publish
+    )
+
+# reason: Returns Result<bool, text> to match server_record_validate_v1 and server_config_validate_v1.
+@allow(primitive_api)
+pub fn server_policy_check_feature_v1(policy: ServerMachinePolicyV1,
+        feature: text) -> Result<bool, text>:
+    if feature == "outbound-scv":
+        if policy.allow_outbound_scv: return Ok(true)
+        return Err("server-policy-denied:outbound-scv")
+    if feature == "outbound-orchestrator":
+        if policy.allow_outbound_orchestrator: return Ok(true)
+        return Err("server-policy-denied:outbound-orchestrator")
+    if feature == "outbound-lan-inference":
+        if policy.allow_outbound_lan_inference: return Ok(true)
+        return Err("server-policy-denied:outbound-lan-inference")
+    if feature == "outbound-usage-sync":
+        if policy.allow_outbound_usage_sync: return Ok(true)
+        return Err("server-policy-denied:outbound-usage-sync")
+    if feature == "inbound-scv":
+        if policy.allow_inbound_scv: return Ok(true)
+        return Err("server-policy-denied:inbound-scv")
+    if feature == "inbound-controller":
+        if policy.allow_inbound_controller: return Ok(true)
+        return Err("server-policy-denied:inbound-controller")
+    if feature == "inbound-inference":
+        if policy.allow_inbound_inference: return Ok(true)
+        return Err("server-policy-denied:inbound-inference")
+    if feature == "worker-auto-join":
+        if policy.allow_worker_auto_join: return Ok(true)
+        return Err("server-policy-denied:worker-auto-join")
+    if feature == "github-publish":
+        if policy.allow_github_publish: return Ok(true)
+        return Err("server-policy-denied:github-publish")
+    Err("server-policy-feature-unknown")
+
+# Local selections always succeed even when all remote policy flags are off.
+# Non-local selections require outbound-orchestrator permission.
+# reason: in_container bool matches resolve_server_context_v1 parameter signature.
+@allow(primitive_api)
+pub fn resolve_server_context_with_policy_v1(config: ServerConfigV1,
+        policy: ServerMachinePolicyV1, consumer: text,
+        explicit_server: text, explicit_context: text,
+        in_container: bool) -> Result<ResolvedServerV1, text>:
+    val selected = resolve_server_context_v1(config, consumer, explicit_server,
+        explicit_context, in_container)?
+    if selected.record.transport == "local":
+        return Ok(selected)
+    server_policy_check_feature_v1(policy, "outbound-orchestrator")?
+    Ok(selected)
+
+# Implements optional default-server lookup fallback (Plan §3) while preserving
+# explicit-server precedence, Local standalone behavior, and machine denials.
+# reason: in_container bool matches resolve_server_context_v1 parameter signature.
+@allow(primitive_api)
+pub fn server_default_lookup_resolve_v1(config: ServerConfigV1,
+        policy: ServerMachinePolicyV1, consumer: text,
+        explicit_server: text, explicit_context: text,
+        in_container: bool, default_server_name: text,
+        required_feature: text) -> Result<ResolvedServerV1, text>:
+    if explicit_server != "":
+        val explicit_sel = resolve_server_context_v1(config, consumer,
+            explicit_server, explicit_context, in_container)?
+        if explicit_sel.record.transport != "local":
+            server_policy_check_feature_v1(policy, required_feature)?
+        return Ok(explicit_sel)
+    val initial = resolve_server_context_v1(config, consumer, "", explicit_context, in_container)
+    match initial:
+        case Ok(selected):
+            if selected.record.transport != "local":
+                server_policy_check_feature_v1(policy, required_feature)?
+                return Ok(selected)
+            if default_server_name == "":
+                return Ok(selected)
+            server_policy_check_feature_v1(policy, required_feature)?
+            val fallback = resolve_server_context_v1(config, consumer,
+                default_server_name, explicit_context, in_container)?
+            return Ok(ResolvedServerV1(
+                record: fallback.record,
+                consumer: fallback.consumer,
+                context: fallback.context,
+                source: "default_lookup"
+            ))
+        case Err(err):
+            if err == "server-container-local-forbidden" and default_server_name != "":
+                server_policy_check_feature_v1(policy, required_feature)?
+                val fallback = resolve_server_context_v1(config, consumer,
+                    default_server_name, explicit_context, in_container)?
+                return Ok(ResolvedServerV1(
+                    record: fallback.record,
+                    consumer: fallback.consumer,
+                    context: fallback.context,
+                    source: "default_lookup"
+                ))
+            Err(err)
+
+export ServerMachinePolicyV1
+export default_server_machine_policy_v1, server_policy_feature_valid_v1
+export server_policy_narrow_v1, server_policy_check_feature_v1
+export resolve_server_context_with_policy_v1, server_default_lookup_resolve_v1

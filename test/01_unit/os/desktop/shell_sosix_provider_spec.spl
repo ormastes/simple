@@ -1,0 +1,113 @@
+# Purpose and audience: executable unit specification for DesktopShell behind-SOSIX provider.
+# @req REQ-SSPEC-OS
+# @cover src/os/desktop/shell_sosix_provider.spl 100%
+
+use std.spec.*
+use os.services.vfs.vfs.{VfsManager}
+use os.desktop.shell_sosix_provider.{
+    wm_shell_provider_register_logger,
+    wm_shell_provider_register_clock,
+    wm_shell_provider_register_ipc_changes,
+    wm_shell_provider_register_ipc_send,
+    wm_shell_provider_register_vfs,
+    wm_shell_provider_register_vfs_manager,
+    wm_shell_provider_reset_defaults,
+    wm_shell_log_info,
+    wm_shell_log_warn,
+    wm_shell_log_error,
+    wm_shell_log_raw_println,
+    wm_shell_serial_println,
+    wm_shell_monotonic_now_us,
+    wm_shell_monotonic_deadline_us,
+    wm_shell_ipc_queue_changes,
+    wm_shell_ipc_send_bytes,
+    wm_shell_vfs_read_text,
+    wm_shell_vfs_write_text,
+    wm_shell_vfs_manager
+}
+
+var _log_calls: [text] = []
+var _last_vfs_path: text = ""
+var _last_vfs_body: text = ""
+var _last_ipc_len: i64 = 0
+
+fn _test_info(msg: text):
+    _log_calls.push("info:" + msg)
+
+fn _test_raw(msg: text):
+    _log_calls.push("raw:" + msg)
+
+fn _test_serial(msg: text):
+    _log_calls.push("serial:" + msg)
+
+fn _test_now_us() -> u64:
+    12345u64
+
+fn _test_deadline_us(now_us: u64, delta_us: u64) -> u64:
+    now_us + delta_us + 7u64
+
+fn _test_ipc_changes() -> u64:
+    99u64
+
+fn _test_ipc_send(sys_nr: u64, dst_port: u64, src_port: u64, data: [u8], tag: u64) -> i64:
+    _last_ipc_len = data.len() as i64
+    (sys_nr + dst_port + src_port) as i64
+
+fn _test_vfs_read(path: text) -> text:
+    _last_vfs_path = path
+    "pinned-ok:" + path
+
+fn _test_vfs_write(path: text, content: text) -> bool:
+    _last_vfs_path = path
+    _last_vfs_body = content
+    true
+
+fn _test_vfs_manager() -> VfsManager:
+    VfsManager.new()
+
+describe "DesktopShell behind-SOSIX provider":
+    it "dispatches logger, clock, IPC, and VFS calls through registered host callbacks":
+        _log_calls = []
+        _last_vfs_path = ""
+        _last_vfs_body = ""
+        _last_ipc_len = 0
+
+        wm_shell_provider_register_logger(_test_info, _test_raw, _test_serial)
+        wm_shell_provider_register_clock(_test_now_us, _test_deadline_us)
+        wm_shell_provider_register_ipc_changes(_test_ipc_changes)
+        wm_shell_provider_register_ipc_send(_test_ipc_send)
+        wm_shell_provider_register_vfs(_test_vfs_read, _test_vfs_write)
+        wm_shell_provider_register_vfs_manager(_test_vfs_manager)
+
+        wm_shell_log_info("a")
+        wm_shell_log_warn("b")
+        wm_shell_log_error("c")
+        wm_shell_log_raw_println("d")
+        wm_shell_serial_println("e")
+        expect(_log_calls.len()).to_equal(5)
+        expect(_log_calls[0]).to_equal("info:a")
+        expect(_log_calls[3]).to_equal("raw:d")
+        expect(_log_calls[4]).to_equal("serial:e")
+
+        expect(wm_shell_monotonic_now_us()).to_equal(12345u64)
+        expect(wm_shell_monotonic_deadline_us(100u64, 50u64)).to_equal(157u64)
+        expect(wm_shell_ipc_queue_changes()).to_equal(99u64)
+
+        val payload: [u8] = [1u8, 2u8, 3u8, 4u8]
+        expect(wm_shell_ipc_send_bytes(20u64, 5u64, 2u64, payload, 0u64)).to_equal(27)
+        expect(_last_ipc_len).to_equal(4)
+
+        expect(wm_shell_vfs_write_text("/SYS/TASKBAR.PIN", "body")).to_equal(true)
+        expect(_last_vfs_path).to_equal("/SYS/TASKBAR.PIN")
+        expect(_last_vfs_body).to_equal("body")
+        expect(wm_shell_vfs_read_text("/THEME.CSS")).to_equal("pinned-ok:/THEME.CSS")
+        expect(wm_shell_vfs_manager().mounts.len()).to_equal(0)
+
+        wm_shell_provider_reset_defaults()
+        expect(wm_shell_monotonic_now_us()).to_equal(0u64)
+        expect(wm_shell_monotonic_deadline_us(10u64, 5u64)).to_equal(15u64)
+        expect(wm_shell_ipc_queue_changes()).to_equal(0u64)
+        expect(wm_shell_ipc_send_bytes(1u64, 2u64, 3u64, payload, 0u64)).to_equal(-38)
+        expect(wm_shell_vfs_read_text("/X")).to_equal("")
+        expect(wm_shell_vfs_write_text("/X", "y")).to_equal(false)
+        expect(wm_shell_vfs_manager().mounts.len()).to_equal(0)

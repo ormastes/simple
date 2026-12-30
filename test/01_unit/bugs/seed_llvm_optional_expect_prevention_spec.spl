@@ -1,0 +1,82 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @cover src/compiler_rust/compiler/src/codegen/llvm/functions.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: optional f64, Option<f64>, and i64? expect(msg) positive and trap parity on LLVM and Cranelift
+
+Prevention spec for `seed_llvm_optional_expect_not_resolved_2026-12-24`:
+Verifies present values (including `0.0`, negative floats, `Option<f64>`, and `i64?`)
+and absent trap behavior (`None.expect(msg)` panics with caller message, rc=1, no crash)
+under both `--native --backend=llvm` and `--native --backend=cranelift`.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete, getpid}
+
+fn compile_and_run_snippet(backend: text, tag: text, src: text) -> (i64, text, text):
+    val src_path = "/tmp/seed_llvm_opt_expect_prev_{getpid()}_{backend}_{tag}.spl"
+    val out_bin = "/tmp/seed_llvm_opt_expect_prev_{getpid()}_{backend}_{tag}"
+    file_write(src_path, src)
+    val (co, ce, c_rc) = process_run(simple_binary(), ["compile", "--native", "--backend={backend}", "-o", out_bin, src_path])
+    file_delete(src_path)
+    if c_rc != 0:
+        return (1000 + c_rc, co.trim(), ce.trim())
+    val (ro, re, r_rc) = process_run(out_bin, [])
+    file_delete(out_bin)
+    (r_rc, ro.trim(), re.trim())
+
+val POS_SRC = """
+fn get_opt_f64(flag: bool) -> Option<f64>:
+    if flag:
+        return Some(0.5)
+    None
+
+fn main():
+    val k: f64? = 0.5
+    val z: f64? = 0.0
+    val neg: f64? = -3.25
+    val o: Option<f64> = Some(1.25)
+    val o2 = get_opt_f64(true)
+    val i: i64? = 42
+    val iz: i64? = 0
+    print "{k.expect("m1")} {z.expect("m2")} {neg.expect("m3")} {o.expect("m4")} {o2.expect("m5")} {i.expect("m6")} {iz.expect("m7")}"
+"""
+
+val NEG_OPT_SRC = """
+fn main():
+    val k: Option<f64> = None
+    print "{k.expect("missing opt float none")}"
+"""
+
+val NEG_SHORTHAND_SRC = """
+fn main():
+    val k: f64? = None
+    print "{k.expect("missing shorthand float")}"
+"""
+
+describe "Seed LLVM optional expect positive and negative parity (prevention)":
+    it "returns exact values for f64?, Option<f64>, and i64? including zero on LLVM and Cranelift":
+        val (l_rc, l_out, _l_err) = compile_and_run_snippet("llvm", "pos", POS_SRC)
+        expect(l_rc).to_equal(0)
+        expect(l_out).to_equal("0.5 0.0 -3.25 1.25 0.5 42 0")
+
+        val (c_rc, c_out, _c_err) = compile_and_run_snippet("cranelift", "pos", POS_SRC)
+        expect(c_rc).to_equal(0)
+        expect(c_out).to_equal("0.5 0.0 -3.25 1.25 0.5 42 0")
+
+    it "traps cleanly with the caller message on absent Option<f64> and f64? without crashing":
+        val (lo_rc, lo_out, lo_err) = compile_and_run_snippet("llvm", "neg_opt", NEG_OPT_SRC)
+        expect(lo_rc).to_equal(1)
+        expect("{lo_out} {lo_err}").to_contain("missing opt float none")
+
+        val (ls_rc, ls_out, ls_err) = compile_and_run_snippet("llvm", "neg_short", NEG_SHORTHAND_SRC)
+        expect(ls_rc).to_equal(1)
+        expect("{ls_out} {ls_err}").to_contain("missing shorthand float")
+
+        val (co_rc, co_out, co_err) = compile_and_run_snippet("cranelift", "neg_opt", NEG_OPT_SRC)
+        expect(co_rc).to_equal(1)
+        expect("{co_out} {co_err}").to_contain("missing opt float none")
+
+        val (cs_rc, cs_out, cs_err) = compile_and_run_snippet("cranelift", "neg_short", NEG_SHORTHAND_SRC)
+        expect(cs_rc).to_equal(1)
+        expect("{cs_out} {cs_err}").to_contain("missing shorthand float")

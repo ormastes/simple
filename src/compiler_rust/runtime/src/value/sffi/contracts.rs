@@ -13,6 +13,7 @@
 /// exit 1) do. It used to print the bare message and `abort()` (exit 134).
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_panic(message_ptr: *const u8, message_len: u64) {
     let message = string_arg_or_unknown(message_ptr, message_len as i64);
     let message = if message == "<unknown>" {

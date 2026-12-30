@@ -31,13 +31,16 @@ use compiler.mir.mir_instructions.*
 val ARRAY_PARAM_PUSH_SRC = "var STASH_ARR: [[i64]] = []\n\nfn push_one(xs: [i64], v: i64) -> [i64]:\n    var out = xs\n    out = out.push(v)\n    out\n\nfn push_stash(xs: [i64], v: i64) -> [i64]:\n    STASH_ARR.push(xs)\n    var out = xs\n    out = out.push(v)\n    out\n\nfn loop_threaded(limit: i64) -> i64:\n    var acc: [i64] = []\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn param_init_copied_threaded(init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len() + init_xs.len()\n\nfn param_init_threaded(init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn mut_param_init_threaded(mut init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn loop_escaping(limit: i64) -> i64:\n    var acc: [i64] = []\n    var i: i64 = 0\n    while i < limit:\n        acc = push_stash(acc, i)\n        i = i + 1\n    acc.len()\n"
 
 fn lower_array_param_push_mir_with_nogc(nogc_strict: bool) -> MirModule:
-    val ast = parse_full_frontend(ARRAY_PARAM_PUSH_SRC, "app/main.spl", "app.main", Logger(level: 0))
+    val src = if nogc_strict: "@no_gc(strict)\n" + ARRAY_PARAM_PUSH_SRC else: ARRAY_PARAM_PUSH_SRC
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
     var modules: Dict<text, ParserModule> = {}
     modules["app.main"] = ast
-    val sources = [SourceFile(path: "app/main.spl", content: ARRAY_PARAM_PUSH_SRC, module_name: "app.main")]
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
     val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
     var lowering = hirlowering_for_module("app.main", surfaces)
-    val hir = lowering.lower_module(ast)
+    var hir = lowering.lower_module(ast)
+    if nogc_strict:
+        hir.nogc_param_effects_checked = true
     var providers: Dict<text, HirModule> = {}
     providers["app.main"] = hir
     var mir_lowering = MirLowering.new(hir.symbols)
@@ -89,4 +92,9 @@ describe "by-value array param push overwrite release":
 
     it "does not free borrowed acc under nogc_strict when init_xs was not copied":
         val mir = lower_array_param_push_mir_with_nogc(true)
+        var saw_strict_fn = false
+        for function in mir.functions.values():
+            if function.name == "param_init_threaded" or function.name.ends_with(".param_init_threaded"):
+                saw_strict_fn = function.nogc_strict
+        expect(saw_strict_fn).to_equal(true)
         expect(rt_array_free_calls_in(mir, "param_init_threaded")).to_equal(0)

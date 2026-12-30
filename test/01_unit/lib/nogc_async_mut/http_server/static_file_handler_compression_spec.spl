@@ -26,6 +26,7 @@ use std.nogc_async_mut.http_server.static_file.{
     serve_compressed_or_plain,
 }
 use std.spec.step
+use std.common.compress.brotli.{brotli_decompress}
 
 # ---------------------------------------------------------------------------
 # Payload helper — module-level, not inside it blocks.
@@ -180,35 +181,30 @@ describe "StaticFileHandler Accept-Encoding negotiation":
         # Entry count unchanged → served from cache, not recompressed.
         expect(cache.entries.len()).to_equal(1)
 
-    it "client lists gzip+br only → no supported match, identity served":
+    it "client lists gzip+br only → br, which unpacks to the file":
         # @req: REQ-LIB-HTTP_SERVER_STATIC_FILE_HANDLE-001
-        step("Verify: client lists gzip+br only → no supported match, identity served")
-        # Both gzip and br are unwired; supported_encodings() = [zstd, lz4].
-        # negotiate_encoding finds no overlap → "" → plain response.
+        step("Verify: client lists gzip+br only → br, which unpacks to the file")
         val cache = StaticCompressionCache.new(8, 1048576)
         val body = _make_text_payload()
         val resp = serve_compressed_or_plain(
             body, "text/html; charset=utf-8", "/foo.html", "gzip, br", cache
         )
-        expect(resp.status).to_equal(200)  # oracle: expected value pinned by spec
-        expect(_content_encoding_of(resp.headers)).to_equal("")
-        expect(resp.body).to_equal(body)
-        expect(cache.entries.len()).to_equal(0)  # oracle: expected value pinned by spec
+        expect(resp.status).to_equal(200)
+        expect(_content_encoding_of(resp.headers)).to_equal("br")
+        expect(resp.body).to_equal("")
+        expect(resp.body_bytes.len() < body.byte_len()).to_equal(true)
+        expect(brotli_decompress(resp.body_bytes)).to_equal(body.bytes())
 
-    it "client prefers br only → server falls back to identity (br unwired)":
+    it "client accepts br only → br, which unpacks to the file":
         # @req: REQ-LIB-HTTP_SERVER_STATIC_FILE_HANDLE-001
-        step("Verify: client prefers br only → server falls back to identity (br unwired)")
-        # br is NOT in supported_encodings(); negotiate_encoding returns ""
-        # so the helper short-circuits to plain identity. This is the
-        # "no codec match" path, not the compression-error path.
+        step("Verify: client accepts br only → br, which unpacks to the file")
         val cache = StaticCompressionCache.new(8, 1048576)
         val body = _make_text_payload()
         val resp = serve_compressed_or_plain(
             body, "text/html; charset=utf-8", "/page.html", "br", cache
         )
-        expect(resp.status).to_equal(200)  # oracle: expected value pinned by spec
-        expect(_content_encoding_of(resp.headers)).to_equal("")
-        expect(resp.body).to_equal(body)
-        expect(resp.body_bytes.len()).to_equal(0)  # oracle: expected value pinned by spec
-        # No compression happened → cache must remain empty.
-        expect(cache.entries.len()).to_equal(0)  # oracle: expected value pinned by spec
+        expect(resp.status).to_equal(200)
+        expect(_content_encoding_of(resp.headers)).to_equal("br")
+        expect(resp.body).to_equal("")
+        expect(resp.body_bytes.len() < body.byte_len()).to_equal(true)
+        expect(brotli_decompress(resp.body_bytes)).to_equal(body.bytes())

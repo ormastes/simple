@@ -1,0 +1,48 @@
+# Reproducer spec for seed_two_explicit_imports_of_one_name_last_wins_silently_2026-12-24
+#
+# Verifies that two explicit `use` lines (in entry or imported module) or two
+# `export use` lines in an imported module naming different definitions of one
+# function are refused with an ambiguity error instead of silently letting the
+# last import win.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+val PKG = "test.fixtures.compiler.entry_reexport_binding"
+
+describe "Seed two explicit imports conflict reproducer":
+    it "refuses conflicting explicit function imports in module_loader.rs":
+        val loader_rs = file_read("src/compiler_rust/compiler/src/pipeline/module_loader.rs")
+        expect(loader_rs).to_contain("define different functions; use distinct aliases")
+        expect(loader_rs).to_contain("fn resolve_function_defs")
+
+    it "rejects `use one.{pick}` beside `use two.{pick}` in interpreter and JIT when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            dir_create_all("build")
+            val entry_path = "build/_seed_two_explicit_imports_repro.spl"
+            val entry_src = "use " + PKG + ".one." + "{" + "pick" + "}\nuse " + PKG + ".two." + "{" + "pick" + "}\nfn main():\n    print(pick(1))\n"
+            file_write(entry_path, entry_src)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (_, i_err, i_code) = process_run_bounded(seed_bin, ["run", "--no-session-daemon", entry_path], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (_, j_err, j_code) = process_run_bounded(seed_bin, ["run", "--no-session-daemon", entry_path], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            file_delete(entry_path)
+            expect(i_code != 0).to_equal(true)
+            expect(i_err).to_contain("ambiguous import of `pick`")
+            expect(j_code != 0).to_equal(true)
+            expect(j_err).to_contain("ambiguous import of `pick`")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/entry_reexport_binding.rs")
+            expect(test_rs).to_contain("fn two_explicit_imports_of_different_functions_are_refused()")

@@ -47,6 +47,130 @@ fn _tldr_is_generic_fn_v1(decl: text) -> bool:
     val paren = decl.index_of("(")
     lt > 0 and (paren < 0 or lt < paren)
 
+fn _tldr_where_clause_complete_v1(clause: text) -> bool:
+    if clause == "" or clause.ends_with(","):
+        return false
+    val n = clause.byte_len()
+    var angle = 0
+    var paren = 0
+    var bracket = 0
+    var quote = 0
+    var escaped = false
+    var prev_b = -1
+    var seg_start = 0
+    var i = 0
+    while i <= n:
+        val at_end = i == n
+        val b = if at_end: 0 else: clause.byte_at(i)
+        if not at_end and quote != 0:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == quote:
+                quote = 0
+            prev_b = b
+            i = i + 1
+            continue
+        if at_end or (b == 44 and angle == 0 and paren == 0 and bracket == 0):
+            val seg = clause.substring(seg_start, i).trim()
+            val colon = seg.index_of(":")
+            if colon <= 0 or seg.substring(colon + 1, seg.byte_len()).trim() == "":
+                return false
+            seg_start = i + 1
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 60:
+            angle = angle + 1
+        elif b == 62 and prev_b != 45:
+            angle = angle - 1
+            if angle < 0:
+                return false
+        elif b == 40:
+            paren = paren + 1
+        elif b == 41:
+            paren = paren - 1
+            if paren < 0:
+                return false
+        elif b == 91:
+            bracket = bracket + 1
+        elif b == 93:
+            bracket = bracket - 1
+            if bracket < 0:
+                return false
+        prev_b = b
+        i = i + 1
+    quote == 0 and angle == 0 and paren == 0 and bracket == 0
+
+fn _tldr_is_complete_generic_impl_v1(decl: text) -> bool:
+    val clean = module_tldr_strip_line_comment_v1(decl).trim()
+    if not clean.starts_with("impl<") or not clean.ends_with(":"):
+        return false
+    val body = clean.substring(0, clean.byte_len() - 1).trim()
+    val n = body.byte_len()
+    var angle = 0
+    var paren = 0
+    var bracket = 0
+    var quote = 0
+    var escaped = false
+    var prev_b = -1
+    var after_head_pos = -1
+    var i = 4
+    while i < n:
+        val b = body.byte_at(i)
+        if quote != 0:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == quote:
+                quote = 0
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            quote = b
+        elif b == 60:
+            angle = angle + 1
+        elif b == 62 and prev_b != 45:
+            angle = angle - 1
+            if angle < 0:
+                return false
+            if angle == 0 and paren == 0 and bracket == 0 and after_head_pos < 0:
+                after_head_pos = i + 1
+        elif b == 40:
+            paren = paren + 1
+        elif b == 41:
+            paren = paren - 1
+            if paren < 0:
+                return false
+        elif b == 91:
+            bracket = bracket + 1
+        elif b == 93:
+            bracket = bracket - 1
+            if bracket < 0:
+                return false
+        prev_b = b
+        i = i + 1
+    if quote != 0 or angle != 0 or paren != 0 or bracket != 0 or after_head_pos <= 4:
+        return false
+    val rest = body.substring(after_head_pos, n).trim()
+    if rest == "" or rest == "where" or rest.ends_with(" where") or rest.starts_with("where "):
+        return false
+    val w = rest.index_of(" where ")
+    if w >= 0:
+        val clause = rest.substring(w + 7, rest.byte_len()).trim()
+        return _tldr_where_clause_complete_v1(clause)
+    true
+
+# Classifies a visibility-stripped top-level source header as an `impl` or
+# `extend` block, including complete single-line generic `impl<...>` headers.
+# reason: single raw declaration header string has no domain wrapper type
+@allow(primitive_api)
+pub fn module_tldr_is_impl_decl_v1(decl: text) -> bool:
+    decl.starts_with("impl ") or decl.starts_with("extend ") or
+        _tldr_is_complete_generic_impl_v1(decl)
+
 pub fn module_tldr_section_kind_v1(line: text) -> text:
     """Section kind for one top-level source line; "" when it starts no section."""
     if line == "" or line.starts_with(" ") or line.starts_with("\t") or line.starts_with("#"):
@@ -68,7 +192,7 @@ pub fn module_tldr_section_kind_v1(line: text) -> text:
         return "type"
     if decl.starts_with("val ") or decl.starts_with("const "):
         return "const"
-    if decl.starts_with("impl ") or decl.starts_with("extend "):
+    if module_tldr_is_impl_decl_v1(decl):
         return "impl"
     if _tldr_is_generic_fn_v1(decl):
         return "generic"
@@ -84,6 +208,8 @@ fn _tldr_member_header_v1(line: text) -> bool:
 # reason: a signed paren count over raw source text has no domain type
 @allow(primitive_api)
 pub fn module_tldr_paren_delta_v1(line: text) -> i64:
+    if not line.contains("(") and not line.contains(")"):
+        return 0
     var depth = 0
     var in_str = false
     var escaped = false
@@ -109,10 +235,198 @@ pub fn module_tldr_paren_delta_v1(line: text) -> i64:
         i = i + 1
     depth
 
+fn _tldr_is_ident_char_v1(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+
+fn _tldr_line_calls_ident_v1(line: text, name: text) -> bool:
+    val needle = name + "("
+    if not line.contains(needle):
+        return false
+    val nlen = needle.byte_len()
+    val llen = line.byte_len()
+    if nlen == 0 or llen < nlen:
+        return false
+    val n0 = needle.byte_at(0)
+    var pos = 0
+    val limit = llen - nlen
+    while pos <= limit:
+        if line.byte_at(pos) == n0:
+            var matched = true
+            var k = 1
+            while k < nlen:
+                if line.byte_at(pos + k) != needle.byte_at(k):
+                    matched = false
+                    break
+                k = k + 1
+            if matched:
+                if pos == 0:
+                    return true
+                val pb = line.byte_at(pos - 1)
+                if pb != 46 and not _tldr_word_byte_v1(pb):
+                    return true
+        pos = pos + 1
+    false
+
+# Whether `body_line` uses any pre-parsed bare parameter name from `bare`.
+# reason: pre-parsed bare parameter names and raw body line have no domain type
+@allow(primitive_api)
+pub fn module_tldr_line_uses_bare_param_v1(bare: [text], body_line: text) -> bool:
+    if bare.len() == 0:
+        return false
+    val piped = body_line.contains("|>")
+    val first = _tldr_leading_word_v1(body_line)
+    for name in bare:
+        if name == first or (piped and body_line.contains(name)) or _tldr_line_calls_ident_v1(body_line, name):
+            return true
+    false
+
+# Whether `body_line`, a body line under the one-line `header`, calls
+# a bare (untyped, no default) parameter of it: `fn apply(f, x) -> i64: f(x)`
+# or multi-statement `val r = f(x)` / `return f(x)`.
+# An importer must not take such parameters for `any`
+# (module_surface_calls_unannotated_param_v1), so every body-dropping form of a
+# module keeps this fact. Textual and wide: a false hit only keeps more source.
+# reason: header and body line are raw source text with no domain type
+@allow(primitive_api)
+pub fn module_tldr_calls_bare_param_v1(raw_header: text, body_line: text) -> bool:
+    val header = module_tldr_fn_decl_v1(raw_header)
+    if header.index_of("(") < 0:
+        return false
+    module_tldr_line_uses_bare_param_v1(module_tldr_bare_param_names_v1(header), body_line)
+
+# Names of the parameters of `header` (from its `fn` / `me` keyword on) that
+# have neither a type nor a default; a modifier before the name (`mut f`) is
+# dropped.
+# reason: one raw header line has no domain type
+@allow(primitive_api)
+pub fn module_tldr_bare_param_names_v1(header: text) -> [text]:
+    var names: [text] = []
+    val open = header.index_of("(")
+    if open < 0:
+        return names
+    for piece in header.substring(open + 1, module_tldr_params_end_v1(header, open)).split(","):
+        if not piece.contains(":") and not piece.contains("="):
+            val words = piece.trim().split(" ")
+            val name = words[words.len() - 1]
+            if name != "":
+                names.push(name)
+    names
+
+# `header` from its `fn` / `me` keyword on: visibility (`pub`, `pub(package)`)
+# and the modifiers before the keyword are dropped, so the first "(" is the
+# parameter list. A line that declares no function comes back unchanged.
+# reason: one raw source line has no domain type
+@allow(primitive_api)
+pub fn module_tldr_fn_decl_v1(header: text) -> text:
+    var rest = module_tldr_strip_pub_v1(header.trim())
+    var stripping = true
+    while stripping:
+        stripping = false
+        if rest.starts_with("async "):
+            rest = rest.substring(6)
+            stripping = true
+        elif rest.starts_with("export "):
+            rest = rest.substring(7)
+            stripping = true
+        elif rest.starts_with("static "):
+            rest = rest.substring(7)
+            stripping = true
+        elif rest.starts_with("const "):
+            rest = rest.substring(6)
+            stripping = true
+        elif rest.starts_with("extern "):
+            rest = rest.substring(7)
+            stripping = true
+    if rest.starts_with("fn ") or rest.starts_with("me "): rest else: header
+
+# `f` of `f(x)`, `(f)(x)`, `(\tf)(x)`, `(f(x))`, `(f` (split callee) and
+# `f "x"`; "" for `f` alone or `f.x`.
+fn _tldr_leading_word_v1(line: text) -> text:
+    var start = 0
+    val n = line.byte_len()
+    while start < n and (line.byte_at(start) == 40 or line.byte_at(start) == 32 or line.byte_at(start) == 9):
+        start = start + 1
+    var end = start
+    while end < n and _tldr_word_byte_v1(line.byte_at(end)):
+        end = end + 1
+    if end == start:
+        return ""
+    if end == n:
+        if line.byte_at(0) == 40:
+            return line.substring(start, end)
+        return ""
+    if line.byte_at(end) == 46:
+        return ""
+    line.substring(start, end)
+
+fn _tldr_word_byte_v1(b: i64) -> bool:
+    b == 95 or (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+# `raw_line` without its trailing `#` comment; a `#` inside a string stays.
+# reason: one raw source line has no domain type
+@allow(primitive_api)
+pub fn module_tldr_strip_line_comment_v1(raw_line: text) -> text:
+    if not raw_line.contains("#"):
+        return raw_line
+    var in_dq = false
+    var in_sq = false
+    var escaped = false
+    var i = 0
+    val n = raw_line.byte_len()
+    while i < n:
+        val b = raw_line.byte_at(i)
+        if in_dq:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_dq = false
+        elif in_sq:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 39:
+                in_sq = false
+        else:
+            if b == 34:
+                in_dq = true
+            elif b == 39:
+                in_sq = true
+            elif b == 35:
+                return raw_line.substring(0, i)
+        i = i + 1
+    raw_line
+
+# Byte offset of the `)` that closes the `(` at `open`, or the header's end.
+# reason: a byte offset into raw source text has no domain type
+@allow(primitive_api)
+pub fn module_tldr_params_end_v1(header: text, open: i64) -> i64:
+    var depth = 0
+    var quote = 0
+    var i = open
+    while i < header.byte_len():
+        val b = header.byte_at(i)
+        if quote != 0:
+            if b == 92: i = i + 1
+            elif b == quote: quote = 0
+        elif b == 34 or b == 39: quote = b
+        elif b == 40: depth = depth + 1
+        elif b == 41:
+            depth = depth - 1
+            if depth == 0: return i
+        i = i + 1
+    i
+
 # Shared lexical state for section collection and scalar summary scanning.
 # reason: single-line triple-quote state transition over raw source text has no domain type
 @allow(primitive_api)
 pub fn module_tldr_scan_triple_state_v1(line: text, start_in_block: bool) -> bool:
+    # Only a triple quote changes the state; the byte scan below is the
+    # summary's largest cost and most lines have none.
+    if not line.contains("\"\"\""):
+        return start_in_block
     var in_block = start_in_block
     var in_dq = false
     var in_sq = false
@@ -164,71 +478,311 @@ pub fn module_tldr_scan_triple_state_v1(line: text, start_in_block: bool) -> boo
     in_block
 
 fn _tldr_block_end_v1(lines: [text], start: i64) -> i64:
+    val n = lines.len()
     var end = start + 1
-    var in_triple = module_tldr_scan_triple_state_v1(lines[start], false)
-    while end < lines.len():
+    val head = lines[start]
+    var in_triple = if head.contains("\"\"\""): module_tldr_scan_triple_state_v1(head, false) else: false
+    while end < n:
         val line = lines[end]
-        if not in_triple and line != "" and not line.starts_with(" ") and not line.starts_with("\t"):
-            break
-        in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
+        if not in_triple and line != "":
+            val b0 = line.byte_at(0)
+            if b0 != 32 and b0 != 9:
+                break
+        if in_triple or line.contains("\"\"\""):
+            in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
         end = end + 1
     end
+
+# Comment- and quote-aware check for an unclosed generic type-parameter list,
+# parameter list, or generic/bracketed return type after `->` in a `fn`/`me`
+# header (stopping at the header's closing `:` so inline bodies like `x < 0`
+# or untyped `fn foo(x: i64): # -> [` never match).
+# reason: single raw declaration header string has no domain wrapper type
+@allow(primitive_api)
+pub fn module_tldr_fn_header_unbalanced_v1(header_scan: text) -> bool:
+    val fn_decl = module_tldr_fn_decl_v1(header_scan)
+    if not fn_decl.starts_with("fn ") and not fn_decl.starts_with("me "):
+        return false
+    val n = fn_decl.byte_len()
+    var i = 3
+    var q = 0
+    var esc = false
+    var in_comment = false
+    var angle = 0
+    var prev_b = -1
+    var open = -1
+    while i < n:
+        val b = fn_decl.byte_at(i)
+        if in_comment:
+            if b == 10:
+                in_comment = false
+                esc = false
+                prev_b = -1
+            i = i + 1
+            continue
+        if q != 0:
+            if b == 10:
+                esc = false
+            elif esc:
+                esc = false
+            elif b == 92:
+                esc = true
+            elif b == q:
+                q = 0
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 35:
+            in_comment = true
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            q = b
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 60:
+            angle = angle + 1
+        elif b == 62 and prev_b != 45:
+            if angle > 0:
+                angle = angle - 1
+        elif b == 40 and angle == 0:
+            open = i
+            break
+        elif b == 58 and angle == 0:
+            return false
+        prev_b = b
+        i = i + 1
+    if open < 0:
+        return angle > 0
+    var paren = 0
+    var close = -1
+    i = open
+    q = 0
+    esc = false
+    in_comment = false
+    while i < n:
+        val b = fn_decl.byte_at(i)
+        if in_comment:
+            if b == 10:
+                in_comment = false
+                esc = false
+            i = i + 1
+            continue
+        if q != 0:
+            if b == 10:
+                esc = false
+            elif esc:
+                esc = false
+            elif b == 92:
+                esc = true
+            elif b == q:
+                q = 0
+            i = i + 1
+            continue
+        if b == 35:
+            in_comment = true
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            q = b
+            i = i + 1
+            continue
+        if b == 40:
+            paren = paren + 1
+        elif b == 41:
+            paren = paren - 1
+            if paren == 0:
+                close = i
+                break
+        i = i + 1
+    if close < 0:
+        return true
+    var saw_arrow = false
+    angle = 0
+    paren = 0
+    var bracket = 0
+    var brace = 0
+    prev_b = -1
+    q = 0
+    esc = false
+    in_comment = false
+    i = close + 1
+    while i < n:
+        val b = fn_decl.byte_at(i)
+        if in_comment:
+            if b == 10:
+                in_comment = false
+                esc = false
+                prev_b = -1
+            i = i + 1
+            continue
+        if q != 0:
+            if b == 10:
+                esc = false
+            elif esc:
+                esc = false
+            elif b == 92:
+                esc = true
+            elif b == q:
+                q = 0
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 35:
+            in_comment = true
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            q = b
+            prev_b = b
+            i = i + 1
+            continue
+        if not saw_arrow:
+            if b == 58:
+                return false
+            if prev_b == 45 and b == 62:
+                saw_arrow = true
+        else:
+            if b == 58 and angle == 0 and paren == 0 and bracket == 0 and brace == 0:
+                return false
+            elif b == 60:
+                angle = angle + 1
+            elif b == 62 and prev_b != 45:
+                if angle > 0:
+                    angle = angle - 1
+            elif b == 40:
+                paren = paren + 1
+            elif b == 41:
+                if paren > 0:
+                    paren = paren - 1
+            elif b == 91:
+                bracket = bracket + 1
+            elif b == 93:
+                if bracket > 0:
+                    bracket = bracket - 1
+            elif b == 123:
+                brace = brace + 1
+            elif b == 125:
+                if brace > 0:
+                    brace = brace - 1
+        prev_b = b
+        i = i + 1
+    saw_arrow and (angle > 0 or paren > 0 or bracket > 0 or brace > 0)
 
 # The section block owned by the top-level declaration at 0-based line `index`
 # (leading `@attribute` lines are skipped to reach the declaration). "" when
 # that line is not a top-level declaration.
 pub fn module_tldr_block_at_v1(lines: [text], index: i64, kind: text) -> text:
+    val n = lines.len()
     var start = index
-    while start >= 0 and start < lines.len() and lines[start].starts_with("@"):
+    while start >= 0 and start < n and lines[start].starts_with("@"):
         start = start + 1
-    if start < 0 or start >= lines.len():
+    if start < 0 or start >= n:
         return ""
     val head = lines[start]
     if head == "" or head.starts_with(" ") or head.starts_with("\t") or head.starts_with("#"):
         return ""
+    if kind != "impl":
+        var block: [text] = [head]
+        var in_triple = if head.contains("\"\"\""): module_tldr_scan_triple_state_v1(head, false) else: false
+        val is_generic = kind == "generic"
+        var header_scan = head.trim()
+        var header_open = is_generic and not in_triple and module_tldr_fn_header_unbalanced_v1(header_scan)
+        var j = start + 1
+        while j < n:
+            val line = lines[j]
+            if not in_triple and not header_open and line != "":
+                val b0 = line.byte_at(0)
+                if b0 != 32 and b0 != 9:
+                    break
+            if in_triple or line.contains("\"\"\""):
+                in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
+            block.push(line)
+            if header_open:
+                if in_triple:
+                    header_open = false
+                else:
+                    header_scan = header_scan + "\n" + line.trim()
+                    header_open = module_tldr_fn_header_unbalanced_v1(header_scan)
+            j = j + 1
+        while block.len() > 1 and block[block.len() - 1].trim() == "":
+            val _ = block.pop()
+        return block.join("\n")
     val end = _tldr_block_end_v1(lines, start)
     var last = end - 1
     while last > start and lines[last].trim() == "":
         last = last - 1
     var block: [text] = [head]
     var j = start + 1
-    var in_triple = module_tldr_scan_triple_state_v1(head, false)
+    var in_triple = if head.contains("\"\"\""): module_tldr_scan_triple_state_v1(head, false) else: false
     while j <= last:
+        val line = lines[j]
         val was_in_triple = in_triple
-        in_triple = module_tldr_scan_triple_state_v1(lines[j], in_triple)
-        if kind != "impl":
-            block.push(lines[j])
-        elif not was_in_triple and _tldr_member_header_v1(lines[j]):
+        if in_triple or line.contains("\"\"\""):
+            in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
+        if not was_in_triple and _tldr_member_header_v1(line):
             # Keep the continuation lines of a multi-line parameter list, or
             # the stub reads `me f(` followed by the next member and fails
             # to parse (the summary surface then falls back to a full parse).
-            block.push(lines[j])
-            var depth = module_tldr_paren_delta_v1(lines[j])
+            block.push(line)
+            var depth = module_tldr_paren_delta_v1(line)
             while depth > 0 and j + 1 <= last:
                 j = j + 1
-                in_triple = module_tldr_scan_triple_state_v1(lines[j], in_triple)
-                block.push(lines[j])
-                depth = depth + module_tldr_paren_delta_v1(lines[j])
+                val cont = lines[j]
+                if in_triple or cont.contains("\"\"\""):
+                    in_triple = module_tldr_scan_triple_state_v1(cont, in_triple)
+                block.push(cont)
+                depth = depth + module_tldr_paren_delta_v1(cont)
         j = j + 1
     block.join("\n")
 
-pub fn module_tldr_sections_of_source_v1(source: text) -> [text]:
-    """Ordered "<kind>|<block text>" entries extracted from `source`."""
-    val lines = source.replace("\r\n", "\n").split("\n")
+# Splits raw source into LF-delimited lines, skipping the copy when no CRLF exists.
+# reason: raw source text split into lines has no domain wrapper type
+@allow(primitive_api)
+pub fn module_tldr_split_lines_v1(source: text) -> [text]:
+    val normalized = if source.contains("\r\n"): source.replace("\r\n", "\n") else: source
+    normalized.split("\n")
+
+# Ordered "<kind>|<block text>" entries extracted from pre-split LF `lines`.
+# `has_triple` lets callers skip per-line `"""` probes when the whole source has none.
+# reason: line array and boolean fast-path flag in, wire-format section rows out
+@allow(primitive_api)
+pub fn module_tldr_sections_of_lines_v1(lines: [text]) -> [text]:
+    _tldr_sections_of_lines_with_triple_v1(lines, true)
+
+fn _tldr_sections_of_lines_with_triple_v1(lines: [text], has_triple: bool) -> [text]:
+    val n = lines.len()
     var out: [text] = []
     var i = 0
     var in_triple = false
-    while i < lines.len():
+    while i < n:
+        val line = lines[i]
         val was_in_triple = in_triple
-        in_triple = module_tldr_scan_triple_state_v1(lines[i], in_triple)
-        if not was_in_triple:
-            val kind = module_tldr_section_kind_v1(lines[i])
-            if kind != "":
-                out.push(kind + "|" + module_tldr_block_at_v1(lines, i, kind))
+        if has_triple and (in_triple or line.contains("\"\"\"")):
+            in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
+        if not was_in_triple and line != "":
+            val b0 = line.byte_at(0)
+            if b0 != 32 and b0 != 9 and b0 != 35:
+                val kind = module_tldr_section_kind_v1(line)
+                if kind != "":
+                    out.push(kind + "|" + module_tldr_block_at_v1(lines, i, kind))
         # Visit body lines too: a literal may contain unindented declaration
         # text. Skipping by indentation loses its lexical opening delimiter.
         i = i + 1
     out
+
+# Ordered "<kind>|<block text>" entries when caller already scanned `source.contains("\"\"\"")`.
+# reason: line array and boolean fast-path flag in, wire-format section rows out
+@allow(primitive_api)
+pub fn module_tldr_sections_of_lines_fast_v1(lines: [text], has_triple: bool) -> [text]:
+    _tldr_sections_of_lines_with_triple_v1(lines, has_triple)
+
+pub fn module_tldr_sections_of_source_v1(source: text) -> [text]:
+    """Ordered "<kind>|<block text>" entries extracted from `source`."""
+    _tldr_sections_of_lines_with_triple_v1(module_tldr_split_lines_v1(source), source.contains("\"\"\""))
 
 pub fn module_tldr_sections_render_v1(entries: [text]) -> text:
     var parts: [text] = []
@@ -248,8 +802,28 @@ fn _tldr_kind_valid_v1(kind: text) -> bool:
         kind == "generic-template" or kind == "generic-spec" or kind == "generic-spec-ctx" or
         kind == "surface" or
         kind == "surface-digest" or
-        kind == "export" or kind == "decl" or kind == "fallback" or kind == "use" or
+        kind == "export" or kind == "decl" or kind == "decls" or kind == "fallback" or kind == "use" or
         kind == "aspect-decl" or kind == "join-point"
+
+fn _tldr_has_prefix_at_v1(s: text, pos: i64, prefix: text) -> bool:
+    val plen = prefix.byte_len()
+    if pos < 0 or pos + plen > s.byte_len():
+        return false
+    var i = 0
+    while i < plen:
+        if s.byte_at(pos + i) != prefix.byte_at(i):
+            return false
+        i = i + 1
+    true
+
+fn _tldr_find_byte_from_v1(s: text, pos: i64, needle: i64) -> i64:
+    val n = s.byte_len()
+    var i = pos
+    while i < n:
+        if s.byte_at(i) == needle:
+            return i
+        i = i + 1
+    -1
 
 # Parses the section records at the start of `text`. Returns (entries,
 # consumed bytes); consumed is -1 when any record is malformed. A record
@@ -257,12 +831,13 @@ fn _tldr_kind_valid_v1(kind: text) -> bool:
 pub fn module_tldr_sections_parse_v1(text: text) -> ([text], i64):
     var entries: [text] = []
     var pos = 0
-    while text.substring(pos).starts_with(TLDR_SECTION_PREFIX_V1):
-        val rest = text.substring(pos)
-        val nl = rest.index_of("\n")
+    val total_len = text.byte_len()
+    val prefix_len = TLDR_SECTION_PREFIX_V1.byte_len()
+    while _tldr_has_prefix_at_v1(text, pos, TLDR_SECTION_PREFIX_V1):
+        val nl = _tldr_find_byte_from_v1(text, pos + prefix_len, 10)
         if nl < 0:
             return ([], -1)
-        val head = rest.substring(TLDR_SECTION_PREFIX_V1.byte_len(), nl)
+        val head = text.substring(pos + prefix_len, nl)
         val sp = head.index_of(" ")
         if sp <= 0:
             return ([], -1)
@@ -271,14 +846,257 @@ pub fn module_tldr_sections_parse_v1(text: text) -> ([text], i64):
         if not _tldr_kind_valid_v1(kind) or count < 0:
             return ([], -1)
         val body_start = nl + 1
-        if body_start + count + 1 > rest.byte_len():
+        if body_start >= total_len or count > total_len - body_start - 1:
             return ([], -1)
-        if rest.substring(body_start + count, body_start + count + 1) != "\n":
+        val body_end = body_start + count
+        if text.byte_at(body_end) != 10:
             return ([], -1)
-        entries.push(kind + "|" + rest.substring(body_start, body_start + count))
-        pos = pos + body_start + count + 1
+        entries.push(kind + "|" + text.substring(body_start, body_end))
+        pos = body_end + 1
     (entries, pos)
 
-export module_tldr_section_kind_v1, module_tldr_sections_of_source_v1, module_tldr_block_at_v1
+fn _tldr_first_line(block: text) -> text:
+    val nl = block.index_of("\n")
+    if nl < 0: block else: block.substring(0, nl)
+
+fn _tldr_generic_header_matches_v1(content: text, sig: text) -> bool:
+    if _tldr_first_line(content) == sig:
+        return true
+    val sig_len = sig.byte_len()
+    val lines = content.split("\n")
+    var acc = ""
+    var i = 0
+    val line_count = lines.len()
+    while i < line_count and acc.byte_len() < sig_len:
+        val cleaned = module_tldr_strip_line_comment_v1(lines[i]).trim()
+        if cleaned != "":
+            acc = if acc == "": cleaned else: acc + " " + cleaned
+        if acc == sig:
+            return true
+        i = i + 1
+    false
+
+fn _tldr_find_section_block_v1(rows: [text], section: text, sig: text) -> text:
+    if section == "":
+        return ""
+    val prefix_len = section.byte_len()
+    val is_generic = section == "generic|"
+    var block = ""
+    for candidate in rows:
+        if candidate.starts_with(section):
+            val content = candidate.substring(prefix_len)
+            val matched = if is_generic: _tldr_generic_header_matches_v1(content, sig) else: _tldr_first_line(content) == sig
+            if matched:
+                block = content
+    block
+
+# Extract impl block headers in source order from the impls| row.
+fn _tldr_impls_source_order_v1(rows: [text]) -> [text]:
+    for row in rows:
+        if row.starts_with("impls|"):
+            val specs = row.substring(6).split("\n")
+            return specs
+    []
+
+# Extract declaration keys ("<kind> <name> id=<stable>") in source order from
+# the decls| row so surfaces rebuilt from sorted TLDR entries match source order.
+fn _tldr_decls_source_order_v1(rows: [text]) -> [text]:
+    for row in rows:
+        if row.starts_with("decls|"):
+            return row.substring(6).split("\n")
+    []
+
+fn _tldr_ordered_decl_rows_v1(rows: [text]) -> [text]:
+    val decl_order = _tldr_decls_source_order_v1(rows)
+    if decl_order.len() == 0:
+        var plain: [text] = []
+        for row in rows:
+            if row.starts_with("decl|"):
+                plain.push(row)
+        return plain
+    var used: [bool] = []
+    for _r in rows:
+        used.push(false)
+    var ordered: [text] = []
+    for key in decl_order:
+        val prefix = "decl|" + key + " "
+        var i = 0
+        while i < rows.len():
+            if not used[i] and rows[i].starts_with(prefix):
+                used[i] = true
+                ordered.push(rows[i])
+                break
+            i = i + 1
+    var rem = 0
+    while rem < rows.len():
+        if not used[rem] and rows[rem].starts_with("decl|"):
+            ordered.push(rows[rem])
+        rem = rem + 1
+    ordered
+
+# Indented member headers of an impl / trait row get a `pass` body so the stub parses.
+fn _tldr_impl_with_bodies(block: text) -> text:
+    var out: [text] = []
+    # Paren depth of a member header still open across lines (multi-line
+    # parameter list); its `pass` goes after the line that closes it.
+    var open_depth = 0
+    for line in block.split("\n"):
+        out.push(line)
+        val t = line.trim()
+        if open_depth > 0:
+            open_depth = open_depth + module_tldr_paren_delta_v1(line)
+            if open_depth <= 0 and t.ends_with(":"):
+                out.push("        pass")
+            continue
+        val d = module_tldr_strip_pub_v1(t)
+        val is_member = d.starts_with("fn ") or d.starts_with("me ") or d.starts_with("static fn ") or d.starts_with("static me ")
+        if not is_member or not line.starts_with(" "):
+            continue
+        val depth = module_tldr_paren_delta_v1(line)
+        if depth > 0:
+            open_depth = depth
+        elif t.ends_with(":"):
+            out.push("        pass")
+    out.join("\n")
+
+# Splits a `cfg=` attribute list on `;` only outside quotes, `(...)`, and `[...]`.
+fn _tldr_split_cfg_attrs_v1(cfg: text) -> [text]:
+    var attrs: [text] = []
+    val n = cfg.byte_len()
+    var q = 0
+    var esc = false
+    var paren = 0
+    var bracket = 0
+    var seg_start = 0
+    var i = 0
+    while i < n:
+        val b = cfg.byte_at(i)
+        if q != 0:
+            if esc:
+                esc = false
+            elif b == 92:
+                esc = true
+            elif b == q:
+                q = 0
+        else:
+            if b == 34 or b == 39:
+                q = b
+            elif b == 40:
+                paren = paren + 1
+            elif b == 41:
+                if paren > 0:
+                    paren = paren - 1
+            elif b == 91:
+                bracket = bracket + 1
+            elif b == 93:
+                if bracket > 0:
+                    bracket = bracket - 1
+            elif b == 59 and paren == 0 and bracket == 0:
+                val seg = cfg.substring(seg_start, i)
+                if seg != "":
+                    attrs.push(seg)
+                seg_start = i + 1
+        i = i + 1
+    if seg_start < n:
+        val tail = cfg.substring(seg_start, n)
+        if tail != "":
+            attrs.push(tail)
+    attrs
+
+# The interface stub source of a summary and "", or "" and the reason it must
+# fail closed: fallback-row, malformed-decl, untyped-fn, split-return-header
+# or cfg-conditional.
+fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
+    for row in rows:
+        if row.starts_with("fallback|"):
+            return ("", "fallback-row")
+    var parts: [text] = []
+    for row in rows:
+        if row.starts_with("use|"):
+            parts.push(row.substring(4))
+    for row in _tldr_ordered_decl_rows_v1(rows):
+        # Format: decl|<kind> <name> id=<stable> cfg=<attrs> sig=<header>
+        val body = row.substring(5)
+        val kind_end = body.index_of(" ")
+        if kind_end < 0:
+            return ("", "malformed-decl")
+        val kind = body.substring(0, kind_end)
+        val cfg_at = body.index_of(" cfg=")
+        val sig_at = body.index_of(" sig=")
+        if cfg_at < 0 or sig_at < cfg_at:
+            return ("", "malformed-decl")
+        val cfg = body.substring(cfg_at + 5, sig_at)
+        val sig = body.substring(sig_at + 5)
+        # An untyped fn's return type is inferred from its body, which the
+        # summary does not carry. A bodyless extern has no body: without `->`
+        # it returns Unit, so its header is the whole contract.
+        val sig_decl = module_tldr_strip_pub_v1(sig)
+        val sig_code = module_tldr_strip_line_comment_v1(sig)
+        if kind == "fn" and not sig_code.contains("->") and not sig_decl.starts_with("extern fn "):
+            return ("", "untyped-fn")
+        if kind == "fn" and sig_code.trim().ends_with("->"):
+            return ("", "split-return-header")
+        if cfg != "":
+            # Attributes are joined with ";", which can also occur inside an
+            # attribute's own text (`@unsafe(reason: "...ABI;@note; false ...")`).
+            # Split only at top-level `;` outside quotes, `(...)`, and `[...]`.
+            val attrs = _tldr_split_cfg_attrs_v1(cfg)
+            for attr in attrs:
+                if attr == "@else" or attr == "@else:" or attr == "@end" or
+                        attr.starts_with("@when(") or attr.starts_with("@elif("):
+                    return ("", "cfg-conditional")
+                parts.push(attr)
+        var section = ""
+        var alt_section = ""
+        if kind == "type":
+            section = "layout|"
+            alt_section = "type|"
+        elif kind == "trait":
+            section = "trait|"
+        elif kind == "const":
+            section = "const|"
+        elif kind == "fn":
+            section = "generic|"
+        var block = _tldr_find_section_block_v1(rows, section, sig)
+        if block == "":
+            block = _tldr_find_section_block_v1(rows, alt_section, sig)
+        if block != "":
+            parts.push(block)
+        elif kind == "fn" and _tldr_is_generic_fn_v1(module_tldr_fn_decl_v1(sig)) and not sig_decl.starts_with("extern "):
+            return ("", "missing-generic-body")
+        elif kind == "fn" and sig.ends_with(":"):
+            parts.push(sig + "\n    pass")
+        else:
+            parts.push(sig)
+    val impl_order = _tldr_impls_source_order_v1(rows)
+    if impl_order.len() > 0:
+        var used: [bool] = []
+        for r in rows:
+            used.push(false)
+        for header in impl_order:
+            val want = header.trim()
+            var i = 0
+            while i < rows.len():
+                val row = rows[i]
+                if not used[i] and row.starts_with("impl|") and _tldr_first_line(row.substring(5)).trim() == want:
+                    used[i] = true
+                    parts.push(_tldr_impl_with_bodies(row.substring(5)))
+                    break
+                i = i + 1
+    else:
+        for row in rows:
+            if row.starts_with("impl|"):
+                parts.push(_tldr_impl_with_bodies(row.substring(5)))
+    (parts.join("\n") + "\n", "")
+
+# reason: raw TLDR section rows in, assembled stub source and reject-reason code out
+@allow(primitive_api)
+pub fn module_tldr_stub_source_with_reason_v1(rows: [text]) -> (text, text):
+    _tldr_stub_source_or_reason_v1(rows)
+
+export module_tldr_is_impl_decl_v1, module_tldr_section_kind_v1, module_tldr_sections_of_source_v1, module_tldr_sections_of_lines_v1, module_tldr_sections_of_lines_fast_v1, module_tldr_split_lines_v1, module_tldr_block_at_v1
 export module_tldr_paren_delta_v1, module_tldr_scan_triple_state_v1, module_tldr_strip_pub_v1
 export module_tldr_sections_render_v1, module_tldr_sections_parse_v1
+export module_tldr_fn_decl_v1, module_tldr_fn_header_unbalanced_v1, module_tldr_strip_line_comment_v1
+export module_tldr_line_uses_bare_param_v1
+export module_tldr_stub_source_with_reason_v1

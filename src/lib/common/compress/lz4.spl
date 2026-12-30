@@ -26,6 +26,7 @@ pub struct CompressionOptions:
 
 val LZ4_MAGIC: i64 = 0x184D2204
 val LZ4_FRAME_MAX_BLOCK: i64 = 65536   # BD block max size 64 KiB
+val LZ4_MAX_DECOMPRESSED_BYTES: i64 = 256 * 1024 * 1024
 
 # ============================================================================
 # LZ4 block-level helpers
@@ -291,6 +292,8 @@ pub fn lz4_decompress_frame(data: [u8]) -> Result<[u8], CompressionError>:
         declared_content_size = _lz4_read_le64(data, pos)
         if declared_content_size < 0:
             return Err(CompressionError.CorruptStream("lz4 content size"))
+        if declared_content_size > LZ4_MAX_DECOMPRESSED_BYTES:
+            return Err(CompressionError.SizeLimitExceeded(LZ4_MAX_DECOMPRESSED_BYTES))
         pos = pos + 8
 
     # Header checksum byte
@@ -362,14 +365,19 @@ pub fn lz4_decompress_frame(data: [u8]) -> Result<[u8], CompressionError>:
                 return Err(CompressionError.ChecksumMismatch("lz4 block checksum mismatch"))
 
         # Decode block
+        val remaining_budget = LZ4_MAX_DECOMPRESSED_BYTES - out.len()
         if block_is_uncompressed:
+            if block_len > remaining_budget:
+                return Err(CompressionError.SizeLimitExceeded(LZ4_MAX_DECOMPRESSED_BYTES))
             var i = block_bytes_start
             while i < block_bytes_start + block_len:
                 out = out.push(data[i])
                 i = i + 1
         else:
-            # A block never decodes past the descriptor's Block Maximum Size.
-            val block_result = _lz4_decode_block(data, block_bytes_start, block_len, max_block_size)
+            # A block never decodes past the descriptor's Block Maximum Size
+            # or the overall frame output limit.
+            val block_budget = if remaining_budget < max_block_size: remaining_budget else: max_block_size
+            val block_result = _lz4_decode_block(data, block_bytes_start, block_len, block_budget)
             match block_result:
                 Ok(decoded):
                     out = _lz4_append_bytes(out, decoded)
@@ -567,7 +575,7 @@ fn _lz4_decode_block(data: [u8], start: i64, length: i64, max_out: i64 = -1) -> 
     `max_out` >= 0 bounds the decoded size: an over-long block is rejected
     before it is expanded (LZ4 can expand ~255x), not after.
     """
-    if start < 0 or length < 0 or start + length > data.len():
+    if start < 0 or length < 0 or start > data.len() or length > data.len() - start:
         return Err(CompressionError.CorruptStream("lz4 block bounds"))
     var out: [u8] = []
     var pos = start
@@ -582,15 +590,17 @@ fn _lz4_decode_block(data: [u8], start: i64, length: i64, max_out: i64 = -1) -> 
                 return Err(CompressionError.TruncatedInput("lz4 literal length truncated"))
             var extra = data[pos] as i64
             pos = pos + 1
-            while extra == 255 and pos < end:
+            while extra == 255:
+                if pos >= end:
+                    return Err(CompressionError.TruncatedInput("lz4 literal length truncated"))
                 lit_len = lit_len + 255
                 extra = data[pos] as i64
                 pos = pos + 1
             lit_len = lit_len + extra
         # Copy literals
-        if pos + lit_len > end:
+        if lit_len < 0 or lit_len > end - pos:
             return Err(CompressionError.TruncatedInput("lz4 literal overrun"))
-        if max_out >= 0 and out.len() + lit_len > max_out:
+        if max_out >= 0 and lit_len > max_out - out.len():
             return Err(CompressionError.CorruptStream("lz4 block exceeds output bound"))
         var i = 0
         while i < lit_len:
@@ -602,7 +612,7 @@ fn _lz4_decode_block(data: [u8], start: i64, length: i64, max_out: i64 = -1) -> 
             if (token & 0xF) != 0:
                 return Err(CompressionError.CorruptStream("lz4 final sequence declares match"))
             return Ok(out)
-        if pos + 2 > end:
+        if end - pos < 2:
             return Err(CompressionError.TruncatedInput("lz4 offset overrun"))
         val offset = (data[pos] as i64) | ((data[pos + 1] as i64) << 8)
         pos = pos + 2
@@ -612,14 +622,16 @@ fn _lz4_decode_block(data: [u8], start: i64, length: i64, max_out: i64 = -1) -> 
                 return Err(CompressionError.TruncatedInput("lz4 match length truncated"))
             var extra = data[pos] as i64
             pos = pos + 1
-            while extra == 255 and pos < end:
+            while extra == 255:
+                if pos >= end:
+                    return Err(CompressionError.TruncatedInput("lz4 match length truncated"))
                 match_len = match_len + 255
                 extra = data[pos] as i64
                 pos = pos + 1
             match_len = match_len + extra
         if offset == 0:
             return Err(CompressionError.CorruptStream("lz4 invalid match offset"))
-        if max_out >= 0 and out.len() + match_len > max_out:
+        if match_len < 0 or (max_out >= 0 and match_len > max_out - out.len()):
             return Err(CompressionError.CorruptStream("lz4 block exceeds output bound"))
         var j = 0
         while j < match_len:

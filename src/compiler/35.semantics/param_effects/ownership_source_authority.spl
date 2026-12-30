@@ -1,5 +1,6 @@
 # Live compiler-owned admission receipts, never deserialized as trusted proofs.
-use compiler.hir.hir_types.{HirModule, SymbolId}
+use compiler.hir.hir_function_lookup.{hir_functions_by_symbol_number_v1}
+use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_definitions.{HirFunction}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path}
@@ -84,14 +85,14 @@ pub(package) fn ownership_source_authority_matches_v1(module: HirModule, authori
     if module.functions.len() != authority.function_identities.len(): return false
     if module.nogc_param_effect_symbol_ids.len() != module.nogc_param_effects.len(): return false
     if module.nogc_param_effect_symbol_ids.len() != module.functions.len(): return false
+    val local_functions: Dict<i64, HirFunction> = hir_functions_by_symbol_number_v1(module)
     var seen: Dict<i64, bool> = {}
     var row = 0
     for id in module.nogc_param_effect_symbol_ids:
         if not budget.take() or seen.contains_key(id) or not authority.function_identities.contains_key(id): return false
         seen[id] = true
-        val key = SymbolId(id: id)
-        if not module.functions.contains_key(key): return false
-        val function: HirFunction = module.functions[key]
+        if not local_functions.has(id): return false
+        val function: HirFunction = local_functions[id]
         if function.symbol.id != id: return false
         val identity = ownership_function_identity_v1(function, module.nogc_param_effects[row], budget)
         if identity == "" or identity != authority.function_identities[id]: return false
@@ -197,13 +198,14 @@ pub(package) fn ownership_direct_effect_errors_v1(module: HirModule) -> [text]:
         if rows.contains_key(id): return ["NOGC-HIR-001: duplicate direct effect identity"]
         rows[id] = module.nogc_param_effects[row]
         row = row + 1
+    val local_functions: Dict<i64, HirFunction> = hir_functions_by_symbol_number_v1(module)
     for checked in report.functions:
-        val key = SymbolId(id: checked.symbol_id)
-        if not module.functions.contains_key(key) or not rows.contains_key(key.id):
+        val id = checked.symbol_id
+        if not local_functions.has(id) or not rows.contains_key(id):
             return ["NOGC-HIR-001: direct parameter-effect symbol mismatch"]
-        val declaration: HirFunction = module.functions[key]
-        val effects = rows[key.id]
-        if declaration.symbol.id != key.id or declaration.params.len() != checked.params.len() or effects.len() != checked.params.len():
+        val declaration: HirFunction = local_functions[id]
+        val effects = rows[id]
+        if declaration.symbol.id != id or declaration.params.len() != checked.params.len() or effects.len() != checked.params.len():
             return ["NOGC-HIR-001: direct parameter-effect signature mismatch"]
         var slot = 0
         for parameter in checked.params:

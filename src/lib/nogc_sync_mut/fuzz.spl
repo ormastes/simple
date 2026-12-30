@@ -14,8 +14,14 @@
 # - Reporting: fuzz_report, fuzz_report_all
 
 fn rng_create(seed: i64) -> (i64, i64, i64, i64):
-    val s0 = if seed < 0: (0 - seed) & 2147483647 else: seed & 2147483647
-    (s0, 1103515245, 12345, 2147483648)
+    val min_i64: i64 = -9223372036854775807 - 1
+    val s0 = if seed == min_i64:
+        0
+    elif seed < 0:
+        (0 - seed) & 2147483647
+    else:
+        seed & 2147483647
+    return (s0, 1103515245, 12345, 2147483648)
 
 fn rng_next(state: (i64, i64, i64, i64)) -> ((i64, i64, i64, i64), i64):
     val next_s = (state.0 * state.1 + state.2) & 2147483647
@@ -25,6 +31,10 @@ fn rng_next_range(state: (i64, i64, i64, i64), min_v: i64, max_v: i64) -> ((i64,
     val (r2, n) = rng_next(state)
     if max_v <= min_v:
         return (r2, min_v)
+    val max_i64: i64 = 9223372036854775807
+    if min_v < 0 and max_v > max_i64 + min_v:
+        # Wide signed span exceeds i64; map the 31-bit PRNG output safely.
+        return (r2, min_v + n)
     val span = max_v - min_v
     (r2, min_v + (n % span))
 
@@ -94,7 +104,7 @@ fn fuzz_config(iters: i64, s: i64) -> FuzzConfig:
 # ============================================================================
 # All generators take rng as first param, return (new_rng, generated_value).
 
-fn gen_int(rng_state: (i64, i64, i64, i64), min_v: i64, max_v: i64):
+fn gen_int(rng_state: (i64, i64, i64, i64), min_v: i64, max_v: i64) -> ((i64, i64, i64, i64), i64):
     """Generate a random integer in [min_v, max_v)."""
     rng_next_range(rng_state, min_v, max_v)
 
@@ -113,7 +123,7 @@ fn gen_text(rng_state: (i64, i64, i64, i64), min_len: i64, max_len: i64):
     while i < length:
         val (r3, idx) = rng_next_range(current_rng, 0, printable.len())
         current_rng = r3
-        chars_parts.push(printable[idx])
+        chars_parts.push(printable.char_at(idx))
         i = i + 1
     (current_rng, chars_parts.join(""))
 
@@ -127,7 +137,7 @@ fn gen_ascii(rng_state: (i64, i64, i64, i64), min_len: i64, max_len: i64):
     while i < length:
         val (r3, idx) = rng_next_range(current_rng, 0, chars.len())
         current_rng = r3
-        chars_parts.push(chars[idx])
+        chars_parts.push(chars.char_at(idx))
         i = i + 1
     (current_rng, chars_parts.join(""))
 
@@ -141,7 +151,7 @@ fn gen_alpha(rng_state: (i64, i64, i64, i64), min_len: i64, max_len: i64):
     while i < length:
         val (r3, idx) = rng_next_range(current_rng, 0, chars.len())
         current_rng = r3
-        chars_parts.push(chars[idx])
+        chars_parts.push(chars.char_at(idx))
         i = i + 1
     (current_rng, chars_parts.join(""))
 
@@ -155,13 +165,13 @@ fn gen_identifier(rng_state: (i64, i64, i64, i64), min_len: i64, max_len: i64):
         actual_len = 1
     val (r3, fc_idx) = rng_next_range(r2, 0, first_chars.len())
     var id_parts: [text] = []
-    id_parts.push(first_chars[fc_idx])
+    id_parts.push(first_chars.char_at(fc_idx))
     var current_rng = r3
     var i = 1
     while i < actual_len:
         val (r4, rc_idx) = rng_next_range(current_rng, 0, rest_chars.len())
         current_rng = r4
-        id_parts.push(rest_chars[rc_idx])
+        id_parts.push(rest_chars.char_at(rc_idx))
         i = i + 1
     (current_rng, id_parts.join(""))
 
@@ -183,7 +193,7 @@ fn gen_one_of(rng, options: [text]):
     val (r2, idx) = rng_next_range(rng, 0, options.len())
     (r2, options[idx])
 
-fn gen_simple_literal(rng):
+fn gen_simple_literal(rng) -> ((i64, i64, i64, i64), text):
     """Generate a random Simple language literal (int, text, bool, nil)."""
     val (r2, kind) = rng_next_range(rng, 0, 4)
     if kind == 0:
@@ -206,7 +216,7 @@ fn gen_simple_literal(rng):
         # Nil literal
         (r2, "nil")
 
-fn gen_simple_expr(rng, max_depth: i64):
+fn gen_simple_expr(rng, max_depth: i64) -> ((i64, i64, i64, i64), text):
     """Generate a random Simple language expression.
 
     At depth 0: literals only.
@@ -240,7 +250,7 @@ fn gen_simple_expr(rng, max_depth: i64):
         # Identifier
         gen_identifier(r2, 2, 6)
 
-fn gen_sdn_value(rng, max_depth: i64):
+fn gen_sdn_value(rng, max_depth: i64) -> ((i64, i64, i64, i64), text):
     """Generate a random SDN (Simple Data Notation) value.
 
     At depth 0: primitives (text, int, bool).
@@ -577,7 +587,7 @@ fn corpus_load(dir: text) -> [text]:
     var current_chars: [text] = []
     var i = 0
     while i < content.len():
-        val ch = content[i]
+        val ch = content.char_at(i)
         if ch == "\n":
             if current_chars.len() > 0:
                 entries.push(current_chars.join(""))

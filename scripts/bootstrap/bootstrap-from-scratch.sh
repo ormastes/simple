@@ -653,7 +653,7 @@ Options:
   --skip-seed        Require an existing Phase 3+ pure-Simple host compiler and
                      skip Phase 1/2 (exits 2 if none found).
   --path-check       Run alive path check without compiling and exit 0.
-  --compile-mode=<mode>     Phase 3 compile mode for shared builder (file|shard, default: file; shard needs SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
+  --compile-mode=<mode>     Phase 3 compile mode for shared builder (file only; shard/phased HIR/MIR/OBJ is permanently disabled)
   --win-config=<cfg>        Windows toolchain config for shared builder (mingw|msvc, default: mingw)
   --simulate-host=<spec>    Simulated <platform>-<cpu> host for --path-check
   --mode=<name>      Pure-Simple build mode: dynload or one-binary
@@ -1129,10 +1129,13 @@ case "${diagnostics_mode}" in
 esac
 
 case "${compile_mode}" in
-  shard|phase) compile_mode=shard ;;
   file) compile_mode=file ;;
+  shard|phase)
+    echo "error: --compile-mode=${compile_mode} (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--compile-mode=file) is supported" >&2
+    exit 2
+    ;;
   *)
-    echo "error: --compile-mode requires shard or file (got '${compile_mode}')" >&2
+    echo "error: --compile-mode requires file (got '${compile_mode}')" >&2
     exit 2
     ;;
 esac
@@ -1238,6 +1241,11 @@ if [ "${path_check}" -eq 1 ]; then
   printf 'PATH_SUMMARY|script=bootstrap-from-scratch.sh|platform=%s|cpu=%s|target=%s|mode=cold-seed|actions=%s|status=PASS\n' \
     "${pc_plat}" "${pc_cpu}" "${pc_target}" "${pc_total}"
   exit 0
+fi
+
+if [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "error: SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 / SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (phased HIR/MIR/OBJ) are permanently disabled; only file -> obj is supported." >&2
+  exit 2
 fi
 
 # This is the common staged-bootstrap boundary, including Windows forwarding
@@ -1811,6 +1819,7 @@ bootstrap_verdict_written=0
 # Set by a failure path that knows WHY it failed; the EXIT trap then names it
 # in the VERDICT line instead of repeating the milestone. [a-z0-9-] only.
 bootstrap_abort_reason=
+stage2_tests_attempt_id=
 bootstrap_verdict() {
   bootstrap_verdict_written=1
   line="VERDICT — $1"
@@ -1891,12 +1900,57 @@ bootstrap_reap_descendants() {
   # shellcheck disable=SC2086
   kill -KILL ${bootstrap_reap_left} 2>/dev/null || true
 }
+# This work root is reused. A timestamp or matching compiler hash cannot
+# distinguish concurrent or interrupted attempts. Use mktemp strictly for a
+# unique diagnostic identity; failure to allocate it omits the extra context.
+bootstrap_stage2_attempt_id() {
+  attempt_dir=$(mktemp -d "$1/stage2.XXXXXXXXXXXXXXXX" 2>/dev/null) || return 0
+  rmdir "$attempt_dir" 2>/dev/null || :
+  printf '%s' "${attempt_dir##*/}"
+}
+# Keep the outer signal and status authoritative. Report a completed tool
+# row only when this invocation and its admitted compiler own the summary.
+bootstrap_stage2_timeout_context() {
+  [ -n "${stage2_tests_attempt_id:-}" ] && [ -n "${stage2_tests_sha:-}" ] &&
+    [ -f "${stage2_tests_summary:-}" ] && [ ! -L "$stage2_tests_summary" ] || return 0
+  perl -e '
+    use strict;
+    my ($attempt, $sha, $path) = @ARGV;
+    open my $summary, "<", $path or exit;
+    my %header;
+    while (<$summary>) {
+      last unless s/\r?\n\z//;  # An interrupted append is not a complete row.
+      if (/\A(schema|phase|stage2_attempt_id|actual_compiler_sha256|compiler_hash_status)=(.*)\z/) {
+        exit if exists $header{$1};
+        $header{$1} = $2;
+      }
+      next unless /\Atask=compiler_cli_build\|/;
+      last unless $header{schema} eq "bootstrap-phase-verification-v1" &&
+        $header{phase} eq "stage2" && $header{stage2_attempt_id} eq $attempt &&
+        $header{actual_compiler_sha256} eq $sha && $header{compiler_hash_status} eq "PASS";
+      # Match the executable row emitted by run_matrix_task, including its
+      # terminal fields. Paths can contain "=" and are never printed.
+      if (/\Atask=compiler_cli_build\|result=TIMEOUT\|status=124\|elapsed_seconds=([0-9]{1,10})
+           \|max_rss_kib=(?:[0-9]+|unknown)\|log=[^|]+\|artifact=[^|]+
+           \|artifact_status=producer-failed\|artifact_sha256=-\|sanity_status=not-reviewed
+           \|behavior_qualified=0\|stage4_snapshot_before=not-applicable\|stage4_snapshot_after=not-applicable
+           \|executed=not-applicable\|passed=not-applicable\|failed=not-applicable\|skipped=not-applicable\z/x) {
+        print " prior_task=compiler_cli_build prior_result=TIMEOUT prior_status=124 prior_elapsed_seconds=$1";
+      }
+      last;
+    }
+  ' "$stage2_tests_attempt_id" "$stage2_tests_sha" "$stage2_tests_summary" 2>/dev/null || :
+}
 bootstrap_cleanup() {
   bootstrap_status=${1:-$?}
   trap - EXIT HUP INT QUIT TERM
   set +e
   if [ "${bootstrap_verdict_written}" -eq 0 ]; then
-    bootstrap_verdict "ABORTED: stage=${bootstrap_last_milestone} exit=${bootstrap_status} signal=${bootstrap_abnormal_signal:-none} reason=${bootstrap_abort_reason:-${bootstrap_last_milestone}}"
+    bootstrap_prior_context=
+    if [ "${bootstrap_last_milestone}" = stage2-compiler-tests ]; then
+      bootstrap_prior_context=$(bootstrap_stage2_timeout_context)
+    fi
+    bootstrap_verdict "ABORTED: stage=${bootstrap_last_milestone} exit=${bootstrap_status} signal=${bootstrap_abnormal_signal:-none} reason=${bootstrap_abort_reason:-${bootstrap_last_milestone}}${bootstrap_prior_context}"
   fi
   resume_stage4_release_continuation_lock
   if [ "${bootstrap_deploy_tx_active:-0}" -eq 1 ]; then
@@ -3099,14 +3153,19 @@ bootstrap_stage_sanity() (
   # build always took the per-file pool, which on a 24 GiB host refuses even
   # p2_add (needs >= 30 GB free for 2 x 9 GB workers). Only 0|1 survive.
   case "${SIMPLE_FILE_WORKERS:-}" in
-    0|1) sanity_file_workers=${SIMPLE_FILE_WORKERS} ;;
+    0)
+      echo 'bootstrap-sanity-error: phase=resource-validation reason=phased-debug-build-disabled raw_status=125' >&2
+      return 125
+      ;;
+    1) sanity_file_workers=1 ;;
     *) sanity_file_workers= ;;
   esac
-  # Interface-only HIR admits a zero-or-one worker estimate as one serial
-  # worker. Preserve that low-memory route with SIMPLE_FILE_WORKERS or the
-  # sanity smoke rejects the pool before compiling its fixture.
   case "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" in
-    0|1) sanity_mir_interface_hir=${SIMPLE_MIR_SHARD_INTERFACE_HIR} ;;
+    1)
+      echo 'bootstrap-sanity-error: phase=resource-validation reason=phased-debug-build-disabled raw_status=125' >&2
+      return 125
+      ;;
+    0) sanity_mir_interface_hir=0 ;;
     *) sanity_mir_interface_hir= ;;
   esac
   # Explicit whole-program admission is the supported low-memory hosted-runner
@@ -4113,7 +4172,7 @@ if [ -z "${resume_stage4_output}" ] && [ -z "${bootstrap_stage2_parent_runtime}"
       echo "Seed/runtime stale (recorded seed input fingerprint changed). Full bootstrap will rebuild Rust."
     else
       if [ "${SIMPLE_ALLOW_STALE_RUST_SEED:-0}" = "1" ]; then
-        echo "WARNING: Seed/runtime stale, not --full-bootstrap; reusing the stale Rust seed because SIMPLE_ALLOW_STALE_RUST_SEED=1. Runtime-side fixes under src/compiler_rust/runtime/** are NOT in this build." >&2
+        echo "WARNING: Seed/runtime stale, not --full-bootstrap; reusing the stale Rust seed because SIMPLE_ALLOW_STALE_RUST_SEED=1. Both runtime-side fixes under src/compiler_rust/runtime/** and compiler-side fixes under src/compiler_rust/compiler/** compiled into Stage 2 are NOT in this build (for example, pre-b5432743bec seeds miscompile Dict.clear() so Stage 2 run leaks recycled scopes). The new Stage 2 will still be refused if check-stage2-interp-scope-reuse fails." >&2
       else
         echo "error: Seed/runtime stale (recorded seed input fingerprint changed) and this is not --full-bootstrap. Refusing to reuse the stale Rust runtime archive: runtime-side edits would be silent no-ops (stage3_links_stale_rust_runtime_archive_runtime_fixes_are_noops_2026-08-17). Re-run with --full-bootstrap, or set SIMPLE_ALLOW_STALE_RUST_SEED=1 to override explicitly." >&2
         exit 1
@@ -4321,13 +4380,13 @@ if [ "${full_bootstrap}" -eq 1 ]; then
   #   - RUSTFLAGS, the macOS CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
   #     passthrough, and CARGO_ENCODED_RUSTFLAGS: ambient rustflags that can
   #     reach Cargo (directly, or via run_rust_authority_env's macOS branch).
-  #   - SDKROOT/INCLUDE/LIB: header/library search paths a build script's
+  #   - SDKROOT/MACOSX_DEPLOYMENT_TARGET/INCLUDE/LIB: header/library search paths a build script's
   #     compiled objects depend on.
   #   - a sha256 of src/compiler_rust/.cargo/config.toml's contents (registry
   #     replacement, vendor directory, any [build] settings it carries).
   rust_authority_cxx=${CXX:-}
   if [ "${os}" = windows ]; then rust_authority_cxx=; fi
-  rust_authority_toolchain_extra="cc=${cc_abs};mingw_linker=${mingw_linker:-};mingw_cc=${mingw_cc:-};mingw_ar=${mingw_ar:-};mingw_cflags=${mingw_cflags:-};mingw_rustflags=${mingw_rustflags:-};mingw_encoded_rustflags=${mingw_encoded_rustflags:-};abi_cflags=${simple_abi_cflags:-};cxx=${rust_authority_cxx};ar_env=${AR:-};ld_env=${LD:-};llvm_config_env=${LLVM_CONFIG:-};llvm_sys_231_prefix=${rust_llvm_prefix:-};llvm_link_kind=${rust_llvm_link_kind:-};rustflags=${RUSTFLAGS:-};darwin_rustflags=${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-};encoded_rustflags=${CARGO_ENCODED_RUSTFLAGS:-};sdkroot=${SDKROOT:-${rust_llvm_sdkroot:-}};include=${windows_include:-};lib=${windows_lib:-};cargo_config_sha256=${rust_authority_cargo_config_sha256}"
+  rust_authority_toolchain_extra="cc=${cc_abs};macos_deployment_target=${MACOSX_DEPLOYMENT_TARGET:-};mingw_linker=${mingw_linker:-};mingw_cc=${mingw_cc:-};mingw_ar=${mingw_ar:-};mingw_cflags=${mingw_cflags:-};mingw_rustflags=${mingw_rustflags:-};mingw_encoded_rustflags=${mingw_encoded_rustflags:-};abi_cflags=${simple_abi_cflags:-};cxx=${rust_authority_cxx};ar_env=${AR:-};ld_env=${LD:-};llvm_config_env=${LLVM_CONFIG:-};llvm_sys_231_prefix=${rust_llvm_prefix:-};llvm_link_kind=${rust_llvm_link_kind:-};rustflags=${RUSTFLAGS:-};darwin_rustflags=${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-};encoded_rustflags=${CARGO_ENCODED_RUSTFLAGS:-};sdkroot=${SDKROOT:-${rust_llvm_sdkroot:-}};include=${windows_include:-};lib=${windows_lib:-};cargo_config_sha256=${rust_authority_cargo_config_sha256}"
   rust_authority_config_key=$(
     bootstrap_authority_rust_build_config_key \
       "${rust_authority_rustc_version}" "${rust_authority_cargo_version}" \
@@ -4463,6 +4522,10 @@ run_rust_authority_env() {
     set -- "RUSTFLAGS=$RUSTFLAGS" "$@"
   fi
   if [ "${os}" = macos ]; then
+    # Without this the C objects in the runtime archives target the SDK version.
+    if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+      set -- "MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET}" "$@"
+    fi
     bootstrap_stage3_rust_macos_helper_validate \
       "${rust_toolchain_authority}" "${rust_authority_dylib}" || return 1
     for rust_env_arg in "$@"; do
@@ -4670,6 +4733,14 @@ if [ "${full_bootstrap}" -eq 1 ] \
     build --locked --offline \
     --manifest-path src/compiler_rust/Cargo.toml --profile bootstrap \
     --target "${PLATFORM_RUST_TRIPLE}" -p simple-compiler-backfill
+  if [ "${os}" = "windows" ] && { [ "${PLATFORM_ABI:-}" = "gnu" ] || [ "${PLATFORM_ABI:-}" = "msvc" ]; }; then
+    sh "${script_dir}/localize-windows-compiler-backfill.shs" \
+      "${rust_authority_profile_dir}/${archive_prefix}simple_compiler_backfill${archive_suffix}" \
+      "${rust_authority_profile_dir}/${archive_prefix}simple_compiler_backfill${archive_suffix}" || {
+      echo "error: failed to localize Windows compiler backfill capsule" >&2
+      exit 1
+    }
+  fi
   compiler_backfill_rebuilt=1
 fi
 if [ "${rust_rebuilt}" -eq 1 ] || [ "${compiler_backfill_rebuilt}" -eq 1 ]; then
@@ -5482,10 +5553,9 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
   stage3_mir_sharding_env= stage3_frontend_cache=1
   case "${SIMPLE_MIR_SHARDING:-}" in
     '') ;;
-    1) [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ] || { echo "error: SIMPLE_MIR_SHARDING=1 is a phased-route debug knob; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it" >&2; exit 1; }
-       stage3_mir_sharding_env="SIMPLE_MIR_SHARDING=1" ;;
+    1) echo "error: SIMPLE_MIR_SHARDING=1 (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj is supported" >&2; exit 1 ;;
     0) stage3_mir_sharding_env="SIMPLE_MIR_SHARDING=0" ;;
-    *) echo "error: SIMPLE_MIR_SHARDING must be unset, 0 or 1" >&2; exit 1 ;;
+    *) echo "error: SIMPLE_MIR_SHARDING must be unset or 0" >&2; exit 1 ;;
   esac
   # The caller's value (captured at entry): Stage 2 cache setup has since
   # exported SIMPLE_FRONTEND_CACHE=1 into this shell.
@@ -5764,7 +5834,16 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
         sh "${repo_root}/scripts/check/check-linked-tombstone-refs.shs" "${stage2_bin}" >&2 ||
           stage2_tombstone_status=$? ;;
     esac
+    stage2_scope_reuse_status=0
+    if [ "${stage2_tombstone_status}" -eq 0 ]; then
+      # Reject any Stage 2 whose `run` leaks variables of a finished call
+      # (built by a stale seed older than b5432743bec), even when
+      # SIMPLE_ALLOW_STALE_RUST_SEED=1 bypassed the seed fingerprint check.
+      sh "${repo_root}/scripts/check/check-stage2-interp-scope-reuse.shs" --stage2 "${stage2_bin}" >&2 ||
+        stage2_scope_reuse_status=$?
+    fi
     if [ "${stage2_tombstone_status}" -ne 0 ] ||
+      [ "${stage2_scope_reuse_status}" -ne 0 ] ||
       ! SIMPLE_RT_OBJ_CACHE_DIR="${stage2_cache_absolute}/rt-obj" \
       bootstrap_stage2_sanity_reserve_retry "${stage2_bin}" \
       "$(absolute_path "${stage2_sanity_evidence}")" \
@@ -6440,7 +6519,12 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     # the workers the host budget holds at the per-worker floor (it never
     # raises it, and never caps below the floor instead of reducing).
     stage2_tests_build_threads=${BOOTSTRAP_VERIFY_BUILD_THREADS:-}
-    if [ -z "${stage2_tests_build_threads}" ]; then
+    # phase2.shs already fitted the low-cap lane to one worker. Recover the
+    # ordinary host request for deadline accounting only. Keep the fit for
+    # admission, pricing and execution, including the explicit-cap path.
+    stage2_serial_request=
+    if [ -z "${stage2_tests_build_threads}" ] ||
+       [ "${SIMPLE_PHASE2_SERIAL_VERIFY_DEFAULT:-0}:${stage2_tests_build_threads}" = 1:1 ]; then
       if [ -n "${stage2_tests_free_kib}" ]; then
         # free_GB / 3, per the measured ~2.4-2.7 GB/worker above (3 GB divisor
         # leaves headroom rather than assuming the tightest measured figure).
@@ -6457,10 +6541,15 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       # Hard ceiling regardless of how much memory is free -- this is a
       # native-build worker count, not a job-scheduling optimization target.
       [ "${stage2_tests_build_threads}" -le 8 ] || stage2_tests_build_threads=8
+      if [ "${SIMPLE_PHASE2_SERIAL_VERIFY_DEFAULT:-0}:${BOOTSTRAP_VERIFY_BUILD_THREADS:-}" = 1:1 ]; then
+        stage2_serial_request=${stage2_tests_build_threads}
+        stage2_tests_build_threads=1
+      fi
     fi
     echo "Stage 2: compiler tests (phase verification matrix, strategy=${stage2_tests_strategy}, profile=${stage2_tests_profile}, timeout=${stage2_tests_timeout_seconds}s before worker-fit scaling, build-threads=${stage2_tests_build_threads}, test-workers=${stage2_tests_workers})"
     # Without a milestone the progress watcher reads this multi-minute step as a
     # hang between Stage 2 and Stage 3.
+    stage2_tests_attempt_id=$(bootstrap_stage2_attempt_id "$stage2_tests_root")
     bootstrap_progress_mark stage2-compiler-tests \
       "$(absolute_path "${stage2_tests_log}")"
     stage2_tests_status=0
@@ -6556,6 +6645,10 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
         echo "error: ${bootstrap_tree_rss_refusal}" >&2
         exit 125
       }
+      if [ -n "${stage2_serial_request}" ]; then
+        bootstrap_tree_rss_plan_timeout_scale=$(bootstrap_tree_rss_timeout_scale "${stage2_serial_request}" "${BOOTSTRAP_VERIFY_BUILD_THREADS}")
+        bootstrap_tree_rss_plan_summary="${bootstrap_tree_rss_plan_summary}; Phase 2 serial default fitted ${stage2_serial_request} to ${BOOTSTRAP_VERIFY_BUILD_THREADS} workers"
+      fi
       # The time budgets above were calibrated for the requested worker count;
       # when the plan fits fewer workers, scale the native internal, row and
       # campaign (verifier default 7200 s) budgets by ceil(requested/fitted),
@@ -6579,6 +6672,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
         --strategy="${stage2_tests_strategy}" \
         --profile="${stage2_tests_profile}" \
         --hash-policy=canonical \
+        --stage2-attempt-id="${stage2_tests_attempt_id}" \
         --work-root="${stage2_tests_work}" \
         --cache-root="${stage2_tests_root}/cache" \
         --source-root="${repo_root}" \

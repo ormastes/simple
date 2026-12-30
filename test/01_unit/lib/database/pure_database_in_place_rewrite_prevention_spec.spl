@@ -1,0 +1,85 @@
+# @cover src/lib/nogc_sync_mut/io/file_ops.spl
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: pure_database_image_rewritten_in_place_can_be_lost_2026-12-25
+"""
+# PureDatabase durable atomic text writer (prevention)
+
+Prevents regressions where PureDatabase falls back to non-atomic in-place writes
+for images or WAL rewrites, and verifies file_atomic_write_text_durable's
+crash-safety contract on normal files, read-only directories, and directory
+targets.
+"""
+
+use std.spec.{describe, it, expect}
+use std.database.pure_sql.{PureDatabase}
+use std.database.sql.types.{DbValue}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write_text_durable, file_atomic_write_last_non_atomic
+}
+use std.io_runtime.{
+    file_read, file_write, file_exists, dir_create_all, dir_remove_all,
+    getpid, time_now_unix_micros, process_run, env_get_or
+}
+
+fn _fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/puredb_inplace_prev_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn _chmod(path: text, mode: text):
+    process_run("chmod", [mode, path])
+
+describe "pure_database_image_rewritten_in_place_can_be_lost_2026-12-25 prevention":
+    it "atomically writes durable UTF-8 text on normal directories without in-place fallback":
+        val dir = _fresh_dir("ok")
+        val target = dir + "/image.txt"
+        file_write(target, "v1")
+        val res = file_atomic_write_text_durable(target, "v2 café")
+        expect(res.is_ok()).to_equal(true)
+        expect(file_atomic_write_last_non_atomic()).to_equal(false)
+        expect(file_read(target)).to_equal("v2 café")
+        dir_remove_all(dir)
+
+    it "never falls back in place when parent directory is read-only or target is a directory":
+        val dir = _fresh_dir("refuse")
+        val target = dir + "/image.txt"
+        file_write(target, "keep-me")
+        _chmod(dir, "0555")
+        val res = file_atomic_write_text_durable(target, "overwritten")
+        val non_atomic = file_atomic_write_last_non_atomic()
+        _chmod(dir, "0755")
+        expect(res.is_err()).to_equal(true)
+        expect(non_atomic).to_equal(false)
+        expect(file_read(target)).to_equal("keep-me")
+
+        val subdir = dir + "/occupied"
+        dir_create_all(subdir)
+        expect(file_atomic_write_text_durable(subdir, "nope").is_err()).to_equal(true)
+        dir_remove_all(dir)
+
+    it "deletes the WAL only after a durable atomic checkpoint on a normal directory":
+        val dir = _fresh_dir("normal_cp")
+        val path = dir + "/normal.sdb"
+        val wal_path = path + ".wal"
+        var db = PureDatabase.open(path).unwrap()
+        expect(db.exec_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)").is_ok()).to_equal(true)
+        expect(db.exec_sql("INSERT INTO items VALUES (1, 'alpha')").is_ok()).to_equal(true)
+        expect(file_exists(wal_path)).to_equal(true)
+        expect(db.checkpoint().is_ok()).to_equal(true)
+        expect(file_exists(wal_path)).to_equal(false)
+        expect(file_atomic_write_last_non_atomic()).to_equal(false)
+        db.close().unwrap()
+
+        var check_db = PureDatabase.open(path).unwrap()
+        val row = check_db.get("items", "id", DbValue.Integer(value: 1)).unwrap()
+        expect(row.is_some()).to_equal(true)
+        expect(row.unwrap().get("name").unwrap().to_text()).to_equal("alpha")
+        check_db.close().unwrap()
+        dir_remove_all(dir)
+
+    it "keeps pure_database.spl routed exclusively through file_atomic_write_text_durable":
+        val src = file_read("src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl")
+        expect(src).to_contain("file_atomic_write_text_durable")
+        expect(src.contains("file_atomic_write(")).to_equal(false)

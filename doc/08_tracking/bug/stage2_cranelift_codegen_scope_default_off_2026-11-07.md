@@ -2,7 +2,7 @@
 
 - **ID:** stage2_cranelift_codegen_scope_default_off_2026-11-07
 - **Priority:** P1 (last known bootstrap blocker: run 14 `compiler_cli_build` killed at the 60 GiB row cap)
-- **Status:** fix-implemented
+- **Status:** OPEN (P1). The fix is in; its memory test cannot run as written (see 2026-12-24 at the end)
 - **Related:** `native_codegen_unscoped_rss_growth_2026_10_24.md` (scope v2 placement, left opt-in),
   `codegen_module_memory_not_freed_per_module_2026_11_02.md` (LLVM object-path scope made default),
   `stage2_compiler_cli_build_mir_shard_share_unbounded_2026-11-06.md` (MIR-phase share)
@@ -86,3 +86,21 @@ compile and promotes only the returned `Result`.
 - `src/compiler/bootstrap_admission/p2_add.spl` (the module that SIGSEGV'd
   under the v1 placement) builds and prints 5 with the scope on; zero
   `[codegen-scope]` warnings in every scoped run.
+
+## 2026-12-24: returned to open
+
+`scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs:81-82` calls `native-build --backend=cranelift` without
+`--runtime-bundle core-c-bootstrap`. Stage 2 `e5941fe64de1` refuses Cranelift without that bundle and accepts it with it, so
+the script can give no verdict as written.
+
+Next step: add the option there, then run the script once. The run needs the approval of the user, because line 80 sets
+`SIMPLE_FILE_WORKERS=0`. The script was not edited. Details: `doc/08_tracking/evidence/vpclean_l1_checkclose_2026-12-24.md`.
+
+## 2026-12-27 W11-F update (linux_x86_64, `rc.87`)
+
+- `test/01_unit/compiler/backend/cranelift_codegen_module_scope_default_spec.spl`: **2/2 PASS**.
+- `scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs` already includes `--runtime-bundle core-c-bootstrap` and `SIMPLE_FILE_WORKERS=1` (from commit `8294600190c`).
+- Running `sh scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs /tmp/sq2-rc-bin/simple 40 5` exited `2` with:
+  `SCV-E-ADMISSION: source-inventory-root-empty: requested --source root 'src/main.spl' has no .spl/simple.sdn rows in the frozen snapshot`
+  because line 139 passes `SIMPLE_PROJECT_ROOT="$repo"` while `cwd` is `$proj`.
+- Kept **open** until the SCV root mismatch in `cranelift-codegen-scope-rss-test.shs` (outside W11-F owned paths) is repaired and re-run on Stage 4.

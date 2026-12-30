@@ -1,0 +1,72 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn named_enum_run(src: text) -> text:
+    val module = parse_full_frontend(src, "named_enum_main.spl", "named_enum_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("named_enum_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter named enum payload arguments":
+    it "binds reordered named payload arguments by field name":
+        val src = "enum Shape:\n    Rect(w: i64, h: i64)\n    Tag(name: text, code: i64)\nfn show(s: Shape) -> text:\n    match s:\n        case Shape.Rect(w, h): \"w=\" + w.to_text() + \" h=\" + h.to_text()\n        case Shape.Tag(name, code): \"name=\" + name + \" code=\" + code.to_text()\nfn main() -> text:\n    show(Shape.Rect(h: 9, w: 2)) + \"|\" + show(Shape.Tag(code: 5, name: \"ok\"))\n"
+        expect(named_enum_run(src)).to_equal("str:w=2 h=9|name=ok code=5")
+
+    it "evaluates reordered named payload arguments in written order while binding by name":
+        val src = "enum Shape:\n    Rect(w: i64, h: i64)\nvar order = 0\nfn note(tag: i64, v: i64) -> i64:\n    order = order * 10 + tag\n    v\nfn main() -> i64:\n    val s = Shape.Rect(h: note(2, 4), w: note(1, 3))\n    val pair = match s:\n        case Shape.Rect(w, h): w * 10 + h\n    order * 100 + pair\n"
+        expect(named_enum_run(src)).to_equal("int:2134")
+
+    it "supports declared-order named, positional, and mixed positional-named payload args":
+        val src = "enum Shape:\n    Rect(w: i64, h: i64)\nfn code(s: Shape) -> i64:\n    match s:\n        case Shape.Rect(w, h): w * 10 + h\nfn main() -> i64:\n    val a = code(Shape.Rect(w: 2, h: 9))\n    val b = code(Shape.Rect(3, 8))\n    val c = code(Shape.Rect(4, h: 7))\n    a * 10000 + b * 100 + c\n"
+        expect(named_enum_run(src)).to_equal("int:293847")
+
+    it "keeps equality and positional payload representation consistent across orderings":
+        val src = "enum Shape:\n    Rect(w: i64, h: i64)\nfn main() -> i64:\n    val pos = Shape.Rect(2, 9)\n    val decl = Shape.Rect(w: 2, h: 9)\n    val rev = Shape.Rect(h: 9, w: 2)\n    val eq1 = if pos == rev: 1 else: 0\n    val eq2 = if decl == rev: 2 else: 0\n    val eq3 = if rev == Shape.Rect(h: 9, w: 2): 4 else: 0\n    val eq4 = if rev == Shape.Rect(h: 2, w: 9): 8 else: 0\n    eq1 + eq2 + eq3 + eq4\n"
+        expect(named_enum_run(src)).to_equal("int:7")
+
+    it "binds reordered, positional, and mixed payload arguments on generic enums":
+        val src = "enum Pair<A, B>:\n    Make(first: A, second: B)\nfn show(p: Pair<i64, i64>) -> i64:\n    match p:\n        case Pair.Make(first, second): first * 10 + second\nfn main() -> i64:\n    val a = show(Pair.Make(second: 9, first: 2))\n    val b = show(Pair.Make(3, 8))\n    val c = show(Pair.Make(4, second: 7))\n    a * 10000 + b * 100 + c\n"
+        expect(named_enum_run(src)).to_equal("int:293847")
+
+    it "rejects unknown, duplicate, missing, and positional-after-named payload fields":
+        val unknown_src = "enum Shape:\n    Rect(w: i64, h: i64)\nfn main() -> i64:\n    val s = Shape.Rect(z: 1, w: 2)\n    0\n"
+        expect(named_enum_run(unknown_src)).to_start_with("err:unknown enum payload field: z")
+        val dup_src = "enum Shape:\n    Rect(w: i64, h: i64)\nfn main() -> i64:\n    val s = Shape.Rect(w: 1, w: 2)\n    0\n"
+        expect(named_enum_run(dup_src)).to_start_with("err:duplicate enum payload field: w")
+        val missing_src = "enum Shape:\n    Rect(w: i64, h: i64)\nfn main() -> i64:\n    val s = Shape.Rect(w: 1)\n    0\n"
+        expect(named_enum_run(missing_src)).to_start_with("err:missing enum payload field: h")
+        val pos_after_src = "enum Shape:\n    Rect(w: i64, h: i64)\nfn main() -> i64:\n    val s = Shape.Rect(h: 9, 2)\n    0\n"
+        expect(named_enum_run(pos_after_src)).to_start_with("err:positional argument cannot follow named")
+        val tuple_named_src = "enum Shape:\n    Pair(i64, i64)\nfn main() -> i64:\n    val s = Shape.Pair(a: 1, b: 2)\n    0\n"
+        expect(named_enum_run(tuple_named_src)).to_start_with("err:unresolved method call: Pair")
+
+    it "does not intercept class static methods with the same name as a colliding enum":
+        val other_src = "enum Box:\n    Make(x: i64, y: i64)\n"
+        val other_ast = parse_full_frontend(other_src, "other_enum.spl", "other_enum", Logger(level: 0))
+        var other_lowering = HirLowering.with_filename("other_enum.spl")
+        val other_hir = other_lowering.lower_module(other_ast)
+        val main_src = "class Box:\n    v: i64\n    static fn Make(a: i64, b: i64) -> i64:\n        a * 10 + b\nfn main() -> i64:\n    Box.Make(2, 9)\n"
+        val main_ast = parse_full_frontend(main_src, "named_enum_main.spl", "named_enum_main", Logger(level: 0))
+        var main_lowering = HirLowering.with_filename("named_enum_main.spl")
+        val main_hir = main_lowering.lower_module(main_ast)
+        var program_modules: Dict<text, HirModule> = {}
+        program_modules["other_enum"] = other_hir
+        var backend = InterpreterBackendImpl.new()
+        val out = match backend.interpret_hir_module_with_live_providers(main_hir, program_modules, program_modules):
+            case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+            case Ok(_): "other"
+            case Err(e): "err:" + e.message
+        expect(out).to_equal("int:29")

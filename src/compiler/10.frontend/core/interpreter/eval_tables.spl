@@ -14,12 +14,13 @@
 
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
-use compiler.core.ast.{arm_get_pattern, decl_get_name, decl_get_param_types, decl_get_ret_type, expr_get}
+use compiler.core.ast.{arm_get_pattern, decl_get_is_pub, decl_get_name, decl_get_param_types, decl_get_ret_type, expr_get}
 use compiler.core.ast_expr.{EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_IDENT}
 use compiler.core.interpreter.eval_state.{eval_warnings}
 use compiler.common.diagnostics.interpreter_policy_ids.{interpreter_policy_tag}
 use compiler.core.cfg_platform.{cfg_detect_os, cfg_detect_arch, cfg_detect_cpu, cfg_eval_key_value}
 use compiler.core.ast.{module_get_path}
+use std.io_runtime.{env_get_opt}
 use compiler.core.ast_types.{CoreExpr, CoreStmt, CoreDecl}
 use compiler.core.interpreter.hashmap.{HM_SIZE, hm_hash_text, hm_make_global_buckets}
 
@@ -27,6 +28,7 @@ use compiler.core.interpreter.hashmap.{HM_SIZE, hm_hash_text, hm_make_global_buc
 # Maps function name -> decl_id for call resolution
 pub var ft_keys: [text] = []
 var ft_vals: [i64] = []
+var ft_collided: [bool] = []
 var ft_buckets: [i64] = []
 var ft_nexts: [i64] = []
 
@@ -52,6 +54,11 @@ var fib_source_names: [text] = []
 var fib_owners: [text] = []
 var fib_buckets: [i64] = []
 var fib_nexts: [i64] = []
+# How the binding came: 0 an item import, 1 a star import, 2 a star import of a
+# name that other star imports give too (their owners: fib_star_others).
+var fib_star: [i64] = []
+var fib_star_others: Dict<text, [text]> = {}
+var _star_import_reported: [text] = []
 # Bindings whose local name differs from the source name (`use m.{A as B}`).
 # Zero means no local name can alias a class, so a struct-table miss needs no
 # import-route probe (struct_resolve_for_caller hot path).
@@ -78,9 +85,9 @@ var srm_stale: bool = true
 
 fn _fib_note_alias(local_name: text):
     fib_alias_count = fib_alias_count + 1
-    if local_name == "": return
-    val first = local_name[0]
-    if first < "A" or first > "Z": return
+    if local_name.byte_len() == 0: return
+    val first = local_name.byte_at(0)
+    if first < 65 or first > 90: return
     if fib_class_alias_buckets.len() == 0:
         var fill: i64 = 0
         while fill < HM_SIZE:
@@ -233,6 +240,7 @@ fn when_check_condition(condition: text) -> bool:
 pub fn func_table_reset():
     ft_keys = []
     ft_vals = []
+    ft_collided = []
     ft_buckets = hm_make_global_buckets()
     ft_nexts = []
     fto_owners = []
@@ -364,16 +372,38 @@ fn _ftr_is_shared_class_method(name: text) -> bool:
     val sdecl = struct_table_lookup(name[0:sep])
     sdecl >= 0 and struct_decl_is_shared_name(sdecl)
 
+fn _ftr_is_cross_module_collision(name: text, existing_did: i64, new_did: i64) -> bool:
+    if existing_did == new_did:
+        return false
+    if _ftr_is_shared_class_method(name):
+        # `Type__method` of a class name several modules declare: dispatch is
+        # owner-keyed (struct_member_decl), so each module keeps its own body.
+        return false
+    val existing_owner = decl_owner_file_get(existing_did)
+    val new_owner = decl_owner_file_get(new_did)
+    if existing_owner != "" and existing_owner == new_owner:
+        # Same-file re-registration (e.g. reload) is not a cross-module collision.
+        return false
+    true
+
+fn _ftr_owner_note(existing_did: i64, new_did: i64) -> text:
+    val existing_owner = decl_owner_file_get(existing_did)
+    val new_owner = decl_owner_file_get(new_did)
+    if existing_owner != "" and new_owner != "":
+        return " (owners: {existing_owner}, {new_owner})"
+    if existing_owner != "":
+        return " (existing owner: {existing_owner})"
+    if new_owner != "":
+        return " (new owner: {new_owner})"
+    ""
+
 fn _ftr_warn_collision(name: text, existing_did: i64, new_did: i64):
     # Private helpers, public free functions and `Type__method` registrations all
     # share this one flat table, so all three are checked. See the note above the
     # `_ftr_collision_warned` declaration before narrowing this again.
-    if existing_did == new_did:
+    if not _ftr_is_cross_module_collision(name, existing_did, new_did):
         return
-    if _ftr_is_shared_class_method(name):
-        # `Type__method` of a class name several modules declare: dispatch is
-        # owner-keyed (struct_member_decl), so each module keeps its own body.
-        return
+    val owner_note = _ftr_owner_note(existing_did, new_did)
     if not _ftr_sig_differs(existing_did, new_did):
         # SAME-SIGNATURE COLLISION. This used to be an unconditional `return`.
         # See `_ftr_samesig_diag` above for why that was backwards.
@@ -382,7 +412,7 @@ fn _ftr_warn_collision(name: text, existing_did: i64, new_did: i64):
             # names; per-symbol listing stays opt-in) so the shape is never silent.
             if not _ftr_samesig_notice_printed:
                 _ftr_samesig_notice_printed = true
-                print "[WARN] same-signature co-compiled definitions detected (first: '{name}'); one silently wins and the rest are discarded, so a call may run a different module's body than the one it imported. Set SIMPLE_DIAG_SAME_SIGNATURE_COLLISION=1 to list every symbol. [compiler_cross_module_private_symbol_collision]"
+                print "[WARN] same-signature co-compiled definitions detected (first: '{name}'{owner_note}); one silently wins and the rest are discarded, so a call may run a different module's body than the one it imported. Set SIMPLE_DIAG_SAME_SIGNATURE_COLLISION=1 to list every symbol. [compiler_cross_module_private_symbol_collision]"
             return
         var k = 0
         while k < _ftr_collision_warned.len():
@@ -391,7 +421,7 @@ fn _ftr_warn_collision(name: text, existing_did: i64, new_did: i64):
             k = k + 1
         _ftr_collision_warned.push("samesig:{name}")
         val same_kind = _ftr_collision_kind(name)
-        print "[WARN] {same_kind} '{name}' has co-compiled definitions with the SAME signature; one silently wins and the rest are discarded. No type/arity error can fire, so a call resolves to a different module's body than the one it imported — a silent wrong answer, and the shape that makes an importing spec vacuous. Rename one of the definitions. [compiler_cross_module_private_symbol_collision]"
+        print "[WARN] {same_kind} '{name}'{owner_note} has co-compiled definitions with the SAME signature; one silently wins and the rest are discarded. No type/arity error can fire, so a call resolves to a different module's body than the one it imported — a silent wrong answer, and the shape that makes an importing spec vacuous. Rename one of the definitions. [compiler_cross_module_private_symbol_collision]"
         return
     var j = 0
     while j < _ftr_collision_warned.len():
@@ -400,14 +430,16 @@ fn _ftr_warn_collision(name: text, existing_did: i64, new_did: i64):
         j = j + 1
     _ftr_collision_warned.push(name)
     val kind = _ftr_collision_kind(name)
-    print "[WARN] {kind} '{name}' has co-compiled definitions with differing signatures; calls resolve by bare name (last-write-wins) and may dispatch to the wrong one — silent wrong-result or crash. Rename the conflicting helper(s). [compiler_cross_module_private_symbol_collision]"
+    print "[WARN] {kind} '{name}'{owner_note} has co-compiled definitions with differing signatures; calls resolve by bare name (last-write-wins) and may dispatch to the wrong one — silent wrong-result or crash. Rename the conflicting helper(s). [compiler_cross_module_private_symbol_collision]"
 
 pub fn func_table_register(name: text, decl_id: i64):
     val bucket = hm_hash_text(name) % HM_SIZE
     var idx = ft_buckets[bucket]
     while idx != -1:
         if ft_keys[idx] == name:
-            _ftr_warn_collision(name, ft_vals[idx], decl_id)
+            if _ftr_is_cross_module_collision(name, ft_vals[idx], decl_id):
+                ft_collided[idx] = true
+                _ftr_warn_collision(name, ft_vals[idx], decl_id)
             ft_vals[idx] = decl_id
             return
         idx = ft_nexts[idx]
@@ -415,8 +447,22 @@ pub fn func_table_register(name: text, decl_id: i64):
     val new_idx = ft_keys.len()
     ft_keys.push(name)
     ft_vals.push(decl_id)
+    ft_collided.push(false)
     ft_nexts.push(ft_buckets[bucket])
     ft_buckets[bucket] = new_idx
+
+# reason: core-interpreter flat-table collision flag query returns raw bool for bare symbol name
+@allow(primitive_api) # reason: core-interpreter flat-table collision flag query returns raw bool for bare symbol name
+pub fn func_flat_is_collided(name: text) -> bool:
+    if ft_buckets.len() == 0:
+        return false
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = ft_buckets[bucket]
+    while idx != -1:
+        if ft_keys[idx] == name:
+            return ft_collided[idx]
+        idx = ft_nexts[idx]
+    false
 
 pub fn func_table_lookup(name: text) -> i64:
     val bucket = hm_hash_text(name) % HM_SIZE
@@ -521,6 +567,9 @@ pub fn func_import_binding_reset():
     fib_owners = []
     fib_buckets = hm_make_global_buckets()
     fib_nexts = []
+    fib_star = []
+    fib_star_others = {}
+    _star_import_reported = []
     fib_alias_count = 0
     fib_class_alias_count = 0
     fib_class_alias_buckets = []
@@ -618,8 +667,9 @@ pub fn func_flat_lookup_for_caller(caller: text, name: text) -> i64:
     # The caller reached this legacy flat lookup because
     # `func_resolve_for_caller` found no owned definition and no import route.
     # With a single owner the flat pick IS that owner's definition; with
-    # several it is whichever registered last -- ambiguous, so refuse.
-    if func_owner_count(name) >= 2:
+    # several (or a flat-table cross-module collision that bypassed owned
+    # registration) it is whichever registered last -- ambiguous, so refuse.
+    if func_owner_count(name) >= 2 or func_flat_is_collided(name):
         return FUNC_LOOKUP_AMBIGUOUS
     candidate
 
@@ -644,6 +694,7 @@ pub fn func_import_binding_register(caller: text, name: text, owner: text):
         if fib_callers[idx] == caller and fib_names[idx] == local_name:
             fib_source_names[idx] = source_name
             fib_owners[idx] = owner
+            fib_star[idx] = 0
             if source_name != local_name:
                 _fib_note_alias(local_name)
             return
@@ -653,22 +704,27 @@ pub fn func_import_binding_register(caller: text, name: text, owner: text):
     fib_names.push(local_name)
     fib_source_names.push(source_name)
     fib_owners.push(owner)
+    fib_star.push(0)
     fib_nexts.push(fib_buckets[bucket])
     fib_buckets[bucket] = new_idx
     if source_name != local_name:
         _fib_note_alias(local_name)
 
-pub fn func_import_binding_route(caller: text, name: text) -> (text, text):
+fn _fib_index(caller: text, name: text) -> i64:
     if fib_names.len() == 0 or fib_buckets.len() == 0:
-        return ("", "")
+        return -1
     val bucket = _hm_pair_bucket(caller, name)
     var idx = fib_buckets[bucket]
     while idx != -1:
         _eval_table_chain_probes = _eval_table_chain_probes + 1
         if fib_callers[idx] == caller and fib_names[idx] == name:
-            return (fib_owners[idx], fib_source_names[idx])
+            return idx
         idx = fib_nexts[idx]
-    ("", "")
+    -1
+
+pub fn func_import_binding_route(caller: text, name: text) -> (text, text):
+    val idx = _fib_index(caller, name)
+    if idx < 0: ("", "") else: (fib_owners[idx], fib_source_names[idx])
 
 pub fn func_import_binding_lookup(caller: text, name: text) -> text:
     func_import_binding_route(caller, name).0
@@ -699,6 +755,81 @@ fn func_resolve_for_caller_depth(caller: text, name: text, depth: i64) -> i64:
 
 pub fn func_resolve_for_caller(caller: text, name: text) -> i64:
     func_resolve_for_caller_depth(caller, name, 0)
+
+# A star import keeps the first owner of a name and notes every later one: an
+# item import still replaces the binding, and only a USE of the name reports.
+pub fn func_star_import_register(caller: text, exported: text, owner: text):
+    # `source:local` is bound under its local name.
+    val name = func_import_binding_names(exported).1
+    val idx = _fib_index(caller, name)
+    if idx < 0:
+        func_import_binding_register(caller, exported, owner)
+        fib_star[_fib_index(caller, name)] = 1
+        return
+    if fib_star[idx] == 0 or fib_owners[idx] == owner:
+        return
+    val key = caller + "|" + name
+    var others: [text] = []
+    if fib_star_others.has(key): others = fib_star_others[key]
+    if not others.contains(owner):
+        others.push(owner)
+        fib_star_others[key] = others
+    fib_star[idx] = 2
+
+pub val FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS: i64 = -4
+
+fn _star_import_pick(caller: text, name: text, chosen: i64, is_class: bool) -> (i64, text):
+    """What `name` means where star imports gave it to `caller`: the declaration,
+    and the message if two of them differ. One definition by two routes is no
+    conflict, and a `pub` function wins over one without it."""
+    if fib_star_others.len() == 0 or chosen < 0:
+        return (chosen, "")
+    val idx = _fib_index(caller, name)
+    if idx < 0 or fib_star[idx] != 2 or decl_owner_file_get(chosen) == caller:
+        return (chosen, "")
+    var best = chosen
+    var message = ""
+    for other in fib_star_others[caller + "|" + name]:
+        val did = if is_class: _struct_resolve_owned_depth(other, name, 0) else: func_resolve_for_caller_depth(other, name, 0)
+        if did < 0 or did == best:
+            continue
+        val is_pub = decl_get_is_pub(did)
+        val best_is_pub = decl_get_is_pub(best)
+        # A build takes every type for public, so `pub` decides for functions only.
+        if is_class or is_pub == best_is_pub:
+            val kind = if is_class: "name" else: "call to"
+            message = "ambiguous {kind} `{name}`: two glob imports give it: `{decl_owner_file_get(best)}` and `{decl_owner_file_get(did)}`; name the one meant in `use m.\{{name}\}`"
+        elif is_pub:
+            best = did
+            message = ""
+    (best, message)
+
+# Names of star imports this run has reported, each once per file.
+@allow(primitive_api) # reason: a count for tests and the build log
+pub fn star_import_reports() -> i64: _star_import_reported.len()
+
+fn _star_import_warn(caller: text, name: text, message: text):
+    val key = caller + "|" + name
+    if message == "" or _star_import_reported.contains(key):
+        return
+    _star_import_reported.push(key)
+    val line = "[W-HIR-IMPORT-NAME-002] {caller}: {message}"
+    eval_warnings.push(line)
+    eprint(line)
+
+# The function `name` means in a call or as a value; where two star imports give
+# different ones a warning (the first is taken), and with
+# SIMPLE_DUPLICATE_FUNCTION_CHECK=error FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS.
+@allow(primitive_api) # reason: core-interpreter dense decl_id arena index
+pub fn func_star_import_pick(caller: text, name: text, chosen: i64) -> i64:
+    val picked = _star_import_pick(caller, name, chosen, false)
+    if picked.1 != "" and (env_get_opt("SIMPLE_DUPLICATE_FUNCTION_CHECK") ?? "") == "error":
+        return FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS
+    _star_import_warn(caller, name, picked.1)
+    picked.0
+
+pub fn func_star_import_message(caller: text, name: text) -> text:
+    _star_import_pick(caller, name, func_resolve_for_caller(caller, name), false).1
 
 # Bare CALL `name(args)` from `caller` that both declares `name` and
 # selectively imports another module's `name` (`use alpha.{same_name}` beside
@@ -741,6 +872,7 @@ fn func_table_remove(name: text) -> bool:
                 ft_nexts[prev] = ft_nexts[idx]
             ft_keys[idx] = ""
             ft_vals[idx] = -1
+            ft_collided[idx] = false
             return true
         prev = idx
         idx = ft_nexts[idx]
@@ -1277,10 +1409,10 @@ pub fn struct_resolve_for_caller(caller: text, name: text) -> i64:
     else:
         # Only a class-like alias binding can name a class the flat table
         # lacks, and its local name hashes to a flagged bucket.
-        if fib_class_alias_count == 0 or name == "" or not fib_class_alias_buckets[bucket]:
+        if fib_class_alias_count == 0 or name.byte_len() == 0 or not fib_class_alias_buckets[bucket]:
             return -1
-        val first = name[0]
-        if first < "A" or first > "Z":
+        val first = name.byte_at(0)
+        if first < 65 or first > 90:
             return -1
     if srm_stale:
         if srm_names.len() > 0 or srm_buckets.len() == 0:
@@ -1296,7 +1428,9 @@ pub fn struct_resolve_for_caller(caller: text, name: text) -> i64:
         if srm_names[memo] == name and srm_callers[memo] == caller:
             return srm_vals[memo]
         memo = srm_nexts[memo]
-    var resolved = _struct_resolve_owned_depth(caller, name, 0)
+    val class_pick = _star_import_pick(caller, name, _struct_resolve_owned_depth(caller, name, 0), true)
+    var resolved = class_pick.0
+    _star_import_warn(caller, name, class_pick.1)
     if resolved < 0 and flat >= 0:
         _st_warn_unrouted(caller, name)
         resolved = flat
@@ -1520,6 +1654,7 @@ fn _enum_variant_index_remove_csv(variants_csv: text):
 
 fn enum_table_reset():
     enum_file_variants = {}
+    enum_file_discriminants = {}
     enum_reg_names = []
     enum_reg_variants = []
     enum_hm_buckets = hm_make_global_buckets()
@@ -1533,6 +1668,7 @@ fn enum_table_reset():
 # reports once instead of once per module. Mirrors `_ftr_collision_warned`.
 var _enum_collision_warned: [text] = []
 var enum_file_variants: {text: text} = {}
+var enum_file_discriminants: {text: i64} = {}
 
 fn _enum_warn_bare_name_collision(name: text, existing_csv: text, new_csv: text):
     """Report a DIVERGENT same-bare-name enum registration.
@@ -1590,7 +1726,7 @@ fn enum_table_register_in(file: text, name: text, variants: [text]):
         enum_file_variants[file + "::" + name] = variants.join(",")
     enum_table_register(name, variants)
 
-fn enum_table_lookup_in(file: text, name: text) -> text:
+pub fn enum_table_lookup_in(file: text, name: text) -> text:
     """Variants of enum `name` as seen from module `file`: the module's own
     declaration wins over the bare-name registry (which is first-wins across
     modules); modules that do not declare it fall back to the bare entry."""
@@ -1599,6 +1735,23 @@ fn enum_table_lookup_in(file: text, name: text) -> text:
         if enum_file_variants.has(key):
             return enum_file_variants[key]
     enum_table_lookup(name)
+
+@allow(primitive_api) # reason: core-interpreter owner-keyed enum discriminant table over raw module-path text and i64 ordinal
+pub fn enum_discriminant_register_in(file: text, enum_name: text, variant_name: text, discriminant: i64):
+    """Record a module-qualified enum variant discriminant so co-compiled enums
+    sharing a bare name keep distinct `Name.Variant` values per declaring file."""
+    if file != "" and enum_name != "" and variant_name != "":
+        enum_file_discriminants[file + "::" + enum_name + "." + variant_name] = discriminant
+
+@allow(primitive_api) # reason: core-interpreter owner-keyed enum discriminant table over raw module-path text and i64 ordinal (-1 when absent)
+pub fn enum_discriminant_lookup_in(file: text, enum_name: text, variant_name: text) -> i64:
+    """Look up the discriminant of `enum_name.variant_name` as declared in `file`;
+    returns -1 when no module-qualified entry exists."""
+    if file != "" and enum_name != "" and variant_name != "":
+        val key = file + "::" + enum_name + "." + variant_name
+        if enum_file_discriminants.has(key):
+            return enum_file_discriminants[key]
+    -1
 
 fn enum_variant_is_declared(variant: text) -> bool:
     """True when some registered enum declares `variant`. Reverse of
@@ -1735,20 +1888,17 @@ fn check_match_exhaustive(arm_ids: [i64], type_name: text):
 
     # Split variants_csv into individual variants
     var all_variants: [text] = []
-    var chars: [text] = []
+    var seg_start: i64 = 0
     var ci2: i64 = 0
-    for _c2 in variants_csv:
-        if ci2 >= variants_csv.len(): break
-        val ch2 = variants_csv[ci2]
-        if ch2 == ",":
-            if chars.len() > 0:
-                all_variants.push(chars.join(""))
-                chars = []
-        else:
-            chars.push(ch2)
+    val csv_len = variants_csv.byte_len()
+    while ci2 < csv_len:
+        if variants_csv.byte_at(ci2) == 44:
+            if ci2 > seg_start:
+                all_variants.push(variants_csv.substring(seg_start, ci2))
+            seg_start = ci2 + 1
         ci2 = ci2 + 1
-    if chars.len() > 0:
-        all_variants.push(chars.join(""))
+    if csv_len > seg_start:
+        all_variants.push(variants_csv.substring(seg_start, csv_len))
 
     # Find missing variants
     var missing: [text] = []

@@ -18,6 +18,7 @@
 #include <errno.h>
 
 #define RT_PRIVDROP_ERR(step, e) (-(((int64_t)(step) << 16) + (int64_t)(e)))
+#define RT_PRIVDROP_UNSUPPORTED (-(((int64_t)RT_PRIVDROP_STEP_UNSUPPORTED) << 16))
 #define RT_PRIVCRED_MAGIC  0x5052495643524544ULL /* "PRIVCRED" */
 #define RT_PRIVSPAWN_MAGIC 0x5052495653504e57ULL /* "PRIVSPNW" */
 #define RT_PRIVDROP_MAX_GROUPS 4096
@@ -33,8 +34,17 @@
 #include <stdatomic.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #if defined(__linux__)
+#include <stddef.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
+#elif defined(__FreeBSD__)
+#include <sys/procctl.h>
 #endif
 
 /* glibc hides setres*id / getres*id / pipe2 behind _GNU_SOURCE; declare them
@@ -65,6 +75,10 @@ typedef struct RtPrivSpawn {
     int new_session;
     int procs_dir_fd;
     char* procs_name;
+    int is_worker;
+    int64_t memory_bytes;
+    int parent_fd; /* the caller's end, until it is taken */
+    int child_fd;  /* the child's end, until it runs */
 } RtPrivSpawn;
 
 /* Live-handle registry: a handle is dereferenced only if it is currently
@@ -240,10 +254,20 @@ static int64_t rt_privdrop_apply(const RtPrivCred* c) {
     return 0;
 }
 
+#if defined(__linux__)
+/* This process has started a worker: secrets pass through it. */
+static int rt_privspawn_hidden;
+#endif
+
 int64_t rt_privcred_drop_self_v1(int64_t cred) {
     RtPrivCred* c = rt_privcred_get(cred);
     if (c == NULL) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_INVALID, EINVAL);
-    return rt_privdrop_apply(c);
+    int64_t rc = rt_privdrop_apply(c);
+#if defined(__linux__)
+    /* A change of the user makes a process dumpable again. */
+    if (rc == 0 && rt_privspawn_hidden && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_JAIL, errno);
+#endif
+    return rc;
 }
 
 int64_t rt_privspawn_new_v1(const uint8_t* path, uint64_t path_len) {
@@ -265,6 +289,8 @@ int64_t rt_privspawn_new_v1(const uint8_t* path, uint64_t path_len) {
     s->envp = envp;
     s->envc = 0;
     s->procs_dir_fd = -1;
+    s->parent_fd = -1;
+    s->child_fd = -1;
     if (!rt_privdrop_register(rt_privspawn_live, s)) {
         free(argv[0]); free(p); free(s); free(argv); free(envp);
         return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_NOMEM, EMFILE);
@@ -329,17 +355,76 @@ int64_t rt_privspawn_new_session_v1(int64_t spawn) {
     return 0;
 }
 
-static void rt_privspawn_report(int fd, int64_t code) {
-    const char* p = (const char*)&code;
-    size_t left = sizeof code;
-    while (left > 0) {
-        ssize_t w = write(fd, p, left);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) break;
-        p += w;
-        left -= (size_t)w;
+#define RT_WORKER_FD 3
+/* `fd`, moved above the four descriptors that a worker child replaces (a
+ * caller may have started with stdin closed); -1 with errno. */
+static int rt_privspawn_move_up(int fd) {
+    if (fd > RT_WORKER_FD) return fd;
+    int moved = fcntl(fd, F_DUPFD_CLOEXEC, RT_WORKER_FD + 1);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return moved;
+}
+
+static void rt_privspawn_close(int* fd) {
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
+
+static int64_t rt_privspawn_make_socket(RtPrivSpawn* s) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_PIPE, errno);
+    pair[0] = rt_privspawn_move_up(pair[0]);
+    pair[1] = rt_privspawn_move_up(pair[1]);
+    int flags = pair[0] < 0 || pair[1] < 0 ? -1 : fcntl(pair[0], F_GETFL);
+    if (flags < 0 || fcntl(pair[0], F_SETFL, flags | O_NONBLOCK) != 0) {
+        int e = errno;
+        if (pair[0] >= 0) close(pair[0]);
+        if (pair[1] >= 0) close(pair[1]);
+        return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_PIPE, e);
     }
-    _exit(127);
+    s->is_worker = 1;
+    /* A signal to the caller's process group does not reach a running check. */
+    s->new_session = 1;
+    s->parent_fd = pair[0];
+    s->child_fd = pair[1];
+    return 0;
+}
+
+#if defined(__linux__)
+int64_t rt_privspawn_worker_v1(int64_t memory_bytes) {
+    static const char role[] = "--simple-worker";
+    if (memory_bytes <= 0) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_INVALID, EINVAL);
+    /* What the workers get passes through this process: no core dump and no
+     * debugger of the same user from here on. */
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_JAIL, errno);
+    rt_privspawn_hidden = 1;
+    /* The running program itself, also after its file was replaced. */
+    static const char path[] = "/proc/self/exe";
+    int64_t spawn = rt_privspawn_new_v1((const uint8_t*)path, sizeof path - 1);
+    if (spawn < 0) return spawn;
+    int64_t rc = rt_privspawn_arg_v1(spawn, (const uint8_t*)role, sizeof role - 1);
+    if (rc == 0) rc = rt_privspawn_make_socket(rt_privspawn_get(spawn));
+    if (rc == 0) {
+        rt_privspawn_get(spawn)->memory_bytes = memory_bytes;
+        return spawn;
+    }
+    rt_privspawn_free_v1(spawn);
+    return rc;
+}
+#else
+/* No worker without a jail: cap_enter() is not written yet. */
+int64_t rt_privspawn_worker_v1(int64_t memory_bytes) { (void)memory_bytes; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privdrop_jail_v1(void) { return RT_PRIVDROP_UNSUPPORTED; }
+#endif
+
+int64_t rt_privspawn_socket_v1(int64_t spawn) {
+    RtPrivSpawn* s = rt_privspawn_get(spawn);
+    if (s == NULL || s->parent_fd < 0) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_INVALID, EINVAL);
+    int fd = s->parent_fd;
+    s->parent_fd = -1;
+    return fd;
 }
 
 /* Mark every inherited descriptor >= 3 close-on-exec (the error pipe too). */
@@ -356,23 +441,126 @@ static int rt_privspawn_cloexec_from3(void) {
     return 0;
 }
 
+/* Child: /dev/null on 0, 1 and 2, its end on 3, the rest close-on-exec. */
+static int rt_privspawn_worker_fds(int socket_fd) {
+    int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (null_fd < 0) return -1;
+    for (int fd = 0; fd < 3; fd++) {
+        if (fd != null_fd ? dup2(null_fd, fd) != fd : fcntl(fd, F_SETFD, 0) != 0) return -1;
+    }
+    if (dup2(socket_fd, RT_WORKER_FD) != RT_WORKER_FD || rt_privspawn_cloexec_from3() != 0) return -1;
+    return fcntl(RT_WORKER_FD, F_SETFD, 0) == 0 && chdir("/") == 0 ? 0 : -1;
+}
+
+/* Child: ends with the caller. The kernel forgets this at a change of identity,
+ * so it comes after that. It follows the THREAD that forked. */
+static int rt_privspawn_end_with(pid_t caller) {
+#if defined(__FreeBSD__)
+    int sig = SIGKILL;
+    if (procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &sig) != 0) return -1;
+#else
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) return -1;
+#endif
+    errno = ESRCH;
+    return getppid() == caller ? 0 : -1;
+}
+
+/* A worker that only computes: reads and writes what is open, and nothing else. */
+#if defined(__linux__)
+#if defined(__x86_64__)
+#define RT_JAIL_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define RT_JAIL_ARCH AUDIT_ARCH_AARCH64
+#elif defined(__riscv) && __riscv_xlen == 64
+#define RT_JAIL_ARCH AUDIT_ARCH_RISCV64
+#endif
+static int rt_privdrop_jail_system(void) {
+#ifndef RT_JAIL_ARCH
+    errno = ENOSYS;
+    return -1;
+#else
+    static const uint32_t allowed[] = {
+        SYS_read, SYS_write, SYS_recvfrom, SYS_sendto, SYS_close,
+        SYS_mmap, SYS_munmap, SYS_mprotect, SYS_mremap, SYS_madvise, SYS_brk,
+        SYS_futex, SYS_sched_yield, SYS_clock_gettime, SYS_clock_nanosleep, SYS_nanosleep, SYS_gettimeofday,
+        SYS_rt_sigreturn, SYS_rt_sigprocmask, SYS_rt_sigaction, SYS_restart_syscall,
+        SYS_getrandom, SYS_getpid, SYS_gettid, SYS_exit, SYS_exit_group, SYS_ppoll,
+#ifdef SYS_poll
+        SYS_poll,
+#endif
+    };
+    enum { COUNT = sizeof allowed / sizeof allowed[0] };
+    struct sock_filter filter[2 * COUNT + 6];
+    int n = 0;
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch));
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, RT_JAIL_ARCH, 1, 0);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
+    for (int i = 0; i < COUNT; i++) {
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, allowed[i], 0, 1);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    }
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    struct sock_fprog program = { .len = (unsigned short)n, .filter = filter };
+    /* Not dumpable: no other process of the same user may attach or read its memory. */
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+#endif
+}
+
+int64_t rt_privdrop_jail_v1(void) {
+    static const struct { int resource; rlim_t limit; } limits[] = {
+        { RLIMIT_CORE, 0 }, { RLIMIT_FSIZE, 0 }, { RLIMIT_NPROC, 0 }, { RLIMIT_NOFILE, RT_WORKER_FD + 1 },
+    };
+    for (size_t i = 0; i < sizeof limits / sizeof limits[0]; i++) {
+        struct rlimit limit = { limits[i].limit, limits[i].limit };
+        if (setrlimit(limits[i].resource, &limit) != 0) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_JAIL, errno);
+    }
+#if defined(__linux__)
+    /* Again: the exec of a program with file capabilities has cleared it. */
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_JAIL, errno);
+#endif
+    int rc = rt_privdrop_jail_system();
+    return rc == 0 ? 0 : RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_JAIL, rc < 0 ? errno : EBUSY);
+}
+#endif
+
+static void rt_privspawn_report(int fd, int64_t code) {
+    const char* p = (const char*)&code;
+    size_t left = sizeof code;
+    while (left > 0) {
+        ssize_t w = write(fd, p, left);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        p += w;
+        left -= (size_t)w;
+    }
+    _exit(127);
+}
+
 int64_t rt_privspawn_run_v1(int64_t spawn) {
     RtPrivSpawn* s = rt_privspawn_get(spawn);
-    if (s == NULL || !s->has_cred) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_INVALID, EINVAL);
+    if (s == NULL || (s->is_worker && s->child_fd < 0)) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_INVALID, EINVAL);
+    /* Without a credential only a worker of a caller that has no root rights to pass on. */
+    if (!s->has_cred && (!s->is_worker || getuid() == 0 || geteuid() == 0)) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_INVALID, EPERM);
     int pipefd[2];
 #if defined(__linux__) || defined(__FreeBSD__)
     if (pipe2(pipefd, O_CLOEXEC) != 0) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_PIPE, errno);
+    pipefd[1] = rt_privspawn_move_up(pipefd[1]);
+    if (pipefd[1] < 0) { int e = errno; close(pipefd[0]); return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_PIPE, e); }
 #endif
     /* Block every signal across fork so no parent handler can run in the
      * still-privileged child before its dispositions are reset. */
     sigset_t all, saved;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &saved);
+    pid_t caller = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
         pthread_sigmask(SIG_SETMASK, &saved, NULL);
         close(pipefd[0]); close(pipefd[1]);
+        rt_privspawn_close(&s->child_fd);
         return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_FORK, e);
     }
     if (pid == 0) {
@@ -408,14 +596,19 @@ int64_t rt_privspawn_run_v1(int64_t spawn) {
             close(fd);
             if (w != len) rt_privspawn_report(pipefd[1], RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_CGROUP_WRITE, w < 0 ? e : EIO));
         }
-        if (rt_privspawn_cloexec_from3() != 0) rt_privspawn_report(pipefd[1], RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_FDS, errno));
-        int64_t drop = rt_privdrop_apply(&s->cred);
+        if ((s->is_worker ? rt_privspawn_worker_fds(s->child_fd) : rt_privspawn_cloexec_from3()) != 0) rt_privspawn_report(pipefd[1], RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_FDS, errno));
+        int64_t drop = s->has_cred ? rt_privdrop_apply(&s->cred) : 0;
         if (drop != 0) rt_privspawn_report(pipefd[1], drop);
+        if (s->is_worker) {
+            struct rlimit memory = { (rlim_t)s->memory_bytes, (rlim_t)s->memory_bytes };
+            if (rt_privspawn_end_with(caller) != 0 || setrlimit(RLIMIT_AS, &memory) != 0) rt_privspawn_report(pipefd[1], RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_JAIL, errno));
+        }
         execve(s->path, s->argv, s->envp);
         rt_privspawn_report(pipefd[1], RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_EXEC, errno));
     }
     pthread_sigmask(SIG_SETMASK, &saved, NULL);
     close(pipefd[1]);
+    rt_privspawn_close(&s->child_fd);
     int64_t code = 0;
     size_t got = 0;
     while (got < sizeof code) {
@@ -442,6 +635,19 @@ int64_t rt_privspawn_wait_v1(int64_t pid) {
     }
 }
 
+int64_t rt_privspawn_stop_v1(int64_t pid) {
+    if (pid <= 0 || pid > 0x7fffffff) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_INVALID, EINVAL);
+    int status = 0;
+    pid_t r = waitpid((pid_t)pid, &status, WNOHANG);
+    /* A child that was not waited for keeps its pid, so this hits no other process. */
+    if (r == 0) {
+        if (kill((pid_t)pid, SIGKILL) != 0) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_WAIT, errno);
+        r = waitpid((pid_t)pid, &status, WNOHANG);
+        if (r == 0) return RT_PRIVSPAWN_STILL_ENDING;
+    }
+    return r == (pid_t)pid ? (int64_t)(uint32_t)status : RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_WAIT, errno);
+}
+
 int64_t rt_privspawn_free_v1(int64_t spawn) {
     RtPrivSpawn* s = rt_privspawn_get(spawn);
     if (s == NULL || !rt_privdrop_unregister(rt_privspawn_live, s)) return RT_PRIVDROP_ERR(RT_PRIVDROP_STEP_INVALID, EINVAL);
@@ -451,6 +657,8 @@ int64_t rt_privspawn_free_v1(int64_t spawn) {
     free(s->envp);
     free(s->path);
     free(s->procs_name);
+    rt_privspawn_close(&s->parent_fd);
+    rt_privspawn_close(&s->child_fd);
     s->magic = 0;
     free(s);
     return 0;
@@ -458,7 +666,6 @@ int64_t rt_privspawn_free_v1(int64_t spawn) {
 
 #else /* no POSIX credentials on this host (Windows, others): typed unsupported */
 
-#define RT_PRIVDROP_UNSUPPORTED (-(((int64_t)RT_PRIVDROP_STEP_UNSUPPORTED) << 16))
 int64_t rt_privcred_new_v1(int64_t uid, int64_t gid) { (void)uid; (void)gid; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privcred_from_user_v1(const uint8_t* n, uint64_t len) { (void)n; (void)len; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privcred_add_group_v1(int64_t c, int64_t g) { (void)c; (void)g; return RT_PRIVDROP_UNSUPPORTED; }
@@ -474,8 +681,12 @@ int64_t rt_privspawn_env_v1(int64_t s, const uint8_t* p, uint64_t len) { (void)s
 int64_t rt_privspawn_cred_v1(int64_t s, int64_t c) { (void)s; (void)c; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privspawn_join_procs_v1(int64_t s, int64_t d, const uint8_t* p, uint64_t len) { (void)s; (void)d; (void)p; (void)len; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privspawn_new_session_v1(int64_t s) { (void)s; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privspawn_worker_v1(int64_t m) { (void)m; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privspawn_socket_v1(int64_t s) { (void)s; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privdrop_jail_v1(void) { return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privspawn_run_v1(int64_t s) { (void)s; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privspawn_free_v1(int64_t s) { (void)s; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privspawn_stop_v1(int64_t p) { (void)p; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privspawn_wait_v1(int64_t p) { (void)p; return RT_PRIVDROP_UNSUPPORTED; }
 
 #endif

@@ -1,0 +1,175 @@
+"""
+Real programs drawn by the terminal emulator.
+
+test/fixtures/terminal holds what bash, vim, less, top, htop and tmux wrote to
+an 80x24 terminal, and what tmux drew for the same bytes (see record.shs
+there), with colours in the .sgr files. The bytes are fed in small uneven pieces, so that
+sequences and characters are split between two reads.
+"""
+use std.spec
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.nogc_sync_mut.rt_path_prims.{file_read_bytes}
+use std.common.term.cell.{style_attrs, style_bg, style_fg}
+use std.common.term.screen.{TerminalScreen}
+
+val _DIR: text = "test/fixtures/terminal"
+
+fn _trim_end(s: text) -> text:
+    var end = s.len()
+    while end > 0 and s.slice(end - 1, end) == " ":
+        end = end - 1
+    s.slice(0, end)
+
+# The numbers of one colour sequence of a .sgr file applied to [fg, bg, attrs].
+# The reader below knows only what those files hold, and shares no code with the
+# emulator that is tested. False for anything else.
+fn _apply_numbers(mut look: [i64], numbers: [i64]) -> bool:
+    var i = 0
+    while i < numbers.len():
+        val n = numbers[i]
+        val side = if (n >= 40 and n < 50) or n >= 100: 1 else: 0
+        val base = n - side * 10
+        if n == 0:
+            look[0] = 0
+            look[1] = 0
+            look[2] = 0
+        elif n == 1:
+            look[2] = look[2] | 1
+        elif n == 7:
+            look[2] = look[2] | 32
+        elif base >= 30 and base <= 37:
+            look[side] = base - 29
+        elif base == 39:
+            look[side] = 0
+        elif base >= 90 and base <= 97:
+            look[side] = base - 81
+        elif base == 38 and i + 2 < numbers.len() and numbers[i + 1] == 5:
+            look[side] = numbers[i + 2] + 1
+            i = i + 2
+        elif base == 38 and i + 4 < numbers.len() and numbers[i + 1] == 2:
+            look[side] = 0x1000000 + numbers[i + 2] * 65536 + numbers[i + 3] * 256 + numbers[i + 4]
+            i = i + 4
+        else:
+            return false
+        i = i + 1
+    true
+
+# The look of all 80x24 cells as tmux wrote it down; [] for an unknown sequence.
+# Which characters are two cells wide is taken from the screen, whose text and
+# cursor are compared with tmux separately.
+fn _wanted_looks(screen: TerminalScreen, name: text) -> [i64]:
+    val data = file_read_bytes("{_DIR}/{name}.sgr")
+    var out: [i64] = []
+    while out.len() < 80 * 24:
+        out.push(0)
+    var look: [i64] = [0, 0, 0]
+    var row = 0
+    var col = 0
+    var i = 0
+    while i < data.len() and row < 24:
+        val c = data[i].to_i64()
+        if c == 27:
+            var numbers: [i64] = [0]
+            i = i + 2
+            while i < data.len() and data[i].to_i64() != 109:
+                val d = data[i].to_i64()
+                if d == 59:
+                    numbers.push(0)
+                elif d >= 48 and d <= 57:
+                    numbers[numbers.len() - 1] = numbers[numbers.len() - 1] * 10 + d - 48
+                else:
+                    return []
+                i = i + 1
+            if not _apply_numbers(look, numbers):
+                return []
+        elif c == 10:
+            row = row + 1
+            col = 0
+        elif (c < 128 or c >= 192) and c != 0xCC and c != 0xCD and col < 80:
+            # Not inside a character, and not a combining mark.
+            out[row * 80 + col] = look[0] | (look[1] << 25) | (look[2] << 50)
+            col = col + 1
+            if col < 80 and screen.grid.glyph_at(row, col) == 0:
+                out[row * 80 + col] = out[row * 80 + col - 1]
+                col = col + 1
+        i = i + 1
+    out
+
+# The first cell whose look differs from the .sgr file.
+fn _colour_differences(screen: TerminalScreen, name: text) -> text:
+    val wanted = _wanted_looks(screen, name)
+    if wanted.len() == 0:
+        return "{name}: unknown sequence in the .sgr file"
+    var row = 0
+    while row < 24:
+        var col = 0
+        while col < 80:
+            val got = screen.grid.style_at(row, col)
+            val want = wanted[row * 80 + col]
+            # A blank without background looks the same in every text colour.
+            val blank = screen.grid.glyph_at(row, col) == 32 and style_bg(got) == 0 and style_bg(want) == 0 and
+                style_attrs(got) == style_attrs(want)
+            if got != want and not blank:
+                return "{name} style at {row},{col}: got {style_fg(got)}/{style_bg(got)}/{style_attrs(got)} want {style_fg(want)}/{style_bg(want)}/{style_attrs(want)}"
+            col = col + 1
+        row = row + 1
+    ""
+
+# Feed the recording up to each snapshot and compare rows and cursor.
+fn _differences(name: text, snapshots: i64) -> [text]:
+    var out: [text] = []
+    val recorded = file_read_bytes("{_DIR}/{name}.raw")
+    var screen = TerminalScreen.sized(80, 24, 1000)
+    var at = 0
+    var piece = 1
+    var snapshot = 1
+    while snapshot <= snapshots:
+        val wanted = file_read("{_DIR}/{name}.{snapshot}.txt").split("\n")
+        val head = wanted[0].split(" ")
+        val stop = head[0].to_i64()
+        while at < stop:
+            val n = if stop - at < piece: stop - at else: piece
+            screen.feed(recorded, at, n)
+            at = at + n
+            piece = piece % 61 + 7
+        var row = 0
+        while row < 24:
+            val got = _trim_end(screen.grid.row_text(row))
+            val want = _trim_end(wanted[row + 1])
+            if got != want:
+                out.push("{name}.{snapshot} row {row}: got <{got}> want <{want}>")
+            row = row + 1
+        val cursor = "{screen.cursor_col} {screen.cursor_row}"
+        if cursor != "{head[3]} {head[4]}":
+            out.push("{name}.{snapshot} cursor: got {cursor} want {head[3]} {head[4]}")
+        val coloured = _colour_differences(screen, "{name}.{snapshot}")
+        if coloured != "":
+            out.push(coloured)
+        snapshot = snapshot + 1
+    out
+
+fn _join(lines: [text]) -> text:
+    lines.join("\n")
+
+describe "Terminal replay of recorded programs":
+    it "reads the colours tmux wrote, not what the emulator thinks they are":
+        var screen = TerminalScreen.sized(80, 24, 0)
+        val looks = _wanted_looks(screen, "tmux.2")
+        var coloured = 0
+        for look in looks:
+            if look != 0:
+                coloured = coloured + 1
+        expect(coloured).to_be_greater_than(80)
+        expect(_colour_differences(screen, "tmux.2").contains("style at")).to_equal(true)
+    it "draws a vim session: insert, delete, splits, true colour":
+        expect(_join(_differences("vim", 4))).to_equal("")
+    it "draws bash: line editing, wrapping, clear, wide and combining characters":
+        expect(_join(_differences("bash", 3))).to_equal("")
+    it "draws less: reverse scrolling and searching":
+        expect(_join(_differences("less", 3))).to_equal("")
+    it "draws top":
+        expect(_join(_differences("top", 1))).to_equal("")
+    it "draws htop with line drawing characters":
+        expect(_join(_differences("htop", 2))).to_equal("")
+    it "draws tmux with split panes and scroll regions":
+        expect(_join(_differences("tmux", 2))).to_equal("")

@@ -1,0 +1,132 @@
+"""
+# SharedFat32Driver entry size and kind (and DirEntry split)
+
+**Feature:** FAT32 driver entry metadata honesty
+
+Purpose: `std.fs_driver.types.DirEntry` and `os.kernel.types.fs_types.DirEntry`
+have different layouts. When `shared_fat32_driver.spl` imported both in the
+same file, the native compiler copied one with the layout of the other, so
+files appeared as directories of 515 MB. Splitting `fat32_entry_facts.spl` keeps
+each file naming only one `DirEntry`. In addition, `open()` with `flags.append`
+now fails closed (closing the handle) instead of silently writing at offset 0
+if entry lookup or seek fails.
+
+Note: The original struct-layout miscompilation only manifested in native code;
+interpreter runs verify runtime behavior on a FAT32 disk image and enforce the
+source-level single-`DirEntry` boundary and fail-closed append error handling.
+Forward-port of `ormastes/simple-os` PR #244 (`185ef052`).
+"""
+# @cover src/os/services/fat32/fat32_entry_facts.spl 80%
+# @cover src/os/services/fat32/shared_fat32_driver.spl 80%
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use os.services.block_device.{BlockDevice}
+use os.services.fat32.shared_fat32_driver.{SharedFat32Driver}
+use os.kernel.types.fs_types.{FileFlags, FsNodeKind}
+
+var g_image: [u8] = []
+
+class MemDisk:
+    size: u32
+
+impl BlockDevice for MemDisk:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        val start = lba.to_i64() * 512
+        if start + 512 > g_image.len().to_i64():
+            return Err("no such sector")
+        Ok(g_image.slice(start, start + 512))
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        val start = lba.to_i64() * 512
+        if start + 512 > g_image.len().to_i64():
+            return Err("no such sector")
+        var i = 0
+        while i < 512:
+            g_image[start + i] = data[i]
+            i = i + 1
+        Ok(true)
+    fn sector_size() -> u32:
+        self.size
+    me fn flush() -> Result<bool, text>:
+        Ok(true)
+
+fn _put(at: i64, bytes: [u8]):
+    var i = 0
+    while i < bytes.len():
+        g_image[at + i] = bytes[i]
+        i = i + 1
+
+fn _make_disk():
+    # 512-byte sectors, 1 sector/cluster, 32 reserved, two FATs of 2 sectors;
+    # /BOOTA.TXT with 43 bytes (cluster 3) and folder /SYS (cluster 4).
+    g_image = [0u8; 200 * 512]
+    _put(11, [0u8, 2u8, 1u8, 32u8, 0u8, 2u8])
+    _put(32, [200u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8])
+    _put(44, [2u8, 0u8, 0u8, 0u8])
+    _put(510, [0x55u8, 0xAAu8])
+    for fat in [32, 34]:
+        for cluster in 0..5:
+            _put(fat * 512 + cluster * 4, [0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8])
+    # BOOTA.TXT: attribute 0x20, cluster 3, 43 bytes
+    _put(36 * 512, [66u8, 79u8, 79u8, 84u8, 65u8, 32u8, 32u8, 32u8, 84u8, 88u8, 84u8, 0x20u8])
+    _put(36 * 512 + 26, [3u8, 0u8, 43u8])
+    # SYS: attribute 0x10, cluster 4
+    _put(36 * 512 + 32, [83u8, 89u8, 83u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 0x10u8])
+    _put(36 * 512 + 32 + 26, [4u8])
+    var i = 0
+    while i < 43:
+        g_image[37 * 512 + i] = 120u8
+        i = i + 1
+
+fn _kind_label(kind: FsNodeKind) -> text:
+    match kind:
+        FsNodeKind.File => "File"
+        FsNodeKind.Directory => "Dir"
+        _ => "other"
+
+describe "SharedFat32Driver entry facts":
+    it "reports real size and kind for a file and a folder via stat and readdir":
+        _make_disk()
+        var driver = SharedFat32Driver.new(MemDisk(size: 512u32))
+        expect(driver.mount("", "").is_ok()).to_equal(true)
+
+        val file_node = driver.stat("/BOOTA.TXT").unwrap()
+        expect(file_node.size).to_equal(43u64)
+        expect(_kind_label(file_node.kind)).to_equal("File")
+
+        val dir_node = driver.stat("/SYS").unwrap()
+        expect(dir_node.size).to_equal(0u64)
+        expect(_kind_label(dir_node.kind)).to_equal("Dir")
+
+        val entries = driver.readdir("/").unwrap()
+        var summary = ""
+        for entry in entries:
+            summary = summary + "{entry.name.lower()} {entry.node.size} {_kind_label(entry.node.kind)};"
+        expect(summary).to_equal("boota.txt 43 File;sys 0 Dir;")
+
+    it "keeps std and kernel DirEntry in separate modules":
+        val facts_src = file_read("src/os/services/fat32/fat32_entry_facts.spl")
+        expect(facts_src).to_contain(r"use std.fs_driver.types.{DirEntry}")
+        expect(facts_src.contains("os.kernel.types.fs_types")).to_equal(false)
+        expect(facts_src).to_contain("export Fat32EntryFacts, fat32_entry_facts, fat32_folder_facts")
+
+        val driver_src = file_read("src/os/services/fat32/shared_fat32_driver.spl")
+        expect(driver_src).to_contain(r"use std.fs_driver.types.{FileHandle as SharedFileHandle}")
+        expect(driver_src.contains(r"use std.fs_driver.types.{FileHandle as SharedFileHandle, DirEntry}")).to_equal(false)
+        expect(driver_src).to_contain(r"use os.kernel.types.fs_types.{FileFlags, FsNode, FsNodeKind, DirEntry}")
+        expect(driver_src).to_contain(r"use os.services.fat32.fat32_entry_facts.{Fat32EntryFacts, fat32_entry_facts, fat32_folder_facts}")
+
+    it "delegates stat, readdir, and append open through fat32_entry_facts and fails closed on append errors":
+        val driver_src = file_read("src/os/services/fat32/shared_fat32_driver.spl")
+        expect(driver_src).to_contain("val found = fat32_entry_facts(self.inner, path)")
+        expect(driver_src).to_contain("val moved = self.inner.seek(shared_handle, found.unwrap().size.to_i64())")
+        expect(driver_src).to_contain("val rc = fat32_entry_facts(self.inner, path)")
+        expect(driver_src).to_contain("val rc = fat32_folder_facts(self.inner, path)")
+        expect(driver_src.contains("self.inner.resolve_path(")).to_equal(false)
+        expect(driver_src.contains("self.inner.readdir(")).to_equal(false)
+        val append_section = driver_src.split("if flags.append:")[1].split("val id = self._alloc_handle")[0]
+        expect(append_section).to_contain("if found.is_err():")
+        expect(append_section).to_contain("self.inner.close(shared_handle)")
+        expect(append_section).to_contain("return Err(found.unwrap_err())")
+        expect(append_section).to_contain("if moved.is_err():")
+        expect(append_section).to_contain("return Err(moved.unwrap_err())")

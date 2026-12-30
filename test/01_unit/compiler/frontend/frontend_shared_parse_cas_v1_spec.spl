@@ -3,13 +3,18 @@
 use std.spec.{describe, it, assert_equal, assert_true, assert_false}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.binary_inspect.{byte_to_hex}
-use std.nogc_sync_mut.io_runtime.{dir_create_all, env_get_opt, env_set, file_delete,
-    file_write_exact, getpid, cwd}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all, env_get_opt,
+    env_set, file_delete, file_exists, file_write_exact, getpid, cwd}
 use compiler.frontend.core.flat_pool_codec.{FLAT_POOL_CODEC_VERSION}
 use compiler.frontend.frontend_shared_parse_cas_v1.{
+    SHARED_PARSE_CELL_VERSION_V1, SHARED_PARSE_UNIT_CONFLICTS_VERSION_V1,
+    SharedParseLookupInputV1, SharedParseSidecarDecodeInputV1, SharedParseStoreInputV1,
     frontend_shared_parse_path_portable_v1, frontend_shared_parse_logical_path_v1,
     frontend_shared_parse_key_v1,
     frontend_shared_parse_cell_encode_v1, frontend_shared_parse_cell_decode_v1,
+    frontend_shared_parse_cell_load_v1,
+    frontend_shared_parse_unit_conflicts_encode_v1, frontend_shared_parse_unit_conflicts_decode_v1,
+    frontend_shared_parse_load_cell_with_conflicts_v1, frontend_shared_parse_store_cell_with_conflicts_v1,
     frontend_shared_parse_feature_identity_v1, frontend_shared_parse_load_v1,
     frontend_shared_parse_store_v1}
 
@@ -30,6 +35,12 @@ fn path_hex(path: text) -> text:
 fn key_for(target: text, path: text) -> text:
     frontend_shared_parse_key_v1(SOURCE_SHA, sha256_text(PARSE_SOURCE),
         PARSER_ID, target, path, frontend_shared_parse_feature_identity_v1())
+
+fn v1_key_for(target: text, path: text) -> text:
+    """The key that a compiler with the v1 cell form (no .u006 digest) gives the same source."""
+    sha256_text("simple-shared-flat-pool-v1\n" + SOURCE_SHA + "\n" + sha256_text(PARSE_SOURCE) + "\n" +
+        PARSER_ID + "\n" + FLAT_POOL_CODEC_VERSION + "\n" + target + "\n" +
+        frontend_shared_parse_feature_identity_v1() + "\n" + path + "\n")
 
 describe("shared parse CAS v1", fn():
     it("binds exact source, target preprocessing, parser/codec and logical path", fn():
@@ -88,6 +99,8 @@ describe("shared parse CAS v1", fn():
             "traversal cannot select a logical source")
         assert_equal(key_for("", "src/example.spl"), "",
             "host-default parse has no target cfg authority")
+        assert_true(key_for(TARGET_ID, "src/example.spl") != v1_key_for(TARGET_ID, "src/example.spl"),
+            "a cell in the v1 form cannot hold the key of a v2 cell")
     )
 
     it("rejects corrupt payload, wrong key, and truncated cell", fn():
@@ -102,6 +115,45 @@ describe("shared parse CAS v1", fn():
             "payload digest detects corruption")
         assert_equal(frontend_shared_parse_cell_decode_v1(key,
             cell.substring(0, cell.len() - 1)), "", "truncation is a miss")
+        val conflict_msg = "SPL-UNIT-006: unit `U6Port` is declared again with different bounds ([1, 100] vs [1, 200]); the later declaration wins"
+        assert_equal(frontend_shared_parse_unit_conflicts_encode_v1(key, []), "",
+            "clean modules never encode an empty .u006 sidecar")
+        assert_equal(frontend_shared_parse_unit_conflicts_encode_v1(key, ["line1\nline2"]), "",
+            "multiline conflict injection is refused")
+        val sidecar = frontend_shared_parse_unit_conflicts_encode_v1(key, [conflict_msg])
+        assert_true(sidecar != "", "valid conflict sidecar encodes")
+        val decoded_ok = match frontend_shared_parse_unit_conflicts_decode_v1(
+                SharedParseSidecarDecodeInputV1(key: key, sidecar: sidecar)):
+            case Some(items): items.len() == 1 and items[0] == conflict_msg
+            case None: false
+        assert_true(decoded_ok, "exact .u006 sidecar decodes")
+        val wrong_key_bad = match frontend_shared_parse_unit_conflicts_decode_v1(
+                SharedParseSidecarDecodeInputV1(key: sha256_text("wrong key"), sidecar: sidecar)):
+            case Some(_): false
+            case None: true
+        assert_true(wrong_key_bad, "wrong key on .u006 sidecar is rejected")
+        val corrupt_bad = match frontend_shared_parse_unit_conflicts_decode_v1(
+                SharedParseSidecarDecodeInputV1(key: key,
+                    sidecar: sidecar.replace("U6Port", "U9Port"))):
+            case Some(_): false
+            case None: true
+        assert_true(corrupt_bad, "corrupt .u006 payload digest is rejected")
+        val legacy_untagged_spc = SHARED_PARSE_CELL_VERSION_V1 + "\n" + key + "\n" +
+            sha256_text(BLOB_A) + "\n" + BLOB_A
+        assert_equal(frontend_shared_parse_cell_decode_v1(key, legacy_untagged_spc), "",
+            "legacy .spc without mandatory u006 metadata tag is rejected")
+        val crlf_payload = conflict_msg + "\r"
+        val crlf_sidecar = SHARED_PARSE_UNIT_CONFLICTS_VERSION_V1 + "\n" + key + "\n" +
+            sha256_text(crlf_payload) + "\n" + crlf_payload
+        assert_true(frontend_shared_parse_unit_conflicts_decode_v1(
+            SharedParseSidecarDecodeInputV1(key: key, sidecar: crlf_sidecar)).is_none(),
+            "CRLF in .u006 sidecar payload is rejected")
+        val trailing_nl_payload = conflict_msg + "\n"
+        val trailing_nl_sidecar = SHARED_PARSE_UNIT_CONFLICTS_VERSION_V1 + "\n" + key + "\n" +
+            sha256_text(trailing_nl_payload) + "\n" + trailing_nl_payload
+        assert_true(frontend_shared_parse_unit_conflicts_decode_v1(
+            SharedParseSidecarDecodeInputV1(key: key, sidecar: trailing_nl_sidecar)).is_none(),
+            "trailing empty line in .u006 sidecar payload is rejected")
     )
 
     it("keeps one immutable winner under competing publishers and reparses corruption", fn():
@@ -144,6 +196,13 @@ describe("shared parse CAS v1", fn():
         val key = key_for(TARGET_ID, logical)
         val cell_path = shared + "/parse-v1/" + key + ".spc"
         val _clean_old = file_delete(cell_path)
+        # An older compiler left its cell for the same source. It must not stop this one from publishing.
+        val v1_key = v1_key_for(TARGET_ID, logical)
+        val _v1_dir = dir_create_all(shared + "/parse-v1")
+        val _v1_cell = file_write_exact(shared + "/parse-v1/" + v1_key + ".spc",
+            "simple-shared-flat-pool-v1\n" + v1_key + "\n" + sha256_text(BLOB_A) + "\n" + BLOB_A)
+        assert_equal(frontend_shared_parse_load_v1(SOURCE_SHA, PARSE_SOURCE,
+            TARGET_ID, path), "", "an old cell is a miss")
         assert_true(frontend_shared_parse_store_v1(SOURCE_SHA, PARSE_SOURCE,
             TARGET_ID, path, BLOB_A), "first publisher wins")
         assert_false(frontend_shared_parse_store_v1(SOURCE_SHA, PARSE_SOURCE,
@@ -197,6 +256,90 @@ describe("shared parse CAS v1", fn():
             TARGET_ID, "/mnt/d/private/src/competing-publishers.spl"), "",
             "corrupt winner is a reparse miss")
         val _clean = file_delete(cell_path)
+
+        val u006_path = shared + "/parse-v1/" + key + ".u006"
+        val _clean_u006 = file_delete(u006_path)
+        val stored_clean = match frontend_shared_parse_store_cell_with_conflicts_v1(
+                SharedParseStoreInputV1(
+                    source_sha: SOURCE_SHA, parse_source: PARSE_SOURCE,
+                    target_identity: TARGET_ID, logical_path: path,
+                    blob: BLOB_A, unit_conflicts: [])):
+            case Ok(_): true
+            case Err(_): false
+        assert_true(stored_clean, "clean cell publish succeeds")
+        assert_false(file_exists(u006_path), "clean cell writes no .u006 sidecar")
+        val _clean_spc2 = file_delete(cell_path)
+
+        val cmsg = "SPL-UNIT-006: unit `U6Port` is declared again with different bounds ([1, 100] vs [1, 200]); the later declaration wins"
+        val stored_u006 = match frontend_shared_parse_store_cell_with_conflicts_v1(
+                SharedParseStoreInputV1(
+                    source_sha: SOURCE_SHA, parse_source: PARSE_SOURCE,
+                    target_identity: TARGET_ID, logical_path: path,
+                    blob: BLOB_A, unit_conflicts: [cmsg])):
+            case Ok(_): true
+            case Err(_): false
+        assert_true(stored_u006, "conflict-bearing cell publish succeeds")
+        assert_true(file_exists(u006_path), "conflict-bearing cell publishes .u006 sidecar")
+        val loaded_u006 = frontend_shared_parse_load_cell_with_conflicts_v1(
+            SharedParseLookupInputV1(
+                source_sha: SOURCE_SHA, parse_source: PARSE_SOURCE,
+                target_identity: TARGET_ID,
+                logical_path: "/mnt/d/private/src/competing-publishers.spl"))
+        assert_equal(loaded_u006.blob, BLOB_A, "cross-host lookup restores .spc blob")
+        assert_equal(loaded_u006.unit_conflicts.len(), 1, "cross-host lookup restores .u006 count")
+        assert_equal(loaded_u006.unit_conflicts[0], cmsg, "cross-host lookup restores exact .u006 text")
+        val _corrupt_u006 = file_write_exact(u006_path, "broken-u006-sidecar")
+        val corrupt_u006_loaded = frontend_shared_parse_load_cell_with_conflicts_v1(
+            SharedParseLookupInputV1(
+                source_sha: SOURCE_SHA, parse_source: PARSE_SOURCE,
+                target_identity: TARGET_ID,
+                logical_path: "/mnt/d/private/src/competing-publishers.spl"))
+        assert_equal(corrupt_u006_loaded.blob, "", "corrupt .u006 sidecar forces a fail-closed reparse miss")
+
+        # Missing/removed .u006 on a conflict-bearing .spc MUST NOT read as a clean module.
+        val _removed_u006 = file_delete(u006_path)
+        assert_false(file_exists(u006_path), ".u006 sidecar removed")
+        assert_true(file_exists(cell_path), "conflict-bearing .spc remains on disk")
+        val missing_u006_loaded = frontend_shared_parse_load_cell_with_conflicts_v1(
+            SharedParseLookupInputV1(
+                source_sha: SOURCE_SHA, parse_source: PARSE_SOURCE,
+                target_identity: TARGET_ID,
+                logical_path: "/mnt/d/private/src/competing-publishers.spl"))
+        assert_equal(missing_u006_loaded.blob, "", "conflict-bearing .spc without .u006 is a cache miss, never clean")
+        assert_equal(frontend_shared_parse_load_v1(SOURCE_SHA, PARSE_SOURCE,
+            TARGET_ID, "/mnt/d/private/src/competing-publishers.spl"), "",
+            "blob-only load also rejects conflict-bearing .spc missing its .u006")
+        assert_equal(frontend_shared_parse_cell_load_v1(shared, key), "",
+            "direct cell load also rejects conflict-bearing .spc missing its .u006")
+
+        # The next publisher that parses the module again writes the lost sidecar back.
+        val republished = match frontend_shared_parse_store_cell_with_conflicts_v1(
+                SharedParseStoreInputV1(
+                    source_sha: SOURCE_SHA, parse_source: PARSE_SOURCE,
+                    target_identity: TARGET_ID, logical_path: path,
+                    blob: BLOB_A, unit_conflicts: [cmsg])):
+            case Ok(_): true
+            case Err(_): false
+        assert_true(republished, "publisher heals the missing .u006")
+        assert_true(file_exists(u006_path), ".u006 sidecar is back")
+
+        # spc-winner-mismatch when .spc exists on disk in an unreadable/indeterminate state
+        # MUST NOT delete <key>.u006.
+        val _clean_spc3 = file_delete(cell_path)
+        val _unreadable_spc_dir = dir_create_all(cell_path)
+        val mismatch_err = match frontend_shared_parse_store_cell_with_conflicts_v1(
+                SharedParseStoreInputV1(
+                    source_sha: SOURCE_SHA, parse_source: PARSE_SOURCE,
+                    target_identity: TARGET_ID, logical_path: path,
+                    blob: BLOB_A, unit_conflicts: [cmsg])):
+            case Ok(_): ""
+            case Err(reason): reason
+        assert_equal(mismatch_err, "spc-winner-mismatch",
+            "unreadable existing .spc reports spc-winner-mismatch")
+        assert_true(file_exists(u006_path),
+            "indeterminate/unreadable .spc on spc-winner-mismatch preserves .u006")
+        val _clean_all = dir_remove_all(ROOT)
+
         val _unset_root = env_set("SIMPLE_SHARED_PARSE_CAS_ROOT", prior_root)
         val _unset_source = env_set("SIMPLE_SHARED_PARSE_SOURCE_ROOT", prior_source)
         val _unset_authority = env_set(

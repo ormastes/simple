@@ -1,0 +1,1279 @@
+# The library terminal screen (std.common.term) checked by a compiled program.
+#
+# The specs in test/01_unit/lib/common/term run in the interpreter, which
+# copies a list where compiled code shares it: the result of a getter, an
+# argument of a constructor, a parameter that is returned. The screen keeps its
+# rows, its scrollback, its tab stops and its replies in lists, so this program
+# asks the same questions as those specs once more, compiled, and then some
+# that only fail when two things share one list.
+#
+#   replay   term_replay_spec.spl: recorded programs against what tmux drew
+#   hostile  term_hostile_spec.spl
+#   repair   term_repair_spec.spl
+#   join     term_join_spec.spl
+#   shared   new here: screens, scrollback, alternate screen, resize, replies
+#
+# Build and run:
+#   simple native-build --release --source src/lib --entry-closure --entry test/03_system/term/term_native_check_main.spl -o <out>
+#   <out> [fixture directory]
+# The fixture directory is test/fixtures/terminal when none is given.
+#
+# Prints "ok   <name>" or "FAIL <name> <detail>" per check and
+# "<passed> of <total> passed" at the end. The exit code is 0 only when every
+# check passed.
+use std.sffi.cli_args.{cli_get_args}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_sync_mut.io.file.{FileHandle}
+use std.common.term.cell.{CELL_BLANK, STYLE_DEFAULT, CELL_ATTR_UNDERLINE, style_attrs, style_bg, style_fg}
+use std.common.term.grid.{CellGrid, GRID_MAX_ROWS, GRID_MAX_SCROLLBACK}
+use std.common.term.screen.{TerminalScreen, SCREEN_MAX_PARAM, SCREEN_MAX_REPLY, SCREEN_MAX_TITLE}
+
+# ---- counting ----
+
+# Control bytes as dots, so that a failure does not draw on the terminal.
+fn _plain(s: text) -> text:
+    val data: [u8] = text_to_bytes(s)
+    var out: [u8] = []
+    var i = 0
+    while i < data.len():
+        val c = data[i].to_i64()
+        if c < 32 or c == 127:
+            out.push(46u8)
+        else:
+            out.push(data[i])
+        i = i + 1
+    bytes_to_text(out)
+
+class Tally:
+    checked: i64
+    failed: i64
+
+    me item(name: text, good: bool, detail: text):
+        self.checked = self.checked + 1
+        if good:
+            print "ok   {name}"
+        else:
+            self.failed = self.failed + 1
+            print "FAIL {name} {detail}"
+
+    me is_true(name: text, good: bool):
+        self.item(name, good, "")
+
+    me same_bool(name: text, got: bool, want: bool):
+        val detail = if got: "got true" else: "got false"
+        self.item(name, got == want, detail)
+
+    me same_number(name: text, got: i64, want: i64):
+        self.item(name, got == want, "got {got} want {want}")
+
+    me same_text(name: text, got: text, want: text):
+        val shown_got = _plain(got)
+        val shown_want = _plain(want)
+        self.item(name, got == want, "got <{shown_got}> want <{shown_want}>")
+
+    # `problem` is "" when all is well.
+    me no_problem(name: text, problem: text):
+        val shown = _plain(problem)
+        self.item(name, problem == "", shown)
+
+# ---- helpers of every group ----
+
+fn _screen(cols: i64, rows: i64, history: i64, input: text) -> TerminalScreen:
+    var made = TerminalScreen.sized(cols, rows, history)
+    made.feed_text(input)
+    made
+
+# s written n times. Built as bytes: one list instead of n texts.
+fn _times(s: text, n: i64) -> text:
+    val one: [u8] = text_to_bytes(s)
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        var k = 0
+        while k < one.len():
+            out.push(one[k])
+            k = k + 1
+        i = i + 1
+    bytes_to_text(out)
+
+fn _push_text(mut out: [u8], s: text):
+    val data: [u8] = text_to_bytes(s)
+    var i = 0
+    while i < data.len():
+        out.push(data[i])
+        i = i + 1
+
+# One character as UTF-8. The characters outside ASCII are written this way,
+# so that the program does not depend on how the compiler reads them.
+fn _push_char(mut out: [u8], cp: i64):
+    if cp < 0x80:
+        out.push(cp.to_u8())
+    elif cp < 0x800:
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 63)).to_u8())
+    elif cp < 0x10000:
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push((0x80 | (cp & 63)).to_u8())
+    else:
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 63)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push((0x80 | (cp & 63)).to_u8())
+
+fn _reply(screen: TerminalScreen) -> text:
+    bytes_to_text(screen.reply[0:screen.reply_len])
+
+# "row col" of the cursor.
+fn _cursor(screen: TerminalScreen) -> text:
+    val row = screen.cursor_row
+    val col = screen.cursor_col
+    "{row} {col}"
+
+fn _rows_text(screen: TerminalScreen) -> text:
+    var out = ""
+    var row = 0
+    while row < screen.grid.rows:
+        out = out + screen.grid.row_text(row)
+        row = row + 1
+    out
+
+# ---- replay: recorded programs (term_replay_spec.spl) ----
+
+# The whole file; empty when it cannot be read.
+fn _read_bytes(path: text) -> [u8]:
+    var out: [u8] = []
+    val opened = FileHandle.read_file(path)
+    if opened.is_err():
+        return out
+    var file = opened.unwrap()
+    var more = true
+    while more:
+        val part: [u8] = file.read(65536).unwrap_or([])
+        more = part.len() > 0
+        var i = 0
+        while i < part.len():
+            out.push(part[i])
+            i = i + 1
+    file.close()
+    out
+
+fn _number(s: text) -> i64:
+    val data: [u8] = text_to_bytes(s)
+    var out = 0
+    var i = 0
+    while i < data.len():
+        val c = data[i].to_i64()
+        if c >= 48 and c <= 57:
+            out = out * 10 + c - 48
+        i = i + 1
+    out
+
+fn _trim_end(s: text) -> text:
+    var end = s.len()
+    while end > 0 and s.slice(end - 1, end) == " ":
+        end = end - 1
+    s.slice(0, end)
+
+# The numbers of one colour sequence of a .sgr file applied to [fg, bg, attrs].
+# The reader below knows only what those files hold, and shares no code with the
+# emulator that is tested. False for anything else.
+fn _apply_numbers(mut look: [i64], numbers: [i64]) -> bool:
+    var i = 0
+    while i < numbers.len():
+        val n = numbers[i]
+        val side = if (n >= 40 and n < 50) or n >= 100: 1 else: 0
+        val base = n - side * 10
+        if n == 0:
+            look[0] = 0
+            look[1] = 0
+            look[2] = 0
+        elif n == 1:
+            look[2] = look[2] | 1
+        elif n == 7:
+            look[2] = look[2] | 32
+        elif base >= 30 and base <= 37:
+            look[side] = base - 29
+        elif base == 39:
+            look[side] = 0
+        elif base >= 90 and base <= 97:
+            look[side] = base - 81
+        elif base == 38 and i + 2 < numbers.len() and numbers[i + 1] == 5:
+            look[side] = numbers[i + 2] + 1
+            i = i + 2
+        elif base == 38 and i + 4 < numbers.len() and numbers[i + 1] == 2:
+            look[side] = 0x1000000 + numbers[i + 2] * 65536 + numbers[i + 3] * 256 + numbers[i + 4]
+            i = i + 4
+        else:
+            return false
+        i = i + 1
+    true
+
+# The look of all 80x24 cells as tmux wrote it down; [] for an unknown sequence
+# or a file that cannot be read.
+# Which characters are two cells wide is taken from the screen, whose text and
+# cursor are compared with tmux separately.
+fn _wanted_looks(screen: TerminalScreen, dir: text, name: text) -> [i64]:
+    val data: [u8] = _read_bytes("{dir}/{name}.sgr")
+    var out: [i64] = []
+    if data.len() == 0:
+        return out
+    while out.len() < 80 * 24:
+        out.push(0)
+    var look: [i64] = [0, 0, 0]
+    var row = 0
+    var col = 0
+    var i = 0
+    while i < data.len() and row < 24:
+        val c = data[i].to_i64()
+        if c == 27:
+            var numbers: [i64] = [0]
+            i = i + 2
+            while i < data.len() and data[i].to_i64() != 109:
+                val d = data[i].to_i64()
+                if d == 59:
+                    numbers.push(0)
+                elif d >= 48 and d <= 57:
+                    val last = numbers.len() - 1
+                    numbers[last] = numbers[last] * 10 + d - 48
+                else:
+                    val unknown: [i64] = []
+                    return unknown
+                i = i + 1
+            if not _apply_numbers(look, numbers):
+                val refused: [i64] = []
+                return refused
+        elif c == 10:
+            row = row + 1
+            col = 0
+        elif (c < 128 or c >= 192) and c != 0xCC and c != 0xCD and col < 80:
+            # Not inside a character, and not a combining mark.
+            out[row * 80 + col] = look[0] | (look[1] << 25) | (look[2] << 50)
+            col = col + 1
+            if col < 80 and screen.grid.glyph_at(row, col) == 0:
+                out[row * 80 + col] = out[row * 80 + col - 1]
+                col = col + 1
+        i = i + 1
+    out
+
+# The first cell whose look differs from the .sgr file.
+fn _colour_differences(screen: TerminalScreen, dir: text, name: text) -> text:
+    val wanted: [i64] = _wanted_looks(screen, dir, name)
+    if wanted.len() == 0:
+        return "{name}: unknown sequence in the .sgr file, or no file"
+    var row = 0
+    while row < 24:
+        var col = 0
+        while col < 80:
+            val got = screen.grid.style_at(row, col)
+            val want = wanted[row * 80 + col]
+            # A blank without background looks the same in every text colour.
+            val plain = screen.grid.glyph_at(row, col) == 32 and style_bg(got) == 0 and style_bg(want) == 0
+            val blank = plain and style_attrs(got) == style_attrs(want)
+            if got != want and not blank:
+                val gf = style_fg(got)
+                val gb = style_bg(got)
+                val ga = style_attrs(got)
+                val wf = style_fg(want)
+                val wb = style_bg(want)
+                val wa = style_attrs(want)
+                return "{name} style at {row},{col}: got {gf}/{gb}/{ga} want {wf}/{wb}/{wa}"
+            col = col + 1
+        row = row + 1
+    ""
+
+# Feed the recording up to each snapshot and compare rows, cursor and colours.
+# The pieces are small and uneven, so that sequences and characters are split
+# between two calls.
+fn _differences(dir: text, name: text, snapshots: i64) -> [text]:
+    var out: [text] = []
+    val recorded: [u8] = _read_bytes("{dir}/{name}.raw")
+    if recorded.len() == 0:
+        out.push("{name}.raw cannot be read in {dir}")
+        return out
+    var screen = TerminalScreen.sized(80, 24, 1000)
+    var at = 0
+    var piece = 1
+    var snapshot = 1
+    while snapshot <= snapshots:
+        val wanted: [text] = bytes_to_text(_read_bytes("{dir}/{name}.{snapshot}.txt")).split("\n")
+        if wanted.len() < 25:
+            out.push("{name}.{snapshot}.txt cannot be read or is too short")
+            return out
+        val head: [text] = wanted[0].split(" ")
+        if head.len() < 5:
+            out.push("{name}.{snapshot}.txt has no first line of five numbers")
+            return out
+        val stop = _number(head[0])
+        while at < stop:
+            val n = if stop - at < piece: stop - at else: piece
+            screen.feed(recorded, at, n)
+            at = at + n
+            piece = piece % 61 + 7
+        var row = 0
+        while row < 24:
+            val got = _trim_end(screen.grid.row_text(row))
+            val want = _trim_end(wanted[row + 1])
+            if got != want:
+                out.push("{name}.{snapshot} row {row}: got <{got}> want <{want}>")
+            row = row + 1
+        val cursor_col = screen.cursor_col
+        val cursor_row = screen.cursor_row
+        val cursor = "{cursor_col} {cursor_row}"
+        val wanted_col = head[3]
+        val wanted_row = head[4]
+        val wanted_cursor = "{wanted_col} {wanted_row}"
+        if cursor != wanted_cursor:
+            out.push("{name}.{snapshot} cursor: got {cursor} want {wanted_cursor}")
+        val coloured = _colour_differences(screen, dir, "{name}.{snapshot}")
+        if coloured != "":
+            out.push(coloured)
+        snapshot = snapshot + 1
+    out
+
+fn _replay_one(tally: Tally, dir: text, label: text, name: text, snapshots: i64):
+    val found: [text] = _differences(dir, name, snapshots)
+    val count = found.len()
+    var detail = ""
+    if count > 0:
+        val first = found[0]
+        detail = "{count} difference(s), the first: {first}"
+    tally.no_problem(label, detail)
+
+fn replay_checks(tally: Tally, dir: text):
+    # reads the colours tmux wrote, not what the emulator thinks they are
+    val blank = TerminalScreen.sized(80, 24, 0)
+    val looks: [i64] = _wanted_looks(blank, dir, "tmux.2")
+    var coloured = 0
+    var i = 0
+    while i < looks.len():
+        if looks[i] != 0:
+            coloured = coloured + 1
+        i = i + 1
+    tally.item("replay: the .sgr reader finds the colours of tmux.2", coloured > 80, "{coloured} coloured cells, want more than 80")
+    val against_blank = _colour_differences(blank, dir, "tmux.2")
+    tally.item("replay: an empty screen differs from tmux.2 in a style", against_blank.contains("style at"), against_blank)
+    _replay_one(tally, dir, "replay: vim, insert, delete, splits, true colour", "vim", 4)
+    _replay_one(tally, dir, "replay: bash, line editing, wrapping, clear, wide and combining characters", "bash", 3)
+    _replay_one(tally, dir, "replay: less, reverse scrolling and searching", "less", 3)
+    _replay_one(tally, dir, "replay: top", "top", 1)
+    _replay_one(tally, dir, "replay: htop with line drawing characters", "htop", 2)
+    _replay_one(tally, dir, "replay: tmux with split panes and scroll regions", "tmux", 2)
+
+# ---- hostile: output of a hostile server (term_hostile_spec.spl) ----
+
+# Where a screen keeps the slot number of a row. The grid has this as a method
+# of its own (_place); it is written out here from the grid's fields.
+fn _place(grid: CellGrid, alt: bool, row: i64) -> i64:
+    val ring = GRID_MAX_ROWS - 1
+    if alt:
+        return GRID_MAX_ROWS + ((grid.ring_alt + row) & ring)
+    (grid.ring_main + row) & ring
+
+# Whether a row shown now, or a row of the other screen, is kept at this place.
+fn _is_used(grid: CellGrid, place: i64) -> bool:
+    var row = 0
+    while row < grid.rows:
+        if _place(grid, false, row) == place or _place(grid, true, row) == place:
+            return true
+        row = row + 1
+    false
+
+# Every slot belongs to exactly one row, scrollback line or the free list.
+fn _slots_in_order(grid: CellGrid) -> bool:
+    var seen: [i64] = []
+    var i = 0
+    while i < grid.slot_end.len():
+        seen.push(0)
+        i = i + 1
+    i = 0
+    while i < grid.row_slot.len():
+        val slot = grid.row_slot[i]
+        if slot >= seen.len():
+            return false
+        if slot >= 0 and _is_used(grid, i):
+            seen[slot] = seen[slot] + 1
+        i = i + 1
+    i = 0
+    while i < grid.history_len:
+        val old_slot = grid._history_slot(i)
+        seen[old_slot] = seen[old_slot] + 1
+        i = i + 1
+    i = 0
+    while i < grid.free_count:
+        val free_slot = grid.free[i]
+        seen[free_slot] = seen[free_slot] + 1
+        i = i + 1
+    i = 0
+    while i < seen.len():
+        if seen[i] != 1:
+            return false
+        i = i + 1
+    true
+
+fn hostile_parameters(tally: Tally):
+    # stops a value at the limit instead of overflowing
+    val big = _screen(9, 5, 10, "\x1b[99999999999999999999999999999999999999H")
+    tally.same_number("hostile: a huge value stops at the limit", big.params[0], SCREEN_MAX_PARAM)
+    tally.same_number("hostile: a huge row is the last row", big.cursor_row, 4)
+    # drops parameters past the limit
+    val ones = _times("1;", 5000)
+    val many = _screen(9, 5, 10, "\x1b[" + ones + "31mx")
+    tally.same_number("hostile: parameters past the limit, list length", many.params.len(), 32)
+    tally.same_number("hostile: parameters past the limit, no colour", style_fg(many.grid.style_at(0, 0)), 0)
+    tally.same_text("hostile: parameters past the limit, text", many.grid.row_text(0), "x")
+    # reads colours with missing or wrong parts without an index error
+    val odd = _screen(9, 1, 10, "\x1b[38m\x1b[38;5m\x1b[38;2;1m\x1b[38;5;999m\x1b[38:2:1m\x1b[48;2;300;1;1mx")
+    tally.same_number("hostile: broken colours give the default style", odd.grid.style_at(0, 0), 0)
+    tally.same_text("hostile: broken colours, text", odd.grid.row_text(0), "x")
+
+fn hostile_counts(tally: Tally):
+    # moves the lines of a region by any count at once
+    # The rows as a list: a b c d e f, region 2 to 5.
+    val start = "a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b[2;5r"
+    tally.same_text("hostile: region scrolled up by 1", _rows_text(_screen(3, 6, 10, start + "\x1b[S")), "acdef")
+    tally.same_text("hostile: region scrolled up by 3", _rows_text(_screen(3, 6, 10, start + "\x1b[3S")), "aef")
+    tally.same_text("hostile: region scrolled up by 4", _rows_text(_screen(3, 6, 10, start + "\x1b[4S")), "af")
+    tally.same_text("hostile: region scrolled down by 2", _rows_text(_screen(3, 6, 10, start + "\x1b[2T\x1b[2;1HX\x1b[3;1HY")), "aXYbcf")
+    tally.same_text("hostile: 128 lines inserted in a region", _rows_text(_screen(3, 6, 10, start + "\x1b[3;1H\x1b[128L\x1b[3;1HX")), "abXf")
+    tally.same_text("hostile: 2 lines deleted in a region", _rows_text(_screen(3, 6, 10, start + "\x1b[3;1H\x1b[2M")), "abef")
+    val kept = _screen(3, 4, 10, "a\r\nb\r\nc\r\nd\x1b[1;3r\x1b[2S")
+    tally.same_text("hostile: region at the top scrolled, rows", _rows_text(kept), "cd")
+    tally.same_text("hostile: region at the top scrolled, history", kept.grid.history_text(0) + kept.grid.history_text(1), "ab")
+    tally.is_true("hostile: region at the top scrolled, every slot has one owner", _slots_in_order(kept.grid))
+    # ends a huge repeat at the end of the row
+    val repeated = _screen(9, 3, 10, "ab\x1b[65535bc")
+    tally.same_text("hostile: a huge repeat ends at the end of the row", repeated.grid.row_text(0), "abbbbbbbb")
+    tally.same_text("hostile: the text after a huge repeat", repeated.grid.row_text(1), "c")
+    # limits huge scroll, insert and delete counts to the screen
+    val huge = _screen(9, 3, 10, "a\r\nb\r\nc\x1b[65535S\x1b[65535T\x1b[65535L\x1b[65535M\x1b[65535@\x1b[65535P\x1b[65535X\x1b[65535I\x1b[65535Z")
+    tally.is_true("hostile: huge counts, history within its limit", huge.grid.history_len <= 10)
+    tally.is_true("hostile: huge counts, at most 13 slots", huge.grid.slot_end.len() <= 13)
+    tally.same_number("hostile: huge counts, cursor column", huge.cursor_col, 0)
+    # ignores a scroll region that is empty or outside
+    val region = _screen(9, 3, 10, "\x1b[3;2r\x1b[900;901r")
+    tally.same_number("hostile: wrong regions, top", region.top, 0)
+    tally.same_number("hostile: wrong regions, bottom", region.bottom, 2)
+    # keeps memory fixed however often the screens are switched
+    val switched = _screen(9, 3, 10, _times("\x1b[?1049hx\x1b[?1049l\n", 300))
+    tally.is_true("hostile: 300 screen switches, at most 16 slots", switched.grid.slot_end.len() <= 16)
+    tally.is_true("hostile: 300 screen switches, at most 16 free places", switched.grid.free.len() <= 16)
+
+fn hostile_strings(tally: Tally):
+    # keeps a bounded title
+    val long_title = _times("A", 20000)
+    val titled = _screen(9, 1, 10, "\x1b]0;" + long_title + "\x07ok")
+    tally.same_number("hostile: a long title is cut", titled.title().len(), SCREEN_MAX_TITLE)
+    tally.same_text("hostile: text after a long title", titled.grid.row_text(0), "ok")
+    # shows no control or direction characters of a title
+    var input: [u8] = []
+    _push_text(input, "\x1b]0;a\nb")
+    _push_char(input, 0x202E)
+    _push_text(input, "c")
+    _push_char(input, 0x85)
+    _push_text(input, "d")
+    _push_char(input, 0x200B)
+    _push_text(input, "e\x07")
+    var disguised = TerminalScreen.sized(9, 1, 10)
+    disguised.feed(input, 0, input.len())
+    tally.same_text("hostile: control and direction characters of a title", disguised.title(), "a?b?c?d?e")
+    # drops strings that never end without storing them
+    val long_q = _times("q", 20000)
+    val long_z = _times("z", 20000)
+    val dropped = _screen(9, 1, 10, "\x1bP" + long_q + "\x1b\\ok\x1b_" + long_z + "\x18!")
+    tally.same_text("hostile: text around strings that are dropped", dropped.grid.row_text(0), "ok!")
+    tally.same_number("hostile: a dropped string is not stored", dropped.osc_len, 0)
+    # ignores clipboard access and answers nothing
+    val clipboard = _screen(9, 1, 10, "\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07x")
+    tally.same_number("hostile: clipboard access gets no answer", clipboard.reply_len, 0)
+    tally.same_text("hostile: clipboard access is no title", clipboard.title(), "")
+    tally.same_text("hostile: text after clipboard access", clipboard.grid.row_text(0), "x")
+
+fn hostile_questions(tally: Tally):
+    # never sends server text back
+    val asked = _screen(9, 1, 10, "\x1b]0;rm -rf ~\r\x07\x1b[21t\x1b[20t\x1bP$qm\x1b\\\x1bP+q544e\x1b\\\x1b[?2004$p\x1b]4;1;?\x07\x1b[>q\x05")
+    tally.same_text("hostile: no server text goes back", _reply(asked), "")
+    # answers with fixed bytes and drops an answer that does not fit whole
+    val fixed = _screen(9, 5, 10, "\x1b[3;4H\x1b[6n\x1b[?6n\x1b[5n\x1b[c\x1b[>c\x1bZ")
+    tally.same_text("hostile: answers are fixed bytes", _reply(fixed), "\x1b[3;4R\x1b[?3;4R\x1b[0n\x1b[?62;22c\x1b[>1;10;0c\x1b[?62;22c")
+    val questions = _times("\x1b[?6n", 1000)
+    val far = _screen(256, 128, 10, "\x1b[128;256H" + questions)
+    tally.same_text("hostile: an answer that does not fit whole is dropped", _reply(far), _times("\x1b[?128;256R", 23))
+    # drops answers when nobody takes them
+    val untaken = _screen(9, 1, 10, _times("\x1b[6n\x1b[c", 1000))
+    tally.is_true("hostile: untaken answers stay within the limit", untaken.reply_len <= SCREEN_MAX_REPLY)
+    tally.is_true("hostile: untaken answers, the first ones are kept", _reply(untaken).starts_with("\x1b[1;1R\x1b[?62;22c"))
+
+fn hostile_characters(tally: Tally):
+    # keeps two marks on a character
+    var marks: [u8] = []
+    _push_text(marks, "e")
+    var m = 0
+    while m < 5000:
+        _push_char(marks, 0x301)
+        m = m + 1
+    _push_text(marks, "x")
+    var marked = TerminalScreen.sized(9, 1, 10)
+    marked.feed(marks, 0, marks.len())
+    var two_marks: [u8] = []
+    _push_text(two_marks, "e")
+    _push_char(two_marks, 0x301)
+    _push_char(two_marks, 0x301)
+    _push_text(two_marks, "x")
+    tally.same_text("hostile: two marks on a character are kept", marked.grid.row_text(0), bytes_to_text(two_marks))
+    # drops characters that reverse or hide text
+    var hidden: [u8] = []
+    _push_text(hidden, "a")
+    _push_char(hidden, 0x202E)
+    _push_text(hidden, "b")
+    _push_char(hidden, 0x2066)
+    _push_text(hidden, "c")
+    _push_char(hidden, 0x200B)
+    _push_text(hidden, "d")
+    _push_char(hidden, 0xE0041)
+    _push_text(hidden, "e")
+    var shown = TerminalScreen.sized(9, 1, 10)
+    shown.feed(hidden, 0, hidden.len())
+    tally.same_text("hostile: characters that reverse or hide text are dropped", shown.grid.row_text(0), "abcde")
+    # ignores window size requests
+    val sized = _screen(9, 3, 10, "\x1b[8;100;200t\x1b[?3h")
+    tally.same_number("hostile: a size request keeps the columns", sized.grid.cols, 9)
+    tally.same_number("hostile: a size request keeps the rows", sized.grid.rows, 3)
+    # draws nothing for a range outside the data
+    var ranged = _screen(9, 3, 10, "ab")
+    val data: [u8] = text_to_bytes("xyz")
+    ranged.feed(data, 0, 4)
+    ranged.feed(data, -1, 2)
+    ranged.feed(data, 4, 1)
+    ranged.feed(data, 9223372036854775807, 9223372036854775807)
+    tally.same_text("hostile: a range outside the data draws nothing", ranged.grid.row_text(0), "ab")
+    ranged.feed(data, 1, 2)
+    tally.same_text("hostile: a range inside the data is drawn", ranged.grid.row_text(0), "abyz")
+    # keeps a character cut at every buffer end
+    # Each sequence and character arrives one byte at a time.
+    var cut: [u8] = []
+    _push_text(cut, "\x1b[38;2;1;2;3m")
+    _push_char(cut, 0xE9)
+    _push_char(cut, 0x6F22)
+    _push_text(cut, "\x1b[0m\x1b]0;t\x07")
+    _push_char(cut, 0x1F600)
+    _push_text(cut, "!")
+    var slow = TerminalScreen.sized(20, 2, 0)
+    var at = 0
+    while at < cut.len():
+        val one: [u8] = [cut[at]]
+        slow.feed(one, 0, 1)
+        at = at + 1
+    var whole: [u8] = []
+    _push_char(whole, 0xE9)
+    _push_char(whole, 0x6F22)
+    _push_char(whole, 0x1F600)
+    _push_text(whole, "!")
+    tally.same_text("hostile: characters fed byte by byte", slow.grid.row_text(0), bytes_to_text(whole))
+    tally.same_text("hostile: a title fed byte by byte", slow.title(), "t")
+    # survives random bytes while the window changes its size
+    var screen = TerminalScreen.sized(17, 5, 10)
+    var bad = 0
+    var seed = 12345
+    var noise: [u8] = []
+    var i = 0
+    while i < 30000:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        val pick = (seed / 65536) % 8
+        if noise.len() == 100:
+            screen.feed(noise, 0, 100)
+            val empty: [u8] = []
+            noise = empty
+            screen.resize(1 + (seed / 65536) % 60, 1 + (seed / 4096) % 20)
+            val cursor_in = screen.cursor_row >= 0 and screen.cursor_row < screen.grid.rows and screen.cursor_col >= 0 and screen.cursor_col < screen.grid.cols
+            val region_in = screen.bottom < screen.grid.rows and screen.top >= 0
+            if not _slots_in_order(screen.grid) or not cursor_in or not region_in:
+                bad = bad + 1
+        var value = (seed / 256) % 256
+        if pick == 0:
+            value = 27
+        elif pick == 1:
+            value = 91
+        elif pick == 2:
+            value = 48 + (seed / 256) % 12
+        noise.push(value.to_u8())
+        i = i + 1
+    tally.same_number("hostile: random bytes and resizes leave the screen in order", bad, 0)
+    tally.is_true("hostile: random bytes and resizes, at most 51 slots", screen.grid.slot_end.len() <= 2 * 20 + 10 + 1)
+
+# ---- repair (term_repair_spec.spl) ----
+
+fn repair_checks(tally: Tally):
+    # Cursor restored into a scroll region
+    var above = _screen(80, 24, 0, "\x1b[?6h\x1b7\x1b[6;10r\x1b8\x1b[6n")
+    tally.same_number("repair: a saved row above the region moves into it", above.cursor_row, 5)
+    tally.same_text("repair: its report counts from the region", bytes_to_text(above.take_reply()), "\x1b[1;1R")
+    var below = _screen(80, 24, 0, "\x1b[?6h\x1b[20;1H\x1b7\x1b[6;10r\x1b8\x1b[6n")
+    tally.same_number("repair: a saved row below the region moves into it", below.cursor_row, 9)
+    tally.same_text("repair: its report counts from the region as well", bytes_to_text(below.take_reply()), "\x1b[5;1R")
+    var free = _screen(80, 24, 0, "\x1b7\x1b[6;10r\x1b8\x1b[6n")
+    tally.same_number("repair: without origin mode any row is restored", free.cursor_row, 0)
+    tally.same_text("repair: its report counts from the screen", bytes_to_text(free.take_reply()), "\x1b[1;1R")
+    # Join mark of a row that changed
+    val erased = _screen(4, 3, 10, "abcdef\x1b[1;2H\x1b[J\r\nxy")
+    tally.same_text("repair: end of row erased, row 0", erased.grid.row_text(0), "a")
+    tally.same_text("repair: end of row erased, row 1", erased.grid.row_text(1), "xy")
+    tally.same_bool("repair: end of row erased, no join mark", erased.grid.row_joined(0), false)
+    val fed = _screen(4, 3, 10, "abcdef\x1b[1;1H\n")
+    tally.same_text("repair: line feed inside a wrapped line, row 0", fed.grid.row_text(0), "abcd")
+    tally.same_bool("repair: line feed inside a wrapped line keeps the mark", fed.grid.row_joined(0), true)
+    val ended = _screen(4, 3, 10, "abcdef\x1b[1;1Hwxyz\r\n")
+    tally.same_text("repair: row rewritten to its end, row 0", ended.grid.row_text(0), "wxyz")
+    tally.same_bool("repair: row rewritten to its end and ended, no mark", ended.grid.row_joined(0), false)
+    val away = _screen(4, 4, 10, "\r\nabcdef\x1b[1;2r\x1b[2;1H\nXY")
+    tally.same_text("repair: line feed on a region's last row, rows", away.grid.row_text(0) + away.grid.row_text(1), "abcdXY")
+    tally.same_bool("repair: line feed on a region's last row ends the mark", away.grid.row_joined(0), false)
+    val again = _screen(4, 3, 10, "abcdef\x1b[1;1Hwxyz12")
+    tally.same_bool("repair: row rewritten and run on, marked again", again.grid.row_joined(0), true)
+    val deleted = _screen(4, 3, 10, "abcdef\x1b[1;1H\x1b[2P")
+    tally.same_text("repair: cells deleted, row 0", deleted.grid.row_text(0), "cd")
+    tally.same_bool("repair: cells deleted, no join mark", deleted.grid.row_joined(0), false)
+    val partly = _screen(4, 3, 10, "abcdef\x1b[1;1HA")
+    tally.same_text("repair: row partly overwritten, row 0", partly.grid.row_text(0), "Abcd")
+    tally.same_bool("repair: row partly overwritten keeps its join mark", partly.grid.row_joined(0), true)
+    # Cells outside the screen
+    val outside = _screen(4, 3, 10, "abcdef")
+    tally.same_number("repair: last cell of a row", outside.grid.glyph_at(0, 3), 100)
+    tally.same_number("repair: cell right of the row", outside.grid.glyph_at(0, 4), CELL_BLANK)
+    tally.same_number("repair: cell left of the row", outside.grid.glyph_at(0, -1), CELL_BLANK)
+    tally.same_number("repair: cell below the screen", outside.grid.glyph_at(3, 0), CELL_BLANK)
+    tally.same_number("repair: cell above the screen", outside.grid.glyph_at(-1, 0), CELL_BLANK)
+    tally.same_number("repair: style right of the row", outside.grid.style_at(0, 4), STYLE_DEFAULT)
+    tally.same_number("repair: style below the screen", outside.grid.style_at(3, 0), STYLE_DEFAULT)
+    tally.same_text("repair: text of a row below the screen", outside.grid.row_text(3), "")
+    tally.same_text("repair: text of a row above the screen", outside.grid.row_text(-1), "")
+    # Replies
+    var once = _screen(80, 24, 0, "\x1b[5n")
+    tally.same_text("repair: a reply is handed over", bytes_to_text(once.take_reply()), "\x1b[0n")
+    tally.same_number("repair: nothing waits after that", once.reply_len, 0)
+    tally.same_number("repair: a reply is handed over once", once.take_reply().len(), 0)
+    # Alignment test
+    var aligned = _screen(4, 3, 10, "abcdef\x1b#8")
+    tally.same_text("repair: alignment test, row 0", aligned.grid.row_text(0), "EEEE")
+    tally.same_text("repair: alignment test, row 2", aligned.grid.row_text(2), "EEEE")
+    tally.same_number("repair: alignment test, default style", aligned.grid.style_at(0, 0), STYLE_DEFAULT)
+    tally.same_bool("repair: alignment test, no join mark", aligned.grid.row_joined(0), false)
+    tally.same_number("repair: alignment test, cursor row", aligned.cursor_row, 0)
+    tally.same_number("repair: alignment test, cursor column", aligned.cursor_col, 0)
+    aligned.feed_text("\x1b[2;1H\x1b[K")
+    tally.same_text("repair: a row erased after the alignment test", aligned.grid.row_text(1), "")
+    tally.same_text("repair: the row below it stays", aligned.grid.row_text(2), "EEEE")
+    # Limits and names
+    tally.same_number("repair: the scrollback limit", GRID_MAX_SCROLLBACK, 10000)
+    val greedy = TerminalScreen.sized(80, 24, 1000000)
+    tally.same_number("repair: a million lines asked, 10,000 kept", greedy.grid.history_max, 10000)
+    val underlined = _screen(10, 2, 0, "\x1b[4mu")
+    tally.same_number("repair: the underline attribute", style_attrs(underlined.grid.style_at(0, 0)), CELL_ATTR_UNDERLINE)
+    var open = _screen(10, 2, 0, "a")
+    tally.same_bool("repair: no sequence is open after plain text", open.mid_sequence(), false)
+    open.feed_text("\x1b[3")
+    tally.same_bool("repair: a sequence is open", open.mid_sequence(), true)
+    open.feed_text("1m")
+    tally.same_bool("repair: the sequence is finished", open.mid_sequence(), false)
+
+# ---- join (term_join_spec.spl) ----
+
+fn join_checks(tally: Tally):
+    # Rows that continue in the next row
+    val broken = _screen(4, 3, 10, "abcdef\r\nxy")
+    tally.same_text("join: the row the terminal broke", broken.grid.row_text(0), "abcd")
+    tally.same_bool("join: it is marked", broken.grid.row_joined(0), true)
+    tally.same_bool("join: the row a newline ended is not", broken.grid.row_joined(1), false)
+    tally.same_bool("join: nor the row after it", broken.grid.row_joined(2), false)
+    val full = _screen(4, 3, 10, "abcd\r\nxy")
+    tally.same_bool("join: a row that is exactly full is not marked", full.grid.row_joined(0), false)
+    var wiped = _screen(4, 3, 10, "abcdef")
+    wiped.feed_text("\x1b[1;1H\x1b[2K")
+    tally.same_bool("join: a row erased whole loses its mark", wiped.grid.row_joined(0), false)
+    var reused = _screen(4, 2, 0, "abcdef\r\n1\r\n2\r\n3")
+    tally.same_bool("join: a row used again has no old mark, row 0", reused.grid.row_joined(0), false)
+    tally.same_bool("join: a row used again has no old mark, row 1", reused.grid.row_joined(1), false)
+    val edges = _screen(4, 3, 10, "abcdef")
+    tally.same_bool("join: no mark above the screen", edges.grid.row_joined(-1), false)
+    tally.same_bool("join: no mark below the screen", edges.grid.row_joined(3), false)
+    # Scrollback as cells
+    val away = _screen(4, 2, 10, "abcdef\r\n1\r\n2")
+    tally.same_number("join: two lines scrolled away", away.grid.history_len, 2)
+    tally.same_text("join: the first of them", away.grid.history_text(0), "abcd")
+    tally.same_bool("join: it keeps its mark", away.grid.history_joined(0), true)
+    tally.same_bool("join: the second has none", away.grid.history_joined(1), false)
+    val old = _screen(4, 2, 10, "a\x1b[31mb\x1b[0m\r\n1\r\n2")
+    tally.same_number("join: one coloured line scrolled away", old.grid.history_len, 1)
+    tally.same_number("join: its first character", old.grid.history_glyph_at(0, 0), 97)
+    tally.same_number("join: its second character", old.grid.history_glyph_at(0, 1), 98)
+    tally.same_number("join: colour of the first", style_fg(old.grid.history_style_at(0, 0)), 0)
+    tally.same_number("join: colour of the second", style_fg(old.grid.history_style_at(0, 1)), 2)
+    val absent = _screen(4, 2, 10, "ab\r\n1\r\n2")
+    tally.same_number("join: a line that is not there", absent.grid.history_glyph_at(5, 0), 32)
+    tally.same_number("join: a column that is not there", absent.grid.history_glyph_at(0, 9), 32)
+    tally.same_number("join: a line before the first", absent.grid.history_glyph_at(-1, 0), 32)
+    tally.same_number("join: style of a line that is not there", absent.grid.history_style_at(5, 0), 0)
+    tally.same_bool("join: mark of a line that is not there", absent.grid.history_joined(5), false)
+    # Join mark when lines move
+    val moved0 = _screen(4, 5, 10, "abcdef\r\nzz\x1b[2;1H\x1b[L")
+    tally.same_text("join: a line inserted below, row 1", moved0.grid.row_text(1), "")
+    tally.same_text("join: a line inserted below, row 2", moved0.grid.row_text(2), "ef")
+    tally.same_bool("join: a line inserted below, mark of row 0", moved0.grid.row_joined(0), false)
+    val moved1 = _screen(4, 5, 10, "abcdef\r\nzz\x1b[2;1H\x1b[M")
+    tally.same_text("join: the line below deleted, row 1", moved1.grid.row_text(1), "zz")
+    tally.same_bool("join: the line below deleted, mark of row 0", moved1.grid.row_joined(0), false)
+    val moved2 = _screen(4, 5, 10, "abcdef\x1b[2;4r\x1b[2;1H\x1bM")
+    tally.same_text("join: region below scrolls down, row 0", moved2.grid.row_text(0), "abcd")
+    tally.same_text("join: region below scrolls down, row 1", moved2.grid.row_text(1), "")
+    tally.same_bool("join: region below scrolls down, mark of row 0", moved2.grid.row_joined(0), false)
+    val moved3 = _screen(4, 5, 10, "abcdef\x1b[2;4r\x1b[S")
+    tally.same_text("join: region below scrolls up, row 0", moved3.grid.row_text(0), "abcd")
+    tally.same_text("join: region below scrolls up, row 1", moved3.grid.row_text(1), "")
+    tally.same_bool("join: region below scrolls up, mark of row 0", moved3.grid.row_joined(0), false)
+    val moved4 = _screen(4, 3, 10, "abcdef\x1b[2T")
+    tally.same_text("join: rest scrolled off the bottom, row 2", moved4.grid.row_text(2), "abcd")
+    tally.same_bool("join: rest scrolled off the bottom, mark of row 2", moved4.grid.row_joined(2), false)
+    val moved5 = _screen(4, 5, 10, "\x1b[3;1Habcdef\x1b[1;3r\x1b[S")
+    tally.same_text("join: region scrolls away from its next row, row 1", moved5.grid.row_text(1), "abcd")
+    tally.same_text("join: region scrolls away from its next row, row 3", moved5.grid.row_text(3), "ef")
+    tally.same_bool("join: region scrolls away from its next row, mark of row 1", moved5.grid.row_joined(1), false)
+    val moved6 = _screen(4, 4, 10, "abcdef\x1b[T")
+    tally.same_text("join: broken line scrolls down whole, row 1", moved6.grid.row_text(1), "abcd")
+    tally.same_text("join: broken line scrolls down whole, row 2", moved6.grid.row_text(2), "ef")
+    tally.same_bool("join: broken line scrolls down whole, mark of row 1", moved6.grid.row_joined(1), true)
+    tally.same_bool("join: broken line scrolls down whole, mark of row 0", moved6.grid.row_joined(0), false)
+    val moved7 = _screen(4, 3, 10, "\x1b[1;2r\x1b[2;1Habcdef")
+    tally.same_text("join: break at the bottom of a region, row 0", moved7.grid.row_text(0), "abcd")
+    tally.same_text("join: break at the bottom of a region, row 1", moved7.grid.row_text(1), "ef")
+    tally.same_bool("join: break at the bottom of a region, mark of row 0", moved7.grid.row_joined(0), true)
+    val gone = _screen(4, 2, 10, "abcdefghij")
+    tally.same_text("join: broken line into the scrollback", gone.grid.history_text(0), "abcd")
+    tally.same_bool("join: its mark goes with it", gone.grid.history_joined(0), true)
+    tally.same_bool("join: the row after it keeps its mark", gone.grid.row_joined(0), true)
+    tally.same_bool("join: the last row has none", gone.grid.row_joined(1), false)
+
+# ---- shared: checks that fail when two things share one list ----
+
+# "L07" for ("L", 7).
+fn _name(prefix: text, i: i64) -> text:
+    if i < 10:
+        return "{prefix}0{i}"
+    "{prefix}{i}"
+
+# `count` numbered lines; the last one has no line end, so it stays on the
+# last row. With `coloured`, line i is written in colour i % 8.
+fn _numbered(prefix: text, count: i64, coloured: bool) -> text:
+    var out = ""
+    var i = 0
+    while i < count:
+        if i > 0:
+            out = out + "\r\n"
+        if coloured:
+            val d = i % 8
+            out = out + "\x1b[3{d}m"
+        out = out + _name(prefix, i)
+        i = i + 1
+    out
+
+fn _row_texts(screen: TerminalScreen) -> [text]:
+    var out: [text] = []
+    var row = 0
+    while row < screen.grid.rows:
+        out.push(screen.grid.row_text(row))
+        row = row + 1
+    out
+
+# Glyphs (or styles) of every cell of the screen, row after row.
+fn _row_cells(screen: TerminalScreen, styles: bool) -> [i64]:
+    var out: [i64] = []
+    var row = 0
+    while row < screen.grid.rows:
+        var col = 0
+        while col < screen.grid.cols:
+            if styles:
+                out.push(screen.grid.style_at(row, col))
+            else:
+                out.push(screen.grid.glyph_at(row, col))
+            col = col + 1
+        row = row + 1
+    out
+
+# "" when the rows still read as remembered, else the first difference.
+# Without remembered cells only the texts are compared.
+fn _rows_changed(screen: TerminalScreen, texts: [text], glyphs: [i64], styles: [i64]) -> text:
+    if texts.len() != screen.grid.rows:
+        return "the number of rows changed"
+    val cols = screen.grid.cols
+    var row = 0
+    while row < texts.len():
+        val now = screen.grid.row_text(row)
+        val was = texts[row]
+        if now != was:
+            return "row {row}: now <{now}> was <{was}>"
+        if glyphs.len() > 0:
+            var col = 0
+            while col < cols:
+                if screen.grid.glyph_at(row, col) != glyphs[row * cols + col]:
+                    return "row {row} column {col}: another character"
+                if screen.grid.style_at(row, col) != styles[row * cols + col]:
+                    return "row {row} column {col}: another style"
+                col = col + 1
+        row = row + 1
+    ""
+
+fn _history_texts(screen: TerminalScreen, count: i64) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < count:
+        out.push(screen.grid.history_text(i))
+        i = i + 1
+    out
+
+fn _history_cells(screen: TerminalScreen, count: i64, styles: bool) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < count:
+        var col = 0
+        while col < screen.grid.cols:
+            if styles:
+                out.push(screen.grid.history_style_at(i, col))
+            else:
+                out.push(screen.grid.history_glyph_at(i, col))
+            col = col + 1
+        i = i + 1
+    out
+
+# "" when the first lines of the scrollback still read as remembered.
+# `cols` is the width the cells were remembered at; without remembered cells
+# only the texts are compared.
+fn _history_changed(screen: TerminalScreen, texts: [text], glyphs: [i64], styles: [i64], cols: i64) -> text:
+    if screen.grid.history_len < texts.len():
+        val have = screen.grid.history_len
+        return "only {have} lines of scrollback left"
+    var i = 0
+    while i < texts.len():
+        val now = screen.grid.history_text(i)
+        val was = texts[i]
+        if now != was:
+            return "line {i}: now <{now}> was <{was}>"
+        if glyphs.len() > 0:
+            var col = 0
+            while col < cols:
+                if screen.grid.history_glyph_at(i, col) != glyphs[i * cols + col]:
+                    return "line {i} column {col}: another character"
+                if screen.grid.history_style_at(i, col) != styles[i * cols + col]:
+                    return "line {i} column {col}: another style"
+                col = col + 1
+        i = i + 1
+    ""
+
+# "" when every row is empty.
+fn _rows_not_blank(screen: TerminalScreen) -> text:
+    var row = 0
+    while row < screen.grid.rows:
+        val now = screen.grid.row_text(row)
+        if now != "":
+            return "row {row} holds <{now}>"
+        row = row + 1
+    ""
+
+# "" when no row and no line of the scrollback contains the text.
+fn _found(screen: TerminalScreen, needle: text) -> text:
+    var row = 0
+    while row < screen.grid.rows:
+        if screen.grid.row_text(row).contains(needle):
+            return "{needle} in row {row}"
+        row = row + 1
+    var i = 0
+    while i < screen.grid.history_len:
+        if screen.grid.history_text(i).contains(needle):
+            return "{needle} in line {i} of the scrollback"
+        i = i + 1
+    ""
+
+fn shared_two_screens(tally: Tally):
+    var a = TerminalScreen.sized(20, 4, 10)
+    var b = TerminalScreen.sized(20, 4, 10)
+    # Text, a title and a question go to the first one only.
+    a.feed_text("one\r\nmore\x1b]0;first\x07\x1b[5n")
+    tally.no_problem("shared: text in one screen, the rows of the other stay empty", _rows_not_blank(b))
+    tally.same_text("shared: text in one screen, the cursor of the other", _cursor(b), "0 0")
+    tally.same_number("shared: a question to one screen, no reply in the other", b.reply_len, 0)
+    tally.same_text("shared: a title of one screen, none in the other", b.title(), "")
+    # And the other way.
+    b.feed_text("two\x1b]0;second\x07")
+    tally.same_text("shared: the first screen keeps row 0", a.grid.row_text(0), "one")
+    tally.same_text("shared: the first screen keeps row 1", a.grid.row_text(1), "more")
+    tally.same_text("shared: the first screen keeps its cursor", _cursor(a), "1 4")
+    tally.same_text("shared: the first screen keeps its title", a.title(), "first")
+    tally.same_text("shared: the second screen has its own title", b.title(), "second")
+    tally.same_text("shared: the second screen has its own row 0", b.grid.row_text(0), "two")
+    tally.same_text("shared: the second screen has an empty row 1", b.grid.row_text(1), "")
+    tally.same_number("shared: the reply of the first screen still waits", a.reply_len, 4)
+    # Tab stops: the first screen gets one stop, at column 3.
+    a.feed_text("\x1b[3g\r\x1b[4G\x1bH\r\t")
+    b.feed_text("\r\t")
+    tally.same_number("shared: the first screen stops at its own tab", a.cursor_col, 3)
+    tally.same_number("shared: the second screen keeps the usual tabs", b.cursor_col, 8)
+    # A sequence that is open in one screen while the other reads a whole one.
+    a.feed_text("\x1b[3;5")
+    b.feed_text("\x1b[2;2H")
+    a.feed_text("H")
+    tally.same_text("shared: parameters of an open sequence are the screen's own", _cursor(a), "2 4")
+    tally.same_text("shared: the other screen moved by its own parameters", _cursor(b), "1 1")
+    # A title that is open in one screen while the other reads a whole one.
+    a.feed_text("\x1b]0;fir")
+    b.feed_text("\x1b]0;other\x07")
+    a.feed_text("st one\x07")
+    tally.same_text("shared: an open title is the screen's own", a.title(), "first one")
+    tally.same_text("shared: the other screen has the title it read", b.title(), "other")
+    # Replies.
+    b.feed_text("\x1b[c")
+    val from_a: [u8] = a.take_reply()
+    val from_b: [u8] = b.take_reply()
+    tally.same_text("shared: the reply of the first screen", bytes_to_text(from_a), "\x1b[0n")
+    tally.same_text("shared: the reply of the second screen", bytes_to_text(from_b), "\x1b[?62;22c")
+
+fn shared_history(tally: Tally):
+    # 12 coloured lines on 4 rows: 8 go to the scrollback.
+    var screen = _screen(10, 4, 50, _numbered("L", 12, true))
+    tally.same_number("shared: 8 lines in the scrollback", screen.grid.history_len, 8)
+    tally.same_text("shared: the oldest line", screen.grid.history_text(0), "L00")
+    tally.same_text("shared: the newest line of the scrollback", screen.grid.history_text(7), "L07")
+    tally.same_text("shared: the first row", screen.grid.row_text(0), "L08")
+    tally.same_number("shared: the scrollback keeps colours", style_fg(screen.grid.history_style_at(1, 0)), 2)
+    val texts: [text] = _history_texts(screen, 8)
+    val glyphs: [i64] = _history_cells(screen, 8, false)
+    val styles: [i64] = _history_cells(screen, 8, true)
+    # Overwrite every row.
+    screen.feed_text("\x1b[0m\x1b[1;1H##########\x1b[2;1H##########\x1b[3;1H##########\x1b[4;1H##########")
+    tally.same_text("shared: the rows are overwritten", screen.grid.row_text(0) + screen.grid.row_text(3), "####################")
+    tally.no_problem("shared: scrollback after the rows were overwritten", _history_changed(screen, texts, glyphs, styles, 10))
+    # Erase the screen.
+    screen.feed_text("\x1b[2J")
+    tally.no_problem("shared: the rows are erased", _rows_not_blank(screen))
+    tally.no_problem("shared: scrollback after the screen was erased", _history_changed(screen, texts, glyphs, styles, 10))
+    # Fill it.
+    screen.feed_text("\x1b#8")
+    tally.same_text("shared: the rows are filled", screen.grid.row_text(0) + screen.grid.row_text(3), "EEEEEEEEEEEEEEEEEEEE")
+    tally.no_problem("shared: scrollback after the screen was filled", _history_changed(screen, texts, glyphs, styles, 10))
+    screen.grid.fill_row(1, 88, STYLE_DEFAULT)
+    tally.same_text("shared: one row filled by the grid", screen.grid.row_text(1), "XXXXXXXXXX")
+    tally.same_text("shared: the row above it stays", screen.grid.row_text(0), "EEEEEEEEEE")
+    tally.no_problem("shared: scrollback after a row was filled", _history_changed(screen, texts, glyphs, styles, 10))
+    # Scroll a part of the screen: nothing goes to the scrollback.
+    screen.feed_text("\x1b[2;4r\x1b[3S\x1b[2T\x1b[r")
+    tally.same_number("shared: a region scrolled, still 8 lines", screen.grid.history_len, 8)
+    tally.same_text("shared: a region scrolled, the row above it stays", screen.grid.row_text(0), "EEEEEEEEEE")
+    tally.no_problem("shared: scrollback after a region was scrolled", _history_changed(screen, texts, glyphs, styles, 10))
+    # Scroll the whole screen three times: three more lines, the old ones stay.
+    screen.feed_text("\x1b[4;1H\n\n\n")
+    tally.same_number("shared: the screen scrolled, 11 lines", screen.grid.history_len, 11)
+    tally.same_text("shared: the screen scrolled, the new line", screen.grid.history_text(8), "EEEEEEEEEE")
+    tally.no_problem("shared: scrollback after the screen was scrolled", _history_changed(screen, texts, glyphs, styles, 10))
+    # Look back and return.
+    screen.grid.scroll_view(5)
+    tally.no_problem("shared: scrollback while the user looks back", _history_changed(screen, texts, glyphs, styles, 10))
+    screen.grid.scroll_view(0)
+    # A reset keeps the scrollback.
+    screen.reset()
+    tally.no_problem("shared: a reset empties the rows", _rows_not_blank(screen))
+    tally.same_number("shared: a reset keeps 11 lines", screen.grid.history_len, 11)
+    tally.no_problem("shared: scrollback after a reset", _history_changed(screen, texts, glyphs, styles, 10))
+
+fn shared_history_dropped(tally: Tally):
+    # The other way: dropping scrollback leaves the rows alone.
+    var screen = _screen(10, 4, 50, _numbered("L", 12, true))
+    val texts: [text] = _row_texts(screen)
+    val glyphs: [i64] = _row_cells(screen, false)
+    val styles: [i64] = _row_cells(screen, true)
+    tally.same_text("shared: the rows before the scrollback is dropped", texts[0] + texts[1] + texts[2] + texts[3], "L08L09L10L11")
+    screen.grid.set_history_max(3)
+    tally.same_number("shared: a smaller limit keeps 3 lines", screen.grid.history_len, 3)
+    tally.same_text("shared: a smaller limit keeps the newest", screen.grid.history_text(0) + screen.grid.history_text(2), "L05L07")
+    tally.no_problem("shared: rows after a smaller limit", _rows_changed(screen, texts, glyphs, styles))
+    screen.grid.clear_history()
+    tally.same_number("shared: the scrollback is cleared", screen.grid.history_len, 0)
+    tally.no_problem("shared: rows after the scrollback was cleared", _rows_changed(screen, texts, glyphs, styles))
+    # The next line that leaves is kept in a place that was given back.
+    screen.feed_text("\x1b[4;1H\r\nNEW")
+    tally.same_number("shared: one line after clearing", screen.grid.history_len, 1)
+    tally.same_text("shared: it is the row that left", screen.grid.history_text(0), "L08")
+    tally.same_number("shared: with its character", screen.grid.history_glyph_at(0, 0), glyphs[0])
+    tally.same_number("shared: with its style", screen.grid.history_style_at(0, 0), styles[0])
+    tally.same_text("shared: the rows moved up by one", _rows_text(screen), "L09L10L11NEW")
+    val texts2: [text] = _row_texts(screen)
+    val glyphs2: [i64] = _row_cells(screen, false)
+    val styles2: [i64] = _row_cells(screen, true)
+    screen.grid.set_history_max(0)
+    tally.same_number("shared: no scrollback with the limit 0", screen.grid.history_len, 0)
+    tally.no_problem("shared: rows after the limit 0", _rows_changed(screen, texts2, glyphs2, styles2))
+    screen.feed_text("\r\nZ")
+    tally.same_number("shared: nothing is kept with the limit 0", screen.grid.history_len, 0)
+    tally.same_text("shared: the rows scroll with the limit 0", _rows_text(screen), "L10L11NEWZ")
+    screen.grid.set_history_max(5)
+    screen.feed_text("\r\nY")
+    tally.same_number("shared: a line is kept again", screen.grid.history_len, 1)
+    tally.same_text("shared: it is the row that left this time", screen.grid.history_text(0), "L10")
+    tally.same_text("shared: the rows after that", _rows_text(screen), "L11NEWZY")
+
+fn shared_alternate(tally: Tally):
+    # 6 lines on 4 rows: m00 and m01 are scrollback, the cursor is behind m05.
+    var screen = _screen(12, 4, 20, _numbered("m", 6, false))
+    tally.same_number("shared: 2 lines of scrollback before the alternate screen", screen.grid.history_len, 2)
+    tally.same_text("shared: the cursor before the alternate screen", _cursor(screen), "3 3")
+    val texts: [text] = _row_texts(screen)
+    val glyphs: [i64] = _row_cells(screen, false)
+    val styles: [i64] = _row_cells(screen, true)
+    val old_texts: [text] = _history_texts(screen, 2)
+    val old_glyphs: [i64] = _history_cells(screen, 2, false)
+    val old_styles: [i64] = _history_cells(screen, 2, true)
+    screen.feed_text("\x1b[?1049h")
+    tally.same_bool("shared: the alternate screen is shown", screen.grid.alt, true)
+    tally.no_problem("shared: the alternate screen starts empty", _rows_not_blank(screen))
+    # Six lines scroll the alternate screen twice, then it is filled.
+    screen.feed_text("\x1b[HALT-A\r\nALT-B\r\nALT-C\r\nALT-D\r\nALT-E\r\nALT-F")
+    tally.same_text("shared: the alternate screen scrolled", screen.grid.row_text(0), "ALT-C")
+    tally.same_number("shared: the alternate screen keeps no scrollback", screen.grid.history_len, 2)
+    tally.no_problem("shared: scrollback while the alternate screen is drawn", _history_changed(screen, old_texts, old_glyphs, old_styles, 12))
+    screen.feed_text("\x1b#8")
+    screen.feed_text("\x1b[?1049l")
+    tally.same_bool("shared: the main screen is shown again", screen.grid.alt, false)
+    tally.no_problem("shared: main rows after the alternate screen", _rows_changed(screen, texts, glyphs, styles))
+    tally.no_problem("shared: scrollback after the alternate screen", _history_changed(screen, old_texts, old_glyphs, old_styles, 12))
+    tally.same_number("shared: still 2 lines of scrollback", screen.grid.history_len, 2)
+    tally.same_text("shared: the cursor is back", _cursor(screen), "3 3")
+    # A second visit starts empty and leaves nothing either.
+    screen.feed_text("\x1b[?1049h")
+    tally.no_problem("shared: the alternate screen is empty the second time", _rows_not_blank(screen))
+    screen.feed_text("\x1b[2;1Hsecond")
+    screen.feed_text("\x1b[?1049l")
+    tally.no_problem("shared: main rows after the second visit", _rows_changed(screen, texts, glyphs, styles))
+    # What is drawn on the main screen does not show on the alternate one.
+    screen.feed_text("\x1b[1;1HMAIN")
+    tally.same_text("shared: main row 0 is rewritten", screen.grid.row_text(0), "MAIN")
+    tally.same_text("shared: main row 1 stays", screen.grid.row_text(1), "m03")
+    screen.feed_text("\x1b[?1049h")
+    tally.no_problem("shared: the alternate screen does not show the main rows", _rows_not_blank(screen))
+    screen.feed_text("\x1b[?1049l")
+    tally.same_text("shared: main rows after the third visit", _rows_text(screen), "MAINm03m04m05")
+    # Scroll the main screen: only main rows reach the scrollback.
+    screen.feed_text("\x1b[4;1H\r\nm06")
+    tally.same_number("shared: 3 lines of scrollback", screen.grid.history_len, 3)
+    tally.same_text("shared: the row that left the main screen", screen.grid.history_text(2), "MAIN")
+    tally.no_problem("shared: no text of the alternate screen anywhere", _found(screen, "ALT"))
+    tally.no_problem("shared: no fill of the alternate screen anywhere", _found(screen, "EEE"))
+    tally.no_problem("shared: no text of the second visit anywhere", _found(screen, "second"))
+
+fn shared_saved_cursor(tally: Tally):
+    var screen = TerminalScreen.sized(10, 5, 0)
+    # Save on the main screen, go to the alternate one without saving again.
+    screen.feed_text("\x1b[2;3H\x1b7\x1b[1;1H\x1b[?47h")
+    screen.feed_text("\x1b[4;6H\x1b7\x1b[1;1H\x1b8")
+    tally.same_text("shared: the alternate screen restores its own cursor", _cursor(screen), "3 5")
+    screen.feed_text("\x1b[?47l\x1b[1;1H\x1b8")
+    tally.same_text("shared: the main screen restores its own cursor", _cursor(screen), "1 2")
+    screen.feed_text("\x1b[?47h\x1b[1;1H\x1b8")
+    tally.same_text("shared: the alternate screen kept its saved cursor", _cursor(screen), "3 5")
+    screen.feed_text("\x1b[?47l")
+    # ESC[?1049h saves the main cursor, ESC[?1049l restores it.
+    screen.feed_text("\x1b[5;9H\x1b[?1049h\x1b[1;2H\x1b7\x1b[3;3H\x1b[?1049l")
+    tally.same_text("shared: leaving restores the main cursor", _cursor(screen), "4 8")
+    screen.feed_text("\x1b[?47h\x1b[3;3H\x1b8")
+    tally.same_text("shared: the alternate screen has the cursor it saved last", _cursor(screen), "0 1")
+    screen.feed_text("\x1b[?47l\x1b[1;1H\x1b8")
+    tally.same_text("shared: the main screen has the cursor saved on entering", _cursor(screen), "4 8")
+
+fn shared_resize(tally: Tally):
+    # 10 lines on 4 rows: r00..r05 are scrollback, the rows hold r06..r09.
+    var screen = _screen(20, 4, 30, _numbered("r", 10, false))
+    val none: [i64] = []
+    val old: [text] = _history_texts(screen, 6)
+    tally.same_text("shared: the scrollback before resizing", old[0] + old[5], "r00r05")
+    # Wider, past 80 columns: the cells move to new lists.
+    screen.resize(100, 4)
+    tally.same_number("shared: wider, the columns", screen.grid.cols, 100)
+    tally.same_number("shared: wider, 6 lines of scrollback", screen.grid.history_len, 6)
+    tally.no_problem("shared: wider, the scrollback", _history_changed(screen, old, none, none, 0))
+    tally.same_text("shared: wider, the rows", _rows_text(screen), "r06r07r08r09")
+    screen.feed_text("\x1b[2;1H\x1b[2Kwide\x1b[4;4H")
+    tally.same_text("shared: wider, one row rewritten", screen.grid.row_text(1), "wide")
+    tally.same_text("shared: wider, the other rows stay", screen.grid.row_text(0) + screen.grid.row_text(2) + screen.grid.row_text(3), "r06r08r09")
+    # Taller.
+    screen.resize(100, 6)
+    tally.same_text("shared: taller, the rows", _rows_text(screen), "r06wider08r09")
+    tally.same_text("shared: taller, the new rows are empty", screen.grid.row_text(4) + screen.grid.row_text(5), "")
+    tally.no_problem("shared: taller, the scrollback", _history_changed(screen, old, none, none, 0))
+    # Narrower.
+    screen.resize(10, 6)
+    tally.same_text("shared: narrower, the rows", _rows_text(screen), "r06wider08r09")
+    tally.no_problem("shared: narrower, the scrollback", _history_changed(screen, old, none, none, 0))
+    # Shorter: the cursor is on row 3, so one row leaves through the top.
+    screen.resize(10, 3)
+    tally.same_number("shared: shorter, 7 lines of scrollback", screen.grid.history_len, 7)
+    tally.same_text("shared: shorter, the row that left", screen.grid.history_text(6), "r06")
+    tally.same_text("shared: shorter, the rows", _rows_text(screen), "wider08r09")
+    tally.same_number("shared: shorter, the cursor row", screen.cursor_row, 2)
+    tally.no_problem("shared: shorter, the scrollback", _history_changed(screen, old, none, none, 0))
+    # And back.
+    screen.resize(20, 4)
+    val now: [text] = _history_texts(screen, 7)
+    tally.same_text("shared: back, the rows", _rows_text(screen), "wider08r09")
+    tally.same_text("shared: back, the new row is empty", screen.grid.row_text(3), "")
+    tally.no_problem("shared: back, the scrollback", _history_changed(screen, old, none, none, 0))
+    # Every row gets its own text: no two rows are one.
+    screen.feed_text("\x1b[1;1H\x1b[2Kone\x1b[2;1H\x1b[2Ktwo\x1b[3;1H\x1b[2Kthree\x1b[4;1H\x1b[2Kfour")
+    tally.same_text("shared: after resizing, row 0 is its own", screen.grid.row_text(0), "one")
+    tally.same_text("shared: after resizing, row 1 is its own", screen.grid.row_text(1), "two")
+    tally.same_text("shared: after resizing, row 2 is its own", screen.grid.row_text(2), "three")
+    tally.same_text("shared: after resizing, row 3 is its own", screen.grid.row_text(3), "four")
+    tally.no_problem("shared: after resizing, rewriting the rows leaves the scrollback", _history_changed(screen, now, none, none, 0))
+    screen.feed_text("\x1b[2;1H\x1b[2KZZ")
+    tally.same_text("shared: after resizing, one row rewritten", screen.grid.row_text(1), "ZZ")
+    tally.same_text("shared: after resizing, the others stay", screen.grid.row_text(0) + screen.grid.row_text(2) + screen.grid.row_text(3), "onethreefour")
+    # Much wider: the cells move once more.
+    screen.resize(200, 4)
+    tally.same_text("shared: much wider, the rows", _rows_text(screen), "oneZZthreefour")
+    screen.feed_text("\x1b[3;1H\x1b[2Kbig")
+    tally.same_text("shared: much wider, one row rewritten", _rows_text(screen), "oneZZbigfour")
+    tally.no_problem("shared: much wider, the scrollback", _history_changed(screen, now, none, none, 0))
+
+fn shared_replies(tally: Tally):
+    var screen = TerminalScreen.sized(20, 4, 0)
+    screen.feed_text("\x1b[5n")
+    val first: [u8] = screen.take_reply()
+    # The next answer is written where the first one stood.
+    screen.feed_text("\x1b[6n")
+    tally.same_number("shared: a reply keeps its length after a later question", first.len(), 4)
+    tally.same_text("shared: a reply keeps its bytes after a later question", bytes_to_text(first), "\x1b[0n")
+    val second: [u8] = screen.take_reply()
+    tally.same_text("shared: the second reply", bytes_to_text(second), "\x1b[1;1R")
+    tally.same_text("shared: the first reply after the second was taken", bytes_to_text(first), "\x1b[0n")
+    # Writing into a list that was handed over changes nothing else.
+    screen.feed_text("\x1b[5n")
+    var mine: [u8] = screen.take_reply()
+    mine[1] = 88u8
+    mine.push(89u8)
+    screen.feed_text("\x1b[5n")
+    val next: [u8] = screen.take_reply()
+    tally.same_text("shared: the reply after one was written into", bytes_to_text(next), "\x1b[0n")
+    tally.same_text("shared: the first reply after one was written into", bytes_to_text(first), "\x1b[0n")
+    tally.same_text("shared: the second reply after one was written into", bytes_to_text(second), "\x1b[1;1R")
+    tally.same_number("shared: the list that was written into has its own length", mine.len(), 5)
+    # Two calls, two lists.
+    screen.feed_text("\x1b[5n")
+    val one: [u8] = screen.take_reply()
+    screen.feed_text("\x1b[c")
+    val two: [u8] = screen.take_reply()
+    tally.same_text("shared: two calls, the first list", bytes_to_text(one), "\x1b[0n")
+    tally.same_text("shared: two calls, the second list", bytes_to_text(two), "\x1b[?62;22c")
+    # Nothing waits: two empty lists that are not one.
+    var empty_one: [u8] = screen.take_reply()
+    empty_one.push(1u8)
+    val empty_two: [u8] = screen.take_reply()
+    tally.same_number("shared: an empty reply is a list of its own", empty_two.len(), 0)
+    tally.same_number("shared: nothing waits in the screen", screen.reply_len, 0)
+
+fn shared_values(tally: Tally):
+    var screen = _screen(10, 3, 5, "old text")
+    val before = screen.grid.row_text(0)
+    screen.feed_text("\rnew words")
+    tally.same_text("shared: the row is rewritten", screen.grid.row_text(0), "new words")
+    tally.same_text("shared: a row text taken before holds the old text", before, "old text")
+    # The row goes to the scrollback; then the scrollback turns over.
+    screen.feed_text("\r\na\r\nb\r\nc")
+    val line = screen.grid.history_text(0)
+    tally.same_text("shared: the row in the scrollback", line, "new words")
+    screen.feed_text("\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj")
+    tally.same_number("shared: the scrollback is full", screen.grid.history_len, 5)
+    tally.is_true("shared: the old line left the scrollback", _found(screen, "new words") == "")
+    tally.same_text("shared: a scrollback text taken before holds the old text", line, "new words")
+    # Titles.
+    screen.feed_text("\x1b]0;one\x07")
+    val title = screen.title()
+    screen.feed_text("\x1b]0;two\x07")
+    tally.same_text("shared: the new title", screen.title(), "two")
+    tally.same_text("shared: a title taken before holds the old text", title, "one")
+
+# Controls: the questions above must be able to say "shared".
+
+# Two names for one list of cells, as a screen with a fault would have them.
+class Shelf:
+    rows: [i64]
+    old: [i64]
+
+    me write(at: i64, cell: i64):
+        self.rows[at] = cell
+
+fn _shelf(rows: [i64], old: [i64]) -> Shelf:
+    Shelf(rows: rows, old: old)
+
+fn shared_controls(tally: Tally):
+    # One screen under two names: the two-screens question must notice it.
+    var a = TerminalScreen.sized(20, 4, 10)
+    var b = a
+    a.feed_text("one")
+    tally.is_true("control: one screen under two names is noticed", _rows_not_blank(b) != "")
+    # Remembered rows and scrollback against a screen that changed.
+    var screen = _screen(10, 4, 50, _numbered("L", 12, true))
+    val texts: [text] = _history_texts(screen, 8)
+    val glyphs: [i64] = _history_cells(screen, 8, false)
+    val styles: [i64] = _history_cells(screen, 8, true)
+    val row_texts: [text] = _row_texts(screen)
+    val row_glyphs: [i64] = _row_cells(screen, false)
+    val row_styles: [i64] = _row_cells(screen, true)
+    tally.no_problem("control: nothing changed, the scrollback question is quiet", _history_changed(screen, texts, glyphs, styles, 10))
+    tally.no_problem("control: nothing changed, the rows question is quiet", _rows_changed(screen, row_texts, row_glyphs, row_styles))
+    # A colour change alone, in one row: the text stays the same.
+    screen.feed_text("\x1b[1;1H\x1b[41mL")
+    tally.is_true("control: one changed style in a row is noticed", _rows_changed(screen, row_texts, row_glyphs, row_styles) != "")
+    # One more line leaves; with the limit 8 the oldest is dropped, so every
+    # remembered line now reads as its neighbour.
+    screen.grid.set_history_max(8)
+    screen.feed_text("\x1b[4;1H\r\n")
+    tally.is_true("control: a scrollback that moved is noticed", _history_changed(screen, texts, glyphs, styles, 10) != "")
+    # What this compiler does with one list given twice. A fact, not a check:
+    # where it says "one list", a screen built that way would fail above.
+    var cells: [i64] = [1, 2, 3]
+    var shelf = _shelf(cells, cells)
+    shelf.write(0, 9)
+    val twice = if shelf.old[0] == 9: "one list" else: "two lists"
+    val outside = if cells[0] == 9: "the same list" else: "a copy"
+    print "# control: a list given twice to a constructor is {twice}; the caller's is {outside}"
+
+# ---- main ----
+
+fn main() -> i64:
+    val all = cli_get_args()
+    # The first argument after the program, or after "--" when there is one.
+    var first = 1
+    var i = 0
+    while i < all.len():
+        if all[i] == "--":
+            first = i + 1
+        i = i + 1
+    var dir = "test/fixtures/terminal"
+    if first < all.len():
+        dir = all[first]
+    val tally = Tally(checked: 0, failed: 0)
+    replay_checks(tally, dir)
+    hostile_parameters(tally)
+    hostile_counts(tally)
+    hostile_strings(tally)
+    hostile_questions(tally)
+    hostile_characters(tally)
+    repair_checks(tally)
+    join_checks(tally)
+    shared_two_screens(tally)
+    shared_history(tally)
+    shared_history_dropped(tally)
+    shared_alternate(tally)
+    shared_saved_cursor(tally)
+    shared_resize(tally)
+    shared_replies(tally)
+    shared_values(tally)
+    shared_controls(tally)
+    val total = tally.checked
+    val passed = tally.checked - tally.failed
+    print "{passed} of {total} passed"
+    if tally.failed == 0: 0 else: 1

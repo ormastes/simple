@@ -102,19 +102,19 @@ fn _parse_string(raw: [u8], base: i64, hdr_len: i64, pos: i64) -> Result<(text, 
     if _hb(raw, base, pos) != 34:
         return Err(SafetensorsError.MalformedJson)
     var p = pos + 1
-    var out = ""
+    var parts: [text] = []
     while p < hdr_len:
         val c = _hb(raw, base, p)
         if c == 34:
-            return Ok((out, p + 1))
+            return Ok((parts.join(""), p + 1))
         if c == 92:
             if p + 1 >= hdr_len:
                 return Err(SafetensorsError.MalformedJson)
             val nxt = _hb(raw, base, p + 1)
-            out = out + nxt.chr()
+            parts.push(nxt.chr())
             p = p + 2
         else:
-            out = out + c.chr()
+            parts.push(c.chr())
             p = p + 1
     Err(SafetensorsError.MalformedJson)
 
@@ -126,7 +126,10 @@ fn _parse_int(raw: [u8], base: i64, hdr_len: i64, pos: i64) -> Result<(i64, i64)
     while p < hdr_len:
         val c = _hb(raw, base, p)
         if c >= 48 and c <= 57:
-            v = v * 10 + (c - 48)
+            val digit = c - 48
+            if v > (9223372036854775807 - digit) / 10:
+                return Err(SafetensorsError.OffsetOutOfRange)
+            v = v * 10 + digit
             seen = true
             p = p + 1
         else:
@@ -283,7 +286,7 @@ fn _parse_header_json(raw: [u8], base: i64, hdr_len: i64, payload_len: i64) -> R
         else:
             val er = _parse_tensor_entry_body(raw, base, hdr_len, p, name)?
             val entry = er.0
-            if entry.offset + entry.length > payload_len:
+            if entry.offset < 0 or entry.length < 0 or entry.offset > payload_len or entry.length > payload_len - entry.offset:
                 return Err(SafetensorsError.OffsetOutOfRange)
             tensors.push(entry)
             p = er.1
@@ -301,7 +304,7 @@ fn parse_safetensors_header(bytes: [u8]) -> Result<SafetensorsHeader, Safetensor
     if hdr_len < 0:
         return Err(SafetensorsError.MalformedJson)
     val total: i64 = bytes.len() as i64
-    if 8 + hdr_len > total:
+    if hdr_len > total - 8:
         return Err(SafetensorsError.TruncatedHeader)
     val payload_len = total - 8 - hdr_len
     _parse_header_json(bytes, 8, hdr_len, payload_len)

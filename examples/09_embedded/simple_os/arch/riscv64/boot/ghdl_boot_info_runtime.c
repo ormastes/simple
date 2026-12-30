@@ -266,11 +266,15 @@ int8_t rt_array_push(RuntimeValue array_value, RuntimeValue item)
     return rt_array_push_handle(array_value, item) != NIL_VALUE;
 }
 
+/* DECODE_INT turns a negative number into a large positive one. */
+static int64_t decode_index(RuntimeValue index) { return (int64_t)index >> 3; }
+
 static RuntimeValue rt_array_get(RuntimeValue array_value, RuntimeValue index)
 {
     if (!IS_HEAP(array_value)) return NIL_VALUE;
     RuntimeArray *array = (RuntimeArray *)DECODE_PTR(array_value);
     int64_t i = (int64_t)index;
+    if (array && i < 0) i += (int64_t)array->len;
     if (!array || array->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= array->len) return NIL_VALUE;
     return runtime_array_items(array)[i];
 }
@@ -280,6 +284,7 @@ static int8_t rt_array_set(RuntimeValue array_value, RuntimeValue index, Runtime
     if (!IS_HEAP(array_value)) return 0;
     RuntimeArray *array = (RuntimeArray *)DECODE_PTR(array_value);
     int64_t i = (int64_t)index;
+    if (array && i < 0) i += (int64_t)array->len;
     if (!array || array->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= array->len) return 0;
     runtime_array_items(array)[i] = item;
     return 1;
@@ -301,44 +306,16 @@ RuntimeValue rt_tuple_new(RuntimeValue len_value)
 
 RuntimeValue rt_tuple_get(RuntimeValue tuple, RuntimeValue index)
 {
-    return rt_array_get(tuple, index);
+    return (int64_t)index < 0 ? NIL_VALUE : rt_array_get(tuple, index);
 }
 
 RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue item)
 {
-    return rt_array_set(tuple, index, item);
+    return (int64_t)index < 0 ? 0 : rt_array_set(tuple, index, item);
 }
 
-RuntimeValue rt_string_replace(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val)
-{
-    if (!IS_HEAP(str) || !IS_HEAP(old_val) || !IS_HEAP(new_val)) return NIL_VALUE;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    RuntimeString *o = (RuntimeString *)DECODE_PTR(old_val);
-    RuntimeString *n = (RuntimeString *)DECODE_PTR(new_val);
-    if (!s || !o || !n || s->hdr.type != HEAP_STRING || o->hdr.type != HEAP_STRING || n->hdr.type != HEAP_STRING) {
-        return NIL_VALUE;
-    }
-    if (o->len == 0 || o->len > s->len) return str;
-
-    for (uint32_t i = 0; i <= s->len - o->len; i++) {
-        uint32_t j = 0;
-        while (j < o->len && s->data[i + j] == o->data[j]) j++;
-        if (j != o->len) continue;
-
-        uint32_t out_len = s->len - o->len + n->len;
-        RuntimeString *out = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + out_len + 1U);
-        if (!out) return str;
-        out->hdr.type = HEAP_STRING;
-        out->hdr.size = (uint32_t)(sizeof(RuntimeString) + out_len + 1U);
-        out->len = out_len;
-        for (uint32_t k = 0; k < i; k++) out->data[k] = s->data[k];
-        for (uint32_t k = 0; k < n->len; k++) out->data[i + k] = n->data[k];
-        for (uint32_t k = i + o->len; k < s->len; k++) out->data[i + n->len + (k - i - o->len)] = s->data[k];
-        out->data[out_len] = 0;
-        return ENCODE_PTR(out);
-    }
-    return str;
-}
+#define TEXT_REPLACE_ALLOC(size) rv_alloc(size)
+#include "../../common/boot/baremetal_text_replace.h"
 
 uint8_t rt_mmio_read_u8(uint64_t addr)
 {
@@ -497,8 +474,12 @@ RuntimeValue rt_index_get(RuntimeValue value, RuntimeValue index)
     if (!IS_INT(index)) return NIL_VALUE;
     HeapHeader *hdr = hdr0;
     if (!hdr) return NIL_VALUE;
-    if (hdr->type == HEAP_ARRAY) return rt_array_get(value, (RuntimeValue)DECODE_INT(index));
-    if (hdr->type == HEAP_STRING) return rt_string_char_at(value, (RuntimeValue)DECODE_INT(index));
+    if (hdr->type == HEAP_ARRAY) return rt_array_get(value, (RuntimeValue)decode_index(index));
+    if (hdr->type == HEAP_STRING) {
+        int64_t i = decode_index(index);
+        if (i < 0) i += (int64_t)((RuntimeString *)hdr)->len;
+        return rt_string_char_at(value, (RuntimeValue)i);
+    }
     return NIL_VALUE;
 }
 
@@ -519,19 +500,33 @@ RuntimeValue rt_index_set(RuntimeValue value, RuntimeValue index, RuntimeValue i
             return (RuntimeValue)simpleos_dict_store(value, index, item);
     }
     if (!IS_INT(index)) return 0;
-    return rt_array_set(value, (RuntimeValue)DECODE_INT(index), item);
+    return rt_array_set(value, (RuntimeValue)decode_index(index), item);
 }
+
+#include "../../common/boot/baremetal_shared_enums.h"
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_enums, _shared_enums_full);
+static void _ghdl_shared_enum_log(const char *s) { (void)s; }
 
 RuntimeValue rt_enum_new(RuntimeValue enum_id, RuntimeValue discriminant, RuntimeValue payload)
 {
+    uint32_t eid = (uint32_t)(int32_t)enum_id;
+    uint32_t disc = (uint32_t)(int32_t)discriminant;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE, 11, 19);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_enums, eid, disc, payload, RuntimeValue, probe, at);
     RuntimeEnum *enum_value = (RuntimeEnum *)rv_alloc(sizeof(RuntimeEnum));
     if (!enum_value) return NIL_VALUE;
     enum_value->hdr.type = HEAP_ENUM;
     enum_value->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    enum_value->enum_id = (uint32_t)(int32_t)enum_id;
-    enum_value->discriminant = (uint32_t)(int32_t)discriminant;
+    enum_value->enum_id = eid;
+    enum_value->discriminant = disc;
     enum_value->payload = payload;
-    return ENCODE_PTR(enum_value);
+    RuntimeValue val = ENCODE_PTR(enum_value);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_enums, _shared_enums_full, eid, disc, payload,
+                            val, RuntimeValue, probe, at, _ghdl_shared_enum_log);
+    }
+    return val;
 }
 
 RuntimeValue rt_enum_payload(RuntimeValue value)
@@ -555,7 +550,7 @@ RuntimeValue str_byte_at_impl(RuntimeValue string_value, RuntimeValue index)
     if (!IS_HEAP(string_value)) return 0;
     RuntimeString *string = (RuntimeString *)DECODE_PTR(string_value);
     int64_t i = (int64_t)index;
-    if (!string || string->hdr.type != HEAP_STRING || i < 0 || (uint32_t)i >= string->len) return 0;
+    if (!string || string->hdr.type != HEAP_STRING || i < 0 || (uint64_t)i >= string->len) return 0;
     return (RuntimeValue)(uint8_t)string->data[i];
 }
 

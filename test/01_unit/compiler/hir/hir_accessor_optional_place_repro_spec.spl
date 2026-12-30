@@ -1,0 +1,86 @@
+"""Reproducer and prevention spec for hir_accessor_guard_stops_in_optional_place_2026-12-24:
+`pop`, `first`, and `last` in an untested binding must keep the absent value
+when the binding flows to any `T?` place (parameter, struct field, return/tail
+including `self.xs.pop()`, or typed optional binding), while an untested plain
+arithmetic use still stops on an empty array.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn _run_hir_interp_opt_place(src: text) -> text:
+    val module = parse_full_frontend(src, "hir_acc_opt_repro.spl", "hir_acc_opt_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("hir_acc_opt_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir_err:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "HIR empty array accessor flowing to optional places (bug 2026-12-24)":
+    it "returns absent value when untested pop binding passes to a T? parameter":
+        step("Run exact reproducer: val p = a.pop(); or7(p)")
+        val src =
+            "fn or7(x: i64?) -> i64:\n" +
+            "    x ?? 7\n" +
+            "fn main() -> i64:\n" +
+            "    var a: [i64] = []\n" +
+            "    val p = a.pop()\n" +
+            "    or7(p)\n"
+        expect(_run_hir_interp_opt_place(src)).to_equal("int:7")
+
+    it "returns absent value for T? struct field, T? return/tail including self.xs.pop(), and typed T? alias":
+        step("Verify named struct field H(k: p) with first")
+        val src_field =
+            "struct H:\n" +
+            "    k: i64?\n" +
+            "fn main() -> i64:\n" +
+            "    val a: [i64] = []\n" +
+            "    val p = a.first()\n" +
+            "    val h = H(k: p)\n" +
+            "    h.k ?? 11\n"
+        expect(_run_hir_interp_opt_place(src_field)).to_equal("int:11")
+
+        step("Verify explicit return and self.xs.pop() tail in -> i64? method")
+        val src_ret =
+            "class Q:\n" +
+            "    xs: [i64]\n" +
+            "    me take() -> i64?:\n" +
+            "        val p = self.xs.pop()\n" +
+            "        p\n" +
+            "fn ret_first(xs: [i64]) -> i64?:\n" +
+            "    val p = xs.first()\n" +
+            "    return p\n" +
+            "fn main() -> i64:\n" +
+            "    var q = Q(xs: [])\n" +
+            "    val a = q.take() ?? 13\n" +
+            "    val b = ret_first([]) ?? 100\n" +
+            "    a + b\n"
+        expect(_run_hir_interp_opt_place(src_ret)).to_equal("int:113")
+
+        step("Verify typed optional binding val q: i64? = p with last")
+        val src_alias =
+            "fn main() -> i64:\n" +
+            "    val a: [i64] = []\n" +
+            "    val p = a.last()\n" +
+            "    val q: i64? = p\n" +
+            "    q ?? 17\n"
+        expect(_run_hir_interp_opt_place(src_alias)).to_equal("int:17")
+
+    it "still stops on empty array when an untested binding flows only to a plain T operand":
+        step("Verify negative control stops with pop on empty array")
+        val src_plain =
+            "fn main() -> i64:\n" +
+            "    var a: [i64] = []\n" +
+            "    val p = a.pop()\n" +
+            "    p + 1\n"
+        expect(_run_hir_interp_opt_place(src_plain)).to_contain("pop on empty array")

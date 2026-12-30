@@ -53,30 +53,25 @@ row() { # cap threads [inherited]
     [ -z "${3:-}" ] || { SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$3; export SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB; }
     pure_tool_threads=$2
     # No phase-level policy call: the real route applies it only inside the row.
-    bootstrap_phase_c_run_tool_build llvm compiler_cli_build producer entry.spl output "$scratch/cache" "$2"
+    bootstrap_phase_c_run_tool_build llvm compiler_cli_build producer entry.spl output "$scratch/cache" "$2" || exit $?
     # The lift is scoped to the row: the phase environment keeps its share.
     printf '%s\n' "after=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB-unset}"
   )
 }
 
-# 1. The failing shape: cap 32505856 KiB, one build thread.
-row 32505856 1 >"$scratch/one"
-[ "$(sed -n 1p "$scratch/one")" = 0 ]
-[ "$(sed -n 2p "$scratch/one")" = 1 ]
-budget=$(sed -n 3p "$scratch/one")
-[ "$(mir_workers "$budget")" -eq 1 ] || {
-  echo "FAIL: one-thread two-pass MIR route exports tree budget $budget KiB; admits $(mir_workers "$budget") MIR worker(s) of $mir_worker_kib KiB beside a $coordinator_peak_kib KiB coordinator, need exactly 1" >&2
-  exit 1
-}
-[ "$budget" = 32505856 ]
-grep -qx "after=unset" "$scratch/one"
-# 2. Fail-closed: a cap that cannot fit one MIR worker still admits none.
-row 20000000 1 >"$scratch/small"
-[ "$(mir_workers "$(sed -n 3p "$scratch/small")")" -eq 0 ]
-# 3. A stricter inherited enclosing budget still wins over the cap.
-row 32505856 1 2000000 >"$scratch/inherited"
-[ "$(sed -n 3p "$scratch/inherited")" = 2000000 ]
-# 4. The per-file route (threads > 1) is unchanged: its share is the cap.
+# 1. One-thread phased two-pass route is permanently refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
+rc=0
+row 32505856 1 >"$scratch/one" 2>"$scratch/one.err" || rc=$?
+[ "$rc" -eq 2 ] || { echo "FAIL: one-thread phased route must be refused (got rc=$rc)" >&2; exit 1; }
+# 2. Explicit SIMPLE_FILE_WORKERS=0 and SIMPLE_MIR_SHARDING=1 are permanently refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
+rc=0
+SIMPLE_FILE_WORKERS=0 row 32505856 2 >"$scratch/fw0" 2>"$scratch/fw0.err" || rc=$?
+[ "$rc" -eq 2 ] || { echo "FAIL: SIMPLE_FILE_WORKERS=0 must be refused (got rc=$rc)" >&2; exit 1; }
+rc=0
+SIMPLE_MIR_SHARDING=1 row 32505856 2 >"$scratch/ms1" 2>"$scratch/ms1.err" || rc=$?
+[ "$rc" -eq 2 ] || { echo "FAIL: SIMPLE_MIR_SHARDING=1 must be refused (got rc=$rc)" >&2; exit 1; }
+# 3. The per-file route (threads >= 2) runs cleanly with SIMPLE_FILE_WORKERS=1 and no MIR sharding.
 row 32505856 2 >"$scratch/perfile"
 [ "$(sed -n 1p "$scratch/perfile")" = 1 ]
-printf '%s\n' 'PASS Phase C two-pass MIR tree budget: one thread admits exactly 1 MIR worker within the enforced cap; small cap refuses; inherited budget binds; per-file unchanged'
+[ -z "$(sed -n 2p "$scratch/perfile")" ]
+printf '%s\n' 'PASS Phase C two-pass MIR retirement: phased two-pass route unconditionally refused; per-file route uses SIMPLE_FILE_WORKERS=1'

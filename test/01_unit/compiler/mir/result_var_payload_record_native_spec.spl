@@ -1,0 +1,114 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+# native_result_var_reads_an_err_of_another_record_2026-12-25
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val RECORDS = """struct A:
+    x: i64
+
+struct B:
+    s: text
+
+fn fa() -> Result<i64, A>:
+    Err(A(x: 1))
+
+fn fb() -> Result<B, text>:
+    Ok(B(s: "b"))
+
+fn main() -> i64:
+    val c = 1 < 2
+"""
+
+val READ_ERR = """    match r:
+        case Ok(n): print("ok")
+        case Err(e): print(e.x)
+    0
+"""
+
+describe "assigning Ok or Err of a record to a Result variable":
+    it "refuses an Err of another record than the declared one":
+        val program = RECORDS + "    var r = fa()\n    if c:\n        r = Err(B(s: \"no\"))\n" + READ_ERR
+        expect(native_program_output(program, "result_var_err_declared")).to_equal(
+            "mir: cannot assign Err(B) to a Result variable whose Err type is A")
+
+    it "refuses it in a later assignment too":
+        val program = RECORDS + "    var r = fa()\n    r = Err(A(x: 5))\n    r = Err(B(s: \"no\"))\n" + READ_ERR
+        expect(native_program_output(program, "result_var_err_later")).to_equal(
+            "mir: cannot assign Err(B) to a Result variable whose Err type is A")
+
+    it "refuses an Ok of another record":
+        val program = RECORDS + "    var r = fb()\n    if c:\n        r = Ok(A(x: 7))\n    match r:\n        case Ok(b): print(b.s)\n        case Err(e): print(e)\n    0\n"
+        expect(native_program_output(program, "result_var_ok")).to_equal(
+            "mir: cannot assign Ok(A) to a Result variable whose Ok type is B")
+
+    it "takes an Err of the same record, and an Ok after it":
+        val program = RECORDS + "    var r = fa()\n    if c:\n        r = Err(A(x: 5))\n" + READ_ERR.replace("    0\n", "") + "    r = Ok(4)\n" + READ_ERR
+        expect(native_program_output(program, "result_var_same")).to_equal("5\nok\n")
+
+    it "takes any class behind a trait, any record into any, and a record into an optional":
+        val program = """trait Shape:
+    fn area() -> i64
+
+class Sq:
+    n: i64
+
+class Ci:
+    r: i64
+
+impl Shape for Sq:
+    fn area() -> i64: self.n
+
+impl Shape for Ci:
+    fn area() -> i64: self.r
+
+struct A:
+    x: i64
+
+struct B:
+    s: text
+
+struct Box<T>:
+    v: T
+
+fn behind_trait() -> Result<i64, Shape>:
+    Err(Sq(n: 2))
+
+fn behind_any() -> Result<i64, any>:
+    Ok(1)
+
+fn optional() -> Result<i64, A?>:
+    Ok(1)
+
+fn generic() -> Result<i64, Box<i64>>:
+    Ok(1)
+
+fn main() -> i64:
+    var t = behind_trait()
+    t = Err(Ci(r: 3))
+    t = Err(Sq(n: 4))
+    t = if t.is_err(): Err(Sq(n: 5)) else: Ok(1)
+    t = Err(Ci(r: 6))
+    var a = behind_any()
+    a = Err(A(x: 3))
+    a = Err(B(s: "t"))
+    var o = optional()
+    o = Err(Some(A(x: 3)))
+    o = Err(A(x: 3))
+    var g = generic()
+    g = Err(Box(v: 5))
+    var first_ok = Ok(1)
+    first_ok = Err(A(x: 6))
+    match first_ok:
+        case Ok(n): print("ok")
+        case Err(e): print(e.x)
+    print("built")
+    0
+"""
+        expect(native_program_output(program, "result_var_legal")).to_equal("6\nbuilt\n")
+
+    it "takes a record imported under another name":
+        val errs = "pub struct A:\n    pub x: i64\n\npub fn fa() -> Result<i64, A>:\n    Err(A(x: 1))\n"
+        val app = "use pkg.errs.\{A as Renamed, fa\}\n\nfn main() -> i64:\n    var r = fa()\n    r = Err(Renamed(x: 3))\n" + READ_ERR
+        expect(native_modules_output(["pkg.errs", "pkg.app"], [errs, app], "result_var_renamed")).to_equal("3\n")

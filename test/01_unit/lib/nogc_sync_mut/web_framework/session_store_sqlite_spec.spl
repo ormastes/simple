@@ -1,0 +1,39 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+"""SQL-backed sessions work end to end and signed cookies reject forgeries."""
+
+use std.spec
+use std.database.sql.connection.{Database}
+use std.nogc_sync_mut.web_framework.session.{SessionStore, SignedCookieSession, compute_signature}
+
+describe "SQL-backed SessionStore":
+    it "creates, reads and destroys a session":
+        val store = SessionStore.sqlite(Database.memory().unwrap())
+        expect(store.init().is_ok()).to_equal(true)
+        val sid = store.create("user_42").unwrap()
+        expect(store.get(sid).unwrap().get("_user_id") ?? "").to_equal("user_42")
+        expect(store.destroy(sid).is_ok()).to_equal(true)
+        expect(store.get(sid).unwrap().contains_key("_user_id")).to_equal(false)
+
+    it "persists set and carries the data over a rotated session id":
+        val store = SessionStore.sqlite(Database.memory().unwrap())
+        expect(store.init().is_ok()).to_equal(true)
+        val other = store.create("user_1").unwrap()
+        val sid = store.create("user_42").unwrap()
+        expect(store.set(sid, "cart", "3 items").is_ok()).to_equal(true)
+        expect(store.get(sid).unwrap().get("cart") ?? "").to_equal("3 items")
+        val next = store.rotate(sid).unwrap()
+        expect(next == sid).to_equal(false)
+        expect(store.get(next).unwrap().get("cart") ?? "").to_equal("3 items")
+        expect(store.get(next).unwrap().get("_user_id") ?? "").to_equal("user_42")
+        expect(store.get(sid).unwrap().contains_key("_user_id")).to_equal(false)
+        expect(store.get(other).unwrap().contains_key("cart")).to_equal(false)
+
+describe "SignedCookieSession":
+    it "decodes its own cookie and rejects altered or unsigned ones":
+        val cookie = SignedCookieSession.encode({"user": "7"}, "secret")
+        expect(SignedCookieSession.decode(cookie, "secret").is_some()).to_equal(true)
+        expect(SignedCookieSession.decode(cookie + "0", "secret").is_some()).to_equal(false)
+        expect(SignedCookieSession.decode(cookie, "other").is_some()).to_equal(false)
+        val forged = "user=1." + compute_signature("user=1", "")
+        expect(SignedCookieSession.decode(forged, "").is_some()).to_equal(false)

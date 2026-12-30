@@ -1,0 +1,60 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention invariants for `native_prints_record_inside_container_as_address_2026-12-24`:
+Covers optional record dicts, nested record containers (`[[P]]`, `Dict<text, [P]>`,
+`[Dict<text, P>]`, `Dict<text, Dict<text, P>>`), tuple-keyed record dicts,
+containers inside tuples, `.to_text()` / `.to_string()`, empty containers, and
+insertion-order preservation.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Native record-in-container printing prevention":
+    if host_os() != "linux":
+        skip("checks nested record containers, optionals, tuple keys, and to_text natively", "the link line uses Linux linker flags")
+    else:
+        it "renders optional, nested, tuple-keyed, empty, and to_text record containers deterministically":
+            step("Build and execute native record-in-container prevention matrix")
+            val src = "struct P:\n" +
+                "    x: i64\n" +
+                "class C:\n" +
+                "    x: i64\n" +
+                "fn main():\n" +
+                "    val p = P(x: 1)\n" +
+                "    val c = C(x: 2)\n" +
+                "    val dpo: Dict<text, P?> = \{\"a\": Some(p), \"b\": nil, \"c\": p\}\n" +
+                "    val dco: Dict<text, C?> = \{\"a\": Some(c), \"b\": nil\}\n" +
+                "    val llp: [[P]] = [[p], []]\n" +
+                "    val dlp: Dict<text, [P]> = \{\"k\": [p, p]\}\n" +
+                "    val ldp: [Dict<text, P>] = [\{\"k\": p\}]\n" +
+                "    val ddp: Dict<text, Dict<text, P>> = \{\"outer\": \{\"k\": p\}\}\n" +
+                "    var tkd: Dict<(i64, text), P> = \{\}\n" +
+                "    tkd[(1, \"x\")] = p\n" +
+                "    val empty_l: [P] = []\n" +
+                "    val empty_d: Dict<text, P> = \{\}\n" +
+                "    val ordered: Dict<text, P> = \{\"first\": p, \"second\": p\}\n" +
+                "    val tup = (ordered, [p])\n" +
+                "    print dpo\n" +
+                "    print dco\n" +
+                "    print llp\n" +
+                "    print dlp\n" +
+                "    print ldp\n" +
+                "    print ddp\n" +
+                "    print tkd\n" +
+                "    print \"\{empty_l\} \{empty_d\} \{ordered.to_text()\} \{[p].to_string()\}\"\n" +
+                "    print \"\{tup\}\"\n"
+            val expected = "\{a: Option::Some(<P>), b: nil, c: <P>\}\n" +
+                "\{a: Option::Some(<object>), b: nil\}\n" +
+                "[[<P>], []]\n" +
+                "\{k: [<P>, <P>]\}\n" +
+                "[\{k: <P>\}]\n" +
+                "\{outer: \{k: <P>\}\}\n" +
+                "\{(1, x): <P>\}\n" +
+                "[] \{\} \{first: <P>, second: <P>\} [<P>]\n" +
+                "(\{first: <P>, second: <P>\}, [<P>])\n"
+            expect(native_program_output(src, "w4g_rec_cont_prev")).to_equal(expected)

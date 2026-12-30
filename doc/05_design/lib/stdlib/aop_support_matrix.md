@@ -11,10 +11,24 @@
 | `execution` | `execution(* fn_name(..))` | **Supported** | Compile-time |
 | `within` | `within(module.path.*)` | **Supported** | Compile-time |
 | `attr` | `attr(annotation_name)` | **Supported** | Compile-time |
-| `get` | `get(field)` | Deferred | — |
-| `set` | `set(field)` | Deferred | — |
+| `get` | `get(Class.field)` | **Supported** | Compile-time, native builds |
+| `set` | `set(Class.field)` | **Supported** | Compile-time, native builds |
 | `init` | `init(Type)` | Deferred | — |
 | `effect` | `effect(name)` | Deferred | — |
+
+### What counts as `get` and `set`
+
+- `get`: every read of the field, also through a pattern, a method of the class
+  itself, `==`/`!=` of two objects (both sides) and `Class(..old)`, which reads
+  each field it copies. A rule that denies one field therefore denies `==` on
+  the whole object.
+- `set`: assignment to the field of an existing object, `s.f = x` and
+  `s.f += x`. Building an object, `Class(f: x)` or `Class(..old, f: x)`, is not
+  a `set`: use `execution` on the function that builds it.
+- Not covered: a field compared inside the runtime (a class held in a field of
+  the compared class is compared there by identity, not by its fields).
+- Only the advice function itself is left out, by its full name; another
+  function or method of the same name is guarded.
 
 ## Supported Advice Kinds
 

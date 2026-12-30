@@ -6,19 +6,28 @@
 
 use compiler.driver.driver_api_interpret.{interpret_file, interpret_file_as_command, interpret_script_file}
 use app.io._CliCommands.run_link_options.{cli_register_linked_libraries}
+use app.io._CliCommands.bundled_source_path.{cli_bundled_source_path_v1}
+use app.io._CliCommands.lsp_binary_dispatch.{
+    CliLspPrebuiltOutcomeV1,
+    cli_lsp_source_fallback_entry_v1,
+    cli_lsp_strip_command_v1,
+    cli_try_run_prebuilt_lsp_v1
+}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.backend.backend_types.{Value}
-use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi, interpreter_take_program_exit}
 use compiler.loader.runtime.{moduleloader_execute_smf}
 use compiler.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col}
 use compiler.core.tokens.{TOK_EOF, TOK_ERROR}
 use compiler.frontend.core.parser_warning_report.{parser_warning_report_begin, parser_warning_report_finish}
 use app.io.cli_ops.{_CliProcessResult, _cli_shell, _cli_eprint, _cli_print_raw, _cli_process_run, _cli_driver_binary}
 use app.io.cli_ops.{cli_execution_intent_rejected_v1}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.io_runtime.{env_get, dir_create_all}
 use app.io.process_ops.{process_run_inherit, process_spawn_inherit, process_wait}
 use app.io.file_ops.{file_write}
+use app.test_daemon.light_protocol.{ran_verdict_line}
 
 use std.io_runtime.{read_file_text}
 use std.io_runtime.{platform_name}
@@ -85,35 +94,39 @@ pub fn cli_run_code(code: text, gc_log: bool, gc_off: bool) -> i64:
         return result.2
 
     # Self-exec guard fallback (driver IS this binary): interpret in-process
-    # via a staged temp file instead of spawning ourselves recursively.
-    # Randomize the private staging directory to avoid predictable /tmp names.
+    # via a private OS-created temp directory instead of predictable /tmp names.
+    val stage_dir = match secure_temp_dir("/tmp", "simple_stage"):
+        case Ok(dir): dir
+        case Err(msg):
+            _cli_eprint("error: failed to create staging directory for -c snippet: {msg}")
+            emit_interpreter_mode_receipt()
+            return 1
     val pid = getpid()
     val micros = time_now_unix_micros()
-    var stage_dir = "/tmp/simple_stage_{pid}_{micros}"
-    if not dir_create_all(stage_dir):
-        stage_dir = "/tmp/simple_stage_{pid}"
-        dir_create_all(stage_dir)
     val tmp_path = "{stage_dir}/run_code_{pid}_{micros}.spl"
     val main_source = "fn main():\n    " + code.replace("\n", "\n    ") + "\n"
     if not file_write(tmp_path, main_source):
+        val _ = dir_remove(stage_dir, false)
         _cli_eprint("error: failed to stage -c snippet at {tmp_path}")
         emit_interpreter_mode_receipt()
         return 1
     val result = interpret_file(tmp_path)
-    file_delete(tmp_path)
+    val _ = file_delete(tmp_path)
+    val _ = dir_remove(stage_dir, false)
     emit_interpreter_mode_receipt()
     match result:
-        case CompileResult.Success(_): 0
+        # `Some` is the status the snippet gave to rt_exit.
+        case CompileResult.Success(status): (status ?? "0").to_int() ?? 1
         case _:
             _cli_eprint("error: failed to run -c snippet")
             1
 
 # @allow(primitive_api) reason: CLI command switches and process exit status retain the command dispatcher contract.
-pub fn cli_run_file(path: text, args: [text], gc_log: bool, gc_off: bool, forward_program_args: bool = false, script_argv: bool = false) -> i64:
-    cli_run_file_with_links(path, args, gc_log, gc_off, [], forward_program_args, script_argv)
+pub fn cli_run_file(path: text, args: [text], gc_log: bool, gc_off: bool, forward_program_args: bool = false) -> i64:
+    cli_run_file_with_links(cli_bundled_source_path_v1(path, env_get("SIMPLE_ASSET_ROOT") ?? ""), args, gc_log, gc_off, [], forward_program_args)
 
 # @allow(primitive_api) reason: CLI command switches, linked library paths, and process exit status retain the command dispatcher contract.
-pub fn cli_run_file_with_links(path: text, args: [text], gc_log: bool, gc_off: bool, link_libs: [text], forward_program_args: bool = false, script_argv: bool = false) -> i64:
+pub fn cli_run_file_with_links(path: text, args: [text], gc_log: bool, gc_off: bool, link_libs: [text], forward_program_args: bool = false) -> i64:
     # An SMF main invocation or a delegated process does not attest to the
     # execution of every demanded user function in the requested scope.
     if cli_execution_intent_rejected_v1(): return 1
@@ -151,27 +164,25 @@ pub fn cli_run_file_with_links(path: text, args: [text], gc_log: bool, gc_off: b
     # Parser warnings of the entry's own package are reported on stderr
     # (capped); Fable ruling 2026-12-11 item 2.
     parser_warning_report_begin(path)
-    val status = _cli_interpret_entry(path, args, gc_off, forward_program_args, script_argv)
+    val status = _cli_interpret_entry(path, args, gc_off, forward_program_args)
     parser_warning_report_finish()
     status
 
-fn _cli_interpret_entry(path: text, args: [text], gc_off: bool, forward_program_args: bool, script_argv: bool) -> i64:
+fn _cli_interpret_entry(path: text, args: [text], gc_off: bool, forward_program_args: bool) -> i64:
     if forward_program_args:
         match interpret_file_as_command(path, args, gc_off):
             case Ok(status): return cli_report_interpret_result(path, CompileResult.Success(None), status)
             case Err(error): return cli_report_interpret_result(path, error)
-    if script_argv:
-        # get_args() is the script path, then `args` as the caller shaped them
-        # (stage2_interpreted_script_get_args_empty_2026-12-09). The direct lane
-        # shapes them like the seed (app.cli._CliMain.script_argv); `simple run`
-        # passes its own parser's program args.
-        # Integer main supplies the script status. Unit main keeps the normal
-        # spec verdict. The script lane continues to ignore gc_off.
-        # interpret_script_file keeps the SMF cache for an argument-less run.
-        var argv: [text] = [path]
-        for arg in args: argv.push(arg)
-        return cli_report_interpret_result(path, interpret_script_file(path, argv))
-    cli_report_interpret_result(path, interpret_file(path))
+    # get_args() is the script path, then `args` as the caller shaped them: the
+    # vector the driver lane above gives. An option must reach the program, or
+    # it can neither act on it nor refuse it
+    # (cli_run_file_drops_program_args_2026-12-24).
+    # Integer main supplies the exit status. Unit main keeps the normal spec
+    # verdict. This lane ignores gc_off. interpret_script_file keeps the SMF
+    # cache for a run without arguments.
+    var argv: [text] = [path]
+    for arg in args: argv.push(arg)
+    cli_report_interpret_result(path, interpret_script_file(path, argv))
 
 # End-of-file spec verdict for the pure-Simple run lane, the counterpart of the
 # seed's bdd_failure_exit_code (src/compiler_rust/driver/src/cli/basic.rs). A
@@ -196,15 +207,28 @@ fn _cli_interp_bdd_total(name: text) -> i64:
             case Err(_): return 0
     0
 
-fn _cli_spec_run_verdict(command_status: i64) -> i64:
-    if command_status != 0:
-        return command_status
-    val executed = _cli_interp_bdd_total("rt_bdd_executed_total")
-    if executed <= 0:
-        return command_status
+# The `SPEC FILE VERDICT:` line is printed for every spec file that ran to its
+# end, also when nothing was executed (all examples skipped). The test runner
+# reads a missing line as an early end, for example a top-level exit(0).
+# Bug: doc/08_tracking/bug/test_file_without_verdict_line_reads_as_pass_2026-12-23.md
+fn _cli_spec_run_verdict(path: text, command_status: i64) -> i64:
+    # A program that called rt_exit did not reach the end of its file: no
+    # verdict line. The runner does not ask for the line when the evidence file
+    # is clean, so a spec that ended early must not end with status 0 either.
+    val ended_early = interpreter_take_program_exit()
     if (env_get("SIMPLE_SPEC_PANIC_TARGET") ?? "") != "":
         return command_status
+    val executed = _cli_interp_bdd_total("rt_bdd_executed_total")
+    if ended_early:
+        if command_status != 0 or (executed <= 0 and not path.ends_with("_spec.spl")):
+            return command_status
+        _cli_eprint("spec failure: {path} called exit(0) before its end")
+        return 1
     val failed = _cli_interp_bdd_total("rt_bdd_failed_total")
+    if executed > 0 or path.ends_with("_spec.spl"):
+        print ran_verdict_line(path, executed - failed, failed)
+    if command_status != 0 or executed <= 0:
+        return command_status
     val harnessed = (env_get("SIMPLE_TEST_RESULT_FILE") ?? "") != "" or (env_get("SIMPLE_TEST_CHILD_ENV_SCRUB") ?? "") == "1"
     if not harnessed:
         print "Results: {executed} total, {executed - failed} passed, {failed} failed"
@@ -220,11 +244,11 @@ fn cli_report_interpret_result(path: text, result: CompileResult, command_status
             # Source scripts and cached SMFs both carry the integer as text.
             if val code = status.parse_int():
                 if code >= 0 and code <= 255:
-                    return _cli_spec_run_verdict(code)
+                    return _cli_spec_run_verdict(path, code)
             _cli_eprint("Interpreter returned an invalid script exit status")
             1
         case CompileResult.Success(None):
-            _cli_spec_run_verdict(command_status)
+            _cli_spec_run_verdict(path, command_status)
         case CompileResult.ParseError(errs):
             _cli_eprint("Parse error in {path}:")
             for e in errs:
@@ -325,8 +349,12 @@ pub fn cli_run_mcp(args: [text]) -> i64:
     process_wait(pid, 0)
 
 pub fn cli_run_lsp(args: [text]) -> i64:
-    val run_args = _cli_strip_command(args, "lsp")
-    cli_run_file("src/app/lsp/main.spl", run_args, false, false)
+    val run_args = cli_lsp_strip_command_v1(args)
+    match cli_try_run_prebuilt_lsp_v1(run_args):
+        case CliLspPrebuiltOutcomeV1.Executed(exit_code):
+            exit_code
+        case CliLspPrebuiltOutcomeV1.FallbackToSource:
+            cli_run_file(cli_lsp_source_fallback_entry_v1(), run_args, false, false)
 
 pub fn cli_run_diff(args: [text]) -> i64:
     # Build diff command: prefer jj, fall back to git
@@ -345,31 +373,43 @@ pub fn cli_run_diff(args: [text]) -> i64:
         elif not arg.starts_with("-"):
             paths.push(arg)
         i = i + 1
-    # Try jj first
-    var cmd = "jj --no-pager --color never diff"
-    if revision != "":
-        cmd = cmd + " -r " + revision
+    if revision.contains("\u{0}") or revision.contains("\r") or revision.contains("\n"):
+        _cli_eprint("error: invalid revision argument")
+        return 2
     for p in paths:
-        cmd = cmd + " " + p
-    cmd = cmd + " 2>&1"
-    val result: _CliProcessResult = _cli_shell(cmd)
-    if result.exit_code == 0:
-        if result.stdout.len() > 0:
-            print result.stdout
+        if p.contains("\u{0}"):
+            _cli_eprint("error: invalid path argument")
+            return 2
+    # Try jj first (direct argv, no shell interpolation)
+    var jj_args: [text] = ["--no-pager", "--color", "never", "diff"]
+    if revision != "":
+        jj_args.push("-r")
+        jj_args.push(revision)
+    if paths.len() > 0:
+        jj_args.push("--")
+        for p in paths:
+            jj_args.push(p)
+    val (jj_out, jj_err, jj_code) = _cli_process_run("jj", jj_args)
+    if jj_code == 0:
+        val combined = jj_out + jj_err
+        if combined.len() > 0:
+            print combined
         else:
             print "(no changes)"
         return 0
-    # Fall back to git diff
-    var git_cmd = "git diff"
-    for p in paths:
-        git_cmd = git_cmd + " " + p
-    git_cmd = git_cmd + " 2>&1"
-    val git_result: _CliProcessResult = _cli_shell(git_cmd)
-    if git_result.stdout.len() > 0:
-        print git_result.stdout
+    # Fall back to git diff (direct argv, -- separates revisions from paths)
+    var git_args: [text] = ["diff"]
+    if paths.len() > 0:
+        git_args.push("--")
+        for p in paths:
+            git_args.push(p)
+    val (git_out, git_err, git_code) = _cli_process_run("git", git_args)
+    val git_combined = git_out + git_err
+    if git_combined.len() > 0:
+        print git_combined
     else:
         print "(no changes)"
-    git_result.exit_code
+    git_code
 
 pub fn cli_constr(args: [text]) -> i64:
     print "[experimental] Constraint checker is not yet implemented"
@@ -493,7 +533,7 @@ pub fn cli_run_sffi_gen(args: [text]) -> i64:
         env_set("SIMPLE_FORCE_ARGS", previous_force_args)
 
     match result:
-        case CompileResult.Success(_): 0
+        case CompileResult.Success(status): (status ?? "0").to_int() ?? 1
         case _:
             _cli_eprint("Error running ffi-gen")
             1

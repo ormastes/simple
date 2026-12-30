@@ -12,7 +12,7 @@ use std.common.build_progress.{BUILD_PROGRESS_SCHEMA_V1, BuildProgressSnapshot,
 use std.env.{env_get, env_get_or}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.io_runtime.{time_now_monotonic_ms}
-use std.io_runtime.{file_read_nullable}
+use std.io_runtime.{file_exists, file_read_nullable}
 use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_end}
 use compiler.common.build_phase_accounting.{build_phase_succeeded_units_v1,
@@ -169,10 +169,24 @@ var _g_execution_metrics_set: bool = false
 var _g_execution_metrics_header_written: bool = false
 var _g_execution_metrics_seq: i64 = 0
 
+# reason: raw rt_mem_snapshot_open C ABI descriptor/error code (-2 EEXIST / -1 unsafe)
+@allow(primitive_api)
+pub fn driver_phase_profile_open_checked_v1(sink: text) -> i64:
+    if sink == "":
+        return -1
+    val opened = rt_mem_snapshot_open(sink)
+    if opened < 0:
+        if file_exists(sink):
+            return -2
+        return opened
+    opened
+
 fn _append_phase_profile(msg: text):
     if _g_phase_profile_fd == -2:
         val sink = env_get("SIMPLE_COMPILER_PHASE_PROFILE_FILE")
-        val opened = if sink != "": rt_mem_snapshot_open(sink) else: -1
+        val opened = if sink != "": driver_phase_profile_open_checked_v1(sink) else: -1
+        if opened == -2:
+            eprint "SIMPLE_COMPILER_PHASE_PROFILE_FILE already exists (O_EXCL): {sink}"
         _g_phase_profile_fd = if opened >= 0: opened else: -1
     if _g_phase_profile_fd < 0:
         return
@@ -568,8 +582,28 @@ pub fn log_module_surface_released(path: text, seq: i64):
         val line = "phase2:surface:release path={path} seq={seq} heap_registry={heap_registry}\n"
         val _ = file_append(sink, line)
 
+# Per-file phase-2 sub-stage trace lines (`parse-start`, `parse-done`,
+# `surface-done`, `promote-done`, `commit-done`) are diagnostic-only; keep
+# them silent on default builds (saves 64k+ stderr lines / ~14.7 MiB across
+# Stage-5 tools) while preserving `log_module_surface_released` unconditionally
+# for memory-slope contract gates.
+# reason: pure gate predicate over existing phase-trace boolean and profile-file env text
+@allow(primitive_api)
+pub fn log_module_surface_stage_enabled_v1(phase_trace: bool, profile_file: text) -> bool:
+    phase_trace or profile_file != ""
+
+# reason: formats the phase-2 sub-stage stderr line when enabled, empty text when silent
+@allow(primitive_api)
+pub fn log_module_surface_stage_line_v1(path: text, stage: text) -> text:
+    if log_module_surface_stage_enabled_v1(
+            driver_phase_trace_enabled(), env_get("SIMPLE_COMPILER_PHASE_PROFILE_FILE")):
+        return "phase2:surface:file:{stage} path={path}\n"
+    ""
+
 pub fn log_module_surface_stage(path: text, stage: text):
-    eprint("phase2:surface:file:{stage} path={path}\n")
+    val line = log_module_surface_stage_line_v1(path, stage)
+    if line != "":
+        eprint(line)
 
 # --- Stage-4 memory snapshot (lane L5, append-only region) -------------------
 # One fixed-format line per phase, correlated with the out-of-process memstat

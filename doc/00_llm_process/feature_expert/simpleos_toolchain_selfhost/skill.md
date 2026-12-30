@@ -210,6 +210,10 @@ target-native bootstrap; resume rows are Todo 834-836.
    (`RING3_RESUME_MAX_DEPTH = 4`) replacing the single-slot savepoint. **cr3-restore
    correctness is reasoning-only, unverified.** This is why AC-5 invokes `ld.lld`
    as a **direct absolute-path FS-exec**, never through the clang driver.
+   **(2026-12-22)** `_bare_exec_handle` now asks the program's permission record
+   (`spl_shim_file_kernel_path_authorize`), checks every program address, and is
+   switched off when the exec token ends. A new handler case must use
+   `_bare_authorize` for paths and `_bare_user_ok` for addresses.
 7. **Memory layout is load-bearing:** kernel links at 128 MB
    (`linker_128mb.ld`), `.bss` `[0x08000000, ~0x16400000)`; ring-3 link
    `0x40000000`; mmap `0x50000000`. Clang lanes need `QEMU_MEM=2G` or more.
@@ -277,11 +281,11 @@ misleading signal with the check that separates it from the real cause.
    diagnose it; `fread`/`fwrite`/`fclose` write up to 12 bytes past the 4-byte
    `_stdin_f`/`_stdout_f`/`_stderr_f` statics, and `fclose(stdout)` would
    `free()` a non-heap pointer. As of 2026-08-06 the prescribed fix appears
-   applied — a single definition now lives in the (untracked)
-   `src/os/libc/simpleos_file_internal.h` and both local copies are gone — while
+   applied — a single definition now lives in
+   `src/os/libc/include/simpleos_file.h` (part of `stdio.h` since 2026-12-24) and both local copies are gone — while
    the bug doc still reads OPEN.
    → **Check (also the cheap durable regression guard):**
-   `grep -c 'struct __simpleos_FILE {' src/os/libc/*.c src/os/libc/*.h` — the
+   `grep -c 'struct __simpleos_FILE {' src/os/libc/*.c src/os/libc/*.h src/os/libc/include/*.h` — the
    total must be exactly 1, and it must be in the header. Confirm and close the
    bug doc rather than re-deriving the defect.
 4. **A log marker that does not identify its WRITER cannot distinguish two

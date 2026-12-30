@@ -4,6 +4,7 @@
  *
  * ABI (identical in the C runtime and the Rust runtime
  * src/compiler_rust/runtime/src/value/sffi/privdrop_v1.rs):
+ *     (the worker calls exist here only; there they are unsupported)
  *   - handles are opaque non-zero i64 owner tokens (one owner, freed once);
  *   - text arguments are (ptr, len) byte spans, NUL bytes rejected;
  *   - every fallible call returns >= 0 on success or
@@ -32,6 +33,7 @@
 #define RT_PRIVDROP_STEP_UNSUPPORTED 14
 #define RT_PRIVDROP_STEP_FDS         15
 #define RT_PRIVDROP_STEP_WAIT        16
+#define RT_PRIVDROP_STEP_JAIL        17
 
 int64_t rt_privcred_new_v1(int64_t uid, int64_t gid);
 int64_t rt_privcred_from_user_v1(const uint8_t* name, uint64_t name_len);
@@ -49,9 +51,30 @@ int64_t rt_privspawn_env_v1(int64_t spawn, const uint8_t* entry, uint64_t entry_
 int64_t rt_privspawn_cred_v1(int64_t spawn, int64_t cred);
 int64_t rt_privspawn_join_procs_v1(int64_t spawn, int64_t dir_fd, const uint8_t* name, uint64_t name_len);
 int64_t rt_privspawn_new_session_v1(int64_t spawn);
+/* A spawn of this program itself with the one argument --simple-worker. The
+ * child has one end of a socket pair as descriptor 3; 0, 1 and 2 are /dev/null,
+ * nothing else is open, and it starts in "/". Only a worker may run without a
+ * credential, and only for a caller without root rights. It has its own
+ * session, at most `memory_bytes` of address space, and ends with the thread
+ * that called rt_privspawn_run_v1. The caller itself cannot be dumped or
+ * debugged by its own user any more. */
+int64_t rt_privspawn_worker_v1(int64_t memory_bytes);
+/* The caller's end of that pair (non-blocking). Once per spawn: from then on
+ * the caller closes it. */
+int64_t rt_privspawn_socket_v1(int64_t spawn);
+/* For such a worker, once it has started: from here on this process can read
+ * and write what is open, use memory and the clock, and end. Anything else
+ * ends it with SIGSYS. No core dump, no debugger. Linux; elsewhere both calls
+ * are unsupported, so no worker runs without the jail. */
+int64_t rt_privdrop_jail_v1(void);
 int64_t rt_privspawn_run_v1(int64_t spawn);
 int64_t rt_privspawn_free_v1(int64_t spawn);
 /* Reap a pid returned by rt_privspawn_run_v1: blocking waitpid, raw status. */
 int64_t rt_privspawn_wait_v1(int64_t pid);
+/* Ends a child without waiting: SIGKILL, and its raw status when it is gone
+ * already. RT_PRIVSPAWN_STILL_ENDING: ask again later. An error with EPERM:
+ * this process has no right to end it. */
+#define RT_PRIVSPAWN_STILL_ENDING ((int64_t)1 << 32)
+int64_t rt_privspawn_stop_v1(int64_t pid);
 
 #endif

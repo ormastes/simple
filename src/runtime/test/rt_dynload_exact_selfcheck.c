@@ -175,9 +175,24 @@ static int sc_sha256_file_hex(const char *path, char out_hex[65]) {
     return 1;
 }
 
-static int sc_build_probe_dso(const char *c_path, const char *so_path, int value) {
+#define SC_CONSTRUCTOR_MARKER_ENV "RT_DYNLOAD_EXACT_SELFCHECK_MARKER"
+
+static int sc_build_probe_dso(const char *c_path, const char *so_path, int value,
+                              int constructor_marker) {
     FILE *fp = fopen(c_path, "w");
     if (!fp) return 0;
+    if (constructor_marker) {
+        fputs("#include <stdio.h>\n"
+              "#include <stdlib.h>\n"
+              "__attribute__((constructor)) static void mark_admission(void) {\n"
+              "    const char *path = getenv(\"" SC_CONSTRUCTOR_MARKER_ENV "\");\n"
+              "    if (!path) return;\n"
+              "    FILE *marker = fopen(path, \"ab\");\n"
+              "    if (!marker) return;\n"
+              "    fputs(\"constructor-ran\\n\", marker);\n"
+              "    fclose(marker);\n"
+              "}\n", fp);
+    }
     fprintf(fp, "int exact_probe_v1(void) { return %d; }\n", value);
     fclose(fp);
     const char *cc = getenv("CC");
@@ -191,6 +206,23 @@ static int sc_build_probe_dso(const char *c_path, const char *so_path, int value
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) return 0;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int sc_marker_absent(const char *path) {
+    struct stat st;
+    return lstat(path, &st) != 0 && errno == ENOENT;
+}
+
+static int sc_marker_written_once(const char *path) {
+    static const char expected[] = "constructor-ran\n";
+    char actual[sizeof(expected)];
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    size_t len = fread(actual, 1, sizeof(actual), fp);
+    int matches = len == sizeof(expected) - 1 && feof(fp) && !ferror(fp) &&
+                  memcmp(actual, expected, len) == 0;
+    fclose(fp);
+    return matches;
 }
 
 typedef int (*probe_fn_t)(void);
@@ -211,15 +243,22 @@ int main(void) {
     }
 
     char c_a[600], c_b[600], so_a[600], so_b[600], so_sym[600], so_missing[600];
+    char marker[600];
     snprintf(c_a, sizeof(c_a), "%s/a.c", dir);
     snprintf(c_b, sizeof(c_b), "%s/b.c", dir);
     snprintf(so_a, sizeof(so_a), "%s/libprobe_a.so", dir);
     snprintf(so_b, sizeof(so_b), "%s/libprobe_b.so", dir);
     snprintf(so_sym, sizeof(so_sym), "%s/libprobe_link.so", dir);
     snprintf(so_missing, sizeof(so_missing), "%s/nonexistent.so", dir);
+    snprintf(marker, sizeof(marker), "%s/constructor.marker", dir);
+    if (setenv(SC_CONSTRUCTOR_MARKER_ENV, marker, 1) != 0) {
+        fprintf(stderr, "FAIL: set constructor marker path: %s\n", strerror(errno));
+        rmdir(dir);
+        return 1;
+    }
 
-    check("build probe_a.so", sc_build_probe_dso(c_a, so_a, 42));
-    check("build probe_b.so", sc_build_probe_dso(c_b, so_b, 99));
+    check("build probe_a.so", sc_build_probe_dso(c_a, so_a, 42, 1));
+    check("build probe_b.so", sc_build_probe_dso(c_b, so_b, 99, 0));
 
     char hex_a[65] = {0}, hex_b[65] = {0};
     check("sha256 probe_a.so", sc_sha256_file_hex(so_a, hex_a));
@@ -250,17 +289,21 @@ int main(void) {
     /* 5. Wrong digest -> status 4 (DigestMismatch) */
     handle = 123;
     rc = spl_dynlib_admit_exact_v1(so_a, hex_b, &handle);
-    check("wrong digest rejected with status 4", rc == 4 && handle == 0);
+    int wrong_digest_refused = rc == 4 && handle == 0 && sc_marker_absent(marker);
+    check("wrong digest rejected with status 4 before constructor", wrong_digest_refused);
 
     /* 6. Malformed digest -> status 4 */
     handle = 123;
     rc = spl_dynlib_admit_exact_v1(so_a, "not-64-hex", &handle);
-    check("malformed digest rejected with status 4", rc == 4 && handle == 0);
+    int malformed_digest_refused = rc == 4 && handle == 0 && sc_marker_absent(marker);
+    check("malformed digest rejected with status 4 before constructor", malformed_digest_refused);
 
     /* 7. Exact valid admission succeeds & executes exact probe_a (42) */
     handle = 0;
     rc = spl_dynlib_admit_exact_v1(so_a, hex_a, &handle);
-    check("exact admission succeeds (rc=0, handle!=0)", rc == 0 && handle != 0);
+    int exact_admission_marked = rc == 0 && handle != 0 && sc_marker_written_once(marker);
+    check("exact admission succeeds and writes exactly one constructor marker",
+          exact_admission_marked);
     if (handle != 0) {
         int64_t sym = 0;
         check("resolve exact_probe_v1",
@@ -271,6 +314,11 @@ int main(void) {
             check("probe returns 42", fn() == 42);
         }
         check("dlclose admitted handle", spl_dlclose(handle) == 0);
+    }
+
+    unsetenv(SC_CONSTRUCTOR_MARKER_ENV);
+    if (wrong_digest_refused && malformed_digest_refused && exact_admission_marked) {
+        puts("constructor-marker wrong_digest=absent malformed_digest=absent exact_admission=one");
     }
 
     /* 8. Checked tagged wrapper works identically and resists pathname swap */
@@ -313,6 +361,7 @@ int main(void) {
     unlink(so_b);
     unlink(c_a);
     unlink(c_b);
+    unlink(marker);
     rmdir(dir);
 
     printf("rt_dynload_exact_selfcheck: %s (%d checks, %d failures)\n",

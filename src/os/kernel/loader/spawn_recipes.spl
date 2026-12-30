@@ -37,12 +37,7 @@ use os.kernel.ipc.cspace_spawn.{SpawnSpec, CapGrant, AttenuationSpec}
 use os.kernel.loader.server_launch_grants.{
     SIMPLEOS_SERVER_EXECUTABLE_V1, server_launch_grants_v1
 }
-use std.common.contracts.execution.simpleos_target_v1.{
-    SIMPLEOS_TARGET_V1_X86_64_TRIPLE, SIMPLEOS_TARGET_V1_I686_TRIPLE,
-    SIMPLEOS_TARGET_V1_AARCH64_TRIPLE, SIMPLEOS_TARGET_V1_ARMV7_TRIPLE,
-    SIMPLEOS_TARGET_V1_RISCV64GC_TRIPLE,
-    SIMPLEOS_TARGET_V1_RISCV32IMAC_TRIPLE
-}
+use os.kernel.loader.clang_cc1_argv_contract_v1.{clang_filesystem_cc1_argv_contract_valid_v1}
 
 # ============================================================================
 # Recipe ids
@@ -52,6 +47,9 @@ use std.common.contracts.execution.simpleos_target_v1.{
 # freestanding build) means "ambient path, unchanged" — the fail-safe default.
 
 pub val SPAWN_RECIPE_NONE: i64 = 0
+# Every right, for the programs the boot itself starts. It mints nothing, so it is
+# no migrated recipe, and no program can name it: a recipe from user memory is never negative.
+pub val SPAWN_RECIPE_BOOT_EVERY_RIGHT: i64 = -1
 pub val SPAWN_RECIPE_SHELL: i64 = 1
 pub val SPAWN_RECIPE_CONSOLE_SHELL: i64 = 2
 pub val SPAWN_RECIPE_APP_LAUNCHER: i64 = 3
@@ -175,22 +173,11 @@ pub fn spawn_recipe_rights_mask(recipe: i64) -> u32:
         return CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_EXEC
     CAP_RIGHT_READ | CAP_RIGHT_EXEC
 
-fn _clang_target_valid(triple: text) -> bool:
-    triple == SIMPLEOS_TARGET_V1_X86_64_TRIPLE or
-        triple == SIMPLEOS_TARGET_V1_I686_TRIPLE or
-        triple == SIMPLEOS_TARGET_V1_AARCH64_TRIPLE or
-        triple == SIMPLEOS_TARGET_V1_ARMV7_TRIPLE or
-        triple == SIMPLEOS_TARGET_V1_RISCV64GC_TRIPLE or
-        triple == SIMPLEOS_TARGET_V1_RISCV32IMAC_TRIPLE
-
 fn _clang_compile_contract(recipe: i64, path: text, argv: [text]) -> bool:
+    # The same contract as the kernel's own command: RISC-V has more words.
     val root = _clang_recipe_root(recipe)
-    path == "/usr/bin/clang" and argv.len() == 10 and argv[0] == path and
-        argv[1] == "-cc1" and argv[2] == "-triple" and
-        _clang_target_valid(argv[3]) and argv[4] == "-emit-obj" and
-        argv[5] == "-o" and argv[6] == root + "/hello.o" and
-        argv[7] == "-x" and argv[8] == "c" and
-        argv[9] == root + "/hello.c"
+    path == "/usr/bin/clang" and clang_filesystem_cc1_argv_contract_valid_v1(
+        path, root + "/hello.o", root + "/hello.c", argv)
 
 fn _clang_link_contract(recipe: i64, path: text, argv: [text]) -> bool:
     val root = _clang_recipe_root(recipe)
@@ -274,7 +261,21 @@ fn _atten_leaf_rights(mask: u32) -> AttenuationSpec:
         rights_mask: mask, path_prefix: "", depth_limit: 0, single_use: false)
 
 pub fn spawn_recipe_grants(recipe: i64) -> [CapGrant]:
-    """The grant list for `recipe` — exactly the authority the caller needs.
+    """The grant list for `recipe` — exactly the authority the caller needs."""
+    var grants = _spawn_recipe_own_grants(recipe)
+    # malloc asks the kernel for memory. The server's own list has the right already.
+    if spawn_recipe_is_migrated(recipe) and recipe != SPAWN_RECIPE_AUTHENTICATED_SERVER:
+        val mask = spawn_recipe_rights_mask(recipe)
+        val starts_programs = recipe == SPAWN_RECIPE_SHELL or
+            recipe == SPAWN_RECIPE_CONSOLE_SHELL or recipe == SPAWN_RECIPE_APP_LAUNCHER
+        grants.push(CapGrant(
+            label: "memory",
+            requested: CapabilityKind.VmMap,
+            atten: if starts_programs: _atten_rights(mask) else: _atten_leaf_rights(mask)))
+    grants
+
+fn _spawn_recipe_own_grants(recipe: i64) -> [CapGrant]:
+    """What sets the recipes apart; the right to memory is added for all of them.
 
     Built inside the function (no module-level array initializer) so the table
     exists under the freestanding native-build."""
@@ -293,13 +294,15 @@ pub fn spawn_recipe_grants(recipe: i64) -> [CapGrant]:
             label: "source.read",
             requested: CapabilityKind.FileRead(path_prefix: root + "/hello.c"),
             atten: _atten_leaf_rights(CAP_RIGHT_READ)))
+        # LLVM writes "<output>-<random>.tmp" and renames it, so the exact
+        # output name is not enough. Reads stay exact.
         grants.push(CapGrant(
             label: "object.write",
-            requested: CapabilityKind.FileWrite(path_prefix: root + "/hello.o"),
+            requested: CapabilityKind.FileWrite(path_prefix: root),
             atten: _atten_leaf_rights(CAP_RIGHT_WRITE)))
         grants.push(CapGrant(
             label: "object.create",
-            requested: CapabilityKind.FileCreate(path_prefix: root + "/hello.o"),
+            requested: CapabilityKind.FileCreate(path_prefix: root),
             atten: _atten_leaf_rights(CAP_RIGHT_WRITE)))
         return grants
     if _clang_link_recipe(recipe):
@@ -317,13 +320,15 @@ pub fn spawn_recipe_grants(recipe: i64) -> [CapGrant]:
                 label: "link.input.read",
                 requested: CapabilityKind.FileRead(path_prefix: read_path),
                 atten: _atten_leaf_rights(CAP_RIGHT_READ)))
+        # LLVM writes "<output>-<random>.tmp" and renames it, so the exact
+        # output name is not enough. Reads stay exact.
         grants.push(CapGrant(
             label: "hello.write",
-            requested: CapabilityKind.FileWrite(path_prefix: root + "/hello.elf"),
+            requested: CapabilityKind.FileWrite(path_prefix: root),
             atten: _atten_leaf_rights(CAP_RIGHT_WRITE)))
         grants.push(CapGrant(
             label: "hello.create",
-            requested: CapabilityKind.FileCreate(path_prefix: root + "/hello.elf"),
+            requested: CapabilityKind.FileCreate(path_prefix: root),
             atten: _atten_leaf_rights(CAP_RIGHT_WRITE)))
         return grants
     if _clang_execute_recipe(recipe):
@@ -410,9 +415,10 @@ pub fn spawn_recipe_seed_parent_caps(recipe: i64, owner: u64) -> CapabilitySet:
 
     An ambient `full()` parent authorizes nothing under a SpawnSpec mint (zero
     concrete tokens), so a migrated caller has to be SEEDED with real tokens at
-    boot. This builds exactly the tokens `spawn_recipe_grants(recipe)` needs —
-    the parent is therefore the tightest set that still admits its own recipe,
-    never a god-mode stand-in.
+    boot. This builds the tokens `spawn_recipe_grants(recipe)` needs plus
+    `ProcessSpawn` for the parent's own launch gate when the child recipe itself
+    withholds `ProcessSpawn` — the parent is therefore the tightest set that
+    still admits and launches its own recipe, never a god-mode stand-in.
 
     Returns a PLEDGED set: it can only ever shrink from here."""
     var tokens: [CapabilityToken] = []
@@ -420,7 +426,12 @@ pub fn spawn_recipe_seed_parent_caps(recipe: i64, owner: u64) -> CapabilitySet:
         return CapabilitySet(caps: tokens, is_pledged: true)
     val grants = spawn_recipe_grants(recipe)
     var token_id: u64 = 1u64
+    var has_spawn = false
     for grant in grants:
+        if grant.requested == CapabilityKind.ProcessSpawn:
+            has_spawn = true
         tokens.push(_root_token(grant.requested, owner, token_id))
         token_id = token_id + 1u64
+    if not has_spawn:
+        tokens.push(_root_token(CapabilityKind.ProcessSpawn, owner, token_id))
     CapabilitySet(caps: tokens, is_pledged: true)

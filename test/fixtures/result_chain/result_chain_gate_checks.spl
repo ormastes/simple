@@ -1,0 +1,82 @@
+# Checks for product code that used `f()?.member` on a Result.
+# `?.` is optional chaining, so an Err became "absent" instead of being returned.
+# Every check compares the exact text of the result: `is_err()` alone cannot tell
+# the propagated Err from the gate's own refusal. Shared by the spec (seed) and by
+# result_chain_gates_native_main.spl (native binary).
+use std.common.contracts.container.capability_report_v1.{ContainerCapabilityFlagV1, container_capability_requirement_v1_empty}
+use std.common.contracts.container.pure_backend_v1.{PureContainerEvidenceV1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1}
+use std.common.contracts.container.backend_identity_v1.{CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1}
+use std.common.contracts.container.execution_v2.{ContainerHostScopeV2, ContainerHostObservationV2, ContainerExecutionPlanV2, ContainerExecutionRequestV2}
+use std.common.contracts.sosix.containment_v1.{SosixContainLimitsV1, SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1, SosixContainMillisV1}
+use std.common.container_policy.attempt_dir_plan_v1.{ContainerAttemptNumberV1}
+use std.nogc_sync_mut.storage.storage_view_v1.{ViewBytesV1}
+use std.nogc_async_mut.container.api_v2.{SimpleContainerOwnerV2, simple_container_project_v2}
+use std.nogc_async_mut.container.pure_adapter_v1.{PureSimpleContainerAdapterV1, PureContainerOwnerPolicyV1, PureContainerRequestV1, pure_container_request_encode_v1, pure_container_request_digest_v1}
+
+fn _shown(outcome: Result<text, text>) -> text:
+    match outcome:
+        case Ok(value): "Ok " + value
+        case Err(reason): "Err " + reason
+
+# The gate shape itself, with the production flag type. The real pure adapter
+# never answers Ok(false), so that case is only reachable here.
+class FlagSource:
+    mode: i64
+    fn validate(request: i64) -> Result<ContainerCapabilityFlagV1, text>:
+        if self.mode == 0: return Err("refused")
+        Ok(ContainerCapabilityFlagV1(self.mode == 2))
+
+fn _bound_gate(source: FlagSource) -> Result<text, text>:
+    val admitted = source.validate(1)?
+    if not admitted.value: return Err("invalid")
+    Ok("ADMITTED")
+
+pub fn bound_gate_outcome(mode: i64) -> text:
+    _shown(_bound_gate(FlagSource(mode: mode)))
+
+fn _scope() -> ContainerHostScopeV2:
+    ContainerHostScopeV2(physical_host_id: "host-a", service_scope_id: "service-a", boot_id: "boot-a",
+        provider_generation: 1, native_machine_id: "machine-a", continuity_mode: "caller-scope-v1", continuity_id: "boot-a")
+
+fn _adapter() -> PureSimpleContainerAdapterV1:
+    val no = ContainerCapabilityFlagV1(false)
+    val evidence = PureContainerEvidenceV1(host_os: "linux", host_arch: "x86_64", guest_abi: "linux",
+        root_view_kind: PURE_CONTAINER_ROOT_VIEW_SPLIT_V1, memory_cap_enforced: no, write_confinement_observed: no,
+        base_fully_linked: no, launch_observed: no, cleanup_observed: no, roots_digest: "", evidence_revision: "")
+    val policy = PureContainerOwnerPolicyV1(store: "s", view_root: "v", base_root: "main", quota: ViewBytesV1(1048576),
+        limits: SosixContainLimitsV1(memory: SosixContainBytesV1(1048576), processes: SosixContainCountV1(0),
+            cpu_rate: SosixContainCpuRateV1(0), wall: SosixContainMillisV1(1000)),
+        identity: "restricted", requirement: container_capability_requirement_v1_empty(), evidence: evidence)
+    PureSimpleContainerAdapterV1(policy: policy, state_root: "state", scope: _scope(),
+        observed: ContainerHostObservationV2(backend: CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1, native_machine_id: "machine-a",
+            native_boot_id: "boot-a", provider_identity_digest: "", execution_os: "host", architecture: "x86_64",
+            continuity_assurance: "caller-scope-v1", boot_observation: ""),
+        timeout: SosixContainMillisV1(1000), records: {})
+
+# `pod` is the workload the plan names; the request bytes always name pod-a.
+pub fn container_project_outcome(pod: text) -> text:
+    val wire = PureContainerRequestV1(pod_uid: "pod-a", attempt: ContainerAttemptNumberV1(1), operation_id: "op-a",
+        program: "/bin/true", program_digest: "", args: [], environment: [], network: "host")
+    val bytes = match pure_container_request_encode_v1(wire):
+        case Ok(value): value
+        case Err(reason): return "encode " + reason
+    val scope = _scope()
+    val request = ContainerExecutionRequestV2(plan: ContainerExecutionPlanV2(backend: CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1,
+        workload_uid: pod, attempt: 1, operation_id: "op-a", request_digest: pure_container_request_digest_v1(bytes),
+        physical_host_id: scope.physical_host_id, service_scope_id: scope.service_scope_id, boot_id: scope.boot_id,
+        provider_generation: scope.provider_generation, native_machine_id: scope.native_machine_id,
+        continuity_mode: scope.continuity_mode, continuity_id: scope.continuity_id), request_bytes: bytes)
+    match simple_container_project_v2(SimpleContainerOwnerV2.Pure(scope, _adapter()), request):
+        case Ok(projection): "Ok " + projection.workload_uid
+        case Err(reason): "Err " + reason
+
+pub fn gate_mismatches() -> [text]:
+    var bad: [text] = []
+    for (name, got, want) in [
+            ("bound gate, Err", bound_gate_outcome(0), "Err refused"),
+            ("bound gate, Ok(false)", bound_gate_outcome(1), "Err invalid"),
+            ("bound gate, Ok(true)", bound_gate_outcome(2), "Ok ADMITTED"),
+            ("container, request for another pod", container_project_outcome("pod-b"), "Err pure-container-request-binding-mismatch"),
+            ("container, matching request", container_project_outcome("pod-a"), "Ok pod-a")]:
+        if got != want: bad.push(name + ": got '" + got + "', want '" + want + "'")
+    bad

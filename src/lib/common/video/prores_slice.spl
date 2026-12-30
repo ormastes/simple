@@ -1,0 +1,49 @@
+# Progressive 4:2:2 slice framing. The picture reader supplies macroblock count
+# and the slice byte window from the picture index. Plane blocks are quantized
+# and each block's 64 slots remain in bitstream scan order.
+use std.common.media.core.{CodecError}
+use std.common.video.prores_entropy.{prores_decode_quantized_plane}
+
+@allow(primitive_api) # Numeric transform coefficients and quantizer scale are codec syntax.
+pub struct ProRes422Slice:
+    quantizer_scale: i64
+    luma: [i64]
+    chroma_u: [i64]
+    chroma_v: [i64]
+
+fn _size_be16(data: [u8], at: i64) -> i64:
+    (data[at] as i64) * 256 + (data[at + 1] as i64)
+
+@allow(primitive_api) # Byte windows and macroblock counts come from the coded picture index.
+pub fn prores_decode_422_slice(data: [u8], start_byte: i64, end_byte: i64, macroblocks: i64) -> Result<ProRes422Slice, CodecError>:
+    if start_byte < 0 or end_byte < start_byte or end_byte > data.len():
+        return Err(CodecError.InvalidHeader("ProRes slice byte range"))
+    val length = end_byte - start_byte
+    if length < 6:
+        return Err(CodecError.InvalidHeader("ProRes truncated slice header"))
+    if macroblocks < 1 or macroblocks > 8 or (macroblocks & (macroblocks - 1)) != 0:
+        return Err(CodecError.InvalidHeader("ProRes slice macroblock count"))
+    val header = (data[start_byte] as i64) >> 3
+    if header != 6 and header != 8:
+        return Err(CodecError.UnsupportedProfile("ProRes 422 slice header layout"))
+    if header > length:
+        return Err(CodecError.InvalidHeader("ProRes truncated extended slice header"))
+    var scale = data[start_byte + 1] as i64
+    if scale < 1 or scale > 224:
+        return Err(CodecError.InvalidHeader("ProRes slice quantizer index"))
+    if scale > 128:
+        scale = (scale - 96) * 4
+    val y_size = _size_be16(data, start_byte + 2)
+    val u_size = _size_be16(data, start_byte + 4)
+    val v_size = length - header - y_size - u_size
+    if y_size < 1 or u_size < 1 or v_size < 1:
+        return Err(CodecError.InvalidHeader("ProRes slice plane lengths"))
+    if header == 8 and _size_be16(data, start_byte + 6) != v_size:
+        return Err(CodecError.InvalidHeader("ProRes explicit V length or trailing plane"))
+    val y_start = start_byte + header
+    val u_start = y_start + y_size
+    val v_start = u_start + u_size
+    val y = prores_decode_quantized_plane(data, y_start * 8, u_start * 8, macroblocks * 4)?
+    val u = prores_decode_quantized_plane(data, u_start * 8, v_start * 8, macroblocks * 2)?
+    val v = prores_decode_quantized_plane(data, v_start * 8, end_byte * 8, macroblocks * 2)?
+    Ok(ProRes422Slice(quantizer_scale: scale, luma: y, chroma_u: u, chroma_v: v))

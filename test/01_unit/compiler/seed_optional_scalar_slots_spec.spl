@@ -1,0 +1,74 @@
+# @req bug seed_jit_prints_optional_scalar_wrong_2026-12-23
+# @req bug seed_int_into_optional_float_reads_zero_2026-12-23
+# @req bug seed_module_optional_constant_untagged_2026-12-23
+# @req bug seed_jit_optional_field_assignment_untagged_2026-12-23
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_builtin.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs
+# The slot of an optional scalar holds a tagged value or nil. Compiled code
+# wrote or read some of them as bare words.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val DIR = "test/fixtures/compiler/optional_scalar_slots/"
+
+val FLOATS = """3.0
+-3.0
+4.0
+5.0
+6.0
+4.0
+7.0
+8.0
+-1.0
+2.0
+9.0
+200.0
+6.0
+exit=0
+"""
+
+val CONSTANTS = """3
+4
+false
+true
+3.0
+-1
+5
+0
+4611686018427387904
+4 true
+8
+exit=0
+"""
+
+fn runner() -> text: "SIMPLE_RUST_SEED_WARNING=0 \"" + (self_exe_path() ?? "missing") + "\""
+
+fn run_in(mode: text, name: text) -> text:
+    shell(runner() + " run --mode=" + mode + " " + DIR + name + ".spl 2>&1; echo \"exit=$?\"").stdout
+
+describe "an optional scalar":
+    it "is printed alone as in a text":
+        val lines = run_in("jit", "printed").split("\n")
+        expect(lines[lines.len() - 2]).to_equal("exit=0")
+        expect(lines.len()).to_equal(24)
+        for i in 0..11:
+            expect(lines[2 * i]).to_equal(lines[2 * i + 1])
+        for (line, value) in [(0, "3"), (4, "false"), (6, "7"), (12, "4"), (20, "30")]:
+            expect(lines[line]).to_contain(value)
+
+    it "is the same number as a float when an integer is stored":
+        expect(run_in("jit", "int_into_float")).to_equal(FLOATS)
+        expect(run_in("interpreter", "int_into_float")).to_equal(FLOATS)
+
+    it "keeps a constant of the module":
+        expect(run_in("jit", "module_constants")).to_equal(CONSTANTS)
+        expect(run_in("interpreter", "module_constants")).to_equal(CONSTANTS)
+
+    it "takes an assignment to a field":
+        val expected = "3 true 2.5 7\n3 false 2.5 7\n6.0\n3 5.0\nexit=0\n"
+        expect(run_in("jit", "field_assignment")).to_equal(expected)
+        expect(run_in("interpreter", "field_assignment")).to_equal(expected)

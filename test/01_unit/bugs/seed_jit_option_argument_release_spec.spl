@@ -1,0 +1,36 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+# @cover src/compiler_rust/runtime/src/value/objects.rs
+# @req REQ-SSPEC-UNIT
+"""
+# An optional argument leaves nothing behind after the call
+
+Reproducer of seed_jit_option_wrapper_per_call_not_released_2026-12-22. Under the
+seed's JIT, each call that passed `None` or a plain optional to an untyped
+parameter kept one Option box, about 50 bytes. The program measures its own
+resident memory; a parameter that is stored must still make it grow.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.io_runtime.{env_get, env_set, env_remove_process}
+
+fn _growth(kind: text) -> i64:
+    """KiB kept by 1,000,000 calls under strict JIT, -1 when the program did not finish."""
+    val before = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val (out, err, rc) = run_under_engine("test/fixtures/compiler/seed_jit_option_argument/{kind}.spl", "jit")
+    if before == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", before)
+    print "{kind}: {out.trim()}"
+    if rc != 0 or not out.contains("sum=1000000 "): return -1
+    out.split("growth=")[1].trim().to_int() ?? -1
+
+describe "an optional passed to an untyped parameter":
+    it "keeps nothing for text? values":
+        val growth = _growth("texts")
+        expect(growth >= 0).to_equal(true)
+        expect(growth).to_be_less_than(8192)
+
+    it "still keeps what the callee stores":
+        expect(_growth("stored")).to_be_greater_than(16384)

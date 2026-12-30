@@ -1,0 +1,198 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, mir
+#
+# A function with an unannotated parameter reads a tagged word (`any`). Used
+# as a value of a typed function type (`ap(k)` with `fn ap(f: fn(bool) -> i64)`)
+# it is called indirectly, where only the slot type is known, so the raw bool
+# arrived. The value is now an adapter with the slot's parameters whose body
+# calls the function directly and tags the argument, as every direct caller
+# does. Compared on MIR; native proof is owed on a rebuilt Stage 2.
+# Bug: typed_fn_pointer_call_passes_raw_word_to_untyped_parameter_2026-12-24
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{MirError}
+use compiler.mir.mir_json.{serialize_mir_function}
+use compiler.mir.mir_data.{bootstrap_fn_registries_reset_after_session_v1}
+
+# Every MIR error except the advisory E-MIR-TYPE-Any, each once.
+fn other_errors(errors: [MirError]) -> text:
+    var found: [text] = []
+    for e in errors:
+        if not e.message.starts_with("E-MIR-TYPE-Any:") and not found.contains(e.message):
+            found.push(e.message)
+    found.join("; ")
+
+# Function name (module prefix dropped; every lifted adapter under
+# "#lifted", joined) -> serialized MIR body.
+fn collect(ml: MirLowering, functions: [text], names: [text]) -> Dict<text, text>:
+    var bodies: Dict<text, text> = {}
+    var lifted: [text] = []
+    var i = 0
+    while i < functions.len():
+        if names[i].contains("__lambda_lift_"):
+            lifted.push(functions[i])
+        else:
+            bodies[names[i].replace("app.lib.", "").replace("app.main.", "")] = functions[i]
+        i = i + 1
+    bodies["#lifted"] = lifted.join("\n")
+    bodies["#lifted_count"] = "{lifted.len()}"
+    bodies["#mir_errors"] = other_errors(ml.errors)
+    bodies
+
+fn own_bodies(lib_src: text) -> Dict<text, text>:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val ast = parse_full_frontend(lib_src, "app/lib.spl", "app.lib", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.lib"] = ast
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "app/lib.spl", content: lib_src, module_name: "app.lib")]).unwrap()
+    var hl = hirlowering_for_module("app.lib", surfaces)
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir, [hir])
+    var jsons: [text] = []
+    var names: [text] = []
+    for function in mir.functions.values():
+        jsons.push(serialize_mir_function(function))
+        names.push(function.name)
+    val bodies = collect(ml, jsons, names)
+    bootstrap_fn_registries_reset_after_session_v1()
+    bodies
+
+# Another file, only the provider's module surface at hand (per-file build).
+fn unit_bodies(lib_src: text, main_src: text) -> Dict<text, text>:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val log = Logger(level: 0)
+    val prov_ast = parse_full_frontend(lib_src, "app/lib.spl", "app.lib", log)
+    val cons_ast = parse_full_frontend(main_src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.lib"] = prov_ast
+    modules["app.main"] = cons_ast
+    val sources = [
+        SourceFile(path: "app/lib.spl", content: lib_src, module_name: "app.lib"),
+        SourceFile(path: "app/main.spl", content: main_src, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var cons_hl = hirlowering_for_module("app.main", surfaces)
+    val cons_hir = cons_hl.lower_module(cons_ast)
+    var ml = MirLowering.new_for_target(cons_hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(cons_hir, [cons_hir])
+    var jsons: [text] = []
+    var names: [text] = []
+    for function in mir.functions.values():
+        jsons.push(serialize_mir_function(function))
+        names.push(function.name)
+    val bodies = collect(ml, jsons, names)
+    bootstrap_fn_registries_reset_after_session_v1()
+    bodies
+
+fn tags_a_bool(body: text) -> bool:
+    # tagged bool = raw * -8 + 19: true is 11, false is 19
+    body.contains("\"value\":-8") and body.contains("\"value\":19") and body.contains("\"op\":\"Mul\"")
+
+# The function value passed or bound: "adapter" when the caller hands over a
+# lifted adapter, "k" when it hands over k itself.
+fn passes(body: text) -> text:
+    if body.contains("__lambda_lift_"):
+        return "adapter"
+    if body.contains("\"value\":\"app.lib.k\""):
+        return "k"
+    "neither"
+
+val UNTYPED_K = "pub fn k(value) -> i64:\n    if value == true:\n        return 1\n    2\n\n"
+val AP = "pub fn ap(f: fn(bool) -> i64) -> i64:\n    f(true)\n\n"
+
+describe "a function with an untyped parameter used as a typed function value":
+    it "is passed as an adapter that tags the argument, in its own file":
+        val b = own_bodies(UNTYPED_K + AP + "pub fn lc() -> i64:\n    ap(k)\n")
+        expect(b["#mir_errors"]).to_equal("")
+        expect(passes(b["lc"])).to_equal("adapter")
+        expect(b["#lifted_count"]).to_equal("1")
+        expect(b["#lifted"]).to_contain("\"value\":\"app.lib.k\"")
+        expect(tags_a_bool(b["#lifted"])).to_equal(true)
+        # the indirect caller itself is unchanged: it passes the raw bool
+        expect(tags_a_bool(b["ap"])).to_equal(false)
+
+    it "is bound as an adapter to a typed local":
+        val b = own_bodies(UNTYPED_K + AP + "pub fn lc() -> i64:\n    val f: fn(bool) -> i64 = k\n    ap(f)\n")
+        expect(b["#mir_errors"]).to_equal("")
+        expect(passes(b["lc"])).to_equal("adapter")
+        expect(tags_a_bool(b["#lifted"])).to_equal(true)
+
+    it "is wrapped in an adapter when assigned to an existing typed local":
+        val b = own_bodies(UNTYPED_K + "pub fn kt(value: bool) -> i64:\n    if value:\n        return 3\n    4\n\n" + AP + "pub fn lc() -> i64:\n    var w: fn(bool) -> i64 = kt\n    w = k\n    ap(w)\n")
+        expect(b["#mir_errors"]).to_equal("")
+        expect(b["#lifted_count"]).to_equal("1")
+        expect(b["#lifted"]).to_contain("\"value\":\"app.lib.k\"")
+        expect(tags_a_bool(b["#lifted"])).to_equal(true)
+
+    it "is passed as an adapter from another file":
+        val main = "use app.lib.\{k, ap\}\n\nfn c() -> i64:\n    ap(k)\n"
+        val b = unit_bodies(UNTYPED_K + AP, main)
+        expect(b["#mir_errors"]).to_equal("")
+        expect(passes(b["c"])).to_equal("adapter")
+        expect(tags_a_bool(b["#lifted"])).to_equal(true)
+
+    it "stays the function itself when its parameter is typed":
+        val b = own_bodies("pub fn k(value: bool) -> i64:\n    if value:\n        return 1\n    2\n\n" + AP + "pub fn lc() -> i64:\n    ap(k)\n")
+        expect(b["#mir_errors"]).to_equal("")
+        expect(passes(b["lc"])).to_equal("k")
+        expect(b["#lifted_count"]).to_equal("0")
+
+    it "stays the function itself in a slot that takes the tagged word":
+        val b = own_bodies(UNTYPED_K + "pub fn ap(f: fn(any) -> i64) -> i64:\n    f(true)\n\npub fn lc() -> i64:\n    ap(k)\n")
+        expect(passes(b["lc"])).to_equal("k")
+        expect(b["#lifted_count"]).to_equal("0")
+
+    it "is an adapter when its result is any and the slot's result is a number":
+        val typed = own_bodies("pub fn k(value: bool) -> any:\n    7\n\n" + AP + "pub fn lc() -> i64:\n    ap(k)\n")
+        expect(typed["#mir_errors"]).to_equal("")
+        expect(passes(typed["lc"])).to_equal("adapter")
+        val untyped = own_bodies("pub fn k(value) -> any:\n    7\n\n" + AP + "pub fn lc() -> i64:\n    ap(k)\n")
+        expect(untyped["#mir_errors"]).to_equal("")
+        expect(passes(untyped["lc"])).to_equal("adapter")
+        expect(tags_a_bool(untyped["#lifted"])).to_equal(true)
+
+    # A text slot is not exempt: a loop, index, keys() or split() text is a raw
+    # char* and only the adapter tags it (compiled:
+    # test/01_unit/compiler/mir/typed_fn_value_text_slot_native_spec.spl).
+    it "is an adapter in a text, array or optional slot too":
+        for slot in ["text", "[i64]", "i64?"]:
+            val b = own_bodies("pub fn k(value) -> i64:\n    7\n\npub fn ap(f: fn(" + slot + ") -> i64, x: " + slot + ") -> i64:\n    f(x)\n\npub fn lc(x: " + slot + ") -> i64:\n    ap(k, x)\n")
+            expect(slot + " " + passes(b["lc"]) + " " + b["#lifted_count"] + " " + b["#mir_errors"]).to_equal(slot + " adapter 1 ")
+
+    # Only a number or bool result is decoded by the adapter; with any other
+    # slot result the function is handed over as before, untyped parameter or not.
+    it "stays the function itself when its result is any and the slot's result is not a number or bool":
+        for result in ["text", "char", "i64?", "[i64]"]:
+            for param in ["value: bool", "value"]:
+                val b = own_bodies("pub fn k(" + param + ") -> any:\n    7\n\npub fn ap(f: fn(bool) -> " + result + ") -> " + result + ":\n    f(true)\n\npub fn lc() -> " + result + ":\n    ap(k)\n")
+                expect(result + " " + param + " " + passes(b["lc"]) + " " + b["#lifted_count"]).to_equal(result + " " + param + " k 0")
+
+    it "decodes an any result in the adapter without a stop":
+        val b = own_bodies("pub fn k(value: bool) -> any:\n    7\n\n" + AP + "pub fn lc() -> i64:\n    ap(k)\n")
+        expect(b["#lifted"].contains("list element is not")).to_equal(false)
+
+describe "a value that is not the name of a function":
+    # Taken by name for the module function, the lambda is wrapped in a
+    # capturing adapter that calls the module function instead (compiled:
+    # test/fixtures/smf_image/programs/fnval.spl exits 6, not 7).
+    it "is passed as it is when it is a local lambda with the name of a module function":
+        val b = own_bodies(UNTYPED_K + "pub fn on_false(f: fn(bool) -> i64) -> i64:\n    f(false)\n\npub fn lc() -> i64:\n    val k = \\x: if x: 10 else: 30\n    on_false(k)\n")
+        expect(b["#mir_errors"]).to_equal("")
+        expect((b["lc"] + b["#lifted"]).contains("rt_closure_new")).to_equal(false)
+
+    it "is passed on as it is from a parameter, a field or a module value of type fn(any)":
+        val kt = "pub fn kt(b: bool) -> i64:\n    7\n\n"
+        val param = own_bodies(kt + AP + "pub fn mid(f: fn(any) -> i64) -> i64:\n    ap(f)\n\npub fn lc() -> i64:\n    mid(kt)\n")
+        expect(param["#lifted_count"] + param["#mir_errors"]).to_equal("0")
+        val field = own_bodies(kt + AP + "struct S:\n    f: fn(any) -> i64\n\npub fn lc() -> i64:\n    val s = S(f: kt)\n    val q = s.f\n    ap(q)\n")
+        expect(field["#lifted_count"] + field["#mir_errors"]).to_equal("0")
+        val module_value = own_bodies(kt + "val H: fn(any) -> i64 = kt\n\n" + AP + "pub fn lc() -> i64:\n    ap(H)\n")
+        expect(module_value["#lifted_count"] + module_value["#mir_errors"]).to_equal("0")

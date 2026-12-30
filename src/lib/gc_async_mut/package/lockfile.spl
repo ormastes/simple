@@ -1,7 +1,9 @@
 # Lockfile Parser and Generator
 # Handles simple.lock file operations
 
-use std.io.{file_read, time_now_unix_micros, timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
+use std.common.format.{format_zero_pad}
+use std.io_runtime.{file_read_result}
+use std.io.{time_now_unix_micros, timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
 use std.package_sffi.{path_exists}
 use package.types
 use package.semver
@@ -13,13 +15,12 @@ use std.db_atomic.{atomic_write, DbConfig}
 
 fn parse_lockfile_file(path: text) -> Result<Lockfile, text>:
     """Parse a lockfile from disk"""
-    if not path_exists(path):
+    if not (path_exists(path) ?? false):
         return Err("Lockfile not found: {path}")
 
-    val content = file_read(path)
-    match content:
-        case Ok(text):
-            parse_lockfile_string(text)
+    match file_read_result(path):
+        case Ok(content):
+            parse_lockfile_string(content)
         case Err(_):
             Err("Failed to read lockfile: {path}")
 
@@ -38,11 +39,15 @@ fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
 
         if line.starts_with("lockfile_version:"):
             val v = line.substring("lockfile_version:".len()).trim()
+            if not _lockfile_is_safe_version_int(v):
+                return Err("Invalid lockfile version: {v}")
             version = v.to_int() ?? 1
             continue
 
         if line.starts_with("generated:"):
             generated = line.substring("generated:".len()).trim()
+            if _lockfile_has_ctl(generated):
+                return Err("Invalid control characters in lockfile generated field")
             continue
 
         if line.starts_with("packages |"):
@@ -81,6 +86,8 @@ fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
                 dependencies = parse_deps_cell(value)
             i = i + 1
 
+        if _lockfile_has_ctl(name) or _lockfile_has_ctl(source) or _lockfile_has_ctl(checksum):
+            return Err("Invalid control characters in lockfile entry '{name}'")
         val (ok, ver_opt, err) = parse_version(version_str)
         if not ok:
             return Err("Invalid version for '{name}': {err}")
@@ -89,6 +96,8 @@ fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
                 value
             nil:
                 return Err("Invalid version for '{name}': missing parsed version")
+        if packages.len() >= 100000:
+            return Err("Lockfile exceeds maximum supported package count (100000)")
         packages.push(LockedPackage(
             name: name,
             version: version,
@@ -198,6 +207,23 @@ fn dependency_source_to_string(source: DependencySource) -> text:
 # Lockfile Serialization
 # ============================================================================
 
+fn _lockfile_has_ctl(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _lockfile_sanitize_field(s: text) -> text:
+    s.replace("\0", "").replace("\r", "").replace("\n", "")
+
+fn _lockfile_is_safe_version_int(s: text) -> bool:
+    if s == "" or s.len() > 18:
+        return false
+    for ch in s:
+        if ch < "0" or ch > "9":
+            return false
+    true
+
+fn _is_hex_char(ch: text) -> bool:
+    (ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f") or (ch >= "A" and ch <= "F")
+
 fn lockfile_to_string(lockfile: Lockfile) -> text:
     """Serialize lockfile to SDN format"""
     var parts = [
@@ -205,14 +231,17 @@ fn lockfile_to_string(lockfile: Lockfile) -> text:
         "# Do not edit manually",
         "",
         "lockfile_version: {lockfile.version}",
-        "generated: {lockfile.generated}",
+        "generated: {_lockfile_sanitize_field(lockfile.generated)}",
         "",
         "packages |name, version, source, checksum, deps|"
     ]
 
     for pkg in lockfile.packages:
-        val deps_str = format_dependencies_array(pkg.dependencies)
-        parts.push("  {pkg.name}, {pkg.version.to_string()}, {pkg.source}, {pkg.checksum}, {deps_str}")
+        var clean_deps: [text] = []
+        for dep in pkg.dependencies:
+            clean_deps.push(_lockfile_sanitize_field(dep))
+        val deps_str = format_dependencies_array(clean_deps)
+        parts.push("  {_lockfile_sanitize_field(pkg.name)}, {pkg.version.to_string()}, {_lockfile_sanitize_field(pkg.source)}, {_lockfile_sanitize_field(pkg.checksum)}, {deps_str}")
 
     parts.join("\n") + "\n"
 
@@ -247,28 +276,35 @@ fn validate_lockfile(lockfile: Lockfile) -> bool:
         - All dependency references exist
         - No circular dependencies
     """
-    # Check all packages have checksums
+    var known: Dict<text, bool> = {}
+    # Check all packages have checksums and index names for O(N + E) validation
     for pkg in lockfile.packages:
         if not validate_checksum(pkg.checksum):
             return false
+        known[pkg.name] = true
 
     # Check all dependency references exist
     for pkg in lockfile.packages:
         for dep_ref in pkg.dependencies:
             val dep_name = extract_package_name_from_ref(dep_ref)
-            if not lockfile.has_package(dep_name):
+            if not known.has(dep_name):
                 return false
 
     true
 
 fn validate_checksum(checksum: text) -> bool:
-    """Validate checksum format (must be sha256:hex)"""
+    """Validate checksum format (must be sha256:64-hex-chars)"""
     if not checksum.starts_with("sha256:"):
         return false
 
-    # Check length (sha256: + 64 hex chars = 71)
-    if checksum.len() < 71:
+    # Exact length: "sha256:" (7) + 64 hex chars = 71
+    if checksum.byte_len() != 71:
         return false
+
+    val hex_part = checksum.substring(7)
+    for ch in hex_part:
+        if not _is_hex_char(ch):
+            return false
 
     true
 
@@ -313,7 +349,7 @@ fn format_iso8601_from_micros(micros: i64) -> text:
     val second = timestamp_second(micros) as i64
 
     # Format with zero padding
-    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    "{format_zero_pad(str(year), 4)}-{format_zero_pad(str(month), 2)}-{format_zero_pad(str(day), 2)}T{format_zero_pad(str(hour), 2)}:{format_zero_pad(str(minute), 2)}:{format_zero_pad(str(second), 2)}Z"
 
 # ============================================================================
 # Lockfile Comparison (for updates)

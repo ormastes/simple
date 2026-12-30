@@ -64,15 +64,31 @@ fn _limits_to_memory_map(limits: JitMemoryLimits) -> MemoryMap:
     )
 
 fn validate_binary(binary: JitBinary, limits: JitMemoryLimits) -> Result<text, text>:
-    """Step 1: Validate binary fits in target memory.
+    """Step 1: Validate binary bounds, byte range, and target memory fit.
 
     Remote targets fail early and clearly if the binary is too large.
-    Local targets with allow_expand skip this check.
+    Local targets with allow_expand skip the capacity check.
     """
+    val size = binary.size()
+    if binary.entry_offset < 0 or (size > 0 and binary.entry_offset >= size):
+        return Err("invalid entry offset {binary.entry_offset} for binary size {size}")
+    if binary.stack_bytes < 0:
+        return Err("invalid negative stack_bytes: {binary.stack_bytes}")
+    var i = 0
+    while i < size:
+        val b = binary.bytes[i]
+        if b < 0 or b > 255:
+            return Err("invalid byte value {b} at offset {i}")
+        i = i + 1
     if limits.allow_expand:
         return Ok("ok")
-    if binary.size() > limits.code_capacity:
-        return Err("binary '{binary.name}' is {binary.size()} bytes but target code region is {limits.code_capacity} bytes")
+    if limits.code_capacity < 0:
+        return Err("invalid negative code capacity: {limits.code_capacity}")
+    val halt_size = if binary.arch == Architecture.Arm32: 2 else: 4
+    if size > limits.code_capacity - halt_size:
+        return Err("binary '{binary.name}' is {size} bytes (+{halt_size}B halt) but target code region is {limits.code_capacity} bytes")
+    if limits.data_capacity >= 0 and binary.stack_bytes > limits.data_capacity:
+        return Err("stack requirement {binary.stack_bytes} bytes exceeds data capacity {limits.data_capacity} bytes")
     Ok("ok")
 
 fn plan_layout(binary: JitBinary, limits: JitMemoryLimits) -> Result<JitLayoutPlan, text>:
@@ -135,6 +151,9 @@ fn jit_run(backend: JitBackendOps, binary: JitBinary, config: JitRunnerConfig) -
     """
     val limits = backend.limits
     val arch = backend.arch
+
+    if config.timeout_ms <= 0:
+        return JitExecResult.failure("invalid timeout_ms: {config.timeout_ms}")
 
     # Step 1: Validate
     val validate_result = validate_binary(binary, limits)
@@ -244,6 +263,9 @@ fn jit_run_disconnected(backend: DisconnectedBackendOps, binary: JitBinary, conf
     Used for testing error handling in the orchestration layer.
     """
     val limits = backend.limits
+
+    if config.timeout_ms <= 0:
+        return JitExecResult.failure("invalid timeout_ms: {config.timeout_ms}")
 
     # Step 1: Validate
     val validate_result = validate_binary(binary, limits)

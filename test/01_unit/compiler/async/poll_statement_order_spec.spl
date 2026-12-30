@@ -1,0 +1,49 @@
+"""
+# Statements keep their order around an await
+
+The state machine of an async function runs the statements before its first
+await in the first state and those behind its last await in the last one.
+"""
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.*
+
+# The names called by the statements of a block, arm by arm.
+fn calls(b: Block) -> text:
+    var out: [text] = []
+    for s in b.stmts:
+        match s.kind:
+            case Expr(e): out.push(call_name(e))
+            case Val(_, _, e): out.push(call_name(e))
+            case _: ()
+    out.filter(\name: name != "").join(" ")
+
+fn call_name(e: Expr) -> text:
+    match e.kind:
+        case Await(_): "await"
+        case Call(callee, _):
+            match callee.kind:
+                case Ident(name): name
+                case _: ""
+        case MatchCase(_, arms):
+            var out: [text] = []
+            for a in arms: out.push("(" + calls(a.body) + ")")
+            out.join("")
+        case _: ""
+
+fn poll_of(body: text) -> text:
+    val source = "async fn steps() -> i64:\n" + body
+    val module = parse_full_frontend(source, "s.spl", "s.spl", Logger(level: 0))
+    calls(module.functions["poll_steps"].body)
+
+describe "statements around an await":
+    it "run before the first and behind the last":
+        expect(poll_of("    first()\n    second()\n    await one()\n    third()\n    fourth()\n")).to_equal("(first second one)((third fourth)())")
+
+    it "keep their side when they share a line with the await":
+        expect(poll_of("    first(); await one(); third()\n")).to_equal("(first one)((third)())")
+
+    it "keep their side with two awaits":
+        expect(poll_of("    first()\n    val a = await one()\n    val b = await two()\n    third()\n")).to_equal("(first one)((two)())((third)())")

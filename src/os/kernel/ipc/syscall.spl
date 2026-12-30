@@ -1,15 +1,21 @@
 #![allow(REQC004)]
 # Syscall dispatcher hub; handler implementations live in syscall_* modules.
 
+use os.kernel.loader.spawn_recipes.{SPAWN_RECIPE_NONE}
 use os.kernel.types.syscall_types.{SyscallId, SyscallArgs, SyscallResult, SyscallTrapDisposition, SyscallDispatchResult, syscall_dispatch_with, SignalKind, TaskInfoBuf, DeviceInfoBuf, KLogEntry, MemInfoBuf, SysInfoKind}
 use os.kernel.types.task_types.{TaskId, TaskState, TaskPriority, SchedulerPolicy}
-use os.kernel.types.capability_types.{CapabilityKind}
+use os.kernel.types.capability_types.{
+    CapabilityKind, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_ADMIN, CAP_RIGHT_MAP,
+    CAP_RIGHT_DATASET_BUILD, CAP_RIGHT_QUEUE_SUBMIT, CAP_RIGHT_QUEUE_RECV
+}
+use os.kernel.ipc.process_queue.{PROCESS_QUEUE_NO_HANDLE}
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.log.klog.{KernelLog}
 use os.kernel.hal.arch_context.{Architecture}
 use os.drivers.pci.pci.{pci_read_vendor, pci_read_device_id, pci_read_class, pci_read_header_type, pci_read_irq, pci_read_bar}
-use os.kernel.fd_table.{fd_activate_task}
+use os.kernel.ipc.syscall_admit.{syscall_admit}
+use os.kernel.device.pci_bar_live_resolver.{probe_pci_bar_window}
 
 use os.kernel.ipc.syscall_shared.{
     MAX_BINARY_PATH_LEN, MAX_EXEC_ARG_COUNT, MAX_EXEC_ENV_COUNT,
@@ -31,6 +37,8 @@ export use os.kernel.ipc.syscall_shared.{
     _next_mmap_addr, USER_BRK_BASE, USER_BRK_LIMIT, _current_brk,
     _u64_to_priority, _u64_to_scheduler_policy, _scheduler_policy_to_u64
 }
+
+use os.kernel.errno.{EACCES}
 
 # Pull in all syscall sub-modules so their handler fns are in scope.
 use os.kernel.ipc.syscall_ipc
@@ -54,8 +62,8 @@ export use os.kernel.ipc.syscall_ipc.{IpcSyscallState, _handle_ipc_send, _handle
 export use os.kernel.ipc.syscall_ipc.{_handle_ipc_send_owned_v1_state, _handle_ipc_recv_owned_v1_state}
 export use os.kernel.ipc.syscall_security_debug.{_handle_pledge, _handle_unveil, _handle_cap_grant, _handle_cap_revoke, _handle_debug_write}
 export use os.kernel.ipc.syscall_process.{_handle_exit, _handle_exit_state, _handle_yield, _handle_yield_state, _handle_spawn, _handle_spawn_state, _handle_wait, _handle_wait_state, _handle_fork, _handle_fork_state, _handle_exec, _handle_exec_state, _handle_waitpid, _handle_waitpid_state, _handle_pipe, _handle_dup2, _handle_dup, _handle_dlopen, _handle_dlsym, _handle_dlclose, _handle_poll, _handle_fcntl, _handle_getpid, _handle_spawn_binary, _handle_spawn_binary_state, dispatch_spawn_binary_direct, dispatch_spawn_binary_direct_state, SpawnBinaryDirectState}
-export use os.kernel.ipc.syscall_proc_ext.{_handle_list_tasks, _handle_get_task_info, _handle_signal, _handle_set_priority, _handle_schedule, _handle_schedctl, _handle_get_parent_pid, _handle_mount, _handle_unmount}
-export use os.kernel.ipc.syscall_device.{_handle_dev_enumerate, _handle_dev_get_info, _handle_device_grant, _handle_map_bar, _handle_alloc_dma, _handle_free_dma, _handle_sync_dma_for_device, _handle_sync_dma_for_cpu, _dma_release_task_allocs}
+export use os.kernel.ipc.syscall_proc_ext.{_handle_list_tasks, _handle_get_task_info, task_started_by, signal_allowed, signal_refusal, _handle_signal, _handle_set_priority, _handle_schedule, _handle_schedctl, _handle_get_parent_pid, _handle_mount, _handle_unmount}
+export use os.kernel.ipc.syscall_device.{_handle_dev_enumerate, _handle_dev_get_info, _handle_device_grant, _handle_map_bar, capability_set_assigned_device_grant_bdf, _handle_alloc_dma, _handle_free_dma, _handle_sync_dma_for_device, _handle_sync_dma_for_cpu, _dma_lose_task_allocs}
 use os.kernel.ipc.syscall_device_bar.{_handle_map_device_bar, _handle_unmap_device_bar}
 use os.kernel.types.device_mem_types.{pci_bdf_bus, pci_bdf_device, pci_bdf_function}
 export use os.kernel.ipc.syscall_log_time_sysinfo.{_handle_log_write, _handle_log_read, _handle_clock_get_time, _handle_sleep, _handle_sysinfo, _handle_get_hostname, _handle_set_hostname}
@@ -71,17 +79,23 @@ export use os.kernel.ipc.syscall_spm.{_handle_privctl, _handle_mem_grant, _handl
 # Shared constants, arch boundaries, and state live in os.kernel.ipc.syscall_shared
 # (re-exported above) so handler sub-modules avoid circular imports.
 
-# Capability checks here are spec-only on x86_64. Live ring-3 calls go from
+# The dispatchers of this file are spec-only on x86_64. Live ring-3 calls go from
 # syscall_entry.s through rt_syscall_dispatch to spl_handle_* shims, then to
 # _handle_* leaves. The exported x86_dispatch_installed_syscall_abi has no
-# production caller. Live shims must enforce their own authority checks.
+# production caller. Live shims must enforce their own authority checks. They share
+# signal_allowed (7), _device_call_allowed (80 to 87), _map_bar_authorized (83) and
+# _device_bar_map_allowed (88) with the dispatchers: these are live.
+#
+# Which calls a program may make is decided by syscall_admit (syscall_admit.spl),
+# for this dispatcher and for the C dispatchers. Handlers check what depends on
+# an argument.
 
 fn _cap_check(ipc: IpcManager, task: TaskId, kind: CapabilityKind) -> bool:
     """Check if a task holds a capability of the required kind.
 
-    NOT-YET-WIRED in production — see the module-comment block above this
-    function for why, and the two tracking docs it cites. Do not read a
-    passing `_cap_check` in a spec as evidence this boundary is live.
+    Live on x86_64 only through the functions that the shims share, named above.
+    Do not read a passing check of another call in a spec as evidence that its
+    boundary is live there.
     """
     var ipc_mgr = ipc
     ipc_mgr.cap_check(task, kind)
@@ -99,6 +113,93 @@ pub fn _device_bar_map_allowed(ipc: IpcManager, caller: TaskId, bdf: u64, bar: u
         return false
     _cap_check(ipc, caller, CapabilityKind.DeviceBarMap(bdf_bus: pci_bdf_bus(bdf), bdf_device: pci_bdf_device(bdf), bdf_func: pci_bdf_function(bdf), bar_index: bar.to_u8()))
 
+# DeviceGrant (82) with this number asks for the device that the kernel assigned.
+val DEVICE_GRANT_ASSIGNED: u64 = 0xFFFFFFFFFFFFFFFEu64
+
+pub fn _device_grant_args(ipc: IpcManager, caller: TaskId, args: SyscallArgs) -> SyscallArgs:
+    """DeviceGrant (82) with "my device" replaced by the device itself.
+
+    Without exactly one assigned device the number stays, and
+    _device_call_allowed refuses it: it is no device.
+    """
+    if args.arg0 != DEVICE_GRANT_ASSIGNED:
+        return args
+    if val held = ipc.capabilities_for_task(caller):
+        if val bdf = capability_set_assigned_device_grant_bdf(held, caller):
+            return SyscallArgs(id: args.id, arg0: bdf, arg1: args.arg1, arg2: args.arg2,
+                arg3: args.arg3, arg4: args.arg4, arg5: args.arg5)
+    args
+
+@allow(primitive_api)  # raw syscall ABI registers: arg0 = physical address, arg1 = length, arg2 = address hint
+pub fn _device_call_allowed(ipc: IpcManager, caller: TaskId, args: SyscallArgs) -> bool:
+    """The right that calls 80-82 and 84-87 need; 83 is decided by _map_bar_authorized.
+
+    Shared by syscall_dispatch and the x86_64 C-ABI shims, which programs reach
+    directly: a check in only one of them protects nothing.
+    """
+    val id = args.id
+    if id == 80 or id == 81:
+        return _cap_check(ipc, caller, CapabilityKind.DeviceEnumerate(class_code: 0, subclass: 0))
+    if id == 82:
+        val grant_bdf = args.arg0
+        if grant_bdf > 0xFFFFFFu64:
+            return false
+        val grant_bus = ((grant_bdf >> 16) & 0xFF).to_u8()
+        val grant_dev = ((grant_bdf >> 8) & 0xFF).to_u8()
+        val grant_func = (grant_bdf & 0xFF).to_u8()
+        return _cap_check(ipc, caller, CapabilityKind.DeviceGrant(bdf_bus: grant_bus, bdf_device: grant_dev, bdf_func: grant_func))
+    var dma_bdf: u64 = 0
+    var dma_bytes: u64 = 0
+    if id == 84:
+        dma_bdf = args.arg2
+        dma_bytes = args.arg0
+    elif id == 85:
+        dma_bdf = args.arg2
+        dma_bytes = args.arg1
+    elif id == 86 or id == 87:
+        dma_bdf = args.arg1
+        dma_bytes = 0
+    else:
+        return false
+    _cap_check(ipc, caller, CapabilityKind.DeviceDma(bdf_bus: pci_bdf_bus(dma_bdf), bdf_device: pci_bdf_device(dma_bdf), bdf_func: pci_bdf_function(dma_bdf), max_bytes: dma_bytes))
+
+pub fn _map_bar_authorized(args: SyscallArgs, ipc: IpcManager, caller: TaskId) -> SyscallResult:
+    """MapBar (83) for a user task: a MapDeviceBar (88) named by address.
+
+    The caller passes physical coordinates, so the kernel looks for the BAR
+    itself: only apertures the task holds an exact DeviceBarMap for are
+    probed, and the range must lie inside one of them. The mapping, its
+    ownership record and the cleanup at exit are those of 88.
+    """
+    if args.arg1 == 0u64:
+        return SyscallResult(value: -22)
+    if val held = ipc.capabilities_for_task(caller):
+        for cap in held.caps:
+            match cap.kind:
+                case CapabilityKind.DeviceBarMap(bus, device, func, bar):
+                    val bdf = (bus.to_u64() << 16) | (device.to_u64() << 8) | func.to_u64()
+                    if _device_bar_map_allowed(ipc, caller, bdf, bar.to_u64()):
+                        val aperture = probe_pci_bar_window(bdf, bar, 0u64, args.arg1)
+                        if aperture.ok and args.arg0 >= aperture.physical_base:
+                            val offset = args.arg0 - aperture.physical_base
+                            val mapped = _handle_map_device_bar(SyscallArgs(
+                                id: 88u64, arg0: bdf, arg1: bar.to_u64(), arg2: offset,
+                                arg3: args.arg1, arg4: args.arg2, arg5: 0u64), caller)
+                            # -22: the range leaves this BAR; another may hold it.
+                            if mapped.value != -22:
+                                return mapped
+                case _: ()
+    SyscallResult(value: SYSCALL_EPERM)
+
+fn _own_new_object(ipc: IpcManager, caller: TaskId, is_queue: bool, made: SyscallResult) -> SyscallResult:
+    """The program that created a data set or queue may use, close and share it."""
+    if made.value >= 0:
+        val rights = if is_queue: CAP_RIGHT_QUEUE_SUBMIT | CAP_RIGHT_QUEUE_RECV | CAP_RIGHT_ADMIN else: CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_MAP | CAP_RIGHT_ADMIN
+        val handle = made.value as u64
+        val kind = if is_queue: CapabilityKind.ProcessQueue(queue_id: handle, generation: 0, rights: rights) else: CapabilityKind.SharedDataset(object_id: handle, generation: 0, rights: rights)
+        ipc.cap_manager.add_own_object(caller, kind)
+    made
+
 fn _cap_check_file(ipc: IpcManager, task: TaskId, path: text, perm: text) -> bool:
     """Check file access capability including unveil path restrictions."""
     var ipc_mgr = ipc
@@ -110,23 +211,6 @@ fn _cap_check_file(ipc: IpcManager, task: TaskId, path: text, perm: text) -> boo
 # Syscall Handler
 # ============================================================================
 
-fn _syscall_filter_allows(scheduler: Scheduler, caller: TaskId, syscall_id: u64) -> bool:
-    """Enforce sched_syscall_allowed when the task has a bound non-empty filter.
-
-    Exit (0) is always permitted so a confined task can terminate cleanly.
-    Uncontained tasks without a bound non-empty syscall_filter pass through.
-    """
-    if syscall_id == 0u64:
-        return true
-    val task_opt = scheduler.get_task(caller)
-    if task_opt.is_none():
-        return true
-    val task = task_opt.unwrap()
-    val sec = task.security
-    if not sec.policy_bound or not sec.syscall_filter_bound or sec.syscall_filter.len() == 0:
-        return true
-    scheduler.syscall_allowed(caller, syscall_id)
-
 fn _syscall_task_is_blocked(scheduler: Scheduler, id: TaskId) -> bool:
     val tcb = scheduler.get_task(id)
     if tcb == nil:
@@ -135,6 +219,18 @@ fn _syscall_task_is_blocked(scheduler: Scheduler, id: TaskId) -> bool:
     match task.state:
         case TaskState.Blocked(reason): true
         _: false
+
+# @allow(primitive_api) a yes or no answer
+pub fn task_has_ended(scheduler: Scheduler, id: TaskId) -> bool:
+    """A task that kills itself runs on until it gives the processor back. Its
+    devices are released by then: it must not get new ones (calls 80 to 88)."""
+    val task = scheduler.get_task(id)
+    if task.is_none():
+        return false
+    match task.unwrap().state:
+        case TaskState.Zombie: true
+        case TaskState.PreparingExit: true
+        case _: false
 
 fn syscall_dispatch(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klog: KernelLog) -> SyscallDispatchResult:
     """Disposition-aware syscall dispatcher for architecture trap entry."""
@@ -158,9 +254,9 @@ fn syscall_handler_ipc_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcMa
     """
     var sched_for_cap = scheduler
     val caller = sched_for_cap.get_current()
-    fd_activate_task(caller.id)
-    if not _syscall_filter_allows(sched_for_cap, caller, args.id):
-        return IpcSyscallState(result: SyscallResult(value: SYSCALL_EPERM), scheduler: scheduler, ipc: ipc)
+    val refused = syscall_admit(args, caller, scheduler, ipc)
+    if refused != 0:
+        return IpcSyscallState(result: SyscallResult(value: refused), scheduler: scheduler, ipc: ipc)
 
     match args.id:
         case 0:     # Exit (always allowed) — mutates ipc (cap revoke), keeps 3-field state
@@ -169,17 +265,13 @@ fn syscall_handler_ipc_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcMa
             val st = _handle_yield_state(scheduler)
             IpcSyscallState(result: st.result, scheduler: st.scheduler, ipc: ipc)
         case 2:     # Spawn
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessSpawn):
-                return IpcSyscallState(result: SyscallResult(value: SYSCALL_EPERM), scheduler: scheduler, ipc: ipc)
             val st = _handle_spawn_state(args, scheduler)
             IpcSyscallState(result: st.result, scheduler: st.scheduler, ipc: ipc)
         case 3:     # Wait (always allowed — waiting for own children)
             val st = _handle_wait_state(args, scheduler)
             IpcSyscallState(result: st.result, scheduler: st.scheduler, ipc: ipc)
         case 13:    # SpawnBinary
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessSpawn):
-                return IpcSyscallState(result: SyscallResult(value: SYSCALL_EPERM), scheduler: scheduler, ipc: ipc)
-            val st = _handle_spawn_binary_state(args, scheduler, klog)
+            val st = _handle_spawn_binary_state(args, scheduler, klog, SPAWN_RECIPE_NONE)
             IpcSyscallState(result: st.result, scheduler: st.scheduler, ipc: ipc)
         case 18:    # IpcDestroyPort
             # Closing a caller-owned endpoint is self-revocation, not service
@@ -188,12 +280,8 @@ fn syscall_handler_ipc_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcMa
             # remain usable by an anonymous reply-port owner without IpcListen.
             _handle_ipc_destroy_port_state(args, scheduler, ipc)
         case 20:
-            if not _cap_check(ipc, caller, CapabilityKind.IpcConnect(port_name: "")):
-                return IpcSyscallState(result: SyscallResult(value: SYSCALL_EPERM), scheduler: scheduler, ipc: ipc)
             _handle_ipc_send_state(args, scheduler, ipc)
         case 21:
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return IpcSyscallState(result: SyscallResult(value: SYSCALL_EPERM), scheduler: scheduler, ipc: ipc)
             _handle_ipc_recv_state(args, scheduler, ipc)
         case 22:
             # The leaf admits anonymous reply ports and checks named IpcListen.
@@ -202,13 +290,9 @@ fn syscall_handler_ipc_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcMa
             # The leaf checks the exact requested IpcConnect name.
             _handle_ipc_connect_state(args, scheduler, ipc)
         case 57:    # Fork
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessSpawn):
-                return IpcSyscallState(result: SyscallResult(value: SYSCALL_EPERM), scheduler: scheduler, ipc: ipc)
             val st = _handle_fork_state(args, scheduler)
             IpcSyscallState(result: st.result, scheduler: st.scheduler, ipc: ipc)
         case 59:    # Exec
-            if not _cap_check(ipc, caller, CapabilityKind.FileExec(path_prefix: "")):
-                return IpcSyscallState(result: SyscallResult(value: SYSCALL_EPERM), scheduler: scheduler, ipc: ipc)
             val st = _handle_exec_state(args, scheduler)
             IpcSyscallState(result: st.result, scheduler: st.scheduler, ipc: ipc)
         case 61:    # WaitPid (always allowed — own child state)
@@ -238,9 +322,6 @@ fn _syscall_net_portable(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManage
     val precheck = portable_net_args_precheck_v1(args)
     if precheck < 0:
         return SyscallResult(value: precheck)
-    val caller = scheduler.get_current()
-    if not net_isolation_allows(scheduler, caller):
-        return SyscallResult(value: -13)
     if not portable_net_capability_allowed_v1(args, scheduler, ipc):
         return SyscallResult(value: SYSCALL_EPERM)
     portable_net_dispatch_v1(args)
@@ -249,8 +330,11 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
     """Main syscall dispatcher. Called from the SYSCALL entry stub."""
     var sched_for_cap = scheduler
     val caller = sched_for_cap.get_current()
-    fd_activate_task(caller.id)
-    if not _syscall_filter_allows(sched_for_cap, caller, args.id):
+    val refused = syscall_admit(args, caller, scheduler, ipc)
+    if refused != 0:
+        return SyscallResult(value: refused)
+
+    if args.id >= 80 and args.id <= 88 and task_has_ended(sched_for_cap, caller):
         return SyscallResult(value: SYSCALL_EPERM)
 
     match args.id:
@@ -260,42 +344,26 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
         case 1:     # Yield (always allowed)
             _handle_yield(scheduler)
         case 2:     # Spawn
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessSpawn):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_spawn(args, scheduler)
         case 3:     # Wait (always allowed — waiting for own children)
             _handle_wait(args, scheduler)
         case 4:     # GetPid (always allowed)
             _handle_getpid(scheduler)
         case 13:    # SpawnBinary
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessSpawn):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_spawn_binary(args, scheduler, klog)
         case 14:    # EnterUserBlocking — handled fast-path in interrupt.spl; fallback here
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessSpawn):
-                return SyscallResult(value: SYSCALL_EPERM)
             SyscallResult(value: -38)
         case 15:    # Brk
-            if not _cap_check(ipc, caller, CapabilityKind.VmMap):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_brk_with_quota(args, scheduler)
         case 16:    # SystemReboot
-            if not _cap_check(ipc, caller, CapabilityKind.SystemReboot):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_system_reboot(args)
 
         # -- Memory ----------------------------------------------------------
         case 10:    # Mmap
-            if not _cap_check(ipc, caller, CapabilityKind.Mmio(base: 0, size: 0)):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_memory_map(args, scheduler)
         case 11:    # Munmap
-            if not _cap_check(ipc, caller, CapabilityKind.Mmio(base: 0, size: 0)):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_memory_unmap(args, scheduler)
         case 12:    # Mprotect
-            if not _cap_check(ipc, caller, CapabilityKind.Mmio(base: 0, size: 0)):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_memory_protect(args, scheduler)
 
         # -- IPC -------------------------------------------------------------
@@ -303,12 +371,8 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
             # Owner-checked self-revocation; see the state-preserving path.
             _handle_ipc_destroy_port(args, scheduler, ipc)
         case 20:    # IpcSend
-            if not _cap_check(ipc, caller, CapabilityKind.IpcConnect(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_ipc_send(args, scheduler, ipc)
         case 21:    # IpcRecv
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_ipc_recv(args, scheduler, ipc)
         case 22:    # IpcCreatePort
             # Exact named authority and anonymous admission live in the leaf.
@@ -317,96 +381,60 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
             # Exact named authority lives in the leaf.
             _handle_ipc_connect(args, scheduler, ipc)
         case 19:    # IpcPortOwner — kernel-authenticated transport owner
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_ipc_port_owner(args, ipc)
+            # A service, which has a port with a name, may ask who its clients are.
+            # Not -1 for a refusal: that says that the port is gone.
+            if not (_cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")) or ipc.task_has_named_port(caller)):
+                return SyscallResult(value: -(EACCES as i64))
+            _handle_ipc_port_owner(args, scheduler, ipc)
 
         # -- Notification (L4-style async events) ----------------------------
         case 24:    # NotificationCreate
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_notification_create(args)
         case 25:    # NotificationSignal
-            if not _cap_check(ipc, caller, CapabilityKind.IpcConnect(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_notification_signal(args, scheduler)
         case 26:    # NotificationWait
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_notification_wait(args, scheduler)
         case 27:    # NotificationPoll
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_notification_poll(args)
         case 28:    # NotificationDestroy
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_notification_destroy(args)
         case 29:    # NotificationWaitAny
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_notification_wait_any(args, scheduler)
 
         # -- File (routed to VFS via IPC) ------------------------------------
-        case 30:    # Open
-            if not _cap_check(ipc, caller, CapabilityKind.FileRead(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
+        case 30:    # Open (the handler asks for the right to this path)
             _handle_file_open(args, scheduler, ipc)
         case 31:    # Read
-            if not _cap_check(ipc, caller, CapabilityKind.FileRead(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_file_read(args, scheduler, ipc)
         case 32:    # Write
-            if not _cap_check(ipc, caller, CapabilityKind.FileWrite(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_file_write(args, scheduler, ipc)
         case 33:    # Close (always allowed — releases caller-owned fd)
             _handle_file_close(args, scheduler, ipc)
         case 34:    # Stat
-            if not _cap_check(ipc, caller, CapabilityKind.FileRead(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_file_stat(args, scheduler, ipc)
         case 35:    # Mkdir
-            if not _cap_check(ipc, caller, CapabilityKind.FileCreate(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_file_mkdir(args, scheduler, ipc)
         case 36:    # Readdir
-            if not _cap_check(ipc, caller, CapabilityKind.FileRead(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_file_readdir(args, scheduler, ipc)
         case 37:    # Mount
-            if not _cap_check(ipc, caller, CapabilityKind.SystemMount):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_mount(args, scheduler, ipc)
         case 38:    # Unmount
-            if not _cap_check(ipc, caller, CapabilityKind.SystemMount):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_unmount(args, scheduler, ipc)
         case 39:    # Unlink
-            if not _cap_check(ipc, caller, CapabilityKind.FileWrite(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_file_unlink(args, scheduler, ipc)
 
         # -- File (extended) -------------------------------------------------
-        case 44:    # Rename
-            if not _cap_check(ipc, caller, CapabilityKind.FileWrite(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
+        case 44:    # Rename (the handler asks for the right to both paths)
             _handle_file_rename(args, scheduler, ipc)
         case 45:    # Rmdir
-            if not _cap_check(ipc, caller, CapabilityKind.FileWrite(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_file_rmdir(args, scheduler, ipc)
         case 46:    # Lseek (always allowed — caller-owned fd cursor)
             _handle_lseek(args)
         case 43:    # Ftruncate
-            if not _cap_check(ipc, caller, CapabilityKind.FileWrite(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_ftruncate(args)
         case 47:    # Getcwd (always allowed — caller metadata)
             _handle_getcwd(args, scheduler)
         case 48:    # Chdir
-            if not _cap_check(ipc, caller, CapabilityKind.FileRead(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_chdir(args, scheduler)
 
         # -- Security --------------------------------------------------------
@@ -415,12 +443,8 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
         case 41:    # Unveil (always allowed — self-restriction)
             _handle_unveil(args, scheduler, ipc)
         case 42:    # CapGrant
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_cap_grant(args, scheduler, ipc)
         case 49:    # CapRevokeTransitive (E3)
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_cap_revoke(args, scheduler, ipc)
 
         # -- Process (extended) ----------------------------------------------
@@ -429,20 +453,16 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
         case 6:     # GetTaskInfo (always allowed)
             _handle_get_task_info(args, scheduler)
         case 7:     # Signal
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessSignal(target: args.arg0)):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_signal(args, scheduler)
+            if not signal_allowed(ipc, scheduler, caller, TaskId(id: args.arg0)):
+                return SyscallResult(value: signal_refusal(scheduler, TaskId(id: args.arg0)))
+            _handle_signal(args, scheduler, ipc)
         case 8:     # SetPriority
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessSignal(target: args.arg0)):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_set_priority(args, scheduler)
         case 9:     # GetParentPid (always allowed)
             _handle_get_parent_pid(scheduler)
 
         # -- Debug -----------------------------------------------------------
         case 60:    # DebugWrite — requires SystemPrivilege
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_debug_write(args)
 
         # -- Network ---------------------------------------------------------
@@ -453,8 +473,6 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
         case 71:    # NetBind
             # Copy the sockaddr once and authorize that exact endpoint:
             # portable_net_bind_args_checked_v1 instead of a port-only check.
-            if not net_isolation_allows(scheduler, caller):
-                return SyscallResult(value: -13)
             portable_net_bind_args_checked_v1(args, scheduler, ipc)
         case 72:    # NetListen
             _syscall_net_portable(args, scheduler, ipc)
@@ -467,59 +485,44 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
         case 76:    # NetRecvFrom
             _syscall_net_portable(args, scheduler, ipc)
         case 77:    # NetIfConfig
-            if not net_isolation_allows(scheduler, caller):
-                return SyscallResult(value: -13)
             if not _cap_check(ipc, caller, CapabilityKind.NetRaw):
                 return SyscallResult(value: SYSCALL_EPERM)
             _handle_net_if_config_checked(args, scheduler)
         case 78:    # FileSync
-            if not _cap_check(ipc, caller, CapabilityKind.FileWrite(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_file_sync(args, scheduler)
         case 79:    # DbfsVfsMountCapability (read-only mount-owner fact)
-            if not _cap_check(ipc, caller, CapabilityKind.FileRead(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_dbfs_vfs_mount_capability(scheduler)
 
         # -- Device ----------------------------------------------------------
         case 80:    # DevEnumerate
-            if not _cap_check(ipc, caller, CapabilityKind.DeviceEnumerate(class_code: 0, subclass: 0)):
+            if not _device_call_allowed(ipc, caller, args):
                 return SyscallResult(value: SYSCALL_EPERM)
             _handle_dev_enumerate(args)
         case 81:    # DevGetInfo
-            if not _cap_check(ipc, caller, CapabilityKind.DeviceEnumerate(class_code: 0, subclass: 0)):
+            if not _device_call_allowed(ipc, caller, args):
                 return SyscallResult(value: SYSCALL_EPERM)
             _handle_dev_get_info(args)
         case 82:    # DeviceGrant
-            val grant_bdf = args.arg0
-            val grant_bus = ((grant_bdf >> 16) & 0xFF).to_u8()
-            val grant_dev = ((grant_bdf >> 8) & 0xFF).to_u8()
-            val grant_func = (grant_bdf & 0xFF).to_u8()
-            if not _cap_check(ipc, caller, CapabilityKind.DeviceGrant(bdf_bus: grant_bus, bdf_device: grant_dev, bdf_func: grant_func)):
+            val grant_args = _device_grant_args(ipc, caller, args)
+            if not _device_call_allowed(ipc, caller, grant_args):
                 return SyscallResult(value: SYSCALL_EPERM)
-            _handle_device_grant(args, scheduler, caller)
+            _handle_device_grant(grant_args, scheduler, caller)
         case 83:    # MapBar
-            if not _cap_check(ipc, caller, CapabilityKind.DeviceBarMap(bdf_bus: 0, bdf_device: 0, bdf_func: 0, bar_index: 0)):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_map_bar(args)
+            _map_bar_authorized(args, ipc, caller)
         case 84:    # AllocDma
-            val dma_bdf = args.arg2
-            if not _cap_check(ipc, caller, CapabilityKind.DeviceDma(bdf_bus: pci_bdf_bus(dma_bdf), bdf_device: pci_bdf_device(dma_bdf), bdf_func: pci_bdf_function(dma_bdf), max_bytes: args.arg0 as u64)):
+            if not _device_call_allowed(ipc, caller, args):
                 return SyscallResult(value: SYSCALL_EPERM)
             _handle_alloc_dma(args, caller)
         case 85:    # FreeDma
-            val dma_bdf = args.arg2
-            if not _cap_check(ipc, caller, CapabilityKind.DeviceDma(bdf_bus: pci_bdf_bus(dma_bdf), bdf_device: pci_bdf_device(dma_bdf), bdf_func: pci_bdf_function(dma_bdf), max_bytes: args.arg1 as u64)):
+            if not _device_call_allowed(ipc, caller, args):
                 return SyscallResult(value: SYSCALL_EPERM)
             _handle_free_dma(args, caller)
         case 86:    # DmaSyncForDevice
-            val dma_bdf = args.arg1
-            if not _cap_check(ipc, caller, CapabilityKind.DeviceDma(bdf_bus: pci_bdf_bus(dma_bdf), bdf_device: pci_bdf_device(dma_bdf), bdf_func: pci_bdf_function(dma_bdf), max_bytes: 0)):
+            if not _device_call_allowed(ipc, caller, args):
                 return SyscallResult(value: SYSCALL_EPERM)
             _handle_sync_dma_for_device(args, caller)
         case 87:    # DmaSyncForCpu
-            val dma_bdf = args.arg1
-            if not _cap_check(ipc, caller, CapabilityKind.DeviceDma(bdf_bus: pci_bdf_bus(dma_bdf), bdf_device: pci_bdf_device(dma_bdf), bdf_func: pci_bdf_function(dma_bdf), max_bytes: 0)):
+            if not _device_call_allowed(ipc, caller, args):
                 return SyscallResult(value: SYSCALL_EPERM)
             _handle_sync_dma_for_cpu(args, caller)
         case 88:    # MapDeviceBar
@@ -532,26 +535,18 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
 
         # -- Logging ---------------------------------------------------------
         case 90:    # LogWrite
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_log_write(args, scheduler, klog)
         case 91:    # LogRead
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_log_read(args, klog)
 
         # -- System Info -----------------------------------------------------
         case 92:    # Uname (SOSIX; always allowed — public node identity)
             sosix_uname_handle_v1(args)
         case 95:    # SysInfo
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_sysinfo(args, scheduler)
         case 96:    # GetHostname (always allowed — public node identity)
             _handle_get_hostname()
         case 97:    # SetHostname
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_set_hostname(args)
 
         # -- Time ------------------------------------------------------------
@@ -562,24 +557,18 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
 
         # -- POSIX process / fd composition ---------------------------------
         case 57:    # Fork
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessSpawn):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_fork(args, scheduler)
         case 59:    # Exec
-            if not _cap_check(ipc, caller, CapabilityKind.FileExec(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_exec(args, scheduler)
         case 61:    # WaitPid (always allowed — own child state)
             _handle_waitpid(args, scheduler)
         case 62:    # Pipe (always allowed — creates caller-owned fd pair)
             _handle_pipe(args)
         case 63:    # Dup2 (always allowed — caller-owned fd table)
-            _handle_dup2(args)
+            _handle_dup2(args, scheduler)
         case 64:    # Dup (always allowed — caller-owned fd table)
             _handle_dup(args)
         case 65:    # DlOpen
-            if not _cap_check(ipc, caller, CapabilityKind.FileExec(path_prefix: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_dlopen(args)
         case 66:    # DlSym (always allowed — caller-owned library handle)
             _handle_dlsym(args)
@@ -592,70 +581,42 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
 
         # -- Privilege Control (G11) -----------------------------------------
         case 98:    # sys_privctl
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_privctl(args, scheduler)
 
         # -- Memory Grants (G12) ---------------------------------------------
         case 99:    # sys_grant
-            if not _cap_check(ipc, caller, CapabilityKind.VmMap):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_mem_grant(args, scheduler)
         case 100:   # sys_revoke
-            if not _cap_check(ipc, caller, CapabilityKind.VmMap):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_mem_revoke(args, scheduler)
         case 101:   # sys_safecopy_from
-            if not _cap_check(ipc, caller, CapabilityKind.VmMap):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_safecopy_from(args, scheduler)
         case 102:   # sys_safecopy_to
-            if not _cap_check(ipc, caller, CapabilityKind.VmMap):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_safecopy_to(args, scheduler)
 
         # -- VM mmap / munmap (Wave 1 G13) -----------------------------------
         case 103:   # sys_mmap
-            if not _cap_check(ipc, caller, CapabilityKind.VmMap):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_sys_mmap_with_quota(args, scheduler)
         case 104:   # sys_munmap
-            if not _cap_check(ipc, caller, CapabilityKind.VmMap):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_sys_munmap_with_quota(args, scheduler)
 
         # -- Scheduler policy (service agent reserved ABI) -------------------
         case 106:   # sys_schedule: cooperative reschedule point (always allowed)
             _handle_schedule(args, scheduler)
         case 107:   # sys_schedctl: set/query scheduler policy metadata
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_schedctl(args, scheduler)
 
         # -- SPM / Privilege (spm-winfs-llm-suite) ----------------------------
         case 110:   # sys_priv_check
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_spm_priv_check(args, caller.id)
         case 111:   # sys_win_register
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_spm_win_register(args)
         case 112:   # sys_approval_request
-            if not _cap_check(ipc, caller, CapabilityKind.IpcConnect(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_spm_approval_request(args)
         case 113:   # sys_spm_send
-            if not _cap_check(ipc, caller, CapabilityKind.IpcConnect(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_spm_send(args)
         case 114:   # sys_spm_listen
-            if not _cap_check(ipc, caller, CapabilityKind.IpcListen(port_name: "")):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_spm_listen(args)
         case 115:   # sys_spm_claim
-            if not _cap_check(ipc, caller, CapabilityKind.SystemPrivilege):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_spm_claim(caller.id)
 
         # -- Loader-issued current-execution startup evidence ---------------
@@ -664,53 +625,35 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
 
         # -- SOSIX immutable process sharing --------------------------------
         case 120:   # dataset_create
-            if not _cap_check(ipc, caller, CapabilityKind.SharedDataset(object_id: 0, generation: 0, rights: CAP_RIGHT_DATASET_BUILD)):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_dataset_create(args)
+            _own_new_object(ipc, caller, false, _handle_dataset_create(args))
         case 121:   # dataset_create_from_file
-            if not _cap_check(ipc, caller, CapabilityKind.SharedDataset(object_id: 0, generation: 0, rights: CAP_RIGHT_DATASET_BUILD)):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_dataset_create_from_file(args)
+            _own_new_object(ipc, caller, false, _handle_dataset_create_from_file(args))
         case 122:   # dataset_write
-            if not _cap_check(ipc, caller, CapabilityKind.SharedDataset(object_id: args.arg0, generation: 0, rights: CAP_RIGHT_WRITE)):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_dataset_write(args)
         case 123:   # dataset_seal
-            if not _cap_check(ipc, caller, CapabilityKind.SharedDataset(object_id: args.arg0, generation: 0, rights: CAP_RIGHT_ADMIN)):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_dataset_seal(args)
         case 124:   # dataset_map
-            if not _cap_check(ipc, caller, CapabilityKind.SharedDataset(object_id: args.arg0, generation: 0, rights: CAP_RIGHT_MAP)):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_dataset_map(args)
-        case 125:   # dataset_unmap
-            if not _cap_check(ipc, caller, CapabilityKind.SharedDataset(object_id: args.arg0, generation: 0, rights: CAP_RIGHT_MAP)):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_dataset_unmap(args)
+            _handle_dataset_map(args, caller.id)
+        case 125:   # dataset_unmap: a mapping that the caller has, also after the data set was closed
+            _handle_dataset_unmap(args, caller.id)
         case 126:   # dataset_close
-            if not _cap_check(ipc, caller, CapabilityKind.SharedDataset(object_id: args.arg0, generation: 0, rights: CAP_RIGHT_ADMIN)):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_dataset_close(args)
+            val closed = _handle_dataset_close(args)
+            if closed.value == 0:
+                ipc.cap_manager.forget_object(false, args.arg0)
+            closed
         case 127:   # queue_create
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessQueue(queue_id: 0, generation: 0, rights: CAP_RIGHT_ADMIN)):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_queue_create(args)
+            _own_new_object(ipc, caller, true, _handle_queue_create(args))
         case 128:   # queue_send
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessQueue(queue_id: args.arg0, generation: 0, rights: CAP_RIGHT_QUEUE_SUBMIT)):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_queue_send(args)
         case 129:   # queue_recv
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessQueue(queue_id: args.arg0, generation: 0, rights: CAP_RIGHT_QUEUE_RECV)):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_queue_recv(args)
         case 130:   # queue_poll
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessQueue(queue_id: args.arg0, generation: 0, rights: CAP_RIGHT_QUEUE_RECV)):
-                return SyscallResult(value: SYSCALL_EPERM)
             _handle_queue_poll(args)
         case 131:   # queue_close
-            if not _cap_check(ipc, caller, CapabilityKind.ProcessQueue(queue_id: args.arg0, generation: 0, rights: CAP_RIGHT_ADMIN)):
-                return SyscallResult(value: SYSCALL_EPERM)
-            _handle_queue_close(args)
+            val closed = _handle_queue_close(args)
+            if closed.value == 0 and args.arg1.to_u32() == 0u32:            # both sides: the queue is gone
+                ipc.cap_manager.forget_object(true, args.arg0)
+            closed
         case 132:   # owned copied IPC send
             _handle_ipc_send_owned_v1_state(args, scheduler, ipc).result
         case 133:   # owned copied IPC receive

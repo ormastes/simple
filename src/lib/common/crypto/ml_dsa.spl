@@ -31,6 +31,7 @@
 # =============================================================================
 
 mod std.common.crypto.ml_dsa
+use std.common.crypto.constant_time.{black_box}
 
 use std.common.crypto.ml_dsa_ntt.{ntt, intt, ntt_multiply, poly_add, poly_sub, poly_scalar_mul, modq, modq_centered, ml_dsa_q, ml_dsa_n, ml_dsa_eta_65, ml_dsa_gamma1_65, ml_dsa_gamma2_65, ml_dsa_tau_65, ml_dsa_beta_65, ml_dsa_omega_65, ml_dsa_k_65, ml_dsa_l_65, ml_dsa_eta_44, ml_dsa_gamma1_44, ml_dsa_gamma2_44, ml_dsa_tau_44, ml_dsa_beta_44, ml_dsa_omega_44, ml_dsa_k_44, ml_dsa_l_44, ml_dsa_eta_87, ml_dsa_gamma1_87, ml_dsa_gamma2_87, ml_dsa_tau_87, ml_dsa_beta_87, ml_dsa_omega_87, ml_dsa_k_87, ml_dsa_l_87, power2round_poly, decompose_poly, high_bits_poly, low_bits_poly, high_bits_poly_with, low_bits_poly_with, make_hint_poly, make_hint_poly_with, use_hint_poly, use_hint_poly_with, ml_dsa_d}
 use std.common.crypto.ml_dsa_sample.{shake128, shake256, expand_a_65, expand_s_65, expand_mask_65, expand_a_44, expand_s_44, expand_mask_44, expand_a_87, expand_s_87, expand_mask_87, expand_a_with, expand_s_with, expand_mask_with, sample_in_ball, simple_bit_pack, simple_bit_unpack, bit_pack_signed, bit_unpack_signed, pk_encode_65, pk_decode_65, pk_encode_44, pk_decode_44, pk_encode_87, pk_decode_87, pk_encode_with, pk_decode_with, pk_size_with, sk_size_with, sig_size_with, pk_size_65, sk_size_65, sig_size_65, pk_size_44, sk_size_44, sig_size_44, pk_size_87, sk_size_87, sig_size_87}
@@ -251,9 +252,30 @@ fn _z_pack_with(z: list, gamma1: i64) -> list:
 fn _z_pack(z: list) -> list:
     _z_pack_with(z, ml_dsa_gamma1_65())
 
+fn _valid_ml_dsa_shape(k: i64, l: i64, eta: i64) -> bool:
+    (k == 4 and l == 4 and eta == 2) or (k == 6 and l == 5 and eta == 4) or (k == 8 and l == 7 and eta == 2)
+
+fn _valid_ml_dsa_sig_params(k: i64, l: i64, gamma1: i64, omega: i64) -> bool:
+    (k == 4 and l == 4 and gamma1 == 131072 and omega == 80) or (k == 6 and l == 5 and gamma1 == 524288 and omega == 55) or (k == 8 and l == 7 and gamma1 == 524288 and omega == 75)
+
+fn _poly_in_abs_bound(p: list, bound: i64) -> bool:
+    if p.len() != 256:
+        return false
+    var i = 0
+    while i < 256:
+        val v = p[i]
+        if v < -bound or v > bound:
+            return false
+        i = i + 1
+    true
+
 fn _z_unpack_with(bytes: list, l: i64, gamma1: i64) -> list:
+    if l <= 0 or (gamma1 != 131072 and gamma1 != 524288):
+        return []
     val z_bits = _z_bits_for(gamma1)
     val poly_bytes = _z_poly_bytes_for(gamma1)
+    if bytes.len() != l * poly_bytes:
+        return []
     var z = []
     var i = 0
     while i < l:
@@ -261,6 +283,8 @@ fn _z_unpack_with(bytes: list, l: i64, gamma1: i64) -> list:
         # bit_unpack_signed returns coefficients in (-gamma1, gamma1]; lift
         # back into [0, q) so downstream NTT / vec arithmetic stays consistent.
         val raw = bit_unpack_signed(poly_buf, gamma1, z_bits, 256)
+        if raw.len() != 256:
+            return []
         var lifted = []
         var ri = 0
         while ri < raw.len():
@@ -299,7 +323,7 @@ fn _hint_pack(h: list) -> list:
     _hint_pack_with(h, ml_dsa_omega_65(), ml_dsa_k_65())
 
 fn _hint_unpack_with(bytes: list, omega: i64, k: i64) -> list:
-    if bytes.len() != omega + k:
+    if omega < 0 or k <= 0 or bytes.len() != omega + k:
         return []
     var h = []
     var written_prev = 0
@@ -345,7 +369,11 @@ fn sig_encode(c_tilde: list, z: list, h: list) -> list:
     sig_encode_with(c_tilde, z, h, ml_dsa_gamma1_65(), ml_dsa_omega_65(), ml_dsa_k_65())
 
 fn sig_decode_params(bytes: list, params: MlDsaParams) -> (list, list, list):
+    if not _valid_ml_dsa_sig_params(params.k, params.l, params.gamma1, params.omega):
+        return ([], [], [])
     val c_bytes = params.c_tilde_bytes
+    if c_bytes != _c_tilde_bytes_for(params.k):
+        return ([], [], [])
     val z_poly_bytes = _z_poly_bytes_for(params.gamma1)
     val expected = c_bytes + params.l * z_poly_bytes + params.omega + params.k
     if bytes.len() != expected:
@@ -355,9 +383,13 @@ fn sig_decode_params(bytes: list, params: MlDsaParams) -> (list, list, list):
     val h_bytes = _slice(bytes, c_bytes + params.l * z_poly_bytes, expected)
     val z = _z_unpack_with(z_bytes, params.l, params.gamma1)
     val h = _hint_unpack_with(h_bytes, params.omega, params.k)
+    if z.len() != params.l or h.len() != params.k:
+        return ([], [], [])
     (c_tilde, z, h)
 
 fn sig_decode_with(bytes: list, k: i64, l: i64, gamma1: i64, omega: i64) -> (list, list, list):
+    if not _valid_ml_dsa_sig_params(k, l, gamma1, omega):
+        return ([], [], [])
     val c_bytes = _c_tilde_bytes_for(k)
     val z_poly_bytes = _z_poly_bytes_for(gamma1)
     val expected = c_bytes + l * z_poly_bytes + omega + k
@@ -368,6 +400,8 @@ fn sig_decode_with(bytes: list, k: i64, l: i64, gamma1: i64, omega: i64) -> (lis
     val h_bytes = _slice(bytes, c_bytes + l * z_poly_bytes, expected)
     val z = _z_unpack_with(z_bytes, l, gamma1)
     val h = _hint_unpack_with(h_bytes, omega, k)
+    if z.len() != l or h.len() != k:
+        return ([], [], [])
     (c_tilde, z, h)
 
 fn sig_decode(bytes: list) -> (list, list, list):
@@ -406,6 +440,8 @@ fn sk_encode(rho: list, K: list, tr: list, s1: list, s2: list, t0: list) -> list
     sk_encode_with(rho, K, tr, s1, s2, t0, ml_dsa_eta_65())
 
 fn sk_decode_with(bytes: list, k: i64, l: i64, eta: i64) -> (list, list, list, list, list, list):
+    if not _valid_ml_dsa_shape(k, l, eta) or bytes.len() != sk_size_with(k, l, eta):
+        return ([], [], [], [], [], [])
     val s_bits = _s_bits_for(eta)
     val s_poly_bytes = _s_poly_bytes_for(eta)
     val rho = _slice(bytes, 0, 32)
@@ -416,21 +452,30 @@ fn sk_decode_with(bytes: list, k: i64, l: i64, eta: i64) -> (list, list, list, l
     var i = 0
     while i < l:
         val poly_buf = _slice(bytes, off, off + s_poly_bytes)
-        s1.push(bit_unpack_signed(poly_buf, eta, s_bits, 256))
+        val p = bit_unpack_signed(poly_buf, eta, s_bits, 256)
+        if not _poly_in_abs_bound(p, eta):
+            return ([], [], [], [], [], [])
+        s1.push(p)
         off = off + s_poly_bytes
         i = i + 1
     var s2 = []
     var j = 0
     while j < k:
         val poly_buf = _slice(bytes, off, off + s_poly_bytes)
-        s2.push(bit_unpack_signed(poly_buf, eta, s_bits, 256))
+        val p = bit_unpack_signed(poly_buf, eta, s_bits, 256)
+        if not _poly_in_abs_bound(p, eta):
+            return ([], [], [], [], [], [])
+        s2.push(p)
         off = off + s_poly_bytes
         j = j + 1
     var t0 = []
     var t = 0
     while t < k:
         val poly_buf = _slice(bytes, off, off + 416)
-        t0.push(bit_unpack_signed(poly_buf, 4096, 13, 256))
+        val p = bit_unpack_signed(poly_buf, 4096, 13, 256)
+        if p.len() != 256:
+            return ([], [], [], [], [], [])
+        t0.push(p)
         off = off + 416
         t = t + 1
     (rho, K, tr, s1, s2, t0)
@@ -443,6 +488,8 @@ fn sk_decode(bytes: list) -> (list, list, list, list, list, list):
 # -----------------------------------------------------------------------------
 
 fn _keygen_params(xi: list, k: i64, l: i64, eta: i64) -> (list, list):
+    if not _valid_ml_dsa_shape(k, l, eta) or xi.len() != 32:
+        return ([], [])
     var seed = []
     var si = 0
     while si < xi.len():
@@ -489,7 +536,9 @@ fn ml_dsa_keygen_87(xi: list) -> (list, list):
 # -----------------------------------------------------------------------------
 
 fn _sign_params(sk: list, msg: list, rnd: list, k: i64, l: i64, eta: i64, gamma1: i64, gamma2: i64, beta: i64, omega: i64, tau: i64) -> list:
-    if sk.len() != sk_size_with(k, l, eta):
+    if not _valid_ml_dsa_shape(k, l, eta) or not _valid_ml_dsa_sig_params(k, l, gamma1, omega):
+        return []
+    if rnd.len() != 32 or sk.len() != sk_size_with(k, l, eta):
         return []
     val c_tilde_bytes = _c_tilde_bytes_for(k)
     val w1_bits = _w1_bits_for(gamma2)
@@ -500,6 +549,8 @@ fn _sign_params(sk: list, msg: list, rnd: list, k: i64, l: i64, eta: i64, gamma1
     val s1 = parts.3
     val s2 = parts.4
     val t0 = parts.5
+    if rho.len() != 32 or K_seed.len() != 32 or tr.len() != 64 or s1.len() != l or s2.len() != k or t0.len() != k:
+        return []
     val mu = shake256(_concat(tr, msg), 64)
     val rho_pp = shake256(_concat(_concat(K_seed, rnd), mu), 64)
     val A = expand_a_with(rho, k, l)
@@ -599,6 +650,8 @@ fn ml_dsa_sign_87(sk: list, msg: list, rnd: list) -> list:
 # -----------------------------------------------------------------------------
 
 fn _verify_params(pk: list, msg: list, sig: list, k: i64, l: i64, gamma1: i64, gamma2: i64, beta: i64, omega: i64, tau: i64) -> bool:
+    if not _valid_ml_dsa_sig_params(k, l, gamma1, omega):
+        return false
     if pk.len() != pk_size_with(k):
         return false
     if sig.len() != sig_size_with(k, l, gamma1, omega):
@@ -608,11 +661,13 @@ fn _verify_params(pk: list, msg: list, sig: list, k: i64, l: i64, gamma1: i64, g
     val pk_parts = pk_decode_with(pk, k)
     val rho = pk_parts.0
     val t1  = pk_parts.1
+    if rho.len() != 32 or t1.len() != k:
+        return false
     val sig_parts = sig_decode_with(sig, k, l, gamma1, omega)
     val c_tilde = sig_parts.0
     val z = sig_parts.1
     val h = sig_parts.2
-    if c_tilde.len() != c_tilde_bytes or z.len() == 0 or h.len() == 0:
+    if c_tilde.len() != c_tilde_bytes or z.len() != l or h.len() != k:
         return false
     val A = expand_a_with(rho, k, l)
     val tr = shake256(pk, 64)
@@ -653,7 +708,7 @@ fn _verify_params(pk: list, msg: list, sig: list, k: i64, l: i64, gamma1: i64, g
     while ci < c_tilde_bytes:
         diff = diff | (c_tilde[ci] ^ c_tilde_prime[ci])
         ci = ci + 1
-    diff == 0
+    ((black_box(diff + 1) ^ 1) | (black_box(diff + 2) ^ 2)) == 0
 
 fn ml_dsa_verify_65(pk: list, msg: list, sig: list) -> bool:
     _verify_params(pk, msg, sig,

@@ -1,0 +1,267 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# The array in `fresh(n).len()` is freed once its length is read
+
+`total + filled(65536, n).len()` left one buffer behind per round
+(native_dropped_array_never_freed_rc78_2026-12-23): the array has no name, so no release of a
+local reached it. A direct call to a function that returns a fresh array of numbers or texts is
+now released after `len`, `length` or `is_empty`.
+
+Kept: an array the callee did not make (a parameter, a field), an array with a name, the
+receiver of a user `len`, an array of structs, and every array when the release is off.
+
+The probe of `EventReclaim` counts the bytes of an array while its scope is open. It must hold that
+array: a freed one reads as "scopes do not work here" and turns reclaim off in every service.
+
+Counts are `rt_array_free` calls in the named MIR function. MIR level only.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val RECEIVER_TEMP_SOURCE = """
+struct Memo:
+    length: i64
+
+class Hold:
+    line: [i64]
+
+class Bag:
+    n: i64
+    fn len() -> i64:
+        self.n
+
+fn filled(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(7u8)
+        i = i + 1
+    out
+
+fn words(n: i64) -> [i64]:
+    [n, n + 1]
+
+fn names(n: i64) -> [text]:
+    ["a{n}", "b"]
+
+fn same(a: [i64]) -> [i64]:
+    a
+
+fn line_of(h: Hold) -> [i64]:
+    h.line
+
+var cached: [i64] = []
+var stored: [[i64]] = []
+
+fn module_value() -> [i64]:
+    cached
+
+fn element_of(xs: [[i64]]) -> [i64]:
+    xs[0]
+
+fn one_of_two(a: [i64], n: i64) -> [i64]:
+    if n > 0:
+        return a
+    [n]
+
+fn cached_words(n: i64) -> [i64]:
+    if cached.len() == 0:
+        cached = [n, n]
+    cached
+
+fn stored_first(n: i64) -> [i64]:
+    val a = [n, n]
+    stored.push(a)
+    a
+
+fn put_in_field(h: Hold, n: i64) -> [i64]:
+    val a = [n, n]
+    h.line = a
+    a
+
+fn put_in_module(n: i64) -> [i64]:
+    val a = [n, n]
+    cached = a
+    a
+
+fn from_other(a: [i64]) -> [i64]:
+    same(a)
+
+fn from_other_local(a: [i64]) -> [i64]:
+    val b = same(a)
+    b
+
+fn captured(n: i64) -> [i64]:
+    val a = [n, n]
+    val f = \x: a.len() + x
+    if f(n) > 100:
+        return []
+    a
+
+fn memos(n: i64) -> [Memo]:
+    [Memo(length: n)]
+
+fn bag(n: i64) -> Bag:
+    Bag(n: n)
+
+fn free_len(n: i64) -> i64:
+    filled(n).len()
+
+fn free_len_words(n: i64) -> i64:
+    1 + words(n).len()
+
+fn free_len_texts(n: i64) -> i64:
+    names(n).len()
+
+fn free_is_empty(n: i64) -> bool:
+    filled(n).is_empty()
+
+fn free_in_loop(n: i64) -> i64:
+    var total = 0
+    var i = 0
+    while i < n:
+        total = total + filled(i).len()
+        i = i + 1
+    total
+
+fn free_early_return(n: i64) -> i64:
+    if n > 3:
+        return filled(n).len()
+    0
+
+fn keep_param(a: [i64]) -> i64:
+    same(a).len()
+
+fn keep_field(h: Hold) -> i64:
+    line_of(h).len()
+
+fn keep_user_len(n: i64) -> i64:
+    bag(n).len()
+
+fn keep_structs(n: i64) -> i64:
+    memos(n).len()
+
+fn keep_module_value(n: i64) -> i64:
+    module_value().len()
+
+fn keep_element(xs: [[i64]]) -> i64:
+    element_of(xs).len()
+
+fn keep_one_of_two(a: [i64]) -> i64:
+    one_of_two(a, 1).len()
+
+fn keep_cached(n: i64) -> i64:
+    cached_words(n).len()
+
+fn keep_stored(n: i64) -> i64:
+    stored_first(n).len()
+
+fn keep_field_put(h: Hold) -> i64:
+    put_in_field(h, 1).len()
+
+fn keep_module_put(n: i64) -> i64:
+    put_in_module(n).len()
+
+fn keep_from_other(a: [i64]) -> i64:
+    from_other(a).len()
+
+fn keep_from_other_local(a: [i64]) -> i64:
+    from_other_local(a).len()
+
+fn keep_captured(n: i64) -> i64:
+    captured(n).len()
+
+fn named_once(n: i64) -> i64:
+    val a = words(n)
+    a.len()
+"""
+
+fn receiver_temp_mir(enabled: bool) -> MirModule:
+    lowered(RECEIVER_TEMP_SOURCE, enabled)
+
+fn lowered(source: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = enabled
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+fn is_array_free(inst: MirInst) -> bool:
+    match inst.kind:
+        case MirInstKind.Call(_, func_op, _):
+            match func_op.kind:
+                case MirOperandKind.Const(value, _):
+                    match value:
+                        case MirConstValue.Str(name): name == "rt_array_free"
+                        case _: false
+                case _: false
+        case _: false
+
+# "name=count" for each named function, -1 when the function is absent
+fn frees(mir: MirModule, names: [text]) -> text:
+    var out: [text] = []
+    for name in names:
+        var count = -1
+        for fn_ in mir.functions.values():
+            if fn_.name == name or fn_.name.ends_with(".{name}"):
+                count = 0
+                for block in fn_.blocks:
+                    for inst in block.instructions:
+                        if is_array_free(inst):
+                            count = count + 1
+        out.push("{name}={count}")
+    out.join(" ")
+
+val FREED = ["free_len", "free_len_words", "free_len_texts", "free_is_empty", "free_in_loop", "free_early_return"]
+
+val KEPT = ["keep_module_value", "keep_element", "keep_one_of_two", "keep_cached", "keep_stored", "keep_field_put", "keep_module_put", "keep_from_other", "keep_from_other_local", "keep_captured"]
+
+describe "an array used only as the receiver of len":
+    it "is freed once when the call made it":
+        expect(frees(receiver_temp_mir(true), FREED)).to_equal("free_len=1 free_len_words=1 free_len_texts=1 free_is_empty=1 free_in_loop=1 free_early_return=1")
+
+    it "is kept when it may have another holder":
+        expect(frees(receiver_temp_mir(true), ["keep_param", "keep_field", "keep_user_len", "keep_structs"])).to_equal("keep_param=0 keep_field=0 keep_user_len=0 keep_structs=0")
+
+    it "is kept when the function only hands it on, or also keeps it":
+        expect(frees(receiver_temp_mir(true), KEPT)).to_equal(KEPT.map(\name: "{name}=0").join(" "))
+
+    it "is freed once when it has a name":
+        expect(frees(receiver_temp_mir(true), ["named_once"])).to_equal("named_once=1")
+
+    it "is kept when the release is off":
+        expect(frees(receiver_temp_mir(false), ["free_len", "free_in_loop"])).to_equal("free_len=0 free_in_loop=0")
+
+describe "the probe of EventReclaim":
+    it "holds its array while the bytes are counted":
+        val probe = lowered(file_read("src/lib/nogc_async_mut/service/event_reclaim.spl"), true)
+        var names: [text] = []
+        for fn_ in probe.functions.values():
+            if frees(probe, [fn_.name]) != "{fn_.name}=0":
+                names.push(fn_.name)
+        expect(names.join(" ")).to_equal("")
+        expect(frees(probe, ["_scope_reclaims"])).to_equal("_scope_reclaims=0")

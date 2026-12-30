@@ -12,10 +12,60 @@ use lib.gc_async_mut.package.installer.types (InstallerConfig, InstallerResult, 
 use lib.gc_async_mut.package.installer.staging (create_staging_dir, clean_staging_dir, staging_dir)
 
 
+fn _has_ctl_or_nul(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _is_safe_deb_segment(s: text) -> bool:
+    if s == "" or s.starts_with("-") or _has_ctl_or_nul(s):
+        return false
+    if s.contains("/") or s.contains("\\") or s.contains(".."):
+        return false
+    true
+
+fn _is_safe_deb_version(s: text) -> bool:
+    if not _is_safe_deb_segment(s):
+        return false
+    for ch in s:
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "." or ch == "-" or ch == "_" or ch == "+" or ch == "~" or ch == ":"
+        if not ok:
+            return false
+    true
+
+fn _is_digits(s: text) -> bool:
+    if s == "":
+        return false
+    for ch in s:
+        if ch < "0" or ch > "9":
+            return false
+    true
+
+fn _validate_dpkg_config(config: InstallerConfig) -> Result<bool, text>:
+    if not _is_safe_deb_segment(config.package_name):
+        return Err("Invalid package_name for dpkg build")
+    if not _is_safe_deb_version(config.version):
+        return Err("Invalid version for dpkg build")
+    if not _is_safe_deb_segment(config.architecture):
+        return Err("Invalid architecture for dpkg build")
+    if (_has_ctl_or_nul(config.maintainer) or _has_ctl_or_nul(config.homepage) or
+            _has_ctl_or_nul(config.description) or _has_ctl_or_nul(config.output_dir)):
+        return Err("Control metadata or output_dir contains forbidden control characters")
+    if config.output_dir == "" or config.output_dir.starts_with("-"):
+        return Err("Invalid output_dir for dpkg build")
+    Ok(true)
+
 fn build_with_dpkg(config: InstallerConfig) -> InstallerResult:
     """Build a .deb package using dpkg-deb directly."""
 
     val platform = InstallerPlatform.Deb
+
+    val cfg_ok = _validate_dpkg_config(config)
+    if cfg_ok.is_err():
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: cfg_ok.err()
+        )
 
     # Create staging directory with unix layout
     val staging_result = create_staging_dir(config, platform)
@@ -30,17 +80,44 @@ fn build_with_dpkg(config: InstallerConfig) -> InstallerResult:
     val staging_path = staging_result.ok()
 
     # Ensure output directory exists
-    dir_create(config.output_dir, recursive: true)
+    if not dir_create(config.output_dir, recursive: true):
+        clean_staging_dir(config, platform)
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: "Failed to create output directory: {config.output_dir}"
+        )
 
     # Create DEBIAN control directory
-    dir_create("{staging_path}/DEBIAN", recursive: true)
+    if not dir_create("{staging_path}/DEBIAN", recursive: true):
+        clean_staging_dir(config, platform)
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: "Failed to create DEBIAN directory"
+        )
 
     # Create control file
-    create_control_file(config, staging_path)
+    if not create_control_file(config, staging_path):
+        clean_staging_dir(config, platform)
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: "Failed to create DEBIAN/control file"
+        )
 
     # Create maintainer scripts
-    create_postinst(config, staging_path)
-    create_postrm(config, staging_path)
+    if not create_postinst(config, staging_path) or not create_postrm(config, staging_path):
+        clean_staging_dir(config, platform)
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: "Failed to create DEBIAN maintainer scripts"
+        )
 
     # Build package
     val output_file = "{config.output_dir}/{config.package_name}_{config.version}_{config.architecture}.deb"
@@ -67,11 +144,12 @@ fn build_with_dpkg(config: InstallerConfig) -> InstallerResult:
     )
 
 
-fn create_control_file(config: InstallerConfig, staging_path: text):
+fn create_control_file(config: InstallerConfig, staging_path: text) -> bool:
     """Create DEBIAN/control file."""
     # Calculate installed size
-    val (size_out, _, _) = process_run("du", ["-sk", "{staging_path}/usr"])
-    val size = size_out.split("\t")[0].trim()
+    val (size_out, _, du_code) = process_run("du", ["-sk", "{staging_path}/usr"])
+    val raw_size = if du_code == 0: size_out.split("\t")[0].trim() else: "0"
+    val size = if _is_digits(raw_size): raw_size else: "0"
 
     var control = "Package: {config.package_name}\n"
     control = control + "Version: {config.version}\n"
@@ -89,8 +167,10 @@ fn create_control_file(config: InstallerConfig, staging_path: text):
     file_write("{staging_path}/DEBIAN/control", control)
 
 
-fn create_postinst(config: InstallerConfig, staging_path: text):
+fn create_postinst(config: InstallerConfig, staging_path: text) -> bool:
     """Create post-installation script."""
+    if not _is_safe_deb_version(config.version):
+        return false
     var script = "#!/bin/bash\n"
     script = script + "set -e\n\n"
     script = script + "mkdir -p /var/cache/simple\n"
@@ -98,13 +178,15 @@ fn create_postinst(config: InstallerConfig, staging_path: text):
     script = script + "if [ -x \"$(command -v ldconfig)\" ]; then\n"
     script = script + "    ldconfig\n"
     script = script + "fi\n\n"
-    script = script + "echo \"Simple Language {config.version} installed successfully!\"\n"
+    script = script + "echo 'Simple Language {config.version} installed successfully!'\n"
 
-    file_write("{staging_path}/DEBIAN/postinst", script)
-    val (_, _, _) = process_run("chmod", ["755", "{staging_path}/DEBIAN/postinst"])
+    if not file_write("{staging_path}/DEBIAN/postinst", script):
+        return false
+    val (_, _, chmod_code) = process_run("chmod", ["755", "{staging_path}/DEBIAN/postinst"])
+    chmod_code == 0
 
 
-fn create_postrm(config: InstallerConfig, staging_path: text):
+fn create_postrm(config: InstallerConfig, staging_path: text) -> bool:
     """Create post-removal script."""
     var script = "#!/bin/bash\n"
     script = script + "set -e\n\n"
@@ -112,5 +194,7 @@ fn create_postrm(config: InstallerConfig, staging_path: text):
     script = script + "    rm -rf /var/cache/simple\n"
     script = script + "fi\n"
 
-    file_write("{staging_path}/DEBIAN/postrm", script)
-    val (_, _, _) = process_run("chmod", ["755", "{staging_path}/DEBIAN/postrm"])
+    if not file_write("{staging_path}/DEBIAN/postrm", script):
+        return false
+    val (_, _, chmod_code) = process_run("chmod", ["755", "{staging_path}/DEBIAN/postrm"])
+    chmod_code == 0

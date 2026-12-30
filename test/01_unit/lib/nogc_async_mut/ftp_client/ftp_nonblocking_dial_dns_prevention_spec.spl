@@ -1,0 +1,81 @@
+"""
+## Purpose and audience
+Purpose: Prevention guard for `ftp_client_step_blocks_in_connect_and_lookup_2026-12-24`
+and Wave 20B (`FtpClient -> NetClient` dial/DNS migration) — verifies that `FtpDial`
+and `FtpClient` route name lookup and TCP connect through `NetClient` (non-blocking,
+single deadline, clean shutdown/cancel), keep `NetClient`'s `probe_peer` and
+`begin_write_secret` contracts present, preserve `FtpControl.over(TcpStream, ...)`
+compatibility, and have zero `rt_is_interpreter_runtime` fallback.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+# @cover src/lib/nogc_async_mut/net_service/client.spl
+# @cover src/lib/nogc_async_mut/io/driver.spl
+# @cover src/lib/nogc_async_mut/ftp/client_channel.spl
+# @cover src/lib/nogc_async_mut/ftp/client.spl
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_channel.{FtpDial}
+
+describe "FTP non-blocking NetClient dial and DNS wiring guards":
+    it "declares non-blocking connect primitives in C and Rust runtimes and NetClient":
+        val rt_h = file_read_text("src/runtime/runtime.h")
+        expect(rt_h).to_contain("rt_io_tcp_connect_start(int64_t addr)")
+        expect(rt_h).to_contain("rt_io_tcp_connect_poll(int64_t fd)")
+
+        val rt_c = file_read_text("src/runtime/runtime_native.c")
+        expect(rt_c).to_contain("int64_t rt_io_tcp_connect_start(")
+        expect(rt_c).to_contain("int64_t rt_io_tcp_connect_poll(")
+
+        val rt_rs = file_read_text("src/compiler_rust/runtime/src/value/net_tcp.rs")
+        expect(rt_rs).to_contain("pub extern \"C\" fn rt_io_tcp_connect_start(")
+        expect(rt_rs).to_contain("pub extern \"C\" fn rt_io_tcp_connect_poll(")
+
+        val net_src = file_read_text("src/lib/nogc_async_mut/net_service/client.spl")
+        expect(net_src).to_contain("fn probe_peer(conn: i64) -> TcpPeerProbe:")
+        expect(net_src).to_contain("me begin_write_secret(conn: i64, mut data: [u8], timeout_ms: i64)")
+        expect(net_src).to_contain("self.driver.submit_send_secret_span(")
+
+        val drv_src = file_read_text("src/lib/nogc_async_mut/io/driver.spl")
+        expect(drv_src).to_contain("var has_interp_connect = false")
+        expect(drv_src).to_contain("not has_interp_connect")
+
+    it "wires FtpDial and FtpClient through NetClient without direct host_dns or connect_start":
+        val chan = file_read_text("src/lib/nogc_async_mut/ftp/client_channel.spl")
+        expect(chan).to_contain("NetClient.standalone(net_client_limits_default())")
+        expect(chan).to_contain("self._net.begin_connect(net_target_plain(")
+        expect(chan).to_contain("self._net.step(self._handle, 0)")
+        expect(chan).to_contain("self._net.result_connect(h)")
+        expect(chan).to_contain("self._net.take_descriptor(conn)")
+        expect(chan).to_contain("self._net.shutdown()")
+        expect(chan).to_contain("static fn over(stream: TcpStream, timeout_ms: i64) -> FtpControl:")
+        expect(chan.contains("TcpStream.connect_start(")).to_equal(false)
+        expect(chan.contains("TcpStream.connect_poll(")).to_equal(false)
+        expect(chan.contains("rt_is_interpreter_runtime")).to_equal(false)
+
+        val client = file_read_text("src/lib/nogc_async_mut/ftp/client.spl")
+        expect(client).to_contain("self._dial.start(")
+        expect(client).to_contain("self._dial.peer_addr()")
+        expect(client).to_contain("self._cancel_pending_dial()")
+        expect(client.contains("host_dns_lookup_start")).to_equal(false)
+        expect(client.contains("host_dns_lookup_poll")).to_equal(false)
+        expect(client.contains("host_dns_lookup_cancel")).to_equal(false)
+        expect(client.contains("rt_is_interpreter_runtime")).to_equal(false)
+
+    it "initializes FtpDial and FtpClient with no active NetClient handle or peer address":
+        val dial = FtpDial.new()
+        expect(dial._handle).to_equal(0)
+        expect(dial.peer_addr()).to_equal("")
+        dial.close()
+        expect(dial._handle).to_equal(0)
+        expect(dial.peer_addr()).to_equal("")
+        expect(dial._net.ended).to_equal(true)
+
+        val client = FtpClient.unconnected("127.0.0.1:21", 1000)
+        expect(client._dial_started).to_equal(false)
+        expect(client._dial._handle).to_equal(0)
+        client.close()
+        expect(client._dial_started).to_equal(false)
+        expect(client._dial._handle).to_equal(0)
+        expect(client._dial._net.ended).to_equal(true)

@@ -1,0 +1,101 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-UNIT
+# Prevention for float_list_from_integers_lookup_misses_2026-12-24:
+# verifies MIR lowering emits float conversion + exactness guards for integer
+# needles in declared [f64] and [f32] arrays across contains / index_of /
+# last_index_of, while preserving strict tagged integer lookup for erased [any]
+# and untyped mixed literals.
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.mir_target_context.{mir_target_context_from}
+
+struct FloatLookupAudit:
+    errors: [text]
+    callees: [text]
+    has_f64_cast: bool
+    has_f32_cast: bool
+    has_i64_roundtrip: bool
+
+fn audit_float_lookup(source: text) -> FloatLookupAudit:
+    val filename = "testdata/float_list_from_integers_lookup_prevention.spl"
+    val ast = parse_full_frontend(source, filename, "float_list_from_integers_lookup_prevention", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(ast)
+    var lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", "x86_64", "linux", "llvm", -1))
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for e in hir_lowering.errors:
+        if not e.message.starts_with("[W-"):
+            errors.push("HIR: " + e.message)
+    for e in lowering.errors:
+        if not e.message.contains("(warning under profile"):
+            errors.push("MIR: " + e.message)
+    var callees: [text] = []
+    var has_f64_cast = false
+    var has_f32_cast = false
+    var has_i64_roundtrip = false
+    for function in mir.functions.values():
+        if function.name != "probe" and not function.name.ends_with(".probe"):
+            continue
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: ()
+                    case MirInstKind.Cast(_, _, target_type):
+                        match target_type.kind:
+                            case MirTypeKind.F64: has_f64_cast = true
+                            case MirTypeKind.F32: has_f32_cast = true
+                            case MirTypeKind.I64: has_i64_roundtrip = true
+                            case _: ()
+                    case _: ()
+    FloatLookupAudit(errors: errors, callees: callees, has_f64_cast: has_f64_cast, has_f32_cast: has_f32_cast, has_i64_roundtrip: has_i64_roundtrip)
+
+describe "float array lookup MIR prevention":
+    it "converts i64 needle to boxed f64 with exactness roundtrip for [f64] contains/index_of/last_index_of":
+        val src = """fn probe(source: i64) -> i64:
+    val items: [f64] = [source, 2.5, source]
+    val a = items.contains(source)
+    val b = items.index_of(source)
+    val c = items.last_index_of(source)
+    if a: b + c else: -1
+"""
+        val audit = audit_float_lookup(src)
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.has_f64_cast).to_equal(true)
+        expect(audit.has_i64_roundtrip).to_equal(true)
+        expect(audit.callees.contains("rt_value_float")).to_equal(true)
+        expect(audit.callees.contains("rt_array_index_of")).to_equal(true)
+        expect(audit.callees.contains("rt_array_last_index_of")).to_equal(true)
+
+    it "narrows i64 needle through f32 for [f32] lookup":
+        val src = """fn probe(values: [f32], needle: i64) -> i64:
+    values.index_of(needle)
+"""
+        val audit = audit_float_lookup(src)
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.has_f32_cast).to_equal(true)
+        expect(audit.has_f64_cast).to_equal(true)
+        expect(audit.has_i64_roundtrip).to_equal(true)
+        expect(audit.callees.contains("rt_value_float")).to_equal(true)
+        expect(audit.callees.contains("rt_array_index_of")).to_equal(true)
+
+    it "keeps strict tagged integer lookup for erased [any] arrays":
+        val src = """fn probe(values: [any], needle: i64) -> i64:
+    values.index_of(needle)
+"""
+        val audit = audit_float_lookup(src)
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.has_f64_cast).to_equal(false)
+        expect(audit.callees.contains("rt_value_float")).to_equal(false)
+        expect(audit.callees.contains("rt_array_index_of")).to_equal(true)

@@ -1,0 +1,64 @@
+# @req REQ-SSPEC-COMPILER
+"""
+`xs.join(sep)` takes text elements only (decision 39).
+
+Statically typed non-text receivers and literal receivers (`[i64]`, `[u8]`,
+`[f64]`, `[bool]`, `[text?]`, `[1, 2].join(",")`, `["a", n].join(",")`) are
+refused at compile time with `E-JOIN-NON-TEXT`. Receivers whose element type is
+erased or not statically numeric/bool/char/optional (`list`, type parameters,
+inferred untyped list bindings, enums) compile and stop at runtime with
+`panic: join needs text elements`.
+Row: native_join_on_non_text_elements_prints_only_separators_2026-12-24.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+
+val STOP = "panic: join needs text elements"
+val COMPILE_STOP = "mir: E-JOIN-NON-TEXT: join takes text elements only and this list holds "
+val HEAD = "enum Shade:\n    Light\n    Dark\nfn g<T>(xs: [T]) -> text: xs.join(\",\")\nfn main() -> i64:\n"
+val TEXTS = "1 b,a,c b,a,c k1,k2 k1,k2 n1,n2 b,a,c\n2 a,b,c c,a,b a,c b,c b,a,c x,y\n" +
+    "3 set,B,a,A,c,C,one,two,some,none,some,pr,bx,b,b,z,c,1,lit\n4 set,B,a,A,c,C,one,two,some,none,some,pr,bx,b,b,z,c,1,lit\n" +
+    "5 nn,b,a,c,l,two,some,1,b nn,b,a,c,l,two one b,a,c\n6 lit,b,a,c,nnx,B\n7 b,a,c,k v,nn b,a,c b,a,c q,q,q\n" +
+    "8 nn,nn,nn nn,nn,nn b,a,c,end set,B\n9 h,é,y|\n"
+
+fn program_source(declaration: text, call: text) -> text:
+    HEAD + "    " + declaration + "\n    print " + call + "\n    0\n"
+
+fn joined(name: text, declaration: text, call: text) -> text:
+    native_program_output(program_source(declaration, call), "join_text_elements_" + name)
+
+fn stops(name: text, declaration: text, call: text):
+    val out = joined(name, declaration, call)
+    expect(out).to_contain(STOP)
+
+fn refuses_compile(name: text, declaration: text, call: text, kind: text):
+    val err = native_program_build(program_source(declaration, call), "join_text_elements_" + name)
+    expect(err).to_contain(COMPILE_STOP + kind + " elements")
+
+describe "native join":
+    if host_os() == "linux":
+        it "joins texts from every source, also when the element type is hidden":
+            expect(native_program_output(file_read("test/fixtures/compiler/join_text_elements/text.spl"), "join_text_elements_text")).to_equal(TEXTS)
+        it "refuses typed and inferred integer lists at compile time":
+            refuses_compile("int", "val x: [i64] = [10, 11, 12]", "x.join(\" \")", "integer")
+            refuses_compile("inferred_large", "val x = [70000, 80000]", "x.join(\" \")", "integer")
+            refuses_compile("inferred_list_large", "val x: list = [70000, 80000]", "x.join(\" \")", "integer")
+            refuses_compile("empty_typed_int", "val x: [i64] = []", "\"<\" + x.join(\",\") + \">\"", "integer")
+        it "refuses bytes, floats and bools at compile time and stops enums at runtime":
+            refuses_compile("bytes", "val x: [u8] = [1, 2]", "x.join(\",\")", "integer")
+            refuses_compile("float", "val x: [f64] = [1.5, 2.5]", "x.join(\",\")", "float")
+            refuses_compile("bool", "val x: [bool] = [true, false]", "x.join(\",\")", "bool")
+            stops("enum", "val x: [Shade] = [Shade.Light, Shade.Dark]", "x.join(\",\")")
+        it "refuses optional texts at compile time":
+            refuses_compile("optional", "val x: [text?] = [Some(\"a\"), None]", "x.join(\",\")", "optional")
+        it "stops at the element that is not a text when the type is unknown":
+            stops("mixed", "val x: list = [\"a\", 70000]", "x.join(\",\")")
+            stops("generic", "val x = [1, 2]", "g(x)")
+            stops("literal_erased", "val x: list = [\"ok\", 70000]", "[\"a\", x[1]].join(\",\")")
+        it "refuses literal receivers with known non-text elements at compile time":
+            refuses_compile("literal", "val n = 4", "[\"a\", n].join(\",\")", "integer")
+            refuses_compile("literal_ints", "val _unused = 0", "[1, 2].join(\",\")", "integer")
+        it "joins an empty dynamic list to an empty text":
+            expect(joined("empty", "val x: list = []", "\"<\" + x.join(\",\") + \">\"")).to_equal("<>\n")

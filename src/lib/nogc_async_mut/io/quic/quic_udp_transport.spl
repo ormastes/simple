@@ -13,6 +13,9 @@
 
 use std.io.quic.quic_transport.{QuicTransport, TransportEvent}
 use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
+use std.io.quic.quic_connection.{QuicAction}
+use std.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.io.quic.quic_tls13.{QuicTls13Config}
 
 # ============================================================================
 # QuicUdpTransport — interpreter-runnable QUIC transport over native_udp_*
@@ -77,31 +80,74 @@ class QuicUdpTransport:
         """Send a raw QUIC datagram to peer_addr. Returns bytes sent or -1."""
         return self.socket.send_to(data, peer_addr)
 
-    pub me send_initial_packet(_conn_key: text, _peer_addr: text) -> i64:
-        """Build and send a QUIC Initial packet for the given connection.
+    pub me configure_server_tls(cfg: QuicTls13Config):
+        self.transport.set_server_tls(cfg)
 
-        Constructs a long-header Initial packet with the connection's local/remote
-        CIDs, packet number 0, and a PADDING payload (RFC 9000 §19.1).
-        Padding expands the datagram to 1200 bytes (RFC 9000 §8.1 minimum).
+    # reason: bool status matches QuicUdpTransport facade contract
+    @allow(primitive_api)
+    pub me configure_client_tls(conn_key: text, server_name: text, alpn: text, trust_anchors: [[u8]], now: QuicUnixTime) -> bool:
+        if not self.transport.connections.contains(conn_key):
+            return false
+        var conn = self.transport.connections[conn_key]
+        val ok = conn.configure_tls_client(server_name, alpn, trust_anchors, now)
+        self.transport.connections[conn_key] = conn
+        ok
 
-        Returns bytes sent, or -1 on error.
-        """
-        # A syntactically shaped long header plus zero padding is not a QUIC
-        # Initial packet: it lacks CRYPTO, payload length, packet protection,
-        # and header protection. Fail closed until the TLS/QUIC packet owner is
-        # wired; the provider capability remains unavailable meanwhile.
-        return -1
+    # reason: internal UDP flush returns byte count or -1
+    @allow(primitive_api)
+    pub me _flush_outgoing() -> i64:
+        val pkts = self.transport.take_outgoing_packets()
+        var total: i64 = 0
+        var i: i64 = 0
+        while i < pkts.len():
+            val item = pkts[i]
+            val sent = self.socket.send_to(item.1, item.0)
+            if sent > 0:
+                total = total + sent
+            i = i + 1
+        total
+
+    pub me send_initial_packet(conn_key: text, peer_addr: text) -> i64:
+        """Build and send a protected 1200B QUIC Initial packet containing ClientHello."""
+        if not self.transport.connections.contains(conn_key):
+            return -1
+        var conn = self.transport.connections[conn_key]
+        val actions = conn.start_handshake()
+        self.transport.connections[conn_key] = conn
+        var total: i64 = -1
+        var i: i64 = 0
+        while i < actions.len():
+            match actions[i]:
+                case SendPacket(pkt_data, _):
+                    val sent = self.socket.send_to(pkt_data, peer_addr)
+                    if sent > 0:
+                        total = if total < 0: sent else: total + sent
+                case _:
+                    pass
+            i = i + 1
+        total
+
+    # reason: matches existing send_raw / send_initial_packet byte-count API
+    @allow(primitive_api)
+    pub me send_stream_bytes(conn_key: text, stream_id: i64, data: [u8], fin: bool) -> i64:
+        if not self.transport.connections.contains(conn_key):
+            return -1
+        var conn = self.transport.connections[conn_key]
+        val pkt = conn.send_stream_bytes(stream_id, data, fin)
+        conn.take_outgoing_packets()
+        self.transport.connections[conn_key] = conn
+        if pkt.len() == 0:
+            return -1
+        self.socket.send_to(pkt, conn.peer_addr)
 
     pub me poll_once() -> [TransportEvent]:
-        """Receive one UDP datagram and process through the QUIC transport.
-
-        Returns any TransportEvents produced (NewConnection, StreamData, etc.).
-        Returns empty array on timeout or error.
-        """
+        """Receive one UDP datagram, dispatch it, and flush protected responses."""
         val res = self.socket.recv_from(65535)
         match res:
             case Received(data, from_addr):
-                return self.transport.on_udp_data(data, from_addr)
+                val events = self.transport.on_udp_data(data, from_addr)
+                self._flush_outgoing()
+                return events
             case _:
                 return []
 

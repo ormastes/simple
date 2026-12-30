@@ -1,0 +1,63 @@
+# @cover src/compiler/35.semantics/must_use_discard.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Mutating a temporary value as a discarded statement emits a warning with `var` hint
+
+Reproducer for `change_to_a_temporary_is_lost_without_message_2026-12-26`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.common.config.{Logger}
+use compiler.common.must_use_policy.{MUST_USE_CODE_TEMP_MUTATION}
+use compiler.semantics.must_use_discard.{must_use_discard_scan}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+fn lower_src(src: text, name: text) -> HirModule:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    lowering.lower_module(parsed)
+
+describe "change_to_a_temporary_is_lost_without_message_2026-12-26 reproducer":
+    it "reports exactly the 4 owned-temporary mutations in change_a_temporary.spl":
+        val fixture = file_read("test/fixtures/repro/slice_search_faults/change_a_temporary.spl")
+        val hir = lower_src(fixture, "change_a_temporary")
+        val findings = must_use_discard_scan({"change_a_temporary": hir}, [])
+        var summary: [text] = []
+        for f in findings:
+            summary = summary.push(f.code + ":" + f.function + ":" + f.callee)
+        expect(summary).to_equal([
+            "{MUST_USE_CODE_TEMP_MUTATION}:main:push",
+            "{MUST_USE_CODE_TEMP_MUTATION}:main:push",
+            "{MUST_USE_CODE_TEMP_MUTATION}:main:push",
+            "{MUST_USE_CODE_TEMP_MUTATION}:main:add"
+        ])
+
+    it "emits SPL-USE-003 as a warning (not error) with a bind-to-var hint even under Deny":
+        val fixture = file_read("test/fixtures/repro/slice_search_faults/change_a_temporary.spl")
+        val hir = lower_src(fixture, "change_a_temporary")
+        val receipt = collect_module_typecheck_receipt_v1(
+            "change_a_temporary",
+            hir,
+            TypecheckPassSeverity.Deny,
+            false,
+            false,
+            {"change_a_temporary": hir}
+        )
+        var temp_errors: [text] = []
+        for e in receipt.errors:
+            if e.contains(MUST_USE_CODE_TEMP_MUTATION):
+                temp_errors = temp_errors.push(e)
+        var temp_warnings: [text] = []
+        for w in receipt.warnings:
+            if w.contains(MUST_USE_CODE_TEMP_MUTATION):
+                temp_warnings = temp_warnings.push(w)
+        expect(temp_errors.len()).to_equal(0)
+        expect(temp_warnings.len()).to_equal(4)
+        expect(temp_warnings[0].contains("var")).to_equal(true)

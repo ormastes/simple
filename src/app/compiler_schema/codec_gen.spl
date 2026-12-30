@@ -38,6 +38,16 @@ fn _codec_fail(message: text):
     exit(1)
 
 val CODEC_GEN_HEADER = "# GENERATED — do not edit; regenerate with: bin/simple run src/app/compiler_schema/main.spl codec\n"
+val CODEC_SHARD_MAX_LINES: i64 = 1200
+
+struct CodecOutputFile:
+    name: text
+    body: text
+
+struct CodecEmitUnit:
+    defs: [text]
+    body: text
+    lines: i64
 
 fn codec_decl_sources() -> [text]:
     """Every file whose struct/enum/class declarations the codec may expand."""
@@ -57,7 +67,7 @@ fn codec_opaque_types() -> [text]:
     """Hand-coded in hir_codec_support.spl; the generator emits a call, never a body."""
     ["Expr", "BlockValue", "RepresentationDeclarationV1"]
 
-fn codec_use_lines() -> text:
+fn codec_type_use_lines() -> text:
     var out = "use compiler.hir.hir_definitions.*\n"
     out = out + "use compiler.hir.hir_types.*\n"
     # This explicit import was hand-added to the GENERATED file and was
@@ -69,16 +79,6 @@ fn codec_use_lines() -> text:
     out = out + "use compiler.common.diagnostics.span.{{Span}}\n"
     out = out + "use compiler.common.assurance.representation_manifest_v1.{{RepresentationDeclarationV1}}\n"
     out = out + "use compiler.hir.hir_codec_support.{{hc_enc_opaque_representation_declaration_v1, hc_dec_opaque_representation_declaration_v1}}\n"
-    # Formation probe for the fail-closed encoder node guards (the erased-read
-    # campaign: a corrupt NON-NIL node must refuse the cache entry, never
-    # deref). Generic extern, the established declaration shape.
-    out = out + "extern fn rt_heap_ref_wellformed<T>(value: T) -> bool\n"
-    # Registry-membership probe: rt_heap_ref_wellformed is a SHAPE check that
-    # any large garbage integer passes (v19: wild HirSymbol span
-    # 0xb4b1cdae6eec3880 sailed through and faulted). The encoder requires
-    # liveness: cache-eligible HIR is fully transient-heap-promoted, so an
-    # unregistered node is corrupt by definition.
-    out = out + "extern fn rt_heap_ref_registered<T>(value: T) -> bool\n"
     out = out + "use compiler.common.dependency.visibility.{{Visibility}}\n"
     out = out + "use compiler.common.dynamic_identity.closure.{{Closure}}\n"
     out = out + "use compiler.blocks.value.{{BlockValue}}\n"
@@ -89,6 +89,22 @@ fn codec_use_lines() -> text:
     out = out + "use compiler.hir.hir_codec_support.{{HirCodecWriter, hc_enc_opaque_expr, hc_dec_opaque_expr, hc_enc_opaque_block_value, hc_dec_opaque_block_value, hc_decode_reject, hc_read_tag, hc_read_f64, hc_enc_enum_bool, hc_enc_enum_text, hc_enc_enum_char, hc_put_char, hc_read_char, hc_restore_enum_nil}}\n"
     out = out + "use compiler.hir.hir_codec_key_order.{{hc_order_i64_keys_v1, hc_order_text_keys_v1, hc_order_symbol_id_keys_v1}}\n"
     out
+
+fn codec_ref_extern_lines() -> text:
+    # Formation probe for the fail-closed encoder node guards (the erased-read
+    # campaign: a corrupt NON-NIL node must refuse the cache entry, never
+    # deref). Generic extern, the established declaration shape.
+    var out = "extern fn rt_heap_ref_wellformed<T>(value: T) -> bool\n"
+    # Registry-membership probe: rt_heap_ref_wellformed is a SHAPE check that
+    # any large garbage integer passes (v19: wild HirSymbol span
+    # 0xb4b1cdae6eec3880 sailed through and faulted). The encoder requires
+    # liveness: cache-eligible HIR is fully transient-heap-promoted, so an
+    # unregistered node is corrupt by definition.
+    out = out + "extern fn rt_heap_ref_registered<T>(value: T) -> bool\n"
+    out
+
+fn codec_use_lines() -> text:
+    codec_type_use_lines() + codec_ref_extern_lines()
 
 # ============================================================================
 # Type shapes
@@ -496,7 +512,10 @@ fn _emit_enc(mut u: CodecUniverse, type_text: text, v: text, indent: text, mut c
         # The RC1 bootstrap producer otherwise infers i32 for aggregate keys
         # and truncates their tagged pointers before a by-value codec call.
         var out = indent + "var ks{k}: [" + s.a + "] = []\n"
-        out = out + indent + "if " + v + " != nil:\n"
+        out = out + indent + "var dict_present_{k} = false\n"
+        out = out + indent + "unsafe:\n"
+        out = out + indent + "    dict_present_{k} = " + v + " != nil\n"
+        out = out + indent + "if dict_present_{k}:\n"
         out = out + indent + "    if not w.account_key_snapshot(" + v + ".len()): return\n"
         out = out + indent + "    ks{k} = " + v + ".keys()\n"
         val order_fn = if s.a == "i64": "hc_order_i64_keys_v1"
@@ -690,10 +709,13 @@ fn _text_presence_flag_of(mut u: CodecUniverse, decl: CodecDecl, f: FieldDecl) -
             return g.binder
     ""
 
-fn _field_is_bare(u: CodecUniverse, decl: CodecDecl, f: FieldDecl) -> bool:
-    """False only for a has_*-flagged non-legacy, non-text field whose encoder
-    still writes the payload: flag-gated node and text fields keep a bare
-    (never Option-boxed) local slot."""
+fn _field_is_bare(mut u: CodecUniverse, decl: CodecDecl, f: FieldDecl) -> bool:
+    """False only for a has_*-flagged non-legacy, non-scalar, non-text field
+    whose encoder still writes the payload: flag-gated node, scalar, and text
+    fields keep a bare (never Option-boxed) local slot."""
+    val shape = u.classify(f.type_text)
+    if shape.cat == "prim_i64" or shape.cat == "prim_bool":
+        return true
     if _presence_flag_of(u, decl, f) != "":
         return true
     if _text_presence_flag_of(u, decl, f) != "":
@@ -747,6 +769,18 @@ fn _bare_field_helper_types(mut u: CodecUniverse, order: [text]) -> [text]:
 fn _emit_default_file_helpers() -> text:
     var out = "var _hc_enc_default_file: text = \"\"\n"
     out = out + "var _hc_dec_default_file: text = \"\"\n\n"
+    out = out + "fn _hc_enc_default_file_get() -> text:\n"
+    out = out + "    _hc_enc_default_file\n\n"
+    out = out + "fn _hc_enc_default_file_set(v: text):\n"
+    out = out + "    _hc_enc_default_file = v\n\n"
+    out = out + "fn _hc_dec_default_file_get() -> text:\n"
+    out = out + "    _hc_dec_default_file\n\n"
+    out = out + "fn _hc_dec_default_file_set(v: text):\n"
+    out = out + "    _hc_dec_default_file = v\n\n"
+    out = out + "fn _hc_ref_wellformed<T>(value: T) -> bool:\n"
+    out = out + "    rt_heap_ref_wellformed(value)\n\n"
+    out = out + "fn _hc_ref_registered<T>(value: T) -> bool:\n"
+    out = out + "    rt_heap_ref_registered(value)\n\n"
     out = out + "fn _hc_module_default_file(node: HirModule) -> text:\n"
     out = out + "    val p: text? = node.path\n"
     out = out + "    if not p.?:\n"
@@ -782,7 +816,10 @@ fn _emit_default_file_helpers() -> text:
     out = out + "    if not present:\n"
     out = out + "        w.put_text(\"\")\n"
     out = out + "        return\n"
-    out = out + "    if v == nil:\n"
+    out = out + "    var v_absent = false\n"
+    out = out + "    unsafe:\n"
+    out = out + "        v_absent = v == nil\n"
+    out = out + "    if v_absent:\n"
     out = out + "        w.put_text(\"\")\n"
     out = out + "        return\n"
     out = out + "    w.put_text(v)\n\n"
@@ -829,17 +866,21 @@ fn _emit_dec(mut u: CodecUniverse, type_text: text, target: text, indent: text, 
         val k0 = c.next()
         var out = indent + "val raw{k0} = r.next()\n"
         if s.cat == "prim_i64":
-            out = out + indent + "val " + target + " = if raw{k0} == \"N\": nil else: flat_pool_parse_i64(raw{k0})\n"
+            # A NON-optional i64 needs no nil: the caller rejects "N" below.
+            if bare_field:
+                out = out + indent + "val " + target + " = if raw{k0} == \"N\": 0 else: flat_pool_parse_i64(raw{k0})\n"
+            else:
+                out = out + indent + "val " + target + " = if raw{k0} == \"N\": None else: flat_pool_parse_i64(raw{k0})\n"
         elif s.cat == "prim_bool":
             # A NON-optional bool needs no nil: the caller rejects "N" below.
             if bare_field:
                 out = out + indent + "val " + target + " = raw{k0} == \"1\"\n"
             else:
-                out = out + indent + "val " + target + " = if raw{k0} == \"N\": nil else: raw{k0} == \"1\"\n"
+                out = out + indent + "val " + target + " = if raw{k0} == \"N\": None else: raw{k0} == \"1\"\n"
         else:
             # A NON-optional text field decodes an absent value to the empty
-            # string, never nil; opt-inner, list and dict targets keep nil.
-            val absent_text = if bare_field: "\"\"" else: "nil"
+            # string, never nil; opt-inner, list and dict targets keep None.
+            val absent_text = if bare_field: "\"\"" else: "None"
             out = out + indent + "val " + target + " = if raw{k0} == \"\\\\N\": " + absent_text + " else: flat_pool_unescape(raw{k0})\n"
         return out
     if s.cat == "prim_f64":
@@ -888,7 +929,12 @@ fn _emit_dec(mut u: CodecUniverse, type_text: text, target: text, indent: text, 
         val opt_decl_type = if decl_type.ends_with("?"): decl_type else: s.a + "?"
         var out = indent + "var " + target + ": " + opt_decl_type + " = None\n"
         out = out + indent + "if r.next_i64() == 1:\n"
-        out = out + _emit_dec(u, s.a, "ov{k}", indent + "    ", c)
+        # A number or bool is absent as "N", so `ov` is a `T?` and goes in as it
+        # is: `Some(ov)` would make a second level (the reader saw an address).
+        val scalar_cat = u.classify(s.a).cat
+        val scalar_type = if scalar_cat == "prim_i64": "i64?" elif scalar_cat == "prim_bool": "bool?" else: ""
+        val inner_target = if scalar_type != "": "ov{k}: {scalar_type}" else: "ov{k}"
+        out = out + _emit_dec(u, s.a, inner_target, indent + "    ", c)
         # A node/opaque inner value is already decoded into a `T?` local
         # (statement form above). Wrapping it again as `Some(ov)` stores an
         # Option box in the field, while fresh HIR lowering stores the bare
@@ -899,7 +945,7 @@ fn _emit_dec(mut u: CodecUniverse, type_text: text, target: text, indent: text, 
         # only (bug hir_cache_warm_decode_mir_divergence_core_c_2026-10-19).
         # Assign the bare value so decoded and lowered HIR share one shape.
         val inner = u.classify(s.a)
-        if inner.cat == "node" or inner.cat == "opaque":
+        if inner.cat == "node" or inner.cat == "opaque" or scalar_type != "":
             out = out + indent + "    " + target + " = ov{k}\n"
         elif inner.cat == "prim_text":
             out = out + indent + "    if val present_ov{k} = ov{k}:\n"
@@ -913,6 +959,15 @@ fn _emit_dec(mut u: CodecUniverse, type_text: text, target: text, indent: text, 
         out = out + indent + "var i{k} = 0\n"
         out = out + indent + "while i{k} < n{k}:\n"
         val elem_shape = u.classify(s.a)
+        if elem_shape.cat == "prim_i64":
+            # A nil has no place in an `[i64]`: refuse the token.
+            val k0 = c.next()
+            out = out + indent + "    val raw{k0} = r.next()\n"
+            out = out + indent + "    if raw{k0} == \"N\":\n"
+            out = out + indent + "        r.reject_malformed(\"nil_in_non_optional_list_element\")\n"
+            out = out + indent + "    " + target + ".push(flat_pool_parse_i64(raw{k0}))\n"
+            out = out + indent + "    i{k} = i{k} + 1\n"
+            return out
         out = out + _emit_dec(u, s.a, "ev{k}", indent + "    ", c, false, elem_shape.cat == "prim_text")
         if elem_shape.cat == "node" or elem_shape.cat == "opaque":
             out = out + indent + "    if val present_ev{k} = ev{k}:\n"
@@ -1075,10 +1130,10 @@ fn _emit_enc_decl(mut u: CodecUniverse, decl: CodecDecl) -> text:
     parts.push("    if node_absent:\n")
     parts.push("        w.reject(\"nil " + decl.name + " node\")\n")
     parts.push("        return\n")
-    parts.push("    if not rt_heap_ref_wellformed(node):\n")
+    parts.push("    if not _hc_ref_wellformed(node):\n")
     parts.push("        w.reject(\"illformed " + decl.name + " node\")\n")
     parts.push("        return\n")
-    parts.push("    if not rt_heap_ref_registered(node):\n")
+    parts.push("    if not _hc_ref_registered(node):\n")
     parts.push("        w.reject(\"unregistered " + decl.name + " node\")\n")
     parts.push("        return\n")
     var c = EmitCounter(n: 0)
@@ -1133,7 +1188,7 @@ fn _emit_enc_decl(mut u: CodecUniverse, decl: CodecDecl) -> text:
             else:
                 body.push(_emit_enc(u, f.type_text, "node." + f.binder, "    ", c, required_function_entry))
                 if decl.name == "HirModule" and f.binder == "path":
-                    body.push("    _hc_enc_default_file = _hc_module_default_file(node)\n")
+                    body.push("    _hc_enc_default_file_set(_hc_module_default_file(node))\n")
     if body.len() == 0:
         body.push("    val _leaf = 0\n")
     parts.join("") + body.join("")
@@ -1166,7 +1221,7 @@ fn _emit_dec_decl(mut u: CodecUniverse, decl: CodecDecl) -> text:
                     elif shape.cat == "prim_char":
                         parts.push("        val " + flag + " = raw{k} == \"\\\\N\"\n")
                         parts.push("        val " + target + ": char = if " + flag + ": 0 as char else: hc_read_char(r, raw{k})\n")
-                        parts.push("        if not r.ok: return nil\n")
+                        parts.push("        if not r.ok: return None\n")
                     else:
                         parts.push("        val " + flag + " = raw{k} == \"\\\\N\"\n")
                         parts.push("        val " + target + " = if " + flag + ": \"\" else: flat_pool_unescape(raw{k})\n")
@@ -1185,7 +1240,7 @@ fn _emit_dec_decl(mut u: CodecUniverse, decl: CodecDecl) -> text:
             elif nil_flags.len() > 0:
                 parts.push("        val wire_prototype = " + decl.name + "." + row.variant + "(" + _join(names, ", ") + ")\n")
                 parts.push("        if " + _join(nil_flags, " or ") + ":\n")
-                parts.push("            if not r.reserve(" + "{64 + fields.len() * 16}" + "): return nil\n")
+                parts.push("            if not r.reserve(" + "{64 + fields.len() * 16}" + "): return None\n")
                 parts.push("            var wire_nil_slots: [i64] = []\n")
                 var ni = 0
                 while ni < nil_flags.len():
@@ -1200,8 +1255,8 @@ fn _emit_dec_decl(mut u: CodecUniverse, decl: CodecDecl) -> text:
         parts.push("    None\n")
         return parts.join("")
     if decl.name == "HirModule":
-        parts.push("    val prev_default_file = _hc_dec_default_file\n")
-        parts.push("    _hc_dec_default_file = \"\"\n")
+        parts.push("    val prev_default_file = _hc_dec_default_file_get()\n")
+        parts.push("    _hc_dec_default_file_set(\"\")\n")
     var names: [text] = []
     for f in decl.fields:
         val required_function_entry = decl.name == "HirModule" and f.binder == "functions"
@@ -1214,10 +1269,10 @@ fn _emit_dec_decl(mut u: CodecUniverse, decl: CodecDecl) -> text:
             parts.push(_emit_nil_scalar_reject(u, f.type_text, "f_" + f.binder, "    ", "raw{c.n - 1}",
                 decl.name + "." + f.binder))
             if decl.name == "HirModule" and f.binder == "path":
-                parts.push("    _hc_dec_default_file = f_path\n")
+                parts.push("    _hc_dec_default_file_set(f_path)\n")
         names.push(f.binder + ": f_" + f.binder)
     if decl.name == "HirModule":
-        parts.push("    _hc_dec_default_file = prev_default_file\n")
+        parts.push("    _hc_dec_default_file_set(prev_default_file)\n")
     if decl.name == "HirExpr":
         # Expressions are also public standalone MIR artifact roots. Do not
         # expose a placeholder expression if a nested field was malformed.
@@ -1267,14 +1322,15 @@ pub fn guard_codec_encoder_v1(body: text) -> text:
     var out: [text] = [signature,
         "    if not w.enter_node(): return"]
     if name == "hc_enc_hir_module":
-        out.push("    val prev_default_file = _hc_enc_default_file")
-        out.push("    _hc_enc_default_file = \"\"")
+        out.push("    val prev_default_file = _hc_enc_default_file_get()")
+        out.push("    _hc_enc_default_file_set(\"\")")
     out.push("    " + private_name + "(w, node)")
     if name == "hc_enc_hir_module":
-        out.push("    _hc_enc_default_file = prev_default_file")
+        out.push("    _hc_enc_default_file_set(prev_default_file)")
     out.push("    w.leave_node()")
     out.push("")
-    out.push("fn " + private_name + signature.substring(split))
+    # Declared, because the last line of a body can be a call with a value.
+    out.push("fn " + private_name + signature.substring(split, signature.byte_len() - 1) + " -> ():")
     var i = 1
     while i < lines.len():
         val line = lines[i]
@@ -1291,6 +1347,186 @@ pub fn guard_codec_encoder_v1(body: text) -> text:
             out.push(indent + "    if not w.charge_work(1): return")
         i = i + 1
     out.join("\n")
+
+fn _codec_line_count(body: text) -> i64:
+    body.split("\n").len()
+
+fn _codec_is_ident_byte(ch: i64) -> bool:
+    (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+
+fn _codec_collect_hc_idents(body: text) -> [text]:
+    var out: [text] = []
+    var seen: Dict<text, bool> = {}
+    val size = body.byte_len()
+    var i = 0
+    while i < size:
+        if _codec_is_ident_byte(body.byte_at(i)):
+            val start = i
+            while i < size and _codec_is_ident_byte(body.byte_at(i)):
+                i = i + 1
+            val tok = body.substring(start, i)
+            if (tok.starts_with("hc_") or tok.starts_with("_hc_")) and not seen.contains_key(tok):
+                seen[tok] = true
+                out.push(tok)
+        else:
+            i = i + 1
+    _sort_texts(out)
+
+fn _codec_pad2(n: i64) -> text:
+    if n < 10:
+        return "0{n}"
+    "{n}"
+
+fn _codec_helper_unit_for(mut u: CodecUniverse, name: text, helper_types: [text]) -> (text, [text]):
+    if not _contains(helper_types, name):
+        return ("", [])
+    var parts: [text] = []
+    var defs: [text] = []
+    val ph_name = _placeholder_helper_name(name)
+    parts.push("fn " + ph_name + "() -> " + name + ":\n")
+    parts.push("    " + bare_placeholder_literal_v1(u, name, 0) + "\n\n")
+    defs.push(ph_name)
+    if u.is_struct(name):
+        val dec_ph_name = _dec_or_placeholder_helper_name(name)
+        parts.push("fn " + dec_ph_name + "(mut r: FlatPoolReader) -> " + name + ":\n")
+        parts.push("    if r.next_i64() == 1:\n")
+        if name == "HirExpr":
+            parts.push("        if val decoded_v1 = hc_dec_hir_expr(r): return decoded_v1\n")
+        else:
+            parts.push("        return " + dec_fn_name(name) + "(r)\n")
+        parts.push("    " + ph_name + "()\n\n")
+        defs.push(dec_ph_name)
+    (parts.join(""), defs)
+
+fn _codec_emit_common_file() -> CodecOutputFile:
+    var parts: [text] = [CODEC_GEN_HEADER]
+    parts.push("#\n# Shared state and guard helpers for the split HirModule codec shards.\n\n")
+    parts.push("use compiler.hir.hir_types.{{HirModule}}\n")
+    parts.push("use compiler.frontend.core.flat_pool_codec.{{flat_pool_unescape}}\n")
+    parts.push("use compiler.hir.hir_codec_support.{{HirCodecWriter}}\n")
+    parts.push(codec_ref_extern_lines() + "\n")
+    parts.push(_emit_default_file_helpers())
+    parts.push("export _hc_enc_default_file_get, _hc_enc_default_file_set, _hc_dec_default_file_get, _hc_dec_default_file_set, _hc_ref_wellformed, _hc_ref_registered, _hc_module_default_file, _hc_enc_span_file, _hc_dec_span_file, _hc_enc_flagged_text\n")
+    CodecOutputFile(name: "hir_codec_common.spl", body: parts.join(""))
+
+fn _codec_build_units(mut u: CodecUniverse, order: [text]) -> ([CodecEmitUnit], [text]):
+    val helper_types = _bare_field_helper_types(u, order)
+    var optional_decoders: [text] = []
+    for opaque in codec_opaque_types():
+        optional_decoders.push("hc_dec_opaque_" + _codec_snake(opaque))
+    var raw_decs: [text] = []
+    var raw_encs: [text] = []
+    for name in order:
+        val decl = u.decl_of(name)
+        raw_encs.push(guard_codec_encoder_v1(_emit_enc_decl(u, decl)) + "\n")
+        val dec = _emit_dec_decl(u, decl)
+        if dec.starts_with("fn " + dec_fn_name(name) + "(mut r: FlatPoolReader) -> " + name + "?:"):
+            optional_decoders.push(dec_fn_name(name))
+        raw_decs.push(dec + "\n")
+    var units: [CodecEmitUnit] = []
+    var i = 0
+    while i < order.len():
+        val name = order[i]
+        val enc_body = raw_encs[i]
+        units.push(CodecEmitUnit(
+            defs: [enc_fn_name(name)],
+            body: enc_body,
+            lines: _codec_line_count(enc_body)
+        ))
+        val (ph_body, ph_defs) = _codec_helper_unit_for(u, name, helper_types)
+        val dec_body = ph_body + _unwrap_optional_decoder_calls(raw_decs[i], optional_decoders)
+        var dec_defs: [text] = [dec_fn_name(name)]
+        for d in ph_defs:
+            dec_defs.push(d)
+        units.push(CodecEmitUnit(
+            defs: dec_defs,
+            body: dec_body,
+            lines: _codec_line_count(dec_body)
+        ))
+        i = i + 1
+    (units, optional_decoders)
+
+fn emit_codec_files(mut u: CodecUniverse) -> [CodecOutputFile]:
+    """Emit the thin hir_codec.spl facade, shared hir_codec_common.spl, and
+    bounded hir_codec_part_XX.spl shards (<= CODEC_SHARD_MAX_LINES each)."""
+    val order = codec_emit_order(u)
+    val (units, _) = _codec_build_units(u, order)
+    var shard_units: [[CodecEmitUnit]] = []
+    var cur: [CodecEmitUnit] = []
+    var cur_lines: i64 = 0
+    for unit in units:
+        if cur_lines > 0 and cur_lines + unit.lines > CODEC_SHARD_MAX_LINES:
+            shard_units.push(cur)
+            cur = []
+            cur_lines = 0
+        cur.push(unit)
+        cur_lines = cur_lines + unit.lines
+    if cur.len() > 0:
+        shard_units.push(cur)
+    var shard_names: [text] = []
+    var sym_owner: Dict<text, text> = {}
+    val common_mod = "hir_codec_common"
+    val common_exports = [
+        "_hc_enc_default_file_get", "_hc_enc_default_file_set",
+        "_hc_dec_default_file_get", "_hc_dec_default_file_set",
+        "_hc_ref_wellformed", "_hc_ref_registered",
+        "_hc_module_default_file", "_hc_enc_span_file",
+        "_hc_dec_span_file", "_hc_enc_flagged_text"
+    ]
+    for sym in common_exports:
+        sym_owner[sym] = common_mod
+    var si = 0
+    while si < shard_units.len():
+        val sname = "hir_codec_part_" + _codec_pad2(si)
+        shard_names.push(sname)
+        for unit in shard_units[si]:
+            for sym in unit.defs:
+                sym_owner[sym] = sname
+        si = si + 1
+    var files: [CodecOutputFile] = [_codec_emit_common_file()]
+    si = 0
+    while si < shard_units.len():
+        val sname = shard_names[si]
+        var body_parts: [text] = []
+        var export_names: [text] = []
+        for unit in shard_units[si]:
+            body_parts.push(unit.body)
+            for sym in unit.defs:
+                export_names.push(sym)
+        val combined_body = body_parts.join("")
+        var imports_by_mod: Dict<text, [text]> = {}
+        var import_mods: [text] = []
+        for tok in _codec_collect_hc_idents(combined_body):
+            if sym_owner.contains_key(tok):
+                val owner = sym_owner[tok]
+                if owner != sname:
+                    if not imports_by_mod.contains_key(owner):
+                        imports_by_mod[owner] = [tok]
+                        import_mods.push(owner)
+                    else:
+                        var list = imports_by_mod[owner]
+                        list.push(tok)
+                        imports_by_mod[owner] = list
+        var out: [text] = [CODEC_GEN_HEADER]
+        out.push("#\n# Generated HirModule codec shard " + sname + ".\n")
+        out.push("# Bounded to keep per-module MIR lowering RSS well below memory caps.\n\n")
+        out.push(codec_type_use_lines())
+        for mod_name in _sort_texts(import_mods):
+            val syms = _sort_texts(imports_by_mod[mod_name])
+            out.push("use compiler.hir.generated." + mod_name + ".{{" + _join(syms, ", ") + "}}\n")
+        out.push("\n")
+        out.push(combined_body)
+        out.push("export " + _join(export_names, ", ") + "\n")
+        files.push(CodecOutputFile(name: sname + ".spl", body: out.join("")))
+        si = si + 1
+    var facade: [text] = [CODEC_GEN_HEADER]
+    facade.push("#\n# Thin facade re-exporting split generated HirModule codec shards.\n")
+    facade.push("# HirModule <-> line blob codec. One encoder and one decoder per\n")
+    facade.push("# declaration reachable from HirModule (see codec_gen.spl for the format).\n\n")
+    for sname in shard_names:
+        facade.push("export use compiler.hir.generated." + sname + ".*\n")
+    files.push(CodecOutputFile(name: "hir_codec.spl", body: facade.join("")))
+    files
 
 fn emit_codec_file(mut u: CodecUniverse) -> text:
     var parts: [text] = [CODEC_GEN_HEADER]
@@ -1324,17 +1560,19 @@ fn emit_codec_file(mut u: CodecUniverse) -> text:
     parts.join("")
 
 fn generate_codec_into(repo_root: text, out_dir: text) -> i64:
-    """Write hir_codec.spl. Returns the number of declarations covered."""
+    """Write hir_codec.spl facade, hir_codec_common.spl, and hir_codec_part_XX.spl
+    shards. Returns the number of declarations covered."""
     val u = CodecUniverse.load(repo_root)
-    val body = emit_codec_file(u)
+    val files = emit_codec_files(u)
     dir_create_all(out_dir)
-    file_write(out_dir + "/hir_codec.spl", body)
+    for f in files:
+        file_write(out_dir + "/" + f.name, f.body)
     codec_closure(u).len()
 
 fn codec_decl_count(repo_root: text) -> i64:
     codec_closure(CodecUniverse.load(repo_root)).len()
 
-export codec_decl_sources, codec_opaque_types, CodecUniverse, CodecDecl, TypeShape
+export codec_decl_sources, codec_opaque_types, CodecUniverse, CodecDecl, TypeShape, CodecOutputFile
 export extract_codec_struct_fields, codec_closure, codec_emit_order
-export emit_codec_file, generate_codec_into, codec_decl_count, bare_placeholder_literal_v1
-export enc_fn_name, dec_fn_name, CODEC_GEN_HEADER, guard_codec_encoder_v1
+export emit_codec_file, emit_codec_files, generate_codec_into, codec_decl_count, bare_placeholder_literal_v1
+export enc_fn_name, dec_fn_name, CODEC_GEN_HEADER, CODEC_SHARD_MAX_LINES, guard_codec_encoder_v1

@@ -3,8 +3,53 @@
 # Hybrid mode: QEMU handles execution, Simple controls replay/snapshots.
 # Bridges VmReplayDriver state with a live QEMU instance via QMP + GDB MI.
 
+use std.nogc_sync_mut.io.process_ops.{shell}
 use std.nogc_sync_mut.replay.vm.vm_types.{VmConfig, VmState, VmReplayMode}
 use std.nogc_sync_mut.replay.vm.replay_driver.{VmReplayDriver, VmSnapshot}
+
+fn _qmp_escape_json_string(value: text) -> text:
+    var parts: [text] = []
+    for ch in value:
+        if ch == "\\":
+            parts.push("\\\\")
+        elif ch == "\"":
+            parts.push("\\\"")
+        elif ch == "\n":
+            parts.push("\\n")
+        elif ch == "\r":
+            parts.push("\\r")
+        elif ch == "\t":
+            parts.push("\\t")
+        elif ch.byte_len() == 1 and (ch.byte_at(0) as i64) < 32:
+            parts.push(" ")
+        else:
+            parts.push(ch)
+    parts.join("")
+
+fn _qmp_safe_socket_path(path: text) -> bool:
+    if path == "" or path.contains("\0") or path.contains("\n") or path.contains("\r") or path.contains(","):
+        return false
+    if path.contains("'") or path.contains("\"") or path.contains(";") or path.contains("|") or path.contains("`") or path.contains("$"):
+        return false
+    true
+
+fn _qmp_safe_snapshot_name(name: text) -> bool:
+    if name == "" or name.len() > 128:
+        return false
+    for ch in name:
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "-" or ch == "."
+        if not ok:
+            return false
+    true
+
+fn _qmp_sh_quote(s: text) -> text:
+    "'" + s.replace("'", "'\\''") + "'"
+
+# The QMP request that runs one human monitor command.
+@allow(primitive_api)  # reason: a command text of the QEMU monitor and a JSON text
+pub fn qmp_monitor_command_json(command: text) -> text:
+    val escaped = _qmp_escape_json_string(command)
+    "{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"" + escaped + "\"}" + "}"
 
 # ============================================================================
 # QEMU Bridge
@@ -29,12 +74,26 @@ impl QemuBridge:
             checkpoint_counter: 0
         )
 
-    fn connect() -> Result<Nil, text>:
-        val result = shell("echo '{\"execute\":\"qmp_capabilities\"}' | socat - UNIX-CONNECT:{self.qmp_socket}")
+    fn _send_qmp(payload: text) -> Result<text, text>:
+        if not _qmp_safe_socket_path(self.qmp_socket):
+            return Err("invalid QMP socket path")
+        val quoted_payload = _qmp_sh_quote(payload)
+        val quoted_sock = _qmp_sh_quote("UNIX-CONNECT:{self.qmp_socket}")
+        val result = shell("printf '%s\\n' {quoted_payload} | socat - {quoted_sock}")
         if result.exit_code != 0:
-            return Err("failed to connect to QMP at {self.qmp_socket}")
-        self.connected = true
-        Ok(nil)
+            return Err(result.stderr)
+        Ok(result.stdout)
+
+    fn connect() -> Result<Nil, text>:
+        if not _qmp_safe_socket_path(self.qmp_socket):
+            return Err("invalid QMP socket path")
+        val send_res = self._send_qmp("{\"execute\":\"qmp_capabilities\"}")
+        match send_res:
+            case Ok(_):
+                self.connected = true
+                Ok(nil)
+            case Err(_):
+                Err("failed to connect to QMP at {self.qmp_socket}")
 
     fn is_connected() -> bool:
         self.connected
@@ -42,28 +101,34 @@ impl QemuBridge:
     fn save_vm_snapshot(name: text) -> Result<text, text>:
         if not self.connected:
             return Err("not connected to QEMU")
-        val cmd = "echo '{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"savevm {name}\"}}' | socat - UNIX-CONNECT:{self.qmp_socket}"
-        val result = shell(cmd)
-        if result.exit_code != 0:
-            return Err("savevm failed: {result.stderr}")
-        self.checkpoint_names.push(name)
-        self.checkpoint_counter = self.checkpoint_counter + 1
-        Ok(name)
+        if not _qmp_safe_snapshot_name(name):
+            return Err("invalid snapshot name")
+        val send_res = self._send_qmp(qmp_monitor_command_json("savevm {name}"))
+        match send_res:
+            case Ok(_):
+                self.checkpoint_names.push(name)
+                self.checkpoint_counter = self.checkpoint_counter + 1
+                Ok(name)
+            case Err(e):
+                Err("savevm failed: {e}")
 
     fn load_vm_snapshot(name: text) -> Result<text, text>:
         if not self.connected:
             return Err("not connected to QEMU")
+        if not _qmp_safe_snapshot_name(name):
+            return Err("invalid snapshot name")
         var found = false
         for cp in self.checkpoint_names:
             if cp == name:
                 found = true
         if not found:
             return Err("snapshot '{name}' not found")
-        val cmd = "echo '{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"loadvm {name}\"}}' | socat - UNIX-CONNECT:{self.qmp_socket}"
-        val result = shell(cmd)
-        if result.exit_code != 0:
-            return Err("loadvm failed: {result.stderr}")
-        Ok(name)
+        val send_res = self._send_qmp(qmp_monitor_command_json("loadvm {name}"))
+        match send_res:
+            case Ok(_):
+                Ok(name)
+            case Err(e):
+                Err("loadvm failed: {e}")
 
     fn list_snapshots() -> [text]:
         self.checkpoint_names
@@ -71,35 +136,37 @@ impl QemuBridge:
     fn query_status() -> Result<text, text>:
         if not self.connected:
             return Err("not connected to QEMU")
-        val cmd = "echo '{\"execute\":\"query-status\"}' | socat - UNIX-CONNECT:{self.qmp_socket}"
-        val result = shell(cmd)
-        if result.exit_code != 0:
-            return Err("query-status failed")
-        Ok(result.stdout)
+        val send_res = self._send_qmp("{\"execute\":\"query-status\"}")
+        match send_res:
+            case Ok(out):
+                Ok(out)
+            case Err(_):
+                Err("query-status failed")
 
     fn stop_vm() -> Result<Nil, text>:
         if not self.connected:
             return Err("not connected to QEMU")
-        val cmd = "echo '{\"execute\":\"stop\"}' | socat - UNIX-CONNECT:{self.qmp_socket}"
-        val result = shell(cmd)
-        if result.exit_code != 0:
-            return Err("stop failed")
-        Ok(nil)
+        val send_res = self._send_qmp("{\"execute\":\"stop\"}")
+        match send_res:
+            case Ok(_):
+                Ok(nil)
+            case Err(_):
+                Err("stop failed")
 
     fn cont_vm() -> Result<Nil, text>:
         if not self.connected:
             return Err("not connected to QEMU")
-        val cmd = "echo '{\"execute\":\"cont\"}' | socat - UNIX-CONNECT:{self.qmp_socket}"
-        val result = shell(cmd)
-        if result.exit_code != 0:
-            return Err("cont failed")
-        Ok(nil)
+        val send_res = self._send_qmp("{\"execute\":\"cont\"}")
+        match send_res:
+            case Ok(_):
+                Ok(nil)
+            case Err(_):
+                Err("cont failed")
 
     fn quit_vm() -> Result<Nil, text>:
         if not self.connected:
             return Err("not connected to QEMU")
-        val cmd = "echo '{\"execute\":\"quit\"}' | socat - UNIX-CONNECT:{self.qmp_socket}"
-        shell(cmd)
+        val _ = self._send_qmp("{\"execute\":\"quit\"}")
         self.connected = false
         Ok(nil)
 

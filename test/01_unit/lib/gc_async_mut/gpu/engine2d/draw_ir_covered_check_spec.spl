@@ -1,0 +1,112 @@
+# @jit_spec_entry
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 2%
+"""Which commands the covered check of a DrawIR batch leaves out.
+
+A rectangle is left out when later opaque plain rectangles cover all of it.
+Each case gives the number of commands left out and the picture; the generated
+scenes put both of 300 scenes into one number, so one other decision shows.
+"""
+use std.spec.{describe, it, expect}
+use common.ui.draw_ir.{DrawIrCommand, DrawIrRect, DrawIrStyleProp, draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, draw_ir_rect, draw_ir_rect_bounds}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition_with_images}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val W: i32 = 40
+val H: i32 = 30
+
+fn mix(acc: i64, v: i64) -> i64:
+    (acc * 131 + v) % 2147483647
+
+# [commands left out, fingerprint of the picture], the batch placed at (ox, oy)
+fn drawn(cmds: [DrawIrCommand], ox: i32, oy: i32) -> [i64]:
+    var eng = Engine2D.create_with_backend(W, H, "software")
+    eng.clear(0xfff4f6fbu32)
+    val scene = draw_ir_composition("s", "s", "cpu", [
+        draw_ir_batch("root", "cpu", draw_ir_embedding_config("s", "root", ox, oy, W, H, 0, 1000, true), cmds)])
+    val r = engine2d_draw_ir_adv_composition_with_images(eng, scene, false, [])
+    var acc: i64 = 7
+    for p in r.pixels:
+        acc = mix(acc, p as i64)
+    [r.occluded_command_count.to_i64(), acc]
+
+fn opaque(x: i32, y: i32, w: i32, h: i32, n: i32) -> DrawIrCommand:
+    draw_ir_rect("r", x, y, w, h, 0xff000000u32 | ((n * 1973 + 517) % 65521) as u32)
+
+fn round(x: i32, y: i32, w: i32, h: i32, n: i32) -> DrawIrCommand:
+    var c = opaque(x, y, w, h, n)
+    c.computed_style = [DrawIrStyleProp(key: "border-radius", value: "4"),
+        DrawIrStyleProp(key: "border-top-left-radius", value: "4"), DrawIrStyleProp(key: "border-top-right-radius", value: "4"),
+        DrawIrStyleProp(key: "border-bottom-right-radius", value: "4"), DrawIrStyleProp(key: "border-bottom-left-radius", value: "4")]
+    c
+
+fn clipped(x: i32, y: i32, w: i32, h: i32, n: i32, clip: DrawIrRect) -> DrawIrCommand:
+    var c = opaque(x, y, w, h, n)
+    c.clip_rect = clip
+    c
+
+fn clear_of(c0: DrawIrCommand) -> DrawIrCommand:
+    var c = c0
+    c.color = (c.color & 0x00ffffffu32) | 0x80000000u32
+    c
+
+describe "the covered check of a DrawIR batch":
+    it "leaves out a rectangle whose edges all touch the later one":
+        expect(drawn([opaque(5, 5, 10, 8, 1), opaque(5, 5, 10, 8, 2)], 0, 0)).to_equal([1, 1950342048])
+
+    it "keeps a rectangle that the later one misses by one pixel on a side":
+        expect(drawn([opaque(5, 5, 10, 8, 1), opaque(6, 5, 9, 8, 2)], 0, 0)).to_equal([0, 1151904688])
+        expect(drawn([opaque(5, 5, 10, 8, 1), opaque(5, 6, 10, 7, 2)], 0, 0)).to_equal([0, 1642030632])
+        expect(drawn([opaque(5, 5, 10, 8, 1), opaque(5, 5, 9, 8, 2)], 0, 0)).to_equal([0, 231924027])
+        expect(drawn([opaque(5, 5, 10, 8, 1), opaque(5, 5, 10, 7, 2)], 0, 0)).to_equal([0, 1140940510])
+
+    it "keeps a rectangle whose neighbours only touch it":
+        expect(drawn([opaque(10, 10, 6, 6, 1), opaque(4, 10, 6, 6, 2), opaque(16, 10, 6, 6, 3), opaque(10, 4, 6, 6, 4), opaque(10, 16, 6, 6, 5)], 0, 0)).to_equal([0, 1824441694])
+
+    it "leaves out a rectangle that several later ones cover together":
+        expect(drawn([opaque(5, 5, 12, 10, 1), opaque(5, 5, 6, 10, 2), opaque(11, 5, 6, 5, 3), opaque(11, 10, 6, 5, 4)], 0, 0)).to_equal([1, 1830331706])
+        expect(drawn([opaque(5, 5, 12, 10, 1), opaque(5, 5, 6, 10, 2), opaque(11, 5, 6, 5, 3), opaque(11, 11, 6, 4, 4)], 0, 0)).to_equal([0, 2024738248])
+
+    it "counts a later rectangle that covers only the outermost line on a side":
+        expect(drawn([opaque(5, 5, 10, 8, 1), opaque(5, 5, 9, 8, 2), opaque(14, 5, 6, 8, 3)], 0, 0)).to_equal([1, 1509254372])
+        expect(drawn([opaque(5, 5, 10, 8, 1), opaque(6, 5, 9, 8, 2), opaque(0, 5, 6, 8, 3)], 0, 0)).to_equal([1, 985268566])
+        expect(drawn([opaque(5, 5, 10, 8, 1), opaque(5, 5, 10, 7, 2), opaque(5, 12, 10, 6, 3)], 0, 0)).to_equal([1, 1339746173])
+        expect(drawn([opaque(5, 5, 10, 8, 1), opaque(5, 6, 10, 7, 2), opaque(5, 0, 10, 6, 3)], 0, 0)).to_equal([1, 1652974504])
+
+    it "keeps what lies under round corners, a clear colour or a clip":
+        expect(drawn([opaque(5, 5, 12, 10, 1), round(5, 5, 12, 10, 2)], 0, 0)).to_equal([0, 739391657])
+        expect(drawn([opaque(5, 5, 12, 10, 1), clear_of(opaque(5, 5, 12, 10, 2))], 0, 0)).to_equal([0, 1776920319])
+        expect(drawn([opaque(5, 5, 12, 10, 1), clipped(5, 5, 12, 10, 2, draw_ir_rect_bounds(5, 5, 6, 10))], 0, 0)).to_equal([0, 2020735078])
+
+    it "goes by what is visible of a rectangle that leaves the surface":
+        expect(drawn([opaque(-6, -4, 14, 12, 1), opaque(0, 0, 8, 8, 2)], 0, 0)).to_equal([1, 761249245])
+        expect(drawn([opaque(30, 20, 20, 20, 1), opaque(30, 20, 10, 10, 2)], 0, 0)).to_equal([1, 601446394])
+
+    it "decides the same in 300 generated scenes":
+        var seed: i64 = 20261224
+        var left_out: i64 = 0
+        var acc: i64 = 7
+        var scene = 0
+        while scene < 300:
+            var cmds: [DrawIrCommand] = []
+            var i = 0
+            while i < 9:
+                seed = (seed * 48271) % 2147483647
+                val x = (seed % 8).to_i32() * 5 - 5
+                val y = (seed / 11 % 7).to_i32() * 5 - 5
+                val w = (seed / 101 % 5).to_i32() * 5 + (seed / 7919 % 2).to_i32() * 5
+                val h = (seed / 1009 % 5).to_i32() * 5 + (seed / 65537 % 3).to_i32()
+                val kind = seed / 104729 % 8
+                var c = opaque(x, y, w, h, i + scene * 9)
+                if kind == 0:
+                    c = round(x, y, w, h, i + scene * 9)
+                elif kind == 1:
+                    c = clear_of(c)
+                elif kind == 2:
+                    c = clipped(x, y, w, h, i + scene * 9, draw_ir_rect_bounds(5, 5, 20, 15))
+                cmds.push(c)
+                i = i + 1
+            val got = drawn(cmds, (scene % 3) * 5 - 5, (scene % 2) * 5)
+            left_out = left_out + got[0]
+            acc = mix(mix(acc, got[0]), got[1])
+            scene = scene + 1
+        expect([left_out, acc]).to_equal([121, 2088308641])

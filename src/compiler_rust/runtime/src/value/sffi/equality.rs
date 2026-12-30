@@ -5,11 +5,14 @@ use crate::value::collections::{RuntimeArray, RuntimeTuple};
 use crate::value::heap::{get_typed_ptr, registered_heap_type, HeapInt, HeapObjectType, HeapUInt};
 use crate::value::objects::{RuntimeEnum, RuntimeObject, OPTION_ENUM_ID};
 use crate::value::value_struct_layout::{
-    lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64, struct_field_valid, ValueStructFieldKind,
+    lookup_raw_value_struct_info, lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64,
+    struct_field_valid, unpack_struct_layout_field_kind, ValueStructFieldKind, RT_SFIELD_BOOL, RT_SFIELD_F32,
+    RT_SFIELD_F64, RT_SFIELD_RAW64, RT_STRUCT_LAYOUT_HAS_VTABLE_BIT,
 };
 use crate::value::{tags, RuntimeString};
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_value_eq(a: RuntimeValue, b: RuntimeValue) -> u8 {
     if value_eq(a, b) {
         1
@@ -24,6 +27,7 @@ pub extern "C" fn rt_value_compare(a: RuntimeValue, b: RuntimeValue) -> i64 {
     value_compare(a, b)
 }
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_native_eq(a: i64, b: i64) -> i64 {
     let au = a as u64;
     let bu = b as u64;
@@ -89,8 +93,92 @@ pub extern "C" fn rt_native_neq(a: i64, b: i64) -> i64 {
 pub extern "C" fn rt_native_cmp(a: i64, b: i64) -> i64 {
     let au = a as u64;
     let bu = b as u64;
+    let av = RuntimeValue::from_raw(au);
+    let bv = RuntimeValue::from_raw(bu);
+    let ta = if (au & tags::TAG_MASK) == tags::TAG_HEAP {
+        registered_heap_type(av)
+    } else {
+        None
+    };
+    let tb = if (bu & tags::TAG_MASK) == tags::TAG_HEAP {
+        registered_heap_type(bv)
+    } else {
+        None
+    };
+    if ta == Some(HeapObjectType::String) || tb == Some(HeapObjectType::String) {
+        if ta == Some(HeapObjectType::String) && tb == Some(HeapObjectType::String) {
+            return rt_value_compare(av, bv);
+        }
+    }
+    if ta == Some(HeapObjectType::Float) || tb == Some(HeapObjectType::Float) {
+        let lf = if ta == Some(HeapObjectType::Float) {
+            av.as_float()
+        } else if ta == Some(HeapObjectType::UInt) {
+            unsafe { (*typed::<HeapUInt>(av)).value as f64 }
+        } else if ta == Some(HeapObjectType::Int) {
+            unsafe { (*typed::<HeapInt>(av)).value as f64 }
+        } else {
+            a as f64
+        };
+        let rf = if tb == Some(HeapObjectType::Float) {
+            bv.as_float()
+        } else if tb == Some(HeapObjectType::UInt) {
+            unsafe { (*typed::<HeapUInt>(bv)).value as f64 }
+        } else if tb == Some(HeapObjectType::Int) {
+            unsafe { (*typed::<HeapInt>(bv)).value as f64 }
+        } else {
+            b as f64
+        };
+        return compare_f64(lf, rf);
+    }
+    if ta == Some(HeapObjectType::UInt) || tb == Some(HeapObjectType::UInt) {
+        let ls = if ta == Some(HeapObjectType::UInt) {
+            0
+        } else if ta == Some(HeapObjectType::Int) {
+            unsafe { (*typed::<HeapInt>(av)).value }
+        } else {
+            a
+        };
+        let rs = if tb == Some(HeapObjectType::UInt) {
+            0
+        } else if tb == Some(HeapObjectType::Int) {
+            unsafe { (*typed::<HeapInt>(bv)).value }
+        } else {
+            b
+        };
+        if ta != Some(HeapObjectType::UInt) && ls < 0 {
+            return -1;
+        }
+        if tb != Some(HeapObjectType::UInt) && rs < 0 {
+            return 1;
+        }
+        let lu = if ta == Some(HeapObjectType::UInt) {
+            unsafe { (*typed::<HeapUInt>(av)).value }
+        } else {
+            ls as u64
+        };
+        let ru = if tb == Some(HeapObjectType::UInt) {
+            unsafe { (*typed::<HeapUInt>(bv)).value }
+        } else {
+            rs as u64
+        };
+        return compare_u64(lu, ru);
+    }
+    if ta == Some(HeapObjectType::Int) || tb == Some(HeapObjectType::Int) {
+        let li = if ta == Some(HeapObjectType::Int) {
+            unsafe { (*typed::<HeapInt>(av)).value }
+        } else {
+            a
+        };
+        let ri = if tb == Some(HeapObjectType::Int) {
+            unsafe { (*typed::<HeapInt>(bv)).value }
+        } else {
+            b
+        };
+        return compare_i64(li, ri);
+    }
     if (au & tags::TAG_MASK) == tags::TAG_HEAP && (bu & tags::TAG_MASK) == tags::TAG_HEAP {
-        return rt_value_compare(RuntimeValue::from_raw(au), RuntimeValue::from_raw(bu));
+        return rt_value_compare(av, bv);
     }
     if a < b {
         -1
@@ -179,6 +267,13 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                 hash.wrapping_mul(0x100000001b3) ^ value_hash_inner((*ep).payload, depth + 1)
             }
         }
+        Some(HeapObjectType::Unit) => {
+            let up = typed::<crate::value::heap::HeapUnit>(v);
+            unsafe {
+                let hash = fnv1a_bits((*up).unit_type_id);
+                hash.wrapping_mul(0x100000001b3) ^ value_hash_inner((*up).inner_tagged_val, depth + 1)
+            }
+        }
         Some(HeapObjectType::Array) => {
             let ap = typed::<RuntimeArray>(v);
             unsafe {
@@ -207,7 +302,12 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                         // array and an equal tagged one share a bucket: inline
                         // ints hash their tagged word, wide ones (HeapInt /
                         // HeapUInt) hash `value ^ tag`. No box is allocated.
-                        if RuntimeValue::fits_inline_int(signed) {
+                        let inline = if (*ap).is_lazy_words() {
+                            RuntimeValue::fits_inline_int(signed)
+                        } else {
+                            word <= ((1u64 << 60) - 1)
+                        };
+                        if inline {
                             value_hash_inner(RuntimeValue::from_int(signed), depth + 1)
                         } else {
                             fnv1a_bits(word ^ 0x5549_4e54_5f55_3634)
@@ -294,6 +394,64 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                 }
                 return hash;
             }
+            if let Some((base, bytes, layout_desc)) = lookup_raw_value_struct_info(v) {
+                let words = bytes / 8;
+                let start_word = if (layout_desc & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 && words > 0 {
+                    1
+                } else {
+                    0
+                };
+                let user_bytes = (bytes - start_word * 8) as u64;
+                let mut hash = fnv1a_bits(user_bytes ^ 0x5354_5255_4354_5631);
+                for w_idx in start_word..words {
+                    let off = (w_idx * 8) as u32;
+                    let w = unsafe { read_struct_u64(base, off) };
+                    let fh = match unpack_struct_layout_field_kind(layout_desc, w_idx - start_word) {
+                        RT_SFIELD_RAW64 => fnv1a_bits(w),
+                        RT_SFIELD_BOOL => fnv1a_bits(u64::from(w != 0)),
+                        RT_SFIELD_F64 => {
+                            let mut d = f64::from_bits(w);
+                            if d == 0.0 {
+                                d = 0.0;
+                            }
+                            fnv1a_bits(d.to_bits())
+                        }
+                        RT_SFIELD_F32 => {
+                            let mut d = f64::from(f32::from_bits(w as u32));
+                            if d == 0.0 {
+                                d = 0.0;
+                            }
+                            fnv1a_bits(d.to_bits())
+                        }
+                        _ => {
+                            let rv = RuntimeValue::from_raw(w);
+                            if rv.tag() == tags::TAG_HEAP
+                                && (registered_heap_type(rv).is_some()
+                                    || lookup_value_struct(rv).is_some()
+                                    || lookup_raw_value_struct_info(rv).is_some())
+                            {
+                                value_hash_inner(rv, depth + 1)
+                            } else {
+                                fnv1a_bits(w)
+                            }
+                        }
+                    };
+                    hash = hash.wrapping_mul(0x100000001b3) ^ fh;
+                }
+                let tail = bytes & 7;
+                if tail != 0 {
+                    let mut tail_word = 0u64;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (base + words * 8) as *const u8,
+                            (&mut tail_word as *mut u64) as *mut u8,
+                            tail,
+                        );
+                    }
+                    hash = hash.wrapping_mul(0x100000001b3) ^ fnv1a_bits(tail_word);
+                }
+                return hash;
+            }
             fnv1a_bits(v.to_raw())
         }
         _ => fnv1a_bits(v.to_raw()),
@@ -377,6 +535,14 @@ unsafe fn heap_value_eq(
         (Some(HeapObjectType::Int), Some(HeapObjectType::Int)) => {
             (*typed::<HeapInt>(a)).value == (*typed::<HeapInt>(b)).value
         }
+        (Some(HeapObjectType::Unit), Some(HeapObjectType::Unit)) => {
+            let ua = typed::<crate::value::heap::HeapUnit>(a);
+            let ub = typed::<crate::value::heap::HeapUnit>(b);
+            if (*ua).unit_type_id != (*ub).unit_type_id {
+                return false;
+            }
+            value_eq_inner((*ua).inner_tagged_val, (*ub).inner_tagged_val, visited)
+        }
         (Some(HeapObjectType::Enum), Some(HeapObjectType::Enum)) => {
             let ea = typed::<RuntimeEnum>(a);
             let eb = typed::<RuntimeEnum>(b);
@@ -414,16 +580,89 @@ unsafe fn heap_value_eq(
     }
 }
 
+unsafe fn raw_value_struct_eq(
+    a: RuntimeValue,
+    b: RuntimeValue,
+    visited: &mut Vec<(usize, usize)>,
+) -> bool {
+    let Some((base_a, bytes_a, layout_a)) = lookup_raw_value_struct_info(a) else {
+        return false;
+    };
+    let Some((base_b, bytes_b, layout_b)) = lookup_raw_value_struct_info(b) else {
+        return false;
+    };
+    if bytes_a == 0 || bytes_a != bytes_b {
+        return false;
+    }
+    if base_a == base_b {
+        return true;
+    }
+    let pair = (base_a, base_b);
+    if visited.contains(&pair) {
+        return true;
+    }
+    if visited.len() >= MAX_ARRAY_EQ_PAIRS {
+        return false;
+    }
+    visited.push(pair);
+    let layout = if layout_a != 0 { layout_a } else { layout_b };
+    let words = bytes_a / 8;
+    let start_word = if (layout & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 && words > 0 {
+        1
+    } else {
+        0
+    };
+    let mut equal = true;
+    for w_idx in start_word..words {
+        let off = (w_idx * 8) as u32;
+        let wa = read_struct_u64(base_a, off);
+        let wb = read_struct_u64(base_b, off);
+        let field_eq = match unpack_struct_layout_field_kind(layout, w_idx - start_word) {
+            RT_SFIELD_RAW64 => wa == wb,
+            RT_SFIELD_BOOL => (wa != 0) == (wb != 0),
+            RT_SFIELD_F64 => f64::from_bits(wa) == f64::from_bits(wb),
+            RT_SFIELD_F32 => f32::from_bits(wa as u32) == f32::from_bits(wb as u32),
+            _ => {
+                if wa == wb {
+                    let rv = RuntimeValue::from_raw(wa);
+                    !rv.as_heap_float_ptr().is_some_and(|p| (*p).value.is_nan())
+                } else {
+                    let fa = RuntimeValue::from_raw(wa);
+                    let fb = RuntimeValue::from_raw(wb);
+                    if fa.tag() == tags::TAG_HEAP && fb.tag() == tags::TAG_HEAP {
+                        value_eq_inner(fa, fb, visited)
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+        if !field_eq {
+            equal = false;
+            break;
+        }
+    }
+    if equal && (bytes_a & 7) != 0 {
+        let tail = bytes_a & 7;
+        let mut ta = 0u64;
+        let mut tb = 0u64;
+        std::ptr::copy_nonoverlapping((base_a + words * 8) as *const u8, (&mut ta as *mut u64) as *mut u8, tail);
+        std::ptr::copy_nonoverlapping((base_b + words * 8) as *const u8, (&mut tb as *mut u64) as *mut u8, tail);
+        equal = ta == tb;
+    }
+    visited.pop();
+    equal
+}
+
 unsafe fn typed_value_struct_eq(
     a: RuntimeValue,
     b: RuntimeValue,
     visited: &mut Vec<(usize, usize)>,
 ) -> bool {
-    let Some((base_a, type_a, layout)) = lookup_value_struct(a) else {
-        return false;
-    };
-    let Some((base_b, type_b, _)) = lookup_value_struct(b) else {
-        return false;
+    let (Some((base_a, type_a, layout)), Some((base_b, type_b, _))) =
+        (lookup_value_struct(a), lookup_value_struct(b))
+    else {
+        return raw_value_struct_eq(a, b, visited);
     };
     if type_a != type_b {
         return false;
@@ -652,26 +891,43 @@ fn value_compare(a: RuntimeValue, b: RuntimeValue) -> i64 {
     // them by pointer. Compare a heap-boxed float (and any int/float mix that
     // involves one) by numeric value instead. The legacy inline TAG_FLOAT arms
     // are left intact for backward compatibility.
+    let a_signed = a.as_heap_i64().or_else(|| a.is_int().then(|| a.as_int()));
+    let b_signed = b.as_heap_i64().or_else(|| b.is_int().then(|| b.as_int()));
+
     if (a.is_float() && a.is_heap()) || (b.is_float() && b.is_heap()) {
         if a.is_float() && b.is_float() {
             return compare_f64(a.as_float(), b.as_float());
         }
-        if a.is_float() && b.is_int() {
-            return compare_f64(a.as_float(), b.as_int() as f64);
+        if a.is_float() {
+            if let Some(bu) = b.as_heap_u64() {
+                return compare_f64(a.as_float(), bu as f64);
+            }
+            if let Some(bi) = b_signed {
+                return compare_f64(a.as_float(), bi as f64);
+            }
         }
-        if a.is_int() && b.is_float() {
-            return compare_f64(a.as_int() as f64, b.as_float());
+        if b.is_float() {
+            if let Some(au) = a.as_heap_u64() {
+                return compare_f64(au as f64, b.as_float());
+            }
+            if let Some(ai) = a_signed {
+                return compare_f64(ai as f64, b.as_float());
+            }
         }
         // Float vs non-numeric heap/special: fall through to tag ordering.
     }
 
     match (a.as_heap_u64(), b.as_heap_u64()) {
         (Some(left), Some(right)) => return compare_u64(left, right),
-        (Some(_), None) if b.is_int() && b.as_int() < 0 => return 1,
-        (Some(left), None) if b.is_int() => return compare_u64(left, b.as_int() as u64),
-        (None, Some(_)) if a.is_int() && a.as_int() < 0 => return -1,
-        (None, Some(right)) if a.is_int() => return compare_u64(a.as_int() as u64, right),
+        (Some(_), None) if b_signed.is_some_and(|bi| bi < 0) => return 1,
+        (Some(left), None) if b_signed.is_some() => return compare_u64(left, b_signed.unwrap() as u64),
+        (None, Some(_)) if a_signed.is_some_and(|ai| ai < 0) => return -1,
+        (None, Some(right)) if a_signed.is_some() => return compare_u64(a_signed.unwrap() as u64, right),
         _ => {}
+    }
+
+    if let (Some(ai), Some(bi)) = (a_signed, b_signed) {
+        return compare_i64(ai, bi);
     }
 
     match (a.tag(), b.tag()) {

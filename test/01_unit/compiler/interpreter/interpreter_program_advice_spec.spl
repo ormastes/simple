@@ -1,0 +1,146 @@
+# @cover src/compiler/70.backend/backend/interpreter_aop_weave.spl
+"""
+# Interpreter: AOP rules of the whole program
+
+`simple run` interprets the modules of a program. A rule declared in one
+module applies to the functions of every module, an advice that returns an
+`Err` stops the call, and a rule the interpreter cannot run is refused. It
+used to skip all three without a message. The fixture `aop_attr_advice` holds
+the output of the native build.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.jit_interpreter.{JitInterpreterBackend, JitInterpreterConfig}
+
+fn advice_run(names: [text], texts: [text]) -> text:
+    """The result of `main` of the first module; every module is loaded."""
+    var sources: [SourceFile] = []
+    var modules: Dict<text, ParserModule> = {}
+    for i in 0..names.len():
+        val path = names[i].replace(".", "/") + ".spl"
+        sources.push(SourceFile(path: path, content: texts[i], module_name: names[i]))
+        modules[names[i]] = parse_full_frontend(texts[i], path, names[i], Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for name in names:
+        var lowering = hirlowering_for_module(name.replace(".", "/") + ".spl", surfaces)
+        lowered[name] = lowering.lower_parser_module_unstub(modules[name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir: " + lowering.errors[0].message
+    # The driver may list one module under several keys.
+    lowered["again"] = lowered[names[names.len() - 1]]
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[names[0]], none, lowered):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+fn jit_run(source: text, config: JitInterpreterConfig) -> text:
+    """The integer result of `main` on the backend that compiles hot functions."""
+    val path = "hot.spl"
+    var modules: Dict<text, ParserModule> = {}
+    modules["hot"] = parse_full_frontend(source, path, "hot", Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: path, content: source, module_name: "hot")]).unwrap()
+    var lowering = hirlowering_for_module(path, surfaces)
+    val hir = lowering.lower_module(modules["hot"])
+    if lowering.errors.len() > 0:
+        return "hir: " + lowering.errors[0].message
+    var backend = JitInterpreterBackend.new(config)
+    match backend.process_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "{n} compiled {backend.jit_compiled.len()}"
+        case Ok(_): "no integer"
+        case Err(e): "error: " + e.message
+
+val HOT = "pub fn count(n: i64) -> i64:\n    n + 1\nfn main() -> i64:\n    var total = 0\n    for i in 0..6:\n        total = total + count(i)\n    total\n"
+
+val FIXTURE = "test/fixtures/aop_attr_advice/"
+
+fn guard_without_field_rules() -> text:
+    var kept: [text] = []
+    for line in file_read(FIXTURE + "guard.spl").split("\n"):
+        if not line.contains("get(Vault.secret)"):
+            kept.push(line)
+    kept.join("\n")
+
+fn fixture_run(body: text, guard: text) -> text:
+    val head = "use aop_attr_advice.guard_log.\{take_trace\}\nuse aop_attr_advice.guard\nuse aop_attr_advice.vault.\{Vault, Door, read_secret, get_label, sealed, opened, sealed_count, erase\}\nuse aop_attr_advice.plain.\{plain_value\}\n\nfn main() -> text:\n    val v = Vault(label: 5, secret: 7)\n"
+    val dir = "aop_attr_advice."
+    advice_run([dir + "main", dir + "guard_log", dir + "helper", dir + "guard", dir + "vault", dir + "plain"],
+        [head + body, file_read(FIXTURE + "guard_log.spl"), file_read(FIXTURE + "helper.spl"), guard, file_read(FIXTURE + "vault.spl"), file_read(FIXTURE + "plain.spl")])
+
+fn rules_run(rules: text, body: text) -> text:
+    """One module with `rules`, one with the functions they name."""
+    val work = "use log.\{note\}\npub fn work(n: i64) -> Result<i64, text>:\n    note(\"work\")\n    if n < 0: return Err(\"negative\")\n    Ok(n)\n\npub fn count(n: i64) -> i64:\n    note(\"count\")\n    n\n"
+    val log = "var seen: [text] = []\npub fn note(event: text):\n    seen.push(event)\npub fn trace() -> text:\n    seen.join(\",\")\n"
+    val main_ = "use log.\{trace\}\nuse work.\{work, count\}\nuse rules\nfn show(r: Result<i64, text>) -> text:\n    match r:\n        case Ok(n): \"ok \{n\}\"\n        case Err(e): \"err \{e\}\"\nfn main() -> text:\n" + body
+    advice_run(["main", "log", "work", "rules"], [main_, log, work, "use log.\{note\}\n" + rules])
+
+val DENY = "pub fn deny() -> Result<(), text>:\n    note(\"deny\")\n    Err(\"no entry\")\npub fn pass_on() -> Result<(), text>:\n    note(\"pass\")\n    Ok(())\npub fn first():\n    note(\"first\")\npub fn later():\n    note(\"later\")\npub fn failed():\n    note(\"failed\")\n"
+
+describe "Interpreter: a rule of another module":
+    it "runs before a function, by name and by attribute":
+        val body = "    val a = read_secret(v)\n    \"\{a\}:\{take_trace()\}\"\n"
+        expect(fixture_run(body, guard_without_field_rules())).to_equal("7:exec,exec_attr")
+        val plain = "    val a = plain_value()\n    \"\{a\}:\{take_trace()\}\"\n"
+        expect(fixture_run(plain, guard_without_field_rules())).to_equal("8:exec,exec_not_attr")
+
+    it "runs before a method":
+        val body = "    val a = v.open()\n    val t = take_trace()\n    val b = Door(n: 3).open()\n    \"\{a\}:\{t\} \{b\}:\{take_trace()\}\"\n"
+        expect(fixture_run(body, guard_without_field_rules())).to_equal("7:open_attr 3:open_not_attr")
+
+    it "runs an imported advice function and an attribute rule":
+        val body = "    val a = get_label(v)\n    val t = take_trace()\n    val b = erase()\n    \"\{a\}:\{t\} \{b\}:\{take_trace()\}\"\n"
+        expect(fixture_run(body, guard_without_field_rules())).to_equal("5:label 3:role")
+
+    it "runs after a success and after an error":
+        val rules = DENY + "on pc\{ execution(* work(..)) \} use later after_success priority 10\non pc\{ execution(* work(..)) \} use failed after_error priority 10\n"
+        expect(rules_run(rules, "    val a = show(work(1))\n    val b = show(work(-1))\n    \"\{a\} \{b\} \{trace()\}\"\n")).to_equal("ok 1 err negative work,later,work,failed")
+
+    it "leaves a function that no rule names alone":
+        val rules = DENY + "on pc\{ execution(* work(..)) \} use first before priority 10\n"
+        expect(rules_run(rules, "    val a = count(4)\n    \"\{a\} \{trace()\}\"\n")).to_equal("4 count")
+
+describe "Interpreter: an advice that denies":
+    it "stops the call and returns its Err":
+        val rules = DENY + "on pc\{ execution(* work(..)) \} use deny before priority 10\n"
+        expect(rules_run(rules, "    val a = show(work(1))\n    \"\{a\} \{trace()\}\"\n")).to_equal("err no entry deny")
+
+    it "lets the call run when it returns Ok, and stops later advice when it denies":
+        val open = DENY + "on pc\{ execution(* work(..)) \} use pass_on before priority 10\n"
+        expect(rules_run(open, "    val a = show(work(1))\n    \"\{a\} \{trace()\}\"\n")).to_equal("ok 1 pass,work")
+        val order = DENY + "on pc\{ execution(* work(..)) \} use first before priority 1\non pc\{ execution(* work(..)) \} use deny before priority 9\n"
+        expect(rules_run(order, "    val a = show(work(1))\n    \"\{a\} \{trace()\}\"\n")).to_equal("err no entry deny")
+
+    it "stops the program when the function returns no Result":
+        val rules = DENY + "on pc\{ execution(* count(..)) \} use deny before priority 10\n"
+        expect(rules_run(rules, "    val a = count(4)\n    \"\{a\} \{trace()\}\"\n")).to_start_with("error: advice rules.deny denied work.count")
+
+    it "stops the program when the advice itself fails":
+        val rules = DENY + "pub fn breaks():\n    val xs = [1]\n    note(\"\{xs[5]\}\")\non pc\{ execution(* count(..)) \} use breaks before priority 10\n"
+        expect(rules_run(rules, "    \"\{count(4)\}\"\n")).to_start_with("error: ")
+
+describe "Interpreter: a rule it cannot run":
+    it "refuses get and set rules":
+        expect(fixture_run("    \"\{read_secret(v)\}\"\n", file_read(FIXTURE + "guard.spl"))).to_contain("get/set rules")
+        expect(rules_run(DENY + "on pc\{ set(Box.n) \} use first before priority 10\n", "    \"\{count(4)\}\"\n")).to_contain("get/set rules")
+
+    it "refuses around advice and an advice function that does not exist":
+        expect(rules_run(DENY + "on pc\{ execution(* count(..)) \} use first around priority 10\n", "    \"\{count(4)\}\"\n")).to_contain("around")
+        expect(rules_run("on pc\{ execution(* count(..)) \} use nowhere before priority 10\n", "    \"\{count(4)\}\"\n")).to_contain("nowhere")
+
+describe "Backend that compiles hot functions":
+    it "runs the advice of a function it would compile":
+        val deny = "pub fn deny() -> Result<(), text>:\n    Err(\"no entry\")\n" + HOT + "on pc\{ execution(* count(..)) \} use deny before priority 10\n"
+        expect(jit_run(HOT, JitInterpreterConfig.hybrid(2))).to_start_with("21 compiled")
+        for config in [JitInterpreterConfig.hybrid(2), JitInterpreterConfig.always_jit()]:
+            expect(jit_run(deny, config)).to_start_with("error: advice hot.deny denied hot.count")

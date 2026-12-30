@@ -311,6 +311,26 @@ impl Lowerer {
                         _ => {}
                     }
                 }
+                if let Some(HirType::Array { element, size }) = self.module.types.get(recv_ty) {
+                    let (element, size) = (*element, *size);
+                    match method.as_str() {
+                        "concat" if args.len() == 1 => {
+                            return Ok(if size.is_none() {
+                                recv_ty
+                            } else {
+                                self.module.types.register(HirType::Array { element, size: None })
+                            });
+                        }
+                        "sum" if args.is_empty() => {
+                            return Ok(if matches!(element, TypeId::F32 | TypeId::F64) {
+                                TypeId::F64
+                            } else {
+                                TypeId::I64
+                            });
+                        }
+                        _ => {}
+                    }
+                }
                 let method_ty = self.method_return_type_marking_guess(recv_ty, method);
                 if method_ty != TypeId::ANY {
                     return Ok(method_ty);

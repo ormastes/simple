@@ -1,0 +1,126 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_build.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# Native + HIR reproducer & prevention spec for
+# sort_of_plain_records_leaves_the_order_unchanged_2026-12-26:
+# 1. Plain structs/classes without `<` are a compile error in sort/sorted/min/max
+#    naming the type and the cure (declare < or use sort_by).
+# 2. Structs/classes declaring `__lt__`, bool, char, and tuples of ordered types
+#    order stably natively in sort(), sorted(), min(), and max().
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+
+val STRUCT_LT_SRC = """struct Entry:
+    key: i64
+    tag: i64
+
+impl Entry:
+    fn __lt__(other: Entry) -> bool:
+        self.key < other.key
+
+fn main() -> i64:
+    var xs = [Entry(key: 9, tag: 1), Entry(key: 4, tag: 2), Entry(key: 5, tag: 3)]
+    val ys = xs.sorted()
+    val lo = xs.min()!
+    val hi = xs.max()!
+    val orig = xs[0].key
+    xs.sort()
+    var big: [Entry] = []
+    var i = 18
+    while i >= 1:
+        big.push(Entry(key: i % 5, tag: 100 - i))
+        i = i - 1
+    big.sort()
+    var stable = true
+    var k = 1
+    while k < big.len():
+        if big[k].key < big[k - 1].key:
+            stable = false
+        if big[k].key == big[k - 1].key and big[k].tag < big[k - 1].tag:
+            stable = false
+        k = k + 1
+    val s = if stable: 1 else: 0
+    print "{orig}{ys[0].key}{xs[0].key}{xs[1].key}{lo.key}{hi.key} {s}"
+    0
+"""
+
+val CLASS_LT_SRC = """class Item:
+    score: i64
+
+impl Item:
+    fn __lt__(other: Item) -> bool:
+        self.score < other.score
+
+fn main() -> i64:
+    var xs = [Item(score: 7), Item(score: 2), Item(score: 5)]
+    val ys = xs.sorted()
+    val lo = xs.min()!
+    val hi = xs.max()!
+    xs.sort()
+    print "{ys[0].score}{xs[0].score}{xs[2].score}{lo.score}{hi.score}"
+    0
+"""
+
+val BOOL_CHAR_TUPLE_SRC = """fn main() -> i64:
+    var bs = [true, false, true, false]
+    val bq = bs.sorted()
+    bs.sort()
+    val b_ok = (not bs[0]) and (not bs[1]) and bs[2] and bs[3] and (not bq[0]) and bq[3]
+    var cs = ['c', 'a', 'b']
+    val cq = cs.sorted()
+    val clo = cs.min()!
+    val chi = cs.max()!
+    cs.sort()
+    val c_ok = cs[0] == 'a' and cs[1] == 'b' and cs[2] == 'c' and cq[0] == 'a' and clo == 'a' and chi == 'c'
+    var ts: [(i64, text)] = [(2, "b"), (1, "z"), (1, "a"), (2, "a")]
+    val tq = ts.sorted()
+    ts.sort()
+    val t_ok = ts[0].0 == 1 and ts[0].1 == "a" and ts[1].1 == "z" and ts[2].0 == 2 and ts[2].1 == "a" and ts[3].1 == "b" and tq[0].1 == "a"
+    if b_ok and c_ok and t_ok:
+        print "OK"
+    else:
+        print "BAD"
+    0
+"""
+
+describe "native + HIR sort/sorted/min/max on plain records, __lt__, bool, char, tuples":
+    if host_os() == "linux":
+        it "refuses the tracked fixture sort_plain_records.spl at compile time":
+            val fixture = file_read("test/fixtures/repro/rel100_c21f_c/sort_plain_records.spl")
+            val err = native_program_build(fixture, "native_sort_plain_fixture")
+            expect(err).to_contain("Pt")
+            expect(err).to_contain("without an order")
+            expect(err).to_contain("declare <")
+            expect(err).to_contain("sort_by")
+
+        it "refuses plain class, struct with value field, empty typed record array, and tuple with unorderable record":
+            val class_src = "class Item:\n    score: i64\nfn main() -> i64:\n    var xs = [Item(score: 3), Item(score: 1)]\n    xs.sort()\n    0\n"
+            val class_err = native_program_build(class_src, "native_sort_plain_class")
+            expect(class_err).to_contain("Item")
+            expect(class_err).to_contain("declare <")
+            expect(class_err).to_contain("sort_by")
+
+            val box_src = "struct Box:\n    value: i64\nfn main() -> i64:\n    val xs = [Box(value: 9), Box(value: 4)]\n    val ys = xs.sorted()\n    ys[0].value\n"
+            val box_err = native_program_build(box_src, "native_sort_plain_box")
+            expect(box_err).to_contain("Box")
+            expect(box_err).to_contain("without an order")
+
+            val empty_src = "struct Pt:\n    x: i64\nfn main() -> i64:\n    var ps: [Pt] = []\n    ps.sort()\n    0\n"
+            val empty_err = native_program_build(empty_src, "native_sort_plain_empty")
+            expect(empty_err).to_contain("Pt")
+            expect(empty_err).to_contain("without an order")
+
+            val tup_src = "struct Pt:\n    x: i64\nfn main() -> i64:\n    var ts: [(Pt, i64)] = [(Pt(x: 2), 1), (Pt(x: 1), 2)]\n    ts.sort()\n    0\n"
+            val tup_err = native_program_build(tup_src, "native_sort_plain_tuple")
+            expect(tup_err).to_contain("Pt")
+            expect(tup_err).to_contain("without an order")
+
+        it "orders structs declaring __lt__ stably natively in sort/sorted/min/max":
+            expect(native_program_output(STRUCT_LT_SRC, "native_sort_struct_lt")).to_equal("944549 1\n")
+
+        it "orders classes declaring __lt__ natively in sort/sorted/min/max":
+            expect(native_program_output(CLASS_LT_SRC, "native_sort_class_lt")).to_equal("22727\n")
+
+        it "orders bool, char, and tuples of ordered types natively":
+            expect(native_program_output(BOOL_CHAR_TUPLE_SRC, "native_sort_bool_char_tuple")).to_equal("OK\n")

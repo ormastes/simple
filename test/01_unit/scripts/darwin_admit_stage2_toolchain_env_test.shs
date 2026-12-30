@@ -1,0 +1,88 @@
+#!/bin/sh
+# Unit tests for Darwin SDKROOT / MACOSX_DEPLOYMENT_TARGET defaults in
+# scripts/bootstrap/lib/admit-stage2-toolchain-env.shs.
+set -eu
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-darwin-admit-env.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+
+checked=0
+fail() { printf 'FAIL — %s\n' "$1" >&2; exit 1; }
+want() {
+    if [ "$1" != "$2" ]; then
+        fail "$3: got '$1', want '$2'"
+    fi
+    checked=$((checked + 1))
+}
+
+fake_bin="$scratch/bin"
+mkdir -p "$fake_bin"
+cat >"$fake_bin/xcrun" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--sdk" ] && [ "$2" = "macosx" ]; then
+    case "$3" in
+        --show-sdk-path) echo "/fake/MacOSX26.2.sdk"; exit 0 ;;
+        --show-sdk-version) echo "26.2"; exit 0 ;;
+    esac
+fi
+exit 1
+EOF
+chmod +x "$fake_bin/xcrun"
+
+# 1. Darwin with both unset populates both from xcrun.
+out=$(
+    env -i PATH="$fake_bin:/usr/bin:/bin" sh -c '
+        . "$1/scripts/bootstrap/lib/admit-stage2-toolchain-env.shs"
+        admit_stage2_toolchain_env aarch64-apple-darwin "$1"
+        printf "%s|%s\n" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}"
+    ' sh "$repo"
+)
+want "$out" "/fake/MacOSX26.2.sdk|26.2" "darwin unset defaults"
+
+# 2. Darwin preserves explicit caller values.
+out=$(
+    env -i PATH="$fake_bin:/usr/bin:/bin" \
+        SDKROOT="/explicit/MacOSX15.0.sdk" \
+        MACOSX_DEPLOYMENT_TARGET="15.0" \
+        sh -c '
+            . "$1/scripts/bootstrap/lib/admit-stage2-toolchain-env.shs"
+            admit_stage2_toolchain_env aarch64-apple-darwin "$1"
+            printf "%s|%s\n" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}"
+        ' sh "$repo"
+)
+want "$out" "/explicit/MacOSX15.0.sdk|15.0" "darwin explicit overrides"
+
+# 3. Darwin fills only the unset variable when one is explicit.
+out=$(
+    env -i PATH="$fake_bin:/usr/bin:/bin" \
+        SDKROOT="/explicit/MacOSX15.0.sdk" \
+        sh -c '
+            . "$1/scripts/bootstrap/lib/admit-stage2-toolchain-env.shs"
+            admit_stage2_toolchain_env aarch64-apple-darwin "$1"
+            printf "%s|%s\n" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}"
+        ' sh "$repo"
+)
+want "$out" "/explicit/MacOSX15.0.sdk|26.2" "darwin partial override"
+
+# 4. Darwin without xcrun on PATH stays clean (rc=0, empty).
+out=$(
+    env -i PATH="$scratch/empty" /bin/sh -c '
+        . "$1/scripts/bootstrap/lib/admit-stage2-toolchain-env.shs"
+        admit_stage2_toolchain_env aarch64-apple-darwin "$1"
+        printf "%s|%s\n" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}"
+    ' sh "$repo"
+)
+want "$out" "|" "darwin no xcrun"
+
+# 5. Non-Darwin triple leaves SDKROOT/MACOSX_DEPLOYMENT_TARGET untouched.
+out=$(
+    env -i PATH="$fake_bin:/usr/bin:/bin" sh -c '
+        . "$1/scripts/bootstrap/lib/admit-stage2-toolchain-env.shs"
+        admit_stage2_toolchain_env x86_64-unknown-linux-gnu "$1"
+        printf "%s|%s\n" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}"
+    ' sh "$repo"
+)
+want "$out" "|" "linux untouched"
+
+echo "PASS — $checked Darwin admit-stage2-toolchain-env checks passed"

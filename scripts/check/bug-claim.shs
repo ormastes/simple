@@ -579,10 +579,12 @@ REAL_DB="$DB"
 LOCKDIR="$LEGACY_DB.lock"
 WORK_DB="$REAL_DB.work.$$"
 LOCK_OWNER_FILE=''
+SHARD_SNAPSHOT=''
 owns_lock() { [ -n "$LOCK_OWNER_FILE" ] && [ -f "$LOCK_OWNER_FILE" ]; }
 cleanup() {
     rm -f "$WORK_DB" "$WORK_DB".edit.* 2>/dev/null
     [ -n "$MERGED_DB" ] && rm -f "$MERGED_DB" "$MERGED_DB.before" 2>/dev/null
+    [ -z "$SHARD_SNAPSHOT" ] || rm -rf "$SHARD_SNAPSHOT"
     # Only the owner can remove its marker. A replacement lock has a different
     # mktemp token, so an old owner's cleanup cannot remove its directory.
     if owns_lock && rm "$LOCK_OWNER_FILE" 2>/dev/null; then
@@ -641,7 +643,9 @@ lock() {
     if [ "$SHARD_MODE" = 1 ]; then
         # the lock is held: rebuild the merged view so edits start from the
         # shards as they are NOW, not as they were at startup
-        sh "$HERE/bug-db-shard.shs" merged "$LEGACY_DB" > "$REAL_DB" || die "cannot rebuild the merged bug DB view"
+        SHARD_SNAPSHOT=$(mktemp -d) || die "cannot create shard snapshot"
+        sh "$HERE/bug-db-shard.shs" merged "$LEGACY_DB" "$SHARD_SNAPSHOT" "${1:-}" > "$REAL_DB" ||
+            die "cannot rebuild the merged bug DB view"
         cp "$REAL_DB" "$REAL_DB.before" || die "cannot snapshot $REAL_DB"
     fi
     cp "$REAL_DB" "$WORK_DB" || die "cannot copy $REAL_DB"
@@ -654,7 +658,8 @@ commit_db() {
         _changed_ids=$(sh "$HERE/bug-db-shard.shs" changed "$REAL_DB.before" "$WORK_DB") ||
             die "cannot determine changed bug shards"
         for _sid in $_changed_ids; do
-            sh "$HERE/bug-db-shard.shs" write "$_sid" "$WORK_DB" "$LEGACY_DB" >/dev/null || die "cannot write shard $_sid"
+            sh "$HERE/bug-db-shard.shs" write "$_sid" "$WORK_DB" "$LEGACY_DB" "$SHARD_SNAPSHOT" >/dev/null ||
+                die "cannot write shard $_sid"
         done
         mv "$WORK_DB" "$REAL_DB" || die "cannot publish $REAL_DB"
         DB="$REAL_DB"
@@ -691,7 +696,7 @@ cmd_claim() { # bug session [note]
     [ $# -ge 2 ] || die "usage: claim <bug_id> <session_id> [note]"
     _b="$1"; _s="$2"; _n=$(clean_note "${3:-}")
     valid_id "$_b" || die "bad bug_id '$_b'"; valid_id "$_s" || die "bad session_id '$_s'"
-    lock
+    lock "$_b"
     _ms=$(main_status "$_b"); _cur=${_ms%%	*}
     [ -n "$_ms" ] || { echo "ERROR: unknown bug $_b" >&2; echo "ERROR — unknown bug $_b"; exit 4; }
     load_current "$_b"
@@ -733,7 +738,7 @@ cmd_claim() { # bug session [note]
 cmd_heartbeat() {
     [ $# -ge 2 ] || die "usage: heartbeat <bug_id> <session_id>"
     valid_id "$1" && valid_id "$2" || die "bad id"
-    lock; load_current "$1"
+    lock "$1"; load_current "$1"
     if [ "$C_STATE" != fixing ] || [ "$C_SESSION" != "$2" ]; then
         echo "FAIL — REFUSED: $1 is not claimed as fixing by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
     fi
@@ -744,7 +749,7 @@ cmd_heartbeat() {
 
 finish() { # bug session newstate main_status note
     valid_id "$1" && valid_id "$2" || die "bad id"
-    lock; load_current "$1"
+    lock "$1"; load_current "$1"
     if [ "$C_STATE" != fixing ] || [ "$C_SESSION" != "$2" ]; then
         echo "FAIL — REFUSED: $1 is not claimed as fixing by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
     fi
@@ -794,7 +799,7 @@ cmd_environment() {
     if { [ "$_found" != unknown ] || [ "$_verification" = verified ]; } && [ "$_evidence" = unknown ]; then
         die "observed/verified environment requires evidence"
     fi
-    lock
+    lock "$1"
     [ -n "$(main_status "$1")" ] || die "unknown bug $1"
     _header='bug_environments |bug_id, found_env, reproduction_env, reproduction_state, evidence, recorded_at|'
     _envrow="    $1, \"$_found\", \"$_repro\", $_verification, \"$_evidence\", $(now_iso)"

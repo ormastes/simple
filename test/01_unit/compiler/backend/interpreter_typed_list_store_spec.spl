@@ -1,0 +1,186 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# selfhosted_interp_typed_list_store_keeps_other_type_2026-12-25: a value that
+# enters a list of a number type is of that type. A statically typed integer is
+# widened to f64. An integer hidden in `any`, a text, a bool and nil stop with a
+# runtime type error before anything is written.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_program_exit_status}
+use compiler.backend.interpreter_places.{interp_float_store_refusal}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use std.io_runtime.{file_read}
+
+val DECLS = """
+struct Row:
+    items: [f64]
+    n: i64
+
+class Bag:
+    items: [f64]
+    rows: [[f64]]
+
+struct Loose:
+    v: any
+
+val shared: [f64] = [1.5]
+
+fn add_to(xs: [f64], v: any) -> [f64]:
+    var out: [f64] = xs
+    out.push(v)
+    out
+
+fn three() -> i64:
+    3
+
+fn hidden() -> any:
+    3
+
+fn grow<T>(xs: [T], x: T) -> [T]:
+    var out: [T] = xs
+    out.push(x)
+    out
+
+"""
+
+# The text `shown` interpolates to after `body` ran.
+fn run_body(body: text, shown: text) -> text:
+    val src = DECLS + "fn main() -> text:\n    " + body + "\n    \"{" + shown + "}\"\n"
+    val module = parse_full_frontend(src, "typed_list_main.spl", "typed_list_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("typed_list_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e):
+            match interpreter_program_exit_status(e):
+                case Some(status): "err:exit {status}"
+                case None: "err:" + e.message
+
+# The ways one element enters a list, `V` for the value.
+val STORES = ["a.fill(V)", "a.push(V)", "a = a.append(V)", "a.insert(0, V)", "a[0] = V", "a.set(0, V)", "a.fill_span(0, 1, V)", "a.extend([V])", "a.write_span([V], 0, 0, 1)", "a = a.concat([V])", "a = a + [V]", "a += [V]", "a = [V]", "val b: [T] = [V]\n    a = b"]
+
+fn stores_of(list_type: text, start: text, value: text, shown: text) -> [text]:
+    var out: [text] = []
+    for store in STORES:
+        val got = run_body("val h: any = 3\n    val n = 3\n    var a: [{list_type}] = {start}\n    " + store.replace("V", value).replace("T", list_type), shown)
+        out.push(store + " " + got)
+    out
+
+fn wanted(rows: [text]) -> [text]:
+    var out: [text] = []
+    for i in 0..STORES.len():
+        out.push(STORES[i] + " " + rows[i])
+    out
+
+fn refused(rows: [text]) -> [text]:
+    var out: [text] = []
+    for row in rows:
+        if not row.ends_with(" err:exit 70"):
+            out.push(row)
+    out
+
+# The rows that did not stop with the interpreter's own type error.
+fn mistyped(rows: [text]) -> [text]:
+    var out: [text] = []
+    for row in rows:
+        if not row.contains(" err:") or not row.contains("list of"):
+            out.push(row)
+    out
+
+describe "self-hosted interpreter: a store into a list of f64":
+    it "widens an integer literal":
+        val rows = stores_of("f64", "[1.5, 2.5]", "3", "a")
+        expect(rows).to_equal(wanted(["[3.0, 3.0]", "[1.5, 2.5, 3.0]", "[1.5, 2.5, 3.0]", "[3.0, 1.5, 2.5]", "[3.0, 2.5]", "[3.0, 2.5]", "[3.0, 2.5]", "[1.5, 2.5, 3.0]", "[3.0, 2.5]", "[1.5, 2.5, 3.0]", "[1.5, 2.5, 3.0]", "[1.5, 2.5, 3.0]", "[3.0]", "[3.0]"]))
+
+    it "widens a local, a call result, a field, an element and a sum":
+        for value in ["n", "three()", "r.n", "xs[0]", "n + 0", "xs.len() + 2", "-(-3)"]:
+            val got = run_body("val n = 3\n    val xs = [3]\n    val r = Row(items: [1.5], n: 3)\n    var a: [f64] = [1.5]\n    a.push({value})\n    a.fill({value})", "a")
+            expect(value + " " + got).to_equal(value + " [3.0, 3.0]")
+
+    it "widens an unsigned integer as unsigned":
+        expect(run_body("val u: u64 = 18446744073709551615\n    var a: [f64] = [1.5]\n    a.push(u)", "a[1] > 1.0e19")).to_equal("true")
+
+    it "refuses an integer hidden in any, a text, a bool and nil":
+        for value in ["h", "hidden()", "h + 1", "\"x\"", "true", "nil"]:
+            expect(refused(stores_of("f64", "[1.5, 2.5]", value, "a"))).to_equal([])
+
+    it "refuses an integer read from a list, a dict or a field of any":
+        val start = "val b = Loose(v: 3)\n    val xs: [any] = [3]\n    val d: Dict<text, any> = {\"k\": 3}\n    var a: [f64] = [1.5]\n    "
+        for value in ["b.v", "xs[0]", "d[\"k\"]", "xs.pop()"]:
+            expect(refused([value + " " + run_body(start + "a.push({value})", "a")])).to_equal([])
+        expect(refused([" " + run_body(start + "a.extend(xs)", "a")])).to_equal([])
+
+    it "refuses the same in a list of f32":
+        for value in ["h", "\"x\"", "true", "nil"]:
+            expect(refused(stores_of("f32", "[1.5, 2.5]", value, "a"))).to_equal([])
+        expect(refused([" " + run_body("val xs = [3]\n    var a: [f32] = [1.5]\n    a.extend(xs)", "a")])).to_equal([])
+
+    it "says what compiled code says":
+        val span = Span.empty()
+        val refusal = interp_float_store_refusal(HirType(kind: HirTypeKind.Float(64), span: span)) ?? ""
+        # The C literal is written in two parts.
+        val native = file_read("src/runtime/runtime_native.c").replace("\"\n            \"", "")
+        expect(native).to_contain("\"Runtime error: " + refusal + "\\n\"")
+
+    it "takes a float hidden in any":
+        expect(run_body("val h: any = 0.5\n    var a: [f64] = [1.5]\n    a.push(h)\n    a[0] = h", "a")).to_equal("[0.5, 0.5]")
+
+    it "refuses a list of integers, whatever way it is joined":
+        # Fable 2026-12-25: only an element with a static integer type widens.
+        for use in ["a.extend(xs)", "a.extend(xs.map(\\x: x + 1))", "a.write_span(xs, 0, 0, 1)", "a = a.concat(xs)", "a = a + xs", "a += xs", "val b: [f64] = xs.map(\\x: x)"]:
+            val got = run_body("val xs: [i64] = [3, 4]\n    var a: [f64] = [1.5]\n    " + use, "a")
+            expect(refused([use + " " + got])).to_equal([])
+
+    it "joins lists of the same type and elements written in place":
+        for use in ["a.extend(xs)", "a = a.concat(xs)", "a = a + xs", "a += xs", "a = a + [2.5]", "a += [2.5]"]:
+            expect(use + run_body("val xs = [2.5]\n    var a: [f64] = [1.5]\n    " + use, "a")).to_equal(use + "[1.5, 2.5]")
+        for use in ["a.extend([n])", "a = a.concat([n])", "a = a + [n]", "a += [n]"]:
+            expect(use + run_body("val n = 3\n    var a: [f64] = [1.5]\n    " + use, "a")).to_equal(use + "[1.5, 3.0]")
+        expect(run_body("var a: [i64] = [1]\n    a = a + [2]\n    a += [3]", "a")).to_equal("[1, 2, 3]")
+
+    it "holds for a field of a struct":
+        expect(run_body("var r = Row(items: [1.5], n: 3)\n    r.items.push(3)\n    r.items.fill(r.n)", "r.items")).to_equal("[3.0, 3.0]")
+
+    it "tells two lists of one name apart, and one name from another":
+        expect(run_body("var ns: [i64] = [1]\n    var a: [f64] = [1.5]\n    ns.push(3)\n    ns[0] = 4\n    a.push(3)\n    a[0] = 2", "ns} {a")).to_equal("[4, 3] [2.0, 3.0]")
+        # `out` is a list of i64 here and a list of f64 in add_to.
+        expect(run_body("var out: [i64] = [1]\n    out.push(3)\n    val a = add_to([1.5], 2.5)\n    out.push(4)", "out} {a")).to_equal("[1, 3, 4] [1.5, 2.5]")
+        expect(run_body("var out: [i64] = [1]\n    out.push(3)\n    val a = add_to([1.5], \"x\")", "a")).to_equal("err:exit 70")
+
+    it "holds for a row of a list of lists, a field of a class and a module list":
+        for store in ["rows[0].push(V)", "rows[0][0] = V", "b.items.push(V)", "b.items[0] = V", "b.rows[0].push(V)"]:
+            val start = "val h: any = 3\n    var rows: [[f64]] = [[1.5]]\n    var b = Bag(items: [1.5], rows: [[1.5]])\n    "
+            expect(store + " " + run_body(start + store.replace("V", "h"), "rows")).to_equal(store + " err:exit 70")
+        expect(run_body("var rows: [[f64]] = [[1.5]]\n    rows[0].push(3)\n    rows[0][0] = 2", "rows")).to_equal("[[2.0, 3.0]]")
+        expect(run_body("val h: any = 3\n    shared.push(h)", "shared")).to_equal("err:exit 70")
+
+    it "checks only the span that write_span copies":
+        val start = "val xs: [any] = [\"x\", 2.5]\n    var a: [f64] = [0.5, 1.5]\n    "
+        expect(run_body(start + "a.write_span(xs, 0, 1, 1)", "a")).to_equal("[2.5, 1.5]")
+        expect(run_body(start + "a.write_span(xs, 0, 0, 1)", "a")).to_equal("err:exit 70")
+        expect(run_body(start + "a.write_span(xs, 0, 0, 3)", "a")).to_contain("write_span out of range")
+
+describe "self-hosted interpreter: a store into a list of i64, bool or another type":
+    it "refuses a text, a float, a bool and nil in a list of i64":
+        for value in ["\"x\"", "1.5", "true", "nil"]:
+            expect(mistyped(stores_of("i64", "[1, 2]", value, "a"))).to_equal([])
+
+    it "refuses an integer and a text in a list of bool":
+        for value in ["3", "\"x\"", "nil"]:
+            expect(mistyped(stores_of("bool", "[true, false]", value, "a"))).to_equal([])
+
+    it "takes an integer hidden in any into a list of i64":
+        expect(run_body("val h: any = 3\n    var a: [i64] = [1]\n    a.push(h)\n    a[0] = h", "a")).to_equal("[3, 3]")
+
+    it "leaves optional, any and generic elements as they are":
+        expect(run_body("var a: [i64?] = [1]\n    a.push(nil)", "a.len()")).to_equal("2")
+        expect(run_body("var a: [any] = [1]\n    a.push(\"x\")", "a.len()")).to_equal("2")
+        expect(run_body("val a = grow([1.5], 2.5)", "a")).to_equal("[1.5, 2.5]")

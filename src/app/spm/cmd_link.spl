@@ -8,6 +8,30 @@ use std.io_runtime.{file_exists}
 use std.nogc_sync_mut.io.env_ops.{cwd}
 extern fn rt_mkdir(path: text, mode: i64) -> i64
 
+fn _is_safe_link_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0 or n > 128 or name == "." or name == ".." or name.contains("..") or name.starts_with("-"):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = name.byte_at(i) as i64
+        if b <= 32 or b == 127 or b == 47 or b == 92:
+            return false
+        i = i + 1
+    true
+
+fn _is_safe_target_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
 fn cmd_link(config: SpmConfig, args: [text]):
     """Create a symlink in spl_modules/ to a local package."""
     if args.len() == 0:
@@ -30,6 +54,9 @@ fn cmd_link(config: SpmConfig, args: [text]):
 
     # Link a specific local path
     val target = args[0]
+    if not _is_safe_target_path(target):
+        print "spm: invalid link target"
+        return
     if not file_exists(target + "/package.sdn"):
         print "spm: no package.sdn in {target}"
         return
@@ -37,9 +64,12 @@ fn cmd_link(config: SpmConfig, args: [text]):
     val target_manifest = parse_manifest(target + "/package.sdn")
     match target_manifest:
         Ok(manifest):
+            if not _is_safe_link_name(manifest.name):
+                print "spm: invalid package name '{manifest.name}'"
+                return
             rt_mkdir(config.modules_dir, 0o755)
             val link_path = "{config.modules_dir}/{manifest.name}"
-            val result = process_run("ln", ["-sf", target, link_path])
+            val result = process_run("ln", ["-sf", "--", target, link_path])
             if result.2 == 0:
                 print "spm: {manifest.name} -> {target}"
             else:

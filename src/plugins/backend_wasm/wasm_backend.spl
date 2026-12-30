@@ -22,6 +22,43 @@ use compiler.interp.interpreter.llvm.tools.{find_wat2wasm, wat2wasm_available}
 use compiler.backend.runtime_compiler.{_get_temp_dir}
 use compiler.backend.backend.backend_types.{CodegenTarget}
 use compiler.mir.mir_types.{MirType}
+use std.nogc_sync_mut.sffi.system.{process_run}
+
+val MAX_WASM_INDENT_LEVEL: i64 = 64
+val MAX_WASM_TEMP_NAME_LEN: i64 = 64
+val MAX_JS_IDENT_LEN: i64 = 128
+
+fn _is_ascii_alpha(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z")
+
+fn _is_ascii_digit(ch: text) -> bool:
+    ch >= "0" and ch <= "9"
+
+fn _is_safe_js_ident(name: text) -> bool:
+    if name.len() == 0 or name.len() > MAX_JS_IDENT_LEN:
+        return false
+    val first = name[0:1]
+    if not (_is_ascii_alpha(first) or first == "_" or first == "$"):
+        return false
+    for i in 1..name.len():
+        val ch = name[i:i + 1]
+        if not (_is_ascii_alpha(ch) or _is_ascii_digit(ch) or ch == "_" or ch == "$"):
+            return false
+    true
+
+fn _sanitize_wasm_temp_name(module_name: text) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < module_name.len() and parts.len() < MAX_WASM_TEMP_NAME_LEN:
+        val ch = module_name[i:i + 1]
+        if _is_ascii_alpha(ch) or _is_ascii_digit(ch) or ch == "_" or ch == "-":
+            parts.push(ch)
+        else:
+            parts.push("_")
+        i = i + 1
+    if parts.len() == 0:
+        return "module"
+    parts.join("")
 
 # ============================================================================
 # WASM Target
@@ -208,9 +245,12 @@ class JsGlueGenerator:
         # Browser bindings
         parts.push("  browser: {{\n")
         for binding in self.bindings:
-            parts.push("    {binding.js_function}: ({self.generate_params(binding)}) => {{\n")
-            parts.push("      {self.generate_body(binding)}\n")
-            parts.push("    }},\n")
+            if _is_safe_js_ident(binding.js_function):
+                parts.push("    {binding.js_function}: ({self.generate_params(binding)}) => {{\n")
+                parts.push("      {self.generate_body(binding)}\n")
+                parts.push("    }},\n")
+            else:
+                parts.push("    // skipped unsafe browser binding identifier\n")
         parts.push("  }},\n")
         parts.push("}};\n\n")
 
@@ -234,6 +274,8 @@ class JsGlueGenerator:
         params.join(", ")
 
     fn generate_body(binding: BrowserBinding) -> text:
+        if not (_is_safe_js_ident(binding.js_module) and _is_safe_js_ident(binding.js_function)):
+            return "// skipped unsafe browser binding"
         match binding.js_module:
             case "console":
                 "console.{binding.js_function}(readString(arg0, arg1));"
@@ -256,7 +298,12 @@ class WatBuilder:
 
     me emit(line: text):
         """Emit a line with current indentation."""
-        val indent = "  ".repeat(self.indent_level)
+        var level = self.indent_level
+        if level < 0:
+            level = 0
+        elif level > MAX_WASM_INDENT_LEVEL:
+            level = MAX_WASM_INDENT_LEVEL
+        val indent = "  ".repeat(level)
         self.lines = self.lines.push("{indent}{line}")
 
     me begin_module(name: text):
@@ -266,7 +313,8 @@ class WatBuilder:
 
     me end_module():
         """End a module."""
-        self.indent_level = self.indent_level - 1
+        if self.indent_level > 0:
+            self.indent_level = self.indent_level - 1
         self.emit(")")
 
     me emit_import(import_def: WasmImport):
@@ -301,7 +349,8 @@ class WatBuilder:
 
     me end_func():
         """End a function."""
-        self.indent_level = self.indent_level - 1
+        if self.indent_level > 0:
+            self.indent_level = self.indent_level - 1
         self.emit(")")
 
     me emit_local(ty: WasmType):
@@ -366,13 +415,15 @@ class WatBuilder:
 
     me emit_else():
         """Emit else."""
-        self.indent_level = self.indent_level - 1
+        if self.indent_level > 0:
+            self.indent_level = self.indent_level - 1
         self.emit(")(else")
         self.indent_level = self.indent_level + 1
 
     me emit_end():
         """Emit end (close block/loop/if)."""
-        self.indent_level = self.indent_level - 1
+        if self.indent_level > 0:
+            self.indent_level = self.indent_level - 1
         self.emit(")")
 
     me emit_br(label: text):
@@ -670,7 +721,8 @@ class WasmBackend:
             var glue_gen = JsGlueGenerator.create()
             for binding in self.browser_bindings:
                 glue_gen.add_binding(binding)
-            for func in module.functions:
+            for sym in module.functions.keys():
+                val func: MirFunction = module.functions[sym]
                 if not func.is_extern:
                     glue_gen.add_export(func.name)
             js_glue = Some(glue_gen.generate())
@@ -714,6 +766,9 @@ impl WasmCompileResult:
         - {base_path}.wasm (when native wat2wasm compilation succeeded)
         - {base_path}.js   (when js_glue is present)
         """
+        if base_path == "" or base_path.contains("\0"):
+            return Err(
+                "wasm-backend: invalid output base path for module `{self.module_name}`")
         if not rt_file_write_text("{base_path}.wat", self.wat):
             return Err(
                 "wasm-backend: failed to write WAT module `{self.module_name}` to {base_path}.wat")
@@ -733,33 +788,35 @@ impl WasmCompileResult:
 
 @unsafe(reason: "wasm backend code-generation ABI; contract: the result array, empty when the operation failed", capabilities: [ffi])
 extern fn rt_file_read_bytes(path: text) -> [u8]?
-extern fn rt_process_run(cmd: text) -> i64
 extern fn rt_file_delete(path: text) -> bool
 
 fn wat_to_wasm_binary(wat: text, module_name: text) -> [u8]?:
     """Convert WAT text to WASM binary using wat2wasm.
 
-    Writes WAT to a temp file, runs wat2wasm, reads back binary.
-    Returns nil if wat2wasm is not available or compilation fails.
+    Writes WAT to a temp file, runs wat2wasm with fixed argv (no shell), reads back binary.
+    Returns None if wat2wasm is not available or compilation fails.
     """
     val wat2wasm = find_wat2wasm()
-    if wat2wasm == "":
-        return nil
+    if wat2wasm == "" or wat2wasm.contains("\0"):
+        return None
 
     val tmp_dir = _get_temp_dir()
-    val wat_path = "{tmp_dir}/simple_wasm_{module_name}.wat"
-    val wasm_path = "{tmp_dir}/simple_wasm_{module_name}.wasm"
+    if tmp_dir == "" or tmp_dir.contains("\0"):
+        return None
+    val safe_name = _sanitize_wasm_temp_name(module_name)
+    val wat_path = "{tmp_dir}/simple_wasm_{safe_name}.wat"
+    val wasm_path = "{tmp_dir}/simple_wasm_{safe_name}.wasm"
 
     # Write WAT to temp file
     val wrote = rt_file_write_text(wat_path, wat)
     if not wrote:
-        return nil
+        return None
 
-    # Run wat2wasm
-    val exit_code = rt_process_run("{wat2wasm} {wat_path} -o {wasm_path}")
+    # Run wat2wasm without shell interpolation
+    val (_, _, exit_code) = process_run(wat2wasm, [wat_path, "-o", wasm_path])
     if exit_code != 0:
         rt_file_delete(wat_path)
-        return nil
+        return None
 
     # Read back WASM binary
     val wasm_bytes_opt = unsafe(capabilities: [ffi]):
@@ -769,13 +826,13 @@ fn wat_to_wasm_binary(wat: text, module_name: text) -> [u8]?:
     rt_file_delete(wat_path)
     rt_file_delete(wasm_path)
 
-    if wasm_bytes_opt == nil:
-        return nil
+    if wasm_bytes_opt == None:
+        return None
     val wasm_bytes = wasm_bytes_opt.unwrap()
     if wasm_bytes.len() > 0:
         Some(wasm_bytes)
     else:
-        nil
+        None
 
 # ============================================================================
 # Exports

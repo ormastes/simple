@@ -68,12 +68,15 @@ impl ZipWriter:
     # Returns:
     #   Ok(()) on success, Err with message on failure
     me add_file(path: text, data: [u8]) -> Result<(), text>:
-        if path.len() == 0:
-            return Err("ZIP entry path cannot be empty")
+        val normalized = normalize_zip_path(path)
+        if not _is_safe_zip_write_path(normalized):
+            return Err("Unsafe ZIP entry path: {path}")
+        if data.len() > 0xFFFFFFFF:
+            return Err("ZIP entry exceeds 32-bit size limit: {path}")
 
         val checksum = crc32(data)
         val entry = ZipEntry(
-            path: normalize_zip_path(path),
+            path: normalized,
             data: data,
             method: ZIP_METHOD_STORE,
             crc: checksum,
@@ -104,6 +107,8 @@ impl ZipWriter:
     #   path: Directory path inside the ZIP archive
     me add_directory(path: text):
         var dir_path = normalize_zip_path(path)
+        if not _is_safe_zip_write_path(dir_path):
+            return
         if not dir_path.ends_with("/"):
             dir_path = dir_path + "/"
 
@@ -129,6 +134,9 @@ impl ZipWriter:
     # Returns:
     #   Ok(()) on success, Err with message on failure
     fn write(output_path: text) -> Result<(), text>:
+        if self.entries.len() > 65535:
+            return Err("ZIP archive exceeds 65535 entries")
+
         var output: [u8] = []
 
         # Track local header offsets for the central directory
@@ -138,9 +146,15 @@ impl ZipWriter:
         var i = 0
         while i < self.entries.len():
             val entry = self.entries[i]
+            if output.len() > 0xFFFFFFFF:
+                return Err("ZIP archive exceeds 32-bit offset limit")
             local_offsets.push(output.len())
 
             val path_bytes = zip_writer_text_to_bytes(entry.path)
+            if path_bytes.len() > 65535:
+                return Err("ZIP entry path exceeds 65535 bytes: {entry.path}")
+            if entry.data.len() > 0xFFFFFFFF:
+                return Err("ZIP entry exceeds 32-bit size limit: {entry.path}")
             val compressed_size = entry.data.len() as u32
             val uncompressed_size = entry.data.len() as u32
 
@@ -208,6 +222,8 @@ impl ZipWriter:
             i = i + 1
 
         val cd_size = output.len() - cd_offset
+        if cd_offset > 0xFFFFFFFF or cd_size > 0xFFFFFFFF:
+            return Err("ZIP central directory exceeds 32-bit offset/size limit")
 
         # --- Phase 3: Write end of central directory record (EOCD) ---
         write_u32_le(output, ZIP_EOCD_SIGNATURE)
@@ -267,9 +283,10 @@ fn read_u32_le(data: [u8], offset: i64) -> u32:
 # Convert text to bytes (UTF-8).
 fn zip_writer_text_to_bytes(t: text) -> [u8]:
     var bytes: [u8] = []
+    val n = t.byte_len()
     var i = 0
-    while i < t.len():
-        bytes.push(t[i] as u8)
+    while i < n:
+        bytes.push(t.byte_at(i).to_u8())
         i = i + 1
     bytes
 
@@ -278,10 +295,36 @@ fn append_bytes(dst: [u8], src: [u8]):
     for b in src:
         dst.push(b)
 
-# Normalize a ZIP path: use forward slashes, no leading slash.
+fn _is_safe_zip_write_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n == 0:
+        return false
+    val first = path.byte_at(0).to_i64()
+    if first == 47 or first == 92:
+        return false
+    if n >= 2 and ((first >= 65 and first <= 90) or (first >= 97 and first <= 122)) and path.byte_at(1).to_i64() == 58:
+        return false
+    var i = 0
+    var seg_start = 0
+    while i <= n:
+        val at_end = i == n
+        var byte = 0
+        if not at_end:
+            byte = path.byte_at(i).to_i64()
+            if byte == 0 or byte == 92:
+                return false
+        if at_end or byte == 47:
+            val seg_len = i - seg_start
+            if seg_len == 2 and path.byte_at(seg_start).to_i64() == 46 and path.byte_at(seg_start + 1).to_i64() == 46:
+                return false
+            seg_start = i + 1
+        i = i + 1
+    true
+
+# Normalize a ZIP path: use forward slashes, no leading slashes.
 fn normalize_zip_path(path: text) -> text:
     var result = path.replace("\\", "/")
-    if result.starts_with("/"):
+    while result.starts_with("/"):
         result = result.slice(1, result.byte_len())
     result
 

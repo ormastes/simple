@@ -31,6 +31,7 @@ const XRAY_PE_MACHINE_AMD64_V1 = 0x8664
 const XRAY_PE_SCN_MEM_EXECUTE_V1 = 0x20000000
 const XRAY_PE_SCN_MEM_READ_V1 = 0x40000000
 const XRAY_PE_SCN_MEM_WRITE_V1 = 0x80000000
+const XRAY_PE_MAX_IMAGE_BYTES_V1 = 67108864
 
 pub struct XrayNativePeModuleV1:
     module_base: i64
@@ -43,9 +44,14 @@ fn xray_pe_section_span_v1(section: PeSectionHeaderV1) -> i64:
     if section.virtual_size > section.raw_size: section.virtual_size else: section.raw_size
 
 fn xray_pe_section_containing_v1(image: PeImageV1, rva: i64, length: i64) -> PeSectionHeaderV1?:
+    if rva < 0 or length < 0:
+        return None
     for section in image.sections:
-        if rva >= section.virtual_address and rva + length <= section.virtual_address + xray_pe_section_span_v1(section):
-            return Some(section)
+        val span = xray_pe_section_span_v1(section)
+        if section.virtual_address >= 0 and span >= 0 and rva >= section.virtual_address:
+            val rel = rva - section.virtual_address
+            if rel <= span and length <= span - rel:
+                return Some(section)
     None
 
 fn xray_pe_kind_v1(code: i64) -> TraceEventKindV1:
@@ -70,7 +76,8 @@ pub fn xray_native_pe_locate_v1(file: [u8], module_base: i64, module_instance: u
         case Ok(found): found
         case Err(_): return Err(TraceFailureV1.InvalidMap)
     if image.machine != XRAY_PE_MACHINE_AMD64_V1: return Err(TraceFailureV1.UnsupportedTarget)
-    if image.size_of_image <= 0: return Err(TraceFailureV1.InvalidMap)
+    if image.size_of_image <= 0 or image.size_of_image > XRAY_PE_MAX_IMAGE_BYTES_V1:
+        return Err(TraceFailureV1.InvalidMap)
     val map_section = match pe_image_section_by_name_v1(image, XRAY_MAP_PE_SECTION_NAME_V1):
         case Some(found): found
         case None: return Err(TraceFailureV1.InstrumentationAbsent)
@@ -80,7 +87,7 @@ pub fn xray_native_pe_locate_v1(file: [u8], module_base: i64, module_instance: u
         return Err(TraceFailureV1.InvalidMap)
     if map_section.virtual_size < XRAY_MAP_HEADER_BYTES_V1 or map_section.virtual_size > map_section.raw_size:
         return Err(TraceFailureV1.InvalidMap)
-    if map_section.raw_pointer < 0 or map_section.raw_pointer + map_section.virtual_size > file.len():
+    if map_section.raw_pointer < 0 or map_section.raw_pointer > file.len() or map_section.virtual_size > file.len() - map_section.raw_pointer:
         return Err(TraceFailureV1.InvalidMap)
     val map_bytes: [u8] = file[map_section.raw_pointer:map_section.raw_pointer + map_section.virtual_size]
     val map = xray_map_decode_v1(map_bytes)?
@@ -88,6 +95,7 @@ pub fn xray_native_pe_locate_v1(file: [u8], module_base: i64, module_instance: u
         return Err(TraceFailureV1.UnsupportedProfile)
     if (map.text_base >> 32) != 0u64: return Err(TraceFailureV1.InvalidMap)
     val text_rva = map.text_base as i64
+    if text_rva < 0 or text_rva > image.size_of_image: return Err(TraceFailureV1.InvalidMap)
 
     # Reconstruct the loaded image: zero-filled SizeOfImage, each section's
     # raw bytes at its RVA.
@@ -95,27 +103,36 @@ pub fn xray_native_pe_locate_v1(file: [u8], module_base: i64, module_instance: u
     for index in 0..image.size_of_image: copy.push(0u8)
     for section in image.sections:
         val count = if section.raw_size < section.virtual_size or section.virtual_size == 0: section.raw_size else: section.virtual_size
-        if section.virtual_address < 0 or section.virtual_address + count > image.size_of_image:
+        if count < 0:
             return Err(TraceFailureV1.InvalidMap)
-        if section.raw_pointer < 0 or section.raw_pointer + count > file.len():
+        if section.virtual_address < 0 or section.virtual_address > image.size_of_image or count > image.size_of_image - section.virtual_address:
+            return Err(TraceFailureV1.InvalidMap)
+        if section.raw_pointer < 0 or section.raw_pointer > file.len() or count > file.len() - section.raw_pointer:
             return Err(TraceFailureV1.InvalidMap)
         for k in 0..count:
             copy[section.virtual_address + k] = file[section.raw_pointer + k]
 
     if map.sites.len() == 0 or map.functions.len() == 0: return Err(TraceFailureV1.InvalidMap)
+    val max_rva_u64 = (image.size_of_image - text_rva) as u64
+    if map.sites[0].text_offset > max_rva_u64: return Err(TraceFailureV1.InvalidMap)
     val first_sled = text_rva + (map.sites[0].text_offset as i64)
     val code = match xray_pe_section_containing_v1(image, first_sled, XRAY_MAP_X86_64_SLED_BYTES_V1):
         case Some(found): found
         case None: return Err(TraceFailureV1.InvalidMap)
     if (code.characteristics & XRAY_PE_SCN_MEM_EXECUTE_V1) == 0 or (code.characteristics & XRAY_PE_SCN_MEM_WRITE_V1) != 0:
         return Err(TraceFailureV1.InvalidMap)
-    val code_end = code.virtual_address + xray_pe_section_span_v1(code)
+    val code_span = xray_pe_section_span_v1(code)
+    if code.virtual_address < 0 or code_span < XRAY_MAP_X86_64_SLED_BYTES_V1 or code.virtual_address > image.size_of_image - code_span:
+        return Err(TraceFailureV1.InvalidMap)
+    val code_end = code.virtual_address + code_span
 
     var sites: [TraceNativeSiteV1] = []
     for index in 0..map.sites.len():
         val row = map.sites[index]
+        if row.text_offset > max_rva_u64:
+            return Err(TraceFailureV1.InvalidMap)
         val sled = text_rva + (row.text_offset as i64)
-        if sled < code.virtual_address or sled + XRAY_MAP_X86_64_SLED_BYTES_V1 > code_end:
+        if sled < code.virtual_address or sled > code_end - XRAY_MAP_X86_64_SLED_BYTES_V1:
             return Err(TraceFailureV1.InvalidMap)
         # CALL rel32 at sled + 2 (E8), returning to sled + 7.
         if copy[sled + 2] != 0xE8u8: return Err(TraceFailureV1.InvalidMap)
@@ -129,10 +146,19 @@ pub fn xray_native_pe_locate_v1(file: [u8], module_base: i64, module_instance: u
             encoding: TraceNativeEncodingV1.X64Rel32))
     var functions: [TraceNativeFunctionV1] = []
     for function in map.functions:
-        val first_site = map.sites[(function.first_site as i64) - 1]
-        val last_site = map.sites[(function.first_site as i64) + (function.site_count as i64) - 2]
+        val first_idx = (function.first_site as i64) - 1
+        val count_sites = function.site_count as i64
+        if first_idx < 0 or count_sites <= 0 or first_idx >= map.sites.len() or count_sites > map.sites.len() - first_idx:
+            return Err(TraceFailureV1.InvalidMap)
+        val first_site = map.sites[first_idx]
+        val last_site = map.sites[first_idx + count_sites - 1]
+        if first_site.text_offset > max_rva_u64 or last_site.text_offset > max_rva_u64:
+            return Err(TraceFailureV1.InvalidMap)
         val start = text_rva + (first_site.text_offset as i64)
-        val end = text_rva + (last_site.text_offset as i64) + XRAY_MAP_X86_64_SLED_BYTES_V1
+        val last_sled = text_rva + (last_site.text_offset as i64)
+        if last_sled < start or last_sled > image.size_of_image - XRAY_MAP_X86_64_SLED_BYTES_V1:
+            return Err(TraceFailureV1.InvalidMap)
+        val end = last_sled + XRAY_MAP_X86_64_SLED_BYTES_V1
         functions.push(TraceNativeFunctionV1(function_id: function.local_fn_id,
             offset: start as u64, size: (end - start) as u64))
     val manifest = TraceNativeMapV1(schema: 1, module_instance: module_instance, manifest_incarnation: 1,

@@ -483,3 +483,91 @@ fn main() -> i64:
 "#;
     assert_eq!(execute(src), 12 + 23 + 34 + 100);
 }
+
+/// A `defer` body runs after the statements that follow it, so it is a later
+/// reader (or writer) of every array it names. The planner looked only at
+/// those following statements and shared the buffer.
+/// Bug: seed_array_move_defer_bodies_unaudited_in_stmt_walkers_2026-12-23
+#[test]
+fn earlier_defer_reads_the_source_array_after_the_holder_was_written() {
+    let source = r#"
+struct P:
+    arr: [i64]
+
+fn f(mut out: [i64]) -> i64:
+    var a = [1, 2, 3]
+    defer:
+        out[0] = a[0]
+    var p = P(arr: a)
+    p.arr[0] = 9
+    p.arr[0]
+
+fn main() -> i64:
+    var out = [0]
+    val r = f(out)
+    if r != 9:
+        return 1
+    if out[0] != 1:
+        return 2
+    return 42
+"#;
+    assert_eq!(execute(source), 42);
+}
+
+#[test]
+fn earlier_defer_writes_the_source_array_after_the_holder_was_returned() {
+    let source = r#"
+struct P:
+    arr: [i64]
+
+fn g() -> P:
+    var a = [1, 2, 3]
+    defer:
+        a[0] = 9
+    val p = P(arr: a)
+    return p
+
+fn h(c: bool) -> P:
+    var a = [1, 2, 3]
+    defer:
+        a[1] = 8
+    if c:
+        val p = P(arr: a)
+        return p
+    return P(arr: [0, 0, 0])
+
+fn main() -> i64:
+    val p = g()
+    if p.arr[0] != 1:
+        return 1
+    val q = h(true)
+    if q.arr[1] != 2:
+        return 2
+    return 42
+"#;
+    assert_eq!(execute(source), 42);
+}
+
+/// Prevention: a `defer` that does not name the stored array plans no copy
+/// (copy calls in `f`); one that writes it does.
+#[test]
+fn defer_on_another_array_adds_no_copy() {
+    fn copies(source: &str) -> usize {
+        let ast = Parser::new(source).parse().expect("parse");
+        let hir = hir::lower(&ast).expect("HIR");
+        let mir = mir::lower_to_mir(&hir).expect("MIR");
+        let f = mir.functions.iter().find(|f| f.name == "f").expect("f");
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name().contains("copy")))
+            .count()
+    }
+    let program = |defer: &str| {
+        format!("struct P:\n    arr: [i64]\n\nfn f(n: i64) -> P:\n    var a = [n, 2, 3]\n    var z = [7]\n{defer}    val p = P(arr: a)\n    return p\n\nfn main() -> i64:\n    f(1).arr[0]\n")
+    };
+    let base = copies(&program(""));
+    assert_eq!(copies(&program("    defer:\n        z[0] = 1\n")), base, "a defer on another array");
+    let writing = copies(&program("    defer:\n        a[0] = 5\n"));
+    assert!(writing > base, "control: a defer writing the stored array plans a copy ({writing} vs {base})");
+}

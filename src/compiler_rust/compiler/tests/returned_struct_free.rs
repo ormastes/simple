@@ -486,3 +486,292 @@ fn publish_in_session() -> i64:
         "must not emit rt_free at exit after rt_session_heap_end() already reclaimed the allocation"
     );
 }
+
+// Regression: doc/08_tracking/bug/seed_changed_struct_copy_never_freed_2026-12-26.md
+// `var q = h.p; q.x = 7; q.x` copies `h.p` (so `h.p` stays intact) and must
+// free that private AggregateCopy on fallthrough, early `return`, and loop exit.
+#[test]
+fn changed_place_struct_copy_is_freed_and_elided_or_escaping_is_not() {
+    let src = r#"
+struct Inner:
+    y: i64
+
+struct P:
+    x: i64
+    inner: Inner
+
+class H:
+    p: P
+    p2: P
+
+fn plain(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    q.x
+
+fn plain_return(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    return q.x
+
+fn plain_early_return(h: H, flag: bool) -> i64:
+    var q = h.p
+    q.x = 7
+    if flag:
+        return q.x
+    q.inner.y = 9
+    q.x + q.inner.y
+
+fn plain_loop(h: H, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        var q = h.p
+        q.x = i
+        if i == 2:
+            acc = acc + q.x
+            break
+        acc = acc + q.x
+        i = i + 1
+    acc
+
+fn read_only_elided(h: H) -> i64:
+    val q = h.p
+    q.x
+
+fn escaping_return(h: H) -> P:
+    var q = h.p
+    q.x = 7
+    q
+
+fn inner_overwritten(h: H, other: Inner) -> i64:
+    var q = h.p
+    q.inner = other
+    q.x
+
+fn whole_reassigned(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    q = h.p2
+    q.x
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let count_inst = |name: &str, pred: &dyn Fn(&simple_compiler::mir::MirInst) -> bool| -> usize {
+        let f = mir
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("function `{name}` missing"));
+        f.blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| pred(i))
+            .count()
+    };
+    let count_frees = |name: &str| {
+        count_inst(
+            name,
+            &|i| matches!(i, simple_compiler::mir::MirInst::Call { target, .. } if target.name() == "rt_free"),
+        )
+    };
+    let count_copies = |name: &str| {
+        count_inst(
+            name,
+            &|i| matches!(i, simple_compiler::mir::MirInst::AggregateCopy { .. }),
+        )
+    };
+
+    // Mutated place copy: emits AggregateCopy and frees both outer `q` and deep-copied `q.inner`.
+    assert_eq!(count_copies("plain"), 1);
+    assert_eq!(count_frees("plain"), 2);
+    // Explicit `return q.x` frees outer + inner on the return edge (2) plus
+    // unreachable fallthrough (2) = 4 static MIR calls (only the 2 on the return edge run).
+    assert_eq!(count_copies("plain_return"), 1);
+    assert_eq!(count_frees("plain_return"), 4);
+    // Both early-return edge and fallthrough free outer + deep-copied inner (2 + 2 = 4).
+    assert_eq!(count_copies("plain_early_return"), 1);
+    assert_eq!(count_frees("plain_early_return"), 4);
+    // Loop break exit and loop-body fallthrough both free outer + deep-copied inner (2 + 2 = 4).
+    assert_eq!(count_copies("plain_loop"), 1);
+    assert_eq!(count_frees("plain_loop"), 4);
+
+    // Read-only binding copy-elided: 0 AggregateCopy -> MUST NOT free `h.p`!
+    assert_eq!(count_copies("read_only_elided"), 0);
+    assert_eq!(count_frees("read_only_elided"), 0);
+
+    // Escaping copy: keeps AggregateCopy, MUST NOT free.
+    assert_eq!(count_copies("escaping_return"), 1);
+    assert_eq!(count_frees("escaping_return"), 0);
+
+    // Overwritten nested inner: outer block freed (1), overwritten `other` NOT freed
+    // (AggregateCopy also runs on `other` entry/store, so >= 1 copies, exactly 1 free).
+    assert!(count_copies("inner_overwritten") >= 1);
+    assert_eq!(count_frees("inner_overwritten"), 1);
+
+    // Whole local reassigned: MUST NOT free.
+    assert_eq!(count_frees("whole_reassigned"), 0);
+}
+
+#[test]
+fn changed_place_struct_copy_jit_execution_preserves_source_and_stays_bounded() {
+    use simple_compiler::codegen::JitCompiler;
+    use simple_compiler::{hir, mir};
+    use simple_parser::Parser;
+
+    let src = r#"
+struct Inner:
+    y: i64
+
+struct P:
+    x: i64
+    inner: Inner
+
+class H:
+    p: P
+
+fn plain(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    q.x
+
+fn plain_return(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    return q.x
+
+fn plain_nested(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    q.inner.y = 9
+    q.x + q.inner.y
+
+fn main() -> i64:
+    val h = H(p: P(x: 1, inner: Inner(y: 2)))
+    var acc = 0
+    var i = 0
+    while i < 20000:
+        acc = acc + plain(h) + plain_return(h) + plain_nested(h)
+        i = i + 1
+    # Verify h.p was never mutated or freed:
+    acc * 100 + h.p.x * 10 + h.p.inner.y
+"#;
+    let ast = Parser::new(src).parse().expect("parse");
+    let hir_mod = hir::lower(&ast).expect("hir");
+    let mir_mod = mir::lower_to_mir_jit(&hir_mod).expect("mir");
+    let mut jit = JitCompiler::new_static().expect("jit");
+    jit.compile_module(&mir_mod).expect("compile");
+    let got = unsafe { jit.call_i64_void("main").expect("exec") };
+    // Each iteration adds 7 + 7 + 16 = 30; 20000 * 30 = 600000; h.p.x = 1, h.p.inner.y = 2.
+    assert_eq!(got, 600000 * 100 + 12);
+}
+
+#[test]
+fn value_struct_param_changed_field_copy_frees_inner_and_copy() {
+    use simple_compiler::codegen::JitCompiler;
+    use simple_compiler::hir::BinOp;
+    use simple_compiler::mir::{CallTarget, MirInst};
+    use simple_compiler::{hir, mir};
+    use simple_parser::Parser;
+
+    let src = r#"
+struct P:
+    x: i64
+    y: i64
+
+struct H:
+    p: P
+
+enum Tree:
+    Leaf(p: P)
+    Empty
+
+fn plain(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    q.x
+
+fn plain_return(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    return q.x
+
+fn pat_match(t: Tree) -> i64:
+    match t:
+        case Tree.Leaf(mut r):
+            r.x = 7
+            r.x
+        case Tree.Empty:
+            0
+
+fn main() -> i64:
+    val h = H(p: P(x: 1, y: 2))
+    val t = Tree.Leaf(p: P(x: 1, y: 2))
+    var acc = 0
+    var i = 0
+    while i < 20000:
+        acc = acc + plain(h) + plain_return(h) + pat_match(t)
+        i = i + 1
+    acc * 100 + h.p.x * 10 + h.p.y
+"#;
+    let ast = Parser::new(src).parse().expect("parse");
+    let hir_mod = hir::lower(&ast).expect("hir");
+    let mir_mod = mir::lower_to_mir(&hir_mod).expect("mir");
+    for fname in ["plain", "plain_return"] {
+        let f = mir_mod
+            .functions
+            .iter()
+            .find(|f| f.name == fname)
+            .unwrap_or_else(|| panic!("missing function {fname}"));
+        let frees = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_free")))
+            .count();
+        let has_ptr_identity_check = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .any(|i| matches!(i, MirInst::BinOp { op: BinOp::Is, .. }));
+        assert!(
+            has_ptr_identity_check,
+            "{fname} must compare param copy by pointer identity (BinOp::Is), not structural NotEq"
+        );
+        if fname == "plain" {
+            assert_eq!(
+                frees, 3,
+                "{fname} must emit 3 rt_free calls (q copy + h.p inner entry copy + h outer entry copy); blocks: {:#?}",
+                f.blocks
+            );
+        } else {
+            assert!(
+                frees >= 3,
+                "{fname} must emit at least 3 rt_free calls (q copy + h.p inner entry copy + h outer entry copy), got {frees}; blocks: {:#?}",
+                f.blocks
+            );
+        }
+    }
+    let pat_fn = mir_mod
+        .functions
+        .iter()
+        .find(|f| f.name == "pat_match")
+        .expect("missing pat_match");
+    let pat_frees = pat_fn
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_free")))
+        .count();
+    assert_eq!(
+        pat_frees, 1,
+        "pat_match must emit 1 rt_free for mutated pattern copy `r`; blocks: {:#?}",
+        pat_fn.blocks
+    );
+    let jit_mir = mir::lower_to_mir_jit(&hir_mod).expect("jit mir");
+    let mut jit = JitCompiler::new_static().expect("jit");
+    jit.compile_module(&jit_mir).expect("compile");
+    let got = unsafe { jit.call_i64_void("main").expect("exec") };
+    // 20000 * (7 + 7 + 7) = 420000; h.p.x = 1, h.p.y = 2.
+    assert_eq!(got, 420000 * 100 + 12);
+}

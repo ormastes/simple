@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** verification_pending — Defect 2 (`core_string.spl` cached ASCII header bit) pending SimpleOS/native `simple_core` verification; Defect 1 reverse non-ASCII `char_code_at` scan remains quadratic on `linux_aarch64` native ELF (2026-12-17).
+**Status:CLOSED — 2026-12-22 (Wave 3A verified on thor)
 **Severity:** silent superlinear slowdown on text scans; no wrong
 results. Two distinct defects in two different lanes.
 

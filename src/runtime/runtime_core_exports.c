@@ -35,8 +35,8 @@
  *     entry out of range -> empty text; free is idempotent-safe on 0.
  *   - rt_mkdir: interpreter shim: 0 on success, -errno on failure
  *     (EEXIST stays an error, matching create_dir).
- *   - rt_random_i64: OS CSPRNG (interpreter uses OsRng; runtime.c uses
- *     /dev/urandom; Windows uses BCryptGenRandom).
+ *   - rt_random_i64: OS CSPRNG (interpreter uses OsRng; here and in
+ *     runtime.c: runtime_os_random_private.h).
  *   - rt_shell_output: runtime.c spl_shell_output: capture stdout
  *     verbatim (no newline trim), empty text on any failure.
  *
@@ -52,6 +52,8 @@
  * simple_compiler_backfill.lib when extending this file.
  */
 
+#include "runtime_oom_private.h"
+#include "runtime_os_random_private.h"
 #include "runtime.h"
 #include "runtime_core_text_arg.h"
 
@@ -95,11 +97,9 @@ typedef struct {
 } rt_core_dir_listing;
 
 static rt_core_dir_listing* rt_core_dir_listing_new(void) {
-    rt_core_dir_listing* dl = (rt_core_dir_listing*)calloc(1, sizeof(rt_core_dir_listing));
-    if (!dl) return NULL;
+    rt_core_dir_listing* dl = (rt_core_dir_listing*)rt_oom_calloc("directory listing", 1, sizeof(rt_core_dir_listing));
     dl->cap = 64;
-    dl->entries = (char**)malloc(sizeof(char*) * (size_t)dl->cap);
-    if (!dl->entries) { free(dl); return NULL; }
+    dl->entries = (char**)rt_oom_malloc("directory listing", sizeof(char*) * (size_t)dl->cap);
     dl->count = 0;
     return dl;
 }
@@ -107,12 +107,10 @@ static rt_core_dir_listing* rt_core_dir_listing_new(void) {
 static void rt_core_dir_listing_push(rt_core_dir_listing* dl, const char* name) {
     if (dl->count >= dl->cap) {
         dl->cap *= 2;
-        char** grown = (char**)realloc(dl->entries, sizeof(char*) * (size_t)dl->cap);
-        if (!grown) return;
+        char** grown = (char**)rt_oom_realloc("directory listing", dl->entries, sizeof(char*) * (size_t)dl->cap);
         dl->entries = grown;
     }
-    char* copy = (char*)malloc(strlen(name) + 1);
-    if (!copy) return;
+    char* copy = (char*)rt_oom_malloc("directory listing", strlen(name) + 1);
     memcpy(copy, name, strlen(name) + 1);
     dl->entries[dl->count++] = copy;
 }
@@ -205,40 +203,16 @@ int64_t rt_mkdir(int64_t path_value, int64_t mode) {
 #endif
 }
 
-/* ---- cryptographically random i64 (mirrors runtime.c) ---- */
+/* ---- cryptographically random i64 (mirrors runtime.c) ----
+ * Session ids, salts, IVs and TLS randoms are built from this value and the
+ * ABI has no error channel, so a failing source aborts, as it does in
+ * runtime_tls_hosted.c and in the interpreter. A 0 or a value with only some
+ * random bytes is never returned. */
 
 int64_t rt_random_i64(void) {
-#ifdef _WIN32
-    /* BCryptGenRandom via LoadLibrary: no bcrypt.lib link dependency. */
     int64_t val = 0;
-    typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-    HMODULE hLib = LoadLibraryA("bcrypt.dll");
-    if (hLib) {
-        BCryptGenRandomFn fn = (BCryptGenRandomFn)GetProcAddress(hLib, "BCryptGenRandom");
-        if (fn) {
-            /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */
-            fn(NULL, (unsigned char*)&val, sizeof(val), 0x00000002);
-        }
-        FreeLibrary(hLib);
-    }
+    if (!rt_os_random_fill(&val, sizeof(val))) abort();
     return val;
-#else
-    int64_t val = 0;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        size_t got = 0;
-        while (got < sizeof(val)) {
-            ssize_t n = read(fd, (unsigned char*)&val + got, sizeof(val) - got);
-            if (n <= 0) {
-                if (n < 0 && errno == EINTR) continue;
-                break; /* short read: partial entropy is still better than 0 */
-            }
-            got += (size_t)n;
-        }
-        close(fd);
-    }
-    return val;
-#endif
 }
 
 /* ---- shell output capture (self-contained: spl_shell_output lives in the
@@ -259,15 +233,13 @@ int64_t rt_shell_output(int64_t cmd_value) {
     free(cmd);
     if (!pipe) return rt_string_new(NULL, 0);
     size_t cap = 4096, pos = 0;
-    char* buf = (char*)malloc(cap);
-    if (!buf) { RT_CORE_PCLOSE(pipe); return rt_string_new(NULL, 0); }
+    char* buf = (char*)rt_oom_malloc("shell output", cap);
     char tmp[1024];
     size_t n;
     while ((n = fread(tmp, 1, sizeof(tmp), pipe)) > 0) {
         while (pos + n + 1 > cap) {
             cap *= 2;
-            char* grown = (char*)realloc(buf, cap);
-            if (!grown) { free(buf); RT_CORE_PCLOSE(pipe); return rt_string_new(NULL, 0); }
+            char* grown = (char*)rt_oom_realloc("shell output", buf, cap);
             buf = grown;
         }
         memcpy(buf + pos, tmp, n);

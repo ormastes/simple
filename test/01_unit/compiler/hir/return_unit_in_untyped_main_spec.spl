@@ -1,8 +1,11 @@
-"""Regression for `return ()` inside a `fn main():` that declares no return type.
+"""Regression for `return ()` in a function that declares no return type.
 
 Bug: doc/08_tracking/bug/hir_rejects_return_unit_in_untyped_main_2026-09-01.md
 `return ()` returns UNIT, which is exactly the implicit return type of an
 untyped function, so HIR lowering must accept it.
+
+The cases run without SIMPLE_BOOTSTRAP: the bootstrap route never raises the
+diagnostic, so a case that sets the variable cannot fail.
 """
 
 use std.spec.{describe, expect, it, step}
@@ -14,20 +17,29 @@ extern fn rt_env_get(key: text) -> text?
 extern fn rt_env_set(key: text, value: text) -> bool
 extern fn rt_env_remove(key: text) -> bool
 
-describe "return unit in untyped main":
-    it "lowers `return ()` in a fn main with no declared return type":
+fn untyped_return_errors(source: text) -> i64:
+    val prior_bootstrap = rt_env_get("SIMPLE_BOOTSTRAP")
+    rt_env_remove("SIMPLE_BOOTSTRAP")
+    val parsed = parse_full_frontend(source, "return_unit.spl", "return_unit", Logger(level: 0))
+    var lowering = HirLowering.with_filename("return_unit.spl")
+    val _hir = lowering.lower_module(parsed)
+    if val prior_value = prior_bootstrap:
+        rt_env_set("SIMPLE_BOOTSTRAP", prior_value)
+    var count = 0
+    for e in lowering.errors:
+        if e.message.contains("untyped function returns a value"):
+            count = count + 1
+    count
+
+describe "return unit in an untyped function":
+    it "accepts `return ()` at the end of main":
         step("Lower a main whose body ends in an explicit unit return")
-        val prior_bootstrap = rt_env_get("SIMPLE_BOOTSTRAP")
-        rt_env_set("SIMPLE_BOOTSTRAP", "1")
-        val source = "fn main():\n    print(\"hello\")\n    return ()\n"
-        val parsed = parse_full_frontend(source, "return_unit_main.spl", "return_unit_main", Logger(level: 0))
-        var hir_lowering = HirLowering.with_filename("return_unit_main.spl")
-        val _hir = hir_lowering.lower_module(parsed)
+        expect(untyped_return_errors("fn main():\n    print(\"hello\")\n    return ()\n")).to_equal(0)
 
-        if val prior_value = prior_bootstrap:
-            rt_env_set("SIMPLE_BOOTSTRAP", prior_value)
-        else:
-            rt_env_remove("SIMPLE_BOOTSTRAP")
+    it "accepts an early `return ()` in a function and in a method":
+        step("The shapes of the NVMe firmware sources")
+        expect(untyped_return_errors("fn stop(n: i64):\n    if n <= 0:\n        return ()\n    print(\"go\")\n")).to_equal(0)
+        expect(untyped_return_errors("struct Q:\n    depth: i64\n\nimpl Q:\n    me post(n: i64):\n        if me.depth <= n:\n            return ()\n        me.depth = n\n")).to_equal(0)
 
-        step("Require no HIR lowering errors for the explicit unit return")
-        expect(hir_lowering.errors.len()).to_equal(0)
+    it "still rejects a return whose type it cannot tell":
+        expect(untyped_return_errors("fn pick(n: i64):\n    if n <= 0:\n        return ()\n    return nil\n")).to_equal(1)

@@ -1,0 +1,56 @@
+"""
+## Purpose and audience
+Purpose: Pin that restoring a CSS opacity group writes every layer row to its
+own framebuffer row, also when framebuffer offsets exceed 65,535.
+Audience: browser-engine and Engine2D maintainers.
+
+A native build once turned the row offsets into 0: every group row landed on
+the first framebuffer row, and offsets above 65,535 stopped the program. This
+spec calls the composite function directly, so it stays a small native build.
+"""
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_composite_into, css_opacity_group_composite_region}
+
+fn rows_layer(w: i32, h: i32) -> [u32]:
+    var px: [u32] = []
+    var y = 0
+    while y < h:
+        var x = 0
+        while x < w:
+            px.push(0xFF000000u32 | ((y * 16 + x) as u32))
+            x = x + 1
+        y = y + 1
+    px
+
+fn rows_count_changed(px: [u32], background: u32) -> i32:
+    var n = 0
+    for p in px:
+        if p != background:
+            n = n + 1
+    n
+
+describe "CSS opacity group rows":
+    it "keeps each layer row on its own row":
+        val out = css_opacity_group_composite_region(rows_layer(4, 3), [0xFFFFFFFFu32; 12], 4, 3, 255)
+        expect(out[0]).to_equal(0xFF000000u32)
+        expect(out[4]).to_equal(0xFF000010u32)
+        expect(out[11]).to_equal(0xFF000023u32)
+
+    it "places the layer at its offset and nowhere else":
+        val out = css_opacity_group_composite_into([0xFFFFFFFFu32; 80], 10, 8, rows_layer(4, 3), 4, 3, 5, 2, 255)
+        expect(out[25]).to_equal(0xFF000000u32)
+        expect(out[35]).to_equal(0xFF000010u32)
+        expect(out[48]).to_equal(0xFF000023u32)
+        expect(rows_count_changed(out, 0xFFFFFFFFu32)).to_equal(12)
+
+    it "clips the layer at the left and top edge":
+        val out = css_opacity_group_composite_into([0xFFFFFFFFu32; 80], 10, 8, rows_layer(4, 3), 4, 3, -1, -1, 255)
+        expect(out[0]).to_equal(0xFF000011u32)
+        expect(out[12]).to_equal(0xFF000023u32)
+        expect(rows_count_changed(out, 0xFFFFFFFFu32)).to_equal(6)
+
+    it "reaches framebuffer offsets above 65,535":
+        val out = css_opacity_group_composite_into([0xFFFFFFFFu32; 90000], 300, 300, rows_layer(4, 3), 4, 3, 7, 280, 255)
+        expect(out[84007]).to_equal(0xFF000000u32)
+        expect(out[84610]).to_equal(0xFF000023u32)
+        expect(rows_count_changed(out, 0xFFFFFFFFu32)).to_equal(12)

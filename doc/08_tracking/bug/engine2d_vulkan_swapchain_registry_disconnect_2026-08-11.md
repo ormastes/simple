@@ -175,3 +175,33 @@ On release/1.0.0 c8c3e7bc4f1, Linux aarch64 (DGX Spark GB10), Rust seed af717f53
   - `test/01_unit/lib/gc_async_mut/gpu/engine2d/engine_vulkan_window_present_spec.spl`: 7/7 PASS.
   - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_demotion_recovery_spec.spl`: 7/7 PASS (includes fail-closed swapchain receipts, `-host-upload-failed`, and clean `present()` host-surface verification).
 - **Pending**: live Linux Xvfb / physical display Vulkan presentation proof (`waiting-for: Linux Vulkan / lavapipe verification`).
+
+## Update 2026-12-23 (Windows, AMD, live window swapchain)
+
+- 2026-12-23 gpu-lane (windows_x86_64, AMD Radeon(TM) 8065S, winit any_thread fix of this change, seed built with --features vulkan sha256 5f87178fcf9622b6, interpreter): live window swapchain PASS at 320x240: init_window_present=true, 3 frames present_window_device=true device_present=true no_readback=true cpu_fallback=false 307200 bytes each, then verification readback bg=0xFF102030 fg=0xFFE04020. Needed the winit any_thread fix in runtime/src/vulkan/window.rs (it panicked before). Headless lane: VK_EXT_headless_surface not enabled. Still open: 7680x4320 p50/p95, RSS, presentation receipts; no checked-in live spec. Not closed.
+
+Probe, run with `SIMPLE_LIB=src SIMPLE_EXECUTION_MODE=interpret <vulkan-seed> run build/vkprobe/present_live.spl`:
+
+```simple
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+
+fn run_lane(window: bool):
+    var b = VulkanBackend.create()
+    val tag = if window: "window" else: "headless"
+    val ok = if window: b.init_window_present(320, 240, true) else: b.init_headless_present(320, 240, true)
+    print "LIVE {tag} init={ok} err=[{b.last_error}]"
+    if ok:
+        for frame in [0, 1, 2]:
+            b.clear(0xFF102030u32)
+            b.draw_rect_filled(8, 8, 64, 64, 0xFFE04020u32)
+            val presented = if window: b.present_window_device() else: b.present_headless_device()
+            val r = b.latest_frame_receipt()
+            print "LIVE {tag} frame={frame} presented={presented} device_present={r.device_present} no_readback={r.no_readback} cpu_fallback={r.cpu_fallback_used} reason=[{r.fallback_reason}] bytes={b.frame_device_to_present_bytes}"
+        val px = b.read_pixels()
+        print "LIVE {tag} len={px.len()} bg={px[0]} fg={px[20 * 320 + 20]}"
+        b.shutdown()
+
+fn main() -> i64:
+    run_lane(true)
+    0
+```

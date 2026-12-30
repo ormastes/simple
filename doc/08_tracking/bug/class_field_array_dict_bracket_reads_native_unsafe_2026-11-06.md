@@ -1,9 +1,9 @@
 # class_field_array_dict_bracket_reads_native_unsafe_2026-11-06
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED (P2) — its native spec passes with a self-built Phase 3 compiler (source 55ee3c4b00e), 2026-12-24.
 
 **Priority:** P2 · **Status:** fix-implemented-verification-pending ·
-**Ratchet:** `scripts/check/check-class-field-dict-bracket-read.shs`
+**Ratchet:** retired 2026-12-23; the check is `test/01_unit/compiler/50.mir/class_field_array_dict_index_read_native_spec.spl`
 
 ## Premise
 
@@ -70,3 +70,19 @@ Consequences:
 - **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
 - `sh scripts/check/check-class-field-dict-bracket-read.shs`: `FAIL` (`rc=1`, `376 class-field array-dict bracket read(s) across 183 field(s), baseline 237`).
 - **Reason kept `verification_pending`:** Ratchet count exceeds baseline (`376 > 237`), and native execution of `test/fixtures/compiler/class_field_array_dict/main.spl` remains pending.
+
+## 2026-12-22 Wave S4 Verification (`linux_aarch64`, `source_sha=f9cad8f87e6452e170d8f3ae1db2c0830dd396a1`)
+
+- **Disposition:** Held `verification_pending` (P2); `tracking close --dry-run` refused (`rc=1`).
+- `sh scripts/check/check-class-field-dict-bracket-read.shs`: `FAIL` (`rc=1`, `358 class-field array-dict bracket read(s) across 183 field(s), baseline 237: use .get(k) ?? [] (run --list)`).
+- `test/01_unit/compiler/50.mir/class_field_array_dict_index_read_spec.spl` (seed `<tip-seed>` interp): `PASS` (`7/7`, `rc=0`).
+- `test/fixtures/compiler/class_field_array_dict/main.spl` (seed `<tip-seed>` interp only; NOT native proof): `PASS` (`CLASS_FIELD_ARRAY_DICT_PASS|checks=21`, `rc=0`).
+- Added explicit `bug_acceptance`, non-vacuous `bug_scope_selectors` (`seed_interp`, `ratchet_shell`, `native_build`), fresh `bug_acceptance_receipts`, and active `bug_blockers` (`blk_s4_ratchet_358_gt_237`, `blk_s4_native_fixture_pending`).
+
+## 2026-12-23 — ratchet retired
+
+- `test/01_unit/compiler/50.mir/class_field_array_dict_index_read_native_spec.spl` builds the fixture with a self-hosted compiler and runs it:
+  1/1 with rc.78 (Stage 2, LLVM), 21 checks. Cranelift passed on 2026-12-22.
+- As planned under "Verification plan" 3, the ratchet script, its baseline and its two registrations
+  are deleted. Bracket reads of array values need no migration.
+- Open: one run of the same spec with a Stage 3 compiler (`SIMPLE_NATIVE_COMPILER`).

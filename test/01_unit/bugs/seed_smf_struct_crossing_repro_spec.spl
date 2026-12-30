@@ -1,0 +1,48 @@
+# @cover src/compiler_rust/compiler/src/runtime_bridge.rs
+# @cover src/compiler_rust/compiler/src/pipeline/execution.rs
+# @cover src/compiler_rust/compiler/src/mir/hybrid.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: SMF compiled <-> interpreted struct, class, list-of-struct, and trait crossings match interpreter
+
+Bug: seed_smf_struct_crossing_corrupts_memory_2026-12-23
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val DIR = "test/fixtures/compiler/smf_interpreted_values/"
+
+fn runner() -> text:
+    "SIMPLE_RUST_SEED_WARNING=0 \"" + (self_exe_path() ?? "missing") + "\""
+
+fn run_interp(name: text) -> text:
+    shell(runner() + " run --mode=interpreter " + DIR + name + ".spl 2>&1; echo \"exit=$?\"").stdout
+
+fn run_smf(name: text) -> text:
+    val module = "build/test/smf_struct_repro_" + name + ".smf"
+    val built = shell("mkdir -p build/test && rm -f " + module + " && " + runner() +
+        " compile " + DIR + name + ".spl -o " + module + " 2>&1; echo \"exit=$?\"")
+    expect(built.stdout).to_contain("exit=0")
+    shell(runner() + " run " + module + " 2>&1; echo \"exit=$?\"").stdout
+
+describe "SMF struct and class crossing reproducer":
+    it "preserves a struct argument from compiled code into an interpreted function":
+        val expected = "read 3\nexit=0\n"
+        expect(run_interp("struct_argument")).to_equal(expected)
+        expect(run_smf("struct_argument")).to_equal(expected)
+
+    it "preserves a class result returned from an interpreted function to compiled code":
+        val expected = "made 5 7\nexit=0\n"
+        expect(run_interp("class_result")).to_equal(expected)
+        expect(run_smf("class_result")).to_equal(expected)
+
+    it "preserves a struct inside a list and optional across the SMF boundary":
+        val expected = "first 1\nexit=0\n"
+        expect(run_interp("struct_in_list")).to_equal(expected)
+        expect(run_smf("struct_in_list")).to_equal(expected)
+
+    it "preserves a struct passed as a trait argument across the SMF boundary":
+        val expected = "sum 3\nexit=0\n"
+        expect(run_interp("struct_as_trait")).to_equal(expected)
+        expect(run_smf("struct_as_trait")).to_equal(expected)

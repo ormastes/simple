@@ -32,10 +32,17 @@ FLOAT_EQUALITY_BIN="$BUILD_DIR/float_equality_simple_core"
 TYPED_CLOSURE_BIN="$BUILD_DIR/typed_closure_simple_core"
 PRINTLN_BIN="$BUILD_DIR/raw_println_simple_core"
 STDIN_LINE_BIN="$BUILD_DIR/stdin_line_simple_core"
+SMOKE_ENTRY_DIR=""
 TUI_ENTRY="$BUILD_DIR/minimal_tui_smoke_entry.spl"
 TUI_BIN="$BUILD_DIR/minimal_tui_smoke_simple_core"
 TUI_APP_ENTRY="$BUILD_DIR/minimal_tui_app_entry.spl"
 TUI_APP_BIN="$BUILD_DIR/minimal_tui_app_simple_core"
+
+cleanup_smoke_entries() {
+    if [ -n "$SMOKE_ENTRY_DIR" ]; then
+        rm -rf "$SMOKE_ENTRY_DIR"
+    fi
+}
 
 # The closure-cleanliness scan used to be four inline lines ending in
 # `|| true` plus `${VAR:-0}` defaults. That laundered *tool failure* into a
@@ -463,11 +470,25 @@ build_archive_part() {
 if "$SIMPLE_BINARY" native-build --help 2>/dev/null | grep -q -- '--emit-archive'; then
     rm -rf "$CORE_ARCHIVE_PART_DIR"
     mkdir -p "$CORE_ARCHIVE_PART_DIR/objects"
+    # Read here so that a failing helper ends the gate and never allows a skip.
+    core_os=$(host_os) || exit 2
+    core_arch=$(host_arch) || exit 2
+    core_host="$core_os-$core_arch"
     for core_entry in "$CORE_SOURCE_DIR"/*.spl; do
         part_name="$(basename "$core_entry" .spl)"
         part_archive="$CORE_ARCHIVE_PART_DIR/$part_name.a"
         part_log="$CORE_ARCHIVE_PART_DIR/$part_name.log"
-        if ! build_archive_part "$core_entry" "$part_archive" >"$part_log" 2>&1 ||
+        part_built=1
+        build_archive_part "$core_entry" "$part_archive" >"$part_log" 2>&1 || part_built=0
+        # Files wholly under these two guards have no code on any other host.
+        # On linux aarch64 itself an empty part stays an error. SIMPLE_HOST_OS and SIMPLE_HOST_ARCH override the host.
+        if [ "$part_built" = 0 ] && [ "$core_host" != linux-aarch64 ] &&
+           grep -q '^@when(os="linux"):' "$core_entry" && grep -q '^@when(arch="aarch64"):' "$core_entry" &&
+           grep -q 'error: native-build produced no code-bearing MIR modules' "$part_log"; then
+            echo "simple_core_archive_part_skipped=$part_name reason=linux_aarch64_only"
+            continue
+        fi
+        if [ "$part_built" = 0 ] ||
            grep -q 'FAILED FILES' "$part_log" ||
            [ ! -f "$part_archive" ]; then
             echo "simple_core_archive_complete=false"
@@ -519,7 +540,7 @@ archive_required_symbols="\
     rt_string_replace rt_to_string rt_array_new rt_array_extend_i64 rt_math_sqrt stdin_read_char \
     rt_atexit_check rt_signal_check rt_thread_sleep \
     rt_atomic_int_new rt_atomic_int_load rt_atomic_int_compare_exchange \
-    rt_process_spawn_async rt_process_spawn_guarded rt_process_wait rt_process_is_running rt_process_kill \
+    rt_bytes_u8_at rt_bytes_u8_set rt_typed_bytes_u8_unchecked rt_process_spawn_async rt_process_spawn_guarded rt_process_wait rt_process_is_running rt_process_kill \
     spl_thread_cpu_count text_dot_from_char_code rt_char_from_code rt_u32s_from_raw"
 for required_symbol in $archive_required_symbols; do
     if ! archive_has_symbol "$required_symbol"; then
@@ -552,7 +573,7 @@ if command -v llvm-nm >/dev/null 2>&1; then
         exit 2
     fi
 fi
-for required_symbol in $archive_required_symbols $core_required_symbols rt_string_unscoped rt_string_release_fresh rt_interp_cstr rt_string_char_count rt_text_eq_any rt_println rt_strlen rt_stdin_read_line rt_trap_div_zero; do
+for required_symbol in $archive_required_symbols $core_required_symbols rt_string_unscoped rt_string_release_fresh rt_interp_cstr rt_string_char_count rt_text_eq_any rt_println rt_strlen rt_stdin_read_line rt_trap_div_zero rt_trap_negative_exponent; do
     if ! archive_has_symbol "$required_symbol"; then
         echo "simple_core_archive_complete=false"
         echo "error=missing_core_required_symbol:$required_symbol"
@@ -583,6 +604,20 @@ if [ "$ARCHIVE_ONLY" = "1" ]; then
     echo "simple_core_archive_complete=true"
     exit 0
 fi
+
+mkdir -p "$BUILD_DIR"
+ABS_BUILD_DIR="$(CDPATH= cd -- "$BUILD_DIR" && pwd)"
+case "$ABS_BUILD_DIR" in
+    "$ROOT_DIR"|"$ROOT_DIR"/*)
+        ;;
+    *)
+        SMOKE_ENTRY_DIR="$ROOT_DIR/build/.simple_core_smoke_entries.$$"
+        mkdir -p "$SMOKE_ENTRY_DIR"
+        trap cleanup_smoke_entries EXIT HUP INT TERM
+        TUI_ENTRY="build/.simple_core_smoke_entries.$$/minimal_tui_smoke_entry.spl"
+        TUI_APP_ENTRY="build/.simple_core_smoke_entries.$$/minimal_tui_app_entry.spl"
+        ;;
+esac
 
 cat >"$TUI_ENTRY" <<'EOF'
 use app.ui.tui.standalone.{run_standalone_tui}
@@ -863,6 +898,24 @@ if [ "$FLOAT_EQUALITY_STATUS" -ne 0 ]; then
     exit 1
 fi
 
+U8_INDEX_FIXTURE=test/02_integration/compiler/hosted_simple_core_u8_index
+U8_INDEX_BIN="$BUILD_DIR/u8_index_simple_core"
+if ! build_smoke_executable "$U8_INDEX_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$U8_INDEX_FIXTURE" \
+    --entry-closure \
+    --entry "$U8_INDEX_FIXTURE/main.spl" >"$BUILD_DIR/u8_index.log" 2>&1; then
+    echo "simple_core_u8_index=false log=$BUILD_DIR/u8_index.log"
+    exit 1
+fi
+U8_INDEX_STATUS=0
+"$U8_INDEX_BIN" || U8_INDEX_STATUS=$?
+if [ "$U8_INDEX_STATUS" -ne 42 ]; then
+    echo "simple_core_u8_index=false status=$U8_INDEX_STATUS"
+    exit 1
+fi
+
 PACKED_F64_FIXTURE=test/02_integration/compiler/hosted_simple_core_packed_f64
 PACKED_F64_BIN="$BUILD_DIR/packed_f64_simple_core"
 if ! build_smoke_executable "$PACKED_F64_BIN" \
@@ -900,6 +953,25 @@ if ! build_smoke_executable "$INTEGER_SLOT_GUARD_BIN" \
     exit 1
 fi
 sh "$INTEGER_SLOT_GUARD_FIXTURE/check.shs" "$INTEGER_SLOT_GUARD_BIN"
+
+# Needs a compiled compiler: the interpreted one hid the `LocalId?` misuse.
+STRUCT_DEFAULTS_FIXTURE=test/02_integration/compiler/hosted_simple_core_struct_defaults
+STRUCT_DEFAULTS_BIN="$BUILD_DIR/struct_defaults_simple_core"
+if ! build_smoke_executable "$STRUCT_DEFAULTS_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$STRUCT_DEFAULTS_FIXTURE" \
+    --entry-closure \
+    --entry "$STRUCT_DEFAULTS_FIXTURE/main.spl" >"$BUILD_DIR/struct_defaults.log" 2>&1; then
+    echo "simple_core_struct_defaults=false log=$BUILD_DIR/struct_defaults.log"
+    exit 1
+fi
+STRUCT_DEFAULTS_STATUS=0
+"$STRUCT_DEFAULTS_BIN" || STRUCT_DEFAULTS_STATUS=$?
+if [ "$STRUCT_DEFAULTS_STATUS" -ne 0 ]; then
+    echo "simple_core_struct_defaults=false status=$STRUCT_DEFAULTS_STATUS"
+    exit 1
+fi
 
 TYPED_CLOSURE_FIXTURE=test/02_integration/compiler/hosted_simple_core_typed_closure
 if ! build_smoke_executable "$TYPED_CLOSURE_BIN" \

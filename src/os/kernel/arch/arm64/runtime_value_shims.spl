@@ -18,7 +18,6 @@
 extern fn rt_mmio_read_u8(addr: u64) -> u8
 extern fn rt_mmio_read_u32(addr: u64) -> u32
 extern fn rt_mmio_read_u64(addr: u64) -> u64
-extern fn rt_mmio_write_u64(addr: u64, value: u64)
 extern fn rt_value_unbox_int(value: i64) -> i64
 extern fn rt_string_to_int(value: i64) -> i64
 extern fn rt_arm64_array_items_ptr(arr_ptr: u64) -> u64
@@ -135,23 +134,18 @@ fn rt_array_data_ptr(array: i64) -> i64:
 
 @export(C)
 fn rt_array_is_byte_packed(array: i64) -> i64:
-    # arm64 RuntimeArray has no byte-packed representation.
-    0
-
-@export(C)
-fn rt_array_fill_span(array: i64, offset: i64, count: i64, value: i64) -> i64:
     val p = _a64_heap_ptr(array, A64_HEAP_ARRAY)
-    if p == 0 or offset < 0 or count < 0:
-        return -1
-    if count == 0:
+    if p == 0:
         return 0
-    val base = _a64_array_items_base(p)
-    if base == 0 or offset + count > _a64_array_len(p):
-        return -1
-    var i: i64 = 0
-    while i < count:
-        rt_mmio_write_u64(base + ((offset + i) as u64) * 8, value as u64)
-        i = i + 1
+    val hdr_size = rt_mmio_read_u32(p + 4) as u64
+    val items = _a64_array_items_base(p)
+    if items == p + A64_ARRAY_ITEMS:
+        val cap = rt_mmio_read_u32(p + 12) as u64
+        if cap >= 1 and hdr_size == A64_ARRAY_ITEMS + cap:
+            return 1
+        return 0
+    if hdr_size == 33:
+        return 1
     0
 
 @export(C)
@@ -181,16 +175,6 @@ fn rt_numeric_contains_u64(array: i64, value: i64) -> i8:
     0
 
 # ---------------------------------------------------------------------------
-# String release. The compiler's drop glue calls rt_string_free (i64 -> i64,
-# 1 = reclaimed, 0 = refused). The arm64 boot heap is a bump allocator whose
-# free() is a no-op (baremetal_stubs.c), so nothing is ever reclaimed: refuse.
-# ---------------------------------------------------------------------------
-
-@export(C)
-fn rt_string_free(value: i64) -> i64:
-    0
-
-# ---------------------------------------------------------------------------
 # Option/Result unwrap with a default. The decision is the shared
 # rv_unwrap_or_pick (twin of baremetal_stubs.c rt_unwrap_or_trap); hosted twin
 # runtime_native.c rt_unwrap_or_value. rt_enum_id/rt_enum_discriminant return
@@ -202,6 +186,16 @@ use os.kernel.arch.common.rt_value.{rv_unwrap_or_pick}
 extern fn rt_enum_id(value: i64) -> i64
 extern fn rt_enum_discriminant(value: i64) -> i64
 extern fn rt_enum_payload(value: i64) -> i64
+@unsafe(reason: "forward string value to ARM64 runtime byte-array helper", capabilities: [ffi])
+extern fn rt_string_bytes(value: i64) -> i64
+@unsafe(reason: "zero enum heap header word before releasing allocation", capabilities: [ffi])
+extern fn rt_mmio_write_u32(addr: u64, val: u32) -> i64
+@unsafe(reason: "release fresh heap-allocated enum header in ARM64 bare-metal shim", capabilities: [ffi])
+extern fn free(ptr: u64)
+
+val A64_NIL_VALUE: i64 = 3
+val A64_FALSE_VALUE: i64 = 19
+val A64_HEAP_ENUM: u64 = 7
 
 @export(C)
 fn rt_unwrap_or_value(value: i64, default_val: i64) -> i64:
@@ -214,3 +208,21 @@ fn rt_unwrap_or_value(value: i64, default_val: i64) -> i64:
     if pick == 2:
         return default_val
     value
+
+@export(C)
+fn rt_string_to_byte_array(value: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_string_bytes(value)
+
+@export(C)
+fn rt_enum_release_fresh(value: i64) -> i64:
+    val p = _a64_heap_ptr(value, A64_HEAP_ENUM)
+    if p == 0:
+        return 0
+    val payload = rt_enum_payload(value)
+    if payload == A64_NIL_VALUE or payload == 0 or payload == 1 or payload == A64_TRUE_VALUE or payload == A64_FALSE_VALUE:
+        return 0
+    unsafe(capabilities: [ffi]):
+        val _ = rt_mmio_write_u32(p, 0u32)
+        free(p)
+    1

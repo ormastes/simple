@@ -145,6 +145,8 @@ fn qualified_runtime_arity(method: &str, rt_name: &str) -> Option<usize> {
         | "rt_index_set"
         | "rt_enum_check_discriminant"
         | "rt_struct_check_type"
+        | "rt_unwrap_or_value"
+        | "rt_unwrap_or_else"
         | "lib__common__string_core__str_repeat" => Some(2),
         "rt_enum_check_variant" | "rt_try_is_absent" => Some(3),
         _ if matches!(method, "slice" | "substring") => Some(2),
@@ -170,6 +172,11 @@ fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         "rt_cache_host_publish_noreplace_v1" => Some(&[1]),
         "rt_cache_host_publish_retained_noreplace_v2" => Some(&[1]),
         "rt_cache_host_quarantine_v1" => Some(&[2]),
+        "rt_cache_daemon_route_v1" | "rt_cache_daemon_serve_v1" => Some(&[0]),
+        "rt_shared_parse_cell_read_v1" => Some(&[0]),
+        "rt_counterpart_open" => Some(&[0, 1]),
+        "rt_counterpart_probe_abi" => Some(&[0]),
+        "rt_counterpart_invoke" => Some(&[1, 2]),
         // Host dynamic-library loader: path / symbol name are (ptr, len).
         // Mirrors codegen/instr/calls.rs; see doc/08_tracking/bug/
         // seed_jit_host_dynlib_open_text_arg_not_split_2026-11-06.md
@@ -2242,9 +2249,10 @@ impl LlvmBackend {
             // Array methods (verified as T symbols)
             "push" => Some("rt_array_push"),
             "pop" => Some("rt_array_pop"),
+            "sum" => Some("rt_array_sum"),
             "sort" => Some("rt_array_sort"),
             "reverse" => Some("rt_array_reverse"),
-            "join" => Some("rt_array_join"),
+            "join" => Some("rt_string_join"),
             "clear" => Some("rt_clear"),
             "reserve" => Some("rt_array_reserve"),
             "slice" => Some("rt_slice_text_bytes"),
@@ -2269,6 +2277,7 @@ impl LlvmBackend {
             // would abort on the very receiver it exists to read.
             "unwrap" => Some("rt_unwrap_or_trap"),
             "unwrap_or" => Some("rt_unwrap_or_value"),
+            "unwrap_or_else" => Some("rt_unwrap_or_else"),
             "unwrap_err" => Some("rt_enum_payload"),
             _ => None,
         }
@@ -2386,16 +2395,34 @@ impl LlvmBackend {
             }
 
             if matches!(method, "min" | "max") && args.len() >= 2 {
+                let is_unsigned = matches!(
+                    vreg_types.get(&args[0]).copied(),
+                    Some(
+                        crate::hir::TypeId::U8
+                            | crate::hir::TypeId::U16
+                            | crate::hir::TypeId::U32
+                            | crate::hir::TypeId::U64
+                    )
+                ) || matches!(
+                    vreg_types.get(&args[1]).copied(),
+                    Some(
+                        crate::hir::TypeId::U8
+                            | crate::hir::TypeId::U16
+                            | crate::hir::TypeId::U32
+                            | crate::hir::TypeId::U64
+                    )
+                );
                 let lhs = self.get_vreg(&args[0], vreg_map)?;
                 let rhs = self.get_vreg(&args[1], vreg_map)?;
                 let lhs = self.coerce_value_to_type(lhs, Some(i64_type.into()), builder)?;
                 let rhs = self.coerce_value_to_type(rhs, Some(i64_type.into()), builder)?;
                 let lhs = lhs.into_int_value();
                 let rhs = rhs.into_int_value();
-                let pred = if method == "min" {
-                    inkwell::IntPredicate::SLE
-                } else {
-                    inkwell::IntPredicate::SGE
+                let pred = match (method, is_unsigned) {
+                    ("min", true) => inkwell::IntPredicate::ULE,
+                    ("min", false) => inkwell::IntPredicate::SLE,
+                    (_, true) => inkwell::IntPredicate::UGE,
+                    (_, false) => inkwell::IntPredicate::SGE,
                 };
                 let cmp = builder
                     .build_int_compare(pred, lhs, rhs, "call_int_minmax_cmp")
@@ -2492,6 +2519,7 @@ impl LlvmBackend {
                 "rfind" | "last_index_of" => Some("rt_string_rfind"),
                 "push" => Some("rt_array_push"),
                 "pop" => Some("rt_array_pop"),
+                "sum" => Some("rt_array_sum"),
                 "sort" => Some("rt_array_sort"),
                 "reverse" => Some("rt_array_reverse"),
                 "clear" => Some("rt_clear"),
@@ -2518,6 +2546,7 @@ impl LlvmBackend {
                 // would abort on the very receiver it exists to read.
                 "unwrap" => Some("rt_unwrap_or_trap"),
                 "unwrap_or" => Some("rt_unwrap_or_value"),
+                "unwrap_or_else" => Some("rt_unwrap_or_else"),
                 "unwrap_err" => Some("rt_enum_payload"),
                 "is_none" => Some("rt_is_none"),
                 "is_some" => Some("rt_is_some"),
@@ -2848,14 +2877,15 @@ impl LlvmBackend {
                     // An `F64` slot is a C `double`: declared as a word, the argument
                     // travels in an integer register while the callee reads a float
                     // register (`rt_cranelift_fconst` got every constant as garbage).
-                    // Scope: `I64`/`F64` params, `I64` return. See
+                    // The same holds for an `F64` return (`sqrt(1.25)` gave 1.25).
+                    // Scope: `I64`/`F64` params, `I64`/`F64` return. See
                     // doc/08_tracking/bug/seed_llvm_extern_f64_param_passed_in_integer_register_2026-12-01.md
-                    let f64_params_as_double = {
+                    let f64_as_double = {
                         use cranelift_codegen::ir::types::{F64, I64};
                         self.runtime_int_type().get_bit_width() == 64
                             && spec.returns.len() == 1
-                            && spec.returns[0] == I64
-                            && spec.params.iter().any(|ty| *ty == F64)
+                            && (spec.returns[0] == F64
+                                || (spec.returns[0] == I64 && spec.params.iter().any(|ty| *ty == F64)))
                             && spec.params.iter().all(|ty| *ty == I64 || *ty == F64)
                     };
                     let param_types: Vec<inkwell::types::BasicMetadataTypeEnum> = spec
@@ -2868,7 +2898,7 @@ impl LlvmBackend {
                                 context.i16_type().into()
                             } else if *ty == cranelift_codegen::ir::types::I32 {
                                 i32_type.into()
-                            } else if f64_params_as_double && *ty == cranelift_codegen::ir::types::F64 {
+                            } else if f64_as_double && *ty == cranelift_codegen::ir::types::F64 {
                                 context.f64_type().into()
                             } else {
                                 i64_type.into()
@@ -2880,6 +2910,9 @@ impl LlvmBackend {
                         [ret] if *ret == cranelift_codegen::ir::types::I8 => i8_type.fn_type(&param_types, false),
                         [ret] if *ret == cranelift_codegen::ir::types::I16 => context.i16_type().fn_type(&param_types, false),
                         [ret] if *ret == cranelift_codegen::ir::types::I32 => i32_type.fn_type(&param_types, false),
+                        [ret] if f64_as_double && *ret == cranelift_codegen::ir::types::F64 => {
+                            context.f64_type().fn_type(&param_types, false)
+                        }
                         _ => i64_type.fn_type(&param_types, false),
                     };
                     module.add_function(sffi_name, fn_type, None)

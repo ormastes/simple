@@ -43,8 +43,10 @@ For a remote container without worker registration, SSH into the worker, run CS 
 ```sh
 runtime=$(mktemp -d)
 printf 'Worker runtime %s\n' "$runtime"
-bin/simple run src/app/orchestrator/main.spl caret-serve --runtime-dir "$runtime" --worker-id sim-a --controller-id sim-a-ctl --session review42-worker --disable-direct-local --listen-addr 127.0.0.1:0
+bin/simple run src/app/orchestrator/main.spl caret-serve --runtime-dir "$runtime" --worker-id sim-a --controller-id caret-controller-review42 --session review42-worker --disable-direct-local --listen-addr 127.0.0.1:0
 ```
+
+   Use the `controllerId` that `/orch status` prints.
 
 3. Use the worker's private `server.sdn` in that runtime directory for `listenAddr` and `token`. Across hosts, forward its loopback port over SSH from the controller with `ssh -N -L 127.0.0.1:18765:127.0.0.1:WORKER_PORT buildbox`. Substitute the actual port. In a private dashboard run `/orch register-worker sim-a 127.0.0.1:18765 TOKEN` with the worker token. On the same machine use the actual listen address directly. Run `/orch probe-host sim-a --live` and stop on failure.
 4. Prepare a `caret-launch-plan-v1` SDN file using the [container fixture](../../../../test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl). Replace fixture values with the controller ID, unique request UID, project snapshot digest, revision, provider and profile. Set `autoPlace` to false, `workerId` to the chosen ID and `environmentKind` to `container`. Supply the worker's image reference, bare lowercase SHA-256 image ID and architecture. Run `/orch launch-plan /absolute/path/plan.sdn`, then `/orch inspect-uid UID`. Confirm placement against the worker receipt.

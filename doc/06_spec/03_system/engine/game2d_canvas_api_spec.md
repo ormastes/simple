@@ -1,6 +1,6 @@
 # Game2D Canvas API (AC-2)
 
-> `Canvas` provides `clear`, `draw(image,pos)`, `draw(image,transform)`, `rect`,
+> `Canvas` provides `clear`, `draw(image,pos)`, `draw_transformed(image,transform)`, `rect`,
 
 <!-- sdn-diagram:id=game2d_canvas_api_spec.arch -->
 <details class="sdn-source">
@@ -34,7 +34,7 @@ game2d_canvas_api_spec -> std
 
 # Game2D Canvas API (AC-2)
 
-`Canvas` provides `clear`, `draw(image,pos)`, `draw(image,transform)`, `rect`,
+`Canvas` provides `clear`, `draw(image,pos)`, `draw_transformed(image,transform)`, `rect`,
 
 ## At a Glance
 
@@ -46,7 +46,7 @@ game2d_canvas_api_spec -> std
 | Updated | 2026-06-01 |
 | Generator | `simple spipe-docgen` (Simple) |
 
-`Canvas` provides `clear`, `draw(image,pos)`, `draw(image,transform)`, `rect`,
+`Canvas` provides `clear`, `draw(image,pos)`, `draw_transformed(image,transform)`, `rect`,
 `circle`, `line`, `text`. `Vec2`, `Rect`, `Color`, `Transform2D`, `DrawMode`
 are exposed under `std.game2d.math` as **re-exports** of `common/engine/*`
 (no redefinition).
@@ -93,7 +93,7 @@ expect(_has(src, "fn draw(") and _has(src, "Image")
 
 </details>
 
-#### fn draw(self, image, transform) overload
+#### fn draw_transformed(self, image, transform) declared
 
 <details>
 <summary>Executable SSpec</summary>

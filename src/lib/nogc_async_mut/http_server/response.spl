@@ -14,6 +14,8 @@ val bytes = serialize_response(resp)
 """
 
 use std.http_server.types.{HttpResponseData, default_response_data}
+use std.common.net.http_core.{header_field_injects, response_body_framing_decision}
+use std.common.web.html_escape.{html_escape_core}
 
 fn status_reason(code: i64) -> text:
     if code == 200: return "OK"
@@ -29,8 +31,11 @@ fn status_reason(code: i64) -> text:
     if code == 405: return "Method Not Allowed"
     if code == 408: return "Request Timeout"
     if code == 413: return "Payload Too Large"
+    if code == 426: return "Upgrade Required"
     if code == 429: return "Too Many Requests"
+    if code == 431: return "Request Header Fields Too Large"
     if code == 500: return "Internal Server Error"
+    if code == 501: return "Not Implemented"
     if code == 502: return "Bad Gateway"
     if code == 503: return "Service Unavailable"
     if code == 504: return "Gateway Timeout"
@@ -56,15 +61,141 @@ fn _header_name_eq_lower(name: text, lower_target: text) -> bool:
         i = i + 1
     true
 
-fn serialize_response(resp: HttpResponseData) -> text:
+fn _has_control_byte(s: text, allow_htab: bool) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if (b < 32 and (not allow_htab or b != 9)) or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _response_header_bad(name: text, value: text) -> bool:
+    if name.byte_len() == 0:
+        return true
+    if header_field_injects(name, value):
+        return true
+    if _has_control_byte(name, false) or _has_control_byte(value, true):
+        return true
+    if name.contains(":") or name.contains(" ") or name.contains("\t"):
+        return true
+    false
+
+fn refuse_header_injection(resp: HttpResponseData) -> HttpResponseData:
+    """A 500 in place of a response whose header would split the message."""
+    var injects = header_field_injects(resp.reason, "") or _has_control_byte(resp.reason, false)
+    for header in resp.headers:
+        if _response_header_bad(header.0, header.1):
+            injects = true
+    if injects:
+        return build_error(500, "response header contains CR, LF or NUL")
+    resp
+
+fn refuse_unfinal_status(resp: HttpResponseData, upgrade_requested: bool) -> HttpResponseData:
+    """A 500 in place of a handler's answer that would not end the request.
+
+    1xx leaves the client waiting for the real answer. The exception is 101 with
+    an Upgrade header, which a WebSocket handler returns, for a client that
+    asked for it; HTTP/2 has no 101.
+    """
+    if resp.status >= 200 and resp.status <= 599:
+        return resp
+    if resp.status == 101 and upgrade_requested:
+        for header in resp.headers:
+            if _header_name_eq_lower(header.0, "upgrade"):
+                return resp
+    build_error(500, "handler returned status {resp.status}")
+
+fn response_for_method(raw_resp: HttpResponseData, method: text) -> HttpResponseData:
+    """Drop the body a response to `method` must not carry on the wire.
+
+    HEAD, 1xx, 204, 205, 304 and CONNECT 2xx have no body (shared decision in
+    http_core); a HEAD or 304 answer still advertises the length of the
+    representation it stands for, when that is known. Any other response is
+    returned unchanged, unless a header would split it.
+    """
+    val resp = refuse_header_injection(raw_resp)
+    val framing = response_body_framing_decision(method, resp.status, resp.chunked)
+    if framing.transfer_body:
+        return resp
+    val raw: [u8] = resp.body_bytes
+    val has_body = raw.len() > 0 or resp.body.byte_len() > 0
+    var length = if raw.len() > 0: raw.len() elif has_body: resp.body.byte_len() else: resp.body_length
+    if framing.content_length_must_be_zero:
+        length = 0
+    var headers: [(text, text)] = []
+    var declared = false
+    for header in resp.headers:
+        if (_header_name_eq_lower(header.0, "transfer-encoding") or
+            _header_name_eq_lower(header.0, "trailer")):
+            continue
+        if _header_name_eq_lower(header.0, "content-length"):
+            # Without an in-memory body the handler's own length is the truth.
+            if not framing.emit_content_length or has_body or framing.content_length_must_be_zero:
+                continue
+            declared = true
+        headers.push(header)
+    # An empty 304 says nothing about the representation: 0 would be a lie.
+    if framing.emit_content_length and not declared and (length > 0 or resp.status != 304):
+        headers.push(("Content-Length", "{length}"))
+    HttpResponseData(
+        status: resp.status,
+        reason: resp.reason,
+        headers: headers,
+        body: "",
+        body_bytes: [],
+        body_file: "",
+        body_offset: 0,
+        body_length: 0,
+        chunked: false
+    )
+
+fn with_default_security_headers(resp: HttpResponseData, tls_active: bool) -> HttpResponseData:
+    """Baseline browser hardening a page cannot notice.
+
+    No Content-Security-Policy: only the application knows whether its pages
+    use inline scripts. A header the handler set itself wins. HSTS only over TLS.
+    """
+    var has_cto = false
+    var has_xfo = false
+    var has_ref = false
+    var has_hsts = not tls_active
+    for header in resp.headers:
+        val hname = header.0
+        if not has_cto and _header_name_eq_lower(hname, "x-content-type-options"):
+            has_cto = true
+        elif not has_xfo and _header_name_eq_lower(hname, "x-frame-options"):
+            has_xfo = true
+        elif not has_ref and _header_name_eq_lower(hname, "referrer-policy"):
+            has_ref = true
+        elif not has_hsts and _header_name_eq_lower(hname, "strict-transport-security"):
+            has_hsts = true
+        if has_cto and has_xfo and has_ref and has_hsts:
+            return resp
+    var headers = resp.headers
+    if not has_cto:
+        headers.push(("X-Content-Type-Options", "nosniff"))
+    if not has_xfo:
+        headers.push(("X-Frame-Options", "DENY"))
+    if not has_ref:
+        headers.push(("Referrer-Policy", "no-referrer"))
+    if not has_hsts:
+        headers.push(("Strict-Transport-Security", "max-age=31536000; includeSubDomains"))
+    var result = resp
+    result.headers = headers
+    result
+
+pub fn serialize_response(raw_resp: HttpResponseData) -> text:
     """Serialize an HttpResponseData to HTTP/1.1 wire format.
 
     Args:
-        resp: Response data to serialize
+        raw_resp: Response data to serialize
 
     Returns:
         Complete HTTP response as text
     """
+    val resp = response_for_method(raw_resp, "GET")
     var parts: [text] = []
     if resp.status == 200 and resp.reason == "OK":
         parts.push("HTTP/1.1 200 OK\r\n")
@@ -129,6 +260,8 @@ fn build_text(body: text) -> HttpResponseData:
 
 fn build_redirect(url: text, status: i64) -> HttpResponseData:
     """Redirect response (301 or 302)."""
+    if header_field_injects("", url) or _has_control_byte(url, false):
+        return build_error(400, "Invalid redirect URL")
     val reason = match status:
         301: "Moved Permanently"
         302: "Found"
@@ -155,10 +288,10 @@ fn build_redirect(url: text, status: i64) -> HttpResponseData:
 # reason: HTTP response boundary: status is the numeric HTTP wire code consumed by status_reason and existing handler/worker callers.
 @allow(primitive_api)
 pub fn build_error(status: i64, message: text) -> HttpResponseData:
-    """Error response with HTML body."""
+    """Error response with HTML body; the message is text, not markup."""
     val reason = status_reason(status)
     val body = "<html><head><title>{status} {reason}</title></head>" +
-               "<body><h1>{status} {reason}</h1><p>{message}</p>" +
+               "<body><h1>{status} {reason}</h1><p>{html_escape_core(message)}</p>" +
                "<hr><p>SimpleServer</p></body></html>"
 
     HttpResponseData(
@@ -212,9 +345,7 @@ fn build_phase_response(status: i64, reason: text, extra_headers: [(text, text)]
     for h in extra_headers:
         val hname = h.0
         val hval = h.1
-        val name_bad = hname.contains("\r") or hname.contains("\n")
-        val val_bad = hval.contains("\r") or hval.contains("\n")
-        if not name_bad and not val_bad:
+        if not _response_header_bad(hname, hval):
             safe_headers.push((hname, hval))
 
     var all_headers: [(text, text)] = [("Server", "SimpleServer")]
@@ -319,21 +450,23 @@ fn add_keepalive_headers(resp: HttpResponseData, keepalive: bool, timeout_s: i64
 # Binary Response Serializer
 # ============================================================================
 
-fn serialize_response_bytes(resp: HttpResponseData) -> [u8]:
+fn serialize_response_bytes(raw_resp: HttpResponseData) -> [u8]:
     """Serialize an HttpResponseData to HTTP/1.1 wire format as bytes.
 
     Uses body_bytes if non-empty, else the bytes of body: text.
     Content-Length is computed from the actual payload.
 
     Args:
-        resp: Response data to serialize
+        raw_resp: Response data to serialize
 
     Returns:
         Complete HTTP response as [u8]
     """
+    val resp = refuse_header_injection(raw_resp)
     # Determine actual body payload
-    val use_body_bytes = resp.body_bytes.len() > 0
-    val body_len: i64 = if use_body_bytes: resp.body_bytes.len() else: resp.body.len()
+    val raw_body: [u8] = resp.body_bytes
+    val use_body_bytes = raw_body.len() > 0
+    val body_len: i64 = if use_body_bytes: raw_body.len() else: resp.body.byte_len()
 
     var lines: [text] = [
         if resp.status == 200 and resp.reason == "OK": "HTTP/1.1 200 OK\r\n" else: "HTTP/1.1 {resp.status} {resp.reason}\r\n"
@@ -370,9 +503,4 @@ fn _append_text_bytes(buf: [u8], s: text) -> [u8]:
     out
 
 fn _http_server_response_text_to_bytes(s: text) -> [u8]:
-    var out: [u8] = []
-    var i = 0
-    while i < s.byte_len():
-        out.push(s.byte_at(i))
-        i = i + 1
-    out
+    s.bytes()

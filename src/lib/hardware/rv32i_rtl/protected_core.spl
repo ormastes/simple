@@ -16,7 +16,7 @@ use std.hardware.rv32i_rtl.pmp.PmpEntries32
 use std.hardware.rv32i_rtl.pmp_csr.pmp32_entries_reset
 use std.hardware.rv32i_rtl.protected_csr.{ProtectedCsrState32, Core32CsrAccess}
 use std.hardware.rv32i_rtl.protected_csr.{CORE32_S_INTERRUPT_MASK, core32_sync_supervisor_aliases}
-use std.hardware.rv32i_rtl.protected_csr.{core32_csr_source, protected_csr32_access}
+use std.hardware.rv32i_rtl.protected_csr.{core32_csr_source, protected_csr32_access, protected_csr32_access_rs1}
 use std.hardware.rv32i_rtl.trap.{CAUSE_ILLEGAL_INSN, CAUSE_BREAKPOINT, CAUSE_ECALL_M}
 use std.hardware.rv32i_rtl.m_extension.{Rv32MState, rv32m_create, rv32m_decode, rv32m_start, rv32m_tick}
 use std.hardware.rv32i_rtl.c_extension.{rv32c_is_compressed, rv32c_expand}
@@ -215,7 +215,9 @@ fn core32_enter_trap(state: CoreProtectedState32, cause: u32, tval: u32) -> Core
 
 fn core32_exit_mret(state: CoreProtectedState32) -> Core32TrapResult:
     var csr = state.csr_m
-    val restored_privilege = (csr.mstatus >> 11) & 3
+    var restored_privilege = (csr.mstatus >> 11) & 3
+    if restored_privilege == 2:
+        restored_privilege = PRIV_M
     val old_mpie = csr.mstatus & CORE32_MSTATUS_MPIE_MASK
     csr.mstatus = csr.mstatus & ((CORE32_MSTATUS_MIE_MASK |
         CORE32_MSTATUS_MPIE_MASK | CORE32_MSTATUS_MPP_MASK) ^ 0xFFFFFFFF)
@@ -349,12 +351,16 @@ fn core32_cycle_result(before: CoreProtectedState32, after: CoreProtectedState32
 
 fn core32_csr_access(state: CoreProtectedState32, addr: u32, source: u32,
                      funct3: u32) -> Core32CsrAccess:
+    core32_csr_access_rs1(state, addr, source, funct3, source != 0)
+
+fn core32_csr_access_rs1(state: CoreProtectedState32, addr: u32, source: u32,
+                         funct3: u32, rs1_nonzero: bool) -> Core32CsrAccess:
     val csr_state = ProtectedCsrState32(csr_m: state.csr_m, csr_s: state.csr_s,
         mmu: state.mmu, pmp: state.pmp, privilege: state.privilege,
         mcounteren: state.mcounteren, scounteren: state.scounteren,
         firmware_stip: state.firmware_stip, platform_stip: state.platform_stip,
         time_value: state.time_value)
-    protected_csr32_access(csr_state, addr, source, funct3)
+    protected_csr32_access_rs1(csr_state, addr, source, funct3, rs1_nonzero)
 
 fn core32_restart_fetch(state: CoreProtectedState32) -> CoreProtectedState32:
     var out = state
@@ -483,7 +489,7 @@ fn core32_begin_instruction(state: CoreProtectedState32, instruction: u32) -> Co
 
         val read = regfile_read(state.rf, dec.rs1, dec.rs2)
         val source = core32_csr_source(dec.funct3, dec.rs1, read.rs1_data)
-        val access = core32_csr_access(state, (instruction >> 20) & 0xFFF, source, dec.funct3)
+        val access = core32_csr_access_rs1(state, (instruction >> 20) & 0xFFF, source, dec.funct3, dec.rs1 != 0)
         if not access.valid:
             return core32_raise_exception(state, CAUSE_ILLEGAL_INSN, instruction)
         var out = state

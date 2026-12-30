@@ -12,6 +12,7 @@ use nogc_sync_mut.composition.vector_kernel_contract.{SIMPLE_VECTOR_CAP_BITMAP_A
 use os.smf.provider_loader.{ProviderAdmissionRequestV1, PROVIDER_SESSION_OK}
 use os.posix.dynlib.{dynlib_open, dynlib_symbol, dynlib_close, dynlib_is_valid}
 use std.database.postgres_mimic.{PostgresMimicServer, postgres_mimic_install_bitmap_reducer_v1}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_modified_time, file_size}
 
 # Levelled providers export `simple_vector_selected_level_v1() -> i32`
 # (1=SSE2, 2=x86-64-v2, 3=AVX2, 4=AVX-512); legacy providers lack it (-1).
@@ -22,10 +23,16 @@ class PgVectorAdmission:
     level: i64
     reason: text
 
-# The reducer owner exposes only the provider-neutral trait, so the level is
-# read through a second reference to the already admitted (digest-checked)
-# module; the loader refcounts it and the reference is dropped at once.
-fn _pg_vector_selected_level(path: text) -> i64:
+# The reducer owner exposes only the provider-neutral trait (it does not expose
+# the loaded dynlib handle), so the level is read through a second reference
+# after verifying the file remained a regular non-symlink with identical size
+# and modification time across admission. Single-handle reuse requires extending
+# bitmap_provider_v1.spl (outside this PR's app-only scope).
+fn _pg_vector_selected_level(path: text, expected_size: i64, expected_mtime: i64) -> i64:
+    if not file_is_regular_no_follow(path):
+        return -1
+    if expected_size <= 0 or file_size(path) != expected_size or file_modified_time(path) != expected_mtime:
+        return -1
     val lib = dynlib_open(path, 2)
     if not dynlib_is_valid(lib):
         return -1
@@ -45,6 +52,8 @@ fn pg_vector_level_name(level: i64) -> text:
 # Admission is digest-pinned and path-policed by the provider loader (only
 # relative build/providers/ paths are accepted).
 fn pg_vector_admit(server: PostgresMimicServer, path: text, sha256: text) -> PgVectorAdmission:
+    val pre_size = if file_is_regular_no_follow(path): file_size(path) else: -1
+    val pre_mtime = if pre_size > 0: file_modified_time(path) else: -1
     val opened = pure_database_vector_bitmap_reducer_open_owned_v1(ProviderAdmissionRequestV1(
         artifact_path: path, artifact_kind: "native",
         expected_artifact_digest: sha256,
@@ -56,7 +65,7 @@ fn pg_vector_admit(server: PostgresMimicServer, path: text, sha256: text) -> PgV
     if opened.status != PROVIDER_SESSION_OK:
         val why = if opened.reason == "": "status {opened.status}" else: opened.reason
         return PgVectorAdmission(admitted: false, level: -1, reason: why)
-    val level = _pg_vector_selected_level(path)
+    val level = _pg_vector_selected_level(path, pre_size, pre_mtime)
     postgres_mimic_install_bitmap_reducer_v1(server, opened.reducer)
     PgVectorAdmission(admitted: true, level: level, reason: "admitted")
 

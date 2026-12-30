@@ -171,11 +171,17 @@ by the shared `EditSession`: `editor.open_file`, `editor.read_buffer`, and
 `src/lib/editor/mcp/session_tools.spl`; JSON-RPC argument decoding and the
 process-scoped session live in `src/app/mcp/main_editor_tools.spl`.
 
-The broader in-process editor command catalog remains in
-`src/app/editor/mcp_tools.spl`: `editor_mcp_tools()` (registry) and
-`editor_mcp_dispatch(session, tool_name, args)`. It includes
+The broader in-process editor command catalog is `editor_mcp_tools()` in
+`src/app/editor/mcp_tools.spl`; `editor_mcp_dispatch(session, tool_name, args)`
+in `src/app/editor/mcp_tools_helpers.spl` runs every tool of that list. It includes
 `editor.goto_definition`, the `editor.lsp_*` family, and the `editor.wiki_*`
-family for embedded apps/tests over an explicit `EditSession`.
+family for embedded apps/tests over an explicit `EditSession`. Required
+arguments come first, in the order of the tool's `params`.
+`editor.wiki_create_note` and `editor.wiki_daily_note_create` refuse a path that
+already has a file.
+Tools that write a note refuse a path with an empty, `.` or `..` part; absolute
+paths are allowed, and existing symlinks are followed. The editor command
+`daily-note-create` opens a daily note that already exists.
 
 Do not advertise unwired commands such as `editor.edit`, `editor.search`, or
 `editor.diagnostics` from the MCP server until they have stateful dispatch,

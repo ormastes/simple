@@ -1,6 +1,9 @@
 # HTTP Server Response Module
 # Response building and formatting
 
+use std.common.web.html_escape.{html_escape_core}
+use std.gc_async_mut.http_server.types.{status_reason}
+
 # =============================================================================
 # Response Building
 # =============================================================================
@@ -11,8 +14,73 @@ fn create_response(status: i64, body: text) -> (i64, text, [], text):
     var headers = []
     (status, reason, headers, body)
 
-# Add header to response
+fn _has_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val c = value.byte_at(i) as i64
+        if c < 32 or c == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_header_token_byte(c: i64) -> bool:
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
+        return true
+    c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42
+        or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96
+        or c == 124 or c == 126
+
+fn _is_valid_header_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        if not _is_header_token_byte(name.byte_at(i) as i64):
+            return false
+        i = i + 1
+    true
+
+fn _sanitize_reason(reason: text) -> text:
+    if not _has_control_bytes(reason):
+        return reason
+    val n = reason.byte_len()
+    var parts: [text] = []
+    var i = 0
+    while i < n:
+        val c = reason.byte_at(i) as i64
+        parts.push(if c < 32 or c == 127: " " else: reason.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+fn _json_escape_minimal(value: text) -> text:
+    val n = value.byte_len()
+    var parts: [text] = []
+    var i = 0
+    while i < n:
+        val c = value.byte_at(i) as i64
+        if c == 34:
+            parts.push("\\\"")
+        elif c == 92:
+            parts.push("\\\\")
+        elif c == 10:
+            parts.push("\\n")
+        elif c == 13:
+            parts.push("\\r")
+        elif c == 9:
+            parts.push("\\t")
+        elif c < 32 or c == 127:
+            parts.push(" ")
+        else:
+            parts.push(value.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+# Add header to response (drops headers with invalid names or control bytes)
 fn add_response_header(response: (i64, text, [], text), name: text, value: text) -> (i64, text, [], text):
+    if not _is_valid_header_name(name) or _has_control_bytes(value):
+        return response
     var status = response[0]
     var reason = response[1]
     var headers = response[2]
@@ -29,6 +97,8 @@ fn set_content_type(response: (i64, text, [], text), mime_type: text) -> (i64, t
 
 # Set Content-Length header
 fn set_content_length(response: (i64, text, [], text), length: i64) -> (i64, text, [], text):
+    if length < 0:
+        return response
     var length_str = length.to_string()
     add_response_header(response: response, name: "Content-Length", value: length_str)
 
@@ -36,7 +106,7 @@ fn set_content_length(response: (i64, text, [], text), length: i64) -> (i64, tex
 fn json_response(status: i64, json_body: text) -> (i64, text, [], text):
     var resp = create_response(status: status, body: json_body)
     var resp2 = set_content_type(response: resp, mime_type: "application/json")
-    var body_len = json_body.length()
+    var body_len = json_body.byte_len()
     var resp3 = set_content_length(response: resp2, length: body_len)
     resp3
 
@@ -44,7 +114,7 @@ fn json_response(status: i64, json_body: text) -> (i64, text, [], text):
 fn html_response(status: i64, html_body: text) -> (i64, text, [], text):
     var resp = create_response(status: status, body: html_body)
     var resp2 = set_content_type(response: resp, mime_type: "text/html")
-    var body_len = html_body.length()
+    var body_len = html_body.byte_len()
     var resp3 = set_content_length(response: resp2, length: body_len)
     resp3
 
@@ -52,7 +122,7 @@ fn html_response(status: i64, html_body: text) -> (i64, text, [], text):
 fn text_response(status: i64, text_body: text) -> (i64, text, [], text):
     var resp = create_response(status: status, body: text_body)
     var resp2 = set_content_type(response: resp, mime_type: "text/plain")
-    var body_len = text_body.length()
+    var body_len = text_body.byte_len()
     var resp3 = set_content_length(response: resp2, length: body_len)
     resp3
 
@@ -68,7 +138,8 @@ fn redirect_response(location: text, permanent: bool) -> (i64, text, [], text):
 
 # Create error response
 fn error_response(status: i64, message: text) -> (i64, text, [], text):
-    var body = "{\"error\": \"{message}\"}"
+    var escaped = _json_escape_minimal(message)
+    var body = "{\"error\": \"{escaped}\"}"
     json_response(status, body)
 
 # Create 404 Not Found response
@@ -83,7 +154,7 @@ fn internal_error_response(message: text) -> (i64, text, [], text):
 # Serialize response to HTTP format
 fn serialize_response(response: (i64, text, [], text)) -> text:
     var status = response[0]
-    var reason = response[1]
+    var reason = _sanitize_reason(response[1])
     var headers = response[2]
     var body = response[3]
 
@@ -95,7 +166,8 @@ fn serialize_response(response: (i64, text, [], text)) -> text:
         var header = headers[i]
         var name = header[0]
         var value = header[1]
-        parts.append("{name}: {value}\r\n")
+        if _is_valid_header_name(name) and not _has_control_bytes(value):
+            parts.append("{name}: {value}\r\n")
         i = i + 1
 
     parts.append("\r\n")
@@ -115,7 +187,7 @@ fn generate_error_page(status: i64, message: text) -> text:
     parts.append("<head><title>{status} {reason}</title></head>\n")
     parts.append("<body>\n")
     parts.append("<h1>{status} {reason}</h1>\n")
-    parts.append("<p>{message}</p>\n")
+    parts.append("<p>{html_escape_core(message)}</p>\n")
     parts.append("</body>\n")
     parts.append("</html>")
     parts.join("")
@@ -137,13 +209,23 @@ fn generate_500_page(error: text) -> text:
 # Select best content type from Accept header
 fn negotiate_content_type(accept_header: text, available_types: []) -> text:
     var accepted = parse_accept_header(accept_header)
-    var result = "text/plain"
+    var fallback = "text/plain"
+    if available_types.length() > 0:
+        fallback = available_types[0]
 
     if accepted.length() == 0:
-        if available_types.length() > 0:
-            result = available_types[0]
-        return result
+        return fallback
 
-    var first_accept = accepted[0]
-    result = first_accept[0]
-    result
+    var i = 0
+    while i < accepted.length():
+        var candidate = accepted[i][0]
+        if not _has_control_bytes(candidate):
+            if available_types.length() == 0:
+                return candidate
+            var j = 0
+            while j < available_types.length():
+                if available_types[j] == candidate or candidate == "*/*":
+                    return available_types[j]
+                j = j + 1
+        i = i + 1
+    fallback

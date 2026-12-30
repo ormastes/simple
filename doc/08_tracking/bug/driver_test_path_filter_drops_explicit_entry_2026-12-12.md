@@ -1,7 +1,7 @@
 # Driver path filters silently drop an explicitly requested entry file under test/ or doc/
 
 **Filed:** 2026-12-12 (spec follow-up sweep for #16407, Fable review)
-**Status:** open
+Status: CLOSED (P3)
 **Area:** compiler driver (`src/compiler/80.driver/`)
 
 Compiling a source file that lives under a `/test/` path, for example `build/test/...`,
@@ -22,3 +22,10 @@ explicit entry from the filter, or fail with an error that names the filter.
 When fixed, update the header of
 `test/01_unit/compiler/80.driver/smf_generate_and_record_real_compile_spec.spl`
 to cite this bug id instead of "cause not pinned".
+
+## 2026-12-21 Wave N2 — Verified and Closed (`CLOSED (P3)`)
+
+- Fix PR #16496 (`9ad0f273150`, commit `9a52dc9887b`) removed the packaging filters for explicitly supplied files in `src/compiler/80.driver/driver_entry_closure_core.spl` (`_driver_collect_sources`) while keeping bulk directory-walk filters intact. The header of `smf_generate_and_record_real_compile_spec.spl` already cites this bug id.
+- `test/01_unit/compiler/80.driver/smf_generate_and_record_real_compile_spec.spl`: 3/3 PASS (rc=0, 23s, covering `build/test/sgrrc_<pid>/`, `build/doc/sgrrc_<pid>/`, and `build/smf` admit) on frozen seed (`--mode=interpreter`).
+- `test/01_unit/compiler/80.driver/smf_interpret_cache_default_writer_admit_spec.spl`: 11/11 PASS (rc=0, 20s, CU-015 companion spec).
+- Evidence: `doc/08_tracking/evidence/wave_n2_p2_p3_seed_vp_2026-12-21.md`.

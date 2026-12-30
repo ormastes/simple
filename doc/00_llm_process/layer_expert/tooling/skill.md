@@ -83,3 +83,17 @@ definition; cyclic re-exports are incomplete; `#` inside strings reads as a comm
   the braces `{{` / `}}`.
 - Gaps: `@unsafe` methods, `__init__` re-exports, qualified `m.f(...)` calls.
   Record: `doc/08_tracking/bug/unsafe_fn_attribute_not_enforced_at_call_sites_2026-12-01.md`.
+
+## Network access gate (2026-12-23)
+
+- `check-private-import-baseline.shs --net-access` (row `local-net-access-owner`; the same
+  block is in ormastes/simple-os, only the repository part at its top differs) refuses new
+  socket/TLS/DNS/HTTP externs outside their owners (R1), new importers of the low-level network
+  modules (R2) and new files in folders whose content moves to the library (R3).
+- It judges the range only: a finding the merge-base already had never blocks. Removed a listed
+  importer? Delete its line in the same change; the FAIL names it. Whole tree: leave out `--base`.
+  The row does not run the fixtures: after editing the mode run `--net-access --selftest`.
+- `scripts/check/net_access_baseline.txt` only shrinks. A renamed or split file needs a clean new
+  file, not a new line. `announced <date> <lane>|...` lines are for files on running branches.
+- Blind: wrappers. Code that calls a listed facade (`sffi.host`, `service.extern`, `http_client`,
+  a re-export) has neither an extern nor a low-level import.

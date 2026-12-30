@@ -1,0 +1,127 @@
+#!/bin/sh
+# Write STDLIB_INVENTORY, the complete module list of a package's src/lib and of
+# the src/compiler/00.common files it ships (parts of src/lib import them).
+#
+#   sh scripts/release/write-stdlib-inventory.shs <package-root>
+#   sh scripts/release/write-stdlib-inventory.shs --check <package-root>
+#   sh scripts/release/write-stdlib-inventory.shs --selftest
+#
+# native-build reads it in projects that have no stdlib of their own
+# (package_stdlib_authority_v1.spl). A module that is missing here cannot be
+# compiled in, so a partial list is refused. Run it after the last change to
+# src/lib and src/compiler of the package; --check compares a finished package
+# with its inventory and writes nothing into it.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$SCRIPT_DIR/../lib/host.shs"
+
+fail_refuse() {
+  echo "write-stdlib-inventory: REFUSED: $*" >&2
+  exit 1
+}
+
+# The files an inventory lists, below the current directory. The loader accepts
+# the same areas (_package_stdlib_area_v1). src/compiler/__init__.spl is the
+# visibility policy above 00.common and counts when the package ships it.
+inventory_files() { # FIND-ACTION...
+  _if_areas=src/lib
+  [ ! -d src/compiler/00.common ] || _if_areas="$_if_areas src/compiler/00.common"
+  [ ! -f src/compiler/__init__.spl ] || _if_areas="$_if_areas src/compiler/__init__.spl"
+  # shellcheck disable=SC2086  # three fixed names
+  find $_if_areas -type f \( -name '*.spl' -o -name simple.sdn \) "$@"
+}
+
+write_stdlib_inventory() { # PACKAGE-ROOT OUTPUT
+  _si_root=$1
+  [ ! -e "$_si_root/src/__init__.spl" ] || fail_refuse "src/__init__.spl is not covered by STDLIB_INVENTORY"
+  (
+    cd "$_si_root" || exit 1
+    echo 'simple-stdlib-inventory/1'
+    {
+      # Groups of 100 stay below the Windows command line limit. A path with
+      # a space would be split; the row count below then refuses the package.
+      set -f; set --
+      for _si_f in $(inventory_files -print); do
+        set -- "$@" "$_si_f"
+        [ "$#" -lt 100 ] || { host_sha256_batch "$@"; set --; }
+      done
+      [ "$#" -eq 0 ] || host_sha256_batch "$@"
+      echo '=sizes'
+      inventory_files -exec wc -c {} +
+    } | awk '
+      $0 == "=sizes" { sizes = 1; next }
+      !sizes { path = $0; sub(/^[0-9a-f]+[ \t]+/, "", path); sha[path] = $1; next }
+      { path = $0; sub(/^ *[0-9]+ /, "", path); if (path in sha) print path "|sha256_" sha[path] "|" $1 }
+    ' | LC_ALL=C sort
+  ) > "$2"
+  _si_files=$(cd "$_si_root" && inventory_files -print | wc -l | tr -d ' ')
+  _si_rows=$(grep -Ec '^src/(lib|compiler)/[^|]+\|sha256_[0-9a-f]{64}\|[0-9]+$' "$2" || :)
+  [ "$_si_files" -ge 1 ] && [ "$_si_rows" -eq "$_si_files" ] || \
+    fail_refuse "STDLIB_INVENTORY lists $_si_rows of $_si_files stdlib modules"
+}
+
+check_stdlib_inventory() {
+  [ -f "$1/STDLIB_INVENTORY" ] || fail_refuse "$1 has no STDLIB_INVENTORY"
+  _ci=$(mktemp "${TMPDIR:-/tmp}/stdlib-inventory-check.XXXXXX")
+  trap 'rm -f "${_ci:?}"' EXIT
+  write_stdlib_inventory "$1" "$_ci"
+  cmp -s "$_ci" "$1/STDLIB_INVENTORY" || {
+    diff "$1/STDLIB_INVENTORY" "$_ci" | sed -n '2,6p' >&2 || :
+    fail_refuse "STDLIB_INVENTORY does not match the files of $1"
+  }
+  echo "PASS — $_si_rows stdlib modules match STDLIB_INVENTORY"
+}
+
+run_selftest() {
+  _st=$(mktemp -d "${TMPDIR:-/tmp}/stdlib-inventory.XXXXXX")
+  trap 'rm -rf "${_st:?}"' EXIT
+  mkdir -p "$_st/pkg/src/lib/core"
+  printf 'pub fn hello() -> text:\n    "ok"\n' > "$_st/pkg/src/lib/core/hello.spl"
+  printf 'name: core\n' > "$_st/pkg/src/lib/core/simple.sdn"
+  printf 'not a module\n' > "$_st/pkg/src/lib/core/README.md"
+  # The one compiler layer the stdlib imports and its ancestor policy; no other.
+  mkdir -p "$_st/pkg/src/compiler/00.common" "$_st/pkg/src/compiler/70.backend"
+  printf 'pub val a = 1\n' > "$_st/pkg/src/compiler/00.common/a.spl"
+  printf '# layers\n' > "$_st/pkg/src/compiler/__init__.spl"
+  printf 'pub val b = 1\n' > "$_st/pkg/src/compiler/70.backend/b.spl"
+  sh "$0" "$_st/pkg"
+  {
+    echo 'simple-stdlib-inventory/1'
+    for _f in src/compiler/00.common/a.spl src/compiler/__init__.spl src/lib/core/hello.spl src/lib/core/simple.sdn; do
+      echo "$_f|sha256_$(host_sha256_file "$_st/pkg/$_f")|$(wc -c < "$_st/pkg/$_f" | tr -d ' ')"
+    done
+  } > "$_st/want"
+  cmp -s "$_st/want" "$_st/pkg/STDLIB_INVENTORY" || {
+    echo "SELFTEST FAIL: inventory does not list exactly the four files" >&2; exit 1; }
+  sh "$0" --check "$_st/pkg" | grep -Fq "PASS — 4 stdlib modules" || { echo "SELFTEST FAIL: --check refused a good package" >&2; exit 1; }
+  # Inventory written before the compiler files were staged; and a changed file.
+  cp -R "$_st/pkg" "$_st/late"; grep -v '^src/compiler/' "$_st/pkg/STDLIB_INVENTORY" > "$_st/late/STDLIB_INVENTORY"
+  cp -R "$_st/pkg" "$_st/edited"; printf 'pub val a = 2\n' > "$_st/edited/src/compiler/00.common/a.spl"
+  cp -R "$_st/pkg" "$_st/none"; rm "$_st/none/STDLIB_INVENTORY"
+  for _case in late:"does not match" edited:"does not match" none:"has no STDLIB_INVENTORY"; do
+    if _out=$(sh "$0" --check "$_st/${_case%%:*}" 2>&1); then
+      echo "SELFTEST FAIL: --check accepted ${_case%%:*}" >&2; exit 1
+    fi
+    case "$_out" in *"${_case#*:}"*) ;; *) echo "SELFTEST FAIL: --check ${_case%%:*}: $_out" >&2; exit 1 ;; esac
+  done
+  # Each of these must be refused, for its own reason.
+  mkdir -p "$_st/empty/src/lib"
+  cp -R "$_st/pkg" "$_st/space"; cp "$_st/pkg/src/lib/core/hello.spl" "$_st/space/src/lib/core/a b.spl"
+  cp -R "$_st/pkg" "$_st/init"; : > "$_st/init/src/__init__.spl"
+  for _case in "empty:0 of 0" "space:of 5 stdlib modules" "init:__init__.spl is not covered"; do
+    if _out=$(sh "$0" "$_st/${_case%%:*}" 2>&1); then
+      echo "SELFTEST FAIL: ${_case%%:*} package accepted" >&2; exit 1
+    fi
+    case "$_out" in *"${_case#*:}"*) ;; *) echo "SELFTEST FAIL: ${_case%%:*}: $_out" >&2; exit 1 ;; esac
+  done
+  echo "PASS — write-stdlib-inventory selftest (exact list; empty, partial, uncovered, late and edited packages refused)"
+}
+
+case "${1:-}" in
+  --selftest) run_selftest ;;
+  --check) [ -d "${2:-}/src/lib" ] || fail_refuse "${2:-} has no src/lib"; check_stdlib_inventory "$2" ;;
+  ''|-*) echo "usage: write-stdlib-inventory.shs [--check] <package-root> | --selftest" >&2; exit 2 ;;
+  *) [ -d "$1/src/lib" ] || fail_refuse "$1 has no src/lib"; write_stdlib_inventory "$1" "$1/STDLIB_INVENTORY" ;;
+esac

@@ -1,0 +1,186 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native packed `[u64]` lowering in `if`/`match` arms, `Dict` values, `[[u64]]`, and `==`
+
+Reproducer and prevention spec for:
+`native_tagged_u64_list_equality_and_print_2026-12-24`
+
+Verifies MIR lowering and LLVM IR generation so `[u64]` literals with unsuffixed
+integers `>= 2^63` (such as `18446744073709551615`) build packed `RT_CORE_ARRAY_FLAG_U64_PACKED`
+arrays (`rt_array_new_with_cap_u64` + `rt_typed_words_u64_push`, never signed
+`rt_value_int_wide` boxes) across:
+1. `if` / `else` and `match` arms (including empty `[]` arms)
+2. `Dict<text, [u64]>` value literals
+3. Inner lists of `[[u64]]`
+4. Equality `xs == [18446744073709551615]`, `[18446744073709551615] == xs`,
+   `m == [[18446744073709551615]]`, and `d == {"a": [18446744073709551615]}`
+5. Array repeat `[18446744073709551615; 3]` and interpolation `"{xs}"` / `"{d}"` / `"{m}"`
+6. Negative controls: `xs == [-1]` keeps signed `rt_value_int_wide` (never treats `-1`
+   as `2^64-1`), and `[i64]` in `if` arms stays signed without `rt_array_new_with_cap_u64`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+struct U64ListAudit:
+    parse_error: text
+    hir_errors: i64
+    mir_errors: i64
+    llvm_errors: i64
+    callees: [text]
+    llvm_ir: text
+
+fn count_callee(callees: [text], name: text) -> i64:
+    var n = 0
+    for c in callees:
+        if c == name:
+            n = n + 1
+    n
+
+fn lower_u64_audit(src: text, mod_name: text) -> U64ListAudit:
+    val file = "testdata/" + mod_name + ".spl"
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return U64ListAudit(
+            parse_error: parser_get_errors().join("; "),
+            hir_errors: 0,
+            mir_errors: 0,
+            llvm_errors: 0,
+            callees: [],
+            llvm_ir: ""
+        )
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = mir_lowering.lower_module(hir)
+    var callees: [text] = []
+    for func in mir.functions.values():
+        if func.name == "f" or func.name.ends_with(".f"):
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    callees = callees.push(cname)
+                                case _: ()
+                        case _: ()
+    var llvm = MirToLlvm.create(mod_name, CodegenTarget.X86_64, None)
+    val ir = llvm.translate_module(mir)
+    U64ListAudit(
+        parse_error: "",
+        hir_errors: hir_lowering.errors.len(),
+        mir_errors: mir_lowering.errors.len(),
+        llvm_errors: llvm.codegen_errors.len(),
+        callees: callees,
+        llvm_ir: ir
+    )
+
+describe "native packed [u64] lowering in if/match arms, dicts, nested lists, and equality":
+    it "packs [u64] literals in if/else arms (including empty arm) without signed boxing":
+        val src = "fn f(c: bool) -> text:\n    val xs: [u64] = if c: [9223372036854775808, 18446744073709551615] else: []\n    \"\{xs\}\"\n"
+        val a = lower_u64_audit(src, "u64_if_arm_pack")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(count_callee(a.callees, "rt_array_new_with_cap_u64")).to_equal(2)
+        expect(count_callee(a.callees, "rt_typed_words_u64_push")).to_equal(2)
+        expect(count_callee(a.callees, "rt_value_int_wide")).to_equal(0)
+        expect(count_callee(a.callees, "rt_to_string")).to_equal(1)
+        expect(a.llvm_ir).to_contain("@rt_array_new_with_cap_u64")
+        expect(a.llvm_ir).to_contain("@rt_typed_words_u64_push")
+
+    it "packs [u64] literals in match arms and compares equal to a packed [u64]":
+        val src = "fn f(k: i64) -> bool:\n    val packed: [u64] = [18446744073709551615]\n    val from_match: [u64] = match k:\n        case 0: [18446744073709551615]\n        case _: [1]\n    from_match == packed\n"
+        val a = lower_u64_audit(src, "u64_match_arm_pack")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(count_callee(a.callees, "rt_array_new_with_cap_u64")).to_equal(3)
+        expect(count_callee(a.callees, "rt_typed_words_u64_push")).to_equal(3)
+        expect(count_callee(a.callees, "rt_value_int_wide")).to_equal(0)
+        expect(count_callee(a.callees, "rt_native_eq")).to_equal(1)
+
+    it "packs [u64] literals inside Dict<text, [u64]> values and formats via rt_to_string":
+        val src = "fn f() -> text:\n    val d: Dict<text, [u64]> = {\"a\": [18446744073709551615]}\n    \"\{d\}\"\n"
+        val a = lower_u64_audit(src, "u64_dict_val_pack")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(count_callee(a.callees, "rt_array_new_with_cap_u64")).to_equal(1)
+        expect(count_callee(a.callees, "rt_typed_words_u64_push")).to_equal(1)
+        expect(count_callee(a.callees, "rt_value_int_wide")).to_equal(0)
+        expect(count_callee(a.callees, "rt_dict_set")).to_equal(1)
+        expect(count_callee(a.callees, "rt_to_string")).to_equal(1)
+
+    it "packs inner [u64] lists inside [[u64]] and supports equality and interpolation":
+        val src = "fn f() -> text:\n    val m: [[u64]] = [[9223372036854775808], [18446744073709551615]]\n    val same = m == [[9223372036854775808], [18446744073709551615]]\n    \"\{same\} \{m\}\"\n"
+        val a = lower_u64_audit(src, "u64_nested_list_pack")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(count_callee(a.callees, "rt_array_new_with_cap_u64")).to_equal(4)
+        expect(count_callee(a.callees, "rt_typed_words_u64_push")).to_equal(4)
+        expect(count_callee(a.callees, "rt_value_int_wide")).to_equal(0)
+        expect(count_callee(a.callees, "rt_native_eq")).to_equal(1)
+
+    it "packs inline [u64] literal peer on either side of == and array repeat [u64]":
+        val src = "fn f() -> bool:\n    val xs: [u64] = [18446744073709551615; 2]\n    val a = xs == [18446744073709551615, 18446744073709551615]\n    val b = [18446744073709551615, 18446744073709551615] == xs\n    a and b\n"
+        val a = lower_u64_audit(src, "u64_eq_peer_and_repeat")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(count_callee(a.callees, "rt_array_new_with_cap_u64")).to_equal(3)
+        expect(count_callee(a.callees, "rt_value_int_wide")).to_equal(0)
+        expect(count_callee(a.callees, "rt_native_eq")).to_equal(2)
+
+    it "packs [u64] literals returned from functions via if/match arms":
+        val src = "fn f(c: bool) -> [u64]:\n    if c: [18446744073709551615] else: [1]\n"
+        val a = lower_u64_audit(src, "u64_tail_return_if")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(count_callee(a.callees, "rt_array_new_with_cap_u64")).to_equal(2)
+        expect(count_callee(a.callees, "rt_typed_words_u64_push")).to_equal(2)
+        expect(count_callee(a.callees, "rt_value_int_wide")).to_equal(0)
+
+    it "keeps negative literal [-1] signed beside [u64] == and keeps [i64] signed (negative controls)":
+        val src_neg = "fn f() -> bool:\n    val xs: [u64] = [18446744073709551615]\n    xs == [-1]\n"
+        val a_neg = lower_u64_audit(src_neg, "u64_neg_cmp_control")
+        expect(a_neg.parse_error).to_equal("")
+        expect(a_neg.mir_errors).to_equal(0)
+        expect(a_neg.llvm_errors).to_equal(0)
+        expect(count_callee(a_neg.callees, "rt_array_new_with_cap_u64")).to_equal(1)
+        expect(count_callee(a_neg.callees, "rt_value_int_wide")).to_equal(1)
+
+        val src_i64 = "fn f(c: bool) -> [i64]:\n    val xs: [i64] = if c: [-1] else: [1]\n    xs\n"
+        val a_i64 = lower_u64_audit(src_i64, "i64_if_arm_control")
+        expect(a_i64.parse_error).to_equal("")
+        expect(a_i64.mir_errors).to_equal(0)
+        expect(a_i64.llvm_errors).to_equal(0)
+        expect(count_callee(a_i64.callees, "rt_array_new_with_cap_u64")).to_equal(0)
+        expect(count_callee(a_i64.callees, "rt_value_int_wide")).to_equal(2)

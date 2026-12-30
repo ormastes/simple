@@ -67,15 +67,21 @@ pub fn xray_win_ticks_to_ns_v1(ticks: u64, tick_hz: i64) -> u64:
 # Calibrate rdtsc against the monotonic clock over `window_ns` (busy wait,
 # once per backend). Returns ticks/s, 0 when the clock did not advance.
 pub fn xray_win_calibrate_tick_hz_v1(window_ns: i64) -> i64:
+    if window_ns <= 0 or window_ns > 1000000000:
+        return 0
     val t0 = rt_time_monotonic_ns()
     val c0 = rt_perf_rdtsc()
     var t1 = rt_time_monotonic_ns()
-    while t1 - t0 < window_ns:
+    var iters: i64 = 0
+    while t1 - t0 < window_ns and iters < 100000000:
         t1 = rt_time_monotonic_ns()
+        iters = iters + 1
     val c1 = rt_perf_rdtsc()
     val dt = t1 - t0
     if dt <= 0 or c1 <= c0: return 0
-    ((c1 - c0) as u64 * 1000000000u64 / dt as u64) as i64
+    val dc = (c1 - c0) as u64
+    val dtu = dt as u64
+    ((dc / dtu) * 1000000000u64 + ((dc % dtu) * 1000000000u64) / dtu) as i64
 
 # Host binding over the existing dynload path. handler_address is 0 (no
 # C-callable entry for xray_win_edge_record_v1 from an interpreted host), so
@@ -108,6 +114,8 @@ pub fn xray_win_edge_record_v1(sink: XrayWinEdgeSinkV1, site: i64, kind: i32) ->
 # Same record with the edge's own timestamp (ring mode: the ring slot's ts).
 @unsafe(reason: "writes the published resident channel arena", capabilities: [ffi])
 pub fn xray_win_edge_record_stamped_v1(sink: XrayWinEdgeSinkV1, site: i64, kind: i32, timestamp: u64) -> i64:
+    if site < 0 or site >= 4294967295 or (kind != 0 and kind != 1):
+        return -1
     val code: u64 = if kind == 0: 1u64 else: 2u64
     val header = 1u64 | (96u64 << 16) | (code << 32)
     val id = (site + 1) as u64
@@ -155,7 +163,13 @@ impl XrayWinFlagLeafV1:
         var n = 0
         unsafe(capabilities: [ffi]):
             val cap = rt_ptr_read_i64(self.ring, 0)
+            if cap <= 0 or cap > 1048576:
+                return 0
             var end = rt_ptr_read_i64(self.ring, 8)
+            if end < 0:
+                return 0
+            if self.ring_read < 0:
+                self.ring_read = 0
             if end > cap: end = cap
             while self.ring_read < end:
                 val rec = 24 + self.ring_read * 32
@@ -181,6 +195,8 @@ impl XrayWinFlagLeafV1:
         unsafe(capabilities: [ffi]):
             val cap = rt_ptr_read_i64(self.ring, 0)
             val end = rt_ptr_read_i64(self.ring, 8)
+            if cap <= 0 or cap > 1048576 or end < 0 or self.ring_read < 0 or end < self.ring_read:
+                return 0
             if end - self.ring_read > cap:
                 self.ring_skipped_count = self.ring_skipped_count + (end - cap - self.ring_read)
                 self.ring_read = end - cap
@@ -231,8 +247,9 @@ pub fn xray_win_site_name_v1(port: XrayWinModulePortV1, id: i64) -> text?:
     if names == 0: return None
     unsafe(capabilities: [ffi]):
         val count = rt_ptr_read_i64(names, 0)
-        if id < 1 or id > count: return None
+        if count <= 0 or count > XRAY_WIN_MAX_SITES_V1 or id < 1 or id > count: return None
         val cstr = rt_ptr_read_i64(names, id * 8)
+        if cstr == 0: return None
         var out: [u8] = []
         var i = 0
         while i < 1024:

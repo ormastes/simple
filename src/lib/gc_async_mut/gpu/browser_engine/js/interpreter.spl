@@ -57,11 +57,13 @@ pub class JsScope:
         false
 
     me set(name: text, value: JsVal):
-        """Set a binding. Overwrites if exists, inserts otherwise."""
+        """Set a binding. Overwrites if exists and mutable, inserts otherwise."""
         var i = 0
         while i < self.bindings.len():
             if self.bindings[i].name == name:
-                self.bindings[i] = JsBinding(name: name, value: value, is_const: self.bindings[i].is_const)
+                if self.bindings[i].is_const:
+                    return
+                self.bindings[i] = JsBinding(name: name, value: value, is_const: false)
                 return
             i = i + 1
         self.bindings.push(JsBinding(name: name, value: value, is_const: false))
@@ -86,6 +88,10 @@ pub enum JsSignal:
 # Console output collector
 # =========================================================================
 
+val JS_MAX_CONSOLE_MESSAGES: i64 = 1000
+val JS_MAX_STEPS: i64 = 100000
+val JS_MAX_CALL_DEPTH: i64 = 64
+
 pub class JsConsoleLog:
     """Collects console.log output during evaluation."""
     messages: [text]
@@ -95,7 +101,9 @@ pub class JsConsoleLog:
         JsConsoleLog(messages: [])
 
     me add(msg: text):
-        """Append a message."""
+        """Append a message up to the log cap."""
+        if self.messages.len() >= JS_MAX_CONSOLE_MESSAGES:
+            return
         self.messages.push(msg)
 
 # =========================================================================
@@ -112,6 +120,7 @@ pub class JsInterp:
     _heap: JsHeap
     _func_bodies: [[JsStmt]]
     _signal: JsSignal
+    _steps: i64
     console: JsConsoleLog
 
     static fn new() -> JsInterp:
@@ -122,6 +131,7 @@ pub class JsInterp:
             _heap: JsHeap.new(),
             _func_bodies: [],
             _signal: JsSignal.None,
+            _steps: 0,
             console: JsConsoleLog.new()
         )
 
@@ -146,9 +156,20 @@ pub class JsInterp:
     # Scope chain
     # -----------------------------------------------------------------
 
-    me _push_scope():
-        """Enter a new scope."""
+    me _push_scope() -> bool:
+        """Enter a new scope if depth cap allows."""
+        if self._scopes.len() >= JS_MAX_CALL_DEPTH:
+            self._signal = JsSignal.Throw(JsVal.Str("RangeError: maximum call depth exceeded"))
+            return false
         self._scopes.push(JsScope.new())
+        true
+
+    me _step_ok() -> bool:
+        self._steps = self._steps + 1
+        if self._steps > JS_MAX_STEPS:
+            self._signal = JsSignal.Throw(JsVal.Str("Error: execution step limit exceeded"))
+            return false
+        true
 
     me _pop_scope():
         """Leave the current scope."""
@@ -202,6 +223,8 @@ pub class JsInterp:
 
     me _eval_stmt(stmt: JsStmt) -> JsVal:
         """Evaluate a single statement."""
+        if not self._step_ok():
+            return JsVal.Undefined
         match stmt:
             JsStmt.ExprStmt(expr) => self._eval_expr(expr)
             JsStmt.VarDecl(kind, name, init) => self._eval_var_decl(kind, name, init)
@@ -239,7 +262,8 @@ pub class JsInterp:
 
     me _eval_block(body: [JsStmt]) -> JsVal:
         """Evaluate a block of statements in a new scope."""
-        self._push_scope()
+        if not self._push_scope():
+            return JsVal.Undefined
         var last = JsVal.Undefined
         var i = 0
         while i < body.len():
@@ -265,7 +289,7 @@ pub class JsInterp:
     me _eval_while(test: JsExpr, body: JsStmt) -> JsVal:
         """Evaluate a while loop."""
         var last = JsVal.Undefined
-        while js_to_bool(self._eval_expr(test)):
+        while self._step_ok() and js_to_bool(self._eval_expr(test)):
             last = self._eval_stmt(body)
             match self._signal:
                 JsSignal.Break =>
@@ -281,7 +305,7 @@ pub class JsInterp:
         """Evaluate a do-while loop."""
         var last = JsVal.Undefined
         var running = true
-        while running:
+        while running and self._step_ok():
             last = self._eval_stmt(body)
             match self._signal:
                 JsSignal.Break =>
@@ -297,11 +321,12 @@ pub class JsInterp:
 
     me _eval_for(init: JsStmt?, test: JsExpr?, update: JsExpr?, body: JsStmt) -> JsVal:
         """Evaluate a for loop."""
-        self._push_scope()
+        if not self._push_scope():
+            return JsVal.Undefined
         if init.is_some():
             self._eval_stmt(init)
         var last = JsVal.Undefined
-        while true:
+        while self._step_ok():
             if test.is_some():
                 if not js_to_bool(self._eval_expr(test)):
                     break
@@ -359,10 +384,10 @@ pub class JsInterp:
         match self._signal:
             JsSignal.Throw(thrown) =>
                 self._signal = JsSignal.None
-                self._push_scope()
-                self._scope_declare(catch_param, thrown, false)
-                result = self._eval_stmt(catch_body)
-                self._pop_scope()
+                if self._push_scope():
+                    self._scope_declare(catch_param, thrown, false)
+                    result = self._eval_stmt(catch_body)
+                    self._pop_scope()
             _ => pass_do_nothing
         if finally_body.is_some():
             self._eval_stmt(finally_body)
@@ -401,6 +426,9 @@ pub class JsInterp:
         """Evaluate a function declaration — binds name in current scope."""
         val depth = self._scopes.len()
         val fid = self._heap.alloc_func(name, params, depth)
+        if fid < 0:
+            self._signal = JsSignal.Throw(JsVal.Str("RangeError: heap function limit exceeded"))
+            return JsVal.Undefined
         # Store body for later invocation
         self._store_func_body(fid, body)
         self._scope_declare(name, JsVal.Func(fid), false)
@@ -534,6 +562,8 @@ pub class JsInterp:
                         self._scope_set(name, result)
                         return result
             JsExpr.MemberDot(obj_expr, prop) =>
+                if prop == "__proto__":
+                    return rhs
                 val obj_val = self._eval_expr(obj_expr)
                 match obj_val:
                     JsVal.Obj(id) =>
@@ -613,7 +643,8 @@ pub class JsInterp:
         if body.len() == 0:
             return JsVal.Undefined
 
-        self._push_scope()
+        if not self._push_scope():
+            return JsVal.Undefined
         # Bind parameters
         var i = 0
         while i < func.params.len():
@@ -664,11 +695,17 @@ pub class JsInterp:
     me _eval_new(callee: JsExpr, args: [JsExpr]) -> JsVal:
         """Evaluate a new expression."""
         val obj_id = self._heap.alloc_object()
+        if obj_id < 0:
+            self._signal = JsSignal.Throw(JsVal.Str("RangeError: heap object limit exceeded"))
+            return JsVal.Undefined
         JsVal.Obj(obj_id)
 
     me _eval_array(elements: [JsExpr]) -> JsVal:
         """Evaluate an array literal."""
         val obj_id = self._heap.alloc_object()
+        if obj_id < 0:
+            self._signal = JsSignal.Throw(JsVal.Str("RangeError: heap object limit exceeded"))
+            return JsVal.Undefined
         var i = 0
         while i < elements.len():
             val v = self._eval_expr(elements[i])
@@ -680,6 +717,9 @@ pub class JsInterp:
     me _eval_object(keys: [text], values: [JsExpr]) -> JsVal:
         """Evaluate an object literal."""
         val obj_id = self._heap.alloc_object()
+        if obj_id < 0:
+            self._signal = JsSignal.Throw(JsVal.Str("RangeError: heap object limit exceeded"))
+            return JsVal.Undefined
         var i = 0
         while i < keys.len():
             val v = self._eval_expr(values[i])
@@ -691,6 +731,9 @@ pub class JsInterp:
         """Evaluate a function expression."""
         val depth = self._scopes.len()
         val fid = self._heap.alloc_func(name, params, depth)
+        if fid < 0:
+            self._signal = JsSignal.Throw(JsVal.Str("RangeError: heap function limit exceeded"))
+            return JsVal.Undefined
         self._store_func_body(fid, body)
         JsVal.Func(fid)
 

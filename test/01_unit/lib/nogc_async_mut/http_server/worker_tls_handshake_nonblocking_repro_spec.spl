@@ -1,0 +1,133 @@
+"""Reproducer for http_worker_waits_for_one_tls_handshake_at_a_time_2026-12-25.
+
+Verifies that Worker.handle_tls_accept does not block the worker thread while
+a slow or silent TLS client stalls mid-handshake:
+1. A slow TLS client that sends nothing (or a partial ClientHello) returns
+   control to the event loop immediately so an already-accepted client is
+   served without waiting for the TLS handshake read timeout.
+2. Multiple stalled TLS clients accepted back-to-back do not add up their
+   timeouts sequentially; they are tracked concurrently in worker.tls_handshakes
+   and bounded by max_connections.
+"""
+
+use std.spec
+use std.common.string_core.{bytes_to_text}
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.response.{build_text}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_server_config}
+use std.http_server.worker.{Worker}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_async_mut.io.tls_common.{TlsConfig}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
+
+fn _hello_handler(request: HttpRequestData, _location: LocationConfig) -> HttpResponseData:
+    build_text("ok:{request.path}")
+
+fn _pump_once(worker: Worker, timeout_ms: i64, now: i64) -> i64:
+    worker.driver.flush()
+    val count = worker.driver.poll_count(16, timeout_ms)
+    var i = 0
+    while i < count:
+        val op_id = worker.driver.poll_id(i)
+        val result = worker.driver.poll_result(i)
+        worker.handle_completion(op_id, result, i, now)
+        i = i + 1
+    count
+
+fn _make_worker(read_timeout_ms: i64) -> Worker:
+    var config = default_server_config()
+    config.listen_addr = "127.0.0.1:0"
+    config.read_timeout_ms = read_timeout_ms
+    config.locations = [
+        LocationConfig(pattern: "/", match_type: "prefix", handler_type: "hello", root: "", proxy_pass: "", middlewares: [])
+    ]
+    var registry = HandlerRegistry.new()
+    registry.register("hello", _hello_handler)
+    var worker = Worker.create(
+        0, config, AsyncRouter.new(config.locations), MiddlewarePipeline.new(), registry, channel_new(), None
+    ).unwrap()
+    worker.tls_config = Some(TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: "", key_type: "rsa")))
+    worker
+
+describe "HTTP worker non-blocking TLS handshake reproducer":
+    it "serves another client immediately while a slow TLS client is stalled in handshake":
+        var worker = _make_worker(2000)
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+
+        val slow_client = TcpStream.connect(addr).unwrap()
+        val slow_server = listener.accept().unwrap()
+        val fast_client = TcpStream.connect(addr).unwrap()
+        val fast_server = listener.accept().unwrap()
+        val _to = fast_client.set_read_timeout(1000)
+
+        # Register the fast client as an active H1 connection, then accept a
+        # silent TLS client whose read timeout is 2000 ms.
+        val started = current_time_ms()
+        worker.start_h1_connection(fast_server.fd, started)
+        worker.handle_tls_accept(slow_server.fd, started)
+        val accept_elapsed = current_time_ms() - started
+
+        # Non-blocking: handle_tls_accept must return immediately instead of
+        # blocking for the 2000 ms handshake timeout.
+        expect(accept_elapsed).to_be_less_than(500)
+        expect(worker.tls_handshakes.contains_key(slow_server.fd)).to_equal(true)
+        expect(worker.resource_snapshot().active_count).to_equal(2)
+
+        # The fast client sends a request and receives its HTTP answer right
+        # away while the slow TLS client is still waiting in tls_handshakes.
+        val _req_sent = fast_client.write_all("GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".bytes())
+        var turns = 0
+        while turns < 8:
+            if _pump_once(worker, 200, current_time_ms()) == 0:
+                break
+            turns = turns + 1
+
+        val resp_bytes = fast_client.read(1024).unwrap()
+        val resp_text = bytes_to_text(resp_bytes)
+        expect(resp_text).to_contain("200 OK")
+        expect(resp_text).to_contain("ok:/ping")
+        expect(current_time_ms() - started).to_be_less_than(1000)
+        # Slow TLS client is still tracked until its deadline expires.
+        expect(worker.tls_handshakes.contains_key(slow_server.fd)).to_equal(true)
+
+        slow_client.close()
+        fast_client.close()
+        worker.abort_start()
+        listener.close()
+
+    it "tracks multiple stalled TLS handshakes concurrently without serial timeout accumulation":
+        var worker = _make_worker(1500)
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+
+        val c1 = TcpStream.connect(addr).unwrap()
+        val s1 = listener.accept().unwrap()
+        val c2 = TcpStream.connect(addr).unwrap()
+        val s2 = listener.accept().unwrap()
+        val c3 = TcpStream.connect(addr).unwrap()
+        val s3 = listener.accept().unwrap()
+
+        # Previously 3 silent TLS accepts blocked sequentially for 3 * 1500 ms = 4500 ms.
+        val started = current_time_ms()
+        worker.handle_tls_accept(s1.fd, started)
+        worker.handle_tls_accept(s2.fd, started)
+        worker.handle_tls_accept(s3.fd, started)
+        val elapsed = current_time_ms() - started
+
+        expect(elapsed).to_be_less_than(500)
+        expect(worker.tls_handshakes.len()).to_equal(3)
+        expect(worker.resource_snapshot().active_count).to_equal(3)
+        expect(worker.resource_snapshot().active_connections).to_equal(3)
+
+        c1.close()
+        c2.close()
+        c3.close()
+        worker.abort_start()
+        expect(worker.tls_handshakes.len()).to_equal(0)
+        expect(worker.resource_snapshot().active_count).to_equal(0)
+        listener.close()

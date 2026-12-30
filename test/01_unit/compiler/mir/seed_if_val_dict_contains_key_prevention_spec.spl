@@ -1,0 +1,88 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: `if val` unwrapped `Dict?` supports typed `bool` params, `len()`, and `None` arm
+
+Complements `seed_if_val_dict_contains_key_repro_spec.spl` for
+`seed_if_val_dict_contains_key_bool_mistyped_2026-12-24`. Verifies that a
+`Dict` bound by `if val`:
+- passes `contains_key` hit/miss booleans accurately to a `bool` parameter (a
+  miss must never arrive as `true`),
+- compiles and evaluates `.len()`, `.has()`, and `.get()` without losing the
+  `Dict` type to `Option`,
+- handles both `Dict<text, i64>?` and `Dict<text, text>?` as well as `nil`
+  returns cleanly across interpreter, JIT, and Cranelift native-build.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{dir_create_all, file_write, process_run, remove_file_if_exists}
+use app.io.sysinfo_ops.{getpid}
+
+val PROBE_SRC = r"""
+fn flag_label(b: bool) -> text:
+    if b: "T" else: "F"
+
+fn make_int_dict(present: bool) -> Dict<text, i64>?:
+    if not present:
+        return nil
+    var d: Dict<text, i64> = {}
+    d["alpha"] = 10
+    d["beta"] = 20
+    d
+
+fn make_text_dict(present: bool) -> Dict<text, text>?:
+    if not present:
+        return nil
+    var d: Dict<text, text> = {}
+    d["k"] = "val"
+    d
+
+fn main():
+    if val d = make_int_dict(true):
+        val hit = d.contains_key("alpha")
+        val miss = d.contains_key("omega")
+        print("int:" + flag_label(hit) + ":" + flag_label(miss) + ":len=" + d.len().to_text() + ":has=" + flag_label(d.has("beta")) + ":miss_has=" + flag_label(d.has("z")))
+    else:
+        print("int:unexpected_none")
+
+    if val _empty = make_int_dict(false):
+        print("none:unexpected_some")
+    else:
+        print("none:ok")
+
+    if val td = make_text_dict(true):
+        print("text:" + flag_label(td.contains_key("k")) + ":" + flag_label(td.contains_key("nope")) + ":len=" + td.len().to_text())
+    else:
+        print("text:unexpected_none")
+"""
+
+val EXPECTED = "int:T:F:len=2:has=T:miss_has=F\nnone:ok\ntext:T:F:len=1"
+
+describe "if val unwrapped Dict preserves Dict and bool types":
+    for mode in ["interpreter", "jit"]:
+        it "passes bool params, len(), and None branch in " + mode:
+            val dir = "build/tmp/seed_if_val_dict_prev_" + mode + "_" + getpid().to_text()
+            expect(dir_create_all(dir)).to_equal(true)
+            val src = dir + "/probe.spl"
+            expect(file_write(src, PROBE_SRC)).to_equal(true)
+            val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE=" + mode, simple_binary(), "run", src])
+            expect(code).to_equal(0)
+            expect(out.replace("\r\n", "\n").trim()).to_equal(EXPECTED)
+
+    it "passes bool params, len(), and None branch in Cranelift native-build":
+        val dir = "build/tmp/seed_if_val_dict_prev_nat_" + getpid().to_text()
+        expect(dir_create_all(dir)).to_equal(true)
+        val src = dir + "/probe.spl"
+        val bin = dir + "/probe"
+        expect(file_write(src, PROBE_SRC)).to_equal(true)
+        expect(remove_file_if_exists(bin)).to_equal(true)
+        val (bout, berr, bcode) = process_run("env", [
+            "SIMPLE_BOOTSTRAP=1",
+            "SIMPLE_NATIVE_BUILD_RUST=1",
+            simple_binary(), "native-build", "--entry", src, "-o", bin
+        ])
+        expect(bcode).to_equal(0)
+        val (out, err, code) = process_run(bin, [])
+        expect(code).to_equal(0)
+        expect(out.replace("\r\n", "\n").trim()).to_equal(EXPECTED)

@@ -96,7 +96,60 @@ To distribute, open the archive in Xcode Organizer and use the standard App Stor
 
 The Xcode project is at `tools/tauri-shell/src-tauri/gen/apple/simple-tauri-shell.xcodeproj`.  
 Bundle ID: `com.simple.ui` (set in `project.yml`).  
-iOS deployment target: 14.0.
+iOS deployment target: 15.0 (Xcode 27+ minimum; Universal `TARGETED_DEVICE_FAMILY: "1,2"` for iPhone + iPad, with `UIApplicationSceneManifest` + `SimpleSceneDelegate` for mandatory iOS 27 `UIScene` lifecycle).
+
+### Prebuilt Mobile UI Bundle & Direct Simulator Build (Xcode 27+)
+
+To render any `.ui.sdn` app directly inside the in-process Tauri iOS Simulator shell (without an external HTTP server):
+
+```sh
+# 1. Render mobile HTML with iOS dark/light theme & safe-area CSS
+SIMPLE_LIB=src bin/simple run src/app/ui.tauri/tauri_entry.spl \
+  examples/06_io/ui/demo_forms.ui.sdn \
+  --device iphone --orientation portrait --theme ios_dark \
+  --html-out tools/tauri-shell/src-tauri/mobile_app.html
+
+# 2. Cross-compile Rust staticlib for Apple Silicon iOS Simulator
+(cd tools/tauri-shell/src-tauri && \
+ IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo rustc --target aarch64-apple-ios-sim --lib --crate-type staticlib)
+mkdir -p tools/tauri-shell/src-tauri/gen/apple/Externals/arm64/Debug
+cp tools/tauri-shell/src-tauri/target/aarch64-apple-ios-sim/debug/libsimple_tauri_shell_lib.a \
+   tools/tauri-shell/src-tauri/gen/apple/Externals/arm64/Debug/libapp.a
+
+# 3. Generate Xcode project, build Simple UI.app, install & launch on iPhone/iPad Simulator
+(cd tools/tauri-shell/src-tauri/gen/apple && xcodegen generate && \
+ SIMPLE_SKIP_RUST_PREBUILD=1 xcodebuild -project simple-tauri-shell.xcodeproj \
+   -scheme simple-tauri-shell_iOS -sdk iphonesimulator -configuration Debug \
+   CODE_SIGNING_ALLOWED=NO SIMPLE_SKIP_RUST_PREBUILD=1 build)
+xcrun simctl install booted <path-to/Simple UI.app>
+xcrun simctl launch booted com.simple.ui
+xcrun simctl io booted screenshot /tmp/ios_sim.png
+```
+
+### Pure-Simple Native Metal `.app` Build (No WebView)
+
+For the zero-WebView Pure-Simple MetalKit + UIKit path (`libsimple_embedded_app.a` built from `src/runtime/spl_metal/{spl_metal.m,simple_ios_bridge.m}`):
+
+```sh
+# 1. Optionally export Engine2D iPhone & iPad frames for bundled declarative UI
+SIMPLE_LIB=src bin/simple run src/app/ui.ios_metal/main.spl \
+  --file examples/06_io/ui/demo_forms.ui.sdn --device iphone --orientation portrait \
+  --export-ppm build/mobile/ios/Resources/frame_phone.ppm
+SIMPLE_LIB=src bin/simple run src/app/ui.ios_metal/main.spl \
+  --file examples/06_io/ui/demo_forms.ui.sdn --device ipad --orientation portrait \
+  --export-ppm build/mobile/ios/Resources/frame_tablet.ppm
+
+# 2. Build staticlib, generate XcodeGen project, and compile Universal iPhone+iPad .app
+SIMPLE_LIB=src bin/simple run src/app/package/mobile_cli.spl \
+  --target ios --gui native --gpu metal --device-family universal \
+  --entry examples/06_io/ui/demo_forms.ui.sdn \
+  --name "Simple Forms" --id com.simple.forms.metal \
+  --out-dir build/mobile
+
+# Build libsimple_embedded_app.a directly for Simulator or physical device:
+sh scripts/build/build-ios-metal-staticlib.shs --sdk iphonesimulator
+sh scripts/build/build-ios-metal-staticlib.shs --sdk iphoneos
+```
 
 ## 4b. Metal-backed renderer evidence
 
@@ -174,6 +227,8 @@ pod install
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SIMPLE_DASHBOARD_URL` | (none) | URL the Tauri WKWebView loads. Set by `ios-dashboard.shs`. |
+| `SIMPLE_MOBILE_PREBUILT_HTML` | `mobile_app.html` | Pre-rendered `.ui.sdn` HTML embedded at build time for in-process mobile `EmbeddedRuntimeBridge` startup. |
+| `SIMPLE_SKIP_RUST_PREBUILD` | `0` | Set to `1` in `xcodebuild` when `Externals/arm64/<Config>/libapp.a` is already built via `cargo rustc`. |
 | `SIMPLE_BIN` | (none) | Path to `simple` binary; used by Tauri shell in non-URL mode. |
 | `SIMPLE_LLM_DASHBOARD_ADMIN_USER` | `admin` | Bootstrap admin username (non-iOS mode only). |
 | `SIMPLE_LLM_DASHBOARD_ADMIN_PASSWORD` | `llm-dashboard` | Bootstrap admin password (non-iOS mode only). |

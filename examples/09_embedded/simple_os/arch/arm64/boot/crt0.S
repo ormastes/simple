@@ -151,8 +151,9 @@ _start:
     /* CPTR_EL2: do not trap EL1 FP/SIMD instructions. */
     msr     cptr_el2, xzr
 
-    /* SCTLR_EL1: disable MMU, caches, alignment check */
-    mov     x0, #0
+    /* SCTLR_EL1: disable MMU, caches, alignment check; preserve ARMv8 RES1 bits */
+    movz    x0, #0x0800
+    movk    x0, #0x30d0, lsl #16
     msr     sctlr_el1, x0
 
     /* Set SPSR_EL2: return to EL1h (EL1 with SP_EL1) */
@@ -219,6 +220,106 @@ _start:
     adr     x0, .Lcrt0_vectors
     bl      .Lserial_puts_early
 
+    /* Enable EL1 identity-mapped WB MMU + I/D-cache (4-level, 4 KiB granule,
+     * 48-bit VA, T0SZ=16). Matches ARM64_MAIR_VALUE (idx0=0xFF Normal WB-RA-WA,
+     * idx1=0x00 Device-nGnRnE) and ARM64_TCR_VALUE (4-level L0->L1) used by
+     * baremetal_stubs.c and src/os/kernel/arch/arm64/paging.spl.
+     *
+     * Identity map in .bss.boot_pt (zeroed by .Lbss_loop above):
+     *   L0[0] -> .Lboot_l1_0 (0..512 GiB):
+     *     L1_0[0]     0x0000_0000..0x3FFF_FFFF  Device-nGnRnE, PXN|UXN (low MMIO)
+     *     L1_0[1..8]  0x4000_0000..0x2_3FFF_FFFF Normal WB-RA-WA, IS, UXN (8 GiB RAM)
+     *     L1_0[256]   0x40_0000_0000..0x40_3FFF_FFFF Device-nGnRnE, PXN|UXN (PCIe ECAM)
+     *   L0[1] -> .Lboot_l1_1 (512 GiB..1 TiB):
+     *     L1_1[0..3]  0x80_0000_0000..0x80_FFFF_FFFF Device-nGnRnE, PXN|UXN (PCIe 64-bit MMIO)
+     */
+    adrp    x0, .Lboot_l0
+    add     x0, x0, :lo12:.Lboot_l0
+    adrp    x1, .Lboot_l1_0
+    add     x1, x1, :lo12:.Lboot_l1_0
+    adrp    x2, .Lboot_l1_1
+    add     x2, x2, :lo12:.Lboot_l1_1
+
+    /* L0 table descriptors: Valid(0)=1, Table(1)=1 */
+    orr     x3, x1, #3
+    str     x3, [x0, #0]
+    orr     x3, x2, #3
+    str     x3, [x0, #8]
+
+    /* 1 GiB block step in x8 (0x4000_0000) */
+    movz    x8, #0x4000, lsl #16
+
+    /* Device-nGnRnE L1 1 GiB block attrs: Valid=1, Block=0, AttrIndx=1, AF=1, nG=1, PXN=1, UXN=1 */
+    movz    x4, #0x0C05
+    movk    x4, #0x0060, lsl #48
+    str     x4, [x1, #0]            /* L1_0[0]: 0x0000_0000..0x3FFF_FFFF */
+
+    /* Normal WB-RA-WA IS L1 1 GiB block attrs: Valid=1, Block=0, AttrIndx=0, AP=EL1_RW, SH=IS, AF=1, nG=1, UXN=1 */
+    movz    x5, #0x0F01
+    movk    x5, #0x0040, lsl #48
+    mov     x3, x8                  /* 0x4000_0000 */
+    mov     x6, #1
+.Lmmu_ram_loop:
+    orr     x7, x3, x5
+    str     x7, [x1, x6, lsl #3]
+    add     x3, x3, x8
+    add     x6, x6, #1
+    cmp     x6, #9
+    b.lo    .Lmmu_ram_loop
+
+    /* L1_0[256]: 0x40_0000_0000..0x40_3FFF_FFFF (PCIe ECAM at 0x40_1000_0000) */
+    movz    x3, #0x0040, lsl #32
+    orr     x7, x3, x4
+    str     x7, [x1, #2048]
+
+    /* L1_1[0..3]: 0x80_0000_0000..0x80_FFFF_FFFF (64-bit PCIe high MMIO) */
+    movz    x3, #0x0080, lsl #32
+    mov     x6, #0
+.Lmmu_pci64_loop:
+    orr     x7, x3, x4
+    str     x7, [x2, x6, lsl #3]
+    add     x3, x3, x8
+    add     x6, x6, #1
+    cmp     x6, #4
+    b.lo    .Lmmu_pci64_loop
+
+    dsb     sy
+
+    /* MAIR_EL1: Attr0 = 0xFF (Normal WB-RA-WA), Attr1 = 0x00 (Device-nGnRnE) */
+    movz    x3, #0x00FF
+    msr     mair_el1, x3
+
+    /* TCR_EL1: T0SZ=16, IRGN0=WBWA, ORGN0=WBWA, SH0=IS, TG0=4K, EPD1=1,
+     * IPS = min(ID_AA64MMFR0_EL1.PARange, 5) */
+    mrs     x1, id_aa64mmfr0_el1
+    and     x1, x1, #0xF
+    cmp     x1, #5
+    mov     x2, #5
+    csel    x1, x2, x1, hi
+    movz    x3, #0x3510
+    movk    x3, #0x0080, lsl #16
+    orr     x3, x3, x1, lsl #32
+    msr     tcr_el1, x3
+
+    msr     ttbr0_el1, x0
+    isb
+
+    tlbi    vmalle1
+    ic      iallu
+    dsb     sy
+    isb
+
+    mrs     x3, sctlr_el1
+    bic     x3, x3, #(1 << 1)       /* A=0: allow unaligned Normal RAM access */
+    bic     x3, x3, #(1 << 19)      /* WXN=0: kernel RAM block is executable */
+    orr     x3, x3, #(1 << 0)       /* M=1: enable EL1 stage-1 MMU */
+    orr     x3, x3, #(1 << 2)       /* C=1: enable data/unified cache */
+    orr     x3, x3, #(1 << 12)      /* I=1: enable instruction cache */
+    msr     sctlr_el1, x3
+    isb
+    adr     x0, .Lcrt0_mmu
+    bl      .Lserial_puts_early
+
     /* Call C _start (PL011 init + spl_start) */
     bl      _c_start
 
@@ -253,11 +354,13 @@ _start:
     .asciz  "[BOOT] ARM64 bss ok\r\n"
 .Lcrt0_vectors:
     .asciz  "[BOOT] ARM64 vectors ok\r\n"
+.Lcrt0_mmu:
+    .asciz  "[BOOT] ARM64 mmu ok\r\n"
 
 /* ===================================================================
  * Blocking EL0 entry trampoline.
  *
- * AAPCS64 requires x19-x30 to survive this call. The 128-byte frame also
+ * AAPCS64 requires x19-x30 and d8-d15 to survive this call. The 224-byte frame also
  * retains the kernel translation state needed when syscall 0 returns through
  * arm64_user_exit_resume (stack-chained on sp_el1 for nested EL0 calls).
  *
@@ -265,16 +368,42 @@ _start:
  * x3 = user MAIR_EL1, x4 = user TCR_EL1.
  * =================================================================== */
 
+    /* The .asciz strings above end on an arbitrary byte; realign for code. */
+/* A program starts with argc/argv on its stack and nothing in registers, so no
+ * kernel value (page-table root, SCTLR, FP state) reaches EL0. */
+    .macro clear_user_registers
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+    mov     x\r, xzr
+    .endr
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fmov    d\r, xzr            /* also clears the upper half */
+    .endr
+    msr     fpcr, xzr
+    msr     fpsr, xzr
+    msr     tpidr_el0, xzr
+    .endm
+
+    .balign 4
     .globl arm64_enter_user_virtual
     .type arm64_enter_user_virtual, @function
 arm64_enter_user_virtual:
-    sub     sp, sp, #128
+    sub     sp, sp, #224
     stp     x19, x20, [sp, #0]
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
+    stp     d8, d9, [sp, #128]
+    stp     d10, d11, [sp, #144]
+    stp     d12, d13, [sp, #160]
+    stp     d14, d15, [sp, #176]
+    /* An outer program's stack and thread pointers, and the interrupt mask. */
+    mrs     x9, sp_el0
+    mrs     x10, tpidr_el0
+    stp     x9, x10, [sp, #192]
+    mrs     x9, daif
+    str     x9, [sp, #208]
     mrs     x9, ttbr0_el1
     mrs     x10, sctlr_el1
     stp     x9, x10, [sp, #96]
@@ -283,25 +412,52 @@ arm64_enter_user_virtual:
     stp     x9, x10, [sp, #112]
 
     ldr     x9, [sp, #104]         /* saved SCTLR_EL1 */
+    /* Fast path: when EL1 MMU is already ON and user MAIR/TCR match the live
+     * kernel values, switch TTBR0_EL1 directly so SCTLR_EL1.{M,C,I} stay ON
+     * continuously with zero M=0 cache-bypass hazard. */
+    tbz     x9, #0, .Lenter_user_mmu_off
+    mrs     x10, mair_el1
+    cmp     x10, x3
+    b.ne    .Lenter_user_mmu_off
+    mrs     x10, tcr_el1
+    cmp     x10, x4
+    b.ne    .Lenter_user_mmu_off
+    dsb     sy
+    bic     x10, x0, #0xffff000000000000
+    orr     x10, x10, #(1 << 48)   /* tag user TTBR0_EL1 with ASID=1 (nG=1) */
+    msr     ttbr0_el1, x10
+    isb
+    tlbi    vmalle1
+    ic      iallu
+    dsb     sy
+    isb
+    b       .Lenter_user_eret
+
+.Lenter_user_mmu_off:
+    mov     x11, x9                /* keep copy in reg across M=0 window */
     bic     x9, x9, #1             /* disable translation before TCR changes */
     dsb     sy
     msr     sctlr_el1, x9
     isb
     msr     mair_el1, x3
     msr     tcr_el1, x4
-    msr     ttbr0_el1, x0
+    bic     x10, x0, #0xffff000000000000
+    orr     x10, x10, #(1 << 48)   /* tag user TTBR0_EL1 with ASID=1 (nG=1) */
+    msr     ttbr0_el1, x10
     dsb     sy
     tlbi    vmalle1
+    ic      iallu
     dsb     sy
     isb
-    ldr     x9, [sp, #104]         /* retain the kernel's non-M control bits */
-    orr     x9, x9, #1
+    orr     x9, x11, #1            /* retain the kernel's non-M control bits */
     msr     sctlr_el1, x9
     isb
+.Lenter_user_eret:
     msr     sp_el0, x2
     msr     elr_el1, x1
     msr     spsr_el1, xzr
     isb
+    clear_user_registers
     eret
 
     .size arm64_enter_user_virtual, . - arm64_enter_user_virtual
@@ -313,6 +469,30 @@ arm64_user_exit_resume:
     ldp     x9, x10, [sp, #96]     /* old TTBR0_EL1, SCTLR_EL1 */
     ldp     x11, x12, [sp, #112]   /* old TCR_EL1, MAIR_EL1 */
     mrs     x13, sctlr_el1
+    /* Fast path: when both current and saved EL1 states have M=1 with matching
+     * TCR/MAIR, switch TTBR0_EL1 directly without dropping M/C/I. */
+    tbz     x13, #0, .Lexit_user_mmu_off
+    tbz     x10, #0, .Lexit_user_mmu_off
+    mrs     x14, tcr_el1
+    cmp     x14, x11
+    b.ne    .Lexit_user_mmu_off
+    mrs     x14, mair_el1
+    cmp     x14, x12
+    b.ne    .Lexit_user_mmu_off
+    dsb     sy
+    msr     ttbr0_el1, x9
+    isb
+    tlbi    vmalle1
+    ic      iallu
+    dsb     sy
+    isb
+    cmp     x13, x10
+    b.eq    .Lexit_user_restore
+    msr     sctlr_el1, x10
+    isb
+    b       .Lexit_user_restore
+
+.Lexit_user_mmu_off:
     bic     x13, x13, #1           /* disable user translation before restore */
     dsb     sy
     msr     sctlr_el1, x13
@@ -322,17 +502,28 @@ arm64_user_exit_resume:
     msr     mair_el1, x12
     dsb     sy
     tlbi    vmalle1
+    ic      iallu
     dsb     sy
     isb
     msr     sctlr_el1, x10         /* restore the saved kernel state exactly */
     isb
+.Lexit_user_restore:
     ldp     x19, x20, [sp, #0]
     ldp     x21, x22, [sp, #16]
     ldp     x23, x24, [sp, #32]
     ldp     x25, x26, [sp, #48]
     ldp     x27, x28, [sp, #64]
     ldp     x29, x30, [sp, #80]
-    add     sp, sp, #128
+    ldp     d8, d9, [sp, #128]
+    ldp     d10, d11, [sp, #144]
+    ldp     d12, d13, [sp, #160]
+    ldp     d14, d15, [sp, #176]
+    ldp     x9, x10, [sp, #192]
+    msr     sp_el0, x9
+    msr     tpidr_el0, x10
+    ldr     x9, [sp, #208]
+    add     sp, sp, #224
+    msr     daif, x9
     ret
 
     .size arm64_user_exit_resume, . - arm64_user_exit_resume
@@ -573,11 +764,8 @@ _alignment_handler:
     eret
 
 .Lnot_align_fault:
-    /* Restore registers, then branch to the fault printer. (This used to
-     * fall through, but arm64_enter_el0 is now laid down immediately after
-     * this block, so the fall-through re-entered arm64_enter_el0 and
-     * re-faulted forever — a non-alignment fault here became an infinite
-     * loop instead of a named FAULT report.) */
+    /* Restore registers, then branch to the fault printer. Do not
+     * fall through: other code follows this block. */
     ldp     x0,  x1,  [sp, #0]
     ldp     x2,  x3,  [sp, #16]
     ldp     x4,  x5,  [sp, #32]
@@ -596,75 +784,6 @@ _alignment_handler:
     ldr     x30,       [sp, #240]
     add     sp, sp, #272
     b       _fault_handler
-
-/* ===================================================================
- * EL0 enter with kernel resume frame — payload ring-3 handoff (lane-C1).
- *
- * arm64_enter_el0(root, entry, user_sp) installs the user address space and
- * erets into EL0, but first records the kernel resume context (SP, LR, and
- * the callee-saved x19-x28) in arm64_resume_ctx (owned by baremetal_stubs.c).
- * When the payload later SVCs exit(0), rt_arm64_handle_user_svc calls
- * arm64_resume_from_el0(code), which unwinds straight back to the C caller
- * of arm64_enter_el0 with x0 = the payload's exit code — the same longjmp
- * savepoint shape as the x86 lane's rt_x86_exec_token_install path, and the
- * "nested kernel resume frame" the user_entry bridge documents as required.
- *
- * arm64_resume_ctx layout (uint64_t[13], baremetal_stubs.c):
- *   [0] resume_sp  [1] resume_lr  [2..11] x19..x28  [12] armed
- * =================================================================== */
-
-    .globl arm64_enter_el0
-    .type arm64_enter_el0, @function
-arm64_enter_el0:
-    adrp    x9, arm64_resume_ctx
-    add     x9, x9, :lo12:arm64_resume_ctx
-    mov     x10, sp
-    str     x10, [x9, #0]
-    str     x30, [x9, #8]
-    stp     x19, x20, [x9, #16]
-    stp     x21, x22, [x9, #32]
-    stp     x23, x24, [x9, #48]
-    stp     x25, x26, [x9, #64]
-    stp     x27, x28, [x9, #80]
-    mov     x10, #1
-    str     x10, [x9, #96]
-    /* Install the user translation and enter EL0 (same sequence as
-     * arm64_enter_user_virtual; MAIR/TCR were programmed by the caller). */
-    msr     ttbr0_el1, x0
-    dsb     sy
-    tlbi    vmalle1
-    dsb     sy
-    isb
-    mrs     x3, sctlr_el1
-    orr     x3, x3, #1
-    msr     sctlr_el1, x3
-    isb
-    msr     sp_el0, x2
-    msr     elr_el1, x1
-    msr     spsr_el1, xzr
-    isb
-    eret
-    .size arm64_enter_el0, .-arm64_enter_el0
-
-    .globl arm64_resume_from_el0
-    .type arm64_resume_from_el0, @function
-arm64_resume_from_el0:
-    /* x0 = payload exit code; never returns to the exception frame. */
-    adrp    x9, arm64_resume_ctx
-    add     x9, x9, :lo12:arm64_resume_ctx
-    mov     x11, x0
-    ldp     x19, x20, [x9, #16]
-    ldp     x21, x22, [x9, #32]
-    ldp     x23, x24, [x9, #48]
-    ldp     x25, x26, [x9, #64]
-    ldp     x27, x28, [x9, #80]
-    ldr     x30, [x9, #8]
-    ldr     x12, [x9, #0]
-    str     xzr, [x9, #96]
-    mov     sp, x12
-    mov     x0, x11
-    ret
-    .size arm64_resume_from_el0, .-arm64_resume_from_el0
 
 /* ===================================================================
  * Lower EL AArch64 synchronous handler
@@ -715,15 +834,39 @@ _lower_el_aarch64_sync_handler:
     mrs     x11, spsr_el1
     str     x11, [sp, #264]
 
-    /* The boot kernel has no separate translated TTBR root. Run the C syscall
-     * owner under its original identity-addressed translation mode, retaining
-     * the user SCTLR in the unused tail of this 272-byte exception frame. */
-    mrs     x10, sctlr_el1
+    /* Run the C syscall owner under the kernel identity-mapped WB tables
+     * (.Lboot_l0) while keeping SCTLR_EL1.{M,C,I} continuously enabled, so
+     * dirty WB cache lines on stack/BSS remain coherent on real silicon, HVF,
+     * and KVM. Retain the caller's user TTBR0_EL1 in [sp, #248] and publish
+     * it to .Larm64_svc_caller_ttbr0 (saved/restored for nested SVCs). */
+    mrs     x10, ttbr0_el1
     str     x10, [sp, #248]
-    bic     x11, x10, #1
+    adrp    x11, .Lboot_l0
+    add     x11, x11, :lo12:.Lboot_l0
     dsb     sy
-    msr     sctlr_el1, x11
+    msr     ttbr0_el1, x11
     isb
+    tlbi    vmalle1
+    dsb     sy
+    isb
+
+    /* The C owner uses the vector registers. Keep the program's v0-v31 and FP
+     * state, plus the previous caller TTBR0 (nested SVC safety). The kernel
+     * runs with default FP settings under .Lboot_l0 with M=1, C=1, I=1. */
+    mrs     x9, fpcr
+    mrs     x12, fpsr
+    sub     sp, sp, #544
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str     q\r, [sp, #(16 * \r + 32)]
+    .endr
+    stp     x9, x12, [sp, #0]
+    adrp    x13, .Larm64_svc_caller_ttbr0
+    add     x13, x13, :lo12:.Larm64_svc_caller_ttbr0
+    ldr     x14, [x13]
+    str     x14, [sp, #16]
+    str     x10, [x13]
+    msr     fpcr, xzr
+    msr     fpsr, xzr
 
     mrs     x6, elr_el1
     mov     x5, x4                 /* syscall arg4 */
@@ -733,19 +876,30 @@ _lower_el_aarch64_sync_handler:
     mov     x1, x0                 /* syscall arg0 */
     mov     x0, x8                 /* syscall id */
     bl      rt_arm64_handle_user_svc
+
+    adrp    x13, .Larm64_svc_caller_ttbr0
+    add     x13, x13, :lo12:.Larm64_svc_caller_ttbr0
+    ldr     x14, [sp, #16]
+    str     x14, [x13]
+    ldp     x10, x11, [sp, #0]
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldr     q\r, [sp, #(16 * \r + 32)]
+    .endr
+    add     sp, sp, #544
     ldr     x9, [sp, #64]          /* saved user x8 / syscall id */
     cbz     x9, .Llower_el_user_exit
+    msr     fpcr, x10
+    msr     fpsr, x11
     str     x0, [sp, #0]           /* syscall return value -> user x0 */
 
-    /* Restore the user SCTLR (saved at [sp,#248]) before the eret: the shim
-     * ran with SCTLR.M cleared so its physical/identity accesses work, but
-     * the EL0 payload resumes its virtual address space with the MMU ON.
-     * Without this the first non-exit SVC (e.g. the per-char write(60) of a
-     * version banner) returned to EL0 with the MMU off and faulted. */
-    ldr     x10, [sp, #248]
-    orr     x11, x10, #1
+    /* Restore the caller's user TTBR0_EL1 (saved at [sp, #248]) while keeping
+     * SCTLR_EL1.{M,C,I} continuously enabled. */
+    ldr     x11, [sp, #248]
     dsb     sy
-    msr     sctlr_el1, x11
+    msr     ttbr0_el1, x11
+    isb
+    tlbi    vmalle1
+    dsb     sy
     isb
 
     /* Restore the guest return context saved at entry (alignment-safe):
@@ -777,7 +931,7 @@ _lower_el_aarch64_sync_handler:
 
 .Llower_el_user_exit:
     /* Exit never returns to EL0. Discard the exception frame and resume the
-     * blocking kernel call through its 128-byte AAPCS/system-register frame. */
+     * blocking kernel call through its 224-byte AAPCS/system-register frame. */
     add     sp, sp, #272
     b       arm64_user_exit_resume
 
@@ -1052,7 +1206,40 @@ rt_arm64_boot_dtb_address:
     ret
     .size rt_arm64_boot_dtb_address, . - rt_arm64_boot_dtb_address
 
+    .balign 4
+    .globl rt_arm64_svc_caller_ttbr0
+    .type rt_arm64_svc_caller_ttbr0, @function
+rt_arm64_svc_caller_ttbr0:
+    adrp    x0, .Larm64_svc_caller_ttbr0
+    add     x0, x0, :lo12:.Larm64_svc_caller_ttbr0
+    ldr     x0, [x0]
+    ret
+    .size rt_arm64_svc_caller_ttbr0, . - rt_arm64_svc_caller_ttbr0
+
+    .balign 4
+    .globl rt_arm64_set_svc_caller_ttbr0
+    .type rt_arm64_set_svc_caller_ttbr0, @function
+rt_arm64_set_svc_caller_ttbr0:
+    adrp    x9, .Larm64_svc_caller_ttbr0
+    add     x9, x9, :lo12:.Larm64_svc_caller_ttbr0
+    ldr     x10, [x9]
+    str     x0, [x9]
+    mov     x0, x10
+    ret
+    .size rt_arm64_set_svc_caller_ttbr0, . - rt_arm64_set_svc_caller_ttbr0
+
     .section .bss.boot_handoff, "aw", %nobits
     .balign 8
 .Larm64_boot_dtb_raw:
     .skip 8
+.Larm64_svc_caller_ttbr0:
+    .skip 8
+
+    .section .bss.boot_pt, "aw", %nobits
+    .balign 4096
+.Lboot_l0:
+    .skip 4096
+.Lboot_l1_0:
+    .skip 4096
+.Lboot_l1_1:
+    .skip 4096

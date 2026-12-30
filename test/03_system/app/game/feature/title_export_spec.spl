@@ -1,0 +1,161 @@
+# @manual_section: primary
+# @cover src/app/game/export.spl 60%
+"""
+# Export of the G1 and G4 titles
+
+The default entries of G1 and G4 import their controllers from `app.game_suite`.
+An exported bundle has to carry those modules and the title scenes, because it
+runs outside the SDK checkout.
+
+## Overview
+1. Export each title to a folder outside the repo and check the listed files and hashes.
+2. Start the bundle's `src/main.spl` from that folder.
+3. A starter project exports the same files as before.
+4. An `app` import that the SDK does not have is refused before anything is written.
+
+## Limits
+The bundle entry is started directly, not through `run_game.sh`. `--aot` of an
+entry with `app` imports is refused (GAME-EXPORT-010); this spec does not reach
+that refusal, because it needs a host with a native-build compiler.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_atomic_write}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.io_runtime.{
+    file_exists, dir_exists, dir_create_all, dir_remove_all, getpid,
+    time_now_unix_micros, env_get_or, cwd, process_run, host_os,
+    file_hash_sha256_or_empty
+}
+use app.game.new.{cmd_new_with_template}
+
+fn _runtime() -> text:
+    val env_bin = env_get_or("SIMPLE_BINARY", "")
+    if env_bin != "":
+        return env_bin
+    if val exe = self_exe_path():
+        return exe.replace("\\", "/")
+    "{_repo()}/bin/simple"
+
+fn _repo() -> text:
+    cwd().replace("\\", "/")
+
+# TEMP is the drive path of the temp folder on Windows and normally unset elsewhere.
+fn _fresh_dir(tag: text) -> text:
+    val base = env_get_or("TEMP", env_get_or("TMPDIR", "/tmp")).replace("\\", "/")
+    val dir = "{base}/game_title_export_{tag}_{getpid()}_{time_now_unix_micros()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+# Runs `simple game export` in project; lib is SIMPLE_LIB as seen from there.
+fn _export(project: text, lib: text, out: text) -> (text, i64):
+    val rt = _runtime()
+    val cmd = "cd '{project}' && SIMPLE_BINARY='{rt}' SIMPLE_LIB='{lib}' '{rt}' '{_repo()}/src/app/game/main.spl' -- export --target desktop --out '{out}'"
+    val (o, e, rc) = process_run("sh", ["-c", cmd])
+    (o + e, rc)
+
+# Paths in the manifest's file table; every row's hash must match the file.
+fn _listed_files(bundle: text) -> [text]:
+    var out: [text] = []
+    for line in file_read_text("{bundle}/export_manifest.sdn").split("\n"):
+        if line.starts_with("    "):
+            val row = line.trim().split(", ")
+            expect(file_hash_sha256_or_empty("{bundle}/{row[0]}")).to_equal(row[1])
+            out.push(row[0])
+    out
+
+# src/lib is a link to the SDK library, as run_game.sh makes it. It is removed
+# without following it; the caller deletes the folder only when it is gone.
+fn _link_lib(bundle: text):
+    val link = "{bundle}/src/lib"
+    val lib = "{_repo()}/src/lib"
+    if host_os() == "windows":
+        val _ = process_run("cmd", ["/c", "mklink", "/J", link.replace("/", "\\"), lib.replace("/", "\\")])
+    else:
+        val _ = process_run("ln", ["-s", lib, link])
+
+fn _unlink_lib(bundle: text):
+    val link = "{bundle}/src/lib"
+    if host_os() == "windows":
+        val _ = process_run("cmd", ["/c", "rmdir", link.replace("/", "\\")])
+    else:
+        val _ = process_run("rm", ["-f", link])
+
+fn _start_bundle(bundle: text, frames: i64) -> text:
+    _link_lib(bundle)
+    val cmd = "cd '{bundle}' && SIMPLE_LIB='{_repo()}/src/lib' SIMPLE_GAME_HEADLESS=1 SIMPLE_GAME_MAX_FRAMES={frames} '{_runtime()}' run src/main.spl"
+    val (o, e, rc) = process_run("sh", ["-c", cmd])
+    _unlink_lib(bundle)
+    if rc != 0:
+        return "exit {rc}: {o}{e}"
+    o
+
+fn _remove(dir: text):
+    if not dir_exists("{dir}/b/src/lib"):
+        val _ = dir_remove_all(dir)
+
+describe "Exported title bundles":
+    it "exports G1 with its controller and scenes and starts outside the repo":
+        val dir = _fresh_dir("g1")
+        step("Export G1")
+        val (log, rc) = _export("{_repo()}/examples/11_advanced/game2d/coin_garden", "../../../../src", "{dir}/b")
+        expect(log).to_contain("Exported desktop bundle")
+        expect(rc).to_equal(0)
+        val files = _listed_files("{dir}/b")
+        expect(files).to_contain("data/game_terrace.sdn")
+        expect(files).to_contain("data/irrigation_terrace.sdn")
+        expect(files).to_contain("src/app/game_suite/g1_coin_garden.spl")
+        expect(files).to_contain("src/app/game_suite/title_session.spl")
+        # oracle: nothing unreached is copied: 5 project files, 2 title data files, 2 modules
+        expect(files.len()).to_equal(9)
+        step("Start the bundle entry")
+        expect(_start_bundle("{dir}/b", 3)).to_contain("title=coin_garden_terrace frames=3")
+        expect(dir_exists("{dir}/b/src/lib")).to_equal(false)
+        _remove(dir)
+
+    it "exports G4 with its controller and scenes and starts outside the repo":
+        val dir = _fresh_dir("g4")
+        step("Export G4")
+        val (log, rc) = _export("{_repo()}/examples/11_advanced/game3d/sky_steps", "../../../../src", "{dir}/b")
+        expect(log).to_contain("Exported desktop bundle")
+        expect(rc).to_equal(0)
+        val files = _listed_files("{dir}/b")
+        expect(files).to_contain("data/game_scaffold.sdn")
+        expect(files).to_contain("data/scaffold_mastery.sdn")
+        expect(files).to_contain("src/app/game_suite/g4_sky_steps.spl")
+        expect(files).to_contain("src/app/game_suite/title_session.spl")
+        expect(files.len()).to_equal(9)
+        step("Start the bundle entry")
+        expect(_start_bundle("{dir}/b", 3)).to_contain("title=sky_steps_scaffold frames=3")
+        expect(dir_exists("{dir}/b/src/lib")).to_equal(false)
+        _remove(dir)
+
+    it "keeps the starter file list and refuses a missing app module":
+        val dir = _fresh_dir("starter")
+        step("Export a new platformer-2d project")
+        expect(cmd_new_with_template("{dir}/p", "platformer-2d")).to_equal(0)
+        val (_, rc) = _export("{dir}/p", "{_repo()}/src", "{dir}/b")
+        expect(rc).to_equal(0)
+        expect(_listed_files("{dir}/b")).to_equal([
+            "simple.toml", "data/game.sdn", "data/course.sdn", "src/main.spl",
+            "data/assets.sdn", "data/provenance.sdn"
+        ])
+        step("Import a module the SDK does not have")
+        val entry = "use app.game_suite.no_such_title.{{start}}\n" + file_read_text("{dir}/p/src/main.spl")
+        expect(file_atomic_write("{dir}/p/src/main.spl", entry)).to_equal(true)
+        val (log2, rc2) = _export("{dir}/p", "{_repo()}/src", "{dir}/c")
+        expect(rc2).to_equal(2)
+        expect(log2).to_contain("GAME-EXPORT-009")
+        expect(log2).to_contain("app.game_suite.no_such_title")
+        expect(dir_exists("{dir}/c")).to_equal(false)
+        step("Refuse a traversal path in an app import")
+        val trav_entry = "use app.game_suite/../../app/game/export.{{cmd_export}}\n"
+        expect(file_atomic_write("{dir}/p/src/main.spl", trav_entry)).to_equal(true)
+        val (log3, rc3) = _export("{dir}/p", "{_repo()}/src", "{dir}/d")
+        expect(rc3).to_equal(2)
+        expect(log3).to_contain("GAME-EXPORT-009")
+        expect(log3).to_contain("invalid app module path")
+        expect(dir_exists("{dir}/d")).to_equal(false)
+        expect(dir_exists("{dir}/b/src/lib")).to_equal(false)
+        _remove(dir)

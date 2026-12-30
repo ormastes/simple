@@ -1,0 +1,171 @@
+"""Hardening and bounds unit specs for src/app/test_runner_new."""
+
+use std.spec.{describe, it, expect, after_each}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_is_regular_no_follow}
+use app.test_runner_new.process_tracker.{
+    _is_safe_container_id,
+    tracker_register_container,
+    tracker_stop_all_containers,
+    tracker_clear
+}
+use app.test_runner_new.sequential_container.{
+    _is_safe_container_runtime,
+    _is_safe_container_name,
+    sequential_container_cleanup
+}
+use app.test_runner_new.string_interner.{escape_sdn_string, unescape_sdn_string}
+use app.test_runner_new.checkpoint.{
+    Checkpoint,
+    checkpoint_save,
+    checkpoint_load,
+    checkpoint_delete,
+    checkpoint_skip_completed
+}
+use app.test_runner_new.system_monitor.{
+    _parse_leading_int_i64,
+    _parse_last_uint_i64,
+    _parse_strict_positive_pid,
+    _split_ascii_tokens,
+    _is_safe_cgroup_rel
+}
+use app.test_runner_new.test_runner_async.{
+    _async_timeout_ms,
+    _parse_positive_int,
+    create_temp_files,
+    cleanup_temp_files
+}
+use app.test_runner_new.test_executor_composite.{_composite_timeout_ms, _has_control_byte}
+use app.test_runner_new.doctest_runner.{_doctest_safe_timeout_ms}
+use app.test_runner_new.test_composite_seam.{_composite_lane_timeout_ms}
+use app.test_runner_new.test_daemon_seam.{_daemon_wait_ms_from_ms, _daemon_wait_ms_from_secs}
+
+describe "container id and runtime validation":
+    after_each:
+        tracker_clear()
+
+    it "accepts valid container identifiers and rejects unsafe input":
+        expect(_is_safe_container_id("abc123def456")).to_equal(true)
+        expect(_is_safe_container_id("simple-test_1.2")).to_equal(true)
+        expect(_is_safe_container_id("")).to_equal(false)
+        expect(_is_safe_container_id("-f")).to_equal(false)
+        expect(_is_safe_container_id("ctr;touch /tmp/p")).to_equal(false)
+        expect(_is_safe_container_id("ctr$(id)")).to_equal(false)
+        expect(_is_safe_container_id("ctr name")).to_equal(false)
+        expect(_is_safe_container_id("ctr\nname")).to_equal(false)
+
+    it "skips invalid container identifiers during tracker cleanup":
+        tracker_register_container("-bad")
+        tracker_register_container("bad;id")
+        expect(tracker_stop_all_containers()).to_equal(0)
+
+    it "allowlists docker and podman runtimes and validates names":
+        expect(_is_safe_container_runtime("docker")).to_equal(true)
+        expect(_is_safe_container_runtime("podman")).to_equal(true)
+        expect(_is_safe_container_runtime("sh")).to_equal(false)
+        expect(_is_safe_container_runtime("docker;echo")).to_equal(false)
+        expect(_is_safe_container_name("simple-test-123")).to_equal(true)
+        expect(_is_safe_container_name("--all")).to_equal(false)
+        expect(sequential_container_cleanup("bad;name", "docker")).to_equal(false)
+        expect(sequential_container_cleanup("valid-name", "invalid-rt")).to_equal(false)
+
+describe "SDN string escaping and checkpoint round-trip":
+    after_each:
+        checkpoint_delete()
+
+    it "round-trips backslashes, quotes, and control escapes without corruption":
+        val samples = [
+            "plain",
+            "quote \"here\"",
+            "slash \\ here",
+            "literal \\n sequence",
+            "triple \\\\\\n mix",
+            "crlf\r\ntab\tend",
+            "trailing\\"
+        ]
+        for s in samples:
+            val encoded = escape_sdn_string(s)
+            val decoded = unescape_sdn_string(encoded)
+            expect(decoded).to_equal(s)
+
+    it "round-trips escaped checkpoint reason and file paths":
+        val reason = "mem \"limit\" \\n reached\r\n"
+        val paths = ["a/\"quoted\".spl", "b/slash\\nfile.spl"]
+        checkpoint_save(paths, 4, 1, 2, reason)
+        val loaded = checkpoint_load()
+        expect(loaded.total_passed).to_equal(4)
+        expect(loaded.total_failed).to_equal(1)
+        expect(loaded.total_skipped).to_equal(2)
+        expect(loaded.shutdown_reason).to_equal(reason)
+        expect(loaded.completed_files).to_equal(paths)
+
+    it "filters completed files accurately using set lookup":
+        val ckpt = Checkpoint(
+            timestamp_ms: 1,
+            completed_files: ["a.spl", "c.spl", "d.spl"],
+            total_passed: 3,
+            total_failed: 0,
+            total_skipped: 0,
+            shutdown_reason: ""
+        )
+        val remaining = checkpoint_skip_completed(["a.spl", "b.spl", "c.spl", "e.spl"], ckpt)
+        expect(remaining).to_equal(["b.spl", "e.spl"])
+
+describe "system monitor pure parsers and cgroup guards":
+    it "parses integer metrics without shell evaluation":
+        expect(_parse_leading_int_i64("97.45", -1)).to_equal(97)
+        expect(_parse_leading_int_i64("  -12 ", 0)).to_equal(-12)
+        expect(_parse_leading_int_i64("$(id)", -1)).to_equal(-1)
+        expect(_parse_last_uint_i64("Total Physical Memory: 32678 MB", 0)).to_equal(32678)
+        expect(_parse_last_uint_i64("no digits here", 7)).to_equal(7)
+        expect(_split_ascii_tokens(" 1\t2   3.5  ").len()).to_equal(3)
+
+    it "validates strict positive PIDs":
+        expect(_parse_strict_positive_pid("1234\n")).to_equal(1234)
+        expect(_parse_strict_positive_pid("0")).to_equal(0)
+        expect(_parse_strict_positive_pid("-5")).to_equal(0)
+        expect(_parse_strict_positive_pid("12;id")).to_equal(0)
+        expect(_parse_strict_positive_pid("99999999999")).to_equal(0)
+
+    it "rejects cgroup relative path traversal segments":
+        expect(_is_safe_cgroup_rel("/user.slice/session")).to_equal(true)
+        expect(_is_safe_cgroup_rel("/")).to_equal(true)
+        expect(_is_safe_cgroup_rel("/../../etc")).to_equal(false)
+        expect(_is_safe_cgroup_rel("relative/path")).to_equal(false)
+        expect(_is_safe_cgroup_rel("")).to_equal(false)
+
+describe "timeout bounds, control checks, and temp file safety":
+    it "clamps negative and overflowing timeouts across seams and runners":
+        expect(_async_timeout_ms(-5)).to_equal(0)
+        expect(_async_timeout_ms(10)).to_equal(10000)
+        expect(_async_timeout_ms(999999999999)).to_equal(86400000)
+        expect(_composite_timeout_ms(-1, 5000)).to_equal(5000)
+        expect(_composite_timeout_ms(999999999999, 5000)).to_equal(86400000)
+        expect(_doctest_safe_timeout_ms(0)).to_equal(60000)
+        expect(_doctest_safe_timeout_ms(999999999999)).to_equal(3600000)
+        expect(_composite_lane_timeout_ms(-1)).to_equal(600000)
+        expect(_composite_lane_timeout_ms(999999999999)).to_equal(86430000)
+        expect(_daemon_wait_ms_from_ms(-10)).to_equal(60000)
+        expect(_daemon_wait_ms_from_ms(999999999999)).to_equal(86435000)
+        expect(_daemon_wait_ms_from_secs(-1)).to_equal(60000)
+        expect(_daemon_wait_ms_from_secs(999999999999)).to_equal(86435000)
+
+    it "validates positive integers and detects CR/LF control bytes":
+        expect(_parse_positive_int("8\n", 4)).to_equal(8)
+        expect(_parse_positive_int("0", 4)).to_equal(4)
+        expect(_parse_positive_int("8;id", 4)).to_equal(4)
+        expect(_has_control_byte("path/to/test.elf")).to_equal(false)
+        expect(_has_control_byte("bad\npath.elf")).to_equal(true)
+        expect(_has_control_byte("bad\rpath.elf")).to_equal(true)
+
+    it "creates unique regular non-symlink temp files and cleans them up":
+        val (out1, err1) = create_temp_files("hardening_probe")
+        val (out2, err2) = create_temp_files("hardening_probe")
+        expect(out1 != "").to_equal(true)
+        expect(err1 != "").to_equal(true)
+        expect(out1 != out2).to_equal(true)
+        expect(file_is_regular_no_follow(out1)).to_equal(true)
+        expect(file_is_regular_no_follow(err1)).to_equal(true)
+        cleanup_temp_files(out1, err1)
+        cleanup_temp_files(out2, err2)
+        expect(file_exists(out1)).to_equal(false)
+        expect(file_exists(err1)).to_equal(false)

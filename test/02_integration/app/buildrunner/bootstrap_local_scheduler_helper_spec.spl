@@ -1,0 +1,54 @@
+use std.spec.{describe, it, expect, step}
+use app.io.process_ops.{process_run_timeout}
+use std.io_runtime.{file_exists}
+
+describe "Early-bootstrap local scheduler helper & script wiring":
+    it "passes POSIX sh -n syntax checks across all modified bootstrap scripts":
+        val scripts = [
+            "scripts/bootstrap/bootstrap-local-scheduler.shs",
+            "scripts/bootstrap/bootstrap.shs",
+            "scripts/bootstrap/phase1.shs",
+            "scripts/bootstrap/phase2.shs",
+            "scripts/bootstrap/resume-stage2-from-cache.sh"
+        ]
+        for s in scripts:
+            val (_out, _err, rc) = process_run_timeout("sh", ["-n", s], 10000)
+            expect(rc).to_equal(0)
+
+    it "acts as a zero-overhead no-op when SIMPLE_LOCAL_SCHEDULER_DIR is unset":
+        val (out, _err, rc) = process_run_timeout("sh", [
+            "-c",
+            "unset SIMPLE_LOCAL_SCHEDULER_DIR; . scripts/bootstrap/bootstrap-local-scheduler.shs && bls_acquire_phase_grant . phase1 rust_seed 4 4096 && printf 'HELD=%s' \"$BLS_GRANT_HELD\" && bls_release_phase_grant 0"
+        ], 10000)
+        expect(rc).to_equal(0)
+        expect(out).to_contain("HELD=0")
+
+    it "keeps dry-run plans intact with and without --local-scheduler-dir":
+        val (b_out, _b_err, b_rc) = process_run_timeout("sh", [
+            "scripts/bootstrap/bootstrap.shs", "--dry-run", "--from=1", "--to=2",
+            "--local-scheduler-dir=/tmp/bls-dry-run-dir"
+        ], 15000)
+        expect(b_rc).to_equal(0)
+        expect(b_out).to_contain("PHASE_PLAN|phase=1|")
+        expect(b_out).to_contain("PHASE_PLAN|phase=2|")
+        val (_p1_out, _p1_err, p1_rc) = process_run_timeout("sh", [
+            "scripts/bootstrap/phase1.shs", "--dry-run"
+        ], 15000)
+        expect(p1_rc).to_equal(0)
+        val (_p2_out, _p2_err, p2_rc) = process_run_timeout("sh", [
+            "scripts/bootstrap/phase2.shs", "--dry-run"
+        ], 15000)
+        expect(p2_rc).to_equal(0)
+
+    it "enforces tight 64 MiB MemoryMax containment via systemd-run when available":
+        if file_exists("/usr/bin/systemd-run"):
+            val (out, _err, rc) = process_run_timeout("/usr/bin/systemd-run", [
+                "--user", "--scope", "--quiet",
+                "--property=MemoryMax=67108864",
+                "--property=MemorySwapMax=0",
+                "--property=OOMPolicy=continue",
+                "--", "/bin/sh", "-c",
+                "cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max"
+            ], 15000)
+            expect(rc).to_equal(0)
+            expect(out.trim()).to_equal("67108864")

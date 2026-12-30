@@ -1,0 +1,41 @@
+# Status-row notice of the async TUI. The update hook runs on a worker thread and
+# hands its text to the event loop as an ordinary Action.
+
+use common.ui.widget.{UIEvent}
+use std.nogc_async_mut.concurrent.channel.{Channel}
+
+val UPDATE_NOTICE_ACTION: text = "app-update-notice:"
+
+fn is_key_press(event: UIEvent) -> bool:
+    match event:
+        UIEvent.KeyPress(_): true
+        _: false
+
+fn _sanitize_notice(raw: text) -> text:
+    """Strip terminal control characters so notices cannot inject escape sequences."""
+    var parts: [text] = []
+    for ch in raw.chars():
+        val is_c0 = ch < " "
+        val is_del = ch == "\x7f"
+        val is_c1 = ch >= "\u{0080}" and ch <= "\u{009f}"
+        if not is_c0 and not is_del and not is_c1:
+            parts.push(ch)
+    parts.join("")
+
+fn status_notice_row(notice: text, width: i64, row: i64) -> text:
+    """Escape sequence that draws `notice` in `row`, or "" when there is none."""
+    if notice == "" or width <= 0 or row <= 0:
+        return ""
+    val clean = _sanitize_notice(notice)
+    if clean == "":
+        return ""
+    val shown = if clean.char_count() > width: clean.chars().slice(0, width).join("") else: clean
+    "\x1b7\x1b[{row};1H\x1b[2K{shown}\x1b8"
+
+fn post_update_notice(channel: Channel, message: text) -> bool:
+    if channel.is_closed():
+        return false
+    channel.send(UIEvent.Action(UPDATE_NOTICE_ACTION + message))
+    true
+
+export UPDATE_NOTICE_ACTION, is_key_press, status_notice_row, post_update_notice

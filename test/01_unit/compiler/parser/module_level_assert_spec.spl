@@ -1,0 +1,50 @@
+"""A module-level `assert` checks its condition like one in a function body.
+
+The self-hosted module loop had a `print` arm but no `assert` arm: a script's
+`assert sum == 30` stopped with "expected newline or ';' after statement" and
+`assert(sum == 30)` became a call of an undefined `assert`.
+@req: REQ-NOGC-ASSERT-001
+"""
+
+use std.spec.*
+use compiler.core.parser.{parse_module, parser_has_errors, parser_set_had_error}
+use compiler.core.ast.{module_get_decls, decl_get_body, expr_get_tag, expr_get_args, expr_get_left, expr_get_str, EXPR_BINARY, EXPR_CALL}
+
+# Expressions of the module's top-level statements after `val sum = 30`.
+fn statements(source: text) -> [i64]:
+    parser_set_had_error(false)
+    parse_module("val sum = 30\n" + source, "module_level_assert.spl")
+    var found: [i64] = []
+    for decl in module_get_decls():
+        found.push(decl_get_body(decl)[0])
+    found[1:found.len()]
+
+fn callee(call: i64) -> text:
+    expr_get_str(expr_get_left(call))
+
+describe "module-level assert":
+    it "parses the bare form as the raising builtin":
+        val stmts = statements("assert sum == 30\nprint sum\n")
+        expect(parser_has_errors()).to_equal(false)
+        expect(stmts.len()).to_equal(2)
+        expect(expr_get_tag(stmts[0])).to_equal(EXPR_CALL)
+        expect(callee(stmts[0])).to_equal("__assert")
+        expect(expr_get_tag(expr_get_args(stmts[0])[0])).to_equal(EXPR_BINARY)
+        expect(callee(stmts[1])).to_equal("print")
+
+    it "parses the parenthesized and message forms the same way":
+        val stmts = statements("assert(sum == 30)\nassert sum == 30, \"bare\"\nassert(sum == 30, \"paren\")\n")
+        expect(parser_has_errors()).to_equal(false)
+        expect(stmts.len()).to_equal(3)
+        for stmt in stmts:
+            expect(callee(stmt)).to_equal("__assert")
+        expect(expr_get_args(stmts[0]).len()).to_equal(1)
+        expect(expr_get_args(stmts[1]).len()).to_equal(2)
+        expect(expr_get_args(stmts[2]).len()).to_equal(2)
+
+    it "rejects what the function-body form rejects":
+        statements("assert()\n")
+        expect(parser_has_errors()).to_equal(true)
+        statements("assert sum == 30 sum\n")
+        expect(parser_has_errors()).to_equal(true)
+        parser_set_had_error(false)

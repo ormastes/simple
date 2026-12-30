@@ -1,0 +1,176 @@
+# @req REQ-SSPEC-UNIT
+#
+# Portal login session: every login is its own session, it ends at logout, after
+# 12 hours and with a new password, and guessing passwords is slowed down.
+use std.spec.*
+use app.portal.services.login_session.{PortalLogins, PORTAL_SESSION_MAX_SECONDS, _peer_key}
+use app.portal.server.{PortalServer}
+
+val SECRET = "0123456789abcdef0123456789abcdef"
+val NOW: i64 = 1800000000
+
+fn _logins(password: text) -> PortalLogins:
+    PortalLogins.new("admin", password, SECRET)
+
+fn _begin(logins: PortalLogins) -> text:
+    match logins.begin(NOW):
+        case Ok(cookie): cookie
+        case Err(error): error
+
+fn _server() -> PortalServer:
+    PortalServer.with_login("127.0.0.1", "0", ".", true, "admin", "right", SECRET)
+
+fn _post_login(server: PortalServer, peer: text, user: text, password: text) -> text:
+    server.route_request_from(peer, "POST", "/login", "username={user}&password={password}", "")
+
+fn _cookie_of(response: text) -> text:
+    val start = response.index_of("portal_session=")
+    val rest = response[start:]
+    rest[0:rest.index_of(";")]
+
+describe "portal login session":
+    it "gives every login its own cookie":
+        val logins = _logins("right")
+        expect(_begin(logins) == _begin(logins)).to_equal(false)
+
+    it "ends after 12 hours and is not valid before it began":
+        val logins = _logins("right")
+        val cookie = _begin(logins)
+        expect(logins.valid(cookie, NOW)).to_equal(true)
+        expect(logins.valid(cookie, NOW + PORTAL_SESSION_MAX_SECONDS - 1)).to_equal(true)
+        expect(logins.valid(cookie, NOW + PORTAL_SESSION_MAX_SECONDS)).to_equal(false)
+        expect(logins.valid(cookie, NOW - 1)).to_equal(false)
+        expect(PORTAL_SESSION_MAX_SECONDS).to_equal(43200)
+
+    it "ends at logout, and only that session":
+        val logins = _logins("right")
+        val mine = _begin(logins)
+        val other = _begin(logins)
+        logins.end(mine, NOW)
+        expect(logins.valid(mine, NOW)).to_equal(false)
+        expect(logins.valid(other, NOW)).to_equal(true)
+
+    it "ends with a restart, and so with a new password":
+        val cookie = _begin(_logins("right"))
+        expect(_logins("right").valid(cookie, NOW)).to_equal(false)
+
+    it "refuses a changed time, id or signature":
+        val logins = _logins("right")
+        val parts = _begin(logins).split(".")
+        expect(logins.valid("{NOW + 1}.{parts[1]}.{parts[2]}", NOW + 1)).to_equal(false)
+        expect(logins.valid("{parts[0]}.00.{parts[2]}", NOW)).to_equal(false)
+        expect(logins.valid("{parts[0]}.{parts[1]}.00", NOW)).to_equal(false)
+        expect(logins.valid("", NOW)).to_equal(false)
+        expect(logins.valid("..", NOW)).to_equal(false)
+
+    it "stops a peer for a minute after five wrong passwords":
+        val logins = _logins("right")
+        for i in 0..5:
+            expect(logins.attempt_allowed("192.0.2.1:{4000 + i}", "", NOW)).to_equal(true)
+            logins.failed("192.0.2.1:{4000 + i}", "", NOW)
+        expect(logins.attempt_allowed("192.0.2.1:9", "", NOW + 59)).to_equal(false)
+        expect(logins.attempt_allowed("192.0.2.2:9", "", NOW)).to_equal(true)
+        expect(logins.attempt_allowed("192.0.2.1:9", "", NOW + 60)).to_equal(true)
+
+    it "lets a new address in once the minute has passed":
+        val logins = _logins("right")
+        for i in 0..1024:
+            logins.failed("10.0.{i / 256}.{i % 256}:1", "", NOW)
+        expect(logins.attempt_allowed("192.0.2.1:1", "", NOW + 59)).to_equal(false)
+        expect(logins.attempt_allowed("192.0.2.1:1", "", NOW + 60)).to_equal(true)
+
+    it "counts an IPv6 network of 64 bits as one address":
+        val logins = _logins("right")
+        for i in 0..5:
+            logins.failed("[2001:db8:0:1::{i}]:4000", "", NOW)
+        expect(logins.attempt_allowed("[2001:db8:0:1:ffff::9]:1", "", NOW)).to_equal(false)
+        expect(logins.attempt_allowed("[2001:db8:0:2::1]:1", "", NOW)).to_equal(true)
+
+    it "does not take all IPv4 clients of an IPv6 socket for one address":
+        val logins = _logins("right")
+        for i in 0..5:
+            logins.failed("[::ffff:192.0.2.1]:4000", "", NOW)
+        expect(logins.attempt_allowed("192.0.2.1:1", "", NOW)).to_equal(false)
+        expect(logins.attempt_allowed("[::ffff:192.0.2.2]:1", "", NOW)).to_equal(true)
+
+    it "gives a browser that was logged in before its own five tries, also after logout":
+        val logins = _logins("right")
+        val cookie = _begin(logins)
+        logins.end(cookie, NOW)
+        for i in 0..5:
+            logins.failed("192.0.2.1:4000", "", NOW)
+        expect(logins.attempt_allowed("192.0.2.1:4000", "", NOW)).to_equal(false)
+        for i in 0..5:
+            expect(logins.attempt_allowed("192.0.2.1:4000", cookie, NOW)).to_equal(true)
+            logins.failed("192.0.2.1:4000", cookie, NOW)
+        expect(logins.attempt_allowed("192.0.2.1:4000", cookie, NOW + 59)).to_equal(false)
+        expect(logins.attempt_allowed("192.0.2.9:4000", cookie, NOW + 59)).to_equal(false)
+        expect(logins.attempt_allowed("192.0.2.1:4000", _begin(logins), NOW)).to_equal(true)
+        expect(logins.attempt_allowed("192.0.2.1:4000", cookie, NOW + 60)).to_equal(true)
+
+    it "does not count the tries of a known browser for its address":
+        val logins = _logins("right")
+        val cookie = _begin(logins)
+        for i in 0..5:
+            logins.failed("192.0.2.1:4000", cookie, NOW)
+        expect(logins.attempt_allowed("192.0.2.1:4000", "", NOW)).to_equal(true)
+
+    it "gives a cookie signed by another server no tries":
+        val logins = _logins("right")
+        for i in 0..5:
+            logins.failed("192.0.2.1:4000", _begin(_logins("right")), NOW)
+        expect(logins.attempt_allowed("192.0.2.1:4000", _begin(_logins("right")), NOW)).to_equal(false)
+
+    it "treats a known browser like a stranger when the table of browsers is full":
+        val logins = _logins("right")
+        for i in 0..1024:
+            logins.browsers.failed("session {i}", NOW)
+        val cookie = _begin(logins)
+        expect(logins.attempt_allowed("192.0.2.1:4000", cookie, NOW)).to_equal(true)
+        for i in 0..5:
+            logins.failed("192.0.2.1:4000", cookie, NOW)
+        expect(logins.attempt_allowed("192.0.2.1:4000", cookie, NOW)).to_equal(false)
+        expect(logins.attempt_allowed("192.0.2.1:4000", cookie, NOW + 60)).to_equal(true)
+
+describe "portal login over HTTP":
+    it "logs in, serves pages and logs out":
+        val server = _server()
+        val login = _post_login(server, "192.0.2.1:4000", "admin", "right")
+        expect(login).to_start_with("HTTP/1.1 302 Found")
+        expect(login).to_contain("; Secure; HttpOnly; SameSite=Strict; Max-Age=2592000")
+        val header = "Cookie: " + _cookie_of(login) + "\n"
+        expect(server.route_request("GET", "/", "", header)).to_start_with("HTTP/1.1 200 OK")
+        expect(server.route_request("POST", "/logout", "", header)).to_contain("Location: /login")
+        expect(server.route_request("GET", "/", "", header)).to_start_with("HTTP/1.1 302 Found")
+
+    it "refuses a wrong user or password, then the peer from any port":
+        val server = _server()
+        expect(_post_login(server, "192.0.2.1:4000", "root", "right")).to_contain("Invalid username or password.")
+        expect(_post_login(server, "192.0.2.1:4001", "admin", "wrong")).to_contain("Invalid username or password.")
+        expect(_post_login(server, "192.0.2.1:4002", "", "")).to_contain("Invalid username or password.")
+        expect(_post_login(server, "192.0.2.1:4003", "admin", "")).to_contain("Invalid username or password.")
+        expect(_post_login(server, "192.0.2.1:4004", "admin", "wrong")).to_contain("Invalid username or password.")
+        expect(_post_login(server, "192.0.2.1:4005", "admin", "right")).to_start_with("HTTP/1.1 429 ")
+        expect(_post_login(server, "192.0.2.2:4000", "admin", "right")).to_start_with("HTTP/1.1 302 Found")
+
+    it "keeps peers apart, with or without a port in the address":
+        # The next three are the runtime's text of real connections.
+        expect(_peer_key("127.0.0.1:39416")).to_equal("127.0.0.1")
+        expect(_peer_key("[::1]:49400")).to_equal("0000000000000000")
+        expect(_peer_key("[::ffff:127.0.0.1]:42124")).to_equal("127.0.0.1")
+        expect(_peer_key("192.0.2.1")).to_equal("192.0.2.1")
+        expect(_peer_key("[2001:db8:1:2::5]:4000")).to_equal("20010db800010002")
+        expect(_peer_key("[2001:db8:1:2::5]")).to_equal("20010db800010002")
+        expect(_peer_key("2001:db8:1:2::5")).to_equal("20010db800010002")
+        expect(_peer_key("::ffff:192.0.2.1")).to_equal("192.0.2.1")
+        expect(_peer_key("unix")).to_equal("unix")
+        expect(_peer_key(":4000")).to_equal(":4000")
+
+    it "lets a logged-out browser log in while its address is stopped":
+        val server = _server()
+        val header = "Cookie: " + _cookie_of(_post_login(server, "192.0.2.1:4000", "admin", "right")) + "\n"
+        server.route_request("POST", "/logout", "", header)
+        for i in 0..5:
+            _post_login(server, "192.0.2.1:4001", "admin", "wrong")
+        expect(_post_login(server, "192.0.2.1:4002", "admin", "right")).to_start_with("HTTP/1.1 429 ")
+        expect(server.route_request_from("192.0.2.1:4003", "POST", "/login", "username=admin&password=right", header)).to_start_with("HTTP/1.1 302 Found")

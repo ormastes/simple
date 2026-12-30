@@ -1,0 +1,118 @@
+# Purpose and audience: executable repro and prevention evidence for
+# self-hosted compiler engineers that a module under a nested `src/` directory
+# inside `examples/`, `test/`, or `src/` is admitted by the HIR module surface
+# registry and compiled by the driver without failing the surface-name check.
+# Bug: module_below_nested_src_refused_by_name_check_2026-12-25
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_async_mut.sosix.environment.{sosix_cwd}
+use std.nogc_sync_mut.io_runtime.{env_get_or, env_set_process, env_remove_process, process_run}
+use compiler.common.driver_core_types.{CompileResult, SourceFile}
+use compiler.driver.driver_api_compile_single.{compile_to_smf}
+use compiler.driver.driver_api_interpret.{driver_interpret_compile_options_v1}
+use compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+use compiler.hir.hir_lowering.module_surface_declarations.{module_surface_from_module}
+
+extern fn rt_getpid() -> i64
+extern fn rt_set_current_dir(path: text) -> bool
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+fn admit_surface_result(module_name: text, canonical_path: text) -> Result<(), text>:
+    val body = "pub fn zz_val() -> i64:\n    42\n"
+    val parsed = parse_and_build_module(body, canonical_path)
+    val src = SourceFile(path: canonical_path, content: body, module_name: module_name)
+    val surface = module_surface_from_module(parsed, src, 0).unwrap()
+    var builder = ModuleSurfaceBuilder.new()
+    builder.add_surface_canonical_identity(surface, module_name, canonical_path)
+
+fn interpret_status() -> text:
+    var options = driver_interpret_compile_options_v1("test/main.spl")
+    options.capture_interpreter_command_status = true
+    match compiler_driver_run_compile(compiler_driver_create(options)):
+        case CompileResult.Success(status): status ?? "none"
+        case refused: "{refused}"
+
+fn smf_status() -> text:
+    env_set_process("SIMPLE_NATIVE_BUILD_ENTRY", "test/main.spl")
+    env_set_process("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "0")
+    val built = match compile_to_smf("test/main.spl", "out.smf"):
+        case Ok(_): "smf"
+        case Err(refused): refused
+    env_remove_process("SIMPLE_NATIVE_BUILD_ENTRY")
+    env_remove_process("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE")
+    built
+
+fn run_and_compile_nested(label: text, subroot: text, rel_provider: text, import_mod: text) -> [text]:
+    val home = sosix_cwd()
+    val root = home + "/build/test_tmp/nested-src-{label}-{rt_getpid()}" + subroot
+    val provider_path = root + "/" + rel_provider
+    val last_slash = provider_path.last_index_of("/") ?? 0
+    val provider_dir = provider_path.substring(0, last_slash)
+    val (_, _, made) = process_run("mkdir", ["-p", provider_dir, root + "/test"])
+    expect(made).to_equal(0)
+    val provider_src = "pub fn zz_val() -> i64:\n    42\n"
+    val main_src = "use {import_mod}.\{zz_val\}\n\nfn main() -> i64:\n    zz_val()\n"
+    expect(rt_file_write_text(provider_path, provider_src)).to_equal(true)
+    expect(rt_file_write_text(root + "/test/main.spl", main_src)).to_equal(true)
+    expect(rt_set_current_dir(root)).to_equal(true)
+    val mcdc = env_get_or("SIMPLE_MCDC_MODE", "")
+    env_set_process("SIMPLE_MCDC_MODE", "off")
+    val built = smf_status()
+    val status = interpret_status()
+    env_set_process("SIMPLE_MCDC_MODE", mcdc)
+    expect(rt_set_current_dir(home)).to_equal(true)
+    val cleanup_root = home + "/build/test_tmp/nested-src-{label}-{rt_getpid()}"
+    val (_, _, removed) = process_run("rm", ["-r", cleanup_root])
+    expect(removed).to_equal(0)
+    [status, built]
+
+describe "module surface admission for nested src/ directories":
+    it "admits examples/zzreal/src/tool/m.spl under relative, absolute, and SCV paths":
+        step("Verify ModuleSurfaceBuilder admits examples/.../src/... without mistaking the inner /src/ for the repo src/ root")
+        expect(admit_surface_result(
+            "examples.zzreal.src.tool.m",
+            "examples/zzreal/src/tool/m.spl").is_ok()).to_equal(true)
+        expect(admit_surface_result(
+            "examples.zzreal.src.tool.m",
+            "/w/repo/examples/zzreal/src/tool/m.spl").is_ok()).to_equal(true)
+        expect(admit_surface_result(
+            "examples.zzreal.src.tool.m",
+            "/w/repo/build/scv/snapshots/scv-revision-v2-aaaa/examples/zzreal/src/tool/m.spl").is_ok()).to_equal(true)
+        expect(admit_surface_result(
+            "test.zzreal.src.tool.m",
+            "/w/repo/test/zzreal/src/tool/m.spl").is_ok()).to_equal(true)
+
+    it "admits src/zzreal/src/tool/m.spl under repo-relative and nested-src names while rejecting mis-tagged names":
+        step("Verify src/<pkg>/src/... accepts its repo-relative and nested-src names but still rejects unrelated cross-tree mis-tags")
+        expect(admit_surface_result(
+            "zzreal.src.tool.m",
+            "/w/repo/src/zzreal/src/tool/m.spl").is_ok()).to_equal(true)
+        expect(admit_surface_result(
+            "tool.m",
+            "/w/repo/src/zzreal/src/tool/m.spl").is_ok()).to_equal(true)
+        val bad_nested = admit_surface_result(
+            "compiler.mir_opt.optimization_passes",
+            "/w/repo/src/zzreal/src/tool/m.spl")
+        expect(bad_nested.is_err()).to_equal(true)
+        val bad_cross = admit_surface_result(
+            "compiler.mir_opt.optimization_passes",
+            "/w/repo/src/lib/compiler/mir_opt/foo.spl")
+        expect(bad_cross.is_err()).to_equal(true)
+
+    it "compiles and interprets a program importing examples/zzreal/src/tool/m.spl":
+        step("Run end-to-end driver SMF compilation and interpretation for examples/zzreal/src/tool/m.spl")
+        expect(run_and_compile_nested(
+            "examples", "", "examples/zzreal/src/tool/m.spl", "examples.zzreal.src.tool.m")).to_equal(["42", "smf"])
+
+    it "compiles and interprets a program importing src/zzreal/src/tool/m.spl":
+        step("Run end-to-end driver SMF compilation and interpretation for src/zzreal/src/tool/m.spl")
+        expect(run_and_compile_nested(
+            "in-src", "", "src/zzreal/src/tool/m.spl", "zzreal.src.tool.m")).to_equal(["42", "smf"])
+
+    it "compiles and interprets a checkout located inside a parent src/ directory":
+        step("Run end-to-end driver SMF compilation and interpretation when cwd itself sits below a /src/ parent folder")
+        expect(run_and_compile_nested(
+            "parent-src", "/src/proj", "src/app/m.spl", "app.m")).to_equal(["42", "smf"])

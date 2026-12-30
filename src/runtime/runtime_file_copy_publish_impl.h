@@ -21,13 +21,24 @@
  * Takes ownership of both FILE handles. Returns 1 on success, 0 otherwise. */
 static inline int spl_file_copy_streams_close(FILE* in, FILE* out,
                                                   unsigned int source_mode) {
-    uint8_t buf[65536];
     int ok = 1;
-    size_t got;
-    while ((got = fread(buf, 1, sizeof(buf), in)) > 0) {
-        if (fwrite(buf, 1, got, out) != got) { ok = 0; break; }
+    int cloned = 0;
+#if defined(__linux__) && defined(FICLONE)
+    /* Prefer O(1) CoW block-clone on reflink filesystems (btrfs/XFS) before
+     * falling back to userspace stream copy; both streams are freshly opened
+     * at offset 0 with empty stdio buffers, and fchmod below preserves mode. */
+    if (S_ISREG(source_mode) && ioctl(fileno(out), FICLONE, fileno(in)) == 0) {
+        cloned = 1;
     }
-    if (ferror(in) || fflush(out) != 0) ok = 0;
+#endif
+    if (!cloned) {
+        uint8_t buf[65536];
+        size_t got;
+        while ((got = fread(buf, 1, sizeof(buf), in)) > 0) {
+            if (fwrite(buf, 1, got, out) != got) { ok = 0; break; }
+        }
+        if (ferror(in) || fflush(out) != 0) ok = 0;
+    }
 #if !defined(_WIN32)
     /* BuildRunner publishes this copy as the executable artifact. Preserve
      * ordinary permissions from the opened source, independent of umask or
@@ -48,23 +59,31 @@ static inline int spl_file_copy_streams_close(FILE* in, FILE* out,
  * caller unlinks the destination when this returns 0. */
 static inline int spl_file_copy_fds_close(int input, int output) {
     int ok = 1;
-    unsigned char buffer[65536];
-    for (;;) {
-        ssize_t count = read(input, buffer, sizeof(buffer));
-        if (count == 0) break;
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            ok = 0; break;
+    int cloned = 0;
+#if defined(__linux__) && defined(FICLONE)
+    if (ioctl(output, FICLONE, input) == 0) {
+        cloned = 1;
+    }
+#endif
+    if (!cloned) {
+        unsigned char buffer[65536];
+        for (;;) {
+            ssize_t count = read(input, buffer, sizeof(buffer));
+            if (count == 0) break;
+            if (count < 0) {
+                if (errno == EINTR) continue;
+                ok = 0; break;
+            }
+            ssize_t offset = 0;
+            while (offset < count) {
+                ssize_t written = write(output, buffer + offset,
+                    (size_t)(count - offset));
+                if (written < 0 && errno == EINTR) continue;
+                if (written <= 0) { ok = 0; break; }
+                offset += written;
+            }
+            if (!ok) break;
         }
-        ssize_t offset = 0;
-        while (offset < count) {
-            ssize_t written = write(output, buffer + offset,
-                (size_t)(count - offset));
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) { ok = 0; break; }
-            offset += written;
-        }
-        if (!ok) break;
     }
     if (ok && fsync(output) != 0) ok = 0;
     if (close(output) != 0) ok = 0;

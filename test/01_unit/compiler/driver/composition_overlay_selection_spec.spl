@@ -1,0 +1,109 @@
+# The ordered `--source` roots decide which composition overlay is module M
+# (p3a_k1_composition_symbols_keep_composition_path_prefix_2026-11-30).
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.sosix.environment.{sosix_cwd}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_source_loading.{
+    DriverOverlaySelectionV1, driver_overlay_select_rows_v1,
+    _driver_entry_import_dirname, _driver_collect_explicit_compiler_source}
+use compiler.driver.driver_entry_closure_core.{
+    driver_closure_original_sources_v2, driver_module_owner_filename_v1}
+
+extern fn rt_getpid() -> i64
+extern fn rt_time_now_unix_micros() -> i64
+extern fn rt_dir_create(path: text, recursive: bool) -> bool
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+# Shaped like build/scv/snapshots/<revision>: a source tree that is not
+# directly under the working directory, which is what native-build compiles.
+fn fresh_root(label: text) -> text:
+    val root = sosix_cwd() + "/build/test_tmp/overlay-select-{label}-{rt_getpid()}-{rt_time_now_unix_micros()}/snapshots/rev1"
+    expect(rt_dir_create(root, true)).to_equal(true)
+    root
+
+fn write(root: text, relative: text, content: text) -> text:
+    val path = root + "/" + relative
+    expect(rt_dir_create(_driver_entry_import_dirname(path), true)).to_equal(true)
+    expect(rt_file_write_text(path, content)).to_equal(true)
+    path
+
+fn names(rows: [SourceFile]) -> text:
+    var out: [text] = []
+    for row in rows: out.push(row.module_name)
+    out.join(",")
+
+fn selected(path: text, roots: [text]) -> DriverOverlaySelectionV1:
+    val result = driver_overlay_select_rows_v1(_driver_collect_explicit_compiler_source(path), roots)
+    expect(result.is_ok()).to_equal(true)
+    result.unwrap()
+
+val OV = "src/compositions/zzov/zzpkg/deep/sel.spl"
+val OTHER = "src/compositions/zzother/zzpkg/deep/sel.spl"
+
+describe "composition overlay selection by ordered source roots":
+    it "names the selected overlay M and leaves the other one alone":
+        val root = fresh_root("two")
+        val ov = write(root, OV, "pub fn a() -> i64: 1\n")
+        val other = write(root, OTHER, "pub fn a() -> i64: 2\n")
+        write(root, "src/zzpkg/deep/sel.spl", "pub fn a() -> i64: 3\n")
+        val roots = [root + "/src/compositions/zzov", root + "/src/zzapp"]
+        val win = selected(ov, roots)
+        expect(names(win.rows)).to_equal("zzpkg.deep.sel,compositions.zzov.zzpkg.deep.sel")
+        expect(win.rows[0].path).to_equal(ov)
+        expect(win.rows[0].content).to_equal(win.rows[1].content)
+        expect(names(selected(other, roots).rows)).to_equal("compositions.zzother.zzpkg.deep.sel")
+        expect(win.note).to_equal("")
+
+    it "lets the first of two offering roots win and names both once":
+        val root = fresh_root("order")
+        val ov = write(root, OV, "pub fn a() -> i64: 1\n")
+        val other = write(root, OTHER, "pub fn a() -> i64: 2\n")
+        val a = root + "/src/compositions/zzov"
+        val b = root + "/src/compositions/zzother"
+        val first = selected(ov, [a, b])
+        expect(names(first.rows)).to_start_with("zzpkg.deep.sel,")
+        expect(first.note).to_contain(ov)
+        expect(first.note).to_contain(other)
+        val loser = selected(other, [a, b])
+        expect(names(loser.rows)).to_equal("compositions.zzother.zzpkg.deep.sel")
+        expect(loser.note).to_equal("")
+        expect(names(selected(other, [b, a]).rows)).to_start_with("zzpkg.deep.sel,")
+
+    it "names no overlay M when no source root selects it":
+        val root = fresh_root("none")
+        val ov = write(root, OV, "pub fn a() -> i64: 1\n")
+        expect(names(selected(ov, []).rows)).to_equal("compositions.zzov.zzpkg.deep.sel")
+        expect(names(selected(ov, [ov]).rows)).to_equal("compositions.zzov.zzpkg.deep.sel")
+        val plain = write(root, "src/zzpkg/deep/sel.spl", "pub fn a() -> i64: 3\n")
+        expect(names(selected(plain, [root + "/src/compositions/zzov"]).rows)).to_equal("zzpkg.deep.sel")
+
+    it "rejects one overlay root offered twice with different content":
+        val root = fresh_root("dup")
+        val ov = write(root, OV, "pub fn a() -> i64: 1\n")
+        write(root + "/again", OV, "pub fn a() -> i64: 9\n")
+        val refused = driver_overlay_select_rows_v1(_driver_collect_explicit_compiler_source(ov),
+            [root + "/src/compositions/zzov", root + "/again/src/compositions/zzov"])
+        expect(refused.is_err()).to_equal(true)
+        expect(refused.unwrap_err()).to_contain("zzpkg.deep.sel")
+
+    it "rejects two numbered directories of one root that both offer M":
+        val root = fresh_root("numbered")
+        val ov = write(root, "src/compositions/zzov/10.zzpkg/deep/sel.spl", "pub fn a() -> i64: 1\n")
+        write(root, "src/compositions/zzov/20.zzpkg/deep/sel.spl", "pub fn a() -> i64: 2\n")
+        val refused = driver_overlay_select_rows_v1(
+            _driver_collect_explicit_compiler_source(ov), [root + "/src/compositions/zzov"])
+        expect(refused.is_err()).to_equal(true)
+
+    it "gives the coordinator walk and the worker loader the same names":
+        val root = fresh_root("equal")
+        val ov = write(root, OV, "pub fn a() -> i64: 1\n")
+        val roots = [root + "/src/compositions/zzov", root + "/src"]
+        val coordinator = driver_overlay_select_rows_v1(driver_closure_original_sources_v2(ov), roots)
+        expect(coordinator.is_ok()).to_equal(true)
+        expect(names(coordinator.unwrap().rows)).to_equal(names(selected(ov, roots).rows))
+
+    it "stamps declarations of the selected overlay with M and all others with their path":
+        val path = "/x/build/scv/snapshots/rev1/" + OV
+        expect(driver_module_owner_filename_v1("zzpkg.deep.sel", path)).to_equal("zzpkg.deep.sel")
+        expect(driver_module_owner_filename_v1("compositions.zzov.zzpkg.deep.sel", path)).to_equal(path)
+        expect(driver_module_owner_filename_v1("zzpkg.deep.sel", "/x/src/zzpkg/deep/sel.spl")).to_equal("/x/src/zzpkg/deep/sel.spl")

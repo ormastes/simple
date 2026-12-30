@@ -1,25 +1,38 @@
 # Drawing selection — read-only and mutable selection state.
 #
-# DrawingSelection is an immutable snapshot of selected pixel coordinates.
+# DrawingSelection is an immutable snapshot of the selected region. Paint edits
+# read it through `coverage_at`.
 # MutableSelection is its mutable companion used during interactive editing.
 # Both are consumed by tool_app.spl in the drawing subsystem.
 
+use std.common.drawing.paint_edit.{PaintError}
 use std.common.drawing.vector.{SkPoint, SkRect}
 
 # ============================================================================
 # Immutable selection snapshot
 # ============================================================================
 
+# @allow(primitive_api) reason: coverage bytes and canvas sizes are the buffer format itself
+struct SelectionMask:
+    """Row-major coverage 0..255 of a selection of any shape."""
+    width: i32
+    height: i32
+    coverage: [i64]
+
 struct DrawingSelection:
     """Read-only snapshot of the current selection.
 
-    `points` holds each selected pixel (or control point) as SkPoint.
-    `bounds` is the axis-aligned bounding rect of all selected points.
-    An empty selection has `points = []` and `bounds = SkRect.zero()`.
+    `points` holds the pixels (or control points) the selection was built from.
+    `bounds` is their axis-aligned bounding rect.
+    With a `mask` the mask alone decides what is selected; `points` is empty
+    and `bounds` is the whole mask. Without one the region is `bounds`.
+    `is_empty` means that there is no selection, so edits reach every pixel.
+    A zero mask or a zero-area rectangle is a selection that protects all.
     """
     points: [SkPoint]
     bounds: SkRect
     is_empty: bool
+    mask: SelectionMask? = None
 
 impl DrawingSelection:
     static fn empty() -> DrawingSelection:
@@ -52,11 +65,52 @@ impl DrawingSelection:
         val br = SkPoint.from_xy(rect.right, rect.bottom)
         DrawingSelection(points: [tl, tr, bl, br], bounds: rect, is_empty: false)
 
+    static fn from_mask(width: i32, height: i32, coverage: [i64]) -> Result<DrawingSelection, PaintError>:
+        """Build a selection of any shape from one 0..255 value per pixel."""
+        if width <= 0 or height <= 0 or coverage.len() != width.to_i64() * height.to_i64():
+            return Err(PaintError.InvalidValue("selection mask"))
+        for value in coverage:
+            if value < 0 or value > 255:
+                return Err(PaintError.InvalidValue("selection mask"))
+        Ok(DrawingSelection(
+            points: [], bounds: SkRect.from_ltrb(0.0, 0.0, width.to_f64(), height.to_f64()), is_empty: false,
+            mask: Some(SelectionMask(width: width, height: height, coverage: coverage))
+        ))
+
+    fn coverage_at(self, x: i32, y: i32) -> i64:
+        """How much of pixel (x, y) an edit may change, 0..255."""
+        if self.is_empty:
+            return 255
+        match self.mask:
+            case Some(mask):
+                if x < 0 or x >= mask.width or y < 0 or y >= mask.height:
+                    return 0
+                val idx = y.to_i64() * mask.width.to_i64() + x.to_i64()
+                if idx < 0 or idx >= mask.coverage.len():
+                    return 0
+                mask.coverage[idx]
+            case None:
+                val area = _overlap(self.bounds.left, self.bounds.right, x) * _overlap(self.bounds.top, self.bounds.bottom, y)
+                (area * 255.0 + 0.5).to_i64()
+
     fn contains_point(self, p: SkPoint) -> bool:
-        self.bounds.contains_point(p)
+        """True if the point lies in the selected region. No selection contains no point."""
+        if not self.bounds.contains_point(p.x, p.y):
+            return false
+        match self.mask:
+            # Inside the bounds, so both coordinates are non-negative.
+            case Some(_): self.coverage_at(p.x.to_i32(), p.y.to_i32()) > 0
+            case None: true
 
     fn point_count(self) -> i64:
         self.points.len()
+
+fn _overlap(low: f64, high: f64, pixel: i32) -> f64:
+    """Length of the pixel's unit interval that lies within low..high."""
+    val start = pixel.to_f64()
+    val from = if low > start: low else: start
+    val to = if high < start + 1.0: high else: start + 1.0
+    if to > from: to - from else: 0.0
 
 # ============================================================================
 # Mutable selection builder
@@ -72,14 +126,17 @@ impl MutableSelection:
 
     fn add_point(self, p: SkPoint) -> MutableSelection:
         """Append a point to the selection."""
-        MutableSelection(points: self.points.push(p))
+        MutableSelection(points: self.points + [p])
 
     fn add_rect(self, rect: SkRect) -> MutableSelection:
-        """Add the four corner points of a rectangle."""
+        """Add the four corner pixels of a rectangle, at least one pixel each way."""
+        # A point stands for a whole pixel, so the last one starts 1 before the edge.
+        val last_x = if rect.right - 1.0 > rect.left: rect.right - 1.0 else: rect.left
+        val last_y = if rect.bottom - 1.0 > rect.top: rect.bottom - 1.0 else: rect.top
         val tl = SkPoint.from_xy(rect.left, rect.top)
-        val tr = SkPoint.from_xy(rect.right, rect.top)
-        val bl = SkPoint.from_xy(rect.left, rect.bottom)
-        val br = SkPoint.from_xy(rect.right, rect.bottom)
+        val tr = SkPoint.from_xy(last_x, rect.top)
+        val bl = SkPoint.from_xy(rect.left, last_y)
+        val br = SkPoint.from_xy(last_x, last_y)
         var s = self.add_point(tl)
         s = s.add_point(tr)
         s = s.add_point(bl)
@@ -90,7 +147,7 @@ impl MutableSelection:
         var kept: [SkPoint] = []
         for pt in self.points:
             if not pt.equals(p):
-                kept = kept.push(pt)
+                kept.push(pt)
         MutableSelection(points: kept)
 
     fn clear(self) -> MutableSelection:

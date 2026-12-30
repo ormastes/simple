@@ -1,0 +1,81 @@
+use std.common.media.core.{CodecError}
+
+# Index in an 8x8 raster for each successive progressive AC scan position.
+val PROGRESSIVE_RASTER: [i64] = [
+    0, 1, 8, 9, 2, 3, 10, 11, 16, 17, 24, 25, 18, 19, 26, 27,
+    4, 5, 12, 20, 13, 6, 7, 14, 21, 28, 29, 22, 15, 23, 30, 31,
+    32, 33, 40, 48, 41, 34, 35, 42, 49, 56, 57, 50, 43, 36, 37, 44,
+    51, 58, 59, 52, 45, 38, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+
+# Fixed-point cosine basis at pi/16 intervals, with the DC normalization
+# handled separately. The 10-bit transform rounds once per dimension.
+val IDCT_WEIGHTS: [i64] = [0, 22725, 21407, 19265, 16384, 12873, 8867, 4520, 0]
+
+fn _basis(position: i64, frequency: i64) -> i64:
+    if frequency == 0:
+        return 16384
+    var phase = ((2 * position + 1) * frequency) % 32
+    if phase > 16:
+        phase = 32 - phase
+    if phase > 8:
+        return -IDCT_WEIGHTS[16 - phase]
+    IDCT_WEIGHTS[phase]
+
+fn _zero_block() -> [i64]:
+    var result: [i64] = []
+    while result.len() < 64:
+        result.push(0)
+    result
+
+# The entropy decoder supplies scan-order coefficients. Matrix entries are
+# natural-frequency raster order, as transmitted in the ProRes frame header.
+@allow(primitive_api) # Coefficients, quantization bytes, and reconstructed 10-bit pixel codes.
+pub fn prores_reconstruct_progressive_10bit_block(scan_coefficients: [i64], matrix_raster: [u8], expanded_qscale: i64) -> Result<[i64], CodecError>:
+    if scan_coefficients.len() != 64 or matrix_raster.len() != 64:
+        return Err(CodecError.InvalidHeader("ProRes block or matrix length"))
+    if expanded_qscale < 1 or expanded_qscale > 512 or (expanded_qscale > 128 and expanded_qscale % 4 != 0):
+        return Err(CodecError.InvalidHeader("ProRes expanded qscale"))
+    var weighted = _zero_block()
+    for i in 0..64:
+        val index = PROGRESSIVE_RASTER[i]
+        val coefficient = scan_coefficients[i]
+        val weight = matrix_raster[index] as i64
+        if weight == 0:
+            return Err(CodecError.InvalidHeader("ProRes zero matrix weight"))
+        if coefficient < -32768 or coefficient > 32767:
+            return Err(CodecError.UnsupportedProfile("ProRes coefficient width"))
+        val value = coefficient * weight * expanded_qscale
+        if value < -32768 or value > 32767:
+            return Err(CodecError.UnsupportedProfile("ProRes dequantized coefficient width"))
+        weighted[index] = value
+    var rows = _zero_block()
+    for y in 0..8:
+        for x in 0..8:
+            var sum: i64 = 16384
+            for k in 0..8:
+                sum = sum + weighted[y * 8 + k] * _basis(x, k)
+            val row = sum >> 15
+            if row < -32768 or row > 32767:
+                return Err(CodecError.UnsupportedProfile("ProRes IDCT row width"))
+            if y == 0 and row > 24575:
+                return Err(CodecError.UnsupportedProfile("ProRes level-shifted row width"))
+            rows[y * 8 + x] = row
+    var pixels = _zero_block()
+    for y in 0..8:
+        for x in 0..8:
+            var sum: i64 = 131072
+            for k in 0..8:
+                sum = sum + rows[k * 8 + x] * _basis(y, k)
+            # Moving the 10-bit level shift outside the column dot product
+            # is exact only inside the reference accumulator's signed range.
+            val biased = sum + 134217728
+            if biased < -2147483648 or biased > 2147483647:
+                return Err(CodecError.UnsupportedProfile("ProRes IDCT column width"))
+            var sample = biased >> 18
+            if sample < 4:
+                sample = 4
+            if sample > 1019:
+                sample = 1019
+            pixels[y * 8 + x] = sample
+    Ok(pixels)

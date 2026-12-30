@@ -1,0 +1,30 @@
+# Prevention spec for wlink_not_found_text_too_wide_2026-12-23:
+# ensures remote_baremetal_runtime_spec.spl does not match bare "not found" in
+# wlink_error, and proves unrelated "not found" errors fail instead of skipping.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+fn classify_wlink_error(output: text) -> text:
+    if output.contains("Access denied") or output.contains("LIBUSB_ERROR_ACCESS") or output.contains("Permission denied"):
+        return "error: wlink usb permission denied"
+    if output.contains("WCH-Link not found") or output.contains("Probe not found") or output.contains("probe not found") or output.contains("No such device"):
+        return "skip: wlink device not connected"
+    "error: {output}"
+
+describe "wlink_error guard prevention":
+    it "does not use bare not-found matching in remote_baremetal_runtime_spec.spl":
+        val src = file_read("test/03_system/feature/app/remote_baremetal/remote_baremetal_runtime_spec.spl")
+        val idx = src.index_of("fn wlink_error(") ?? -1
+        expect(idx).to_be_greater_than(0)
+        val fn_body = src[idx:idx + 420]
+        expect(fn_body).to_contain("WCH-Link not found")
+        expect(fn_body.contains("output.contains(\"not found\")")).to_equal(false)
+
+    it "fails instead of skipping on unrelated not-found diagnostics":
+        expect(classify_wlink_error("Error: WCH-Link not found, please check your connection")).to_equal("skip: wlink device not connected")
+        expect(classify_wlink_error("Error: No such device (it may have been disconnected)")).to_equal("skip: wlink device not connected")
+        expect(classify_wlink_error("Error: Access denied (insufficient permissions)")).to_equal("error: wlink usb permission denied")
+        expect(classify_wlink_error("Error: chip CH32V307 not found")).to_equal("error: Error: chip CH32V307 not found")
+        expect(classify_wlink_error("Error: firmware.elf: file not found")).to_equal("error: Error: firmware.elf: file not found")
+        expect(classify_wlink_error("sh: wlink: command not found")).to_equal("error: sh: wlink: command not found")

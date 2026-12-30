@@ -57,10 +57,15 @@ pub mod heap;
 #[cfg(feature = "monoio-direct")]
 pub mod monoio_future;
 pub mod net;
+mod tls_engine;
 mod numeric_kernels;
 mod objects;
 mod rc_graph;
-pub use rc_graph::{rt_heap_graph_bytes, rt_rc_count, rt_rc_release, rt_rc_retain, rt_rc_retain_value, rt_rc_release_value, rt_rc_share_fresh_value, rt_rc_share};
+pub use rc_graph::{
+    rt_heap_graph_bytes, rt_num_box_rc_release, rt_num_box_rc_retain, rt_num_box_rc_share_fresh,
+    rt_rc_count, rt_rc_release, rt_rc_release_value, rt_rc_retain, rt_rc_retain_value, rt_rc_share,
+    rt_rc_share_fresh_value,
+};
 mod ownership;
 pub mod pbkdf2_native;
 mod process;
@@ -72,6 +77,7 @@ pub mod serial;
 pub mod ratatui_tui;
 pub mod screenshot_sffi;
 pub mod engine2d_simd_ops;
+pub mod mlkem_simd_ops;
 pub mod simd;
 pub mod simd_aes_ops;
 pub mod simd_byte_ops;
@@ -109,8 +115,10 @@ pub use objects::jit_literal_index_reader;
 pub use objects::{RuntimeClosure, RuntimeEnum, RuntimeObject, RuntimeShared, RuntimeUnique, RuntimeWeak};
 pub use objects::{CLOSURE_FACTS_ARITY_MASK, CLOSURE_FACTS_ARITY_SHIFT, CLOSURE_FACTS_FRESH_RESULT_BIT};
 pub use value_struct_layout::{
-    lookup_value_struct, register_value_struct_layout, unregister_value_struct_layout, ValueStructFieldKind,
-    ValueStructFieldLayout, ValueStructLayout,
+    alloc_typed_struct_raw, lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64,
+    register_value_struct_layout, rt_struct_type_id_of, unregister_value_struct_layout,
+    write_struct_i64, write_struct_u32, write_struct_u64, ValueStructFieldKind, ValueStructFieldLayout,
+    ValueStructLayout,
 };
 
 // Re-export SFFI object types
@@ -141,8 +149,8 @@ pub use channels::RuntimeChannel;
 
 // Re-export collection SFFI functions
 pub use collections::{
-    rt_array_clear, rt_array_data_ptr, rt_array_data_ptr_text, rt_array_extend_i64, rt_array_fill_span, rt_array_free,
-    rt_array_free_deep,
+    rt_array_clear, rt_array_copy, rt_array_data_ptr, rt_array_data_ptr_text, rt_array_extend_i64, rt_array_fill_span, rt_array_free,
+    rt_array_free_deep, rt_array_free_deep_numbers,
     rt_array_first, rt_array_get, rt_array_get_i64_raw, rt_array_get_text, rt_array_header_ptr, rt_array_len,
     rt_array_len_safe, rt_arm_array_get_byte_u32, rt_arm_array_len_u32, rt_array_new, rt_array_new_with_cap_u64, rt_array_pop, rt_array_push, rt_array_push_i64_raw,
     rt_array_reserve, rt_array_set, rt_array_set_len_known, rt_array_set_len_known_text, rt_array_set_text,
@@ -151,9 +159,9 @@ pub use collections::{
     rt_transient_heap_promote, rt_transient_heap_promote_share_begin, rt_transient_heap_promote_share_end,
     rt_session_alloc_begin, rt_session_alloc_end, rt_session_heap_begin, rt_session_heap_end, rt_session_heap_id,
     rt_transient_heap_adopt, session_adopt_visits_debug, session_heap_owns,
-    transient_heap_scope_paused, rt_byte_array_new, rt_byte_array_new_len, rt_bytes_u32_le_at, rt_bytes_u64_le_at,
-    rt_bytes_u8_at, rt_bytes_u8_set, rt_collection_set, rt_contains, rt_cstring_to_text, rt_hash_text, rt_for_iterable, rt_index_get, rt_get,
-    rt_index_set, rt_len, rt_range, rt_range_inclusive, rt_slice, rt_slice_text_bytes, rt_string_slice_fresh, rt_string_char_at, rt_interp_cstr, rt_string_bytes,
+    transient_heap_scope_paused, rt_byte_array_new, rt_byte_array_new_len, rt_byte_array_from_hex, rt_array_from_hex_bytes, rt_bytes_u32_le_at, rt_bytes_u64_le_at,
+    rt_array_u8_index_checked, rt_bytes_u8_at, rt_bytes_u8_set, rt_collection_set, rt_contains, rt_cstring_to_text, rt_hash_text, rt_for_iterable, rt_index_get, rt_get,
+    rt_index_set, rt_len, rt_range, rt_range_inclusive, rt_slice, rt_slice_text_bytes, rt_string_slice_fresh, rt_string_char_at, rt_string_index_char, rt_interp_cstr, rt_string_bytes,
     rt_string_chars, rt_string_lines, rt_string_byte_at, rt_string_char_code_at, rt_string_concat, rt_string_contains,
     rt_string_data, rt_string_ends_with, rt_string_eq, rt_string_find, rt_string_free, rt_string_release_fresh, rt_string_unscoped, rt_object_unscoped, rt_object_release_ok, rt_string_capitalize,
     rt_string_char_count, rt_string_to_digit, rt_string_chomp, rt_string_index_of, rt_string_is_alnum, rt_string_is_alpha,
@@ -174,11 +182,13 @@ pub use collections::{
     rt_typed_words_u64_store_known_data_at, rt_typed_words_u64_unchecked, rt_typed_words_i64_at,
     rt_typed_words_i64_push, rt_typed_words_i64_set, rt_typed_words_byte_write_trap, rt_trap_index_oob, rt_trap_div_zero,
     rt_trap_negative_exponent,
-    rt_float_array_extend, rt_float_array_numeric_input,
+    rt_array_concat_checked, rt_float_array_extend, rt_float_array_numeric_input,
     rt_array_new_with_cap_f64, rt_typed_f64_at, rt_typed_f64_push, rt_typed_f64_set, rt_typed_f64_store_type_trap,
 };
 pub use collections::note_user_threads_started;
-pub use collections::{sandbox_heap_free, sandbox_heap_new, sandbox_heap_swap, SandboxHeap};
+pub use collections::{
+    sandbox_heap_free, sandbox_heap_new, sandbox_heap_swap, sandbox_string_set_shared, SandboxHeap,
+};
 pub(crate) use collections::{byte_array_bytes, byte_array_write, rt_array_new_uninit, word_array_le_bytes};
 pub use collections::{
     rt_any_add, rt_tagged_add, rt_array_all, rt_array_any, rt_array_each, rt_array_filter, rt_array_find, rt_array_map,
@@ -263,6 +273,10 @@ pub use hpcollections::{
     rt_btreeset_union,
 };
 
+// Object lifetime for isolated threads (executor.rs)
+pub(crate) use collections::{adopt_joined_orphans, free_transient_heap};
+pub(crate) use objects::{heap_pin, heap_unpin};
+
 // Re-export object SFFI functions
 pub use objects::{
     declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_borrows_text, rt_closure_new_text_borrow, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release, rt_closure_release_fresh, rt_closure_unscoped,
@@ -281,7 +295,7 @@ pub use objects::{
     rt_box_flat_bool_option_for_any,
     rt_box_flat_f64_option_for_any,
     rt_box_tagged_option_for_any,
-    rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_value, rt_expect_or_trap, rt_heap_ref_wellformed,
+    rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_value, rt_unwrap_or_else, rt_expect_or_trap, rt_heap_ref_wellformed,
 };
 
 // Re-export unique pointer SFFI functions
@@ -371,11 +385,14 @@ pub use sffi::{
     rt_alloc, rt_free, rt_function_not_found, rt_interp_call, rt_interp_eval, rt_memcpy, rt_memset,
     rt_method_not_found, rt_ptr_read_i64, rt_ptr_read_u8, rt_ptr_to_value, rt_ptr_write_bytes_raw_shim,
     rt_ptr_write_i32, rt_ptr_write_i64, rt_ptr_write_u8, rt_value_as_bool, rt_value_as_float, rt_value_as_int,
-    rt_value_as_u64, rt_value_u64, rt_value_bool, rt_value_compare, rt_value_eq, rt_value_float, rt_value_int,
+    rt_value_as_int_wide,
+    rt_value_as_u64, rt_value_u64, rt_value_u64_compact, rt_value_is_u64,
+    rt_value_unit, rt_value_is_unit, rt_unit_type_id, rt_unit_inner,
+    rt_value_bool, rt_value_compare, rt_value_eq, rt_value_float, rt_value_int,
     rt_value_is_array, rt_value_is_bool, rt_value_is_float, rt_value_is_heap, rt_value_is_int, rt_value_is_nil,
     rt_value_nil, rt_value_not_callable, rt_value_to_ptr, rt_value_truthy, rt_value_unbox_int,
 };
-pub use objects::rt_enum_register_raw_f64_payload;
+pub use objects::{enum_payload_is_raw_f64, rt_enum_register_raw_f64_payload, RT_ENUM_FLAG_RAW_F64_PAYLOAD};
 
 // Re-export interpreter bridge handler setters (for compiler crate)
 pub use sffi::{set_interp_call_handler, set_interp_eval_handler, InterpCallFn, InterpEvalFn};
@@ -423,7 +440,7 @@ pub use sffi::{
     rt_condition_probe, rt_decision_probe, rt_env_all, rt_env_cwd, rt_env_exists, rt_env_get, rt_env_get_i64, rt_env_get_raw,
     rt_package_host_evidence,
     rt_env_home, rt_env_remove, rt_env_set, rt_env_temp, rt_env_vars, rt_exit, rt_get_env, rt_lexer_source_set,
-    rt_lexer_source_slice, rt_path_probe, rt_platform_name, rt_process_execute, rt_process_is_running, rt_process_kill,
+    rt_lexer_source_slice, rt_path_probe, rt_platform_name, rt_get_host_target_code, rt_process_execute, rt_process_is_running, rt_process_kill,
     rt_process_run, rt_process_run_bounded, rt_process_run_bounded_bytes, rt_process_run_inherit, rt_process_run_timeout, rt_process_spawn,
     rt_process_spawn_async, rt_process_spawn_async_value, rt_process_spawn_guarded, rt_process_spawn_inherit, rt_process_wait, rt_set_env,
     rt_term_enable_ansi, rt_term_get_size,
@@ -558,6 +575,7 @@ pub use sffi::{
     rt_path_join,
     rt_path_normalize,
     normalize_lexical_path,
+    path_component,
 };
 
 // Re-export hash, TLS 1.3 HKDF/X25519, and Ed25519 seed-signing SFFI functions
@@ -574,6 +592,10 @@ pub use sffi::{
     rt_xxhash_write,
 };
 pub use engine2d_simd_ops::{rt_simd_copy_row_u32, rt_simd_fill_row_u32};
+pub use mlkem_simd_ops::{
+    rt_mlkem_ntt_simd_backend, rt_mlkem_ntt_simd_batch, rt_mlkem_ntt_simd_hits,
+    rt_mlkem_ntt_simd_observed_rvv_vlen_bits, rt_mlkem_ntt_simd_reset,
+};
 
 // Re-export atomic operations SFFI functions
 pub use sffi::{
@@ -950,6 +972,9 @@ pub use net::{
     rt_browser_http_job_take_error,
     rt_browser_http_job_take_response,
     rt_dns_lookup,
+    rt_dns_lookup_cancel,
+    rt_dns_lookup_poll,
+    rt_dns_lookup_start,
     rt_dns_lookup_timeout_ms,
     rt_io_tcp_accept,
     rt_io_tcp_accept_timeout,
@@ -957,6 +982,8 @@ pub use net::{
     rt_io_tcp_bind_fd,
     rt_io_tcp_close,
     rt_io_tcp_connect,
+    rt_io_tcp_connect_poll,
+    rt_io_tcp_connect_start,
     rt_io_tcp_connect_timeout,
     rt_io_tcp_drain_line,
     rt_io_tcp_flush,
@@ -1018,6 +1045,13 @@ pub use net::{
     rt_io_udp_set_read_timeout,
     // Error types
     NetError,
+};
+
+pub use tls_engine::{
+    rt_tls_engine_config_server, rt_tls_engine_config_client, rt_tls_engine_config_free,
+    rt_tls_engine_new, rt_tls_engine_free, rt_tls_engine_feed,
+    rt_tls_engine_take, rt_tls_engine_read, rt_tls_engine_write,
+    rt_tls_engine_finish, rt_tls_engine_number, rt_tls_engine_name,
 };
 
 #[cfg(feature = "runtime-tls")]

@@ -174,7 +174,7 @@ This is the implementation behind the `mail` skill. All but `smtp.bash` and `pop
 | `scripts/bootstrap/tests/phase-ladder-hello-windows-test.py` | 73 | deleted 2026-11-26: no live reference (docs-only or none); never run by CI |
 | `scripts/bootstrap/tests/phase-ladder-prior-failure-test.py` | 39 | recent, owner active (touched since 2026-11-23); left in place |
 | `scripts/bootstrap/tests/phase-ladder-resume-test.py` | 262 | deleted 2026-11-26: no live reference (docs-only or none); never run by CI |
-| `scripts/bootstrap/tests/phase-ladder-strict-seed-test.py` | 365 | recent, owner active (touched since 2026-11-23); left in place |
+| `scripts/bootstrap/tests/phase-ladder-strict-seed-test.py` | 410 | left in place; baseline line refreshed 2026-12-24 for `2fc34648297`; fails on release, see `phase_ladder_strict_seed_test_pins_old_workflow_2026-12-24` |
 | `scripts/bootstrap/tests/phase-ladder-windows-runtime-test.py` | 38 | recent, owner active (touched since 2026-11-23); left in place |
 | `scripts/bootstrap/tests/product-first-case-test.py` | 59 | deleted 2026-11-26: no live reference (docs-only or none); never run by CI |
 | `scripts/bootstrap/tests/product-generated-snapshot-test.py` | 152 | deleted 2026-11-26: no live reference (docs-only or none); never run by CI |

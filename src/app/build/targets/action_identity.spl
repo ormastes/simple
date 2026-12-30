@@ -10,14 +10,17 @@ use app.build.targets.artifact_receipt.{
 }
 use std.common.crypto.sha256.{sha256_text}
 use app.build.targets.native_tool_path.{native_tool_path_valid_v1, native_tool_absolute_path_v1}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_hash_sha256, file_atomic_write}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_async_mut.io.file_ops.{file_exists, file_read, file_hash_sha256, file_atomic_write}
+use std.nogc_async_mut.io.dir_ops.{dir_create_all}
 use compiler.common.cache.darwin_runtime_provider_manifest.{
     darwin_runtime_artifact_error_v1,
     darwin_runtime_provider_manifest_content_identity_v1
 }
-use std.nogc_sync_mut.io_runtime.{file_read_bytes}
+use std.nogc_async_mut.io_runtime.{file_read_bytes}
 use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
+use compiler.backend.linker.darwin_deployment_target.{
+    canonical_darwin_deployment_target_text_v1
+}
 
 val NATIVE_ACTION_INPUT_SCHEMA_V1 = "simple-native-action-input-v1"
 val NATIVE_ACTION_INPUT_PRODUCER_V1 = "simple-compiler-action-evidence-v1"
@@ -65,7 +68,8 @@ fn _empty_native_action_input_v1(error: text) -> NativeActionInputIdentityV1:
     )
 
 fn native_identity_value_valid_v1(value: text) -> bool:
-    value.trim().len() > 0 and not value.contains("\n") and not value.contains("\r")
+    value.trim().len() > 0 and not value.contains("\n") and
+        not value.contains("\r") and not value.contains("\x00")
 
 fn darwin_macho_slice_error_v1(path: text, architecture: text) -> text:
     val error = darwin_runtime_artifact_error_v1(path, architecture)
@@ -128,17 +132,7 @@ fn canonical_darwin_target_triple_v1(value: text) -> text:
     architecture + "-apple-darwin"
 
 fn canonical_darwin_deployment_target_v1(value: text) -> text:
-    val parts = value.trim().split(".")
-    if parts.len() == 0 or parts.len() > 3: return ""
-    var numbers: [i64] = []
-    for part in parts:
-        if part == "": return ""
-        val number = part.to_int() ?? -1
-        if number < 0: return ""
-        numbers.push(number)
-    while numbers.len() < 3:
-        numbers.push(0)
-    numbers[0].to_text() + "." + numbers[1].to_text() + "." + numbers[2].to_text()
+    canonical_darwin_deployment_target_text_v1(value)
 
 fn canonical_darwin_cpu_features_v1(value: text) -> text:
     val cpu = value.trim().lower()
@@ -336,7 +330,8 @@ fn native_action_input_error_v1(
         # (e.g. "14.0" vs "14.0.0"); compare canonical forms so equivalent
         # spellings admit, while the target-identity digest below still binds
         # the exact stored bytes.
-        if canonical_darwin_deployment_target_v1(identity.deployment_target) !=
+        if canonical_deployment == "" or
+                canonical_darwin_deployment_target_v1(identity.deployment_target) !=
                 canonical_deployment:
             return "target-identity-error: deployment-target-mismatch"
         if identity.sdk_identity != expected_sdk_identity:

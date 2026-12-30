@@ -1,0 +1,126 @@
+# Purpose and audience: executable evidence for self-hosted compiler engineers
+# that fenced prelude builtins (`exit`, `dprint`, `panic`) cannot be rebound by
+# a transitively loaded unimported module surface in pure-Simple HIR/MIR
+# lowering (Fable decision 7 for
+# prelude_builtins_rebindable_by_transitive_import_2026-08-10), while explicit
+# imports, same-module definitions (e.g. kernel cstart.spl), and ordinary user
+# functions keep working.
+
+use std.spec
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val LIB_SRC =
+    "pub fn helper() -> i64:\n    42\n" +
+    "pub fn exit(code: i64):\n    print \"SHADOW_EXIT\"\n" +
+    "pub fn dprint(msg: text):\n    print \"SHADOW_DPRINT\"\n" +
+    "pub fn panic(msg: text):\n    print \"SHADOW_PANIC\"\n" +
+    "pub fn ordinary_helper(x: i64) -> i64:\n    x + 1\n"
+
+fn lower_with_lib(consumer_src: text) -> [text]:
+    # Returns [exit_defining_module, dprint_defining_module, panic_defining_module, ordinary_defining_module, mir_summary, hard_errors]
+    val log = Logger(level: 0)
+    val lib = parse_full_frontend(LIB_SRC, "b", "b", log)
+    val app = parse_full_frontend(consumer_src, "a", "a", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["b"] = lib
+    modules["a"] = app
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, [
+            SourceFile(path: "b.spl", content: LIB_SRC, module_name: "b"),
+            SourceFile(path: "a.spl", content: consumer_src, module_name: "a")
+        ]):
+        case Ok(value): surfaces = value
+        case Err(_): assert_true(false)
+    var hl = hirlowering_for_module("a", surfaces)
+    val hir = hl.lower_module(app)
+    var hard = 0
+    for rec in hl.diagnostic_recovered:
+        if not rec:
+            hard = hard + 1
+    var ex_mod = "MISSING"
+    var dp_mod = "MISSING"
+    var pn_mod = "MISSING"
+    var ok_mod = "MISSING"
+    for (_, sym) in hir.symbols.symbols:
+        if sym.name == "exit":
+            ex_mod = sym.defining_module ?? "BUILTIN"
+        elif sym.name == "dprint":
+            dp_mod = sym.defining_module ?? "BUILTIN"
+        elif sym.name == "panic":
+            pn_mod = sym.defining_module ?? "BUILTIN"
+        elif sym.name == "ordinary_helper":
+            ok_mod = sym.defining_module ?? "BUILTIN"
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir)
+    var mir_summary = ""
+    for (_, func) in mir.functions:
+        if func.name.contains("run"):
+            for blk in func.blocks:
+                for inst in blk.instructions:
+                    mir_summary = mir_summary + "{inst.kind}\n"
+                mir_summary = mir_summary + "TERM:{blk.terminator}\n"
+    [ex_mod, dp_mod, pn_mod, ok_mod, mir_summary, "{hard}"]
+
+describe "prelude builtins transitive-import fence (self-hosted HIR/MIR)":
+    it "routes unimported exit(3) to rt_exit with Abort instead of b.exit":
+        step("given module b defining exit and module a importing only helper when a calls exit(3) then HIR keeps exit as builtin and MIR calls rt_exit")
+        val r = lower_with_lib("use b.\{helper\}\nfn run() -> i64:\n    val _ = helper()\n    exit(3)\n    0\n")
+        expect(r[5]).to_equal("0")
+        expect(r[0]).to_equal("BUILTIN")
+        expect(r[4]).to_contain("rt_exit")
+        expect(r[4]).to_contain("Abort")
+        expect(r[4].contains("b.exit")).to_equal(false)
+
+    it "refuses to bind unimported dprint from module b":
+        step("given module b defining dprint and module a importing only helper when a calls dprint then b.dprint is not bound")
+        val r = lower_with_lib("use b.\{helper\}\nfn run() -> i64:\n    dprint(\"hi\")\n    helper()\n")
+        expect(r[1]).to_equal("MISSING")
+
+    it "routes unimported panic to rt_panic instead of b.panic":
+        step("given module b defining panic and module a importing only helper when a calls panic then HIR keeps panic as builtin and MIR calls rt_panic")
+        val r = lower_with_lib("use b.\{helper\}\nfn run() -> i64:\n    panic(\"boom\")\n    0\n")
+        expect(r[5]).to_equal("0")
+        expect(r[2]).to_equal("BUILTIN")
+        expect(r[4]).to_contain("rt_panic")
+        expect(r[4].contains("b.panic")).to_equal(false)
+
+    it "keeps non-fenced transitive user functions reachable as negative control":
+        step("given module b defining ordinary_helper and module a importing only helper when a calls ordinary_helper then b.ordinary_helper still resolves")
+        val r = lower_with_lib("use b.\{helper\}\nfn run() -> i64:\n    helper() + ordinary_helper(3)\n")
+        expect(r[5]).to_equal("0")
+        expect(r[3]).to_equal("b")
+
+    it "preserves explicit import of exit":
+        step("given explicit use b.{exit} when lowered then b.exit stays bound")
+        val r = lower_with_lib("use b.\{exit\}\nfn run() -> i64:\n    exit(3)\n    0\n")
+        expect(r[5]).to_equal("0")
+        expect(r[0]).to_equal("b")
+
+    it "preserves same-module fn exit (baremetal cstart shape)":
+        step("given a module defining its own fn exit when lowered to MIR then the call does not route to rt_exit")
+        val src = "fn exit(code: i32) -> i32:\n    code\nfn run() -> i32:\n    exit(3)\n"
+        val log = Logger(level: 0)
+        val app = parse_full_frontend(src, "cstart.spl", "cstart.spl", log)
+        var hl = HirLowering.with_filename("cstart.spl")
+        val hir = hl.lower_module(app)
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        var mir_summary = ""
+        for (_, func) in mir.functions:
+            if func.name.contains("run"):
+                for blk in func.blocks:
+                    for inst in blk.instructions:
+                        mir_summary = mir_summary + "{inst.kind}\n"
+        expect(mir_summary.contains("rt_exit")).to_equal(false)
+        expect(mir_summary).to_contain("exit")

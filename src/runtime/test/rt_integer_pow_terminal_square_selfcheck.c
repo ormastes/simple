@@ -20,6 +20,8 @@ int main(void) {
     assert(__simple_pow(7, -1) == 0);
     assert(__simple_pow(7, INT64_MIN) == 0);
     assert(__simple_pow(-1, INT64_MAX) == -1);
-    puts("PASS: 14 integer power terminal-square controls");
+    assert(__simple_pow(2, 64) == 0);
+    assert(__simple_pow(3, 41) == INT64_C(-420491770248316829));
+    puts("PASS: 16 integer power terminal-square controls");
     return 0;
 }

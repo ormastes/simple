@@ -67,6 +67,7 @@ fn exec_method_with_values_and_self_checked(
     self_ctx: Option<(&str, &Arc<HashMap<String, Value>>)>,
 ) -> Result<Value, CompileError> {
     if let Some(exprs) = arg_exprs {
+        crate::interpreter::interpreter_call::reject_accessor_args(&func.name, &func.params, exprs, env, classes, enums)?;
         crate::interpreter::interpreter_call::reject_typed_literal_args_with_self(
             &func.params,
             exprs,
@@ -99,6 +100,20 @@ pub(crate) fn call_method_on_value_with_args(
     _impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     let recv_val = recv_val.deref_pointer();
+
+    if _env.nonlocal_overlay_len() != 0
+        && _args.iter().any(|val| {
+            matches!(
+                val,
+                Value::Lambda { .. }
+                    | Value::BlockClosure { .. }
+                    | Value::Function { .. }
+                    | Value::NativeFunction(_)
+            )
+        })
+    {
+        crate::interpreter::interpreter_call::publish_before_block_clone(_env);
+    }
 
     // Packed `[u8]` in chained position (e.g. `result.unwrap().len()`): answer
     // the metadata ops without widening, and give every other method the same
@@ -482,7 +497,22 @@ pub(crate) fn call_method_on_value_with_args(
         }
 
         // Array methods
-        Value::Array(arr) => match method {
+        Value::Array(arr) | Value::FrozenArray(arr) => {
+            if matches!(&recv_val, Value::FrozenArray(_))
+                && matches!(
+                    method,
+                    "push" | "append" | "pop" | "insert" | "remove" | "clear" | "reverse" | "sort"
+                )
+            {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::INVALID_OPERATION)
+                    .with_help("Cannot mutate a frozen array. Use freeze() to create immutable copies.");
+                return Err(CompileError::semantic_with_context(
+                    format!("Cannot call {}() on frozen array", method),
+                    ctx,
+                ));
+            }
+            match method {
             "push" | "append" => {
                 return Ok(crate::interpreter::interpreter_method::collections::array_push_value(
                     arr,
@@ -503,7 +533,20 @@ pub(crate) fn call_method_on_value_with_args(
                 }
                 return Ok(Value::Bool(false));
             }
+            "slice" => {
+                // Mirror interpreter_method/collections.rs so chained calls such as
+                // `w.bytes().slice(1, 4)` work in nested call context as well as
+                // on a named binding.
+                let len = arr.len() as i64;
+                let start = _args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                let end = _args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(len);
+                let start = super::normalize_index(start, len);
+                let end = super::normalize_index(end, len).max(start);
+                return Ok(Value::array(arr[start as usize..end as usize].to_vec()));
+            }
             "join" => {
+                // Decision 39: join takes text elements only; non-text elements stop
+                // with the same error as the self-hosted interpreter and native lanes.
                 let sep = _args
                     .first()
                     .and_then(|v| match v {
@@ -511,13 +554,37 @@ pub(crate) fn call_method_on_value_with_args(
                         _ => None,
                     })
                     .unwrap_or(",");
-                let joined: String = arr.iter().map(|v| v.to_display_string()).collect::<Vec<_>>().join(sep);
-                return Ok(Value::text(joined));
+                let mut joined: Vec<u8> = Vec::new();
+                for (i, v) in arr.iter().enumerate() {
+                    if i > 0 {
+                        joined.extend_from_slice(sep.as_bytes());
+                    }
+                    match v.text_bytes_view() {
+                        Some(b) => joined.extend_from_slice(b),
+                        None => return Err(CompileError::runtime("join needs text elements")),
+                    }
+                }
+                return Ok(Value::text_from_bytes(joined));
             }
             "reverse" | "reversed" => {
                 let mut rev = arr.to_vec();
                 rev.reverse();
                 return Ok(Value::array(rev));
+            }
+            "concat" => {
+                if let Some(other) = _args.first() {
+                    if let Some(other_arr) =
+                        crate::interpreter::interpreter_method::collections::generic_array_values(other)
+                    {
+                        let mut new_arr = arr.to_vec();
+                        new_arr.extend(other_arr);
+                        return Ok(Value::array(new_arr));
+                    }
+                }
+                return Err(CompileError::semantic_with_context(
+                    "concat expects an array argument",
+                    ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+                ));
             }
             "map" => {
                 match _args.first() {
@@ -546,11 +613,19 @@ pub(crate) fn call_method_on_value_with_args(
                         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                         let mut result = Vec::new();
                         for item in arr.iter() {
-                            let mut local_env = Env::clone(captured);
-                            if let Some(param) = params.first() {
-                                local_env.insert(param.clone(), item.clone());
-                            }
-                            let val = evaluate_expr(body, &mut local_env, _functions, _classes, _enums, _impl_methods)?;
+                            let mut local_env = super::lambda_body::bind_lambda_params(
+                                captured,
+                                params,
+                                std::slice::from_ref(item),
+                            );
+                            let val = super::lambda_body::eval_lambda_body(
+                                body,
+                                &mut local_env,
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             result.push(val);
                         }
                         return Ok(Value::array(result));
@@ -588,11 +663,19 @@ pub(crate) fn call_method_on_value_with_args(
                         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                         let mut result = Vec::new();
                         for item in arr.iter() {
-                            let mut local_env = Env::clone(captured);
-                            if let Some(param) = params.first() {
-                                local_env.insert(param.clone(), item.clone());
-                            }
-                            let val = evaluate_expr(body, &mut local_env, _functions, _classes, _enums, _impl_methods)?;
+                            let mut local_env = super::lambda_body::bind_lambda_params(
+                                captured,
+                                params,
+                                std::slice::from_ref(item),
+                            );
+                            let val = super::lambda_body::eval_lambda_body(
+                                body,
+                                &mut local_env,
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             if is_condition_present(body, &val) {
                                 result.push(item.clone());
                             }
@@ -634,11 +717,19 @@ pub(crate) fn call_method_on_value_with_args(
                         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                         let mut result = Vec::new();
                         for item in arr.iter() {
-                            let mut local_env = Env::clone(captured);
-                            if let Some(param) = params.first() {
-                                local_env.insert(param.clone(), item.clone());
-                            }
-                            let val = evaluate_expr(body, &mut local_env, _functions, _classes, _enums, _impl_methods)?;
+                            let mut local_env = super::lambda_body::bind_lambda_params(
+                                captured,
+                                params,
+                                std::slice::from_ref(item),
+                            );
+                            let val = super::lambda_body::eval_lambda_body(
+                                body,
+                                &mut local_env,
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             if let Value::Array(inner) = val {
                                 result.extend(inner.iter().cloned());
                             } else {
@@ -706,11 +797,19 @@ pub(crate) fn call_method_on_value_with_args(
                     }) => {
                         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                         for item in arr.iter() {
-                            let mut local_env = Env::clone(captured);
-                            if let Some(param) = params.first() {
-                                local_env.insert(param.clone(), item.clone());
-                            }
-                            let val = evaluate_expr(body, &mut local_env, _functions, _classes, _enums, _impl_methods)?;
+                            let mut local_env = super::lambda_body::bind_lambda_params(
+                                captured,
+                                params,
+                                std::slice::from_ref(item),
+                            );
+                            let val = super::lambda_body::eval_lambda_body(
+                                body,
+                                &mut local_env,
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             if is_condition_present(body, &val) {
                                 return Ok(Value::Bool(true));
                             }
@@ -748,11 +847,19 @@ pub(crate) fn call_method_on_value_with_args(
                     }) => {
                         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                         for item in arr.iter() {
-                            let mut local_env = Env::clone(captured);
-                            if let Some(param) = params.first() {
-                                local_env.insert(param.clone(), item.clone());
-                            }
-                            let val = evaluate_expr(body, &mut local_env, _functions, _classes, _enums, _impl_methods)?;
+                            let mut local_env = super::lambda_body::bind_lambda_params(
+                                captured,
+                                params,
+                                std::slice::from_ref(item),
+                            );
+                            let val = super::lambda_body::eval_lambda_body(
+                                body,
+                                &mut local_env,
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             if !is_condition_present(body, &val) {
                                 return Ok(Value::Bool(false));
                             }
@@ -791,56 +898,27 @@ pub(crate) fn call_method_on_value_with_args(
                 return Ok(Value::array(arr.to_vec()));
             }
             _ => {}
-        },
+        }},
 
-        // Int methods
-        Value::Int(n) => match method {
-            "abs" => return Ok(Value::Int(n.abs())),
-            "to_string" | "to_text" => return Ok(Value::text(n.to_string())),
-            "to_float" | "to_f64" => return Ok(Value::Float(*n as f64)),
-            "to_f32" => return Ok(Value::Float32(*n as f32)),
-            // Unsigned view; see interpreter_method/primitives.rs.
-            "to_u64" => return Ok(Value::UInt { value: *n as u64, width: 64 }),
-            // Chained `x.f().to_hex()` must reach the builtin (same format as
-            // interpreter_method/primitives.rs), not a same-named free fn.
-            "to_hex" => return Ok(Value::text(format!("{:x}", n))),
-            "to_bin" => return Ok(Value::text(format!("{:b}", n))),
-            "to_oct" => return Ok(Value::text(format!("{:o}", n))),
-            "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_u8" | "to_u16" | "to_u32" => {
-                let tname = &method[3..];
-                let nt = NumericType::from_name(tname).expect("handled above");
-                return Ok(match cast_int_to_numeric(*n, nt) {
-                    CastNumericResult::Int(v) => Value::Int(v),
-                    CastNumericResult::Float(v) => Value::Float(v),
-                });
+        // Integer methods: the same list as a direct call, so that a method
+        // is not missing here only (`(line - 1).max(0).min(n)`).
+        Value::Int(_) | Value::UInt { .. } => {
+            use crate::interpreter::interpreter_method::primitives;
+            let result = match &recv_val {
+                Value::UInt { value, width } if method != "times" => {
+                    primitives::handle_uint_method_values(*value, *width, method, _args)?
+                }
+                _ if method == "times" => {
+                    let count = recv_val.as_int()?;
+                    let func = _args.first().cloned().unwrap_or(Value::Nil);
+                    Some(primitives::int_times(count, func, _functions, _classes, _enums, _impl_methods)?)
+                }
+                _ => primitives::handle_int_method_values(recv_val.as_int()?, method, _args)?,
+            };
+            if let Some(result) = result {
+                return Ok(result);
             }
-            _ => {}
-        },
-
-        // UInt methods (regression from W5-I commit 2ec2342969 — u8/u16/u32/u64
-        // values from `[u8]` indexing, casts, or width-typed annotations now
-        // produce `Value::UInt { value, width }`. Mirror the Int arm: feed the
-        // unsigned bit-pattern through cast_int_to_numeric as i64 — same view
-        // used by `value_impl.rs::as_int` and `value_bridge.rs:288`.
-        Value::UInt { value, .. } => match method {
-            "abs" => return Ok(recv_val.clone()), // unsigned: identity
-            "to_string" | "to_text" => return Ok(Value::text(value.to_string())),
-            "to_float" | "to_f64" => return Ok(Value::Float(*value as f64)),
-            "to_f32" => return Ok(Value::Float32(*value as f32)),
-            "to_u64" => return Ok(Value::UInt { value: *value, width: 64 }),
-            "to_hex" => return Ok(Value::text(format!("{:x}", value))),
-            "to_bin" => return Ok(Value::text(format!("{:b}", value))),
-            "to_oct" => return Ok(Value::text(format!("{:o}", value))),
-            "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_u8" | "to_u16" | "to_u32" => {
-                let tname = &method[3..];
-                let nt = NumericType::from_name(tname).expect("handled above");
-                return Ok(match cast_int_to_numeric(*value as i64, nt) {
-                    CastNumericResult::Int(v) => Value::Int(v),
-                    CastNumericResult::Float(v) => Value::Float(v),
-                });
-            }
-            _ => {}
-        },
+        }
 
         // Float methods
         Value::Float(f) => match method {
@@ -1097,7 +1175,16 @@ pub(crate) fn call_method_on_value_with_args(
     // `ExpectScalarMatcher for i64` (which indexes `_expect_helper_slots[0]`)
     // does not hijack bare chained `xs.len().to_*()` calls.
     // Bug: ml_kem_postfix_to_equal_chained_call_not_found_2026-07-20.
-    if let Some(res) = crate::interpreter::eval_bdd_matcher_on_values(&recv_val, method, _args.first())? {
+    if let Some(res) = crate::interpreter::eval_bdd_matcher_on_values(
+        &recv_val,
+        method,
+        _args.first(),
+        _env,
+        _functions,
+        _classes,
+        _enums,
+        _impl_methods,
+    )? {
         return Ok(res);
     }
 
@@ -1185,9 +1272,17 @@ pub(crate) fn call_method_on_value_with_args(
     if let Some(func) = _functions
         .get(method)
         .filter(|func| crate::interpreter::interpreter_call::ufcs_receiver_accepted(func, &recv_val, _classes, _enums))
+        .filter(|func| {
+            !(matches!(
+                method,
+                "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "is_some" | "is_none"
+            ) && !func.params.iter().any(|p| p.variadic)
+                && 1 + _args.len() > func.params.len())
+        })
         .cloned()
     {
         if let (Some(rest), Some(exprs)) = (func.params.get(1..), arg_exprs) {
+            crate::interpreter::interpreter_call::reject_accessor_args(&func.name, rest, exprs, _env, _classes, _enums)?;
             crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, exprs)
                 .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
         }
@@ -1218,7 +1313,7 @@ pub(crate) fn call_method_on_value_with_args(
             "map" | "and_then" | "flat_map" => return Ok(Value::Nil),
             "unwrap_or" => return Ok(_args.first().cloned().unwrap_or(Value::Nil)),
             "is_some" | "is_present" => return Ok(Value::Bool(false)),
-            "is_none" | "is_nil" | "is_null" => return Ok(Value::Bool(true)),
+            "is_none" | "is_null" => return Ok(Value::Bool(true)),
             "ok_or" => return Ok(Value::err(_args.first().cloned().unwrap_or(Value::Nil))),
             "unwrap" => {
                 let ctx = ErrorContext::new()
@@ -1242,15 +1337,22 @@ pub(crate) fn call_method_on_value_with_args(
             }
             "or_else" | "unwrap_or_else" => {
                 if let Some(Value::Lambda {
-                    params: _,
+                    params,
                     body,
                     env: captured,
                 }) = _args.first()
                 {
                     let _closure_origin =
                         crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(captured);
-                    let mut local_env = Env::clone(captured);
-                    return evaluate_expr(body, &mut local_env, _functions, _classes, _enums, _impl_methods);
+                    let mut local_env = super::lambda_body::bind_lambda_params(captured, params, &[]);
+                    return super::lambda_body::eval_lambda_body(
+                        body,
+                        &mut local_env,
+                        _functions,
+                        _classes,
+                        _enums,
+                        _impl_methods,
+                    );
                 }
                 return Ok(Value::Nil);
             }
@@ -1326,6 +1428,21 @@ pub(crate) fn call_method_on_value_with_args(
             recv_val.type_name(),
             _classes.len()
         );
+    }
+    if method == "is_nil" {
+        let diag = crate::hir::lower::IS_NIL_BUILTIN_DIAGNOSTIC;
+        let ctx = ErrorContext::new()
+            .with_code(codes::METHOD_NOT_FOUND)
+            .with_help(diag);
+        return Err(CompileError::semantic_with_context(
+            format!(
+                "method '{}' not found on value of type {} in nested call context ({})",
+                method,
+                recv_val.type_name(),
+                diag
+            ),
+            ctx,
+        ));
     }
     let ctx = ErrorContext::new()
         .with_code(codes::METHOD_NOT_FOUND)

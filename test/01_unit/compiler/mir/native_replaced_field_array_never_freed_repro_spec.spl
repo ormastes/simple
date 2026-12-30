@@ -1,0 +1,72 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+Reproducer spec for `native_replaced_field_array_never_freed_2026-12-24`.
+
+Verifies flat RSS across 200k rounds of `h.line = words(i)` (exact fixture
+`test/fixtures/compiler/dropped_shapes/replaced_field.spl`), plus struct holder
+and RHS-reads-old-field-element (`h.line = [h.line[0] + 1, i]`) under
+glibc `M_PERTURB=165`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, cwd_process, file_read, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn parse_max_rss_kb(stderr_text: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    if not stderr_text.contains(marker):
+        return -1
+    val tail = stderr_text.split(marker)[1].split("\n")[0].trim()
+    tail.to_int() ?? -1
+
+fn run_rss_case(name: text, src: text) -> (i64, i64, text):
+    val berr = native_program_build(src, name)
+    expect(berr).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-v", exe], 60000)
+    (rc, parse_max_rss_kb(err), out.trim())
+
+val EMPTY_200K_SRC = """
+fn main() -> i64:
+    var t = 0
+    for i in 0..200000:
+        t = t + i
+    print "{t}"
+    0
+"""
+
+val RHS_READS_OLD_ELEM_SRC = """
+class Hold:
+    line: [i64]
+
+fn main() -> i64:
+    val h = Hold(line: [0, 0])
+    for i in 0..200000:
+        h.line = [h.line[0] + 1, i]
+    print "{h.line[0]} {h.line[1]}"
+    0
+"""
+
+describe "native replaced field array reclaim (repro)":
+    if host_os() == "linux":
+        it "frees replaced class field arrays in replaced_field.spl and rhs-old-element overwrites with flat RSS":
+            val (erc, erss, eout) = run_rss_case("w4p_repro_rf_empty", EMPTY_200K_SRC)
+            expect(erc).to_equal(0)
+            expect(eout).to_equal("19999900000")
+            expect(erss).to_be_greater_than(0)
+
+            val rf_src = file_read("test/fixtures/compiler/dropped_shapes/replaced_field.spl")
+            val (rrc, rrss, rout) = run_rss_case("w4p_repro_rf_class", rf_src)
+            expect(rrc).to_equal(0)
+            expect(rout).to_equal("19999900000")
+            expect(rrss - erss).to_be_less_than(8192)
+
+            val (orc, orss, oout) = run_rss_case("w4p_repro_rf_oldread", RHS_READS_OLD_ELEM_SRC)
+            expect(orc).to_equal(0)
+            expect(oout).to_equal("200000 199999")
+            expect(orss - erss).to_be_less_than(8192)
+    else:
+        it "skips Linux /usr/bin/time native RSS check on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

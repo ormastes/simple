@@ -604,6 +604,25 @@ pub extern "C" fn rt_privspawn_wait_v1(pid: i64) -> i64 {
     imp::spawn_wait(pid)
 }
 
+// Workers exist in the C runtime only: this runtime has no jail for them, and
+// without one a worker must not start.
+#[no_mangle]
+pub extern "C" fn rt_privspawn_worker_v1(_memory_bytes: i64) -> i64 {
+    err(STEP_UNSUPPORTED, 0)
+}
+#[no_mangle]
+pub extern "C" fn rt_privspawn_socket_v1(_spawn: i64) -> i64 {
+    err(STEP_UNSUPPORTED, 0)
+}
+#[no_mangle]
+pub extern "C" fn rt_privspawn_stop_v1(_pid: i64) -> i64 {
+    err(STEP_UNSUPPORTED, 0)
+}
+#[no_mangle]
+pub extern "C" fn rt_privdrop_jail_v1() -> i64 {
+    err(STEP_UNSUPPORTED, 0)
+}
+
 
 #[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 mod tests {

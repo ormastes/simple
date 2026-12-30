@@ -3,7 +3,7 @@
 - **Date:** 2026-11-14
 - **Severity:** P1 (two live `cs` sessions reached 17.7 GB and 13.0 GB RSS after 22 h,
   starved the host, and made a bootstrap Stage 2 fail its RSS cap)
-- **Status:** REOPENED 2026-12-12 for the native AOT LLVM lane (the Cranelift JIT / Rust MIR fix BF-3 of 2026-11-26 stands for the seed JIT lane only).
+- **Status:** CLOSED (2026-12-28) — native AOT LLVM RC=3 live cs_main.spl delta=80 KiB vs 2,479,532 KiB at RC=0
 - **Owner layer:** pure-Simple MIR lowering (`src/compiler/50.mir`). The JIT half was Rust seed codegen. The old claim here that LLVM `emit_drop` is a no-op is STALE for the Rust seed (`codegen/llvm/emitter.rs:2021` now emits `rt_string_free` / `rt_rc_release`) and IRRELEVANT for the deployed cs: the native `cs` is emitted by the pure-Simple compiler, whose LLVM backend treats `Drop` as a deliberate marker no-op (`70.backend/backend/_MirToLlvm/core_codegen.spl:1912`); frees there are explicit calls emitted by lowering. Not `src/app/llm_caret`.
 - **Related:** `seed_jit_array_copy_never_freed_2026-10-19.md` (same mechanism, array-copy case),
   `doc/01_research/compiler/memory_model/engine_memory_model_study_2026-11-14.md` P14
@@ -899,3 +899,89 @@ Honest boundaries (remain open):
   - `stage4-current` (Dec-16 binary) parsed, resolved, and HIR-lowered all `413/413` modules with `0` errors (`succeeded=413 failed=0`, including `rc_retain_v1.spl` and `rc_stage3_fresh_and_borrowing_text_spec.spl`), then crashed post-HIR with `-1073741819` (`0xC0000005`, `elapsed_ms=609000`).
   - Scratch `rc.76 native-build` probe refused immediately by `SCV-E-ADMISSION` (`entry and --source dirs must live under the git checkout root C:/dev/simple`, `PROBE_BUILD_RC=1`).
 - **Status:** Remains `open` pending rebuilt Stage-2/3/4 native execution of `rc_stage3_fresh_and_borrowing_text_spec.spl` and `cs_sim`/`cs_main` RSS re-measurement.
+
+### 2026-12-22: user-call array consumed by `rt_array_free` no longer double-counted (goal-cjit, Linux aarch64)
+
+- **Probe method.** A full `cs_main` native build did not finish within 30 min on this host (HIR 111/1378 modules), so leak classes were isolated with standalone micro probes built by a Stage 2 copy (s2w6, includes the 12-18 and 12-20 changes) at `SIMPLE_NATIVE_TEXT_RC=3`, each printing its own `VmHWM`. Bytes/call = (HWM at 100k - HWM at 20k) / 80k.
+- **Fixed class: `val a = user_fn(); ...; rt_array_free(a)`** (634 B/call for a 40-element `[i64]`). The callee returns the array with one Ret count, the Copy into the named holder retained it again (rc 2), and `rt_array_free` only decrements a count above 1 and refuses, so the whole array leaked. `rc_text_release_v1` (`src/compiler/50.mir/array_move/rc_retain_v1.spl`) now lets the single-use pass-through chain of a stage-3 user-call array birth that an explicit `rt_array_free` consumes adopt the callee count. It applies only at level 3 and only to non-`rt_*` callees, so it can never free more than RC=0 already does.
+  - Native evidence (hand-patched IR: that one retain removed, same objects relinked): 500k calls, `VmHWM` 68,740 kB -> 1,392 kB (20k 3,904 -> 1,376; 100k 15,904 -> 1,388).
+  - Spec: `test/01_unit/compiler/50.mir/rc_stage3_user_array_explicit_free_spec.spl`, 4/4 on the seed. Its positive case fails without the fix.
+- **Still open (micro-probe bytes/call):**
+  - **Returned accumulator `var` (not fixed).** When the old value is `rt_string_free`-d on overwrite, the final value is never made an rc root, so the caller's release is a no-op: `var r = ""; r = "{r}ab"; r` 54; `_cs_fit_impl`-shaped `cs_fit` 332; `styled` / `style_to_ansi` 260. Sharing at `Ret` is unsafe without proving that the value is not also held unrooted elsewhere.
+  - **Other classes.** `text_codepoints(line).len()` unbound leaks 152, a different class that has not been classified. `make_style` + `styled` leaks 472.
+- **Status:** stays `open`. Native execution of the compiler fix is pending a Stage 2 rebuild that includes it, followed by `cs` re-measurement.
+
+### 2026-12-22 (lane L1): `text_codepoints(line).len()` per-byte retain leak and `make_style`/`styled` struct temporary leaks fixed at stage 3
+
+- **Classified and fixed two `SIMPLE_NATIVE_TEXT_RC=3` leak classes (levels 0–2 unchanged):**
+  1. **Unbound `text_codepoints(line).len()` (152 B/call) & untyped `.len()` (`src/compiler/50.mir/array_move/rc_retain_v1.spl`):**
+     - Root cause: pure-Simple MIR lowers `s.byte_at(i)` (inside `utf8.text_codepoints`'s hot byte loop) and `s.char_code_at(i)` / `s.ord()` to `MirCallOrigin.Runtime` calls `__simple_rt_string_byte_at` and `__simple_rt_string_char_code_at` (not `rt_string_byte_at` / `rt_string_char_code_at`), and lowers unresolved/untyped `.len()` to `rt_len`. Because none of those three C symbols were recognized as read-only borrows in `rcs_escaping_values`, every `s.byte_at(i)` in `text_codepoints(line)` emitted an unbalanced `rt_rc_retain_value(s)` (pinning `line`'s `RtCoreString` + `RtCoreRcNode` forever at ~152 B/call), and `rt_len` on an unbound array temp emitted an extra `rt_rc_retain_value` (`rc` 1 -> 2, leaving `rc` 1 after exit release).
+     - Fix: added `rcs_borrowing_v3` admitting `__simple_rt_string_byte_at`, `__simple_rt_string_char_code_at`, and `rt_len` as read-only borrows at `level >= 3` (all three audited across `runtime_native.c`, Rust `collections.rs`, and `simple_core/core_string.spl`), and allowed `rt_len` in `rcs_clean_use` so local clean arrays keep their clean-slot ownership across `rt_len`.
+  2. **Cross-module & `val`-lent `make_style` + `styled` value-struct temporaries (212 B/call delta = 472 - 260, `Style` + 2 `RgbColor` blocks; `src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`):**
+     - Root cause: `compute_fresh_struct_returns_v1` and `compute_fresh_inner_fields_v1` were per-module only, so cross-module callers importing `make_style` and `styled` from `std.nogc_sync_mut.tui.style` never saw `make_style` in `fresh_struct_returns` / `fresh_inner_fields`; `release_struct_arg_temps_v1` checked `entry_copy_params` rather than `literal_lend_params` (missing cross-module `xmod_literal_lend_params` and read-only leaf borrows, and omitting `rt_rc_release_value` on RC-counted struct fields); and `compute_struct_return_releases_v1` required `bare == 0` on `val s = make_style(...)` instead of admitting confirmed lends (`bare == lends` in `literal_lend_params`, the `cs_dashboard.spl` `val header_style = make_style(...); styled(..., header_style)` pattern).
+     - Fix (strictly gated on `SIMPLE_NATIVE_TEXT_RC=3`): extended `prescan_literal_lend_closure_v1` pass 2 to record cross-module `fresh_struct_returns` + `fresh_inner_fields` (excluding duplicate or AOP/mock-poisoned links) and merged them in `compute_fresh_struct_returns_v1`; enabled `release_struct_arg_temps_v1` against `literal_lend_params` with `emit_guarded_literal_struct_free_rc3_v1` (releasing RC-counted fields + inner blocks + outer block); and allowed `val s = make_style(...)` in `compute_struct_return_releases_v1` to lend to `literal_lend_params` with lowering-time confirmation via `param_copy_lends_confirmed_v1`. Returned, aliased, `mut`, stashed, generic, and lambda-captured values remain conservatively unfreed.
+- **Verification (MIR unit specs):**
+  - `test/01_unit/compiler/50.mir/rc_stage3_codepoints_and_style_temp_free_spec.spl`: `5/5 PASS`
+  - `test/01_unit/compiler/50.mir/returned_struct_arg_temp_free_spec.spl`, `rc_stage3_user_array_explicit_free_spec.spl`, `rc_stage3_fresh_and_borrowing_text_spec.spl`, `named_literal_arg_temp_free_spec.spl`: all PASS.
+- **Status:** Remains `open` honestly: merged in PR `#19464` (`f44a9429e0d`, head `2b8911c1b6d`, Neon `APPROVE_FOR_LAND`); returned-accumulator `var` strings (`style_to_ansi` `var result`, `_cs_fit_impl`) are intentionally untouched without a full alias proof, and native `cs_main` RSS re-measurement requires a Stage-2 compiler rebuild containing these `.spl` MIR fixes.
+
+### 2026-12-22: Stage-3 returned `var` string accumulator `Ret` sharing (`SIMPLE_NATIVE_TEXT_RC=3`)
+
+- **Change (`src/compiler/50.mir/array_move/rc_retain_v1.spl`, levels 0–2 unchanged):**
+  - Added private `rcs_fresh_only_ret_strings` and `rcs_freed_after_last_def_in_block` helpers (no public API change).
+  - At `Ret(r)` (`level >= 3`), when `r` is explicitly freed on overwrite (`freed.contains(r)`), not moved/counted/arg, non-array, whose entire definition and alias closure originates only from `Const(Str/Zero)` or proven-fresh string births (`RCS_FRESH_FNS`, `rt_strcat_tagged`, `rt_string_new`, `rt_array_join_any`, `rt_char_from_code`, `rt_interp_cstr`) with zero escaping uses and no post-def free in the returning block, emit `rt_rc_share_fresh_value(r)` instead of the no-op `rt_rc_retain_value(r)`.
+- **Verification (Rust seed interpreter):**
+  - New `test/01_unit/compiler/50.mir/rc_stage3_returned_var_accum_spec.spl`: **8/8 PASS** (simple overwrite, `_cs_fit_impl`-shaped loop, multi-branch const/concat, plus param-fed, user-call-fed, `StoreGlobal`-escaping, freed-after-last-def, and `level == 2` negatives).
+  - Sibling specs: `rc_stage3_codepoints_and_style_temp_free_spec.spl` **5/5**, `rc_stage3_user_array_explicit_free_spec.spl` **4/4**, `rc_stage3_fresh_and_borrowing_text_spec.spl` **5/5**, `named_literal_arg_temp_free_spec.spl` **2/2**, `returned_struct_arg_temp_free_spec.spl` **16/16 PASS**.
+- Status stays **`open`** honestly pending a rebuilt Stage-2/3/4 binary and `cs_main` RSS re-measurement.
+
+### 2026-12-22: Stage-3 text accumulators counted from birth (`SIMPLE_NATIVE_TEXT_RC=3`, follow-up to the `Ret` sharing above)
+
+- `src/compiler/50.mir/array_move/rc_retain_v1.spl`, level 3 only: the `rt_string_free(r)` that `text_accum_release_v1` puts before a copy-back `r = tmp` is dropped and `r` is counted like any other local. Its last value is shared at birth and then returned, released at exit, or owned by the struct that holds it. The frees stay when `r` is moved out of, when another explicit free reaches `r` or an alias, and in the retain-only fallback. The `Ret` sharing above stays in place for accumulators this does not cover.
+- A user-call array written straight into its named `var` and consumed by `rt_array_free` also adopts the callee's count.
+- Review numbers, release vs. this change: 210 accumulator cases leak 275 -> 190 texts; a fuzzer over 12,000 runs leaks 8,137 -> 3,452 objects, with 0 use-after-free or double-release errors. All of it is MIR-model evidence on the Rust seed; there was **no native run**.
+- Specs: `rc_stage3_accum_and_borrow_spec.spl` 14/14 (5 fail without the change); accumulator cases added to `rc_stage3_struct_field_release_spec.spl`.
+- Status stays **`open`**: accumulator cases still leak, and native execution plus a `cs_main` RSS re-measurement need a rebuilt Stage-2 compiler.
+
+### 2026-12-23 (rel100 lane B): growth of small loops, rc.78 native
+
+Measured with rc.78 (sha256 737153014fed, linux aarch64, LLVM). The loop makes one local value per iteration and drops
+it. Peak RSS in KiB at 200,000 and 2,000,000 iterations:
+
+| Local value | default | `SIMPLE_NATIVE_TEXT_RC=3` |
+|---|---|---|
+| `[i64]` with three elements | about 23,600 and 221,000 | 1,068 and 1,228 |
+| `i64?` above 2^60, returned by a function | about 14,500 and 127,000 | 23,524 and 179,920 |
+| `f64?`, returned by a function | about 14,700 and 127,000 | 23,600 and 181,320 |
+| `[i64]?`, returned by a function | about 37,600 and 347,000 | 54,320 and 446,164 |
+
+Level 3 frees the plain array. It does not free an Option that a function returns, and with it these loops need more
+memory than without it. Options were not in the list of classes above. The seed has its own row for Options:
+`seed_array_option_local_memory_growth_2026-12-11`.
+
+### 2026-12-27 (`T2-L9`): Local struct temporaries, cross-module/multi-block tuple callees, and Safeguard `[S5]` (`SIMPLE_NATIVE_TEXT_RC=3`)
+
+Fixed strictly in `src/compiler/50.mir/array_move/rc_retain_v1.spl`:
+
+1. **Local `Aggregate(Struct)` & 1-level nested `Aggregate` temporaries (`rcs_tuple_drops`):**
+   - Drops non-escaping local `AggregateKind.Struct(_)` temporaries (disjoint from `returned_struct_free_v1`'s `Bitcast`-probed/freed bindings) and 1-level nested local `Aggregate` (`Struct` or `Tuple`) temporaries stored solely into an admitted outer local `Aggregate` (never one passed to a `Call`).
+   - Releases RC-retained slots unless a slot is projected into an uncounted local (`Optional`/`Result`/`Enum`), preventing UAF while still freeing the raw `rt_alloc` block via `rt_free`.
+2. **Cross-module & multi-block tuple callees (`rcs_normalize_fresh_tuples`, `rcs_fresh_tuple_call_arity`, `rcs_find_drop_pos`):**
+   - Normalizes `fresh_tuples` across `::` vs `.` and `-` vs `_` link spellings (`symbol_to_operand` rewrites).
+   - Recognizes `MirCallOrigin.Unknown` cross-module direct calls to verified `fresh_tuples` callees without emitting leaked escaping argument retains, and excludes erased `i64` fresh-tuple destinations from scalar `erased_word` `text_local` marking.
+   - Extends `rcs_tuple_drops` from birth-block-only `rb == bi` to CFG post-dominator placement (`"after:b:i"` and `"entry:b"`), dropping multi-block `if/else` diamond destructures once per birth.
+3. **Carbon Robustness & Perf Review Safeguard `[S5]`:**
+   - Elides `rt_rc_retain_value` on `Move(dest, src)` (ownership transfer + source zeroing in `rc_text_release_v1`; excluded from `rcr_def_holder` in `rc_retain_v1`).
+   - Elides entry `rt_rc_retain_value` (and paired exit `rt_rc_release_value`) on synchronous read-only borrowed parameters (`rcs_sync_readonly_borrowed_args`).
+   - Adds integer-argument fresh constructors (`rt_raw_i64_to_string`, `rt_raw_u64_to_string`, `rt_i64_to_hex`, `rt_array_new`, `rt_byte_array_new`, `rt_char_from_code`) to `RCS_BORROWING_FNS` and counts non-freed `moved` locals so every stage-3 retain has a paired release.
+4. **Native AOT LLVM + C-runtime RSS measurement (`linux_aarch64`, `clang-18`, `test/01_unit/compiler/50.mir/rc_stage3_struct_temp_and_xmod_tuple_spec.spl` 3/3 PASS):**
+   - Two-module native probe (`app.tuple_lib` + `app.tuple_app`, caller lowered before callee; 15,000 warmup iterations + 120,000 measured iterations = 105,000 post-warmup iterations of 2 cross-module tuple destructures including multi-block `if/else` diamond + inline `PairBox` + nested `OuterBox(inner: PairBox(...))` + branch `PairBox` temporaries):
+
+| `SIMPLE_NATIVE_TEXT_RC` | `rss_warm` (KiB) | `rss_end` (KiB) | Post-warmup `delta` (KiB) | Output (`warm` / `full`) |
+|---|---|---|---|---|
+| `3` | `2,088` | `2,152` | **`+64` KiB** (~0.6 B/iter, flat) | `226461115` / `14412091115` |
+| `0` | `13,820` | `127,204` | **`+113,384` KiB** (~1,106 B/iter, linear) | `226461115` / `14412091115` |
+
+5. **Honest remaining boundary & required runtime follow-up (`[S5]`):**
+   - Final live `cs_main.spl` dashboard loop RSS re-measurement still awaits a rebuilt qualified Stage-2 pure-Simple compiler binary containing this `rc_retain_v1.spl` change, so the bug row remains `blocked` until Stage-2 redeploy + live `cs_main` re-measurement.
+   - Required runtime follow-up before enabling default `class`/`text` RC roots broadly: move `rt_core_rc_table` off the global spinlock `rt_core_heap_lifecycle_lock` (`src/runtime/runtime_native.c:12668`) to an inline non-atomic `uint32_t` refcount header word (with `UINT32_MAX` sentinel for immortal `.rodata` string literals).

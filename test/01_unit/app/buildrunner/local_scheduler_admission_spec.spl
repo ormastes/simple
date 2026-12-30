@@ -1,0 +1,251 @@
+use std.spec.{describe, it, expect, step}
+use app.buildrunner.host_slots_v1.{build_runner_oversized_admission_check_v1}
+use app.buildrunner.local_scheduler_types_v1.{
+    ACTION_CLASS_CODEGEN, ACTION_CLASS_LINK_LTO, ACTION_CLASS_PARSE,
+    ACTION_CLASS_CACHE_ONLY, ACTION_CLASS_BOOTSTRAP_COARSE,
+    PRESSURE_NORMAL, PRESSURE_CONSTRAINED, PRESSURE_DRAIN,
+    PRESSURE_EMERGENCY, PRESSURE_RECOVERY,
+    ADMIT_GRANTED, ADMIT_QUEUED, ADMIT_STRUCTURALLY_IMPOSSIBLE,
+    ADMIT_UNKNOWN_CAPACITY_WAIT, ADMIT_LOCK_CONFLICT,
+    SchedulerCapacitySnapshotV1, SchedulerActionSpecV1, SchedulerSessionV1,
+    scheduler_config_default_v1
+}
+use app.buildrunner.local_scheduler_core_v1.{
+    local_scheduler_new_v1, scheduler_register_session_v1,
+    scheduler_update_capacity_v1, scheduler_submit_action_v1,
+    scheduler_ack_launch_v1, scheduler_heartbeat_grant_v1,
+    scheduler_complete_grant_v1, scheduler_schedule_tick_v1,
+    scheduler_active_cpu_slots_v1, scheduler_remaining_growth_kib_v1,
+    scheduler_residual_ram_kib_v1, scheduler_diagnostics_v1
+}
+use app.buildrunner.local_scheduler_probe_v1.{
+    scheduler_parse_psi_memory_v1, scheduler_parse_memory_events_v1,
+    scheduler_compute_host_reserve_kib_v1, scheduler_probe_cadence_ms_v1
+}
+
+val GIB: i64 = 1048576
+
+fn _make_cap(cpus: i64, mem_total_kib: i64, mem_avail_kib: i64,
+        reserve_kib: i64, cg_max_kib: i64, cg_headroom_kib: i64,
+        now_ms: i64) -> SchedulerCapacitySnapshotV1:
+    SchedulerCapacitySnapshotV1(
+        cpus: cpus,
+        cpu_quota_milli: -1,
+        idle_cpu_milli: cpus * 1000,
+        external_cpu_contention_milli: 0,
+        mem_total_kib: mem_total_kib,
+        mem_available_kib: mem_avail_kib,
+        host_reserve_kib: reserve_kib,
+        cgroup_readable: cg_max_kib > 0 or cg_headroom_kib >= 0,
+        cgroup_max_kib: cg_max_kib,
+        cgroup_headroom_kib: cg_headroom_kib,
+        cgroup_high_events: 0,
+        cgroup_max_events: 0,
+        cgroup_oom_events: 0,
+        cgroup_oom_kill_events: 0,
+        managed_mem_limit_kib: 0,
+        managed_mem_current_kib: 0,
+        psi_some_avg10_x100: -1,
+        psi_full_avg10_x100: -1,
+        external_peer_reserved_kib: 0,
+        domain_id: "test|host|v2",
+        enforcement_kind: "cgroup",
+        sampled_at_ms: now_ms
+    )
+
+fn _make_sess(sid: text, weight_x100: i64, threads_cap: i64 = 0) -> SchedulerSessionV1:
+    SchedulerSessionV1(
+        session_id: sid, client_pid: 100,
+        worktree_root: "/wt/" + sid, output_root: "/out/" + sid,
+        producer_id: "stage2", weight_x100: weight_x100,
+        threads_cap: threads_cap, registered_at_ms: 1000, closed: false
+    )
+
+fn _make_action(sid: text, aid: text, cls: text, min_cpu: i64, max_cpu: i64,
+        est_ram_kib: i64, dur_ms: i64, has_dur: bool, link_slots: i64,
+        priority: i64, has_est: bool, now_ms: i64,
+        parent_gid: text = "", lock_key: text = "") -> SchedulerActionSpecV1:
+    SchedulerActionSpecV1(
+        action_id: aid, session_id: sid, idempotency_key: sid + ":" + aid,
+        action_class: cls, min_cpu_slots: min_cpu, max_cpu_slots: max_cpu,
+        est_ram_kib: est_ram_kib, expected_duration_ms: dur_ms,
+        has_duration_evidence: has_dur, link_slots: link_slots,
+        priority: priority, output_lock_key: lock_key,
+        parent_grant_id: parent_gid, replayable: true, has_estimate: has_est,
+        producer_id: "p2", backend: "llvm", target: "linux-arm64",
+        profile: "rel", size_bucket: "m",
+        lower_memory_hint: "use --jobs=1", submitted_at_ms: now_ms
+    )
+
+describe "BuildRunner local scheduler core admission":
+    it "saturates >= 90% of effective CPU slots on CPU-bound work":
+        step("16 cores with ample RAM grant all 16 CPU slots across ready actions")
+        var st = local_scheduler_new_v1(scheduler_config_default_v1(), 1, "test|host|v2")
+        val up = scheduler_update_capacity_v1(st, _make_cap(16, 64 * GIB, 56 * GIB, 8 * GIB, -1, -1, 1000), 1000)
+        st = up.0
+        st = scheduler_register_session_v1(st, _make_sess("wt-a", 100), 1000)
+        for i in 0..4:
+            val r = scheduler_submit_action_v1(st, _make_action("wt-a", "c-{i}", ACTION_CLASS_CODEGEN, 1, 4, 1 * GIB, 5000, true, 0, 1, true, 1000), 1000)
+            st = r.0
+            expect(r.1.outcome).to_equal(ADMIT_GRANTED)
+            expect(r.1.cpu_slots).to_equal(4)
+        expect(scheduler_active_cpu_slots_v1(st.active_grants)).to_equal(16)
+        val diag = scheduler_diagnostics_v1(st, 1000)
+        expect(diag.available_cpu_slots).to_equal(0)
+
+    it "computes remaining-growth RAM budget for the 16-slot mixed link+compile scenario":
+        step("9 GiB free after reserve with 4 GiB remaining growth leaves 5 GiB residual")
+        var st = local_scheduler_new_v1(scheduler_config_default_v1(), 1, "test|host|v2")
+        val up = scheduler_update_capacity_v1(st, _make_cap(16, 32 * GIB, 17 * GIB, 8 * GIB, -1, -1, 1000), 1000)
+        st = up.0
+        st = scheduler_register_session_v1(st, _make_sess("s1", 100), 1000)
+        # Running 10-slot action already started: reserved 4 GiB, current 0 GiB => 4 GiB remaining growth
+        val r_run = scheduler_submit_action_v1(st, _make_action("s1", "existing", ACTION_CLASS_CODEGEN, 10, 10, 4 * GIB, 20000, true, 0, 1, true, 1000), 1000)
+        st = r_run.0
+        expect(r_run.1.outcome).to_equal(ADMIT_GRANTED)
+        st = scheduler_ack_launch_v1(st, r_run.1.grant_id, "scope-0", 1000).0
+        val res0 = scheduler_residual_ram_kib_v1(st, 1000)
+        expect(res0.0).to_equal(5 * GIB)
+        step("4 GiB 2-slot link and 1 GiB 1-slot compile both fit; extra 1 GiB compile queues")
+        val r_link = scheduler_submit_action_v1(st, _make_action("s1", "link-1", ACTION_CLASS_LINK_LTO, 2, 2, 4 * GIB, 15000, true, 1, 2, true, 1000), 1000)
+        st = r_link.0
+        expect(r_link.1.outcome).to_equal(ADMIT_GRANTED)
+        val r_c1 = scheduler_submit_action_v1(st, _make_action("s1", "comp-1", ACTION_CLASS_PARSE, 1, 1, 1 * GIB, 2000, true, 0, 1, true, 1000), 1000)
+        st = r_c1.0
+        expect(r_c1.1.outcome).to_equal(ADMIT_GRANTED)
+        val r_c2 = scheduler_submit_action_v1(st, _make_action("s1", "comp-2", ACTION_CLASS_PARSE, 1, 1, 1 * GIB, 2000, true, 0, 1, true, 1000), 1000)
+        st = r_c2.0
+        expect(r_c2.1.outcome).to_equal(ADMIT_QUEUED)
+        expect(r_c2.1.limiting_factor).to_equal("ram_host")
+
+    it "rejects oversized jobs explicitly and waits fail-closed on unknown capacity":
+        var st = local_scheduler_new_v1(scheduler_config_default_v1(), 1, "test|host|v2")
+        st = scheduler_register_session_v1(st, _make_sess("s1", 100), 1000)
+        step("Unknown capacity probe returns unknown_capacity_wait")
+        val unk = scheduler_submit_action_v1(st, _make_action("s1", "a1", ACTION_CLASS_CODEGEN, 1, 1, 2 * GIB, 5000, true, 0, 0, true, 1000), 1000)
+        expect(unk.1.outcome).to_equal(ADMIT_UNKNOWN_CAPACITY_WAIT)
+        step("Oversized job returns structurally_impossible with lower-memory hint")
+        st = scheduler_update_capacity_v1(st, _make_cap(8, 16 * GIB, 12 * GIB, 4 * GIB, 6 * GIB, 6 * GIB, 2000), 2000).0
+        val ov = scheduler_submit_action_v1(st, _make_action("s1", "huge", ACTION_CLASS_LINK_LTO, 1, 2, 8 * GIB, 20000, true, 1, 0, true, 2000), 2000)
+        expect(ov.1.outcome).to_equal(ADMIT_STRUCTURALLY_IMPOSSIBLE)
+        expect(ov.1.limiting_factor).to_equal("structural_ram")
+        expect(ov.1.lower_memory_hint).to_contain("--jobs=1")
+        val legacy_chk = build_runner_oversized_admission_check_v1(8 * GIB, 16 * GIB, 6 * GIB, 4 * GIB)
+        expect(legacy_chk.0).to_equal(false)
+
+    it "reserves capacity for an aged heavy link and only allows credible bounded backfill":
+        var cfg = scheduler_config_default_v1()
+        cfg.aging_reserve_threshold_ms = 5000
+        var st = local_scheduler_new_v1(cfg, 1, "test|host|v2")
+        st = scheduler_update_capacity_v1(st, _make_cap(8, 32 * GIB, 24 * GIB, 8 * GIB, -1, -1, 1000), 1000).0
+        st = scheduler_register_session_v1(st, _make_sess("s1", 100), 1000)
+        # Blocker uses 10 GiB for 10000ms (residual 6 GiB)
+        val b = scheduler_submit_action_v1(st, _make_action("s1", "blk", ACTION_CLASS_CODEGEN, 2, 2, 10 * GIB, 10000, true, 0, 1, true, 1000), 1000)
+        st = b.0
+        expect(b.1.outcome).to_equal(ADMIT_GRANTED)
+        # Heavy link needs 12 GiB, submitted at t=1000 -> aged at t=7000
+        val hl = scheduler_submit_action_v1(st, _make_action("s1", "aged-link", ACTION_CLASS_LINK_LTO, 2, 2, 12 * GIB, 15000, true, 1, 5, true, 1000), 1000)
+        st = hl.0
+        expect(hl.1.outcome).to_equal(ADMIT_QUEUED)
+        step("Unverified small compile is blocked by aged reservation")
+        val unv = scheduler_submit_action_v1(st, _make_action("s1", "small-nodur", ACTION_CLASS_PARSE, 1, 1, 1 * GIB, 1000, false, 0, 1, true, 7000), 7000)
+        st = unv.0
+        expect(unv.1.outcome).to_equal(ADMIT_QUEUED)
+        expect(unv.1.limiting_factor).to_equal("aged_reservation")
+        step("Short compile with credible duration <= blocker drain backfills")
+        val bf = scheduler_submit_action_v1(st, _make_action("s1", "small-bf", ACTION_CLASS_PARSE, 1, 1, 1 * GIB, 2000, true, 0, 1, true, 7000), 7000)
+        st = bf.0
+        expect(bf.1.outcome).to_equal(ADMIT_GRANTED)
+        step("Once blockers finish, aged link is admitted immediately")
+        st = scheduler_complete_grant_v1(st, 1, bf.1.grant_id, 0, "exited", 1 * GIB, 1500, 8000).0
+        val comp = scheduler_complete_grant_v1(st, 1, b.1.grant_id, 0, "exited", 9 * GIB, 7000, 8000)
+        st = comp.0
+        var link_started = false
+        for g in st.active_grants:
+            if g.action_id == "aged-link":
+                link_started = true
+        expect(link_started).to_equal(true)
+
+    it "drives 5-state pressure hysteresis, single-victim eviction, and forced-stop peak learning":
+        var cfg = scheduler_config_default_v1()
+        cfg.recovery_stable_ms = 2000
+        var st = local_scheduler_new_v1(cfg, 1, "test|host|v2")
+        st = scheduler_update_capacity_v1(st, _make_cap(8, 24 * GIB, 20 * GIB, 4 * GIB, -1, -1, 1000), 1000).0
+        st = scheduler_register_session_v1(st, _make_sess("s1", 100), 1000)
+        val g1 = scheduler_submit_action_v1(st, _make_action("s1", "low-prio", ACTION_CLASS_CODEGEN, 1, 1, 3 * GIB, 10000, true, 0, 1, true, 1000), 1000)
+        st = g1.0
+        val g2 = scheduler_submit_action_v1(st, _make_action("s1", "high-prio", ACTION_CLASS_CODEGEN, 1, 1, 2 * GIB, 10000, true, 0, 10, true, 1000), 1000)
+        st = g2.0
+        step("Low free margin triggers Constrained, then Drain, then Emergency with one victim")
+        val c1 = scheduler_update_capacity_v1(st, _make_cap(8, 24 * GIB, 11 * GIB, 4 * GIB, -1, -1, 1250), 1250)
+        st = c1.0
+        expect(c1.1.new_state).to_equal(PRESSURE_CONSTRAINED)
+        val c2 = scheduler_update_capacity_v1(st, _make_cap(8, 24 * GIB, 10 * GIB, 4 * GIB, -1, -1, 1500), 1500)
+        st = c2.0
+        expect(c2.1.new_state).to_equal(PRESSURE_DRAIN)
+        expect(c2.1.retire_cooperative).to_equal(true)
+        var em_cap = _make_cap(8, 24 * GIB, 9 * GIB, 4 * GIB, -1, -1, 1750)
+        em_cap.cgroup_oom_events = 1
+        val c3 = scheduler_update_capacity_v1(st, em_cap, 1750)
+        st = c3.0
+        expect(c3.1.new_state).to_equal(PRESSURE_EMERGENCY)
+        expect(c3.1.evict_grant_id).to_equal(g1.1.grant_id)
+        step("Second refresh does not pick another victim before reap confirmation")
+        val c4 = scheduler_update_capacity_v1(st, em_cap, 2000)
+        st = c4.0
+        expect(c4.1.evict_grant_id).to_equal("")
+        step("Reaping victim with scheduler_evict clears pending_evict and raises peak floor")
+        st = scheduler_complete_grant_v1(st, 1, g1.1.grant_id, 137, "scheduler_evict", 4 * GIB, 1000, 2100).0
+        expect(st.pending_evict_grant_id).to_equal("")
+        step("Headroom clearing enters Recovery and returns to Normal after 2s stability")
+        val rec1 = scheduler_update_capacity_v1(st, _make_cap(8, 24 * GIB, 22 * GIB, 4 * GIB, -1, -1, 3000), 3000)
+        st = rec1.0
+        expect(rec1.1.new_state).to_equal(PRESSURE_RECOVERY)
+        val rec2 = scheduler_update_capacity_v1(st, _make_cap(8, 24 * GIB, 22 * GIB, 4 * GIB, -1, -1, 5100), 5100)
+        st = rec2.0
+        expect(rec2.1.new_state).to_equal(PRESSURE_NORMAL)
+        step("Re-submitting same class learns forced-stop floor >= 5 GiB")
+        val retry = scheduler_submit_action_v1(st, _make_action("s1", "retry", ACTION_CLASS_CODEGEN, 1, 1, 3 * GIB, 10000, true, 0, 1, true, 5200), 5200)
+        expect(retry.1.reserved_ram_kib).to_equal(5 * GIB)
+
+    it "supports nested parent-child subdivision without double-charging global RAM":
+        var st = local_scheduler_new_v1(scheduler_config_default_v1(), 1, "test|host|v2")
+        st = scheduler_update_capacity_v1(st, _make_cap(8, 32 * GIB, 20 * GIB, 8 * GIB, -1, -1, 1000), 1000).0
+        st = scheduler_register_session_v1(st, _make_sess("p2", 100), 1000)
+        val parent = scheduler_submit_action_v1(st, _make_action("p2", "phase2", ACTION_CLASS_BOOTSTRAP_COARSE, 4, 4, 8 * GIB, 60000, true, 0, 5, true, 1000), 1000)
+        st = parent.0
+        expect(parent.1.outcome).to_equal(ADMIT_GRANTED)
+        val growth_before = scheduler_remaining_growth_kib_v1(st.active_grants)
+        val child = scheduler_submit_action_v1(st, _make_action("p2", "mir-1", ACTION_CLASS_PARSE, 2, 2, 2 * GIB, 5000, true, 0, 1, true, 1100, parent.1.grant_id), 1100)
+        st = child.0
+        expect(child.1.outcome).to_equal(ADMIT_GRANTED)
+        expect(scheduler_remaining_growth_kib_v1(st.active_grants)).to_equal(growth_before)
+
+    it "parses PSI, memory.events, adaptive cadence, and container-aware reserves":
+        val missing = scheduler_parse_psi_memory_v1("")
+        expect(missing.0).to_equal(-1)
+        expect(missing.1).to_equal(-1)
+        val psi = scheduler_parse_psi_memory_v1("some avg10=12.50 avg60=4.00 avg300=1.00 total=100\nfull avg10=5.25 avg60=1.00 avg300=0.50 total=50\n")
+        expect(psi.0).to_equal(1250)
+        expect(psi.1).to_equal(525)
+        val evs = scheduler_parse_memory_events_v1("low 0\nhigh 3\nmax 1\noom 1\noom_kill 0\n")
+        expect(evs.0).to_equal(3)
+        expect(evs.1).to_equal(1)
+        expect(evs.2).to_equal(1)
+        expect(scheduler_compute_host_reserve_kib_v1(128 * GIB, 4 * GIB, 0)).to_equal(419430)
+        expect(scheduler_probe_cadence_ms_v1(PRESSURE_DRAIN)).to_equal(250)
+        expect(scheduler_probe_cadence_ms_v1(PRESSURE_NORMAL)).to_equal(1000)
+
+    it "enforces weighted DRF fairness, output-lock exclusion, and cache bypass":
+        var st = local_scheduler_new_v1(scheduler_config_default_v1(), 1, "test|host|v2")
+        st = scheduler_update_capacity_v1(st, _make_cap(4, 32 * GIB, 24 * GIB, 8 * GIB, -1, -1, 1000), 1000).0
+        st = scheduler_register_session_v1(st, _make_sess("fg", 100), 1000)
+        st = scheduler_register_session_v1(st, _make_sess("bg", 25), 1000)
+        val l1 = scheduler_submit_action_v1(st, _make_action("fg", "out-1", ACTION_CLASS_PARSE, 1, 1, 1 * GIB, 5000, true, 0, 1, true, 1000, "", "shared-out"), 1000)
+        st = l1.0
+        expect(l1.1.outcome).to_equal(ADMIT_GRANTED)
+        val l2 = scheduler_submit_action_v1(st, _make_action("bg", "out-2", ACTION_CLASS_PARSE, 1, 1, 1 * GIB, 5000, true, 0, 1, true, 1000, "", "shared-out"), 1000)
+        st = l2.0
+        expect(l2.1.outcome).to_equal(ADMIT_LOCK_CONFLICT)
+        val cache_act = scheduler_submit_action_v1(st, _make_action("fg", "cache-1", ACTION_CLASS_CACHE_ONLY, 0, 0, 0, 100, true, 0, 0, true, 1000), 1000)
+        expect(cache_act.1.outcome).to_equal(ADMIT_GRANTED)

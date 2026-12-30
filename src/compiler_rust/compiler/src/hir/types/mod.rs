@@ -35,6 +35,57 @@ pub use statements::*;
 pub use type_system::*;
 pub use verification::*;
 
+/// Evaluate a constant integer enum discriminant expression (`A = 5`, `B = -2`,
+/// `C = 1 << 3`, etc.). Returns `None` for non-constant expressions.
+pub fn eval_enum_discriminant_expr(expr: &simple_parser::ast::Expr) -> Option<i64> {
+    use simple_parser::ast::{BinOp, Expr, UnaryOp};
+    match expr {
+        Expr::Integer(n) => Some(*n),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => eval_enum_discriminant_expr(operand).map(i64::wrapping_neg),
+        Expr::Unary {
+            op: UnaryOp::BitNot,
+            operand,
+        } => eval_enum_discriminant_expr(operand).map(|v| !v),
+        Expr::Binary { op, left, right } => {
+            let l = eval_enum_discriminant_expr(left)?;
+            let r = eval_enum_discriminant_expr(right)?;
+            match op {
+                BinOp::Add => Some(l.wrapping_add(r)),
+                BinOp::Sub => Some(l.wrapping_sub(r)),
+                BinOp::Mul => Some(l.wrapping_mul(r)),
+                BinOp::BitOr => Some(l | r),
+                BinOp::BitAnd => Some(l & r),
+                BinOp::BitXor => Some(l ^ r),
+                BinOp::ShiftLeft => Some(l.wrapping_shl(r as u32)),
+                BinOp::ShiftRight => Some(l.wrapping_shr(r as u32)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Compute each enum variant's declared integer value, matching C/Rust/Simple
+/// semantics: start at `0`, explicit `= expr` sets the current value, and
+/// subsequent variants increment by `1`.
+pub fn compute_enum_variant_int_values(variants: &[simple_parser::ast::EnumVariant]) -> HashMap<String, i64> {
+    let mut values = HashMap::with_capacity(variants.len());
+    let mut next_val: i64 = 0;
+    for v in variants {
+        let cur = if let Some(expr) = &v.discriminant {
+            eval_enum_discriminant_expr(expr).unwrap_or(next_val)
+        } else {
+            next_val
+        };
+        values.insert(v.name.clone(), cur);
+        next_val = cur.wrapping_add(1);
+    }
+    values
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +191,32 @@ mod tests {
         assert_eq!(registry.lookup("Length"), Some(id));
     }
 
+    /// `use m.{Shared as Core}` binds "Core" to Shared's id; a later `class Core`
+    /// must get its own id instead of overwriting Shared.
+    #[test]
+    fn update_named_over_import_alias_does_not_rewrite_the_aliased_class() {
+        let class = |name: &str, field: &str| HirType::Struct {
+            name: name.to_string(),
+            fields: vec![(field.to_string(), TypeId::I64)],
+            has_snapshot: false,
+            generic_params: vec![],
+            is_generic_template: false,
+            type_bindings: std::collections::HashMap::new(),
+        };
+        let mut registry = TypeRegistry::new();
+        let shared = registry.update_named("Shared".to_string(), class("Shared", "next"));
+        registry.register_alias("Core".to_string(), shared);
+
+        let core = registry.update_named("Core".to_string(), class("Core", "blocks"));
+
+        assert_ne!(core, shared);
+        assert_eq!(registry.get(shared), Some(&class("Shared", "next")));
+        assert_eq!(registry.lookup("Shared"), Some(shared));
+        assert_eq!(registry.lookup("Core"), Some(core));
+        // A repeated declaration of the same class still updates in place.
+        assert_eq!(registry.update_named("Core".to_string(), class("Core", "blocks")), core);
+    }
+
     #[test]
     fn optional_provenance_survives_clone_and_alias_but_not_replacement() {
         let mut registry = TypeRegistry::new();
@@ -222,6 +299,7 @@ mod tests {
                     type_name_hint: Some("i64".to_string()),
                     trait_dispatch_owner: None,
                     mutability: Mutability::Immutable,
+                    borrowed_mut: false,
                     inject: false,
                     is_ghost: false,
                 },
@@ -231,6 +309,7 @@ mod tests {
                     type_name_hint: Some("i64".to_string()),
                     trait_dispatch_owner: None,
                     mutability: Mutability::Immutable,
+                    borrowed_mut: false,
                     inject: false,
                     is_ghost: false,
                 },

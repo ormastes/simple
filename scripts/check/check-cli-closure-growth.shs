@@ -1,0 +1,102 @@
+#!/bin/sh
+# Names the files that entered the static source closure of src/app/cli/main.spl
+# since an earlier list. The daily job .github/workflows/cli-closure-daily.yml runs it;
+# the hard limit is the ceiling in slim_core_closure_ratchet_spec.spl (same walk).
+#
+#   check-cli-closure-growth.shs --list <simple> <out>    walk this checkout, write a list
+#   check-cli-closure-growth.shs --compare <old> <new>    compare two lists
+#   check-cli-closure-growth.shs --selftest <empty dir>   the caller owns the folder
+#
+# A list holds COMMIT <sha>, FILE <file> <importer> lines and COUNT <n>, tab separated.
+# Last line of stdout: PASS (exit 0), FAIL the count grew (1), ERROR nothing compared (2).
+set -u
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || exit 2
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$root/scripts/lib/host.shs"
+LC_ALL=C; export LC_ALL
+
+die() { echo "ERROR — nothing was checked ($1)"; exit 2; }
+
+# A cut-off list must not read as "files left".
+valid_list() {
+  [ -f "$1" ] && awk -F'\t' '
+    $1 == "COMMIT" && $2 != "" { c++ }
+    $1 == "FILE" && $2 != "" { f++ }
+    $1 == "COUNT" { n = $2; k++ }
+    END { exit !(c == 1 && k == 1 && f > 1 && n + 0 == f) }' "$1"
+}
+
+field() { awk -F'\t' -v k="$1" '$1 == k { print $2 }' "$2"; }
+
+write_list() {
+  commit=$(git -C "$root" rev-parse HEAD) || die "no commit"
+  ( cd "$root" && SIMPLE_LIB=src "$1" run scripts/check/cli-closure-list.spl ) > "$2.raw"
+  rc=$?
+  [ "$rc" -eq 0 ] || die "the walk ended with $rc"
+  { printf 'COMMIT\t%s\n' "$commit"; awk -F'\t' '$1 == "FILE" || $1 == "COUNT"' "$2.raw"; } > "$2"
+  valid_list "$2" || die "the walk printed no complete list"
+  echo "PASS — $(field COUNT "$2") file(s) listed at $commit"
+}
+
+compare_lists() {
+  valid_list "$1" || die "no complete old list: $1"
+  valid_list "$2" || die "no complete new list: $2"
+  old=$(field COMMIT "$1"); new=$(field COMMIT "$2")
+  a=$(field COUNT "$1"); b=$(field COUNT "$2")
+  awk -F'\t' '
+    $1 != "FILE" { next }
+    NR == FNR { was[$2] = 1; next }
+    { now[$2] = 1; if (!($2 in was)) print "NEW  " $2 "  <- " $3 }
+    END { for (f in was) if (!(f in now)) print "GONE " f }' "$1" "$2" | sort -r
+  if [ "$b" -gt "$a" ]; then
+    echo "merges $old..$new:"
+    git -C "$root" log --first-parent --format='  %h %s' "$old..$new" 2>/dev/null ||
+      echo "  (one of the two commits is not in this clone)"
+    echo "FAIL — closure of src/app/cli/main.spl grew from $a to $b file(s)"
+    return 1
+  fi
+  echo "PASS — $b file(s) compared, $a before"
+}
+
+make_list() { # <out> <count> <file>...
+  out=$1; n=$2; shift 2
+  {
+    printf 'COMMIT\tc%s\n' "$n"
+    for f in "$@"; do printf 'FILE\t%s\tmain.spl\n' "$f"; done
+    printf 'COUNT\t%s\n' "$n"
+  } > "$out"
+}
+
+want() { # <exit> <text> <old> <new>
+  out=$( compare_lists "$3" "$4" ); rc=$?
+  case "$rc:$out" in
+    "$1:"*"$2"*) ;;
+    *) echo "selftest: $3 -> $4: exit $rc, wanted $1 and '$2'"; bad=1 ;;
+  esac
+}
+
+selftest() {
+  cd "$1" 2>/dev/null || die "no folder $1"
+  [ -z "$(ls -A)" ] || die "folder not empty: $1"
+  make_list two 2 a.spl b.spl
+  make_list three 3 a.spl b.spl c.spl
+  make_list swap 2 a.spl c.spl
+  make_list cut 3 a.spl b.spl
+  : > empty
+  bad=0
+  want 1 "NEW  c.spl  <- main.spl" two three
+  want 0 "GONE c.spl" three two
+  want 0 "NEW  c.spl" two swap
+  want 0 "PASS" two two
+  want 2 "ERROR" two cut
+  want 2 "ERROR" empty two
+  want 2 "ERROR" missing two
+  [ "$bad" -eq 0 ] || { echo "FAIL — selftest"; return 1; }
+  echo "PASS — 7 selftest comparison(s) checked"
+}
+
+case "${1:-}:$#" in
+  --list:3) write_list "$2" "$3" ;;
+  --compare:3) compare_lists "$2" "$3" ;;
+  --selftest:2) selftest "$2" ;;
+  *) die "usage: --list <simple> <out> | --compare <old> <new> | --selftest <empty dir>" ;;
+esac

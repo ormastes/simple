@@ -1,0 +1,118 @@
+# @req REQ-WEB-BROWSER-004
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style/transform_interpolation.spl 80%
+"""# Reproducer: CSS transform interpolation mixed px/% and 3D functions
+
+Verifies the exact failure cases of bug
+`css_transform_interpolation_unit_mix_and_3d_2026-12-24`:
+1. Mixed `px` and `%` translations (`translateX(0px)` / `translateX(10px)` to
+   `translateX(100%)`) interpolate smoothly as `calc(...)` and resolve against
+   the element's border box instead of switching discretely at 50%.
+2. 3D transform functions (`translate3d` with non-zero z, `translateZ`,
+   `scale3d` / `scaleZ`, `rotateX`, `rotateY`, `rotate3d`, `perspective`,
+   `matrix3d`) parse and interpolate smoothly instead of falling back to a 50%
+   discrete flip.
+3. `parse_transform_translate_x_milli` with both box dimensions includes the
+   vertical percentage contribution of `rotate(90deg) translateY(50%)`.
+"""
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{keyframe_css_value}
+use std.gc_async_mut.gpu.browser_engine.style.animation.{interpolate, animation_css_value_text}
+use std.gc_async_mut.gpu.browser_engine.style.transform_interpolation.{
+    parse_transform_parts, interpolate_transform_parts, resolve_transform_percent,
+    transform_parts_text, transform_list_offset_milli
+}
+use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{layout_format_transform_matrix}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{
+    parse_transform_translate_x_milli, parse_transform_translate_y_milli
+}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer}
+
+fn repro_sampled(from: text, to: text, t: f64) -> text:
+    if val Some(a) = keyframe_css_value("transform", from):
+        if val Some(b) = keyframe_css_value("transform", to):
+            return animation_css_value_text(interpolate(a, b, t))
+    "unparsed"
+
+fn repro_resolved_matrix(from: text, to: text, t: f64, w: f64, h: f64) -> text:
+    val raw = repro_sampled(from, to, t)
+    if val Some(parts) = parse_transform_parts(raw):
+        return layout_format_transform_matrix(transform_parts_text(resolve_transform_percent(parts, w, h)))
+    "unparsed"
+
+fn repro_painted_red_bounds(css: text, at_ms: i64) -> text:
+    var renderer = BrowserRenderer.create(200, 120)
+    val shot = renderer.render_html_to_pixels_at_time(
+        "<style>" + css + "</style><body style='margin:0;background:#fff'><div id='a' style='position:absolute;left:20px;top:20px;width:40px;height:20px;background:#f00'></div></body>",
+        at_ms
+    )
+    var x0 = 200
+    var x1 = -1
+    var y0 = 120
+    var y1 = -1
+    var i = 0
+    while i < shot.pixel_data.len():
+        if (shot.pixel_data[i] & 0xffffffu32) == 0xff0000u32:
+            val x = i % 200
+            val y = i / 200
+            if x < x0: x0 = x
+            if x > x1: x1 = x
+            if y < y0: y0 = y
+            if y > y1: y1 = y
+        i = i + 1
+    if x1 < 0: "none" else: "{x0}..{x1} {y0}..{y1}"
+
+describe "Repro: mixed px and % transform interpolation":
+    it "interpolates translateX(0px) to translateX(100%) smoothly at 25% and 75%":
+        expect(repro_sampled("translateX(0px)", "translateX(100%)", 0.25)).to_equal("translate(25%, 0px)")
+        expect(repro_sampled("translateX(0px)", "translateX(100%)", 0.75)).to_equal("translate(75%, 0px)")
+        expect(repro_resolved_matrix("translateX(0px)", "translateX(100%)", 0.25, 200.0, 100.0)).to_equal("matrix(1, 0, 0, 1, 50, 0)")
+
+    it "interpolates translateX(20px) to translateX(100%) as calc() without 50% jump":
+        val at25 = repro_sampled("translateX(20px)", "translateX(100%)", 0.25)
+        val at50 = repro_sampled("translateX(20px)", "translateX(100%)", 0.5)
+        val at75 = repro_sampled("translateX(20px)", "translateX(100%)", 0.75)
+        expect(at25).to_equal("translate(calc(25% + 15px), 0px)")
+        expect(at50).to_equal("translate(calc(50% + 10px), 0px)")
+        expect(at75).to_equal("translate(calc(75% + 5px), 0px)")
+        # On a 200px wide box: 25% of 200 + 15 = 65px; 50% of 200 + 10 = 110px.
+        expect(repro_resolved_matrix("translateX(20px)", "translateX(100%)", 0.25, 200.0, 100.0)).to_equal("matrix(1, 0, 0, 1, 65, 0)")
+        expect(repro_resolved_matrix("translateX(20px)", "translateX(100%)", 0.5, 200.0, 100.0)).to_equal("matrix(1, 0, 0, 1, 110, 0)")
+
+    it "paints a slide-in keyframe from px to % at intermediate pixels":
+        # 40px box at left=20: from 20px -> 100% (=40px) over 100ms.
+        # At 50ms: calc(50% + 10px) = 20 + 10 = 30px -> red box at x = 20 + 30 = 50..89.
+        val bounds = repro_painted_red_bounds(
+            r"@keyframes slide { from { transform: translateX(20px) } to { transform: translateX(100%) } } #a { animation: slide 100ms linear }",
+            50
+        )
+        expect(bounds).to_equal("50..89 20..39")
+
+describe "Repro: 3D transform parsing and interpolation":
+    it "interpolates translate3d with non-zero z instead of dropping z":
+        expect(repro_sampled("translate3d(0px, 0px, 0px)", "translate3d(20px, 40px, 80px)", 0.25)).to_equal("translate3d(5px, 10px, 20px)")
+        expect(repro_sampled("translateZ(10px)", "translateZ(50px)", 0.5)).to_equal("translate3d(0px, 0px, 30px)")
+
+    it "interpolates rotateX and rotateY smoothly":
+        expect(repro_sampled("rotateX(0deg)", "rotateX(90deg)", 0.25)).to_equal("rotateX(22.500000deg)")
+        expect(repro_sampled("rotateY(0deg)", "rotateY(180deg)", 0.25)).to_equal("rotateY(45deg)")
+
+    it "interpolates perspective smoothly via inverse distance":
+        # 1/200 -> 1/600 at t=0.5 => (3/600 + 1/600)/2 = 2/600 = 1/300 => 300px
+        expect(repro_sampled("perspective(200px)", "perspective(600px)", 0.5)).to_equal("perspective(300px)")
+        expect(repro_sampled("perspective(200px)", "perspective(none)", 0.5)).to_equal("perspective(400px)")
+
+    it "interpolates matrix3d via 3D decomposition instead of 50% switch":
+        val a = "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)"
+        val b = "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 40, 80, 120, 1)"
+        val mid = repro_sampled(a, b, 0.25)
+        expect(layout_format_transform_matrix(mid)).to_equal("matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1)")
+
+describe "Repro: cross-axis percentage offset under rotation":
+    it "includes vertical percentage in x offset for rotate(90deg) translateY(50%)":
+        # Rotating (0, 50% of 100px = 50px) by +90deg moves it to (-50px, 0px).
+        val off = transform_list_offset_milli("rotate(90deg) translateY(50%)", 200, 100)
+        expect(off.len()).to_equal(2)
+        expect(off[0]).to_equal(-50000)
+        expect(off[1]).to_equal(0)
+        expect(parse_transform_translate_x_milli("rotate(90deg) translateY(50%)", 200, 100)).to_equal(-50000)
+        expect(parse_transform_translate_y_milli("rotate(90deg) translateX(50%)", 100, 200)).to_equal(100000)

@@ -1,0 +1,53 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_build.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR i64-keyed dict membership uses `.has(...)` instead of raw `rt_dict_contains`
+
+On the Rust seed interpreter, `rt_dict_contains` checks `key_value.as_text_str()`
+on `Value::Dict` and therefore always returns `false` for `i64` keys. This spec
+pins both sibling sites found alongside Lane C46 (`#20147`):
+- `HirLowering.field_tuple_element_type` (`local_tuple_types: {i64: [HirType]}`)
+- `HirLowering.imported_enum_owner_module` fallback (`symbols.symbols: {i64: HirSymbol}`)
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirExprKind, HirType, HirTypeKind, SymbolId, SymbolKind}
+
+fn hir_tuple_elem_kind_text(src: text, module_name: text, idx: i64) -> text:
+    val ast = parse_full_frontend(src, "{module_name}.spl", module_name, Logger(level: 0))
+    var hl = HirLowering.with_filename("{module_name}.spl")
+    val hir = hl.lower_module(ast)
+    val keys = hl.local_tuple_types.keys()
+    if keys.len() == 0:
+        return "no_tuple_local"
+    val sym = SymbolId(id: keys[0])
+    val res = hl.field_tuple_element_type(HirExprKind.Var(sym), idx)
+    match res:
+        case Some(ty): "{ty.kind}"
+        case None: "none"
+
+describe "HIR i64-keyed dict membership (.has vs rt_dict_contains)":
+    it "recovers element types for unannotated local tuple bindings":
+        val src =
+            "fn main() -> text:\n" +
+            "    val pair = (\"hi\", true)\n" +
+            "    pair.0\n"
+        val elem0 = hir_tuple_elem_kind_text(src, "tup_i64_key", 0)
+        val elem1 = hir_tuple_elem_kind_text(src, "tup_i64_key_b", 1)
+        val oob = hir_tuple_elem_kind_text(src, "tup_i64_key_oob", 2)
+        expect(elem0).to_contain("Str")
+        expect(elem1).to_contain("Bool")
+        expect(oob).to_equal("none")
+
+    it "resolves imported_enum_owner_module from symbol table when rows mirror misses":
+        var hl = HirLowering.with_filename("consumer.spl")
+        val _sym = hl.symbols.define("Kind", SymbolKind.Enum, HirType(kind: HirTypeKind.Unit, span: Span.empty()), Span.empty(), Visibility.Public, false, "pkg.enums")
+        hl.imported_enum_owner_rows = []
+        expect(hl.imported_enum_owner_module("Kind")).to_equal("pkg.enums")
+        expect(hl.imported_enum_owner_module("MissingEnum")).to_equal("")

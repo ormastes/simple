@@ -104,6 +104,45 @@ int main(void) {
     CHECK(pov4_environment_steers_loader(libpath), "LD_LIBRARY_PATH (first entry) is refused");
     CHECK(pov4_environment_steers_loader(audit), "LD_AUDIT (last entry) is refused");
     CHECK(pov4_environment_steers_loader(empty_value), "an empty-valued LD_* key is still refused");
+
+    char* const with_stack_marker[] = {
+        (char*)"PATH=/usr/bin:/bin",
+        (char*)"_SIMPLE_STACK_SET=1",
+        (char*)"SIMPLE_TEST_KEEP=yes",
+        (char*)"_SIMPLE_STACK_SET_EXTRA=keep",
+        (char*)"_SIMPLE_STACK_SET=",
+        NULL
+    };
+    RtPinLaunchLibs no_libs;
+    memset(&no_libs, 0, sizeof(no_libs));
+    char** pin_env = rt_pin_launch_environment(with_stack_marker, &no_libs);
+    CHECK(pin_env != NULL, "rt_pin_launch_environment succeeds with _SIMPLE_STACK_SET present");
+    if (pin_env) {
+        CHECK(pin_env[0] && strcmp(pin_env[0], "PATH=/usr/bin:/bin") == 0,
+              "rt_pin_launch_environment keeps PATH");
+        CHECK(pin_env[1] && strcmp(pin_env[1], "SIMPLE_TEST_KEEP=yes") == 0,
+              "rt_pin_launch_environment keeps SIMPLE_TEST_KEEP=yes");
+        CHECK(pin_env[2] && strcmp(pin_env[2], "_SIMPLE_STACK_SET_EXTRA=keep") == 0,
+              "rt_pin_launch_environment preserves prefix-collision _SIMPLE_STACK_SET_EXTRA=keep");
+        CHECK(pin_env[3] == NULL,
+              "rt_pin_launch_environment strips both _SIMPLE_STACK_SET=1 and _SIMPLE_STACK_SET=");
+        free(pin_env);
+    }
+
+    char** lg_env = rt_lg_filter_stack_marker_environ(with_stack_marker);
+    CHECK(lg_env != NULL, "rt_lg_filter_stack_marker_environ succeeds with _SIMPLE_STACK_SET present");
+    if (lg_env) {
+        CHECK(lg_env[0] && strcmp(lg_env[0], "PATH=/usr/bin:/bin") == 0,
+              "rt_lg_filter_stack_marker_environ keeps PATH");
+        CHECK(lg_env[1] && strcmp(lg_env[1], "SIMPLE_TEST_KEEP=yes") == 0,
+              "rt_lg_filter_stack_marker_environ keeps SIMPLE_TEST_KEEP=yes");
+        CHECK(lg_env[2] && strcmp(lg_env[2], "_SIMPLE_STACK_SET_EXTRA=keep") == 0,
+              "rt_lg_filter_stack_marker_environ preserves prefix-collision _SIMPLE_STACK_SET_EXTRA=keep");
+        CHECK(lg_env[3] == NULL,
+              "rt_lg_filter_stack_marker_environ strips both _SIMPLE_STACK_SET=1 and _SIMPLE_STACK_SET=");
+        free(lg_env);
+    }
+
     if (failures) { fprintf(stderr, "runtime_process_owned_loader_env_linux_selfcheck: FAIL (%d of %d)\n", failures, checks); return 1; }
     printf("runtime_process_owned_loader_env_linux_selfcheck: PASS (%d checks)\n", checks);
     return 0;

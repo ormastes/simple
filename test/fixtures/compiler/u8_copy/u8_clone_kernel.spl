@@ -1,0 +1,106 @@
+# Boots on x86_64 without an OS and checks rt_array_clone of the kernel runtime,
+# which copies a bound `[u8]` there, on packed, unpacked, empty and large lists.
+# Prints `P<check>=<value>` on the serial port; u8_clone_kernel.txt has them all.
+@unsafe(reason: "raw runtime ABI for rt_port_inb", capabilities: [ffi])
+extern fn rt_port_inb(port: u64) -> u64
+@unsafe(reason: "raw runtime ABI for rt_port_outb", capabilities: [ffi])
+extern fn rt_port_outb(port: u64, value: u64)
+@unsafe(reason: "raw runtime ABI for rt_byte_array_new_len", capabilities: [ffi])
+extern fn rt_byte_array_new_len(len: i64) -> [u8]
+@unsafe(reason: "raw runtime ABI for rt_array_new", capabilities: [ffi])
+extern fn rt_array_new(cap: i64) -> [u8]
+@unsafe(reason: "raw runtime ABI for rt_push_byte", capabilities: [ffi])
+extern fn rt_push_byte(arr: [u8], b: i64) -> [u8]
+@unsafe(reason: "raw runtime ABI for rt_bytes_u8_at", capabilities: [ffi])
+extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
+@unsafe(reason: "raw runtime ABI for rt_bytes_u8_set", capabilities: [ffi])
+extern fn rt_bytes_u8_set(arr: [u8], idx: i64, value: i64) -> i8
+@unsafe(reason: "raw runtime ABI for rt_array_len", capabilities: [ffi])
+extern fn rt_array_len(arr: [u8]) -> i64
+@unsafe(reason: "raw runtime ABI for rt_array_pop", capabilities: [ffi])
+extern fn rt_array_pop(arr: [u8]) -> [u8]
+@unsafe(reason: "raw runtime ABI for rt_array_bytes_basis_len", capabilities: [ffi])
+extern fn rt_array_bytes_basis_len(arr: [u8]) -> i64
+@unsafe(reason: "raw runtime ABI for rt_array_data_ptr", capabilities: [ffi])
+extern fn rt_array_data_ptr(arr: [u8]) -> i64
+@unsafe(reason: "raw runtime ABI for rt_array_clone", capabilities: [ffi])
+extern fn rt_array_clone(arr: [u8]) -> [u8]
+@unsafe(reason: "raw runtime ABI for rt_array_copy", capabilities: [ffi])
+extern fn rt_array_copy(arr: [u8]) -> [u8]
+@unsafe(reason: "raw runtime ABI for rt_x86_64_heap_used_bytes", capabilities: [ffi])
+extern fn rt_x86_64_heap_used_bytes() -> i64
+
+fn put(c: i64):
+    unsafe(capabilities: [ffi]):
+        var guard: i64 = 100000
+        while guard > 0:
+            if (rt_port_inb(0x3FD) & 0x20) != 0:
+                guard = 0
+            guard = guard - 1
+        rt_port_outb(0x3F8, c as u64)
+
+fn show(n: i64, value: i64):
+    put(80)
+    put(48 + n)
+    put(61)
+    var digits: i64 = 1
+    while value / digits >= 10:
+        digits = digits * 10
+    while digits > 0:
+        put(48 + (value / digits) % 10)
+        digits = digits / 10
+    put(10)
+
+fn spl_start():
+    unsafe(capabilities: [ffi]):
+        rt_port_outb(0x3F9, 0)
+        val packed = rt_byte_array_new_len(5)
+        rt_bytes_u8_set(packed, 0, 200)
+        rt_bytes_u8_set(packed, 4, 9)
+        val a = rt_array_clone(packed)
+        rt_bytes_u8_set(a, 0, 7)
+        show(1, rt_array_bytes_basis_len(a))
+        show(2, rt_bytes_u8_at(a, 0) * 1000000 + rt_bytes_u8_at(a, 4) * 1000 + rt_bytes_u8_at(packed, 0))
+        val words = rt_push_byte(rt_push_byte(rt_array_new(4), 200), 9)
+        val b = rt_array_clone(words)
+        rt_bytes_u8_set(b, 0, 7)
+        show(3, rt_array_len(b))
+        show(4, rt_bytes_u8_at(b, 0) * 1000000 + rt_bytes_u8_at(b, 1) * 1000 + rt_bytes_u8_at(words, 0))
+        val big = rt_byte_array_new_len(1048584)
+        val big_clone = rt_array_clone(big)
+        val big_copy = rt_array_copy(big)
+        rt_bytes_u8_set(big_clone, 1048583, 1)
+        show(5, rt_bytes_u8_at(big, 1048583))
+        rt_bytes_u8_set(big, 0, 3)
+        show(6, rt_bytes_u8_at(big_clone, 0) * 10 + rt_bytes_u8_at(big_clone, 1048583))
+        show(7, rt_array_bytes_basis_len(big_clone))
+        if rt_array_data_ptr(big_copy) == rt_array_data_ptr(big): show(8, 1) else: show(8, 0)
+        val empty = rt_array_clone(rt_byte_array_new_len(0))
+        show(9, rt_array_len(rt_push_byte(empty, 6)) * 10 + rt_bytes_u8_at(empty, 0))
+        val before_clone = rt_x86_64_heap_used_bytes()
+        val third = rt_array_clone(big)
+        val before_loop = rt_x86_64_heap_used_bytes()
+        var slots = rt_array_new(rt_array_len(big))
+        var i: i64 = 0
+        while i < rt_array_len(big):
+            slots = rt_push_byte(slots, rt_bytes_u8_at(big, i))
+            i = i + 1
+        val after_loop = rt_x86_64_heap_used_bytes()
+        put(67)
+        show(0, before_loop - before_clone)
+        put(76)
+        show(0, after_loop - before_loop)
+        show(9, rt_array_len(slots) + rt_array_len(third))
+        rt_bytes_u8_set(packed, 4, 77)
+        put(83)
+        show(1, rt_bytes_u8_at(a, 4))
+        # nil at run time: length 0, so a bound copy is the new empty list.
+        val nothing = rt_array_pop(rt_byte_array_new_len(0))
+        put(78)
+        show(1, rt_array_len(nothing))
+        put(78)
+        show(2, rt_array_len(rt_push_byte(rt_byte_array_new_len(0), 6)))
+        put(80)
+        put(68)
+        put(10)
+        rt_port_outb(0xF4, 0)

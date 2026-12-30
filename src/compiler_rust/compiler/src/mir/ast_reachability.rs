@@ -224,6 +224,33 @@ fn retain_reachable_ast_functions_impl(
     Some(((before, items.len() + kept_methods), matched))
 }
 
+fn is_pure_literal_expr(expr: &simple_parser::ast::Expr) -> bool {
+    use simple_parser::ast::{Expr, FStringPart};
+    match expr {
+        Expr::Integer(_)
+        | Expr::Float(_)
+        | Expr::TypedInteger(_, _)
+        | Expr::TypedFloat(_, _)
+        | Expr::String(_)
+        | Expr::TypedString(_, _)
+        | Expr::Bool(_)
+        | Expr::Nil => true,
+        Expr::FString { parts, .. } => parts.iter().all(|p| matches!(p, FStringPart::Literal(_))),
+        Expr::Unary { operand, .. } => is_pure_literal_expr(operand),
+        Expr::Array(elems) | Expr::Tuple(elems) => elems.iter().all(is_pure_literal_expr),
+        _ => false,
+    }
+}
+
+fn is_pure_literal_binding_node(node: &Node) -> bool {
+    match node {
+        Node::Const(c) => is_pure_literal_expr(&c.value),
+        Node::Static(s) => is_pure_literal_expr(&s.value),
+        Node::Let(l) => l.value.as_ref().is_none_or(is_pure_literal_expr),
+        _ => false,
+    }
+}
+
 fn is_import_metadata_node(node: &Node) -> bool {
     match node {
         Node::UseStmt(_) => true,
@@ -310,13 +337,25 @@ fn reachable_items(
             continue;
         }
         let text = if i < n_items {
-            format!("{:?}", items[i])
+            if is_pure_literal_binding_node(&items[i]) {
+                match &items[i] {
+                    Node::Const(c) => format!("{:?}", c.ty),
+                    Node::Static(s) => format!("{:?}", s.ty),
+                    Node::Let(l) => format!("{:?}", l.ty),
+                    _ => String::new(),
+                }
+            } else {
+                format!("{:?}", items[i])
+            }
         } else {
             format!("{:?}", taken[i - n_items].method)
         };
         let check = !(stop_on_first_match && !matched.is_empty()) && !names.is_empty();
         let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':');
-        for quoted in quoted_strings(&text) {
+        // `Expr::KernelLaunch` desugars in HIR to `gpu_launch_emulated(...)`,
+        // whose name never appears as a quoted identifier in the AST Debug text.
+        let implicit_kernel_launcher = text.contains("KernelLaunch {").then_some("gpu_launch_emulated");
+        for quoted in quoted_strings(&text).into_iter().chain(implicit_kernel_launcher) {
             for word in quoted.split(|c: char| !is_word(c)).filter(|w| !w.is_empty()) {
                 if check {
                     for part in std::iter::once(word).chain(word.split(['.', ':'])) {
@@ -667,5 +706,81 @@ fn never_named():
         assert!(kept.contains(&"inner_f".to_string()), "alias source kept: {kept:?}");
         assert!(kept.contains(&"chained_f".to_string()), "facade alias chain kept: {kept:?}");
         assert!(!kept.contains(&"never_named".to_string()), "unrelated fn still pruned: {kept:?}");
+    }
+
+    /// Pure-literal module constants (such as embedded JavaScript strings in
+    /// `browser_session_layout_js.spl`) must not wake unrelated imported
+    /// functions whose names merely appear as English/JS words inside the
+    /// string literal.
+    #[test]
+    fn pure_literal_string_const_does_not_wake_unrelated_functions() {
+        let src = r#"
+const EMBEDDED_JS = r"function render() { parse(); layout(); draw(); compile(); }"
+
+fn main():
+    0
+
+fn render():
+    1
+
+fn parse():
+    2
+
+fn layout():
+    3
+
+fn draw():
+    4
+
+fn compile():
+    5
+"#;
+        let mut module = simple_parser::Parser::new(src).parse().expect("parse");
+        for item in module.items.iter_mut() {
+            if let Node::Function(f) = item {
+                let owner = if f.name == "main" { "/entry.spl" } else { "/lib/x.spl" };
+                crate::interpreter::tag_function_module_owner(f, owner);
+            }
+        }
+        retain_reachable_ast_functions(&mut module.items, Path::new("/entry.spl")).expect("has main");
+        let kept = names(&module.items);
+        assert_eq!(kept, vec!["main".to_string()], "JS string words must not wake dead fns: {kept:?}");
+    }
+
+    #[test]
+    fn kernel_launch_retains_imported_gpu_launch_emulated() {
+        let src = r#"
+fn mark(tag: i64):
+    0
+
+fn main():
+    mark<<<grid: 1, block: 2>>>(7)
+    0
+
+fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn()) -> i64:
+    _helper()
+
+fn _helper() -> i64:
+    1
+
+fn unrelated_dead_fn() -> i64:
+    2
+"#;
+        let mut module = simple_parser::Parser::new(src).parse().expect("parse");
+        for item in module.items.iter_mut() {
+            if let Node::Function(f) = item {
+                let owner = if f.name == "main" || f.name == "mark" {
+                    "/entry.spl"
+                } else {
+                    "/lib/gpu_ops.spl"
+                };
+                crate::interpreter::tag_function_module_owner(f, owner);
+            }
+        }
+        retain_reachable_ast_functions(&mut module.items, Path::new("/entry.spl")).expect("has main");
+        let kept = names(&module.items);
+        assert!(kept.contains(&"gpu_launch_emulated".to_string()), "kept={kept:?}");
+        assert!(kept.contains(&"_helper".to_string()), "kept={kept:?}");
+        assert!(!kept.contains(&"unrelated_dead_fn".to_string()), "kept={kept:?}");
     }
 }

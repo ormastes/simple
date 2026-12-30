@@ -49,7 +49,7 @@ Glob imports include macros only if they are listed in `auto import` in the modu
 
 ### Rules
 
-- **Imports must be at module level** (top of file). Imports inside functions or blocks will not work.
+- **Module-scope imports** make names available to code throughout the module. Prefer them for code shared across compiler stages and backends.
 - **Use specific names** rather than glob imports for better dependency tracking.
 - An explicitly aliased enum remains authoritative in qualified patterns even
   when a later glob exports a different enum with the same canonical source
@@ -65,6 +65,58 @@ shell("echo hi")
 # Wrong -- shell is not accessible
 use app.io
 shell("echo hi")                      # function not found
+```
+
+### Trait methods on builtin types
+
+A trait can give a method to a builtin type such as `i64` or `text`. The
+method resolves only in a module that imports the trait: by name, by alias or
+with a glob. Importing a function of the same module is not enough.
+
+```text
+use meter.{make, Meter}       # Meter gives i64 the method doubled()
+val n = make(21).doubled()    # with only {make}: unresolved in a native build
+```
+
+The native build refuses the call without the import (`unresolved method
+call: doubled`). The Rust seed still accepts it, so a run on the seed does not
+show a missing import. The self-hosted interpreter has not been measured.
+
+The matchers of `std.spec` are such methods: `to_equal` and the others belong
+to the trait `ExpectScalarMatcher`. A spec handed directly to `native-build`
+therefore uses `use std.spec.*`. The native route of the test runner adds the
+trait import itself.
+
+Decision and remaining work:
+[bug record](../../08_tracking/bug/native_named_spec_import_misses_matcher_trait_2026-12-24.md).
+
+### Function-local imports
+
+The frontend keeps a `use` in a function body as a lexical statement. HIR
+resolves the imported names in that scope when the module loader supplies
+the target. Use module-scope imports on bootstrap or native routes where
+local-import resolution and dependency discovery have yet to be verified.
+
+This excerpt from the [function-local import fixture](../../../test/01_unit/compiler/loader/function_local_use_enum_scope/entry_local_use.spl)
+uses a [sibling module](../../../test/01_unit/compiler/loader/function_local_use_enum_scope/enum_owner.spl).
+Keep both files together for the relative import.
+
+```text
+fn report() -> text:
+    use .enum_owner.{default_level, describe_level}
+    describe_level(default_level())
+```
+
+From the repository root with the admitted full CLI, run the
+[frontend spec](../../../test/01_unit/compiler/frontend/flat_ast_local_use_spec.spl)
+to check statement placement and alias retention. Run the fixture separately
+to check the interpreter behavior. Its expected output is `level=warning`.
+
+```sh
+SIMPLE_NO_BOOTSTRAP_DELEGATE=1 "$candidate" test \
+  test/01_unit/compiler/frontend/flat_ast_local_use_spec.spl --mode=interpreter --no-db
+SIMPLE_NO_BOOTSTRAP_DELEGATE=1 "$candidate" run --mode=interpreter \
+  test/01_unit/compiler/loader/function_local_use_enum_scope/entry_local_use.spl
 ```
 
 ---
@@ -173,6 +225,14 @@ the same rule:
 | test file | **allowed** (owner decision 2026-11-13: "test is special, can access") | allowed |
 | any other file (`src/**`, `scripts/**`, `examples/**`, outside a `/test/` component) | error `private fn ... is not visible to ...`, unless `<path>\|<name>` is frozen in `scripts/check/private_import_baseline.txt` (then a `[visibility-warning]`) | same |
 
+### Files in one directory
+
+Files in one directory see each other's public names without an import
+(`resolve_package_sibling_symbols` in
+`src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl`). This is
+a compatibility exception, kept for 1.0.0. Write the import in new code: the
+exception gets a warning after 1.0.0, and then becomes an error.
+
 A **test file** is a path that starts with `test/` or contains a `/test/`
 component (after `\` -> `/`, leading `./` stripped) — the seed's
 `is_test_caller`, shared by both rules. Note this also matches any product
@@ -183,11 +243,72 @@ seed sees absolute paths - every file of a checkout that itself lives under a
 rules and the HIR mirror) is an open owner question. A directory whose name merely contains `test` (for example
 `contest/`) is not a test directory. Only the importer is exempt: the
 module's fn stays private, and product code importing it is still rejected.
+The baseline counts at the root of the repository (the first ancestor with a
+`.git` entry). An installed package has no `.git`: there the baseline shipped
+at `<package>/scripts/check/private_import_baseline.txt` counts, but only when
+the importing file is itself in the package's `src/` or `examples/`. A program
+of your own gets no exemption from it.
+
 In the self-hosted compiler the non-baselined case is the staged warning
 `W-HIR-PRIVATE-IMPORT-001` (error `E-HIR-PRIVATE-IMPORT-001` under
 `SIMPLE_STRICT_PRIVATE_IMPORTS=1`).
 
 ---
+
+## When Module Values Are Evaluated
+
+A module-level `val` or `var` is evaluated once, when the program starts. It
+keeps what it got: after `val OLD = box`, a later `box = ...` does not change
+`OLD`.
+
+The values of a module run in the order in which they are written. A value that
+names a later one, or calls a function of the module that reads one, waits for it:
+
+```simple
+val COUNT = NAMES.len()      # runs second
+val NAMES = ["a", "b"]       # runs first
+
+fn main():
+    print "{COUNT}"          # 2
+```
+
+A top-level statement runs after every value above it. A value below the
+statement runs before it only if a waiting value above it needs that value:
+
+```text
+val COUNT = NAMES.len()      # runs second
+start()                      # runs third
+val STATE = status()         # runs last: sees what `start` did
+val NAMES = ["a", "b"]       # runs first
+```
+
+The bootstrap seed does not have this order; `imported_module_statements_run_spec.spl` checks it.
+
+It is a compile error if that value and the statement name the same module value,
+directly or through functions and other values. No order would be the written one:
+
+```text
+var steps = 1
+val TOTAL = PART + 1         # needs `PART`
+steps = steps + 1            # changes what `PART` reads
+val PART = steps             # error: needed above the statement, but both read or change `steps`
+```
+
+Write the value above the statement, or what needs it below. State that is only reached
+through a method or a function of another module is not seen. Native code and the
+interpreter use the same order.
+
+Values that need each other are a compile error. A need in one branch of an `if`,
+or to the right of `??`, `and` or `or`, counts too; the body of a lambda does not:
+
+```text
+val P: i64 = if FAST: 5 else: Q    # the module values `P` and `Q` need each other
+val Q: i64 = P + 1
+```
+
+Native code does not see a need that goes through a method or a function value,
+or a circle through a function call: the later value is then read as empty. Write
+the needed value first in that case.
 
 ## Access Control Policies
 
@@ -295,15 +416,11 @@ Profiles are applied within `__init__.spl` via `#[profile("server")]`.
 
 ### "function not found"
 
-Import is likely inside a function block or is a bare module import:
+Check that a selective import binds the name in the scope of the call.
+For a bare module import, list the function explicitly. If the chosen
+pipeline does not resolve a function-local import, move it to module scope.
 
 ```text
-# Wrong: import inside block
-it "test":
-    use app.io.{shell}                # Will not work
-    shell("echo hi")
-
-# Fix: move to module level
 use app.io.{shell}
 it "test":
     shell("echo hi")

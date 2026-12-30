@@ -1,0 +1,31 @@
+"""
+# Prevention for rss_guard_cgroup_check_dies_on_member_exit_2026-12-22
+
+Guards `bounded_read` and `verify_independent_cgroup` in
+`scripts/resource/process-tree-rss-watchdog.pl`:
+1. `bounded_read` returns `undef` on `ENOENT`/`ESRCH` only when `$allow_vanished`
+   is true (all other errors and callers remain fatal).
+2. `verify_independent_cgroup` passes `!$is_self` for `$allow_vanished`, skips
+   exited members (`undef` or empty with `proc_task_exited`), and keeps self and
+   live out-of-parent members fail-closed.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "RSS watchdog independent cgroup member exit prevention":
+    it "opts into ENOENT/ESRCH tolerance only when allow_vanished is requested":
+        # @req REQ-SSPEC-UNIT
+        val src = source_of("scripts/resource/process-tree-rss-watchdog.pl")
+        expect(src).to_contain("my ($path, $protected, $allow_vanished) = @_;")
+        expect(src).to_contain("return undef if $allow_vanished && ($! == ENOENT || $! == ESRCH);")
+
+    it "skips exited non-self members while keeping self and escaped members fatal":
+        # @req REQ-SSPEC-UNIT
+        val src = source_of("scripts/resource/process-tree-rss-watchdog.pl")
+        expect(src).to_contain("my $is_self = ($pid == $$);")
+        expect(src).to_contain("my $membership = bounded_read(\"/proc/$pid/cgroup\", 0, !$is_self);")
+        expect(src).to_contain("next if !$is_self && $membership eq '' && proc_task_exited($pid);")

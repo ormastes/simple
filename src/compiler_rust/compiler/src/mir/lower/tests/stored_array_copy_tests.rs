@@ -164,6 +164,23 @@ fn f() -> i64:
     assert_eq!(copies_in(src, "f"), 0);
 }
 
+/// `r.arr = r.arr + [5]` through `&mut` was lost: the callee reads the list field, so
+/// the caller handed it a private copy of the struct.
+#[test]
+fn argument_to_mut_reference_parameter_stays_an_alias() {
+    for body in ["r.arr = r.arr + [5]", "val t = r.arr\n    r.arr = [8]\n    r.n = t.len()"] {
+        let src = with_p(&format!(
+            "fn grow(r: &mut P):\n    {body}\n\nfn f() -> i64:\n    var p = P(arr: [1], n: 0)\n    grow(p)\n    p.arr.push(2)\n    p.arr.len()\n"
+        ));
+        assert_eq!((agg_copies_in(&src, "f"), copies_in(&src, "f")), (0, 0), "{body}");
+    }
+    let swap = with_p("fn swap(a: &mut P, b: &mut P):\n    val t = a.arr\n    a.arr = b.arr\n    b.arr = t\n\nfn f() -> i64:\n    var p = P(arr: [1], n: 0)\n    var q = P(arr: [2], n: 0)\n    swap(p, q)\n    p.arr[0] = 5\n    q.arr[0]\n");
+    assert_eq!(agg_copies_in(&swap, "f"), 0);
+    // COUNTERPART: a plain parameter still gets its copy.
+    let plain = with_p("fn keep(r: P) -> P:\n    r\n\nfn f() -> i64:\n    var p = P(arr: [1], n: 0)\n    val k = keep(p)\n    p.arr[0] = 5\n    k.arr[0]\n");
+    assert!(agg_copies_in(&plain, "f") + agg_copies_in(&plain, "keep") > 0);
+}
+
 #[test]
 fn field_source_copies_only_when_written_through_an_index() {
     let written = with_p("fn f() -> i64:\n    var st = P(arr: [1, 2], n: 0)\n    val outer = [st.arr]\n    st.arr[0] = 5\n    outer[0][0]\n");
@@ -1789,8 +1806,8 @@ fn source_overwritten_before_any_read_keeps_no_copy() {
         "    var acc = Acc(items: [1], n: 0)\n    var nx = pack(acc.items, n)\n    nx.items[0] = 9\n    acc.items = [5]\n    acc.items[0] + nx.items[0]\n",
         // An early break that does not read `acc` before `acc = nx` stays copy-free.
         "    var acc = Acc(items: [], n: 0)\n    var i = 0\n    while i < n:\n        var nx = pack(acc.items, i)\n        nx.items.push(i)\n        if n < 0:\n            break\n        acc = nx\n        i = i + 1\n    acc.items.len()\n",
-        // An early continue that does not read `acc` before `acc = nx` stays copy-free.
-        "    var acc = Acc(items: [], n: 0)\n    var i = 0\n    while i < n:\n        var nx = pack(acc.items, i)\n        nx.items.push(i)\n        i = i + 1\n        if i < 0:\n            continue\n        acc = nx\n    acc.items.len()\n",
+        // A hoistable early continue that does not read `acc` before `acc = nx` stays copy-free.
+        "    var acc = Acc(items: [], n: 0)\n    var i = 0\n    while i < n:\n        var nx = pack(acc.items, i)\n        nx.items.push(i)\n        if i < 0:\n            continue\n        acc = nx\n        i = i + 1\n    acc.items.len()\n",
     ] {
         let src = format!("{ACC}fn f(n: i64) -> i64:\n{body}");
         assert_eq!(copies_in(&src, "f"), 0, "{body}");
@@ -1821,31 +1838,68 @@ fn source_still_readable_after_the_store_copies() {
     }
 }
 
-/// An exit between the store and the overwrite (`if c: break`, also one
-/// that reads the source) keeps base
-/// cost for the stores base never copied, a call result holder and a whole
-/// value-struct local: the copy ran once per iteration, 16k iterations
-/// 0.05 s / 48 MB on base -> 1.62 s / 2.0 GB. The buffer read on the exit path
-/// then shares the holder's writes, wrong as on base:
-/// doc/08_tracking/bug/db/stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17.sdn.
-/// An array local or a literal slot, which base already copied, keeps the copy.
+/// Fable decision 2026-12-23 #8 (bug
+/// stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17):
+/// value semantics win. A non-hoisted exit between the new holder's creation
+/// and the overwrite copies when the old holder can still be observed after
+/// the exit (`break` with live source, `continue`, `return acc.items.len()`,
+/// `me` method early `return` with caller-visible `self`); exits after which
+/// the old holder is dead (`return 0`, `break` with dead source) and pure
+/// exits hoisted before the holder window (`if j == 2: break` directly after
+/// `nx.items.push(j)`) keep 0 copies.
 #[test]
 fn exit_before_overwrite_keeps_base_cost() {
     let lp = |store: &str, push: &str, exit: &str, put: &str| {
         format!("{ACC}fn f(n: i64) -> i64:\n    var acc = Acc(items: [], n: 0)\n    var buf: [i64] = []\n    var j = 0\n    while j < n:\n        {store}\n        {push}\n        j = j + 1\n        if j == 2:\n            {exit}\n        {put}\n    acc.items.len() + buf.len()\n")
     };
-    for exit in ["break", "continue", "return 0", "return acc.items.len() + buf.len()"] {
+    // Dead-after-exit `return 0`: old holder `acc` is dead, so call-result
+    // holder and whole value-struct local keep 0 copies.
+    let pack_dead = lp("var nx = pack(acc.items, j)", "nx.items.push(j)", "return 0", "acc = nx");
+    assert_eq!(copies_in(&pack_dead, "f"), 0, "{pack_dead}");
+    let whole_dead = lp("var nx = acc", "nx.items.push(j)", "return 0", "acc = nx");
+    assert_eq!(copies_in(&whole_dead, "f"), 0, "{whole_dead}");
+
+    // Non-hoisted exits where `acc` is still live/read after the exit MUST copy
+    // so value semantics win (interpreter == JIT).
+    for exit in ["break", "continue", "return acc.items.len() + buf.len()"] {
         let pack = lp("var nx = pack(acc.items, j)", "nx.items.push(j)", exit, "acc = nx");
-        assert_eq!(copies_in(&pack, "f"), 0, "{pack}");
+        assert!(copies_in(&pack, "f") >= 1, "{pack}");
         let whole = lp("var nx = acc", "nx.items.push(j)", exit, "acc = nx");
-        assert_eq!(copies_in(&whole, "f"), 0, "{whole}");
+        assert!(copies_in(&whole, "f") >= 1, "{whole}");
+    }
+    for exit in ["break", "continue", "return 0", "return acc.items.len() + buf.len()"] {
         let array = lp("var a = buf", "a.push(j)", exit, "buf = a");
         assert!(copies_in(&array, "f") >= 1, "{array}");
         let slot = lp("var nx = Acc(items: acc.items, n: j)", "nx.items.push(j)", exit, "acc = nx");
         assert!(copies_in(&slot, "f") >= 1, "{slot}");
     }
+
+    // Hoisted pure non-`nx` exit directly after `nx.items.push(j)` stays 0-copy.
+    let hoisted = format!(
+        "{ACC}fn f(n: i64, stop: i64) -> i64:\n    var acc = Acc(items: [], n: 0)\n    var j = 0\n    while j < n:\n        var nx = pack(acc.items, j)\n        nx.items.push(j)\n        if j == stop:\n            break\n        acc = nx\n        j = j + 1\n    acc.items.len()\n"
+    );
+    assert_eq!(copies_in(&hoisted, "f"), 0, "{hoisted}");
+
+    // Non-hoistable exits (depends on `nx` or calls a function) MUST copy when
+    // `acc` is live after the loop, and stay 0-copy when `acc` is dead after exit.
+    let newval_live = format!(
+        "{ACC}fn f(n: i64, stop: i64) -> i64:\n    var acc = Acc(items: [], n: 0)\n    var j = 0\n    while j < n:\n        var nx = pack(acc.items, j)\n        nx.items.push(j)\n        if nx.items.len() == stop + 1:\n            break\n        acc = nx\n        j = j + 1\n    acc.items.len()\n"
+    );
+    assert!(copies_in(&newval_live, "f") >= 1, "{newval_live}");
+
+    let call_live = format!(
+        "{ACC}fn should_stop(j: i64, stop: i64) -> bool:\n    j == stop\n\nfn f(n: i64, stop: i64) -> i64:\n    var acc = Acc(items: [], n: 0)\n    var j = 0\n    while j < n:\n        var nx = pack(acc.items, j)\n        nx.items.push(j)\n        if should_stop(j, stop):\n            break\n        acc = nx\n        j = j + 1\n    acc.items.len()\n"
+    );
+    assert!(copies_in(&call_live, "f") >= 1, "{call_live}");
+
+    let newval_dead_break = format!(
+        "{ACC}fn f(n: i64, stop: i64) -> i64:\n    var acc = Acc(items: [], n: 0)\n    var j = 0\n    while j < n:\n        var nx = pack(acc.items, j)\n        nx.items.push(j)\n        if nx.items.len() == stop + 1:\n            break\n        acc = nx\n        j = j + 1\n    j\n"
+    );
+    assert_eq!(copies_in(&newval_dead_break, "f"), 0, "{newval_dead_break}");
+
+    // `me` method early `return` leaves `self` observable by caller -> must copy!
     let me = format!("{ACC}struct Holder:\n    items: [i64]\n\nimpl Holder:\n    me step(x: i64):\n        var st = pack(self.items, x)\n        st.items.push(x)\n        if x == 2:\n            return\n        self.items = st.items\n\nfn main():\n    var h = Holder(items: [])\n    h.step(1)\n");
-    assert_eq!(result_holder_copies(&me, "Holder.step"), 0);
+    assert!(result_holder_copies(&me, "Holder.step") >= 1);
 }
 
 /// Bug value_struct_stored_twice_shares_array_field_2026-12-15: value-struct
@@ -2445,4 +2499,372 @@ fn driver() -> i64:
     sub.len()
 ";
     assert!(lenient_copies_in(src, "driver") >= 1);
+}
+
+#[test]
+fn pre_write_exit_with_surviving_or_returned_holder_copies() {
+    // Repro 3a: outer `nx` survives `break` before first write and mutates
+    // `nx.items` after the loop while `acc` is still live.
+    let outer_break = "\
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(a: [i64], n: i64) -> Acc:
+    Acc(items: a, n: n)
+
+fn driver() -> i64:
+    var acc = Acc(items: [10], n: 0)
+    var nx = Acc(items: [], n: 0)
+    var j = 0
+    while j < 3:
+        j = j + 1
+        nx = pack(acc.items, j)
+        if j == 1:
+            break
+        acc = nx
+    nx.items.push(99)
+    acc.items.len()
+";
+    assert!(copies_in(outer_break, "driver") >= 1);
+
+    // Repro 3b: `return nx` escapes the new holder before `self.items = nx.items`.
+    let return_holder = "\
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(a: [i64], n: i64) -> Acc:
+    Acc(items: a, n: n)
+
+struct Holder:
+    items: [i64]
+
+impl Holder:
+    me try_take(stop: bool) -> Acc:
+        var nx = pack(self.items, 1)
+        if stop:
+            return nx
+        self.items = nx.items
+        nx
+";
+    assert!(copies_in(return_holder, "Holder.try_take") >= 1);
+
+    // Pass-2 Repro 2a: stashing `nx` into a class field inside a pre-write
+    // early-exit branch before `return` must copy at `pack(self.acc.items, 1)`
+    // even though `nx.items.push(1)` happens after the `if stop:` statement.
+    let stash_field = "\
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(a: [i64], n: i64) -> Acc:
+    Acc(items: a, n: n)
+
+class Sink:
+    var saved: Acc
+
+struct Holder:
+    acc: Acc
+
+impl Holder:
+    me try_stash(mut sink: Sink, stop: bool):
+        var nx = pack(self.acc.items, 1)
+        if stop:
+            sink.saved = nx
+            return
+        nx.items.push(1)
+        self.acc = nx
+";
+    assert!(copies_in(stash_field, "Holder.try_stash") >= 1);
+
+    // Pass-2 Repro 2b: passing `nx` to a helper call inside a pre-write
+    // early-exit branch before `return` must copy at `pack(self.acc.items, 1)`.
+    let stash_call = "\
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(a: [i64], n: i64) -> Acc:
+    Acc(items: a, n: n)
+
+class Sink:
+    var saved: Acc
+
+fn stash(mut sink: Sink, a: Acc):
+    sink.saved = a
+
+struct Holder:
+    acc: Acc
+
+impl Holder:
+    me try_stash_call(mut sink: Sink, stop: bool):
+        var nx = pack(self.acc.items, 1)
+        if stop:
+            stash(sink, nx)
+            return
+        nx.items.push(1)
+        self.acc = nx
+";
+    assert!(copies_in(stash_call, "Holder.try_stash_call") >= 1);
+
+    // Pass-3 Repro 1a: `StructInit` + 0-arg `MethodCall` inside a pre-write exit.
+    let stash_runner = "\
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(a: [i64], n: i64) -> Acc:
+    Acc(items: a, n: n)
+
+class Sink:
+    var saved: Acc
+
+class Stasher:
+    var sink: Sink
+    var acc: Acc
+
+impl Stasher:
+    me run():
+        self.sink.saved = self.acc
+
+struct Holder:
+    acc: Acc
+
+impl Holder:
+    me try_stash_runner(mut sink: Sink, stop: bool):
+        var nx = pack(self.acc.items, 1)
+        if stop:
+            Stasher(sink: sink, acc: nx).run()
+            return
+        nx.items.push(1)
+        self.acc = nx
+";
+    assert!(copies_in(stash_runner, "Holder.try_stash_runner") >= 1);
+
+    // Pass-3 Repro 1b: out-of-order named args (`LetIn`) inside a pre-write exit.
+    let stash_named = "\
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(a: [i64], n: i64) -> Acc:
+    Acc(items: a, n: n)
+
+class Sink:
+    var saved: Acc
+
+fn next_tag() -> i64:
+    1
+
+fn stash_tagged(tag: i64, mut sink: Sink, a: Acc):
+    sink.saved = a
+
+struct Holder:
+    acc: Acc
+
+impl Holder:
+    me try_stash_named(mut sink: Sink, stop: bool):
+        var nx = pack(self.acc.items, 1)
+        if stop:
+            stash_tagged(a: nx, tag: next_tag(), sink: sink)
+            return
+        nx.items.push(1)
+        self.acc = nx
+";
+    assert!(copies_in(stash_named, "Holder.try_stash_named") >= 1);
+
+    // Pass-3 Repro 1c: `for item in [nx]:` inside a pre-write exit.
+    let stash_for = "\
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(a: [i64], n: i64) -> Acc:
+    Acc(items: a, n: n)
+
+class Sink:
+    var saved: Acc
+
+struct Holder:
+    acc: Acc
+
+impl Holder:
+    me try_stash_for(mut sink: Sink, stop: bool):
+        var nx = pack(self.acc.items, 1)
+        if stop:
+            for item in [nx]:
+                sink.saved = item
+            return
+        nx.items.push(1)
+        self.acc = nx
+";
+    assert!(copies_in(stash_for, "Holder.try_stash_for") >= 1);
+
+    // Pass-3 Repro 2: closure-captured `acc` remains observable on `return read_len()`.
+    let closure_capture = "\
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(a: [i64], n: i64) -> Acc:
+    Acc(items: a, n: n)
+
+fn leak_via_closure() -> i64:
+    var acc = Acc(items: [1, 2, 3], n: 0)
+    val read_len = \\: acc.items.len()
+    var nx = pack(acc.items, 1)
+    nx.items.push(99)
+    if nx.items.len() == 4:
+        return read_len()
+    acc = nx
+    acc.items.len()
+";
+    assert!(copies_in(closure_capture, "leak_via_closure") >= 1);
+
+    // Pass-4 Repro 3a: escaping holder via out-of-order named args inside `Index.index`.
+    let stash_in_index = "\
+struct Boxed:
+    v: i64
+
+struct Acc:
+    items: [i64]
+    boxes: [Boxed]
+
+fn pack(a: [i64], bs: [Boxed]) -> Acc:
+    Acc(items: a, boxes: bs)
+
+class Sink:
+    var saved: Acc
+
+fn next_tag() -> i64:
+    1
+
+fn stash_tagged_zero(tag: i64, mut sink: Sink, a: Acc) -> i64:
+    sink.saved = a
+    0
+
+struct Holder:
+    acc: Acc
+
+impl Holder:
+    me try_stash_in_index(mut sink: Sink, stop: bool):
+        var nx = pack(self.acc.items, self.acc.boxes)
+        if stop:
+            if nx.boxes[stash_tagged_zero(a: nx, tag: next_tag(), sink: sink)].v == 7:
+                return
+        nx.items.push(1)
+        self.acc = nx
+";
+    assert!(copies_in(stash_in_index, "Holder.try_stash_in_index") >= 1);
+
+    // Pass-4 Repro 3b: 0-arg UFCS method on array place escaping the array.
+    let stash_ufcs = "\
+var G_SINK: [[i64]] = []
+
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(a: [i64], n: i64) -> Acc:
+    Acc(items: a, n: n)
+
+fn stash_arr(xs: [i64]) -> i64:
+    G_SINK.push(xs)
+    0
+
+struct Holder:
+    acc: Acc
+
+impl Holder:
+    me try_stash_ufcs(stop: bool):
+        var nx = pack(self.acc.items, 1)
+        if stop:
+            if nx.items.stash_arr() == 0:
+                return
+        nx.items.push(1)
+        self.acc = nx
+";
+    assert!(copies_in(stash_ufcs, "Holder.try_stash_ufcs") >= 1);
+}
+
+#[test]
+fn transfer_exit_walk_frees_on_match_and_if_expr_continue() {
+    let calls_in_jit = |source: &str, function: &str, callee: &str| -> usize {
+        let mut parser = simple_parser::Parser::new(source);
+        let ast = parser.parse().expect("parse failed");
+        let hir_module = crate::hir::lower(&ast).expect("hir lower failed");
+        let mir = crate::mir::lower::lower_to_mir_jit(&hir_module).expect("jit MIR lower failed");
+        let f = mir
+            .functions
+            .iter()
+            .find(|f| f.name == function)
+            .unwrap_or_else(|| panic!("function {function} not found"));
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name(callee)))
+            .count()
+    };
+
+    // Pass-5 P1-1: `continue` inside `HirStmt::Let` + `HirExprKind::LetIn` (`match`)
+    // must record `nx` in `transfer_exit_locals` and free `nx` + its copied array.
+    let match_cont = "\
+struct Box:
+    items: [i64]
+    tag: i64
+
+fn pack(items: [i64], tag: i64) -> Box:
+    Box(items: items, tag: tag)
+
+fn match_continue() -> i64:
+    var acc = Box(items: [1, 2, 3, 4], tag: 0)
+    var j = 0
+    while j < 10:
+        j = j + 1
+        var nx = pack(acc.items, j)
+        nx.items.push(j)
+        val step = match j % 2:
+            case 1: continue
+            case _: 1
+        nx.tag = nx.tag + step
+        acc = nx
+    acc.items.len() + acc.tag
+";
+    let if_expr_cont = "\
+struct Box:
+    items: [i64]
+    tag: i64
+
+fn pack(items: [i64], tag: i64) -> Box:
+    Box(items: items, tag: tag)
+
+fn if_expr_continue() -> i64:
+    var acc = Box(items: [1, 2, 3, 4], tag: 0)
+    var j = 0
+    while j < 10:
+        j = j + 1
+        var nx = pack(acc.items, j)
+        nx.items.push(j)
+        val step = if j % 2 == 1:
+            continue
+        else:
+            1
+        nx.tag = nx.tag + step
+        acc = nx
+    acc.items.len() + acc.tag
+";
+    assert!(copies_in(match_cont, "match_continue") >= 1);
+    let mc_frees = calls_in_jit(match_cont, "match_continue", "rt_array_free");
+    let ic_frees = calls_in_jit(if_expr_cont, "if_expr_continue", "rt_array_free");
+    // 1 free on `acc = nx`, 1 free on `match`/`if` `continue` exit, plus block/final drops.
+    assert!(
+        mc_frees >= 3,
+        "continue inside match LetIn must emit transfer-exit array free (got mc_frees={mc_frees}, ic_frees={ic_frees})"
+    );
+    assert!(copies_in(if_expr_cont, "if_expr_continue") >= 1);
+    assert!(
+        ic_frees >= 3,
+        "continue inside if-expression Let must emit transfer-exit array free (got ic_frees={ic_frees})"
+    );
 }

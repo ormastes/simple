@@ -1,0 +1,69 @@
+# @req REQ-SSPEC-LIB
+# @cover test/fixture/mem_infra/gpu_device_leak_workload.spl
+# @cover test/01_unit/lib/mem_infra/gpu_device_leak_spec.spl
+"""
+# Prevention spec: GPU device-leak workload allocation failure propagation
+
+Prevention specification for `gpu_device_leak_spec_reports_failed_allocation_as_leak_count_2026-12-25`:
+verifies directly in `--mode=interpreter` (without requiring a physical GPU) that:
+1. `test/fixture/mem_infra/gpu_device_leak_workload.spl` checks both `cuda_mem_alloc`
+   results (`<= 0`) and formats a named CUDA error via `cuda_get_error_string`.
+2. The failure-reporting parser used by `gpu_device_leak_spec.spl` propagates
+   `cuda_mem_alloc failed ...` loudly for OOM (`-2`), uninitialized (`-3`), null
+   pointer (`0`), and non-zero exits, and never skips or passes when an allocation
+   failure is recorded.
+"""
+# @tag: unit, runtime, memory, gpu, m7
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
+fn _extract_text_field(output: text, key: text) -> text:
+    val idx = output.find(key)
+    if idx < 0:
+        return ""
+    val start = idx + key.len()
+    val rest = output.substring(start, output.len())
+    val nl = rest.find("\n")
+    val field = if nl < 0: rest else: rest.substring(0, nl)
+    field.trim()
+
+fn _alloc_failure_message(output: text, err: text, code: i64) -> text:
+    val recorded = _extract_text_field(output, "gpu_device_leak_workload: alloc_error=")
+    if recorded != "":
+        return recorded
+    if code != 0 and not output.contains("no_cuda"):
+        val detail = err.trim()
+        if detail != "":
+            return "cuda_mem_alloc failed: workload exited with code {code}: {detail}"
+        return "cuda_mem_alloc failed: workload exited with code {code}"
+    ""
+
+describe "gpu_device_leak allocation failure prevention":
+    it "propagates named CUDA_ERROR_OUT_OF_MEMORY and CUDA_ERROR_NOT_INITIALIZED errors instead of leak count 0":
+        val oom = "gpu_device_leak_workload: live_before=0\ngpu_device_leak_workload: live_after_balanced=0\ngpu_device_leak_workload: alloc_error=cuda_mem_alloc failed (leaked): CUDA_ERROR_OUT_OF_MEMORY (code=-2)\n"
+        expect(_alloc_failure_message(oom, "", 1)).to_equal("cuda_mem_alloc failed (leaked): CUDA_ERROR_OUT_OF_MEMORY (code=-2)")
+
+        val not_init = "gpu_device_leak_workload: live_before=0\ngpu_device_leak_workload: alloc_error=cuda_mem_alloc failed (balanced): CUDA_ERROR_NOT_INITIALIZED (code=-3)\n"
+        expect(_alloc_failure_message(not_init, "", 1)).to_equal("cuda_mem_alloc failed (balanced): CUDA_ERROR_NOT_INITIALIZED (code=-3)")
+
+        val null_ptr = "gpu_device_leak_workload: live_before=0\ngpu_device_leak_workload: alloc_error=cuda_mem_alloc failed (leaked): CUDA_ERROR_NULL_POINTER (code=0)\n"
+        expect(_alloc_failure_message(null_ptr, "", 1)).to_equal("cuda_mem_alloc failed (leaked): CUDA_ERROR_NULL_POINTER (code=0)")
+
+    it "never skips or passes when alloc_error is present alongside no_cuda or non-zero exit":
+        val mixed = "gpu_device_leak_workload: no_cuda\ngpu_device_leak_workload: alloc_error=cuda_mem_alloc failed (leaked): CUDA_ERROR_OUT_OF_MEMORY (code=-2)\n"
+        expect(_alloc_failure_message(mixed, "", 1)).to_contain("CUDA_ERROR_OUT_OF_MEMORY")
+        expect(_alloc_failure_message("gpu_device_leak_workload: live_before=0\n", "NV_ERR_NO_MEMORY", 1)).to_contain("NV_ERR_NO_MEMORY")
+        expect(_alloc_failure_message("gpu_device_leak_workload: no_cuda\n", "", 0)).to_equal("")
+
+    it "verifies the workload fixture checks both cuda_mem_alloc calls and formats named errors":
+        val fixture = file_read_text("test/fixture/mem_infra/gpu_device_leak_workload.spl")
+        expect(fixture).to_contain("if balanced_ptr <= 0:")
+        expect(fixture).to_contain("if leaked_ptr <= 0:")
+        expect(fixture).to_contain("cuda_get_error_string(rc)")
+        expect(fixture).to_contain("gpu_device_leak_workload: alloc_error=cuda_mem_alloc failed")
+
+    it "verifies gpu_device_leak_spec guards every test against allocation failures":
+        val spec = file_read_text("test/01_unit/lib/mem_infra/gpu_device_leak_spec.spl")
+        expect(spec).to_contain("assert_no_alloc_failure(out, err, code)")
+        expect(spec).to_contain("gpu_device_leak_workload: alloc_error=")

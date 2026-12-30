@@ -1,0 +1,153 @@
+# reason: provider boundary carries deadlines, byte caps and policy switches
+#![allow(primitive_api)]
+# Update provider for SPM-owned portable installs: packages whose active
+# generation lives in the durable SPM store.
+#
+# Installed identity comes from the active generation's own descriptor (the
+# store receipt keeps the newer version across a rollback, so it is not used).
+# Candidates come from the store catalog by default. An HTTPS feed is used only
+# when SIMPLE_SPM_UPDATE_FEED names one; it can announce a version, and nothing
+# in it is ever used as a path, a command or permission to install.
+
+use app.spm.install_descriptor.{SpmInstallDescriptor, decode_install_descriptor_sdn, validate_descriptor_id}
+use app.spm.prerelease_policy.{
+    SpmPrereleaseModeV1, SpmPrereleaseOpV1, SpmPrereleaseVerdictV1, SpmReleaseChannelKindV1,
+    check_version_permitted_v1, classify_version_channel_v1
+}
+use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
+use app.spm.store_manager.{default_store_dir, store_info, store_install_from_source, store_verify}
+use app.spm.updates.policy.{version_is_newer}
+use app.spm.updates.types.{CheckLimits, InstalledIdentity, OwnerAction, ProviderObservation, UpdateProvider}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.package.store.{peek_active_pointer}
+
+val PORTABLE_OWNER: text = "spm-portable"
+val MAX_DESCRIPTOR_BYTES: i64 = 65536
+
+pub struct PortableProvider:
+    store_dir: text
+    pkg_id: text
+    # "" = store catalog only.
+    feed_base: text
+
+pub fn portable_provider(store_dir: text, pkg_id: text) -> PortableProvider:
+    PortableProvider(
+        store_dir: if store_dir.trim() != "": store_dir.trim() else: default_store_dir(),
+        pkg_id: pkg_id.trim(), feed_base: env_get("SIMPLE_SPM_UPDATE_FEED").trim())
+
+# Package id when `exe_path` runs from a generation of this store, else "".
+pub fn portable_package_of_executable(store_dir: text, exe_path: text) -> text:
+    val base = if store_dir.trim() != "": store_dir.trim() else: default_store_dir()
+    val prefix = "{base}/packages/"
+    if not exe_path.starts_with(prefix):
+        return ""
+    val parts = exe_path.substring(prefix.byte_len(), exe_path.byte_len()).split("/")
+    if parts.len() < 5 or parts[1] != "generations" or parts[3] != "files":
+        return ""
+    match validate_descriptor_id(parts[0], "pkg_id"):
+        case Ok(id): id
+        case Err(_): ""
+
+# Classify one candidate descriptor. Pure apart from the policy lookup.
+fn _classify(identity: InstalledIdentity, desc: SpmInstallDescriptor) -> ProviderObservation:
+    if desc.pkg_id != identity.pkg_id:
+        return ProviderObservation.Unavailable("candidate names another package", 0)
+    if not version_is_newer(desc.version, identity.version):
+        return ProviderObservation.Current
+    val kind = if _channel(desc.channel) == "stable": SpmReleaseChannelKindV1.Stable else: SpmReleaseChannelKindV1.BetaRc
+    val candidate_is_stable = kind == SpmReleaseChannelKindV1.Stable and
+        classify_version_channel_v1(desc.version) == SpmReleaseChannelKindV1.Stable
+    # A stable release supersedes an installed prerelease; otherwise the
+    # channel must match what is installed.
+    if not candidate_is_stable and _channel(desc.channel) != identity.channel:
+        return ProviderObservation.Current
+    match load_effective_prerelease_policy_v1("", desc.pkg_id, SpmPrereleaseModeV1.Inherit):
+        case Err(e): ProviderObservation.Unavailable(e, 0)
+        case Ok(policy):
+            match check_version_permitted_v1(SpmPrereleaseOpV1.Download, policy, desc.version, kind):
+                case SpmPrereleaseVerdictV1.Blocked(_): ProviderObservation.Current
+                case SpmPrereleaseVerdictV1.Permitted:
+                    ProviderObservation.Release("{desc.pkg_id}@{desc.version}", desc.version, 0)
+
+fn _channel(raw: text) -> text:
+    if raw.trim() == "": "stable" else: raw.trim()
+
+# Decode an owned feed body: one install descriptor within `max_bytes`.
+pub fn observe_feed_body(identity: InstalledIdentity, body: text, max_bytes: i64) -> ProviderObservation:
+    if body.byte_len() > max_bytes:
+        return ProviderObservation.Unavailable("feed is larger than {max_bytes} bytes", 0)
+    match decode_install_descriptor_sdn(body):
+        case Err(e): ProviderObservation.Unavailable("malformed feed: {e}", 0)
+        case Ok(desc): _classify(identity, desc)
+
+fn _observe_feed(base: text, identity: InstalledIdentity, limits: CheckLimits) -> ProviderObservation:
+    if not base.starts_with("https://"):
+        return ProviderObservation.Unavailable("the update feed must use https", 0)
+    # The absolute path keeps the lookup off ambient PATH. The process bound is
+    # a second limit in case the client ignores its own.
+    val reply = process_run_bounded("/usr/bin/curl", [
+        "--silent", "--show-error", "--fail", "--proto", "=https", "--max-redirs", "0",
+        "--max-time", "{limits.deadline_ms / 1000}", "--max-filesize", "{limits.max_bytes}",
+        "{base}/{identity.pkg_id}.sdn"
+    ], limits.deadline_ms, limits.max_bytes + 1)
+    if reply.2 != 0:
+        return ProviderObservation.Unavailable("feed request failed (exit {reply.2})", 0)
+    observe_feed_body(identity, reply.0, limits.max_bytes)
+
+fn _generation_id(version: text) -> text:
+    "v" + version.replace("+", "_")
+
+impl UpdateProvider for PortableProvider:
+    fn owner() -> text:
+        PORTABLE_OWNER
+
+    fn needs_network() -> bool:
+        self.feed_base != ""
+
+    fn installed() -> Result<InstalledIdentity, text>:
+        val id = validate_descriptor_id(self.pkg_id, "pkg_id")?
+        val root = "{self.store_dir}/packages/{id}"
+        # Read on the interactive path, so the payload is not hashed here;
+        # `apply` verifies the generation it installed.
+        val active = match peek_active_pointer(root):
+            case Ok(ptr): ptr
+            case Err(_): return Err("'{id}' is not installed in the SPM store")
+        val generation = validate_descriptor_id(active.generation, "generation")?
+        val source = file_read_regular_no_follow_bounded(
+            "{root}/generations/{generation}/files/.spm-descriptor.sdn", MAX_DESCRIPTOR_BYTES)?
+        val desc = decode_install_descriptor_sdn(source)?
+        if desc.pkg_id != id:
+            return Err("generation '{generation}' belongs to '{desc.pkg_id}', not '{id}'")
+        Ok(InstalledIdentity(
+            pkg_id: id, owner: PORTABLE_OWNER, build: "{desc.version}@{generation}",
+            version: desc.version, channel: _channel(desc.channel), install_root: root))
+
+    fn observe(identity: InstalledIdentity, limits: CheckLimits) -> ProviderObservation:
+        if self.feed_base != "":
+            return _observe_feed(self.feed_base, identity, limits)
+        match store_info(self.store_dir, identity.pkg_id):
+            case None: ProviderObservation.Current
+            case Some(desc): _classify(identity, desc)
+
+    fn action(identity: InstalledIdentity, version: text) -> Result<OwnerAction, text>:
+        if version == "":
+            return Err("SPM store updates need an exact version")
+        Ok(OwnerAction(
+            summary: "Install {identity.pkg_id} {version} as a new store generation; the current one is kept for rollback.",
+            command: "simple spm app updates open {identity.pkg_id} --apply"))
+
+    # Only a release the local catalog itself carries can be installed. A feed
+    # announcement alone gives no source and no authority.
+    fn apply(identity: InstalledIdentity, version: text) -> Result<InstalledIdentity, text>:
+        match store_info(self.store_dir, identity.pkg_id):
+            case None: Err("'{identity.pkg_id}' is not in the store catalog")
+            case Some(desc):
+                if desc.version != version:
+                    return Err("the store catalog has {desc.version}, not {version}; refresh the catalog first")
+                val _ = store_install_from_source(self.store_dir, desc, _generation_id(version))?
+                val _v = store_verify(self.store_dir, identity.pkg_id)?
+                self.installed()
+
+export PortableProvider, portable_provider, portable_package_of_executable, observe_feed_body

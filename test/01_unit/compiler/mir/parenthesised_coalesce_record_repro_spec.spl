@@ -1,0 +1,53 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Parenthesised ?? fallback on optional record reproducer
+
+Reproducer for `mir_null_coalesce_parenthesised_default_refused_2026-12-24`:
+`a ?? (b ?? c)` with optional records of the same nominal owner used to fail
+MIR lowering with `null coalesce fallback does not match declared record owner`
+because `null_coalesce_optional_fallback_type` had no answer for a `NullCoalesce`
+expression on the right-hand side.
+"""
+
+use std.io.{file_read}
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+val FIXTURE_PATH = "test/fixtures/repro/vpclean_r2d/nested_coalesce_record.spl"
+
+fn lower_diagnostics(source: text, filename: text) -> (MirModule, text):
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for error in hir_lowering.errors:
+        errors = errors.push("HIR: " + error.message)
+    for error in lowering.errors:
+        errors = errors.push("MIR: " + error.message)
+    if mir.functions.len() == 0:
+        errors = errors.push("no lowered functions")
+    (mir, errors.join("\n"))
+
+describe "parenthesised null-coalesce optional record reproducer":
+    it "lowers the vpclean_r2d nested_coalesce_record fixture without MIR errors":
+        step("Read and MIR-lower test/fixtures/repro/vpclean_r2d/nested_coalesce_record.spl")
+        val source = file_read(FIXTURE_PATH)
+        expect(source.len()).to_be_greater_than(0)
+        val (mir, errs) = lower_diagnostics(source, FIXTURE_PATH)
+        expect(errs).to_equal("")
+        expect(mir.functions.len()).to_be_greater_than(2)
+
+    it "lowers parenthesised a ?? (b ?? c) on local optional record variables":
+        step("Lower a ?? (b ?? c) where a, b, c are all Ty?")
+        val source = "struct Ty:\n    span: i64\nfn pick(a: Ty?, b: Ty?, c: Ty?) -> Ty?:\n    a ?? (b ?? c)\n"
+        val (_mir, errs) = lower_diagnostics(source, "paren_vars.spl")
+        expect(errs).to_equal("")

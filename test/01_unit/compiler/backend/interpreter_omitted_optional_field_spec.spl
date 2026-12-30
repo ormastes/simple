@@ -1,0 +1,102 @@
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: omitted optional struct/class fields default to None
+
+When a struct or class declares an optional field `v: i64?` with no explicit
+default expression and a constructor call omits it (`S(b: 2)`), reading `t.v`
+previously failed with `no such field: v`. Omitted optional fields must be
+initialized to `None`; omitted non-optional fields without a default must still
+fail.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interp_omit_run(source: text) -> text:
+    val module = parse_full_frontend(source, "omit_opt.spl", "omit_opt", Logger(level: 0))
+    var lowering = HirLowering.with_filename("omit_opt.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        if not error.message.starts_with("[W-"):
+            return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.Bool(b))): "bool:" + b.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter omitted optional struct and class fields":
+    it "coalesces an omitted optional struct field to the fallback":
+        val src =
+            "struct S:\n" +
+            "    b: i64\n" +
+            "    v: i64?\n" +
+            "fn pick() -> text:\n" +
+            "    val t = S(b: 2)\n" +
+            "    \"\{t.v ?? 40}\"\n" +
+            "fn main() -> text:\n" +
+            "    pick()\n"
+        expect(interp_omit_run(src)).to_equal("40")
+
+    it "compares an omitted optional struct field equal to None":
+        val src =
+            "struct S:\n" +
+            "    b: i64\n" +
+            "    v: i64?\n" +
+            "fn main() -> bool:\n" +
+            "    val t = S(b: 2)\n" +
+            "    t.v == None\n"
+        expect(interp_omit_run(src)).to_equal("bool:true")
+
+    it "initializes omitted middle optional struct and text? fields without shifting later fields":
+        val src =
+            "struct S:\n" +
+            "    b: i64\n" +
+            "    v: i64?\n" +
+            "    s: text?\n" +
+            "    w: i64\n" +
+            "fn main() -> text:\n" +
+            "    val t = S(b: 2, w: 7)\n" +
+            "    \"\{t.b} \{t.v ?? 40} \{t.s ?? \"fb\"} \{t.w}\"\n"
+        expect(interp_omit_run(src)).to_equal("2 40 fb 7")
+
+    it "initializes omitted optional class fields to None":
+        val src =
+            "class C:\n" +
+            "    b: i64\n" +
+            "    v: i64?\n" +
+            "fn main() -> text:\n" +
+            "    val c = C(b: 2)\n" +
+            "    \"\{c.v ?? 40}\"\n"
+        expect(interp_omit_run(src)).to_equal("40")
+
+    it "keeps an explicit default value over None":
+        val src =
+            "struct S:\n" +
+            "    b: i64\n" +
+            "    v: i64? = Some(9)\n" +
+            "fn main() -> text:\n" +
+            "    val t = S(b: 2)\n" +
+            "    \"\{t.v ?? 40}\"\n"
+        expect(interp_omit_run(src)).to_equal("9")
+
+    it "still rejects an omitted non-optional field without a default":
+        val src =
+            "struct S:\n" +
+            "    b: i64\n" +
+            "    r: i64\n" +
+            "fn main() -> i64:\n" +
+            "    val t = S(b: 2)\n" +
+            "    t.r\n"
+        val out = interp_omit_run(src)
+        expect(out.starts_with("hir:") or out.starts_with("err:")).to_equal(true)

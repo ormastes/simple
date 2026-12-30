@@ -1,0 +1,100 @@
+# @cover src/compiler/70.backend/backend/simpleos_native_symbols.spl
+# @cover src/compiler/70.backend/backend/simpleos_native_guards.spl
+# @cover src/lib/nogc_sync_mut/terminal/credential/config_parser.spl
+# @req REQ-SSPEC-UNIT
+"""Reproducer for `status_zero_callers_left_alone_2026-12-23`.
+
+Verifies that:
+1. All 20 status-zero-is-success `rt_*` symbols across the six callers
+   (snapshot_links, linux_process_owner, process_ops, piped_byte_endpoint_v1,
+   windows_private_file_v1, directory_roots_v1, config_parser) are on the
+   linker refusal list and rejected by `simpleos_rt_symbol_is_optional_backend`
+   and `simpleos_check_no_fabricated_rt_stubs`.
+2. `config_write_atomic`'s mode selector treats `0` from `rt_file_mode` as
+   unknown (falling back to 0600/0644 instead of writing a 0000 file).
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{process_run, file_write, file_delete, dir_create_all, getpid, host_os}
+use compiler.backend.simpleos_native_symbols.{
+    status_zero_refused_rt_symbols_v1,
+    status_zero_refused_rt_symbol_v1,
+    simpleos_rt_symbol_is_optional_backend
+}
+use compiler.backend.simpleos_native_guards.{simpleos_check_no_fabricated_rt_stubs}
+use compiler.backend.llvm_native_link.{hosted_nm_fabricated_extern_names}
+use std.terminal.credential.config_parser.{_config_write_mode_to_keep}
+
+describe "status-zero runtime symbol refusal list":
+    it "covers all six callers' status-zero rt_* symbols and excludes them from optional allowlists":
+        val required = [
+            "rt_snapshot_symlink_create_nofollow_v1",
+            "rt_snapshot_symlink_match_nofollow_v1",
+            "rt_snapshot_readonly_nofollow_v1",
+            "rt_linux_group_cancel_v1",
+            "rt_linux_group_parent_release_v1",
+            "rt_linux_group_stream_admit_v2",
+            "rt_linux_group_stream_release_inherited_v2",
+            "rt_linux_group_stream_collect_no_child_v2",
+            "rt_linux_group_stream_admit_profiled_v3",
+            "rt_linux_group_stream_verify_broker_profiled_v3",
+            "rt_process_validate_piped_ref_v1",
+            "rt_process_validate_piped_owned_v2",
+            "rt_process_validate_byte_endpoint_v1",
+            "rt_windows_private_publish_v1",
+            "rt_windows_private_file_write_v1",
+            "rt_sosix_directory_pair_revalidate_v1",
+            "rt_sosix_directory_pair_check_v1",
+            "rt_sosix_directory_pair_close_v1",
+            "rt_sosix_directory_pair_snapshot_v1",
+            "rt_file_mode"
+        ]
+        val list = status_zero_refused_rt_symbols_v1()
+        expect(list.len()).to_equal(required.len())
+        for sym in required:
+            expect(status_zero_refused_rt_symbol_v1(sym)).to_equal(true)
+            expect(simpleos_rt_symbol_is_optional_backend(sym)).to_equal(false)
+
+    it "flags weak zero-size definitions of status-zero symbols on the hosted link fence":
+        val nm_text = "0000000000000000 0000000000000000 W rt_snapshot_symlink_create_nofollow_v1\n" +
+            "0000000000000000 0000000000000000 W rt_sosix_directory_pair_check_v1\n"
+        expect(hosted_nm_fabricated_extern_names(nm_text, true)).to_equal([
+            "rt_snapshot_symlink_create_nofollow_v1",
+            "rt_sosix_directory_pair_check_v1"
+        ])
+
+    it "treats mode 0 from rt_file_mode as unknown in config_write_atomic":
+        expect(_config_write_mode_to_keep(0, true)).to_equal(384)
+        expect(_config_write_mode_to_keep(0, false)).to_equal(420)
+        expect(_config_write_mode_to_keep(-1, true)).to_equal(384)
+        expect(_config_write_mode_to_keep(-1, false)).to_equal(420)
+        expect(_config_write_mode_to_keep(416, true)).to_equal(416)
+        expect(_config_write_mode_to_keep(416, false)).to_equal(416)
+
+    if host_os() != "linux":
+        skip("refuses freestanding link when a status-zero rt_* symbol is undefined", "ELF object compilation uses host cc on Linux")
+    else:
+        it "refuses freestanding link when a status-zero rt_* symbol is undefined":
+            val dir = "/tmp/status_zero_refusal_repro_{getpid()}"
+            expect(dir_create_all(dir)).to_equal(true)
+            val c_path = "{dir}/probe.c"
+            val o_path = "{dir}/probe.o"
+            val real_c = "{dir}/real.c"
+            val real_o = "{dir}/real.o"
+            val c_src = "extern int rt_snapshot_symlink_create_nofollow_v1(void);\nint probe_main(void) { return rt_snapshot_symlink_create_nofollow_v1(); }\n"
+            expect(file_write(c_path, c_src)).to_equal(true)
+            expect(file_write(real_c, "int unrelated_real(void) { return 42; }\n")).to_equal(true)
+            val (_o1, _e1, rc1) = process_run("cc", ["-c", c_path, "-o", o_path])
+            val (_o2, _e2, rc2) = process_run("cc", ["-c", real_c, "-o", real_o])
+            expect(rc1).to_equal(0)
+            expect(rc2).to_equal(0)
+            val verdict = simpleos_check_no_fabricated_rt_stubs("probe_entry.elf", [o_path], [real_o])
+            file_delete(c_path)
+            file_delete(o_path)
+            file_delete(real_c)
+            file_delete(real_o)
+            expect(verdict.is_err()).to_equal(true)
+            val msg = verdict.unwrap_err()
+            expect(msg.contains("status-zero rt_* symbol")).to_equal(true)
+            expect(msg.contains("rt_snapshot_symlink_create_nofollow_v1")).to_equal(true)

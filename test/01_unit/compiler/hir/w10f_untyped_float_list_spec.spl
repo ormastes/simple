@@ -1,0 +1,89 @@
+# @cover src/compiler/20.hir/hir_lowering/float_list_literal_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Untyped float list beside integer list converts integer to float
+
+Regression spec for `native_untyped_list_beside_integer_list_reads_near_zero_2026-12-25`:
+`val f = [0.5]; val g = [f, [1]]` keeps `f`'s element type in `written_value_types`,
+so `float_named_by_v1` resolves `f` as `[f64]` (or `[f32]` for `[0.5f32]`) and converts
+`1` in `[1]` to a float literal.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.hir.hir_definitions.*
+
+fn collect_number_kinds(expr: HirExpr, out: [text]) -> [text]:
+    var acc = out
+    match expr.kind:
+        case HirExprKind.IntLit(v, _): acc.push("int:{v}")
+        case HirExprKind.FloatLit(v, _):
+            val bits = if expr.has_type_:
+                match expr.type_.kind:
+                    case HirTypeKind.Float(b): "{b}"
+                    case _: "?"
+            else:
+                "?"
+            acc.push("float{bits}:{v}")
+        case HirExprKind.ArrayLit(elems, _):
+            for el in elems:
+                acc = collect_number_kinds(el, acc)
+        case HirExprKind.Block(block):
+            for stmt in block.stmts:
+                match stmt.kind:
+                    case HirStmtKind.Let(_, _, init): acc = collect_number_kinds(init, acc)
+                    case _: ()
+            if block.has:
+                acc = collect_number_kinds(block.value, acc)
+        case _: ()
+    acc
+
+fn binding_number_kinds(source: text, target_idx: i64) -> [text]:
+    val ast = parse_full_frontend(source, "ufloat.spl", "ufloat", Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var hl = HirLowering.with_filename("ufloat.spl")
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    for fid in hir.functions.keys():
+        val f = hir.functions[fid]
+        if f.name == "main":
+            val stmt = f.body.stmts[target_idx]
+            match stmt.kind:
+                case HirStmtKind.Let(_, _, init):
+                    return collect_number_kinds(init, [])
+                case _: ()
+    []
+
+describe "untyped float list beside integer list":
+    it "converts integer literal beside an unannotated [f64] local":
+        val src = """fn main():
+    val f = [0.5]
+    val g = [f, [1]]
+"""
+        expect(binding_number_kinds(src, 1)).to_equal(["float64:1.0"])
+
+    it "converts integer literal before an unannotated [f64] local":
+        val src = """fn main():
+    val f = [0.5]
+    val g = [[1], f]
+"""
+        expect(binding_number_kinds(src, 1)).to_equal(["float64:1.0"])
+
+    it "converts integer literal to f32 beside an unannotated [f32] local":
+        val src = """fn main():
+    val f = [0.5f32]
+    val g = [f, [1]]
+"""
+        expect(binding_number_kinds(src, 1)).to_equal(["float32:1.0"])
+
+    it "leaves integer literal untouched beside a mixed non-float list":
+        val src = """fn main():
+    val f = [0.5, "x"]
+    val g = [f, [1]]
+"""
+        expect(binding_number_kinds(src, 1)).to_equal(["int:1"])

@@ -27,12 +27,29 @@ stage_direct_sources() {
   "$stage_sed" '/^[[:space:]]*#/d; /^[[:space:]]*$/d' \
     examples/09_embedded/simpleos_nvme_fw/fw_rv32/entry.spl >"$stage/nvme_fw_direct_entry.spl"
 }
+stage_direct_service_main() {
+  "$2" -i '/^fn main() -> i64:/,$d' "$1"
+  cat >>"$1" <<'EOF_SERVICE_MAIN'
+fn main() -> i64:
+    while true:
+        nvme_fw_rv32_service_once()
+    0
+EOF_SERVICE_MAIN
+}
 if [ "$MODE" = "--managed-direct-inputs" ]; then
-  [ "$#" -eq 2 ] || { echo "usage: $0 --managed-direct-inputs FRESH_ABSOLUTE_DIR" >&2; exit 2; }
+  if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    echo "usage: $0 --managed-direct-inputs FRESH_ABSOLUTE_DIR [nand-direct|resident-service|qemu-host]" >&2
+    exit 2
+  fi
+  stage_profile="${3-nand-direct}"
+  case "$stage_profile" in nand-direct|resident-service|qemu-host) ;; *) exit 2 ;; esac
   case "$2" in /*|[A-Za-z]:/*) ;; *) exit 2 ;; esac
   case "${NVME_RV32_STAGE_SED:-}" in /*|[A-Za-z]:/*) ;; *) exit 2 ;; esac
   mkdir -- "$2"
   stage_direct_sources "$2" "$NVME_RV32_STAGE_SED"
+  if [ "$stage_profile" != "nand-direct" ]; then
+    stage_direct_service_main "$2/nvme_fw_direct_entry.spl" "$NVME_RV32_STAGE_SED"
+  fi
   exit 0
 fi
 # Bare-metal rv32 has no implicit softmath archive, so resolve libgcc (GCC) or
@@ -535,13 +552,7 @@ EOF_OPTIONAL_FIRMWARE_OVERRIDE
 else
   stage_direct_sources "$ENTRY_DIR" sed
   if [ "$SERVICE_MODE" = "1" ]; then
-    sed -i '/^fn main() -> i64:/,$d' "$DIRECT_ENTRY"
-    cat >>"$DIRECT_ENTRY" <<'EOF_SERVICE_MAIN'
-fn main() -> i64:
-    while true:
-        nvme_fw_rv32_service_once()
-    0
-EOF_SERVICE_MAIN
+    stage_direct_service_main "$DIRECT_ENTRY" sed
   fi
   mkdir -p "$BOOT_STUB_LINK"
   cat >"$BOOT_STUB_LINK/rv32_direct_runtime_stubs.c" <<'EOF_DIRECT_STUBS'
@@ -693,7 +704,17 @@ else
     exit 0
   fi
   llvm-objcopy --redefine-sym _start=__simple_unused_start "$OBJ" >>"$OUT_LOG" 2>>"$ERR_LOG" || true
-  if ! ld.lld -m elf32lriscv -T examples/09_embedded/fpga_riscv/rtl/nvme_fw_rv32_bram.ld --no-relax --gc-sections -o "$OUT" "$START_OBJ" "$OBJ" ${LIBGCC:+"$LIBGCC"} >>"$OUT_LOG" 2>>"$ERR_LOG"; then
+  # The compiler puts the module path in the symbol; direct_start.S calls one fixed name.
+  SELFTEST_SYM=$(llvm-nm --defined-only "$OBJ" 2>>"$ERR_LOG" | awk '$3 ~ /[.]nvme_fw_direct_entry[.]nvme_fw_rv32_selftest$/ { print $3 }')
+  if [ -n "$SELFTEST_SYM" ]; then
+    if ! llvm-objcopy --redefine-sym "$SELFTEST_SYM=nvme_fw_direct_entry__nvme_fw_rv32_selftest" "$OBJ" >>"$OUT_LOG" 2>>"$ERR_LOG"; then
+      echo "NVME_RV32_BUILD_FAILED redefine-sym=$SELFTEST_SYM out=$OUT_LOG err=$ERR_LOG" >&2
+      tail -n 40 "$ERR_LOG" >&2 || true
+      exit 1
+    fi
+  fi
+  # Linker relaxation is on: without it code and stack miss the 64 KB window by about 6 KB.
+  if ! ld.lld -m elf32lriscv -T examples/09_embedded/fpga_riscv/rtl/nvme_fw_rv32_bram.ld --gc-sections -o "$OUT" "$START_OBJ" "$OBJ" ${LIBGCC:+"$LIBGCC"} >>"$OUT_LOG" 2>>"$ERR_LOG"; then
     echo "NVME_RV32_BUILD_FAILED link out=$OUT_LOG err=$ERR_LOG" >&2
     tail -n 40 "$ERR_LOG" >&2 || true
     exit 1

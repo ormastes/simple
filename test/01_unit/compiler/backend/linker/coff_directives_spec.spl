@@ -1,7 +1,9 @@
 use std.spec.{describe, expect, it}
 use compiler.backend.linker.coff.coff_directives.{
-    coff_parse_directives, coff_alternate_name_map, coff_resolve_alternate_name,
-    coff_effective_default_libraries}
+    coff_parse_directives, coff_collect_directives, coff_alternate_name_map,
+    coff_resolve_alternate_name, coff_effective_default_libraries}
+use compiler.backend.linker.coff.coff_object.{
+    CoffObject, CoffSection, COFF_MACHINE_AMD64, COFF_SECTION_LNK_INFO}
 
 describe "COFF .drectve parser":
     it "collects resolution directives and preserves quoted values":
@@ -91,3 +93,38 @@ describe "COFF .drectve parser":
         expect(coff_parse_directives("/EXPORT:a,UNKNOWN").is_err()).to_equal(true)
         expect(coff_parse_directives(
             "/EXPORT:a=one /EXPORT:a=two").is_err()).to_equal(true)
+
+    it "collects .drectve sections directly without requiring host Windows or SIMPLE_FEATURES=coff":
+        val payload = "/DEFAULTLIB:kernel32.lib /INCLUDE:_start"
+        var raw: [u8] = []
+        var i: i64 = 0
+        while i < payload.byte_len():
+            raw.push(payload.byte_at(i))
+            i = i + 1
+        raw.push(0u8)
+        val valid_sec = CoffSection(
+            name: ".drectve", virtual_size: 0, raw_size: raw.len(),
+            raw_pointer: 0, relocation_pointer: 0, relocation_count: 0,
+            characteristics: COFF_SECTION_LNK_INFO, comdat_selection: 0,
+            associative_section: 0, comdat_checksum: 0, comdat_key: "",
+            data: raw, relocations: [])
+        val valid_obj = CoffObject(
+            machine: COFF_MACHINE_AMD64, timestamp: 0, characteristics: 0,
+            sections: [valid_sec], symbols: [],
+            symbol_table_offset: 0, symbol_table_count: 0)
+        val collected = coff_collect_directives([valid_obj])
+        expect(collected.is_ok()).to_equal(true)
+        expect(collected.unwrap().default_libraries).to_equal(["kernel32.lib"])
+        expect(collected.unwrap().includes).to_equal(["_start"])
+
+        val bad_sec = CoffSection(
+            name: ".drectve", virtual_size: 0, raw_size: raw.len(),
+            raw_pointer: 0, relocation_pointer: 0, relocation_count: 0,
+            characteristics: 0, comdat_selection: 0,
+            associative_section: 0, comdat_checksum: 0, comdat_key: "",
+            data: raw, relocations: [])
+        val bad_obj = CoffObject(
+            machine: COFF_MACHINE_AMD64, timestamp: 0, characteristics: 0,
+            sections: [bad_sec], symbols: [],
+            symbol_table_offset: 0, symbol_table_count: 0)
+        expect(coff_collect_directives([bad_obj]).is_err()).to_equal(true)

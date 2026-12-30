@@ -1,0 +1,37 @@
+# @cover src/lib/common/video/prores_inverse_transform.spl 80%
+use std.spec.{describe, it, expect}
+use std.common.video.prores_entropy.{prores_decode_quantized_plane}
+use std.common.video.prores_inverse_transform.{prores_reconstruct_progressive_10bit_block}
+
+describe "ProRes progressive 10-bit inverse transform":
+    it "matches every luma pixel of an independently decoded asymmetric 16x16 picture":
+        val matrix: [u8] = [4, 4, 5, 5, 6, 7, 7, 9, 4, 4, 5, 6, 7, 7, 9, 9, 5, 5, 6, 7, 7, 9, 9, 10, 5, 5, 6, 7, 7, 9, 9, 10, 5, 6, 7, 7, 8, 9, 10, 12, 6, 7, 7, 8, 9, 10, 12, 15, 6, 7, 7, 9, 10, 11, 14, 17, 7, 7, 9, 10, 11, 14, 17, 21]
+        val entropy: [u8] = [71, 50, 154, 10, 106, 205, 80, 141, 247, 27, 74, 17, 68, 34, 253, 69, 242, 8, 127, 22, 249, 61, 43, 201, 194, 111, 233, 161, 78, 234, 120, 66, 163, 208, 167, 33, 221, 243, 131, 122, 71, 76, 230, 57, 47, 138, 155, 120, 249, 58, 33, 248, 180, 82, 65, 247, 58, 78, 241, 114, 116, 42, 186, 84, 125, 123, 180, 108, 147, 103, 94, 50, 170, 125, 11, 152, 174, 16, 77, 198, 117, 196, 62, 34, 253, 236, 241, 21, 137, 203, 211, 169, 124, 175, 136, 219, 101, 107, 146, 19, 179, 247, 226, 60, 97, 205, 165, 63, 42, 145, 231, 218, 182, 9, 188, 248, 181, 50, 19, 27, 112, 178, 178, 78, 45, 157, 108]
+        val expected: [i64] = [103, 357, 112, 156, 383, 135, 185, 493, 291, 262, 450, 288, 308, 576, 376, 380, 129, 358, 162, 216, 449, 260, 311, 526, 321, 383, 604, 444, 450, 727, 522, 562, 174, 404, 235, 274, 512, 331, 403, 631, 496, 543, 726, 586, 679, 832, 737, 733, 186, 452, 292, 328, 596, 381, 474, 752, 595, 679, 866, 715, 794, 291, 819, 163, 224, 482, 317, 369, 681, 516, 625, 737, 690, 769, 280, 807, 108, 404, 283, 261, 221, 489, 372, 463, 750, 588, 587, 277, 755, 796, 415, 257, 256, 497, 409, 493, 282, 562, 417, 503, 795, 697, 763, 273, 155, 206, 511, 278, 449, 789, 551, 684, 261, 619, 481, 577, 867, 735, 841, 356, 224, 295, 619, 475, 592, 860, 824, 841, 334, 621, 556, 597, 182, 774, 178, 450, 323, 423, 794, 648, 770, 254, 109, 274, 341, 668, 553, 720, 215, 147, 202, 564, 463, 555, 801, 807, 818, 469, 352, 411, 367, 708, 677, 748, 289, 173, 327, 641, 526, 668, 235, 161, 262, 555, 464, 657, 422, 712, 666, 823, 326, 286, 417, 781, 698, 787, 366, 245, 416, 791, 675, 760, 435, 769, 773, 768, 443, 363, 545, 830, 801, 154, 444, 374, 550, 190, 765, 228, 429, 856, 766, 168, 483, 434, 530, 193, 836, 303, 587, 562, 691, 308, 263, 379, 474, 797, 906, 120, 613, 472, 751, 229, 175, 386, 729, 716, 858, 423, 402, 562, 532, 181, 846, 281, 626, 591, 723, 379, 312, 474, 875, 804, 220, 600, 591, 669]
+        val coefficients = prores_decode_quantized_plane(entropy, 0, entropy.len() * 8, 4).unwrap()
+        for block in 0..4:
+            var scan: [i64] = []
+            for i in 0..64:
+                scan.push(coefficients[block * 64 + i])
+            val actual = prores_reconstruct_progressive_10bit_block(scan, matrix, 33).unwrap()
+            expect(actual.len()).to_equal(64)
+            for y in 0..8:
+                for x in 0..8:
+                    val pixel = ((block / 2) * 8 + y) * 16 + (block % 2) * 8 + x
+                    expect(actual[y * 8 + x]).to_equal(expected[pixel])
+
+    it "rejects invalid lengths, unmappable expanded scale and dequantization overflow":
+        var block: [i64] = []
+        var matrix: [u8] = []
+        for i in 0..64:
+            block.push(0)
+            matrix.push(4)
+        expect(prores_reconstruct_progressive_10bit_block([], matrix, 4).is_err()).to_equal(true)
+        expect(prores_reconstruct_progressive_10bit_block(block, [], 4).is_err()).to_equal(true)
+        expect(prores_reconstruct_progressive_10bit_block(block, matrix, 129).is_err()).to_equal(true)
+        block[0] = -256
+        val flat = prores_reconstruct_progressive_10bit_block(block, matrix, 4).unwrap()
+        for value in flat:
+            expect(value).to_equal(384)
+        block[12] = 32767
+        expect(prores_reconstruct_progressive_10bit_block(block, matrix, 512).is_err()).to_equal(true)

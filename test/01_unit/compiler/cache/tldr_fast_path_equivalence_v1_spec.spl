@@ -1,0 +1,101 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-ASPECT-TLDR-AW1
+# @cover src/compiler/80.driver/cache/module_tldr_sections_v1.spl
+# @cover src/compiler/80.driver/cache/tldr_summary_v1.spl
+# @cover src/compiler/35.semantics/symbol_id/stable_id.spl
+"""
+Focused equivalence spec pinning that Track 3D fast paths remain byte-for-byte
+equivalent to the full scan paths across LF/CRLF line endings, triple-quoted
+strings, comments, multiline headers, bare-parameter calls, and `@unsafe`
+semicolon-containing attributes.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.driver.cache.module_tldr_sections_v1.{
+    module_tldr_split_lines_v1,
+    module_tldr_sections_of_source_v1,
+    module_tldr_sections_of_lines_v1,
+    module_tldr_sections_of_lines_fast_v1,
+    module_tldr_paren_delta_v1,
+    module_tldr_strip_line_comment_v1,
+    module_tldr_fn_decl_v1,
+    module_tldr_bare_param_names_v1,
+    module_tldr_calls_bare_param_v1,
+    module_tldr_line_uses_bare_param_v1,
+    module_tldr_stub_source_with_reason_v1
+}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id, normalize_signature, find_sub}
+
+describe "TLDR Track 3D fast-path equivalence":
+    it "matches full section scan for LF, CRLF, docstrings, structs, and multiline impls":
+        val tq = "\"\"\""
+        val src_no_triple = "struct A:\n    x: i64\n\n\nimpl A:\n    fn f(\n        y: i64\n    ) -> i64:\n        y\n\n    fn g() -> ():\n        pass\n"
+        val src_no_triple_crlf = src_no_triple.replace("\n", "\r\n")
+        val lines_lf = module_tldr_split_lines_v1(src_no_triple)
+        val lines_crlf = module_tldr_split_lines_v1(src_no_triple_crlf)
+        expect(lines_crlf.join("\n")).to_equal(lines_lf.join("\n"))
+        val via_src = module_tldr_sections_of_source_v1(src_no_triple)
+        val via_lines = module_tldr_sections_of_lines_v1(lines_lf)
+        val via_fast = module_tldr_sections_of_lines_fast_v1(lines_lf, false)
+        expect(via_lines.join("\n---\n")).to_equal(via_src.join("\n---\n"))
+        expect(via_fast.join("\n---\n")).to_equal(via_src.join("\n---\n"))
+        expect(module_tldr_sections_of_source_v1(src_no_triple_crlf).join("\n---\n")).to_equal(via_src.join("\n---\n"))
+
+        val src_triple = "fn doc() -> ():\n    " + tq + "\nstruct Fake:\n    bad: i64\n" + tq + "\n\nstruct Real:\n    ok: i64\n"
+        val t_lines = module_tldr_split_lines_v1(src_triple)
+        val t_src = module_tldr_sections_of_source_v1(src_triple)
+        val t_fast = module_tldr_sections_of_lines_fast_v1(t_lines, true)
+        expect(t_fast.join("\n---\n")).to_equal(t_src.join("\n---\n"))
+        expect(t_src.len()).to_equal(1)
+        expect(t_src[0]).to_start_with("layout|struct Real:")
+
+    it "preserves byte-based bare-param call detection and helper fast paths":
+        val header = "pub(package) static fn apply(f, x: i64) -> i64:"
+        val decl = module_tldr_fn_decl_v1(header)
+        expect(decl).to_equal("fn apply(f, x: i64) -> i64:")
+        val bare = module_tldr_bare_param_names_v1(decl)
+        expect(bare.len()).to_equal(1)
+        expect(bare[0]).to_equal("f")
+
+        val pos_lines = ["f(x)", "val r = f(x)", "x |> f", "(f)(x)", "return f(x)", "my_f(x) + f(x)", "obj.f(x) + f(x)"]
+        for l in pos_lines:
+            expect(module_tldr_line_uses_bare_param_v1(bare, l)).to_equal(true)
+            expect(module_tldr_calls_bare_param_v1(header, l)).to_equal(true)
+        val neg_lines = ["obj.f(x)", "my_f(x)", "f_other(x)", "val z = x + 1"]
+        for l in neg_lines:
+            expect(module_tldr_line_uses_bare_param_v1(bare, l)).to_equal(false)
+            expect(module_tldr_calls_bare_param_v1(header, l)).to_equal(false)
+
+        expect(module_tldr_paren_delta_v1("val x = 1")).to_equal(0)
+        expect(module_tldr_paren_delta_v1("fn f(a: i64,")).to_equal(1)
+        expect(module_tldr_strip_line_comment_v1("val x = 1")).to_equal("val x = 1")
+        expect(module_tldr_strip_line_comment_v1("val x = \"#keep\" # drop")).to_equal("val x = \"#keep\" ")
+        expect(module_tldr_fn_decl_v1("export async extern static fn g(x: i64) -> ():")).to_equal("fn g(x: i64) -> ():")
+
+    it "keeps tldr_summary_entries_v1 identical across CRLF/LF, attributes, generics, and fallbacks":
+        val src_lf = "@unsafe(reason: \"abi; contract: none\", capabilities: [ffi])\nextern fn rt_noop(\n    x: i64\n)\n\npub fn id<T>(v: T) -> T:\n    v\n"
+        val src_crlf = src_lf.replace("\n", "\r\n")
+        val rows_lf = tldr_summary_entries_v1("probe.eq", src_lf)
+        val rows_crlf = tldr_summary_entries_v1("probe.eq", src_crlf)
+        expect(rows_crlf.join("\n")).to_equal(rows_lf.join("\n"))
+        val (stub, reason) = module_tldr_stub_source_with_reason_v1(rows_lf)
+        expect(reason).to_equal("")
+        expect(stub).to_contain("@unsafe(reason: \"abi; contract: none\", capabilities: [ffi])")
+        expect(stub).to_contain("extern fn rt_noop(")
+
+        val fb_rows = tldr_summary_entries_v1("probe.bare", "fn apply(f, x: i64) -> i64:\n    f(x)\n")
+        val (fb_stub, fb_reason) = module_tldr_stub_source_with_reason_v1(fb_rows)
+        expect(fb_stub).to_equal("")
+        expect(fb_reason).to_equal("fallback-row")
+
+        expect(normalize_signature("fn f(count: i64, m: Dict<text, i64> = {}) -> Result<i64, text>:")).to_equal("(i64,Dict<text,i64>)->Result<i64,text>:")
+        expect(normalize_signature("fn f(m: Dict<text, i64> = {}, count: i64) -> Result<i64, text>:")).to_equal("(Dict<text,i64>,i64)->Result<i64,text>:")
+        expect(normalize_signature("fn f(d: {text: i64}, m: Dict<text, i64> = {\"a\": 1, \"b\": 2}, count: i64) -> bool")).to_equal("({text:i64},Dict<text,i64>,i64)->bool")
+        val id1 = stable_symbol_id(SymbolComponents(package: "simple", module_path: "probe.eq", item_kind: "fn", owner_id: "", name: "f", signature: "fn f(a: i64, b: text) -> bool"))
+        val id2 = stable_symbol_id(SymbolComponents(package: "simple", module_path: "probe.eq", item_kind: "fn", owner_id: "", name: "f", signature: "fn f( x : i64 , y : text = \"z\" ) -> bool"))
+        expect(id1).to_equal(id2)
+        val id_ascii = stable_symbol_id(SymbolComponents(package: "simple", module_path: "probe.eq", item_kind: "fn", owner_id: "", name: "f", signature: "fn f(x: text, y: i64) -> bool"))
+        val id_utf8 = stable_symbol_id(SymbolComponents(package: "simple", module_path: "probe.eq", item_kind: "fn", owner_id: "", name: "f", signature: "fn f(a: text = \"café\", b: i64) -> bool"))
+        expect(id_utf8).to_equal(id_ascii)
+        expect(find_sub("é", "é")).to_equal(0)

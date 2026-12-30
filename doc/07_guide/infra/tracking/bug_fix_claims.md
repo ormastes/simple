@@ -1,7 +1,7 @@
 # Bug Fix Claims (LLM wiki: bug tracking / debug workflow)
 
 Concurrent agents must not fix the same bug. A bug being fixed is marked
-`status=fixing` in `doc/08_tracking/bug/bug_db.sdn` and has a row in the
+`status=fixing` in its shard `doc/08_tracking/bug/db/<bug_id>.sdn` and has a row in the
 `bug_fix_claims` side table. Helper: `sh scripts/check/bug-claim.shs`.
 For TODO items, use the matching side table `todo_work_claims` and helper
 `sh scripts/check/todo-claim.shs` (see `doc/07_guide/infra/tracking/todo_work_claims.md`).

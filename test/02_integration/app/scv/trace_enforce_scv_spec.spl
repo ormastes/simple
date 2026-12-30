@@ -1,4 +1,5 @@
 # @req REQ-TRC-SCV-001
+# @cover src/app/scv/main.spl
 # @cover src/app/scv/trace_enforce_adapter_v1.spl
 """
 # SCV Record/Freeze Traceability Adapter
@@ -7,9 +8,11 @@ Verifies:
 - SCV evaluates changed-path deltas using the shared Carbon DOD kernel without `.git`.
 - Unrelated `.spl` changes skip documentation scans completely (`fast_path_skipped == true`).
 - Violations block `freeze_allowed`; missing registry index sets `preview_incomplete == true` and exit code `2`.
+- The paths-only CLI returns incomplete evidence for source-only preview and freeze requests.
 """
 
 use std.spec.*
+use app.io.cli_ops.{cli_kernel_executable_path, _cli_process_run}
 use std.common.traceability.model_v2.{TraceArtifactKindV2, TraceLifecycleStageV2, TraceArtifactRecordV2}
 use std.common.traceability.enforce_types_v1.{TraceEnforceDeltaV1}
 use std.common.traceability.enforce.registry_index_v1.{
@@ -18,6 +21,22 @@ use std.common.traceability.enforce.registry_index_v1.{
 use app.scv.trace_enforce_adapter_v1.{scv_trace_enforce_eval_v1}
 
 describe "SCV traceability enforcement adapter":
+    it "reports incomplete evidence for source-only CLI preview and freeze without a registry":
+        step("run the trace-gate command without a verified registry")
+        val cli = cli_kernel_executable_path()
+        expect(cli.len()).to_be_greater_than(0)
+        val source_path = "src/app/scv/main.spl"
+        val preview_args = ["run", source_path, "trace-gate", source_path]
+        val freeze_args = ["run", source_path, "trace-gate", "--freeze", source_path]
+        for args in [preview_args, freeze_args]:
+            val (report, _stderr, exit_code) = _cli_process_run(cli, args)
+            expect(exit_code).to_equal(2)
+            expect(report).to_contain("status: \"incomplete\"")
+            expect(report).to_contain("exit_code: 2")
+            expect(report).to_contain("TRACE-EVIDENCE")
+            expect(report).to_contain("R-INDEX-VALID")
+            expect(report).to_contain("fast_path_skipped: false")
+
     it "allows fast-path unrelated changes and blocks governed violations on freeze":
         val owner = TraceArtifactRecordV2(
             stable_id: "ART-QUEUE-0001",

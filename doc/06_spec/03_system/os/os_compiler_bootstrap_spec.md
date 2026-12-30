@@ -179,7 +179,7 @@ val files = [
     "src/os/libc/simpleos_time.c",
     "src/os/libc/simpleos_printf_float.c",
     "src/os/libc/simpleos_cxxabi.c",
-    "src/os/libc/simpleos_dlmalloc.c",
+    "src/os/libc/simpleos_malloc.c",
     "src/os/libc/simpleos_signal.c"
 ]
 var all_exist = true

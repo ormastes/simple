@@ -1,0 +1,180 @@
+# Regression & prevention spec for dashboard_terminal_and_tasks_pages_have_no_server_routes_2026-12-26.
+# Verifies /ws/terminal and /api/tasks/{create,cancel} are routed by DashboardServer
+# with same-origin + authenticated operator gates, strict JSON parsing, checked
+# tmux APIs, operator allowlist checks, and active task concurrency limits.
+
+use std.spec.*
+use app.web_dashboard.server.{DashboardServer}
+use app.web_dashboard.terminal_ws.{
+    validate_terminal_ws_request,
+    terminal_ws_handshake_response,
+    terminal_ws_parse_message_summary
+}
+use app.web_dashboard.tasks_api.{handle_tasks_api_http}
+use std.io_runtime.{env_get, env_set_process, env_remove_process, getpid, time_now_unix_micros}
+use app.io.mod.{dir_remove_all}
+use std.common.json.value.{json_parse_value_strict, json_value_get, json_value_as_text}
+
+fn _restore_env(key: text, prev: text):
+    if prev == "":
+        val _ = env_remove_process(key)
+    else:
+        val _ = env_set_process(key, prev)
+
+fn _http_body(resp: text) -> text:
+    val idx = resp.find("\r\n\r\n")
+    if idx < 0: "" else: resp[idx + 4:]
+
+describe "DashboardServer /ws/terminal route":
+    it "rejects cross-origin and missing-origin WebSocket upgrades before auth":
+        val server = DashboardServer.new(3300)
+        for bad_headers in [
+            "Host: attacker.invalid\nOrigin: http://attacker.invalid\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Host: 127.0.0.1:3300\nOrigin: http://attacker.invalid\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Host: 127.0.0.1:3300\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+        ]:
+            val reply = server.dash_route_request("GET", "/ws/terminal?session=main&window=0&pane=0", "", bad_headers)
+            expect(reply).to_start_with("HTTP/1.1 403 Forbidden")
+            expect(reply).to_contain("Same-origin operator request required")
+
+    it "rejects unauthenticated and local-dev sessions on /ws/terminal":
+        val server = DashboardServer.new(3300)
+        val headers = "Host: 127.0.0.1:3300\nOrigin: http://127.0.0.1:3300\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+        expect(server.dash_route_request("GET", "/ws/terminal?session=main", "", headers)).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(server.route_http("GET", "/ws/terminal?session=main", "", None)).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(server.route_http("GET", "/ws/terminal?session=main", "", "local-dev")).to_start_with("HTTP/1.1 403 Forbidden")
+
+    it "validates WebSocket upgrade headers, RFC 6455 accept key, and strict query params":
+        val good_headers = "Host: 127.0.0.1:3300\nOrigin: http://127.0.0.1:3300\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+        val checked = validate_terminal_ws_request(good_headers, "session=main&window=1&pane=2")
+        expect(checked.is_ok()).to_equal(true)
+        val hs = terminal_ws_handshake_response(checked.unwrap())
+        expect(hs).to_start_with("HTTP/1.1 101 Switching Protocols")
+        expect(hs).to_contain("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+        expect(validate_terminal_ws_request("Host: 127.0.0.1:3300", "session=main").is_err()).to_equal(true)
+        for bad_query in [
+            "session=bad:name",
+            "session=bad.name",
+            "session=main&session=dup",
+            "session=main&window=-1",
+            "session=main&pane=notanint",
+            "session=main&unknown=1",
+            "session=%GG",
+            "session=a%00b"
+        ]:
+            expect(validate_terminal_ws_request(good_headers, bad_query).is_err()).to_equal(true)
+
+    it "parses terminal WebSocket JSON frames strictly and rejects malformed or nested messages":
+        expect(terminal_ws_parse_message_summary("{\"type\":\"key\",\"key\":\"Enter\"}").unwrap()).to_equal("key:Enter")
+        expect(terminal_ws_parse_message_summary("{\"type\":\"text\",\"text\":\"ls -la\"}").unwrap()).to_equal("text:ls -la")
+        expect(terminal_ws_parse_message_summary("{\"type\":\"enter\"}").unwrap()).to_equal("enter:")
+        expect(terminal_ws_parse_message_summary("{\"type\":\"refresh\"}").unwrap()).to_equal("refresh:")
+        for bad_json in [
+            "{",
+            "[]",
+            "{\"type\":\"key\",\"type\":\"enter\"}",
+            "{\"type\":\"key\",\"key\":{}}",
+            "{\"type\":\"key\",\"key\":\"Enter\",\"text\":\"extra\"}",
+            "{\"type\":\"unknown\"}",
+            "{\"type\":\"enter\",\"key\":\"Enter\"}",
+            "{\"type\":\"key\",\"extra\":\"x\"}"
+        ]:
+            expect(terminal_ws_parse_message_summary(bad_json).is_err()).to_equal(true)
+
+describe "DashboardServer /api/tasks routes":
+    it "rejects cross-origin, missing-origin, unauthenticated, and local-dev requests":
+        val server = DashboardServer.new(3300)
+        for bad_headers in [
+            "Host: attacker.invalid\nOrigin: http://attacker.invalid",
+            "Host: 127.0.0.1:3300\nOrigin: http://attacker.invalid",
+            "Host: 127.0.0.1:3300"
+        ]:
+            val reply = server.dash_route_request("POST", "/api/tasks/create", "{}", bad_headers)
+            expect(reply).to_start_with("HTTP/1.1 403 Forbidden")
+            expect(reply).to_contain("Same-origin operator request required")
+        val same_origin = "Host: 127.0.0.1:3300\nOrigin: http://127.0.0.1:3300"
+        expect(server.dash_route_request("POST", "/api/tasks/create", "{}", same_origin)).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(server.route_http("POST", "/api/tasks/create", "{}", None)).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(server.route_http("POST", "/api/tasks/create", "{}", "local-dev")).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(server.route_http("POST", "/api/tasks/cancel", "{}", "local-dev")).to_start_with("HTTP/1.1 403 Forbidden")
+
+    it "rejects unknown endpoints, non-POST methods, unauthorized operators, and invalid JSON":
+        expect(handle_tasks_api_http("POST", "/api/tasks/unknown", "{}", "ops")).to_start_with("HTTP/1.1 404 Not Found")
+        expect(handle_tasks_api_http("POST", "/api/tasksevil", "{}", "ops")).to_start_with("HTTP/1.1 404 Not Found")
+        expect(handle_tasks_api_http("GET", "/api/tasks/create", "", "ops")).to_start_with("HTTP/1.1 405 Method Not Allowed")
+        expect(handle_tasks_api_http("GET", "/api/tasks/cancel", "", "ops")).to_start_with("HTTP/1.1 405 Method Not Allowed")
+        expect(handle_tasks_api_http("POST", "/api/tasks/create", "{\"prompt\":\"hi\"}", "")).to_start_with("HTTP/1.1 403 Forbidden")
+
+        val prev_allow = env_get("DASH_TASKS_ALLOWED_USERS") ?? ""
+        val _ = env_set_process("DASH_TASKS_ALLOWED_USERS", "alice,bob")
+        expect(handle_tasks_api_http("POST", "/api/tasks/create", "{\"prompt\":\"hi\"}", "eve")).to_start_with("HTTP/1.1 403 Forbidden")
+        _restore_env("DASH_TASKS_ALLOWED_USERS", prev_allow)
+
+        for bad_body in [
+            "{",
+            "[]",
+            "{\"prompt\":\"a\",\"prompt\":\"b\"}",
+            "{\"prompt\":{}}",
+            "{\"prompt\":\"a\",\"unknown\":1}",
+            "{\"kind\":\"bogus\",\"prompt\":\"a\"}",
+            "{\"kind\":\"loop\",\"prompt\":\"a\",\"interval_seconds\":5}",
+            "{\"kind\":\"schedule\",\"prompt\":\"a\",\"cron_expr\":\"not-cron\"}",
+            "{\"prompt\":\"\"}"
+        ]:
+            expect(handle_tasks_api_http("POST", "/api/tasks/create", bad_body, "ops")).to_start_with("HTTP/1.1 400 Bad Request")
+
+        expect(handle_tasks_api_http("POST", "/api/tasks/create?prompt=q", "{\"prompt\":\"a\"}", "ops")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(handle_tasks_api_http("POST", "/api/tasks/cancel", "{\"task_id\":\"../escape\"}", "ops")).to_start_with("HTTP/1.1 400 Bad Request")
+
+    it "creates loop and schedule tasks, enforces the active concurrency limit, and frees slots on cancel":
+        val prev_dir = env_get("DASH_TASKS_SCHED_DIR") ?? ""
+        val prev_max = env_get("DASH_TASKS_MAX_ACTIVE") ?? ""
+        val prev_allow = env_get("DASH_TASKS_ALLOWED_USERS") ?? ""
+        val test_dir = "/tmp/wave3i_tasks_api_" + str(getpid()) + "_" + str(time_now_unix_micros())
+        val _ = env_set_process("DASH_TASKS_SCHED_DIR", test_dir)
+        val _ = env_set_process("DASH_TASKS_ALLOWED_USERS", "wave3i_ops")
+        val _ = env_set_process("DASH_TASKS_MAX_ACTIVE", "1")
+
+        val created_resp = handle_tasks_api_http(
+            "POST",
+            "/api/tasks/create",
+            "{\"kind\":\"loop\",\"prompt\":\"check dashboard route health\",\"interval_seconds\":60}",
+            "wave3i_ops"
+        )
+        expect(created_resp).to_start_with("HTTP/1.1 200 OK")
+        val parsed = json_parse_value_strict(_http_body(created_resp)).unwrap()
+        val id_val = json_value_get(parsed, "id").unwrap()
+        val created_id = json_value_as_text(id_val).unwrap()
+        expect(created_id.starts_with("loop_")).to_equal(true)
+
+        val limited_resp = handle_tasks_api_http(
+            "POST",
+            "/api/tasks/create",
+            "{\"kind\":\"schedule\",\"prompt\":\"daily summary\",\"cron_expr\":\"0 9 * * *\"}",
+            "wave3i_ops"
+        )
+        expect(limited_resp).to_start_with("HTTP/1.1 429 Too Many Requests")
+        expect(limited_resp).to_contain("active task limit reached")
+
+        val cancel_resp = handle_tasks_api_http(
+            "POST",
+            "/api/tasks/cancel",
+            "{\"task_id\":\"" + created_id + "\"}",
+            "wave3i_ops"
+        )
+        expect(cancel_resp).to_start_with("HTTP/1.1 200 OK")
+
+        val sched_resp = handle_tasks_api_http(
+            "POST",
+            "/api/tasks/create",
+            "{\"kind\":\"schedule\",\"prompt\":\"daily summary\",\"cron_expr\":\"0 9 * * *\"}",
+            "wave3i_ops"
+        )
+        expect(sched_resp).to_start_with("HTTP/1.1 200 OK")
+        expect(_http_body(sched_resp)).to_contain("\"id\":\"sched_")
+
+        val _ = dir_remove_all(test_dir)
+        _restore_env("DASH_TASKS_SCHED_DIR", prev_dir)
+        _restore_env("DASH_TASKS_MAX_ACTIVE", prev_max)
+        _restore_env("DASH_TASKS_ALLOWED_USERS", prev_allow)

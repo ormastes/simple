@@ -268,21 +268,14 @@ match runtime_check_permission(perms, "workspace_write"):
 
 #### a worker extension without process_spawn cannot dispatch (default-deny)
 
-- a worker extension without process_spawn cannot dispatch (default-deny)
-   - Expected: "denied worker dispatch" equals `should have failed`
-   - Expected: reason contains `process_spawn`
-   - Expected: reason contains `denied`
-
+Attempt typed and external dispatch with the spawn grant absent. Verify permission is refused without allocating a queue slot.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
-# @req REQ-SSPEC-LIB
-step("a worker extension without process_spawn cannot dispatch (default-deny)")
+# @req: REQ-LIB-EDITOR-EXTENSIONS-001
+step("Verify: a worker extension without process_spawn cannot dispatch (default-deny)")
 var host = ExtensionHost.new()
 host.register_manifest(worker_denied_manifest(), "<test>")
 host.register_command_handler("worker-ext-denied", "worker.run", "Worker Run", worker_handler)
@@ -292,34 +285,39 @@ match host.dispatch_command("worker.run", "x"):
     case Err(reason):
         expect(reason.contains("process_spawn")).to_equal(true)
         expect(reason.contains("denied")).to_equal(true)
+val refused = host.dispatch_external_command("worker.run", "x")
+expect(refused.status).to_equal("not-authorized")
+expect(refused.id).to_equal(-1)
+expect(host.pending_invocation_count()).to_equal(0)
 ```
 
 </details>
 
-#### a worker extension with process_spawn granted dispatches normally
+#### a spawn grant does not run a worker handler locally without a bound runtime
 
-- a worker extension with process_spawn granted dispatches normally
-   - Expected: out equals `worker-ran:x`
-   - Expected: "granted worker dispatch" equals `should have succeeded`
-
+Grant spawn permission while the runtime is absent. Verify typed dispatch reports the missing runtime and external dispatch consumes no queue slot.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
-# @req REQ-SSPEC-LIB
-step("a worker extension with process_spawn granted dispatches normally")
+# @req: REQ-LIB-EDITOR-EXTENSIONS-001
+step("refuse worker placement without executing the local handler")
 var host = ExtensionHost.new()
 host.register_manifest(worker_granted_manifest(), "<test>")
 host.register_command_handler("worker-ext-granted", "worker.run", "Worker Run", worker_handler)
+_worker_hook_called = false
+host.register_activation_hook("worker-ext-granted", _worker_hook_probe)
 match host.dispatch_command("worker.run", "x"):
-    case Ok(out):
-        expect(out).to_equal("worker-ran:x")
-    case Err(_):
-        expect("granted worker dispatch").to_equal("should have succeeded")
+    case Ok(_):
+        fail("worker handler ran in-process")
+    case Err(reason):
+        expect(reason).to_equal("extension worker runtime unavailable: worker-ext-granted")
+expect(_worker_hook_called).to_equal(false)
+val refused = host.dispatch_external_command("worker.run", "x")
+expect(refused.status).to_equal("worker-unavailable")
+expect(refused.id).to_equal(-1)
+expect(host.pending_invocation_count()).to_equal(0)
 ```
 
 </details>
@@ -491,6 +489,97 @@ host.dispatch_external_command("good.run", "x")
 expect(host.drain_invocation_queue()).to_equal(1)
 val record = host.last_runtime_dispatch()
 expect(record.status).to_equal("ready-sandbox")
+```
+
+</details>
+
+#### refuses a full queue and preserves accepted invocation IDs through drain and eviction
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("fill all 64 pending slots and refuse the next request")
+var host = ExtensionHost.new()
+host.register_manifest(good_root_manifest(), "root/ext")
+var i = 0
+while i < 64:
+    val accepted = host.dispatch_external_command("good.run", "x")
+    expect(accepted.status).to_equal("pending-runtime")
+    expect(accepted.id).to_equal(i)
+    i = i + 1
+val refused = host.dispatch_external_command("good.run", "overflow")
+expect(refused.status).to_equal("backpressure")
+expect(refused.id).to_equal(-1)
+expect(host.pending_invocation_count()).to_equal(64)
+
+step("drain accepted requests and reclaim capacity without reusing an ID")
+expect(host.drain_invocation_queue()).to_equal(64)
+expect(host.pending_invocation_count()).to_equal(0)
+expect(host.last_runtime_dispatch().invocation_id).to_equal(63)
+expect(host.last_invocation().payload).to_equal("")
+expect(host.dispatch_external_command("good.run", "next").id).to_equal(64)
+expect(host.drain_invocation_queue()).to_equal(1)
+expect(host.dispatch_external_command("good.run", "after-eviction").id).to_equal(65)
+```
+
+</details>
+
+#### reclaims the byte budget when deactivation cancels a queued invocation
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("admit one payload at the byte limit and refuse an extra byte")
+var host = ExtensionHost.new()
+host.register_manifest(good_root_manifest(), "root/ext")
+val payload = "x".repeat(1024 * 1024)
+val first = host.dispatch_external_command("good.run", payload)
+expect(first.status).to_equal("pending-runtime")
+expect(host.dispatch_external_command("good.run", "x").status).to_equal("backpressure")
+expect(host.pending_invocation_count()).to_equal(1)
+
+step("deactivate the owner and submit a new invocation")
+expect(host.deactivate("good-ext")).to_equal(true)
+expect(host.pending_invocation_count()).to_equal(0)
+val second = host.dispatch_external_command("good.run", payload)
+expect(second.status).to_equal("pending-runtime")
+expect(second.id).to_equal(first.id + 1)
+```
+
+</details>
+
+#### manifest replacement cancels old requests without affecting another owner
+
+Queue one request for each of two owners. Replace one manifest, verify the
+old request receives a cancellation receipt and its queue slot is released,
+then verify the other request still drains under its original ID.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("queue requests against two installed manifests")
+var host = ExtensionHost.new()
+host.register_manifest(good_root_manifest(), "root/good")
+host.register_manifest(sibling_hazard_manifest(), "root/sibling")
+val old = host.dispatch_external_command("good.run", "old")
+val sibling = host.dispatch_external_command("sibling.run", "sibling")
+expect(old.status).to_equal("pending-runtime")
+expect(sibling.status).to_equal("pending-runtime")
+
+step("replace one manifest and observe its terminal receipt")
+var replacement = good_root_manifest()
+replacement.host = "worker"
+host.register_manifest(replacement, "root/worker")
+val cancelled = host.last_runtime_dispatch()
+expect(cancelled.invocation_id).to_equal(old.id)
+expect(cancelled.status).to_equal("cancelled-runtime")
+expect(cancelled.reason).to_equal("manifest replaced")
+expect(host.pending_invocation_count()).to_equal(1)
+expect(host.drain_invocation_queue()).to_equal(1)
+expect(host.last_runtime_dispatch().invocation_id).to_equal(sibling.id)
 ```
 
 </details>

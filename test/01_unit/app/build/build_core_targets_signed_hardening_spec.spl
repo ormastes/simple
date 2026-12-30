@@ -1,0 +1,246 @@
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use app.build.signed_build_admission.{
+    SIGNED_BUILD_RECEIPT_SCHEMA_V1, SignedBuildReceiptV1,
+    SignedBuildExpectationV1, SignedBuildTrustObservationV1,
+    signed_build_receipt_digest_v1, validate_signed_build_admission_v1
+}
+use app.build.gate_receipt.{
+    GATE_RECEIPT_SCHEMA_V1, GateObservation, GateReceipt,
+    GateReceiptExpectation, validate_gate_receipt_v1
+}
+use app.build.bootstrap_receipt_planner.{plan_bootstrap_authorization}
+use app.build.submodule_cli.{parse_submodule_verify_args}
+use app.build.submodule_git_adapter.{parse_parent_gitlinks_v1, parse_parent_gitmodules_v1}
+use app.build.submodule_inventory.{
+    SelectedGitlinkV1, SubmoduleDeclarationV1, SubmodulePolicyV1,
+    PinReachabilityV1, selected_submodule_inventory_v1
+}
+use app.build.host_path_policy.{
+    build_host_abs_path_valid_v1, build_host_path_is_descendant_v1,
+    build_host_paths_overlap_v1
+}
+use app.build.clang_policy.evaluator.{
+    ClangMacroRuleV1, ClangMacroObservationV1, ClangPolicyContextV1,
+    evaluate_clang_policy_v1
+}
+use app.build.clang_policy.native_noop_gate.{ClangNativeNoopDecisionV1}
+use app.build.clang_policy.native_rebuild_barrier.{begin_clang_native_rebuild_barrier_v1}
+use app.build.clang_policy.native_ninja_graph.{
+    observe_clang_ninja_graph_v1, validate_clang_ninja_target_map_v1
+}
+use app.build.feature_flags.{parse_target_features}
+use app.build.targets.action_identity.{native_identity_value_valid_v1}
+use app.build.targets.artifact_receipt.{
+    DependencyArtifactInputV1, declared_path_valid,
+    dependency_manifest_text_v1, dependency_manifest_error_v1
+}
+use app.build.targets.build_targets.{parse_targets_text, validate_targets}
+use app.build.providers.build_job_admission.{admit_build_job_v1}
+use app.build.scheduler.worker_request.{BuildWorkerRequestV1, encode_build_worker_request_v1}
+use app.build.scheduler.worker_capability.{BuildWorkerCapabilityV1}
+use app.build.scheduler.worker_sandbox_identity.{build_worker_sandbox_digest_v1}
+use compiler.common.build_contract.{
+    BuildInputRef, SnapshotManifest, ToolchainManifest, InputManifest,
+    ActionSpec, AttemptSpec, action_spec_digest_v1
+}
+use std.common.contracts.orchestration.resource_v1.{
+    ObjectMetaV1, ResourcesV1, ContainerV1, PodSpecV1
+}
+use std.common.contracts.orchestration.ci_v1.{JobV1}
+use app.io.mod.{cwd, getpid, time_now_unix_micros, dir_create_all, dir_remove_all, file_write_bytes}
+
+val REV = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val DIG = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn _valid_signed_receipt(locator: text) -> SignedBuildReceiptV1:
+    SignedBuildReceiptV1(
+        SIGNED_BUILD_RECEIPT_SCHEMA_V1, REV, REV, REV,
+        "stage2", "linux-x86_64", "x86_64-linux",
+        DIG, DIG, DIG, DIG, DIG, DIG, DIG, DIG, 4,
+        locator, "builder", "build/linux",
+        "2026-09-25T10:00:00Z", "2026-09-25T12:00:00Z"
+    )
+
+fn _valid_signed_expected() -> SignedBuildExpectationV1:
+    SignedBuildExpectationV1(
+        REV, REV, REV, "stage2", "linux-x86_64", "x86_64-linux",
+        DIG, DIG, DIG, DIG, DIG, DIG, DIG, "builder", "build/linux",
+        "2026-09-25T11:00:00Z", "2026-09-26T11:00:00Z"
+    )
+
+fn _valid_signed_trust(receipt: SignedBuildReceiptV1) -> SignedBuildTrustObservationV1:
+    SignedBuildTrustObservationV1(
+        true, true, false, signed_build_receipt_digest_v1(receipt),
+        "builder", "build/linux", true, DIG, true, DIG, 4
+    )
+
+describe "build core, targets, and signed-build hardening":
+    it "rejects control characters in signed build receipt fields":
+        val nul_locator = _valid_signed_receipt("artifact\x00evil")
+        val res_nul = validate_signed_build_admission_v1(
+            nul_locator, _valid_signed_expected(), _valid_signed_trust(nul_locator))
+        expect(res_nul.decision).to_equal("FULL_BUILD")
+        expect(res_nul.reason).to_equal("artifact-unverified")
+
+        val tab_locator = _valid_signed_receipt("artifact\tevil")
+        val res_tab = validate_signed_build_admission_v1(
+            tab_locator, _valid_signed_expected(), _valid_signed_trust(tab_locator))
+        expect(res_tab.decision).to_equal("FULL_BUILD")
+        expect(res_tab.reason).to_equal("artifact-unverified")
+
+    it "rejects CR and NUL in gate receipt IDs":
+        val exp = GateReceiptExpectation(REV, REV, REV, DIG, DIG, DIG, "ci-issuer", ["gate-1"])
+        val cr_rec = GateReceipt(
+            GATE_RECEIPT_SCHEMA_V1, REV, REV, REV, DIG, DIG, DIG,
+            "ci-issuer\rspoof", ["gate-1"],
+            [GateObservation("gate-1", "PASS", DIG, "ok")]
+        )
+        expect(validate_gate_receipt_v1(cr_rec, exp).verdict).to_equal("INCOMPLETE")
+        val nul_rec = GateReceipt(
+            GATE_RECEIPT_SCHEMA_V1, REV, REV, REV, DIG, DIG, DIG,
+            "ci-issuer\x00spoof", ["gate-1"],
+            [GateObservation("gate-1", "PASS", DIG, "ok")]
+        )
+        expect(validate_gate_receipt_v1(nul_rec, exp).verdict).to_equal("INCOMPLETE")
+
+    it "rejects control characters in bootstrap receipt output path":
+        val status = plan_bootstrap_authorization([
+            "--bootstrap-reason=self-host-convergence-check",
+            "--parent-compiler-sha256=" + DIG,
+            "--runtime-snapshot-sha256=" + DIG,
+            "--planner-source-closure-sha256=" + DIG,
+            "--planner-sha256=" + DIG,
+            "--bootstrap-receipt=/tmp/bad\npath.receipt"
+        ])
+        expect(status).to_equal(2)
+
+    it "rejects option-like, slash-normalized, and control-char submodule paths":
+        expect(parse_submodule_verify_args(["--parent", REV, "--optional", "./sub"]).status).to_equal("REJECT")
+        expect(parse_submodule_verify_args(["--parent", REV, "--optional", "sub/"]).status).to_equal("REJECT")
+        expect(parse_submodule_verify_args(["--parent", REV, "--optional", "a//b"]).status).to_equal("REJECT")
+        expect(parse_submodule_verify_args(["--parent", REV, "--optional", "a\x00b"]).status).to_equal("REJECT")
+        expect(parse_parent_gitlinks_v1("160000 commit " + REV + "\t-flag\n").len()).to_equal(0)
+        expect(parse_parent_gitlinks_v1("160000 commit " + REV + "\ta//b\n").len()).to_equal(0)
+        expect(parse_parent_gitlinks_v1("160000 commit " + REV + "\ta/\n").len()).to_equal(0)
+        expect(parse_parent_gitmodules_v1("[submodule \"x\"]\n\tpath = -bad\n\turl = https://example.com/r.git\n").len()).to_equal(0)
+
+    it "rejects control characters in submodule inventory fields":
+        val inv = selected_submodule_inventory_v1(
+            [SelectedGitlinkV1("dep/a", REV)],
+            [SubmoduleDeclarationV1("dep/a", "https://example.com/a.git")],
+            [SubmodulePolicyV1("dep/a", REV, "https://example.com/a.git", "role\x00bad", true, "parent", "README.md", "refs/heads/main")],
+            [PinReachabilityV1("dep/a", REV, "https://example.com/a.git", "parent", "README.md", true, true, true, "refs/heads/main", REV, true)],
+            []
+        )
+        expect(inv.status).to_equal("REJECT")
+
+    it "handles root, empty, and strict UTF-8 segments in host_path_policy":
+        expect(build_host_abs_path_valid_v1("/tmp/safe_1.txt", true)).to_equal(true)
+        expect(build_host_abs_path_valid_v1("/tmp/café", true)).to_equal(false)
+        expect(build_host_path_is_descendant_v1("/tmp/a", "/")).to_equal(true)
+        expect(build_host_path_is_descendant_v1("/", "/")).to_equal(false)
+        expect(build_host_path_is_descendant_v1("/a", "")).to_equal(false)
+        expect(build_host_paths_overlap_v1("/tmp/a", "/")).to_equal(true)
+        expect(build_host_paths_overlap_v1("", "")).to_equal(false)
+
+    it "rejects control characters in Clang policy IDs and non-hex barrier digests":
+        val ctx = ClangPolicyContextV1(
+            "target\x00bad", "release", DIG, DIG, DIG, DIG, DIG,
+            "tu", true, true, true, [], [], []
+        )
+        expect(evaluate_clang_policy_v1(ctx).verdict).to_equal("REJECT")
+        val bad_hex = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+        val lease = begin_clang_native_rebuild_barrier_v1(
+            ClangNativeNoopDecisionV1("REBUILD_REQUIRED", DIG, "rebuild"),
+            "/tmp", "libcore", "wire", bad_hex, DIG, ""
+        )
+        expect(lease.ready).to_equal(false)
+        expect(lease.reason).to_equal("protected-object-map-mismatch")
+
+    it "rejects NUL bytes and attached implicit inputs in Ninja graphs":
+        val root = cwd() + "/build/test/s37-ninja-guard-" + getpid().to_text() + "-" + time_now_unix_micros().to_text()
+        expect(dir_create_all(root + "/CMakeFiles")).to_equal(true)
+        expect(file_write_bytes(root + "/build.ninja", "include CMakeFiles/rules.ninja\n\x00".bytes())).to_equal(true)
+        expect(file_write_bytes(root + "/CMakeFiles/rules.ninja", "rule C_STATIC_LIBRARY_LINKER__libcore\n  command = ar\n".bytes())).to_equal(true)
+        expect(observe_clang_ninja_graph_v1(root).valid).to_equal(false)
+
+        val sneaky = "include CMakeFiles/rules.ninja\n" +
+            "build CMakeFiles/libcore.dir/a.c.o: C_COMPILER__libcore a.c\n" +
+            "build libcore.a: C_STATIC_LIBRARY_LINKER__libcore CMakeFiles/libcore.dir/a.c.o |hidden.o\n"
+        val rules = "rule C_COMPILER__libcore\n  command = cc\nrule C_STATIC_LIBRARY_LINKER__libcore\n  command = ar\n"
+        expect(file_write_bytes(root + "/build.ninja", sneaky.bytes())).to_equal(true)
+        expect(file_write_bytes(root + "/CMakeFiles/rules.ninja", rules.bytes())).to_equal(true)
+        val res = validate_clang_ninja_target_map_v1(
+            root, "libcore.a", "policy.stamp", ["CMakeFiles/libcore.dir/a.c.o"])
+        expect(res.valid).to_equal(false)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "rejects empty feature names after + or -":
+        val (f1, e1) = parse_target_features("+")
+        expect(f1.len()).to_equal(0)
+        expect(e1.len()).to_be_greater_than(0)
+        val (f2, e2) = parse_target_features("+aes,- ")
+        expect(f2.len()).to_equal(0)
+        expect(e2.len()).to_be_greater_than(0)
+
+    it "hardens target paths, identity values, and dependency manifest sorting":
+        expect(native_identity_value_valid_v1("ok-value")).to_equal(true)
+        expect(native_identity_value_valid_v1("bad\x00value")).to_equal(false)
+        expect(declared_path_valid("src/app/main.spl")).to_equal(true)
+        expect(declared_path_valid("src\\..\\secret.spl")).to_equal(false)
+        expect(declared_path_valid("src/app/main.spl\r")).to_equal(false)
+        expect(declared_path_valid("src/app/main.spl\x00")).to_equal(false)
+
+        val dep_c = DependencyArtifactInputV1("c", "link", "build/c.a", "archive", DIG, DIG, DIG)
+        val dep_a = DependencyArtifactInputV1("a", "link", "build/a.a", "archive", DIG, DIG, DIG)
+        val dep_b = DependencyArtifactInputV1("b", "link", "build/b.a", "archive", DIG, DIG, DIG)
+        val manifest = dependency_manifest_text_v1("app", [dep_c, dep_a, dep_b])
+        expect(manifest).to_contain("dependency=a|identity=link|path=build/a.a")
+        expect(manifest.index_of("dependency=a") < manifest.index_of("dependency=b")).to_equal(true)
+        expect(manifest.index_of("dependency=b") < manifest.index_of("dependency=c")).to_equal(true)
+        expect(dependency_manifest_error_v1(".", "app\rbad", [])).to_equal("target-receipt-error: invalid-consumer-target")
+        expect(dependency_manifest_error_v1(".", "app", [DependencyArtifactInputV1("p\x00bad", "link", "build/a.a", "archive", DIG, DIG, DIG)])).to_equal("target-receipt-error: invalid-dependency-target")
+
+        val ts = parse_targets_text("target bad:\n    kind: binary\n    entry: src/app/build/cli_entry.spl\n    output: build\\..\\escape\n")
+        val errs = validate_targets(ts, ".")
+        var saw_unsafe = false
+        for e in errs:
+            if e.contains("unsafe-output"):
+                saw_unsafe = true
+        expect(saw_unsafe).to_equal(true)
+
+    it "guards build_job_admission against cpu_tokens overflow and non-positive memory":
+        val digest = sha256_text("s37-job-guard")
+        val image = "example/compiler@sha256:" + digest
+        val tool = ToolchainManifest(1, digest, digest, digest, digest, digest, "x86_64-unknown-linux-gnu")
+        val cap = BuildWorkerCapabilityV1("worker-1", "linux", "x86_64",
+            "0f9ad7e0-1111-4222-8333-444444444444", 7, "linux-oci-v1",
+            "podman", "rootless", image, "/usr/bin/clang", tool,
+            build_worker_sandbox_digest_v1(image, "podman", "/usr/bin/clang"),
+            digest, 2000000, 8192, digest)
+        val snapshot = sha256_text("snapshot")
+        val action = ActionSpec(1, "compile",
+            SnapshotManifest(1, snapshot, sha256_text("tree"), sha256_text("submodules")),
+            cap.toolchain,
+            InputManifest(1, snapshot, [BuildInputRef("src/unit.c", sha256_text("source"))],
+                [], [], [], [], [], sha256_text("closure"), true, false),
+            ["/usr/bin/clang", "-c", "/simple-build/inputs/src/unit.c", "-o", "unit.o"],
+            "simple-build/outputs", cap.sandbox_digest, ["unit.o"], cap.resource_policy_digest)
+        val req_huge = BuildWorkerRequestV1(action,
+            AttemptSpec(1, action_spec_digest_v1(action), "try-1", cap.worker_id, 0, 0, 4096),
+            1, 1000001, 8)
+        val job = JobV1(
+            meta: ObjectMetaV1(name: "try-1", ns: "build", labels: {
+                "simple-build-request-digest": sha256_text(encode_build_worker_request_v1(req_huge))
+            }),
+            backoff_limit: 0,
+            template: PodSpecV1(os_name: "linux", runtime_class: "native-container",
+                network_profile: "endpoint-v1", containers: [
+                    ContainerV1(name: "compiler", image: cap.image, artifact_set_ref: "",
+                        command: req_huge.action.argv, args: [], ports: [],
+                        resources: ResourcesV1(0, 0, 4096, 4096))
+                ])
+        )
+        val adm = admit_build_job_v1(req_huge, cap, job, "linux")
+        expect(adm.ready).to_be(false)

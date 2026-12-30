@@ -1,0 +1,18 @@
+# Batch V6 Verification & Closure Evidence (`2026-12-27`, Linux `x86_64`)
+
+- **Base commit (`release/1.0.0`):** `4539a021e2143ce1ffa69709d15b4d814fc83518`
+- **Stage 3b producer (`P3b-v8`):** `build/p3b-seed-045eb622/simple` (`100M`, built in canonical `--compile-mode=file` from `29ab1c1611`, SHA-256 `045eb622ef26c011bf1b1340944675d91cb91d44fd90ea1918ed8e52a2c320dc`)
+- **Host:** `linux_x86_64`
+
+## Summary of Verified Closures (8 P1 bugs)
+
+| Bug ID | Sev | Transition | Live `P3b-v8` Native Evidence | Unit Spec Evidence (2+ distinct specs) |
+|--------|-----|-----------|-------------------------------|----------------------------------------|
+| `native_exists_in_list_element_typed_lambda_and_equality_is_no_presence_2026-12-25` | P1 | `verification_pending -> closed` | `P3b-v8` `native-build` `test/fixtures/repro/rel100_c21f/exists_unmarked_bool_places.spl`: `BUILD_RC=0`, `RUN_RC=0`. | `test/01_unit/compiler/hir/w10f_exists_bool_places_spec.spl` (5/5 PASS), `test/01_unit/compiler/mir/native_exists_bool_places_prevention_spec.spl` (1/1 PASS) |
+| `native_generic_dict_get_optional_loses_value_2026-12-25` | P1 | `verification_pending -> closed` | `P3b-v8` `native-build` `test/fixtures/repro/bugclose_o1/generic_dict_get_optional.spl`: `BUILD_RC=0`, 10/10 lines matched, `RUN_RC=0`. | `test/01_unit/compiler/mir/generic_dict_get_optional_native_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/w10e_generic_class_static_method_spec.spl` (2/2 PASS) |
+| `native_list_u64_above_i63_read_as_signed_2026-12-24` | P1 | `verification_pending -> closed` | `P3b-v8` `native-build` `u64_list.spl`: `BUILD_RC=0`, output `18446744073709551615 true true 18446744073709551605`, `RUN_RC=0`. | `test/01_unit/compiler/mir/list_u64_above_i63_native_prevention_spec.spl` (2/2 PASS), `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl` (15/15 PASS) |
+| `native_if_match_value_takes_first_arm_type_2026-12-23` | P1 | `verification_pending -> closed` | `P3b-v8` `native-build` `if_int_join.spl`: `BUILD_RC=0`, output `200 100000`, `RUN_RC=0`. | `test/01_unit/compiler/50.mir/if_match_arm_int_join_native_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl` (15/15 PASS) |
+| `native_generic_optional_of_narrow_integer_reads_tagged_word_2026-12-25` | P1 | `verification_pending -> closed` | `P3b-v8` `native-build` `gen_opt_u8.spl`: `BUILD_RC=0`, output `200 42`, `RUN_RC=0`. | `test/01_unit/compiler/mir/generic_optional_narrow_int_lit_native_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/w10e_generic_class_static_method_spec.spl` (2/2 PASS) |
+| `native_generic_match_integer_arm_never_taken_2026-12-26` | P1 | `verification_pending -> closed` | `P3b-v8` `native-build` `gen_match_int.spl`: `BUILD_RC=0`, output `one\|fortytwo\|other`, `RUN_RC=0`. | `test/01_unit/compiler/mir/generic_match_integer_arm_native_spec.spl` (3/3 PASS), `test/01_unit/compiler/mir/w10e_generic_class_static_method_spec.spl` (2/2 PASS) |
+| `native_generic_write_of_scalar_into_mut_list_stores_zero_2026-12-25` | P1 | `verification_pending -> closed` | `P3b-v8` `native-build` `gen_mut_write.spl`: `BUILD_RC=0`, output `99 2`, `RUN_RC=0`. | `test/01_unit/compiler/mir/generic_write_mut_list_no_ret_native_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/w10e_generic_class_static_method_spec.spl` (2/2 PASS) |
+| `native_lambda_final_return_of_optional_is_lost_2026-12-25` | P1 | `verification_pending -> closed` | `P3b-v8` `native-build` `lam_opt_ret.spl`: `BUILD_RC=0`, output `10 none`, `RUN_RC=0`. | `test/01_unit/compiler/mir/lambda_final_return_native_spec.spl` (5/5 PASS), `test/01_unit/compiler/backend/cranelift_lambda_return_type_spec.spl` (17/17 PASS) |

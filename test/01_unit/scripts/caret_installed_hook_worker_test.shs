@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+install="$tmp/caret install"
+project="$tmp/agent project"
+mkdir -p "$install/bin" "$install/build/database" "$project/build/database"
+cp "$root/bin/caret" "$install/bin/"
+cat > "$install/supervisor" <<'SUPERVISOR'
+#!/bin/sh
+set -eu
+[ "$PWD" = "$INSTALL" ]
+[ "$*" = 'messaging prepare-hook claude PermissionRequest' ]
+! read -r payload
+SUPERVISOR
+cat > "$install/build/database/llm_caret_messaging_hook" <<'WORKER'
+#!/bin/sh
+set -eu
+[ "$PWD" = "$PROJECT" ]
+[ "$*" = '--provider claude --event PermissionRequest' ]
+read -r payload
+[ "$payload" = 'approval payload' ]
+echo delivered
+WORKER
+printf '%s\n' '#!/bin/sh' 'exit 17' > "$project/build/database/llm_caret_messaging_hook"
+chmod +x "$install/supervisor" "$install/build/database/llm_caret_messaging_hook" "$project/build/database/llm_caret_messaging_hook"
+cd "$project"
+actual=$(printf '%s\n' 'approval payload' | INSTALL="$install" PROJECT="$project" SIMPLE_CARET_NATIVE="$install/supervisor" "$install/bin/caret" messaging hook claude PermissionRequest)
+[ "$actual" = delivered ]
+echo 'PASS installed hook selects its worker and preserves project cwd and stdin'

@@ -1,0 +1,104 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+Reproducer spec for `native_record_from_if_join_never_freed_2026-12-26`.
+
+Verifies flat RSS across 1M rounds for:
+- `val p = if i % 2 == 0: make_p(i) else: Pt(x: i); s = s + p.x`,
+- `val p: Pt? = if i % 2 == 0: make_p(i) else: nil; if val q = p: s = s + q.x`,
+- `val p: Pt? = Some(make_p(i)); if val q = p: s = s + q.x`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn parse_max_rss_kb(stderr_text: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    if not stderr_text.contains(marker):
+        return -1
+    val tail = stderr_text.split(marker)[1].split("\n")[0].trim()
+    tail.to_int() ?? -1
+
+fn run_rss_case(name: text, src: text) -> (i64, i64, text):
+    val berr = native_program_build(src, name)
+    expect(berr).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-v", exe], 60000)
+    (rc, parse_max_rss_kb(err), out.trim())
+
+val EMPTY_1M_SRC = """
+fn main() -> i64:
+    var s = 0
+    for i in 0..1000000:
+        s = s + i
+    print "{s}"
+    0
+"""
+
+val IF_JOIN_RECORD_SRC = """
+struct Pt:
+    x: i64
+fn make_p(i: i64) -> Pt: Pt(x: i)
+fn main() -> i64:
+    var s = 0
+    for i in 0..1000000:
+        val p = if i % 2 == 0: make_p(i) else: Pt(x: i)
+        s = s + p.x
+    print "{s}"
+    0
+"""
+
+val IF_NIL_OPTION_RECORD_SRC = """
+struct Pt:
+    x: i64
+fn make_p(i: i64) -> Pt: Pt(x: i)
+fn main() -> i64:
+    var s = 0
+    for i in 0..1000000:
+        val p: Pt? = if i % 2 == 0: make_p(i) else: nil
+        if val q = p:
+            s = s + q.x
+    print "{s}"
+    0
+"""
+
+val SOME_RECORD_SRC = """
+struct Pt:
+    x: i64
+fn make_p(i: i64) -> Pt: Pt(x: i)
+fn main() -> i64:
+    var s = 0
+    for i in 0..1000000:
+        val p: Pt? = Some(make_p(i))
+        if val q = p:
+            s = s + q.x
+    print "{s}"
+    0
+"""
+
+describe "native record from if-join and option-beside-nil reclaim (repro)":
+    if host_os() == "linux":
+        it "frees joined records, option-beside-nil records, and Some(record) in 1M loops with flat RSS":
+            val (erc, erss, eout) = run_rss_case("w4n_spec_if_empty", EMPTY_1M_SRC)
+            expect(erc).to_equal(0)
+            expect(eout).to_equal("499999500000")
+            expect(erss).to_be_greater_than(0)
+
+            val (jrc, jrss, jout) = run_rss_case("w4n_spec_if_join", IF_JOIN_RECORD_SRC)
+            expect(jrc).to_equal(0)
+            expect(jout).to_equal("499999500000")
+            expect(jrss - erss).to_be_less_than(8192)
+
+            val (nrc, nrss, nout) = run_rss_case("w4n_spec_if_nil", IF_NIL_OPTION_RECORD_SRC)
+            expect(nrc).to_equal(0)
+            expect(nout).to_equal("249999500000")
+            expect(nrss - erss).to_be_less_than(8192)
+
+            val (src_rc, src_rss, src_out) = run_rss_case("w4n_spec_some_rec", SOME_RECORD_SRC)
+            expect(src_rc).to_equal(0)
+            expect(src_out).to_equal("499999500000")
+            expect(src_rss - erss).to_be_less_than(8192)
+    else:
+        it "skips Linux /usr/bin/time native RSS check on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

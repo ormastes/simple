@@ -6,7 +6,8 @@
 use std.spec.{describe, it, expect, step}
 use std.io_runtime.{env_get_opt, env_set, file_read, file_write, file_exists,
     dir_create_all, dir_exists, dir_remove_all, getpid}
-use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.process_ops.{process_run}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
 use std.nogc_sync_mut.env.variables.{env_unset}
 use app.cli.bootstrap_internal_worker_routing.{
     bootstrap_internal_worker_run_v1,
@@ -14,7 +15,10 @@ use app.cli.bootstrap_internal_worker_routing.{
     bootstrap_internal_worker_args_v1}
 use app.cli.native_build_main.{
     native_build_strip_clean_flag_v1,
-    native_build_clean_file_worker_cache_v1}
+    native_build_clean_file_worker_cache_v1,
+    native_build_clean_file_worker_cache_remaining_v1,
+    native_build_focused_capsule_shards_v1,
+    native_build_shard_aggregate_fail_reason_v1}
 use app.cli.native_build_inherited_worker_authority_v1.{
     native_build_inherited_worker_admit_v1,
     native_build_inherited_worker_admit_cache_reset_v1}
@@ -72,6 +76,36 @@ describe "P3-R1 worker routing and clean non-fallback regression guards":
         expect(dir_exists(lease_dir)).to_equal(true)
         val _drop_post = dir_remove_all(tmp_root)
 
+    it "fails closed when a clean scope directory cannot be removed and succeeds when absent":
+        val absent_root = "{get_temp_dir()}/p3_r1_clean_absent_{getpid()}"
+        val _drop_absent = dir_remove_all(absent_root)
+        expect(native_build_clean_file_worker_cache_remaining_v1(["--cache-dir", absent_root, "--entry", "src/app/cli/main.spl"])).to_equal("")
+        expect(native_build_clean_file_worker_cache_v1(["--cache-dir", absent_root, "--entry", "src/app/cli/main.spl"])).to_equal(true)
+
+        if not is_windows():
+            val locked_root = "{get_temp_dir()}/p3_r1_clean_locked_{getpid()}"
+            val _drop_pre = dir_remove_all(locked_root)
+            val scope_dir = "{locked_root}/s0123456789abcdef0123456789abcdef"
+            expect(dir_create_all(scope_dir + "/object")).to_equal(true)
+            expect(file_write(scope_dir + "/build_cache.sdn", "stale")).to_equal(true)
+
+            val (_c1_out, _c1_err, c1_code) = process_run("chmod", ["555", locked_root])
+            expect(c1_code).to_equal(0)
+
+            val args = ["--clean", "--cache-dir", locked_root, "--entry", "src/app/cli/main.spl"]
+            val remaining = native_build_clean_file_worker_cache_remaining_v1(args)
+            val cleaned = native_build_clean_file_worker_cache_v1(args)
+            val pool_result = native_build_focused_capsule_shards_v1(["run", "src/app/cli/native_build_worker.spl"] + args, args, true)
+            val fail_reason = native_build_shard_aggregate_fail_reason_v1()
+
+            val (_c2_out, _c2_err, _c2_code) = process_run("chmod", ["755", locked_root])
+            val _drop_post = dir_remove_all(locked_root)
+
+            expect(remaining).to_equal(scope_dir)
+            expect(cleaned).to_equal(false)
+            expect(pool_result).to_equal("fail")
+            expect(fail_reason).to_contain(scope_dir)
+
     it "invalidates inherited admission cache when marker or policy changes":
         val saved_marker = env_get_opt("SIMPLE_NATIVE_BUILD_WORKER")
         native_build_inherited_worker_admit_cache_reset_v1()
@@ -101,7 +135,7 @@ describe "P3-R1 worker routing and clean non-fallback regression guards":
         expect(nb_main).to_contain("env_set(\"SIMPLE_RC_RAW_GRAPH\", \"1\")")
         expect(nb_main).to_contain("native_build_env_restore_v1(\"SIMPLE_RC_RAW_GRAPH\", old_rc_raw_graph)")
         expect(nb_main).to_contain("if clean_requested and not unified_file_worker_route:")
-        expect(nb_main).to_contain("native_build_clean_file_worker_cache_v1(effective_args)")
+        expect(nb_main).to_contain("native_build_clean_file_worker_cache_remaining_v1(effective_args)")
 
         val aot_out = file_read("src/compiler/80.driver/driver_aot_native_output.spl") ?? ""
         expect(aot_out).to_contain("if low_memory and not staged_active:")

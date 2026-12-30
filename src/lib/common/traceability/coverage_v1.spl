@@ -46,7 +46,16 @@ pub fn trace_coverage_status_v1(rec: TraceCoverageRecordV1) -> TraceCoverageStat
         return TraceCoverageStatusV1.Unknown
     if rec.target_ratio_permille < 0:
         return TraceCoverageStatusV1.NonApplicable
-    val observed_permille = (rec.observed_numerator * 1000) / rec.eligible_denominator
+    if rec.observed_numerator < 0:
+        return TraceCoverageStatusV1.Gap
+    val max_safe_mul_1000: i64 = 9223372036854775
+    val observed_permille = if rec.observed_numerator > max_safe_mul_1000:
+        val q = rec.observed_numerator / rec.eligible_denominator
+        val r = rec.observed_numerator % rec.eligible_denominator
+        if q >= max_safe_mul_1000: 9223372036854775000
+        elif r <= max_safe_mul_1000: q * 1000 + (r * 1000) / rec.eligible_denominator
+        else: q * 1000 + r / (rec.eligible_denominator / 1000)
+    else: (rec.observed_numerator * 1000) / rec.eligible_denominator
     if observed_permille >= rec.target_ratio_permille:
         return TraceCoverageStatusV1.Met
     TraceCoverageStatusV1.Gap
@@ -59,7 +68,8 @@ pub fn trace_coverage_format_v1(rec: TraceCoverageRecordV1) -> text:
         return "{level_s}.{rec.metric_name}: Unknown (missing inventory, capture={cap_s})"
     if rec.eligible_denominator == 0:
         return "{level_s}.{rec.metric_name}: 0/0 ({st}, excl={rec.excluded_count}, capture={cap_s})"
-    val pct = (rec.observed_numerator * 100) / rec.eligible_denominator
+    val max_safe_mul_100: i64 = 92233720368547758
+    val pct = if rec.observed_numerator > max_safe_mul_100 or rec.observed_numerator < -max_safe_mul_100: (rec.observed_numerator / rec.eligible_denominator) * 100 else: (rec.observed_numerator * 100) / rec.eligible_denominator
     val base = "{level_s}.{rec.metric_name}: {rec.observed_numerator}/{rec.eligible_denominator} ({pct}%, status={st}, capture={cap_s})"
     if rec.reduced_domain_note != "":
         return base + " [reduced: " + rec.reduced_domain_note + "]"
@@ -87,7 +97,8 @@ pub fn trace_fsm_coverage_v1(
 ) -> TraceFsmCoverageSummaryV1:
     """Compute value, state, and state x command cross-product coverage records."""
     val cmd_domain = _pow2_i64(cmd_bits)
-    val total_pairs = if cmd_domain > 0 and total_states > 0: cmd_domain * total_states else: -1
+    val max_i64: i64 = 9223372036854775807
+    val total_pairs = if cmd_domain > 0 and total_states > 0 and total_states <= max_i64 / cmd_domain: cmd_domain * total_states else: -1
     val val_rec = TraceCoverageRecordV1(
         level: TraceTestLevelV2.RtlVhdl,
         metric_name: "input_values",
@@ -133,9 +144,12 @@ pub fn trace_public_surface_coverage_v1(
     source_revision: text,
     completeness: TraceCaptureCompletenessV2
 ) -> TraceCoverageRecordV1:
+    var checked_set: Dict<text, bool> = {}
+    for c in checked_contracts:
+        checked_set[c] = true
     var covered: i64 = 0
     for c in declared_contracts:
-        if checked_contracts.contains(c):
+        if checked_set.contains_key(c):
             covered = covered + 1
     val denom = if declared_contracts.len() == 0: -1 else: declared_contracts.len()
     TraceCoverageRecordV1(

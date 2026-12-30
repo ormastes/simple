@@ -28,7 +28,7 @@ use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_cache
     COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1,
     compile_source_inventory_publish_blob_v1, compile_source_inventory_gc_generations_v1}
 use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_identity_cmp_v1}
-use std.nogc_sync_mut.io.dir_ops.{dir_walk, dir_list, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk, dir_list, dir_is_real_no_follow, is_dir}
 use std.nogc_sync_mut.io.file_ops.{
     file_delete, file_is_regular_no_follow, file_size, file_atomic_write,
     file_read_regular_no_follow_bounded, file_modified_time, file_hash_sha256
@@ -206,9 +206,11 @@ fn compiler_inventory_cursor_read_v1(
             return compiler_inventory_cursor_decode_v1(
                 pointer_content[separator + 1:])
     val path = compiler_inventory_cursor_path_v1(cache_root)
-    if not file_exists(path):
+    if not file_is_regular_no_follow(path):
         return compiler_inventory_cursor_invalid_v1()
-    compiler_inventory_cursor_decode_v1(file_read(path))
+    match file_read_regular_no_follow_bounded(path, 1024 * 1024):
+        case Ok(raw): compiler_inventory_cursor_decode_v1(raw)
+        case Err(_): compiler_inventory_cursor_invalid_v1()
 
 # Wall bound for any inventory git subprocess. Raised 10 s -> 300 s on 2026-09-13
 # while the Windows untracked walk measured 47 s; remeasured 2026-11-03 at
@@ -291,7 +293,7 @@ fn compiler_inventory_working_status_parse_v1(raw: text) -> CompilerInventoryWor
             var path_offset = 0
             for i in 0..8:
                 if fields[i] == "": return None
-                path_offset = path_offset + fields[i].len() + 1
+                path_offset = path_offset + fields[i].byte_len() + 1
             rows.push(fields[1].replace(".", " ") + " " + line.substring(path_offset))
         else:
             # Conflicts are ordered differently and submodule status is
@@ -672,13 +674,12 @@ fn _compiler_inventory_git_events_traced_cost_v1(
                 continue
             if tag == "?":
                 untracked_paths.push(path)
-            val norm_key = if path.contains("\\"): path.replace("\\", "/") else: path
             var ckpt_prior: CompileSourceEventV1? = None
-            if checkpoint_enabled and known_rows.has(norm_key):
-                # Typed local: the seed cannot infer the row type of
-                # `Option<Dict>[k].field` (struct 'ANY').
-                val row: CompileSourceEventV1 = known_rows[norm_key]
-                ckpt_prior = Some(row)
+            if checkpoint_enabled and (path.ends_with(".spl") or path.ends_with("simple.sdn")):
+                val norm_key = if path.contains("\\"): path.replace("\\", "/") else: path
+                if known_rows.has(norm_key):
+                    val row: CompileSourceEventV1 = known_rows[norm_key]
+                    ckpt_prior = Some(row)
             match _compiler_inventory_event_for_path_active_cost_v1(
                     root, "create", path, cost, ckpt_prior):
                 case Err(why):
@@ -772,18 +773,19 @@ fn compiler_inventory_filesystem_events_v1(
         val refs_start = line.index_of(" refs=")
         val sha_start = line.index_of(" sha=")
         val utc_start = line.index_of(" utc=")
+        val line_bytes = line.byte_len()
         if not line.starts_with("op=") or kind_start <= 3 or
                 refs_start <= kind_start or sha_start <= refs_start or
-                utc_start <= sha_start or utc_start + " utc=".len() >= line.len():
+                utc_start <= sha_start or utc_start + 5 >= line_bytes:
             return None
-        val record_kind = line[kind_start + " kind=".len():refs_start]
+        val record_kind = line.substring(kind_start + 6, refs_start)
         if record_kind == "":
             return None
         if record_kind != "fsevent":
             if record_kind != "snapshot" and record_kind != "checkpoint":
                 return None
             continue
-        val fields = line[refs_start + " refs=".len():sha_start].split(",")
+        val fields = line.substring(refs_start + 6, sha_start).split(",")
         if fields.len() != 3:
             return None
         if not fields[0].starts_with("kind=") or
@@ -793,8 +795,8 @@ fn compiler_inventory_filesystem_events_v1(
         val kind = fields[0].substring(5)
         val path = compiler_inventory_decode_v1(fields[1].substring(5))
         val related = compiler_inventory_decode_v1(fields[2].substring(8))
-        if kind == "" or path == "" or path.contains("\n") or
-                path.contains("\r") or related.contains("\n") or
+        if kind == "" or path == "" or path.contains("\0") or path.contains("\n") or
+                path.contains("\r") or related.contains("\0") or related.contains("\n") or
                 related.contains("\r"):
             return None
         events = events.push(FsWatchEvent(index, kind, path, related))
@@ -980,10 +982,17 @@ fn compiler_inventory_dirty_read_for_pointer_v1(
 fn compiler_inventory_dirty_write_v1(cache_root: text, inventory_digest: text, paths: [text]):
     val content = compiler_inventory_dirty_encode_v1(inventory_digest, paths)
     val path = compiler_inventory_dirty_path_v1(cache_root, inventory_digest)
-    if file_exists(path) and file_read(path) == content:
-        return
-    if dir_create(compiler_inventory_event_root_v1(cache_root) + "/dirty", true):
-        val _written = file_atomic_write(path, content)
+    if file_is_regular_no_follow(path):
+        match file_read_regular_no_follow_bounded(path, 16 * 1024 * 1024):
+            case Ok(existing):
+                if existing == content:
+                    return
+            case Err(_):
+                pass
+    val dir = compiler_inventory_event_root_v1(cache_root) + "/dirty"
+    if dir_create(dir, true) and dir_is_real_no_follow(dir):
+        if not file_exists(path) or file_is_regular_no_follow(path):
+            val _written = file_atomic_write(path, content)
 
 fn compiler_inventory_dirty_pointer_write_only_v1(
     cache_root: text, pointer_content: text, inventory_digest: text, paths: [text]
@@ -994,10 +1003,17 @@ fn compiler_inventory_dirty_pointer_write_only_v1(
     val content = compiler_inventory_dirty_pointer_encode_v1(
         pointer_digest, inventory_digest, paths)
     val path = compiler_inventory_dirty_pointer_path_v1(cache_root, pointer_digest)
-    if file_exists(path) and file_read(path) == content:
-        return
-    if dir_create(compiler_inventory_event_root_v1(cache_root) + "/dirty", true):
-        val _written = file_atomic_write(path, content)
+    if file_is_regular_no_follow(path):
+        match file_read_regular_no_follow_bounded(path, 16 * 1024 * 1024):
+            case Ok(existing):
+                if existing == content:
+                    return
+            case Err(_):
+                pass
+    val dir = compiler_inventory_event_root_v1(cache_root) + "/dirty"
+    if dir_create(dir, true) and dir_is_real_no_follow(dir):
+        if not file_exists(path) or file_is_regular_no_follow(path):
+            val _written = file_atomic_write(path, content)
 
 fn compiler_inventory_dirty_write_for_pointer_v1(
     cache_root: text, expected_pointer: text, inventory_digest: text, paths: [text]
@@ -1102,11 +1118,11 @@ fn compiler_inventory_membership_publish_v1(
     cache_root: text, paths: [text]
 ) -> CompilerInventoryMembershipPublicationV1:
     val content = compiler_inventory_membership_encode_v1(paths)
-    if content == "" or content.len() > 16 * 1024 * 1024:
+    if content == "" or content.byte_len() > 16 * 1024 * 1024:
         return CompilerInventoryMembershipPublicationV1("", false)
     val digest = sha256_text(content)
     val directory = compiler_inventory_event_root_v1(cache_root) + "/untracked"
-    if not dir_create(directory, true):
+    if not dir_create(directory, true) or not dir_is_real_no_follow(directory):
         return CompilerInventoryMembershipPublicationV1("", false)
     val path = compiler_inventory_membership_path_v1(cache_root, digest)
     val already_exists = file_exists(path)
@@ -1287,7 +1303,7 @@ fn _compiler_inventory_seed_win_stat_cache_v1(
         if not file_is_regular_no_follow(abs):
             continue
         val mt_s = file_modified_time(abs)
-        if mt_s > 0:
+        if mt_s > 0 and mt_s <= 9_000_000_000:
             seeded[ev.source_identity] = WinStatCacheEntryV1(
                 content_digest: ev.content_digest,
                 byte_count: ev.byte_count,
@@ -1353,6 +1369,7 @@ fn _compiler_inventory_content_scan_cached_v1(
         var live_mtime_s: i64 = 0
         var stat_matched_racy = false
         val is_regular = if clock_ok: file_is_regular_no_follow(absolute) else: false
+        var live_digest_opt: text? = None
         if clock_ok and is_regular:
             live_size = file_size(absolute)
             if live_size >= 0 and live_size == entry.byte_count:
@@ -1362,9 +1379,14 @@ fn _compiler_inventory_content_scan_cached_v1(
                     if win_stat_cache_entry_settled_v1(
                             cached, entry.content_digest, entry.byte_count,
                             live_size, live_mtime_s, scan_started_ns):
-                        stat_skipped_count = stat_skipped_count + 1
-                        continue
-                    if (live_mtime_s > 0 and
+                        # Validate live content digest instead of trusting size + whole-second mtime:
+                        # same-size edits preserving an old mtime (e.g. touch -t) must still emit
+                        # a modify event and evict the stale stat cache row.
+                        live_digest_opt = file_hash_sha256(absolute)
+                        if live_digest_opt.is_some() and live_digest_opt! == entry.content_digest:
+                            stat_skipped_count = stat_skipped_count + 1
+                            continue
+                    if (live_mtime_s > 0 and live_mtime_s <= 9_000_000_000 and
                             cached.byte_count == entry.byte_count and
                             cached.content_digest == entry.content_digest and
                             live_mtime_s * 1_000_000_000 == cached.mtime_ns):
@@ -1372,9 +1394,9 @@ fn _compiler_inventory_content_scan_cached_v1(
         hashed_count = hashed_count + 1
         if stat_matched_racy:
             racy_hashed_count = racy_hashed_count + 1
-        val digest = file_hash_sha256(absolute)
+        val digest = if live_digest_opt.is_some(): live_digest_opt else: file_hash_sha256(absolute)
         if digest.is_some() and digest! == entry.content_digest:
-            if cache_root != "" and clock_ok and is_regular and live_size >= 0 and live_mtime_s > 0:
+            if cache_root != "" and clock_ok and is_regular and live_size >= 0 and live_mtime_s > 0 and live_mtime_s <= 9_000_000_000:
                 cache_entries[path] = WinStatCacheEntryV1(
                     content_digest: entry.content_digest,
                     byte_count: live_size,
@@ -1523,10 +1545,11 @@ fn compiler_inventory_untracked_deletions_v1(
     # map for a one-file transition. Literal pathspecs keep names containing
     # Git glob characters exact.
     val started = time_now_micros()
+    val bound_us = compiler_inventory_git_bound_ms_v1() * 1000
     # The time owner rejects provider failure. Keep deadline arithmetic valid
     # and fail closed on a backwards sample rather than extending the budget.
-    if started < 0 or started > 9223372036734775807: return None
-    val deadline = started + compiler_inventory_git_bound_ms_v1() * 1000
+    if started < 0 or started > 9223372036854775807 - bound_us: return None
+    val deadline = started + bound_us
     val capture_budget = 16 * 1024 * 1024
     var tracked: Dict<text, bool> = {}
     val planned = compiler_inventory_git_pathspec_batches_v1(root, removed)
@@ -1793,7 +1816,13 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             trace!.observed(reported.len(), logical_digests.paths.len(),
                 logical_digests.src_digest, logical_digests.test_digest,
                 logical_digests.examples_tooling_digest)
-        if reported.len() == 0:
+        # Nothing listed is legitimate only when none of the scanned scopes exists
+        # (a project whose sources all live in extra roots). A scope that exists
+        # but lists nothing may be a miscompiled binary: keep refusing that.
+        var scope_on_disk = false
+        for scope in source_roots:
+            if is_dir(root + "/" + scope) or file_exists(root + "/" + scope): scope_on_disk = true
+        if reported.len() == 0 and scope_on_disk:
             return compiler_inventory_invalid_v1(
                 "cold-init-listed-no-sources (the source walk returned nothing for " +
                 "this checkout; refusing to publish an empty inventory that would " +
@@ -1987,7 +2016,14 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         return compiler_inventory_invalid_v1(
             "filesystem-event-journal-missing" +
             " (rerun with SIMPLE_SCV_INVENTORY_COLD_INIT=1 to rebuild from Git)")
-    val journal = if file_exists(journal_path): file_read(journal_path) else: ""
+    val journal = if file_exists(journal_path):
+        if not file_is_regular_no_follow(journal_path):
+            return compiler_inventory_invalid_v1("filesystem-event-journal-not-regular")
+        match file_read_regular_no_follow_bounded(journal_path, 64 * 1024 * 1024):
+            case Ok(value): value
+            case Err(_): return compiler_inventory_invalid_v1("filesystem-event-journal-unreadable")
+    else:
+        ""
     val rows = compiler_inventory_journal_rows_v1(journal)
     if rows < 0:
         return compiler_inventory_invalid_v1("filesystem-event-journal-truncated")
@@ -2358,7 +2394,12 @@ fn _compiler_inventory_admit_extra_roots_unlocked_v1(
     var seen: Dict<text, bool> = {}
     for extra in extra_roots:
         val base = root + "/" + extra
-        val paths = if file_is_regular_no_follow(base): [base] else: dir_walk(base)
+        val paths = if file_is_regular_no_follow(base):
+            [base]
+        elif dir_is_real_no_follow(base):
+            dir_walk(base)
+        else:
+            []
         var contributed = 0
         for path in paths:
             val identity = compile_source_inventory_event_path_v1(root, path)

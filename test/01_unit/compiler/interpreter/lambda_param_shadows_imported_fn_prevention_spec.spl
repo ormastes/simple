@@ -1,0 +1,104 @@
+# @tag: unit, compiler, interpreter
+# @cover src/compiler_rust/compiler/src/interpreter_helpers/lambda_body.rs
+"""Prevention spec for lambda_parameter_loses_against_function_imported_by_caller_2026-12-24.
+
+Verifies that lambda parameters named `is_dir` shadow the caller's imported
+`is_dir` function uniformly across every lambda invocation path: class fields,
+dict entries, direct and chained array HOFs, dict HOFs (including `for_each`
+scope restoration), tuple `map`, Option/Result HOFs, `int.times`, pipe forward,
+and invoking a callable parameter.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{is_dir}
+use .lambda_param_shadow_lib.remover_lib.{
+    box_remover,
+    dict_remover,
+    bool_pred,
+    bool_tagger,
+    flat_tagger,
+    two_arg_tagger,
+    times_tagger,
+    callable_param_invoker,
+}
+
+fn id_flags(xs: [bool]) -> [bool]:
+    xs
+
+class FlagCounter:
+    count: i64
+    me inc():
+        self.count = self.count + 1
+
+describe "lambda_parameter_loses_against_function_imported_by_caller_2026-12-24 (prevention)":
+    it "shadows imported is_dir in class-field and dict-entry lambda calls":
+        val boxed = box_remover()
+        expect(boxed.remove("a", false)).to_equal("file:a")
+        expect(boxed.remove("a", true)).to_equal("dir:a")
+        val d = dict_remover()
+        expect(d.erase("b", false)).to_equal("file:b")
+        expect(d["erase"]("c", false)).to_equal("file:c")
+
+    it "shadows imported is_dir across direct and chained array HOFs":
+        val flags = [false, true, false]
+        val pred = bool_pred()
+        val tagger = bool_tagger()
+        val ftag = flat_tagger()
+        expect(flags.map(tagger)).to_equal(["F", "T", "F"])
+        expect(flags.filter(pred)).to_equal([false, false])
+        expect(flags.flat_map(ftag)).to_equal([0, 1, 0])
+        expect(flags.take_while(pred)).to_equal([false])
+        expect(flags.skip_while(pred)).to_equal([true, false])
+        expect(flags.count(pred)).to_equal(2)
+        val parts = flags.partition(pred)
+        expect(parts[0]).to_equal([false, false])
+        expect(parts[1]).to_equal([true])
+        val grouped = flags.group_by(tagger)
+        expect(grouped["F"].len()).to_equal(2)
+        expect(grouped["T"].len()).to_equal(1)
+        expect(flags.any(pred)).to_equal(true)
+        expect(flags.all(pred)).to_equal(false)
+
+        # Chained receiver path (method_dispatch.rs)
+        expect(id_flags(flags).map(tagger)).to_equal(["F", "T", "F"])
+        expect(id_flags(flags).filter(pred)).to_equal([false, false])
+        expect(id_flags(flags).flat_map(ftag)).to_equal([0, 1, 0])
+        expect(id_flags(flags).any(pred)).to_equal(true)
+        expect(id_flags(flags).all(pred)).to_equal(false)
+
+    it "shadows imported is_dir in dict HOFs, tuple map, Option/Result, times, pipe, and callable params":
+        val pred = bool_pred()
+        val tagger = bool_tagger()
+        val m = {"a": false, "b": true}
+        val mapped_m = m.map_values(tagger)
+        expect(mapped_m["a"]).to_equal("F")
+        expect(mapped_m["b"]).to_equal("T")
+        val filtered_m = m.filter(\k, is_dir: not is_dir)
+        expect(filtered_m.len()).to_equal(1)
+        var false_counter = FlagCounter(count: 0)
+        m.for_each(\k, is_dir:
+            if not is_dir:
+                false_counter.inc()
+        )
+        expect(false_counter.count).to_equal(1)
+        # Imported is_dir remains intact after dict.for_each restores scope.
+        expect(is_dir("/tmp")).to_equal(true)
+
+        val tup = (false, true)
+        val mapped_tup = tup.map(tagger)
+        expect(mapped_tup[0]).to_equal("F")
+        expect(mapped_tup[1]).to_equal("T")
+
+        expect(Some(false).map(tagger).unwrap()).to_equal("F")
+        expect(Some(false).and_then(\is_dir: Some(if is_dir: 1 else: 0)).unwrap()).to_equal(0)
+        expect(Some(false).filter(pred).is_some()).to_equal(true)
+        expect(Ok(false).map(tagger).unwrap()).to_equal("F")
+        expect(Err(false).map_err(tagger).unwrap_err()).to_equal("F")
+
+        expect(3.times(times_tagger())).to_equal([0, 10, 20])
+        expect(false |> tagger).to_equal("F")
+        val two_arg = two_arg_tagger()
+        expect("z" |> two_arg(false)).to_equal("file:z")
+
+        val invoker = callable_param_invoker()
+        expect(invoker(\s: "cb:" + s)).to_equal("cb:ok")

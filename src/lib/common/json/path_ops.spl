@@ -8,7 +8,7 @@
 # - Path format: dot-separated paths (e.g., "user.address.city")
 
 use std.common.json.types.{json_is_array, json_is_object, json_number, json_object}
-use std.common.json.object_ops.{json_object_get, json_object_remove, json_object_set}
+use std.common.json.object_ops.{json_object_get, json_object_has, json_object_remove, json_object_set}
 use std.common.json.array_ops.{json_array_get}
 
 fn json_path_parse(path: text) -> [text]:
@@ -60,6 +60,36 @@ fn json_path_get(value: any, path: text) -> any?:
                 return None
     current
 
+fn _json_path_set_at(value: any, parts: [text], idx: i64, new_value: any) -> any:
+    if idx >= parts.len():
+        return new_value
+    val key = parts[idx]
+    if idx + 1 == parts.len():
+        if json_is_object(value):
+            return json_object_set(value, key, new_value)
+        return json_object_set(json_object({}), key, new_value)
+    var base = value
+    if not json_is_object(base):
+        base = json_object({})
+    val nested = json_object_get(base, key)
+    val initial_nested = if nested != nil and json_is_object(nested): nested else: json_object({})
+    val updated_nested = _json_path_set_at(initial_nested, parts, idx + 1, new_value)
+    json_object_set(base, key, updated_nested)
+
+fn _json_path_delete_at(value: any, parts: [text], idx: i64) -> any:
+    if idx >= parts.len() or not json_is_object(value):
+        return value
+    val key = parts[idx]
+    if idx + 1 == parts.len():
+        return json_object_remove(value, key)
+    if not json_object_has(value, key):
+        return value
+    val nested = json_object_get(value, key)
+    if not json_is_object(nested):
+        return value
+    val updated_nested = _json_path_delete_at(nested, parts, idx + 1)
+    json_object_set(value, key, updated_nested)
+
 # reason: positional json path_ops API
 fn json_path_set(value: any, path: text, new_value: any) -> any:
     """Set value at path.
@@ -76,31 +106,7 @@ fn json_path_set(value: any, path: text, new_value: any) -> any:
         json_path_set(data, "user.age", json_number(31))
     """
     val parts = json_path_parse(path)
-    if parts.len() == 0:
-        return new_value
-    if parts.len() == 1:
-        if json_is_object(value):
-            return json_object_set(value, parts[0], new_value)
-        return json_object_set(json_object({}), parts[0], new_value)
-    val first = parts[0]
-    var rest_path = ""
-    for i in 1..parts.len():
-        if i > 1:
-            rest_path = rest_path + "."
-        rest_path = rest_path + parts[i]
-    if json_is_object(value):
-        var nested = json_object_get(value, first)
-        if nested == nil or not json_is_object(nested):
-            nested = json_object({})
-        val updated_nested = json_path_set(nested, rest_path, new_value)
-        return json_object_set(value, first, updated_nested)
-    var base = value
-    if not json_is_object(base):
-        base = json_object({})
-    val nested = json_object_get(base, first)
-    val initial_nested = if nested != nil and json_is_object(nested): nested else: json_object({})
-    val updated_nested = json_path_set(initial_nested, rest_path, new_value)
-    json_object_set(base, first, updated_nested)
+    _json_path_set_at(value, parts, 0, new_value)
 
 fn json_path_has(value: any, path: text) -> bool:
     """Check if path exists in JSON value.
@@ -131,20 +137,4 @@ fn json_path_delete(value: any, path: text) -> any:
         json_path_delete(data, "user.temp_field")
     """
     val parts = json_path_parse(path)
-    if parts.len() == 0:
-        return value
-    if parts.len() == 1:
-        if json_is_object(value):
-            return json_object_remove(value, parts[0])
-        return value
-    val first = parts[0]
-    var rest_path = ""
-    for i in 1..parts.len():
-        if i > 1:
-            rest_path = rest_path + "."
-        rest_path = rest_path + parts[i]
-    if json_is_object(value):
-        val nested = json_object_get(value, first)
-        val updated_nested = json_path_delete(nested, rest_path)
-        return json_object_set(value, first, updated_nested)
-    value
+    _json_path_delete_at(value, parts, 0)

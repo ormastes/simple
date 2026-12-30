@@ -1,0 +1,111 @@
+# Bug: doc/08_tracking/bug/db/mcp_native_source_form_gaps_2026_10_11.sdn
+# Reproducer: Result.map and Result.map_err with named 1-arg function values
+# and bound 1-arg lambdas must lower cleanly without the lambda-only refusal.
+#
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.common.config.{Logger}
+
+fn lower_src_errors(src: text, name: text) -> [text]:
+    val mod_ast = parse_full_frontend(src, name, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name)
+    val hir = hir_lowering.lower_module(mod_ast)
+    val context = driver_mir_target_context(driver_core_compile_options_default())
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, context)
+    val _mir = mir_lowering.lower_module(hir)
+    var msgs: [text] = []
+    for err in mir_lowering.errors:
+        if err.fatal:
+            msgs.push(err.message)
+    msgs
+
+fn lower_src_has_call_to(src: text, name: text, callee_needle: text) -> bool:
+    val mod_ast = parse_full_frontend(src, name, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name)
+    val hir = hir_lowering.lower_module(mod_ast)
+    val context = driver_mir_target_context(driver_core_compile_options_default())
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, context)
+    val mir = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        if err.fatal:
+            return false
+    for fn_val in mir.functions.values():
+        for blk in fn_val.blocks:
+            for inst in blk.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(s), _):
+                                if s.contains(callee_needle):
+                                    return true
+                            case _: ()
+                    case _: ()
+    false
+
+describe "Result.map / Result.map_err named function mappers (reproducer)":
+    it "lowers Result<Row, text>.map(name_of) with zero fatal MIR errors":
+        val src = """
+struct Row:
+    name: text
+    n: i64
+
+fn load(ok: bool) -> Result<Row, text>:
+    if ok: Ok(Row(name: "r", n: 4)) else: Err("no row")
+
+fn name_of(r: Row) -> text:
+    "{r.name}{r.n}"
+
+fn main() -> i64:
+    val a = load(true).map(name_of)
+    val b = load(false).map(name_of)
+    val at = match a:
+        case Ok(s): s
+        case Err(e): e
+    val bt = match b:
+        case Ok(s): s
+        case Err(e): e
+    if at == "r4" and bt == "no row": 0 else: 1
+"""
+        val errs = lower_src_errors(src, "result_map_named_fn.spl")
+        expect(errs.len()).to_equal(0)
+        expect(lower_src_has_call_to(src, "result_map_named_fn_call.spl", "name_of")).to_equal(true)
+
+    it "lowers Result<i64, text>.map_err(err_len) with zero fatal MIR errors":
+        val src = """
+fn load_num(ok: bool) -> Result<i64, text>:
+    if ok: Ok(7) else: Err("bad")
+
+fn err_len(e: text) -> i64:
+    e.len()
+
+fn main() -> i64:
+    val r = load_num(false).map_err(err_len)
+    match r:
+        case Ok(n): n
+        case Err(k): k
+"""
+        val errs = lower_src_errors(src, "result_map_err_named_fn.spl")
+        expect(errs.len()).to_equal(0)
+        expect(lower_src_has_call_to(src, "result_map_err_named_fn_call.spl", "err_len")).to_equal(true)
+
+    it "continues to lower Result.map with a bound 1-arg lambda variable":
+        val src = """
+fn load_num(ok: bool) -> Result<i64, text>:
+    if ok: Ok(7) else: Err("bad")
+
+fn main() -> i64:
+    val dbl = \x: x * 2
+    val r = load_num(true).map(dbl)
+    match r:
+        case Ok(n): n
+        case Err(_): -1
+"""
+        val errs = lower_src_errors(src, "result_map_bound_lambda.spl")
+        expect(errs.len()).to_equal(0)

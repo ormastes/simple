@@ -1,0 +1,59 @@
+"""
+Prevention spec for io_driver_refused_listener_is_submitted_again_at_once_2026-12-26.
+
+Verifies that IoDriver applies bounded refusal backoff ending in IO_LISTENER_OVER
+on the 6th consecutive refusal, that errno_to_io_error(-1) does not misclassify
+event-loop refusal as PermissionDenied (errno 1), and that std.web.http.server
+stops its accept loop on IO_LISTENER_OVER.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file}
+use std.nogc_async_mut.io.driver.{IoDriver, IO_REFUSED, IO_LISTENER_OVER}
+use std.nogc_async_mut.io.file.{errno_to_io_error}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_close}
+
+fn closed_fd() -> i64:
+    val fd = tcp_backend_bind("127.0.0.1:0")
+    val _closed = tcp_backend_close(fd)
+    fd
+
+describe "IoDriver refused listener backoff prevention":
+    it "emits IO_LISTENER_OVER on the sixth consecutive refusal of a closed listener":
+        var driver = IoDriver.new()
+        val fd = closed_fd()
+        var flags_seen: [i64] = []
+        var results_seen: [i64] = []
+        var op = driver.submit_accept(fd)
+        var guard = 0
+        while flags_seen.len() < 6 and guard < 400:
+            val _flushed = driver.flush()
+            val count = driver.poll_count(16, 25)
+            for i in 0..count:
+                if driver.poll_id(i) == op:
+                    val f = driver.poll_flags(i)
+                    val r = driver.poll_result(i)
+                    flags_seen.push(f)
+                    results_seen.push(r)
+                    if f != IO_LISTENER_OVER:
+                        op = driver.submit_accept(fd)
+            guard = guard + 1
+        driver.close()
+        expect(flags_seen.len()).to_equal(6)
+        expect(results_seen[0]).to_equal(-1)
+        expect(flags_seen[0]).to_equal(IO_REFUSED)
+        expect(flags_seen[4]).to_equal(IO_REFUSED)
+        expect(flags_seen[5]).to_equal(IO_LISTENER_OVER)
+
+    it "does not classify raw -1 event-loop refusal as errno 1 PermissionDenied":
+        val err_refused = errno_to_io_error(-1)
+        val err_enoent = errno_to_io_error(-2)
+        val err_eperm = errno_to_io_error(1)
+        expect(err_refused.message).to_equal("the operation failed")
+        expect(err_enoent.message).to_equal("file not found")
+        expect(err_refused.message != err_eperm.message).to_equal(true)
+
+    it "keeps std.web.http.server stopping its accept loop on IO_LISTENER_OVER":
+        val src = read_file("src/lib/web/http/server.spl")
+        expect(src).to_contain("IO_LISTENER_OVER")
+        expect(src).to_contain("if driver.poll_flags(idx) == IO_LISTENER_OVER:")
+        expect(src).to_contain("running = false")

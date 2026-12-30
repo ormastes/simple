@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use simple_common::gc::GcAllocator;
 use simple_common::target::{Target, TargetArch};
-use simple_parser::ast::{Expr, Module, Node};
+use simple_parser::ast::{Expr, ImportTarget, Module, Node, Type};
 use simple_type::check as type_check;
 use tracing::instrument;
 
@@ -62,14 +62,103 @@ const INTERP_SNAPSHOT_VERSION: u64 = 1;
 /// with the artifact so a moved or edited source cannot silently seed
 /// different bodies than the ones the native half was compiled against.
 fn interp_snapshot_payload(source_path: &Path) -> Result<Vec<u8>, CompileError> {
+    interp_snapshot_payload_with_layouts(source_path, &[])
+}
+
+fn interp_snapshot_payload_with_layouts(
+    source_path: &Path,
+    struct_layouts: &[crate::runtime_bridge::CompiledStructLayout],
+) -> Result<Vec<u8>, CompileError> {
     let source = fs::read_to_string(source_path)
         .map_err(|e| CompileError::Io(format!("interp snapshot: cannot read {}: {e}", source_path.display())))?;
     let record = serde_json::json!({
         "version": INTERP_SNAPSHOT_VERSION,
         "path": source_path.display().to_string(),
         "source": source,
+        "struct_layouts": struct_layouts,
     });
     Ok(record.to_string().into_bytes())
+}
+
+fn collect_compiled_struct_layouts(
+    mir_module: &crate::mir::MirModule,
+) -> Vec<crate::runtime_bridge::CompiledStructLayout> {
+    use crate::hir::{HirType, TypeId, TypeRegistry};
+    use crate::runtime_bridge::{CompiledFieldKind, CompiledFieldLayout, CompiledStructLayout};
+
+    fn classify_field_kind(registry: &TypeRegistry, ty: TypeId) -> CompiledFieldKind {
+        match ty {
+            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 => CompiledFieldKind::I64,
+            TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 => CompiledFieldKind::U64,
+            TypeId::F64 => CompiledFieldKind::F64,
+            TypeId::F32 => CompiledFieldKind::F32,
+            TypeId::BOOL => CompiledFieldKind::Bool,
+            TypeId::CHAR => CompiledFieldKind::Char,
+            _ => match registry.get(ty) {
+                Some(HirType::Int { signedness, .. }) if signedness.is_signed() => CompiledFieldKind::I64,
+                Some(HirType::Int { .. }) => CompiledFieldKind::U64,
+                Some(HirType::Float { bits: 32 }) => CompiledFieldKind::F32,
+                Some(HirType::Float { .. }) => CompiledFieldKind::F64,
+                Some(HirType::Bool) => CompiledFieldKind::Bool,
+                Some(HirType::Char) => CompiledFieldKind::Char,
+                Some(HirType::UnitType { repr, .. }) => classify_field_kind(registry, *repr),
+                _ => CompiledFieldKind::Tagged,
+            },
+        }
+    }
+
+    // First-wins vtable symbol per struct name, matching `emit_vtable_data_objects`
+    // in `codegen/common_backend.rs`.
+    let mut vtable_by_struct: HashMap<&str, &str> = HashMap::new();
+    for (_, struct_name, vtable_sym, _, _) in &mir_module.vtable_impls {
+        vtable_by_struct
+            .entry(struct_name.as_str())
+            .or_insert(vtable_sym.as_str());
+    }
+
+    let mut layouts = Vec::new();
+    for (_, hir_ty) in mir_module.type_registry.iter() {
+        let HirType::Struct {
+            name,
+            fields,
+            is_generic_template,
+            ..
+        } = hir_ty
+        else {
+            continue;
+        };
+        if *is_generic_template {
+            continue;
+        }
+        let type_id = crate::codegen::shared::struct_runtime_type_id(name);
+        let vtable_symbol = vtable_by_struct.get(name.as_str()).map(|s| (*s).to_string());
+        let has_vtable = vtable_symbol.is_some();
+        let vtable_shift = if has_vtable { 8u32 } else { 0u32 };
+        let field_layouts: Vec<CompiledFieldLayout> = fields
+            .iter()
+            .enumerate()
+            .map(|(index, (fname, fty))| CompiledFieldLayout {
+                name: fname.clone(),
+                byte_offset: vtable_shift + (index as u32) * 8,
+                kind: classify_field_kind(&mir_module.type_registry, *fty),
+            })
+            .collect();
+        let byte_size = (vtable_shift + (fields.len() as u32) * 8).max(8);
+        let is_class = mir_module.type_value_kinds.get(name).copied() == Some(false);
+        let display_name = crate::interpreter::flatten_owner_source_name(name).to_string();
+        layouts.push(CompiledStructLayout {
+            canonical_name: name.clone(),
+            display_name,
+            type_id,
+            is_class,
+            byte_size,
+            has_vtable,
+            vtable_symbol,
+            vtable_ptr: 0,
+            fields: field_layouts,
+        });
+    }
+    layouts
 }
 
 /// Re-seed the interpreter definitions from an SMF's `.interp_snapshot`
@@ -82,6 +171,18 @@ fn interp_snapshot_payload(source_path: &Path) -> Result<Vec<u8>, CompileError> 
 /// and a relative import that no longer exists surfaces as the loader's own
 /// error rather than a silent `function not found` at the first routed call.
 pub fn seed_interpreter_from_smf_snapshot(payload: &[u8]) -> Result<(), CompileError> {
+    seed_interpreter_from_smf_snapshot_with_symbols(payload, |_| None)
+}
+
+/// Variant of [`seed_interpreter_from_smf_snapshot`] that also resolves
+/// exported SMF data symbols (such as struct vtables) via `resolve_symbol`.
+pub fn seed_interpreter_from_smf_snapshot_with_symbols<F>(
+    payload: &[u8],
+    resolve_symbol: F,
+) -> Result<(), CompileError>
+where
+    F: Fn(&str) -> Option<usize>,
+{
     let record: serde_json::Value = serde_json::from_slice(payload)
         .map_err(|e| CompileError::Io(format!("interp snapshot: malformed payload: {e}")))?;
     let version = record.get("version").and_then(serde_json::Value::as_u64);
@@ -131,6 +232,24 @@ pub fn seed_interpreter_from_smf_snapshot(payload: &[u8]) -> Result<(), CompileE
     // `rt_*`) and the bridge answers NIL for an error it never printed.
     crate::interpreter::initialize_extern_functions();
     crate::interpreter_sffi::init_interpreter_state(&module.items);
+    let mut struct_layouts: Vec<crate::runtime_bridge::CompiledStructLayout> = record
+        .get("struct_layouts")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| CompileError::Io(format!("interp snapshot: malformed struct_layouts: {e}")))?
+        .unwrap_or_default();
+    for layout in &mut struct_layouts {
+        layout
+            .validate()
+            .map_err(|err| CompileError::Io(format!("interp snapshot: invalid struct layout: {err}")))?;
+        if let Some(sym) = layout.vtable_symbol.as_deref() {
+            layout.vtable_ptr = resolve_symbol(sym)
+                .or_else(|| resolve_symbol(&format!("_{sym}")))
+                .unwrap_or(0);
+        }
+    }
+    crate::runtime_bridge::replace_compiled_struct_layouts(struct_layouts);
     drop(materialised);
     Ok(())
 }
@@ -432,6 +551,76 @@ fn standalone_smf_fallback_error(
             "cannot compile to standalone SMF: {} function(s) contain constructs that require the interpreter:\n{}",
             non_compilable.len(),
             flagged.join("\n")
+        ),
+        ctx,
+    )
+}
+
+/// Names through which a library built from `source_path` is entered: what the
+/// file declares and what it re-exports. `None` when they cannot be listed.
+fn library_entry_names(source_path: &Path) -> Option<HashSet<String>> {
+    fn add_target(target: &ImportTarget, names: &mut HashSet<String>) -> bool {
+        match target {
+            ImportTarget::Single(name) | ImportTarget::Aliased { name, .. } => {
+                names.insert(name.clone());
+                true
+            }
+            ImportTarget::Group(targets) => targets.iter().all(|target| add_target(target, names)),
+            ImportTarget::Glob => false,
+        }
+    }
+    let source = fs::read_to_string(source_path).ok()?;
+    let module = simple_parser::Parser::new(&source).parse().ok()?;
+    let mut names = HashSet::new();
+    for item in &module.items {
+        match item {
+            Node::Function(def) => {
+                names.insert(def.name.clone());
+            }
+            Node::Class(def) => {
+                names.insert(def.name.clone());
+            }
+            Node::Struct(def) => {
+                names.insert(def.name.clone());
+            }
+            Node::Enum(def) => {
+                names.insert(def.name.clone());
+            }
+            Node::Impl(block) => match &block.target_type {
+                Type::Simple(name) | Type::Generic { name, .. } => {
+                    names.insert(name.clone());
+                }
+                _ => return None,
+            },
+            Node::ExportUseStmt(stmt) if !add_target(&stmt.target, &mut names) => return None,
+            Node::StructuredExportStmt(_) => return None,
+            _ => {}
+        }
+    }
+    Some(names)
+}
+
+fn crossing_error(
+    compilability: &HashMap<String, CompilabilityStatus>,
+    crossing: &mir::BridgeCrossing,
+) -> CompileError {
+    let mir::BridgeCrossing {
+        caller,
+        callee,
+        type_name,
+        bug,
+    } = crossing;
+    let reasons = compilability
+        .get(callee)
+        .map_or_else(|| "[unknown]".to_string(), |status| format!("{:?}", status.reasons()));
+    let ctx = ErrorContext::new()
+        .with_code(codes::UNSUPPORTED_FEATURE)
+        .with_help("Rewrite the constructs that need the interpreter, or run the source file instead of an .smf file.");
+    CompileError::semantic_with_context(
+        format!(
+            "cannot compile to standalone SMF: compiled function `{caller}` calls `{callee}`, which needs the \
+             interpreter ({reasons}), and its signature holds the type `{type_name}`; such a value cannot cross \
+             this boundary yet (bug {bug})"
         ),
         ctx,
     )
@@ -996,9 +1185,21 @@ impl CompilerPipeline {
         let Some(source_path) = source_path else {
             return Err(standalone_smf_fallback_error(compilability, non_compilable));
         };
-        let payload = interp_snapshot_payload(source_path)?;
+        // Export vtable data symbols in SMF hybrid artifacts so the loader can
+        // resolve them when marshaling struct/class/trait values returned from
+        // interpreted functions back into compiled code.
+        for vtable in &mut mir_module.vtable_impls {
+            vtable.4 = true;
+        }
+        let struct_layouts = collect_compiled_struct_layouts(mir_module);
+        let payload = interp_snapshot_payload_with_layouts(source_path, &struct_layouts)?;
         let boxed_returns = boxed_return_functions(items);
         mir::apply_hybrid_transform(mir_module, non_compilable, &boxed_returns);
+        if let Some(crossing) =
+            mir::first_unconvertible_crossing(mir_module, items, library_entry_names(source_path).as_ref())
+        {
+            return Err(crossing_error(compilability, &crossing));
+        }
         tracing::debug!(
             "Hybrid execution (standalone SMF): {} function(s) routed to the embedded interp snapshot",
             non_compilable.len()
@@ -1708,6 +1909,131 @@ mod tests {
         let foreign = br#"{"version":99,"path":"x.spl","source":""}"#;
         let err = super::seed_interpreter_from_smf_snapshot(foreign).expect_err("unknown version");
         assert!(format!("{err}").contains("unsupported payload version"), "{err}");
+    }
+
+    #[test]
+    fn interp_snapshot_rejects_invalid_struct_layout_bounds_and_vtable_overlap() {
+        let _lock = crate::runtime_bridge::COMPILED_STRUCT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::runtime_bridge::CompiledStructLayoutGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("bad_layout.spl");
+        std::fs::write(&src, INTERP_FALLBACK_ENTRY).unwrap();
+        let cases = [
+            (
+                "byte_size below 8",
+                serde_json::json!([{
+                    "canonical_name": "BadSmall",
+                    "display_name": "BadSmall",
+                    "type_id": 101,
+                    "is_class": false,
+                    "byte_size": 4,
+                    "has_vtable": false,
+                    "vtable_symbol": null,
+                    "fields": []
+                }]),
+            ),
+            (
+                "field overlaps vtable slot",
+                serde_json::json!([{
+                    "canonical_name": "BadVtableOverlap",
+                    "display_name": "BadVtableOverlap",
+                    "type_id": 102,
+                    "is_class": false,
+                    "byte_size": 16,
+                    "has_vtable": true,
+                    "vtable_symbol": "__vtable_BadVtableOverlap",
+                    "fields": [{"name": "x", "byte_offset": 0, "kind": "I64"}]
+                }]),
+            ),
+            (
+                "field exceeds byte_size",
+                serde_json::json!([{
+                    "canonical_name": "BadOob",
+                    "display_name": "BadOob",
+                    "type_id": 103,
+                    "is_class": false,
+                    "byte_size": 8,
+                    "has_vtable": false,
+                    "vtable_symbol": null,
+                    "fields": [{"name": "x", "byte_offset": 8, "kind": "I64"}]
+                }]),
+            ),
+            (
+                "f32 field exceeds byte_size",
+                serde_json::json!([{
+                    "canonical_name": "BadF32Oob",
+                    "display_name": "BadF32Oob",
+                    "type_id": 104,
+                    "is_class": false,
+                    "byte_size": 8,
+                    "has_vtable": false,
+                    "vtable_symbol": null,
+                    "fields": [{"name": "f", "byte_offset": 6, "kind": "F32"}]
+                }]),
+            ),
+        ];
+        for (label, layouts) in cases {
+            let payload = serde_json::json!({
+                "version": 1,
+                "path": src.display().to_string(),
+                "source": INTERP_FALLBACK_ENTRY,
+                "struct_layouts": layouts,
+            })
+            .to_string()
+            .into_bytes();
+            let err = super::seed_interpreter_from_smf_snapshot(&payload)
+                .expect_err(&format!("{label}: must be rejected"));
+            assert!(
+                format!("{err}").contains("invalid struct layout"),
+                "{label}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn interp_snapshot_resolves_macho_prefixed_vtable_symbol() {
+        let _lock = crate::runtime_bridge::COMPILED_STRUCT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::runtime_bridge::CompiledStructLayoutGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("macho_vt.spl");
+        std::fs::write(&src, INTERP_FALLBACK_ENTRY).unwrap();
+        let type_id = crate::codegen::shared::struct_runtime_type_id("MachoVtRec");
+        let payload = serde_json::json!({
+            "version": 1,
+            "path": src.display().to_string(),
+            "source": INTERP_FALLBACK_ENTRY,
+            "struct_layouts": [{
+                "canonical_name": "MachoVtRec",
+                "display_name": "MachoVtRec",
+                "type_id": type_id,
+                "is_class": false,
+                "byte_size": 16,
+                "has_vtable": true,
+                "vtable_symbol": "__vtable_MachoVtRec",
+                "fields": [{"name": "n", "byte_offset": 8, "kind": "I64"}]
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        let fake_vt: usize = 0x0000_7777_0000_1234;
+        super::seed_interpreter_from_smf_snapshot_with_symbols(&payload, |name| {
+            (name == "___vtable_MachoVtRec").then_some(fake_vt)
+        })
+        .expect("Mach-O leading-underscore vtable symbol must resolve");
+        let mut fields = std::collections::HashMap::new();
+        fields.insert("n".to_string(), crate::value::Value::Int(42));
+        let rv = crate::runtime_bridge::value_to_runtime(&crate::value::Value::Object {
+            class: "MachoVtRec".to_string(),
+            fields: std::sync::Arc::new(fields),
+        });
+        assert_eq!(simple_runtime::value::rt_struct_type_id_of(rv), type_id);
+        let base = (rv.to_raw() as usize) & !7usize;
+        let stored = unsafe { simple_runtime::value::read_struct_u64(base, 0) } as usize;
+        assert_eq!(stored, fake_vt);
     }
 
     // Native parity tests run the result on this machine. MSYSTEM may

@@ -1,0 +1,110 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: five repaired program shapes, used together
+
+Prevention for these records. Each has its own reproducer spec with the program
+of the report; the programs here use the repaired form inside other code.
+
+- `interp_text_bracket_slice_cuts_bytes_2026-12-22`
+- `selfhosted_bare_sqrt_call_unresolved_2026-12-22`
+- `selfhosted_nested_fn_self_call_unresolved_2026-12-22`
+- `stage2_interp_free_fn_same_name_as_method_calls_method_2026-12-22`
+- `selfhosted_unsigned_bitnot_lanes_disagree_2026-12-22`
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+# The text `main` returns, or the first error of the stage that refused it.
+fn shape_run(source: text) -> text:
+    val module = parse_full_frontend(source, "shape.spl", "shape", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("shape.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "HIR interpreter program shapes":
+    it "cuts wide text by code point through a call, a loop bound and a field":
+        val program = r"""struct Line:
+    body: text
+
+fn tail(t: text, n: i64) -> text:
+    t[-n:]
+
+fn main() -> text:
+    val line = Line(body: "日本語ab")
+    var out = ""
+    for i in 0..3:
+        out = out + line.body[i:i + 1] + "."
+    out + tail(line.body, 3) + "." + line.body[1:-2]
+"""
+        expect(shape_run(program)).to_equal("日.本.語.語ab.本語")
+
+    it "calls the free math builtins inside other expressions":
+        val program = r"""fn hyp(a: f64, b: f64) -> f64:
+    sqrt(a * a + b * b)
+
+fn main() -> text:
+    "{hyp(3.0, 4.0)} {floor(sqrt(8.0))} {ceil(1.25) + abs(-2.5)}"
+"""
+        expect(shape_run(program)).to_equal("5.0 2.0 4.5")
+
+    it "lets a nested function with two self-calls and a capture recurse":
+        val program = r"""fn main() -> text:
+    val base = 100
+    fn fib(n: i64) -> i64:
+        if n < 2:
+            return n + base
+        fib(n - 1) + fib(n - 2)
+    "{fib(6)}"
+"""
+        # fib(6) reaches 13 leaves; each adds base once: 8 + 13 * 100
+        expect(shape_run(program)).to_equal("1308")
+
+    it "keeps two methods and a free function of one name apart":
+        val program = r"""struct A:
+    n: i64
+    fn size() -> i64:
+        self.n
+
+struct B:
+    n: i64
+    fn size() -> i64:
+        self.n * 10
+
+fn size(items: [i64]) -> i64:
+    items.len() * 1000
+
+fn main() -> text:
+    "{size([1, 2])} {A(n: 3).size()} {B(n: 4).size()}"
+"""
+        expect(shape_run(program)).to_equal("2000 3 40")
+
+    it "keeps ~ at the operand width in a mask, a compare and a widening sum":
+        val program = r"""fn clear(value: u32, bits: u32) -> u32:
+    value & ~bits
+
+fn main() -> text:
+    val b: u8 = 15u8
+    val none: u32 = 0u32
+    "{clear(255u32, 15u32)} {(~b) as i64 + 1} {~none == 4294967295u32}"
+"""
+        expect(shape_run(program)).to_equal("240 241 true")

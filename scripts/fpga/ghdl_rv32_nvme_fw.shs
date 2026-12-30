@@ -18,6 +18,7 @@
 set -e
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
+. "$ROOT_DIR/scripts/fpga/rv32-bram-elf.shs"
 
 RTL_DIR="$ROOT_DIR/examples/09_embedded/fpga_riscv/rtl"
 WORK_DIR="$ROOT_DIR/build/ghdl/rv32_nvme_fw"
@@ -63,72 +64,7 @@ if [ -n "$PREBUILT_FW_ELF" ]; then
   # Inspect the staged bytes that will actually be flattened. This checks ELF
   # geometry and reset symbols only; source provenance belongs to the caller.
   cp "$PREBUILT_FW_ELF" "$FW_ELF"
-  layout=$(LC_ALL=C llvm-readobj --elf-output-style=GNU --file-header --program-headers "$FW_ELF") || {
-    echo "ERROR: could not read prebuilt ELF header and segments"; exit 1;
-  }
-  printf '%s\n' "$layout" | awk '
-    function hex(text,    digits, i, digit, value) {
-      sub(/^0x/, "", text)
-      if (length(text) < 1 || length(text) > 8 || text ~ /[^[:xdigit:]]/) return -1
-      digits = "0123456789abcdef"
-      text = tolower(text)
-      for (i = 1; i <= length(text); i++) {
-        digit = index(digits, substr(text, i, 1)) - 1
-        value = 16 * value + digit
-      }
-      return value
-    }
-    BEGIN { base = hex("80000000"); limit = hex("80010000") }
-    $1 == "Class:" { is32 = ($2 == "ELF32") }
-    $1 == "Data:" { little = ($0 ~ /little endian[[:space:]]*$/) }
-    $1 == "Type:" { executable = ($2 == "EXEC") }
-    $1 == "Machine:" { risc = ($2 == "RISC-V") }
-    $1 == "Flags:" {
-      sub(/,$/, "", $2)
-      flags = hex($2)
-      ilp32 = (flags == 0 || flags == 1)
-    }
-    $1 == "Entry" && $2 == "point" && $3 == "address:" { entry = hex($4) }
-    $1 == "LOAD" {
-      va = hex($3); pa = hex($4); file = hex($5); mem = hex($6)
-      if (va < base || va >= limit || pa != va ||
-          file < 0 || mem < file || va + mem > limit || pa + mem > limit) bad = 1
-      for (i = 7; i < NF; i++)
-        if ($i ~ /E/ && va == base && pa == base && file > 0) reset_file = 1
-    }
-    END { exit !(is32 && little && executable && risc && ilp32 && entry == base && reset_file && !bad) }
-  ' || {
-    echo "ERROR: expected a little-endian ELF32 RV32 ILP32 executable at 0x80000000 with flat BRAM-bounded LOAD segments"
-    exit 1
-  }
-  symbols=$(LC_ALL=C llvm-nm -n --defined-only "$FW_ELF") || {
-    echo "ERROR: could not read prebuilt ELF symbols"; exit 1;
-  }
-  stack=$(printf '%s\n' "$symbols" | awk '
-    $NF == "_start" || $NF == "_rv32_direct_entry" {
-      reset[$NF]++
-      if (NF != 3 || $2 != "T" || tolower($1) != "80000000" || reset[$NF] != 1) bad = 1
-      starts++
-    }
-    $NF == "_stack_top" {
-      stacks++
-      if (NF != 3 || length($1) != 8 || $1 ~ /[^[:xdigit:]]/) bad = 1
-      stack = tolower($1)
-    }
-    END {
-      if (bad || starts < 1 || stacks != 1) exit 1
-      print stack
-    }
-  ') || {
-    echo "ERROR: expected a unique defined stack top and matching reset symbol(s) at 0x80000000"
-    exit 1
-  }
-  [ "$((0x$stack))" -gt "$((0x80000000))" ] &&
-    [ "$((0x$stack))" -le "$((0x80010000))" ] &&
-    [ "$((0x$stack % 16))" -eq 0 ] || {
-      echo "ERROR: prebuilt stack is outside the 64 KiB BRAM window or misaligned: $stack"
-      exit 1
-    }
+  stack=$(rv32_bram_elf_layout "$FW_ELF" llvm-nm layout) || exit 1
   echo "  Prebuilt ELF layout verified (entry=0x80000000 stack=0x$stack)"
 else
   FW_OBJ_LOCAL="$WORK_DIR/fw.o"

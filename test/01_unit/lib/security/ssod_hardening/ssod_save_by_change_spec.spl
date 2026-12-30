@@ -1,0 +1,345 @@
+# Purpose and audience: ssod saves exactly what changed, and junk requests change and cost nothing.
+# @req REQ-SSOD-HARDENING-COST
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+
+use std.spec.{describe, it, expect}
+use std.common.contracts.security.authority_v1.{PrincipalId}
+use std.common.contracts.security.authority_descriptor_v1.{AuthorityDescriptorV1, EnrollmentChallengeV1}
+use std.common.contracts.security.provider_v1.{KeyPurpose}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.jwt.encode.{base64url_decode_to_bytes, base64url_encode_bytes}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read_regular_no_follow_bounded, secure_temp_dir}
+use std.nogc_sync_mut.security.providers.registry_v1.{domain_separated_payload}
+use std.nogc_sync_mut.security.sso.pkce_v1.{create_pkce_pair}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1}
+use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{approve_pending_enrollment, begin_device_enrollment, complete_device_enrollment, enrollment_challenge_bytes}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodHttpRequestV1, SsodServerV1}
+
+val _VERIFIER = "a123456789b123456789c123456789d123456789e1234"
+val _REDIRECT = "http://127.0.0.1:49152/cb"
+
+fn _dir() -> text:
+    secure_temp_dir("/tmp", "ssod-change-spec-").unwrap()
+
+fn _server() -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    srv.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: _REDIRECT, allowed_scopes: ["openid"], is_public_client: true))
+    srv.store.register_principal("alice")
+    srv
+
+fn _attached(path: text) -> SsodServerV1:
+    var srv = _server()
+    val db = if file_exists(path): SsodAuthorityDbV1.open(path) else: SsodAuthorityDbV1.create(path)
+    srv.attach_db_v1(db.unwrap()).unwrap()
+    srv.store.register_principal("alice")
+    srv.save_v1().unwrap()
+    srv
+
+fn _field(body: text, name: text) -> text:
+    val parts = body.split("\"" + name + "\":\"")
+    if parts.len() < 2: "" else: parts[1].split("\"")[0]
+
+fn _post(mut srv: SsodServerV1, path: text, body: text, login: text) -> (i64, text):
+    val r = srv.handle_request_v1(SsodHttpRequestV1(peer: "192.0.2.1:5000", method: "POST", path: path, body: body, login_principal: login, bearer_token: ""), 1800000000)
+    (r.status, r.body)
+
+fn _authorize(mut srv: SsodServerV1, client: text, login: text) -> (i64, text):
+    val challenge = create_pkce_pair(_VERIFIER).unwrap().code_challenge
+    _post(srv, "/oauth2/authorize", "{\"client_id\":\"" + client + "\",\"redirect_uri\":\"" + _REDIRECT + "\",\"state\":\"s\",\"nonce\":\"n\",\"code_challenge\":\"" + challenge + "\",\"code_challenge_method\":\"S256\",\"scope\":\"openid\"}", login)
+
+fn _redeem_body(code: text) -> text:
+    "{\"grant_type\":\"authorization_code\",\"client_id\":\"cli\",\"redirect_uri\":\"" + _REDIRECT + "\",\"code\":\"" + code + "\",\"code_verifier\":\"" + _VERIFIER + "\"}"
+
+fn _refresh_body(tokens: text) -> text:
+    "{\"grant_type\":\"refresh_token\",\"client_id\":\"cli\",\"family_id\":\"" + _field(tokens, "refresh_family_id") + "\",\"refresh_token\":\"" + _field(tokens, "refresh_token") + "\"}"
+
+fn _signed(key: [u8], challenge: EnrollmentChallengeV1) -> [u8]:
+    pure_ed25519_sign([7u8; 32], key, domain_separated_payload(KeyPurpose.DeviceEnrollment, enrollment_challenge_bytes(challenge)))
+
+# The server's own descriptor names one key twice, which enrolment refuses.
+fn _descriptor(srv: SsodServerV1) -> AuthorityDescriptorV1:
+    var found = srv.descriptor(0, 1900000000)
+    found.policy_verify_pubkey_hex = "07".repeat(32)
+    found
+
+# Rows that differ from the saved ones although a save has just run.
+fn _forgotten(srv: SsodServerV1) -> [text]:
+    match srv.db:
+        case Some(db): db.unsaved_v1(srv.store)
+        case None: ["no database"]
+
+fn _saves(srv: SsodServerV1) -> i64:
+    match srv.db:
+        case Some(db): db.saves
+        case None: -1
+
+describe "ssod saves by change":
+    it "marks every change it makes":
+        val dir = _dir()
+        var srv = _attached(dir + "/authority.db")
+        expect(_forgotten(srv)).to_equal([])
+        val code = _field(_authorize(srv, "cli", "alice").1, "code")
+        val one = _post(srv, "/oauth2/token", _redeem_body(code), "")
+        expect(one.0).to_equal(200)
+        expect(_forgotten(srv)).to_equal([])
+        expect(_post(srv, "/oauth2/token", _refresh_body(one.1), "").0).to_equal(200)
+        expect(_forgotten(srv)).to_equal([])
+        expect(_post(srv, "/oauth2/token", _refresh_body(one.1), "").0).to_equal(400)
+        expect(_forgotten(srv)).to_equal([])
+        expect(_post(srv, "/oauth2/token", _redeem_body(code), "").0).to_equal(400)
+        expect(_forgotten(srv)).to_equal([])
+        # A code replay revokes a family that is still live.
+        val second = _field(_authorize(srv, "cli", "alice").1, "code")
+        val again = _post(srv, "/oauth2/token", _redeem_body(second), "")
+        expect(again.0).to_equal(200)
+        expect(_post(srv, "/oauth2/token", _redeem_body(second), "").0).to_equal(400)
+        expect(srv.store.refresh_families.at(_field(again.1, "refresh_family_id")).revoked).to_equal(true)
+        expect(_forgotten(srv)).to_equal([])
+        # A live family whose session was revoked alone is revoked when it is used.
+        val third = _post(srv, "/oauth2/token", _redeem_body(_field(_authorize(srv, "cli", "alice").1, "code")), "").1
+        val family = _field(third, "refresh_family_id")
+        val parent = srv.store.refresh_families.at(family).session_id
+        var ended = srv.store.session_rows.at(parent)
+        ended.revoked = true
+        srv.store.session_rows.put(parent, ended)
+        srv.store.mark_v1("session/" + parent)
+        srv.store.rotate_refresh_token(family, "cli", _field(third, "refresh_token"), "next")
+        expect(srv.store.refresh_families.at(family).revoked).to_equal(true)
+        srv.save_v1().unwrap()
+        expect(_forgotten(srv)).to_equal([])
+
+        # Each step below runs on the store itself, then saves.
+        val key = ed25519_pubkey([7u8; 32])
+        val authority = _descriptor(srv)
+        var waiting: [text] = []
+        for auto in [true, false, false]:
+            val session = srv.store.create_session("alice", "dev", "test", 1800000000000, 1000000).unwrap()
+            val begun = begin_device_enrollment(srv.store, authority, session, 1, key, "laptop", 1800000000, 300).unwrap()
+            srv.save_v1().unwrap()
+            expect(_forgotten(srv)).to_equal([])
+            val proof = _signed(key, begun)
+            val receipt = complete_device_enrollment(srv.store, authority, begun.tx_id, key, proof, auto, 1800000000).unwrap()
+            srv.save_v1().unwrap()
+            expect(_forgotten(srv)).to_equal([])
+            waiting.push(receipt.device_id.value)
+        approve_pending_enrollment(srv.store, srv.store.pending_devices[waiting[1]], PrincipalId(value: "boss"), 1800000000).unwrap()
+        srv.save_v1().unwrap()
+        expect(_forgotten(srv)).to_equal([])
+        val serial = srv.store.allocate_serial()
+        srv.save_v1().unwrap()
+        expect(_forgotten(srv)).to_equal([])
+        srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, serial, 1800000000).unwrap()
+        srv.store.link_external_identity("https://idp", "sub", "alice", 5).unwrap()
+        srv.store.record_idempotent_op("op", "digest", "result")
+        srv.save_v1().unwrap()
+        expect(_forgotten(srv)).to_equal([])
+        expect(_post(srv, "/oauth2/token", _redeem_body(_field(_authorize(srv, "cli", "alice").1, "code")), "").0).to_equal(200)
+        srv.store.remove_principal_v1("alice")
+        srv.save_v1().unwrap()
+        expect(_forgotten(srv)).to_equal([])
+        expect(srv.store.pending_devices.keys().len()).to_equal(1)
+        srv.store.prune_expired_v1(1900000000000)
+        srv.save_v1().unwrap()
+        expect(_forgotten(srv)).to_equal([])
+        for left in [srv.store.session_rows.keys(), srv.store.refresh_families.keys(), srv.store.challenges.keys(), srv.store.pending_devices.keys()]:
+            expect(left.len()).to_equal(0)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "writes nothing for a request that changes nothing":
+        val dir = _dir()
+        var srv = _attached(dir + "/authority.db")
+        # The first request of a minute saves the time.
+        expect(_post(srv, "/oauth2/token", "{\"client_id\":\"nobody\"}", "").0).to_equal(401)
+        val before = _saves(srv)
+        val big = "{\"client_id\":\"" + "x".repeat(9000) + "\"}"
+        expect(_post(srv, "/nosuch", "{}", "").0).to_equal(404)
+        for path in ["/oauth2/authorize", "/oauth2/token", "/oauth2/device_authorization", "/ssod/v1/clients"]:
+            for body in ["", "[]", "nonsense", "{\"a\":", "{\"a\":{\"b\":{\"c\":1}}}"]:
+                expect(_post(srv, path, body, "alice").0).to_equal(400)
+            expect(_post(srv, path, big, "alice").0).to_equal(413)
+        expect(_post(srv, "/oauth2/authorize", "{}", "").0).to_equal(401)
+        expect(_post(srv, "/oauth2/token", "{\"client_id\":\"nobody\"}", "").0).to_equal(401)
+        expect(_post(srv, "/oauth2/token", _redeem_body("guess"), "").0).to_equal(400)
+        expect(_post(srv, "/oauth2/device_authorization", "{\"client_id\":\"nobody\",\"scope\":\"openid\"}", "").0).to_equal(400)
+        expect(_post(srv, "/ssod/v1/clients", "{}", "").0).to_equal(403)
+        expect(_authorize(srv, "cli", "alice").0).to_equal(200)
+        expect(srv.store.changed.keys().len()).to_equal(0)
+        expect(srv.store.session_rows.keys().len()).to_equal(0)
+        expect(_saves(srv)).to_equal(before)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "checks a signature only for a token that names a live session and its right":
+        # A signature check is the dearest step, and anyone can send a token.
+        var srv = _server()
+        srv.set_admin_principals(["alice"])
+        val token = _field(_post(srv, "/oauth2/token", _redeem_body(_field(_authorize(srv, "cli", "alice").1, "code")), "").1, "access_token")
+        val parts = token.split(".")
+        val claims = bytes_to_text_checked(base64url_decode_to_bytes(parts[1])).unwrap()
+        val sid = srv.store.session_rows.keys()[0]
+        expect(claims.contains(sid)).to_equal(true)
+        val unknown = parts[0] + "." + base64url_encode_bytes(crypto_text_to_bytes(claims.replace(sid, sid + "0"))) + "." + parts[2]
+        expect(srv.verify_access_session(unknown, "cli", 1800000000).unwrap_err()).to_equal("SSOD_ACCESS_SESSION")
+        val forged = parts[0] + "." + parts[1] + "." + "A".repeat(86)
+        expect(srv.verify_access_session(forged, "cli", 1800000000).unwrap_err()).to_equal("SSOD_ACCESS_SIGNATURE")
+        expect(srv.verify_access_session(token, "cli", 1800000000).is_ok()).to_equal(true)
+        expect(srv._admin_principal_v1(forged, 1800000000).unwrap_err()).to_equal("ssod.admin scope required")
+
+    it "keeps the revocation that a refused replay causes":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _attached(path)
+        val code = _field(_authorize(srv, "cli", "alice").1, "code")
+        val one = _post(srv, "/oauth2/token", _redeem_body(code), "").1
+        val two = _post(srv, "/oauth2/token", _refresh_body(one), "").1
+        val before = _saves(srv)
+        expect(_post(srv, "/oauth2/token", _refresh_body(one), "").0).to_equal(400)
+        expect(_saves(srv)).to_equal(before + 1)
+        # Nothing is folded or closed: this is what a kill leaves behind.
+        expect(file_exists(path + ".wal")).to_equal(true)
+        var after = _attached(path)
+        expect(_post(after, "/oauth2/token", _refresh_body(two), "").0).to_equal(400)
+        # The same replay again has nothing left to revoke.
+        val again = _saves(after)
+        expect(_post(after, "/oauth2/token", _refresh_body(one), "").0).to_equal(400)
+        expect(_saves(after)).to_equal(again)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "refuses a store that is behind its own log":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _attached(path)
+        val session = srv.store.create_session("alice", "dev", "test", 1800000000000, 1000000).unwrap()
+        srv.save_v1().unwrap()
+        srv.store.revoke_session(session.session_id.value)
+        srv.save_v1().unwrap()
+        val log = file_read_regular_no_follow_bounded(path + ".wal", 1048576).unwrap()
+        val lines = log.split("\n")
+        expect(lines.len()).to_equal(6)
+        val last = lines[4]
+        # The database alone drops a damaged last frame, and a log with another base.
+        val damaged = log.replace(last, last.replace("true", "fals"))
+        expect(damaged == log).to_equal(false)
+        for content in [damaged, log.replace("#puredb-wal-v2|", "#puredb-wal-v2|0"), log.replace(last, "TX|junk")]:
+            expect(file_atomic_write(path + ".wal", content)).to_equal(true)
+            expect(SsodAuthorityDbV1.open(path).is_err()).to_equal(true)
+        # The log of the database version before has a header without a checksum.
+        val header = lines[0].split("|")
+        expect(header.len()).to_equal(3)
+        expect(file_atomic_write(path + ".wal", log.replace(lines[0], "#puredb-wal-v1|" + header[1]))).to_equal(true)
+        val older = SsodAuthorityDbV1.open(path).unwrap()
+        expect(older.load("corp.local").unwrap().session_rows.at(session.session_id.value).revoked).to_equal(true)
+        expect(file_atomic_write(path + ".wal", log.replace(lines[0], "#puredb-wal-v1|" + "0".repeat(64)))).to_equal(true)
+        expect(SsodAuthorityDbV1.open(path).is_err()).to_equal(true)
+        # A last frame without its end was never acknowledged.
+        expect(file_atomic_write(path + ".wal", log + last.slice(0, last.byte_len() / 2))).to_equal(true)
+        val opened = SsodAuthorityDbV1.open(path).unwrap()
+        expect(opened.load("corp.local").unwrap().session_rows.at(session.session_id.value).revoked).to_equal(true)
+        var next = _attached(path)
+        next.store.record_idempotent_op("op", "digest", "result")
+        next.save_v1().unwrap()
+        expect(SsodAuthorityDbV1.open(path).unwrap().load("corp.local").unwrap().operation_ledger.contains_key("op")).to_equal(true)
+        # The start folded the log, so no new line follows the damaged one: the
+        # marker is gone, and the lines of the start and of the save are there.
+        expect(file_exists(path + ".fold")).to_equal(false)
+        val folded = file_read_regular_no_follow_bounded(path + ".wal", 1048576).unwrap()
+        expect(folded.split("\n").len()).to_equal(4)
+        # A frame whose sync failed is taken back; it was never acknowledged.
+        next.store.record_idempotent_op("lost", "digest", "result")
+        next.save_v1().unwrap()
+        expect(file_atomic_write(path + ".wal", file_read_regular_no_follow_bounded(path + ".wal", 1048576).unwrap() + "VOID\n")).to_equal(true)
+        val rest = SsodAuthorityDbV1.open(path).unwrap().load("corp.local").unwrap()
+        expect(rest.operation_ledger.contains_key("op") and not rest.operation_ledger.contains_key("lost")).to_equal(true)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "folds the log and keeps every change":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _attached(path)
+        match srv.db:
+            case Some(db): db.fold_at = 1
+            case None: pass_do_nothing
+        for name in ["op-1", "op-2", "op-3"]:
+            srv.store.record_idempotent_op(name, "digest", "result")
+            srv.save_v1().unwrap()
+        val back = SsodAuthorityDbV1.open(path).unwrap().load("corp.local").unwrap()
+        expect(back.operation_ledger.keys().len()).to_equal(3)
+        val log = file_read_regular_no_follow_bounded(path + ".wal", 1048576).unwrap()
+        # The first save folded the log; after that a server waits for 4 MB again.
+        expect(log.split("\n").len()).to_equal(5)
+        match srv.db:
+            case Some(db): db.fold_at = 1
+            case None: pass_do_nothing
+        srv.keep_extra_v1("x-large", "y".repeat(600000))
+        srv.save_v1().unwrap()
+        val short = file_read_regular_no_follow_bounded(path + ".wal", 1048576).unwrap()
+        expect(short.split("\n").len()).to_equal(3)
+        expect(short.byte_len() < 1000).to_equal(true)
+        expect(_attached(path).extra_rows_v1()["x-large"].byte_len()).to_equal(600000)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "bounds open codes and takes the room only from their owner":
+        var srv = _server()
+        srv.register_client(SsodClientRegistrationV1(client_id: "other", redirect_uri: _REDIRECT, allowed_scopes: ["openid"], is_public_client: true))
+        val first = _field(_authorize(srv, "cli", "alice").1, "code")
+        for i in 0..32:
+            expect(_authorize(srv, "cli", "alice").0).to_equal(200)
+        expect(srv.auth_codes.keys().len()).to_equal(32)
+        expect(_post(srv, "/oauth2/token", _redeem_body(first), "").0).to_equal(400)
+        for i in 0..7:
+            srv.store.register_principal("user{i}")
+            for n in 0..32:
+                _authorize(srv, "cli", "user{i}")
+        srv.store.register_principal("bob")
+        expect(_authorize(srv, "cli", "bob").0).to_equal(503)
+        expect(_authorize(srv, "cli", "alice").0).to_equal(200)
+        expect(_authorize(srv, "other", "bob").0).to_equal(200)
+        val later = srv.handle_request_v1(SsodHttpRequestV1(peer: "192.0.2.1:5000", method: "POST", path: "/oauth2/authorize", login_principal: "bob", bearer_token: "",
+            body: "{\"client_id\":\"cli\",\"redirect_uri\":\"" + _REDIRECT + "\",\"state\":\"s\",\"nonce\":\"n\",\"code_challenge\":\"c\",\"code_challenge_method\":\"S256\",\"scope\":\"openid\"}"), 1800000300)
+        expect(later.status).to_equal(200)
+        expect(srv.auth_codes.keys().len()).to_equal(1)
+
+    it "ends no code of another account when one account is at its bound":
+        var srv = _server()
+        srv.store.register_principal("bob")
+        var others: [text] = []
+        for i in 0..32: others.push(_field(_authorize(srv, "cli", "bob").1, "code"))
+        for i in 0..32: _authorize(srv, "cli", "alice")
+        val more = _authorize(srv, "cli", "alice")
+        expect(more.0).to_equal(200)
+        expect(srv.auth_codes.keys().len()).to_equal(64)
+        for code in others: expect(_post(srv, "/oauth2/token", _redeem_body(code), "").0).to_equal(200)
+        expect(_post(srv, "/oauth2/token", _redeem_body(_field(more.1, "code")), "").0).to_equal(200)
+
+    it "bounds open device requests per client":
+        var srv = _server()
+        srv.register_client(SsodClientRegistrationV1(client_id: "other", redirect_uri: _REDIRECT, allowed_scopes: ["openid"], is_public_client: true))
+        for i in 0..256:
+            srv.device_flow.begin_device_authorization("cli", "openid", "https://sso.corp.local", 1800000000, 600, "caller {i / 8}").unwrap()
+        expect(_post(srv, "/oauth2/device_authorization", "{\"client_id\":\"cli\",\"scope\":\"openid\"}", "").0).to_equal(429)
+        expect(_post(srv, "/oauth2/device_authorization", "{\"client_id\":\"other\",\"scope\":\"openid\"}", "").0).to_equal(200)
+        expect(srv.device_flow.begin_device_authorization("cli", "openid", "https://sso.corp.local", 1800000700, 600, "192.0.2.1").is_ok()).to_equal(true)
+
+    it "bounds and expires open enrollments":
+        var srv = _server()
+        srv.store.register_principal("bob")
+        val authority = _descriptor(srv)
+        val key = ed25519_pubkey([7u8; 32])
+        val alice = srv.store.create_session("alice", "dev", "test", 1800000000000, 9000000000).unwrap()
+        val bob = srv.store.create_session("bob", "dev", "test", 1800000000000, 9000000000).unwrap()
+        for i in 0..16:
+            begin_device_enrollment(srv.store, authority, alice, 1, key, "laptop", 1800000000, 300).unwrap()
+        srv.store.lasting = false
+        expect(begin_device_enrollment(srv.store, authority, alice, 1, key, "laptop", 1800000000, 300).is_err()).to_equal(true)
+        # Past the limit nothing changes, so the event does not walk everything.
+        expect(srv.store.lasting).to_equal(false)
+        expect(begin_device_enrollment(srv.store, authority, bob, 1, key, "laptop", 1800000000, 300).is_ok()).to_equal(true)
+        val begun = begin_device_enrollment(srv.store, authority, alice, 1, key, "laptop", 1800000300, 300).unwrap()
+        expect(srv.store.challenges.keys().len()).to_equal(1)
+        val proof = _signed(key, begun)
+        val receipt = complete_device_enrollment(srv.store, authority, begun.tx_id, key, proof, false, 1800000300).unwrap()
+        expect(approve_pending_enrollment(srv.store, receipt, PrincipalId(value: "boss"), 1800000300 + 604800).is_err()).to_equal(true)
+        expect(srv.store.pending_devices.keys().len()).to_equal(0)

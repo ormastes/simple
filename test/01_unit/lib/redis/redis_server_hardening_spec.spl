@@ -1,0 +1,106 @@
+# Purpose and audience: PR 3 P0 hardening & perf/mem unit spec for redis_server.
+# Covers RESP frame/array/bulk/inline caps, UTF-8 byte-length bulk encoding,
+# REQUIREPASS/AUTH with constant-time digest and secret wiping, max_keys cap,
+# hash-indexed lookup/delete consistency, and main.spl root/bind/passphrase guards.
+# @req REQ-REDIS-HARDEN-PR3
+
+use std.spec.{describe, it, expect}
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.redis.server.{
+    RedisServer, next_request_frame, next_request_frame_from, resp_bulk,
+    REDIS_MAX_ARRAY_ARGS, REDIS_MAX_BULK_BYTES, REDIS_MAX_INLINE_BYTES, REDIS_MAX_FRAME_BYTES
+}
+
+describe "redis server P0 protocol bounds and UTF-8 framing":
+    it "rejects oversized array counts, bulk lengths, and inline lines":
+        val huge_arr = text_to_bytes("*{REDIS_MAX_ARRAY_ARGS + 1}\r\n")
+        expect(next_request_frame(huge_arr).is_err()).to_equal(true)
+        val huge_bulk = text_to_bytes("*1\r\n${REDIS_MAX_BULK_BYTES + 1}\r\n")
+        expect(next_request_frame(huge_bulk).is_err()).to_equal(true)
+        val huge_inline = text_to_bytes("PING " + "a".repeat(REDIS_MAX_INLINE_BYTES) + "\r\n")
+        expect(next_request_frame(huge_inline).is_err()).to_equal(true)
+        val huge_buf = text_to_bytes("*" + "1".repeat(REDIS_MAX_FRAME_BYTES + 1))
+        expect(next_request_frame(huge_buf).is_err()).to_equal(true)
+
+    it "decodes pipelined frames from an offset without slicing the buffer":
+        val raw = text_to_bytes("*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nECHO\r\n$2\r\nhi\r\n")
+        val first = next_request_frame_from(raw, 0).unwrap().unwrap()
+        expect(first.args).to_equal(["PING"])
+        val second = next_request_frame_from(raw, first.consumed).unwrap().unwrap()
+        expect(second.args).to_equal(["ECHO", "hi"])
+        expect(first.consumed + second.consumed).to_equal(raw.len())
+
+    it "encodes RESP bulk string length in UTF-8 bytes rather than characters":
+        expect(resp_bulk("é")).to_equal("$2\r\né\r\n")
+        expect(resp_bulk("hello")).to_equal("$5\r\nhello\r\n")
+
+describe "redis server P0 auth and key limits":
+    it "enforces REQUIREPASS with constant-time digest and wipes secret buffers":
+        var srv = RedisServer.create()
+        var secret = text_to_bytes("correct-horse-battery-7461")
+        srv.set_requirepass(secret)
+        # In-place wipe cleared the caller buffer.
+        var all_zero = true
+        for b in secret:
+            if b != 0u8:
+                all_zero = false
+        expect(all_zero).to_equal(true)
+        # Unauthenticated commands are refused.
+        expect(srv.dispatch(["PING"])).to_start_with("-NOAUTH")
+        expect(srv.dispatch(["GET", "k"])).to_start_with("-NOAUTH")
+        expect(srv.dispatch(["FLUSHALL"])).to_start_with("-NOAUTH")
+        # Wrong password fails and tracks attempts.
+        var bad_res = srv.dispatch_session(["AUTH", "wrong"], false, 0)
+        expect(bad_res.reply).to_start_with("-WRONGPASS")
+        expect(bad_res.authed).to_equal(false)
+        expect(bad_res.auth_failures).to_equal(1)
+        # Right password authenticates session.
+        var ok_res = srv.dispatch_session(["AUTH", "correct-horse-battery-7461"], false, 1)
+        expect(ok_res.reply).to_equal("+OK\r\n")
+        expect(ok_res.authed).to_equal(true)
+        expect(srv.dispatch_session(["PING"], true, 0).reply).to_equal("+PONG\r\n")
+        # Too many failed AUTH attempts request connection close.
+        var closed_res = srv.dispatch_session(["AUTH", "wrong"], false, srv.auth_max_failures - 1)
+        expect(closed_res.should_close).to_equal(true)
+
+    it "enforces max_keys cap while permitting updates and deletes":
+        var srv = RedisServer.create()
+        srv.set_max_keys(2)
+        expect(srv.dispatch(["SET", "a", "1"])).to_equal("+OK\r\n")
+        expect(srv.dispatch(["SET", "b", "2"])).to_equal("+OK\r\n")
+        expect(srv.dispatch(["SET", "c", "3"])).to_start_with("-ERR max number of keys")
+        expect(srv.dispatch(["INCR", "d"])).to_start_with("-ERR max number of keys")
+        # Updating an existing key still succeeds.
+        expect(srv.dispatch(["SET", "a", "10"])).to_equal("+OK\r\n")
+        expect(srv.dispatch(["GET", "a"])).to_equal("$2\r\n10\r\n")
+        # Deleting frees room for a new key.
+        expect(srv.dispatch(["DEL", "a"])).to_equal(":1\r\n")
+        expect(srv.dispatch(["SET", "c", "3"])).to_equal("+OK\r\n")
+
+    it "keeps hash-indexed lookups consistent across insert, overwrite, delete, and expire":
+        var srv = RedisServer.create()
+        srv.now_seconds = 100
+        for i in 0..80:
+            expect(srv.dispatch(["SET", "k{i}", "v{i}"])).to_equal("+OK\r\n")
+        for i in 0..40:
+            expect(srv.dispatch(["DEL", "k{i}"])).to_equal(":1\r\n")
+        for i in 0..40:
+            expect(srv.dispatch(["GET", "k{i}"])).to_equal("$-1\r\n")
+        for i in 40..80:
+            expect(srv.dispatch(["GET", "k{i}"])).to_equal(resp_bulk("v{i}"))
+        expect(srv.dispatch(["EXPIRE", "k40", "5"])).to_equal(":1\r\n")
+        srv.now_seconds = 105
+        expect(srv.dispatch(["GET", "k40"])).to_equal("$-1\r\n")
+        expect(srv.dispatch(["SET", "k40", "reborn"])).to_equal("+OK\r\n")
+        expect(srv.dispatch(["GET", "k40"])).to_equal("$6\r\nreborn\r\n")
+
+describe "redis_server entrypoint hardening":
+    it "refuses root, guards non-loopback binds, and supports passphrase file/stdin":
+        val src = file_read("src/app/redis_server/main.spl")
+        expect(src.contains("privdrop_is_root_v1()")).to_equal(true)
+        expect(src.contains("peer_is_loopback")).to_equal(true)
+        expect(src.contains("REDIS_ALLOW_REMOTE")).to_equal(true)
+        expect(src.contains("--passphrase-file")).to_equal(true)
+        expect(src.contains("--passphrase-stdin")).to_equal(true)
+        expect(src.contains("secure_zero_u8_slots")).to_equal(true)

@@ -325,7 +325,7 @@ impl<'a> Parser<'a> {
 
     fn parse_match_arm_expr(&mut self) -> Result<MatchArm, ParseError> {
         let enclosing_column = self.match_arm_column.replace(self.current.span.column);
-        let result = self.parse_match_arm_expr_body();
+        let result = self.in_name_scope(Self::parse_match_arm_expr_body);
         self.match_arm_column = enclosing_column;
         result
     }
@@ -344,7 +344,14 @@ impl<'a> Parser<'a> {
             self.advance();
         }
 
+        // Reset pattern indent count before parsing pattern, matching
+        // `parse_match_arm_body` so multi-line or-patterns inside expression
+        // matches (`return match e:`, `val x = match e:`) reconcile their
+        // continuation DEDENT instead of closing the enclosing match early.
+        self.pattern_indent_count = 0;
         let pattern = self.parse_pattern()?;
+        let pattern_indents = self.pattern_indent_count;
+        self.pattern_indent_count = 0;
         let guard = if self.check(&TokenKind::If) {
             self.advance();
             // Traditional case-colon guards retain their functional-update
@@ -376,22 +383,27 @@ impl<'a> Parser<'a> {
                 self.current.span,
             ));
         }
+        self.deferred_dedent_count += pattern_indents;
         self.advance();
         let body = if self.check(&TokenKind::Newline) {
-            self.parse_block()?
+            self.parse_condition_block_allowing_empty(true)?
         } else if self.check(&TokenKind::Return) || self.check(&TokenKind::Break) || self.check(&TokenKind::Continue) {
             // Allow return/break/continue as match arm bodies (diverging arms)
             let stmt = self.parse_item()?;
-            Block {
+            let block = Block {
                 span: self.previous.span,
                 statements: vec![stmt],
-            }
+            };
+            self.reconcile_inline_body_deferred_dedents();
+            block
         } else {
             let expr = self.parse_expression()?;
-            Block {
+            let block = Block {
                 span: self.previous.span,
                 statements: vec![Node::Expression(expr)],
-            }
+            };
+            self.reconcile_inline_body_deferred_dedents();
+            block
         };
         Ok(MatchArm {
             span: Span::new(

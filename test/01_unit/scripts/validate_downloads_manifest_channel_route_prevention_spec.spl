@@ -1,0 +1,65 @@
+# @cover scripts/release/validate-downloads-manifest.shs
+# @req REQ-SSPEC-UNIT
+"""
+# Downloads manifest validator channel x receipt route prevention matrix
+
+Prevention for `sdk_validate_downloads_manifest_allows_without_smf_run_on_stable_2026-12-25`:
+Verifies that `-without-smf-run` waiver routes remain accepted on `channel: rc`,
+full `self-hosted-native-and-interp` remains accepted on `channel: stable`,
+case-insensitive and non-loader `-without-smf-run` routes are rejected on `channel: stable`,
+and seed-fallback routes remain rejected on every channel.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+val FIXTURE_PATH = "test/fixtures/release/downloads_v1/qualified_linux_sdk.sdn"
+val WORK_DIR = "build/test/validate_downloads_manifest_prevention"
+
+fn run_validator_on(name: text, content: text) -> (text, i64):
+    dir_create_all(WORK_DIR)
+    val path = WORK_DIR + "/" + name + ".sdn"
+    file_write(path, content)
+    val (stdout, stderr, code) = process_run("sh", ["scripts/release/validate-downloads-manifest.shs", path])
+    file_remove(path)
+    (stdout + stderr, code)
+
+describe "validate-downloads-manifest channel x route prevention matrix":
+    it "accepts -without-smf-run on channel rc and full smf-run on channel stable":
+        val base = file_read(FIXTURE_PATH) ?? ""
+        expect(base != "").to_equal(true)
+
+        step("Verify RC channel accepts self-hosted-native-and-interp-without-smf-run")
+        val rc_waived = base.replace("route: self-hosted-native-and-interp\n", "route: self-hosted-native-and-interp-without-smf-run\n")
+        val (rc_out, rc_code) = run_validator_on("rc_without_smf_run", rc_waived)
+        expect(rc_code).to_equal(0)
+
+        step("Verify stable channel accepts full self-hosted-native-and-interp route")
+        val stable_full = base.replace("channel: rc\n", "channel: stable\n")
+        val (st_out, st_code) = run_validator_on("stable_full", stable_full)
+        expect(st_code).to_equal(0)
+
+    it "rejects case-varied or alternative-criterion -without-smf-run on stable and seed fallback on rc":
+        val base = file_read(FIXTURE_PATH) ?? ""
+        expect(base != "").to_equal(true)
+        val stable_base = base.replace("channel: rc\n", "channel: stable\n")
+
+        step("Reject uppercase -WITHOUT-SMF-RUN on stable channel")
+        val stable_upper = stable_base.replace("route: self-hosted-native-and-interp\n", "route: SELF-HOSTED-NATIVE-AND-INTERP-WITHOUT-SMF-RUN\n")
+        val (upper_out, upper_code) = run_validator_on("stable_upper", stable_upper)
+        expect(upper_code != 0).to_equal(true)
+        expect(upper_out).to_contain("-without-smf-run")
+
+        step("Reject -without-smf-run attached to another required criterion on stable channel")
+        val stable_other = stable_base.replace("route: self-hosted-test-runner\n", "route: self-hosted-test-runner-without-smf-run\n")
+        val (other_out, other_code) = run_validator_on("stable_other", stable_other)
+        expect(other_code != 0).to_equal(true)
+        expect(other_out).to_contain("test_runner_sspec")
+
+        step("Keep rejecting seed fallback on rc channel")
+        val rc_seed = base.replace("route: self-hosted-native-and-interp\n", "route: seed-fallback\n")
+        val (seed_out, seed_code) = run_validator_on("rc_seed", rc_seed)
+        expect(seed_code != 0).to_equal(true)
+        expect(seed_out).to_contain("seed fallback")

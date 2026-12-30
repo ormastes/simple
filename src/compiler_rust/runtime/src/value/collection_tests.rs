@@ -153,15 +153,17 @@ fn with_simd_tier_override<T>(value: &str, test: impl FnOnce() -> T) -> T {
 fn float_array_numeric_input_preserves_signedness_and_target_rounding() {
     use super::rt_float_array_numeric_input;
 
-    let signed = RuntimeValue::from_int(i64::MIN);
-    let unsigned = RuntimeValue::from_u64(u64::MAX);
-    // Just above an f32 halfway point; first converting through f64 would
-    // lose the low bit and round to the other f32.
-    let midpoint_plus_one = (1_u64 << 62) + (1_u64 << 38) + 1;
-    let precise = RuntimeValue::from_u64(midpoint_plus_one);
-    assert_eq!(rt_float_array_numeric_input(signed, 64), i64::MIN as f64);
-    assert_eq!(rt_float_array_numeric_input(unsigned, 64), u64::MAX as f64);
-    assert_eq!(rt_float_array_numeric_input(precise, 32), f64::from(midpoint_plus_one as f32));
+    // Decided 2026-12-25 (Fable): `any` never converts integers implicitly;
+    // `rt_float_array_numeric_input` accepts runtime floats and rounds to the
+    // target precision (32 or 64).
+    let half = RuntimeValue::from_float(0.5);
+    let exact64 = RuntimeValue::from_float(1.0 + 2.0_f64.powi(-40));
+    assert_eq!(rt_float_array_numeric_input(half, 64), 0.5);
+    assert_eq!(rt_float_array_numeric_input(exact64, 64), 1.0 + 2.0_f64.powi(-40));
+    assert_eq!(
+        rt_float_array_numeric_input(exact64, 32),
+        f64::from((1.0 + 2.0_f64.powi(-40)) as f32)
+    );
 }
 
 #[test]
@@ -175,12 +177,14 @@ fn float_array_extend_preserves_erased_word_provenance_and_target_precision() {
     assert!(rt_typed_words_u64_push(unsigned, above_halfway as i64));
     assert!(rt_typed_words_u64_push(unsigned, -1));
     let packed = rt_array_new_with_cap_f64(1);
-    assert!(rt_float_array_extend(packed, signed, 64, 0));
+    // Statically typed integer arrays pass word_hint = -1 (signed) or 1 (unsigned);
+    // erased word_hint = 0 only accepts runtime float arrays/elements.
+    assert!(rt_float_array_extend(packed, signed, 64, -1));
     assert_eq!(rt_typed_f64_at(packed, 0), i64::MIN as f64);
     assert!(rt_float_array_extend(packed, packed, 64, 0));
     assert_eq!(rt_typed_f64_at(packed, 1), i64::MIN as f64);
     let boxed = rt_array_new(1);
-    assert!(rt_float_array_extend(boxed, unsigned, 32, 0));
+    assert!(rt_float_array_extend(boxed, unsigned, 32, 1));
     assert_eq!(rt_typed_f64_at(boxed, 0), f64::from(above_halfway as f32));
     assert_eq!(rt_typed_f64_at(boxed, 1), f64::from(u64::MAX as f32));
 }
@@ -429,11 +433,72 @@ fn test_any_cast_int_text_is_code_point() {
     assert_eq!(super::rt_any_to_int(digit), 6);
     let accent = unsafe { super::rt_string_new("é".as_ptr(), 2) };
     assert_eq!(super::rt_any_cast_int(accent), 233);
+    assert_eq!(super::rt_any_cast_int_checked(digit, 64), 54);
+    assert_eq!(super::rt_any_cast_int_checked(accent, -64), 233);
+    assert_eq!(super::rt_any_cast_int_checked(RuntimeValue::from_float(2.9), 32), 2);
     let text = unsafe { super::rt_string_new(b"42".as_ptr(), 2) };
     assert_eq!(super::rt_any_cast_int(text), 42);
     assert_eq!(super::rt_any_cast_int(RuntimeValue::from_int(-7)), -7);
     assert_eq!(super::rt_any_cast_int(RuntimeValue::from_bool(true)), 1);
     assert_eq!(super::rt_any_cast_int(RuntimeValue::from_float(2.9)), 2);
+    assert_eq!(super::rt_any_cast_int_checked(RuntimeValue::from_char('A'), 64), 65);
+    assert_eq!(super::rt_any_cast_int_checked(crate::value::rt_enum_new(999, 5, RuntimeValue::NIL), 64), 5);
+}
+
+#[test]
+fn test_any_cast_and_unbox_float_checked_and_char_to_string() {
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), 64).as_float(), 7.0);
+    let f_box_64 = RuntimeValue::from_float(2.5);
+    let f_cast_64 = super::rt_any_cast_float_checked(f_box_64, 64);
+    assert_eq!(f_cast_64.to_raw(), f_box_64.to_raw());
+    assert_eq!(f_cast_64.as_float(), 2.5);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(true), 64).as_float(), 1.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(false), 64).as_float(), 0.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_u64(42), 32).as_float(), 42.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), -64).as_float(), 7.0);
+    let f_box_unbox = RuntimeValue::from_float(3.25);
+    let f_cast_unbox = super::rt_any_cast_float_checked(f_box_unbox, -64);
+    assert_eq!(f_cast_unbox.to_raw(), f_box_unbox.to_raw());
+    assert_eq!(f_cast_unbox.as_float(), 3.25);
+
+    let u = unsafe { super::rt_string_new(b"u".as_ptr(), 1) };
+    let u_copy = super::rt_char_to_string(u);
+    assert_eq!(super::rt_string_len(u_copy), 1);
+    assert_eq!(unsafe { *super::rt_string_data(u_copy) }, b'u');
+    // Multi-byte UTF-8 must allocate a fresh owned handle so dropping the
+    // conversion result never frees the caller's live char string.
+    let e_src = unsafe { super::rt_string_new("é".as_ptr(), 2) };
+    let e_copy = super::rt_char_to_string(e_src);
+    assert_ne!(e_copy.to_raw(), e_src.to_raw());
+    assert_eq!(super::rt_string_len(e_copy), 2);
+    super::rt_string_free(e_copy);
+    assert_eq!(super::rt_string_len(e_src), 2);
+    let from_char = super::rt_char_to_string(RuntimeValue::from_char('é'));
+    assert_eq!(super::rt_string_len(from_char), 2);
+    let from_raw = super::rt_char_to_string(RuntimeValue::from_raw(66));
+    assert_eq!(super::rt_string_len(from_raw), 1);
+    assert_eq!(unsafe { *super::rt_string_data(from_raw) }, b'B');
+    assert!(super::rt_char_to_string(RuntimeValue::NIL).is_nil());
+    let big_u64_f = RuntimeValue::from_float(12_000_000_000_000_000_000.0);
+    assert_eq!(super::rt_any_cast_int_checked(big_u64_f, -64) as u64, 12_000_000_000_000_000_000u64);
+    assert!(!RuntimeValue::truthy(unsafe { super::rt_string_new(b"".as_ptr(), 0) }));
+    assert!(RuntimeValue::truthy(u));
+}
+
+#[test]
+fn test_any_cast_float_checked_accepts_numeric_and_bool() {
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(2.5), 64).as_float(), 2.5);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), 64).as_float(), 7.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(-3), 32).as_float(), -3.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(true), 64).as_float(), 1.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(false), 64).as_float(), 0.0);
+    let wide = crate::rt_value_u64(u64::MAX as i64);
+    assert_eq!(super::rt_any_cast_float_checked(wide, 64).as_float(), u64::MAX as f64);
+    // Negative bits = implicit scalar slot conversion (allows int/float/wide u64; rejects bool/str/nil)
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(2.5), -64).as_float(), 2.5);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), -64).as_float(), 7.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(-3), -32).as_float(), -3.0);
+    assert_eq!(super::rt_any_cast_float_checked(wide, -64).as_float(), u64::MAX as f64);
 }
 
 #[test]
@@ -618,6 +683,35 @@ fn test_typed_words_i64_push_uses_signed_heap_int_when_unpacked() {
     assert_eq!(crate::value::rt_typed_words_i64_at(arr, 1), i64::MAX);
     assert_eq!(crate::value::rt_typed_words_i64_at(arr, 2), i64::MIN);
     rt_array_free(arr);
+}
+
+#[test]
+fn extend_re_encodes_every_element_when_the_layouts_differ() {
+    use super::{rt_array_new_with_cap_u64, rt_typed_words_u64_push};
+    // 0: tagged values, 1: raw bytes, 2: raw words
+    let list = |layout: i64, items: &[i64]| {
+        let array = match layout {
+            1 => rt_byte_array_new(1),
+            2 => rt_array_new_with_cap_u64(1),
+            _ => rt_array_new(1),
+        };
+        for item in items {
+            if layout == 2 {
+                assert!(rt_typed_words_u64_push(array, *item));
+            } else {
+                assert!(rt_array_push(array, RuntimeValue::from_int(*item)));
+            }
+        }
+        array
+    };
+    for dst_layout in 0..3 {
+        for src_layout in 0..3 {
+            let dst = list(dst_layout, &[9]);
+            assert!(rt_array_extend_i64(dst, list(src_layout, &[8, 195, 255, 0, 16]), 5));
+            let got: Vec<i64> = (0..rt_array_len(dst)).map(|i| rt_array_get(dst, i).as_int()).collect();
+            assert_eq!(got, [9, 8, 195, 255, 0, 16], "layouts {dst_layout} <- {src_layout}");
+        }
+    }
 }
 
 #[test]
@@ -5168,6 +5262,278 @@ mod packed_f64_tests {
         }
     }
 
+    fn tagged(values: &[i64]) -> RuntimeValue {
+        let array = rt_array_new(1);
+        for v in values {
+            assert!(rt_array_push(array, RuntimeValue::from_int(*v)));
+        }
+        array
+    }
+
+    /// `[f64]` in both directions, and integers that do not fit the inline form.
+    /// A `[u8]` keeps the low byte of an integer above 255, as push does.
+    #[test]
+    fn extend_mixed_layouts_keeps_floats_and_wide_integers() {
+        let floats = edge_values();
+        let count = floats.len() as i64;
+        let into_boxed = boxed(&[7.5]);
+        assert!(rt_array_extend_i64(into_boxed, packed(&floats), count));
+        let into_packed = packed(&[7.5]);
+        assert!(rt_array_extend_i64(into_packed, boxed(&floats), count));
+        assert_packed_f64(into_packed);
+        let want = render(boxed(&[&[7.5], floats.as_slice()].concat()));
+        assert_eq!(render(into_boxed), want);
+        assert_eq!(render(into_packed), want);
+
+        let wide = [300, -1, (1i64 << 62) + 3, i64::MIN, i64::MAX];
+        for source in [tagged(&wide), words(&wide)] {
+            for dst in [tagged(&[9]), words(&[9])] {
+                assert!(rt_array_extend_i64(dst, source, 5));
+                let got: Vec<i64> = (0..rt_array_len(dst)).map(|i| rt_array_get(dst, i).as_int()).collect();
+                assert_eq!(got, [9, 300, -1, (1i64 << 62) + 3, i64::MIN, i64::MAX]);
+            }
+            let bytes = rt_byte_array_new(1);
+            let pushed = rt_byte_array_new(1);
+            assert!(rt_array_extend_i64(bytes, source, 5));
+            for v in wide {
+                assert!(rt_array_push(pushed, RuntimeValue::from_int(v)));
+            }
+            let got: Vec<i64> = (0..5).map(|i| rt_array_get(bytes, i).as_int()).collect();
+            assert_eq!(got, [44, 255, 3, 0, 255]);
+            assert_eq!(render(bytes), render(pushed));
+        }
+    }
+
+    /// A u64 above the i64 maximum is a boxed number; its slot is an address.
+    #[test]
+    fn extend_takes_the_low_byte_of_a_boxed_u64() {
+        let source = rt_array_new(1);
+        for v in [u64::MAX, (1u64 << 63) + 5] {
+            assert!(rt_array_push(source, RuntimeValue::from_u64(v)));
+        }
+        let bytes = rt_byte_array_new(1);
+        assert!(rt_array_extend_i64(bytes, source, 2));
+        let got: Vec<i64> = (0..2).map(|i| rt_array_get(bytes, i).as_int()).collect();
+        assert_eq!(got, [255, 5]);
+    }
+
+    /// Every way one value gets into a byte list: push, push without growing,
+    /// index store, and insert at the front and at the end.
+    fn stored_bytes(value: RuntimeValue) -> [i64; 5] {
+        let bytes = rt_byte_array_new(8);
+        assert!(rt_array_push(bytes, value));
+        assert!(rt_array_push_no_grow(bytes, value));
+        assert!(rt_array_push(bytes, RuntimeValue::from_int(1)));
+        assert!(rt_array_set(bytes, 2, value));
+        assert!(rt_array_insert(bytes, 0, value));
+        assert!(rt_array_insert(bytes, 4, value));
+        assert_eq!(rt_array_len(bytes), 5);
+        std::array::from_fn(|i| rt_array_get(bytes, i as i64).as_int())
+    }
+
+    #[test]
+    fn byte_list_stores_the_low_byte_of_every_integer() {
+        for v in [0i64, 7, 255, 300, -1, (1 << 61) + 3, i64::MIN + 4] {
+            assert_eq!(stored_bytes(RuntimeValue::from_int(v)), [v & 0xff; 5], "{v}");
+        }
+        for v in [u64::MAX, (1u64 << 63) + 5, 1u64 << 63] {
+            assert_eq!(stored_bytes(RuntimeValue::from_u64(v)), [(v & 0xff) as i64; 5], "{v}");
+        }
+    }
+
+    /// A `[u64]` holding values >= 2^63 preserves unsigned `HeapUInt` across
+    /// `rt_array_get`, `rt_array_at`, `rt_array_pop`, `rt_array_remove`,
+    /// `rt_array_min`, `rt_array_max`, `rt_array_extend_i64` into a tagged
+    /// list, `rt_array_concat`, and display rendering, while a lazily-packed
+    /// signed `[i64]` (`LAZY_WORDS`) keeps `-1` signed.
+    #[test]
+    fn u64_packed_large_values_preserve_unsigned_and_lazy_i64_stays_signed() {
+        let display = |v: RuntimeValue| text(crate::value::rt_value_to_string(v));
+
+        let big = words(&[u64::MAX as i64, (1u64 << 63) as i64]);
+        assert_eq!(display(big), "[18446744073709551615, 9223372036854775808]");
+        assert_eq!(rt_array_get(big, 0).as_heap_u64(), Some(u64::MAX));
+        assert_eq!(rt_array_get(big, 1).as_heap_u64(), Some(1u64 << 63));
+        assert_eq!(rt_array_min(big).as_heap_u64(), Some(1u64 << 63));
+        assert_eq!(rt_array_max(big).as_heap_u64(), Some(u64::MAX));
+
+        let extended = tagged(&[1]);
+        assert!(rt_array_extend_i64(extended, big, 2));
+        assert_eq!(display(extended), "[1, 18446744073709551615, 9223372036854775808]");
+        assert_eq!(rt_array_get(extended, 1).as_heap_u64(), Some(u64::MAX));
+
+        let joined = rt_array_concat(tagged(&[1]), big);
+        assert_eq!(display(joined), "[1, 18446744073709551615, 9223372036854775808]");
+
+        let pop_src = words(&[u64::MAX as i64]);
+        assert_eq!(rt_array_pop(pop_src).as_heap_u64(), Some(u64::MAX));
+
+        let rem_src = words(&[u64::MAX as i64, 5]);
+        assert_eq!(rt_array_remove(rem_src, 0).as_heap_u64(), Some(u64::MAX));
+
+        // Signed control: a lazily-packed `[i64]` array still renders `-1`.
+        let signed = tagged(&[-1]);
+        let ptr = get_typed_ptr_mut_packed::<RuntimeArray>(signed, HeapObjectType::Array).unwrap();
+        unsafe {
+            *((*ptr).data as *mut i64) = -1;
+            (*ptr).header.gc_flags |= gc_flags::U64_PACKED | gc_flags::LAZY_WORDS;
+        }
+        assert_eq!(display(signed), "[-1]");
+        assert_eq!(rt_array_get(signed, 0).as_heap_u64(), None);
+        assert_eq!(rt_array_get(signed, 0).as_int(), -1);
+    }
+
+    const EXTEND_TRAP_ENV: &str = "SIMPLE_TEST_EXTEND_TRAP_OP";
+
+    fn byte_list() -> RuntimeValue {
+        let bytes = rt_byte_array_new(1);
+        assert!(rt_array_push(bytes, RuntimeValue::from_int(7)));
+        bytes
+    }
+
+    fn joined(op: &str, left: RuntimeValue, right: RuntimeValue, floats: i64) {
+        println!("NO-TRAP {op} {}", render(rt_array_concat_checked(left, right, floats)));
+    }
+
+    /// Child: extend a packed list by an element it cannot hold, extend with a
+    /// non-array source, or store a non-integer into a `[u8]`. Prints NO-TRAP
+    /// and the destination when the call returns.
+    #[test]
+    fn extend_type_trap_child() {
+        let Ok(op) = std::env::var(EXTEND_TRAP_ENV) else {
+            return;
+        };
+        let bytes = rt_byte_array_new(1);
+        let texts = tagged(&[1]);
+        assert!(rt_array_push(texts, rt_string_new(b"a".as_ptr(), 1)));
+        let non_int = |kind: &str| match kind {
+            "text" => rt_string_new(b"a".as_ptr(), 1),
+            "float" => RuntimeValue::from_float(2.5),
+            "bool" => RuntimeValue::from_bool(true),
+            "nil" => RuntimeValue::NIL,
+            other => panic!("unknown non-int {other}"),
+        };
+        if let Some(rest) = op.strip_prefix("byte_") {
+            let (action, kind) = rest.split_once('_').expect("action_kind");
+            let dst = byte_list();
+            let v = non_int(kind);
+            match action {
+                "push" => {
+                    let _ = rt_array_push(dst, v);
+                }
+                "pushnogrow" => {
+                    let grown = rt_byte_array_new(4);
+                    let _ = rt_array_push_no_grow(grown, v);
+                    println!("NO-TRAP {op} {}", render(grown));
+                    return;
+                }
+                "set" => {
+                    let _ = rt_array_set(dst, 0, v);
+                }
+                "insert" => {
+                    let _ = rt_array_insert(dst, 0, v);
+                }
+                other => panic!("unknown byte action {other}"),
+            }
+            println!("NO-TRAP {op} {}", render(dst));
+            return;
+        }
+        if let Some(rest) = op.strip_prefix("extend_nonarray_") {
+            let dst = tagged(&[1, 2]);
+            let (src, count) = match rest {
+                "text_neg" => (rt_string_new(b"ab".as_ptr(), 2), -1),
+                "text_pos" => (rt_string_new(b"ab".as_ptr(), 2), 2),
+                "int_neg" => (RuntimeValue::from_int(5), -1),
+                "nil_zero" => (RuntimeValue::NIL, 0),
+                other => panic!("unknown nonarray {other}"),
+            };
+            let _ = rt_array_extend_i64(dst, src, count);
+            println!("NO-TRAP {op} {}", render(dst));
+            return;
+        }
+        let (dst, src) = match op.as_str() {
+            "bytes_from_text" => (bytes, texts),
+            "words_from_text" => (words(&[7]), texts),
+            "bytes_from_f64" => (bytes, packed(&[1.5, 2.5])),
+            "f64_from_ints" => (packed(&[1.5]), tagged(&[1, 2])),
+            "control" => (bytes, tagged(&[1, 2])),
+            "concat_f64_ints" => return joined(&op, packed(&[1.5]), tagged(&[1, 2]), 0),
+            "concat_f64_bytes" => return joined(&op, packed(&[1.5]), byte_list(), 0),
+            "concat_boxed_floats_words" => return joined(&op, tagged(&[]), words(&[7]), 1),
+            "concat_boxed_floats_texts" => return joined(&op, tagged(&[]), texts, 1),
+            "concat_text" => return joined(&op, tagged(&[1]), rt_string_new(b"ab".as_ptr(), 2), 0),
+            "concat_int" => return joined(&op, tagged(&[1]), RuntimeValue::from_int(5), 0),
+            "concat_nil" => return joined(&op, tagged(&[1]), RuntimeValue::NIL, 0),
+            "concat_control" => return joined(&op, packed(&[1.5]), packed(&[2.5]), 1),
+            "concat_empty_control" => return joined(&op, packed(&[1.5]), words(&[]), 1),
+            other => panic!("unknown op {other}"),
+        };
+        let _ = rt_array_extend_i64(dst, src, 2);
+        println!("NO-TRAP {op} {}", render(dst));
+    }
+
+    /// The trap ends the process, so each case runs in a child of its own. The
+    /// control shows that the child returns when the elements do fit.
+    #[test]
+    fn extend_by_an_element_of_another_type_traps() {
+        let exe = std::env::current_exe().expect("test binary");
+        let not_an_integer = "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.";
+        let not_an_array = "Runtime error: array concat expects an array argument.";
+        let extend_not_an_array = "Runtime error: array extend expects an array argument.";
+        for (op, line) in [
+            ("bytes_from_text", Some(not_an_integer)),
+            ("words_from_text", Some(not_an_integer)),
+            ("bytes_from_f64", Some(not_an_integer)),
+            ("f64_from_ints", Some(F64_STORE_PANIC_LINE)),
+            ("control", None),
+            ("extend_nonarray_text_neg", Some(extend_not_an_array)),
+            ("extend_nonarray_text_pos", Some(extend_not_an_array)),
+            ("extend_nonarray_int_neg", Some(extend_not_an_array)),
+            ("extend_nonarray_nil_zero", Some(extend_not_an_array)),
+            ("byte_push_text", Some(not_an_integer)),
+            ("byte_push_float", Some(not_an_integer)),
+            ("byte_push_bool", Some(not_an_integer)),
+            ("byte_push_nil", Some(not_an_integer)),
+            ("byte_pushnogrow_nil", Some(not_an_integer)),
+            ("byte_set_text", Some(not_an_integer)),
+            ("byte_set_float", Some(not_an_integer)),
+            ("byte_set_bool", Some(not_an_integer)),
+            ("byte_set_nil", Some(not_an_integer)),
+            ("byte_insert_text", Some(not_an_integer)),
+            ("byte_insert_float", Some(not_an_integer)),
+            ("byte_insert_bool", Some(not_an_integer)),
+            ("byte_insert_nil", Some(not_an_integer)),
+            ("concat_f64_ints", Some(F64_STORE_PANIC_LINE)),
+            ("concat_f64_bytes", Some(F64_STORE_PANIC_LINE)),
+            ("concat_boxed_floats_words", Some(F64_STORE_PANIC_LINE)),
+            ("concat_boxed_floats_texts", Some(F64_STORE_PANIC_LINE)),
+            ("concat_text", Some(not_an_array)),
+            ("concat_int", Some(not_an_array)),
+            ("concat_nil", Some(not_an_array)),
+            ("concat_control", None),
+            ("concat_empty_control", None),
+        ] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "value::collections::tests::packed_f64_tests::extend_type_trap_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(EXTEND_TRAP_ENV, op)
+                .output()
+                .expect("spawn child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stdout.contains("NO-TRAP"), line.is_none(), "{op}: {stdout}");
+            let status = if line.is_some() { 70 } else { 0 };
+            assert_eq!(out.status.code(), Some(status), "{op}: {stderr}");
+            if let Some(line) = line {
+                assert!(stderr.lines().any(|l| l == line), "{op}: {stderr}");
+            }
+        }
+    }
+
     /// `packed f64 + [u64]` (reachable only through `any`/unsafe) is the
     /// boxed array of both sides' values, in either order — the C lane's
     /// rt_array_concat answers the same.
@@ -5277,4 +5643,304 @@ fn object_unscoped_answers_the_creation_owner() {
         rt_free(paused_block);
         rt_free(free_block);
     }
+    // Freed / unregistered raw pointers must fail closed with 0 both outside and inside a scope.
+    assert_eq!(super::rt_object_unscoped(raw(free_block)), 0);
+    assert!(super::rt_transient_array_scope_begin());
+    assert_eq!(super::rt_object_unscoped(raw(free_block)), 0);
+    assert!(super::rt_transient_array_scope_end());
+}
+
+#[test]
+fn rt_array_u8_index_checked_packed_and_tagged_parity() {
+    let vals: [i64; 5] = [0, 8, 24, 30, 248];
+
+    // 1. Packed BYTES [u8]
+    let bytes = super::rt_byte_array_new(vals.len() as u64);
+    for &v in &vals {
+        assert!(super::rt_typed_bytes_u8_push(bytes, v));
+    }
+    for (i, &want) in vals.iter().enumerate() {
+        assert_eq!(super::rt_array_u8_index_checked(bytes, i as i64), want);
+        assert_eq!(
+            super::rt_array_u8_index_checked(bytes, i as i64 - vals.len() as i64),
+            want
+        );
+    }
+
+    // 2. Word-backed U64_PACKED (includes multiples of 8: 0, 8, 24, 248)
+    let words = super::rt_array_new_with_cap_u64(vals.len() as i64);
+    for &v in &vals {
+        assert!(super::rt_typed_words_u64_push(words, v));
+    }
+    for (i, &want) in vals.iter().enumerate() {
+        assert_eq!(super::rt_array_u8_index_checked(words, i as i64), want);
+        assert_eq!(
+            super::rt_array_u8_index_checked(words, i as i64 - vals.len() as i64),
+            want
+        );
+    }
+
+    // 3. Tagged array (inline ints + negative wrap)
+    let tagged = super::rt_array_new(vals.len() as u64);
+    for &v in &vals {
+        assert!(super::rt_array_push(tagged, RuntimeValue::from_int(v)));
+    }
+    for (i, &want) in vals.iter().enumerate() {
+        assert_eq!(super::rt_array_u8_index_checked(tagged, i as i64), want);
+        assert_eq!(
+            super::rt_array_u8_index_checked(tagged, i as i64 - vals.len() as i64),
+            want
+        );
+    }
+
+    // 4. Tagged array with boxed HeapInt (wide u64 / i64)
+    let heap_arr = super::rt_array_new(2);
+    let big_u = (1u64 << 62) | 0xF8;
+    let big_i = -(1i64 << 62) + 24;
+    assert!(super::rt_array_push(heap_arr, RuntimeValue::from_u64(big_u)));
+    assert!(super::rt_array_push(heap_arr, RuntimeValue::from_int(big_i)));
+    assert_eq!(super::rt_array_u8_index_checked(heap_arr, 0), (big_u & 0xFF) as i64);
+    assert_eq!(super::rt_array_u8_index_checked(heap_arr, 1), big_i & 0xFF);
+    assert_eq!(super::rt_array_u8_index_checked(heap_arr, -1), big_i & 0xFF);
+}
+
+#[test]
+fn typed_u8_and_u32_readers_decode_boxed_wide_integers() {
+    let arr = super::rt_array_new(8);
+    let u64_max = u64::MAX; // boxed HeapUInt: low 32 bits = 0xFFFF_FFFF, low 8 bits = 0xFF
+    let i64_wide = (1i64 << 61) - 1; // 2^61 - 1, boxed HeapInt: low 32 bits = 0xFFFF_FFFF, low 8 bits = 0xFF
+    let mixed_u = (1u64 << 63) | 0x1234_5678u64;
+    let mixed_i = (1i64 << 61) | 0x2468_ACE0i64;
+    for v in [
+        RuntimeValue::from_u64(u64_max),
+        RuntimeValue::from_int(i64_wide),
+        RuntimeValue::from_u64(mixed_u),
+        RuntimeValue::from_int(mixed_i),
+        RuntimeValue::from_u64(u64_max),
+        RuntimeValue::from_int(i64_wide),
+        RuntimeValue::from_u64(mixed_u),
+        RuntimeValue::from_int(mixed_i),
+    ] {
+        assert!(super::rt_array_push(arr, v));
+    }
+    let data = super::rt_array_data_ptr(arr);
+    let u8_slot_tagged = data | 1;
+
+    assert_eq!(super::rt_bytes_u8_at(arr, 0), 0xFF);
+    assert_eq!(super::rt_bytes_u8_at(arr, 1), 0xFF);
+    assert_eq!(super::rt_bytes_u8_at(arr, 2), 0x78);
+    assert_eq!(super::rt_bytes_u8_at(arr, 3), 0xE0);
+
+    assert_eq!(super::rt_typed_bytes_u8_data_at(u8_slot_tagged, 0), 0xFF);
+    assert_eq!(super::rt_typed_bytes_u8_data_at(u8_slot_tagged, 1), 0xFF);
+    assert_eq!(super::rt_typed_bytes_u8_data_at(u8_slot_tagged, 2), 0x78);
+    assert_eq!(super::rt_typed_bytes_u8_data_at(u8_slot_tagged, 3), 0xE0);
+
+    assert_eq!(super::rt_typed_words_u32_unchecked(arr, 0), 0xFFFF_FFFF);
+    assert_eq!(super::rt_typed_words_u32_unchecked(arr, 1), 0xFFFF_FFFF);
+    assert_eq!(super::rt_typed_words_u32_unchecked(arr, 2), 0x1234_5678);
+    assert_eq!(super::rt_typed_words_u32_unchecked(arr, 3), 0x2468_ACE0);
+
+    assert_eq!(super::rt_typed_words_u32_data_at(data, 0), 0xFFFF_FFFF);
+    assert_eq!(super::rt_typed_words_u32_data_at(data, 1), 0xFFFF_FFFF);
+    assert_eq!(super::rt_typed_words_u32_data_at(data, 2), 0x1234_5678);
+    assert_eq!(super::rt_typed_words_u32_data_at(data, 3), 0x2468_ACE0);
+
+    let want_le32 = u32::from_le_bytes([0xFF, 0xFF, 0x78, 0xE0]) as i64;
+    assert_eq!(super::rt_bytes_u32_le_at(arr, 0), want_le32);
+    let want_le64 = u64::from_le_bytes([0xFF, 0xFF, 0x78, 0xE0, 0xFF, 0xFF, 0x78, 0xE0]) as i64;
+    assert_eq!(super::rt_bytes_u64_le_at(arr, 0), want_le64);
+}
+
+#[test]
+fn transient_untrack_pops_trailing_nil_tombstones_without_indexing_tail() {
+    super::rt_transient_array_scope_begin();
+    // Seed > TRANSIENT_UNTRACK_WINDOW live arrays so window_start > 0.
+    let mut kept = Vec::new();
+    for _ in 0..80 {
+        kept.push(super::rt_array_new(2));
+    }
+    let baseline_len = super::TRANSIENT_HEAP_SCOPE
+        .with(|slot| slot.borrow().as_ref().map(|s| s.objects.len()).unwrap_or(0));
+    assert!(baseline_len >= 80);
+
+    // Allocate and immediately free 200 temporary arrays; trailing NILs must
+    // pop back to baseline_len and leave the live tail unindexed.
+    for _ in 0..200 {
+        let tmp = super::rt_array_new(2);
+        super::rt_array_free(tmp);
+    }
+    let (after_len, indexed_after) = super::TRANSIENT_HEAP_SCOPE.with(|slot| {
+        let b = slot.borrow();
+        let s = b.as_ref().expect("open transient scope");
+        (s.objects.len(), s.indexed)
+    });
+    assert_eq!(after_len, baseline_len);
+    assert!(indexed_after <= baseline_len - super::TRANSIENT_UNTRACK_WINDOW + 1);
+
+    // Freeing an older entry below window_start still clears it safely.
+    super::rt_array_free(kept[0]);
+    let older_cleared = super::TRANSIENT_HEAP_SCOPE.with(|slot| {
+        let b = slot.borrow();
+        let s = b.as_ref().expect("open transient scope");
+        s.objects[0] == RuntimeValue::NIL
+    });
+    assert!(older_cleared);
+    super::rt_transient_array_scope_end();
+}
+
+#[test]
+fn array_extend_steal_empty_dst_moves_buffer_in_o1_across_layouts() {
+    let steal = super::RT_ARRAY_EXTEND_STEAL_EMPTY_DST;
+
+    // 1) Tagged array: empty dst steals src's backing pointer verbatim (0 copies).
+    let dst = rt_array_new(4);
+    assert!(rt_array_push(dst, RuntimeValue::from_int(99)));
+    assert!(rt_array_clear(dst));
+    let src = rt_array_new(8);
+    for i in 0..8 {
+        assert!(rt_array_push(src, RuntimeValue::from_int(100 + i)));
+    }
+    let old_dst_ptr = rt_array_data_ptr(dst);
+    let old_src_ptr = rt_array_data_ptr(src);
+    assert_ne!(old_dst_ptr, 0);
+    assert_ne!(old_src_ptr, 0);
+    assert_ne!(old_dst_ptr, old_src_ptr);
+
+    assert!(rt_array_extend_i64(dst, src, steal));
+    assert_eq!(rt_array_data_ptr(dst), old_src_ptr, "dst must take src's buffer pointer in O(1)");
+    assert_eq!(rt_array_data_ptr(src), old_dst_ptr, "src must receive dst's old empty buffer");
+    assert_eq!(rt_array_len(dst), 8);
+    assert_eq!(rt_array_len(src), 0);
+    for i in 0..8 {
+        assert_eq!(rt_array_get(dst, i).as_int(), 100 + i);
+    }
+    assert!(rt_array_clear(src));
+    rt_array_free(src);
+    for i in 0..8 {
+        assert_eq!(rt_array_get(dst, i).as_int(), 100 + i);
+    }
+    rt_array_free(dst);
+
+    // 2) Packed [u8] array: empty dst steals src's byte buffer verbatim.
+    let dst_b = rt_byte_array_new(4);
+    assert!(rt_typed_bytes_u8_push(dst_b, 1));
+    assert!(rt_array_clear(dst_b));
+    let src_b = rt_byte_array_new(8);
+    for i in 0..6 {
+        assert!(rt_typed_bytes_u8_push(src_b, 10 + i));
+    }
+    let old_src_b_ptr = rt_array_data_ptr(src_b);
+    assert!(rt_array_extend_i64(dst_b, src_b, steal));
+    assert_eq!(rt_array_data_ptr(dst_b), old_src_b_ptr);
+    assert_eq!(rt_array_len(dst_b), 6);
+    assert_eq!(rt_array_len(src_b), 0);
+    assert!(rt_array_clear(src_b));
+    rt_array_free(src_b);
+    for i in 0..6 {
+        assert_eq!(rt_bytes_u8_at(dst_b, i), 10 + i);
+    }
+    rt_array_free(dst_b);
+
+    // 3) Packed [u64] array: empty dst steals src's word buffer verbatim.
+    let dst_u = rt_array_new_with_cap_u64(4);
+    let src_u = rt_array_new_with_cap_u64(8);
+    for i in 0..5 {
+        assert!(rt_typed_words_u64_push(src_u, (1_i64 << 40) + i));
+    }
+    let old_src_u_ptr = rt_array_data_ptr(src_u);
+    assert!(rt_array_extend_i64(dst_u, src_u, steal));
+    assert_eq!(rt_array_data_ptr(dst_u), old_src_u_ptr);
+    assert_eq!(rt_array_len(dst_u), 5);
+    assert_eq!(rt_array_len(src_u), 0);
+    assert!(rt_array_clear(src_u));
+    rt_array_free(src_u);
+    for i in 0..5 {
+        assert_eq!(rt_typed_words_u64_at(dst_u, i), (1_i64 << 40) + i);
+    }
+    rt_array_free(dst_u);
+
+    // 4) Packed [f64] array: empty dst steals src's double buffer verbatim.
+    let dst_f = super::rt_array_new_with_cap_f64(4);
+    let src_f = super::rt_array_new_with_cap_f64(8);
+    for i in 0..4 {
+        assert!(rt_array_push(src_f, RuntimeValue::from_float((i as f64) + 0.5)));
+    }
+    let old_src_f_ptr = rt_array_data_ptr(src_f);
+    assert!(rt_array_extend_i64(dst_f, src_f, steal));
+    assert_eq!(rt_array_data_ptr(dst_f), old_src_f_ptr);
+    assert_eq!(rt_array_len(dst_f), 4);
+    assert_eq!(rt_array_len(src_f), 0);
+    assert!(rt_array_clear(src_f));
+    rt_array_free(src_f);
+    for i in 0..4 {
+        assert_eq!(rt_array_get(dst_f, i).as_float(), (i as f64) + 0.5);
+    }
+    rt_array_free(dst_f);
+}
+
+#[test]
+fn array_extend_steal_falls_back_when_unsafe_or_normal_sentinel() {
+    let steal = super::RT_ARRAY_EXTEND_STEAL_EMPTY_DST;
+
+    // 1) Normal -1 sentinel copies and leaves src untouched.
+    let dst = rt_array_new(4);
+    let src = rt_array_new(4);
+    assert!(rt_array_push(src, RuntimeValue::from_int(7)));
+    assert!(rt_array_push(src, RuntimeValue::from_int(8)));
+    let src_ptr = rt_array_data_ptr(src);
+    assert!(rt_array_extend_i64(dst, src, -1));
+    assert_ne!(rt_array_data_ptr(dst), src_ptr);
+    assert_eq!(rt_array_len(src), 2);
+    assert_eq!(rt_array_len(dst), 2);
+    rt_array_free(dst);
+    rt_array_free(src);
+
+    // 2) RC-rooted src must NOT be stolen (copies instead; src stays live and intact).
+    let dst_rc = rt_array_new(4);
+    let src_rc = rt_array_new(4);
+    assert!(rt_array_push(src_rc, RuntimeValue::from_int(11)));
+    assert!(rt_array_push(src_rc, RuntimeValue::from_int(22)));
+    assert!(super::super::rc_graph::rt_rc_share(src_rc));
+    let src_rc_ptr = rt_array_data_ptr(src_rc);
+    assert!(rt_array_extend_i64(dst_rc, src_rc, steal));
+    assert_ne!(rt_array_data_ptr(dst_rc), src_rc_ptr, "RC-rooted src must not be stolen");
+    assert_eq!(rt_array_len(src_rc), 2);
+    assert_eq!(rt_array_get(src_rc, 0).as_int(), 11);
+    assert_eq!(rt_array_len(dst_rc), 2);
+    assert_eq!(rt_array_get(dst_rc, 1).as_int(), 22);
+    assert!(super::super::rc_graph::rt_rc_release(src_rc));
+    rt_array_free(dst_rc);
+
+    // 3) Non-empty dst appends without stealing.
+    let dst_ne = rt_array_new(4);
+    assert!(rt_array_push(dst_ne, RuntimeValue::from_int(1)));
+    let src_ne = rt_array_new(4);
+    assert!(rt_array_push(src_ne, RuntimeValue::from_int(2)));
+    let src_ne_ptr = rt_array_data_ptr(src_ne);
+    assert!(rt_array_extend_i64(dst_ne, src_ne, steal));
+    assert_ne!(rt_array_data_ptr(dst_ne), src_ne_ptr);
+    assert_eq!(rt_array_len(dst_ne), 2);
+    assert_eq!(rt_array_len(src_ne), 1);
+    rt_array_free(dst_ne);
+    rt_array_free(src_ne);
+
+    // 4) Layout mismatch ([u8] dst <- tagged [i64] src) falls back to element copy.
+    let dst_m = rt_byte_array_new(4);
+    let src_m = rt_array_new(4);
+    assert!(rt_array_push(src_m, RuntimeValue::from_int(42)));
+    assert!(rt_array_push(src_m, RuntimeValue::from_int(43)));
+    assert!(rt_array_extend_i64(dst_m, src_m, steal));
+    assert_eq!(rt_array_len(dst_m), 2);
+    assert_eq!(rt_bytes_u8_at(dst_m, 0), 42);
+    assert_eq!(rt_bytes_u8_at(dst_m, 1), 43);
+    assert_eq!(rt_array_len(src_m), 2);
+    rt_array_free(dst_m);
+    rt_array_free(src_m);
+
+    // 5) Self-extend (dst == src, empty) is a safe no-op.
+    let self_arr = rt_array_new(4);
+    assert!(rt_array_extend_i64(self_arr, self_arr, steal));
+    assert_eq!(rt_array_len(self_arr), 0);
+    rt_array_free(self_arr);
 }

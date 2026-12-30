@@ -1,0 +1,131 @@
+"""A whole static file is sent as its own bytes, whatever they are, and only
+when the file really lies inside the root."""
+
+use std.spec
+use std.common.string_core.{bytes_to_text}
+use std.concurrent.channel.{channel_new}
+use std.http_server.connection.{Connection}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.static_file.{StaticFileHandler, static_file_real_path}
+use std.http_server.types.{HttpRequestData, LocationConfig, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write_bytes}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+val DIR = "build/test_static_file_whole"
+
+fn place(root: text) -> LocationConfig:
+    LocationConfig(pattern: "/", match_type: "prefix", handler_type: "static", root: root, proxy_pass: "", middlewares: [])
+
+fn binary(size: i64) -> [u8]:
+    """Not UTF-8 from the first byte on, with a zero byte at 1."""
+    var out: [u8] = []
+    for i in 0..size:
+        out.push((if i == 0: 137 elif i == 1: 0 else: (i * 7) % 256) as u8)
+    out
+
+fn seed():
+    dir_create_all("{DIR}/root/files")
+    dir_create_all("{DIR}/private")
+    file_write_bytes("{DIR}/root/nine.bin", binary(9))
+    file_write_bytes("{DIR}/root/big.bin", binary(102400))
+    file_write_bytes("{DIR}/root/empty.bin", [])
+    file_write_bytes("{DIR}/root/files/a.txt", "inside".bytes())
+    file_write_bytes("{DIR}/private/secret", "outside".bytes())
+    val linked = process_run("/bin/sh", ["-c",
+        "cd {DIR}/root && ln -sfn ../private/secret link && ln -sfn ../private dlink && ln -sfn .. up && ln -sfn files/a.txt inner"])
+    expect(linked.2).to_equal(0)
+
+fn with_worker(port: i64, check: fn(Worker, i64)):
+    seed()
+    var config = default_server_config()
+    config.listen_addr = "127.0.0.1:{port}"
+    match Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
+        Ok(created):
+            var worker = created
+            match TcpStream.connect(config.listen_addr):
+                Ok(client): check(worker, client.fd)
+                Err(_): expect("client").to_equal("connected")
+            worker.abort_start()
+        Err(_): expect("worker").to_equal("created")
+
+fn wire(worker: Worker, fd: i64, method: text, path: text, fields: text) -> [u8]:
+    """What goes out for one request on the connection of `fd`."""
+    var w = worker
+    if not w.connections.contains_key(fd):
+        w.connections[fd] = Connection.new(fd, "127.0.0.1", 0)
+    var connection = w.connections[fd]
+    val read = connection.on_data_received("{method} {path} HTTP/1.1\r\nHost: a\r\n{fields}\r\n", 0)
+    w.connections[fd] = connection
+    val request = match connection.request:
+        Some(parsed): parsed
+        None:
+            expect("request").to_equal("parsed")
+            return []
+    w.send_response(fd, w.inline_static_handler(place("{DIR}/root"), request), 0)
+    connection = w.connections[fd]
+    val sent = if connection.get_response_bytes() == "": connection.get_response_bytes_buf() else: connection.get_response_bytes().bytes()
+    val done = connection.on_write_complete(0)
+    w.connections[fd] = connection
+    sent
+
+fn split_at_body(sent: [u8]) -> i64:
+    for i in 0..sent.len() - 3:
+        if sent[i] == 13u8 and sent[i + 1] == 10u8 and sent[i + 2] == 13u8 and sent[i + 3] == 10u8:
+            return i + 4
+    -1
+
+fn check_whole(w: Worker, fd: i64, path: text, size: i64, fields: text):
+    val sent = wire(w, fd, "GET", path, fields)
+    val at = split_at_body(sent)
+    expect(sent.slice(at, sent.len()) == binary(size)).to_equal(true)
+    expect(sent.len() - at).to_equal(size)
+    expect(bytes_to_text(sent.slice(0, at))).to_contain("Content-Length: {size}\r\n")
+    val head = wire(w, fd, "HEAD", path, fields)
+    expect(split_at_body(head)).to_equal(head.len())
+
+describe "a whole static file":
+    it "is sent byte for byte, request after request on one connection":
+        with_worker(18975, \w, fd:
+            for case_ in [("/nine.bin", 9), ("/big.bin", 102400), ("/empty.bin", 0), ("/nine.bin", 9)]:
+                check_whole(w, fd, case_.0, case_.1, "")
+        )
+
+    it "is also the answer to a list of ranges":
+        with_worker(18976, \w, fd:
+            check_whole(w, fd, "/nine.bin", 9, "Range: bytes=0-1,3-4\r\n")
+            check_whole(w, fd, "/big.bin", 102400, "Range: bytes=0-1,3-4\r\n")
+        )
+
+    it "keeps its bytes in the file handler too":
+        seed()
+        for name in [("/nine.bin", 9), ("/nine.txt", 9)]:
+            file_write_bytes("{DIR}/root/nine.txt", binary(9))
+            var handler = StaticFileHandler.new("{DIR}/root", "index.html")
+            val answer = handler.handle(HttpRequestData(method: "GET", path: name.0, query: "", version: "HTTP/1.1", headers: [],
+                body: "", params: {}, peer_addr: "127.0.0.1"), place("{DIR}/root"))
+            expect(answer.body).to_equal("")
+            expect(answer.body_file.ends_with("/root" + name.0)).to_equal(true)
+            expect(answer.body_length).to_equal(9)
+
+describe "a static root":
+    it "is not left through a symbolic link":
+        with_worker(18977, \w, fd:
+            for path in ["/link", "/dlink/secret", "/up/private/secret", "/files", "/absent"]:
+                expect(bytes_to_text(wire(w, fd, "GET", path, ""))).to_start_with("HTTP/1.1 404 ")
+            for path in ["/files/a.txt", "/inner"]:
+                val answer = bytes_to_text(wire(w, fd, "GET", path, ""))
+                expect(answer).to_start_with("HTTP/1.1 200 ")
+                expect(answer.ends_with("\r\n\r\ninside")).to_equal(true)
+        )
+
+    it "is compared by whole path components":
+        seed()
+        dir_create_all("{DIR}/root-private")
+        file_write_bytes("{DIR}/root-private/b.txt", "outside".bytes())
+        expect(static_file_real_path("{DIR}/root", "{DIR}/root-private/b.txt")).to_equal("")
+        expect(static_file_real_path("{DIR}/root", "/etc/passwd")).to_equal("")
+        expect(static_file_real_path("", "{DIR}/root/files/a.txt")).to_equal("")

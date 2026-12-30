@@ -1,0 +1,361 @@
+# Camera, section, shading and picking of 3D scenes.
+#
+# Works on plain triangles and knows nothing about scene files, windows or
+# CAD. Scene space is Y up. Everything here is pure, so the live window and
+# the headless commands share one behaviour and one set of specs.
+
+# reason: coordinates, angles, pixels and key codes; hosts pass them on as they are.
+#![allow(primitive_api)]
+
+use std.common.math.special.{sqrt_f64, sin_f64, cos_f64, tan_f64}
+
+pub class Vec3:
+    x: f64
+    y: f64
+    z: f64
+
+# Three corners for each triangle in `corners`.
+pub class Part3:
+    name: text
+    color: u32
+    corners: [Vec3]
+
+pub class Bounds3:
+    low: Vec3
+    high: Vec3
+
+pub class Camera3:
+    eye: Vec3
+    target: Vec3
+    up: Vec3
+    fov_deg: f64
+
+# An orbit about the middle of what is shown. Zoom 1 shows all of it.
+pub class Orbit3:
+    yaw_deg: f64
+    pitch_deg: f64
+    zoom: f64
+
+# Keeps the material on the low side of `axis = at`, or on the high side.
+pub class Cut3:
+    axis: text
+    at: f64
+    keep_high: bool
+
+pub class Pick3:
+    part: i64
+    point: Vec3
+    distance: f64
+
+val DEGREE: f64 = 0.017453292519943295
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3: Vec3(x: x, y: y, z: z)
+fn _v_sub(a: Vec3, b: Vec3) -> Vec3: vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+fn _v_along(a: Vec3, d: Vec3, t: f64) -> Vec3: vec3(a.x + d.x * t, a.y + d.y * t, a.z + d.z * t)
+fn _v_dot(a: Vec3, b: Vec3) -> f64: a.x * b.x + a.y * b.y + a.z * b.z
+fn _v_cross(a: Vec3, b: Vec3) -> Vec3: vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+fn _v_size(a: Vec3) -> f64: sqrt_f64(_v_dot(a, a))
+
+fn _v_unit(a: Vec3) -> Vec3:
+    val size = _v_size(a)
+    if size == 0.0: a else: vec3(a.x / size, a.y / size, a.z / size)
+
+fn _least(a: f64, b: f64) -> f64: if a < b: a else: b
+fn _most(a: f64, b: f64) -> f64: if a > b: a else: b
+
+pub fn bounds_of(parts: [Part3]) -> Bounds3?:
+    var out: Bounds3? = None
+    for p in parts:
+        for c in p.corners:
+            if val Some(b) = out:
+                out = Some(Bounds3(low: vec3(_least(b.low.x, c.x), _least(b.low.y, c.y), _least(b.low.z, c.z)), high: vec3(_most(b.high.x, c.x), _most(b.high.y, c.y), _most(b.high.z, c.z))))
+            else:
+                out = Some(Bounds3(low: c, high: c))
+    out
+
+pub fn bounds_middle(b: Bounds3) -> Vec3:
+    vec3((b.low.x + b.high.x) / 2.0, (b.low.y + b.high.y) / 2.0, (b.low.z + b.high.z) / 2.0)
+
+pub fn bounds_radius(b: Bounds3) -> f64:
+    val r = _v_size(_v_sub(b.high, b.low)) / 2.0
+    if r == 0.0: 1.0 else: r
+
+# front looks along -Z, right-side along -X, top along -Y.
+pub fn named_orbit(name: text) -> Orbit3?:
+    match name:
+        case "iso": Some(Orbit3(yaw_deg: 45.0, pitch_deg: 35.0, zoom: 1.0))
+        case "front": Some(Orbit3(yaw_deg: 0.0, pitch_deg: 0.0, zoom: 1.0))
+        case "back": Some(Orbit3(yaw_deg: 180.0, pitch_deg: 0.0, zoom: 1.0))
+        case "right-side": Some(Orbit3(yaw_deg: 90.0, pitch_deg: 0.0, zoom: 1.0))
+        case "left-side": Some(Orbit3(yaw_deg: 270.0, pitch_deg: 0.0, zoom: 1.0))
+        case "top": Some(Orbit3(yaw_deg: 0.0, pitch_deg: 90.0, zoom: 1.0))
+        case "bottom": Some(Orbit3(yaw_deg: 0.0, pitch_deg: -90.0, zoom: 1.0))
+        case _: None
+
+# Shows the whole of `b`, whatever its size. The up direction turns with the
+# pitch, so looking straight down has one too.
+pub fn orbit_camera(b: Bounds3, o: Orbit3, fov_deg: f64, aspect: f64) -> Camera3:
+    val yaw = o.yaw_deg * DEGREE
+    val pitch = o.pitch_deg * DEGREE
+    val away = vec3(sin_f64(yaw) * cos_f64(pitch), sin_f64(pitch), cos_f64(yaw) * cos_f64(pitch))
+    val up = vec3(0.0 - sin_f64(yaw) * sin_f64(pitch), cos_f64(pitch), 0.0 - cos_f64(yaw) * sin_f64(pitch))
+    val half = fov_deg * DEGREE / 2.0
+    val narrow = if aspect < 1.0: tan_f64(half) * aspect else: tan_f64(half)
+    # The sphere around the bounds touches the narrower pair of view planes.
+    val reach = bounds_radius(b) * sqrt_f64(1.0 + narrow * narrow) / narrow
+    val middle = bounds_middle(b)
+    Camera3(eye: _v_along(middle, away, reach * 1.02 / o.zoom), target: middle, up: up, fov_deg: fov_deg)
+
+# Near and far planes around the bounds, so that no size of scene is clipped.
+pub fn depth_range(cam: Camera3, b: Bounds3) -> [f64]:
+    val distance = _v_size(_v_sub(bounds_middle(b), cam.eye))
+    val r = bounds_radius(b) * 1.01
+    val far = distance + r
+    [_most(distance - r, far / 10000.0), far]
+
+pub fn cut_distance(c: Cut3, p: Vec3) -> f64:
+    val v = if c.axis == "x": p.x elif c.axis == "y": p.y else: p.z
+    if c.keep_high: v - c.at else: c.at - v
+
+# The kept side only. The cut itself stays open: the inner faces show.
+pub fn cut_corners(corners: [Vec3], c: Cut3) -> [Vec3]:
+    var out: [Vec3] = []
+    var i: i64 = 0
+    while i + 2 < corners.len():
+        var kept: [Vec3] = []
+        for k in 0..3:
+            val a = corners[i + k]
+            val b = corners[i + (k + 1) % 3]
+            val da = cut_distance(c, a)
+            val db = cut_distance(c, b)
+            if da >= 0.0:
+                kept.push(a)
+            if (da > 0.0 and db < 0.0) or (da < 0.0 and db > 0.0):
+                kept.push(_v_along(a, _v_sub(b, a), da / (da - db)))
+        for k in 2..kept.len():
+            out.push(kept[0])
+            out.push(kept[k - 1])
+            out.push(kept[k])
+        i = i + 3
+    out
+
+pub fn cut_parts(parts: [Part3], cuts: [Cut3]) -> [Part3]:
+    var out: [Part3] = []
+    for p in parts:
+        var corners = p.corners
+        for c in cuts:
+            corners = cut_corners(corners, c)
+        out.push(Part3(name: p.name, color: p.color, corners: corners))
+    out
+
+# "lever" names the node lever and all of "lever/..." and "lever...".
+pub fn part_matches(name: text, wanted: text) -> bool:
+    name == wanted or name.starts_with(wanted + "/") or name.starts_with(wanted + ".")
+
+# Light from the viewer. Both sides are lit, because a cut shows the inside.
+pub fn shaded_color(color: u32, a: Vec3, b: Vec3, c: Vec3, cam: Camera3) -> u32:
+    val normal = _v_unit(_v_cross(_v_sub(b, a), _v_sub(c, a)))
+    val toward = _v_unit(_v_sub(cam.eye, cam.target))
+    # A little from above, so that the sides of a box differ.
+    val facing = _v_dot(normal, _v_unit(vec3(toward.x + cam.up.x * 0.4, toward.y + cam.up.y * 0.4, toward.z + cam.up.z * 0.4)))
+    val light = 0.35 + 0.65 * (if facing < 0.0: 0.0 - facing else: facing)
+    val rgb = color.to_i64()
+    val r = (((rgb / 65536) % 256) as f64 * light) as i64
+    val g = (((rgb / 256) % 256) as f64 * light) as i64
+    val u = ((rgb % 256) as f64 * light) as i64
+    (4278190080 + r * 65536 + g * 256 + u) as u32
+
+# The nearest part under the middle of a pixel. Pixel (0, 0) is top left.
+pub fn pick_part(parts: [Part3], cam: Camera3, w: i64, h: i64, px: i64, py: i64) -> Pick3?:
+    if w <= 0 or h <= 0:
+        return None
+    val ahead = _v_unit(_v_sub(cam.target, cam.eye))
+    val side = _v_unit(_v_cross(ahead, cam.up))
+    val above = _v_cross(side, ahead)
+    val tall = tan_f64(cam.fov_deg * DEGREE / 2.0)
+    val sx = (2.0 * (px as f64 + 0.5) / (w as f64) - 1.0) * tall * (w as f64) / (h as f64)
+    val sy = (1.0 - 2.0 * (py as f64 + 0.5) / (h as f64)) * tall
+    val ray = _v_unit(_v_along(_v_along(ahead, side, sx), above, sy))
+    var best: Pick3? = None
+    var nearest: f64 = 0.0
+    for at in 0..parts.len():
+        val corners = parts[at].corners
+        var i: i64 = 0
+        while i + 2 < corners.len():
+            val t = _ray_hit(cam.eye, ray, corners[i], corners[i + 1], corners[i + 2])
+            if t > 0.0 and (best.is_none() or t < nearest):
+                nearest = t
+                best = Some(Pick3(part: at, point: _v_along(cam.eye, ray, t), distance: t))
+            i = i + 3
+    best
+
+# Distance along the ray (Moeller-Trumbore), or -1.
+fn _ray_hit(eye: Vec3, ray: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64:
+    val ab = _v_sub(b, a)
+    val ac = _v_sub(c, a)
+    val p = _v_cross(ray, ac)
+    val det = _v_dot(ab, p)
+    if det == 0.0:
+        return -1.0
+    val s = _v_sub(eye, a)
+    val u = _v_dot(s, p) / det
+    if u < 0.0 or u > 1.0:
+        return -1.0
+    val q = _v_cross(s, ab)
+    val v = _v_dot(ray, q) / det
+    if v < 0.0 or u + v > 1.0:
+        return -1.0
+    _v_dot(ac, q) / det
+
+# ---- what the viewer shows, and the actions that change it ----
+
+pub class ViewState:
+    orbit: Orbit3
+    # Off: the camera of the scene file, until the first move.
+    orbiting: bool
+    shaded: bool
+    cuts: [Cut3]
+    hidden: [text]
+    only: [text]
+    selected: text
+
+pub fn is_shown(s: ViewState, name: text) -> bool:
+    for h in s.hidden:
+        if part_matches(name, h): return false
+    if s.only.len() == 0: return true
+    for o in s.only:
+        if part_matches(name, o): return true
+    false
+
+pub fn shown_parts(s: ViewState, parts: [Part3]) -> [Part3]:
+    var out: [Part3] = []
+    for p in parts:
+        if is_shown(s, p.name):
+            out.push(p)
+    cut_parts(out, s.cuts)
+
+fn _turned(o: Orbit3, yaw: f64, pitch: f64) -> Orbit3:
+    val raw = o.yaw_deg + yaw
+    var y = 0.0
+    if raw > -1.0e9 and raw < 1.0e9:
+        val turns = (raw / 360.0).to_i64()
+        y = raw - (turns as f64) * 360.0
+        if y < 0.0:
+            y = y + 360.0
+        if y >= 360.0:
+            y = y - 360.0
+    val p_raw = o.pitch_deg + pitch
+    val p = if p_raw == p_raw: _least(90.0, _most(-90.0, p_raw)) else: o.pitch_deg
+    Orbit3(yaw_deg: y, pitch_deg: p, zoom: o.zoom)
+
+fn _zoomed(o: Orbit3, factor: f64) -> Orbit3:
+    Orbit3(yaw_deg: o.yaw_deg, pitch_deg: o.pitch_deg, zoom: _least(100.0, _most(0.05, o.zoom * factor)))
+
+pub fn drag_view(s: ViewState, dx: f64, dy: f64) -> ViewState:
+    s.orbit = _turned(s.orbit, 0.0 - dx * 0.5, dy * 0.5)
+    s.orbiting = true
+    s
+
+pub fn zoom_view(s: ViewState, steps: f64) -> ViewState:
+    var factor: f64 = 1.0
+    if steps > 0.0:
+        factor = 1.15
+    elif steps < 0.0:
+        factor = 1.0 / 1.15
+    s.orbit = _zoomed(s.orbit, factor)
+    s.orbiting = true
+    s
+
+# One word of the viewer: a view name, left, right, up, down, in, out, fit,
+# shade, cut-x, cut-y, cut-z, cut-less, cut-more, cut-off, wider, hide,
+# isolate, all.
+# `b` is the box of the whole scene. Err names an unknown word.
+pub fn apply_view_action(s: ViewState, action: text, b: Bounds3) -> Result<ViewState, text>:
+    if val Some(o) = named_orbit(action):
+        s.orbit = Orbit3(yaw_deg: o.yaw_deg, pitch_deg: o.pitch_deg, zoom: s.orbit.zoom)
+        s.orbiting = true
+        return Ok(s)
+    match action:
+        case "left": s.orbit = _turned(s.orbit, -15.0, 0.0)
+        case "right": s.orbit = _turned(s.orbit, 15.0, 0.0)
+        case "up": s.orbit = _turned(s.orbit, 0.0, 15.0)
+        case "down": s.orbit = _turned(s.orbit, 0.0, -15.0)
+        case "in": s.orbit = _zoomed(s.orbit, 1.25)
+        case "out": s.orbit = _zoomed(s.orbit, 0.8)
+        case "fit": s.orbit = Orbit3(yaw_deg: s.orbit.yaw_deg, pitch_deg: s.orbit.pitch_deg, zoom: 1.0)
+        case "shade":
+            s.shaded = not s.shaded
+            return Ok(s)
+        case "cut-off":
+            s.cuts = []
+            return Ok(s)
+        case "cut-x" | "cut-y" | "cut-z":
+            val axis = action.replace("cut-", "")
+            val m = bounds_middle(b)
+            val at = if axis == "x": m.x elif axis == "y": m.y else: m.z
+            s.cuts = [Cut3(axis: axis, at: at, keep_high: false)]
+            return Ok(s)
+        case "cut-less" | "cut-more":
+            if s.cuts.len() > 0:
+                val c = s.cuts[0]
+                val size = _v_sub(b.high, b.low)
+                val span = if c.axis == "x": size.x elif c.axis == "y": size.y else: size.z
+                val step = if action == "cut-more": span / 20.0 else: 0.0 - span / 20.0
+                s.cuts = [Cut3(axis: c.axis, at: c.at + step, keep_high: c.keep_high)]
+            return Ok(s)
+        case "wider":
+            s.selected = wider_name(s.selected)
+            return Ok(s)
+        case "hide":
+            if s.selected != "":
+                s.hidden.push(s.selected)
+                s.selected = ""
+            return Ok(s)
+        case "isolate":
+            if s.selected != "":
+                s.only = [s.selected]
+                s.selected = ""
+            return Ok(s)
+        case "all":
+            s.hidden = []
+            s.only = []
+            return Ok(s)
+        case _: return Err("unknown view action \"{action}\"")
+    s.orbiting = true
+    Ok(s)
+
+# Letters and arrows of the live window (web key codes), "" for the others.
+pub fn view_key_action(keycode: i64) -> text:
+    match keycode:
+        case 37: "left"
+        case 39: "right"
+        case 38: "up"
+        case 40: "down"
+        case 187: "in"
+        case 189: "out"
+        case 70: "fit"
+        case 83: "shade"
+        case 88: "cut-x"
+        case 89: "cut-y"
+        case 90: "cut-z"
+        case 219: "cut-less"
+        case 221: "cut-more"
+        case 67: "cut-off"
+        case 72: "hide"
+        case 73: "isolate"
+        case 65: "all"
+        case 87: "wider"
+        case 49: "iso"
+        case 50: "front"
+        case 51: "right-side"
+        case 52: "top"
+        case 53: "back"
+        case 54: "left-side"
+        case 55: "bottom"
+        case _: ""
+
+# "lever/arm.top" is a face of the feature "lever/arm" of the part "lever".
+pub fn wider_name(name: text) -> text:
+    val dot = name.last_index_of(".") ?? -1
+    val slash = name.last_index_of("/") ?? -1
+    if dot > slash: name[0:dot] elif slash > 0: name[0:slash] else: name

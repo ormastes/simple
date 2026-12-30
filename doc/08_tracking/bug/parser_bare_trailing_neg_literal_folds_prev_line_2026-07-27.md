@@ -1,7 +1,7 @@
 # Bug: bare trailing `-1` line folds into the previous line (silent wrong value)
 
 - **Date:** 2026-07-27
-- **Status:** open
+- **Status:** CLOSED (2026-12-25): no longer folds in silence; all three lanes refuse the line, see "Closed" below.
 - **Severity:** high (silent miscompute, no diagnostic)
 - **Found by:** SimpleOS harden lane P7 (config_core extraction)
 
@@ -48,3 +48,33 @@ fn g(n: i64) -> i64:
 
 Block-form `if`, `return -1` and `0 - 1` all print `-1`. Worked around with
 `return -1`.
+
+## Closed 2026-12-25
+
+Since the owner decision of 2026-11-29 (row
+`parser_same_indent_leading_operator_continuation_2026-08-17`) a line at the
+same indent that begins with an attached sign (`-1`, `-x`, `+x`, `*p`, `&x`)
+after a line that can end an expression is a parse error, not a continuation:
+`ambiguous leading -: use an explicit return for a new statement or put a
+space after the operator to continue`. `- 1` with a space continues by design;
+block-form `if`, `return -1`, `0 - 1` and `(0 - 1)` are unchanged.
+
+Evidence, release `9770235a561`, program
+`val b = z == 1` / `if b: return 1` / `-1`:
+
+| lane | result |
+|---|---|
+| self-hosted parser, spec `test/01_unit/compiler/frontend/ambiguous_unary_line_spec.spl` | pins the refusal for `-1`, `-x`, `+x`, `*p`, `&x`, `-(1 << 60)` |
+| self-hosted `run` (rc.78 Stage 2) | exit 1, `parse error ... 4:5 ... ambiguous leading -` |
+| self-hosted `native-build` (rc.78 Stage 2) | build refused with the same message |
+| Rust seed `run` | exit 1, `Syntax error at 4:5: ambiguous leading operator` |
+
+Also refused, measured the same day: the sign after a `val` line with no
+`if`, `-z` (a name, not a literal), `-1 + 0`.
+
+A test harness that calls `parse_full_frontend` and lowers without asking
+`parser_has_errors()` still gets a tree from the refused parse; lowering it
+gives a wrong value and literal `{x}` strings. That was a harness fault
+(irprobe, repaired 2026-12-25), not a compiler lane: the driver checks the
+parse result.
+

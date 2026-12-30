@@ -74,7 +74,7 @@ fn hir_accepts_valid_option_custom_enum_array_and_generic_patterns() {
         "fn main() -> i64:\n    val o: i64? = nil\n    match o:\n        case Some(v): v\n        case nil: -1\n",
         "fn main() -> i64:\n    val o: i64? = 42\n    if val Some(v) = o:\n        return v\n    0\n",
         "enum CustomOpt:\n    Some(i64)\n    None\nfn main() -> i64:\n    val c = CustomOpt.Some(7)\n    match c:\n        case Some(v): v\n        case None: 0\n",
-        "fn main() -> i64:\n    val xs = [10, 20]\n    xs.pop().unwrap_or(0)\n",
+        "fn main() -> i64:\n    var xs = [10, 20]\n    xs.pop().unwrap_or(0)\n",
         "fn dyn_check(o: Any) -> i64:\n    match o:\n        case Some(v): 1\n        case _: 5\n",
         "fn gen_check<T>(o: T) -> i64:\n    match o:\n        case Some(_): 1\n        case _: 0\n",
         "struct CustomWrap:\n    v: i64\n    fn unwrap_or(self, d: i64) -> i64:\n        self.v + d\nfn main() -> i64:\n    val w = CustomWrap(v: 3)\n    w.unwrap_or(4)\n",
@@ -338,15 +338,37 @@ fn array_min_max_option_validation_does_not_route_to_rt_unwrap_or_trap() {
     }
 
     let slot_trap_cases = [
-        "fn probe() -> text:\n    [\"a\", \"b\"].first().unwrap()\n",
-        "fn probe() -> f64:\n    var xs = [1.5, 2.5]\n    xs.pop().unwrap()\n",
+        ("fn probe() -> text:\n    [\"a\", \"b\"].first().unwrap()\n", false),
+        ("fn probe() -> f64:\n    var xs = [1.5, 2.5]\n    xs.pop().unwrap()\n", true),
     ];
-    for src in slot_trap_cases {
+    for (src, is_float_inline_unwrap) in slot_trap_cases {
         let module = parse_and_lower(src).expect("slot-yielding first/pop unwrap must lower cleanly");
         let tail = body_tail_expr(&module, "probe");
+        let lowered_to_checked_trap = if is_float_inline_unwrap {
+            // Float-optional accessors lower `.unwrap()` to a single-evaluated
+            // `LetIn` guarding `rt_unwrap_or_self` with `rt_is_some` and
+            // trapping on `else` via `rt_unwrap_or_trap(Nil)` so
+            // `float_option_inline` eliminates per-call heap boxes.
+            matches!(
+                &tail.kind,
+                HirExprKind::LetIn { body, .. }
+                    if matches!(
+                        &body.kind,
+                        HirExprKind::If {
+                            condition,
+                            then_branch,
+                            else_branch: Some(else_branch),
+                        } if matches!(&condition.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_is_some")
+                            && matches!(&then_branch.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_unwrap_or_self")
+                            && matches!(&else_branch.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_unwrap_or_trap")
+                    )
+            )
+        } else {
+            matches!(&tail.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_unwrap_or_trap")
+        };
         assert!(
-            matches!(&tail.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_unwrap_or_trap"),
-            "slot-yielding first/pop unwrap must keep lowering to rt_unwrap_or_trap for:\n{src}\ngot: {tail:?}"
+            lowered_to_checked_trap,
+            "slot-yielding first/pop unwrap must keep lowering to checked rt_unwrap_or_trap for:\n{src}\ngot: {tail:?}"
         );
     }
 
@@ -941,4 +963,728 @@ fn presence_guard_narrows_a_tuple_payload() {
     assert_eq!(local_shape(&typed_literal, "pick", "t"), "(P, i64)", "typed tuple literal");
     let destructured = format!("{GUARD_PRELUDE}fn pick(t: (P?, i64)) -> i64:\n    val (a, b) = t\n    if a.?:\n        return a.kind\n    b\n");
     assert_eq!(local_shape(&destructured, "pick", "a"), "P", "tuple-destructured optional");
+}
+
+#[test]
+fn is_nil_rejected_in_dead_branch_and_live_calls_in_hir_and_interp_guard() {
+    let interp_guard_err = |source: &str| -> Option<String> {
+        let ast = simple_parser::Parser::new(source).parse().expect("parse");
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items)
+    };
+    let diag = crate::hir::lower::error::IS_NIL_BUILTIN_DIAGNOSTIC;
+    let dead_cases = [
+        ("optional dead branch", "fn main() -> i64:\n    if false:\n        val x: i64? = nil\n        print x.is_nil()\n    0\n"),
+        ("nil literal dead branch", "fn main() -> i64:\n    if false:\n        print nil.is_nil()\n    0\n"),
+        ("i64 dead branch", "fn main() -> i64:\n    if false:\n        val x: i64 = 0\n        print x.is_nil()\n    0\n"),
+        ("any dead branch", "fn check(x: Any) -> bool:\n    if false:\n        return x.is_nil()\n    false\n"),
+        ("top-level dead branch with main", "if false:\n    val x: i64? = nil\n    print x.is_nil()\n\nfn main() -> i64:\n    0\n"),
+    ];
+    for (label, src) in dead_cases {
+        let interp_err = interp_guard_err(src).unwrap_or_else(|| panic!("{label}: expected interp guard error"));
+        assert!(interp_err.contains(diag), "{label}: interp guard missing diag: {interp_err}");
+        let hir_err = lower_err(src);
+        assert!(hir_err.contains(crate::hir::LOWERING_TYPE_ERROR_TAG), "{label}: HIR missing E1003: {hir_err}");
+        assert!(hir_err.contains(diag), "{label}: HIR missing diag: {hir_err}");
+    }
+    for (label, src) in [
+        ("untyped dead branch", "fn check(x) -> bool:\n    if false:\n        return x.is_nil()\n    false\n"),
+        ("top-level dead branch without main", "if false:\n    val x: i64? = nil\n    print x.is_nil()\n"),
+    ] {
+        let interp_err = interp_guard_err(src).unwrap_or_else(|| panic!("{label}: expected interp guard error"));
+        assert!(interp_err.contains(diag), "{label}: missing diag: {interp_err}");
+    }
+
+    let live_cases = [
+        ("i64", "fn check(x: i64) -> bool:\n    x.is_nil()\n"),
+        ("text", "fn check(x: text) -> bool:\n    x.is_nil()\n"),
+        ("array", "fn check(x: [i64]) -> bool:\n    x.is_nil()\n"),
+        ("optional", "fn check(x: i64?) -> bool:\n    x.is_nil()\n"),
+        ("struct without is_nil", "struct Pt:\n    x: i64\nfn check(p: Pt) -> bool:\n    p.is_nil()\n"),
+    ];
+    for (label, src) in live_cases {
+        let interp_err = interp_guard_err(src).unwrap_or_else(|| panic!("{label}: expected interp guard error"));
+        assert!(interp_err.contains(diag), "{label}: interp guard missing diag: {interp_err}");
+        let hir_err = lower_err(src);
+        assert!(hir_err.contains(crate::hir::LOWERING_TYPE_ERROR_TAG), "{label}: HIR missing E1003: {hir_err}");
+        assert!(hir_err.contains(diag), "{label}: HIR missing diag: {hir_err}");
+    }
+}
+
+#[test]
+fn user_defined_is_nil_method_is_preserved_in_hir_and_interp_guard() {
+    let interp_guard_err = |source: &str| -> Option<String> {
+        let ast = simple_parser::Parser::new(source).parse().expect("parse");
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items)
+    };
+    let src = "\
+struct MyBox:
+    v: i64
+    fn is_nil() -> bool:
+        self.v == 0
+
+fn check(b: MyBox) -> bool:
+    b.is_nil()
+";
+    assert_eq!(interp_guard_err(src), None, "interp guard must allow user struct fn is_nil()");
+    super::parse_and_lower(src).expect("HIR lowering must allow user struct fn is_nil()");
+}
+
+#[test]
+fn user_defined_is_nil_does_not_suppress_rejection_on_optional_or_primitive() {
+    let interp_guard_err = |source: &str| -> Option<String> {
+        let ast = simple_parser::Parser::new(source).parse().expect("parse");
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items)
+    };
+    let diag = crate::hir::lower::error::IS_NIL_BUILTIN_DIAGNOSTIC;
+    let src = "\
+struct MyBox:
+    v: i64
+    fn is_nil() -> bool:
+        self.v == 0
+
+fn check(b: MyBox, x: i64?) -> bool:
+    if false:
+        return x.is_nil()
+    b.is_nil()
+";
+    let interp_err = interp_guard_err(src).expect("optional x.is_nil() must still be rejected");
+    assert!(interp_err.contains(diag), "interp guard missing diag: {interp_err}");
+    let hir_err = lower_err(src);
+    assert!(hir_err.contains(diag), "HIR missing diag: {hir_err}");
+}
+
+#[test]
+fn hir_rejects_unguarded_option_into_plain_scalar_and_element_slots() {
+    let cases = [
+        (
+            "plain i64 binding",
+            "fn f(o: i64?) -> i64:\n    val n: i64 = o\n    n\n",
+        ),
+        (
+            "plain i64 assignment",
+            "fn f(o: i64?) -> i64:\n    var n: i64 = 0\n    n = o\n    n\n",
+        ),
+        (
+            "plain struct field literal",
+            "struct P:\n    x: i64\nfn f(o: i64?) -> i64:\n    P(x: o).x\n",
+        ),
+        (
+            "plain array literal element",
+            "fn f(o: i64?) -> i64:\n    val xs: [i64] = [o]\n    xs[0]\n",
+        ),
+        (
+            "plain array push element",
+            "fn f(o: i64?):\n    var xs: [i64] = []\n    xs.push(o)\n",
+        ),
+        (
+            "plain array index store",
+            "fn f(o: text?):\n    var xs: [text] = [\"a\"]\n    xs[0] = o\n",
+        ),
+        (
+            "plain method argument",
+            "struct Sink:\n    base: i64\n    fn take(x: i64) -> i64:\n        self.base + x\nfn f(s: Sink, o: i64?) -> i64:\n    s.take(o)\n",
+        ),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains("E-OPTION-UNGUARDED-ASSIGN") && msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG),
+            "{label}: expected E1003 E-OPTION-UNGUARDED-ASSIGN, got: {msg}"
+        );
+    }
+
+    let guarded = "\
+fn f(o: i64?, t: text?) -> i64:
+    if o.?:
+        val n: i64 = o
+        var xs: [i64] = []
+        xs.push(o)
+        if t != nil:
+            val s: text = t
+            return n + s.len()
+        return n
+    0
+";
+    parse_and_lower(guarded).expect("presence-guarded scalar optional slots must lower cleanly");
+}
+
+#[test]
+fn match_literal_kind_refuses_mismatches_and_accepts_valid_arms_in_hir_and_interp() {
+    let bad_cases = [
+        ("char over i64", "fn f(x: i64) -> i64:\n    match x:\n        case 'a': 1\n        case _: 0\n"),
+        ("char over i64?", "fn f(x: i64?) -> i64:\n    match x:\n        case 'a': 1\n        case _: 0\n"),
+        ("float over i64?", "fn f(x: i64?) -> i64:\n    match x:\n        case 2.5: 1\n        case _: 0\n"),
+        ("bool over i64?", "fn f(x: i64?) -> i64:\n    match x:\n        case true: 1\n        case _: 0\n"),
+        ("int over text", "fn f(s: text) -> i64:\n    match s:\n        case 3: 1\n        case _: 0\n"),
+        ("int over text?", "fn f(s: text?) -> i64:\n    match s:\n        case 3: 1\n        case _: 0\n"),
+        ("int over bool?", "fn f(b: bool?) -> i64:\n    match b:\n        case 1: 1\n        case _: 0\n"),
+        ("int over f64", "fn f(x: f64) -> i64:\n    match x:\n        case 3: 1\n        case _: 0\n"),
+        ("int over f64?", "fn f(x: f64?) -> i64:\n    match x:\n        case 3: 1\n        case _: 0\n"),
+        ("u8 oob 300", "fn f(x: u8) -> i64:\n    match x:\n        case 300: 1\n        case _: 0\n"),
+        ("u8? oob 300", "fn f(x: u8?) -> i64:\n    match x:\n        case 300: 1\n        case _: 0\n"),
+        ("u8? oob -1", "fn f(x: u8?) -> i64:\n    match x:\n        case -1: 1\n        case _: 0\n"),
+        ("or-pattern mismatch", "fn f(x: i64) -> i64:\n    match x:\n        case 1 | 'a': 1\n        case _: 0\n"),
+        ("range mismatch", "fn f(x: i64) -> i64:\n    match x:\n        case 'a'..'z': 1\n        case _: 0\n"),
+        ("union mismatch", "fn f(u: i64 | text) -> i64:\n    match u:\n        case true: 1\n        case _: 0\n"),
+    ];
+    for (label, src) in bad_cases {
+        let hir_msg = lower_err(src);
+        assert!(
+            hir_msg.contains("E-MATCH-LITERAL-KIND"),
+            "HIR {label}: expected E-MATCH-LITERAL-KIND, got: {hir_msg}"
+        );
+        let ast = simple_parser::Parser::new(src).parse().expect("parse");
+        let interp_msg = crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items)
+            .unwrap_or_else(|| panic!("interp {label}: expected E-MATCH-LITERAL-KIND"));
+        assert!(
+            interp_msg.contains("E-MATCH-LITERAL-KIND"),
+            "interp {label}: expected E-MATCH-LITERAL-KIND, got: {interp_msg}"
+        );
+    }
+
+    let valid = "\
+fn f_i64(x: i64?) -> i64:
+    match x:
+        case 3: 1
+        case -5: 2
+        case nil: 3
+        case _: 0
+fn f_u8(x: u8?) -> i64:
+    match x:
+        case 0: 1
+        case 255: 2
+        case _: 0
+fn f_f64(x: f64?) -> i64:
+    match x:
+        case 3.0: 1
+        case -1.5: 2
+        case _: 0
+fn f_bool(b: bool?) -> i64:
+    match b:
+        case true: 1
+        case false: 2
+        case _: 0
+fn f_text(s: text?) -> i64:
+    match s:
+        case \"ok\": 1
+        case 'a': 2
+        case _: 0
+fn f_char(c: char) -> i64:
+    match c:
+        case 'a': 1
+        case _: 0
+fn f_any(a: any) -> i64:
+    match a:
+        case 1: 1
+        case 'a': 2
+        case _: 0
+";
+    parse_and_lower(valid).expect("valid match literals must lower cleanly");
+    let ast = simple_parser::Parser::new(valid).parse().expect("parse valid");
+    assert_eq!(
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items),
+        None,
+        "valid match literals must pass interpreter guard cleanly"
+    );
+}
+
+#[test]
+fn result_ok_err_patterns_accept_result_and_custom_enums_but_reject_non_result_scrutinees() {
+    use crate::hir::lower::option_pattern_shape_diag::{
+        never_option_pattern_type_name, never_option_type_name, never_result_pattern_type_name,
+        report_if_never_option_with_owner, DiagLocation,
+    };
+    use crate::hir::types::HirType;
+    use std::collections::HashMap;
+
+    let result_ty = HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![],
+        generic_params: vec![],
+        is_generic_template: false,
+        type_bindings: HashMap::new(),
+    };
+    let option_ty = HirType::Enum {
+        name: "Option".to_string(),
+        variants: vec![],
+        generic_params: vec![],
+        is_generic_template: false,
+        type_bindings: HashMap::new(),
+    };
+    // `Result` is still never an `Option`, so `Some`/`None` on `Result` reports `"Result"`.
+    assert_eq!(never_option_type_name(&result_ty).as_deref(), Some("Result"));
+    assert_eq!(
+        never_option_pattern_type_name(None, "Some", &result_ty).as_deref(),
+        Some("Result")
+    );
+    // Parity fix (#339): `Result` MUST NOT report `"Result"` for `Ok`/`Err`!
+    assert_eq!(never_result_pattern_type_name(None, "Ok", &result_ty), None);
+    assert_eq!(never_result_pattern_type_name(Some("Result"), "Err", &result_ty), None);
+    assert!(
+        report_if_never_option_with_owner(
+            None,
+            "Ok",
+            Some(&result_ty),
+            "statement form",
+            DiagLocation {
+                file: None,
+                function: Some("probe"),
+                line: Some(1),
+                column: Some(1),
+            },
+        )
+        .is_ok(),
+        "genuine Result<T, E> match on Ok(_) must never emit SPL-PAT-001"
+    );
+    // Conversely, `Option` is never a `Result` for `Ok`/`Err`.
+    assert_eq!(
+        never_result_pattern_type_name(None, "Ok", &option_ty).as_deref(),
+        Some("Option")
+    );
+
+    let valid_cases = [
+        // Statement and expression `match`, `if val`, and `Result.Ok` / `Result.Err` on genuine `Result<T, E>`.
+        "fn f(r: Result<i64, text>) -> i64:\n    match r:\n        case Ok(v): v\n        case Err(_): 0\n",
+        "fn f(r: Result<i64, text>) -> i64:\n    val out = match r:\n        case Result.Ok(v): v\n        case Result.Err(_): -1\n    out\n",
+        "fn f(r: Result<i64, text>) -> i64:\n    if val Ok(v) = r:\n        return v\n    0\n",
+        "fn f(flag: bool) -> i64:\n    val r = if flag: Ok(7) else: Err(\"bad\")\n    match r:\n        case Ok(v): v\n        case Err(_): 0\n",
+        // User enum declaring its own `Ok`/`Err` variants remains valid when unqualified.
+        "enum MyRes:\n    Ok(i64)\n    Err(text)\nfn main() -> i64:\n    val r = MyRes.Ok(9)\n    match r:\n        case Ok(v): v\n        case Err(_): 0\n",
+        // Dynamic `Any` and generic type parameter scrutinees stay silent.
+        "fn dyn_res(x: Any) -> i64:\n    match x:\n        case Ok(_): 1\n        case _: 0\n",
+        "fn gen_res<T>(x: T) -> i64:\n    match x:\n        case Ok(_): 1\n        case _: 0\n",
+    ];
+    for src in valid_cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("expected valid Result/custom Ok-Err HIR pass, got `{e}` for:\n{src}"));
+        let ast = Parser::new(src).parse().expect("parse valid Result case");
+        assert_eq!(
+            crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items),
+            None,
+            "expected valid Result/custom Ok-Err interp guard pass for:\n{src}"
+        );
+    }
+
+    let invalid_cases = [
+        "fn main() -> i64:\n    val x: i64 = 6\n    match x:\n        case Ok(v): v\n        case _: 0\n",
+        "fn main() -> i64:\n    val x: i64 = 6\n    val y = match x:\n        case Err(_): 1\n        case _: 0\n    y\n",
+        "fn main() -> i64:\n    val o: i64? = Some(3)\n    match o:\n        case Ok(v): v\n        case _: 0\n",
+        "fn main() -> i64:\n    val o: Option<i64> = Some(3)\n    match o:\n        case Err(_): 1\n        case _: 0\n",
+        "struct Pt:\n    x: i64\nfn main() -> i64:\n    val p = Pt(x: 1)\n    match p:\n        case Ok(_): 1\n        case _: 0\n",
+        "enum Color:\n    Red\n    Blue\nfn main() -> i64:\n    val c = Color.Red\n    match c:\n        case Ok(_): 1\n        case _: 0\n",
+        "enum Color:\n    Red\n    Blue\nfn main() -> i64:\n    val c = Color.Red\n    match c:\n        case Result.Err(_): 1\n        case _: 0\n",
+        "fn main() -> i64:\n    val xs = [1, 2]\n    match xs:\n        case Ok(v): 1\n        case _: 0\n",
+        "fn main() -> i64:\n    val pair = (1, 2)\n    match pair:\n        case Err(_): 1\n        case _: 0\n",
+        "fn main() -> i64:\n    val x: i64 = 6\n    if val Ok(j) = x:\n        return j\n    0\n",
+    ];
+    for src in invalid_cases {
+        let hir_msg = lower_err(src);
+        assert!(
+            hir_msg.contains("SPL-PAT-001"),
+            "expected HIR SPL-PAT-001 for non-Result/explicit-owner mismatch, got `{hir_msg}` for:\n{src}"
+        );
+        let eval_msg = eval_err(src);
+        assert!(
+            eval_msg.contains("SPL-PAT-001"),
+            "expected interpreter SPL-PAT-001 for non-Result/explicit-owner mismatch, got `{eval_msg}` for:\n{src}"
+        );
+    }
+}
+
+#[test]
+fn unwrapped_optional_result_via_if_val_narrows_to_result_in_hir_and_interp_guard() {
+    // Regression for PR #22433 review item 2: functions and methods returning
+    // `Result<T, E>?` (or `Option<Result<T, E>>`) narrowed via `if val`, `elif val`,
+    // `while val`, or expression-position `if val` (matching `interpreter_binop.spl`
+    // and `run_commands.spl`) must bind the unwrapped `Result<T, E>` in BOTH HIR
+    // lowering and `interp_ast_guard`, while direct un-unwrapped `Ok`/`Err` matches
+    // on `Result<T, E>?` remain rejected with `SPL-PAT-001` (`found Option`).
+
+    // 1. Free-function `Result<T, E>?` shape (`src/app/io/_CliCommands/run_commands.spl:201`).
+    let free_fn_if_val = "\
+fn interpreter_run_abi(name: text) -> Result<i64, text>?:
+    if name == \"ok\":
+        return Some(Ok(42))
+    if name == \"err\":
+        return Some(Err(\"boom\"))
+    None
+
+fn bdd_total(name: text) -> i64:
+    if val res = interpreter_run_abi(name):
+        match res:
+            case Ok(v): return v
+            case Err(_): return -1
+    0
+
+fn main() -> i64:
+    bdd_total(\"ok\") * 10 + bdd_total(\"err\") + bdd_total(\"absent\")
+";
+    parse_and_lower(free_fn_if_val).expect("free-fn Result<T, E>? narrowed via if-val must lower in HIR");
+    assert_eq!(
+        eval_source(free_fn_if_val).expect("free-fn Result<T, E>? narrowed via if-val must pass interp guard & eval"),
+        419
+    );
+
+    // 2. Method-on-self `Result<T, E>?` shape (`src/compiler/70.backend/backend/interpreter_binop.spl:172`).
+    let method_self_if_val = "\
+struct BinopEval:
+    bias: i64
+
+impl BinopEval:
+    fn call_method_by_key(key: text) -> Result<bool, text>?:
+        if key == \"eq_true\":
+            return Some(Ok(true))
+        if key == \"eq_false\":
+            return Some(Ok(false))
+        if key == \"eq_err\":
+            return Some(Err(\"bad\"))
+        None
+
+    fn eval_not_eq(key: text) -> Result<bool, text>?:
+        if val eq_res = self.call_method_by_key(key):
+            match eq_res:
+                case Ok(eq_b): return Some(Ok(not eq_b))
+                case Err(err): return Some(Err(err))
+        None
+
+fn score(r: Result<bool, text>?) -> i64:
+    if val inner = r:
+        match inner:
+            case Ok(b):
+                if b:
+                    return 100
+                return 10
+            case Err(_): return 1
+    0
+
+fn main() -> i64:
+    val ev = BinopEval(bias: 0)
+    score(ev.eval_not_eq(\"eq_true\")) + score(ev.eval_not_eq(\"eq_false\")) + score(ev.eval_not_eq(\"eq_err\")) + score(ev.eval_not_eq(\"missing\"))
+";
+    parse_and_lower(method_self_if_val).expect("impl self method Result<T, E>? narrowed via if-val must lower in HIR");
+    assert_eq!(
+        eval_source(method_self_if_val).expect("impl self method Result<T, E>? narrowed via if-val must eval"),
+        10 + 100 + 1
+    );
+
+    // 3. Explicit `Some(res)`, `elif val`, `while val`, expression `if val`, `.?` ExistsCheck, and `Option<Result<..>>`.
+    let additional_narrowing_forms = "\
+fn step_res(step: i64) -> Option<Result<i64, text>>:
+    if step == 1:
+        return Some(Ok(5))
+    if step == 2:
+        return Some(Err(\"e\"))
+    None
+
+fn probe(a: i64, b: i64) -> i64:
+    var acc = 0
+    if val Some(r1) = step_res(a):
+        match r1:
+            case Ok(v): acc = acc + v
+            case Err(_): acc = acc + 1
+    elif val r2 = step_res(b):
+        match r2:
+            case Ok(v): acc = acc + v * 10
+            case Err(_): acc = acc + 20
+    var cursor = 1
+    while val rw = step_res(cursor):
+        match rw:
+            case Ok(v): acc = acc + v * 100
+            case Err(_): acc = acc + 300
+        cursor = cursor + 1
+    val expr_part = if val rx = step_res(1).?:
+        match rx:
+            case Ok(v): v * 1000
+            case Err(_): 0
+    else:
+        0
+    acc + expr_part
+
+fn main() -> i64:
+    probe(0, 2)
+";
+    parse_and_lower(additional_narrowing_forms).expect("additional Result<T, E>? narrowing forms must lower in HIR");
+    assert_eq!(
+        eval_source(additional_narrowing_forms).expect("additional Result<T, E>? narrowing forms must eval"),
+        20 + 500 + 300 + 5000
+    );
+
+    // 4. Negative controls: matching `Ok`/`Err` directly on `Result<T, E>?` WITHOUT `if val`
+    //    must still be rejected with `SPL-PAT-001` (`found Option`) in BOTH HIR and interp_ast_guard!
+    for bad in [
+        "fn get_res() -> Result<i64, text>?:\n    Some(Ok(1))\nfn main() -> i64:\n    val r = get_res()\n    match r:\n        case Ok(v): v\n        case _: 0\n",
+        "struct S:\n    x: i64\nimpl S:\n    fn m() -> Result<i64, text>?:\n        Some(Ok(1))\n    fn bad() -> i64:\n        match self.m():\n            case Ok(v): v\n            case _: 0\nfn main() -> i64:\n    S(x: 0).bad()\n",
+    ] {
+        let hir_msg = lower_err(bad);
+        assert!(
+            hir_msg.contains("SPL-PAT-001") && hir_msg.contains("found Option"),
+            "expected HIR SPL-PAT-001 `found Option` for un-unwrapped Result<T, E>?, got `{hir_msg}` for:\n{bad}"
+        );
+        let eval_msg = eval_err(bad);
+        assert!(
+            eval_msg.contains("SPL-PAT-001") && eval_msg.contains("found Option"),
+            "expected interp SPL-PAT-001 `found Option` for un-unwrapped Result<T, E>?, got `{eval_msg}` for:\n{bad}"
+        );
+    }
+}
+
+#[test]
+fn builtin_generic_impl_self_resolves_result_and_option_in_hir_and_interp_guard() {
+    // Regression uncovered by running the full 1,796-module Stage-2 compiler build
+    // (`src/lib/nogc_sync_mut/src/hash.spl:151`): `impl<T, E> Hash for Result<T, E>`
+    // previously left `current_class_type = None` because parameterized builtins are
+    // not pre-registered under bare `"Result"` in `TypeRegistry::name_to_id`, causing
+    // implicit `self` to fall back to `TypeId::VOID` (`()`) and trip default-on
+    // `SPL-PAT-001` (`pattern 'Ok(_)' expects Result<T, E>, found ()`).
+    let valid_builtin_impls = "\
+pub trait MyHash:
+    fn my_hash() -> i64
+
+impl MyHash for i64:
+    fn my_hash() -> i64:
+        self
+
+impl MyHash for text:
+    fn my_hash() -> i64:
+        1
+
+impl<T, E> MyHash for Result<T, E> where T: MyHash, E: MyHash:
+    fn my_hash() -> i64:
+        match self:
+            case Ok(value):
+                value.my_hash() * 3
+            case Err(error):
+                error.my_hash() * 5 + 1
+
+impl<T> MyHash for Option<T> where T: MyHash:
+    fn my_hash() -> i64:
+        match self:
+            case Some(value):
+                value.my_hash() * 7
+            case None:
+                0
+
+fn hash_array<T>(arr: [T]) -> i64 where T: MyHash:
+    var h = 0
+    for elem in arr:
+        h = h + elem.my_hash()
+    h
+
+impl<T> MyHash for [T] where T: MyHash:
+    fn my_hash() -> i64:
+        hash_array(self)
+
+fn main() -> i64:
+    0
+";
+    parse_and_lower(valid_builtin_impls).expect("builtin Result/Option/[T] trait impls must lower in HIR");
+    let ast = Parser::new(valid_builtin_impls)
+        .parse()
+        .expect("parse builtin Result/Option/[T] trait impls");
+    assert_eq!(
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items),
+        None,
+        "builtin Result/Option/[T] trait impls must pass interp_ast_guard"
+    );
+
+    // Cross-family mismatches on `self` inside builtin `impl` blocks must reject with
+    // the true receiver shape (`Option`, `Result`, `[T]`/`Array`) instead of `()`.
+    let wrong_impl_cases = [
+        (
+            "pub trait Bad:\n    fn bad() -> i64\nimpl<T> Bad for Option<T>:\n    fn bad() -> i64:\n        match self:\n            case Ok(_): 1\n            case _: 0\nfn main() -> i64:\n    0\n",
+            "found Option",
+            "found Option",
+        ),
+        (
+            "pub trait Bad:\n    fn bad() -> i64\nimpl<T, E> Bad for Result<T, E>:\n    fn bad() -> i64:\n        match self:\n            case Some(_): 1\n            case _: 0\nfn main() -> i64:\n    0\n",
+            "found Result",
+            "found Result",
+        ),
+        (
+            "pub trait Bad:\n    fn bad() -> i64\nimpl<T> Bad for [T]:\n    fn bad() -> i64:\n        match self:\n            case Ok(_): 1\n            case _: 0\nfn main() -> i64:\n    0\n",
+            "found [T]",
+            "found Array",
+        ),
+    ];
+    for (bad, expected_hir, expected_interp) in wrong_impl_cases {
+        let hir_msg = lower_err(bad);
+        assert!(
+            hir_msg.contains("SPL-PAT-001") && hir_msg.contains(expected_hir),
+            "expected HIR SPL-PAT-001 `{expected_hir}`, got `{hir_msg}` for:\n{bad}"
+        );
+        let eval_msg = eval_err(bad);
+        assert!(
+            eval_msg.contains("SPL-PAT-001") && eval_msg.contains(expected_interp),
+            "expected interp SPL-PAT-001 `{expected_interp}`, got `{eval_msg}` for:\n{bad}"
+        );
+    }
+}
+
+#[test]
+fn generic_type_static_call_returning_result_is_not_typed_as_struct() {
+    // Regression for PR #22433 HOLD item 1 (`sosix/fs.spl:90` and
+    // `file_fiber_tldr_bridge_v1.spl:74`): `Ring<i64, text>.create(4)` where
+    // `static fn create(..) -> Result<Ring<A, B>, text>` must preserve its
+    // `Result` return type instead of clobbering `res.ty` with `struct Ring`.
+    let src = "\
+class Ring<A, B>:
+    cap: i64
+    static fn create(n: i64) -> Result<Ring<A, B>, text>:
+        if n <= 0:
+            return Err(\"bad\")
+        Ok(Ring<A, B>(cap: n))
+
+fn probe(n: i64) -> i64:
+    match Ring<i64, text>.create(n):
+        case Ok(x): x.cap
+        case Err(_): -1
+
+fn main() -> i64:
+    probe(4) * 10 + probe(0)
+";
+    parse_and_lower(src).expect("Ring<i64, text>.create(n) returning Result must lower in HIR");
+    assert_eq!(
+        eval_source(src).expect("Ring<i64, text>.create(n) returning Result must pass interp guard & eval"),
+        39
+    );
+
+    // Matching `Some(_)` on `Ring<i64, text>.create(4)` (which returns `Result`)
+    // must report `found Result`, never `found struct Ring`.
+    let wrong_family = "\
+class Ring<A, B>:
+    cap: i64
+    static fn create(n: i64) -> Result<Ring<A, B>, text>:
+        Ok(Ring<A, B>(cap: n))
+
+fn main() -> i64:
+    match Ring<i64, text>.create(4):
+        case Some(x): x.cap
+        case _: 0
+";
+    let hir_msg = lower_err(wrong_family);
+    assert!(
+        hir_msg.contains("SPL-PAT-001") && hir_msg.contains("found Result"),
+        "expected `found Result` on `Some` match over Ring<..>.create(..), got `{hir_msg}`"
+    );
+    let eval_msg = eval_err(wrong_family);
+    assert!(
+        eval_msg.contains("SPL-PAT-001") && eval_msg.contains("found Result"),
+        "expected interp `found Result` on `Some` match over Ring<..>.create(..), got `{eval_msg}`"
+    );
+}
+
+#[test]
+fn coalesce_optional_result_with_result_unwraps_to_result() {
+    // Regression for PR #22433 HOLD item 2: `match opt() ?? conv()` where
+    // `opt() -> Result<i64, text>?` (or `Option<Result<i64, text>>`) and
+    // `conv() -> Result<i64, text>` coalesces to `Result<i64, text>`, not `Option`.
+    let src = "\
+fn opt_res(kind: i64) -> Result<i64, text>?:
+    if kind == 1:
+        return Some(Ok(40))
+    if kind == 2:
+        return Some(Err(\"e1\"))
+    None
+
+fn conv_res(v: i64) -> Result<i64, text>:
+    if v > 0:
+        return Ok(v)
+    Err(\"e2\")
+
+fn run_case(kind: i64, fallback: i64) -> i64:
+    match opt_res(kind) ?? conv_res(fallback):
+        case Ok(x): x
+        case Err(_): -1
+
+fn main() -> i64:
+    run_case(1, 7) + run_case(2, 7) + run_case(0, 7) + run_case(0, 0)
+";
+    parse_and_lower(src).expect("`opt() ?? conv()` coalescing Result<T, E>? with Result<T, E> must lower in HIR");
+    assert_eq!(
+        eval_source(src).expect("`opt() ?? conv()` coalescing Result<T, E>? with Result<T, E> must eval"),
+        40 - 1 + 7 - 1
+    );
+
+    // Coalescing TWO optional Results (`opt1() ?? opt2()`) remains `Option` and still rejects `Ok(_)`.
+    let still_optional = "\
+fn opt_res(kind: i64) -> Result<i64, text>?:
+    if kind == 1:
+        return Some(Ok(40))
+    None
+
+fn main() -> i64:
+    match opt_res(0) ?? opt_res(1):
+        case Ok(x): x
+        case _: 0
+";
+    let hir_msg = lower_err(still_optional);
+    assert!(
+        hir_msg.contains("SPL-PAT-001") && hir_msg.contains("found Option"),
+        "expected `opt1() ?? opt2()` to stay Option and reject `Ok(_)`, got `{hir_msg}`"
+    );
+    let eval_msg = eval_err(still_optional);
+    assert!(
+        eval_msg.contains("SPL-PAT-001") && eval_msg.contains("found Option"),
+        "expected interp `opt1() ?? opt2()` to stay Option and reject `Ok(_)`, got `{eval_msg}`"
+    );
+}
+
+#[test]
+fn raw_and_borrow_pointer_to_result_accepted_in_ok_err_match() {
+    // Regression for PR #22433 HOLD item 3: `r: *Result<i64, text>` lowers to
+    // `HirType::Pointer { kind: PointerKind::Shared, .. }` without `optional_type_ids`,
+    // and must unwrap like `&Result<i64, text>` rather than being misclassified as `T?` (`Option`).
+    let src = "\
+fn inspect_raw_ptr(r: *Result<i64, text>) -> i64:
+    match r:
+        case Ok(v): v
+        case Err(_): -1
+
+fn inspect_borrow(r: &Result<i64, text>) -> i64:
+    match r:
+        case Ok(v): v
+        case Err(_): -1
+
+fn main() -> i64:
+    0
+";
+    parse_and_lower(src).expect("`*Result<i64, text>` and `&Result<i64, text>` must be accepted on Ok/Err arms");
+    let ast = Parser::new(src).parse().expect("parse pointer-to-Result source");
+    assert_eq!(
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items),
+        None,
+        "interp_ast_guard must accept `*Result<i64, text>` and `&Result<i64, text>` on Ok/Err arms"
+    );
+}
+
+#[test]
+fn fn_typed_parameter_and_local_shadowing_global_fn_do_not_use_global_return_type() {
+    // Regression for PR #22433 HOLD item 4: a function-typed parameter or local
+    // callable bearing the same name as a global `fn compute() -> i64` shadows the
+    // global function in both HIR and `interp_ast_guard`.
+    let src = "\
+fn compute() -> i64:
+    99
+
+fn run_param(compute: fn() -> Result<i64, text>) -> i64:
+    match compute():
+        case Ok(v): v
+        case Err(_): -1
+
+fn run_local() -> i64:
+    val compute = \\: Ok(25)
+    match compute():
+        case Ok(v): v
+        case Err(_): -1
+
+fn mk_ok() -> Result<i64, text>:
+    Ok(17)
+
+fn main() -> i64:
+    run_param(mk_ok) + run_local() + compute()
+";
+    parse_and_lower(src).expect("fn-typed param and lambda local shadowing global `compute() -> i64` must lower in HIR");
+    assert_eq!(
+        eval_source(src).expect("fn-typed param and lambda local shadowing global `compute() -> i64` must eval"),
+        17 + 25 + 99
+    );
 }

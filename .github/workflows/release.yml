@@ -81,36 +81,51 @@ jobs:
     if: needs.check-version.outputs.changed == 'true'
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         include:
           # Linux platforms (Stable: linux-x86_64, linux-aarch64)
           - os: ubuntu-latest
             platform: linux-x86_64
+            selfhost_threads: 1
+            mem_reserve_bytes: 1073741824
           # Native arm64 runner: builds the phase-1 compiler on the target
           # instead of a cross seed that cannot satisfy release.
           - os: ubuntu-24.04-arm
             platform: linux-aarch64
+            selfhost_threads: 1
+            mem_reserve_bytes: 1073741824
 
           # macOS platforms (Stable: darwin-arm64; Experimental: darwin-x86_64)
           - os: macos-latest
             platform: darwin-arm64
+            selfhost_threads: 1
+            mem_reserve_bytes: 536870912
           - os: macos-15-intel  # Intel Mac (until Aug 2027)
             platform: darwin-x86_64
             experimental: true
+            selfhost_threads: 1
+            mem_reserve_bytes: 536870912
 
           # FreeBSD (Experimental)
           - os: ubuntu-latest
             platform: freebsd-x86
             cross_compile: true
             experimental: true
+            selfhost_threads: 1
+            mem_reserve_bytes: 1073741824
 
           # Windows platforms (Stable: windows-x86_64; Experimental: windows-aarch64)
           - os: windows-latest
             platform: windows-x86_64
+            selfhost_threads: 1
+            mem_reserve_bytes: 1073741824
           - os: windows-latest
             platform: windows-aarch64
             cross_compile: true
             experimental: true
+            selfhost_threads: 1
+            mem_reserve_bytes: 1073741824
 
     runs-on: ${{ matrix.os }}
     # Whole-platform CI tier policy (config/ci_platform_tiers.sdn):
@@ -124,6 +139,7 @@ jobs:
       LLVM_VERSION: 23.1.1
       LLVM_ARCHIVE_SHA256: c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
       LLVM_ROOT: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+      SIMPLE_BUILD_MEMORY_RESERVE_BYTES: ${{ matrix.mem_reserve_bytes }}
 
     steps:
       - name: Checkout code
@@ -173,6 +189,9 @@ jobs:
       - name: Setup Rust toolchain (macOS/Windows/Linux arm64)
         if: runner.os == 'macOS' || runner.os == 'Windows' || matrix.platform == 'linux-aarch64'
         uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          targets: ${{ matrix.platform == 'windows-aarch64' && 'aarch64-pc-windows-msvc' || '' }}
 
       - name: Cache Rust build artifacts (macOS/Windows)
         if: runner.os == 'macOS' || runner.os == 'Windows'
@@ -379,6 +398,53 @@ jobs:
           fi
           command -v llvm-ar
 
+      # Pure-Simple self-host builds peak above 16 GiB RAM on hosted Linux
+      # runners (v1.0.1 linux-aarch64 run 52232472158 / job 161586094425
+      # lost runner communication without swap). Mirror phase-ladder-rung.yml.
+      - name: Swap for pure-Simple builds (linux)
+        if: runner.os == 'Linux' && (matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64')
+        shell: bash
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/release.swap /release.swap
+          df -h / /mnt 2>/dev/null || df -h /
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          mnt_avail_bytes=0
+          mnt_target=""
+          if [ -d /mnt ]; then
+            mnt_avail_bytes=$(df -B1 --output=avail /mnt | tail -1 | tr -dc 0-9)
+            mnt_target=$(df --output=target /mnt 2>/dev/null | tail -1 | tr -d '[:space:]')
+          fi
+          swap_dir=/mnt
+          avail_bytes=${mnt_avail_bytes:-0}
+          if [ "${mnt_avail_bytes:-0}" -lt "${root_avail_bytes:-0}" ] || [ "$mnt_target" = "/" ]; then
+            swap_dir=/
+            avail_bytes=${root_avail_bytes:-0}
+          fi
+          swap_file="${swap_dir%/}/release.swap"
+          avail=$((avail_bytes / 1073741824))
+          if [ $((avail - 32)) -ge 24 ]; then
+            reserve=32
+            size=$((avail - 32))
+            [ "$size" -gt 64 ] && size=64
+          elif [ $((avail - 20)) -ge 24 ]; then
+            size=24
+            reserve=$((avail - size))
+          elif [ $((avail - 20)) -ge 16 ]; then
+            reserve=20
+            size=$((avail - 20))
+          else
+            echo "BLOCKED: ${avail} GiB free on ${swap_dir} cannot provide >=16 GiB swap while keeping 20 GiB free" >&2
+            exit 1
+          fi
+          printf 'release swap: swap_dir=%s swap_file=%s available_floor_gib=%s swap_gib=%s reserve_gib=%s\n' \
+            "$swap_dir" "$swap_file" "$avail" "$size" "$reserve"
+          sudo fallocate -l "${size}G" "$swap_file"
+          sudo chmod 600 "$swap_file"
+          sudo mkswap "$swap_file"
+          sudo swapon "$swap_file"
+          free -g
+
       - name: Build next phase with configured previous compiler (config/bootstrap.sdn)
         id: prevc_linux
         if: runner.os == 'Linux' && (matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64')
@@ -386,7 +452,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh scripts/bootstrap/build-next-phase-ci.shs "${{ matrix.platform }}" 4
+        run: sh scripts/bootstrap/build-next-phase-ci.shs "${{ matrix.platform }}" "${{ matrix.selfhost_threads }}"
 
       - name: Build native Linux x86_64/arm64 binary via bootstrap-only Rust seed
         if: runner.os == 'Linux' && (matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64') && steps.prevc_linux.outputs.built != 'true'
@@ -442,7 +508,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          brew install llvm
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
           LLVM_PREFIX="$(brew --prefix llvm)"
           echo "LLVM installed at: ${LLVM_PREFIX}"
           echo "DYLD_LIBRARY_PATH=${LLVM_PREFIX}/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> $GITHUB_ENV
@@ -456,7 +522,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh scripts/bootstrap/build-next-phase-ci.shs "${{ matrix.platform }}" 4
+        run: sh scripts/bootstrap/build-next-phase-ci.shs "${{ matrix.platform }}" "${{ matrix.selfhost_threads }}"
 
       - name: Build native macOS binary via bootstrap-only Rust seed
         if: runner.os == 'macOS' && steps.prevc_macos.outputs.built != 'true'
@@ -682,11 +748,16 @@ jobs:
           if [[ "${{ matrix.platform }}" == "windows-aarch64" ]]; then
             CROSS_TARGET="aarch64-pc-windows-msvc"
             TARGET_DIR="${CROSS_TARGET}/bootstrap"
-            rustup target add "$CROSS_TARGET" 2>/dev/null || true
           fi
 
           # 1. Build Rust seed
           cd src/compiler_rust
+          if [ -n "$CROSS_TARGET" ]; then
+            if ! rustup target add --toolchain nightly-2026-09-15 "$CROSS_TARGET"; then
+              echo "ERROR: rustup target add --toolchain nightly-2026-09-15 '$CROSS_TARGET' failed" >&2
+              exit 1
+            fi
+          fi
           echo "Building Rust seed (bootstrap profile; ~10 min without output is normal)"
           if [ -n "$CROSS_TARGET" ]; then
             cargo build --profile bootstrap -p simple-driver --target "$CROSS_TARGET" || true
@@ -935,8 +1006,7 @@ jobs:
           if [[ "$PLATFORM" == windows-* ]]; then
             printf '%s\r\n' '@echo off' 'set "SIMPLE_ASSET_ROOT=%~dp0.."' '"%~dp0simple.exe" %*' > "${PKG_DIR}/bin/simple.bat"
           else
-            printf '%s\n' '#!/bin/sh' 'SCRIPT_DIR=$(dirname -- "$0")' 'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/.."' 'exec "$SCRIPT_DIR/simple-runtime" "$@"' > "${PKG_DIR}/bin/simple"
-            chmod +x "${PKG_DIR}/bin/simple"
+            sh scripts/release/write-package-launcher.shs "${PKG_DIR}/bin/simple" simple-runtime
           fi
           echo "✓ Copied binary: $(basename $BINARY_TO_PACKAGE) → bin/${BIN_NAME}"
           # Bootstrap phase of the packaged compiler (seed-built = 1). A later
@@ -1064,7 +1134,6 @@ jobs:
           fi
 
           sh scripts/check-executable-size-budgets.shs --skip-missing \
-            "${BINARY_TO_PACKAGE:-}" \
             "${PKG_DIR}/bin/simple" \
             "${PKG_DIR}/bin/simple-runtime" \
             "${PKG_DIR}/bin/simple.exe" \
@@ -1078,17 +1147,24 @@ jobs:
           echo "✓ Copying Simple source code"
           cp -r lib "${PKG_DIR}/" 2>/dev/null || true
           cp -r src "${PKG_DIR}/" 2>/dev/null || true
+          # Included by src/runtime/counterpart_abi_runtime.c.
+          mkdir -p "${PKG_DIR}/tools/counterpart/sdk"
+          cp -r tools/counterpart/sdk/c "${PKG_DIR}/tools/counterpart/sdk/c"
           cp -r examples "${PKG_DIR}/" 2>/dev/null || true
           cp README.md "${PKG_DIR}/" 2>/dev/null || true
           cp LICENSE "${PKG_DIR}/" 2>/dev/null || true
           cp THIRD_PARTY_NOTICES.md "${PKG_DIR}/" 2>/dev/null || true
           cp -r assets "${PKG_DIR}/"
+          # Excuses the library's own private imports outside a checkout.
+          mkdir -p "${PKG_DIR}/scripts/check"
+          cp scripts/check/private_import_baseline.txt "${PKG_DIR}/scripts/check/"
 
           # Prune development-only dependency caches and downloaded test runtimes
           # so release artifacts do not redistribute unrelated third-party payloads.
           rm -rf "${PKG_DIR}/src/app/vscode_extension/node_modules"
           rm -rf "${PKG_DIR}/src/app/vscode_extension/.vscode-test"
           rm -rf "${PKG_DIR}/src/compiler_rust/target"
+          sh scripts/release/write-stdlib-inventory.shs "${PKG_DIR}"
 
           bash scripts/check_release_payload.shs --dir "${PKG_DIR}"
 
@@ -1121,6 +1197,14 @@ jobs:
             simple-bootstrap-*.spk
             simple-bootstrap-*.spk.sha256
           retention-days: 90
+
+      - name: Use the package as the install guide says
+        if: matrix.platform == 'linux-x86_64'
+        # Not blocking yet. Remove continue-on-error once one real x86_64
+        # package has passed (row package_launcher_fails_through_symlink_2026-12-23).
+        continue-on-error: true
+        timeout-minutes: 32
+        run: sh scripts/release/test-installed-package.shs --package "$(ls simple-bootstrap-*.spk | head -1)"
 
       - name: Smoke packaged simple and test runner
         if: matrix.platform == 'linux-x86_64' || matrix.platform == 'windows-x86_64'
@@ -1157,7 +1241,7 @@ jobs:
             --no-session-daemon --sequential > runner-smoke.log 2>&1 || rc=$?
           cat runner-smoke.log
           echo "test runner exit=$rc"
-          VERDICT=$(grep "SPEC FILE VERDICT: .*executed=1 " runner-smoke.log || true)
+          VERDICT=$(grep -E "SPEC FILE VERDICT: .*executed=[1-9][0-9]* " runner-smoke.log || true)
           if [ -z "$VERDICT" ]; then
             echo "✗ test runner did not execute the spec" >&2
             exit 1
@@ -1252,15 +1336,34 @@ jobs:
           if [ -x bin/release/simple ]; then
             # Use FPM to build .deb
             mkdir -p staging-deb/usr/local/bin
-            mkdir -p staging-deb/usr/local/lib/simple/lib
+            mkdir -p staging-deb/usr/local/share/simple/bin
+            mkdir -p staging-deb/usr/local/share/simple/src/lib staging-deb/usr/local/share/simple/src/compiler staging-deb/usr/local/share/simple/src/runtime
+            mkdir -p staging-deb/usr/local/share/simple/tools/counterpart/sdk
             mkdir -p staging-deb/usr/local/share/doc/simple-lang
             mkdir -p staging-deb/usr/local/share/simple/assets
 
-            cp bin/release/simple staging-deb/usr/local/lib/simple/simple
-            chmod 755 staging-deb/usr/local/lib/simple/simple
-            printf '%s\n' '#!/bin/sh' 'export SIMPLE_ASSET_ROOT=/usr/local/share/simple' 'exec /usr/local/lib/simple/simple "$@"' > staging-deb/usr/local/bin/simple
+            # Keep the binary under /usr/local/share/simple/bin so
+            # find_runtime_source_dir() walking up from /proc/self/exe finds
+            # /usr/local/share/simple/src/runtime (it does not read SIMPLE_ASSET_ROOT).
+            cp bin/release/simple staging-deb/usr/local/share/simple/bin/simple
+            chmod 755 staging-deb/usr/local/share/simple/bin/simple
+            printf '%s\n' '#!/bin/sh' 'export SIMPLE_ASSET_ROOT=/usr/local/share/simple' 'exec /usr/local/share/simple/bin/simple "$@"' > staging-deb/usr/local/bin/simple
             chmod 755 staging-deb/usr/local/bin/simple
-            cp -r src/lib/. staging-deb/usr/local/lib/simple/lib/ || true
+            # The resolver looks for src/lib below SIMPLE_ASSET_ROOT, and
+            # parts of src/lib (std.spec) import compiler.common.
+            cp -r src/lib/. staging-deb/usr/local/share/simple/src/lib/
+            cp -r src/compiler/00.common staging-deb/usr/local/share/simple/src/compiler/
+            # Last: it lists src/lib and 00.common, and native-build refuses the rest.
+            sh scripts/release/write-stdlib-inventory.shs staging-deb/usr/local/share/simple
+            # native-build compiles src/runtime (excluding tests);
+            # src/runtime/counterpart_abi_runtime.c includes tools/counterpart/sdk/c.
+            cp -RL src/runtime/. staging-deb/usr/local/share/simple/src/runtime/
+            find staging-deb/usr/local/share/simple/src/runtime -type l -exec rm -f {} + 2>/dev/null || true
+            find staging-deb/usr/local/share/simple/src/runtime -type f \( -name '*.o' -o -name '*.obj' -o -name '*.tmp' -o -name '*.bak' -o -name '.DS_Store' \) -exec rm -f {} +
+            rm -rf staging-deb/usr/local/share/simple/src/runtime/test
+            cp -RL tools/counterpart/sdk/c staging-deb/usr/local/share/simple/tools/counterpart/sdk/c
+            mkdir -p staging-deb/usr/local/share/simple/scripts/check
+            cp scripts/check/private_import_baseline.txt staging-deb/usr/local/share/simple/scripts/check/
             cp README.md staging-deb/usr/local/share/doc/simple-lang/ || true
             cp LICENSE staging-deb/usr/local/share/doc/simple-lang/ || true
             cp THIRD_PARTY_NOTICES.md staging-deb/usr/local/share/doc/simple-lang/ || true
@@ -1349,9 +1452,10 @@ jobs:
 
           if [ -f bin/release/windows-x86_64/simple.exe ]; then
             # Prepare Windows staging
-            mkdir -p staging-win/bin staging-win/lib staging-win/doc staging-win/assets
+            mkdir -p staging-win/bin staging-win/lib staging-win/doc staging-win/assets staging-win/scripts/check
             cp bin/release/windows-x86_64/simple.exe staging-win/bin/simple.exe
             cp -r src/lib/. staging-win/lib/ || true
+            cp scripts/check/private_import_baseline.txt staging-win/scripts/check/
             cp README.md staging-win/doc/ || true
             cp LICENSE staging-win/doc/ || true
             cp THIRD_PARTY_NOTICES.md staging-win/doc/ || true
@@ -1396,6 +1500,15 @@ jobs:
           retention-days: 90
           if-no-files-found: warn
 
+      - name: Use the installed Debian package as the install guide says
+        # Not blocking yet, like the same test of the bootstrap package.
+        # Its launcher names /usr/local/share/simple, so it must be installed.
+        continue-on-error: true
+        timeout-minutes: 32
+        run: |
+          sudo dpkg -i build/installers/simple-lang_*.deb
+          sh scripts/release/test-installed-package.shs --package /usr/local
+
   build-full:
     name: Build Full Package
     needs: [check-version, build-bootstrap]
@@ -1425,12 +1538,16 @@ jobs:
             mkdir -p "$PKG_ROOT"
 
             cp -r src "$PKG_ROOT/"
+            mkdir -p "$PKG_ROOT/tools/counterpart/sdk"
+            cp -r tools/counterpart/sdk/c "$PKG_ROOT/tools/counterpart/sdk/c"
             cp -r doc "$PKG_ROOT/"
             cp -r examples "$PKG_ROOT/"
             cp CHANGELOG.md README.md LICENSE THIRD_PARTY_NOTICES.md VERSION "$PKG_ROOT/"
             cp -r config "$PKG_ROOT/" 2>/dev/null || true
             cp -r resources "$PKG_ROOT/" 2>/dev/null || true
             cp -r assets "$PKG_ROOT/"
+            mkdir -p "$PKG_ROOT/scripts/check"
+            cp scripts/check/private_import_baseline.txt "$PKG_ROOT/scripts/check/"
             mkdir -p "$PKG_ROOT/bin"
             FULL_ARCHIVE=$(find bootstrap-artifact -maxdepth 1 -name 'simple-bootstrap-*-linux-x86_64.spk' -print -quit)
             test -n "$FULL_ARCHIVE"
@@ -1449,6 +1566,7 @@ jobs:
             rm -f "$PKG_ROOT/config/t32/libXp.so.6"
             rm -f "$PKG_ROOT/config/t32/libjpeg.so.62.0.0"
 
+            sh scripts/release/write-stdlib-inventory.shs "$PKG_ROOT"
             bash scripts/check_release_payload.shs --dir "$PKG_ROOT"
             tar czf "dist/simple-full-${VERSION}.tar.gz" -C dist "simple-full-${VERSION}"
           fi
@@ -1494,6 +1612,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
 
       - name: Cache Rust build artifacts
         uses: actions/cache@v4
@@ -1771,6 +1891,9 @@ jobs:
           run: |
             set -eu
             . "$HOME/.cargo/env"
+            # The synced checkout is owned by another uid; without this git refuses it
+            # ("dubious ownership") and SCV fails with git-event-source-unavailable.
+            git config --global --add safe.directory "$(pwd -P)"
             cd src/compiler_rust
             CARGO_BUILD_JOBS=2 cargo build --profile bootstrap -p simple-driver
             CARGO_BUILD_JOBS=2 cargo build --profile bootstrap -p simple-native-all --features driver-compat

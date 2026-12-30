@@ -1,0 +1,74 @@
+# Whether a symbol of ONE module's symbol table is a declared `unit`/`newtype`.
+#
+# Symbol numbers are local to a module, while the custom-primitive registry
+# (core types.spl) keeps one number per name for the file parsed last. Asked
+# by number alone it took `_SdnScanState` for `unit Capacity` of
+# std.common.types: the struct parameter lost its layout owner and every field
+# was read at offset 0. The answer therefore comes from the symbol itself:
+# its kind, its name and the module that declares it.
+#
+# Bug: native_parameter_struct_fields_all_read_at_offset_zero_2026-12-24
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_name, custom_primitive_is_bound_to_v1, custom_primitive_module_v1}
+
+fn _custom_primitive_bare_name(name: text) -> text:
+    var bare = name
+    val colon = bare.last_index_of("::")
+    if colon >= 0: bare = bare.substring(colon + 2)
+    val dot = bare.last_index_of(".")
+    if dot >= 0: bare = bare.substring(dot + 1)
+    bare
+
+# @allow(primitive_api) type tag and raw symbol id of the frontend registry, as in the custom_primitive_* functions
+pub fn custom_primitive_tag_of_symbol_v1(symbols: SymbolTable, symbol_id: i64) -> i64:
+    """Underlying type tag when `symbol_id` of `symbols` is the unit or newtype
+    registered under its name, -1 otherwise. A struct of the same name declared
+    in another module is -1. A symbol or registry row without a recorded module
+    is decided by name and kind."""
+    if val present = symbols.get_symbol_raw(symbol_id):
+        val symbol: HirSymbol = present
+        if symbol.kind != SymbolKind.Struct:
+            return -1
+        val tag = custom_primitive_underlying_type_tag_by_name(_custom_primitive_bare_name(symbol.name))
+        if tag < 0:
+            return -1
+        val owner = symbol.defining_module ?? ""
+        val declared_in = custom_primitive_module_v1()
+        if owner != "" and declared_in != "" and hir_symbol_owner_module(owner) != hir_symbol_owner_module(declared_in):
+            return -1
+        return tag
+    -1
+
+# @allow(primitive_api) type tag and raw symbol id of the frontend registry, as in the custom_primitive_* functions
+pub fn custom_primitive_tag_of_bound_symbol_v1(symbols: SymbolTable, symbol_id: i64) -> i64:
+    """As above, and the registry must hold this very number for the name. Used
+    where a unit is lowered to its underlying word: the constructor still
+    builds a record, so recognising units in more modules than today would
+    make the two sides disagree
+    (native_newtype_value_is_record_or_word_2026-12-24)."""
+    val tag = custom_primitive_tag_of_symbol_v1(symbols, symbol_id)
+    if tag < 0:
+        return -1
+    if val present = symbols.get_symbol_raw(symbol_id):
+        val symbol: HirSymbol = present
+        if custom_primitive_is_bound_to_v1(_custom_primitive_bare_name(symbol.name), symbol_id):
+            return tag
+    -1
+
+# @allow(primitive_api) raw symbol id and layout key, as in the MIR layout tables
+pub fn custom_primitive_key_of_symbol_v1(symbols: SymbolTable, symbol_id: i64, layout_key: text) -> bool:
+    """`layout_key` spells a registered unit or newtype and `symbol_id`, the
+    symbol it was read from, is that declaration."""
+    custom_primitive_underlying_type_tag_by_name(layout_key) >= 0 and custom_primitive_tag_of_symbol_v1(symbols, symbol_id) >= 0
+
+# @allow(primitive_api) raw symbol id and layout key, as in the MIR layout tables
+pub fn custom_primitive_bound_or_key_v1(symbols: SymbolTable, symbol_id: i64, layout_key: text) -> bool:
+    custom_primitive_tag_of_bound_symbol_v1(symbols, symbol_id) >= 0 or custom_primitive_key_of_symbol_v1(symbols, symbol_id, layout_key)
+
+# @allow(primitive_api) layout key and field names, as in the MIR layout tables
+pub fn custom_primitive_layout_v1(layout_key: text, fields: [text]) -> bool:
+    """For a layout key without a symbol: a unit is lowered to a struct whose
+    only field is `value`, so any other field list is a struct of that name."""
+    custom_primitive_underlying_type_tag_by_name(layout_key) >= 0 and fields.len() == 1 and fields[0] == "value"

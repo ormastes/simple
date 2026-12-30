@@ -38,13 +38,14 @@ use std.io.driver.{probe_tcp_peer, TcpPeerProbe}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_bind,
     tcp_backend_close,
-    tcp_backend_local_addr,
+    tcp_backend_peer_addr,
     tcp_backend_set_nonblocking,
     tcp_backend_set_nodelay
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.io_runtime.{thread_sleep}
-use std.common.base_encoding.{bytes_to_text}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
+use std.nogc_sync_mut.sosix.network.{sosix_tcp_write}
 use std.http_server.connection.{Connection, DEFAULT_MAX_KEEPALIVE_REQUESTS}
 use std.http_server.response.{build_error, status_reason}
 use std.http_server.shared.{
@@ -53,25 +54,26 @@ use std.http_server.shared.{
 use std.http_server.types.{
     ConnectionAction, HttpRequestData, HttpResponseData, default_response_data
 }
-use std.nogc_async_mut.io.file_ops.{file_read_text, file_exists, file_size}
+use std.nogc_async_mut.io.file_ops.{file_size}
+use std.nogc_async_mut.io.dir_ops.{is_dir}
+use std.http_server.static_file.{static_file_real_path}
+use std.common.net.http_core.{request_path_refusal}
 
 extern fn rt_io_tcp_accept(fd: i64) -> i64
 extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64
 extern fn rt_io_tcp_read(fd: i64, size: i64) -> [u8]?
 extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64
-extern fn rt_bytes_to_text(bytes: [u8]) -> text?
 
-fn _embedded_bytes_to_text(raw: [u8]) -> text:
-    if val decoded = rt_bytes_to_text(raw):
-        return decoded
-    bytes_to_text(raw)
+val EMBEDDED_MAX_CONNECTIONS: i64 = 1024
+val EMBEDDED_MAX_STATIC_BYTES: i64 = 16 * 1024 * 1024
 
 fn _embedded_write_all(fd: i64, wire: text) -> bool:
     val total = wire.byte_len()
     var offset: i64 = 0
     var attempts: i64 = 0
     while offset < total and attempts < 64:
-        val chunk = if offset == 0: wire else: wire.slice(offset, total)
+        val end = if total - offset > 65536: offset + 65536 else: total
+        val chunk = if offset == 0 and end == total: wire else: wire.slice(offset, end)
         val written = rt_io_tcp_write_text(fd, chunk)
         if written > 0:
             offset = offset + written
@@ -80,6 +82,22 @@ fn _embedded_write_all(fd: i64, wire: text) -> bool:
             attempts = attempts + 1
             thread_sleep(1)
     offset >= total
+
+fn _embedded_write_all_bytes(fd: i64, wire: [u8]) -> bool:
+    """As _embedded_write_all, for a response that is not text."""
+    var offset: i64 = 0
+    var attempts: i64 = 0
+    while offset < wire.len() and attempts < 64:
+        val end = if wire.len() - offset > 8192: offset + 8192 else: wire.len()
+        val written = unsafe(capabilities: [ffi]):
+            sosix_tcp_write(fd, wire.slice(offset, end))
+        if written > 0:
+            offset = offset + written
+            attempts = 0
+        else:
+            attempts = attempts + 1
+            thread_sleep(1)
+    offset >= wire.len()
 
 # ============================================================================
 # Route Entry
@@ -234,7 +252,7 @@ class EmbeddedHttpServer:
                     did_work = true
                     tcp_backend_set_nonblocking(first_fd, true)
                     tcp_backend_set_nodelay(first_fd, true)
-                    val peer = tcp_backend_local_addr(first_fd) ?? "unknown"
+                    val peer = tcp_backend_peer_addr(first_fd) ?? "unknown"
                     var conn = if conn_pool.len() > 0:
                         var reused = conn_pool.pop().unwrap()
                         reused.reset_for_reuse(first_fd, peer, now)
@@ -250,10 +268,13 @@ class EmbeddedHttpServer:
                     val client_fd = rt_io_tcp_accept(listen_fd)
                     if client_fd < 0:
                         break
+                    if active_fds.len() >= EMBEDDED_MAX_CONNECTIONS:
+                        tcp_backend_close(client_fd)
+                        break
                     did_work = true
                     tcp_backend_set_nonblocking(client_fd, true)
                     tcp_backend_set_nodelay(client_fd, true)
-                    val peer = tcp_backend_local_addr(client_fd) ?? "unknown"
+                    val peer = tcp_backend_peer_addr(client_fd) ?? "unknown"
                     var conn = if conn_pool.len() > 0:
                         var reused = conn_pool.pop().unwrap()
                         reused.reset_for_reuse(client_fd, peer, now)
@@ -316,8 +337,7 @@ class EmbeddedHttpServer:
 
                 did_work = true
                 var conn = connections[fd]
-                val data = _embedded_bytes_to_text(raw_bytes)
-                var action = conn.on_data_received(data, now)
+                var action = conn.on_bytes_received(raw_bytes, now)
                 var keep_conn = true
 
                 while keep_conn:
@@ -329,8 +349,14 @@ class EmbeddedHttpServer:
                             val resp = match conn.request:
                                 Some(req): self._dispatch_request(req)
                                 None: build_error(500, "No request data")
-                            conn.set_response(resp, keepalive_s)
-                            if not _embedded_write_all(fd, conn.get_response_bytes()):
+                            var sent = false
+                            if resp.body_bytes.len() > 0:
+                                conn.set_response_bytes(resp, keepalive_s)
+                                sent = _embedded_write_all_bytes(fd, conn.get_response_bytes_buf())
+                            else:
+                                conn.set_response(resp, keepalive_s)
+                                sent = _embedded_write_all(fd, conn.get_response_bytes())
+                            if not sent:
                                 keep_conn = false
                             else:
                                 action = conn.on_write_complete(now)
@@ -410,10 +436,14 @@ class EmbeddedHttpServer:
 
         Resolution priority:
         1. Registered routes (method + path match)
-        2. Memory-backed files (exact path match, GET only)
-        3. Static root filesystem (path → file on disk, GET only)
+        2. Memory-backed files (exact path match, GET and HEAD)
+        3. Static root filesystem (path → file on disk, GET and HEAD)
         4. 404 Not Found
         """
+        val refusal = request_path_refusal(request.path)
+        if refusal != "":
+            return build_error(400, refusal)
+
         var path_matched = false
         for route in self.routes:
             if route.path == request.path:
@@ -424,20 +454,33 @@ class EmbeddedHttpServer:
         if path_matched:
             return self._response_with_type(405, "Method Not Allowed", "text/plain")
 
-        if request.method == "GET":
+        # HEAD is answered like GET; the connection leaves the body out.
+        val reads = request.method == "GET" or request.method == "HEAD"
+        if reads:
             for mf in self.memory_files:
                 if mf.path == request.path:
                     return self._response_with_type(200, mf.content, mf.content_type)
 
-        if request.method == "GET" and self.static_root.len() > 0:
+        if reads and self.static_root.len() > 0:
             var file_path = request.path
             if file_path == "/":
                 file_path = "/index.html"
-            val full_path = self.static_root + file_path
-            if file_exists(full_path):
-                val content = file_read_text(full_path)
-                val ctype = embedded_mime_type(file_path)
-                return self._response_with_type(200, content, ctype)
+            val full_path = static_file_real_path(self.static_root, self.static_root + file_path)
+            if full_path != "" and not is_dir(full_path):
+                val fsize = file_size(full_path)
+                if fsize < 0:
+                    return build_error(500, "file could not be read")
+                if fsize > EMBEDDED_MAX_STATIC_BYTES:
+                    return build_error(413, "file too large")
+                val raw = file_read_bytes_at(full_path, 0, fsize)
+                if raw.is_none():
+                    return build_error(500, "file could not be read")
+                val content = raw ?? []
+                if content.len() != fsize:
+                    return build_error(500, "file changed while it was read")
+                var resp = self._response_with_type(200, "", embedded_mime_type(file_path))
+                resp.body_bytes = content
+                return resp
 
         self._response_with_type(404, "Not Found", "text/plain")
 

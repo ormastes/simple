@@ -1,0 +1,161 @@
+# @cover src/compiler/10.frontend/core/_ParserDecls/fn_struct_decls.spl
+# @cover src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: selfhosted_frontend_does_not_know_mixin_2026-12-25
+# @tag:unix
+"""
+# Self-hosted frontend parses and expands `mixin` declarations onto classes and structs
+
+Covers:
+- `mixin Name:` and `pub mixin Name<T>:` declarations (distinct from `mixin(code_text)`)
+- `class X with Mixin:` and `struct X with Mixin:` header composition
+- Body `use Mixin` and `use Mixin<T>` composition
+- Multiple and transitive mixins
+- Constructor field validation (`required_field_init_v1` + `50.mir` `lower_struct_construct_core`)
+- Coexistence with `class X with Trait:` trait conformance
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn lower_and_run_int(source: text) -> text:
+    val sf = SourceFile(path: "mixin_test.spl", content: source, module_name: "mixin_test")
+    var modules: Dict<text, ParserModule> = {}
+    modules["mixin_test"] = parse_full_frontend(sf.content, sf.path, sf.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, [sf]).unwrap()
+    var lowering = hirlowering_for_module(sf.path, surfaces)
+    val hir_mod = lowering.lower_parser_module_unstub(modules["mixin_test"], true)
+    if lowering.errors.len() > 0:
+        return "hir_err:" + lowering.errors[0].message
+    var mir_lowering = MirLowering.new(hir_mod.symbols)
+    val _mir_mod = mir_lowering.lower_module(hir_mod)
+    if mir_lowering.errors.len() > 0:
+        return "mir_err:" + mir_lowering.errors[0].message
+    val empty: Dict<text, HirModule> = {}
+    var lowered_map: Dict<text, HirModule> = {}
+    lowered_map["mixin_test"] = hir_mod
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(hir_mod, empty, lowered_map):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.Str(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "interp_err:" + e.message
+
+describe "selfhosted_frontend_does_not_know_mixin_2026-12-25":
+    it "parses, lowers (HIR+MIR), and runs class with Stamped mixin and named constructor":
+        val src =
+            "mixin Stamped:\n" +
+            "    created: i64\n" +
+            "class Note with Stamped:\n" +
+            "    title: text\n" +
+            "fn main() -> i64:\n" +
+            "    val n = Note(title: \"a\", created: 3)\n" +
+            "    n.created\n"
+        expect(lower_and_run_int(src)).to_equal("int:3")
+
+    it "parses, lowers (HIR+MIR), and runs struct with Stamped mixin":
+        val src =
+            "mixin Stamped:\n" +
+            "    created: i64\n" +
+            "struct Note with Stamped:\n" +
+            "    title: text\n" +
+            "fn main() -> i64:\n" +
+            "    val n = Note(title: \"a\", created: 7)\n" +
+            "    n.created\n"
+        expect(lower_and_run_int(src)).to_equal("int:7")
+
+    it "injects mixin fields and methods via body `use` on a class":
+        val src =
+            "mixin Scorable:\n" +
+            "    score: i64\n" +
+            "    fn add_score(n: i64) -> i64:\n" +
+            "        return self.score + n\n" +
+            "class Player:\n" +
+            "    use Scorable\n" +
+            "    name: text\n" +
+            "fn main() -> i64:\n" +
+            "    val p = Player(score: 10, name: \"Alice\")\n" +
+            "    p.add_score(5)\n"
+        expect(lower_and_run_int(src)).to_equal("int:15")
+
+    it "injects mixin fields and methods via body `use` on a struct":
+        val src =
+            "mixin Scorable:\n" +
+            "    score: i64\n" +
+            "    fn add_score(n: i64) -> i64:\n" +
+            "        return self.score + n\n" +
+            "struct Player:\n" +
+            "    use Scorable\n" +
+            "    name: text\n" +
+            "fn main() -> i64:\n" +
+            "    val p = Player(score: 10, name: \"Alice\")\n" +
+            "    p.add_score(5)\n"
+        expect(lower_and_run_int(src)).to_equal("int:15")
+
+    it "substitutes concrete type arguments in generic mixins":
+        val src =
+            "pub mixin Box<T>:\n" +
+            "    value: T\n" +
+            "    fn get(self) -> T:\n" +
+            "        self.value\n" +
+            "class IntBox:\n" +
+            "    use Box<i64>\n" +
+            "fn main() -> i64:\n" +
+            "    val b = IntBox(value: 41)\n" +
+            "    b.get() + 1\n"
+        expect(lower_and_run_int(src)).to_equal("int:42")
+
+    it "composes multiple and transitive mixins while keeping own method overrides":
+        val src =
+            "mixin Base:\n" +
+            "    a: i64\n" +
+            "mixin Mid:\n" +
+            "    use Base\n" +
+            "    b: i64\n" +
+            "    fn sum(self) -> i64:\n" +
+            "        self.a + self.b\n" +
+            "mixin Extra:\n" +
+            "    c: i64\n" +
+            "class Combined:\n" +
+            "    use Mid\n" +
+            "    use Extra\n" +
+            "    fn total(self) -> i64:\n" +
+            "        self.sum() + self.c\n" +
+            "fn main() -> i64:\n" +
+            "    val x = Combined(a: 2, b: 3, c: 5)\n" +
+            "    x.total()\n"
+        expect(lower_and_run_int(src)).to_equal("int:10")
+
+    it "still rejects genuinely unknown constructor fields with E_CTOR_UNKNOWN_FIELD":
+        val src =
+            "mixin Stamped:\n" +
+            "    created: i64\n" +
+            "class Note with Stamped:\n" +
+            "    title: text\n" +
+            "fn main() -> i64:\n" +
+            "    val n = Note(title: \"a\", bogus: 3)\n" +
+            "    n.created\n"
+        val res = lower_and_run_int(src)
+        expect(res.contains("E_CTOR_UNKNOWN_FIELD")).to_equal(true)
+
+    it "preserves `class X with Trait:` trait conformance when the name is a trait":
+        val src =
+            "trait Namer:\n" +
+            "    fn id(self) -> i64\n" +
+            "class Dog with Namer:\n" +
+            "    v: i64\n" +
+            "    fn id(self) -> i64:\n" +
+            "        self.v\n" +
+            "fn main() -> i64:\n" +
+            "    Dog(v: 9).id()\n"
+        expect(lower_and_run_int(src)).to_equal("int:9")

@@ -1,0 +1,69 @@
+# @req REQ-ORCH-NETBOOT-003
+# @cover src/lib/common/contracts/orchestration/netboot_tftp_v1.spl
+use std.spec.{describe, it, expect}
+use std.common.contracts.orchestration.netboot_tftp_v1.{
+    TftpPacketV1, TftpOptionV1,
+    tftp_encode_packet_v1, tftp_parse_packet_v1,
+    tftp_validate_filename_v1, tftp_negotiate_options_v1,
+    tftp_slice_data_block_v1
+}
+
+describe "netboot_tftp_v1 wire codec":
+    it "round-trips RRQ with RFC 2347/2348/2349 options and negotiates OACK":
+        val opts: [TftpOptionV1] = [
+            TftpOptionV1(name: "blksize", value: "1468"),
+            TftpOptionV1(name: "tsize", value: "0"),
+            TftpOptionV1(name: "timeout", value: "3")
+        ]
+        val rrq = TftpPacketV1.Rrq(filename: "ipxe-x86_64.efi", mode: "octet", options: opts)
+        val wire = tftp_encode_packet_v1(rrq).unwrap()
+        val parsed = tftp_parse_packet_v1(wire).unwrap()
+        match parsed:
+            TftpPacketV1.Rrq(fn_out, mode_out, opts_out):
+                expect(fn_out).to_equal("ipxe-x86_64.efi")
+                expect(mode_out).to_equal("octet")
+                expect(opts_out.len()).to_equal(3)
+                val neg = tftp_negotiate_options_v1(opts_out, 4096).unwrap()
+                expect(neg.blksize).to_equal(1468)
+                expect(neg.tsize).to_equal(4096)
+                expect(neg.timeout_secs).to_equal(3)
+                val oack_wire = tftp_encode_packet_v1(TftpPacketV1.Oack(options: neg.accepted_options)).unwrap()
+                val oack_parsed = tftp_parse_packet_v1(oack_wire).unwrap()
+                match oack_parsed:
+                    TftpPacketV1.Oack(o): expect(o.len()).to_equal(3)
+                    _: expect("expected OACK").to_equal("")
+            _:
+                expect("expected RRQ").to_equal("")
+
+    it "fails closed on path traversal, leading slash, backslash, and control chars":
+        expect(tftp_validate_filename_v1("../etc/passwd").is_err()).to_equal(true)
+        expect(tftp_validate_filename_v1("/etc/passwd").is_err()).to_equal(true)
+        expect(tftp_validate_filename_v1("a\\b.efi").is_err()).to_equal(true)
+        expect(tftp_validate_filename_v1("a\nb.efi").is_err()).to_equal(true)
+        val bad_rrq = tftp_encode_packet_v1(TftpPacketV1.Rrq(filename: "../secret", mode: "octet", options: []))
+        expect(bad_rrq.is_err()).to_equal(true)
+
+    it "parses WRQ explicitly and slices multi-block DATA accurately":
+        val wrq_wire = tftp_encode_packet_v1(TftpPacketV1.Wrq(filename: "evil.bin", mode: "octet")).unwrap()
+        val wrq = tftp_parse_packet_v1(wrq_wire).unwrap()
+        match wrq:
+            TftpPacketV1.Wrq(f, _): expect(f).to_equal("evil.bin")
+            _: expect("expected WRQ").to_equal("")
+        var payload: [u8] = [0u8; 20]
+        var i = 0
+        while i < 20:
+            payload[i] = i.to_u8()
+            i = i + 1
+        val b1 = tftp_slice_data_block_v1(payload, 1, 8).unwrap()
+        val b3 = tftp_slice_data_block_v1(payload, 3, 8).unwrap()
+        match b1:
+            TftpPacketV1.Data(bn, pl):
+                expect(bn).to_equal(1)
+                expect(pl.len()).to_equal(8)
+            _: expect("expected DATA 1").to_equal("")
+        match b3:
+            TftpPacketV1.Data(bn, pl):
+                expect(bn).to_equal(3)
+                expect(pl.len()).to_equal(4)
+                expect(pl[0] as i64).to_equal(16)
+            _: expect("expected DATA 3").to_equal("")

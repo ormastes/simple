@@ -1,5 +1,8 @@
 # Copy-on-write MIR fork workers (EXPERIMENTAL, `SIMPLE_MIR_FORK_WORKERS=N`)
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Status: implemented, opt-in, **not yet executed** (no compiler was rebuilt or
 run for this change; see "Unverified").
 

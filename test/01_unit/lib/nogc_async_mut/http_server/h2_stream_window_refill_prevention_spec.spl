@@ -1,0 +1,107 @@
+"""
+Prevention spec for http2_stream_window_is_never_refilled_2026-12-24.
+
+Verifies that concurrent HTTP/2 streams each uploading >65535 bytes receive
+independent per-stream WINDOW_UPDATE frames, while an oversized stream is
+reset cleanly without leaking the connection receive window.
+"""
+use std.spec.{describe, it, expect}
+use std.http.h2.h2_preface.{h2_connection_preface_bytes}
+use std.http_server.h2_connection.{H2Connection}
+use std.http_server.types.{default_server_config}
+
+fn headers_open(stream_id: i64) -> [u8]:
+    [0u8, 0u8, 6u8, 1u8, 4u8, 0u8, 0u8, 0u8, stream_id as u8, 0x83u8, 0x86u8, 0x84u8, 0x41u8, 0x01u8, 0x61u8]
+
+fn data_frame(stream_id: i64, size: i64, end_stream: bool) -> [u8]:
+    val flags: u8 = if end_stream: 1u8 else: 0u8
+    var frame: [u8] = [
+        ((size >> 16) & 255) as u8,
+        ((size >> 8) & 255) as u8,
+        (size & 255) as u8,
+        0u8, flags, 0u8, 0u8, 0u8, stream_id as u8
+    ]
+    var i = 0
+    while i < size:
+        frame.push(121u8)
+        i = i + 1
+    frame
+
+fn window_updates_for(wire: [u8], target_stream: i64) -> i64:
+    var total = 0
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = (wire[at].to_i64() * 256 + wire[at + 1].to_i64()) * 256 + wire[at + 2].to_i64()
+        val kind = wire[at + 3].to_i64()
+        val sid = wire[at + 8].to_i64()
+        if kind == 8 and sid == target_stream and length == 4 and at + 13 <= wire.len():
+            val inc = ((wire[at + 9].to_i64() * 256 + wire[at + 10].to_i64()) * 256 + wire[at + 11].to_i64()) * 256 + wire[at + 12].to_i64()
+            total = total + inc
+        at = at + 9 + length
+    total
+
+fn has_rst_stream(wire: [u8], target_stream: i64) -> bool:
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = (wire[at].to_i64() * 256 + wire[at + 1].to_i64()) * 256 + wire[at + 2].to_i64()
+        if wire[at + 3].to_i64() == 3 and wire[at + 8].to_i64() == target_stream:
+            return true
+        at = at + 9 + length
+    false
+
+describe "HTTP/2 stream window refill prevention":
+    it "refills stream windows independently for concurrent >65535B uploads":
+        var cfg = default_server_config()
+        cfg.client_max_body_size = 200000
+        var conn = H2Connection.new(1, "127.0.0.1:4445", 100)
+        conn.limit_bodies(cfg)
+        val _pre = conn.take_pending_writes()
+        expect(conn.h2_on_data_received(h2_connection_preface_bytes(), 100)).to_equal(true)
+        expect(conn.h2_on_data_received(headers_open(1), 101)).to_equal(true)
+        expect(conn.h2_on_data_received(headers_open(3), 101)).to_equal(true)
+
+        var s1_inc = 0
+        var s3_inc = 0
+        var c0_inc = 0
+        for _ in 0..5:
+            expect(conn.h2_on_data_received(data_frame(1, 16384, false), 102)).to_equal(true)
+            expect(conn.h2_on_data_received(data_frame(3, 16384, false), 102)).to_equal(true)
+            expect(conn.consume_frames()).to_equal(true)
+            val out = conn.take_pending_writes()
+            c0_inc = c0_inc + window_updates_for(out, 0)
+            s1_inc = s1_inc + window_updates_for(out, 1)
+            s3_inc = s3_inc + window_updates_for(out, 3)
+
+        expect(s1_inc >= 49152).to_equal(true)
+        expect(s3_inc >= 49152).to_equal(true)
+        expect(c0_inc >= 98304).to_equal(true)
+
+        expect(conn.h2_on_data_received(data_frame(1, 100, true), 103)).to_equal(true)
+        expect(conn.h2_on_data_received(data_frame(3, 200, true), 103)).to_equal(true)
+        expect(conn.consume_frames()).to_equal(true)
+        val decoded = conn.take_decoded_requests(100)
+        expect(decoded.len()).to_equal(2)
+        expect(decoded[0].1.body_bytes.len()).to_equal(82020)
+        expect(decoded[1].1.body_bytes.len()).to_equal(82120)
+
+    it "stops refilling and resets an oversized stream while still refilling connection window":
+        var cfg = default_server_config()
+        cfg.client_max_body_size = 70000
+        var conn = H2Connection.new(2, "127.0.0.1:4446", 100)
+        conn.limit_bodies(cfg)
+        val _pre = conn.take_pending_writes()
+        expect(conn.h2_on_data_received(h2_connection_preface_bytes(), 100)).to_equal(true)
+        expect(conn.h2_on_data_received(headers_open(1), 101)).to_equal(true)
+        # 4 x 16384 = 65536 (under 70000), then +16384 = 81920 (> 70000 -> RST_STREAM).
+        var saw_rst = false
+        var conn_inc = 0
+        for _ in 0..5:
+            expect(conn.h2_on_data_received(data_frame(1, 16384, false), 102)).to_equal(true)
+            expect(conn.consume_frames()).to_equal(true)
+            val out = conn.take_pending_writes()
+            conn_inc = conn_inc + window_updates_for(out, 0)
+            if has_rst_stream(out, 1):
+                saw_rst = true
+        expect(saw_rst).to_equal(true)
+        expect(conn_inc).to_equal(49152)
+        expect(conn.streams.contains_key(1)).to_equal(false)

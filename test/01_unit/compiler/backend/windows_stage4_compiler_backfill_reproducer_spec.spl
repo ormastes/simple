@@ -11,7 +11,9 @@ use std.spec.*
 use std.io_runtime.{file_read}
 use compiler.backend.stage4_symbol_closure.{
     stage4_compiler_backfill_archive_file,
+    stage4_compiler_backfill_archive_file_for,
     stage4_compiler_backfill_object_format,
+    stage4_compiler_backfill_object_format_for,
     stage4_compiler_backfill_format_supported,
     stage4_compiler_backfill_needs_merge,
     stage4_derive_compiler_backfill_manifest,
@@ -32,9 +34,41 @@ describe "Windows Stage 4 compiler backfill capsule reproducer (Option B consume
         expect(format_ok).to_equal("coff-mingw")
 
         expect(stage4_compiler_backfill_format_supported("coff-mingw")).to_equal(true)
+        expect(stage4_compiler_backfill_format_supported("coff-msvc")).to_equal(true)
         expect(stage4_compiler_backfill_needs_merge("coff-mingw")).to_equal(false)
+        expect(stage4_compiler_backfill_needs_merge("coff-msvc")).to_equal(false)
         expect(stage4_compiler_backfill_needs_merge("elf")).to_equal(true)
         expect(stage4_compiler_backfill_needs_merge("macho")).to_equal(true)
+
+        val msvc_archive = match stage4_compiler_backfill_archive_file_for("windows", true):
+            case Ok(v): v
+            case Err(e): "ERR:" + e
+        expect(msvc_archive).to_equal("simple_compiler_backfill.lib")
+
+        val gnu_archive = match stage4_compiler_backfill_archive_file_for("windows", false):
+            case Ok(v): v
+            case Err(e): "ERR:" + e
+        expect(gnu_archive).to_equal("libsimple_compiler_backfill.a")
+
+        val msvc_format = match stage4_compiler_backfill_object_format_for("windows", true):
+            case Ok(v): v
+            case Err(e): "ERR:" + e
+        expect(msvc_format).to_equal("coff-msvc")
+
+        val gnu_format = match stage4_compiler_backfill_object_format_for("windows", false):
+            case Ok(v): v
+            case Err(e): "ERR:" + e
+        expect(gnu_format).to_equal("coff-mingw")
+
+        val linux_msvc_err = match stage4_compiler_backfill_archive_file_for("linux", true):
+            case Ok(_): false
+            case Err(_): true
+        expect(linux_msvc_err).to_equal(true)
+
+        val linux_msvc_fmt_err = match stage4_compiler_backfill_object_format_for("linux", true):
+            case Ok(_): false
+            case Err(_): true
+        expect(linux_msvc_fmt_err).to_equal(true)
 
     it "rejects non-manifest COFF globals and accepts manifest-only coff-mingw envelopes":
         val polluted_nm = "00000010 T rt_cranelift_new_module\n00000020 T helper_local\n         U malloc\n"
@@ -61,6 +95,21 @@ describe "Windows Stage 4 compiler backfill capsule reproducer (Option B consume
             case Ok(()): true
             case Err(_): false
         expect(clean_ok).to_equal(true)
+
+        val msvc_manifest = match stage4_derive_compiler_backfill_manifest(polluted_nm, "coff-msvc"):
+            case Ok(m): m
+            case Err(_): empty_text_list
+        expect(msvc_manifest.join(",")).to_equal("rt_cranelift_new_module")
+
+        val msvc_polluted_ok = match stage4_validate_compiler_backfill_symbol_envelope(polluted_nm, "coff-msvc"):
+            case Ok(()): true
+            case Err(_): false
+        expect(msvc_polluted_ok).to_equal(false)
+
+        val msvc_clean_ok = match stage4_validate_compiler_backfill_symbol_envelope(clean_nm, "coff-msvc"):
+            case Ok(()): true
+            case Err(_): false
+        expect(msvc_clean_ok).to_equal(true)
 
     it "routes coff-mingw through merge-free llvm_stage4_windows_backfill_capsule with zero -r invocation":
         val src = file_read("src/compiler/70.backend/backend/llvm_native_link_stage4_archives.spl")

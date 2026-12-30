@@ -1,0 +1,388 @@
+# reason: Install provider exposes file counts, byte limits, and verification/recovery boolean results
+#![allow(primitive_api)]
+# Universal Installer Runtime Provider (v1)
+#
+# Transaction-rooted bounded staging, plan/apply/verify/rollback/remove/recover
+# coordinator over durable SDN receipts and journals. Rejects path escapes,
+# stale/mismatched plan digests, oversized payloads, and foreign ownership.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.intent_v1.{
+    InstallIntentV1, InstallPlanV1, InstallReceiptV1,
+    InstallStatusV1, RollbackClassV1, InstallOperationKindV1,
+    InstallErrorV1, InstallErrorKindV1, install_error_v1,
+    install_validate_id_v1, install_validate_relative_path_v1,
+    install_validate_intent_v1, install_build_plan_v1,
+    install_verify_plan_digest_v1,
+    install_encode_plan_sdn_v1,
+    install_encode_receipt_sdn_v1, install_decode_receipt_sdn_v1,
+    install_status_name_v1, install_status_parse_v1
+}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write, file_exists, file_read_regular_no_follow_bounded
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{file_delete}
+
+pub val INSTALL_DEFAULT_MAX_STAGE_BYTES = 16777216
+pub val INSTALL_MAX_RECEIPT_BYTES = 1048576
+
+pub struct InstallStagedFileV1:
+    rel_path: text
+    content: text
+    expected_sha256: text
+
+pub struct InstallProviderV1:
+    provider_name: text
+    tx_root: text
+    supported_triples: [text]
+    max_stage_bytes: i64
+
+pub fn install_provider_new_v1(
+    provider_name: text,
+    tx_root: text,
+    supported_triples: [text],
+    max_stage_bytes: i64
+) -> InstallProviderV1:
+    InstallProviderV1(
+        provider_name: provider_name,
+        tx_root: tx_root,
+        supported_triples: supported_triples,
+        max_stage_bytes: max_stage_bytes
+    )
+
+pub fn install_provider_supports_target_v1(provider: InstallProviderV1, triple: text) -> bool:
+    for t in provider.supported_triples:
+        if t == triple:
+            return true
+    false
+
+pub fn install_provider_capabilities_v1(provider: InstallProviderV1, triple: text) -> [text]:
+    if not install_provider_supports_target_v1(provider, triple):
+        return []
+    ["stage_bounded", "atomic_receipt", "verify_digest", "rollback_generation", "remove_keep_data", "recover_journal"]
+
+fn _parent_dir(path: text) -> text:
+    val idx = path.rfind("/")
+    if idx <= 0:
+        return "."
+    path.substring(0, idx)
+
+fn _receipt_path(provider: InstallProviderV1, component_id: text) -> text:
+    provider.tx_root + "/receipts/" + component_id + ".sdn"
+
+fn _journal_path(provider: InstallProviderV1, op_id: text) -> text:
+    provider.tx_root + "/journal/" + op_id + ".sdn"
+
+fn _plan_path(provider: InstallProviderV1, op_id: text) -> text:
+    provider.tx_root + "/plans/" + op_id + ".sdn"
+
+fn _stage_gen_dir(provider: InstallProviderV1, component_id: text, generation: text) -> text:
+    provider.tx_root + "/generations/" + component_id + "/" + generation
+
+fn _tx_stage_dir(provider: InstallProviderV1, op_id: text, generation: text) -> text:
+    provider.tx_root + "/stage/" + op_id + "/" + generation
+
+fn _write_journal(provider: InstallProviderV1, op_id: text, status: InstallStatusV1) -> Result<bool, InstallErrorV1>:
+    val jpath = _journal_path(provider, op_id)
+    if not dir_create_all(_parent_dir(jpath)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "journal", "failed to create journal directory"))
+    val body = "status: " + install_status_name_v1(status) + "\n"
+    if not file_atomic_write(jpath, body):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "journal", "failed to persist journal state"))
+    Ok(true)
+
+pub fn install_provider_inspect_v1(
+    provider: InstallProviderV1,
+    component_id: text
+) -> Result<InstallReceiptV1?, InstallErrorV1>:
+    install_validate_id_v1(component_id, "component_id")?
+    val rpath = _receipt_path(provider, component_id)
+    if not file_exists(rpath):
+        return Ok(None)
+    val raw = match file_read_regular_no_follow_bounded(rpath, INSTALL_MAX_RECEIPT_BYTES):
+        case Ok(t): t
+        case Err(msg): return Err(install_error_v1(InstallErrorKindV1.IoFailure, "receipt", msg))
+    val receipt = install_decode_receipt_sdn_v1(raw)?
+    Ok(Some(receipt))
+
+pub fn install_provider_plan_v1(
+    provider: InstallProviderV1,
+    intent: InstallIntentV1,
+    preconditions: [text],
+    ordered_steps: [text],
+    expected_effects: [text],
+    required_capabilities: [text]
+) -> Result<InstallPlanV1, InstallErrorV1>:
+    install_validate_intent_v1(intent)?
+    if not install_provider_supports_target_v1(provider, intent.target.triple):
+        return Err(install_error_v1(
+            InstallErrorKindV1.UnsupportedTarget,
+            "target.triple",
+            "provider does not support target: " + intent.target.triple
+        ))
+    val plan = install_build_plan_v1(
+        intent,
+        provider.provider_name,
+        preconditions,
+        ordered_steps,
+        expected_effects,
+        required_capabilities
+    )?
+    val ppath = _plan_path(provider, intent.operation_id)
+    if not dir_create_all(_parent_dir(ppath)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "plans", "failed to create plans directory"))
+    if not file_atomic_write(ppath, install_encode_plan_sdn_v1(plan)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "plans", "failed to persist plan"))
+    _write_journal(provider, intent.operation_id, InstallStatusV1.Planned)?
+    Ok(plan)
+
+pub fn install_provider_stage_file_v1(
+    provider: InstallProviderV1,
+    op_id: text,
+    generation: text,
+    rel_path: text,
+    content: text
+) -> Result<text, InstallErrorV1>:
+    install_validate_id_v1(op_id, "operation_id")?
+    install_validate_id_v1(generation, "generation")?
+    install_validate_relative_path_v1(rel_path, "rel_path")?
+    if content.byte_len() > provider.max_stage_bytes:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "content", "staged payload exceeds transaction byte limit"))
+    val full = _tx_stage_dir(provider, op_id, generation) + "/" + rel_path
+    if not dir_create_all(_parent_dir(full)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "stage", "failed to create stage directory"))
+    if not file_atomic_write(full, content):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "stage", "failed to write staged file"))
+    Ok(sha256_text(content))
+
+pub fn install_provider_apply_v1(
+    provider: InstallProviderV1,
+    intent: InstallIntentV1,
+    plan: InstallPlanV1,
+    expected_plan_digest: text,
+    generation: text,
+    staged_files: [InstallStagedFileV1],
+    caller_owner: text
+) -> Result<InstallReceiptV1, InstallErrorV1>:
+    install_validate_intent_v1(intent)?
+    install_validate_id_v1(generation, "generation")?
+    install_validate_id_v1(caller_owner, "caller_owner")?
+    install_verify_plan_digest_v1(plan, expected_plan_digest)?
+    if plan.owner != provider.provider_name:
+        return Err(install_error_v1(InstallErrorKindV1.ForeignOwnership, "plan.owner", "plan owner does not match provider"))
+    if not install_provider_supports_target_v1(provider, intent.target.triple):
+        return Err(install_error_v1(InstallErrorKindV1.UnsupportedTarget, "target.triple", "unsupported target"))
+    # Enforce single-owner invariant against existing durable receipt
+    var prev_gen = ""
+    match install_provider_inspect_v1(provider, intent.component_id)?:
+        case Some(existing):
+            if existing.owner != caller_owner and existing.status == InstallStatusV1.Committed:
+                return Err(install_error_v1(
+                    InstallErrorKindV1.ForeignOwnership,
+                    "owner",
+                    "component is already owned by: " + existing.owner
+                ))
+            prev_gen = existing.active_generation
+        case None:
+            ()
+    # Validate all staged files & total byte bound before any durable mutation
+    var total_bytes: i64 = 0
+    for sf in staged_files:
+        install_validate_relative_path_v1(sf.rel_path, "staged_files.rel_path")?
+        total_bytes = total_bytes + sf.content.byte_len()
+        if total_bytes > provider.max_stage_bytes:
+            return Err(install_error_v1(InstallErrorKindV1.SchemaError, "staged_files", "total staged bytes exceed bound"))
+        val actual_hash = sha256_text(sf.content)
+        if sf.expected_sha256 != "" and actual_hash != sf.expected_sha256:
+            return Err(install_error_v1(InstallErrorKindV1.DigestMismatch, "staged_files.expected_sha256", "staged file digest mismatch for " + sf.rel_path))
+    _write_journal(provider, intent.operation_id, InstallStatusV1.Staged)?
+    # Stage inside transaction-owned directory, then materialize generation directory
+    val gen_dir = _stage_gen_dir(provider, intent.component_id, generation)
+    var owned_paths: [text] = []
+    var artifact_digests: [text] = []
+    for sf in staged_files:
+        val digest = install_provider_stage_file_v1(provider, intent.operation_id, generation, sf.rel_path, sf.content)?
+        val dest = gen_dir + "/" + sf.rel_path
+        if not dir_create_all(_parent_dir(dest)):
+            _write_journal(provider, intent.operation_id, InstallStatusV1.Aborted)?
+            return Err(install_error_v1(InstallErrorKindV1.IoFailure, "generation", "failed to create generation dir"))
+        if not file_atomic_write(dest, sf.content):
+            _write_journal(provider, intent.operation_id, InstallStatusV1.Aborted)?
+            return Err(install_error_v1(InstallErrorKindV1.IoFailure, "generation", "failed to write generation file"))
+        owned_paths.push(sf.rel_path)
+        artifact_digests.push(digest)
+    _write_journal(provider, intent.operation_id, InstallStatusV1.Committing)?
+    val receipt = InstallReceiptV1(
+        operation_id: intent.operation_id,
+        plan_digest: plan.plan_digest,
+        artifact_digests: artifact_digests,
+        owner: caller_owner,
+        target_identity: intent.target.host_id,
+        previous_generation: prev_gen,
+        active_generation: generation,
+        status: InstallStatusV1.Committed,
+        owned_files: owned_paths,
+        native_package_ids: [],
+        service_ids: [],
+        retained_data: [],
+        health_evidence: ["stage_digest_verified"],
+        rollback_class: RollbackClassV1.ReversibleGeneration
+    )
+    val rpath = _receipt_path(provider, intent.component_id)
+    if not dir_create_all(_parent_dir(rpath)):
+        _write_journal(provider, intent.operation_id, InstallStatusV1.NeedsOperator)?
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "receipts", "failed to create receipts dir"))
+    if not file_atomic_write(rpath, install_encode_receipt_sdn_v1(receipt)):
+        _write_journal(provider, intent.operation_id, InstallStatusV1.NeedsOperator)?
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "receipts", "failed to persist receipt"))
+    _write_journal(provider, intent.operation_id, InstallStatusV1.Committed)?
+    # Clean up ephemeral staging dir; generation dir holds committed files
+    dir_remove_all(_tx_stage_dir(provider, intent.operation_id, generation))
+    Ok(receipt)
+
+pub fn install_provider_verify_v1(
+    provider: InstallProviderV1,
+    component_id: text,
+    receipt: InstallReceiptV1
+) -> Result<bool, InstallErrorV1>:
+    install_validate_id_v1(component_id, "component_id")?
+    if receipt.status != InstallStatusV1.Committed and receipt.status != InstallStatusV1.RolledBack:
+        return Ok(false)
+    val gen_dir = _stage_gen_dir(provider, component_id, receipt.active_generation)
+    var i = 0
+    while i < receipt.owned_files.len():
+        val rel = receipt.owned_files[i]
+        install_validate_relative_path_v1(rel, "owned_files")?
+        val fpath = gen_dir + "/" + rel
+        if not file_exists(fpath):
+            return Ok(false)
+        if i < receipt.artifact_digests.len():
+            val raw = match file_read_regular_no_follow_bounded(fpath, provider.max_stage_bytes):
+                case Ok(t): t
+                case Err(_): return Ok(false)
+            if sha256_text(raw) != receipt.artifact_digests[i]:
+                return Ok(false)
+        i = i + 1
+    Ok(true)
+
+pub fn install_provider_rollback_v1(
+    provider: InstallProviderV1,
+    intent: InstallIntentV1,
+    plan: InstallPlanV1,
+    expected_plan_digest: text,
+    target_generation: text,
+    caller_owner: text
+) -> Result<InstallReceiptV1, InstallErrorV1>:
+    install_validate_id_v1(target_generation, "target_generation")?
+    install_validate_id_v1(caller_owner, "caller_owner")?
+    install_verify_plan_digest_v1(plan, expected_plan_digest)?
+    val existing = match install_provider_inspect_v1(provider, intent.component_id)?:
+        case Some(r): r
+        case None:
+            return Err(install_error_v1(InstallErrorKindV1.StalePlan, "component_id", "no existing receipt to roll back"))
+    if existing.owner != caller_owner:
+        return Err(install_error_v1(InstallErrorKindV1.ForeignOwnership, "owner", "cannot roll back component owned by " + existing.owner))
+    if existing.rollback_class == RollbackClassV1.Irreversible:
+        return Err(install_error_v1(InstallErrorKindV1.Denied, "rollback_class", "irreversible component cannot roll back"))
+    val target_dir = _stage_gen_dir(provider, intent.component_id, target_generation)
+    for rel in existing.owned_files:
+        if not file_exists(target_dir + "/" + rel):
+            return Err(install_error_v1(InstallErrorKindV1.IncompleteRecovery, "target_generation", "missing file in rollback generation: " + rel))
+    _write_journal(provider, intent.operation_id, InstallStatusV1.Recovering)?
+    val updated = InstallReceiptV1(
+        operation_id: intent.operation_id,
+        plan_digest: plan.plan_digest,
+        artifact_digests: existing.artifact_digests,
+        owner: existing.owner,
+        target_identity: existing.target_identity,
+        previous_generation: existing.active_generation,
+        active_generation: target_generation,
+        status: InstallStatusV1.RolledBack,
+        owned_files: existing.owned_files,
+        native_package_ids: existing.native_package_ids,
+        service_ids: existing.service_ids,
+        retained_data: existing.retained_data,
+        health_evidence: ["rolled_back_to_" + target_generation],
+        rollback_class: existing.rollback_class
+    )
+    if not file_atomic_write(_receipt_path(provider, intent.component_id), install_encode_receipt_sdn_v1(updated)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "receipt", "failed to persist rollback receipt"))
+    _write_journal(provider, intent.operation_id, InstallStatusV1.RolledBack)?
+    Ok(updated)
+
+pub fn install_provider_remove_v1(
+    provider: InstallProviderV1,
+    intent: InstallIntentV1,
+    plan: InstallPlanV1,
+    expected_plan_digest: text,
+    caller_owner: text,
+    keep_data: bool
+) -> Result<InstallReceiptV1, InstallErrorV1>:
+    install_validate_intent_v1(intent)?
+    install_validate_id_v1(caller_owner, "caller_owner")?
+    install_verify_plan_digest_v1(plan, expected_plan_digest)?
+    val existing = match install_provider_inspect_v1(provider, intent.component_id)?:
+        case Some(r): r
+        case None:
+            return Ok(InstallReceiptV1(
+                operation_id: intent.operation_id,
+                plan_digest: plan.plan_digest,
+                artifact_digests: [],
+                owner: caller_owner,
+                target_identity: intent.target.host_id,
+                previous_generation: "",
+                active_generation: "",
+                status: InstallStatusV1.Aborted,
+                owned_files: [],
+                native_package_ids: [],
+                service_ids: [],
+                retained_data: [],
+                health_evidence: ["already_absent"],
+                rollback_class: RollbackClassV1.ReversibleGeneration
+            ))
+    if existing.owner != caller_owner:
+        return Err(install_error_v1(InstallErrorKindV1.ForeignOwnership, "owner", "refusing to remove component owned by " + existing.owner))
+    if existing.active_generation != "":
+        val gen_dir = _stage_gen_dir(provider, intent.component_id, existing.active_generation)
+        dir_remove_all(gen_dir)
+    val rpath = _receipt_path(provider, intent.component_id)
+    file_delete(rpath)
+    var retained = existing.retained_data
+    if keep_data:
+        retained = retained + ["state_kept:" + intent.component_id]
+    _write_journal(provider, intent.operation_id, InstallStatusV1.Aborted)?
+    Ok(InstallReceiptV1(
+        operation_id: intent.operation_id,
+        plan_digest: plan.plan_digest,
+        artifact_digests: [],
+        owner: caller_owner,
+        target_identity: intent.target.host_id,
+        previous_generation: existing.active_generation,
+        active_generation: "",
+        status: InstallStatusV1.Aborted,
+        owned_files: [],
+        native_package_ids: existing.native_package_ids,
+        service_ids: existing.service_ids,
+        retained_data: retained,
+        health_evidence: ["removed_cleanly"],
+        rollback_class: existing.rollback_class
+    ))
+
+pub fn install_provider_recover_v1(
+    provider: InstallProviderV1,
+    op_id: text
+) -> Result<InstallStatusV1, InstallErrorV1>:
+    install_validate_id_v1(op_id, "operation_id")?
+    val jpath = _journal_path(provider, op_id)
+    if not file_exists(jpath):
+        return Ok(InstallStatusV1.NeedsOperator)
+    val raw = match file_read_regular_no_follow_bounded(jpath, 4096):
+        case Ok(t): t
+        case Err(_): return Ok(InstallStatusV1.NeedsOperator)
+    for line in raw.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("status:"):
+            val s = trimmed.substring(7, trimmed.byte_len()).trim()
+            return install_status_parse_v1(s)
+    Ok(InstallStatusV1.NeedsOperator)

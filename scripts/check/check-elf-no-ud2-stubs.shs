@@ -1,0 +1,60 @@
+#!/bin/sh
+# check-elf-no-ud2-stubs.shs — fail when an x86-64 ELF contains functions whose
+# body is only a silent trap stub:
+#     push rbp ; mov rbp,rsp ; ud2
+# A stale seed's native freestanding backend emitted such stubs for functions
+# it could not lower (e.g. `-> text` functions returning multi-line raw string
+# literals, fixed in edc6f90c3). Calling one traps or returns garbage at boot,
+# so a kernel built by such a seed must fail loudly at build time.
+#
+# Usage: sh scripts/check/check-elf-no-ud2-stubs.shs <elf> [--list]
+# Env:   OBJDUMP=<objdump binary>  (default: llvm-objdump, then objdump)
+#        UD2_STUB_ALLOW=<n>        tolerated stub count (default 0)
+# Exit:  0 = no stubs (or <= allow), 1 = stubs found, 2 = usage/tool error.
+set -eu
+
+elf=${1:-}
+list=0
+[ "${2:-}" = "--list" ] && list=1
+[ -n "$elf" ] || { echo "usage: check-elf-no-ud2-stubs.shs <elf> [--list]" >&2; exit 2; }
+[ -f "$elf" ] || { echo "check-elf-no-ud2-stubs: ERROR — no such file: $elf" >&2; exit 2; }
+
+od=${OBJDUMP:-}
+if [ -z "$od" ]; then
+    for c in llvm-objdump objdump /usr/lib/llvm-23/bin/llvm-objdump /usr/lib/llvm-20/bin/llvm-objdump /usr/lib/llvm-18/bin/llvm-objdump; do
+        if command -v "$c" >/dev/null 2>&1; then od=$c; break; fi
+    done
+fi
+[ -n "$od" ] || { echo "check-elf-no-ud2-stubs: ERROR — no objdump found (set OBJDUMP)" >&2; exit 2; }
+
+allow=${UD2_STUB_ALLOW:-0}
+tmp=$(mktemp "${TMPDIR:-/tmp}/ud2stubs.XXXXXX")
+trap 'rm -f "$tmp" "$tmp.rc"' EXIT HUP INT TERM
+
+# Stream the disassembly (a desktop kernel disassembles to >100 MB; never
+# write it to disk). objdump's exit status goes through a side file because a
+# pipeline's $? is the last element's status.
+# For each "<sym>:" header, collect the first three instructions (normalized).
+{ "$od" -d --no-show-raw-insn -M intel "$elf" 2>/dev/null; echo $? >"$tmp.rc"; } | awk '
+function flush() { if (name != "" && n >= 3 && i1 == "push rbp" && i2 == "mov rbp,rsp" && i3 == "ud2") print name }
+/^[0-9a-fA-F]+ <.*>:$/ { flush(); name = $0; sub(/^[0-9a-fA-F]+ /, "", name); n = 0; i1 = i2 = i3 = ""; next }
+name != "" && /^ *[0-9a-fA-F]+:[ \t]/ {
+    if (n >= 3) next
+    line = $0; sub(/^ *[0-9a-fA-F]+:[ \t]+/, "", line); sub(/[ \t]*(#|<).*$/, "", line)
+    gsub(/[ \t]+/, " ", line); sub(/ $/, "", line); gsub(/, /, ",", line)
+    n++; if (n == 1) i1 = line; else if (n == 2) i2 = line; else i3 = line
+}
+END { flush() }' >"$tmp"
+rc=$(cat "$tmp.rc" 2>/dev/null || echo 1)
+[ "$rc" -eq 0 ] || { echo "check-elf-no-ud2-stubs: ERROR — $od failed on $elf (rc=$rc)" >&2; exit 2; }
+
+count=$(wc -l <"$tmp" | tr -d ' ')
+if [ "$list" -eq 1 ] || [ "$count" -gt "$allow" ]; then
+    cat "$tmp"
+fi
+echo "ud2_stub_count=$count elf=$elf"
+if [ "$count" -gt "$allow" ]; then
+    echo "check-elf-no-ud2-stubs: FAIL — $count function(s) compiled to 'push rbp; mov rbp,rsp; ud2' stubs (stale/broken seed backend?)" >&2
+    exit 1
+fi
+echo "check-elf-no-ud2-stubs: PASS"

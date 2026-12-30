@@ -1,0 +1,83 @@
+# Purpose and audience: compiler engineers verifying Decision 31 non-regression and frozen allowlist boundaries.
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: valid import disambiguation stays accepted and frozen src/os/tls13 stays warning-only
+
+Verifies that promoting W-HIR-IMPORT-NAME-001/002/003/004 to errors does not
+false-positive on valid code:
+- same definition reached through two routes/facades -> 0 errors
+- explicit import disambiguating two globs -> 0 errors
+- own declaration overriding imported conflict -> 0 errors
+- unused glob collision -> 0 errors
+- `pub` beating non-`pub` in either glob order -> 0 errors
+- generic/compatible extern signatures -> 0 errors
+- frozen `src/os/tls13/` path stays a `[W-HIR-IMPORT-NAME-` warning with 0 errors
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# @tag:imports
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+
+fn run_case(main_mod: text, main_path: text, main_src: text) -> ([text], [text]):
+    val log = Logger(level: 0)
+    val texts = [
+        "pub fn pick() -> i64:\n    1\n",
+        "pub fn pick() -> i64:\n    2\n",
+        "export use lib.a.\{pick\}\n",
+        "fn pick() -> i64:\n    3\n",
+        "extern fn rt_gen<T>(x: T) -> i64\n",
+        "extern fn rt_gen(x: i64) -> i64\n",
+        main_src
+    ]
+    val mods = ["lib.a", "lib.b", "lib.facade", "lib.priv", "lib.ext_g", "lib.ext_m", main_mod]
+    var builder = ModuleSurfaceBuilder.new()
+    var i = 0
+    while i < texts.len():
+        val path = if i == texts.len() - 1: main_path else: "src/" + mods[i].replace(".", "/") + ".spl"
+        val source = SourceFile(path: path, content: texts[i], module_name: mods[i])
+        val parsed = parse_full_frontend(texts[i], path, mods[i], log)
+        expect(builder.add_parsed_canonical(parsed, source, i, path).is_ok()).to_equal(true)
+        i = i + 1
+    var lowering = hirlowering_for_module(main_path, builder.finish().unwrap())
+    val _ = lowering.lower_module(parse_full_frontend(main_src, main_path, main_mod, log))
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs = errs.push(e.message)
+    var warns: [text] = []
+    for w in lowering.warnings:
+        warns = warns.push(w.message)
+    (errs, warns)
+
+describe "Decision 31 prevention for valid imports and frozen allowlist":
+    it "accepts two routes to one definition, explicit disambiguation, own decl, and unused glob":
+        val (e1, _) = run_case("app.main", "src/app/main.spl", "use lib.a.\{pick\}\nuse lib.facade.\{pick\}\n\nfn probe() -> i64:\n    pick()\n")
+        val (e2, _) = run_case("app.main", "src/app/main.spl", "use lib.a.*\nuse lib.b.*\nuse lib.b.\{pick\}\n\nfn probe() -> i64:\n    pick()\n")
+        val (e3, _) = run_case("app.main", "src/app/main.spl", "use lib.a.\{pick\}\nuse lib.b.\{pick\}\n\nfn pick() -> i64:\n    9\n\nfn probe() -> i64:\n    pick()\n")
+        val (e4, _) = run_case("app.main", "src/app/main.spl", "use lib.a.*\nuse lib.b.*\n\nfn probe() -> i64:\n    1\n")
+        expect(e1.len()).to_equal(0)
+        expect(e2.len()).to_equal(0)
+        expect(e3.len()).to_equal(0)
+        expect(e4.len()).to_equal(0)
+
+    it "accepts pub over non-pub in either glob order and generic extern signatures":
+        val (e1, _) = run_case("app.main", "src/app/main.spl", "use lib.a.*\nuse lib.priv.*\n\nfn probe() -> i64:\n    pick()\n")
+        val (e2, _) = run_case("app.main", "src/app/main.spl", "use lib.priv.*\nuse lib.a.*\n\nfn probe() -> i64:\n    pick()\n")
+        val (e3, _) = run_case("app.main", "src/app/main.spl", "use lib.ext_g.*\nuse lib.ext_m.*\n\nfn probe() -> i64:\n    1\n")
+        expect(e1.len()).to_equal(0)
+        expect(e2.len()).to_equal(0)
+        expect(e3.len()).to_equal(0)
+
+    it "keeps frozen src/os/tls13 files on warning level instead of hard error":
+        val (errs, warns) = run_case("os.tls13.sample", "src/os/tls13/sample.spl", "use lib.a.*\nuse lib.b.*\n\nfn probe() -> i64:\n    pick()\n")
+        expect(errs.len()).to_equal(0)
+        expect(warns.join("\n")).to_contain("[W-HIR-IMPORT-NAME-002]")

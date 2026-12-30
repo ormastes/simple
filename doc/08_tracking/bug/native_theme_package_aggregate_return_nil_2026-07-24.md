@@ -14,7 +14,9 @@ HEAD), and building one (cargo/bootstrap) is out of lane scope. The
 generated-snapshot startup bypass therefore remains in force. Status
 unchanged: OPEN, awaiting a native-capable verification lane.
 
-Status: VERIFICATION_PENDING (P2) — 2026-12-20 wave-c2a: 2-module native Stage-2 reproducer proved 70.backend return ABI is intact (rc=42 with SIMPLE_UNIT_TLDR_IMPORTS=0); cross-module offset-0 fallback traced to pre-621acf7a444 struct UnitTldrPlanV1 in Dec-18 Stage-2, awaiting rebuilt Stage-2/Stage-3 confirmation
+Status: VERIFICATION_PENDING (held 2026-12-23, vpclean-l1). Stage 2 now returns the cross-module package correctly. Missing: Stage 3 and a native build of theme_sync. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+Previous status: VERIFICATION_PENDING (P2) — 2026-12-20 wave-c2a: 2-module native Stage-2 reproducer proved 70.backend return ABI is intact (rc=42 with SIMPLE_UNIT_TLDR_IMPORTS=0); cross-module offset-0 fallback traced to pre-621acf7a444 struct UnitTldrPlanV1 in Dec-18 Stage-2, awaiting rebuilt Stage-2/Stage-3 confirmation
 boundary with the generated immutable `ThemeRenderSnapshot`.
 
 ## Reproduction

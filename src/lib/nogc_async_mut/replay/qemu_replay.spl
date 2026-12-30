@@ -4,12 +4,101 @@
 # replay. Composes QemuInstance (lifecycle), QmpClient (checkpoints),
 # and GdbMiClient (reverse execution during replay).
 
-use std.nogc_async_mut.io.process_ops.{shell}
+use std.nogc_async_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
 use std.nogc_sync_mut.replay.types.{ReplayConfig, ReplaySessionInfo, ReplayMode, Arch}
 use std.nogc_sync_mut.replay.backend.{ReplayBackend}
 use std.nogc_sync_mut.qemu.{QmpClient, qmp_connect, qmp_disconnect, qmp_savevm, qmp_loadvm, qmp_query_status}
+use std.nogc_sync_mut.qemu.qmp_client.{qmp_send}
 use std.nogc_async_mut_noalloc.qemu.mod.{QemuConfig, QemuArch, QemuInstance}
 use types.{PortNumber, Millis}
+
+val MAX_CHECKPOINT_NAME_BYTES: i64 = 128
+val MAX_CHECKPOINT_COUNT: i32 = 2147483647
+
+# ============================================================================
+# Validation helpers (shell-free, fail-closed)
+# ============================================================================
+
+fn _has_nul_or_ctrl(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _valid_checkpoint_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n <= 0 or n > MAX_CHECKPOINT_NAME_BYTES:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val ch = name.substring(i, i + 1)
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "-" or ch == "."
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _validate_replay_config(config: ReplayConfig) -> Result<(), text>:
+    if config.kernel_path.contains("\0"):
+        return Err("invalid kernel_path: contains NUL byte")
+    if config.trace_path.contains("\0"):
+        return Err("invalid trace_path: contains NUL byte")
+    if config.qmp_socket.contains("\0"):
+        return Err("invalid qmp_socket: contains NUL byte")
+    if _has_nul_or_ctrl(config.machine):
+        return Err("invalid machine: contains control character")
+    if _has_nul_or_ctrl(config.memory):
+        return Err("invalid memory: contains control character")
+    Ok(())
+
+fn _prepare_qmp_socket(config: ReplayConfig) -> Result<text, text>:
+    if config.qmp_socket.len() > 0:
+        return Ok(config.qmp_socket)
+    match secure_temp_dir("/tmp", "sreplay_qmp"):
+        case Ok(dir):
+            Ok("{dir}/qmp.sock")
+        case Err(msg):
+            Err("failed to create secure QMP directory: {msg}")
+
+fn _extract_qmp_return_text(reply: text) -> Result<text, text>:
+    if reply.contains("\"error\""):
+        return Err("QMP error: {reply}")
+    val marker = "\"return\""
+    val idx = reply.index_of(marker)
+    if idx < 0:
+        return Err("QMP reply missing return field")
+    val after_key = reply.substring(idx + marker.byte_len(), reply.byte_len())
+    val colon = after_key.index_of(":")
+    if colon < 0:
+        return Err("QMP reply malformed")
+    val rest = after_key.substring(colon + 1, after_key.byte_len()).trim()
+    if not rest.starts_with("\""):
+        return Ok("")
+    var parts: [text] = []
+    var i: i64 = 1
+    val n = rest.byte_len()
+    while i < n:
+        val ch = rest.substring(i, i + 1)
+        if ch == "\"":
+            break
+        if ch == "\\" and i + 1 < n:
+            val nxt = rest.substring(i + 1, i + 2)
+            if nxt == "n":
+                parts.push("\n")
+            elif nxt == "r":
+                parts.push("\r")
+            elif nxt == "t":
+                parts.push("\t")
+            else:
+                parts.push(nxt)
+            i = i + 2
+        else:
+            parts.push(ch)
+            i = i + 1
+    Ok(parts.join(""))
+
+fn _qmp_info_snapshots_payload() -> text:
+    val lb = "{"
+    val rb = "}"
+    lb + "\"execute\": \"human-monitor-command\", \"arguments\": " + lb + "\"command-line\": \"info snapshots\"" + rb + rb
 
 # ============================================================================
 # Arch conversion helper
@@ -59,14 +148,18 @@ impl QemuReplayBackend:
         )
 
     fn start_recording(config: ReplayConfig) -> Result<ReplaySessionInfo, text>:
+        match _validate_replay_config(config):
+            case Err(msg):
+                return Err(msg)
+            case Ok(_):
+                pass
         val qemu_arch = replay_arch_to_qemu(config.arch)
 
-        # Generate QMP socket path if not provided
-        val ts = shell("date +%s%N").stdout.trim()
-        val qmp_sock = if config.qmp_socket.len() > 0:
-            config.qmp_socket
-        else:
-            "/tmp/sreplay_qmp_{ts}.sock"
+        # Generate QMP socket path in a private 0700 temp directory if not provided
+        val ts = "{time_now_nanos()}"
+        val qmp_sock = match _prepare_qmp_socket(config):
+            case Ok(p): p
+            case Err(msg): return Err(msg)
 
         val qemu_config = QemuConfig.for_replay_record(
             qemu_arch,
@@ -108,14 +201,18 @@ impl QemuReplayBackend:
         Ok(session)
 
     fn start_replay(config: ReplayConfig) -> Result<ReplaySessionInfo, text>:
+        match _validate_replay_config(config):
+            case Err(msg):
+                return Err(msg)
+            case Ok(_):
+                pass
         val qemu_arch = replay_arch_to_qemu(config.arch)
 
-        # Generate socket path
-        val ts = shell("date +%s%N").stdout.trim()
-        val qmp_sock = if config.qmp_socket.len() > 0:
-            config.qmp_socket
-        else:
-            "/tmp/sreplay_qmp_{ts}.sock"
+        # Generate socket path in a private 0700 temp directory if not provided
+        val ts = "{time_now_nanos()}"
+        val qmp_sock = match _prepare_qmp_socket(config):
+            case Ok(p): p
+            case Err(msg): return Err(msg)
 
         val gdb_port = if config.gdb_port > 0: config.gdb_port else: 1234
 
@@ -184,6 +281,10 @@ impl QemuReplayBackend:
         Ok(nil)
 
     fn save_checkpoint(name: text) -> Result<text, text>:
+        if not _valid_checkpoint_name(name):
+            return Err("invalid checkpoint name")
+        if self.checkpoint_counter >= MAX_CHECKPOINT_COUNT:
+            return Err("checkpoint counter overflow")
         match self.qmp:
             case Some(client):
                 val ok = qmp_savevm(client, name)
@@ -191,7 +292,9 @@ impl QemuReplayBackend:
                     self.checkpoint_counter = self.checkpoint_counter + 1
                     match self.session:
                         case Some(s):
-                            s.checkpoint_count = self.checkpoint_counter
+                            var counted = s
+                            counted.checkpoint_count = self.checkpoint_counter
+                            self.session = Some(counted)
                         case None:
                             pass
                     Ok("checkpoint '{name}' saved")
@@ -201,6 +304,8 @@ impl QemuReplayBackend:
                 Err("QMP not connected")
 
     fn restore_checkpoint(name: text) -> Result<text, text>:
+        if not _valid_checkpoint_name(name):
+            return Err("invalid checkpoint name")
         match self.qmp:
             case Some(client):
                 val ok = qmp_loadvm(client, name)
@@ -214,9 +319,14 @@ impl QemuReplayBackend:
     fn list_checkpoints() -> Result<[text], text>:
         match self.qmp:
             case Some(client):
-                val result = shell("echo 'info snapshots' | socat - UNIX:{client.socket_path} 2>/dev/null")
+                val (reply, err, code) = qmp_send(client, _qmp_info_snapshots_payload())
+                if code != 0:
+                    return Err("failed to query snapshots: {err}")
+                val body = match _extract_qmp_return_text(reply):
+                    case Ok(t): t
+                    case Err(msg): return Err(msg)
                 var names: [text] = []
-                for line in result.stdout.split("\n"):
+                for line in body.split("\n"):
                     val trimmed = line.trim()
                     if trimmed.len() > 0 and not trimmed.starts_with("List"):
                         names.push(trimmed)

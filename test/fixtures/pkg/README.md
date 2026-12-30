@@ -1,5 +1,24 @@
 # Signed registry fixture
 
+## Plan A (#784) resolver oracle
+
+`oracle_registry_resolver_plan_a.py` is an independent stdlib-only Python
+oracle for `src/lib/nogc_sync_mut/package/resolver.spl`. It mirrors SemVer
+2.0.0 ordering, caret/tilde/range constraint matching, prerelease policy,
+preferred-lock candidate promotion, version-desc/digest-asc deterministic
+ordering, backtracking conflict collection, and frozen replay validation,
+then asserts the acceptance-matrix expectations encoded in
+`test/01_unit/lib/nogc_sync_mut/package/resolver_graph_spec.spl` (conflict /
+cycle / prerelease / frozen replay / un-lockable refusal / Ex5-6 lock anchor).
+
+```text
+python test/fixtures/pkg/oracle_registry_resolver_plan_a.py
+```
+
+No binary, network, or filesystem state is required; it prints one PASS/FAIL
+line per case and a final `ORACLE: PASS/FAIL` verdict with a nonzero exit on
+any failure.
+
 ## Windows-native remote-review mock
 
 `verify_review_remote.py` accepts `--mock-launcher=ABSOLUTE_EXE` on Windows.

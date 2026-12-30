@@ -10,6 +10,8 @@ use compiler.frontend.core.lexer.lex_mark_current_token_as_generic_close
 use compiler.core.tokens.{tok_kind_name, keyword_lookup}
 use compiler.core.tokens.{TOK_IDENT, TOK_STRING_LIT}
 use compiler.core.tokens.{TOK_KW_FN, TOK_KW_VAL, TOK_KW_VAR, TOK_KW_LAZY, TOK_KW_STATIC, TOK_KW_ME}
+use compiler.core.tokens.{TOK_KW_PUB, TOK_KW_ASYNC}
+use compiler.core._ParserDecls.enum_module_body.{parse_top_level_visibility}
 use compiler.core.tokens.{TOK_KW_USE, TOK_KW_EXPORT}
 use compiler.core.tokens.{TOK_KW_FOR, TOK_KW_WHERE, TOK_KW_TYPE}
 use compiler.core.tokens.{TOK_STAR, TOK_PLUS, TOK_MINUS, TOK_SLASH, TOK_ASSIGN, TOK_ARROW, TOK_SHR}
@@ -39,14 +41,15 @@ use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_sn
 use compiler.core.parser.{parser_tok_save, parser_tok_restore}
 use compiler.core.parser.{parser_skip_newlines, parser_skip_newlines_and_semicolons}
 use compiler.frontend.core.parser_stmts.{parse_block}
-use compiler.frontend.core.parser_stmts.{struct_zero_expr_v1, fixed_array_no_init_default_expr, var_no_init_default_expr, noinit_robust_mode_v1}
+use compiler.frontend.core.parser_stmts.{struct_zero_expr_v1, fixed_array_no_init_default_expr, var_no_init_default_expr, no_init_dynamic_array_error, noinit_robust_mode_v1}
 use compiler.core.ast.{expr_int_lit}
 use compiler.core.ast.{decl_use_import, decl_set_lazy, decl_export_names, decl_set_asm_placement}
 use compiler.frontend.core.static_lock_level_metadata.{lock_level_pending_take, lock_level_record}
 use compiler.frontend.core.lock_level_parser.{lock_level_reject_non_function}
 use compiler.core.ast.{decl_get_imports, decl_get_name, module_add_decl}
+use compiler.frontend.desugar.placeholder_lambda.{transform_placeholder_lambda}
 use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
-use compiler.core.ast.{decl_fn, decl_impl_block, decl_ce_block, decl_set_impl_trait_type, decl_set_type_params, decl_set_type_param_constraints}
+use compiler.core.ast.{decl_fn, decl_fn_alias, decl_impl_block, decl_ce_block, decl_set_impl_trait_type, decl_set_type_params, decl_set_type_param_constraints, decl_mark_impl_target_concrete_v1}
 use compiler.frontend.core._Ast.decl_nodes.{decl_impl_block_typed}
 use compiler.core.ast.{decl_set_param_defaults, decl_set_param_muts, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
@@ -401,7 +404,7 @@ fn parse_val_decl() -> i64:
         type_tag = parser_parse_type_with_union()
 
     parser_expect(100)
-    val init = parse_expr()
+    val init = transform_placeholder_lambda(parse_expr())
     if annotation_continuation:
         parser_skip_newlines()
         parser_expect(TOK_DEDENT)
@@ -514,10 +517,11 @@ fn parse_var_decl() -> i64:
                 val scalar_init = var_no_init_default_expr(type_tag, false, 0, -1)
                 val scalar_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
                 return decl_var_binding(name, type_tag, scalar_init, scalar_span)
-            parser_error("initializer required: this declared type (e.g. fn type, text, Option, dynamic array) has no safe zero value; nil is only allowed in unsafe")
+            if not no_init_dynamic_array_error(type_tag, fixed_array_elem):
+                parser_error("initializer required: this declared type (e.g. fn type, text, Option) has no safe zero value; nil is only allowed in unsafe")
 
     parser_expect(100)
-    val init = parse_expr()
+    val init = transform_placeholder_lambda(parse_expr())
     if annotation_continuation:
         parser_skip_newlines()
         parser_expect(TOK_DEDENT)
@@ -584,6 +588,32 @@ fn parse_class_body_method_typed(struct_name: text, is_static: bool, is_me: bool
         parser_expect(6)
     else:
         parser_advance()
+
+    # Method alias in class/impl body: `fn new_method = old_method`
+    if not is_static and not is_me and par_kind_get() == TOK_ASSIGN:
+        val ma_line = par_line_get()
+        val ma_col = par_col_get()
+        val ma_start = lex_token_start_get()
+        parser_advance()
+        val target_method = declaration_identifier_text(par_kind_get(), par_text_get())
+        if target_method == "" or par_line_get() != ma_line:
+            parser_error("expected target method name after '=' in method alias `" + method_name + "`")
+        else:
+            parser_advance()
+            if par_kind_get() == TOK_DOT:
+                parser_error('method alias target must be a simple identifier')
+                while par_kind_get() == TOK_DOT:
+                    parser_advance()
+                    if declaration_identifier_text(par_kind_get(), par_text_get()) != "":
+                        parser_advance()
+        val ma_span = flat_span_new(ma_start, lex_token_start_get(), ma_line, ma_col)
+        val alias_m = decl_fn_alias(method_name, target_method, ma_span)
+        val pending_member = parser_pending_member_asm_placement()
+        if pending_member != "":
+            decl_set_asm_placement(alias_m, pending_member)
+        parser_clear_pending_member_attrs_v1()
+        representation_declaration_end_v1(representation_owner, alias_m, method_name)
+        return alias_m
 
     # Parse optional type parameters: fn map<U>(...)
     val parsed_type_params = parse_type_params_with_trait_bounds()
@@ -887,6 +917,9 @@ fn impl_target_binds_positionally(explicit_params: [text]) -> bool:
     true
 
 fn parse_impl_decl() -> i64:
+    # `@unsafe(...)` on an impl header must not reach its first member: a
+    # member carries its own.
+    parser_reset_pending_unsafe()
     # impl StructName:  |  impl TraitName for StructName:
     # The impl block is the lexical owner of its methods: push a frame named
     # after the impl target so representation_method_begin_v1 binds them as
@@ -914,10 +947,14 @@ fn parse_impl_decl() -> i64:
     val head_snap = lex_snapshot_save()
     val (head_tok_nums, head_tok_text) = parser_tok_save()
     var head_applied = false
+    # The target applies arguments that are not the impl's own parameters
+    # (decl_mark_impl_target_concrete_v1).
+    var target_concrete = false
     if par_kind_get() == TOK_IDENT:
-        head_params = parse_impl_target_type(type_params.len() > 0)
+        head_params = parse_impl_target_type(type_params.len() > 0, false)
         head_applied = impl_target_state.par_impl_target_applied
         inherent_target_opaque = not impl_target_binds_positionally(type_params)
+        target_concrete = impl_target_state.par_impl_target_applied and not impl_target_state.par_impl_target_plain
     else:
         target_type = parser_parse_type()
         impl_type_tag = target_type
@@ -947,12 +984,16 @@ fn parse_impl_decl() -> i64:
             target_type = -1
             impl_type_tag = -1
             inherent_target_opaque = false
-            self_params = parse_impl_target_type(type_params.len() > 0)
+            self_params = parse_impl_target_type(type_params.len() > 0, false)
+            target_concrete = impl_target_state.par_impl_target_applied and not impl_target_state.par_impl_target_plain
         else:
             target_type = parser_parse_type()
             impl_type_tag = target_type
-        for p in self_params:
-            head_params.push(p)
+            target_concrete = false
+        # Trait type arguments in `impl Owner<Point> for XCell:` are concrete
+        # applications, not generic binders of the impl block; only the target's
+        # own head params (`self_params`) can bind impl parameters implicitly.
+        head_params = self_params
     else:
         lex_snapshot_commit(head_snap)
     skip_impl_where_clause()
@@ -975,8 +1016,6 @@ fn parse_impl_decl() -> i64:
 
         # Skip docstrings in impl body
         if par_kind_get() == 3:
-            parser_clear_pending_member_attrs_v1()
-            parser_reset_pending_unsafe()
             parser_advance()
             parser_skip_newlines_and_semicolons()
             continue
@@ -1045,7 +1084,17 @@ fn parse_impl_decl() -> i64:
             # records exactly as it does for class bodies.
             if parser_parse_member_attribute():
                 continue
+        elif par_kind_get() == TOK_KW_PUB or (par_kind_get() == TOK_IDENT and par_text_get() == "pri"):
+            # A visibility stands between the attributes and the method: the
+            # attributes stay, else `attr(guarded)` advice skips the method.
+            parse_top_level_visibility()
+        elif par_kind_get() == TOK_KW_ASYNC:
+            parser_advance()
         else:
+            if parser_pending_member_asm_placement() != "":
+                parser_error("attribute is not followed by a method in impl body")
+            elif par_text_get() == "unsafe" or par_text_get() == "extern":
+                parser_error("unexpected `" + par_text_get() + "` before a method")
             # Skip unknown tokens in impl body gracefully
             parser_clear_pending_member_attrs_v1()
             parser_reset_pending_unsafe()
@@ -1072,6 +1121,8 @@ fn parse_impl_decl() -> i64:
     decl_set_type_param_constraints(impl_idx, all_constraints)
     if trait_name != "":
         decl_set_impl_trait_type(impl_idx, trait_name, trait_type_tag)
+    if target_concrete:
+        decl_mark_impl_target_concrete_v1(impl_idx)
     representation_declaration_end_v1(representation_owner, impl_idx, target_name)
     impl_idx
 

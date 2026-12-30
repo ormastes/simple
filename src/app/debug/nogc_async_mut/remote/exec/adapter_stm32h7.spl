@@ -6,7 +6,10 @@
 #
 # Feature ID: #RJE-011
 
-use std.io_runtime.{shell}
+use std.io.{thread_sleep_ms}
+use std.nogc_async_mut.io.process_ops.{process_run, process_spawn_async, process_kill}
+use std.nogc_async_mut.net_service.client.{net_connect_wait, net_target_plain}
+use std.common.string_core.{char_from_code}
 use std.nogc_async_mut.debug.remote.exec.types.{
     MemoryMap, Architecture, arm_reg_name
 }
@@ -23,6 +26,31 @@ fn default_stm32h7_telnet_port() -> i32:
 
 fn default_stm32h7_tcl_port() -> i32:
     26666
+
+val STM32H7_MAX_SLEEP_MS: i64 = 600000
+val STM32H7_MAX_TELNET_BYTES: i64 = 65536
+
+fn _h7_has_ctrl(value: text) -> bool:
+    value.contains("\0") or value.contains("\r") or value.contains("\n")
+
+fn _h7_valid_port(port: i32) -> bool:
+    port > 0 and port <= 65535
+
+fn _h7_bytes_to_text(bytes: [u8]) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < bytes.len():
+        val b = bytes[i] as i64
+        if b == 10:
+            parts.push("\n")
+        elif b == 13:
+            parts.push("\r")
+        elif b == 9:
+            parts.push("\t")
+        else:
+            parts.push(char_from_code(b))
+        i = i + 1
+    parts.join("")
 
 fn stm32h7_board_cfg() -> text:
     "board/stm32h7x3i_eval.cfg"
@@ -60,8 +88,8 @@ class Stm32H7Adapter:
         )
 
     fn is_available() -> bool:
-        val result = shell("command -v openocd >/dev/null 2>&1")
-        result.exit_code == 0
+        val (_, _, exit_code) = process_run("which", ["openocd"])
+        exit_code == 0
 
     fn capability_report() -> CapabilityReport:
         probe_openocd()
@@ -69,18 +97,24 @@ class Stm32H7Adapter:
     me connect() -> Result<text, text>:
         if not self.is_available():
             return Err("openocd not available")
+        if not _h7_valid_port(self.gdb_port) or not _h7_valid_port(self.telnet_port) or not _h7_valid_port(self.tcl_port):
+            return Err("invalid OpenOCD port configuration")
 
-        val cmd = "openocd -f {stm32h7_board_cfg()} -c 'adapter serial {stm32h7_stlink_serial()}' -c 'gdb_port {self.gdb_port}' -c 'telnet_port {self.telnet_port}' -c 'tcl_port {self.tcl_port}' >/dev/null 2>&1 & echo $!"
-        val start = shell(cmd)
-        val pid_text = start.stdout.trim()
-        self.openocd_pid = if pid_text.len() > 0: parse_i64(pid_text) else: -1
+        val args = [
+            "-f", stm32h7_board_cfg(),
+            "-c", "adapter serial {stm32h7_stlink_serial()}",
+            "-c", "gdb_port {self.gdb_port}",
+            "-c", "telnet_port {self.telnet_port}",
+            "-c", "tcl_port {self.tcl_port}",
+        ]
+        self.openocd_pid = process_spawn_async("openocd", args)
 
         if self.openocd_pid <= 0:
             return Err("failed to launch OpenOCD")
 
         var tries = 0
         while tries < 25:
-            shell("sleep 0.2")
+            thread_sleep_ms(200)
             val halt = self.telnet_cmd("reset halt")
             if halt.contains("halted"):
                 self.connected = true
@@ -97,14 +131,43 @@ class Stm32H7Adapter:
     me stop_openocd():
         if self.openocd_pid > 0:
             self.telnet_cmd("shutdown")
-            shell("kill {self.openocd_pid} >/dev/null 2>&1 || true")
-            shell("sleep 0.1")
-            shell("kill -9 {self.openocd_pid} >/dev/null 2>&1 || true")
+            process_kill(self.openocd_pid)
+            thread_sleep_ms(100)
+            process_kill(self.openocd_pid)
             self.openocd_pid = 0
 
     fn telnet_cmd(cmd: text) -> text:
-        val result = shell("echo '{cmd}' | nc -q 1 localhost {self.telnet_port} 2>/dev/null")
-        result.stdout
+        if _h7_has_ctrl(cmd) or not _h7_valid_port(self.telnet_port):
+            return ""
+        val conn = net_connect_wait(net_target_plain("127.0.0.1", self.telnet_port as i64, 1000))
+        match conn:
+            Ok(c):
+                var stream = c
+                val line = "{cmd}\n"
+                var payload: [u8] = []
+                var pi = 0
+                while pi < line.byte_len():
+                    payload.push(line.byte_at(pi) as u8)
+                    pi = pi + 1
+                stream.write(payload, 1000)
+                var parts: [text] = []
+                var total: i64 = 0
+                while total < STM32H7_MAX_TELNET_BYTES:
+                    val read_res = stream.read(4096, 1000)
+                    match read_res:
+                        Ok(chunk):
+                            if chunk.len() == 0:
+                                break
+                            parts.push(_h7_bytes_to_text(chunk))
+                            total = total + chunk.len()
+                            if chunk.len() < 4096:
+                                break
+                        Err(_):
+                            break
+                stream.close()
+                parts.join("")
+            Err(_):
+                ""
 
     fn write_code(addr: i64, bytes: [i32]) -> Result<text, text>:
         if not self.connected:
@@ -166,10 +229,10 @@ class Stm32H7Adapter:
     fn wait_halt(timeout_ms: i64) -> Result<text, text>:
         if not self.connected:
             return Err("not connected")
-        val secs = if timeout_ms <= 0: 1 else:
-            val whole = timeout_ms / 1000
-            if whole < 1: 1 else: whole
-        shell("sleep {secs}")
+        var sleep_ms = if timeout_ms <= 0: 1000 else: timeout_ms
+        if sleep_ms > STM32H7_MAX_SLEEP_MS:
+            sleep_ms = STM32H7_MAX_SLEEP_MS
+        thread_sleep_ms(sleep_ms)
         Ok("halted")
 
     fn create_manager() -> Result<RemoteExecutionManager, text>:
@@ -190,7 +253,7 @@ class Stm32H7Adapter:
     fn create_replay_controller() -> HardwareReplayController:
         HardwareReplayController.create(
             16,
-            self.read_register(_1 as i64),
+            \reg: self.read_register(reg as i64),
             \reg, val_: self.write_register(reg as i64, val_),
             \addr, size: self.read_code(addr, size as i64),
             \addr, bytes: self.write_code(addr, bytes))

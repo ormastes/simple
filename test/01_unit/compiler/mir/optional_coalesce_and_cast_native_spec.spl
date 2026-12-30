@@ -1,0 +1,238 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Optional coalesce and cast in native code
+
+Regression coverage for:
+- `native_generic_optional_argument_untyped_2026-12-24`: `id(o) ?? "none"` for `o: text?`
+- `native_generic_result_of_optional_element_coalesce_is_address_2026-12-24`: `head(a) ?? 9` for `a: [i64?]`
+- `native_result_coalesce_is_a_wrong_value_2026-12-24`: residual 3 (`t.get() ?? t.get2()` refused)
+- `native_cast_of_optional_read_other_kinds_wrong_2026-12-24`: `ns.last() as text` (and enum/text/unit casts)
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val P1_GENERIC_OPTIONAL_ARG = """
+struct H:
+    o: i64?
+
+fn id<T>(x: T) -> T:
+    x
+
+fn whole(o: i64?) -> i64: id(o) ?? 0
+
+fn word(o: text?) -> text: id(o) ?? "none"
+
+fn real(o: f64?) -> f64: id(o) ?? 0.5
+
+fn main() -> i64:
+    val xs: [i64?] = [7, nil]
+    val h = H(o: 9)
+    print "{whole(3)} {word("q" + "r")} {real(2.5)} {id(xs[0]) ?? 0} {id(h.o) ?? 0}"
+    print "{whole(None)} {word(None)} {real(None)} {id(xs[1]) ?? 0}"
+    val d: Dict<text, i64?> = {"k": 5, "n": None}
+    val dt: Dict<text, text?> = {"k": "hi", "n": None}
+    print "{id(d["k"]) ?? 0} {id(d["n"]) ?? 0} {id(dt["k"]) ?? "none"} {id(dt["n"]) ?? "none"}"
+    0
+"""
+
+val P1_GENERIC_OPTIONAL_LOCAL_AND_UNANN = """
+struct H2:
+    o: i64?
+    ot: text?
+    of: f64?
+    ob: bool?
+
+fn id<T>(x: T) -> T:
+    x
+
+fn head<T>(xs: [T]) -> T:
+    xs[0]
+
+fn via_local_i(o: i64?) -> i64:
+    val r = id(o)
+    r ?? 0
+
+fn via_local_t(o: text?) -> text:
+    val r = id(o)
+    r ?? "none"
+
+fn via_local_f(o: f64?) -> f64:
+    val r = id(o)
+    r ?? 0.5
+
+fn via_ifval_t(o: text?) -> text:
+    val r = id(o)
+    if val v = r:
+        return v
+    "none"
+
+fn main() -> i64:
+    val xs: [i64?] = [7, None]
+    val ts: [text?] = ["ab", None]
+    val d: Dict<text, i64?> = {"k": 5, "n": None}
+    val dt: Dict<text, text?> = {"k": "hi", "n": None}
+    val v_dk = d["k"]
+    val v_dtk = dt["k"]
+    val h = H2(o: 9, ot: "xy", of: 1.5, ob: true)
+    val ot: text? = "q" + "r"
+    val o_empty: text? = ""
+    val o_none: text? = None
+    val o_three: i64? = 3
+    val o_zero: i64? = 0
+    val o_false: bool? = false
+    print "local {via_local_i(3)} {via_local_t("q" + "r")} {via_local_t(None)} {via_local_f(2.5)}"
+    print "ifval {via_ifval_t("q" + "r")} {via_ifval_t(None)}"
+    print "containers {head(xs) ?? 0} {id(ts[0]) ?? "none"} {id(v_dk) ?? 0} {id(v_dtk) ?? "none"} {id(h.ot) ?? "none"}"
+    print "unann {id(ot) ?? "none"} {id(id(ot)) ?? "none"} [{id(o_empty) ?? "none"}] {id(o_none) ?? "none"} {id(o_three) ?? 9} {id(o_zero) ?? 9} {id(o_false) ?? true}"
+    0
+"""
+
+val P2_GENERIC_NESTED_OPTIONAL = """
+fn head<T>(xs: [T]) -> T?:
+    if xs.len() == 0:
+        return None
+    Some(xs[0])
+
+fn main():
+    val p: [i64] = [5]
+    val e: [i64] = []
+    print "plain {head(p) ?? 9} {head(e) ?? 9}"
+    val a: [i64?] = [Some(5)]
+    val b: [i64?] = [None]
+    val c: [i64?] = []
+    val ra = head(a) ?? 9
+    val rb = head(b) ?? 9
+    print "some {ra} {ra:?} {ra.is_some()} {ra ?? 0}"
+    print "none {rb} {rb:?} {rb.is_none()} {rb ?? 0}"
+    print "empty {head(c) ?? 9} {head(c) ?? 3}"
+"""
+
+val P2_NESTED_OPTIONAL_FALLBACK = """
+fn head<T>(xs: [T]) -> T?:
+    if xs.len() == 0:
+        return None
+    Some(xs[0])
+
+fn with_param(c: [i64?], d: i64?) -> i64?:
+    head(c) ?? d
+
+fn with_nil(c: [i64?]) -> i64?:
+    head(c) ?? nil
+
+fn with_sentinel(c: [i64?]) -> i64?:
+    head(c) ?? 3
+
+fn main():
+    val a: [i64?] = [Some(5)]
+    val b: [i64?] = [None]
+    val c: [i64?] = []
+    val rn = with_nil(c)
+    print "nil {rn} {rn:?} {rn.is_none()} {rn ?? 0}"
+    val rns = with_nil(a)
+    print "nil_some {rns} {rns:?} {rns.is_some()} {rns ?? 0}"
+    val rps = with_param(c, Some(5))
+    print "param_some {rps} {rps:?} {rps.is_some()} {rps ?? 0}"
+    val rpn = with_param(c, None)
+    print "param_none {rpn} {rpn:?} {rpn.is_none()} {rpn ?? 0}"
+    val rpb = with_param(b, Some(5))
+    print "param_inner_none {rpb} {rpb:?} {rpb.is_none()} {rpb ?? 0}"
+    val rs = with_sentinel(c)
+    print "sent3 {rs} {rs:?} {rs.is_some()} {rs ?? 0}"
+"""
+
+val P3_METHOD_RESULT_COALESCE = """
+class T:
+    n: i64
+    fn get() -> Result<i64, text>:
+        if self.n > 0: Ok(self.n) else: Err("bad")
+    fn get2() -> Result<i64, text>: Ok(9)
+
+fn main():
+    val t = T(n: 4)
+    val u = T(n: 0)
+    val a = t.get() ?? t.get2()
+    val b = u.get() ?? u.get2()
+    print "{a ?? 0} {b ?? 0}"
+"""
+
+val P3_LIST_OF_RESULT_COALESCE = """
+fn main():
+    val xs: [Result<i64, text>] = [Ok(4)]
+    val ys: [Result<i64, text>] = []
+    val fallback: Result<i64, text> = Ok(9)
+    val a: Result<i64, text> = xs.first() ?? fallback
+    val b: Result<i64, text> = ys.first() ?? fallback
+    print "{a ?? 0} {b ?? 0}"
+"""
+
+val P4_CAST_OPTIONAL_READ = """
+enum Color:
+    Red
+    Green
+
+unit Dist: i64
+
+fn main():
+    val es: [Color] = [Color.Red, Color.Green]
+    print "enum {es.last() as i64}"
+    val ts: [text] = ["7", "42"]
+    print "text {i64(ts.last())}"
+    val ns: [i64] = [3, 7]
+    val t = ns.last() as text
+    print "totext {t} {t.len()}"
+    val d = ns.first() as Dist
+    print "unit {d.value + 2}"
+    val fs: [f64] = [1.5, 2.5]
+    val bs: [bool] = [false, true]
+    val us: [u64] = [1u64, 7u64]
+    val pt: text = 42 as text
+    print "more {fs.last() as text} {bs.last() as text} {us.last() as text} {pt}"
+"""
+
+val P4_CAST_OPTIONAL_EMPTY = """
+fn main():
+    val ns: [i64] = []
+    val t = ns.last() as text
+    print "reached {t}"
+"""
+
+describe "Optional coalesce and cast, native":
+    if host_os() != "linux":
+        skip("unwraps text optional returned through generic id<T>", "the link line uses Linux linker flags")
+    else:
+        it "unwraps text, scalar, array and field optionals returned through generic id<T>":
+            val expected = "3 qr 2.5 7 9\n0 none 0.5 0\n5 0 hi none\n"
+            expect(native_program_output(P1_GENERIC_OPTIONAL_ARG, "opt_coalesce_p1")).to_equal(expected)
+
+        it "preserves text? and scalar? through bound locals, chained id, containers and sentinel payloads":
+            val expected = "local 3 qr none 2.5\nifval qr none\ncontainers 7 ab 5 hi xy\nunann qr qr [] none 3 0 false\n"
+            expect(native_program_output(P1_GENERIC_OPTIONAL_LOCAL_AND_UNANN, "opt_coalesce_p1_local")).to_equal(expected)
+
+        it "opens one level of T?? returned by generic head<T> over [i64?]":
+            val expected = "plain 5 9\nsome 5 Option::Some(5) true 5\nnone nil Option::None true 0\nempty 9 3\n"
+            expect(native_program_output(P2_GENERIC_NESTED_OPTIONAL, "opt_coalesce_p2")).to_equal(expected)
+
+        it "preserves nil and optional param fallbacks while keeping sentinel 3 as Some(3)":
+            val expected = "nil nil Option::None true 0\nnil_some 5 Option::Some(5) true 5\nparam_some 5 Option::Some(5) true 5\nparam_none nil Option::None true 0\nparam_inner_none nil Option::None true 0\nsent3 3 Option::Some(3) true 3\n"
+            expect(native_program_output(P2_NESTED_OPTIONAL_FALLBACK, "opt_coalesce_p2_fallback")).to_equal(expected)
+
+        it "refuses a method returning Result coalesced with another Result":
+            val out = native_program_output(P3_METHOD_RESULT_COALESCE, "opt_coalesce_p3_method")
+            expect(out).to_contain("the default of `??` on a Result is the plain value, not another Result; use match")
+
+        it "keeps array.first() ?? fallback working for [Result<i64, text>]":
+            expect(native_program_output(P3_LIST_OF_RESULT_COALESCE, "opt_coalesce_p3_list")).to_equal("4 9\n")
+
+        it "casts optional reads of enum, text, unit and scalar-to-text elements":
+            val expected = "enum 1\ntext 42\ntotext 7 1\nunit 5\nmore 2.5 true 7 42\n"
+            expect(native_program_output(P4_CAST_OPTIONAL_READ, "opt_cast_p4")).to_equal(expected)
+
+        it "traps on empty array cast to text":
+            val out = native_program_output(P4_CAST_OPTIONAL_EMPTY, "opt_cast_p4_empty")
+            expect(out.starts_with("exit ")).to_equal(true)
+            expect(out.contains("reached")).to_equal(false)

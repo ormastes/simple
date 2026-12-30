@@ -1,0 +1,78 @@
+# @cover src/compiler/80.driver/cache/native_build_environment_identity.spl
+# @cover src/compiler/70.backend/backend/io_compat.spl
+# doc/08_tracking/bug/db/native_object_cache_key_hashes_path_text_2026-12-23.sdn
+#
+# The native module environment fingerprint excludes raw PATH text and instead
+# hashes the resolved object-emitting tools (`llc`, `clang`) by path + content
+# SHA-256 digest. Nonexistent PATH entries leave the module key stable while
+# replaced tool binaries move it.
+use std.spec.*
+use std.io_runtime.{file_write, dir_create_all, dir_remove_all, process_run_timeout, getpid, host_os}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.cache.native_build_environment_identity.{
+    native_build_environment_snapshot_fingerprint_v1,
+    native_build_module_environment_snapshot_fingerprint_v1
+}
+
+fn _make_stub_tool(dir: text, name: text, content: text) -> text:
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name
+    file_write(path, content)
+    val (_, _, _) = process_run_timeout("chmod", ["+x", path], 10000)
+    path
+
+describe "native module environment fingerprint PATH invariance":
+    it "ignores nonexistent PATH entries while keeping full-build fingerprint distinct":
+        val root = "{get_temp_dir()}/w11_cache_path_{getpid()}_a"
+        val _ = _make_stub_tool(root, "llc", "#!/bin/sh\necho llc-v1\n")
+        val _ = _make_stub_tool(root, "clang", "#!/bin/sh\necho clang-v1\n")
+        val missing = root + "/does_not_exist"
+        val sep = if host_os() == "windows": ";" else: ":"
+        val s_base: [(text, text)] = [("PATH", root), ("SIMPLE_ABI_POLICY", "v1")]
+        val s_tail: [(text, text)] = [("PATH", root + sep + missing), ("SIMPLE_ABI_POLICY", "v1")]
+        val s_head: [(text, text)] = [("PATH", missing + sep + root), ("SIMPLE_ABI_POLICY", "v1")]
+        val m_base = native_build_module_environment_snapshot_fingerprint_v1(s_base)
+        val m_tail = native_build_module_environment_snapshot_fingerprint_v1(s_tail)
+        val m_head = native_build_module_environment_snapshot_fingerprint_v1(s_head)
+        expect(m_base.valid).to_equal(true)
+        expect(m_tail.digest).to_equal(m_base.digest)
+        expect(m_head.digest).to_equal(m_base.digest)
+        val f_base = native_build_environment_snapshot_fingerprint_v1(s_base)
+        val f_tail = native_build_environment_snapshot_fingerprint_v1(s_tail)
+        expect(f_base.digest == f_tail.digest).to_equal(false)
+        val _ = dir_remove_all(root)
+
+    it "changes module fingerprint when resolved llc binary content changes":
+        val root = "{get_temp_dir()}/w11_cache_path_{getpid()}_b"
+        val d1 = root + "/v1"
+        val d2 = root + "/v2"
+        val p1 = _make_stub_tool(d1, "llc", "#!/bin/sh\necho llc-v1\n")
+        val _ = _make_stub_tool(d2, "llc", "#!/bin/sh\necho llc-v2\n")
+        val m1 = native_build_module_environment_snapshot_fingerprint_v1([("PATH", d1)])
+        val m2 = native_build_module_environment_snapshot_fingerprint_v1([("PATH", d2)])
+        expect(m1.valid).to_equal(true)
+        expect(m2.valid).to_equal(true)
+        expect(m1.digest == m2.digest).to_equal(false)
+        # In-place byte change at the exact same path must also move the key.
+        file_write(p1, "#!/bin/sh\necho llc-v1-modified\n")
+        val (_, _, _) = process_run_timeout("chmod", ["+x", p1], 10000)
+        val m1_mod = native_build_module_environment_snapshot_fingerprint_v1([("PATH", d1)])
+        expect(m1_mod.valid).to_equal(true)
+        expect(m1_mod.digest == m1.digest).to_equal(false)
+        val _ = dir_remove_all(root)
+
+    it "distinguishes absent tools from a PATH providing llc":
+        val root = "{get_temp_dir()}/w11_cache_path_{getpid()}_c"
+        val missing = root + "/empty_bin"
+        val _ = dir_create_all(missing)
+        val _ = _make_stub_tool(root + "/with_llc", "llc", "#!/bin/sh\necho llc\n")
+        val _ = _make_stub_tool(root + "/with_llc20", "llc-20", "#!/bin/sh\necho llc-20\n")
+        val m_absent = native_build_module_environment_snapshot_fingerprint_v1([("PATH", missing)])
+        val m_present = native_build_module_environment_snapshot_fingerprint_v1([("PATH", root + "/with_llc")])
+        val m_llc20 = native_build_module_environment_snapshot_fingerprint_v1([("PATH", root + "/with_llc20")])
+        expect(m_absent.valid).to_equal(true)
+        expect(m_present.valid).to_equal(true)
+        expect(m_llc20.valid).to_equal(true)
+        expect(m_absent.digest == m_present.digest).to_equal(false)
+        expect(m_absent.digest == m_llc20.digest).to_equal(false)
+        val _ = dir_remove_all(root)

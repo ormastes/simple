@@ -10,7 +10,8 @@ use app.bug.closure_gate.{TestCaseIdV1, BackendIdV1, SnapshotDigestV1, BugRunPha
 use std.common.traceability.model.{trace_sorted_ids}
 use std.common.traceability.run_plan.{TraceRunPlan, TraceCaseEventFile, trace_plan_with_sources, reconcile_trace_case_events}
 use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
-use std.common.traceability.test_query.{TestCasePath, TestCaseName, TestCaseKey, TestRunId, TestQueryRow, TestQueryStatus, TestQueryError, TestQueryErrorKind, project_run_case_rows}
+use std.common.traceability.test_query.{TestCasePath, TestCaseName, TestCaseKey, TestRunId, TestQueryRow, TestQueryStatus, TestQueryError, TestQueryErrorKind, TestPlannedCaseIdentity, TestPlannedCaseId, TestAttemptIdentity, TestAttemptOrdinal, project_run_case_rows}
+use std.common.traceability.case_events.{TestBackendName}
 use std.database.test_extended.database.{TraceReadBatch}
 use std.database.test_extended.source_revision.{TestSourceRevision}
 use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb, prepared_sspec_digests}
@@ -18,6 +19,19 @@ use app.test_runner_new.test_query_cli.{TestDbFilePath, open_test_db_read_only}
 
 pub struct BugTestDbRunLoadV1:
     runs: [BugTestRunV1]
+    notes: [text]
+
+pub struct BugCounterexampleAttemptV1:
+    source: TestSourceRevision
+    run_id: TestRunId
+    case_key: TestCaseKey
+    planned_case: TestPlannedCaseId
+    attempt: TestAttemptOrdinal
+    backend: TestBackendName
+
+struct _RunRows:
+    source: TestSourceRevision?
+    rows: [TestQueryRow]
     notes: [text]
 
 struct _FileBackendGroup:
@@ -118,11 +132,11 @@ fn _closure_source_plan(batch: TraceReadBatch, plan: TraceRunPlan) -> Result<Tra
             return Err("plan conflicts with prepared source digest for " + item.test_path)
     Ok(trace_plan_with_sources(plan, digests))
 
-fn _load_one_run(owner: RunnerTestDb, batch: TraceReadBatch, run_id: TestRunId, phase: BugRunPhaseV1, phase_label: text) -> Result<BugTestDbRunLoadV1, TestQueryError>:
+fn _load_run_rows(owner: RunnerTestDb, batch: TraceReadBatch, run_id: TestRunId, phase_label: text) -> Result<_RunRows, TestQueryError>:
     val _known = owner.select_query_run_ids(Some(run_id))?
     val source = owner.run_source_revision(run_id.value)
     if not source.?:
-        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has no trustworthy source_head"]))
+        return Ok(_RunRows(source: None, rows: [], notes: ["{phase_label} run {run_id.value} has no trustworthy source_head"]))
     val plan = batch.plans.get(run_id.value)
     val by_path = batch.events.get(run_id.value) ?? {}
     val paths = trace_sorted_ids(by_path.keys())
@@ -142,29 +156,29 @@ fn _load_one_run(owner: RunnerTestDb, batch: TraceReadBatch, run_id: TestRunId, 
                     counts_clean = run.test_count.value == paths.len() and run.crashed.value == 0 and run.timed_out.value == 0
                     break
             if not completed:
-                return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has not completed"]))
+                return Ok(_RunRows(source: None, rows: [], notes: ["{phase_label} run {run_id.value} has not completed"]))
             var streams: [TraceCaseEventFile] = []
             for path in paths:
                 streams.push(TraceCaseEventFile(test_path: path, events: by_path.get(path) ?? []))
             val source_plan = match _closure_source_plan(batch, frozen):
                 case Ok(value): value
                 case Err(reason):
-                    return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {reason}"]))
+                    return Ok(_RunRows(source: None, rows: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {reason}"]))
             match reconcile_trace_case_events(source_plan, streams):
                 case Ok(completion):
                     if completion.complete != TraceCompletenessV1.Complete:
-                        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {completion.reason}"]))
+                        return Ok(_RunRows(source: None, rows: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {completion.reason}"]))
                     if not frozen.binary_id.starts_with("worker-sha256:"):
-                        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has no pinned worker"]))
+                        return Ok(_RunRows(source: None, rows: [], notes: ["{phase_label} run {run_id.value} has no pinned worker"]))
                     var passed = 0
                     for attempt in completion.attempts:
                         if attempt.outcome == "passed": passed += 1
                     if not counts_clean or recorded_passed != passed or recorded_failed != completion.attempts.len() - passed:
-                        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has inconsistent terminal counts"]))
+                        return Ok(_RunRows(source: None, rows: [], notes: ["{phase_label} run {run_id.value} has inconsistent terminal counts"]))
                 case Err(reason):
-                    return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {reason}"]))
+                    return Ok(_RunRows(source: None, rows: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {reason}"]))
         case None:
-            return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has no frozen plan"]))
+            return Ok(_RunRows(source: None, rows: [], notes: ["{phase_label} run {run_id.value} has no frozen plan"]))
     var rows: [TestQueryRow] = []
     for path_str in paths:
         val path = TestCasePath(value: path_str)
@@ -182,7 +196,11 @@ fn _load_one_run(owner: RunnerTestDb, batch: TraceReadBatch, run_id: TestRunId, 
     var notes: [text] = []
     if rows.len() == 0:
         notes.push("{phase_label} run {run_id.value} has no trace case events")
-    Ok(BugTestDbRunLoadV1(runs: bug_test_runs_from_query_rows_v1(rows, phase, source), notes: notes))
+    Ok(_RunRows(source: source, rows: rows, notes: notes))
+
+fn _load_one_run(owner: RunnerTestDb, batch: TraceReadBatch, run_id: TestRunId, phase: BugRunPhaseV1, phase_label: text) -> Result<BugTestDbRunLoadV1, TestQueryError>:
+    val loaded = _load_run_rows(owner, batch, run_id, phase_label)?
+    Ok(BugTestDbRunLoadV1(runs: bug_test_runs_from_query_rows_v1(loaded.rows, phase, loaded.source), notes: loaded.notes))
 
 pub fn bug_closure_load_testdb_runs_v1(owner: RunnerTestDb, pre_fix_run: TestRunId?, post_fix_run: TestRunId?) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     """Read-only extraction of pre-fix and post-fix BugTestRunV1 rows from an open RunnerTestDb."""
@@ -243,3 +261,46 @@ pub fn bug_closure_load_selected_from_path_v1(path: TestDbFilePath, pre_fix_run:
         post_fix_runs: [TestRunId]) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     val owner = open_test_db_read_only(path)?
     bug_closure_load_selected_runs_v1(owner, pre_fix_run, post_fix_runs)
+
+pub fn bug_closure_load_counterexample_from_path_v1(path: TestDbFilePath, run_id: TestRunId,
+        case_key: TestCaseKey, current_source: TestSourceRevision) -> Result<BugCounterexampleAttemptV1, TestQueryError>:
+    """Select one failed named attempt. The caller supplies its independently verified current commit."""
+    val owner = open_test_db_read_only(path)?
+    var selected: Dict<text, bool> = {}
+    selected[run_id.value] = true
+    val batch = match owner.db.read_trace_batch(selected):
+        case Ok(value): value
+        case Err(reason): return Err(TestQueryError(kind: TestQueryErrorKind.StoreUnreadable, detail: reason))
+    val loaded = _load_run_rows(owner, batch, run_id, "counterexample")?
+    val source = match loaded.source:
+        case Some(found): found
+        case None: return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: loaded.notes.join("\n")))
+    if source.value != current_source.value:
+        return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "counterexample run source differs from current commit"))
+
+    var selected_row: TestQueryRow? = None
+    for row in loaded.rows:
+        if row.case_key.path.value == case_key.path.value and row.case_key.name.value == case_key.name.value:
+            if selected_row.?:
+                return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "counterexample has multiple named attempts"))
+            selected_row = Some(row)
+    val row = match selected_row:
+        case Some(found): found
+        case None: return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "counterexample has no exact named attempt"))
+    if row.status != TestQueryStatus.Failed:
+        return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "counterexample attempt did not fail"))
+    val planned_case = match row.planned_case:
+        case TestPlannedCaseIdentity.Recorded(id): id
+        case TestPlannedCaseIdentity.Missing:
+            return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "counterexample has no recorded planned case"))
+    val attempt = match row.attempt:
+        case TestAttemptIdentity.StreamOrder(ordinal): ordinal
+        case TestAttemptIdentity.Missing:
+            return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "counterexample has no recorded attempt order"))
+    val backend = match row.backend:
+        case Some(found): found
+        case None: return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "counterexample has no recorded backend"))
+    if backend.value == "":
+        return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "counterexample has an empty recorded backend"))
+    Ok(BugCounterexampleAttemptV1(source: source, run_id: row.run_id, case_key: row.case_key,
+        planned_case: planned_case, attempt: attempt, backend: backend))

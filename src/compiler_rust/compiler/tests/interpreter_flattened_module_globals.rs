@@ -341,6 +341,210 @@ fn flattened_same_named_global_arrays_remain_owner_isolated() {
     assert_eq!(evaluate_loaded(&main_path), 1122);
 }
 
+/// `insert` and `pop` take the same receiver re-seed path as `push`; each must
+/// act on the owning module's list, not the last-written same-named one.
+/// seed_same_named_module_lists_share_a_push_2026-12-24
+#[test]
+fn flattened_same_named_global_arrays_insert_pop_remain_owner_isolated() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    for side in ["left", "right"] {
+        fs::write(
+            dir.path().join(format!("{side}.spl")),
+            format!(
+                "var values: [i32] = []\n\nfn {side}_push(value: i32):\n    values.push(value)\n\nfn {side}_insert(value: i32):\n    values.insert(0, value)\n\nfn {side}_pop() -> i32:\n    return values.pop()\n\nfn {side}_len() -> i32:\n    return values.len()\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        &main_path,
+        "use left.{left_push, left_insert, left_pop, left_len}\nuse right.{right_push, right_insert, right_pop, right_len}\n\nfn main() -> i32:\n    left_push(1)\n    right_push(2)\n    left_insert(3)\n    right_insert(4)\n    val rp = right_pop()\n    val lp = left_pop()\n    return lp * 1000 + rp * 100 + left_len() * 10 + right_len()\n",
+    )
+    .unwrap();
+
+    // left = [3, 1] -> pop 1; right = [4, 2] -> pop 2; each keeps one element.
+    assert_eq!(evaluate_loaded(&main_path), 1211);
+}
+
+/// Runs `body` as the function `change()` on a module list that still holds
+/// `[9, 8]` in the owner's store, twice, and compares the list with `want`.
+fn assert_list_after(body: &str, want: &[i64]) {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    let body: String = body.lines().map(|line| format!("    {line}\n")).collect();
+    let mut checks = format!("    if rows.len() != {}:\n        return 1\n", want.len());
+    for (index, value) in want.iter().enumerate() {
+        checks.push_str(&format!("    if rows[{index}] != {value}:\n        return {}\n", index + 2));
+    }
+    fs::write(
+        &main_path,
+        format!(
+            "var rows: [i64] = []\n\nfn spoil():\n    rows = [8, 8]\n    rows[0] = 9\n\nfn change():\n{body}\nfn check() -> i32:\n{checks}    return 0\n\nfn main() -> i32:\n    spoil()\n    change()\n    val first = check()\n    if first != 0:\n        return first\n    spoil()\n    change()\n    return check()\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0, "wrong list after:\n{body}");
+}
+
+/// A frame's `rows = [..]` reaches the owner's store only when the frame calls
+/// out or returns. The next change in the same frame must start from the
+/// assigned list, not from the store's older one.
+/// seed_module_variable_assignment_undone_by_next_change_2026-12-26
+#[test]
+fn module_list_assignment_survives_the_next_change_in_the_frame() {
+    assert_list_after("rows = []\nrows.push(7)", &[7]);
+    assert_list_after("rows = [1, 2]\nrows.push(7)", &[1, 2, 7]);
+    assert_list_after("rows = [1, 2]\nrows.pop()", &[1]);
+    assert_list_after("rows = [4]\nval last = rows.pop()\nrows.push(last + 1)", &[5]);
+    assert_list_after("rows = [1, 2]\nrows.insert(0, 5)", &[5, 1, 2]);
+    assert_list_after("rows = [2, 1]\nrows.sort()", &[1, 2]);
+    assert_list_after("rows = [2, 1]\nrows.clear()\nrows.push(3)", &[3]);
+    assert_list_after("rows = [1]\nrows.extend([2, 3])", &[1, 2, 3]);
+    assert_list_after("rows = [1]\nrows = rows + [2]", &[1, 2]);
+    assert_list_after("rows = [1]\nrows += [2]", &[1, 2]);
+    assert_list_after("rows = [1]\nrows[0] = 4\nrows.push(5)", &[4, 5]);
+    assert_list_after("rows = []\nfor i in 0..3:\n    if i != 1:\n        rows.push(i)", &[0, 2]);
+}
+
+/// The other direction: what a callee or a lambda did to the list after the
+/// assignment is newer than the frame's value and must not be lost.
+#[test]
+fn module_list_change_by_a_callee_survives_the_next_change_in_the_frame() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "var rows: [i64] = []\n\nfn add(x: i64) -> bool:\n    rows.push(x)\n    true\n\nfn by_call():\n    rows = [1]\n    add(5)\n    rows.push(3)\n\nfn by_map():\n    rows = [1]\n    val r = [5].map(\\x: rows.push(x))\n    rows.push(3)\n\nfn by_filter():\n    rows = [1]\n    val r = [5].filter(\\x: add(x))\n    rows += [3]\n\nfn by_early_lambda():\n    val f = \\x: rows.push(x)\n    rows = [1]\n    val r = [5].map(f)\n    rows.push(3)\n\nfn right() -> bool:\n    rows.len() == 3 and rows[0] == 1 and rows[1] == 5 and rows[2] == 3\n\nfn main() -> i32:\n    rows = [8, 8]\n    by_call()\n    if not right():\n        return 1\n    by_map()\n    if not right():\n        return 2\n    by_filter()\n    if not right():\n        return 3\n    rows = [8, 8]\n    by_early_lambda()\n    if not right():\n        return 4\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}
+
+/// Numbers and text go through the same refresh in `x += y` and `x = x + y`.
+#[test]
+fn module_scalar_assignment_survives_the_next_change_in_the_frame() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "var n: i64 = 50\nvar s = \"old\"\n\nfn n_op():\n    n = 5\n    n += 1\n\nfn n_plain():\n    n = 6\n    n = n + 1\n\nfn s_op():\n    s = \"a\"\n    s += \"b\"\n\nfn s_plain():\n    s = \"c\"\n    s = s + \"d\"\n\nfn main() -> i32:\n    n_op()\n    if n != 6:\n        return 1\n    n_plain()\n    if n != 7:\n        return 2\n    s_op()\n    if s != \"ab\":\n        return 3\n    s_plain()\n    if s != \"cd\":\n        return 4\n    n = 9\n    n += 1\n    if n != 10:\n        return 5\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}
+
+/// Every form of adding to a module variable more than once in one frame, in a
+/// function and in `main`. Each step counts.
+/// Measured on the seed of 2026-12-26: 94 of 125 forms kept only the last step.
+#[test]
+fn module_variable_additions_all_count_in_one_frame() {
+    let types = [
+        ("n", "var n = 0", "1", ["0", "1", "2", "3"]),
+        ("n", "var n: i64 = 0", "1", ["0", "1", "2", "3"]),
+        ("f", "var f = 0.0", "1.0", ["0.0", "1.0", "2.0", "3.0"]),
+        ("s", "var s = \"\"", "\"a\"", ["\"\"", "\"a\"", "\"aa\"", "\"aaa\""]),
+        ("r", "var r: [i64] = []", "[1]", ["[]", "[1]", "[1, 1]", "[1, 1, 1]"]),
+    ];
+    let shapes = [
+        ("ADD\nADD", 2),
+        ("for i in 0..3:\n    ADD", 3),
+        ("var q = 0\nfor i in 0..3:\n    q = q + i\n    ADD", 3),
+        ("for i in 0..3:\n    if i != 1:\n        ADD", 2),
+        ("var j = 0\nwhile j < 3:\n    j = j + 1\n    ADD", 3),
+        ("ADD\nother()\nADD", 2),
+        ("ADD\nprint \".\"\nADD", 2),
+    ];
+    let indent = |body: &str| -> String { body.lines().map(|line| format!("    {line}\n")).collect() };
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    let mut wrong = Vec::new();
+    for (name, decl, step, results) in &types {
+        for add in [format!("{name} += {step}"), format!("{name} = {name} + {step}")] {
+            for (shape, steps) in &shapes {
+                let body = indent(&shape.replace("ADD", &add));
+                let check = format!("    if {name} != {}:\n        return 1\n    return 0\n", results[*steps]);
+                for in_main in [false, true] {
+                    let (function, start) = if in_main { ("", body.as_str()) } else { (body.as_str(), "    change()\n") };
+                    let function = if in_main { String::new() } else { format!("fn change():\n{function}\n") };
+                    let source =
+                        format!("{decl}\n\nfn other():\n    val a = 1\n\n{function}fn main() -> i32:\n{start}{check}");
+                    fs::write(&main_path, &source).unwrap();
+                    if evaluate_loaded(&main_path) != 0 {
+                        wrong.push(source);
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 140 forms are wrong, first:\n{}", wrong.len(), wrong[0]);
+}
+
+/// A method's frame does not hold the module variable; the second addition was
+/// refused with "cannot reassign to immutable variable".
+#[test]
+fn module_variable_additions_all_count_in_a_method() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "var n = 0\n\nclass Counter:\n    z: i64\n    me plain():\n        n = n + 1\n        n = n + 1\n    me op():\n        n += 1\n        n += 1\n    me mixed():\n        n += 1\n        n = n + 1\n\nfn main() -> i32:\n    var c = Counter(z: 0)\n    c.plain()\n    if n != 2:\n        return 1\n    c.op()\n    if n != 4:\n        return 2\n    c.mixed()\n    if n != 6:\n        return 3\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}
+
+/// `xs.map(f)` with `f` a named function, a variable, a field or an element
+/// reads and writes the globals as they are at the call.
+#[test]
+fn stored_callables_see_the_frames_global_writes() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "struct Holder:\n    f: fn(i64) -> i64\n\nvar n = 1\nvar rows: [i64] = []\n\nfn add_n(x: i64) -> i64: x + n\n\nfn keep(x: i64) -> i64:\n    rows.push(x)\n    x\n\nfn by_name() -> i64:\n    n = 5\n    [1].map(add_n)[0]\n\nfn by_variable() -> i64:\n    val g = add_n\n    n = 6\n    [1].map(g)[0]\n\nfn by_field(h: Holder) -> i64:\n    n = 7\n    [1].map(h.f)[0]\n\nfn by_element(fs: [fn(i64) -> i64]) -> i64:\n    n = 8\n    [1].map(fs[0])[0]\n\nfn by_push():\n    rows = [1]\n    val ys = [5].map(keep)\n    rows.push(3)\n\nfn main() -> i32:\n    if by_name() != 6:\n        return 1\n    if by_variable() != 7:\n        return 2\n    val h = Holder(f: \\x: x + n)\n    if by_field(h) != 8:\n        return 3\n    val fs = [\\x: x + n]\n    if by_element(fs) != 9:\n        return 4\n    rows = [9, 9]\n    by_push()\n    if rows.len() != 3 or rows[0] != 1 or rows[1] != 5 or rows[2] != 3:\n        return 5\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}
+
+/// The function calls itself between its assignment and its push: the outer
+/// push continues the list that the inner frame left.
+#[test]
+fn recursive_frames_hand_the_module_list_back() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "var rows: [i64] = [9, 9]\n\nfn deep(level: i64):\n    rows = [level]\n    if level > 0:\n        deep(level - 1)\n    rows.push(level)\n\nfn main() -> i32:\n    deep(2)\n    if rows.len() != 4 or rows[0] != 0 or rows[1] != 0 or rows[2] != 1 or rows[3] != 2:\n        return 1\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}
+
+/// The same reset in an imported module, beside a second module whose list has
+/// the same name, and with a list in a record and in a dict of the module.
+#[test]
+fn imported_module_list_assignment_survives_the_next_change_and_stays_isolated() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    for side in ["left", "right"] {
+        fs::write(
+            dir.path().join(format!("{side}.spl")),
+            format!(
+                "struct {side}_Box:\n    items: [i64]\n\nvar values: [i64] = [1]\nvar {side}_box = {side}_Box(items: [1])\nvar {side}_tab: Dict<text, [i64]> = {{}}\n\nfn {side}_store(value: i64):\n    values[0] = value\n\nfn {side}_reset(value: i64):\n    values = []\n    values.push(value)\n    {side}_box.items = []\n    {side}_box.items.push(value)\n    {side}_tab[\"a\"] = []\n    {side}_tab[\"a\"].push(value)\n\nfn {side}_sum() -> i64:\n    val listed = {side}_tab[\"a\"]\n    return values.len() * 100000 + values[0] * 10000 + {side}_box.items.len() * 1000 + {side}_box.items[0] * 100 + listed.len() * 10 + listed[0]\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        &main_path,
+        "use left.{left_store, left_reset, left_sum}\nuse right.{right_store, right_reset, right_sum}\n\nfn main() -> i32:\n    left_reset(6)\n    right_reset(7)\n    left_store(9)\n    right_store(8)\n    left_reset(2)\n    if left_sum() != 121212:\n        return 1\n    right_reset(3)\n    if right_sum() != 131313:\n        return 2\n    if left_sum() != 121212:\n        return 3\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}
+
 #[test]
 fn nested_local_shadow_reveals_latest_owner_global() {
     let dir = tempdir().unwrap();
@@ -742,10 +946,12 @@ fn flattened_owner_keeps_private_state_across_colliding_helpers() {
 #[test]
 fn real_vmm_sparse_init_preserves_active_root() {
     let dir = tempdir().unwrap();
-    let main_path = dir.path().join("main.spl");
+    let test_dir = dir.path().join("test");
+    fs::create_dir_all(&test_dir).unwrap();
+    let main_path = test_dir.join("main.spl");
     fs::write(
         &main_path,
-        "use os.kernel.boot.mmio.{mmio_reset_for_test}\nuse os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager}\nuse os.kernel.memory.vmm.{vmm_init_sparse_for_test, vmm_active_root}\n\nfn main() -> i32:\n    mmio_reset_for_test()\n    if not pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024):\n        return 1\n    if not vmm_init_sparse_for_test(pmm_get_manager(), 0):\n        return 2\n    if vmm_active_root() == 0:\n        return 3\n    return 0\n",
+        "use os.kernel.boot.mmio.{mmio_reset_for_test}\nuse os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager}\nuse os.kernel.memory.vmm_core.{vmm_init_sparse_for_test, vmm_kernel_pml4_phys}\n\nfn main() -> i32:\n    mmio_reset_for_test()\n    if not pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024):\n        return 1\n    if not vmm_init_sparse_for_test(pmm_get_manager(), 0):\n        return 2\n    if vmm_kernel_pml4_phys() == 0:\n        return 3\n    return 0\n",
     )
     .unwrap();
 
@@ -866,4 +1072,52 @@ fn empty_lambdas_capture_i18n_bindings_for_both_spellings() {
         fs::write(&main_path, source).unwrap();
         assert_eq!(evaluate_loaded(&main_path), 1, "{spelling}");
     }
+}
+
+#[test]
+fn entry_top_level_reads_own_list_after_imported_same_named_list_changes() {
+    let dir = tempdir().unwrap();
+    let helper_path = dir.path().join("helper.spl");
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &helper_path,
+        "var rows: [i64] = []\npub fn change_rows():\n    rows = []\n    rows.push(4)\npub fn read_helper() -> i64:\n    rows[0]\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        "use helper.{change_rows, read_helper}\nvar rows: [i64] = [9, 8]\nchange_rows()\nreturn (rows[0] * 100 + rows[1] * 10 + read_helper()).to_i32()\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 984);
+}
+
+#[test]
+fn entry_top_level_push_uses_own_list_after_imported_same_named_list_changes() {
+    let dir = tempdir().unwrap();
+    let helper_path = dir.path().join("helper.spl");
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &helper_path,
+        "var rows: [i64] = []\npub fn change_rows():\n    rows = []\n    rows.push(4)\npub fn read_helper() -> i64:\n    rows.len()\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        "use helper.{change_rows, read_helper}\nvar rows: [i64] = [9, 8]\nchange_rows()\nrows.push(7)\nreturn (rows.len() * 100 + rows[0] * 10 + read_helper()).to_i32()\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 391);
+}
+
+#[test]
+fn builtin_method_with_field_or_element_arg_preserves_globals_and_callable_visibility() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "struct Row:\n    key: text\n\nstruct Holder:\n    f: fn(i64) -> i64\n\nvar total: i64 = 0\nvar n: i64 = 1\n\nfn add_n(x: i64) -> i64: x + n\nfn is_pos(x: i64) -> bool: x > 0\nfn fallback() -> i64: n * 10\n\nfn check_field_arg() -> i64:\n    val xs = [\"a\", \"b\", \"c\"]\n    val row = Row(key: \"b\")\n    val keys = [\"b\"]\n    var i: i64 = 0\n    while i < 10:\n        total = i\n        if xs.contains(row.key) and xs.contains(keys[0]):\n            total = i + 1\n        i = i + 1\n    total\n\nfn check_chained_slice_map() -> i64:\n    n = 5\n    val ys = [1, 2].slice(0, 1).map(add_n)\n    ys[0]\n\nfn check_chained_filter_map_field(h: Holder) -> i64:\n    n = 7\n    val xs = [-1, 2]\n    val ys = xs.filter(is_pos).map(h.f)\n    ys[0]\n\nfn check_chained_first_or_else() -> i64:\n    val fb = \\: n * 10\n    n = 9\n    val empty: [i64] = []\n    val r = empty.first().or_else(fb)\n    r\n\nfn main() -> i32:\n    if check_field_arg() != 10:\n        return 1\n    if check_chained_slice_map() != 6:\n        return 2\n    val h = Holder(f: \\x: x + n)\n    if check_chained_filter_map_field(h) != 9:\n        return 3\n    if check_chained_first_or_else() != 90:\n        return 4\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
 }

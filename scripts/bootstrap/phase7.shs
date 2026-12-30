@@ -35,7 +35,7 @@ Usage: sh scripts/bootstrap/phase7.shs [options]
   --runtime-path=<dir>     Runtime archive directory containing libsimple_runtime.a
   --cache-dir=<dir>        Override phase-7 build root directory
   --backend=llvm|cranelift
-  --build-mode=file|phased   Build mode (default: file; phased -> shard)
+  --build-mode=file          Build mode (file -> obj ONLY; phased HIR/MIR/OBJ is permanently disabled)
   --composition=auto|default|core-host-slim
   --p4-stage5-tools=all|none
   --library-units          Enable static library-unit archive/cache linking
@@ -57,31 +57,33 @@ EOF
     --build-mode=*)
       build_mode=${1#*=}
       case "$build_mode" in
-        file|phased) ;;
-        *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;;
+        file) ;;
+        phased) arg_error "--build-mode=phased (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--build-mode must be file (got '$build_mode')" ;;
       esac ;;
     --build-mode)
       [ "$#" -ge 2 ] || arg_error "--build-mode requires a value"
       build_mode=$2
       case "$build_mode" in
-        file|phased) ;;
-        *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;;
+        file) ;;
+        phased) arg_error "--build-mode=phased (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--build-mode must be file (got '$build_mode')" ;;
       esac
       shift ;;
     --compile-mode=*)
       _cm=${1#*=}
       case "$_cm" in
         file) build_mode=file ;;
-        shard|phase) build_mode=phased ;;
-        *) arg_error "--compile-mode must be file or shard (got '$_cm')" ;;
+        shard|phase) arg_error "--compile-mode=$_cm (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--compile-mode must be file (got '$_cm')" ;;
       esac ;;
     --compile-mode)
       [ "$#" -ge 2 ] || arg_error "--compile-mode requires a value"
       _cm=$2
       case "$_cm" in
         file) build_mode=file ;;
-        shard|phase) build_mode=phased ;;
-        *) arg_error "--compile-mode must be file or shard (got '$_cm')" ;;
+        shard|phase) arg_error "--compile-mode=$_cm (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--compile-mode must be file (got '$_cm')" ;;
       esac
       shift ;;
     --composition=*)
@@ -145,9 +147,7 @@ if [ "$composition" = "auto" ]; then
 fi
 
 if [ "$path_check" -eq 1 ]; then
-  _pmode=file
-  [ "$build_mode" = "phased" ] && _pmode=shard
-  phase_host_action phase7.shs p7 pure-simple-linker-relink "$_pmode" one-binary 0 1
+  phase_host_action phase7.shs p7 pure-simple-linker-relink file one-binary 0 1
   phase_host_summary phase7.shs 1
   exit 0
 fi
@@ -240,9 +240,18 @@ seed_cache_cow() {
   fi
   mkdir -p "$(dirname -- "$_dst_cache")"
   if [ "$ph_plat" = "darwin" ]; then
-    cp -cR "$_src_cache" "$_dst_cache" 2>/dev/null || cp -R -p "$_src_cache" "$_dst_cache"
+    cp -cR "$_src_cache" "$_dst_cache" 2>/dev/null || {
+      rm -rf "$_dst_cache" 2>/dev/null || true
+      cp -R -p "$_src_cache" "$_dst_cache"
+    }
   else
-    cp -R -p "$_src_cache" "$_dst_cache"
+    if ! cp --reflink=always -a "$_src_cache" "$_dst_cache" 2>/dev/null; then
+      rm -rf "$_dst_cache" 2>/dev/null || true
+      if ! cp -al "$_src_cache" "$_dst_cache" 2>/dev/null; then
+        rm -rf "$_dst_cache" 2>/dev/null || true
+        cp -R -p "$_src_cache" "$_dst_cache"
+      fi
+    fi
   fi
   rm -rf "$_dst_cache/.native-build-leases" \
          "$_dst_cache/build_cache.sdn.merge.lock" \
@@ -306,27 +315,21 @@ run_internal_native_build() {
     export SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cache"
     export SIMPLE_RUNTIME_PATH="$runtime_path"
     export SIMPLE_BINARY="$_compiler"
-    _fw="${SIMPLE_FILE_WORKERS:-}"
-    if [ -z "$_fw" ]; then
-      if [ "$build_mode" = "file" ]; then
-        _fw="1"
-      else
-        _fw="0"
-      fi
+    _fw="${SIMPLE_FILE_WORKERS:-1}"
+    if [ "$_fw" = "0" ] || [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+      echo "error: [phase7] phased HIR/MIR/OBJ mode (SIMPLE_FILE_WORKERS=$_fw / HIR/MIR sharding) is permanently disabled; only file -> obj is supported." >&2
+      exit 2
     fi
     if [ "$_fw" = "1" ]; then
       export SIMPLE_FILE_WORKERS="1"
-      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
+      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR 2>/dev/null; then :; fi
       # Leave SIMPLE_FILE_WORKER_BATCH to the caller; unset lets the planner pick a host-capped batch.
       if [ "${jobs:-2}" -le 1 ]; then
         export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY="1"
       fi
     else
-      export SIMPLE_FILE_WORKERS="0"
-      export SIMPLE_HIR_SHARDING="1"
-      export SIMPLE_MIR_SHARDING="1"
-      export SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-64}"
-      export SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-1}"
+      echo "error: [phase7] SIMPLE_FILE_WORKERS must be unset or 1 (got '$_fw')" >&2
+      exit 2
     fi
     exec "$_compiler" native-build "$@" "$p7_lib_units_flag"
   )
@@ -578,6 +581,34 @@ if [ "$p4_stage5_tools" = "all" ]; then
           echo "ERROR: [P7:$t_name] usage smoke check failed on $t_out" >&2
           exit 1
         }
+        # Real run. The usage text passed while every valid SMF crashed the
+        # tool: compile two programs with the relinked compiler and run them.
+        _smf_dir="$p7_root/smf-run-check"
+        mkdir -p "$_smf_dir"
+        printf 'fn main() -> i64:\n    3\n' > "$_smf_dir/exit3.spl"
+        printf 'fn add(a: i64, b: i64) -> i64:\n    a + b\nfn main() -> i64:\n    print "smf {add(40, 2)}"\n    0\n' > "$_smf_dir/call.spl"
+        for _smf_prog in exit3 call; do
+          SIMPLE_LIB="$source_root/src" "$p7_rel_bin" compile "$_smf_dir/$_smf_prog.spl" -o "$_smf_dir/$_smf_prog.smf" \
+            > "$_smf_dir/$_smf_prog.compile.log" 2>&1
+          _smf_rc=$?
+          if [ "$_smf_rc" -ne 0 ] || [ ! -s "$_smf_dir/$_smf_prog.smf" ]; then
+            echo "ERROR: [P7:$t_name] compile of $_smf_prog.spl to SMF failed (rc=$_smf_rc, see $_smf_dir/$_smf_prog.compile.log)" >&2
+            exit 1
+          fi
+        done
+        "$t_out" "$_smf_dir/exit3.smf" > "$_smf_dir/exit3.out" 2>&1
+        _smf_rc=$?
+        [ "$_smf_rc" -eq 3 ] || {
+          echo "ERROR: [P7:$t_name] exit3.smf returned $_smf_rc, expected 3" >&2
+          exit 1
+        }
+        "$t_out" "$_smf_dir/call.smf" > "$_smf_dir/call.out" 2> "$_smf_dir/call.err"
+        _smf_rc=$?
+        _smf_line=$(head -n 1 "$_smf_dir/call.out")
+        if [ "$_smf_rc" -ne 0 ] || [ "$_smf_line" != "smf 42" ]; then
+          echo "ERROR: [P7:$t_name] call.smf gave rc=$_smf_rc output '$_smf_line', expected rc=0 'smf 42'" >&2
+          exit 1
+        fi
         ;;
     esac
     rm -rf "$p7_root/$t_name/tmp"

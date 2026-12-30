@@ -8,7 +8,8 @@
 # is set, the loop runs against `HeadlessBackend` (no window/GPU). The
 # config's `runtime.deterministic` flag arms the time-guard before
 # the first frame. `app.load()` runs once, then frames pump until the
-# backend reports a close event.
+# backend reports a close event. `try_run_config` returns an error when the
+# window cannot open; `run_config` and `run` print it.
 
 use std.nogc_async_mut.game2d.app.app.{App}
 use std.nogc_async_mut.game2d.app.config.{GameConfig, WindowConfig, RuntimeConfig}
@@ -19,6 +20,9 @@ use std.nogc_async_mut.game2d.loop.driver.{LoopDriver}
 use std.nogc_async_mut.game2d.input.snapshot.{InputSnapshot}
 use std.nogc_async_mut.game2d.time.det_guard.{set_deterministic_mode, enter_callback, leave_callback}
 
+use std.common.game.actions.{GAME_HEADLESS_WATCHDOG_MS}
+use std.common.game.errors.{GameError}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
 use std.nogc_async_mut.io_runtime.{env_get}
 
 
@@ -37,7 +41,8 @@ fn _max_frames() -> i64:
     0
 
 
-fn run_config(app: App, config: GameConfig):
+fn try_run_config(app: App, config: GameConfig) -> Result<i64, GameError>:
+    """Run the app and return the number of frames."""
     if config.runtime.deterministic:
         set_deterministic_mode(true)
     val hz = if config.runtime.fixed_step_hz > 0: config.runtime.fixed_step_hz else: 60
@@ -55,9 +60,13 @@ fn run_config(app: App, config: GameConfig):
         leave_callback()
         val limit = if max_f > 0: max_f else: 1
         var frame_idx: i64 = 0
+        val deadline_us = time_now_micros() + GAME_HEADLESS_WATCHDOG_MS * 1000
         while frame_idx < limit:
+            if time_now_micros() > deadline_us:
+                return Err(GameError.setup("GAME-RUN-002", "headless run hit its watchdog after {frame_idx} of {limit} frame(s)"))
             driver.step(app, backend, snapshot, step_ns)
             frame_idx = frame_idx + 1
+        Ok(frame_idx)
     else:
         var backend = SdlBackend.create()
         val fs_mode = if config.window.fullscreen: FullscreenMode.Fullscreen else: FullscreenMode.Windowed
@@ -71,17 +80,35 @@ fn run_config(app: App, config: GameConfig):
             pixel_scale: config.window.pixel_scale as i64
         )
         val _ = backend.gb_create_window(win_cfg)
-        enter_callback(0)
-        app.load()
-        leave_callback()
-        var frame_idx: i64 = 0
-        var empty_events: [Event] = []
-        while not backend.should_close_flag and (max_f == 0 or frame_idx < max_f):
-            val _ = backend.poll_native_events(empty_events)
-            val snap = backend.gb_current_input()
-            driver.step(app, backend, snap, step_ns)
-            frame_idx = frame_idx + 1
-        backend.gb_shutdown()
+        run_opened_window(app, backend, hz, max_f)
+
+
+fn run_opened_window(app: App, mut backend: SdlBackend, hz: i64, max_frames: i64) -> Result<i64, GameError>:
+    """Drive the app until the window closes, or for max_frames when that is
+    positive. A run without a limit needs a window: without one no close event
+    ever comes and the loop would never end."""
+    if backend.window.raw == 0 and max_frames <= 0:
+        return Err(GameError.setup("GAME-WINDOW-001", "cannot open the game window"))
+    val step_ns: i64 = (1_000_000_000 as i64) / hz
+    val driver = LoopDriver.new(hz as i32)
+    enter_callback(0)
+    app.load()
+    leave_callback()
+    var frame_idx: i64 = 0
+    var empty_events: [Event] = []
+    while not backend.should_close_flag and (max_frames <= 0 or frame_idx < max_frames):
+        val _ = backend.poll_native_events(empty_events)
+        val snap = backend.gb_current_input()
+        driver.step(app, backend, snap, step_ns)
+        frame_idx = frame_idx + 1
+    backend.gb_shutdown()
+    Ok(frame_idx)
+
+
+fn run_config(app: App, config: GameConfig):
+    match try_run_config(app, config):
+        case Ok(_): pass_do_nothing
+        case Err(e): print "error: {e.to_string()}"
 
 
 fn run(app: App, title: text, w: i32, h: i32):
@@ -91,4 +118,4 @@ fn run(app: App, title: text, w: i32, h: i32):
     cfg.window.height = h as i64
     run_config(app, cfg)
 
-export run_config, run
+export try_run_config, run_opened_window, run_config, run

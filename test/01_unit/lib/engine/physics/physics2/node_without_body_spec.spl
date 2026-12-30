@@ -1,0 +1,56 @@
+# @cover src/lib/nogc_async_mut/engine/physics/world2d.spl
+# @cover src/lib/nogc_async_mut/engine/physics/world3d.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A node without a body in the physics worlds
+
+The worlds keep -1 for such a node, and -1 as an index names the last body. An
+access through the node read or moved that other body. It stops now and names
+the node.
+Row: native_negative_index_stops_2026-12-24.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val HEAD: text = "use std.common.engine.ids.\{NodeId, RawHandle\}\nuse std.nogc_async_mut.engine.physics.collision_layers.\{CollisionFilter\}\n"
+val USE_2D: text = "use std.nogc_sync_mut.engine.physics.config.\{default_physics_config_2d\}\nuse std.nogc_sync_mut.engine.physics.world2d.\{PhysicsWorld2D\}\n\nfn main():\n    val node = NodeId(raw: RawHandle.new(3, 1))\n    val empty = NodeId(raw: RawHandle.new(2, 1))\n    var world = PhysicsWorld2D.create(default_physics_config_2d())\n    world.add_dynamic_body(node, 1.0, 5.0, 1.0)\n    world.add_circle_collider(node, 0.5)\n"
+val USE_3D: text = "use std.nogc_sync_mut.engine.physics.config.\{default_physics_config_3d\}\nuse std.nogc_sync_mut.engine.physics.world3d.\{PhysicsWorld3D\}\n\nfn main():\n    val node = NodeId(raw: RawHandle.new(3, 1))\n    val empty = NodeId(raw: RawHandle.new(2, 1))\n    var world = PhysicsWorld3D.create(default_physics_config_3d())\n    world.add_dynamic_body(node, 1.0, 5.0, 2.0, 1.0)\n    world.add_sphere_collider(node, 0.5)\n"
+
+val CALLS_2D: [text] = ["get_position(NODE)", "get_velocity(NODE)", "set_position(NODE, 1.0, 1.0)", "set_velocity(NODE, 1.0, 1.0)", "apply_force(NODE, 1.0, 1.0)", "apply_impulse(NODE, 1.0, 1.0)", "add_box_collider(NODE, 1.0, 1.0)", "add_circle_collider(NODE, 1.0)", "set_collider_filter(NODE, CollisionFilter.all())", "set_trigger(NODE, true)"]
+val CALLS_3D: [text] = ["get_position(NODE)", "get_velocity(NODE)", "get_angular_velocity(NODE)", "apply_force(NODE, 1.0, 1.0, 1.0)", "add_sphere_collider(NODE, 1.0)", "add_box_collider(NODE, 1.0, 1.0, 1.0)", "add_capsule_collider(NODE, 1.0, 1.0)"]
+
+fn run_program(name: text, body: text) -> text:
+    val dir = cwd_process() + "/build/test/node_without_body"
+    val path = dir + "/" + name + ".spl"
+    if not dir_create_all(dir) or not file_write(path, HEAD + body): return "cannot write " + path
+    val exe = self_exe_path() ?? ""
+    val (out, err, rc) = process_run_timeout(exe, ["run", path], 120000)
+    if rc == 0: out else: "stopped: " + out + err
+
+fn not_stopped(name: text, head: text, calls: [text]) -> text:
+    """The calls that go on for the node without a body, or name another reason."""
+    var wrong = ""
+    for i in 0..calls.len():
+        val got = run_program("{name}_{i}", head + "    val _ = world." + calls[i].replace("NODE", "empty") + "\n    print \"went on\"\n")
+        if not (got.starts_with("stopped: ") and got.contains("physics: node 2 has no ") and not got.contains("went on")):
+            wrong = wrong + calls[i] + ": " + got + "; "
+    wrong
+
+fn all_calls(calls: [text]) -> text:
+    var lines = ""
+    for call in calls:
+        lines = lines + "    val _ = world." + call.replace("NODE", "node") + "\n"
+    lines + "    print \"went on\"\n"
+
+describe "a node without a body in a physics world":
+    it "goes on for a node that has one":
+        expect(run_program("with_2d", USE_2D + all_calls(CALLS_2D))).to_contain("went on")
+        expect(run_program("with_3d", USE_3D + all_calls(CALLS_3D))).to_contain("went on")
+
+    it "stops in the 2D world and names the node":
+        expect(not_stopped("no_2d", USE_2D, CALLS_2D)).to_equal("")
+
+    it "stops in the 3D world and names the node":
+        expect(not_stopped("no_3d", USE_3D, CALLS_3D)).to_equal("")

@@ -1,6 +1,6 @@
 # Distributed build: Linux two-node worker qualification
 
-Status: BLOCKED
+Status: OPEN (reconciled 2026-12-29 with `todo_db.sdn` id=359; prior header: Status: BLOCKED)
 
 No issued two-node Linux worker fixture or trusted delegated cgroup v2 host is present in the checked project configuration. The current image worker rejects leader-only V4 observation; the parent verifier rejects before OCI side effects. A Linux worker with scoped credentials and a separately protected result writer is required. The local macOS Docker guest is not native Linux host evidence.
 

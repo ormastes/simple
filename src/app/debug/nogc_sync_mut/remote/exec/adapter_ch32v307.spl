@@ -7,7 +7,8 @@
 #
 # Feature ID: #RJE-013
 
-use std.io_runtime.{shell}
+use std.io.{thread_sleep_ms}
+use std.io_runtime.{process_run, process_run_timeout}
 use std.nogc_sync_mut.debug.remote.exec.types.{
     MemoryMap, Architecture
 }
@@ -18,18 +19,26 @@ use app.debug.nogc_sync_mut.remote.replay.hardware_replay_controller.{HardwareRe
 
 val CH32V307_PC_REG: i64 = 0x7B1
 val CH32V307_CHIP = "CH32V30X"
+val CH32V307_MAX_READ_BYTES: i64 = 16777216
+val CH32V307_CMD_TIMEOUT_MS: i64 = 10000
 
-fn ch32v307_wlink_base_cmd() -> text:
-    "wlink --chip {CH32V307_CHIP}"
+fn _ch32_has_ctrl(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _ch32_run_wlink(args: [text]) -> (text, text, i32):
+    var full_args: [text] = ["--chip", CH32V307_CHIP]
+    for a in args:
+        full_args.push(a)
+    process_run_timeout("wlink", full_args, CH32V307_CMD_TIMEOUT_MS)
 
 pub fn ch32v307_available() -> bool:
-    val result = shell("command -v wlink >/dev/null 2>&1")
-    result.exit_code == 0
+    val (_, _, code) = process_run("which", ["wlink"])
+    code == 0
 
 pub fn ch32v307_detected() -> bool:
-    val result = shell("timeout 10 {ch32v307_wlink_base_cmd()} status 2>&1")
-    val combined = result.stdout + result.stderr
-    result.exit_code == 0 and combined.contains("CH32V307")
+    val (stdout, stderr, code) = _ch32_run_wlink(["status"])
+    val combined = stdout + stderr
+    code == 0 and combined.contains("CH32V307")
 
 pub fn ch32v307_register_id(reg: i64) -> i64:
     if reg == 32:
@@ -37,7 +46,7 @@ pub fn ch32v307_register_id(reg: i64) -> i64:
     reg
 
 pub fn strip_ansi_escape(raw: text) -> text:
-    var result = ""
+    var parts: [text] = []
     var i = 0
     while i < raw.len():
         val ch = raw[i:i + 1]
@@ -55,9 +64,9 @@ pub fn strip_ansi_escape(raw: text) -> text:
                     break
                 continue
             continue
-        result = result + ch
+        parts.push(ch)
         i = i + 1
-    result
+    parts.join("")
 
 pub fn parse_ch32v307_register_value(raw: text, reg: i64) -> i64:
     val cleaned = strip_ansi_escape(raw)
@@ -126,24 +135,39 @@ pub class Ch32V307Adapter:
     me disconnect():
         self.connected = false
 
-    fn run_cmd(cmd: text) -> Result<text, text>:
+    fn _run_args(args: [text]) -> Result<text, text>:
         if not self.connected:
             return Err("not connected")
-        val result = shell("timeout 10 {ch32v307_wlink_base_cmd()} {cmd} 2>&1")
-        val combined = strip_ansi_escape(result.stdout + result.stderr)
-        if result.exit_code != 0:
+        for a in args:
+            if _ch32_has_ctrl(a):
+                return Err("wlink argument must not contain control characters")
+        val (stdout, stderr, code) = _ch32_run_wlink(args)
+        val combined = strip_ansi_escape(stdout + stderr)
+        if code != 0:
             return Err(combined.trim())
         Ok(combined)
+
+    fn run_cmd(cmd: text) -> Result<text, text>:
+        if _ch32_has_ctrl(cmd):
+            return Err("wlink command must not contain control characters")
+        var args: [text] = []
+        for token in cmd.split(" "):
+            val trimmed = token.trim()
+            if trimmed.len() > 0:
+                args.push(trimmed)
+        if args.len() == 0:
+            return Err("empty wlink command")
+        self._run_args(args)
 
     fn write_code(addr: i64, bytes: [i32]) -> Result<text, text>:
         var offset = 0
         while offset < bytes.len():
-            val b0 = bytes[offset]
-            val b1 = if offset + 1 < bytes.len(): bytes[offset + 1] else: 0
-            val b2 = if offset + 2 < bytes.len(): bytes[offset + 2] else: 0
-            val b3 = if offset + 3 < bytes.len(): bytes[offset + 3] else: 0
+            val b0 = bytes[offset] & 0xFF
+            val b1 = if offset + 1 < bytes.len(): bytes[offset + 1] & 0xFF else: 0
+            val b2 = if offset + 2 < bytes.len(): bytes[offset + 2] & 0xFF else: 0
+            val b3 = if offset + 3 < bytes.len(): bytes[offset + 3] & 0xFF else: 0
             val word = ((b3 as i64) << 24) + ((b2 as i64) << 16) + ((b1 as i64) << 8) + (b0 as i64)
-            val write = self.run_cmd("write-mem {hex_0x_i64(addr + offset)} {hex_0x_i64(word)}")
+            val write = self._run_args(["write-mem", hex_0x_i64(addr + offset), hex_0x_i64(word)])
             match write:
                 Ok(_):
                     pass
@@ -153,7 +177,9 @@ pub class Ch32V307Adapter:
         Ok("wrote {bytes.len()} bytes")
 
     fn read_code(addr: i64, size: i64) -> Result<[i32], text>:
-        val dump = self.run_cmd("dump {hex_0x_i64(addr)} {size}")
+        if size <= 0 or size > CH32V307_MAX_READ_BYTES:
+            return Err("invalid read size")
+        val dump = self._run_args(["dump", hex_0x_i64(addr), "{size}"])
         val dump_text = match dump:
             Ok(text):
                 text
@@ -166,10 +192,10 @@ pub class Ch32V307Adapter:
 
     fn write_register(reg: i64, value: i64) -> Result<text, text>:
         val reg_id = ch32v307_register_id(reg)
-        self.run_cmd("write-reg {hex_0x_i64(reg_id)} {hex_0x_i64(value)}")
+        self._run_args(["write-reg", hex_0x_i64(reg_id), hex_0x_i64(value)])
 
     fn read_register(reg: i64) -> Result<i64, text>:
-        val regs = self.run_cmd("regs")
+        val regs = self._run_args(["regs"])
         val regs_text = match regs:
             Ok(text):
                 text
@@ -181,13 +207,13 @@ pub class Ch32V307Adapter:
         Ok(value)
 
     fn resume() -> Result<text, text>:
-        self.run_cmd("resume")
+        self._run_args(["resume"])
 
     fn halt() -> Result<text, text>:
-        self.run_cmd("halt")
+        self._run_args(["halt"])
 
     fn wait_halt(timeout_ms: i64) -> Result<text, text>:
-        shell("sleep 0.2")
+        thread_sleep_ms(200)
         val halt_result = self.halt()
         match halt_result:
             Ok(_):
@@ -216,7 +242,7 @@ pub class Ch32V307Adapter:
         val self_ref = self
         HardwareReplayController.create(
             32,
-            self_ref.read_register(_1 as i64),
+            \reg: self_ref.read_register(reg as i64),
             \reg, val_: self_ref.write_register(reg as i64, val_),
             \addr, size: self_ref.read_code(addr, size as i64),
             \addr, bytes: self_ref.write_code(addr, bytes))

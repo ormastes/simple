@@ -1,0 +1,42 @@
+# @req REQ-SSPEC-APP
+use std.spec.{describe, it, expect}
+use app.ui.tui_web.server.{TuiWebServer}
+use ui_web_login_fixture.{LOGIN_UI_FILE, LOGIN_PORT, request_text, ws_request, exchange}
+
+# One server for all examples: the interpreter needs long for its first render.
+val SERVER = TuiWebServer.new(LOGIN_UI_FILE, LOGIN_PORT).unwrap()
+
+fn ask(request: text) -> text:
+    exchange(request, \far: SERVER.handle_connection(far))
+
+fn status(request: text) -> text:
+    val answer = ask(request)
+    if answer == "": "none" else: answer.split(" ")[1]
+
+describe "TUI web proxy":
+    it "serves its own page, state and WebSocket":
+        for path in ["/", "/api/state", "/api/widgets", "/api/test/ready"]:
+            expect("{path} {status(request_text(\"GET\", path, \"\", \"\"))}").to_equal("{path} 200")
+        for origin in ["", "Origin: http://127.0.0.1:18999\r\n", "Origin: http://localhost:18999\r\n"]:
+            val answer = ask(ws_request(origin))
+            expect(answer).to_start_with("HTTP/1.1 101")
+            expect(answer).to_contain("render")
+
+    it "refuses a foreign Host before any route":
+        for path in ["/", "/api/state", "/api/widgets", "/api/test/ready", "/nothing"]:
+            for host in ["evil.example:18999", "127.0.0.1:80", ""]:
+                val request = request_text("GET", path, "", "").replace("Host: 127.0.0.1:18999", "Host: " + host)
+                expect("{path} {ask(request).contains(\"forbidden_host\")}").to_equal("{path} true")
+        val upgrade = ask(ws_request("").replace("Host: 127.0.0.1:18999", "Host: evil.example:18999"))
+        expect(upgrade).to_contain("forbidden_host")
+
+    it "refuses a foreign Origin before any route and any WebSocket":
+        for origin in ["http://evil.example", "null", "http://127.0.0.1:3000"]:
+            val line = "Origin: {origin}\r\n"
+            for request in [request_text("GET", "/api/state", line, ""), ws_request(line), ws_request(line).replace("GET /ui/ws", "GET /x")]:
+                val answer = ask(request)
+                expect("{origin} {answer.contains(\"forbidden_origin\")} {answer.contains(\" 101 \")}").to_equal("{origin} true false")
+
+    it "answers nothing when the head is not complete":
+        val long = "a".repeat(9000)
+        expect(status(request_text("GET", "/api/state", "X-Long: {long}\r\n", ""))).to_equal("400")

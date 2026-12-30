@@ -1,0 +1,134 @@
+"""
+Reproducer and contract spec for SimpleOS x86_64 syscall heap record
+reclamation and in-place caller state updates
+(`simpleos_x86_64_system_call_uses_kernel_heap_for_good_2026-12-24`).
+
+Covers:
+1. Per-caller descriptor table activation stability across 1,000 simulated
+   syscall switches (`_make_args` / `fd_activate_task` contract).
+2. Shared initial `CapabilitySet` task isolation and zero-growth in-place
+   record updates across repeated `unveil` and `pledge` calls
+   (`syscall_records_probe_entry.spl` `_two_tasks` / `_single_calls`).
+3. `SyscallArgs` / `SyscallResult` ABI layout, x86_64 baremetal C-runtime
+   `rt_syscall_result` / `rt_syscall_end` tag-stripping reclamation wiring,
+   and `spl_slice_settle` in-place `current_slot` fast-path.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use os.kernel.types.syscall_types.{SyscallId, SyscallArgs, SyscallResult, syscall_id_to_u64}
+use os.kernel.types.task_types.{TaskId}
+use os.kernel.types.capability_types.{CapabilityToken, CapabilityKind, CapabilitySet}
+use os.kernel.ipc.capability.{CapabilityManager}
+use os.kernel.fd_table.{
+    FD_TYPE_SOCKET,
+    fd_table_init, fd_table_is_free, fd_activate_task, fd_current_task,
+    fd_alloc, fd_set, fd_is_valid
+}
+
+fn _shared_rw_set(first_owner: u64) -> CapabilitySet:
+    CapabilitySet(caps: [
+        CapabilityToken(
+            kind: CapabilityKind.FileRead(path_prefix: ""),
+            generation: 1,
+            owner: first_owner,
+            token_id: 90001u64,
+            parent_token_id: 0u64,
+            depth: 0
+        ),
+        CapabilityToken(
+            kind: CapabilityKind.FileWrite(path_prefix: ""),
+            generation: 1,
+            owner: first_owner,
+            token_id: 90002u64,
+            parent_token_id: 0u64,
+            depth: 0
+        )
+    ], is_pledged: false)
+
+describe "SimpleOS x86_64 syscall record reclamation and in-place state":
+    it "preserves caller descriptor isolation without table growth across 1000 syscall activations":
+        fd_table_init()
+        fd_activate_task(701u64)
+        expect(fd_current_task()).to_equal(701u64)
+        val fd0 = fd_alloc()
+        expect(fd0).to_equal(3)
+        expect(fd_set(fd0, FD_TYPE_SOCKET, 0u32, 77u64)).to_equal(0)
+
+        var i = 0
+        while i < 1000:
+            fd_activate_task(702u64)
+            fd_activate_task(701u64)
+            i = i + 1
+
+        expect(fd_current_task()).to_equal(701u64)
+        expect(fd_is_valid(3)).to_equal(true)
+        expect(fd_alloc()).to_equal(4)
+
+        fd_activate_task(702u64)
+        expect(fd_current_task()).to_equal(702u64)
+        expect(fd_is_valid(3)).to_equal(false)
+        expect(fd_alloc()).to_equal(3)
+        expect(fd_table_is_free()).to_equal(true)
+
+    it "keeps shared-CapabilitySet tasks isolated and record count constant across repeated unveil and pledge":
+        var mgr = CapabilityManager.new()
+        val shared = _shared_rw_set(90001u64)
+        val t1 = TaskId(id: 90001u64)
+        val t2 = TaskId(id: 90002u64)
+        val t3 = TaskId(id: 90003u64)
+        mgr.init_task(t1, shared)
+        mgr.init_task(t2, shared)
+        mgr.init_task(t3, shared)
+
+        var i = 0
+        while i < 100:
+            mgr.unveil(t2, "/", "r")
+            mgr.pledge(t3, [])
+            i = i + 1
+
+        expect(mgr.records.len()).to_equal(3)
+        expect(mgr.records[1].unveil_paths.len()).to_equal(1)
+
+        expect(mgr.check_file_access(t1, "/x", "r")).to_equal(true)
+        expect(mgr.check_file_access(t1, "/x", "w")).to_equal(true)
+
+        expect(mgr.check_file_access(t2, "/x", "r")).to_equal(true)
+        expect(mgr.check_file_access(t2, "/x", "w")).to_equal(false)
+
+        expect(mgr.check_file_access(t3, "/x", "r")).to_equal(false)
+        expect(mgr.check_file_access(t3, "/x", "w")).to_equal(false)
+
+    it "preserves SyscallArgs and SyscallResult ordinals for probe syscalls 69 and 95":
+        expect(syscall_id_to_u64(SyscallId.Fcntl)).to_equal(69u64)
+        expect(syscall_id_to_u64(SyscallId.SysInfo)).to_equal(95u64)
+        val args = SyscallArgs(
+            id: syscall_id_to_u64(SyscallId.Fcntl),
+            arg0: 1u64,
+            arg1: 3u64,
+            arg2: 0u64,
+            arg3: 0u64,
+            arg4: 0u64,
+            arg5: 0u64
+        )
+        val ok_res = SyscallResult(value: 0i64)
+        val err_res = SyscallResult(value: -9i64)
+        expect(args.id).to_equal(69u64)
+        expect(args.arg0).to_equal(1u64)
+        expect(ok_res.value).to_equal(0i64)
+        expect(err_res.value).to_equal(-9i64)
+
+    it "wires x86_64 C record reclamation in syscall_shim_state, baremetal_stubs, and spl_slice_settle":
+        val shim_state = file_read("src/os/kernel/abi/syscall_shim_state.spl")
+        expect(shim_state).to_contain("@when((baremetal or simpleos) and x86_64):")
+        expect(shim_state).to_contain("extern fn rt_syscall_result(result: SyscallResult) -> i64")
+        expect(shim_state).to_contain("extern fn rt_syscall_end(args: SyscallArgs, value: i64) -> i64")
+
+        val stubs = file_read("examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c")
+        expect(stubs).to_contain("int64_t rt_syscall_result(RuntimeValue record)")
+        expect(stubs).to_contain("RuntimeValue block = record & ~(RuntimeValue)7;")
+        expect(stubs).to_contain("int64_t rt_syscall_end(RuntimeValue args, int64_t value)")
+        expect(stubs).to_contain("rt_free(args & ~(RuntimeValue)7);")
+
+        val settle = file_read("src/os/kernel/abi/desktop_launch_shim.spl")
+        expect(settle).to_contain("var slot = g_shim_scheduler.current_slot")
+        expect(settle).to_contain("slot = g_shim_scheduler._find_slot(TaskId(id: pid))")

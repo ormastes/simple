@@ -1,6 +1,6 @@
 # Frozen-Phase-2 parity instances, round 2: ctx_postings AOT ptr-to-double; CommandState ambiguous field owner; HttpRequestParserV1 missing native trait impl (2026-11-16)
 
-**Status:** OPEN (candidate codegen/resolution; source workarounds not yet identified for these three)
+**Status:** verification_pending (2026-12-27 C12-E: all three instances verified fixed in source on `e7ea0f8f36a`; awaiting Stage-2/4 MSVC native rebuild proof of `mcp` and `caret`)
 **Area:** stage2 candidate AOT lowering + MIR resolution
 **Context:** after #9735 (method dedup), #9770 (Trd rename), #9803 (two MIR
 workarounds), the mcp stage2 build clears MIR entirely (371/372 units) and

@@ -1,0 +1,55 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# User-defined and imported str/text/int shadow builtin conversion rewrites
+
+Regression spec for Carbon Review P2 residual from w1-hir-fe:
+`switch_operators_calls.spl` guards the `str`/`text` and `int` builtin rewrites
+with `not self.is_known_top_level_function(direct_name, direct_symbol)` so
+same-module and imported functions win while unshadowed `str(x)`, `text(x)`,
+and `int(x)` continue to work.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val SAME_MODULE_SHADOW = """
+fn str(x: i64) -> i64: x + 100
+fn text(x: i64) -> i64: x + 150
+fn int(x: i64) -> i64: x + 200
+fn main():
+    print "str={str(7)} text={text(7)} int={int(7)}"
+"""
+
+val LIB_SHADOW = """
+pub fn str(x: i64) -> i64: x + 300
+pub fn text(x: i64) -> i64: x + 350
+pub fn int(x: i64) -> i64: x + 400
+"""
+
+val APP_SHADOW = """
+use shadow_lib.{str, text, int}
+fn main():
+    print "str={str(7)} text={text(7)} int={int(7)}"
+"""
+
+val UNSHADOWED = """
+fn main():
+    print "str={str(42)} text={text(42)} int={int(\"42\")}"
+"""
+
+describe "Shadowed str/text/int builtins, native":
+    if host_os() != "linux":
+        skip("dispatches shadowed str/text/int to user functions", "the link line uses Linux linker flags")
+    else:
+        it "lets same-module fn str/text/int win over builtin rewrites":
+            expect(native_program_output(SAME_MODULE_SHADOW, "shadow_str_int_local")).to_equal("str=107 text=157 int=207\n")
+
+        it "lets imported fn str/text/int win over builtin rewrites":
+            expect(native_modules_output(["shadow_lib", "shadow_app"], [LIB_SHADOW, APP_SHADOW], "shadow_str_int_imported")).to_equal("str=307 text=357 int=407\n")
+
+        it "keeps unshadowed str(x), text(x), and int(x) working":
+            expect(native_program_output(UNSHADOWED, "shadow_str_int_builtin")).to_equal("str=42 text=42 int=42\n")

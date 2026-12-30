@@ -65,6 +65,7 @@ typedef struct {
     uint64_t len;
     char data[];
 } RuntimeString;
+#include "../../common/boot/baremetal_text_letters.h"
 _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at offset 8");
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16");
 
@@ -408,6 +409,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     uintptr_t len = (uintptr_t)len_val;
     if (len > 4096U) return NIL_VALUE;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     RuntimeString *s = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + len + 1U);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -420,6 +422,8 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     s->data[len] = 0;
     return ENCODE_PTR(s);
 }
+
+#include "../../common/boot/text_codepoint_runtime.h"
 
 static RuntimeValue rt_string_from_cstr(const char *cstr)
 {
@@ -517,16 +521,46 @@ RuntimeValue rt_to_string(RuntimeValue value)
     return rt_value_to_string(value);
 }
 
+#define RV64_ARRAY_BYTE_PACKED_SIZE ((uint32_t)sizeof(RuntimeArray) + 1u)
+
+static inline int _rv64_is_byte_packed(const RuntimeArray *a)
+{
+    return a && a->hdr.type == HEAP_ARRAY && a->hdr.size == RV64_ARRAY_BYTE_PACKED_SIZE;
+}
+
+static inline uint8_t *_rv64_byte_items(RuntimeArray *a)
+{
+    return (uint8_t *)(void *)runtime_array_items(a);
+}
+
+static inline const uint8_t *_rv64_byte_items_const(const RuntimeArray *a)
+{
+    return (const uint8_t *)(const void *)runtime_array_items((RuntimeArray *)a);
+}
+
 static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue value)
 {
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    if (_rv64_is_byte_packed(a)) {
+        if (a->len >= a->cap) {
+            uint64_t new_cap = a->cap ? a->cap * 2U : 16U;
+            if (new_cap > RV_HEAP_SIZE) return NIL_VALUE;
+            uint8_t *grown = (uint8_t *)rv_alloc((size_t)new_cap);
+            if (!grown) return NIL_VALUE;
+            const uint8_t *old_bytes = _rv64_byte_items_const(a);
+            for (uint64_t i = 0; i < a->len; i++) grown[i] = old_bytes[i];
+            for (uint64_t i = a->len; i < new_cap; i++) grown[i] = 0;
+            a->items = (RuntimeValue *)(void *)grown;
+            a->cap = new_cap;
+        }
+        _rv64_byte_items(a)[a->len++] = (uint8_t)(simpleos_raw_or_encoded_int(value) & 0xffu);
+        return arr;
+    }
     if (a->len >= a->cap) {
         uint64_t new_cap = a->cap ? a->cap * 2U : 16U;
-        /* Keep growth bounded by the 64 KiB freestanding bump heap. The
-         * array header remains stable while its item storage moves. */
-        if (new_cap > 4096U) return NIL_VALUE;
+        if (new_cap > RV_HEAP_SIZE / sizeof(RuntimeValue)) return NIL_VALUE;
         RuntimeValue *grown = (RuntimeValue *)rv_alloc((size_t)new_cap * sizeof(RuntimeValue));
         if (!grown) return NIL_VALUE;
         RuntimeValue *old_items = runtime_array_items(a);
@@ -570,6 +604,12 @@ RuntimeValue rt_array_pop(RuntimeValue arr)
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return NIL_VALUE;
+    if (_rv64_is_byte_packed(a)) {
+        a->len--;
+        uint8_t b = _rv64_byte_items(a)[a->len];
+        _rv64_byte_items(a)[a->len] = 0;
+        return ENCODE_INT((int64_t)b);
+    }
     RuntimeValue *items = runtime_array_items(a);
     a->len--;
     RuntimeValue value = items[a->len];
@@ -582,7 +622,9 @@ RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     int64_t i = (int64_t)idx;
+    if (a && i < 0) i += (int64_t)a->len;
     if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
+    if (_rv64_is_byte_packed(a)) return ENCODE_INT((int64_t)_rv64_byte_items_const(a)[i]);
     return runtime_array_items(a)[i];
 }
 
@@ -591,7 +633,12 @@ int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue value)
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     int64_t i = (int64_t)idx;
+    if (a && i < 0) i += (int64_t)a->len;
     if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return 0;
+    if (_rv64_is_byte_packed(a)) {
+        _rv64_byte_items(a)[i] = (uint8_t)(simpleos_raw_or_encoded_int(value) & 0xffu);
+        return 1;
+    }
     runtime_array_items(a)[i] = value;
     return 1;
 }
@@ -630,12 +677,12 @@ RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 
 RuntimeValue rt_tuple_get(RuntimeValue tuple, RuntimeValue index)
 {
-    return rt_array_get(tuple, index);
+    return (int64_t)index < 0 ? NIL_VALUE : rt_array_get(tuple, index);
 }
 
 RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue value)
 {
-    return rt_array_set(tuple, index, value);
+    return (int64_t)index < 0 ? 0 : rt_array_set(tuple, index, value);
 }
 
 uint8_t rt_mmio_read_u8(uint64_t addr)
@@ -683,11 +730,7 @@ void rt_mmio_write_u64(uint64_t addr, uint64_t value)
     *(volatile uint64_t *)(uintptr_t)addr = value;
 }
 
-/* Defined in baremetal_runtime_core.inc.c (single definition, not duplicated
- * here). Declaring them creates the reference that keeps simpleos_dict_store
- * from being --gc-sections'd out: before this change it had NO surviving
- * caller, because its only callers were in the .inc.c copies of rt_index_set /
- * rt_dict_set that LOSE the link. */
+/* Defined in rv64_dict.inc.h, included below. */
 int8_t       simpleos_dict_store(RuntimeValue dict, RuntimeValue key, RuntimeValue item);
 RuntimeValue simpleos_dict_lookup(RuntimeValue dict, RuntimeValue key);
 uint64_t     simpleos_dict_count(RuntimeValue dict);
@@ -727,7 +770,11 @@ RuntimeValue rt_index_get(RuntimeValue value, RuntimeValue index)
      * NOTE: this TU, not baremetal_runtime_core.inc.c, is the definition that
      * actually WINS the link -- verified by objdump on kernel.elf. Fixing only
      * the .inc.c copy changed nothing in-guest. */
-    if (hdr->type == HEAP_STRING) return rt_string_char_at(value, (RuntimeValue)DECODE_INT(index));
+    if (hdr->type == HEAP_STRING) {
+        int64_t i = DECODE_INT(index);
+        if (i < 0) i += (int64_t)((RuntimeString *)hdr)->len;
+        return rt_string_char_at(value, (RuntimeValue)i);
+    }
     return NIL_VALUE;
 }
 
@@ -760,16 +807,30 @@ RuntimeValue rt_index_set(RuntimeValue value, RuntimeValue index, RuntimeValue i
     return rt_array_set(value, (RuntimeValue)DECODE_INT(index), item);
 }
 
+#include "../../common/boot/baremetal_shared_enums.h"
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_enums, _shared_enums_full);
+
 RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
 {
+    uint32_t eid = (uint32_t)(int32_t)enum_id_rv;
+    uint32_t disc = (uint32_t)(int32_t)disc_rv;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE,
+                                       (int64_t)TRUE_VALUE, (int64_t)FALSE_VALUE);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_enums, eid, disc, payload, RuntimeValue, probe, at);
     RuntimeEnum *e = (RuntimeEnum *)rv_alloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)(int32_t)enum_id_rv;
-    e->discriminant = (uint32_t)(int32_t)disc_rv;
+    e->enum_id = eid;
+    e->discriminant = disc;
     e->payload = payload;
-    return ENCODE_PTR(e);
+    RuntimeValue val = ENCODE_PTR(e);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_enums, _shared_enums_full, eid, disc, payload,
+                            val, RuntimeValue, probe, at, serial_puts);
+    }
+    return val;
 }
 
 #include "rv64_value_abi.inc.h"
@@ -946,19 +1007,9 @@ int8_t rt_typed_words_u64_set(RuntimeValue arr, int64_t idx, int64_t val)
     return 1;
 }
 
-/* Zero-filled [u8] of exactly `len` tagged slots (raw i64 argument; hosted
- * twin rt_byte_array_new_len). */
-RuntimeValue rt_byte_array_new_len(RuntimeValue len)
-{
-    int64_t n = (int64_t)len;
-    if (n < 0 || n > 0x1000000) return NIL_VALUE;
-    RuntimeValue arr = rt_array_new((RuntimeValue)n);
-    if (arr == NIL_VALUE) return NIL_VALUE;
-    for (int64_t i = 0; i < n; i++) {
-        if (!rt_array_push(arr, ENCODE_INT(0))) return NIL_VALUE;
-    }
-    return arr;
-}
+/* rt_byte_array_new_len, rt_array_clone, rt_array_is_byte_packed, and
+ * rt_bytes_u8_set are defined in rv64_codegen_calls.inc.h so both RV64 boot
+ * runtime TUs expose identical packed-byte [u8] semantics. */
 
 /* Raw address of the element slots (non-FAM header: items pointer). */
 RuntimeValue rt_array_data_ptr(RuntimeValue arr)
@@ -1054,7 +1105,7 @@ RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
     if (!IS_HEAP(str)) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
     int64_t i = (int64_t)idx;
-    if (!s || s->hdr.type != HEAP_STRING || i < 0 || (uint32_t)i >= s->len) return NIL_VALUE;
+    if (!s || s->hdr.type != HEAP_STRING || i < 0 || (uint64_t)i >= s->len) return NIL_VALUE;
     return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
 }
 
@@ -1087,6 +1138,9 @@ RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
     }
     return 1;
 }
+
+#include "rv64_codegen_calls.inc.h"
+#include "rv64_dict.inc.h"
 
 RuntimeValue rt_string_starts_with(RuntimeValue str, RuntimeValue prefix)
 {
@@ -1226,7 +1280,7 @@ RuntimeValue str_byte_at_impl(RuntimeValue str, RuntimeValue idx)
     if (!IS_HEAP(str)) return 0;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
     int64_t i = (int64_t)idx;
-    if (!s || s->hdr.type != HEAP_STRING || i < 0 || (uint32_t)i >= s->len) return 0;
+    if (!s || s->hdr.type != HEAP_STRING || i < 0 || (uint64_t)i >= s->len) return 0;
     return (RuntimeValue)(uint8_t)s->data[i];
 }
 
@@ -1270,10 +1324,9 @@ static int riscv_load_elf_process(const unsigned char *elf, uint32_t elf_size, u
     uint16_t phentsize = rd16(elf + 54U);
     uint16_t phnum = rd16(elf + 56U);
     if (phoff == 0 || phentsize < 56U || phnum == 0 || phnum > 8U) return 0;
-    if (phoff + ((uint64_t)phentsize * phnum) > elf_size) return 0;
+    if (phoff > elf_size || (uint64_t)phentsize * phnum > elf_size - phoff) return 0;
 
-    for (uint32_t i = 0; i < sizeof(g_riscv_process_arena[slot]); i++) g_riscv_process_arena[slot][i] = 0;
-
+    /* Every segment is checked before the slot is touched. */
     uint32_t loaded = 0;
     int entry_mapped = 0;
     for (uint16_t i = 0; i < phnum; i++) {
@@ -1283,13 +1336,24 @@ static int riscv_load_elf_process(const unsigned char *elf, uint32_t elf_size, u
         uint64_t vaddr = rd64(ph + 16U);
         uint64_t filesz = rd64(ph + 32U);
         uint64_t memsz = rd64(ph + 40U);
-        if (filesz > memsz || off + filesz > elf_size || loaded + memsz > sizeof(g_riscv_process_arena[slot])) return 0;
-        for (uint64_t j = 0; j < filesz; j++) g_riscv_process_arena[slot][loaded + j] = elf[off + j];
-        if (entry >= vaddr && entry < vaddr + memsz) entry_mapped = 1;
+        if (filesz > memsz || filesz > elf_size || off > elf_size - filesz ||
+            memsz > sizeof(g_riscv_process_arena[slot]) - loaded) return 0;
+        if (entry >= vaddr && entry - vaddr < memsz) entry_mapped = 1;
         loaded += (uint32_t)memsz;
     }
     if (loaded == 0 || !entry_mapped) return 0;
     if (!bytes_contains(elf, elf_size, marker)) return 0;
+
+    for (uint32_t i = 0; i < sizeof(g_riscv_process_arena[slot]); i++) g_riscv_process_arena[slot][i] = 0;
+    loaded = 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        const unsigned char *ph = elf + phoff + ((uint64_t)i * phentsize);
+        if (rd32(ph) != 1U) continue;
+        uint64_t off = rd64(ph + 8U);
+        uint64_t filesz = rd64(ph + 32U);
+        for (uint64_t j = 0; j < filesz; j++) g_riscv_process_arena[slot][loaded + j] = elf[off + j];
+        loaded += (uint32_t)rd64(ph + 40U);
+    }
     g_riscv_process_entry[slot] = entry;
     g_riscv_process_pid[slot] = 1000U + slot + 1U;
     if (g_riscv_process_count <= slot) g_riscv_process_count = slot + 1U;
@@ -1900,8 +1964,9 @@ static volatile uint64_t g_rv64_fs_exec_trap_cause;
 static volatile uint64_t g_rv64_fs_exec_trap_sepc, g_rv64_fs_exec_trap_stval;
 static uint32_t g_rv64_fs_exec_file_size;
 static uint64_t g_rv64_fs_task_generation;
-static uint64_t g_rv64_fs_active_generation, g_rv64_fs_active_token;
-static uint64_t g_rv64_fs_completed_generation, g_rv64_fs_completed_token;
+/* The trap code below names these four; without "used" the compiler drops them. */
+static uint64_t g_rv64_fs_active_generation __attribute__((used)), g_rv64_fs_active_token __attribute__((used));
+static uint64_t g_rv64_fs_completed_generation __attribute__((used)), g_rv64_fs_completed_token __attribute__((used));
 static uint64_t g_rv64_fs_reaped_generation;
 static uint32_t g_rv64_fs_task_state;
 static uint32_t g_rv64_fs_reap_auth_ok;
@@ -2672,7 +2737,19 @@ void rt_eprintln_str(const uint8_t *ptr, uint64_t len)
 
 RuntimeValue rt_byte_array_new(RuntimeValue capacity)
 {
-    return rt_array_new(capacity);
+    uint64_t cap = simpleos_raw_or_encoded_int(capacity);
+    if (cap == 0) cap = 16U;
+    if (cap > RV_HEAP_SIZE) return NIL_VALUE;
+    RuntimeArray *a = (RuntimeArray *)rv_alloc(sizeof(RuntimeArray) + (size_t)cap);
+    if (!a) return NIL_VALUE;
+    a->hdr.type = HEAP_ARRAY;
+    a->hdr.size = RV64_ARRAY_BYTE_PACKED_SIZE;
+    a->len = 0;
+    a->cap = cap;
+    a->items = runtime_array_inline_items(a);
+    uint8_t *bytes = _rv64_byte_items(a);
+    for (uint64_t i = 0; i < cap; i++) bytes[i] = 0;
+    return ENCODE_PTR(a);
 }
 
 RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value)

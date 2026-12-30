@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Check that partial host traces never produce a zero observation."""
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 spec = importlib.util.spec_from_file_location(
@@ -24,6 +27,50 @@ class ObservationTests(unittest.TestCase):
             if child is not None:
                 (root / "task.124").write_text(child, encoding="utf-8")
             return observer.capture_summary(root, 0, "/usr/bin/sh")
+
+    def test_source_probes_use_measured_worktree_with_adjacent_git_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            measured = root / "measured"
+            adjacent = root / "adjacent"
+            measured.mkdir()
+            git_env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+
+            def git(checkout, *args, env=git_env):
+                return subprocess.run(
+                    ["git", "-c", "user.name=Observer Fixture", "-c", "user.email=fixture@example.invalid",
+                     "-c", "commit.gpgsign=false", *args],
+                    cwd=checkout, env=env, check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            git(measured, "init", "-q")
+            source = measured / "source.spl"
+            source.write_text("old\n", encoding="utf-8")
+            git(measured, "add", "--", source.name)
+            git(measured, "commit", "-qm", "old")
+            adjacent_sha = git(measured, "rev-parse", "HEAD")
+            git(measured, "worktree", "add", "--detach", str(adjacent), adjacent_sha)
+            source.write_text("measured\n", encoding="utf-8")
+            git(measured, "add", "--", source.name)
+            git(measured, "commit", "-qm", "measured")
+            measured_sha = git(measured, "rev-parse", "HEAD")
+            adjacent_git_dir = Path(git(adjacent, "rev-parse", "--absolute-git-dir"))
+            inherited = {
+                "GIT_DIR": str(adjacent_git_dir),
+                "GIT_WORK_TREE": str(adjacent),
+                "GIT_INDEX_FILE": str(adjacent_git_dir / "index"),
+            }
+
+            with patch.dict(os.environ, inherited):
+                self.assertEqual(git(measured, "rev-parse", "HEAD", env=os.environ), adjacent_sha)
+                observer.verify_source(measured_sha, measured)
+                with self.assertRaisesRegex(ValueError, "Git HEAD differs"):
+                    observer.verify_source(adjacent_sha, measured)
+                source.write_text("changed during observation\n", encoding="utf-8")
+                self.assertEqual(git(measured, "status", "--porcelain", env=os.environ), "")
+                with self.assertRaisesRegex(ValueError, "tracked source checkout is dirty"):
+                    observer.verify_source(measured_sha, measured)
+                self.assertEqual(os.environ["GIT_INDEX_FILE"], inherited["GIT_INDEX_FILE"])
 
     def test_real_zero_requires_root_exec(self):
         self.assertEqual(self.summarize(EXEC + END), (0, 0))

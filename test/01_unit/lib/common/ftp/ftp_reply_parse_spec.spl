@@ -1,0 +1,163 @@
+"""
+## Purpose and audience
+Purpose: the pure FTP reply and command codecs of std.common.ftp refuse hostile input.
+Audience: engineers of the FTP client (lane L4) and server (lane L5).
+Plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md sections 4.5 and L4.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+
+use std.spec.*
+use std.common.text_bytes.{text_to_bytes}
+use std.common.ftp.reply.{FtpReply, FtpReplyReader, ftp_reply_parse, ftp_reply_render}
+use std.common.ftp.command.{ftp_command_parse, ftp_command_render, cmd_dele}
+use std.common.ftp.data_addr.{ftp_pasv_parse}
+
+fn repeated(count: i64) -> text:
+    "a".repeat(count)
+
+# "need" | "err" | "<code>/<line count>/<consumed>/<first line>/<last line>"
+fn outcome(raw: text) -> text:
+    match ftp_reply_parse(text_to_bytes(raw)):
+        case Err(_): "err"
+        case Ok(step):
+            if val parsed = step:
+                val (reply, used) = parsed
+                "{reply.code}/{reply.lines.len()}/{used}/{reply.lines[0]}/{reply.lines[reply.lines.len() - 1]}"
+            else:
+                "need"
+
+fn command_outcome(line: [u8]) -> text:
+    match ftp_command_parse(line):
+        case Err(_): "err"
+        case Ok(parsed):
+            val (verb, argument) = parsed
+            "{verb}|{argument}"
+
+describe "FTP reply parsing":
+    it "asks for more bytes until a reply is complete":
+        expect(outcome("")).to_equal("need")
+        expect(outcome("22")).to_equal("need")
+        expect(outcome("220 ready")).to_equal("need")
+        expect(outcome("220 ready\r")).to_equal("need")
+        expect(outcome("220 ready\r\n")).to_equal("220/1/11/ready/ready")
+
+    it "joins a multi-line reply split across reads and reports the bytes consumed":
+        val whole = "211-Features:\r\n MDTM\r\n211-SIZE\r\n212 not the end\r\n211 End\r\n"
+        val size = whole.byte_len()
+        var cut = 0
+        var early = 0
+        while cut < size:
+            if outcome(whole.substring(0, cut)) != "need":
+                early = early + 1
+            cut = cut + 1
+        expect(early).to_equal(0)
+        expect(outcome(whole)).to_equal("211/5/{size}/Features:/End")
+        expect(outcome(whole + "226 next\r\n")).to_equal("211/5/{size}/Features:/End")
+
+    it "rejects a 4097-byte line and accepts a 4096-byte line":
+        expect(outcome("220 " + repeated(4092) + "\r\n").starts_with("220/1/4098/")).to_equal(true)
+        expect(outcome("220 " + repeated(4093) + "\r\n")).to_equal("err")
+
+    it "rejects an unterminated line as soon as it is too long":
+        expect(outcome("220 " + repeated(4094))).to_equal("err")
+
+    it "bounds the total size of a multi-line reply":
+        var flood = "220-start\r\n"
+        var i = 0
+        while i < 1100:
+            flood = flood + "x\r\n"
+            i = i + 1
+        expect(outcome(flood)).to_equal("err")
+
+    it "rejects a malformed code and an embedded NUL":
+        expect(outcome("2x0 hi\r\n")).to_equal("err")
+        expect(outcome("999 hi\r\n")).to_equal("err")
+        expect(outcome("099 hi\r\n")).to_equal("err")
+        expect(outcome("22\r\n")).to_equal("err")
+        expect(outcome("220x\r\n")).to_equal("err")
+        expect(outcome("220 a\0b\r\n")).to_equal("err")
+
+    it "accepts a bare code and a bare LF terminator":
+        expect(outcome("226\r\n")).to_equal("226/1/5//")
+        expect(outcome("226 ok\n")).to_equal("226/1/7/ok/ok")
+
+    it "keeps a line that is not UTF-8 printable instead of losing it":
+        var raw = text_to_bytes("550 caf")
+        raw.push(0xE9.to_u8())
+        raw.push(13.to_u8())
+        raw.push(10.to_u8())
+        val seen = match ftp_reply_parse(raw):
+            case Err(_): "err"
+            case Ok(step):
+                if val parsed = step: parsed[0].lines[0] else: "need"
+        expect(seen).to_equal("caf\u{FFFD}")
+
+    it "renders replies that parse back and cannot be split by their own text":
+        val reply = FtpReply(code: 211, lines: ["Features:", "211 forged", "a\r\n226 forged", "End"])
+        match ftp_reply_parse(ftp_reply_render(reply)):
+            case Err(why): expect(why).to_equal("")
+            case Ok(step):
+                expect(step.is_some()).to_equal(true)
+                if val parsed = step:
+                    val (seen, used) = parsed
+                    expect(seen.code).to_equal(211)
+                    expect(seen.lines.len()).to_equal(4)
+                    expect(used).to_equal(ftp_reply_render(reply).len())
+
+describe "FTP 227 reply":
+    it "rejects out-of-range octets and ports":
+        expect(ftp_pasv_parse("Entering Passive Mode (256,0,0,1,4,1)").is_err()).to_equal(true)
+        expect(ftp_pasv_parse("Entering Passive Mode (127,0,0,1,256,1)").is_err()).to_equal(true)
+        expect(ftp_pasv_parse("Entering Passive Mode (127,0,0,1,0,0)").is_err()).to_equal(true)
+
+describe "FTP command lines":
+    it "splits verb and argument and keeps spaces inside the argument":
+        expect(command_outcome(text_to_bytes("retr  a b \r\n"))).to_equal("RETR| a b ")
+        expect(command_outcome(text_to_bytes("NOOP"))).to_equal("NOOP|")
+
+    it "rejects long lines, NUL, bare CR or LF and a bad verb":
+        expect(command_outcome(text_to_bytes("CWD " + repeated(4093)))).to_equal("err")
+        expect(command_outcome(text_to_bytes("CWD a\0b"))).to_equal("err")
+        expect(command_outcome(text_to_bytes("CWD a\rb"))).to_equal("err")
+        expect(command_outcome(text_to_bytes("CWD a\nDELE b"))).to_equal("err")
+        expect(command_outcome(text_to_bytes(""))).to_equal("err")
+        expect(command_outcome(text_to_bytes("R2TR x"))).to_equal("err")
+
+    it "skips the telnet interrupt that precedes ABOR":
+        var raw: [u8] = [0xFF.to_u8(), 0xF4.to_u8(), 0xFF.to_u8(), 0xF2.to_u8()]
+        for b in text_to_bytes("ABOR\r\n"):
+            raw.push(b)
+        expect(command_outcome(raw)).to_equal("ABOR|")
+
+    it "refuses to send an argument that would inject a second command":
+        expect(ftp_command_render("DELE", "a\r\nRMD b").is_err()).to_equal(true)
+        expect(ftp_command_render("DELE", "a\0").is_err()).to_equal(true)
+        expect(cmd_dele("a\nRMD b")).to_equal("")
+        expect(cmd_dele("a b")).to_equal("DELE a b\r\n")
+
+# Outcome of a reply that arrives one byte at a time.
+fn dripped(raw: text) -> text:
+    var reader = FtpReplyReader.new()
+    var at = 0
+    for b in text_to_bytes(raw):
+        at = at + 1
+        if reader.push(b):
+            if reader.failure() != "":
+                return "err at {at}: {reader.failure()}"
+            val reply = reader.take()
+            return "{reply.code}/{reply.lines.len()}/{at}"
+    "need"
+
+describe "a reply that arrives byte by byte":
+    it "ends with its last line and leaves the reader ready for the next one":
+        expect(dripped("211-a\r\n b\r\n211 End\r\n226 x\r\n")).to_equal("211/3/20")
+        expect(dripped("211-a\r\n b\r\n211 ")).to_equal("need")
+
+    it "stops at 1024 lines and at 65536 bytes":
+        expect(dripped("220-a\r\n" + "b\r\n".repeat(1022) + "220 x\r\n")).to_equal("220/1024/3080")
+        expect(dripped("220-a\r\n" + "b\r\n".repeat(1100))).to_equal("err at 3079: reply has too many lines")
+        val line = "b".repeat(1000) + "\r\n"
+        expect(dripped("220-a\r\n" + line.repeat(70))).to_equal("err at 65537: reply is longer than 65536 bytes")
+
+    it "stops inside a line that is too long":
+        expect(dripped("220 " + "a".repeat(9000))).to_start_with("err at 409")

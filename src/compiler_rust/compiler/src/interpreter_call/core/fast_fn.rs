@@ -1023,6 +1023,7 @@ pub(crate) fn try_exec_fast_fn(
     // parameters) before evaluating entry arguments, matching `bind_args` and
     // preventing the `!all_scalar` fallback to `exec_function_with_values`
     // (which has no AST `arg_exprs`) from silently coercing literal non-bools.
+    super::reject_accessor_args(&func.name, &func.params, args, env, classes, enums)?;
     super::reject_typed_literal_args_for_slice(&func.params, args)
         .map_err(|e| super::name_callee(e, func))?;
 
@@ -1033,6 +1034,9 @@ pub(crate) fn try_exec_fast_fn(
     let mut raw_values = Vec::with_capacity(args.len());
     let mut all_scalar = true;
     for (i, arg) in args.iter().enumerate() {
+        let expected_ty = (root_compiled.params[i] == FastParamTy::Bool)
+            .then(|| simple_parser::ast::Type::Simple("bool".to_string()));
+        let _arg_expected_target = crate::interpreter::push_expected_target_type(expected_ty);
         let val = evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?;
         if all_scalar {
             if let Some(fv) = FastVal::from_value(&val, root_compiled.params[i]) {

@@ -36,25 +36,17 @@ pub struct TraceInvalidation:
     complete: TraceCompletenessV1
     reasons: [text]
 
-fn trace_changed_key(dependency: TraceDependency, input: TraceInvalidationInput, affected: [text]) -> bool:
-    match dependency.kind:
-        case TraceDependencyKind.Artifact:
-            affected.contains(dependency.key)
-        case TraceDependencyKind.ExistingIdentity:
-            input.changed_identities.contains(dependency.key)
-        case TraceDependencyKind.MissingIdentity:
-            input.changed_identities.contains(dependency.key)
-        case TraceDependencyKind.UniqueIdentity:
-            input.changed_identities.contains(dependency.key)
-        case TraceDependencyKind.Membership:
-            input.changed_memberships.contains(dependency.key)
-        case TraceDependencyKind.Configuration:
-            input.changed_configurations.contains(dependency.key)
+fn trace_text_set(items: [text]) -> Dict<text, bool>:
+    var out: Dict<text, bool> = {}
+    for item in items:
+        out[item] = true
+    out
 
 # Return a sound scope, or an explicit incomplete plan. Caller must rebuild
 # when full_rebuild is set; that flag never claims a rebuild already happened.
 pub fn plan_trace_invalidation(input: TraceInvalidationInput) -> TraceInvalidation:
     var affected: [text] = []
+    var affected_set: Dict<text, bool> = {}
     var reasons: [text] = []
     if input.max_affected.value < 1:
         return TraceInvalidation(affected_paths: [], full_rebuild: TraceRebuildScopeV1.Full, complete: TraceCompletenessV1.Incomplete,
@@ -68,6 +60,10 @@ pub fn plan_trace_invalidation(input: TraceInvalidationInput) -> TraceInvalidati
         reasons.push("schema identity changed")
     if input.dependency_inventory_complete == TraceCompletenessV1.Incomplete:
         reasons.push("dependency inventory incomplete; incremental reuse refused")
+    val known_set = trace_text_set(input.known_paths)
+    val changed_id_set = trace_text_set(input.changed_identities)
+    val changed_membership_set = trace_text_set(input.changed_memberships)
+    val changed_config_set = trace_text_set(input.changed_configurations)
     var seeds = input.changed_paths
     if full:
         seeds = input.known_paths + input.changed_paths
@@ -75,29 +71,64 @@ pub fn plan_trace_invalidation(input: TraceInvalidationInput) -> TraceInvalidati
         if path == "":
             return TraceInvalidation(affected_paths: affected, full_rebuild: TraceRebuildScopeV1.Full, complete: TraceCompletenessV1.Incomplete,
                 reasons: ["empty artifact identity in changed or known path set"])
-        if not affected.contains(path):
+        if not affected_set.contains_key(path):
             if affected.len() >= input.max_affected.value:
                 reasons.push("affected scope budget exhausted")
                 return TraceInvalidation(affected_paths: affected, full_rebuild: (if full: TraceRebuildScopeV1.Full else: TraceRebuildScopeV1.Partial), complete: TraceCompletenessV1.Incomplete, reasons: reasons)
+            affected_set[path] = true
             affected.push(path)
-    # Each accepted owner adds at most one known/new artifact. Fixed point is
-    # finite; a cycle does not cause repeated invalidation or an endless loop.
-    var added = true
-    while added:
-        added = false
-        for dependency in input.dependencies:
-            if dependency.owner_path == "" or dependency.key == "":
-                reasons.push("invalid dependency record; full rebuild required")
-                return TraceInvalidation(affected_paths: affected, full_rebuild: TraceRebuildScopeV1.Full, complete: TraceCompletenessV1.Incomplete, reasons: reasons)
-            if not input.known_paths.contains(dependency.owner_path):
-                reasons.push("dependency owner absent from base inventory")
-                return TraceInvalidation(affected_paths: affected, full_rebuild: TraceRebuildScopeV1.Full, complete: TraceCompletenessV1.Incomplete, reasons: reasons)
-            if not affected.contains(dependency.owner_path) and trace_changed_key(dependency, input, affected):
-                if affected.len() >= input.max_affected.value:
-                    reasons.push("reverse dependency closure budget exhausted")
-                    return TraceInvalidation(affected_paths: affected, full_rebuild: (if full: TraceRebuildScopeV1.Full else: TraceRebuildScopeV1.Partial), complete: TraceCompletenessV1.Incomplete, reasons: reasons)
-                affected.push(dependency.owner_path)
-                added = true
+    # Validate all dependency records up front and index artifact edges by key
+    # so fixed-point propagation runs in linear time rather than quadratic scans.
+    var artifact_dependents: Dict<text, [text]> = {}
+    var direct_owners: [text] = []
+    for dependency in input.dependencies:
+        if dependency.owner_path == "" or dependency.key == "":
+            reasons.push("invalid dependency record; full rebuild required")
+            return TraceInvalidation(affected_paths: affected, full_rebuild: TraceRebuildScopeV1.Full, complete: TraceCompletenessV1.Incomplete, reasons: reasons)
+        if not known_set.contains_key(dependency.owner_path):
+            reasons.push("dependency owner absent from base inventory")
+            return TraceInvalidation(affected_paths: affected, full_rebuild: TraceRebuildScopeV1.Full, complete: TraceCompletenessV1.Incomplete, reasons: reasons)
+        match dependency.kind:
+            case TraceDependencyKind.Artifact:
+                var owners: [text] = []
+                if artifact_dependents.contains_key(dependency.key):
+                    owners = artifact_dependents[dependency.key]
+                owners.push(dependency.owner_path)
+                artifact_dependents[dependency.key] = owners
+            case TraceDependencyKind.ExistingIdentity:
+                if changed_id_set.contains_key(dependency.key):
+                    direct_owners.push(dependency.owner_path)
+            case TraceDependencyKind.MissingIdentity:
+                if changed_id_set.contains_key(dependency.key):
+                    direct_owners.push(dependency.owner_path)
+            case TraceDependencyKind.UniqueIdentity:
+                if changed_id_set.contains_key(dependency.key):
+                    direct_owners.push(dependency.owner_path)
+            case TraceDependencyKind.Membership:
+                if changed_membership_set.contains_key(dependency.key):
+                    direct_owners.push(dependency.owner_path)
+            case TraceDependencyKind.Configuration:
+                if changed_config_set.contains_key(dependency.key):
+                    direct_owners.push(dependency.owner_path)
+    for owner in direct_owners:
+        if not affected_set.contains_key(owner):
+            if affected.len() >= input.max_affected.value:
+                reasons.push("reverse dependency closure budget exhausted")
+                return TraceInvalidation(affected_paths: affected, full_rebuild: (if full: TraceRebuildScopeV1.Full else: TraceRebuildScopeV1.Partial), complete: TraceCompletenessV1.Incomplete, reasons: reasons)
+            affected_set[owner] = true
+            affected.push(owner)
+    var cursor = 0
+    while cursor < affected.len():
+        val key = affected[cursor]
+        cursor = cursor + 1
+        if artifact_dependents.contains_key(key):
+            for owner in artifact_dependents[key]:
+                if not affected_set.contains_key(owner):
+                    if affected.len() >= input.max_affected.value:
+                        reasons.push("reverse dependency closure budget exhausted")
+                        return TraceInvalidation(affected_paths: affected, full_rebuild: (if full: TraceRebuildScopeV1.Full else: TraceRebuildScopeV1.Partial), complete: TraceCompletenessV1.Incomplete, reasons: reasons)
+                    affected_set[owner] = true
+                    affected.push(owner)
     if affected.len() == 0:
         reasons.push("complete classifier found no affected facts")
     TraceInvalidation(affected_paths: affected, full_rebuild: (if full: TraceRebuildScopeV1.Full else: TraceRebuildScopeV1.Partial), complete: TraceCompletenessV1.Complete, reasons: reasons)

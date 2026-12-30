@@ -37,10 +37,7 @@ pub extern "C" fn rt_btreeset_new() -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeBTreeSet;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("btree set", layout) as *mut RuntimeBTreeSet;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::BTreeSet, size as u32);
         (*ptr).registry_id = registry_id;

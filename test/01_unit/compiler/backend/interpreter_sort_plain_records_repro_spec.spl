@@ -1,0 +1,53 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# Reproducer for sort_of_plain_records_leaves_the_order_unchanged_2026-12-26:
+# sort(), sorted(), min(), and max() on arrays of plain records without `<`
+# must report an error naming the element type and the cure instead of
+# silently returning the list unchanged.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_sort_plain(src: text) -> text:
+    val module = parse_full_frontend(src, "sort_plain_repro.spl", "sort_plain_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("sort_plain_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: sort/sorted/min/max refuse plain records without <":
+    it "refuses the tracked fixture test/fixtures/repro/rel100_c21f_c/sort_plain_records.spl":
+        val fixture = file_read("test/fixtures/repro/rel100_c21f_c/sort_plain_records.spl")
+        val res = run_sort_plain(fixture)
+        expect(res).to_contain("Pt")
+        expect(res).to_contain("declare <")
+        expect(res).to_contain("sort_by")
+
+    it "refuses sort(), min(), and max() on plain records without <":
+        for call in ["ps.sort()", "ps.sorted()", "ps.min()", "ps.max()"]:
+            val src = "struct Pt:\n    x: i64\n    y: i64\n\nfn main() -> i64:\n    var ps = [Pt(x: 9, y: 0), Pt(x: 4, y: 0), Pt(x: 5, y: 0)]\n    " + call + "\n    0\n"
+            val res = run_sort_plain(src)
+            expect(res).to_contain("without an order")
+            expect(res).to_contain("Pt")
+            expect(res).to_contain("sort_by")
+
+    it "refuses sort() on plain classes without <":
+        val src = """
+class Item:
+    score: i64
+
+fn main() -> i64:
+    var xs = [Item(score: 3), Item(score: 1)]
+    xs.sort()
+    0
+"""
+        val res = run_sort_plain(src)
+        expect(res).to_contain("Item")
+        expect(res).to_contain("declare <")
+        expect(res).to_contain("sort_by")

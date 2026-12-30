@@ -71,6 +71,31 @@ unary!(rt_privspawn_new_session_v1);
 unary!(rt_privspawn_run_v1);
 unary!(rt_privspawn_free_v1);
 
+pub fn rt_privspawn_worker_v1(a: &[Value]) -> Result<Value, CompileError> {
+    ok!(match int(a, 0) {
+        Some(memory) => rt::rt_privspawn_worker_v1(memory),
+        None => INVALID,
+    })
+}
+
+pub fn rt_privspawn_socket_v1(a: &[Value]) -> Result<Value, CompileError> {
+    ok!(match int(a, 0) {
+        Some(h) => rt::rt_privspawn_socket_v1(h),
+        None => INVALID,
+    })
+}
+
+pub fn rt_privspawn_stop_v1(a: &[Value]) -> Result<Value, CompileError> {
+    ok!(match int(a, 0) {
+        Some(h) => rt::rt_privspawn_stop_v1(h),
+        None => INVALID,
+    })
+}
+
+pub fn rt_privdrop_jail_v1(_a: &[Value]) -> Result<Value, CompileError> {
+    ok!(rt::rt_privdrop_jail_v1())
+}
+
 pub fn rt_privspawn_wait_v1(a: &[Value]) -> Result<Value, CompileError> {
     ok!(match int(a, 0) {
         Some(p) => rt::rt_privspawn_wait_v1(p),

@@ -1,0 +1,87 @@
+# @cover src/compiler/90.tools/query_api.spl
+# @cover src/compiler/90.tools/query_helpers.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: workspace_symbols_never_returns_results_2026-12-25
+"""
+# CompilerQueryContext workspace_symbols (prevention)
+
+Prevents regressions where query_api.spl or query_helpers.spl re-introduce
+upward app.io imports, nonexistent rt_extract_all_symbols externs, broken
+case-insensitive matching, missed declaration kinds, stale cache after
+invalidation, or target/hidden directory leakage.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.tools.{CompilerQueryContext}
+use compiler.tools.query_types.{QuerySymbolKind}
+use std.io_runtime.{
+    file_read, file_write, dir_create_all, dir_remove_all,
+    getpid, time_now_unix_micros, env_get_or
+}
+
+fn _fresh_ws(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/query_api_ws_prev_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+describe "workspace_symbols_never_returns_results_2026-12-25 prevention":
+    it "extracts functions, structs, classes, enums, traits, and constants and filters case-insensitively":
+        val dir = _fresh_ws("kinds")
+        val f1 = dir + "/model.spl"
+        file_write(f1,
+            "pub val MODEL_LIMIT: i64 = 10\n" +
+            "pub struct ModelPoint:\n    x: i64\n" +
+            "pub class ModelStore:\n    count: i64\n    fn model_size() -> i64:\n        self.count\n" +
+            "pub enum ModelState:\n    Ready\n    Done\n" +
+            "pub trait ModelRunner:\n    fn run_model() -> i64\n"
+        )
+        # Files under /target/ and hidden /.cache/ must be ignored
+        dir_create_all(dir + "/target")
+        file_write(dir + "/target/ignored.spl", "pub fn model_ignored_target() -> i64:\n    0\n")
+        dir_create_all(dir + "/.hidden")
+        file_write(dir + "/.hidden/ignored.spl", "pub fn model_ignored_hidden() -> i64:\n    0\n")
+
+        var ctx = CompilerQueryContext.create(dir)
+        val syms = ctx.workspace_symbols("MODEL")
+        var names: [text] = []
+        for s in syms:
+            names.push(s.name)
+
+        expect(names.contains("MODEL_LIMIT")).to_equal(true)
+        expect(names.contains("ModelPoint")).to_equal(true)
+        expect(names.contains("ModelStore")).to_equal(true)
+        expect(names.contains("model_size")).to_equal(true)
+        expect(names.contains("ModelState")).to_equal(true)
+        expect(names.contains("ModelRunner")).to_equal(true)
+        expect(names.contains("run_model")).to_equal(true)
+        expect(names.contains("model_ignored_target")).to_equal(false)
+        expect(names.contains("model_ignored_hidden")).to_equal(false)
+
+        expect(ctx.workspace_symbols("nonexistent_symbol_xyz").len()).to_equal(0)
+        dir_remove_all(dir)
+
+    it "picks up updated symbols after invalidate_file":
+        val dir = _fresh_ws("invalidate")
+        val f1 = dir + "/edit.spl"
+        file_write(f1, "pub fn alpha_only() -> i64:\n    1\n")
+
+        var ctx = CompilerQueryContext.create(dir)
+        expect(ctx.workspace_symbols("alpha_only").len()).to_equal(1)
+        expect(ctx.workspace_symbols("beta_added").len()).to_equal(0)
+
+        file_write(f1, "pub fn beta_added() -> i64:\n    2\n")
+        ctx.invalidate_file(f1)
+
+        expect(ctx.workspace_symbols("alpha_only").len()).to_equal(0)
+        expect(ctx.workspace_symbols("beta_added").len()).to_equal(1)
+        dir_remove_all(dir)
+
+    it "keeps query_api.spl and query_helpers.spl free of app.io and missing rt_extract_all_symbols":
+        val api_src = file_read("src/compiler/90.tools/query_api.spl")
+        val helpers_src = file_read("src/compiler/90.tools/query_helpers.spl")
+        expect(api_src.contains("import app.io")).to_equal(false)
+        expect(helpers_src.contains("import app.io")).to_equal(false)
+        expect(helpers_src.contains("rt_extract_all_symbols")).to_equal(false)
+        expect(api_src).to_contain("matches = matches.sort_by(\\a, b: rank_symbol_match(a, query) - rank_symbol_match(b, query))")
+        expect(api_src).to_contain("matches = matches.sort_by(\\a, b: rank_symbol_match_v2(a, query) - rank_symbol_match_v2(b, query))")

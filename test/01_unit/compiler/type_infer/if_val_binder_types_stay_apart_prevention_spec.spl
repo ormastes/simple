@@ -1,0 +1,33 @@
+"""
+## Purpose and audience
+Purpose: Two `if val` binders of unknown type in one function must not share a type variable. HIR marks the unknown type of such a binder for the native lowering; type inference has to treat it as "no annotation".
+Audience: compiler engineers maintaining `src/compiler/20.hir/hir_lowering/binding_types.spl` and `src/compiler/30.types/type_infer/inference_control.spl`.
+"""
+# @cover src/compiler/20.hir/hir_lowering/binding_types.spl
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+fn findings(body: text) -> [text]:
+    val source = "fn number_of(n: i64) -> i64:\n    n\n\nfn length_of(t: text) -> i64:\n    t.len()\n\n" +
+        "fn probe(d: Dict<text, i64>, names: [text]) -> i64:\n    var total = 0\n    " + body.replace("|", "\n    ") + "\n    total\n"
+    var lowering = HirLowering.with_filename("binders.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source, "binders.spl", "binders", Logger(level: 0)))
+    val receipt = collect_module_typecheck_receipt_v1("binders", hir, TypecheckPassSeverity.Deny)
+    lowering.errors.map(\e: e.message) + receipt.errors + receipt.warnings
+
+describe "if val binders of unknown type in one function":
+    it "keeps a number and a text apart when the option is bound directly":
+        expect(findings("if val n = d.get(\"a\"):|    total = total + number_of(n)|if val t = names.first():|    total = total + length_of(t)")).to_equal([])
+
+    it "keeps a number and a text apart when the value of x.? is bound":
+        expect(findings("if val n = d.get(\"a\").?:|    total = total + number_of(n)|if val t = names.first().?:|    total = total + length_of(t)")).to_equal([])
+
+    it "keeps them apart in elif and while bindings":
+        expect(findings("if val n = d.get(\"a\"):|    total = total + number_of(n)|elif val t = names.first():|    total = total + length_of(t)|while val w = names.last():|    total = total + length_of(w)")).to_equal([])

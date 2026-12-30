@@ -31,7 +31,7 @@ val OAUTH2_CACHE_FILE_MODE: i64 = 0o600
 # ============================================================================
 
 fn oauth2_client_credentials_request(tenant_id: text, client_id: text, client_secret: text, scope: text) -> (text, text, text, text):
-    val url = "https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+    val url = "https://login.microsoftonline.com/{_url_form_encode(tenant_id)}/oauth2/v2.0/token"
     val body = "grant_type=client_credentials&client_id={_url_form_encode(client_id)}&client_secret={_url_form_encode(client_secret)}&scope={_url_form_encode(scope)}"
     ("POST", url, "Content-Type: application/x-www-form-urlencoded\nAccept: application/json", body)
 
@@ -60,7 +60,7 @@ fn oauth2_client_credentials_token(tenant_id: text, client_id: text, client_secr
         return (false, "", 0)
 
     val parsed_opt = json_value_parse_opt(resp_body)
-    if parsed_opt == nil:
+    if parsed_opt.is_none():
         return (false, "", 0)
     val parsed = parsed_opt.unwrap()
 
@@ -69,9 +69,13 @@ fn oauth2_client_credentials_token(tenant_id: text, client_id: text, client_secr
         return (false, "", 0)
 
     val expires_in = _json_int_field(parsed, "expires_in")
-    val expires_at = if expires_in > 0: now + expires_in else: now + 3600
+    val max_i64: i64 = 9223372036854775807
+    val expires_at = if expires_in > 0:
+        if now > 0 and expires_in > max_i64 - now: max_i64 else: now + expires_in
+    else:
+        if now > 0 and 3600 > max_i64 - now: max_i64 else: now + 3600
 
-    (true, tok, expires_at)
+    return (true, tok, expires_at)
 
 
 # ============================================================================
@@ -162,14 +166,18 @@ fn oauth2_parse_retry_after(value: text) -> i64:
     Graph emits seconds-form (RFC 7231 §7.1.3); HTTP-date form is rare
     here and treated as 0. Returns 0 on parse failure or empty input.
     """
-    if value == "" or value == nil:
+    if value == "":
         return 0
+    val max_i64: i64 = 9223372036854775807
     val trimmed = value.trim()
     var n: i64 = 0
     var seen_digit = false
     for ch in trimmed:
         if ch >= "0" and ch <= "9":
-            n = n * 10 + (ch.to_i64() - "0".to_i64())
+            val d = ch.to_i64() - "0".to_i64()
+            if n > (max_i64 - d) / 10:
+                return max_i64
+            n = n * 10 + d
             seen_digit = true
         else:
             return if seen_digit: n else: 0
@@ -199,15 +207,19 @@ fn _escape_sdn_value(s: text) -> text:
 
 
 fn _parse_i64(s: text) -> i64:
+    val max_i64: i64 = 9223372036854775807
     val trimmed = s.trim()
     var n: i64 = 0
     var seen_digit = false
     for ch in trimmed:
         if ch >= "0" and ch <= "9":
-            n = n * 10 + (ch.to_i64() - "0".to_i64())
+            val d = ch.to_i64() - "0".to_i64()
+            if n > (max_i64 - d) / 10:
+                return max_i64
+            n = n * 10 + d
             seen_digit = true
-        else if seen_digit:
-            return n
+        else:
+            return if seen_digit: n else: 0
     if seen_digit: n else: 0
 
 

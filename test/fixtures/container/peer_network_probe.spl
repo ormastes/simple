@@ -1,0 +1,104 @@
+# Runs inside a container of the two-container test, and once on its host as the
+# positive control. Prints facts the kernel reports and answers from the network.
+#
+#   echo <bind> <seconds>              send every datagram back to its sender
+#   ask  <bind> <target> [<target>..]  probe-reach target=.. answered=true|false
+#   facts                              probe-fact name=value, then probe-route lines
+use std.sffi.cli.{cli_get_args}
+use std.io_runtime.{file_read, file_write, file_exists}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+
+fn now_ms() -> i64:
+    time_sample_unix_micros_or_failure() / 1000
+
+fn open_socket(bind: text) -> UdpSocket?:
+    match UdpSocket.bind(bind):
+        case Err(e):
+            print "probe-error " + e.message
+            None
+        case Ok(socket):
+            if socket.set_read_timeout(Some(100)).is_err(): return None
+            Some(socket)
+
+fn echo(bind: text, seconds: i64) -> i64:
+    val opened = open_socket(bind)
+    if opened.is_none(): return 4
+    val socket = opened.unwrap()
+    print "probe-echo ready addr=" + bind
+    val end = now_ms() + seconds * 1000
+    while now_ms() < end:
+        match socket.recv_from(1024):
+            case Ok(datagram):
+                val _ = socket.send_to(datagram.0, datagram.1)
+            case Err(_): pass
+    0
+
+# Two seconds of attempts: loss or a slow start must not read as "unreachable".
+fn answered(socket: UdpSocket, target: text) -> bool:
+    val question: [u8] = "probe?".bytes()
+    val end = now_ms() + 2000
+    while now_ms() < end:
+        val _ = socket.send_to(question, target)
+        match socket.recv_from(1024):
+            case Ok(datagram):
+                if datagram.1 == target and datagram.0.len() == question.len(): return true
+            case Err(_): pass
+    false
+
+fn ask(bind: text, targets: [text]) -> i64:
+    val opened = open_socket(bind)
+    if opened.is_none(): return 4
+    val socket = opened.unwrap()
+    for target in targets:
+        print "probe-reach target={target} answered={answered(socket, target)}"
+    0
+
+fn fact(name: text, value: text):
+    print "probe-fact " + name + "=" + value.trim().replace("\t", " ").replace("\n", ";")
+
+fn read_or_absent(path: text) -> text:
+    if file_exists(path): file_read(path) else: "absent"
+
+fn facts() -> i64:
+    for line in read_or_absent("/proc/self/status").split("\n"):
+        val at = line.index_of(":")
+        if at > 0:
+            val name = line.substring(0, at)
+            if ["Uid", "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb", "NoNewPrivs", "Seccomp"].contains(name):
+                fact(name, line.substring(at + 1))
+    fact("uid_map", read_or_absent("/proc/self/uid_map"))
+    for name in ["memory.max", "memory.swap.max", "pids.max", "cpu.max"]:
+        fact(name, read_or_absent("/sys/fs/cgroup/" + name))
+    # Mount options, not a refused write: this process is not root, so a write
+    # to / would fail on a writable root too.
+    for line in read_or_absent("/proc/self/mountinfo").split("\n"):
+        val columns = line.split(" ")
+        if columns.len() > 5 and columns[4] == "/": fact("root_mount", columns[5].split(",")[0])
+    fact("tmp_write", if file_write("/tmp/probe-write", "x"): "allowed" else: "refused")
+    var sockets = 0
+    for path in ["/run/docker.sock", "/var/run/docker.sock", "/run/podman/podman.sock", "/run/user"]:
+        if file_exists(path): sockets = sockets + 1
+    fact("host_sockets", sockets.to_text())
+    # Header line, then one line for each route; destination 00000000 is a default route.
+    var routes = 0
+    var default_routes = 0
+    for line in read_or_absent("/proc/net/route").split("\n")[1:]:
+        val columns = line.split("\t")
+        if columns.len() > 2:
+            routes = routes + 1
+            if columns[1] == "00000000": default_routes = default_routes + 1
+    fact("routes", routes.to_text())
+    fact("default_routes", default_routes.to_text())
+    0
+
+fn main() -> i64:
+    val all = cli_get_args()
+    var at = 0
+    while at < all.len() and not ["echo", "ask", "facts"].contains(all[at]): at = at + 1
+    val args = all[at:]
+    if args.len() == 3 and args[0] == "echo": return echo(args[1], args[2].to_i64())
+    if args.len() >= 3 and args[0] == "ask": return ask(args[1], args[2:])
+    if args.len() == 1 and args[0] == "facts": return facts()
+    print "usage: echo <bind> <seconds> | ask <bind> <target>.. | facts"
+    2

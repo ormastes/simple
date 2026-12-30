@@ -13,13 +13,27 @@ use app.test_daemon.{
     TRESP_COMPLETED, TRESP_FAILED
 }
 use app.test_daemon.session_adapter.{SessionAdapter, session_adapter_new}
-use app.test_daemon.types.{TestResult}
+use app.test_daemon.types.{TestResult, test_daemon_is_safe_test_path}
 use app.io.mod.{process_spawn_async_env, process_is_alive, process_kill}
 
-use std.io_runtime.{time_now_unix_micros}
-use std.io_runtime.{thread_sleep}
-use std.io_runtime.{shell_exec}
-extern fn rt_shell_exit_code() -> i64
+use std.io_runtime.{time_now_unix_micros, thread_sleep, process_run}
+
+fn _contains_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _combine_output(stdout: text, stderr: text) -> text:
+    if stdout != "" and stderr != "":
+        return stdout + stderr
+    if stderr != "":
+        return stderr
+    stdout
 
 # ============================================================================
 # Helper Functions — Path classification and routing
@@ -145,18 +159,25 @@ impl GuiAdapter:
         Executes a GUI test with the appropriate display environment.
         Sets DISPLAY for X11-based tests.
         """
-        val display_env = if self.mode == "headless": "DISPLAY=:99"
-            elif self.mode == "container": "DISPLAY=:99"
-            else: ""
+        if not test_daemon_is_safe_test_path(test_path):
+            return TestResult(
+                test_path: test_path,
+                status: TRESP_FAILED,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                duration_ms: 0,
+                output: "invalid test path",
+                cached: false
+            )
 
-        val cmd = if display_env != "":
-            "{display_env} bin/simple test {test_path} --no-session-daemon --sequential 2>&1"
-        else:
-            "bin/simple test {test_path} --no-session-daemon --sequential 2>&1"
-
+        val use_xvfb = self.mode == "headless" or self.mode == "container"
         val start = time_now_unix_micros()
-        val output = shell_exec(cmd)
-        val exit_code = rt_shell_exit_code()
+        val (stdout, stderr, exit_code) = if use_xvfb:
+            process_run("env", ["DISPLAY=:99", "bin/simple", "test", test_path, "--no-session-daemon", "--sequential"])
+        else:
+            process_run("bin/simple", ["test", test_path, "--no-session-daemon", "--sequential"])
+        val output = _combine_output(stdout, stderr)
         val duration_ms = (time_now_unix_micros() - start) / 1000
 
         val status = if exit_code == 0: TRESP_COMPLETED else: TRESP_FAILED
@@ -229,17 +250,18 @@ impl GuiAdapter:
         val app_cmd = desc.config["startup_cmd"] ?? ""
         var app_pid: i64 = 0
 
-        if app_cmd != "":
+        if app_cmd != "" and not _contains_control_bytes(app_cmd):
             val parts = app_cmd.split(" ")
             val cmd = parts[0]
-            var args: [text] = []
-            var i = 1
-            while i < parts.len():
-                args.push(parts[i])
-                i = i + 1
-            val env: {text: text} = {}
-            env["DISPLAY"] = ":99"
-            app_pid = process_spawn_async_env(cmd, args, env)
+            if cmd != "":
+                var args: [text] = []
+                var i = 1
+                while i < parts.len():
+                    args.push(parts[i])
+                    i = i + 1
+                val env: {text: text} = {}
+                env["DISPLAY"] = ":99"
+                app_pid = process_spawn_async_env(cmd, args, env)
 
         val effective_pid = if app_pid > 0: app_pid else: xvfb_pid
         val now = time_now_unix_micros()
@@ -297,11 +319,13 @@ impl GuiAdapter:
         if session_descriptor_instance_id(desc) == "":
             return session_lease_from_descriptor(desc)
         val app_cmd = desc.config["startup_cmd"] ?? ""
-        if app_cmd == "":
+        if app_cmd == "" or _contains_control_bytes(app_cmd):
             return session_lease_from_descriptor(desc)
 
         val parts = app_cmd.split(" ")
         val cmd = parts[0]
+        if cmd == "":
+            return session_lease_from_descriptor(desc)
         var args: [text] = []
         var i = 1
         while i < parts.len():

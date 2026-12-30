@@ -1,0 +1,50 @@
+# The adapter for a callback without a result calls it once and returns nil.
+use std.spec
+use std.env.variables.{env_set}
+use std.io_runtime.{env_get_nullable}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir.*
+
+val PROVIDER = "fn invoke(callback):\n    callback()\nfn hello():\n    print(\"hello\")\n"
+
+# "calls of hello / nil words" in the lifted adapter, "" when there is none.
+fn adapter_shape(main_body: text) -> text:
+    val ast = parse_full_frontend(PROVIDER + "fn main():\n    " + main_body + "\n", "callback.spl", "callback", Logger(level: 0))
+    var frontend = HirLowering.with_filename("callback.spl")
+    val hir = frontend.lower_module(ast)
+    expect(frontend.errors.len()).to_equal(0)
+    var lowering = MirLowering.new(hir.symbols)
+    val previous_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", "core-c-bootstrap")
+    val mir = lowering.lower_module(hir)
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
+    var shape = ""
+    for function in mir.functions.values():
+        if function.name.contains("__lambda_lift"):
+            var calls = 0
+            var nils = 0
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name.contains("hello"): calls = calls + 1
+                                case _: ()
+                        case MirInstKind.Const(_, MirConstValue.Int(word), _):
+                            if word == 3: nils = nils + 1
+                        case _: ()
+            shape = shape + "calls={calls} nil={nils > 0};"
+    shape
+
+describe "the adapter for a callback without a result":
+    it "calls a named function once and yields nil":
+        expect(adapter_shape("invoke(hello)")).to_equal("calls=1 nil=true;")
+
+    it "calls the function in a lambda once and yields nil":
+        expect(adapter_shape("invoke(\\: hello())")).to_equal("calls=1 nil=true;")

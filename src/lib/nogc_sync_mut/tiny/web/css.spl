@@ -60,13 +60,14 @@ fn tiny_css_property_supported(name: text) -> bool:
 fn _tiny_css_length(value: text) -> i32:
     var raw = value.trim().lower()
     if raw.ends_with("px"): raw = raw.slice(0, raw.byte_len() - 2)
-    if raw.len() == 0: return -1
-    var result = 0
-    var index = 0
-    while index < raw.len():
-        val digit_text = raw.slice(index, index + 1)
-        if not "0123456789".contains(digit_text): return -1
-        val digit = digit_text.to_i32()
+    val raw_bytes = raw.byte_len()
+    if raw_bytes == 0: return -1
+    var result: i32 = 0
+    var index: i64 = 0
+    while index < raw_bytes:
+        val b = raw.byte_at(index)
+        if b < 48 or b > 57: return -1
+        val digit = (b - 48) as i32
         if result > (2147483647 - digit) / 10: return -1
         result = result * 10 + digit
         index = index + 1
@@ -88,7 +89,8 @@ fn _tiny_css_split_whitespace(s: text) -> [text]:
     method) made both the interpreter and the native backend construct the
     call target `str.split_whitespace`, which resolves nowhere -- undefined
     `_str.split_whitespace` at the Stage-4 macOS final link (2026-09-07)."""
-    val parts = s.split(" ")
+    val normalized = s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    val parts = normalized.split(" ")
     var result: [text] = []
     for part in parts:
         val trimmed = part.trim()
@@ -131,25 +133,54 @@ fn tiny_css_apply(node: TinyWebNode, receipt: TinyCssReceipt, base: TinyWebCompu
 fn tiny_css_compute(node: TinyWebNode, receipt: TinyCssReceipt) -> TinyWebComputedStyle:
     tiny_css_apply(node, receipt, TinyWebComputedStyle.for_node(node))
 
+fn _tiny_css_find_byte(source: text, start: i64, total: i64, target: i64) -> i64:
+    var i = start
+    while i < total:
+        if source.byte_at(i) == target:
+            return i
+        i = i + 1
+    -1
+
 fn tiny_css_parse(source: text, max_rules: i32, max_declarations: i32) -> TinyCssReceipt:
     var declarations: [TinyCssDeclaration] = []
     var unsupported = 0
-    val rules = source.split("}")
+    if max_rules < 0 or max_declarations < 0:
+        return TinyCssReceipt(status: TinyStatus.error(TINY_ERR_CAPACITY, 0), declarations: declarations, unsupported_count: unsupported)
+    val total = source.byte_len()
+    var cursor: i64 = 0
     var rule_count = 0
-    for raw_rule in rules:
-        val rule = raw_rule.trim()
-        if rule.len() == 0: continue
+    while cursor < total:
+        val close_pos = _tiny_css_find_byte(source, cursor, total, 125)
+        if close_pos < 0:
+            val tail = source.slice(cursor, total).trim()
+            if tail.byte_len() > 0:
+                return TinyCssReceipt(status: TinyStatus.error(TINY_ERR_MALFORMED, rule_count + 1), declarations: declarations, unsupported_count: unsupported)
+            break
+        val rule = source.slice(cursor, close_pos).trim()
+        cursor = close_pos + 1
+        if rule.byte_len() == 0: continue
         rule_count = rule_count + 1
         if rule_count > max_rules: return TinyCssReceipt(status: TinyStatus.error(TINY_ERR_CAPACITY, rule_count), declarations: declarations, unsupported_count: unsupported)
-        val halves = rule.split("{")
-        if halves.len() != 2: return TinyCssReceipt(status: TinyStatus.error(TINY_ERR_MALFORMED, rule_count), declarations: declarations, unsupported_count: unsupported)
-        val selector = halves[0].trim()
-        if selector.len() == 0 or selector.contains(" ") or selector.contains(">") or selector.contains(","):
+        val open_pos = _tiny_css_find_byte(rule, 0, rule.byte_len(), 123)
+        if open_pos < 0 or _tiny_css_find_byte(rule, open_pos + 1, rule.byte_len(), 123) >= 0:
+            return TinyCssReceipt(status: TinyStatus.error(TINY_ERR_MALFORMED, rule_count), declarations: declarations, unsupported_count: unsupported)
+        val selector = rule.slice(0, open_pos).trim()
+        if selector.byte_len() == 0 or selector.contains(" ") or selector.contains(">") or selector.contains(","):
             unsupported = unsupported + 1
             continue
-        for raw_declaration in halves[1].split(";"):
-            val declaration = raw_declaration.trim()
-            if declaration.len() == 0: continue
+        val body = rule.slice(open_pos + 1, rule.byte_len())
+        val body_len = body.byte_len()
+        var decl_cursor: i64 = 0
+        var decl_segments = 0
+        while decl_cursor < body_len:
+            val semi_pos = _tiny_css_find_byte(body, decl_cursor, body_len, 59)
+            val decl_end = if semi_pos < 0: body_len else: semi_pos
+            val declaration = body.slice(decl_cursor, decl_end).trim()
+            decl_cursor = if semi_pos < 0: body_len else: semi_pos + 1
+            decl_segments = decl_segments + 1
+            if decl_segments > max_declarations + 16:
+                return TinyCssReceipt(status: TinyStatus.error(TINY_ERR_CAPACITY, decl_segments), declarations: declarations, unsupported_count: unsupported)
+            if declaration.byte_len() == 0: continue
             val pair = declaration.split(":")
             if pair.len() != 2: return TinyCssReceipt(status: TinyStatus.error(TINY_ERR_MALFORMED, rule_count), declarations: declarations, unsupported_count: unsupported)
             val property_name = pair[0].trim().lower()

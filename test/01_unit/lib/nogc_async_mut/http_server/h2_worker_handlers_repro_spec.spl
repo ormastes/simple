@@ -1,0 +1,134 @@
+"""Reproducer for http2_runs_no_handlers_2026-12-23.
+
+Dynamic locations registered in HandlerRegistry (synchronous and asynchronous)
+must run over HTTP/2 on a real socket instead of falling into inline_static_handler
+and returning 404.
+"""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{
+    HttpRequestData, HttpResponseData, LocationConfig,
+    default_response_data, default_server_config
+}
+use std.http_server.worker.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+val SETTINGS = [0, 0, 0, 4, 0, 0, 0, 0, 0]
+
+var _h2_repro_async_job_id: i64 = 0
+var _h2_repro_async_path: text = ""
+
+fn h2_repro_request(stream_id: i64, path: text) -> [i64]:
+    var block = [130, 134, 4, path.byte_len()]
+    for byte in path.bytes():
+        block.push(byte.to_i64())
+    [0, 0, block.len() + 3, 1, 5, 0, 0, 0, stream_id] + block + [1, 1, 97]
+
+fn h2_repro_bytes(values: [i64]) -> [u8]:
+    var out: [u8] = []
+    for value in values:
+        out.push(value as u8)
+    out
+
+fn h2_repro_turn(worker: Worker):
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    for i in 0..count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+
+fn h2_repro_read_frames(worker: Worker, client: TcpStream) -> [text]:
+    var wire: [u8] = []
+    for pass_index in 0..30:
+        h2_repro_turn(worker)
+        match client.read(65536):
+            Ok(chunk): wire = wire + chunk
+            Err(_): pass_do_nothing("nothing to read yet")
+    var out: [text] = []
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = wire[at + 1].to_i64() * 256 + wire[at + 2].to_i64()
+        val kind = wire[at + 3].to_i64()
+        val sid = wire[at + 8].to_i64()
+        if kind == 0:
+            out.push("data:{sid}:{text.from_bytes(wire.slice(at + 9, at + 9 + length))}")
+        elif kind == 1:
+            # First byte of HPACK header block carries indexed :status for 200 (136) / 404 (141) / 500 (142)
+            val status_byte = if length > 0: wire[at + 9].to_i64() else: 0
+            out.push("hdr:{sid}:{status_byte}")
+        at = at + 9 + length
+    out
+
+fn h2_repro_sync_handler(req: HttpRequestData, loc: LocationConfig) -> HttpResponseData:
+    default_response_data(200, "OK", "hello-h2:{req.path}")
+
+fn h2_repro_async_submit(job_id: i64, channel_id: i64, req: HttpRequestData, loc: LocationConfig) -> bool:
+    _h2_repro_async_job_id = job_id
+    _h2_repro_async_path = req.path
+    true
+
+describe "HTTP/2 dynamic handler dispatch reproducer":
+    it "dispatches a registered synchronous handler over HTTP/2 instead of returning 404":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        var config = default_server_config()
+        config.listen_addr = listener.local_addr().unwrap()
+        listener.close()
+        config.http2 = true
+        val router = AsyncRouter.new([
+            LocationConfig(pattern: "/api", match_type: "prefix", handler_type: "app", root: "", proxy_pass: "", middlewares: [])
+        ])
+        var registry = HandlerRegistry.new()
+        registry.register("app", h2_repro_sync_handler)
+        var worker = Worker.create(0, config, router, MiddlewarePipeline.new(), registry, channel_new(), None).unwrap()
+        worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+        val client = TcpStream.connect(config.listen_addr).unwrap()
+        client.set_read_timeout(20)
+        client.write_all(PREFACE.bytes() + h2_repro_bytes(SETTINGS + h2_repro_request(1, "/api/ping")))
+        val seen = h2_repro_read_frames(worker, client)
+        client.close()
+        worker.abort_start()
+        # 136 is HPACK static index 8 (:status 200)
+        expect(seen.contains("hdr:1:136")).to_equal(true)
+        expect(seen.contains("data:1:hello-h2:/api/ping")).to_equal(true)
+
+    it "dispatches a registered async handler over HTTP/2 and delivers its response on the stream":
+        _h2_repro_async_job_id = 0
+        _h2_repro_async_path = ""
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        var config = default_server_config()
+        config.listen_addr = listener.local_addr().unwrap()
+        listener.close()
+        config.http2 = true
+        val router = AsyncRouter.new([
+            LocationConfig(pattern: "/render", match_type: "prefix", handler_type: "async-app", root: "", proxy_pass: "", middlewares: [])
+        ])
+        var registry = HandlerRegistry.new()
+        registry.register_async("async-app", h2_repro_async_submit)
+        var worker = Worker.create(0, config, router, MiddlewarePipeline.new(), registry, channel_new(), None).unwrap()
+        worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+        val client = TcpStream.connect(config.listen_addr).unwrap()
+        client.set_read_timeout(20)
+        client.write_all(PREFACE.bytes() + h2_repro_bytes(SETTINGS + h2_repro_request(3, "/render/home")))
+        val initial = h2_repro_read_frames(worker, client)
+        expect(_h2_repro_async_job_id).to_be_greater_than(0)
+        expect(_h2_repro_async_path).to_equal("/render/home")
+        expect(initial.contains("hdr:3:141")).to_equal(false)
+
+        worker.park_async_response(_h2_repro_async_job_id, default_response_data(200, "OK", "async-ok:/render/home"))
+        worker.deliver_async_completion(_h2_repro_async_job_id, current_time_ms())
+        val delivered = h2_repro_read_frames(worker, client)
+        client.close()
+        worker.abort_start()
+        expect(delivered.contains("hdr:3:136")).to_equal(true)
+        expect(delivered.contains("data:3:async-ok:/render/home")).to_equal(true)

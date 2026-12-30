@@ -103,9 +103,11 @@ impl BumpAllocator:
         """
         # Align to 8 bytes
         val aligned_size = align_up(size, 8)
+        if size > 0 and aligned_size == 0:
+            return 0  # Size overflow
 
-        # Check if enough space
-        if self.offset + aligned_size > self.size:
+        # Check if enough space (overflow-safe)
+        if self.offset > self.size or aligned_size > self.size - self.offset:
             return 0  # Out of memory
 
         val addr = self.base + self.offset
@@ -120,15 +122,24 @@ impl BumpAllocator:
         Alignment must be power of 2.
         Returns address of allocated block, or 0 if out of memory.
         """
+        if alignment == 0 or (alignment & (alignment - 1)) != 0:
+            return 0  # Invalid alignment
+        if self.offset > self.size:
+            return 0
+
         # Align current offset to requested alignment
         val aligned_offset = align_up(self.offset, alignment)
-        val padding = aligned_offset - self.offset
+        if self.offset > 0 and aligned_offset == 0:
+            return 0  # Offset overflow
+        val padding = sat_sub(aligned_offset, self.offset)
 
         # Align size to 8 bytes
         val aligned_size = align_up(size, 8)
+        if size > 0 and aligned_size == 0:
+            return 0  # Size overflow
 
-        # Check if enough space (including padding)
-        if aligned_offset + aligned_size > self.size:
+        # Check if enough space (including padding, overflow-safe)
+        if aligned_offset > self.size or aligned_size > self.size - aligned_offset:
             return 0  # Out of memory
 
         val addr = self.base + aligned_offset
@@ -144,7 +155,7 @@ impl BumpAllocator:
 
     fn remaining() -> u64:
         """Get remaining free bytes."""
-        self.size - self.offset
+        sat_sub(self.size, self.offset)
 
     fn total_allocated() -> u64:
         """Get total allocated bytes."""
@@ -188,6 +199,13 @@ struct FreeListAllocator:
 impl FreeListAllocator:
     me init():
         """Initialize free list with single large block."""
+        val header_size = BlockHeader.header_size()
+        if self.size < header_size or self.size > 0xFFFFFFFFu64:
+            self.free_list = 0
+            self.allocated = 0
+            self.num_blocks = 0
+            return
+
         # Create initial free block covering entire heap
         val header = BlockHeader(
             size: self.size.to_u32(),
@@ -206,7 +224,12 @@ impl FreeListAllocator:
         Returns address of allocated block (after header), or 0 if out of memory.
         """
         val header_size = BlockHeader.header_size()
-        val total_size = header_size + align_up(size, 8)
+        val aligned_size = align_up(size, 8)
+        if size > 0 and aligned_size == 0:
+            return 0  # Size overflow
+        if aligned_size > 0xFFFFFFFFu64 - header_size:
+            return 0  # BlockHeader.size is u32
+        val total_size = header_size + aligned_size
 
         # Search free list for suitable block
         var current = self.free_list
@@ -266,6 +289,8 @@ impl FreeListAllocator:
 
                 return current + header_size  # Return address after header
 
+            if header.next != 0 and header.next <= current:
+                return 0  # Corrupted/cyclic free list
             prev = current
             current = header.next
 
@@ -275,6 +300,8 @@ impl FreeListAllocator:
     me dealloc(addr: u64, size: u64):
         """Deallocate memory block and coalesce with adjacent free blocks."""
         val header_size = BlockHeader.header_size()
+        if addr < self.base or addr - self.base < header_size:
+            return
         val block_addr = addr - header_size
 
         # Mark block as free
@@ -285,11 +312,12 @@ impl FreeListAllocator:
         self.allocated = sat_sub(self.allocated, header.size.to_u64())
 
         # Coalesce with next block if free
-        if header.next != 0:
+        if header.next != 0 and header.next > block_addr:
             val next_header = BlockHeader.from_addr(header.next)
-            if next_header.is_free:
+            val merged = header.size.to_u64() + next_header.size.to_u64()
+            if next_header.is_free and merged <= 0xFFFFFFFFu64:
                 # Merge with next block
-                header.size = (header.size.to_u64() + next_header.size.to_u64()).to_u32()
+                header.size = merged.to_u32()
                 header.next = next_header.next
                 header.write_to_addr(block_addr)
                 self.num_blocks = sat_sub(self.num_blocks, 1)
@@ -307,11 +335,15 @@ impl FreeListAllocator:
                 # Found previous block
                 if header.is_free:
                     val target_header = BlockHeader.from_addr(addr)
-                    header.size = (header.size.to_u64() + target_header.size.to_u64()).to_u32()
-                    header.next = target_header.next
-                    header.write_to_addr(current)
-                    self.num_blocks = sat_sub(self.num_blocks, 1)
+                    val merged = header.size.to_u64() + target_header.size.to_u64()
+                    if merged <= 0xFFFFFFFFu64:
+                        header.size = merged.to_u32()
+                        header.next = target_header.next
+                        header.write_to_addr(current)
+                        self.num_blocks = sat_sub(self.num_blocks, 1)
                 return
+            if header.next <= current:
+                return  # Corrupted/cyclic free list
             current = header.next
 
     me realloc(addr: u64, old_size: u64, new_size: u64) -> u64:
@@ -322,10 +354,17 @@ impl FreeListAllocator:
         """
         # Try to resize in place first
         val header_size = BlockHeader.header_size()
+        if addr < self.base or addr - self.base < header_size:
+            return 0
         val block_addr = addr - header_size
         val header = BlockHeader.from_addr(block_addr)
 
-        val new_total_size = header_size + align_up(new_size, 8)
+        val aligned_new = align_up(new_size, 8)
+        if new_size > 0 and aligned_new == 0:
+            return 0
+        if aligned_new > 0xFFFFFFFFu64 - header_size:
+            return 0
+        val new_total_size = header_size + aligned_new
 
         if new_total_size <= header.size.to_u64():
             # Shrinking or same size - can do in place
@@ -336,8 +375,10 @@ impl FreeListAllocator:
         if new_addr == 0:
             return 0  # Allocation failed
 
-        # Copy data
-        mem_copy(new_addr, addr, old_size)
+        # Copy data (capped to old block payload capacity)
+        val payload_cap = sat_sub(header.size.to_u64(), header_size)
+        val copy_size = if old_size < payload_cap: old_size else: payload_cap
+        mem_copy(new_addr, addr, copy_size)
 
         # Free old block
         self.dealloc(addr, old_size)
@@ -357,6 +398,8 @@ impl FreeListAllocator:
             val header = BlockHeader.from_addr(current)
             if header.is_free:
                 count = count + 1
+            if header.next != 0 and header.next <= current:
+                break
             current = header.next
 
         count
@@ -403,10 +446,14 @@ struct FixedBlockAllocator:
 impl FixedBlockAllocator:
     me init():
         """Initialize free list linking all blocks."""
-        if self.capacity == 0:
+        if self.capacity == 0 or self.block_size < 8u64:
             # `capacity - 1` on an unsigned integer wraps to a huge value —
             # the link loop would run away writing across all of memory. An
-            # empty pool has no blocks to link and starts exhausted.
+            # empty pool (or block smaller than the 8-byte link word) starts exhausted.
+            self.free_list = 0
+            self.allocated = 0
+            return
+        if self.capacity > (0xFFFFFFFFFFFFFFFFu64 - self.base) / self.block_size:
             self.free_list = 0
             self.allocated = 0
             return
@@ -486,6 +533,8 @@ impl MultiPoolAllocator:
         """Initialize all pools with even distribution."""
         # Size classes
         self.sizes = [16, 32, 64, 128, 256, 512, 1024, 2048]
+        self.pools = []
+        self.counts = []
 
         # Divide heap among pools
         val pool_size = self.size / 8
@@ -506,7 +555,7 @@ impl MultiPoolAllocator:
 
     fn init_pool(base: u64, block_size: u64, capacity: u64):
         """Initialize a single pool's free list."""
-        if capacity == 0:
+        if capacity == 0 or block_size < 8u64:
             # See FixedBlockAllocator.init: `capacity - 1` wraps on unsigned.
             return
 
@@ -524,8 +573,10 @@ impl MultiPoolAllocator:
     fn alloc(size: u64) -> u64:
         """Allocate from appropriate size class."""
         val pool_idx = self.find_pool(size)
-        if pool_idx == 255:  # -1 as u8
-            return 0  # Size too large
+        if pool_idx == 255 or pool_idx.to_i64() >= self.pools.len() or pool_idx.to_i64() >= self.counts.len():
+            return 0  # Size too large or uninitialized
+        if self.counts[pool_idx] == 0:
+            return 0  # Pool has no blocks
 
         val pool_base = self.pools[pool_idx]
         val free_list_addr = mem_read_u64(pool_base)
@@ -540,9 +591,13 @@ impl MultiPoolAllocator:
 
     fn dealloc(addr: u64, size: u64):
         """Deallocate to appropriate size class."""
+        if addr == 0:
+            return
         val pool_idx = self.find_pool(size)
-        if pool_idx == 255:
-            return  # Invalid size
+        if pool_idx == 255 or pool_idx.to_i64() >= self.pools.len() or pool_idx.to_i64() >= self.counts.len():
+            return  # Invalid size or uninitialized
+        if self.counts[pool_idx] == 0:
+            return  # Pool has no blocks
 
         val pool_base = self.pools[pool_idx]
         val free_list_addr = mem_read_u64(pool_base)
@@ -593,7 +648,16 @@ fn mem_write_u64(addr: u64, value: u64):
     mem_write_u32(addr + 4, (value >> 32).to_u32())
 
 fn mem_copy(dest: u64, src: u64, size: u64):
-    """Copy memory from src to dest."""
+    """Copy memory from src to dest (handles overlapping ranges)."""
+    if dest == src or size == 0:
+        return
+    if dest > src and (dest - src) < size:
+        var i: u64 = size
+        while i > 0:
+            i = i - 1
+            val byte = mem_read_u8(src + i)
+            mem_write_u8(dest + i, byte)
+        return
     var i: u64 = 0
     while i < size:
         val byte = mem_read_u8(src + i)
@@ -601,8 +665,16 @@ fn mem_copy(dest: u64, src: u64, size: u64):
         i = i + 1
 
 fn align_up(value: u64, alignment: u64) -> u64:
-    """Align value up to alignment (must be power of 2)."""
-    (value + alignment - 1) & ~(alignment - 1)
+    """Align value up to alignment (must be non-zero power of 2).
+
+    Returns 0 on invalid alignment or unsigned overflow.
+    """
+    if alignment == 0 or (alignment & (alignment - 1)) != 0:
+        return 0
+    val mask = alignment - 1
+    if value > 0xFFFFFFFFFFFFFFFFu64 - mask:
+        return 0
+    (value + mask) & ~mask
 
 fn sat_sub(a: u64, b: u64) -> u64:
     """Saturating subtraction: `a - b`, floored at 0 instead of wrapping.

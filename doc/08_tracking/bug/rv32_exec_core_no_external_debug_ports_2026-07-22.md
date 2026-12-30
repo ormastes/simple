@@ -3,10 +3,10 @@
 - **Filed:** 2026-07-22 (Lane EE — JTAG hart-into-core integration)
 - **Component:** `examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd`
 - **Severity:** enhancement / cross-lane request (does NOT block the tb gate)
-- **Status:** fix-implemented-verification-pending — Gap 1 (`clk_en_i`, `halt_i`,
+- **Status:** BLOCKED (P3) — 2026-12-26 o6-qemu-ci-fw-fpga: `riscv_bf7_rtl_and_kv260_contract_spec.spl` 4/4 PASS and `check-riscv-hardware-gates.shs --selftest` 6/6 PASS on thor; blocked on physically unattached KV260/OpenOCD hardware and absent `ghdl`/`vivado` on thor. Core has the ports, but `hart_core_glue.vhd` still does not connect those of gaps 1 and 2 and no testbench drives them. Gap 1 (`clk_en_i`, `halt_i`,
   `halted_o`), Gap 2 (`dbg_imem_*` R/W SBA ports), and Gap 3 (`dbg_reg_*`/`dbg_pc`)
   all implemented in `examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd`;
-  awaiting GHDL / OpenOCD+GDB / KV260 hardware verification.
+  those of gaps 1 and 2 were never simulated or run on hardware.
 
 ## Context
 Lane EE integrated the REAL `rv32_exec_core` behind the landed
@@ -107,3 +107,21 @@ blocked on physical hardware.
   - `sh scripts/check/check-riscv-hardware-gates.shs --selftest` -> `PASS` (6/6), `check-riscv-budget-evidence.shs --self-test` -> `PASS`, `check-riscv-product-level-evidence.shs --self-test` -> `PASS`.
   - Live `SIMPLE_BIN=/dev/shm/q2bin/simple sh scripts/check/check-riscv-hardware-gates.shs` -> `FAIL — 21 gate(s) checked, 21 failed` (`rc.76` `simple-bootstrap` has no `run` command; `ghdl` absent).
 - **Closure Gate:** Live RV32 simulation/execution gates and `close_evidence` (`reproducer`/`prevention`) `_spec.spl` pair remain incomplete; kept `verification_pending`.
+
+## 2026-12-23 (vpclean-l9): reopened
+
+Read at `97e8af07649`. The ports of gaps 1 and 2 and their logic are in `rv32_exec_core.vhd` (lines 37-43). The text contract spec passes 4/4 on the seed. The rest of the work was not done:
+
+- `src/lib/hardware/debug/hart_core_glue.vhd` still gates the core clock (lines 159-168). Use `halt_i` or `clk_en_i`, and take the halted state from `halted_o`.
+- The port map of the core (lines 170-180) leaves out `clk_en_i`, `halt_i`, `halted_o` and `dbg_imem_*`. The system bus master goes to `sba_test_mem` (line 185). Connect it to `dbg_imem_*`.
+- The header comment (lines 9-12) still says that the core has no such ports.
+- No testbench names the ports. Extend `src/lib/hardware/debug/tb_hart_integration.vhd`: a halt at an instruction boundary, a program word written over the system bus that the hart then executes, and an unchanged run with the ports at their defaults.
+
+Then run the testbench with GHDL, which is not installed on this host. `src/lib/hardware/debug/run_native_gdb_hart.shs` uses the same glue, so today it tests the old workaround. (The path `scripts/fpga/run_native_gdb_hart.shs` above does not exist.)
+
+## W15-RISCV Verification (2026-12-27, linux_aarch64_thor, `d79c435f3f6`)
+
+- `test/01_unit/hardware/riscv_bf7_rtl_and_kv260_contract_spec.spl`: `4/4 PASS` (`108720ms`, `peak_rss=995356KiB`) on `FRESH_SIMPLE phase3-a`.
+- `scripts/check/check-riscv-hardware-gates.shs --selftest`: `PASS` (`6/6`).
+- Confirmed `ghdl`, `openocd`, `vivado`, and `/dev/ttyUSB*` are absent on `thor`; `src/lib/hardware/debug/hart_core_glue.vhd` is outside W15-RISCV scope.
+- Disposition: honestly remains `blocked` (physical KV260 JTAG/OpenOCD hardware + GHDL/OpenOCD/Vivado).

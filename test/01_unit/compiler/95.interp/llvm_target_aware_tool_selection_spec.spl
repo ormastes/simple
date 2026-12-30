@@ -1,0 +1,125 @@
+"""
+Regression coverage for target-aware LLVM clang/llc tool selection.
+Bug: doc/08_tracking/bug/seed_emit_object_superlinear_hang_large_module_2026-07-20.md
+"""
+# @cover src/compiler/95.interp/interpreter/llvm/tools.spl
+# @cover src/compiler/70.backend/backend/llvm_backend_tools.spl
+# @req REQ-LLVM-TARGET-AWARE-TOOL-SELECT
+
+use std.spec.{describe, it, expect, step, skip}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use compiler.interp.interpreter.llvm.tools.{
+    llvm_target_arch_for_triple,
+    llvm_registered_targets_has_arch,
+    find_clang_for_target,
+    find_llc_for_target,
+    reset_find_tool_cache,
+    last_tool_probe_diagnostic
+}
+
+@when(os="linux"):
+use std.io_runtime.{cwd, dir_create_all, dir_remove_all, env_get_nullable, env_set, env_remove_process, file_write, getpid, process_run}
+use std.nogc_sync_mut.io.native_tool_authority_v1.native_tool_strict_requested_v1
+@end
+
+val CLANG_NO_RV32_TARGETS = """
+  Registered Targets:
+    aarch64    - AArch64 (little endian)
+    arm64      - ARM64 (little endian)
+    x86        - 32-bit X86: Pentium-Pro and above
+    x86-64     - 64-bit X86: EM64T and AMD64
+"""
+
+val LLVM18_WITH_RV32_TARGETS = """
+Ubuntu LLVM version 18.1.3
+  Optimized build.
+  Default target: aarch64-unknown-linux-gnu
+
+  Registered Targets:
+    aarch64     - AArch64 (little endian)
+    riscv32     - 32-bit RISC-V
+    riscv64     - 64-bit RISC-V
+    thumb       - Thumb
+    wasm32      - WebAssembly 32-bit
+    x86         - 32-bit X86: Pentium-Pro and above
+    x86-64      - 64-bit X86: EM64T and AMD64
+"""
+
+describe "target-aware LLVM tool selection":
+    it "maps LLVM target triples to Registered Targets architecture tokens":
+        step("Verify canonical triple-to-arch mapping")
+        expect(llvm_target_arch_for_triple("")).to_equal("")
+        expect(llvm_target_arch_for_triple("riscv32-unknown-none-elf")).to_equal("riscv32")
+        expect(llvm_target_arch_for_triple("riscv32imac-unknown-none-elf")).to_equal("riscv32")
+        expect(llvm_target_arch_for_triple("riscv64-unknown-linux-gnu")).to_equal("riscv64")
+        expect(llvm_target_arch_for_triple("x86_64-unknown-linux-gnu")).to_equal("x86-64")
+        expect(llvm_target_arch_for_triple("i686-pc-windows-msvc")).to_equal("x86")
+        expect(llvm_target_arch_for_triple("thumbv7-pc-windows-msvc")).to_equal("thumb")
+        expect(llvm_target_arch_for_triple("armv7-unknown-linux-gnueabihf")).to_equal("arm")
+        expect(llvm_target_arch_for_triple("aarch64-unknown-linux-gnu")).to_equal("aarch64")
+        expect(llvm_target_arch_for_triple("arm64-apple-darwin")).to_equal("aarch64")
+        expect(llvm_target_arch_for_triple("wasm32-unknown-wasi")).to_equal("wasm32")
+
+    it "matches exact registered target tokens without prefix confusion":
+        step("Verify exact Registered Targets matching")
+        expect(llvm_registered_targets_has_arch(CLANG_NO_RV32_TARGETS, "riscv32")).to_equal(false)
+        expect(llvm_registered_targets_has_arch(CLANG_NO_RV32_TARGETS, "x86-64")).to_equal(true)
+        expect(llvm_registered_targets_has_arch(CLANG_NO_RV32_TARGETS, "x86")).to_equal(true)
+        expect(llvm_registered_targets_has_arch(CLANG_NO_RV32_TARGETS, "arm")).to_equal(false)
+        expect(llvm_registered_targets_has_arch(LLVM18_WITH_RV32_TARGETS, "riscv32")).to_equal(true)
+        expect(llvm_registered_targets_has_arch(LLVM18_WITH_RV32_TARGETS, "riscv64")).to_equal(true)
+        expect(llvm_registered_targets_has_arch(LLVM18_WITH_RV32_TARGETS, "arm")).to_equal(false)
+        expect(llvm_registered_targets_has_arch("plain version output without targets", "riscv32")).to_equal(false)
+        expect(llvm_registered_targets_has_arch("", "")).to_equal(true)
+
+    @when(os="linux"):
+    it "skips a higher-priority clang lacking riscv32 and selects clang-18":
+        if native_tool_strict_requested_v1():
+            skip("unmanaged target-aware clang probe", "managed tool authority overrides SIMPLE_LLVM_BIN")
+            return
+        step("Install fake clang-23 (no riscv32) and clang-18 (with riscv32) under SIMPLE_LLVM_BIN")
+        val root = "{cwd()}/build/test/llvm_target_probe_{getpid()}"
+        val c23 = "{root}/clang-23"
+        val c18 = "{root}/clang-18"
+        val s23 = "#!/bin/sh\nif [ \"$1\" = \"-print-targets\" ]; then\n  cat <<'EOF'\n  Registered Targets:\n    aarch64    - AArch64\n    x86-64     - 64-bit X86\nEOF\nfi\nexit 0\n"
+        val s18 = "#!/bin/sh\nif [ \"$1\" = \"-print-targets\" ]; then\n  cat <<'EOF'\n  Registered Targets:\n    aarch64    - AArch64\n    riscv32    - 32-bit RISC-V\n    x86-64     - 64-bit X86\nEOF\nfi\nexit 0\n"
+        val created = dir_create_all(root) and file_write(c23, s23) and file_write(c18, s18)
+        val (_o1, _e1, st1) = process_run("/bin/chmod", ["+x", c23])
+        val (_o2, _e2, st2) = process_run("/bin/chmod", ["+x", c18])
+        val prev_bin = env_get_nullable("SIMPLE_LLVM_BIN")
+        val prev_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+        val _nc = env_set("SIMPLE_TOOL_PROBE_NOCACHE", "1")
+        val _sb = env_set("SIMPLE_LLVM_BIN", root)
+        reset_find_tool_cache()
+        val rv32_clang = find_clang_for_target("riscv32-unknown-none-elf")
+        val x64_clang = find_clang_for_target("x86_64-unknown-linux-gnu")
+        val _rb = if prev_bin.is_some(): env_set("SIMPLE_LLVM_BIN", prev_bin.unwrap()) else: env_remove_process("SIMPLE_LLVM_BIN")
+        val _rnc = if prev_nocache.is_some(): env_set("SIMPLE_TOOL_PROBE_NOCACHE", prev_nocache.unwrap()) else: env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+        reset_find_tool_cache()
+        val _rm = dir_remove_all(root)
+        expect(created).to_equal(true)
+        expect(st1).to_equal(0)
+        expect(st2).to_equal(0)
+        expect(rv32_clang).to_equal(c18)
+        expect(x64_clang).to_equal(c23)
+
+    it "selects host clang and llc with riscv32 support when available":
+        if native_tool_strict_requested_v1():
+            skip("unmanaged host riscv32 probe", "managed tool authority governs tool selection")
+            return
+        if not file_exists("/usr/lib/llvm-18/bin/clang") or not file_exists("/usr/lib/llvm-18/bin/llc"):
+            skip("host llvm-18 absent", "host does not have /usr/lib/llvm-18/bin/clang and llc")
+            return
+        reset_find_tool_cache()
+        val clang = find_clang_for_target("riscv32-unknown-none-elf")
+        val llc = find_llc_for_target("riscv32-unknown-none-elf")
+        expect(clang != "").to_equal(true)
+        expect(llc != "").to_equal(true)
+        val (c_out, c_err, c_rc) = process_run(clang, ["-print-targets"])
+        expect(c_rc).to_equal(0)
+        expect(llvm_registered_targets_has_arch(c_out + "\n" + c_err, "riscv32")).to_equal(true)
+        val (l_out, l_err, l_rc) = process_run(llc, ["--version"])
+        expect(l_rc).to_equal(0)
+        expect(llvm_registered_targets_has_arch(l_out + "\n" + l_err, "riscv32")).to_equal(true)
+        expect(last_tool_probe_diagnostic()).to_equal("")
+    @end

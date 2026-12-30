@@ -1,0 +1,45 @@
+# Reproducer for cranelift_f32_value_demoted_again_verifier_error_2026-12-25.
+# @req REQ-SSPEC-COMPILER
+# Compiles and executes the f32 integer-literal fixture (including q.x += 1 and
+# c.x += 1 that previously triggered `fdemote.f32` on an f32 SSA value) on the
+# live Cranelift JIT backend and verifies every case returns 1.
+use std.spec.*
+use std.io_runtime.{file_read}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use compiler.backend.static_jit_lane.{k1_jit_lane_run_modules_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, CompileResult}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+fn _cl_jit_run(src: text) -> text:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    match k1_jit_lane_run_modules_v1([mir]):
+        case Success(v): "success:{v ?? "<nil>"}"
+        case CodegenError(m): "codegen-error:{m}"
+        case RuntimeError(m): "runtime-error:{m}"
+        case _: "other"
+
+describe "cranelift_f32_value_demoted_again_verifier_error_2026-12-25 reproducer":
+    it "verifies and executes struct and class f32 compound-add with integer literals on Cranelift":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val src = "struct Q:\n    x: f32\n\nclass C:\n    x: f32\n\nfn main() -> i64:\n    var q = Q(x: 3)\n    q.x = 4\n    q.x += 1\n    var c = C(x: 3)\n    c.x = 4\n    c.x += 1\n    var b: f32 = 3\n    b = 4\n    b += 1\n    ((q.x * 10.0) as i64) * 10000 + ((c.x * 10.0) as i64) * 100 + ((b * 10.0) as i64)\n"
+        expect(_cl_jit_run(src)).to_equal("success:505050")

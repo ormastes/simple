@@ -11,23 +11,27 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarat
     _resolve_authored_padding, _resolve_authored_padding_side_milli, padding_slot, padding_slot_px, padding_slot_pct_milli,
     decl_tbl_get_last_valid_nonnegative_px,
     parse_supported_outline_shorthand_width_px, css_cascade_root_font_px,
-    css_cascade_viewport_w
+    css_cascade_viewport_w, css_cascade_viewport_h
 }
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{BoxShadowAgg, shadow_layer_alpha, shadow_length_prefix}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{GradientStopSpec, gradient_has_length_stop, gradient_layer_entries, gradient_layer_list_color_text, gradient_layer_list_apply_longhands}
+use std.nogc_sync_mut.text_layout.font_provider.{browser_css_weight_picks_bold}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{BoxShadowAgg, css_font_shorthand_weight, css_font_weight_number, shadow_layer_alpha, shadow_length_prefix}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{GradientStopSpec, gradient_has_length_stop, gradient_layer_entries, gradient_layer_list_color_text, gradient_layer_list_apply_longhands, gradient_final_layer_color_split}
 export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{_color_alpha_zero, _decl_transparent_color, _decl_top_level_tokens}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_host_has_measured_face_set}
+use std.common.math.math.{math_cos, math_sin, MATH_PI}
+use std.gc_async_mut.gpu.browser_engine.simple_web_css_fixed_units.{css_fixed_units_to_px, css_length_unit_known}
 use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, parse_signed_leading_int, horizontal_margin_signed, gradient_rem_stops_to_px, parse_percent_permille, font_milli_of, font_milli_round_px, font_milli_store}
+# Own name: bug imported_function_loses_to_seed_name_list_2026-12-25.
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int as css_int, parse_signed_leading_int, horizontal_margin_signed, gradient_rem_stops_to_px, parse_percent_permille, font_milli_of, font_milli_round_px, font_milli_store}
 
 fn _decl_has_measured_host_fonts() -> bool:
     browser_host_has_measured_face_set()
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{
-    parse_opacity_pct_or_neg1, parse_scale_axes_permille,
-    parse_transform_scale_axes_permille, parse_rotate_quarter_turn_deg,
-    parse_transform_rotate_quarter_turn_deg,
+    parse_opacity_pct_or_neg1,
     SIMPLE_WEB_MAX_HEIGHT_ZERO, fv_cascade_viewport_w, fv_cascade_viewport_h
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    timing_list_first, timing_list_first_ms, timing_list_set_times, timing_list_times}
 
 fn _decl_dispatch_needs_full_probe(decl_tbl: [text]) -> bool:
     var i = 0
@@ -136,7 +140,7 @@ fn _apply_decls_without_grid_inner(
     # that shared table, including Grid and authored-metadata owners.
     # Ordering comparisons below use entry indices from `decl_tbl_last_index`,
     # which rank identically to the byte offsets `decl_last_pos` used to return.
-    if not st.size_fold_on and _decl_tbl_all_dispatch_handled(decl_tbl) and not _decl_dispatch_needs_full_probe(decl_tbl):
+    if _decl_tbl_all_dispatch_handled(decl_tbl) and not _decl_dispatch_needs_full_probe(decl_tbl):
         if _wsc_armed():
             val d0 = _wsc_now_us()
             val dispatched = _apply_decls_dispatch(st, decl_tbl, em_base, apply_display)
@@ -172,16 +176,14 @@ fn _apply_decls_without_grid_inner(
     var font_family_v = st.font_family
     var line_height_v = st.line_height_px
     var line_height_em_milli_v = st.line_height_em_milli
-    # A previous block's scale / rotate resize is undone here and re-applied
-    # once below (Style.size_fold_*), so it never compounds.
-    var width_v = if st.size_fold_on: st.size_fold_w else: st.width_px
+    var width_v = st.width_px
     # `width_milli` belongs to `width_v` as parsed; any later rewrite of
-    # width_v (aspect-ratio, clip, transform scale) drops it to -1 below.
+    # width_v (aspect-ratio, clip) drops it to -1 below.
     var width_parsed_v = width_v
-    var width_milli_v = if st.size_fold_on: 0 else: st.width_milli
-    var height_v = if st.size_fold_on: st.size_fold_h else: st.height_px
+    var width_milli_v = st.width_milli
+    var height_v = st.height_px
     var height_parsed_v = height_v
-    var height_milli_v = if st.size_fold_on: st.size_fold_h_milli else: st.height_milli
+    var height_milli_v = st.height_milli
     var border_box_v = st.border_box
     var border_collapse_v = st.border_collapse
     var min_width_v = st.min_width_px
@@ -296,19 +298,18 @@ fn _apply_decls_without_grid_inner(
     var print_color_adjust_v = st.print_color_adjust
     var orphans_v = st.orphans
     var widows_v = st.widows
-    # Undo the previous block's translation fold (Style.transform_fold_*):
-    # this block re-folds from the final transform, so an inline left / top
-    # never drops a class-rule translate and two blocks never add it twice.
+    # The transform of an earlier block may have put a static box in the
+    # relative lane (Style.transform_fold_promoted); this block decides again.
     var position_relative_v = st.position_relative and not st.transform_fold_promoted
     var position_absolute_v = st.position_absolute
     var position_sticky_v = st.position_sticky
     var position_fixed_v = st.position_fixed
-    var left_px_v = st.left_px - st.transform_fold_dx_px
-    var top_px_v = st.top_px - st.transform_fold_dy_px
+    var left_px_v = st.left_px
+    var top_px_v = st.top_px
     var right_px_v = st.right_px
     var bottom_px_v = st.bottom_px
-    var left_milli_v = st.left_milli - st.transform_fold_dx_milli
-    var top_milli_v = st.top_milli - st.transform_fold_dy_milli
+    var left_milli_v = st.left_milli
+    var top_milli_v = st.top_milli
     var right_milli_v = st.right_milli
     var bottom_milli_v = st.bottom_milli
     var left_pct_v = st.left_pct
@@ -398,6 +399,8 @@ fn _apply_decls_without_grid_inner(
     var animation_direction_v = st.animation_direction
     var animation_fill_mode_v = st.animation_fill_mode
     var animation_play_state_v = st.animation_play_state
+    var transition_times_v = st.transition_times
+    var animation_times_v = st.animation_times
     var transform_origin_v = st.transform_origin
     var transform_box_v = st.transform_box
     var transform_style_v = st.transform_style
@@ -409,6 +412,7 @@ fn _apply_decls_without_grid_inner(
     var object_fit_v = st.object_fit
     var object_position_v = st.object_position
     var bold_v = st.bold
+    var font_weight_v = st.font_weight
     val font_decl = decl_tbl_get_p(decl_tbl, decl_present, "font")
     val font_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "font")
     if font_decl.len() > 0:
@@ -420,6 +424,9 @@ fn _apply_decls_without_grid_inner(
             font_style_italic_v = true
         if font_norm.contains("bold") or font_norm.contains("700") or font_norm.contains("600") or font_norm.contains("800"):
             bold_v = true
+        font_weight_v = css_font_shorthand_weight(font_norm)
+        if font_weight_v > 0:
+            bold_v = browser_css_weight_picks_bold(font_weight_v)
         # The size component of a `font:` shorthand is the number attached to
         # "px" — a bare leading number is the WEIGHT ("font: 600 11px system-ui"
         # must not become font-size 600px, which rendered screen-filling glyphs).
@@ -468,6 +475,7 @@ fn _apply_decls_without_grid_inner(
         if st.inherit_font_family != "":
             font_family_v = st.inherit_font_family
         bold_v = st.inherit_bold
+        font_weight_v = st.inherit_font_weight
         font_style_italic_v = st.inherit_italic
         line_height_v = st.inherit_line_height_px
         line_height_em_milli_v = 0
@@ -475,7 +483,11 @@ fn _apply_decls_without_grid_inner(
     if font_family_decl != "" and decl_tbl_last_index_p(decl_tbl, decl_present, "font-family") > font_pos:
         font_family_v = if font_family_decl.lower() == "inherit" and st.inherit_font_family != "": st.inherit_font_family else: font_family_decl
     val bg = decl_tbl_get_p(decl_tbl, decl_present, "background-color")
-    val bgs = gradient_rem_stops_to_px(decl_tbl_get_p(decl_tbl, decl_present, "background"), css_cascade_root_font_px())
+    val bgs_authored = gradient_rem_stops_to_px(decl_tbl_get_p(decl_tbl, decl_present, "background"), css_cascade_root_font_px())
+    # A final layer that names the colour beside its gradient is read as the
+    # list form: the gradient layer, then the colour.
+    val bgs_color_split = gradient_final_layer_color_split(bgs_authored)
+    val bgs = if bgs_color_split != "": bgs_color_split else: bgs_authored
     val bg_image = gradient_rem_stops_to_px(decl_tbl_get_p(decl_tbl, decl_present, "background-image"), css_cascade_root_font_px())
     val bg_repeat = decl_tbl_get_p(decl_tbl, decl_present, "background-repeat")
     val bg_size = decl_tbl_get_p(decl_tbl, decl_present, "background-size")
@@ -719,12 +731,12 @@ fn _apply_decls_without_grid_inner(
         val first_space = find_from(size_trimmed, " ", 0)
         val first_size = if first_space >= 0: size_trimmed.substring(0, first_space) else: size_trimmed
         if first_size.len() > 0:
-            val sw = if first_size.lower() == "auto": 0 else: parse_int(first_size)
+            val sw = if first_size.lower() == "auto": 0 else: css_int(first_size)
             if sw >= 0:
                 background_size_w_px_v = sw
         if first_space >= 0:
             val second_size = size_trimmed.substring(first_space + 1, size_trimmed.byte_len()).trim()
-            val sh = if second_size.lower() == "auto": 0 else: parse_int(second_size)
+            val sh = if second_size.lower() == "auto": 0 else: css_int(second_size)
             if sh >= 0:
                 background_size_h_px_v = sh
         else:
@@ -842,6 +854,11 @@ fn _apply_decls_without_grid_inner(
                 font_size_v = st.inherit_font_size
                 font_size_milli_v = st.inherit_font_size_milli
                 font_size_authored_v = st.inherit_font_size_authored
+        elif _css_is_math_function(fsl):
+            # em and % are of the inherited size; no other size is known yet.
+            val fs_parts = css_length_percentage_milli(fsl, (parent_milli as i32 + 500) / 1000)
+            if fs_parts.len() == 2:
+                computed_milli = fs_parts[0] + (parent_milli as i64) * fs_parts[1] / 100000
         elif fsl.ends_with("rem"):
             # rem is relative to the root (html) computed font-size.
             computed_milli = css_cascade_root_font_px().to_i64() * svg_number_milli(fsl)
@@ -857,7 +874,7 @@ fn _apply_decls_without_grid_inner(
         elif fsl.ends_with("px") and fsl.contains("."):
             computed_milli = svg_number_milli(fsl)
         else:
-            val v = parse_int(fs)
+            val v = css_int(fs)
             if v > 0:
                 font_size_v = v
                 font_size_milli_v = 0
@@ -871,10 +888,12 @@ fn _apply_decls_without_grid_inner(
             font_size_v = font_milli_round_px(computed_milli as i32)
             font_size_milli_v = font_milli_store(computed_milli as i32)
             font_size_authored_v = true
+    g_decl_font_px = font_size_v
+    g_decl_font_milli = font_milli_of(font_size_v, font_size_milli_v)
     val font_size_adjust_decl = decl_tbl_get_p(decl_tbl, decl_present, "font-size-adjust")
     if font_size_adjust_decl.len() > 0:
         val font_size_adjust_norm = font_size_adjust_decl.trim().lower()
-        if font_size_adjust_norm == "none" or font_size_adjust_norm == "from-font" or parse_int(font_size_adjust_norm) >= 0:
+        if font_size_adjust_norm == "none" or font_size_adjust_norm == "from-font" or css_int(font_size_adjust_norm) >= 0:
             font_size_adjust_v = font_size_adjust_norm
     val font_palette_decl = decl_tbl_get_p(decl_tbl, decl_present, "font-palette")
     if font_palette_decl.len() > 0:
@@ -917,14 +936,14 @@ fn _apply_decls_without_grid_inner(
             writing_mode_v
     )
     val logical_inline_is_height = sizing_writing_mode != "horizontal-tb"
-    val width_raw = decl_tbl_get_p(decl_tbl, decl_present, "width")
+    val width_raw = _css_math_args_to_px(decl_tbl_get_p(decl_tbl, decl_present, "width"), font_size_v)
     val width = css_math_primary(width_raw)
     val width_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "width")
     if width.len() > 0:
         if width.ends_with("%"):
             # Percentage width: store as a negative sentinel (resolved against the
             # parent's available width at layout time, where it is known).
-            val wp = parse_int(width)
+            val wp = css_int(width)
             width_v = if wp > 0: 0 - wp else: 0
         elif width.ends_with("vw"):
             # Viewport width unit: 1% of the viewport on the LayoutUnit grid
@@ -935,7 +954,7 @@ fn _apply_decls_without_grid_inner(
                 width_v = (vw_milli / 1000) as i32
                 width_milli_v = (vw_milli % 1000) as i32
             else:
-                val wv = parse_int(width)
+                val wv = css_int(width)
                 width_v = if wv > 0: 0 - wv else: 0
                 width_milli_v = -1
         else:
@@ -952,18 +971,17 @@ fn _apply_decls_without_grid_inner(
     if height.len() > 0:
         val h_trim = height.trim()
         if h_trim.ends_with("%"):
-            val hp = parse_int(h_trim)
+            val hp = css_int(h_trim)
             height_v = if hp > 0: 0 - hp else: 0
             height_milli_v = if hp == 0 and h_trim.byte_len() > 0 and "0123456789.".contains(h_trim.substring(0, 1)): 0 else: -1
         else:
-            height_v = _decl_font_relative_length_px(height, font_size_v)
+            height_v = _decl_percent_sentinel_or_length_px(height, font_size_v)
             height_milli_v = _decl_width_frac_milli(height, font_size_v, height_v)
         height_parsed_v = height_v
     val inline_size = decl_tbl_get_p(decl_tbl, decl_present, "inline-size")
     val inline_size_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "inline-size")
     if inline_size.len() > 0:
-        val isp = parse_int(inline_size)
-        val inline_size_v = if inline_size.ends_with("%") and isp > 0: 0 - isp else: isp
+        val inline_size_v = _decl_percent_sentinel_or_length_px(inline_size, font_size_v)
         if logical_inline_is_height and inline_size_pos > height_pos:
             height_v = inline_size_v
             height_milli_v = if inline_size.ends_with("%"): -1 else: _decl_width_frac_milli(inline_size, font_size_v, inline_size_v)
@@ -976,8 +994,7 @@ fn _apply_decls_without_grid_inner(
     val block_size = decl_tbl_get_p(decl_tbl, decl_present, "block-size")
     val block_size_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "block-size")
     if block_size.len() > 0:
-        val bsp = parse_int(block_size)
-        val block_size_v = if block_size.ends_with("%") and bsp > 0: 0 - bsp else: bsp
+        val block_size_v = _decl_percent_sentinel_or_length_px(block_size, font_size_v)
         if logical_inline_is_height and block_size_pos > width_pos:
             width_v = block_size_v
         elif not logical_inline_is_height and block_size_pos > height_pos:
@@ -1056,34 +1073,34 @@ fn _apply_decls_without_grid_inner(
                 min_height_vh_v = true
             else:
                 min_height_vh_v = false
-                min_height_v = parse_int(min_inline_size)
+                min_height_v = _decl_percent_sentinel_or_length_px(min_inline_size, font_size_v)
         elif not logical_inline_is_height and min_inline_size_pos > min_width_pos:
-            min_width_v = parse_int(min_inline_size)
+            min_width_v = _decl_percent_sentinel_or_length_px(min_inline_size, font_size_v)
     val max_inline_size = decl_tbl_get_p(decl_tbl, decl_present, "max-inline-size")
     val max_inline_size_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "max-inline-size")
     if max_inline_size.len() > 0:
         if logical_inline_is_height and max_inline_size_pos > max_height_pos:
-            max_height_v = parse_int(max_inline_size)
+            max_height_v = _decl_percent_sentinel_or_length_px(max_inline_size, font_size_v)
         elif not logical_inline_is_height and max_inline_size_pos > max_width_pos:
-            max_width_v = parse_int(max_inline_size)
+            max_width_v = _decl_percent_sentinel_or_length_px(max_inline_size, font_size_v)
     val min_block_size = decl_tbl_get_p(decl_tbl, decl_present, "min-block-size")
     val min_block_size_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "min-block-size")
     if min_block_size.len() > 0:
         if logical_inline_is_height and min_block_size_pos > min_width_pos:
-            min_width_v = parse_int(min_block_size)
+            min_width_v = _decl_percent_sentinel_or_length_px(min_block_size, font_size_v)
         elif not logical_inline_is_height and min_block_size_pos > min_height_pos:
             if min_block_size.contains("vh"):
                 min_height_vh_v = true
             else:
                 min_height_vh_v = false
-                min_height_v = parse_int(min_block_size)
+                min_height_v = _decl_percent_sentinel_or_length_px(min_block_size, font_size_v)
     val max_block_size = decl_tbl_get_p(decl_tbl, decl_present, "max-block-size")
     val max_block_size_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "max-block-size")
     if max_block_size.len() > 0:
         if logical_inline_is_height and max_block_size_pos > max_width_pos:
-            max_width_v = parse_int(max_block_size)
+            max_width_v = _decl_percent_sentinel_or_length_px(max_block_size, font_size_v)
         elif not logical_inline_is_height and max_block_size_pos > max_height_pos:
-            max_height_v = parse_int(max_block_size)
+            max_height_v = _decl_percent_sentinel_or_length_px(max_block_size, font_size_v)
     # `flex` shorthand (CSS Flexbox 7.1.1). Unitless numbers are grow then
     # shrink; a length or `auto` is the basis. With NO basis token the basis is
     # 0, not auto -- `flex: 1` is `1 1 0%` -- and that explicit zero overrides
@@ -1139,12 +1156,13 @@ fn _apply_decls_without_grid_inner(
             flex_grow_v = grow_v
     val flex_shrink_decl = decl_tbl_get_p(decl_tbl, decl_present, "flex-shrink")
     if flex_shrink_decl.len() > 0:
-        val shrink_v = parse_int(flex_shrink_decl)
+        val shrink_v = css_int(flex_shrink_decl)
         if shrink_v >= 0:
             flex_shrink_v = shrink_v
     val flex_basis_decl = decl_tbl_get_p(decl_tbl, decl_present, "flex-basis")
     if flex_basis_decl.len() > 0:
-        val basis_v = parse_supported_nonnegative_px(flex_basis_decl)
+        val flex_basis_px_text = _decl_font_tokens_to_px(flex_basis_decl, font_size_v)
+        val basis_v = parse_supported_nonnegative_px(flex_basis_px_text)
         if basis_v >= 0:
             flex_basis_px_v = basis_v
             flex_basis_zero_v = basis_v == 0
@@ -1196,6 +1214,10 @@ fn _apply_decls_without_grid_inner(
             display_v = "flex"
         elif display_decl == "grid":
             display_v = "grid"
+        elif display_decl == "inline-flex":
+            display_v = "inline-flex"
+        elif display_decl == "inline-grid":
+            display_v = "inline-grid"
         elif display_decl == "flow-root":
             display_v = "flow-root"
         elif display_decl == "contents":
@@ -1277,17 +1299,32 @@ fn _apply_decls_without_grid_inner(
         # intrinsic size" for that axis.
         val ci_parts = contain_intrinsic_decl.split(" ")
         if ci_parts.len() > 0:
-            contain_intrinsic_w_v = parse_int(ci_parts[0])
+            contain_intrinsic_w_v = _decl_font_relative_length_px(ci_parts[0], font_size_v)
             if ci_parts.len() > 1:
-                contain_intrinsic_h_v = parse_int(ci_parts[1])
+                contain_intrinsic_h_v = _decl_font_relative_length_px(ci_parts[1], font_size_v)
             else:
                 contain_intrinsic_h_v = contain_intrinsic_w_v
+    # Kept from an earlier declaration block of the same element; a later
+    # `color-scheme` replaces it.
+    var color_scheme_dark_v = st.color_scheme_dark
     val color_scheme_decl = decl_tbl_get_p(decl_tbl, decl_present, "color-scheme")
     if color_scheme_decl.len() > 0:
-        # CSS Color Adjustment 1 §2.2: `color-scheme` selects system defaults
-        # and `light-dark()`, never fabricating an opaque background on a
-        # `background-color: transparent` element.
-        val _color_scheme_norm = color_scheme_decl.trim().lower()
+        val color_scheme_norm = color_scheme_decl.trim().lower()
+        # `light dark` declares support for both; the UA's preferred (light)
+        # scheme wins, matching parse_color's `light-dark()` choice. Only a
+        # dark-only declaration is dark.
+        #
+        # The property paints nothing on the element (Chromium: computed
+        # background stays transparent). It used to set the background to
+        # #111827; on the root that counted as the root's own background and
+        # kept the body's background from reaching the canvas. The dark base
+        # colour belongs to the canvas of a dark root with no background at
+        # all (`_web_canvas_background`), which reads this mark.
+        color_scheme_dark_v = color_scheme_norm.contains("dark") and not color_scheme_norm.contains("light")
+        if color_scheme_dark_v:
+            # Default text of the dark scheme (Chromium: rgb(255, 255, 255)).
+            if fg_v == web_argb(0, 0, 0):
+                fg_v = web_argb(255, 255, 255)
     val scrollbar_color_decl = decl_tbl_get_p(decl_tbl, decl_present, "scrollbar-color")
     if scrollbar_color_decl.len() > 0:
         val scrollbar_color_norm = scrollbar_color_decl.trim().lower()
@@ -1333,12 +1370,12 @@ fn _apply_decls_without_grid_inner(
             print_color_adjust_v = print_color_adjust_norm
     val orphans_decl = decl_tbl_get_p(decl_tbl, decl_present, "orphans")
     if orphans_decl.len() > 0:
-        val orphans_parsed = parse_int(orphans_decl)
+        val orphans_parsed = css_int(orphans_decl)
         if orphans_parsed > 0:
             orphans_v = orphans_parsed
     val widows_decl = decl_tbl_get_p(decl_tbl, decl_present, "widows")
     if widows_decl.len() > 0:
-        val widows_parsed = parse_int(widows_decl)
+        val widows_parsed = css_int(widows_decl)
         if widows_parsed > 0:
             widows_v = widows_parsed
     val will_change_decl = decl_tbl_get_p(decl_tbl, decl_present, "will-change")
@@ -1545,125 +1582,31 @@ fn _apply_decls_without_grid_inner(
         val normalized = translate_decl.trim().lower()
         if normalized != "":
             translate_raw_v = normalized
-    # The translation folds into left / top from the FINAL transform /
-    # translate (this block's or one carried from an earlier block), against
-    # the insets with the earlier fold already undone; the fold is recorded
-    # below so the next block can undo it again.
-    val fold_left_px0 = left_px_v
-    val fold_left_milli0 = left_milli_v
-    val fold_top_px0 = top_px_v
-    val fold_top_milli0 = top_milli_v
-    var fold_promoted_v = false
-    var fold_applied_v = false
-    var transform_tx_v: i64 = 0
-    var transform_ty_v: i64 = 0
-    var translate_tx_v: i64 = 0
-    var translate_ty_v: i64 = 0
-    if position_sticky_v:
-        if transform_decl.len() > 0 and transform_decl.trim().lower() != "none":
-            top_px_v = SIMPLE_WEB_STICKY_TOP_AUTO
-    elif transform_raw_v != "" and transform_raw_v != "none":
-        # Re-parse only the block that declares it; a carried transform reuses
-        # the amount its own block resolved (Style.transform_fold_tx_milli).
-        val translate_x = if transform_decl.len() > 0: parse_transform_translate_x_milli(transform_decl, width_v) else: st.transform_fold_tx_milli
-        val translate_y = if transform_decl.len() > 0: parse_transform_translate_y_milli(transform_decl, height_v) else: st.transform_fold_ty_milli
-        transform_tx_v = translate_x
-        transform_ty_v = translate_y
-        if translate_x != 0 or translate_y != 0:
-            fold_applied_v = true
-            if not position_absolute_v and not position_relative_v:
-                # A static box ignores its own insets (Chrome 159): it joins
-                # the relative lane only for its translation.
-                fold_promoted_v = true
-                left_px_v = 0
-                left_milli_v = 0
-                top_px_v = 0
-                top_milli_v = 0
-            val moved = _translated_insets(position_absolute_v, left_px_v, left_milli_v, top_px_v, top_milli_v, translate_x, translate_y)
-            left_px_v = moved[0]
-            left_milli_v = moved[1]
-            top_px_v = moved[2]
-            top_milli_v = moved[3]
-            if not position_absolute_v:
-                position_relative_v = true
     val transform_origin_decl = decl_tbl_get_p(decl_tbl, decl_present, "transform-origin")
     if transform_origin_decl.len() > 0:
         transform_origin_v = transform_origin_decl.trim().lower()
-    val size_fold_w_v = width_v
-    val size_fold_w_milli_v = if width_v > 0 and width_v == width_parsed_v and width_milli_v > 0: width_milli_v else: 0
-    val size_fold_h_v = height_v
-    val size_fold_h_milli_v = if height_v >= 0 and height_v == height_parsed_v and height_milli_v > 0: height_milli_v else: 0
-    val tscale_axes = if transform_decl.len() > 0:
-        parse_transform_scale_axes_permille(transform_decl)
-    elif st.transform_raw != "" and st.transform_raw != "none":
-        parse_transform_scale_axes_permille(st.transform_raw)
-    else:
-        [st.size_fold_tscale * 10, st.size_fold_tscale_y * 10]
-    var tscale_x_v = tscale_axes[0]
-    var tscale_y_v = tscale_axes[1]
-    var trot_deg_v = if transform_decl.len() > 0:
-        parse_transform_rotate_quarter_turn_deg(transform_decl)
-    else:
-        (if st.size_fold_trot_deg != 0: st.size_fold_trot_deg elif st.size_fold_trot: 90 else: 0)
-    if position_sticky_v and transform_raw_v != "" and transform_raw_v != "none":
-        tscale_x_v = 1000
-        tscale_y_v = 1000
-        trot_deg_v = 0
-    val t_scale_before_rot = _transform_scale_before_rotate(transform_raw_v)
-    if t_scale_before_rot and trot_deg_v != 0 and width_v > 0 and height_v > 0:
-        val swapped = _swap_dims_with_milli(width_v, width_parsed_v, width_milli_v, height_v, height_parsed_v, height_milli_v)
-        width_v = swapped[0]
-        width_milli_v = swapped[1]
-        width_parsed_v = width_v
-        height_v = swapped[2]
-        height_milli_v = swapped[3]
-        height_parsed_v = height_v
-    if width_v > 0 and tscale_x_v != 1000:
-        val cur_milli = if width_v == width_parsed_v and width_milli_v > 0: width_milli_v else: 0
-        val sw = _scale_px_milli(width_v, cur_milli, tscale_x_v)
-        width_v = sw[0]
-        width_milli_v = sw[1]
-        width_parsed_v = width_v
-    if (height_v > 0 or (height_v == 0 and height_milli_v > 0)) and tscale_y_v != 1000:
-        val cur_milli = if height_v == height_parsed_v and height_milli_v > 0: height_milli_v else: 0
-        val sh = _scale_px_milli_round(height_v, cur_milli, tscale_y_v)
-        height_v = sh[0]
-        height_milli_v = sh[1]
-        height_parsed_v = height_v
-    if not t_scale_before_rot and trot_deg_v != 0 and width_v > 0 and height_v > 0:
-        val swapped = _swap_dims_with_milli(width_v, width_parsed_v, width_milli_v, height_v, height_parsed_v, height_milli_v)
-        width_v = swapped[0]
-        width_milli_v = swapped[1]
-        width_parsed_v = width_v
-        height_v = swapped[2]
-        height_milli_v = swapped[3]
-        height_parsed_v = height_v
-    if position_sticky_v:
-        if translate_decl.len() > 0 and translate_decl.trim().lower() != "none":
-            top_px_v = SIMPLE_WEB_STICKY_TOP_AUTO
-    elif translate_raw_v != "" and translate_raw_v != "none":
-        val individual_translate_x = if translate_decl.len() > 0: parse_individual_translate_x_milli(translate_decl, width_v) else: st.translate_fold_tx_milli
-        val individual_translate_y = if translate_decl.len() > 0: parse_individual_translate_y_milli(translate_decl, height_v) else: st.translate_fold_ty_milli
-        translate_tx_v = individual_translate_x
-        translate_ty_v = individual_translate_y
-        if individual_translate_x != 0 or individual_translate_y != 0:
-            fold_applied_v = true
-            if not position_absolute_v and not position_relative_v:
-                fold_promoted_v = true
-                left_px_v = 0
-                left_milli_v = 0
-                top_px_v = 0
-                top_milli_v = 0
-            val moved = _translated_insets(position_absolute_v, left_px_v, left_milli_v, top_px_v, top_milli_v, individual_translate_x, individual_translate_y)
-            left_px_v = moved[0]
-            left_milli_v = moved[1]
-            top_px_v = moved[2]
-            top_milli_v = moved[3]
-            if not position_absolute_v:
-                position_relative_v = true
-    if fold_promoted_v:
-        # Its own right / bottom stay ignored too (relative_offset_x / _y
-        # would subtract them).
+    val scale_decl = decl_tbl_get_p(decl_tbl, decl_present, "scale")
+    if scale_decl.len() > 0:
+        val normalized = scale_decl.trim().lower()
+        if normalized != "":
+            scale_raw_v = normalized
+    val rotate_decl = decl_tbl_get_p(decl_tbl, decl_present, "rotate")
+    if rotate_decl.len() > 0:
+        val normalized = rotate_decl.trim().lower()
+        if normalized != "":
+            rotate_raw_v = normalized
+    # A transform paints the box elsewhere and leaves its layout alone
+    # (simple_web_paint_transform.spl). It does make the box a stacking
+    # context and a containing block, which the relative lane stands for; a
+    # static box keeps ignoring its own insets there (Chrome 159).
+    var fold_promoted_v = false
+    if not position_sticky_v and not position_absolute_v and not position_relative_v and css_transform_moves(transform_raw_v, translate_raw_v, scale_raw_v, rotate_raw_v, font_size_v):
+        fold_promoted_v = true
+        position_relative_v = true
+        left_px_v = 0
+        left_milli_v = 0
+        top_px_v = 0
+        top_milli_v = 0
         if right_px_v != -1 or right_pct_v != 0:
             right_px_v = 0
             right_milli_v = 0
@@ -1672,80 +1615,6 @@ fn _apply_decls_without_grid_inner(
             bottom_px_v = 0
             bottom_milli_v = 0
             bottom_pct_v = 0
-    var fold_dx_px_v = if fold_applied_v: left_px_v - fold_left_px0 else: 0
-    var fold_dx_milli_v = if fold_applied_v: left_milli_v - fold_left_milli0 else: 0
-    var fold_dy_px_v = if fold_applied_v: top_px_v - fold_top_px0 else: 0
-    var fold_dy_milli_v = if fold_applied_v: top_milli_v - fold_top_milli0 else: 0
-    val scale_decl = decl_tbl_get_p(decl_tbl, decl_present, "scale")
-    if scale_decl.len() > 0:
-        val normalized = scale_decl.trim().lower()
-        if normalized != "":
-            scale_raw_v = normalized
-    val pscale_axes = if scale_decl.len() > 0:
-        parse_scale_axes_permille(scale_decl)
-    elif st.scale_raw != "" and st.scale_raw != "none":
-        parse_scale_axes_permille(st.scale_raw)
-    else:
-        [st.size_fold_pscale * 10, st.size_fold_pscale_y * 10]
-    val pscale_x_v = pscale_axes[0]
-    val pscale_y_v = pscale_axes[1]
-    if width_v > 0 and pscale_x_v != 1000:
-        val cur_milli = if width_v == width_parsed_v and width_milli_v > 0: width_milli_v else: 0
-        val sw = _scale_px_milli(width_v, cur_milli, pscale_x_v)
-        width_v = sw[0]
-        width_milli_v = sw[1]
-        width_parsed_v = width_v
-    if (height_v > 0 or (height_v == 0 and height_milli_v > 0)) and pscale_y_v != 1000:
-        val cur_milli = if height_v == height_parsed_v and height_milli_v > 0: height_milli_v else: 0
-        val sh = _scale_px_milli_round(height_v, cur_milli, pscale_y_v)
-        height_v = sh[0]
-        height_milli_v = sh[1]
-        height_parsed_v = height_v
-    val rotate_decl = decl_tbl_get_p(decl_tbl, decl_present, "rotate")
-    if rotate_decl.len() > 0:
-        val normalized = rotate_decl.trim().lower()
-        if normalized != "":
-            rotate_raw_v = normalized
-    val prot_deg_v = if rotate_decl.len() > 0:
-        parse_rotate_quarter_turn_deg(rotate_decl)
-    else:
-        (if st.size_fold_prot_deg != 0: st.size_fold_prot_deg elif st.size_fold_prot: 90 else: 0)
-    if prot_deg_v != 0 and width_v > 0 and height_v > 0:
-        val swapped = _swap_dims_with_milli(width_v, width_parsed_v, width_milli_v, height_v, height_parsed_v, height_milli_v)
-        width_v = swapped[0]
-        width_milli_v = swapped[1]
-        width_parsed_v = width_v
-        height_v = swapped[2]
-        height_milli_v = swapped[3]
-        height_parsed_v = height_v
-    val size_fold_on_v = (
-        tscale_x_v != 1000 or tscale_y_v != 1000 or trot_deg_v != 0 or
-        pscale_x_v != 1000 or pscale_y_v != 1000 or prot_deg_v != 0
-    )
-    if (
-        (position_absolute_v or position_fixed_v or position_relative_v) and
-        size_fold_on_v and width_v > 0 and height_v > 0 and
-        size_fold_w_v > 0 and size_fold_h_v > 0
-    ):
-        val origin_shift = _transform_origin_shift_milli(
-            transform_origin_v, size_fold_w_v, size_fold_w_milli_v, size_fold_h_v, size_fold_h_milli_v, font_size_v,
-            tscale_x_v, tscale_y_v, trot_deg_v, t_scale_before_rot,
-            pscale_x_v, pscale_y_v, prot_deg_v
-        )
-        if origin_shift[0] != 0 or origin_shift[1] != 0:
-            val centred = _translated_insets(
-                position_absolute_v or position_fixed_v,
-                left_px_v, left_milli_v, top_px_v, top_milli_v,
-                origin_shift[0], origin_shift[1]
-            )
-            left_px_v = centred[0]
-            left_milli_v = centred[1]
-            top_px_v = centred[2]
-            top_milli_v = centred[3]
-            fold_dx_px_v = left_px_v - fold_left_px0
-            fold_dx_milli_v = left_milli_v - fold_left_milli0
-            fold_dy_px_v = top_px_v - fold_top_px0
-            fold_dy_milli_v = top_milli_v - fold_top_milli0
     val transform_box_decl = decl_tbl_get_p(decl_tbl, decl_present, "transform-box")
     if transform_box_decl.len() > 0:
         val transform_box_norm = transform_box_decl.trim().lower()
@@ -2082,7 +1951,7 @@ fn _apply_decls_without_grid_inner(
         if text_decoration_thickness_norm == "auto" or text_decoration_thickness_norm == "from-font":
             text_decoration_thickness_px_v = 0
         else:
-            val parsed_thickness = parse_int(text_decoration_thickness_norm)
+            val parsed_thickness = _decl_font_relative_length_px(text_decoration_thickness_norm, font_size_v)
             if parsed_thickness > 0:
                 text_decoration_thickness_px_v = parsed_thickness
     val text_underline_offset = decl_tbl_get_p(decl_tbl, decl_present, "text-underline-offset")
@@ -2154,7 +2023,7 @@ fn _apply_decls_without_grid_inner(
             border_collapse_v = "separate"
     val border_spacing_decl = decl_tbl_get_p(decl_tbl, decl_present, "border-spacing")
     if border_spacing_decl.len() > 0:
-        val border_spacing_norm = border_spacing_decl.trim().lower()
+        val border_spacing_norm = _decl_font_tokens_to_px(border_spacing_decl, font_size_v).trim().lower()
         if border_spacing_norm == "initial":
             border_spacing_x_px_v = 0
             border_spacing_y_px_v = 0
@@ -2211,7 +2080,7 @@ fn _apply_decls_without_grid_inner(
                 accent_color_v = accent_color_parsed
     val tab_size_decl = decl_tbl_get_p(decl_tbl, decl_present, "tab-size")
     if tab_size_decl.len() > 0:
-        val tab_size_parsed = parse_int(tab_size_decl)
+        val tab_size_parsed = css_int(tab_size_decl)
         if tab_size_parsed > 0:
             tab_size_v = tab_size_parsed
     val unicode_bidi_decl = decl_tbl_get_p(decl_tbl, decl_present, "unicode-bidi")
@@ -2227,8 +2096,9 @@ fn _apply_decls_without_grid_inner(
     )
     if transition_decl.len() > 0:
         transition_property_v = parse_transition_property_name(transition_decl)
-        transition_duration_ms_v = parse_transition_nth_time_ms(transition_decl, 0)
-        transition_delay_ms_v = parse_transition_nth_time_ms(transition_decl, 1)
+        transition_duration_ms_v = parse_transition_nth_time_ms(timing_list_first(transition_decl), 0)
+        transition_delay_ms_v = parse_transition_nth_time_ms(timing_list_first(transition_decl), 1)
+        transition_times_v = timing_list_times(transition_decl)
         transition_timing_function_v = parse_transition_timing(transition_decl)
     val transition_property_decl = decl_tbl_get_last_valid_transition(
         decl_tbl, "transition-property"
@@ -2249,7 +2119,8 @@ fn _apply_decls_without_grid_inner(
             decl_tbl, "transition-duration"
         ) > transition_pos
     ):
-        transition_duration_ms_v = parse_css_time_ms(transition_duration_decl)
+        transition_times_v = timing_list_set_times(transition_times_v, 0, transition_duration_decl, transition_duration_ms_v, transition_delay_ms_v)
+        transition_duration_ms_v = timing_list_first_ms(transition_duration_decl)
     val transition_delay_decl = decl_tbl_get_last_valid_transition(
         decl_tbl, "transition-delay"
     )
@@ -2259,7 +2130,8 @@ fn _apply_decls_without_grid_inner(
             decl_tbl, "transition-delay"
         ) > transition_pos
     ):
-        transition_delay_ms_v = parse_css_time_ms(transition_delay_decl)
+        transition_times_v = timing_list_set_times(transition_times_v, 1, transition_delay_decl, transition_duration_ms_v, transition_delay_ms_v)
+        transition_delay_ms_v = timing_list_first_ms(transition_delay_decl)
     val transition_timing_decl = decl_tbl_get_last_valid_transition(
         decl_tbl, "transition-timing-function"
     )
@@ -2278,8 +2150,9 @@ fn _apply_decls_without_grid_inner(
     )
     if animation_decl.len() > 0:
         animation_name_v = parse_animation_name(animation_decl)
-        animation_duration_ms_v = parse_transition_nth_time_ms(animation_decl, 0)
-        animation_delay_ms_v = parse_transition_nth_time_ms(animation_decl, 1)
+        animation_duration_ms_v = parse_transition_nth_time_ms(timing_list_first(animation_decl), 0)
+        animation_delay_ms_v = parse_transition_nth_time_ms(timing_list_first(animation_decl), 1)
+        animation_times_v = timing_list_times(animation_decl)
         animation_timing_function_v = parse_transition_timing(animation_decl)
         animation_iteration_count_v = parse_animation_iteration_count(animation_decl)
         animation_direction_v = parse_animation_direction(animation_decl)
@@ -2304,7 +2177,8 @@ fn _apply_decls_without_grid_inner(
             decl_tbl, "animation-duration"
         ) > animation_pos
     ):
-        animation_duration_ms_v = parse_css_time_ms(animation_duration_decl)
+        animation_times_v = timing_list_set_times(animation_times_v, 0, animation_duration_decl, animation_duration_ms_v, animation_delay_ms_v)
+        animation_duration_ms_v = timing_list_first_ms(animation_duration_decl)
     val animation_delay_decl = decl_tbl_get_last_valid_animation(
         decl_tbl, "animation-delay"
     )
@@ -2314,7 +2188,8 @@ fn _apply_decls_without_grid_inner(
             decl_tbl, "animation-delay"
         ) > animation_pos
     ):
-        animation_delay_ms_v = parse_css_time_ms(animation_delay_decl)
+        animation_times_v = timing_list_set_times(animation_times_v, 1, animation_delay_decl, animation_duration_ms_v, animation_delay_ms_v)
+        animation_delay_ms_v = timing_list_first_ms(animation_delay_decl)
     val animation_timing_decl = decl_tbl_get_last_valid_animation(
         decl_tbl, "animation-timing-function"
     )
@@ -2406,10 +2281,12 @@ fn _apply_decls_without_grid_inner(
     if fw.len() > 0 and (font_pos < 0 or fw_pos > font_pos):
         if fw.trim().lower() == "inherit":
             bold_v = st.inherit_bold
-        elif fw == "normal" or fw == "400":
-            bold_v = false
-        elif fw == "bold" or fw == "700" or fw == "600" or fw == "800":
-            bold_v = true
+            font_weight_v = st.inherit_font_weight
+        else:
+            val authored_weight = css_font_weight_number(fw.trim().lower())
+            if authored_weight > 0:
+                font_weight_v = authored_weight
+                bold_v = browser_css_weight_picks_bold(authored_weight)
     val (resolved_pad_t, resolved_pad_r, resolved_pad_b, resolved_pad_l) = _resolve_authored_padding(
         decl_tbl, padding_slot(pad_t_v, pad_t_pct_v), padding_slot(pad_r_v, pad_r_pct_v),
         padding_slot(pad_b_v, pad_b_pct_v), padding_slot(pad_l_v, pad_l_pct_v), font_size_v
@@ -2457,7 +2334,7 @@ fn _apply_decls_without_grid_inner(
     val row_gap = decl_tbl_get_p(decl_tbl, decl_present, "row-gap")
     if row_gap.len() > 0:
         val rg_exact = _decl_gap_exact_milli(row_gap, font_size_v)
-        val rgv = parse_int(row_gap)
+        val rgv = _decl_font_relative_length_px(row_gap, font_size_v)
         if rg_exact >= 0:
             row_gap_v = (rg_exact / 1000) as i32
             row_gap_milli_v = (rg_exact % 1000) as i32
@@ -2467,7 +2344,7 @@ fn _apply_decls_without_grid_inner(
     val column_gap = decl_tbl_get_p(decl_tbl, decl_present, "column-gap")
     if column_gap.len() > 0:
         val cg_exact = _decl_gap_exact_milli(column_gap, font_size_v)
-        val cgv = parse_int(column_gap)
+        val cgv = _decl_font_relative_length_px(column_gap, font_size_v)
         if cg_exact >= 0:
             column_gap_v = (cg_exact / 1000) as i32
             column_gap_milli_v = (cg_exact % 1000) as i32
@@ -2482,7 +2359,7 @@ fn _apply_decls_without_grid_inner(
             border_style_t_v = style
             border_style_r_v = style
             border_style_b_v = style
-        val bw = parse_int(border)
+        val bw = _decl_border_shorthand_width_px(border, font_size_v)
         if bw > 0:
             border_w_v = bw
             border_l_v = bw
@@ -2551,7 +2428,7 @@ fn _apply_decls_without_grid_inner(
         val style = css_border_style_token(border_left)
         if style != "":
             border_style_l_v = style
-        val blw = parse_int(border_left)
+        val blw = _decl_border_shorthand_width_px(border_left, font_size_v)
         if blw >= 0:
             border_l_v = blw
         val blc = parse_color_any(border_left)
@@ -2564,7 +2441,7 @@ fn _apply_decls_without_grid_inner(
         val style = css_border_style_token(border_top)
         if style != "":
             border_style_t_v = style
-        val btw = parse_int(border_top)
+        val btw = _decl_border_shorthand_width_px(border_top, font_size_v)
         if btw >= 0:
             border_t_v = btw
         val btc = parse_color_any(border_top)
@@ -2577,7 +2454,7 @@ fn _apply_decls_without_grid_inner(
         val style = css_border_style_token(border_right)
         if style != "":
             border_style_r_v = style
-        val brw = parse_int(border_right)
+        val brw = _decl_border_shorthand_width_px(border_right, font_size_v)
         if brw >= 0:
             border_r_v = brw
         val brc = parse_color_any(border_right)
@@ -2590,7 +2467,7 @@ fn _apply_decls_without_grid_inner(
         val style = css_border_style_token(border_bottom)
         if style != "":
             border_style_b_v = style
-        val bbw = parse_int(border_bottom)
+        val bbw = _decl_border_shorthand_width_px(border_bottom, font_size_v)
         if bbw >= 0:
             border_b_v = bbw
         val bbc = parse_color_any(border_bottom)
@@ -2604,7 +2481,7 @@ fn _apply_decls_without_grid_inner(
         if style != "":
             border_style_t_v = style
             border_style_b_v = style
-        val bbw = parse_int(border_block)
+        val bbw = _decl_border_shorthand_width_px(border_block, font_size_v)
         if bbw >= 0:
             border_t_v = bbw
             border_b_v = bbw
@@ -2620,7 +2497,7 @@ fn _apply_decls_without_grid_inner(
         val style = css_border_style_token(border_block_start)
         if style != "":
             border_style_t_v = style
-        val bbsw = parse_int(border_block_start)
+        val bbsw = _decl_border_shorthand_width_px(border_block_start, font_size_v)
         if bbsw >= 0:
             border_t_v = bbsw
         val bbsc = parse_color_any(border_block_start)
@@ -2633,7 +2510,7 @@ fn _apply_decls_without_grid_inner(
         val style = css_border_style_token(border_block_end)
         if style != "":
             border_style_b_v = style
-        val bbew = parse_int(border_block_end)
+        val bbew = _decl_border_shorthand_width_px(border_block_end, font_size_v)
         if bbew >= 0:
             border_b_v = bbew
         val bbec = parse_color_any(border_block_end)
@@ -2647,7 +2524,7 @@ fn _apply_decls_without_grid_inner(
         if style != "":
             border_style_l_v = style
             border_style_r_v = style
-        val biw = parse_int(border_inline)
+        val biw = _decl_border_shorthand_width_px(border_inline, font_size_v)
         if biw >= 0:
             border_l_v = biw
             border_r_v = biw
@@ -2663,7 +2540,7 @@ fn _apply_decls_without_grid_inner(
         val style = css_border_style_token(border_inline_start)
         if style != "":
             border_style_l_v = style
-        val bisw = parse_int(border_inline_start)
+        val bisw = _decl_border_shorthand_width_px(border_inline_start, font_size_v)
         if bisw >= 0:
             border_l_v = bisw
         val bisc = parse_color_any(border_inline_start)
@@ -2676,7 +2553,7 @@ fn _apply_decls_without_grid_inner(
         val style = css_border_style_token(border_inline_end)
         if style != "":
             border_style_r_v = style
-        val biew = parse_int(border_inline_end)
+        val biew = _decl_border_shorthand_width_px(border_inline_end, font_size_v)
         if biew >= 0:
             border_r_v = biew
         val biec = parse_color_any(border_inline_end)
@@ -2686,16 +2563,16 @@ fn _apply_decls_without_grid_inner(
             border_r_v = 0
     val border_left_width = decl_tbl_get_p(decl_tbl, decl_present, "border-left-width")
     if border_left_width.len() > 0:
-        border_l_v = parse_int(border_left_width)
+        border_l_v = _decl_font_relative_length_px(border_left_width, font_size_v)
     val border_top_width = decl_tbl_get_p(decl_tbl, decl_present, "border-top-width")
     if border_top_width.len() > 0:
-        border_t_v = parse_int(border_top_width)
+        border_t_v = _decl_font_relative_length_px(border_top_width, font_size_v)
     val border_right_width = decl_tbl_get_p(decl_tbl, decl_present, "border-right-width")
     if border_right_width.len() > 0:
-        border_r_v = parse_int(border_right_width)
+        border_r_v = _decl_font_relative_length_px(border_right_width, font_size_v)
     val border_bottom_width = decl_tbl_get_p(decl_tbl, decl_present, "border-bottom-width")
     if border_bottom_width.len() > 0:
-        border_b_v = parse_int(border_bottom_width)
+        border_b_v = _decl_font_relative_length_px(border_bottom_width, font_size_v)
     val border_left_color = decl_tbl_get_p(decl_tbl, decl_present, "border-left-color")
     if border_left_color.trim().lower() == "currentcolor":
         border_color_l_v = fg_v
@@ -2726,28 +2603,28 @@ fn _apply_decls_without_grid_inner(
             border_color_b_v = bbcv
     val border_block_width = decl_tbl_get_p(decl_tbl, decl_present, "border-block-width")
     if border_block_width.len() > 0:
-        val bbw0 = parse_nth_box_int(border_block_width, 0)
-        val bbw1 = parse_nth_box_int(border_block_width, 1)
+        val bbw0 = parse_nth_box_int(_decl_font_tokens_to_px(border_block_width, font_size_v), 0)
+        val bbw1 = parse_nth_box_int(_decl_font_tokens_to_px(border_block_width, font_size_v), 1)
         border_t_v = bbw0
         border_b_v = bbw1
     val border_block_start_width = decl_tbl_get_p(decl_tbl, decl_present, "border-block-start-width")
     if border_block_start_width.len() > 0:
-        border_t_v = parse_int(border_block_start_width)
+        border_t_v = _decl_font_relative_length_px(border_block_start_width, font_size_v)
     val border_block_end_width = decl_tbl_get_p(decl_tbl, decl_present, "border-block-end-width")
     if border_block_end_width.len() > 0:
-        border_b_v = parse_int(border_block_end_width)
+        border_b_v = _decl_font_relative_length_px(border_block_end_width, font_size_v)
     val border_inline_width = decl_tbl_get_p(decl_tbl, decl_present, "border-inline-width")
     if border_inline_width.len() > 0:
-        val biw0 = parse_nth_box_int(border_inline_width, 0)
-        val biw1 = parse_nth_box_int(border_inline_width, 1)
+        val biw0 = parse_nth_box_int(_decl_font_tokens_to_px(border_inline_width, font_size_v), 0)
+        val biw1 = parse_nth_box_int(_decl_font_tokens_to_px(border_inline_width, font_size_v), 1)
         border_l_v = biw0
         border_r_v = biw1
     val border_inline_start_width = decl_tbl_get_p(decl_tbl, decl_present, "border-inline-start-width")
     if border_inline_start_width.len() > 0:
-        border_l_v = parse_int(border_inline_start_width)
+        border_l_v = _decl_font_relative_length_px(border_inline_start_width, font_size_v)
     val border_inline_end_width = decl_tbl_get_p(decl_tbl, decl_present, "border-inline-end-width")
     if border_inline_end_width.len() > 0:
-        border_r_v = parse_int(border_inline_end_width)
+        border_r_v = _decl_font_relative_length_px(border_inline_end_width, font_size_v)
     val border_block_color = decl_tbl_get_p(decl_tbl, decl_present, "border-block-color")
     if border_block_color.len() > 0:
         val bbcv = parse_color_any(border_block_color)
@@ -2887,7 +2764,7 @@ fn _apply_decls_without_grid_inner(
         border_r_v = 0
     val outline = decl_tbl_get_p(decl_tbl, decl_present, "outline")
     if outline.len() > 0:
-        outline_w_v = outline_shorthand_paint_width_px(outline)
+        outline_w_v = outline_shorthand_paint_width_px(_decl_font_tokens_to_px(outline, font_size_v))
         val oc = parse_color_any(outline)
         if oc != 0u32 or _decl_transparent_color(outline):
             outline_color_v = oc
@@ -2896,7 +2773,7 @@ fn _apply_decls_without_grid_inner(
             outline_color_v = fg_v
     val outline_width = decl_tbl_get_p(decl_tbl, decl_present, "outline-width")
     if outline_width.len() > 0:
-        outline_w_v = parse_int(outline_width)
+        outline_w_v = _decl_font_relative_length_px(outline_width, font_size_v)
     val outline_color = decl_tbl_get_p(decl_tbl, decl_present, "outline-color")
     if outline_color.trim().lower() == "currentcolor":
         outline_color_v = fg_v
@@ -3105,7 +2982,7 @@ fn _apply_decls_without_grid_inner(
             val mb_toks = css_value_tokens(mb0)
             val mb_start_tok = if mb_toks.len() > 0: mb_toks[0] else: mb0
             val mb_end_tok = if mb_toks.len() > 1: mb_toks[1] else: mb_start_tok
-            val parsed_mb0 = _decl_vertical_margin_px(mb_start_tok, font_size_v, parse_int(mb0))
+            val parsed_mb0 = _decl_vertical_margin_px(mb_start_tok, font_size_v, css_int(mb0))
             if apply_mb_t:
                 margin_t_v = parsed_mb0
                 margin_t_milli_v = _decl_vertical_margin_milli(mb_start_tok, font_size_v)
@@ -3117,7 +2994,7 @@ fn _apply_decls_without_grid_inner(
                 margin_b_auto_v = false
                 margin_b_pos = margin_block_pos
                 if mb_toks.len() > 1:
-                    margin_b_v = _decl_vertical_margin_px(mb_end_tok, font_size_v, parse_int(mb_end_tok))
+                    margin_b_v = _decl_vertical_margin_px(mb_end_tok, font_size_v, css_int(mb_end_tok))
                     margin_b_milli_v = _decl_vertical_margin_milli(mb_end_tok, font_size_v)
     val margin_block_start = decl_tbl_get_p(decl_tbl, decl_present, "margin-block-start")
     val mbs_pos = decl_tbl_last_index_p(decl_tbl, decl_present, "margin-block-start")
@@ -3128,7 +3005,7 @@ fn _apply_decls_without_grid_inner(
             margin_t_milli_v = 0
             margin_t_auto_v = true
         else:
-            margin_t_v = _decl_vertical_margin_px(margin_block_start, font_size_v, parse_int(margin_block_start))
+            margin_t_v = _decl_vertical_margin_px(margin_block_start, font_size_v, css_int(margin_block_start))
             margin_t_milli_v = _decl_vertical_margin_milli(margin_block_start, font_size_v)
             margin_t_auto_v = false
     val margin_block_end = decl_tbl_get_p(decl_tbl, decl_present, "margin-block-end")
@@ -3140,7 +3017,7 @@ fn _apply_decls_without_grid_inner(
             margin_b_milli_v = 0
             margin_b_auto_v = true
         else:
-            margin_b_v = _decl_vertical_margin_px(margin_block_end, font_size_v, parse_int(margin_block_end))
+            margin_b_v = _decl_vertical_margin_px(margin_block_end, font_size_v, css_int(margin_block_end))
             margin_b_milli_v = _decl_vertical_margin_milli(margin_block_end, font_size_v)
             margin_b_auto_v = false
     val mt = decl_tbl_get_p(decl_tbl, decl_present, "margin-top")
@@ -3238,10 +3115,13 @@ fn _apply_decls_without_grid_inner(
     if line_height_em_milli_v > 0:
         val own_font_line_height = ((font_milli_of(font_size_v, font_size_milli_v).to_i64() * line_height_em_milli_v.to_i64() + 500000) / 1000000) as i32
         line_height_v = if own_font_line_height > 0: own_font_line_height else: 1
-    val applied = Style(bg: bg_v, transform_raw: transform_raw_v, translate_raw: translate_raw_v, scale_raw: scale_raw_v, rotate_raw: rotate_raw_v, border_style_t: border_style_t_v, border_style_b: border_style_b_v, background_gradient_from: background_gradient_from_v, background_gradient_to: background_gradient_to_v, background_gradient_stop_colors: background_gradient_stop_colors_v, background_gradient_stop_positions: background_gradient_stop_positions_v, background_gradient_angle_deg: background_gradient_angle_deg_v, background_gradient_is_radial: background_gradient_is_radial_v, background_repeat: background_repeat_v, background_size_w_px: background_size_w_px_v, background_size_h_px: background_size_h_px_v, background_position_x_px: background_position_x_px_v, background_position_y_px: background_position_y_px_v, background_clip: background_clip_v, background_origin: background_origin_v, background_attachment: background_attachment_v, background_image_uri: background_image_uri_v, fg: fg_v, font_size: font_size_v, font_size_milli: font_size_milli_v, inherit_font_size_milli: st.inherit_font_size_milli, font_family: font_family_v, resolved_font_identity: "", resolved_font_advances: [], resolved_font_width: 0, resolved_font_line_height: 0, line_height_px: line_height_v, line_height_em_milli: line_height_em_milli_v, width_px: width_v, height_px: height_v, border_box: border_box_v, min_width_px: min_width_v, max_width_px: max_width_v, min_height_px: min_height_v, max_height_px: max_height_v, min_height_vh: min_height_vh_v, flex_fill: flex_fill_v, flex_grow: flex_grow_v, flex_shrink: flex_shrink_v, flex_basis_px: flex_basis_px_v, flex_basis_zero: flex_basis_zero_v, flex_basis_permille: flex_basis_permille_v, min_width_set: min_width_set_v, width_zero: width_zero_v and width_v == 0, width_milli: (if width_v <= 0: 0 elif width_v == width_parsed_v: width_milli_v else: -1), height_milli: (if height_v < 0: -1 elif height_v == 0: height_milli_v elif height_v == height_parsed_v: height_milli_v else: -1), order: order_v, flex_wrap: flex_wrap_v, justify_content: justify_content_v, align_items: align_items_v, align_self: align_self_v, align_content: align_content_v, justify_items: justify_items_v, justify_self: justify_self_v, pad_l: pad_l_v, pad_t: pad_t_v, pad_r: pad_r_v, pad_b: pad_b_v, pad_l_pct: pad_l_pct_v, pad_l_milli: pad_l_milli_v, pad_t_milli: pad_t_milli_v, pad_r_milli: pad_r_milli_v, pad_b_milli: pad_b_milli_v, pad_t_pct: pad_t_pct_v, pad_r_pct: pad_r_pct_v, pad_b_pct: pad_b_pct_v, border_w: border_w_v, border_color: border_color_v, border_l: border_l_v, border_t: border_t_v, border_r: border_r_v, border_b: border_b_v, border_color_l: border_color_l_v, border_color_t: border_color_t_v, border_color_r: border_color_r_v, border_color_b: border_color_b_v, border_style_l: border_style_l_v, border_style_r: border_style_r_v, outline_w: outline_w_v, outline_color: outline_color_v, outline_offset_px: outline_offset_px_v, outline_offset_milli: outline_offset_milli_v, box_shadow_x_px: box_shadow_x_px_v, box_shadow_y_px: box_shadow_y_px_v, box_shadow_color: box_shadow_color_v, box_shadow_blur_px: box_shadow_blur_px_v, box_shadow_alpha: box_shadow_alpha_v, box_shadow_raw: box_shadow_raw_v, bg_layers_raw: bg_layers_raw_v, backdrop_filter_raw: backdrop_filter_raw_v, border_radius_px: border_radius_px_v, border_radius_tl_px: border_radius_tl_px_v, border_radius_tr_px: border_radius_tr_px_v, border_radius_br_px: border_radius_br_px_v, border_radius_bl_px: border_radius_bl_px_v, gap_px: gap_v, row_gap_px: row_gap_v, column_gap_px: column_gap_v, column_gap_milli: column_gap_milli_v, row_gap_milli: row_gap_milli_v, margin_l: margin_l_v, margin_t: margin_t_v, margin_r: margin_r_v, margin_b: margin_b_v, margin_t_milli: (if margin_t_pos >= 0: margin_t_milli_v elif margin_t_v == st.margin_t: st.margin_t_milli else: 0), margin_b_milli: (if margin_b_pos >= 0: margin_b_milli_v elif margin_b_v == st.margin_b: st.margin_b_milli else: 0), margin_l_auto: margin_l_auto_v, margin_r_auto: margin_r_auto_v, margin_l_pct: margin_l_pct_v, margin_r_pct: margin_r_pct_v, margin_l_milli: margin_l_milli_v, margin_r_milli: margin_r_milli_v, margin_t_auto: margin_t_auto_v, margin_b_auto: margin_b_auto_v, display: display_v, overflow_hidden: overflow_hidden_v, overflow_auto_y: overflow_auto_y_v, overflow_scroll_y: overflow_scroll_y_v, scrollbar_thumb_color: scrollbar_thumb_color_v, scrollbar_track_color: scrollbar_track_color_v, text_overflow_ellipsis: text_overflow_ellipsis_v, visibility_hidden: visibility_hidden_v, content_visibility_hidden: content_visibility_hidden_v, contain_size: contain_size_v, contain_layout: contain_layout_v, contain_intrinsic_w_px: contain_intrinsic_w_v, contain_intrinsic_h_px: contain_intrinsic_h_v, will_change: will_change_v, color_adjust: color_adjust_v, forced_color_adjust: forced_color_adjust_v, print_color_adjust: print_color_adjust_v, orphans: orphans_v, widows: widows_v, position_relative: position_relative_v, position_absolute: position_absolute_v, position_sticky: position_sticky_v, position_fixed: position_fixed_v, left_px: left_px_v, top_px: top_px_v, right_px: right_px_v, bottom_px: bottom_px_v, left_milli: left_milli_v, top_milli: top_milli_v, right_milli: right_milli_v, bottom_milli: bottom_milli_v, z_index: z_index_v, opacity_pct: opacity_pct_v, flex_direction: flex_direction_v, text_align: text_align_v, text_align_set: text_align_set_v, inherit_font_family: st.inherit_font_family, inherit_font_size: st.inherit_font_size, inherit_bold: st.inherit_bold, inherit_italic: st.inherit_italic, inherit_line_height_px: st.inherit_line_height_px, text_align_last: text_align_last_v, text_justify: text_justify_v, text_transform: text_transform_v, text_indent_px: text_indent_px_v, text_indent_milli: text_indent_milli_v, text_indent_pct_x1000: text_indent_pct_x1000_v, letter_spacing_px: letter_spacing_px_v, word_spacing_px: word_spacing_px_v, letter_spacing_milli: letter_spacing_milli_v, word_spacing_milli: word_spacing_milli_v, font_size_adjust: font_size_adjust_v, font_palette: font_palette_v, font_feature_settings: font_feature_settings_v, font_language_override: font_language_override_v, font_variation_settings: font_variation_settings_v, font_variant: font_variant_v, font_variant_alternates: font_variant_alternates_v, font_variant_caps: font_variant_caps_v, font_variant_east_asian: font_variant_east_asian_v, font_variant_emoji: font_variant_emoji_v, font_variant_ligatures: font_variant_ligatures_v, font_variant_numeric: font_variant_numeric_v, font_variant_position: font_variant_position_v, font_style_italic: font_style_italic_v, font_kerning: font_kerning_v, font_optical_sizing: font_optical_sizing_v, font_stretch: font_stretch_v, font_width: font_width_v, font_synthesis: font_synthesis_v, font_synthesis_small_caps: font_synthesis_small_caps_v, font_synthesis_position: font_synthesis_position_v, font_synthesis_style: font_synthesis_style_v, font_synthesis_weight: font_synthesis_weight_v, direction_rtl: direction_rtl_v, writing_mode: writing_mode_v, text_orientation: text_orientation_v, text_combine_upright: text_combine_upright_v, text_shadow_x_px: text_shadow_x_px_v, text_shadow_y_px: text_shadow_y_px_v, text_shadow_color: text_shadow_color_v, text_shadow_raw: text_shadow_raw_v, text_decoration_color: text_decoration_color_v, text_decoration_underline: text_decoration_underline_v, text_decoration_overline: text_decoration_overline_v, text_decoration_line_through: text_decoration_line_through_v, text_decoration_style: text_decoration_style_v, text_decoration_thickness_px: text_decoration_thickness_px_v, text_underline_offset_px: text_underline_offset_px_v, text_underline_position: text_underline_position_v, white_space_nowrap: white_space_nowrap_v, white_space_pre: white_space_pre_v, overflow_wrap: overflow_wrap_v, line_break: line_break_v, hyphens: hyphens_v, word_break: word_break_v, cursor: cursor_v, resize: resize_v, table_layout: table_layout_v, border_collapse: border_collapse_v, border_spacing_x_px: border_spacing_x_px_v, border_spacing_y_px: border_spacing_y_px_v, caption_side: caption_side_v, vertical_align: vertical_align_v, caret_color: caret_color_v, accent_color: accent_color_v, tab_size: tab_size_v, unicode_bidi: unicode_bidi_v, transition_property: transition_property_v, transition_duration_ms: transition_duration_ms_v, transition_delay_ms: transition_delay_ms_v, transition_timing_function: transition_timing_function_v, animation_name: animation_name_v, animation_duration_ms: animation_duration_ms_v, animation_delay_ms: animation_delay_ms_v, animation_timing_function: animation_timing_function_v, animation_iteration_count: animation_iteration_count_v, animation_direction: animation_direction_v, animation_fill_mode: animation_fill_mode_v, animation_play_state: animation_play_state_v, transform_origin: transform_origin_v, transform_box: transform_box_v, transform_style: transform_style_v, image_rendering: image_rendering_v, object_fit: object_fit_v, object_position: object_position_v, bold: bold_v, float_mode: float_mode_v, clear_mode: clear_mode_v, list_style_none: list_style_none_v, grid_template_columns: st.grid_template_columns, grid_template_rows: st.grid_template_rows, grid_column: st.grid_column, grid_row: st.grid_row, grid_template_areas: st.grid_template_areas, grid_area: st.grid_area, grid_auto_flow_column: st.grid_auto_flow_column, grid_auto_rows: st.grid_auto_rows, grid_auto_columns: st.grid_auto_columns)
+    val applied = Style(bg: bg_v, transform_raw: transform_raw_v, translate_raw: translate_raw_v, scale_raw: scale_raw_v, rotate_raw: rotate_raw_v, border_style_t: border_style_t_v, border_style_b: border_style_b_v, background_gradient_from: background_gradient_from_v, background_gradient_to: background_gradient_to_v, background_gradient_stop_colors: background_gradient_stop_colors_v, background_gradient_stop_positions: background_gradient_stop_positions_v, background_gradient_angle_deg: background_gradient_angle_deg_v, background_gradient_is_radial: background_gradient_is_radial_v, background_repeat: background_repeat_v, background_size_w_px: background_size_w_px_v, background_size_h_px: background_size_h_px_v, background_position_x_px: background_position_x_px_v, background_position_y_px: background_position_y_px_v, background_clip: background_clip_v, background_origin: background_origin_v, background_attachment: background_attachment_v, background_image_uri: background_image_uri_v, fg: fg_v, font_size: font_size_v, font_size_milli: font_size_milli_v, inherit_font_size_milli: st.inherit_font_size_milli, font_family: font_family_v, resolved_font_identity: "", resolved_font_advances: [], resolved_font_width: 0, resolved_font_line_height: 0, line_height_px: line_height_v, line_height_em_milli: line_height_em_milli_v, width_px: width_v, height_px: height_v, border_box: border_box_v, min_width_px: min_width_v, max_width_px: max_width_v, min_height_px: min_height_v, max_height_px: max_height_v, min_height_vh: min_height_vh_v, flex_fill: flex_fill_v, flex_grow: flex_grow_v, flex_shrink: flex_shrink_v, flex_basis_px: flex_basis_px_v, flex_basis_zero: flex_basis_zero_v, flex_basis_permille: flex_basis_permille_v, min_width_set: min_width_set_v, width_zero: width_zero_v and width_v == 0, width_milli: (if width_v < 0: 0 elif width_v == 0 and width_milli_v <= 0: 0 elif width_v == width_parsed_v: width_milli_v else: -1), height_milli: (if height_v < 0: -1 elif height_v == 0 and height_milli_v <= 0: 0 elif height_v == height_parsed_v: height_milli_v else: -1), order: order_v, flex_wrap: flex_wrap_v, justify_content: justify_content_v, align_items: align_items_v, align_self: align_self_v, align_content: align_content_v, justify_items: justify_items_v, justify_self: justify_self_v, pad_l: pad_l_v, pad_t: pad_t_v, pad_r: pad_r_v, pad_b: pad_b_v, pad_l_pct: pad_l_pct_v, pad_l_milli: pad_l_milli_v, pad_t_milli: pad_t_milli_v, pad_r_milli: pad_r_milli_v, pad_b_milli: pad_b_milli_v, pad_t_pct: pad_t_pct_v, pad_r_pct: pad_r_pct_v, pad_b_pct: pad_b_pct_v, border_w: border_w_v, border_color: border_color_v, border_l: border_l_v, border_t: border_t_v, border_r: border_r_v, border_b: border_b_v, border_color_l: border_color_l_v, border_color_t: border_color_t_v, border_color_r: border_color_r_v, border_color_b: border_color_b_v, border_style_l: border_style_l_v, border_style_r: border_style_r_v, outline_w: outline_w_v, outline_color: outline_color_v, outline_offset_px: outline_offset_px_v, outline_offset_milli: outline_offset_milli_v, box_shadow_x_px: box_shadow_x_px_v, box_shadow_y_px: box_shadow_y_px_v, box_shadow_color: box_shadow_color_v, box_shadow_blur_px: box_shadow_blur_px_v, box_shadow_alpha: box_shadow_alpha_v, box_shadow_raw: box_shadow_raw_v, bg_layers_raw: bg_layers_raw_v, backdrop_filter_raw: backdrop_filter_raw_v, border_radius_px: border_radius_px_v, border_radius_tl_px: border_radius_tl_px_v, border_radius_tr_px: border_radius_tr_px_v, border_radius_br_px: border_radius_br_px_v, border_radius_bl_px: border_radius_bl_px_v, gap_px: gap_v, row_gap_px: row_gap_v, column_gap_px: column_gap_v, column_gap_milli: column_gap_milli_v, row_gap_milli: row_gap_milli_v, margin_l: margin_l_v, margin_t: margin_t_v, margin_r: margin_r_v, margin_b: margin_b_v, margin_t_milli: (if margin_t_pos >= 0: margin_t_milli_v elif margin_t_v == st.margin_t: st.margin_t_milli else: 0), margin_b_milli: (if margin_b_pos >= 0: margin_b_milli_v elif margin_b_v == st.margin_b: st.margin_b_milli else: 0), margin_l_auto: margin_l_auto_v, margin_r_auto: margin_r_auto_v, margin_l_pct: margin_l_pct_v, margin_r_pct: margin_r_pct_v, margin_l_milli: margin_l_milli_v, margin_r_milli: margin_r_milli_v, margin_t_auto: margin_t_auto_v, margin_b_auto: margin_b_auto_v, display: display_v, overflow_hidden: overflow_hidden_v, overflow_auto_y: overflow_auto_y_v, overflow_scroll_y: overflow_scroll_y_v, scrollbar_thumb_color: scrollbar_thumb_color_v, scrollbar_track_color: scrollbar_track_color_v, text_overflow_ellipsis: text_overflow_ellipsis_v, visibility_hidden: visibility_hidden_v, content_visibility_hidden: content_visibility_hidden_v, contain_size: contain_size_v, contain_layout: contain_layout_v, contain_intrinsic_w_px: contain_intrinsic_w_v, contain_intrinsic_h_px: contain_intrinsic_h_v, will_change: will_change_v, color_adjust: color_adjust_v, forced_color_adjust: forced_color_adjust_v, print_color_adjust: print_color_adjust_v, orphans: orphans_v, widows: widows_v, position_relative: position_relative_v, position_absolute: position_absolute_v, position_sticky: position_sticky_v, position_fixed: position_fixed_v, left_px: left_px_v, top_px: top_px_v, right_px: right_px_v, bottom_px: bottom_px_v, left_milli: left_milli_v, top_milli: top_milli_v, right_milli: right_milli_v, bottom_milli: bottom_milli_v, z_index: z_index_v, opacity_pct: opacity_pct_v, flex_direction: flex_direction_v, text_align: text_align_v, text_align_set: text_align_set_v, inherit_font_family: st.inherit_font_family, inherit_font_size: st.inherit_font_size, inherit_bold: st.inherit_bold, inherit_italic: st.inherit_italic, inherit_line_height_px: st.inherit_line_height_px, text_align_last: text_align_last_v, text_justify: text_justify_v, text_transform: text_transform_v, text_indent_px: text_indent_px_v, text_indent_milli: text_indent_milli_v, text_indent_pct_x1000: text_indent_pct_x1000_v, letter_spacing_px: letter_spacing_px_v, word_spacing_px: word_spacing_px_v, letter_spacing_milli: letter_spacing_milli_v, word_spacing_milli: word_spacing_milli_v, font_size_adjust: font_size_adjust_v, font_palette: font_palette_v, font_feature_settings: font_feature_settings_v, font_language_override: font_language_override_v, font_variation_settings: font_variation_settings_v, font_variant: font_variant_v, font_variant_alternates: font_variant_alternates_v, font_variant_caps: font_variant_caps_v, font_variant_east_asian: font_variant_east_asian_v, font_variant_emoji: font_variant_emoji_v, font_variant_ligatures: font_variant_ligatures_v, font_variant_numeric: font_variant_numeric_v, font_variant_position: font_variant_position_v, font_style_italic: font_style_italic_v, font_kerning: font_kerning_v, font_optical_sizing: font_optical_sizing_v, font_stretch: font_stretch_v, font_width: font_width_v, font_synthesis: font_synthesis_v, font_synthesis_small_caps: font_synthesis_small_caps_v, font_synthesis_position: font_synthesis_position_v, font_synthesis_style: font_synthesis_style_v, font_synthesis_weight: font_synthesis_weight_v, direction_rtl: direction_rtl_v, writing_mode: writing_mode_v, text_orientation: text_orientation_v, text_combine_upright: text_combine_upright_v, text_shadow_x_px: text_shadow_x_px_v, text_shadow_y_px: text_shadow_y_px_v, text_shadow_color: text_shadow_color_v, text_shadow_raw: text_shadow_raw_v, text_decoration_color: text_decoration_color_v, text_decoration_underline: text_decoration_underline_v, text_decoration_overline: text_decoration_overline_v, text_decoration_line_through: text_decoration_line_through_v, text_decoration_style: text_decoration_style_v, text_decoration_thickness_px: text_decoration_thickness_px_v, text_underline_offset_px: text_underline_offset_px_v, text_underline_position: text_underline_position_v, white_space_nowrap: white_space_nowrap_v, white_space_pre: white_space_pre_v, overflow_wrap: overflow_wrap_v, line_break: line_break_v, hyphens: hyphens_v, word_break: word_break_v, cursor: cursor_v, resize: resize_v, table_layout: table_layout_v, border_collapse: border_collapse_v, border_spacing_x_px: border_spacing_x_px_v, border_spacing_y_px: border_spacing_y_px_v, caption_side: caption_side_v, vertical_align: vertical_align_v, caret_color: caret_color_v, accent_color: accent_color_v, tab_size: tab_size_v, unicode_bidi: unicode_bidi_v, transition_property: transition_property_v, transition_duration_ms: transition_duration_ms_v, transition_delay_ms: transition_delay_ms_v, transition_timing_function: transition_timing_function_v, animation_name: animation_name_v, animation_duration_ms: animation_duration_ms_v, animation_delay_ms: animation_delay_ms_v, animation_timing_function: animation_timing_function_v, animation_iteration_count: animation_iteration_count_v, animation_direction: animation_direction_v, animation_fill_mode: animation_fill_mode_v, animation_play_state: animation_play_state_v, transition_times: transition_times_v, animation_times: animation_times_v, transform_origin: transform_origin_v, transform_box: transform_box_v, transform_style: transform_style_v, image_rendering: image_rendering_v, object_fit: object_fit_v, object_position: object_position_v, bold: bold_v, float_mode: float_mode_v, clear_mode: clear_mode_v, list_style_none: list_style_none_v, grid_template_columns: st.grid_template_columns, grid_template_rows: st.grid_template_rows, grid_column: st.grid_column, grid_row: st.grid_row, grid_template_areas: st.grid_template_areas, grid_area: st.grid_area, grid_auto_flow_column: st.grid_auto_flow_column, grid_auto_rows: st.grid_auto_rows, grid_auto_columns: st.grid_auto_columns)
     # Outside the constructor so the field list above stays untouched.
     applied.font_size_authored = font_size_authored_v
+    applied.color_scheme_dark = color_scheme_dark_v
     applied.inherit_font_size_authored = st.inherit_font_size_authored
+    applied.font_weight = font_weight_v
+    applied.inherit_font_weight = st.inherit_font_weight
     # `-webkit-text-fill-color` is inherited; `currentcolor` / `initial`
     # return the text to `color`.
     applied.text_fill_color_set = st.text_fill_color_set
@@ -3262,33 +3142,15 @@ fn _apply_decls_without_grid_inner(
     applied.top_pct = top_pct_v
     applied.right_pct = right_pct_v
     applied.bottom_pct = bottom_pct_v
-    applied.transform_fold_dx_px = fold_dx_px_v
-    applied.transform_fold_dx_milli = fold_dx_milli_v
-    applied.transform_fold_dy_px = fold_dy_px_v
-    applied.transform_fold_dy_milli = fold_dy_milli_v
     applied.transform_fold_promoted = fold_promoted_v
-    applied.transform_fold_tx_milli = transform_tx_v
-    applied.transform_fold_ty_milli = transform_ty_v
-    applied.translate_fold_tx_milli = translate_tx_v
-    applied.translate_fold_ty_milli = translate_ty_v
     applied.contain_paint = contain_paint_v
     applied.filter_raw = filter_raw_v
+    g_decl_font_px = 0
+    g_decl_font_milli = 0
     applied.backface_visibility = backface_visibility_v
     applied.perspective_raw = perspective_raw_v
     applied.overflow_x_raw = overflow_x_raw_v
     applied.overflow_y_raw = overflow_y_raw_v
-    applied.size_fold_on = size_fold_on_v
-    applied.size_fold_w = size_fold_w_v
-    applied.size_fold_h = size_fold_h_v
-    applied.size_fold_h_milli = size_fold_h_milli_v
-    applied.size_fold_tscale = (tscale_x_v + 5) / 10
-    applied.size_fold_tscale_y = (tscale_y_v + 5) / 10
-    applied.size_fold_trot = trot_deg_v != 0
-    applied.size_fold_trot_deg = trot_deg_v
-    applied.size_fold_pscale = (pscale_x_v + 5) / 10
-    applied.size_fold_pscale_y = (pscale_y_v + 5) / 10
-    applied.size_fold_prot = prot_deg_v != 0
-    applied.size_fold_prot_deg = prot_deg_v
     applied
 
 # min-width / max-width in font-relative units (gap C, 2026-10-05). These
@@ -3301,26 +3163,170 @@ fn _apply_decls_without_grid_inner(
 # `50%`, resolved at layout time), anything else as a px length.
 fn _decl_percent_sentinel_or_length_px(raw: text, font_px: i32) -> i32:
     if raw.trim().ends_with("%"):
-        val p = parse_int(raw)
+        val p = css_int(raw)
         return if p > 0: 0 - p else: 0
+    if raw.index_of("%") >= 0:
+        return _decl_percent_function_slot(raw, font_px)
     _decl_font_relative_length_px(raw, font_px)
 
-fn _decl_percent_sentinel_or_px(raw: text) -> i32:
-    if raw.trim().ends_with("%"):
-        val p = parse_int(raw)
-        return if p > 0: 0 - p else: 0
-    parse_int(raw)
+# A math function with a percentage in the one size slot (px, or a percent
+# sentinel). `min(100%, 20em)` as a max-width and `max(50%, 200px)` as a
+# min-width keep their length; `calc(100% - 20px)` keeps its percentage.
+# ponytail: the slot cannot hold both parts, so the other one is lost.
+# Upgrade: a px offset beside every percent sentinel, added in layout.
+fn _decl_percent_function_slot(raw: text, font_px: i32) -> i32:
+    val folded = _css_math_args_to_px(raw, font_px)
+    val upper = css_math_implied_max_px(folded)
+    if upper > 0:
+        return upper
+    val lower_px = css_math_implied_min_px(folded)
+    if lower_px > 0:
+        return lower_px
+    val parts = css_length_percentage_milli(raw, font_px)
+    if parts.len() == 2 and parts[1] > 0:
+        return 0 - ((parts[1] / 1000) as i32)
+    0
 
+# A `min()` / `max()` / `clamp()` whose length arguments are written in px
+# (`min(20em, 100%)` -> `min(320px, 100%)`), as `css_math_primary` and the
+# implied clamps read them; a length-only function is folded to its px. Any
+# other value is returned unchanged.
+fn _css_math_args_to_px(raw: text, font_px: i32) -> text:
+    if css_math_fn_name(raw) == "":
+        return raw
+    val whole = css_length_milli(raw, font_px, false)
+    if whole != CSS_LENGTH_NONE:
+        return _css_milli_px_text(whole)
+    var out = ""
+    for arg in css_math_args(raw):  # cpu-lane-loop-ok: at most a handful of arguments
+        val v = css_length_milli(arg, font_px, false)
+        val item = if v == CSS_LENGTH_NONE: arg else: _css_milli_px_text(v)
+        out = if out == "": item else: out + ", " + item
+    css_math_fn_name(raw) + "(" + out + ")"
+
+fn _css_milli_px_text(milli: i64) -> text:
+    val magnitude = if milli < 0: 0 - milli else: milli
+    val rest = magnitude % 1000
+    val sign = if milli < 0: "-" else: ""
+    if rest == 0:
+        return sign + (magnitude / 1000).to_string() + "px"
+    sign + (magnitude / 1000).to_string() + "." + (1000 + rest).to_string().substring(1, 4) + "px"
+
+# The whole px of one length token, its sign dropped (the callers whose
+# property is signed read the sign themselves); 0 for a keyword and for a
+# length this cascade cannot size. Outside a cascade pass there is no
+# viewport, and a viewport length keeps its bare number there.
 fn _decl_font_relative_length_px(raw: text, font_px: i32) -> i32:
-    val v = css_math_primary(raw).trim().lower()
-    val exact = css_length_milli(v, font_px, false)
+    val exact = css_length_milli(raw, font_px, true)
     if exact != CSS_LENGTH_NONE:
-        return (exact / 1000) as i32
-    if v.ends_with("rem"):
-        return (css_cascade_root_font_px() * parse_decimal_x10(v)) / 10
-    if v.ends_with("em"):
-        return (font_px * parse_decimal_x10(v)) / 10
-    parse_int(raw)
+        val magnitude = if exact < 0: 0 - exact else: exact
+        return (_css_layout_unit_floor_milli(magnitude) / 1000) as i32
+    if css_cascade_viewport_w() > 0: 0 else: css_int(raw)
+
+# `raw` with each font-relative length token written in px (`0.1em solid red`
+# -> `1.6px solid red`), for the readers that take whole px tokens.
+fn _decl_font_tokens_to_px(raw: text, font_px: i32) -> text:
+    val lower = raw.lower()
+    if lower.index_of("em") < 0 and lower.index_of("ex") < 0 and lower.index_of("ch") < 0 and lower.index_of("calc(") < 0:
+        return raw
+    var out = ""
+    for tok in css_value_tokens(raw):  # cpu-lane-loop-ok: the tokens of ONE declaration value
+        val v = css_length_milli(tok, font_px, false)
+        val item: text = if v == CSS_LENGTH_NONE: tok else: _css_milli_px_text(v)
+        out = if out == "": item else: out + " " + item
+    out
+
+# The width in a border shorthand (`0.25em solid red`); 0 when it has none
+# (the longhands of the declaration table then say `medium`).
+fn _decl_border_shorthand_width_px(raw: text, font_px: i32) -> i32:
+    for tok in css_value_tokens(raw):  # cpu-lane-loop-ok: the tokens of ONE border shorthand
+        val first = tok.substring(0, 1)
+        if first == "." or dec_val(first) < 10 or _css_is_math_function(tok):
+            return _decl_font_relative_length_px(tok, font_px)
+    0
+
+# The declaration table with every viewport / absolute length in px, and a
+# length-only `min()` / `max()` / `clamp()` (or a calc() that held such a
+# unit) folded to one px length, so that every property reader sees a px
+# token. `min-height: 100vh` keeps its text: layout has a viewport-height
+# slot for it. The memoized table is never written.
+fn _decl_table_units_to_px(table: [text]) -> [text]:
+    val viewport_w = css_cascade_viewport_w()
+    if viewport_w <= 0:
+        return table
+    var out: [text] = []
+    var changed = false
+    var i = 0
+    val n = table.len() as i32
+    while i + 1 < n:  # cpu-lane-loop-ok: one pass over ONE rule's declaration table
+        val prop = table[i]
+        val value = table[i + 1]
+        val next = if prop.starts_with("--") or prop == "content" or prop == "font-family" or _decl_viewport_min_height(prop, value): value else: _css_value_units_to_px(value, viewport_w, css_cascade_viewport_h())
+        if next != value and not changed:
+            changed = true
+            var k = 0
+            while k < i:  # cpu-lane-loop-ok: copies the unchanged head of the table once
+                out.push(table[k])
+                k = k + 1
+        if changed:
+            out.push(prop)
+            out.push(next)
+        i = i + 2
+    if changed: out else: table
+
+fn _decl_viewport_min_height(prop: text, value: text) -> bool:
+    (prop == "min-height" or prop == "min-block-size" or prop == "min-inline-size") and value.trim().lower() == "100vh"
+
+fn _css_value_units_to_px(value: text, viewport_w: i32, viewport_h: i32) -> text:
+    val sized = css_fixed_units_to_px(value, viewport_w, viewport_h)
+    val open = sized.index_of("(")
+    if open < 0:
+        return sized
+    val comparison = sized.index_of("min(") >= 0 or sized.index_of("max(") >= 0 or sized.index_of("clamp(") >= 0
+    if sized == value and not comparison:
+        return sized
+    var out = ""
+    var copied: i64 = 0
+    var i: i64 = 0
+    val n = sized.byte_len()
+    while i < n:  # cpu-lane-loop-ok: one pass over ONE declaration value
+        val ch = _css_ch(sized, i).lower()
+        if ch == "c" or ch == "m":
+            val head = sized.substring(i, if i + 6 < n: i + 6 else: n).lower()
+            val own_word = i == 0 or not _css_is_ident_char(_css_ch(sized, i - 1).lower())
+            if own_word and _css_is_math_function(head):
+                val close = _css_paren_close(sized, sized.substring(i, n).index_of("(") + i)
+                if close > 0:
+                    val folded = _css_fold_fixed_function(sized.substring(i, close))
+                    if folded != "":
+                        out = out + sized.substring(copied, i) + folded
+                        copied = close
+                    i = close
+                else:
+                    i = n
+            else:
+                i = i + 1
+        else:
+            i = i + 1
+    if copied == 0:
+        return sized
+    out + sized.substring(copied, n)
+
+# A math function of px lengths only as one px token; "" when it needs the
+# font, a percentage or a later substitution, or is a number. A negative
+# result stays a calc(): a property without negative lengths clamps that to 0
+# instead of dropping it (CSS Values 4 10.12).
+fn _css_fold_fixed_function(raw: text) -> text:
+    val t = raw.lower()
+    for unit in ["%", "em", "ex", "ch", "ic", "lh", "cap", "var(", "env("]:  # cpu-lane-loop-ok: a fixed list of nine names
+        if t.index_of(unit) >= 0:
+            return ""
+    val v = css_calc_length_milli(t, 16)
+    if v[0] != CSS_CALC_OK:
+        return ""
+    if v[1] < 0:
+        return "calc(" + _css_milli_px_text(v[1]) + ")"
+    _css_milli_px_text(v[1])
 
 # ---------------------------------------------------------------------------
 # Shared CSS length core. Margins, padding and width all read their number
@@ -3343,18 +3349,6 @@ fn _css_ch(s: text, i: i64) -> text:
 
 fn _css_is_digit_at(s: text, i: i64) -> bool:
     i < s.byte_len() and dec_val(_css_ch(s, i)) < 10
-
-# The CSS length units Chrome 159 parses (Values 4 + container units),
-# lower-cased. A margin with any other letter run is dropped (`5pxx`, `5x`).
-val CSS_LENGTH_UNITS: [text] = [
-    "px", "in", "cm", "mm", "q", "pt", "pc",
-    "em", "rem", "ex", "rex", "ch", "rch", "cap", "rcap", "ic", "ric", "lh", "rlh",
-    "vw", "vh", "vi", "vb", "vmin", "vmax",
-    "svw", "svh", "svi", "svb", "svmin", "svmax",
-    "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax",
-    "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
-    "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax"
-]
 
 # Largest length magnitude in milli-px. Chrome's LayoutUnit tops out at
 # 33554431.98 px (Chrome 159: `width:1e10px` is 33554428 wide), so a longer
@@ -3472,6 +3466,20 @@ fn _css_number_scaled_at(s: text, start: i64, frac: i64) -> [i64]:
 fn _css_number_milli_at(s: text, start: i64) -> [i64]:
     _css_number_scaled_at(s, start, 3)
 
+# Twice the px of one `ex` / `ch` (half an em, the CSS Values 4 6.1.1 fallback
+# for a font whose glyph metrics are not read) or `ic` (one em); 0 for any
+# other unit.
+fn _css_font_unit_half_em(unit: text, font_px: i32) -> i64:
+    if unit == "ex" or unit == "ch":
+        return font_px as i64
+    if unit == "ic":
+        return (font_px as i64) * 2
+    if unit == "rex" or unit == "rch":
+        return css_cascade_root_font_px() as i64
+    if unit == "ric":
+        return (css_cascade_root_font_px() as i64) * 2
+    0
+
 fn _css_viewport_unit_px_x100(unit: text) -> i64:
     val vw_decl = css_cascade_viewport_w()
     val vw = if vw_decl > 0: vw_decl else: fv_cascade_viewport_w()
@@ -3488,13 +3496,20 @@ fn _css_viewport_unit_px_x100(unit: text) -> i64:
 
 # `v` milli of `unit` as milli-px, or CSS_LENGTH_NONE. A unitless number reads
 # as px only with `allow_bare` (the legacy margin/width quirk); 0 always does.
+var g_decl_font_px: i32 = 0
+var g_decl_font_milli: i64 = 0
+
 fn _css_unit_milli_px(v: i64, unit: text, font_px: i32, allow_bare: bool) -> i64:
     if unit == "px":
         return v
     if unit == "em":
-        return v * font_px.to_i64()
+        val fm = if g_decl_font_milli > 0 and g_decl_font_px == font_px: g_decl_font_milli else: font_px.to_i64() * 1000
+        return (v * fm + (if v < 0: -500 else: 500)) / 1000
     if unit == "rem":
-        return v * css_cascade_root_font_px().to_i64()
+        return v * (css_cascade_root_font_px() as i64)
+    val half_em = _css_font_unit_half_em(unit, font_px)
+    if half_em > 0:
+        return v * half_em / 2
     val vp_basis = _css_viewport_unit_px_x100(unit)
     if vp_basis > 0:
         return (v * vp_basis) / 100
@@ -3570,7 +3585,10 @@ fn _css_calc_operand(s: text, start: i64, font_px: i32, depth: i64) -> [i64]:
         while j < n and (_css_is_ident_char(_css_ch(s, j)) or (j > i and _css_is_digit_at(s, j))):  # cpu-lane-loop-ok: ONE name (`atan2`) inside a calc()
             j = j + 1
         if j > i and j < n and _css_ch(s, j) == "(":
-            # `min(`, `var(`, `atan2(`: valid, sized only after substitution.
+            val fn_name = s.substring(i, j)
+            if fn_name == "min" or fn_name == "max" or fn_name == "clamp":
+                return _css_calc_comparison(s, fn_name, j + 1, font_px, depth + 1)
+            # `sin(`, `var(`, `atan2(`: valid, sized only after substitution.
             val close = _css_paren_close(s, j)
             if close < 0:
                 return [CSS_CALC_INVALID, 0, 0, j]
@@ -3592,6 +3610,8 @@ fn _css_calc_operand(s: text, start: i64, font_px: i32, depth: i64) -> [i64]:
         factor = font_px as f64
     elif unit == "rem":
         factor = css_cascade_root_font_px() as f64
+    elif _css_font_unit_half_em(unit, font_px) > 0:
+        factor = (_css_font_unit_half_em(unit, font_px) as f64) / 2.0
     elif unit == "%" and g_css_calc_percent_basis_px >= 0.0:
         # Only inside `css_length_percentage_milli`, which sets the basis.
         factor = g_css_calc_percent_basis_px / 100.0
@@ -3602,11 +3622,60 @@ fn _css_calc_operand(s: text, start: i64, font_px: i32, depth: i64) -> [i64]:
         # this cascade does not resolve, so the type checks still apply
         # (Chrome 159 drops `calc(1px * 1vw)`, `calc(1vw + 2)`). A non-length
         # dimension (`deg`, `s`) is of unknown kind: `atan2(..) / 1deg` is a
-        # number. ponytail: absolute units are not resolved and an unknown
-        # unit is not rejected. Upgrade: resolve pt/in/cm/mm/q/pc here.
-        val length_unit = unit == "%" or CSS_LENGTH_UNITS.contains(unit)
+        # number. The viewport and absolute units are px already in a cascade
+        # pass (`_decl_table_units_to_px`).
+        val length_unit = unit == "%" or css_length_unit_known(unit)
         return [CSS_CALC_UNRESOLVED, 0, if length_unit: CSS_CALC_KIND_LENGTH else: CSS_CALC_KIND_UNKNOWN, j]
     [CSS_CALC_OK, _css_calc_clamp((num[0] as f64) * factor), CSS_CALC_KIND_LENGTH, j]
+
+# The arguments of `min(` / `max(` / `clamp(` from `start` up to the `)`:
+# comma separated sums of one type (CSS Values 4 10.2). `clamp(a, b, c)` is
+# max(a, min(b, c)). One unresolved argument leaves the result unresolved.
+fn _css_calc_comparison(s: text, name: text, start: i64, font_px: i32, depth: i64) -> [i64]:
+    if depth > CSS_CALC_MAX_DEPTH:
+        return [CSS_CALC_INVALID, 0, 0, start]
+    var status = CSS_CALC_OK
+    var kind = CSS_CALC_KIND_UNKNOWN
+    var result: i64 = 0
+    var floor_value: i64 = 0
+    var count = 0
+    var i = start
+    var more = true
+    while more:  # cpu-lane-loop-ok: the arguments of ONE min() / max() / clamp()
+        val r = _css_calc_sum(s, i, font_px, depth)
+        if r[0] == CSS_CALC_INVALID:
+            return r
+        if r[2] != CSS_CALC_KIND_UNKNOWN:
+            if kind != CSS_CALC_KIND_UNKNOWN and kind != r[2]:
+                return [CSS_CALC_INVALID, 0, 0, r[3]]
+            kind = r[2]
+        if r[0] == CSS_CALC_UNRESOLVED:
+            status = CSS_CALC_UNRESOLVED
+        val v = r[1]
+        if count == 0:
+            result = v
+            floor_value = v
+        elif name == "max":
+            result = if v > result: v else: result
+        elif name == "min" or count == 2:
+            result = if v < result: v else: result
+        else:
+            result = v
+        count = count + 1
+        val j = _css_skip_ws(s, r[3])
+        val ch = if j < s.byte_len(): _css_ch(s, j) else: ""
+        if ch == ",":
+            i = j + 1
+        elif ch == ")":
+            i = j + 1
+            more = false
+        else:
+            return [CSS_CALC_INVALID, 0, 0, j]
+    if name == "clamp":
+        if count != 3:
+            return [CSS_CALC_INVALID, 0, 0, i]
+        result = if result < floor_value: floor_value else: result
+    [status, if status == CSS_CALC_OK: result else: 0, kind, i]
 
 # product := operand ( ('*' | '/') operand )*
 fn _css_calc_product(s: text, start: i64, font_px: i32, depth: i64) -> [i64]:
@@ -3686,18 +3755,19 @@ fn _css_calc_sum(s: text, start: i64, font_px: i32, depth: i64) -> [i64]:
             i = rhs[3]
     [status, value, kind, i]
 
-# A whole `calc( ... )` length as [status, milli-px], clamped to
+# Whether a trimmed, lower-case token opens a math function of this evaluator.
+fn _css_is_math_function(t: text) -> bool:
+    t.starts_with("calc(") or t.starts_with("min(") or t.starts_with("max(") or t.starts_with("clamp(")
+
+# A whole `calc( ... )`, `min( ... )`, `max( ... )` or `clamp( ... )` length as [status, milli-px], clamped to
 # CSS_LENGTH_MAX_MILLI. A bare <number> result (`calc(5)`) is not a length
 # and is invalid.
 fn css_calc_length_milli(raw: text, font_px: i32) -> [i64]:
     val t = raw.trim().lower()
-    if not t.starts_with("calc("):
+    if not _css_is_math_function(t):
         return [CSS_CALC_INVALID, 0]
-    val r = _css_calc_sum(t, 5, font_px, 1)
-    if r[0] == CSS_CALC_INVALID:
-        return [CSS_CALC_INVALID, 0]
-    val close = _css_skip_ws(t, r[3])
-    if close + 1 != t.byte_len() or _css_ch(t, close) != ")":
+    val r = _css_calc_operand(t, 0, font_px, 0)
+    if r[0] == CSS_CALC_INVALID or r[3] != t.byte_len():
         return [CSS_CALC_INVALID, 0]
     if r[0] == CSS_CALC_OK and r[2] == CSS_CALC_KIND_NUMBER and r[1] != 0:
         return [CSS_CALC_INVALID, 0]
@@ -3713,7 +3783,7 @@ fn css_calc_token_valid(tok: text) -> bool:
 # clamped to CSS_LENGTH_MAX_MILLI. CSS_LENGTH_NONE for anything else.
 fn css_length_milli(tok: text, font_px: i32, allow_bare: bool) -> i64:
     val t = tok.trim().lower()
-    if t.starts_with("calc("):
+    if _css_is_math_function(t):
         val r = css_calc_length_milli(t, font_px)
         return if r[0] == CSS_CALC_OK: r[1] else: CSS_LENGTH_NONE
     val num = _css_number_milli_at(t, 0)
@@ -3734,7 +3804,10 @@ var g_css_calc_percent_basis_px: f64 = -1.0
 # it is evaluated at basis 0 px and 100 px.
 fn css_length_percentage_milli(tok: text, font_px: i32) -> [i64]:
     val t = tok.trim().lower()
-    if t.starts_with("calc("):
+    if t.index_of("%") >= 0 and (t.index_of("min(") >= 0 or t.index_of("max(") >= 0 or t.index_of("clamp(") >= 0):
+        # Not affine in the percentage.
+        return []
+    if _css_is_math_function(t):
         g_css_calc_percent_basis_px = 0.0
         val at0 = css_calc_length_milli(t, font_px)
         g_css_calc_percent_basis_px = 100.0
@@ -3772,7 +3845,7 @@ fn _decl_width_length_px(raw: text, font_px: i32) -> i32:
         val exact = css_length_milli(v, font_px, true)
         if exact != CSS_LENGTH_NONE and exact >= 0:
             return (_css_layout_unit_floor_milli(exact) / 1000) as i32
-    _decl_font_relative_length_px(raw, font_px)
+    _decl_percent_sentinel_or_length_px(raw, font_px)
 
 # The `Style.width_milli` of an authored `width` whose whole px
 # `_decl_width_length_px` gave as `whole`: the exact length floored
@@ -3840,9 +3913,7 @@ fn _decl_inset_exact_milli(tok: text, font_px: i32) -> i64:
 
 # Whole px of an exact milli-px inset, rounded half up (Chrome snaps a box
 # edge at .5 to the next pixel); the rest goes to `Style.*_milli`.
-# reason: shared milli-px rounding helper used by layout post-pass transform resolution
-# @allow(primitive_api)
-pub fn _inset_round_px(exact_milli: i64) -> i32:
+fn _inset_round_px(exact_milli: i64) -> i32:
     val shifted = exact_milli + 500
     var q = shifted / 1000
     if shifted < 0 and q * 1000 != shifted:
@@ -3898,19 +3969,6 @@ fn _decl_end_inset_parts(tok: text, font_px: i32, absolute: bool) -> InsetParts:
         return InsetParts(px: -1, milli: 0, pct: 0)
     _decl_start_inset_parts(tok, font_px, absolute)
 
-# `left` / `top` after a translation of (tx, ty) milli-px, as [left_px,
-# left_milli, top_px, top_milli]. An absolutely positioned box places itself
-# from its insets, so it takes the exact sum, split like an inset. Any other
-# box is moved by the relative-offset pass, which works in whole px.
-fn _translated_insets(absolute: bool, left_px: i32, left_milli: i32, top_px: i32, top_milli: i32, tx: i64, ty: i64) -> [i32]:
-    if not absolute:
-        return [left_px + _inset_round_px(tx), left_milli, top_px + _inset_round_px(ty), top_milli]
-    val x = (left_px as i64) * 1000 + (left_milli as i64) + tx
-    val y = (top_px as i64) * 1000 + (top_milli as i64) + ty
-    val xp = _inset_round_px(x)
-    val yp = _inset_round_px(y)
-    [xp, (x - (xp as i64) * 1000) as i32, yp, (y - (yp as i64) * 1000) as i32]
-
 # `2.5%` -> 2500 (percent x 1000); 0 for anything that is not a plain
 # non-negative percentage (`auto`, `-5%`, `calc(..)`, lengths, `0%`).
 fn _decl_vertical_margin_percent_x1000(tok: text) -> i32:
@@ -3947,7 +4005,7 @@ fn _decl_vertical_margin_milli(tok: text, font_px: i32) -> i32:
 fn _decl_horizontal_margin_px(tok: text, font_px: i32) -> i32:
     val t = tok.trim()
     if t.ends_with("%"):
-        return horizontal_margin_signed(t, parse_int(t))
+        return horizontal_margin_signed(t, css_int(t))
     # The whole px of the same exact value `_decl_horizontal_margin_milli`
     # carries (`0.375em` is 6px, where a one-decimal em parse reads 0.3em = 4).
     val exact = _decl_signed_margin_exact_milli(t, font_px)
@@ -3964,7 +4022,7 @@ fn _css_calc_dropped(tok: text) -> bool:
     if tok.index_of("(") < 0:
         return false
     val t = tok.trim().lower()
-    t.starts_with("calc(") and not css_calc_token_valid(t)
+    _css_is_math_function(t) and not css_calc_token_valid(t)
 
 # A milli-px sub-pixel slot as i32, or 0 when it would not fit (a clamped
 # huge length keeps only its whole px).
@@ -3980,6 +4038,11 @@ var g_css_layout_unit_device_scale: i64 = 1
 # @allow(primitive_api)
 pub fn css_layout_unit_device_scale_set(k: i32):
     g_css_layout_unit_device_scale = if k > 1: k as i64 else: 1
+
+# The same ratio, for the key of a kept style.
+@allow(primitive_api)  # reason: k is a dimensionless integer device-pixel ratio
+pub fn css_layout_unit_device_scale() -> i64:
+    g_css_layout_unit_device_scale
 
 # A plain px / em / rem / bare length token (trimmed, lower-case) as signed
 # milli-px on Chrome's LayoutUnit grid at the current device scale, taken
@@ -4203,56 +4266,6 @@ fn _decl_signed_spacing_milli(raw: text, font_px: i32) -> i32:
         unit_px = font_px.to_i64()
     (svg_number_milli(v) * unit_px).to_i32()
 
-fn _transform_fn_first_pos(t: text, name: text) -> i32:
-    var pos = 0
-    val n = t.byte_len()
-    while pos < n:
-        val rem = t.substring(pos, n)
-        if rem.starts_with(name):
-            if pos == 0:
-                return pos
-            val prev = t.substring(pos - 1, pos)
-            if prev == " " or prev == "\t" or prev == "\n" or prev == "\r" or prev == ")" or prev == "," or prev == ";":
-                return pos
-        pos = pos + 1
-    -1
-
-# reason: shared transform ordering predicate used by post-layout transform pass
-# @allow(primitive_api)
-pub fn _transform_scale_before_rotate(raw: text) -> bool:
-    val t = raw.trim().lower()
-    if t == "" or t == "none":
-        return false
-    val rot_pos = _transform_fn_first_pos(t, "rotate(")
-    if rot_pos < 0:
-        return false
-    val s_pos = _transform_fn_first_pos(t, "scale(")
-    val sx_pos = _transform_fn_first_pos(t, "scalex(")
-    val sy_pos = _transform_fn_first_pos(t, "scaley(")
-    var best_s = -1
-    if s_pos >= 0:
-        best_s = s_pos
-    if sx_pos >= 0 and (best_s < 0 or sx_pos < best_s):
-        best_s = sx_pos
-    if sy_pos >= 0 and (best_s < 0 or sy_pos < best_s):
-        best_s = sy_pos
-    best_s >= 0 and best_s < rot_pos
-
-fn _scale_px_milli(px: i32, milli: i32, factor_permille: i32) -> [i32]:
-    val total_milli = (px as i64) * 1000 + (if milli > 0: milli as i64 else: 0)
-    val scaled_milli = (total_milli * (factor_permille as i64)) / 1000
-    [(scaled_milli / 1000) as i32, (scaled_milli % 1000) as i32]
-
-fn _scale_px_milli_round(px: i32, milli: i32, factor_permille: i32) -> [i32]:
-    val total_milli = (px as i64) * 1000 + (if milli > 0: milli as i64 else: 0)
-    val scaled_milli = (total_milli * (factor_permille as i64) + 500) / 1000
-    [(scaled_milli / 1000) as i32, (scaled_milli % 1000) as i32]
-
-fn _swap_dims_with_milli(w: i32, w_parsed: i32, w_milli: i32, h: i32, h_parsed: i32, h_milli: i32) -> [i32]:
-    val wm = if w == w_parsed and w_milli > 0: w_milli else: 0
-    val hm = if h == h_parsed and h_milli > 0: h_milli else: 0
-    [h, hm, w, wm]
-
 fn _origin_axis_milli_exact(tok: text, basis_milli: i64, font_px: i32) -> i64:
     val t = tok.trim().lower()
     if t == "left" or t == "top":
@@ -4285,45 +4298,230 @@ fn _resolve_transform_origin_milli(origin_raw: text, box_w_milli: i64, box_h_mil
     val y_tok = if swap: t0 else: t1
     [_origin_axis_milli_exact(x_tok, box_w_milli, font_px), _origin_axis_milli_exact(y_tok, box_h_milli, font_px)]
 
-fn _apply_scale_bounds(bounds: [i64], sx_permille: i32, sy_permille: i32) -> [i64]:
+# ---------------------------------------------------------------------------
+# CSS Transforms: the four transform properties as one 2D matrix
+# [a, b, c, d, e, f] in px (x' = a x + c y + e, y' = b x + d y + f), applied at
+# paint time (simple_web_paint_transform.spl). Layout never sees it.
+# ---------------------------------------------------------------------------
+
+fn css_matrix_identity() -> [f64]:
+    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+# `m` after `n`: the matrix of the function list `m n`.
+fn css_matrix_mul(m: [f64], n: [f64]) -> [f64]:
     [
-        (bounds[0] * (sx_permille as i64)) / 1000,
-        (bounds[1] * (sx_permille as i64)) / 1000,
-        (bounds[2] * (sy_permille as i64)) / 1000,
-        (bounds[3] * (sy_permille as i64)) / 1000
+        m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]
     ]
 
-fn _apply_rotate_bounds(bounds: [i64], deg: i32) -> [i64]:
-    if deg == 90:
-        return [0 - bounds[3], 0 - bounds[2], bounds[0], bounds[1]]
-    if deg == 270:
-        return [bounds[2], bounds[3], 0 - bounds[1], 0 - bounds[0]]
-    bounds
+fn css_matrix_is_identity(m: [f64]) -> bool:
+    _css_f64_near(m[0], 1.0) and _css_f64_near(m[1], 0.0) and _css_f64_near(m[2], 0.0) and
+        _css_f64_near(m[3], 1.0) and _css_f64_near(m[4], 0.0) and _css_f64_near(m[5], 0.0)
 
-# reason: shared transform-origin shift calculator in milli-px used by post-layout transform pass
-# @allow(primitive_api)
-pub fn _transform_origin_shift_milli(
-    origin_raw: text, box_w: i32, box_w_milli: i32, box_h: i32, box_h_milli: i32, font_px: i32,
-    tsx: i32, tsy: i32, trot_deg: i32, t_scale_before_rot: bool,
-    psx: i32, psy: i32, prot_deg: i32
-) -> [i64]:
-    val total_w_milli: i64 = (box_w as i64) * 1000 + (box_w_milli as i64)
-    val total_h_milli: i64 = (box_h as i64) * 1000 + (box_h_milli as i64)
-    val orig = _resolve_transform_origin_milli(origin_raw, total_w_milli, total_h_milli, font_px)
-    val ox = orig[0]
-    val oy = orig[1]
-    var bounds: [i64] = [
-        0 - ox,
-        total_w_milli - ox,
-        0 - oy,
-        total_h_milli - oy
-    ]
-    if t_scale_before_rot and trot_deg != 0:
-        bounds = _apply_rotate_bounds(bounds, trot_deg)
-        bounds = _apply_scale_bounds(bounds, tsx, tsy)
-    else:
-        bounds = _apply_scale_bounds(bounds, tsx, tsy)
-        bounds = _apply_rotate_bounds(bounds, trot_deg)
-    bounds = _apply_scale_bounds(bounds, psx, psy)
-    bounds = _apply_rotate_bounds(bounds, prot_deg)
-    [ox + bounds[0], oy + bounds[2]]
+fn _css_f64_near(v: f64, want: f64) -> bool:
+    v - want < 0.0000001 and want - v < 0.0000001
+
+# A <number> (or, `percent_ok`, a <percentage> as its ratio); [] if neither.
+fn _css_transform_number(tok: text, percent_ok: bool) -> [f64]:
+    val t = tok.trim()
+    if t.ends_with("%"):
+        if not percent_ok:
+            return []
+        val p = _css_transform_number(t.substring(0, t.byte_len() - 1), false)
+        return if p.len() == 1: [p[0] / 100.0] else: []
+    val parts = _css_number_parts_at(t, 0)
+    if parts[2] == 0 or parts[2] != t.byte_len():
+        return []
+    # One division by an exact power of ten keeps 0.94 the nearest f64.
+    var power = 1.0
+    var steps = if parts[1] < 0: 0 - parts[1] else: parts[1]
+    if steps > 30:
+        steps = 30
+    while steps > 0:  # cpu-lane-loop-ok: the decimal places of ONE number
+        power = power * 10.0
+        steps = steps - 1
+    val mantissa = parts[0] as f64
+    [if parts[1] < 0: mantissa / power else: mantissa * power]
+
+# An <angle> in degrees (a bare 0 is one too); [] if it is none.
+fn _css_transform_angle(tok: text) -> [f64]:
+    val t = tok.trim()
+    var unit = ""
+    var per = 1.0
+    # `grad` before `rad`.
+    if t.ends_with("grad"):
+        unit = "grad"
+        per = 0.9
+    elif t.ends_with("deg"):
+        unit = "deg"
+    elif t.ends_with("rad"):
+        unit = "rad"
+        per = 57.29577951308232
+    elif t.ends_with("turn"):
+        unit = "turn"
+        per = 360.0
+    val num = _css_transform_number(t.substring(0, t.byte_len() - unit.byte_len()), false)
+    if num.len() != 1 or (unit == "" and num[0] != 0.0):
+        return []
+    [num[0] * per]
+
+# [cos, sin], exact on quarter turns.
+fn _css_transform_cos_sin(deg: f64) -> [f64]:
+    val turn = deg - (deg / 360.0).floor() * 360.0
+    if _css_f64_near(turn, 0.0) or _css_f64_near(turn, 360.0): return [1.0, 0.0]
+    if _css_f64_near(turn, 90.0): return [0.0, 1.0]
+    if _css_f64_near(turn, 180.0): return [-1.0, 0.0]
+    if _css_f64_near(turn, 270.0): return [0.0, -1.0]
+    val r = turn * MATH_PI / 180.0
+    [math_cos(r), math_sin(r)]
+
+# A <length-percentage> in px against `basis_milli`; [] if it is none.
+fn _css_transform_length(tok: text, basis_milli: i64, font_px: i32) -> [f64]:
+    val p = css_length_percentage_milli(tok, font_px)
+    if p.len() != 2:
+        return []
+    [((p[0] as f64) + (basis_milli as f64) * (p[1] as f64) / 100000.0) / 1000.0]
+
+# rotate() by `deg`. The paint lane draws axis-aligned boxes and upright text
+# only, so with `axis_only` any other turn is left out.
+# ponytail: a free rotation or skew needs a sampled layer; upgrade: paint such
+# a subtree to a surface and resample it.
+fn _css_rotate_matrix(deg: f64, axis_only: bool) -> [f64]:
+    val cs = _css_transform_cos_sin(deg)
+    if axis_only and cs[0] != 0.0 and cs[1] != 0.0:
+        return css_matrix_identity()
+    [cs[0], cs[1], 0.0 - cs[1], cs[0], 0.0, 0.0]
+
+fn _css_matrix_paintable(m: [f64], axis_only: bool) -> [f64]:
+    if axis_only and not ((m[1] == 0.0 and m[2] == 0.0) or (m[0] == 0.0 and m[3] == 0.0)):
+        return [1.0, 0.0, 0.0, 1.0, m[4], m[5]]
+    m
+
+# One transform function; [] when its arguments are invalid.
+fn _css_transform_fn_matrix(name: text, args: [text], w_milli: i64, h_milli: i64, font_px: i32, axis_only: bool) -> [f64]:
+    val n = args.len()
+    if name == "translate" or name == "translatex" or name == "translatey" or name == "translate3d":
+        val only_y = name == "translatey"
+        val limit = if name == "translate": 2 elif name == "translate3d": 3 else: 1
+        if n < 1 or n > limit or (name == "translate3d" and n != 3):
+            return []
+        val first = _css_transform_length(args[0], if only_y: h_milli else: w_milli, font_px)
+        if first.len() != 1:
+            return []
+        if n == 1:
+            return if only_y: [1.0, 0.0, 0.0, 1.0, 0.0, first[0]] else: [1.0, 0.0, 0.0, 1.0, first[0], 0.0]
+        val second = _css_transform_length(args[1], h_milli, font_px)
+        return if second.len() == 1: [1.0, 0.0, 0.0, 1.0, first[0], second[0]] else: []
+    if name == "translatez" or name == "scalez" or name == "perspective":
+        return if n == 1: css_matrix_identity() else: []
+    if name == "scale" or name == "scalex" or name == "scaley" or name == "scale3d":
+        val limit = if name == "scale": 2 elif name == "scale3d": 3 else: 1
+        if n < 1 or n > limit or (name == "scale3d" and n != 3):
+            return []
+        val first = _css_transform_number(args[0], true)
+        if first.len() != 1:
+            return []
+        if name == "scalex": return [first[0], 0.0, 0.0, 1.0, 0.0, 0.0]
+        if name == "scaley": return [1.0, 0.0, 0.0, first[0], 0.0, 0.0]
+        if n == 1:
+            return [first[0], 0.0, 0.0, first[0], 0.0, 0.0]
+        val second = _css_transform_number(args[1], true)
+        return if second.len() == 1: [first[0], 0.0, 0.0, second[0], 0.0, 0.0] else: []
+    if name == "rotate" or name == "rotatez" or name == "rotatex" or name == "rotatey" or name == "skewx" or name == "skewy" or name == "skew":
+        if n < 1 or n > (if name == "skew": 2 else: 1):
+            return []
+        val first = _css_transform_angle(args[0])
+        if first.len() != 1:
+            return []
+        # Without perspective a turn about x or y only foreshortens.
+        if name == "rotatex": return [1.0, 0.0, 0.0, _css_transform_cos_sin(first[0])[0], 0.0, 0.0]
+        if name == "rotatey": return [_css_transform_cos_sin(first[0])[0], 0.0, 0.0, 1.0, 0.0, 0.0]
+        if name == "rotate" or name == "rotatez":
+            return _css_rotate_matrix(first[0], axis_only)
+        val second: [f64] = if n == 2: _css_transform_angle(args[1]) else: [0.0]
+        if second.len() != 1:
+            return []
+        val ax = _css_transform_cos_sin(if name == "skewy": 0.0 else: first[0])
+        val ay = _css_transform_cos_sin(if name == "skewy": first[0] else: second[0])
+        if ax[0] == 0.0 or ay[0] == 0.0:
+            return css_matrix_identity()
+        return _css_matrix_paintable([1.0, ay[1] / ay[0], ax[1] / ax[0], 1.0, 0.0, 0.0], axis_only)
+    if name == "matrix" or name == "matrix3d":
+        if n != (if name == "matrix": 6 else: 16):
+            return []
+        var v: [f64] = []
+        for arg in args:  # cpu-lane-loop-ok: six or sixteen numbers
+            val num = _css_transform_number(arg, false)
+            if num.len() != 1:
+                return []
+            v.push(num[0])
+        if n == 16:
+            v = [v[0], v[1], v[4], v[5], v[12], v[13]]
+        return _css_matrix_paintable(v, axis_only)
+    []
+
+# A `transform` list; identity when it is `none` or invalid. `%` resolves
+# against the border box w x h (milli-px).
+fn css_transform_list_matrix(raw: text, w_milli: i64, h_milli: i64, font_px: i32, axis_only: bool) -> [f64]:
+    val t = raw.trim().lower()
+    var m = css_matrix_identity()
+    if t == "" or t == "none":
+        return m
+    val n = t.byte_len()
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: ONE transform list, function by function
+        i = _css_skip_ws(t, i)
+        if i >= n:
+            break
+        var open = i
+        while open < n and _css_ch(t, open) != "(":  # cpu-lane-loop-ok: ONE function name
+            open = open + 1
+        val end = if open < n: _css_paren_close(t, open) else: -1
+        if end < 0:
+            return css_matrix_identity()
+        val own = _css_transform_fn_matrix(
+            t.substring(i, open).trim(), split_top_level_commas(t.substring(open + 1, end - 1)),
+            w_milli, h_milli, font_px, axis_only)
+        if own.len() != 6:
+            return css_matrix_identity()
+        m = css_matrix_mul(m, own)
+        i = end
+    m
+
+# translate . rotate . scale . transform (CSS Transforms 2 sec. 6), without
+# the transform-origin.
+fn css_own_transform_matrix(transform_raw: text, translate_raw: text, scale_raw: text, rotate_raw: text, w_milli: i64, h_milli: i64, font_px: i32, axis_only: bool) -> [f64]:
+    var m = css_matrix_identity()
+    if css_transform_set(translate_raw):
+        val p = css_value_tokens(translate_raw)
+        if p.len() > 0:
+            val x = _css_transform_length(p[0], w_milli, font_px)
+            val y: [f64] = if p.len() > 1: _css_transform_length(p[1], h_milli, font_px) else: [0.0]
+            if x.len() == 1 and y.len() == 1:
+                m = [1.0, 0.0, 0.0, 1.0, x[0], y[0]]
+    if css_transform_set(rotate_raw):
+        val p = css_value_tokens(rotate_raw)
+        # `<angle>`, or `z <angle>`; another axis has no 2D turn here.
+        val deg: [f64] = if p.len() == 1: _css_transform_angle(p[0]) elif p.len() == 2 and p[0] == "z": _css_transform_angle(p[1]) else: []
+        if deg.len() == 1:
+            m = css_matrix_mul(m, _css_rotate_matrix(deg[0], axis_only))
+    if css_transform_set(scale_raw):
+        val p = css_value_tokens(scale_raw)
+        if p.len() > 0:
+            val x = _css_transform_number(p[0], true)
+            val y: [f64] = if p.len() > 1: _css_transform_number(p[1], true) else: x
+            if x.len() == 1 and y.len() == 1:
+                m = css_matrix_mul(m, [x[0], 0.0, 0.0, y[0], 0.0, 0.0])
+    if css_transform_set(transform_raw):
+        m = css_matrix_mul(m, css_transform_list_matrix(transform_raw, w_milli, h_milli, font_px, axis_only))
+    m
+
+fn css_transform_set(raw: text) -> bool:
+    raw != "" and raw != "none"
+
+# Whether the four properties move the painted box at all, for any box size.
+fn css_transform_moves(transform_raw: text, translate_raw: text, scale_raw: text, rotate_raw: text, font_px: i32) -> bool:
+    if not css_transform_set(transform_raw) and not css_transform_set(translate_raw) and not css_transform_set(scale_raw) and not css_transform_set(rotate_raw):
+        return false
+    not css_matrix_is_identity(css_own_transform_matrix(transform_raw, translate_raw, scale_raw, rotate_raw, 1000000, 1000000, font_px, false))

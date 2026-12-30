@@ -1,0 +1,201 @@
+"""
+## Purpose and audience
+Purpose: Regression and reproducer spec for fat32_clusters_lost_open_handle_2026-12-25.
+Proves that a refused write through an open handle that lost its directory entry
+allocates no new clusters, and that nameless clusters are freed at the last close.
+"""
+
+# @req: REQ-LIB-FAT32-LOST-ENTRY-CLUSTERS-001
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.fat32_core.{Fat32Core}
+
+val LE_FAT: i64 = 32
+val LE_DATA: i64 = 36
+val LE_SECTORS: i64 = 128
+
+var _le_disks: [[[u8]]] = []
+var _le_bad_sector: i64 = -1
+var _le_lost_answer: i64 = -1
+var _le_bad_flush: i64 = -1
+var _le_blind: bool = false
+
+fn _le_put(data: [u8], off: i64, value: i64) -> [u8]:
+    var out = data
+    for i in 0..4:
+        out[off + i] = ((value >> (i * 8)) & 0xFF).to_u8()
+    out
+
+class LeDevice:
+    id: i64
+
+impl BlockDevice for LeDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        if lba.to_i64() == _le_bad_sector:
+            return Err("sector cannot be read")
+        Ok(_le_disks[self.id][lba.to_i64()])
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        var sectors = _le_disks[self.id]
+        sectors[lba.to_i64()] = data
+        _le_disks[self.id] = sectors
+        _le_lost_answer = _le_lost_answer - 1
+        if _le_blind and _le_lost_answer == -1:
+            _le_bad_sector = lba.to_i64()
+        Ok(_le_lost_answer != -1)
+
+    fn sector_size() -> u32:
+        512u32
+
+    me fn flush() -> Result<bool, text>:
+        _le_bad_flush = _le_bad_flush - 1
+        if _le_bad_flush == -1:
+            return Err("flush timeout")
+        Ok(true)
+
+fn _le_reset_faults():
+    _le_bad_sector = -1
+    _le_lost_answer = -1
+    _le_bad_flush = -1
+    _le_blind = false
+
+fn _le_format() -> Fat32Core:
+    _le_reset_faults()
+    var zero: [u8] = []
+    while zero.len() < 512:
+        zero.push(0u8)
+    var sectors: [[u8]] = []
+    while sectors.len() < LE_SECTORS:
+        sectors.push(zero)
+    var boot = zero
+    boot[12] = 2u8
+    boot[13] = 1u8
+    boot[14] = 32u8
+    boot[16] = 2u8
+    boot = _le_put(_le_put(_le_put(boot, 32, LE_SECTORS), 36, 2), 44, 2)
+    boot[510] = 0x55u8
+    boot[511] = 0xAAu8
+    sectors[0] = boot
+    sectors[LE_FAT] = _le_put(_le_put(_le_put(zero, 0, 0x0FFFFFF8), 4, 0x0FFFFFFF), 8, 0x0FFFFFFF)
+    sectors[LE_FAT + 2] = sectors[LE_FAT]
+    val disk_id = _le_disks.len()
+    _le_disks.push(sectors)
+    var core = Fat32Core.new(LeDevice(id: disk_id))
+    expect(core.mount().is_ok()).to_equal(true)
+    core
+
+fn _le_bytes(size: i64, byte: u8) -> [u8]:
+    var out: [u8] = []
+    while out.len() < size:
+        out.push(byte)
+    out
+
+fn _le_write_file(mut core: Fat32Core, path: text, size: i64, byte: u8):
+    val h = core.create_file(path).unwrap()
+    if size > 0:
+        expect(core.write(h, _le_bytes(size, byte), size).is_ok()).to_equal(true)
+    expect(core.close(h).is_ok()).to_equal(true)
+
+describe "FAT32 open handle that lost its entry":
+    it "refuses a growing write before taking clusters and frees nameless data at last close after blind unlink":
+        var core = _le_format()
+        val initial_free = core.count_free_clusters().unwrap()
+        expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+        _le_write_file(core, "/SUB/F.TXT", 100, 70u8)
+        val h1 = core.open("/SUB/F.TXT").unwrap()
+        val h2 = core.open("/SUB/F.TXT").unwrap()
+
+        # First write in unlink deletes the directory entry on disk, but returns
+        # a lost answer and blinds reads of that sector so handle is parked.
+        _le_lost_answer = 0
+        _le_blind = true
+        val del_rc = core.unlink("/SUB/F.TXT")
+        _le_reset_faults()
+        expect(del_rc.is_err()).to_equal(true)
+
+        # Removing the now-empty parent directory succeeds.
+        expect(core.rmdir("/SUB").is_ok()).to_equal(true)
+        val free_before_write = core.count_free_clusters().unwrap()
+        # Only F.TXT's single original cluster is still in use.
+        expect(free_before_write).to_equal(initial_free - 1u32)
+
+        # A growing write (past 1 cluster) must be refused BEFORE allocating clusters.
+        val grew = core.write(h1, _le_bytes(1600, 66u8), 1600)
+        expect(grew.is_err()).to_equal(true)
+        expect(core.count_free_clusters().unwrap()).to_equal(free_before_write)
+
+        # Closing the first handle keeps the nameless cluster until the last close.
+        expect(core.close(h1).is_ok()).to_equal(true)
+        expect(core.count_free_clusters().unwrap()).to_equal(free_before_write)
+
+        # Closing the last handle frees the nameless cluster.
+        expect(core.close(h2).is_ok()).to_equal(true)
+        expect(core.count_free_clusters().unwrap()).to_equal(initial_free)
+
+    it "frees nameless clusters at last close after a flush error during unlink":
+        var core = _le_format()
+        val initial_free = core.count_free_clusters().unwrap()
+        _le_write_file(core, "/A.TXT", 700, 65u8)
+        val h = core.open("/A.TXT").unwrap()
+
+        # Flush after directory deletion fails before _fat32_release_file finishes.
+        _le_bad_flush = 0
+        val del_rc = core.unlink("/A.TXT")
+        _le_reset_faults()
+        expect(del_rc.is_err()).to_equal(true)
+
+        # Entry is gone on disk; closing the last handle must reclaim all 2 clusters.
+        expect(core.open("/A.TXT").is_err()).to_equal(true)
+        expect(core.close(h).is_ok()).to_equal(true)
+        expect(core.count_free_clusters().unwrap()).to_equal(initial_free)
+
+    it "frees replaced file clusters at last close after a failed replace":
+        # Break flush after target entry is switched to source cluster.
+        var failed = false
+        for at in 0..8:
+            var c = _le_format()
+            val base_free = c.count_free_clusters().unwrap()
+            _le_write_file(c, "/SRC.TXT", 100, 83u8)
+            _le_write_file(c, "/DST.TXT", 700, 68u8)
+            val dh = c.open("/DST.TXT").unwrap()
+            _le_bad_flush = at
+            val rep = c.replace("/SRC.TXT", "/DST.TXT")
+            _le_reset_faults()
+            if rep.is_err():
+                failed = true
+                # Trigger repair if cut rename left changes blocked.
+                val _repair = c.mkdir("/TMPDIR")
+                val _rm = c.rmdir("/TMPDIR")
+                expect(c.close(dh).is_ok()).to_equal(true)
+                # Only SRC (or both SRC and DST if replace did not switch) remain.
+                val src_exists = c.open("/SRC.TXT").is_ok()
+                if not src_exists:
+                    # Replace took effect: only the 1-cluster replacement remains.
+                    expect(c.count_free_clusters().unwrap()).to_equal(base_free - 1u32)
+        expect(failed).to_equal(true)
+
+    it "keeps clusters of a parked handle whose file still exists under a renamed path":
+        # Find the rename write that deletes OLD.TXT (after NEW.TXT is placed)
+        # and simulate a lost-answer + blind read so h is parked while NEW.TXT exists.
+        var parked_with_new = false
+        for at in 0..10:
+            var c = _le_format()
+            val base_free = c.count_free_clusters().unwrap()
+            _le_write_file(c, "/OLD.TXT", 100, 79u8)
+            val oh = c.open("/OLD.TXT").unwrap()
+            _le_lost_answer = at
+            _le_blind = true
+            val ren = c.rename("/OLD.TXT", "/NEW.TXT")
+            _le_reset_faults()
+            if ren.is_err() and c.open("/NEW.TXT").is_ok() and c.open("/OLD.TXT").is_err():
+                parked_with_new = true
+                expect(c.close(oh).is_ok()).to_equal(true)
+                # NEW.TXT still owns the cluster; closing oh must NOT free it.
+                expect(c.count_free_clusters().unwrap()).to_equal(base_free - 1u32)
+                val check_h = c.open("/NEW.TXT").unwrap()
+                val data = c.read_bytes(check_h, 100).unwrap()
+                expect(data.len()).to_equal(100)
+                expect(data[0]).to_equal(79u8)
+                expect(c.close(check_h).is_ok()).to_equal(true)
+        expect(parked_with_new).to_equal(true)

@@ -99,18 +99,31 @@ fn llm_history_content(idx: i64) -> text:
 # Build messages JSON from history
 # ============================================================================
 
+const LLM_MAX_HISTORY: i64 = 1000
+
+fn _has_crlf_or_nul(s: text) -> bool:
+    for b in s.bytes():
+        if b == 0 or b == 10 or b == 13:
+            return true
+    false
+
+fn _is_valid_http_base_url(url: text) -> bool:
+    if url == "" or _has_crlf_or_nul(url):
+        return false
+    url.starts_with("https://") or url.starts_with("http://")
+
 fn _build_messages_json() -> text:
     var items: [text] = []
     var i = 0
-    while i < LLM_ROLES.len():
-        var msg_parts = []
+    while i < LLM_ROLES.len() and i < LLM_CONTENTS.len():
+        var msg_parts: [text] = []
         msg_parts.append(LB())
-        msg_parts.append(Q() + "role" + Q() + ":" + Q() + LLM_ROLES[i] + Q() + ",")
+        msg_parts.append(Q() + "role" + Q() + ":" + Q() + escape_json(LLM_ROLES[i]) + Q() + ",")
         msg_parts.append(Q() + "content" + Q() + ":" + Q() + escape_json(LLM_CONTENTS[i]) + Q())
         msg_parts.append(RB())
-        items = items + [msg_parts.join("")]
+        items.push(msg_parts.join(""))
         i = i + 1
-    var parts = []
+    var parts: [text] = []
     parts.append("[")
     var j = 0
     for item in items:
@@ -121,6 +134,20 @@ fn _build_messages_json() -> text:
     parts.append("]")
     parts.join("")
 
+fn _trim_llm_history():
+    if LLM_ROLES.len() <= LLM_MAX_HISTORY:
+        return
+    val start = LLM_ROLES.len() - LLM_MAX_HISTORY
+    var new_roles: [text] = []
+    var new_contents: [text] = []
+    var i = start
+    while i < LLM_ROLES.len() and i < LLM_CONTENTS.len():
+        new_roles.push(LLM_ROLES[i])
+        new_contents.push(LLM_CONTENTS[i])
+        i = i + 1
+    LLM_ROLES = new_roles
+    LLM_CONTENTS = new_contents
+
 # ============================================================================
 # Chat (main entry point)
 # ============================================================================
@@ -129,8 +156,9 @@ fn llm_chat(user_msg: text) -> text:
     if not LLM_INITIALIZED:
         return "ERROR: call llm_init_defaults() or llm_init() first"
     # Add user message to history
-    LLM_ROLES = LLM_ROLES + ["user"]
-    LLM_CONTENTS = LLM_CONTENTS + [user_msg]
+    LLM_ROLES.push("user")
+    LLM_CONTENTS.push(user_msg)
+    _trim_llm_history()
     # Dispatch based on provider
     var result_content = ""
     var result_error = ""
@@ -155,8 +183,9 @@ fn llm_chat(user_msg: text) -> text:
     if result_error != "":
         return "ERROR: " + result_error
     # Add assistant response to history
-    LLM_ROLES = LLM_ROLES + ["assistant"]
-    LLM_CONTENTS = LLM_CONTENTS + [result_content]
+    LLM_ROLES.push("assistant")
+    LLM_CONTENTS.push(result_content)
+    _trim_llm_history()
     result_content
 
 # ============================================================================
@@ -164,17 +193,25 @@ fn llm_chat(user_msg: text) -> text:
 # ============================================================================
 
 fn _send_claude_cli(prompt: text) -> (text, text):
+    if LLM_CLI_PATH.trim() == "" or _has_crlf_or_nul(LLM_CLI_PATH):
+        return ("", "invalid cli_path")
     var args: [text] = []
-    args = args + ["-p", prompt]
-    args = args + ["--output-format", "json"]
+    args.push("-p")
+    args.push(prompt)
+    args.push("--output-format")
+    args.push("json")
     if LLM_MODEL != "":
-        args = args + ["--model", LLM_MODEL]
+        args.push("--model")
+        args.push(LLM_MODEL)
     if LLM_SYSTEM_PROMPT != "":
-        args = args + ["--system-prompt", LLM_SYSTEM_PROMPT]
+        args.push("--system-prompt")
+        args.push(LLM_SYSTEM_PROMPT)
     if LLM_SESSION_ID != "":
-        args = args + ["--resume", LLM_SESSION_ID]
+        args.push("--resume")
+        args.push(LLM_SESSION_ID)
     if LLM_MAX_TURNS > 0:
-        args = args + ["--max-turns", LLM_MAX_TURNS.to_text()]
+        args.push("--max-turns")
+        args.push(LLM_MAX_TURNS.to_text())
     val result = process_run(LLM_CLI_PATH, args)
     val stdout = result.0 ?? ""
     val stderr = result.1 ?? ""
@@ -204,9 +241,13 @@ fn _send_claude_api() -> (text, text):
         key = env_get("ANTHROPIC_API_KEY") ?? ""
     if key == "":
         return ("", "ANTHROPIC_API_KEY not set")
+    if _has_crlf_or_nul(key):
+        return ("", "invalid control character in API key")
     var url = LLM_BASE_URL
     if url == "":
         url = "https://api.anthropic.com"
+    if not _is_valid_http_base_url(url):
+        return ("", "invalid base_url")
     url = url + "/v1/messages"
     var model_val = LLM_MODEL
     if model_val == "":
@@ -214,11 +255,11 @@ fn _send_claude_api() -> (text, text):
     val messages = _build_messages_json()
     # Build body
     var parts: [text] = []
-    parts = parts + [Q() + "model" + Q() + ":" + Q() + model_val + Q()]
-    parts = parts + [Q() + "max_tokens" + Q() + ":4096"]
+    parts.push(Q() + "model" + Q() + ":" + Q() + escape_json(model_val) + Q())
+    parts.push(Q() + "max_tokens" + Q() + ":4096")
     if LLM_SYSTEM_PROMPT != "":
-        parts = parts + [Q() + "system" + Q() + ":" + Q() + escape_json(LLM_SYSTEM_PROMPT) + Q()]
-    parts = parts + [Q() + "messages" + Q() + ":" + messages]
+        parts.push(Q() + "system" + Q() + ":" + Q() + escape_json(LLM_SYSTEM_PROMPT) + Q())
+    parts.push(Q() + "messages" + Q() + ":" + messages)
     var body_parts = []
     body_parts.append(LB())
     var i = 0
@@ -252,17 +293,21 @@ fn _send_openai() -> (text, text):
         key = env_get("OPENAI_API_KEY") ?? ""
     if key == "":
         return ("", "OPENAI_API_KEY not set")
+    if _has_crlf_or_nul(key):
+        return ("", "invalid control character in API key")
     var url = LLM_BASE_URL
     if url == "":
         url = "https://api.openai.com"
+    if not _is_valid_http_base_url(url):
+        return ("", "invalid base_url")
     url = url + "/v1/chat/completions"
     var model_val = LLM_MODEL
     if model_val == "":
         model_val = "gpt-4o"
     val messages = _build_messages_json()
     var parts: [text] = []
-    parts = parts + [Q() + "model" + Q() + ":" + Q() + model_val + Q()]
-    parts = parts + [Q() + "messages" + Q() + ":" + messages]
+    parts.push(Q() + "model" + Q() + ":" + Q() + escape_json(model_val) + Q())
+    parts.push(Q() + "messages" + Q() + ":" + messages)
     var body_parts = []
     body_parts.append(LB())
     var i = 0
@@ -297,28 +342,34 @@ fn _send_gemini_api() -> (text, text):
         key = env_get("GOOGLE_API_KEY") ?? ""
     if key == "":
         return ("", "GEMINI_API_KEY not set")
+    if _has_crlf_or_nul(key):
+        return ("", "invalid control character in API key")
     var url = LLM_BASE_URL
     if url == "":
         url = "https://generativelanguage.googleapis.com"
+    if not _is_valid_http_base_url(url):
+        return ("", "invalid base_url")
     var model_val = LLM_MODEL
     if model_val == "":
         model_val = "gemini-2.5-flash"
+    if _has_crlf_or_nul(model_val):
+        return ("", "invalid control character in model")
     url = url + "/v1beta/models/" + model_val + ":generateContent?key=" + key
     # Build Gemini contents array from history
     var items: [text] = []
     var idx = 0
-    while idx < LLM_ROLES.len():
+    while idx < LLM_ROLES.len() and idx < LLM_CONTENTS.len():
         var role = LLM_ROLES[idx]
         if role == "assistant":
             role = "model"
-        var msg_parts = []
+        var msg_parts: [text] = []
         msg_parts.append(LB())
-        msg_parts.append(Q() + "role" + Q() + ":" + Q() + role + Q() + ",")
+        msg_parts.append(Q() + "role" + Q() + ":" + Q() + escape_json(role) + Q() + ",")
         msg_parts.append(Q() + "parts" + Q() + ":[" + LB() + Q() + "text" + Q() + ":" + Q() + escape_json(LLM_CONTENTS[idx]) + Q() + RB() + "]")
         msg_parts.append(RB())
-        items = items + [msg_parts.join("")]
+        items.push(msg_parts.join(""))
         idx = idx + 1
-    var contents_parts = []
+    var contents_parts: [text] = []
     contents_parts.append("[")
     var j = 0
     for item in items:
@@ -330,10 +381,10 @@ fn _send_gemini_api() -> (text, text):
     val contents_json = contents_parts.join("")
     # Build body
     var parts: [text] = []
-    parts = parts + [Q() + "contents" + Q() + ":" + contents_json]
+    parts.push(Q() + "contents" + Q() + ":" + contents_json)
     if LLM_SYSTEM_PROMPT != "":
-        parts = parts + [Q() + "systemInstruction" + Q() + ":" + LB() + Q() + "parts" + Q() + ":[" + LB() + Q() + "text" + Q() + ":" + Q() + escape_json(LLM_SYSTEM_PROMPT) + Q() + RB() + "]" + RB()]
-    parts = parts + [Q() + "generationConfig" + Q() + ":" + LB() + Q() + "maxOutputTokens" + Q() + ":4096" + RB()]
+        parts.push(Q() + "systemInstruction" + Q() + ":" + LB() + Q() + "parts" + Q() + ":[" + LB() + Q() + "text" + Q() + ":" + Q() + escape_json(LLM_SYSTEM_PROMPT) + Q() + RB() + "]" + RB())
+    parts.push(Q() + "generationConfig" + Q() + ":" + LB() + Q() + "maxOutputTokens" + Q() + ":4096" + RB())
     var body_parts = []
     body_parts.append(LB())
     var i = 0

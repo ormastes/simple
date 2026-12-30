@@ -1,0 +1,169 @@
+# @cover src/app/ui.ios_metal/app.spl 80%
+# @cover src/app/ui.tauri/tauri_entry.spl 75%
+# @cover src/lib/common/ui/adaptive_scaffold.spl 80%
+# @cover src/lib/common/ui/ios/theme.spl 85%
+# @cover src/lib/common/ui/design_tokens.spl 75%
+# @cover src/app/ui.web/html_css.spl 75%
+# @tag: unit, ui, ios, mobile, phone, tablet
+
+use std.spec.{describe, context, it, expect, step}
+use common.ui.form_factor.{DeviceClass, compute_form_factor}
+use common.ui.viewport.{new_viewport}
+use common.ui.widget.{WidgetNode}
+use common.ui.builder.{column, label, statusbar, with_flex}
+use common.ui.layout.{compute_pixel_layout, find_rect}
+use common.ui.adaptive_scaffold.{
+    ADAPTIVE_NAV_BOTTOM_HEIGHT,
+    ADAPTIVE_NAV_MENU_HEIGHT,
+    NavItem,
+    adaptive_nav_scaffold
+}
+use common.ui.design_tokens.{IOSColorTokens, IOSDesignTokens}
+use common.ui.ios.theme.{ios_design_tokens}
+use common.ui.ios.types.{IosMetalPresentationMode, IosSafeAreaInsets, IosSurfaceProvenance}
+use common.ui.ios.lifecycle.{IosLifecycleEvent}
+use app.ui.ios_metal.app.{
+    IosDevicePreset,
+    ios_device_preset,
+    ios_device_preset_insets,
+    IosMetalApp
+}
+use app.ui.ios_metal.native_bridge.{IosNativeEvent}
+use app.ui.tauri.tauri_entry.{tauri_entry_render_document}
+use app.ui.web.html_css.{generate_css}
+
+describe "iOS Phone & Tablet Application Support":
+    context "canonical iPhone and iPad device presets & safe-area insets":
+        it "resolves iPhone, iPad, Split View, and landscape presets with accurate dimensions and insets":
+            step("Verify portrait and landscape presets across iPhone and iPad families")
+            val iphone_p = ios_device_preset("iphone", false)
+            expect(iphone_p.width_pt).to_equal(390)
+            expect(iphone_p.height_pt).to_equal(844)
+            val iphone_insets = ios_device_preset_insets(iphone_p, 0)
+            expect(iphone_insets.top).to_equal(59)
+            expect(iphone_insets.bottom).to_equal(34)
+
+            val iphone_l = ios_device_preset("iphone", true)
+            expect(iphone_l.width_pt).to_equal(844)
+            expect(iphone_l.height_pt).to_equal(390)
+            val iphone_l_insets = ios_device_preset_insets(iphone_l, 0)
+            expect(iphone_l_insets.left).to_be_greater_than(0)
+            expect(iphone_l_insets.bottom).to_be_greater_than(0)
+
+            val ipad_p = ios_device_preset("ipad", false)
+            expect(ipad_p.width_pt).to_equal(820)
+            expect(ipad_p.height_pt).to_equal(1180)
+            val ipad_insets = ios_device_preset_insets(ipad_p, 0)
+            expect(ipad_insets.top).to_equal(24)
+            expect(ipad_insets.bottom).to_equal(20)
+
+            val ipad_l = ios_device_preset("ipad_pro_11", true)
+            expect(ipad_l.width_pt).to_equal(1194)
+            expect(ipad_l.height_pt).to_equal(834)
+
+            val split = ios_device_preset("ipad_split_half", false)
+            expect(split.width_pt).to_equal(507)
+            expect(split.height_pt).to_equal(1024)
+
+    context "adaptive scaffold height and safe-area pixel layout":
+        it "assigns 56pt height to compact bottom nav bar and 24pt to pixel statusbar":
+            step("Lay out bottom-nav scaffold at iPhone safe viewport height")
+            val vp = new_viewport(390, 751, "ios")
+            val ff = compute_form_factor(vp, "ios", true, 3000)
+            val items = [
+                NavItem(id: "nav_home", label: "Home", icon: "H", action: "nav_home"),
+                NavItem(id: "nav_edit", label: "Edit", icon: "E", action: "nav_edit")
+            ]
+            val body = column("content_root", [
+                with_flex(label("body_lbl", "Content"), 1),
+                statusbar("demo_status", "INSERT MODE", "Forms Demo")
+            ])
+            val scaffold = adaptive_nav_scaffold("ios-app-scaffold", items, body, ff)
+            expect(scaffold.get_prop("nav_pattern")).to_equal("bottom")
+
+            val rects = compute_pixel_layout(scaffold, 0, 0, 390, 751)
+            val nav_rect = find_rect(rects, "ios-app-scaffold_nav_bar")
+            expect(nav_rect.is_some()).to_equal(true)
+            expect(nav_rect.unwrap().h).to_equal(ADAPTIVE_NAV_BOTTOM_HEIGHT)
+            expect(nav_rect.unwrap().y + nav_rect.unwrap().h <= 751).to_equal(true)
+
+            val sb_rect = find_rect(rects, "demo_status")
+            expect(sb_rect.is_some()).to_equal(true)
+            expect(sb_rect.unwrap().h).to_equal(24)
+            expect(sb_rect.unwrap().y + sb_rect.unwrap().h <= nav_rect.unwrap().y).to_equal(true)
+
+    context "IosMetalApp declarative .ui.sdn loading on iPhone and iPad":
+        it "loads demo_forms.ui.sdn onto iPhone portrait (bottom nav) and iPad landscape (sidebar) without double-translating safe-area batches":
+            step("Load demo_forms.ui.sdn on iPhone portrait preset and render one frame")
+            val iphone = ios_device_preset("iphone", false)
+            var phone_app = IosMetalApp.from_ui_file("examples/06_io/ui/demo_forms.ui.sdn", iphone, true, 1).unwrap()
+            expect(phone_app.last_nav_pattern).to_equal("bottom")
+            expect(phone_app.last_device_class).to_equal(DeviceClass.Phone)
+            val phone_rep = phone_app.run_script([
+                IosNativeEvent.Lifecycle(IosLifecycleEvent.SurfaceAttached(
+                    native_layer_handle: 9001, width_px: 390, height_px: 844, scale_factor: 1, presentation_mode: IosMetalPresentationMode.MtkView
+                )),
+                IosNativeEvent.Lifecycle(IosLifecycleEvent.DidBecomeActive),
+                IosNativeEvent.DisplayLinkTick(frame_time_ns: 16666667)
+            ]).unwrap()
+            expect(phone_rep.frames_rendered).to_equal(1)
+            expect(phone_rep.checksum > 0u64).to_equal(true)
+
+            # Verify safe-area translation is applied once via embedding.y (not double-applied to commands)
+            val comp_opt = phone_app.backend.gui_host.last_composition
+            expect(comp_opt.is_some()).to_equal(true)
+            val comp = comp_opt.unwrap()
+            expect(comp.batches.len()).to_be_greater_than(1)
+            val main_batch = comp.batches[1]
+            expect(main_batch.embedding.y).to_equal(59)
+            expect(main_batch.commands[0].y).to_equal(0)
+            phone_app.shutdown()
+
+            step("Load demo_forms.ui.sdn on iPad landscape preset and verify sidebar layout")
+            val ipad_land = ios_device_preset("ipad", true)
+            var ipad_app = IosMetalApp.from_ui_file("examples/06_io/ui/demo_forms.ui.sdn", ipad_land, true, 1).unwrap()
+            expect(ipad_app.last_nav_pattern).to_equal("sidebar")
+            expect(ipad_app.last_device_class).to_equal(DeviceClass.Tablet)
+            val ipad_rep = ipad_app.run_script([
+                IosNativeEvent.Lifecycle(IosLifecycleEvent.SurfaceAttached(
+                    native_layer_handle: 9002, width_px: 1180, height_px: 820, scale_factor: 1, presentation_mode: IosMetalPresentationMode.MtkView
+                )),
+                IosNativeEvent.Lifecycle(IosLifecycleEvent.DidBecomeActive),
+                IosNativeEvent.DisplayLinkTick(frame_time_ns: 16666667)
+            ]).unwrap()
+            expect(ipad_rep.frames_rendered).to_equal(1)
+            expect(ipad_rep.checksum > 0u64).to_equal(true)
+            ipad_app.shutdown()
+
+    context "iOS dark tokens, responsive mobile CSS, and Tauri mobile document render":
+        it "returns distinct dark IOSColorTokens for ios_dark vs ios_light":
+            step("Compare ios_light and ios_dark design tokens")
+            val light_tok = ios_design_tokens("ios_light")
+            val dark_tok = ios_design_tokens("ios_dark")
+            expect(light_tok.colors.bg_primary).to_equal("#FFFFFF")
+            expect(dark_tok.colors.bg_primary).to_equal("#000000")
+            expect(dark_tok.colors.label_primary).to_equal("#FFFFFF")
+            expect(dark_tok.colors.system_blue).to_equal("#0A84FF")
+
+        it "emits safe-area-inset, 44pt tablet touch targets, pointer:coarse, and compact dialog clamping in CSS":
+            step("Inspect generated mobile CSS for ios_dark")
+            val css = generate_css("ios_dark")
+            expect(css).to_contain("safe-area-inset-top")
+            expect(css).to_contain("safe-area-inset-bottom")
+            expect(css).to_contain("pointer: coarse")
+            expect(css).to_contain("min-width: 0")
+
+        it "renders standalone iPhone and iPad HTML documents via tauri_entry_render_document":
+            step("Render widget_showcase_mobile.ui.sdn for iPhone and iPad")
+            val iphone_doc = tauri_entry_render_document(
+                "examples/06_io/ui/widget_showcase_mobile.ui.sdn", 390, 844, "ios_dark", "iphone", "portrait"
+            ).unwrap()
+            expect(iphone_doc).to_contain("data-ios-device=\"iphone\"")
+            expect(iphone_doc).to_contain("data-orientation=\"portrait\"")
+            expect(iphone_doc).to_contain("safe-area-inset-top")
+
+            val ipad_doc = tauri_entry_render_document(
+                "examples/06_io/ui/widget_showcase_mobile.ui.sdn", 820, 1180, "ios_light", "ipad", "portrait"
+            ).unwrap()
+            expect(ipad_doc).to_contain("data-ios-device=\"ipad\"")
+            expect(ipad_doc).to_contain("data-wm-theme=\"ios_light\"")

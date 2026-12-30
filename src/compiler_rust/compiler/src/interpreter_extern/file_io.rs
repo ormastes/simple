@@ -47,17 +47,18 @@ static MEM_SNAPSHOT_FILES: LazyLock<Mutex<(i64, HashMap<i64, std::fs::File>)>> =
 
 struct LockState {
     next_id: i64,
-    active: HashMap<i64, std::path::PathBuf>,
-    /// Open lock files whose OS lock this process holds, keyed by lock path.
-    files: HashMap<std::path::PathBuf, std::fs::File>,
+    /// Open lock files whose OS lock this process holds, keyed by handle id.
+    /// Each `rt_file_lock` acquires its own OS lock on its own open file
+    /// description (matching `runtime_native.c` and `runtime/.../file_ops.rs`)
+    /// without mutating the lock file contents.
+    handles: HashMap<i64, std::fs::File>,
 }
 
 impl LockState {
     fn new() -> Self {
         LockState {
             next_id: 1,
-            active: HashMap::new(),
-            files: HashMap::new(),
+            handles: HashMap::new(),
         }
     }
 }
@@ -1150,9 +1151,16 @@ pub fn rt_mem_snapshot_open(args: &[Value]) -> Result<Value, CompileError> {
                     0o600,
                 )
             };
+            let open_err = if fd < 0 { Some(std::io::Error::last_os_error()) } else { None };
             unsafe { libc::close(parent_fd) };
             if fd < 0 {
-                return Ok(Value::Int(-1));
+                return Ok(Value::Int(
+                    if open_err.as_ref().is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+                        -2
+                    } else {
+                        -1
+                    },
+                ));
             }
             unsafe { std::fs::File::from_raw_fd(fd) }
         };
@@ -2873,34 +2881,22 @@ mod tests {
         assert_eq!(rt_file_unlock(&[h]).unwrap(), Value::Bool(true));
     }
 
-    /// Re-entrant handles share one file, released only after the last unlock.
+    /// Holding a lock refuses same-process contention and keeps an empty lock file untouched.
     #[test]
-    fn file_lock_reentrant_handles_preserve_exclusive_ownership() {
+    fn file_lock_contended_same_process_fails_and_preserves_empty_lock_file() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (supplied, lock) = lock_test_path(&dir);
+        fs::write(&lock, b"").expect("create empty lock file");
         let first = rt_file_lock(&lock_arg(&supplied, 0)).unwrap();
-        let second = rt_file_lock(&lock_arg(&supplied, 0)).unwrap();
         assert!(matches!(first, Value::Int(n) if n > 0));
-        assert!(matches!(second, Value::Int(n) if n > 0));
-        assert_ne!(first, second);
+        assert_eq!(fs::read(&lock).expect("read lock file").len(), 0);
+        let second = rt_file_lock(&lock_arg(&supplied, 0)).unwrap();
+        assert_eq!(second, Value::Int(-1));
         assert_eq!(rt_file_unlock(&[first]).unwrap(), Value::Bool(true));
-        let contender = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .open(&lock)
-            .expect("contender open");
-        assert!(
-            contender.try_lock().is_err(),
-            "first unlock released the shared OS lock"
-        );
-        drop(contender);
-        assert_eq!(rt_file_unlock(&[second]).unwrap(), Value::Bool(true));
-        let reacquired = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .open(&lock)
-            .expect("reacquire open");
-        reacquired.try_lock().expect("last unlock must release the OS lock");
+        assert_eq!(fs::read(&lock).expect("read lock file after unlock").len(), 0);
+        let reacquired = rt_file_lock(&lock_arg(&supplied, 0)).unwrap();
+        assert!(matches!(reacquired, Value::Int(n) if n > 0));
+        assert_eq!(rt_file_unlock(&[reacquired]).unwrap(), Value::Bool(true));
     }
 
     #[cfg(unix)]
@@ -4056,6 +4052,18 @@ pub fn rt_path_basename(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::text(basename.to_string()))
 }
 
+/// Final path component, with the runtime's '/'-only rules
+pub fn rt_path_filename(args: &[Value]) -> Result<Value, CompileError> {
+    let path = extract_path(args, 0)?;
+    Ok(Value::text(simple_runtime::value::path_component(&path, false).to_string()))
+}
+
+/// Extension of the final path component, without the dot
+pub fn rt_path_extension(args: &[Value]) -> Result<Value, CompileError> {
+    let path = extract_path(args, 0)?;
+    Ok(Value::text(simple_runtime::value::path_component(&path, true).to_string()))
+}
+
 /// Get dirname
 pub fn rt_path_dirname(args: &[Value]) -> Result<Value, CompileError> {
     let path = extract_path(args, 0)?;
@@ -4171,22 +4179,6 @@ pub fn rt_file_lock(args: &[Value]) -> Result<Value, CompileError> {
 
     let lock_path = std::path::PathBuf::from(path);
 
-    // Re-entrant same-process acquisition: the seed fires both unsafe lanes
-    // of process helpers, so a compiled file_lock executes twice and the
-    // second attempt previously deadlocked against the first. If this process
-    // already holds the lock for this path, hand out another handle to the
-    // same lock instead.
-    {
-        let mut state = LOCK_HANDLES.lock().unwrap();
-        let state = state.get_or_insert_with(LockState::new);
-        if state.files.contains_key(&lock_path) {
-            let handle = state.next_id;
-            state.next_id += 1;
-            state.active.insert(handle, lock_path);
-            return Ok(Value::Int(handle));
-        }
-    }
-
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(0) as u64);
     let mut backoff_ms = 10u64;
 
@@ -4197,16 +4189,13 @@ pub fn rt_file_lock(args: &[Value]) -> Result<Value, CompileError> {
         };
         match file.try_lock() {
             Ok(()) => {
-                // Informational only; the OS lock is the source of truth.
-                let mut f = &file;
-                let _ = f.set_len(0);
-                let _ = f.write_all(format!("{}:{}", std::process::id(), get_hostname()).as_bytes());
+                // Leave the lock file's contents untouched (matching the native C
+                // and Rust runtimes: e.g. `.publication.lock` must stay 0 bytes).
                 let mut state = LOCK_HANDLES.lock().unwrap();
                 let state = state.get_or_insert_with(LockState::new);
                 let handle = state.next_id;
                 state.next_id += 1;
-                state.files.insert(lock_path.clone(), file);
-                state.active.insert(handle, lock_path);
+                state.handles.insert(handle, file);
                 return Ok(Value::Int(handle));
             }
             Err(_) => {
@@ -4232,13 +4221,7 @@ pub fn rt_file_unlock(args: &[Value]) -> Result<Value, CompileError> {
 
     let mut state = LOCK_HANDLES.lock().unwrap();
     if let Some(state) = state.as_mut() {
-        if let Some(lock_path) = state.active.remove(&handle) {
-            // Release the OS lock only when no other handle (re-entrant
-            // same-process acquisition) still references it.
-            let still_held = state.active.values().any(|p| p == &lock_path);
-            if !still_held {
-                state.files.remove(&lock_path);
-            }
+        if state.handles.remove(&handle).is_some() {
             return Ok(Value::Bool(true));
         }
     }
@@ -5130,4 +5113,104 @@ pub fn rt_file_open_under_root_read_v1(args: &[Value]) -> Result<Value, CompileE
     let result = unsafe { simple_runtime::value::rt_file_open_under_root_read_v1(
         values[0] as *const u8, values[1], values[2] as *const u8, values[3]) };
     Ok(Value::Int(result))
+}
+
+pub fn rt_fd_stat_snapshot_v1(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 3 {
+        return Ok(Value::Int(-22));
+    }
+    let (Some(Value::Int(descriptor)), Some(Value::Int(out_addr)), Some(Value::Int(out_bytes))) =
+        (args.first(), args.get(1), args.get(2))
+    else {
+        return Ok(Value::Int(-22));
+    };
+    if *out_addr < 0 || (*out_addr != 0 && (*out_addr as usize) % std::mem::align_of::<u64>() != 0) {
+        return Ok(Value::Int(-22));
+    }
+    Ok(Value::Int(
+        simple_runtime::fd_stat_v1::rt_fd_stat_snapshot_v1(*descriptor, *out_addr, *out_bytes),
+    ))
+}
+
+#[cfg(all(test, unix))]
+mod fd_stat_snapshot_interp_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+
+    #[test]
+    fn rt_fd_stat_snapshot_v1_populates_regular_file_words_and_rejects_bad_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("spool-part.bin");
+        let mut file = std::fs::File::create(&target).expect("create file");
+        file.write_all(b"0123456789abcdef01234567").expect("write 24 bytes");
+        file.sync_all().expect("sync");
+        let fd = file.as_raw_fd() as i64;
+
+        let mut words = [0u64; 10];
+        let ptr = words.as_mut_ptr() as usize as i64;
+
+        let ok = rt_fd_stat_snapshot_v1(&[Value::Int(fd), Value::Int(ptr), Value::Int(80)])
+            .expect("call ok")
+            .as_int()
+            .expect("int status");
+        assert_eq!(ok, 0);
+        assert!(words[0] != 0 || words[1] != 0, "expected non-zero dev/ino identity");
+        assert_eq!(words[3], 24, "expected exact 24-byte size");
+        assert_eq!(words[9], 1, "expected RT_FD_STAT_KIND_V1_REGULAR == 1");
+
+        let bad_fd = rt_fd_stat_snapshot_v1(&[Value::Int(-1), Value::Int(ptr), Value::Int(80)])
+            .expect("bad fd call")
+            .as_int()
+            .expect("int status");
+        assert!(bad_fd < 0, "negative descriptor must fail closed");
+
+        let bad_len = rt_fd_stat_snapshot_v1(&[Value::Int(fd), Value::Int(ptr), Value::Int(79)])
+            .expect("bad len call")
+            .as_int()
+            .expect("int status");
+        assert_eq!(bad_len, -22);
+
+        let unaligned = rt_fd_stat_snapshot_v1(&[Value::Int(fd), Value::Int(ptr + 1), Value::Int(80)])
+            .expect("unaligned call")
+            .as_int()
+            .expect("int status");
+        assert_eq!(unaligned, -22);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod mem_snapshot_eexist_tests {
+    use super::*;
+
+    #[test]
+    fn rt_mem_snapshot_open_returns_minus_two_on_eexist_and_minus_one_on_other_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("snapshot.log");
+        let path_str = target.to_string_lossy().to_string();
+
+        let first = rt_mem_snapshot_open(&[Value::text(path_str.clone())])
+            .expect("first open ok")
+            .as_int()
+            .expect("int handle");
+        assert!(first >= 0, "expected valid handle, got {first}");
+        let closed = rt_mem_snapshot_close(&[Value::Int(first)])
+            .expect("close ok")
+            .as_int()
+            .expect("int close");
+        assert_eq!(closed, 1);
+
+        let dup = rt_mem_snapshot_open(&[Value::text(path_str)])
+            .expect("second open ok")
+            .as_int()
+            .expect("int code");
+        assert_eq!(dup, -2, "existing snapshot file must return -2 (EEXIST)");
+
+        let missing = dir.path().join("missing_dir").join("snapshot.log");
+        let missing_code = rt_mem_snapshot_open(&[Value::text(missing.to_string_lossy().to_string())])
+            .expect("missing parent ok")
+            .as_int()
+            .expect("int code");
+        assert_eq!(missing_code, -1, "non-EEXIST failure must return -1");
+    }
 }

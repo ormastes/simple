@@ -43,12 +43,27 @@ pub fn llm_runtime_live_chat_probe_jsonl_event(result: LlmRuntimeLiveChatProbeRe
     "," + jp("finish_reason", js(result.finish_reason_status)) +
     RB() + "\n"
 
+fn _has_disallowed_url_char(value: text) -> bool:
+    for b in value.bytes():
+        val c = b as i64
+        if c <= 32 or c == 127:
+            return true
+    false
+
 fn _endpoint_status(endpoint: text) -> text:
     val value = endpoint.trim()
     if value == "":
         return "missing"
-    if value.starts_with("http://") or value.starts_with("https://"):
-        if value.contains(" "):
+    if _has_disallowed_url_char(value):
+        return "invalid"
+    if value.starts_with("http://"):
+        val rest = value.slice(7, value.byte_len())
+        if rest == "" or rest.starts_with("/"):
+            return "invalid"
+        return "configured"
+    if value.starts_with("https://"):
+        val rest = value.slice(8, value.byte_len())
+        if rest == "" or rest.starts_with("/"):
             return "invalid"
         return "configured"
     "invalid"
@@ -90,15 +105,42 @@ fn _chat_reason(status: text, endpoint_status: text, http_status: i64, body: tex
 fn _looks_like_chat_response(body: text) -> bool:
     body.contains("\"choices\"") and body.contains("[") and body.contains("]")
 
+fn _bytes_match_at(hay: [u8], needle: [u8], pos: i64) -> bool:
+    if pos < 0 or pos + needle.len() > hay.len():
+        return false
+    var k: i64 = 0
+    while k < needle.len():
+        if hay[pos + k] != needle[k]:
+            return false
+        k = k + 1
+    true
+
+fn _find_bytes_from(hay: [u8], needle: [u8], start: i64) -> i64:
+    val nlen = needle.len()
+    if start < 0 or nlen == 0 or start + nlen > hay.len():
+        return -1
+    var i = start
+    val limit = hay.len() - nlen
+    while i <= limit:
+        if hay[i] == needle[0] and _bytes_match_at(hay, needle, i):
+            return i
+        i = i + 1
+    -1
+
+fn _is_json_ws(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
 fn _choice_count(body: text) -> i64:
+    val hay = body.bytes()
+    val needle = "\"message\"".bytes()
     var count: i64 = 0
     var i: i64 = 0
-    while i < body.len():
-        val next = _find_from(body, "\"message\"", i)
+    while i < hay.len():
+        val next = _find_bytes_from(hay, needle, i)
         if next < 0:
             return count
         count = count + 1
-        i = next + 9
+        i = next + needle.len()
     count
 
 fn _content_status(body: text, choice_count: i64) -> text:
@@ -116,33 +158,30 @@ fn _finish_reason_status(body: text, choice_count: i64) -> text:
         return "missing"
     finish
 
-fn _find_from(source: text, needle: text, start: i64) -> i64:
-    if start < 0 or start >= source.len():
-        return -1
-    val rest = source.slice(start, source.byte_len())
-    val found = rest.find(needle)
-    if found < 0:
-        return -1
-    start + found
-
 fn _string_field_value(source: text, key: text) -> text:
-    val key_start = source.find(key)
+    val hay = source.bytes()
+    val kbytes = key.bytes()
+    val key_start = _find_bytes_from(hay, kbytes, 0)
     if key_start < 0:
         return ""
-    var i = key_start + key.byte_len()
-    while i < source.len() and source.char_at(i) == " ":
+    var i = key_start + kbytes.len()
+    while i < hay.len() and _is_json_ws(hay[i] as i64):
         i = i + 1
-    if i >= source.len() or source.char_at(i) != ":":
+    if i >= hay.len() or (hay[i] as i64) != 58:
         return ""
     i = i + 1
-    while i < source.len() and source.char_at(i) == " ":
+    while i < hay.len() and _is_json_ws(hay[i] as i64):
         i = i + 1
-    if i >= source.len() or source.char_at(i) != "\"":
+    if i >= hay.len() or (hay[i] as i64) != 34:
         return ""
     i = i + 1
     val start = i
-    while i < source.len():
-        if source.char_at(i) == "\"":
+    while i < hay.len():
+        val b = hay[i] as i64
+        if b == 92:
+            i = i + 2
+            continue
+        if b == 34:
             return source.slice(start, i)
         i = i + 1
     ""

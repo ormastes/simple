@@ -235,3 +235,34 @@ main = 0
     let err = parse_and_eval(source).expect_err("missing method").to_string();
     assert!(err.contains("unknown static method nothere on class Out"), "got: {err}");
 }
+
+// Bug: doc/08_tracking/bug/interp_static_new_named_args_bound_by_position_2026-12-22.md
+#[test]
+fn static_new_and_make_preserve_named_argument_binding() {
+    let source = r#"
+struct P:
+    a: i64
+    static fn new(a: i64 = 0, b: i64 = 0, c: i64 = 0) -> P:
+        P(a: a * 100 + b * 10 + c)
+    static fn make(a: i64 = 0, b: i64 = 0, c: i64 = 0) -> P:
+        P(a: a * 100 + b * 10 + c)
+
+var eval_count = 0
+fn bump(v: i64) -> i64:
+    eval_count = eval_count + 1
+    v
+
+val r1 = P.new(a: 1, c: 5).a
+val r2 = P.new(c: 5, a: 1).a
+val r3 = P.new(c: 5, b: 2, a: 1).a
+val r4 = P.new(1, c: 5).a
+val r5 = P.make(a: 1, c: 5).a
+val r6 = P.new(c: bump(5), a: bump(1)).a
+val r7 = P::new(a: 1, c: 5).a
+val r8 = P::make(c: 5, a: 1).a
+
+main = if r1 == 105 and r2 == 105 and r3 == 125 and r4 == 105 and r5 == 105 and r6 == 105 and r7 == 105 and r8 == 105 and eval_count == 2: 0 else: 1
+"#;
+
+    assert_eq!(parse_and_eval(source).unwrap(), 0);
+}

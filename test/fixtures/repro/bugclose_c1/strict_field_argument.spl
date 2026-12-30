@@ -1,0 +1,55 @@
+# Strict ownership of a field argument, as native code built by the seed.
+# Lookups by a copied SymbolId missed: the field argument was refused.
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{SourceFile, CompileResult, driver_core_compile_options_default}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.driver.driver_hir_pipeline_support.{driver_admit_nogc_param_effects_v1}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_module_v1}
+
+fn _ownership_lower_and_type_module(parsed: ParserModule, path: text, registry: ModuleSurfacesByName) -> HirModule:
+    var lowering = HirLowering.with_filename(path)
+    lowering.module_surfaces = registry
+    val lowered = lowering.lower_module(parsed)
+    if lowering.errors.len() != 0: print "setup differs: lowering.errors.len()"
+    lowered
+
+fn ownership_source_context(body: text, strict: bool = true, name: text = "ownership_source") -> CompileContext:
+    val path = "testdata/{name}.spl"
+    val source = (if strict: "@no_gc(strict)\n" else: "") + body
+    val parsed = parse_full_frontend(source, path, name, Logger(level: 0))
+    if parsed.nogc_strict != strict: print "setup differs: parsed.nogc_strict"
+    val row = SourceFile(path: path, content: source, module_name: name)
+    var modules: Dict<text, ParserModule> = {}
+    modules[name] = parsed
+    val registry = module_surfaces_from_modules(modules, [row]).unwrap()
+    val actual: HirModule = _ownership_lower_and_type_module(parsed, path, registry)
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Interpret
+    val ctx = CompileContext.create(options)
+    ctx.hir_modules[name] = actual
+    ctx.validation_module_array = [actual]
+    driver_admit_nogc_param_effects_v1(ctx, registry.surfaces)
+    if ctx.error_count_value != 0: print "setup differs: ctx.error_count_value"
+    ctx
+
+fn ownership_source_module(body: text, strict: bool = true, name: text = "ownership_source") -> HirModule:
+    ownership_source_context(body, strict, name).hir_modules[name]
+
+val FIELD_ARGUMENT_SOURCE = "struct Point:\n    x: i64\n\nclass Cell:\n    y: i64\n\nval STEP = 3\n\nfn twice(n: i64) -> i64:\n    n * 2\n\nfn sum(point: Point, cell: Cell) -> i64:\n    twice(point.x) + twice(cell.y) + twice(STEP) + twice(twice(1))\n\nfn main() -> i64:\n    0\n"
+val GLOBAL_FIELD_SOURCE = "struct Box:\n    values: [i64]\n\nval BOX = Box(values: [1])\n\nfn total(values: [i64]) -> i64:\n    values[0]\n\nfn main() -> i64:\n    total(BOX.values)\n"
+
+fn main():
+    val field_errors = check_hir_ownership_module_v1(ownership_source_module(FIELD_ARGUMENT_SOURCE))
+    print "field argument errors {field_errors.len()}"
+    for error in field_errors: print error
+    val global_errors = check_hir_ownership_module_v1(ownership_source_module(GLOBAL_FIELD_SOURCE))
+    print "global field errors {global_errors.len()}"
+    for error in global_errors: print error

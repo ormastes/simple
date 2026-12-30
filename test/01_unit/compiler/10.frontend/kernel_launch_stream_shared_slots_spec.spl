@@ -1,0 +1,152 @@
+# @cover src/compiler/10.frontend/core/parser_expr.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# Tracks: doc/08_tracking/bug/kernel_launch_grammar_no_stream_slot_2026-08-25.md
+"""
+# Kernel-launch `<<<...>>>(...)` grammar supports optional `stream:` and `shared:` slots
+
+Exercises pure-Simple frontend parsing and flat-AST bridge lowering for GPU
+kernel launches (`ExprKind.KernelLaunch`):
+  - existing 2-slot syntax (labelled and positional)
+  - `stream:` named slot only
+  - `shared:` named slot only
+  - both `stream:` and `shared:` (order-independent labelled and 4-slot positional)
+  - clean diagnostics for unknown, duplicate, and missing required slots
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:parser
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.parser_types_expr.*
+
+fn expr_summary(e: Expr) -> text:
+    match e.kind:
+        case ExprKind.Ident(nm): "Ident(" + nm + ")"
+        case ExprKind.IntLit(v): "Int(" + v.to_text() + ")"
+        case ExprKind.TupleLit(items): "Tuple(" + items.len().to_text() + ")"
+        case ExprKind.Field(recv, fld): expr_summary(recv) + "." + fld
+        case ExprKind.Binary(_, l, r): "Bin(" + expr_summary(l) + "," + expr_summary(r) + ")"
+        case ExprKind.Call(callee, cargs): "Call(" + expr_summary(callee) + "," + cargs.len().to_text() + ")"
+        case ExprKind.KernelLaunch(kernel, grid, block, kargs):
+            var stream_part = "none"
+            var shared_part = "none"
+            var user_parts: [text] = []
+            for ka in kargs:
+                if ka.has_name and ka.name == ":stream":
+                    stream_part = expr_summary(ka.value)
+                elif ka.has_name and ka.name == ":shared":
+                    shared_part = expr_summary(ka.value)
+                elif ka.has_name:
+                    user_parts.push(ka.name + "=" + expr_summary(ka.value))
+                else:
+                    user_parts.push(expr_summary(ka.value))
+            "KernelLaunch(kernel=" + expr_summary(kernel) +
+                ",grid=" + expr_summary(grid) +
+                ",block=" + expr_summary(block) +
+                ",stream=" + stream_part +
+                ",shared=" + shared_part +
+                ",args=[" + user_parts.join(",") + "])"
+        case _: "Other"
+
+fn parse_first_stmt_summary(body_line: text) -> text:
+    val src = "fn main():\n    " + body_line + "\n"
+    val parsed = parse_full_frontend(src, "testdata/kernel_launch_slots.spl", "kernel_launch_slots", Logger(level: 0))
+    if parser_has_errors():
+        return "ERROR:" + parser_get_errors().join("; ")
+    val fn_opt = parsed.functions["main"]
+    if not fn_opt.?:
+        return "MISSING_MAIN"
+    val main_fn = fn_opt!
+    if main_fn.body.stmts.len() == 0:
+        return "EMPTY_BODY"
+    match main_fn.body.stmts[0].kind:
+        case StmtKind.Expr(e): expr_summary(e)
+        case StmtKind.Val(_, _, init): expr_summary(init)
+        case _: "OTHER_STMT"
+
+fn parse_launch_errors(body_line: text) -> text:
+    val src = "fn main():\n    " + body_line + "\n"
+    val _ = parse_full_frontend(src, "testdata/kernel_launch_err.spl", "kernel_launch_err", Logger(level: 0))
+    if not parser_has_errors():
+        return ""
+    parser_get_errors().join("; ")
+
+describe "kernel launch <<<>>> grammar slots":
+    it "parses existing 2-slot labelled and positional kernel launches":
+        expect(parse_first_stmt_summary("scale_kernel<<<grid: (2, 1, 1), block: (64, 1, 1)>>>(data_dev, n)")).to_equal(
+            "KernelLaunch(kernel=Ident(scale_kernel),grid=Tuple(3),block=Tuple(3),stream=none,shared=none,args=[Ident(data_dev),Ident(n)])"
+        )
+        expect(parse_first_stmt_summary("val r = k<<<16, 256>>>(x)")).to_equal(
+            "KernelLaunch(kernel=Ident(k),grid=Int(16),block=Int(256),stream=none,shared=none,args=[Ident(x)])"
+        )
+        expect(parse_first_stmt_summary("mod.kern<<<grid: 4, block: 32>>>()")).to_equal(
+            "KernelLaunch(kernel=Ident(mod).kern,grid=Int(4),block=Int(32),stream=none,shared=none,args=[])"
+        )
+
+    it "parses stream: named slot without shared:":
+        expect(parse_first_stmt_summary(
+            "scale_kernel<<<grid: (grid_size, 1, 1), block: (block_size, 1, 1), stream: stream>>>(data_dev, scale, n)"
+        )).to_equal(
+            "KernelLaunch(kernel=Ident(scale_kernel),grid=Tuple(3),block=Tuple(3),stream=Ident(stream),shared=none,args=[Ident(data_dev),Ident(scale),Ident(n)])"
+        )
+
+    it "parses shared: named slot without stream:":
+        expect(parse_first_stmt_summary(
+            "reduce_kernel<<<grid: 8, block: 128, shared: 1024>>>(buf)"
+        )).to_equal(
+            "KernelLaunch(kernel=Ident(reduce_kernel),grid=Int(8),block=Int(128),stream=none,shared=Int(1024),args=[Ident(buf)])"
+        )
+
+    it "parses both stream: and shared: in any labelled order and 4-slot positional order":
+        expect(parse_first_stmt_summary(
+            "reduce_kernel<<<grid: 4, block: 64, stream: st, shared: 512>>>(a, b)"
+        )).to_equal(
+            "KernelLaunch(kernel=Ident(reduce_kernel),grid=Int(4),block=Int(64),stream=Ident(st),shared=Int(512),args=[Ident(a),Ident(b)])"
+        )
+        expect(parse_first_stmt_summary(
+            "reduce_kernel<<<shared: 512, block: 64, stream: st, grid: 4>>>(a, b)"
+        )).to_equal(
+            "KernelLaunch(kernel=Ident(reduce_kernel),grid=Int(4),block=Int(64),stream=Ident(st),shared=Int(512),args=[Ident(a),Ident(b)])"
+        )
+        expect(parse_first_stmt_summary(
+            "reduce_kernel<<<4, 64, 512, st>>>(a, b)"
+        )).to_equal(
+            "KernelLaunch(kernel=Ident(reduce_kernel),grid=Int(4),block=Int(64),stream=Ident(st),shared=Int(512),args=[Ident(a),Ident(b)])"
+        )
+
+    it "allows shift and comparison operators inside slot expressions without premature >>> close":
+        expect(parse_first_stmt_summary(
+            "k<<<grid: n >> 2, block: 64, shared: 1 << 10>>>(x)"
+        )).to_equal(
+            "KernelLaunch(kernel=Ident(k),grid=Bin(Ident(n),Int(2)),block=Int(64),stream=none,shared=Bin(Int(1),Int(10)),args=[Ident(x)])"
+        )
+
+    it "rejects unknown named slots cleanly":
+        val err = parse_launch_errors("k<<<grid: 1, block: 32, device: 0>>>(x)")
+        expect(err).to_contain("unknown kernel launch slot 'device'")
+
+    it "rejects duplicate named slots cleanly":
+        expect(parse_launch_errors("k<<<grid: 1, block: 32, stream: s1, stream: s2>>>(x)")).to_contain(
+            "duplicate kernel launch slot 'stream'"
+        )
+        expect(parse_launch_errors("k<<<grid: 1, block: 32, shared: 64, shared: 128>>>(x)")).to_contain(
+            "duplicate kernel launch slot 'shared'"
+        )
+        expect(parse_launch_errors("k<<<grid: 1, grid: 2, block: 32>>>(x)")).to_contain(
+            "duplicate kernel launch slot 'grid'"
+        )
+        expect(parse_launch_errors("k<<<grid: 1, block: 32, block: 64>>>(x)")).to_contain(
+            "duplicate kernel launch slot 'block'"
+        )
+
+    it "rejects launches missing required grid or block slots":
+        expect(parse_launch_errors("k<<<grid: 1, stream: s>>>(x)")).to_contain(
+            "missing required 'block' slot"
+        )
+        expect(parse_launch_errors("k<<<block: 32, shared: 64>>>(x)")).to_contain(
+            "missing required 'grid' slot"
+        )

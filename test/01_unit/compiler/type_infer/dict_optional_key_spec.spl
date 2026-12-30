@@ -1,0 +1,143 @@
+# @req REQ-SSPEC-UNIT
+"""
+# W-DICT-OPTIONAL-KEY: a dictionary key that may be absent
+
+Decision 32 (2026-12-24). An absent key has no entry in a `Dict<K, V>`, so
+every operation with one stops the program. Type inference reports
+`[W-DICT-OPTIONAL-KEY]` for a key of static type `K?` at a read, a store, a
+method, `in` and a literal, and for a type written `Dict<K?, V>`. It is a
+warning until the places in the tree are repaired. A key that was narrowed or
+unwrapped, and a struct key with an optional field, are not reported.
+Bug: doc/08_tracking/bug/dict_absent_key_differs_per_lane_2026-12-24.md
+"""
+
+# @tag: unit, compiler, type_infer, dict
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source, SimpleSemanticCheckResult}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val DK_PRE = "struct Sid:\n    id: i64\n\nstruct Pin:\n    label: text?\n\nenum Tint:\n    Red\n    Blue\n\n"
+
+fn dk_source(body: text) -> text:
+    DK_PRE + "fn f(d: Dict<text, i64>, k: text?, s: text, ds: Dict<Sid, i64>, sk: Sid?, dp: Dict<Pin, i64>, p: Pin, dt: Dict<Tint, i64>, t: Tint?, xs: [i64?], o: i64?) -> i64:\n" + body + "\n"
+
+fn dk_kinds_of(lines: [text]) -> text:
+    var out = ""
+    for line in lines:
+        if line.contains("[W-DICT-OPTIONAL-KEY] ("):
+            out = out + line.split("[W-DICT-OPTIONAL-KEY] (")[1].split(")")[0] + ";"
+    out
+
+fn dk_kinds(body: text) -> text:
+    """What a default build reports, in order."""
+    var lowering = HirLowering.with_filename("dk.spl")
+    val hir = lowering.lower_module(parse_and_build_module(dk_source(body), "dk.spl"))
+    dk_kinds_of(collect_module_fn_value_receipt_v1("dk", hir).warnings)
+
+fn dk_check(body: text) -> SimpleSemanticCheckResult:
+    simple_semantic_check_source(dk_source(body), "dk.spl")
+
+describe "a dictionary key that may be absent":
+    it "warns at a read and at a store":
+        expect(dk_kinds("    d[k]")).to_equal("index;")
+        expect(dk_kinds("    ds[sk] + dt[t]")).to_equal("index;index;")
+        expect(dk_kinds("    var m: Dict<text, i64> = {}\n    m[k] = 1\n    m[k] += 1\n    m.len()")).to_equal("index;index;")
+        expect(dk_kinds("    var m = {}\n    m[k] = 1\n    m.len()")).to_equal("first key;")
+
+    it "goes on after a read, so later places of the function are counted":
+        expect(dk_kinds("    val a = d[k]\n    val b = ds[sk]\n    a + b")).to_equal("index;index;")
+
+    it "warns at the methods that take a key and at in":
+        expect(dk_kinds("    val a = d.get(k)\n    0")).to_equal("method get;")
+        expect(dk_kinds("    if d.contains_key(k) or d.has(k) or d.contains(k): 1 else: 0")).to_equal("method contains_key;method has;method contains;")
+        expect(dk_kinds("    if k in d: 1 else: 0")).to_equal("method contains;")
+        expect(dk_kinds("    var m: Dict<text, i64> = {}\n    m.remove(k)\n    m.len()")).to_equal("method remove;")
+
+    it "warns at a literal":
+        expect(dk_kinds("    val m = {k: 1}\n    m.len()")).to_equal("literal;")
+        expect(dk_kinds("    val m = {s: 1, k: 2}\n    m.len()")).to_equal("literal;")
+
+    it "warns at a written type with an optional key":
+        expect(dk_kinds("    val m: Dict<text?, i64> = {}\n    m.len()")).to_equal("declaration;")
+        expect(dk_kinds("    0\n\nfn g(m: Dict<i64?, i64>) -> [Dict<text?, i64>]:\n    []")).to_equal("declaration;declaration;")
+        expect(dk_kinds("    0\n\nstruct Box:\n    m: Dict<text, Dict<Sid?, i64>>\n\nclass Bag:\n    m: Dict<text?, i64>")).to_equal("declaration;declaration;")
+
+    it "is silent for a present key":
+        expect(dk_kinds("    d[s] + ds[Sid(id: 1)] + dt[Tint.Red] + (d.get(s) ?? 0)")).to_equal("")
+        expect(dk_kinds("    d[k ?? s] + d[k.unwrap()]")).to_equal("")
+        expect(dk_kinds("    if val x = k:\n        return d[x]\n    0")).to_equal("")
+        expect(dk_kinds("    if k.is_some():\n        return d[k]\n    0")).to_equal("")
+        expect(dk_kinds("    if k.is_none():\n        return 0\n    d[k]")).to_equal("")
+        expect(dk_kinds("    if k.?:\n        return d[k]\n    0")).to_equal("")
+
+    it "takes the left side of and and or for a guard of the right side":
+        expect(dk_kinds("    if k.is_some() and d.contains(k): 1 else: 0")).to_equal("")
+        expect(dk_kinds("    if k.is_none() or d.contains(k): 1 else: 0")).to_equal("")
+        expect(dk_kinds("    if k.is_some() or d.contains(k): 1 else: 0")).to_equal("method contains;")
+        expect(dk_kinds("    if k.is_none() and d.contains(k): 1 else: 0")).to_equal("method contains;")
+        expect(dk_kinds("    if s == s and d.contains(k): 1 else: 0")).to_equal("method contains;")
+
+    it "takes a comparison with None for a guard":
+        expect(dk_kinds("    if k == None: return 0\n    d[k]")).to_equal("")
+        expect(dk_kinds("    if None == k: return 0\n    d.get(k) ?? 0")).to_equal("")
+        expect(dk_kinds("    if k != None: d[k] else: 0")).to_equal("")
+        expect(dk_kinds("    if k == None or s == s: return 0\n    d[k]")).to_equal("")
+        expect(dk_kinds("    if k != None and not (sk == None): d[k] + ds[sk] else: 0")).to_equal("")
+        expect(dk_kinds("    if k == None: d[k] else: 0")).to_equal("index;")
+        expect(dk_kinds("    if k == None and s == s: return 0\n    d[k]")).to_equal("index;")
+        expect(dk_kinds("    if k != None: return 0\n    d[k]")).to_equal("index;")
+        expect(dk_kinds("    if s == s:\n        if k == None: return 0\n    d[k]")).to_equal("index;")
+        expect(dk_kinds("    if k == None: return 0\n    ds[sk]")).to_equal("index;")
+        expect(dk_kinds("    if s == s: return 1\n    elif k == None: return 0\n    else: return d[k]")).to_equal("")
+        expect(dk_kinds("    if k != None:\n        val a = 1\n    else: return 0\n    d[k]")).to_equal("")
+        expect(dk_kinds("    if k != None:\n        val a = 1\n    else:\n        val b = 1\n    d[k]")).to_equal("index;")
+
+    it "takes a var for present only inside the same condition":
+        expect(dk_kinds("    var v = k\n    if v.is_some() and d.contains(v): 1 else: 0")).to_equal("")
+        expect(dk_kinds("    var v = k\n    if v == None: return 0\n    v = None\n    d[v]")).to_equal("index;")
+
+    it "does not take a nil comparison for a guard, since None == nil is false in compiled code":
+        expect(dk_kinds("    if k != nil:\n        return d[k]\n    0")).to_equal("index;")
+
+    it "is silent for a struct key with an optional field, a value that may be absent, and an array":
+        expect(dk_kinds("    dp[p] + dp[Pin(label: None)]")).to_equal("")
+        expect(dk_kinds("    val m: Dict<text, i64?> = {}\n    m.len()")).to_equal("")
+        expect(dk_kinds("    if xs.contains(o): 1 else: 0")).to_equal("")
+
+    it "names the key type, the function and the ways out":
+        val lines = dk_check("    if d.contains_key(k): 1 else: 0").warnings
+        expect(lines.len()).to_equal(1)
+        expect(lines[0]).to_contain("a dictionary key of type `text?` in function `f`")
+        expect(lines[0]).to_contain("`if val k = key:`, `key ?? default` or `key.unwrap()`")
+
+    it "keeps an index an error of an explicit check, as the mismatch was":
+        val r = dk_check("    d[k]")
+        expect(dk_kinds_of(r.diagnostics)).to_equal("index;")
+        expect(dk_kinds_of(r.warnings)).to_equal("")
+
+    it "is printed by a default build, not only collected":
+        val (out, err, code) = process_run_bounded(self_exe_path() ?? "", ["run", "test/fixtures/compiler/optional_dict_key/warning_visible.spl"], 300000, 1048576)
+        expect(code).to_equal(0)
+        expect(out).to_contain("passed true")
+        expect(err).to_contain("[W-DICT-OPTIONAL-KEY] (index)")
+        expect(err).to_contain("[W-DICT-OPTIONAL-KEY] (method contains)")
+        expect(err).to_contain("[typecheck-count] W-DICT-OPTIONAL-KEY count=2 module=keys\n")
+
+    it "is printed by a shard worker of a bootstrap build, with a cold cache and from the cache":
+        # The interpreter, because the store of a JIT-compiled codec is refused.
+        val (_, err, code) = process_run_bounded("env", ["SIMPLE_EXECUTION_MODE=interpret", self_exe_path() ?? "", "run", "test/fixtures/compiler/optional_dict_key/warning_shard_worker.spl"], 300000, 1048576)
+        expect(code).to_equal(0)
+        val steps = err.split("STEP ")
+        expect(steps.len()).to_equal(3)
+        expect(steps[1]).to_contain("STATUS 1 errors=[]")
+        expect(steps[2]).to_contain("STATUS 0 errors=[]")
+        for step in [steps[1], steps[2]]:
+            # Ten of the twelve places, then the full number.
+            expect(step.split("[W-DICT-OPTIONAL-KEY] (index)").len()).to_equal(11)
+            expect(step).to_contain("[typecheck-count] W-DICT-OPTIONAL-KEY count=12 module=app.keys\n")

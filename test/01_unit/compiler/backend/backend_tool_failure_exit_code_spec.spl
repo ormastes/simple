@@ -1,0 +1,79 @@
+# Reproducer for backend_tool_failures_drop_exit_code_2026-12-23:
+# When a backend tool (clang, nm, lld, objcopy) cannot start or exits with
+# empty stderr, the returned error must name the tool and its exit code.
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{
+    dir_create_all, dir_remove_all, env_set_process, file_write, getpid,
+    process_run
+}
+use compiler.backend.baremetal_native_link.{link_baremetal_native_v1}
+
+fn _work_dir(tag: text) -> text:
+    val d = get_temp_dir().replace("\\", "/") + "/simple_b62_{tag}_{getpid()}"
+    val _ok = dir_create_all(d)
+    d
+
+describe "backend tool failures include tool name and exit code":
+    it "reports tool path, exit code, and no-diagnostic when crt0 clang cannot start":
+        step("given CLANG pointing to a missing binary when link_baremetal_native_v1 assembles crt0 then Err names the tool and exit code")
+        val work = _work_dir("missing_clang")
+        val missing_clang = work + "/no_such_clang_b62"
+        val out_bin = work + "/out.elf"
+        env_set_process("CLANG", missing_clang)
+        env_set_process("SIMPLE_BAREMETAL_CRT0_OBJ", "")
+        env_set_process("SIMPLE_BAREMETAL_RUNTIME_DIR", "")
+        val res = link_baremetal_native_v1([work + "/dummy.o"], out_bin, "x86_64", [])
+        env_set_process("CLANG", "")
+        val _rm = dir_remove_all(work)
+        expect(res.is_err()).to_equal(true)
+        val msg = res.unwrap_err()
+        expect(msg).to_contain(missing_clang)
+        expect(msg).to_contain("exit code")
+        expect(msg).to_contain("no diagnostic")
+
+    it "reports tool path and exit code 42 when crt0 clang exits silently":
+        step("given CLANG script exiting 42 with empty stderr when link_baremetal_native_v1 runs then Err reports exit code 42")
+        val work = _work_dir("silent_clang")
+        val fake_clang = work + "/fake_clang.sh"
+        expect(file_write(fake_clang, "#!/bin/sh\nexit 42\n")).to_equal(true)
+        val (_co, _ce, chmod_rc) = process_run("chmod", ["+x", fake_clang])
+        expect(chmod_rc).to_equal(0)
+        val out_bin = work + "/out.elf"
+        env_set_process("CLANG", fake_clang)
+        env_set_process("SIMPLE_BAREMETAL_CRT0_OBJ", "")
+        env_set_process("SIMPLE_BAREMETAL_RUNTIME_DIR", "")
+        val res = link_baremetal_native_v1([work + "/dummy.o"], out_bin, "x86_64", [])
+        env_set_process("CLANG", "")
+        val _rm = dir_remove_all(work)
+        expect(res.is_err()).to_equal(true)
+        val msg = res.unwrap_err()
+        expect(msg).to_contain(fake_clang)
+        expect(msg).to_contain("exit code 42")
+        expect(msg).to_contain("no diagnostic")
+
+    it "reports ld.lld path, exit code, and no-diagnostic when baremetal link fails silently":
+        step("given SIMPLE_BAREMETAL_LD pointing to a silent exit-19 script when link_baremetal_native_v1 links then Err names the tool and exit code 19")
+        val work = _work_dir("silent_lld")
+        val fake_lld = work + "/fake_lld.sh"
+        expect(file_write(fake_lld, "#!/bin/sh\nexit 19\n")).to_equal(true)
+        val (_co, _ce, chmod_rc) = process_run("chmod", ["+x", fake_lld])
+        expect(chmod_rc).to_equal(0)
+        val dummy_obj = work + "/dummy.o"
+        expect(file_write(dummy_obj, "x")).to_equal(true)
+        val out_bin = work + "/out.elf"
+        env_set_process("SIMPLE_BAREMETAL_LD", fake_lld)
+        env_set_process("SIMPLE_BAREMETAL_CRT0_OBJ", dummy_obj)
+        env_set_process("SIMPLE_BAREMETAL_RUNTIME_OBJ", dummy_obj)
+        val res = link_baremetal_native_v1([dummy_obj], out_bin, "x86_64", [])
+        env_set_process("SIMPLE_BAREMETAL_LD", "")
+        env_set_process("SIMPLE_BAREMETAL_CRT0_OBJ", "")
+        env_set_process("SIMPLE_BAREMETAL_RUNTIME_OBJ", "")
+        val _rm = dir_remove_all(work)
+        expect(res.is_err()).to_equal(true)
+        val msg = res.unwrap_err()
+        expect(msg).to_contain(fake_lld)
+        expect(msg).to_contain("exit code 19")
+        expect(msg).to_contain("no diagnostic")

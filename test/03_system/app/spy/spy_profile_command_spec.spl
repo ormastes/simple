@@ -29,7 +29,7 @@ The V2 command also reports discontinuities, invalid timing, unsequenced
 events, capacity drops, unsupported records and invalid edges. All loss
 and validity counters must be zero for `status: complete`.
 
-Exit codes: 0 after printing a profile, 1 when the trace file does not exist,
+Exit codes: 0 after printing a profile, 1 when the trace file is missing, is a directory, or cannot be read,
 2 for a usage error. The child scenarios run `simple run src/app/spy/main.spl`
 with the binary running the spec. Each recording gets a separate process.
 Check the V2 status line even on exit 0. Two Loss records disclose seven
@@ -45,7 +45,8 @@ use std.spec.step
 use std.spec.*
 use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
 use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
-use std.nogc_sync_mut.io_runtime.{file_write_bytes, dir_create_all, dir_remove_all, getpid}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes_result, file_write_bytes, dir_create_all, dir_remove_all, getpid, host_os}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use app.io.cli_ops.{cli_kernel_executable_path, _cli_process_run}
 use app.spy.main.{run_spy_cli_v1, spy_profile_report_v1, spy_profile_lines_v1, spy_decode_trace_v1}
 
@@ -77,9 +78,12 @@ fn work_dir() -> text:
     dir_create_all(dir)
     dir
 
+fn run_spy_profile_cmd(path: text) -> (text, text, i64):
+    _cli_process_run(cli_kernel_executable_path(), ["run", "src/app/spy/main.spl", "profile", path])
+
 fn run_profile_child(path: text, bytes: [u8]) -> text:
     expect(file_write_bytes(path, bytes)).to_equal(true)
-    val (out, _err, code) = _cli_process_run(cli_kernel_executable_path(), ["run", "src/app/spy/main.spl", "profile", path])
+    val (out, _err, code) = run_spy_profile_cmd(path)
     expect(code).to_equal(0)
     out
 
@@ -197,6 +201,84 @@ describe "simple spy profile":
         expect(run_spy_cli_v1(["log", path])).to_equal(2)
         expect(run_spy_cli_v1(["profile"])).to_equal(2)
         dir_remove_all(dir)
+
+    it "distinguishes a readable empty trace from a directory or missing input":
+        # @req REQ-SSPEC-SYSTEM
+        val dir = work_dir()
+        val path = dir + "/empty.trace"
+        val missing = dir + "/missing.trace"
+        step("profile a readable zero-byte file through the spy CLI entry")
+        expect(file_write_bytes(path, [])).to_equal(true)
+        val (empty_out, _empty_err, empty_code) = run_spy_profile_cmd(path)
+        expect(empty_code).to_equal(0)
+        expect(empty_out).to_contain("spy profile: 0 event(s), 0 function(s)")
+        expect_profile_footer(empty_out, 0, 0, 0, "status: complete")
+
+        step("reject an existing directory without emitting profile status")
+        val (dir_out, _dir_err, dir_code) = run_spy_profile_cmd(dir)
+        expect(dir_code).to_equal(1)
+        expect(dir_out).to_contain("spy-error: trace file read failed: {dir}")
+        expect(dir_out.contains("status:")).to_equal(false)
+
+        step("preserve the separate missing trace diagnostic")
+        val (missing_out, _missing_err, missing_code) = run_spy_profile_cmd(missing)
+        expect(missing_code).to_equal(1)
+        expect(missing_out).to_contain("spy-error: trace file not found: {missing}")
+        expect(missing_out.contains("status:")).to_equal(false)
+        dir_remove_all(dir)
+
+    it "refuses a regular trace file whose bytes cannot be read":
+        # @req REQ-SSPEC-SYSTEM
+        if host_os() != "linux":
+            pending("BLOCKED: this fixture requires Linux file mode enforcement")
+            return
+        val (uid, _uid_err, uid_code) = _cli_process_run("id", ["-u"])
+        expect(uid_code).to_equal(0)
+        if uid.trim() == "0":
+            pending("BLOCKED: mode-zero file reads require a non-root user")
+            return
+        val dir = work_dir()
+        val path = dir + "/unreadable.trace"
+        step("deny reads to an existing regular trace containing real bytes")
+        val written = file_write_bytes(path, encode(nested()))
+        if not written:
+            dir_remove_all(dir)
+            expect(written).to_equal(true)
+            return
+        val (orig_mode_out, _m_err, orig_mode_code) = _cli_process_run("stat", ["-c", "%a", path])
+        val orig_mode = orig_mode_out.trim()
+        if orig_mode_code != 0 or orig_mode == "":
+            dir_remove_all(dir)
+            expect(orig_mode_code).to_equal(0)
+            return
+        val (_ch0_out, _ch0_err, restricted) = _cli_process_run("chmod", ["000", path])
+        val regular = file_is_regular_no_follow(path)
+        val (obs_mode_out, _o_err, obs_mode_code) = _cli_process_run("stat", ["-c", "%a", path])
+        val obs = obs_mode_out.trim()
+        val mode_zero = obs_mode_code == 0 and (obs == "0" or obs == "00" or obs == "000" or obs == "0000")
+        val denied = restricted == 0 and regular and mode_zero and file_read_bytes_result(path).is_err()
+        var output = ""
+        var status: i64 = 0
+        if denied:
+            val (out, _err, code) = run_spy_profile_cmd(path)
+            output = out
+            status = code
+        val (_chr_out, _chr_err, restored) = _cli_process_run("chmod", [orig_mode, path])
+        val removed = dir_remove_all(dir)
+        if restricted != 0 or not regular or not mode_zero or restored != 0 or not removed:
+            expect(restricted).to_equal(0)
+            expect(regular).to_equal(true)
+            expect(mode_zero).to_equal(true)
+            expect(restored).to_equal(0)
+            expect(removed).to_equal(true)
+            return
+        if not denied:
+            pending("BLOCKED: this host permits a read despite mode zero")
+            return
+        expect(status).to_equal(1)
+        expect(output).to_contain("spy-error: trace file read failed: {path}")
+        expect(output.contains("spy profile:")).to_equal(false)
+        expect(output.contains("status:")).to_equal(false)
 
     it "runs as a separate process and prints the profile on stdout":
         # @req REQ-SSPEC-SYSTEM

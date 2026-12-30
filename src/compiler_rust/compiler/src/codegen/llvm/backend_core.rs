@@ -39,6 +39,10 @@ pub struct LlvmBackend {
     pub(super) cpu: TargetCpu,
     /// Enable coverage instrumentation
     pub(super) coverage_enabled: bool,
+    /// Set by the in-process JIT (`LlvmJitCompiler`) only, like Cranelift's
+    /// `CodegenBackend::jit_runtime_errors`: `a[i] = v` outside the array is a
+    /// runtime error. Objects keep the writer's false.
+    pub(in crate::codegen) jit_runtime_errors: bool,
     /// Memory-order mode of the function currently being compiled, set from
     /// its `@volatile` / `@no_reorder` attributes at the top of
     /// `compile_function` (design A.2, `asm_embedded_hal_and_dual_run.md`):
@@ -69,8 +73,13 @@ pub struct LlvmBackend {
     pub(super) runtime_shadow_exports: std::sync::Arc<std::collections::HashSet<String>>,
     /// Per-module use map from `use` statements
     pub(super) use_map: std::collections::HashMap<String, String>,
-    /// Return types for functions declared in the current MIR module.
+    /// Result types of the functions this module calls but does not declare,
+    /// keyed by the names its calls use after mangling.
+    pub(super) imported_return_types: std::collections::HashMap<String, crate::hir::TypeId>,
+    /// Return types for functions declared in or imported by the current MIR module.
     pub(super) function_return_types: RefCell<std::collections::HashMap<String, crate::hir::TypeId>>,
+    /// Integer literals of the function being compiled, see `literal_int_vregs`.
+    pub(super) literal_vregs: RefCell<std::collections::HashSet<crate::mir::VReg>>,
     /// Functions that have an actual MIR body in the current module.
     pub(super) bodied_functions: RefCell<std::collections::HashSet<String>>,
     /// `@abi("system")` externs declared stdcall on Windows x86: name -> return TypeId
@@ -88,6 +97,12 @@ pub struct LlvmBackend {
     /// for split-unit builds (`impl Trait2 for S` in another compilation unit).
     pub(super) global_vtable_trait_redirects:
         std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
+    /// Declaration kind per named aggregate (`true` = value `struct`, `false` = `class`).
+    pub(super) type_value_kinds: RefCell<std::collections::HashMap<String, bool>>,
+    /// Snapshot of the MIR module's HIR type registry for value-struct field layout packing.
+    pub(super) type_registry: RefCell<crate::hir::TypeRegistry>,
+    /// True when the current module explicitly tests runtime struct/class type IDs.
+    pub(super) module_tests_struct_types: std::cell::Cell<bool>,
 }
 
 // M4 (LLVM mem-infra lane): `SIMPLE_MEM_ASAN=1` gate for AddressSanitizer
@@ -366,6 +381,7 @@ impl LlvmBackend {
                 opt_level,
                 cpu,
                 coverage_enabled: false,
+                jit_runtime_errors: false,
                 mem_order_mode: std::cell::Cell::new(0),
                 module: RefCell::new(None),
                 builder: RefCell::new(None),
@@ -376,12 +392,17 @@ impl LlvmBackend {
                 data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
                 runtime_shadow_exports: Default::default(),
                 use_map: std::collections::HashMap::new(),
+                imported_return_types: std::collections::HashMap::new(),
                 function_return_types: RefCell::new(std::collections::HashMap::new()),
+                literal_vregs: RefCell::new(std::collections::HashSet::new()),
                 bodied_functions: RefCell::new(std::collections::HashSet::new()),
                 system_abi_rets: RefCell::new(std::collections::HashMap::new()),
                 module_prefix: None,
                 vtable_trait_redirects: RefCell::new(std::collections::BTreeMap::new()),
                 global_vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
+                type_value_kinds: RefCell::new(std::collections::HashMap::new()),
+                type_registry: RefCell::new(crate::hir::TypeRegistry::new()),
+                module_tests_struct_types: std::cell::Cell::new(false),
             })
         }
     }
@@ -389,6 +410,12 @@ impl LlvmBackend {
     /// Set the import map for cross-module function resolution
     pub fn set_import_map(&mut self, map: std::sync::Arc<std::collections::HashMap<String, String>>) {
         self.import_map = map;
+    }
+
+    /// Result types of imported functions, the counterpart of Cranelift's
+    /// `set_function_return_types`. Local declarations remain authoritative.
+    pub fn set_function_return_types(&mut self, types: std::collections::HashMap<String, crate::hir::TypeId>) {
+        self.imported_return_types = types;
     }
 
     pub fn set_fn_arities(&mut self, arities: std::sync::Arc<std::collections::HashMap<String, usize>>) {
@@ -631,6 +658,17 @@ impl LlvmBackend {
 
     #[cfg(feature = "llvm")]
     pub(in crate::codegen::llvm) fn declare_globals(&self, module_ir: &MirModule) {
+        // HIR records an f32 initializer as f32 bits in the low half. A word of
+        // this backend carries an f32 as the bits of its f64 value (see
+        // `coerce_value_to_type`), so raw f32 bits read back as 0.0.
+        // doc/08_tracking/bug/float_slot_assign_width_mismatch_2026-12-22.md
+        let global_init_word = |ty: crate::hir::TypeId, raw: i64| -> u64 {
+            if ty == crate::hir::TypeId::F32 {
+                f64::from(f32::from_bits(raw as u32)).to_bits()
+            } else {
+                raw as u64
+            }
+        };
         let m = self.module.borrow();
         let Some(m) = m.as_ref() else {
             return;
@@ -651,6 +689,7 @@ impl LlvmBackend {
                 || module_ir.global_init_arrays.contains_key(name)
                 || module_ir.global_init_functions.contains_key(name)
                 || module_ir.global_init_structs.contains_key(name)
+                || module_ir.dynamic_init_globals.contains(name)
             {
                 return true;
             }
@@ -663,7 +702,7 @@ impl LlvmBackend {
             false
         };
 
-        for (name, _ty, is_mutable) in &module_ir.globals {
+        for (name, ty, is_mutable) in &module_ir.globals {
             // Extern/runtime functions are modeled as globals in MIR so GlobalLoad
             // can treat them as values, but they must not become LLVM data globals.
             // A same-named data global makes later call lowering add suffixed
@@ -690,7 +729,7 @@ impl LlvmBackend {
                 let init = module_ir
                     .global_init_values
                     .get(name)
-                    .map(|v| rv_type.const_int(*v as u64, true))
+                    .map(|v| rv_type.const_int(global_init_word(*ty, *v), true))
                     .unwrap_or_else(|| rv_type.const_zero());
                 global.set_initializer(&init);
                 global.set_linkage(inkwell::module::Linkage::External);
@@ -715,9 +754,9 @@ impl LlvmBackend {
                             }
                         }
                     }
-                    let (name, is_store) = match inst {
-                        crate::mir::MirInst::GlobalLoad { global_name, .. } => (global_name, false),
-                        crate::mir::MirInst::GlobalStore { global_name, .. } => (global_name, true),
+                    let (name, ty, is_store) = match inst {
+                        crate::mir::MirInst::GlobalLoad { global_name, ty, .. } => (global_name, *ty, false),
+                        crate::mir::MirInst::GlobalStore { global_name, ty, .. } => (global_name, *ty, true),
                         _ => continue,
                     };
                     if module_ir.extern_fn_names.contains(name) {
@@ -736,7 +775,7 @@ impl LlvmBackend {
                     let global = m.add_global(rv_type, None, name);
                     global.set_constant(!is_store);
                     if let Some(value) = local_init {
-                        global.set_initializer(&rv_type.const_int(*value as u64, true));
+                        global.set_initializer(&rv_type.const_int(global_init_word(ty, *value), true));
                     }
                     global.set_linkage(inkwell::module::Linkage::External);
                 }
@@ -825,7 +864,7 @@ impl LlvmBackend {
     /// global. The linker's `generate_init_caller` discovers `__module_init_*` and
     /// aggregates them into `__simple_call_module_inits`.
     #[cfg(feature = "llvm")]
-    fn generate_module_init(&self, module_ir: &MirModule) -> Result<(), CompileError> {
+    pub(in crate::codegen::llvm) fn generate_module_init(&self, module_ir: &MirModule) -> Result<(), CompileError> {
         use inkwell::AddressSpace;
 
         if std::env::var("SIMPLE_DEBUG_MODINIT").is_ok() {
@@ -840,24 +879,74 @@ impl LlvmBackend {
             );
         }
 
-        if module_ir.global_init_strings.is_empty()
-            && module_ir.global_init_arrays.is_empty()
-            && module_ir.global_init_functions.is_empty()
-            && module_ir.global_init_structs.is_empty()
-        {
-            return Ok(());
-        }
-
         let m = self.module.borrow();
         let Some(m) = m.as_ref() else {
             return Ok(());
         };
+        let init_name = crate::codegen::common_backend::module_init_symbol(self.module_prefix.as_deref());
+
+        // Collect defined 0-arg `__module_init_*_dynamic` helpers already emitted
+        // into this LLVM module so the owner `__module_init_<prefix>` calls them
+        // (matching Cranelift's `find_dynamic_init_func_ids` and the linker's
+        // deduplication in `order_module_init_symbols`).
+        let is_callable_dynamic_init = |name: &str, f: &inkwell::values::FunctionValue<'static>| -> bool {
+            name != init_name && f.count_basic_blocks() > 0 && f.count_params() == 0
+        };
+        let mut dynamic_init_fns: Vec<inkwell::values::FunctionValue<'static>> = Vec::new();
+        let mut seen_dyn_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(mod_name) = module_ir.name.as_deref() {
+            let entry_dyn = crate::codegen::common_backend::make_module_init_dynamic_name(mod_name);
+            if let Some(f) = m.get_function(&entry_dyn) {
+                if is_callable_dynamic_init(&entry_dyn, &f) && seen_dyn_names.insert(entry_dyn) {
+                    dynamic_init_fns.push(f);
+                }
+            }
+        }
+        if let Some(f) = m.get_function("__module_init_dynamic") {
+            if is_callable_dynamic_init("__module_init_dynamic", &f)
+                && seen_dyn_names.insert("__module_init_dynamic".to_string())
+            {
+                dynamic_init_fns.push(f);
+            }
+        }
+        let mut other_dyn_names: Vec<String> = Vec::new();
+        let mut func_opt = m.get_first_function();
+        while let Some(f) = func_opt {
+            if let Ok(name) = f.get_name().to_str() {
+                if name.starts_with("__module_init_")
+                    && name.ends_with("_dynamic")
+                    && name != init_name
+                    && !name.contains("_dynamic_optional_")
+                    && !seen_dyn_names.contains(name)
+                    && is_callable_dynamic_init(name, &f)
+                {
+                    other_dyn_names.push(name.to_string());
+                }
+            }
+            func_opt = f.get_next_function();
+        }
+        other_dyn_names.sort();
+        for name in other_dyn_names {
+            if seen_dyn_names.insert(name.clone()) {
+                if let Some(f) = m.get_function(&name) {
+                    dynamic_init_fns.push(f);
+                }
+            }
+        }
+
+        if module_ir.global_init_strings.is_empty()
+            && module_ir.global_init_arrays.is_empty()
+            && module_ir.global_init_functions.is_empty()
+            && module_ir.global_init_structs.is_empty()
+            && dynamic_init_fns.is_empty()
+        {
+            return Ok(());
+        }
+
         let ctx = self.context_ref();
         let builder = ctx.create_builder();
         let i64_type = self.runtime_int_type();
         let ptr_type = ctx.ptr_type(AddressSpace::default());
-
-        let init_name = crate::codegen::common_backend::module_init_symbol(self.module_prefix.as_deref());
 
         let void_type = ctx.void_type();
         let fn_type = void_type.fn_type(&[], false);
@@ -1106,13 +1195,12 @@ impl LlvmBackend {
                     // Boxed zero is `0 << 3` == 0, so pushing raw 0 is identical.
                     array = emit_zero_fill_loop(array_push, array, capacity, "init_iarr_zfill", fam_push)?;
                 } else {
+                    let value_int = get_rt("rt_value_int", 1);
                     for value in &init.values {
-                        // Box small ints: raw << 3 (matches cranelift compile path).
+                        // Box ints via runtime helper so wide (>61-bit signed) values
+                        // are heap-boxed instead of truncated by `raw << 3`.
                         let raw = i64_type.const_int(*value as u64, true);
-                        let shift = i64_type.const_int(3, false);
-                        let boxed = builder
-                            .build_left_shift(raw, shift, "box")
-                            .map_err(|e| crate::error::factory::llvm_build_failed("init box shl", &e))?;
+                        let boxed = call_i64(value_int, &[raw], "init_int")?;
                         let pushed = call_i64(array_push, &[array, boxed], "init_iarr_push")?;
                         if fam_push {
                             array = pushed;
@@ -1213,13 +1301,61 @@ impl LlvmBackend {
         let mut sorted_structs: Vec<_> = module_ir.global_init_structs.iter().collect();
         sorted_structs.sort_by_key(|(name, _)| (*name).clone());
         if !sorted_structs.is_empty() {
+            let mut first_vtable_by_struct: std::collections::HashMap<&str, &str> =
+                std::collections::HashMap::new();
+            for (_, struct_name, symbol, _, _) in &module_ir.vtable_impls {
+                first_vtable_by_struct
+                    .entry(struct_name.as_str())
+                    .or_insert(symbol.as_str());
+            }
+            let module_tests_struct_types = self.module_tests_struct_types.get()
+                || m.get_function("rt_struct_check_type").is_some();
             let alloc = get_rt("rt_alloc", 1);
             for (global_name, init) in sorted_structs {
-                let size = (init.fields.len().max(1) * 8) as u64;
-                let struct_pi = call_i64(alloc, &[i64_type.const_int(size, false)], "init_struct")?;
+                let vtable_symbol = init
+                    .struct_name
+                    .as_deref()
+                    .and_then(|n| first_vtable_by_struct.get(n).copied());
+                let header_bytes: u64 = if vtable_symbol.is_some() { 8 } else { 0 };
+                let size = ((init.fields.len() * 8) as u64 + header_bytes).max(8);
+                let is_val_struct = init.struct_name.as_deref().is_some_and(|n| {
+                    crate::codegen::shared::is_value_struct_name(&self.type_value_kinds.borrow(), n)
+                });
+                let emit_typed = !self.target.is_baremetal() && (is_val_struct || module_tests_struct_types);
+                let struct_pi = if let (Some(name), true) = (init.struct_name.as_deref(), emit_typed) {
+                    let alloc_typed = get_rt("rt_struct_alloc_typed", 2);
+                    let tid = i64_type.const_int(
+                        crate::codegen::shared::struct_alloc_flags(Some(name), is_val_struct) as u64,
+                        false,
+                    );
+                    let cs = builder
+                        .build_call(
+                            alloc_typed,
+                            &[i64_type.const_int(size, false).into(), tid.into()],
+                            "init_struct_typed",
+                        )
+                        .map_err(|e| crate::error::factory::llvm_build_failed("init_struct_typed", &e))?;
+                    match cs.try_as_basic_value().basic() {
+                        Some(v) => self.ptr_result_to_word(v, &builder)?.into_int_value(),
+                        None => i64_type.const_int(0, false),
+                    }
+                } else {
+                    call_i64(alloc, &[i64_type.const_int(size, false)], "init_struct")?
+                };
                 let struct_ptr = builder
                     .build_int_to_ptr(struct_pi, ptr_type, "struct_ptr")
                     .map_err(|e| crate::error::factory::llvm_build_failed("struct inttoptr", &e))?;
+                if let Some(symbol) = vtable_symbol {
+                    let vtable = m.get_global(symbol).unwrap_or_else(|| {
+                        let array_type = ptr_type.array_type(1);
+                        let global = m.add_global(array_type, None, symbol);
+                        global.set_linkage(inkwell::module::Linkage::External);
+                        global
+                    });
+                    builder
+                        .build_store(struct_ptr, vtable.as_pointer_value())
+                        .map_err(|e| crate::error::factory::llvm_build_failed("struct store vtable", &e))?;
+                }
                 for (idx, field) in init.fields.iter().enumerate() {
                     let field_val = match field {
                         crate::hir::HirGlobalFieldInit::Value(v) => i64_type.const_int(*v as u64, true),
@@ -1239,7 +1375,7 @@ impl LlvmBackend {
                             .build_gep(
                                 ctx.i8_type(),
                                 struct_ptr,
-                                &[ctx.i32_type().const_int((idx * 8) as u64, false)],
+                                &[ctx.i32_type().const_int(header_bytes + (idx * 8) as u64, false)],
                                 "field_slot",
                             )
                             .map_err(|e| crate::error::factory::llvm_build_failed("struct gep", &e))?
@@ -1248,8 +1384,18 @@ impl LlvmBackend {
                         .build_store(slot, field_val)
                         .map_err(|e| crate::error::factory::llvm_build_failed("struct store", &e))?;
                 }
-                store_to_global(global_name, struct_pi)?;
+                let tagged_struct = builder
+                    .build_or(struct_pi, i64_type.const_int(1, false), "struct_tagged")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("or struct tag", &e))?;
+                store_to_global(global_name, tagged_struct)?;
             }
+        }
+
+        for dyn_fn in &dynamic_init_fns {
+            // Pass empty call name "" — LLVM rejects non-empty names on void-returning calls.
+            builder
+                .build_call(*dyn_fn, &[], "")
+                .map_err(|e| crate::error::factory::llvm_build_failed("call dynamic module init", &e))?;
         }
 
         builder
@@ -2124,6 +2270,26 @@ mod tests {
         }
     }
 
+    /// float_slot_assign_width_mismatch_2026-12-22: HIR records an f32 global's
+    /// initializer as f32 bits; this backend reads the slot as f64 bits.
+    #[test]
+    fn f32_global_initializer_is_stored_as_its_f64_word() {
+        let mut backend = LlvmBackend::new(Target::new(TargetArch::X86_64, TargetOS::Linux)).unwrap();
+        backend.create_module("f32_global").unwrap();
+        let mut mir = MirModule::new();
+        for (name, ty, bits) in [("G", TypeId::F32, 1.5f32.to_bits() as i64), ("D", TypeId::F64, 2.5f64.to_bits() as i64)] {
+            mir.globals.push((name.to_string(), ty, true));
+            mir.local_globals.insert(name.to_string());
+            mir.global_init_values.insert(name.to_string(), bits);
+        }
+        backend.declare_globals(&mir);
+        let ir = backend.get_ir().unwrap();
+        for (name, value) in [("G", 1.5f64), ("D", 2.5f64)] {
+            let want = format!("@{name} = global i64 {}", value.to_bits() as i64);
+            assert!(ir.contains(&want), "missing `{want}` in {ir}");
+        }
+    }
+
     #[test]
     fn global_load_declares_only_exact_known_imported_functions() {
         let mut backend = LlvmBackend::new(Target::new(TargetArch::X86_64, TargetOS::Linux)).unwrap();
@@ -2306,6 +2472,12 @@ impl NativeBackend for LlvmBackend {
 
         #[cfg(feature = "llvm")]
         self.declare_system_abi_externs(module)?;
+        *self.type_value_kinds.borrow_mut() = module.type_value_kinds.clone();
+        *self.type_registry.borrow_mut() = module.type_registry.clone();
+        self.module_tests_struct_types.set(
+            referenced_function_names.contains("rt_struct_check_type")
+                || referenced_function_names.contains("rt_struct_type_id"),
+        );
         #[cfg(feature = "llvm")]
         self.declare_globals(module);
         #[cfg(feature = "llvm")]
@@ -2313,7 +2485,7 @@ impl NativeBackend for LlvmBackend {
 
         // First pass: forward-declare all function signatures
         // This is necessary so that functions can call each other regardless of compilation order
-        self.function_return_types.borrow_mut().clear();
+        *self.function_return_types.borrow_mut() = std::mem::take(&mut self.imported_return_types);
         self.bodied_functions.borrow_mut().clear();
         for func in &module.functions {
             let has_body = !func.blocks.is_empty();
@@ -2562,6 +2734,7 @@ mod module_init_layout_tests {
         mir.global_init_structs.insert(
             "G_STRUCT".to_string(),
             HirGlobalStructInit {
+                struct_name: None,
                 fields: vec![
                     HirGlobalFieldInit::Value(11),
                     HirGlobalFieldInit::Value(22),
@@ -2611,5 +2784,137 @@ mod module_init_layout_tests {
             let backend = LlvmBackend::new(target).unwrap();
             assert_eq!(backend.runtime_int_type().get_bit_width(), 64, "{arch}-simpleos");
         }
+    }
+
+    #[test]
+    fn llvm_module_init_calls_defined_dynamic_init_with_and_without_static_inits() {
+        use crate::mir::CallTarget;
+
+        let make_side_effect_dyn_init = |mir: &mut MirModule, name: &str| {
+            mir.extern_fn_names.insert("ext_dyn_hook".to_string());
+            let mut hook = MirFunction::new("ext_dyn_hook".to_string(), T::I64, Visibility::Public);
+            hook.blocks.clear();
+            mir.functions.push(hook);
+            let mut dyn_fn = MirFunction::new(name.to_string(), T::VOID, Visibility::Public);
+            dyn_fn.blocks[0].instructions.push(MirInst::Call {
+                dest: Some(VReg(0)),
+                target: CallTarget::Pure("ext_dyn_hook".to_string()),
+                args: vec![],
+            });
+            dyn_fn.blocks[0].terminator = Terminator::Return(None);
+            mir.functions.push(dyn_fn);
+        };
+
+        let owner_init_body = |ir: &str, owner: &str| -> String {
+            let header = format!("define void @{owner}()");
+            let start = ir.find(&header).unwrap_or_else(|| panic!("missing {header}:\n{ir}"));
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+
+        // Case 1: static string init + defined `__module_init_mod_a_dynamic` (the
+        // exact pattern left uncalled when linker skips `*_dynamic` under an owner).
+        let mut backend = LlvmBackend::new(Target::parse("x86_64-pc-windows-msvc").unwrap()).unwrap();
+        backend.module_prefix = Some("mod_a".to_string());
+        let mut mir = MirModule::new();
+        mir.name = Some("mod_a".to_string());
+        mir.globals.push(("G_STR".to_string(), T::ANY, false));
+        mir.local_globals.insert("G_STR".to_string());
+        mir.global_init_strings.insert("G_STR".to_string(), "hello".to_string());
+        make_side_effect_dyn_init(&mut mir, "__module_init_mod_a_dynamic");
+        backend.compile(&mir).unwrap();
+        let ir = backend.get_ir().unwrap();
+        let body = owner_init_body(&ir, "__module_init_mod_a");
+        assert!(
+            body.contains("@__module_init_mod_a_dynamic()") || body.contains("@ext_dyn_hook()"),
+            "owner init must invoke __module_init_mod_a_dynamic (directly or inlined):\n{body}"
+        );
+        backend.verify().unwrap();
+
+        // Case 2: only `__module_init_mod_b_dynamic` (no static global inits).
+        let mut backend2 = LlvmBackend::new(Target::parse("x86_64-pc-windows-msvc").unwrap()).unwrap();
+        backend2.module_prefix = Some("mod_b".to_string());
+        let mut mir2 = MirModule::new();
+        mir2.name = Some("mod_b".to_string());
+        make_side_effect_dyn_init(&mut mir2, "__module_init_mod_b_dynamic");
+        backend2.compile(&mir2).unwrap();
+        let ir2 = backend2.get_ir().unwrap();
+        let body2 = owner_init_body(&ir2, "__module_init_mod_b");
+        assert!(
+            body2.contains("@__module_init_mod_b_dynamic()") || body2.contains("@ext_dyn_hook()"),
+            "owner init must invoke __module_init_mod_b_dynamic (directly or inlined):\n{body2}"
+        );
+        backend2.verify().unwrap();
+    }
+
+    #[test]
+    fn llvm_module_init_handles_dynamic_suffix_prefix_and_skips_extern_decl() {
+        use crate::mir::CallTarget;
+
+        let owner_init_body = |ir: &str, owner: &str| -> String {
+            let header = format!("define void @{owner}()");
+            let start = ir.find(&header).unwrap_or_else(|| panic!("missing {header}:\n{ir}"));
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+
+        // Case 1: module_prefix itself ends with `_dynamic`. Owner init must call
+        // `__module_init_doc_coverage_dynamic_dynamic` and MUST NOT call itself.
+        let mut backend = LlvmBackend::new(Target::parse("x86_64-pc-windows-msvc").unwrap()).unwrap();
+        backend.module_prefix = Some("doc_coverage_dynamic".to_string());
+        let mut mir = MirModule::new();
+        mir.name = Some("doc_coverage_dynamic".to_string());
+        mir.extern_fn_names.insert("ext_dyn_hook".to_string());
+        let mut hook = MirFunction::new("ext_dyn_hook".to_string(), T::I64, Visibility::Public);
+        hook.blocks.clear();
+        mir.functions.push(hook);
+        let mut dyn_fn = MirFunction::new(
+            "__module_init_doc_coverage_dynamic_dynamic".to_string(),
+            T::VOID,
+            Visibility::Public,
+        );
+        dyn_fn.blocks[0].instructions.push(MirInst::Call {
+            dest: Some(VReg(0)),
+            target: CallTarget::Pure("ext_dyn_hook".to_string()),
+            args: vec![],
+        });
+        dyn_fn.blocks[0].terminator = Terminator::Return(None);
+        mir.functions.push(dyn_fn);
+        backend.compile(&mir).unwrap();
+        let ir = backend.get_ir().unwrap();
+        let body = owner_init_body(&ir, "__module_init_doc_coverage_dynamic");
+        assert!(
+            body.contains("@__module_init_doc_coverage_dynamic_dynamic()") || body.contains("@ext_dyn_hook()"),
+            "inner _dynamic_dynamic init must be invoked:\n{body}"
+        );
+        assert!(
+            !body.contains("call i64 @__module_init_doc_coverage_dynamic()")
+                && !body.contains("call void @__module_init_doc_coverage_dynamic()"),
+            "owner init must not recurse into itself:\n{body}"
+        );
+        backend.verify().unwrap();
+
+        // Case 2: extern-only declaration (0 basic blocks) must NOT be called.
+        let mut backend2 = LlvmBackend::new(Target::parse("x86_64-pc-windows-msvc").unwrap()).unwrap();
+        backend2.module_prefix = Some("mod_ext".to_string());
+        let mut mir2 = MirModule::new();
+        mir2.name = Some("mod_ext".to_string());
+        mir2.globals.push(("G_STR".to_string(), T::ANY, false));
+        mir2.local_globals.insert("G_STR".to_string());
+        mir2.global_init_strings.insert("G_STR".to_string(), "ok".to_string());
+        mir2.extern_fn_names.insert("__module_init_other_dynamic".to_string());
+        let mut ext_dyn = MirFunction::new("__module_init_other_dynamic".to_string(), T::VOID, Visibility::Public);
+        ext_dyn.blocks.clear();
+        mir2.functions.push(ext_dyn);
+        backend2.compile(&mir2).unwrap();
+        let ir2 = backend2.get_ir().unwrap();
+        let body2 = owner_init_body(&ir2, "__module_init_mod_ext");
+        assert!(
+            !body2.contains("@__module_init_other_dynamic()"),
+            "extern-only __module_init_*_dynamic declaration must not be called:\n{body2}"
+        );
+        backend2.verify().unwrap();
     }
 }

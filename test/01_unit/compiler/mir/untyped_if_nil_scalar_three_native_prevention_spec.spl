@@ -1,0 +1,79 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Untyped scalar-or-nil join prevention matrix
+
+Prevention for `native_untyped_if_with_nil_arm_reads_three_as_nil_2026-12-24`:
+covers reversed arm order, elif chains, generic calls in arms, float/narrow
+integer/char scalars, mixed `T` + `T?` arms, `if val` unwrapping, and multi-arm
+`match` joins.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val prevention_source = """
+fn idg<T>(v: T) -> T:
+    v
+
+fn pick_rev(n: i64, k: i64) -> i64:
+    val x = if n == 0: nil else: k + 0
+    x ?? -1
+
+fn pick_elif(n: i64, k: i64) -> i64:
+    val x = if n == 1: k + 0 elif n == 2: 3 else: nil
+    x ?? -1
+
+fn pick_match_multi(n: i64, k: i64) -> i64:
+    val x = match n:
+        case 1: k + 0
+        case 2: 3
+        case _: nil
+    x ?? -1
+
+fn pick_generic_arm(n: i64, k: i64) -> i64:
+    val x = if n == 1: idg(k) else: nil
+    x ?? -1
+
+fn pick_mixed_opt(n: i64, k: i64, fallback: i64?) -> i64:
+    val x = if n == 1: k + 0 else: fallback
+    x ?? -1
+
+fn pick_f64(n: i64, v: f64) -> f64:
+    val x = if n == 1: v else: nil
+    x ?? -1.5
+
+fn pick_i32(n: i64, v: i32) -> i32:
+    val x = if n == 1: v else: nil
+    x ?? -1i32
+
+fn pick_if_val(n: i64, k: i64) -> i64:
+    val x = if n == 1: k + 0 else: nil
+    if val v = x:
+        return v
+    -1
+
+fn main() -> i64:
+    print "rev {pick_rev(1, 3)} {pick_rev(0, 3)}"
+    print "elif {pick_elif(1, 3)} {pick_elif(2, 9)} {pick_elif(0, 3)}"
+    print "match {pick_match_multi(1, 3)} {pick_match_multi(2, 9)} {pick_match_multi(0, 3)}"
+    print "idg {pick_generic_arm(1, 3)} {pick_generic_arm(1, 5)} {pick_generic_arm(0, 3)}"
+    print "mix {pick_mixed_opt(1, 3, nil)} {pick_mixed_opt(0, 3, Some(3))} {pick_mixed_opt(0, 3, nil)}"
+    print "f64 {pick_f64(1, 3.0)} {pick_f64(0, 3.0)}"
+    print "i32 {pick_i32(1, 3i32)} {pick_i32(0, 3i32)}"
+    print "ifval {pick_if_val(1, 3)} {pick_if_val(0, 3)}"
+    0
+"""
+
+describe "Untyped scalar-or-nil join prevention matrix, native":
+    if host_os() != "linux":
+        skip("preserves scalar payloads across reversed, elif, match, generic, mixed-opt, f64, i32, and if-val joins", "the link line uses Linux linker flags")
+    else:
+        it "preserves scalar payloads across reversed, elif, match, generic, mixed-opt, f64, i32, and if-val joins":
+            step("Compile and run the scalar-or-nil prevention matrix natively")
+            expect(native_program_output(prevention_source, "untyped_if_nil_scalar_three_prevention")).to_equal("rev 3 -1\nelif 3 3 -1\nmatch 3 3 -1\nidg 3 5 -1\nmix 3 3 -1\nf64 3.0 -1.5\ni32 3 -1\nifval 3 -1\n")

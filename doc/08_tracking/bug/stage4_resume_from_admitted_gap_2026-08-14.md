@@ -1,6 +1,6 @@
 # Stage 4 cannot continue from an admitted resumed Stage 3
 
-**Status:** VERIFICATION PENDING — protected-script / P4 continuation contract blocker (`carbon-p2w6`, 2026-12-18).
+**Status:** OPEN, reopened 2026-12-25: the contract test fails, and the owner has not decided whether `--resume-stage4-from-admitted` is retired or admitted again.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

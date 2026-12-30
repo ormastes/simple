@@ -8,6 +8,7 @@
 # storage-accounting decision only; it never touches identity/trust classes
 # (see cache_protocol.sdn header note on CAS/TRUST/GC_METADATA separation).
 
+use std.common.types.{ByteSize}
 use std.io_runtime.{dir_exists, dir_walk, file_exists}
 use compiler.driver.cache.metadata.cache_limits.{
     CacheLimits, cache_limits_hard_limit_bytes, cache_limits_min_free_bytes,
@@ -106,11 +107,25 @@ fn admission_check(root: text, limits: CacheLimits, write_bytes: i64) -> Admissi
     if limits.max_bytes <= 0:
         return AdmissionResult(admitted: false, reason: "over_hard_limit")
     val safe_write = if write_bytes < 0: 0 else: write_bytes
-    val hard_limit = cache_limits_hard_limit_bytes(limits)
-    val current = cache_total_bytes(root)
-    val projected = current + safe_write
+    admission_check_bytes(ByteSize(value: cache_total_bytes(root)), limits, ByteSize(value: safe_write))
 
-    if projected > hard_limit:
+# The same decision for a store whose size the caller already knows (the
+# remote gateway accounts per tier and has no directory to walk). Refuses a
+# negative size, a sum that overflows, and ratios out of range (or NaN).
+pub fn admission_check_bytes(used: ByteSize, limits: CacheLimits, write: ByteSize) -> AdmissionResult:
+    val current = used.value
+    val write_bytes = write.value
+    if limits.max_bytes <= 0:
+        return AdmissionResult(admitted: false, reason: "over_hard_limit")
+    if not (limits.min_free_ratio >= 0.0 and limits.min_free_ratio < 1.0 and limits.hard_limit_ratio >= 1.0):
+        return AdmissionResult(admitted: false, reason: "invalid_limits")
+    if current < 0 or write_bytes < 0:
+        return AdmissionResult(admitted: false, reason: "invalid_size")
+    if write_bytes > 9223372036854775807 - current:
+        return AdmissionResult(admitted: false, reason: "over_hard_limit")
+    val projected = current + write_bytes
+
+    if projected > cache_limits_hard_limit_bytes(limits):
         return AdmissionResult(admitted: false, reason: "over_hard_limit")
 
     val min_free = cache_limits_min_free_bytes(limits)

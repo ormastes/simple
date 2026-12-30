@@ -1,9 +1,9 @@
 # Stale private-import baseline rows blocked release PRs
 
-Status: VERIFICATION_PENDING (P2)
+Status: CLOSED (P2, fixed, 2026-12-22)
 
-The shell regression passed. Formal closure still requires separate executable
-reproducer and prevention specs.
+The shell regression and both executable reproducer and prevention `_spec.spl`
+specs passed. Formal CU-015 closure is complete.
 
 Paid-down baseline rows caused the push gate to reject release PRs #8201,
 #8226, and #8260. PR #8298 landed the fix in
@@ -45,3 +45,12 @@ unavailable.
 - `sh scripts/check/check-private-import-baseline.shs --base 5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1`: `PASS — 9431 baseline entries checked, 0 stale, 0 added vs 5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1` (`rc=0`).
 - Audited `scripts/check/check-bug-close-evidence.shs`: no shell-test exemption exists; CU-015 requires two distinct existing `_spec.spl` files.
 - Evidence report: [doc/08_tracking/evidence/wave_f2_core_seed_vp_2026-12-21.md](../evidence/wave_f2_core_seed_vp_2026-12-21.md).
+
+## 2026-12-22 Closure (`goal-easy-pib-lane2`, `windows_x86_64`)
+
+- **Verdict:** `closed` (`fixed`) on `release/1.0.0` @ `034a1fc5c2fc5dfdd76c214fff2420c26c526a16`.
+- Added reproducer spec `test/01_unit/scripts/private_import_baseline_stale_rows_repro_spec.spl` (2/2 PASS, `rc=0`): verifies stale-only promoted/deleted rows print `INFO - 1 stale baseline row(s)` and exit `0` in `--range` mode, while an added baseline row fails (`rc=1`, `FAIL`, `baseline gained 1 line(s)`).
+- Added prevention spec `test/01_unit/scripts/private_import_baseline_stale_rows_prevention_spec.spl` (2/2 PASS, `rc=0`): verifies `--strict-stale` fails (`rc=1`, `1 stale`), `--prune` drops stale rows cleanly while retaining live rows (`1 stale pruned`), and a second `--prune` is a clean no-op (`0 stale, nothing pruned`).
+- `sh scripts/check/check-private-import-baseline.shs --selftest`: `PASS — 4 private-import selftest suite(s) checked, 0 failures` (`rc=0`, dangling-symlink fixture skipped with note on Windows host).
+- Removed `blk_cu015_two_spl_specs_shell_gate` and recorded fresh receipts `rcpt_win_pib_selftest_20261222` and `rcpt_win_pib_specs_20261222`.
+- Evidence report: [doc/08_tracking/evidence/goal_easy_pib_2026-12-22.md](../evidence/goal_easy_pib_2026-12-22.md).

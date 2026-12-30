@@ -37,6 +37,11 @@ struct BenchmarkResult:
     per_op_us: i64
     throughput_ops_sec: i64
 
+# A closure cannot change a captured struct. The benchmarked closures change the
+# database through this object.
+class DbHolder:
+    db: RunnerTestDbCore
+
 fn benchmark(name: text, iterations: i64, fn_to_test: fn() -> ()) -> BenchmarkResult:
     val start = time_now_unix_micros()
 
@@ -143,11 +148,11 @@ describe "Test Database Performance":
             cleanup_temp_db(test_name)
 
             # Create database with 1000 tests
-            var db = create_large_db(1000)
+            val holder = DbHolder(db: create_large_db(1000))
 
             # Benchmark save operation
             val result = benchmark("Save 1K tests", 1, \:
-                val save_result = db.save_to(db_path)
+                val save_result = holder.db.save_to(db_path)
                 expect(save_result.ok.?).to_be(true)
             )
 
@@ -251,7 +256,7 @@ describe "Test Database Performance":
     describe "Window Capping Performance":
 
         it "caps timing runs efficiently (O(n) complexity)":
-            var db = RunnerTestDbCore.empty()
+            val holder = DbHolder(db: RunnerTestDbCore.empty())
 
             val test_name = "perf_test"
             val file_path = "test/perf.spl"
@@ -260,7 +265,7 @@ describe "Test Database Performance":
             # Add 100 timing runs (should cap at 10)
             val result = benchmark("Add 100 timing runs with cap", 1, \:
                 for i in 0..100:
-                    db.update_test_result(
+                    holder.db.update_test_result(
                         test_name: test_name,
                         test_file: file_path,
                         suite_name: suite_name,
@@ -272,14 +277,19 @@ describe "Test Database Performance":
 
             print_benchmark(result)
 
-            # Check that only 10 runs are kept
+            # Statistics see the newest 10 runs at once. The table is cut in batches
+            # (test_db_core.spl, cap_timing_runs: PRUNE_BATCH runs over the cap) and
+            # before each write of the file, so 100 runs are still there here.
+            var db = holder.db
             var timing_count = 0
             val name_str = db.interner.intern(test_name)
+            expect(db.collect_timing_runs(name_str).len()).to_equal(10)
+            db.prune_timing_runs(10)
             for tr in db.timing_runs:
                 if tr.test_id == name_str:
                     timing_count = timing_count + 1
 
-            expect(timing_count).to_be_less_than_or_equal(10)
+            expect(timing_count).to_equal(10)
 
             # Capping should be fast (under 100ms for 100 operations)
             expect(result.total_ms).to_be_less_than(100)
@@ -316,7 +326,7 @@ describe "Test Database Performance":
     describe "Statistics Computation":
 
         it "computes percentiles quickly for many tests":
-            var db = RunnerTestDbCore.empty()
+            val holder = DbHolder(db: RunnerTestDbCore.empty())
 
             # Add 1000 tests with 10 timing runs each
             val test_count = 1000
@@ -324,7 +334,7 @@ describe "Test Database Performance":
             val result = benchmark("Compute stats for 1K tests", 1, \:
                 for i in 0..test_count:
                     for j in 0..10:
-                        db.update_test_result(
+                        holder.db.update_test_result(
                             test_name: "test_{i}",
                             test_file: "test/suite.spl",
                             suite_name: "Suite",
@@ -456,12 +466,13 @@ describe "Test Database Performance":
             expect(db.test_runs.len()).to_be(1000)
 
             # Prune to keep only 100 most recent
+            val holder = DbHolder(db: db)
             val prune_result = benchmark("Prune to 100", 1, \:
-                db.prune_runs(100)
+                holder.db.prune_runs(100)
             )
             print_benchmark(prune_result)
 
-            expect(db.test_runs.len()).to_be(100)
+            expect(holder.db.test_runs.len()).to_be(100)
 
             # Pruning should be fast (under 100ms)
             expect(prune_result.total_ms).to_be_less_than(100)

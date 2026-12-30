@@ -27,7 +27,7 @@ use compiler.mir.mir_instructions.{MirModule, MirFunction, mir_operand_const_int
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.hir.hir_lowering.items.{bootstrap_hir_module_count, bootstrap_hir_entry_index, bootstrap_hir_module_name_at, bootstrap_hir_module_symbol_count, bootstrap_hir_module_symbol_at, bootstrap_hir_module_function_count, bootstrap_hir_module_function_at, bootstrap_hir_module_constant_count, bootstrap_hir_module_constant_at}
+use compiler.hir.hir_lowering.items.{bootstrap_hir_module_count, bootstrap_hir_entry_index, bootstrap_hir_module_name_at, bootstrap_hir_module_symbol_count, bootstrap_hir_module_symbol_at, bootstrap_hir_module_function_count, bootstrap_hir_module_function_at, bootstrap_hir_module_constant_count, bootstrap_hir_module_constant_at, bootstrap_hir_module_class_count, bootstrap_hir_module_class_at, bootstrap_hir_module_struct_count, bootstrap_hir_module_struct_at, bootstrap_hir_module_enum_count, bootstrap_hir_module_enum_at}
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.io_runtime.{exit}
@@ -56,7 +56,6 @@ use compiler.types.type_layout.{compute_struct_layout, layoutattr_default_, Fiel
 use compiler.core.types.{TYPE_BOOL, TYPE_I64, TYPE_F64}
 use compiler.mir.synthetic_driver_codegen.{apply_synthetic_driver_codegen}
 use compiler.mir_opt.var_reassign_ssa.{ssa_alloca_transform_blocks}
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol}
 use compiler.common.mir_target_context.{MirTargetContext, mir_target_context_from}
 use compiler.common.module_path_naming.{module_logical_name_from_path}
 
@@ -65,9 +64,39 @@ use compiler.mir.mir_lowering_types.{MirLowering, MirError}
 
 # Import split modules so their impl blocks are linked
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
 use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringStmts.assignments_v1.*
+use compiler.mir._MirLoweringStmts.call_args_v1.*
+use compiler.mir._MirLoweringStmts.typed_slots_v1.*
+use compiler.mir._MirLoweringStmts.arm_joins_v1.*
+use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 use compiler.mir.mir_lowering_ml.*
 
 fn _mir_text_index_of(value: text, needle: text) -> i64:
@@ -203,6 +232,47 @@ fn bootstrap_mir_return_type_unsigned(type_: MirType) -> bool:
         case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: true
         case _: false
 
+fn bootstrap_mir_const_word_tuple_payload(init: MirConstant) -> text:
+    var slot_types: [MirType] = []
+    match init.type_.kind:
+        case MirTypeKind.Tuple(types): slot_types = types
+        case _: return ""
+    var elements: [MirConstValue] = []
+    match init.value:
+        case MirConstValue.Tuple(items): elements = items
+        case _: return ""
+    val count = elements.len()
+    if count == 0 or count != slot_types.len():
+        return ""
+    var parts: [text] = []
+    var i = 0
+    while i < count:
+        val elem = elements[i]
+        val slot_ty = slot_types[i]
+        var is_func_ptr = false
+        match slot_ty.kind:
+            case MirTypeKind.FuncPtr(_): is_func_ptr = true
+            case _: ()
+        var word_text = ""
+        match elem:
+            case MirConstValue.Str(name):
+                if is_func_ptr:
+                    val fn_sym = if name == "main": "__simple_main" else: name
+                    word_text = "i64 ptrtoint (ptr @{fn_sym} to i64)"
+                else:
+                    return ""
+            case MirConstValue.Bool(b):
+                word_text = if b: "i64 1" else: "i64 0"
+            case MirConstValue.Int(v):
+                word_text = "i64 {v}"
+            case MirConstValue.Zero:
+                word_text = "i64 0"
+            case _:
+                return ""
+        parts = parts.push(word_text)
+        i = i + 1
+    "[{count} x i64] [" + parts.join(", ") + "]"
+
 fn bootstrap_mir_static_init_kind(value: MirConstValue) -> i64:
     match value:
         case Str(_): 2
@@ -258,8 +328,13 @@ fn bootstrap_mir_modules_add(module: MirModule) -> ():
                     eprint("bootstrap MIR static initializer is nil\n")
                     exit(1)
                 else:
-                    init_kind = bootstrap_mir_static_init_kind(init.value)
-                    init_payload = bootstrap_mir_static_init_payload(init.value)
+                    val word_tuple_payload = if not static_.is_mutable: bootstrap_mir_const_word_tuple_payload(init) else: ""
+                    if word_tuple_payload != "":
+                        init_kind = 3
+                        init_payload = word_tuple_payload
+                    else:
+                        init_kind = bootstrap_mir_static_init_kind(init.value)
+                        init_payload = bootstrap_mir_static_init_payload(init.value)
             case None:
                 ()
         bs_modules = bs_modules.push(module_index)
@@ -486,7 +561,37 @@ fn _bootstrap_lower_flat_hir_module_to_mir_indexed(
     while source_function_index < bootstrap_hir_module_function_count(module_index):
         source_functions = source_functions.push(bootstrap_hir_module_function_at(module_index, source_function_index))
         source_function_index = source_function_index + 1
-    val references = mir_global_reference_ids(source_functions, constants)
+    var field_default_exprs: [HirExpr] = []
+    var def_class_index = 0
+    while def_class_index < bootstrap_hir_module_class_count(module_index):
+        val def_class = bootstrap_hir_module_class_at(module_index, def_class_index)
+        for raw_field in def_class.fields:
+            val field: HirField = raw_field
+            if field.has_default:
+                field_default_exprs = field_default_exprs.push(field.default)
+        def_class_index = def_class_index + 1
+    var def_struct_index = 0
+    while def_struct_index < bootstrap_hir_module_struct_count(module_index):
+        val def_struct = bootstrap_hir_module_struct_at(module_index, def_struct_index)
+        for raw_field in def_struct.fields:
+            val field: HirField = raw_field
+            if field.has_default:
+                field_default_exprs = field_default_exprs.push(field.default)
+        def_struct_index = def_struct_index + 1
+    var def_enum_index = 0
+    while def_enum_index < bootstrap_hir_module_enum_count(module_index):
+        val def_enum = bootstrap_hir_module_enum_at(module_index, def_enum_index)
+        for raw_variant in def_enum.variants:
+            val variant: HirVariant = raw_variant
+            match variant.kind:
+                case HirVariantKind.Struct(vfields):
+                    for raw_field in vfields:
+                        val field: HirField = raw_field
+                        if field.has_default:
+                            field_default_exprs = field_default_exprs.push(field.default)
+                case _: ()
+        def_enum_index = def_enum_index + 1
+    val references = mir_global_reference_ids_with_extra_v1(source_functions, constants, field_default_exprs)
     val demands = lowering.imported_global_demands(module_name, references)
     val callable_demands = lowering.imported_callable_initializer_demands(module_name, references)
     var demanded_owners = mir_global_demanded_owners(demands)
@@ -556,7 +661,7 @@ fn _bootstrap_lower_flat_hir_module_to_mir_indexed(
     if bootstrap_reject_fatal_mir_errors(lowering):
         exit(1)
     val mir_module_index = bootstrap_mir_store_module_count()
-    lowering.lower_runtime_module_initializers_named(module_name, constants, mir_module_index)
+    lowering.lower_runtime_module_initializers_named(module_name, constants, mir_module_index, source_functions)
 
     var lowered_module = lowering.builder.module
     lowered_module.name = module_name

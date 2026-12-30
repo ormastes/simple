@@ -1,0 +1,279 @@
+#!/bin/sh
+# Repeatable POSIX-sh local 16 GiB / 0-swap / 4-vCPU CI-limit harness test.
+# Re-execs itself inside `systemd-run --user --scope -p MemoryMax=16G
+# -p MemorySwapMax=0 -p CPUQuota=400%` when cgroup v2 user scopes are available
+# (gracefully skipping live cgroup checks while still running synthetic 16 GiB
+# fixture checks when systemd user scopes are unavailable).
+set -eu
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+cd "$repo"
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+can_run_user_cgroup_scope() {
+  [ "$(uname -s 2>/dev/null || echo unknown)" = "Linux" ] || return 1
+  [ -r /proc/self/cgroup ] && [ -d /sys/fs/cgroup ] || return 1
+  command -v systemd-run >/dev/null 2>&1 || return 1
+  systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -p CPUQuota=400% \
+    /bin/sh -c 'exit 0' >/dev/null 2>&1
+}
+
+if [ "${CI_16GB_HARNESS_IN_SCOPE:-0}" = "0" ]; then
+  if can_run_user_cgroup_scope; then
+    exec systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -p CPUQuota=400% \
+      env CI_16GB_HARNESS_IN_SCOPE=1 CI_16GB_HARNESS_LIVE=1 /bin/sh "$0" "$@"
+  else
+    printf 'SKIP (live cgroup v2 user scope unavailable; running synthetic 16 GiB fixture checks only)\n'
+    CI_16GB_HARNESS_IN_SCOPE=1
+    CI_16GB_HARNESS_LIVE=0
+    export CI_16GB_HARNESS_IN_SCOPE CI_16GB_HARNESS_LIVE
+  fi
+fi
+
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-16gb-limit-test.XXXXXX")
+tmp_dir=$(CDPATH= cd -- "$tmp_dir" && pwd -P)
+cleanup() {
+  if [ -n "${tmp_dir:-}" ] && [ -d "$tmp_dir" ]; then
+    perl -MFile::Path=remove_tree -e 'remove_tree($ARGV[0])' "$tmp_dir" 2>/dev/null || :
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+
+# 1. Verify live 16 GiB / 0 swap / 4-vCPU cgroup v2 scope enforcement when active.
+if [ "${CI_16GB_HARNESS_LIVE:-0}" = "1" ]; then
+  cg_rel=$(sed -n 's/^0:://p' /proc/self/cgroup | head -n 1)
+  [ -n "$cg_rel" ] || fail "missing cgroup v2 entry in /proc/self/cgroup"
+  cg_dir="/sys/fs/cgroup${cg_rel%/}"
+  [ -d "$cg_dir" ] || fail "cgroup v2 directory missing: $cg_dir"
+  cg_mem_max=$(tr -d ' \t\r\n' < "$cg_dir/memory.max")
+  cg_swap_max=$(tr -d ' \t\r\n' < "$cg_dir/memory.swap.max")
+  cg_cpu_max=$(sed -n 1p "$cg_dir/cpu.max" | tr -d '\r\n')
+  [ "$cg_mem_max" = "17179869184" ] || fail "expected memory.max=17179869184, got '$cg_mem_max'"
+  [ "$cg_swap_max" = "0" ] || fail "expected memory.swap.max=0, got '$cg_swap_max'"
+  [ "$cg_cpu_max" = "400000 100000" ] || fail "expected cpu.max='400000 100000', got '$cg_cpu_max'"
+fi
+
+# 2. Verify src/runtime/runtime_memory_headroom.c compilation, symbol surface,
+#    and live cgroup v2 headroom clamping (16 GiB scope + nested 512 MiB scope).
+cc_bin=""
+for cand in "${CC:-}" cc gcc clang; do
+  [ -n "$cand" ] || continue
+  if command -v "$cand" >/dev/null 2>&1; then
+    cc_bin=$cand
+    break
+  fi
+done
+if [ -n "$cc_bin" ] && [ "$(uname -s 2>/dev/null || echo unknown)" = "Linux" ]; then
+  cat > "$tmp_dir/headroom_probe.c" <<'EOF'
+#include <inttypes.h>
+#include <stdio.h>
+#include "runtime.h"
+
+int main(void) {
+    int64_t bytes = rt_host_memory_headroom_bytes_v1();
+    int64_t commit = rt_host_commit_headroom_bytes_v1();
+    printf("%" PRId64 " %" PRId64 "\n", bytes, commit);
+    return (bytes > 0 && commit == 0) ? 0 : 1;
+}
+EOF
+  "$cc_bin" -std=c11 -Wall -Wextra -Werror -O2 \
+    -I"$repo/src/runtime" \
+    -c "$repo/src/runtime/runtime_memory_headroom.c" \
+    -o "$tmp_dir/runtime_memory_headroom.o" || fail "runtime_memory_headroom.c compile failed"
+  if command -v nm >/dev/null 2>&1; then
+    defined_syms=$(nm -g --defined-only "$tmp_dir/runtime_memory_headroom.o" 2>/dev/null | awk '{print $NF}' | sed 's/^_//' | LC_ALL=C sort)
+    expected_syms=$(printf 'rt_host_commit_headroom_bytes_v1\nrt_host_memory_headroom_bytes_v1\n')
+    [ "$defined_syms" = "$expected_syms" ] || fail "unexpected global symbols in runtime_memory_headroom.o: $defined_syms"
+  fi
+  "$cc_bin" -std=c11 -Wall -Wextra -Werror -O2 \
+    -I"$repo/src/runtime" \
+    "$tmp_dir/headroom_probe.c" "$tmp_dir/runtime_memory_headroom.o" \
+    -o "$tmp_dir/headroom_probe" || fail "headroom_probe link failed"
+  probe_out=$("$tmp_dir/headroom_probe") || fail "headroom_probe returned non-positive headroom: $probe_out"
+  headroom_16g=${probe_out%% *}
+  [ "$headroom_16g" -gt 0 ] || fail "expected positive Linux headroom, got $headroom_16g"
+  if [ "${CI_16GB_HARNESS_LIVE:-0}" = "1" ]; then
+    [ "$headroom_16g" -le 17179869184 ] ||
+      fail "16 GiB cgroup headroom ($headroom_16g) exceeded 17179869184 bytes (leaked host MemAvailable)"
+    nested_out=$(systemd-run --user --scope -p MemoryMax=512M -p MemorySwapMax=0 "$tmp_dir/headroom_probe") ||
+      fail "nested 512 MiB scope headroom_probe failed"
+    headroom_512m=${nested_out%% *}
+    [ "$headroom_512m" -gt 0 ] && [ "$headroom_512m" -le 536870912 ] ||
+      fail "512 MiB cgroup headroom ($headroom_512m) out of range (1..536870912)"
+  fi
+fi
+
+# Prepare synthetic 16 GiB / 0-swap cgroup v2 + 121 GiB host meminfo + 7 GiB macos fixtures
+mkdir -p "$tmp_dir/cgroot/ci16g" "$tmp_dir/fake_stage2/stage3/aarch64-unknown-linux-gnu/stage2-admitted" "$tmp_dir/ext_storage"
+printf '0::/ci16g\n' > "$tmp_dir/cgroup.self"
+printf '17179869184\n' > "$tmp_dir/cgroot/ci16g/memory.max"
+printf '536870912\n' > "$tmp_dir/cgroot/ci16g/memory.current"
+printf '0\n' > "$tmp_dir/cgroot/ci16g/memory.swap.max"
+printf '400000 100000\n' > "$tmp_dir/cgroot/ci16g/cpu.max"
+printf 'inactive_file 134217728\nshmem 67108864\n' > "$tmp_dir/cgroot/ci16g/memory.stat"
+cat > "$tmp_dir/meminfo.121g" <<'EOF'
+MemTotal:       126877696 kB
+MemFree:         52428800 kB
+MemAvailable:    94371840 kB
+SwapTotal:              0 kB
+SwapFree:               0 kB
+EOF
+cat > "$tmp_dir/meminfo.7g" <<'EOF'
+MemTotal:        7340032 kB
+MemFree:         5242880 kB
+MemAvailable:    6291456 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+EOF
+printf 'max\n' > "$tmp_dir/cgroot/memory.max"
+
+# 3. Verify build-next-phase-ci.shs 16 GiB tree budget, reserve, arena trim, and 7 GiB exclusion.
+if [ "${CI_16GB_HARNESS_LIVE:-0}" = "1" ]; then
+  ci_plan_live=$(
+    unset SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB SIMPLE_BUILD_MEMORY_RESERVE_BYTES \
+      SIMPLE_CACHE_MAX_BYTES SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY \
+      MALLOC_ARENA_MAX MALLOC_TRIM_THRESHOLD_
+    BUILD_NEXT_PHASE_CI_PICKED_OVERRIDE="/bin/true 3" \
+      BUILD_NEXT_PHASE_CI_PLAN_ONLY=1 \
+      sh "$repo/scripts/bootstrap/build-next-phase-ci.shs" linux-aarch64 2
+  ) || fail "build-next-phase-ci.shs live 16 GiB plan failed"
+  printf '%s\n' "$ci_plan_live" | grep -Fq 'cgroup_max=16384MiB' ||
+    fail "missing cgroup_max=16384MiB in preflight: $ci_plan_live"
+  printf '%s\n' "$ci_plan_live" | grep -Fq 'CI_PLAN_TREE_BUDGET_KIB=12582912' ||
+    fail "expected 12582912 KiB tree budget in live 16 GiB scope: $ci_plan_live"
+  printf '%s\n' "$ci_plan_live" | grep -Fq 'CI_PLAN_RESERVE_BYTES=1073741824' ||
+    fail "expected 1 GiB reserve in live 16 GiB scope: $ci_plan_live"
+  printf '%s\n' "$ci_plan_live" | grep -Fq 'CI_PLAN_MALLOC_ARENA_MAX=2' ||
+    fail "expected MALLOC_ARENA_MAX=2 in live 16 GiB scope: $ci_plan_live"
+fi
+
+ci_plan_1thread=$(
+  unset SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB SIMPLE_BUILD_MEMORY_RESERVE_BYTES \
+    SIMPLE_CACHE_MAX_BYTES SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY \
+    MALLOC_ARENA_MAX MALLOC_TRIM_THRESHOLD_
+  CI_MEMINFO_PATH="$tmp_dir/meminfo.121g" \
+    CI_CGROUP_SELF_PATH="$tmp_dir/cgroup.self" \
+    CI_CGROUP_FS_ROOT="$tmp_dir/cgroot" \
+    BUILD_NEXT_PHASE_CI_PICKED_OVERRIDE="/bin/true 3" \
+    BUILD_NEXT_PHASE_CI_PLAN_ONLY=1 \
+    sh "$repo/scripts/bootstrap/build-next-phase-ci.shs" linux-x86_64 1
+) || fail "build-next-phase-ci.shs synthetic 16 GiB 1-thread plan failed"
+printf '%s\n' "$ci_plan_1thread" | grep -Fq 'CI_PLAN_EFFECTIVE_MEM_KIB=16777216' ||
+  fail "unexpected CI_PLAN_EFFECTIVE_MEM_KIB: $ci_plan_1thread"
+printf '%s\n' "$ci_plan_1thread" | grep -Fq 'CI_PLAN_TREE_BUDGET_KIB=12582912' ||
+  fail "unexpected CI_PLAN_TREE_BUDGET_KIB: $ci_plan_1thread"
+printf '%s\n' "$ci_plan_1thread" | grep -Fq 'CI_PLAN_SINGLE_LOW_MEMORY=1' ||
+  fail "expected SINGLE_LOW_MEMORY=1 on 1 thread: $ci_plan_1thread"
+printf '%s\n' "$ci_plan_1thread" | grep -Fq 'CI_PLAN_MALLOC_TRIM_THRESHOLD=0' ||
+  fail "expected MALLOC_TRIM_THRESHOLD_=0: $ci_plan_1thread"
+
+printf '0::/\n' > "$tmp_dir/cgroup.root"
+ci_plan_7g=$(
+  unset SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB SIMPLE_BUILD_MEMORY_RESERVE_BYTES
+  CI_MEMINFO_PATH="$tmp_dir/meminfo.7g" \
+    CI_CGROUP_SELF_PATH="$tmp_dir/cgroup.root" \
+    CI_CGROUP_FS_ROOT="$tmp_dir/cgroot" \
+    BUILD_NEXT_PHASE_CI_PICKED_OVERRIDE="/bin/true 3" \
+    BUILD_NEXT_PHASE_CI_PLAN_ONLY=1 \
+    sh "$repo/scripts/bootstrap/build-next-phase-ci.shs" darwin-arm64 1
+) || fail "build-next-phase-ci.shs 7 GiB fixture failed"
+printf '%s\n' "$ci_plan_7g" | grep -Fq 'CI_PLAN_TREE_BUDGET_KIB=' &&
+  ! printf '%s\n' "$ci_plan_7g" | grep -Eq 'CI_PLAN_TREE_BUDGET_KIB=[0-9]' ||
+  fail "7 GiB runner must not force a 12 GiB tree budget: $ci_plan_7g"
+
+# 4. Verify admit-built-stage2-compiler-tests.shs small-host cgroup v2 admission
+#    even when SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 is inherited.
+printf '#!/bin/sh\nexit 0\n' > "$tmp_dir/fake_stage2/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple"
+chmod +x "$tmp_dir/fake_stage2/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple"
+printf 'status=admitted\n' > "$tmp_dir/fake_stage2/stage3/aarch64-unknown-linux-gnu/stage2-admitted/admission.env"
+
+admit_out=$(
+  unset SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE \
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND BOOTSTRAP_VERIFY_BUILD_THREADS \
+    SIMPLE_BUILD_MEMORY_RESERVE_BYTES
+  ADMIT_STAGE2_PLAN_ONLY=1 \
+    ADMIT_MEMINFO_PATH="$tmp_dir/meminfo.121g" \
+    ADMIT_CGROUP_SELF_PATH="$tmp_dir/cgroup.self" \
+    ADMIT_CGROUP_FS_ROOT="$tmp_dir/cgroot" \
+    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
+    sh "$repo/scripts/bootstrap/admit-built-stage2-compiler-tests.shs" \
+      --source-root="$repo" \
+      --output="$tmp_dir/fake_stage2" \
+      --platform=aarch64-unknown-linux-gnu \
+      --backend=cranelift
+) || fail "admit-built-stage2-compiler-tests.shs 16 GiB plan failed"
+printf '%s\n' "$admit_out" | grep -Fq 'ADMIT_PLAN_THREADS=1' ||
+  fail "expected ADMIT_PLAN_THREADS=1: $admit_out"
+printf '%s\n' "$admit_out" | grep -Fq 'ADMIT_PLAN_SOURCE=phase-policy' ||
+  fail "expected ADMIT_PLAN_SOURCE=phase-policy: $admit_out"
+printf '%s\n' "$admit_out" | grep -Fq 'ADMIT_PLAN_BOUND=small-host-one-worker' ||
+  fail "expected ADMIT_PLAN_BOUND=small-host-one-worker: $admit_out"
+printf '%s\n' "$admit_out" | grep -Fq 'ADMIT_PLAN_RESERVE_BYTES=1073741824' ||
+  fail "expected ADMIT_PLAN_RESERVE_BYTES=1073741824: $admit_out"
+admit_cap=$(printf '%s\n' "$admit_out" | sed -n 's/^ADMIT_PLAN_CAP_KIB=//p' | head -n 1)
+[ -n "$admit_cap" ] && [ "$admit_cap" -ge 4194304 ] && [ "$admit_cap" -le 12582912 ] ||
+  fail "ADMIT_PLAN_CAP_KIB out of small-host bounds: '$admit_cap'"
+
+# 5. Verify prepare-simpleos-ci-host.shs 16 GiB small-host planning, external
+#    worktree storage root admission, and override of SIMPLE_NATIVE_BUILD_THREADS=2.
+simpleos_out=$(
+  unset SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BUILD_MEMORY_RESERVE_BYTES \
+    SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB \
+    SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT
+  SIMPLEOS_CI_HOST_PLAN_ONLY=1 \
+    SIMPLEOS_CI_MEMINFO_PATH="$tmp_dir/meminfo.121g" \
+    SIMPLEOS_CI_CGROUP_SELF_PATH="$tmp_dir/cgroup.self" \
+    SIMPLEOS_CI_CGROUP_FS_ROOT="$tmp_dir/cgroot" \
+    SIMPLE_WORKTREE_STORAGE_ROOT="$tmp_dir/ext_storage" \
+    SIMPLE_NATIVE_BUILD_THREADS=2 \
+    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
+    sh "$repo/scripts/bootstrap/prepare-simpleos-ci-host.shs"
+) || fail "prepare-simpleos-ci-host.shs 16 GiB plan failed"
+printf '%s\n' "$simpleos_out" | grep -Fq 'SIMPLEOS_PLAN_SMALL_HOST=1' ||
+  fail "expected SIMPLEOS_PLAN_SMALL_HOST=1: $simpleos_out"
+printf '%s\n' "$simpleos_out" | grep -Fq 'SIMPLEOS_PLAN_STAGE2_JOBS=1' ||
+  fail "expected SIMPLEOS_PLAN_STAGE2_JOBS=1: $simpleos_out"
+printf '%s\n' "$simpleos_out" | grep -Fq 'SIMPLEOS_PLAN_STAGE3_THREADS=1' ||
+  fail "expected SIMPLEOS_PLAN_STAGE3_THREADS=1 (override job-level 2): $simpleos_out"
+printf '%s\n' "$simpleos_out" | grep -Fq 'SIMPLEOS_PLAN_STAGE4_STRATEGY=normal' ||
+  fail "expected SIMPLEOS_PLAN_STAGE4_STRATEGY=normal: $simpleos_out"
+printf '%s\n' "$simpleos_out" | grep -Fq 'SIMPLEOS_PLAN_STAGE3_HEADROOM_MIB=4096' ||
+  fail "expected SIMPLEOS_PLAN_STAGE3_HEADROOM_MIB=4096: $simpleos_out"
+printf '%s\n' "$simpleos_out" | grep -Fq 'SIMPLEOS_PLAN_STAGE3_MAX_MIB=13824' ||
+  fail "expected SIMPLEOS_PLAN_STAGE3_MAX_MIB=13824: $simpleos_out"
+printf '%s\n' "$simpleos_out" | grep -Fq "SIMPLEOS_PLAN_EXTERNAL_ROOT=$tmp_dir/ext_storage" ||
+  fail "expected external storage root export: $simpleos_out"
+
+# 6. Verify phase-c-tool-row-exec.shs forwards MALLOC_ARENA_MAX=2 and
+#    MALLOC_TRIM_THRESHOLD_=0 across env -i on 16 GiB small-host single-unit rows.
+row_env_11g=$(
+  unset MALLOC_ARENA_MAX MALLOC_TRIM_THRESHOLD_ SIMPLE_FILE_WORKER_BATCH \
+    SIMPLE_LIB_UNITS_ACTIVATE SIMPLE_COMPILER_APP_UNITS_ACTIVATE \
+    SIMPLE_BOOTSTRAP_SESSION_ID SIMPLE_BOOTSTRAP_SESSION_EXEC
+  SIMPLE_NATIVE_BUILD_THREADS=1 \
+    SIMPLE_FILE_WORKERS=1 \
+    SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 \
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=11451300 \
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy \
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker \
+    SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce \
+    sh "$repo/scripts/bootstrap/phase-c-tool-row-exec.shs" /usr/bin/env
+) || fail "phase-c-tool-row-exec.shs 11.45 GiB row exec failed"
+printf '%s\n' "$row_env_11g" | grep -Fqx 'MALLOC_ARENA_MAX=2' ||
+  fail "missing MALLOC_ARENA_MAX=2 in small-host Phase C row env"
+printf '%s\n' "$row_env_11g" | grep -Fqx 'MALLOC_TRIM_THRESHOLD_=0' ||
+  fail "missing MALLOC_TRIM_THRESHOLD_=0 in small-host Phase C row env"
+if printf '%s\n' "$row_env_11g" | grep -Eq '^SIMPLE_FILE_WORKER_BATCH='; then
+  fail "SIMPLE_FILE_WORKER_BATCH must stay unset above 8 GiB cap"
+fi
+
+# 7. Verify qualify-sdk-install.shs forwards SIMPLE_BUILD_MEMORY_RESERVE_BYTES into Gate 3 env.payload.
+grep -Fq 'SIMPLE_BUILD_MEMORY_RESERVE_BYTES=$SIMPLE_BUILD_MEMORY_RESERVE_BYTES' \
+  "$repo/scripts/release/qualify-sdk-install.shs" ||
+  fail "qualify-sdk-install.shs missing Gate 3 SIMPLE_BUILD_MEMORY_RESERVE_BYTES forwarding"
+
+printf 'PASS: ci_16gb_limit_harness_test (live_cgroup=%s)\n' "${CI_16GB_HARNESS_LIVE:-0}"

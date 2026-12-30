@@ -6,6 +6,9 @@ use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.{
     CudaLayoutExecutionPort,
     web_cuda_layout_execution_port,
     web_cuda_cached_layout_execution_port,
+    web_cuda_line_break_shaped,
+    WebShapedGraphemeCluster,
+    WebShapedTextRun,
     web_layout_adapt_cpu_oracle,
     web_layout_dirty_frontier,
     web_layout_manager,
@@ -491,3 +494,98 @@ describe "web CUDA layout live proof":
         expect(result.backend).to_equal("serial_cpu")
         expect(result.receipt.fallback_reason).to_equal("cuda-layout-absolute-feature-unsupported")
         expect(result.execution_proof.submitted).to_equal(false)
+
+    it "computes root padding and non-zero gap offsets on-device for block flex and grid":
+        val root_box = LayoutBoxConstraints(
+            width: layout_length_px(120), height: layout_length_px(80),
+            min_width_px: 0, max_width_px: 0, min_height_px: 0, max_height_px: 0,
+            border_box: false,
+            padding: layout_edges(8, 6, 4, 2),
+            border: layout_edges(0, 0, 0, 0),
+            margin_left: layout_length_px(0), margin_top: layout_length_px(0),
+            margin_right: layout_length_px(0), margin_bottom: layout_length_px(0),
+            margin_auto_bits: 0, gap_px: 0, row_gap_px: 4, column_gap_px: 5
+        )
+        val root_sem_base = child_semantics("grid", 120, 80, 2, 0, 2, "row", 2, 2, 2, -1, -1)
+        val root_sem = LayoutNodeSemantics(
+            first_child_id: root_sem_base.first_child_id,
+            next_sibling_id: root_sem_base.next_sibling_id,
+            child_count: root_sem_base.child_count,
+            node_kind: root_sem_base.node_kind,
+            display: root_sem_base.display,
+            box: root_box,
+            flex: root_sem_base.flex,
+            grid: root_sem_base.grid,
+            position: root_sem_base.position,
+            overflow: root_sem_base.overflow,
+            gpu_admission_flags: 0
+        )
+        val nodes = [
+            layout_node(1, 0, "grid", true, false, 1, 100, false, root_sem),
+            layout_node(2, 1, "grid", false, false, 1, 100, false,
+                child_semantics("grid", 30, 20, 0, 3, 0, "row", 0, 0, 0, 0, 0)),
+            layout_node(3, 1, "grid", false, false, 1, 100, false,
+                child_semantics("grid", 40, 25, 0, 0, 0, "row", 0, 0, 0, 1, 1))
+        ]
+        # child 2: col 0, row 0 -> x = 8, y = 6, w = 30, h = 20
+        # child 3: col 1, row 1 -> x = 8 + 30 + 5 = 43, y = 6 + 20 + 4 = 30, w = 40, h = 25
+        val oracle = [
+            layout_box(1, 0, 0, 120, 80),
+            layout_box(2, 8, 6, 30, 20),
+            layout_box(3, 43, 30, 40, 25)
+        ]
+        val input = layout_input(
+            nodes, [], [1],
+            layout_execution_profile("hybrid_vector_gpu", 1000, 1, 1, 24, 40, 1, 1, 1),
+            2, 640, 480, [30, 40, 20, 25], oracle
+        )
+        val result = layout_run_full_with_ports(
+            input,
+            layout_text_measure_port_unavailable(),
+            layout_execution_port_oracle(oracle),
+            web_cuda_layout_execution_port(oracle)
+        )
+        expect(result.fault).to_equal("")
+        expect(result.backend).to_equal("hybrid_vector_gpu")
+        expect(result.boxes[1].x).to_equal(8)
+        expect(result.boxes[1].y).to_equal(6)
+        expect(result.boxes[2].x).to_equal(43)
+        expect(result.boxes[2].y).to_equal(30)
+        expect(result.execution_proof.device_readback).to_equal(true)
+        expect(result.execution_proof.oracle_verified).to_equal(true)
+
+    it "breaks pre-shaped complex-script clusters on-device and fails closed when unshaped":
+        val unshaped = WebShapedTextRun(
+            font_identity: "noto-cjk",
+            script_tag: "Hani",
+            line_height: 16,
+            clusters: []
+        )
+        val rejected = web_cuda_line_break_shaped(unshaped, 7, 32, [])
+        expect(rejected.submitted).to_equal(false)
+        expect(rejected.oracle_verified).to_equal(false)
+        expect(rejected.reason).to_equal("cuda-line-break-unshaped-complex-script")
+
+        val clusters = [
+            WebShapedGraphemeCluster(text_start: 0, text_end: 3, advance_px: 16, is_break_opportunity: true, is_space: false),
+            WebShapedGraphemeCluster(text_start: 3, text_end: 6, advance_px: 16, is_break_opportunity: true, is_space: false),
+            WebShapedGraphemeCluster(text_start: 6, text_end: 9, advance_px: 16, is_break_opportunity: true, is_space: false)
+        ]
+        val shaped = WebShapedTextRun(
+            font_identity: "noto-cjk",
+            script_tag: "Hani",
+            line_height: 16,
+            clusters: clusters
+        )
+        val oracle_lines = [
+            layout_line_box(7, 0, layout_box(7, 0, 0, 32, 16), 0, 6),
+            layout_line_box(7, 1, layout_box(7, 0, 16, 16, 16), 6, 9)
+        ]
+        val proof = web_cuda_line_break_shaped(shaped, 7, 32, oracle_lines)
+        expect(proof.reason).to_equal("")
+        expect(proof.admitted).to_equal(true)
+        expect(proof.submitted).to_equal(true)
+        expect(proof.synchronized).to_equal(true)
+        expect(proof.device_readback).to_equal(true)
+        expect(proof.oracle_verified).to_equal(true)
+        expect(proof.ranges.len()).to_equal(2)

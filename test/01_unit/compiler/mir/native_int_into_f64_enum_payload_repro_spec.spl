@@ -1,0 +1,69 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Integer into f64 enum payload and [f64] enum payload converts on native LLVM and HIR interpreter (repro)
+
+Reproducer for `native_int_into_f64_enum_payload_refused_2026-12-24`:
+`enum E: F(f64)` constructed with `E.F(m)` for an `i64` `m`, and an enum payload
+array `[f64]` constructed from integers, must build natively and perform float
+division (`15` -> `v / 2 == 7.5`, `(v / 2) * 10 == 75`, never integer `10` for `3` -> `15`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_interp_enum_f64(source: text) -> text:
+    val ast = parse_full_frontend(source, "repro_enum_f64.spl", "repro_enum_f64", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("repro_enum_f64.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(v)): "val: " + v.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+val REPRO_BODY = r"""
+enum E:
+    F(f64)
+    A([f64])
+
+fn run_check() -> text:
+    val m: i64 = 15
+    val e1 = E.F(m)
+    val r1 = match e1:
+        case E.F(v): ((v / 2) * 10.0) as i64
+        case _: -1
+    val e2 = E.A([m, 3])
+    val r2 = match e2:
+        case E.A(xs): (((xs[0] / 2) * 10.0) as i64) * 100 + (((xs[1] / 2) * 10.0) as i64)
+        case _: -1
+    "{r1} {r2}"
+"""
+
+describe "Integer into f64 enum payload and [f64] enum payload array (repro)":
+    it "converts integer scalar and array payloads to f64 on the HIR interpreter":
+        step("Run E.F(m) and E.A([m, 3]) on the HIR interpreter")
+        expect(run_hir_interp_enum_f64(REPRO_BODY + "\nfn main() -> text:\n    run_check()\n")).to_equal("75 7515")
+
+    if host_os() != "linux":
+        skip("builds and converts integer scalar and array payloads to f64 natively", "the link line uses Linux linker flags")
+    else:
+        it "builds and converts integer scalar and array payloads to f64 natively":
+            step("Compile and run E.F(m) and E.A([m, 3]) natively")
+            expect(native_program_output(REPRO_BODY + "\nfn main() -> i64:\n    print run_check()\n    0\n", "native_int_into_f64_enum_repro")).to_equal("75 7515\n")

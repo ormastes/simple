@@ -31,6 +31,10 @@ use app.io.env_ops.{env_get}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{read_file}
 use std.io_runtime.{platform_name}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use app.ui.tui.update_notice.{UPDATE_NOTICE_ACTION, is_key_press, post_update_notice, status_notice_row}
+use lazy app.spm.updates.session_hook.{updates_after_first_frame}
+
 @unsafe(reason: "Async TUI Application; contract: the operation status", capabilities: [ffi])
 extern fn rt_term_enable_ansi() -> bool?
 
@@ -186,6 +190,8 @@ class AsyncTuiApp:
     running: bool
     last_file_content: text
     motion: TuiMotionState
+    # One-line status text in the row reserved below the frame; "" = none.
+    status_notice: text
 
     static fn new(file_path: text) -> Result<AsyncTuiApp, text>:
         """Create a new AsyncTuiApp by parsing the given .ui.sdn file.
@@ -212,7 +218,8 @@ class AsyncTuiApp:
                     event_channel: ch,
                     running: true,
                     last_file_content: content,
-                    motion: TuiMotionState.from_env(initial_focus)
+                    motion: TuiMotionState.from_env(initial_focus),
+                    status_notice: ""
                 ))
 
     me run():
@@ -234,6 +241,8 @@ class AsyncTuiApp:
         # Spawn background tasks
         self.start_input_task()
         self.start_file_watcher_task()
+        # First frame flushed and input accepted: the app is ready.
+        self.start_update_notice_task()
 
         # Main event loop -- 0-CPU blocking wait when settled; bounded ~30 FPS while transitioning
         while self.running:
@@ -301,7 +310,14 @@ class AsyncTuiApp:
                 self.session.set_viewport(width, height, "tui")
                 self.session.dispatch(event)
                 return true
+            UIEvent.Action(name) if name.starts_with(UPDATE_NOTICE_ACTION):
+                self.status_notice = name.substring(UPDATE_NOTICE_ACTION.byte_len(), name.byte_len())
+                return true
             _:
+                # The next key dismisses the notice; the key still acts normally.
+                val notice_closed = self.status_notice != "" and is_key_press(event)
+                if notice_closed:
+                    self.status_notice = ""
                 val old_state = self.session.current_state()
                 self.session.dispatch(event)
                 val new_state = self.session.current_state()
@@ -311,13 +327,13 @@ class AsyncTuiApp:
                 val changed = (new_state.focused_id != old_state.focused_id
                     or new_state.mode_name() != old_state.mode_name()
                     or new_state.command_buffer != old_state.command_buffer)
-                return changed
+                return changed or notice_closed
 
     fn render_frame():
         """Render a single frame to the terminal."""
         val size = get_terminal_size()
-        val width = size.0
-        val height = size.1 - 1  # Reserve one line for input
+        val width = if size.0 > 0: size.0 else: 1
+        val height = if size.1 > 1: size.1 - 1 else: 1  # Reserve one line for input
 
         var screen = Screen.new(width, height)
         val base_state = self.session.current_state()
@@ -338,24 +354,39 @@ class AsyncTuiApp:
         # Render widget tree
         screen = render_tui_tree(screen, state.tree.root_node(), rects, state)
 
-        # Output
-        print screen.render()
+        # Output. The notice goes into the reserved row with the cursor saved and
+        # restored, in the same write, so the frame bytes stay the same.
+        print screen.render() + status_notice_row(self.status_notice, width, height + 1)
+
+    fn start_update_notice_task():
+        """Look for an app update notice on a background thread."""
+        val ch = self.event_channel
+        # No thread, no notice: the updater is never a reason to fail or wait.
+        val _ = thread_spawn(\:
+            updates_after_first_frame(\message: post_update_notice(ch, message))
+        )
 
     fn start_input_task():
         """Spawn the input reader on a background thread."""
         val ch = self.event_channel
-        thread_spawn(\:
+        val reader = thread_spawn(\:
             start_input_reader(ch)
         )
+        if reader.handle <= 0:
+            # No input could ever arrive; a closed channel ends the main loop.
+            eprint("TUI: input reader could not be started; stopping")
+            ch.close()
 
     fn start_file_watcher_task():
         """Spawn the file watcher on a background thread."""
         val ch = self.event_channel
         val path = self.file_path
         val content = self.last_file_content
-        thread_spawn(\:
+        val watcher = thread_spawn(\:
             start_file_watcher_task(ch, path, content)
         )
+        if watcher.handle <= 0:
+            eprint("TUI: file watcher could not be started; live reload is off")
 
     me reload_file():
         """Reload the .ui.sdn file and update the tree."""

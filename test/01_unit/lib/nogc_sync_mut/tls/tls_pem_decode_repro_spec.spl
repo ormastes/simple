@@ -1,0 +1,74 @@
+# Reproducer for tls_pem_blocks_decoded_as_text_2026-12-25.
+# @req REQ-SSPEC-UNIT
+# Verifies that decode_pem_block, TlsCertificate.from_pem, and
+# TlsPrivateKey.from_pem preserve exact binary DER bytes (including >= 0x80
+# and 0x00) instead of corrupting them via UTF-8 text decoding.
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.base_encoding.base64.{base64_encode_bytes, base64_decode_bytes}
+use std.cert.pem.{PEM_CERT_BEGIN, PEM_CERT_END}
+use std.tls.certificate.{
+    TlsCertificate, TlsPrivateKey, decode_pem_block,
+    PEM_RSA_KEY_BEGIN, PEM_RSA_KEY_END, PEM_KEY_BEGIN, PEM_KEY_END
+}
+use std.nogc_async_mut.io.tls_common.{wire_to_bytes}
+use std.common.string_core.{text_to_bytes}
+
+fn _pem_expected_bytes(pem: text, begin_marker: text, end_marker: text) -> [u8]:
+    val start = pem.index_of(begin_marker)
+    val after = start + begin_marker.byte_len()
+    val end = pem.index_of(end_marker)
+    val b64 = pem.substring(after, end).replace("\n", "").replace("\r", "").replace(" ", "").replace("\t", "")
+    base64_decode_bytes(b64)
+
+describe "tls_pem_blocks_decoded_as_text_2026-12-25 reproducer":
+    it "preserves all 256 byte values 0x00..0xFF through decode_pem_block":
+        var raw: [u8] = []
+        var b: i64 = 0
+        while b < 256:
+            raw.push(b.to_u8())
+            b = b + 1
+        val b64 = base64_encode_bytes(raw)
+        val pem = PEM_CERT_BEGIN + "\n" + b64 + "\n" + PEM_CERT_END + "\n"
+        val wire = decode_pem_block(pem, PEM_CERT_BEGIN, PEM_CERT_END)
+        val decoded_wire = wire_to_bytes(wire)
+        expect(decoded_wire.len()).to_equal(256)
+        var i: i64 = 0
+        while i < 256:
+            expect(decoded_wire[i]).to_equal(i)
+            i = i + 1
+        val decoded_u8 = text_to_bytes(wire)
+        expect(decoded_u8.len()).to_equal(256)
+        expect(decoded_u8[0] as i64).to_equal(0)
+        expect(decoded_u8[128] as i64).to_equal(128)
+        expect(decoded_u8[255] as i64).to_equal(255)
+
+    it "preserves exact DER byte length and content for fixture X.509 certificate":
+        val cert_pem = file_read("test/fixtures/crypto/x25519mlkem768/localhost_ed25519_cert.pem")
+        val expected = _pem_expected_bytes(cert_pem, PEM_CERT_BEGIN, PEM_CERT_END)
+        expect(expected.len()).to_be_greater_than(100)
+        match TlsCertificate.from_pem(cert_pem):
+            Ok(cert):
+                val got = wire_to_bytes(cert.raw_der)
+                expect(got.len()).to_equal(expected.len())
+                var i: i64 = 0
+                while i < expected.len():
+                    expect(got[i]).to_equal(expected[i] as i64)
+                    i = i + 1
+            Err(e):
+                expect("TlsCertificate.from_pem failed: " + e).to_equal("")
+
+    it "preserves exact DER byte length and content for fixture private key":
+        val key_pem = file_read("test/fixtures/crypto/x25519mlkem768/localhost_ed25519_key.pem")
+        val expected = _pem_expected_bytes(key_pem, PEM_KEY_BEGIN, PEM_KEY_END)
+        expect(expected.len()).to_be_greater_than(32)
+        match TlsPrivateKey.from_pem(key_pem):
+            Ok(key):
+                val got = text_to_bytes(key.raw_der)
+                expect(got.len()).to_equal(expected.len())
+                var i: i64 = 0
+                while i < expected.len():
+                    expect(got[i] as i64).to_equal(expected[i] as i64)
+                    i = i + 1
+            Err(e):
+                expect("TlsPrivateKey.from_pem failed: " + e).to_equal("")

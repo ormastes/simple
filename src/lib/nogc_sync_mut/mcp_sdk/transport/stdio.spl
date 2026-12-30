@@ -3,59 +3,64 @@
 # Content-Length (LSP-style) and JSON Lines framing for MCP over stdio.
 # Auto-detects which framing is in use based on the first message.
 #
-# NOTE: This module uses extern fn stdin_read_char() which only works
-# in compiled mode or when declared in app-local modules.
-# In interpreter mode, std.* module extern fns are NOT resolved,
-# causing hangs. Servers that run in interpreter mode should use
-# inlined transport code in their own json_helpers.spl instead of
-# importing from this module.
+# Input is read as bytes through std.nogc_sync_mut.sffi.stdin_frame.
 
 use std.mcp_sdk.core.json.{LB}
 use std.nogc_sync_mut.sffi.diag.{diag_print_raw}
 
-extern fn stdin_read_char() -> text
+use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_line_raw, stdin_read_text}
 
 # Module state for framing mode
 var STDIO_USE_JSON_LINES: bool = false
 var STDIO_FRAMING_DETECTED: bool = false
 
 fn stdio_read_line() -> text:
-    var parts: [text] = []
-    while true:
-        val ch = stdin_read_char()
-        if ch == "":
-            if parts.length() == 0:
-                return ""
-            return parts.join("")
-        parts.push(ch)
-        if ch == "\n":
-            return parts.join("")
+    stdin_read_line_raw()
 
 fn stdio_read_chars(count: i64) -> text:
-    var parts: [text] = []
+    stdin_read_text(count)
+
+# Framing safety bounds
+val STDIO_MAX_HEADER_LINES: i64 = 64
+val STDIO_MAX_CONTENT_LENGTH: i64 = 16777216
+
+fn _parse_content_length_digits(raw: text) -> i64:
+    val s = raw.trim()
+    val slen = s.byte_len()
+    if slen == 0:
+        return -1
+    var acc: i64 = 0
     var i = 0
-    while i < count:
-        val ch = stdin_read_char()
-        if ch == "":
-            break
-        parts.push(ch)
+    while i < slen:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        val digit = b - 48
+        if acc > (STDIO_MAX_CONTENT_LENGTH - digit) / 10:
+            return -1
+        acc = acc * 10 + digit
         i = i + 1
-    parts.join("")
+    acc
 
 # Read a single JSON-RPC message from stdin
 # Auto-detects Content-Length vs JSON Lines framing.
 fn read_stdin_message() -> text:
-    var content_length = 0
+    var content_length: i64 = 0
+    var saw_content_length = false
+    var header_lines: i64 = 0
     while true:
         var line = stdio_read_line()
         if line == "":
-            if content_length > 0:
-                break
+            if saw_content_length:
+                return ""
             return ""
         if line == "\r\n" or line == "\r" or line == "\n":
-            if content_length > 0:
+            if saw_content_length:
                 break
             continue
+        header_lines = header_lines + 1
+        if header_lines > STDIO_MAX_HEADER_LINES:
+            return ""
         if line.ends_with("\r\n"):
             line = line.substring(0, line.byte_len() - 2)
         elif line.ends_with("\n"):
@@ -63,17 +68,22 @@ fn read_stdin_message() -> text:
         elif line.ends_with("\r"):
             line = line.substring(0, line.byte_len() - 1)
 
-        if line.starts_with(LB()):
+        if line.starts_with(LB()) and not saw_content_length and (not STDIO_FRAMING_DETECTED or STDIO_USE_JSON_LINES):
             STDIO_USE_JSON_LINES = true
             STDIO_FRAMING_DETECTED = true
             return line
 
-        if line.starts_with("Content-Length:"):
+        if line.byte_len() >= 15 and line.substring(0, 15).lower() == "content-length:":
             STDIO_FRAMING_DETECTED = true
-            var len_str = line.replace("Content-Length:", "")
-            len_str = len_str.trim()
-            content_length = int(len_str)
-    if content_length <= 0:
+            val len_str = line.substring(15)
+            val parsed = _parse_content_length_digits(len_str)
+            if parsed < 0 or parsed > STDIO_MAX_CONTENT_LENGTH:
+                return ""
+            if saw_content_length and parsed != content_length:
+                return ""
+            saw_content_length = true
+            content_length = parsed
+    if content_length <= 0 or content_length > STDIO_MAX_CONTENT_LENGTH:
         return ""
     stdio_read_chars(content_length)
 
@@ -83,14 +93,14 @@ fn write_stdout_message(body: text):
     if STDIO_USE_JSON_LINES:
         diag_print_raw(body + nl)
     else:
-        var header = "Content-Length: " + str(body.len()) + "\r" + nl + "\r" + nl
+        var header = "Content-Length: " + str(body.byte_len()) + "\r" + nl + "\r" + nl
         diag_print_raw(header)
         diag_print_raw(body)
 
 # Write using explicit Content-Length framing
 fn write_content_length(body: text):
     val nl = "\n"
-    var header = "Content-Length: " + str(body.len()) + "\r" + nl + "\r" + nl
+    var header = "Content-Length: " + str(body.byte_len()) + "\r" + nl + "\r" + nl
     diag_print_raw(header)
     diag_print_raw(body)
 
@@ -114,6 +124,6 @@ fn is_framing_detected() -> bool:
 # Build Content-Length header for a message
 fn content_length_header(body: text) -> text:
     val nl = "\n"
-    "Content-Length: " + str(body.len()) + "\r" + nl + "\r" + nl
+    "Content-Length: " + str(body.byte_len()) + "\r" + nl + "\r" + nl
 
 # --- Exports ---

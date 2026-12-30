@@ -557,10 +557,23 @@ impl Lowerer {
                     self.collect_candidates_in_expr(&a.value, solver);
                 }
             }
-            Expr::KernelLaunch { kernel, grid, block, args } => {
+            Expr::KernelLaunch {
+                kernel,
+                grid,
+                block,
+                stream,
+                shared,
+                args,
+            } => {
                 self.collect_candidates_in_expr(kernel, solver);
                 self.collect_candidates_in_expr(grid, solver);
                 self.collect_candidates_in_expr(block, solver);
+                if let Some(s) = stream {
+                    self.collect_candidates_in_expr(s, solver);
+                }
+                if let Some(sh) = shared {
+                    self.collect_candidates_in_expr(sh, solver);
+                }
                 for a in args {
                     self.collect_candidates_in_expr(&a.value, solver);
                 }
@@ -670,7 +683,7 @@ impl Lowerer {
             }
             Expr::FString { parts, .. } => {
                 for part in parts {
-                    if let ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) = part {
+                    if let ast::FStringPart::Expr(e) | ast::FStringPart::DebugExpr(e) = part {
                         self.collect_candidates_in_expr(e, solver);
                     }
                 }
@@ -1271,7 +1284,7 @@ impl Lowerer {
             }
             Expr::FString { parts, .. } => {
                 for part in parts {
-                    if let ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) = part {
+                    if let ast::FStringPart::Expr(e) | ast::FStringPart::DebugExpr(e) = part {
                         self.visit_expr(e, None, scope);
                     }
                 }
@@ -1309,10 +1322,23 @@ impl Lowerer {
             Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => {
                 self.visit_block(nodes, concrete_expected, scope);
             }
-            Expr::KernelLaunch { kernel, grid, block, args } => {
+            Expr::KernelLaunch {
+                kernel,
+                grid,
+                block,
+                stream,
+                shared,
+                args,
+            } => {
                 self.visit_expr(kernel, None, scope);
                 self.visit_expr(grid, None, scope);
                 self.visit_expr(block, None, scope);
+                if let Some(s) = stream {
+                    self.visit_expr(s, None, scope);
+                }
+                if let Some(sh) = shared {
+                    self.visit_expr(sh, None, scope);
+                }
                 for a in args {
                     self.visit_expr(&a.value, None, scope);
                 }

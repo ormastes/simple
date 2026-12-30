@@ -1,0 +1,142 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# RC=3 byte-packed `[u8]` concat/slice fresh birth and checked read reproducer
+
+Bugs: `native_dropped_array_never_freed_rc78_2026-12-23`,
+`caret_cs_jit_lane_never_frees_rss_growth_2026-11-14`.
+1. At `level = 3`, `rt_array_concat` returning `[u8]` emits
+   `rt_rc_share_fresh_value` and `rt_rc_release_value` (not emitted at level 2).
+2. At `level = 3`, `rt_slice` returning `[u8]` emits
+   `rt_rc_share_fresh_value` and `rt_rc_release_value` (not emitted at level 2).
+3. At `level = 3`, `rt_array_u8_index_checked` borrows its `[u8]` receiver
+   with zero escaping retains and frees the array at scope end.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1}
+use compiler.mir.mir_data.*
+use compiler.mir.array_move.rc_retain_v1.{rc_text_release_v1}
+
+fn dummy_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0)
+
+fn u8_array_type() -> MirType:
+    MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+
+fn copy_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn int_op(v: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(v), MirType.i64()))
+
+fn call_inst(dest_id: i64, name: text, args: [MirOperand]) -> MirInst:
+    val dest: LocalId? = if dest_id >= 0: Some(LocalId(id: dest_id)) else: None
+    val callee = MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ),
+        call_origin: MirCallOrigin.Runtime
+    )
+    MirInst(kind: MirInstKind.Call(dest, callee, args), span: nil)
+
+fn make_fn(name: text, params: [MirType], locals: [MirLocal], insts: [MirInst]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 970),
+        name: name,
+        signature: MirSignature(params: params, return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: [MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: insts,
+            terminator: MirTerminator.Ret(Some(int_op(0)))
+        )],
+        entry_block: BlockId(id: 0),
+        span: dummy_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        cold: function_cold_attrs_v1(None, None, None, None),
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn count_rc_calls(func: MirFunction, callee_name: text, arg_local_id: i64) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, func_op, args):
+                    match func_op.kind:
+                        case Const(MirConstValue.Str(name), _):
+                            if name == callee_name and args.len() == 1:
+                                match args[0].kind:
+                                    case Copy(l):
+                                        if l.id == arg_local_id:
+                                            count = count + 1
+                                    case Move(l):
+                                        if l.id == arg_local_id:
+                                            count = count + 1
+                                    case _: ()
+                        case _: ()
+                case _: ()
+    count
+
+describe "RC=3 byte-packed [u8] concat/slice fresh births and checked read":
+    it "shares and releases fresh [u8] results of rt_array_concat and rt_slice at level 3":
+        val f = make_fn(
+            "byte_concat_and_slice",
+            [u8_array_type(), u8_array_type()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("a"), type_: u8_array_type(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("b"), type_: u8_array_type(), kind: LocalKind.Arg(1), is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("cat"), type_: u8_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("sl"), type_: u8_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(2, "rt_array_concat", [copy_op(0), copy_op(1)]),
+                call_inst(3, "rt_slice", [copy_op(0), int_op(0), int_op(2), int_op(1)])
+            ]
+        )
+        val out2 = rc_text_release_v1(f, 2, {}, true)
+        expect(count_rc_calls(out2, "rt_rc_share_fresh_value", 2)).to_equal(0)
+        expect(count_rc_calls(out2, "rt_rc_share_fresh_value", 3)).to_equal(0)
+        val out3 = rc_text_release_v1(f, 3, {}, true)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 2)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 3)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_release_value", 2)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_release_value", 3)).to_equal(1)
+
+    it "borrows [u8] receiver on rt_array_u8_index_checked with zero escaping retains":
+        val f = make_fn(
+            "byte_checked_read",
+            [],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("buf"), type_: u8_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("b"), type_: MirType.i64(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(0, "rt_byte_array_new", [int_op(4)]),
+                call_inst(1, "rt_array_u8_index_checked", [copy_op(0), int_op(0)])
+            ]
+        )
+        val out3 = rc_text_release_v1(f, 3, {}, true)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 0)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 0)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_release_value", 0)).to_equal(1)

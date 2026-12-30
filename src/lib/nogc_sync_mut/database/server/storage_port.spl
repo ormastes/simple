@@ -193,10 +193,11 @@ fn storage_backend_native_open(path: text, secret_ref_uri: text) -> Result<Stora
             return Err(e)
         nil:
             pass
-    val store = SdnDatabase.load(path)
-    if store == nil:
-        return Err(StoragePortError.Io(detail: "cannot load native database '{path}'"))
-    Ok(StorageOpenResult.NativeStore(store: store.?))
+    match SdnDatabase.load(path):
+        Some(store):
+            Ok(StorageOpenResult.NativeStore(store: store))
+        nil:
+            Err(StoragePortError.Io(detail: "cannot load native database '{path}'"))
 
 fn _bytes_read(path: text) -> Result<[u8], StoragePortError>:
     match file_read_bytes_result(path):
@@ -208,7 +209,7 @@ fn _bytes_read(path: text) -> Result<[u8], StoragePortError>:
 # Wipe the actual mutable plaintext owner, including partially assembled images.
 # Portable overwrite/readback matches the key-session fallback; native KDF and
 # immutable environment text residuals remain outside this owner's reach.
-fn storage_wipe_plaintext_owner(image: [u8]) -> bool:
+fn storage_wipe_plaintext_owner(mut image: [u8]) -> bool:
     var i = 0
     while i < image.len():
         image[i] = 0u8
@@ -223,10 +224,13 @@ fn storage_wipe_plaintext_owner(image: [u8]) -> bool:
 fn _view_from_image(format_name: text, path: text, image: [u8]) -> Result<StorageReadView, StoragePortError>:
     match sqlite_header_parse(image):
         Ok(info):
-            # SQLCipher reconstructs a fixed-width reserve after authentication.
+            # SQLCipher reconstructs a fixed-width page and reserve after authentication.
             # Reject header geometry that would give its pager a different usable size.
-            if format_name == STORAGE_FORMAT_SQLCIPHER4 and info.reserved_bytes != SQLCIPHER4_PAGE_RESERVED_BYTES:
-                return Err(StoragePortError.CorruptSource(detail: "SQLCipher header reserve does not match the locked profile"))
+            if format_name == STORAGE_FORMAT_SQLCIPHER4:
+                if info.page_size != SQLCIPHER4_PAGE_SIZE:
+                    return Err(StoragePortError.CorruptSource(detail: "SQLCipher header page size does not match the locked profile"))
+                if info.reserved_bytes != SQLCIPHER4_PAGE_RESERVED_BYTES:
+                    return Err(StoragePortError.CorruptSource(detail: "SQLCipher header reserve does not match the locked profile"))
             Ok(StorageReadView(
                 format: format_name,
                 source_path: path,

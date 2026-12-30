@@ -1,6 +1,7 @@
 use std.spec.*
 use app.test_runner.nogc_async_mut.sdoctest.types.{SdoctestBlock}
 use app.test_runner.nogc_async_mut.sdoctest.extractor.{extract_blocks_from_content}
+use app.test_runner.nogc_sync_mut.sdoctest.transcript.{parse_sdoctest_transcript, sdoctest_output_matches}
 
 fn extract(parts: [text]) -> [SdoctestBlock]:
     extract_blocks_from_content(parts.join("\n"), "doc.md")
@@ -110,3 +111,48 @@ describe "sdoctest other fence modifiers":
     it "applies a run-config comment to only the next block":
         val bs = extract(["<!--sdoctest:@fast_env-->", "```simple", "val a = 1", "```", "```simple", "val b = 2", "```"])
         expect(bs[1].get_run_config()).to_equal("")
+
+val HTML_MARKERS = [
+    "<!--sdoctest:skip-next-->", "<!--sdoctest:skip-begin-->", "<!--sdoctest:skip-end-->",
+    "<!--sdoctest:ignore-next-->", "<!--sdoctest:ignore-begin-->", "<!--sdoctest:ignore-end-->",
+    "<!--sdoctest:@fast_env-->"
+]
+
+describe "sdoctest directives are outside executable fences":
+    it "keeps HTML markers in the expected output and leaves the next reviewed test enabled":
+        for marker in HTML_MARKERS:
+            val prompt = ">>> print \"" + marker + "\""
+            val bs = extract([
+                "```sdoctest:tag=example-marker", prompt, marker, "```",
+                "```simple:tag=example-next", "assert(1 + 1 == 2)", "```"
+            ])
+            expect(bs.len()).to_equal(2)
+            expect(bs[0].transcript).to_equal(prompt + "\n" + marker)
+            val parsed = parse_sdoctest_transcript(bs[0].transcript)
+            expect(parsed.expected).to_equal(marker)
+            expect(sdoctest_output_matches(marker + "\n", parsed.expected)).to_equal(true)
+            expect(bs[1].get_tags()).to_equal(["example-next"])
+            expect(bs[1].modifiers.len()).to_equal(1)
+
+    it "preserves HTML markers in the source of a plain Simple fence":
+        for marker in HTML_MARKERS:
+            val start = "val sample = \"\"\""
+            val end = "\"\"\""
+            val bs = extract(["```simple", start, marker, end, "```", "```simple", "print 1", "```"])
+            expect(bs.len()).to_equal(2)
+            expect(bs[0].code).to_equal(start + "\n" + marker + "\n" + end)
+            expect(bs[1].modifiers.len()).to_equal(0)
+
+    it "only closes surrounding skip and ignore regions at external markers":
+        val bs = extract([
+            "<!--sdoctest:skip-begin-->", "<!--sdoctest:ignore-begin-->",
+            "```sdoctest", ">>> print \"<!--sdoctest:skip-end-->\"", "<!--sdoctest:skip-end-->",
+            ">>> print \"<!--sdoctest:ignore-end-->\"", "<!--sdoctest:ignore-end-->", "```",
+            "```simple", "print 1", "```",
+            "<!--sdoctest:skip-end-->", "<!--sdoctest:ignore-end-->",
+            "```simple", "print 2", "```"
+        ])
+        expect(bs.len()).to_equal(3)
+        expect(bs[1].has_modifier_skip()).to_equal(true)
+        expect(bs[1].has_modifier_ignore()).to_equal(true)
+        expect(bs[2].modifiers.len()).to_equal(0)

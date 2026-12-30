@@ -1,0 +1,42 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+"""
+# `d.get(k) ?? x` hands out the stored object
+
+A dictionary keeps an object of a class, and a function, as its address.
+Compiled code decoded that address as an integer when the key was present, and
+the first field read or call crashed.
+
+Bug: native_dict_get_coalesce_of_present_class_crashes_2026-12-25
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+val PROGRAM = "test/fixtures/repro/rel100_c21f/dict_get_coalesce_object.spl"
+
+describe "d.get(k) ?? x over objects and functions":
+    if host_os() != "linux":
+        skip("compiled", "the link line uses Linux linker flags")
+    else:
+        it "gives the stored one or the default, compiled":
+            step("Compile and run the rows for classes, enums and functions")
+            expect(native_program_output(file_read(PROGRAM), "dict_get_coalesce_object")).to_equal("wrong rows: 0\n")
+
+    it "gives the same in the HIR interpreter":
+        step("Interpret the same program")
+        var lowering = HirLowering.with_filename("objects.spl")
+        val hir = lowering.lower_module(parse_full_frontend(file_read(PROGRAM), "objects.spl", "objects", Logger(level: 0)))
+        expect(lowering.errors.len()).to_equal(0)
+        var backend = InterpreterBackendImpl.new()
+        val got = match backend.interpret_hir_module(hir):
+            case Ok(BackendResult.Value(Value.Int(wrong))): "wrong rows: {wrong}"
+            case Ok(_): "no number"
+            case Err(e): e.message
+        expect(got).to_equal("wrong rows: 0")

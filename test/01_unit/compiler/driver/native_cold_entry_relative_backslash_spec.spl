@@ -1,0 +1,101 @@
+use std.spec.{describe, it, expect}
+use std.common.fs.host_path.{host_is_windows_host}
+use compiler.driver.driver_build.native_full_inventory_sources.{
+    native_cold_entry_plain_spelling_for_v1,
+    native_cold_snapshot_identity_v1,
+    native_cold_snapshot_identity_for_v1,
+    native_cold_entry_snapshot_path_v1,
+    native_cold_entry_snapshot_path_for_v1,
+    native_cold_source_root_snapshot_path_v1,
+    native_cold_source_root_snapshot_path_for_v1
+}
+
+describe "native cold entry relative backslash normalization":
+    it "normalizes relative backslash entry paths on Windows":
+        val checkout = "C:\\dev\\proj"
+        val root = "C:/dev/proj/build/scv/snapshots/rev1"
+        expect(native_cold_entry_plain_spelling_for_v1("src\\main.spl", "windows")).to_equal("src/main.spl")
+        expect(native_cold_entry_plain_spelling_for_v1("a\\b\\c.spl", "windows")).to_equal("a/b/c.spl")
+        expect(native_cold_entry_snapshot_path_for_v1(
+            root, checkout, "src\\main.spl", "windows").unwrap()).to_equal("{root}/src/main.spl")
+        expect(native_cold_entry_snapshot_path_for_v1(
+            root, checkout, "a\\b\\c.spl", "windows").unwrap()).to_equal("{root}/a/b/c.spl")
+        expect(native_cold_entry_snapshot_path_for_v1(
+            root, checkout, ".\\src\\main.spl", "windows").unwrap()).to_equal("{root}/src/main.spl")
+        expect(native_cold_entry_snapshot_path_for_v1(
+            root, checkout, "src\\app/main.spl", "windows").unwrap()).to_equal("{root}/src/app/main.spl")
+
+    it "gives identical identities for forward-slash, backslash, and absolute drive spellings on Windows":
+        val checkout = "C:\\dev\\proj"
+        val root = "C:/dev/proj/build/scv/snapshots/rev1"
+        val expected_id = "src/main.spl"
+        val expected_path = "{root}/src/main.spl"
+        for spelling in [
+            "src/main.spl",
+            "src\\main.spl",
+            "./src/main.spl",
+            ".\\src\\main.spl",
+            "src\\main.spl\\"
+        ]:
+            expect(native_cold_snapshot_identity_for_v1(
+                root, checkout, spelling, "windows").unwrap()).to_equal(expected_id)
+            expect(native_cold_entry_snapshot_path_for_v1(
+                root, checkout, spelling, "windows").unwrap()).to_equal(expected_path)
+        for abs_spelling in [
+            "C:/dev/proj/src/main.spl",
+            "c:/dev/proj/src/main.spl",
+            "C:\\dev\\proj\\src\\main.spl",
+            "c:\\dev\\proj\\src\\main.spl",
+            "{root}/src/main.spl"
+        ]:
+            expect(native_cold_snapshot_identity_for_v1(
+                root, checkout, abs_spelling, "windows").unwrap()).to_equal(expected_id)
+            expect(native_cold_entry_snapshot_path_for_v1(
+                root, checkout, abs_spelling, "windows").unwrap()).to_equal(expected_path)
+
+    it "normalizes relative backslash closure source roots and nested roots on Windows":
+        val checkout = "C:\\dev\\proj"
+        val root = "C:/dev/proj/build/scv/snapshots/rev1"
+        for spelling in ["src\\app", "src\\app\\", ".\\src\\app", "src/app", "src/app/"]:
+            expect(native_cold_source_root_snapshot_path_for_v1(
+                root, checkout, spelling, "windows").unwrap()).to_equal("{root}/src/app")
+        expect(native_cold_source_root_snapshot_path_for_v1(
+            root, checkout, "a\\b\\c.spl", "windows").unwrap()).to_equal("{root}/a/b/c.spl")
+
+    it "preserves literal backslashes on POSIX without aliasing to forward-slash files":
+        val checkout = "/tmp/proj"
+        val root = "/tmp/proj/build/scv/snapshots/rev1"
+        expect(native_cold_entry_plain_spelling_for_v1("src\\main.spl", "linux")).to_equal("src\\main.spl")
+        expect(native_cold_snapshot_identity_for_v1(
+            root, checkout, "src\\main.spl", "linux").unwrap()).to_equal("src\\main.spl")
+        expect(native_cold_snapshot_identity_for_v1(
+            root, checkout, "src\\main.spl", "linux").unwrap() ==
+            native_cold_snapshot_identity_for_v1(
+                root, checkout, "src/main.spl", "linux").unwrap()).to_equal(false)
+        expect(native_cold_entry_snapshot_path_for_v1(
+            root, checkout, "src\\main.spl", "linux").unwrap_err()).to_equal(
+            "cold-entry-source-identity-invalid")
+        expect(native_cold_source_root_snapshot_path_for_v1(
+            root, checkout, "src\\app", "linux").unwrap_err()).to_equal(
+            "cold-source-root-identity-invalid")
+        expect(native_cold_entry_snapshot_path_for_v1(
+            root, checkout, "src/main.spl", "linux").unwrap()).to_equal("{root}/src/main.spl")
+
+    it "matches host platform behavior through the default wrappers":
+        val checkout = if host_is_windows_host(): "C:\\dev\\proj" else: "/tmp/proj"
+        val root = if host_is_windows_host(): "C:/dev/proj/build/scv/snapshots/rev1" else: "/tmp/proj/build/scv/snapshots/rev1"
+        val entry_res = native_cold_entry_snapshot_path_v1(root, checkout, "src\\main.spl")
+        val nested_res = native_cold_entry_snapshot_path_v1(root, checkout, "a\\b\\c.spl")
+        if host_is_windows_host():
+            expect(entry_res.unwrap()).to_equal("{root}/src/main.spl")
+            expect(nested_res.unwrap()).to_equal("{root}/a/b/c.spl")
+            expect(native_cold_snapshot_identity_v1(
+                root, checkout, "src\\main.spl").unwrap()).to_equal(
+                native_cold_snapshot_identity_v1(root, checkout, "src/main.spl").unwrap())
+            expect(native_cold_source_root_snapshot_path_v1(
+                root, checkout, "src\\app").unwrap()).to_equal("{root}/src/app")
+        else:
+            expect(entry_res.is_err()).to_equal(true)
+            expect(nested_res.is_err()).to_equal(true)
+            expect(native_cold_snapshot_identity_v1(
+                root, checkout, "src\\main.spl").unwrap()).to_equal("src\\main.spl")

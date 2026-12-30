@@ -12,6 +12,22 @@ use common.ui.wm_chrome_theme.{
     active_wm_theme_snapshot_present,
     active_wm_theme_snapshot_unchecked
 }
+use common.ui.wm_theme_chrome_layout.{
+    WmChromeBox,
+    WmChromeInsets,
+    wm_theme_button_box,
+    wm_theme_chrome_present,
+    wm_theme_chrome_unchecked,
+    wm_theme_content_insets,
+    wm_theme_window_shadow_insets,
+    wm_theme_dock_height,
+    wm_theme_dock_inset_x,
+    wm_theme_dock_item_widths,
+    wm_theme_min_hit_box,
+    wm_theme_reserved_bottom,
+    wm_theme_reserved_top,
+    wm_theme_title_height
+}
 use common.ui.draw_ir.{
     DrawIrBatch,
     DrawIrComposition,
@@ -85,7 +101,8 @@ val WM_BACKGROUND_FIT_CONTAIN: text = "contain"
 val WM_BACKGROUND_FIT_STRETCH: text = "stretch"
 val WM_BACKGROUND_FIT_TILE: text = "tile"
 
-fn shared_wm_background_color(color: u32) -> BackgroundSpec:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn shared_wm_background_color(color: u32) -> BackgroundSpec:
     BackgroundSpec(kind: WM_BACKGROUND_KIND_COLOR, color: color, source: "", fit: WM_BACKGROUND_FIT_COVER)
 
 # Decoded RGBA (as ARGB u32) surface already resampled to the requested
@@ -264,7 +281,8 @@ fn _shared_wm_scene_motion_frame_unavailable(background: BackgroundSpec) -> Shar
 # clock itself; the compositor/present-loop layer (which already has extern
 # time access) is the one that must pass a real `t_micros` for a motion
 # background to advance.
-fn shared_wm_scene_resolve_background(background: BackgroundSpec, target_w: i32 = 0, target_h: i32 = 0, t_micros: i64 = 0) -> SharedWmBackgroundResolution:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn shared_wm_scene_resolve_background(background: BackgroundSpec, target_w: i32 = 0, target_h: i32 = 0, t_micros: i64 = 0) -> SharedWmBackgroundResolution:
     if background.kind == WM_BACKGROUND_KIND_COLOR:
         return SharedWmBackgroundResolution(resolved: true, color: background.color, surface: None, stale: false, error_message: "")
     if background.kind == WM_BACKGROUND_KIND_IMAGE:
@@ -353,7 +371,7 @@ struct WmContentFrame:
     damage_rects: [i64] = []
     damage_pixels: [u32] = []
     producer_revision: i64 = 0
-    damage_mode: i64 = WM_CONTENT_DAMAGE_FULL
+    damage_mode: i64 = 2  # WM_CONTENT_DAMAGE_FULL
     damage_resources_accepted: bool = false
 
 fn _wm_content_damage_rects_overlap(
@@ -444,25 +462,30 @@ fn _wm_lower_hex_sha256_valid(value: text) -> bool:
         i = i + 1
     true
 
+# The declared ways to realise a backdrop material, each with its own reason.
+# @allow(primitive_api): boolean predicate on wire material kind and reason text tokens
+pub fn wm_web_material_realization_valid(kind: text, reason: text) -> bool:
+    ((kind == "solid-material" and
+        reason == "cpu-raster-backdrop-sampling-unavailable") or
+    (kind == "cpu-composited-material" and
+        reason == "native-device-backdrop-path-pending") or
+    (kind == "metal-device-composited-material" and
+        reason == "metal-device-glass-dispatch") or
+    (kind == "directx-device-composited-material" and
+        reason == "directx-device-glass-dispatch") or
+    (kind == "vulkan-device-composited-material" and
+        reason == "vulkan-device-glass-dispatch"))
+
 # Theme-backed Simple Web WM frames must prove that the canonical renderer
-# produced them and that backdrop material handling used one of the two
+# produced them and that backdrop material handling used one of the
 # declared realizations. Other content origins have their own producer
 # contracts and are not constrained by this predicate.
-fn wm_content_frame_web_provenance_valid(frame: WmContentFrame) -> bool:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn wm_content_frame_web_provenance_valid(frame: WmContentFrame) -> bool:
     if frame.origin_kind != WM_CONTENT_ORIGIN_SIMPLE_WEB:
         return true
-    val material_valid = (
-        (frame.material_fallback_kind == "solid-material" and
-            frame.material_fallback_reason ==
-                "cpu-raster-backdrop-sampling-unavailable") or
-        (frame.material_fallback_kind == "cpu-composited-material" and
-            frame.material_fallback_reason ==
-                "native-device-backdrop-path-pending") or
-        (frame.material_fallback_kind ==
-                "metal-device-composited-material" and
-            frame.material_fallback_reason ==
-                "metal-device-glass-dispatch")
-    )
+    val material_valid = wm_web_material_realization_valid(
+        frame.material_fallback_kind, frame.material_fallback_reason)
     (frame.engine2d_status == "engine2d_rendered" and
         frame.engine2d_backend != "" and
         frame.engine2d_backend != "native-safe-fallback" and
@@ -500,7 +523,7 @@ fn wm_content_frame_device_resident_valid(frame: WmContentFrame) -> bool:
 # The result is masked to 63 bits (high bit always 0) as a workaround for a
 # confirmed interpreter bug: a u64 struct field >= 2^63 corrupts `if val` /
 # Option-unwrap on the JIT-bailout interpreter path used by this checksum's
-# consumer (_shared_wm_content_frame_for_window in window_scene_draw_ir.spl —
+# consumer (shared_wm_top_content_frame_index in window_scene_draw_ir.spl —
 # `var found: WmContentFrame? = nil` triggers a "shared pointers cannot be
 # reassigned" JIT bail, and under that fallback a >= 2^63 u64 field makes
 # `if val f = fn_returning_option():` fail to narrow the Option, so a later
@@ -513,7 +536,8 @@ fn wm_content_frame_device_resident_valid(frame: WmContentFrame) -> bool:
 # addition and multiplication both wrap, so the value is identical for every
 # length, and the interpreter does one add instead of a convert and a multiply
 # per pixel (12,768 pixels: 50 ms -> 27 ms, todo 800).
-fn wm_content_frame_checksum(pixels: [u32]) -> u64:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn wm_content_frame_checksum(pixels: [u32]) -> u64:
     var checksum = 0x9E3779B97F4A7C15u64
     var index_term = 0u64
     for px in pixels:
@@ -585,7 +609,8 @@ struct SharedWmEventTargetTranslationResult:
     translation: SharedWmEventTargetTranslation
     cache: SharedWmEventTargetTranslationCache
 
-fn simple_gui_internal_window(surface_id: text, window_id: text, process_id: u64, app_id: text, title: text, x: i32, y: i32, width: i32, height: i32, html: text, minimized: bool, focused: bool, z_index: i32) -> SharedWmWindow:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn simple_gui_internal_window(surface_id: text, window_id: text, process_id: u64, app_id: text, title: text, x: i32, y: i32, width: i32, height: i32, html: text, minimized: bool, focused: bool, z_index: i32) -> SharedWmWindow:
     simple_gui_internal_window_with_chrome_kind(surface_id, window_id, process_id, app_id, title, x, y, width, height, html, minimized, focused, z_index, WM_CHROME_KIND_TITLED)
 
 fn simple_gui_internal_window_with_chrome_kind(surface_id: text, window_id: text, process_id: u64, app_id: text, title: text, x: i32, y: i32, width: i32, height: i32, html: text, minimized: bool, focused: bool, z_index: i32, chrome_kind: text) -> SharedWmWindow:
@@ -609,13 +634,14 @@ fn simple_gui_internal_window_with_chrome_kind(surface_id: text, window_id: text
         chrome_kind: chrome_kind
     )
 
-fn simple_gui_internal_window_scene(width: i32, height: i32, backend: text, windows: [SharedWmWindow]) -> SharedWmScene:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn simple_gui_internal_window_scene(width: i32, height: i32, backend: text, windows: [SharedWmWindow]) -> SharedWmScene:
     SharedWmScene(width: width, height: height, backend: backend, windows: windows, background: shared_wm_background_color(wm_chrome_theme().compositor_bg))
 
 fn simple_gui_internal_window_renderer_handoff_marker() -> text:
     "implemented: WM framebuffer rendering can consume common.ui simple_gui_internal_window_scene"
 
-fn _project_window(window: ManagedWindow, registry: UiWindowSurfaceRegistry) -> SharedWmWindow:
+fn _project_window(window: ManagedWindow, registry: UiWindowSurfaceRegistry, z_index: i32) -> SharedWmWindow:
     val binding = registry.for_surface(window.surface_id)
     if binding != nil:
         return SharedWmWindow(
@@ -634,7 +660,7 @@ fn _project_window(window: ManagedWindow, registry: UiWindowSurfaceRegistry) -> 
             html: window.html,
             minimized: window.minimized,
             focused: window.focused,
-            z_index: window.z_index,
+            z_index: z_index,
             chrome_kind: WM_CHROME_KIND_TITLED
         )
     return SharedWmWindow(
@@ -653,7 +679,7 @@ fn _project_window(window: ManagedWindow, registry: UiWindowSurfaceRegistry) -> 
         html: window.html,
         minimized: window.minimized,
         focused: window.focused,
-        z_index: window.z_index,
+        z_index: z_index,
         chrome_kind: WM_CHROME_KIND_TITLED
     )
 
@@ -662,10 +688,23 @@ fn shared_wm_scene_from_window_manager(manager: WindowManager, registry: UiWindo
     val default_background = shared_wm_background_color(wm_chrome_theme().compositor_bg)
     if window_count == 0:
         return SharedWmScene(width: width, height: height, backend: manager.current_backend(), windows: [], background: default_background)
+    # Stacking: surfaces the registry has raised (focus) sit above every
+    # never-raised window, in raise order; the rest keep the manager's z. The
+    # scene is often rebuilt from registration order on every host event, so
+    # the registry is what keeps a click-to-raise across rebuilds. Draw IR,
+    # the chrome hit forest and shared_wm_route_content_pointer all read this
+    # same z_index, so hit-testing and drawing share one order.
+    var base_z = 0
+    for managed in manager.windows:
+        if managed.z_index > base_z:
+            base_z = managed.z_index
     var windows: [SharedWmWindow] = []
     var idx = 0
     while idx < window_count:
-        windows.push(_project_window(manager.windows[idx], registry))
+        val managed = manager.windows[idx]
+        val rank = registry.stack_rank(managed.surface_id)
+        val z = if rank > 0: base_z + rank else: managed.z_index
+        windows.push(_project_window(managed, registry, z))
         idx = idx + 1
     SharedWmScene(width: width, height: height, backend: manager.current_backend(), windows: windows, background: default_background)
 
@@ -722,7 +761,8 @@ fn _shared_wm_scale_px(px: i32, dpi_scale_milli: i32) -> i32:
         return 1
     scaled
 
-fn _shared_wm_scale_factor(dpi_scale_milli: i32) -> i32:
+@allow(primitive_api)  # reason: shared WM scale factor consumed by SimpleOS Engine2dWmFrameExecutor
+pub fn _shared_wm_scale_factor(dpi_scale_milli: i32) -> i32:
     if dpi_scale_milli >= 2000:
         val f = dpi_scale_milli / 1000
         return if f >= 2: f else: 2
@@ -733,16 +773,23 @@ fn _shared_wm_is_carbon_studio(dpi_scale_milli: i32) -> bool:
         return true
     if active_wm_theme_snapshot_present():
         val snap = active_wm_theme_snapshot_unchecked()
+        if snap.chrome.present:
+            return true
         return snap.family_id == "liquid" or snap.id.contains("liquid")
     false
 
-fn _shared_wm_titlebar_height(dpi_scale_milli: i32) -> i32:
+@allow(primitive_api)  # reason: shared WM titlebar height consumed by SimpleOS Engine2dWmFrameExecutor
+pub fn _shared_wm_titlebar_height(dpi_scale_milli: i32) -> i32:
+    if wm_theme_chrome_present():
+        return wm_theme_title_height(wm_theme_chrome_unchecked(), _shared_wm_scale_factor(dpi_scale_milli))
     if _shared_wm_is_carbon_studio(dpi_scale_milli):
         return 28 * _shared_wm_scale_factor(dpi_scale_milli)
     28
 
 fn _shared_wm_csd_button_rect(win_width: i32, kind: text, dpi_scale_milli: i32) -> SharedWmRect:
     val scale = _shared_wm_scale_factor(dpi_scale_milli)
+    if wm_theme_chrome_present():
+        return _shared_wm_rect_of(wm_theme_button_box(wm_theme_chrome_unchecked(), win_width, kind, scale))
     val title_h = _shared_wm_titlebar_height(dpi_scale_milli)
     val btn_w = 20 * scale
     val btn_h = 15 * scale
@@ -758,6 +805,51 @@ fn _shared_wm_csd_button_rect(win_width: i32, kind: text, dpi_scale_milli: i32) 
         return SharedWmRect(x: max_x, y: btn_y, width: btn_w, height: btn_h)
     SharedWmRect(x: min_x, y: btn_y, width: btn_w, height: btn_h)
 
+fn _shared_wm_rect_of(box: WmChromeBox) -> SharedWmRect:
+    SharedWmRect(x: box.x, y: box.y, width: box.width, height: box.height)
+
+# Click target of a window button. A theme's own buttons are at least 24 CSS px
+# in both directions.
+fn _shared_wm_csd_button_hit_rect(win_width: i32, kind: text, dpi_scale_milli: i32) -> SharedWmRect:
+    if wm_theme_chrome_present():
+        val scale = _shared_wm_scale_factor(dpi_scale_milli)
+        return _shared_wm_rect_of(wm_theme_min_hit_box(wm_theme_button_box(wm_theme_chrome_unchecked(), win_width, kind, scale), scale))
+    _shared_wm_csd_button_rect(win_width, kind, dpi_scale_milli)
+
+@allow(primitive_api)  # reason: window-local pixel coords and dpi milli-scale, same i32 convention as shared_wm_dispatch_pointer
+pub fn shared_wm_theme_button_at(win_width: i32, local_x: i32, local_y: i32, dpi_scale_milli: i32) -> text:
+    """Button of the theme's own window chrome under a window-local point:
+    "close", "maximize", "minimize" or "". Only for a theme that has one."""
+    if _shared_wm_rect_contains(_shared_wm_csd_button_hit_rect(win_width, "close", dpi_scale_milli), local_x, local_y):
+        return "close"
+    if _shared_wm_rect_contains(_shared_wm_csd_button_hit_rect(win_width, "maximize", dpi_scale_milli), local_x, local_y):
+        return "maximize"
+    if _shared_wm_rect_contains(_shared_wm_csd_button_hit_rect(win_width, "minimize", dpi_scale_milli), local_x, local_y):
+        return "minimize"
+    ""
+
+@allow(primitive_api)  # reason: title height in px, matching shared_wm_scene_window_content_rect_with_titlebar
+pub fn shared_wm_content_insets(titlebar_height: i32) -> WmChromeInsets:
+    """Distance from the edges of a titled window to its content.
+
+    A theme with its own chrome has its own title height; the caller's height
+    then only tells the device scale."""
+    if wm_theme_chrome_present():
+        val chrome = wm_theme_chrome_unchecked()
+        val one = wm_theme_title_height(chrome, 1)
+        val scale = if one > 0 and titlebar_height >= one * 2: titlebar_height / one else: 1
+        return wm_theme_content_insets(chrome, scale)
+    val title_h = if titlebar_height > 0: titlebar_height else: 28
+    WmChromeInsets(left: 4, top: title_h + 4, right: 4, bottom: 4)
+
+@allow(primitive_api)  # reason: whole-number device scale
+pub fn shared_wm_window_paint_insets(scale: i32) -> WmChromeInsets:
+    """How far a titled window paints past its own edges: the theme's soft
+    shadow, else the built-in hard one. For damage and occlusion."""
+    if wm_theme_chrome_present():
+        return wm_theme_window_shadow_insets(wm_theme_chrome_unchecked(), scale)
+    WmChromeInsets(left: 0, top: 0, right: 5, bottom: 6)
+
 struct SharedWmDockSlotLayout:
     slot_index: i32
     kind: text
@@ -772,6 +864,8 @@ struct SharedWmDockSlotLayout:
     running: bool
     minimized: bool
     focused: bool
+    # The label stands beside the icon.
+    show_label: bool = false
 
 fn _shared_wm_norm_app_key(raw: text) -> text:
     var s = raw.trim().lower()
@@ -788,14 +882,23 @@ fn _shared_wm_norm_app_key(raw: text) -> text:
         return "apps"
     s
 
-fn shared_wm_dock_slots_layout(scene: SharedWmScene, taskbar: TaskbarModel, dpi_scale_milli: i32) -> [SharedWmDockSlotLayout]:
+@allow(primitive_api)  # reason: shared WM dock slot layout consumed by SimpleOS Engine2dWmFrameExecutor
+pub fn shared_wm_dock_slots_layout(scene: SharedWmScene, taskbar: TaskbarModel, dpi_scale_milli: i32) -> [SharedWmDockSlotLayout]:
     val scale = _shared_wm_scale_factor(dpi_scale_milli)
+    val themed = wm_theme_chrome_present()
     val slot_w = 36 * scale
-    val slot_h = 36 * scale
-    val gap = 6 * scale
-    val pad_x = 10 * scale
-    val dock_h = 40 * scale
-    val dock_y = scene.height - 44 * scale
+    var slot_h = 36 * scale
+    var gap = 6 * scale
+    var pad_x = 10 * scale
+    var dock_h = 40 * scale
+    var dock_y = scene.height - 44 * scale
+    if themed:
+        val chrome = wm_theme_chrome_unchecked()
+        slot_h = chrome.dock_item_px * scale
+        gap = chrome.dock_gap_px * scale
+        pad_x = wm_theme_dock_inset_x(chrome, scale)
+        dock_h = wm_theme_dock_height(chrome, scale)
+        dock_y = scene.height - wm_theme_reserved_bottom(chrome, scale)
     val slot_y = dock_y + (dock_h - slot_h) / 2
 
     var entries_kind: [text] = []
@@ -864,11 +967,19 @@ fn shared_wm_dock_slots_layout(scene: SharedWmScene, taskbar: TaskbarModel, dpi_
     var out: [SharedWmDockSlotLayout] = []
     if count <= 0:
         return out
-    val dock_w = count * slot_w + (count - 1) * gap + pad_x * 2
-    val dock_x = (scene.width - dock_w) / 2
+    var widths: [i32] = []
+    if themed:
+        widths = wm_theme_dock_item_widths(wm_theme_chrome_unchecked(), entries_label, entries_focus, scene.width, scale)
+    var dock_w = (count - 1) * gap + pad_x * 2
     var i: i32 = 0
     while i < count:
-        val sx = dock_x + pad_x + i * (slot_w + gap)
+        dock_w = dock_w + (if themed: widths[i] else: slot_w)
+        i = i + 1
+    val dock_x = (scene.width - dock_w) / 2
+    var sx = dock_x + pad_x
+    i = 0
+    while i < count:
+        val width = if themed: widths[i] else: slot_w
         out.push(SharedWmDockSlotLayout(
             slot_index: i,
             kind: entries_kind[i],
@@ -878,18 +989,41 @@ fn shared_wm_dock_slots_layout(scene: SharedWmScene, taskbar: TaskbarModel, dpi_
             label: entries_label[i],
             x: sx,
             y: slot_y,
-            width: slot_w,
+            width: width,
             height: slot_h,
             running: entries_run[i],
             minimized: entries_min[i],
-            focused: entries_focus[i]
+            focused: entries_focus[i],
+            show_label: themed and width > slot_h
         ))
+        sx = sx + width + gap
         i = i + 1
     out
 
-fn shared_wm_scene_chrome(scene: SharedWmScene, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, taskbar_icon_count: i32) -> SharedWmChrome:
-    val command_h = _shared_wm_scale_px(32, dpi_scale_milli)
-    val taskbar_h = _shared_wm_scale_px(48, dpi_scale_milli)
+@allow(primitive_api)  # reason: screen pixel coords and dpi milli-scale, same i32 convention as shared_wm_dispatch_pointer
+pub fn shared_wm_theme_dock_app_at(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, dpi_scale_milli: i32) -> text:
+    """App id of the dock slot drawn under a screen point, or ""."""
+    for slot in shared_wm_dock_slots_layout(scene, taskbar, dpi_scale_milli):
+        if x >= slot.x and x < slot.x + slot.width and y >= slot.y and y < slot.y + slot.height:
+            return slot.app_id
+    ""
+
+@allow(primitive_api)  # reason: screen pixel coords and dpi milli-scale, same i32 convention as shared_wm_dispatch_pointer
+pub fn shared_wm_theme_dock_window_at(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, dpi_scale_milli: i32) -> text:
+    """Window id of the dock slot drawn under a screen point, or ""."""
+    for slot in shared_wm_dock_slots_layout(scene, taskbar, dpi_scale_milli):
+        if x >= slot.x and x < slot.x + slot.width and y >= slot.y and y < slot.y + slot.height:
+            return slot.window_id
+    ""
+
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn shared_wm_scene_chrome(scene: SharedWmScene, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, taskbar_icon_count: i32) -> SharedWmChrome:
+    var command_h = _shared_wm_scale_px(32, dpi_scale_milli)
+    var taskbar_h = _shared_wm_scale_px(48, dpi_scale_milli)
+    if wm_theme_chrome_present():
+        val scale = _shared_wm_scale_factor(dpi_scale_milli)
+        command_h = wm_theme_reserved_top(wm_theme_chrome_unchecked(), scale)
+        taskbar_h = wm_theme_reserved_bottom(wm_theme_chrome_unchecked(), scale)
     val content_h = _shared_wm_nonnegative(scene.height - command_h - taskbar_h)
     SharedWmChrome(
         background_color: wm_chrome_theme().background_hex,
@@ -902,10 +1036,18 @@ fn shared_wm_scene_chrome(scene: SharedWmScene, dpi_scale_milli: i32, clock_labe
         taskbar_icon_count: taskbar_icon_count
     )
 
+# Placement rule shared by every window drag: keep the rect inside `bounds`.
+pub fn shared_wm_clamp_rect_origin(rect: SharedWmRect, bounds: SharedWmRect) -> SharedWmRect:
+    val fit_x = bounds.x + bounds.width - rect.width
+    val fit_y = bounds.y + bounds.height - rect.height
+    val min_x = if rect.width > bounds.width: fit_x else: bounds.x
+    val max_x = if rect.width > bounds.width: bounds.x else: fit_x
+    val min_y = if rect.height > bounds.height: fit_y else: bounds.y
+    val max_y = if rect.height > bounds.height: bounds.y else: fit_y
+    SharedWmRect(x: _shared_wm_clamp(rect.x, min_x, max_x), y: _shared_wm_clamp(rect.y, min_y, max_y), width: rect.width, height: rect.height)
+
 fn shared_wm_drag_window(scene: SharedWmScene, surface_id: text, dx: i32, dy: i32) -> SharedWmScene:
     val chrome = shared_wm_scene_chrome(scene, 1000, "", 0, 0)
-    val min_x = chrome.content_area.x
-    val min_y = chrome.content_area.y
     val window_count = scene.windows.len()
     if window_count == 0:
         return SharedWmScene(width: scene.width, height: scene.height, backend: scene.backend, windows: [], background: scene.background)
@@ -914,8 +1056,8 @@ fn shared_wm_drag_window(scene: SharedWmScene, surface_id: text, dx: i32, dy: i3
     while idx < window_count:
         val window = scene.windows[idx]
         if window.surface_id == surface_id and not window.minimized:
-            val max_x = _shared_wm_nonnegative(chrome.content_area.x + chrome.content_area.width - window.width)
-            val max_y = _shared_wm_nonnegative(chrome.content_area.y + chrome.content_area.height - window.height)
+            val target = SharedWmRect(x: window.x + dx, y: window.y + dy, width: window.width, height: window.height)
+            val placed = shared_wm_clamp_rect_origin(target, chrome.content_area)
             moved.push(SharedWmWindow(
                 surface_id: window.surface_id,
                 window_id: window.window_id,
@@ -924,8 +1066,8 @@ fn shared_wm_drag_window(scene: SharedWmScene, surface_id: text, dx: i32, dy: i3
                 app_id: window.app_id,
                 title: window.title,
                 language: window.language,
-                x: _shared_wm_clamp(window.x + dx, min_x, max_x),
-                y: _shared_wm_clamp(window.y + dy, min_y, max_y),
+                x: placed.x,
+                y: placed.y,
                 width: window.width,
                 height: window.height,
                 tree: window.tree,
@@ -1041,13 +1183,14 @@ fn _shared_wm_window_with_state(window: SharedWmWindow, minimized: bool, focused
         maximized: window.maximized
     )
 
-# Topmost visible window id under the same rule pointer dispatch uses to pick
-# a click target: highest z_index wins, first window wins among equal z.
+# Topmost visible window id under the same rule drawing and pointer dispatch
+# use: highest z_index wins; among equal z the LATER window wins, because the
+# Draw IR sort is stable and paints it last (on top).
 fn shared_wm_topmost_visible_window_id(scene: SharedWmScene) -> text:
     var best_id = ""
-    var best_z = -1
+    var best_z = 0
     for window in scene.windows:
-        if not window.minimized and window.z_index > best_z:
+        if not window.minimized and (best_id == "" or window.z_index >= best_z):
             best_id = window.window_id
             best_z = window.z_index
     best_id
@@ -1273,6 +1416,29 @@ fn _wm_content_button_command(component_id: text, bx: i32, by: i32, size: i32) -
     cmd.hit_rect = draw_ir_rect_bounds(bx, by, size, size)
     cmd
 
+# Index of the window that owns (x, y): highest z_index, later window on equal
+# z (the one Draw IR paints on top); -1 when no visible window contains it.
+fn _wm_topmost_window_at(scene: SharedWmScene, x: i32, y: i32) -> i32:
+    var window_index = -1
+    var best_z = 0
+    var i = 0
+    while i < scene.windows.len():
+        val candidate = scene.windows[i]
+        if not candidate.minimized and x >= candidate.x and x < candidate.x + candidate.width and y >= candidate.y and y < candidate.y + candidate.height:
+            if window_index < 0 or candidate.z_index >= best_z:
+                window_index = i
+                best_z = candidate.z_index
+        i = i + 1
+    window_index
+
+# Window-local y below which no titlebar button extends.
+fn _wm_content_button_strip_height(dpi_scale_milli: i32) -> i32:
+    if _shared_wm_is_carbon_studio(dpi_scale_milli):
+        return _shared_wm_titlebar_height(dpi_scale_milli)
+    val close_bottom = WM_TITLEBAR_CLOSE_Y + WM_TITLEBAR_CLOSE_SIZE
+    val traffic_bottom = WM_TITLEBAR_TRAFFIC_Y + WM_TITLEBAR_TRAFFIC_SIZE
+    if close_bottom > traffic_bottom: close_bottom else: traffic_bottom
+
 # Lifts window body + titlebar close/minimize/maximize hit regions into the shared 2D
 # interaction core (D1/D2 of the 2026-07-30 unified 2D event plan): one batch
 # per visible window, embedding layer = window.z_index so the topmost window
@@ -1293,52 +1459,59 @@ fn _wm_content_button_rect_command(component_id: text, rect: SharedWmRect) -> Dr
     cmd.hit_rect = draw_ir_rect_bounds(rect.x, rect.y, rect.width, rect.height)
     cmd
 
+#
+# Every window's body covers its whole (clipped) batch, so the topmost window
+# containing the point always owns it: only that window's batch is lifted, and
+# below its button strip the body is the only possible hit. Lifting every
+# window on each press cost ~7 ms in the interpreter for two windows.
 fn _wm_content_hit_window(scene: SharedWmScene, x: i32, y: i32, dpi_scale_milli: i32 = 1000) -> (i32, text):
+    val top_index = _wm_topmost_window_at(scene, x, y)
+    if top_index < 0:
+        return (-1, "")
+    val top_window = scene.windows[top_index]
+    if top_window.chrome_kind == WM_CHROME_KIND_BORDERLESS or y - top_window.y >= _wm_content_button_strip_height(dpi_scale_milli):
+        return (top_index, "body")
     var batches: [DrawIrBatch] = []
     var body_ids: Dict<i64, i32> = {}
     var close_ids: Dict<i64, i32> = {}
     var minimize_ids: Dict<i64, i32> = {}
     var maximize_ids: Dict<i64, i32> = {}
     val use_carbon = _shared_wm_is_carbon_studio(dpi_scale_milli)
-    var i = 0
-    val window_count = scene.windows.len()
-    while i < window_count:
-        val window = scene.windows[i]
-        if not window.minimized:
-            val body_cid = "wm-content-{i}-body"
-            var commands: [DrawIrCommand] = [_wm_content_body_command(body_cid, window)]
-            body_ids[draw_ir_node_id(body_cid)] = i
-            if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
-                if use_carbon:
-                    val min_r = _shared_wm_csd_button_rect(window.width, "minimize", dpi_scale_milli)
-                    val max_r = _shared_wm_csd_button_rect(window.width, "maximize", dpi_scale_milli)
-                    val close_r = _shared_wm_csd_button_rect(window.width, "close", dpi_scale_milli)
-                    val minimize_cid = "wm-content-{i}-minimize"
-                    val maximize_cid = "wm-content-{i}-maximize"
-                    val close_btn_cid = "wm-content-{i}-close-btn"
-                    commands.push(_wm_content_button_rect_command(minimize_cid, min_r))
-                    commands.push(_wm_content_button_rect_command(maximize_cid, max_r))
-                    commands.push(_wm_content_button_rect_command(close_btn_cid, close_r))
-                    minimize_ids[draw_ir_node_id(minimize_cid)] = i
-                    maximize_ids[draw_ir_node_id(maximize_cid)] = i
-                    close_ids[draw_ir_node_id(close_btn_cid)] = i
-                else:
-                    val close_x = window.width - WM_TITLEBAR_CLOSE_X_OFFSET_FROM_RIGHT
-                    val close_btn_cid = "wm-content-{i}-close-btn"
-                    val close_traffic_cid = "wm-content-{i}-close-traffic"
-                    val minimize_cid = "wm-content-{i}-minimize"
-                    val maximize_cid = "wm-content-{i}-maximize"
-                    commands.push(_wm_content_button_command(close_btn_cid, close_x, WM_TITLEBAR_CLOSE_Y, WM_TITLEBAR_CLOSE_SIZE))
-                    commands.push(_wm_content_button_command(close_traffic_cid, WM_TITLEBAR_TRAFFIC_RED_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
-                    commands.push(_wm_content_button_command(minimize_cid, WM_TITLEBAR_TRAFFIC_YELLOW_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
-                    commands.push(_wm_content_button_command(maximize_cid, WM_TITLEBAR_TRAFFIC_GREEN_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
-                    close_ids[draw_ir_node_id(close_btn_cid)] = i
-                    close_ids[draw_ir_node_id(close_traffic_cid)] = i
-                    minimize_ids[draw_ir_node_id(minimize_cid)] = i
-                    maximize_ids[draw_ir_node_id(maximize_cid)] = i
-            val embedding = draw_ir_embedding_config(body_cid, body_cid, window.x, window.y, window.width, window.height, window.z_index, 1000, true)
-            batches.push(draw_ir_batch(body_cid, "", embedding, commands))
-        i = i + 1
+    val i = top_index
+    val window = top_window
+    val body_cid = "wm-content-{i}-body"
+    var commands: [DrawIrCommand] = [_wm_content_body_command(body_cid, window)]
+    body_ids[draw_ir_node_id(body_cid)] = i
+    if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
+        if use_carbon:
+            val min_r = _shared_wm_csd_button_hit_rect(window.width, "minimize", dpi_scale_milli)
+            val max_r = _shared_wm_csd_button_hit_rect(window.width, "maximize", dpi_scale_milli)
+            val close_r = _shared_wm_csd_button_hit_rect(window.width, "close", dpi_scale_milli)
+            val minimize_cid = "wm-content-{i}-minimize"
+            val maximize_cid = "wm-content-{i}-maximize"
+            val close_btn_cid = "wm-content-{i}-close-btn"
+            commands.push(_wm_content_button_rect_command(minimize_cid, min_r))
+            commands.push(_wm_content_button_rect_command(maximize_cid, max_r))
+            commands.push(_wm_content_button_rect_command(close_btn_cid, close_r))
+            minimize_ids[draw_ir_node_id(minimize_cid)] = i
+            maximize_ids[draw_ir_node_id(maximize_cid)] = i
+            close_ids[draw_ir_node_id(close_btn_cid)] = i
+        else:
+            val close_x = window.width - WM_TITLEBAR_CLOSE_X_OFFSET_FROM_RIGHT
+            val close_btn_cid = "wm-content-{i}-close-btn"
+            val close_traffic_cid = "wm-content-{i}-close-traffic"
+            val minimize_cid = "wm-content-{i}-minimize"
+            val maximize_cid = "wm-content-{i}-maximize"
+            commands.push(_wm_content_button_command(close_btn_cid, close_x, WM_TITLEBAR_CLOSE_Y, WM_TITLEBAR_CLOSE_SIZE))
+            commands.push(_wm_content_button_command(close_traffic_cid, WM_TITLEBAR_TRAFFIC_RED_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
+            commands.push(_wm_content_button_command(minimize_cid, WM_TITLEBAR_TRAFFIC_YELLOW_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
+            commands.push(_wm_content_button_command(maximize_cid, WM_TITLEBAR_TRAFFIC_GREEN_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
+            close_ids[draw_ir_node_id(close_btn_cid)] = i
+            close_ids[draw_ir_node_id(close_traffic_cid)] = i
+            minimize_ids[draw_ir_node_id(minimize_cid)] = i
+            maximize_ids[draw_ir_node_id(maximize_cid)] = i
+    val embedding = draw_ir_embedding_config(body_cid, body_cid, window.x, window.y, window.width, window.height, window.z_index, 1000, true)
+    batches.push(draw_ir_batch(body_cid, "", embedding, commands))
     val comp = draw_ir_composition("wm-content-hit", "", "", batches)
     val forest = draw_ir_hit_forest(comp)
     val result = hit_stack(forest.proxies, forest.parents, x, y)
@@ -1384,7 +1557,8 @@ fn _shared_wm_content_dispatch(scene: SharedWmScene, x: i32, y: i32, dpi_scale_m
 # sits under a host pointer position. Used for hover / release / wheel / body
 # click delivery, which `shared_wm_dispatch_pointer` (a button-down chrome
 # dispatcher) deliberately ignores. Topmost visible window wins (highest
-# z_index, the same winner `_wm_content_hit_window`'s hit forest picks);
+# z_index, later window on equal z -- the same winner Draw IR paints on top and
+# `_wm_content_hit_window`'s hit forest picks);
 # titlebar (which holds every CSD button), and resize edges are chrome and
 # never routed to content. local_x/local_y are relative to the content origin:
 # the window's top-left plus the titlebar for chromed windows.
@@ -1404,21 +1578,23 @@ pub struct SharedWmContentPointerRoute:
 fn _shared_wm_content_route_none() -> SharedWmContentPointerRoute:
     SharedWmContentPointerRoute(routed: false, window_id: "", surface_id: "", app_id: "", local_x: 0, local_y: 0, surface_kind: "")
 
+# The content of a theme's own window chrome lies inside its border and margin;
+# local coordinates start at the content's own corner.
+fn _shared_wm_theme_content_route(window: SharedWmWindow, lx: i32, ly: i32, dpi_scale_milli: i32) -> SharedWmContentPointerRoute:
+    val insets = shared_wm_content_insets(_shared_wm_titlebar_height(dpi_scale_milli))
+    val edge = if window.maximized: 0 else: 4 * _shared_wm_scale_factor(dpi_scale_milli)
+    val side = if insets.left > edge: insets.left else: edge
+    val below = if insets.bottom > edge: insets.bottom else: edge
+    if lx < side or lx >= window.width - side or ly < insets.top or ly >= window.height - below:
+        return _shared_wm_content_route_none()
+    SharedWmContentPointerRoute(routed: true, window_id: window.window_id, surface_id: window.surface_id, app_id: window.app_id, local_x: lx - insets.left, local_y: ly - insets.top, surface_kind: window.surface_kind)
+
 @allow(primitive_api)  # reason: host pointer pixel coords and dpi milli-scale, same i32 convention as shared_wm_dispatch_pointer
 pub fn shared_wm_route_content_pointer(scene: SharedWmScene, content_area: SharedWmRect, x: i32, y: i32, dpi_scale_milli: i32) -> SharedWmContentPointerRoute:
     # Taskbar / command lane own their pixels even where a window extends under them.
     if not _shared_wm_rect_contains(content_area, x, y):
         return _shared_wm_content_route_none()
-    var window_index = -1
-    var best_z = 0
-    var i = 0
-    while i < scene.windows.len():
-        val candidate = scene.windows[i]
-        if not candidate.minimized and x >= candidate.x and x < candidate.x + candidate.width and y >= candidate.y and y < candidate.y + candidate.height:
-            if window_index < 0 or candidate.z_index > best_z:
-                window_index = i
-                best_z = candidate.z_index
-        i = i + 1
+    val window_index = _wm_topmost_window_at(scene, x, y)
     if window_index < 0:
         return _shared_wm_content_route_none()
     val window = scene.windows[window_index]
@@ -1426,6 +1602,8 @@ pub fn shared_wm_route_content_pointer(scene: SharedWmScene, content_area: Share
     var top = 0
     if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
         top = _shared_wm_titlebar_height(dpi_scale_milli)
+        if wm_theme_chrome_present():
+            return _shared_wm_theme_content_route(window, lx, y - window.y, dpi_scale_milli)
         if not window.maximized:
             val edge = 4 * _shared_wm_scale_factor(dpi_scale_milli)
             val ly_window = y - window.y
@@ -1473,10 +1651,20 @@ fn _shared_wm_event_target_translation(scene_key: text, input_key: text, scene: 
         stale_cache_rejected: stale_cache_rejected
     )
 
-fn shared_wm_dispatch_pointer(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, button: text, kind: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32) -> SharedWmDispatchResult:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn shared_wm_dispatch_pointer(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, button: text, kind: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32) -> SharedWmDispatchResult:
     if kind != "down" or (button != "left" and button != "right"):
         return _shared_wm_dispatch_result("ignored", "", "", "", scene)
     val chrome = shared_wm_scene_chrome(scene, dpi_scale_milli, clock_label, right_icon_count, taskbar.pinned.len() + taskbar.running.len())
+    shared_wm_dispatch_pointer_on_chrome(scene, chrome, taskbar, x, y, button, kind)
+
+@allow(primitive_api)  # reason: same i32 pointer convention as shared_wm_dispatch_pointer, which it splits
+pub fn shared_wm_dispatch_pointer_on_chrome(scene: SharedWmScene, chrome: SharedWmChrome, taskbar: TaskbarModel, x: i32, y: i32, button: text, kind: text) -> SharedWmDispatchResult:
+    """`shared_wm_dispatch_pointer` for a caller that already holds the
+    `shared_wm_scene_chrome` of the same scene and taskbar."""
+    if kind != "down" or (button != "left" and button != "right"):
+        return _shared_wm_dispatch_result("ignored", "", "", "", scene)
+    val dpi_scale_milli = chrome.dpi_scale_milli
     if button == "right":
         if _shared_wm_rect_contains(chrome.taskbar, x, y):
             return _shared_wm_taskbar_dispatch(scene, taskbar, x, y, chrome.taskbar, button, dpi_scale_milli)
@@ -1490,14 +1678,26 @@ fn shared_wm_dispatch_pointer(scene: SharedWmScene, taskbar: TaskbarModel, x: i3
     _shared_wm_dispatch_result("outside", "", "", "", scene)
 
 fn shared_wm_translate_pointer_event(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, button: text, kind: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, backend_target: text) -> SharedWmEventTargetTranslationResult:
+    val dispatch = shared_wm_dispatch_pointer(scene, taskbar, x, y, button, kind, dpi_scale_milli, clock_label, right_icon_count)
+    shared_wm_translate_pointer_dispatch(scene, taskbar, x, y, button, kind, dpi_scale_milli, clock_label, right_icon_count, backend_target, dispatch)
+
+@allow(primitive_api)  # reason: same i32 pointer/dpi convention as shared_wm_translate_pointer_event, which it splits
+pub fn shared_wm_translate_pointer_dispatch(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, button: text, kind: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, backend_target: text, dispatch: SharedWmDispatchResult) -> SharedWmEventTargetTranslationResult:
+    """`shared_wm_translate_pointer_event` for a caller that already holds
+    `shared_wm_dispatch_pointer` for the same arguments."""
     val scene_key = shared_wm_scene_layout_key(scene)
     val input_key = _shared_wm_pointer_input_key(x, y, button, kind, dpi_scale_milli, clock_label, right_icon_count, taskbar.pinned.len() + taskbar.running.len(), backend_target)
-    val dispatch = shared_wm_dispatch_pointer(scene, taskbar, x, y, button, kind, dpi_scale_milli, clock_label, right_icon_count)
     val translation = _shared_wm_event_target_translation(scene_key, input_key, scene, dispatch, x, y, backend_target, false, false)
     SharedWmEventTargetTranslationResult(
         translation: translation,
         cache: SharedWmEventTargetTranslationCache(scene_key: scene_key, input_key: input_key, translation: translation)
     )
+
+@allow(primitive_api)  # reason: same i32 pointer convention as shared_wm_translate_pointer_dispatch
+pub fn shared_wm_dispatch_translation(scene: SharedWmScene, x: i32, y: i32, backend_target: text, dispatch: SharedWmDispatchResult) -> SharedWmEventTargetTranslation:
+    """Translation of an already computed dispatch for a caller that keeps no
+    translation cache: `scene_key` and `input_key` are left empty."""
+    _shared_wm_event_target_translation("", "", scene, dispatch, x, y, backend_target, false, false)
 
 fn shared_wm_translate_pointer_event_cached(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, button: text, kind: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, backend_target: text, cache: SharedWmEventTargetTranslationCache) -> SharedWmEventTargetTranslationResult:
     val scene_key = shared_wm_scene_layout_key(scene)
@@ -1544,5 +1744,169 @@ fn shared_wm_translate_pointer_event_cached(scene: SharedWmScene, taskbar: Taskb
         cache: SharedWmEventTargetTranslationCache(scene_key: scene_key, input_key: input_key, translation: fresh)
     )
 
+# =========================================================================
+# Nested Inverse-Transform Hit Testing & Pointer Capture Arbitration (Section 9)
+# =========================================================================
+
+@allow(primitive_api)  # reason: pixel/logical coordinates and scale permille for nested WM hit transform
+pub struct WmNestedTransformInput:
+    host_origin_x: i32
+    host_origin_y: i32
+    scale_permille: i32
+    frame_x: i32
+    frame_y: i32
+    client_inset_x: i32
+    client_inset_y: i32
+    child_x: i32
+    child_y: i32
+    scroll_x: i32
+    scroll_y: i32
+
+@allow(primitive_api)  # reason: pixel/logical coordinates for nested WM inverse hit transform
+pub fn wm_nested_physical_to_child_local(phys_x: i32, phys_y: i32, xform: WmNestedTransformInput) -> (i32, i32):
+    """Apply inverse transforms in reverse nesting order exactly once:
+    physical screen -> host client logical (using exact scale_permille) ->
+    managed frame -> resolved ChromeLayout client inset -> child editor + scroll."""
+    val safe_scale = if xform.scale_permille > 0: xform.scale_permille else: 1000
+    val rel_x: i64 = (phys_x - xform.host_origin_x).to_i64()
+    val rel_y: i64 = (phys_y - xform.host_origin_y).to_i64()
+    val logical_x = ((rel_x * 1000) / safe_scale.to_i64()) as i32
+    val logical_y = ((rel_y * 1000) / safe_scale.to_i64()) as i32
+    val app_x = logical_x - xform.frame_x - xform.client_inset_x
+    val app_y = logical_y - xform.frame_y - xform.client_inset_y
+    (app_x - xform.child_x + xform.scroll_x, app_y - xform.child_y + xform.scroll_y)
+
+@allow(primitive_api)  # reason: pointer ID, generation, pixel start coordinates, and active/cancelled flags
+pub struct WmPointerCaptureRecord:
+    active: bool
+    seat_id: text
+    pointer_id: i32
+    surface_generation: i64
+    owner_kind: text
+    window_id: text
+    widget_id: text
+    start_x: i32
+    start_y: i32
+    cancelled: bool
+
+pub fn wm_pointer_capture_idle() -> WmPointerCaptureRecord:
+    WmPointerCaptureRecord(
+        active: false,
+        seat_id: "",
+        pointer_id: 0,
+        surface_generation: 0,
+        owner_kind: "",
+        window_id: "",
+        widget_id: "",
+        start_x: 0,
+        start_y: 0,
+        cancelled: false
+    )
+
+@allow(primitive_api)  # reason: pointer ID, generation, and pixel coordinates for capture arbitration
+pub fn wm_arbitrate_pointer_press(
+    seat_id: text,
+    pointer_id: i32,
+    surface_generation: i64,
+    window_id: text,
+    hit_kind: text,
+    hit_target_id: text,
+    x: i32,
+    y: i32
+) -> WmPointerCaptureRecord:
+    """Arbitrate initial pointer press into a single capture owner (Section 9):
+    - 'drag' -> 'window_move'
+    - 'resize' -> 'window_resize'
+    - 'caption' -> 'caption_arm' (release outside cancels!)
+    - 'widget' (tab/field/button) -> 'tab_arm' / 'text_edit' / 'control_arm' (never moves window!)
+    - 'widget_disabled' -> 'disabled_sink' (consumes press, never moves window!)
+    - 'client' -> 'client_widget'"""
+    val owner = if hit_kind == "drag":
+        "window_move"
+    elif hit_kind == "resize":
+        "window_resize"
+    elif hit_kind == "caption":
+        "caption_arm"
+    elif hit_kind == "widget_disabled":
+        "disabled_sink"
+    elif hit_kind == "widget":
+        if hit_target_id == "docs" or hit_target_id.starts_with("tab"):
+            "tab_arm"
+        elif hit_target_id == "find" or hit_target_id == "address" or hit_target_id.contains("field"):
+            "text_edit"
+        else:
+            "control_arm"
+    elif hit_kind == "client":
+        "client_widget"
+    else:
+        ""
+    if owner == "":
+        return wm_pointer_capture_idle()
+    WmPointerCaptureRecord(
+        active: true,
+        seat_id: seat_id,
+        pointer_id: pointer_id,
+        surface_generation: surface_generation,
+        owner_kind: owner,
+        window_id: window_id,
+        widget_id: hit_target_id,
+        start_x: x,
+        start_y: y,
+        cancelled: false
+    )
+
+@allow(primitive_api)  # reason: pointer coordinates and drag threshold in logical pixels
+pub fn wm_arbitrate_pointer_move(capture: WmPointerCaptureRecord, x: i32, y: i32, drag_threshold: i32 = 6) -> (WmPointerCaptureRecord, text):
+    """Advance an active capture on motion. Returns (updated_capture, semantic_motion_kind).
+    Tab drag crossing threshold transitions 'tab_arm' -> 'tab_reorder' (never 'window_move').
+    Text selection drag stays 'text_edit' (never 'window_move')."""
+    if not capture.active:
+        return (capture, "none")
+    val dx = if x >= capture.start_x: x - capture.start_x else: capture.start_x - x
+    val dy = if y >= capture.start_y: y - capture.start_y else: capture.start_y - y
+    if capture.owner_kind == "window_move":
+        return (capture, "move_window")
+    if capture.owner_kind == "window_resize":
+        return (capture, "resize_window")
+    if capture.owner_kind == "tab_arm" and (dx >= drag_threshold or dy >= drag_threshold):
+        var next = capture
+        next.owner_kind = "tab_reorder"
+        return (next, "reorder_tab")
+    if capture.owner_kind == "tab_reorder":
+        return (capture, "reorder_tab")
+    if capture.owner_kind == "text_edit":
+        return (capture, "select_text")
+    (capture, "none")
+
+@allow(primitive_api)  # reason: boolean inside-target hit flag on pointer release
+pub fn wm_arbitrate_pointer_release(capture: WmPointerCaptureRecord, release_inside_target: bool) -> (WmPointerCaptureRecord, text):
+    """Complete an active capture on release. Returns (idle_capture, committed_action).
+    Releasing outside a caption/button cancels activation; disabled_sink never fires."""
+    if not capture.active:
+        return (wm_pointer_capture_idle(), "none")
+    var action = "none"
+    if capture.owner_kind == "window_move":
+        action = "commit_window_move"
+    elif capture.owner_kind == "window_resize":
+        action = "commit_window_resize"
+    elif capture.owner_kind == "tab_reorder":
+        action = "commit_tab_reorder"
+    elif capture.owner_kind == "caption_arm" or capture.owner_kind == "control_arm" or capture.owner_kind == "tab_arm":
+        action = if release_inside_target: "activate:" + capture.widget_id else: "cancel"
+    elif capture.owner_kind == "text_edit":
+        action = "focus_text:" + capture.widget_id
+    (wm_pointer_capture_idle(), action)
+
+@allow(primitive_api)  # reason: returns boolean whether an active capture was cancelled
+pub fn wm_cancel_pointer_capture(capture: WmPointerCaptureRecord) -> (WmPointerCaptureRecord, bool):
+    """Emit at most one cancellation and clear capture before ID reuse (blur/modal/switch)."""
+    if not capture.active or capture.cancelled:
+        return (wm_pointer_capture_idle(), false)
+    (wm_pointer_capture_idle(), true)
+
 export WM_CONTENT_DAMAGE_NONE, WM_CONTENT_DAMAGE_LOCAL, WM_CONTENT_DAMAGE_FULL, wm_content_frame_damage_plan_valid
+export wm_web_material_realization_valid
 export WM_CONTENT_DEVICE_RESIDENT_STATUS, wm_content_frame_device_resident_valid
+export shared_wm_content_insets, shared_wm_window_paint_insets, shared_wm_theme_button_at, shared_wm_theme_dock_app_at, shared_wm_theme_dock_window_at
+export WmNestedTransformInput, wm_nested_physical_to_child_local
+export WmPointerCaptureRecord, wm_pointer_capture_idle, wm_arbitrate_pointer_press, wm_arbitrate_pointer_move, wm_arbitrate_pointer_release, wm_cancel_pointer_capture

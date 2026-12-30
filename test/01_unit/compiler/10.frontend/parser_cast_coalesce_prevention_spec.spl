@@ -1,0 +1,62 @@
+"""Prevention for selfhosted_parser_cast_swallows_coalesce_2026-12-25:
+chained casts/coalesces, compound cast targets, call arguments, and
+double-optional type annotations outside cast position."""
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.core.parser.{parser_init, parser_get_errors, parser_error_count, par_kind_get}
+use compiler.core.parser_expr.{parse_expr}
+use compiler.core.ast.{EXPR_NULL_COALESCE, EXPR_CAST, EXPR_IDENT, EXPR_CALL, EXPR_BINARY, expr_get_tag, expr_get_left, expr_get_right, expr_get_str, expr_get_args}
+use compiler.core.tokens.{TOK_EOF}
+
+fn show_shape(e: i64) -> text:
+    if e < 0: return "_"
+    val tag = expr_get_tag(e)
+    if tag == EXPR_IDENT: return expr_get_str(e)
+    if tag == EXPR_CAST: return "(cast {show_shape(expr_get_left(e))})"
+    if tag == EXPR_NULL_COALESCE: return "({show_shape(expr_get_left(e))} ?? {show_shape(expr_get_right(e))})"
+    if tag == EXPR_BINARY: return "({show_shape(expr_get_left(e))} op {show_shape(expr_get_right(e))})"
+    if tag == EXPR_CALL:
+        var out = show_shape(expr_get_left(e))
+        for arg in expr_get_args(e):
+            out = out + " " + show_shape(arg)
+        return "[{out}]"
+    "tag{tag}"
+
+fn parse_shape(src: text) -> text:
+    parser_init(src)
+    val node = parse_expr()
+    if parser_get_errors().len() > 0:
+        return "err"
+    if par_kind_get() != TOK_EOF:
+        return "leftover"
+    show_shape(node)
+
+describe "cast + coalesce prevention and double-optional type parity":
+    it "parses chained casts and chained coalesces with right-associativity":
+        step("Check AST shape of chained casts and coalesces")
+        expect(parse_shape("a as i64 as i32 ?? b")).to_equal("((cast (cast a)) ?? b)")
+        expect(parse_shape("a as i64 ?? b as i64 ?? c")).to_equal("((cast a) ?? ((cast b) ?? c))")
+        expect(parse_shape("(a as i64) ?? b")).to_equal("((cast a) ?? b)")
+        expect(parse_shape("a as i64 + b")).to_equal("((cast a) op b)")
+
+    it "parses cast + coalesce inside call arguments":
+        step("Check parse_binary_from path for call arguments")
+        expect(parse_shape("f(a as i64 ?? b)")).to_equal("[f ((cast a) ?? b)]")
+        expect(parse_shape("f(a as i64? ?? b)")).to_equal("[f ((cast a) ?? b)]")
+
+    it "does not swallow `??` after compound cast targets":
+        step("Check tuple, dict, array-optional, ref, and fn cast targets")
+        expect(parse_shape("a as (i64, text) ?? b")).to_equal("((cast a) ?? b)")
+        expect(parse_shape("a as {text: i64} ?? b")).to_equal("((cast a) ?? b)")
+        expect(parse_shape("a as [i64]? ?? b")).to_equal("((cast a) ?? b)")
+        expect(parse_shape("a as &i64 ?? b")).to_equal("((cast a) ?? b)")
+        expect(parse_shape("a as fn(i64) -> i64 ?? b")).to_equal("((cast a) ?? b)")
+        expect(parse_shape("a as (i64) -> i64 ?? b")).to_equal("((cast a) ?? b)")
+        expect(parse_shape("a as Option<i64?> ?? b")).to_equal("((cast a) ?? b)")
+
+    it "preserves double-optional `T??` in normal type annotations":
+        step("Parse double-optional parameter and return annotations")
+        val src = "fn keep(o: i64??, t: text??) -> i64??:\n    o\n"
+        val _parsed = parse_full_frontend(src, "testdata/double_opt_type.spl", "double_opt_type", Logger(level: 0))
+        expect(parser_error_count()).to_equal(0)

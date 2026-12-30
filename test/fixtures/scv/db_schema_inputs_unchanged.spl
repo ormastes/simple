@@ -1,0 +1,52 @@
+# Applying an operation and merging leave their inputs as they were.
+# Native code shares a list that is stored or copied with its record.
+use compiler.driver.scv.db_schema_identity_v2.*
+use compiler.driver.scv.db_schema_codec_v2.*
+use compiler.driver.scv.db_schema_merge_v2.*
+use compiler.driver.scv.distributed_identity.*
+use compiler.driver.scv.db_patch.*
+
+fn setup_scv_schema_uid(kind: text, counter: u64, offline_b: bool) -> EntityUid:
+    val actor_hex = if offline_b: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" else: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    EntityUid(database_namespace: "11111111111111111111111111111111", entity_kind: kind, actor: ActorIncarnation(hex: actor_hex), counter: counter)
+
+fn setup_scv_schema_column(base: DbSchemaV2, counter: u64, name: text, offline_b: bool, rule: DbDefaultRuleV2) -> DbColumnDefinitionV2:
+    DbColumnDefinitionV2(column_uid: setup_scv_schema_uid("column", counter, offline_b), name: name, logical_type: "text", nullable: true, default_rule: rule, introduction_default: rule, introduction_revision: base.revision, introduction_migration: setup_scv_schema_uid("migration", counter, offline_b), constraints: [], merge_policy: "scalar-conflict-v1", visibility: "private", presentation_order: counter, tombstone: false)
+
+fn add(base: DbSchemaV2, counter: u64, name: text, offline_b: bool) -> DbSchemaV2:
+    val column = setup_scv_schema_column(base, counter, name, offline_b, DbDefaultRuleV2.NoDefault)
+    db_schema_apply_v2(base, DbSchemaOperationV2(operation_uid: column.introduction_migration, base_revision: base.revision, expected_definition: "", dependencies: [], change: DbSchemaChangeV2.AddColumn(column))).unwrap()
+
+fn change(base: DbSchemaV2, counter: u64, change: DbSchemaChangeV2) -> DbSchemaV2:
+    val definition = db_schema_column_digest_v2(base.columns[0]).unwrap()
+    db_schema_apply_v2(base, DbSchemaOperationV2(operation_uid: setup_scv_schema_uid("migration", counter, false), base_revision: base.revision, expected_definition: definition, dependencies: [], change: change)).unwrap()
+
+fn shown(schema: DbSchemaV2) -> text:
+    var parts: [text] = []
+    for column in schema.columns: parts.push("{column.name}:{column.constraints.len()}")
+    val names = parts.join(",")
+    "{names} receipts {schema.applied_operations.len()}"
+
+fn inputs_report() -> text:
+    var lines: [text] = []
+    val empty = db_schema_create_v2(setup_scv_schema_uid("table", 1u64, false), "tasks").unwrap()
+    val base = add(empty, 1u64, "title", false)
+    lines.push("empty: {shown(empty)}")
+    val title = base.columns[0].column_uid
+    val renamed = change(base, 20u64, DbSchemaChangeV2.RenameColumn(title, "summary"))
+    lines.push("renamed: {shown(renamed)} base: {shown(base)}")
+    val constraint = DbConstraintDefinitionV2(constraint_uid: setup_scv_schema_uid("constraint", 1u64, false), kind: "check", columns: [title], expression: "true")
+    val constrained = change(base, 21u64, DbSchemaChangeV2.AddConstraint(title, constraint))
+    lines.push("constrained: {shown(constrained)} base: {shown(base)}")
+    val left = add(base, 2u64, "labels", false)
+    val right = add(base, 2u64, "priority", true)
+    lines.push("left: {shown(left)} right: {shown(right)} base: {shown(base)}")
+    val merged = db_schema_merge_v2(base, left, right).unwrap()
+    lines.push("merged: conflicts {merged.conflicts.len()} base: {shown(base)} left: {shown(left)} right: {shown(right)}")
+    if val candidate = merged.candidate:
+        lines.push("candidate: {shown(candidate)}")
+    lines.join("\n") + "\n"
+
+fn main() -> i64:
+    print inputs_report().trim_end()
+    0

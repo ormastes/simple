@@ -1,0 +1,167 @@
+# @req REQ-WEB-BROWSER-004
+"""# CSS transform interpolation
+
+Purpose and audience: browser engine maintainers checking that `transform`
+keyframes move smoothly, for CSS `@keyframes` and for `element.animate()`.
+
+Expected values follow CSS Transforms Level 1, "Interpolation of Transforms":
+matching functions are interpolated pairwise, `none` counts as the identity of
+the other list, and from the first mismatching pair on both rests are
+multiplied to matrices, decomposed, interpolated and recomposed.
+
+Operator workflow: `bin/simple test test/01_unit/browser_engine/css_transform_interpolation_spec.spl`
+"""
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{keyframe_css_value}
+use std.gc_async_mut.gpu.browser_engine.style.animation.{interpolate, animation_css_value_text}
+use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{layout_format_transform_matrix}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer}
+use std.js.types.js_types.{JsValue}
+
+fn sampled(from: text, to: text, t: f64) -> text:
+    if val Some(a) = keyframe_css_value("transform", from):
+        if val Some(b) = keyframe_css_value("transform", to):
+            return animation_css_value_text(interpolate(a, b, t))
+    "unparsed"
+
+fn matrix_at(from: text, to: text, t: f64) -> text:
+    layout_format_transform_matrix(sampled(from, to, t))
+
+fn page_value(html: text, script: text, at_ms: i64, read: text) -> text:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://fx.test/index.html", html):
+        return "open failed: {e}"
+    if script != "":
+        if val Err(e) = session.eval_script(script):
+            return "script failed: {e}"
+    session.advance_time(at_ms)
+    match session.eval_script(read):
+        Ok(JsValue.String(s)): s
+        _: "not a string"
+
+val _READ = r"String(getComputedStyle(document.getElementById('a')).transform)"
+val _BOX = r"<div id='a' style='width:200px;height:100px'>x</div>"
+
+describe "Matching transform functions":
+    it "interpolates a slide":
+        expect(matrix_at("translateX(0px)", "translateX(100px)", 0.25)).to_equal("matrix(1, 0, 0, 1, 25, 0)")
+
+    it "turns through a full rotation instead of standing still":
+        expect(matrix_at("rotate(0deg)", "rotate(360deg)", 0.25)).to_equal("matrix(0, 1, -1, 0, 0, 0)")
+
+    it "interpolates a scale":
+        expect(matrix_at("scale(0.5)", "scale(1.5)", 0.25)).to_equal("matrix(0.75, 0, 0, 0.75, 0, 0)")
+
+    it "treats none as the identity of the other list":
+        expect(matrix_at("none", "rotate(90deg)", 0.5)).to_equal("matrix(0.7071, 0.7071, -0.7071, 0.7071, 0, 0)")
+        expect(matrix_at("scale(3)", "none", 0.5)).to_equal("matrix(2, 0, 0, 2, 0, 0)")
+
+    it "pairs functions that share the translate or scale primitive":
+        expect(matrix_at("translateX(10px)", "translateY(20px)", 0.5)).to_equal("matrix(1, 0, 0, 1, 5, 10)")
+        expect(matrix_at("scaleX(2)", "scale(4)", 0.5)).to_equal("matrix(3, 0, 0, 2.5, 0, 0)")
+
+    it "extends the shorter list with identity functions":
+        expect(matrix_at("rotate(0deg)", "rotate(90deg) translateX(100px)", 0.5)).to_equal("matrix(0.7071, 0.7071, -0.7071, 0.7071, 35.3553, 35.3553)")
+
+    it "converts angle units":
+        expect(matrix_at("rotate(0.5turn)", "rotate(0rad)", 0.5)).to_equal("matrix(0, 1, -1, 0, 0, 0)")
+
+    it "keeps percentages for the layout to resolve":
+        expect(sampled("translate(-50%, -100%)", "translate(0px, 0px)", 0.5)).to_equal("translate(-25%, -50%)")
+
+    it "reads function names in any letter case":
+        expect(matrix_at("TRANSLATEX(0PX)", "translatex(100px)", 0.5)).to_equal("matrix(1, 0, 0, 1, 50, 0)")
+
+    it "extrapolates for timing functions that overshoot":
+        expect(matrix_at("translateX(0px)", "translateX(100px)", 1.2)).to_equal("matrix(1, 0, 0, 1, 120, 0)")
+
+describe "Mismatching transform functions":
+    it "decomposes both lists":
+        # rotate(90deg): angle 90, scale 1. scale(2): angle 0, scale 2.
+        # Half way: angle 45, scale 1.5; 1.5 * cos 45 = 1.0607.
+        expect(matrix_at("rotate(90deg)", "scale(2)", 0.5)).to_equal("matrix(1.0607, 1.0607, -1.0607, 1.0607, 0, 0)")
+
+    it "decomposes only what follows the matching prefix":
+        expect(matrix_at("translateX(0px) rotate(0deg)", "translateX(100px) scale(3)", 0.5)).to_equal("matrix(2, 0, 0, 2, 50, 0)")
+
+    it "keeps skew and translation of a matrix":
+        expect(matrix_at("matrix(1, 0, 0.5, 1, 10, 20)", "matrix(1, 0, 0.5, 1, 30, 40)", 0.5)).to_equal("matrix(1, 0, 0.5, 1, 20, 30)")
+
+    it "handles a flipped axis":
+        # scaleX(-1) decomposes to scale (-1, 1), angle 0: 1 + (-1 - 1) / 4 = 0.5.
+        expect(matrix_at("rotate(0deg)", "scaleX(-1)", 0.25)).to_equal("matrix(0.5, 0, 0, 1, 0, 0)")
+
+    it "takes the short way round":
+        # 170 and -170 degrees are 20 degrees apart; half way is 180.
+        expect(matrix_at("rotate(170deg) scale(1)", "matrix(-0.984807753, -0.173648178, 0.173648178, -0.984807753, 0, 0)", 0.5)).to_equal("matrix(-1, 0, 0, -1, 0, 0)")
+
+    it "switches at half way when a matrix cannot be inverted":
+        expect(matrix_at("matrix(0, 0, 0, 0, 0, 0)", "matrix(1, 0, 0, 1, 40, 0)", 0.4)).to_equal("matrix(0, 0, 0, 0, 0, 0)")
+        expect(matrix_at("matrix(0, 0, 0, 0, 0, 0)", "matrix(1, 0, 0, 1, 40, 0)", 0.6)).to_equal("matrix(1, 0, 0, 1, 40, 0)")
+
+describe "Transform animations on a page":
+    it "slides with CSS keyframes":
+        val got = page_value(r"<style>@keyframes m { from { transform: translateX(0px) } to { transform: translateX(100px) } } #a { animation: m 100ms linear }</style>" + _BOX, "", 25, _READ)
+        expect(got).to_equal("matrix(1, 0, 0, 1, 25, 0)")
+
+    it "spins when only the last keyframe names a transform":
+        val got = page_value(r"<style>@keyframes m { to { transform: rotate(360deg) } } #a { animation: m 100ms linear infinite }</style>" + _BOX, "", 125, _READ)
+        expect(got).to_equal("matrix(0, 1, -1, 0, 0, 0)")
+
+    it "starts from the transform the element already has":
+        val got = page_value(r"<style>@keyframes m { to { transform: translateX(100px) } } #a { transform: translateX(20px); animation: m 100ms linear }</style>" + _BOX, "", 50, _READ)
+        expect(got).to_equal("matrix(1, 0, 0, 1, 60, 0)")
+
+    it "slides with element.animate()":
+        val got = page_value(_BOX, r"document.getElementById('a').animate([{ transform: 'translateX(0px)' }, { transform: 'translateX(100px)' }], 100); 'set'", 25, _READ)
+        expect(got).to_equal("matrix(1, 0, 0, 1, 25, 0)")
+
+    it "resolves percentages against the box":
+        # -100% to 0 at a quarter is -75% of 200px.
+        val got = page_value(_BOX, r"document.getElementById('a').animate([{ transform: 'translateX(-100%)' }, { transform: 'none' }], 100); 'set'", 25, _READ)
+        expect(got).to_equal("matrix(1, 0, 0, 1, -150, 0)")
+
+    it "moves the client rectangle along":
+        val got = page_value(_BOX, r"window.x0 = document.getElementById('a').getBoundingClientRect().left; document.getElementById('a').animate([{ transform: 'translateX(0px)' }, { transform: 'translateX(100px)' }], 100); 'set'", 25, r"String(document.getElementById('a').getBoundingClientRect().left - window.x0)")
+        expect(got).to_equal("25")
+
+# "x0..x1 y0..y1" of the red pixels of a 40x20 box at (50, 50), or "none".
+fn painted(css: text, at_ms: i64) -> text:
+    var renderer = BrowserRenderer.create(200, 200)
+    val shot = renderer.render_html_to_pixels_at_time("<style>" + css + "</style><body style='margin:0;background:#fff'><div id='a' style='position:absolute;left:50px;top:50px;width:40px;height:20px;background:#f00'></div></body>", at_ms)
+    var x0 = 200
+    var x1 = -1
+    var y0 = 200
+    var y1 = -1
+    var i = 0
+    while i < shot.pixel_data.len():
+        if (shot.pixel_data[i] & 0xffffffu32) == 0xff0000u32:
+            val x = i % 200
+            val y = i / 200
+            if x < x0: x0 = x
+            if x > x1: x1 = x
+            if y < y0: y0 = y
+            if y > y1: y1 = y
+        i = i + 1
+    if x1 < 0: "none" else: "{x0}..{x1} {y0}..{y1}"
+
+describe "Transform animations on screen":
+    it "paints a slide between its keyframes":
+        expect(painted(r"@keyframes m { from { transform: translateX(0px) } to { transform: translateX(100px) } } #a { animation: m 100ms linear }", 25)).to_equal("75..114 50..69")
+
+    it "paints a scale between its keyframes":
+        # Scale 0.5 about the centre (70, 60) of a 40x20 box.
+        expect(painted(r"@keyframes m { from { transform: scale(0) } to { transform: scale(1) } } #a { animation: m 100ms linear }", 50)).to_equal("60..79 55..64")
+
+    it "does not flash the full box at scale(0)":
+        expect(painted(r"@keyframes m { from { transform: scale(0) } to { transform: scale(1) } } #a { animation: m 100ms linear }", 0)).to_equal("none")
+
+    it "moves a box by the whole function list":
+        expect(painted(r"#a { transform: translateX(10px) translateY(20px) }", 0)).to_equal("60..99 70..89")
+        # scale(2) doubles the 10px and grows the box to 80x40 about its centre.
+        expect(painted(r"#a { transform: scale(2) translateX(10px) }", 0)).to_equal("50..129 40..79")
+        # A quarter turn points the translation down: centre (70, 70), 20x40.
+        expect(painted(r"#a { transform: rotate(90deg) translateX(10px) }", 0)).to_equal("60..79 50..89")

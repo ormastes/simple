@@ -1,0 +1,110 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Optional Dict unwrap `.has(...)` collision and cross-module lambda module-value reads (prevention, native)
+
+Prevention for `selfhosted_lambda_reading_module_value_segfaults_2026-12-23`:
+1. Unwrapping `Dict<K, V>?` (from `m.get(sid)` on a nested `Dict<i64, Dict<i64, i64>>`
+   or an explicit `Dict<i64, i64>?` binding) via `if val snap = ...:`, `elif val`,
+   and `??` preserves `Dict` identity so `snap.has(key)`, `snap.len()`, and
+   `snap[key]` route to `rt_dict_*` even when an unrelated class in scope
+   defines `fn has(id: i64) -> bool: true`.
+2. Named lambdas reading imported module `val` and `var` bindings across modules,
+   aliased via `val h = g`, reassigned via `var fn_slot`, and nested inside outer
+   lambdas execute accurately.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val OPTIONAL_DICT_HAS_COLLISION_PROGRAM = r"""class PhysicalBoundsStandIn:
+    limit: i64
+    fn has(id: i64) -> bool:
+        true
+
+fn lookup_nested(snaps: Dict<i64, Dict<i64, i64>>, sid: i64, key: i64) -> i64:
+    if val snap = snaps.get(sid):
+        if snap.has(key):
+            return snap[key]
+        return -1
+    -2
+
+fn lookup_chain(a: Dict<i64, i64>?, b: Dict<i64, i64>?, key: i64) -> i64:
+    if val first = a:
+        if first.has(key):
+            return first[key]
+    elif val second = b:
+        if second.has(key):
+            return second[key]
+    val fallback = b ?? {}
+    if fallback.has(key):
+        return fallback[key]
+    -9
+
+fn main() -> i64:
+    val standin = PhysicalBoundsStandIn(limit: 1)
+    var snaps: Dict<i64, Dict<i64, i64>> = {}
+    snaps[1] = {}
+    snaps[2] = {7: 70}
+    val r_empty = lookup_nested(snaps, 1, 7)
+    val r_hit = lookup_nested(snaps, 2, 7)
+    val r_miss_key = lookup_nested(snaps, 2, 8)
+    val r_miss_sid = lookup_nested(snaps, 9, 7)
+    val r_elif_hit = lookup_chain(None, Some({5: 55}), 5)
+    val r_elif_miss = lookup_chain(None, Some({}), 5)
+    print "{standin.has(0)} {r_empty} {r_hit} {r_miss_key} {r_miss_sid} {r_elif_hit} {r_elif_miss}"
+    0
+"""
+
+val CROSS_MOD_CFG = r"""pub val BASE: i64 = 20
+pub val SUFFIX: text = "!"
+pub var STEP: i64 = 3
+pub fn bump_step():
+    STEP = 8
+"""
+
+val CROSS_MOD_APP = r"""use lrmv_pkg.cfg.{BASE, SUFFIX, STEP, bump_step}
+
+fn run_i64(f: fn(i64) -> i64, v: i64) -> i64:
+    f(v)
+
+fn main() -> i64:
+    val g = \x: x + BASE
+    val alias = g
+    val direct = alias(2)
+    val slotted = run_i64(alias, 5)
+    var mut_fn: fn(i64) -> i64 = \x: x + STEP
+    val before = mut_fn(4)
+    bump_step()
+    val after_bump = mut_fn(4)
+    mut_fn = \x: x * BASE + STEP
+    val after_reassign = mut_fn(2)
+    val outer: fn(text) -> text = \prefix:
+        val inner = \s: prefix + s + SUFFIX
+        inner("ok")
+    print "{direct} {slotted} {before} {after_bump} {after_reassign} {outer(\"go:\")}"
+    0
+"""
+
+describe "Optional Dict .has dispatch and cross-module lambda module-value reads (prevention, native)":
+    if host_os() != "linux":
+        skip("routes unwrapped Dict? .has to rt_dict_contains despite colliding class .has", "the link line uses Linux linker flags")
+    else:
+        it "routes unwrapped Dict? .has to rt_dict_contains despite colliding class .has":
+            step("Compile and execute optional Dict unwrap .has collision check")
+            val out = native_program_output(OPTIONAL_DICT_HAS_COLLISION_PROGRAM, "lrmv_opt_dict_has_prev")
+            expect(out.trim()).to_equal("true -1 70 -1 -2 55 -9")
+
+        it "reads imported module val and var across direct, aliased, slotted, reassigned, and nested lambdas":
+            step("Compile and execute multi-module lambda module-value prevention cases")
+            val out = native_modules_output(
+                ["lrmv_pkg.cfg", "lrmv_pkg.app"],
+                [CROSS_MOD_CFG, CROSS_MOD_APP],
+                "lrmv_cross_mod_prev"
+            )
+            expect(out.trim()).to_equal("22 25 7 12 48 go:ok!")

@@ -24,10 +24,10 @@
 #   - action_tools.spl    — Action/field/history/resource handlers + dispatcher
 
 use .session_state.{t32_compact_history, MCP_T32_SESSIONS, MCP_T32_CURRENT_SESSION, MCP_T32_CURRENT_CORE}
-use std.io_runtime.{env_get_opt, cwd_process, process_run}
+use std.io_runtime.{env_get_opt, cwd_process, process_run, get_args}
 use .startup_log
 
-export main, t32_bootstrap_debug_logs, t32_start_server
+export main, t32_bootstrap_debug_logs, t32_start_server, t32_set_code_mode, t32_is_code_mode, t32_handle_message
 
 extern fn rt_file_read_text(path: text) -> text?
 extern fn rt_file_write_text(path: text, content: text) -> bool
@@ -46,6 +46,17 @@ use .dialog_tools.{handle_t32_dialog_parse, handle_t32_dialog_get, handle_t32_di
 # Caches
 var T32_TOOLS_CACHE = ""
 var T32_INIT_CACHE = ""
+var T32_CODE_MODE: bool = false
+
+# reason: opt-in MCP Code Mode profile toggle exposed for CLI and unit specs
+@allow(primitive_api)
+pub fn t32_set_code_mode(enabled: bool):
+    T32_CODE_MODE = enabled
+
+# reason: opt-in MCP Code Mode profile predicate exposed for CLI and unit specs
+@allow(primitive_api)
+pub fn t32_is_code_mode() -> bool:
+    T32_CODE_MODE
 
 # --- Module state for T32 sessions ---
 
@@ -111,7 +122,7 @@ fn t32_sanitize_path_segment(value: text) -> text:
 fn t32_debug_root_dir() -> text:
     if T32_DEBUG_LOG_ROOT != "":
         return T32_DEBUG_LOG_ROOT
-    val cwd = cwd_process()
+    var cwd = cwd_process()
     if cwd == "":
         cwd = env_get_opt("PWD") ?? ""
     if cwd == "":
@@ -514,8 +525,66 @@ fn t32_handle_error_check(id: text, body: text) -> text:
 fn main():
     # Keep startup minimal. Session/backend configuration is resolved lazily
     # in the tool paths that actually need it.
+    val env_cm = (env_get_opt("SIMPLE_MCP_CODE_MODE") ?? "").trim().to_lower()
+    val env_prof = (env_get_opt("SIMPLE_MCP_PROFILE") ?? "").trim().to_lower()
+    var enable_cm = env_cm == "1" or env_cm == "true" or env_prof == "code-mode" or env_prof == "code_mode"
+    for arg in get_args():
+        if arg == "--code-mode" or arg == "--profile=code-mode" or arg == "--profile=code_mode":
+            enable_cm = true
+    t32_set_code_mode(enable_cm)
     t32_bootstrap_debug_logs()
     t32_start_server()
+
+pub fn t32_handle_message(msg: text) -> text:
+    val id = t32_extract_request_id(msg)
+    if t32_has_method(msg, "initialize"):
+        if T32_CODE_MODE:
+            use app.mcp_t32.code_mode.{mcp_t32_code_mode_init_response}
+            return mcp_t32_code_mode_init_response(id, t32_server_name(), t32_server_version())
+        return t32_make_init_response(id)
+    elif t32_has_method(msg, "initialized") or t32_has_method(msg, "notifications/initialized"):
+        return ""
+    elif t32_has_method(msg, "shutdown"):
+        return t32_make_json_result(id, "null")
+    elif t32_has_method(msg, "tools/list"):
+        if T32_CODE_MODE:
+            use app.mcp_t32.code_mode.{mcp_t32_code_mode_tools_list_response}
+            return mcp_t32_code_mode_tools_list_response(id)
+        return t32_make_tools_list(id)
+    elif t32_has_method(msg, "tools/call"):
+        val tool_name = t32_extract_nested(msg, "name")
+        if tool_name == "code_search" or tool_name == "code_describe" or tool_name == "code_run":
+            use app.mcp_t32.code_mode.{mcp_t32_code_mode_dispatch}
+            use std.common.code_mode.mcp_adapter.{cm_json_extract_obj, cm_json_str}
+            val params_obj = cm_json_extract_obj(msg, "params")
+            val args_obj = if params_obj != "": cm_json_extract_obj(params_obj, "arguments") else: "{}"
+            val inner_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+                val inner_msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":" + cm_json_str(inner_name) + ",\"arguments\":" + (if inner_args != "": inner_args else: "{}") + "}" + "}"
+                val resp = t32_dispatch_tool("1", inner_msg)
+                if resp.contains("\"isError\":true") or resp.contains("\"error\":"):
+                    return Err(resp)
+                Ok(resp)
+            return mcp_t32_code_mode_dispatch(id, tool_name, if args_obj != "": args_obj else: "{}", inner_cb)
+        return t32_dispatch_tool(id, msg)
+    elif t32_has_method(msg, "resources/list"):
+        return t32_make_resources_list(id)
+    elif t32_has_method(msg, "resources/templates/list"):
+        return t32_make_resource_templates_list(id)
+    elif t32_has_method(msg, "resources/read"):
+        return t32_handle_resource_read(id, msg)
+    elif t32_has_method(msg, "prompts/list"):
+        return t32_make_json_result(id, t32_LB() + "\"prompts\":[]" + t32_RB())
+    elif t32_has_method(msg, "roots/list"):
+        return t32_make_json_result(id, t32_LB() + "\"roots\":[]" + t32_RB())
+    elif t32_has_method(msg, "logging/setLevel") or t32_has_method(msg, "logging/setlevel"):
+        return t32_make_json_result(id, "null")
+    elif t32_has_method(msg, "ping"):
+        return t32_make_json_result(id, t32_LB() + t32_RB())
+    elif t32_has_method(msg, "notifications/cancelled") or t32_has_method(msg, "notifications/roots/list_changed"):
+        return ""
+    if id != "" and id != "null":
+        return t32_make_error(id, -32601, "Method not found")
+    ""
 
 fn t32_start_server():
     mcp_startup_log("t32-mcp", "0.5.0")
@@ -528,73 +597,10 @@ fn t32_start_server():
             return
         else:
             T32_SEEN_FIRST_MESSAGE = true
-            var id = t32_extract_request_id(msg)
-            var response = ""
-            var tool_name = ""
-            var method = ""
-            if t32_has_method(msg, "initialize"):
-                method = "initialize"
-                t32_startup_diag("initialize received; server version " + t32_server_version())
-                t32_debug_request(method, id, "", msg)
-                response = t32_make_init_response(id)
-            elif t32_has_method(msg, "initialized") or t32_has_method(msg, "notifications/initialized"):
-                method = "initialized"
-                t32_debug_request(method, id, "", msg)
-                response = ""
-            elif t32_has_method(msg, "shutdown"):
-                method = "shutdown"
-                t32_debug_request(method, id, "", msg)
-                response = t32_make_json_result(id, "null")
-            elif t32_has_method(msg, "tools/list"):
-                method = "tools/list"
-                t32_debug_request(method, id, "", msg)
-                response = t32_make_tools_list(id)
-            elif t32_has_method(msg, "tools/call"):
-                method = "tools/call"
-                tool_name = t32_extract_nested(msg, "name")
-                t32_debug_request(method, id, tool_name, msg)
-                response = t32_dispatch_tool(id, msg)
-            elif t32_has_method(msg, "resources/list"):
-                method = "resources/list"
-                t32_debug_request(method, id, "", msg)
-                response = t32_make_resources_list(id)
-            elif t32_has_method(msg, "resources/templates/list"):
-                method = "resources/templates/list"
-                t32_debug_request(method, id, "", msg)
-                response = t32_make_resource_templates_list(id)
-            elif t32_has_method(msg, "resources/read"):
-                method = "resources/read"
-                t32_debug_request(method, id, "", msg)
-                response = t32_handle_resource_read(id, msg)
-            elif t32_has_method(msg, "prompts/list"):
-                method = "prompts/list"
-                t32_debug_request(method, id, "", msg)
-                response = t32_make_json_result(id, t32_LB() + "\"prompts\":[]" + t32_RB())
-            elif t32_has_method(msg, "roots/list"):
-                method = "roots/list"
-                t32_debug_request(method, id, "", msg)
-                response = t32_make_json_result(id, t32_LB() + "\"roots\":[]" + t32_RB())
-            elif t32_has_method(msg, "logging/setLevel") or t32_has_method(msg, "logging/setlevel"):
-                method = "logging/setLevel"
-                t32_debug_request(method, id, "", msg)
-                response = t32_make_json_result(id, "null")
-            elif t32_has_method(msg, "ping"):
-                method = "ping"
-                t32_debug_request(method, id, "", msg)
-                response = t32_make_json_result(id, t32_LB() + t32_RB())
-            elif t32_has_method(msg, "notifications/cancelled") or t32_has_method(msg, "notifications/roots/list_changed"):
-                method = "notifications"
-                t32_debug_request(method, id, "", msg)
-                response = ""
-            else:
-                t32_startup_diag("protocol error: request missing method field: " + msg)
-                t32_debug_request("unknown", id, "", msg)
-                if id != "" and id != "null":
-                    response = t32_make_error(id, -32601, "Method not found")
+            val response = t32_handle_message(msg)
             t32_debug_trace("response bytes=" + str(response.len()))
             if response != "":
                 t32_debug_trace("writing response")
-                t32_debug_response(method, id, tool_name, response)
                 t32_write_stdout_message(response)
 
 fn t32_dispatch_low_cost_tool(id: text, body: text, tool_name: text) -> text:

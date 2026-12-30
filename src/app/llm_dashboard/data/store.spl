@@ -10,7 +10,10 @@ use app.llm_dashboard.data.types.{
 }
 use app.llm_dashboard.data.jsonl_watcher.{JsonlWatcher}
 use app.llm_dashboard.data.agent_tree.{AgentTree}
-use app.llm_dashboard.data.jsonl_parser.{DashboardEvent, event_to_activity_entry}
+use app.llm_dashboard.data.jsonl_parser.{DashboardEvent, JsonlParser, parse_line, event_to_activity_entry}
+
+val MAX_TRACKED_ACTIVITIES: i32 = 1000
+val MAX_MCP_STATS_SERVERS: i64 = 256
 
 # =========================================================================
 # Dashboard Store
@@ -92,10 +95,15 @@ impl AgentDashboardStore:
 
     me poll():
         """Poll for new events and update all state."""
-        val events = self.watcher.poll()
-        for event in events:
-            self._process_event(event)
-            self.total_events = self.total_events + 1
+        val lines = self.watcher.poll()
+        val parser = JsonlParser.new("session")
+        for line in lines:
+            val event = parse_line(parser, line)
+            match event:
+                DashboardEvent.Unknown: pass_dn
+                _:
+                    self._process_event(event)
+                    self.total_events = self.total_events + 1
 
     me _process_event(event: DashboardEvent):
         """Process a single event, updating tree, feed, and tracking."""
@@ -107,7 +115,9 @@ impl AgentDashboardStore:
         if entry.is_some():
             self.activity_feed.push(entry)
             # Trim feed if too large
-            if self.activity_feed.len() > self.max_feed_size:
+            if self.max_feed_size <= 0:
+                self.activity_feed = []
+            elif self.activity_feed.len() > self.max_feed_size:
                 self.activity_feed = self.activity_feed.slice(
                     self.activity_feed.len() - self.max_feed_size
                 )
@@ -139,6 +149,14 @@ impl AgentDashboardStore:
                     self._track_mcp_call(tool_name, timestamp)
                 else:
                     pass_dn
+                if self.file_activities.len() > MAX_TRACKED_ACTIVITIES:
+                    self.file_activities = self.file_activities.slice(
+                        self.file_activities.len() - MAX_TRACKED_ACTIVITIES
+                    )
+                if self.url_activities.len() > MAX_TRACKED_ACTIVITIES:
+                    self.url_activities = self.url_activities.slice(
+                        self.url_activities.len() - MAX_TRACKED_ACTIVITIES
+                    )
             _: pass_dn
 
         # Track agent messages on spawn
@@ -168,10 +186,14 @@ impl AgentDashboardStore:
             DashboardEvent.SessionStart(session_id, model, provider_str, timestamp):
                 self._update_llm_status_connected(provider_str, model, timestamp)
             DashboardEvent.AssistantMessage(agent_id, input_tokens, output_tokens, cache_read, cache_create, timestamp):
-                self._add_llm_tokens(agent_id, input_tokens, output_tokens, cache_read, cache_create)
-                self.total_cache_reads = self.total_cache_reads + cache_read
-                self.total_cache_creates = self.total_cache_creates + cache_create
-                self.cache_history.push(cache_read)
+                val safe_in = if input_tokens > 0: input_tokens else: 0
+                val safe_out = if output_tokens > 0: output_tokens else: 0
+                val safe_cr = if cache_read > 0: cache_read else: 0
+                val safe_cc = if cache_create > 0: cache_create else: 0
+                self._add_llm_tokens(agent_id, safe_in, safe_out, safe_cr, safe_cc)
+                self.total_cache_reads = self.total_cache_reads + safe_cr
+                self.total_cache_creates = self.total_cache_creates + safe_cc
+                self.cache_history.push(safe_cr)
                 if self.cache_history.len() > 50:
                     self.cache_history = self.cache_history.slice(
                         self.cache_history.len() - 50
@@ -182,17 +204,19 @@ impl AgentDashboardStore:
 
     me _update_llm_status_connected(provider_str: text, model: text, timestamp: i64):
         """Mark an LLM provider as connected."""
-        var i = 0
-        while i < self.llm_statuses.len():
-            val status = self.llm_statuses[i]
-            val pname = provider_name(status.provider).lower()
-            if provider_str.lower().contains(pname) or pname.contains(provider_str.lower()):
-                self.llm_statuses[i].connected = true
-                self.llm_statuses[i].model = model
-                self.llm_statuses[i].last_heartbeat = timestamp
-                self.llm_statuses[i].active_agents = self.llm_statuses[i].active_agents + 1
-                return
-            i = i + 1
+        val p_low = provider_str.lower()
+        if p_low != "":
+            var i = 0
+            while i < self.llm_statuses.len():
+                val status = self.llm_statuses[i]
+                val pname = provider_name(status.provider).lower()
+                if pname != "" and (p_low.contains(pname) or pname.contains(p_low)):
+                    self.llm_statuses[i].connected = true
+                    self.llm_statuses[i].model = model
+                    self.llm_statuses[i].last_heartbeat = timestamp
+                    self.llm_statuses[i].active_agents = self.llm_statuses[i].active_agents + 1
+                    return
+                i = i + 1
         # Default: update Claude (most likely)
         if self.llm_statuses.len() > 0:
             self.llm_statuses[0].connected = true
@@ -201,23 +225,27 @@ impl AgentDashboardStore:
 
     me _add_llm_tokens(agent_id: text, input: i64, output: i64, cache_read: i64, cache_create: i64):
         """Add token breakdown to the appropriate provider's counter."""
-        val total = input + output + cache_read + cache_create
+        val safe_in = if input > 0: input else: 0
+        val safe_out = if output > 0: output else: 0
+        val safe_cr = if cache_read > 0: cache_read else: 0
+        val safe_cc = if cache_create > 0: cache_create else: 0
+        val total = safe_in + safe_out + safe_cr + safe_cc
         # Find which provider this agent belongs to
         val agent = self.tree.get_agent(agent_id)
         if agent.is_none():
             # Default to Claude
             if self.llm_statuses.len() > 0:
                 self.llm_statuses[0].tokens_used = self.llm_statuses[0].tokens_used + total
-                self.llm_statuses[0].cache_read_tokens = self.llm_statuses[0].cache_read_tokens + cache_read
-                self.llm_statuses[0].cache_create_tokens = self.llm_statuses[0].cache_create_tokens + cache_create
+                self.llm_statuses[0].cache_read_tokens = self.llm_statuses[0].cache_read_tokens + safe_cr
+                self.llm_statuses[0].cache_create_tokens = self.llm_statuses[0].cache_create_tokens + safe_cc
             return
         val pname = provider_name(agent.provider).lower()
         var i = 0
         while i < self.llm_statuses.len():
             if provider_name(self.llm_statuses[i].provider).lower() == pname:
                 self.llm_statuses[i].tokens_used = self.llm_statuses[i].tokens_used + total
-                self.llm_statuses[i].cache_read_tokens = self.llm_statuses[i].cache_read_tokens + cache_read
-                self.llm_statuses[i].cache_create_tokens = self.llm_statuses[i].cache_create_tokens + cache_create
+                self.llm_statuses[i].cache_read_tokens = self.llm_statuses[i].cache_read_tokens + safe_cr
+                self.llm_statuses[i].cache_create_tokens = self.llm_statuses[i].cache_create_tokens + safe_cc
                 return
             i = i + 1
 
@@ -236,6 +264,8 @@ impl AgentDashboardStore:
                 self.mcp_stats[i].last_call_time = timestamp
                 return
             i = i + 1
+        if self.mcp_stats.len() >= MAX_MCP_STATS_SERVERS:
+            return
         # New server
         var stats = McpStats.new(server)
         stats.call_count = 1
@@ -263,12 +293,16 @@ impl AgentDashboardStore:
 
     fn get_feed(count: i32) -> [ActivityEntry]:
         """Get the most recent activity feed entries."""
+        if count <= 0:
+            return []
         if count >= self.activity_feed.len():
             return self.activity_feed
         return self.activity_feed.slice(self.activity_feed.len() - count)
 
     fn get_feed_for_room(room: RoomKind, count: i32) -> [ActivityEntry]:
         """Get activity feed entries for a specific room."""
+        if count <= 0:
+            return []
         var filtered: [ActivityEntry] = []
         val rname = room_name(room)
         for entry in self.activity_feed:
@@ -335,6 +369,8 @@ impl AgentDashboardStore:
 
     fn get_agent_messages(limit: i32) -> [AgentMessage]:
         """Get recent agent messages."""
+        if limit <= 0:
+            return []
         if limit >= self.agent_messages.len():
             return self.agent_messages
         return self.agent_messages.slice(self.agent_messages.len() - limit)
@@ -347,14 +383,23 @@ impl AgentDashboardStore:
 
     fn session_cache_efficiency_pct() -> i64:
         """Session-wide cache efficiency as integer percentage."""
-        val total_input = self.total_cache_reads + self.total_cache_creates
+        val reads = if self.total_cache_reads > 0: self.total_cache_reads else: 0
+        val creates = if self.total_cache_creates > 0: self.total_cache_creates else: 0
+        val total_input = reads + creates
         var uncached: i64 = 0
         for status in self.llm_statuses:
-            uncached = uncached + status.tokens_used - status.cache_read_tokens - status.cache_create_tokens
+            val delta = status.tokens_used - status.cache_read_tokens - status.cache_create_tokens
+            if delta > 0:
+                uncached = uncached + delta
         val total = total_input + uncached
         if total <= 0:
             return 0
-        return (self.total_cache_reads * 100) / total
+        val pct = if reads > 90000000000000000: (reads / (total / 100)) else: (reads * 100) / total
+        if pct < 0:
+            return 0
+        if pct > 100:
+            return 100
+        pct
 
     me add_managed_task(task: ManagedTask):
         """Add or replace a managed task by ID."""

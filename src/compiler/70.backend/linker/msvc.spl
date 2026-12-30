@@ -3,10 +3,10 @@
 # Integrates with Microsoft Visual C++ linker (link.exe) for Windows builds.
 # Auto-detects Visual Studio installation via vswhere.exe.
 
-use std.nogc_sync_mut.path.{normalize_path, join_path}
+use std.nogc_sync_mut.path.{normalize_path, join_path, parent_dir}
 use std.nogc_async_mut.io.env_ops.{host_os}
-use std.io_runtime.{process_run, file_exists, env_get_opt, file_write, dir_list_optional, dir_exists, file_size_raw, time_now_unix_micros, dir_create_all}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
+use std.io_runtime.{process_run, file_exists, env_get_opt, file_write, dir_list_optional, dir_exists, file_size_raw, file_hash_sha256_or_empty, time_now_unix_micros, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded, file_lock, file_unlock}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.backend.io_compat.{backend_tool_on_path}
 use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command}
@@ -19,33 +19,6 @@ struct MsvcShellResult:
     stdout: text
     stderr: text
     exit_code: i64
-
-# Windows shell command execution (cmd.exe). Named distinctly from other
-# `shell` helpers in the standard library (e.g. std.io_runtime.shell) to
-# avoid colliding with them in the interpreter's process-wide function
-# table, where identically-named top-level fns silently overwrite each
-# other on load ("last write wins") and previously also caused a bogus
-# `extern fn shell` declared here to shadow ANY same-named local function
-# in ANY module, anywhere in the program (see msvc_shell_naming bug).
-#
-# A quote in the `cmd` string used to be mangled here: the runtime's Windows
-# argv builder (win_cmd_build_line,
-# src/runtime/platform/windows_command_line_private.h) applied
-# CommandLineToArgvW quoting, escaping every embedded `"` as `\"`, which
-# cmd.exe does not honour -- cmd printed "The filename, directory name, or
-# volume label syntax is incorrect" and exited 1 without running anything.
-# FIXED 2026-09-06 at that shared boundary: a cmd.exe `/C <payload>` spawn
-# whose payload contains a quote is now emitted as `cmd /S /C "<payload>"`,
-# which cmd passes through verbatim. Verified on Windows 11 with the real
-# builder + real CreateProcessA; pinned by
-# test/01_unit/runtime/process_run_timeout_provider_source_spec.spl.
-# Still prefer msvc_run_argv below when invoking a tool directly -- no shell
-# means no cmd.exe parsing at all. Note the fix lives in the C runtime, so
-# the Rust bootstrap seed (its own std::process::Command spawn path) still
-# mangles such strings; see the bug record.
-fn msvc_shell(cmd: text) -> MsvcShellResult:
-    val (stdout, stderr, code) = process_run("cmd", ["/C", cmd])
-    MsvcShellResult(stdout: stdout, stderr: stderr, exit_code: code)
 
 # Direct argv invocation of a native tool -- no shell, so no cmd.exe parsing
 # and no quoting ambiguity. CommandLineToArgvW quoting is exactly what
@@ -74,6 +47,97 @@ fn msvc_run_response(output: text, exe: text, args: [text]) -> MsvcShellResult:
 
 # 64 MiB main-thread stack reserve for every MSVC/lld-link image (W51; see build_args).
 val MSVC_DEFAULT_STACK_RESERVE: i64 = 67108864
+val MSVC_LINK_LOW_MEM_CAP_KIB: i64 = 10485760
+val MSVC_LINK_LOCK_TIMEOUT_SECS: i64 = 1800
+
+fn msvc_basename_lower(path: text) -> text:
+    val normalized = path.replace("\\", "/")
+    val parts = normalized.split("/")
+    if parts.len() == 0:
+        return ""
+    parts[parts.len() - 1].trim().lower()
+
+@allow(primitive_api) # reason: predicate reports whether resolved linker basename is lld-link
+pub fn msvc_is_lld_link(link_exe: text) -> bool:
+    msvc_basename_lower(link_exe).contains("lld-link")
+
+fn msvc_parse_positive_i64(raw: text) -> i64:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return 0
+    val parsed = trimmed.to_int() ?? -1
+    if parsed > 0:
+        parsed
+    else:
+        0
+
+fn msvc_tree_rss_cap_is_low_memory() -> bool:
+    val cap = msvc_parse_positive_i64(env_get_opt("SIMPLE_PROCESS_TREE_RSS_CAP_KIB") ?? "")
+    cap >= 1 and cap <= MSVC_LINK_LOW_MEM_CAP_KIB
+
+@allow(primitive_api) # reason: returns bounded /threads:<N> count or 0 when uncapped/unset/small link
+pub fn msvc_resolved_link_threads(object_count: i64) -> i64:
+    val explicit_raw = (env_get_opt("SIMPLE_LINK_THREADS") ?? "").trim()
+    if explicit_raw == "0":
+        return 0
+    if explicit_raw != "":
+        val explicit_val = msvc_parse_positive_i64(explicit_raw)
+        if explicit_val >= 1 and explicit_val <= 64:
+            return explicit_val
+    val single_low_mem = (env_get_opt("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY") ?? "") == "1"
+    if single_low_mem or msvc_tree_rss_cap_is_low_memory():
+        return 1
+    if object_count > 8:
+        return 2
+    0
+
+@allow(primitive_api) # reason: predicate reports whether low-memory MSVC link policy is active
+pub fn msvc_link_low_memory_enabled() -> bool:
+    (env_get_opt("SIMPLE_LINK_LOW_MEMORY") ?? "") == "1" or msvc_tree_rss_cap_is_low_memory()
+
+@allow(primitive_api) # reason: predicate detects explicit /OPT: or -OPT: linker arguments
+pub fn msvc_has_opt_flag(extra_args: [text]) -> bool:
+    for arg in extra_args:
+        val upper = arg.replace("\"", "").trim().to_upper()
+        if upper.starts_with("/OPT:") or upper.starts_with("-OPT:"):
+            return true
+    false
+
+@allow(primitive_api) # reason: predicate detects explicit /threads: or -threads: linker arguments
+pub fn msvc_has_threads_flag(args: [text]) -> bool:
+    for arg in args:
+        val upper = arg.replace("\"", "").trim().to_upper()
+        if upper.starts_with("/THREADS:") or upper.starts_with("-THREADS:"):
+            return true
+    false
+
+@allow(primitive_api) # reason: object_count matches array len() convention for thread bound selection
+pub fn msvc_apply_lld_thread_flag(link_exe: text, args: [text], object_count: i64) -> [text]:
+    var out = args
+    if msvc_is_lld_link(link_exe) and not msvc_has_threads_flag(out):
+        val threads = msvc_resolved_link_threads(object_count)
+        if threads > 0:
+            out.push("/threads:{threads}")
+    out
+
+fn msvc_link_lock_acquire() -> i64:
+    val lock_path = (env_get_opt("SIMPLE_LINK_LOCK_FILE") ?? "").trim()
+    if lock_path == "":
+        return -1
+    val lock_dir = parent_dir(lock_path)
+    if lock_dir != "" and lock_dir != ".":
+        val _created = dir_create_all(lock_dir)
+    val handle = file_lock(lock_path, MSVC_LINK_LOCK_TIMEOUT_SECS)
+    if handle < 0:
+        print "[msvc-link] warning: failed to acquire link lock {lock_path}; proceeding without serialization"
+    handle
+
+fn msvc_run_response_locked(output: text, exe: text, args: [text]) -> MsvcShellResult:
+    val lock_handle = msvc_link_lock_acquire()
+    val result = msvc_run_response(output, exe, args)
+    if lock_handle >= 0:
+        val _unlocked = file_unlock(lock_handle)
+    result
 
 fn default_windows_libs_with_suffix() -> [text]:
     ["kernel32.lib", "user32.lib", "ws2_32.lib", "winhttp.lib", "mswsock.lib", "bcrypt.lib", "advapi32.lib", "userenv.lib", "ntdll.lib", "shell32.lib", "ole32.lib", "msvcrt.lib"]
@@ -191,18 +255,15 @@ impl MsvcConfig:
         # COFF linker's PeImagePolicy default; an explicit /STACK or -STACK
         # in extra_args wins (case-insensitive).
         val filtered_extra = msvc_strip_unix_rpath_args(self.extra_args)
-        val has_opt_noref = msvc_opt_noref_flags(filtered_extra).len() > 0
+        val has_opt_flag = msvc_has_opt_flag(filtered_extra)
         var has_stack = false
         var has_debug_flag = false
-        var has_opt_ref_icf = false
         for arg in filtered_extra:
             val upper = arg.replace("\"", "").trim().to_upper()
             if upper.starts_with("/STACK:") or upper.starts_with("-STACK:"):
                 has_stack = true
             elif upper == "/DEBUG" or upper == "-DEBUG" or upper.starts_with("/DEBUG:") or upper.starts_with("-DEBUG:"):
                 has_debug_flag = true
-            elif upper == "/OPT:REF,ICF" or upper == "-OPT:REF,ICF":
-                has_opt_ref_icf = true
         if not has_stack:
             args.push("/STACK:{MSVC_DEFAULT_STACK_RESERVE}")
 
@@ -216,9 +277,12 @@ impl MsvcConfig:
         else:
             if not has_debug_flag:
                 args.push("/DEBUG:NONE")
-            # Remove unreferenced functions/data and fold identical COMDATs
-            if not has_opt_noref and not has_opt_ref_icf:
-                args.push("/OPT:REF,ICF")
+            # Remove unreferenced functions/data; skip ICF under low-memory bounds
+            if not has_opt_flag:
+                if msvc_link_low_memory_enabled():
+                    args.push("/OPT:REF,NOICF")
+                else:
+                    args.push("/OPT:REF,ICF")
 
         # No logo
         args.push("/NOLOGO")
@@ -265,7 +329,8 @@ impl MsvcLinker:
                     return Err(LinkError(kind: LinkErrorKind.InternalError, message: LLD_LINK_INSTALL_HINT, symbol: None, location: None))
 
         # Build arguments
-        val args = self.config.build_args(output, object_files)
+        val args = msvc_apply_lld_thread_flag(
+            link_exe, self.config.build_args(output, object_files), object_files.len())
 
         # Invoke link.exe DIRECTLY through process_run -- never through
         # cmd.exe. MEASURED 2026-09-02 (standalone CreateProcessA harness over
@@ -287,7 +352,7 @@ impl MsvcLinker:
         # also removes the unquoted args.join(" ") hazard for any object path
         # containing a space. Windows-only module; Unix is unaffected.
         val cmd = record_link_command(output, link_exe, args, false)
-        val result = msvc_run_response(output, link_exe, args)
+        val result = msvc_run_response_locked(output, link_exe, args)
 
         if result.exit_code != 0:
             # link.exe / lld-link report LNK errors on STDOUT, not stderr, so
@@ -364,11 +429,25 @@ fn _msvc_probe_cache_dir_v1() -> text:
             return local_data.replace("\\", "/") + "/Simple/cache/msvc-sdk-v1"
     ""
 
-fn _msvc_settled_stat_v1(path: text) -> (bool, i64, i64):
-    val size = file_size_raw(path)
-    val mtime_s = file_modified_time(path)
-    val now_s = time_now_unix_micros() / 1000000
-    (size > 0 and mtime_s > 0 and now_s > 0 and (now_s - mtime_s) >= 3, size, mtime_s)
+pub fn msvc_vswhere_memo_read_v2(cache_file: text, norm_vsw: text, vsw_sha: text) -> text:
+    if cache_file == "" or vsw_sha.len() != 64 or not file_is_regular_no_follow(cache_file):
+        return ""
+    val read_res = file_read_regular_no_follow_bounded(cache_file, 4096)
+    if not read_res.is_ok():
+        return ""
+    val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
+    if lines.len() >= 4 and lines[0] == "simple-vswhere-v2" and lines[1] == norm_vsw and lines[2] == vsw_sha:
+        val cached_vs = lines[3].trim()
+        if cached_vs != "" and dir_exists(cached_vs):
+            return cached_vs
+    ""
+
+# reason: boolean disk-memo write status matching file_atomic_write contract
+@allow(primitive_api)
+pub fn msvc_vswhere_memo_write_v2(cache_file: text, norm_vsw: text, vsw_sha: text, installed: text) -> bool:
+    if cache_file == "" or vsw_sha.len() != 64 or installed == "":
+        return false
+    file_atomic_write(cache_file, "simple-vswhere-v2\n{norm_vsw}\n{vsw_sha}\n{installed}\n")
 
 fn find_visual_studio() -> text?:
     if val vs_env = env_get_opt("VSINSTALLDIR"):
@@ -389,39 +468,33 @@ fn find_visual_studio() -> text?:
         return None
 
     val norm_vsw = vswhere.replace("\\", "/")
-    val (settled, vsw_size, vsw_mtime) = _msvc_settled_stat_v1(vswhere)
-    val memo_key = "{norm_vsw}|{vsw_size}|{vsw_mtime}"
-    if settled and _MSVC_VS_PATH_CACHE.contains_key(memo_key):
+    val vsw_sha = file_hash_sha256_or_empty(vswhere)
+    val has_digest = vsw_sha.len() == 64
+    val memo_key = if has_digest: "{norm_vsw}|{vsw_sha}" else: ""
+    if memo_key != "" and _MSVC_VS_PATH_CACHE.contains_key(memo_key):
         val cached_vs = _MSVC_VS_PATH_CACHE[memo_key]
         if cached_vs != "" and dir_exists(cached_vs):
             return Some(cached_vs)
 
-    val cache_dir = if settled: _msvc_probe_cache_dir_v1() else: ""
-    val cache_file = if cache_dir != "": "{cache_dir}/vswhere-{sha256_text(norm_vsw)}.v1" else: ""
-    if cache_file != "" and file_is_regular_no_follow(cache_file):
-        val read_res = file_read_regular_no_follow_bounded(cache_file, 4096)
-        if read_res.is_ok():
-            val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
-            if lines.len() >= 5 and lines[0] == "simple-vswhere-v1" and lines[1] == norm_vsw:
-                val c_size = lines[2].to_int() ?? -1
-                val c_mtime = lines[3].to_int() ?? -1
-                val cached_vs = lines[4].trim()
-                if c_size == vsw_size and c_mtime == vsw_mtime and cached_vs != "" and dir_exists(cached_vs):
-                    _MSVC_VS_PATH_CACHE[memo_key] = cached_vs
-                    return Some(cached_vs)
+    val cache_dir = if has_digest: _msvc_probe_cache_dir_v1() else: ""
+    val cache_file = if cache_dir != "": "{cache_dir}/vswhere-{sha256_text(norm_vsw)}.v2" else: ""
+    if cache_file != "":
+        val cached_vs = msvc_vswhere_memo_read_v2(cache_file, norm_vsw, vsw_sha)
+        if cached_vs != "":
+            _MSVC_VS_PATH_CACHE[memo_key] = cached_vs
+            return Some(cached_vs)
 
     # Query for latest Visual Studio installation
-    val cmd = "\"{vswhere}\" -latest -property installationPath"
-    val result = msvc_shell(cmd)
+    val result = msvc_run_argv(vswhere, ["-latest", "-property", "installationPath"])
 
     if result.exit_code != 0 or result.stdout.trim() == "":
         return None
 
     val installed = result.stdout.trim()
-    if settled:
+    if has_digest:
         _MSVC_VS_PATH_CACHE[memo_key] = installed
         if cache_file != "" and dir_create_all(cache_dir):
-            val _wrote = file_atomic_write(cache_file, "simple-vswhere-v1\n{norm_vsw}\n{vsw_size}\n{vsw_mtime}\n{installed}\n")
+            val _wrote = msvc_vswhere_memo_write_v2(cache_file, norm_vsw, vsw_sha, installed)
     Some(installed)
 
 # The Windows COFF linker. Toolchain policy (2026-09-24) is clang/LLD only:
@@ -587,14 +660,15 @@ impl LldLinkLinker:
                 return Err(LinkError(kind: LinkErrorKind.InternalError, message: LLD_LINK_INSTALL_HINT, symbol: None, location: None))
 
         # Build arguments (same as MSVC)
-        val args = self.config.build_args(output, object_files)
+        val args = msvc_apply_lld_thread_flag(
+            lld_link, self.config.build_args(output, object_files), object_files.len())
 
         # Direct argv invocation, same rationale as MsvcLinker.link above:
         # routing a quoted command string through cmd.exe was mangled by the
         # runtime's CommandLineToArgvW quoting and never ran the linker.
         # Windows-only module; Unix is unaffected.
         val cmd = record_link_command(output, lld_link, args, false)
-        val result = msvc_run_response(output, lld_link, args)
+        val result = msvc_run_response_locked(output, lld_link, args)
 
         if result.exit_code != 0:
             # link.exe / lld-link report LNK errors on STDOUT, not stderr, so

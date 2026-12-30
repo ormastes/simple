@@ -48,6 +48,15 @@ fn lower_source(src: text) -> MirModule:
 fn emit(label: text, src: text) -> text:
     MirToLlvm.create("test.scalar_merge.{label}", CodegenTarget.X86_64, nil).translate_module(lower_source(src))
 
+# The body of `name` only: the module preamble always defines the
+# `@simple.dense.*` helpers, which contain `inttoptr` of their own.
+fn define_body(ir: text, name: text) -> text:
+    val at = ir.find("{name}() ")
+    if at < 0:
+        return "<no define of {name}>"
+    val rest = ir.substring(at, ir.len())
+    rest.substring(0, rest.find("\n}"))
+
 describe "scalar `x = x + y` compound reassignment (both operands plain scalars)":
     it "does not route an i64 compound reassignment through the array-merge builtin":
         val ir = emit("i64_reassign", "fn total() -> i64:\n    var a = 1\n    var b = 2\n    a = a + b\n    a\n")
@@ -56,7 +65,9 @@ describe "scalar `x = x + y` compound reassignment (both operands plain scalars)
         # (`declare i8 @rt_array_extend_i64(ptr, ptr, i64)`), so check for an
         # actual CALL, not the bare symbol name.
         expect(ir.contains("call i8 @rt_array_extend_i64")).to_equal(false)
-        expect(ir.contains("inttoptr")).to_equal(false)
+        val body = define_body(ir, "scalar_merge.total")
+        expect(body).to_contain("add nsw i64")
+        expect(body.contains("inttoptr")).to_equal(false)
 
     it "still computes the correct value for a real arithmetic add":
         val ir = emit("i64_reassign_value", "fn total() -> i64:\n    var a = 1\n    var b = 2\n    a = a + b\n    a\n")

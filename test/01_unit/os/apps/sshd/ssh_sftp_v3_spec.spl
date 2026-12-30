@@ -1,6 +1,8 @@
 # @cover src/os/apps/sshd/ssh_sftp_v3.spl 80%
 use std.spipe.*
 use os.apps.sshd.ssh_sftp_v3.{SftpSessionV3}
+use os.apps.sshd.ssh_sftp_namespace_v3.{sftp_namespace_decode_v3}
+use os.apps.sshd.ssh_sftp_setstat_v3.{sftp_setstat_decode_v3}
 use os.apps.sshd.ssh_session.{ssh_channel_request_is_sftp}
 use os.apps.sshd.ssh_packet.{ssh_put_u32, ssh_put_string, ssh_put_text, ssh_get_u32}
 extern fn rt_file_read_text(path: text) -> text?
@@ -46,6 +48,14 @@ fn _close_request(id: u32, handle: [u8]) -> [u8]:
 fn _stat_request(id: u32, path: text) -> [u8]:
     var body = _request(17u8, id)
     body = ssh_put_text(body, path)
+    _frame(body)
+
+fn _attrs_request(kind: u8, id: u32, path: text, attr_flags: u32, tail: [u8]) -> [u8]:
+    var body = _request(kind, id)
+    body = ssh_put_text(body, path)
+    body = ssh_put_u32(body, attr_flags)
+    for byte in tail:
+        body.push(byte)
     _frame(body)
 
 fn _sftp_subsystem_request(name: [u8]) -> [u8]:
@@ -181,6 +191,60 @@ describe "bounded SFTP v3 protocol core":
         expect(core.contains("self.state = SshSessionState.Closed")).to_be(false)
         expect(auth.contains("self.state = SshSessionState.Closed")).to_be(false)
         expect(channel.contains("self.state = SshSessionState.Closed")).to_be(false)
+
+    it "gives nobody else the right to write in what MKDIR creates":
+        # 0666=438, 0644=420, 0777=511, 0755=493, 0700=448, 04777=2559.
+        match sftp_namespace_decode_v3(_attrs_request(14u8, 30u32, "/home/alice/d", 0u32, [])):
+            Ok(req): expect(req.directory_mode).to_equal(493u32)
+            Err(err): expect("unexpected mkdir decode error: {err}").to_equal("")
+        for (wanted, given) in [(511u32, 493u32), (2559u32, 493u32), (448u32, 448u32), (438u32, 420u32)]:
+            val mode_bytes = ssh_put_u32([], wanted)
+            match sftp_namespace_decode_v3(_attrs_request(14u8, 31u32, "/home/alice/d", 4u32, mode_bytes)):
+                Ok(req): expect(req.directory_mode).to_equal(given)
+                Err(err): expect("unexpected mkdir decode error: {err}").to_equal("")
+
+    it "applies a later SETSTAT mode as asked":
+        val mode_bytes = ssh_put_u32([], 511u32)
+        match sftp_setstat_decode_v3(_attrs_request(9u8, 32u32, "/home/alice/a", 4u32, mode_bytes)):
+            Ok(req):
+                expect(req.has_permissions).to_equal(true)
+                expect(req.mode).to_equal(511u16)
+            Err(err):
+                expect("unexpected setstat decode error: {err}").to_equal("")
+
+    it "refuses a mode together with times as not supported, and malformed SETSTAT as bad message":
+        # Flags 12: permissions (4) + access/modification times (8).
+        val with_times = ssh_put_u32(ssh_put_u32(ssh_put_u32([], 384u32), 1000u32), 1000u32)
+        var session = SftpSessionV3.new()
+        session.handle_packet([0, 0, 0, 5, 1, 0, 0, 0, 3])
+        val setstat_res = session.handle_packet(_attrs_request(9u8, 33u32, "/home/alice/a", 12u32, with_times))
+        expect(setstat_res[4]).to_equal(101u8)
+        expect(ssh_get_u32(setstat_res, 9)).to_equal(8u32)
+        val mkdir_res = session.handle_packet(_attrs_request(14u8, 34u32, "/home/alice/d", 12u32, with_times))
+        expect(mkdir_res[4]).to_equal(101u8)
+        expect(ssh_get_u32(mkdir_res, 9)).to_equal(8u32)
+        val malformed = session.handle_packet(_frame(ssh_put_text(_request(9u8, 35u32), "/home/alice/a")))
+        expect(malformed[4]).to_equal(101u8)
+        expect(ssh_get_u32(malformed, 9)).to_equal(5u32)
+
+    it "rejects non-empty OPEN attributes on release":
+        var session = SftpSessionV3.new()
+        session.handle_packet([0, 0, 0, 5, 1, 0, 0, 0, 3])
+        var body = _request(3u8, 36u32)
+        body = ssh_put_text(body, "/home/alice/new")
+        body = ssh_put_u32(body, 10u32)
+        body = ssh_put_u32(body, 4u32)
+        body = ssh_put_u32(body, 438u32)
+        val open_res = session.handle_packet(_frame(body))
+        expect(open_res[4]).to_equal(101u8)
+        expect(ssh_get_u32(open_res, 9)).to_equal(5u32)
+        var empty_tail = _request(3u8, 37u32)
+        empty_tail = ssh_put_text(empty_tail, "/home/alice/new")
+        empty_tail = ssh_put_u32(empty_tail, 10u32)
+        empty_tail = ssh_put_u32(empty_tail, 4u32)
+        val unsupported_res = session.handle_packet(_frame(empty_tail))
+        expect(unsupported_res[4]).to_equal(101u8)
+        expect(ssh_get_u32(unsupported_res, 9)).to_equal(8u32)
 
 describe "live SSH SFTP subsystem routing":
     it "recognizes only the exact SFTP subsystem request":

@@ -35,6 +35,10 @@ use std.nogc_sync_mut.package.mobile.{
     plan_ios_package,
     render_ios_project_yml,
     render_ios_bridge_spec,
+    render_ios_bridge_header,
+    render_ios_app_delegate_swift,
+    render_ios_metal_view_controller_swift,
+    generate_declarative_mobile_entry,
     validate_mobile_package_plan
 }
 use app.package.mobile_cli.{
@@ -149,6 +153,11 @@ assets:
         step("Verify SDN manifest parse failure diagnostics")
         expect(parse_mobile_manifest_string("").is_err()).to_equal(true)
         expect(parse_mobile_manifest_string("gui:\n  renderer: native\n").is_err()).to_equal(true)
+        # A shell project must stay inside the source tree.
+        val app = "application:\n  id: a.b\n  entry: main.spl\ngui:\n  project: "
+        expect(parse_mobile_manifest_string("{app}platform/mobile\n").is_ok()).to_equal(true)
+        for bad in ["/etc", "../other", "a/../../b", "-x"]:
+            expect(parse_mobile_manifest_string("{app}{bad}\n").is_err()).to_equal(true)
         expect(parse_mobile_manifest_string("application:\n  id: com.foo\n").is_err()).to_equal(true)
         val bad_int = parse_mobile_manifest_string("application:\n  id: com.foo\n  entry: src/main.spl\nandroid:\n  target_sdk: nope\n")
         expect(bad_int.is_err()).to_equal(true)
@@ -202,7 +211,7 @@ describe "mobile planner backend matrix and dependency closure":
         expect(closure.modules.len()).to_equal(2)
         expect(closure.modules.contains("src/app/main.spl")).to_equal(true)
         expect(closure.modules.contains("src/app/helper.spl")).to_equal(true)
-        expect(closure.backend_modules.contains("src/lib/nogc_sync_mut/gpu/vulkan_android/mod.spl")).to_equal(true)
+        expect(closure.backend_modules.contains("src/lib/nogc_sync_mut/gpu/vulkan_android/__init__.spl")).to_equal(true)
         expect(closure.backend_modules.contains("src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl")).to_equal(false)
         expect(closure.asset_files.contains("shaders/vulkan/ui_quad.vert.spv")).to_equal(true)
         expect(closure.unresolved.len()).to_equal(0)
@@ -456,3 +465,75 @@ android:
 
         val r_unknown = run_mobile_package_cli(["--target", "android", "--bogus-flag"])
         expect(r_unknown.exit_code).to_equal(1)
+
+    it "supports Universal iPhone+iPad device_family, Swift/C bridge emitters, and --stage-only for .ui.sdn apps":
+        step("Verify device_family roundtrip and Universal iPhone+iPad project.yml settings")
+        val univ_sdn = """application:
+    id: com.simple.universal
+    name: Simple Universal
+    version: 1.0.0
+    entry: examples/06_io/ui/widget_showcase_mobile.ui.sdn
+
+ios:
+    deployment_target: "15.0"
+    xcode_major: 26
+    architectures: [arm64]
+    device_family: universal
+    package: ipa
+    development_team: TEAM999999
+    signing_identity: "Apple Distribution"
+"""
+        val parsed = _unwrap_manifest(parse_mobile_manifest_string(univ_sdn))
+        expect(parsed.ios.device_family).to_equal("universal")
+        val roundtrip = _unwrap_manifest(parse_mobile_manifest_string(serialize_mobile_manifest(parsed)))
+        expect(roundtrip.ios.device_family).to_equal("universal")
+
+        var req = default_mobile_build_request(MobilePlatformTarget.Ios)
+        req.gui = MobileGuiChoice.Native
+        req.gui_explicit = true
+        val plan = _unwrap_plan(build_mobile_package_plan(req, parsed), MobilePlatformTarget.Ios)
+        val ios_plan = plan_ios_package(plan)
+        expect(ios_plan.device_family).to_equal("universal")
+        expect(ios_plan.targeted_device_family).to_equal("1,2")
+
+        val yml = render_ios_project_yml(ios_plan)
+        expect(yml).to_contain("TARGETED_DEVICE_FAMILY: \"1,2\"")
+        expect(yml).to_contain("UIRequiresFullScreen: false")
+        expect(yml).to_contain("UISupportedInterfaceOrientations~ipad:")
+        expect(yml).to_contain("SWIFT_OBJC_BRIDGING_HEADER: \"Sources/simple_ios_bridge.h\"")
+
+        val bridge_h = render_ios_bridge_header(ios_plan)
+        expect(bridge_h).to_contain("simple_ios_embedded_init")
+        expect(bridge_h).to_contain("simple_ios_render_tick")
+        expect(bridge_h).to_contain("simple_ios_set_safe_area_insets")
+
+        val app_delegate = render_ios_app_delegate_swift(ios_plan)
+        expect(app_delegate).to_contain("UIApplicationDelegate")
+        expect(app_delegate).to_contain("SimpleMetalViewController")
+
+        val vc_swift = render_ios_metal_view_controller_swift(ios_plan)
+        expect(vc_swift).to_contain("MTKViewDelegate")
+        expect(vc_swift).to_contain("viewSafeAreaInsetsDidChange")
+
+        val decl_entry = generate_declarative_mobile_entry(parsed, "Resources/widget_showcase_mobile.ui.sdn")
+        expect(decl_entry).to_contain("load_declarative_session")
+        expect(decl_entry).to_contain("Resources/widget_showcase_mobile.ui.sdn")
+
+        step("Stage a full Universal iOS project on disk with --stage-only")
+        val stage_dir = "{TMP_ROOT}/mob_ios_stage_spec"
+        dir_remove_all(stage_dir)
+        val staged = run_mobile_package_cli([
+            "--target", "ios",
+            "--gui", "native",
+            "--gpu", "metal",
+            "--device-family", "universal",
+            "--entry", "examples/06_io/ui/widget_showcase_mobile.ui.sdn",
+            "--name", "Simple Showcase",
+            "--id", "com.simple.showcase",
+            "--out-dir", stage_dir,
+            "--stage-only"
+        ])
+        expect(staged.exit_code).to_equal(0)
+        expect(staged.ok).to_equal(true)
+        expect(staged.staged_source_files.len()).to_be_greater_than(4)
+        dir_remove_all(stage_dir)

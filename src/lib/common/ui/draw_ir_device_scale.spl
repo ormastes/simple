@@ -21,6 +21,7 @@ use common.ui.draw_ir.{
     DrawEdge, DrawIrBatch, DrawIrCommand, DrawIrComposition, DrawIrPoint,
     DrawIrRect, DrawIrStyleProp, draw_ir_next_composition_generation, DRAW_IR_COMMAND_TEXT
 }
+use common.ui.draw_ir_round_clip.{DRAW_IR_ROUND_CLIP, draw_ir_round_clip_map}
 use common.ui.draw_ir_v4_state.{DrawIrAffine2D, DrawIrFractionalGeometry}
 
 val _DIR_SCALE_I32_MIN: i64 = -2147483648
@@ -87,10 +88,33 @@ fn _dir_parse_int(value: text) -> i64:
         parsed = 0 - parsed
     parsed
 
+fn _dir_sat_add_i32(a: i32, b: i32) -> i32:
+    val sum = (a as i64) + (b as i64)
+    if sum < _DIR_SCALE_I32_MIN:
+        return _DIR_SCALE_I32_MIN as i32
+    if sum > _DIR_SCALE_I32_MAX:
+        return _DIR_SCALE_I32_MAX as i32
+    sum as i32
+
 fn _dir_scale_int_text(value: text, k: i32) -> text:
     if not _dir_is_int(value):
         return value
-    val scaled: i64 = _dir_parse_int(value) * (k as i64)
+    val parsed = _dir_parse_int(value)
+    val k64 = k as i64
+    if k64 > 0:
+        val max_abs = 9223372036854775807 / k64
+        if parsed > max_abs:
+            return "9223372036854775807"
+        if parsed < 0 - max_abs:
+            return "-9223372036854775807"
+    elif k64 < 0:
+        val abs_k = 0 - k64
+        val max_abs = 9223372036854775807 / abs_k
+        if parsed > max_abs:
+            return "-9223372036854775807"
+        if parsed < 0 - max_abs:
+            return "9223372036854775807"
+    val scaled: i64 = parsed * k64
     "{scaled}"
 
 # Scale the first `limit` integer tokens of a mixed value such as the legacy
@@ -98,7 +122,7 @@ fn _dir_scale_int_text(value: text, k: i32) -> text:
 # packed color) are not lengths.
 fn _dir_scale_leading_ints(value: text, limit: i32, k: i32) -> text:
     val cs = value.chars()
-    var out = ""
+    var out_parts: [text] = []
     var seen = 0
     var index: i64 = 0
     while index < cs.len():
@@ -108,34 +132,30 @@ fn _dir_scale_leading_ints(value: text, limit: i32, k: i32) -> text:
             val next: i64 = cs[index + 1].char_code_at(0)
             starts = next >= 48 and next <= 57
         if starts and seen < limit:
-            var token = ""
+            var tok_parts: [text] = []
             if first == 45:
-                token = "-"
+                tok_parts.push("-")
                 index = index + 1
             while index < cs.len():
                 val ch: i64 = cs[index].char_code_at(0)
                 if ch < 48 or ch > 57:
                     break
-                token = token + cs[index]
+                tok_parts.push(cs[index])
                 index = index + 1
-            out = out + _dir_scale_int_text(token, k)
+            out_parts.push(_dir_scale_int_text(tok_parts.join(""), k))
             seen = seen + 1
         else:
-            out = out + cs[index]
+            out_parts.push(cs[index])
             index = index + 1
-    out
+    out_parts.join("")
 
 fn _dir_scale_int_csv(value: text, k: i32) -> text:
     if value == "":
         return value
-    var out = ""
-    var first = true
+    var parts: [text] = []
     for part in value.split(","):
-        if not first:
-            out = out + ","
-        out = out + _dir_scale_int_text(part, k)
-        first = false
-    out
+        parts.push(_dir_scale_int_text(part, k))
+    parts.join(",")
 
 # Single-integer CSS px lengths that Engine2D (or the paint metadata it is
 # derived from) reads.
@@ -170,6 +190,22 @@ fn _dir_scale_opacity_nest(value: text, k: i32) -> text:
         levels.push(f[0] + "," + _dir_scale_int_text(f[1], k) + "," + _dir_scale_int_text(f[2], k) + "," + _dir_scale_int_text(f[3], k) + "," + _dir_scale_int_text(f[4], k) + "," + f[5])
     levels.join(";")
 
+# CSS non-axis-aligned affine layer (`paint-affine-layer`):
+# `run_id,src_w,src_h,cx0,cy0,cx1,cy1,a_micro,b_micro,c_micro,d_micro,tx_micro,ty_micro`.
+# Surface extents, clip edges, and translation scale by k; linear entries are invariant.
+fn _dir_scale_paint_affine_layer(value: text, k: i32) -> text:
+    val f = value.split(",")
+    if f.len() != 13:
+        return value
+    [
+        f[0],
+        _dir_scale_int_text(f[1], k), _dir_scale_int_text(f[2], k),
+        _dir_scale_int_text(f[3], k), _dir_scale_int_text(f[4], k),
+        _dir_scale_int_text(f[5], k), _dir_scale_int_text(f[6], k),
+        f[7], f[8], f[9], f[10],
+        _dir_scale_int_text(f[11], k), _dir_scale_int_text(f[12], k)
+    ].join(",")
+
 fn _dir_scale_style_prop(prop: DrawIrStyleProp, k: i32) -> DrawIrStyleProp:
     val key = prop.key
     if _dir_is_scalar_length_key(key):
@@ -186,6 +222,10 @@ fn _dir_scale_style_prop(prop: DrawIrStyleProp, k: i32) -> DrawIrStyleProp:
         return DrawIrStyleProp(key: key, value: _dir_scale_int_csv(prop.value, k))
     if key == "css-opacity-group-nest":
         return DrawIrStyleProp(key: key, value: _dir_scale_opacity_nest(prop.value, k))
+    if key == "paint-affine-layer":
+        return DrawIrStyleProp(key: key, value: _dir_scale_paint_affine_layer(prop.value, k))
+    if key == DRAW_IR_ROUND_CLIP:
+        return DrawIrStyleProp(key: key, value: draw_ir_round_clip_map(prop.value, k, 0, 0))
     prop
 
 # A fractional font size scales from its milli value and is rounded in device
@@ -355,12 +395,14 @@ fn _dir_device_ints(style: [DrawIrStyleProp], key: text) -> [i32]:
 # The last advance moves no glyph, so it absorbs the difference; the width
 # never shrinks, so the clip band keeps the tail's ink. Returns the new width.
 fn _dir_anchor_device_advances(advances: [i32], width: i32) -> ([i32], i32):
+    val n = advances.len()
+    if n == 0:
+        return (advances, width)
     var sum: i64 = 0
     for advance in advances:
         sum = sum + (advance as i64)
     val target: i64 = if sum > (width as i64): sum else: width as i64
     var out = advances
-    val n = out.len()
     out[n - 1] = ((out[n - 1] as i64) + target - sum) as i32
     (out, target as i32)
 
@@ -400,7 +442,7 @@ fn _dir_is_device_prop(key: text) -> bool:
 fn _dir_grow_rect(rect: DrawIrRect, extra_width: i32, extra_height: i32) -> DrawIrRect:
     if not rect.present:
         return rect
-    DrawIrRect(present: true, x: rect.x, y: rect.y, width: rect.width + extra_width, height: rect.height + extra_height)
+    DrawIrRect(present: true, x: rect.x, y: rect.y, width: _dir_sat_add_i32(rect.width, extra_width), height: _dir_sat_add_i32(rect.height, extra_height))
 
 fn _dir_without_device_props(style: [DrawIrStyleProp]) -> [DrawIrStyleProp]:
     var out: [DrawIrStyleProp] = []
@@ -415,7 +457,55 @@ fn _dir_has_device_prop(style: [DrawIrStyleProp]) -> bool:
             return true
     false
 
+# `device-space` = "dx,dy,w,h,cx,cy,cw,ch": the command is finished in DEVICE px
+# already (a box or run under a CSS transform). Its x / y are CSS px, which the
+# compose stages may still translate; scaled, they move by (dx, dy) device px
+# and take the device size. The clip lies (cx, cy) device px from that CSS
+# origin, inside the CSS clip rect, which an embedding may have narrowed.
+# Points, advances and style props are not scaled again.
+fn _dir_finish_device_space(command: DrawIrCommand, k: i32) -> DrawIrCommand:
+    val f = _dir_device_ints(command.computed_style, "device-space")
+    var scaled = command
+    if f.len() != 8:
+        return scaled
+    scaled.x = _dir_scale_i32(command.x, k) + f[0]
+    scaled.y = _dir_scale_i32(command.y, k) + f[1]
+    scaled.width = f[2]
+    scaled.height = f[3]
+    var x0 = _dir_scale_i32(command.x, k) + f[4]
+    var y0 = _dir_scale_i32(command.y, k) + f[5]
+    var x1 = x0 + f[6]
+    var y1 = y0 + f[7]
+    if command.clip_rect.present:
+        val c = command.clip_rect
+        if _dir_scale_i32(c.x, k) > x0: x0 = _dir_scale_i32(c.x, k)
+        if _dir_scale_i32(c.y, k) > y0: y0 = _dir_scale_i32(c.y, k)
+        if _dir_scale_i32(c.x + c.width, k) < x1: x1 = _dir_scale_i32(c.x + c.width, k)
+        if _dir_scale_i32(c.y + c.height, k) < y1: y1 = _dir_scale_i32(c.y + c.height, k)
+    scaled.clip_rect = DrawIrRect(present: true, x: x0, y: y0,
+        width: if x1 > x0: x1 - x0 else: 0, height: if y1 > y0: y1 - y0 else: 0)
+    var style: [DrawIrStyleProp] = []
+    for prop in command.computed_style:
+        if prop.key == "css-opacity-group-nest":
+            style.push(DrawIrStyleProp(key: prop.key, value: _dir_scale_opacity_nest(prop.value, k)))
+        elif prop.key == DRAW_IR_ROUND_CLIP:
+            # Device px from the command's CSS origin, as the rest of `device-space`.
+            style.push(DrawIrStyleProp(key: prop.key, value: draw_ir_round_clip_map(
+                prop.value, 1, _dir_scale_i32(command.x, k), _dir_scale_i32(command.y, k))))
+        elif prop.key != "device-space":
+            style.push(prop)
+    scaled.computed_style = style
+    scaled
+
+# One command as the device pass scales it, for a producer that places it in
+# device px itself (`device-space`).
+@allow(primitive_api)  # same integer device scale k as draw_ir_composition_at_device_scale
+pub fn draw_ir_command_at_device_scale(command: DrawIrCommand, k: i32) -> DrawIrCommand:
+    if k <= 1: command else: _dir_scale_command(command, k)
+
 fn _dir_scale_command(command: DrawIrCommand, k: i32) -> DrawIrCommand:
+    if _dir_device_value(command.computed_style, "device-space") != "":
+        return _dir_finish_device_space(command, k)
     var scaled = command
     scaled.x = _dir_scale_i32(command.x, k) + _dir_device_x_offset(command.computed_style)
     val device_dy = _dir_device_y_offset(command.computed_style)
@@ -551,3 +641,4 @@ pub fn draw_ir_composition_at_device_scale(composition: DrawIrComposition, k: i3
     scaled
 
 export draw_ir_composition_at_device_scale
+export draw_ir_command_at_device_scale

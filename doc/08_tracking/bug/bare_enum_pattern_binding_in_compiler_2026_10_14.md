@@ -1,6 +1,6 @@
 # Bare enum pattern becomes a binding in canonical compiler source
 
-Status: fix-implemented-verification-pending; declaring-owner/pattern inference defect remains unproved.
+Status: closed.
 
 Actual a713/8b producer, source460, 89-module MIR object closure fails B5b. Schema-guided full-consumption inspection of all89 cached HIR modules finds one default-arm collision among138 matches: SymbolTable.is_function in hir_symbol_table_methods.spl. Source matches sym.kind with bare Function then wildcard; cached HIR instead contains Binding then Wildcard. The cache owner SHA is ee548efbe063f875509ff76834a47066ff84c5b0eba812be2618abe654f97a1c. No SymbolId or undefined-raw error remains in this attempt.
 
@@ -17,3 +17,11 @@ Cause: `declared_match_subject_type` (`src/compiler/20.hir/hir_lowering/_Express
 Spec: `test/01_unit/compiler/common/bare_enum_pattern_field_subject_spec.spl` (interpreter-green; pins the compiler-source shape).
 
 Stage3 verify: build a producer from this commit, compile `src/compiler/20.hir/hir_symbol_table_methods.spl` with the unqualified `case Function:` temporarily restored in `SymbolTable.is_function`, and confirm the cached HIR holds `Enum` not `Binding` for that arm (no `bare variant ... binds as a catch-all` warning). Then drop the workaround.
+
+## Verification & Closure 2026-12-22 (Wave 3 Lane 1 — `rc.78` aarch64)
+
+- **Status:** `closed` (`9e86f3a1f377cf847b353e6b6d0589b11ddd8e01`).
+- **Workaround retired:** `src/compiler/20.hir/hir_symbol_table_methods.spl:888` already uses unqualified `case Function: true` in `SymbolTable.is_function`.
+- **Native `rc.78` ARM64 Cranelift ELF probe** (`--format=native --backend=cranelift`, `rc.78` sha256 `737153014fed8853d82bcb003a9786ddc26317362cd1adb2531edc4f75829a08`): `other=false`, `fn=true`, `nil=false`, exit `0`.
+- **Interpreter specs** (local seed `8fa24ec3f70f...`): `bare_enum_pattern_field_subject_spec.spl` `1/1` PASS, `bare_enum_symbol_table_is_function_spec.spl` `3/3` PASS.
+- **Evidence:** `doc/08_tracking/evidence/vp_close_wave3_lane1_2026-12-22.md`.

@@ -71,12 +71,14 @@ impl MirToC:
             case Copy(dest, src):
                 val dest_name = self.get_local(dest.id)
                 val src_name = self.get_local(src.id)
-                self.builder.emit_assign(dest_name, src_name)
+                val coerced = self.coerce_c_expr(src_name, self.get_local_type(src.id), self.get_local_type(dest.id))
+                self.builder.emit_assign(dest_name, coerced)
 
             case Move(dest, src):
                 val dest_name = self.get_local(dest.id)
                 val src_name = self.get_local(src.id)
-                self.builder.emit_assign(dest_name, src_name)
+                val coerced = self.coerce_c_expr(src_name, self.get_local_type(src.id), self.get_local_type(dest.id))
+                self.builder.emit_assign(dest_name, coerced)
 
             # === Binary Operations ===
             case BinOp(dest, op, left, right):
@@ -122,14 +124,28 @@ impl MirToC:
                 if func.call_origin == MirCallOrigin.Runtime and self.translate_container_call(func_val, dest, args):
                     pass_dn
                 else:
+                    val has_param_tys = self.function_param_types.contains_key(func_val)
+                    val expected_param_tys = if has_param_tys: self.function_param_types[func_val] else: []
                     var arg_vals: [text] = []
+                    var arg_i = 0
                     for arg in args:
-                        arg_vals = arg_vals.push(self.translate_operand(arg))
+                        val raw_arg = self.translate_operand(arg)
+                        val coerced_arg = if arg_i < expected_param_tys.len():
+                            self.coerce_c_expr(raw_arg, self.get_operand_type(arg), expected_param_tys[arg_i])
+                        else:
+                            raw_arg
+                        arg_vals = arg_vals.push(coerced_arg)
+                        arg_i = arg_i + 1
                     val args_str = arg_vals.join(", ")
                     if dest.?:
                         val dest_name = self.get_local(dest.unwrap().id)
-                        val ret_ty = self.get_local_type(dest.unwrap().id)
-                        self.builder.emit_assign(dest_name, func_val + r"(" + args_str + r")")
+                        val dest_ty = self.get_local_type(dest.unwrap().id)
+                        val call_expr = func_val + r"(" + args_str + r")"
+                        val final_expr = if self.function_return_types.contains_key(func_val):
+                            self.coerce_c_expr(call_expr, self.function_return_types[func_val], dest_ty)
+                        else:
+                            call_expr
+                        self.builder.emit_assign(dest_name, final_expr)
                     else:
                         self.builder.emit(func_val + r"(" + args_str + r");")
 
@@ -153,27 +169,47 @@ impl MirToC:
             case Cast(dest, operand, target):
                 val dest_name = self.get_local(dest.id)
                 val operand_val = self.translate_operand(operand)
+                val src_ty = self.get_operand_type(operand)
                 val target_ty = self.type_mapper.map_type(target)
-                self.builder.emit_assign(dest_name, r"(" + target_ty + r")" + operand_val)
+                if src_ty.ends_with("*") and not target_ty.ends_with("*") and target_ty != "double" and target_ty != "float":
+                    self.builder.emit_assign(dest_name, r"(" + target_ty + r")(intptr_t)" + operand_val)
+                elif target_ty.ends_with("*") and not src_ty.ends_with("*"):
+                    self.builder.emit_assign(dest_name, r"(" + target_ty + r")(intptr_t)" + operand_val)
+                else:
+                    self.builder.emit_assign(dest_name, r"(" + target_ty + r")" + operand_val)
 
             case Bitcast(dest, operand, target):
                 val dest_name = self.get_local(dest.id)
                 val operand_val = self.translate_operand(operand)
+                val src_ty = self.get_operand_type(operand)
                 val target_ty = self.type_mapper.map_type(target)
-                self.builder.emit_assign(dest_name, r"(" + target_ty + r")" + operand_val)
+                if src_ty.ends_with("*") and not target_ty.ends_with("*") and target_ty != "double" and target_ty != "float":
+                    self.builder.emit_assign(dest_name, r"(" + target_ty + r")(intptr_t)" + operand_val)
+                elif target_ty.ends_with("*") and not src_ty.ends_with("*"):
+                    self.builder.emit_assign(dest_name, r"(" + target_ty + r")(intptr_t)" + operand_val)
+                else:
+                    self.builder.emit_assign(dest_name, r"(" + target_ty + r")" + operand_val)
 
             # === Aggregates ===
             case Aggregate(dest, kind, operands):
                 val num_fields = operands.len()
                 val byte_size = num_fields * 8
-                val slot_name = self.ensure_stack_slot(dest.id, byte_size)
-                self.builder.emit_comment(r"aggregate construction (" + num_fields + r" fields, " + byte_size + r" bytes) [stack slot]")
-                self.emit_pointer_assign(dest.id, slot_name)
+                val alloc_bytes = self.normalized_slot_size(byte_size)
+                var base_ptr_expr = ""
+                if self.escaping_locals.contains_key(dest.id):
+                    self.builder.emit_comment(r"aggregate construction (" + num_fields + r" fields, " + byte_size + r" bytes) [heap]")
+                    self.emit_pointer_assign(dest.id, r"calloc(1, " + alloc_bytes + r")")
+                    base_ptr_expr = self.get_local(dest.id)
+                else:
+                    val slot_name = self.ensure_stack_slot(dest.id, byte_size)
+                    self.builder.emit_comment(r"aggregate construction (" + num_fields + r" fields, " + byte_size + r" bytes) [stack slot]")
+                    self.emit_pointer_assign(dest.id, slot_name)
+                    base_ptr_expr = slot_name
                 var field_idx = 0
                 for op in operands:
                     val field_val = self.translate_operand(op)
                     val field_ty = self.get_operand_type(op)
-                    val slot_expr = r"((int64_t*)(void*)" + slot_name + r")[" + field_idx + r"]"
+                    val slot_expr = r"((int64_t*)(void*)" + base_ptr_expr + r")[" + field_idx + r"]"
                     if field_ty == "double" or field_ty == "float":
                         # Storage is one int64 word per field; a float field's
                         # word must hold the FLOAT'S BITS (mirror of the LLVM
@@ -191,6 +227,8 @@ impl MirToC:
                         self.builder.emit(r"int64_t " + bits_name + r" = 0;")
                         self.builder.emit(r"memcpy(&" + bits_name + r", &" + fv_name + r", sizeof(" + fv_name + r"));")
                         self.builder.emit(slot_expr + r" = " + bits_name + r";")
+                    elif field_ty.ends_with("*"):
+                        self.builder.emit(slot_expr + r" = (int64_t)(intptr_t)" + field_val + r";")
                     else:
                         self.builder.emit(slot_expr + r" = (int64_t)" + field_val + r";")
                     field_idx = field_idx + 1
@@ -199,7 +237,7 @@ impl MirToC:
                 val dest_name = self.get_local(dest.id)
                 val base_val = self.translate_operand(base)
                 val dest_ty = self.get_local_type(dest.id)
-                val word_expr = r"((int64_t*)" + base_val + r")[" + field + r"]"
+                val word_expr = r"((int64_t*)(intptr_t)" + base_val + r")[" + field + r"]"
                 if dest_ty == "double" or dest_ty == "float":
                     # Reconcile the raw storage word to the field's real
                     # float type by reinterpreting bits (mirror of the LLVM
@@ -225,13 +263,15 @@ impl MirToC:
                 val base_val = self.translate_operand(base)
                 val value_val = self.translate_operand(value)
                 val value_ty = self.get_operand_type(value)
-                val slot_expr = r"((int64_t*)" + base_val + r")[" + field + r"]"
+                val slot_expr = r"((int64_t*)(intptr_t)" + base_val + r")[" + field + r"]"
                 if value_ty == "double" or value_ty == "float":
                     # Same bit-preserving store as the Aggregate case above.
                     val bits_name = self.builder.fresh_local()
                     self.builder.emit(r"int64_t " + bits_name + r" = 0;")
                     self.builder.emit(r"memcpy(&" + bits_name + r", &(" + value_val + r"), sizeof(" + bits_name + r"));")
                     self.builder.emit(slot_expr + r" = " + bits_name + r";")
+                elif value_ty.ends_with("*"):
+                    self.builder.emit(slot_expr + r" = (int64_t)(intptr_t)" + value_val + r";")
                 else:
                     self.builder.emit(slot_expr + r" = (int64_t)" + value_val + r";")
 
@@ -649,10 +689,12 @@ impl MirToC:
         match term:
             case Ret(value):
                 if value.?:
-                    val val_str = self.translate_operand(value.unwrap())
-                    self.builder.emit_return(Some(val_str))
+                    val ret_op = value.unwrap()
+                    val val_str = self.translate_operand(ret_op)
+                    val coerced = self.coerce_c_expr(val_str, self.get_operand_type(ret_op), self.current_return_type)
+                    self.builder.emit_return(Some(coerced))
                 else:
-                    self.builder.emit_return(nil)
+                    self.builder.emit_return(None)
 
             case Goto(target):
                 self.builder.emit_goto(r"bb" + target.id)
@@ -683,9 +725,18 @@ impl MirToC:
 
             case CallTerminator(dest, func, args, normal, unwind, _, _):
                 val func_val = self.translate_call_target(func)
+                val has_param_tys = self.function_param_types.contains_key(func_val)
+                val expected_param_tys = if has_param_tys: self.function_param_types[func_val] else: []
                 var arg_vals: [text] = []
+                var arg_i = 0
                 for arg in args:
-                    arg_vals = arg_vals.push(self.translate_operand(arg))
+                    val raw_arg = self.translate_operand(arg)
+                    val coerced_arg = if arg_i < expected_param_tys.len():
+                        self.coerce_c_expr(raw_arg, self.get_operand_type(arg), expected_param_tys[arg_i])
+                    else:
+                        raw_arg
+                    arg_vals = arg_vals.push(coerced_arg)
+                    arg_i = arg_i + 1
                 val args_str = arg_vals.join(", ")
                 if unwind.?:
                     # Generated C++ can contain non-trivially destructible
@@ -695,7 +746,13 @@ impl MirToC:
                     panic("E-BACKEND-C-TERM-CallTerminator-Unwind: C++ backend cannot safely longjmp across generated aggregate locals")
                 if dest.?:
                     val dest_name = self.get_local(dest.unwrap().id)
-                    self.builder.emit_assign(dest_name, func_val + r"(" + args_str + r")")
+                    val dest_ty = self.get_local_type(dest.unwrap().id)
+                    val call_expr = func_val + r"(" + args_str + r")"
+                    val final_expr = if self.function_return_types.contains_key(func_val):
+                        self.coerce_c_expr(call_expr, self.function_return_types[func_val], dest_ty)
+                    else:
+                        call_expr
+                    self.builder.emit_assign(dest_name, final_expr)
                 else:
                     self.builder.emit(func_val + r"(" + args_str + r");")
                 self.builder.emit_goto(r"bb" + normal.id)

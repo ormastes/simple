@@ -5,7 +5,7 @@
 
 use std.nogc_sync_mut.test_runner.test_manifest.{
     TestManifest, TestManifestEntry, SdoctestManifestEntry,
-    MANIFEST_VERSION, manifest_new, manifest_merge_roots
+    MANIFEST_VERSION, manifest_new, manifest_merge_roots, manifest_normalize_root
 }
 use std.nogc_sync_mut.test_runner.doctest_extract.{extract_doctests}
 use std.nogc_sync_mut.test_runner.sdoctest.extractor.{extract_blocks_from_content}
@@ -33,11 +33,16 @@ pub fn manifest_full_scan(dirs: [text]) -> TestManifest:
     # manifest_incremental_update below.
     var new_entries: [TestManifestEntry] = []
     var new_sd: [SdoctestManifestEntry] = []
+    var seen_paths: Dict<text, bool> = {}
     for dir in dirs:
-        val all_files = dir_walk_native(dir)
+        val norm_dir = manifest_normalize_root(dir)
+        val all_files = dir_walk_native(norm_dir)
         for raw_f in all_files:
             # Normalize path separators for Windows compatibility
             val f = raw_f.replace("\\", "/")
+            if seen_paths.contains_key(f):
+                continue
+            seen_paths[f] = true
             if is_spec_file(f):
                 val entry = scan_test_file(f)
                 new_entries.push(entry)
@@ -100,10 +105,13 @@ fn manifest_incremental_update(old: TestManifest, dirs: [text]) -> TestManifest:
     var new_sd: [SdoctestManifestEntry] = []
 
     for dir in dirs:
-        val all_files = dir_walk_native(dir)
+        val norm_dir = manifest_normalize_root(dir)
+        val all_files = dir_walk_native(norm_dir)
         for raw_f in all_files:
             # Normalize path separators for Windows compatibility
             val f = raw_f.replace("\\", "/")
+            if seen_paths.contains_key(f):
+                continue
             if is_spec_file(f):
                 seen_paths[f] = true
                 val current_size = file_size(f)
@@ -160,7 +168,7 @@ fn manifest_incremental_update(old: TestManifest, dirs: [text]) -> TestManifest:
 # Is `path` inside (or equal to) any of `dirs`?
 fn path_under_any(path: text, dirs: [text]) -> bool:
     for raw_dir in dirs:
-        var d = raw_dir.replace("\\", "/")
+        var d = manifest_normalize_root(raw_dir)
         if d == "":
             continue
         if path == d:
@@ -248,26 +256,27 @@ fn detect_test_level(path: text) -> i64:
     # (legacy mirror) classify. See std.nogc_sync_mut.test_runner.test_level_detect.
     test_level_of_path(path)
 
+fn _sanitize_manifest_tag(tag: text) -> text:
+    tag.replace("|", "").replace(",", "").replace("\n", "").replace("\r", "").trim()
+
 fn extract_tags(content: text) -> text:
     # Extract tag: "name" patterns
     var tags: [text] = []
+    var seen_tags: Dict<text, bool> = {}
     val lines = content.split("\n")
     for line in lines:
         val trimmed = line.trim()
         if trimmed.starts_with("tag:"):
             val rest = trimmed[4:].trim()
-            # Strip quotes: "foo" or 'foo'
+            # Strip matching quotes: "foo" or 'foo'
             if rest.len() >= 2:
                 val first = rest[0:1]
-                if first == "\"" or first == "'":
-                    val inner = rest[1:rest.len() - 1]
-                    if inner != "skip" and inner != "pending":
-                        var already = false
-                        for t in tags:
-                            if t == inner:
-                                already = true
-                        if not already:
-                            tags.push(inner)
+                val last = rest[rest.len() - 1:]
+                if (first == "\"" or first == "'") and last == first:
+                    val inner = _sanitize_manifest_tag(rest[1:rest.len() - 1])
+                    if inner != "" and inner != "skip" and inner != "pending" and not seen_tags.contains_key(inner):
+                        seen_tags[inner] = true
+                        tags.push(inner)
     # Directive form: `# @tag: a, b` in a comment, or `@tag: a, b` inside a
     # `"""` docstring. Values may be bracketed and/or quoted (`["a", 'b']`).
     for trimmed in extract_directive_lines(content):
@@ -287,25 +296,23 @@ fn extract_tags(content: text) -> text:
             inner = inner.trim()
             if inner.len() >= 2:
                 val q = inner[0:1]
-                if q == "\"" or q == "'":
+                val qlast = inner[inner.len() - 1:]
+                if (q == "\"" or q == "'") and qlast == q:
                     inner = inner[1:inner.len() - 1]
-            if inner != "" and inner != "skip" and inner != "pending":
-                var seen = false
-                for t in tags:
-                    if t == inner:
-                        seen = true
-                if not seen:
-                    tags.push(inner)
+            inner = _sanitize_manifest_tag(inner)
+            if inner != "" and inner != "skip" and inner != "pending" and not seen_tags.contains_key(inner):
+                seen_tags[inner] = true
+                tags.push(inner)
     tags.join(",")
 
 fn extract_platform_tags(content: text) -> text:
     var tags: [text] = []
-    val lines = content.split("\n")
-    for line in lines:
-        val trimmed = line.trim()
+    var seen_tags: Dict<text, bool> = {}
+    for trimmed in extract_directive_lines(content):
         if trimmed.starts_with("# @platform:"):
-            val tag = trimmed[12:].trim()
-            if tag != "":
+            val tag = _sanitize_manifest_tag(trimmed[12:])
+            if tag != "" and not seen_tags.contains_key(tag):
+                seen_tags[tag] = true
                 tags.push(tag)
     tags.join(",")
 

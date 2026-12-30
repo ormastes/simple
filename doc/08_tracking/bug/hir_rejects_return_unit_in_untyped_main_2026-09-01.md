@@ -1,7 +1,7 @@
 # HIR rejects `return ()` in a `fn main():` that declares no return type
 
 - **Date:** 2026-09-01
-- **Status:** CLOSED 2026-11-09 (stale) — FIXED by `8a4fe2ae2b3` (fix(hir):
+- **Status:** VERIFICATION PENDING (reopened 2026-12-24, see the end). Earlier note: CLOSED 2026-11-09 (stale) — FIXED by `8a4fe2ae2b3` (fix(hir):
   untyped fns infer return type from tail value, 2026-11-06, merged on
   release/1.0.0). The doc repro `fn main(): print("hello"); return ()` now
   lowers with zero HIR errors; guard spec
@@ -101,3 +101,17 @@ build-commit 46fe8f6b6def):
 Disposition confirmed: FIXED by `8a4fe2ae2b3` (doc marked CLOSED 2026-11-09)
 before this campaign; header already carried the CLOSED status, so no flip was
 required. This row was already resolved going into the P3 pass.
+
+## 2026-12-24: reopened, the close of 2026-11-09 was wrong
+
+A compiled compiler (Phase 3, sha256 baba8370fa16, source 55ee3c4b00e) still rejects `return ()`: `simple run` of
+`examples/09_embedded/simpleos_nvme_fw/fw/admin_transport_check.spl` stops with five of these errors. `8a4fe2ae2b3` covers a tail `()`,
+not a `return ()`. The guard spec set `SIMPLE_BOOTSTRAP=1`, and that route never raises the diagnostic, so it could not fail.
+
+Fix: the return scan treats `return ()` as a bare return (`ast_expr_is_unit_literal_v1`), in the statement and in the expression form.
+The spec now runs without the variable and has an early return in a function and in a method, and one shape that must still be rejected.
+Before the fix 2 of its 3 cases fail. Open: the same run with a compiler that contains the fix.
+
+The scan no longer sees `return ()`, so `return ()` beside `return 5` now infers `i64`. MIR refuses `return ()` with E-SFFI-016 in a
+function whose type cannot hold unit (`i64`, `i64?`, `text`); without that check the tuple pointer would leave as the declared value
+(`test/01_unit/compiler/50.mir/bare_return_in_valued_fn_spec.spl`).

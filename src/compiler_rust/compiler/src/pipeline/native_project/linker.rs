@@ -282,6 +282,24 @@ fn generated_c_target_flag(
         })
 }
 
+/// How the C files of a freestanding kernel's boot directory are optimised.
+/// They hold the runtime (heap, arrays, texts, collector), so `-O0` made the
+/// x86_64 desktop two to four times slower. The code was written against `-O0`:
+/// the other flags keep what strict C leaves undefined. The same list is in
+/// `simpleos_x86_64_c_flags` (simpleos_native_symbols.spl).
+pub(super) fn boot_c_optimisation_flags(arch: simple_common::target::TargetArch) -> &'static [&'static str] {
+    match arch {
+        simple_common::target::TargetArch::X86_64 => &[
+            "-O2",
+            "-fno-builtin",
+            "-fno-strict-aliasing",
+            "-fwrapv",
+            "-fno-delete-null-pointer-checks",
+        ],
+        _ => &[],
+    }
+}
+
 pub(super) fn is_boot_c_translation_unit(path: &Path) -> bool {
     if path.extension().and_then(|extension| extension.to_str()) != Some("c") {
         return false;
@@ -290,7 +308,23 @@ pub(super) fn is_boot_c_translation_unit(path: &Path) -> bool {
     // The core has an .inc.c name for historical reasons but is still compiled
     // directly and owns definitions not supplied by any wrapper TU. Keep that
     // exception until a real .c owner includes it.
-    !name.ends_with(".inc.c") || name == "baremetal_runtime_core.inc.c"
+    // up2_dci_uefi_loader.c is a UEFI program with its own builder
+    // (scripts/os/build-up2-dci-uefi-loader.shs), never a kernel object.
+    (!name.ends_with(".inc.c") || name == "baremetal_runtime_core.inc.c") && name != "up2_dci_uefi_loader.c"
+}
+
+/// Linking without a boot source would let a stub that returns 0 stand in for
+/// each of its functions, so the build stops instead.
+pub(super) fn refuse_failed_boot_sources(failed: &[PathBuf]) -> Result<(), String> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = failed.iter().map(|path| path.display().to_string()).collect();
+    Err(format!(
+        "{} boot source file(s) failed to compile: {}",
+        names.len(),
+        names.join(", ")
+    ))
 }
 
 pub(super) fn minimal_boot_source_allowed(stem: &str, ssh_live_boot: bool) -> bool {
@@ -512,6 +546,127 @@ fn clang_cl_whole_archive_arg(path: &Path) -> String {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn msvc_stub_fallback_link_args() -> &'static [&'static str] {
     &["/FORCE:MULTIPLE"]
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn msvc_has_opt_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let upper = arg.replace('"', "").trim().to_ascii_uppercase();
+        upper.starts_with("/OPT:") || upper.starts_with("-OPT:")
+    })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn msvc_has_threads_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let upper = arg.replace('"', "").trim().to_ascii_uppercase();
+        upper.starts_with("/THREADS:") || upper.starts_with("-THREADS:")
+    })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_clang_cl_driver(is_msvc: bool, cc: &str) -> bool {
+    if !is_msvc {
+        return false;
+    }
+    let name = cc
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(cc)
+        .to_ascii_lowercase();
+    name == "clang-cl" || name == "clang-cl.exe"
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn has_lld_link_available_for_cc(cc: &str) -> bool {
+    let cc_path = std::path::Path::new(cc);
+    if let Some(parent) = cc_path.parent() {
+        if !parent.as_os_str().is_empty()
+            && (parent.join("lld-link.exe").is_file() || parent.join("lld-link").is_file())
+        {
+            return true;
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join("lld-link.exe").is_file() || dir.join("lld-link").is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn msvc_clang_cl_uses_lld(
+    is_clang_cl: bool,
+    requested_linker: Option<&str>,
+    cmd_args: impl IntoIterator<Item = String>,
+) -> bool {
+    is_clang_cl
+        && (requested_linker.is_some_and(|name| name.to_ascii_lowercase().contains("lld"))
+            || cmd_args
+                .into_iter()
+                .any(|arg| arg.to_ascii_lowercase().starts_with("-fuse-ld=lld")))
+}
+
+/// Pure helper computing MSVC `/OPT:...` and lld-link `/threads:<N>` flags.
+///
+/// When no explicit `/OPT:` / `-OPT:` flag is already present:
+/// - emits `/OPT:REF,NOICF` whenever `low_mem` is true or `tree_cap_kib` is in
+///   `1..=10_485_760`, even if `emit_opt` (`--strip`) is false;
+/// - otherwise emits `/OPT:REF,ICF` when `emit_opt` is true.
+/// Emits `/threads:<N>` only when `is_lld` is true and no explicit `/threads:`
+/// / `-threads:` flag is already present.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn msvc_lld_link_memory_and_thread_flags(
+    obj_count: usize,
+    is_lld: bool,
+    emit_opt: bool,
+    explicit_threads: Option<&str>,
+    low_mem: bool,
+    single_low_mem: bool,
+    tree_cap_kib: Option<u64>,
+    existing_args: &[String],
+) -> (Option<&'static str>, Option<String>) {
+    const LOW_MEM_CAP_KIB: u64 = 10_485_760;
+    let cap_is_low = matches!(tree_cap_kib, Some(cap) if (1..=LOW_MEM_CAP_KIB).contains(&cap));
+    let opt_flag = if !msvc_has_opt_flag(existing_args) {
+        if low_mem || cap_is_low {
+            Some("/OPT:REF,NOICF")
+        } else if emit_opt {
+            Some("/OPT:REF,ICF")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let threads_flag = if is_lld && !msvc_has_threads_flag(existing_args) {
+        let trimmed_explicit = explicit_threads.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_explicit == Some("0") {
+            None
+        } else {
+            let parsed_explicit = trimmed_explicit
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| (1..=64).contains(&n));
+            let resolved = if let Some(n) = parsed_explicit {
+                Some(n)
+            } else if single_low_mem || cap_is_low {
+                Some(1)
+            } else if obj_count > 8 {
+                Some(2)
+            } else {
+                None
+            };
+            resolved.map(|n| format!("/threads:{n}"))
+        }
+    } else {
+        None
+    };
+
+    (opt_flag, threads_flag)
 }
 
 /// Linker stdout+stderr, with source attribution appended for any undefined
@@ -847,8 +1002,14 @@ impl NativeProjectBuilder {
             .output()
             .map_err(|e| format!("nm: {e}"))?;
         if !output.status.success() {
-            return Ok(Vec::new());
+            return Err(format!(
+                "nm failed on {}: {}",
+                obj.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
+        let strip_macho_underscore =
+            cfg!(target_os = "macos") && effective_target().os == simple_common::target::TargetOS::MacOS;
         let mut symbols = Vec::new();
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -858,7 +1019,7 @@ impl NativeProjectBuilder {
                 _ => None,
             };
             if let Some((sym_type, raw_name)) = parsed {
-                let name = if cfg!(target_os = "macos") {
+                let name = if strip_macho_underscore {
                     raw_name.strip_prefix('_').unwrap_or(raw_name).to_string()
                 } else {
                     raw_name.to_string()
@@ -1174,8 +1335,118 @@ impl NativeProjectBuilder {
         sym.starts_with("rt_sqlite_") || sym.starts_with("sqlite3_")
     }
 
-    fn should_omit_platform_library(lib: &str, omit_unwind: bool, omit_sqlite: bool) -> bool {
-        (omit_unwind && lib == "unwind") || (omit_sqlite && lib == "sqlite3")
+    fn is_zstd_runtime_symbol(sym: &str) -> bool {
+        sym.starts_with("ZSTD_") || sym.starts_with("_ZSTD_")
+    }
+
+    fn should_omit_platform_library(lib: &str, omit_unwind: bool, omit_sqlite: bool, omit_zstd: bool) -> bool {
+        (omit_unwind && lib == "unwind") || (omit_sqlite && lib == "sqlite3") || (omit_zstd && lib == "zstd")
+    }
+
+    fn macos_homebrew_prefix_from_llvm_path(raw: &str) -> Option<PathBuf> {
+        if raw.is_empty() || !raw.starts_with('/') {
+            return None;
+        }
+        let segments: Vec<&str> = raw.split('/').collect();
+        for idx in 1..segments.len().saturating_sub(1) {
+            let seg = segments[idx];
+            let next = segments[idx + 1];
+            let is_llvm_opt = seg == "opt" && (next == "llvm" || next.starts_with("llvm@"));
+            let is_llvm_cellar = seg == "Cellar" && (next == "llvm" || next.starts_with("llvm@"));
+            if is_llvm_opt || is_llvm_cellar {
+                if idx <= 1 {
+                    return None;
+                }
+                let mut prefix = String::new();
+                for part in &segments[1..idx] {
+                    if !part.is_empty() {
+                        prefix.push('/');
+                        prefix.push_str(part);
+                    }
+                }
+                if !prefix.is_empty() {
+                    return Some(PathBuf::from(prefix));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn macos_homebrew_library_search_paths(
+        homebrew_prefix: Option<&OsStr>,
+        llvm_sys_prefix: Option<&OsStr>,
+        simple_llvm_root: Option<&OsStr>,
+        simple_llvm_path: Option<&OsStr>,
+        path_env: Option<&OsStr>,
+    ) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut push_unique_dir = |dir: PathBuf| {
+            if dir.is_dir() && !out.contains(&dir) {
+                out.push(dir);
+            }
+        };
+        if let Some(prefix) = homebrew_prefix.filter(|p| !p.is_empty()) {
+            push_unique_dir(PathBuf::from(prefix).join("lib"));
+        }
+        for raw in [llvm_sys_prefix, simple_llvm_root, simple_llvm_path].into_iter().flatten() {
+            if let Some(raw_str) = raw.to_str() {
+                if let Some(prefix) = Self::macos_homebrew_prefix_from_llvm_path(raw_str) {
+                    push_unique_dir(prefix.join("lib"));
+                }
+            }
+        }
+        if let Some(paths) = path_env {
+            let entries: Vec<PathBuf> = std::env::split_paths(paths).collect();
+            // Pass 1: prefer Homebrew prefixes derived from LLVM PATH entries
+            // (e.g. `<brew>/Cellar/llvm/<ver>/bin` or `<brew>/opt/llvm/bin`)
+            // ahead of generic `/bin` scans so Stage 3 `env -i` finds the
+            // active Homebrew prefix even without `<brew>/bin` in `PATH` and
+            // does not pick up a stale x86_64 `/usr/local` on arm64.
+            for entry in &entries {
+                if let Some(entry_str) = entry.to_str() {
+                    if let Some(prefix) = Self::macos_homebrew_prefix_from_llvm_path(entry_str) {
+                        let lib_dir = prefix.join("lib");
+                        if lib_dir.join("libzstd.dylib").exists() || lib_dir.join("libzstd.a").exists() {
+                            push_unique_dir(lib_dir);
+                        }
+                    }
+                }
+            }
+            // Pass 2: generic `<prefix>/{bin,sbin}` -> `<prefix>/lib` probe,
+            // explicitly rejecting system roots `/` and `/usr`.
+            for entry in &entries {
+                let is_bin = entry
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name == "bin" || name == "sbin");
+                if !is_bin {
+                    continue;
+                }
+                if let Some(parent) = entry.parent() {
+                    if parent == Path::new("/") || parent == Path::new("/usr") {
+                        continue;
+                    }
+                    let lib_dir = parent.join("lib");
+                    if lib_dir.join("libzstd.dylib").exists() || lib_dir.join("libzstd.a").exists() {
+                        push_unique_dir(lib_dir);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn entry_objects_require_zstd(object_paths: &[PathBuf]) -> Result<bool, String> {
+        for input in object_paths {
+            if Self::read_undefined_symbol_set(input)?
+                .iter()
+                .any(|sym| Self::is_zstd_runtime_symbol(sym))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn entry_objects_require_openssl(object_paths: &[PathBuf]) -> Result<bool, String> {
@@ -1630,43 +1901,157 @@ int main(int argc, char** argv) {
         Ok(main_o)
     }
 
+    /// Deduplicate module initializers (skipping `__module_init_dynamic` and any
+    /// `__module_init_*_dynamic` already called by its object's owner
+    /// `__module_init[_<prefix>]`) and order them topologically so dependencies
+    /// run before dependents, breaking ties and cycles deterministically by name.
+    /// Bug: seed_native_module_initializers_run_twice_2026-12-25
+    pub(crate) fn order_module_init_symbols(object_symbols: &[Vec<(String, bool)>]) -> Vec<String> {
+        use std::collections::{BTreeSet, HashMap, HashSet};
+
+        struct InitUnit {
+            inits: Vec<String>,
+            primary: String,
+            undefs: Vec<String>,
+        }
+
+        let mut units: Vec<InitUnit> = Vec::new();
+        let mut unique_def_owner: HashMap<String, Option<usize>> = HashMap::new();
+
+        for globals in object_symbols {
+            let mut inits: Vec<String> = Vec::new();
+            for (name, is_undef) in globals {
+                if *is_undef || !name.starts_with("__module_init_") {
+                    continue;
+                }
+                let normalized = name.replace('.', "_dot_");
+                inits.push(normalized);
+            }
+            let inits_set: HashSet<String> = inits.iter().cloned().collect();
+            let has_non_dynamic_owner = inits
+                .iter()
+                .any(|init| !init.ends_with("_dynamic") && !init.contains("_dynamic_optional_"));
+            inits.retain(|name| {
+                if name == "__module_init_dynamic" {
+                    return false;
+                }
+                if let Some(owner) = name.strip_suffix("_dynamic") {
+                    if has_non_dynamic_owner || inits_set.contains(owner) {
+                        return false;
+                    }
+                }
+                true
+            });
+            inits.sort();
+            inits.dedup();
+            if inits.is_empty() {
+                continue;
+            }
+            let unit_idx = units.len();
+            let mut undefs = Vec::new();
+            for (name, is_undef) in globals {
+                if *is_undef {
+                    undefs.push(name.clone());
+                } else {
+                    unique_def_owner
+                        .entry(name.clone())
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some(unit_idx));
+                }
+            }
+            let primary = inits[0].clone();
+            units.push(InitUnit {
+                inits,
+                primary,
+                undefs,
+            });
+        }
+
+        let n = units.len();
+        let mut deps: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut in_degree: Vec<usize> = vec![0; n];
+
+        for (unit_idx, unit) in units.iter().enumerate() {
+            for sym in &unit.undefs {
+                if let Some(Some(provider)) = unique_def_owner.get(sym) {
+                    if *provider != unit_idx && deps[unit_idx].insert(*provider) {
+                        dependents[*provider].push(unit_idx);
+                        in_degree[unit_idx] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut ready: BTreeSet<(String, usize)> = BTreeSet::new();
+        for (idx, deg) in in_degree.iter().enumerate() {
+            if *deg == 0 {
+                ready.insert((units[idx].primary.clone(), idx));
+            }
+        }
+
+        let mut done = vec![false; n];
+        let mut ordered_names = Vec::new();
+        let mut seen_names = HashSet::new();
+        let mut remaining = n;
+
+        while remaining > 0 {
+            let next = if let Some(item) = ready.pop_first() {
+                item.1
+            } else {
+                // Break cycles deterministically by sorted primary init name.
+                let (fallback_idx, _) = units
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !done[*idx])
+                    .min_by(|(ia, a), (ib, b)| a.primary.cmp(&b.primary).then_with(|| ia.cmp(ib)))
+                    .expect("remaining > 0 implies an unvisited unit");
+                fallback_idx
+            };
+            if done[next] {
+                continue;
+            }
+            done[next] = true;
+            remaining -= 1;
+            for name in &units[next].inits {
+                if seen_names.insert(name.clone()) {
+                    ordered_names.push(name.clone());
+                }
+            }
+            for &dep in &dependents[next] {
+                if done[dep] {
+                    continue;
+                }
+                in_degree[dep] = in_degree[dep].saturating_sub(1);
+                if in_degree[dep] == 0 {
+                    ready.insert((units[dep].primary.clone(), dep));
+                }
+            }
+        }
+        ordered_names
+    }
+
     /// Generate a constructor function that calls all __module_init_* functions.
     pub(crate) fn generate_init_caller(
         &self,
         temp_dir: &Path,
         object_paths: &[PathBuf],
-        symbol_cache: Option<&mut HashMap<PathBuf, Vec<String>>>,
+        _symbol_cache: Option<&mut HashMap<PathBuf, Vec<String>>>,
     ) -> Result<(Option<PathBuf>, Vec<String>), String> {
-        let mut init_names = Vec::new();
-        let mut local_cache = HashMap::new();
-        let cache = match symbol_cache {
-            Some(cache) => cache,
-            None => &mut local_cache,
-        };
+        let mut object_symbols: Vec<Vec<(String, bool)>> = Vec::with_capacity(object_paths.len());
         for obj in object_paths {
-            for normalized in Self::cached_global_symbols(cache, obj)? {
-                if !normalized.starts_with("__module_init_") {
-                    continue;
-                }
-                // `__module_init_dynamic` is the HIR-synthesized initializer for
-                // module-level globals whose initializer needs genuine runtime
-                // evaluation (hir/lower/module_lowering/module_pass.rs). It keeps
-                // that literal, unmangled name (native_project/mangle.rs), so it
-                // matches this prefix scan -- but it is ALREADY called from the
-                // module's own `__module_init[_<prefix>]` body, wired up by
-                // codegen/common_backend.rs `generate_module_init`. Calling it
-                // from here too evaluates every such initializer TWICE, so the
-                // initializer's side effects are duplicated.
-                //
-                // The per-module freestanding `__module_init_<prefix>_dynamic`
-                // functions from native_project/module_global_init.rs carry the
-                // module prefix in their name, so they are a different thing and
-                // must stay in the scan -- nothing else calls those.
-                if normalized == "__module_init_dynamic" {
-                    continue;
-                }
-                let sanitized = normalized.replace('.', "_dot_");
-                init_names.push(sanitized);
+            if let Some(globals) = read_relocatable_globals_in_process(obj)? {
+                object_symbols.push(globals);
+            } else {
+                let typed = Self::read_global_symbol_types(obj)?;
+                let converted = typed
+                    .into_iter()
+                    .map(|(kind, name)| {
+                        let is_undef = matches!(kind.as_str(), "U" | "w" | "v");
+                        (name, is_undef)
+                    })
+                    .collect();
+                object_symbols.push(converted);
             }
         }
         // Always emit the caller, even when this entry has no module init
@@ -1674,8 +2059,7 @@ int main(int argc, char** argv) {
         // `__simple_call_module_inits`; ELF accepts that weak undefined symbol,
         // but Darwin's classic linker rejects it. An empty concrete owner keeps
         // the hosted link contract identical on every Unix platform.
-        init_names.sort();
-        init_names.dedup();
+        let init_names = Self::order_module_init_symbols(&object_symbols);
 
         let cross_target = effective_target();
         let cc = generated_c_source_compiler(cross_target);
@@ -2142,7 +2526,7 @@ int main(int argc, char** argv) {
         // detector reports a clang name even when none is installed.
         simple_common::platform::cc_detect::require_compiler(&cc)?;
         let is_msvc = uses_msvc_flags(cross_target.linker_flavor());
-        let is_clang_cl = is_msvc && cc.contains("clang-cl");
+        let is_clang_cl = is_clang_cl_driver(is_msvc, &cc);
         let mut cmd = std::process::Command::new(&cc);
         if is_msvc {
             if let Ok(cl) = std::env::var("CL") {
@@ -2180,6 +2564,11 @@ int main(int argc, char** argv) {
             if !is_msvc || is_clang_cl {
                 cmd.arg(format!("-fuse-ld={name}"));
             }
+        } else if is_clang_cl && has_lld_link_available_for_cc(&cc) {
+            // Default Windows MSVC builds leave SIMPLE_LINKER unset; pass
+            // -fuse-ld=lld explicitly when lld-link is available so clang-cl
+            // uses LLD per toolchain policy and thread bounding activates.
+            cmd.arg("-fuse-ld=lld");
         }
         if !is_msvc {
             cmd.arg("-fPIC");
@@ -2962,8 +3351,31 @@ int main(int argc, char** argv) {
                 cmd.arg(if is_msvc { "sqlite3.lib" } else { "-lsqlite3" });
             }
         }
+        let mut added_search_paths: Vec<PathBuf> = Vec::new();
+        if cross_target.os == TargetOS::MacOS && cfg!(target_os = "macos") {
+            let macos_homebrew_libs = Self::macos_homebrew_library_search_paths(
+                std::env::var_os("HOMEBREW_PREFIX").as_deref(),
+                std::env::var_os("LLVM_SYS_231_PREFIX").as_deref(),
+                std::env::var_os("SIMPLE_LLVM_ROOT").as_deref(),
+                std::env::var_os("SIMPLE_LLVM_PATH").as_deref(),
+                std::env::var_os("PATH").as_deref(),
+            );
+            for path in macos_homebrew_libs {
+                if !added_search_paths.contains(&path) {
+                    cmd.arg(format!("-L{}", path.display()));
+                    added_search_paths.push(path);
+                }
+            }
+        }
         for path in &link_config.library_search_paths {
-            cmd.arg(format!("-L{}", path));
+            let path_buf = PathBuf::from(path);
+            if cross_target.os == TargetOS::MacOS && (!cfg!(target_os = "macos") || !path_buf.is_dir()) {
+                continue;
+            }
+            if !added_search_paths.contains(&path_buf) {
+                cmd.arg(format!("-L{}", path));
+                added_search_paths.push(path_buf);
+            }
         }
         // Extra search paths for cross links whose target sysroot lacks the
         // platform libraries (e.g. riscv64 sqlite3/z/zstd/tinfo fetched
@@ -2981,6 +3393,16 @@ int main(int argc, char** argv) {
                 .is_some_and(|(_, is_native_all)| !is_native_all)
             && self.runtime_bundle_prefers_core_lane();
         let require_openssl = is_linux_target && Self::entry_objects_require_openssl(object_paths)?;
+        // On macOS, libzstd is only referenced by `libsimple_native_all.a`
+        // (LLVM compression) and does not ship in the Apple SDK. Core-C
+        // bootstrap links (`!has_native_all`) never reference ZSTD_* unless an
+        // entry object or extra link object explicitly calls it, so omitting
+        // `-lzstd` keeps Stage 2 independent of Homebrew zstd and avoids
+        // unused Homebrew dylib loads.
+        let omit_zstd = cross_target.os == TargetOS::MacOS
+            && !has_native_all
+            && !Self::entry_objects_require_zstd(object_paths)?
+            && !Self::entry_objects_require_zstd(&extra_link_objects)?;
         // host-gpu-native-all never puts the external libsqlite3 on the line
         // (CLAUDE.md "No external SQLite") unless the entry itself asks for it.
         // A plain native-all link drops it too when no object or archive on
@@ -3006,7 +3428,7 @@ int main(int argc, char** argv) {
                 }));
         if is_msvc {
             for lib in &link_config.libraries {
-                if Self::should_omit_platform_library(lib, omit_unwind, omit_sqlite) {
+                if Self::should_omit_platform_library(lib, omit_unwind, omit_sqlite, omit_zstd) {
                     continue;
                 }
                 cmd.arg(format!("{}.lib", lib));
@@ -3016,7 +3438,7 @@ int main(int argc, char** argv) {
                 cmd.arg("-Wl,--as-needed");
             }
             for lib in &link_config.libraries {
-                if Self::should_omit_platform_library(lib, omit_unwind, omit_sqlite) {
+                if Self::should_omit_platform_library(lib, omit_unwind, omit_sqlite, omit_zstd) {
                     continue;
                 }
                 cmd.arg(format!("-l{}", lib));
@@ -3207,7 +3629,8 @@ int main(int argc, char** argv) {
             msvc_link_args.extend(msvc_stub_fallback_link_args().iter().map(|s| s.to_string()));
         }
 
-        if self.config.strip && !self.piped_observer.is_rust() {
+        let emit_strip_opt = self.config.strip && !self.piped_observer.is_rust();
+        if emit_strip_opt {
             #[cfg(target_os = "macos")]
             cmd.arg("-Wl,-S");
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -3215,9 +3638,42 @@ int main(int argc, char** argv) {
             #[cfg(target_os = "windows")]
             if is_msvc {
                 msvc_link_args.push("/DEBUG:NONE".to_string());
-                msvc_link_args.push("/OPT:REF,ICF".to_string());
             } else {
                 cmd.arg("-Wl,--gc-sections").arg("-Wl,-s");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if is_msvc {
+            let is_lld_selected = msvc_clang_cl_uses_lld(
+                is_clang_cl,
+                requested_linker,
+                cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()),
+            );
+            let explicit_threads = std::env::var("SIMPLE_LINK_THREADS").ok();
+            let low_mem = self.config.low_memory
+                || std::env::var("SIMPLE_LINK_LOW_MEMORY").as_deref() == Ok("1");
+            let single_low_mem =
+                std::env::var("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY").as_deref() == Ok("1");
+            let tree_cap_kib = std::env::var("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let (opt_flag, threads_flag) = msvc_lld_link_memory_and_thread_flags(
+                object_paths.len(),
+                is_lld_selected,
+                emit_strip_opt,
+                explicit_threads.as_deref(),
+                low_mem,
+                single_low_mem,
+                tree_cap_kib,
+                &msvc_link_args,
+            );
+            if !self.piped_observer.is_rust() {
+                if let Some(opt) = opt_flag {
+                    msvc_link_args.push(opt.to_string());
+                }
+            }
+            if let Some(threads) = threads_flag {
+                msvc_link_args.push(threads);
             }
         }
 
@@ -3566,7 +4022,7 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
         }
 
         let mut boot_objects: Vec<PathBuf> = Vec::new();
-        let mut boot_compile_failures: usize = 0;
+        let mut failed_boot_sources: Vec<PathBuf> = Vec::new();
         if let Some(ref entry) = self.entry_file {
             let skip_boot_autodiscovery = cross_target.arch == simple_common::target::TargetArch::Riscv64
                 && entry
@@ -3657,7 +4113,7 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
                                     }
                                 }
                                 if !assembled {
-                                    boot_compile_failures += 1;
+                                    failed_boot_sources.push(path.clone());
                                     let tail: String = last_stderr
                                         .lines()
                                         .rev()
@@ -3727,8 +4183,9 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
                                         "-fno-pie",
                                         "-ffunction-sections",
                                         "-fdata-sections",
-                                        "-o",
                                     ])
+                                    .args(boot_c_optimisation_flags(cross_target.arch))
+                                    .arg("-o")
                                     .arg(&out)
                                     .arg(&path)
                                     .arg(format!("--target={}", triple));
@@ -3776,7 +4233,7 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
                                 }
                             }
                             if !compiled {
-                                boot_compile_failures += 1;
+                                failed_boot_sources.push(path.clone());
                                 let tail: String = last_stderr
                                     .lines()
                                     .rev()
@@ -3796,18 +4253,9 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
                         }
                     }
                 }
-                if boot_compile_failures > 0 {
-                    eprintln!(
-                        "  WARNING: {} boot source file(s) failed to compile; resulting ELF may have undefined refs",
-                        boot_compile_failures
-                    );
-                }
+                refuse_failed_boot_sources(&failed_boot_sources)?;
                 if debug_boot_sources {
-                    eprintln!(
-                        "  Boot objects: {} files ({} compile failures)",
-                        boot_objects.len(),
-                        boot_compile_failures
-                    );
+                    eprintln!("  Boot objects: {} files", boot_objects.len());
                 }
             }
         }
@@ -4831,13 +5279,135 @@ mod linker_tests {
         assert!(simple_common::platform::link_config::PlatformLinkConfig::for_host()
             .libraries
             .contains(&"m"));
-        assert!(!NativeProjectBuilder::should_omit_platform_library("m", true, true));
-        assert!(NativeProjectBuilder::should_omit_platform_library(
-            "unwind", true, false
+        assert!(!NativeProjectBuilder::should_omit_platform_library(
+            "m", true, true, true
         ));
         assert!(NativeProjectBuilder::should_omit_platform_library(
-            "sqlite3", false, true
+            "unwind", true, false, false
         ));
+        assert!(NativeProjectBuilder::should_omit_platform_library(
+            "sqlite3", false, true, false
+        ));
+    }
+
+    #[test]
+    fn macos_core_lane_omits_zstd_when_not_required() {
+        assert!(NativeProjectBuilder::should_omit_platform_library(
+            "zstd", false, false, true
+        ));
+        assert!(!NativeProjectBuilder::should_omit_platform_library(
+            "zstd", false, false, false
+        ));
+        assert!(!NativeProjectBuilder::should_omit_platform_library(
+            "z", false, false, true
+        ));
+        assert!(NativeProjectBuilder::is_zstd_runtime_symbol("ZSTD_compress2"));
+        assert!(NativeProjectBuilder::is_zstd_runtime_symbol("_ZSTD_decompress"));
+        assert!(!NativeProjectBuilder::is_zstd_runtime_symbol("deflateInit_"));
+    }
+
+    #[test]
+    fn macos_homebrew_prefix_resolves_from_llvm_and_env() {
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm"),
+            Some(PathBuf::from("/Users/yoon/h"))
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm@23/bin"),
+            Some(PathBuf::from("/Users/yoon/h"))
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path(
+                "/Users/yoon/h/Cellar/llvm/23.1.8/lib/libLLVM.dylib"
+            ),
+            Some(PathBuf::from("/Users/yoon/h"))
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("/opt/llvm"),
+            None
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm_custom"),
+            None
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("relative/opt/llvm"),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let brew = temp.path().join("h");
+            let brew_lib = brew.join("lib");
+            let brew_bin = brew.join("bin");
+            let brew_llvm = brew.join("opt").join("llvm");
+            let brew_cellar_bin = brew.join("Cellar").join("llvm").join("23.1.8").join("bin");
+            std::fs::create_dir_all(&brew_lib).unwrap();
+            std::fs::create_dir_all(&brew_bin).unwrap();
+            std::fs::create_dir_all(&brew_llvm).unwrap();
+            std::fs::create_dir_all(&brew_cellar_bin).unwrap();
+            std::fs::write(brew_lib.join("libzstd.dylib"), b"").unwrap();
+
+            let other = temp.path().join("other_prefix");
+            let other_lib = other.join("lib");
+            let other_bin = other.join("bin");
+            std::fs::create_dir_all(&other_lib).unwrap();
+            std::fs::create_dir_all(&other_bin).unwrap();
+            std::fs::write(other_lib.join("libzstd.dylib"), b"").unwrap();
+
+            let from_llvm = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                None,
+                Some(brew_llvm.as_os_str()),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(from_llvm, vec![brew_lib.clone()]);
+
+            let from_path = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                None,
+                None,
+                None,
+                None,
+                Some(brew_bin.as_os_str()),
+            );
+            assert_eq!(from_path, vec![brew_lib.clone()]);
+
+            // Stage 3 `env -i` may pass only `<brew>/Cellar/llvm/<ver>/bin` in PATH
+            // without `<brew>/bin`; Pass 1 must find `<brew>/lib` ahead of any
+            // generic `<other>/bin` entry.
+            let cellar_and_other = std::env::join_paths([&other_bin, &brew_cellar_bin]).unwrap();
+            let from_cellar_path = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                None,
+                None,
+                None,
+                None,
+                Some(cellar_and_other.as_os_str()),
+            );
+            assert_eq!(from_cellar_path, vec![brew_lib.clone(), other_lib]);
+
+            // Reject `/` and `/usr` parents even when `/bin` or `/usr/bin` is in PATH.
+            let sys_paths = std::env::join_paths([Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
+            let from_sys_path = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                None,
+                None,
+                None,
+                None,
+                Some(sys_paths.as_os_str()),
+            );
+            assert!(!from_sys_path.contains(&PathBuf::from("/lib")));
+            assert!(!from_sys_path.contains(&PathBuf::from("/usr/lib")));
+
+            let deduped = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                Some(brew.as_os_str()),
+                Some(brew_llvm.as_os_str()),
+                None,
+                None,
+                Some(brew_bin.as_os_str()),
+            );
+            assert_eq!(deduped, vec![brew_lib]);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -5101,5 +5671,244 @@ mod linker_tests {
             !symbols.contains("unused_host_wrapper"),
             "unused host archive member must not be extracted:\n{symbols}"
         );
+    }
+
+    #[test]
+    fn order_module_init_symbols_skips_owned_dynamic_and_sorts_topologically() {
+        let objects = vec![
+            // Module `aaa` reads `zzz_val` defined in module `zzz`, and has its
+            // own owner init + dynamic init (dynamic init must NOT be called
+            // directly as well).
+            vec![
+                ("__module_init_aaa".to_string(), false),
+                ("__module_init_aaa_dynamic".to_string(), false),
+                ("__module_init_dynamic".to_string(), false),
+                ("zzz_val".to_string(), true),
+            ],
+            // Module `zzz` defines `zzz_val` and has an optional declaration
+            // init which is NOT called by `__module_init_zzz`.
+            vec![
+                ("__module_init_zzz".to_string(), false),
+                ("__module_init_zzz_dynamic".to_string(), false),
+                ("__module_init_zzz_dynamic_optional_00000001".to_string(), false),
+                ("zzz_val".to_string(), false),
+            ],
+            // Standalone freestanding dynamic init with no owner init stays.
+            vec![("__module_init_standalone_dynamic".to_string(), false)],
+        ];
+        let ordered = NativeProjectBuilder::order_module_init_symbols(&objects);
+        assert_eq!(
+            ordered,
+            vec![
+                "__module_init_standalone_dynamic",
+                "__module_init_zzz",
+                "__module_init_zzz_dynamic_optional_00000001",
+                "__module_init_aaa",
+            ]
+        );
+    }
+
+    #[test]
+    fn order_module_init_symbols_handles_cycles_deterministically() {
+        let objects = vec![
+            vec![
+                ("__module_init_b".to_string(), false),
+                ("sym_b".to_string(), false),
+                ("sym_a".to_string(), true),
+            ],
+            vec![
+                ("__module_init_a".to_string(), false),
+                ("sym_a".to_string(), false),
+                ("sym_b".to_string(), true),
+            ],
+        ];
+        let ordered = NativeProjectBuilder::order_module_init_symbols(&objects);
+        assert_eq!(ordered, vec!["__module_init_a", "__module_init_b"]);
+    }
+
+    #[test]
+    fn order_module_init_symbols_preserves_dynamic_named_module_owner() {
+        let objects = vec![
+            // Module `doc_coverage_dynamic.spl` has an owner init ending in
+            // `_dynamic` and its own inner `_dynamic_dynamic` initializer.
+            vec![
+                ("__module_init_doc_coverage_dynamic".to_string(), false),
+                ("__module_init_doc_coverage_dynamic_dynamic".to_string(), false),
+                ("__module_init_dynamic".to_string(), false),
+            ],
+            // Standalone `foo_dynamic.spl` with only its owner init stays.
+            vec![("__module_init_foo_dynamic".to_string(), false)],
+        ];
+        let ordered = NativeProjectBuilder::order_module_init_symbols(&objects);
+        assert_eq!(
+            ordered,
+            vec!["__module_init_doc_coverage_dynamic", "__module_init_foo_dynamic"]
+        );
+    }
+
+    #[test]
+    fn msvc_lld_link_flags_explicit_threads_and_bounds() {
+        let (opt, threads) =
+            msvc_lld_link_memory_and_thread_flags(2, true, true, Some("4"), false, false, None, &[]);
+        assert_eq!(opt, Some("/OPT:REF,ICF"));
+        assert_eq!(threads.as_deref(), Some("/threads:4"));
+
+        // Explicit "0" opts out of thread capping (matches PR #21809 contract).
+        let (_, threads_zero) =
+            msvc_lld_link_memory_and_thread_flags(12, true, false, Some("0"), true, true, Some(8_388_608), &[]);
+        assert_eq!(threads_zero, None);
+        // Invalid values (>64, non-numeric) are ignored and fall back to defaults.
+        let (_, threads_high) =
+            msvc_lld_link_memory_and_thread_flags(4, true, false, Some("65"), false, false, None, &[]);
+        assert_eq!(threads_high, None);
+        let (_, threads_bad) =
+            msvc_lld_link_memory_and_thread_flags(12, true, false, Some("abc"), false, false, None, &[]);
+        assert_eq!(threads_bad.as_deref(), Some("/threads:2"));
+    }
+
+    #[test]
+    fn msvc_lld_link_flags_low_mem_and_defaults() {
+        // Low-memory single-worker or RSS cap <= 10 GiB defaults threads=1 and NOICF.
+        let (opt_low, threads_low) = msvc_lld_link_memory_and_thread_flags(
+            20,
+            true,
+            true,
+            None,
+            true,
+            true,
+            None,
+            &[],
+        );
+        assert_eq!(opt_low, Some("/OPT:REF,NOICF"));
+        assert_eq!(threads_low.as_deref(), Some("/threads:1"));
+
+        let (opt_cap, threads_cap) = msvc_lld_link_memory_and_thread_flags(
+            4,
+            true,
+            true,
+            None,
+            false,
+            false,
+            Some(10_485_760),
+            &[],
+        );
+        assert_eq!(opt_cap, Some("/OPT:REF,NOICF"));
+        assert_eq!(threads_cap.as_deref(), Some("/threads:1"));
+
+        // Above 10 GiB cap: large link defaults to 2 threads with ICF, tiny link omits /threads:.
+        let (opt_big, threads_big) = msvc_lld_link_memory_and_thread_flags(
+            9,
+            true,
+            true,
+            None,
+            false,
+            false,
+            Some(10_485_761),
+            &[],
+        );
+        assert_eq!(opt_big, Some("/OPT:REF,ICF"));
+        assert_eq!(threads_big.as_deref(), Some("/threads:2"));
+
+        let (opt_tiny, threads_tiny) = msvc_lld_link_memory_and_thread_flags(
+            8,
+            true,
+            true,
+            None,
+            false,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(opt_tiny, Some("/OPT:REF,ICF"));
+        assert_eq!(threads_tiny, None);
+
+        // Never emit /threads: when linker is not LLD (MSVC link.exe rejects /threads:).
+        let (opt_link_exe, threads_link_exe) = msvc_lld_link_memory_and_thread_flags(
+            20,
+            false,
+            true,
+            Some("4"),
+            false,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(opt_link_exe, Some("/OPT:REF,ICF"));
+        assert_eq!(threads_link_exe, None);
+    }
+
+    #[test]
+    fn msvc_lld_link_flags_preserve_explicit_overrides() {
+        let existing = vec![
+            "\"/opt:noref\"".to_string(),
+            "-THREADS:8".to_string(),
+        ];
+        let (opt, threads) = msvc_lld_link_memory_and_thread_flags(
+            20,
+            true,
+            true,
+            Some("2"),
+            true,
+            true,
+            Some(8_388_608),
+            &existing,
+        );
+        assert_eq!(opt, None);
+        assert_eq!(threads, None);
+    }
+
+    #[test]
+    fn msvc_lld_link_flags_low_mem_without_strip_emits_noicf() {
+        let (opt, threads) = msvc_lld_link_memory_and_thread_flags(
+            12,
+            true,
+            false,
+            None,
+            true,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(opt, Some("/OPT:REF,NOICF"));
+        assert_eq!(threads.as_deref(), Some("/threads:2"));
+
+        let (opt_normal, _) = msvc_lld_link_memory_and_thread_flags(
+            12,
+            true,
+            false,
+            None,
+            false,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(opt_normal, None);
+    }
+
+    #[test]
+    fn msvc_lld_link_default_clang_cl_detection_case_insensitive() {
+        assert!(is_clang_cl_driver(true, "C:\\LLVM\\bin\\CLANG-CL.EXE"));
+        assert!(is_clang_cl_driver(true, "C:/llvm/bin/clang-cl"));
+        assert!(!is_clang_cl_driver(true, "C:\\clang-cl-dir\\cl.exe"));
+        assert!(!is_clang_cl_driver(true, "C:\\VS\\bin\\cl.exe"));
+        assert!(!is_clang_cl_driver(false, "clang-cl"));
+
+        let is_lld_default = msvc_clang_cl_uses_lld(
+            is_clang_cl_driver(true, "CLANG-CL.EXE"),
+            None,
+            vec!["-fuse-ld=lld".to_string()],
+        );
+        assert!(is_lld_default);
+        let (_, threads) = msvc_lld_link_memory_and_thread_flags(
+            12,
+            is_lld_default,
+            false,
+            None,
+            false,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(threads.as_deref(), Some("/threads:2"));
     }
 }

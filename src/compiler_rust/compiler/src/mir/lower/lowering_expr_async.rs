@@ -58,6 +58,7 @@ impl<'a> MirLowerer<'a> {
         // body that writes a captured array works on a private copy of its
         // capture slot, never the closure's (or the parent's) buffer.
         let mut entry_copy_frees: Vec<(usize, VReg)> = Vec::new();
+        let mut entry_copied_array_captures: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let changed_captures = if self.snapshot_captured_arrays && !captures.is_empty() {
             super::capture_copy::body_unsafe_locals(body)
         } else {
@@ -74,6 +75,7 @@ impl<'a> MirLowerer<'a> {
                     None
                 };
                 if let Some(array_ty) = array_ty {
+                    entry_copied_array_captures.insert(local_idx);
                     self.with_func(|func, current_block| {
                         let addr = func.new_vreg();
                         let val = func.new_vreg();
@@ -124,6 +126,14 @@ impl<'a> MirLowerer<'a> {
         let lambda_depth = self.lambda_frames.len();
         self.capture_copy_frees
             .extend(entry_copy_frees.into_iter().map(|(local, owner)| (lambda_depth, local, owner)));
+        let saved_return_value_exprs = std::mem::take(&mut self.return_value_exprs);
+        let saved_uncopied_lambda_captures = self.uncopied_lambda_captures.clone();
+        let saved_uncopied_struct_params = self.uncopied_struct_params.clone();
+        Self::collect_explicit_return_leaves_in_expr(body, &mut self.return_value_exprs);
+        if body.ty != TypeId::VOID {
+            Self::collect_return_expr_leaves(body, &mut self.return_value_exprs);
+        }
+        let mut entry_copied_lambda_locals: std::collections::HashSet<usize> = std::collections::HashSet::new();
         if params.iter().any(|(_, ty)| *ty != TypeId::ANY) {
             let body_stmts = [crate::hir::HirStmt::Expr(body.clone())];
             let plain_frame = !super::returned_struct_free::has_defer(&body_stmts)
@@ -132,9 +142,13 @@ impl<'a> MirLowerer<'a> {
             let empty_exprs = std::collections::HashSet::new();
             for (&param_local, (_, param_ty)) in param_local_indices.iter().zip(params.iter()) {
                 if *param_ty == TypeId::ANY || self.struct_param_is_read_only_leaf(&body_stmts, param_local) {
+                    if self.copies_as_value_struct(*param_ty) {
+                        self.uncopied_struct_params.insert(param_local);
+                    }
                     continue;
                 }
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(param_local, *param_ty)? {
+                    entry_copied_lambda_locals.insert(param_local);
                     let can_free_on_exit = self.struct_releases
                         && plain_frame
                         && !super::array_move::local_escapes_except(&body_stmts, param_local, &empty_exempt);
@@ -179,6 +193,7 @@ impl<'a> MirLowerer<'a> {
                     continue;
                 }
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(capture_local, capture_ty)? {
+                    entry_copied_lambda_locals.insert(capture_local);
                     let can_free_on_exit = self.struct_releases
                         && plain_frame
                         && !super::array_move::local_escapes_except(&body_stmts, capture_local, &empty_exempt);
@@ -208,9 +223,28 @@ impl<'a> MirLowerer<'a> {
                 }
             }
         }
+        for &capture_local in captures.iter() {
+            if !entry_copied_lambda_locals.contains(&capture_local)
+                && !entry_copied_array_captures.contains(&capture_local)
+            {
+                if let Ok(capture_ty) = self.capture_local_ty(capture_local) {
+                    if self.copies_as_value_struct(capture_ty)
+                        || self.type_registry.is_some_and(|tr| {
+                            tr.get_array_element(capture_ty).is_some()
+                                || matches!(tr.get(capture_ty), Some(crate::hir::HirType::Dict { .. }))
+                        })
+                    {
+                        self.uncopied_lambda_captures.insert(capture_local);
+                    }
+                }
+            }
+        }
         let body_reg = self
             .lower_expr(body)
             .and_then(|reg| self.emit_deferred_blocks_from(defer_depth, None).map(|()| reg));
+        self.return_value_exprs = saved_return_value_exprs;
+        self.uncopied_lambda_captures = saved_uncopied_lambda_captures;
+        self.uncopied_struct_params = saved_uncopied_struct_params;
         let exit_free_res = if body_reg.is_ok() {
             self.emit_lambda_param_copy_frees(lambda_depth)
         } else {

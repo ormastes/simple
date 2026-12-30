@@ -78,21 +78,24 @@ fn main():
 
 $forms = [ordered]@{ placeholder = '_1 + 1'; explicit = '\v: v + 1'; named = 'named' }
 $expected = @{ 0 = 0; 128 = 8256 }
-$runtimeSources = @{}
+$fixtureSources = @{}
+
+function Write-CallbackSource([string] $File, [string] $Program) {
+    $bytes = [Text.Encoding]::ASCII.GetBytes($Program.Replace("`r`n", "`n") + "`n")
+    $fixtureSources[$File] = [Convert]::ToBase64String($bytes)
+    [IO.File]::WriteAllBytes("$run/src/$File", $bytes)
+}
+
 $cases = foreach ($parameter in 'typed', 'untyped') {
     foreach ($form in $forms.Keys) {
         $name = "${parameter}_$form"
         $code = $template.Replace('APPLY', "apply_$parameter").Replace('CALLBACK', $forms[$form])
         if ($SameSourceRuntimeCount) {
-            $program = "$code`n`n$runtimeMain"
-            $sourceBytes = [Text.Encoding]::ASCII.GetBytes($program.Replace("`r`n", "`n") + "`n")
-            $runtimeSources["$name.spl"] = [Convert]::ToBase64String($sourceBytes)
-            [IO.File]::WriteAllBytes("$run/src/$name.spl", $sourceBytes)
+            Write-CallbackSource "$name.spl" "$code`n`n$runtimeMain"
         } else {
             foreach ($calls in 0, 128) {
                 $main = $literalMain.Replace('START', [string](128 - $calls)).Replace('EXPECTED', [string]$expected[$calls])
-                $program = "$code`n`n$main"
-                [IO.File]::WriteAllText("$run/src/$name-$calls.spl", $program.Replace("`r`n", "`n") + "`n", [Text.Encoding]::ASCII)
+                Write-CallbackSource "$name-$calls.spl" "$code`n`n$main"
             }
         }
         $name
@@ -108,13 +111,18 @@ git -C $run -c user.name=Benchmark -c user.email=benchmark@example.invalid commi
 if ($LASTEXITCODE -ne 0) { throw 'Could not commit the measurement sources' }
 $source = git -C $run rev-parse 'HEAD^{tree}'
 if ($LASTEXITCODE -ne 0) { throw 'Could not identify the measurement sources' }
-if ($SameSourceRuntimeCount -and $source -cne '33734e708cfc7ccab9b9cd7e8fcfa6920fe198bb') {
-    throw 'The runtime-count fixture tree does not match the measurement schema'
+$expectedTree = if ($SameSourceRuntimeCount) {
+    '33734e708cfc7ccab9b9cd7e8fcfa6920fe198bb'
+} else {
+    '9b3736a0048870a096f33669c34d19844bbc3198'
+}
+if ($source -cne $expectedTree) {
+    throw 'The callback fixture tree does not match the measurement schema'
 }
 $digest = (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant()
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
 $results = "$run/results.sdn"
-$runtimeRows = [Collections.Generic.List[string]]::new()
+$rows = [Collections.Generic.List[string]]::new()
 $schema = if ($SameSourceRuntimeCount) { 'simple-compact-callback-measurement-v3' } else { 'simple-compact-callback-measurement-v2' }
 $pairFields = if ($SameSourceRuntimeCount) {
     ''
@@ -134,7 +142,6 @@ peak_scope: cli_process_lifetime
 peak_counter: K32GetProcessMemoryInfo.PeakWorkingSetSize$pairMetadata
 samples |case, iteration, calls, wall_ms, peak_working_set_bytes, status|
 "@
-if (!$SameSourceRuntimeCount) { $receiptHeader | Set-Content -LiteralPath $results -Encoding ascii }
 
 function Invoke-CallbackSample([string]$name, [int]$iteration, [int]$calls) {
     $log = "$run/$name-$calls.$iteration"
@@ -176,12 +183,7 @@ function Invoke-CallbackSample([string]$name, [int]$iteration, [int]$calls) {
             }
         }
         if ($iteration -gt 0) {
-            $row = "    $name, $iteration, $calls, $($watch.ElapsedMilliseconds), $peak, $status"
-            if ($SameSourceRuntimeCount) {
-                $runtimeRows.Add($row)
-            } else {
-                Add-Content -LiteralPath $results -Encoding ascii -Value $row
-            }
+            $rows.Add("    $name, $iteration, $calls, $($watch.ElapsedMilliseconds), $peak, $status")
         }
         return $status
     } finally {
@@ -202,29 +204,26 @@ for ($iteration = 0; $iteration -le $Samples; $iteration++) {
     }
 }
 
-if ($SameSourceRuntimeCount) {
-    if ($failed) { throw "Runtime-count warmup or sample failed. Logs are in $run" }
-    $files = @(Get-ChildItem -LiteralPath "$run/src" -Force)
-    if ($files.Count -ne $runtimeSources.Count) { throw 'The runtime-count fixture inventory changed' }
-    foreach ($file in $files) {
-        if (!$runtimeSources.ContainsKey($file.Name) -or $file.PSIsContainer -or
-            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'The runtime-count fixture inventory changed'
-        }
-        $actual = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName))
-        if ($actual -cne $runtimeSources[$file.Name]) { throw "Runtime-count fixture changed: $($file.Name)" }
+if ($failed) { throw "Callback warmup or sample failed. Logs are in $run" }
+$files = @(Get-ChildItem -LiteralPath "$run/src" -Force)
+if ($files.Count -ne $fixtureSources.Count) { throw 'The callback fixture inventory changed' }
+foreach ($file in $files) {
+    if (!$fixtureSources.ContainsKey($file.Name) -or $file.PSIsContainer -or
+        ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The callback fixture inventory changed'
     }
-    if ((Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant() -cne $digest) {
-        throw 'The runtime-count CLI changed during measurement'
-    }
-    # The final receipt appears atomically after every sample and integrity check passes.
-    $pendingReceipt = "$results.pending"
-    @(
-        $receiptHeader
-        $runtimeRows
-        'complete: true'
-    ) | Set-Content -LiteralPath $pendingReceipt -Encoding ascii
-    [IO.File]::Move($pendingReceipt, $results)
+    $actual = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName))
+    if ($actual -cne $fixtureSources[$file.Name]) { throw "Callback fixture changed: $($file.Name)" }
 }
+if ((Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant() -cne $digest) {
+    throw 'The callback CLI changed during measurement'
+}
+# Keep the historical v2 schema while publishing both formats only after a complete run.
+$pendingReceipt = "$results.pending"
+@(
+    $receiptHeader
+    $rows
+    if ($SameSourceRuntimeCount) { 'complete: true' }
+) | Set-Content -LiteralPath $pendingReceipt -Encoding ascii
+[IO.File]::Move($pendingReceipt, $results)
 Write-Output $results
-if ($failed) { exit 1 }

@@ -1,0 +1,112 @@
+"""
+## Purpose and audience
+Purpose: Pin that CSS `scale` and `transform: scale(...)` on static and
+`position: relative` in-flow boxes scale about `transform-origin` (default
+`50% 50%` centre) at paint time without changing layout size or pushing/pulling
+flow siblings, matching Chrome 159 at device scales 1x and 4x.
+Audience: declaration application (`simple_web_html_layout_renderer_decl_apply.spl`)
+and post-layout visual transform pass (`simple_web_html_layout_renderer_layout_engine.spl`).
+
+Traceability: bug `web_render_scale_origin_top_left_not_centre_2026-11-29`.
+Chrome 159 oracle (`--headless=new --hide-scrollbars --force-device-scale-factor=<k>`):
+1. In-flow block `margin-left:20px;margin-top:20px;width:40px;height:20px;scale:1.5`
+   (`#aa0000`) followed by sibling `margin-left:20px;width:40px;height:10px`
+   (`#0000aa`):
+   - `R` scales about centre `(40, 30)` to `10..70 x 15..45` (`10..69 15..44` at 1x,
+     `40..279 60..179` at 4x) and establishes a stacking context painted over
+     non-positioned in-flow siblings.
+   - `B` stays at unscaled flow `y = 40..50` (NOT pushed to `50..60`): rows `40..44`
+     are covered by `R`, so visible `B` is `20..59 45..49` at 1x (`80..239 180..199`
+     at 4x).
+2. In-flow shrink `scale:0.5` on `40x20` at `(20, 20)` followed by `40x10` sibling:
+   - `R` shrinks about centre `(40, 30)` to `30..50 x 25..35` (`30..49 25..34` at 1x).
+   - `B` stays at `20..60 x 40..50` (`20..59 40..49` at 1x), not pulled up to `y = 30`.
+3. Non-default `transform-origin:100% 100%` and combined `scale:2 0.5;rotate:90deg`
+   on in-flow blocks scale/rotate about their origin without moving siblings.
+4. Flex row (`display:flex`): first item `width:40px;height:20px;scale:1.5` at
+   `(20, 20)` paints `10..69 15..44`, while second flex item (`width:20px;height:20px`)
+   starts at `x = 60` (covered on `60..69`, visible `70..79 20..39`).
+"""
+# @tag: unit, browser_engine, device_scale, transform, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_decl_apply.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 240
+val CSS_H: i32 = 160
+
+val PAGE_GROW: text = r"""<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:#fff}</style></head><body><div style="margin-left:20px;margin-top:20px;width:40px;height:20px;scale:1.5;background:#aa0000"></div><div style="margin-left:20px;width:40px;height:10px;background:#0000aa"></div></body></html>"""
+
+val PAGE_SHRINK: text = r"""<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:#fff}</style></head><body><div style="margin-left:20px;margin-top:20px;width:40px;height:20px;scale:0.5;background:#aa0000"></div><div style="margin-left:20px;width:40px;height:10px;background:#0000aa"></div></body></html>"""
+
+val PAGE_ORIGIN_ROT: text = r"""<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:#fff}</style></head><body><div style="margin-left:40px;margin-top:30px;width:40px;height:20px;transform:scale(1.5);transform-origin:100% 100%;background:#aa0000"></div><div style="margin-left:40px;width:40px;height:10px;background:#0000aa"></div><div style="margin-left:140px;margin-top:10px;width:60px;height:20px;scale:2 0.5;rotate:90deg;background:#00aa00"></div></body></html>"""
+
+val PAGE_FLEX: text = r"""<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:#fff}</style></head><body><div style="display:flex;margin-left:20px;margin-top:20px"><div style="width:40px;height:20px;scale:1.5;background:#aa0000"></div><div style="width:20px;height:20px;background:#0000aa"></div></div></body></html>"""
+
+fn _color_tag(c: u32) -> text:
+    val v = c & 0xFFFFFFu32
+    if v == 0xAA0000u32: return "R"
+    if v == 0x00AA00u32: return "G"
+    if v == 0x0000AAu32: return "B"
+    "W"
+
+fn _ink_box(px: [u32], k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _color_tag(px[y * w + x]) == want:
+                if x < a: a = x
+                if x > b: b = x
+                if y < e: e = y
+                if y > f: f = y
+            x = x + 1
+        y = y + 1
+    if b < 0:
+        return "none"
+    "{a}..{b} {e}..{f}"
+
+describe "In-flow CSS scale and transform:scale grow about transform-origin without pushing siblings (Chrome 159)":
+    it "AC-1: static block scale:1.5 scales about centre without pushing sibling at 1x and 4x":
+        val px1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_GROW, CSS_W, CSS_H, 1, "cpu_simd")
+        val r1 = _ink_box(px1, 1, 0, 0, 120, 80, "R")
+        val b1 = _ink_box(px1, 1, 0, 0, 120, 80, "B")
+        expect("{r1} | {b1}").to_equal("10..69 15..44 | 20..59 45..49")
+
+        val px4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_GROW, CSS_W, CSS_H, 4, "cpu_simd")
+        val r4 = _ink_box(px4, 4, 0, 0, 120, 80, "R")
+        val b4 = _ink_box(px4, 4, 0, 0, 120, 80, "B")
+        expect("{r4} | {b4}").to_equal("40..279 60..179 | 80..239 180..199")
+
+    it "AC-2: static block scale:0.5 shrinks about centre without pulling sibling up":
+        val px1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_SHRINK, CSS_W, CSS_H, 1, "cpu_simd")
+        val r1 = _ink_box(px1, 1, 0, 0, 120, 80, "R")
+        val b1 = _ink_box(px1, 1, 0, 0, 120, 80, "B")
+        expect("{r1} | {b1}").to_equal("30..49 25..34 | 20..59 40..49")
+
+    it "AC-3: non-default transform-origin and scale+rotate on in-flow blocks match Chrome 159":
+        val px1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_ORIGIN_ROT, CSS_W, CSS_H, 1, "cpu_simd")
+        val r1 = _ink_box(px1, 1, 0, 0, 120, 90, "R")
+        val b1 = _ink_box(px1, 1, 0, 0, 120, 90, "B")
+        val g1 = _ink_box(px1, 1, 120, 0, 240, 160, "G")
+        expect("{r1} | {b1} | {g1}").to_equal("20..79 20..49 | 40..79 50..59 | 165..174 20..139")
+
+        val px4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_ORIGIN_ROT, CSS_W, CSS_H, 4, "cpu_simd")
+        val r4 = _ink_box(px4, 4, 0, 0, 120, 90, "R")
+        val b4 = _ink_box(px4, 4, 0, 0, 120, 90, "B")
+        val g4 = _ink_box(px4, 4, 120, 0, 240, 160, "G")
+        expect("{r4} | {b4} | {g4}").to_equal("80..319 80..199 | 160..319 200..239 | 660..699 80..559")
+
+    it "AC-4: flex row item scale:1.5 grows from centre without pushing horizontal sibling":
+        val px1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_FLEX, CSS_W, CSS_H, 1, "cpu_simd")
+        val r1 = _ink_box(px1, 1, 0, 0, 120, 80, "R")
+        val b1 = _ink_box(px1, 1, 0, 0, 120, 80, "B")
+        expect("{r1} | {b1}").to_equal("10..69 15..44 | 70..79 20..39")

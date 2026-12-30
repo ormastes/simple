@@ -1,0 +1,89 @@
+# Compiled lanes (`simple run` and native) of ssod_truncated_input_spec.spl:
+# native code reads zero past the end, cuts slices silently and wraps sums.
+# Also the comparison of address bytes, by which limits count a client.
+# Exit 0 when every shortened token and row and every wrapping time is refused.
+use std.common.crypto.ed25519.{ed25519_pubkey}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.types.{bytes_to_hex}
+use std.common.net.peer_address.{peer_is_loopback, peer_limit_key}
+use std.nogc_sync_mut.security.sso.device_flow_v1.{DeviceFlowStoreV1}
+use std.nogc_sync_mut.security.sso.dpop_v1.{DpopVerifierV1, create_dpop_proof}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{_restore_row, ssod_pack_fields_v1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, IssuerSessionTokensV1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodServerV1}
+
+fn _check(name: text, got: bool, wanted: bool) -> i64:
+    if got == wanted:
+        return 0
+    print "{name}: wrong answer"
+    1
+
+fn _tokens() -> i64:
+    var srv = match SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+            "sso.corp.local", ["https://caret.corp.local"]):
+        case Ok(made): made
+        case Err(_): return 1
+    srv.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: "http://127.0.0.1:1/cb", allowed_scopes: ["openid"], is_public_client: true))
+    srv.store.register_principal("alice")
+    val begun = match srv.store.create_issuer_session_v1("alice", "dev", "test", 1000000, 1000000,
+            \_session: Ok(IssuerSessionTokensV1(access_token: "", id_token: ""))):
+        case Ok(made): made
+        case Err(_): return 1
+    val token = match srv._mint_token_pair(begun.session, "cli", "n", "openid", 1000, "", ""):
+        case Ok(pair): pair.access_token
+        case Err(_): return 1
+    var wrong = 0
+    for size in 0..token.byte_len() + 1:
+        wrong = wrong + _check("token cut to {size}", srv.verify_access_session(token.slice(0, size), "cli", 1000).is_ok(), size == token.byte_len())
+    wrong
+
+fn _proofs() -> i64:
+    val proof = match create_dpop_proof([1u8; 32], "GET", "https://sso.corp.local/api", "one", 1000, "token"):
+        case Ok(made): made
+        case Err(_): return 1
+    var verifier = DpopVerifierV1.new(60)
+    val thumb = bytes_to_hex(sha256_bytes(ed25519_pubkey([1u8; 32])))
+    var wrong = 0
+    for cut in [90, 87, 86, 85, 43, 2, 1, 0]:
+        wrong = wrong + _check("proof cut by {cut}", verifier.accept_v1(proof.slice(0, proof.byte_len() - cut), "GET",
+            "https://sso.corp.local/api", "token", thumb, 1000).is_ok(), cut == 0)
+    wrong + _check("proof again", verifier.accept_v1(proof, "GET", "https://sso.corp.local/api", "token", thumb, 1000).is_ok(), false)
+
+fn _rows() -> i64:
+    var store = AuthorityStoreV1.new("corp.local")
+    val family = ssod_pack_fields_v1(["a", "cli", "alice", "sess", "digest", ssod_pack_fields_v1(["old", "older"]), "false", "2", "openid"])
+    val session = ssod_pack_fields_v1(["a", "corp.local", "alice", "dev", "1", "1", "99", "false", "pwd"])
+    var wrong = 0
+    for size in 0..family.byte_len() + 1:
+        wrong = wrong + _check("family cut to {size}", _restore_row(store, "family/a", family.slice(0, size)).is_ok(), size == family.byte_len())
+    for size in 0..session.byte_len() + 1:
+        wrong = wrong + _check("session cut to {size}", _restore_row(store, "session/a", session.slice(0, size)).is_ok(), size == session.byte_len())
+    for row in ["", "7", "n1", "n1:", "n2:7", "n999999999:7", "n9223372036854775807:7"]:
+        wrong = wrong + _check("list {row}", _restore_row(store, "revoked-serials", row).is_ok(), false)
+    wrong
+
+fn _times() -> i64:
+    val last: i64 = 9223372036854775807
+    var store = AuthorityStoreV1.new("corp.local")
+    store.register_principal("alice")
+    var flow = DeviceFlowStoreV1.new()
+    var wrong = _check("session at the end", store.create_session("alice", "dev", "test", last - 5, 10).is_ok(), false)
+    wrong = wrong + _check("endless session", store.create_session("alice", "dev", "test", 1000, last).is_ok(), false)
+    wrong = wrong + _check("last session", store.create_session("alice", "dev", "test", last - 10, 10).is_ok(), true)
+    wrong + _check("endless device request", flow.begin_device_authorization("cli", "openid", "https://sso.corp.local", 1000, last, "192.0.2.1").is_ok(), false)
+
+# Two lists of bytes are equal by their content, or every IPv4 client behind an
+# IPv6 socket would count as one.
+fn _peers() -> i64:
+    var wrong = 0
+    for address in ["127.0.0.1:80", "[::1]:80", "[::ffff:127.0.0.1]:80"]:
+        wrong = wrong + _check("loopback {address}", peer_is_loopback(address), true)
+    for address in ["[::2]:80", "[::ffff:192.0.2.1]:80", "192.0.2.1:80"]:
+        wrong = wrong + _check("loopback {address}", peer_is_loopback(address), false)
+    wrong = wrong + _check("IPv4 behind IPv6", peer_limit_key("[::ffff:192.0.2.1]:80") == "192.0.2.1", true)
+    wrong + _check("two of them", peer_limit_key("[::ffff:192.0.2.2]:80") == "192.0.2.1", false)
+
+fn main() -> i64:
+    val wrong = _tokens() + _proofs() + _rows() + _times() + _peers()
+    print "truncated input: {wrong} wrong"
+    if wrong > 0: 1 else: 0

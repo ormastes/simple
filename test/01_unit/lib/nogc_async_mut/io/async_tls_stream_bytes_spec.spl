@@ -1,0 +1,125 @@
+"""An AsyncTlsStream loses no byte: what is not text is read as bytes or refused,
+and a write counts only what the socket has taken.
+
+A read used to answer "" for a record that is not UTF-8, and a write turned the
+encrypted record into text, which is empty, and still answered the full length.
+
+Row: async_tls_stream_loses_bytes_that_are_not_text_2026-12-25."""
+
+use std.spec
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tls.{AsyncTlsStream}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_record, tls12_gcm_seal_record}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_async_mut.io.tls_io.{read_tls_record}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val CLIENT_KEY = "client-key-16-by"
+val SERVER_KEY = "server-key-16-by"
+val CLIENT_SALT = "csal"
+val SERVER_SALT = "ssal"
+val PNG: [u8] = [137, 80, 78, 71, 0, 255]
+val KOREAN: [u8] = [237, 149, 156, 234, 184, 128]
+
+fn sealed(plain: [u8], sequence: i64) -> [u8]:
+    tls12_gcm_seal_record(plain, CLIENT_KEY, CLIENT_SALT, sequence)
+
+fn with_stream(check: fn(AsyncTlsStream, TcpStream)):
+    """Runs `check` with a stream whose handshake is done, and its peer."""
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+    val accepted = listener.accept().unwrap()
+    val _limited = peer.set_read_timeout(2000)
+    check(AsyncTlsStream(fd: accepted.fd, driver: IoDriver.new(), peer_addr: "", is_closed: false,
+        session_keys: TlsSessionKeys(client_write_key: CLIENT_KEY, server_write_key: SERVER_KEY, client_write_iv: CLIENT_SALT,
+            server_write_iv: SERVER_SALT, client_write_mac_key: "", server_write_mac_key: ""),
+        cipher_suite: 156, client_seq: 1, server_seq: 1), peer)
+    peer.close()
+    listener.close()
+
+fn text_read(stream: AsyncTlsStream) -> text:
+    match stream.read(100):
+        Ok(value): "text '{value}'"
+        Err(error): "refused"
+
+fn bytes_read(stream: AsyncTlsStream) -> text:
+    match stream.read_bytes(100):
+        Ok(value): "bytes {value}"
+        Err(error): "refused"
+
+fn arrived(peer: TcpStream, sequence: i64) -> [u8]:
+    """The plaintext of the next record the peer gets."""
+    val header = peer.read_exact(5).unwrap()
+    var record = header
+    for byte in peer.read_exact(header[3].to_i64() * 256 + header[4].to_i64()).unwrap():
+        record.push(byte)
+    tls12_gcm_open_record(record, SERVER_KEY, SERVER_SALT, sequence).unwrap()
+
+describe "reading from an AsyncTlsStream":
+    it "gives text":
+        with_stream(\stream, peer:
+            val _sent = peer.write_all(sealed(KOREAN, 1))
+            expect(text_read(stream)).to_equal("text '한글'")
+        )
+
+    it "refuses bytes that are not text, and still has them":
+        with_stream(\stream, peer:
+            val _first = peer.write_all(sealed(PNG, 1))
+            val _second = peer.write_all(sealed("next".bytes(), 2))
+            expect(text_read(stream)).to_equal("refused")
+            expect(bytes_read(stream)).to_equal("bytes {PNG}")
+            expect(text_read(stream)).to_equal("text 'next'")
+        )
+
+    it "skips an authentic empty record, and refuses a changed one for good":
+        with_stream(\stream, peer:
+            val _empty = peer.write_all(sealed([], 1))
+            val _data = peer.write_all(sealed(PNG, 2))
+            expect(bytes_read(stream)).to_equal("bytes {PNG}")
+            var forged = sealed(PNG, 3)
+            forged[13] = (255 - forged[13].to_i64()).to_u8()
+            val _forged = peer.write_all(forged)
+            val _good = peer.write_all(sealed(PNG, 4))
+            expect(bytes_read(stream)).to_equal("refused")
+            expect(bytes_read(stream)).to_equal("refused")
+            expect(stream.is_closed).to_equal(true)
+        )
+
+    it "keeps the part of a record that came before a timeout":
+        with_stream(\stream, peer:
+            val record = sealed(PNG, 1)
+            val _part = peer.write_all(record.slice(0, 9))
+            expect(bytes_read(stream)).to_equal("refused")
+            val _rest = peer.write_all(record.slice(9, record.len()))
+            expect(bytes_read(stream)).to_equal("bytes {PNG}")
+        )
+
+    it "reads a handshake record that is not text":
+        with_stream(\stream, peer:
+            val _sent = peer.write_all([22, 3, 3, 0, 6] + PNG)
+            expect((read_tls_record(stream.driver, stream.fd) ?? "").to_bytes().len()).to_equal(11)
+        )
+
+describe "writing to an AsyncTlsStream":
+    it "sends the record and counts its bytes":
+        with_stream(\stream, peer:
+            expect(stream.write("한글").unwrap()).to_equal(6)
+            expect(arrived(peer, 1)).to_equal(KOREAN)
+            expect(stream.write_bytes(PNG).unwrap()).to_equal(6)
+            expect(arrived(peer, 2)).to_equal(PNG)
+        )
+
+    it "cuts long data into records by bytes":
+        with_stream(\stream, peer:
+            expect(stream.write_records(KOREAN, 4).unwrap()).to_equal(6)
+            expect(arrived(peer, 1)).to_equal(KOREAN.slice(0, 4))
+            expect(arrived(peer, 2)).to_equal(KOREAN.slice(4, 6))
+        )
+
+    it "says so when the peer takes nothing":
+        with_stream(\stream, peer:
+            stream.driver.cancel_fd(stream.fd)
+            stream.fd = -1
+            expect(stream.write("lost").is_err()).to_equal(true)
+            expect(stream.is_closed).to_equal(true)
+        )

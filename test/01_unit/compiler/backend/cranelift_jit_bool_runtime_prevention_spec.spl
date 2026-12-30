@@ -1,0 +1,108 @@
+# Prevention for cranelift_jit_bool_runtime_calls_refused_2026-12-24.
+# @req REQ-SSPEC-COMPILER
+# Directly lowers and executes Cranelift JIT functions calling bool-returning
+# runtime functions (rt_is_none, rt_is_some, rt_is_present, rt_is_none_variant,
+# rt_dict_contains, rt_contains, rt_enum_check_variant, rt_value_is_nil) and
+# verifies exact widened i64 results (0 or 1).
+use std.spec.*
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use compiler.backend.static_jit_lane.{k1_jit_lane_run_modules_v1}
+use compiler.common.driver_core_types.{CompileResult}
+use compiler.mir.mir_instructions.*
+
+fn _make_bool_rt_module(fn_name: text, arg_vals: [i64], ret_mir_ty: MirType) -> MirModule:
+    var locals: [MirLocal] = [
+        MirLocal(id: LocalId(id: 0), name: None, type_: MirType.i64(), kind: LocalKind.Return),
+        MirLocal(id: LocalId(id: 1), name: Some("res"), type_: ret_mir_ty, kind: LocalKind.Temp)
+    ]
+    var params: [MirType] = []
+    var call_args: [MirOperand] = []
+    var insts: [MirInst] = []
+    var next_id = 2
+    for v in arg_vals:
+        locals = locals.push(MirLocal(id: LocalId(id: next_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp))
+        params = params.push(MirType.i64())
+        insts = insts.push(MirInst(
+            kind: MirInstKind.Const(LocalId(id: next_id), MirConstValue.Int(v), MirType.i64()),
+            span: None
+        ))
+        call_args = call_args.push(MirOperand(kind: MirOperandKind.Copy(LocalId(id: next_id)), call_origin: MirCallOrigin.Source))
+        next_id = next_id + 1
+    val callee = MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(fn_name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: ret_mir_ty, is_variadic: false)))
+        ),
+        call_origin: MirCallOrigin.Runtime
+    )
+    insts = insts.push(MirInst(
+        kind: MirInstKind.Call(Some(LocalId(id: 1)), callee, call_args),
+        span: None
+    ))
+    insts = insts.push(MirInst(
+        kind: MirInstKind.Copy(LocalId(id: 0), LocalId(id: 1)),
+        span: None
+    ))
+    val block = MirBlock(
+        id: BlockId.entry(),
+        label: Some("entry"),
+        instructions: insts,
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)), call_origin: MirCallOrigin.Source)))
+    )
+    val main_fn = MirFunction(
+        symbol: SymbolId(id: 0),
+        name: "main",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: [block],
+        entry_block: BlockId.entry(),
+        span: nil,
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    var funcs: Dict<SymbolId, MirFunction> = {}
+    funcs[SymbolId(id: 0)] = main_fn
+    MirModule(
+        name: "app.main",
+        functions: funcs,
+        statics: {},
+        constants: {},
+        types: {}
+    )
+
+fn _jit_verdict(m: MirModule) -> text:
+    match k1_jit_lane_run_modules_v1([m]):
+        case Success(v): "success:{v ?? "<nil>"}"
+        case CodegenError(msg): "codegen-error:{msg}"
+        case RuntimeError(msg): "runtime-error:{msg}"
+        case _: "other"
+
+describe "cranelift_jit_bool_runtime_calls_refused_2026-12-24 prevention":
+    it "binds and widens rt_is_none, rt_is_some, rt_is_present, and rt_is_none_variant on Cranelift JIT":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        # RT_NIL = 3
+        expect(_jit_verdict(_make_bool_rt_module("rt_is_none", [3], MirType.bool()))).to_equal("success:1")
+        expect(_jit_verdict(_make_bool_rt_module("rt_is_some", [3], MirType.bool()))).to_equal("success:0")
+        expect(_jit_verdict(_make_bool_rt_module("rt_is_present", [3], MirType.bool()))).to_equal("success:0")
+        expect(_jit_verdict(_make_bool_rt_module("rt_is_none_variant", [3], MirType.bool()))).to_equal("success:1")
+        # Tagged int 42 = (42 << 3) | 0 = 336
+        expect(_jit_verdict(_make_bool_rt_module("rt_is_none", [336], MirType.bool()))).to_equal("success:0")
+        expect(_jit_verdict(_make_bool_rt_module("rt_is_some", [336], MirType.bool()))).to_equal("success:1")
+        expect(_jit_verdict(_make_bool_rt_module("rt_is_present", [336], MirType.bool()))).to_equal("success:1")
+        expect(_jit_verdict(_make_bool_rt_module("rt_is_none_variant", [336], MirType.bool()))).to_equal("success:0")
+
+    it "binds and widens 2-arg and 3-arg bool runtime helpers even when MIR types return as i64":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        # rt_dict_contains / rt_contains / rt_enum_check_variant return i8 in RuntimeFuncSpec
+        expect(_jit_verdict(_make_bool_rt_module("rt_dict_contains", [3, 3], MirType.i64()))).to_equal("success:0")
+        expect(_jit_verdict(_make_bool_rt_module("rt_contains", [3, 3], MirType.i64()))).to_equal("success:0")
+        expect(_jit_verdict(_make_bool_rt_module("rt_enum_check_variant", [336, 1, 0], MirType.i64()))).to_equal("success:0")

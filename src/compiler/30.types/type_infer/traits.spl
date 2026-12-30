@@ -33,8 +33,12 @@ fn hm_bound_symbol(context: FunctionBoundContext, id: SymbolId, kind: SymbolKind
     if not correct_kind:
         return Err(TypeInferError.Other("function bound does not name a {label} symbol", span))
     if val declared_owner = symbol.defining_module:
-        if declared_owner != "" and hir_symbol_owner_module(declared_owner) != context.module_name:
-            return Err(TypeInferError.Other("function bound {label} owner mismatch", span))
+        if declared_owner != "":
+            val canonical_declared = hir_symbol_owner_module(declared_owner)
+            val matches_name = canonical_declared == context.module_name
+            val matches_path = context.module_path_owner != "" and canonical_declared == context.module_path_owner
+            if not matches_name and not matches_path:
+                return Err(TypeInferError.Other("function bound {label} owner mismatch", span))
     Ok(symbol)
 
 fn hm_bound_symbols(context: FunctionBoundContext, bound: HirTraitBound, span: Span) -> Result<(HirSymbol, HirSymbol), TypeInferError>:
@@ -105,7 +109,9 @@ impl HmInferContext:
         Called before inference so direct calls retain declaration authority.
         A context cannot merge unrelated module-local SymbolId spaces.
         """
-        val owner = hir_symbol_owner_module(module.name)
+        val name_owner = hir_symbol_owner_module(module.name)
+        val path_owner = if module.path != "": hir_symbol_owner_module(module.path) else: ""
+        val owner = if name_owner != "": name_owner else: path_owner
         if owner == "":
             self.error(TypeInferError.Other("function bounds require a module owner", Span.empty()))
             return
@@ -138,7 +144,8 @@ impl HmInferContext:
         val context = FunctionBoundContext(
             module_name: owner, symbols: module.symbols.module_snapshot(),
             parameters: parameters, signatures: signatures,
-            local_structs: module.structs, local_classes: module.classes)
+            local_structs: module.structs, local_classes: module.classes,
+            module_path_owner: path_owner)
         # Validate before publishing metadata usable by symbolic assumptions.
         match hm_validate_function_bound_metadata(context, module):
             case Err(error):

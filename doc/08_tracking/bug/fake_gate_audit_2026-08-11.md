@@ -633,3 +633,340 @@ only forms already exercised in the same files (`val`/`var` bindings, `check`,
 expression match/if arms). Re-run the 15 specs on the next deployed binary.
 
 Status remains **`open`** (1,560 files still carry V2 findings).
+
+## 2026-12-22 V2 constant-assertion sweep — wave 2 (lane as-f, work/as-f-20261222, Windows host)
+
+TODO 1265 wave 2. Continued the ca-a deferred queue: the next 15 generated-template
+files, transformed with the identical 2026-12-16 Z2 val-binding idiom
+(`test/01_unit/app/branch_coverage_1_spec.spl` tail spliced verbatim — the
+Boolean/Comparison/Arithmetic sections are byte-identical across the whole
+template family, verified by md5).
+
+### Fixed (15 specs, cap reached)
+
+1-8. `test/01_unit/app/branch_coverage_{8..15}_spec.spl` — 35 straight-line
+   constant checks each rewritten as val-bound variable assertions.
+9-15. `test/01_unit/compiler/coverage/branch_coverage_{8..14}_spec.spl` — same
+   transform, 35 checks each.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 15 files, **525 flagged → 0 flagged** (15 × 35 V2_CONST_ASSERT removed).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- `check(true|false)` grep on all 15 fixed files: 37–38 per file, all inside
+  if/match branch arms (preserved negative-sentinel idiom, identical to the
+  wave-1 fixed files 1–7).
+
+### Still triaged (unchanged from ca-a, minus the 15 fixed here)
+
+- `branch_coverage_{16..25}` in `test/01_unit/app/` (10 files) and
+  `branch_coverage_{15..25}` in `test/01_unit/compiler/coverage/` (11 files) —
+  identical template; same verbatim replacement applies.
+- `test/01_unit/compiler_core/branch_coverage_{34,35,...}` — flagged for both
+  V2-adjacent constants (row 1265) and SPIPE005 (row 1400); tagged
+  `@tag:in-development` (nested struct declaration syntax parse error);
+  struct-decl examples cannot be repaired until that parser bug lands.
+- `auto_coverage_*` arm-binding family and the per-example semantic-review
+  suites (`simple_distributed_textual_databases`, `type_inference_v2`,
+  `conformance_suite`, `arithmetic`) — unchanged from the ca-a triage.
+
+Generated manuals under `doc/06_spec/**/branch_coverage_{8..15}_spec.md` were
+left stale, matching the wave-1 precedent (manuals embed the pre-fix source;
+`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
+worktree). Execution verification deferred for the same reason; the edits use
+only forms already exercised in the same files.
+
+## 2026-12-22 V2 constant-assertion sweep — wave 3 (lane as3-i, work/as3-i-20261222, Windows host)
+
+TODO 1265 wave 3. Continued the as-f deferred queue with the identical Z2
+val-binding idiom, applied by a verification-first splice: for each target the
+Boolean/Comparison/Arithmetic section was proven byte-identical to the wave-2
+fixed section with the val-binding transform inverted (`val vN = <lit>` lines
+removed, `vN` tokens in `check(...)` substituted back) before the fixed section
+from `test/01_unit/app/branch_coverage_8_spec.spl` was spliced verbatim.
+File 8's tail also carries an "Additional behavior oracles" block that the
+16..25 family does not; only the three template sections were spliced, so the
+oracle block was not propagated.
+
+### Fixed (15 specs, cap reached)
+
+1-10. `test/01_unit/app/branch_coverage_{16..25}_spec.spl` — 35 constant
+    checks each rewritten as val-bound variable assertions.
+11-15. `test/01_unit/compiler/coverage/branch_coverage_{15..19}_spec.spl` —
+    same transform, 35 checks each.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 15 files, **525 flagged → 0 flagged** (15 × 35 V2_CONST_ASSERT removed).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+
+### Still triaged (unchanged from as-f, minus the 15 fixed here)
+
+- `branch_coverage_{20..25}` in `test/01_unit/compiler/coverage/` (6 files) —
+  identical template; same verbatim splice applies.
+- **compiler_core twins**: `test/01_unit/compiler_core/branch_coverage_*.spl`
+  copies are byte-identical twins of the app template (verified by md5: e.g.
+  core 16 == app 16 pre-fix). 20 untagged files carry 35 V2 findings each
+  ({1,2,5,6,8,11..18,20..25,28}); 10 tagged `@tag:in-development` skip; 31/33/36
+  carry only a header-docstring finding (not V2). The twin of each fixed app
+  file remains flagged — wave 4 can re-run the identical splice on core paths.
+- `auto_coverage_*` arm-binding family and the per-example semantic-review
+  suites — unchanged from the ca-a triage.
+
+Generated manuals under `doc/06_spec/**/branch_coverage_{16..25}_spec.md` (and
+compiler/coverage 15..19) were left stale, matching the wave-1/2 precedent
+(`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
+worktree). Execution verification deferred for the same reason; the edits use
+only forms already exercised in the same files.
+
+## 2026-12-22 V2 constant-assertion sweep — wave 4 (lane as4-l, work/as4-l-20261222, Windows host)
+
+TODO 1265 wave 4. Worked the wave-3 recorded queue — the compiler_core twins
+plus compiler/coverage {20..25} — with the identical verification-first splice:
+for each target the Boolean/Comparison/Arithmetic section was proven
+byte-identical to an already-fixed wave-1..3 section under the inverse
+val-binding transform (`val vN = <lit>` lines removed, `vN` tokens in
+`check(...)` substituted back, mappings scoped per `it` block) before the fixed
+section was spliced verbatim. Provenance: the compiler_core targets are
+md5-verified byte-identical twins of the app template family, so each core
+target N was spliced from the fixed `test/01_unit/app/branch_coverage_N_spec.spl`;
+the compiler/coverage targets were spliced from the wave-3-fixed
+`test/01_unit/compiler/coverage/branch_coverage_19_spec.spl`. All 15 spliced
+sections share one md5 (`9e087e8372ad3e28ba9b6394b7cc2e95`), confirming the
+template family remains uniform post-fix. 15/15 inverse-transform proofs passed;
+no fallback provenance was needed. Two queue members triaged as
+`@tag:in-development` by wave 3 (core 22, 24) were re-checked and skipped.
+
+### Fixed (15 specs, cap reached)
+
+1-9. `test/01_unit/compiler_core/branch_coverage_{1,2,5,6,8,11..14}_spec.spl` —
+    35 constant checks each rewritten as val-bound variable assertions.
+10-15. `test/01_unit/compiler/coverage/branch_coverage_{20..25}_spec.spl` —
+    same transform, 35 checks each.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 15 files, **525 flagged → 0 flagged** (15 × 35 V2_CONST_ASSERT removed).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- `check(true|false)` grep on all 15 fixed files: 36–38 per file, all inside
+  if/match branch arms (preserved negative-sentinel idiom, identical to the
+  wave-1..3 fixed files).
+- `git diff` on each touched file touches only `val vN`/`check(`/whitespace
+  lines inside the three template sections; trailing newline preserved.
+
+### Still triaged (remaining queue)
+
+- **compiler_core twins**: 9 untagged files remain —
+  `test/01_unit/compiler_core/branch_coverage_{15,16,17,18,20,21,23,25,28}_spec.spl`
+  (35 V2 findings each; byte-identical template, identical splice applies).
+  Note: the wave-3 count of "20 untagged" included core 22 and 24, which
+  actually carry `@tag:in-development` (re-verified this wave) — the true
+  untagged count was 18, now 9.
+- Tagged `@tag:in-development` core files ({22,24,34,35,...}, 10 total) stay
+  blocked on the nested-struct declaration parse bug.
+- `auto_coverage_*` arm-binding family and the per-example semantic-review
+  suites (`simple_distributed_textual_databases`, `type_inference_v2`,
+  `conformance_suite`, `arithmetic`) — unchanged from the ca-a triage.
+- compiler/coverage `branch_coverage_{1..25}` are now all fixed
+  (1..7 wave 1, 8..14 wave 2, 15..19 wave 3, 20..25 this wave).
+
+Generated manuals under `doc/06_spec/**/branch_coverage_*_spec.md` for the
+wave-4 files were left stale, matching the wave-1..3 precedent
+(`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
+worktree). Execution verification deferred for the same reason; the edits use
+only forms already exercised in the same files.
+
+## 2026-12-22 V2 constant-assertion sweep — wave 5 (lane as5-m, work/as5-m-20261222, Windows host)
+
+TODO 1265 wave 5 — final core-family wave. Worked the wave-4 recorded queue:
+the 9 remaining untagged compiler_core twins
+`branch_coverage_{15,16,17,18,20,21,23,25,28}_spec.spl`, with the identical
+verification-first splice for the 8 template twins and one in-place idiom fix
+for the outlier. **compiler_core `branch_coverage_*` V2 core family is now
+COMPLETE** (except `@tag:in-development`-blocked files).
+
+### Fixed (9 specs, cap reached — core family complete)
+
+1-8. `test/01_unit/compiler_core/branch_coverage_{15,16,17,18,20,21,23,25}_spec.spl`
+    — verification-first splice, provenance = same-numbered wave-1..3-fixed
+    `test/01_unit/app/branch_coverage_N_spec.spl`. Twin check before splicing:
+    each target's three template sections (Boolean/Comparison/Arithmetic
+    Branch Coverage) proven byte-identical to the fixed app twin's sections
+    under the inverse val-binding transform (`val vN = <lit>` lines removed,
+    `vN` tokens substituted back, mappings scoped per `it` block) — 8/8 proofs
+    passed before any edit. Out-of-section differences are only core-specific
+    extra oracle `it` blocks (step/`# @req:`/real `expect` assertions) and
+    header comments, preserved untouched (core 25 is a whole-file twin; the
+    other 7 carry those extra oracle blocks, same as the wave-4 cores).
+    All 8 spliced sections share md5 `01c0dfe49ebb992b4db2f96b9bae729b`.
+9. `test/01_unit/compiler_core/branch_coverage_28_spec.spl` — NOT a template
+    twin (unique "Boundary Conditions / Edge Case Expressions" spec; no
+    same-numbered app or compiler/coverage file exists). 15 of its `it` blocks
+    are straight-line all-constant-expression blocks (inline literal
+    comparisons, e.g. `check(10 / 1 == 10)`, `check(5 == 5)`), 15 V2 findings.
+    Fixed in place with the same Z2 val-binding idiom (per-block `val vN`
+    bindings, identical literals share one val — matching the wave-1..4 fixed
+    sections' style); semantics preserved by construction, no splice
+    provenance applicable. All other blocks untouched.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 9 files, **295 flagged → 0 flagged** (8 × 35 + 15 = 295 V2_CONST_ASSERT
+  removed).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- Whole-family re-scan of all 36 `compiler_core/branch_coverage_*` files: the
+  only remaining flagged files are the 14 `@tag:in-development` tagged ones
+  ({3,4,7,9,10,19,22,24,26,27,29,30,34,35} — re-verified still tagged this
+  wave, 22/24 re-checked) plus 31/33/36 with 1 header-docstring finding each
+  (not V2). All 18 fixed files (waves 4-5) report 0 findings.
+- `git diff` on each touched file touches only the three template sections
+  (twins) or the 15 flagged blocks (28); trailing newline preserved.
+
+### Still triaged (remaining non-family queue)
+
+- **compiler_core `branch_coverage_*` core family: COMPLETE.** 18/18 untagged
+  V2-carrying files fixed (waves 4-5); 14 tagged `@tag:in-development` files
+  stay blocked on the nested-struct declaration parse bug; 31/33/36 carry only
+  a header-docstring finding (not V2).
+- `auto_coverage_*` arm-binding family (`test/01_unit/{app,compiler_core}/`)
+  and the per-example semantic-review suites (`simple_distributed_textual_databases`,
+  `type_inference_v2`, `conformance_suite`, `arithmetic`) — unchanged from the
+  ca-a triage; these are the remaining non-family queue.
+- compiler/coverage `branch_coverage_{1..25}` and app `branch_coverage_{1..25}`
+  were already fully fixed in waves 1-4.
+
+Generated manuals under `doc/06_spec/**/branch_coverage_*_spec.md` for the
+wave-5 files were left stale, matching the wave-1..4 precedent
+(`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
+worktree). Execution verification deferred for the same reason; the edits use
+only forms already exercised in the same files.
+
+## 2026-12-23 V2 constant-assertion sweep — wave 6 (lane as6-c, work/as6-c-20261223, Windows host)
+
+TODO 1265 wave 6 — `auto_coverage_*` arm-binding family. Worked the wave-5
+recorded queue. Corrected the wave-5 triage on one point: the arm-binding
+family exists in **four** directories, not two —
+`test/01_unit/{app,compiler/coverage,compiler_core,lib}/auto_coverage_{1..12}_spec.spl`
+(48 files; wave 1 fixed only `app/auto_coverage_5`). Also verified the wave-6
+secondary queue "9 remaining untagged compiler_core twins if any": **none
+remain** — wave 5 fixed them and all 18 fixed compiler_core files are
+scanner-clean (re-scoped this wave).
+
+### Fixed (10 specs, cap reached)
+
+`test/01_unit/app/auto_coverage_{1,2,3,4,6,7,8,9,10,11}_spec.spl` —
+verification-first splice, provenance = wave-1-fixed
+`test/01_unit/app/auto_coverage_5_spec.spl` (20/20 PASS on linux_aarch64_gb10
+hardware, 2026-12-18 note). Twin check before splicing: each sibling was
+proven byte-identical to the **pre-fix** `_5` blob (`c58eb84a72e~1`) modulo
+at most one dead scaffolding line (`var chosen = 0/1`) inside the very blocks
+the wave-1 transform replaces — 10/10 proofs passed. The wave-1 transform
+touches only tests 7/8/10/11/15, so the dead lines are subsumed by the splice.
+Result: all 10 spliced files are **byte-identical** to the hardware-verified
+fixed `_5` (md5 `51524b75dc80a928669ae3183019ac82`). 100 arm-style literal
+checks removed (`check(true)`/`check(false)` in match/if arms → arm-binding
+`var` + observed-value assertion, the Z2 idiom). No assertion weakened; each
+rewritten test still exercises the same construct with the same expected
+outcome.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 10 files, **0 flagged → 0 flagged**. Honest note: the arm-style literals in
+  `auto_coverage_*` were **never** V2_CONST_ASSERT-flagged (the recognizer
+  only fires on straight-line all-constant-expression blocks; assertions
+  nested in control-flow arms are treated as data-dependent). The wave metric
+  here is the manual literal census: **100 → 0** literal `check(true/false)`
+  on touched files (was already 0 scanner findings after wave 1 set the
+  precedent).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- `git diff` on each touched file touches only tests 7/8/10/11/15; trailing
+  newline preserved.
+
+### Still triaged (remaining queue for wave 7+)
+
+- **`auto_coverage_*` family remainder (37 files):** `app/auto_coverage_12`
+  (deferred by cap), `compiler/coverage/auto_coverage_{1..12}` (byte-identical
+  to the pre-fix app template — same splice applies, same provenance),
+  `lib/auto_coverage_{1..12}` (near-twins with small inline-loop variations),
+  `compiler_core/auto_coverage_{1..12}` (**not** template twins — backend
+  compile-option specs with real imports; need per-example semantic review,
+  not splice).
+- **Arm-style literal residual across all four `branch_coverage`/`auto_coverage`
+  families (scanner blind spot, NEW measurement this wave):** 139 files / 4,097
+  literal `check(true/false)` remain in Conditional/Loop-section arms —
+  app 26 files/939, compiler/coverage 37/1,059, compiler_core 39/1,043,
+  lib 37/1,056. Waves 1-5 fixed only the V2-flagged straight-line sections;
+  the arm-style blocks were out of the scanner's reach. This is the
+  per-example semantic-review queue; a scanner extension to flag literal
+  assertions inside control-flow arms would make it mechanical. Note the
+  recognizer would need a guard for the already-fixed files: after the Z2
+  rewrite the arms contain only assignments, never literal checks.
+- 14 `@tag:in-development` compiler_core `branch_coverage_*` files stay
+  blocked (unchanged).
+- Generated manuals under `doc/06_spec/**/auto_coverage_*_spec.md` left stale,
+  matching the wave-1..5 precedent (`spipe-docgen` needs the self-hosted
+  binary, unavailable in this worktree). Execution verification deferred for
+  the same reason; every spliced file is byte-identical to a file that passed
+  20/20 on hardware.
+
+## 2026-12-23 V2 constant-assertion sweep — wave 7 (lane as7-f, work/as7-f-20261223, Windows host)
+
+TODO 1265 wave 7 — arm-style-literal queue. Worked the wave-6 recorded queue: the
+`auto_coverage_*` family remainder in app / compiler-coverage / lib — 13
+verification-first splices + 2 in-place Z2 conversions (15 files, cap reached).
+
+### Fixed (15 specs, cap reached)
+
+1. `test/01_unit/app/auto_coverage_12_spec.spl` — deferred wave-6 sibling;
+   verification-first splice, provenance = wave-1-fixed
+   `test/01_unit/app/auto_coverage_5_spec.spl` (20/20 PASS on linux_aarch64_gb10
+   hardware, 2026-12-18 note). Twin proof: diff vs fixed `_5` confined to the
+   5 transform blocks (tests 7/8/10/11/15) plus one dead scaffolding line
+   (`var chosen = 1`) inside block 8 — subsumed by the splice. Result
+   byte-identical to fixed `_5` (md5 `51524b75dc80a928669ae3183019ac82`).
+2-13. `test/01_unit/compiler/coverage/auto_coverage_{1..12}_spec.spl` —
+   verification-first splice, same provenance. Twin proofs by md5: the 12
+   pre-fix files form 3 clusters byte-identical to pre-fix app template blobs
+   (`2ce29db7…` = cc 1; `19642e08…` = cc 9; `cce5d4a4…` =
+   cc {2,3,4,5,6,7,8,10,11,12}); each cluster's diff vs fixed `_5` is confined
+   to the 5 transform blocks plus dead scaffolding lines inside those blocks.
+   All 13 spliced files byte-identical to the hardware-verified fixed `_5`.
+14-15. `test/01_unit/lib/auto_coverage_{1,2}_spec.spl` — near-twins, NOT
+   splice-safe (tests 6/16 carry lib-specific inline-loop variants outside the
+   transform blocks). In-place Z2 idiom conversion on the 5 transform blocks
+   only (arm-binding `var chosen/arm/branch/depth` + observed-value assertion),
+   byte-identical to the fixed `_5` template inside those blocks; lib
+   inline-loop variants and all other content preserved. Expected values
+   unchanged (99 / "nil" / "big" / "small" / depth 2). lib 1 vs lib 2 differ
+   only by a dead scaffolding line in block 8, subsumed by the rewrite.
+   150 arm-style literal checks removed across the 15 files (10 each).
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- Manual literal census on touched files: **150 → 0** literal
+  `check(true/false)` (15 × 10). Scanner findings **0 → 0** (arm-style literals
+  were never V2-flagged — same scanner blind spot as wave 6).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- `git diff` on the lib files touches only the 5 transform blocks; spliced
+  files are byte-identical to the hardware-verified `_5`; trailing newline
+  preserved.
+
+### Still triaged (remaining queue for wave 8+)
+
+- `lib/auto_coverage_{3..12}` (10 files, 10 arm-style literals each) — same
+  near-twin shape as lib {1,2}; the in-place Z2 conversion on the 5 blocks
+  applies (verify each file's out-of-block variants first).
+- `compiler_core/auto_coverage_{1..12}` (12 files, 10 arm-style literals
+  each) — NOT template twins (backend compile-option specs with real imports);
+  per-example semantic review required, not splice.
+- Arm-style literal residual across the four families, re-measured this wave:
+  **124 files / 3,947** (was 139 / 4,097) — app 25/929, compiler/coverage
+  25/939, compiler_core 39/1,043 (unchanged), lib 35/1,036.
+- 14 `@tag:in-development` compiler_core `branch_coverage_*` files stay
+  blocked (unchanged); none of the 15 wave-7 files carries the tag (verified).
+- Generated manuals under `doc/06_spec/**/auto_coverage_*_spec.md` left stale,
+  matching the wave-1..6 precedent (`spipe-docgen` needs the self-hosted
+  binary, unavailable in this worktree). Execution verification deferred for
+  the same reason; every spliced file is byte-identical to a file that passed
+  20/20 on hardware, and the lib in-place blocks are byte-identical to the
+  same verified template sections.

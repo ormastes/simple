@@ -532,18 +532,24 @@ impl Lowerer {
             }
             Type::Function { params, ret } => {
                 let mut param_ids = Vec::new();
+                let mut borrowed = Vec::with_capacity(params.len());
                 for p in params {
-                    param_ids.push(self.resolve_type(p)?);
+                    param_ids.push(self.signature_param_type(Some(p)));
+                    borrowed.push(Self::borrowed_param_of_type(p, &[]));
                 }
                 let ret_id = if let Some(r) = ret {
                     self.resolve_type(r)?
                 } else {
                     TypeId::VOID
                 };
-                Ok(self.module.types.register(HirType::Function {
+                let fn_ty = self.module.types.register(HirType::Function {
                     params: param_ids,
                     ret: ret_id,
-                }))
+                });
+                if borrowed.iter().any(Option::is_some) {
+                    self.fn_type_borrowed_params.insert(fn_ty, borrowed);
+                }
+                Ok(fn_ty)
             }
             Type::Optional(inner) => {
                 let inner_id = self.resolve_type(inner)?;
@@ -765,6 +771,25 @@ impl Lowerer {
         match ty {
             Some(t) => self.resolve_type(t),
             None => Ok(TypeId::VOID),
+        }
+    }
+
+    /// The type a function's signature gives a parameter. `p: &mut T` is a `T`,
+    /// as in the lowered function; ANY stands for a type that does not resolve.
+    pub(in crate::hir::lower) fn signature_param_type(&mut self, declared: Option<&Type>) -> TypeId {
+        let ty = declared.and_then(|t| self.resolve_type(t).ok()).unwrap_or(TypeId::ANY);
+        self.borrowed_mut_inner(ty).unwrap_or(ty)
+    }
+
+    /// `T` of a `&mut T` type.
+    pub(in crate::hir::lower) fn borrowed_mut_inner(&self, ty: TypeId) -> Option<TypeId> {
+        match self.module.types.get(ty) {
+            Some(HirType::Pointer {
+                kind: PointerKind::BorrowMut,
+                capability: ReferenceCapability::Exclusive,
+                inner,
+            }) => Some(*inner),
+            _ => None,
         }
     }
 

@@ -1,0 +1,244 @@
+# A transaction that was acknowledged never disappears silently: one changed byte
+# anywhere in the log refuses the database. Only a last line that a crash cut
+# short, or left with zeros where a block was never written, is dropped: nobody
+# was told that its change is made.
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.database.pure_sql.{PureDatabase, PureLogWriterV1}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{file_delete, file_exists, file_write_bytes, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read, file_read_bytes}
+
+fn _remove(path: text):
+    for name in [path, path + ".wal", path + ".commit.lock"]:
+        if file_exists(name): file_delete(name)
+
+# A new database whose log holds two transactions; the second one writes `value`.
+fn _made(value: text) -> text:
+    val path = "/tmp/pure_damaged_log_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = PureDatabase.open_deferred(path).unwrap()
+    db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+    db.checkpoint().unwrap()
+    db.put("t", [DbValue.Text(value: "a"), DbValue.Text(value: "1")]).unwrap()
+    db.commit_wal().unwrap()
+    db.put("t", [DbValue.Text(value: "b"), DbValue.Text(value: value)]).unwrap()
+    db.commit_wal().unwrap()
+    path
+
+fn _rows(path: text) -> i64:
+    match PureDatabase.open_deferred(path):
+        case Ok(opened):
+            var db = opened
+            db.query("SELECT k FROM t", []).unwrap().len() as i64
+        case Err(_): -1
+
+# What the second transaction wrote.
+fn _value(path: text) -> text:
+    match PureDatabase.open_deferred(path):
+        case Ok(opened):
+            var db = opened
+            db.query("SELECT v FROM t WHERE k = 'b'", []).unwrap()[0].values[0].as_text().unwrap()
+        case Err(reason): reason.message()
+
+fn _why_refused(path: text) -> text:
+    match PureDatabase.open_deferred(path):
+        case Ok(_): "opened"
+        case Err(reason): reason.message()
+
+# What opening said about a last line that it dropped.
+fn _dropped(path: text) -> text:
+    match PureDatabase.open_deferred(path):
+        case Ok(opened): opened._dropped
+        case Err(reason): reason.message()
+
+# Where the last line begins.
+fn _last_line(log: [u8]) -> i64:
+    var at = log.len() as i64 - 1
+    while at > 0 and log[at - 1] != 10u8:
+        at = at - 1
+    at
+
+# The first byte of the last line whose change goes unnoticed, or -1.
+fn _unnoticed(value: text, changed_to: fn(u8) -> u8) -> i64:
+    val path = _made(value)
+    val sound = file_read_bytes(path + ".wal")
+    var found: i64 = -1
+    for at in _last_line(sound)..sound.len() as i64:
+        var log = file_read_bytes(path + ".wal")
+        log[at] = changed_to(sound[at])
+        file_write_bytes(path + ".wal", log)
+        if found < 0 and _rows(path) != -1: found = at
+        file_write_bytes(path + ".wal", sound)
+    expect(_rows(path)).to_equal(2)
+    _remove(path)
+    found
+
+describe "a damaged log of a PureDatabase":
+    it "refuses the database when one bit of its last, complete line is changed":
+        expect(_unnoticed("2", \old: old ^ 1u8)).to_equal(-1)
+        expect(_unnoticed("zwei \u{00e4}\u{00f6}", \old: old ^ 1u8)).to_equal(-1)
+
+    it "refuses it as well when the changed byte is no text":
+        expect(_unnoticed("2", \_old: 255u8)).to_equal(-1)
+
+    it "drops the last line when a crash cut it short, at every length":
+        val path = _made("2")
+        val sound = file_read_bytes(path + ".wal")
+        var wrong: i64 = 0
+        for end in _last_line(sound)..sound.len() as i64:
+            file_write_bytes(path + ".wal", sound[0:end])
+            if _rows(path) != 1: wrong = wrong + 1
+            val begin = _last_line(sound)
+            val told = if end == begin: "" else: "line 3 of {path}.wal, {end - begin} bytes from byte {begin} on, which was cut short"
+            if (told == "" and _dropped(path) != "") or not _dropped(path).contains(told): wrong = wrong + 1
+        expect(wrong).to_equal(0)
+        _remove(path)
+
+    it "drops a cut line of an earlier version, which wrote a zero byte as it is":
+        val path = _made("x\0y and more")
+        val lines = file_read(path + ".wal").split("\n")
+        val payload = lines[2].split("|")[3].replace("%2500", "\0").replace("%00", "\0")
+        expect(payload.contains("\0")).to_equal(true)
+        val before = lines[0] + "\n" + lines[1] + "\n"
+        val old = before + "TX|{payload.byte_len()}|" + sha256_text(payload) + "|" + payload + "\n"
+        expect(file_atomic_write(path + ".wal", old)).to_equal(true)
+        expect(_rows(path)).to_equal(2)
+        val sound = file_read_bytes(path + ".wal")
+        var wrong: i64 = 0
+        for end in before.byte_len()..sound.len() as i64:
+            file_write_bytes(path + ".wal", sound[0:end])
+            if _rows(path) != 1: wrong = wrong + 1
+        expect(wrong).to_equal(0)
+        _remove(path)
+
+    it "drops a last line with zeros in it, and goes on without it":
+        # Long enough for more than one block of the disk; zeros in the middle,
+        # at the beginning, up to the last sector, at the end, and all.
+        val path = _made("\u{00e4}".repeat(6000))
+        val sound = file_read_bytes(path + ".wal")
+        val from = _last_line(sound)
+        val end = sound.len() as i64
+        val block = (from / 4096 + 1) * 4096
+        val sector = (end - 1) / 512 * 512
+        for hole in [(block, block + 4096), (block, block + 512), (from, block), (sector - 512, sector), (sector, end), (from, end)]:
+            var log = file_read_bytes(path + ".wal")
+            for at in hole.0..hole.1: log[at] = 0u8
+            file_write_bytes(path + ".wal", log)
+            expect("{hole.0 - from} {_rows(path)}").to_equal("{hole.0 - from} 1")
+            # A sector that the disk lost later looks the same: never silent.
+            expect(_dropped(path)).to_contain("line 3 of {path}.wal, {end - from} bytes from byte {from} on, which has zeros")
+            # A writer that adds lines would hide the damage behind them.
+            expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+            file_write_bytes(path + ".wal", sound)
+        var log = file_read_bytes(path + ".wal")
+        for at in block..block + 4096: log[at] = 0u8
+        file_write_bytes(path + ".wal", log)
+        var db = PureDatabase.open_deferred(path).unwrap()
+        db.put("t", [DbValue.Text(value: "c"), DbValue.Text(value: "3")]).unwrap()
+        db.commit_wal().unwrap()
+        expect(_rows(path)).to_equal(2)
+        _remove(path)
+
+    it "refuses zeros in the last line that no crash leaves":
+        # A disk writes whole sectors: these zeros replaced what was there.
+        val path = _made("\u{00e4}".repeat(6000))
+        val sound = file_read_bytes(path + ".wal")
+        val from = _last_line(sound)
+        val end = sound.len() as i64
+        val block = (from / 4096 + 1) * 4096
+        for hole in [(block + 1, block + 2), (block, block + 511), (block + 1, block + 512), (from, from + 1), (end - 9, end - 8), (end - 9, end - 1), (end - 9, end)]:
+            var log = file_read_bytes(path + ".wal")
+            for at in hole.0..hole.1: log[at] = 0u8
+            file_write_bytes(path + ".wal", log)
+            expect("{hole.0 - from} {_rows(path)}").to_equal("{hole.0 - from} -1")
+            expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+            file_write_bytes(path + ".wal", sound)
+        expect(_rows(path)).to_equal(2)
+        _remove(path)
+
+    it "refuses a hole in whole sectors when another line follows, also when it hides the end of its line":
+        val path = _made("\u{00e4}".repeat(6000))
+        var writer = PureLogWriterV1.open(path, "t", 0).unwrap()
+        val before = file_read_bytes(path + ".wal").len() as i64
+        writer.commit([[DbValue.Text(value: "c"), DbValue.Text(value: "z".repeat(2000))]], []).unwrap()
+        val sound = file_read_bytes(path + ".wal")
+        val end = sound.len() as i64
+        val sector = before / 512 * 512
+        # In the line before; over its end; from there to the end of the file.
+        for hole in [(sector - 1024, sector - 512), (sector, sector + 512), (sector, end)]:
+            var log = file_read_bytes(path + ".wal")
+            for at in hole.0..hole.1: log[at] = 0u8
+            file_write_bytes(path + ".wal", log)
+            expect("{hole.0 - sector} {_rows(path)}").to_equal("{hole.0 - sector} -1")
+            # A writer looks at the last line only.
+            if hole.1 > before: expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+            file_write_bytes(path + ".wal", sound)
+        expect(_rows(path)).to_equal(3)
+        _remove(path)
+
+    it "refuses a line whose length is no number":
+        # Its text has three bytes and is one empty change: nothing else is wrong.
+        val path = _made("2")
+        val sound = file_read(path + ".wal")
+        val line = "|" + sha256_text("%0A") + "|%0A\n"
+        expect(file_atomic_write(path + ".wal", sound + "TX|3" + line)).to_equal(true)
+        expect(_rows(path)).to_equal(2)
+        for length in ["", "x", "-", "03", "3 ", "%03", "99999999999"]:
+            expect(file_atomic_write(path + ".wal", sound + "TX|" + length + line)).to_equal(true)
+            expect("{length} {_rows(path)}").to_equal("{length} -1")
+        _remove(path)
+
+    it "refuses zeros in an earlier line, and says where and what to do":
+        val path = _made("2")
+        val sound = file_read_bytes(path + ".wal")
+        # The first transaction, in line 2, then the header.
+        for place in [(_last_line(sound) - 5, 2), (20, 1)]:
+            var log = file_read_bytes(path + ".wal")
+            log[place.0] = 0u8
+            file_write_bytes(path + ".wal", log)
+            val why = _why_refused(path)
+            expect(why).to_contain("line {place.1} of {path}.wal is damaged")
+            expect(why).to_contain("backup")
+            file_write_bytes(path + ".wal", sound)
+        expect(_rows(path)).to_equal(2)
+        _remove(path)
+
+    it "writes no zero byte, and reads those of an earlier version":
+        val value = "a\0b%00"
+        val path = _made(value)
+        expect(file_read_bytes(path + ".wal").contains(0u8)).to_equal(false)
+        expect(_value(path)).to_equal(value)
+        PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+        expect(file_read_bytes(path).contains(0u8)).to_equal(false)
+        expect(_value(path)).to_equal(value)
+        # The image as it was written before: the byte itself.
+        val lines = file_read(path).split("\n")
+        val payload = lines.slice(3, lines.len()).join("\n").replace("a%00b", "a\0b")
+        expect(payload.contains("\0")).to_equal(true)
+        expect(file_atomic_write(path, lines[0] + "\n{payload.byte_len()}\n" + sha256_text(payload) + "\n" + payload)).to_equal(true)
+        expect(_value(path)).to_equal(value)
+        _remove(path)
+
+    it "keeps a text that looks like an escape as it is":
+        for value in ["%00", "%", "100%25", "%2500", "%0", "a%00b\0"]:
+            val path = _made(value)
+            expect(_value(path)).to_equal(value)
+            var writer = PureLogWriterV1.open(path, "t", 0).unwrap()
+            writer.commit([[DbValue.Text(value: "b"), DbValue.Text(value: value + value)]], []).unwrap()
+            expect(_value(path)).to_equal(value + value)
+            PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+            expect(_value(path)).to_equal(value + value)
+            _remove(path)
+
+    it "reads such a text from the files of an earlier version":
+        # That one wrote "%" as %25 already, so the text %00 is %2500 in the
+        # image, and %252500 in the log, whose lines are escaped once more.
+        val path = _made("%00")
+        expect(file_read(path + ".wal")).to_contain("T3:%252500")
+        PureDatabase.open_deferred(path).unwrap().checkpoint().unwrap()
+        expect(file_read(path)).to_contain("T3:%2500")
+        expect(_value(path)).to_equal("%00")
+        # The first version escaped nothing: the three characters themselves.
+        expect(file_atomic_write(path, "simple-pure-db-v1\ntable|t|k,v\nrow|t|T:b\tT:%00")).to_equal(true)
+        expect(_value(path)).to_equal("%00")
+        _remove(path)

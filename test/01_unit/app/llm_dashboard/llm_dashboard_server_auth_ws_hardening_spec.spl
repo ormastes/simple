@@ -1,0 +1,263 @@
+"""Hardening regression spec for llm_dashboard server/auth/ws/gui/scheduler/data."""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create, dir_remove, file_write, file_append_text, read_file_text, env_get, getpid}
+use app.llm_dashboard.http_auth_boundary.{dashboard_header, dashboard_local_origin}
+use app.llm_dashboard.login_only_server.{
+    LoginOnlyServer, parse_request_line, http_response_with_headers,
+    http_redirect_with_headers, _clean_path
+}
+use app.llm_dashboard.web_login.{auth_session_from_headers}
+use app.llm_dashboard.gui.ws_handler.{
+    _ws_is_valid_key, _ws_origin_allowed, _ws_upgrade_status,
+    _ws_handshake_response, ws_status_message
+}
+use app.llm_dashboard.gui.tasks_api.{handle_tasks_api, _json_str, _is_valid_cron_expr, _is_safe_task_id}
+use app.llm_dashboard.gui.panel_common_html.{panel_toolbar_html}
+use app.llm_dashboard.gui.env_panel_html.{render_section_header, format_size_panel}
+use app.llm_dashboard.gui.cache_panel_html.{generate_cache_panel_html}
+use app.llm_dashboard.gui.stats_panel_html.{stats_card_with_bar}
+use app.llm_dashboard.gui.tasks_panel_html.{_task_list_html}
+use app.llm_dashboard.scheduler.cron.{cron_matches, cron_next_time, interval_next_time}
+use app.llm_dashboard.scheduler.scheduler.{
+    _is_safe_task_id as sched_safe_id, _serialize_task, _load_task, _kv_get, _is_due
+}
+use app.llm_dashboard.data.types.{ManagedTask, TaskKind, TaskState, LLMProvider, LLMStatus}
+use app.llm_dashboard.data.jsonl_parser.{
+    JsonlParser, DashboardEvent, parse_line, json_str, json_int, json_obj, _redact_secrets
+}
+use app.llm_dashboard.data.jsonl_watcher.{JsonlWatcher, _complete_jsonl_tail_len, _is_safe_dir_entry}
+use app.llm_dashboard.data.store.{AgentDashboardStore}
+
+describe "http_auth_boundary hardening":
+    it "matches wanted header case-insensitively and rejects whitespace/NUL header names":
+        expect(dashboard_header("Host: localhost:8765\n", "Host")).to_equal(Some("localhost:8765"))
+        expect(dashboard_header("Host : localhost:8765\n", "host").is_none()).to_equal(true)
+        expect(dashboard_header("Origin : http://evil.example\nHost: localhost:8765\n", "host").is_none()).to_equal(true)
+        expect(dashboard_header("Host: localhost:8765\x00\n", "host").is_none()).to_equal(true)
+        expect(dashboard_header(": value\nHost: localhost:8765\n", "host").is_none()).to_equal(true)
+        expect(dashboard_local_origin("Host: localhost:8765\nOrigin : http://evil.example\n", 8765, false)).to_equal(false)
+
+describe "login_only_server hardening":
+    it "validates request lines strictly":
+        val ok = parse_request_line("GET /login HTTP/1.1")
+        expect(ok.0).to_equal("GET")
+        expect(ok.1).to_equal("/login")
+        expect(parse_request_line("GET http://evil.example/ HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /login\r\nEvil: 1 HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /login").0).to_equal("")
+        expect(parse_request_line("GET /login HTTP/2.0").0).to_equal("")
+
+    it "prevents CRLF and NUL header injection in responses and redirects":
+        val resp = http_response_with_headers(200, "text/plain\r\nX-Evil: 1", "ok", ["X-Bad: a\r\nb", "X-Good: 1"])
+        expect(resp.contains("X-Evil")).to_equal(false)
+        expect(resp.contains("X-Bad")).to_equal(false)
+        expect(resp).to_contain("X-Good: 1\r\n")
+        val redir = http_redirect_with_headers("/login\r\nSet-Cookie: evil=1", [])
+        expect(redir.contains("Set-Cookie: evil=1")).to_equal(false)
+
+    it "strips query and fragment from request paths and rejects non-GET/POST logout":
+        expect(_clean_path("/login?a=1#frag")).to_equal("/login")
+        expect(_clean_path("/login#frag")).to_equal("/login")
+        val server = LoginOnlyServer.new(38123)
+        val res = server.route_request("DELETE", "/logout", "", "Host: localhost:38123\nOrigin: http://localhost:38123\n")
+        expect(res).to_start_with("HTTP/1.1 405 ")
+
+describe "web_login header hardening":
+    it "rejects lone CR, NUL, and spaced Cookie header names":
+        val tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        expect(auth_session_from_headers("Cookie : llm_dashboard_session={tok}\n").is_none()).to_equal(true)
+        expect(auth_session_from_headers("Cookie: llm_dashboard_session={tok}\r\nX: a\rb\n").is_none()).to_equal(true)
+        expect(auth_session_from_headers("Cookie: llm_dashboard_session={tok}\x00\n").is_none()).to_equal(true)
+
+describe "gui ws_handler hardening":
+    it "validates RFC 6455 key, upgrade headers, and loopback origin":
+        val key = "dGhlIHNhbXBsZSBub25jZQ=="
+        expect(_ws_is_valid_key(key)).to_equal(true)
+        expect(_ws_is_valid_key("short")).to_equal(false)
+        expect(_ws_is_valid_key("bad\r\nInjected: 123456789")).to_equal(false)
+
+        val good = "Host: localhost:3600\r\nOrigin: http://localhost:3600\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n"
+        expect(_ws_upgrade_status(good).0).to_equal(0)
+        expect(_ws_origin_allowed(good)).to_equal(true)
+
+        val cross = "Host: localhost:3600\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n"
+        expect(_ws_upgrade_status(cross).0).to_equal(403)
+
+        val non_local = "Host: evil.example:3600\r\nOrigin: http://evil.example:3600\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n"
+        expect(_ws_upgrade_status(non_local).0).to_equal(403)
+
+        val bad_ver = "Host: localhost:3600\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: {key}\r\n"
+        expect(_ws_upgrade_status(bad_ver).0).to_equal(400)
+
+        val dup_key = "Host: localhost:3600\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Key: {key}\r\n"
+        expect(_ws_upgrade_status(dup_key).0).to_equal(400)
+
+        val handshake = _ws_handshake_response(key)
+        expect(handshake).to_start_with("HTTP/1.1 101 Switching Protocols\r\n")
+        expect(handshake).to_contain("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+
+    it "truncates oversized provider/model fields in ws_status_message":
+        val store = AgentDashboardStore.new()
+        var big = ""
+        var i = 0
+        while i < 400:
+            big = big + "A"
+            i = i + 1
+        store.llm_statuses = [LLMStatus(provider: LLMProvider.Unknown(big), connected: true, model: big, tokens_used: 1, cache_read_tokens: 0, cache_create_tokens: 0, estimated_cost_cents: 0, active_agents: 0, last_heartbeat: 0)]
+        val msg = ws_status_message(store)
+        expect(msg.byte_len()).to_be_less_than(700)
+
+describe "gui tasks_api hardening":
+    it "enforces method, payload size, and field bounds":
+        expect(handle_tasks_api("GET", "/api/tasks/create", "{}").0).to_equal(405)
+
+        var huge = ""
+        var i = 0
+        while i < 17000:
+            huge = huge + "a"
+            i = i + 1
+        expect(handle_tasks_api("POST", "/api/tasks/create", huge).0).to_equal(413)
+
+        expect(handle_tasks_api("POST", "/api/tasks/create", "{\"kind\":\"bogus\",\"prompt\":\"hi\"}").0).to_equal(400)
+        expect(handle_tasks_api("POST", "/api/tasks/create", "{\"kind\":\"loop\",\"prompt\":\"a\",\"interval_seconds\":-5}").0).to_equal(400)
+        expect(handle_tasks_api("POST", "/api/tasks/create", "{\"kind\":\"loop\",\"prompt\":\"a\",\"interval_seconds\":999999999}").0).to_equal(400)
+        expect(handle_tasks_api("POST", "/api/tasks/create", "{\"kind\":\"loop\",\"prompt\":\"a\",\"interval_seconds\":\"abc\"}").0).to_equal(400)
+        expect(handle_tasks_api("POST", "/api/tasks/create", "{\"kind\":\"schedule\",\"prompt\":\"a\",\"cron_expr\":\"*/0 * * * *\"}").0).to_equal(400)
+        expect(handle_tasks_api("POST", "/api/tasks/create", "{\"kind\":\"schedule\",\"prompt\":\"a\",\"cron_expr\":\"0 9 * * *\\nstate=active\"}").0).to_equal(400)
+        expect(handle_tasks_api("POST", "/api/tasks/cancel", "{\"task_id\":\"../evil\"}").0).to_equal(400)
+
+    it "validates cron expressions and task ids and handles JSON escapes":
+        expect(_is_valid_cron_expr("0 9 * * *")).to_equal(true)
+        expect(_is_valid_cron_expr("*/5 * * * *")).to_equal(true)
+        expect(_is_valid_cron_expr("0,30 9-17 * * 1-5")).to_equal(true)
+        expect(_is_valid_cron_expr("*/0 * * * *")).to_equal(false)
+        expect(_is_valid_cron_expr("0 9 * * * extra")).to_equal(false)
+        expect(_is_safe_task_id("loop_12345")).to_equal(true)
+        expect(_is_safe_task_id("../escape")).to_equal(false)
+        expect(_json_str("{\"prompt\":\"say \\\"hi\\\"\\nnow\"}", "prompt")).to_equal("say \"hi\"\nnow")
+        expect(_json_str("{\"prompt\":\"unclosed", "prompt")).to_equal("")
+        expect(_json_str("{\"interval_seconds\":-5}", "interval_seconds")).to_equal("-5")
+
+describe "gui html escaping and bounds hardening":
+    it "prevents JS string breakout in panel_toolbar_html while keeping safe names unchanged":
+        expect(panel_toolbar_html("stats")).to_contain("onclick=\"refreshPanel('stats')\"")
+        val hostile = panel_toolbar_html("x');alert(1);//")
+        expect(hostile.contains("refreshPanel('x")).to_equal(false)
+        expect(hostile).to_contain("onclick=\"refreshPanel(this.dataset.panel)\"")
+
+    it "escapes section header title and clamps negative sizes and percentages":
+        val hdr = render_section_header("<script>x</script>", 1)
+        expect(hdr.contains("<script>")).to_equal(false)
+        expect(hdr).to_contain("&lt;script&gt;x&lt;/script&gt;")
+        expect(format_size_panel(-10)).to_equal("0 B")
+        val bar = stats_card_with_bar("1", "Tests", 150, "stats-card-ok")
+        expect(bar).to_contain("width:100%")
+        val bar_neg = stats_card_with_bar("1", "Tests", -20, "stats-card-fail")
+        expect(bar_neg).to_contain("width:0%")
+
+    it "clamps cache panel percentages when provider totals are inconsistent":
+        val store = AgentDashboardStore.new()
+        store.total_cache_reads = 100
+        store.total_cache_creates = 0
+        store.llm_statuses = [LLMStatus(provider: LLMProvider.Claude, connected: true, model: "m", tokens_used: 10, cache_read_tokens: 100, cache_create_tokens: 0, estimated_cost_cents: 0, active_agents: 0, last_heartbeat: 0)]
+        val html = generate_cache_panel_html(store)
+        expect(html).to_contain("100%")
+        expect(html.contains("width:-")).to_equal(false)
+
+    it "uses protocol-aware WS and checks response.ok in html_views.spl":
+        val src = read_file_text("src/app/llm_dashboard/gui/html_views.spl")
+        expect(src).to_contain("window.location.protocol === 'https:' ? 'wss://' : 'ws://'")
+        expect(src).to_contain("if (!r.ok)")
+        expect(src).to_contain("encodeURIComponent(name)")
+
+describe "scheduler cron and persistence hardening":
+    it "rejects invalid cron steps, ranges, negative times, and extra fields":
+        expect(cron_matches("*/0 * * * *", 0)).to_equal(false)
+        expect(cron_matches("*/abc * * * *", 0)).to_equal(false)
+        expect(cron_matches("foo-bar * * * *", 0)).to_equal(false)
+        expect(cron_matches("10-5 * * * *", 0)).to_equal(false)
+        expect(cron_matches("0 9 * * * garbage", 32400000)).to_equal(false)
+        expect(cron_matches("* * * * *", -60000)).to_equal(false)
+        expect(cron_matches("0  0 * * *", 0)).to_equal(true)
+        expect(cron_matches("0-5,10 * * * *", 600000)).to_equal(true)
+
+    it "handles overflow and invalid cron in next_time helpers":
+        expect(cron_next_time("*/0 * * * *", 1000)).to_equal(86401000)
+        expect(interval_next_time(-10, 5000)).to_equal(5000)
+        expect(interval_next_time(9223372036854775, 5000)).to_equal(9223372036854775807)
+
+    it "escapes newlines on task round-trip, matches exact kv keys, and guards task ids":
+        expect(_kv_get("agent_id=99\nid=loop_1\n", "id")).to_equal("loop_1")
+        expect(_kv_get("agent_id=99\n", "id")).to_equal("")
+        var task = ManagedTask.new("loop_42", TaskKind.Loop, "line1\nstate=cancelled", "hello\ncron_expr=* * * * *\nend\\tail")
+        task.state = TaskState.Active
+        val raw = _serialize_task(task)
+        val loaded = _load_task(raw)
+        expect(loaded.id).to_equal("loop_42")
+        expect(loaded.state).to_equal(TaskState.Active)
+        expect(loaded.name).to_equal("line1\nstate=cancelled")
+        expect(loaded.command).to_equal("hello\ncron_expr=* * * * *\nend\\tail")
+        expect(loaded.cron_expr).to_equal("")
+
+        var sched = ManagedTask.new("sched_1", TaskKind.Schedule, "s", "p")
+        sched.cron_expr = "* * * * *"
+        sched.next_run_time = 120000
+        expect(_is_due(sched, 60000)).to_equal(false)
+        expect(_is_due(sched, 120000)).to_equal(true)
+
+describe "jsonl_parser, jsonl_watcher, and store hardening":
+    it "rejects oversized JSONL lines, ignores spoofed nested keys, and parses negative ints":
+        val parser = JsonlParser.new("s")
+        expect(json_str("{\"content\":\"{\\\"type\\\":\\\"error\\\"}\",\"type\":\"user\"}", "type")).to_equal("user")
+        expect(json_int("{\"delta\": -42}", "delta")).to_equal(-42)
+        expect(json_obj("{\"content\":\"{\\\"usage\\\":{}}\",\"usage\":{\"input_tokens\":5}}", "usage")).to_equal("{\"input_tokens\":5}")
+
+        val ev = parse_line(parser, "{\"type\":\"assistant\",\"usage\":{\"input_tokens\":-10,\"output_tokens\":5,\"cache_read_input_tokens\":-1,\"cache_creation_input_tokens\":2}}")
+        match ev:
+            case DashboardEvent.AssistantMessage(_, inp, outp, cr, cc, _):
+                expect(inp).to_equal(0)
+                expect(outp).to_equal(5)
+                expect(cr).to_equal(0)
+                expect(cc).to_equal(2)
+            case _:
+                expect(false).to_equal(true)
+
+    it "redacts common secret patterns without mangling normal commands":
+        expect(_redact_secrets("echo hello world")).to_equal("echo hello world")
+        val bearer = _redact_secrets("curl -H 'Authorization: Bearer abcdefghijklmnop' https://x")
+        expect(bearer.contains("abcdefghijklmnop")).to_equal(false)
+        expect(bearer).to_contain("[REDACTED]")
+        val sk = _redact_secrets("OPENAI_API_KEY=sk-1234567890abcdefghij")
+        expect(sk.contains("1234567890abcdefghij")).to_equal(false)
+        val ghp = _redact_secrets("token=ghp_1234567890abcdefghij")
+        expect(ghp.contains("ghp_1234567890")).to_equal(false)
+        val akia = _redact_secrets("AKIAIOSFODNN7EXAMPLE")
+        expect(akia.contains("IOSFODNN7EXAMPLE")).to_equal(false)
+
+    it "computes UTF-8 byte offsets for JSONL tail length and validates dir entries":
+        val tail = "{\"msg\":\"한글\"}\npartial"
+        val cut = _complete_jsonl_tail_len(tail)
+        expect(tail.slice(0, cut)).to_equal("{\"msg\":\"한글\"}\n")
+        expect(_is_safe_dir_entry("proj_a")).to_equal(true)
+        expect(_is_safe_dir_entry("..")).to_equal(false)
+        expect(_is_safe_dir_entry("a/b")).to_equal(false)
+
+    it "caps store tracked activities, handles non-positive limits, and clamps efficiency":
+        var store = AgentDashboardStore.new()
+        var i = 0
+        while i < 1050:
+            store._process_event(DashboardEvent.ToolCall("a", "Read", ["f{i}.spl"], i))
+            i = i + 1
+        expect(store.file_activities.len()).to_equal(1000)
+        expect(store.get_feed(0).len()).to_equal(0)
+        expect(store.get_feed(-3).len()).to_equal(0)
+        expect(store.get_agent_messages(-1).len()).to_equal(0)
+
+        store._update_llm_status_connected("", "m1", 10)
+        expect(store.llm_statuses[0].active_agents).to_equal(0)
+
+        store.total_cache_reads = 100
+        store.total_cache_creates = 0
+        store.llm_statuses = [LLMStatus(provider: LLMProvider.Claude, connected: true, model: "m", tokens_used: 10, cache_read_tokens: 100, cache_create_tokens: 0, estimated_cost_cents: 0, active_agents: 0, last_heartbeat: 0)]
+        expect(store.session_cache_efficiency_pct()).to_equal(100)

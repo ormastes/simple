@@ -30,3 +30,10 @@ Do NOT evaluate screenshots, author app/toolbar icons, edit theme CSS, or sign o
    - Score all 20 items in `doc/07_guide/ui/gui_guide.md` Section 7 (`0.0–10.0`) AND all 10 items in `doc/07_guide/ui/icon_guide.md` Section 7 (`gui_guide.md` Section 8, `0.0–10.0`).
    - Output `VERDICT: PASS` ONLY when every single criterion (all `20 + 10 = 30` items) is `>= 9.0/10` and `>= macOS` across `liquid_dark`, `liquid_light`, `aqua_dark`, `aqua_light`, SimpleOS QEMU WM, Host WM, GUI apps, icons, and animations. Otherwise output `VERDICT: REVISE` with exact pixel/file defect coordinates and fix before re-capturing.
    - Copy approved captures into `doc/06_spec/image/...` and update `.md` screenshot tables.
+6. **Mobile GUI Dev & Verification Default Tools (Phone & Tablet)**:
+   - **Android Phone / Emulator — Google ARTEMIS (`google/artemis`, default mobile agent & MCP tool)**:
+     - Installed locally at `~/.local/share/artemis` (CLI wrapper `~/.local/bin/artemis`, prerequisites `uv`, `adb`, `scrcpy`, `ffmpeg`) with MCP registered for Antigravity, Claude Code, and Codex (`uv run artemis mcp --install antigravity|claude|codex`).
+     - Run `artemis doctor` to check ADB, device/emulator connectivity, FFmpeg/scrcpy, and LLM API key; use `artemis run "<prompt>" --profile flash|pro`, `artemis ui`, or ARTEMIS MCP tools (`mobile_diagnose`, tap/swipe/screenshot/logcat) to test Android phone & tablet apps interactively.
+     - Note: ARTEMIS currently targets **Android** only (not iOS).
+   - **iOS iPhone & iPad — Apple Xcode 27+ Simulator (`xcrun simctl` + `xcodegen` + `xcodebuild`) & Pure-Simple `simple ui ios`**:
+     - Use `simple ui ios --file <app.ui.sdn> --device iphone|ipad|ipad_split_half --orientation portrait|landscape --export-ppm <out.ppm>` for Engine2D iOS Metal/CPU visual checks, and build/launch `Simple UI.app` (Universal `TARGETED_DEVICE_FAMILY: "1,2"`, `iOS >= 15.0`, `UIApplicationSceneManifest` + `SimpleSceneDelegate`) on iPhone & iPad Simulators via `xcrun simctl install|launch|io screenshot`, then inspect PNGs directly via `read_file`.

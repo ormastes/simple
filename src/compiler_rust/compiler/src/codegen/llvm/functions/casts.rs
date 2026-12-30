@@ -355,6 +355,35 @@ impl LlvmBackend {
             }
         }
 
+        // Explicit narrowing (`300 as u8`): keep the low bits and extend them
+        // back to the carrier width with the target's signedness, as the
+        // interpreter and Cranelift do. This returned the wide value unchanged.
+        // doc/08_tracking/bug/seed_llvm_int_narrowing_cast_is_noop_2026-12-22.md
+        if let (Some(_), Some((bits, signed)), inkwell::values::BasicValueEnum::IntValue(value)) = (
+            explicit_integer_to_float_source(*from_type, crate::hir::TypeId::F64),
+            float_to_int_target(*to_type),
+            source_val,
+        ) {
+            let carrier = value.get_type();
+            if carrier.get_bit_width() > bits {
+                let failed = |e| crate::error::factory::llvm_build_failed("integer narrowing cast", &e);
+                let narrow_type = match bits {
+                    8 => self.context_ref().i8_type(),
+                    16 => self.context_ref().i16_type(),
+                    _ => self.context_ref().i32_type(),
+                };
+                let narrow = builder
+                    .build_int_truncate(value, narrow_type, "int_cast_narrow")
+                    .map_err(failed)?;
+                let extended = if signed {
+                    builder.build_int_s_extend(narrow, carrier, "int_cast_sext")
+                } else {
+                    builder.build_int_z_extend(narrow, carrier, "int_cast_zext")
+                };
+                return Ok(extended.map_err(failed)?.into());
+            }
+        }
+
         // Preserve the existing representation-only handling for other cast
         // categories. Numeric integer-to-f64 conversion is handled above;
         // generic ABI reconciliation still preserves an existing float's bits.
@@ -634,6 +663,56 @@ mod tests {
         let got = unsafe { f() };
         if got != 16 {
             wrong.push(format!("const 8.7.to_int() + (8.7 as i64) = {got}, want 16"));
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// `x as u8` and friends must drop the high bits, like the interpreter and
+    /// Cranelift. JIT-executed on the host and compared with Rust `as`.
+    /// doc/08_tracking/bug/seed_llvm_int_narrowing_cast_is_noop_2026-12-22.md
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn llvm_int_narrowing_cast_drops_the_high_bits() {
+        use crate::codegen::llvm::LlvmBackend;
+        use crate::mir::{LocalKind, MirFunction, MirInst, MirLocal, Terminator, VReg};
+        use simple_common::target::Target;
+
+        let forms: [(&str, TypeId, fn(i64) -> i64); 7] = [
+            ("n_i8", TypeId::I8, |x| x as i8 as i64),
+            ("n_i16", TypeId::I16, |x| x as i16 as i64),
+            ("n_i32", TypeId::I32, |x| x as i32 as i64),
+            ("n_u8", TypeId::U8, |x| x as u8 as i64),
+            ("n_u16", TypeId::U16, |x| x as u16 as i64),
+            ("n_u32", TypeId::U32, |x| x as u32 as i64),
+            ("n_i64", TypeId::I64, |x| x),
+        ];
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("int_narrowing").unwrap();
+        for (name, to_ty, _) in forms {
+            let mut func = MirFunction::new(name.to_string(), TypeId::I64, simple_parser::ast::Visibility::Public);
+            func.params.push(MirLocal {
+                name: "x".to_string(),
+                ty: TypeId::I64,
+                kind: LocalKind::Parameter,
+                is_ghost: false,
+            });
+            func.blocks[0].instructions.push(MirInst::Cast { dest: VReg(1), source: VReg(0), from_ty: TypeId::I64, to_ty });
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+            backend.compile_function(&func).unwrap();
+        }
+        backend.verify().unwrap();
+        let module = backend.take_module().unwrap();
+        let engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::None).unwrap();
+        let mut wrong = Vec::new();
+        for (name, _, expect) in forms {
+            let addr = engine.get_function_address(name).unwrap();
+            let f: unsafe extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr) };
+            for x in [0, 1, -1, 200, 300, 40_000, 4_294_967_295, i64::MIN, i64::MAX] {
+                let got = unsafe { f(x) };
+                if got != expect(x) {
+                    wrong.push(format!("{name}({x}) = {got}, want {}", expect(x)));
+                }
+            }
         }
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }

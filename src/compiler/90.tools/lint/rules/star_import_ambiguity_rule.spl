@@ -1,0 +1,144 @@
+# W-HIR-IMPORT-NAME-002 in lint: a used name that two star imports define.
+#
+# The compiler reports the same with its symbol tables
+# (20.hir/hir_lowering/_Items/module_import_resolution.spl). Lint sees one file,
+# so this rule reads the imported files as text and follows `export use`.
+# It is quiet where text is not enough: a file with `@when` / `@cfg`, a module
+# it cannot find, constants, and a function passed as a value instead of called.
+use compiler.tools.lint.lint_rule_api.{LintParamsV1, LintUnit, StaticLintCategory, StaticLintFinding, StaticLintLevel, StaticLintRule, lint_rule_provider_iface, static_lint_rule}
+use compiler.tools.lint.rules.nil_outside_unsafe_rule.{nil_lint_is_word_char}
+use compiler.tools.lint.rules.unsafe_call_site_rule.{ucs_code_of, ucs_fn_name, ucs_strip_modifiers, ucs_use_items}
+use compiler.semantics.lint.use_resolution.{use_resolution_src_root, use_resolution_module_file}
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+fn _word(code: text) -> text:
+    var end = 0
+    while end < code.byte_len() and nil_lint_is_word_char(code.substring(end, end + 1)):
+        end = end + 1
+    code.substring(0, end)
+
+fn _declared_name(line: text) -> text:
+    """Name of a function or type declaration line, or ""."""
+    val function = ucs_fn_name(line)
+    if function != "": return function
+    val head = ucs_strip_modifiers(line)
+    for kind in ["struct ", "class ", "enum ", "trait ", "type ", "bitfield "]:
+        if head.starts_with(kind): return _word(head.substring(kind.byte_len(), head.byte_len()).trim())
+    ""
+
+fn _module_file(src_root: text, module: text) -> text:
+    val file = use_resolution_module_file(src_root, module)
+    if file != "" or not module.starts_with("std."): return file
+    # `std.x` names the library without its family.
+    for family in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
+        val found = use_resolution_module_file(src_root, "std." + family + module.substring(3, module.byte_len()))
+        if found != "": return found
+    ""
+
+class _StarSurfaces:
+    """Per module: name -> `+file:name` of a `pub` definition (every type is one), `-file:name` of another."""
+    src_root: text
+    done: {text: {text: text}}
+
+    me surface(module: text) -> {text: text}:
+        if self.done.contains_key(module): return self.done[module]
+        # Facades may export each other in a cycle.
+        self.done[module] = {}
+        var names: {text: text} = {}
+        val file = _module_file(self.src_root, module)
+        if file == "": return names
+        val content = file_read(file)
+        for line in content.split("\n"):
+            if line == "" or line.starts_with(" ") or line.starts_with("#"): continue
+            val name = _declared_name(line)
+            if name == "" or line.contains("extern fn "): continue
+            val is_type = ucs_fn_name(line) == ""
+            if is_type or line.starts_with("pub "): names[name] = "+" + file + ":" + name
+            elif not names.contains_key(name): names[name] = "-" + file + ":" + name
+        if content.contains("export use "):
+            # A plain `use` is no re-export.
+            for row in ucs_use_items(("\n" + content).replace("\nuse ", "\n#")):
+                val parts = row.split("|")
+                val source = self.surface(parts[0])
+                if parts[1] == "*":
+                    for name in source.keys():
+                        if not names.contains_key(name): names[name] = source[name]
+                elif source.contains_key(parts[1]):
+                    names[parts[2]] = source[parts[1]]
+        self.done[module] = names
+        names
+
+fn _use_column(code: text, name: text, called: bool) -> i64:
+    """Where `code` uses `name` (as a call where `called`), or -1; `x.name` is another name."""
+    var at = code.index_of(name)
+    while at >= 0:
+        val end = at + name.byte_len()
+        val before = if at > 0: code.substring(at - 1, at) else: ""
+        val after = code.substring(end, end + 1)
+        if before != "." and not nil_lint_is_word_char(before) and not nil_lint_is_word_char(after) and (not called or after == "("):
+            return at
+        at = code.index_of(name, end)
+    -1
+
+fn star_import_ambiguity_check_rule(params: LintParamsV1, unit: LintUnit) -> [StaticLintFinding]:
+    val _ = params
+    val content = unit.content
+    val first_star = content.index_of(".*")
+    if first_star < 0 or content.index_of(".*", first_star + 2) < 0: return []
+    if unit.path.contains("/vendor/") or ("\n" + content).contains("\n@when") or ("\n" + content).contains("\n@cfg"): return []
+    var decided: [text] = []
+    var modules: [text] = []
+    for row in ucs_use_items(content):
+        val parts = row.split("|")
+        if parts[1] != "*": decided.push(parts[2])
+        elif not modules.contains(parts[0]): modules.push(parts[0])
+    if modules.len() < 2: return []
+    # A spec imports from src/ as well, and has no source root of its own.
+    val own_root = use_resolution_src_root(unit.path)
+    val surfaces = _StarSurfaces(src_root: if own_root == "": "src/" else: own_root, done: {})
+    var owners: {text: text} = {}
+    var first_modules: {text: text} = {}
+    var second_modules: {text: text} = {}
+    for module in modules:
+        val names = surfaces.surface(module)
+        for name in names.keys():
+            val owner = names[name]
+            if not owners.contains_key(name) or (owners[name].starts_with("-") and owner.starts_with("+")):
+                owners[name] = owner
+                first_modules[name] = module
+                second_modules[name] = ""
+            elif owners[name].substring(0, 1) == owner.substring(0, 1) and owners[name] != owner and second_modules[name] == "":
+                second_modules[name] = module
+    val lines = content.split("\n")
+    var findings: [StaticLintFinding] = []
+    for name in second_modules.keys():
+        if second_modules[name] == "" or decided.contains(name) or not content.contains(name): continue
+        val first_char = name.substring(0, 1)
+        val called = first_char == first_char.lower()
+        var line_num = 0
+        var used_at = 0
+        var column = 0
+        for line in lines:
+            line_num = line_num + 1
+            if not line.contains(name): continue
+            val code = ucs_code_of(line).trim()
+            if code.starts_with("use ") or code.starts_with("export "): continue
+            if _declared_name(code) == name:
+                used_at = 0
+                break
+            if used_at == 0:
+                val at = _use_column(code, name, called)
+                if at >= 0:
+                    used_at = line_num
+                    column = line.index_of(code) + at + 1
+        if used_at > 0:
+            val kind = if called: "call to" else: "name"
+            findings.push(StaticLintFinding(
+                "W-HIR-IMPORT-NAME-002", StaticLintLevel.Warn, StaticLintCategory.Correctness,
+                "ambiguous {kind} `{name}`: two glob imports give it: `{first_modules[name]}` and `{second_modules[name]}`",
+                "name the one meant in `use m.\{{name}\}`", used_at, column))
+    findings
+
+pub fn star_import_ambiguity_lint_rule() -> StaticLintRule:
+    static_lint_rule("star_import_ambiguity", lint_rule_provider_iface("star_import_ambiguity"), star_import_ambiguity_check_rule)

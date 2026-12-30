@@ -1,0 +1,202 @@
+use std.spec.*
+use std.io_runtime.{file_read_bytes, file_write, dir_create_all, dir_remove_all, process_run, getpid, time_now_unix_micros, host_os}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_remove}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.backend.linker.linker_wrapper.{
+    NativeLinkConfig,
+    link_to_native,
+    _is_simple_rt_archive_path_v1,
+    _ar_extract_elf_members_v1,
+    native_objects_reference_smf_host_table_v1,
+    direct_unix_object_args_v1,
+    cc_fallback_object_args_for_os_v1
+}
+
+fn _restore_env_v1(key: text, prev: text?):
+    match prev:
+        case Some(v): env_set(key, v)
+        case None: env_remove(key)
+
+fn _make_temp_dir_v1(tag: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val path = "{base}/simple_smf_rt_wa_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _ok = dir_create_all(path)
+    path
+
+fn _compile_c_obj_v1(src_path: text, obj_path: text, src: text, extra_flags: [text]) -> bool:
+    val _w = file_write(src_path, src)
+    var args: [text] = ["-O0"]
+    for flag in extra_flags:
+        args.push(flag)
+    args.push("-c")
+    args.push(src_path)
+    args.push("-o")
+    args.push(obj_path)
+    val (_out, _err, code) = process_run("clang", args)
+    code == 0
+
+describe "SMF host table libsimple_rt.a selective whole-archive linking":
+    it "matches only libsimple_rt.a basenames and never provider archives":
+        expect(_is_simple_rt_archive_path_v1("libsimple_rt.a")).to_equal(true)
+        expect(_is_simple_rt_archive_path_v1("/tmp/cache/libsimple_rt.a")).to_equal(true)
+        expect(_is_simple_rt_archive_path_v1("C:\\cache\\libsimple_rt.a")).to_equal(true)
+        expect(_is_simple_rt_archive_path_v1("/tmp/cache/libsimple_vulkan_provider.a")).to_equal(false)
+        expect(_is_simple_rt_archive_path_v1("/tmp/cache/other_libsimple_rt.a")).to_equal(false)
+        expect(_is_simple_rt_archive_path_v1("/tmp/cache/libsimple_rt.a.bak")).to_equal(false)
+
+    if host_os() != "linux":
+        skip("detects real ELF undefined spl_host_symbol_address_v1 and wraps only libsimple_rt.a", "requires Linux ELF clang/ar/nm toolchain")
+        skip("pulls unrooted runtime archive members into the weak host table while gc-sections drops dead code", "requires Linux ELF clang/ar/nm toolchain")
+    else:
+        it "detects real ELF undefined spl_host_symbol_address_v1 and wraps only libsimple_rt.a":
+            val tmp = _make_temp_dir_v1("detect")
+            val loader_c = "{tmp}/loader.c"
+            val loader_o = "{tmp}/loader.o"
+            val literal_c = "{tmp}/literal_only.c"
+            val literal_o = "{tmp}/literal_only.o"
+            val plain_c = "{tmp}/plain.c"
+            val plain_o = "{tmp}/plain.o"
+            val rt_a = "{tmp}/libsimple_rt.a"
+            val vulkan_a = "{tmp}/libsimple_vulkan_provider.a"
+
+            val ok_loader = _compile_c_obj_v1(loader_c, loader_o,
+                "extern void *spl_host_symbol_address_v1(const char *name);\nvoid *probe_lookup(const char *name) { return spl_host_symbol_address_v1(name); }\n",
+                [])
+            val ok_literal = _compile_c_obj_v1(literal_c, literal_o,
+                "const char *literal_probe(void) { return \"spl_host_symbol_address_v1\"; }\n",
+                [])
+            val ok_plain = _compile_c_obj_v1(plain_c, plain_o,
+                "int plain_probe(void) { return 42; }\n",
+                [])
+            expect(ok_loader).to_equal(true)
+            expect(ok_literal).to_equal(true)
+            expect(ok_plain).to_equal(true)
+
+            # Case (a): real undefined ELF symbol + libsimple_rt.a -> true; without libsimple_rt.a -> false
+            expect(native_objects_reference_smf_host_table_v1([loader_o, rt_a, vulkan_a])).to_equal(true)
+            expect(native_objects_reference_smf_host_table_v1([loader_o, vulkan_a])).to_equal(false)
+
+            # CC fallback args wrap ONLY libsimple_rt.a and leave loader.o and libsimple_vulkan_provider.a unwrapped
+            val linux_cc = cc_fallback_object_args_for_os_v1([loader_o, rt_a, vulkan_a], "linux")
+            expect(linux_cc).to_equal([loader_o, "-Wl,--whole-archive", rt_a, "-Wl,--no-whole-archive", vulkan_a])
+
+            val fbsd_cc = cc_fallback_object_args_for_os_v1([loader_o, rt_a, vulkan_a], "freebsd")
+            expect(fbsd_cc).to_equal([loader_o, "-Wl,--whole-archive", rt_a, "-Wl,--no-whole-archive", vulkan_a])
+
+            val mingw_cc = cc_fallback_object_args_for_os_v1([loader_o, rt_a, vulkan_a], "windows-mingw")
+            expect(mingw_cc).to_equal([loader_o, "-Wl,--whole-archive", rt_a, "-Wl,--no-whole-archive", vulkan_a])
+
+            val macos_cc = cc_fallback_object_args_for_os_v1([loader_o, rt_a, vulkan_a], "macos")
+            expect(macos_cc).to_equal([loader_o, "-Wl,-force_load," + rt_a, vulkan_a])
+
+            # Direct linker args wrap ONLY libsimple_rt.a
+            val linux_direct = direct_unix_object_args_v1([loader_o, rt_a, vulkan_a], "linux", true, true)
+            expect(linux_direct).to_equal(["--start-group", loader_o, "--whole-archive", rt_a, "--no-whole-archive", vulkan_a, "--end-group"])
+
+            val macos_direct = direct_unix_object_args_v1([loader_o, rt_a, vulkan_a], "macos", false, true)
+            expect(macos_direct).to_equal([loader_o, "-force_load", rt_a, vulkan_a])
+
+            # Case (b): string literal ONLY -> must NOT trigger whole-archive
+            expect(native_objects_reference_smf_host_table_v1([literal_o, rt_a, vulkan_a])).to_equal(false)
+            val literal_cc = cc_fallback_object_args_for_os_v1([literal_o, rt_a, vulkan_a], "linux")
+            expect(literal_cc).to_equal([literal_o, rt_a, vulkan_a])
+
+            # Case (c): plain object with no reference -> must NOT trigger whole-archive
+            expect(native_objects_reference_smf_host_table_v1([plain_o, rt_a])).to_equal(false)
+            val plain_cc = cc_fallback_object_args_for_os_v1([plain_o, rt_a], "linux")
+            expect(plain_cc).to_equal([plain_o, rt_a])
+
+            val _rm = dir_remove_all(tmp)
+
+        it "pulls unrooted runtime archive members into the weak host table while gc-sections drops dead code":
+            val tmp = _make_temp_dir_v1("reallink")
+            val unrooted_c = "{tmp}/rt_unrooted.c"
+            val unrooted_o = "{tmp}/rt_unrooted.o"
+            val table_c = "{tmp}/rt_host_table.c"
+            val table_o = "{tmp}/rt_host_table.o"
+            val main_c = "{tmp}/main_smf.c"
+            val main_o = "{tmp}/main_smf.o"
+            val rt_a = "{tmp}/libsimple_rt.a"
+            val base_bin = "{tmp}/baseline_smf"
+            val fixed_bin = "{tmp}/fixed_smf"
+
+            val ok_u = _compile_c_obj_v1(unrooted_c, unrooted_o,
+                "#include <stdint.h>\nint64_t rt_unrooted_probe(void) { return 7319; }\nint64_t rt_dead_unreferenced_fn(void) { return 9999; }\n",
+                ["-ffunction-sections", "-fdata-sections"])
+            val ok_t = _compile_c_obj_v1(table_c, table_o,
+                "#include <stdint.h>\n#include <string.h>\nextern int64_t rt_unrooted_probe(void) __attribute__((weak));\nvoid *spl_host_symbol_address_v1(const char *name) {\n    if (strcmp(name, \"rt_unrooted_probe\") == 0) { return (void *)rt_unrooted_probe; }\n    return (void *)0;\n}\n",
+                ["-ffunction-sections", "-fdata-sections"])
+            val ok_m = _compile_c_obj_v1(main_c, main_o,
+                "#include <stdint.h>\n#include <stdio.h>\nextern void *spl_host_symbol_address_v1(const char *name);\ntypedef int64_t (*probe_fn)(void);\nint main(void) {\n    void *p = spl_host_symbol_address_v1(\"rt_unrooted_probe\");\n    if (!p) { printf(\"probe=NULL\\n\"); return 2; }\n    printf(\"probe=%lld\\n\", (long long)((probe_fn)p)());\n    return 0;\n}\n",
+                ["-ffunction-sections", "-fdata-sections"])
+            expect(ok_u).to_equal(true)
+            expect(ok_t).to_equal(true)
+            expect(ok_m).to_equal(true)
+
+            val (_ar_out, _ar_err, ar_code) = process_run("ar", ["rcs", rt_a, table_o, unrooted_o])
+            expect(ar_code).to_equal(0)
+
+            # Verify internal-linker archive extraction parity extracts both ELF members
+            val extracted = _ar_extract_elf_members_v1(file_read_bytes(rt_a))
+            expect(extracted.is_ok()).to_equal(true)
+            expect(extracted.unwrap().len()).to_equal(2)
+
+            # Baseline without --whole-archive: weak reference fails to extract rt_unrooted.o
+            val (_bl_out, _bl_err, bl_code) = process_run("clang", [main_o, rt_a, "-Wl,--gc-sections", "-o", base_bin])
+            expect(bl_code).to_equal(0)
+            val (base_stdout, _base_stderr, base_rc) = process_run(base_bin, [])
+            expect(base_rc).to_equal(2)
+            expect(base_stdout.contains("probe=NULL")).to_equal(true)
+
+            # Fixed link using generated cc_fallback_object_args_for_os_v1 + --gc-sections
+            val obj_args = cc_fallback_object_args_for_os_v1([main_o, rt_a], "linux")
+            expect(obj_args).to_equal([main_o, "-Wl,--whole-archive", rt_a, "-Wl,--no-whole-archive"])
+
+            var link_args: [text] = []
+            for a in obj_args:
+                link_args.push(a)
+            link_args.push("-Wl,--gc-sections")
+            link_args.push("-o")
+            link_args.push(fixed_bin)
+            val (_fx_out, _fx_err, fx_code) = process_run("clang", link_args)
+            expect(fx_code).to_equal(0)
+
+            val (fixed_stdout, _fixed_stderr, fixed_rc) = process_run(fixed_bin, [])
+            expect(fixed_rc).to_equal(0)
+            expect(fixed_stdout.contains("probe=7319")).to_equal(true)
+
+            # Verify rt_unrooted_probe is retained and dead function is garbage-collected by --gc-sections
+            val (nm_out, _nm_err, nm_code) = process_run("nm", ["-g", fixed_bin])
+            expect(nm_code).to_equal(0)
+            expect(nm_out.contains("rt_unrooted_probe")).to_equal(true)
+            expect(nm_out.contains("rt_dead_unreferenced_fn")).to_equal(false)
+
+            # End-to-end link_to_native verification through the real linker wrapper (external lld)
+            val e2e_bin = "{tmp}/e2e_link_to_native"
+            val prev_linker = env_get("SIMPLE_LINKER")
+            env_set("SIMPLE_LINKER", "lld")
+            var cfg = NativeLinkConfig.default()
+            cfg.runtime_path = "none"
+            cfg.pie = true
+            val e2e_res = link_to_native([main_o, rt_a], e2e_bin, cfg)
+            _restore_env_v1("SIMPLE_LINKER", prev_linker)
+            expect(e2e_res.is_ok()).to_equal(true)
+            val (e2e_stdout, _e2e_stderr, e2e_rc) = process_run(e2e_bin, [])
+            expect(e2e_rc).to_equal(0)
+            expect(e2e_stdout.contains("probe=7319")).to_equal(true)
+            val (e2e_nm, _e2e_nm_err, e2e_nm_rc) = process_run("nm", ["-g", e2e_bin])
+            expect(e2e_nm_rc).to_equal(0)
+            expect(e2e_nm.contains("rt_unrooted_probe")).to_equal(true)
+            expect(e2e_nm.contains("rt_dead_unreferenced_fn")).to_equal(false)
+
+            # End-to-end link_to_native verification through the internal ELF linker (SIMPLE_LINKER=internal)
+            val int_bin = "{tmp}/e2e_internal_elf"
+            env_set("SIMPLE_LINKER", "internal")
+            val int_res = link_to_native([main_o, rt_a], int_bin, cfg)
+            _restore_env_v1("SIMPLE_LINKER", prev_linker)
+            expect(int_res.is_ok()).to_equal(true)
+            val (int_stdout, _int_stderr, int_rc) = process_run(int_bin, [])
+            expect(int_rc).to_equal(0)
+            expect(int_stdout.contains("probe=7319")).to_equal(true)
+
+            val _rm = dir_remove_all(tmp)

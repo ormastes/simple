@@ -1,0 +1,70 @@
+use std.spec
+use std.io_runtime.{env_get_opt, env_set_process, env_remove_process}
+use compiler.backend.linker.msvc.{
+    MsvcConfig,
+    msvc_is_lld_link,
+    msvc_has_opt_flag,
+    msvc_has_threads_flag,
+    msvc_resolved_link_threads,
+    msvc_apply_lld_thread_flag
+}
+
+describe "MSVC/lld-link thread and memory flag helpers":
+    it "detects lld-link by basename case-insensitively and rejects link.exe":
+        expect(msvc_is_lld_link("C:/LLVM/bin/lld-link.exe")).to_be(true)
+        expect(msvc_is_lld_link("C:\\LLVM\\bin\\LLD-LINK.EXE")).to_be(true)
+        expect(msvc_is_lld_link("lld-link")).to_be(true)
+        expect(msvc_is_lld_link("C:/VS/VC/Tools/MSVC/14.44/bin/Hostx64/x64/link.exe")).to_be(false)
+        expect(msvc_is_lld_link("C:/lld-link-dir/link.exe")).to_be(false)
+
+    it "detects explicit /OPT: and -OPT: flags case-insensitively":
+        expect(msvc_has_opt_flag(["/OPT:NOREF"])).to_be(true)
+        expect(msvc_has_opt_flag(["\"-opt:ref,noicf\""])).to_be(true)
+        expect(msvc_has_opt_flag(["/OPT:REF,ICF"])).to_be(true)
+        expect(msvc_has_opt_flag(["/DEBUG:NONE", "/NOLOGO"])).to_be(false)
+
+    it "detects explicit /threads: and -threads: flags case-insensitively":
+        expect(msvc_has_threads_flag(["/threads:2"])).to_be(true)
+        expect(msvc_has_threads_flag(["\"-THREADS:4\""])).to_be(true)
+        expect(msvc_has_threads_flag(["/NOLOGO", "/OPT:REF,ICF"])).to_be(false)
+
+    it "preserves explicit /OPT: overrides in MsvcConfig.build_args":
+        var config = MsvcConfig.default()
+        config.extra_args = ["/OPT:REF,NOICF"]
+        val args = config.build_args("a.exe", ["a.obj"])
+        expect(args.contains("/OPT:REF,NOICF")).to_be(true)
+        expect(args.contains("/OPT:REF,ICF")).to_be(false)
+
+    it "never appends /threads: for link.exe and preserves explicit /threads: for lld-link":
+        val base_args = ["/OUT:a.exe", "/NOLOGO"]
+        val msvc_args = msvc_apply_lld_thread_flag("C:/VS/bin/link.exe", base_args, 20)
+        expect(msvc_has_threads_flag(msvc_args)).to_be(false)
+        val explicit_args = msvc_apply_lld_thread_flag("C:/LLVM/bin/lld-link.exe", ["/OUT:a.exe", "/threads:6"], 20)
+        expect(explicit_args.contains("/threads:6")).to_be(true)
+        expect(explicit_args.len()).to_equal(2)
+
+    it "defaults to 0 threads for small links when unbounded and 2 for large links":
+        val prev_threads = env_get_opt("SIMPLE_LINK_THREADS")
+        val prev_single = env_get_opt("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY")
+        val prev_cap = env_get_opt("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
+        val _r1 = env_remove_process("SIMPLE_LINK_THREADS")
+        val _r2 = env_remove_process("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY")
+        val _r3 = env_remove_process("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
+        val small = msvc_resolved_link_threads(4)
+        val edge = msvc_resolved_link_threads(8)
+        val large = msvc_resolved_link_threads(20)
+        val _s0 = env_set_process("SIMPLE_LINK_THREADS", "0")
+        val _sl = env_set_process("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", "1")
+        val uncapped = msvc_resolved_link_threads(20)
+        val _cr1 = env_remove_process("SIMPLE_LINK_THREADS")
+        val _cr2 = env_remove_process("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY")
+        if val v = prev_threads:
+            val _s1 = env_set_process("SIMPLE_LINK_THREADS", v)
+        if val v = prev_single:
+            val _s2 = env_set_process("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", v)
+        if val v = prev_cap:
+            val _s3 = env_set_process("SIMPLE_PROCESS_TREE_RSS_CAP_KIB", v)
+        expect(small).to_equal(0)
+        expect(edge).to_equal(0)
+        expect(large).to_equal(2)
+        expect(uncapped).to_equal(0)

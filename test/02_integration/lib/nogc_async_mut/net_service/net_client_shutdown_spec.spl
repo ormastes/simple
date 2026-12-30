@@ -1,0 +1,37 @@
+"""
+## Purpose and audience
+Purpose: Prove that ending a network client ends what is its own and nothing else.
+Audience: authors of clients and servers on std.nogc_async_mut.net_service.client.
+**Plan:** doc/03_plan/os/services/network_in_library_plan_2026-12-23.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — one owner for network access.
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.net_service.client.{NetClient, NetErrorKind, net_client_limits_default, net_target_plain}
+
+describe "NetClient.shutdown":
+    it "leaves the driver of another owner and its operations alone":
+        var driver = IoDriver.new()
+        val timer = driver.submit_timeout(20)
+        var client = NetClient.new(driver, net_client_limits_default())
+        val connect = client.begin_connect(net_target_plain("127.0.0.1", 9, 5000)).unwrap()
+        client.shutdown()
+
+        expect(client.result(connect).unwrap_err().kind == NetErrorKind.Cancelled).to_equal(true)
+        var ended: [i64] = []
+        var rounds = 0
+        while rounds < 20 and ended.len() == 0:
+            val count = driver.poll_count(8, 100)
+            for i in 0..count: ended.push(driver.poll_id(i))
+            driver.release_completions()
+            rounds = rounds + 1
+        expect(ended).to_equal([timer])
+        driver.close()
+
+    it "refuses to begin anything afterwards":
+        var client = NetClient.standalone(net_client_limits_default())
+        client.shutdown()
+        client.shutdown()
+        val refused = client.begin_connect(net_target_plain("127.0.0.1", 9, 1000))
+        expect(refused.unwrap_err().kind == NetErrorKind.Closed).to_equal(true)

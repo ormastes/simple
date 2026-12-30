@@ -4,16 +4,26 @@
 # The user provides a tool handler callback; built-in methods (initialize,
 # tools/list, resources/list, prompts/list, ping) are handled automatically.
 
-use std.mcp_sdk.core.json.{LB, RB, Q, jp, js, jo1, extract_json_value, extract_nested_string}
+use std.mcp_sdk.core.json.{LB, RB, Q, jp, js, jo1, extract_json_value, extract_nested_string, extract_top_level_field_raw, unescape_json_string}
 use std.mcp_sdk.core.jsonrpc.{jsonrpc_result, jsonrpc_error}
 use std.mcp_sdk.transport.stdio.{read_stdin_message, write_stdout_message}
 use std.mcp_sdk.server.builder.{ServerConfig, server_build_init_result, server_build_tools_list, server_build_resources_list, server_build_prompts_list}
+use std.common.code_mode.mcp_adapter.{cm_code_mode_tools_list_result_json}
 
 # --- Caches ---
 var ROUTER_INIT_CACHE = ""
 var ROUTER_TOOLS_CACHE = ""
 var ROUTER_RESOURCES_CACHE = ""
 var ROUTER_PROMPTS_CACHE = ""
+var ROUTER_CODE_MODE: bool = false
+
+fn router_set_code_mode(enabled: bool):
+    ROUTER_CODE_MODE = enabled
+    ROUTER_INIT_CACHE = ""
+    ROUTER_TOOLS_CACHE = ""
+
+fn router_is_code_mode() -> bool:
+    ROUTER_CODE_MODE
 
 # Dispatch a single MCP method, returning the response JSON.
 # tool_handler is called for tools/call with (id, tool_name, body) -> response.
@@ -28,6 +38,8 @@ fn dispatch_method(cfg: ServerConfig, method: text, id: text) -> text:
     elif method == "initialized":
         return ""
     elif method == "tools/list":
+        if ROUTER_CODE_MODE:
+            return jsonrpc_result(id, cm_code_mode_tools_list_result_json())
         if ROUTER_TOOLS_CACHE == "":
             ROUTER_TOOLS_CACHE = server_build_tools_list(cfg)
         return jsonrpc_result(id, ROUTER_TOOLS_CACHE)
@@ -73,19 +85,18 @@ fn server_loop(cfg: ServerConfig):
         val line = read_stdin_message()
         if line == "":
             return
-        val method = extract_json_value(line, "method")
-        # Remove surrounding quotes if present
-        var clean_method = method
-        if clean_method.starts_with("\""):
-            clean_method = clean_method.substring(1)
-        if clean_method.ends_with("\""):
-            clean_method = clean_method.substring(0, clean_method.byte_len() - 1)
+        val raw_method = extract_top_level_field_raw(line, "method")
+        var clean_method = ""
+        if raw_method.byte_len() >= 2 and raw_method.starts_with("\"") and raw_method.ends_with("\""):
+            clean_method = unescape_json_string(raw_method.substring(1, raw_method.byte_len() - 1))
 
-        val id = extract_json_value(line, "id")
+        val id = extract_top_level_field_raw(line, "id")
         val response = dispatch_method(cfg=cfg, method=clean_method, id=id)
         if response == "EXIT":
             return
-        if response != "":
+        if response == "DISPATCH_TOOL" or response == "DISPATCH_RESOURCE" or response == "DISPATCH_PROMPT":
+            write_stdout_message(jsonrpc_error(id, -32601, "Method not implemented: " + clean_method))
+        elif response != "":
             write_stdout_message(response)
 
 # Clear all router caches (useful for dynamic tool registration)
@@ -111,6 +122,8 @@ fn handle_method(cfg: ServerConfig, method: text, id: text, body: text) -> text:
     elif method == "initialized":
         return ""
     elif method == "tools/list":
+        if ROUTER_CODE_MODE:
+            return jsonrpc_result(id, cm_code_mode_tools_list_result_json())
         if ROUTER_TOOLS_CACHE == "":
             ROUTER_TOOLS_CACHE = server_build_tools_list(cfg)
         return jsonrpc_result(id, ROUTER_TOOLS_CACHE)
@@ -146,29 +159,39 @@ fn handle_method(cfg: ServerConfig, method: text, id: text, body: text) -> text:
 # Paginated tools/list response. Parses cursor from "offset:N" format.
 # Returns full JSON-RPC response with tools array and optional nextCursor.
 fn handle_tools_list_paginated(cfg: ServerConfig, id: text, cursor: text, page_size: i64) -> text:
-    var offset = 0
-    if cursor != "":
-        if cursor.starts_with("offset:"):
-            val cursor_value = cursor.substring(7)
-            # Parse offset integer
-            var parsed = 0
-            var valid = true
-            var ci = 0
-            while ci < cursor_value.len():
-                val ch = cursor_value[ci]
-                if ch >= '0' and ch <= '9':
-                    parsed = parsed * 10 + (ch as int - '0' as int)
-                else:
+    var offset: i64 = 0
+    if cursor != "" and cursor.starts_with("offset:"):
+        val cursor_value = cursor.substring(7)
+        val clen = cursor_value.byte_len()
+        var parsed: i64 = 0
+        var valid = clen > 0
+        val max_i64: i64 = 9223372036854775807
+        var ci = 0
+        while ci < clen:
+            val b = cursor_value.byte_at(ci)
+            if b >= 48 and b <= 57:
+                val digit = b - 48
+                if parsed > (max_i64 - digit) / 10:
                     valid = false
-                ci = ci + 1
-            if valid and cursor_value.len() > 0:
-                offset = parsed
+                    break
+                parsed = parsed * 10 + digit
+            else:
+                valid = false
+                break
+            ci = ci + 1
+        if valid:
+            offset = parsed
 
     val total = cfg.tool_schemas.len()
-    var end_idx = offset + page_size
-    if end_idx > total:
-        end_idx = total
-    val has_more = end_idx < total
+    if offset > total:
+        offset = total
+    var end_idx = offset
+    if page_size > 0:
+        if page_size >= total - offset:
+            end_idx = total
+        else:
+            end_idx = offset + page_size
+    val has_more = page_size > 0 and end_idx < total
 
     var parts = []
     var ti = offset

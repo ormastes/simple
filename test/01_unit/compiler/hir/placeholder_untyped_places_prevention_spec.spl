@@ -1,0 +1,91 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-UNIT
+# Prevention for placeholder_callback_accepted_by_untyped_places_2026-12-24:
+# legitimate function-typed receivers, containers, explicit lambdas in Ok/Some,
+# higher-order function values, user methods named push/set/contains, and
+# declared untyped higher-order functions must stay accepted.
+
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.common.config.{Logger}
+
+val DECLS = """fn dbl(x: i64) -> i64: x * 2
+fn apply(f: fn(i64) -> i64, x: i64) -> i64: f(x)
+fn apply5(f: fn(i64) -> i64) -> i64: f(5)
+fn call_once(f):
+    f(10)
+class C:
+    n: i64
+    fn ap(f: fn(i64) -> i64) -> i64:
+        f(self.n)
+class CallbackBox:
+    n: i64
+    fn push(f: fn(i64) -> i64) -> i64:
+        f(self.n)
+    fn set(k: text, f: fn(i64) -> i64) -> i64:
+        f(self.n)
+    fn contains(pred: fn(i64) -> bool) -> bool:
+        pred(self.n)
+"""
+
+fn hir_errors(name: text, body: text) -> text:
+    val parsed = parse_full_frontend(DECLS + body, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val _ = lowering.lower_module(parsed)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        if not e.message.starts_with("[W-"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+describe "placeholder untyped-places prevention: valid callback uses stay accepted":
+    it "accepts constructor receiver function methods, typed callback containers, explicit lambdas, and higher-order function values":
+        val body = """fn main():
+    val a = C(n: 4).ap(_1 + 1)
+    var fns: [fn(i64) -> i64] = []
+    fns.push(_1 + 1)
+    var dm: Dict<text, fn(i64) -> i64> = {}
+    dm.set("inc", _1 + 1)
+    var untyped_xs = []
+    untyped_xs.push(\\x: x + 1)
+    var untyped_d = {}
+    untyped_d.set("inc", \\x: x + 1)
+    val ok_lam = Ok(\\x: x + 1)
+    val some_lam = Some(\\x: x + 1)
+    val opt_fn: (fn(i64) -> i64)? = Some(\\x: x + 1)
+    val ho: fn(fn(i64) -> i64) -> i64 = apply5
+    val b = ho(_1 + 1)
+    val f = _1 * 2
+    val run = apply(_1, 5)
+    val c = run(f)
+    val d = call_once(_1 + 1)
+    val box = CallbackBox(n: 3)
+    val bp = box.push(_1 + 1)
+    val bs = box.set("k", _1 + 1)
+    val bc = box.contains(_1 > 2)
+    print "{a} {b} {c} {d} {bp} {bs} {bc} {fns.len()} {untyped_xs.len()}"
+"""
+        expect(hir_errors("pup_prev_ok", body)).to_equal("")
+
+    it "rejects explicit lambdas inside Result<i64, text> Ok payload":
+        val bad = "fn main():\n    val r: Result<i64, text> = Ok(\\x: x + 1)\n    print r\n"
+        expect(hir_errors("pup_prev_res_lam", bad)).to_contain("E-HIR-LAMBDA-001")
+
+    if host_os() != "linux":
+        skip("executes constructor receiver callback C(n: 4).ap(_1 + 1) natively", "the link line uses Linux linker flags")
+    else:
+        it "executes constructor receiver callback C(n: 4).ap(_1 + 1) natively":
+            val src = """class C:
+    n: i64
+    fn ap(f: fn(i64) -> i64) -> i64:
+        f(self.n)
+fn main() -> i64:
+    print C(n: 4).ap(_1 + 1)
+    0
+"""
+            expect(native_program_output(src, "pup_prev_ctor_ap")).to_equal("5\n")

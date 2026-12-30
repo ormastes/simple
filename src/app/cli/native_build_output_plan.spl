@@ -1,13 +1,16 @@
 # Lightweight output intent shared by the coordinator and authoritative worker.
-use app.io.env_ops.{env_set}
+use app.io.env_ops.{env_get, env_set}
 use compiler.common.driver_core_modes.{OutputFormat, driver_output_format_native,
     driver_output_format_both, driver_output_format_is_both}
 use compiler.driver.driver_build.smf_staged_parts_v1.{smf_staged_output_format_refusal_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_is_value_consuming_flag, native_build_entry_and_sources_v1}
 
-pub fn native_build_output_format_v1(build_mode: text, emit_smf: bool,
-        explicit_native_output: bool, native_group: bool) -> OutputFormat:
-    if emit_smf or (build_mode == "dynload" and not explicit_native_output and not native_group):
+# The only place that decides whether native-build writes an SMF next to the
+# native output. No build mode does so on its own: `run` cannot use the copy
+# (bug smf_cached_run_always_falls_back_to_source_2026-12-25). compile_targets
+# publishes this decision to the worker processes as SIMPLE_NATIVE_EMIT_SMF.
+pub fn native_build_output_format_v1(emit_smf: bool) -> OutputFormat:
+    if emit_smf:
         return driver_output_format_both()
     driver_output_format_native()
 
@@ -18,6 +21,8 @@ pub fn native_build_apply_failure_policy_v1(args: [text]):
     var index = 0
     while index < args.len():
         val arg = args[index]
+        if arg == "--":
+            break
         if native_build_is_value_consuming_flag(arg):
             index = index + 2
             continue
@@ -39,6 +44,8 @@ pub fn native_build_whole_source_requested_v1(args: [text]) -> bool:
     var index = 0
     while index < args.len():
         val arg = args[index]
+        if arg == "--":
+            break
         if native_build_is_value_consuming_flag(arg):
             index = index + 2
             continue
@@ -55,17 +62,20 @@ pub fn native_build_parse_sharding_arg_v1(args: [text]) -> text:
 
     Environment-based parse-sharding control was removed: default builds
     return "" (file -> obj default, keeping HIR worker sizing enabled without
-    spawning parse shards). Only explicit --parse-sharding / --parse-sharding=1
-    enables parse shards, and --no-parse-sharding / --parse-sharding=0 returns "0".
+    spawning parse shards). Only explicit --parse-sharding / --parse-sharding=1 /
+    --parse-sharding=true enables parse shards, and --no-parse-sharding /
+    --parse-sharding=0 returns "0". Scanning stops at "--".
     """
     var selected = ""
     var index = 0
     while index < args.len():
         val arg = args[index]
+        if arg == "--":
+            break
         if native_build_is_value_consuming_flag(arg) and index + 1 < args.len():
             index = index + 2
             continue
-        if arg == "--parse-sharding" or arg == "--parse-sharding=1":
+        if arg == "--parse-sharding" or arg == "--parse-sharding=1" or arg == "--parse-sharding=true":
             selected = "1"
         elif arg == "--no-parse-sharding" or arg == "--parse-sharding=0":
             selected = "0"
@@ -75,31 +85,151 @@ pub fn native_build_parse_sharding_arg_v1(args: [text]) -> text:
 # reason: CLI flag + debug opt-in predicate over raw argv and SIMPLE_ALLOW_PHASED_DEBUG_BUILD
 @allow(primitive_api)
 pub fn native_build_parse_sharding_debug_admitted_v1(args: [text], allow_phased_debug_env: text) -> bool:
-    """Require both explicit CLI --parse-sharding(=1) and SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
+    """Permanently refuse phase-split parse sharding even when SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
 
-    Phase-split parse shards contradict the default one-process-per-file
-    (file -> obj) pipeline and are retired for production/bootstrap builds
-    (bug stage2_parse_shard_child_av_large_closure_2026-11-02). Without
-    SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1, parse-shard fan-out fails closed to 0.
+    Only the per-file (file -> obj) pipeline is supported; phased/sharded
+    parse-shard fan-out is permanently disabled.
     """
-    native_build_parse_sharding_arg_v1(args) == "1" and allow_phased_debug_env == "1"
+    val _unused_args = args
+    val _unused_env = allow_phased_debug_env
+    false
+
+# reason: CLI flag + environment predicate enforcing file -> obj only and unconditional phased refusal
+@allow(primitive_api)
+fn native_build_phased_route_refusal_reason_v1(
+    args: [text],
+    file_workers_env: text,
+    hir_sharding_env: text,
+    mir_sharding_env: text,
+    mir_shard_count_env: text = "",
+    whole_program_env: text = "__ENV__"
+) -> text:
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--":
+            break
+        if arg == "--build-mode":
+            if index + 1 < args.len() and args[index + 1] == "phased":
+                return "refused: (USER APPROVAL REQUIRED) --build-mode=phased (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported"
+            index = index + 2
+            continue
+        if arg == "--compile-mode":
+            if index + 1 < args.len() and (args[index + 1] == "shard" or args[index + 1] == "phase"):
+                return "refused: (USER APPROVAL REQUIRED) --compile-mode=shard (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported"
+            index = index + 2
+            continue
+        if native_build_is_value_consuming_flag(arg):
+            index = index + 2
+            continue
+        if arg == "--build-mode=phased":
+            return "refused: (USER APPROVAL REQUIRED) --build-mode=phased (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported"
+        if arg == "--compile-mode=shard" or arg == "--compile-mode=phase":
+            return "refused: (USER APPROVAL REQUIRED) --compile-mode=shard (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported"
+        if arg == "--no-file-workers":
+            return "refused: (USER APPROVAL REQUIRED) --no-file-workers (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported"
+        if arg == "--hir-shards" or arg.starts_with("--hir-shards="):
+            return "refused: (USER APPROVAL REQUIRED) --hir-shards (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported"
+        if arg == "--mir-parallel" or arg.starts_with("--mir-parallel="):
+            return "refused: (USER APPROVAL REQUIRED) --mir-parallel (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported"
+        if arg == "--parse-shards" or arg.starts_with("--parse-shards="):
+            return "refused: (USER APPROVAL REQUIRED) --parse-shards (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported"
+        index = index + 1
+    if native_build_parse_sharding_arg_v1(args) == "1":
+        return "refused: (USER APPROVAL REQUIRED) --parse-sharding (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj builds are supported"
+    val mir_shard_count = mir_shard_count_env.trim()
+    if mir_shard_count != "" and mir_shard_count != "0":
+        return "refused: (USER APPROVAL REQUIRED) SIMPLE_MIR_SHARD_COUNT={mir_shard_count} selects phased HIR/MIR/OBJ sharding, which is permanently disabled; only file -> obj builds are supported"
+    val whole_program_raw = if whole_program_env == "__ENV__":
+        (env_get("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "").trim()
+    else:
+        whole_program_env.trim()
+    if whole_program_raw != "" and whole_program_raw != "0":
+        return "refused: (USER APPROVAL REQUIRED) SIMPLE_BOOTSTRAP_WHOLE_PROGRAM={whole_program_raw} selects whole-program compilation, which is permanently disabled; only file -> obj builds are supported"
+    val fw_raw = file_workers_env.trim()
+    val fw = if fw_raw == "": "1" else: fw_raw
+    if fw != "1" and fw != "0":
+        return "refused: (USER APPROVAL REQUIRED) SIMPLE_FILE_WORKERS={fw} is invalid (boolean flag: 1=file -> obj default, 0=debug-only); use --threads or SIMPLE_NATIVE_BUILD_THREADS for worker count"
+    val hir = hir_sharding_env.trim()
+    val mir = mir_sharding_env.trim()
+    if hir == "1" or mir == "1":
+        val which = if hir == "1" and mir == "1":
+            "SIMPLE_HIR_SHARDING=1 and SIMPLE_MIR_SHARDING=1"
+        elif hir == "1":
+            "SIMPLE_HIR_SHARDING=1"
+        else:
+            "SIMPLE_MIR_SHARDING=1"
+        return "refused: (USER APPROVAL REQUIRED) {which} selects the phased HIR/MIR/OBJ route, which is permanently disabled; only file -> obj builds are supported"
+    if fw == "0":
+        if hir != "0" or mir != "0":
+            return "refused: (USER APPROVAL REQUIRED) SIMPLE_FILE_WORKERS=0 requires both SIMPLE_HIR_SHARDING=0 and SIMPLE_MIR_SHARDING=0 for direct single-unit builds (phased HIR/MIR/OBJ is permanently disabled; only file -> obj builds are supported)"
+        return ""
+    if mir == "0":
+        return "refused: (USER APPROVAL REQUIRED) SIMPLE_MIR_SHARDING=0 with SIMPLE_FILE_WORKERS={fw} skips the file -> obj worker pool into phased compilation, which is permanently disabled; only file -> obj builds are supported"
+    ""
+
+# reason: CLI flag + environment predicate enforcing file -> obj only and unconditional phased refusal
+@allow(primitive_api)
+pub fn native_build_phased_route_debug_gate_v1(
+    args: [text],
+    file_workers_env: text,
+    hir_sharding_env: text,
+    mir_sharding_env: text,
+    allow_phased_debug_env: text,
+    mir_shard_count_env: text = "",
+    whole_program_env: text = "__ENV__"
+) -> text:
+    """Return "" when the requested build route is admitted, or a diagnostic when blocked.
+
+    Default file -> obj / bin / smf routes (including --emit-smf) and direct
+    single-unit SIMPLE_FILE_WORKERS=0 builds with BOTH SIMPLE_HIR_SHARDING=0 and
+    SIMPLE_MIR_SHARDING=0 are admitted. All phased/sharded HIR/MIR/OBJ and
+    whole-program routes fail closed unconditionally even if
+    SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is set.
+    """
+    val fw_raw = file_workers_env.trim()
+    val fw = if fw_raw == "": "1" else: fw_raw
+    if fw != "1" and fw != "0":
+        return "refused: (USER APPROVAL REQUIRED) SIMPLE_FILE_WORKERS={fw} is invalid (boolean flag: 1=file -> obj only); use --threads or SIMPLE_NATIVE_BUILD_THREADS for worker count"
+    val _unused_debug = allow_phased_debug_env
+    native_build_phased_route_refusal_reason_v1(
+        args, file_workers_env, hir_sharding_env, mir_sharding_env, mir_shard_count_env, whole_program_env)
+
+# reason: CLI flag + environment predicate permanently refusing phased HIR/MIR/OBJ pools
+@allow(primitive_api)
+pub fn native_build_phased_pools_admitted_v1(
+    args: [text],
+    file_workers_env: text,
+    hir_sharding_env: text,
+    mir_sharding_env: text,
+    allow_phased_debug_env: text,
+    mir_shard_count_env: text = "",
+    whole_program_env: text = "__ENV__"
+) -> bool:
+    """Always false: phased HIR/MIR/OBJ shard pools are permanently disabled; only file -> obj is supported."""
+    val _unused_args = args
+    val _unused_fw = file_workers_env
+    val _unused_hir = hir_sharding_env
+    val _unused_mir = mir_sharding_env
+    val _unused_debug = allow_phased_debug_env
+    val _unused_cnt = mir_shard_count_env
+    val _unused_wp = whole_program_env
+    false
 
 # reason: CLI flag + environment predicate shared by shard/file-worker scheduling and specs
 @allow(primitive_api)
 pub fn native_build_emit_entry_object_requested_v1(args: [text], emit_object_env: text) -> bool:
     args.contains("--emit-entry-object") or emit_object_env == "entry"
 
-pub fn native_build_mir_output_requires_full_set_v1(args: [text], selective: bool,
-        native_group: bool = false) -> bool:
+pub fn native_build_mir_output_requires_full_set_v1(args: [text], selective: bool) -> bool:
     """True only for an output that still packages from the whole MIR set.
-    Both (default dynload, --emit-smf) records per-module SMF parts as shards
+    Both (--emit-smf) records per-module SMF parts as shards
     emit (compiler.driver.driver_build.smf_staged_parts_v1), so it shards."""
-    if not native_build_mir_output_is_both_v1(args, selective, native_group):
+    if not native_build_mir_output_is_both_v1(args, selective):
         return false
     smf_staged_output_format_refusal_v1(driver_output_format_both()) != ""
 
-pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool,
-        native_group: bool = false) -> bool:
+pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool) -> bool:
     """True when argv is known to select OutputFormat.Both; uncertain argv is
     false (existing worker admission decides). Selective MIR has a separate authoritative lane.
     This is scheduling preflight, not argument validation or lane admission.
@@ -107,7 +237,6 @@ pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool,
     if selective: return false
     var mode = "dynload"
     var emit_smf = false
-    var explicit_native = false
     var index = 0
     while index < args.len():
         val arg = args[index]
@@ -121,9 +250,6 @@ pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool,
             mode = arg.substring(13)
         elif arg == "--emit-smf":
             emit_smf = true
-        elif arg == "--emit-object" or arg == "--emit-entry-object" or
-                arg == "--emit-archive" or arg == "--emit-shared":
-            explicit_native = true
         elif arg.starts_with("-") and not native_build_is_standalone_flag_v1(arg):
             # Recognized inline value options cannot consume a following mode
             # or emit flag. Unknown options may: defer to normal worker parsing.
@@ -132,5 +258,4 @@ pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool,
                 return false
         index = index + 1
     if mode != "dynload" and mode != "one-binary": return false
-    driver_output_format_is_both(native_build_output_format_v1(mode, emit_smf,
-        explicit_native, native_group))
+    driver_output_format_is_both(native_build_output_format_v1(emit_smf))

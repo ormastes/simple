@@ -1,0 +1,105 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# W10-C MIR stmts fixes: f64?<-i64?, u64 literal join shapes, mixed option/record list
+
+Reproducer and prevention specs for:
+- `native_declared_float_option_takes_integer_option_as_bits_2026-12-25`
+- `native_if_match_value_takes_first_arm_type_2026-12-23` (match on text/tuple, nested literal if)
+- `native_undeclared_mixed_option_and_record_list_2026-12-26`
+- `native_dictionary_read_from_list_untyped_crashes_2026-12-26`
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "W10-C MIR stmts fixes (native)":
+    if host_os() != "linux":
+        skip("verifies native LLVM lowering for B2, B3, B4, B7", "the link line uses Linux linker flags")
+    else:
+        it "converts integer option payloads into declared float option slots (B2)":
+            val src =
+                "fn get_opt(c: bool, x: i64?) -> f64?:\n" +
+                "    if c: x else: 0.5\n" +
+                "fn take_f64_opt(o: f64?) -> text:\n" +
+                "    if val v = o:\n" +
+                "        \"\{v\}\"\n" +
+                "    else:\n" +
+                "        \"none\"\n" +
+                "fn main():\n" +
+                "    val x: i64? = 4\n" +
+                "    val n: i64? = None\n" +
+                "    val v: f64? = if true: x else: 0.5\n" +
+                "    val v_direct: f64? = x\n" +
+                "    val v_none: f64? = if true: n else: 0.5\n" +
+                "    val v_elif: f64? = if false: n elif true: x else: 0.5\n" +
+                "    val w = get_opt(true, x)\n" +
+                "    val wn = get_opt(true, n)\n" +
+                "    val i32x: i32? = 7\n" +
+                "    val v32: f64? = i32x\n" +
+                "    print \"\{take_f64_opt(v)}|\{take_f64_opt(v_direct)}|\{take_f64_opt(v_none)}|\{take_f64_opt(v_elif)}|\{take_f64_opt(w)}|\{take_f64_opt(wn)}|\{take_f64_opt(v32)}|\{take_f64_opt(x)}\"\n"
+            expect(native_program_output(src, "w10c_b2_fix")).to_equal("4.0|4.0|none|4.0|4.0|none|7.0|4.0\n")
+
+        it "keeps u64 for literal arms beside u64 in match on text/tuple and nested if (B4)":
+            val src =
+                "fn m_text(t: text, a: u64) -> i64:\n" +
+                "    val s = match t:\n" +
+                "        case \"b\": 1\n" +
+                "        case _: a\n" +
+                "    (s / 2) as i64\n" +
+                "fn m_tuple(k: (i64, i64), a: u64) -> i64:\n" +
+                "    val s = match k:\n" +
+                "        case (1, _): 1\n" +
+                "        case _: a\n" +
+                "    (s / 2) as i64\n" +
+                "fn nested_if(c: bool, d: bool, a: u64) -> i64:\n" +
+                "    val s = if c: (if d: 1 else: 3) else: a\n" +
+                "    (s / 2) as i64\n" +
+                "fn nested_if_first(c: bool, d: bool, a: u64) -> i64:\n" +
+                "    val s = if c: a else: (if d: 1 else: 3)\n" +
+                "    (s / 2) as i64\n" +
+                "fn neg_stays_signed(c: bool, a: u64) -> bool:\n" +
+                "    val s = if c: -1 else: a\n" +
+                "    s < 0\n" +
+                "fn main():\n" +
+                "    val hi: u64 = 9223372036854776808\n" +
+                "    print \"\{m_text(\"z\", hi)}|\{m_tuple((0, 0), hi)}|\{nested_if(false, true, hi)}|\{nested_if_first(true, true, hi)}|\{neg_stays_signed(true, hi)}\"\n"
+            expect(native_program_output(src, "w10c_b4_fix")).to_equal("4611686018427388404|4611686018427388404|4611686018427388404|4611686018427388404|true\n")
+
+        it "does not corrupt option handles when iterating an undeclared mixed option+record list (B7)":
+            val src =
+                "struct Ty:\n" +
+                "    kind: i64\n" +
+                "    name: text\n" +
+                "fn s(k: i64) -> Ty?:\n" +
+                "    Some(Ty(kind: k, name: \"n\"))\n" +
+                "fn none_ty() -> Ty?:\n" +
+                "    None\n" +
+                "fn main():\n" +
+                "    var out = \"\"\n" +
+                "    for known in [s(7), Ty(kind: 8, name: \"b\")]:\n" +
+                "        if val x = known:\n" +
+                "            out = out + \"\{x.kind\}\{x.name\}\"\n" +
+                "        else:\n" +
+                "            out = out + \"-\"\n" +
+                "    var out2 = \"\"\n" +
+                "    for known in [none_ty(), Ty(kind: 5, name: \"c\"), s(9)]:\n" +
+                "        if val x = known:\n" +
+                "            out2 = out2 + \"\{x.kind\}\{x.name\}\"\n" +
+                "        else:\n" +
+                "            out2 = out2 + \"-\"\n" +
+                "    print \"\{out}|\{out2}\"\n"
+            expect(native_program_output(src, "w10c_b7_fix")).to_equal("7n8b|-5c9n\n")
+
+        it "reads len, bracket index, and get from untyped dict bound via first()/last() (B3)":
+            val src =
+                "fn main():\n" +
+                "    val d1: Dict<text, i64> = {\"a\": 7}\n" +
+                "    val ds: [Dict<text, i64>] = [d1]\n" +
+                "    if val v = ds.first().?:\n" +
+                "        print \"\{v.len()}|\{v[\"a\"]}\"\n" +
+                "    if val w = ds.last().?:\n" +
+                "        print \"\{w.len()}|\{w[\"a\"]}\"\n"
+            expect(native_program_output(src, "w10c_b3_check")).to_equal("1|7\n1|7\n")

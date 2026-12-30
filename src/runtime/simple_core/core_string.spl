@@ -80,6 +80,8 @@ extern fn numeric_box_kind(value: i64) -> i64
 extern fn signed_integer_is_valid(value: i64) -> i64
 @unsafe(reason: "owned Simple lossless float projection after numeric validation; contract: total unbox of a numeric runtime value", capabilities: [ffi])
 extern fn rt_value_as_float(value: i64) -> f64
+@unsafe(reason: "owned Simple UInt constructor ABI; contract: exact tagged u64 box result", capabilities: [ffi])
+extern fn rt_value_u64(bits: i64) -> i64
 @unsafe(reason: "owned Simple UInt projection after numeric membership validation; contract: total unbox of a numeric runtime value", capabilities: [ffi])
 extern fn rt_value_as_u64(value: i64) -> i64
 @unsafe(reason: "process termination ABI; never returns; contract: terminates the process, never returns", capabilities: [ffi])
@@ -92,6 +94,8 @@ extern fn rt_enum_discriminant(value: i64) -> i64
 extern fn rt_enum_id(value: i64) -> i64
 @unsafe(reason: "raw tagged enum projection ABI; contract: caller supplies enum-tagged value", capabilities: [ffi])
 extern fn rt_enum_payload(value: i64) -> i64
+@unsafe(reason: "owned Simple typed-struct metadata query; returns nominal type id for tag 1 or value-struct byte size for tag 5", capabilities: [ffi])
+extern fn rt_struct_type_id(value: i64) -> i64
 # UTF-8 slice-boundary audit, stage 1 (COUNTING ONLY). Level-gated by
 # SIMPLE_UTF8_SLICE_AUDIT and DEFAULT OFF; defined in
 # src/runtime/runtime_simd_utf8.c, which owns the validator this tier has no
@@ -666,13 +670,13 @@ fn remove_string_record_locked(record: i64, ptr: i64):
         string_registry_occupied = 0
         string_char_cursor_reset()
 
-# Transient-string support (2026-08-31, spec: runtime_native.c
-# RT_CORE_STRING_FLAG_TRANSIENT on RtCoreString.reserved). The pure-lane
-# string header keeps its kind magic in the LOW 32 bits of the first word
-# (string_ptr masks with 4294967295), so bit 32 of that word is free and
-# carries the transient flag here. This lane has no shared short cache or
-# literal intern, so C's RT_CORE_STRING_FLAG_SHARED exemption has no
-# pure-lane counterpart (nothing ever sets shared).
+# Transient and shared string flags (spec: runtime_native.c
+# RT_CORE_STRING_FLAG_TRANSIENT / RT_CORE_STRING_FLAG_SHARED on
+# RtCoreString.reserved). The pure-lane string header keeps its kind magic in
+# the LOW 32 bits of word 0 (string_ptr masks with 4294967295), bit 32 is the
+# transient flag, bits 33-34 are the lazy is-ASCII cache, and bit 35 is the
+# shared flag (set on rt_string_new_literal and len <= 1 strings so
+# rt_string_free and scope-end reclamation always refuse them, matching C/Rust).
 
 # On the Linux AArch64 pthread lane the low four bytes are immutable after
 # publication. Reading only these bytes keeps kind probes independent of
@@ -717,8 +721,24 @@ fn string_transient_flag(ptr: i64) -> i64:
 # ADR-005 is-ASCII cache, also in the free high bits of header word 0:
 # bit 33 = state computed, bit 34 = every byte < 128. Computed once, lazily,
 # by the first char-indexed read (strings are immutable once returned).
+# Bit 35 = shared/immortal string flag (matching C's RT_CORE_STRING_FLAG_SHARED
+# and Rust's RT_STRING_FLAG_SHARED; fits in byte 4 for AArch64 byte-locked updates).
 val STRING_ASCII_KNOWN_BIT = 8589934592
 val STRING_ASCII_YES_BIT = 17179869184
+val STRING_SHARED_BIT = 34359738368
+
+fn string_shared_flag(ptr: i64) -> i64:
+    return string_flags_locked(ptr) & STRING_SHARED_BIT
+
+fn mark_string_shared(value: i64):
+    val held = string_metadata_enter()
+    val ptr = registered_string_ptr_locked(value)
+    if ptr > 0:
+        # Shared strings are never reclaimed by rt_string_free or transient
+        # scope end: clear the transient bit and set STRING_SHARED_BIT together.
+        val word = string_flags_locked(ptr)
+        string_write_flags_locked(ptr, (word & -4294967297) | STRING_SHARED_BIT)
+    string_metadata_leave(held)
 
 # 1 = all-ASCII, 0 = contains a non-ASCII byte. O(len) once, then O(1).
 fn string_ascii_state(ptr: i64) -> i64:
@@ -771,9 +791,9 @@ fn string_promote_clear_locked(ptr: i64) -> i64:
     string_write_flags_locked(ptr, word & -4294967297)
     return 1
 
-# Same caller-owned unique-reference contract as the public C primitive.
-# This lane has no shared short-string/literal cache (see above). A borrowed
-# data pointer or retired/non-string handle is refused, never guessed freeable.
+# Same caller-owned unique-reference contract as the public C/Rust primitive:
+# refuses non-strings, unregistered/already-freed handles, and STRING_SHARED_BIT
+# strings (rt_string_new_literal and len <= 1 strings), returning 0 without free.
 pub fn rt_string_free(value: i64) -> i64:
     if (value & 7) != 1:
         return 0
@@ -787,6 +807,9 @@ fn string_release_owner(ptr: i64, expected: i64, transient_only: bool) -> i64:
     val held = string_metadata_enter()
     val record = string_registry_record_locked(ptr)
     if record == 0:
+        string_metadata_leave(held)
+        return 0
+    if string_shared_flag(ptr) != 0:
         string_metadata_leave(held)
         return 0
     val generation = _sffi_core_string_spl_load_i64(record, 8)
@@ -814,7 +837,7 @@ fn string_release_owner(ptr: i64, expected: i64, transient_only: bool) -> i64:
     val current = string_registry_record_locked(ptr)
     var removable = false
     if current != 0 and _sffi_core_string_spl_load_i64(current, 8) == generation:
-        removable = not transient_only or string_transient_flag(ptr) != 0
+        removable = string_shared_flag(ptr) == 0 and (not transient_only or string_transient_flag(ptr) != 0)
         if removable:
             remove_string_record_locked(current, ptr)
     string_metadata_leave(acquired)
@@ -873,6 +896,36 @@ pub fn rt_string_release_fresh(value: i64, unscoped: i64) -> i64:
 # string dies; membership is rechecked before freeing (spec :1673, :1679).
 pub fn string_reclaim_transient(ptr: i64) -> i64:
     return string_release_owner(ptr, 0, true)
+
+# Inspect (or remove when `remove` is true) a registered string entry for
+# `rt_free` / `rt_realloc` (`core_memory.spl`) after the caller has already
+# claimed `claim` on the allocation generation table. Never acquires slot 0
+# while holding slot 2.
+# Returns:
+#   0   -> `ptr` is not a registered string
+#   >0  -> matching string entry (removed if `remove`); value is `17 + len`
+#   -1  -> `ptr` is registered under a different generation (refuse release/move)
+# Bug: rt_free_keeps_registry_entry_of_text_simple_core_2026-12-24
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn string_claimed_entry_v1(ptr: i64, claim: i64, remove: bool) -> i64:
+    if ptr < 1:
+        return 0
+    val held = string_metadata_enter()
+    val record = string_registry_record_locked(ptr)
+    if record == 0:
+        string_metadata_leave(held)
+        return 0
+    val generation = _sffi_core_string_spl_load_i64(record, 8)
+    if generation != claim:
+        string_metadata_leave(held)
+        return -1
+    val len = string_len_ptr(ptr)
+    val bytes = if len >= 0: 17 + len else: 17
+    if remove:
+        remove_string_record_locked(record, ptr)
+    string_metadata_leave(held)
+    return bytes
 
 fn string_ptr(value: i64) -> i64:
     if (value & 7) < 1 or (value & 7) > 1:
@@ -984,10 +1037,15 @@ pub fn rt_string_new(bytes: i64, len: i64) -> i64:
         return 3
     if len > 0:
         _sffi_core_string_memcpy(ptr + 16, bytes, len)
+    if len <= 1:
+        mark_string_shared(out)
     return out
 
 pub fn rt_string_new_literal(bytes: i64, len: i64) -> i64:
-    rt_string_new(bytes, len)
+    val out = rt_string_new(bytes, len)
+    if out != 3:
+        mark_string_shared(out)
+    return out
 
 pub fn rt_text_slice_audit_note_range(src: i64, src_len: i64, begin: i64, finish: i64) -> i64:
     if src < 1 or src_len < 0 or begin < 0 or finish < begin or finish > src_len:
@@ -995,7 +1053,8 @@ pub fn rt_text_slice_audit_note_range(src: i64, src_len: i64, begin: i64, finish
     0
 
 pub fn rt_string_len(value: i64) -> i64:
-    val ptr = string_ptr(value)
+    val reg = registered_string_ptr(value)
+    val ptr = if reg > 0: string_ptr(value) else: 0
     if ptr > 0:
         return string_len_ptr(ptr)
     if value > 65535:
@@ -1014,12 +1073,17 @@ pub fn rt_string_len(value: i64) -> i64:
 # Check registered_string_ptr before reading any header word, matching
 # runtime_native.c:rt_core_as_string.
 pub fn rt_string_data(value: i64) -> i64:
-    val reg = registered_string_ptr(value)
-    val ptr = if reg > 0: string_ptr(value) else: 0
+    var cur = value
+    var depth = 0
+    while depth < 32 and (cur & 7) == 1 and (cur & -8) >= 4096 and tagged_numeric_kind(cur) == 0x554E5431:
+        cur = _sffi_core_string_spl_load_i64(cur & -8, 16)
+        depth = depth + 1
+    val reg = registered_string_ptr(cur)
+    val ptr = if reg > 0: string_ptr(cur) else: 0
     if ptr > 0:
         return string_data_ptr_value(ptr)
-    if value > 65535:
-        return value
+    if cur > 65535:
+        return cur
     return 0
 
 # Interpolation borrows the same NUL-terminated storage as rt_string_data.
@@ -1153,6 +1217,53 @@ pub fn rt_string_bytes(value: i64) -> i64:
         # separate layout metadata. Match the Rust and C word-slot producers.
         val byte = _sffi_core_string_spl_load_u8(string_data_ptr_value(ptr), i) & 255
         _sffi_core_string_rt_array_push(out, _sffi_core_string_rt_value_int(byte))
+        i = i + 1
+    return out
+
+fn _core_hex_nibble_byte(c: i64) -> i64:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 97 + 10
+    if c >= 65 and c <= 70:
+        return c - 65 + 10
+    0
+
+pub fn rt_byte_array_from_hex(hex_text: i64) -> i64:
+    val ptr = string_ptr(hex_text)
+    if ptr < 1:
+        return _sffi_core_string_rt_byte_array_new(0)
+    val len = string_len_ptr(ptr)
+    val byte_len = len / 2
+    val out = _sffi_core_string_rt_byte_array_new(byte_len)
+    if _sffi_core_string_array_is_valid(out) < 1 or byte_len < 1:
+        return out
+    val dst = _sffi_core_string_array_items(out)
+    val src = string_data_ptr_value(ptr)
+    var i = 0
+    while i < byte_len:
+        val hi = _core_hex_nibble_byte(_sffi_core_string_spl_load_u8(src, i * 2) & 255)
+        val lo = _core_hex_nibble_byte(_sffi_core_string_spl_load_u8(src, i * 2 + 1) & 255)
+        _sffi_core_string_spl_store_u8(dst, i, (hi << 4) | lo)
+        i = i + 1
+    _sffi_core_string_spl_store_i64(out & -8, 8, byte_len)
+    return out
+
+pub fn rt_array_from_hex_bytes(hex_text: i64) -> i64:
+    val ptr = string_ptr(hex_text)
+    if ptr < 1:
+        return _sffi_core_string_rt_array_new(0)
+    val len = string_len_ptr(ptr)
+    val byte_len = len / 2
+    val out = _sffi_core_string_rt_array_new(byte_len)
+    if _sffi_core_string_array_is_valid(out) < 1 or byte_len < 1:
+        return out
+    val src = string_data_ptr_value(ptr)
+    var i = 0
+    while i < byte_len:
+        val hi = _core_hex_nibble_byte(_sffi_core_string_spl_load_u8(src, i * 2) & 255)
+        val lo = _core_hex_nibble_byte(_sffi_core_string_spl_load_u8(src, i * 2 + 1) & 255)
+        _sffi_core_string_rt_array_push(out, _sffi_core_string_rt_value_int((hi << 4) | lo))
         i = i + 1
     return out
 
@@ -1365,16 +1476,25 @@ pub fn rt_char_from_code(code: i64) -> i64:
     text_dot_from_char_code(code)
 
 pub fn rt_any_add(left: i64, right: i64) -> i64:
-    # This Simple legacy entry point receives tagged operands. Default wide
-    # Int boxes remain numeric; the C namesake's raw-i64 ABI is unchanged.
-    if (tagged_numeric_kind(left) == 0x494E5431 or tagged_numeric_kind(right) == 0x494E5431) and tagged_signed_valid(left) and tagged_signed_valid(right):
-        return rt_tagged_add(left, right)
-    if (left & 7) == 1 or (right & 7) == 1:
-        return rt_string_concat(rt_to_string(left), rt_to_string(right))
+    # This Simple legacy entry point receives tagged operands. Registered
+    # strings concatenate; wide Int, UInt, and Float boxes stay numeric.
+    if registered_string_ptr(left) > 0 or registered_string_ptr(right) > 0:
+        # A nil operand of text `+` stays empty text, as in rt_string_concat of C.
+        val left_text = if left == 3: rt_string_new(0, 0) else: rt_to_string(left)
+        val right_text = if right == 3: rt_string_new(0, 0) else: rt_to_string(right)
+        return rt_string_concat(left_text, right_text)
     # Float lane, twin of the C rt_any_add (followups item 14): two tagged
     # floats must not be added as raw words.
     if tagged_float_valid(left) or tagged_float_valid(right):
         return _sffi_core_string_value_float(tagged_numeric_float(left) + tagged_numeric_float(right))
+    if tagged_uint_valid(left) or tagged_uint_valid(right):
+        return rt_tagged_add(left, right)
+    if (tagged_numeric_kind(left) == 0x494E5431 or tagged_numeric_kind(right) == 0x494E5431) and tagged_signed_valid(left) and tagged_signed_valid(right):
+        return rt_tagged_add(left, right)
+    if (left & 7) == 1 or (right & 7) == 1:
+        val left_text = if left == 3: rt_string_new(0, 0) else: rt_to_string(left)
+        val right_text = if right == 3: rt_string_new(0, 0) else: rt_to_string(right)
+        return rt_string_concat(left_text, right_text)
     return _sffi_core_string_rt_value_int(_sffi_core_string_rt_value_as_int(left) + _sffi_core_string_rt_value_as_int(right))
 
 @always_inline
@@ -1385,6 +1505,15 @@ fn tagged_numeric_kind(value: i64) -> i64:
 fn tagged_signed_valid(value: i64) -> bool:
     unsafe(capabilities: [ffi]): signed_integer_is_valid(value) != 0
 
+fn tagged_uint_valid(value: i64) -> bool:
+    (value & 7) == 1 and tagged_numeric_kind(value) == 0x55494E54
+
+fn tagged_u64_to_f64(bits: i64) -> f64:
+    if bits >= 0:
+        return bits as f64
+    val half = (bits >> 1) & 0x7FFFFFFFFFFFFFFF
+    ((half | (bits & 1)) as f64) * 2.0
+
 fn tagged_float_valid(value: i64) -> bool:
     val tag = value & 7
     tag == 2 or (tag == 1 and tagged_numeric_kind(value) == 0x464C5431)
@@ -1392,6 +1521,10 @@ fn tagged_float_valid(value: i64) -> bool:
 fn tagged_numeric_float(value: i64) -> f64:
     if tagged_float_valid(value):
         unsafe(capabilities: [ffi]): return rt_value_as_float(value)
+    if tagged_uint_valid(value):
+        var bits: i64 = 0
+        unsafe(capabilities: [ffi]): bits = rt_value_as_u64(value)
+        return tagged_u64_to_f64(bits)
     _sffi_core_string_rt_value_as_int(value) as f64
 
 fn tagged_add_failure(message_code: i64 = 0) -> i64:
@@ -1553,7 +1686,9 @@ fn tagged_add_text(value: i64) -> i64:
         # This lane has no owned shortest-round-trip Float text formatter.
         # Do not turn a registered Float into empty text or a pointer number.
         return tagged_add_failure(1)
-    if value == 3 or value == 11 or value == 19: return rt_to_string(value)
+    # A nil operand of text `+` stays empty text, as in rt_string_concat of C.
+    if value == 3: return rt_string_new(0, 0)
+    if value == 11 or value == 19: return rt_to_string(value)
     tagged_add_failure()
 
 # Decimal extraction uses only signed operations: logical shift by one puts
@@ -1565,9 +1700,31 @@ fn tagged_unsigned_decimal(bits: i64) -> i64:
 pub fn rt_tagged_add(left: i64, right: i64) -> i64:
     if registered_string_ptr(left) > 0 or registered_string_ptr(right) > 0:
         return rt_string_concat(tagged_add_text(left), tagged_add_text(right))
-    val left_integer = tagged_signed_valid(left)
-    val right_integer = tagged_signed_valid(right)
+    val left_signed = tagged_signed_valid(left)
+    val right_signed = tagged_signed_valid(right)
+    val left_uint = tagged_uint_valid(left)
+    val right_uint = tagged_uint_valid(right)
+    val left_integer = left_signed or left_uint
+    val right_integer = right_signed or right_uint
     if left_integer and right_integer:
+        if left_uint or right_uint:
+            var lhs_bits: i64 = 0
+            var rhs_bits: i64 = 0
+            if left_uint:
+                unsafe(capabilities: [ffi]): lhs_bits = rt_value_as_u64(left)
+            else:
+                lhs_bits = _sffi_core_string_rt_value_as_int(left)
+            if right_uint:
+                unsafe(capabilities: [ffi]): rhs_bits = rt_value_as_u64(right)
+            else:
+                rhs_bits = _sffi_core_string_rt_value_as_int(right)
+            val sum_u = ((lhs_bits as u64) + (rhs_bits as u64)) as i64
+            var boxed_u: i64 = 0
+            unsafe(capabilities: [ffi]): boxed_u = rt_value_u64(sum_u)
+            var stored_u: i64 = 0
+            unsafe(capabilities: [ffi]): stored_u = rt_value_as_u64(boxed_u)
+            if tagged_uint_valid(boxed_u) and stored_u == sum_u: return boxed_u
+            return tagged_add_failure()
         # Compute modulo 2^63 without signed overflow, then restore the
         # sign-bit XOR and carry. This is exactly modulo-2^64 signed Add.
         val lhs = _sffi_core_string_rt_value_as_int(left)
@@ -1792,8 +1949,13 @@ fn runtime_integer_matches(value: i64, expected: i64) -> i64:
         return if signed >= 0 and expected >= 0 and signed == expected: 1 else: 0
     if (value & 7) == 1:
         val ptr = value & -8
-        if ptr >= 4096 and (core_simple_heap_kind_v1(ptr)) == 0x55494E54:
-            return if _sffi_core_string_spl_load_i64(ptr, 8) == expected: 1 else: 0
+        if ptr >= 4096:
+            val kind = core_simple_heap_kind_v1(ptr)
+            if kind == 0x55494E54:
+                return if _sffi_core_string_spl_load_i64(ptr, 8) == expected: 1 else: 0
+            if kind == 0x494E5431:
+                val wide_signed = _sffi_core_string_spl_load_i64(ptr, 8)
+                return if wide_signed >= 0 and expected >= 0 and wide_signed == expected: 1 else: 0
     return 0
 
 # Packed floats own their bits, while tagged arrays contain runtime values.
@@ -1820,6 +1982,14 @@ fn rt_native_eq_inner(left: i64, right: i64, depth: i64) -> i64:
     # visited-pair tracking only if cyclic structural equality is required.
     if depth >= 64:
         return 0
+    val left_unit = if (left & 7) == 1 and (left & -8) >= 4096 and tagged_numeric_kind(left) == 0x554E5431: 1 else: 0
+    val right_unit = if (right & 7) == 1 and (right & -8) >= 4096 and tagged_numeric_kind(right) == 0x554E5431: 1 else: 0
+    if left_unit > 0 or right_unit > 0:
+        if left_unit < 1 or right_unit < 1:
+            return 0
+        if _sffi_core_string_spl_load_i64(left & -8, 8) != _sffi_core_string_spl_load_i64(right & -8, 8):
+            return 0
+        return rt_native_eq_inner(_sffi_core_string_spl_load_i64(left & -8, 16), _sffi_core_string_spl_load_i64(right & -8, 16), depth + 1)
     val left_float = tagged_float_valid(left)
     val right_float = tagged_float_valid(right)
     if left_float or right_float:
@@ -1829,15 +1999,19 @@ fn rt_native_eq_inner(left: i64, right: i64, depth: i64) -> i64:
             return if rt_value_as_float(left) == rt_value_as_float(right): 1 else: 0
     val left_uint = if (left & 7) == 1 and (left & -8) >= 4096 and (core_simple_heap_kind_v1(left & -8)) == 0x55494E54: 1 else: 0
     val right_uint = if (right & 7) == 1 and (right & -8) >= 4096 and (core_simple_heap_kind_v1(right & -8)) == 0x55494E54: 1 else: 0
+    val left_wint = if (left & 7) == 1 and (left & -8) >= 4096 and (core_simple_heap_kind_v1(left & -8)) == 0x494E5431: 1 else: 0
+    val right_wint = if (right & 7) == 1 and (right & -8) >= 4096 and (core_simple_heap_kind_v1(right & -8)) == 0x494E5431: 1 else: 0
     if left_uint > 0 or right_uint > 0:
         if left_uint > 0 and right_uint > 0:
             return if _sffi_core_string_spl_load_i64(left & -8, 8) == _sffi_core_string_spl_load_i64(right & -8, 8): 1 else: 0
-        if left_uint > 0 and (right & 7) == 0:
-            val signed_right = right >> 3
-            return if signed_right >= 0 and _sffi_core_string_spl_load_i64(left & -8, 8) >= 0 and _sffi_core_string_spl_load_i64(left & -8, 8) == signed_right: 1 else: 0
-        if right_uint > 0 and (left & 7) == 0:
-            val signed_left = left >> 3
-            return if signed_left >= 0 and _sffi_core_string_spl_load_i64(right & -8, 8) >= 0 and signed_left == _sffi_core_string_spl_load_i64(right & -8, 8): 1 else: 0
+        if left_uint > 0 and ((right & 7) == 0 or right_wint > 0):
+            val signed_right = if right_wint > 0: _sffi_core_string_spl_load_i64(right & -8, 8) else: right >> 3
+            val u_left = _sffi_core_string_spl_load_i64(left & -8, 8)
+            return if signed_right >= 0 and u_left >= 0 and u_left == signed_right: 1 else: 0
+        if right_uint > 0 and ((left & 7) == 0 or left_wint > 0):
+            val signed_left = if left_wint > 0: _sffi_core_string_spl_load_i64(left & -8, 8) else: left >> 3
+            val u_right = _sffi_core_string_spl_load_i64(right & -8, 8)
+            return if signed_left >= 0 and u_right >= 0 and signed_left == u_right: 1 else: 0
         return 0
     val left_disc = _sffi_core_string_rt_enum_discriminant(left)
     val right_disc = _sffi_core_string_rt_enum_discriminant(right)
@@ -1932,6 +2106,54 @@ fn rt_native_eq_inner(left: i64, right: i64, depth: i64) -> i64:
                     return 0
             i = i + 1
         return 1
+    if left >= 4096 and right >= 4096 and ((left & 7) == 1 or (left & 7) == 0) and ((right & 7) == 1 or (right & 7) == 0) and (left & -8) >= 4096 and (right & -8) >= 4096:
+        var left_struct_bytes: i64 = 0
+        var right_struct_bytes: i64 = 0
+        var left_layout: i64 = 0
+        var right_layout: i64 = 0
+        unsafe(capabilities: [ffi]):
+            left_struct_bytes = rt_struct_type_id((left & -8) | 5)
+            if left_struct_bytes > 0:
+                right_struct_bytes = rt_struct_type_id((right & -8) | 5)
+                if left_struct_bytes == right_struct_bytes:
+                    left_layout = rt_struct_type_id((left & -8) | 7)
+                    right_layout = rt_struct_type_id((right & -8) | 7)
+        if left_struct_bytes > 0 and left_struct_bytes == right_struct_bytes:
+            val layout = if left_layout != 0: left_layout else: right_layout
+            val lp = left & -8
+            val rp = right & -8
+            val words = left_struct_bytes / 8
+            var wi = if (layout & 2) != 0 and words > 0: 1 else: 0
+            val start_word = wi
+            while wi < words:
+                val lw = _sffi_core_string_spl_load_i64(lp, wi * 8)
+                val rw = _sffi_core_string_spl_load_i64(rp, wi * 8)
+                val field_idx = wi - start_word
+                val fkind = if (layout & 1) != 0 and field_idx < 13: (layout >> (3 + 3 * field_idx)) & 7 else: 0
+                if fkind == 1:
+                    if lw != rw: return 0
+                elif fkind == 2:
+                    if (lw != 0) != (rw != 0): return 0
+                elif fkind == 3:
+                    val dl = _core_string_bits_to_f64(lw)
+                    val dr = _core_string_bits_to_f64(rw)
+                    if dl != dr: return 0
+                elif lw != rw:
+                    val lstr = registered_string_ptr(lw)
+                    val rstr = registered_string_ptr(rw)
+                    if lstr > 0 or rstr > 0:
+                        if rt_native_eq_inner(lw, rw, depth + 1) < 1:
+                            return 0
+                    elif lw >= 4096 and rw >= 4096 and ((lw & 7) == 1 or (lw & 7) == 0) and ((rw & 7) == 1 or (rw & 7) == 0):
+                        if rt_native_eq_inner(lw, rw, depth + 1) < 1:
+                            return 0
+                    else:
+                        return 0
+                wi = wi + 1
+            val tail = left_struct_bytes & 7
+            if tail > 0 and _sffi_core_string_memcmp(lp + words * 8, rp + words * 8, tail) != 0:
+                return 0
+            return 1
     return 0
 
 pub fn rt_native_eq(left: i64, right: i64) -> i64:
@@ -2362,6 +2584,8 @@ pub fn rt_to_string(value: i64) -> i64:
     if ptr > 0:
         return value
     val numeric_kind = tagged_numeric_kind(value)
+    if numeric_kind == 0x554E5431:
+        return rt_to_string(_sffi_core_string_spl_load_i64(value & -8, 16))
     if numeric_kind == 0x494E5431:
         return rt_raw_i64_to_string(_sffi_core_string_rt_value_as_int(value))
     if numeric_kind == 0x55494E54:
@@ -2369,7 +2593,16 @@ pub fn rt_to_string(value: i64) -> i64:
         unsafe(capabilities: [ffi]): bits = rt_value_as_u64(value)
         return tagged_unsigned_decimal(bits)
     if value > 2 and value < 4:
-        return rt_string_new(0, 0)
+        # nil renders `nil`, as in the interpreter and the C runtime
+        # (native_nil_element_prints_empty_2026-12-23).
+        val nil_out = alloc_string(3)
+        val nil_ptr = string_ptr(nil_out)
+        if nil_ptr < 1:
+            return 3
+        _sffi_core_string_spl_store_u8(string_data_ptr_value(nil_ptr), 0, 110)
+        _sffi_core_string_spl_store_u8(string_data_ptr_value(nil_ptr), 1, 105)
+        _sffi_core_string_spl_store_u8(string_data_ptr_value(nil_ptr), 2, 108)
+        return nil_out
     if value > 10 and value < 12:
         val out = alloc_string(4)
         val out_ptr = string_ptr(out)
@@ -2391,6 +2624,11 @@ pub fn rt_to_string(value: i64) -> i64:
         _sffi_core_string_spl_store_u8(string_data_ptr_value(out_ptr), 3, 115)
         _sffi_core_string_spl_store_u8(string_data_ptr_value(out_ptr), 4, 101)
         return out
+    if (value & 7) == 3:
+        # ADR-005 char (TAG_SPECIAL, payload = (1<<40) | code point).
+        val sp = value >> 3
+        if (sp & -2097152) == 1099511627776:
+            return rt_char_from_code(sp & 2097151)
     if (value & 7) > 0:
         # Preserve this entry point's existing unsupported Float/aggregate
         # result. No owned Float text formatter is qualified in this lane.
@@ -2680,12 +2918,12 @@ pub fn rt_string_eq(left: i64, right: i64) -> i64:
     val right_ptr = right & -8
     if left_ptr < 1 or right_ptr < 1:
         return 0
-    if left_ptr == right_ptr:
-        return 1
     val left_kind = core_simple_heap_kind_v1(left_ptr)
     val right_kind = core_simple_heap_kind_v1(right_ptr)
     if left_kind != 1398034993 or right_kind != 1398034993:
         return 0
+    if left_ptr == right_ptr:
+        return 1
     val left_len = _sffi_core_string_spl_load_i64(left_ptr, 8)
     if left_len != _sffi_core_string_spl_load_i64(right_ptr, 8):
         return 0
@@ -2696,23 +2934,57 @@ pub fn rt_string_eq(left: i64, right: i64) -> i64:
         return 0
     return 1
 
-# rt_string_char_at — byte-indexed (not UTF-8 codepoint-indexed like the Rust
-# version).  Returns a 1-byte string for the byte at `index`, or nil (3) if
-# out of bounds.
+# rt_string_char_at — UTF-8 code-point indexed (2026-12-30 owner decision).
+# Returns a single-codepoint text for character `index`, empty text ("") if
+# `index < 0` or past the code-point count, or nil (3) if receiver is not text.
 pub fn rt_string_char_at(value: i64, index: i64) -> i64:
     val ptr = string_ptr(value)
     if ptr < 1:
         return 3
     val len = string_len_ptr(ptr)
     if index < 0 or index >= len:
+        return alloc_string(0)
+    val data = string_data_ptr_value(ptr)
+    val held = string_metadata_enter()
+    val is_ascii = string_ascii_state(ptr)
+    string_metadata_leave(held)
+    if is_ascii == 1:
+        val byte = _sffi_core_string_spl_load_u8(data, index)
+        val out = alloc_string(1)
+        val out_ptr = string_ptr(out)
+        if out_ptr < 1:
+            return 3
+        _sffi_core_string_spl_store_u8(string_data_ptr_value(out_ptr), 0, byte)
+        return out
+    var byte_index = 0
+    var cp_index = 0
+    while byte_index < len:
+        val lead = _sffi_core_string_spl_load_u8(data, byte_index) & 255
+        var width = 1
+        if lead >= 194 and lead <= 223 and byte_index + 2 <= len:
+            width = 2
+        elif lead >= 224 and lead <= 239 and byte_index + 3 <= len:
+            width = 3
+        elif lead >= 240 and lead <= 244 and byte_index + 4 <= len:
+            width = 4
+        if cp_index == index:
+            return rt_string_new(data + byte_index, width)
+        byte_index = byte_index + width
+        cp_index = cp_index + 1
+    return alloc_string(0)
+
+# ADR-005 / Decision 2026-12-23: per-code-point text indexing returning a
+# TAG_SPECIAL char box (((1 << 40) | cp) << 3 | 3) without heap allocation.
+pub fn rt_string_index_char(value: i64, index: i64) -> i64:
+    val count = rt_string_char_count(value)
+    if count <= 0:
         return 3
-    val byte = _sffi_core_string_spl_load_u8(string_data_ptr_value(ptr), index)
-    val out = alloc_string(1)
-    val out_ptr = string_ptr(out)
-    if out_ptr < 1:
+    val want = if index < 0: count + index else: index
+    if want < 0 or want >= count:
         return 3
-    _sffi_core_string_spl_store_u8(string_data_ptr_value(out_ptr), 0, byte)
-    return out
+    val cp = rt_string_char_code_at(value, want) & 2097151
+    val payload = (1 << 40) | cp
+    return (payload << 3) | 3
 
 # rt_string_find — return byte-offset of first occurrence of needle, or -1.
 pub fn rt_string_find(value: i64, needle: i64) -> i64:
@@ -2984,7 +3256,10 @@ pub fn rt_string_to_upper(value: i64) -> i64:
         return value
     val len = string_len_ptr(ptr)
     if len < 1:
-        return value
+        val empty = alloc_string(0)
+        if empty != 3:
+            mark_string_shared(empty)
+        return empty
     val out = alloc_string(len)
     val out_ptr = string_ptr(out)
     if out_ptr < 1:
@@ -3005,7 +3280,10 @@ pub fn rt_string_to_lower(value: i64) -> i64:
         return value
     val len = string_len_ptr(ptr)
     if len < 1:
-        return value
+        val empty = alloc_string(0)
+        if empty != 3:
+            mark_string_shared(empty)
+        return empty
     val out = alloc_string(len)
     val out_ptr = string_ptr(out)
     if out_ptr < 1:

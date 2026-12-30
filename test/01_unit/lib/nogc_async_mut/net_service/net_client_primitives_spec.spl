@@ -1,0 +1,249 @@
+"""
+## Purpose and audience
+Purpose: Unit tests for Wave 18 Lane B NetClient/IoDriver primitives:
+non-blocking interpreter connect, zero-wait peer readiness probe, and volatile
+zeroization of secret send buffers on completion, cancel, error, and close.
+"""
+# @req: REQ-NET-SERVICE-CLIENT
+# @cover src/lib/nogc_async_mut/io/driver.spl
+# @cover src/lib/nogc_async_mut/net_service/client.spl
+
+use std.spec.*
+use std.nogc_async_mut.io.driver.{IoDriver, TcpPeerProbe}
+use std.nogc_async_mut.net_service.client.{
+    NetClient, NetStep, NetErrorKind, net_client_limits_default, net_target_plain, net_connect_wait, net_wait
+}
+use std.nogc_sync_mut.sffi.tcp.{
+    io_tcp_bind, io_tcp_accept_timeout, io_tcp_close, io_tcp_local_addr, io_tcp_write, io_tcp_set_nonblocking
+}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+class TestListener:
+    fd: i64
+    port: i64
+
+fn _open_listener() -> TestListener:
+    val fd = io_tcp_bind("127.0.0.1:0")
+    if fd < 0:
+        return TestListener(fd: -1, port: 0)
+    val addr = io_tcp_local_addr(fd) ?? ""
+    val colon = addr.last_index_of(":")
+    var port: i64 = 0
+    match colon:
+        case Some(idx):
+            val p = addr[idx + 1:].parse_int()
+            match p:
+                case Some(v): port = v
+                case nil: port = 0
+        case nil:
+            port = 0
+    TestListener(fd: fd, port: port)
+
+fn _all_zero(bytes: [u8]) -> bool:
+    for b in bytes:
+        if (b as i64) != 0:
+            return false
+    true
+
+fn _secret_bytes() -> [u8]:
+    [0x73u8, 0x65u8, 0x63u8, 0x72u8, 0x65u8, 0x74u8, 0x34u8, 0x32u8]
+
+fn _probe_name(p: TcpPeerProbe) -> text:
+    match p:
+        case TcpPeerProbe.Alive: "Alive"
+        case TcpPeerProbe.Closed: "Closed"
+        case TcpPeerProbe.DataPending: "DataPending"
+        case TcpPeerProbe.Unsupported: "Unsupported"
+
+describe "IoDriver non-blocking interpreter connect":
+    it "returns from poll_count(1, 0) without blocking for the connect timeout":
+        var driver = IoDriver.new()
+        val op = driver.submit_connect_timeout("192.0.2.1:1", 2000)
+        expect(op > 0).to_equal(true)
+        val started = time_now_monotonic_ms()
+        val _count = driver.poll_count(1, 0)
+        val elapsed = time_now_monotonic_ms() - started
+        driver.cancel(op)
+        driver.close()
+        expect(elapsed).to_be_less_than(400)
+
+    it "fails cleanly on a closed loopback port without blocking":
+        val listener = _open_listener()
+        expect(listener.fd >= 0).to_equal(true)
+        expect(listener.port > 0).to_equal(true)
+        val port = listener.port
+        io_tcp_close(listener.fd)
+
+        var driver = IoDriver.new()
+        val op = driver.submit_connect_timeout("127.0.0.1:{port}", 2000)
+        val started = time_now_monotonic_ms()
+        var done = false
+        var res: i64 = -999
+        var rounds = 0
+        while not done and rounds < 40:
+            val count = driver.poll_count(4, 10)
+            var i = 0
+            while i < count:
+                if driver.poll_id(i) == op:
+                    done = true
+                    res = driver.poll_result(i)
+                i = i + 1
+            driver.release_completions()
+            rounds = rounds + 1
+        val elapsed = time_now_monotonic_ms() - started
+        driver.close()
+        expect(done).to_equal(true)
+        expect(res).to_equal(-1)
+        expect(elapsed).to_be_less_than(1000)
+
+    it "completes a live loopback connect non-blockingly":
+        val listener = _open_listener()
+        expect(listener.fd >= 0).to_equal(true)
+        expect(listener.port > 0).to_equal(true)
+
+        var driver = IoDriver.new()
+        val op = driver.submit_connect_timeout("127.0.0.1:{listener.port}", 2000)
+        var done = false
+        var client_fd: i64 = -1
+        var rounds = 0
+        while not done and rounds < 40:
+            val count = driver.poll_count(4, 10)
+            var i = 0
+            while i < count:
+                if driver.poll_id(i) == op:
+                    done = true
+                    client_fd = driver.poll_result(i)
+                i = i + 1
+            driver.release_completions()
+            rounds = rounds + 1
+        val server_fd = io_tcp_accept_timeout(listener.fd, 500)
+        expect(done).to_equal(true)
+        expect(client_fd >= 0).to_equal(true)
+        expect(server_fd >= 0).to_equal(true)
+        if client_fd >= 0: io_tcp_close(client_fd)
+        if server_fd >= 0: io_tcp_close(server_fd)
+        io_tcp_close(listener.fd)
+        driver.close()
+
+describe "NetClient probe_peer":
+    it "returns Closed for unknown or closed connections":
+        var client = NetClient.standalone(net_client_limits_default())
+        expect(_probe_name(client.probe_peer(0))).to_equal("Closed")
+        expect(_probe_name(client.probe_peer(99999))).to_equal("Closed")
+        client.shutdown()
+
+    it "reports Alive when idle and DataPending without consuming bytes":
+        val listener = _open_listener()
+        expect(listener.fd >= 0).to_equal(true)
+        val conn_res = net_connect_wait(net_target_plain("127.0.0.1", listener.port, 2000))
+        expect(conn_res.is_ok()).to_equal(true)
+        var conn = conn_res.unwrap()
+        val server_fd = io_tcp_accept_timeout(listener.fd, 500)
+        expect(server_fd >= 0).to_equal(true)
+
+        expect(_probe_name(conn.probe_peer())).to_equal("Alive")
+        val sent = io_tcp_write(server_fd, [0x41u8, 0x42u8])
+        expect(sent).to_equal(2)
+
+        # Give loopback a brief moment if needed without consuming any byte.
+        var probe = conn.probe_peer()
+        var tries = 0
+        while _probe_name(probe) == "Alive" and tries < 20:
+            probe = conn.probe_peer()
+            tries = tries + 1
+        expect(_probe_name(probe)).to_equal("DataPending")
+
+        val read_res = conn.read(16, 1000)
+        expect(read_res.is_ok()).to_equal(true)
+        expect(read_res.unwrap()).to_equal([0x41u8, 0x42u8])
+
+        conn.close()
+        io_tcp_close(server_fd)
+        io_tcp_close(listener.fd)
+
+describe "IoDriver secret send buffer handling":
+    it "tracks secret flag separately and cleans up on cancel, cancel_fd, and close":
+        var driver = IoDriver.new()
+        val plain = [0x61u8, 0x62u8, 0x63u8]
+        val sec = _secret_bytes()
+        val op_plain = driver.submit_send_span(9991, plain, 0, plain.len())
+        val op_sec = driver.submit_send_secret_span(9992, sec, 0, sec.len())
+        val op_sec_fd = driver.submit_send_secret_span(9993, sec, 0, sec.len())
+        val op_sec_close = driver.submit_send_secret_span(9994, sec, 0, sec.len())
+
+        expect(driver._bytes_pending_ids.len()).to_equal(4)
+        expect(driver._bytes_pending_secret.len()).to_equal(4)
+        expect(driver._bytes_pending_secret[0]).to_equal(false)
+        expect(driver._bytes_pending_secret[1]).to_equal(true)
+        expect(driver._bytes_pending_secret[2]).to_equal(true)
+        expect(driver._bytes_pending_secret[3]).to_equal(true)
+
+        expect(driver.cancel(op_sec)).to_equal(true)
+        expect(driver._bytes_pending_ids.len()).to_equal(3)
+        expect(driver._bytes_pending_secret.len()).to_equal(3)
+
+        driver.cancel_fd(9993)
+        expect(driver._bytes_pending_ids.len()).to_equal(2)
+        expect(driver._bytes_pending_secret.len()).to_equal(2)
+
+        driver.close()
+        expect(driver._bytes_pending_ids.len()).to_equal(0)
+        expect(driver._bytes_pending_data.len()).to_equal(0)
+        expect(driver._bytes_pending_secret.len()).to_equal(0)
+        expect(op_plain > 0 and op_sec_fd > 0 and op_sec_close > 0).to_equal(true)
+
+    it "rejects out-of-range secret spans without storing secret bytes":
+        var driver = IoDriver.new()
+        val sec = _secret_bytes()
+        val op = driver.submit_send_secret_span(9995, sec, 4, 10)
+        expect(op > 0).to_equal(true)
+        expect(driver._bytes_pending_ids.len()).to_equal(0)
+        expect(driver._bytes_pending_secret.len()).to_equal(0)
+        driver.close()
+
+describe "NetClient begin_write_secret":
+    it "wipes caller buffer even when the call fails":
+        var client = NetClient.standalone(net_client_limits_default())
+        var pw = _secret_bytes()
+        val err_res = client.begin_write_secret(99999, pw, 1000)
+        expect(err_res.is_err()).to_equal(true)
+        expect(_all_zero(pw)).to_equal(true)
+        client.shutdown()
+
+    it "wipes caller, client, and driver buffers on completion":
+        val listener = _open_listener()
+        expect(listener.fd >= 0).to_equal(true)
+        var client = NetClient.standalone(net_client_limits_default())
+        val ch = client.begin_connect(net_target_plain("127.0.0.1", listener.port, 2000)).unwrap()
+        expect(net_wait(client, ch).is_ok()).to_equal(true)
+        val conn = client.result_connect(ch).unwrap()
+        val server_fd = io_tcp_accept_timeout(listener.fd, 500)
+        expect(server_fd >= 0).to_equal(true)
+
+        var pw = _secret_bytes()
+        val wh = client.begin_write_secret(conn, pw, 2000).unwrap()
+        # Caller buffer is wiped before begin_write_secret returns.
+        expect(_all_zero(pw)).to_equal(true)
+        expect(net_wait(client, wh).is_ok()).to_equal(true)
+        val written = client.result_write(wh).unwrap()
+        expect(written).to_equal(8)
+
+        expect(client.driver._bytes_pending_ids.len()).to_equal(0)
+        expect(client.driver._bytes_pending_data.len()).to_equal(0)
+        expect(client.driver._bytes_pending_secret.len()).to_equal(0)
+        for op in client.ops:
+            expect(op.data.buf.len()).to_equal(0)
+
+        var pw_cancel = _secret_bytes()
+        val wh2 = client.begin_write_secret(conn, pw_cancel, 2000).unwrap()
+        expect(_all_zero(pw_cancel)).to_equal(true)
+        client.cancel(wh2)
+        expect(client.driver._bytes_pending_ids.len()).to_equal(0)
+        expect(client.driver._bytes_pending_data.len()).to_equal(0)
+        expect(client.driver._bytes_pending_secret.len()).to_equal(0)
+        for op in client.ops:
+            expect(op.data.buf.len()).to_equal(0)
+
+        client.shutdown()
+        io_tcp_close(server_fd)
+        io_tcp_close(listener.fd)

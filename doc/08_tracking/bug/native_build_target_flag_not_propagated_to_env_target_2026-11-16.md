@@ -2,7 +2,7 @@
 
 - id: `native_build_target_flag_not_propagated_to_env_target_2026_11_16`
 - severity: P2
-- status: fix-implemented-verification-pending
+- status: closed (2026-12-23; six firmware images build with `--target` alone, see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`)
 
 ## Symptom
 

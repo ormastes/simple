@@ -31,7 +31,7 @@ use common.gpu.engine2d.kernel_registry.{
     KERNEL_FORMAT_ARGB8888_STRAIGHT,
     KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS,
     KERNEL_BUCKET_TINY, KERNEL_BUCKET_SMALL, KERNEL_BUCKET_MEDIUM, KERNEL_BUCKET_LARGE,
-    KERNEL_PROVIDER_SIMD_ISA,
+    KERNEL_PROVIDER_SCALAR, KERNEL_PROVIDER_SIMD_ISA,
 }
 use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_gradient_color}
 use std.nogc_sync_mut.gpu.engine2d.simd_isa_provider.{
@@ -43,7 +43,7 @@ use common.gpu.engine2d.scalar_oracle.{
     oracle_fill_const, oracle_copy_span, oracle_src_over_const, oracle_src_over_image, oracle_mask_src_over,
 }
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
-use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_u32_array}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_array, heap_release_sole_u32_array}
 use std.gpu.engine2d.backend_emu.{
     emu_draw_ellipse, emu_draw_ellipse_filled,
     emu_draw_arc, emu_draw_bezier,
@@ -56,7 +56,7 @@ use std.gpu.engine2d.backend_emu.{
     emu_draw_blur_rect, emu_draw_shadow_rect,
     emu_draw_image_transform,
     emu_draw_rect_blend_mode,
-    emu_draw_rect, emu_draw_gradient_rect
+    emu_draw_rect, emu_draw_gradient_rect, emu_draw_line, emu_draw_circle
 }
 
 # ============================================================================
@@ -65,6 +65,8 @@ use std.gpu.engine2d.backend_emu.{
 
 pub val TILE_SIZE: i32 = 64     # Tile width/height in pixels (fits in L1 cache)
 val SW_FILL_CONTIGUOUS_CHUNK_PIXELS: i32 = 262144   # 1 MiB scratch cap (262,144 * 4 B)
+val SW_MAX_FRAMEBUFFER_DIM: i64 = 32768
+val SW_MAX_FRAMEBUFFER_PIXELS: i64 = 100000000
 
 # ============================================================================
 # Honest per-bucket kernel-table timing probe (fill_const)
@@ -456,9 +458,14 @@ impl RenderBackend for SoftwareBackend:
         self.init_with_initial_color(width, height, 0xff000000u32)
 
     me init_with_initial_color(width: i32, height: i32, initial_color: u32) -> bool:
+        val total_i64 = width.to_i64() * height.to_i64()
+        if (width <= 0 or height <= 0 or
+            width.to_i64() > SW_MAX_FRAMEBUFFER_DIM or height.to_i64() > SW_MAX_FRAMEBUFFER_DIM or
+            total_i64 <= 0 or total_i64 > SW_MAX_FRAMEBUFFER_PIXELS):
+            return false
         self.w = width
         self.h = height
-        val total = width * height
+        val total = total_i64 as i32
         # Allocate already filled with the caller's initial color. init()
         # passes opaque black; create_offscreen() passes transparent. This
         # used to be `[0; total]` plus a per-pixel store loop, which the
@@ -526,64 +533,73 @@ impl RenderBackend for SoftwareBackend:
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
         # color_a(color) < 255 without the cross-module call (~4 us a fill).
         val has_alpha = color < 0xFF000000u32
-        val row_end = y + h
-        val clip_y_end = self.clip_y + self.clip_h
-        val clip_x_end = self.clip_x + self.clip_w
+        val row_end64: i64 = y.to_i64() + h.to_i64()
+        val end_x64: i64 = x.to_i64() + w.to_i64()
+        val clip_y_end64: i64 = self.clip_y.to_i64() + self.clip_h.to_i64()
+        val clip_x_end64: i64 = self.clip_x.to_i64() + self.clip_w.to_i64()
         val mask_active = self.mask_buf.len() > 0
         if has_alpha:
             # Only rows inside the surface and the clip can blend (sw_hline_blend
             # is a no-op elsewhere), so a box taller than the frame walks only
             # its in-frame rows.
-            var alpha_row = if y > 0: y else: 0
-            var alpha_end = if row_end < self.h: row_end else: self.h
+            var alpha_row64: i64 = if y.to_i64() > 0: y.to_i64() else: 0
+            var alpha_end64: i64 = if row_end64 < self.h.to_i64(): row_end64 else: self.h.to_i64()
             if self.clip_enabled:
-                if alpha_row < self.clip_y:
-                    alpha_row = self.clip_y
-                if alpha_end > clip_y_end:
-                    alpha_end = clip_y_end
+                if alpha_row64 < self.clip_y.to_i64():
+                    alpha_row64 = self.clip_y.to_i64()
+                if alpha_end64 > clip_y_end64:
+                    alpha_end64 = clip_y_end64
+            if w <= 0 or alpha_end64 <= alpha_row64:
+                return
+            var alpha_row: i32 = alpha_row64.to_i32()
+            val alpha_end: i32 = alpha_end64.to_i32()
             if effect_engine_override_code() == 0 and not mask_active and self.native_simd_spans and native_pixel_rows_enabled():
-                # The x clip _clip_span applies to every row, done once.
-                if w <= 0 or alpha_end <= alpha_row:
-                    return
-                var blend_x = if x > 0: x else: 0
-                var blend_end = if x + w < self.w: x + w else: self.w
+                # The x clip _clip_span_start/_end apply to every row, done once.
+                var blend_x64: i64 = if x.to_i64() > 0: x.to_i64() else: 0
+                var blend_end64: i64 = if end_x64 < self.w.to_i64(): end_x64 else: self.w.to_i64()
                 if self.clip_enabled:
-                    if blend_x < self.clip_x:
-                        blend_x = self.clip_x
-                    if blend_end > clip_x_end:
-                        blend_end = clip_x_end
-                if blend_end <= blend_x:
+                    if blend_x64 < self.clip_x.to_i64():
+                        blend_x64 = self.clip_x.to_i64()
+                    if blend_end64 > clip_x_end64:
+                        blend_end64 = clip_x_end64
+                if blend_end64 <= blend_x64:
                     return
-                self._sw_blend_const_rect_rows(blend_x, alpha_row, alpha_end, blend_end - blend_x, color)
+                val blend_x: i32 = blend_x64.to_i32()
+                val blend_w: i32 = (blend_end64 - blend_x64).to_i32()
+                self._sw_blend_const_rect_rows(blend_x, alpha_row, alpha_end, blend_w, color)
                 return
             # cpu-lane-loop-ok: one blended span per in-frame row
             while alpha_row < alpha_end:
                 self.sw_hline_blend(x, alpha_row, w, color)
                 alpha_row = alpha_row + 1
             return
-        var start_x = x
-        var end_x = x + w
-        if start_x < 0:
-            start_x = 0
-        if end_x > self.w:
-            end_x = self.w
-        var start_y = y
-        var end_y = row_end
-        if start_y < 0:
-            start_y = 0
-        if end_y > self.h:
-            end_y = self.h
+        var start_x64: i64 = x.to_i64()
+        var clamped_end_x64: i64 = end_x64
+        if start_x64 < 0:
+            start_x64 = 0
+        if clamped_end_x64 > self.w.to_i64():
+            clamped_end_x64 = self.w.to_i64()
+        var start_y64: i64 = y.to_i64()
+        var clamped_end_y64: i64 = row_end64
+        if start_y64 < 0:
+            start_y64 = 0
+        if clamped_end_y64 > self.h.to_i64():
+            clamped_end_y64 = self.h.to_i64()
         if self.clip_enabled:
-            if start_x < self.clip_x:
-                start_x = self.clip_x
-            if end_x > clip_x_end:
-                end_x = clip_x_end
-            if start_y < self.clip_y:
-                start_y = self.clip_y
-            if end_y > clip_y_end:
-                end_y = clip_y_end
-        if end_x <= start_x or end_y <= start_y:
+            if start_x64 < self.clip_x.to_i64():
+                start_x64 = self.clip_x.to_i64()
+            if clamped_end_x64 > clip_x_end64:
+                clamped_end_x64 = clip_x_end64
+            if start_y64 < self.clip_y.to_i64():
+                start_y64 = self.clip_y.to_i64()
+            if clamped_end_y64 > clip_y_end64:
+                clamped_end_y64 = clip_y_end64
+        if clamped_end_x64 <= start_x64 or clamped_end_y64 <= start_y64:
             return
+        val start_x: i32 = start_x64.to_i32()
+        val end_x: i32 = clamped_end_x64.to_i32()
+        val start_y: i32 = start_y64.to_i32()
+        val end_y: i32 = clamped_end_y64.to_i32()
         if not mask_active and start_x == 0 and end_x == self.w:
             self.sw_fill_contiguous_range(start_y * self.w, (end_y - start_y) * self.w, color)
             val ty0 = start_y / TILE_SIZE
@@ -614,7 +630,10 @@ impl RenderBackend for SoftwareBackend:
         # whereas sw_bresenham's sw_set_pixel is the lean single-guard-set
         # primitive. Delegating would multiply per-pixel cost on long lines
         # for no behavior change, so this stays a documented exception.
-        if thickness <= 1:
+        # A translucent line blends, as on Vulkan.
+        if color_a(color) < 255:
+            emu_draw_line(self, x1, y1, x2, y2, color, thickness)
+        elif thickness <= 1:
             self.sw_bresenham(x1, y1, x2, y2, color)
         else:
             # Thick-line coverage rule unified with the Vulkan line kernel
@@ -662,6 +681,9 @@ impl RenderBackend for SoftwareBackend:
         # pixel for r <= 0) — see doc/05_design D2 roadmap.
         if r <= 0:
             return
+        if color_a(color) < 255:
+            emu_draw_circle(self, cx, cy, r, color)
+            return
         var px = r
         var py = 0
         var d = 1 - r
@@ -692,17 +714,19 @@ impl RenderBackend for SoftwareBackend:
         # CPU and GPU bit-exact for filled circles.
         # Degenerate radius is a no-op, matching Metal's
         # _dispatch_metal_circle guard (r <= 0).
-        if r <= 0:
+        if r <= 0 or r.to_i64() > SW_MAX_FRAMEBUFFER_DIM:
             return
         val has_alpha = color_a(color) < 255
-        val r_sq = r * r
-        var dy = 0 - r
-        while dy <= r:
-            val half = _sw_isqrt(r_sq - dy * dy)
+        val r64 = r.to_i64()
+        val r_sq = r64 * r64
+        var dy: i64 = 0 - r64
+        while dy <= r64:
+            val rem = r_sq - dy * dy
+            val half = _sw_isqrt(if rem > 2147483647: 2147483647 else: rem as i32)
             if has_alpha:
-                self.sw_hline_blend(cx - half, cy + dy, 2 * half + 1, color)
+                self.sw_hline_blend(cx - half, cy + (dy as i32), 2 * half + 1, color)
             else:
-                self.sw_hline(cx - half, cy + dy, 2 * half + 1, color)
+                self.sw_hline(cx - half, cy + (dy as i32), 2 * half + 1, color)
             dy = dy + 1
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
@@ -857,7 +881,9 @@ impl RenderBackend for SoftwareBackend:
         # into one local surface that is stored back once: a 2896-row band
         # went from 4.2 s to 5 ms, a clipped 3600 x 3040 one from 239 s.
         val is_interp = heap_arrays_owned_by_value()
-        var buf: [u32] = []
+        # One element, not `[]`: compiled code never uses this local and gives it
+        # back below, and the release leaves empty arrays alone.
+        var buf: [u32] = [0u32]
         if not mask_active and is_interp:
             # Take the field (leave it empty) so `buf` is the only owner and the
             # first span write does not copy the whole surface either.
@@ -933,6 +959,10 @@ impl RenderBackend for SoftwareBackend:
             row = row + 1
         if not mask_active and is_interp:
             self.buf = buf
+        if not is_interp:
+            # Still the fresh element from above: only the interpreter rebinds it.
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(buf)
 
     me blit_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         """Compatibility alias used by SIMD integration tests."""
@@ -1014,8 +1044,6 @@ impl RenderBackend for SoftwareBackend:
         val rect_count = rects.len() / 4
         if rect_count <= 0:
             return self.mirror
-        var mir = self.mirror
-        self.mirror = []
         var r = 0
         while r < rect_count:  # cpu-lane-loop-ok: walks the damage-rect list (4 ints per rect), bounded by rect count, not pixels
             val o = r * 4
@@ -1024,14 +1052,30 @@ impl RenderBackend for SoftwareBackend:
             val rw = rects[o + 2]
             val rh = rects[o + 3]
             if rw > 0 and rh > 0:
-                var row = 0
-                while row < rh:  # cpu-lane-loop-ok: one native write_span memcpy per damaged-rect row
-                    val base = ((ry + row) * self.w + rx).to_i64()
-                    mir.write_span(self.buf, base, base, rw.to_i64())
-                    row = row + 1
+                self._copy_rect_to_mirror(rx, ry, rw, rh)
             r = r + 1
-        self.mirror = mir
         self.mirror
+
+    # One damaged rect of the surface into the already-sized mirror.
+    me _copy_rect_to_mirror(rx: i32, ry: i32, rw: i32, rh: i32):
+        var row = 0
+        if not heap_arrays_owned_by_value():
+            # Compiled: write through the field; a local bound from it would
+            # be a copy of the surface that nothing frees.
+            while row < rh:  # cpu-lane-loop-ok: one native write_span memcpy per damaged-rect row
+                val base = ((ry + row) * self.w + rx).to_i64()
+                self.mirror.write_span(self.buf, base, base, rw.to_i64())
+                row = row + 1
+            return
+        # Interpreter: a span write into a field copies the whole array, so
+        # take the mirror, write, put it back.
+        var mir = self.mirror
+        self.mirror = []
+        while row < rh:  # cpu-lane-loop-ok: one write_span per damaged-rect row
+            val base = ((ry + row) * self.w + rx).to_i64()
+            mir.write_span(self.buf, base, base, rw.to_i64())
+            row = row + 1
+        self.mirror = mir
 
     me invalidate_damage_mirror():
         """Mark the frame-persistent mirror stale; the next damaged read reseeds in place."""
@@ -1418,15 +1462,28 @@ impl RenderBackend for SoftwareBackend:
         # `buf` is public and may be supplied as the source array.  Preserve
         # the emulation path's snapshot-before-write semantics whenever the
         # source shape could cover this framebuffer; other source lengths
-        # cannot alias `self.buf`.
-        var source_pixels = pixels
-        if src_count == self.buf.len().to_i64():
-            var snapshot: [u32] = [0u32; src_count]
-            var source_i: i64 = 0
-            while source_i < src_count:
-                snapshot[source_i] = pixels[source_i]
-                source_i = source_i + 1
-            source_pixels = snapshot
+        # cannot alias `self.buf`. Any other image is read where it is: a
+        # local bound from it would be a copy that nothing frees.
+        if src_count != self.buf.len().to_i64():
+            self._draw_image_scaled_rows(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            return
+        var snapshot: [u32] = [0u32; src_count]
+        snapshot.write_span(pixels, 0, 0, src_count)
+        self._draw_image_scaled_rows(dst_x, dst_y, dst_w, dst_h, src_w, src_h, snapshot)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(snapshot)
+
+    # The rows of one scaled image whose size `draw_image_scaled` has checked.
+    me _draw_image_scaled_rows(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, source_pixels: [u32]):
+        var dy0_64: i64 = 0
+        if dst_y < 0:
+            dy0_64 = 0 - dst_y.to_i64()
+        var dy1_64 = dst_h.to_i64()
+        val surface_end = self.h.to_i64() - dst_y.to_i64()
+        if dy1_64 > surface_end:
+            dy1_64 = surface_end
+        if dy0_64 >= dy1_64:
+            return
 
         # Precompute horizontal nearest-neighbour indices once and stream one
         # reusable row through draw_image.  The emulation path materialized
@@ -1438,17 +1495,6 @@ impl RenderBackend for SoftwareBackend:
         while dx < dst_w:
             src_x[dx] = (dx.to_i64() * src_w.to_i64() / dst_w.to_i64()) as i32
             dx = dx + 1
-        var dy0_64: i64 = 0
-        if dst_y < 0:
-            dy0_64 = 0 - dst_y.to_i64()
-        var dy1_64 = dst_h.to_i64()
-        val surface_end = self.h.to_i64() - dst_y.to_i64()
-        if dy1_64 > surface_end:
-            dy1_64 = surface_end
-        if dy0_64 < 0: dy0_64 = 0
-        if dy1_64 > dst_h.to_i64(): dy1_64 = dst_h.to_i64()
-        if dy0_64 >= dy1_64:
-            return
         var dy = dy0_64 as i32
         var last_sy: i32 = -1
         while dy < (dy1_64 as i32):
@@ -1462,6 +1508,10 @@ impl RenderBackend for SoftwareBackend:
                 last_sy = sy
             self.draw_image(dst_x, dst_y + dy, dst_w, 1, row_pixels)
             dy = dy + 1
+        # Both are fresh here and `draw_image` copies its pixels.
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(row_pixels)
+            heap_release_sole_array(src_x)
 
     me draw_triangle_outline(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32, thickness: i32):
         emu_draw_triangle_outline(self, x1, y1, x2, y2, x3, y3, color, thickness)
@@ -1703,7 +1753,7 @@ impl SoftwareBackend:
 # The compiler silently drops mutations when `self` or `self.field` is passed
 # to a free function. All helpers that write into `self.buf` or
 # `self.dirty_tiles` are therefore `me` methods so that writes persist.
-# Read-only helpers (_clip_span, _sw_mask_blocks, _sw_isqrt) remain free
+# Read-only helpers (_clip_span_start, _clip_span_end, _sw_mask_blocks, _sw_isqrt) remain free
 # functions since they never mutate.
 # See: doc/08_tracking/bug/self_pass_to_free_fn_mutation_loss_2026-05-29.md
 # ============================================================================
@@ -1959,13 +2009,18 @@ impl SoftwareBackend:
             self._fill_prov_large
         if provider != KERNEL_PROVIDER_SCALAR: 1 else: 0
 
-    me _sw_ensure_fill_memo(count: i32, color: u32, lookups: i64) -> [u32]:
-        var cached = self._fill_memo_span
-        if cached.len() < count or cached[0] != color:
-            cached = [color; count]
-            self._fill_memo_span = cached
-            self._fill_memo_lookups = lookups
-        cached
+    # Makes `_fill_memo_span` start with `count` pixels of `color`. Callers
+    # pass the field on: a local bound from it would be a copy of the row that
+    # nothing frees.
+    me _sw_ensure_fill_memo(count: i32, color: u32, lookups: i64):
+        if self._fill_memo_span.len() >= count and self._fill_memo_span[0] == color:
+            return
+        # The field is the only holder: it is set here alone and its readers
+        # copy it into the surface before they return.
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(self._fill_memo_span)
+        self._fill_memo_span = [color; count]
+        self._fill_memo_lookups = lookups
 
     me sw_fill_raw_span(offset: i32, raw_count: i32, color: u32):
         val count = _span_safe_count(self.buf.len(), offset, raw_count)
@@ -1978,8 +2033,8 @@ impl SoftwareBackend:
             # Fill directly into self.buf without per-scanline span_batch_new(1)
             # or [0u32; count] scratch allocations.
             if count >= 32:
-                val cached = self._sw_ensure_fill_memo(count, color, lookups)
-                self.sw_buf_write_span(cached, offset as i64, 0, count as i64)
+                self._sw_ensure_fill_memo(count, color, lookups)
+                self.sw_buf_write_span(self._fill_memo_span, offset as i64, 0, count as i64)
                 return
             var simd_i = 0
             while simd_i < count:
@@ -2037,8 +2092,8 @@ impl SoftwareBackend:
                 record_simd_fill_hit()
                 hit_row = hit_row + 1
             self.simd_batch_hits = self.simd_batch_hits + lookups * ((end_y - start_y) as i64)
-            val cached = self._sw_ensure_fill_memo(count, color, lookups)
-            self._sw_write_rect_rows(cached, start_x, start_y, end_y, count)
+            self._sw_ensure_fill_memo(count, color, lookups)
+            self._sw_write_rect_rows(self._fill_memo_span, start_x, start_y, end_y, count)
             return
         # A fresh local the borrowing `me` call only lends: released at the
         # list end (todo 878). A `var span: [u32] = []` later aliased to
@@ -2555,36 +2610,36 @@ impl SoftwareBackend:
         self.mark_pixel_dirty(x, y)
 
     me sw_hline(x: i32, y: i32, length: i32, color: u32):
-        val clipped = _clip_span(self, x, y, length)
-        val count = clipped.2
+        val start = _clip_span_start(self, x)
+        val count = _clip_span_end(self, x, y, length) - start
         if count <= 0:
             return
         val mask_active = self.mask_buf.len() > 0
         if mask_active:
             var xoff = 0
             while xoff < count:
-                self.sw_set_pixel(clipped.0 + xoff, y, color)
+                self.sw_set_pixel(start + xoff, y, color)
                 xoff = xoff + 1
             return
-        val off = y * self.w + clipped.0
+        val off = y * self.w + start
         self.sw_fill_raw_span(off, count, color)
-        self.mark_span_dirty(clipped.0, y, count)
+        self.mark_span_dirty(start, y, count)
 
     me sw_hline_blend(x: i32, y: i32, length: i32, color: u32):
-        val clipped = _clip_span(self, x, y, length)
-        val count = clipped.2
+        val start = _clip_span_start(self, x)
+        val count = _clip_span_end(self, x, y, length) - start
         if count <= 0:
             return
         val mask_active = self.mask_buf.len() > 0
         if mask_active:
             var xoff = 0
             while xoff < count:
-                self.sw_set_pixel_blend(clipped.0 + xoff, y, color, true)
+                self.sw_set_pixel_blend(start + xoff, y, color, true)
                 xoff = xoff + 1
             return
-        val off = y * self.w + clipped.0
+        val off = y * self.w + start
         self.sw_blend_const_raw_span(off, count, color)
-        self.mark_span_dirty(clipped.0, y, count)
+        self.mark_span_dirty(start, y, count)
 
     me sw_vline(x: i32, y: i32, length: i32, color: u32):
         var i = 0
@@ -2693,6 +2748,14 @@ impl SoftwareBackend:
 # Read-only span helpers (no mutation — safe as free functions)
 # ============================================================================
 
+var _sw_surface_snapshots: i64 = 0
+
+# reason: diagnostic event count read by the writeback snapshot spec
+# @allow(primitive_api)
+pub fn software_surface_snapshots() -> i64:
+    """Whole-surface readback copies made by this process."""
+    _sw_surface_snapshots
+
 fn _sw_snapshot_buffer(src: [u32], pixel_count: i32) -> [u32]:
     """Fresh copy of the first `pixel_count` pixels of a surface buffer.
 
@@ -2704,6 +2767,7 @@ fn _sw_snapshot_buffer(src: [u32], pixel_count: i32) -> [u32]:
     array argument, making one whole-surface call O(n) deep copy (33 ms
     measured) — slower than the scalar loop it would replace.
     """
+    _sw_surface_snapshots = _sw_surface_snapshots + 1
     var copy: [u32] = [0; pixel_count]
     if pixel_count <= 0:
         return copy
@@ -2745,37 +2809,46 @@ fn _span_copy_safe_count(dst_len: i32, dst_offset: i32, src_len: i32, src_offset
         return dst_count
     src_remaining.to_i32()
 
-fn _clip_span(backend: SoftwareBackend, x: i32, y: i32, length: i32) -> (i32, i32, i32):
-    """Clip a horizontal span to framebuffer and active clip rectangle.
+# Two functions, not one that returns a tuple: a tuple is a heap object, and
+# this runs once per drawn row.
 
-    Returns (start_x, end_x_exclusive, count). A zero count means no pixels
-    should be touched.
-    """
-    if length <= 0 or y < 0 or y >= backend.h:
-        return (0, 0, 0)
+fn _clip_span_start(backend: SoftwareBackend, x: i32) -> i32:
+    """First column of a span at `x` inside the framebuffer and the clip."""
     var start = x
-    var end = x + length
     if start < 0:
         start = 0
-    if end > backend.w:
-        end = backend.w
+    if backend.clip_enabled and start < backend.clip_x:
+        start = backend.clip_x
+    start
+
+fn _clip_span_end(backend: SoftwareBackend, x: i32, y: i32, length: i32) -> i32:
+    """Column after the last one, 0 when row `y` has no visible pixel.
+
+    At or before `_clip_span_start` when the span is clipped away.
+    """
+    if length <= 0 or y < 0 or y >= backend.h:
+        return 0
+    var end64: i64 = x.to_i64() + length.to_i64()
+    if end64 > backend.w.to_i64():
+        end64 = backend.w.to_i64()
     if backend.clip_enabled:
-        if y < backend.clip_y or y >= backend.clip_y + backend.clip_h:
-            return (0, 0, 0)
-        if start < backend.clip_x:
-            start = backend.clip_x
-        val clip_end = backend.clip_x + backend.clip_w
-        if end > clip_end:
-            end = clip_end
-    if end <= start:
-        return (0, 0, 0)
-    (start, end, end - start)
+        val clip_y_end64: i64 = backend.clip_y.to_i64() + backend.clip_h.to_i64()
+        if y.to_i64() < backend.clip_y.to_i64() or y.to_i64() >= clip_y_end64:
+            return 0
+        val clip_x_end64: i64 = backend.clip_x.to_i64() + backend.clip_w.to_i64()
+        if end64 > clip_x_end64:
+            end64 = clip_x_end64
+    if end64 <= 0:
+        return 0
+    end64.to_i32()
 
 fn _sw_mask_blocks(backend: SoftwareBackend, x: i32, y: i32) -> bool:
-    if backend.mask_buf.len() == 0:
+    if backend.mask_buf.len() == 0 or backend.mask_w <= 0 or backend.mask_h <= 0:
         return false
-    val mi = y * backend.mask_w + x
-    if mi < 0 or mi >= backend.mask_buf.len():
+    if x < 0 or y < 0 or x >= backend.mask_w or y >= backend.mask_h:
+        return false
+    val mi = y.to_i64() * backend.mask_w.to_i64() + x.to_i64()
+    if mi < 0 or mi >= backend.mask_buf.len().to_i64():
         return false
     backend.mask_buf[mi] == 0u8
 

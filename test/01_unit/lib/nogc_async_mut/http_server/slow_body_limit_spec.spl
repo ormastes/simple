@@ -1,0 +1,44 @@
+"""A body has two read timeouts and 1 ms for each of its bytes. Only bytes of this body
+count: not the framing of its chunks and not the request before it.
+
+Prevention for http_server_slow_body_holds_a_connection_for_ever_2026-12-24. Every case
+fails when the limit is taken out: no pause here reaches the read timeout of 1000 ms."""
+
+use std.spec
+use std.http_server.connection.{Connection}
+use std.http_server.types.{default_response_data}
+
+val HEAD = "POST /up HTTP/1.1\r\nHost: a\r\n"
+
+fn feed(conn: Connection, part: text, at: i64):
+    val _action = conn.on_bytes_received(part.bytes(), at)
+
+describe "the time limit of a body":
+    it "ends a body of small chunks":
+        var conn = Connection.new(1, "", 0)
+        feed(conn, HEAD + "Transfer-Encoding: chunked\r\n\r\n", 0)
+        feed(conn, "1\r\nA\r\n", 900)
+        feed(conn, "1\r\nB\r\n", 1800)
+        # Two bytes of body: 2002 ms.
+        expect(conn.is_read_timeout(2002, 1000)).to_equal(false)
+        expect(conn.is_read_timeout(2003, 1000)).to_equal(true)
+
+    it "does not grow with chunk extensions":
+        var conn = Connection.new(1, "", 0)
+        feed(conn, HEAD + "Transfer-Encoding: chunked\r\n\r\n1;", 0)
+        feed(conn, "x".repeat(400), 900)
+        feed(conn, "x".repeat(400), 1800)
+        expect(conn.is_read_timeout(2000, 1000)).to_equal(false)
+        expect(conn.is_read_timeout(2001, 1000)).to_equal(true)
+
+    it "starts again for a second request that arrived with the first":
+        var conn = Connection.new(1, "", 0)
+        feed(conn, HEAD + "Content-Length: 3000\r\n\r\n" + "A".repeat(3000) + HEAD + "Content-Length: 9\r\n\r\nBC", 0)
+        conn.set_response(default_response_data(200, "OK", "done"), 5)
+        val _written = conn.on_write_complete(50000)
+        expect(conn.is_read_timeout(50000, 1000)).to_equal(false)
+        feed(conn, "D", 50900)
+        feed(conn, "E", 51800)
+        # Four bytes of body: 2004 ms after the first answer, without the 3000 of the first.
+        expect(conn.is_read_timeout(52004, 1000)).to_equal(false)
+        expect(conn.is_read_timeout(52005, 1000)).to_equal(true)

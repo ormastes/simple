@@ -1,0 +1,188 @@
+use std.common.media.hls_uri.{hls_local_name}
+
+@allow(primitive_api) # DASH Representation metadata and peak bandwidth in bits per second.
+pub struct DashRendition:
+    id: text
+    codec: text
+    bandwidth: i64
+    initialization: text
+    segments: [text]
+
+struct MpdTag:
+    name: text
+    closing: bool
+    empty: bool
+    keys: [text]
+    values: [text]
+    next: i64
+
+fn space(c: i64) -> bool:
+    c == 32 or c == 9 or c == 10 or c == 13
+
+fn letter(c: i64) -> bool:
+    (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+
+fn scan_tag(s: text, start: i64) -> Result<MpdTag,text>:
+    val n = s.byte_len()
+    if start >= n or s.byte_at(start) != 60:
+        return Err("expected MPD element")
+    var i = start + 1
+    val close = i < n and s.byte_at(i) == 47
+    if close:
+        i = i + 1
+    val begin = i
+    while i < n and letter(s.byte_at(i)):
+        i = i + 1
+    if i == begin:
+        return Err("unsupported MPD syntax")
+    val name = s.slice(begin,i)
+    var keys: [text] = []
+    var values: [text] = []
+    while i < n:
+        val before = i
+        while i < n and space(s.byte_at(i)):
+            i = i + 1
+        if i < n and s.byte_at(i) == 62:
+            return Ok(MpdTag(name: name, closing: close, empty: false, keys: keys, values: values, next: i + 1))
+        if not close and i+1 < n and s.byte_at(i) == 47 and s.byte_at(i+1) == 62:
+            return Ok(MpdTag(name: name, closing: false, empty: true, keys: keys, values: values, next: i + 2))
+        if close or before == i or keys.len() >= 12:
+            return Err("invalid MPD attributes")
+        val key_pos = i
+        while i < n and letter(s.byte_at(i)):
+            i = i+1
+        val key = s.slice(key_pos,i)
+        if key == "" or keys.contains(key):
+            return Err("invalid or duplicate MPD attribute")
+        while i < n and space(s.byte_at(i)):
+            i = i+1
+        if i >= n or s.byte_at(i) != 61:
+            return Err("missing MPD attribute assignment")
+        i = i+1
+        while i < n and space(s.byte_at(i)):
+            i = i+1
+        if i >= n or (s.byte_at(i) != 34 and s.byte_at(i) != 39):
+            return Err("unquoted MPD attribute")
+        val quote = s.byte_at(i)
+        i = i+1
+        val value_pos = i
+        while i < n and s.byte_at(i) != quote:
+            val c = s.byte_at(i)
+            if c < 32 or c >= 127 or c == 60 or c == 38:
+                return Err("unsupported MPD attribute character")
+            i = i+1
+        if i >= n or i-value_pos > 512:
+            return Err("invalid MPD attribute value")
+        keys.push(key)
+        values.push(s.slice(value_pos,i))
+        i = i+1
+    Err("unterminated MPD element")
+
+fn attr(t: MpdTag, key: text) -> text:
+    var i = 0
+    while i < t.keys.len():
+        if t.keys[i] == key:
+            return t.values[i]
+        i = i+1
+    ""
+
+fn only(t: MpdTag, names: [text]) -> bool:
+    for k in t.keys:
+        if not names.contains(k):
+            return false
+    true
+
+fn positive(s: text) -> i64:
+    if s.byte_len() == 0 or s.byte_len() > 18:
+        return 0
+    var n: i64 = 0
+    for c in s.bytes():
+        if c < 48 or c > 57:
+            return 0
+        n = n*10 + (c as i64) - 48
+    n
+
+# Clear static MPD, one period/adaptation set, explicit per-representation SegmentList.
+@allow(primitive_api) # DASH manifests are UTF-8 text and bandwidth is in bits per second.
+pub fn select_dash_rendition(s: text, budget: i64, supported: [text]) -> Result<DashRendition,text>:
+    if s.byte_len() > 65536 or budget <= 0:
+        return Err("invalid MPD budget")
+    var stack: [text] = []
+    var ids: [text] = []
+    var periods = 0
+    var sets = 0
+    var lists = 0
+    var roots = 0
+    var best: Option<DashRendition> = None
+    var best_rate: i64 = 0
+    var rep = DashRendition(id: "", codec: "", bandwidth: 0, initialization: "", segments: [])
+    var i: i64 = 0
+    val declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+    if s.starts_with(declaration):
+        i = declaration.byte_len()
+    while i < s.byte_len():
+        if space(s.byte_at(i)):
+            i = i+1
+            continue
+        val tag = scan_tag(s,i)?
+        i = tag.next
+        var parent = ""
+        if stack.len() > 0:
+            parent = stack[stack.len()-1]
+        if tag.closing:
+            if parent != tag.name:
+                return Err("mismatched MPD closing tag")
+            if parent == "Representation":
+                if rep.initialization == "" or rep.segments.len() == 0:
+                    return Err("incomplete DASH representation")
+                if supported.contains(rep.codec) and rep.bandwidth <= budget and rep.bandwidth > best_rate:
+                    best = Some(rep)
+                    best_rate = rep.bandwidth
+            stack.pop()
+            continue
+        if parent == "" and tag.name == "MPD" and roots == 0:
+            if not only(tag,["xmlns","type","profiles","minBufferTime","mediaPresentationDuration"]) or attr(tag,"xmlns") != "urn:mpeg:dash:schema:mpd:2011" or attr(tag,"type") != "static":
+                return Err("expected clear static MPD")
+            roots = roots+1
+        elif parent == "MPD" and tag.name == "Period" and periods == 0 and only(tag,["id","duration","start"]):
+            periods = periods+1
+        elif parent == "Period" and tag.name == "AdaptationSet" and sets == 0 and only(tag,["id","mimeType","contentType","segmentAlignment"]):
+            if attr(tag,"mimeType") != "video/mp4":
+                return Err("unsupported DASH media type")
+            sets = sets+1
+        elif parent == "AdaptationSet" and tag.name == "Representation" and only(tag,["id","codecs","bandwidth","width","height","frameRate"]):
+            val id = attr(tag,"id")
+            val codec = attr(tag,"codecs")
+            val rate = positive(attr(tag,"bandwidth"))
+            if id == "" or ids.contains(id) or ids.len() >= 64 or rate == 0 or codec == "":
+                return Err("invalid DASH representation")
+            ids.push(id)
+            lists = 0
+            rep = DashRendition(id: id, codec: codec, bandwidth: rate, initialization: "", segments: [])
+        elif parent == "Representation" and tag.name == "SegmentList" and lists == 0 and only(tag,["duration","timescale"]):
+            for key in tag.keys:
+                if positive(attr(tag,key)) == 0:
+                    return Err("invalid DASH SegmentList timing attribute")
+            lists = 1
+        elif parent == "SegmentList" and tag.name == "Initialization" and tag.empty and rep.initialization == "" and only(tag,["sourceURL"]):
+            val file = attr(tag,"sourceURL")
+            if not hls_local_name(file):
+                return Err("invalid DASH initialization URL")
+            rep.initialization = file
+            continue
+        elif parent == "SegmentList" and tag.name == "SegmentURL" and tag.empty and rep.initialization != "" and only(tag,["media"]):
+            val file = attr(tag,"media")
+            if not hls_local_name(file) or rep.segments.len() >= 256:
+                return Err("invalid DASH media URL or segment count")
+            rep.segments.push(file)
+            continue
+        else:
+            return Err("unsupported MPD layout")
+        if tag.empty:
+            return Err("missing MPD children")
+        stack.push(tag.name)
+    if stack.len() != 0:
+        return Err("incomplete MPD")
+    if val Some(r) = best:
+        return Ok(r)
+    Err("no eligible DASH representation")

@@ -22,6 +22,43 @@ use std.error.{error}
 
 use std.common.string_core.{text_to_bytes}
 use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.io_runtime.{env_get}
+
+pub fn ui_token_header(token: text) -> text:
+    """The header line that presents a session token, "" without one.
+
+    `simple ui web --test-api` prints the token as SIMPLE_UI_TOKEN. A value
+    that could end the header line is not sent."""
+    val trimmed = token.trim()
+    if trimmed == "" or trimmed.contains("\r") or trimmed.contains("\n"):
+        return ""
+    "Authorization: Bearer {trimmed}"
+
+pub fn ui_token_header_from_env() -> text:
+    ui_token_header(env_get("SIMPLE_UI_TOKEN") ?? "")
+
+fn _token_line() -> text:
+    val line = ui_token_header_from_env()
+    if line == "": "" else: line + "\r\n"
+
+fn _has_header_unsafe_byte(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b <= 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _validate_target(host: text, port: i32, path: text) -> Result<(), text>:
+    if host == "" or _has_header_unsafe_byte(host):
+        return Err("Invalid host header value")
+    if port <= 0 or port > 65535:
+        return Err("Invalid port: {port}")
+    if not path.starts_with("/") or _has_header_unsafe_byte(path):
+        return Err("Invalid request path")
+    Ok(())
 
 fn build_addr(host: text, port: i32) -> text:
     """Build address string for TcpStream.connect.
@@ -72,6 +109,7 @@ fn read_response(stream: TcpStream) -> Result<text, text>:
     # Bind and discard: a timeout that cannot be set is not fatal to the read.
     val _srt = stream.set_read_timeout(5000)
     var all_data: [u8] = []
+    val max_response_bytes: i64 = 65536
     var done = false
     while not done:
         var read_result = stream.read(8192)
@@ -82,12 +120,16 @@ fn read_response(stream: TcpStream) -> Result<text, text>:
                 else:
                     var i = 0
                     while i < data.len():
+                        if all_data.len() >= max_response_bytes:
+                            done = true
+                            break
                         all_data.push(data[i])
                         i = i + 1
-                    if all_data.len() >= 65536:
+                    if all_data.len() >= max_response_bytes:
                         done = true
             Err(e):
-                # Timeout or connection closed - treat as end of response
+                if all_data.len() == 0:
+                    return Err("Read failed: {e.message}")
                 done = true
     if all_data.len() == 0:
         return Err("Empty response from server")
@@ -117,6 +159,7 @@ pub fn test_get(host: text, port: i32, path: text) -> Result<text, text>:
     Example:
         val body = test_get("127.0.0.1", 8080, "/api/elements")?
     """
+    _validate_target(host, port, path)?
     var addr = build_addr(host, port)
     var connect_result = TcpStream.connect(addr)
     var stream = match connect_result:
@@ -124,7 +167,7 @@ pub fn test_get(host: text, port: i32, path: text) -> Result<text, text>:
         Err(e):
             return Err("Connection failed: {e.message}")
 
-    var request = "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    var request = "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{_token_line()}Connection: close\r\n\r\n"
     var req_bytes = text_to_bytes(request)
     var write_result = stream.write_all(req_bytes)
     match write_result:
@@ -170,6 +213,7 @@ pub fn test_post(host: text, port: i32, path: text, body: text) -> Result<text, 
     Example:
         val result = test_post("127.0.0.1", 8080, "/api/click", "{\"id\":\"btn1\"}")?
     """
+    _validate_target(host, port, path)?
     var addr = build_addr(host, port)
     var connect_result = TcpStream.connect(addr)
     var stream = match connect_result:
@@ -179,7 +223,7 @@ pub fn test_post(host: text, port: i32, path: text, body: text) -> Result<text, 
 
     var body_bytes = text_to_bytes(body)
     var content_length = body_bytes.len()
-    var request = "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n{body}"
+    var request = "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{_token_line()}Content-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n{body}"
     var req_bytes = text_to_bytes(request)
     var write_result = stream.write_all(req_bytes)
     match write_result:

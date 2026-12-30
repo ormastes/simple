@@ -1,0 +1,45 @@
+use std.spec.{describe, it, expect}
+use app.spm.cmd_search.{search_catalog_results}
+use app.spm.cmd_store.{cmd_appstore, cmd_service, cmd_store, cmd_web}
+use app.spm.installer.{install_single_verified}
+use app.spm.config.{default_config}
+use app.spm.manifest.{apply_profile_hints, is_valid_app_profile, parse_manifest, SpmManifest}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use app.spm.resolver.{ResolvedPackage}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, secure_temp_dir}
+
+describe "spm cmd_store, cmd_search, installer, and manifest extensions":
+    it "searches built-in catalog via real search_catalog_results without stub":
+        val root = secure_temp_dir("/tmp", "spm-search-test-").unwrap()
+        val web_hits = search_catalog_results(root, "simple-web-server", "web_server", "", SpmPrereleaseModeV1.Allow)
+        expect(web_hits.len()).to_equal(1)
+        val lib_hits = search_catalog_results(root, "", "lib", "", SpmPrereleaseModeV1.Allow)
+        expect(lib_hits.len()).to_equal(24)
+        expect(cmd_store(["init", "--store-dir={root}"], true)).to_equal(0)
+        expect(cmd_appstore(["search", "redis", "--store-dir={root}"], true)).to_equal(0)
+        expect(cmd_service(["render", "redis-server", "--target=systemd"], false)).to_equal(0)
+        expect(cmd_web(["list", "--sites-dir={root}/sites"], true)).to_equal(0)
+        dir_remove_all(root)
+
+    it "writes package receipt without fabricating placeholder src/mod.spl":
+        val root = secure_temp_dir("/tmp", "spm-inst-test-").unwrap()
+        var cfg = default_config()
+        cfg.modules_dir = root
+        val pkg = ResolvedPackage.create("alpha", "1.0.0")
+        val path = install_single_verified(pkg, cfg).unwrap()
+        expect(file_exists(path)).to_be(true)
+        expect(file_exists("{root}/alpha/src/mod.spl")).to_be(false)
+        expect(file_read(path)).to_contain("name: \"alpha\"")
+        dir_remove_all(root)
+
+    it "supports web-server, daemon, and appstore profiles and parses new manifest sections":
+        expect(is_valid_app_profile("web-server")).to_be(true)
+        expect(is_valid_app_profile("daemon")).to_be(true)
+        expect(is_valid_app_profile("appstore")).to_be(true)
+        val m = apply_profile_hints(SpmManifest.empty(), "web-server").unwrap()
+        expect(m.profile).to_equal("web-server")
+        val parsed = parse_manifest("src/app/redis_server/package.sdn").unwrap()
+        expect(parsed.install_kind).to_equal("server")
+        expect(parsed.service_name).to_equal("simple-redis")
+        expect(parsed.appstore_category).to_equal("server")

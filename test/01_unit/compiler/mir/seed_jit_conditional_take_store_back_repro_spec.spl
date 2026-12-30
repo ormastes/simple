@@ -1,0 +1,74 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/tests/jit_take_field_array_no_copy.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Seed JIT conditional field-array take/store-back zero-copy reproducer
+
+Reproducer for `seed_jit_conditional_take_store_back_copies_2026-12-23`:
+Executes the `SoftwareBackend.draw_image_blend` conditional take/store-back
+idiom (`if not masked: b = self.buf; self.buf = [] ... if not masked: self.buf = b`)
+out-of-process under Cranelift JIT (`run_under_engine(..., "jit")`, verified by
+`rt_is_jit_runtime() == true`) for 2000 iterations on a 4096-element `[i64]`
+buffer, measuring `rt_heap_aux_live_bytes()` delta directly:
+- Before the fix, `b = self.buf` copied the 32 KiB buffer on every iteration
+  (~65 MB retained aux bytes -> fails `< 4 MiB` cap).
+- After the fix, `b = self.buf` moves without copying (< 4 MiB retained aux
+  bytes) and computes the exact result `2000 * 10000 + 6000`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.spec.engine_probe.{run_under_engine}
+use std.io_runtime.{file_write, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+describe "seed JIT conditional field-array take and store-back reproducer":
+    it "runs 2000 conditional takes under JIT with flat aux memory (< 4 MiB) and exact output":
+        step("Write and execute 2000-iteration [0; 4096] conditional take probe under JIT")
+        val tmp_root = get_temp_dir().replace("\\", "/")
+        val work = secure_temp_dir(tmp_root, "jit-cond-take-repro").unwrap()
+        val probe = work + "/probe.spl"
+        val lines: [text] = [
+            "extern fn rt_heap_aux_live_bytes() -> i64",
+            "extern fn rt_is_jit_runtime() -> bool",
+            "",
+            "class Back:",
+            "    buf: [i64]",
+            "",
+            "    me blit(src: [i64], masked: bool):",
+            "        var b: [i64] = []",
+            "        if not masked:",
+            "            b = self.buf",
+            "            self.buf = []",
+            "        var i = 0",
+            "        while i < src.len():",
+            "            if not masked:",
+            "                b[i] = src[i] + b[i]",
+            "            i = i + 1",
+            "        if not masked:",
+            "            self.buf = b",
+            "",
+            "fn main():",
+            "    val is_jit = rt_is_jit_runtime()",
+            "    val before = rt_heap_aux_live_bytes()",
+            "    var bk = Back(buf: [0; 4096])",
+            "    val src: [i64] = [1, 2, 3]",
+            "    var n = 0",
+            "    while n < 2000:",
+            "        bk.blit(src, false)",
+            "        n = n + 1",
+            "    bk.blit(src, true)",
+            "    val live = rt_heap_aux_live_bytes() - before",
+            "    val v = bk.buf[0] * 10000 + bk.buf[2] + bk.buf.len() - 4096",
+            "    val flat = live < 4194304",
+            "    print(\"JIT=\" + is_jit.to_text() + \" VAL=\" + v.to_text() + \" LIVE=\" + live.to_text() + \" FLAT=\" + flat.to_text())",
+        ]
+        val wrote = file_write(probe, lines.join("\n") + "\n")
+        val (out, _err, rc) = run_under_engine(probe, "jit")
+        val _cleaned = dir_remove_all(work)
+
+        expect(wrote).to_equal(true)
+        expect(rc).to_equal(0)
+        expect(out).to_contain("JIT=true ")
+        expect(out).to_contain("VAL=20006000 ")
+        expect(out).to_contain("FLAT=true\n")

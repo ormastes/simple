@@ -3,9 +3,10 @@ use std.nogc_sync_mut.tls.utilities.{len}
 # TLS crypto and wire runtime hook owner for compatibility TLS helpers.
 
 use os.crypto.aes128_gcm.{aes128_gcm_encrypt, aes128_gcm_decrypt, Aes128GcmResult}
+use std.common.string_core.{text_to_bytes}
+use std.common.crypto.rsa_pkcs1.{rsa_pkcs1_decrypt_key_bytes}
 
 extern fn rt_tls_wire_from_bytes(bytes: [u8]) -> text
-extern fn rt_rsa_decrypt(ciphertext: text, private_key: text) -> text
 extern fn rt_wire_to_hex(wire: text, wire_len: i64) -> text
 extern fn rt_hex_to_wire(hex_str: text) -> text
 extern fn rt_array_new_with_cap(cap: i64) -> [u8]
@@ -14,7 +15,21 @@ pub fn tls_hook_bytes_to_text(bytes: [u8]) -> text:
     rt_tls_wire_from_bytes(bytes)
 
 fn tls_hook_rsa_decrypt(ciphertext: text, private_key: text) -> text:
-    rt_rsa_decrypt(ciphertext, private_key)
+    # Bytes all the way: a zero byte ends the text of rt_hex_to_wire in native
+    # code, and the length of a text is not its number of bytes.
+    rt_tls_wire_from_bytes(rsa_pkcs1_decrypt_key_bytes(text_to_bytes(ciphertext), text_to_bytes(private_key)))
+
+pub fn tls_hook_rsa_decrypt_hex(ciphertext_hex: text, private_key_hex: text) -> text:
+    if ciphertext_hex == "" or private_key_hex == "":
+        return ""
+    val ciphertext = _tls_hex_to_bytes(ciphertext_hex)
+    val private_key = _tls_hex_to_bytes(private_key_hex)
+    if ciphertext.len() == 0 or private_key.len() == 0:
+        return ""
+    val plaintext = rsa_pkcs1_decrypt_key_bytes(ciphertext, private_key)
+    if plaintext.len() == 0:
+        return ""
+    _tls_bytes_to_hex(plaintext)
 
 fn tls_hook_aes_gcm_encrypt(key: text, iv: text, plaintext: text, aad: text) -> text:
     val key_hex = rt_wire_to_hex(key, len(key))
@@ -138,10 +153,11 @@ fn _tls_hex_digit(v: i64) -> text:
     "f"
 
 fn _tls_bytes_to_hex(bytes: [u8]) -> text:
-    var out = ""
+    var parts: [text] = []
     var i: u64 = 0
     while i < bytes.len():
         val b = _tls_u8_at(bytes, i).to_i64()
-        out = out + _tls_hex_digit((b >> 4) & 15) + _tls_hex_digit(b & 15)
+        parts.push(_tls_hex_digit((b >> 4) & 15))
+        parts.push(_tls_hex_digit(b & 15))
         i = i + 1
-    out
+    parts.join("")

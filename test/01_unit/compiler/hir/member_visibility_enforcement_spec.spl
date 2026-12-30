@@ -69,6 +69,27 @@ fn lower_reexport_consumer_errors() -> [text]:
     lowering.lower_module(consumer)
     lowering.diagnostic_messages
 
+# `reader.spl` of overlay `zzov`, selected as module `zzpkg.reader`, so its HIR
+# owner is that name. The provider lies in the overlay or in another package.
+fn lower_selected_overlay_errors(provider_name: text, provider_path: text) -> [text]:
+    val log = Logger(level: 0)
+    val provider_source = "pub struct Vault:\n    pub(package) pk: i64"
+    val reader_source = "use {provider_name}.\{Vault\}\nfn peek(v: Vault) -> i64:\n    v.pk"
+    val reader_path = "src/compositions/zzov/zzpkg/reader.spl"
+    var modules: Dict<text, ParserModule> = {}
+    modules[provider_name] = parse_full_frontend(provider_source, provider_path, provider_name, log)
+    modules["zzpkg.reader"] = parse_full_frontend(reader_source, reader_path, "zzpkg.reader", log)
+    val surfaces_result = module_surfaces_from_modules(modules, [
+        SourceFile(path: provider_path, content: provider_source, module_name: provider_name),
+        SourceFile(path: reader_path, content: reader_source, module_name: "zzpkg.reader")
+    ])
+    if surfaces_result.is_err():
+        return ["surface error: " + surfaces_result.unwrap_err()]
+    var lowering = hirlowering_for_module("zzpkg.reader", surfaces_result.unwrap())
+    lowering.enforce_member_visibility = true
+    lowering.lower_module(modules["zzpkg.reader"])
+    lowering.diagnostic_messages
+
 describe "HIR member and aggregate constructor visibility enforcement":
     it "compile-allows a defining-module impl to read its private field":
         step("given private field in defining module when reading in impl then access is allowed")
@@ -236,3 +257,11 @@ describe "HIR member and aggregate constructor visibility enforcement":
             "use vault.provider.\{Vault\}\nfn steal(v: Vault) -> i64:\n    v.secret",
             "src/client/consumer.spl", "client.consumer", log))
         expect(messages_contain(lowering.diagnostic_messages, "is not visible")).to_be(false)
+
+    it "compile-allows a pub(package) field between two files of one selected overlay":
+        step("given a selected overlay module when it reads a pub(package) field of its own overlay then access is allowed")
+        expect(lower_selected_overlay_errors(
+            "zzpkg.vault", "src/compositions/zzov/zzpkg/vault.spl")).to_equal([])
+        step("given the same reader and a provider of another package then access is rejected")
+        val errors = lower_selected_overlay_errors("zzother.vault", "src/zzother/vault.spl")
+        expect(messages_contain(errors, "field `pk` is not visible")).to_be(true)

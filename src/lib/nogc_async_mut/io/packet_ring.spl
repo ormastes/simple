@@ -45,16 +45,27 @@ fn ring_buffer_new(capacity: u32) -> PacketRingBuffer:
 fn ring_buffer_len(buf: PacketRingBuffer) -> u32:
     """Number of occupied slots currently in the ring."""
     val cap = buf.capacity
-    (buf.tail + cap - buf.head) % cap
+    if cap == 0u32:
+        return 0u32
+    val h = buf.head % cap
+    val t = buf.tail % cap
+    if t >= h: t - h else: cap - (h - t)
 
 fn ring_buffer_is_empty(buf: PacketRingBuffer) -> bool:
     """True when no slots are occupied."""
-    buf.head == buf.tail
+    if buf.capacity == 0u32:
+        return true
+    (buf.head % buf.capacity) == (buf.tail % buf.capacity)
 
 fn ring_buffer_is_full(buf: PacketRingBuffer) -> bool:
     """True when one more push would overflow the ring."""
     val cap = buf.capacity
-    (buf.tail + 1u32) % cap == buf.head
+    if cap == 0u32:
+        return true
+    val h = buf.head % cap
+    val t = buf.tail % cap
+    val next = if t == cap - 1u32: 0u32 else: t + 1u32
+    next == h
 
 fn ring_slot_empty() -> RingSlot:
     """Canonical empty/invalid ring slot."""
@@ -71,26 +82,28 @@ fn ring_buffer_push(buf: PacketRingBuffer, slot: RingSlot) -> (PacketRingBuffer,
 
     Returns false without modifying the buffer when full.
     """
-    if ring_buffer_is_full(buf):
-        return (buf, false)
     val cap = buf.capacity
-    val new_tail = (buf.tail + 1u32) % cap
+    if cap == 0u32 or ring_buffer_is_full(buf):
+        return (buf, false)
+    val t = buf.tail % cap
+    val new_tail = if t == cap - 1u32: 0u32 else: t + 1u32
     (PacketRingBuffer(
         capacity: buf.capacity,
-        head: buf.head,
+        head: buf.head % cap,
         tail: new_tail,
         slots: buf.slots
     ), true)
 
 fn ring_buffer_pop(buf: PacketRingBuffer) -> (PacketRingBuffer, RingSlot):
     """Pop the oldest slot from the ring. Returns empty slot when ring is empty."""
-    if ring_buffer_is_empty(buf):
-        return (buf, ring_slot_empty())
     val cap = buf.capacity
-    val new_head = (buf.head + 1u32) % cap
+    if cap == 0u32 or ring_buffer_is_empty(buf):
+        return (buf, ring_slot_empty())
+    val h = buf.head % cap
+    val new_head = if h == cap - 1u32: 0u32 else: h + 1u32
     val popped = RingSlot(
         ring_id: 0u64,
-        buffer_id: buf.head,
+        buffer_id: h,
         len: 0u64,
         direction: "dequeued",
         valid: true
@@ -98,7 +111,7 @@ fn ring_buffer_pop(buf: PacketRingBuffer) -> (PacketRingBuffer, RingSlot):
     (PacketRingBuffer(
         capacity: buf.capacity,
         head: new_head,
-        tail: buf.tail,
+        tail: buf.tail % cap,
         slots: buf.slots
     ), popped)
 
@@ -119,10 +132,14 @@ fn ring_buffer_drain(buf: PacketRingBuffer, budget: u32) -> (PacketRingBuffer, B
 
     Used by RX processing loops to bound the work per scheduling quantum.
     """
+    val cap = buf.capacity
+    if cap == 0u32:
+        return (buf, BatchDrainResult(drained: 0u32, remaining: 0u32, truncated: false))
     val available = ring_buffer_len(buf)
     val to_drain = if budget < available: budget else: available
-    val cap = buf.capacity
-    val new_head = (buf.head + to_drain) % cap
+    val h = buf.head % cap
+    val rem_to_end = cap - h
+    val new_head = if to_drain < rem_to_end: h + to_drain else: to_drain - rem_to_end
     val result = BatchDrainResult(
         drained: to_drain,
         remaining: available - to_drain,
@@ -131,7 +148,7 @@ fn ring_buffer_drain(buf: PacketRingBuffer, budget: u32) -> (PacketRingBuffer, B
     (PacketRingBuffer(
         capacity: buf.capacity,
         head: new_head,
-        tail: buf.tail,
+        tail: buf.tail % cap,
         slots: buf.slots
     ), result)
 

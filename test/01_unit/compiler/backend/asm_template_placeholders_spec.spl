@@ -1,0 +1,82 @@
+# @cover src/compiler/70.backend/backend/arm_asm.spl
+# @cover src/compiler/70.backend/backend/riscv32_asm.spl
+# @cover src/compiler/70.backend/backend/riscv_asm.spl
+# @cover src/compiler/70.backend/backend/x86_asm.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Inline assembly generators substitute {0}, {1}, ... operand placeholders
+
+`replace("{{i}}", ...)` collapsed `{{` to a literal `{` without interpolating
+`i`, so every generator looked for the literal text `"{i}"` instead of `"{0}"`,
+`"{1}"`, ... and `x86_asm.spl` also ran separate loops over `input_regs` and
+`output_regs` that collided at index 0. This spec checks all four generators
+plus mixed `Output`/`Input`/`InOut` operand ordering on x86.
+"""
+use std.spec.{describe, it, expect}
+use std.common.target.{TargetArch}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.backend.inline_asm.{InlineAsm, AsmOperand, AsmRegister}
+use compiler.backend.backend.arm_asm.{ArmAsmGenerator}
+use compiler.backend.backend.riscv32_asm.{RiscV32AsmGenerator}
+use compiler.backend.backend.riscv_asm.{RiscVAsmGenerator}
+use compiler.backend.backend.x86_asm.{X86AsmGenerator}
+
+fn dummy_expr(value: i64) -> HirExpr:
+    HirExpr(
+        kind: HirExprKind.IntLit(value, None),
+        has_type_: false,
+        type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()),
+        span: Span.empty()
+    )
+
+describe "inline asm template placeholder substitution":
+    it "substitutes {0}, {1}, {2} in ArmAsmGenerator":
+        var asm_node = InlineAsm.new([r"add {0}, {1}, {2}"], Span.empty())
+        asm_node.add_operand(AsmOperand.Output(AsmRegister.R0, "dst"))
+        asm_node.add_operand(AsmOperand.Input(AsmRegister.R1, dummy_expr(1)))
+        asm_node.add_operand(AsmOperand.Input(AsmRegister.R2, dummy_expr(2)))
+        val out = ArmAsmGenerator.new(TargetArch.Aarch64).generate(asm_node)
+        expect(out).to_contain("  add r0, r1, r2\n")
+        expect(out).to_not_contain(r"{0}")
+        expect(out).to_not_contain(r"{1}")
+        expect(out).to_not_contain(r"{2}")
+
+    it "substitutes {0}, {1}, {2} in RiscV32AsmGenerator":
+        var asm_node = InlineAsm.new([r"add {0}, {1}, {2}"], Span.empty())
+        asm_node.add_operand(AsmOperand.Output(AsmRegister.X10, "dst"))
+        asm_node.add_operand(AsmOperand.Input(AsmRegister.X11, dummy_expr(1)))
+        asm_node.add_operand(AsmOperand.Input(AsmRegister.X12, dummy_expr(2)))
+        val out = RiscV32AsmGenerator.create().generate(asm_node)
+        expect(out).to_contain("  add x10, x11, x12\n")
+        expect(out).to_not_contain(r"{0}")
+        expect(out).to_not_contain(r"{1}")
+        expect(out).to_not_contain(r"{2}")
+
+    it "substitutes {0}, {1}, {2} in RiscVAsmGenerator":
+        var asm_node = InlineAsm.new([r"add {0}, {1}, {2}"], Span.empty())
+        asm_node.add_operand(AsmOperand.Output(AsmRegister.X10, "dst"))
+        asm_node.add_operand(AsmOperand.Input(AsmRegister.X11, dummy_expr(1)))
+        asm_node.add_operand(AsmOperand.Input(AsmRegister.X12, dummy_expr(2)))
+        val out = RiscVAsmGenerator.new(TargetArch.Riscv64).generate(asm_node)
+        expect(out).to_contain("  add x10, x11, x12\n")
+        expect(out).to_not_contain(r"{0}")
+        expect(out).to_not_contain(r"{1}")
+        expect(out).to_not_contain(r"{2}")
+
+    it "substitutes mixed outputs, inputs, and inout without colliding in X86AsmGenerator":
+        var asm_node = InlineAsm.new([r"mov {0}, {1}", r"add {0}, {2}", r"add {3}, {0}"], Span.empty())
+        asm_node.add_operand(AsmOperand.Output(AsmRegister.Rax, "out0"))
+        asm_node.add_operand(AsmOperand.Input(AsmRegister.Rbx, dummy_expr(10)))
+        asm_node.add_operand(AsmOperand.Input(AsmRegister.Rcx, dummy_expr(20)))
+        asm_node.add_operand(AsmOperand.InOut(AsmRegister.Rdx, dummy_expr(30)))
+        val out = X86AsmGenerator.new(TargetArch.X86_64).generate(asm_node)
+        expect(out).to_contain("  mov rax, rbx\n")
+        expect(out).to_contain("  add rax, rcx\n")
+        expect(out).to_contain("  add rdx, rax\n")
+        expect(out).to_contain("  mov out0, rax\n")
+        expect(out).to_not_contain(r"{0}")
+        expect(out).to_not_contain(r"{1}")
+        expect(out).to_not_contain(r"{2}")
+        expect(out).to_not_contain(r"{3}")

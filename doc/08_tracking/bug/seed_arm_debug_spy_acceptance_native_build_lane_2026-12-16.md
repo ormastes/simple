@@ -20,3 +20,9 @@ The Rust seed lane fails `test/03_system/compiler/arm_debug_spy_acceptance/{aop_
   2. `stage2`, `simple-p3`, and `simple-seed-tip` compiler binaries themselves lack `xray_*` sections checked by `debug_spy_binary_elf_spec.spl` test 1.
   3. `debug_spy_binary_elf_spec.spl` test 3 passes `--threads=1`, which `simple-p3` rejects.
 - Fixed invalid `work_kind=fix` -> `implementation` in the `.sdn` shard. Remains **OPEN (P2)**.
+
+## 2026-12-22 Progress (`linux_x86_64`, `release/1.0.0` `dd4ffcf9671`)
+
+- Fixed `test/03_system/compiler/arm_debug_spy_acceptance/debug_spy_binary_elf_spec.spl:92`: `--threads=1` -> `--threads=2` (Stage-3/4 worker pool rejects `--threads=1`).
+- Running `debug_spy_binary_elf_spec.spl` and `aop_acceptance_spec.spl` on Rust seed with `SIMPLE_QUALIFIED_RUNTIME=p4/simple` (`MemoryMax=8G`, `timeout 300`, `--no-db`) both timed out (`rc=124`) during fresh-worktree SCV cold-init + entry-closure build.
+- Kept **OPEN (P2)** pending remaining sub-item (c) blockers (Rust seed >30 GiB OOM on hello `--xray` closure, compiler binaries lacking `xray_*` ELF sections, and `linux_aarch64` acceptance execution). Evidence: `doc/08_tracking/evidence/rel100_open_bugfixes_2026-12-22.md`.

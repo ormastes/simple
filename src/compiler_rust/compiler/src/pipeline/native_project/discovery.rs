@@ -266,7 +266,7 @@ pub(crate) fn walk_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut i
             Expr::FString { parts, .. } | Expr::I18nTemplate { parts, .. } => {
                 for part in parts {
                     match part {
-                        FStringPart::Expr(expr) | FStringPart::ExprWithFormat(expr, _) => visit_expr(expr, visitor),
+                        FStringPart::Expr(expr) | FStringPart::DebugExpr(expr) => visit_expr(expr, visitor),
                         FStringPart::Literal(_) => {}
                     }
                 }
@@ -286,11 +286,19 @@ pub(crate) fn walk_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut i
                 kernel,
                 grid,
                 block,
+                stream,
+                shared,
                 args,
             } => {
                 visit_expr(kernel, visitor);
                 visit_expr(grid, visitor);
                 visit_expr(block, visitor);
+                if let Some(s) = stream {
+                    visit_expr(s, visitor);
+                }
+                if let Some(sh) = shared {
+                    visit_expr(sh, visitor);
+                }
                 for arg in args {
                     visit_expr(&arg.value, visitor);
                 }
@@ -1686,6 +1694,8 @@ fn main() -> i64:
         let enum_defs = Arc::new(result.enum_defs);
         let duplicate_enum_names = Arc::new(result.duplicate_enum_names);
         let fn_return_types = Arc::new(result.fn_return_types);
+        let borrowed_params = Arc::new(result.borrowed_params);
+        let readonly_params = Arc::new(result.readonly_params);
         let method_param_defaults = Arc::new(result.method_param_defaults);
 
         let mut field_indices: HashMap<String, HashSet<usize>> = HashMap::new();
@@ -1716,6 +1726,8 @@ fn main() -> i64:
             lowerer.set_duplicate_global_struct_defs(Arc::clone(&duplicate_struct_defs));
             lowerer.set_ambiguous_field_names(Arc::clone(&ambiguous));
             lowerer.set_global_fn_return_types(Arc::clone(&fn_return_types));
+            lowerer.set_project_borrowed_params(Arc::clone(&borrowed_params));
+            lowerer.set_project_readonly_params(Arc::clone(&readonly_params));
             lowerer.set_global_method_param_defaults(Arc::clone(&method_param_defaults));
             lowerer.set_qualified_import_functions(Arc::new(use_map));
             lowerer.set_global_enum_defs(Arc::clone(&enum_defs));

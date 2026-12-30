@@ -106,6 +106,23 @@ same-receiver bound `X.substring(a, X.len())` is a byte cut sized by a
 code-point count, so stdlib/app/compiler sources use `X.byte_len()` there.
 Record: `doc/08_tracking/bug/text_len_codepoint_switch_2026-11-03.md`.
 
+**2026-12-30 (owner decision, clarifies 2026-11-13):** `text.char_at(i)` counts
+Unicode characters (code points) across ALL engines alongside `len()`, `s[i]`
+and `s[a:b]`, matching the Rust seed/JIT and both contract specs
+(`"h\u{e9}llo".char_at(1) == "\u{e9}"`, `"h\u{e9}llo".char_at(4) == "o"`).
+Negative and out-of-range indices return `""` (never `nil`, never a panic).
+Self-hosted native MIR (hosted and freestanding/SimpleOS, with an explicit
+`index < 0 -> ""` guard so the Rust runtime's negative-from-end `rt_string_char_at`
+cannot leak), C runtime `rt_string_char_at`, the riscv64 freestanding C runtime
+(`src/os/kernel/arch/riscv64/boot/freestanding_runtime.c`; the seven copies under
+`examples/09_embedded/simple_os/arch/*/boot` remain byte-based),
+`simple_core/core_string.spl` (using memoized `string_ascii_state`), and both
+self-hosted interpreters (`access_literal_assign_eval.spl`,
+`interpreter_control.spl`, using `s[i:i + 1]`) share this single contract.
+`text.at(i)` counts characters too; out of range it is nil in the C runtime and
+the self-hosted interpreter, and still `""` in the Rust runtime.
+Record: `doc/08_tracking/bug/text_char_at_unit_differs_between_engines_2026-12-30.md`.
+
 | item | now | after phase 3 passes once |
 |---|---|---|
 | `s[i]` used where an i64/int is expected | **warning** `W-CHAR-INT-CONTEXT` (HIR lowering; `E-CHAR-INT-CONTEXT` fatal under env `SIMPLE_CHAR_INT_CONTEXT=error` or `SIMPLE_SAFETY_PROFILE=critical\|verified`; switch point `ci_default_mode()` in `src/compiler/20.hir/exhaustiveness/char_int_context.spl`) | error (bug row `text_index_char_int_context_warning_to_error_2026-11-03`) |

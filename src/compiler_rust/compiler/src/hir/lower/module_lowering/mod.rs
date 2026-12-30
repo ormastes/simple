@@ -26,10 +26,10 @@ mod validation;
 pub use module_pass::*;
 pub use nested_def_hoist::module_with_hoisted_defs;
 pub(crate) use flatten_global_owner::{
-    const_literal_census, flattened_global_symbol, imported_call_site_defaults, ConstLiteralCensus,
+    all_global_owners, const_literal_census, flattened_global_symbol, imported_call_site_defaults, ConstLiteralCensus,
 };
 pub(crate) use flatten_struct_owner::{
     interpreter_class_collisions, qualify_flattened_classes_for_interpreter, resolve_owned_struct, struct_scope_for, FlattenStructOwners,
     FlattenStructScope,
 };
-pub(crate) use function::{ast_extern_runtime_target, extern_attribute_link_target, ast_function_abi_override, block_uses_self, expr_any, node_any, AstFnAbiOverride, AstProbe};
+pub(crate) use function::{ast_extern_runtime_target, extern_attribute_link_target, ast_function_abi_override, block_uses_self, expr_any, is_erased_runtime_value_extern, is_erased_runtime_value_wrapper, node_any, AstFnAbiOverride, AstProbe};

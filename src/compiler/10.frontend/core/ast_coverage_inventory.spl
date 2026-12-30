@@ -8,6 +8,7 @@ use compiler.core.mcdc_masking_context.{
     compiler_mcdc_context_manifest_row, compiler_mcdc_formal_contexts
 }
 use compiler.core.types.{span_is_valid, span_line, span_col, span_start}
+use compiler.frontend.core.lexer.{lex_source_byte_offset, lex_source_len}
 use std.common.mcdc.model.{
     mcdc_authored_path_v1, mcdc_runtime_decision_id_v1,
     mcdc_semantic_decision_id_v1, mcdc_path_in_instrumentation_scope
@@ -78,6 +79,15 @@ pub fn compiler_coverage_inventory_release_parse_scratch() -> ():
     inventory_seen_expr = {}
     inventory_seen_arm = {}
 
+# The span pool holds character offsets. The bridge converts them to bytes
+# before MIR derives the probe IDs, so the manifest must use bytes as well.
+# An AST built without live source keeps its offsets: clamping them would give
+# separate decisions the same ID.
+fn inventory_mcdc_source_start(span_id: i64) -> i64:
+    val start = span_start(span_id)
+    if start > lex_source_len(): return start
+    lex_source_byte_offset(start)
+
 fn inventory_row_available() -> bool:
     if inventory_decisions.len() + inventory_conditions.len() >= COMPILER_COVERAGE_ROW_CAP:
         inventory_error = "compiler coverage inventory exceeds bounded row cap"
@@ -122,8 +132,8 @@ fn inventory_add_condition(path: text, decision_span: i64, condition_expr: i64, 
     inventory_conditions.push("{decision_id}, {condition_id}, {escaped_path}, {span_line(condition_span)}, {span_col(condition_span)}, 0, 0")
     if not mcdc_path_in_instrumentation_scope(path, inventory_mcdc_include_csv, inventory_mcdc_exclude_csv): return
     val canonical_path = mcdc_authored_path_v1(path)
-    val runtime_id = mcdc_runtime_decision_id_v1(canonical_path, span_start(decision_span))
-    val semantic_id = mcdc_semantic_decision_id_v1(canonical_path, span_start(decision_span))
+    val runtime_id = mcdc_runtime_decision_id_v1(canonical_path, inventory_mcdc_source_start(decision_span))
+    val semantic_id = mcdc_semantic_decision_id_v1(canonical_path, inventory_mcdc_source_start(decision_span))
     if inventory_mcdc_semantic_by_runtime_id.contains_key(runtime_id):
         val registered_semantic_id = inventory_mcdc_semantic_by_runtime_id[runtime_id] ?? ""
         if registered_semantic_id != semantic_id:
@@ -172,7 +182,7 @@ fn inventory_condition_tree(path: text, decision_span: i64, expr_id: i64, ordina
     if mcdc_path_in_instrumentation_scope(path, inventory_mcdc_include_csv, inventory_mcdc_exclude_csv):
         val canonical_path = mcdc_authored_path_v1(path)
         val runtime_id = mcdc_runtime_decision_id_v1(
-            canonical_path, span_start(decision_span))
+            canonical_path, inventory_mcdc_source_start(decision_span))
         for context in compiler_mcdc_formal_contexts(runtime_id, expr_id):
             val identity = "{context.context.proof_id}|{context.context.context_id}"
             val fingerprint = context.proof_fingerprint + "|" + context.context_fingerprint

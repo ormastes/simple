@@ -64,12 +64,13 @@ void rt_progress_tls_clear(void) {
  * not define this macro and therefore has no duplicate policy provider. */
 #ifdef SIMPLE_BOOTSTRAP_TIMESTAMP_COMPAT
 #include "test/runtime_timestamp_calendar_oracle.c"
-/* GNU COFF archives can be pulled for the clock/TLS functions above after a
- * compiled Simple module has already supplied the calendar/progress policy.
- * Keep only the seed compatibility exports overridable; genuine duplicate
- * strong providers must still fail the normal link. The Windows GNU Rust seed
- * links only this C provider and needs strong exports for GNU ld. */
-#if defined(_WIN32) && !defined(_MSC_VER) && !defined(SIMPLE_BOOTSTRAP_TIMESTAMP_COMPAT_STRONG)
+/* GNU COFF and ELF archives can be pulled for the clock/TLS functions above
+ * after a compiled Simple module (e.g. lib.common.time_utils in Stage 4
+ * shared-library backend dynlibs) has already supplied the calendar/progress
+ * policy. Keep only the seed compatibility exports overridable; genuine
+ * duplicate strong providers must still fail the normal link. The Windows GNU
+ * Rust seed links only this C provider and needs strong exports for GNU ld. */
+#if (defined(_WIN32) || defined(__ELF__)) && !defined(_MSC_VER) && !defined(SIMPLE_BOOTSTRAP_TIMESTAMP_COMPAT_STRONG)
 #define RT_BOOTSTRAP_TIME_COMPAT __attribute__((weak))
 #else
 #define RT_BOOTSTRAP_TIME_COMPAT

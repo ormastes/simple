@@ -1,0 +1,92 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Reproducer for native_own_function_loses_to_conversion_name_2026-12-26:
+A program's own function (or an explicitly imported function) named after a
+primitive conversion (`float`, `int`, `f64`, `i64`, `i32`, `f32`, `u8`) must
+lower to `HirExprKind.Call`, not `HirExprKind.ConvertCall`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_definitions.{HirModule, HirExpr, HirExprKind}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+
+fn tail_expr(hir: HirModule, fn_name: text) -> HirExpr?:
+    for f in hir.functions.values():
+        if f.name == fn_name and f.body.has:
+            return Some(f.body.value)
+    nil
+
+fn expr_is_call(expr_opt: HirExpr?) -> bool:
+    if val expr = expr_opt:
+        match expr.kind:
+            case HirExprKind.Call(_, _, _): true
+            case _: false
+    else:
+        false
+
+describe "own function named like a primitive conversion (HIR reproducer)":
+    it "calls own float, int, f64, i64, i32, f32, u8 instead of ConvertCall":
+        step("Lower module defining functions named after primitive casts and calling them with 1 arg")
+        val src =
+            "fn float(n: i64) -> f64: (n as f64) + 1000.0\n" +
+            "fn int(n: i64) -> i64: n + 2000\n" +
+            "fn f64(n: i64) -> f64: (n as f64) + 1100.0\n" +
+            "fn i64(n: i64) -> i64: n + 2100\n" +
+            "fn i32(n: i64) -> i64: n + 2200\n" +
+            "fn f32(n: i64) -> f64: (n as f64) + 1200.0\n" +
+            "fn u8(n: i64) -> i64: n + 2300\n" +
+            "fn call_float() -> f64: float(4)\n" +
+            "fn call_int() -> i64: int(4)\n" +
+            "fn call_f64() -> f64: f64(4)\n" +
+            "fn call_i64() -> i64: i64(4)\n" +
+            "fn call_i32() -> i64: i32(4)\n" +
+            "fn call_f32() -> f64: f32(4)\n" +
+            "fn call_u8() -> i64: u8(4)\n"
+        val parsed = parse_full_frontend(src, "own_conv_repro.spl", "own_conv_repro", Logger(level: 0))
+        var hl = HirLowering.with_filename("own_conv_repro.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        expect(expr_is_call(tail_expr(hir, "call_float"))).to_equal(true)
+        expect(expr_is_call(tail_expr(hir, "call_int"))).to_equal(true)
+        expect(expr_is_call(tail_expr(hir, "call_f64"))).to_equal(true)
+        expect(expr_is_call(tail_expr(hir, "call_i64"))).to_equal(true)
+        expect(expr_is_call(tail_expr(hir, "call_i32"))).to_equal(true)
+        expect(expr_is_call(tail_expr(hir, "call_f32"))).to_equal(true)
+        expect(expr_is_call(tail_expr(hir, "call_u8"))).to_equal(true)
+
+    it "calls explicitly imported float, int, f64, i64 instead of ConvertCall":
+        step("Lower importer using selective imports for primitive cast names")
+        val log = Logger(level: 0)
+        val lib_src =
+            "pub fn float(n: i64) -> f64: (n as f64) + 1000.0\n" +
+            "pub fn int(n: i64) -> i64: n + 2000\n" +
+            "pub fn f64(n: i64) -> f64: (n as f64) + 1100.0\n" +
+            "pub fn i64(n: i64) -> i64: n + 2100\n"
+        val main_src =
+            "use conv_repro.lib.\{float, int, f64, i64\}\n" +
+            "fn imp_float() -> f64: float(4)\n" +
+            "fn imp_int() -> i64: int(4)\n" +
+            "fn imp_f64() -> f64: f64(4)\n" +
+            "fn imp_i64() -> i64: i64(4)\n"
+        var modules: Dict<text, ParserModule> = {}
+        modules["conv_repro.lib"] = parse_full_frontend(lib_src, "conv_repro/lib.spl", "conv_repro.lib", log)
+        modules["conv_repro.main"] = parse_full_frontend(main_src, "conv_repro/main.spl", "conv_repro.main", log)
+        val sources = [
+            SourceFile(path: "conv_repro/lib.spl", content: lib_src, module_name: "conv_repro.lib"),
+            SourceFile(path: "conv_repro/main.spl", content: main_src, module_name: "conv_repro.main")
+        ]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hl = hirlowering_for_module("conv_repro/main.spl", surfaces)
+        val hir = hl.lower_module(modules["conv_repro.main"])
+        expect(hl.errors.len()).to_equal(0)
+        expect(expr_is_call(tail_expr(hir, "imp_float"))).to_equal(true)
+        expect(expr_is_call(tail_expr(hir, "imp_int"))).to_equal(true)
+        expect(expr_is_call(tail_expr(hir, "imp_f64"))).to_equal(true)
+        expect(expr_is_call(tail_expr(hir, "imp_i64"))).to_equal(true)

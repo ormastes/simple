@@ -1,0 +1,43 @@
+# Reproducer spec for seed_jit_prints_optional_number_element_with_wrapper_2026-12-26
+#
+# Verifies that `val o: [i64?] = [1, nil]` prints `1` and `nil` (by index,
+# through a local, and alongside `[text?]`) in both the Rust seed interpreter
+# and strict JIT lanes without wrapping elements as `Option::Some`/`Option::None`.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+val FIXTURE = "test/fixtures/repro/slice_search_faults/optional_element_print_seed_jit.spl"
+
+describe "Seed JIT optional number element print reproducer":
+    it "routes array optional scalar elements to generic value display in MIR lowering":
+        val builtin_rs = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_expr_builtin.rs")
+        val call_rs = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs")
+        expect(builtin_rs).to_contain("if self.is_array_optional_element(arg)")
+        expect(call_rs).to_contain("pub(super) fn is_array_optional_element")
+
+    it "prints bare 1 and nil for optional_element_print_seed_jit.spl in interpreter and JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpret")
+            val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["run", FIXTURE], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["run", FIXTURE], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("1 nil 1 a nil")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("1 nil 1 a nil")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_boxed_u64_optional_elem.rs")
+            expect(test_rs).to_contain("fn optional_element_print_seed_jit_repro()")

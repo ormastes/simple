@@ -1,0 +1,90 @@
+"""
+## Purpose and audience
+Purpose: Unit and regression guards for Wave 24B client-side explicit FTPS
+(`AUTH TLS -> PBSZ 0 -> PROT P`), pre-upgrade surplus discard, `CleanEnd`
+enforcement, secret buffer wiping over TLS, fail-closed refusal handling, and
+`src/app/ftp/main.spl` `--tls`/`--ftps`/`--ca-cert`/`--server-name` wiring.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+# @cover src/lib/nogc_async_mut/ftp/client.spl
+# @cover src/lib/nogc_async_mut/ftp/client_channel.spl
+# @cover src/app/ftp/main.spl
+
+use std.spec.*
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_channel.{FtpControl, FtpTurn}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+describe "FTP client explicit FTPS (Wave 24B)":
+    it "routes TLS imports exclusively through net_service.tls with no verify-off knob":
+        val client_src = file_read_text("src/lib/nogc_async_mut/ftp/client.spl")
+        val chan_src = file_read_text("src/lib/nogc_async_mut/ftp/client_channel.spl")
+        expect(client_src).to_contain("std.nogc_async_mut.net_service.tls")
+        expect(chan_src).to_contain("std.nogc_async_mut.net_service.tls")
+        expect(client_src.contains("tls_engine.engine")).to_equal(false)
+        expect(chan_src.contains("tls_engine.engine")).to_equal(false)
+        expect(client_src.contains("insecure")).to_equal(false)
+        expect(client_src.contains("skip_verify")).to_equal(false)
+
+    it "wires AUTH TLS -> 234 -> handshake -> PBSZ 0 -> PROT P fail-closed":
+        val client_src = file_read_text("src/lib/nogc_async_mut/ftp/client.spl")
+        expect(client_src).to_contain("me begin_start_tls(")
+        expect(client_src).to_contain("me start_tls(")
+        expect(client_src).to_contain("TlsEngineConfig.client(")
+        expect(client_src).to_contain("self._ask(\"AUTH\", \"TLS\", FtpStage.AuthTls)")
+        expect(client_src).to_contain("reply.code != 234")
+        expect(client_src).to_contain("self.control.begin_tls(")
+        expect(client_src).to_contain("self._ask(\"PBSZ\", \"0\", FtpStage.Pbsz)")
+        expect(client_src).to_contain("self._ask(\"PROT\", \"P\", FtpStage.Prot)")
+        expect(client_src).to_contain("self._data.enable_tls(")
+        expect(client_src).to_contain("self._data.poll_tls_close()")
+
+    it "enforces CleanEnd, surplus discard, MAX_FEED_BYTES, secret wipe, and release":
+        val chan_src = file_read_text("src/lib/nogc_async_mut/ftp/client_channel.spl")
+        expect(chan_src).to_contain("MAX_FEED_BYTES")
+        expect(chan_src).to_contain("TlsRead.CleanEnd")
+        expect(chan_src).to_contain("self._tls.feed_end()")
+        expect(chan_src).to_contain("self._tls.release()")
+        expect(chan_src).to_contain("self._tls.close()")
+        expect(chan_src).to_contain("self._surplus = []")
+        expect(chan_src).to_contain("self._tls_plain_secret")
+        expect(chan_src).to_contain("FTP_TLS_HANDSHAKE_MS")
+
+    it "wires --tls/--ftps, --ca-cert, and --server-name before login in src/app/ftp/main.spl":
+        val app_src = file_read_text("src/app/ftp/main.spl")
+        expect(app_src).to_contain("\"--tls\"")
+        expect(app_src).to_contain("\"--ftps\"")
+        expect(app_src).to_contain("\"--ca-cert\"")
+        expect(app_src).to_contain("\"--server-name\"")
+        expect(app_src).to_contain("--tls requires --ca-cert")
+        expect(app_src).to_contain("client.start_tls(")
+        expect(app_src.contains("not encrypted yet")).to_equal(false)
+
+    it "initializes FtpClient with TLS inactive and rejects empty CA or unconnected start_tls":
+        val client = FtpClient.unconnected("127.0.0.1:21", 1000)
+        expect(client.is_tls()).to_equal(false)
+        expect(client.data_is_protected()).to_equal(false)
+        val r_empty = client.begin_start_tls("", "localhost", true)
+        expect(r_empty.is_err()).to_equal(true)
+        val r_unconn = client.begin_start_tls("/nonexistent-ca.pem", "localhost", true)
+        expect(r_unconn.is_err()).to_equal(true)
+        expect(client.is_tls()).to_equal(false)
+        client.close()
+
+    it "refuses 502/431 AUTH TLS replies and releases control cleanly":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        val stream = TcpStream.connect_timeout(addr, 2000).unwrap()
+        val server = listener.accept_timeout(2000).unwrap()
+        val ctrl = FtpControl.over(stream, 2000)
+        ctrl._surplus = text_to_bytes("injected-before-tls\r\n")
+        expect(ctrl.is_tls()).to_equal(false)
+        val _f = ctrl.fail("server refused AUTH TLS: 502", FsError.Unsupported)
+        expect(ctrl.is_open()).to_equal(false)
+        expect(ctrl._surplus.len()).to_equal(0)
+        expect(ctrl.is_tls()).to_equal(false)
+        server.close()
+        listener.close()

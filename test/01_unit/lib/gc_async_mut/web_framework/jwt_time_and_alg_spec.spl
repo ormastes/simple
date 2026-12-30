@@ -1,0 +1,56 @@
+"""
+# JWT checks through the gc_async_mut import path
+
+Whoever takes the middleware from this tier gets the same refusals as from
+`nogc_sync_mut`: times (RFC 7519 4.1.4 and 4.1.5), algorithm, empty secret.
+The times are far from now, so no case depends on when it runs; the exact
+limits are in `nogc_sync_mut/web_framework/auth_token_strict_base64url_spec`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.web_framework.auth_middleware.{JwtAuthConfig, jwt_auth_middleware, verify_and_decode_jwt, compute_jwt_signature}
+use std.http_server.types.{HttpRequestData}
+use std.common.base_encoding.base64.{base64url_encode}
+
+# 2001-09-09 and the year 5138.
+val PAST = "1000000000"
+val FUTURE = "100000000000"
+
+fn token(alg: text, claims: text) -> text:
+    val head = base64url_encode("{\"alg\":\"" + alg + "\"}")
+    val body = base64url_encode("{\"sub\":\"alice\"" + claims + "}")
+    val input = head + "." + body
+    input + "." + compute_jwt_signature(input, "s3cret")
+
+fn simple_result(raw: text) -> text:
+    val request = HttpRequestData(method: "GET", path: "/", query: "", version: "HTTP/1.1",
+        headers: [("Authorization", "Bearer " + raw)], body: "", params: {}, peer_addr: "127.0.0.1:1234")
+    match jwt_auth_middleware(request, "s3cret"):
+        Ok(user): user
+        Err(reason): reason
+
+fn v2_result(raw: text, required: [text]) -> text:
+    val config = JwtAuthConfig(secret: "s3cret", algorithm: "HS256", required_claims: required, issuer: nil, audience: nil)
+    match verify_and_decode_jwt(raw, config):
+        Ok(found): found.user_id
+        Err(reason): reason
+
+describe "JWT middleware of the gc_async_mut tier":
+    it "gives the same answer from both functions":
+        val cases = [
+            ("HS256", ",\"nbf\":" + PAST + ",\"exp\":" + FUTURE, "alice"),
+            ("HS256", ",\"exp\":" + PAST, "JWT has expired"),
+            ("HS256", ",\"nbf\":" + FUTURE, "JWT is not valid yet"),
+            ("HS256", ",\"exp\":" + FUTURE + ",\"exp\":" + PAST, "JWT claims are not a JSON object with unique names"),
+            ("HS256", ",\"exp\":\"never\"", "JWT claim exp is not a number of seconds"),
+            ("none", ",\"exp\":" + FUTURE, "JWT algorithm is not HS256")]
+        for c in cases:
+            val raw = token(c.0, c.1)
+            expect(simple_result(raw)).to_equal(c.2)
+            expect(v2_result(raw, [])).to_equal(c.2)
+
+    it "accepts a token without exp unless the caller requires it":
+        val raw = token("HS256", "")
+        expect(simple_result(raw)).to_equal("alice")
+        expect(v2_result(raw, [])).to_equal("alice")
+        expect(v2_result(raw, ["exp"])).to_equal("Missing required claim: exp")

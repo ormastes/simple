@@ -1,0 +1,99 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec for explicit imports alongside globs
+
+Covers `explicit_import_of_missing_name_falls_back_to_glob_2026-12-24`:
+- Valid explicit imports alongside globs still win cleanly with 0 errors
+- Aliased missing explicit imports (`use lib.bare.{gone as pick}`) beside a glob
+  providing `pick` do not fall back and report `[E-HIR-IMPORT-NAME-004]`
+- Re-export facade globs (`use lib.facade.*`) beside a missing explicit import
+  also refuse fallback and report the underlying owner
+- Unused missing explicit imports beside a glob still report `[E-HIR-IMPORT-NAME-004]`
+- A file's own declaration still wins with no `[E-HIR-IMPORT-NAME-004]` error
+- A missing explicit import without any colliding glob keeps the staged
+  `W-HIR-UNDECL-IMPORT-001` warning without firing `[E-HIR-IMPORT-NAME-004]`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+use compiler.hir.hir_types.{HirSymbol}
+
+val LIB_A = "pub struct Box:\n    a: i64\n\npub fn pick() -> i64:\n    1\n\npub val LIMIT: i64 = 1\n"
+val LIB_B = "pub struct Box:\n    b: i64\n\npub fn pick() -> i64:\n    2\n\npub val LIMIT: i64 = 2\n"
+val LIB_FACADE = "export use lib.a.\{Box, pick, LIMIT\}\n"
+val LIB_BARE = "pub fn other() -> i64:\n    9\n"
+
+fn lower_prev_case(main_src: text) -> (text, [text], [text]):
+    val log = Logger(level: 0)
+    val texts = [LIB_A, LIB_B, LIB_FACADE, LIB_BARE, main_src]
+    val mods = ["lib.a", "lib.b", "lib.facade", "lib.bare", "app.main"]
+    var builder = ModuleSurfaceBuilder.new()
+    var i = 0
+    while i < texts.len():
+        val path = "src/" + mods[i].replace(".", "/") + ".spl"
+        val source = SourceFile(path: path, content: texts[i], module_name: mods[i])
+        val parsed = parse_full_frontend(texts[i], path, mods[i], log)
+        expect(builder.add_parsed_canonical(parsed, source, i, path).is_ok()).to_equal(true)
+        i = i + 1
+    var lowering = hirlowering_for_module("app.main", builder.finish().unwrap())
+    val _ = lowering.lower_module(parse_full_frontend(main_src, "src/app/main.spl", "app.main", log))
+    var owners = ""
+    for name in ["Box", "pick", "LIMIT"]:
+        val id = lowering.import_binding_or_invalid(name)
+        if id.is_valid():
+            val sym: HirSymbol = lowering.symbols.symbols[id.id]
+            owners = owners + (sym.defining_module ?? "?") + " "
+        else:
+            owners = owners + "unbound "
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs.push(e.message)
+    var warns: [text] = []
+    for w in lowering.warnings:
+        warns.push(w.message)
+    (owners, errs, warns)
+
+describe "Explicit imports alongside globs (prevention)":
+    it "keeps valid explicit imports winning over globs with zero diagnostics in both orders":
+        step("Check valid lib.b.\{Box, pick\} alongside lib.a.* in both orders")
+        val body = "\nfn probe(b: Box) -> i64:\n    pick() + LIMIT\n"
+        for src in ["use lib.a.*\nuse lib.b.\{Box, pick\}\n" + body, "use lib.b.\{Box, pick\}\nuse lib.a.*\n" + body]:
+            val (owners, errs, warns) = lower_prev_case(src)
+            expect(owners).to_equal("lib.b lib.b lib.a ")
+            expect(errs).to_equal([])
+            expect(warns).to_equal([])
+
+    it "refuses glob fallback for an aliased missing explicit import in both orders":
+        step("Check use lib.bare.\{gone as pick\} beside use lib.a.* in both orders")
+        val body = "\nfn probe() -> i64:\n    pick()\n"
+        for src in ["use lib.a.*\nuse lib.bare.\{gone as pick\}\n" + body, "use lib.bare.\{gone as pick\}\nuse lib.a.*\n" + body]:
+            val (owners, errs, _) = lower_prev_case(src)
+            expect(owners).to_equal("lib.a unbound lib.a ")
+            expect(errs.join("\n")).to_contain("[E-HIR-IMPORT-NAME-004] `lib.bare.gone` does not exist; explicit import of `pick` cannot fall back to glob `lib.a`")
+
+    it "refuses glob fallback through a re-export facade glob in both orders":
+        step("Check use lib.facade.* beside use lib.bare.\{pick\} in both orders")
+        val body = "\nfn probe() -> i64:\n    1\n"
+        for src in ["use lib.facade.*\nuse lib.bare.\{pick\}\n" + body, "use lib.bare.\{pick\}\nuse lib.facade.*\n" + body]:
+            val (owners, errs, _) = lower_prev_case(src)
+            expect(owners).to_equal("lib.a unbound lib.a ")
+            expect(errs.join("\n")).to_contain("[E-HIR-IMPORT-NAME-004] `lib.bare.pick` does not exist; explicit import of `pick` cannot fall back to glob `lib.a`")
+
+    it "does not fire E-HIR-IMPORT-NAME-004 when the file declares its own symbol or has no colliding glob":
+        step("Verify own declaration and non-colliding missing import keep clean semantics")
+        val own_src = "use lib.a.*\nuse lib.bare.\{pick\}\n\nfn pick() -> i64:\n    7\n\nfn probe() -> i64:\n    pick()\n"
+        val (own_owners, own_errs, _) = lower_prev_case(own_src)
+        expect(own_owners).to_equal("lib.a app.main lib.a ")
+        expect(own_errs).to_equal([])
+
+        val solo_src = "use lib.bare.\{absent\}\n\nfn probe() -> i64:\n    1\n"
+        val (_, solo_errs, solo_warns) = lower_prev_case(solo_src)
+        expect(solo_errs).to_equal([])
+        expect(solo_warns.join("\n")).to_contain("[W-HIR-UNDECL-IMPORT-001]")

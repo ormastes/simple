@@ -106,6 +106,8 @@ fn task_runner_host_slots(state: TaskRunnerV1, host_id: text) -> i64:
     slots - task_execution_host_active_v1(_task_runner_execution_v1(state), host_id)
 
 fn task_runner_dependencies_ready(state: TaskRunnerV1, index: i64) -> bool:
+    if index < 0 or index >= state.tasks.len():
+        return false
     for dependency in state.tasks[index].dependencies:
         val parent_index = task_runner_task_index(state, dependency)
         if parent_index < 0: return false
@@ -480,8 +482,8 @@ fn task_runner_apply_journal_event_v1(state: TaskRunnerV1, ev: TaskJournalEventV
     val cur_attempt = next.tasks[idx].attempt
     val cur_status = next.statuses[idx]
     val cur_host = next.host_ids[idx]
-    if ev.attempt < cur_attempt:
-        # Stale/already-superseded attempt event -> idempotent no-op.
+    if ev.attempt < 1 or ev.attempt < cur_attempt:
+        # Invalid or stale/already-superseded attempt event -> idempotent no-op.
         return next
     if ev.attempt > next.run.max_attempts:
         next.error = "WAL event attempt exceeds run budget"
@@ -509,15 +511,19 @@ fn task_runner_apply_journal_event_v1(state: TaskRunnerV1, ev: TaskJournalEventV
         next.tasks[idx] = candidate_task
         next.statuses[idx] = "RUNNING"
         next.host_ids[idx] = ev.host_id
+        next.execution_indexed = false
+        next.ready_index = None
         return next
     if ev.op == "REAP":
         if cur_attempt == ev.attempt and (cur_status == "REAPED" or cur_status == "SUCCEEDED" or cur_status == "FAILED" or cur_status == "UNRESOLVED"):
             return next
         next.tasks[idx] = candidate_task
         next.statuses[idx] = "REAPED"
+        next.execution_indexed = false
+        next.ready_index = None
         return next
     if ev.op == "ACCEPT_OK" or ev.op == "RESUME":
-        if cur_attempt == ev.attempt and cur_status == "SUCCEEDED" and cur_host == ev.host_id:
+        if cur_attempt == ev.attempt and (cur_status == "SUCCEEDED" or cur_status == "FAILED"):
             return next
         if ev.host_id == "":
             next.error = "WAL completion event requires host"
@@ -525,9 +531,11 @@ fn task_runner_apply_journal_event_v1(state: TaskRunnerV1, ev: TaskJournalEventV
         next.tasks[idx] = candidate_task
         next.statuses[idx] = "SUCCEEDED"
         next.host_ids[idx] = ev.host_id
+        next.execution_indexed = false
+        next.ready_index = None
         return next
     if ev.op == "ACCEPT_FAIL":
-        if cur_attempt == ev.attempt and cur_status == "FAILED" and cur_host == ev.host_id:
+        if cur_attempt == ev.attempt and (cur_status == "FAILED" or cur_status == "SUCCEEDED"):
             return next
         if ev.host_id == "":
             next.error = "WAL failure event requires host"
@@ -535,26 +543,34 @@ fn task_runner_apply_journal_event_v1(state: TaskRunnerV1, ev: TaskJournalEventV
         next.tasks[idx] = candidate_task
         next.statuses[idx] = "FAILED"
         next.host_ids[idx] = ev.host_id
+        next.execution_indexed = false
+        next.ready_index = None
         return next
     if ev.op == "UNRESOLVED":
-        if cur_attempt == ev.attempt and cur_status == "UNRESOLVED":
+        if cur_attempt == ev.attempt and (cur_status == "UNRESOLVED" or cur_status == "SUCCEEDED" or cur_status == "FAILED"):
             return next
         next.tasks[idx] = candidate_task
         next.statuses[idx] = "UNRESOLVED"
         if ev.host_id != "": next.host_ids[idx] = ev.host_id
+        next.execution_indexed = false
+        next.ready_index = None
         return next
     if ev.op == "RETRY":
-        if cur_attempt == ev.attempt and cur_status == "PENDING" and cur_host == "":
+        if cur_attempt == ev.attempt and (cur_status == "PENDING" or cur_status == "SUCCEEDED" or cur_status == "FAILED"):
             return next
         next.tasks[idx] = candidate_task
         next.statuses[idx] = "PENDING"
         next.host_ids[idx] = ""
+        next.execution_indexed = false
+        next.ready_index = None
         return next
     if ev.op == "BLOCK":
-        if cur_status == "BLOCKED":
+        if cur_status == "BLOCKED" or cur_status == "SUCCEEDED" or cur_status == "FAILED":
             return next
         next.statuses[idx] = "BLOCKED"
         next.host_ids[idx] = ""
+        next.execution_indexed = false
+        next.ready_index = None
         return next
     next.error = "unknown WAL event op"
     next

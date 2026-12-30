@@ -1,0 +1,98 @@
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for native_file_worker_refuses_mcdc_streaming_2026-12-24:
+- Explicit streaming requests still fail closed with E-DRV-STREAM-MCDC (-4)
+  when MC/DC is on (even if SIMPLE_FILE_WORKER_UNIT=1 is set).
+- Per-file worker unit streaming still enforces AOT (-1), entry closure (-2),
+  coverage (-3), and VHDL (-5) invariants.
+- Low-memory implicit requests still preserve ordinary ownership when MC/DC is on.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use compiler.common.driver_core_types.{CompileMode, CompileOptions}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_phase_gates.{driver_streaming_surface_route}
+use compiler.driver.driver_streaming_surface_policy.{
+    driver_file_worker_streaming_route_values,
+    driver_low_memory_streaming_requested_values,
+    driver_streaming_surface_rejection,
+    driver_streaming_surface_route_values
+}
+
+fn make_ctx(mode: CompileMode, cli_mode: text, entry: text, mcdc_mode: text, backend: text, with_coverage: bool) -> CompileContext:
+    var opts = CompileOptions.default()
+    opts.mode = mode
+    opts.cli_mode_text = cli_mode
+    opts.backend = backend
+    var ctx = CompileContext.create(opts)
+    if entry != "":
+        ctx.config["compiler_source_entry"] = entry
+    ctx.config["mcdc_mode"] = mcdc_mode
+    if with_coverage:
+        ctx.config["coverage"] = "true"
+    ctx
+
+describe "per-file worker MC/DC streaming route guardrails (prevention)":
+    it "still refuses explicit streaming requests with E-DRV-STREAM-MCDC when MC/DC is on":
+        val old_unit = env_get_opt("SIMPLE_FILE_WORKER_UNIT") ?? ""
+        val old_s3 = env_get_opt("SIMPLE_STAGE3_STREAMING_SURFACES") ?? ""
+        val old_s4 = env_get_opt("SIMPLE_BOOTSTRAP_STAGE4") ?? ""
+        val old_s4s = env_get_opt("SIMPLE_STAGE4_STREAMING_SURFACES") ?? ""
+        val old_tldr = env_get_opt("SIMPLE_TLDR_IMPORTS") ?? ""
+        env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+        env_set("SIMPLE_STAGE3_STREAMING_SURFACES", "1")
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "")
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+
+        val explicit_s3 = driver_streaming_surface_route(
+            make_ctx(CompileMode.Aot, "aot", "src/main.spl", "on", "llvm", false))
+        env_set("SIMPLE_STAGE3_STREAMING_SURFACES", "")
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "1")
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", "1")
+        val explicit_s4 = driver_streaming_surface_route(
+            make_ctx(CompileMode.Aot, "aot", "src/main.spl", "on", "llvm", false))
+
+        env_set("SIMPLE_FILE_WORKER_UNIT", old_unit)
+        env_set("SIMPLE_STAGE3_STREAMING_SURFACES", old_s3)
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", old_s4)
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", old_s4s)
+        env_set("SIMPLE_TLDR_IMPORTS", old_tldr)
+
+        expect(explicit_s3).to_equal(-4)
+        expect(explicit_s4).to_equal(-4)
+        expect(driver_streaming_surface_rejection(explicit_s3)).to_contain("E-DRV-STREAM-MCDC")
+
+    it "keeps non-AOT, missing-entry, coverage, and VHDL rejections for per-file workers":
+        expect(driver_file_worker_streaming_route_values(false, true, false, false)).to_equal(-1)
+        expect(driver_file_worker_streaming_route_values(true, false, false, false)).to_equal(-2)
+        expect(driver_file_worker_streaming_route_values(true, true, true, false)).to_equal(-3)
+        expect(driver_file_worker_streaming_route_values(true, true, false, true)).to_equal(-5)
+
+    it "preserves ordinary route for non-worker builds with MC/DC on and low-memory":
+        val old_unit = env_get_opt("SIMPLE_FILE_WORKER_UNIT") ?? ""
+        val old_s3 = env_get_opt("SIMPLE_STAGE3_STREAMING_SURFACES") ?? ""
+        val old_s4 = env_get_opt("SIMPLE_BOOTSTRAP_STAGE4") ?? ""
+        val old_s4s = env_get_opt("SIMPLE_STAGE4_STREAMING_SURFACES") ?? ""
+        val old_tldr = env_get_opt("SIMPLE_TLDR_IMPORTS") ?? ""
+        env_set("SIMPLE_FILE_WORKER_UNIT", "")
+        env_set("SIMPLE_STAGE3_STREAMING_SURFACES", "")
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "")
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+
+        var ctx = make_ctx(CompileMode.Aot, "aot", "src/main.spl", "on", "llvm", false)
+        ctx.options.low_memory = true
+        val ordinary_route = driver_streaming_surface_route(ctx)
+
+        env_set("SIMPLE_FILE_WORKER_UNIT", old_unit)
+        env_set("SIMPLE_STAGE3_STREAMING_SURFACES", old_s3)
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", old_s4)
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", old_s4s)
+        env_set("SIMPLE_TLDR_IMPORTS", old_tldr)
+
+        expect(ordinary_route).to_equal(0)
+        expect(driver_low_memory_streaming_requested_values(true, true, true, false, false, false)).to_equal(false)
+        expect(driver_streaming_surface_route_values(false, true, true, false, false, false)).to_equal(0)

@@ -1,0 +1,99 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: `f32?` coalesce integer literal precision boundaries
+
+Prevention coverage for:
+`f32_optional_inexact_integer_fallback_rounded_natively_2026-12-24`
+
+Covers boundary powers of two (`2^24`, `2^24 + 1`, `2^25`, `2^25 + 2`),
+function-returned `f32?`, struct-field `f32?`, and chained `??` expressions so
+no inexact integer literal can silently round into an `f32?` fallback.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn prev_hir_error(source: text) -> text:
+    val ast = parse_full_frontend(source, "f32_opt_prev.spl", "f32_opt_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("f32_opt_prev.spl")
+    val _ = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return err.message
+    ""
+
+fn prev_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "f32_opt_prev_i.spl", "f32_opt_prev_i", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("f32_opt_prev_i.spl")
+    val hir = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn prev_mir_errors(source: text) -> text:
+    val ast = parse_full_frontend(source, "f32_opt_prev_m.spl", "f32_opt_prev_m", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("f32_opt_prev_m.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for err in hir_lowering.errors:
+        return "hir: " + err.message
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val _ = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        return "mir: " + err.message
+    ""
+
+describe "f32? coalesce integer literal fallback prevention":
+    it "rejects inexact integer fallback on function-returned and struct-field f32?":
+        step("Both direct call `maybe_f32() ?? 16777217` and field `h.x ?? 33554434` fail closed")
+        val call_src = "fn maybe_f32() -> f32?:\n    None\nfn main() -> i64:\n    (maybe_f32() ?? 16777217) as i64\n"
+        val field_src = "struct Holder:\n    x: f32?\nfn main() -> i64:\n    val h = Holder(x: None)\n    (h.x ?? 33554434) as i64\n"
+        expect(prev_hir_error(call_src)).to_contain("E-HIR-F32-LITERAL")
+        expect(prev_hir_error(field_src)).to_contain("E-HIR-F32-LITERAL")
+
+    it "accepts exact high powers of two and rejects adjacent inexact integers":
+        step("33554432 (2^25) and -33554432 are exact; 33554433 and -33554434 are inexact")
+        val exact_src = "fn main() -> text:\n" +
+            "    val o: f32? = None\n" +
+            "    val a = (o ?? 33554432) as i64\n" +
+            "    val b = (o ?? -33554432) as i64\n" +
+            "    \"\{a\} \{b\}\"\n"
+        expect(prev_interp(exact_src)).to_equal("33554432 -33554432")
+        expect(prev_mir_errors(exact_src)).to_equal("")
+
+        val bad_pos = "fn main() -> i64:\n    val o: f32? = None\n    (o ?? 33554433) as i64\n"
+        val bad_neg = "fn main() -> i64:\n    val o: f32? = None\n    (o ?? -33554434) as i64\n"
+        expect(prev_hir_error(bad_pos)).to_contain("E-HIR-F32-LITERAL")
+        expect(prev_hir_error(bad_neg)).to_contain("E-HIR-F32-LITERAL")
+
+    it "rejects inexact integer literal at the tail of a chained f32? coalesce":
+        step("o1 ?? o2 ?? 16777219 refuses inexact literal fallback")
+        val chain_src = "fn main() -> i64:\n    val o1: f32? = None\n    val o2: f32? = None\n    (o1 ?? o2 ?? 16777219) as i64\n"
+        expect(prev_hir_error(chain_src)).to_contain("E-HIR-F32-LITERAL")

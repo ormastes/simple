@@ -74,11 +74,11 @@ pub fn freebsd_jail_provider_contract_v1() -> RuntimeProviderContractV1:
         supports_recovery: false, supports_logs: true)
 
 fn _token_v1(value: text) -> bool:
-    if value == "" or value.len() > FREEBSD_JAIL_NAME_MAX_CHARS:
+    if value == "" or value.byte_len() > FREEBSD_JAIL_NAME_MAX_CHARS:
         return false
-    for ch in value.chars():
-        if not ((ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
-                (ch >= "0" and ch <= "9") or ch == "-" or ch == "_" or ch == "."):
+    for byte in value.bytes():
+        if not ((byte >= 97 and byte <= 122) or (byte >= 65 and byte <= 90) or
+                (byte >= 48 and byte <= 57) or byte == 45 or byte == 95 or byte == 46):
             return false
     true
 
@@ -110,6 +110,8 @@ fn _parse_nonneg_int_v1(raw: text) -> i64:
     for byte in trimmed.bytes():
         val d = (byte as i64) - 48
         if d < 0 or d > 9:
+            return -1
+        if acc > (9223372036854775807 - d) / 10:
             return -1
         acc = acc * 10 + d
     acc
@@ -194,8 +196,8 @@ pub fn freebsd_jail_request_reason_v1(identity: RuntimeIdentityV1,
     if jail_name != identity.pod_uid and
             not jail_name.starts_with(identity.pod_uid + "-"):
         return "freebsd-jail-name-not-attempt-bound"
-    if image_ref == "" or image_ref.contains("\n") or image_ref.contains("\r") or
-            image_ref.starts_with("-") or image_ref.contains(" "):
+    if image_ref == "" or image_ref.contains("\0") or image_ref.contains("\n") or
+            image_ref.contains("\r") or image_ref.starts_with("-") or image_ref.contains(" "):
         return "freebsd-jail-image-ref-invalid"
     if host_abi == "" or image_abi == "" or host_abi != image_abi:
         return "freebsd-jail-abi-mismatch"
@@ -232,6 +234,8 @@ pub fn freebsd_native_jail_command_v1(operation: text, jail_name: text,
             args.push("/usr/bin/true")
         else:
             for item in argv:
+                if item.contains("\0"):
+                    return runtime_command_empty()
                 args.push(item)
         return RuntimeCommandV1(operation: operation, program: "jexec", args: args)
     if operation == "inspect":
@@ -293,6 +297,8 @@ pub fn freebsd_rctl_command_v1(operation: text, jail_name: text,
     if operation == "usage" or operation == "stats":
         return RuntimeCommandV1(operation: "rctl-usage", program: "rctl", args: ["-u", subject])
     if operation == "remove":
+        if rule != "" and (not _arg_safe_v1(rule) or rule.starts_with("-")):
+            return runtime_command_empty()
         val target = if rule != "": (if rule.starts_with("jail:"): rule else: subject + ":" + rule) else: subject
         return RuntimeCommandV1(operation: "rctl-remove", program: "rctl", args: ["-r", target])
     if operation == "list":
@@ -308,6 +314,8 @@ pub fn freebsd_jail_command_v1(operation: text, jail_name: text,
     if runtime == FREEBSD_JAIL_MODE_NATIVE_JAIL_V1:
         return freebsd_native_jail_command_v1(operation, jail_name, image_ref, [])
     if operation == "create":
+        if not _arg_safe_v1(image_ref) or image_ref.starts_with("-"):
+            return runtime_command_empty()
         return RuntimeCommandV1(operation: operation, program: runtime,
             args: ["create", "--name", jail_name, image_ref])
     if operation == "start":
@@ -321,6 +329,8 @@ pub fn freebsd_jail_command_v1(operation: text, jail_name: text,
             args: ["-j", jail_name, "jid"])
     if operation == "logs":
         val log_path = if image_ref != "": image_ref else: "/var/log/messages"
+        if not _arg_safe_v1(log_path) or log_path.starts_with("-"):
+            return runtime_command_empty()
         return RuntimeCommandV1(operation: operation, program: "jexec",
             args: [jail_name, "/bin/cat", log_path])
     if operation == "stop":
@@ -424,7 +434,7 @@ impl FreebsdJailRuntimeProviderV1:
                 self.node_boot_id == "" or self.provider_generation <= 0:
             return _unavailable_v1("freebsd-jail-live-host-unavailable")
         if self.state_dir == "" or self.state_dir.contains("..") or
-                self.state_dir.contains("\n") or self.state_dir.contains("\r"):
+                self.state_dir.contains("\0") or self.state_dir.contains("\n") or self.state_dir.contains("\r"):
             return _unavailable_v1("freebsd-jail-state-directory-invalid")
         val jls = process_run_timeout("jls", ["-v"], self.timeout_ms)
         if jls.2 != 0:

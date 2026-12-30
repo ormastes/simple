@@ -1,0 +1,41 @@
+# Prevention spec for mut_number_parameter_not_written_back_2026-12-25
+#
+# Prevents regressions across struct fields, nested fields, indexed elements
+# with single-evaluation side effects, named arguments, method parameters,
+# other scalar types (f64/bool/text), and binding-position `mut n: i64`.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed n: mut T parameter write-back prevention":
+    it "reuses pre-captured arg_places in write_back_borrow_arguments for single index evaluation":
+        val fn_exec = file_read("src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs")
+        expect(fn_exec).to_contain("arg_places: Option<&[Option<crate::interpreter::place::Place>]>")
+        expect(fn_exec).to_contain("if let Some(place) = arg_places.and_then")
+
+    it "writes back fields, single-eval indexed elements, named args, and scalar types in interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "struct Box:\n    n: i64\nvar calls = 0\nfn next_idx() -> i64:\n    calls = calls + 1\n    calls\nfn set(n: mut i64):\n    n = 7\nfn half(x: mut f64):\n    x = x / 2.0\nfn noop(mut n: i64):\n    n = 99\nfn main():\n    var b = Box(n: 1)\n    set(b.n)\n    var xs = [10, 20, 30]\n    set(xs[next_idx()])\n    var nv = 2\n    set(n: nv)\n    var fs = [1.0, 5.0]\n    half(fs[1])\n    var plain = 4\n    noop(plain)\n    print(b.n)\n    print(xs[1])\n    print(calls)\n    print(nv)\n    print(fs[1])\n    print(plain)\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _i_err, i_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, _j_err, j_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("7\n7\n1\n7\n2.5\n4")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("7\n7\n1\n7\n2.5\n4")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_param_ufcs_p2.rs")
+            expect(test_rs).to_contain("fn b2_mut_scalar_param_writes_back_to_fields_globals_named_and_single_eval_index()")

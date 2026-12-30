@@ -1,0 +1,115 @@
+"""The dashboard panels show stored text (messages, tasks, names) as text, never
+as markup. Every field has its own marker, so that one forgotten field shows."""
+
+use std.spec
+use app.llm_dashboard.data.project_stats.{new_project_stats}
+use app.llm_dashboard.data.store.{AgentDashboardStore}
+use app.llm_dashboard.data.types.{ActivityEntry, AgentActivity, AgentMessage, AgentNode, LLMProvider, LLMStatus, ManagedTask, McpStats, RoomKind, TaskKind, TaskState}
+use app.llm_dashboard.gui.cache_panel_html.{generate_cache_panel_html}
+use app.llm_dashboard.gui.env_panel_html.{generate_env_panel_html}
+use app.llm_dashboard.gui.mcp_panel_html.{generate_mcp_panel_html}
+use app.llm_dashboard.gui.message_panel_html.{generate_message_panel_html}
+use app.llm_dashboard.gui.panel_common_html.{panel_error_html}
+use app.llm_dashboard.gui.room_layout_html.{generate_agent_tree_html, generate_feed_html, generate_room_grid, generate_status_bar_html}
+use app.llm_dashboard.gui.room_map_html.{generate_room_map_html, render_agent_sprite_html}
+use app.llm_dashboard.gui.stats_panel_html.{generate_stats_panel_html}
+use app.llm_dashboard.gui.tasks_panel_html.{_task_list_html, generate_tasks_panel_html}
+use app.llm_dashboard.gui.terminal_panel.{generate_terminal_js}
+use app.llm_dashboard.data.agent_position.{pos_get}
+use std.nogc_async_mut.llm_diagnostics.env_scanner.{AgentDef, ClaudeMdFile, HookDef, McpServerDef, MemoryFile, SkillDef, TemplateDef, new_env_summary}
+
+fn raw(field: text) -> text:
+    "<{field}'\">"
+
+fn shown(html: text, fields: [text]) -> text:
+    """"ok", or the fields that are missing or stand in the page as markup."""
+    var wrong: [text] = []
+    for field in fields:
+        if html.contains("<{field}") or not html.contains("&lt;{field}&#39;&quot;&gt;"):
+            wrong.push(field)
+    if wrong.len() == 0: "ok" else: wrong.join(" ")
+
+fn agent() -> AgentNode:
+    var node = AgentNode.new(raw("id"), LLMProvider.Unknown(raw("prov")), raw("model"))
+    node.activity = AgentActivity.ToolUse(raw("tool"))
+    node
+
+describe "stored text in a dashboard panel":
+    it "is text in the message panel":
+        val store = AgentDashboardStore.new()
+        store.agent_messages = [AgentMessage.new(raw("p"), raw("c"), "send", raw("content"), 0)]
+        expect(shown(generate_message_panel_html(store), ["p", "c", "content"])).to_equal("ok")
+
+    it "is text in the MCP panel":
+        val store = AgentDashboardStore.new()
+        var stats = McpStats.new(raw("server"))
+        stats.last_tool = raw("tool")
+        store.mcp_stats = [stats]
+        expect(shown(generate_mcp_panel_html(store), ["server", "tool"])).to_equal("ok")
+
+    it "is text in the task cards, and data for the cancel button":
+        var task = ManagedTask.new(raw("id"), TaskKind.Schedule, raw("name"), raw("command"))
+        task.name = raw("name")
+        task.cron_expr = raw("cron")
+        task.interval_seconds = 0
+        task.state = TaskState.Active
+        val html = _task_list_html([task])
+        expect(shown(html, ["id", "name", "command", "cron"])).to_equal("ok")
+        # A browser turns &#39; back into a quote before it runs an onclick.
+        expect(html).to_contain("data-task-id=\"&lt;id&#39;&quot;&gt;\" onclick=\"cancelTask(this.dataset.taskId)\"")
+
+    it "is text in the agent tree, the rooms, the feed and the status bar":
+        val store = AgentDashboardStore.new()
+        store.tree.agents = {raw("id"): agent()}
+        store.activity_feed = [ActivityEntry.new(raw("who"), RoomKind.Code, "t", raw("summary"), 0)]
+        store.llm_statuses = [LLMStatus.disconnected(LLMProvider.Unknown(raw("prov")))]
+        expect(shown(generate_agent_tree_html(store), ["prov", "model", "tool"])).to_equal("ok")
+        expect(shown(generate_room_grid(store), ["summary"])).to_equal("ok")
+        expect(shown(generate_feed_html(store, 5), ["who", "summary"])).to_equal("ok")
+        expect(shown(generate_status_bar_html(store), ["prov"])).to_equal("ok")
+
+    it "is not cut in the middle of an escape":
+        val store = AgentDashboardStore.new()
+        store.activity_feed = [ActivityEntry.new("<<<<<<<<<<<<<<<<<<<<", RoomKind.Code, "t", "s", 0)]
+        expect(generate_feed_html(store, 5)).to_contain("&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;...</span>")
+
+    it "is text in the office map, also in its title attributes":
+        expect(shown(generate_room_map_html([agent()]), ["prov", "tool"])).to_equal("ok")
+        expect(shown(render_agent_sprite_html(agent(), pos_get(raw("id"))), ["prov", "tool"])).to_equal("ok")
+
+    it "is text in the cache and the stats panel, and in an error":
+        val store = AgentDashboardStore.new()
+        store.tree.agents = {raw("id"): agent()}
+        expect(shown(generate_cache_panel_html(store), ["id"])).to_equal("ok")
+        var stats = new_project_stats()
+        stats.last_build_time = raw("time")
+        expect(shown(generate_stats_panel_html(stats), ["time"])).to_equal("ok")
+        expect(shown(panel_error_html(raw("reason")), ["reason"])).to_equal("ok")
+
+    it "has a value for every placeholder of a panel":
+        val store = AgentDashboardStore.new()
+        store.tree.agents = {raw("id"): agent()}
+        store.managed_tasks = [ManagedTask.new("t", TaskKind.Loop, "n", "c")]
+        val cache = generate_cache_panel_html(store)
+        expect(cache).to_contain("<div class=\"gauge-value gauge-red\">0%</div>")
+        expect(cache).to_contain("title=\"Cached: 0%\"")
+        expect(generate_tasks_panel_html(store)).to_contain("badge-paused\">pending<")
+        for html in [cache, generate_tasks_panel_html(store), generate_mcp_panel_html(store)]:
+            for name in ["create_form", "task_list", "agent_table", "agent_rows", "read_pct", "cache_pct", "rows", "gauges", "bar"]:
+                expect("{name} {html.contains("\x7B" + name)}").to_equal("{name} false")
+
+    it "is text in the environment panel":
+        var env = new_env_summary()
+        env.claude_md_files = [ClaudeMdFile(path: raw("mdpath"), size: 1, scope: raw("scope"), estimated_tokens: 1)]
+        env.skills = [SkillDef(name: raw("skill"), path: "", size: 1, estimated_tokens: 1, description: raw("skilltext"))]
+        env.agents = [AgentDef(name: raw("agent"), path: "", size: 1, estimated_tokens: 1, description: raw("agenttext"))]
+        env.mcp_servers = [McpServerDef(name: raw("mcp"), command: raw("mcpcommand"), args: [], tool_count: 0, env_vars: [])]
+        env.hooks = [HookDef(event_type: raw("event"), matcher: raw("matcher"), hook_type: raw("hooktype"), command: "")]
+        env.memory_files = [MemoryFile(name: raw("memory"), path: "", size: 1, memory_type: raw("memorytype"))]
+        env.templates = [TemplateDef(name: raw("template"), path: "", size: 1)]
+        expect(shown(generate_env_panel_html(env), ["mdpath", "scope", "skill", "skilltext", "agent", "agenttext", "mcp", "mcpcommand", "event", "matcher", "hooktype", "memory", "memorytype", "template"])).to_equal("ok")
+
+    it "reaches the terminal selectors as text of an option":
+        val js = generate_terminal_js()
+        expect(js.contains("innerHTML")).to_equal(false)
+        expect(js).to_contain("new Option(")

@@ -4,46 +4,64 @@
 # rt_value_truthy, rt_array_data_ptr, rt_array_fill_span,
 # rt_array_is_byte_packed, rt_typed_bytes_u8_data_at and
 # rt_numeric_contains_u64 had no definition for the arm64 kernel.
-# Source-contract spec: there is no arm64 kernel unit harness; behaviour is
-# proven by the link gate scripts/check/check-simpleos-arm64-user-elf-link.shs.
+# Source contracts check ownership. Run the ARM64 runtime-owner contract
+# with --string-lifetime for the QEMU string allocation and release checks.
 
 use std.spec.step
 use std.spec.{describe, it, expect}
 use std.io_runtime.{file_read_text}
 
 val SHIMS = "src/os/kernel/arch/arm64/runtime_value_shims.spl"
+val TEXT_SHIMS = "src/os/kernel/arch/arm64/text_runtime_shims.spl"
+val OWNER_CHECK = "scripts/check/check-simpleos-arm64-runtime-owner-contract.shs"
 val ENTRY = "examples/09_embedded/simple_os/arch/arm64/fs_exec_entry.spl"
 
 describe "arm64 kernel runtime value shims":
     it "exports the value conversion helpers":
         val src = file_read_text(SHIMS)
-        expect(src.contains("@export(\"C\")\nfn rt_value_truthy(v: i64) -> i8:")).to_equal(true)
-        expect(src.contains("@export(\"C\")\nfn rt_any_to_int(v: i64) -> i64:")).to_equal(true)
-        expect(src.contains("@export(\"C\")\nfn rt_to_int_dynamic(v: i64) -> i64:")).to_equal(true)
+        expect(src.contains("@export(C)\nfn rt_value_truthy(v: i64) -> i8:")).to_equal(true)
+        expect(src.contains("@export(C)\nfn rt_any_to_int(v: i64) -> i64:")).to_equal(true)
+        expect(src.contains("@export(C)\nfn rt_to_int_dynamic(v: i64) -> i64:")).to_equal(true)
 
     it "exports the array helpers over the inline-items RuntimeArray":
-        step("arm64 RuntimeArray: {HeapHeader 8; u32 len @8; u32 cap @12; items[] @16}")
+        step("Check provider ownership and ARM64 array layout")
         val src = file_read_text(SHIMS)
-        expect(src.contains("@export(\"C\")\nfn rt_array_data_ptr(array: i64) -> i64:")).to_equal(true)
-        expect(src.contains("@export(\"C\")\nfn rt_array_fill_span(array: i64, offset: i64, count: i64, value: i64) -> i64:")).to_equal(true)
-        expect(src.contains("@export(\"C\")\nfn rt_array_is_byte_packed(array: i64) -> i64:")).to_equal(true)
-        expect(src.contains("@export(\"C\")\nfn rt_typed_bytes_u8_data_at(data: i64, index: i64) -> i64:")).to_equal(true)
-        expect(src.contains("@export(\"C\")\nfn rt_numeric_contains_u64(array: i64, value: i64) -> i8:")).to_equal(true)
+        expect(src.contains("@export(C)\nfn rt_array_data_ptr(array: i64) -> i64:")).to_equal(true)
+        expect(src.contains("fn rt_array_fill_span(")).to_equal(false)
+        val boot = file_read_text("examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c")
+        expect(boot.contains("int64_t rt_array_fill_span(")).to_equal(true)
+        expect(src.contains("@export(C)\nfn rt_array_is_byte_packed(array: i64) -> i64:")).to_equal(true)
+        expect(src.contains("@export(C)\nfn rt_typed_bytes_u8_data_at(data: i64, index: i64) -> i64:")).to_equal(true)
+        expect(src.contains("@export(C)\nfn rt_numeric_contains_u64(array: i64, value: i64) -> i8:")).to_equal(true)
         expect(src.contains("val A64_ARRAY_ITEMS: u64 = 16")).to_equal(true)
-        expect(src.contains("rt_mmio_read_u32(p + 8)")).to_equal(true)
+        expect(src.contains("rt_arm64_array_len_ptr(p)")).to_equal(true)
 
     it "keeps the shim module in the fs-exec closure":
         val src = file_read_text(ENTRY)
         expect(src.contains("use os.kernel.arch.arm64.runtime_value_shims.{}")).to_equal(true)
 
-    it "refuses rt_string_free on the bump heap":
-        step("repro: compiler drop glue emits rt_string_free (i64 -> i64; 1 = reclaimed, 0 = refused)")
-        val src = file_read_text(SHIMS)
-        expect(src.contains("@export(\"C\")\nfn rt_string_free(value: i64) -> i64:\n    0")).to_equal(true)
+    it "leaves string release to the ARM64 runtime allocation owner":
+        step("Check the fs-exec shim and ARM64 string release provider definitions")
+        val shims = file_read_text(SHIMS)
+        val boot = file_read_text("examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c")
+        val owner = file_read_text("examples/09_embedded/simple_os/arch/arm64/boot/arm64_string_owner.inc.h")
+        expect(shims.contains("fn rt_string_free(")).to_equal(false)
+        expect(boot.contains("arm64_string_owner.inc.h")).to_equal(true)
+        expect(owner.contains("int64_t rt_string_free(int64_t value)")).to_equal(true)
+
+    it "retains owned heap strings on the full-length rt_slice_text_bytes fast path":
+        step("Check rt_slice_text_bytes retains aliased heap strings against rt_string_free reclamation")
+        val text_shims = file_read_text(TEXT_SHIMS)
+        val owner = file_read_text("examples/09_embedded/simple_os/arch/arm64/boot/arm64_string_owner.inc.h")
+        val contract = file_read_text(OWNER_CHECK)
+        expect(owner.contains("int8_t rt_rc_retain(int64_t value)")).to_equal(true)
+        expect(text_shims.contains("extern fn rt_rc_retain(value: i64) -> i8")).to_equal(true)
+        expect(text_shims.contains("if lo == 0 and hi == len and _a64_heap_string(value) != 0:\n        rt_rc_retain(value)\n        return value")).to_equal(true)
+        expect(text_shims.contains("if lo == 0 and hi == len and _a64_heap_string(value) != 0:\n        return value")).to_equal(false)
+        expect(contract.contains("clang --target=aarch64-none-elf -fuse-ld=lld -O2")).to_equal(true)
 
     it "unwraps Option/Result with a default like the rt_unwrap_or_trap twin":
         step("repro: src/os/port/initramfs_validate references rt_unwrap_or_value(value, default) -> i64")
         val src = file_read_text(SHIMS)
-        expect(src.contains("@export(\"C\")\nfn rt_unwrap_or_value(value: i64, default_val: i64) -> i64:")).to_equal(true)
-        expect(src.contains("use os.kernel.arch.common.rt_value.{")).to_equal(true)
-        expect(src.contains("rt_value.{rv_unwrap_or_pick" + "}")).to_equal(true)
+        expect(src.contains("@export(C)\nfn rt_unwrap_or_value(value: i64, default_val: i64) -> i64:")).to_equal(true)
+        expect(src.contains("rv_unwrap_or_pick(")).to_equal(true)

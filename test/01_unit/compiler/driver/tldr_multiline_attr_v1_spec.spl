@@ -1,0 +1,87 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-ASPECT-TLDR-AW1
+# @cover src/compiler/80.driver/cache/tldr_summary_v1.spl
+# @cover src/compiler/80.driver/cache/module_tldr_sections_v1.spl
+"""
+Focused unit spec verifying that multiline `@attr(\n ... \n)` declarations
+(e.g. `transport.spl`'s multiline `@unsafe(...)`) are joined onto a single clean
+line inside `cfg=` with `#` comments stripped outside quotes and `;` inside
+quoted `reason:` strings preserved, while unclosed attributes at EOF, multiline
+`@when(...)` / `@cfg(...)` conditionals, and triple-quoted attribute
+continuations stay fail-closed.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_stub_source_with_reason_v1}
+
+describe "TLDR multiline @attr(...) continuation":
+    it "joins multiline @unsafe, stacked attrs, comment parens, and semicolon reasons onto one cfg line":
+        val transport_src = "@unsafe(\n    reason: \"runtime-owned boxed [u8] backend plugin bridge; result envelope is validated before use; contract: the result array, empty when the operation failed\",\n    capabilities: [ffi],\n)\nextern fn spl_backend_plugin_run_v1(\n    path_bytes: [u8], request_bytes: [u8], mir_bytes: [u8]\n) -> [u8]\n"
+        val t_rows = tldr_summary_entries_v1("probe.transport_attr", transport_src)
+        val (t_stub, t_reason) = module_tldr_stub_source_with_reason_v1(t_rows)
+        expect(t_reason).to_equal("")
+        expect(t_stub).to_contain("@unsafe(reason: \"runtime-owned boxed [u8] backend plugin bridge; result envelope is validated before use; contract: the result array, empty when the operation failed\", capabilities: [ffi],)\nextern fn spl_backend_plugin_run_v1(")
+
+        val stacked_src = "@allow(primitive_api)\n@unsafe(\n    reason: \"abi;@note; @more\", # don't )\n    capabilities: [ffi],\n)\npub fn f(x: i64) -> i64:\n    x\n"
+        val s_rows = tldr_summary_entries_v1("probe.stacked_attr", stacked_src)
+        val (s_stub, s_reason) = module_tldr_stub_source_with_reason_v1(s_rows)
+        expect(s_reason).to_equal("")
+        expect(s_stub).to_contain("@allow(primitive_api)\n@unsafe(reason: \"abi;@note; @more\", capabilities: [ffi],)\npub fn f(x: i64) -> i64:\n    pass")
+
+    it "keeps unclosed attrs, multiline conditionals, and triple-quoted continuations fail-closed":
+        val tq = "\"\"\""
+        val unclosed_src = "@unsafe(\n    reason: \"eof\",\n    capabilities: [ffi]\n"
+        val u_rows = tldr_summary_entries_v1("probe.unclosed_attr", unclosed_src)
+        val (u_stub, u_reason) = module_tldr_stub_source_with_reason_v1(u_rows)
+        expect(u_stub).to_equal("")
+        expect(u_reason).to_equal("fallback-row")
+        expect(u_rows.contains("fallback|unclosed-attr")).to_equal(true)
+
+        val when_src = "@when(\n    os == \"linux\"\n):\npub fn g() -> ():\n    pass\n"
+        val w_rows = tldr_summary_entries_v1("probe.multiline_when", when_src)
+        val (w_stub, w_reason) = module_tldr_stub_source_with_reason_v1(w_rows)
+        expect(w_stub).to_equal("")
+        expect(w_reason).to_equal("fallback-row")
+
+        val cfg_src = "@cfg(\n    false\n)\npub fn h() -> ():\n    pass\n"
+        val c_rows = tldr_summary_entries_v1("probe.multiline_cfg", cfg_src)
+        val (c_stub, c_reason) = module_tldr_stub_source_with_reason_v1(c_rows)
+        expect(c_stub).to_equal("")
+        expect(c_reason).to_equal("fallback-row")
+
+        val tq_src = "@unsafe(\n    reason: " + tq + "multi\nline" + tq + ",\n    capabilities: [ffi],\n)\nextern fn rt_x()\n"
+        val q_rows = tldr_summary_entries_v1("probe.triple_attr", tq_src)
+        val (q_stub, q_reason) = module_tldr_stub_source_with_reason_v1(q_rows)
+        expect(q_stub).to_equal("")
+        expect(q_reason).to_equal("fallback-row")
+        expect(q_rows.contains("fallback|multiline-string")).to_equal(true)
+
+        val cross_line_src = "@extern_link(\"line1\n    line2\")\nextern fn rt_y()\n"
+        val cl_rows = tldr_summary_entries_v1("probe.cross_line_quote", cross_line_src)
+        val (cl_stub, cl_reason) = module_tldr_stub_source_with_reason_v1(cl_rows)
+        expect(cl_stub).to_equal("")
+        expect(cl_reason).to_equal("fallback-row")
+        expect(cl_rows.contains("fallback|multiline-string")).to_equal(true)
+
+        val inline_tq_src = "@unsafe(\n    reason: " + tq + "say \"hi\" )" + tq + ",\n    capabilities: [ffi]\n)\nextern fn rt_z()\n"
+        val itq_rows = tldr_summary_entries_v1("probe.inline_triple_attr", inline_tq_src)
+        val (itq_stub, itq_reason) = module_tldr_stub_source_with_reason_v1(itq_rows)
+        expect(itq_stub).to_equal("")
+        expect(itq_reason).to_equal("fallback-row")
+        expect(itq_rows.contains("fallback|multiline-string")).to_equal(true)
+
+        val sq3 = "'''"
+        val sq_tq_src = "@unsafe(\n    reason: " + sq3 + "multi\nline" + sq3 + ",\n    capabilities: [ffi]\n)\nextern fn rt_w()\n"
+        val sq_rows = tldr_summary_entries_v1("probe.single_triple_attr", sq_tq_src)
+        val (sq_stub, sq_reason) = module_tldr_stub_source_with_reason_v1(sq_rows)
+        expect(sq_stub).to_equal("")
+        expect(sq_reason).to_equal("fallback-row")
+        expect(sq_rows.contains("fallback|multiline-string")).to_equal(true)
+
+        val neg_src = "@foo([))\nextern fn rt_neg()\n"
+        val neg_rows = tldr_summary_entries_v1("probe.neg_delim_attr", neg_src)
+        val (neg_stub, neg_reason) = module_tldr_stub_source_with_reason_v1(neg_rows)
+        expect(neg_stub).to_equal("")
+        expect(neg_reason).to_equal("fallback-row")
+        expect(neg_rows.contains("fallback|unclosed-attr")).to_equal(true)

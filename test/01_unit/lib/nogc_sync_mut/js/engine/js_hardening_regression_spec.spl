@@ -1,0 +1,89 @@
+# Targeted regression spec for JS runtime, parser, regexp, bigint, and Node
+# capability hardening in src/lib/nogc_sync_mut/js/**.
+
+use std.spec.*
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.runtime.{js_runtime_with_default_logger}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.nogc_sync_mut.js.engine.interpreter.{text_equals_exact, parse_non_negative_i64_text}
+use std.nogc_sync_mut.js.engine.node_key.{node_lookup_key}
+use std.nogc_sync_mut.js.engine.module_loader.{JsModuleLoader}
+use std.nogc_sync_mut.js.engine.js_regexp.{RegExpObj, regexp_exec}
+use std.nogc_sync_mut.js.types.js_bigint.{js_bigint_pow}
+use std.js.engine.js_error.{JsLogger}
+
+fn eval_js(source: text) -> text:
+    var rt = js_runtime_with_default_logger("js-hardening-regression-spec")
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(error): "ERR: {error.message}"
+
+describe "JS hardening regressions":
+    it "rejects circular JSON.stringify structures and escapes keys and control chars":
+        expect(eval_js(r"var a = {}; a.self = a; var msg = 'no'; try { JSON.stringify(a); } catch(e) { msg = String(e); } msg")).to_contain("TypeError")
+        expect(eval_js(r"var a = []; a.push(a); var msg = 'no'; try { JSON.stringify(a); } catch(e) { msg = String(e); } msg")).to_contain("TypeError")
+        expect(eval_js("var o = {}; o['a\"b'] = 'x\\ny'; JSON.stringify(o)")).to_equal("{\"a\\\"b\":\"x\\ny\"}")
+
+    it "bounds String repeat and padStart/padEnd against negative, Infinity, and huge counts":
+        expect(eval_js(r"var msg = 'no'; try { 'a'.repeat(-1); } catch(e) { msg = String(e); } msg")).to_contain("RangeError")
+        expect(eval_js(r"var msg = 'no'; try { 'a'.repeat(Infinity); } catch(e) { msg = String(e); } msg")).to_contain("RangeError")
+        expect(eval_js(r"var msg = 'no'; try { 'a'.repeat(100000000); } catch(e) { msg = String(e); } msg")).to_contain("RangeError")
+        expect(eval_js(r"'ab'.repeat(3)")).to_equal("ababab")
+        expect(eval_js(r"'ab'.repeat(NaN)")).to_equal("")
+        expect(eval_js(r"var msg = 'no'; try { 'a'.padStart(100000000, 'x'); } catch(e) { msg = String(e); } msg")).to_contain("RangeError")
+        expect(eval_js(r"'x'.padStart(5, 'ab')")).to_equal("ababx")
+        expect(eval_js(r"'x'.padEnd(5, 'ab')")).to_equal("xabab")
+
+    it "preserves multi-byte UTF-8 in text_equals_exact and regexp replace templates":
+        expect(text_equals_exact("éa", "éb")).to_equal(false)
+        expect(text_equals_exact("éa", "éa")).to_equal(true)
+        expect(text_equals_exact("αβ", "αγ")).to_equal(false)
+        expect(eval_js(r"'foo'.replace(/foo/, 'é$&é')")).to_equal("éfooé")
+
+    it "clamps parse_non_negative_i64_text on overflow":
+        expect(parse_non_negative_i64_text("12345")).to_equal(12345)
+        expect(parse_non_negative_i64_text("99999999999999999999999")).to_equal(9223372036854775807)
+
+    it "guards missing args on Array methods and handles slice undefined/Infinity":
+        expect(eval_js(r"[1, 2].includes()")).to_equal("false")
+        expect(eval_js(r"[1, 2].indexOf()")).to_equal("-1")
+        expect(eval_js(r"var msg = 'no'; try { [1].map(); } catch(e) { msg = String(e); } msg")).to_contain("TypeError")
+        expect(eval_js(r"var msg = 'no'; try { [1].filter(); } catch(e) { msg = String(e); } msg")).to_contain("TypeError")
+        expect(eval_js(r"var msg = 'no'; try { [1].reduce(); } catch(e) { msg = String(e); } msg")).to_contain("TypeError")
+        expect(eval_js(r"[1, 2, 3].slice(1, undefined).join(',')")).to_equal("2,3")
+        expect(eval_js(r"[1, 2, 3].slice(1, Infinity).join(',')")).to_equal("2,3")
+        expect(eval_js(r"[1, 2, 3].slice(1, NaN).join(',')")).to_equal("")
+
+    it "rejects cyclic and frozen Object.setPrototypeOf mutations":
+        expect(eval_js(r"var a = {}; var msg = 'no'; try { Object.setPrototypeOf(a, a); } catch(e) { msg = String(e); } msg")).to_contain("TypeError")
+        expect(eval_js(r"var a = {}; var b = Object.create(a); var msg = 'no'; try { Object.setPrototypeOf(a, b); } catch(e) { msg = String(e); } msg")).to_contain("TypeError")
+        expect(eval_js(r"var f = Object.freeze({}); var msg = 'no'; try { Object.setPrototypeOf(f, {}); } catch(e) { msg = String(e); } msg")).to_contain("TypeError")
+
+    it "bounds Array, ArrayBuffer, Uint8Array, DataView, and WebAssembly memory/table sizing":
+        expect(eval_js(r"var msg = 'no'; try { new Array(100000000); } catch(e) { msg = String(e); } msg")).to_contain("RangeError")
+        expect(eval_js(r"var msg = 'no'; try { new ArrayBuffer(100000000); } catch(e) { msg = String(e); } msg")).to_contain("RangeError")
+        expect(eval_js(r"var b = new ArrayBuffer(4); new Uint8Array(b, 2, 999).length")).to_equal("2")
+        expect(eval_js(r"var u = new Uint8Array([9, 1, 5, 1, 2]); u.toSorted().join(',')")).to_equal("1,1,2,5,9")
+        expect(eval_js(r"var b = new ArrayBuffer(4); var dv = new DataView(b, 2, 999); dv.byteLength")).to_equal("2")
+        var session = BrowserSession.new()
+        session.open_html("https://example.com/wasm.html", "<html><body>wasm</body></html>")
+        val grow_res = session.eval_script(r"var t = new WebAssembly.Table({element: 'anyfunc', initial: 1, maximum: 2}); t.grow(9223372036854775000)")
+        match grow_res:
+            Ok(v): expect(js_to_string(v)).to_equal("-1")
+            Err(e): expect(e).to_equal("")
+
+    it "enforces step budget on backtracking RegExp and bounds BigInt exponentiation":
+        var re = RegExpObj.create("(a+)+$", "")
+        val res = regexp_exec(re, "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!")
+        expect(res.matched).to_equal(false)
+        expect(js_bigint_pow("10000000000", "10000").is_none()).to_equal(true)
+
+    it "preserves node_lookup_key spelling and rejects NUL/traversal in module_loader":
+        expect(node_lookup_key("__simple_node_module_grant_", "pkg/A")).to_equal("__simple_node_module_grant_pkg_a")
+        var loader = JsModuleLoader.new(JsLogger.error_logger("test"))
+        val nul_res = loader.resolve("foo\0bar", "/tmp")
+        expect(nul_res.is_err()).to_equal(true)
+        val trav_res = loader.resolve("pkg/../../etc/passwd", "/tmp")
+        expect(trav_res.is_err()).to_equal(true)

@@ -1,0 +1,212 @@
+# Select this fixture explicitly with an admitted, source-matched full CLI:
+# SIMPLE_J03_FIXTURE_READY=/absolute/fixture/ready \
+# SIMPLE_J03_FIXTURE_MANIFEST_SHA256=<independently verified fixture.sdn SHA-256> \
+#   <admitted-cli> test test/02_integration/app/fixtures/j03_authored_locator_snapshot_spec.spl --mode=interpreter
+# Produce ready/ with trace-enforce-gate.shs --selftest-j03-export on the same source.
+# This checks typed snapshot extraction. SCV freeze and review admission are separate.
+use std.spec.*
+use std.env.variables.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_is_regular_no_follow, file_read_text, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.common.sdn.parser.{parse_with_spans_and_issues}
+use std.common.sdn.value.{SdnValue}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+use std.common.traceability.model.{TraceLocatorKind, TraceNodeKind}
+use app.traceability.snapshot.git_provider.{GitSnapshotRequest, snapshot_git_inputs}
+use app.traceability.snapshot.git_tree.{TraceGitEntryLimitV1}
+use app.traceability.snapshot.git_batch.{TraceGitByteLimitV1}
+use app.traceability.query_snapshot_v1.{trace_query_registered_policy_v1}
+use app.traceability.extract.snapshot_pipeline.{TraceSnapshotScope, TraceAdmissionEligibility, build_snapshot_trace_graph}
+
+fn j03_git(repository: text, args: [text]) -> Result<text, text>:
+    val (out, err, code) = process_run_bounded("git", ["--no-replace-objects", "-C", repository] + args, 30000, 65536)
+    if code != 0: return Err("J03 Git fixture: " + err)
+    Ok(out.trim())
+
+fn j03_text(value: SdnValue) -> text:
+    match value:
+        case SdnValue.String(text_value): text_value
+        case _:
+            fail("J03 manifest field must be a string")
+            ""
+
+fn j03_manifest(path: text) -> Dict<text, SdnValue>:
+    val parsed = parse_with_spans_and_issues(file_read_text(path)).unwrap()
+    expect(parsed.2.len()).to_equal(0)
+    match parsed.0:
+        case SdnValue.Dict(fields): fields
+        case _:
+            fail("J03 fixture.sdn must be one structured record")
+            {}
+
+fn j03_rows(value: SdnValue, expected_headers: [text], expected_count: i64) -> [[SdnValue]]:
+    match value:
+        case SdnValue.Table(headers, rows):
+            expect(headers).to_equal(expected_headers)
+            expect(rows.len()).to_equal(expected_count)
+            rows
+        case _:
+            fail("J03 manifest is missing a required table")
+            []
+
+fn j03_check_snapshot(repository: text, manifest: Dict<text, SdnValue>, row: [SdnValue],
+    role: text, renames: [[SdnValue]]) -> Result<(), text>:
+    val ref_name = j03_text(row[1])
+    val revision = j03_text(row[2])
+    val tree = j03_text(row[3])
+    expect(j03_text(row[0])).to_equal(role)
+    expect(ref_name).to_equal("refs/heads/j03/" + role)
+    val locator_path = j03_text(manifest["locator_declaration_path"])
+    val consumer_path = j03_text(manifest["declaration_path"])
+    val moved = role != "base" and role != "consumer"
+    val repaired = role == "repaired" or role == "reverse_repaired"
+    val has_consumer = role != "base" and role != "rename"
+    val locator_key = if moved: "moved_locator_blob" else: "base_locator_blob"
+    val consumer_key = if repaired: "repaired_declaration_blob" else: "untouched_declaration_blob"
+    val expected_locator_blob = j03_text(manifest[locator_key])
+    val expected_consumer_blob = j03_text(manifest[consumer_key])
+    var paths = [locator_path]
+    val present = if moved: 1 else: 0
+    val absent = if moved: 0 else: 1
+    for rename in renames:
+        paths.push(j03_text(rename[present]))
+        val unexpected = j03_git(repository, ["ls-tree", "--full-tree", tree, "--", ":(literal)" + j03_text(rename[absent])])?
+        expect(unexpected).to_equal("")
+    if has_consumer: paths.push(consumer_path)
+    val snapshot = snapshot_git_inputs(GitSnapshotRequest(
+        repository: repository, selector: revision, paths: paths,
+        frozen_revision: revision, frozen_tree: tree,
+        max_entries: TraceGitEntryLimitV1(value: 4),
+        max_blob_bytes: TraceGitByteLimitV1(value: 8192),
+        max_total_bytes: TraceGitByteLimitV1(value: 32768)))?
+    expect(snapshot.subject.revision_id).to_equal(revision)
+    expect(snapshot.subject.tree_id).to_equal(tree)
+    expect(snapshot.subject.object_format).to_equal(j03_text(manifest["object_format"]))
+    expect(snapshot.artifacts.len()).to_equal(paths.len())
+
+    var locator_blobs: [text] = []
+    var consumer_blobs: [text] = []
+    for artifact in snapshot.artifacts:
+        if artifact.path == locator_path: locator_blobs.push(artifact.blob_id)
+        if artifact.path == consumer_path:
+            consumer_blobs.push(artifact.blob_id)
+            val requested = if repaired: 1 else: 0
+            val first_path = j03_text(renames[0][requested])
+            val second_path = j03_text(renames[1][requested])
+            expect(artifact.content).to_equal("design_path: \"" + first_path + "\"\nrelated:[" + second_path + "]\n")
+    expect(locator_blobs).to_equal([expected_locator_blob])
+    if has_consumer:
+        expect(consumer_blobs).to_equal([expected_consumer_blob])
+    else:
+        expect(consumer_blobs.len()).to_equal(0)
+
+    val built = build_snapshot_trace_graph(snapshot, trace_query_registered_policy_v1(), [locator_path],
+        TraceSnapshotScope(selected_roots: paths, authority_id: "", closure_kind: "selected_scope"))?
+    expect(built.graph.complete).to_equal(TraceCompletenessV1.Complete)
+    expect(built.graph.diagnostics.len()).to_equal(0)
+    expect(built.graph.subject).to_equal(snapshot.subject)
+    expect(built.admission_eligible).to_equal(TraceAdmissionEligibility.Ineligible)
+    expect(built.graph.edges.len()).to_equal(0)
+    val stable_ids = ["document:j03-queue-progress", "document:j03-queue-progress-compact"]
+    for i in 0..stable_ids.len():
+        val id = stable_ids[i]
+        val path = paths[i + 1]
+        var nodes = 0
+        var locators = 0
+        for node in built.graph.nodes:
+            if node.id == id:
+                nodes = nodes + 1
+                expect(node.kind).to_equal(TraceNodeKind.Document)
+        for locator in built.graph.locators:
+            if locator.entity_id == id or locator.path == path:
+                locators = locators + 1
+                expect(locator.entity_id).to_equal(id)
+                expect(locator.path).to_equal(path)
+                expect(locator.locator_kind).to_equal(TraceLocatorKind.File)
+                expect(locator.blob_id).to_equal(j03_text(renames[i][2]))
+        expect(nodes).to_equal(1)
+        expect(locators).to_equal(1)
+    Ok(())
+
+fn j03_replay(repository: text, bundle: text, manifest: Dict<text, SdnValue>) -> Result<(), text>:
+    val roles = ["base", "rename", "consumer", "broken", "repaired", "reverse_broken", "reverse_repaired"]
+    val snapshots = j03_rows(manifest["snapshots"], ["role", "ref", "commit", "tree"], roles.len())
+    val renames = j03_rows(manifest["renames"], ["old_path", "new_path", "blob"], 2)
+    val object_format = j03_text(manifest["object_format"])
+    if object_format != "sha1" and object_format != "sha256": return Err("Invalid J03 Git object format")
+    if snapshots.len() != roles.len() or renames.len() != 2: return Err("Incomplete J03 manifest roster")
+    for row in renames:
+        if row.len() != 3: return Err("Invalid J03 rename row")
+    for row in snapshots:
+        if row.len() != 4: return Err("Invalid J03 snapshot row")
+    expect(j03_text(manifest["locator_declaration_path"])).to_equal("doc/08_tracking/trace/features/progress-identity.sdn")
+    expect(j03_text(manifest["declaration_path"])).to_equal("doc/08_tracking/trace/features/progress.sdn")
+    expect(j03_text(renames[0][0])).to_equal("doc/05_design/queue progress.md")
+    expect(j03_text(renames[0][1])).to_equal("doc/05_design/queue progress moved.md")
+    expect(j03_text(renames[1][0])).to_equal("doc/05_design/queue_progress.md")
+    expect(j03_text(renames[1][1])).to_equal("doc/05_design/queue_progress_moved.md")
+    _ = j03_git(repository, ["init", "--quiet", "--template=", "--object-format=" + object_format])?
+    _ = j03_git(repository, ["bundle", "verify", bundle])?
+    val unbundled = j03_git(repository, ["bundle", "unbundle", bundle])?
+    val advertised = unbundled.replace("\r\n", "\n").split("\n")
+    val parent_roles: [[i64]] = [[0], [0], [1, 2], [3], [2, 1], [5, 4]]
+    expect(advertised.len()).to_equal(roles.len())
+    for i in 0..roles.len():
+        val row = snapshots[i]
+        expect(advertised.contains(j03_text(row[2]) + " refs/heads/j03/" + roles[i])).to_equal(true)
+        # The base's setup parent is intentionally outside the manifest roles.
+        if i > 0:
+            var parent_line = j03_text(row[2])
+            for parent in parent_roles[i - 1]:
+                parent_line = parent_line + " " + j03_text(snapshots[parent][2])
+            val actual = j03_git(repository, ["rev-list", "-1", "--parents", "--end-of-options", j03_text(row[2])])?
+            expect(actual).to_equal(parent_line)
+        j03_check_snapshot(repository, manifest, row, roles[i], renames)?
+    Ok(())
+
+describe "J03 same-object authored locator extraction":
+    it "keeps authored IDs and exact Git locators across both broken and repaired merge orders":
+        step("Verify the operator-pinned J03 v2 handoff from the same gate source")
+        val ready = env_get("SIMPLE_J03_FIXTURE_READY")
+        val pin = env_get("SIMPLE_J03_FIXTURE_MANIFEST_SHA256")
+        if ready == "" or pin.len() != 64:
+            fail("J03 requires SIMPLE_J03_FIXTURE_READY and SIMPLE_J03_FIXTURE_MANIFEST_SHA256")
+            return
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]:
+            if env_get(name) != "":
+                fail("Unset inherited Git override for J03 replay: " + name)
+                return
+        val root = path_final_existing(ready).unwrap().path
+        val manifest_path = root + "/fixture.sdn"
+        val bundle = root + "/snapshots.bundle"
+        if not file_is_regular_no_follow(manifest_path) or not file_is_regular_no_follow(bundle):
+            fail("J03 manifest and bundle must be ordinary files in the private handoff")
+            return
+        if file_hash_sha256(manifest_path).unwrap() != pin:
+            fail("Pinned J03 fixture manifest differs")
+            return
+        val manifest = j03_manifest(manifest_path)
+        val bundle_pin = j03_text(manifest["bundle_sha256"])
+        if j03_text(manifest["schema"]) != "simple.trace-j03-git-fixture/v2" or
+            j03_text(manifest["scope"]) != "offline-synthetic-git-objects" or
+            file_hash_sha256("scripts/check/trace-enforce-gate.shs").unwrap() != j03_text(manifest["gate_sha256"]) or
+            file_hash_sha256(bundle).unwrap() != bundle_pin:
+            fail("J03 handoff schema, scope, source or bundle digest differs")
+            return
+
+        step("Import the original Git objects without checkout and run the typed snapshot graph")
+        val scratch_parent = path_final_existing(root + "/..").unwrap().path
+        val repository = secure_temp_dir_raw(scratch_parent, "j03-replay-")
+        if repository == "":
+            fail("Could not allocate the private J03 Git import")
+            return
+        val result = j03_replay(repository, bundle, manifest)
+        expect(dir_remove_all(repository)).to_equal(true)
+        match result:
+            case Err(reason): fail(reason)
+            case Ok(()):
+                expect(file_hash_sha256(bundle).unwrap()).to_equal(bundle_pin)
+                expect(file_hash_sha256(manifest_path).unwrap()).to_equal(pin)

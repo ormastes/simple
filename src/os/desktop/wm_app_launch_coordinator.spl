@@ -1,0 +1,193 @@
+# Shared Host WM <-> SimpleOS WM Application Launch & Catalog Coordinator.
+#
+# Single desktop-layer app-launch orchestration module shared by `DesktopShell`
+# (`src/os/desktop/shell.spl`) and Host WM (`src/app/liquid_showcase/wm_real_app_launcher.spl`).
+#
+# Layering & Freestanding Discipline:
+#   - Imports ONLY `os.services.launcher.*` (which itself routes 100% of OS/VFS/kernel
+#     effects through `os.sosix.*`).
+#   - ZERO `os.kernel.*`, `os.services.vfs.*`, `os.userlib.*`, `process_ops`, or
+#     `extern fn` imports.
+#   - ZERO cross-module fixed-size array (`[T; N]`) boundaries.
+
+use os.services.launcher.launcher.{
+    launcher_init,
+    launcher_register,
+    launcher_launch,
+    launcher_note_window_opened,
+    launcher_note_window_closed,
+    launcher_terminate,
+    launcher_poll_processes,
+    launcher_get_app_count,
+    launcher_find_by_name
+}
+use os.services.launcher.launcher_registry.{
+    launcher_launch_path_with_args
+}
+use os.services.launcher.launcher_catalog_projection.{
+    launcher_replace_composition_catalog_v1,
+    launcher_composition_app_slot_v1
+}
+use os.services.launcher.launcher_app_launch_consumer.{
+    SCI_APP_LAUNCH_OK,
+    launcher_dispatch_composition_app_v1
+}
+use os.services.launcher.launcher_app_launch_wire.{
+    encode_launcher_app_launch_v1,
+    decode_launcher_app_launch_v1
+}
+
+@allow(primitive_api)  # reason: shortcut key and modifier bitmasks match launcher_registry u32 ABI
+pub struct WmSharedAppCatalogEntry:
+    sci_app_id: text
+    launcher_name: text
+    binary_path: text
+    icon_id: text
+    shortcut_key: u32
+    shortcut_mod: u32
+
+@allow(primitive_api)  # reason: catalog sync receipt carries registered app count and wire round-trip boolean
+pub struct WmSharedCatalogSyncReceipt:
+    registered_count: i64
+    sci_projection_status: text
+    wire_v1_ok: bool
+
+@allow(primitive_api)  # reason: launch receipt carries raw launcher PID and wire/SCI admission booleans
+pub struct WmSharedLaunchReceipt:
+    pid: u64
+    wire_v1_ok: bool
+    via_sci_consumer: bool
+
+pub fn wm_shared_launcher_bootstrap(entries: [WmSharedAppCatalogEntry]) -> WmSharedCatalogSyncReceipt:
+    """Initialize the shared launcher registry, update seeded apps, and project
+    additional catalog entries atomically via SCI v1."""
+    launcher_init()
+    var sci_ids: [text] = []
+    var sci_names: [text] = []
+    var sci_paths: [text] = []
+    var sci_icons: [text] = []
+    var sci_keys: [u32] = []
+    var sci_mods: [u32] = []
+    for entry in entries:
+        if launcher_find_by_name(entry.launcher_name) >= 0:
+            val _upd = launcher_register(
+                entry.launcher_name,
+                entry.binary_path,
+                entry.icon_id,
+                entry.shortcut_key,
+                entry.shortcut_mod
+            )
+        else:
+            sci_ids.push(entry.sci_app_id)
+            sci_names.push(entry.launcher_name)
+            sci_paths.push(entry.binary_path)
+            sci_icons.push(entry.icon_id)
+            sci_keys.push(entry.shortcut_key)
+            sci_mods.push(entry.shortcut_mod)
+    val proj_code = if sci_ids.len() > 0:
+        launcher_replace_composition_catalog_v1(
+            sci_ids,
+            sci_names,
+            sci_paths,
+            sci_icons,
+            sci_keys,
+            sci_mods,
+            [],
+            []
+        )
+    else:
+        "SCI_LAUNCHER_OK"
+
+    val arena = encode_launcher_app_launch_v1(
+        "/sys/apps/simple_browser",
+        "/sys/apps/simple_browser.smf",
+        "launch",
+        [],
+        []
+    )
+    val decoded = decode_launcher_app_launch_v1(arena.bytes)
+    val wire_ok = arena.ok and decoded.ok and decoded.app_id == "/sys/apps/simple_browser"
+    WmSharedCatalogSyncReceipt(
+        registered_count: launcher_get_app_count(),
+        sci_projection_status: proj_code,
+        wire_v1_ok: wire_ok
+    )
+
+@allow(primitive_api)  # reason: returns count of manifest entries synchronized into shared launcher registry
+pub fn wm_shared_sync_registered_apps(
+    names: [text],
+    binary_paths: [text],
+    icons: [text]
+) -> i64:
+    """Synchronize app-manifest tuples into the shared launcher registry."""
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < names.len() and i < binary_paths.len() and i < icons.len():
+        if launcher_register(names[i], binary_paths[i], icons[i], 0u32, 0u32):
+            count = count + 1
+        i = i + 1
+    count
+
+@allow(primitive_api)  # reason: records window open against raw u64 launcher PID
+pub fn wm_shared_note_window_opened(pid: u64):
+    """Record a materialized/open window against `pid` in the shared launcher."""
+    if pid > 0u64:
+        launcher_note_window_opened(pid)
+
+@allow(primitive_api)  # reason: open_window boolean controls immediate launcher window-count increment
+pub fn wm_shared_launch_entry(
+    sci_app_id: text,
+    launcher_name: text,
+    binary_path: text,
+    args: [text],
+    open_window: bool
+) -> WmSharedLaunchReceipt:
+    """Launch an application through the shared SCI `SimpleAppLaunchV1` consumer /
+    launcher registry (`os.services.launcher.*` -> `os.sosix.*`)."""
+    var pid_i64: i64 = -1
+    var wire_ok = false
+    var via_sci = false
+    if sci_app_id != "" and launcher_composition_app_slot_v1(sci_app_id) >= 0:
+        val dispatched = launcher_dispatch_composition_app_v1(sci_app_id, args)
+        if dispatched.ok and dispatched.status == SCI_APP_LAUNCH_OK:
+            pid_i64 = dispatched.pid
+            wire_ok = true
+            via_sci = true
+    if pid_i64 <= 0:
+        val effective_id = if sci_app_id != "": sci_app_id else: binary_path
+        val wire_req = encode_launcher_app_launch_v1(
+            effective_id,
+            binary_path,
+            "launch",
+            args,
+            []
+        )
+        val wire_view = decode_launcher_app_launch_v1(wire_req.bytes)
+        wire_ok = wire_req.ok and wire_view.ok and wire_view.app_id == effective_id
+        if args.len() > 0 or launcher_name == "":
+            pid_i64 = launcher_launch_path_with_args(binary_path, args)
+        else:
+            pid_i64 = launcher_launch(launcher_name)
+    if pid_i64 <= 0 and binary_path != "":
+        pid_i64 = launcher_launch_path_with_args(binary_path, args)
+    if pid_i64 <= 0:
+        return WmSharedLaunchReceipt(pid: 0u64, wire_v1_ok: wire_ok, via_sci_consumer: via_sci)
+    val pid = pid_i64.to_u64()
+    if open_window:
+        wm_shared_note_window_opened(pid)
+    WmSharedLaunchReceipt(pid: pid, wire_v1_ok: wire_ok, via_sci_consumer: via_sci)
+
+@allow(primitive_api)  # reason: closes/reaps window for raw u64 launcher PID with boolean lifecycle flags
+pub fn wm_shared_close_app_window(pid: u64, window_was_open: bool, terminate_process: bool):
+    """Close a window tracked by the shared launcher and optionally terminate + poll."""
+    if pid == 0u64:
+        return
+    if window_was_open:
+        launcher_note_window_closed(pid)
+    if terminate_process:
+        val _term = launcher_terminate(pid)
+        launcher_poll_processes()
+
+export WmSharedAppCatalogEntry, WmSharedCatalogSyncReceipt, WmSharedLaunchReceipt
+export wm_shared_launcher_bootstrap, wm_shared_sync_registered_apps
+export wm_shared_note_window_opened, wm_shared_launch_entry, wm_shared_close_app_window

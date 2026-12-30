@@ -1,0 +1,39 @@
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: seed JIT extend with a non-list argument must stop instead of no-op
+
+Bug: seed_jit_list_extend_non_list_silent_noop_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val FIXTURE_DIR = "test/fixtures/compiler/seed_jit_collections_p2/"
+
+fn compiler_path() -> text:
+    env_get("SIMPLE_BINARY") ?? self_exe_path() ?? env_get("SIMPLE_SPEC_COMPILER") ?? "bin/simple"
+
+fn run_case(mode: text, file: text, chosen: text) -> (text, text, i64):
+    process_run_timeout(
+        "env",
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=" + mode, "SIMPLE_JIT_STRICT_ALL=1", "SEED_COLL_CASE=" + chosen, compiler_path(), "run", FIXTURE_DIR + file],
+        60000
+    )
+
+describe "extend with a non-list argument stops in seed JIT":
+    it "rejects static xs.extend(\"ab\") before continuing":
+        val (out, err, code) = run_case("jit", "extend_non_list_static_text.spl", "")
+        expect(code != 0).to_equal(true)
+        expect(out.contains("[1, 2]")).to_equal(false)
+        expect(err).to_contain("extend")
+
+    it "traps dynamic xs.extend(\"ab\") in strict JIT and interpreter":
+        for mode in ["jit", "interpret"]:
+            val (out, err, code) = run_case(mode, "extend_non_list_dynamic.spl", "i64_text")
+            expect(code != 0).to_equal(true)
+            expect(out.contains("[1, 2]")).to_equal(false)
+            expect(out.contains("UNEXPECTED_DONE")).to_equal(false)
+            expect(err.contains("jit-fallback")).to_equal(false)
+            expect(err).to_contain("array")

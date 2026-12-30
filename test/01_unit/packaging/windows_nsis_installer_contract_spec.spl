@@ -1,0 +1,122 @@
+# @tag: unit, packaging, windows, nsis
+"""
+# Windows NSIS installer contract
+
+Verifies static NSIS invariants that cannot be caught on hosts without
+`makensis`, including header inclusion order, install/uninstall symmetry for
+`$INSTDIR\\src\\lib`, `SIMPLE_ASSET_ROOT`, `Path`, shortcuts, registry keys,
+template substitution coverage, and Windows path normalization edge cases.
+"""
+
+use std.spec.{describe, it, expect}
+use std.sffi.env.{env_cwd_raw}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.io._CliCommands.bundled_source_path.{cli_installed_asset_root_v1}
+
+fn nsis_var(name: text) -> text:
+    "$" + r"{" + name + r"}"
+
+fn idx_of(haystack: text, needle: text) -> i64:
+    haystack.index_of(needle)
+
+describe "Windows NSIS installer contract":
+    it "includes WordFunc.nsh before WordReplace and WinMessages.nsh before SendMessage constants":
+        val nsi = file_read("config/packaging/windows/simple.nsi")
+        val inc_word = idx_of(nsi, "!include \"WordFunc.nsh\"")
+        val inc_winmsg = idx_of(nsi, "!include \"WinMessages.nsh\"")
+        val call_word = idx_of(nsi, nsis_var("un.WordReplace"))
+        val use_broadcast = idx_of(nsi, nsis_var("HWND_BROADCAST"))
+        val use_winini = idx_of(nsi, nsis_var("WM_WININICHANGE"))
+
+        expect(inc_word).to_be_greater_than(-1)
+        expect(call_word).to_be_greater_than(inc_word)
+        expect(inc_winmsg).to_be_greater_than(-1)
+        expect(use_broadcast).to_be_greater_than(inc_winmsg)
+        expect(use_winini).to_be_greater_than(inc_winmsg)
+        expect(nsi).to_contain("RequestExecutionLevel admin")
+
+    it "maintains install and uninstall symmetry for directories, shortcuts, and registry keys":
+        val nsi = file_read("config/packaging/windows/simple.nsi")
+        val uninst_at = idx_of(nsi, "Section Uninstall")
+        expect(uninst_at).to_be_greater_than(0)
+        val install_part = nsi.substring(0, uninst_at)
+        val uninstall_part = nsi.substring(uninst_at, nsi.len())
+
+        # Directories and files
+        expect(install_part).to_contain("SetOutPath \"$INSTDIR\\bin\"")
+        expect(uninstall_part).to_contain("RMDir /r \"$INSTDIR\\bin\"")
+        expect(install_part).to_contain("SetOutPath \"$INSTDIR\\src\\lib\"")
+        expect(uninstall_part).to_contain("RMDir /r \"$INSTDIR\\src\\lib\"")
+        expect(uninstall_part).to_contain("RMDir \"$INSTDIR\\src\"")
+        expect(install_part).to_contain("SetOutPath \"$INSTDIR\\scripts\\check\"")
+        expect(uninstall_part).to_contain("RMDir /r \"$INSTDIR\\scripts\\check\"")
+        expect(uninstall_part).to_contain("RMDir \"$INSTDIR\\scripts\"")
+        expect(install_part).to_contain("SetOutPath \"$INSTDIR\\doc\"")
+        expect(uninstall_part).to_contain("RMDir /r \"$INSTDIR\\doc\"")
+        expect(install_part).to_contain("WriteUninstaller \"$INSTDIR\\uninst.exe\"")
+        expect(uninstall_part).to_contain("Delete \"$INSTDIR\\uninst.exe\"")
+        expect(uninstall_part).to_contain("RMDir \"$INSTDIR\"")
+
+        # Shortcuts
+        expect(install_part).to_contain("CreateDirectory \"$SMPROGRAMS\\Simple Language\"")
+        expect(install_part).to_contain("CreateShortCut \"$SMPROGRAMS\\Simple Language\\Simple REPL.lnk\"")
+        expect(install_part).to_contain("CreateShortCut \"$SMPROGRAMS\\Simple Language\\Uninstall.lnk\"")
+        expect(install_part).to_contain("CreateShortCut \"$DESKTOP\\Simple REPL.lnk\"")
+        expect(uninstall_part).to_contain("Delete \"$SMPROGRAMS\\Simple Language\\Simple REPL.lnk\"")
+        expect(uninstall_part).to_contain("Delete \"$SMPROGRAMS\\Simple Language\\Uninstall.lnk\"")
+        expect(uninstall_part).to_contain("Delete \"$DESKTOP\\Simple REPL.lnk\"")
+        expect(uninstall_part).to_contain("RMDir \"$SMPROGRAMS\\Simple Language\"")
+
+        # Registry keys
+        val dir_regkey = nsis_var("PRODUCT_DIR_REGKEY")
+        val uninst_root = nsis_var("PRODUCT_UNINST_ROOT_KEY")
+        val uninst_key = nsis_var("PRODUCT_UNINST_KEY")
+        expect(install_part).to_contain("WriteRegStr HKLM \"" + dir_regkey + "\"")
+        expect(uninstall_part).to_contain("DeleteRegKey HKLM \"" + dir_regkey + "\"")
+        expect(install_part).to_contain("WriteRegStr " + uninst_root + " \"" + uninst_key + "\"")
+        expect(uninstall_part).to_contain("DeleteRegKey " + uninst_root + " \"" + uninst_key + "\"")
+
+    it "maintains install and uninstall symmetry for SIMPLE_ASSET_ROOT, Path, and WM_WININICHANGE broadcast":
+        val nsi = file_read("config/packaging/windows/simple.nsi")
+        val uninst_at = idx_of(nsi, "Section Uninstall")
+        expect(uninst_at).to_be_greater_than(0)
+        val install_part = nsi.substring(0, uninst_at)
+        val uninstall_part = nsi.substring(uninst_at, nsi.len())
+
+        val env_key = "HKLM \"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\""
+        val un_word_replace = nsis_var("un.WordReplace")
+        val broadcast_cmd = "SendMessage " + nsis_var("HWND_BROADCAST") + " " + nsis_var("WM_WININICHANGE") + " 0 \"STR:Environment\" /TIMEOUT=5000"
+
+        expect(install_part).to_contain("WriteRegExpandStr " + env_key + " \"Path\" \"$0;$INSTDIR\\bin\"")
+        expect(uninstall_part).to_contain(un_word_replace + " \"$0\" \";$INSTDIR\\bin\" \"\" \"+\" $0")
+        expect(uninstall_part).to_contain("WriteRegExpandStr " + env_key + " \"Path\" \"$0\"")
+
+        expect(install_part).to_contain("WriteRegStr " + env_key + " \"SIMPLE_ASSET_ROOT\" \"$INSTDIR\"")
+        expect(uninstall_part).to_contain("ReadRegStr $1 " + env_key + " \"SIMPLE_ASSET_ROOT\"")
+        expect(uninstall_part).to_contain("StrCmp $1 \"$INSTDIR\" 0 +2")
+        expect(uninstall_part).to_contain("DeleteRegValue " + env_key + " \"SIMPLE_ASSET_ROOT\"")
+
+        expect(install_part).to_contain(broadcast_cmd)
+        expect(uninstall_part).to_contain(broadcast_cmd)
+
+    it "substitutes every template placeholder in both backend_nsis.spl and release.yml":
+        val backend = file_read("src/lib/nogc_sync_mut/package/installer/backend_nsis.spl")
+        val wf = file_read(".github/workflows/release.yml")
+        val keys = ["VERSION", "PACKAGE_NAME", "PUBLISHER", "HOMEPAGE", "SOURCE_DIR", "OUTPUT_DIR"]
+        for key in keys:
+            expect(backend).to_contain(nsis_var(key))
+            expect(wf).to_contain("\\" + nsis_var(key))
+
+    it "normalizes Windows executable paths for installed src\\lib resolution":
+        val root = env_cwd_raw()
+        val expected = root.replace("\\", "/")
+        val win_root = root.replace("/", "\\")
+
+        expect(cli_installed_asset_root_v1(win_root + "\\bin\\simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(win_root + "/bin\\simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(expected + "\\BIN/simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(expected + "/Bin/simple.exe")).to_equal(expected)
+        expect(cli_installed_asset_root_v1(win_root + "\\notbin\\simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1(win_root + "\\sbin\\simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1("\\bin\\simple.exe")).to_equal("")
+        expect(cli_installed_asset_root_v1("")).to_equal("")

@@ -119,9 +119,9 @@ This layer's public contract is **the guest-runnable ELF**: `Type=EXEC`, entry
   the compiler cannot diagnose it and `fread`/`fwrite`/`fclose` overwrite up to
   12 bytes past the standard-stream statics. Its bug doc still reads **OPEN**,
   but as of 2026-08-06 the fix appears applied in-tree (single definition hoisted
-  into the untracked `src/os/libc/simpleos_file_internal.h`). Guard, and the
+  into `src/os/libc/include/simpleos_file.h`, part of `stdio.h`). Guard, and the
   check to confirm before acting:
-  `grep -c 'struct __simpleos_FILE {' src/os/libc/*.c src/os/libc/*.h` must total
+  `grep -c 'struct __simpleos_FILE {' src/os/libc/*.c src/os/libc/*.h src/os/libc/include/*.h` must total
   exactly 1, in the header.
 
 ## Verification Commands

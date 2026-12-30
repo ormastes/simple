@@ -257,7 +257,8 @@ pub fn parse_vulkan_pilot_corpus_manifest_sdn(raw: text) -> VulkanPilotCorpusMan
         return _err_pilot("empty pilot corpus sdn", "")
     var schema = ""
     var entries: [VulkanPilotCorpusEntry] = []
-    var seen_markets: [text] = []
+    var seen_markets: Dict<text, bool> = {}
+    var market_count: i64 = 0
     var dev_count: i64 = 0
     var holdout_count: i64 = 0
     var in_fixtures = false
@@ -287,8 +288,9 @@ pub fn parse_vulkan_pilot_corpus_manifest_sdn(raw: text) -> VulkanPilotCorpusMan
                 holdout_count = holdout_count + 1
             else:
                 return _err_pilot("invalid cohort '{cohort}' in '{fid}'", schema)
-            if not _contains_str(seen_markets, mkt):
-                seen_markets.push(mkt)
+            if not (seen_markets.get(mkt) ?? false):
+                seen_markets[mkt] = true
+                market_count = market_count + 1
             entries.push(VulkanPilotCorpusEntry(
                 fixture_id: fid, market_id: mkt, locale: loc,
                 script_direction: dir, cohort: cohort, route_kind: rkind, sha256: digest
@@ -308,8 +310,8 @@ pub fn parse_vulkan_pilot_corpus_manifest_sdn(raw: text) -> VulkanPilotCorpusMan
 
     if schema != BROWSER_VULKAN_PILOT_CORPUS_SCHEMA:
         return _err_pilot("schema mismatch: {schema}", schema)
-    if entries.len() != 25 or seen_markets.len() != 15:
-        return _err_pilot("expected 25 fixtures across 15 markets, got {entries.len()}/{seen_markets.len()}", schema)
+    if entries.len() != 25 or market_count != 15:
+        return _err_pilot("expected 25 fixtures across 15 markets, got {entries.len()}/{market_count}", schema)
 
     VulkanPilotCorpusManifest(
         ok: true,
@@ -318,7 +320,7 @@ pub fn parse_vulkan_pilot_corpus_manifest_sdn(raw: text) -> VulkanPilotCorpusMan
         entry_count: entries.len().to_i64(),
         dev_count: dev_count,
         holdout_count: holdout_count,
-        market_count: seen_markets.len().to_i64(),
+        market_count: market_count,
         entries: entries
     )
 
@@ -384,6 +386,19 @@ pub fn evaluate_country_slot_ledger(
     c_non_eval: [i64]
 ) -> CountrySlotLedgerReport:
     """Evaluate 1,600-slot global + 15-country ledger without averaging away missing regions."""
+    if global_pass < 0 or global_fail < 0 or global_crash < 0 or global_hang < 0 or global_non_eval < 0:
+        return CountrySlotLedgerReport(
+            verdict: "FAIL_NEGATIVE_SLOT_COUNT",
+            reason: "negative global slot count",
+            total_slots: 0,
+            country_count: country_ids.len().to_i64(),
+            global_evaluable: 0,
+            global_pass_bps: 0,
+            equal_country_mean_bps: 0,
+            worst_country_id: "",
+            worst_country_pass_bps: 0,
+            min_country_evaluable: 0
+        )
     val g_eval = global_pass + global_fail + global_crash + global_hang
     val g_total = g_eval + global_non_eval
     val g_bps = if g_eval > 0: (global_pass * 10000) / g_eval else: 0
@@ -410,6 +425,19 @@ pub fn evaluate_country_slot_ledger(
     var i = 0
     while i < 15:
         val cid = country_ids[i]
+        if c_pass[i] < 0 or c_fail[i] < 0 or c_crash[i] < 0 or c_hang[i] < 0 or c_non_eval[i] < 0:
+            return CountrySlotLedgerReport(
+                verdict: "FAIL_NEGATIVE_SLOT_COUNT",
+                reason: "negative country slot count for {cid}",
+                total_slots: total_slots,
+                country_count: 15,
+                global_evaluable: g_eval,
+                global_pass_bps: g_bps,
+                equal_country_mean_bps: 0,
+                worst_country_id: cid,
+                worst_country_pass_bps: 0,
+                min_country_evaluable: 0
+            )
         val ceval = c_pass[i] + c_fail[i] + c_crash[i] + c_hang[i]
         val ctot = ceval + c_non_eval[i]
         total_slots = total_slots + ctot

@@ -55,6 +55,12 @@ extern fn rt_cuda_stream_destroy(stream: i64) -> i64
 val SPATIAL_HASH_P1: i64 = 73856093
 val SPATIAL_HASH_P2: i64 = 19349663
 val SPATIAL_HASH_TABLE: i64 = 4096
+val MAX_SPATIAL_HASH_SPAN: i64 = 16
+val MAX_GPU_BUFFER_ELEMENTS: i64 = 16777216
+val MAX_GPU_SOLVE_ITERS: i64 = 1024
+
+fn _is_finite_gpu(v: f64) -> bool:
+    v == v and v - v == 0.0
 
 struct SpatialHashEntry:
     body_idx: i64
@@ -68,13 +74,14 @@ struct SpatialHashBroadphase:
 
 impl SpatialHashBroadphase:
     static fn create(cell_size: f64) -> SpatialHashBroadphase:
+        val safe_cell = if _is_finite_gpu(cell_size) and cell_size > 0.0: cell_size else: 1.0
         var table: [i64] = []
         var i = 0
         while i < SPATIAL_HASH_TABLE:
             table.push(-1)
             i = i + 1
         SpatialHashBroadphase(
-            cell_size: cell_size,
+            cell_size: safe_cell,
             table: table,
             pool: [],
             pool_used: 0
@@ -98,30 +105,39 @@ impl SpatialHashBroadphase:
             r
 
     me insert(body_idx: i64, px: f64, py: f64, radius: f64):
-        val half = self.cell_size * 0.5
+        if (not _is_finite_gpu(px) or not _is_finite_gpu(py) or
+            not _is_finite_gpu(radius) or radius < 0.0 or
+            not _is_finite_gpu(self.cell_size) or self.cell_size <= 0.0):
+            return
         val min_x = px - radius
         val max_x = px + radius
         val min_y = py - radius
         val max_y = py + radius
-        val ix0 = (min_x / self.cell_size) - 1.0
-        val ix1 = (max_x / self.cell_size) + 1.0
-        val iy0 = (min_y / self.cell_size) - 1.0
-        val iy1 = (max_y / self.cell_size) + 1.0
+        val ix0 = ((min_x / self.cell_size) - 1.0) as i64
+        var ix1 = ((max_x / self.cell_size) + 1.0) as i64
+        val iy0 = ((min_y / self.cell_size) - 1.0) as i64
+        var iy1 = ((max_y / self.cell_size) + 1.0) as i64
+        if ix1 - ix0 > MAX_SPATIAL_HASH_SPAN:
+            ix1 = ix0 + MAX_SPATIAL_HASH_SPAN
+        if iy1 - iy0 > MAX_SPATIAL_HASH_SPAN:
+            iy1 = iy0 + MAX_SPATIAL_HASH_SPAN
         var ix = ix0
         while ix <= ix1:
             var iy = iy0
             while iy <= iy1:
-                val h = self.hash_cell(ix as i64, iy as i64)
+                val h = self.hash_cell(ix, iy)
                 val entry = SpatialHashEntry(body_idx: body_idx, next: self.table[h])
                 self.pool.push(entry)
                 self.table[h] = self.pool_used
                 self.pool_used = self.pool_used + 1
-                iy = iy + 1.0
-            ix = ix + 1.0
+                iy = iy + 1
+            ix = ix + 1
 
     # Returns flat list of (a, b) candidate pairs as interleaved [a0,b0,a1,b1,...]
     me collect_pairs(bodies: SolverBodyStore2D, radius: f64) -> [i64]:
         var pairs: [i64] = []
+        if bodies.body_count <= 0 or bodies.pos_x.len() < bodies.body_count or bodies.pos_y.len() < bodies.body_count:
+            return pairs
         # Insert all bodies
         var i = 0
         while i < bodies.body_count:
@@ -601,32 +617,48 @@ impl GpuSolver:
 
     @unsafe(reason: "raw host staging and CUDA f64 H2D transfer ABI", capabilities: [ffi, raw_ptr])
     fn _upload_f64_array(dev_ptr: i64, src: [f64], count: i64) -> bool:
-        if dev_ptr <= 0 or count <= 0:
+        if dev_ptr <= 0 or count <= 0 or count > MAX_GPU_BUFFER_ELEMENTS or src.len() < count:
             return false
         val byte_n = count * 8
         var bytes: [u8] = []
         var i: i64 = 0
         while i < count:
-            bytes = self._push_i64_le(bytes, spl_f64_to_bits(src[i]))
+            val bits = spl_f64_to_bits(src[i])
+            bytes.push((bits & 255) as u8)
+            bytes.push(((bits >> 8) & 255) as u8)
+            bytes.push(((bits >> 16) & 255) as u8)
+            bytes.push(((bits >> 24) & 255) as u8)
+            bytes.push(((bits >> 32) & 255) as u8)
+            bytes.push(((bits >> 40) & 255) as u8)
+            bytes.push(((bits >> 48) & 255) as u8)
+            bytes.push(((bits >> 56) & 255) as u8)
             i = i + 1
         rt_cuda_memcpy_htod_array(dev_ptr, bytes, byte_n) == 0
 
     @unsafe(reason: "raw host staging and CUDA i64 H2D transfer ABI", capabilities: [ffi, raw_ptr])
     fn _upload_i64_array(dev_ptr: i64, src: [i64], count: i64) -> bool:
-        if dev_ptr <= 0 or count <= 0:
+        if dev_ptr <= 0 or count <= 0 or count > MAX_GPU_BUFFER_ELEMENTS or src.len() < count:
             return false
         val byte_n = count * 8
         var bytes: [u8] = []
         var i: i64 = 0
         while i < count:
-            bytes = self._push_i64_le(bytes, src[i])
+            val bits = src[i]
+            bytes.push((bits & 255) as u8)
+            bytes.push(((bits >> 8) & 255) as u8)
+            bytes.push(((bits >> 16) & 255) as u8)
+            bytes.push(((bits >> 24) & 255) as u8)
+            bytes.push(((bits >> 32) & 255) as u8)
+            bytes.push(((bits >> 40) & 255) as u8)
+            bytes.push(((bits >> 48) & 255) as u8)
+            bytes.push(((bits >> 56) & 255) as u8)
             i = i + 1
         rt_cuda_memcpy_htod_array(dev_ptr, bytes, byte_n) == 0
 
     @unsafe(reason: "raw host staging and CUDA f64 D2H transfer ABI", capabilities: [ffi, raw_ptr])
     fn _download_f64_array(dev_ptr: i64, count: i64) -> ([f64], bool):
         var out: [f64] = []
-        if dev_ptr <= 0 or count <= 0:
+        if dev_ptr <= 0 or count <= 0 or count > MAX_GPU_BUFFER_ELEMENTS:
             return (out, false)
         val byte_n = count * 8
         val host_ptr = rt_alloc(byte_n)
@@ -662,7 +694,11 @@ impl GpuSolver:
             block_x: i64, block_y: i64, block_z: i64, args: [i64]) -> i64:
         if module <= 0:
             return -1
+        if grid_x <= 0 or grid_y <= 0 or grid_z <= 0 or block_x <= 0 or block_y <= 0 or block_z <= 0:
+            return -1
         val n = args.len()
+        if n > MAX_GPU_BUFFER_ELEMENTS:
+            return -1
         var args_ptr: i64 = 0
         var values: i64 = 0
         var pointers: i64 = 0
@@ -689,24 +725,72 @@ impl GpuSolver:
 
     # ── Device buffer helpers ───────────────────────────────────────────────
     # Ensures device array pointer holds at least `need` f64 elements.
-    # Returns the existing or newly allocated pointer.
+    # Returns the existing or newly allocated pointer, or 0 on invalid/overflow size.
     @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
     me ensure_f64_buf(current_ptr: i64, current_cap: i64, need: i64) -> i64:
-        if need <= current_cap:
-            current_ptr
-        else:
-            if current_ptr != 0:
-                rt_cuda_mem_free(current_ptr)
-            rt_cuda_mem_alloc(need * 8)
+        if need <= 0 or need > MAX_GPU_BUFFER_ELEMENTS:
+            return 0
+        if need <= current_cap and current_ptr > 0:
+            return current_ptr
+        if current_ptr > 0:
+            rt_cuda_mem_free(current_ptr)
+        rt_cuda_mem_alloc(need * 8)
 
     @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
     me ensure_i64_buf(current_ptr: i64, current_cap: i64, need: i64) -> i64:
-        if need <= current_cap:
-            current_ptr
-        else:
-            if current_ptr != 0:
-                rt_cuda_mem_free(current_ptr)
-            rt_cuda_mem_alloc(need * 8)
+        if need <= 0 or need > MAX_GPU_BUFFER_ELEMENTS:
+            return 0
+        if need <= current_cap and current_ptr > 0:
+            return current_ptr
+        if current_ptr > 0:
+            rt_cuda_mem_free(current_ptr)
+        rt_cuda_mem_alloc(need * 8)
+
+    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
+    me _free_body_buffers():
+        if self.d_vel_x       > 0: rt_cuda_mem_free(self.d_vel_x)
+        if self.d_vel_y       > 0: rt_cuda_mem_free(self.d_vel_y)
+        if self.d_ang_vel     > 0: rt_cuda_mem_free(self.d_ang_vel)
+        if self.d_pos_x       > 0: rt_cuda_mem_free(self.d_pos_x)
+        if self.d_pos_y       > 0: rt_cuda_mem_free(self.d_pos_y)
+        if self.d_inv_mass    > 0: rt_cuda_mem_free(self.d_inv_mass)
+        if self.d_inv_inertia > 0: rt_cuda_mem_free(self.d_inv_inertia)
+        self.d_vel_x = 0
+        self.d_vel_y = 0
+        self.d_ang_vel = 0
+        self.d_pos_x = 0
+        self.d_pos_y = 0
+        self.d_inv_mass = 0
+        self.d_inv_inertia = 0
+        self.body_cap = 0
+        self.buffers.body_count = 0
+
+    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
+    me _free_constraint_buffers():
+        if self.d_body_a      > 0: rt_cuda_mem_free(self.d_body_a)
+        if self.d_body_b      > 0: rt_cuda_mem_free(self.d_body_b)
+        if self.d_nx          > 0: rt_cuda_mem_free(self.d_nx)
+        if self.d_ny          > 0: rt_cuda_mem_free(self.d_ny)
+        if self.d_px          > 0: rt_cuda_mem_free(self.d_px)
+        if self.d_py          > 0: rt_cuda_mem_free(self.d_py)
+        if self.d_penetration > 0: rt_cuda_mem_free(self.d_penetration)
+        if self.d_restitution > 0: rt_cuda_mem_free(self.d_restitution)
+        if self.d_friction    > 0: rt_cuda_mem_free(self.d_friction)
+        if self.d_lambda_n    > 0: rt_cuda_mem_free(self.d_lambda_n)
+        if self.d_lambda_t    > 0: rt_cuda_mem_free(self.d_lambda_t)
+        self.d_body_a = 0
+        self.d_body_b = 0
+        self.d_nx = 0
+        self.d_ny = 0
+        self.d_px = 0
+        self.d_py = 0
+        self.d_penetration = 0
+        self.d_restitution = 0
+        self.d_friction = 0
+        self.d_lambda_n = 0
+        self.d_lambda_t = 0
+        self.constraint_cap = 0
+        self.buffers.constraint_count = 0
 
     # ── Upload bodies ───────────────────────────────────────────────────────
     @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi, raw_ptr])
@@ -714,6 +798,12 @@ impl GpuSolver:
         val n = bodies.body_count
         if n == 0:
             return true
+        if n < 0 or n > MAX_GPU_BUFFER_ELEMENTS:
+            return false
+        if (bodies.vel_x.len() < n or bodies.vel_y.len() < n or bodies.ang_vel.len() < n or
+            bodies.pos_x.len() < n or bodies.pos_y.len() < n or
+            bodies.inv_mass.len() < n or bodies.inv_inertia.len() < n):
+            return false
 
         # Grow device buffers if needed
         if n > self.body_cap:
@@ -727,6 +817,7 @@ impl GpuSolver:
             if (self.d_vel_x <= 0 or self.d_vel_y <= 0 or self.d_ang_vel <= 0 or
                 self.d_pos_x <= 0 or self.d_pos_y <= 0 or
                 self.d_inv_mass <= 0 or self.d_inv_inertia <= 0):
+                self._free_body_buffers()
                 return false
             self.body_cap = n
 
@@ -746,6 +837,22 @@ impl GpuSolver:
         val n = constraints.count
         if n == 0:
             return true
+        if n < 0 or n > MAX_GPU_BUFFER_ELEMENTS:
+            return false
+        if (constraints.body_a.len() < n or constraints.body_b.len() < n or
+            constraints.normal_x.len() < n or constraints.normal_y.len() < n or
+            constraints.point_x.len() < n or constraints.point_y.len() < n or
+            constraints.penetration.len() < n or constraints.restitution.len() < n or
+            constraints.friction.len() < n):
+            return false
+        val bcount = self.buffers.body_count
+        var ci: i64 = 0
+        while ci < n:
+            val ba = constraints.body_a[ci]
+            val bb = constraints.body_b[ci]
+            if ba < 0 or ba >= bcount or bb < 0 or bb >= bcount:
+                return false
+            ci = ci + 1
 
         if n > self.constraint_cap:
             self.d_body_a      = self.ensure_i64_buf(self.d_body_a,      self.constraint_cap, n)
@@ -764,6 +871,7 @@ impl GpuSolver:
                 self.d_px <= 0 or self.d_py <= 0 or
                 self.d_penetration <= 0 or self.d_restitution <= 0 or
                 self.d_friction <= 0 or self.d_lambda_n <= 0 or self.d_lambda_t <= 0):
+                self._free_constraint_buffers()
                 return false
             self.constraint_cap = n
 
@@ -789,13 +897,22 @@ impl GpuSolver:
     # so threads write-conflict-free impulses to the body velocity arrays.
     @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi, raw_ptr])
     me dispatch_velocity_solve(coloring: ColorAssignment) -> bool:
+        if coloring.num_colors == 0:
+            return true
+        if coloring.num_colors < 0 or coloring.batch_starts.len() < coloring.num_colors or coloring.batch_counts.len() < coloring.num_colors:
+            return false
+        if self.vel_module <= 0 or self.velocity_iterations < 0:
+            return false
+        val max_iter = if self.velocity_iterations > MAX_GPU_SOLVE_ITERS: MAX_GPU_SOLVE_ITERS else: self.velocity_iterations
         val BLOCK = 128
         var iter = 0
-        while iter < self.velocity_iterations:
+        while iter < max_iter:
             var color = 0
             while color < coloring.num_colors:
                 val batch_start = coloring.batch_starts[color]
                 val batch_count = coloring.batch_counts[color]
+                if batch_start < 0 or batch_count < 0 or batch_count > self.buffers.constraint_count or batch_start > self.buffers.constraint_count - batch_count:
+                    return false
                 if batch_count > 0:
                     val grid_x = (batch_count + BLOCK - 1) / BLOCK
                     val args: [i64] = [
@@ -825,13 +942,22 @@ impl GpuSolver:
     # Baumgarte position correction per color batch.
     @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi, raw_ptr])
     me dispatch_position_solve(coloring: ColorAssignment) -> bool:
+        if coloring.num_colors == 0:
+            return true
+        if coloring.num_colors < 0 or coloring.batch_starts.len() < coloring.num_colors or coloring.batch_counts.len() < coloring.num_colors:
+            return false
+        if self.pos_module <= 0 or self.position_iterations < 0:
+            return false
+        val max_iter = if self.position_iterations > MAX_GPU_SOLVE_ITERS: MAX_GPU_SOLVE_ITERS else: self.position_iterations
         val BLOCK = 128
         var iter = 0
-        while iter < self.position_iterations:
+        while iter < max_iter:
             var color = 0
             while color < coloring.num_colors:
                 val batch_start = coloring.batch_starts[color]
                 val batch_count = coloring.batch_counts[color]
+                if batch_start < 0 or batch_count < 0 or batch_count > self.buffers.constraint_count or batch_start > self.buffers.constraint_count - batch_count:
+                    return false
                 if batch_count > 0:
                     val grid_x = (batch_count + BLOCK - 1) / BLOCK
                     # Pack IEEE-754 f64 bit-patterns for args array
@@ -865,6 +991,11 @@ impl GpuSolver:
         val n = self.buffers.body_count
         if n == 0:
             return true
+        if n < 0 or n > MAX_GPU_BUFFER_ELEMENTS:
+            return false
+        if (bodies.body_count < n or bodies.vel_x.len() < n or bodies.vel_y.len() < n or
+            bodies.ang_vel.len() < n or bodies.pos_x.len() < n or bodies.pos_y.len() < n):
+            return false
         val (vx, ok_vx) = self._download_f64_array(self.d_vel_x, n)
         if not ok_vx: return false
         val (vy, ok_vy) = self._download_f64_array(self.d_vel_y, n)
@@ -915,25 +1046,5 @@ impl GpuSolver:
             rt_cuda_module_unload(self.pos_module)
         self.pos_module = 0
         self.pos_kernel = 0
-        # Free body device buffers
-        if self.d_vel_x      != 0: rt_cuda_mem_free(self.d_vel_x)
-        if self.d_vel_y      != 0: rt_cuda_mem_free(self.d_vel_y)
-        if self.d_ang_vel    != 0: rt_cuda_mem_free(self.d_ang_vel)
-        if self.d_pos_x      != 0: rt_cuda_mem_free(self.d_pos_x)
-        if self.d_pos_y      != 0: rt_cuda_mem_free(self.d_pos_y)
-        if self.d_inv_mass   != 0: rt_cuda_mem_free(self.d_inv_mass)
-        if self.d_inv_inertia != 0: rt_cuda_mem_free(self.d_inv_inertia)
-        # Free constraint device buffers
-        if self.d_body_a      != 0: rt_cuda_mem_free(self.d_body_a)
-        if self.d_body_b      != 0: rt_cuda_mem_free(self.d_body_b)
-        if self.d_nx          != 0: rt_cuda_mem_free(self.d_nx)
-        if self.d_ny          != 0: rt_cuda_mem_free(self.d_ny)
-        if self.d_px          != 0: rt_cuda_mem_free(self.d_px)
-        if self.d_py          != 0: rt_cuda_mem_free(self.d_py)
-        if self.d_penetration != 0: rt_cuda_mem_free(self.d_penetration)
-        if self.d_restitution != 0: rt_cuda_mem_free(self.d_restitution)
-        if self.d_friction    != 0: rt_cuda_mem_free(self.d_friction)
-        if self.d_lambda_n    != 0: rt_cuda_mem_free(self.d_lambda_n)
-        if self.d_lambda_t    != 0: rt_cuda_mem_free(self.d_lambda_t)
-        self.body_cap = 0
-        self.constraint_cap = 0
+        self._free_body_buffers()
+        self._free_constraint_buffers()

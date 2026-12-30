@@ -1,0 +1,232 @@
+# Focused hardening unit tests for Batch 74 Lane S46.
+#
+# Covers input validation, option-terminator (`--`) placement, control-char
+# rejection, path-traversal guards, and safe argv/command construction across
+# app.itf, app.editor, app.gpu_lane, app.startup, and app.compile.
+
+use app.itf.adapter_bitbucket_curl.{
+    BbCurlClient,
+    _argv_curl_get,
+    _argv_curl_post,
+    _argv_curl_delete,
+    _run_curl
+}
+use app.itf.adapter_jira_curl.{
+    JiraClient,
+    _build_curl_argv_get,
+    _build_curl_argv_post,
+    _build_curl_argv_download,
+    _jira_safe_segment,
+    jira_curl_view_issue,
+    jira_curl_get_attachment
+}
+use app.itf.adapter_outlook_curl.{
+    _build_curl_argv_token,
+    _build_curl_argv_get as _outlook_argv_get,
+    _run_curl as _outlook_run_curl
+}
+use app.itf.adapter_minio_mc.{
+    McClient,
+    mc_alias_set,
+    mc_alias_remove,
+    mc_ls,
+    mc_stat,
+    mc_get,
+    mc_put,
+    mc_share_download,
+    mc_health_ready
+}
+use app.itf.config.{ItfConfig, save_config, save_auth_token}
+use app.itf.editor.{_editor_safe_page_id}
+use app.itf.output.{open_in_browser}
+use app.editor.editor_path_text_helpers.{_editor_open_external_url_status}
+use app.gpu_lane.vulkan_jit_lane_executor.{
+    spirv_tool_present,
+    assemble_spirv_text,
+    validate_spirv_binary
+}
+use app.startup.dynsmf_autoload.{_dynsmf_build_atomic_bg_cmd}
+use app.compile.llvm_direct.{
+    _llvm_has_ctl,
+    _llvm_valid_opt_level,
+    _llvm_split_ws,
+    default_compile_opts,
+    compile_llvm_direct_opts
+}
+use app.compile.native.{
+    _native_has_ctl,
+    _native_split_ws_flags,
+    _native_mold_argv
+}
+
+describe "S46 curl adapters option terminators and control-char guards":
+    it "bitbucket argv builders place -- immediately before url":
+        val get_args = _argv_curl_get("https://api.bitbucket.org/2.0/x", "Bearer t")
+        expect(get_args[get_args.len() - 2]).to_equal("--")
+        expect(get_args[get_args.len() - 1]).to_equal("https://api.bitbucket.org/2.0/x")
+
+        val post_args = _argv_curl_post("https://api.bitbucket.org/2.0/x", "Bearer t", "{}")
+        expect(post_args[post_args.len() - 2]).to_equal("--")
+        expect(post_args[post_args.len() - 1]).to_equal("https://api.bitbucket.org/2.0/x")
+
+        val del_args = _argv_curl_delete("https://api.bitbucket.org/2.0/x", "Bearer t")
+        expect(del_args[del_args.len() - 2]).to_equal("--")
+        expect(del_args[del_args.len() - 1]).to_equal("https://api.bitbucket.org/2.0/x")
+
+    it "bitbucket _run_curl rejects leading-dash url and CRLF header":
+        val client = BbCurlClient(
+            base_url: "https://api.bitbucket.org/2.0",
+            workspace: "w",
+            repo: "r",
+            token: "t",
+            curl_path: "curl"
+        )
+        val (s1, _b1, e1) = _run_curl(client, ["--", "-o/tmp/pwn"])
+        expect(s1).to_equal(0)
+        expect(e1).to_contain("invalid url")
+
+        val (s2, _b2, e2) = _run_curl(client, ["-H", "Authorization: Bearer bad\r\nX-Inj: 1", "--", "https://example.com"])
+        expect(s2).to_equal(0)
+        expect(e2).to_contain("invalid control character")
+
+    it "jira argv builders place -- immediately before url":
+        val get_args = _build_curl_argv_get("Basic a", "https://x/rest/api/3/issue/A-1")
+        expect(get_args[get_args.len() - 2]).to_equal("--")
+        expect(get_args[get_args.len() - 1]).to_equal("https://x/rest/api/3/issue/A-1")
+
+        val post_args = _build_curl_argv_post("Basic a", "https://x/rest/api/3/search/jql", "{}")
+        expect(post_args[post_args.len() - 2]).to_equal("--")
+        expect(post_args[post_args.len() - 1]).to_equal("https://x/rest/api/3/search/jql")
+
+        val dl_args = _build_curl_argv_download("Basic a", "https://x/rest/api/3/attachment/content/1", "/tmp/a.bin")
+        expect(dl_args[dl_args.len() - 2]).to_equal("--")
+        expect(dl_args[dl_args.len() - 1]).to_equal("https://x/rest/api/3/attachment/content/1")
+
+    it "jira rejects unsafe issue keys and attachment ids":
+        expect(_jira_safe_segment("PROJ-123")).to_equal(true)
+        expect(_jira_safe_segment("../admin")).to_equal(false)
+        expect(_jira_safe_segment("A-1/../../x")).to_equal(false)
+        expect(_jira_safe_segment("A-1?expand=all")).to_equal(false)
+        expect(_jira_safe_segment("-flag")).to_equal(false)
+        expect(_jira_safe_segment("A-1\nB")).to_equal(false)
+
+        val client = JiraClient(base_url: "https://x", email: "a@b", api_token: "tok", curl_path: "curl")
+        val (ok1, _iss, msg1) = jira_curl_view_issue(client, "../secret")
+        expect(ok1).to_equal(false)
+        expect(msg1).to_contain("invalid issue key")
+
+        val (ok2, msg2) = jira_curl_get_attachment(client, "../secret", "/tmp/x")
+        expect(ok2).to_equal(false)
+        expect(msg2).to_contain("invalid attachment id")
+
+    it "outlook argv builders place -- before url and reject bad inputs":
+        val tok_args = _build_curl_argv_token("https://login/token", "a=b")
+        expect(tok_args[tok_args.len() - 2]).to_equal("--")
+        expect(tok_args[tok_args.len() - 1]).to_equal("https://login/token")
+
+        val get_args = _outlook_argv_get("tok", "https://graph/x")
+        expect(get_args[get_args.len() - 2]).to_equal("--")
+        expect(get_args[get_args.len() - 1]).to_equal("https://graph/x")
+
+        val (s, _b, err) = _outlook_run_curl("curl", ["--", "-K/tmp/cfg"])
+        expect(s).to_equal(0)
+        expect(err).to_contain("invalid url")
+
+    it "minio mc adapter rejects leading-dash and control-char inputs":
+        val bad_client = McClient(alias_name: "-bad", mc_path: "mc")
+        val (ok_ls, _e_ls, _r_ls) = mc_ls(bad_client, "bucket/", false)
+        expect(ok_ls).to_equal(false)
+
+        val (ok_st, _e_st, _r_st) = mc_stat(bad_client, "bucket/k")
+        expect(ok_st).to_equal(false)
+
+        val (ok_sh, _u_sh, _r_sh) = mc_share_download(bad_client, "bucket/k", 60)
+        expect(ok_sh).to_equal(false)
+
+        val client = McClient.default("myaistor")
+        val (ok_as, _r_as) = mc_alias_set(client, "-alias", "https://x", "ak", "sk")
+        expect(ok_as).to_equal(false)
+
+        val (ok_ar, _r_ar) = mc_alias_remove(client, "alias\nrm")
+        expect(ok_ar).to_equal(false)
+
+        val (ok_get, _r_get) = mc_get(client, "b/k", "-o/tmp/x")
+        expect(ok_get).to_equal(false)
+
+        val (ok_put, _r_put) = mc_put(client, "-x", "b/k")
+        expect(ok_put).to_equal(false)
+
+        expect(mc_health_ready("-o/dev/null")).to_equal(false)
+        expect(mc_health_ready("https://x\nfoo")).to_equal(false)
+
+describe "S46 itf config, page_id, and external URL guards":
+    it "rejects unsafe page_id values for temp file creation":
+        expect(_editor_safe_page_id("123456")).to_equal(true)
+        expect(_editor_safe_page_id("../../etc/passwd")).to_equal(false)
+        expect(_editor_safe_page_id("a/b")).to_equal(false)
+        expect(_editor_safe_page_id("a\\b")).to_equal(false)
+        expect(_editor_safe_page_id("-foo")).to_equal(false)
+        expect(_editor_safe_page_id("123\n456")).to_equal(false)
+
+    it "rejects SDN injection characters in save_auth_token and save_config":
+        expect(save_auth_token("confluence", "tok\nother:\n    token: \"x\"")).to_equal(false)
+        expect(save_auth_token("confluence", "tok\"quote")).to_equal(false)
+        expect(save_auth_token("bad provider", "tok")).to_equal(false)
+
+        val cfg = ItfConfig(
+            confluence_url: "https://x\ninjected: true",
+            confluence_user: "",
+            confluence_default_space: "",
+            jira_url: "",
+            jira_acli_path: "acli",
+            default_output: "text",
+            color_mode: "auto",
+            editor_override: "",
+            pager_override: ""
+        )
+        expect(save_config(cfg)).to_equal(false)
+
+    it "rejects leading-dash and control-char URLs in browser openers":
+        expect(_editor_open_external_url_status("")).to_contain("invalid url")
+        expect(_editor_open_external_url_status("-e")).to_contain("invalid url")
+        expect(_editor_open_external_url_status("https://x\nfoo")).to_contain("invalid url")
+        expect(open_in_browser("")).to_equal(1)
+        expect(open_in_browser("-e")).to_equal(1)
+        expect(open_in_browser("https://x\r\nfoo")).to_equal(1)
+
+describe "S46 gpu_lane, startup, and compile hardening guards":
+    it "vulkan_jit rejects shell metachar tool names, traversal work_ids, and bad val paths":
+        expect(spirv_tool_present("spirv-as;id")).to_equal(false)
+        expect(spirv_tool_present("-v")).to_equal(false)
+        expect(spirv_tool_present("/bin/sh")).to_equal(false)
+        expect(spirv_tool_present("spirv-as\nid")).to_equal(false)
+
+        val bad_asm = assemble_spirv_text("; noop", "../../escape")
+        expect(bad_asm.is_ok()).to_equal(false)
+        expect(bad_asm.unwrap_err()).to_equal("vulkan-jit-invalid-work-id")
+
+        expect(validate_spirv_binary("-h")).to_equal("vulkan-jit-spirv-val-invalid-path")
+        expect(validate_spirv_binary("a\nb.spv")).to_equal("vulkan-jit-spirv-val-invalid-path")
+
+    it "dynsmf_autoload rejects control characters in background compile inputs":
+        val bad = _dynsmf_build_atomic_bg_cmd("precompiled_smf", "src/a\nb.spl", "build/a.smf", "v1", 1, 2, "build/a.lock")
+        expect(bad).to_equal("")
+        val good = _dynsmf_build_atomic_bg_cmd("precompiled_smf", "src/a.spl", "build/a.smf", "v1", 1, 2, "build/a.lock")
+        expect(good).to_contain("mv -f")
+
+    it "llvm_direct and native validate opt levels, control chars, and flag splitting":
+        expect(_llvm_has_ctl("ok/path")).to_equal(false)
+        expect(_llvm_has_ctl("bad\npath")).to_equal(true)
+        expect(_llvm_valid_opt_level("-O2")).to_equal(true)
+        expect(_llvm_valid_opt_level("-O2;id")).to_equal(false)
+        expect(_llvm_split_ws("-O2  -fPIC")).to_equal(["-O2", "-fPIC"])
+
+        var opts = default_compile_opts()
+        opts.opt_level = "-O2;id"
+        expect(compile_llvm_direct_opts("a.spl", "b", opts)).to_equal(1)
+
+        expect(_native_has_ctl("ok")).to_equal(false)
+        expect(_native_has_ctl("bad\r")).to_equal(true)
+        expect(_native_split_ws_flags("-O3  -Wall")).to_equal(["-O3", "-Wall"])
+        expect(_native_mold_argv("")).to_equal([])
+        expect(_native_mold_argv("/usr/bin/mold")).to_equal(["-fuse-ld=mold", "-B", "/usr/bin/"])

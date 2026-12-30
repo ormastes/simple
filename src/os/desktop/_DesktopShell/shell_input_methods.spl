@@ -1,5 +1,7 @@
 # DesktopShell extension owner extracted from shell.spl.
 use os.desktop.shell.*
+use os.services.launcher.launcher_registry.{launcher_open_path, launcher_builtin_tool_after, launcher_start_refusal}
+use common.ui.window_scene_draw_ir.{WM_BROWSER_TOOLBAR_HEIGHT, shared_wm_browser_toolbar_control_at}
 
 val _WM_TRACE: bool = false
 
@@ -150,6 +152,11 @@ impl DesktopShell:
             self._snapshot_tracked_surfaces()
 
     me handle_wm_pointer_event_loop_step(x: i32, y: i32, button: text, kind: text) -> text:
+        # shared_wm_dispatch_pointer answers "ignored" to all but a press. Asking it takes
+        # the scene and the taskbar, which stay in the heap, and moves come by the hundred.
+        if kind != "down":
+            self.last_wm_loop_marker = "[simpleos-wm] loop-step command=ignored target= app= window= handled=false"
+            return self.last_wm_loop_marker
         val scene = self.runtime_scene_snapshot()
         # Attribution receipt: a correctly decoded press (button_code=1
         # kind_code=1) at a position genuinely inside the restored window still
@@ -167,7 +174,7 @@ impl DesktopShell:
         val dbg_scene_w = scene.width
         val dbg_scene_h = scene.height
         val dbg_live_surfaces = self.compositor.surfaces.len()
-        if _WM_TRACE: serial_println("[wm-pointer-dispatch] x={x} y={y} button='{button}' kind='{kind}' scene_windows={dbg_scene_windows} scene={dbg_scene_w}x{dbg_scene_h} live_surfaces={dbg_live_surfaces}")
+        if _WM_TRACE: wm_shell_serial_println("[wm-pointer-dispatch] x={x} y={y} button='{button}' kind='{kind}' scene_windows={dbg_scene_windows} scene={dbg_scene_w}x{dbg_scene_h} live_surfaces={dbg_live_surfaces}")
         if dbg_scene_windows > 0:
             val dbg_w0 = scene.windows[0]
             val dbg_w0_x = dbg_w0.x
@@ -176,7 +183,7 @@ impl DesktopShell:
             val dbg_w0_h = dbg_w0.height
             val dbg_w0_id = dbg_w0.window_id
             val dbg_w0_min = if dbg_w0.minimized: 1 else: 0
-            if _WM_TRACE: serial_println("[wm-pointer-dispatch] w0 id='{dbg_w0_id}' rect={dbg_w0_x},{dbg_w0_y} {dbg_w0_w}x{dbg_w0_h} minimized={dbg_w0_min}")
+            if _WM_TRACE: wm_shell_serial_println("[wm-pointer-dispatch] w0 id='{dbg_w0_id}' rect={dbg_w0_x},{dbg_w0_y} {dbg_w0_w}x{dbg_w0_h} minimized={dbg_w0_min}")
         val taskbar = self.runtime_taskbar_model()
         val command = simpleos_wm_pointer_runtime_command(scene, taskbar, x, y, button, kind, 1000, self.clock_text, 2)
         self.wm_runtime_state = simpleos_wm_apply_pointer(self.wm_runtime_state, scene, taskbar, x, y, button, kind, 1000, self.clock_text, 2)
@@ -187,22 +194,30 @@ impl DesktopShell:
         self.last_wm_loop_marker = "[simpleos-wm] loop-step command={command.kind} target={command.target_id} app={command.app_id} window={command.window_id} handled={handled_text}"
         self.last_wm_loop_marker
 
-    me ensure_baremetal_system_window():
+    me ensure_baremetal_system_window(disk_notice: text):
         """On an app-less baremetal boot (every spawn failed: no app binaries
         on the boot medium) the compositor has ZERO surfaces, so F11 has no
         window to maximize and the fullscreen evidence chain can never
         correlate (f11-surfaces total=0, 2026-07-18). Create one genuine
         system window — real compositor surface, real chrome, really
         maximized/restored by the same WM paths apps use. Placed clear of the
-        pinned taskbar-clock oracle region (bottom-right 56x48)."""
+        pinned taskbar-clock oracle region (bottom-right 56x48). A non-empty
+        `disk_notice` is the console's one line instead of its greeting."""
         if self.compositor.surfaces.len() > 0:
             return
         # Copy-commit idiom: stage3 materializes `self.compositor.method()`
         # receivers as discardable copies (see the PS/2 poll comment above).
         var boot_compositor = self.compositor
         val sys_id = boot_compositor.create_window("System Console", 480, 320, 1600, 900)
+        if sys_id > 0:
+            boot_compositor.set_window_identity(sys_id, 0, APP_ID_SHELL)
+            if disk_notice != "":
+                var term = self.terminal_tool
+                term.show_notice(disk_notice)
+                self.terminal_tool = term
+            boot_compositor.update_window_content(sys_id.to_u64(), self.terminal_tool.render_html())
         self.compositor = boot_compositor
-        serial_println("[desktop-gui] system-window-created id={sys_id}")
+        wm_shell_serial_println("[desktop-gui] system-window-created id={sys_id}")
 
     me handle_pending_wm_pointer_step():
         # Read the pending step by DIRECT FIELD ACCESS off a local copy, never
@@ -259,7 +274,12 @@ impl DesktopShell:
         if not allow_client_pointer:
             return
         var routed_compositor = self.compositor
-        val gui_handled = routed_compositor.dispatch_gui_pointer_event(
+        # What a program shows is a widget tree here, but the click is the program's:
+        # the desktop answers it only for its own windows, or to end its own drag.
+        val for_program = (target_window_id > 0 and
+            routed_compositor.window_owner_port(target_window_id.to_u64()) > 0 and
+            routed_compositor.gui_pointer_capture_window_id == 0)
+        val gui_handled = not for_program and routed_compositor.dispatch_gui_pointer_event(
             target_window_id, x, y, button, kind
         )
         var gui_action = if gui_handled:
@@ -278,7 +298,9 @@ impl DesktopShell:
                 val prev_wid = self.last_focused_window_id
                 val prev_port = self._resolve_owner_port(prev_wid)
                 self._notify_focus_transition(prev_wid, prev_port, window_id.value)
-            if self.wm.initialized:
+            # ponytail: no moves. Each would cost the program a turn, and a turn costs
+            # heap that nothing frees; send them when it does.
+            if self.wm.initialized and kind != "move":
                 val event = pointer_to_wm_mouse_event(
                     window_id,
                     kind,
@@ -332,10 +354,12 @@ impl DesktopShell:
             if launched and self.launcher_visible:
                 self.close_launcher()
 
+        # A key pressed with Super is a Meta shortcut and nothing else.
+        val by_super = self.compositor.pending_shortcut_meta
         val shortcut_key = self.compositor.consume_pending_shortcut()
         if shortcut_key != "":
             val key_lower = shortcut_key.lower()
-            if not self._dispatch_shortcut_match("Ctrl+Alt", key_lower, baremetal):
+            if by_super or not self._dispatch_shortcut_match("Ctrl+Alt", key_lower, baremetal):
                 self._dispatch_shortcut_match("Meta", key_lower, baremetal)
 
     me select_next_process():
@@ -364,7 +388,7 @@ impl DesktopShell:
         val row = selected
         val window_ids = self.wm.window_ids_for_process(row.pid)
         if window_ids.len() == 0:
-            log_info("[desktop] " + "[shell] focus_selected_process: pid {row.pid} has no owned windows")
+            wm_shell_log_info("[desktop] " + "[shell] focus_selected_process: pid {row.pid} has no owned windows")
             return
         val _ok = self._focus_or_restore_window(window_ids[0])
 
@@ -374,7 +398,7 @@ impl DesktopShell:
             return
         val row = selected
         if launcher_terminate(row.pid):
-            log_info("[desktop] " + "[shell] terminate_selected_process: pid {row.pid}")
+            wm_shell_log_info("[desktop] " + "[shell] terminate_selected_process: pid {row.pid}")
 
     me relaunch_selected_process(baremetal: bool):
         val selected = _selected_process_row(self.selected_process_idx)
@@ -405,30 +429,42 @@ impl DesktopShell:
         """
         if self.task_reaper_enabled:
             launcher_poll_processes()
-        val rows = _process_rows()
-        for row in rows:
-            val compositor_windows = self.compositor.windows_for_process(row.pid)
-            val owned_windows = self.wm.window_ids_for_process(row.pid)
-            for window_id in owned_windows:
-                if not _contains_u64(compositor_windows, window_id):
-                    self.wm.remove_owner(window_id)
+        # Straight from the launcher: rows would stay in the heap, and this runs on
+        # every input pass, so on every pointer move.
+        var idx: u64 = 0
+        while idx < launcher_get_process_count().to_u64():
+            val pid = launcher_get_process_pid(idx)
+            if pid > 0 and launcher_get_process_name(idx) != "":
+                self._reconcile_process_windows(idx, pid)
+            idx = idx + 1
 
-            if _process_is_live(row.state):
-                val actual_window_count = compositor_windows.len().to_u64()
-                var tracked_window_count = row.windows
-                while tracked_window_count > actual_window_count:
-                    launcher_note_window_closed(row.pid)
-                    tracked_window_count = tracked_window_count - 1
-                while tracked_window_count < actual_window_count:
-                    launcher_note_window_opened(row.pid)
-                    tracked_window_count = tracked_window_count + 1
-                continue
-            val reaped_count = compositor_windows.len().to_u64()
-            for window_id in compositor_windows:
-                self.compositor.destroy_window(window_id)
+    me _reconcile_process_windows(idx: u64, pid: u64):
+        val state = launcher_get_process_state(idx)
+        val launcher_windows = launcher_get_process_window_count(idx)
+        val compositor_windows = self.compositor.windows_for_process(pid)
+        val owned_windows = self.wm.window_ids_for_process(pid)
+        for window_id in owned_windows:
+            if not _contains_u64(compositor_windows, window_id):
                 self.wm.remove_owner(window_id)
-            if reaped_count > 0 or row.windows > 0:
-                log_info("[desktop] " + "[shell] reaped pid={row.pid} app_id={row.app_id} state={row.state} windows={reaped_count}")
+
+        if _process_is_live(state):
+            val actual_window_count = compositor_windows.len().to_u64()
+            var tracked_window_count = launcher_windows
+            while tracked_window_count > actual_window_count:
+                launcher_note_window_closed(pid)
+                tracked_window_count = tracked_window_count - 1
+            while tracked_window_count < actual_window_count:
+                launcher_note_window_opened(pid)
+                tracked_window_count = tracked_window_count + 1
+            return
+        val reaped_count = compositor_windows.len().to_u64()
+        for window_id in compositor_windows:
+            self.compositor.destroy_window(window_id)
+            self._evict_content_frame(window_id.to_i64())
+            self.wm.remove_owner(window_id)
+        if reaped_count > 0 or launcher_windows > 0:
+            val app_id = launcher_get_process_app_id_for_pid(pid)
+            wm_shell_log_info("[desktop] " + "[shell] reaped pid={pid} app_id={app_id} state={state} windows={reaped_count}")
 
     me _refresh_tool_surface(window_id: u64, app_id: text):
         """Sync live primitive-tool state back to the owning compositor surface."""
@@ -463,12 +499,13 @@ impl DesktopShell:
                 next_compositor.update_window_content(window_id, self.editor_tool.render_html())
         elif app_id == "finder" or app_id == "file_manager" or app_id == APP_ID_FILE_MANAGER:
             if kind == WM_CONTENT_KIND_GUI_SESSION:
-                var fm = self.file_manager_tool
-                val session = fm.build_ui()
-                self.file_manager_tool = fm
+                if explorer_window_log_enabled():
+                    val shows = self.explorer_tool.window_line()
+                    wm_shell_log_info("[desktop] [shell] {shows}")
+                val session = self.explorer_tool.window_ui()
                 next_compositor.update_window_tree(window_id, session.current_tree())
             else:
-                next_compositor.update_window_content(window_id, self.file_manager_tool.render_html())
+                next_compositor.update_window_content(window_id, self.explorer_tool.render_html())
         elif app_id == "system_monitor" or app_id == APP_ID_SYSTEM_MONITOR:
             if kind == WM_CONTENT_KIND_GUI_SESSION:
                 var sm = self.system_monitor_tool
@@ -485,6 +522,8 @@ impl DesktopShell:
                 next_compositor.update_window_tree(window_id, session.current_tree())
             else:
                 next_compositor.update_window_content(window_id, self.settings_tool.render_html())
+        elif app_id == "browser" or app_id == APP_ID_SIMPLE_BROWSER:
+            next_compositor.update_window_content(window_id, self.browser_tool.render_html())
         self.compositor = next_compositor
 
     me open_builtin_primitive_tool(name: text) -> bool:
@@ -518,7 +557,8 @@ impl DesktopShell:
             x = 60
             y = 60
             w = 420
-            h = 260
+            # The frame takes 8 px and the 28 px title bar; the last row must be in sight.
+            h = self.terminal_tool.content_height() + 36
             html = self.terminal_tool.render_html()
         elif name == "Editor" or name == APP_ID_EDITOR or name == "editor":
             title = "Editor"
@@ -534,8 +574,15 @@ impl DesktopShell:
             x = 320
             y = 150
             w = 400
-            h = 260
-            html = self.file_manager_tool.render_html()
+            # 284 px of content (window_form.spl) below the title bar of this screen
+            h = 292 + wm_window_title_band(self.compositor.screen_width)
+            # Opening the window reads the folder again: it may have been asked for
+            # before a disk was mounted. pump_explorer() fills it in.
+            var explorer = self.explorer_tool
+            explorer.refresh_columns()
+            self.explorer_tool = explorer
+            html = self.explorer_tool.render_html()
+            wm_shell_log_info("[desktop] [shell] file window opened")
         elif name == "System Monitor" or name == APP_ID_SYSTEM_MONITOR or name == "system_monitor":
             title = "System Monitor"
             app_id = APP_ID_SYSTEM_MONITOR
@@ -552,6 +599,15 @@ impl DesktopShell:
             w = 400
             h = 260
             html = self.settings_tool.render_html()
+        elif name == "Simple Browser" or name == APP_ID_SIMPLE_BROWSER or name == "browser":
+            title = "Simple Browser"
+            app_id = APP_ID_SIMPLE_BROWSER
+            x = 120
+            y = 90
+            w = 760
+            h = 500
+            html = self.browser_tool.render_html()
+            wm_shell_serial_println("[simple-browser] open url={self.browser_tool.url} status={self.browser_tool.status_text}")
         else:
             return false
 
@@ -565,11 +621,35 @@ impl DesktopShell:
         )
         if wid <= 0:
             return false
+        if app_id == APP_ID_FILE_MANAGER:
+            # Widgets, so that a press reaches an entry or a tool. Only this tool:
+            # the build_ui of the others differ in type and are not sized for pixels.
+            if explorer_window_log_enabled():
+                val shows = self.explorer_tool.window_line()
+                wm_shell_log_info("[desktop] [shell] {shows}")
+            next_compositor.update_window_tree(wid.to_u64(), self.explorer_tool.window_ui().current_tree())
         next_compositor.focus_window(wid.to_i32())
         self.compositor = next_compositor
         val _d = self._admit_wm_window_damage(wid.to_u64(), 0u64, "open-primitive-tool")
         self._snapshot_tracked_surfaces()
         true
+
+    me open_file_in_tool(tool: text, path: text) -> text:
+        """Show a file in the built-in tool the launcher named. "" when it is
+        shown, else what to tell the user."""
+        if tool != "Editor":
+            return "Nothing opens {path}"
+        var ed = self.editor_tool
+        val why = ed.open_file(wm_shell_vfs_manager(), path)
+        self.editor_tool = ed
+        if why != "":
+            return why
+        val before = self.compositor.windows_for_app(APP_ID_EDITOR)
+        if not self.open_builtin_primitive_tool(tool):
+            return "No window for {path}"
+        if before.len() > 0:
+            self._refresh_tool_surface(before[0], APP_ID_EDITOR)
+        ""
 
     me handle_gui_content_action(window_id: i32, action: text) -> bool:
         """Consume an in-window GUI button action and dispatch to the owning tool."""
@@ -602,11 +682,25 @@ impl DesktopShell:
             return handled
         if (action == "navigate_back" or action == "navigate_forward" or
             action == "navigate_up" or action == "refresh" or
-            action.starts_with("goto_") or action.starts_with("open:")):
-            var fm = self.file_manager_tool
-            val handled = fm.handle_action(action)
-            self.file_manager_tool = fm
-            if handled and window_id > 0:
+            action.starts_with("goto_") or action.starts_with("open:") or
+            self.explorer_tool.is_window_action(action)):
+            var explorer = self.explorer_tool
+            explorer.handle_action(action)
+            # A file the user opened goes to the launcher, which decides what
+            # may start; the Explorer starts nothing itself.
+            val asked = explorer.take_open_request()
+            if asked != "":
+                val pid = launcher_open_path(asked, "/")
+                var refused = launcher_start_refusal(asked, pid)
+                if pid <= 0 and refused == "":
+                    refused = self.open_file_in_tool(launcher_builtin_tool_after(asked, pid), asked)
+                if refused == "":
+                    explorer.open_answer(asked, true)
+                else:
+                    explorer.open_refused(refused)
+            self.explorer_tool = explorer
+            val handled = true
+            if window_id > 0:
                 self._refresh_tool_surface(window_id.to_u64(), APP_ID_FILE_MANAGER)
             return handled
         if action.starts_with("sysmon."):
@@ -623,6 +717,17 @@ impl DesktopShell:
             if handled and window_id > 0:
                 self._refresh_tool_surface(window_id.to_u64(), APP_ID_SETTINGS)
             return handled
+        if action.starts_with("browser."):
+            var br = self.browser_tool
+            val handled = br.handle_action(action)
+            if br.last_fetch_receipt != "":
+                wm_shell_serial_println(br.last_fetch_receipt)
+                br.last_fetch_receipt = ""
+            self.browser_tool = br
+            if handled and window_id > 0:
+                wm_shell_serial_println("[simple-browser] action={action} url={br.url} input={br.url_input} focused={br.url_focused} history={br.history_index + 1}/{br.history.len()}")
+                self._refresh_tool_surface(window_id.to_u64(), APP_ID_SIMPLE_BROWSER)
+            return handled
         false
 
     me handle_focused_tool_key(ch: text) -> bool:
@@ -635,6 +740,8 @@ impl DesktopShell:
         val surface = self.compositor.surfaces[focused_idx]
         if not surface.visible:
             return false
+        if wm_key_log_enabled():
+            wm_shell_serial_println("[wm-key-received] window={surface.id} text={ch}")
         val app_id = surface.app_id
         if app_id == "terminal" or app_id == APP_ID_SHELL:
             var term = self.terminal_tool
@@ -657,6 +764,17 @@ impl DesktopShell:
             if handled:
                 self._refresh_tool_surface(surface.id.to_u64(), app_id)
             return handled
+        if app_id == "browser" or app_id == APP_ID_SIMPLE_BROWSER:
+            var br = self.browser_tool
+            val handled = br.handle_key(ch)
+            if br.last_fetch_receipt != "":
+                wm_shell_serial_println(br.last_fetch_receipt)
+                br.last_fetch_receipt = ""
+            self.browser_tool = br
+            if handled:
+                wm_shell_serial_println("[simple-browser] key url={br.url} input={br.url_input} focused={br.url_focused} status={br.status_text}")
+                self._refresh_tool_surface(surface.id.to_u64(), app_id)
+            return handled
         false
 
     fn _web_tool_pointer_action(window_id: u64, local_x: i32, local_y: i32) -> text:
@@ -667,10 +785,11 @@ impl DesktopShell:
         val surface = self.compositor.surfaces[idx]
         if surface.content_kind != WM_CONTENT_KIND_WEB_DOCUMENT:
             return ""
-        val client_x = local_x - 4
-        val client_y = local_y - 28
-        val client_w = surface.width - 8
-        val client_h = surface.height - 32
+        val insets = shared_wm_content_insets(28)
+        val client_x = local_x - insets.left
+        val client_y = local_y - insets.top
+        val client_w = surface.width - insets.left - insets.right
+        val client_h = surface.height - insets.top - insets.bottom
         if client_x < 0 or client_y < 0 or client_x >= client_w or client_y >= client_h:
             return ""
         val app_id = surface.app_id
@@ -729,4 +848,11 @@ impl DesktopShell:
                     return "navigate_up"
                 return "refresh"
             return ""
+        if app_id == APP_ID_SIMPLE_BROWSER or app_id == "browser":
+            if client_y < WM_BROWSER_TOOLBAR_HEIGHT:
+                val ctrl = shared_wm_browser_toolbar_control_at(client_x, client_y, client_w)
+                if ctrl != "":
+                    return "browser." + ctrl
+                return ""
+            return self.browser_tool.link_action_at(client_x, client_y, client_w)
         ""

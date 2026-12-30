@@ -1,0 +1,151 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native `r.ok ?? []` and `r.ok ?? {}` on `Result<[T], E>` and `Result<Dict<K, V>, E>`
+
+Verification and prevention spec for:
+`native_result_ok_list_coalesce_refused_2026-12-24`
+
+Verifies MIR lowering and LLVM IR generation for:
+1. `r.ok ?? []` and `r.ok ?? ["q", "r"]` on `Result<[i64], text>` and `Result<[text], text>`
+2. `r.ok ?? {}` and `r.ok ?? {"a": 6}` on `Result<Dict<text, i64>, text>`
+3. Nested lists `Result<[[i64]], text>` and struct-element lists `Result<[S], text>`
+   (preserving exact field index `1` on `(r.ok ?? [S(pad: 0, n: 1)])[0].n`)
+4. Packed `[u64]` fallback on `Result<[u64], text>` (`r.ok ?? [18446744073709551615]`)
+5. Error projection `r.err ?? []` on `Result<i64, [text]>`
+6. Full reproducer fixture `test/fixtures/repro/rel100_c21f/native_result_coalesce.spl`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+struct ResultCoalesceAudit:
+    parse_error: text
+    hir_errors: i64
+    mir_errors: [text]
+    llvm_errors: i64
+    callees: [text]
+    get_fields: [i64]
+    llvm_ir: text
+
+fn count_call(callees: [text], name: text) -> i64:
+    var n = 0
+    for c in callees:
+        if c == name:
+            n = n + 1
+    n
+
+fn audit_result_coalesce(src: text, mod_name: text, target_fn: text) -> ResultCoalesceAudit:
+    val file = "testdata/" + mod_name + ".spl"
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return ResultCoalesceAudit(
+            parse_error: parser_get_errors().join("; "),
+            hir_errors: 0,
+            mir_errors: [],
+            llvm_errors: 0,
+            callees: [],
+            get_fields: [],
+            llvm_ir: ""
+        )
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = mir_lowering.lower_module(hir)
+    var mir_errs: [text] = []
+    for e in mir_lowering.errors:
+        mir_errs = mir_errs.push(e.message)
+    var callees: [text] = []
+    var get_fields: [i64] = []
+    for func in mir.functions.values():
+        if func.name == target_fn or func.name.ends_with("." + target_fn):
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    callees = callees.push(cname)
+                                case _: ()
+                        case MirInstKind.GetField(_, _, idx):
+                            get_fields = get_fields.push(idx)
+                        case _: ()
+    var llvm = MirToLlvm.create(mod_name, CodegenTarget.X86_64, None)
+    val ir = llvm.translate_module(mir)
+    ResultCoalesceAudit(
+        parse_error: "",
+        hir_errors: hir_lowering.errors.len(),
+        mir_errors: mir_errs,
+        llvm_errors: llvm.codegen_errors.len(),
+        callees: callees,
+        get_fields: get_fields,
+        llvm_ir: ir
+    )
+
+describe "native r.ok ?? [] and r.ok ?? {} on Result collection payloads":
+    it "lowers r.ok ?? [] and r.ok ?? default on Result<[i64], text> and Result<[text], text>":
+        val src = "fn lst(k: i64) -> Result<[i64], text>:\n    if k > 0: Ok([k, 2]) else: Err(\"bad\")\nfn ltx(k: i64) -> Result<[text], text>:\n    if k > 0: Ok([\"p\"]) else: Err(\"bad\")\nfn f() -> i64:\n    val a = lst(1).ok ?? []\n    val b = ltx(0).ok ?? [\"q\", \"r\"]\n    a.len() + b.len()\n"
+        val a = audit_result_coalesce(src, "res_ok_list_coalesce", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(count_call(a.callees, "rt_enum_discriminant")).to_equal(2)
+        expect(count_call(a.callees, "rt_enum_payload")).to_equal(2)
+        expect(a.llvm_ir).to_contain("@rt_enum_discriminant")
+
+    it "lowers r.ok ?? {} and r.ok ?? default on Result<Dict<text, i64>, text>":
+        val src = "fn dic(k: i64) -> Result<Dict<text, i64>, text>:\n    if k > 0: Ok({\"a\": k}) else: Err(\"bad\")\nfn f() -> i64:\n    val d1 = dic(1).ok ?? {}\n    val d2 = dic(0).ok ?? {\"a\": 6}\n    d1.len() + d2[\"a\"]\n"
+        val a = audit_result_coalesce(src, "res_ok_dict_coalesce", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(count_call(a.callees, "rt_enum_discriminant")).to_equal(2)
+        expect(count_call(a.callees, "rt_dict_new")).to_equal(2)
+
+    it "lowers nested lists, struct lists, and r.err ?? [] with preserved element types":
+        val src = "struct S:\n    pad: i64\n    n: i64\nfn nested(k: i64) -> Result<[[i64]], text>:\n    if k > 0: Ok([[k, 2]]) else: Err(\"bad\")\nfn structs(k: i64) -> Result<[S], text>:\n    if k > 0: Ok([S(pad: 9, n: k)]) else: Err(\"bad\")\nfn rerr(k: i64) -> Result<i64, [text]>:\n    if k > 0: Ok(k) else: Err([\"bad\"])\nfn f() -> i64:\n    val n = nested(1).ok ?? []\n    val s = structs(1).ok ?? [S(pad: 0, n: 1)]\n    val e = rerr(0).err ?? []\n    n.len() + s[0].n + e.len()\n"
+        val a = audit_result_coalesce(src, "res_ok_nested_struct_err_list", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(a.get_fields).to_equal([1])
+
+    it "packs [u64] fallback in r.ok ?? [18446744073709551615] on Result<[u64], text>":
+        val src = "fn lu64(k: i64) -> Result<[u64], text>:\n    if k > 0: Ok([18446744073709551615]) else: Err(\"bad\")\nfn f() -> [u64]:\n    lu64(0).ok ?? [18446744073709551615]\n"
+        val a = audit_result_coalesce(src, "res_ok_u64_list_coalesce", "f")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(count_call(a.callees, "rt_array_new_with_cap_u64")).to_equal(1)
+        expect(count_call(a.callees, "rt_typed_words_u64_push")).to_equal(1)
+        expect(count_call(a.callees, "rt_value_int_wide")).to_equal(0)
+
+    it "lowers the full rel100_c21f native_result_coalesce.spl fixture cleanly through MIR and LLVM IR":
+        val src = file_read("test/fixtures/repro/rel100_c21f/native_result_coalesce.spl")
+        val a = audit_result_coalesce(src, "native_result_coalesce_fixture", "main")
+        expect(a.parse_error).to_equal("")
+        expect(a.hir_errors).to_equal(0)
+        expect(a.mir_errors.len()).to_equal(0)
+        expect(a.llvm_errors).to_equal(0)
+        expect(a.llvm_ir).to_contain("define ")

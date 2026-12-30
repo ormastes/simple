@@ -1,0 +1,220 @@
+# Purpose and audience: executable reproducer evidence for self-hosted compiler
+# engineers that calling an unimported private helper defined in one or more
+# same-directory neighbour files is refused as `unresolved name` instead of
+# silently binding whichever neighbour loaded first.
+# Bug: selfhost_folder_neighbour_private_helper_bound_without_import_2026-12-24
+# Fixture: test/fixtures/repro/vpclean_r2p/
+#
+# Harness note: run WITHOUT SIMPLE_BOOTSTRAP=1.
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{env_set_process}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.driver_core_types.{SourceFile}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val ITF_SRC =
+    "fn _find_mark(s: text, target: text) -> i64:\n    -7\n" +
+    "pub fn itf_ok() -> i64:\n    _find_mark(\"a\", \"a\")\n"
+
+val OUTLINE_SRC =
+    "fn _find_mark(s: text, target: text) -> i64:\n    s.index_of(target) ?? -1\n" +
+    "pub fn outline_ok() -> bool:\n    _find_mark(\"a(\", \"(\") == 1\n"
+
+val FACADE_SRC =
+    "export use vp.same_dir.outline.*\n"
+
+val PLAIN_ITF_SRC =
+    "fn find_mark(s: text, target: text) -> i64:\n    -7\n" +
+    "pub fn itf_ok() -> i64:\n    find_mark(\"a\", \"a\")\n"
+
+val PLAIN_OUTLINE_SRC =
+    "fn find_mark(s: text, target: text) -> i64:\n    s.index_of(target) ?? -1\n" +
+    "pub fn outline_ok() -> bool:\n    find_mark(\"a(\", \"(\") == 1\n"
+
+fn lower_same_dir_repro(
+    consumer_src: text,
+    itf_first: bool,
+    strict: bool,
+    include_facade: bool,
+    itf_src: text,
+    outline_src: text
+) -> [text]:
+    val log = Logger(level: 0)
+    val itf_name = "vp.same_dir.itf"
+    val outline_name = "vp.same_dir.outline"
+    val facade_name = "vp.same_dir.facade"
+    val consumer_name = "vp.same_dir.m_brace"
+    val itf_mod = parse_full_frontend(itf_src, itf_name, itf_name, log)
+    val outline_mod = parse_full_frontend(outline_src, outline_name, outline_name, log)
+    val consumer_mod = parse_full_frontend(consumer_src, consumer_name, consumer_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    if itf_first:
+        modules[itf_name] = itf_mod
+        modules[outline_name] = outline_mod
+        sources = sources.push(SourceFile(path: "vp/same_dir/itf.spl", content: itf_src, module_name: itf_name))
+        sources = sources.push(SourceFile(path: "vp/same_dir/outline.spl", content: outline_src, module_name: outline_name))
+    else:
+        modules[outline_name] = outline_mod
+        modules[itf_name] = itf_mod
+        sources = sources.push(SourceFile(path: "vp/same_dir/outline.spl", content: outline_src, module_name: outline_name))
+        sources = sources.push(SourceFile(path: "vp/same_dir/itf.spl", content: itf_src, module_name: itf_name))
+    if include_facade:
+        val facade_mod = parse_full_frontend(FACADE_SRC, facade_name, facade_name, log)
+        modules[facade_name] = facade_mod
+        sources = sources.push(SourceFile(path: "vp/same_dir/facade.spl", content: FACADE_SRC, module_name: facade_name))
+    modules[consumer_name] = consumer_mod
+    sources = sources.push(SourceFile(path: "vp/same_dir/m_brace.spl", content: consumer_src, module_name: consumer_name))
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, sources):
+        case Ok(value): surfaces = value
+        case Err(_): expect(false).to_equal(true)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", if strict: "1" else: "")
+    var lowering = hirlowering_for_module(consumer_name, surfaces)
+    lowering.lower_module(consumer_mod)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "")
+    var joined = ""
+    for err in lowering.errors:
+        if joined != "":
+            joined = joined + "\n"
+        joined = joined + err.message
+    val sym = lowering.symbols.lookup_or_invalid("_find_mark")
+    val owner = if sym.is_valid(): lowering.symbols.symbol_defining_module_scalar_raw(sym.id) else: ""
+    [joined, owner]
+
+fn lower_other_dirs_repro(
+    itf_name: text,
+    itf_path: text,
+    outline_name: text,
+    outline_path: text,
+    consumer_name: text,
+    consumer_path: text,
+    consumer_src: text,
+    strict: bool
+) -> [text]:
+    val log = Logger(level: 0)
+    val itf_mod = parse_full_frontend(ITF_SRC, itf_name, itf_name, log)
+    val outline_mod = parse_full_frontend(OUTLINE_SRC, outline_name, outline_name, log)
+    val consumer_mod = parse_full_frontend(consumer_src, consumer_name, consumer_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules[itf_name] = itf_mod
+    modules[outline_name] = outline_mod
+    modules[consumer_name] = consumer_mod
+    val sources = [
+        SourceFile(path: itf_path, content: ITF_SRC, module_name: itf_name),
+        SourceFile(path: outline_path, content: OUTLINE_SRC, module_name: outline_name),
+        SourceFile(path: consumer_path, content: consumer_src, module_name: consumer_name)
+    ]
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, sources):
+        case Ok(value): surfaces = value
+        case Err(_): expect(false).to_equal(true)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", if strict: "1" else: "")
+    var lowering = hirlowering_for_module(consumer_name, surfaces)
+    lowering.lower_module(consumer_mod)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "")
+    var joined = ""
+    for err in lowering.errors:
+        if joined != "":
+            joined = joined + "\n"
+        joined = joined + err.message
+    val sym = lowering.symbols.lookup_or_invalid("_find_mark")
+    val owner = if sym.is_valid(): lowering.symbols.symbol_defining_module_scalar_raw(sym.id) else: ""
+    [joined, owner]
+
+val M_BRACE_SRC =
+    "use vp.same_dir.itf.\{itf_ok\}\n" +
+    "use vp.same_dir.outline.\{outline_ok\}\n" +
+    "fn main() -> i64:\n    val pos = _find_mark(\"fn x(\", \"(\")\n    val ok = outline_ok()\n    val v = itf_ok()\n    if ok: pos + v else: v\n"
+
+val M_PLAIN_BRACE_SRC =
+    "use vp.same_dir.itf.\{itf_ok\}\n" +
+    "use vp.same_dir.outline.\{outline_ok\}\n" +
+    "fn main() -> i64:\n    val pos = find_mark(\"fn x(\", \"(\")\n    val ok = outline_ok()\n    val v = itf_ok()\n    if ok: pos + v else: v\n"
+
+val M_PLAIN_NO_IMPORT_SRC =
+    "fn main() -> i64:\n    find_mark(\"fn x(\", \"(\")\n"
+
+describe "selfhost folder neighbour private helper never bound without import (reproducer)":
+    it "refuses same_dir m_brace in both load orders in default mode":
+        step("given vp/same_dir/m_brace.spl selectively imports itf_ok and outline_ok and calls _find_mark then HIR refuses unresolved name in both load orders")
+        val r_itf_first = lower_same_dir_repro(M_BRACE_SRC, true, false, false, ITF_SRC, OUTLINE_SRC)
+        expect(r_itf_first[0]).to_contain("unresolved name: _find_mark")
+        expect(r_itf_first[1]).to_equal("")
+        val r_outline_first = lower_same_dir_repro(M_BRACE_SRC, false, false, false, ITF_SRC, OUTLINE_SRC)
+        expect(r_outline_first[0]).to_contain("unresolved name: _find_mark")
+        expect(r_outline_first[1]).to_equal("")
+
+    it "refuses same_dir m_brace in both load orders under SIMPLE_STRICT_PRIVATE_IMPORTS=1":
+        step("given SIMPLE_STRICT_PRIVATE_IMPORTS=1 when lowering same_dir m_brace then HIR refuses unresolved name in both load orders")
+        val r_itf_first = lower_same_dir_repro(M_BRACE_SRC, true, true, false, ITF_SRC, OUTLINE_SRC)
+        expect(r_itf_first[0]).to_contain("unresolved name: _find_mark")
+        expect(r_itf_first[1]).to_equal("")
+        val r_outline_first = lower_same_dir_repro(M_BRACE_SRC, false, true, false, ITF_SRC, OUTLINE_SRC)
+        expect(r_outline_first[0]).to_contain("unresolved name: _find_mark")
+        expect(r_outline_first[1]).to_equal("")
+
+    it "refuses same_dir m_brace even when an unimported sibling facade re-exports outline.*":
+        step("given facade.spl (export use outline.*) is also loaded in same_dir when lowering m_brace then sibling traversal does not leak _find_mark")
+        val r_default = lower_same_dir_repro(M_BRACE_SRC, true, false, true, ITF_SRC, OUTLINE_SRC)
+        expect(r_default[0]).to_contain("unresolved name: _find_mark")
+        expect(r_default[1]).to_equal("")
+        val r_strict = lower_same_dir_repro(M_BRACE_SRC, true, true, true, ITF_SRC, OUTLINE_SRC)
+        expect(r_strict[0]).to_contain("unresolved name: _find_mark")
+        expect(r_strict[1]).to_equal("")
+
+    it "refuses other_dirs m_wrong_is_sibling, m_right_is_sibling, and m_brace":
+        step("given one or zero private neighbours in the caller folder when _find_mark is not imported then HIR refuses unresolved name")
+        val wrong_sib_src =
+            "use vp.other_dirs.itf.\{itf_ok\}\n" +
+            "use vp.other_dirs.near.outline.\{outline_ok\}\n" +
+            "fn main() -> i64:\n    _find_mark(\"fn x(\", \"(\") + itf_ok()\n"
+        val r_wrong = lower_other_dirs_repro(
+            "vp.other_dirs.itf", "vp/other_dirs/itf.spl",
+            "vp.other_dirs.near.outline", "vp/other_dirs/near/outline.spl",
+            "vp.other_dirs.m_wrong_is_sibling", "vp/other_dirs/m_wrong_is_sibling.spl",
+            wrong_sib_src, false)
+        expect(r_wrong[0]).to_contain("unresolved name: _find_mark")
+        expect(r_wrong[1]).to_equal("")
+
+        val right_sib_src =
+            "use vp.other_dirs.far.itf.\{itf_ok\}\n" +
+            "use vp.other_dirs.outline.\{outline_ok\}\n" +
+            "fn main() -> i64:\n    _find_mark(\"fn x(\", \"(\") + itf_ok()\n"
+        val r_right = lower_other_dirs_repro(
+            "vp.other_dirs.far.itf", "vp/other_dirs/far/itf.spl",
+            "vp.other_dirs.outline", "vp/other_dirs/outline.spl",
+            "vp.other_dirs.m_right_is_sibling", "vp/other_dirs/m_right_is_sibling.spl",
+            right_sib_src, false)
+        expect(r_right[0]).to_contain("unresolved name: _find_mark")
+        expect(r_right[1]).to_equal("")
+
+        val three_dirs_src =
+            "use vp.other_dirs.far.itf.\{itf_ok\}\n" +
+            "use vp.other_dirs.near.outline.\{outline_ok\}\n" +
+            "fn main() -> i64:\n    _find_mark(\"fn x(\", \"(\") + itf_ok()\n"
+        val r_three = lower_other_dirs_repro(
+            "vp.other_dirs.far.itf", "vp/other_dirs/far/itf.spl",
+            "vp.other_dirs.near.outline", "vp/other_dirs/near/outline.spl",
+            "vp.other_dirs.m_brace", "vp/other_dirs/m_brace.spl",
+            three_dirs_src, false)
+        expect(r_three[0]).to_contain("unresolved name: _find_mark")
+        expect(r_three[1]).to_equal("")
+
+    it "refuses unimported non-underscore private helpers of folder neighbours":
+        step("given two same_dir neighbours defining non-underscore private fn find_mark then calling find_mark without importing it fails with unresolved name in both load orders")
+        val r_brace_1 = lower_same_dir_repro(M_PLAIN_BRACE_SRC, true, false, false, PLAIN_ITF_SRC, PLAIN_OUTLINE_SRC)
+        expect(r_brace_1[0]).to_contain("unresolved name: find_mark")
+        val r_brace_2 = lower_same_dir_repro(M_PLAIN_BRACE_SRC, false, false, false, PLAIN_ITF_SRC, PLAIN_OUTLINE_SRC)
+        expect(r_brace_2[0]).to_contain("unresolved name: find_mark")
+        val r_no_imp_1 = lower_same_dir_repro(M_PLAIN_NO_IMPORT_SRC, true, false, false, PLAIN_ITF_SRC, PLAIN_OUTLINE_SRC)
+        expect(r_no_imp_1[0]).to_contain("unresolved name: find_mark")
+        val r_no_imp_2 = lower_same_dir_repro(M_PLAIN_NO_IMPORT_SRC, false, false, false, PLAIN_ITF_SRC, PLAIN_OUTLINE_SRC)
+        expect(r_no_imp_2[0]).to_contain("unresolved name: find_mark")

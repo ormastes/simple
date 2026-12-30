@@ -43,7 +43,7 @@ fn _nan() -> f64:
 # Date Arithmetic (civil <-> Excel serial conversion)
 # ============================================================================
 
-fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64:
+pub fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64:
     """Days since 1970-01-01 (ISO epoch) for a civil date."""
     var y = y_in
     if m <= 2:
@@ -172,6 +172,8 @@ fn coup_prev(settle: f64, mat: f64, freq: i64) -> f64:
     Walks backward from maturity in 12/freq month steps.
     Domain: settle < mat, freq in {1, 2, 4}.
     """
+    if (freq != 1 and freq != 2 and freq != 4) or not (settle < mat):
+        return _nan()
     val c = civil_from_serial(mat)
     val y = c[0]
     val m = c[1]
@@ -179,7 +181,7 @@ fn coup_prev(settle: f64, mat: f64, freq: i64) -> f64:
     val step = 12 / freq
     var n = 0
     var cd = edate_serial(y, m, d, 0 - n * step)
-    while cd > settle:
+    while cd > settle and n < 10000:
         n = n + 1
         cd = edate_serial(y, m, d, 0 - n * step)
     cd
@@ -189,6 +191,8 @@ fn coup_next(settle: f64, mat: f64, freq: i64) -> f64:
 
     Domain: settle < mat, freq in {1, 2, 4}.
     """
+    if (freq != 1 and freq != 2 and freq != 4) or not (settle < mat):
+        return _nan()
     val c = civil_from_serial(mat)
     val y = c[0]
     val m = c[1]
@@ -196,7 +200,7 @@ fn coup_next(settle: f64, mat: f64, freq: i64) -> f64:
     val step = 12 / freq
     var n = 0
     var cd = edate_serial(y, m, d, 0 - n * step)
-    while cd > settle:
+    while cd > settle and n < 10000:
         n = n + 1
         cd = edate_serial(y, m, d, 0 - n * step)
     edate_serial(y, m, d, 0 - (n - 1) * step)
@@ -359,11 +363,16 @@ fn npv_at(rate: f64, flows: [f64]) -> f64:
     Callers wanting Excel NPV semantics should pass flows shifted by one
     period or divide the result by (1+rate).
     """
+    if not (rate > -1.0):
+        return _nan()
     var s = 0.0
     var i = 0
     while i < flows.len():
         val fi = flows[i]
-        s = s + fi / powf(1.0 + rate, i.to_f64())
+        if i == 0:
+            s = s + fi
+        else:
+            s = s + fi / powf(1.0 + rate, i.to_f64())
         i = i + 1
     s
 
@@ -375,8 +384,10 @@ fn xnpv_at(rate: f64, flows: [f64], day_offsets: [f64]) -> f64:
     Domain: rate > -1 (keeps the power base positive), congruent arrays.
     Returns 0.0 for empty input.
     """
-    if flows.len() == 0:
+    if flows.len() == 0 or flows.len() != day_offsets.len():
         return 0.0
+    if not (rate > -1.0):
+        return _nan()
     val d0 = day_offsets[0]
     var s = 0.0
     var i = 0
@@ -774,12 +785,19 @@ fn tbill_eq(settle: f64, mat: f64, discount: f64) -> f64:
     discriminant. Returns 0.0 on domain error.
     """
     val dsm = mat - settle
-    if settle >= mat or discount <= 0.0 or dsm > 365.0:
+    if not (settle < mat) or not (discount > 0.0) or dsm > 365.0:
+        return 0.0
+    val short_denom = 360.0 - discount * dsm
+    if short_denom <= 0.0:
         return 0.0
     if dsm <= 182.0:
-        return 365.0 * discount / (360.0 - discount * dsm)
+        return 365.0 * discount / short_denom
     val price = 100.0 * (1.0 - discount * dsm / 360.0)
+    if price <= 0.0:
+        return 0.0
     val ry = dsm / 365.0
+    if ry == 0.5:
+        return 0.0
     val disc_root = ry * ry - (2.0 * ry - 1.0) * (1.0 - 100.0 / price)
     if disc_root < 0.0:
         return 0.0
@@ -792,6 +810,8 @@ fn tbill_eq(settle: f64, mat: f64, discount: f64) -> f64:
 fn _round_half_away(v: f64, factor: f64) -> f64:
     """Round v to the given power-of-ten factor, half away from zero."""
     val scaled = v * factor
+    if scaled != scaled or scaled >= 4503599627370496.0 or scaled <= -4503599627370496.0:
+        return v
     var rounded_scaled = 0.0
     if scaled >= 0.0:
         rounded_scaled = (scaled + 0.5).to_i64().to_f64()

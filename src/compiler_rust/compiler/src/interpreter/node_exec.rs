@@ -13,7 +13,10 @@ use super::core_types::{
 };
 use super::async_support::await_value;
 use super::expr::evaluate_expr;
-use super::interpreter_helpers::{bind_pattern_value, handle_method_call_with_self_update, handle_functional_update};
+use super::interpreter_helpers::{
+    bind_pattern_value, counted_store_index, handle_functional_update, handle_method_call_with_self_update,
+    write_index_value,
+};
 use super::interpreter_control::{
     assert_stmt_failure, exec_if, exec_while, exec_loop, exec_for, exec_match, exec_context, exec_with,
     is_condition_present,
@@ -27,6 +30,27 @@ use crate::interpreter_unit::{
     validate_unit_type,
 };
 use simple_runtime::debug;
+
+fn check_unit_field_write(class_name: &str, field: &str) -> Result<(), CompileError> {
+    if crate::interpreter_unit::is_record_unit_class(class_name) {
+        return Err(CompileError::semantic(format!(
+            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{class_name}` in place (a write in place skips constraint checks); store a new value, `p = {class_name}(...)`"
+        )));
+    }
+    Ok(())
+}
+
+fn checked_write_place(env: &mut Env, place: &super::place::Place, value: Value) -> Result<bool, CompileError> {
+    super::place::validate_place_index_types(env, place)?;
+    if let Some((class_name, field)) = super::place::find_unit_field_write_target(env, place) {
+        check_unit_field_write(&class_name, &field)?;
+    }
+    let value = match super::place::find_float_array_write_target(env, place) {
+        Some(kind) => kind.check_runtime_float_value(value)?,
+        None => value,
+    };
+    Ok(super::place::write_place(env, place, value))
+}
 
 /// Apply a binding's declared type to its value so later operations see the
 /// static type rather than the evaluated literal's default `i64`.
@@ -59,7 +83,72 @@ pub(crate) fn coerce_let_value(value: Value, ty: Option<&Type>, init: Option<&si
     coerce_to_declared_type(value, ty)
 }
 
+fn reject_absent_accessor_into_plain(
+    value: &Value,
+    ty: Option<&Type>,
+    rhs: Option<&Expr>,
+) -> Result<(), CompileError> {
+    let Some(Expr::MethodCall { method, args, .. }) = rhs else {
+        return Ok(());
+    };
+    if !args.is_empty() || !matches!(method.as_str(), "last" | "first" | "pop") {
+        return Ok(());
+    }
+    let Some(ty) = ty else {
+        return Ok(());
+    };
+    let resolved = super::resolve_declared_type_alias(ty);
+    if crate::hir::lower::is_optional_ast_type(&resolved)
+        || matches!(resolved, Type::Simple(ref n) if matches!(n.as_str(), "any" | "Any" | "bool"))
+    {
+        return Ok(());
+    }
+    if value.is_nil_like() {
+        return Err(CompileError::semantic(format!("{method}: element is None")));
+    }
+    Ok(())
+}
+
+/// `val n: i64 = o` and `P(x: o)` with a present `o: i64?` take the payload,
+/// as a parameter does. Not bool, which takes the presence.
+pub(crate) fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
+    let mut ty = ty;
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
+    let Some(Type::Simple(name)) = ty else { return value };
+    let scalar = matches!(
+        name.as_str(),
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "text"
+    );
+    match &value {
+        Value::Enum { enum_name, variant, payload: Some(inner) } if scalar && enum_name == "Option" && variant == "Some" => {
+            (**inner).clone()
+        }
+        _ => value,
+    }
+}
+
+/// A `Result` stored in a slot declared `Result<T, E>?` is `Some(result)`, as a
+/// declared `-> Result<T, E>?` return already is, so `slot?.is_err()` navigates
+/// to the `Result` (JIT and self-hosted) instead of returning its `Err`.
+fn wrap_result_into_optional(value: Value, ty: Option<&Type>) -> Value {
+    if !ty.is_some_and(is_optional_result_type) {
+        return value;
+    }
+    match &value {
+        Value::Enum { enum_name, .. } if enum_name == "Result" => Value::some(value),
+        _ => value,
+    }
+}
+
 pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value {
+    let resolved_ty = ty.map(super::resolve_declared_type_alias);
+    let mut ty = resolved_ty.as_ref();
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
+    let value = wrap_result_into_optional(open_present_option(value, ty), ty);
     match ty {
         // A `bool`-declared binding: absent (`Value::Nil`) is false and an
         // Option wrapper is its presence. Other payloads pass through (an
@@ -75,6 +164,10 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
         // float-declared binding/parameter
         // (bug: seed_constructor_static_method_no_literal_coercion_2026-07-20).
         Some(Type::Simple(name)) if name == "f64" || name == "f32" => coerce_to_declared_float(value, ty),
+        Some(Type::Optional(inner)) if is_float_type(inner) => coerce_to_declared_float(value, ty),
+        Some(Type::Generic { name, args }) if name == "Option" && args.len() == 1 && is_float_type(&args[0]) => {
+            coerce_to_declared_float(value, ty)
+        }
         // A `:symbol` bound into a `text` slot becomes its bare text (the same
         // spelling `.to_text()` produces), so `method_missing(name: text, ...)`
         // interpolates `name` without a leading `:`.
@@ -85,11 +178,438 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
         Some(Type::Simple(name)) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64") => {
             coerce_to_declared_signed(value, name)
         }
+        Some(Type::Optional(inner)) if is_signed_int_type(inner) => {
+            coerce_to_declared_signed_optional(value, inner)
+        }
+        Some(Type::Optional(inner)) if is_unsigned_int_type(inner) => coerce_to_declared_unsigned(value, ty),
         Some(Type::Simple(_)) => coerce_to_declared_unsigned(value, ty),
         Some(Type::Array { element, size: None }) if matches!(element.as_ref(), Type::Simple(name) if name == "u8") => {
             pack_u8_array(value)
         }
+        Some(Type::Array { element, .. }) if has_coercible_slot_type(element) => {
+            coerce_to_declared_array(value, element)
+        }
+        Some(Type::Tuple(elem_tys)) => match value {
+            Value::Tuple(items) if items.len() == elem_tys.len() => Value::Tuple(
+                items
+                    .into_iter()
+                    .zip(elem_tys.iter())
+                    .map(|(item, elem_ty)| coerce_to_declared_type(item, Some(elem_ty)))
+                    .collect(),
+            ),
+            other => other,
+        },
+        Some(Type::Generic { name, args })
+            if matches!(name.as_str(), "Dict" | "HashMap") && args.len() == 2 =>
+        {
+            match value {
+                Value::Dict(map) => {
+                    let val_ty = &args[1];
+                    let coerced: indexmap::IndexMap<String, Value> = map
+                        .iter()
+                        .map(|(k, v)| (k.clone(), coerce_to_declared_type(v.clone(), Some(val_ty))))
+                        .collect();
+                    Value::Dict(Arc::new(coerced))
+                }
+                other => other,
+            }
+        }
         _ => value,
+    }
+}
+
+fn optional_type_inner(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Optional(inner) => Some(inner.as_ref()),
+        Type::Generic { name, args } if name == "Option" && args.len() == 1 => Some(&args[0]),
+        _ => None,
+    }
+}
+
+fn is_optional_result_type(ty: &Type) -> bool {
+    matches!(optional_type_inner(ty), Some(Type::Generic { name, .. }) if name == "Result")
+}
+
+/// Inner type `T` of a single-layer optional element type `T?` / `Option<T>`
+/// (excluding nested `T??`, where `Some(None)` must remain distinct from `nil`,
+/// and `Result<T, E>?`, where `?.` must see the optional and not the `Result`).
+pub(crate) fn flat_optional_inner(ty: &Type) -> Option<&Type> {
+    let inner = optional_type_inner(ty)?;
+    if optional_type_inner(inner).is_some() || is_optional_result_type(ty) {
+        return None;
+    }
+    Some(inner)
+}
+
+/// Canonical element stored in a declared `[T?]` list (decided 2026-12-23,
+/// bug seed_optional_array_some_element_not_equal_2026-12-23): `Some(x)` is
+/// stored bare like `x`, and `None` is stored as `Value::Nil`.
+pub(crate) fn normalize_optional_array_element(value: Value, inner: &Type) -> Value {
+    match value {
+        Value::Nil => Value::Nil,
+        Value::Enum {
+            enum_name,
+            variant,
+            payload,
+        } if enum_name == "Option" => {
+            if variant == "Some" {
+                match payload {
+                    Some(p) => coerce_to_declared_type(*p, Some(inner)),
+                    None => Value::Nil,
+                }
+            } else {
+                Value::Nil
+            }
+        }
+        other => coerce_to_declared_type(other, Some(inner)),
+    }
+}
+
+/// True when `ty` (or a value nested inside `Option`, `Array`, or capability)
+/// requires runtime value coercion on assignment or array element stores.
+pub(crate) fn has_coercible_slot_type(ty: &Type) -> bool {
+    fn check(ty: &Type) -> bool {
+        match ty {
+            ty if is_optional_result_type(ty) => true,
+            Type::Capability { inner, .. } | Type::Optional(inner) => check(inner),
+            Type::Array { element: inner, .. } => flat_optional_inner(inner).is_some() || check(inner),
+            Type::Tuple(elems) => elems.iter().any(check),
+            Type::Generic { name, args } if name == "Option" && args.len() == 1 => check(&args[0]),
+            Type::Generic { name, args } if matches!(name.as_str(), "Dict" | "HashMap") && args.len() == 2 => {
+                check(&args[1])
+            }
+            Type::Simple(name) => matches!(
+                name.as_str(),
+                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" | "text"
+            ),
+            _ => false,
+        }
+    }
+    let resolved = super::resolve_declared_type_alias(ty);
+    check(&resolved)
+}
+
+/// True when a declared binding/parameter/global slot type must be retained
+/// for either runtime coercion (`has_coercible_slot_type`) or E1003 literal
+/// range checks (`has_narrow_integer_payload`, including `fn(...) -> u8`).
+pub(crate) fn should_record_declared_slot_type(ty: &Type) -> bool {
+    let resolved = super::resolve_declared_type_alias(ty);
+    has_coercible_slot_type(&resolved)
+        || matches!(&resolved, Type::Simple(name) if matches!(name.as_str(), "bool" | "any" | "Any"))
+        || crate::impl_duplicate_check::has_narrow_integer_payload(&resolved)
+        || crate::hir::lower::is_optional_ast_type(&resolved)
+        || crate::hir::lower::collection_element_is_optional_ast_type(&resolved)
+        || matches!(&resolved, Type::Tuple(elems) if elems.iter().any(|e| Env::narrow_signed_width_of(Some(e)).is_some()))
+}
+
+/// Map a declared array element type to its `ArrayData::clean_mask` bit, or `0`
+/// if the element type is compound and cannot be represented in the bitmask.
+fn clean_bit_for_declared_element(element: &Type) -> u32 {
+    use crate::value::{
+        ARRAY_CLEAN_BOOL, ARRAY_CLEAN_F32, ARRAY_CLEAN_F64, ARRAY_CLEAN_I16, ARRAY_CLEAN_I32, ARRAY_CLEAN_I64,
+        ARRAY_CLEAN_I8, ARRAY_CLEAN_OPT_NO_ENUM, ARRAY_CLEAN_OPT_SHIFT, ARRAY_CLEAN_TEXT, ARRAY_CLEAN_U16,
+        ARRAY_CLEAN_U32, ARRAY_CLEAN_U64, ARRAY_CLEAN_U8,
+    };
+    let simple_bit = |name: &str| -> u32 {
+        match name {
+            "bool" => ARRAY_CLEAN_BOOL,
+            "i8" => ARRAY_CLEAN_I8,
+            "i16" => ARRAY_CLEAN_I16,
+            "i32" => ARRAY_CLEAN_I32,
+            "i64" => ARRAY_CLEAN_I64,
+            "u8" => ARRAY_CLEAN_U8,
+            "u16" => ARRAY_CLEAN_U16,
+            "u32" => ARRAY_CLEAN_U32,
+            "u64" => ARRAY_CLEAN_U64,
+            "f32" => ARRAY_CLEAN_F32,
+            "f64" => ARRAY_CLEAN_F64,
+            "text" => ARRAY_CLEAN_TEXT,
+            _ => 0,
+        }
+    };
+    if let Some(mut inner) = flat_optional_inner(element) {
+        while let Type::Capability { inner: next, .. } = inner {
+            inner = next.as_ref();
+        }
+        return match inner {
+            Type::Simple(name) => {
+                let b = simple_bit(name);
+                if b != 0 {
+                    b << ARRAY_CLEAN_OPT_SHIFT
+                } else {
+                    ARRAY_CLEAN_OPT_NO_ENUM
+                }
+            }
+            _ => 0,
+        };
+    }
+    let mut ty = element;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
+    match ty {
+        Type::Simple(name) => simple_bit(name),
+        _ => 0,
+    }
+}
+
+fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
+    let mut ty = ty;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
+    match ty {
+        ty if is_optional_result_type(ty) => matches!(value, Value::Enum { enum_name, .. } if enum_name == "Result"),
+        Type::Simple(name) => match (name.as_str(), value) {
+            ("bool", Value::Nil) => true,
+            ("bool", Value::Enum { enum_name, .. }) if enum_name == "Option" => true,
+            (
+                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "text",
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(_),
+                },
+            ) if enum_name == "Option" && variant == "Some" => true,
+            ("f32", Value::Int(_) | Value::UInt { .. } | Value::Float(_)) => true,
+            ("f64", Value::Int(_) | Value::UInt { .. } | Value::Float32(_)) => true,
+            ("text", Value::Symbol(_)) => true,
+            ("u8", Value::UInt { width: 8, .. }) => false,
+            ("u16", Value::UInt { width: 16, .. }) => false,
+            ("u32", Value::UInt { width: 32, .. }) => false,
+            ("u64", Value::UInt { width: 64, .. }) => false,
+            ("u8" | "u16" | "u32" | "u64", Value::Int(_) | Value::UInt { .. } | Value::Float(_) | Value::Float32(_)) => true,
+            ("i8", Value::Int(i)) => (*i as i8 as i64) != *i,
+            ("i16", Value::Int(i)) => (*i as i16 as i64) != *i,
+            ("i32", Value::Int(i)) => (*i as i32 as i64) != *i,
+            ("i64", Value::Int(_)) => false,
+            ("i8" | "i16" | "i32" | "i64", Value::Int(_) | Value::UInt { .. } | Value::Float(_) | Value::Float32(_)) => true,
+            _ => false,
+        },
+        Type::Optional(inner) => match value {
+            Value::Nil => false,
+            Value::Enum {
+                enum_name,
+                payload: Some(payload),
+                ..
+            } if enum_name == "Option" => value_needs_declared_coercion(payload, inner),
+            Value::Enum { enum_name, .. } if enum_name == "Option" => false,
+            other => value_needs_declared_coercion(other, inner),
+        },
+        Type::Array { element, size: None } if matches!(element.as_ref(), Type::Simple(name) if name == "u8") => {
+            !matches!(value, Value::ByteArray(_))
+        }
+        Type::Array { element, .. } => match value {
+            Value::Array(items) => {
+                let clean_bit = clean_bit_for_declared_element(element);
+                if let Some(inner) = flat_optional_inner(element) {
+                    if clean_bit != 0 && items.is_coercion_clean(clean_bit) {
+                        return false;
+                    }
+                    let needs = items.iter().any(|elem| {
+                        matches!(elem, Value::Enum { enum_name, .. } if enum_name == "Option")
+                            || (!matches!(elem, Value::Nil) && value_needs_declared_coercion(elem, inner))
+                    });
+                    if !needs && clean_bit != 0 {
+                        items.mark_coercion_clean(clean_bit);
+                    }
+                    return needs;
+                }
+                if let Type::Simple(name) = element.as_ref() {
+                    if matches!(name.as_str(), "f32" | "f64") && items.float_kind().is_none() {
+                        return true;
+                    }
+                    if items.is_packed_all(name) {
+                        return false;
+                    }
+                }
+                if clean_bit != 0 && items.is_coercion_clean(clean_bit) {
+                    return false;
+                }
+                let needs = items.iter().any(|elem| value_needs_declared_coercion(elem, element));
+                if !needs && clean_bit != 0 {
+                    items.mark_coercion_clean(clean_bit);
+                }
+                needs
+            }
+            Value::FixedSizeArray { data, .. } => {
+                if let Some(inner) = flat_optional_inner(element) {
+                    return data.iter().any(|elem| {
+                        matches!(elem, Value::Enum { enum_name, .. } if enum_name == "Option")
+                            || (!matches!(elem, Value::Nil) && value_needs_declared_coercion(elem, inner))
+                    });
+                }
+                data.iter().any(|elem| value_needs_declared_coercion(elem, element))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A value that `push`, `insert`, `set` or `extend` stores into the list `name`
+/// takes the element type the list was declared with, as `name[i] = value`
+/// does. Without it the list holds a value of another form, and the next typed
+/// return or assignment copies the whole list to convert it: a new handle, so
+/// `p = append(p, x)` looks like a new list for the parameter `p`.
+pub(crate) fn coerce_to_array_element_type(ty: Option<&Type>, whole_list: bool, value: Value) -> Value {
+    let mut ty = ty;
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner);
+    }
+    let Some(resolved) = ty.map(super::resolve_declared_type_alias) else {
+        return value;
+    };
+    let Type::Array { ref element, .. } = resolved else {
+        return value;
+    };
+    // Float arrays validate and widen via `NumericKind::checked_element` (and
+    // `ArrayData::float_kind` for unannotated receivers) so an integer behind
+    // `any` is never silently converted here.
+    if !whole_list && matches!(element.as_ref(), Type::Simple(name) if name == "f32" || name == "f64") {
+        return value;
+    }
+    if !whole_list {
+        if let Some(inner) = flat_optional_inner(element) {
+            return normalize_optional_array_element(value, inner);
+        }
+    }
+    let target = if whole_list { &resolved } else { element.as_ref() };
+    if !value_needs_declared_coercion(&value, target) {
+        return value;
+    }
+    coerce_to_declared_type(value, Some(target))
+}
+
+pub(crate) fn coerce_to_named_list_element(env: &Env, name: &str, whole_list: bool, value: Value) -> Value {
+    let slot_ty = env
+        .declared_slot_type(name)
+        .cloned()
+        .or_else(|| super::global_declared_slot_type(env, name));
+    coerce_to_array_element_type(slot_ty.as_ref(), whole_list, value)
+}
+
+fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
+    let float_kind = match element {
+        Type::Simple(name) if name == "f32" => Some(crate::value::FloatArrayKind::F32),
+        Type::Simple(name) if name == "f64" => Some(crate::value::FloatArrayKind::F64),
+        _ => None,
+    };
+    let flat_opt_inner = flat_optional_inner(element);
+    match value {
+        Value::Array(items) => {
+            let clean_bit = clean_bit_for_declared_element(element);
+            if let Some(inner) = flat_opt_inner {
+                if clean_bit != 0 && items.is_coercion_clean(clean_bit) {
+                    return Value::Array(items);
+                }
+                let needs = items.iter().any(|elem| {
+                    matches!(elem, Value::Enum { enum_name, .. } if enum_name == "Option")
+                        || (!matches!(elem, Value::Nil) && value_needs_declared_coercion(elem, inner))
+                });
+                if !needs {
+                    if clean_bit != 0 {
+                        items.mark_coercion_clean(clean_bit);
+                    }
+                    return Value::Array(items);
+                }
+                let mut mask = crate::value::ARRAY_CLEAN_ALL;
+                let coerced: Vec<Value> = items
+                    .iter()
+                    .map(|elem| {
+                        let out = normalize_optional_array_element(elem.clone(), inner);
+                        mask &= crate::value::ArrayData::elem_clean_mask(&out);
+                        out
+                    })
+                    .collect();
+                return Value::Array(Arc::new(crate::value::ArrayData::from(coerced).with_clean_mask(mask)));
+            }
+            if let Type::Simple(name) = element {
+                if items.is_packed_all(name) {
+                    return Value::Array(items);
+                }
+            }
+            let needs_float_tag = float_kind.is_some() && items.float_kind() != float_kind;
+            if !needs_float_tag && clean_bit != 0 && items.is_coercion_clean(clean_bit) {
+                return Value::Array(items);
+            }
+            if !needs_float_tag && !items.iter().any(|elem| value_needs_declared_coercion(elem, element)) {
+                if clean_bit != 0 {
+                    items.mark_coercion_clean(clean_bit);
+                }
+                return Value::Array(items);
+            }
+            // For `[f32]` / `[f64]`, preserve existing elements without silently
+            // converting erased integers — static literals already widened in
+            // `Expr::Array` — and attach the runtime `float_kind` guard.
+            let mut mask = crate::value::ARRAY_CLEAN_ALL;
+            let coerced: Vec<Value> = if float_kind.is_some() {
+                items
+                    .iter()
+                    .map(|elem| {
+                        let inner = match elem {
+                            Value::Enum {
+                                enum_name,
+                                variant,
+                                payload: Some(p),
+                            } if enum_name == "Option"
+                                && variant == "Some"
+                                && matches!(p.as_ref(), Value::Float(_) | Value::Float32(_)) =>
+                            {
+                                p.as_ref()
+                            }
+                            other => other,
+                        };
+                        let out = match (float_kind, inner) {
+                            (Some(crate::value::FloatArrayKind::F32), Value::Float(f)) => Value::Float32(*f as f32),
+                            (Some(crate::value::FloatArrayKind::F64), Value::Float32(f)) => Value::Float(f64::from(*f)),
+                            _ => inner.clone(),
+                        };
+                        mask &= crate::value::ArrayData::elem_clean_mask(&out);
+                        out
+                    })
+                    .collect()
+            } else {
+                items
+                    .iter()
+                    .map(|elem| {
+                        let out = coerce_to_declared_type(elem.clone(), Some(element));
+                        mask &= crate::value::ArrayData::elem_clean_mask(&out);
+                        out
+                    })
+                    .collect()
+            };
+            Value::Array(Arc::new(
+                crate::value::ArrayData::from(coerced)
+                    .with_float_kind(float_kind)
+                    .with_clean_mask(mask),
+            ))
+        }
+        Value::FixedSizeArray { size, data } => {
+            if let Some(inner) = flat_opt_inner {
+                let needs = data.iter().any(|elem| {
+                    matches!(elem, Value::Enum { enum_name, .. } if enum_name == "Option")
+                        || (!matches!(elem, Value::Nil) && value_needs_declared_coercion(elem, inner))
+                });
+                if !needs {
+                    return Value::FixedSizeArray { size, data };
+                }
+                let coerced: Vec<Value> = data
+                    .into_iter()
+                    .map(|elem| normalize_optional_array_element(elem, inner))
+                    .collect();
+                return Value::FixedSizeArray { size, data: coerced };
+            }
+            if !data.iter().any(|elem| value_needs_declared_coercion(elem, element)) {
+                return Value::FixedSizeArray { size, data };
+            }
+            let coerced: Vec<Value> = data
+                .into_iter()
+                .map(|elem| coerce_to_declared_type(elem, Some(element)))
+                .collect();
+            Value::FixedSizeArray { size, data: coerced }
+        }
+        other => other,
     }
 }
 
@@ -149,13 +669,19 @@ fn record_let_binding(
             _ => None,
         },
     };
+    let resolved_annotation = annotation.map(super::resolve_declared_type_alias);
+    let annotation = resolved_annotation.as_ref();
     // Unannotated: the initializer's static width (`val w = x as i32`,
     // `val n = m + 1` with `m: i32`), so later arithmetic on `w`/`n` wraps
     // at the same width the pure-Simple compiler types it with.
     let width = match annotation {
         Some(_) if !env.track_array_provenance => Env::declared_scalar_mark_of(annotation),
         Some(_) => Env::declared_binding_mark_of(annotation),
-        None => match let_stmt.value.as_ref().map(|v| super::expr::static_int_width(v, env)) {
+        None => match let_stmt
+            .value
+            .as_ref()
+            .map(|v| super::expr::static_int_width_with_fns(v, env, Some(functions)))
+        {
             Some(super::expr::StaticIntWidth::Narrow(w)) => Some(w),
             _ if !env.track_array_provenance => None,
             _ => let_stmt.value.as_ref().and_then(|v| super::numeric_array::static_kind(v, env, functions, classes)).map(|kind| kind.mark()),
@@ -170,8 +696,33 @@ fn record_let_binding(
         }
     };
     let slot_type = annotation
-        .filter(|ty| crate::impl_duplicate_check::has_narrow_integer_payload(ty))
-        .cloned();
+        .filter(|ty| should_record_declared_slot_type(ty))
+        .cloned()
+        .or_else(|| {
+            if annotation.is_some() {
+                return None;
+            }
+            let Some(Expr::Tuple(elems)) = let_stmt.value.as_ref() else {
+                return None;
+            };
+            let widths: Vec<super::expr::StaticIntWidth> = elems
+                .iter()
+                .map(|e| super::expr::static_int_width_with_fns(e, env, Some(functions)))
+                .collect();
+            if !widths.iter().any(|w| matches!(w, super::expr::StaticIntWidth::Narrow(_))) {
+                return None;
+            }
+            let elem_tys = widths
+                .into_iter()
+                .map(|w| match w {
+                    super::expr::StaticIntWidth::Narrow(8) => Type::Simple("i8".to_string()),
+                    super::expr::StaticIntWidth::Narrow(16) => Type::Simple("i16".to_string()),
+                    super::expr::StaticIntWidth::Narrow(32) => Type::Simple("i32".to_string()),
+                    _ => Type::Simple("i64".to_string()),
+                })
+                .collect();
+            Some(Type::Tuple(elem_tys))
+        });
     store(env, name, width);
     env.set_declared_slot_type(name, slot_type);
     if let Some(class) = nominal { env.record_binding_class(name, &class); }
@@ -219,15 +770,46 @@ pub(crate) fn coerce_to_declared_signed(value: Value, type_name: &str) -> Value 
 /// Float half of [`coerce_to_declared_type`]: an `f32`-declared slot narrows a
 /// `Value::Float` (e.g. an untyped literal or an `f64` intermediate) to
 /// `Value::Float32`, and an `f64`-declared slot widens `Value::Float32`.
+///
+/// A `f64?` / `f32?` slot converts the value it holds, bare or in `Some`; an
+/// absent value stays absent (seed_int_into_optional_float_reads_zero_2026-12-23).
 pub(crate) fn coerce_to_declared_float(value: Value, ty: Option<&Type>) -> Value {
     match ty {
+        Some(Type::Optional(inner)) if is_float_type(inner) => match value {
+            Value::Enum {
+                enum_name,
+                variant,
+                payload: Some(payload),
+            } if enum_name == "Option" => Value::Enum {
+                enum_name,
+                variant,
+                payload: Some(Box::new(coerce_to_declared_float(*payload, Some(inner)))),
+            },
+            other => coerce_to_declared_float(other, Some(inner)),
+        },
+        Some(Type::Generic { name, args }) if name == "Option" && args.len() == 1 && is_float_type(&args[0]) => {
+            match value {
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(payload),
+                } if enum_name == "Option" => Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(Box::new(coerce_to_declared_float(*payload, Some(&args[0])))),
+                },
+                other => coerce_to_declared_float(other, Some(&args[0])),
+            }
+        }
         Some(Type::Simple(name)) if name == "f32" => match value {
             Value::Int(i) => Value::Float32(i as f32),
+            Value::UInt { value, .. } => Value::Float32(value as f32),
             Value::Float(f) => Value::Float32(f as f32),
             other => other,
         },
         Some(Type::Simple(name)) if name == "f64" => match value {
             Value::Int(i) => Value::Float(i as f64),
+            Value::UInt { value, .. } => Value::Float(value as f64),
             Value::Float32(f) => Value::Float(f as f64),
             other => other,
         },
@@ -235,9 +817,103 @@ pub(crate) fn coerce_to_declared_float(value: Value, ty: Option<&Type>) -> Value
     }
 }
 
-pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Value {
-    let Some(Type::Simple(type_name)) = ty else {
+fn is_float_type(ty: &Type) -> bool {
+    matches!(ty, Type::Simple(name) if name == "f64" || name == "f32")
+}
+
+fn is_unsigned_int_type(ty: &Type) -> bool {
+    matches!(ty, Type::Simple(name) if matches!(name.as_str(), "u8" | "u16" | "u32" | "u64"))
+}
+
+fn is_signed_int_type(ty: &Type) -> bool {
+    matches!(ty, Type::Simple(name) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64"))
+}
+
+fn coerce_to_declared_signed_optional(value: Value, inner: &Type) -> Value {
+    let Type::Simple(type_name) = inner else {
         return value;
+    };
+    match value {
+        Value::Nil => Value::Nil,
+        Value::Enum {
+            enum_name,
+            variant,
+            payload: Some(payload),
+        } if enum_name == "Option" => Value::Enum {
+            enum_name,
+            variant,
+            payload: Some(Box::new(coerce_to_declared_signed(*payload, type_name))),
+        },
+        Value::Enum { ref enum_name, .. } if enum_name == "Option" => value,
+        other => coerce_to_declared_signed(other, type_name),
+    }
+}
+
+pub(crate) fn coerce_to_declared_signed_type(value: Value, ty: Option<&Type>) -> Value {
+    let resolved_ty = ty.map(super::resolve_declared_type_alias);
+    let mut ty = resolved_ty.as_ref();
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
+    match ty {
+        Some(Type::Optional(inner)) if is_signed_int_type(inner) => {
+            coerce_to_declared_signed_optional(value, inner)
+        }
+        Some(Type::Generic { name, args })
+            if (name == "Option" || name == "Optional") && args.len() == 1 && is_signed_int_type(&args[0]) =>
+        {
+            coerce_to_declared_signed_optional(value, &args[0])
+        }
+        Some(Type::Simple(name)) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64") => {
+            coerce_to_declared_signed(value, name)
+        }
+        _ => value,
+    }
+}
+
+pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Value {
+    let resolved_ty = ty.map(super::resolve_declared_type_alias);
+    let mut ty = resolved_ty.as_ref();
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
+    let type_name = match ty {
+        Some(Type::Optional(inner)) if is_unsigned_int_type(inner) => {
+            return match value {
+                Value::Nil => Value::Nil,
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(payload),
+                } if enum_name == "Option" => Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(Box::new(coerce_to_declared_unsigned(*payload, Some(inner)))),
+                },
+                Value::Enum { ref enum_name, .. } if enum_name == "Option" => value,
+                other => coerce_to_declared_unsigned(other, Some(inner)),
+            };
+        }
+        Some(Type::Generic { name, args })
+            if (name == "Option" || name == "Optional") && args.len() == 1 && is_unsigned_int_type(&args[0]) =>
+        {
+            return match value {
+                Value::Nil => Value::Nil,
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(payload),
+                } if enum_name == "Option" => Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(Box::new(coerce_to_declared_unsigned(*payload, Some(&args[0])))),
+                },
+                Value::Enum { ref enum_name, .. } if enum_name == "Option" => value,
+                other => coerce_to_declared_unsigned(other, Some(&args[0])),
+            };
+        }
+        Some(Type::Simple(type_name)) => type_name,
+        _ => return value,
     };
     let width: u8 = match type_name.as_str() {
         "u8" => 8,
@@ -305,6 +981,12 @@ fn float_to_declared_unsigned(f: f64, width: u8) -> Value {
 /// and non-`bool` / `Option<...>` fields intact. When `init` is `None`,
 /// omitted undefaulted `class` fields preserve `Value::Nil`.
 fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
+    let resolved = super::resolve_declared_type_alias(ty);
+    let mut ty = &resolved;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
+    let value = wrap_result_into_optional(open_present_option(value, Some(ty)), Some(ty));
     if init.is_some() {
         if matches!(init, Some(Expr::ExistsCheck(_))) {
             if let Some(b) = crate::interpreter::interpreter_call::present_value_as_bool_arg(&value, Some(ty)) {
@@ -319,8 +1001,22 @@ fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
             };
         }
     }
-    let value = coerce_to_declared_unsigned(value, Some(ty));
-    coerce_to_declared_float(value, Some(ty))
+    match ty {
+        Type::Array { element, size: None } if matches!(element.as_ref(), Type::Simple(name) if name == "u8") => {
+            pack_u8_array(value)
+        }
+        Type::Array { element, .. } if has_coercible_slot_type(element) => {
+            coerce_to_declared_array(value, element)
+        }
+        Type::Simple(name) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64") => {
+            coerce_to_declared_signed(value, name)
+        }
+        Type::Optional(inner) if is_signed_int_type(inner) => coerce_to_declared_signed_optional(value, inner),
+        _ => {
+            let value = coerce_to_declared_unsigned(value, Some(ty));
+            coerce_to_declared_float(value, Some(ty))
+        }
+    }
 }
 
 pub(crate) fn coerce_to_declared_field_init(
@@ -402,6 +1098,7 @@ fn coerce_store_at_field_place_init(
     };
     let owner = super::place::Place {
         root: field_place.root.clone(),
+        root_instance: field_place.root_instance.clone(),
         projections: owner_projs.to_vec(),
     };
     let Some(class_name) = owner_class_name(env, &owner) else {
@@ -560,11 +1257,36 @@ fn pack_u8_array(value: Value) -> Value {
     };
     let mut bytes = Vec::with_capacity(data.len());
     for element in data.iter() {
+        let element = match element {
+            Value::Enum {
+                enum_name,
+                variant,
+                payload: Some(inner),
+            } if enum_name == "Option" && variant == "Some" => inner.as_ref(),
+            other => other,
+        };
         match element {
-            // Same domain as the packed-array repack after a mutation
-            // (`repack_byte_result`): any integer that fits a byte.
-            Value::UInt { value: byte, .. } if *byte <= 0xFF => bytes.push(*byte as u8),
-            Value::Int(byte) if (0..=0xFF).contains(byte) => bytes.push(*byte as u8),
+            // Truncate numeric elements to u8 (modulo 256), matching
+            // `coerce_to_declared_unsigned` for scalar `u8` and `[u16]`/`[u32]`
+            // element-by-element coercion. Non-numeric values bail out unchanged.
+            Value::UInt { value: byte, .. } => bytes.push(*byte as u8),
+            Value::Int(byte) => bytes.push(*byte as u8),
+            Value::Float(f) => {
+                let crate::semantics::CastNumericResult::Int(v) =
+                    crate::semantics::cast_float_to_numeric(*f, crate::semantics::NumericType::U8)
+                else {
+                    return value;
+                };
+                bytes.push(v as u8);
+            }
+            Value::Float32(f) => {
+                let crate::semantics::CastNumericResult::Int(v) =
+                    crate::semantics::cast_float_to_numeric(*f as f64, crate::semantics::NumericType::U8)
+                else {
+                    return value;
+                };
+                bytes.push(v as u8);
+            }
             _ => return value,
         }
     }
@@ -1023,6 +1745,8 @@ pub(crate) fn exec_node(
                     ));
                 }
                 // Validate and constrain value based on type annotation
+                reject_absent_accessor_into_plain(&value, type_annotation, let_stmt.value.as_ref())?;
+                let value = open_present_option(value, type_annotation);
                 let value = match type_annotation {
                     // `bool` locals take `.?` presence (see `coerce_to_declared_type`).
                     Some(ty @ Type::Simple(type_name)) if matches!(type_name.as_str(), "bool" | "f64" | "f32") => {
@@ -1060,7 +1784,8 @@ pub(crate) fn exec_node(
                         }
                     }
                     Some(Type::Array {
-                        size: Some(size_expr), ..
+                        element,
+                        size: Some(size_expr),
                     }) => {
                         // Fixed-size array: [T; N]
                         // Evaluate the size expression to get a concrete integer
@@ -1089,7 +1814,12 @@ pub(crate) fn exec_node(
                                     )));
                                 }
                                 let data = Arc::unwrap_or_clone(arc_data).into_vec();
-                                Value::FixedSizeArray { size, data }
+                                let fixed = Value::FixedSizeArray { size, data };
+                                if has_coercible_slot_type(element) {
+                                    coerce_to_declared_array(fixed, element)
+                                } else {
+                                    fixed
+                                }
                             }
                             _ => {
                                 let var_name = get_var_name(&let_stmt.pattern);
@@ -1600,6 +2330,10 @@ pub(crate) fn exec_node(
                     if let Value::Function { def, .. } = &value {
                         functions.insert(name.clone(), Arc::clone(def));
                     }
+                    // Mark as a frame-local binding so `interpreter_call`
+                    // Priority 3.9 dispatches directly to the imported callable
+                    // instead of treating a co-compiled duplicate as ambiguous.
+                    env.mark_local(name.clone());
                     env.insert(name.clone(), value.clone());
                     MODULE_GLOBALS.with(|cell| {
                         cell.borrow_mut().insert(name, value);
@@ -1635,9 +2369,9 @@ fn try_assign_module_global_index(
         };
         match container {
             Value::Array(arc) => {
-                let idx = index_val.as_int()? as usize;
                 let arr = Arc::make_mut(arc);
-                arr.assign_index(idx, value);
+                let idx = write_index_value(index_val, arr.len())?;
+                arr.checked_assign_index(idx, value)?;
                 synced_container = Some(container.clone());
                 Ok(None)
             }
@@ -1649,7 +2383,7 @@ fn try_assign_module_global_index(
                 Ok(None)
             }
             Value::Tuple(tuple) => {
-                let idx = index_val.as_int()? as usize;
+                let idx = counted_store_index(index_val, tuple.len(), "tuple")?;
                 if idx >= tuple.len() {
                     let ctx = ErrorContext::new()
                         .with_code(codes::INDEX_OUT_OF_BOUNDS)
@@ -1680,7 +2414,16 @@ fn try_assign_module_global_index(
         let owner = crate::interpreter::CURRENT_EXEC_MODULE
             .with(|cell| cell.borrow().clone())
             .unwrap_or_else(|| Arc::from("<entry>"));
-        crate::interpreter::set_owned_global(&owner, container_name, updated, false);
+        let (target_owner, target_name) = if crate::interpreter::owned_global(&owner, container_name).is_some() {
+            (owner, container_name.to_string())
+        } else if let Some((bound_owner, bound_name)) = crate::interpreter::owner_bindings(&owner)
+            .and_then(|b| b.get(container_name).map(std::borrow::Cow::into_owned))
+        {
+            (bound_owner, bound_name)
+        } else {
+            (owner, container_name.to_string())
+        };
+        crate::interpreter::set_owned_global(&target_owner, &target_name, updated, false);
         if env.scope().is_some() {
             env.refresh_scope(crate::interpreter::owned_globals_snapshot());
         }
@@ -1849,7 +2592,7 @@ fn write_rebound_place(
     if let Some(place) = super::place::resolve_place(target, env, functions, classes, enums, impl_methods)? {
         super::place::refuse_shared_call_root(env, &place)?;
         let value = coerce_store_at_place_init(env, &place, value, classes, None);
-        if super::place::write_place(env, &place, value) {
+        if checked_write_place(env, &place, value)? {
             return Ok(Control::Next);
         }
     }
@@ -1925,7 +2668,7 @@ fn resolve_place_class_name(expr: &Expr, env: &Env) -> Option<String> {
     }
 }
 
-fn resolve_assign_slot_type(target: &Expr, env: &Env, classes: &HashMap<String, Arc<ClassDef>>) -> Option<Type> {
+pub(crate) fn resolve_assign_slot_type(target: &Expr, env: &Env, classes: &HashMap<String, Arc<ClassDef>>) -> Option<Type> {
     match target {
         Expr::Identifier(name) => env
             .declared_slot_type(name)
@@ -2009,8 +2752,12 @@ pub(crate) fn exec_assignment(
         None
     };
     if let Expr::Identifier(name) = &assign.target {
+        if !env.is_local(name) {
+            crate::interpreter::check_unlisted_selective_global(name, env)?;
+        }
         // Check if this is a first-time assignment (implicit declaration)
-        let is_first_assignment = !env.contains_key(name);
+        let is_first_assignment =
+            !env.contains_key(name) && !crate::interpreter::is_bound_imported_global(name, env);
 
         let is_const = CONST_NAMES.with(|cell| cell.borrow().contains(name));
         if is_const {
@@ -2086,11 +2833,21 @@ pub(crate) fn exec_assignment(
         {
             if let Expr::Identifier(lname) = left.as_ref() {
                 if lname == name {
+                    // A function may have written this module variable since
+                    // `env` took its copy; append to the current value. A frame
+                    // without a copy (a method) reads the live value anyway, and
+                    // one put there would count as a new immutable name below.
+                    if !is_first_assignment {
+                        super::place::refresh_module_global_root(env, name);
+                    }
                     let items: Option<&[Expr]> = match right.as_ref() {
                         Expr::Array(v) | Expr::VecLiteral(v) => Some(v.as_slice()),
                         _ => None,
                     };
                     if let Some(items) = items {
+                        // The append changes the list in place: keep the old
+                        // one of a by-value parameter for its caller.
+                        crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, None);
                         if try_array_append_in_place(name, items, env, functions, classes, enums, impl_methods)? {
                             if let Some(v) = env.get(name).cloned() {
                                 sync_module_global_write(env, name, &v);
@@ -2146,14 +2903,22 @@ pub(crate) fn exec_assignment(
         }
 
         // Handle method calls on objects - need to persist mutations to self
+        let slot_ty = resolve_assign_slot_type(&assign.target, env, classes);
         let declared_f32_ty = env
             .is_declared_f32(name)
             .then(|| Type::Simple("f32".to_string()));
+        let expected_ty = declared_f32_ty.clone().or_else(|| slot_ty.clone());
         let (value, update) = {
-            let _expected_guard = super::push_expected_target_type(declared_f32_ty.clone());
+            let _expected_guard = super::push_expected_target_type(expected_ty);
             handle_method_call_with_self_update(&assign.value, env, functions, classes, enums, impl_methods)?
         };
         let value = coerce_to_declared_float(value, declared_f32_ty.as_ref());
+        let value = if assign.op == AssignOp::Assign {
+            reject_absent_accessor_into_plain(&value, slot_ty.as_ref(), Some(&assign.value))?;
+            coerce_to_declared_type(value, slot_ty.as_ref())
+        } else {
+            value
+        };
         // `self = ..` in a plain method, or `p = ..` of a by-value struct
         // parameter: keep the value it replaces, so the caller's write-back
         // never sees the new one (no-op for any other binding).
@@ -2212,19 +2977,34 @@ pub(crate) fn exec_assignment(
         Ok(Control::Next)
     } else if let Expr::FieldAccess { receiver, field } = &assign.target {
         // Handle field assignment: obj.field = value
-        let value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
+        let field_expected_ty = if assign.op == AssignOp::Assign {
+            resolve_assign_slot_type(&assign.target, env, classes)
+        } else {
+            None
+        };
+        let value = {
+            let _expected_guard = super::push_expected_target_type(field_expected_ty);
+            evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?
+        };
         // A plain method's value receiver: keep a container / nested struct
         // this store replaces, so it does not reach the caller (no-op unless
         // the target is a `self.f...` chain inside such a method frame).
         crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, Some(&value));
         // Get the object name (must be an identifier for now)
         if let Expr::Identifier(obj_name) = receiver.as_ref() {
+            if !env.is_local(obj_name) {
+                crate::interpreter::check_unlisted_selective_global(obj_name, env)?;
+            }
             if forward_field_setter(obj_name, field, &value, env, functions, classes, enums, impl_methods)? {
                 return Ok(Control::Next);
             }
             if let Some(obj_val) = env.remove(obj_name).map(Value::into_option_payload) {
                 match obj_val {
                     Value::ClassInstance(instance) => {
+                        if let Err(err) = check_unit_field_write(instance.class(), field) {
+                            env.insert(obj_name.clone(), Value::ClassInstance(instance));
+                            return Err(err);
+                        }
                         let value = coerce_to_declared_field_init(
                             instance.class(),
                             field,
@@ -2236,6 +3016,10 @@ pub(crate) fn exec_assignment(
                         env.insert(obj_name.clone(), Value::ClassInstance(instance));
                     }
                     Value::Object { class, mut fields } => {
+                        if let Err(err) = check_unit_field_write(&class, field) {
+                            env.insert(obj_name.clone(), Value::Object { class, fields });
+                            return Err(err);
+                        }
                         {
                             let bf_check = Value::Object {
                                 class: class.clone(),
@@ -2249,6 +3033,13 @@ pub(crate) fn exec_assignment(
                         let value = coerce_to_declared_field_init(&class, field, value, classes, Some(&assign.value));
                         Arc::make_mut(&mut fields).insert(field.clone(), value);
                         env.insert(obj_name.clone(), Value::Object { class, fields });
+                    }
+                    Value::Unit { value: uv, suffix, family } => {
+                        let unit_name = family.clone().unwrap_or_else(|| suffix.clone());
+                        env.insert(obj_name.clone(), Value::Unit { value: uv, suffix, family });
+                        return Err(CompileError::semantic(format!(
+                            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                        )));
                     }
                     other => {
                         env.insert(obj_name.clone(), other);
@@ -2270,6 +3061,7 @@ pub(crate) fn exec_assignment(
                 if let Some(obj_val) = global_obj.map(Value::into_option_payload) {
                     match obj_val {
                         Value::ClassInstance(instance) => {
+                            check_unit_field_write(instance.class(), field)?;
                             let value = coerce_to_declared_field_init(
                                 instance.class(),
                                 field,
@@ -2285,6 +3077,7 @@ pub(crate) fn exec_assignment(
                             Ok(Control::Next)
                         }
                         Value::Object { class, mut fields } => {
+                            check_unit_field_write(&class, field)?;
                             {
                                 let bf_check = Value::Object {
                                     class: class.clone(),
@@ -2304,6 +3097,12 @@ pub(crate) fn exec_assignment(
                                     .insert(obj_name.clone(), Value::Object { class, fields });
                             });
                             Ok(Control::Next)
+                        }
+                        Value::Unit { suffix, family, .. } => {
+                            let unit_name = family.unwrap_or(suffix);
+                            Err(CompileError::semantic(format!(
+                                "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                            )))
                         }
                         _ => {
                             let ctx = ErrorContext::new()
@@ -2353,8 +3152,8 @@ pub(crate) fn exec_assignment(
                     // used to run first, so `d["k"].v = 2` on a dict died with
                     // "cannot convert string to int" before the place path
                     // below could handle it.
-                    let idx = index_value.as_int()? as usize;
                     let items = Arc::make_mut(&mut values);
+                    let idx = counted_store_index(&index_value, items.len(), "array")?;
                     if idx >= items.len() {
                         let ctx = ErrorContext::new()
                             .with_code(codes::INVALID_ASSIGNMENT)
@@ -2366,6 +3165,7 @@ pub(crate) fn exec_assignment(
                     }
                     match items[idx].clone() {
                         Value::ClassInstance(instance) => {
+                            check_unit_field_write(instance.class(), field)?;
                             let value = coerce_to_declared_field_init(
                                 instance.class(),
                                 field,
@@ -2379,11 +3179,18 @@ pub(crate) fn exec_assignment(
                             Ok(Control::Next)
                         }
                         Value::Object { class, mut fields } => {
+                            check_unit_field_write(&class, field)?;
                             let value = coerce_to_declared_field_init(&class, field, value, classes, Some(&assign.value));
                             Arc::make_mut(&mut fields).insert(field.clone(), value);
                             items[idx] = Value::Object { class, fields };
                             env.insert(array_name.clone(), Value::Array(values));
                             Ok(Control::Next)
+                        }
+                        Value::Unit { suffix, family, .. } => {
+                            let unit_name = family.unwrap_or(suffix);
+                            Err(CompileError::semantic(format!(
+                                "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                            )))
                         }
                         other => {
                             let ctx = ErrorContext::new()
@@ -2406,13 +3213,14 @@ pub(crate) fn exec_assignment(
                     if env.contains_key(array_name) {
                         let place = super::place::Place {
                             root: array_name.clone(),
+                            root_instance: None,
                             projections: vec![
                                 super::place::Projection::Index(index_value),
                                 super::place::Projection::Field(field.clone()),
                             ],
                         };
                         let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
-                        if super::place::write_place(env, &place, value) {
+                        if checked_write_place(env, &place, value)? {
                             return Ok(Control::Next);
                         }
                     }
@@ -2436,7 +3244,7 @@ pub(crate) fn exec_assignment(
                     super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
                 {
                     let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
-                    if super::place::write_place(env, &place, value) {
+                    if checked_write_place(env, &place, value)? {
                         return Ok(Control::Next);
                     }
                 }
@@ -2492,6 +3300,10 @@ pub(crate) fn exec_assignment(
                                     // reference (SIMPLE_INTERP_CLASS_REF carrier): mutate
                                     // the instance in place so every alias observes it.
                                     Value::ClassInstance(inner_inst) => {
+                                        if let Err(err) = check_unit_field_write(inner_inst.class(), field) {
+                                            env.insert(obj_name.clone(), Value::Object { class, fields });
+                                            return Err(err);
+                                        }
                                         let value = coerce_to_declared_field_init(
                                             inner_inst.class(),
                                             field,
@@ -2502,6 +3314,13 @@ pub(crate) fn exec_assignment(
                                         inner_inst.set_field(field.clone(), value);
                                         env.insert(obj_name.clone(), Value::Object { class, fields });
                                         Ok(Control::Next)
+                                    }
+                                    Value::Unit { suffix, family, .. } => {
+                                        let unit_name = family.unwrap_or(suffix);
+                                        env.insert(obj_name.clone(), Value::Object { class, fields });
+                                        Err(CompileError::semantic(format!(
+                                            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                                        )))
                                     }
                                     _ => {
                                         let ctx = ErrorContext::new()
@@ -2533,6 +3352,7 @@ pub(crate) fn exec_assignment(
                             let inner_val = instance.field(inner_field);
                             let result = match inner_val {
                                 Some(Value::ClassInstance(inner_inst)) => {
+                                    check_unit_field_write(inner_inst.class(), field)?;
                                     let value = coerce_to_declared_field_init(
                                         inner_inst.class(),
                                         field,
@@ -2547,6 +3367,7 @@ pub(crate) fn exec_assignment(
                                     class: inner_class,
                                     fields: inner_fields,
                                 }) => {
+                                    check_unit_field_write(&inner_class, field)?;
                                     let mut inner_fields = inner_fields;
                                     let value = coerce_to_declared_field_init(
                                         &inner_class,
@@ -2564,6 +3385,12 @@ pub(crate) fn exec_assignment(
                                         },
                                     );
                                     Ok(Control::Next)
+                                }
+                                Some(Value::Unit { suffix, family, .. }) => {
+                                    let unit_name = family.unwrap_or(suffix);
+                                    Err(CompileError::semantic(format!(
+                                        "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                                    )))
                                 }
                                 Some(_) => {
                                     let ctx = ErrorContext::new()
@@ -2618,7 +3445,7 @@ pub(crate) fn exec_assignment(
                     super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
                 {
                     let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
-                    if super::place::write_place(env, &place, value) {
+                    if checked_write_place(env, &place, value)? {
                         return Ok(Control::Next);
                     }
                 }
@@ -2639,7 +3466,7 @@ pub(crate) fn exec_assignment(
                 super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
             {
                 let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
-                if super::place::write_place(env, &place, value) {
+                if checked_write_place(env, &place, value)? {
                     return Ok(Control::Next);
                 }
             }
@@ -2654,8 +3481,27 @@ pub(crate) fn exec_assignment(
     } else if let Expr::Index { receiver, index } = &assign.target {
         // Handle index assignment: arr[i] = value or dict["key"] = value or self.dict[key] = value
         let mut value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
-        if let Some(elem) = super::numeric_array::static_kind(receiver, env, functions, classes).and_then(|kind| kind.element()) {
-            value = elem.checked_element(value)?;
+        let receiver_numeric_elem = super::numeric_array::static_kind(receiver, env, functions, classes)
+            .and_then(|kind| kind.element());
+        let receiver_is_float_array = receiver_numeric_elem
+            .is_some_and(|elem| matches!(elem, super::numeric_array::NumericKind::F32 | super::numeric_array::NumericKind::F64));
+        if let Some(elem) = receiver_numeric_elem {
+            let allow_int_widen = matches!(
+                &assign.value,
+                Expr::Integer(_) | Expr::TypedInteger(_, _)
+            ) || super::numeric_array::static_kind(&assign.value, env, functions, classes)
+                == Some(super::numeric_array::NumericKind::INTEGER);
+            value = elem.checked_element(value, allow_int_widen)?;
+        }
+        if assign.op == AssignOp::Assign && !receiver_is_float_array {
+            if let Some(slot_ty) = resolve_assign_slot_type(&assign.target, env, classes) {
+                let resolved_slot = super::resolve_declared_type_alias(&slot_ty);
+                if let Some(inner) = flat_optional_inner(&resolved_slot) {
+                    value = normalize_optional_array_element(value, inner);
+                } else {
+                    value = coerce_to_declared_type(value, Some(&slot_ty));
+                }
+            }
         }
         // A call-result root (`get()[i()] = v`): evaluate the call once after
         // the RHS, then the indices, and write through the bound result.
@@ -2676,7 +3522,7 @@ pub(crate) fn exec_assignment(
                 super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
             {
                 super::place::refresh_module_global_root(env, &place.root);
-                if super::place::write_place(env, &place, value) {
+                if checked_write_place(env, &place, value)? {
                     return Ok(Control::Next);
                 }
                 let ctx = ErrorContext::new()
@@ -2708,6 +3554,9 @@ pub(crate) fn exec_assignment(
 
         // Case 1: Plain identifier: arr[i] = value
         if let Expr::Identifier(container_name) = receiver.as_ref() {
+            if !env.is_local(container_name) {
+                crate::interpreter::check_unlisted_selective_global(container_name, env)?;
+            }
             // Same-file module variables live in both the evaluation env and
             // MODULE_GLOBALS. Identifier reads deliberately treat
             // MODULE_GLOBALS as authoritative for a non-local binding (see
@@ -2750,14 +3599,19 @@ pub(crate) fn exec_assignment(
                 && matches!(env.get(container_name), Some(Value::Array(_)))
                 && super::interpreter_helpers::owns_global_binding(container_name, env)
             {
-                let idx = index_val.as_int()? as usize;
+                let len = match env.get(container_name) {
+                    Some(Value::Array(items)) => items.len(),
+                    _ => 0,
+                };
+                let idx = write_index_value(&index_val, len)?;
                 if super::interpreter_helpers::release_global_aliases(container_name, env) {
                     if let Some(Value::Array(arc)) = env.get_mut(container_name) {
                         crate::perf_counters::bump(&crate::perf_counters::INDEX_STORE_GLOBAL_IN_PLACE, 1);
-                        Arc::make_mut(arc).assign_index(idx, value);
+                        let res = Arc::make_mut(arc).checked_assign_index(idx, value);
                         let current = Value::Array(Arc::clone(arc));
                         super::interpreter_helpers::sync_flat_global(container_name, &current);
                         env.refresh_scope(crate::interpreter::owned_globals_snapshot());
+                        res?;
                         return Ok(Control::Next);
                     }
                     // Unreachable (release promoted the binding), but never
@@ -2787,23 +3641,16 @@ pub(crate) fn exec_assignment(
                     match slot {
                         Value::ByteArray(arc) => {
                             if let Some(bytes) = Arc::get_mut(arc) {
-                                let idx = index_val.as_int()? as usize;
                                 let byte = value.as_int()? as u8;
-                                if idx < bytes.len() {
-                                    bytes[idx] = byte;
-                                } else {
-                                    while bytes.len() < idx {
-                                        bytes.push(0);
-                                    }
-                                    bytes.push(byte);
-                                }
+                                let idx = write_index_value(&index_val, bytes.len())?;
+                                bytes[idx] = byte;
                                 return Ok(Control::Next);
                             }
                         }
                         Value::Array(arc) => {
                             if let Some(arr) = Arc::get_mut(arc) {
-                                let idx = index_val.as_int()? as usize;
-                                arr.assign_index(idx, value);
+                                let idx = write_index_value(&index_val, arr.len())?;
+                                arr.checked_assign_index(idx, value)?;
                                 return Ok(Control::Next);
                             }
                         }
@@ -2836,14 +3683,14 @@ pub(crate) fn exec_assignment(
                             crate::perf_counters::trace_array("index_store_cow", container_name, arc.len());
                         }
                         let arr = Arc::make_mut(&mut arc);
-                        let idx = index_val.as_int()? as usize;
-                        arr.assign_index(idx, value);
+                        let idx = write_index_value(&index_val, arr.len())?;
+                        arr.checked_assign_index(idx, value)?;
                         Value::Array(arc)
                     }
                     // Fixed-size array module state (`var t: [T; N]`): in-bounds
                     // element write only; the size is part of the type.
                     Value::FixedSizeArray { size, mut data } => {
-                        let idx = index_val.as_int()? as usize;
+                        let idx = counted_store_index(&index_val, data.len(), "array")?;
                         if idx >= data.len() {
                             let ctx = ErrorContext::new()
                                 .with_code(codes::INDEX_OUT_OF_BOUNDS)
@@ -2865,17 +3712,10 @@ pub(crate) fn exec_assignment(
                     // `Value::ByteArray`; `var buf = rt_bytes_alloc(n); buf[i] = b`
                     // must work like the field paths below. Frozen stays rejected.
                     Value::ByteArray(mut arc) => {
-                        let idx = index_val.as_int()? as usize;
                         let byte = value.as_int()? as u8;
                         let bytes = Arc::make_mut(&mut arc);
-                        if idx < bytes.len() {
-                            bytes[idx] = byte;
-                        } else {
-                            while bytes.len() < idx {
-                                bytes.push(0);
-                            }
-                            bytes.push(byte);
-                        }
+                        let idx = write_index_value(&index_val, bytes.len())?;
+                        bytes[idx] = byte;
                         Value::ByteArray(arc)
                     }
                     Value::Dict(mut dict) => {
@@ -2885,7 +3725,7 @@ pub(crate) fn exec_assignment(
                         Value::Dict(dict)
                     }
                     Value::Tuple(mut tup) => {
-                        let idx = index_val.as_int()? as usize;
+                        let idx = counted_store_index(&index_val, tup.len(), "tuple")?;
                         if idx < tup.len() {
                             tup[idx] = value;
                             Value::Tuple(tup)
@@ -3013,8 +3853,8 @@ pub(crate) fn exec_assignment(
                                 match slot {
                                     Value::Array(arc) => {
                                         if let Some(arr) = Arc::get_mut(arc) {
-                                            let idx = index_val.as_int()? as usize;
-                                            arr.assign_index(idx, value);
+                                            let idx = write_index_value(&index_val, arr.len())?;
+                                            arr.checked_assign_index(idx, value)?;
                                             return Ok(Control::Next);
                                         }
                                     }
@@ -3025,16 +3865,9 @@ pub(crate) fn exec_assignment(
                                     // 33 MB fill loop into a hang.
                                     Value::ByteArray(arc) => {
                                         if let Some(bytes) = Arc::get_mut(arc) {
-                                            let idx = index_val.as_int()? as usize;
                                             let byte = value.as_int()? as u8;
-                                            if idx < bytes.len() {
-                                                bytes[idx] = byte;
-                                            } else {
-                                                while bytes.len() < idx {
-                                                    bytes.push(0);
-                                                }
-                                                bytes.push(byte);
-                                            }
+                                            let idx = write_index_value(&index_val, bytes.len())?;
+                                            bytes[idx] = byte;
                                             return Ok(Control::Next);
                                         }
                                     }
@@ -3062,16 +3895,13 @@ pub(crate) fn exec_assignment(
                             // taking the field lock: index_val could reference this
                             // same instance, and re-entering its RwLock inside
                             // field_mut would deadlock.
-                            let pre_idx = index_val.as_int().ok().map(|v| v as usize);
                             let pre_key = index_val.to_key_string();
                             let mutated = instance.field_mut(field_name, |slot| -> Result<(), CompileError> {
                                 match slot {
                                     Value::Array(arc) => {
-                                        let idx = pre_idx.ok_or_else(|| {
-                                            CompileError::semantic("array index must be an integer".to_string())
-                                        })?;
                                         let arr = Arc::make_mut(arc);
-                                        arr.assign_index(idx, value.clone());
+                                        let idx = write_index_value(&index_val, arr.len())?;
+                                        arr.checked_assign_index(idx, value.clone())?;
                                         Ok(())
                                     }
                                     // A buffer handed back by a runtime allocator
@@ -3087,28 +3917,17 @@ pub(crate) fn exec_assignment(
                                     // Frozen variants are deliberately NOT accepted:
                                     // rejecting a write to a frozen buffer is correct.
                                     Value::ByteArray(arc) => {
-                                        let idx = pre_idx.ok_or_else(|| {
-                                            CompileError::semantic("array index must be an integer".to_string())
-                                        })?;
                                         let byte = value.as_int()? as u8;
                                         let bytes = Arc::make_mut(arc);
-                                        if idx < bytes.len() {
-                                            bytes[idx] = byte;
-                                        } else {
-                                            while bytes.len() < idx {
-                                                bytes.push(0);
-                                            }
-                                            bytes.push(byte);
-                                        }
+                                        let idx = write_index_value(&index_val, bytes.len())?;
+                                        bytes[idx] = byte;
                                         Ok(())
                                     }
                                     // A fixed-size array has a declared length that an
                                     // index assignment must not change, so an
                                     // out-of-range index is an error rather than a grow.
                                     Value::FixedSizeArray { data, .. } => {
-                                        let idx = pre_idx.ok_or_else(|| {
-                                            CompileError::semantic("array index must be an integer".to_string())
-                                        })?;
+                                        let idx = counted_store_index(&index_val, data.len(), "array")?;
                                         if idx < data.len() {
                                             data[idx] = value.clone();
                                             Ok(())
@@ -3133,9 +3952,7 @@ pub(crate) fn exec_assignment(
                                         Ok(())
                                     }
                                     Value::Tuple(tup) => {
-                                        let idx = pre_idx.ok_or_else(|| {
-                                            CompileError::semantic("tuple index must be an integer".to_string())
-                                        })?;
+                                        let idx = counted_store_index(&index_val, tup.len(), "tuple")?;
                                         if idx < tup.len() {
                                             tup[idx] = value.clone();
                                             Ok(())
@@ -3191,8 +4008,8 @@ pub(crate) fn exec_assignment(
                                 let new_container = match container {
                                     Value::Array(mut arc) => {
                                         let arr = Arc::make_mut(&mut arc);
-                                        let idx = index_val.as_int()? as usize;
-                                        arr.assign_index(idx, value);
+                                        let idx = write_index_value(&index_val, arr.len())?;
+                                        arr.checked_assign_index(idx, value)?;
                                         Value::Array(arc)
                                     }
                                     // Same runtime-allocator buffer case as the
@@ -3201,21 +4018,14 @@ pub(crate) fn exec_assignment(
                                     // not a `Value::Array`). Frozen variants stay
                                     // rejected on purpose.
                                     Value::ByteArray(mut arc) => {
-                                        let idx = index_val.as_int()? as usize;
                                         let byte = value.as_int()? as u8;
                                         let bytes = Arc::make_mut(&mut arc);
-                                        if idx < bytes.len() {
-                                            bytes[idx] = byte;
-                                        } else {
-                                            while bytes.len() < idx {
-                                                bytes.push(0);
-                                            }
-                                            bytes.push(byte);
-                                        }
+                                        let idx = write_index_value(&index_val, bytes.len())?;
+                                        bytes[idx] = byte;
                                         Value::ByteArray(arc)
                                     }
                                     Value::FixedSizeArray { mut data, size } => {
-                                        let idx = index_val.as_int()? as usize;
+                                        let idx = counted_store_index(&index_val, data.len(), "array")?;
                                         if idx < data.len() {
                                             data[idx] = value;
                                             Value::FixedSizeArray { data, size }
@@ -3241,7 +4051,7 @@ pub(crate) fn exec_assignment(
                                         Value::Dict(dict)
                                     }
                                     Value::Tuple(mut tup) => {
-                                        let idx = index_val.as_int()? as usize;
+                                        let idx = counted_store_index(&index_val, tup.len(), "tuple")?;
                                         if idx < tup.len() {
                                             tup[idx] = value;
                                             Value::Tuple(tup)
@@ -3344,8 +4154,8 @@ pub(crate) fn exec_assignment(
                         match slot {
                             Value::Array(arc) => {
                                 let arr = Arc::make_mut(arc);
-                                let idx = index_val.as_int()? as usize;
-                                arr.assign_index(idx, value);
+                                let idx = write_index_value(&index_val, arr.len())?;
+                                arr.checked_assign_index(idx, value)?;
                             }
                             // Same runtime-allocator buffer case as the
                             // ClassInstance path above (`rt_byte_array_new` /
@@ -3353,20 +4163,13 @@ pub(crate) fn exec_assignment(
                             // not a `Value::Array`). Frozen variants stay
                             // rejected on purpose.
                             Value::ByteArray(arc) => {
-                                let idx = index_val.as_int()? as usize;
                                 let byte = value.as_int()? as u8;
                                 let bytes = Arc::make_mut(arc);
-                                if idx < bytes.len() {
-                                    bytes[idx] = byte;
-                                } else {
-                                    while bytes.len() < idx {
-                                        bytes.push(0);
-                                    }
-                                    bytes.push(byte);
-                                }
+                                let idx = write_index_value(&index_val, bytes.len())?;
+                                bytes[idx] = byte;
                             }
                             Value::FixedSizeArray { data, .. } => {
-                                let idx = index_val.as_int()? as usize;
+                                let idx = counted_store_index(&index_val, data.len(), "array")?;
                                 if idx < data.len() {
                                     data[idx] = value;
                                 } else {
@@ -3425,7 +4228,7 @@ pub(crate) fn exec_assignment(
                     super::place::resolve_place(receiver, env, functions, classes, enums, impl_methods)?
                 {
                     place.projections.push(super::place::Projection::Index(index_val));
-                    if super::place::write_place(env, &place, value) {
+                    if checked_write_place(env, &place, value)? {
                         return Ok(Control::Next);
                     }
                 }
@@ -3455,7 +4258,7 @@ pub(crate) fn exec_assignment(
                     super::place::resolve_place(receiver, env, functions, classes, enums, impl_methods)?
                 {
                     place.projections.push(super::place::Projection::Index(index_val));
-                    if super::place::write_place(env, &place, value) {
+                    if checked_write_place(env, &place, value)? {
                         return Ok(Control::Next);
                     }
                 }
@@ -3486,7 +4289,7 @@ pub(crate) fn exec_assignment(
                 super::place::resolve_place(receiver, env, functions, classes, enums, impl_methods)?
             {
                 place.projections.push(super::place::Projection::Index(index_val));
-                if super::place::write_place(env, &place, value) {
+                if checked_write_place(env, &place, value)? {
                     return Ok(Control::Next);
                 }
             }
@@ -3578,14 +4381,23 @@ fn try_array_append_in_place(
         return Ok(false);
     }
     // Only fire when the current binding is a Value::Array.
-    if !matches!(env.get(name), Some(Value::Array(_))) {
+    match env.get(name) {
+        Some(Value::Array(arr)) if arr.float_kind().is_none() => {}
+        _ => return Ok(false),
+    }
+    if env
+        .numeric_kind(name)
+        .and_then(|kind| kind.float_element())
+        .is_some()
+    {
         return Ok(false);
     }
     // Evaluate all RHS elements first (so any side effects run before we take
     // ownership of the LHS array).
     let mut evaluated: Vec<Value> = Vec::with_capacity(items.len());
     for item in items {
-        evaluated.push(evaluate_expr(item, env, functions, classes, enums, impl_methods)?);
+        let val = evaluate_expr(item, env, functions, classes, enums, impl_methods)?;
+        evaluated.push(coerce_to_named_list_element(env, name, false, val));
     }
     // Re-check after side effects in case RHS evaluation rebound `name`.
     if let Some(Value::Array(arc)) = env.remove(name) {
@@ -3721,7 +4533,7 @@ fn augmented_through_place(
         None => rhs_value,
     };
     let new_value = coerce_store_at_place(env, &place, new_value, classes);
-    if super::place::write_place(env, &place, new_value) {
+    if checked_write_place(env, &place, new_value)? {
         return Ok(Some(Control::Next));
     }
     let ctx = ErrorContext::new()
@@ -3739,9 +4551,10 @@ pub(crate) fn exec_augmented_assignment(
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
     lazy_assign_target(&assign.target, env, functions, classes)?;
-    // `self.items += [v]` in a plain method replaces the container (the JIT
-    // builds a new array): keep the old handle before any in-place append.
-    if matches!(&assign.target, Expr::FieldAccess { .. }) {
+    // `self.items += [v]` in a plain method and `p += [v]` of a by-value
+    // parameter replace the container (the JIT builds a new array): keep the
+    // old handle before any in-place append.
+    if matches!(&assign.target, Expr::FieldAccess { .. } | Expr::Identifier(_)) {
         crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, None);
     }
     // Check if this is a suspension assignment that needs await
@@ -3786,6 +4599,8 @@ pub(crate) fn exec_augmented_assignment(
         // Only the non-suspending AddAssign case qualifies: the semantics of `~+=`
         // on arrays are not defined and field/index targets are handled below.
         if matches!(assign.op, AssignOp::AddAssign) {
+            // As in `exec_assignment`: append to the current module value.
+            super::place::refresh_module_global_root(env, name);
             let items: Option<&[Expr]> = match &assign.value {
                 Expr::Array(v) | Expr::VecLiteral(v) => Some(v.as_slice()),
                 _ => None,
@@ -3824,13 +4639,15 @@ pub(crate) fn exec_augmented_assignment(
         }
 
         // Evaluate the RHS (unless the string fast path already did it)
+        let slot_ty = resolve_assign_slot_type(&assign.target, env, classes);
         let declared_f32_ty = env
             .is_declared_f32(name)
             .then(|| Type::Simple("f32".to_string()));
+        let expected_ty = declared_f32_ty.clone().or_else(|| slot_ty.clone());
         let mut rhs_value = match pre_evaluated_rhs {
             Some(v) => v,
             None => {
-                let _expected_guard = super::push_expected_target_type(declared_f32_ty.clone());
+                let _expected_guard = super::push_expected_target_type(expected_ty);
                 evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?
             }
         };
@@ -3872,6 +4689,7 @@ pub(crate) fn exec_augmented_assignment(
             rhs_value
         };
         let new_value = coerce_to_declared_float(new_value, declared_f32_ty.as_ref());
+        let new_value = coerce_to_declared_type(new_value, slot_ty.as_ref());
 
         // A non-local name that lives in MODULE_GLOBALS (every top-level `var`)
         // is read back from there (expr/literals.rs), so sync it like the plain
@@ -3906,6 +4724,10 @@ pub(crate) fn exec_augmented_assignment(
             if let Some(obj_val) = env.remove(obj_name).map(Value::into_option_payload) {
                 match obj_val {
                     Value::Object { class, mut fields } => {
+                        if let Err(err) = check_unit_field_write(&class, field) {
+                            env.insert(obj_name.clone(), Value::Object { class, fields });
+                            return Err(err);
+                        }
                         let new_value = if let Some(op) = bin_op {
                             let current = fields
                                 .get(field)
@@ -3934,6 +4756,10 @@ pub(crate) fn exec_augmented_assignment(
                         Ok(Control::Next)
                     }
                     Value::ClassInstance(instance) => {
+                        if let Err(err) = check_unit_field_write(instance.class(), field) {
+                            env.insert(obj_name.clone(), Value::ClassInstance(instance));
+                            return Err(err);
+                        }
                         let new_value = if let Some(op) = bin_op {
                             let current = instance
                                 .field(field)
@@ -3959,6 +4785,13 @@ pub(crate) fn exec_augmented_assignment(
                         env.insert(obj_name.clone(), Value::ClassInstance(instance));
                         Ok(Control::Next)
                     }
+                    Value::Unit { value: uv, suffix, family } => {
+                        let unit_name = family.clone().unwrap_or_else(|| suffix.clone());
+                        env.insert(obj_name.clone(), Value::Unit { value: uv, suffix, family });
+                        Err(CompileError::semantic(format!(
+                            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                        )))
+                    }
                     other => {
                         env.insert(obj_name.clone(), other);
                         let ctx = ErrorContext::new()
@@ -3975,6 +4808,7 @@ pub(crate) fn exec_augmented_assignment(
                 if let Some(obj_val) = global_obj.map(Value::into_option_payload) {
                     match obj_val {
                         Value::Object { class, mut fields } => {
+                            check_unit_field_write(&class, field)?;
                             let new_value = if let Some(op) = bin_op {
                                 let current = fields
                                     .get(field)
@@ -4006,6 +4840,7 @@ pub(crate) fn exec_augmented_assignment(
                             Ok(Control::Next)
                         }
                         Value::ClassInstance(instance) => {
+                            check_unit_field_write(instance.class(), field)?;
                             let new_value = if let Some(op) = bin_op {
                                 let current = instance
                                     .field(field)
@@ -4033,6 +4868,12 @@ pub(crate) fn exec_augmented_assignment(
                                     .insert(obj_name.clone(), Value::ClassInstance(instance));
                             });
                             Ok(Control::Next)
+                        }
+                        Value::Unit { suffix, family, .. } => {
+                            let unit_name = family.unwrap_or(suffix);
+                            Err(CompileError::semantic(format!(
+                                "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                            )))
                         }
                         _ => {
                             let ctx = ErrorContext::new()
@@ -5439,5 +6280,273 @@ mod block_enum_static_cost_tests {
             panic!("no Opt group");
         };
         assert_eq!(group.len(), 4);
+    }
+
+    #[test]
+    fn array_store_rejects_bool_float_text_and_struct_indices() {
+        let cases = [
+            (
+                "bool literal",
+                "fn probe() -> i64:\n    var xs = [1, 2]\n    xs[true] = 9\n    xs[1]\nmain = probe()\n",
+            ),
+            (
+                "bool param",
+                "struct One:\n    n: i64\nfn put(i: bool):\n    var xs = [One(n: 0)]\n    xs[i] = One(n: 1)\nfn main():\n    put(false)\n",
+            ),
+            (
+                "f64 param",
+                "struct One:\n    n: i64\nfn put(i: f64):\n    var xs = [One(n: 0)]\n    xs[i] = One(n: 1)\nfn main():\n    put(0.0)\n",
+            ),
+            (
+                "struct param",
+                "struct One:\n    n: i64\nfn put(i: One):\n    var xs = [One(n: 0)]\n    xs[i] = One(n: 1)\nfn main():\n    put(One(n: 0))\n",
+            ),
+            (
+                "text param",
+                "struct One:\n    n: i64\nfn put(i: text):\n    var xs = [One(n: 0)]\n    xs[i] = One(n: 1)\nfn main():\n    put(\"0\")\n",
+            ),
+            (
+                "compound bool",
+                "fn probe() -> i64:\n    var xs = [1, 2]\n    xs[true] += 5\n    xs[1]\nmain = probe()\n",
+            ),
+            (
+                "field array bool",
+                "class Box:\n    xs: [i64]\n    me put():\n        self.xs[true] = 9\nfn main():\n    var b = Box(xs: [1, 2])\n    b.put()\n",
+            ),
+            (
+                "nested grid bool",
+                "fn probe() -> i64:\n    var g = [[1, 2], [3, 4]]\n    g[true][0] = 9\n    g[1][0]\nmain = probe()\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let module = simple_parser::Parser::new(src).parse().expect("parse");
+            let err = crate::interpreter::evaluate_module(&module.items)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected non-integer array store index to be refused"));
+            let msg = err.to_string();
+            let accepted_msg = msg.contains("must be an integer")
+                || (label == "compound bool" && msg.contains("cannot index array with type `bool`"));
+            assert!(accepted_msg, "{label}: unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn array_store_accepts_integer_indices_and_stops_on_u64_max() {
+        let ok_src = "\
+fn probe() -> i64:
+    var xs = [10, 20, 30]
+    val i: u64 = 1u64
+    val j: u8 = 2u8
+    xs[0] = 1
+    xs[i] = 2
+    xs[j] = 3
+    xs[-1] = 4
+    xs[0] + xs[1] + xs[2]
+main = probe()
+";
+        let module = simple_parser::Parser::new(ok_src).parse().expect("parse");
+        assert_eq!(crate::interpreter::evaluate_module(&module.items).expect("eval"), 7);
+
+        let oob_src = "\
+fn probe() -> i64:
+    var xs = [1, 2]
+    val i: u64 = 0u64
+    xs[i - 1u64] = 9
+    xs[1]
+main = probe()
+";
+        let module = simple_parser::Parser::new(oob_src).parse().expect("parse");
+        let err = crate::interpreter::evaluate_module(&module.items)
+            .err()
+            .expect("u64::MAX must be out of bounds, not element -1");
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "unexpected u64::MAX error: {err}"
+        );
+    }
+
+    #[test]
+    fn array_coercion_clean_mask_matches_predicate_exhaustively() {
+        use crate::value::ArrayData;
+        let sample_values: Vec<Value> = vec![
+            Value::Int(0),
+            Value::Int(127),
+            Value::Int(-128),
+            Value::Int(128),
+            Value::Int(32767),
+            Value::Int(40000),
+            Value::Int(i32::MAX as i64),
+            Value::Int(i32::MAX as i64 + 1),
+            Value::Int(i64::MIN),
+            Value::UInt { value: 7, width: 8 },
+            Value::UInt { value: 7, width: 16 },
+            Value::UInt { value: 7, width: 32 },
+            Value::UInt { value: 7, width: 64 },
+            Value::Float(1.5),
+            Value::Float32(1.5),
+            Value::Bool(true),
+            Value::Nil,
+            Value::Symbol("sym".into()),
+            Value::text("hello"),
+            Value::Enum {
+                enum_name: "Option".into(),
+                variant: "Some".into(),
+                payload: Some(Box::new(Value::Int(3))),
+            },
+            Value::Enum {
+                enum_name: "Option".into(),
+                variant: "None".into(),
+                payload: None,
+            },
+            Value::Enum {
+                enum_name: "Option".into(),
+                variant: "Some".into(),
+                payload: None,
+            },
+            Value::Enum {
+                enum_name: "Color".into(),
+                variant: "Red".into(),
+                payload: None,
+            },
+            Value::array(vec![Value::Int(1)]),
+        ];
+        let scalar_names = [
+            "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "text",
+        ];
+        for v in &sample_values {
+            let mask = ArrayData::elem_clean_mask(v);
+            for name in scalar_names {
+                let ty = Type::Simple(name.to_string());
+                let bit = clean_bit_for_declared_element(&ty);
+                assert_ne!(bit, 0, "expected bit for {name}");
+                let expected_clean = !value_needs_declared_coercion(v, &ty);
+                assert_eq!(
+                    (mask & bit) == bit,
+                    expected_clean,
+                    "scalar mismatch for value={v:?}, type={name}, mask={mask:#x}, bit={bit:#x}"
+                );
+
+                let opt_ty = Type::Optional(Box::new(ty.clone()));
+                let opt_bit = clean_bit_for_declared_element(&opt_ty);
+                assert_ne!(opt_bit, 0, "expected opt bit for {name}?");
+                let inner = flat_optional_inner(&opt_ty).expect("flat optional");
+                let expected_opt_clean = !(matches!(v, Value::Enum { enum_name, .. } if enum_name == "Option")
+                    || (!matches!(v, Value::Nil) && value_needs_declared_coercion(v, inner)));
+                assert_eq!(
+                    (mask & opt_bit) == opt_bit,
+                    expected_opt_clean,
+                    "optional mismatch for value={v:?}, type={name}?, mask={mask:#x}, bit={opt_bit:#x}"
+                );
+            }
+            // Non-scalar optional `[Point?]` uses ARRAY_CLEAN_OPT_NO_ENUM.
+            let point_opt = Type::Optional(Box::new(Type::Simple("Point".to_string())));
+            let point_bit = clean_bit_for_declared_element(&point_opt);
+            assert_eq!(point_bit, crate::value::ARRAY_CLEAN_OPT_NO_ENUM);
+            let expected_point_clean = !matches!(v, Value::Enum { enum_name, .. } if enum_name == "Option");
+            assert_eq!(
+                (mask & point_bit) == point_bit,
+                expected_point_clean,
+                "non-scalar optional mismatch for value={v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_coercion_clean_mask_caches_and_invalidates_soundly() {
+        use crate::value::{
+            ArrayData, FloatArrayKind, ARRAY_CLEAN_BOOL, ARRAY_CLEAN_F64, ARRAY_CLEAN_I32, ARRAY_CLEAN_I64,
+            ARRAY_CLEAN_OPT_SHIFT,
+        };
+        let opt_i64_bit = ARRAY_CLEAN_I64 << ARRAY_CLEAN_OPT_SHIFT;
+        let i64_ty = Type::Simple("i64".to_string());
+        let i32_ty = Type::Simple("i32".to_string());
+        let f64_ty = Type::Simple("f64".to_string());
+        let opt_i64_ty = Type::Optional(Box::new(i64_ty.clone()));
+
+        // First coercion marks CLEAN_I64 in-place without cloning the Arc.
+        let arc = Arc::new(ArrayData::from(vec![Value::Int(1), Value::Int(2)]));
+        assert!(!arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        let coerced = coerce_to_declared_array(Value::Array(Arc::clone(&arc)), &i64_ty);
+        let Value::Array(mut arc) = coerced else {
+            panic!("expected Array");
+        };
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+
+        // Matching push_value preserves CLEAN_I64.
+        Arc::make_mut(&mut arc).push_value(Value::Int(3));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+
+        // Pushing a wide i64 preserves CLEAN_I64 but clears CLEAN_I32.
+        let coerced32 = coerce_to_declared_array(Value::Array(arc), &i32_ty);
+        let Value::Array(mut arc) = coerced32 else {
+            panic!("expected Array");
+        };
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I32));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        Arc::make_mut(&mut arc).push_value(Value::Int(5_000_000_000));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        assert!(!arc.is_coercion_clean(ARRAY_CLEAN_I32));
+
+        // Coercing as `[i32]` now rescans and truncates the wide element.
+        let Value::Array(arc) = coerce_to_declared_array(Value::Array(arc), &i32_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(arc.get_value(3), Some(Value::Int((5_000_000_000i64 as i32) as i64)));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I32));
+
+        // Pushing a float clears CLEAN_I64; subsequent `[i64]` coercion converts it.
+        let mut arc = arc;
+        Arc::make_mut(&mut arc).push_value(Value::Float(9.75));
+        assert!(!arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        let Value::Array(mut arc) = coerce_to_declared_array(Value::Array(arc), &i64_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(arc.get_value(4), Some(Value::Int(9)));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+
+        // assign_index with gap pads Nil: clears CLEAN_BOOL while keeping CLEAN_I64 & opt_i64_bit.
+        arc.mark_coercion_clean(ARRAY_CLEAN_BOOL | opt_i64_bit);
+        Arc::make_mut(&mut arc).assign_index(7, Value::Int(42));
+        assert!(!arc.is_coercion_clean(ARRAY_CLEAN_BOOL));
+        assert!(arc.is_coercion_clean(ARRAY_CLEAN_I64));
+        assert!(arc.is_coercion_clean(opt_i64_bit));
+
+        // Arbitrary DerefMut clears clean_mask conservatively.
+        Arc::make_mut(&mut arc).push(Value::Int(99));
+        assert_eq!(arc.clean_mask_bits(), 0);
+
+        // Float array tag (`needs_float_tag`) is still attached even if CLEAN_F64 is set.
+        let f_arc = Arc::new(ArrayData::from(vec![Value::Float(1.0)]));
+        f_arc.mark_coercion_clean(ARRAY_CLEAN_F64);
+        assert_eq!(f_arc.float_kind(), None);
+        let Value::Array(tagged) = coerce_to_declared_array(Value::Array(f_arc), &f64_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(tagged.float_kind(), Some(FloatArrayKind::F64));
+        assert!(tagged.is_coercion_clean(ARRAY_CLEAN_F64));
+
+        // Erased integer preserved in `[f64]` must NOT be marked CLEAN_F64.
+        let mixed_f = Arc::new(ArrayData::from(vec![Value::Int(1), Value::Float(2.0)]));
+        let Value::Array(tagged_mixed) = coerce_to_declared_array(Value::Array(mixed_f), &f64_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(tagged_mixed.float_kind(), Some(FloatArrayKind::F64));
+        assert!(!tagged_mixed.is_coercion_clean(ARRAY_CLEAN_F64));
+
+        // Optional `[i64?]` normalizes `Some(7)` and caches CLEAN_OPT_I64.
+        let opt_arc = Arc::new(ArrayData::from(vec![
+            Value::Enum {
+                enum_name: "Option".into(),
+                variant: "Some".into(),
+                payload: Some(Box::new(Value::Int(7))),
+            },
+            Value::Nil,
+        ]));
+        let Value::Array(norm_opt) = coerce_to_declared_array(Value::Array(opt_arc), &opt_i64_ty) else {
+            panic!("expected Array");
+        };
+        assert_eq!(norm_opt.get_value(0), Some(Value::Int(7)));
+        assert_eq!(norm_opt.get_value(1), Some(Value::Nil));
+        assert!(norm_opt.is_coercion_clean(opt_i64_bit));
     }
 }

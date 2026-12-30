@@ -1,0 +1,350 @@
+# A PureLogWriterV1 that keeps the line of every row folds its log without
+# reading the files. What the files say before that is the judge.
+use std.spec.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.disk_format.{_image_framed}
+use std.database.pure_sql.{PureDatabase, PureImageLinesV1, PureLogWriterV1}
+use std.database.sql.types.{DbError, DbValue}
+use std.io_runtime.{file_exists, getpid, shell, shell_output, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read}
+
+fn _new_path() -> text:
+    "/tmp/pure_log_held_lines_{getpid()}_{time_now_unix_micros()}.sdb"
+
+fn _remove(path: text):
+    shell("rm -f {path} {path}.wal* {path}.commit.lock")
+
+fn _copy(path: text, to: text):
+    shell("cp {path} {to}; cp {path}.wal {to}.wal")
+
+fn _text(value: text) -> DbValue:
+    DbValue.Text(value: value)
+
+fn _row(key: text, value: text) -> [DbValue]:
+    [_text(key), _text(value)]
+
+fn _made(path: text, sql: [text]):
+    var db = PureDatabase.open_deferred(path).unwrap()
+    for one in sql: db.exec(one, []).unwrap()
+    db.checkpoint().unwrap()
+
+fn _pairs(path: text):
+    _made(path, ["CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", "INSERT INTO t VALUES ('a', '1')", "INSERT INTO t VALUES ('b', '2')"])
+
+fn _shown(path: text) -> text:
+    match PureDatabase.open_deferred(path):
+        case Ok(opened):
+            var db = opened
+            var out: [text] = []
+            for row in db.query("SELECT k, v FROM t ORDER BY k", []).unwrap():
+                out.push(row.values[0].to_text() + "=" + row.values[1].to_text())
+            out.join(" ")
+        case Err(_): "refused"
+
+fn _why(outcome: Result<(), DbError>) -> text:
+    match outcome:
+        case Ok(_): ""
+        case Err(reason): reason.message()
+
+# Every table and row of a database, in the order of the keys.
+fn _everything(path: text) -> text:
+    var db = PureDatabase.open_deferred(path).unwrap()
+    var out: [text] = []
+    for name in db.table_names().unwrap():
+        for row in db.query("SELECT * FROM \"{name}\" ORDER BY k", []).unwrap():
+            var cells = [name]
+            for cell in row.values: cells.push(cell.to_text())
+            out.push(cells.join("|"))
+    out.join("\n")
+
+fn _shown_rows(path: text, table: text) -> i64:
+    PureDatabase.open_deferred(path).unwrap().query("SELECT k FROM \"{table}\"", []).unwrap().len()
+
+# Places for `places` lines of up to `most` bytes.
+class _Lines:
+    keys: [text]
+    lines: [text]
+    most: i64
+
+fn _line_place(held: _Lines, key: text) -> i64:
+    for i in 0..held.keys.len():
+        if held.keys[i] == key: return i
+    -1
+
+fn _line_put(mut held: _Lines, key: text, line: text) -> bool:
+    if line.byte_len() > held.most: return false
+    var at = _line_place(held, key)
+    if at < 0: at = _line_place(held, "")
+    if at < 0: return false
+    held.keys[at] = key
+    held.lines[at] = line
+    true
+
+fn _line_remove(mut held: _Lines, key: text):
+    val at = _line_place(held, key)
+    if at >= 0:
+        held.keys[at] = ""
+        held.lines[at] = ""
+
+fn _line_all(held: _Lines) -> [text]:
+    var found: [text] = []
+    for line in held.lines:
+        if line != "": found.push(line)
+    found
+
+fn _line_clear(mut held: _Lines):
+    for i in 0..held.keys.len():
+        held.keys[i] = ""
+        held.lines[i] = ""
+
+fn _places(places: i64, most: i64) -> PureImageLinesV1:
+    var none: [text] = []
+    var empty: [text] = []
+    for _i in 0..places:
+        none.push("")
+        empty.push("")
+    var held = _Lines(keys: none, lines: empty, most: most)
+    PureImageLinesV1(put: \key, line: _line_put(held, key, line), remove: \key: _line_remove(held, key),
+        all: \: _line_all(held), clear: \: _line_clear(held))
+
+fn _writer(path: text, table: text, key_at: i64, places: i64) -> PureLogWriterV1:
+    var log = PureLogWriterV1.open(path, table, key_at).unwrap()
+    log.hold_lines(_places(places, 400)).unwrap()
+    log
+
+fn _long() -> text:
+    var out = "long"
+    while out.byte_len() < 480: out = out + out
+    out
+
+fn _random(seed: i64) -> i64:
+    (seed * 1103515245 + 12345) & 2147483647
+
+fn _not_as_root(name: text, block: fn()):
+    if shell_output("id -u").trim() == "0":
+        print "    it {name} ... not run (root)"
+    else:
+        it(name, block)
+
+describe "PureLogWriterV1 with held lines":
+    it "folds to what a replay of the files gives, over thousands of random changes":
+        val path = _new_path()
+        val other = path + ".b"
+        _made(path, ["CREATE TABLE \"t|1\" (n INTEGER, k TEXT PRIMARY KEY, v TEXT, r REAL)", "INSERT INTO \"t|1\" VALUES (1, 'old', '|', 0.5)"])
+        var log = _writer(path, "t|1", 1, 400)
+        var live: Dict<text, bool> = {}
+        var seed = 20261224
+        var changes = 0
+        for round in 0..6:
+            for save in 0..60:
+                var put: [[DbValue]] = []
+                var gone: [DbValue] = []
+                var touched: Dict<text, bool> = {}
+                for _one in 0..6:
+                    seed = _random(seed)
+                    val key = "k%{(seed >> 8) % 300}|\n"
+                    if touched.has(key): continue
+                    touched[key] = true
+                    changes = changes + 1
+                    if (seed >> 20) % 3 == 0:
+                        gone.push(_text(key))
+                        live[key] = false
+                    else:
+                        val number = if seed % 7 == 0: DbValue.Null else: _text("{seed % 1000 - 500}")
+                        # A text in a number column is stored as the number.
+                        put.push([number, _text(key), _text("v{seed}\t|%\"ü"), DbValue.Real(value: (seed % 1000).to_f64() / 8.0)])
+                        live[key] = true
+                put.push([DbValue.Null, _text("x-save"), _text("{round}/{save}"), DbValue.Null])
+                log.commit(put, gone).unwrap()
+            _copy(path, other)
+            val want = _everything(other)
+            # "old" and "x-save", and what the program knows of the others.
+            var expected = 2
+            for key in live.keys():
+                if live[key]: expected = expected + 1
+            expect(_why(log.fold_held(expected))).to_equal("")
+            expect(file_exists(path + ".wal")).to_equal(false)
+            expect(log.bytes()).to_equal(0)
+            expect(_everything(path) == want).to_equal(true)
+            expect(_shown_rows(path, "t|1")).to_equal(expected)
+            expect(expected).to_be_greater_than(100)
+            _remove(other)
+        expect(changes).to_be_greater_than(1500)
+        expect(log.holds_lines()).to_equal(true)
+        _remove(path)
+
+    it "gives the text that fold() gives, each cell in the type of its column":
+        val path = _new_path()
+        val other = path + ".b"
+        _made(path, ["CREATE TABLE t (k TEXT PRIMARY KEY, n INTEGER, r REAL)", "INSERT INTO t VALUES ('a', 1, 2.5)"])
+        var log = _writer(path, "t", 0, 4)
+        log.commit([[_text("b"), _text("7"), DbValue.Integer(value: 3)]], []).unwrap()
+        _copy(path, other)
+        PureLogWriterV1.open(other, "t", 0).unwrap().fold().unwrap()
+        expect(_why(log.fold_held(2))).to_equal("")
+        expect(file_read(path)).to_equal(file_read(other))
+        _remove(path)
+        _remove(other)
+
+    it "has the last word of a row, and folds again and down to no row":
+        val path = _new_path()
+        _pairs(path)
+        var log = _writer(path, "t", 0, 4)
+        log.commit([_row("a", "5"), _row("new", "6")], [_text("b")]).unwrap()
+        log.commit([_row("b", "7")], [_text("new")]).unwrap()
+        # Removed and put in one commit: it is there.
+        log.commit([_row("b", "8"), _row("x-save", "1")], [_text("b")]).unwrap()
+        expect(_why(log.fold_held(3))).to_equal("")
+        expect(_shown(path)).to_equal("a=5 b=8 x-save=1")
+        log.commit([], [_text("a"), _text("b"), _text("x-save")]).unwrap()
+        expect(_why(log.fold_held(0))).to_equal("")
+        expect(_shown(path)).to_equal("")
+        log.commit([_row("c", "9")], []).unwrap()
+        expect(_shown(path)).to_equal("c=9")
+        # fold() leaves the lines as right as they were.
+        log.fold().unwrap()
+        log.commit([_row("d", "1")], []).unwrap()
+        expect(_why(log.fold_held(2))).to_equal("")
+        expect(_shown(path)).to_equal("c=9 d=1")
+        _remove(path)
+
+    it "refuses when a line was forgotten, leaves the files alone, and fold() is left":
+        val path = _new_path()
+        _pairs(path)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        val kept = _places(4, 400)
+        val put = kept.put
+        # Says yes to one key and does not keep it.
+        kept.put = \key, line: key == "c" or put(key, line)
+        log.hold_lines(kept).unwrap()
+        log.commit([_row("c", "4"), _row("a", "5")], []).unwrap()
+        val image = file_read(path)
+        val before = file_read(path + ".wal")
+        expect(_why(log.fold_held(3))).to_contain("2 rows are held and the table has 3")
+        expect(file_read(path)).to_equal(image)
+        expect(file_read(path + ".wal")).to_equal(before)
+        expect(log.holds_lines()).to_equal(false)
+        expect(_why(log.fold_held(3))).to_contain("no lines are held")
+        log.fold().unwrap()
+        expect(_shown(path)).to_equal("a=5 b=2 c=4")
+        _remove(path)
+
+    it "writes nothing when the line of a removed row was left":
+        val path = _new_path()
+        _pairs(path)
+        var kept = _places(4, 400)
+        kept.remove = \_key: ()
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.hold_lines(kept).unwrap()
+        log.commit([_row("c", "4")], [_text("b")]).unwrap()
+        val shown = _shown(path)
+        val image = file_read(path)
+        expect(log.fold_held(2).is_err()).to_equal(true)
+        expect(file_read(path)).to_equal(image)
+        expect(log.holds_lines()).to_equal(false)
+        log.fold().unwrap()
+        expect(_shown(path)).to_equal(shown)
+        _remove(path)
+
+    it "leaves the lines as they were when a commit is refused":
+        val path = _new_path()
+        _pairs(path)
+        var log = _writer(path, "t", 0, 4)
+        expect(log.commit([_row("a", "9"), [_text("short")]], [_text("b")]).is_err()).to_equal(true)
+        expect(log.commit([_row("a", "9")], [DbValue.Null]).is_err()).to_equal(true)
+        expect(_why(log.fold_held(2))).to_equal("")
+        expect(_shown(path)).to_equal("a=1 b=2")
+        _remove(path)
+
+    it "holds no lines of an image that has two rows with one key":
+        val path = _new_path()
+        _pairs(path)
+        val lines = file_read(path).split("\n")
+        val body = lines.slice(3, lines.len())
+        file_atomic_write(path, _image_framed(body + [body[body.len() - 1]]))
+        expect(_why(PureLogWriterV1.open(path, "t", 0).unwrap().hold_lines(_places(9, 400)))).to_contain("two rows with one key")
+        _remove(path)
+
+    it "keeps a commit whose line has no room, and holds no lines from then on":
+        for much in [[_row("c", "3")], [_row("a", _long())]]:
+            val path = _new_path()
+            _pairs(path)
+            var log = _writer(path, "t", 0, 2)
+            expect(log.commit(much, []).is_ok()).to_equal(true)
+            expect(log.holds_lines()).to_equal(false)
+            val shown = _shown(path)
+            expect(shown).to_contain("b=2")
+            log.fold().unwrap()
+            expect(_shown(path)).to_equal(shown)
+            expect(_why(PureLogWriterV1.open(path, "t", 0).unwrap().hold_lines(_places(1, 400)))).to_contain("no room")
+            _remove(path)
+
+    it "loses nothing wherever a crash stops it":
+        val path = _new_path()
+        _pairs(path)
+        var log = _writer(path, "t", 0, 4)
+        log.commit([_row("a", "3"), _row("c", "4")], [_text("b")]).unwrap()
+        val old_image = file_read(path)
+        val old_log = file_read(path + ".wal")
+        expect(_why(log.fold_held(2))).to_equal("")
+        val new_image = file_read(path)
+        expect(new_image == old_image).to_equal(false)
+        val want = "a=3 c=4"
+        # Before the rename, and between it and the end of the log.
+        for image in [old_image, new_image]:
+            file_atomic_write(path, image)
+            file_atomic_write(path + ".wal", old_log)
+            expect(_shown(path)).to_equal(want)
+            PureLogWriterV1.open(path, "t", 0).unwrap().commit([_row("d", "5")], []).unwrap()
+            expect(_shown(path)).to_equal(want + " d=5")
+            shell("rm -f {path}.wal*")
+        # After the end of the log.
+        expect(_shown(path)).to_equal(want)
+        _remove(path)
+
+    it "refuses a database whose image has more than the rows of this table":
+        for more in ["CREATE TABLE u (k TEXT)", "CREATE INDEX i ON t (v)", "CREATE UNIQUE INDEX i ON t (v)", "ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'd'"]:
+            val path = _new_path()
+            _made(path, ["CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", more])
+            var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+            expect(_why(log.hold_lines(_places(4, 400)))).to_contain("use fold()")
+            expect(log.holds_lines()).to_equal(false)
+            log.fold().unwrap()
+            _remove(path)
+        val numbers = _new_path()
+        _made(numbers, ["CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT)"])
+        expect(_why(PureLogWriterV1.open(numbers, "t", 0).unwrap().hold_lines(_places(4, 400)))).to_contain("is no text")
+        _remove(numbers)
+
+    it "takes no lines from a log in use, and refuses when somebody else has written":
+        val path = _new_path()
+        _pairs(path)
+        var log = _writer(path, "t", 0, 4)
+        PureLogWriterV1.open(path, "t", 0).unwrap().commit([_row("x", "9")], []).unwrap()
+        expect(_why(log.fold_held(2))).to_contain("stale")
+        expect(_shown(path)).to_equal("a=1 b=2 x=9")
+        expect(_why(PureLogWriterV1.open(path, "t", 0).unwrap().hold_lines(_places(4, 400)))).to_contain("in use")
+        _remove(path)
+
+    _not_as_root(
+        "keeps the log when the image cannot be written, and folds nothing after a failed commit",
+        \:
+            val place = _new_path() + ".d"
+            shell("mkdir {place}")
+            val path = place + "/t.sdb"
+            _pairs(path)
+            var log = _writer(path, "t", 0, 4)
+            log.commit([_row("a", "3")], []).unwrap()
+            shell("chmod 444 {path}; chmod 555 {place}")
+            val outcome = log.fold_held(2)
+            shell("chmod 755 {place}; chmod 644 {path}")
+            expect(_why(outcome)).to_contain("failed to persist")
+            log.commit([_row("c", "4")], []).unwrap()
+            expect(_shown(path)).to_equal("a=3 b=2 c=4")
+            shell("chmod 444 {path}.wal")
+            val failed = log.commit([_row("c", "5")], [])
+            shell("chmod 644 {path}.wal")
+            expect(failed.is_err()).to_equal(true)
+            expect(_why(log.fold_held(3))).to_contain("earlier write")
+            expect(_shown(path)).to_equal("a=3 b=2 c=4")
+            shell("rm -rf {place}")
+    )

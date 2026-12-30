@@ -1,0 +1,94 @@
+# @tag: unit, compiler, llvm
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/mangle.rs
+# @cover src/compiler_rust/compiler/src/codegen/llvm/functions.rs
+# bug: doc/08_tracking/bug/db/seed_llvm_imported_return_type_lost_2026-12-25.sdn
+"""
+# Prevention: Seed LLVM parity with interpreter on imported return types and unsigned ops
+
+Prevents regression of `seed_llvm_imported_return_type_lost_2026-12-25` by
+checking that the Rust seed's LLVM native backend matches the interpreter
+byte-for-byte on both cross-module imported return types (`f64`, `f32`, `u64`,
+`u8`, `i8`, `bool`) and unsigned integer division, remainder, ordering, and
+`min`/`max` operations.
+"""
+
+use std.spec.{describe, it, expect, step, skip}
+use std.io_runtime.{process_run, file_read, dir_create_all, env_get, env_set}
+
+val IMPORTED = "test/fixtures/compiler/imported_return_types"
+val UNSIGNED = "test/fixtures/compiler/unsigned_operations"
+
+fn seed_compiler() -> text:
+    val b = env_get("SIMPLE_BINARY") ?? ""
+    if b != "":
+        return b
+    val s = env_get("SIMPLE_BIN") ?? ""
+    if s != "":
+        return s
+    "bin/simple"
+
+fn run_interpreted(fixture: text) -> text:
+    val compiler = seed_compiler()
+    val ran = process_run("env", ["SIMPLE_EXECUTION_MODE=interpreter", "SIMPLE_RUST_SEED_WARNING=0", compiler, "run", "{fixture}/main.spl"])
+    if ran[2] != 0:
+        return "interp exit {ran[2]}: {ran[0]}{ran[1]}"
+    ran[0]
+
+fn run_native(fixture: text, backend: text, tag: text) -> text:
+    val base = env_get("TMPDIR") ?? ""
+    val root = if base == "": "/tmp" else: base
+    val dir = "{root}/simple-spec-prev-{tag}-{backend}"
+    dir_create_all(dir)
+    env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    val exe = "{dir}/main.bin"
+    val compiler = seed_compiler()
+    val built = process_run(compiler, [
+        "native-build", "--backend", backend,
+        "--source", fixture,
+        "--entry", "{fixture}/main.spl",
+        "--entry-closure", "--clean",
+        "--cache-dir", "{dir}/cache",
+        "-o", exe
+    ])
+    if built[2] != 0:
+        return "build failed: {built[0]}{built[1]}"
+    val ran = process_run(exe, [])
+    if ran[2] != 0: "exit {ran[2]}: {ran[0]}" else: ran[0]
+
+describe "seed LLVM prevention for imported return types and unsigned operations":
+    it "matches interpreter and Cranelift output and preserves f64, f32, and u64 imported returns under LLVM":
+        step("run imported_return_types in interpreter, Cranelift, and LLVM")
+        val interp_out = run_interpreted(IMPORTED)
+        val expected = file_read("{IMPORTED}/main.txt")
+        expect(interp_out).to_equal(expected)
+
+        val clif_out = run_native(IMPORTED, "cranelift", "imported")
+        expect(clif_out).to_equal(expected)
+
+        val llvm_out = run_native(IMPORTED, "llvm", "imported")
+        if llvm_out.contains("without the 'llvm' cargo feature"):
+            skip("seed llvm imported parity", "seed built without the 'llvm' cargo feature")
+            return
+        expect(llvm_out).to_equal(interp_out)
+        expect(llvm_out).to_equal(clif_out)
+        expect(llvm_out).to_contain("float 5.0 1.0 6.0 1.5")
+        expect(llvm_out).to_contain("f32 3.0 3.0 1")
+        expect(llvm_out).to_contain("u64 true 9223372036854775807")
+        expect(llvm_out).to_contain("power 3.375 9.0 1.4142135623730951")
+
+    it "matches Cranelift output and preserves unsigned div/rem/cmp/min/max under LLVM":
+        step("run unsigned_operations via Cranelift and LLVM native-build")
+        val expected = file_read("{UNSIGNED}/main.txt")
+        val clif_out = run_native(UNSIGNED, "cranelift", "unsigned")
+        expect(clif_out).to_equal(expected)
+
+        val llvm_out = run_native(UNSIGNED, "llvm", "unsigned")
+        if llvm_out.contains("without the 'llvm' cargo feature"):
+            skip("seed llvm unsigned parity", "seed built without the 'llvm' cargo feature")
+            return
+        expect(llvm_out).to_equal(clif_out)
+        expect(llvm_out).to_equal(expected)
+        expect(llvm_out).to_contain("u64 divide 1844674407370955161 5 0 10 18014398509481983")
+        expect(llvm_out).to_contain("min max 10 18446744073709551615 10 18446744073709551615 -17 5")

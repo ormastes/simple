@@ -14,6 +14,7 @@ int main(void) { puts("SKIP: array_join_counted_selfcheck is POSIX-only; no Wind
 #include <string.h>
 #include <time.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 typedef struct SplArray SplArray;
 extern SplArray* rt_array_new(int64_t);
@@ -67,18 +68,16 @@ static long peak_rss(void) {
 static long rss(void) { FILE* f=fopen("/proc/self/statm","r"); long pages=0, unused; assert(f); assert(fscanf(f,"%ld %ld",&unused,&pages)==2); fclose(f); return pages*(sysconf(_SC_PAGESIZE)/1024); }
 int main(int argc,char** argv) {
     if(argc>1 && !strcmp(argv[1],"registration-oom")) {
-        int64_t value=raw("payload"), held[4096]; size_t count=0;
-        SplArray* a=array(&value,1); reject_calloc=1;
-        while(count<4096) {
-            int64_t out=rt_array_join_any((int64_t)(uintptr_t)a,raw(","));
-            if(rejected_calloc) {
-                assert(rt_string_len(out)==-1 && last_freed==1); break;
-            }
-            assert(rt_string_len(out)==7); held[count++]=out;
+        /* The registry cannot grow: the join must stop the process, not return. */
+        pid_t child=fork(); assert(child>=0);
+        if(!child) {
+            int64_t value=raw("payload"); SplArray* a=array(&value,1); reject_calloc=1;
+            for(int i=0;i<4096;i++) { int64_t out=rt_array_join_any((int64_t)(uintptr_t)a,raw(",")); if(rejected_calloc || rt_string_len(out)!=7) _exit(2); }
+            _exit(3);
         }
-        reject_calloc=0; assert(rejected_calloc==1 && count<4096);
-        for(size_t i=0;i<count;i++) rt_string_free(held[i]);
-        rt_array_free(a); printf("registration failure cleanup PASS after %zu retained joins\n",count); return 0;
+        int status=0; assert(waitpid(child,&status,0)==child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status)==1);
+        printf("registration failure stops the process PASS\n"); return 0;
     }
     int baseline=argc>1 && !strcmp(argv[1],"baseline");
     if(argc>1 && !strcmp(argv[1],"bench")) {
@@ -122,9 +121,11 @@ int main(int argc,char** argv) {
     /* Every possible literal alignment remains valid, including tag-like bits. */
     char align[24]; memset(align,'q',23); align[23]=0;
     for(int i=0;i<8;i++) { int64_t v=raw(align+i); join(&v,1,empty,align+i,23-i); }
-    SplArray* a=array(&abc,1); reject_next=1;
-    expect(rt_array_join_any((int64_t)(uintptr_t)a,empty),"",0);
-    assert(!reject_next); rt_array_free(a);
+    SplArray* a=array(&abc,1); pid_t child=fork(); assert(child>=0);
+    if(!child) { reject_next=1; rt_array_join_any((int64_t)(uintptr_t)a,empty); _exit(3); }
+    int status=0; assert(waitpid(child,&status,0)==child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status)==1); /* out of memory stops, never "" */
+    rt_array_free(a);
     assert(rt_string_len(nul)==3 && memcmp(rt_string_data(nul),"a\0b",3)==0);
     if(!baseline) {
         struct header { uint32_t kind,reserved; uint64_t len; };

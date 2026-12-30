@@ -1039,10 +1039,14 @@ fn apply_float_option_inline_with_scratch(
                             out.push(MirInst::Copy { dest: *dest, src: bits });
                         }
                         "rt_option_float_tagged" if is_read => {
-                            out.push(MirInst::BoxFloat {
-                                dest: *dest,
-                                value: bits,
-                            });
+                            // `rt_option_float_tagged` is also called without a
+                            // prior presence check (e.g. flattening `[f64?]`
+                            // array literal elements). Emit `rt_option_float_pack`
+                            // with the erased-payload bit (`tag | 8`) so absent
+                            // values produce `NIL` rather than `BoxFloat(0.0)`.
+                            let tag = erased_tag(&mut next_vreg, out, tag);
+                            let no_word = cached_const(&mut next_vreg, out, &mut zero_vreg, 0);
+                            out.push(call(*dest, "rt_option_float_pack", vec![no_word, tag, bits]));
                         }
                         "rt_unwrap_or_self" if is_read && forms.erased_payload[dest.0 as usize] => {
                             let tag = erased_tag(&mut next_vreg, out, tag);
@@ -1196,6 +1200,90 @@ fn f(x: f64) -> f64:
 ";
         let (some, boxed, pack, readers, unpack) = counts(src, "f");
         assert_eq!((some, boxed, pack, readers, unpack), (0, 0, 0, 0, 0));
+    }
+
+    /// `first` / `last` / `pop` of an `[f64]` bound to a local allocate nothing:
+    /// neither the box of the element nor the Option around it. Returned, they
+    /// make the one Option that leaves.
+    /// Bug: seed_jit_float_array_accessor_leaks_box_per_call_2026-12-24
+    #[test]
+    fn f64_array_accessor_boxes_only_what_escapes() {
+        for method in ["first", "last", "pop"] {
+            let src = format!(
+                "
+fn bound(a: [f64]) -> f64:
+    var b = a
+    val p: f64? = b.{method}()
+    p ?? 9.0
+
+fn returned(a: [f64]) -> f64?:
+    var b = a
+    b.{method}()
+"
+            );
+            assert_eq!(counts(&src, "bound"), (0, 0, 0, 0, 0), "{method}");
+            assert_eq!(counts(&src, "returned"), (1, 0, 1, 0, 0), "{method}");
+            let mir = crate::mir::lower_to_mir(&parse_and_lower(&src)).expect("mir lowering");
+            let boxing = format!("rt_array_{method}");
+            assert!(
+                !mir.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).any(
+                    |inst| matches!(inst, MirInst::Call { target, .. } if target.name() == boxing)
+                ),
+                "{method}"
+            );
+        }
+    }
+
+    /// Direct `a.first() ?? 0.0`, `a.last() ?? 0.0`, `a.pop() ?? 0.0`,
+    /// `.unwrap()`, `.unwrap_or(0.0)`, `.expect("e")`, `if val`, and `while val`
+    /// on `[f64]` allocate neither a boxed float nor an Option per call and
+    /// never invoke boxing `rt_array_{first,last,pop}`.
+    /// Bug: seed_jit_float_accessor_default_leaks_box_2026-12-24
+    #[test]
+    fn f64_array_accessor_coalesce_unwrap_and_expect_allocate_no_box() {
+        for method in ["first", "last", "pop"] {
+            let src = format!(
+                "
+fn with_coalesce(a: [f64]) -> f64:
+    var b = a
+    b.{method}() ?? 9.0
+
+fn with_unwrap(a: [f64]) -> f64:
+    var b = a
+    b.{method}().unwrap()
+
+fn with_unwrap_or(a: [f64]) -> f64:
+    var b = a
+    b.{method}().unwrap_or(9.0)
+
+fn with_expect(a: [f64]) -> f64:
+    var b = a
+    b.{method}().expect(\"empty\")
+
+fn with_if_val(a: [f64]) -> f64:
+    var b = a
+    if val x = b.{method}(): x else: 9.0
+"
+            );
+            for func in ["with_coalesce", "with_unwrap", "with_unwrap_or", "with_if_val"] {
+                assert_eq!(counts(&src, func), (0, 0, 0, 0, 0), "{method} / {func}");
+            }
+            // `with_expect` lowers its dead `else` branch via `nil.expect(msg)`
+            // (which emits `rt_is_some(nil)` + `rt_unwrap_or_self(nil)` + `rt_panic`),
+            // so `readers == 2` on the trap path, while all allocations stay 0.
+            let (some, boxed, pack, _, unpack) = counts(&src, "with_expect");
+            assert_eq!((some, boxed, pack, unpack), (0, 0, 0, 0), "{method} / with_expect");
+            let mir = crate::mir::lower_to_mir(&parse_and_lower(&src)).expect("mir lowering");
+            let boxing = format!("rt_array_{method}");
+            assert!(
+                !mir.functions
+                    .iter()
+                    .flat_map(|f| &f.blocks)
+                    .flat_map(|b| &b.instructions)
+                    .any(|inst| matches!(inst, MirInst::Call { target, .. } if target.name() == boxing)),
+                "{method} must not call boxing {boxing}"
+            );
+        }
     }
 
     /// Escapes keep the one-word form: a returned local is packed at the read
@@ -1464,6 +1552,35 @@ fn run_reassign(n: i64) -> f64:
             non_esc,
             hir.aop_advices,
             read_opt_hir
+        );
+    }
+
+    /// Bug seed_jit_empty_u8_array_pop_returns_nil_word_2026-12-23 (`returned.spl`):
+    /// flattening an inline `f64?` local/call into `[f64?]` via `rt_option_float_tagged`
+    /// must pack with the erased tag (`tag | 8`) so absent elements stay `NIL`
+    /// instead of turning into `BoxFloat(0.0)`.
+    #[test]
+    fn f64_option_array_literal_preserves_none_via_erased_pack() {
+        let src = "
+fn build() -> [f64?]:
+    val p: f64? = nil
+    val l: [f64?] = [p]
+    l
+";
+        let hir = parse_and_lower(src);
+        let mir = crate::mir::lower_to_mir(&hir).expect("mir lowering");
+        let func = mir.functions.iter().find(|f| f.name == "build").expect("build");
+        let insts: Vec<&MirInst> = func.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+        assert!(
+            !insts.iter().any(|i| matches!(i, MirInst::BoxFloat { .. })),
+            "rt_option_float_tagged on inline f64? must not unconditionally BoxFloat(bits)"
+        );
+        assert!(
+            insts.iter().any(|i| matches!(
+                i,
+                MirInst::Call { target, .. } if target.name() == "rt_option_float_pack"
+            )),
+            "rt_option_float_tagged on inline f64? must pack via rt_option_float_pack"
         );
     }
 }

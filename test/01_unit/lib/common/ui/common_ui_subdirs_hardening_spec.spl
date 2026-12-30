@@ -1,0 +1,318 @@
+# Focused hardening unit tests for src/lib/common/ui subdirectories:
+# parse, html_ui, a2ui, android, ios, glass, and render_opt.
+
+use std.spec.{describe, it, expect}
+use common.ui.parse.sdn.{parse_to_flat, render_source, build_html_page}
+use common.ui.parse.sdn_tree.{build_tree_from_source, st_parse_to_flat}
+use common.ui.html_ui.doc_ops.{add_element, used_tags, list_elements}
+use common.ui.html_ui.pair.{_discover_css, _inject_link, _strip_links, _resolve_path, _attr_value}
+use common.ui.html_ui.payload.{
+    UiPartMap, payload_encode, payload_decode, payload_split,
+    gen_std_module_source, gen_dyn_main_source, gen_dyn_part_source
+}
+use common.ui.a2ui.express_g4_import.{a2ui_import_express_g4, a2ui_grammar_to_sdn}
+use common.ui.a2ui.catalog.{a2ui_basic_catalog}
+use common.ui.a2ui.screen_table.{
+    KeyedRowRecord, KeyedCollectionView, a2ui_compile_screen_table, a2ui_expand_screen_table
+}
+use common.ui.a2ui.types.{A2UI_EXPRESS_GRAMMAR_REV, A2uiObjectEntry, A2uiValue, A2uiSurfaceOp, a2ui_component_def}
+use common.ui.a2ui.surface_state.{A2uiSurfaceRegistry, a2ui_op_to_json}
+use common.ui.android.types.{AndroidTouchPoint, AndroidDisplayMetrics, AndroidWindowInsets}
+use common.ui.android.input.{touch_distance_px, compute_pinch_ratio_permille, is_tap_within_slop, is_long_press_duration}
+use common.ui.android.insets.{
+    density_to_scale_permille, physical_to_logical_permille,
+    logical_to_physical_edge_permille, compute_safe_viewport as android_safe_viewport
+}
+use common.ui.ios.types.{IosTouchPoint, IosTouchPhase, IosDisplayMetrics, IosSafeAreaInsets}
+use common.ui.ios.input.{
+    touch_distance_pt, compute_pinch_ratio_permille as ios_pinch_ratio,
+    is_tap_within_slop_pt, is_long_press_duration as ios_long_press
+}
+use common.ui.ios.insets.{
+    ios_points_to_pixels, ios_scale_font_pt, IosDynamicTypeSize,
+    compute_safe_viewport as ios_safe_viewport
+}
+use common.ui.glass.tokens.{GlassDesignTokens}
+use common.ui.render_opt.damage_tiles.{DirtyTilePyramid}
+use common.ui.render_opt.damage_plan.{DamagePlan, DamagePlanPolicy, build_damage_plan, DAMAGE_PLAN_NONE, DAMAGE_PLAN_FULL}
+use common.ui.render_opt.damage_budget.{admit_damage_plan_budget, DAMAGE_BUDGET_INVALID}
+use common.ui.render_opt.damage_budget_slice.{slice_damage_plan_budget}
+use common.ui.render_opt.chunk_occlusion.{ChunkOcclusionWorkspace, ChunkVisibility, occlusion_prepare}
+use common.ui.render_opt.paint_chunk_rasterizer.{ChunkRasterBuffer, PaintChunkRects, paint_rect}
+use common.ui.render_opt.property_trees.{PropertyTrees, PaintChunks}
+use common.ui.render_opt.revisions.{RenderRevisions}
+use common.ui.render_opt.retained_damage_plan.{render_bounds, render_bounds_union}
+use common.ui.render_opt.occlusion.{OcclusionWorkspace, build_occlusion_plan}
+
+describe "common/ui/parse hardening":
+    it "escapes HTML and sanitizes CSS/theme values in sdn render_source":
+        val src = "app:\n  title: \"<script>alert(1)</script>\"\n  theme: \"dark;background:url(javascript:x)\"\nlayout:\n  type: button\n  id: \"b\\\"1\"\n  label: \"<b>Go</b>\"\n  action: \"go\\\"onmouseover=x\"\n  flex: \"1;background:red\"\n  width: \"10;color:blue\"\n"
+        match render_source(src):
+            case Ok(html):
+                expect(html).to_contain("&lt;script&gt;alert(1)&lt;/script&gt;")
+                expect(html).to_contain("&lt;b&gt;Go&lt;/b&gt;")
+                expect(html).to_contain("&quot;1")
+                expect(html).to_contain("data-action=\"go\\&quot;onmouseover=x\"")
+                expect(html.contains("<script>")).to_equal(false)
+                expect(html.contains("javascript:")).to_equal(false)
+                expect(html.contains("background:red")).to_equal(false)
+            case Err(_):
+                expect(false).to_equal(true)
+        val bad_type = "layout:\n  type: \"button\\\" onclick=alert(1)\"\n"
+        match render_source(bad_type):
+            case Ok(html):
+                expect(html.contains("onclick=")).to_equal(false)
+            case Err(_):
+                expect(false).to_equal(true)
+
+    it "escapes title and sanitizes theme in build_html_page":
+        val page = build_html_page("<img src=x onerror=y>", "light\" x=1", "")
+        expect(page).to_contain("&lt;img src=x onerror=y&gt;")
+        expect(page.contains("<img")).to_equal(false)
+        expect(page).to_contain("class=\"lightx1\"")
+
+    it "caps nesting depth and strips NUL bytes in sdn and sdn_tree":
+        var lines: [text] = []
+        var i = 0
+        while i < 80:
+            var pad = ""
+            var j = 0
+            while j < i:
+                pad = pad + " "
+                j = j + 1
+            lines.push(pad + "n" + i.to_string() + ":")
+            i = i + 1
+        lines.push("  title: \"ok\0value\"")
+        val deep_src = lines.join("\n")
+        val flat = parse_to_flat(deep_src)
+        expect(flat.len()).to_be_greater_than(0)
+        expect(flat[0].value).to_equal("okvalue")
+        val st_flat = st_parse_to_flat(deep_src)
+        expect(st_flat[0].value).to_equal("okvalue")
+        val tree_res = build_tree_from_source("app:\n  title: \"Hi\0\"\nlayout:\n  type: vbox\n")
+        expect(tree_res.is_ok()).to_equal(true)
+
+describe "common/ui/html_ui hardening":
+    it "escapes id and inner_text and rejects invalid tags in add_element":
+        val base = "<html><body><div>hi</div></body></html>"
+        val bad_tag = add_element(base, "div", "script><img src=x", "id1", "x")
+        expect(bad_tag).to_equal(base)
+        val bad_parent = add_element(base, "div\" x=1", "p", "id1", "x")
+        expect(bad_parent).to_equal(base)
+        val added = add_element(base, "div", "p", "a\" onclick=x", "<b>txt</b>")
+        expect(added).to_contain("id=\"a&quot; onclick=x\"")
+        expect(added).to_contain("&lt;b&gt;txt&lt;/b&gt;")
+        expect(added.contains("<b>txt</b>")).to_equal(false)
+
+    it "matches exact tag prefixes so <p> does not match <pre>":
+        val doc = "<pre>keep</pre><p>target</p>"
+        val added = add_element(doc, "p", "span", "s1", "ok")
+        expect(added).to_contain("<span id=\"s1\">ok</span>\n</p>")
+
+    it "rejects unsafe schemes and escapes quotes in pair helpers":
+        val doc = "<html><head></head><body></body></html>"
+        expect(_inject_link(doc, "javascript:alert(1)")).to_equal(doc)
+        expect(_inject_link(doc, "JaVaScRiPt:alert(1)")).to_equal(doc)
+        expect(_inject_link(doc, "vbscript:x")).to_equal(doc)
+        expect(_inject_link(doc, "data:text/css,body" + "{" + "}")).to_equal(doc)
+        expect(_inject_link(doc, "file:///etc/passwd")).to_equal(doc)
+        expect(_inject_link(doc, "a.css\r\n")).to_equal(doc)
+        val ok = _inject_link(doc, "a\"b.css")
+        expect(ok).to_contain("href=\"a&quot;b.css\"")
+        expect(_resolve_path("/app", "javascript:x")).to_equal("")
+        expect(_resolve_path("/app\0", "a.css")).to_equal("")
+        val found = _discover_css("/app/index.html", "<link rel=\"stylesheet\" href=\"javascript:x\"><link rel=\"stylesheet\" data-href=\"bad.css\" href=\"ok.css\">")
+        expect(found.len()).to_equal(1)
+        expect(found[0]).to_equal("/app/ok.css")
+        expect(_attr_value("<link data-href=\"no\" href=\"yes.css\">", "href")).to_equal("yes.css")
+        val stripped = _strip_links("<head><link rel=\"stylesheet\" href=\"a.css\"><title>T</title></head>")
+        expect(stripped).to_equal("<head><title>T</title></head>")
+
+    it "guards payload_split against non-positive chunk_len and escapes codegen literals":
+        expect(payload_split("abcdef", 0).len()).to_equal(0)
+        expect(payload_split("abcdef", -5).len()).to_equal(0)
+        expect(payload_split("abcdef", 9223372036854775807).len()).to_equal(1)
+        val std_src = gen_std_module_source("m\"\nexploit()", "H\"\\" + "{" + "x}", ["C\n\"y"])
+        expect(std_src.contains("\nexploit()")).to_equal(false)
+        expect(std_src).to_contain("\\\"")
+        expect(std_src).to_contain("\\" + "{")
+        val mismatched = UiPartMap(tags: ["a", "b"], parts: ["p0.smf"])
+        val dyn_src = gen_dyn_main_source("m\n#x", mismatched, "", [])
+        expect(dyn_src).to_contain("p0.smf")
+        val part_src = gen_dyn_part_source("m\n#x", 0, "P\"Q\n")
+        expect(part_src).to_contain("P\\\"Q\\n")
+
+    it "stops base64 decode on padding and rejects overlong/surrogate UTF-8":
+        val enc = payload_encode("hello")
+        expect(payload_decode(enc)).to_equal("hello")
+        # Padding stops trailing garbage from being appended
+        expect(payload_decode("aGVsbG8=AAAA")).to_equal("hello")
+        # Overlong 2-byte sequence 0xC0 0xAF decoded -> "??"
+        expect(payload_decode("wK8=")).to_equal("??")
+
+    it "handles doc_ops queries cleanly":
+        val html = "<html><body><div id=\"main\" class=\"box\">hi</div></body></html>"
+        expect(used_tags(html)).to_contain("div")
+        expect(list_elements(html)).to_contain("div id=main class=box")
+
+describe "common/ui/a2ui hardening":
+    it "escapes control characters in _sdn_quote and _json_esc":
+        val g4 = "grammar Test;\nprogram : 'a' ;\n"
+        match a2ui_import_express_g4(g4, A2UI_EXPRESS_GRAMMAR_REV, "a\rb\tc\0d"):
+            case Ok(m):
+                val sdn = a2ui_grammar_to_sdn(m)
+                expect(sdn).to_contain("\\r")
+                expect(sdn).to_contain("\\t")
+                expect(sdn.contains("\0")).to_equal(false)
+            case Err(_):
+                expect(false).to_equal(true)
+        val op = A2uiSurfaceOp.UpdateDataModel(
+            surface_id: "s1",
+            path: "/msg",
+            value: A2uiArgPresence.Present(value: A2uiValue.Text(value: "a\0b\x07c"))
+        )
+        val json = a2ui_op_to_json(op)
+        expect(json).to_contain("\\u0000")
+
+    it "rejects unsafe keyed row keys and non-positive max_rows in screen_table":
+        val tbl = "|id, parent, slot, order, region, repeat, key, expression|\nroot, null, null, 0, main, null, null, \"List()\"\nitem, root, children, 0, main, \"/rows\", \"key\", \"Text(text=$label)\""
+        val cat = a2ui_basic_catalog()
+        expect(a2ui_compile_screen_table(tbl, cat, 0).is_err()).to_equal(true)
+        match a2ui_compile_screen_table(tbl, cat, 16):
+            case Ok(compiled):
+                val bad_col = KeyedCollectionView(
+                    path: "/rows",
+                    order: ["../escape"],
+                    rows: [KeyedRowRecord(key: "../escape", fields: [A2uiObjectEntry(key: "label", value: A2uiValue.Text(value: "x"))])]
+                )
+                expect(a2ui_expand_screen_table(compiled, "o", "s", 1, cat, [bad_col], 16).is_err()).to_equal(true)
+                val ok_col = KeyedCollectionView(
+                    path: "/rows",
+                    order: ["k1", "k2"],
+                    rows: [
+                        KeyedRowRecord(key: "k1", fields: [A2uiObjectEntry(key: "label", value: A2uiValue.Text(value: "a"))]),
+                        KeyedRowRecord(key: "k2", fields: [A2uiObjectEntry(key: "label", value: A2uiValue.Text(value: "b"))])
+                    ]
+                )
+                # Total expanded count is 3 (root + k1 + k2), exceeds max_expanded_rows=2
+                expect(a2ui_expand_screen_table(compiled, "o", "s", 1, cat, [ok_col], 2).is_err()).to_equal(true)
+            case Err(e):
+                expect(e).to_equal("")
+
+    it "enforces surface data model entry limit":
+        var reg = A2uiSurfaceRegistry.new(a2ui_basic_catalog())
+        expect(reg.apply_op("app", A2uiSurfaceOp.CreateSurface(
+            surface_id: "s",
+            catalog_id: a2ui_basic_catalog().catalog_id,
+            send_data_model: false,
+            root_id: "root"
+        )).is_ok()).to_equal(true)
+        expect(reg.apply_op("app", A2uiSurfaceOp.UpdateDataModel(
+            surface_id: "s",
+            path: "/k",
+            value: A2uiArgPresence.Present(value: A2uiValue.Int(value: 1))
+        )).is_ok()).to_equal(true)
+
+describe "common/ui/android and ios arithmetic hardening":
+    it "avoids i64 overflow in android touch and insets math":
+        val a = AndroidTouchPoint(pointer_id: 0, x: 0, y: 0, pressure_permille: 1000)
+        val b = AndroidTouchPoint(pointer_id: 1, x: 9000000000, y: 9000000000, pressure_permille: 1000)
+        expect(touch_distance_px(a, b)).to_be_greater_than(0)
+        expect(is_tap_within_slop(0, 0, 9000000000, 9000000000)).to_equal(false)
+        expect(compute_pinch_ratio_permille(10, 9223372036854775807)).to_be_greater_than(0)
+        expect(compute_pinch_ratio_permille(10, -5)).to_equal(0)
+        expect(is_long_press_duration(-1000, 9223372036854775800)).to_equal(true)
+        expect(density_to_scale_permille(9223372036854775807)).to_be_greater_than(1000)
+        expect(physical_to_logical_permille(9223372036854775807, 2000)).to_be_greater_than(0)
+        expect(logical_to_physical_edge_permille(9223372036854775807, 2000, 1080)).to_equal(1080)
+        val metrics = AndroidDisplayMetrics(width_px: 1080, height_px: 2400, density_dpi: 420, refresh_hz: 60)
+        val huge_insets = AndroidWindowInsets(
+            top: 9223372036854775800, bottom: 9223372036854775800,
+            left: 9223372036854775800, right: 9223372036854775800,
+            ime_bottom: 0, cutout_top: 0
+        )
+        val sv = android_safe_viewport(metrics, huge_insets)
+        expect(sv.width).to_equal(0)
+        expect(sv.height).to_equal(0)
+
+    it "avoids i64 overflow in ios touch and insets math":
+        val a = IosTouchPoint(touch_id: 0, x_pt: 0, y_pt: 0, phase: IosTouchPhase.Began, force_permille: 0)
+        val b = IosTouchPoint(touch_id: 1, x_pt: 9000000000, y_pt: 0, phase: IosTouchPhase.Moved, force_permille: 0)
+        expect(touch_distance_pt(a, b)).to_be_greater_than(0)
+        expect(is_tap_within_slop_pt(0, 0, 9000000000, 0)).to_equal(false)
+        expect(ios_pinch_ratio(10, 9223372036854775807)).to_be_greater_than(0)
+        expect(ios_pinch_ratio(10, -5)).to_equal(0)
+        expect(ios_long_press(-1000, 9223372036854775800)).to_equal(true)
+        expect(ios_points_to_pixels(9223372036854775807, 3)).to_equal(9223372036854775807)
+        expect(ios_scale_font_pt(9223372036854775807, IosDynamicTypeSize.AccessibilityExtraExtraExtraLarge)).to_be_greater_than(0)
+        val metrics = IosDisplayMetrics(width_pt: 390, height_pt: 844, scale_factor: 3, refresh_hz: 60)
+        val huge_insets = IosSafeAreaInsets(
+            top: 9223372036854775800, bottom: 9223372036854775800,
+            left: 9223372036854775800, right: 9223372036854775800,
+            keyboard_bottom: 0
+        )
+        val sv = ios_safe_viewport(metrics, huge_insets)
+        expect(sv.width_pt).to_equal(0)
+        expect(sv.height_pt).to_equal(0)
+
+describe "common/ui/glass and render_opt hardening":
+    it "clamps negative surface_blur when converting GlassDesignTokens":
+        var tok = GlassDesignTokens.dark()
+        tok.blur.surface_blur = -12
+        val cfg = tok.to_glass_config()
+        expect(cfg.blur_radius).to_equal(0u32)
+
+    it "fails closed without div-by-zero on zero-height pyramid in build_damage_plan":
+        val bad = DirtyTilePyramid.create(0, 0, [64], [64])
+        val plan = build_damage_plan(bad, 0, DamagePlanPolicy.create(16, 60))
+        expect(plan.mode).to_equal(DAMAGE_PLAN_NONE)
+
+    it "rejects overflowing budget and slice calculations":
+        val huge_plan = DamagePlan(
+            rects: [0, 0, 9223372036854775800, 10],
+            mode: DAMAGE_PLAN_FULL,
+            source_tile_count: 1, output_rect_count: 1, merged_tile_count: 0,
+            dirty_pixels: 9223372036854775800, planned_pixels: 9223372036854775800,
+            full_fallback_count: 1, fallback_reason: 0, tiles_examined: 1
+        )
+        val receipt = admit_damage_plan_budget(huge_plan, 9223372036854775800, 1920, 1000, "test")
+        expect(receipt.status).to_equal(DAMAGE_BUDGET_INVALID)
+        expect(receipt.admitted).to_equal(false)
+        val sliced = slice_damage_plan_budget(huge_plan, 1000)
+        expect(sliced.valid).to_equal(false)
+
+    it "guards ChunkRasterBuffer, RenderRevisions, PropertyTrees, and occlusion bounds":
+        val bad_buf = ChunkRasterBuffer.create(-4, -4)
+        expect(bad_buf.stride).to_equal(0)
+        expect(bad_buf.get(0, 0)).to_equal(0u32)
+        paint_rect(bad_buf, 0, 0, 10, 10, 0xFFFFFFFF)
+        val tiny_buf = ChunkRasterBuffer.create(4, 4)
+        expect(tiny_buf.get(-1, 0)).to_equal(0u32)
+        expect(tiny_buf.get(10, 10)).to_equal(0u32)
+        paint_rect(tiny_buf, 0, 0, 9223372036854775807, 4, 0xFF00FF00)
+        expect(tiny_buf.get(0, 0)).to_equal(0xFF00FF00u32)
+
+        val revs = RenderRevisions.create(-10)
+        expect(revs.node_count).to_equal(0)
+
+        var trees = PropertyTrees.create()
+        trees.push_damage(0u32, 0u32, 4294967295u32, 4294967295u32)
+        expect(trees.damage_area()).to_equal(9223372036854775807)
+
+        val b1 = render_bounds(9223372036854775800, 0, 100, 10)
+        val b2 = render_bounds(0, 0, 10, 10)
+        val u = render_bounds_union(b1, b2)
+        expect(u.width).to_equal(9223372036854775807)
+
+        var ows = OcclusionWorkspace.create(4)
+        expect(ows.covered_by(0, 0, 10, 10, [0, 0, 10])).to_equal(false)
+        expect(ows.overflowed).to_equal(true)
+        val op = build_occlusion_plan([0, 0, 10, 10], [true], [true], 0, 0, 4, 4)
+        expect(op.overflow_count).to_equal(1)
+
+        var chunks = PaintChunks.create()
+        var rects = PaintChunkRects.create()
+        var vis = ChunkVisibility.create()
+        var cws = ChunkOcclusionWorkspace.create(-5, -5)
+        occlusion_prepare(chunks, rects, vis, 0, 0, cws)
+        expect(cws.proof_incomplete).to_equal(false)

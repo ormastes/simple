@@ -4,11 +4,17 @@
 use std.io_runtime.{file_exists, file_read, getpid, time_now_monotonic_ms}
 use std.nogc_async_mut.io.env_ops.{env_get_nullable}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_end}
+use compiler.driver.compile_failure_policy.{compile_fail_fast_requested}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_seal, hir_shard_recovery_complete,
     HIR_SHARD_FORK_OWNER_MARK_V1}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_drained_path_v1, worker_unit_pick_seal_v1}
+use compiler.driver.driver_build.unit_resume_record_v1.{unit_resume_dir_from_env_v1, unit_resume_record_publish_v1}
+use compiler.driver.driver_build.build_outcome.{build_outcome_abnormal_exit_label_v1}
+use compiler.driver.driver_build.native_mir_shard.{
+    native_mir_shard_attribute_abort_v1,
+    native_mir_shard_in_flight_modules_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker, NativeFileWorkerReceiptV1,
-    native_file_worker_seal_state_v1, native_build_exit_is_crash_v1,
+    native_file_worker_seal_state_v1, native_build_exit_is_crash_v1, NATIVE_FILE_WORKER_TIMEOUT_CODE_V1,
     native_file_worker_hir_done_read_v1, native_file_worker_mir_done_read_v1,
     native_file_worker_owner_claims_v1, native_file_worker_terminal_state_v1,
     native_file_worker_closure_incomplete_path_v1, native_file_worker_receipt_publish_v1, native_file_worker_object_path_v1,
@@ -63,25 +69,62 @@ pub fn native_file_unit_order_by_class_and_bytes_v1(items: [UnitPoolOrderItemV1]
 # " hir_unpassed=a,b,c(+n)" naming the unit's HIR claims that never reached
 # PASS (a crashed unit dies inside one of them), "" when all passed.
 pub fn native_file_unit_unpassed_field_v1(unpassed: [text]) -> text:
-    if unpassed.len() == 0:
+    _native_file_unit_named_field_v1("hir_unpassed", unpassed)
+
+fn _native_file_unit_named_field_v1(key: text, items: [text]) -> text:
+    if items.len() == 0:
         return ""
     var names = ""
     var i = 0
-    while i < unpassed.len() and i < 3:
-        names = if names == "": unpassed[i] else: "{names},{unpassed[i]}"
+    while i < items.len() and i < 3:
+        names = if names == "": items[i] else: "{names},{items[i]}"
         i = i + 1
-    val more = if unpassed.len() > 3: "(+{unpassed.len() - 3})" else: ""
-    " hir_unpassed={names}{more}"
+    val more = if items.len() > 3: "(+{items.len() - 3})" else: ""
+    " {key}={names}{more}"
+
+fn _native_file_unit_extract_diag_path_v1(line: text) -> text:
+    val marker = line.index_of(" diag=")
+    if marker < 0:
+        return ""
+    val after = line.substring(marker + 6)
+    val detail_pos = after.index_of(" detail=")
+    if detail_pos < 0: after else: after.substring(0, detail_pos)
+
+# Pure keep-going continuation decision after a failing unit round:
+# Continue to remaining independent modules ONLY when fail_fast is false, the
+# ledger is not globally BLOCKED, sealing and orphan-pick cleanup succeeded
+# cleanly, and at least one module was claimed and sealed in this round (strict
+# progress guarantees termination and prevents infinite loops on startup/pre-claim
+# crashes or silent zero-claim rounds).
+# reason: raw ledger seal/claim/orphan counts and fail_fast policy scalar at worker loop boundary
+@allow(primitive_api)
+@allow(bare_bool)
+pub fn native_file_unit_round_continue_keep_going_v1(
+    fail_fast: bool,
+    hir_claimed_count: i64,
+    mir_claimed_count: i64,
+    hir_sealed: i64,
+    mir_sealed: i64,
+    orphan_picks: i64,
+    ledger_blocked: bool
+) -> bool:
+    (not fail_fast and not ledger_blocked and
+        hir_sealed >= 0 and mir_sealed >= 0 and orphan_picks >= 0 and
+        (hir_claimed_count > 0 or mir_claimed_count > 0))
 
 # P4/P-G3 worker loop (default in the per-file lane): one compile unit per
 # round (parse -> HIR -> MIR -> object for <= batch modules, one process), no
 # HIR/MIR phase split and no whole-ledger wait. Fail-closed rules:
-#   - any unit exit != 0, or a CLOSURE-INCOMPLETE target -> return 1;
-#   - picks the unit never claimed are dropped (re-pickable); a unit that
-#     exited 0 with such picks failed silently -> return 1;
-#   - a unit with no HIR claim ends the worker only with its drained proof
-#     (worker_unit_pick_v1 scanned the whole order under the ledger lock);
-#     otherwise it compiled nothing without saying why -> return 1.
+#   - any unit exit != 0, or a CLOSURE-INCOMPLETE target, or orphan picks
+#     records the failure and returns 1 overall;
+#   - with policy_fail_fast=true (SIMPLE_COMPILE_FAIL_FAST=1) the worker stops
+#     at the first failing round;
+#   - with policy_fail_fast=false (keep-going, default) a failing round that
+#     cleanly sealed at least one claimed module continues to drain remaining
+#     independent modules instead of leaving them BLOCKED, still returning 1;
+#   - unrecoverable failures (ledger seal/pick error, globally BLOCKED ledger,
+#     zero claims made, or silent exit 0 without a drained proof) stop
+#     immediately -> return 1.
 pub fn native_file_unit_worker_loop_v1(invoker: CompileInvoker, owner: text, mir_queue: text,
         hir_queue: text) -> i64:
     native_file_unit_worker_loop_bounded_v1(invoker, owner, mir_queue, hir_queue, 0)
@@ -98,6 +141,14 @@ fn _native_file_unit_round_finish_body_v1(
     pid: i64,
     rank_requested: bool
 ) -> i64:
+    var mir_in_flight: [text] = []
+    var mir_diag_path = ""
+    if code != 0:
+        # Capture non-terminal MIR/codegen claims before sealing turns them terminal.
+        mir_in_flight = native_mir_shard_in_flight_modules_v1(mir_queue, mir_owner)
+        val mir_abort_attr = native_mir_shard_attribute_abort_v1(mir_queue, mir_owner, code, "", "")
+        mir_diag_path = _native_file_unit_extract_diag_path_v1(mir_abort_attr)
+        eprint mir_abort_attr
     val seal_state = native_file_worker_seal_state_v1(code)
     val hir_sealed = hir_shard_recovery_seal(hir_queue, hir_owner, seal_state)
     val mir_sealed = hir_shard_recovery_seal(mir_queue, mir_owner, seal_state)
@@ -125,8 +176,11 @@ fn _native_file_unit_round_finish_body_v1(
             worker_pid: pid))
     val one = hir_claimed.len() == 1
     val mir_claimed = native_file_worker_owner_claims_v1(mir_queue, mir_owner)
+    var mir_unpassed: [text] = []
     for name in mir_claimed:
         val passed = native_file_worker_terminal_state_v1(mir_queue, name) == "PASS"
+        if not passed:
+            mir_unpassed = mir_unpassed.push(name)
         val object_path = native_file_worker_object_path_v1(mir_queue, name)
         # One bounded sidecar read in the opt-in profile lane only. The
         # ordinary receipt and overlap timestamps remain unchanged.
@@ -139,17 +193,33 @@ fn _native_file_unit_round_finish_body_v1(
             mir_done_ms: mir_done, obj_done_ms: obj_done,
             status: if passed: "PASS" else: "FAILED", object: if passed: object_path else: "",
             source_path: source_path, worker_pid: pid))
+    # Cross-job resume: file a completion record for each module the unit finished; a
+    # later job adopts it instead of running a frontend. Also after a failed unit: only
+    # rows that are PASS in both ledgers get one. Not when the ledgers did not seal or a
+    # module's closure was incomplete.
+    val resume_dir = unit_resume_dir_from_env_v1()
+    if resume_dir != "" and not closure_incomplete and hir_sealed >= 0 and mir_sealed >= 0:
+        for name in mir_claimed:
+            val _resume_filed = unit_resume_record_publish_v1(resume_dir, hir_queue, mir_queue, name)
     if code != 0 or closure_incomplete or hir_sealed < 0 or mir_sealed < 0 or orphan_picks != 0:
-        val crash_tag = if native_build_exit_is_crash_v1(code): " crash=true" else: ""
-        val reason = "unit exit={code}{crash_tag} hir_claimed={hir_claimed.len()} mir_claimed={mir_claimed.len()} closure_incomplete={closure_incomplete} orphan_picks={orphan_picks}{native_file_unit_unpassed_field_v1(hir_unpassed)}"
+        val exit_tag = if native_build_exit_is_crash_v1(code): " crash=true" elif code == NATIVE_FILE_WORKER_TIMEOUT_CODE_V1: " timeout=true" else: ""
+        val abort_field = if code != 0: " abort=" + build_outcome_abnormal_exit_label_v1(code, code == NATIVE_FILE_WORKER_TIMEOUT_CODE_V1) else: ""
+        val mir_in_flight_field = _native_file_unit_named_field_v1("mir_in_flight", mir_in_flight)
+        val mir_unpassed_field = _native_file_unit_named_field_v1("mir_unpassed", mir_unpassed)
+        val diag_field = if mir_diag_path != "": " diag={mir_diag_path}" else: ""
+        val reason = "unit exit={code}{exit_tag}{abort_field} hir_claimed={hir_claimed.len()} mir_claimed={mir_claimed.len()} closure_incomplete={closure_incomplete} orphan_picks={orphan_picks}{native_file_unit_unpassed_field_v1(hir_unpassed)}{mir_in_flight_field}{mir_unpassed_field}{diag_field}"
         eprint "[file-worker] owner={owner} {reason}"
         val _recorded = native_file_worker_error_reason_publish_v1(mir_queue, owner, reason)
-        return -1
+        val ledger_blocked = file_exists("{hir_queue}/BLOCKED") or file_exists("{mir_queue}/BLOCKED")
+        if native_file_unit_round_continue_keep_going_v1(
+                false, hir_claimed.len(), mir_claimed.len(), hir_sealed, mir_sealed, orphan_picks, ledger_blocked):
+            return -1
+        return -2
     if hir_claimed.len() == 0:
         if not file_exists(worker_unit_drained_path_v1(hir_queue, hir_owner)):
             eprint "[file-worker] owner={owner} unit exited 0 with no claim and no drained proof"
             val _recorded = native_file_worker_error_reason_publish_v1(mir_queue, owner, "unit exited 0 with no claim and no drained proof")
-            return -1
+            return -2
         return 1
     0
 
@@ -187,8 +257,10 @@ pub fn native_file_unit_worker_loop_bounded_v1(invoker: CompileInvoker, owner: t
     if rank_requested:
         val forks = env_get_nullable("SIMPLE_MIR_FORK_WORKERS") ?? ""
         rank_requested = forks == "" or forks == "0" or forks == "1"
+    val fail_fast = compile_fail_fast_requested([], env_get_nullable("SIMPLE_COMPILE_FAIL_FAST") ?? "", env_get_nullable("CI") ?? "")
     var round: i64 = 0
     var units: i64 = 0
+    var failed_units: i64 = 0
     val pid = getpid()
     while true:
         if max_rounds > 0 and round >= max_rounds:
@@ -202,12 +274,21 @@ pub fn native_file_unit_worker_loop_bounded_v1(invoker: CompileInvoker, owner: t
         val finish_rc = _native_file_unit_round_finish_scoped_v1(
             owner, mir_queue, hir_queue, hir_owner, mir_owner,
             code, unit_start, obj_done, pid, rank_requested)
-        if finish_rc < 0:
+        if finish_rc == -2:
             return 1
+        if finish_rc == -1:
+            if fail_fast:
+                return 1
+            failed_units = failed_units + 1
+            units = units + 1
+            continue
         if finish_rc == 1:
             break
         units = units + 1
     if not hir_shard_recovery_complete(mir_queue, owner):
+        return 1
+    if failed_units > 0:
+        print "[file-worker] done owner={owner} units={units} failed_units={failed_units} module_scoped=true"
         return 1
     print "[file-worker] done owner={owner} units={units} module_scoped=true"
     0

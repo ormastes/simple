@@ -3,9 +3,11 @@
 //! This module provides conversion functions between RuntimeValue (used by compiled code)
 //! and interpreter Value types. It also provides conversions through BridgeValue.
 
+use simple_parser::ast::{EnumDef, EnumField, Type};
 use simple_runtime::RuntimeValue;
 
 use crate::codegen::shared::enum_runtime_type_id;
+use crate::interpreter::interpreter_extern::enum_sffi::{enum_by_runtime_id, enum_definition};
 use crate::value::Value;
 use crate::value_bridge::{bridge_tags, BridgeValue};
 
@@ -71,6 +73,7 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
         Value::Float32(f) => RuntimeValue::from_float(*f as f64),
         Value::Bool(b) => RuntimeValue::from_bool(*b),
         Value::Str(s) => simple_runtime::value::rt_string_new(s.as_ptr(), s.len() as u64),
+        Value::StrBytes(s) => simple_runtime::value::rt_string_new(s.as_ptr(), s.len() as u64),
         Value::Symbol(s) => simple_runtime::value::rt_string_new(s.as_ptr(), s.len() as u64),
         Value::Array(items) | Value::FrozenArray(items) => values_to_runtime_array(items.iter()),
         Value::FixedSizeArray { data, .. } => values_to_runtime_array(data.iter()),
@@ -114,12 +117,19 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
             let enum_id = enum_runtime_type_id(enum_name);
             let discriminant =
                 crate::interpreter::interpreter_extern::enum_sffi::interpreter_enum_discriminant(enum_name, variant);
+            // Only a user enum has a declaration; Option and Result do not.
+            let def = (enum_id >= 2).then(|| enum_definition(enum_name)).flatten();
+            let fields = def
+                .as_ref()
+                .and_then(|def| def.variants.iter().find(|candidate| candidate.name == *variant))
+                .and_then(|variant| variant.fields.as_deref())
+                .unwrap_or_default();
             simple_runtime::value::register_enum_display_name(
                 enum_id,
                 discriminant,
                 enum_name,
                 variant,
-                u32::from(payload.is_some()),
+                (fields.len() as u32).max(u32::from(payload.is_some())),
             );
             // A user variant named `None` carries the stamp a compiled
             // constructor gives it (`enum_constructor_symbol`).
@@ -128,11 +138,24 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
             } else {
                 simple_runtime::value::rt_enum_new
             };
-            new_enum(
-                enum_id,
-                discriminant,
-                payload.as_deref().map_or(RuntimeValue::NIL, value_to_runtime),
-            )
+            let raw_f64 = def.as_ref().is_some_and(|def| stores_raw_f64(def, fields));
+            let payload = match payload.as_deref() {
+                None => RuntimeValue::NIL,
+                // Several fields are an array in compiled code, not a tuple.
+                Some(Value::Tuple(parts)) if fields.len() > 1 => values_to_runtime_array(parts.iter()),
+                Some(value @ (Value::Float(_) | Value::Float32(_) | Value::Int(_))) if raw_f64 => {
+                    let number = match value {
+                        Value::Float(number) => *number,
+                        Value::Float32(number) => f64::from(*number),
+                        Value::Int(number) => *number as f64,
+                        _ => unreachable!("only numbers reach this arm"),
+                    };
+                    simple_runtime::value::rt_enum_register_raw_f64_payload(enum_id, discriminant);
+                    RuntimeValue::from_raw(number.to_bits())
+                }
+                Some(value) => value_to_runtime(value),
+            };
+            new_enum(enum_id, discriminant, payload)
         }
         // A Dict must marshal to a real native `RuntimeDict` heap object (not
         // NIL) so a composite (Dict/Map) return value that is forced through
@@ -161,18 +184,39 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
         // dict is a fresh, uniquely-owned object with no other alias, so a
         // deep copy loses no shared-mutation semantics.
         Value::Dict(map) | Value::FrozenDict(map) => values_to_runtime_dict(map.iter()),
-        // Struct values and class instances used to fall through to the
-        // wildcard below, so an instance crossing rt_interp_call (argument or
-        // result) arrived on the other side as nil. They now marshal to a
-        // native `RuntimeObject` whose class id names a registered layout
-        // (class name + field order); see `object_bridge` below.
-        Value::Object { class, fields } => object_bridge::struct_to_runtime(class, fields),
-        Value::ClassInstance(instance) => object_bridge::class_to_runtime(instance),
-        // A trait object is not unwrapped here: rebuilding it on the way back
-        // would need the trait name, which the object layout does not carry.
-        // It stays an explicit, documented NIL rather than a silent wildcard.
-        Value::TraitObject { .. } => RuntimeValue::NIL,
-        _ => RuntimeValue::NIL,
+        // Struct values and class instances: when the active compiled module
+        // (SMF / hybrid lane) registered a compiled field layout for this type,
+        // allocate a real `rt_struct_alloc_typed` block with the exact native
+        // field offsets (and vtable header when present) so compiled callers
+        // read the fields directly without corrupting memory
+        // (`seed_smf_struct_crossing_corrupts_memory_2026-12-23`). Otherwise
+        // fall back to `object_bridge` (`RuntimeObject`) for generic bridge
+        // round-tripping.
+        Value::Object { class, fields } => compiled_struct_bridge::try_struct_to_runtime(class, fields)
+            .unwrap_or_else(|| object_bridge::struct_to_runtime(class, fields)),
+        Value::ClassInstance(instance) => compiled_struct_bridge::try_class_to_runtime(instance)
+            .unwrap_or_else(|| object_bridge::class_to_runtime(instance)),
+        // A trait object carrying a compiled struct/class whose layout and
+        // vtable pointer are registered marshals as that compiled struct
+        // (whose offset 0 already holds the vtable pointer). Any other trait
+        // object stays a fail-closed bridge error.
+        Value::TraitObject { inner, .. } => {
+            if let Some(rv) = compiled_struct_bridge::try_trait_inner_to_runtime(inner) {
+                rv
+            } else {
+                record_bridge_error(
+                    "a value of the type trait object cannot cross out of the interpreter".to_string(),
+                );
+                RuntimeValue::NIL
+            }
+        }
+        other => {
+            record_bridge_error(format!(
+                "a value of the type {} cannot cross out of the interpreter",
+                other.type_name()
+            ));
+            RuntimeValue::NIL
+        }
     }
 }
 
@@ -180,13 +224,13 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
 /// crossing. Nested values recurse through `value_to_runtime_inner` so the
 /// per-crossing alias/cycle memo lives exactly as long as one crossing.
 pub fn value_to_runtime(v: &Value) -> RuntimeValue {
-    object_bridge::with_crossing(|| value_to_runtime_inner(v))
+    object_bridge::with_crossing(|| compiled_struct_bridge::with_crossing(|| value_to_runtime_inner(v)))
 }
 
 /// Convert a RuntimeValue to an interpreter Value at the top of a bridge
 /// crossing (see `value_to_runtime`).
 pub fn runtime_to_value(rv: RuntimeValue) -> Value {
-    object_bridge::with_crossing(|| runtime_to_value_inner(rv))
+    object_bridge::with_crossing(|| compiled_struct_bridge::with_crossing(|| runtime_to_value_inner(rv)))
 }
 
 thread_local! {
@@ -195,6 +239,26 @@ thread_local! {
     static TO_VALUE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TO_VALUE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     static TO_VALUE_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// The first value on this thread that became nil because it has no form
+    /// on the other side, in either direction.
+    static BRIDGE_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Take the message of a value that could not be converted since the last call.
+pub(crate) fn take_bridge_error() -> Option<String> {
+    BRIDGE_ERROR.with(|error| error.borrow_mut().take())
+}
+
+/// Record a value that has no form on the other side. The nil that takes its
+/// place must not reach a program: `interp_call_handler` ends it.
+fn record_bridge_error(message: String) {
+    tracing::error!("interpreter bridge: {message}");
+    BRIDGE_ERROR.with(|error| {
+        error.borrow_mut().get_or_insert(message);
+    });
 }
 
 /// `runtime_to_value` for a value the host does not trust (JIT sandbox
@@ -218,8 +282,8 @@ pub fn runtime_to_value_bounded(rv: RuntimeValue, max_depth: usize) -> Option<Va
 /// at or above `CLASS_ID_BASE` are assigned here; each names a
 /// `(class name, ordered field names, carrier)` layout in a process-global
 /// registry (marshal-out and marshal-in can run on different threads). Any
-/// other class id, or a field count that disagrees with the layout, decodes
-/// to nil exactly as before, so foreign RuntimeObjects are never misread.
+/// other class id, or a field count that disagrees with the layout, is
+/// recorded as a bridge error, so foreign RuntimeObjects are never misread.
 ///
 /// Semantics: VALUE semantics for both structs (`Value::Object`) and classes
 /// (`Value::ClassInstance`) -- classes are value types
@@ -395,12 +459,14 @@ mod object_bridge {
     /// Decode a `HeapObjectType::Object`. Unregistered ids and layout
     /// mismatches decode to nil.
     pub(super) fn runtime_to_object(rv: RuntimeValue) -> Value {
-        let Some(layout) = layout_of(rt_object_class_id(rv)) else {
+        let class_id = rt_object_class_id(rv);
+        let count = rt_object_field_count(rv);
+        let Some(layout) = layout_of(class_id).filter(|layout| count == layout.fields.len() as i64) else {
+            super::record_bridge_error(format!(
+                "an object of the unknown class {class_id} with {count} fields cannot cross into the interpreter"
+            ));
             return Value::Nil;
         };
-        if rt_object_field_count(rv) != layout.fields.len() as i64 {
-            return Value::Nil;
-        }
         match layout.carrier {
             Carrier::Struct => {
                 let mut fields = HashMap::with_capacity(layout.fields.len());
@@ -424,6 +490,490 @@ mod object_bridge {
                     instance.set_field(name.clone(), value);
                 }
                 Value::ClassInstance(instance)
+            }
+        }
+    }
+}
+
+/// Storage kind of one field in a Cranelift-compiled struct or class layout,
+/// used to marshal compiled structs across the SMF interpreter boundary
+/// (`seed_smf_struct_crossing_corrupts_memory_2026-12-23`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CompiledFieldKind {
+    I64,
+    U64,
+    F64,
+    F32,
+    Bool,
+    Char,
+    Tagged,
+}
+
+impl CompiledFieldKind {
+    pub fn access_width(self) -> u64 {
+        match self {
+            CompiledFieldKind::F32 => 4,
+            _ => 8,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompiledFieldLayout {
+    pub name: String,
+    pub byte_offset: u32,
+    pub kind: CompiledFieldKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompiledStructLayout {
+    pub canonical_name: String,
+    pub display_name: String,
+    pub type_id: i64,
+    pub is_class: bool,
+    pub byte_size: u32,
+    pub has_vtable: bool,
+    pub vtable_symbol: Option<String>,
+    #[serde(skip)]
+    pub vtable_ptr: usize,
+    pub fields: Vec<CompiledFieldLayout>,
+}
+
+impl CompiledStructLayout {
+    /// Validate that `byte_size` and every field offset/width stay strictly in
+    /// bounds and never overlap a vtable header at offset 0..8.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.byte_size < 8 {
+            return Err(format!(
+                "struct `{}` has byte_size {} (< 8)",
+                self.display_name, self.byte_size
+            ));
+        }
+        let min_offset = if self.has_vtable { 8u32 } else { 0u32 };
+        let limit = u64::from(self.byte_size);
+        for field in &self.fields {
+            if field.byte_offset < min_offset {
+                return Err(format!(
+                    "struct `{}` field `{}` offset {} overlaps vtable header",
+                    self.display_name, field.name, field.byte_offset
+                ));
+            }
+            let width = field.kind.access_width();
+            let Some(end) = u64::from(field.byte_offset).checked_add(width) else {
+                return Err(format!(
+                    "struct `{}` field `{}` offset {} overflows",
+                    self.display_name, field.name, field.byte_offset
+                ));
+            };
+            if end > limit {
+                return Err(format!(
+                    "struct `{}` field `{}` [{}, {}) exceeds byte_size {}",
+                    self.display_name, field.name, field.byte_offset, end, self.byte_size
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// RAII guard that unconditionally clears the compiled struct layout registry
+/// on drop (normal return, error return, or unwind) so `vtable_ptr` addresses
+/// into an unloaded `LoadedModule` can never linger across executions.
+pub struct CompiledStructLayoutGuard;
+
+impl CompiledStructLayoutGuard {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for CompiledStructLayoutGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for CompiledStructLayoutGuard {
+    fn drop(&mut self) {
+        clear_compiled_struct_layouts();
+    }
+}
+
+/// Replace the active compiled struct/class layout table used by the SMF /
+/// hybrid interpreter bridge, and mirror value-struct layouts into the runtime
+/// display/equality table.
+pub fn replace_compiled_struct_layouts(layouts: Vec<CompiledStructLayout>) {
+    compiled_struct_bridge::replace_layouts(layouts);
+}
+
+/// Clear the active compiled struct/class layout table.
+pub fn clear_compiled_struct_layouts() {
+    compiled_struct_bridge::replace_layouts(Vec::new());
+}
+
+#[cfg(test)]
+pub(crate) static COMPILED_STRUCT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Bidirectional bridge between Cranelift compiled structs/classes
+/// (`rt_struct_alloc_typed`, raw field blocks tagged `TAG_HEAP` without a
+/// `HeapHeader`) and interpreter `Value::Object` / `Value::ClassInstance`.
+mod compiled_struct_bridge {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, RwLock};
+
+    use simple_runtime::value::{
+        alloc_typed_struct_raw, read_struct_i64, read_struct_u32, read_struct_u64, register_value_struct_layout,
+        rt_struct_type_id_of, unregister_value_struct_layout, write_struct_i64, write_struct_u32, write_struct_u64,
+        ValueStructFieldKind, ValueStructFieldLayout, ValueStructLayout,
+    };
+    use simple_runtime::RuntimeValue;
+
+    use super::{
+        record_bridge_error, runtime_to_value_inner, value_to_runtime_inner, CompiledFieldKind, CompiledStructLayout,
+    };
+    use crate::value::{ClassInstance, Value};
+
+    #[derive(Default)]
+    struct Registry {
+        by_type_id: HashMap<i64, Arc<CompiledStructLayout>>,
+        by_name: HashMap<String, Arc<CompiledStructLayout>>,
+    }
+
+    static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(|| RwLock::new(Registry::default()));
+
+    thread_local! {
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+        static OUT_MEMO: RefCell<HashMap<usize, RuntimeValue>> = RefCell::new(HashMap::new());
+        static IN_MEMO: RefCell<HashMap<u64, Arc<ClassInstance>>> = RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn with_crossing<R>(f: impl FnOnce() -> R) -> R {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let depth = DEPTH.with(|d| {
+                    let next = d.get() - 1;
+                    d.set(next);
+                    next
+                });
+                if depth == 0 {
+                    OUT_MEMO.with(|m| m.borrow_mut().clear());
+                    IN_MEMO.with(|m| m.borrow_mut().clear());
+                }
+            }
+        }
+        DEPTH.with(|d| d.set(d.get() + 1));
+        let _guard = Guard;
+        f()
+    }
+
+    pub(super) fn replace_layouts(layouts: Vec<CompiledStructLayout>) {
+        let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+        reg.by_type_id.clear();
+        reg.by_name.clear();
+        for layout in layouts {
+            if layout.type_id == 0 || layout.validate().is_err() {
+                continue;
+            }
+            if !layout.is_class {
+                let rt_fields = layout
+                    .fields
+                    .iter()
+                    .map(|f| ValueStructFieldLayout {
+                        name: f.name.clone(),
+                        byte_offset: f.byte_offset,
+                        kind: match f.kind {
+                            CompiledFieldKind::I64 => ValueStructFieldKind::I64,
+                            CompiledFieldKind::U64 | CompiledFieldKind::Char => ValueStructFieldKind::U64,
+                            CompiledFieldKind::F64 => ValueStructFieldKind::F64,
+                            CompiledFieldKind::F32 => ValueStructFieldKind::F32,
+                            CompiledFieldKind::Bool => ValueStructFieldKind::Bool,
+                            CompiledFieldKind::Tagged => ValueStructFieldKind::Tagged,
+                        },
+                    })
+                    .collect();
+                register_value_struct_layout(
+                    layout.type_id,
+                    ValueStructLayout {
+                        display_name: layout.display_name.clone(),
+                        fields: rt_fields,
+                    },
+                );
+            } else {
+                unregister_value_struct_layout(layout.type_id);
+            }
+            let arc = Arc::new(layout);
+            reg.by_type_id.insert(arc.type_id, arc.clone());
+            reg.by_name.insert(arc.canonical_name.clone(), arc.clone());
+            reg.by_name.entry(arc.display_name.clone()).or_insert(arc);
+        }
+    }
+
+    fn lookup_by_type_id(type_id: i64) -> Option<Arc<CompiledStructLayout>> {
+        let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+        reg.by_type_id.get(&type_id).cloned()
+    }
+
+    fn lookup_by_name(name: &str) -> Option<Arc<CompiledStructLayout>> {
+        let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+        reg.by_name.get(name).cloned().or_else(|| {
+            let short = crate::interpreter::flatten_owner_source_name(name);
+            reg.by_name.get(short).cloned()
+        })
+    }
+
+    #[inline]
+    fn field_addr_valid(base: usize, byte_offset: u32, kind: CompiledFieldKind, byte_size: u32) -> bool {
+        if base < 4096 || byte_size < 8 {
+            return false;
+        }
+        let width = kind.access_width();
+        let Some(end) = u64::from(byte_offset).checked_add(width) else {
+            return false;
+        };
+        if end > u64::from(byte_size) {
+            return false;
+        }
+        base.checked_add(byte_offset as usize)
+            .and_then(|addr| addr.checked_add(width as usize))
+            .is_some()
+    }
+
+    fn write_compiled_struct(
+        layout: &CompiledStructLayout,
+        fields: &HashMap<String, Value>,
+        before_fill: impl FnOnce(RuntimeValue),
+    ) -> RuntimeValue {
+        if let Err(err) = layout.validate() {
+            record_bridge_error(format!("invalid compiled struct layout: {err}"));
+            return RuntimeValue::NIL;
+        }
+        if layout.has_vtable && layout.vtable_ptr == 0 {
+            record_bridge_error(format!(
+                "struct `{}` requires a vtable pointer that is unavailable at the interpreter boundary",
+                layout.display_name
+            ));
+            return RuntimeValue::NIL;
+        }
+        let alloc_size = layout.byte_size.max(8) as i64;
+        let ptr = unsafe { alloc_typed_struct_raw(alloc_size, layout.type_id) };
+        if ptr.is_null() {
+            return RuntimeValue::NIL;
+        }
+        let base = ptr as usize;
+        if base < 4096 || base.checked_add(layout.byte_size as usize).is_none() {
+            record_bridge_error(format!(
+                "invalid allocation base address for struct `{}`",
+                layout.display_name
+            ));
+            return RuntimeValue::NIL;
+        }
+        let tagged = RuntimeValue::from_raw((base as u64) | 1);
+        if layout.has_vtable {
+            unsafe {
+                write_struct_u64(base, 0, layout.vtable_ptr as u64);
+            }
+        }
+        before_fill(tagged);
+        for field in &layout.fields {
+            if !field_addr_valid(base, field.byte_offset, field.kind, layout.byte_size) {
+                record_bridge_error(format!(
+                    "out-of-bounds field `{}` write in struct `{}`",
+                    field.name, layout.display_name
+                ));
+                return RuntimeValue::NIL;
+            }
+            let value = fields.get(&field.name);
+            unsafe {
+                match field.kind {
+                    CompiledFieldKind::I64 => {
+                        let n = match value {
+                            Some(Value::Int(i)) => *i,
+                            Some(Value::UInt { value: u, .. }) => *u as i64,
+                            Some(Value::Bool(b)) => i64::from(*b),
+                            Some(Value::Float(f)) => *f as i64,
+                            Some(Value::Float32(f)) => *f as i64,
+                            _ => 0,
+                        };
+                        write_struct_i64(base, field.byte_offset, n);
+                    }
+                    CompiledFieldKind::U64 => {
+                        let u = match value {
+                            Some(Value::UInt { value: u, .. }) => *u,
+                            Some(Value::Int(i)) => *i as u64,
+                            Some(Value::Bool(b)) => u64::from(*b),
+                            _ => 0,
+                        };
+                        write_struct_u64(base, field.byte_offset, u);
+                    }
+                    CompiledFieldKind::F64 => {
+                        let f = match value {
+                            Some(Value::Float(f)) => *f,
+                            Some(Value::Float32(f)) => f64::from(*f),
+                            Some(Value::Int(i)) => *i as f64,
+                            Some(Value::UInt { value: u, .. }) => *u as f64,
+                            _ => 0.0,
+                        };
+                        write_struct_u64(base, field.byte_offset, f.to_bits());
+                    }
+                    CompiledFieldKind::F32 => {
+                        let f = match value {
+                            Some(Value::Float32(f)) => *f,
+                            Some(Value::Float(f)) => *f as f32,
+                            Some(Value::Int(i)) => *i as f32,
+                            Some(Value::UInt { value: u, .. }) => *u as f32,
+                            _ => 0.0f32,
+                        };
+                        write_struct_u32(base, field.byte_offset, f.to_bits());
+                    }
+                    CompiledFieldKind::Bool => {
+                        let b = match value {
+                            Some(Value::Bool(b)) => i64::from(*b),
+                            Some(Value::Int(i)) => i64::from(*i != 0),
+                            _ => 0,
+                        };
+                        write_struct_i64(base, field.byte_offset, b);
+                    }
+                    CompiledFieldKind::Char => {
+                        let code = match value {
+                            Some(Value::Str(s)) => s.chars().next().map_or(0u64, |c| c as u64),
+                            Some(Value::Int(i)) => *i as u64,
+                            Some(Value::UInt { value: u, .. }) => *u,
+                            _ => 0,
+                        };
+                        write_struct_u64(base, field.byte_offset, code);
+                    }
+                    CompiledFieldKind::Tagged => {
+                        let rv = value.map_or(RuntimeValue::NIL, value_to_runtime_inner);
+                        write_struct_u64(base, field.byte_offset, rv.to_raw());
+                    }
+                }
+            }
+        }
+        tagged
+    }
+
+    pub(super) fn try_struct_to_runtime(class: &str, fields: &HashMap<String, Value>) -> Option<RuntimeValue> {
+        let layout = lookup_by_name(class)?;
+        Some(write_compiled_struct(&layout, fields, |_| {}))
+    }
+
+    pub(super) fn try_class_to_runtime(instance: &Arc<ClassInstance>) -> Option<RuntimeValue> {
+        let layout = lookup_by_name(instance.class())?;
+        let addr = Arc::as_ptr(instance) as usize;
+        if let Some(existing) = OUT_MEMO.with(|m| m.borrow().get(&addr).copied()) {
+            return Some(existing);
+        }
+        let fields = instance.fields_snapshot();
+        let rv = write_compiled_struct(&layout, &fields, |tagged| {
+            OUT_MEMO.with(|m| m.borrow_mut().insert(addr, tagged));
+        });
+        if rv.is_nil() {
+            OUT_MEMO.with(|m| m.borrow_mut().remove(&addr));
+        }
+        Some(rv)
+    }
+
+    pub(super) fn try_trait_inner_to_runtime(inner: &Value) -> Option<RuntimeValue> {
+        let class = match inner {
+            Value::Object { class, .. } => class.as_str(),
+            Value::ClassInstance(instance) => instance.class(),
+            _ => return None,
+        };
+        let layout = lookup_by_name(class)?;
+        if !layout.has_vtable || layout.vtable_ptr == 0 {
+            return None;
+        }
+        match inner {
+            Value::Object { fields, .. } => Some(write_compiled_struct(&layout, fields, |_| {})),
+            Value::ClassInstance(instance) => try_class_to_runtime(instance),
+            _ => None,
+        }
+    }
+
+    /// If `rv` is a `TAG_HEAP` pointer allocated by `rt_struct_alloc_typed`,
+    /// decode it using the registered compiled struct/class layout so
+    /// `runtime_to_value_level` never casts raw struct fields as a `HeapHeader`.
+    pub(super) fn try_runtime_to_value(rv: RuntimeValue) -> Option<Value> {
+        let type_id = rt_struct_type_id_of(rv);
+        if type_id == 0 {
+            return None;
+        }
+        let Some(layout) = lookup_by_type_id(type_id) else {
+            record_bridge_error(format!(
+                "a compiled struct with unknown runtime type id {type_id} cannot cross into the interpreter"
+            ));
+            return Some(Value::Nil);
+        };
+        if let Err(err) = layout.validate() {
+            record_bridge_error(format!("invalid compiled struct layout: {err}"));
+            return Some(Value::Nil);
+        }
+        let base = (rv.to_raw() as usize) & !7usize;
+        if base < 4096 || base.checked_add(layout.byte_size as usize).is_none() {
+            record_bridge_error(format!(
+                "invalid pointer address for compiled struct `{}`",
+                layout.display_name
+            ));
+            return Some(Value::Nil);
+        }
+        for field in &layout.fields {
+            if !field_addr_valid(base, field.byte_offset, field.kind, layout.byte_size) {
+                record_bridge_error(format!(
+                    "out-of-bounds field `{}` read in compiled struct `{}`",
+                    field.name, layout.display_name
+                ));
+                return Some(Value::Nil);
+            }
+        }
+        let raw = rv.to_raw();
+        let make_class_instance = layout.is_class && crate::value::class_instance_storage_enabled();
+        if make_class_instance {
+            if let Some(existing) = IN_MEMO.with(|m| m.borrow().get(&raw).cloned()) {
+                return Some(Value::ClassInstance(existing));
+            }
+            let instance = Arc::new(ClassInstance::new(layout.display_name.clone(), HashMap::new()));
+            IN_MEMO.with(|m| m.borrow_mut().insert(raw, instance.clone()));
+            for field in &layout.fields {
+                let val = read_compiled_field(base, field.byte_offset, field.kind);
+                instance.set_field(field.name.clone(), val);
+            }
+            return Some(Value::ClassInstance(instance));
+        }
+        let mut fields = HashMap::with_capacity(layout.fields.len());
+        for field in &layout.fields {
+            fields.insert(
+                field.name.clone(),
+                read_compiled_field(base, field.byte_offset, field.kind),
+            );
+        }
+        Some(Value::aggregate(layout.display_name.clone(), fields, !layout.is_class))
+    }
+
+    fn read_compiled_field(base: usize, byte_offset: u32, kind: CompiledFieldKind) -> Value {
+        unsafe {
+            match kind {
+                CompiledFieldKind::I64 => Value::Int(read_struct_i64(base, byte_offset)),
+                CompiledFieldKind::U64 => {
+                    let u = read_struct_u64(base, byte_offset);
+                    if u <= i64::MAX as u64 {
+                        Value::Int(u as i64)
+                    } else {
+                        Value::UInt { value: u, width: 64 }
+                    }
+                }
+                CompiledFieldKind::F64 => Value::Float(f64::from_bits(read_struct_u64(base, byte_offset))),
+                CompiledFieldKind::F32 => Value::Float32(f32::from_bits(read_struct_u32(base, byte_offset))),
+                CompiledFieldKind::Bool => Value::Bool(read_struct_i64(base, byte_offset) != 0),
+                CompiledFieldKind::Char => {
+                    let ch = char::from_u32(read_struct_u64(base, byte_offset) as u32).unwrap_or('\0');
+                    Value::text(ch.to_string())
+                }
+                CompiledFieldKind::Tagged => {
+                    let field_rv = RuntimeValue::from_raw(read_struct_u64(base, byte_offset));
+                    runtime_to_value_inner(field_rv)
+                }
             }
         }
     }
@@ -496,6 +1046,75 @@ fn runtime_to_value_inner(rv: RuntimeValue) -> Value {
     runtime_to_value_level(rv)
 }
 
+/// Whether compiled code stores the payload of this variant as the bare bits
+/// of an `f64`: one `f64` field of an enum without type parameters. The same
+/// rule as `TypeRegistry::note_enum_positions`.
+fn stores_raw_f64(def: &EnumDef, fields: &[EnumField]) -> bool {
+    def.generic_params.is_empty()
+        && matches!(fields, [EnumField { ty: Type::Simple(name), .. }]
+            if matches!(name.as_str(), "f64" | "float" | "Float"))
+}
+
+/// The interpreter value of an enum that compiled code made. An identity or a
+/// variant without a declaration is an error, never nil.
+fn runtime_to_enum(object: &simple_runtime::value::RuntimeEnum) -> Result<Value, String> {
+    use simple_runtime::value::{enum_payload_is_raw_f64, hash_variant_discriminant, RT_ENUM_FLAG_RAW_F64_PAYLOAD};
+
+    let (enum_id, discriminant) = (object.enum_id, object.discriminant);
+    let raw_f64 =
+        object.header.reserved & RT_ENUM_FLAG_RAW_F64_PAYLOAD != 0 || enum_payload_is_raw_f64(enum_id, discriminant);
+    let payload = |raw_f64: bool| {
+        if raw_f64 && object.payload.as_heap_float_ptr().is_none() {
+            Value::Float(f64::from_bits(object.payload.to_raw()))
+        } else {
+            runtime_to_value(object.payload)
+        }
+    };
+    let builtin = match enum_id {
+        0 => Some(("Result", ["Ok", "Err"])),
+        1 => Some(("Option", ["Some", "None"])),
+        _ => None,
+    };
+    if let Some((name, variants)) = builtin {
+        let variant = variants
+            .get(discriminant as usize)
+            .ok_or_else(|| format!("{name} has no variant with the discriminant {discriminant}"))?;
+        return Ok(Value::Enum {
+            enum_name: name.to_string(),
+            variant: variant.to_string(),
+            payload: (*variant != "None").then(|| Box::new(payload(raw_f64))),
+        });
+    }
+    let (enum_name, def) =
+        enum_by_runtime_id(enum_id).ok_or_else(|| format!("no enum with the runtime identity {enum_id}"))?;
+    let variant = def
+        .variants
+        .get(discriminant as usize)
+        .or_else(|| {
+            // A constructor call whose owner was not resolved carries the name.
+            def.variants
+                .iter()
+                .find(|variant| hash_variant_discriminant(&variant.name) == discriminant)
+        })
+        .ok_or_else(|| format!("{enum_name} has no variant with the discriminant {discriminant}"))?;
+    let fields = variant.fields.as_deref().unwrap_or_default();
+    let payload = match fields.len() {
+        0 => None,
+        1 => Some(payload(raw_f64 || stores_raw_f64(&def, fields))),
+        // Several fields are an array in compiled code, a tuple here.
+        count => match runtime_to_value(object.payload) {
+            Value::Array(parts) if parts.len() == count => Some(Value::Tuple(parts.to_vec())),
+            Value::Tuple(parts) if parts.len() == count => Some(Value::Tuple(parts)),
+            _ => return Err(format!("{enum_name}.{} does not hold its {count} fields", variant.name)),
+        },
+    };
+    Ok(Value::Enum {
+        enum_name,
+        variant: variant.name.clone(),
+        payload: payload.map(Box::new),
+    })
+}
+
 fn runtime_to_value_level(rv: RuntimeValue) -> Value {
     use simple_runtime::value::tags as rt_tags;
 
@@ -536,6 +1155,14 @@ fn runtime_to_value_level(rv: RuntimeValue) -> Value {
                 return Value::Nil;
             }
 
+            // Compiled structs and classes (`rt_struct_alloc_typed`) are raw
+            // field blocks tagged `TAG_HEAP` with NO `HeapHeader`. Decode them
+            // through the registered compiled layout BEFORE touching
+            // `HeapHeader` (`seed_smf_struct_crossing_corrupts_memory_2026-12-23`).
+            if let Some(value) = compiled_struct_bridge::try_runtime_to_value(rv) {
+                return value;
+            }
+
             // Read heap object type
             unsafe {
                 let header = ptr.cast::<simple_runtime::value::HeapHeader>();
@@ -570,7 +1197,7 @@ fn runtime_to_value_level(rv: RuntimeValue) -> Value {
                             let slice = std::slice::from_raw_parts(data_ptr, len);
                             match std::str::from_utf8(slice) {
                                 Ok(s) => Value::text(s.to_string()),
-                                Err(_) => Value::Nil,
+                                Err(_) => Value::StrBytes(std::sync::Arc::new(slice.to_vec())),
                             }
                         }
                     }
@@ -614,8 +1241,15 @@ fn runtime_to_value_level(rv: RuntimeValue) -> Value {
                         Value::Dict(std::sync::Arc::new(map))
                     }
                     HeapObjectType::Object => object_bridge::runtime_to_object(rv),
-                    _ => {
-                        // Other heap types not yet supported
+                    HeapObjectType::Enum => runtime_to_enum(&*ptr.cast::<simple_runtime::value::RuntimeEnum>())
+                        .unwrap_or_else(|message| {
+                            record_bridge_error(message);
+                            Value::Nil
+                        }),
+                    other => {
+                        record_bridge_error(format!(
+                            "a value of the kind {other:?} cannot cross into the interpreter"
+                        ));
                         Value::Nil
                     }
                 }
@@ -791,6 +1425,48 @@ mod tests {
         assert_eq!(rt_enum_id(nested_runtime), i64::from(enum_runtime_type_id("Option")));
         assert_eq!(rt_enum_discriminant(nested_runtime), i64::from(hash_variant_discriminant("Some")));
         assert_eq!(runtime_to_value(rt_enum_payload(nested_runtime)), Value::text("payload".to_string()));
+    }
+
+    #[test]
+    fn an_enum_without_a_declaration_is_an_error_not_a_nil() {
+        use simple_runtime::value::rt_enum_new;
+
+        take_bridge_error();
+        assert_eq!(
+            runtime_to_value(rt_enum_new(0x7fff_fffe, 0, RuntimeValue::NIL)),
+            Value::Nil
+        );
+        let message = take_bridge_error().expect("the conversion must report the unknown identity");
+        assert!(message.contains("no enum with the runtime identity"), "{message}");
+
+        let some = Value::Enum {
+            enum_name: "Option".to_string(),
+            variant: "Some".to_string(),
+            payload: Some(Box::new(Value::Int(3))),
+        };
+        assert_eq!(runtime_to_value(value_to_runtime(&some)), some);
+        assert_eq!(take_bridge_error(), None);
+    }
+
+    #[test]
+    fn a_value_without_a_form_on_the_other_side_is_recorded() {
+        use simple_runtime::value::rt_closure_new;
+
+        take_bridge_error();
+        assert_eq!(runtime_to_value(rt_closure_new(std::ptr::null(), 0)), Value::Nil);
+        let message = take_bridge_error().expect("a closure must be reported");
+        assert!(message.contains("Closure"), "{message}");
+
+        let kind = Value::EnumType {
+            enum_name: "Color".to_string(),
+        };
+        assert_eq!(value_to_runtime(&kind), RuntimeValue::NIL);
+        assert!(take_bridge_error().is_some());
+
+        // Bytes that are not UTF-8 have a form on both sides.
+        let bytes = Value::StrBytes(std::sync::Arc::new(vec![0xe2, 0x82]));
+        assert_eq!(runtime_to_value(value_to_runtime(&bytes)), bytes);
+        assert_eq!(take_bridge_error(), None);
     }
 
     #[test]
@@ -1188,8 +1864,199 @@ mod tests {
     fn foreign_runtime_objects_still_decode_to_nil() {
         // A RuntimeObject whose class id the bridge never registered.
         let foreign = simple_runtime::value::rt_object_new(7, 1);
+        super::take_bridge_error();
         assert_eq!(runtime_to_value(foreign), Value::Nil);
+        assert!(super::take_bridge_error().is_some_and(|message| message.contains("unknown class 7")));
         let unregistered = simple_runtime::value::rt_object_new(0x7fff_fff0, 1);
         assert_eq!(runtime_to_value(unregistered), Value::Nil);
+    }
+
+    #[test]
+    fn compiled_struct_layout_round_trips_scalar_float_and_vtable_fields() {
+        let _lock = super::COMPILED_STRUCT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = super::CompiledStructLayoutGuard::new();
+        let type_id = crate::codegen::shared::struct_runtime_type_id("SmfBridgeUnitRec");
+        let fake_vtable: usize = 0x1234_5678;
+        super::replace_compiled_struct_layouts(vec![super::CompiledStructLayout {
+            canonical_name: "SmfBridgeUnitRec".to_string(),
+            display_name: "SmfBridgeUnitRec".to_string(),
+            type_id,
+            is_class: false,
+            byte_size: 40,
+            has_vtable: true,
+            vtable_symbol: Some("__vtable_SmfBridgeUnitRec".to_string()),
+            vtable_ptr: fake_vtable,
+            fields: vec![
+                super::CompiledFieldLayout {
+                    name: "x".to_string(),
+                    byte_offset: 8,
+                    kind: super::CompiledFieldKind::I64,
+                },
+                super::CompiledFieldLayout {
+                    name: "y".to_string(),
+                    byte_offset: 16,
+                    kind: super::CompiledFieldKind::F32,
+                },
+                super::CompiledFieldLayout {
+                    name: "flag".to_string(),
+                    byte_offset: 24,
+                    kind: super::CompiledFieldKind::Bool,
+                },
+                super::CompiledFieldLayout {
+                    name: "label".to_string(),
+                    byte_offset: 32,
+                    kind: super::CompiledFieldKind::Tagged,
+                },
+            ],
+        }]);
+
+        let val = Value::Object {
+            class: "SmfBridgeUnitRec".to_string(),
+            fields: Arc::new(fields(vec![
+                ("x", Value::Int(17)),
+                ("y", Value::Float32(2.5)),
+                ("flag", Value::Bool(true)),
+                ("label", Value::text("ok".to_string())),
+            ])),
+        };
+        let rv = value_to_runtime(&val);
+        assert_eq!(simple_runtime::value::rt_struct_type_id_of(rv), type_id);
+        let base = (rv.to_raw() as usize) & !7usize;
+        let stored_vt = unsafe { simple_runtime::value::read_struct_u64(base, 0) } as usize;
+        assert_eq!(stored_vt, fake_vtable, "vtable header must sit at offset 0");
+
+        let back = runtime_to_value(rv);
+        let Value::Object { class, fields: back_fields } = back else {
+            panic!("expected Value::Object back, got {back:?}");
+        };
+        assert_eq!(class, "SmfBridgeUnitRec");
+        assert_eq!(back_fields.get("x"), Some(&Value::Int(17)));
+        assert_eq!(back_fields.get("y"), Some(&Value::Float32(2.5)));
+        assert_eq!(back_fields.get("flag"), Some(&Value::Bool(true)));
+        assert_eq!(back_fields.get("label"), Some(&Value::text("ok".to_string())));
+    }
+
+    #[test]
+    fn trait_object_without_vtable_is_rejected_fail_closed() {
+        let _lock = super::COMPILED_STRUCT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = super::CompiledStructLayoutGuard::new();
+        let plain_id = crate::codegen::shared::struct_runtime_type_id("PlainNoVtableRec");
+        let zero_vt_id = crate::codegen::shared::struct_runtime_type_id("ZeroVtableRec");
+        super::replace_compiled_struct_layouts(vec![
+            super::CompiledStructLayout {
+                canonical_name: "PlainNoVtableRec".to_string(),
+                display_name: "PlainNoVtableRec".to_string(),
+                type_id: plain_id,
+                is_class: false,
+                byte_size: 8,
+                has_vtable: false,
+                vtable_symbol: None,
+                vtable_ptr: 0,
+                fields: vec![super::CompiledFieldLayout {
+                    name: "x".to_string(),
+                    byte_offset: 0,
+                    kind: super::CompiledFieldKind::I64,
+                }],
+            },
+            super::CompiledStructLayout {
+                canonical_name: "ZeroVtableRec".to_string(),
+                display_name: "ZeroVtableRec".to_string(),
+                type_id: zero_vt_id,
+                is_class: false,
+                byte_size: 16,
+                has_vtable: true,
+                vtable_symbol: Some("__vtable_ZeroVtableRec".to_string()),
+                vtable_ptr: 0,
+                fields: vec![super::CompiledFieldLayout {
+                    name: "x".to_string(),
+                    byte_offset: 8,
+                    kind: super::CompiledFieldKind::I64,
+                }],
+            },
+        ]);
+
+        for name in ["PlainNoVtableRec", "ZeroVtableRec"] {
+            super::take_bridge_error();
+            let trait_val = Value::TraitObject {
+                trait_name: "SomeTrait".to_string(),
+                inner: Box::new(Value::Object {
+                    class: name.to_string(),
+                    fields: Arc::new(fields(vec![("x", Value::Int(5))])),
+                }),
+            };
+            let rv = value_to_runtime(&trait_val);
+            assert_eq!(rv, RuntimeValue::NIL, "{name}: trait object without valid vtable must fail closed");
+            assert!(
+                super::take_bridge_error().is_some_and(|m| m.contains("trait object")),
+                "{name}: expected fail-closed bridge error"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_layout_rejected_and_raii_guard_clears_on_drop_and_unwind() {
+        let _lock = super::COMPILED_STRUCT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let valid_id = crate::codegen::shared::struct_runtime_type_id("RaiiGuardRec");
+        let invalid_id = crate::codegen::shared::struct_runtime_type_id("InvalidOffsetRec");
+        let run_with_unwind = std::panic::catch_unwind(|| {
+            let _guard = super::CompiledStructLayoutGuard::new();
+            super::replace_compiled_struct_layouts(vec![
+                super::CompiledStructLayout {
+                    canonical_name: "RaiiGuardRec".to_string(),
+                    display_name: "RaiiGuardRec".to_string(),
+                    type_id: valid_id,
+                    is_class: false,
+                    byte_size: 8,
+                    has_vtable: false,
+                    vtable_symbol: None,
+                    vtable_ptr: 0,
+                    fields: vec![super::CompiledFieldLayout {
+                        name: "v".to_string(),
+                        byte_offset: 0,
+                        kind: super::CompiledFieldKind::I64,
+                    }],
+                },
+                super::CompiledStructLayout {
+                    canonical_name: "InvalidOffsetRec".to_string(),
+                    display_name: "InvalidOffsetRec".to_string(),
+                    type_id: invalid_id,
+                    is_class: false,
+                    byte_size: 8,
+                    has_vtable: false,
+                    vtable_symbol: None,
+                    vtable_ptr: 0,
+                    fields: vec![super::CompiledFieldLayout {
+                        name: "bad".to_string(),
+                        byte_offset: 8,
+                        kind: super::CompiledFieldKind::I64,
+                    }],
+                },
+            ]);
+            let valid_rv = value_to_runtime(&Value::Object {
+                class: "RaiiGuardRec".to_string(),
+                fields: Arc::new(fields(vec![("v", Value::Int(9))])),
+            });
+            assert_eq!(simple_runtime::value::rt_struct_type_id_of(valid_rv), valid_id);
+            let invalid_rv = value_to_runtime(&Value::Object {
+                class: "InvalidOffsetRec".to_string(),
+                fields: Arc::new(fields(vec![("bad", Value::Int(1))])),
+            });
+            // Invalid layout must not be registered in compiled_struct_bridge,
+            // so it falls back to object_bridge (rt_struct_type_id == 0).
+            assert_eq!(simple_runtime::value::rt_struct_type_id_of(invalid_rv), 0);
+            panic!("intentional unwind to verify RAII guard");
+        });
+        assert!(run_with_unwind.is_err());
+
+        // After unwind, CompiledStructLayoutGuard must have cleared the registry.
+        let after_rv = value_to_runtime(&Value::Object {
+            class: "RaiiGuardRec".to_string(),
+            fields: Arc::new(fields(vec![("v", Value::Int(9))])),
+        });
+        assert_eq!(
+            simple_runtime::value::rt_struct_type_id_of(after_rv),
+            0,
+            "registry must be empty after RAII guard drop on unwind"
+        );
     }
 }

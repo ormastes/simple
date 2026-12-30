@@ -6,6 +6,8 @@
 # re-exports every name defined here.
 
 use std.gc_async_mut.gpu.browser_engine.dom_color.{parse_color_value_checked}
+use std.gc_async_mut.gpu.browser_engine.style.transform_interpolation.{transform_list_offset_milli}
+use std.gc_async_mut.gpu.browser_engine.style.value_interpolation.{web_anim_split}
 
 # ---------------------------------------------------------------------------
 # Position-aware string find (works around index_of(needle,pos) ignoring pos)
@@ -42,11 +44,9 @@ fn text_matches_at(haystack: text, needle: text, offset: i32) -> bool:
         return false
     if needle_len == 0:
         return true
-    val hb = haystack.bytes()
-    val nb = needle.bytes()
     var j = 0
     while j < needle_len:
-        if hb[offset + j] != nb[j]:
+        if haystack.byte_at(offset + j) != needle.byte_at(j):
             return false
         j = j + 1
     true
@@ -68,13 +68,23 @@ fn skip_wrap_spaces(txt: text, off: i32) -> i32:
     val n = txt.byte_len() as i32
     if out >= n:
         return out
-    val b = txt.bytes()
-    while out < n and b[out] == 32:
+    while out < n and txt.byte_at(out) == 32:
         out = out + 1
     out
 
 fn find_from(s: text, needle: text, pos: i32) -> i32:
     web_find_from(s, needle, pos)
+
+# Text of a page as a log line may show it: printable ASCII, "?" for every other
+# byte, at most 80 bytes. A line break in it would start a line of its own.
+pub fn web_log_shown(value: text) -> text:
+    val size = if value.byte_len() > 80: 80 else: value.byte_len()
+    var shown: [text] = []
+    for i in 0..size:
+        val code = value.byte_at(i) as i64
+        # Only an ASCII byte is cut out, so no letter is cut in the middle.
+        shown.push(if code >= 32 and code < 127: value.slice(i, i + 1) else: "?")
+    shown.join("")
 
 # @allow(primitive_api): internal sibling-module byte-offset substring scan helper
 pub fn web_find_from(s: text, needle: text, pos: i32) -> i32:
@@ -123,9 +133,9 @@ fn attr_key_index(inner: text, key: text, key_len: i32) -> i32:
     val inner_len = inner.byte_len() as i32
     if inner_len < key_len:
         return -1
-    val ib = inner.bytes()
-    val kb = key.bytes()
-    val first = kb[0]
+    # `byte_at`, not `bytes()`: the list was a copy of the whole tag text for
+    # every attribute asked about.
+    val first = key.byte_at(0)
     val limit = inner_len - key_len
     var i = 0
     # Quote-aware scan: a key substring that lands INSIDE a quoted attribute
@@ -136,7 +146,7 @@ fn attr_key_index(inner: text, key: text, key_len: i32) -> i32:
     # (34 = '"', 39 = '\''). Byte comparisons keep this freestanding-safe.
     var quote = 0
     while i <= limit:
-        val ci = ib[i]
+        val ci = inner.byte_at(i)
         if quote != 0:
             if ci == quote:
                 quote = 0
@@ -155,13 +165,13 @@ fn attr_key_index(inner: text, key: text, key_len: i32) -> i32:
             var at_token_start = i == 0
             if not at_token_start:
                 # 32 = space, 9 = tab, 10 = LF, 13 = CR
-                val prev = ib[i - 1]
+                val prev = inner.byte_at(i - 1)
                 at_token_start = prev == 32 or prev == 9 or prev == 10 or prev == 13
             if at_token_start:
                 var j = 1
                 var matched = true
                 while j < key_len:
-                    if not html_attr_name_byte_equal(ib[i + j], kb[j]):
+                    if not html_attr_name_byte_equal(inner.byte_at(i + j), key.byte_at(j)):
                         matched = false
                         break
                     j = j + 1
@@ -173,13 +183,11 @@ fn attr_key_index(inner: text, key: text, key_len: i32) -> i32:
 fn attr_present(inner: text, name: text) -> bool:
     if name.byte_len() == 0 or inner.byte_len() < name.byte_len():
         return false
-    val ib = inner.bytes()
-    val nb = name.bytes()
     val limit = inner.byte_len() - name.byte_len()
     var quote = 0
     var i = 0
     while i <= limit:
-        val current = ib[i]
+        val current = inner.byte_at(i)
         if quote != 0:
             if current == quote:
                 quote = 0
@@ -191,7 +199,7 @@ fn attr_present(inner: text, name: text) -> bool:
             continue
         var token_start = i == 0
         if not token_start:
-            val previous = ib[i - 1]
+            val previous = inner.byte_at(i - 1)
             token_start = (
                 previous == 32 or previous == 9 or
                 previous == 10 or previous == 13
@@ -201,7 +209,7 @@ fn attr_present(inner: text, name: text) -> bool:
             var j = 0
             val name_blen = name.byte_len()
             while j < name_blen:
-                if not html_attr_name_byte_equal(ib[i + j], nb[j]):
+                if not html_attr_name_byte_equal(inner.byte_at(i + j), name.byte_at(j)):
                     matched = false
                     break
                 j = j + 1
@@ -209,7 +217,7 @@ fn attr_present(inner: text, name: text) -> bool:
                 val end = i + name_blen
                 if end >= inner.byte_len():
                     return true
-                val next = ib[end]
+                val next = inner.byte_at(end)
                 if (
                     next == 32 or next == 9 or next == 10 or
                     next == 13 or next == 47 or next == 61
@@ -237,11 +245,10 @@ pub fn html_has_presentational_attr(inner: text) -> bool:
     val inner_len = inner.byte_len()
     if inner_len == 0:
         return false
-    val ib = inner.bytes()
     var quote = 0
     var i = 0
     while i < inner_len:  # cpu-lane-loop-ok: one quote-aware pass over ONE element's raw attribute text; bound is that element's attribute-text length
-        val current = ib[i]
+        val current = inner.byte_at(i)
         if quote != 0:
             if current == quote:
                 quote = 0
@@ -253,35 +260,34 @@ pub fn html_has_presentational_attr(inner: text) -> bool:
             continue
         var token_start = i == 0
         if not token_start:
-            val previous = ib[i - 1]
+            val previous = inner.byte_at(i - 1)
             token_start = (
                 previous == 32 or previous == 9 or
                 previous == 10 or previous == 13
             )
         if token_start:
             if (
-                _html_attr_name_at(ib, inner_len, i, "hidden") or
-                _html_attr_name_at(ib, inner_len, i, "bgcolor") or
-                _html_attr_name_at(ib, inner_len, i, "width") or
-                _html_attr_name_at(ib, inner_len, i, "height") or
-                _html_attr_name_at(ib, inner_len, i, "align") or
-                _html_attr_name_at(ib, inner_len, i, "valign") or
-                _html_attr_name_at(ib, inner_len, i, "dir") or
-                _html_attr_name_at(ib, inner_len, i, "cellspacing") or
-                _html_attr_name_at(ib, inner_len, i, "cellpadding")
+                _html_attr_name_at(inner, inner_len, i, "hidden") or
+                _html_attr_name_at(inner, inner_len, i, "bgcolor") or
+                _html_attr_name_at(inner, inner_len, i, "width") or
+                _html_attr_name_at(inner, inner_len, i, "height") or
+                _html_attr_name_at(inner, inner_len, i, "align") or
+                _html_attr_name_at(inner, inner_len, i, "valign") or
+                _html_attr_name_at(inner, inner_len, i, "dir") or
+                _html_attr_name_at(inner, inner_len, i, "cellspacing") or
+                _html_attr_name_at(inner, inner_len, i, "cellpadding")
             ):
                 return true
         i = i + 1
     false
 
-fn _html_attr_name_at(ib: [u8], inner_len: i64, at: i64, name: text) -> bool:
-    val nb = name.bytes()
+fn _html_attr_name_at(inner: text, inner_len: i64, at: i64, name: text) -> bool:
     val name_len = name.byte_len()
     if at + name_len > inner_len:
         return false
     var j = 0
     while j < name_len:  # cpu-lane-loop-ok: compares ONE fixed short attribute name at one offset; bound is that name's length
-        if not html_attr_name_byte_equal(ib[at + j], nb[j]):
+        if not html_attr_name_byte_equal(inner.byte_at(at + j), name.byte_at(j)):
             return false
         j = j + 1
     true
@@ -500,9 +506,8 @@ fn gradient_matching_close(s: text, lp: i32) -> i32:
     # a char_at probe here shifts the returned close-paren offset on any
     # multi-byte gradient value and truncates the `inner` text the splitter
     # then receives. ASCII `(` / `)` bytes never appear inside a UTF-8 sequence.
-    val pb = s.bytes()
     while i < n:
-        val c = pb[i]
+        val c = s.byte_at(i)
         if c == 40:
             depth = depth + 1
         elif c == 41:
@@ -545,9 +550,8 @@ fn split_top_level_commas_paren_aware(s: text) -> [text]:
     # bytes are ASCII `(`, `)`, `,` (< 0x80), which never occur inside a UTF-8
     # multi-byte sequence, so byte probing is answer-identical on ASCII and
     # correct on multi-byte input.
-    val cb = s.bytes()
     while i < n:
-        val c = cb[i]
+        val c = s.byte_at(i)
         if c == 40:
             depth = depth + 1
         elif c == 41:
@@ -1273,39 +1277,19 @@ fn parse_signed_nth_length_milli(s: text, target: i32, basis: i32) -> i64:
             i = i + 1
     TRANSLATE_NONE_MILLI
 
-fn _nth_token_has_percent(s: text, target: i32) -> bool:
-    var i = 0
-    var seen = 0
-    val s_len = s.byte_len()
-    while i < s_len:
-        if s.substring(i, i + 1) == "-" or s.substring(i, i + 1) == "+":
-            i = i + 1
-        val starts_frac = i + 1 < s_len and s.substring(i, i + 1) == "." and dec_val(s.substring(i + 1, i + 2)) < 10
-        if i < s_len and (dec_val(s.substring(i, i + 1)) < 10 or starts_frac):
-            while i < s_len and dec_val(s.substring(i, i + 1)) < 10:
-                i = i + 1
-            if i < s_len and s.substring(i, i + 1) == ".":
-                i = i + 1
-                while i < s_len and dec_val(s.substring(i, i + 1)) < 10:
-                    i = i + 1
-            val is_pct = i < s_len and s.substring(i, i + 1) == "%"
-            if seen == target:
-                return is_pct
-            seen = seen + 1
-        else:
-            i = i + 1
-    false
-
 # The x / y translation of a `transform` (translate / translateX /
-# translateY / translate3d) or of the individual `translate` property, in
-# milli-px; 0 when it has none on that axis. Each `translate*(...)` call is
-# sliced inside its own parentheses so preceding `rotate(90deg)` / `skewY(-10deg)`
-# / `scale(2.6)` arguments are never misread as translation lengths.
-fn parse_transform_translate_x_milli(raw: text, box_w: i32) -> i64:
+# translateY) or of the individual `translate` property, in milli-px; 0 when
+# it has none on that axis. Pass both `box_w` and `box_h` so a rotation before
+# a percentage translation (e.g. `rotate(90deg) translateY(50%)`) contributes to
+# the perpendicular axis.
+fn parse_transform_translate_x_milli(raw: text, box_w: i32, box_h: i32 = 0) -> i64:
     val t = raw.trim().lower()
     val n = t.byte_len()
     if n == 0 or t == "none":
         return 0
+    val list_offset = transform_list_offset_milli(t, box_w, box_h)
+    if list_offset.len() == 2:
+        return list_offset[0]
     var total: i64 = 0
     var pos = 0
     while pos < n:
@@ -1330,11 +1314,14 @@ fn parse_transform_translate_x_milli(raw: text, box_w: i32) -> i64:
         pos = pos + 1
     total
 
-fn parse_transform_translate_y_milli(raw: text, box_h: i32) -> i64:
+fn parse_transform_translate_y_milli(raw: text, box_h: i32, box_w: i32 = 0) -> i64:
     val t = raw.trim().lower()
     val n = t.byte_len()
     if n == 0 or t == "none":
         return 0
+    val list_offset = transform_list_offset_milli(t, box_w, box_h)
+    if list_offset.len() == 2:
+        return list_offset[1]
     var total: i64 = 0
     var pos = 0
     while pos < n:
@@ -1360,100 +1347,6 @@ fn parse_transform_translate_y_milli(raw: text, box_h: i32) -> i64:
                 continue
         pos = pos + 1
     total
-
-# reason: post-layout percentage-translate detector for transform X axis
-# @allow(primitive_api)
-pub fn transform_has_percent_translate_x(raw: text) -> bool:
-    val t = raw.trim().lower()
-    val n = t.byte_len()
-    if n == 0 or t == "none" or text_index_of(t, "%") < 0:
-        return false
-    var pos = 0
-    while pos < n:
-        if _scale_fn_boundary_ok(t, pos):
-            val rem = t.substring(pos, n)
-            var arg_start = -1
-            if rem.starts_with("translatex("):
-                arg_start = pos + 11
-            elif rem.starts_with("translate("):
-                arg_start = pos + 10
-            elif rem.starts_with("translate3d("):
-                arg_start = pos + 12
-            if arg_start >= 0:
-                val rp = gradient_matching_close(t, arg_start - 1)
-                val end_i = if rp > arg_start: rp else: n
-                if _nth_token_has_percent(t.substring(arg_start, end_i), 0):
-                    return true
-                pos = end_i + 1
-                continue
-        pos = pos + 1
-    false
-
-# reason: post-layout percentage-translate detector for transform Y axis
-# @allow(primitive_api)
-pub fn transform_has_percent_translate_y(raw: text) -> bool:
-    val t = raw.trim().lower()
-    val n = t.byte_len()
-    if n == 0 or t == "none" or text_index_of(t, "%") < 0:
-        return false
-    var pos = 0
-    while pos < n:
-        if _scale_fn_boundary_ok(t, pos):
-            val rem = t.substring(pos, n)
-            if rem.starts_with("translatey("):
-                val arg_start = pos + 11
-                val rp = gradient_matching_close(t, arg_start - 1)
-                val end_i = if rp > arg_start: rp else: n
-                if _nth_token_has_percent(t.substring(arg_start, end_i), 0):
-                    return true
-                pos = end_i + 1
-                continue
-            if rem.starts_with("translate(") or rem.starts_with("translate3d("):
-                val arg_start = pos + (if rem.starts_with("translate3d("): 12 else: 10)
-                val rp = gradient_matching_close(t, arg_start - 1)
-                val end_i = if rp > arg_start: rp else: n
-                if _nth_token_has_percent(t.substring(arg_start, end_i), 1):
-                    return true
-                pos = end_i + 1
-                continue
-        pos = pos + 1
-    false
-
-# reason: post-layout percentage-translate detector for individual translate X axis
-# @allow(primitive_api)
-pub fn individual_translate_has_percent_x(raw: text) -> bool:
-    val t = raw.trim().lower()
-    if t.byte_len() == 0 or t == "none" or text_index_of(t, "%") < 0:
-        return false
-    _nth_token_has_percent(t, 0)
-
-# reason: post-layout percentage-translate detector for individual translate Y axis
-# @allow(primitive_api)
-pub fn individual_translate_has_percent_y(raw: text) -> bool:
-    val t = raw.trim().lower()
-    if t.byte_len() == 0 or t == "none" or text_index_of(t, "%") < 0:
-        return false
-    _nth_token_has_percent(t, 1)
-
-# True when a `scale*(...)` function precedes `translate*(...)` in `transform`,
-# meaning CSS left-to-right matrix composition scales the translation vector.
-# reason: post-layout transform composition order predicate
-# @allow(primitive_api)
-pub fn transform_scale_precedes_translate(raw: text) -> bool:
-    val t = raw.trim().lower()
-    val n = t.byte_len()
-    var first_scale = -1
-    var first_trans = -1
-    var pos = 0
-    while pos < n:
-        if _scale_fn_boundary_ok(t, pos):
-            val rem = t.substring(pos, n)
-            if first_scale < 0 and (rem.starts_with("scale(") or rem.starts_with("scalex(") or rem.starts_with("scaley(")):
-                first_scale = pos
-            elif first_trans < 0 and (rem.starts_with("translate(") or rem.starts_with("translatex(") or rem.starts_with("translatey(") or rem.starts_with("translate3d(")):
-                first_trans = pos
-        pos = pos + 1
-    first_scale >= 0 and first_trans >= 0 and first_scale < first_trans
 
 fn parse_individual_translate_x_milli(raw: text, box_w: i32) -> i64:
     val t = raw.trim().lower()
@@ -1501,8 +1394,11 @@ fn _parse_single_scale_permille(tok: text) -> i32:
     if not has_digits:
         return 1000
     val permille = if has_pct: (micro + 50000) / 100000 else: (micro + 500) / 1000
+    # ponytail: scale(0) keeps one permille, because a zero size reads as "auto"
+    # further on; a box of 1000px or more leaves a 1px speck. Upgrade: skip
+    # painting of boxes whose transform is not invertible.
     if permille <= 0:
-        return 1000
+        return 1
     permille as i32
 
 fn _parse_single_scale_pct(tok: text) -> i32:
@@ -1846,6 +1742,13 @@ fn css_timing_shorthand_tokens(raw: text) -> [text]:
         return []
     tokens
 
+# The items of a comma list of animation/transition values, commas inside
+# functions excluded; a list of one for a plain value.
+fn css_timing_list_items(raw: text) -> [text]:
+    if not raw.contains(","):
+        return [raw]
+    web_anim_split(raw, ",")
+
 fn _transition_first_layer(raw: text) -> text:
     var depth: i32 = 0
     var i: i64 = 0
@@ -1955,6 +1858,12 @@ fn animation_token_looks_numeric(token: text) -> bool:
     )
 
 fn parse_animation_direction(raw: text) -> text:
+    val items = css_timing_list_items(raw)
+    if items.len() > 1:
+        var parsed: [text] = []
+        for item in items:
+            parsed.push(parse_animation_direction(item))
+        return parsed.join(", ")
     for token in css_timing_shorthand_tokens(raw.lower()):
         if (
             token == "normal" or token == "reverse" or
@@ -1964,6 +1873,12 @@ fn parse_animation_direction(raw: text) -> text:
     "normal"
 
 fn parse_animation_fill_mode(raw: text) -> text:
+    val items = css_timing_list_items(raw)
+    if items.len() > 1:
+        var parsed: [text] = []
+        for item in items:
+            parsed.push(parse_animation_fill_mode(item))
+        return parsed.join(", ")
     for token in css_timing_shorthand_tokens(raw.lower()):
         if (
             token == "none" or token == "forwards" or
@@ -1973,6 +1888,12 @@ fn parse_animation_fill_mode(raw: text) -> text:
     "none"
 
 fn parse_animation_play_state(raw: text) -> text:
+    val items = css_timing_list_items(raw)
+    if items.len() > 1:
+        var parsed: [text] = []
+        for item in items:
+            parsed.push(parse_animation_play_state(item))
+        return parsed.join(", ")
     for token in css_timing_shorthand_tokens(raw.lower()):
         if token == "paused" or token == "running":
             return token
@@ -2227,8 +2148,29 @@ fn is_supported_display_keyword(value: text) -> bool:
     (
         value == "block" or value == "none" or value == "inline" or
         value == "inline-block" or value == "list-item" or
-        value == "flex" or value == "grid" or value == "contents" or value == "flow-root"
+        value == "flex" or value == "grid" or value == "contents" or value == "flow-root" or
+        value == "inline-flex" or value == "inline-grid"
     )
+
+# Flex / grid formatting context, block- or inline-level (css-display-3 2.5).
+fn display_is_flex(display: text) -> bool:
+    display == "flex" or display == "inline-flex"
+
+fn display_is_grid(display: text) -> bool:
+    display == "grid" or display == "inline-grid"
+
+# One box on its parent's line that lays out its own content.
+fn display_is_atomic_inline(display: text) -> bool:
+    display == "inline-block" or display == "inline-flex" or display == "inline-grid"
+
+# The block-level twin of an inline-level flex / grid container: what a float,
+# an out-of-flow box or a flex / grid item computes to (css-display-3 2.7).
+fn display_blockified_container(display: text) -> text:
+    if display == "inline-flex":
+        return "flex"
+    if display == "inline-grid":
+        return "grid"
+    display
 
 fn decl_tbl_get_last_valid_display(tbl: [text]) -> text:
     var i = (tbl.len() as i32) - 2

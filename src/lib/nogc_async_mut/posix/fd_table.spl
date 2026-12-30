@@ -42,12 +42,30 @@ var _fdt_fd_ctr:     i64    = 2   # next fd to allocate (0/1/2 are stdio)
 # Internal helpers
 # ============================================================================
 
+val _FDT_MAX_I64: i64 = 9223372036854775807
+
+fn _fdt_path_safe(path: text) -> bool:
+    if path == "":
+        return false
+    val plen = path.byte_len()
+    var i = 0
+    while i < plen:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
 fn _fdt_alloc_fd() -> i64:
+    if _fdt_fd_ctr >= _FDT_MAX_I64:
+        return -1
     _fdt_fd_ctr = _fdt_fd_ctr + 1
     _fdt_fd_ctr
 
 fn _fdt_find(table_id: i64, fd: i64) -> i64:
     """Return row index or -1 if not found."""
+    if fd < 0:
+        return -1
     val n = _fdt_fds.len()
     var i: i64 = 0
     while i < n:
@@ -59,6 +77,17 @@ fn _fdt_find(table_id: i64, fd: i64) -> i64:
     -1
 
 fn _fdt_insert(table_id: i64, fd: i64, kind: i64, path: text):
+    val n = _fdt_alive.len()
+    var i: i64 = 0
+    while i < n:
+        if not _fdt_alive[i]:
+            _fdt_table_ids[i] = table_id
+            _fdt_fds[i] = fd
+            _fdt_kinds[i] = kind
+            _fdt_paths[i] = path
+            _fdt_alive[i] = true
+            return
+        i = i + 1
     _fdt_table_ids.push(table_id)
     _fdt_fds.push(fd)
     _fdt_kinds.push(kind)
@@ -75,6 +104,8 @@ pub fn fd_table_new() -> FdTable:
     Returns:
         FdTable with is_valid=true.
     """
+    if _fdt_table_ctr >= _FDT_MAX_I64:
+        return FdTable(is_valid: false, id: -1)
     _fdt_table_ctr = _fdt_table_ctr + 1
     val id = _fdt_table_ctr
     # Pre-allocate stdio
@@ -96,13 +127,15 @@ pub fn fd_open(fdt: FdTable, path: text, flags: i64) -> i64:
     Returns:
         New file descriptor >= 3, or -1 on error.
     """
-    if not fdt.is_valid:
+    if not fdt.is_valid or not _fdt_path_safe(path):
         return -1
     val kind = if path == "/dev/null":
         FD_KIND_NULL
     else:
         FD_KIND_FILE
     val fd = _fdt_alloc_fd()
+    if fd < 0:
+        return -1
     _fdt_insert(fdt.id, fd, kind, path)
     fd
 
@@ -117,9 +150,9 @@ pub fn fd_read(fdt: FdTable, fd: i64, buf: text, count: i64) -> i64:
         count: Maximum bytes to read
 
     Returns:
-        Bytes read (0 for /dev/null, -1 on EBADF).
+        Bytes read (0 for /dev/null, -1 on EBADF or negative count).
     """
-    if not fdt.is_valid:
+    if not fdt.is_valid or count < 0:
         return -1
     val row = _fdt_find(fdt.id, fd)
     if row == -1:
@@ -144,9 +177,9 @@ pub fn fd_write(fdt: FdTable, fd: i64, buf: text, count: i64) -> i64:
         count: Number of bytes to write
 
     Returns:
-        Bytes written (== count for null/stdio), or -1 on EBADF.
+        Bytes written (== count for null/stdio), or -1 on EBADF or negative count.
     """
-    if not fdt.is_valid:
+    if not fdt.is_valid or count < 0:
         return -1
     val row = _fdt_find(fdt.id, fd)
     if row == -1:
@@ -192,5 +225,7 @@ pub fn fd_dup(fdt: FdTable, old_fd: i64) -> i64:
     if row == -1:
         return -1
     val new_fd = _fdt_alloc_fd()
+    if new_fd < 0:
+        return -1
     _fdt_insert(fdt.id, new_fd, _fdt_kinds[row], _fdt_paths[row])
     new_fd

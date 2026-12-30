@@ -1,0 +1,69 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @req REQ-AOP-MIRINJ-003
+"""
+# A module containing an aspect rule still frees returned records, natively
+
+Reproducer for `module_with_aspect_rule_never_frees_records_2026-12-24`:
+A module with an aspect rule (even one matching no function, mirroring
+`test/fixtures/aop_rule_module_leak/main.spl`) previously stood down the
+entire returned-struct release pass, leaving zero `rt_free` calls in the
+module and leaking every returned record.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_native_ir, ae_link_run}
+
+val FIXTURE_SOURCE = """struct Row:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+
+fn note():
+    pass_dn
+
+on pc{ execution(* nothing_here(..)) } use note before priority 50
+
+fn row(i: i64) -> Row:
+    Row(a: i, b: i, c: i, d: i)
+
+fn f(i: i64) -> i64:
+    val r = row(i)
+    r.a + r.b
+
+fn main() -> i64:
+    var sum = 0
+    for i in 0..10000: sum = sum + f(i)
+    print "sum {sum}"
+    0
+"""
+
+fn extract_fn_ir(ir: text, fn_name: text) -> text:
+    var inside = false
+    var lines: [text] = []
+    for line in ir.split("\n"):
+        if line.starts_with("define ") and (line.contains("@" + fn_name + "(") or line.contains("." + fn_name + "(")):
+            inside = true
+        if inside:
+            lines.push(line)
+            if line == "}":
+                break
+    lines.join("\n")
+
+describe "Module with aspect rule frees returned records":
+    if host_os() != "linux":
+        skip("native aspect-rule record-free check", "the link line uses Linux linker flags")
+    else:
+        it "emits rt_free in f() even when the module declares an unmatched aspect rule and runs natively":
+            step("Lower module with unmatched aspect rule under free_returned_structs=true")
+            val ir = ae_native_ir(FIXTURE_SOURCE, true)
+            expect(ir.contains("define ")).to_equal(true)
+            val f_ir = extract_fn_ir(ir, "f")
+            expect(f_ir.contains("define ")).to_equal(true)
+            expect(f_ir.contains("@rt_free(")).to_equal(true)
+            step("Link and execute natively to verify exact sum")
+            val out = ae_link_run(ir, "aop_rule_module_record_free")
+            # sum_{i=0}^{9999} 2*i = 9999 * 10000 = 99990000
+            expect(out).to_equal("sum 99990000\n")

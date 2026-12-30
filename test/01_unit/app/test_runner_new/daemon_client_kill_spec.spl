@@ -108,3 +108,40 @@ describe "externally killed client on the light-daemon lane":
         expect(follow_up_out.contains("running directly")).to_equal(false)
         expect(follow_up_out.contains("bypassing")).to_equal(false)
         expect(leftover_resp).to_equal("0")
+
+# SIMPLE_TIMEOUT_SECONDS is a budget for one spec, but a process that inherits
+# it ends that long after its own start: the daemon died under the spec it was
+# running. The budget travels with each request instead.
+# Bug: doc/08_tracking/bug/db/test_daemon_inherits_client_time_limit_2026-12-24.sdn
+describe "client time limit on the light-daemon lane":
+    it "does not become the daemon's life limit, and clients with other limits share the daemon":
+        if daemon_platform_bypass(host_os()):
+            pending("BLOCKED: light_daemon requires Linux /proc")
+            return
+        val repo = shell_output_trimmed("pwd", "")
+        var exe = env_get_or("SIMPLE_TEST_BINARY", "bin/simple")
+        if not exe.starts_with("/"):
+            exe = "{repo}/{exe}"
+        val tmp = env_get_or("TMPDIR", "/tmp")
+        val lane = "{tmp}/daemon_client_limit_{getpid()}"
+        val dl = "{lane}/.build/test_daemon_light"
+        val _ = shell("rm -rf '{lane}'; mkdir -p '{lane}' && for d in src bin test; do ln -s '{repo}'/$d '{lane}'/$d; done")
+        val _ = shell("SIMPLE_TIMEOUT_SECONDS=1800 sh -c '{CLIENT_SCRIPT}' '{exe}' '{lane}' '{FOLLOW_UP}' '{lane}/client1.out'")
+        val daemon_pid = (shell_output_trimmed("head -n 1 '{dl}/daemon.lock' 2>/dev/null", "")).to_int() ?? 0
+        # PATH proves that the environment was readable.
+        val inherited = shell_output_trimmed("tr '\\0' '\\n' < /proc/{daemon_pid}/environ | grep -oE '^(PATH|SIMPLE_TIMEOUT_SECONDS)=' | sort", "")
+        val _ = shell("SIMPLE_TIMEOUT_SECONDS=1700 sh -c '{CLIENT_SCRIPT}' '{exe}' '{lane}' '{FOLLOW_UP}' '{lane}/client2.out'")
+        val served_by = (shell_output_trimmed("head -n 1 '{dl}/daemon.lock' 2>/dev/null", "")).to_int() ?? 0
+        val out1 = shell_output_trimmed("cat '{lane}/client1.out' 2>/dev/null", "")
+        val out2 = shell_output_trimmed("cat '{lane}/client2.out' 2>/dev/null", "")
+        val _ = shell("mkdir -p '{dl}' && : > '{dl}/stop'; sleep 2")
+        if pid_running(daemon_pid):
+            val _ = shell("kill -KILL {daemon_pid} 2>/dev/null")
+        val _ = shell("rm -rf '{lane}'")
+        expect(daemon_pid > 1).to_equal(true)
+        expect(inherited).to_equal("PATH=")
+        expect(served_by).to_equal(daemon_pid)
+        for out in [out1, out2]:
+            expect(out).to_contain("1 passed")
+            expect(out.contains("running directly")).to_equal(false)
+            expect(out.contains("bypassing")).to_equal(false)

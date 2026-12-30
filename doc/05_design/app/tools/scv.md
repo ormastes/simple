@@ -435,6 +435,35 @@ validation.
 - `bookmarks`
 - `bookmark-set <name> [commit]`
 
+## Unfinished identity correction
+
+`scv identity link|unlink|split|merge` stores the whole change in
+`.scv/meta/identity_pending` before it writes the rows and the two logs, and
+deletes that file last. When a write fails or the process dies, the next
+command that changes identities finishes the change first. Running the same
+command again prints its result; a split or merge that another command has
+finished in the meantime answers `already recorded`.
+
+If `identity_pending` cannot be read (cut off, or written by another version),
+every identity change is refused and the message names the file. It is never
+deleted automatically, because it can be the only record of a change that was
+half written. To recover:
+
+1. Copy `.scv/meta`.
+2. Read line 2 of `identity_pending`: the command and its arguments, separated
+   by `|`. Then move the file out of `.scv/meta`.
+3. Look for that command in `identity_corrections.sdn`. If it is there, the
+   change is complete.
+4. If it is not there and `file_identity.sdn` does not show the change, run the
+   command again.
+5. If it is not there but `file_identity.sdn` shows the change, only the logs
+   are missing. Put `file_identity.sdn` and `identity_edges.sdn` back from a
+   copy made before the command, then run it again. Without such a copy the
+   change stands without a log entry.
+
+This covers a process that ends at any point. The directory is not synced after
+the rename or the delete, so a loss of power is not covered.
+
 ## Fallback Parser
 
 Text files are represented as line nodes. Large text files use line blocks. Binary files use chunk nodes. Fallback parse status is always available, even when language-specific parsing is not.

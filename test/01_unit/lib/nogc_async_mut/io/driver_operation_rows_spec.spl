@@ -1,0 +1,150 @@
+"""
+## Purpose and audience
+Purpose: Prove that IoDriver keeps no per-operation row once the operation ended.
+Audience: maintainers of std.nogc_async_mut.io.driver and of long-running servers.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_local_addr, tcp_backend_close}
+
+fn poll_result_of(driver: IoDriver) -> i64:
+    if driver.poll_count(8, 1000) > 0: driver.poll_result(0) else: -1
+
+describe "IoDriver per-operation rows":
+    it "removes the payload row of a finished byte send":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_connect_timeout(tcp_backend_local_addr(listener) ?? "", 1000)
+        val client = poll_result_of(driver)
+        driver.submit_accept(listener)
+        val peer = poll_result_of(driver)
+        expect(client >= 0 and peer >= 0).to_equal(true)
+        var i = 0
+        while i < 5:
+            driver.submit_send_bytes(client, [120u8])
+            expect(poll_result_of(driver)).to_equal(1)
+            i = i + 1
+        expect(driver._bytes_pending_ids.len()).to_equal(0)
+        expect(driver._bytes_pending_data.len()).to_equal(0)
+        tcp_backend_close(client)
+        tcp_backend_close(peer)
+        tcp_backend_close(listener)
+        driver.close()
+
+    it "removes the row of a send that fails":
+        var driver = IoDriver.new()
+        driver.submit_send_bytes(-1, [1u8])
+        driver.submit_udp_send_bytes(-1, [1u8], "127.0.0.1:9")
+        expect(driver.poll_count(8, 0)).to_equal(2)
+        expect(driver._bytes_pending_ids.len()).to_equal(0)
+
+    it "removes only the cancelled operation's row":
+        var driver = IoDriver.new()
+        val first = driver.submit_send_bytes(-1, [1u8])
+        val second = driver.submit_send_bytes(-1, [2u8, 3u8])
+        expect(driver.cancel(first)).to_equal(true)
+        expect(driver._bytes_pending_ids).to_equal([second])
+        expect(driver._load_send_bytes(second).len()).to_equal(2)
+
+    it "removes every row of a cancelled descriptor and keeps the others":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_send_bytes(listener, [1u8])
+        driver.submit_send_bytes(listener, [2u8])
+        val other = driver.submit_send_bytes(-1, [3u8])
+        driver.cancel_fd(listener)
+        expect(driver._bytes_pending_ids).to_equal([other])
+        tcp_backend_close(listener)
+        driver.close()
+
+    it "drops the UTF-8 carry of a cancelled descriptor, whose number is reused":
+        var driver = IoDriver.new()
+        expect(driver._recv_text(7, [0x61u8, 0xEDu8])).to_equal("a")
+        driver.cancel_fd(7)
+        expect(driver._utf8_fds.len()).to_equal(0)
+        expect(driver._recv_text(7, [0x62u8])).to_equal("b")
+
+    it "starts a new connection without a carry left on its descriptor number":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        val addr = tcp_backend_local_addr(listener) ?? ""
+        driver.submit_connect_timeout(addr, 1000)
+        val client = poll_result_of(driver)
+        driver.submit_accept(listener)
+        val peer = poll_result_of(driver)
+        # Closed behind the driver's back, as a caller without cancel_fd does.
+        tcp_backend_close(client)
+        tcp_backend_close(peer)
+        # The kernel picks the next number, so plant a carry on all near ones.
+        for n in 1..60:
+            driver._recv_text(client - 30 + n, [0xEDu8])
+        driver.submit_connect_timeout(addr, 1000)
+        val client2 = poll_result_of(driver)
+        driver.submit_accept(listener)
+        val peer2 = poll_result_of(driver)
+        expect(driver._utf8_fds.contains(client2 + 9)).to_equal(true)
+        expect(driver._utf8_fds.contains(client2)).to_equal(false)
+        expect(driver._utf8_fds.contains(peer2)).to_equal(false)
+        tcp_backend_close(client2)
+        tcp_backend_close(peer2)
+        tcp_backend_close(listener)
+        driver.close()
+
+    it "ends the event registration when a send and a receive finish in one poll":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_connect_timeout(tcp_backend_local_addr(listener) ?? "", 1000)
+        val client = poll_result_of(driver)
+        driver.submit_accept(listener)
+        val peer = poll_result_of(driver)
+        driver.submit_send_bytes(client, [120u8])
+        expect(poll_result_of(driver)).to_equal(1)
+        for receive_first in [true, false]:
+            if receive_first: driver.submit_recv(peer, 1)
+            driver.submit_send_bytes(peer, [121u8])
+            if not receive_first: driver.submit_recv(peer, 1)
+            expect(driver.poll_count(8, 1000)).to_equal(2)
+            # A registration left behind makes every later wait return at once.
+            expect(driver.registered_fds()).to_equal([])
+            driver.submit_send_bytes(client, [120u8])
+            driver.poll_count(8, 1000)
+        tcp_backend_close(client)
+        tcp_backend_close(peer)
+        tcp_backend_close(listener)
+        driver.close()
+
+    it "delivers a raw receive as bytes only, whatever they are":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_connect_timeout(tcp_backend_local_addr(listener) ?? "", 1000)
+        val client = poll_result_of(driver)
+        driver.submit_accept(listener)
+        val peer = poll_result_of(driver)
+        for block in [[0xFFu8, 0x00u8, 0xEDu8], [0x61u8, 0xC3u8]]:
+            driver.submit_send_bytes(client, block)
+            poll_result_of(driver)
+            driver.submit_recv_raw(peer, 64)
+            expect(poll_result_of(driver)).to_equal(block.len())
+            expect(driver.poll_recv_bytes(0)).to_equal(block)
+            expect(driver.poll_data(0)).to_equal("")
+            expect(driver._utf8_fds.len()).to_equal(0)
+            expect(driver._recv_byte_data.len()).to_equal(0)
+        tcp_backend_close(client)
+        driver.submit_recv_raw(peer, 64)
+        expect(poll_result_of(driver)).to_equal(0)
+        tcp_backend_close(peer)
+        tcp_backend_close(listener)
+        driver.close()
+
+    it "ends the event registration when the last operation of a descriptor is cancelled":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        val accept = driver.submit_accept(listener)
+        expect(driver.registered_fds()).to_equal([listener])
+        driver.cancel(accept)
+        expect(driver.registered_fds().len()).to_equal(0)
+        tcp_backend_close(listener)
+        driver.close()

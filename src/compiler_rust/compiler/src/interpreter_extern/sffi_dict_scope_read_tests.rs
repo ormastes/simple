@@ -62,6 +62,12 @@ fn scope() -> (i64, i64, i64, i64) {
 
 #[test]
 fn scope_read_raw_handle_dispatch_preserves_order_utf8_and_wide_ids() {
+    // A reader refuses (-1) rather than wait when another thread holds the
+    // admission registry or a heap shard, so exact results need a process
+    // with no concurrent allocating tests.
+    if !crate::test_helpers::in_isolated_test_process(module_path!(), "scope_read_raw_handle_dispatch_preserves_order_utf8_and_wide_ids") {
+        return;
+    }
     let (handle, owner, epoch, fuel) = scope();
     assert_eq!(scalar(META, &[handle, owner, epoch, 0, fuel]), 3);
     assert_eq!(scalar(META, &[handle, owner, epoch, 1, fuel]), 21);
@@ -103,6 +109,12 @@ fn scope_read_raw_handle_dispatch_preserves_order_utf8_and_wide_ids() {
 
 #[test]
 fn scope_read_dispatch_refuses_stale_invalid_and_nonint_values() {
+    // A reader refuses (-1) rather than wait when another thread holds the
+    // admission registry or a heap shard, so exact results need a process
+    // with no concurrent allocating tests.
+    if !crate::test_helpers::in_isolated_test_process(module_path!(), "scope_read_dispatch_refuses_stale_invalid_and_nonint_values") {
+        return;
+    }
     let (handle, owner, epoch, fuel) = scope();
     let capacity = scalar(META, &[handle, owner, epoch, 3, fuel]);
     let slot = (0..capacity)

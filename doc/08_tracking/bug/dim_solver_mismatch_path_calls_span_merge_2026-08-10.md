@@ -1,4 +1,20 @@
 # DimSolver dimension-mismatch error path aborts: `Span` has no `merge`
+
+**Status:** FIXED 2026-12-25 (reopened the same day: the repair recorded below as FIXED was wrong)
+
+## 2026-12-25: the first repair fitted the spec, not the compiler
+
+`DimExpr.span` is declared with the diagnostics `Span` (hir_types.spl). Only the
+hand-made spans of the spec were lexer spans (`lex_span_empty()`). The first
+repair called the lexer's `span_merge`, which takes `LexSpan`, so every real
+dimension mismatch still aborted: "ambiguous call to `span_merge`: argument of
+class `Span` selects none of the overloads". The six calls are
+`e1.span.merge(e2.span)` again and the spec builds a `Span`.
+
+Measured: type_infer_correctness_spec with the right span type, one case for each
+of the six calls: 19 of 26 on the old source, 26 of 26 on the repaired source.
+No other source outside the lexer and the outline parser calls `span_merge`.
+
 ## Closed 2026-09-16 — Status FIXED; re-verified 2026-08-17 by source inspection
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

@@ -92,6 +92,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#include "runtime_oom_private.h"
 #include "runtime.h"
 #include "runtime_utf8_strict_private.h"
 #include "runtime_core_text_arg.h"
@@ -176,8 +177,7 @@ int64_t rt_stdin_read(int64_t size) {
     if (size <= 0) return (int64_t)(uintptr_t)rt_array_new(0);
     /* Cap a single request at 16 MiB so a corrupt size cannot OOM. */
     if (size > (int64_t)(16u * 1024u * 1024u)) size = (int64_t)(16u * 1024u * 1024u);
-    uint8_t* buf = (uint8_t*)malloc((size_t)size);
-    if (!buf) return (int64_t)(uintptr_t)rt_array_new(0);
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("stdin read", (size_t)size);
 #ifdef _WIN32
     core_io_stdin_binary();
     int n = _read(_fileno(stdin), buf, (unsigned int)size);
@@ -252,8 +252,7 @@ int64_t rt_stdin_read_timeout_v1(int64_t size, int64_t timeout_ms) {
     }
     if (ready <= 0 || (pfd.revents & (POLLIN | POLLHUP)) == 0)
         return (int64_t)(uintptr_t)rt_array_new(0);
-    uint8_t* buf = (uint8_t*)malloc((size_t)size);
-    if (!buf) return (int64_t)(uintptr_t)rt_array_new(0);
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("stdin read", (size_t)size);
     ssize_t n;
     do {
         n = read(0, buf, (size_t)size);
@@ -269,16 +268,14 @@ int64_t rt_stdin_read_timeout_v1(int64_t size, int64_t timeout_ms) {
 /* Read stdin to EOF -> [u8]. */
 int64_t rt_stdin_read_all(void) {
     size_t cap = 65536, len = 0;
-    uint8_t* buf = (uint8_t*)malloc(cap);
-    if (!buf) return (int64_t)(uintptr_t)rt_array_new(0);
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("stdin read", cap);
 #ifdef _WIN32
     core_io_stdin_binary();
 #endif
     for (;;) {
         if (len == cap) {
             cap *= 2;
-            uint8_t* grown = (uint8_t*)realloc(buf, cap);
-            if (!grown) break;
+            uint8_t* grown = (uint8_t*)rt_oom_realloc("stdin read", buf, cap);
             buf = grown;
         }
 #ifdef _WIN32
@@ -540,19 +537,17 @@ int64_t rt_shell(int64_t cmd_value) {
 #endif
 }
 
-/* Append src to a growing buffer; returns 0 on OOM (buffer freed). */
-static int core_io_buf_append(char** buf, size_t* len, size_t* cap,
+/* Append src to a growing buffer. */
+static void core_io_buf_append(char** buf, size_t* len, size_t* cap,
                               const char* src, size_t n) {
     while (*len + n + 1 > *cap) {
         *cap *= 2;
-        char* grown = (char*)realloc(*buf, *cap);
-        if (!grown) { free(*buf); *buf = NULL; return 0; }
+        char* grown = (char*)rt_oom_realloc("process output", *buf, *cap);
         *buf = grown;
     }
     memcpy(*buf + *len, src, n);
     *len += n;
     (*buf)[*len] = '\0';
-    return 1;
 }
 
 /* Run `cmd` with `args`, capture stdout -> text; empty text on failure
@@ -564,13 +559,9 @@ int64_t rt_process_output(int64_t cmd_value, int64_t args_value) {
     if (!cmd) return core_io_empty_text();
 
     size_t cap = 4096, len = 0;
-    char* line = (char*)malloc(cap);
-    if (!line) { free(cmd); return core_io_empty_text(); }
+    char* line = (char*)rt_oom_malloc("process output", cap);
     line[0] = '\0';
-    if (!core_io_buf_append(&line, &len, &cap, cmd, strlen(cmd))) {
-        free(cmd);
-        return core_io_empty_text();
-    }
+    core_io_buf_append(&line, &len, &cap, cmd, strlen(cmd));
     free(cmd);
 
     int64_t argc = rt_array_len_safe(args_value);
@@ -579,17 +570,17 @@ int64_t rt_process_output(int64_t cmd_value, int64_t args_value) {
         int64_t alen = rt_string_len(arg_value);
         const uint8_t* adata = rt_string_data(arg_value);
         if (alen < 0 || (!adata && alen != 0)) continue;
-        if (!core_io_buf_append(&line, &len, &cap, " \"", 2)) return core_io_empty_text();
+        core_io_buf_append(&line, &len, &cap, " \"", 2);
         for (int64_t b = 0; b < alen; b++) {
             char c = (char)adata[b];
             if (c == '"' || c == '\\') {
                 char esc[2] = { '\\', c };
-                if (!core_io_buf_append(&line, &len, &cap, esc, 2)) return core_io_empty_text();
+                core_io_buf_append(&line, &len, &cap, esc, 2);
             } else {
-                if (!core_io_buf_append(&line, &len, &cap, &c, 1)) return core_io_empty_text();
+                core_io_buf_append(&line, &len, &cap, &c, 1);
             }
         }
-        if (!core_io_buf_append(&line, &len, &cap, "\"", 1)) return core_io_empty_text();
+        core_io_buf_append(&line, &len, &cap, "\"", 1);
     }
 
 #ifdef _WIN32
@@ -601,26 +592,11 @@ int64_t rt_process_output(int64_t cmd_value, int64_t args_value) {
     if (!pipe) return core_io_empty_text();
 
     size_t ocap = 4096, olen = 0;
-    char* out = (char*)malloc(ocap);
-    if (!out) {
-#ifdef _WIN32
-        _pclose(pipe);
-#else
-        pclose(pipe);
-#endif
-        return core_io_empty_text();
-    }
+    char* out = (char*)rt_oom_malloc("process output", ocap);
     char tmp[4096];
     size_t n;
     while ((n = fread(tmp, 1, sizeof(tmp), pipe)) > 0) {
-        if (!core_io_buf_append(&out, &olen, &ocap, tmp, n)) {
-#ifdef _WIN32
-            _pclose(pipe);
-#else
-            pclose(pipe);
-#endif
-            return core_io_empty_text();
-        }
+        core_io_buf_append(&out, &olen, &ocap, tmp, n);
     }
 #ifdef _WIN32
     _pclose(pipe);
@@ -651,8 +627,7 @@ int64_t rt_string_to_byte_array(int64_t text_value) {
 int64_t rt_string_from_byte_array(int64_t array_value) {
     int64_t len = rt_array_len_safe(array_value);
     if (len <= 0) return core_io_empty_text();
-    uint8_t* buf = (uint8_t*)malloc((size_t)len);
-    if (!buf) return core_io_empty_text();
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("text", (size_t)len);
     for (int64_t i = 0; i < len; i++) {
         int64_t v = rt_array_get((SplArray*)(uintptr_t)array_value, i);
         if ((v & 7) != 0) { free(buf); return core_io_empty_text(); }
@@ -841,8 +816,7 @@ int64_t rt_serial_read(int64_t handle, int64_t max_bytes) {
     int64_t cap = max_bytes;
     if (cap < 1) cap = 1;
     if (cap > 65536) cap = 65536;
-    uint8_t* buf = (uint8_t*)malloc((size_t)cap);
-    if (!buf) return core_io_empty_text();
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("serial read", (size_t)cap);
 #ifdef _WIN32
     DWORD got = 0;
     BOOL ok = ReadFile((HANDLE)(intptr_t)handle, buf, (DWORD)cap, &got, NULL);

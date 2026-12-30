@@ -1,0 +1,55 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native f32/f64 coalesce and join edges (prevention)
+
+Prevention spec for `native_f32_with_f64_join_loses_digits_2026-12-24`:
+Verifies present `f32?` beside `f64`, absent `f32?` beside `f64?` (both arm orders),
+`f32?` beside array/dict `f64` reads, and ensures `f32? ?? 0.1` stays `f32`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV_SRC = r"""
+fn main() -> i64:
+    val d: f64 = 16777217.0
+    val r32: f32 = 0.1
+    val w64: f64 = 0.1
+    val o_some: f32? = Some(0.1)
+    val o_some32: f32? = Some(r32)
+    val o_none: f32? = None
+    val q_some: f64? = Some(16777217.0)
+    val q_none: f64? = None
+
+    # Present f32? beside f64 keeps the exact f32 value widened to f64
+    val p1 = o_some ?? d
+    val ok_some_f32 = p1 == (r32 as f64) and p1 != w64
+
+    # Chained f32? ?? f64? in both orders preserves f64 precision
+    val c1 = ((o_none ?? q_some ?? 0.0) * 1.0) as i64
+    val c2 = ((q_none ?? o_none ?? d) * 1.0) as i64
+    val c3 = ((o_some32 ?? q_none ?? d) == (r32 as f64))
+
+    # Plain literal fallback beside f32? stays f32
+    val lit_f32 = o_none ?? 0.1
+    val ok_lit_f32 = lit_f32 == r32 and (lit_f32 as f64) != w64
+
+    # f32? beside f64 read from array/dict
+    val xs: [f64] = [16777217.0]
+    val from_arr = ((o_none ?? xs[0]) * 1.0) as i64
+
+    print "{ok_some_f32} {c1} {c2} {c3} {ok_lit_f32} {from_arr}"
+    0
+"""
+
+describe "f32/f64 coalesce and join edges (prevention), native":
+    if host_os() != "linux":
+        skip("widens mixed f32/f64 coalesces while keeping f32? ?? literal as f32", "the link line uses Linux linker flags")
+    else:
+        it "widens mixed f32/f64 coalesces while keeping f32? ?? literal as f32":
+            step("Compile and run f32/f64 join prevention matrix natively")
+            expect(native_program_output(PREV_SRC, "native_f32_with_f64_join_prev")).to_equal("true 16777217 16777217 true true 16777217\n")

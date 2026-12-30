@@ -1,0 +1,310 @@
+# Focused hardening unit spec for std.editor core/buffer/document/render/backend/a2ui/mcp modules.
+
+use std.spec
+use std.editor.types.{SplitDirection}
+use std.editor.multi_buffer.{MAX_OPEN_BUFFERS, multi_buffer_create, multi_buffer_open_empty, multi_buffer_get}
+use std.editor.split_pane.{MAX_SPLIT_PANES, split_pane_create, split_pane_split, split_pane_focus, split_pane_active, split_pane_list_panes}
+use std.editor.core.keybinding_manager.{MAX_KEYBINDING_OVERRIDES, keybinding_manager_new, keybinding_manager_add_override, keybinding_manager_resolve}
+use std.editor.core.recent.{RecentFiles, recent_files_new, recent_files_add}
+use std.editor.core.plugin_host.{MAX_LEGACY_PLUGINS, MAX_LEGACY_EVENT_LOG, plugin_host_new, plugin_host_register, plugin_host_dispatch}
+use std.editor.core.wal.{WalEntry, wal_parse_entries, wal_format_entry, WalWriter}
+use std.editor.core.session.{EditSession}
+use std.editor.core.path_text.{editor_parse_i64, editor_payload_part, editor_clean_relative_dir}
+use std.editor.core.workspace.{workspace_new, workspace_parse_settings, workspace_patch_setting, workspace_get_setting}
+use std.editor.core.launch.{editor_launch_clean_log_args}
+use std.editor.mcp.session_tools.{EditorMcpSessionBridge}
+use std.editor.common.types.{EditorBufferId, EditorViewport}
+use std.editor.common.keybindings.{KeyBinding, KeybindingConfig, _kb_binding_from_entry, _kb_find_substr, keybinding_config_to_sdn}
+use std.common.config_core.layers.{ConfigEntry}
+use std.editor.buffer.piece_table.{PieceTable}
+use std.editor.buffer.undo.{BufferUndoStack}
+use std.editor.buffer.undo_manager.{UndoEntry, UndoManager, undo_manager_push}
+use std.editor.buffer.buffer.{EditorBuffer}
+use std.editor.buffer.syntax_highlight.{HighlightedLine, StyledSegment, highlight_render}
+use std.editor.document.model.{text_document_model_new}
+use std.editor.document.transaction.{DocumentEdit, document_edit_inverse, document_transaction_new, revisioned_document_new, document_transact}
+use std.editor.document.registry.{DocumentRegistry, MAX_DOCUMENT_REGISTRY_UNDO_DEPTH, MAX_DOCUMENT_REGISTRY_VIEWS_PER_DOC}
+use std.editor.70.backend.gui_editor_area.{gui_render_editor_area_basic}
+use std.editor.70.backend.headless_backend.{HeadlessBackend, MAX_HEADLESS_FRAMES}
+use std.editor.70.backend.tui_backend.{tui_backend_render_line, tui_backend_render_status, MAX_TUI_PADDING}
+use std.editor.70.backend.gui_sdl_bridge.{gui_sdl_init, _sdl_html_to_lines}
+use std.editor.70.backend.gui_backend.{gui_render_markdown_document, _gui_safe_url, _gui_find_char, _gui_find_text}
+use std.editor.unified.edit_operation.{OperationHistory, op_insert}
+use std.editor.unified.unified_backend.{UnifiedEditorBackend}
+use std.editor.unified.tui_adapter.{TuiEditorAdapter}
+use std.editor.render.block_model.{BlockModel, _bm_join_lines}
+use std.editor.render.md_renderer.{_mdr_repeat, _mdr_find_single, _mdr_find_double, MAX_MDR_REPEAT}
+use std.editor.render.terminal_renderer.{terminal_renderer_new, terminal_renderer_move_cursor, terminal_renderer_ansi_fg, terminal_renderer_ansi_bg}
+use std.editor.a2ui.native_code_swap_port.{IdeA2uiNativeCodeSwapBridge}
+use std.editor.a2ui.ide_a2ui_file_watch.{IdeA2uiFileWatchCoordinator}
+
+fn _noop_view_cb(v: i64):
+    ()
+
+describe "editor core hardening: buffers, panes, managers":
+
+    it "multi_buffer returns None for missing id and caps open buffers":
+        val mgr = multi_buffer_create()
+        expect(multi_buffer_get(mgr, 999)).to_be_nil()
+        var i = 0
+        while i < MAX_OPEN_BUFFERS:
+            expect(multi_buffer_open_empty(mgr)).to_be_greater_than(0)
+            i = i + 1
+        expect(multi_buffer_open_empty(mgr)).to_equal(-1)
+        expect(mgr.buffers.len()).to_equal(MAX_OPEN_BUFFERS)
+
+    it "split_pane rejects focusing unknown pane and caps pane count":
+        val layout = split_pane_create()
+        val p0 = split_pane_active(layout)
+        split_pane_focus(layout, 9999)
+        expect(split_pane_active(layout)).to_equal(p0)
+        var i = 0
+        while i < MAX_SPLIT_PANES + 5:
+            split_pane_split(layout, SplitDirection.Vertical)
+            i = i + 1
+        expect(split_pane_list_panes(layout).len()).to_equal(MAX_SPLIT_PANES)
+
+    it "keybinding_manager replaces matching override instead of growing unbounded":
+        var mgr = keybinding_manager_new()
+        mgr = keybinding_manager_add_override(mgr, KeyBinding(key: "x", command: "cmd1", mode: "normal", args: ""))
+        mgr = keybinding_manager_add_override(mgr, KeyBinding(key: "x", command: "cmd2", mode: "normal", args: ""))
+        expect(mgr.overrides.len()).to_equal(1)
+        expect(keybinding_manager_resolve(mgr, "x", "normal")).to_equal("cmd2")
+
+    it "recent_files rejects control-byte paths and clamps non-positive max_entries":
+        var recent = recent_files_new("/tmp/nonexistent_recent.txt")
+        recent = recent_files_add(recent, "/ok/a.spl")
+        recent = recent_files_add(recent, "/bad\n/injected.spl")
+        recent = recent_files_add(recent, "/bad\r/injected.spl")
+        recent = recent_files_add(recent, "/bad\0/injected.spl")
+        expect(recent.entries.len()).to_equal(1)
+        expect(recent.entries[0]).to_equal("/ok/a.spl")
+        val zero_cap = RecentFiles(entries: ["/a.spl"], max_entries: -3, storage_path: "/tmp/t")
+        val after = recent_files_add(zero_cap, "/b.spl")
+        expect(after.entries.len()).to_equal(0)
+        expect(after.max_entries).to_equal(0)
+
+    it "plugin_host caps plugin registry and event log":
+        var host = plugin_host_new()
+        var i = 0
+        while i < MAX_LEGACY_PLUGINS + 10:
+            host = plugin_host_register(host, "p{i}", "1.0", "/p")
+            i = i + 1
+        expect(host.plugins.len()).to_equal(MAX_LEGACY_PLUGINS)
+        var j = 0
+        while j < MAX_LEGACY_EVENT_LOG + 10:
+            host = plugin_host_dispatch(host, "evt{j}")
+            j = j + 1
+        expect(host.event_log.len()).to_equal(MAX_LEGACY_EVENT_LOG)
+
+    it "wal rejects field/line hazards and preserves valid pipe data on parse":
+        var writer = WalWriter.new("/tmp/edcore_hardening_nonexistent.wal", "/tmp/edcore_hardening_nonexistent.db")
+        expect(writer.append("bad|table", "set", "k", "v")).to_equal(false)
+        expect(writer.append("tabs", "bad\nop", "k", "v")).to_equal(false)
+        expect(writer.append("tabs", "set", "k\r", "v")).to_equal(false)
+        expect(writer.append("tabs", "set", "k", "v1\nv2")).to_equal(false)
+        val entries = wal_parse_entries("WAL|-5|tabs|set|k1|a|b\n")
+        expect(entries.len()).to_equal(1)
+        expect(entries[0].sequence).to_equal(0)
+        expect(entries[0].data_sdn).to_equal("a|b")
+
+    it "session handles empty pane list and large negative switch_tab delta":
+        var session = EditSession.new()
+        session.open_empty()
+        session.open_empty()
+        session.switch_tab(-5)
+        expect(session.active_index).to_equal(0)
+        session.panes = []
+        session.focus_next_group()
+        session.focus_prev_group()
+        expect(session.active_pane_index()).to_equal(0)
+
+    it "path_text prevents i64 overflow and rejects negative payload index":
+        expect(editor_parse_i64("99999999999999999999999999", 42)).to_equal(42)
+        expect(editor_parse_i64("-99999999999999999999999999", 42)).to_equal(42)
+        expect(editor_parse_i64("12345", 0)).to_equal(12345)
+        expect(editor_payload_part("a|b|c", -1)).to_equal("")
+        expect(editor_clean_relative_dir("./dir///")).to_equal("dir")
+
+    it "workspace rejects newline-injected setting keys/values and skips comments":
+        expect(workspace_patch_setting("/tmp/edcore_ws_none", "k\nfoo", "bar").is_err()).to_equal(true)
+        expect(workspace_patch_setting("/tmp/edcore_ws_none", "k", "v\ninjected = 1").is_err()).to_equal(true)
+        expect(workspace_patch_setting("/tmp/edcore_ws_none", "#comment", "1").is_err()).to_equal(true)
+        val cfg = workspace_parse_settings(workspace_new("/tmp/ws"), "# c = 1\na = 2\n")
+        expect(workspace_get_setting(cfg, "# c", "missing")).to_equal("missing")
+        expect(workspace_get_setting(cfg, "a", "")).to_equal("2")
+
+    it "launch clean log args handles dangling value option":
+        val cleaned = editor_launch_clean_log_args(["file.spl", "--log-mode"])
+        expect(cleaned.len()).to_equal(1)
+        expect(cleaned[0]).to_equal("file.spl")
+
+    it "mcp session_tools rejects traversal and control-byte paths":
+        var bridge = EditorMcpSessionBridge(session: EditSession.new())
+        expect(bridge.dispatch("editor.open_file", ["../etc/passwd"]).ok).to_equal(false)
+        expect(bridge.dispatch("editor.open_file", ["/tmp/a\0b.md"]).ok).to_equal(false)
+        expect(bridge.dispatch("editor.open_file", ["/tmp/a\nb.md"]).ok).to_equal(false)
+        expect(bridge.dispatch("editor.list_open_files", []).ok).to_equal(true)
+
+describe "editor core hardening: keybindings, buffer, document":
+
+    it "keybindings handles UTF-8 substr search and rejects reversed mode/command":
+        expect(_kb_find_substr("日本語 command: save mode: normal", "command: ")).to_be_greater_than(0)
+        expect(_kb_find_substr("abc", "")).to_equal(0)
+        expect(_kb_find_substr("a", "abc")).to_equal(-1)
+        val bad = _kb_binding_from_entry(ConfigEntry(key: "key", value: "x mode: normal command: quit", layer: "user"))
+        expect(bad.key).to_equal("")
+        val sdn = keybinding_config_to_sdn(KeybindingConfig(bindings: [KeyBinding(key: "q", command: "quit", mode: "normal", args: "")]))
+        expect(sdn).to_equal("key: q command: quit mode: normal")
+
+    it "piece_table clamps negative col and ignores non-positive delete count":
+        var pt = PieceTable.new("hello")
+        pt.insert(0, -5, "X")
+        expect(pt.to_text()).to_equal("Xhello")
+        pt.delete(0, 0, 0)
+        pt.delete(0, 0, -2)
+        expect(pt.to_text()).to_equal("Xhello")
+        pt.delete(0, 1, 999999999999)
+        expect(pt.to_text()).to_equal("X")
+
+    it "undo stacks clamp zero and negative capacities safely":
+        var u = BufferUndoStack.new(-5)
+        u.record("a", "b", 0, 0)
+        expect(u.past.len()).to_equal(0)
+        var um = UndoManager(undo_stack: [], redo_stack: [], max_depth: -1)
+        um = undo_manager_push(um, UndoEntry(description: "d", inverse_op: "i", cursor_before_row: 0, cursor_before_col: 0, cursor_after_row: 0, cursor_after_col: 0))
+        expect(um.undo_stack.len()).to_equal(0)
+
+    it "buffer guards invalid viewport/decoration inputs and control-byte save_as":
+        var buf = EditorBuffer.from_text(EditorBufferId(value: 0), "abc\ndef")
+        buf.viewport.height = 0
+        buf.cursor_row = 1
+        buf.ensure_cursor_visible()
+        expect(buf.viewport.top_row).to_equal(1)
+        expect(buf.visible_line_at(-1)).to_equal(1)
+        buf.fold_range(-1, 2)
+        buf.fold_range(1, 0)
+        expect(buf.fold_ranges.len()).to_equal(0)
+        buf.add_semantic_token(-1, 0, 2, 1)
+        buf.add_semantic_token(0, 0, 0, 1)
+        expect(buf.semantic_tokens.len()).to_equal(0)
+        buf.add_inlay_hint(-1, 0, "x")
+        expect(buf.inlay_hints.len()).to_equal(0)
+        buf.add_code_lens(-1, "run", "cmd", "")
+        expect(buf.code_lenses.len()).to_equal(0)
+        expect(buf.save_as("/tmp/bad\npath.txt")).to_equal(false)
+
+    it "syntax_highlight renders segments accurately":
+        val hl = HighlightedLine(segments: [
+            StyledSegment(text_content: "fn", style_code: "\x1b[33m"),
+            StyledSegment(text_content: " main", style_code: "")
+        ])
+        expect(highlight_render(hl)).to_equal("\x1b[33mfn\x1b[0m main")
+
+    it "document transaction uses byte offsets for multi-byte UTF-8 edits":
+        val edit = DocumentEdit(start: 0, end_ex: 6, new_text: "東京!", old_text: "ab")
+        val inv = document_edit_inverse(edit)
+        expect(inv.end_ex).to_equal("東京!".byte_len())
+        val doc = revisioned_document_new("日本")
+        val tx = document_transaction_new([DocumentEdit(start: 0, end_ex: 6, new_text: "OK", old_text: "日本")])
+        expect(document_transact(doc, tx, 0).is_ok()).to_equal(true)
+
+    it "document registry bounds undo_stack and views per document":
+        var reg = DocumentRegistry.new()
+        reg.open("file:///cap.txt", "a")
+        var i = 0
+        while i < MAX_DOCUMENT_REGISTRY_UNDO_DEPTH + 10:
+            reg.apply("file:///cap.txt", document_transaction_new([DocumentEdit(start: 0, end_ex: 1, new_text: "a", old_text: "a")]))
+            i = i + 1
+        expect(reg.get("file:///cap.txt").undo_stack.len()).to_equal(MAX_DOCUMENT_REGISTRY_UNDO_DEPTH)
+        var j = 0
+        while j < MAX_DOCUMENT_REGISTRY_VIEWS_PER_DOC + 5:
+            reg.register_view("file:///cap.txt", "v{j}", _noop_view_cb)
+            j = j + 1
+        expect(reg.get("file:///cap.txt").views.len()).to_equal(MAX_DOCUMENT_REGISTRY_VIEWS_PER_DOC)
+
+describe "editor core hardening: backends, render, unified, a2ui":
+
+    it "gui_editor_area escapes single quotes and handles empty viewport":
+        val buf = EditorBuffer.from_text(EditorBufferId(value: 0), "it's <ok>")
+        val html = gui_render_editor_area_basic(buf, "t'x", EditorViewport(top_row: 0, left_col: 0, width: 80, height: 2))
+        expect(html).to_contain("&#39;")
+        expect(html).to_contain("&lt;ok&gt;")
+
+    it "headless_backend clamps dimensions and caps frames":
+        var hb = HeadlessBackend.new(-10, -5)
+        expect(hb.width).to_equal(0)
+        expect(hb.height).to_equal(0)
+        val buf = EditorBuffer.new()
+        var i = 0
+        while i < MAX_HEADLESS_FRAMES + 5:
+            hb.capture_frame(buf, "NORMAL", "")
+            i = i + 1
+        expect(hb.frame_count()).to_equal(MAX_HEADLESS_FRAMES)
+
+    it "tui_backend caps padding and strips control escapes from status":
+        val line = tui_backend_render_line(1, "hi", false, 100000)
+        expect(line.len()).to_be_less_than(MAX_TUI_PADDING + 10)
+        val status = tui_backend_render_status("N\x1b[31m", "a\nb\r\0c", false, 0, 0, 40)
+        expect(status.contains("\x1b[31m")).to_equal(false)
+        expect(status.contains("\n")).to_equal(false)
+
+    it "gui_sdl rejects invalid window dimensions and non-positive max_lines":
+        expect(gui_sdl_init("bad", 0, 100)).to_equal(0)
+        expect(gui_sdl_init("bad", 100, 99999)).to_equal(0)
+        expect(_sdl_html_to_lines("<p>hi</p>", 80, 0).len()).to_equal(1)
+
+    it "gui_backend sanitizes dangerous URL schemes and clamps find offsets":
+        expect(_gui_safe_url("javascript:alert(1)")).to_equal("")
+        expect(_gui_safe_url("  DATA:text/html,x")).to_equal("")
+        expect(_gui_safe_url("vbscript:x")).to_equal("")
+        expect(_gui_safe_url("image.png")).to_equal("image.png")
+        expect(_gui_safe_url("https://example.com/a.png")).to_equal("https://example.com/a.png")
+        expect(_gui_find_char("abc", "b", -5)).to_equal(1)
+        expect(_gui_find_text("abc", "bc", -5)).to_equal(1)
+        expect(_gui_find_text("abc", "", 0)).to_equal(0)
+        val doc_html = gui_render_markdown_document("![alt](javascript:alert(1))")
+        expect(doc_html.contains("src=\"javascript:")).to_equal(false)
+
+    it "unified backend, operation history, and tui adapter reject invalid bounds":
+        var hist = OperationHistory.new(-3)
+        hist.record(op_insert(0, 0, "x", 0, 0))
+        expect(hist.undo_count()).to_equal(0)
+        var be = UnifiedEditorBackend.new()
+        expect(be.delete_range(-1, 0, 1).ok).to_equal(false)
+        expect(be.delete_range(0, 0, 0).ok).to_equal(false)
+        expect(be.search_text("").ok).to_equal(false)
+        var tui = TuiEditorAdapter.new(be)
+        tui.resize(0, 0)
+        expect(tui.terminal_rows).to_equal(2)
+        expect(tui.terminal_cols).to_equal(1)
+        tui.scroll_offset = -5
+        expect(tui.visible_lines().len()).to_equal(0)
+
+    it "render block_model and md_renderer handle UTF-8 searches and capped repeats":
+        expect(_bm_join_lines(["a", "b"], 1, 0)).to_equal("")
+        expect(_bm_join_lines(["a", "b"], 0, 1)).to_equal("a\nb")
+        expect(_mdr_repeat("-", -5)).to_equal("")
+        expect(_mdr_repeat("-", 999999).len()).to_equal(MAX_MDR_REPEAT)
+        expect(_mdr_find_single("日本語!", "!", -2)).to_equal(9)
+        expect(_mdr_find_double("日本語]]", "]]", -2)).to_equal(9)
+        expect(_mdr_find_double("abc", "a", 0)).to_equal(-1)
+
+    it "terminal_renderer clamps negative coords and validates ANSI RGB colors":
+        val r = terminal_renderer_new(-1, -2)
+        expect(r.width).to_equal(0)
+        expect(r.height).to_equal(0)
+        val moved = terminal_renderer_move_cursor(r, -3, -4)
+        expect(moved.cursor_row).to_equal(0)
+        expect(moved.cursor_col).to_equal(0)
+        expect(terminal_renderer_ansi_fg("255;0;128")).to_equal("\x1b[38;2;255;0;128m")
+        expect(terminal_renderer_ansi_bg("0;255;0")).to_equal("\x1b[48;2;0;255;0m")
+        expect(terminal_renderer_ansi_fg("255;0;0m\x1b[2J")).to_equal("")
+        expect(terminal_renderer_ansi_bg("invalid")).to_equal("")
+
+    it "a2ui swap port and file watch reject control-byte inputs":
+        var swap = IdeA2uiNativeCodeSwapBridge.create()
+        expect(swap.bind_module("v\n1", "mod").is_err()).to_equal(true)
+        expect(swap.bind_module("v1", "m\0od").is_err()).to_equal(true)
+        var fw = IdeA2uiFileWatchCoordinator.create()
+        expect(fw.bind_screen_file("v1", "/tmp/a\nb.screen.sdn").is_err()).to_equal(true)

@@ -20,7 +20,17 @@ fn test_python_def_detection() {
     );
     let prev = Token::new(TokenKind::Newline, Span::new(0, 0, 1, 1), "\n".to_string());
 
-    let mistake = detect_common_mistake(&def_token, &prev, None);
+    // `def` alone is a legal name; the function name after it makes it Python.
+    assert_eq!(detect_common_mistake(&def_token, &prev, None), None);
+    let name = Token::new(
+        TokenKind::Identifier {
+            name: "add".to_string(),
+            pattern: NamePattern::Immutable,
+        },
+        Span::new(4, 7, 1, 5),
+        "add".to_string(),
+    );
+    let mistake = detect_common_mistake(&def_token, &prev, Some(&name));
     assert_eq!(mistake, Some(CommonMistake::PythonDef));
     assert!(CommonMistake::PythonDef.message().contains("Use 'fn'"));
     assert!(CommonMistake::PythonDef.message().contains("not 'def'"));

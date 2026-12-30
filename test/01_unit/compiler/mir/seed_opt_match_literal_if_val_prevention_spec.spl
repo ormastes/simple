@@ -1,0 +1,162 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+# @cover src/compiler_rust/compiler/src/interpreter_patterns.rs
+# @req REQ-SSPEC-UNIT
+"""Prevention suite for `seed_match_literal_and_if_val_exists_on_optional_2026-12-26`.
+
+Covers literal and range match arms over `i64?`, `u8?`, `i32?`, `text?`,
+`bool?`, `f64?`, and `Option<i64>`, plus all four `let_pattern` forms
+(`if val`, `elif val`, `while val`, expression `if val`) with `.?` over
+empty collections, non-empty collections, and falsy-but-present `Some(0)` /
+`Some(false)`.
+"""
+use std.spec.{describe, it, expect}
+
+fn match_opt_u8(x: u8?) -> text:
+    match x:
+        case 3: return "three"
+        case nil: return "nil"
+        case _: return "other"
+
+fn match_opt_text(x: text?) -> text:
+    match x:
+        case "hi": return "hi"
+        case nil: return "nil"
+        case _: return "other"
+
+fn match_opt_bool(x: bool?) -> text:
+    match x:
+        case true: return "t"
+        case false: return "f"
+        case nil: return "nil"
+        case _: return "other"
+
+fn match_opt_f64(x: f64?) -> text:
+    match x:
+        case 1.5: return "one_half"
+        case nil: return "nil"
+        case _: return "other"
+
+fn match_opt_range(x: i64?) -> text:
+    match x:
+        case 1..=5: return "in_range"
+        case nil: return "nil"
+        case _: return "out"
+
+fn match_generic_option(x: Option<i64>) -> text:
+    match x:
+        case 3: return "three"
+        case nil: return "nil"
+        case _: return "other"
+
+fn elif_val_exists_list(flag: bool, x: [i64]?) -> text:
+    if flag:
+        return "flag"
+    elif val v = x.?:
+        return "elif:{v.len()}"
+    "else"
+
+fn while_val_exists_once(x: [i64]?) -> i64:
+    var count = 0
+    var iters = 0
+    var cur: [i64]? = x
+    while val v = cur.?:
+        count = count + v.len() + 1
+        iters = iters + 1
+        cur = []
+        if iters >= 3:
+            break
+    count
+
+fn expr_if_val_exists_text(x: text?) -> text:
+    val out = if val v = x.?: "got:{v}" else: "absent"
+    out
+
+fn if_val_exists_i64(x: i64?) -> text:
+    if val v = x.?:
+        return "val:{v}"
+    "absent"
+
+fn if_val_exists_bool(x: bool?) -> text:
+    if val v = x.?:
+        return "val:{v}"
+    "absent"
+
+fn plain_if_val_empty_list(x: [i64]?) -> text:
+    if val v = x:
+        return "len:{v.len()}"
+    "nil"
+
+describe "seed optional literal match and if val .? (prevention)":
+    it "handles literal and range arms across u8?, text?, bool?, f64?, and Option<i64>":
+        val u_nil: u8? = nil
+        val u_three: u8? = Some(3u8)
+        val u_four: u8? = Some(4u8)
+        expect(match_opt_u8(u_nil)).to_equal("nil")
+        expect(match_opt_u8(u_three)).to_equal("three")
+        expect(match_opt_u8(u_four)).to_equal("other")
+
+        val t_nil: text? = nil
+        val t_some: text? = Some("hi")
+        val t_raw: text? = "hi"
+        val t_other: text? = Some("bye")
+        expect(match_opt_text(t_nil)).to_equal("nil")
+        expect(match_opt_text(t_some)).to_equal("hi")
+        expect(match_opt_text(t_raw)).to_equal("hi")
+        expect(match_opt_text(t_other)).to_equal("other")
+
+        val b_nil: bool? = nil
+        val b_t: bool? = Some(true)
+        val b_f: bool? = Some(false)
+        expect(match_opt_bool(b_nil)).to_equal("nil")
+        expect(match_opt_bool(b_t)).to_equal("t")
+        expect(match_opt_bool(b_f)).to_equal("f")
+
+        val f_nil: f64? = nil
+        val f_ok: f64? = Some(1.5)
+        val f_no: f64? = Some(2.5)
+        expect(match_opt_f64(f_nil)).to_equal("nil")
+        expect(match_opt_f64(f_ok)).to_equal("one_half")
+        expect(match_opt_f64(f_no)).to_equal("other")
+
+        val r_nil: i64? = nil
+        val r_in: i64? = Some(3)
+        val r_out: i64? = Some(9)
+        expect(match_opt_range(r_nil)).to_equal("nil")
+        expect(match_opt_range(r_in)).to_equal("in_range")
+        expect(match_opt_range(r_out)).to_equal("out")
+
+        val g_none: Option<i64> = None
+        val g_some: Option<i64> = Some(3)
+        expect(match_generic_option(g_none)).to_equal("nil")
+        expect(match_generic_option(g_some)).to_equal("three")
+
+    it "applies .? presence in elif val, while val, and expression if val while preserving Some(0) and Some(false)":
+        val empty_list: [i64]? = []
+        val non_empty_list: [i64]? = [10, 20]
+        val nil_list: [i64]? = nil
+        expect(elif_val_exists_list(false, empty_list)).to_equal("else")
+        expect(elif_val_exists_list(false, nil_list)).to_equal("else")
+        expect(elif_val_exists_list(false, non_empty_list)).to_equal("elif:2")
+
+        expect(while_val_exists_once(empty_list)).to_equal(0)
+        expect(while_val_exists_once(non_empty_list)).to_equal(3)
+
+        val empty_text: text? = ""
+        val ok_text: text? = "ok"
+        val nil_text: text? = nil
+        expect(expr_if_val_exists_text(empty_text)).to_equal("absent")
+        expect(expr_if_val_exists_text(nil_text)).to_equal("absent")
+        expect(expr_if_val_exists_text(ok_text)).to_equal("got:ok")
+
+        val s0: i64? = Some(0)
+        val snil: i64? = nil
+        val sf: bool? = Some(false)
+        val bnil: bool? = nil
+        expect(if_val_exists_i64(s0)).to_equal("val:0")
+        expect(if_val_exists_i64(snil)).to_equal("absent")
+        expect(if_val_exists_bool(sf)).to_equal("val:false")
+        expect(if_val_exists_bool(bnil)).to_equal("absent")
+
+        expect(plain_if_val_empty_list(empty_list)).to_equal("len:0")
+        expect(plain_if_val_empty_list(nil_list)).to_equal("nil")

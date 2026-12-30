@@ -1,0 +1,79 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# Bug: interpreter_prints_list_of_u64_as_signed_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Prevention coverage for `interpreter_prints_list_of_u64_as_signed_2026-12-24`:
+- Nested lists `[[u64]]`, empty `[u64]`, and nested signed `[[i64]]`
+- `[u64]` from function return, parameter, struct field, slice, and untyped alias
+- `[u64?]` optional elements and `Dict<text, u64>` / `Dict<text, [u64]>`
+- Literal `[1u64, 18446744073709551615u64]` directly in interpolation and `to_string`
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_u64_list_print_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "u64_list_print_prev.spl", "u64_list_print_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("u64_list_print_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: HIR interpreter unsigned list and nested container formatting":
+    it "formats nested [[u64]], empty [u64], and keeps nested [[i64]] negative":
+        val src = """fn main() -> text:
+    val empty_u: [u64] = []
+    val nested_u: [[u64]] = [[1, 18446744073709551615], [], [9223372036854775808, 0]]
+    val nested_i: [[i64]] = [[-1, -9223372036854775808], [42]]
+    "{empty_u}|{nested_u}|{nested_i}"
+"""
+        expect(run_u64_list_print_prev(src)).to_equal("str:[]|[[1, 18446744073709551615], [], [9223372036854775808, 0]]|[[-1, -9223372036854775808], [42]]")
+
+    it "formats [u64] from function returns, parameters, struct fields, slices, and untyped aliases":
+        val src = """struct Pack:
+    nums: [u64]
+
+fn make_u64s() -> [u64]:
+    [18446744073709551615, 9223372036854775808, 7]
+
+fn show_param(xs: [u64]) -> text:
+    "{xs}"
+
+fn main() -> text:
+    val r = make_u64s()
+    val p = Pack(nums: [9223372036854775808, 18446744073709551615])
+    val sl = r[0..2]
+    val sorted_alias = r.sorted()
+    "{r}|" + show_param(r) + "|{p.nums}|{sl}|{sorted_alias}"
+"""
+        expect(run_u64_list_print_prev(src)).to_equal("str:[18446744073709551615, 9223372036854775808, 7]|[18446744073709551615, 9223372036854775808, 7]|[9223372036854775808, 18446744073709551615]|[18446744073709551615, 9223372036854775808]|[7, 9223372036854775808, 18446744073709551615]")
+
+    it "formats direct u64 array literals and [u64?] optional elements unsigned":
+        val src = """fn main() -> text:
+    val direct = "{[1u64, 18446744073709551615u64]}"
+    val ts = to_string([9223372036854775808u64, 18446744073709551615u64])
+    val opts: [u64?] = [Some(18446744073709551615), None]
+    direct + "|" + ts + "|" + "{opts}"
+"""
+        expect(run_u64_list_print_prev(src)).to_equal("str:[1, 18446744073709551615]|[9223372036854775808, 18446744073709551615]|[Option::Some(18446744073709551615), Option::None]")
+
+    it "formats Dict<text, u64> and Dict<text, [u64]> values unsigned while keeping Dict<text, i64> signed":
+        val src = """fn main() -> text:
+    val du: Dict<text, u64> = {"max": 18446744073709551615}
+    val dlist: Dict<text, [u64]> = {"xs": [1, 18446744073709551615]}
+    val di: Dict<text, i64> = {"neg": -1}
+    "{du}|{dlist}|{di}"
+"""
+        expect(run_u64_list_print_prev(src)).to_equal("str:{max: 18446744073709551615}|{xs: [1, 18446744073709551615]}|{neg: -1}")

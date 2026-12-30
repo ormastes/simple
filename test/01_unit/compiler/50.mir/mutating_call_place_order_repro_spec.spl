@@ -1,0 +1,235 @@
+"""
+Reproducer spec for P1 bug `mutating_call_place_then_args_then_content_order_broken_2026-12-24`.
+
+Decision 49 evaluation order for `PLACE.m(args)` with a mutating method:
+  1. Fix the place first, left to right, each part once (owner and every index/key).
+  2. Evaluate the arguments.
+  3. Read the current content of the fixed place (with bounds check for array
+     indices) and run the mutating method on it.
+
+Pins all three documented reproducer programs on BOTH the pure-Simple HIR
+interpreter and pure-Simple MIR lowering:
+  (a) `h.xs.push(replace_all(h))` where `replace_all` replaces `h.xs = [40, 41, 42]`
+      (expected 4125) or `h.xs = []` (expected 1002);
+  (b) `rows[G].push(bump(k))` where `bump` increments module-level `G` from 0 to 1
+      (expected 211);
+  (c) `ROWS[1].push(drop_last(k))` where `drop_last` shrinks `ROWS` to length 1
+      (expected array index out of bounds).
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+struct MirOrderAudit:
+    errors: [text]
+    events: [text]
+
+fn run_interp_main(source: text) -> text:
+    val ast = parse_full_frontend(source, "repro_order_interp.spl", "repro_order_interp", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("repro_order_interp.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+fn mir_audit_fn(source: text, target_fn: text) -> MirOrderAudit:
+    val filename = "mutating_call_place_order_repro.spl"
+    val ast = parse_full_frontend(source, filename, "mutating_call_place_order_repro", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(ast)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for err in hir_lowering.errors:
+        errors.push("HIR: " + err.message)
+    for err in lowering.errors:
+        errors.push("MIR: " + err.message)
+    var events: [text] = []
+    for func in mir.functions.values():
+        if func.name != target_fn and not func.name.ends_with("." + target_fn):
+            continue
+        for block in func.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.GetField(_, _, field_idx):
+                        events.push("get_field:" + field_idx.to_text())
+                    case MirInstKind.SetField(_, field_idx, _):
+                        events.push("set_field:" + field_idx.to_text())
+                    case MirInstKind.Intrinsic(_, name, _):
+                        events.push("intrinsic:" + name)
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                events.push("call:" + cname)
+                            case _:
+                                events.push("call:other")
+                    case MirInstKind.GlobalLoad(_, sym, _):
+                        events.push("global_load:" + sym)
+                    case MirInstKind.Load(_, _):
+                        events.push("load")
+                    case _: ()
+    MirOrderAudit(errors: errors, events: events)
+
+fn first_event_idx(events: [text], needle: text) -> i64:
+    var i = 0
+    while i < events.len():
+        if events[i] == needle or events[i].ends_with("." + needle) or (needle.starts_with("call:") and events[i].starts_with("call:") and events[i].ends_with(needle.substring(5, needle.byte_len()))):
+            return i
+        i = i + 1
+    -1
+
+fn first_event_after(events: [text], needle: text, start_after: i64) -> i64:
+    var i = start_after + 1
+    while i < events.len():
+        if events[i] == needle or (needle.starts_with("call:") and events[i].starts_with("call:") and events[i].ends_with(needle.substring(5, needle.byte_len()))):
+            return i
+        i = i + 1
+    -1
+
+fn has_event_before(events: [text], needle: text, limit_idx: i64) -> bool:
+    var i = 0
+    while i < limit_idx and i < events.len():
+        if events[i] == needle:
+            return true
+        i = i + 1
+    false
+
+val CASE_A_REPLACE_SRC = """class Holder:
+    xs: [i64]
+    n: i64
+fn replace_all(h: Holder) -> i64:
+    h.xs = [40, 41, 42]
+    2
+fn code(xs: [i64]) -> i64:
+    var s = xs.len() * 1000
+    for x in xs:
+        s = s + x
+    s
+pub fn answer(k: i64) -> i64:
+    val h = Holder(xs: [1], n: 0)
+    h.xs.push(replace_all(h))
+    code(h.xs)
+fn main() -> i64:
+    answer(0)
+"""
+
+val CASE_A_CLEAR_SRC = """class Holder:
+    xs: [i64]
+    n: i64
+fn replace_all(h: Holder) -> i64:
+    h.xs = []
+    2
+fn code(xs: [i64]) -> i64:
+    var s = xs.len() * 1000
+    for x in xs:
+        s = s + x
+    s
+pub fn answer(k: i64) -> i64:
+    val h = Holder(xs: [1], n: 0)
+    h.xs.push(replace_all(h))
+    code(h.xs)
+fn main() -> i64:
+    answer(0)
+"""
+
+val CASE_B_GLOBAL_IDX_SRC = """var G = 0
+fn bump(d: i64) -> i64:
+    G = G + 1
+    d + 10
+pub fn answer(k: i64) -> i64:
+    G = 0
+    var rows: [[i64]] = [[1], [2], [3]]
+    rows[G].push(bump(k))
+    rows[0].len() * 100 + rows[1].len() * 10 + G
+fn main() -> i64:
+    answer(0)
+"""
+
+val CASE_C_DROP_LAST_SRC = """var ROWS: [[i64]] = []
+fn drop_last(d: i64) -> i64:
+    ROWS.pop()
+    d
+pub fn answer(k: i64) -> i64:
+    ROWS = [[1], [2]]
+    ROWS[1].push(drop_last(k))
+    ROWS.len() * 10 + ROWS[0].len()
+fn main() -> i64:
+    answer(0)
+"""
+
+describe "Decision 49 reproducer: mutating call place -> args -> content order":
+    it "(a) interpreter keeps h.xs replacement made by push argument":
+        expect(run_interp_main(CASE_A_REPLACE_SRC)).to_equal("int:4125")
+        expect(run_interp_main(CASE_A_CLEAR_SRC)).to_equal("int:1002")
+
+    it "(a) MIR reads h.xs after replace_all(h) and before rt_array_push":
+        val audit = mir_audit_fn(CASE_A_REPLACE_SRC, "answer")
+        expect(audit.errors.join("; ")).to_equal("")
+        val call_replace = first_event_idx(audit.events, "call:replace_all")
+        val get_after = first_event_after(audit.events, "get_field:0", call_replace)
+        val push_after = first_event_after(audit.events, "call:rt_array_push", get_after)
+        val set_after = first_event_after(audit.events, "set_field:0", push_after)
+        expect(call_replace >= 0).to_equal(true)
+        expect(has_event_before(audit.events, "get_field:0", call_replace)).to_equal(false)
+        expect(get_after > call_replace).to_equal(true)
+        expect(push_after > get_after).to_equal(true)
+        expect(set_after > push_after).to_equal(true)
+
+    it "(a-clear) MIR reads h.xs after h.xs = [] clear in push argument":
+        val audit = mir_audit_fn(CASE_A_CLEAR_SRC, "answer")
+        expect(audit.errors.join("; ")).to_equal("")
+        val call_replace = first_event_idx(audit.events, "call:replace_all")
+        val get_after = first_event_after(audit.events, "get_field:0", call_replace)
+        val push_after = first_event_after(audit.events, "call:rt_array_push", get_after)
+        expect(call_replace >= 0).to_equal(true)
+        expect(has_event_before(audit.events, "get_field:0", call_replace)).to_equal(false)
+        expect(get_after > call_replace).to_equal(true)
+        expect(push_after > get_after).to_equal(true)
+
+    it "(b) interpreter pins module-level index G before bump(k) runs":
+        expect(run_interp_main(CASE_B_GLOBAL_IDX_SRC)).to_equal("int:211")
+
+    it "(b) MIR evaluates G before bump(k), then bounds-checks and reads rows[0] after bump(k)":
+        val audit = mir_audit_fn(CASE_B_GLOBAL_IDX_SRC, "answer")
+        expect(audit.errors.join("; ")).to_equal("")
+        val call_bump = first_event_idx(audit.events, "call:bump")
+        val check_after = first_event_after(audit.events, "intrinsic:index_check", call_bump)
+        val get_after = first_event_after(audit.events, "call:rt_array_get", check_after)
+        val push_after = first_event_after(audit.events, "call:rt_array_push", get_after)
+        val set_after = first_event_after(audit.events, "call:rt_array_set", push_after)
+        expect(call_bump >= 0).to_equal(true)
+        expect(has_event_before(audit.events, "call:rt_array_get", call_bump)).to_equal(false)
+        expect(check_after > call_bump).to_equal(true)
+        expect(get_after > check_after).to_equal(true)
+        expect(push_after > get_after).to_equal(true)
+        expect(set_after > push_after).to_equal(true)
+
+    it "(c) interpreter traps with array index out of bounds after drop_last(k) shrinks ROWS":
+        val res = run_interp_main(CASE_C_DROP_LAST_SRC)
+        expect(res).to_contain("err:")
+        expect(res).to_contain("out of bounds")
+
+    it "(c) MIR emits index_check and rt_array_get strictly after drop_last(k)":
+        val audit = mir_audit_fn(CASE_C_DROP_LAST_SRC, "answer")
+        expect(audit.errors.join("; ")).to_equal("")
+        val call_drop = first_event_idx(audit.events, "call:drop_last")
+        val len_after = first_event_after(audit.events, "call:rt_array_len", call_drop)
+        val check_after = first_event_after(audit.events, "intrinsic:index_check", len_after)
+        val get_after = first_event_after(audit.events, "call:rt_array_get", check_after)
+        val push_after = first_event_after(audit.events, "call:rt_array_push", get_after)
+        expect(call_drop >= 0).to_equal(true)
+        expect(has_event_before(audit.events, "call:rt_array_get", call_drop)).to_equal(false)
+        expect(len_after > call_drop).to_equal(true)
+        expect(check_after > len_after).to_equal(true)
+        expect(get_after > check_after).to_equal(true)
+        expect(push_after > get_after).to_equal(true)

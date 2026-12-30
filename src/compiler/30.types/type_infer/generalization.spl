@@ -54,18 +54,77 @@ impl HmInferContext:
     # Free Variables
     # =========================================================================
 
+    fn _type_has_infer_var(ty: HirType) -> bool:
+        """Read-only check whether `ty` mentions any `Infer` node (bound or unbound)."""
+        match ty.kind:
+            case Infer(_, _):
+                true
+            case Function(params, ret, effects):
+                for p in params:
+                    if self._type_has_infer_var(p):
+                        return true
+                if self._type_has_infer_var(ret):
+                    return true
+                for effect in effects:
+                    match effect.kind:
+                        case Throws(thrown):
+                            if self._type_has_infer_var(thrown):
+                                return true
+                        case _: ()
+                false
+            case Tuple(elements):
+                for e in elements:
+                    if self._type_has_infer_var(e):
+                        return true
+                false
+            case Union(members):
+                for m in members:
+                    if self._type_has_infer_var(m):
+                        return true
+                false
+            case Isolated(inner):
+                self._type_has_infer_var(inner)
+            case Projection(base, _):
+                self._type_has_infer_var(base)
+            case TypeParam(_, bounds):
+                for b in bounds:
+                    if self._type_has_infer_var(b):
+                        return true
+                false
+            case Tensor(element, _, _):
+                self._type_has_infer_var(element)
+            case Array(element, _) | Slice(element):
+                self._type_has_infer_var(element)
+            case Dict(key, value):
+                self._type_has_infer_var(key) or self._type_has_infer_var(value)
+            case Optional(inner) | Ref(inner, _) | Ptr(inner, _) | Unique(inner) | Shared(inner) | Weak(inner):
+                self._type_has_infer_var(inner)
+            case Result(ok, err):
+                self._type_has_infer_var(ok) or self._type_has_infer_var(err)
+            case Named(_, args):
+                for a in args:
+                    if self._type_has_infer_var(a):
+                        return true
+                false
+            case _:
+                false
+
     me free_vars_with_levels(ty: HirType) -> [(i64, i64)]:
         """Collect free type variables in a type with their levels."""
-        val resolved = self.resolve(ty)
+        if not self._type_has_infer_var(ty):
+            return []
         var vars: [(i64, i64)] = []
-        self.collect_free_vars(resolved, vars)
+        self.collect_free_vars(ty, vars)
         vars
 
     me collect_free_vars(ty: HirType, vars: [(i64, i64)]):
-        """Collect free variables from a type."""
+        """Collect free variables from a type, chasing substitutions read-only."""
         match ty.kind:
             case Infer(id, level):
-                vars = vars.push((id, level))
+                if self.subst.map.contains_key(id):
+                    self.collect_free_vars(self.subst.map[id], vars)
+                else:
+                    vars = vars.push((id, level))
             case Function(params, ret, effects):
                 for p in params:
                     self.collect_free_vars(p, vars)
@@ -113,6 +172,8 @@ impl HmInferContext:
 
     me _append_scheme_free_vars(scheme: TypeScheme, vars: Dict<i64, bool>) -> Dict<i64, bool>:
         """Collect unbound free type variable IDs from a scheme into vars."""
+        if not self._type_has_infer_var(scheme.ty):
+            return vars
         val ty_vars = self.free_vars_with_levels(scheme.ty)
         if ty_vars.is_empty():
             return vars
@@ -138,11 +199,23 @@ impl HmInferContext:
             vars = self._append_scheme_free_vars(scheme, vars)
         vars
 
-    me _incremental_env_free_var_ids() -> Dict<i64, bool>:
-        """Seed from module snapshot and inspect only names added on the env trail."""
+    me _resolved_module_env_var_ids() -> Dict<i64, bool>:
+        """Resolve `self.module_env_vars` through `self.subst.map` so level-0
+        globals unified with deeper local vars remain excluded from generalization."""
         var vars: Dict<i64, bool> = {}
         for id in self.module_env_vars.keys():
-            vars[id] = true
+            if not self.subst.map.contains_key(id):
+                vars[id] = true
+            else:
+                var mapped: [(i64, i64)] = []
+                self.collect_free_vars(self.subst.map[id], mapped)
+                for (mid, _) in mapped:
+                    vars[mid] = true
+        vars
+
+    me _incremental_env_free_var_ids() -> Dict<i64, bool>:
+        """Seed from resolved module snapshot and inspect only names added on the env trail."""
+        var vars: Dict<i64, bool> = self._resolved_module_env_var_ids()
         var visited_trail: Dict<text, bool> = {}
         for name in self.env_trail_names:
             if not visited_trail.has(name):
@@ -160,6 +233,8 @@ impl HmInferContext:
         """Generalize a type to a type scheme.
         Only variables at level > current env level are generalized."""
         val resolved = self.resolve(ty)
+        if not self._type_has_infer_var(resolved):
+            return TypeScheme(vars: [], ty: resolved)
         val free_vars = self.free_vars_with_levels(resolved)
         var has_candidate = false
         for (_, var_level) in free_vars:
@@ -188,10 +263,17 @@ impl HmInferContext:
     me generalize_all(ty: HirType) -> TypeScheme:
         """Generalize all variables (ignore levels) - for top-level definitions."""
         val resolved = self.resolve(ty)
+        if not self._type_has_infer_var(resolved):
+            return TypeScheme(vars: [], ty: resolved)
         val free_vars = self.free_vars_with_levels(resolved)
+        if free_vars.is_empty():
+            return TypeScheme(vars: [], ty: resolved)
         # Module-level definitions only add already-quantified (or already
-        # counted) variables to the env, so the per-module snapshot stays exact.
-        val env_vars = if self.module_env_vars_ready and self.level == 0: self.module_env_vars else: self.env_free_var_ids()
+        # counted) variables to the env, so the resolved per-module snapshot stays exact.
+        val env_vars = if self.module_env_vars_ready and self.level == 0:
+            self._resolved_module_env_var_ids()
+        else:
+            self.env_free_var_ids()
 
         var to_generalize: [i64] = []
         var seen: Dict<i64, bool> = {}
@@ -202,6 +284,29 @@ impl HmInferContext:
                     to_generalize = to_generalize.push(id)
 
         TypeScheme(vars: to_generalize, ty: resolved)
+
+    me fresh_generalized_var_scheme_v1(span: Span) -> TypeScheme:
+        """`generalize_all(fresh_var(span))` without the environment walk.
+
+        ENVWALK (2026-12-23): `generalize_all` walked every scheme in the
+        environment once per untyped or generic imported symbol (the
+        per-module snapshot does not exist yet at that point), i.e. imports x
+        environment per module, to find that the variable is not in it.
+
+        It cannot be: `next_var` never decreases, and no HIR pass mints an
+        `Infer` with another id than the placeholder's 0 (`Infer(0, 0)`, and
+        `Infer(0, 1)` for an `if val v = x.?` binder); outside the HIR
+        codecs, which decode only what was encoded, `fresh_var_at_level` is
+        the only other constructor. Every other id in the environment was
+        therefore minted by this context, so an id > 0 minted here is in no
+        scheme, snapshot or substitution. A pass that starts to mint `Infer`
+        ids into HIR must revisit this function. Id 0 is the placeholder's:
+        the first variable of a context without builtins can meet it in a
+        declared type, and takes the walk."""
+        if self.next_var == 0:
+            return self.generalize_all(self.fresh_var(span))
+        val fresh_id = self.next_var
+        TypeScheme(vars: [fresh_id], ty: self.fresh_var(span))
 
     me instantiate(scheme: TypeScheme) -> HirType:
         """Instantiate a type scheme with fresh type variables."""

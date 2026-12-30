@@ -1,0 +1,91 @@
+# Why a worker pool runs fewer workers than were asked for, for its log.
+# `[file-worker] workers=2` is the number asked for; a busy host, a fresh cache
+# or the memory budget can hold the pool at one to the end of the build.
+# Row: native_build_pool_logs_requested_workers_not_admitted_2026-12-26
+use app.cli.shard_mem_clamp.{shard_pool_live_headroom_kib_v1, shard_commit_spawn_admit_v1, shard_pool_tree_admit_v1}
+
+val HELD_HOST_CAP: i64 = 1
+val HELD_CPU_LIMIT: i64 = 2
+val HELD_IDLE_CPU: i64 = 4
+val HELD_NO_PEAK: i64 = 8
+val HELD_FREE_MEMORY: i64 = 16
+val HELD_TREE_BUDGET: i64 = 32
+
+# The figures one admission round decides on, as the pool loop has them.
+# reason: counts and KiB scalars of the pool loop, the shape its own rules take
+@allow(primitive_api)
+pub struct ShardPoolAdmissionV1:
+    asked: i64
+    live: i64
+    host_max: i64
+    cpus: i64
+    idle_cpu: i64
+    avail_kib: i64
+    cgroup_spare_kib: i64
+    headroom_kib: i64
+    reserve_kib: i64
+    tree_budget_kib: i64
+    price_kib: i64
+    no_peak: bool
+    live_private_kib: [i64]
+    live_grants_kib: [i64]
+
+# Each limit that alone refuses the next worker, as a bit set; 0 when the pool
+# is full or nothing holds it. Same tests as shard_pool_live_window_target_v1,
+# shard_pool_unmeasured_window_v1 and shard_pool_spawn_admit_v1. Arithmetic only:
+# the pool loop calls it every round.
+# reason: bit set over the pool loop's own scalars
+@allow(primitive_api)
+pub fn shard_pool_held_by_v1(a: ShardPoolAdmissionV1) -> i64:
+    if a.live <= 0 or a.live >= a.asked: return 0
+    val next = a.live + 1
+    var held: i64 = 0
+    if a.host_max > 0 and a.host_max < next: held = held + HELD_HOST_CAP
+    if a.cpus > 0 and a.cpus < next: held = held + HELD_CPU_LIMIT
+    if a.idle_cpu == 0: held = held + HELD_IDLE_CPU
+    if a.no_peak: held = held + HELD_NO_PEAK
+    val room = shard_pool_live_headroom_kib_v1(a.avail_kib, a.cgroup_spare_kib, a.reserve_kib)
+    val window_full = room >= 0 and a.price_kib > 0 and room / a.price_kib < next
+    if window_full or not shard_commit_spawn_admit_v1(a.headroom_kib, a.reserve_kib, a.price_kib, a.live_private_kib):
+        held = held + HELD_FREE_MEMORY
+    if not shard_pool_tree_admit_v1(a.tree_budget_kib, a.price_kib, a.live_private_kib, a.live, a.live_grants_kib):
+        held = held + HELD_TREE_BUDGET
+    held
+
+fn _held(held: i64, limit: i64) -> bool:
+    (held / limit) % 2 == 1
+
+# "1 of 2 workers admitted: <limits>". Every limit named refuses the next worker
+# by itself, so removing one of several changes nothing.
+# reason: `held` is the bit set above
+@allow(primitive_api)
+pub fn shard_pool_admission_note_v1(a: ShardPoolAdmissionV1, held: i64) -> text:
+    var why: [text] = []
+    if _held(held, HELD_HOST_CAP): why.push("host limit max_threads={a.host_max}")
+    if _held(held, HELD_CPU_LIMIT): why.push("only {a.cpus} CPU(s)")
+    if _held(held, HELD_IDLE_CPU): why.push("no idle CPU of {a.cpus}")
+    if _held(held, HELD_NO_PEAK): why.push("no worker has finished yet, so its peak memory is not known (fresh cache)")
+    if _held(held, HELD_FREE_MEMORY): why.push("free memory does not cover another worker of {a.price_kib} kB")
+    if _held(held, HELD_TREE_BUDGET): why.push("memory budget for workers {a.tree_budget_kib} kB, price of one {a.price_kib} kB")
+    "{a.live} of {a.asked} workers admitted: {why.join(\"; \")}"
+
+# A whole build, coordinator and workers together, fits 6 GiB (owner rule
+# 2026-12-07). A larger declared budget or cap does not change that rule.
+val BUILD_TREE_LIMIT_KIB: i64 = 6291456
+
+# The larger of the peak so far and what two samples in a row held: one walk
+# over a process that is starting a child counts pages twice.
+# reason: KiB scalars of the pool loop's own samples
+@allow(primitive_api)
+pub fn shard_tree_held_peak_kib_v1(peak_kib: i64, previous_kib: i64, now_kib: i64) -> i64:
+    val held = if now_kib < previous_kib: now_kib else: previous_kib
+    if held > peak_kib: held else: peak_kib
+
+# One line at the end of a pool. It only reports: no exit code, no cap.
+# reason: KiB scalar in, log text out
+@allow(primitive_api)
+pub fn shard_tree_peak_note_v1(peak_kib: i64) -> text:
+    if peak_kib <= 0: return "peak memory of the build tree: not measured"
+    val line = "peak memory of the build tree: {peak_kib} kB (coordinator and workers, anonymous memory, sampled once a second)"
+    if peak_kib <= BUILD_TREE_LIMIT_KIB: return line
+    "WARNING: {line} is over the 6 GiB limit of {BUILD_TREE_LIMIT_KIB} kB for a whole build; this is a fault to report, see native_build_tree_rss_no_default_budget_2026-12-16"

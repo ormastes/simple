@@ -1,0 +1,193 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# UFCS free function calls on scalar and Optional receivers
+
+Reproducer and prevention spec for:
+`free_function_as_method_of_scalar_unresolved_2026-12-25`
+
+1. `y.twice()` with `y: i64` and `fn twice(n: i64) -> i64: n * 2` resolves in
+   both the HIR interpreter and MIR lowering (and runs natively via LLVM IR).
+2. `x.abs()` on `x: i64?` with `fn abs(o: i64?) -> i64` in scope hands `abs`
+   the option itself (both `Some(...)` and `None`) instead of failing unresolved
+   or stripping the option.
+3. Builtin scalar and Option methods (`i64.abs`, `i64.to_i64`, `Option.is_some`,
+   `Option.unwrap`) retain highest priority and are never shadowed by free fns.
+4. Unknown methods and type-mismatched free functions still fail closed with
+   `unresolved method call`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.llvm_capability.{find_clang_portable}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout, host_os}
+
+fn ufcs_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "ufcs_sc.spl", "ufcs_sc", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("ufcs_sc.spl")
+    val hir = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn ufcs_mir_errors(source: text) -> text:
+    val ast = parse_full_frontend(source, "ufcs_sc_mir.spl", "ufcs_sc_mir", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("ufcs_sc_mir.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for err in hir_lowering.errors:
+        return "hir: " + err.message
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val _ = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        return "mir: " + err.message
+    ""
+
+fn ufcs_native_i64(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for err in hir_lowering.errors:
+        return "hir: " + err.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), OptLevel.NoOpt)
+    for err in mir_lowering.errors:
+        return "mir: " + err.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/scalar_option_ufcs"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\nextern long long answer(void) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ printf(\"%lld\", answer()); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    if clang == "":
+        return "no_clang"
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+val SCALAR_UFCS_SRC = "fn twice(n: i64) -> i64:\n" +
+    "    n * 2\n" +
+    "\n" +
+    "fn add_scaled(base: i64, x: i64, scale: i64) -> i64:\n" +
+    "    base + x * scale\n" +
+    "\n" +
+    "fn half_int(f: f64) -> i64:\n" +
+    "    (f / 2.0) as i64\n" +
+    "\n" +
+    "fn flag_num(b: bool) -> i64:\n" +
+    "    if b: 1 else: 0\n" +
+    "\n" +
+    "fn exclaim(s: text) -> text:\n" +
+    "    s + \"!\"\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    val y = 3\n" +
+    "    val f = 10.0\n" +
+    "    val b = true\n" +
+    "    val s = \"ok\"\n" +
+    "    \"\{y.twice()\} \{3.twice()\} \{y.twice().twice()\} \{y.add_scaled(4, 10)\} \{f.half_int()\} \{b.flag_num()\} \{s.exclaim()}\"\n"
+
+val SCALAR_UFCS_NATIVE_SRC = "fn twice(n: i64) -> i64:\n" +
+    "    n * 2\n" +
+    "\n" +
+    "fn add_scaled(base: i64, x: i64, scale: i64) -> i64:\n" +
+    "    base + x * scale\n" +
+    "\n" +
+    "pub fn answer() -> i64:\n" +
+    "    val y = 3\n" +
+    "    y.twice() + y.twice().twice() + y.add_scaled(4, 10)\n"
+
+val OPTION_UFCS_SRC = "fn abs(o: i64?) -> i64:\n" +
+    "    match o:\n" +
+    "        case Some(v): 100 + (if v < 0: 0 - v else: v)\n" +
+    "        case None: -1\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    val a: i64? = Some(-5)\n" +
+    "    val b: i64? = None\n" +
+    "    val c: i64? = -7\n" +
+    "    val plain: i64 = -5\n" +
+    "    \"\{a.abs()\} \{b.abs()\} \{c.abs()\} \{plain.abs()\}\"\n"
+
+val BUILTIN_PRECEDENCE_SRC = "fn to_i64(n: i64) -> i64:\n" +
+    "    999\n" +
+    "\n" +
+    "fn abs(n: i64) -> i64:\n" +
+    "    888\n" +
+    "\n" +
+    "fn is_some(o: i64?) -> bool:\n" +
+    "    false\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    val y: i64 = -7\n" +
+    "    val o: i64? = Some(4)\n" +
+    "    \"\{y.to_i64()\} \{y.abs()\} \{o.is_some()\} \{o.unwrap()}\"\n"
+
+describe "UFCS free functions on scalar and Optional receivers":
+    it "resolves y.twice() and other scalar UFCS calls in interpreter and MIR":
+        step("Exact reproducer `y.twice()` plus chained, literal, multi-arg, float, bool, and text UFCS")
+        expect(ufcs_interp(SCALAR_UFCS_SRC)).to_equal("6 6 12 43 5 1 ok!")
+        expect(ufcs_mir_errors(SCALAR_UFCS_SRC)).to_equal("")
+
+    it "runs scalar UFCS y.twice() natively via LLVM IR and clang":
+        if host_os() == "linux":
+            expect(ufcs_native_i64(SCALAR_UFCS_NATIVE_SRC, "scalar_ufcs_twice")).to_equal("61")
+
+    it "hands x: i64? as the option itself to free fn abs(o: i64?) while keeping plain i64.abs() builtin":
+        step("Some(-5) -> 105, None -> -1, flat -7 -> 107, plain i64 -5 -> 5 (builtin)")
+        expect(ufcs_interp(OPTION_UFCS_SRC)).to_equal("105 -1 107 5")
+        expect(ufcs_mir_errors(OPTION_UFCS_SRC)).to_equal("")
+
+    it "keeps builtin scalar and Option methods at highest priority over same-named free functions":
+        step("to_i64, abs on i64, and is_some/unwrap on i64? never shadow builtins")
+        expect(ufcs_interp(BUILTIN_PRECEDENCE_SRC)).to_equal("-7 7 true 4")
+        expect(ufcs_mir_errors(BUILTIN_PRECEDENCE_SRC)).to_equal("")
+
+    it "still fails closed for unknown methods and mismatched free-function first-param types":
+        step("Unknown method and text-only free function on i64 remain unresolved")
+        val unknown_src = "fn main() -> i64:\n    val y = 3\n    y.no_such_ufcs_fn()\n"
+        expect(ufcs_interp(unknown_src)).to_contain("unresolved method call: no_such_ufcs_fn")
+        expect(ufcs_mir_errors(unknown_src)).to_contain("unresolved method call: no_such_ufcs_fn")
+
+        val mismatch_src = "fn only_text(s: text) -> i64:\n    s.len()\nfn main() -> i64:\n    val y = 3\n    y.only_text()\n"
+        expect(ufcs_interp(mismatch_src)).to_contain("unresolved method call: only_text")
+        expect(ufcs_mir_errors(mismatch_src)).to_contain("unresolved method call: only_text")

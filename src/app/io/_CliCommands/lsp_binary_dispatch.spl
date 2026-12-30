@@ -1,0 +1,107 @@
+# Prebuilt native language-server binary lookup and dispatch for `simple lsp`.
+#
+# Checks `SIMPLE_LSP_BIN` first, then sibling prebuilt binaries (`simple-lsp`,
+# `simple_lsp_server`, with `.exe` on Windows) next to the active `simple`
+# executable. Falls back to `src/app/lsp/main.spl` only when no prebuilt
+# server executable is available.
+#
+# Uses only canonical app.io.* facades to satisfy direct-env-runtime-guard.shs.
+
+use app.io.env_ops.{env_get, host_os}
+use app.io.file_ops.{file_exists}
+use app.io.cli_ops.{cli_current_exe_path}
+use app.io.process_ops.{process_run_inherit}
+
+pub enum CliLspPrebuiltOutcomeV1:
+    Executed(i64)
+    FallbackToSource
+
+pub fn cli_lsp_source_fallback_entry_v1() -> text:
+    "src/app/lsp/main.spl"
+
+pub fn cli_lsp_exe_suffix_v1(os_name: text) -> text:
+    val norm = os_name.trim().to_lower()
+    if norm == "windows" or norm.starts_with("win"):
+        return ".exe"
+    ""
+
+pub fn cli_lsp_candidate_names_v1(exe_ext: text) -> [text]:
+    ["simple-lsp" + exe_ext, "simple_lsp_server" + exe_ext]
+
+pub fn cli_lsp_exe_parent_dir_v1(exe_path: text) -> text:
+    val trimmed = exe_path.trim()
+    if trimmed == "":
+        return ""
+    val norm = trimmed.replace("\\", "/")
+    val slash = norm.last_index_of("/")
+    if slash < 0:
+        return ""
+    if slash == 0:
+        return "/"
+    norm.substring(0, slash)
+
+fn _join_dir_and_name_v1(dir: text, name: text) -> text:
+    if dir == "/":
+        return "/" + name
+    dir + "/" + name
+
+fn _is_usable_lsp_binary_v1(candidate: text, active_exe: text) -> bool:
+    val clean = candidate.trim()
+    if clean == "" or clean.to_lower().ends_with(".spl"):
+        return false
+    val norm_cand = clean.replace("\\", "/")
+    val norm_exe = active_exe.trim().replace("\\", "/")
+    if norm_exe != "" and norm_cand == norm_exe:
+        return false
+    file_exists(clean)
+
+pub fn cli_resolve_lsp_binary_v1(lsp_bin_env: text, active_exe_path: text, exe_ext: text) -> text:
+    val env_cand = lsp_bin_env.trim()
+    if env_cand != "":
+        if _is_usable_lsp_binary_v1(env_cand, active_exe_path):
+            return env_cand
+        if exe_ext != "" and not env_cand.to_lower().ends_with(exe_ext.to_lower()):
+            val env_with_ext = env_cand + exe_ext
+            if _is_usable_lsp_binary_v1(env_with_ext, active_exe_path):
+                return env_with_ext
+    val exe_dir = cli_lsp_exe_parent_dir_v1(active_exe_path)
+    if exe_dir != "":
+        for name in cli_lsp_candidate_names_v1(exe_ext):
+            val sibling = _join_dir_and_name_v1(exe_dir, name)
+            if _is_usable_lsp_binary_v1(sibling, active_exe_path):
+                return sibling
+    ""
+
+pub fn cli_resolve_lsp_binary_here_v1() -> text:
+    val ext = cli_lsp_exe_suffix_v1(host_os())
+    val env_bin = env_get("SIMPLE_LSP_BIN") ?? ""
+    val active_exe = cli_current_exe_path()
+    cli_resolve_lsp_binary_v1(env_bin, active_exe, ext)
+
+pub fn cli_lsp_strip_command_v1(args: [text]) -> [text]:
+    if args.len() > 0 and args[0] == "lsp":
+        args.slice(1, args.len())
+    else:
+        args
+
+pub fn cli_try_run_prebuilt_lsp_with_context_v1(
+    run_args: [text],
+    lsp_bin_env: text,
+    active_exe_path: text,
+    exe_ext: text
+) -> CliLspPrebuiltOutcomeV1:
+    val resolved = cli_resolve_lsp_binary_v1(lsp_bin_env, active_exe_path, exe_ext)
+    if resolved == "":
+        return CliLspPrebuiltOutcomeV1.FallbackToSource
+    val exit_code = process_run_inherit(resolved, run_args)
+    if exit_code < 0:
+        return CliLspPrebuiltOutcomeV1.FallbackToSource
+    CliLspPrebuiltOutcomeV1.Executed(exit_code)
+
+pub fn cli_try_run_prebuilt_lsp_v1(run_args: [text]) -> CliLspPrebuiltOutcomeV1:
+    cli_try_run_prebuilt_lsp_with_context_v1(
+        run_args,
+        env_get("SIMPLE_LSP_BIN") ?? "",
+        cli_current_exe_path(),
+        cli_lsp_exe_suffix_v1(host_os())
+    )

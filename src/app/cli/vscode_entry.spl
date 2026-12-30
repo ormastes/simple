@@ -2,6 +2,7 @@
 
 use std.cli.cli_util.{get_cli_args}
 use app.io.process_ops.{process_run_timeout}
+use app.io.file_ops.{file_exists}
 use app.cli_util.{args_after_named_command}
 
 val OUTPUT_LIMIT = 12000
@@ -17,8 +18,8 @@ fn print_help():
     print "  package [dir]           Package extension with npm/vsce"
     print "  publish <vsix>          Publish package with npm/vsce"
 
-fn shell_join(args: [text]) -> text:
-    args.join(" ")
+fn _contains_ctl(value: text) -> bool:
+    value.contains("\u{0}") or value.contains("\n") or value.contains("\r")
 
 fn print_bounded(output: text):
     if output.len() == 0:
@@ -38,11 +39,24 @@ fn eprint_bounded(output: text):
     eprint output[0:OUTPUT_LIMIT]
     eprint "[stderr truncated by vscode entry]"
 
-fn run_shell(command: text) -> i64:
-    val (stdout, stderr, code) = process_run_timeout("sh", ["-c", command], 120000)
+fn run_command_direct(cmd: text, args: [text]) -> i64:
+    val (stdout, stderr, code) = process_run_timeout(cmd, args, 120000)
     print_bounded(stdout)
     eprint_bounded(stderr)
     code as i64
+
+fn run_local_vsce(vsce_args: [text], missing_msg: text) -> i64:
+    val vsce_rel = "src/app/vscode_extension/node_modules/.bin/vsce"
+    if not file_exists(vsce_rel):
+        eprint missing_msg
+        return 1
+    var sh_args: [text] = ["-c", "cd src/app/vscode_extension && exec \"$@\"", "vsce", "node_modules/.bin/vsce"]
+    for a in vsce_args:
+        if _contains_ctl(a):
+            eprint "error: vscode argument contains disallowed control character"
+            return 1
+        sh_args.push(a)
+    run_command_direct("sh", sh_args)
 
 fn main() -> i64:
     val args = args_after_command()
@@ -57,14 +71,21 @@ fn main() -> i64:
         if args.len() < 2:
             eprint "error: vscode build requires a source file"
             return 1
-        return run_shell("npm --prefix src/app/vscode_extension run compile")
+        return run_command_direct("npm", ["--prefix", "src/app/vscode_extension", "run", "compile"])
     if sub == "package":
-        return run_shell("cd src/app/vscode_extension && if [ -x node_modules/.bin/vsce ]; then node_modules/.bin/vsce package; else echo 'error: local VSCE package command not installed; run npm install with @vscode/vsce in this workspace' >&2; exit 1; fi")
+        return run_local_vsce(
+            ["package"],
+            "error: local VSCE package command not installed; run npm install with @vscode/vsce in this workspace")
     if sub == "publish":
         if args.len() < 2:
             eprint "error: vscode publish requires a .vsix path"
             return 1
-        return run_shell("cd src/app/vscode_extension && if [ -x node_modules/.bin/vsce ]; then node_modules/.bin/vsce publish " + shell_join(args.slice(1, args.len())) + "; else echo 'error: local VSCE publish command not installed; run npm install with @vscode/vsce in this workspace' >&2; exit 1; fi")
+        var publish_args: [text] = ["publish"]
+        for a in args.slice(1, args.len()):
+            publish_args.push(a)
+        return run_local_vsce(
+            publish_args,
+            "error: local VSCE publish command not installed; run npm install with @vscode/vsce in this workspace")
 
     eprint "error: unknown vscode subcommand '{sub}'"
     1

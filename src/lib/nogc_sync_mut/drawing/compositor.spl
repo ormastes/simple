@@ -1,44 +1,95 @@
 # Compositor — flattens DrawingLayers for display
 #
-# Provides blend functions and a flattened result structure
-# for compositing a multi-layer drawing document.
+# Provides blend functions on straight-alpha RGBA words and the flatten step
+# that composites a multi-layer drawing document into one pixel buffer.
+
+# Channels and packed pixels are the buffer format itself.
+#![allow(primitive_api)]
 
 use std.common.drawing.document.{DrawingLayer, DrawingDocument, BlendMode}
+use std.common.drawing.paint_edit.{PAINT_MAX_WORD, PaintError, paint_check_shape}
 
 # ============================================================================
 # Compositor Config
 # ============================================================================
 
-struct CompositorConfig:
+pub struct CompositorConfig:
     background_color: i64
 
-fn default_compositor_config() -> CompositorConfig:
+pub fn default_compositor_config() -> CompositorConfig:
     """Default white background."""
     CompositorConfig(background_color: 4294967295)  # 0xFFFFFFFF — opaque white
+
+pub fn transparent_compositor_config() -> CompositorConfig:
+    """Fully transparent background."""
+    CompositorConfig(background_color: 0)
 
 # ============================================================================
 # Flattened Result
 # ============================================================================
 
-struct FlattenedResult:
+pub struct FlattenedResult:
+    """The composited canvas: straight-alpha RGBA words, row-major."""
     width: i32
     height: i32
-    pixel_count: i32
+    pixels: [i64]
 
-impl FlattenedResult:
-    static fn from_document(doc: DrawingDocument) -> FlattenedResult:
-        """Create a result descriptor matching the document dimensions."""
-        FlattenedResult(
-            width: doc.width,
-            height: doc.height,
-            pixel_count: doc.width * doc.height
-        )
+pub fn flatten_document(doc: DrawingDocument, config: CompositorConfig) -> Result<FlattenedResult, PaintError>:
+    """Composite the visible layers bottom-up over the background.
+
+    Layer opacity and mask scale the source alpha, rounded once. An Erase
+    layer removes what the layers below painted and reveals the background.
+    """
+    paint_check_shape(doc)?
+    if config.background_color < 0 or config.background_color > PAINT_MAX_WORD:
+        return Err(PaintError.InvalidValue("background color"))
+    val count = doc.width.to_i64() * doc.height.to_i64()
+    var pixels: [i64] = [config.background_color; count]
+    for layer in doc.layers:
+        if layer.visible:
+            var i = 0
+            while i < count:
+                val src = layer.pixels[i]
+                if src < 0 or src > PAINT_MAX_WORD:
+                    return Err(PaintError.Malformed("layer {layer.layer_id} pixel value"))
+                val alpha = round_channel((src % 256).to_f64() * layer.opacity * layer.mask_alpha(i).to_f64() / 255.0)
+                if alpha > 0:
+                    pixels[i] = _blend_word(layer.blend_mode, src, alpha, pixels[i], config.background_color)
+                i = i + 1
+    Ok(FlattenedResult(width: doc.width, height: doc.height, pixels: pixels))
+
+fn _blend_word(mode: BlendMode, src: i64, src_a: i32, dst: i64, background: i64) -> i64:
+    val sr = (src / 16777216 % 256).to_i32()
+    val sg = (src / 65536 % 256).to_i32()
+    val sb = (src / 256 % 256).to_i32()
+    val dr = (dst / 16777216 % 256).to_i32()
+    val dg = (dst / 65536 % 256).to_i32()
+    val db = (dst / 256 % 256).to_i32()
+    val da = (dst % 256).to_i32()
+    match mode:
+        case Normal: blend_normal(sr, sg, sb, src_a, dr, dg, db, da)
+        case Erase: _erase_word(src_a, dst, background)
+        case _: blend_separable(mode, sr, sg, sb, src_a, dr, dg, db, da)
+
+fn _erase_word(erase_a: i32, dst: i64, background: i64) -> i64:
+    """Fade a pixel toward the background: premultiplied dst*(1-e) + bg*e. Over
+    a transparent background this is Porter-Duff destination-out."""
+    val erased = erase_a.to_f64() / 255.0
+    val keep = (dst % 256).to_f64() * (1.0 - erased)
+    val reveal = (background % 256).to_f64() * erased
+    val out_a = keep + reveal
+    if round_channel(out_a) == 0:
+        return 0
+    val r = ((dst / 16777216 % 256).to_f64() * keep + (background / 16777216 % 256).to_f64() * reveal) / out_a
+    val g = ((dst / 65536 % 256).to_f64() * keep + (background / 65536 % 256).to_f64() * reveal) / out_a
+    val b = ((dst / 256 % 256).to_f64() * keep + (background / 256 % 256).to_f64() * reveal) / out_a
+    pack_rgba(round_channel(r), round_channel(g), round_channel(b), round_channel(out_a))
 
 # ============================================================================
 # Blend Functions
 # ============================================================================
 
-fn clamp_channel(v: i32) -> i32:
+pub fn clamp_channel(v: i32) -> i32:
     """Clamp a color channel to 0..255."""
     if v < 0:
         return 0
@@ -46,7 +97,7 @@ fn clamp_channel(v: i32) -> i32:
         return 255
     v
 
-fn pack_rgba(r: i32, g: i32, b: i32, a: i32) -> i64:
+pub fn pack_rgba(r: i32, g: i32, b: i32, a: i32) -> i64:
     """Pack RGBA channels into a single i64."""
     val ri = clamp_channel(r).to_i64()
     val gi = clamp_channel(g).to_i64()
@@ -54,27 +105,31 @@ fn pack_rgba(r: i32, g: i32, b: i32, a: i32) -> i64:
     val ai = clamp_channel(a).to_i64()
     ri * 16777216 + gi * 65536 + bi * 256 + ai
 
-fn blend_normal(src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
+pub fn blend_normal(src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
     """Normal alpha-composite blend: src over dst. Returns packed RGBA."""
-    if src_a == 0:
-        return pack_rgba(dst_r, dst_g, dst_b, dst_a)
-    if src_a == 255:
+    val sa = clamp_channel(src_a)
+    val da = clamp_channel(dst_a)
+    if sa == 0:
+        return pack_rgba(dst_r, dst_g, dst_b, da)
+    if sa == 255:
         return pack_rgba(src_r, src_g, src_b, 255)
-    source_over_f(src_r.to_f64(), src_g.to_f64(), src_b.to_f64(), src_a, dst_r, dst_g, dst_b, dst_a)
+    source_over_f(src_r.to_f64(), src_g.to_f64(), src_b.to_f64(), sa, dst_r, dst_g, dst_b, da)
 
-fn round_channel(v: f64) -> i32:
+pub fn round_channel(v: f64) -> i32:
     """Round a non-negative channel value to the nearest integer (half up)."""
-    if v <= 0.0:
+    if not (v > 0.0):
         return 0
+    if v >= 255.0:
+        return 255
     (v + 0.5).to_i32()
 
-fn source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
+pub fn source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
     """Porter-Duff source-over on straight channels, rounded once to 8 bits.
 
     Premultiplied form (W3C Compositing 1, 5.2): co = cs*as + cb*ab*(1-as),
     ao = as + ab*(1-as); the straight result is co/ao."""
-    val sa = src_a.to_f64() / 255.0
-    val da = dst_a.to_f64() / 255.0
+    val sa = clamp_channel(src_a).to_f64() / 255.0
+    val da = clamp_channel(dst_a).to_f64() / 255.0
     val out_a = sa + da * (1.0 - sa)
 
     if out_a <= 0.0:
@@ -86,20 +141,59 @@ fn source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32, dst
 
     pack_rgba(round_channel(out_r), round_channel(out_g), round_channel(out_b), round_channel(out_a * 255.0))
 
-fn multiply_mix(s: i32, d: i32, da: f64) -> f64:
-    """W3C mixed source (1 - ab)*Cs + ab*B(Cb, Cs), with B = Cb*Cs."""
-    val b = s.to_f64() * d.to_f64() / 255.0
-    (1.0 - da) * s.to_f64() + da * b
+fn _clamp_unit_f(v: f64) -> f64:
+    if not (v > 0.0): 0.0 elif v >= 1.0: 1.0 else: v
 
-fn blend_multiply(src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
-    """Multiply blend (W3C Compositing 1, 10.1.2), then source-over. Returns packed RGBA."""
+pub fn separable_channel(mode: BlendMode, b: f64, s: f64) -> f64:
+    """B(Cb, Cs) of W3C Compositing 1, 10.1, for one channel in 0..1: `b` is
+    the backdrop, `s` the source. Normal and Erase mix nothing: Cs."""
+    val cb = _clamp_unit_f(b)
+    val cs = _clamp_unit_f(s)
+    match mode:
+        case Multiply: cb * cs
+        case Screen: cb + cs - cb * cs
+        case Overlay: _hard_light(cs, cb)
+        case Darken: if cb < cs: cb else: cs
+        case Lighten: if cb > cs: cb else: cs
+        case ColorDodge:
+            if cb <= 0.0: 0.0 elif cb >= 1.0 - cs: 1.0 else: cb / (1.0 - cs)
+        case ColorBurn:
+            if cb >= 1.0: 1.0 elif 1.0 - cb >= cs: 0.0 else: 1.0 - (1.0 - cb) / cs
+        case HardLight: _hard_light(cb, cs)
+        case SoftLight: _soft_light(cb, cs)
+        case Difference: if cb > cs: cb - cs else: cs - cb
+        case Exclusion: cb + cs - 2.0 * cb * cs
+        case Normal: cs
+        case Erase: cs
+
+fn _hard_light(b: f64, s: f64) -> f64:
+    """Multiply with 2*Cs in the dark half, Screen with 2*Cs - 1 in the light half."""
+    if s <= 0.5:
+        return 2.0 * b * s
+    1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+
+fn _soft_light(b: f64, s: f64) -> f64:
+    if s <= 0.5:
+        return b - (1.0 - 2.0 * s) * b * (1.0 - b)
+    val d = if b <= 0.25: ((16.0 * b - 12.0) * b + 4.0) * b else: b ** 0.5
+    b + (2.0 * s - 1.0) * (d - b)
+
+fn _separable_mix(mode: BlendMode, s: i32, d: i32, da: f64) -> f64:
+    """W3C mixed source (1 - ab)*Cs + ab*B(Cb, Cs), in 0..255."""
+    val mixed = separable_channel(mode, d.to_f64() / 255.0, s.to_f64() / 255.0) * 255.0
+    (1.0 - da) * s.to_f64() + da * mixed
+
+pub fn blend_multiply(src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
+    """Multiply blend, then source-over. Returns packed RGBA."""
+    blend_separable(BlendMode.Multiply, src_r, src_g, src_b, src_a, dst_r, dst_g, dst_b, dst_a)
+
+pub fn blend_separable(mode: BlendMode, src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
+    """Blend each channel with a separable mode, then source-over. Returns packed RGBA."""
     if src_a == 0:
         return pack_rgba(dst_r, dst_g, dst_b, dst_a)
 
     val da = dst_a.to_f64() / 255.0
-    val mr = multiply_mix(src_r, dst_r, da)
-    val mg = multiply_mix(src_g, dst_g, da)
-    val mb = multiply_mix(src_b, dst_b, da)
-    if src_a == 255:
-        return pack_rgba(round_channel(mr), round_channel(mg), round_channel(mb), 255)
+    val mr = _separable_mix(mode, src_r, dst_r, da)
+    val mg = _separable_mix(mode, src_g, dst_g, da)
+    val mb = _separable_mix(mode, src_b, dst_b, da)
     source_over_f(mr, mg, mb, src_a, dst_r, dst_g, dst_b, dst_a)

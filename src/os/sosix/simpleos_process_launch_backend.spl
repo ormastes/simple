@@ -1,0 +1,131 @@
+# Thin SimpleOS Baremetal SOSIX Process-Launch & VFS Backend (<= 120 code lines).
+#
+# Registered exclusively by SimpleOS baremetal boot composition roots (and
+# VFS-backed SimpleOS unit specs) so `src/os/services/launcher/*.spl` carries
+# zero direct `os.kernel.*`, `os.userlib.*`, or `os.services.vfs.*` imports.
+
+use std.common.contracts.execution.process_launch_spec_v1.{ProcessLaunchSpecV1}
+use os.sosix.core.capability_ref.{SosixCapabilityRef}
+use os.sosix.process_launch_runtime_v1.{
+    SosixTaskProbeV1,
+    sosix_process_launch_register_backend_v1
+}
+use os.services.launcher.launcher_identity.{text_has_prefix}
+use os.kernel.loader.kernel_start.{kernel_start_program}
+use os.kernel.loader.spawn_recipes.{SPAWN_RECIPE_APP_LAUNCHER}
+use os.kernel.process_compat.{posix_kill}
+use os.userlib.process.{get_task_info}
+use os.kernel.loader.app_registry.{app_registry_cached_bytes, app_registry_cache_bytes}
+use os.services.vfs.vfs_init.{g_vfs_read_executable_bytes, g_vfs_file_size}
+use os.services.vfs.vfs_boot_state.{vfs_get_manager}
+use os.userlib.syscall_raw.{syscall}
+use os.kernel.log.klog_api.{log_raw_println}
+
+extern fn rt_file_exists(path: text) -> bool
+
+val _SIMPLEOS_SYS_IPC_RECV: u64 = 21u64
+val _SIMPLEOS_SYS_IPC_CREATE_PORT: u64 = 22u64
+val _SIMPLEOS_APP_PRIORITY: u8 = 2u8
+
+fn _simpleos_dispatch_launch(_service: SosixCapabilityRef, launch: ProcessLaunchSpecV1) -> i64:
+    var tail_args: [text] = []
+    var i: i64 = 1
+    while i < launch.argv.len():
+        tail_args.push(launch.argv[i])
+        i = i + 1
+    kernel_start_program(launch.executable, tail_args, _SIMPLEOS_APP_PRIORITY, SPAWN_RECIPE_APP_LAUNCHER)
+
+fn _simpleos_signal(pid: u64, signum: i32) -> i32:
+    posix_kill(pid, signum)
+
+fn _simpleos_probe(pid: u64) -> SosixTaskProbeV1:
+    match get_task_info(pid):
+        case Ok(entry):
+            if entry.state == 3:
+                return SosixTaskProbeV1(known: true, alive: false, exit_code: -1)
+            SosixTaskProbeV1(known: true, alive: true, exit_code: 0)
+        case Err(_):
+            SosixTaskProbeV1(known: true, alive: false, exit_code: -1)
+
+fn _simpleos_stat_size_refusal(path: text, max_bytes: i64) -> i64:
+    val manager = vfs_get_manager()
+    val found = manager.stat(path)
+    if found.is_err():
+        val why = found.unwrap_err().replace(path, "")
+        if why.contains("no such file") or why.contains("not found") or why.contains("ENOENT"):
+            return 0
+        return -61
+    if found.unwrap().size > max_bytes.to_u64():
+        return -27
+    0
+
+fn _simpleos_path_exists(path: text) -> bool:
+    if path == "":
+        return false
+    var size_bytes: i64 = -1
+    match g_vfs_file_size(path):
+        case Some(sz): size_bytes = sz.to_i64()
+        case None: size_bytes = -1
+    if size_bytes > 0:
+        return true
+    if text_has_prefix(path, "/sys/apps/"):
+        return false
+    rt_file_exists(path)
+
+fn _simpleos_prefetch(path: text) -> bool:
+    var cached = app_registry_cached_bytes(path)
+    if cached.len() == 0:
+        val warmed = g_vfs_read_executable_bytes(path)
+        if warmed.len() > 0:
+            app_registry_cache_bytes(path, warmed)
+            cached = warmed
+    cached.len() > 0
+
+fn _simpleos_ipc_create_port() -> i64:
+    syscall(_SIMPLEOS_SYS_IPC_CREATE_PORT, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+fn _simpleos_ipc_recv(port_handle: u64) -> i64:
+    syscall(_SIMPLEOS_SYS_IPC_RECV, port_handle, 0u64, 0u64, 0u64, 0u64)
+
+fn _simpleos_log(msg: text):
+    log_raw_println(msg)
+
+fn _simpleos_quiet_log(_msg: text):
+    ()
+
+pub fn sosix_simpleos_process_launch_install() -> SosixCapabilityRef:
+    """Install the SimpleOS kernel/VFS/userlib backend behind SOSIX."""
+    val cap = SosixCapabilityRef(slot: 1u32, generation: 1u32)
+    sosix_process_launch_register_backend_v1(
+        cap,
+        _simpleos_dispatch_launch,
+        _simpleos_signal,
+        _simpleos_probe,
+        _simpleos_stat_size_refusal,
+        _simpleos_path_exists,
+        _simpleos_prefetch,
+        _simpleos_ipc_create_port,
+        _simpleos_ipc_recv,
+        _simpleos_log
+    )
+    cap
+
+pub fn sosix_simpleos_process_launch_install_quiet() -> SosixCapabilityRef:
+    """Install the SimpleOS backend behind SOSIX with freestanding-safe silent logging."""
+    val cap = SosixCapabilityRef(slot: 1u32, generation: 1u32)
+    sosix_process_launch_register_backend_v1(
+        cap,
+        _simpleos_dispatch_launch,
+        _simpleos_signal,
+        _simpleos_probe,
+        _simpleos_stat_size_refusal,
+        _simpleos_path_exists,
+        _simpleos_prefetch,
+        _simpleos_ipc_create_port,
+        _simpleos_ipc_recv,
+        _simpleos_quiet_log
+    )
+    cap
+
+export sosix_simpleos_process_launch_install
+export sosix_simpleos_process_launch_install_quiet

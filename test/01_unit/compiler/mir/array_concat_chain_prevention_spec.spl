@@ -1,0 +1,86 @@
+"""
+## Purpose and audience
+Purpose: Pin that chained and intermediate `array.concat(...)` calls preserve
+an unsized array result type so subsequent `.concat(...)` calls lower to
+`rt_array_concat` rather than falling through to text concat (returning nil).
+Audience: compiler engineers keeping seed and self-hosted lowering in parity.
+"""
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# Regression: doc/08_tracking/bug/db/seed_jit_second_concat_on_a_list_gives_no_list_2026-12-25.sdn
+# Repro fixture: test/fixtures/repro/vpclean_r3c/concat_of_concat.spl
+# Seed twin: src/compiler_rust/compiler/tests/array_concat_chain.rs
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_and_count_array_concats(src: text, target_name: text) -> text:
+    val filename = "array_concat_chain_" + target_name + ".spl"
+    val parsed = parse_full_frontend(src, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    if hir_lowering.errors.len() > 0:
+        return "HIR_ERROR:" + hir_lowering.errors[0].message
+    if lowering.errors.len() > 0:
+        return "MIR_ERROR:" + lowering.errors[0].message
+    var array_calls = 0
+    var string_calls = 0
+    for function in mir.functions.values():
+        if function.name == target_name or function.name.ends_with("." + target_name):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str("rt_array_concat"), _):
+                                    array_calls = array_calls + 1
+                                case MirOperandKind.Const(MirConstValue.Str("rt_string_concat"), _):
+                                    string_calls = string_calls + 1
+                                case _: ()
+                        case _: ()
+    "array={array_calls},string={string_calls}"
+
+describe "chained array.concat preserves array type":
+    it "lowers chained and untyped-intermediate i64 concats to rt_array_concat":
+        val chain = lower_and_count_array_concats(
+            "fn f(x: [i64]) -> [i64]:\n    x.concat(x).concat(x)\n",
+            "f"
+        )
+        expect(chain).to_equal("array=2,string=0")
+
+        val named = lower_and_count_array_concats(
+            "fn f(x: [i64]) -> [i64]:\n    val p = x.concat(x)\n    p.concat(x)\n",
+            "f"
+        )
+        expect(named).to_equal("array=2,string=0")
+
+        val typed = lower_and_count_array_concats(
+            "fn f(x: [i64]) -> [i64]:\n    val r: [i64] = x.concat(x)\n    r.concat(x)\n",
+            "f"
+        )
+        expect(typed).to_equal("array=2,string=0")
+
+    it "lowers chained text, u8, and f64 list concats to rt_array_concat":
+        val texts = lower_and_count_array_concats(
+            "fn f(t: [text]) -> [text]:\n    t.concat(t).concat(t)\n",
+            "f"
+        )
+        expect(texts).to_equal("array=2,string=0")
+
+        val bytes = lower_and_count_array_concats(
+            "fn f(b: [u8]) -> [u8]:\n    b.concat(b).concat(b)\n",
+            "f"
+        )
+        expect(bytes).to_equal("array=2,string=0")
+
+        val floats = lower_and_count_array_concats(
+            "fn f(a: [f64]) -> [f64]:\n    a.concat(a).concat(a)\n",
+            "f"
+        )
+        expect(floats).to_equal("array=2,string=0")

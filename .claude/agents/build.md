@@ -20,7 +20,7 @@ cache preservation, and bug evidence. This is agent workflow guidance; it does
 not change runner behavior.
 
 **Use when:** Building the project, creating releases, managing packages.
-**Build policy:** Default to `file -> obj` via `simple_build_runner` (`--build-mode=file`). Never run phased/shard builds unless diagnosing a phased-only bug with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. `SIMPLE_PARSE_SHARDING` env is removed. Deploy prebuilt pure-Simple `simple`, `simple_build_runner`, and `simple_test_runner` from GH RC via `sh scripts/release/deploy-gh-rc-local.shs` (`/gh-rc-local-deploy`) before rebuilding from scratch.
+**Build policy:** Default to `file -> obj` everywhere (pure-Simple AND Rust seed) via `simple_build_runner` (`--build-mode=file`, `SIMPLE_FILE_WORKERS=1`). Never run phased/shard HIR/MIR/OBJ builds unless the user explicitly allows it (`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`; non-boolean `SIMPLE_FILE_WORKERS` like `=2` is always rejected). `SIMPLE_PARSE_SHARDING` env is removed. Deploy prebuilt pure-Simple `simple`, `simple_build_runner`, and `simple_test_runner` from GH RC via `sh scripts/release/deploy-gh-rc-local.shs` (`/gh-rc-local-deploy`) before rebuilding from scratch.
 **Skills:** `/release`, `/gh-rc-local-deploy`, `/bootstrap`
 
 ## Quick Build Commands

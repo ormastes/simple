@@ -1,0 +1,86 @@
+# @cover src/compiler/20.hir/hir_lowering/types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# An integer literal entering a declared f32 / f64 slot, both lanes
+
+`int_literal_into_f32_field_wrong_on_both_lanes_2026-12-24`: an integer literal
+that enters a slot declared f32 or f64 is the float literal of that slot's
+type: constructor, field store and `+=`, annotated binding, re-assignment,
+argument (positional and named), parameter and field default, return and tail,
+array literal and element store, dictionary value, optional field, tuple; also
+negative, and beyond 2^24 for f32; and inside `Some(..)`, a tuple, a
+concatenation, an array of optionals and a dictionary value (review 112).
+One fixture runs on both lanes.
+
+`int_into_float_slot_open_forms_2026-12-24`: an integer VALUE (variable,
+field, call result, `-x`, `x + y`) is converted in the same slots, by the same
+function (owner 2026-11-13: int -> float is allowed on every backend), and so
+is a positional constructor argument and a dictionary element store
+(vars.spl).
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val FA_SLOTS = "1111111111111111111111111111"
+val FA_VARS = "1111111111111111111111111111"
+val FA_BRANCHES = "35045 35045 35045 35045 1005 15035 15201 15020 15020 15020"
+val FA_MORE = "15 15 15 1520 15 15 35 15 15 35"
+
+fn fa_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "fa.spl", "fa", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("fa.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "An integer literal in a declared float slot":
+    it "is the float value on the interpreter":
+        val slots = file_read("test/fixtures/compiler/int_literal_float_slot/entries.spl")
+        expect(fa_interpret(slots + "\nfn main() -> text:\n    report()\n")).to_equal(FA_SLOTS)
+        expect(fa_interpret(slots + "\nfn main() -> text:\n    report_more()\n")).to_equal(FA_MORE)
+
+    it "is the float value for an integer variable, field, call or sum on the interpreter":
+        val vars = file_read("test/fixtures/compiler/int_literal_float_slot/vars.spl")
+        expect(fa_interpret(vars + "\nfn main() -> text:\n    report()\n")).to_equal(FA_VARS)
+
+    if host_os() != "linux":
+        skip("is the float value for an integer variable in native code", "the link line uses Linux linker flags")
+    else:
+        it "is the float value for an integer variable, field, call or sum in native code":
+            val vars = file_read("test/fixtures/compiler/int_literal_float_slot/vars.spl")
+            expect(native_program_output(vars + "\nfn main() -> i64:\n    print report()\n    0\n", "int_value_float_slot_entries")).to_equal(FA_VARS + "\n")
+
+    it "is the float value in a branch, a match, a fill, a sum and an if element on the interpreter":
+        val branches = file_read("test/fixtures/compiler/int_literal_float_slot/branches.spl")
+        expect(fa_interpret(branches + "\nfn main() -> text:\n    report()\n")).to_equal(FA_BRANCHES)
+
+    if host_os() != "linux":
+        skip("is the float value in a branch in native code", "the link line uses Linux linker flags")
+    else:
+        it "is the float value in a branch, a match, a fill, a sum and an if element in native code":
+            val branches = file_read("test/fixtures/compiler/int_literal_float_slot/branches.spl")
+            expect(native_program_output(branches + "\nfn main() -> i64:\n    print report()\n    0\n", "int_float_slot_branches")).to_equal(FA_BRANCHES + "\n")
+
+    if host_os() != "linux":
+        skip("is the float value in native code", "the link line uses Linux linker flags")
+    else:
+        it "is the float value in native code":
+            val slots = file_read("test/fixtures/compiler/int_literal_float_slot/entries.spl")
+            expect(native_program_output(slots + "\nfn main() -> i64:\n    print report()\n    print report_more()\n    0\n", "int_literal_float_slot_entries")).to_equal(FA_SLOTS + "\n" + FA_MORE + "\n")

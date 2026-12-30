@@ -1,0 +1,113 @@
+# Purpose and audience: a refresh family has a constant size, every token used before ends it, and nobody else can.
+# @req REQ-SSOD-HARDENING-REFRESH
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded, secure_temp_dir}
+use std.nogc_sync_mut.security.sso.pkce_v1.{create_pkce_pair}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1, _row}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodHttpRequestV1, SsodServerV1, ssod_early_refusals_v1}
+
+val _T: i64 = 1800000000
+val _VERIFIER = "a123456789b123456789c123456789d123456789e1234"
+val _REDIRECT = "http://127.0.0.1:49152/cb"
+
+fn _dir() -> text:
+    secure_temp_dir("/tmp", "ssod-refresh-spec-").unwrap()
+
+fn _seeded(oidc: u8) -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [oidc; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    srv.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: _REDIRECT, allowed_scopes: ["openid"], is_public_client: true))
+    srv.store.register_principal("alice")
+    srv
+
+fn _at(path: text, oidc: u8) -> SsodServerV1:
+    var srv = _seeded(oidc)
+    val db = if file_exists(path): SsodAuthorityDbV1.open(path) else: SsodAuthorityDbV1.create(path)
+    srv.attach_db_v1(db.unwrap()).unwrap()
+    srv.store.register_principal("alice")
+    srv.save_v1().unwrap()
+    srv
+
+fn _field(body: text, name: text) -> text:
+    val parts = body.split("\"" + name + "\":\"")
+    if parts.len() < 2: "" else: parts[1].split("\"")[0]
+
+fn _post(mut srv: SsodServerV1, path: text, body: text, login: text, now: i64) -> (i64, text):
+    val r = srv.handle_request_v1(SsodHttpRequestV1(peer: "192.0.2.1:5000", method: "POST", path: path, body: body, login_principal: login, bearer_token: ""), now)
+    (r.status, r.body)
+
+fn _login(mut srv: SsodServerV1, now: i64) -> text:
+    val challenge = create_pkce_pair(_VERIFIER).unwrap().code_challenge
+    val code = _field(_post(srv, "/oauth2/authorize", "{\"client_id\":\"cli\",\"redirect_uri\":\"" + _REDIRECT + "\",\"state\":\"s\",\"nonce\":\"n\",\"code_challenge\":\"" + challenge + "\",\"code_challenge_method\":\"S256\",\"scope\":\"openid\"}", "alice", now).1, "code")
+    _post(srv, "/oauth2/token", "{\"grant_type\":\"authorization_code\",\"client_id\":\"cli\",\"redirect_uri\":\"" + _REDIRECT + "\",\"code\":\"" + code + "\",\"code_verifier\":\"" + _VERIFIER + "\"}", "", now).1
+
+fn _refresh(mut srv: SsodServerV1, tokens: text, now: i64) -> (i64, text):
+    _post(srv, "/oauth2/token", "{\"grant_type\":\"refresh_token\",\"client_id\":\"cli\",\"family_id\":\"" + _field(tokens, "refresh_family_id") + "\",\"refresh_token\":\"" + _field(tokens, "refresh_token") + "\"}", "", now)
+
+# The answer to a refresh with `token`, and the early refusal, which must be the same or none.
+fn _try(mut srv: SsodServerV1, family: text, token: text) -> text:
+    val body = "{\"grant_type\":\"refresh_token\",\"client_id\":\"cli\",\"family_id\":\"" + family + "\",\"refresh_token\":\"" + token + "\"}"
+    val early = srv.early_refusal_v1(SsodHttpRequestV1(peer: "192.0.2.1:5000", method: "POST", path: "/oauth2/token", body: body, login_principal: "", bearer_token: ""), _T)
+    val given = _post(srv, "/oauth2/token", body, "", _T).1
+    if early >= 0 and ssod_early_refusals_v1()[early].body != given:
+        return "another early answer"
+    (if early >= 0: "early " else: "") + _field(given, "error")
+
+describe "ssod refresh families":
+    it "keeps a constant size, and any used token still ends the family":
+        for reused in [0, 1, 40]:
+            var srv = _seeded(1u8)
+            val first = _login(srv, _T)
+            val family = _field(first, "refresh_family_id")
+            val size = _row(srv.store, "family/" + family).byte_len()
+            var tokens = first
+            var old: [text] = [_field(first, "refresh_token")]
+            for _i in 0..41:
+                val answer = _refresh(srv, tokens, _T)
+                expect(answer.0).to_equal(200)
+                tokens = answer.1
+                expect(old.contains(_field(tokens, "refresh_token"))).to_equal(false)
+                old.push(_field(tokens, "refresh_token"))
+            # One more digit in the count of refreshes.
+            expect(_row(srv.store, "family/" + family).byte_len()).to_equal(size + 1)
+            expect(_try(srv, family, old[reused]).contains("replay")).to_equal(true)
+            expect(srv.store.refresh_families.at(family).revoked).to_equal(true)
+            expect(srv.verify_access_session(_field(tokens, "access_token"), "cli", _T).is_err()).to_equal(true)
+            expect(_try(srv, family, old[41])).to_equal("invalid_grant: refresh family already revoked")
+
+    it "does nothing for who never held a token of the family":
+        var srv = _seeded(1u8)
+        val mine = _login(srv, _T)
+        val other = _login(srv, _T)
+        val family = _field(mine, "refresh_family_id")
+        val token = _field(mine, "refresh_token")
+        val foreign = _field(other, "refresh_token")
+        for guess in ["", ".", "x", "x.y", foreign, "." + token, token.slice(1, token.byte_len()), token.slice(0, 42), token.split(".")[1]]:
+            expect(_try(srv, family, guess)).to_equal("early invalid_grant: invalid refresh token")
+        expect(_try(srv, "rfam-999", token)).to_equal("early invalid_grant: unknown refresh family")
+        expect(_refresh(srv, mine, _T).0).to_equal(200)
+        # A changed random part with the shared part comes from a holder.
+        val changed = _field(other, "refresh_token").split(".")[0] + "." + token.split(".")[1]
+        expect(_try(srv, _field(other, "refresh_family_id"), changed).contains("replay")).to_equal(true)
+
+    it "keeps the shared part out of the state and the other tokens":
+        val dir = _dir()
+        var srv = _at(dir + "/authority.db", 1u8)
+        val first = _login(srv, _T)
+        val second = _refresh(srv, first, _T).1
+        val shared = _field(first, "refresh_token").split(".")[0]
+        expect(shared.byte_len()).to_equal(43)
+        expect(_field(second, "refresh_token").split(".")[0]).to_equal(shared)
+        expect(second.split(shared).len()).to_equal(2)
+        srv.save_v1().unwrap()
+        for name in ["/authority.db", "/authority.db.wal"]:
+            if file_exists(dir + name):
+                expect(file_read_regular_no_follow_bounded(dir + name, 16777216).unwrap().contains(shared)).to_equal(false)
+        # A restart keeps the family and still sees a reuse.
+        var again = _at(dir + "/authority.db", 1u8)
+        expect(_refresh(again, second, _T).0).to_equal(200)
+        expect(_try(again, _field(first, "refresh_family_id"), _field(first, "refresh_token")).contains("replay")).to_equal(true)
+        dir_remove_all(dir)

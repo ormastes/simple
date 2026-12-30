@@ -1,0 +1,65 @@
+# @cover src/compiler/10.frontend/core/parser_decls_use.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `parse_impl_decl()` passes explicit `collect_leaf = false`
+
+Defense-in-depth regression spec ensuring both top-level calls to
+`parse_impl_target_type` inside `parse_impl_decl()` pass explicit `, false`
+rather than relying on the optional default argument, and that non-generic
+`impl Class:` and `impl Trait for Class:` headers yield empty `type_params`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io.{file_read_text}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+
+fn impl_type_params_len(source: text, name: text) -> i64:
+    val module = parse_full_frontend(source, name, name, Logger(level: 0))
+    if module.impls.len() == 0:
+        return -1
+    module.impls[0].type_params.len()
+
+fn extract_parse_impl_decl_body(source: text) -> text:
+    val start_marker = "fn parse_impl_decl() -> i64:"
+    val end_marker = "fn parse_ce_decl() -> i64:"
+    val start_opt = source.index_of(start_marker)
+    val start_idx = start_opt ?? -1
+    if start_idx < 0:
+        return ""
+    val after_start = source.slice(start_idx, source.len())
+    val end_opt = after_start.index_of(end_marker)
+    val end_idx = end_opt ?? -1
+    if end_idx < 0:
+        return ""
+    after_start.slice(0, end_idx)
+
+describe "parse_impl_decl explicit collect_leaf argument":
+    it "produces empty type_params for impl Class:":
+        val source = "class Sock:\n    fd: i64\n\nimpl Sock:\n    fn is_valid(self) -> bool:\n        self.fd >= 0\n"
+        expect(impl_type_params_len(source, "impl_plain_class.spl")).to_equal(0)
+
+    it "produces empty type_params for impl Trait for Class:":
+        val source = "trait Show:\n    fn show(self) -> i64\n\nclass Sock:\n    fd: i64\n\nimpl Show for Sock:\n    fn show(self) -> i64:\n        self.fd\n"
+        expect(impl_type_params_len(source, "impl_trait_for_class.spl")).to_equal(0)
+
+    it "passes explicit false on every parse_impl_target_type call in parse_impl_decl":
+        val src = file_read_text("src/compiler/10.frontend/core/parser_decls_use.spl")
+        val body = extract_parse_impl_decl_body(src)
+        expect(body.len()).to_be_greater_than(0)
+        var call_count = 0
+        var one_arg_count = 0
+        var explicit_false_count = 0
+        for line in body.split("\n"):
+            val needle = "parse_impl_target_type("
+            val idx = (line.index_of(needle)) ?? -1
+            if idx >= 0:
+                call_count = call_count + 1
+                val trimmed = line.trim()
+                if trimmed.contains("parse_impl_target_type(type_params.len() > 0, false)"):
+                    explicit_false_count = explicit_false_count + 1
+                elif trimmed.contains("parse_impl_target_type(type_params.len() > 0)"):
+                    one_arg_count = one_arg_count + 1
+        expect(call_count).to_equal(2)
+        expect(explicit_false_count).to_equal(2)
+        expect(one_arg_count).to_equal(0)

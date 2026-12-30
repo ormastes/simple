@@ -1,0 +1,92 @@
+# Focused hardening tests for Batch 72 Lane S36 CLI entry, native-build,
+# bootstrap, environment-policy, and shard/worker files.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use app.cli.environment_variant_policy_sources_v1.{
+    EnvironmentVariantConfigSourceV1,
+    environment_variant_policy_sources_collect_from_snapshot_v1
+}
+use compiler.common.structural_contracts.environment_variant_policy_v1.{
+    environment_variant_admin_restrictions_empty_v1
+}
+use app.cli.native_build_output_plan.{native_build_whole_source_requested_v1}
+use app.cli.native_file_worker_shm_ledger_v1.{
+    native_file_worker_overlap_receipt_sdn_v1,
+    native_file_worker_resolve_unit_source_path_v1
+}
+
+describe "S36 CLI entry and native/shard hardening":
+    it "removes shell_join and sh -c interpolation from vscode_entry":
+        val src = file_read("src/app/cli/vscode_entry.spl") ?? ""
+        expect(src.contains("fn shell_join")).to_equal(false)
+        expect(src.contains("run_shell(")).to_equal(false)
+        expect(src.contains("cd src/app/vscode_extension && exec ")).to_equal(true)
+        expect(src.contains("$@")).to_equal(true)
+        expect(src.contains("_contains_ctl(")).to_equal(true)
+        expect(src.contains("run_command_direct(\"npm\"")).to_equal(true)
+
+    it "uses direct argv execution in electron_entry":
+        val src = file_read("src/app/cli/electron_entry.spl") ?? ""
+        expect(src.contains("run_shell(")).to_equal(false)
+        expect(src.contains("\"-c\"")).to_equal(false)
+        expect(src.contains("run_command_direct(\"npm\"")).to_equal(true)
+
+    it "replaces shell interpolation and hardcoded /tmp files in bootstrap_check":
+        val src = file_read("src/app/cli/bootstrap_check.spl") ?? ""
+        expect(src.contains("shell(")).to_equal(false)
+        expect(src.contains("/tmp/bootstrap_check_")).to_equal(false)
+        expect(src.contains("/tmp/bootstrap_stage2.smf")).to_equal(false)
+        expect(src.contains("secure_temp_dir(")).to_equal(true)
+        expect(src.contains("process_run_timeout(")).to_equal(true)
+
+    it "uses direct kill argv instead of sh -c in shard_worker_reap_v1":
+        val src = file_read("src/app/cli/shard_worker_reap_v1.spl") ?? ""
+        expect(src.contains(r"kill -KILL{live}")).to_equal(false)
+        expect(src.contains("process_run_timeout(\"kill\", live_args, 5000)")).to_equal(true)
+
+    it "avoids text len unit mix in debug_ui theme flag parsing":
+        val src = file_read("src/app/cli/debug_ui.spl") ?? ""
+        expect(src.contains("arg.slice(8, arg.byte_len())")).to_equal(false)
+        expect(src.contains("arg.substring(8)")).to_equal(true)
+
+    it "fails closed on missing --config value in baremetal_cmd status":
+        val src = file_read("src/app/cli/baremetal_cmd.spl") ?? ""
+        expect(src.contains("rt_print_err(\"--config requires a path argument\")")).to_equal(true)
+
+    it "rejects control characters in handle_init project names":
+        val src = file_read("src/app/cli/cli_helpers.spl") ?? ""
+        expect(src.contains("Project name must not contain control characters")).to_equal(true)
+
+    it "escapes CR/LF/quotes/backslashes in focused native-build receipt SDN":
+        val src = file_read("src/app/cli/bootstrap_focused_native_build.spl") ?? ""
+        expect(src.contains("_focused_escape_sdn_text(")).to_equal(true)
+        expect(src.contains(".replace(\"\\r\", \"\\\\r\")")).to_equal(true)
+        expect(src.contains(".replace(\"\\n\", \"\\\\n\")")).to_equal(true)
+
+    it "escapes CR/LF in file-worker overlap receipt SDN and strips 13-byte __init__ suffix":
+        val sdn = native_file_worker_overlap_receipt_sdn_v1(
+            1, 1, true, "dir/a\nb\"c\\d\re", "dir/m")
+        expect(sdn).to_contain("hir_queue: \"dir/a\\nb\\\"c\\\\d\\re\"")
+        val src = file_read("src/app/cli/native_file_worker_shm_ledger_v1.spl") ?? ""
+        expect(src.contains("rel_bytes - 13")).to_equal(true)
+
+    it "hardens shard_ledger_queue_v1 temp root and bounds serial retries":
+        val src = file_read("src/app/cli/shard_ledger_queue_v1.spl") ?? ""
+        expect(src.contains("_valid_temp_base(")).to_equal(true)
+        expect(src.contains("serial >= 1024")).to_equal(true)
+
+    it "stops native_build_whole_source_requested_v1 at -- separator":
+        expect(native_build_whole_source_requested_v1(["--whole-source"])).to_equal(true)
+        expect(native_build_whole_source_requested_v1(["--", "--whole-source"])).to_equal(false)
+
+    it "stops environment policy CLI collection at -- separator":
+        val absent = EnvironmentVariantConfigSourceV1(present: false, source_identity: "", content: "")
+        val res = environment_variant_policy_sources_collect_from_snapshot_v1(
+            ["--", "--parser-impl=invalid-not-a-flag"], [], absent, absent,
+            environment_variant_admin_restrictions_empty_v1())
+        expect(res.is_ok()).to_equal(true)
+
+    it "stops browser flag parsing at -- separator":
+        val src = file_read("src/app/cli/browser.spl") ?? ""
+        expect(src.contains("var past_sep = false")).to_equal(true)

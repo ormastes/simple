@@ -1,0 +1,47 @@
+# method_call_on_result_returns_garbage_sentinel_2026-09-06: `r.len()` on a
+# Result compiled and printed a sentinel. The pure-Simple lowering must refuse a
+# method that Result does not have, and keep accepting the ones it has.
+#
+# @cover src/compiler/50.mir/mir_lowering_expr.spl
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lowering_errors(call: text) -> text:
+    val src = "fn mk(ok: bool) -> Result<i64, text>:\n    if ok: Ok(42) else: Err(\"nope\")\n\nfn main():\n    val r = mk(true)\n    val seen = r." + call + "\n    print \"done\"\n"
+    errors_of(src)
+
+fn errors_of(src: text) -> text:
+    var hl = HirLowering.with_filename("result_probe.spl")
+    val hir = hl.lower_module(parse_full_frontend(src, "result_probe.spl", "result_probe", Logger(level: 0)))
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir)
+    var out = ""
+    for e in hl.errors: out = out + "HIR " + e.message + ";"
+    for e in ml.errors: out = out + "MIR " + e.message + ";"
+    out
+
+describe "method calls on a Result":
+    it "refuses len, which Result does not have, and names it":
+        expect(lowering_errors("len()")).to_contain("unresolved method call: len")
+
+    it "refuses the array and text builtins, which took the enum handle as storage":
+        for call in ["push(1)", "contains(1)", "extend([1])", "slice(0, 1)", "trim()", "split(\",\")", "to_upper()", "index_of(1)", "starts_with(\"a\")", "join(\",\")", "to_i64()"]:
+            expect(call + " " + lowering_errors(call)).to_contain("Result has no such method")
+
+    it "accepts the members of Result":
+        expect(lowering_errors("is_ok()")).to_equal("")
+        expect(lowering_errors("unwrap_or(7)")).to_equal("")
+        expect(lowering_errors("map(\\x: x)")).to_equal("")
+        expect(lowering_errors("err()")).to_equal("")
+
+    it "accepts array and text methods on the unwrapped payload":
+        val src = "fn mk() -> Result<[text], text>:\n    Ok([\"a\"])\n\nfn use_it() -> Result<i64, text>:\n    var xs = mk()?\n    xs.push(\"b\")\n    var ys = mk().unwrap()\n    ys.push(\"c\")\n    var zs = mk().unwrap_or([])\n    zs.push(\"d\")\n    match mk():\n        case Ok(got):\n            var ws = got\n            ws.push(\"e\")\n            print ws.join(\",\")\n        case Err(e): print e.trim()\n    if val Ok(inner) = mk(): print inner.join(\",\")\n    Ok(xs.len())\n"
+        expect(errors_of(src)).to_equal("")

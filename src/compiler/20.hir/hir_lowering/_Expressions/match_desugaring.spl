@@ -22,6 +22,7 @@ use compiler.hir.hir_lowering._Expressions.runtime_observation.{hir_pattern_runt
 # otherwise omits HirLowering.union_narrow_arms from the final link.
 use compiler.hir.hir_lowering._Expressions.union_narrow_arms.*
 use compiler.hir.exhaustiveness.value_match_coverage.{vm_desugar_verdict, vm_record_desugar_verdict, cn_code, cn_env_name, cn_mode_resolve, cn_scalar_label, cn_arms_have_none}
+use compiler.hir.exhaustiveness.match_literal_kind.{hir_match_literal_kind_error_v1, hir_match_literal_type_label_v1}
 
 # Keep both binary operands concrete after optional condition extraction.
 fn _hir_match_binary_payload(op: HirBinOp, left: HirExpr, right: HirExpr, span: Span) -> HirExpr:
@@ -77,6 +78,7 @@ impl HirLowering:
             case HirPatternKind.Wildcard:
                 []
             case Binding(sym, _):
+                if self.bare_none_binding(sym): return []
                 [self.match_binding_statement(sym, value_expr, span)]
             case Tuple(elements):
                 var stmts: [HirStmt] = []
@@ -267,6 +269,9 @@ impl HirLowering:
         val arm_no = HirMatchArm(pattern: self.hir_wildcard_pattern(span), has_guard: false, guard: no_guard, body: no, span: span)
         HirExpr(kind: HirExprKind.MatchCase(value_expr, [arm_yes, arm_no]), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
 
+    fn enum_slot_binding_pattern(fresh: SymbolId, slot_pat: HirPattern, span: Span) -> HirPattern:
+        HirPattern(kind: HirPatternKind.Binding(fresh, false), has_type_: slot_pat.has_type_, type_: slot_pat.type_, span: span)
+
     me enum_payload_extract(value_expr: HirExpr, etype: HirType, variant: text, payload: HirPatternPayload?, slot: i64, fname: text, span: Span) -> HirExpr:
         """An expression yielding payload slot `slot` (positional) or field
         `fname` (record payload, when `fname != ""`) of `value_expr`, or nil
@@ -274,7 +279,9 @@ impl HirLowering:
         enum_variant_test -- it is the only payload accessor HIR/MIR agree on
         (there is no `Field`/`Index` path into an enum payload)."""
         val fresh = self.symbols.define("__mp_enum_slot", SymbolKind.Variable, nil, span, Visibility.Private, false, nil)
-        val binding_pattern = HirPattern(kind: HirPatternKind.Binding(fresh, false), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+        var slot_symbol: HirSymbol = self.symbols.symbols[fresh.id]
+        slot_symbol.declaration_modifier_v1 = "synthetic_enum_slot"
+        self.symbols.symbols[fresh.id] = slot_symbol
         var pl_out: HirPatternPayload? = None
         if val pl = payload:
             match pl:
@@ -283,7 +290,8 @@ impl HirLowering:
                     var i = 0
                     while i < ps.len():
                         if i == slot:
-                            np = np.push(binding_pattern)
+                            val slot_pat: HirPattern = ps[i]
+                            np = np.push(self.enum_slot_binding_pattern(fresh, slot_pat, span))
                         else:
                             np = np.push(self.hir_wildcard_pattern(span))
                         i = i + 1
@@ -292,7 +300,8 @@ impl HirLowering:
                     var nf: [(text, HirPattern)] = []
                     for f in fs:
                         if f.0 == fname:
-                            nf = nf.push((f.0, binding_pattern))
+                            val slot_pat: HirPattern = f.1
+                            nf = nf.push((f.0, self.enum_slot_binding_pattern(fresh, slot_pat, span)))
                         else:
                             nf = nf.push((f.0, self.hir_wildcard_pattern(span)))
                     pl_out = Some(HirPatternPayload.Struct(nf))
@@ -306,6 +315,36 @@ impl HirLowering:
 
     me array_len_expr(value_expr: HirExpr, span: Span) -> HirExpr:
         HirExpr(kind: HirExprKind.MethodCall(value_expr, "len", [], MethodResolution.Unresolved), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+
+    me bare_none_binding(sym: SymbolId) -> bool:
+        """A bare `None` arm over a scrutinee whose static type is no declared
+        option arrives as a binding of that name; it is still the None test."""
+        self.symbols.symbol_name_scalar_raw(sym.id) == "None"
+
+    fn pattern_is_unowned_bare_none(kind: HirPatternKind) -> bool:
+        """True when a bare `None` arm arrived as an unowned Enum(`Error`,
+        `None`, `None`) rather than a typed `Optional` or user enum variant."""
+        match kind:
+            case HirPatternKind.Enum(etype, variant, payload):
+                if variant != "None":
+                    return false
+                if val _ = payload:
+                    return false
+                match etype.kind:
+                    case HirTypeKind.Error: true
+                    case _: false
+            case _: false
+
+    me bare_none_test_condition(value_expr: HirExpr, span: Span) -> HirExpr:
+        """Test for an unowned bare `None` arm: false on a known plain scalar
+        slot (natively raw, so 3 would read as nil), otherwise an Optional-typed
+        `None` variant test so user enums declaring `None` stay unambiguous."""
+        if value_expr.has_type_ and cn_scalar_label(value_expr.type_) != "":
+            return HirExpr(kind: HirExprKind.BoolLit(false), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+        # Optional, not Error: an unowned `None` is ambiguous in MIR
+        # as soon as a user enum declares a variant of that name.
+        val none_type = HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Error, span: span)), span: span)
+        self.enum_variant_test(value_expr, none_type, "None", None, span)
 
     me pattern_test_condition(value_expr: HirExpr, pat: HirPattern, span: Span) -> HirExpr?:
         """The boolean runtime test for a pattern, or nil ONLY when the
@@ -324,7 +363,9 @@ impl HirLowering:
         match pat.kind:
             case HirPatternKind.Wildcard:
                 None
-            case Binding(_, _):
+            case Binding(sym, _):
+                if self.bare_none_binding(sym):
+                    return Some(self.bare_none_test_condition(value_expr, span))
                 None
             case Literal(lit_expr):
                 Some(self.literal_test_condition(value_expr, lit_expr, span))
@@ -411,6 +452,8 @@ impl HirLowering:
                     ai = ai + 1
                 Some(self.combine_pattern_conditions(conditions, conditions.len(), HirBinOp.And, span))
             case Enum(etype, variant, payload):
+                if self.pattern_is_unowned_bare_none(pat.kind):
+                    return Some(self.bare_none_test_condition(value_expr, span))
                 # ALWAYS refutable: the discriminant must be tested even when
                 # every payload sub-pattern is irrefutable. Returning nil here
                 # (the old catch-all) is the miscompile this bug records.
@@ -469,7 +512,7 @@ impl HirLowering:
         )
         HirBlock(stmts: [], has: true, value: panic_call, span: span)
 
-    me build_if_chain(scrut_var: HirExpr, hir_arms: [HirMatchArm], idx: i64, span: Span) -> HirExpr:
+    me build_if_chain(scrut_var: HirExpr, hir_arms: [HirMatchArm], idx: i64, span: Span, exhaustive: bool = false) -> HirExpr:
         val arm: HirMatchArm = hir_arms[idx]
         val cond = self.pattern_test_condition(scrut_var, arm.pattern, span)
         val prelude = self.destructure_pattern_prelude(scrut_var, arm.pattern, span)
@@ -501,12 +544,14 @@ impl HirLowering:
             self.match_guards_desugared = self.match_guards_desugared + 1
         val is_last = idx == hir_arms.len() - 1
         if is_last:
+            if exhaustive and not arm.has_guard:
+                return HirExpr(kind: HirExprKind.Block(arm_block), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
             if val last_test = test:
                 val panic_else = self.build_match_exhausted_block(span)
                 return HirExpr(kind: HirExprKind.If(last_test, arm_block, Some(panic_else)), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
             return HirExpr(kind: HirExprKind.Block(arm_block), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
         if val c = test:
-            val rest = self.build_if_chain(scrut_var, hir_arms, idx + 1, span)
+            val rest = self.build_if_chain(scrut_var, hir_arms, idx + 1, span, exhaustive)
             val else_block = HirBlock(stmts: [], has: true, value: rest, span: span)
             val else_opt: HirBlock? = else_block
             return HirExpr(kind: HirExprKind.If(c, arm_block, else_opt), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
@@ -540,7 +585,7 @@ impl HirLowering:
         vm_record_desugar_verdict(hir_scrutinee.span, nonexhaustive_verdict)
         val let_stmt = HirStmt(kind: HirStmtKind.Let(fresh, scrutinee_type, hir_scrutinee), span: span)
         val scrut_var = HirExpr(kind: HirExprKind.Var(fresh), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
-        val chain_value = self.build_if_chain(scrut_var, hir_arms, 0, span)
+        val chain_value = self.build_if_chain(scrut_var, hir_arms, 0, span, nonexhaustive_verdict == "")
         HirExprKind.Block(HirBlock(stmts: [let_stmt], has: true, value: chain_value, span: span))
 
     me enum_payload_pats(pat: HirPattern) -> [HirPattern]:
@@ -961,6 +1006,86 @@ impl HirLowering:
         else:
             self.warning(msg, hir_scrutinee.span)
 
+    fn _mlk_hir_named_info(ty: HirType) -> (text, text):
+        match ty.kind:
+            case HirTypeKind.Named(sym, _):
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    val kind_word = match info.kind:
+                        case SymbolKind.Struct: "struct"
+                        case SymbolKind.Class: "class"
+                        case SymbolKind.Enum: "enum"
+                        case _: ""
+                    return (info.name, kind_word)
+                ("", "")
+            case _: ("", "")
+
+    fn _mlk_hir_peel_subject(ty: HirType) -> (HirType, bool):
+        var cur = ty
+        match cur.kind:
+            case HirTypeKind.Ref(inner, _): cur = inner
+            case _: ()
+        match cur.kind:
+            case HirTypeKind.Optional(inner): (inner, true)
+            case HirTypeKind.Named(sym, args) if args.len() == 1:
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if info.name == "Option":
+                        return (args[0], true)
+                (cur, false)
+            case _: (cur, false)
+
+    me _check_match_literal_pattern(pat: HirPattern, subject_ty: HirType, fn_name: text):
+        val (payload_ty, is_opt) = self._mlk_hir_peel_subject(subject_ty)
+        match pat.kind:
+            case HirPatternKind.Or(alts):
+                for alt in alts:
+                    self._check_match_literal_pattern(alt, subject_ty, fn_name)
+            case HirPatternKind.Enum(_, variant, Some(HirPatternPayload.Tuple(parts))) if variant == "Some" and parts.len() == 1 and is_opt:
+                self._check_match_literal_pattern(parts[0], payload_ty, fn_name)
+            case HirPatternKind.Tuple(elems):
+                match payload_ty.kind:
+                    case HirTypeKind.Tuple(elem_types) if elems.len() == elem_types.len():
+                        var ti = 0
+                        while ti < elems.len():
+                            self._check_match_literal_pattern(elems[ti], elem_types[ti], fn_name)
+                            ti = ti + 1
+                    case _: ()
+            case HirPatternKind.Literal(lit_expr):
+                val (named_name, named_kind) = self._mlk_hir_named_info(payload_ty)
+                val base_lbl = hir_match_literal_type_label_v1(payload_ty, named_name)
+                val full_lbl = if is_opt and base_lbl != "": base_lbl + "?" else: base_lbl
+                val err = hir_match_literal_kind_error_v1(lit_expr, payload_ty, full_lbl, named_kind, fn_name)
+                if err != "":
+                    self.error(err, if pat.span.line > 0: pat.span else: lit_expr.span)
+            case HirPatternKind.Range(start_expr, end_expr, _):
+                val (named_name, named_kind) = self._mlk_hir_named_info(payload_ty)
+                val base_lbl = hir_match_literal_type_label_v1(payload_ty, named_name)
+                val full_lbl = if is_opt and base_lbl != "": base_lbl + "?" else: base_lbl
+                val err_s = hir_match_literal_kind_error_v1(start_expr, payload_ty, full_lbl, named_kind, fn_name)
+                if err_s != "":
+                    self.error(err_s, if start_expr.span.line > 0: start_expr.span else: pat.span)
+                val err_e = hir_match_literal_kind_error_v1(end_expr, payload_ty, full_lbl, named_kind, fn_name)
+                if err_e != "":
+                    self.error(err_e, if end_expr.span.line > 0: end_expr.span else: pat.span)
+            case _: ()
+
+    me check_match_literal_kinds(hir_scrutinee: HirExpr, hir_arms: [HirMatchArm]):
+        """E-MATCH-LITERAL-KIND (ruling 2026-12-26): refuse literal arms whose
+        kind disagrees with the subject type (plain or optional), or integer
+        literals out of range for the subject's integer width."""
+        val subject_ty: HirType = match self.declared_match_subject_type(hir_scrutinee):
+            case Some(t): t
+            case None: self.binding_payload_type(hir_scrutinee)
+        match subject_ty.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                return
+            case _: ()
+        var fn_name = ""
+        if val cur_fn_sym = self.current_function:
+            fn_name = self.symbols.symbol_name_scalar_raw(cur_fn_sym.id)
+        for raw_arm in hir_arms:
+            val arm: HirMatchArm = raw_arm
+            self._check_match_literal_pattern(arm.pattern, subject_ty, fn_name)
+
     me build_match_expr(hir_scrutinee: HirExpr, hir_arms: [HirMatchArm], span: Span) -> HirExprKind:
         """Desugar one `match`, then check the guard-count invariant (3a, HIR
         half): every guard the parser produced is still carried by the result
@@ -971,6 +1096,7 @@ impl HirLowering:
         the MIR half (warning -> `recovered`, error -> `error`; `off` skips
         the counting, not just the report)."""
         self.check_case_none_scalar(hir_scrutinee, hir_arms)
+        self.check_match_literal_kinds(hir_scrutinee, hir_arms)
         if self.match_guard_level == "":
             self.match_guard_level = mir_verify_rule_level_from_spec(
                 "E-MIR-MATCH-GUARD", hir_type_env_get("SIMPLE_MIR_VERIFY_LEVELS") ?? "")
@@ -1058,7 +1184,8 @@ impl HirLowering:
             val a: HirMatchArm = raw_a
             match a.pattern.kind:
                 case Enum(_, _, _):
-                    has_enum = true
+                    if not self.pattern_is_unowned_bare_none(a.pattern.kind):
+                        has_enum = true
                 case _:
                     ()
             if not self.pattern_is_mir_native(a.pattern.kind):
@@ -1096,7 +1223,23 @@ impl HirLowering:
             val range_scrut = self.symbols.define("__mp_scrutinee", SymbolKind.Variable, scrutinee_type, span, Visibility.Private, false, nil)
             val range_let = HirStmt(kind: HirStmtKind.Let(range_scrut, scrutinee_type, hir_scrutinee), span: span)
             val range_var = HirExpr(kind: HirExprKind.Var(range_scrut), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
-            val ranged_arms = self.lower_range_payload_arms(range_var, flat_arms, 0, span)
+            # The arms after a range become a match of their own; over a `T?`, `case nil`
+            # with only literals beside it would no longer be an enum match there.
+            val range_over_optional = match self.declared_match_subject_type(hir_scrutinee):
+                case Some(HirType(kind: HirTypeKind.Optional(_), span: _)): true
+                case _: false
+            var none_arms: [HirMatchArm] = []
+            for a in flat_arms:
+                val nil_arm: HirMatchArm = a
+                val takes_nil = match nil_arm.pattern.kind:
+                    case HirPatternKind.Literal(lit): range_over_optional and lit.kind == HirExprKind.NilLit
+                    case _: false
+                if takes_nil:
+                    val none_pattern = HirPattern(kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: nil_arm.pattern.span), "None", None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: nil_arm.pattern.span), span: nil_arm.pattern.span)
+                    none_arms.push(HirMatchArm(pattern: none_pattern, has_guard: nil_arm.has_guard, guard: nil_arm.guard, body: nil_arm.body, span: nil_arm.span))
+                else:
+                    none_arms.push(nil_arm)
+            val ranged_arms = self.lower_range_payload_arms(range_var, none_arms, 0, span)
             val ranged_match = HirExpr(kind: HirExprKind.MatchCase(range_var, ranged_arms), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
             return HirExprKind.Block(HirBlock(stmts: [range_let], has: true, value: ranged_match, span: span))
 

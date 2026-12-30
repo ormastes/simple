@@ -1,0 +1,79 @@
+"""`module.name(..)` and `alias.name(..)` with arguments: a function of the
+module is called, a static method of a type in the module never is.
+
+Prevention for `module_qualified_call_takes_method_by_leaf_name_2026-12-23`.
+The reproducer spec covers `shapes3.only()` without arguments. Here the call
+has an argument, goes through a module alias, or stands inside another
+expression, and the static belongs to a class or an enum.
+@req: REQ-SSPEC-UNIT
+@cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val LIB = "pub class Other:\n    n: i64\n    static fn alone(k: i64) -> i64: k + 50\npub enum Mode:\n    On\n    Off\n    static fn code(k: i64) -> i64: k + 60\npub fn real(k: i64) -> i64: k + 1\n"
+
+# (body of `probe`, HIR and MIR error messages)
+fn lower_probe(imports: text, expression: text) -> (text, text):
+    val source = imports + "\nfn probe() -> i64:\n    " + expression + "\n\nfn main():\n    print probe()\n"
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib8"] = parse_full_frontend(LIB, "lib8.spl", "lib8", log)
+    modules["main"] = parse_full_frontend(source, "main.spl", "main", log)
+    val sources = [SourceFile(path: "lib8.spl", content: LIB, module_name: "lib8"),
+        SourceFile(path: "main.spl", content: source, module_name: "main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var provider_lowering = hirlowering_for_module("lib8", surfaces)
+    val provider_hir = provider_lowering.lower_module(modules["lib8"])
+    var lowering = hirlowering_for_module("main", surfaces)
+    val hir = lowering.lower_module(modules["main"])
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["lib8_hir"] = provider_hir
+    prescan["main_hir"] = hir
+    mir_lowering.prescan_module_struct_names(prescan, "main_hir")
+    val mir = mir_lowering.lower_module(hir, [provider_hir, hir])
+    var errors = ""
+    for error in lowering.errors:
+        errors = errors + error.message + "\n"
+    for error in mir_lowering.errors:
+        errors = errors + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name.ends_with("probe"):
+            return ("{function.blocks}", errors)
+    ("", errors)
+
+describe "module-qualified call with arguments":
+    it "refuses a class static called through the module":
+        for expression in ["lib8.alone(3)", "1 + lib8.alone(3) * 2"]:
+            val (body, errors) = lower_probe("use lib8\n", expression)
+            expect(errors).to_contain("unresolved method call: alone")
+            expect(body.contains("Other.alone")).to_equal(false)
+
+    it "refuses an enum static called through the module":
+        val (body, errors) = lower_probe("use lib8\n", "lib8.code(3)")
+        expect(errors).to_contain("unresolved method call: code")
+        expect(body.contains("Mode.code")).to_equal(false)
+
+    it "refuses a class static called through a module alias":
+        val (body, errors) = lower_probe("use lib8 as l\n", "l.alone(3)")
+        expect(errors).to_contain("unresolved method call: alone")
+        expect(body.contains("Other.alone")).to_equal(false)
+
+    it "calls the module's function through the module and through an alias":
+        for (imports, expression) in [("use lib8\n", "lib8.real(3)"), ("use lib8 as l\n", "l.real(3)"), ("use lib8\n", "1 + lib8.real(3) * 2")]:
+            val (body, errors) = lower_probe(imports, expression)
+            expect(errors).to_equal("")
+            expect(body).to_contain("real")
+            expect(body.contains("Other.alone")).to_equal(false)

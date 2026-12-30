@@ -1,3 +1,28 @@
+## [1.0.2] - 2026-12-29
+Second patch release of the **1.0 line**, superseding immutable tag `v1.0.1` (`edfb855b2ad0`).
+
+### Fixed
+- **Tier-1 Release CI (`PR #21842`, `PR #21863`):** Lowered `linux-aarch64` `selfhost_threads` (`2 -> 1`) and added Linux swap provisioning before `prevc_linux` to resolve Tier-1 OOM kills; landed Windows x86_64 release-build fix.
+- **Pure-Simple core-C browser HTTP jobs (`PR #22001`):** Implemented all 7 `rt_browser_http_job_*` symbols in `src/runtime/runtime_core_host_services.c` (+ `src/runtime/runtime.h`) with POSIX + Win32 parity so `HostedWebContentSession` / `web_render_file_gui.spl` links cleanly on `core-c-bootstrap` without Rust archives.
+- **Carbon-first MCP publication (`PR #22003`):** Updated `.github/workflows/publish.yml` to package `simple_mcp_server` and `simple_lsp_mcp_server` as verified Carbon `.spk` archives, publish them to GHCR via `oras`, attach them to GitHub Releases, and treat npm publish as optional when `NPM_TOKEN` is unset.
+- **Essential bug closures:** Closed `mcp_native_source_form_gaps_2026_10_11` (`PR #21893`), `declared_return_type_not_enforced_2026-08-09` (`PR #21960`, confirmed zero `[E-RETURN-TYPE]`/`[W-RETURN-TYPE]` hits in fresh Stage-2 bootstrap), and Wave 1/Wave 2 compiler/runtime fixes.
+
+## [1.0.1] - 2026-12-28
+First patch release of the **1.0 line**, superseding immutable tag `v1.0.0` (`23f7f3dfa5ac`).
+
+### Fixed
+- **Release CI & Windows runtime (`PR #21780`):** Moved `rt_host_commit_headroom_bytes_v1` from `runtime_native.c` into `runtime_memory_headroom.c` (with `<psapi.h>`, `runtime.h` declaration, and `core-c-bootstrap` single-provider check) so Windows Rust-seed `stage1/simple.exe` no longer stubs and aborts on `native-build`; raised default `SIMPLE_SIZE_BUDGET_SIMPLE` from `80000000` to `200000000` for pure-Simple self-hosted compiler binaries; aligned `.github/workflows/release.yml` `selfhost_threads` and `SIMPLE_BUILD_MEMORY_RESERVE_BYTES` with `phase-ladder-rung.yml` and dropped the unstripped intermediate path from the packaged size-budget check.
+- **npm publish workflow (`PR #21760`):** Removed 3 non-existent registry matrix entries and changed automatic trigger from tag push to published non-prerelease `v*` releases.
+- **Codegen/OOM & RC/SDK qualification:** Includes `PR #21758` and `PR #21772` (MirLowering/codegen OOM fixes) and `PR #21768`, `PR #21770`, and `PR #21776` (Windows/macOS RC and SDK qualification fixes).
+
+## [1.0.0] - 2026-12-28
+First stable release of the **1.0.0 line**.
+
+### Release
+- Product version is `1.0.0`, projected into all 17 declared version surfaces; canonical manifest `release/version.sdn` moves from `rc` to `stable`.
+- Zero open P0/P1 bugs on `release/1.0.0` (18/19 P0 closed, 1 board-run VP; 484 P1 closed, 17 fixed, 36 VP, 2 phase-held blocked).
+- Pure-Simple SHS script disposition registry regenerated (`4232` tracked files, `unclassified=0`).
+
 ## [1.0.0-rc.1] - 2026-09-25
 First release candidate of the **1.0.0 line**.
 

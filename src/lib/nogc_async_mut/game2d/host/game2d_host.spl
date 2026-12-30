@@ -10,7 +10,10 @@ use std.common.engine.rect.{Rect2}
 use std.common.game.ids.{WorldId, SceneAssetId, ObjectId, EntityKind, GameHandle, entity_kind_tag}
 use std.common.game.errors.{GameError}
 use std.common.game.units.{Points}
-use std.common.game.actions.{Action, ActionFrame, Actions, InputContext}
+use std.common.game.actions.{
+    Action, ActionFrame, Actions, InputContext, GameRunMode, TickInput,
+    GAME_HEADLESS_WATCHDOG_MS, game_run_mode_without_limit
+}
 use std.common.game.progress.{
     CallbackTxBox, Player, Pickup, Checkpoint, Goal,
     CommitEventKind, CommittedProgressEvent
@@ -35,7 +38,10 @@ use std.nogc_async_mut.game2d.math.{DrawMode}
 use std.nogc_async_mut.game2d.render.canvas.{Canvas}
 use std.nogc_async_mut.game2d.host.prefabs2d.{Player2D}
 use std.nogc_async_mut.game2d.host.scene2d.{Scene2D}
-use std.nogc_async_mut.game2d.host.live_window_host.{GameLiveWindowConfig, GameLiveWindowHost}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
+use std.nogc_async_mut.game2d.host.live_window_host.{
+    GameLiveWindowConfig, GameLiveWindowHost, GameScriptedWindow
+}
 
 val PLAYER_HALF_W: f64 = 0.35
 val PLAYER_HEIGHT: f64 = 1.0
@@ -74,6 +80,9 @@ fn _kind_order(kind: EntityKind) -> i64:
         case EntityKind.Goal: 2
         case _: 9
 
+fn _watchdog_error(frames: i64, limit: i64) -> GameError:
+    GameError.setup("GAME-RUN-002", "headless run hit its watchdog after {frames} of {limit} frame(s)")
+
 class Game2D:
     world_id: WorldId
     manifest_path: text
@@ -81,6 +90,8 @@ class Game2D:
     manifest: GameManifestV1
     scene: Scene2D
     actions: Actions
+    # Raw window input of the current tick; empty in windowless runs.
+    input: TickInput
     accumulator_sec: f64
     fixed_dt_sec: f64
     tick: i64
@@ -107,11 +118,13 @@ class Game2D:
     goal_handlers: [fn(Player, Goal)]
     post_commit_handlers: [fn(CommittedProgressEvent)]
     setup_error: GameError?
+    quit_requested: bool
+    window_script: GameScriptedWindow?
     last_audio_warning: text
     is_closed: bool
 
     static fn open(manifest_path: text) -> Result<Game2D, GameError>:
-        if not file_exists(manifest_path):
+        if manifest_path.trim() == "" or manifest_path.contains("\0") or not file_exists(manifest_path):
             return Err(GameError.create("GAME-IO-001", manifest_path, "", "game", "missing game manifest '{manifest_path}'"))
         val manifest_src = file_read_text(manifest_path) ?? ""
         val man_res = parse_game_manifest_sdn(manifest_path, manifest_src)
@@ -121,6 +134,8 @@ class Game2D:
             case Ok(manifest):
                 if manifest.dimension != 2:
                     return Err(GameError.create("GAME-DIM-001", manifest_path, "", "game.dimension", "Game2D requires dimension 2, got {manifest.dimension}"))
+                if manifest.startup_scene.contains("\0"):
+                    return Err(GameError.create("GAME-IO-002", manifest.startup_scene, "", "scene", "invalid startup_scene path"))
                 val scene_path = _resolve_scene_path(manifest_path, manifest.startup_scene)
                 if not file_exists(scene_path):
                     return Err(GameError.create("GAME-IO-002", scene_path, "", "scene", "missing startup_scene '{scene_path}'"))
@@ -163,6 +178,7 @@ class Game2D:
                     manifest: manifest,
                     scene: scene,
                     actions: Actions.from_frame(ActionFrame.neutral()),
+                    input: TickInput.neutral(),
                     accumulator_sec: 0.0,
                     fixed_dt_sec: 1.0 / (hz * 1.0),
                     tick: 0,
@@ -189,6 +205,8 @@ class Game2D:
                     goal_handlers: [],
                     post_commit_handlers: [],
                     setup_error: None,
+                    quit_requested: false,
+                    window_script: None,
                     last_audio_warning: "",
                     is_closed: false
                 ))
@@ -493,28 +511,65 @@ class Game2D:
             self.scene.slot_claimed[i] = false
             i = i + 1
 
-    me run_with_profile(profile: text, max_frames: i64) -> Result<i64, GameError>:
-        match self.validate_setup():
-            case Err(e):
-                return Err(e)
-            case Ok(_):
-                pass_do_nothing
-        val limit = if max_frames > 0: max_frames else: 1
+    me request_quit():
+        """Commit a quit: a windowed run ends before its next tick or frame."""
+        self.quit_requested = true
+
+    fn _live_config(profile: text, windowed: bool) -> GameLiveWindowConfig:
+        val raw_w = if self.manifest.window_width > 0: self.manifest.window_width else: 800
+        val raw_h = if self.manifest.window_height > 0: self.manifest.window_height else: 600
+        val live_w = if windowed: raw_w else: 160
+        val live_h = if windowed: raw_h else: 120
+        val pref = if profile == "vulkan": "vulkan" else: "software"
+        GameLiveWindowConfig.create("win-game2d", self.manifest.title, live_w, live_h, pref, windowed)
+
+    me _present_live(mut live: GameLiveWindowHost):
+        val hb = self.render_headless(160, 120)
+        val _ = live.present_game2d_frame(self.manifest.title, hb.fb, 160, 120, self.score, self.tick, "playing")
+
+    me _step_live(mut live: GameLiveWindowHost):
+        val frame = live.next_action_frame()
+        self.input = live.tick_input
+        if not live.shell.consumes_gameplay_input():
+            self.step_action_frame(frame)
+
+    me _run_interactive(profile: text) -> Result<i64, GameError>:
+        val opened = GameLiveWindowHost.open_window(self._live_config(profile, true), self.window_script)
+        if opened.is_err():
+            self.close()
+            return Err(opened.unwrap_err())
+        var live = opened.unwrap()
+        var frames: i64 = 0
+        live.start_clock()
+        while not (self.quit_requested or live.exit_requested()):
+            var due = live.ticks_due(self.fixed_dt_sec)
+            while due > 0 and not self.quit_requested:
+                self._step_live(live)
+                due = due - 1
+            self._present_live(live)
+            frames = frames + 1
+            live.wait_for_tick(self.fixed_dt_sec)
+        val lost = live.window_lost
+        live.close()
+        self.close()
+        if lost:
+            return Err(GameError.setup("GAME-WINDOW-002", "the game window was lost after {frames} frame(s)"))
+        Ok(frames)
+
+    me _run_limited(profile: text, limit: i64, windowed: bool, watchdog_ms: i64) -> Result<i64, GameError>:
+        val max_watchdog_ms: i64 = 9_223_372_036_854
+        val now_us = time_now_micros()
+        val deadline_us = if watchdog_ms > 0 and watchdog_ms <= max_watchdog_ms: now_us + watchdog_ms * 1000 else: 0
         if profile == "vulkan" or profile == "software_window":
-            val has_display = env_get("DISPLAY").trim() != "" or env_get("WAYLAND_DISPLAY").trim() != ""
-            val raw_w = if self.manifest.window_width > 0: self.manifest.window_width else: 800
-            val raw_h = if self.manifest.window_height > 0: self.manifest.window_height else: 600
-            val live_w = if has_display: raw_w else: 160
-            val live_h = if has_display: raw_h else: 120
-            val pref = if profile == "vulkan": "vulkan" else: "software"
-            val cfg = GameLiveWindowConfig.create("win-game2d", self.manifest.title, live_w, live_h, pref, has_display)
-            var live = GameLiveWindowHost.open(cfg)
+            var live = GameLiveWindowHost.open(self._live_config(profile, windowed))
             var lf: i64 = 0
-            while lf < limit and not live.close_requested:
-                if not live.shell.consumes_gameplay_input():
-                    self.step_action_frame(ActionFrame.neutral())
-                val hb = self.render_headless(160, 120)
-                val _ = live.present_game2d_frame(self.manifest.title, hb.fb, 160, 120, self.score, self.tick, "playing")
+            while lf < limit and not live.close_requested and not self.quit_requested:
+                if deadline_us > 0 and time_now_micros() > deadline_us:
+                    live.close()
+                    self.close()
+                    return Err(_watchdog_error(lf, limit))
+                self._step_live(live)
+                self._present_live(live)
                 lf = lf + 1
             live.close()
             self.close()
@@ -536,28 +591,66 @@ class Game2D:
         val _ = shell.bind_viewport("primary", ViewportRect.create(0.0, 40.0, vp_w * 1.0, vp_h * 1.0, 1.0))
         val _ = shell.dispatch_command(GameUiCommand.StartGame(self.manifest.title))
         var f: i64 = 0
-        while f < limit:
+        while f < limit and not self.quit_requested:
+            if deadline_us > 0 and time_now_micros() > deadline_us:
+                self.close()
+                return Err(_watchdog_error(f, limit))
             if not shell.consumes_gameplay_input():
                 self.step_action_frame(ActionFrame.neutral())
             val _ = provider.submit_frame_lease("primary", provider.surface_gen, f + 1, true, self.world_state_hash())
             val _ = shell.sync_hud_snapshot(self.score, "", self.tick * 16, "", self.actions.frame.device)
             f = f + 1
         self.close()
-        Ok(limit)
+        Ok(f)
+
+    me run_with_mode(profile: text, mode: GameRunMode) -> Result<i64, GameError>:
+        """Run and return the number of frames. In Interactive mode "vulkan"
+        asks for the Vulkan renderer and any other profile renders in software;
+        a window that cannot open is an error, never an offscreen run."""
+        match self.validate_setup():
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        match mode:
+            case GameRunMode.Interactive:
+                self._run_interactive(profile)
+            case GameRunMode.Headless(max_frames, watchdog_ms):
+                if max_frames <= 0 or watchdog_ms <= 0:
+                    return Err(GameError.setup("GAME-RUN-001", "a headless run needs a positive frame limit and watchdog"))
+                self._run_limited(profile, max_frames, false, watchdog_ms)
+
+    me run_with_profile(profile: text, max_frames: i64) -> Result<i64, GameError>:
+        """Run max_frames frames, in a window if a display variable is set and
+        offscreen otherwise. Without a positive limit this is run_with_mode."""
+        if max_frames <= 0:
+            return self.run_with_mode(profile, game_run_mode_without_limit(false, profile))
+        match self.validate_setup():
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        val has_display = env_get("DISPLAY").trim() != "" or env_get("WAYLAND_DISPLAY").trim() != ""
+        self._run_limited(profile, max_frames, has_display, 0)
 
     me run() -> Result<(), GameError>:
         val max_raw = env_get("SIMPLE_GAME_MAX_FRAMES").trim()
         val headless = env_get("SIMPLE_GAME_HEADLESS") == "1"
         val profile_env = env_get("SIMPLE_GAME_PROFILE").trim()
-        val parsed_max = if max_raw != "": max_raw.to_int() ?? 0 else: 0
-        val limit = if parsed_max > 0: parsed_max else: 1
+        val limit = if max_raw != "": max_raw.to_int() ?? 0 else: 0
         val profile = if profile_env != "":
             profile_env
         elif headless:
             "headless"
         else:
-            "software"
-        match self.run_with_profile(profile, limit):
+            "vulkan"
+        val outcome = if limit > 0 and headless:
+            self.run_with_mode(profile, GameRunMode.Headless(limit, GAME_HEADLESS_WATCHDOG_MS))
+        elif limit > 0:
+            self.run_with_profile(profile, limit)
+        else:
+            self.run_with_mode(profile, game_run_mode_without_limit(headless, profile))
+        match outcome:
             case Err(e): Err(e)
             case Ok(_): Ok(())
 
@@ -615,7 +708,7 @@ class Game2D:
 
     fn frame_hash_str() -> text:
         val hb = self.render_headless(160, 120)
-        frame_hash(hb.fb)
+        frame_hash(hb.fb).to_text()
 
     me close():
         if not self.is_closed:

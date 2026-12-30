@@ -7,9 +7,36 @@
 # This module does NOT call Vivado directly — it generates the scripts
 # and project files that Vivado (or an open-source flow) will consume.
 
-use std.nogc_sync_mut.io_runtime.{file_write}
+use std.nogc_sync_mut.io_runtime.{file_write, dir_create_all}
 
-extern fn rt_dir_create(path: text, recursive: bool) -> bool
+fn tcl_sanitize_comment(s: text) -> text:
+    s.replace("\r", " ").replace("\n", " ")
+
+fn tcl_sanitize_token(s: text) -> text:
+    var out: [text] = []
+    var i = 0
+    while i < s.byte_len():
+        val ch = s.substring(i, i + 1)
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+            (ch >= "0" and ch <= "9") or ch == "_" or ch == "-" or
+            ch == "." or ch == "/" or ch == ":"
+        if ok:
+            out.push(ch)
+        i = i + 1
+    out.join("")
+
+fn synth_valid_output_dir(output_dir: text) -> bool:
+    if output_dir == "":
+        return false
+    var i = 0
+    while i < output_dir.byte_len():
+        val ch = output_dir.substring(i, i + 1)
+        if ch == "\n" or ch == "\r" or ch == ";" or ch == "$" or ch == "[" or ch == "]" or ch == "{" or ch == "}" or ch == "`":
+            return false
+        if ch.len() == 1 and ch == "\0":
+            return false
+        i = i + 1
+    true
 
 use hardware.fpga_linux.riscv_fpga_linux.{XilinxBoardProfile, RiscvFpgaLane, Xlen}
 use hardware.fpga_linux.xdc_gen.{XdcDocument, generate_xdc_for_board}
@@ -52,55 +79,57 @@ impl SynthesisProject:
 
     fn tcl_create_project() -> text:
         """Generates TCL commands to create the Vivado project."""
-        val bname = self.board.name
-        val bpart = self.board.part
-        val pname = self.project_name
-        val odir = self.output_dir
-        val top = self.top_module
+        val bname = tcl_sanitize_comment(self.board.name)
+        val bpart = tcl_sanitize_token(self.board.part)
+        val pname = tcl_sanitize_token(self.project_name)
+        val odir = tcl_sanitize_token(self.output_dir)
+        val top = tcl_sanitize_token(self.top_module)
         var lines: [text] = []
-        lines = lines.push("# Auto-generated Vivado TCL script")
-        lines = lines.push("# Board: {bname}")
-        lines = lines.push("# Part: {bpart}")
-        lines = lines.push("")
-        lines = lines.push("create_project {pname} {odir}/{pname} -part {bpart}")
-        lines = lines.push("")
+        lines.push("# Auto-generated Vivado TCL script")
+        lines.push("# Board: {bname}")
+        lines.push("# Part: {bpart}")
+        lines.push("")
+        lines.push("create_project {pname} {odir}/{pname} -part {bpart}")
+        lines.push("")
 
         # Add RTL sources
         if self.rtl_sources.len() > 0:
-            lines = lines.push("# RTL sources")
+            lines.push("# RTL sources")
             for src in self.rtl_sources:
-                lines = lines.push("add_files -fileset sources_1 {src}")
-            lines = lines.push("")
+                val safe_src = tcl_sanitize_token(src)
+                lines.push("add_files -fileset sources_1 {safe_src}")
+            lines.push("")
 
         # Add constraint files
         if self.constraint_files.len() > 0:
-            lines = lines.push("# Constraint files")
+            lines.push("# Constraint files")
             for cst in self.constraint_files:
-                lines = lines.push("add_files -fileset constrs_1 {cst}")
-            lines = lines.push("")
+                val safe_cst = tcl_sanitize_token(cst)
+                lines.push("add_files -fileset constrs_1 {safe_cst}")
+            lines.push("")
 
         # Set top module
-        lines = lines.push("set_property top {top} [current_fileset]")
-        lines = lines.push("")
+        lines.push("set_property top {top} [current_fileset]")
+        lines.push("")
         return lines.join("\n")
 
     fn tcl_run_synthesis() -> text:
         """Generates TCL commands to run synthesis + implementation."""
-        val odir = self.output_dir
-        val pname = self.project_name
-        val top = self.top_module
+        val odir = tcl_sanitize_token(self.output_dir)
+        val pname = tcl_sanitize_token(self.project_name)
+        val top = tcl_sanitize_token(self.top_module)
         var lines: [text] = []
-        lines = lines.push("# Synthesis and Implementation")
-        lines = lines.push("launch_runs synth_1")
-        lines = lines.push("wait_on_run synth_1")
-        lines = lines.push("")
-        lines = lines.push("launch_runs impl_1 -to_step write_bitstream")
-        lines = lines.push("wait_on_run impl_1")
-        lines = lines.push("")
-        lines = lines.push("# Export bitstream")
+        lines.push("# Synthesis and Implementation")
+        lines.push("launch_runs synth_1")
+        lines.push("wait_on_run synth_1")
+        lines.push("")
+        lines.push("launch_runs impl_1 -to_step write_bitstream")
+        lines.push("wait_on_run impl_1")
+        lines.push("")
+        lines.push("# Export bitstream")
         val bitstream_path = "{odir}/{pname}.bit"
-        lines = lines.push("file copy -force {odir}/{pname}/{pname}.runs/impl_1/{top}.bit {bitstream_path}")
-        lines = lines.push("")
+        lines.push("file copy -force {odir}/{pname}/{pname}.runs/impl_1/{top}.bit {bitstream_path}")
+        lines.push("")
         return lines.join("\n")
 
     fn tcl_full_flow() -> text:
@@ -207,6 +236,9 @@ pub fn create_synthesis_flow(board_id: text, output_dir: text) -> Result<Synthes
     Creates a complete synthesis project for a board, including
     XDC constraints and project TCL script.
     """
+    if not synth_valid_output_dir(output_dir):
+        return Err("invalid output directory: must be non-empty without control or TCL metacharacters")
+
     val board_result = XilinxBoardProfile.from_id(board_id)
     val board = match board_result:
         Ok(value):
@@ -222,8 +254,10 @@ pub fn create_synthesis_flow(board_id: text, output_dir: text) -> Result<Synthes
         Ok(xdc):
             val cdir = "{output_dir}/constraints"
             val xdc_path = "{cdir}/{board_id}.xdc"
-            rt_dir_create(cdir, true)
-            xdc.write_to(xdc_path)
+            if not dir_create_all(cdir):
+                return Err("failed to create constraints directory: {cdir}")
+            if not xdc.write_to(xdc_path):
+                return Err("failed to write XDC file: {xdc_path}")
             project.add_constraint_file(xdc_path)
         Err(_):
             pass
@@ -232,8 +266,10 @@ pub fn create_synthesis_flow(board_id: text, output_dir: text) -> Result<Synthes
     val soc_config = SocTopConfig.default_for(board, Xlen.Rv32)
     val rtl_dir = "{output_dir}/rtl"
     val top_path = "{rtl_dir}/simple_soc_top.vhd"
-    rt_dir_create(rtl_dir, true)
-    file_write(top_path, soc_config.full_vhdl())
+    if not dir_create_all(rtl_dir):
+        return Err("failed to create RTL directory: {rtl_dir}")
+    if not file_write(top_path, soc_config.full_vhdl()):
+        return Err("failed to write top-level VHDL: {top_path}")
     project.add_rtl_source(top_path)
 
     Ok(project)

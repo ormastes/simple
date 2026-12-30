@@ -1,0 +1,174 @@
+# Purpose and audience: compiler engineers owning MIR optional/u64 lowering.
+# @req REQ-SSPEC-COMPILER
+"""
+## Purpose and audience
+Purpose: Prove MIR preserves unsigned `u64` type identity on `if val` / `while val` /
+`elif val` binders from `[u64]` and `[u64?]` list accessors (`.first()`, `.first().?`,
+`.last()`, `.get(0)`, `.min()`, `.max()`, `.pop()`, `[0]`, staged `val x = a.first().?`)
+and emits unsigned LLVM IR (`rt_raw_u64_to_string`, `icmp ugt`, `lshr`, `udiv`, `uitofp`),
+while preserving signed `i64` lowering for `[i64]`.
+Audience: Compiler MIR maintainers verifying bug
+`native_if_val_u64_list_read_signed_2026-12-24`.
+"""
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+use std.spec
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn lower_user_llvm_ir(label: text, source: text) -> text:
+    val file = "app/{label}.spl"
+    val mod_name = "app.{label}"
+    val ast = parse_full_frontend(source, file, mod_name, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: file, content: source, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(mod_name, surfaces)
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir, [])
+    expect(ml.errors.len()).to_equal(0)
+    val ir = MirToLlvm.create(mod_name, CodegenTarget.X86_64, nil).translate_module(mir)
+    var out: [text] = []
+    var in_user = false
+    for line in ir.split("\n"):
+        if line.starts_with("define ") and not line.starts_with("define private "):
+            in_user = true
+            out = out.push(line)
+        elif in_user and line == "}":
+            in_user = false
+            out = out.push(line)
+        elif in_user:
+            out = out.push(line)
+    out.join("\n")
+
+fn count_lines_containing(haystack: text, needle: text) -> i64:
+    var count = 0
+    for line in haystack.split("\n"):
+        if line.contains(needle):
+            count = count + 1
+    count
+
+describe "if val u64 list read preserves unsigned u64 in MIR and LLVM IR":
+    it "emits rt_raw_u64_to_string and icmp ugt for [u64] a.first() and a.first().? (exact reproducer)":
+        step("exact reproducer fixture: if val k = a.first() and if val k = a.first().?")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn main():\n" +
+            "    val a: [u64] = [18446744073709551615u64, 3u64]\n" +
+            "    if val k = a.first(): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "    if val k = a.first().?: print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("u64_first_repro", source)
+        expect(count_lines_containing(ir, "@rt_raw_u64_to_string")).to_equal(2)
+        expect(count_lines_containing(ir, "@rt_raw_i64_to_string")).to_equal(0)
+        expect(count_lines_containing(ir, "icmp ugt ")).to_equal(2)
+
+    it "emits unsigned print and compare for [u64?] b.first() and b.first().?":
+        step("[u64?] element option unwrapped via if val k = b.first() and b.first().?")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn main():\n" +
+            "    val b: [u64?] = [Some(18446744073709551615u64), None]\n" +
+            "    if val k = b.first(): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "    if val k = b.first().?: print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("u64_opt_first_repro", source)
+        expect(count_lines_containing(ir, "@rt_raw_u64_to_string")).to_equal(2)
+        expect(count_lines_containing(ir, "@rt_raw_i64_to_string")).to_equal(0)
+        expect(count_lines_containing(ir, "icmp ugt ")).to_equal(2)
+
+    it "preserves u64 across last, get, min, max, pop, and while val pop":
+        step("all sibling [u64] list accessors keep unsigned formatting and comparisons")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn check_all(xs: [u64]):\n" +
+            "    var a = xs\n" +
+            "    if val k = a.last(): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "    if val k = a.get(0): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "    if val k = a.min(): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "    if val k = a.max(): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "    while val k = a.pop(): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("u64_sibling_accessors", source)
+        expect(count_lines_containing(ir, "@rt_raw_u64_to_string")).to_equal(5)
+        expect(count_lines_containing(ir, "@rt_raw_i64_to_string")).to_equal(0)
+        expect(count_lines_containing(ir, "icmp ugt ")).to_equal(6)
+
+    it "emits unsigned shift, division, and float conversion for bound u64":
+        step("k >> 1 uses lshr, k / 2u64 uses udiv, k as f64 uses uitofp")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn ops(a: [u64], b: [u64?]):\n" +
+            "    if val k = a.first():\n" +
+            "        val sh = k >> 1\n" +
+            "        val dv = k / 2u64\n" +
+            "        val fl = k as f64\n" +
+            "        print \"" + lb + "sh" + rb + " " + lb + "dv" + rb + " " + lb + "fl" + rb + "\"\n" +
+            "    if val k = b.first().?:\n" +
+            "        val sh = k >> 1\n" +
+            "        val dv = k / 2u64\n" +
+            "        val fl = k as f64\n" +
+            "        print \"" + lb + "sh" + rb + " " + lb + "dv" + rb + " " + lb + "fl" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("u64_unsigned_ops", source)
+        expect(count_lines_containing(ir, " lshr ")).to_equal(2)
+        expect(count_lines_containing(ir, " ashr ")).to_equal(0)
+        expect(count_lines_containing(ir, " udiv ")).to_equal(2)
+        expect(count_lines_containing(ir, " sdiv ")).to_equal(0)
+        expect(count_lines_containing(ir, " uitofp ")).to_equal(2)
+        expect(count_lines_containing(ir, " sitofp ")).to_equal(0)
+
+    it "preserves u64 across staged .? bindings, elif val chains, struct fields, and match Some(k)":
+        step("indirect producers and control-flow forms retain unsigned u64")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "struct Box:\n" +
+            "    nums: [u64]\n\n" +
+            "fn check_forms(box: Box, opt_nums: [u64?]):\n" +
+            "    val staged = opt_nums.first().?\n" +
+            "    if val k = staged: print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "    if val k = box.nums.first(): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "    elif val k = opt_nums.first(): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "    match box.nums.first():\n" +
+            "        case Some(k): print \"" + lb + "k" + rb + " " + lb + "k > 5u64" + rb + "\"\n" +
+            "        case None: ()\n"
+        )
+        val ir = lower_user_llvm_ir("u64_indirect_forms", source)
+        expect(count_lines_containing(ir, "@rt_raw_u64_to_string")).to_equal(4)
+        expect(count_lines_containing(ir, "@rt_raw_i64_to_string")).to_equal(0)
+        expect(count_lines_containing(ir, "icmp ugt ")).to_equal(4)
+
+    it "keeps signed i64 lowering for [i64] lists (non-vacuity)":
+        step("non-vacuity: [i64] a.first() still emits rt_raw_i64_to_string and icmp sgt")
+        val lb = "{"
+        val rb = "}"
+        val source = (
+            "fn signed_control(a: [i64]):\n" +
+            "    if val k = a.first(): print \"" + lb + "k" + rb + " " + lb + "k > 5" + rb + "\"\n"
+        )
+        val ir = lower_user_llvm_ir("i64_signed_control", source)
+        expect(count_lines_containing(ir, "@rt_raw_i64_to_string")).to_equal(1)
+        expect(count_lines_containing(ir, "@rt_raw_u64_to_string")).to_equal(0)
+        expect(count_lines_containing(ir, "icmp ugt ")).to_equal(0)

@@ -5,6 +5,7 @@
 
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{SymbolTable}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.frontend.core.lexer.*
 use compiler.traits.trait_def.{SolverTraitDef, SolverTraitBound, AssocTypeDef, MethodSignature}
 use compiler.traits.trait_impl.{ImplBlock}
@@ -159,6 +160,64 @@ pub fn trait_solver_publish_trait_candidate_v1(subject: text,
         return
     reverse_reference_register_trait_candidate_v1(subject, consumer, evidence)
 
+# One answered `type_: trait`, held under the trait's symbol id. A type has no
+# key of its own that native code compares by value, so it is compared here.
+struct TraitProofV1:
+    type_: HirType
+    holds: bool
+
+fn trait_type_list_effects_equal_v1(a: [HirType], b: [HirType]) -> bool:
+    for i in 0..a.len():
+        if not trait_type_effects_equal_v1(a[i], b[i]): return false
+    true
+
+# For two types that `hir_types_equal` calls equal: it leaves out the effects of
+# function types, which decide an obligation (`trait_impl_bindings_v1`).
+fn trait_type_effects_equal_v1(a: HirType, b: HirType) -> bool:
+    match (a.kind, b.kind):
+        case (Function(params_a, ret_a, effects_a), Function(params_b, ret_b, effects_b)):
+            if effects_a.len() != effects_b.len(): return false
+            for i in 0..effects_a.len():
+                match (effects_a[i].kind, effects_b[i].kind):
+                    case (Throws(thrown_a), Throws(thrown_b)):
+                        if not trait_types_equal_v1(thrown_a, thrown_b): return false
+                    case (Custom(name_a), Custom(name_b)):
+                        if name_a != name_b: return false
+                    case (Pure, Pure): pass
+                    case (IO, IO): pass
+                    case (Async, Async): pass
+                    case (Mutates, Mutates): pass
+                    case (Allocates, Allocates): pass
+                    case _: return false
+            trait_type_list_effects_equal_v1(params_a, params_b) and trait_type_effects_equal_v1(ret_a, ret_b)
+        case (Named(_, x), Named(_, y)): trait_type_list_effects_equal_v1(x, y)
+        case (TypeParam(_, x), TypeParam(_, y)): trait_type_list_effects_equal_v1(x, y)
+        case (Tuple(x), Tuple(y)): trait_type_list_effects_equal_v1(x, y)
+        case (Union(x), Union(y)): trait_type_list_effects_equal_v1(x, y)
+        case (Array(x, _), Array(y, _)): trait_type_effects_equal_v1(x, y)
+        case (Slice(x), Slice(y)): trait_type_effects_equal_v1(x, y)
+        case (Optional(x), Optional(y)): trait_type_effects_equal_v1(x, y)
+        case (Ref(x, _), Ref(y, _)): trait_type_effects_equal_v1(x, y)
+        case (Ptr(x, _), Ptr(y, _)): trait_type_effects_equal_v1(x, y)
+        case (Isolated(x), Isolated(y)): trait_type_effects_equal_v1(x, y)
+        case (Unique(x), Unique(y)): trait_type_effects_equal_v1(x, y)
+        case (Shared(x), Shared(y)): trait_type_effects_equal_v1(x, y)
+        case (Weak(x), Weak(y)): trait_type_effects_equal_v1(x, y)
+        case (Projection(x, _), Projection(y, _)): trait_type_effects_equal_v1(x, y)
+        case (Tensor(x, _, _), Tensor(y, _, _)): trait_type_effects_equal_v1(x, y)
+        case (Dict(x, v), Dict(y, w)): trait_type_effects_equal_v1(x, y) and trait_type_effects_equal_v1(v, w)
+        case (Result(x, v), Result(y, w)): trait_type_effects_equal_v1(x, y) and trait_type_effects_equal_v1(v, w)
+        case _: true
+
+fn trait_types_equal_v1(a: HirType, b: HirType) -> bool:
+    hir_types_equal(a, b) and trait_type_effects_equal_v1(a, b)
+
+fn trait_type_position_v1(types: [HirType], wanted: HirType) -> i64:
+    for i in 0..types.len():
+        if trait_types_equal_v1(types[i], wanted):
+            return i
+    -1
+
 class TraitSolver:
     """Solves trait obligations by searching impl blocks.
 
@@ -183,10 +242,10 @@ class TraitSolver:
     impls_by_type: Dict<SymbolId, [ImplBlock]>
 
     # Cache of solved obligations: (type, trait) -> success
-    cache: Dict<(HirType, HirSymbol), bool>
+    cache: Dict<i64, [TraitProofV1]>
 
     # Only pending proofs, never optimistic successes; reset after each call.
-    active: Dict<(HirType, HirSymbol), bool> = {}
+    active: Dict<i64, [HirType]> = {}
     active_count: i64 = 0
 
     # Current obligations to solve
@@ -341,29 +400,35 @@ impl TraitSolver:
 
     me solve_obligation(obligation: Obligation) -> Result<(), TraitError>:
         """Prove the full conditional closure before reporting success."""
-        val key = (obligation.type_, obligation.trait_)
-        if self.active.has(key) and self.active[key]:
+        val trait_id = obligation.trait_.id.id
+        val open: [HirType] = self.active[trait_id] ?? []
+        if trait_type_position_v1(open, obligation.type_) >= 0:
             return Err(TraitError.CyclicBound(obligation.trait_, obligation.span))
-        self.active[key] = true
+        self.active[trait_id] = open + [obligation.type_]
         self.active_count = self.active_count + 1
         val result = self.solve_obligation_inner_v1(obligation)
-        self.active[key] = false
+        self.active[trait_id] = open
         self.active_count = self.active_count - 1
         if self.active_count == 0: self.active = {}
         result
+
+    me remember_v1(obligation: Obligation, holds: bool):
+        """Keep the answer. An obligation with associated types is not kept."""
+        if obligation.has_assoc_constraints(): return
+        val trait_id = obligation.trait_.id.id
+        val known: [TraitProofV1] = self.cache[trait_id] ?? []
+        self.cache[trait_id] = known + [TraitProofV1(type_: obligation.type_, holds: holds)]
 
     me solve_obligation_inner_v1(obligation: Obligation) -> Result<(), TraitError>:
         val ty = obligation.type_
         val trait_ = obligation.trait_
 
         # Check cache (only for obligations without assoc constraints)
-        val cache_key = (ty, trait_)
         if not obligation.has_assoc_constraints():
-            if self.cache[cache_key].?:
-                if self.cache[cache_key]:
-                    return Ok(())
-                else:
-                    return Err(TraitError.Unsatisfied(obligation))
+            val known: [TraitProofV1] = self.cache[trait_.id.id] ?? []
+            for proof in known:
+                if trait_types_equal_v1(proof.type_, ty):
+                    return if proof.holds: Ok(()) else: Err(TraitError.Unsatisfied(obligation))
 
         # Retain every matching declaration for a useful ambiguity diagnostic.
         # Do not choose by registration order or cache ambiguity as a boolean:
@@ -387,7 +452,7 @@ impl TraitSolver:
                             match e:
                                 case TraitError.Ambiguous(_, _, _) | TraitError.CyclicBound(_, _): return Err(e)
                                 case _:
-                                    if not obligation.has_assoc_constraints(): self.cache[cache_key] = false
+                                    self.remember_v1(obligation, false)
                             return Err(e)
                         case _: pass
 
@@ -397,7 +462,7 @@ impl TraitSolver:
                         match e:
                             case TraitError.Ambiguous(_, _, _) | TraitError.CyclicBound(_, _): return Err(e)
                             case _:
-                                if not obligation.has_assoc_constraints(): self.cache[cache_key] = false
+                                self.remember_v1(obligation, false)
                         return Err(e)
                     case _: pass
 
@@ -408,12 +473,12 @@ impl TraitSolver:
                         case _: pass
 
                 # Success - cache it
-                if not obligation.has_assoc_constraints(): self.cache[cache_key] = true
+                self.remember_v1(obligation, true)
                 Ok(())
 
             case None:
                 # No impl found - cache failure
-                if not obligation.has_assoc_constraints(): self.cache[cache_key] = false
+                self.remember_v1(obligation, false)
                 Err(TraitError.Unsatisfied(obligation))
 
     fn find_impl(ty: HirType, trait_: HirSymbol) -> ImplBlock?:

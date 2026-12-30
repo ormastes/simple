@@ -1,0 +1,84 @@
+# @cover src/app/test/x25519mlkem768_candidate_batch_measurement.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: x25519mlkem768_candidate_batch_measurement has no direct optional-accessor pushes
+
+Prevention for `src_test_measurement_pushes_option_into_untyped_list_2026-12-24`:
+Ensures `src/app/test/x25519mlkem768_candidate_batch_measurement.spl` contains no
+direct `.push(<expr>.get/first/last/pop(...))` optional pushes into untyped lists
+and verifies `_copy_list` edge cases (empty list, single zero, 32-byte key buffer,
+and wipe isolation) through pure-Simple HIR lowering + HIR interpreter.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn extract_copy_list_fn(source: text) -> text:
+    val start = source.index_of("fn _copy_list(")
+    val stop = source.index_of("fn _copy_bytes(")
+    if start < 0 or stop <= start:
+        return ""
+    source.substring(start, stop)
+
+fn run_hir_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "copy_list_prev.spl", "copy_list_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("copy_list_prev.spl")
+    val hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "x25519mlkem768 measurement untyped-list optional push prevention":
+    it "forbids direct optional-accessor pushes anywhere in the measurement module":
+        step("Scan every .push(...) call in x25519mlkem768_candidate_batch_measurement.spl")
+        val source = file_read("src/app/test/x25519mlkem768_candidate_batch_measurement.spl")
+        var bad_lines: [text] = []
+        for raw_line in source.lines():
+            val line = raw_line.trim()
+            if line.contains(".push(") and (line.contains(".get(") or line.contains(".first(") or line.contains(".last(") or line.contains(".pop(")):
+                bad_lines.push(line)
+        expect(bad_lines.len()).to_equal(0)
+
+    it "copies empty, singleton zero, and 32-byte key lists with full wipe isolation":
+        step("Run _copy_list edge cases through pure-Simple HIR lowering + HIR interpreter")
+        val source = file_read("src/app/test/x25519mlkem768_candidate_batch_measurement.spl")
+        val helper = extract_copy_list_fn(source)
+        val driver = helper + r"""
+fn main() -> text:
+    val empty_in: list = []
+    val empty_out = _copy_list(empty_in)
+    val zero_in: list = [0]
+    val zero_out = _copy_list(zero_in)
+    var key32: list = []
+    var i = 0
+    while i < 32:
+        key32.push((i * 8 + 7) % 256)
+        i = i + 1
+    var key_copy = _copy_list(key32)
+    var k = 0
+    while k < key_copy.len():
+        key_copy[k] = 0
+        k = k + 1
+    var copy_sum = 0
+    var orig_sum = 0
+    var j = 0
+    while j < 32:
+        copy_sum = copy_sum + key_copy[j]
+        orig_sum = orig_sum + key32[j]
+        j = j + 1
+    "{empty_out.len()},{zero_out.len()},{zero_out[0]},{key_copy.len()},{copy_sum},{orig_sum}"
+"""
+        expect(run_hir_interp(driver)).to_equal("0,1,0,32,0,4192")

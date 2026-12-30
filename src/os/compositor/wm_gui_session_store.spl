@@ -1,0 +1,418 @@
+"""Pure OS-agnostic GUI widget-session registry, client-rect projector, and input router.
+
+Shared identically by HostCompositor, HostGuiEventRouter, SimpleOS/Unified
+Compositor, and DesktopShell. Owns the parallel handle/window -> (UITree,
+focused_widget_id) store, exclusive pointer-capture window id, widget clipboard
+mirror, client-area coordinate translation, and UISession event dispatch with
+zero kernel/driver/toolkit imports and zero bare primitives in public APIs.
+"""
+
+use common.ui.widget.{UIEvent, UITree}
+use common.ui.window_scene.{shared_wm_content_insets}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.wm_display_transition.{WmPxCoord, WmPxExtent}
+
+pub val WM_GUI_MOD_NONE: i32 = 0
+pub val WM_GUI_MOD_CTRL: i32 = 1
+pub val WM_GUI_MOD_SHIFT: i32 = 2
+pub val WM_GUI_MOD_ALT: i32 = 4
+pub val WM_GUI_MOD_SUPER: i32 = 8
+
+pub enum WmGuiHitStatus:
+    Inside
+    Outside
+
+pub enum WmGuiCaptureMode:
+    Captured
+    Uncaptured
+
+pub enum WmGuiDispatchStatus:
+    Handled
+    Ignored
+
+pub enum WmGuiReleaseStatus:
+    Released
+    Ignored
+
+pub struct WmGuiSessionKey:
+    value: i64
+
+pub struct WmGuiWindowId:
+    value: i64
+
+pub struct WmGuiSlotIndex:
+    value: i32
+
+pub struct WmGuiSessionCount:
+    value: i64
+
+pub struct WmGuiScrollDeltaMilli:
+    value: i64
+
+pub struct WmGuiWheelDelta:
+    value: i32
+
+pub struct WmGuiKeyModifierMask:
+    value: i32
+
+pub struct WmGuiClientRect:
+    x: WmPxCoord
+    y: WmPxCoord
+    width: WmPxExtent
+    height: WmPxExtent
+
+pub struct WmGuiClientPoint:
+    rect: WmGuiClientRect
+    local_x: WmPxCoord
+    local_y: WmPxCoord
+    hit: WmGuiHitStatus
+
+pub struct WmGuiPointerRoute:
+    target_window_id: WmGuiWindowId
+    capture_mode: WmGuiCaptureMode
+
+pub fn wm_gui_client_rect(
+    win_x: WmPxCoord,
+    win_y: WmPxCoord,
+    win_w: WmPxExtent,
+    win_h: WmPxExtent,
+    titlebar_height: WmPxExtent,
+    extra_top: WmPxExtent
+) -> WmGuiClientRect:
+    val insets = shared_wm_content_insets(titlebar_height.value)
+    WmGuiClientRect(
+        x: WmPxCoord(value: win_x.value + insets.left),
+        y: WmPxCoord(value: win_y.value + insets.top + extra_top.value),
+        width: WmPxExtent(value: win_w.value - insets.left - insets.right),
+        height: WmPxExtent(value: win_h.value - insets.top - insets.bottom - extra_top.value)
+    )
+
+pub fn wm_gui_project_pointer(
+    win_x: WmPxCoord,
+    win_y: WmPxCoord,
+    win_w: WmPxExtent,
+    win_h: WmPxExtent,
+    titlebar_height: WmPxExtent,
+    extra_top: WmPxExtent,
+    desktop_x: WmPxCoord,
+    desktop_y: WmPxCoord
+) -> WmGuiClientPoint:
+    val rect = wm_gui_client_rect(win_x, win_y, win_w, win_h, titlebar_height, extra_top)
+    val lx = desktop_x.value - rect.x.value
+    val ly = desktop_y.value - rect.y.value
+    val inside = (
+        lx >= 0 and ly >= 0 and
+        lx < rect.width.value and ly < rect.height.value
+    )
+    WmGuiClientPoint(
+        rect: rect,
+        local_x: WmPxCoord(value: lx),
+        local_y: WmPxCoord(value: ly),
+        hit: if inside: WmGuiHitStatus.Inside else: WmGuiHitStatus.Outside
+    )
+
+pub fn wm_gui_dispatch_session_scroll_milli(
+    mut session: UISession,
+    local_x: WmPxCoord,
+    local_y: WmPxCoord,
+    delta_x_milli: WmGuiScrollDeltaMilli,
+    delta_y_milli: WmGuiScrollDeltaMilli
+):
+    session.dispatch(UIEvent.ScrollEvent(
+        local_x.value.to_f64(),
+        local_y.value.to_f64(),
+        (0 - delta_x_milli.value).to_f64() / 100.0,
+        (0 - delta_y_milli.value).to_f64() / 100.0
+    ))
+
+pub fn wm_gui_dispatch_session_key(
+    mut session: UISession,
+    key: text,
+    mods: WmGuiKeyModifierMask
+) -> WmGuiDispatchStatus:
+    if key == "":
+        return WmGuiDispatchStatus.Ignored
+    val mask = mods.value
+    val ctrl = (mask & WM_GUI_MOD_CTRL) != 0
+    val shift = (mask & WM_GUI_MOD_SHIFT) != 0
+    val alt = (mask & WM_GUI_MOD_ALT) != 0
+    val super_key = (mask & WM_GUI_MOD_SUPER) != 0
+    if key == "tab":
+        session.dispatch(if shift: UIEvent.FocusPrev else: UIEvent.FocusNext)
+    else:
+        session.dispatch_key_with_modifiers(key, ctrl, shift, alt, super_key)
+    WmGuiDispatchStatus.Handled
+
+pub fn wm_gui_dispatch_session_text(
+    mut session: UISession,
+    committed_text: text
+) -> WmGuiDispatchStatus:
+    if committed_text == "":
+        return WmGuiDispatchStatus.Ignored
+    session.dispatch(UIEvent.CompositionCommit(committed_text))
+    WmGuiDispatchStatus.Handled
+
+pub class WmGuiSessionStore:
+    keys: [i64]
+    trees: [UITree]
+    focused_ids: [text]
+    pointer_capture_window_id: WmGuiWindowId
+    clipboard_text: text
+
+    pub static fn empty() -> WmGuiSessionStore:
+        WmGuiSessionStore(
+            keys: [],
+            trees: [],
+            focused_ids: [],
+            pointer_capture_window_id: WmGuiWindowId(value: 0),
+            clipboard_text: ""
+        )
+
+    pub fn count() -> WmGuiSessionCount:
+        WmGuiSessionCount(value: self.keys.len())
+
+    pub fn index_of(key: WmGuiSessionKey) -> WmGuiSlotIndex:
+        var i: i32 = 0
+        while i < self.keys.len():
+            if self.keys[i] == key.value:
+                return WmGuiSlotIndex(value: i)
+            i = i + 1
+        WmGuiSlotIndex(value: -1)
+
+    pub fn tree_for(key: WmGuiSessionKey) -> UITree?:
+        val idx = self.index_of(key).value
+        if idx < 0 or idx >= self.trees.len():
+            return None
+        Some(self.trees[idx])
+
+    pub fn focused_id_for(key: WmGuiSessionKey) -> text:
+        val idx = self.index_of(key).value
+        if idx < 0 or idx >= self.focused_ids.len():
+            return ""
+        self.focused_ids[idx]
+
+    pub fn build_session_at(slot: WmGuiSlotIndex) -> UISession:
+        if (slot.value < 0 or slot.value >= self.trees.len() or
+            slot.value >= self.focused_ids.len()):
+            return UISession.new(UITree(root_id: "", tokens: {}))
+        var session = UISession.new(self.trees[slot.value])
+        val focused_id = self.focused_ids[slot.value]
+        if focused_id != "":
+            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
+        session
+
+    pub fn build_resized_session_at(
+        slot: WmGuiSlotIndex,
+        width: WmPxExtent,
+        height: WmPxExtent
+    ) -> UISession:
+        var session = self.build_session_at(slot)
+        session.dispatch(UIEvent.Resize(width.value, height.value))
+        session
+
+    pub me upsert_tree(key: WmGuiSessionKey, tree: UITree) -> WmGuiSlotIndex:
+        if key.value <= 0:
+            return WmGuiSlotIndex(value: -1)
+        val idx = self.index_of(key).value
+        if idx >= 0:
+            self.trees[idx] = tree
+            self.focused_ids[idx] = ""
+            return WmGuiSlotIndex(value: idx)
+        val new_idx = self.keys.len().to_i32()
+        self.keys.push(key.value)
+        self.trees.push(tree)
+        self.focused_ids.push("")
+        WmGuiSlotIndex(value: new_idx)
+
+    pub me release(key: WmGuiSessionKey) -> WmGuiReleaseStatus:
+        if key.value <= 0:
+            return WmGuiReleaseStatus.Ignored
+        if (self.keys.len() != self.trees.len() or
+            self.keys.len() != self.focused_ids.len()):
+            return WmGuiReleaseStatus.Ignored
+        var i: i32 = 0
+        var found: i32 = -1
+        while i < self.keys.len():
+            if self.keys[i] == key.value:
+                if found >= 0:
+                    return WmGuiReleaseStatus.Ignored
+                found = i
+            i = i + 1
+        if found < 0:
+            return WmGuiReleaseStatus.Ignored
+        self.keys.remove(found)
+        self.trees.remove(found)
+        self.focused_ids.remove(found)
+        WmGuiReleaseStatus.Released
+
+    pub me clear_capture_for_window(window_id: WmGuiWindowId):
+        if self.pointer_capture_window_id.value == window_id.value:
+            self.pointer_capture_window_id = WmGuiWindowId(value: 0)
+
+    pub me clear_capture_on_up(kind: text):
+        if kind == "up":
+            self.pointer_capture_window_id = WmGuiWindowId(value: 0)
+
+    pub fn resolve_pointer_route(
+        requested_window_id: WmGuiWindowId,
+        kind: text
+    ) -> WmGuiPointerRoute:
+        val captured = self.pointer_capture_window_id.value > 0 and kind != "down"
+        val target = if captured: self.pointer_capture_window_id else: requested_window_id
+        WmGuiPointerRoute(
+            target_window_id: target,
+            capture_mode: if captured: WmGuiCaptureMode.Captured else: WmGuiCaptureMode.Uncaptured
+        )
+
+    pub me dispatch_pointer_at(
+        key: WmGuiSessionKey,
+        route_window_id: WmGuiWindowId,
+        point: WmGuiClientPoint,
+        capture_mode: WmGuiCaptureMode,
+        button: text,
+        kind: text
+    ) -> WmGuiDispatchStatus:
+        val inside = match point.hit:
+            WmGuiHitStatus.Inside: true
+            WmGuiHitStatus.Outside: false
+        val captured = match capture_mode:
+            WmGuiCaptureMode.Captured: true
+            WmGuiCaptureMode.Uncaptured: false
+        if not inside and not captured:
+            self.clear_capture_on_up(kind)
+            return WmGuiDispatchStatus.Ignored
+        val idx = self.index_of(key).value
+        if idx < 0:
+            self.clear_capture_on_up(kind)
+            return WmGuiDispatchStatus.Ignored
+        var session = self.build_resized_session_at(
+            WmGuiSlotIndex(value: idx),
+            point.rect.width,
+            point.rect.height
+        )
+        session.dispatch(UIEvent.MouseEvent(
+            point.local_x.value.to_f64(),
+            point.local_y.value.to_f64(),
+            button,
+            kind
+        ))
+        self.trees[idx] = session.current_tree()
+        self.focused_ids[idx] = session.focused_widget()
+        if kind == "down":
+            self.pointer_capture_window_id = route_window_id
+        elif kind == "up":
+            self.pointer_capture_window_id = WmGuiWindowId(value: 0)
+        WmGuiDispatchStatus.Handled
+
+    pub me dispatch_scroll_milli_at(
+        key: WmGuiSessionKey,
+        point: WmGuiClientPoint,
+        delta_x_milli: WmGuiScrollDeltaMilli,
+        delta_y_milli: WmGuiScrollDeltaMilli
+    ) -> WmGuiDispatchStatus:
+        val inside = match point.hit:
+            WmGuiHitStatus.Inside: true
+            WmGuiHitStatus.Outside: false
+        if not inside:
+            return WmGuiDispatchStatus.Ignored
+        val idx = self.index_of(key).value
+        if idx < 0:
+            return WmGuiDispatchStatus.Ignored
+        var session = self.build_resized_session_at(
+            WmGuiSlotIndex(value: idx),
+            point.rect.width,
+            point.rect.height
+        )
+        wm_gui_dispatch_session_scroll_milli(
+            session, point.local_x, point.local_y, delta_x_milli, delta_y_milli
+        )
+        self.trees[idx] = session.current_tree()
+        self.focused_ids[idx] = session.focused_widget()
+        WmGuiDispatchStatus.Handled
+
+    pub me dispatch_scroll_steps_at(
+        key: WmGuiSessionKey,
+        point: WmGuiClientPoint,
+        wheel_delta: WmGuiWheelDelta,
+        step_px: WmPxExtent
+    ) -> WmGuiDispatchStatus:
+        if wheel_delta.value == 0:
+            return WmGuiDispatchStatus.Ignored
+        val inside = match point.hit:
+            WmGuiHitStatus.Inside: true
+            WmGuiHitStatus.Outside: false
+        if not inside:
+            return WmGuiDispatchStatus.Ignored
+        val idx = self.index_of(key).value
+        if idx < 0:
+            return WmGuiDispatchStatus.Ignored
+        var session = self.build_resized_session_at(
+            WmGuiSlotIndex(value: idx),
+            point.rect.width,
+            point.rect.height
+        )
+        session.dispatch(UIEvent.ScrollEvent(
+            point.local_x.value.to_f64(),
+            point.local_y.value.to_f64(),
+            0.0,
+            (wheel_delta.value * step_px.value).to_f64()
+        ))
+        self.trees[idx] = session.current_tree()
+        self.focused_ids[idx] = session.focused_widget()
+        WmGuiDispatchStatus.Handled
+
+    pub me dispatch_key(
+        key: WmGuiSessionKey,
+        key_name: text,
+        mods: WmGuiKeyModifierMask
+    ) -> WmGuiDispatchStatus:
+        if key_name == "":
+            return WmGuiDispatchStatus.Ignored
+        val idx = self.index_of(key).value
+        if idx < 0:
+            return WmGuiDispatchStatus.Ignored
+        var session = self.build_session_at(WmGuiSlotIndex(value: idx))
+        val ctrl = (mods.value & WM_GUI_MOD_CTRL) != 0
+        if ctrl and (key_name == "v" or key_name == "V") and self.clipboard_text != "":
+            session.clipboard.copy("text/plain", self.clipboard_text)
+        val _status = wm_gui_dispatch_session_key(session, key_name, mods)
+        if ctrl and (key_name == "c" or key_name == "C" or key_name == "x" or key_name == "X"):
+            if session.clipboard.history_len() > 0:
+                val entries = session.clipboard.history_entries()
+                self.clipboard_text = entries[0].data
+        self.trees[idx] = session.current_tree()
+        self.focused_ids[idx] = session.focused_widget()
+        WmGuiDispatchStatus.Handled
+
+    pub me dispatch_text(
+        key: WmGuiSessionKey,
+        committed_text: text
+    ) -> WmGuiDispatchStatus:
+        if committed_text == "":
+            return WmGuiDispatchStatus.Ignored
+        val idx = self.index_of(key).value
+        if idx < 0:
+            return WmGuiDispatchStatus.Ignored
+        var session = self.build_session_at(WmGuiSlotIndex(value: idx))
+        val _status = wm_gui_dispatch_session_text(session, committed_text)
+        self.trees[idx] = session.current_tree()
+        self.focused_ids[idx] = session.focused_widget()
+        WmGuiDispatchStatus.Handled
+
+    pub me take_pending_action(key: WmGuiSessionKey) -> text:
+        val idx = self.index_of(key).value
+        if idx < 0:
+            return ""
+        var session = self.build_session_at(WmGuiSlotIndex(value: idx))
+        val action = session.take_pending_action()
+        self.trees[idx] = session.current_tree()
+        self.focused_ids[idx] = session.focused_widget()
+        action
+
+export WM_GUI_MOD_NONE, WM_GUI_MOD_CTRL, WM_GUI_MOD_SHIFT, WM_GUI_MOD_ALT, WM_GUI_MOD_SUPER
+export WmGuiHitStatus, WmGuiCaptureMode, WmGuiDispatchStatus, WmGuiReleaseStatus
+export WmGuiSessionKey, WmGuiWindowId, WmGuiSlotIndex, WmGuiSessionCount
+export WmGuiScrollDeltaMilli, WmGuiWheelDelta, WmGuiKeyModifierMask
+export WmGuiClientRect, WmGuiClientPoint, WmGuiPointerRoute, WmGuiSessionStore
+export wm_gui_client_rect, wm_gui_project_pointer
+export wm_gui_dispatch_session_scroll_milli, wm_gui_dispatch_session_key, wm_gui_dispatch_session_text

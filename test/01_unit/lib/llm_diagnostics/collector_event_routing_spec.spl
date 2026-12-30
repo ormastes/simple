@@ -1,0 +1,101 @@
+"""
+# Collector event routing
+
+Every hook event reaches the handler of its own type. The collector chose the
+handler with `match event_type:` over names of text constants; both compilers
+took the first arm for every event, so tools, agents and failures were counted
+as session starts.
+"""
+# @cover src/lib/nogc_async_mut/llm_diagnostics/collector.spl 80%
+
+use std.spec
+use std.nogc_async_mut.llm_diagnostics.types.{DiagEvent, new_diag_config, new_diag_event}
+use std.nogc_async_mut.llm_diagnostics.collector.{
+    diag_init, diag_push_event, diag_get_session, diag_get_agents,
+    diag_get_mcp_stats, diag_get_event_count
+}
+
+fn send(kind: text, session: text, at: i64, data: text):
+    var event = new_diag_event(kind, session)
+    event.timestamp = at
+    event.data = data
+    diag_push_event(event)
+
+fn field(name: text, value: text) -> text:
+    "\"" + name + "\":\"" + value + "\""
+
+fn tool_json(id: text) -> text:
+    field("tool_use_id", id) + "," + field("tool_name", "mcp__files__read") + "," + field("error", "broken")
+
+fn agent_json() -> text:
+    field("agent_id", "a1") + "," + field("agent_type", "explore") + "," + field("transcript_path", "/t/a1")
+
+# A fresh collector with one session, started at 100.
+fn started():
+    diag_init(new_diag_config())
+    send("session_start", "first", 100, "")
+
+fn expect_session_untouched():
+    expect(diag_get_session().session_id).to_equal("first")
+    expect(diag_get_session().start_time).to_equal(100)
+
+describe "collector event routing":
+    it "session_start sets the session and its start":
+        started()
+        expect_session_untouched()
+        expect(diag_get_agents().len()).to_equal(0)
+        expect(diag_get_mcp_stats().len()).to_equal(0)
+
+    it "tool_pre waits for its result and leaves the session alone":
+        started()
+        send("tool_pre", "other", 200, tool_json("t1"))
+        expect_session_untouched()
+        expect(diag_get_mcp_stats().len()).to_equal(0)
+
+    it "tool_post completes the call that tool_pre opened":
+        started()
+        send("tool_pre", "other", 200, tool_json("t1"))
+        send("tool_post", "other", 300, tool_json("t1"))
+        expect_session_untouched()
+        val stats = diag_get_mcp_stats()
+        expect(stats.len()).to_equal(1)
+        expect(stats[0].server_name).to_equal("files")
+        expect(stats[0].call_count).to_equal(1)
+        # Only the opening event knows when the call began.
+        expect(stats[0].calls[0].start_time > 0).to_equal(true)
+
+    it "tool_failure records the failed call with its error":
+        started()
+        send("tool_failure", "other", 300, tool_json("t2"))
+        expect_session_untouched()
+        val stats = diag_get_mcp_stats()
+        expect(stats.len()).to_equal(1)
+        expect(stats[0].calls[0].error).to_equal("broken")
+
+    it "subagent_start adds the agent":
+        started()
+        send("subagent_start", "other", 400, agent_json())
+        expect_session_untouched()
+        val agents = diag_get_agents()
+        expect(agents.len()).to_equal(1)
+        expect(agents[0].agent_id).to_equal("a1")
+        expect(agents[0].start_time).to_equal(400)
+        expect(agents[0].end_time).to_equal(0)
+
+    it "subagent_stop ends that agent":
+        started()
+        send("subagent_start", "other", 400, agent_json())
+        send("subagent_stop", "other", 500, agent_json())
+        expect_session_untouched()
+        val agents = diag_get_agents()
+        expect(agents.len()).to_equal(1)
+        expect(agents[0].end_time).to_equal(500)
+        expect(agents[0].transcript_path).to_equal("/t/a1")
+
+    it "an event without a handler is only stored":
+        started()
+        send("notification", "other", 600, "")
+        expect_session_untouched()
+        expect(diag_get_event_count()).to_equal(2)
+        expect(diag_get_agents().len()).to_equal(0)
+        expect(diag_get_mcp_stats().len()).to_equal(0)

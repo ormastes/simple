@@ -1,18 +1,53 @@
 #![allow(primitive_api)]
 # DesktopShell extension owner extracted from shell.spl.
 use os.desktop.shell.*
-use os.kernel.boot.monotonic_hardware.{boot_monotonic_now_us, boot_monotonic_deadline_us}
+use os.services.launcher.launcher.{launcher_note_task_probe}
+use os.services.launcher.program_provider.{program_provider_runs, program_provider_has_programs, program_provider_turn, program_provider_last_status}
+
+# Milliseconds of one frame that the Explorer may spend on reading folders.
+val EXPLORER_FRAME_BUDGET_MS: i64 = 2
 
 val _WM_TRACE: bool = false
 
 impl DesktopShell:
+    me pump_explorer() -> bool:
+        """One step of the Explorer's folder reading, once a frame. Its windows
+        are drawn again only when a folder has arrived or failed; true then."""
+        # An idle frame must cost nothing: no copy of the tool, no heap (a pointer
+        # move runs this loop by the hundred).
+        if not self.explorer_tool.reading():
+            return false
+        var explorer = self.explorer_tool
+        val news = explorer.tick(wm_shell_vfs_manager(), EXPLORER_FRAME_BUDGET_MS)
+        self.explorer_tool = explorer
+        if not news:
+            return false
+        var window_ids: [u64] = []
+        var app_ids: [text] = []
+        for surface in self.compositor.surfaces:
+            if surface.app_id == APP_ID_FILE_MANAGER or surface.app_id == "finder" or surface.app_id == "file_manager":
+                window_ids.push(surface.id.to_u64())
+                app_ids.push(surface.app_id)
+        var i = 0
+        while i < window_ids.len():
+            self._refresh_tool_surface(window_ids[i], app_ids[i])
+            i = i + 1
+        true
+
+    me idle_pass_wants_frame() -> bool:
+        """The work of a loop pass without input. True when the screen has to be
+        drawn although nobody pressed anything."""
+        # A folder the file window waits for, or a copy in progress, arrives
+        # without any input. Idle cost: the one test in pump_explorer().
+        self.pump_explorer()
+
     me run(executor: Engine2dWmFrameExecutor):
         """Main desktop shell loop.
 
         The caller owns the Engine2D backend and framebuffer. Keep content
         production and presentation on the same path as run_baremetal.
         """
-        log_info("[desktop] " + "[shell] entering event loop...")
+        wm_shell_log_info("[desktop] " + "[shell] entering event loop...")
         self.compositor.running = true
         while self.compositor.running:
             self.drain_wm_actions()
@@ -37,13 +72,15 @@ impl DesktopShell:
             self.launcher_initialized = true
         val pid = launcher_launch(name)
         if pid >= 0:
-            log_info("[desktop] " + "[shell] launched (baremetal): {name} pid={pid}")
-            if not self.materialize_process_launch(name, pid.to_u64()):
-                log_info("[desktop] " + "[shell] baremetal materialization failed for {name} pid={pid}")
+            wm_shell_log_info("[desktop] " + "[shell] launched (baremetal): {name} pid={pid}")
+            if name == "Browser Demo" and program_provider_runs(pid.to_u64()):
+                wm_shell_log_info("[desktop] " + "[shell] {name} opens its own window")
+            elif not self.materialize_process_launch(name, pid.to_u64()):
+                wm_shell_log_info("[desktop] " + "[shell] baremetal materialization failed for {name} pid={pid}")
         elif self.open_builtin_primitive_tool(name):
-            log_info("[desktop] " + "[shell] opened built-in primitive tool: {name}")
+            wm_shell_log_info("[desktop] " + "[shell] opened built-in primitive tool: {name}")
         else:
-            log_info("[desktop] " + "[shell] launcher launch failed for {name}; no window created")
+            wm_shell_log_info("[desktop] " + "[shell] launcher launch failed for {name}; no window created")
 
     me admit_dirty_frame_damage(scene_revision: i64, taskbar_revision: i64):
         """Admit dirty window/workspace damage into WmService before frame present."""
@@ -68,6 +105,7 @@ impl DesktopShell:
 
     me render_baremetal_frame(executor: Engine2dWmFrameExecutor) -> i64:
         """Render one authoritative WM snapshot through Draw IR + Engine2D."""
+        val _news = self.pump_explorer()
         # Step receipts: the pointer RELEASE render never returns (seq 8 logged
         # at=before-render and no at=after-render, then 300s of total guest
         # silence — exactly the web render budget floor, which is not a spin
@@ -76,20 +114,20 @@ impl DesktopShell:
         # identical path completed moments earlier, so one of these six calls
         # is pathologically slow only in the post-drag-begin state. Six lines
         # per frame is negligible next to a 4K repaint.
-        if _WM_TRACE: serial_println("[wm-render-step] at=scene-snapshot")
+        if _WM_TRACE: wm_shell_serial_println("[wm-render-step] at=scene-snapshot")
         val scene = self.runtime_scene_snapshot()
-        if _WM_TRACE: serial_println("[wm-render-step] at=taskbar-model")
+        if _WM_TRACE: wm_shell_serial_println("[wm-render-step] at=taskbar-model")
         val taskbar = self.runtime_taskbar_model()
-        if _WM_TRACE: serial_println("[wm-render-step] at=scene-revision")
+        if _WM_TRACE: wm_shell_serial_println("[wm-render-step] at=scene-revision")
         val scene_revision = self.runtime_scene_revision()
-        if _WM_TRACE: serial_println("[wm-render-step] at=taskbar-revision")
-        val taskbar_revision = simpleos_runtime_taskbar_revision(taskbar, self.clock_text)
-        if _WM_TRACE: serial_println("[wm-render-step] at=content-frames scene_revision={scene_revision}")
+        if _WM_TRACE: wm_shell_serial_println("[wm-render-step] at=taskbar-revision")
+        val taskbar_revision = self.runtime_taskbar_revision()
+        if _WM_TRACE: wm_shell_serial_println("[wm-render-step] at=content-frames scene_revision={scene_revision}")
         val content_frames = self.runtime_content_frames(scene_revision)
         self.admit_dirty_frame_damage(scene_revision, taskbar_revision)
-        if _WM_TRACE: serial_println("[wm-render-step] at=executor-render")
+        if _WM_TRACE: wm_shell_serial_println("[wm-render-step] at=executor-render")
         val rendered_revision = executor.render(scene, taskbar, content_frames, scene_revision, taskbar_revision, self.clock_text)
-        if _WM_TRACE: serial_println("[wm-render-step] at=done rendered={rendered_revision}")
+        if _WM_TRACE: wm_shell_serial_println("[wm-render-step] at=done rendered={rendered_revision}")
         if rendered_revision <= 0:
             return 0
         self.last_rendered_scene_revision = scene_revision
@@ -101,8 +139,15 @@ impl DesktopShell:
         are announced, so the evidence baseline capture cannot race an
         unpainted scanout."""
         val revision = self.render_baremetal_frame(executor)
-        serial_println("[desktop-gui] first-frame-rendered scene_revision={revision}")
+        wm_shell_serial_println("[desktop-gui] first-frame-rendered scene_revision={revision}")
         revision
+
+    me program_ended(pid: u64, status: i64):
+        """Take a program that is over, and its windows, off the desktop."""
+        wm_shell_serial_println("[desktop-program] ended pid={pid} status={status}")
+        launcher_note_task_probe(pid, false, status.to_i32())
+        for window_id in self.compositor.windows_for_process(pid.to_i64()):
+            self.destroy_window(window_id)
 
     me run_baremetal(executor: Engine2dWmFrameExecutor):
         """Baremetal event loop rendering live compositor state through the
@@ -110,9 +155,9 @@ impl DesktopShell:
         revision changes (or on an explicit fullscreen action) so the input
         poll cadence stays far inside the evidence wrapper's correlation
         windows; scanout retains the last presented frame between changes."""
-        log_info("[desktop] " + "[shell] entering baremetal event loop...")
+        wm_shell_log_info("[desktop] " + "[shell] entering baremetal event loop...")
         self.compositor.running = true
-        serial_println("[wm-loop] polling-active")
+        wm_shell_serial_println("[wm-loop] polling-active")
 
         # ponytail: poll one envelope at a time during remote-app bootstrap using a
         # scalar monotonic deadline (allocation-free idle path; 2 ms cadence).
@@ -123,6 +168,9 @@ impl DesktopShell:
         var remote_event_polls_left: i64 = 0
         var remote_event_window_id: i64 = 0
         var remote_event_input_seq: i64 = 0
+        var remote_changes_seen: u64 = 0
+        var remote_dirty = false
+        var remote_ready_announced = false
         # Stable scalar capability captured once. The bounded registry owns the
         # callback pair; concrete architecture modules retain decoder state.
         val input_handle = self.baremetal_input_handle
@@ -168,13 +216,16 @@ impl DesktopShell:
                 baremetal_input_ingress_legacy_ready(input_handle)
             val hardware_event_ready = backend_event_ready or legacy_ps2_ready
             if not hardware_event_ready and not queued_input_active:
-                if remote_bootstrap_polls_left > 0 or remote_event_polls_left > 0:
-                    val poll_now_us = boot_monotonic_now_us()
+                if self.idle_pass_wants_frame():
+                    val _shown = self.render_baremetal_frame(executor)
+                # remote_dirty: the last program is gone, but its window is still on the screen.
+                if remote_bootstrap_polls_left > 0 or remote_event_polls_left > 0 or program_provider_has_programs() or remote_dirty:
+                    val poll_now_us = wm_shell_monotonic_now_us()
                     var poll_due = false
                     if poll_now_us > 0:
                         if remote_next_poll_deadline_us == 0 or poll_now_us >= remote_next_poll_deadline_us:
                             poll_due = true
-                            remote_next_poll_deadline_us = boot_monotonic_deadline_us(poll_now_us, remote_poll_interval_us)
+                            remote_next_poll_deadline_us = wm_shell_monotonic_deadline_us(poll_now_us, remote_poll_interval_us)
                     else:
                         remote_zero_clock_ticks = remote_zero_clock_ticks + 1
                         if remote_zero_clock_ticks >= 4096:
@@ -183,26 +234,44 @@ impl DesktopShell:
                     if poll_due:
                         if remote_event_polls_left > 0:
                             remote_event_polls_left = remote_event_polls_left - 1
-                        else:
+                        elif remote_bootstrap_polls_left > 0:
                             remote_bootstrap_polls_left = remote_bootstrap_polls_left - 1
-                        val remote_action = self.wm.poll_once()
-                        if remote_action != nil:
-                            val next_remote_action = remote_action
-                            if next_remote_action.kind != "none":
-                                self.apply_wm_action(next_remote_action)
-                                if remote_event_polls_left > 0 and next_remote_action.kind == "update_tree" and next_remote_action.window_id == remote_event_window_id:
-                                    val presented_generation = self.render_baremetal_frame(executor)
-                                    if presented_generation > 0:
-                                        serial_println("[remote-browser-content-presented] window={next_remote_action.window_id} input_seq={remote_event_input_seq} generation={presented_generation}")
-                                    remote_event_polls_left = 0
-                                    remote_event_window_id = 0
-                                    remote_event_input_seq = 0
-                        if remote_bootstrap_polls_left > 0:
-                            for remote_surface in self.compositor.surfaces:
-                                if remote_surface.owner_port > 0 and remote_surface.app_id == APP_ID_BROWSER_DEMO and remote_surface.content_html != "":
-                                    serial_println("[remote-browser-ready] window={remote_surface.id} x={remote_surface.x} y={remote_surface.y} width={remote_surface.width} height={remote_surface.height} owner_port={remote_surface.owner_port}")
-                                    self.render_baremetal_frame(executor)
-                                    remote_bootstrap_polls_left = 0
+                        # One program a tick, so input is never behind more than one.
+                        val ended_pid = program_provider_turn()
+                        if ended_pid != 0u64:
+                            self.program_ended(ended_pid, program_provider_last_status())
+                            remote_dirty = true
+                        # Looking costs memory that never comes back: only when a queue
+                        # has changed since the last time there was nothing.
+                        val queue_changes = wm_shell_ipc_queue_changes()
+                        if queue_changes != remote_changes_seen:
+                            val remote_action = self.wm.poll_once()
+                            if remote_action == nil:
+                                remote_changes_seen = queue_changes
+                            else:
+                                val next_remote_action = remote_action
+                                if next_remote_action.kind != "none":
+                                    self.apply_wm_action(next_remote_action)
+                                    remote_dirty = true
+                                    if next_remote_action.kind == "update_tree" and not remote_ready_announced:
+                                        for remote_surface in self.compositor.surfaces:
+                                            if remote_surface.id.to_u64() == next_remote_action.window_id and remote_surface.owner_port > 0 and remote_surface.app_id == APP_ID_BROWSER_DEMO:
+                                                self.render_baremetal_frame(executor)
+                                                wm_shell_serial_println("[remote-browser-ready] window={remote_surface.id} x={remote_surface.x} y={remote_surface.y} width={remote_surface.width} height={remote_surface.height} owner_port={remote_surface.owner_port}")
+                                                remote_ready_announced = true
+                                                remote_bootstrap_polls_left = 0
+                                                remote_dirty = false
+                                    if remote_event_polls_left > 0 and next_remote_action.kind == "update_tree" and next_remote_action.window_id == remote_event_window_id:
+                                        val presented_generation = self.render_baremetal_frame(executor)
+                                        if presented_generation > 0:
+                                            wm_shell_serial_println("[remote-browser-content-presented] window={next_remote_action.window_id} input_seq={remote_event_input_seq} generation={presented_generation}")
+                                        remote_event_polls_left = 0
+                                        remote_event_window_id = 0
+                                        remote_event_input_seq = 0
+                                        remote_dirty = false
+                        elif remote_dirty:
+                            self.render_baremetal_frame(executor)
+                            remote_dirty = false
                 continue
             # Copy-commit idiom (same fix as materialize_process_launch_scalar
             # / state.md "explicitly committing the nested compositor copy"):
@@ -244,7 +313,6 @@ impl DesktopShell:
                 remote_event_input_seq = input_compositor.input_sequence
                 remote_next_poll_deadline_us = 0
                 remote_zero_clock_ticks = 0
-                remote_bootstrap_poll_ticks = 0
             val input_active = (fullscreen_sequence > 0 or fullscreen_release_sequence > 0 or input_compositor.pending_meta_key > 0 or input_compositor.pending_shortcut != "" or input_compositor.pending_wm_pointer_valid or input_compositor.pending_wm_key_valid or input_compositor.pending_wm_text_valid)
             queued_input_active = input_active
             if not input_active:
@@ -252,12 +320,13 @@ impl DesktopShell:
                 # but its decoder state must survive until the next byte.
                 self.compositor = input_compositor
                 queued_input_active = false
+            if not self.input_pass_needs_frame(input_active):
                 continue
             var fullscreen_action = ""
             var fullscreen_window_id: i32 = 0
             if fullscreen_sequence > 0:
                 input_compositor.pending_fullscreen_sequence = 0
-                serial_println("[wm-input-irq] input_seq={fullscreen_sequence} scancode=87 kind=press")
+                wm_shell_serial_println("[wm-input-irq] input_seq={fullscreen_sequence} scancode=87 kind=press")
                 # Focus fallback: focused_idx can be -1 at F11 time (scene
                 # creation minimizes some windows, clearing focus), which
                 # silently skipped maximize and the correlation failed
@@ -291,9 +360,12 @@ impl DesktopShell:
                 input_compositor.pending_fullscreen_release_sequence = 0
                 # Release is a device receipt only. It must never dispatch a
                 # second maximize/restore or require a synthetic frame.
-                serial_println("[wm-input-irq] input_seq={fullscreen_release_sequence} scancode=215 kind=release")
-            if pointer_sequence > 0:
-                serial_println("[wm-pointer-irq] input_seq={pointer_sequence} x={pointer_x} y={pointer_y} button_code={pointer_button_code} kind_code={pointer_kind_code}")
+                wm_shell_serial_println("[wm-input-irq] input_seq={fullscreen_release_sequence} scancode=215 kind=release")
+            # A plain move (kind 3) comes by the hundred and changes nothing here, and the
+            # text of a line stays in the heap: its receipts are for tracing only.
+            val pointer_receipts = pointer_sequence > 0 and (pointer_kind_code != 3 or _WM_TRACE)
+            if pointer_receipts:
+                wm_shell_serial_println("[wm-pointer-irq] input_seq={pointer_sequence} x={pointer_x} y={pointer_y} button_code={pointer_button_code} kind_code={pointer_kind_code}")
             var remote_text_window_id: i32 = 0
             var remote_text_scancode: i32 = 0
             var remote_text_shift = false
@@ -316,7 +388,10 @@ impl DesktopShell:
                 input_compositor.pending_wm_text_valid = false
             self.compositor = input_compositor
             self._sync_compositor_transitions()
-            self.drain_wm_actions()
+            val pass_queue_changes = wm_shell_ipc_queue_changes()
+            if pass_queue_changes != remote_changes_seen:
+                self.drain_wm_actions()
+                remote_changes_seen = pass_queue_changes
             self.handle_pending_wm_pointer_step()
             # drain_wm_actions may close, minimize, or refocus a surface after
             # the pending key/text target was snapshotted above.  Revalidate
@@ -340,7 +415,8 @@ impl DesktopShell:
                         0x0E: 8u32
                         0x0F: 9u32
                         0x1C: 13u32
-                        _: ascii_code_for_key(key_name)
+                        # a key with a name of its own (an arrow, F1) has the library's code
+                        _: if key_name.len() == 1: ascii_code_for_key(key_name) else: ps2_set1_to_canon(remote_key_scancode.to_i64()).to_u32()
                     self.wm.send_input_to_owner(
                         remote_key_window_id.to_u64(),
                         WmInputEvent.key_down(
@@ -372,8 +448,8 @@ impl DesktopShell:
                             committed_text
                         )
                     )
-            if pointer_sequence > 0:
-                serial_println("[wm-pointer-state] input_seq={pointer_sequence} window={pointer_window_id} marker={self.last_wm_loop_marker}")
+            if pointer_receipts:
+                wm_shell_serial_println("[wm-pointer-state] input_seq={pointer_sequence} window={pointer_window_id} marker={self.last_wm_loop_marker}")
             # Step receipts between the pointer state and frame receipts. The
             # pointer RELEASE (kind_code=2) hangs here: seq 8 printed its state
             # line and then the guest emitted NOTHING for a full 300s — serial
@@ -384,16 +460,16 @@ impl DesktopShell:
             # (a 30s->300s budget raise changed nothing). Gated on
             # pointer_sequence so only pointer steps pay the serial cost.
             if pointer_sequence > 0:
-                if _WM_TRACE: serial_println("[wm-loop-step] seq={pointer_sequence} at=before-shell-input")
+                if _WM_TRACE: wm_shell_serial_println("[wm-loop-step] seq={pointer_sequence} at=before-shell-input")
             self.handle_pending_shell_input(true)
             if pointer_sequence > 0:
-                if _WM_TRACE: serial_println("[wm-loop-step] seq={pointer_sequence} at=before-reconcile")
+                if _WM_TRACE: wm_shell_serial_println("[wm-loop-step] seq={pointer_sequence} at=before-reconcile")
             self.reconcile_dead_process_windows()
             if pointer_sequence > 0:
-                if _WM_TRACE: serial_println("[wm-loop-step] seq={pointer_sequence} at=before-scene-revision")
+                if _WM_TRACE: wm_shell_serial_println("[wm-loop-step] seq={pointer_sequence} at=before-scene-revision")
             val scene_revision = self.runtime_scene_revision()
             if pointer_sequence > 0:
-                if _WM_TRACE: serial_println("[wm-loop-step] seq={pointer_sequence} at=before-taskbar-revision scene_revision={scene_revision}")
+                if _WM_TRACE: wm_shell_serial_println("[wm-loop-step] seq={pointer_sequence} at=before-taskbar-revision scene_revision={scene_revision}")
             val taskbar_revision = self.runtime_taskbar_revision()
             # A button-down can focus or begin a drag, so retain its explicit
             # repaint. A passive move (kind 3) must retain the existing frame:
@@ -409,13 +485,13 @@ impl DesktopShell:
             var rendered_revision = scene_revision
             if pointer_sequence > 0:
                 val need_render_code = if need_render: 1 else: 0
-                if _WM_TRACE: serial_println("[wm-loop-step] seq={pointer_sequence} at=before-render need_render={need_render_code} taskbar_revision={taskbar_revision}")
+                if _WM_TRACE: wm_shell_serial_println("[wm-loop-step] seq={pointer_sequence} at=before-render need_render={need_render_code} taskbar_revision={taskbar_revision}")
             if need_render:
                 rendered_revision = self.render_baremetal_frame(executor)
             if pointer_sequence > 0:
-                if _WM_TRACE: serial_println("[wm-loop-step] seq={pointer_sequence} at=after-render rendered={rendered_revision}")
-            if pointer_sequence > 0:
-                serial_println("[wm-pointer-frame] input_seq={pointer_sequence} generation={rendered_revision}")
+                if _WM_TRACE: wm_shell_serial_println("[wm-loop-step] seq={pointer_sequence} at=after-render rendered={rendered_revision}")
+            if pointer_receipts:
+                wm_shell_serial_println("[wm-pointer-frame] input_seq={pointer_sequence} generation={rendered_revision}")
             if fullscreen_sequence > 0 and fullscreen_action != "":
                 # Interpolate bool as explicit text: baremetal bool
                 # interpolation prints 1/0, but the evidence wrapper's
@@ -436,15 +512,46 @@ impl DesktopShell:
                         state_y = state_surface.y
                         state_width = state_surface.width
                         state_height = state_surface.height
-                serial_println("[wm-state] input_seq={fullscreen_sequence} action={fullscreen_action} window={fullscreen_window_id} maximized={maximized_text} x={state_x} y={state_y} width={state_width} height={state_height}")
-                serial_println("[wm-frame] input_seq={fullscreen_sequence} generation={rendered_revision}")
+                wm_shell_serial_println("[wm-state] input_seq={fullscreen_sequence} action={fullscreen_action} window={fullscreen_window_id} maximized={maximized_text} x={state_x} y={state_y} width={state_width} height={state_height}")
+                wm_shell_serial_println("[wm-frame] input_seq={fullscreen_sequence} generation={rendered_revision}")
             queued_input_active = false
+
+    # The loop's decision after an input pass. Alt+Tab, Alt+F4 and Ctrl+M change
+    # windows and leave no receipt: without the scene check the change stayed
+    # invisible until the next key.
+    fn input_pass_needs_frame(input_active: bool) -> bool:
+        input_active or self.runtime_scene_revision() != self.last_rendered_scene_revision
 
     fn runtime_scene_revision() -> i64:
         simpleos_runtime_scene_revision(self.compositor.surfaces, self.compositor.focused_idx)
 
     fn runtime_taskbar_revision() -> i64:
-        simpleos_runtime_taskbar_revision(self.runtime_taskbar_model(), self.clock_text)
+        """simpleos_runtime_taskbar_revision of the taskbar model, without building the
+        model: the loop asks on every pointer move, and the model stays in the heap."""
+        var revision = _simpleos_revision_mix_text(23, self.clock_text)
+        revision = _simpleos_revision_mix_text(revision, active_wm_theme_id())
+        var i = 0
+        while i < self.pinned_app_ids.len():
+            revision = _simpleos_revision_mix_text(revision, self.pinned_app_ids[i])
+            revision = _simpleos_revision_mix_text(revision, self.pinned_display_names[i])
+            revision = _simpleos_revision_mix_text(revision, self.pinned_icons[i])
+            i = i + 1
+        i = 0
+        while i < self.compositor.surfaces.len():
+            revision = _simpleos_revision_mix_decimal(revision, self.compositor.surfaces[i].id.to_i64())
+            revision = _simpleos_revision_mix_text(revision, self.compositor.surfaces[i].app_id)
+            revision = _simpleos_revision_mix_text(revision, self.compositor.surfaces[i].title)
+            revision = _simpleos_revision_mix_i64(revision, if self.compositor.surfaces[i].visible: 0 else: 1)
+            i = i + 1
+        revision = _simpleos_revision_mix_text(revision, "clock")
+        revision = _simpleos_revision_mix_text(revision, self.clock_text)
+        revision = _simpleos_revision_mix_text(revision, "clock")
+        val unread = self.notification_center.unread_count()
+        if unread > 0 or self.notification_center.is_visible():
+            revision = _simpleos_revision_mix_text(revision, "notifications")
+            revision = _simpleos_revision_mix_decimal(revision, unread)
+            revision = _simpleos_revision_mix_text(revision, "bell")
+        revision
 
     me runtime_content_frames(scene_revision: i64) -> [WmContentFrame]:
         var frames: [WmContentFrame] = []
@@ -456,28 +563,39 @@ impl DesktopShell:
         var touched_gui_engines = false
         for surface in compositor.surfaces:
             if surface.visible:
-                val content_w = surface.width - 8
-                val content_h = surface.height - 36
+                val insets = shared_wm_content_insets(28)
+                val content_w = surface.width - insets.left - insets.right
+                val content_h = surface.height - insets.top - insets.bottom
                 if content_w > 0 and content_h > 0:
                     if surface.content_kind == WM_CONTENT_KIND_GUI_SESSION:
                         val registry_index = compositor.gui_content_index(
                             surface.content_handle
                         )
                         if registry_index >= 0:
-                            var session = UISession.new(
-                                compositor.gui_content_trees[registry_index]
+                            val win_id_i64 = surface.id as i64
+                            val focused_id = compositor.gui_sessions.focused_id_for(
+                                WmGuiSessionKey(value: surface.content_handle)
                             )
-                            val focused_id = compositor.gui_content_focused_ids[registry_index]
-                            if focused_id != "":
-                                session.dispatch(UIEvent.FocusEvent(
-                                    focused_id, "focus"
-                                ))
-                            touched_gui_engines = true
-                            frames.push(gui_engines.render_selected(
-                                session, surface.id.to_text(), "", 0, 0,
-                                content_w, content_h, scene_revision,
-                                surface.content_revision, [], "cpu"
-                            ).frame)
+                            # Every change of the tree raises the revision; the
+                            # focused widget stands in the slot of the HTML.
+                            val drawn_from = KeptContentInputs(
+                                window_id: win_id_i64, theme: active_wm_theme_id(), title: surface.title, html: focused_id,
+                                width: content_w, height: content_h, scroll_y: 0, revision: surface.content_revision)
+                            val kept_idx = self.kept_content.index_for(drawn_from)
+                            if kept_idx >= 0:
+                                frames.push(self.kept_content.frame_at(kept_idx, scene_revision))
+                            else:
+                                var session = compositor.gui_sessions.build_session_at(
+                                    WmGuiSlotIndex(value: registry_index)
+                                )
+                                touched_gui_engines = true
+                                val drawn_frame = gui_engines.render_selected(
+                                    session, surface.id.to_text(), "", 0, 0,
+                                    content_w, content_h, scene_revision,
+                                    surface.content_revision, [], "cpu"
+                                ).frame
+                                frames.push(drawn_frame)
+                                self.kept_content.keep(drawn_from, drawn_frame)
                     elif surface.content_kind == WM_CONTENT_KIND_WEB_DOCUMENT:
                         val installed_theme_id = active_wm_theme_id()
                         val content_theme_id = if installed_theme_id != "":
@@ -487,34 +605,25 @@ impl DesktopShell:
                         val render_h = content_paint_full_height(
                             content_h, surface.scroll_y
                         )
-                        var cache_index = -1
-                        var cache_scan = 0
-                        while cache_scan < self.baremetal_web_cache_ids.len():
-                            if self.baremetal_web_cache_ids[cache_scan] == surface.id as i64:
-                                cache_index = cache_scan
-                            cache_scan = cache_scan + 1
-                        var cache = if cache_index >= 0:
-                            self.baremetal_web_caches[cache_index]
+                        val win_id_i64 = surface.id as i64
+                        val drawn_from = KeptContentInputs(
+                            window_id: win_id_i64, theme: content_theme_id, title: surface.title, html: surface.content_html,
+                            width: content_w, height: render_h, scroll_y: surface.scroll_y, revision: surface.content_revision)
+                        val kept_idx = self.kept_content.index_for(drawn_from)
+                        if kept_idx >= 0:
+                            frames.push(self.kept_content.frame_at(kept_idx, scene_revision))
                         else:
-                            WebRenderPixelArtifactCache.create(content_w, render_h, "software")
-                        if cache.width != content_w or cache.height != render_h:
-                            if cache.pixel_cache.last_pixels.len() > 0:
-                                heap_release_sole_u32_array(cache.pixel_cache.last_pixels)
-                            cache = WebRenderPixelArtifactCache.create(content_w, render_h, "software")
-                        val content_revision = simple_web_content_revision_with_theme(
-                            content_theme_id, surface.title, surface.content_html,
-                            content_w, content_h, surface.scroll_y
-                        )
-                        frames.push(simple_web_content_frame_cached(
-                            cache, "{surface.id}", scene_revision, content_revision,
-                            content_theme_id, surface.title, surface.content_html,
-                            content_w, content_h, surface.scroll_y
-                        ))
-                        if cache_index >= 0:
-                            self.baremetal_web_caches[cache_index] = cache
-                        else:
-                            self.baremetal_web_cache_ids.push(surface.id as i64)
-                            self.baremetal_web_caches.push(cache)
+                            val content_revision = simple_web_content_revision_with_theme(
+                                content_theme_id, surface.title, surface.content_html,
+                                content_w, content_h, surface.scroll_y
+                            )
+                            val built_frame = simple_web_content_frame(
+                                "{surface.id}", scene_revision, content_revision,
+                                content_theme_id, surface.title, surface.content_html,
+                                content_w, content_h, surface.scroll_y
+                            )
+                            frames.push(built_frame)
+                            self.kept_content.keep(drawn_from, built_frame)
                     elif surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                         val length = pixel_content_store_length(
                             self.compositor.pixel_content_registry_addr,
@@ -550,9 +659,28 @@ impl DesktopShell:
                                 surface.content_revision,
                                 content_theme_id
                             ))
+                    elif surface.content_kind == WM_CONTENT_KIND_EXTERNAL_FRAME:
+                        val ext_extra_h = shared_wm_browser_content_extra_height(surface.app_id)
+                        val ext_h = content_h - ext_extra_h
+                        if ext_h > 0:
+                            if val Some(ext_frame) = compositor.external_frames.frame_for_render(
+                                WmExternalWindowId(value: surface.id.to_i64()),
+                                WmPxExtent(value: content_w),
+                                WmPxExtent(value: ext_h),
+                                WmContentRevision(value: scene_revision)
+                            ):
+                                frames.push(ext_frame)
+                                self.compositor = compositor
         if touched_gui_engines:
             compositor.gui_content_engines = gui_engines
             self.compositor = compositor
+        val child_frames = self.compositor.external_frames.child_frames_for_scene(
+            WmContentRevision(value: scene_revision)
+        )
+        var ci = 0
+        while ci < child_frames.len():
+            frames.push(child_frames[ci])
+            ci = ci + 1
         frames
 
     fn runtime_scene_snapshot() -> SharedWmScene:
@@ -613,20 +741,6 @@ impl DesktopShell:
             tray: tray
         )
 
-    me _evict_baremetal_web_cache(window_id: i64):
-        """Release and drop retained baremetal web pixel cache entries on window close."""
-        var kept_ids: [i64] = []
-        var kept_caches: [WebRenderPixelArtifactCache] = []
-        var i: i64 = 0
-        while i < self.baremetal_web_cache_ids.len():
-            val cid = self.baremetal_web_cache_ids[i]
-            val cache = self.baremetal_web_caches[i]
-            if cid == window_id:
-                if cache.pixel_cache.last_pixels.len() > 0:
-                    heap_release_sole_u32_array(cache.pixel_cache.last_pixels)
-            else:
-                kept_ids.push(cid)
-                kept_caches.push(cache)
-            i = i + 1
-        self.baremetal_web_cache_ids = kept_ids
-        self.baremetal_web_caches = kept_caches
+    me _evict_content_frame(window_id: i64):
+        """Give back and drop the kept content picture of a closed window."""
+        self.kept_content.drop_window(window_id)

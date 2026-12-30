@@ -1,0 +1,225 @@
+# Cross-Platform Layout, Breakpoint, Scale & Terminal Acceptance Tests (L01, L02)
+#
+# Verifies Sections 3, 4, 8, and 12 (L01, L02) of:
+# doc/03_plan/ui/simple_ui_across_terminals_desktop_mobile_simpleos_2026-12-27.md
+
+use std.spec.{describe, it, expect}
+use common.ui.viewport.{new_viewport}
+use common.ui.profile.{
+    SizeClass, Orientation,
+    compute_profile, terminal_breakpoints, terminal_height_breakpoints, classify
+}
+use common.ui.form_factor.{compute_form_factor}
+use common.ui.adaptive_scaffold.{
+    NavItem,
+    ADAPTIVE_NAV_RAIL_WIDTH,
+    ADAPTIVE_NAV_SIDEBAR_WIDTH,
+    choose_nav_pattern,
+    resolve_adaptive_layout,
+    adaptive_nav_scaffold,
+    adaptive_workspace_scaffold,
+    list_detail_scaffold
+}
+use common.ui.mobile_a2ui_host.{
+    MobileA2uiHost,
+    mobile_a2ui_adapt_form_factor,
+    mobile_a2ui_select_nav_pattern
+}
+use common.ui.embedded_runtime.{MobilePlatformTarget, MobileGuiBackendKind}
+use common.ui.android.types.{AndroidDisplayMetrics, AndroidWindowInsets}
+use common.ui.android.insets.{
+    density_to_scale_permille,
+    physical_to_logical_permille,
+    logical_to_physical_edge_permille,
+    physical_hit_to_logical_permille,
+    union_window_insets,
+    android_form_factor
+}
+use std.gc_async_mut.ui.android_vulkan_host.{AndroidVulkanGuiHost}
+use common.ui.layout.{
+    compute_layout_for_profile,
+    find_rect
+}
+use common.layout.constraint_space.{ui_constraint_space_pixels}
+use common.ui.builder.{
+    column, row, label, button, text_field,
+    with_responsive_layout, with_responsive_columns,
+    with_show_when_at_most, with_show_when_at_least, with_show_when_orientation,
+    TabItem, keyed_tabs, keyed_tabs_reorder, keyed_tabs_close,
+    adaptive_pair, with_app_header, lint_portable_ui_tree
+}
+
+fn _nav_items() -> [NavItem]:
+    [
+        NavItem(id: "nav_notes", label: "Notes", icon: "notes", action: "nav.notes"),
+        NavItem(id: "nav_search", label: "Search", icon: "search", action: "nav.search")
+    ]
+
+describe "L01 Section 8 worked layout checks and unified A2UI agreement":
+    it "390x460 portrait touch selects bottom nav and single detail in both scaffold and A2UI":
+        val vp = new_viewport(390, 460, "gui")
+        val ff = compute_form_factor(vp, "android", true)
+        val dec = resolve_adaptive_layout(ff, true, true)
+        expect(dec.nav_pattern).to_equal("bottom")
+        expect(dec.two_pane).to_equal(false)
+        expect(dec.list_detail_mode).to_equal("single_detail")
+        expect(mobile_a2ui_select_nav_pattern(ff)).to_equal("bottom")
+        val a2ui_adapt = mobile_a2ui_adapt_form_factor(
+            MobilePlatformTarget.Android, MobileGuiBackendKind.PureSimpleVulkan, 390, 460, 1000
+        )
+        expect(a2ui_adapt.nav_pattern).to_equal("bottom")
+        expect(a2ui_adapt.two_pane).to_equal(false)
+        val built = adaptive_nav_scaffold("l01_390_460", _nav_items(), label("l01_c1", "Body"), ff)
+        expect(built.get_prop("nav_pattern")).to_equal("bottom")
+
+    it "900x390 landscape touch selects rail and single detail (height < 480 blocks split)":
+        val vp = new_viewport(900, 390, "gui")
+        val ff = compute_form_factor(vp, "android", true)
+        val dec = resolve_adaptive_layout(ff, true, true)
+        expect(dec.nav_pattern).to_equal("rail")
+        expect(dec.nav_width).to_equal(ADAPTIVE_NAV_RAIL_WIDTH)
+        expect(dec.two_pane).to_equal(false)
+        expect(dec.list_detail_mode).to_equal("single_detail")
+        val a2ui_adapt = mobile_a2ui_adapt_form_factor(
+            MobilePlatformTarget.Android, MobileGuiBackendKind.PureSimpleVulkan, 900, 390, 1000
+        )
+        expect(a2ui_adapt.nav_pattern).to_equal("rail")
+        expect(a2ui_adapt.two_pane).to_equal(false)
+        val ld = list_detail_scaffold("l01_ld_900_390", label("l01_l1", "L"), label("l01_d1", "D"), ff, true)
+        expect(ld.get_prop("list_detail")).to_equal("single_detail")
+
+    it "840x600 selects 72u rail + 768u for two panes; 959 vs 960 transitions to 240u sidebar":
+        val ff_840 = compute_form_factor(new_viewport(840, 600, "gui"), "linux", false)
+        val d_840 = resolve_adaptive_layout(ff_840, true, true)
+        expect(d_840.nav_pattern).to_equal("rail")
+        expect(d_840.nav_width).to_equal(72)
+        expect(d_840.content_width).to_equal(768)
+        expect(d_840.two_pane).to_equal(true)
+
+        val ff_959 = compute_form_factor(new_viewport(959, 600, "gui"), "linux", false)
+        val d_959 = resolve_adaptive_layout(ff_959, true, true)
+        expect(d_959.nav_pattern).to_equal("rail")
+        expect(d_959.two_pane).to_equal(true)
+
+        val ff_960 = compute_form_factor(new_viewport(960, 600, "gui"), "linux", false)
+        val d_960 = resolve_adaptive_layout(ff_960, true, true)
+        expect(d_960.nav_pattern).to_equal("sidebar")
+        expect(d_960.nav_width).to_equal(ADAPTIVE_NAV_SIDEBAR_WIDTH)
+        expect(d_960.content_width).to_equal(720)
+        expect(d_960.two_pane).to_equal(true)
+
+        val ws_960 = adaptive_workspace_scaffold("l01_ws_960", _nav_items(), label("l01_wl", "L"), label("l01_wd", "D"), ff_960, true)
+        expect(ws_960.get_prop("nav_pattern")).to_equal("sidebar")
+        expect(ws_960.get_prop("two_pane")).to_equal("true")
+
+    it "1200 physical px at 420 dpi classifies Compact (457 dp) across profile and AndroidVulkanGuiHost":
+        val permille = density_to_scale_permille(420)
+        expect(permille).to_equal(2625)
+        val logical_w = physical_to_logical_permille(1200, permille)
+        expect(logical_w).to_equal(457)
+        expect(logical_to_physical_edge_permille(logical_w, permille, 1200)).to_equal(1200)
+        val (hit_lx, hit_ly) = physical_hit_to_logical_permille(1200, 525, permille)
+        expect(hit_lx).to_equal(457)
+        expect(hit_ly).to_equal(200)
+
+        val metrics = AndroidDisplayMetrics(width_px: 1200, height_px: 2400, density_dpi: 420, refresh_hz: 60)
+        val ff = android_form_factor(metrics)
+        expect(ff.layout.horizontal).to_equal(SizeClass.Compact)
+        expect(ff.layout.width).to_equal(457)
+
+        var host = AndroidVulkanGuiHost.create(true)
+        host.surface_w = 1200
+        host.surface_h = 2400
+        host._recompute_safe_viewport()
+        host.set_display_metrics(metrics)
+        val (host_lw, _) = host.logical_viewport_size()
+        expect(host_lw).to_equal(457)
+
+    it "unions overlapping safe insets with component-wise maximum":
+        val a = AndroidWindowInsets(left: 10, top: 48, right: 0, bottom: 32, cutout_top: 64, ime_bottom: 0)
+        val b = AndroidWindowInsets(left: 24, top: 36, right: 16, bottom: 20, cutout_top: 40, ime_bottom: 300)
+        val u = union_window_insets(a, b)
+        expect(u.left).to_equal(24)
+        expect(u.top).to_equal(48)
+        expect(u.right).to_equal(16)
+        expect(u.bottom).to_equal(32)
+        expect(u.cutout_top).to_equal(64)
+        expect(u.ime_bottom).to_equal(300)
+
+describe "L01 Responsive layout resolution before measurement":
+    it "switches vbox/hbox and omits hidden subtrees from computed rectangles":
+        val compact_only = with_show_when_at_most(label("resp_compact_only", "Compact"), SizeClass.Compact)
+        val expanded_only = with_show_when_at_least(label("resp_expanded_only", "Expanded"), SizeClass.Expanded)
+        val container = with_responsive_layout(
+            column("resp_root", [compact_only, expanded_only]),
+            "vbox", "hbox", "hbox"
+        )
+
+        val p_compact = compute_profile(new_viewport(400, 700, "gui"))
+        val rects_compact = compute_layout_for_profile(container, 0, 0, ui_constraint_space_pixels(400, 700, 1000, 0), p_compact)
+        expect(find_rect(rects_compact, "resp_compact_only").is_some()).to_equal(true)
+        expect(find_rect(rects_compact, "resp_expanded_only").is_none()).to_equal(true)
+
+        val p_expanded = compute_profile(new_viewport(1000, 700, "gui"))
+        val rects_expanded = compute_layout_for_profile(container, 0, 0, ui_constraint_space_pixels(1000, 700, 1000, 0), p_expanded)
+        expect(find_rect(rects_expanded, "resp_compact_only").is_none()).to_equal(true)
+        expect(find_rect(rects_expanded, "resp_expanded_only").is_some()).to_equal(true)
+
+describe "L02 Independent TUI column and row classification":
+    it "classifies terminal columns (80/160) and rows (24/40) independently":
+        val p_40_12 = compute_profile(new_viewport(40, 12, "tui"))
+        expect(p_40_12.horizontal).to_equal(SizeClass.Compact)
+        expect(p_40_12.vertical).to_equal(SizeClass.Compact)
+
+        val p_79_23 = compute_profile(new_viewport(79, 23, "tui"))
+        expect(p_79_23.horizontal).to_equal(SizeClass.Compact)
+        expect(p_79_23.vertical).to_equal(SizeClass.Compact)
+
+        val p_80_24 = compute_profile(new_viewport(80, 24, "tui"))
+        expect(p_80_24.horizontal).to_equal(SizeClass.Regular)
+        expect(p_80_24.vertical).to_equal(SizeClass.Regular)
+
+        val p_159_39 = compute_profile(new_viewport(159, 39, "tui"))
+        expect(p_159_39.horizontal).to_equal(SizeClass.Regular)
+        expect(p_159_39.vertical).to_equal(SizeClass.Regular)
+
+        val p_160_40 = compute_profile(new_viewport(160, 40, "tui"))
+        expect(p_160_40.horizontal).to_equal(SizeClass.Expanded)
+        expect(p_160_40.vertical).to_equal(SizeClass.Expanded)
+
+        val p_79_40 = compute_profile(new_viewport(79, 40, "tui"))
+        expect(p_79_40.horizontal).to_equal(SizeClass.Compact)
+        expect(p_79_40.vertical).to_equal(SizeClass.Expanded)
+
+describe "Section 3 Keyed tabs, adaptive_pair, with_app_header and portability lint":
+    it "preserves immutable document key across reorder and close":
+        val items = [
+            TabItem(key: "doc-a", label: "Notes", closable: true, dirty: false),
+            TabItem(key: "doc-b", label: "Draft", closable: true, dirty: true),
+            TabItem(key: "doc-c", label: "Spec", closable: true, dirty: false)
+        ]
+        val reordered = keyed_tabs_reorder(items, 0, 2)
+        expect(reordered[0].key).to_equal("doc-b")
+        expect(reordered[2].key).to_equal("doc-a")
+        val tabs_node = keyed_tabs("kt_1", reordered, "doc-b")
+        expect(tabs_node.get_prop("active_tab_key")).to_equal("doc-b")
+
+        val (after_close, next_active) = keyed_tabs_close(reordered, "doc-b", "doc-a")
+        expect(after_close.len()).to_equal(2)
+        expect(next_active).to_equal("doc-b")
+
+        val (after_close_active, fallback_active) = keyed_tabs_close(after_close, "doc-b", "doc-b")
+        expect(after_close_active.len()).to_equal(1)
+        expect(fallback_active).to_equal("doc-c")
+
+    it "rejects duplicate header ownership and reports portability lint findings":
+        val find_w = text_field("dup_id", "", "Find")
+        val dup_btn = button("dup_id", "New", "note.new")
+        val ws = adaptive_pair("ap_ws", label("ap_list", "List"), label("ap_ed", "Ed"), true)
+        val shell = with_app_header(ws, None, Some(find_w), [dup_btn])
+        expect(shell.get_prop("header_error")).to_contain("duplicate header ownership")
+
+        var unlabeled_icon_btn = button("bad_icon_btn", "", "do.thing")
+        unlabeled_icon_btn = unlabeled_icon_btn.set_prop("hover_only", "true")
+        val findings = lint_portable_ui_tree(column("lint_root", [unlabeled_icon_btn]))
+        expect(findings.len() >= 2).to_equal(true)

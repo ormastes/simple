@@ -1,0 +1,31 @@
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+"""
+# The self-hosted interpreter writes and reads a Vulkan buffer
+
+Reproducer for pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11: a
+self-hosted `simple run` stopped with "unbound extern function:
+rt_vulkan_is_available".
+The compiler is SIMPLE_NATIVE_COMPILER, else SIMPLE_TEST_BINARY, else the binary that runs the spec.
+The Rust bootstrap seed is not a native builder: with it the case fails and says so.
+SIMPLE_VULKAN_PROVIDER_PATH names the provider library if it is not in build/providers
+(scripts/bootstrap/build-vulkan-runtime-provider.shs). Any Vulkan driver will do, the software
+driver lavapipe too. Nothing is skipped: without a driver or the library the case fails and says so.
+"""
+use std.spec.{describe, it, expect, fail}
+use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
+use std.io_runtime.{env_get_or, process_run_timeout}
+
+describe "Vulkan in the self-hosted interpreter":
+    it "gives back the bytes that were written to a buffer":
+        val compiler = env_get_or("SIMPLE_NATIVE_COMPILER", env_get_or("SIMPLE_TEST_BINARY", self_exe_path() ?? ""))
+        val (_, version_err, version_code) = process_run_timeout("env", ["SIMPLE_RUST_SEED_WARNING=1", compiler, "--version"], 20000)
+        if version_code != 0 or version_err.contains("bootstrap seed"):
+            fail("no self-hosted compiler: '{compiler}' is the bootstrap seed or does not start; name one in SIMPLE_NATIVE_COMPILER")
+            return
+        # The test runner exports itself as SIMPLE_BINARY; the child must be its own.
+        val (out, _, code) = process_run_timeout("env", ["SIMPLE_BINARY=" + compiler, compiler, "run", "test/fixtures/compiler/interpreter_vulkan_buffer/main.spl"], 200000)
+        if out.contains("init false"):
+            fail("Vulkan does not start: it needs a Vulkan driver (a GPU's, or Mesa lavapipe, lvp_icd.json) and the provider library (build/providers or SIMPLE_VULKAN_PROVIDER_PATH)")
+            return
+        expect(code).to_equal(0)
+        expect(out).to_contain("init true\nhandle true\nwrite true\nread 4 17 34 51 68\nfree true\n")

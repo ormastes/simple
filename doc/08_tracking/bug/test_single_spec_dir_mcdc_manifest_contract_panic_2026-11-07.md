@@ -1,7 +1,7 @@
 # Plain `test` on a 1-spec dir panics "invalid MC/DC manifest contract"
 
 - **ID:** `test_single_spec_dir_mcdc_manifest_contract_panic_2026-11-07`
-- **Status:** fix-implemented-verification-pending
+- **Status:** verification_pending
 - **Priority:** P2
 - **Area:** `src/lib/nogc_sync_mut/test_runner/` (MC/DC manifest handling, interpreter route)
 
@@ -83,3 +83,9 @@ and guard passes do not establish closure. This is not a fixed/landed claim.
 - `test/02_integration/app/test_runner/interpreter_mcdc_manifest_prevention_spec.spl` errored before running examples (`0 executed`, `64.79s`, `RC=1`, Phase 1 MinGW seed `cb5ad2288056`, sha256 `c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`): `Module "app.test_runner_new" does not export 'test_executor_parsing'` (`build_coverage_wrapper` / `coverage_wrapper_suffix` moved to `src/app/test_runner/nogc_sync_mut/test_executor_parsing.spl`).
 - `test/01_unit/lib/test_runner_mcdc_manifest_absent_spec.spl` carries `@tag:unix` and invokes `/bin/mkdir`.
 - `test/02_integration/app/test_runner/interpreter_mcdc_manifest_acceptance.spl` (4 child-run examples: `on`/`dynamic` x pass/fail) requires `SIMPLE_MCDC_TEST_RUNNER` + `SIMPLE_MCDC_TEST_RUNNER_SHA256` pointing to the Stage 2/4 pure-Simple Windows full CLI. Kept `verification_pending` with Wave 3 v2 acceptance/receipt/blocker backfill (`p5_laneb_20261218_mcdc_prev`).
+
+## 2026-12-23 w5a-lane3 Update (`63867a0a3d88bc791b760e216578efddff020026`)
+
+- `P3A` (`66a954badd2d8256bacdff5fa3aaa0f88faa0ef755561601dfdc71dbcb9f24cd`) is slim-core (`CORE-E-OPTIONAL-TOOL`, lacks `simple_test_runner.exe`), so `interpreter_mcdc_manifest_acceptance.spl` was NOT run (no seed fallback allowed).
+- `SEED` (`f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`) `--mode=interpreter` (`stage=seed`) passed `interpreter_mcdc_manifest_reproducer_spec.spl` (`3/3`) and `interpreter_mcdc_manifest_prevention_spec.spl` (`6/6`).
+- Historical fail receipt `w3a_20261219_mcdc_accept_s2_timeout` preserved as `fail`; normalized `route_ref` (`win_interp`, `win_stage2_4_cli`); kept `verification_pending` for `5C-3c` (`P4` release CLI). Evidence: `doc/08_tracking/evidence/wave5a_lane3_2026-12-23.md`.

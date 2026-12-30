@@ -33,17 +33,17 @@ use std.nogc_sync_mut.io_runtime.{env_get_opt}
 # this same file-direct spelling from inside 10.frontend.
 use compiler.blocks.value.{BlockValue}
 
-extern fn rt_enum_payload(value: TypeKind) -> i64
-extern fn rt_enum_discriminant(value: TypeKind) -> i64
+extern fn rt_enum_payload<T>(value: T) -> i64
+extern fn rt_enum_discriminant<T>(value: T) -> i64
 @unsafe(reason: "caller proves live tuple variant and index-to-T schema; nil means absent", capabilities: [ffi])
 extern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T?
 extern fn rt_println(msg: text)
 
 # T is the selected variant's slot type; the tuple is borrowed from its live owner.
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_tuple_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_tuple_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "type_erasure"])
 @always_inline
-fn _sffi_tuple_get<T>(tuple: i64, index: i64) -> T?:
-    unsafe(capabilities: [ffi]):
+fn _sffi_tuple_get<T>(tuple: any, index: i64) -> T?:
+    unsafe(capabilities: [ffi, type_erasure]):
         rt_tuple_get<T>(tuple, index)
 
 fn parser_types_trace_enabled() -> bool:
@@ -115,6 +115,47 @@ pub fn parser_type_written_any_spans_v1(type_: Type) -> [Span]:
                 spans = spans.push(nested_span)
         case TypeKind.Infer | TypeKind.Error: pass
     spans
+
+# The text two parameter types share exactly when they are written the same:
+# the overload key of a callable. An array's size expression is reduced to
+# sized / unsized.
+pub fn parser_type_signature_text_v1(type_: Type) -> text:
+    match type_.kind:
+        case TypeKind.Named(name, arguments):
+            if arguments.len() == 0:
+                return name
+            var named_text = name + "<"
+            for argument in arguments:
+                named_text = named_text + parser_type_signature_text_v1(argument) + ","
+            named_text + ">"
+        case TypeKind.Tuple(elements):
+            var tuple_text = "("
+            for element in elements:
+                tuple_text = tuple_text + parser_type_signature_text_v1(element) + ","
+            tuple_text + ")"
+        case TypeKind.Union(elements):
+            var union_text = "union("
+            for element in elements:
+                union_text = union_text + parser_type_signature_text_v1(element) + "|"
+            union_text + ")"
+        case TypeKind.Function(parameters, result):
+            var function_text = "fn("
+            for parameter in parameters:
+                function_text = function_text + parser_type_signature_text_v1(parameter) + ","
+            function_text + ")->" + parser_type_signature_text_v1(result)
+        case TypeKind.Array(inner, size):
+            "[" + parser_type_signature_text_v1(inner) + (if size.is_some(): ";n]" else: "]")
+        case TypeKind.Optional(inner): parser_type_signature_text_v1(inner) + "?"
+        case TypeKind.Reference(inner, mutable): (if mutable: "&mut " else: "&ref ") + parser_type_signature_text_v1(inner)
+        case TypeKind.Pointer(inner, mutable): (if mutable: "*mut " else: "*const ") + parser_type_signature_text_v1(inner)
+        case TypeKind.Atomic(inner): "@" + parser_type_signature_text_v1(inner)
+        case TypeKind.Isolated(inner): "iso " + parser_type_signature_text_v1(inner)
+        case TypeKind.Projection(inner, member): parser_type_signature_text_v1(inner) + "." + member
+        case TypeKind.Weak(inner): "-" + parser_type_signature_text_v1(inner)
+        case TypeKind.Unique(inner): "&" + parser_type_signature_text_v1(inner)
+        case TypeKind.Shared(inner): "*" + parser_type_signature_text_v1(inner)
+        case TypeKind.Infer: "_"
+        case TypeKind.Error: "!"
 
 # Keep multi-field TypeKind extraction beside its owner.  Consumers that also
 # import HirTypeKind have a colliding Named variant on stage4.
@@ -527,8 +568,9 @@ fn tensorsuffix_from_string(text: text) -> TensorSuffix:
 fn tensorsuffix_parse_int(value: text) -> i64:
         var result = 0
         var i = 0
-        while i < value.len():
-            val code = value[i].ord()
+        val n = value.byte_len()
+        while i < n:
+            val code = value.byte_at(i)
             if code >= 48 and code <= 57:
                 result = result * 10 + (code - 48)
             i = i + 1
@@ -552,6 +594,26 @@ struct Expr:
     # True only on the MethodCall desugared from the arrow update `x->m()`
     # (`x = x.m()`), so the type checker can name `->` on a mismatch.
     arrow_update: bool = false
+    # True only on the Lambda that a trailing colon block (`it "x":`) becomes,
+    # so a write to an enclosing local can be told from one in a closure.
+    colon_block: bool = false
+
+# `x.<this>()` is true when `x?` would leave the function: Err, or an absent
+# optional. Written only by the AST bridge ('$' cannot occur in a source
+# identifier), which runs the pending defers before that exit.
+pub val TRY_EXITS_METHOD: text = "__simple$try_exits"
+
+# `x.<this>(block)` is `x` as the receiver of `x?.member` in a function with
+# pending defers. `block` runs them; HIR lowering puts it before the exit of an
+# Err, or drops it when the link navigates an optional.
+pub val CHAIN_DEFER_METHOD: text = "__simple$chain_defer"
+
+# Markers emitted by the AST bridge around a function's unreachable-on-normal-flow
+# defer cleanup sequence. MIR lowering turns them into labeled block boundaries
+# (`__simple_defer_cleanup` and `__simple_defer_cleanup_end`) with no runtime call;
+# denying AOP advice routes its Err return through that region so pending defers run.
+pub val DEFER_CLEANUP_BEGIN_METHOD: text = "__simple$defer_cleanup_begin"
+pub val DEFER_CLEANUP_END_METHOD: text = "__simple$defer_cleanup_end"
 
 """Expression kind."""
 enum ExprKind:
@@ -799,6 +861,8 @@ struct Stmt:
     # Preserve authored .? before the bridge coalesces it with the synthetic
     # presence operation of an if-val/while-val binding.
     binding_explicit_presence: bool = false
+    # A `val` that stands for `fn NAME(...)`: NAME is in scope in its own body.
+    binds_named_fn: bool = false
 
 pub fn expr_kind(expr: Expr) -> ExprKind:
     expr.kind

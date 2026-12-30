@@ -1,0 +1,50 @@
+# @cover src/compiler/70.backend/backend/mir_to_llvm_helpers.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+# @cover src/compiler/70.backend/arch_rules.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Backend text literals interpolate register names and predicate text
+
+`{{` in a double-quoted string literal emits a literal `{` without starting
+interpolation, so `"{{name}}"` returned `"{name}"` and `"pc{{pred_str}}"`
+returned `"pc{pred_str}"`. These checks verify that `constraint_location`
+returns `"{eax}"` for `AsmLocation.RegSpec("eax")` and that the three
+`70.backend` sites use raw braces around the interpolated/concatenated value,
+while intentional LLVM clobber/metadata brace escapes remain intact.
+"""
+use std.spec.{describe, it, expect}
+use app.io.mod.{file_read}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.frontend.parser_types_expr.{AsmLocation}
+
+describe "70.backend brace interpolation":
+    it "formats named inline-asm register constraints as {reg}":
+        var translator = MirToLlvm.create("test.regspec", CodegenTarget.X86_64, nil)
+        val constraint = translator.constraint_location(AsmLocation.RegSpec("eax"))
+        expect(constraint).to_equal(r"{eax}")
+        expect(constraint).to_not_contain(r"{name}")
+        expect(translator.constraint_location(AsmLocation.RegSpec("rax"))).to_equal(r"{rax}")
+        expect(translator.constraint_location(AsmLocation.Reg)).to_equal("r")
+        expect(translator.constraint_location(AsmLocation.Mem)).to_equal("m")
+        expect(translator.constraint_location(AsmLocation.Imm)).to_equal("i")
+
+    it "uses raw braces instead of doubled-brace escapes at all 3 backend sites":
+        val helpers = file_read("src/compiler/70.backend/backend/mir_to_llvm_helpers.spl")
+        val asm_helpers = file_read("src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl")
+        val arch_rules = file_read("src/compiler/70.backend/arch_rules.spl")
+        val lb = r"{"
+        val rb = r"}"
+        val q = "\""
+        expect(helpers.contains(r"{{name}}")).to_equal(false)
+        expect(helpers.contains("r{q}{lb}{q} + name + r{q}{rb}{q}")).to_equal(true)
+        expect(asm_helpers.contains(r"{{name}}")).to_equal(false)
+        expect(asm_helpers.contains("r{q}{lb}{q} + name + r{q}{rb}{q}")).to_equal(true)
+        expect(arch_rules.contains(r"pc{{pred_str}}")).to_equal(false)
+        expect(arch_rules.contains("{q}pc{q} + r{q}{lb}{q} + pred_str + r{q}{rb}{q}")).to_equal(true)
+
+    it "preserves intentional doubled braces in LLVM clobber and metadata literals":
+        val agg = file_read("src/compiler/70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl")
+        val ir_builder = file_read("src/compiler/70.backend/backend/llvm_ir_builder.spl")
+        expect(agg.contains(r"~{{memory}}")).to_equal(true)
+        expect(ir_builder.contains(r"!{{null}}")).to_equal(true)

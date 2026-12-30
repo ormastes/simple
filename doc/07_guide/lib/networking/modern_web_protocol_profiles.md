@@ -6,8 +6,8 @@ This guide separates codec/profile support from live transport readiness.
 |---|---|---|
 | HTTP/2 | Typed bounded frame parsing, strict SETTINGS/WINDOW_UPDATE values, bounded increasing client-stream registry, overflow rejection, cancellation | Profile available; a live TLS/ALPN server requires its own evidence |
 | HTTP/3 | Bounded frame parsing and atomic SETTINGS admission | Codec/profile only |
-| QUIC | Bounded long-header admission, Version Negotiation emission, Initial key primitives, bounded contiguous CRYPTO storage | Authenticated transport blocked |
-| H3 server | Compatibility type only | Terminally closed; no accept, event, or write is advertised |
+| QUIC | Bounded long-header admission, Version Negotiation emission, TLS 1.3 handshake, protected application data, bounded contiguous CRYPTO storage | Not ready for use, only specs start it |
+| H3 server | `H3Server` answers one connection over UDP | Not ready for use, only specs start it |
 
 ## HTTP/2 parser contract
 
@@ -44,7 +44,9 @@ and Finished-shaped state transitions are disabled. CRYPTO accumulation is
 contiguous-only and capped at one MiB; cancellation is terminal and releases
 stream and reassembly ownership.
 
-Do not enable `QuicProvider.Available`, advertise H3, or label UDP carriage as
-a QUIC handshake until the prerequisites in
-`doc/08_tracking/bug/quic_h3_transport_tls_blocker_2026-08-20.md` pass with an
-authenticated handshake and behaviorally exercised application data.
+Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise
+H3. Missing are ACK frames and repeated packets, more than 100 streams on a
+connection or 64 KiB on a stream, more than one connection for a server,
+request bodies that are not UTF-8, and answers to refused requests. The list is
+kept in the tracking row `http3_server_is_not_complete_2026-12-26`. Use the HTTP/1.1
+and HTTP/2 servers.

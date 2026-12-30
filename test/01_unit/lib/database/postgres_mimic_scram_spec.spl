@@ -1,0 +1,59 @@
+"""SCRAM-SHA-256 server exchange against the RFC 7677 section 3 example."""
+
+use std.spec
+use std.database.postgres_mimic.scram.{PgScramExchange, PgScramVerifier,
+    pg_scram_make_verifier, pg_scram_parse_verifier, pg_scram_parse_users}
+use std.common.base_encoding.base64.{base64_decode_bytes}
+
+val CLIENT_FIRST = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+val SERVER_NONCE = "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+val FINAL_BARE = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+val PROOF = ",p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+# StoredKey and ServerKey of the RFC's password "pencil", from python hashlib.
+val VERIFIER = "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU="
+
+fn exchange(user: text) -> PgScramExchange:
+    val users = pg_scram_parse_users("# comment\n\nuser:" + VERIFIER + "\n").unwrap()
+    PgScramExchange.start(users, user, base64_decode_bytes("c2VjcmV0"))
+
+describe "Postgres mimic SCRAM-SHA-256":
+    it "derives the verifier PostgreSQL would store":
+        expect(pg_scram_make_verifier("pencil", base64_decode_bytes("W22ZaJ0SNY7soEsUEjb6gQ=="))).to_equal(VERIFIER)
+
+    it "accepts the RFC 7677 proof and answers with its server signature":
+        var server = exchange("user")
+        expect(server.first(CLIENT_FIRST, SERVER_NONCE).unwrap()).to_equal(
+            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+        expect(server.finish(FINAL_BARE + PROOF) ?? "refused").to_equal("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+
+    it "refuses a wrong proof, another nonce, another header and a truncated proof":
+        for final_message in [
+                FINAL_BARE + ",p=dHzbXapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=",
+                "c=biws,r=rOprNGfwEbeRWgbNEkqO" + PROOF,
+                "c=eSws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0" + PROOF,
+                FINAL_BARE + ",p=dHzb", FINAL_BARE, ""]:
+            var server = exchange("user")
+            server.first(CLIENT_FIRST, SERVER_NONCE)
+            expect(server.finish(final_message).is_none()).to_equal(true)
+        # No client-first message was seen.
+        expect(exchange("user").finish(FINAL_BARE + PROOF).is_none()).to_equal(true)
+
+    it "gives an unknown user a stable salt and then refuses":
+        var once = exchange("nobody")
+        var again = exchange("nobody")
+        val challenge = once.first(CLIENT_FIRST, SERVER_NONCE).unwrap()
+        expect(again.first(CLIENT_FIRST, SERVER_NONCE).unwrap()).to_equal(challenge)
+        expect(challenge).to_end_with(",i=4096")
+        expect(exchange("other").first(CLIENT_FIRST, SERVER_NONCE).unwrap() == challenge).to_equal(false)
+        expect(once.finish(FINAL_BARE + PROOF).is_none()).to_equal(true)
+
+    it "refuses channel binding and authorization identities":
+        expect(exchange("user").first("p=tls-server-end-point,,n=,r=abc", SERVER_NONCE).is_err()).to_equal(true)
+        expect(exchange("user").first("n,a=admin,n=,r=abc", SERVER_NONCE).is_err()).to_equal(true)
+        expect(exchange("user").first("n,,n=,r=", SERVER_NONCE).is_err()).to_equal(true)
+
+    it "rejects a user file that is empty, malformed or weak":
+        expect(pg_scram_parse_users("").is_err()).to_equal(true)
+        expect(pg_scram_parse_users("user:pencil").is_err()).to_equal(true)
+        expect(pg_scram_parse_users(":" + VERIFIER).is_err()).to_equal(true)
+        expect(pg_scram_parse_verifier(VERIFIER.replace("4096", "1")).is_none()).to_equal(true)

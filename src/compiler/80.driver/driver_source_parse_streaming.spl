@@ -3,7 +3,7 @@ use compiler.common.driver_source_file.{source_file_with_manifest_evidence_v1}
 
 use compiler.driver.cache.tldr_layout_v1.{tldr_dir_v1}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
-use std.io_runtime.{env_set, exit}
+use std.io_runtime.{env_set, exit, file_read}
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use compiler.driver.driver_types.{CompileContext}
 use compiler.driver.driver_native_objectless_proof.{driver_native_parser_can_persist_objectless, driver_native_objectless_proof_key, driver_native_retained_objectless_proofs}
@@ -51,7 +51,9 @@ use compiler.driver.driver_worker_surface_closure_v1.{worker_surface_closure_sel
     worker_surface_restrict_claims_v1, worker_surface_text_v1, worker_surface_counters_v1,
     worker_mir_scoped_targets_v1, worker_surface_import_closure_v1,
     worker_hir_restrict_loads_v1, source_path_by_canonical_map_v1,
-    worker_source_may_declare_advice_v1, worker_unit_pick_order_v1, worker_unit_pick_with_cycle_peers_v1,
+    worker_source_may_declare_advice_v1, worker_declared_nominal_names_v1,
+    worker_impl_target_names_v1, worker_split_impl_sibling_paths_v1,
+    worker_unit_pick_order_v1, worker_unit_pick_with_cycle_peers_v1,
     worker_admitted_edges_v1, worker_admitted_edges_selected_v1, worker_admitted_closure_v1, worker_admitted_order_v1,
     worker_admitted_error_v1, WorkerAdmittedGraphV1}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_bind_row_identity,
@@ -67,6 +69,7 @@ use compiler.driver.driver_tldr_frozen_surface_route_v1.{tldr_frozen_surface_lan
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_closure_incomplete_publish_v1,
     native_file_worker_unit_active_v1, native_file_worker_batch_v1, NATIVE_FILE_WORKER_ONLY_PATHS_ENV_V1,
     native_file_unit_tldr_root_v1, native_file_unit_tldr_route_error_v1, NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1}
+use compiler.driver.driver_build.native_file_worker_atomic_write.{native_file_worker_atomic_write_v1}
 use compiler.frontend.frontend_shared_parse_cas_v1.{frontend_shared_parse_promote_transient_owner_v1}
 use compiler.frontend.frontend_spab_cache_v1.{
     frontend_spab_enabled_v1, frontend_spab_set_attached_packs_v1,
@@ -143,8 +146,153 @@ use compiler.driver.driver_source_parse_support.{
 use compiler.driver.driver_unit_order_index_v1.{unit_admitted_graph_v1, unit_order_index_enabled_v1,
     UNIT_ORDER_INDEX_ENV_V1, UNIT_ORDER_SKIP_FRESH_ENV_V1, unit_order_skip_fresh_enabled_v1,
     unit_order_fresh_flags_v1, unit_order_skip_fresh_order_v1}
+use compiler.driver.driver_build.unit_resume_record_v1.{unit_resume_dir_from_env_v1,
+    unit_order_resume_adopt_v1, unit_order_resume_note_picks_v1}
+use compiler.driver.driver_build.smf_staged_parts_v1.{smf_effective_output_is_both_v1}
 
 var _worker_readiness_edges_reported_v1: bool = false
+
+fn _driver_streaming_fp_safe_v1(fp: text) -> bool:
+    if fp == "":
+        return false
+    var i = 0
+    while i < fp.byte_len():
+        val b = fp.byte_at(i)
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _driver_streaming_has_delim_v1(s: text, with_tab: bool) -> bool:
+    if s.contains("\n") or s.contains("\r"):
+        return true
+    with_tab and s.contains("\t")
+
+fn _driver_streaming_load_advice_paths_v1(queue_dir: text, fp: text, source_paths: [text],
+        source_contents: [text]) -> [text]:
+    val count = source_paths.len()
+    val use_cache = queue_dir != "" and _driver_streaming_fp_safe_v1(fp)
+    val cache_path = if use_cache: "{queue_dir}/.advice_paths.{fp}.idx" else: ""
+    val header = "v1:{fp}:{count}"
+    if use_cache and file_exists(cache_path):
+        val raw = file_read(cache_path)
+        val lines = raw.split("\n")
+        if lines.len() >= 2 and lines[0] == header and lines[lines.len() - 1] == "end":
+            var cached: [text] = []
+            var seen_cached: Dict<text, bool> = {}
+            var li = 1
+            while li < lines.len() - 1:
+                val ap = lines[li]
+                if ap != "" and not seen_cached.contains_key(ap):
+                    seen_cached[ap] = true
+                    cached.push(ap)
+                li = li + 1
+            return cached
+    var out: [text] = []
+    var seen_out: Dict<text, bool> = {}
+    var can_write = use_cache
+    var i = 0
+    while i < count and i < source_contents.len():
+        val p = source_paths[i]
+        if worker_source_may_declare_advice_v1(source_contents[i]) and not seen_out.contains_key(p):
+            seen_out[p] = true
+            out.push(p)
+            if can_write and _driver_streaming_has_delim_v1(p, false):
+                can_write = false
+        i = i + 1
+    if can_write and not file_exists(cache_path):
+        var body = header
+        for ap in out:
+            body = body + "\n" + ap
+        body = body + "\nend"
+        val _wrote = native_file_worker_atomic_write_v1(queue_dir, cache_path, body)
+    out
+
+fn _driver_streaming_split_impl_paths_v1(queue_dir: text, fp: text, source_paths: [text],
+        source_contents: [text], target_paths: [text]) -> [text]:
+    if target_paths.len() == 0:
+        return []
+    val use_cache = queue_dir != "" and _driver_streaming_fp_safe_v1(fp)
+    if not use_cache:
+        return worker_split_impl_sibling_paths_v1(source_paths, source_contents, target_paths)
+    val count = source_paths.len()
+    val cache_path = "{queue_dir}/.split_impl.{fp}.idx"
+    val header = "v1:{fp}:{count}"
+    var target_set: Dict<text, bool> = {}
+    for tp in target_paths:
+        if tp != "":
+            target_set[tp] = true
+    var target_types: Dict<text, bool> = {}
+    var ti = 0
+    while ti < count and ti < source_contents.len():
+        if target_set.contains_key(source_paths[ti]):
+            for decl in worker_declared_nominal_names_v1(source_contents[ti]):
+                target_types[decl] = true
+            for impl_name in worker_impl_target_names_v1(source_contents[ti]):
+                target_types[impl_name] = true
+        ti = ti + 1
+    if target_types.len() == 0:
+        return []
+    if file_exists(cache_path):
+        val raw = file_read(cache_path)
+        val lines = raw.split("\n")
+        if lines.len() >= 2 and lines[0] == header and lines[lines.len() - 1] == "end":
+            var valid = true
+            var cached_siblings: [text] = []
+            var seen_siblings: Dict<text, bool> = {}
+            var li = 1
+            while li < lines.len() - 1:
+                val row = lines[li]
+                if row != "":
+                    val tab = row.index_of("\t")
+                    if tab <= 0:
+                        valid = false
+                        break
+                    val cand_path = row.substring(0, tab)
+                    if not target_set.contains_key(cand_path) and not seen_siblings.contains_key(cand_path):
+                        val types_part = row.substring(tab + 1)
+                        for ext_name in types_part.split(","):
+                            if ext_name != "" and target_types.contains_key(ext_name):
+                                seen_siblings[cand_path] = true
+                                cached_siblings.push(cand_path)
+                                break
+                li = li + 1
+            if valid:
+                return cached_siblings
+    var can_write = true
+    var body = header
+    var siblings: [text] = []
+    var sibling_set: Dict<text, bool> = {}
+    var i = 0
+    while i < count and i < source_contents.len():
+        val cand_path = source_paths[i]
+        if cand_path != "":
+            val cand_impls = worker_impl_target_names_v1(source_contents[i])
+            if cand_impls.len() > 0:
+                var cand_decl_set: Dict<text, bool> = {}
+                for cd in worker_declared_nominal_names_v1(source_contents[i]):
+                    cand_decl_set[cd] = true
+                var ext_names: [text] = []
+                var matched = false
+                for ci_name in cand_impls:
+                    if not cand_decl_set.contains_key(ci_name):
+                        ext_names.push(ci_name)
+                        if not target_set.contains_key(cand_path) and not sibling_set.contains_key(cand_path) and target_types.contains_key(ci_name):
+                            matched = true
+                if ext_names.len() > 0:
+                    if can_write and _driver_streaming_has_delim_v1(cand_path, true):
+                        can_write = false
+                    if can_write:
+                        body = body + "\n" + cand_path + "\t" + ext_names.join(",")
+                    if matched:
+                        sibling_set[cand_path] = true
+                        siblings.push(cand_path)
+        i = i + 1
+    if can_write and not file_exists(cache_path):
+        body = body + "\nend"
+        val _wrote = native_file_worker_atomic_write_v1(queue_dir, cache_path, body)
+    siblings
 
 impl CompilerDriver:
     # The streaming surface owner is intentionally committed in place.  Do not
@@ -246,16 +394,36 @@ impl CompilerDriver:
                 self.ctx.add_error(edge_result.unwrap_err())
                 return false
             admitted_graph = edge_result.unwrap()
+            # Cross-job resume: rows a previous job finished are adopted into
+            # both ledgers before the pick, so no unit runs a frontend for them.
+            val unit_resume_dir = unit_resume_dir_from_env_v1()
+            val unit_order = worker_admitted_order_v1(admitted_graph.edges)
+            val unit_resumed = unit_order_resume_adopt_v1(unit_resume_dir,
+                driver_parse_env_get_v1("SIMPLE_HIR_SHARD_QUEUE") ?? "",
+                driver_parse_env_get_v1("SIMPLE_MIR_SHARD_QUEUE") ?? "", self.ctx.native_sources_fingerprint,
+                source_paths, self.ctx.source_contents_owner, self.ctx.source_resolution_roots_owner,
+                self.ctx.options.library_mode, unit_order,
+                smf_effective_output_is_both_v1(self.ctx.options.output_format),
+                driver_parse_env_get_v1("SIMPLE_HIR_SHARD_OWNER") ?? "", self.ctx.source_identities_owner)
+            if unit_resumed.is_err():
+                self.ctx.add_error(unit_resumed.unwrap_err())
+                return false
+            if unit_resumed.unwrap() > 0:
+                print "[file-worker] unit resume adopted={unit_resumed.unwrap()}"
             val unit_batch = native_file_worker_batch_v1(driver_parse_env_get_v1("SIMPLE_HIR_SHARD_CLAIM_LIMIT") ?? "")
             val pick_result = worker_unit_pick_with_cycle_peers_v1(driver_parse_env_get_v1("SIMPLE_HIR_SHARD_QUEUE") ?? "",
                 driver_parse_env_get_v1("SIMPLE_HIR_SHARD_OWNER") ?? "", source_paths,
-                unit_order_skip_fresh_order_v1(worker_admitted_order_v1(admitted_graph.edges), unit_fresh),
+                unit_order_skip_fresh_order_v1(unit_order, unit_fresh),
                 unit_batch, admitted_graph.edges)
             if pick_result.is_err():
                 self.ctx.add_error("file-worker unit pick failed: {pick_result.unwrap_err()}")
                 return false
             val picked = pick_result.unwrap()
             print "[file-worker] unit picked={picked.len()}"
+            val _unit_resume_noted = unit_order_resume_note_picks_v1(unit_resume_dir,
+                driver_parse_env_get_v1("SIMPLE_HIR_SHARD_QUEUE") ?? "", self.ctx.native_sources_fingerprint,
+                source_paths, self.ctx.source_contents_owner, self.ctx.source_resolution_roots_owner,
+                self.ctx.options.library_mode, picked, self.ctx.source_identities_owner)
             # Import-cycle peers ride past the batch; the HIR claim limit
             # (hir_shard_begin) must admit every pick or it seals as an orphan.
             if picked.len() > unit_batch and not driver_parse_env_set_v1("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "{picked.len()}"):
@@ -264,8 +432,9 @@ impl CompilerDriver:
             if picked.len() == 0:
                 driver_parse_stdout_flush_v1()
                 driver_parse_exit_v1(0)
-            if not driver_parse_env_set_v1(NATIVE_FILE_WORKER_ONLY_PATHS_ENV_V1, picked.join("\n")):
-                self.ctx.add_error("file-worker unit target environment could not be installed")
+            val picked_paths = picked.join("\n")
+            if not driver_parse_env_set_v1(NATIVE_FILE_WORKER_ONLY_PATHS_ENV_V1, picked_paths):
+                self.ctx.add_error("file-worker unit target environment could not be installed: the module paths take {picked_paths.byte_len()} bytes and an environment value holds at most 65535; use a smaller SIMPLE_FILE_WORKER_BATCH")
                 return false
         val mir_targets = if worker_spec == "" or worker_unit:
             worker_mir_scoped_targets_v1(driver_parse_env_get_v1("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "",
@@ -326,19 +495,33 @@ impl CompilerDriver:
         var worker_needed: [bool] = []
         var worker_built: [bool] = []
         var mir_advice_paths: [text] = []
+        var mir_split_impl_paths: [text] = []
+        var mir_split_impl_set: Dict<text, bool> = {}
         if worker_closure and not frozen_tldr_route:
+            var mir_advice_set: Dict<text, bool> = {}
+            if mir_scoped:
+                val mir_queue_idx_dir = driver_parse_env_get_v1("SIMPLE_HIR_SHARD_QUEUE") ?? ""
+                val mir_sources_fp = if self.ctx.source_identities_owner.len() == source_paths.len():
+                    sha256_text(source_paths.join("\n") + "\n" + self.ctx.source_identities_owner.join(","))
+                else:
+                    self.ctx.native_sources_fingerprint
+                mir_split_impl_paths = _driver_streaming_split_impl_paths_v1(
+                    mir_queue_idx_dir, mir_sources_fp, source_paths, self.ctx.source_contents_owner, mir_targets)
+                for sp in mir_split_impl_paths:
+                    mir_split_impl_set[sp] = true
+                mir_advice_paths = _driver_streaming_load_advice_paths_v1(
+                    mir_queue_idx_dir, mir_sources_fp, source_paths, self.ctx.source_contents_owner)
+                for ap in mir_advice_paths:
+                    mir_advice_set[ap] = true
             var seeds: [bool] = []
-            var seed_index = 0
             for seed_path in source_paths:
                 if mir_scoped:
-                    # Possible AOP advice modules are seeded too: the weave
-                    # reads advice from every loaded HIR module.
-                    val is_advice = worker_source_may_declare_advice_v1(self.ctx.source_contents_owner[seed_index])
-                    if is_advice and not mir_advice_paths.contains(seed_path):
-                        mir_advice_paths.push(seed_path)
-                    seeds.push(mir_target_set.contains_key(seed_path) or is_advice)
+                    # Possible AOP advice modules and split-impl sibling
+                    # providers are seeded too: advice is collected across the
+                    # closure, and a sibling `impl T:` cannot be imported by
+                    # the file declaring `T` without an import cycle.
+                    seeds.push(mir_target_set.contains_key(seed_path) or mir_advice_set.contains_key(seed_path) or mir_split_impl_set.contains_key(seed_path))
                 else: seeds.push(worker_surface_seed_v1(worker_spec, seed_path))
-                seed_index = seed_index + 1
             if unit_tldr_on:
                 var unit_tldr_seeds: [text] = []
                 for tp in mir_targets:
@@ -347,6 +530,9 @@ impl CompilerDriver:
                 for ap in mir_advice_paths:
                     if not unit_tldr_seeds.contains(ap):
                         unit_tldr_seeds.push(ap)
+                for sp in mir_split_impl_paths:
+                    if not unit_tldr_seeds.contains(sp):
+                        unit_tldr_seeds.push(sp)
                 var unit_tldr_sources: Dict<text, text> = {}
                 var uts_i = 0
                 while uts_i < source_paths.len() and uts_i < self.ctx.source_contents_owner.len():
@@ -372,7 +558,13 @@ impl CompilerDriver:
                         unit_tldr_module_paths_v1(source_module_names, source_paths),
                         unit_tldr_sources)
                 self.unit_tldr_required_nominals_v1 = unit_tldr_plan.required_nominals_by_path
-                worker_needed = unit_tldr_needed_flags_v1(unit_tldr_plan, source_paths, mir_advice_paths)
+                var unit_tldr_extra_paths: [text] = []
+                for ap in mir_advice_paths:
+                    unit_tldr_extra_paths.push(ap)
+                for sp in mir_split_impl_paths:
+                    if not unit_tldr_extra_paths.contains(sp):
+                        unit_tldr_extra_paths.push(sp)
+                worker_needed = unit_tldr_needed_flags_v1(unit_tldr_plan, source_paths, unit_tldr_extra_paths)
                 # Imports lower no HIR here: loads are restricted to targets,
                 # advice and fallback modules below.
                 print unit_tldr_log_line_v1(unit_tldr_plan.unit_id, unit_tldr_plan.parsed,
@@ -724,10 +916,12 @@ impl CompilerDriver:
                 while ti < surface_source.len():
                     val tpath = surface_source[ti]
                     val is_target = mir_target_set.contains_key(tpath)
-                    if is_target or mir_advice_paths.contains(tpath):
+                    val is_split_impl = mir_split_impl_set.contains_key(tpath)
+                    if is_target or mir_advice_paths.contains(tpath) or is_split_impl:
                         if not surface_ready[ti]:
                             pending_surface_index = ti
                             pending_reason = if is_target: "import-closure surface missing for {tpath}"
+                                elif is_split_impl: "split impl sibling outside import closure ({tpath})"
                                 else: "aop advice outside import closure ({tpath})"
                         root_indices.push(ti)
                         if is_target and not found_targets.contains(tpath): found_targets.push(tpath)
@@ -762,6 +956,10 @@ impl CompilerDriver:
                         if not load_path_set.contains_key(ap):
                             load_path_set[ap] = true
                             load_paths.push(ap)
+                    for sp in mir_split_impl_paths:
+                        if not load_path_set.contains_key(sp):
+                            load_path_set[sp] = true
+                            load_paths.push(sp)
                     for fp in unit_tldr_plan.parse_paths:
                         if not load_path_set.contains_key(fp):
                             load_path_set[fp] = true
@@ -789,8 +987,10 @@ impl CompilerDriver:
                 for ka in mir_advice_paths:
                     keep_full_paths.push(ka)
                 for kri in root_indices:
-                    keep_full_paths.push(surface_source[kri])
-                    keep_full_paths.push(retained_surfaces.surfaces[kri].canonical_path)
+                    val kr_src = surface_source[kri]
+                    if not mir_split_impl_set.contains_key(kr_src):
+                        keep_full_paths.push(kr_src)
+                        keep_full_paths.push(retained_surfaces.surfaces[kri].canonical_path)
                 file_worker_unit_keep_full_record_v1(keep_full_paths)
                 worker_hir_restrict_loads_v1(load_paths)
                 # Unit-scoped native input facts: phase 1 no longer slices the

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Process functions refuse a pid that does not fit pid_t (runtime_pid_range_test.c),
+# for both owners of rt_process_wait: runtime_process.c and platform/unix_common.h.
+# Last stdout line: PASS / FAIL / ERROR - nothing was checked. Exit 0 / 1 / 2.
+set -u
+root=$(cd "$(dirname "$0")/../../.." && pwd) || exit 2
+cc=${CC:-clang}
+command -v "$cc" >/dev/null 2>&1 || { echo "ERROR - nothing was checked (no compiler: $cc)"; exit 2; }
+out=$(mktemp -d "${TMPDIR:-/tmp}/rt-pid-range.XXXXXX") || exit 2
+trap 'rm -rf "$out"' EXIT
+rt="$root/src/runtime"
+flags="-std=gnu11 -D_GNU_SOURCE -O1 -w -ffunction-sections -fdata-sections -I$rt -Wl,--gc-sections -Wl,--wrap=kill -Wl,--wrap=waitpid"
+standalone="-DSIMPLE_CORE_C_STANDALONE $rt/runtime_process.c $rt/runtime_process_tree.c $rt/runtime_process_owned.c $rt/runtime_native.c $rt/runtime_legacy_core.c $rt/runtime_memtrack.c $rt/runtime_simd_utf8.c $rt/runtime_db.c"
+hosted="-DHOSTED $rt/runtime.c $rt/runtime_memtrack.c"
+bad=0
+for owner in standalone hosted; do
+    case $owner in standalone) sources=$standalone ;; *) sources=$hosted ;; esac
+    # shellcheck disable=SC2086
+    if ! "$cc" $flags "$root/test/01_unit/runtime/runtime_pid_range_test.c" $sources -lm -lpthread -ldl -o "$out/$owner" >"$out/log" 2>&1; then
+        grep -E 'error|undefined' "$out/log" | head -10
+        echo "ERROR - nothing was checked (build failed: $owner)"
+        exit 2
+    fi
+    timeout 20 "$out/$owner" >"$out/txt"
+    tail -4 "$out/txt" | sed "s/^/$owner: /"
+    [ "$(tail -1 "$out/txt")" = ok ] || bad=1
+done
+[ "$bad" -eq 0 ] || { echo "FAIL - a pid out of range reached the OS"; exit 1; }
+echo "PASS - 2 owners checked, 9 bad pids refused"

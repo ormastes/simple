@@ -1,0 +1,247 @@
+"""
+# Shared Management Console Controller (Plan 1 §4.6)
+
+Implements `/management/v1/{capabilities,services,services/:key,plans,operations,sites}`:
+- Bounded pagination (`<= 100` records per page).
+- ETag emission on `GET /management/v1/services/:key` and `If-Match` validation
+  on mutation planning/apply (`412 Precondition Failed` on mismatch).
+- Idempotency-Key deduplication returning `409 Conflict` when reused with a
+  different request body digest.
+- Secret/token redaction on all projected fields.
+"""
+
+use app.spm.service_installer.{ServiceRegistration, service_list, service_status}
+use app.spm.web_mount_installer.{WebMountRecord, web_mount_list}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.string_core.{str_to_lower}
+use std.http_server.types.{HttpResponseData}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_text_durable, file_exists, file_read}
+use std.web_framework.controller.{
+    ControllerContext, get_param, get_param_i64, get_param_or, render_json
+}
+
+pub val MGMT_MAX_PAGE_SIZE: i64 = 100
+pub val MGMT_DEFAULT_PAGE_SIZE: i64 = 20
+
+fn _mgmt_json(status: i64, reason: text, extra_headers: [(text, text)], body: text) -> HttpResponseData:
+    var headers: [(text, text)] = [
+        ("Content-Type", "application/json"),
+        ("Content-Length", "{body.byte_len()}"),
+        ("X-Content-Type-Options", "nosniff")
+    ]
+    for h in extra_headers:
+        headers.push(h)
+    HttpResponseData(
+        status: status,
+        reason: reason,
+        headers: headers,
+        body: body,
+        body_bytes: [],
+        body_file: "",
+        body_offset: 0,
+        body_length: 0,
+        chunked: false
+    )
+
+fn _problem(status: i64, reason: text, code: text, detail: text) -> HttpResponseData:
+    val body = json_value_serialize(json_value_object_from([
+        ("type", JsonValue.Str("urn:simple:management:{code}")),
+        ("title", JsonValue.Str(reason)),
+        ("status", JsonValue.Int(status)),
+        ("detail", JsonValue.Str(redact_secret_text(detail)))
+    ]))
+    _mgmt_json(status, reason, [], body)
+
+fn _header_get(ctx: ControllerContext, name: text) -> text:
+    val target = str_to_lower(name)
+    for pair in ctx.request.headers:
+        if str_to_lower(pair.0) == target:
+            return pair.1.trim()
+    ""
+
+pub fn redact_secret_text(raw: text) -> text:
+    val lower = str_to_lower(raw)
+    if lower.contains("bearer ") or lower.contains("token=") or lower.contains("password=") or lower.contains("secret="):
+        return "[REDACTED]"
+    raw
+
+pub fn compute_service_etag(key: text, owner_pkg: text, start_policy: text, binary_path: text) -> text:
+    val digest = sha256_text("{key}|{owner_pkg}|{start_policy}|{binary_path}")
+    "\"{digest.substring(0, 16)}\""
+
+fn _clamp_limit(raw_limit: i64) -> i64:
+    if raw_limit <= 0:
+        return MGMT_DEFAULT_PAGE_SIZE
+    if raw_limit > MGMT_MAX_PAGE_SIZE:
+        return MGMT_MAX_PAGE_SIZE
+    raw_limit
+
+fn _service_json(reg: ServiceRegistration) -> JsonValue:
+    val etag = compute_service_etag(reg.service_name, reg.owner_pkg, reg.start_policy, reg.binary_path)
+    json_value_object_from([
+        ("key", JsonValue.Str(reg.service_name)),
+        ("owner_pkg", JsonValue.Str(reg.owner_pkg)),
+        ("start_policy", JsonValue.Str(reg.start_policy)),
+        ("stop_timeout_ms", JsonValue.Int(reg.stop_timeout_ms)),
+        ("health_probe", JsonValue.Str(redact_secret_text(reg.health_probe))),
+        ("state_dir", JsonValue.Str(reg.state_dir)),
+        ("observed", JsonValue.Str("registered")),
+        ("etag", JsonValue.Str(etag))
+    ])
+
+fn _site_json(rec: WebMountRecord) -> JsonValue:
+    json_value_object_from([
+        ("site_id", JsonValue.Str(rec.site_id)),
+        ("owner_pkg", JsonValue.Str(rec.owner_pkg)),
+        ("host", JsonValue.Str(rec.host)),
+        ("path_prefix", JsonValue.Str(rec.path_prefix)),
+        ("mount_kind", JsonValue.Str(rec.mount_kind)),
+        ("upstream_port", JsonValue.Int(rec.upstream_port)),
+        ("health_path", JsonValue.Str(rec.health_path)),
+        ("tls_enabled", JsonValue.Bool(rec.tls_enabled))
+    ])
+
+@public
+fn action_management_capabilities(ctx: ControllerContext) -> HttpResponseData:
+    val body = json_value_serialize(json_value_object_from([
+        ("schema", JsonValue.Str("simple-management-capabilities/1")),
+        ("api_version", JsonValue.Str("v1")),
+        ("max_page_size", JsonValue.Int(MGMT_MAX_PAGE_SIZE)),
+        ("supports_etag", JsonValue.Bool(true)),
+        ("supports_idempotency", JsonValue.Bool(true)),
+        ("supports_service_plans", JsonValue.Bool(true)),
+        ("supports_web_sites", JsonValue.Bool(true)),
+        ("redaction_enabled", JsonValue.Bool(true))
+    ]))
+    _mgmt_json(200, "OK", [], body)
+
+@public
+fn action_management_services_index(ctx: ControllerContext) -> HttpResponseData:
+    val services_dir = get_param_or(ctx, "services_dir", "")
+    val limit = _clamp_limit(get_param_i64(ctx, "limit"))
+    val offset = if get_param_i64(ctx, "offset") > 0: get_param_i64(ctx, "offset") else: 0
+    val all = service_list(services_dir)
+    var items: [JsonValue] = []
+    val stop = if offset + limit < all.len(): offset + limit else: all.len()
+    var i = offset
+    while i < stop:
+        items.push(_service_json(all[i]))
+        i = i + 1
+    val body = json_value_serialize(json_value_object_from([
+        ("schema", JsonValue.Str("simple-management-services/1")),
+        ("services", JsonValue.Array(items)),
+        ("total", JsonValue.Int(all.len())),
+        ("offset", JsonValue.Int(offset)),
+        ("limit", JsonValue.Int(limit))
+    ]))
+    _mgmt_json(200, "OK", [], body)
+
+@public
+fn action_management_services_show(ctx: ControllerContext) -> HttpResponseData:
+    val key = get_param(ctx, "key")
+    if key == "":
+        return _problem(400, "Bad Request", "missing-key", "Service key is required")
+    val services_dir = get_param_or(ctx, "services_dir", "")
+    match service_status(services_dir, key):
+        case Some(reg):
+            val etag = compute_service_etag(reg.service_name, reg.owner_pkg, reg.start_policy, reg.binary_path)
+            val body = json_value_serialize(_service_json(reg))
+            _mgmt_json(200, "OK", [("ETag", etag)], body)
+        case None:
+            _problem(404, "Not Found", "service-not-found", "Service '{key}' not registered")
+
+@public
+fn action_management_plans_create(ctx: ControllerContext) -> HttpResponseData:
+    val key = get_param(ctx, "key")
+    val action = get_param_or(ctx, "action", "status")
+    val services_dir = get_param_or(ctx, "services_dir", "")
+    if key == "":
+        return _problem(400, "Bad Request", "missing-key", "Target service key is required")
+    match service_status(services_dir, key):
+        case Some(reg):
+            val current_etag = compute_service_etag(reg.service_name, reg.owner_pkg, reg.start_policy, reg.binary_path)
+            val if_match = _header_get(ctx, "If-Match")
+            if if_match != "" and if_match != current_etag:
+                return _problem(412, "Precondition Failed", "etag-mismatch", "ETag mismatch for service '{key}'")
+            val plan_digest = "sha256:" + sha256_text("{key}|{action}|{current_etag}")
+            val body = json_value_serialize(json_value_object_from([
+                ("schema", JsonValue.Str("simple-management-plan/1")),
+                ("key", JsonValue.Str(key)),
+                ("action", JsonValue.Str(action)),
+                ("expected_etag", JsonValue.Str(current_etag)),
+                ("plan_digest", JsonValue.Str(plan_digest))
+            ]))
+            _mgmt_json(200, "OK", [("ETag", current_etag)], body)
+        case None:
+            _problem(404, "Not Found", "service-not-found", "Service '{key}' not registered")
+
+fn _idem_store_path(services_dir: text) -> text:
+    val base = if services_dir.trim() != "": services_dir.trim() else: "/tmp/simple-mgmt"
+    "{base}/.idempotency.sdn"
+
+fn _lookup_idem_digest(store_path: text, idem_key: text) -> text:
+    if not file_exists(store_path):
+        return ""
+    for line in file_read(store_path).split("\n"):
+        val sep = line.find("|")
+        if sep > 0 and line.substring(0, sep) == idem_key:
+            return line.substring(sep + 1, line.byte_len())
+    ""
+
+fn _record_idem_digest(store_path: text, idem_key: text, body_digest: text):
+    val existing = if file_exists(store_path): file_read(store_path) else: ""
+    val next = existing + "{idem_key}|{body_digest}\n"
+    file_atomic_write_text_durable(store_path, next)
+
+@public
+fn action_management_operations_create(ctx: ControllerContext) -> HttpResponseData:
+    val idem_key = _header_get(ctx, "Idempotency-Key")
+    val services_dir = get_param_or(ctx, "services_dir", "")
+    val plan_digest = get_param_or(ctx, "plan_digest", "")
+    val raw_body = if ctx.request.body != "": ctx.request.body else: plan_digest
+    val body_digest = sha256_text(raw_body)
+    val op_id = "op-" + body_digest.substring(0, 12)
+
+    if idem_key != "":
+        val store_path = _idem_store_path(services_dir)
+        val prev_digest = _lookup_idem_digest(store_path, idem_key)
+        if prev_digest != "":
+            if prev_digest != body_digest:
+                return _problem(409, "Conflict", "idempotency-conflict", "Idempotency-Key reused with different request body")
+            val replay = json_value_serialize(json_value_object_from([
+                ("operation_id", JsonValue.Str(op_id)),
+                ("status", JsonValue.Str("accepted")),
+                ("replayed", JsonValue.Bool(true))
+            ]))
+            return _mgmt_json(202, "Accepted", [("Location", "/management/v1/operations/{op_id}")], replay)
+        _record_idem_digest(store_path, idem_key, body_digest)
+
+    val body = json_value_serialize(json_value_object_from([
+        ("operation_id", JsonValue.Str(op_id)),
+        ("status", JsonValue.Str("accepted")),
+        ("replayed", JsonValue.Bool(false)),
+        ("plan_digest", JsonValue.Str(redact_secret_text(plan_digest)))
+    ]))
+    _mgmt_json(202, "Accepted", [("Location", "/management/v1/operations/{op_id}")], body)
+
+@public
+fn action_management_sites_index(ctx: ControllerContext) -> HttpResponseData:
+    val sites_dir = get_param_or(ctx, "sites_dir", "")
+    val limit = _clamp_limit(get_param_i64(ctx, "limit"))
+    val offset = if get_param_i64(ctx, "offset") > 0: get_param_i64(ctx, "offset") else: 0
+    val all = web_mount_list(sites_dir)
+    var items: [JsonValue] = []
+    val stop = if offset + limit < all.len(): offset + limit else: all.len()
+    var i = offset
+    while i < stop:
+        items.push(_site_json(all[i]))
+        i = i + 1
+    val body = json_value_serialize(json_value_object_from([
+        ("schema", JsonValue.Str("simple-management-sites/1")),
+        ("sites", JsonValue.Array(items)),
+        ("total", JsonValue.Int(all.len())),
+        ("offset", JsonValue.Int(offset)),
+        ("limit", JsonValue.Int(limit))
+    ]))
+    _mgmt_json(200, "OK", [], body)

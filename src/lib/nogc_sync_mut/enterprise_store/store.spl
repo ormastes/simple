@@ -366,30 +366,22 @@ fn store_verify(store: EnterpriseStore) -> text:
 # not persist, so its chain is only ever the in-process one).
 fn store_audit_chain_error(store: EnterpriseStore) -> text:
     val cols = "id, tenant_id, actor, action, detail, prev_hash, hash"
-    var tenants: [text] = []
+    var prev_by_tenant: Dict<text, text> = {}
     for row in store_rows(store, "audit_log", cols):
         val t = sqlite_row_get(row, "tenant_id")
-        var seen = false
-        for x in tenants:
-            if x == t:
-                seen = true
-        if not seen:
-            tenants.push(t)
-    for t in tenants:
-        var expected_prev = ""
-        for row in store_rows(store, "audit_log", cols):
-            if sqlite_row_get(row, "tenant_id") != t:
-                continue
-            if sqlite_row_get(row, "prev_hash") != expected_prev:
-                return "corrupt store: audit chain broken linkage for tenant '" + t + "'"
-            val recomputed = audit_sha256_hex(
-                sqlite_row_get(row, "prev_hash") + "|" + t + "|" +
-                sqlite_row_get(row, "actor") + "|" +
-                sqlite_row_get(row, "action") + "|" +
-                sqlite_row_get(row, "detail"))
-            if recomputed != sqlite_row_get(row, "hash"):
-                return "corrupt store: audit chain hash mismatch for tenant '" + t + "'"
-            expected_prev = sqlite_row_get(row, "hash")
+        val expected_prev = if prev_by_tenant.contains_key(t): prev_by_tenant[t] else: ""
+        val actual_prev = sqlite_row_get(row, "prev_hash")
+        if actual_prev != expected_prev:
+            return "corrupt store: audit chain broken linkage for tenant '" + t + "'"
+        val recomputed = audit_sha256_hex(
+            actual_prev + "|" + t + "|" +
+            sqlite_row_get(row, "actor") + "|" +
+            sqlite_row_get(row, "action") + "|" +
+            sqlite_row_get(row, "detail"))
+        val actual_hash = sqlite_row_get(row, "hash")
+        if recomputed != actual_hash:
+            return "corrupt store: audit chain hash mismatch for tenant '" + t + "'"
+        prev_by_tenant[t] = actual_hash
     ""
 
 # store_open_verified opens an EXISTING store WITHOUT creating tables and

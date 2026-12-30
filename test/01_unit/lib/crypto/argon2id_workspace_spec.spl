@@ -1,0 +1,104 @@
+# @req REQ-LIB-CRYPTO-001
+# Purpose: the reused Argon2id workspace gives the tag of a fresh derivation,
+# holds nothing between hashes, and refuses what it was not made for. Heap use
+# and the 141 cases compared with the reference library run natively:
+# test/02_integration/lib/crypto/argon2id_native_vectors_test.shs.
+use std.spec.{describe, it, expect}
+use std.common.crypto.argon2.{argon2id_bytes, argon2id_workspace, argon2id_hash_with}
+use std.common.crypto.argon2.{Argon2Workspace, Argon2Cost, Argon2Passes, Argon2MemoryKib, Argon2Lanes, Argon2Status}
+use std.common.crypto.argon2.{_a2_new_workspace, _a2_block_halves, _A2Block}
+use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+
+fn _cost(t: i64, m: i64, p: i64) -> Argon2Cost:
+    Argon2Cost(passes: Argon2Passes(value: t), memory: Argon2MemoryKib(value: m), lanes: Argon2Lanes(value: p))
+
+fn _name(status: Argon2Status) -> text:
+    match status:
+        case Argon2Status.Hashed: "hashed"
+        case Argon2Status.BadParameters: "bad parameters"
+        case Argon2Status.OtherCost: "other cost"
+        case Argon2Status.Busy: "busy"
+
+# "<status> <tag>" for a password on a tag buffer that starts as 0xaa bytes.
+fn _run(ws: Argon2Workspace, cost: Argon2Cost, password: text, salt: text, tag_len: i64) -> text:
+    val empty: [u8] = []
+    var tag: [u8] = [170u8; tag_len]
+    val status = argon2id_hash_with(ws, cost, crypto_text_to_bytes(password), crypto_text_to_bytes(salt), empty, empty, tag)
+    "{_name(status)} {bytes_to_hex(tag)}"
+
+fn _fresh(password: text, t: i64, m: i64, p: i64, tag_len: i64) -> text:
+    "hashed " + bytes_to_hex(argon2id_bytes(crypto_text_to_bytes(password), crypto_text_to_bytes("somesalt"), t, m, p, tag_len))
+
+fn _nonzero_bytes(bytes: [u8]) -> i64:
+    var found = 0
+    var i = 0
+    while i < bytes.len():
+        if bytes[i] != 0u8:
+            found = found + 1
+        i = i + 1
+    found
+
+fn _nonzero_block(block: _A2Block) -> i64:
+    var halves: [i64] = [0; 256]
+    _a2_block_halves(halves, block)
+    var found = 0
+    for half in halves:
+        if half != 0:
+            found = found + 1
+    found
+
+fn _nonzero(ws: Argon2Workspace) -> i64:
+    var found = _nonzero_bytes(ws.digest) + _nonzero_bytes(ws.seed) + _nonzero_bytes(ws.bytes)
+    found = found + _nonzero_bytes(ws.hash.block)
+    for block in ws.blocks:
+        found = found + _nonzero_block(block)
+    found = found + _nonzero_block(ws.scratch) + _nonzero_block(ws.zero)
+    found = found + _nonzero_block(ws.address_input) + _nonzero_block(ws.address_first) + _nonzero_block(ws.address_block)
+    for half in ws.address:
+        if half != 0:
+            found = found + 1
+    val round = ws.round
+    if (round.v0 | round.v1 | round.v2 | round.v3 | round.v4 | round.v5 | round.v6 | round.v7) != 0:
+        found = found + 1
+    if (round.v8 | round.v9 | round.v10 | round.v11 | round.v12 | round.v13 | round.v14 | round.v15) != 0:
+        found = found + 1
+    found
+
+describe "Argon2id in a reused workspace":
+    it "gives the tag of a fresh derivation after other hashes":
+        val ws = _a2_new_workspace(32, 2)
+        expect(_run(ws, _cost(1, 32, 2), "password", "somesalt", 32)).to_equal(_fresh("password", 1, 32, 2, 32))
+        expect(_run(ws, _cost(3, 32, 2), "another password", "somesalt", 100)).to_equal(_fresh("another password", 3, 32, 2, 100))
+        expect(_run(ws, _cost(1, 32, 2), "", "somesalt", 4)).to_equal(_fresh("", 1, 32, 2, 4))
+        expect(_run(ws, _cost(1, 32, 2), "password", "somesalt", 32)).to_equal(_fresh("password", 1, 32, 2, 32))
+
+    it "holds only zeros after a hash":
+        val ws = _a2_new_workspace(16, 1)
+        _run(ws, _cost(2, 16, 1), "password", "somesalt", 65)
+        expect(_nonzero(ws)).to_equal(0)
+        expect(ws.busy).to_equal(false)
+
+    it "refuses another memory cost or lane count and zeroes the tag":
+        val ws = _a2_new_workspace(32, 2)
+        expect(_run(ws, _cost(1, 64, 2), "password", "somesalt", 4)).to_equal("other cost 00000000")
+        expect(_run(ws, _cost(1, 16, 2), "password", "somesalt", 4)).to_equal("other cost 00000000")
+        expect(_run(ws, _cost(1, 32, 1), "password", "somesalt", 4)).to_equal("other cost 00000000")
+        expect(_run(ws, _cost(1, 33, 2), "password", "somesalt", 4)).to_equal("other cost 00000000")
+
+    it "refuses parameters outside the limits":
+        val ws = _a2_new_workspace(32, 2)
+        expect(_run(ws, _cost(0, 32, 2), "password", "somesalt", 4)).to_equal("bad parameters 00000000")
+        expect(_run(ws, _cost(1025, 32, 2), "password", "somesalt", 4)).to_equal("bad parameters 00000000")
+        expect(_run(ws, _cost(1, 32, 2), "password", "7 bytes", 4)).to_equal("bad parameters 00000000")
+        expect(_run(ws, _cost(1, 32, 2), "password", "somesalt", 3)).to_equal("bad parameters 000000")
+        expect(argon2id_workspace(_cost(1, 7, 1)).is_some()).to_equal(false)
+        expect(argon2id_workspace(_cost(1, 4194305, 1)).is_some()).to_equal(false)
+        expect(argon2id_workspace(_cost(1, 256, 4611686018427387904)).is_some()).to_equal(false)
+        expect(argon2id_workspace(_cost(1, 8, 1)).is_some()).to_equal(true)
+
+    it "refuses a second use while one hash is running and works again after it":
+        val ws = _a2_new_workspace(8, 1)
+        ws.busy = true
+        expect(_run(ws, _cost(1, 8, 1), "password", "somesalt", 4)).to_equal("busy 00000000")
+        ws.busy = false
+        expect(_run(ws, _cost(1, 8, 1), "password", "somesalt", 32)).to_equal(_fresh("password", 1, 8, 1, 32))

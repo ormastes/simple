@@ -1,6 +1,6 @@
 # trace_seed_lacks_owned_process_v3_adapter_2026-11-06
 
-- **Status:** fix-implemented-verification-pending (2026-11-08)
+- **Status:** fix-implemented-verification-pending (2026-12-23: on a Linux seed the trace gate passes only when its query children run in JIT mode; as written it failed twice, probably on the 30 s limit; still needed: the gate as written, and a redeployed Windows bin/simple.exe with the spec on it)
 - **Severity:** P2
 - **Spec:** test/03_system/app/traceability/feature/trace_query_p0_spec.spl
 

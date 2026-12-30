@@ -64,10 +64,11 @@ bin/simple src/app/mcp/main.spl search "pattern"
 Bug fix claims (see `doc/07_guide/infra/tracking/bug_fix_claims.md`): run `sh scripts/check/bug-claim.shs reap` before triage; request bug details with `show <bug_id> --intent for_fixing --session <id>` when you intend to fix (claims it atomically; exit 3 = held by another live session, pick another bug) or `--intent not_for_fixing` otherwise (read-only); heartbeat at least every 2 h (`heartbeat <bug_id> <session>`); finish with `done <bug_id> <session> <pr>` after the PR merges or `release <bug_id> <session>`; never fix a bug whose status is `fixing` under another session.
 
 ```bash
-# View bugs
-cat doc/08_tracking/bug/bug_db.sdn
+# View one bug, or all bugs (bug_db.sdn is frozen; the shards replace its rows)
+cat doc/08_tracking/bug/db/bug_042.sdn
+sh scripts/check/bug-db-shard.shs merged
 
-# Add bug
+# Add bug (writes the shard; never add a row to bug_db.sdn)
 bin/simple bug-add --id=bug_042 --reproducible-by=test_name
 
 # Generate report
@@ -97,4 +98,4 @@ See `/debug-lsp` for full chain patterns.
 - `/debug-lsp` - DAP+LSP chaining patterns for active session analysis
 - `/mcp-failure-analysis` - MCP tools for failure analysis
 - Use `debug-analyst` agent for interactive session debugging with LSP enrichment
-- `doc/08_tracking/bug/bug_db.sdn` - Bug tracking database
+- `doc/08_tracking/bug/db/<bug_id>.sdn` - Bug tracking database, one file per bug

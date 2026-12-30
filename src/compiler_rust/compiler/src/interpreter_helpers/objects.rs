@@ -38,12 +38,18 @@ pub(crate) fn create_range_object_step(start: i64, end: i64, bound: RangeBound, 
 /// Missing start defaults to 0 at indexing time.
 /// Missing end defaults to collection length at indexing time.
 pub(crate) fn create_range_object_opt(start: Option<i64>, end: Option<i64>, bound: RangeBound) -> Value {
+    create_range_object_values(start.map(Value::Int), end.map(Value::Int), bound)
+}
+
+/// Create a range object preserving unsigned integer endpoints (`Value::UInt`)
+/// so `u64` bounds above `i64::MAX` are not reinterpreted as negative `i64`.
+pub(crate) fn create_range_object_values(start: Option<Value>, end: Option<Value>, bound: RangeBound) -> Value {
     let mut fields = HashMap::new();
     if let Some(s) = start {
-        fields.insert("start".into(), Value::Int(s));
+        fields.insert("start".into(), s);
     }
     if let Some(e) = end {
-        fields.insert("end".into(), Value::Int(e));
+        fields.insert("end".into(), e);
     }
     fields.insert("inclusive".into(), Value::Bool(bound.is_inclusive()));
     Value::Object {
@@ -101,10 +107,13 @@ pub(crate) fn spawn_actor_with_expr(
                             );
                         }
                         Value::Lambda {
-                            body, env: lambda_env, ..
+                            params,
+                            body,
+                            env: lambda_env,
                         } => {
-                            let mut local_env = Env::clone(&lambda_env);
-                            let _ = evaluate_expr(
+                            let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&lambda_env);
+                            let mut local_env = super::lambda_body::bind_lambda_params(&lambda_env, &params, &[]);
+                            let _ = super::lambda_body::eval_lambda_body(
                                 &body,
                                 &mut local_env,
                                 &mut funcs,

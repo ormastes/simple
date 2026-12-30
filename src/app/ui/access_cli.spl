@@ -38,7 +38,8 @@ use common.ui.access.{
     ui_access_snapshot_to_json,
     ui_access_surface_to_json
 }
-use std.nogc_sync_mut.io.http_sffi.{
+use std.nogc_sync_mut.ui_test.http.{ui_token_header_from_env}
+use std.nogc_async_mut.io.http_sffi.{
     HttpMethod,
     HttpResponse,
     http_client_destroy,
@@ -47,8 +48,8 @@ use std.nogc_sync_mut.io.http_sffi.{
     http_client_set_timeout
 }
 use std.log.{error}
-use std.nogc_sync_mut.io_runtime.{file_exists, getpid, time_now_unix_micros}
-use nogc_sync_mut.ui.access_store.{UiAccessStore}
+use std.nogc_async_mut.io_runtime.{file_exists, getpid, time_now_unix_micros}
+use nogc_async_mut.ui.access_store.{UiAccessStore}
 use std.database.sql.types.{DbError}
 use std.common.json.value.{JsonValue, json_parse_value, json_value_type}
 use std.common.types.{Count}
@@ -130,6 +131,9 @@ fn _ui_url_encode(value: text) -> text:
     out = out.replace("&", "%26")
     out = out.replace("=", "%3D")
     out = out.replace("+", "%2B")
+    out = out.replace("\r", "%0D")
+    out = out.replace("\n", "%0A")
+    out = out.replace("\0", "%00")
     out
 
 fn ui_access_cli_db_error(operation: text, path: text) -> AccessError:
@@ -224,8 +228,14 @@ fn _ui_access_execute_db(request: AccessRequest, path: text) -> Result<AccessRes
                     val content_truncated = candidates.len().to_i64() > limit
                     val nodes = if content_truncated: candidates[0:limit.to_i32()] else: candidates
                     val content_base = ui_access_query_to_json(ui_access_query_result(nodes))
-                    val content_json = content_base.slice(0, content_base.len() - 1) + ",\"truncated\":" + (if content_truncated: "true" else: "false") + "}"
-                    payload = surface_json.slice(0, surface_json.len() - 1) + ",\"content\":" + content_json + ",\"snapshot_revision\":" + snapshot.snapshot_revision.to_text() + "}"
+                    val content_json = if content_base.ends_with("}"):
+                        content_base.slice(0, content_base.byte_len() - 1) + ",\"truncated\":" + (if content_truncated: "true" else: "false") + "}"
+                    else:
+                        content_base
+                    payload = if surface_json.ends_with("}"):
+                        surface_json.slice(0, surface_json.byte_len() - 1) + ",\"content\":" + content_json + ",\"snapshot_revision\":" + snapshot.snapshot_revision.to_text() + "}"
+                    else:
+                        surface_json
             if payload == "":
                 store.close()
                 return Err(AccessError.create("target_not_found", "surface '" + surface_id + "' was not found"))
@@ -271,7 +281,7 @@ fn _ui_access_db_find_result(nodes: [UiAccessNode], args: [text], limit: i64) ->
                 truncated = true
     var rows: [[text]] = [["CANONICAL ID", "KIND", "TEXT", "FOCUSED", "ENABLED", "ACTIONS"]]
     for node in filtered:
-        rows = rows + [[node.canonical_id, node.kind, node.text_value, if node.focused: "true" else: "false", if node.enabled: "true" else: "false", node.action_names.join(",")]]
+        rows.push([node.canonical_id, node.kind, node.text_value, if node.focused: "true" else: "false", if node.enabled: "true" else: "false", node.action_names.join(",")])
     var result = AccessResult.table("UI find", rows)
     result.set_context(ACCESS_OPERATION_FIND, UI_ACCESS_SOURCE, "persisted", 0, "", ui_access_query_to_json(ui_access_query_result(filtered)), truncated)
     result.returned_count = filtered.len().to_i64()
@@ -310,7 +320,10 @@ fn _ui_access_execute_live(request: AccessRequest, port: i32) -> Result<AccessRe
     Ok(result)
 
 fn _ui_access_remaining_timeout(started_at_us: i64, budget_ms: i64) -> Result<i64, AccessError>:
-    val elapsed_ms = (time_now_unix_micros() - started_at_us) / 1000
+    if budget_ms <= 0:
+        return Err(AccessError.detailed("timeout", "UI access request exhausted its aggregate timeout", "", "Inspect history before retrying", true, false))
+    val raw_elapsed_ms = (time_now_unix_micros() - started_at_us) / 1000
+    val elapsed_ms = if raw_elapsed_ms < 0: 0 else: raw_elapsed_ms
     val remaining = budget_ms - elapsed_ms
     if remaining <= 0:
         return Err(AccessError.detailed("timeout", "UI access request exhausted its aggregate timeout", "", "Inspect history before retrying", true, false))
@@ -329,7 +342,10 @@ fn _ui_access_http_once(method: HttpMethod, url: text, body: text, timeout_ms: i
     if not http_client_set_timeout(client, timeout_ms):
         http_client_destroy(client)
         return Err(AccessError.create("invalid_argument", "failed to configure finite HTTP timeout"))
-    val headers = if method == HttpMethod.POST: ["Content-Type: application/json", "Accept: application/json"] else: ["Accept: application/json"]
+    var headers = if method == HttpMethod.POST: ["Content-Type: application/json", "Accept: application/json"] else: ["Accept: application/json"]
+    val token_header = ui_token_header_from_env()
+    if token_header != "":
+        headers.push(token_header)
     val response: HttpResponse = http_client_request(client, method, url, headers, body)
     http_client_destroy(client)
     if response.is_ok:
@@ -508,13 +524,13 @@ fn _ui_access_find_table(parsed: JsonValue) -> AccessResult:
     val nodes = _ui_access_member(snapshot, "nodes")
     var rows: [[text]] = [["CANONICAL ID", "KIND", "TEXT", "FOCUSED", "ENABLED", "ACTIONS"]]
     for node in _ui_access_items(nodes):
-        rows = rows + [[_ui_access_json_text(node, "canonical_id"), _ui_access_json_text(node, "kind"), _ui_access_json_text(node, "text"), _ui_access_json_bool(node, "focused"), _ui_access_json_bool(node, "enabled"), _ui_access_json_text_array_join(node, "action_names")]]
+        rows.push([_ui_access_json_text(node, "canonical_id"), _ui_access_json_text(node, "kind"), _ui_access_json_text(node, "text"), _ui_access_json_bool(node, "focused"), _ui_access_json_bool(node, "enabled"), _ui_access_json_text_array_join(node, "action_names")])
     AccessResult.table("UI find", rows)
 
 fn _ui_access_history_table(parsed: JsonValue) -> AccessResult:
     var rows: [[text]] = [["SEQUENCE", "SURFACE", "TARGET", "EVENT", "PAYLOAD"]]
     for event in _ui_access_items(parsed):
-        rows = rows + [[_ui_access_json_i64(event, "sequence").to_text(), _ui_access_json_text(event, "surface_id"), _ui_access_json_text(event, "canonical_id"), _ui_access_json_text(event, "event_kind"), _ui_access_json_text(event, "payload")]]
+        rows.push([_ui_access_json_i64(event, "sequence").to_text(), _ui_access_json_text(event, "surface_id"), _ui_access_json_text(event, "canonical_id"), _ui_access_json_text(event, "event_kind"), _ui_access_json_text(event, "payload")])
     AccessResult.table("UI history", rows)
 
 fn _ui_access_member(object: JsonValue, key: text) -> JsonValue:
@@ -557,7 +573,7 @@ fn _ui_access_json_text_array_join(object: JsonValue, key: text) -> text:
     for value in _ui_access_items(_ui_access_member(object, key)):
         match value:
             case Str(item):
-                items = items + [item]
+                items.push(item)
             case _: pass
     items.join(",")
 
@@ -668,7 +684,7 @@ fn _ui_access_option(args: [text], name: text) -> text:
         if args[i] == name and i + 1 < args.len():
             return args[i + 1]
         if args[i].starts_with(name + "="):
-            return args[i][name.len() + 1:]
+            return args[i].slice(name.byte_len() + 1, args[i].byte_len())
         i = i + 1
     ""
 

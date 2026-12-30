@@ -68,6 +68,16 @@ enum GgufWalkStop:
     NeedMore
     Malformed(text)
 
+fn _is_safe_relative_subpath(path: text) -> bool:
+    if path == "" or path.starts_with("/") or path.starts_with("\\") or path.contains("\0") or path.contains("\\"):
+        return false
+    if path.len() >= 2 and path[1:2] == ":":
+        return false
+    for seg in path.split("/"):
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
 fn _join(root: text, name: text) -> text:
     if root.ends_with("/"):
         return root + name
@@ -85,9 +95,10 @@ fn _u32_at(b: [u8], at: i64) -> i64:
     (b[at] as i64) | ((b[at + 1] as i64) << 8) | ((b[at + 2] as i64) << 16) | ((b[at + 3] as i64) << 24)
 
 fn _bytes_text(b: [u8], at: i64, n: i64) -> text:
+    val max_n = if n > 256: 256 else: n
     var out: [u8] = []
     var i = 0
-    while i < n:
+    while i < max_n:
         out.push(b[at + i])
         i = i + 1
     match bytes_to_text_checked(out):
@@ -291,9 +302,11 @@ fn gguf_walk_bytes(b: [u8], total: i64, full: bool) -> Result<GgufFacts, GgufWal
             val n_dims = _u32_at(b, name_at + name_len)
             if n_dims > GGUF_MAX_DIMS:
                 return Err(GgufWalkStop.Malformed("tensor n_dims " + n_dims.to_text() + " is out of range"))
-            val next = name_at + name_len + 4 + n_dims * 8 + 4 + 8
-            if next > total:
+            val body_at = name_at + name_len + 4
+            val info_tail = n_dims * 8 + 12
+            if not _fits(info_tail, body_at, total):
                 return Err(GgufWalkStop.Malformed("tensor info runs past the end of the file"))
+            val next = body_at + info_tail
             if next > b.len():
                 return Err(GgufWalkStop.NeedMore)
             if _bytes_are(b, name_at, name_len, "cls.output.weight") or _bytes_are(b, name_at, name_len, "cls.weight"):
@@ -591,7 +604,7 @@ fn _override_profile(dir: text, kind_name: text) -> KindProfile:
             val p = _profile(k, kind_default_inputs(k), _runner_for_kind(k))
             if _is_tts(k):
                 val vocoder = kind_override_field(dir, "vocoder")
-                if vocoder == "" or not host_file_exists(_join(dir, vocoder)):
+                if not _is_safe_relative_subpath(vocoder) or not host_file_exists(_join(dir, vocoder)):
                     return kind_profile(k, p.inputs, p.runner, KIND_OVERRIDE_FILE + " names kind tts but its vocoder file '" + vocoder + "' is missing")
             p
 
@@ -614,6 +627,7 @@ fn resolve_kind_from(dir: text, gguf: [GgufFile]) -> KindProfile:
     var projectors: [GgufFacts] = []
     var vocoders = 0
     var models: [GgufFacts] = []
+    var entry_idx: i64 = -1
     var entry_name = ""
     var entry_has_arch = false
     for f in gguf:
@@ -626,12 +640,16 @@ fn resolve_kind_from(dir: text, gguf: [GgufFile]) -> KindProfile:
             # architecture (shard 1 of a split carries general.*; later shards
             # may not), never whichever the directory listing returned first.
             val has_arch = f.facts.arch != ""
-            if models.len() == 0 or (has_arch and not entry_has_arch) or (has_arch == entry_has_arch and f.name < entry_name):
-                models = [f.facts] + models
+            val idx = models.len()
+            models.push(f.facts)
+            if entry_idx < 0 or (has_arch and not entry_has_arch) or (has_arch == entry_has_arch and f.name < entry_name):
+                entry_idx = idx
                 entry_name = f.name
                 entry_has_arch = has_arch
-            else:
-                models.push(f.facts)
+    if entry_idx > 0:
+        val tmp = models[0]
+        models[0] = models[entry_idx]
+        models[entry_idx] = tmp
     # 2. projector companion -> Chat with the projector's input modalities
     if models.len() > 0 and projectors.len() == 1:
         var inputs = [Modality.Text]

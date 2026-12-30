@@ -1,0 +1,75 @@
+"""A chunked body is taken as it arrives, at a cost that grows with its size
+only, and anything that another server could read differently is refused."""
+
+use std.spec
+use std.http_server.parser.{HttpRequestParser}
+
+val HEAD = "POST /p HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+fn body_of(pieces: [text]) -> text:
+    """The body, or the error, or "incomplete"."""
+    var parser = HttpRequestParser.with_limits(8192, 100, 8192, 1000)
+    for piece in pieces:
+        if parser.feed(piece).is_err():
+            return parser.error_message
+    if parser.is_complete(): parser.to_request("p").body else: "incomplete"
+
+fn one_byte_chunks(count: i64) -> text:
+    var parts: [text] = []
+    for i in 0..count:
+        parts.push("1\r\na\r\n")
+    parts.join("") + "0\r\n\r\n"
+
+fn copied_for(count: i64) -> i64:
+    var parser = HttpRequestParser.with_limits(8192, 100, 8192, 1000000)
+    val wire = HEAD + one_byte_chunks(count)
+    var at = 0
+    while at < wire.byte_len():
+        val fed = parser.feed(wire.slice(at, if at + 512 < wire.byte_len(): at + 512 else: wire.byte_len()))
+        at = at + 512
+    expect(parser.is_complete()).to_equal(true)
+    expect(parser.to_request("p").body.byte_len()).to_equal(count)
+    parser.body_copy_work()
+
+describe "a chunked request body":
+    it "is the same however it is cut":
+        val wire = HEAD + "5\r\nhello\r\nA;name=\"v\"\r\n, chunked!\r\n0\r\nX-T: 1\r\n\r\n"
+        expect(body_of([wire])).to_equal("hello, chunked!")
+        for cut in 1..wire.byte_len():
+            expect(body_of([wire.slice(0, cut), wire.slice(cut, wire.byte_len())])).to_equal("hello, chunked!")
+        var bytes: [text] = []
+        for i in 0..wire.byte_len():
+            bytes.push(wire.slice(i, i + 1))
+        expect(body_of(bytes)).to_equal("hello, chunked!")
+
+    it "leaves the next request alone":
+        var parser = HttpRequestParser.new()
+        expect(parser.feed(HEAD + "2\r\nab\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n").is_ok()).to_equal(true)
+        expect(parser.to_request("p").body).to_equal("ab")
+        parser.reset()
+        expect(parser.feed("").is_ok()).to_equal(true)
+        expect(parser.to_request("p").path).to_equal("/next")
+
+    it "copies in proportion to the size of the body":
+        val small = copied_for(500)
+        val large = copied_for(4000)
+        expect(large < small * 12).to_equal(true)
+
+    it "refuses framing that is not exact":
+        for body in [" 5\r\nhello\r\n0\r\n\r\n", "5 \r\nhello\r\n0\r\n\r\n", "+5\r\nhello\r\n0\r\n\r\n", "0x5\r\nhello\r\n0\r\n\r\n",
+            "\r\nhello\r\n0\r\n\r\n", "5;a=\nb\r\nhello\r\n0\r\n\r\n", "5\r\nhelloX\r\n0\r\n\r\n", "5\r\nhello\n0\r\n\r\n",
+            "0\r\nno colon\r\n\r\n", "0\r\nX : 1\r\n\r\n", "0\r\n: 1\r\n\r\n", "0\r\nX: a\nb\r\n\r\n",
+            "100000005\r\nhello\r\n0\r\n\r\n", "10000000000000005\r\nhello\r\n0\r\n\r\n"]:
+            expect(body_of([HEAD + body])).to_start_with("400")
+
+    it "refuses a body, an extension or trailers without end":
+        expect(body_of([HEAD + "3e9\r\n"])).to_start_with("413")
+        expect(body_of([HEAD + one_byte_chunks(1001)])).to_start_with("413")
+        var long = "1;"
+        for i in 0..2000:
+            long = long + "aaaaaaaa"
+        expect(body_of([HEAD + long])).to_start_with("4")
+        var trailers = "0\r\n"
+        for i in 0..200:
+            trailers = trailers + "X-T: 1\r\n"
+        expect(body_of([HEAD + trailers])).to_start_with("4")

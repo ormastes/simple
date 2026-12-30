@@ -557,12 +557,12 @@ fn _install_package_layout_locked(layout: PackageInstallLayout, frozen: bool, dr
 
     if not quiet:
         print "Resolving {names.len()} dependencies..."
-    var prior_targets: [text] = []
+    var prior_targets: Dict<text, text> = {}
     for name in names:
         if host_os() == "windows":
-            prior_targets.push("")
+            prior_targets[name] = ""
         else:
-            prior_targets.push(package_view_owned_target(prior_lock, name, layout.view_path + "/" + name))
+            prior_targets[name] = package_view_owned_target(prior_lock, name, layout.view_path + "/" + name)
     val resolution = resolve_all(manifest, lock, include_dev, quiet)
     if resolution.has_errors():
         return Err("Errors during resolution:\n  " + resolution.errors.join("\n  "))
@@ -575,12 +575,7 @@ fn _install_package_layout_locked(layout: PackageInstallLayout, frozen: bool, dr
 
     var failed: [text] = []
     for resolved in resolution.resolved:
-        var witness = ""
-        var witness_index = 0
-        for name in names:
-            if name == resolved.name:
-                witness = prior_targets[witness_index]
-            witness_index = witness_index + 1
+        val witness = if prior_targets.contains_key(resolved.name): prior_targets[resolved.name] else: ""
         val success = if host_os() == "windows" and resolved.source_type == "git":
             create_git_package_view(view, resolved.name, resolved.cache_path, resolved.git_commit, resolved.git_url)
         elif host_os() == "windows" and resolved.source_type == "path":
@@ -742,6 +737,22 @@ fn do_remove(project_dir: text, package_name: text, dev_only: bool) -> i64:
     file_unlock(handle)
     result
 
+fn _leading_indent_cols(line: text) -> i64:
+    var idx: i64 = 0
+    var cols: i64 = 0
+    val n = line.byte_len()
+    while idx < n:
+        val b = line.byte_at(idx)
+        if b == 32:
+            cols = cols + 1
+            idx = idx + 1
+        elif b == 9:
+            cols = cols + 4
+            idx = idx + 1
+        else:
+            break
+    cols
+
 fn _do_remove_locked(project_dir: text, package_name: text, dev_only: bool) -> i64:
     match require_no_pending_git_update(project_dir + "/package.lock.sdn"):
         case Ok(_): ()
@@ -763,28 +774,41 @@ fn _do_remove_locked(project_dir: text, package_name: text, dev_only: bool) -> i
     var result: [text] = []
     var in_deps_section = false
     var in_dev_deps_section = false
+    var section_indent: i64 = -1
+    var dep_level_indent: i64 = -1
+    var entry_indent: i64 = -1
     var removing = false
     var found = false
 
     for line in lines:
         val trimmed = line.trim()
+        val indent = _leading_indent_cols(line)
 
         # Track sections
         if trimmed == "dependencies:":
             in_deps_section = true
             in_dev_deps_section = false
+            section_indent = indent
+            dep_level_indent = -1
+            entry_indent = -1
             removing = false
             result.push(line)
             continue
         if trimmed == "dev_dependencies:":
             in_deps_section = false
             in_dev_deps_section = true
+            section_indent = indent
+            dep_level_indent = -1
+            entry_indent = -1
             removing = false
             result.push(line)
             continue
-        if not line.starts_with(" ") and not line.starts_with("\t") and trimmed != "" and trimmed != "dependencies:" and trimmed != "dev_dependencies:":
+        if trimmed != "" and indent <= section_indent:
             in_deps_section = false
             in_dev_deps_section = false
+            section_indent = -1
+            dep_level_indent = -1
+            entry_indent = -1
             removing = false
 
         # Check if we should remove in this section
@@ -794,18 +818,23 @@ fn _do_remove_locked(project_dir: text, package_name: text, dev_only: bool) -> i
         else:
             in_target = in_deps_section or in_dev_deps_section
 
-        if in_target and not removing:
-            if trimmed.starts_with("{package_name}:") or trimmed.starts_with("{package_name} "):
-                removing = true
-                found = true
-                continue
+        if (in_deps_section or in_dev_deps_section) and trimmed != "" and not trimmed.starts_with("#") and indent > section_indent and dep_level_indent < 0:
+            dep_level_indent = indent
+
         if removing:
-            # Skip sub-fields (indented more deeply)
-            if line.starts_with("        ") and trimmed != "":
+            # Skip sub-fields indented more deeply than the removed dependency entry
+            if indent > entry_indent and trimmed != "":
                 continue
             else:
                 removing = false
-                result.push(line)
+                entry_indent = -1
+
+        if in_target and not removing:
+            if (dep_level_indent >= 0 and indent == dep_level_indent) and
+                    (trimmed.starts_with("{package_name}:") or trimmed.starts_with("{package_name} ")):
+                removing = true
+                entry_indent = indent
+                found = true
                 continue
 
         result.push(line)

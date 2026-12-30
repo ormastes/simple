@@ -1,0 +1,40 @@
+# @covers src/lib/gc_async_mut/gpu/browser_engine/simple_web_layout_engine2d_fast.spl
+# A web engine replaced for a new surface size must pass on its font renderer;
+# each renderer owns an 8 MiB glyph atlas
+# (bug=web_fast_engine_resize_drops_font_atlas_2026-12-22).
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    _web_fast_engine_acquire, _web_fast_engine_release,
+    web_draw_ir_engine_cache_drain, web_draw_ir_engine_cache_live_count
+}
+
+describe "web fast engine font handoff":
+    it "hands the font renderer to the engine that replaces it at a new size":
+        web_draw_ir_engine_cache_drain()
+        var first = _web_fast_engine_acquire(8, 4, "software")
+        first.engine.ensure_font_renderer()
+        _web_fast_engine_release(first, 8, 4, "software")
+        var second = _web_fast_engine_acquire(16, 8, "software")
+        expect(second.engine.w).to_equal(16)
+        expect(second.engine.font_owner.active.len()).to_equal(1)
+        _web_fast_engine_release(second, 16, 8, "software")
+        expect(web_draw_ir_engine_cache_live_count()).to_equal(1)
+        web_draw_ir_engine_cache_drain()
+
+    it "does not take fonts from an engine whose state is unknown":
+        web_draw_ir_engine_cache_drain()
+        var first = _web_fast_engine_acquire(8, 4, "software")
+        first.engine.ensure_font_renderer()
+        _web_fast_engine_release(first, 8, 4, "software")
+        first.engine.vulkan_font_state_unknown = true
+        var second = _web_fast_engine_acquire(16, 8, "software")
+        expect(second.engine.font_owner.active.len()).to_equal(0)
+        _web_fast_engine_release(second, 16, 8, "software")
+        web_draw_ir_engine_cache_drain()
+
+    it "starts without fonts when no engine was replaced":
+        web_draw_ir_engine_cache_drain()
+        val only = _web_fast_engine_acquire(8, 4, "software")
+        expect(only.engine.font_owner.active.len()).to_equal(0)
+        _web_fast_engine_release(only, 8, 4, "software")
+        web_draw_ir_engine_cache_drain()

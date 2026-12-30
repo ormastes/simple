@@ -1,0 +1,63 @@
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec for f32_array_if_element_reported_though_converted_2026-12-24
+
+Ensures branch expressions (`if`, `elif` chain, `match`) whose arms are bare
+float literals (or integers converted by HIR lowering) are accepted silently
+as elements of `[f32]` across return, tail, declaration, and argument sites,
+while genuine `[f64]`/`f64` mismatches and `[u8]` float mismatches stay reported.
+"""
+
+# @tag: unit, compiler, type_infer, array
+
+use std.spec.*
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source, SimpleSemanticCheckResult}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn p_check(source: text) -> SimpleSemanticCheckResult:
+    simple_semantic_check_source(source, "f32_if_elem.spl")
+
+fn p_receipt(source: text) -> HirTypecheckReceiptV1:
+    var lowering = HirLowering.with_filename("f32_if_elem.spl")
+    val hir = lowering.lower_module(parse_and_build_module(source, "f32_if_elem.spl"))
+    collect_module_fn_value_receipt_v1("f32_if_elem", hir)
+
+fn p_warn_count(lines: [text]) -> i64:
+    var count = 0
+    for line in lines:
+        if line.contains("[W-TYPE-ARRAY-ELEM]"):
+            count = count + 1
+    count
+
+describe "f32 array element if/match branch prevention":
+    it "accepts if, elif-chain, and match arms of plain literals in [f32] silently":
+        val src = "fn take_f32(xs: [f32]) -> i64:\n    xs.len()\n\n" +
+            "fn f_ret_int(c: bool) -> [f32]:\n    return [(if c: 3 else: 4), 6]\n\n" +
+            "fn f_ret_flt(c: bool) -> [f32]:\n    return [(if c: 3.0 else: 4.0), 6.0]\n\n" +
+            "fn f_tail(c: bool) -> [f32]:\n    [(if c: 3.0 else: 4.0), 6.0]\n\n" +
+            "fn f_chain(a: bool, b: bool) -> [f32]:\n    return [(if a: 1.0 elif b: 2.0 else: 3.0), 4.0]\n\n" +
+            "fn f_match(n: i64) -> [f32]:\n    return [(match n:\n        0: 1.5\n        _: 2.5), 3.5]\n\n" +
+            "fn f_decl_and_arg(c: bool) -> i64:\n    val xs: [f32] = [(if c: 3.0 else: 4.0), 6.0]\n    val ys: [f32] = [(if c: 3 else: 4), 6]\n    take_f32([(if c: 1.0 else: 2.0), 3.0]) + xs.len() + ys.len()\n"
+        val rec = p_receipt(src)
+        expect(p_warn_count(rec.warnings)).to_equal(0)
+        expect(rec.errors.len()).to_equal(0)
+        val chk = p_check(src)
+        expect(p_warn_count(chk.warnings)).to_equal(0)
+        expect(chk.diagnostics.len()).to_equal(0)
+
+    it "still reports an explicit f64 arm or f64 variable arm inside [f32]":
+        val suffixed = "fn bad_suffix(c: bool) -> [f32]:\n    return [(if c: 3.0f64 else: 4.0), 6.0]\n"
+        expect(p_warn_count(p_receipt(suffixed).warnings)).to_equal(1)
+        expect(p_check(suffixed).diagnostics.len()).to_equal(1)
+
+        val f64_var = "fn bad_var(c: bool, x: f64) -> [f32]:\n    return [(if c: x else: 4.0), 6.0]\n"
+        expect(p_warn_count(p_receipt(f64_var).warnings)).to_equal(1)
+        expect(p_check(f64_var).diagnostics.len()).to_equal(1)
+
+    it "still refuses float-armed if elements in an integer array":
+        val bad_u8 = "fn bad_u8(c: bool) -> [u8]:\n    return [(if c: 3.0 else: 4.0), 6.0]\n"
+        expect(p_warn_count(p_receipt(bad_u8).warnings)).to_equal(1)
+        expect(p_check(bad_u8).diagnostics.len()).to_equal(1)

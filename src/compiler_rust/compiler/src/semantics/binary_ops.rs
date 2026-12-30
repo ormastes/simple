@@ -53,6 +53,21 @@ impl BinaryOpResult {
 /// that produce equivalent results.
 pub struct BinaryOpSemantics;
 
+/// `base ** exp`, wrapping, for every 64-bit exponent. `i64::wrapping_pow`
+/// takes a u32, and cutting the exponent made `2 ** 4294967296` answer 1.
+pub fn wrapping_int_pow(base: i64, mut exp: u64) -> i64 {
+    let mut result = 1i64;
+    let mut square = base;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            result = result.wrapping_mul(square);
+        }
+        square = square.wrapping_mul(square);
+        exp >>= 1;
+    }
+    result
+}
+
 impl BinaryOpSemantics {
     //==========================================================================
     // Integer operations
@@ -110,7 +125,7 @@ impl BinaryOpSemantics {
         if exp < 0 {
             return BinaryOpResult::error("invalid operation: negative exponent not supported for integers");
         }
-        BinaryOpResult::int(base.wrapping_pow(exp as u32))
+        BinaryOpResult::int(wrapping_int_pow(base, exp as u64))
     }
 
     //==========================================================================

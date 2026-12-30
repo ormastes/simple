@@ -1,0 +1,75 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `native_object_key_holds_scv_snapshot_path_2026-12-24`:
+`module_surface_stable_resolution_generation_v1` must not encode the SCV
+snapshot folder (`build/scv/snapshots/scv-revision-<digest>/`) in the
+resolution generation hash of a 3-module program (`main`, `a`, `b`), while
+still changing when a module's checkout-relative path changes.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface_registry_index.{
+    module_surface_stable_resolution_generation_v1,
+    module_surface_same_source_path_v1,
+    module_surface_path_under_dir_v1
+}
+
+val REV_A = "/w/repo/build/scv/snapshots/scv-revision-v2-aaaa/"
+val REV_B = "/w/repo/build/scv/snapshots/scv-revision-v2-bbbb/"
+val REV_C = "/w/repo/build/scv/snapshots/scv-revision-v2-cccc/"
+
+fn three_module_registry(root: text, b_rel: text) -> ModuleSurfacesByName:
+    var s_main = ModuleSurface.empty("app.main")
+    s_main.canonical_path = root + "src/app/main.spl"
+    var s_a = ModuleSurface.empty("app.a")
+    s_a.canonical_path = root + "src/app/a.spl"
+    var s_b = ModuleSurface.empty("app.b")
+    s_b.canonical_path = root + b_rel
+    ModuleSurfacesByName(
+        surfaces: [s_main, s_a, s_b],
+        index_by_name: {},
+        ordered_names: ["app.main", "app.a", "app.b"],
+        ordered_indices: [0, 1, 2],
+        generation: 0,
+        frozen: false)
+
+fn subset_registry(root: text) -> ModuleSurfacesByName:
+    var s_main = ModuleSurface.empty("app.main")
+    s_main.canonical_path = root + "src/app/main.spl"
+    var s_a = ModuleSurface.empty("app.a")
+    s_a.canonical_path = root + "src/app/a.spl"
+    ModuleSurfacesByName(
+        surfaces: [s_main, s_a],
+        index_by_name: {},
+        ordered_names: ["app.main", "app.a"],
+        ordered_indices: [0, 1],
+        generation: 0,
+        frozen: false)
+
+describe "native_object_key_holds_scv_snapshot_path_2026-12-24 repro":
+    it "keeps 3-module resolution generation stable across SCV snapshot revisions":
+        val gen_a = module_surface_stable_resolution_generation_v1(three_module_registry(REV_A, "src/app/b.spl"))
+        val gen_b = module_surface_stable_resolution_generation_v1(three_module_registry(REV_B, "src/app/b.spl"))
+        val gen_c = module_surface_stable_resolution_generation_v1(three_module_registry(REV_C, "src/app/b.spl"))
+        expect(gen_a).to_equal(gen_b)
+        expect(gen_b).to_equal(gen_c)
+        expect(gen_a.contains("scv-revision-")).to_equal(false)
+
+    it "keeps unchanged 2-of-3 module subset generation identical across revisions":
+        val sub_a = module_surface_stable_resolution_generation_v1(subset_registry(REV_A))
+        val sub_b = module_surface_stable_resolution_generation_v1(subset_registry(REV_B))
+        val sub_c = module_surface_stable_resolution_generation_v1(subset_registry(REV_C))
+        expect(sub_a).to_equal(sub_b)
+        expect(sub_b).to_equal(sub_c)
+
+    it "changes generation when one of three module checkout paths changes":
+        val before = module_surface_stable_resolution_generation_v1(three_module_registry(REV_A, "src/app/b.spl"))
+        val after = module_surface_stable_resolution_generation_v1(three_module_registry(REV_B, "src/app/b_alt.spl"))
+        expect(before == after).to_equal(false)
+
+    it "matches checkout and snapshot paths of one tree while rejecting cross-revision mismatches":
+        expect(module_surface_same_source_path_v1(REV_A + "src/app/a.spl", "/w/repo/src/app/a.spl")).to_equal(true)
+        expect(module_surface_same_source_path_v1(REV_A + "src/app/a.spl", REV_B + "src/app/a.spl")).to_equal(false)
+        expect(module_surface_path_under_dir_v1(REV_A + "src/app/a.spl", "/w/repo/src/app")).to_equal(true)

@@ -15,6 +15,105 @@ use compiler.mir.mir_types.{LocalId}  # explicit: a glob is not an import-origin
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 
 impl VhdlBackend:
+    fn div_zero_check_ok_block(func: MirFunction, block: MirBlock) -> i64:
+        """The block holding the division when `block` ends in the zero check
+        that MIR lowering emits for a non-hosted target
+        (`emit_int_div_zero_trap_v1`), else -1. The labels and the empty
+        abort block identify it; a hosted check calls the runtime there."""
+        val last = block.instructions.len() - 1
+        if last < 0:
+            return -1
+        match block.instructions[last].kind:
+            case BinOp(_, op, _, _):
+                if op != MirBinOp.Eq: return -1
+            case _: return -1
+        match block.terminator:
+            case If(_, then_, else_):
+                for candidate in func.blocks:
+                    if candidate.id.id == then_.id and candidate.instructions.len() == 0:
+                        val label = candidate.label ?? ""
+                        match candidate.terminator:
+                            case Abort(message):
+                                if (label == "int_div_zero" and message == "division by zero") or (label == "int_mod_zero" and message == "modulo by zero"):
+                                    return else_.id
+                            case _: ()
+                -1
+            case _: -1
+
+    me without_div_zero_checks(module: MirModule) -> MirModule:
+        """Hardware cannot stop, so a variable divisor stays bare in VHDL.
+        Lowering skips the check for functions with VHDL metadata, but a helper
+        or a plain function has none and lowering cannot know it is for VHDL."""
+        self.div_check_locals = {}
+        var functions = module.functions
+        for symbol in module.functions.keys():
+            functions[symbol] = self.function_without_div_zero_checks(module.functions[symbol])
+        MirModule(..module, functions: functions)
+
+    me function_without_div_zero_checks(func: MirFunction) -> MirFunction:
+        var by_id: Dict<i64, MirBlock> = {}
+        var absorbed: Dict<i64, bool> = {}
+        var use_counts: Dict<i64, i64> = {}
+        for block in func.blocks:
+            by_id[block.id.id] = block
+            val ok_id = self.div_zero_check_ok_block(func, block)
+            if ok_id >= 0:
+                absorbed[ok_id] = true
+                match block.terminator:
+                    case If(_, then_, _): absorbed[then_.id] = true
+                    case _: ()
+        if absorbed.keys().len() == 0:
+            return func
+        for block in func.blocks:
+            for inst in block.instructions:
+                for used in self.inst_used_ids(inst):
+                    use_counts[used] = (if use_counts.has(used): use_counts[used] else: 0) + 1
+
+        var removed: [i64] = []
+        var blocks: [MirBlock] = []
+        for block in func.blocks:
+            if absorbed.has(block.id.id):
+                continue
+            var instructions: [MirInst] = []
+            var current = block
+            var ok_id = self.div_zero_check_ok_block(func, current)
+            while ok_id >= 0:
+                var kept = current.instructions.len() - 1
+                val compare = current.instructions[kept]
+                removed = removed.push(self.inst_def_id(compare))
+                # A narrow divisor is widened for the check alone; a cast the
+                # program wrote is also read by the division.
+                if kept > 0:
+                    val widened = self.inst_def_id(current.instructions[kept - 1])
+                    match current.instructions[kept - 1].kind:
+                        case Cast(_, _, _):
+                            if self.inst_used_ids(compare)[0] == widened and use_counts[widened] == 1:
+                                removed = removed.push(widened)
+                                kept = kept - 1
+                        case _: ()
+                for index in 0..kept:
+                    instructions = instructions.push(current.instructions[index])
+                current = by_id[ok_id]
+                ok_id = self.div_zero_check_ok_block(func, current)
+            for inst in current.instructions:
+                instructions = instructions.push(inst)
+            blocks = blocks.push(MirBlock(..block, instructions: instructions, terminator: current.terminator))
+
+        self.div_check_locals[func.name] = removed
+        var locals: [MirLocal] = []
+        for local in func.locals:
+            if not removed.contains(local.id.id):
+                locals = locals.push(local)
+        MirFunction(..func, locals: locals, blocks: blocks)
+
+    fn temp_number(local: MirLocal) -> i64:
+        """The number of an unnamed temp in the output: its id without the
+        locals of removed zero checks, so the check does not rename temps."""
+        var number = local.id.id
+        for id in self.active_div_check_locals:
+            if id < local.id.id: number = number - 1
+        number
+
     fn helper_function_by_name(name: text) -> Result<MirFunction, CompileError>:
         if self.active_function_by_name.has(name):
             Ok(self.active_function_by_name[name])
@@ -50,7 +149,7 @@ impl VhdlBackend:
             case Var | Temp:
                 match local.name:
                     case Some(name): vhdl_sanitize_identifier(name)
-                    case None: "v_{local.id.id}"
+                    case None: "v_{self.temp_number(local)}"
 
     fn helper_param_list(func: MirFunction) -> Result<text, CompileError>:
         var params: [text] = []
@@ -97,6 +196,7 @@ impl VhdlBackend:
         self.active_blocks = {}
         self.active_local_memory_type_names = {}
         self.active_inline_exprs = {}
+        self.active_div_check_locals = if self.div_check_locals.has(func.name): self.div_check_locals[func.name] else: []
         for block in func.blocks:
             self.active_blocks[block.id.id] = block
         for local in func.locals:
@@ -187,7 +287,7 @@ impl VhdlBackend:
             case Err(err): return Err(err)
         val helper_lookup = self.active_helper_name_by_source.get(target)
         var helper_name = ""
-        if helper_lookup == nil:
+        if helper_lookup.is_none():
             # NOTE: native dict `.get()` returns a corrupt payload on a hit; use
             # contains_key + indexed read. See doc/07_guide/language/dict_native_pitfalls.md
             if self.active_function_by_name.contains_key(target):

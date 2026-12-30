@@ -36,6 +36,20 @@ sdn_key() {
 [ "$(sdn_key "$msvc_cfg" linker_flavor)" = "msvc" ] || fail "windows-msvc.sdn linker_flavor must be msvc"
 [ "$(sdn_key "$msvc_cfg" windows_abi)" = "msvc" ] || fail "windows-msvc.sdn windows_abi must be msvc"
 [ "$(sdn_key "$msvc_cfg" stage3_cli_role)" = "bootstrap_only" ] || fail "windows-msvc.sdn stage3_cli_role must be bootstrap_only"
+[ "$(sdn_key "$msvc_cfg" stage4_cli_role)" = "full_cli" ] || fail "windows-msvc.sdn stage4_cli_role must be full_cli"
+[ "$(sdn_key "$msvc_cfg" compiler)" = "auto" ] || fail "windows-msvc.sdn compiler must be auto"
+[ "$(sdn_key "$msvc_cfg" compiler_release)" = "latest" ] || fail "windows-msvc.sdn compiler_release must be latest"
+
+# 1b. Verify dead deleted-release references are absent from windows-msvc.sdn.
+for dead_key in stage3_rc_tag stage3_bootstrap_sha256 stage3_spk_asset stage3_spk_sha256 \
+  stage4_rc_tag stage4_cli_sha256 stage4_spk_asset stage4_spk_sha256; do
+  if [ -n "$(sdn_key "$msvc_cfg" "$dead_key")" ]; then
+    fail "windows-msvc.sdn must not retain dead release key $dead_key"
+  fi
+done
+if grep -Eq 'rc-1\.0\.0-rc\.(71|75)\b' "$msvc_cfg"; then
+  fail "windows-msvc.sdn must not reference deleted prerelease tags rc.71/rc.75"
+fi
 
 # Set up an isolated git repo so SCV probe sources stay inside $fx/repo.
 mkdir -p "$fx/repo/config/bootstrap" "$fx/lane/stage1" "$fx/lane/stage2" "$fx/lane/stage3" "$fx/work" "$fx/fakebin"
@@ -364,4 +378,32 @@ out=$(cd "$fx/repo" && SIMPLE_BUILD_MEMORY_RESERVE_BYTES=536870912 SIMPLE_BOOTST
 [ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected stage3 for override reserve check, got '$out'"
 [ "$(cat "$fx/captured-reserve")" = "536870912" ] || fail "expected caller 512 MiB reserve preserved, got '$(cat "$fx/captured-reserve")'"
 
-echo "PASS — resolver floor, release qualification, reserve defaults and operational diagnostic contracts verified (20 checks)"
+# 21. The Hello probe claims none of the caller's exclusive evidence files.
+cat > "$fx/lane/stage3/simple.exe" <<EOF
+#!/bin/sh
+set -eu
+if [ "\${1:-}" = "--version" ]; then
+  echo "mock-simple-evidence"
+  exit 0
+fi
+if [ "\${1:-}" = "native-build" ] && [ "\${3:-}" = "-o" ]; then
+  printf '%s' "\${SIMPLE_MEM_SNAPSHOT_FILE:-}\${SIMPLE_SPY_TRACE_FILE:-}\${SIMPLE_COMPILER_PHASE_PROFILE_FILE:-}\${SIMPLE_BUILD_PROGRESS_EVENTS:-}" > "$fx/captured-evidence"
+  cat > "\$4" <<'PROG'
+#!/bin/sh
+echo "bootstrap-compiler-probe"
+PROG
+  chmod +x "\$4"
+  exit 0
+fi
+exit 9
+EOF
+chmod +x "$fx/lane/stage3/simple.exe"
+out=$(cd "$fx/repo" && SIMPLE_MEM_SNAPSHOT_FILE="$fx/mem" SIMPLE_SPY_TRACE_FILE="$fx/spy" \
+  SIMPLE_COMPILER_PHASE_PROFILE_FILE="$fx/profile" SIMPLE_BUILD_PROGRESS_EVENTS="$fx/progress" \
+  SIMPLE_BOOTSTRAP_COMPILER=local sh "$resolver" --platform x86_64-pc-windows-msvc \
+  --lane-dir "$fx/lane" --work-dir "$fx/work-evidence")
+[ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected stage3 for evidence check, got '$out'"
+[ -f "$fx/captured-evidence" ] || fail "evidence check never reached the Hello compile"
+[ ! -s "$fx/captured-evidence" ] || fail "Hello probe inherited evidence files: $(cat "$fx/captured-evidence")"
+
+echo "PASS — resolver floor, release qualification, reserve defaults and operational diagnostic contracts verified (21 checks)"

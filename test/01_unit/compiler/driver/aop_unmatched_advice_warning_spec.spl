@@ -1,0 +1,126 @@
+# Reproducer spec for bug:
+#   advice_that_matches_no_function_is_silent_2026-12-24
+#
+# Verifies that an advice rule matching 0 functions across the program emits a
+# clear warning naming the rule and its declaring module, that matched advice
+# stays silent (including across multiple modules and staged-codegen batches),
+# and that two rules sharing one advice function are tracked independently by
+# predicate.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_build.native_staged_codegen.{NativeStagedCodegenStateV1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.mir.mir_lowering.{MirLowering}
+
+fn build_driver_from_sources(files: [(text, text, text)]) -> CompilerDriver:
+    var driver = CompilerDriver.create(driver_core_compile_options_default())
+    var parsed: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for entry in files:
+        val mod_name = entry.0
+        val path = entry.1
+        val code = entry.2
+        parsed[mod_name] = parse_full_frontend(code, path, mod_name, Logger(level: 0))
+        sources.push(SourceFile(path: path, content: code, module_name: mod_name))
+    driver.ctx.sources = sources
+    val surfaces = module_surfaces_from_modules(parsed, sources).unwrap()
+    for entry in files:
+        val mod_name = entry.0
+        val path = entry.1
+        var lowering = hirlowering_for_module(path, surfaces)
+        val hir_mod = lowering.lower_module(parsed[mod_name])
+        driver.ctx.hir_modules[mod_name] = hir_mod
+        driver.ctx.save_aop_inputs(mod_name)
+    for entry in files:
+        val mod_name = entry.0
+        val hir_mod = driver.ctx.hir_modules[mod_name]
+        var mir_lower = MirLowering.new(hir_mod.symbols)
+        driver.ctx.mir_modules[mod_name] = mir_lower.lower_module(hir_mod)
+    driver
+
+fn unmatched_warnings(warnings: [text]) -> [text]:
+    var out: [text] = []
+    for w in warnings:
+        if w.contains("W-AOP-UNMATCHED-ADVICE"):
+            out.push(w)
+    out
+
+describe "AOP unmatched advice rule warning":
+    it "warns with rule and declaring module when an advice matches no function":
+        val src = "fn audit():\n    val x = 1\n\nfn open_vault() -> i64:\n    42\n\non pc\{ execution(* open_vualt(..)) \} use audit before priority 50\n"
+        var driver = build_driver_from_sources([("sec.guard", "sec/guard.spl", src)])
+        driver.weave_aop_for_explicit_compilation()
+
+        expect(driver.ctx.has_errors()).to_equal(false)
+        val warns = unmatched_warnings(driver.ctx.warnings)
+        expect(warns.len()).to_equal(1)
+        expect(warns[0]).to_contain("open_vualt")
+        expect(warns[0]).to_contain("sec.guard")
+        expect(warns[0]).to_contain("audit")
+
+    it "stays silent when the advice matches at least one function even alongside non-matching functions":
+        val src = "fn audit():\n    val x = 1\n\nfn open_vault() -> i64:\n    42\n\nfn other_helper() -> i64:\n    7\n\non pc\{ execution(* open_vault(..)) \} use audit before priority 50\n"
+        var driver = build_driver_from_sources([("sec.guard", "sec/guard.spl", src)])
+        driver.weave_aop_for_explicit_compilation()
+
+        expect(driver.ctx.has_errors()).to_equal(false)
+        expect(unmatched_warnings(driver.ctx.warnings).len()).to_equal(0)
+        expect(driver.ctx.warnings.len()).to_equal(0)
+
+    it "warns for an unmatched rule even when another rule using the same advice function matched":
+        val src = "fn deny():\n    val x = 1\n\nfn sealed() -> i64:\n    1\n\non pc\{ execution(* sealed(..)) \} use deny before priority 60\non pc\{ execution(* sealed_typo(..)) \} use deny before priority 60\n"
+        var driver = build_driver_from_sources([("sec.policy", "sec/policy.spl", src)])
+        driver.weave_aop_for_explicit_compilation()
+
+        expect(driver.ctx.has_errors()).to_equal(false)
+        val warns = unmatched_warnings(driver.ctx.warnings)
+        expect(warns.len()).to_equal(1)
+        expect(warns[0]).to_contain("sealed_typo")
+        expect(warns[0]).to_contain("sec.policy")
+
+    it "stays silent when an advice declared in one module matches a function in another module":
+        val guard_src = "pub fn audit():\n    val x = 1\n\non pc\{ execution(* read_secret(..)) \} use audit before priority 50\non pc\{ execution(* nonexistent_fn(..)) \} use audit before priority 40\n"
+        val vault_src = "pub fn read_secret() -> i64:\n    99\n"
+        var driver = build_driver_from_sources([
+            ("app.guard", "app/guard.spl", guard_src),
+            ("app.vault", "app/vault.spl", vault_src)
+        ])
+        driver.weave_aop_for_explicit_compilation()
+
+        expect(driver.ctx.has_errors()).to_equal(false)
+        val warns = unmatched_warnings(driver.ctx.warnings)
+        expect(warns.len()).to_equal(1)
+        expect(warns[0]).to_contain("nonexistent_fn")
+        expect(warns[0]).to_contain("app.guard")
+
+    it "aggregates across staged-codegen batches without premature batch-1 false warnings":
+        val guard_src = "pub fn audit():\n    val x = 1\n\non pc\{ execution(* read_secret(..)) \} use audit before priority 50\non pc\{ execution(* missing_secret(..)) \} use audit before priority 40\n"
+        val vault_src = "pub fn read_secret() -> i64:\n    99\n"
+        var full = build_driver_from_sources([
+            ("app.guard", "app/guard.spl", guard_src),
+            ("app.vault", "app/vault.spl", vault_src)
+        ])
+        val vault_mir = full.ctx.mir_modules["app.vault"]
+        # Simulate staged codegen: batch 1 holds only app.guard, batch 2 holds app.vault.
+        var staged = NativeStagedCodegenStateV1.begin(1)
+        staged.active = true
+        full.native_staged_codegen = staged
+        full.ctx.mir_modules = {"app.guard": full.ctx.mir_modules["app.guard"]}
+        full.weave_aop_for_explicit_compilation()
+        # No premature warning after batch 1.
+        expect(unmatched_warnings(full.ctx.warnings).len()).to_equal(0)
+
+        full.ctx.mir_modules = {"app.vault": vault_mir}
+        full.weave_aop_for_explicit_compilation()
+        full.emit_aop_unmatched_advice_warnings_v1()
+
+        val warns = unmatched_warnings(full.ctx.warnings)
+        expect(warns.len()).to_equal(1)
+        expect(warns[0]).to_contain("missing_secret")
+        expect(warns[0]).to_contain("app.guard")

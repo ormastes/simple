@@ -43,8 +43,18 @@
 #include <direct.h>
 #include <windows.h>
 #else
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 /* ===== shims: memtrack ===== */
@@ -481,9 +491,9 @@ static void test_process_output(void) {
 
 static void test_string_bytes(void) {
     /* round trip incl. UTF-8 and an embedded NUL (length-carried, no strlen) */
+    static const uint8_t valid_raw[] = { 'h', 0xC3, 0xA9, 0x00, 'x' };
+    /* from_byte_array uses strict UTF-8 validation: invalid trailing 0xFF -> "" (matching Rust). */
     static const uint8_t raw[] = { 'h', 0xC3, 0xA9, 0x00, 'x', 0xFF };
-    /* from_byte_array repairs the malformed trailing 0xFF to U+FFFD (Rust lossy contract). */
-    static const uint8_t repaired[] = { 'h', 0xC3, 0xA9, 0x00, 'x', 0xEF, 0xBF, 0xBD };
     int64_t txt = rt_string_new(raw, sizeof(raw));
     int64_t arr = rt_string_to_byte_array(txt);
     expect_i64("bytes.len", rt_array_len_safe(arr), (int64_t)sizeof(raw));
@@ -496,10 +506,14 @@ static void test_string_bytes(void) {
     expect_true("bytes.inline_int_tag", tags_ok, "element not <<3-tagged");
     expect_true("bytes.values", vals_ok, "byte value mismatch");
 
-    int64_t back = rt_string_from_byte_array(arr);
+    expect_i64("bytes.invalid_utf8_empty", rt_string_len(rt_string_from_byte_array(arr)), 0);
+
+    int64_t valid_txt = rt_string_new(valid_raw, sizeof(valid_raw));
+    int64_t valid_arr = rt_string_to_byte_array(valid_txt);
+    int64_t back = rt_string_from_byte_array(valid_arr);
     expect_true("bytes.round_trip",
-                rt_string_len(back) == (int64_t)sizeof(repaired) &&
-                memcmp(rt_string_data(back), repaired, sizeof(repaired)) == 0,
+                rt_string_len(back) == (int64_t)sizeof(valid_raw) &&
+                memcmp(rt_string_data(back), valid_raw, sizeof(valid_raw)) == 0,
                 "round trip mismatch");
 
     /* empty both ways */
@@ -531,6 +545,53 @@ static void test_random(void) {
                 "three zero draws -- RNG dead");
 }
 
+#ifndef _WIN32
+/* What a child without a free descriptor does: 0 = got two different numbers. */
+static int random_without_descriptors(int also_without_system_call) {
+    int status = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct rlimit none = {0, 0};
+        setrlimit(RLIMIT_CORE, &none);
+        setrlimit(RLIMIT_NOFILE, &none);
+#ifdef __linux__
+        if (also_without_system_call) {
+            struct sock_filter code[] = {
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getrandom, 0, 1),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+            };
+            struct sock_fprog filter = {4, code};
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+                prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) != 0) _exit(9);
+        }
+#else
+        (void)also_without_system_call;
+#endif
+        int64_t a = rt_random_i64();
+        _exit(a != rt_random_i64() ? 0 : 1);
+    }
+    if (pid <= 0 || waitpid(pid, &status, 0) != pid) return -1;
+    return status;
+}
+
+/* A client that uses up the descriptors must not be able to stop a server. */
+static void test_random_no_descriptor(void) {
+    expect_true("random.works_without_descriptors",
+                random_without_descriptors(0) == 0,
+                "no random number when all descriptors are in use");
+#ifdef __linux__
+    /* Without any source the function must not return: 0 would become a
+     * session id or an IV. */
+    int status = random_without_descriptors(1);
+    expect_true("random.source_missing_aborts",
+                WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
+                "a value was returned without a random source");
+#endif
+}
+#endif
+
 static int run_core(const char* sandbox) {
     if (!host_mkdir(sandbox)) {
         printf("FAIL setup: cannot create sandbox %s\n", sandbox);
@@ -544,6 +605,9 @@ static int run_core(const char* sandbox) {
     test_process_output();
     test_string_bytes();
     test_random();
+#ifndef _WIN32
+    test_random_no_descriptor();
+#endif
     printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -1,0 +1,111 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A lambda over a list of records that reads an optional field
+
+Holds the crash found in rc.89 with `graph.nodes.any(n: n.position.is_none())`
+(`native_class_array_filter_any_all_crash_2026-12-23`): the loop decoded the
+element, a plain record pointer, as an integer before it called the lambda.
+
+The first groups build the LLVM IR with clang and run it. The C side makes the
+list and the records and stands in for the few runtime calls of the loop.
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.io_runtime.{file_read, file_write, dir_create_all, cwd_process, process_run_timeout, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+use test.helpers.native_program_run.{native_program_output}
+
+fn ir_of(name: text, source: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "error: hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "error: mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "error: llvm: " + llvm.codegen_errors[0]
+    ir
+
+# nil is the word 3, an optional record is its pointer, an Option made by `?.`
+# is a pointer into `opts`.
+val C_SIDE = "#include <stdio.h>\n#include <stdlib.h>\ntypedef long long W;\n" +
+    "typedef struct \{ W n; W* at; \} List;\nstatic W opts[64][2]; static int used;\n" +
+    "static int is_opt(W v) \{ return v >= (W)opts && v < (W)(opts + 64); \}\n" +
+    "W rt_enum_new(int id, int variant, W p) \{ if (used == 64) exit(71); opts[used][0] = variant; opts[used][1] = p; return (W)opts[used++]; \}\n" +
+    "_Bool rt_is_none(W v) \{ return is_opt(v) ? ((W*)v)[0] == 1 : (v == 3 || v == 0); \}\n" +
+    "_Bool rt_is_some(W v) \{ return !rt_is_none(v); \}\n" +
+    "W rt_unwrap_or_self(W v) \{ return is_opt(v) ? ((W*)v)[1] : v; \}\n" +
+    "W rt_array_len(List* a) \{ return a->n; \}\nW rt_array_get(List* a, W i) \{ return i < a->n ? a->at[i] : 3; \}\n" +
+    "W rt_num_box_rc_retain(W v) \{ return v; \}\nW rt_num_box_rc_release(W v) \{ return 0; \}\nW rt_enum_release_fresh(W v) \{ return 0; \}\n" +
+    "W rt_closure_new(W f, W n) \{ W* c = calloc(n + 1, 8); c[0] = f; return (W)c; \}\nW rt_closure_unscoped(W c) \{ return c; \}\n" +
+    "W rt_closure_set_capture(W c, W i, W v) \{ ((W*)c)[i + 1] = v; return 1; \}\nW rt_closure_get_capture(W c, W i) \{ return ((W*)c)[i + 1]; \}\n" +
+    "W rt_closure_func_ptr(W c) \{ return ((W*)c)[0]; \}\nW rt_closure_release_fresh(W c) \{ return 0; \}\n" +
+    "void rt_panic(const char* m, W n) \{ exit(70); \}\n"
+
+# Answers of `f` for the lists [full, bare], [full] and []. A Node holds a
+# position and an Inner, an Inner holds a position, a position holds x = 5.
+fn answers(name: text, record: text, want_type: text, body: text) -> text:
+    val source = "struct Pt:\n    x: i64\n\nstruct Inner:\n    pos: Pt?\n\n" + record + " Node:\n    pos: Pt?\n    inner: Inner\n\n" +
+        "pub fn f(ns: [Node], want: " + want_type + ") -> bool:\n    " + body + "\n"
+    val ir = ir_of(name, source)
+    if ir.starts_with("error: "): return ir
+    val dir = cwd_process() + "/build/test/lambda_optional_field"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val given = if want_type == "i64": "5" else: "3"
+    val entry = C_SIDE + "extern _Bool f(List*, W) __asm__(\"" + name + ".f\");\n" +
+        "int main(void) \{ static W pt[1] = \{5\}, in1[1], in0[1] = \{3\}, full[2], bare[2]; in1[0] = (W)pt;\n" +
+        "full[0] = (W)pt; full[1] = (W)in1; bare[0] = 3; bare[1] = (W)in0; W at[2] = \{(W)full, (W)bare\};\n" +
+        "List two = \{2, at\}, one = \{1, at\}, none = \{0, at\};\n" +
+        "printf(\"%d %d %d\", f(&two, " + given + "), f(&one, " + given + "), f(&none, " + given + ")); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val (_, cerr, crc) = process_run_timeout(find_clang_portable(), ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+for record in ["struct", "class"]:
+    describe "any and all over a list of a " + record + " in LLVM code":
+        it "reads is_none and is_some of a field":
+            expect(answers(record + "_none", record, "i64", "ns.any(\\n: n.pos.is_none())")).to_equal("1 0 0")
+            expect(answers(record + "_some", record, "i64", "ns.all(\\n: n.pos.is_some())")).to_equal("0 1 1")
+
+        it "compares a field with nil":
+            expect(answers(record + "_nil", record, "i64", "ns.any(\\n: n.pos == nil)")).to_equal("1 0 0")
+            expect(answers(record + "_not_nil", record, "i64", "ns.all(\\n: n.pos != nil)")).to_equal("0 1 1")
+
+        it "reads the optional field of a nested record":
+            expect(answers(record + "_nested", record, "i64", "ns.any(\\n: n.inner.pos.is_none())")).to_equal("1 0 0")
+
+        it "reads through ?. and ??, with a captured number":
+            expect(answers(record + "_chain", record, "i64", "ns.all(\\n: (n.pos?.x ?? 0) == want)")).to_equal("0 1 1")
+
+        it "reads a captured optional":
+            expect(answers(record + "_captured", record, "Pt?", "ns.any(\\n: n.pos.is_none() and want.is_none())")).to_equal("1 0 0")
+
+describe "the whole family as a program":
+    if host_os() == "linux":
+        it "prints the expected text as a native program with the C runtime":
+            val dir = "test/fixtures/native/lambda_optional_field/"
+            expect(native_program_output(file_read(dir + "main.spl"), "lambda_optional_field")).to_equal(file_read(dir + "expected.txt"))
+    else:
+        skip("prints the expected text as a native program with the C runtime", "the link line uses Linux linker flags")

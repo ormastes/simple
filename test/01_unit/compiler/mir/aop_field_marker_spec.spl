@@ -1,0 +1,183 @@
+"""
+A get/set rule guards a field, not a way to write the receiver. Lowering marks
+every access with the class that also picks the offset; weaving turns a mark
+into the advice, or refuses the build when the class is not known.
+Bugs: field_advice_skipped_for_untyped_receiver_2026-12-24,
+field_advice_on_class_without_node_tree_never_matches_2026-12-24.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.driver.session.build_session.{build_session_end_reset_globals_v1}
+use compiler.frontend.core.aop.{AdviceForm, WeavingConfig, WeavingRule}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_aop_injection.{weave_mir_field_markers_v1}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir_opt.mod.{OptLevel, optimize_module_for_backend}
+
+val VAULT = "pub class Safe:\n    key: i64\n    next: Safe?\n\npub fn mk() -> Safe:\n    Safe(key: 7, next: None)\n\npub fn pair() -> (Safe, i64):\n    (mk(), 1)\n\npub fn all() -> [Safe]:\n    [mk()]\n\npub fn try_mk() -> Result<Safe, text>:\n    Ok(mk())\n"
+
+# Weaves `rules` into module app.user, which uses lib.vault.
+fn woven(body: text, rules: [WeavingRule]) -> (MirModule, [text]):
+    build_session_end_reset_globals_v1()
+    val logger = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for row in [("lib.vault", VAULT), ("app.user", body)]:
+        val path = row.0.replace(".", "/") + ".spl"
+        modules[row.0] = parse_full_frontend(row.1, path, row.0, logger)
+        sources.push(SourceFile(path: path, content: row.1, module_name: row.0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var errors: [text] = []
+    var hirs: Dict<text, HirModule> = {}
+    for name in ["lib.vault", "app.user"]:
+        var lowering = hirlowering_for_module(name.replace(".", "/") + ".spl", surfaces)
+        hirs[name] = lowering.lower_module(modules[name])
+        for e in lowering.errors:
+            if not e.message.starts_with("[W-"): errors.push("hir: " + e.message)
+    var lowering = MirLowering.new_for_target(hirs["app.user"].symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    lowering.mark_field_access = true
+    for name in ["lib.vault", "app.user"]: lowering.prescan_module_struct_names(hirs, name)
+    val mir = lowering.lower_module(hirs["app.user"], [hirs["lib.vault"]], true)
+    for e in lowering.errors: errors.push("mir: " + e.message)
+    val result = weave_mir_field_markers_v1(mir, WeavingConfig.from_rules(rules), "app.user", {}, {})
+    for d in result.1: errors.push(d.message)
+    (result.0, errors)
+
+fn callee_of(inst: MirInst) -> text:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(value, _):
+                    match value:
+                        case MirConstValue.Str(name): name
+                        case _: ""
+                case _: ""
+        case _: ""
+
+# Every function of the module: how often it calls `advice` with a field access
+# as the next instruction.
+fn guards(module: MirModule, advice: text) -> i64:
+    var count = 0
+    for func in module.functions.values():
+        for block in func.blocks:
+            for i in 0..block.instructions.len():
+                expect(callee_of(block.instructions[i])).to_not_contain("__simple_field_access")
+                if callee_of(block.instructions[i]) == advice: count = count + 1
+    count
+
+fn on_get(target: text) -> [WeavingRule]:
+    [WeavingRule(predicate_text: "get({target})", advice_function: "deny", form: AdviceForm.Before, priority: 50)]
+
+val USE = "use lib.vault.\{mk, pair, all, try_mk, Safe\}\n\n"
+
+describe "field advice":
+    it "guards a read whatever expression gives the receiver":
+        for shape in [("parameter", "fn f(s: Safe) -> i64:\n    s.key\n"), ("local", "fn f() -> i64:\n    val s = mk()\n    s.key\n"),
+                ("call", "fn f() -> i64:\n    mk().key\n"), ("unwrap", "fn f(o: Safe?) -> i64:\n    o.unwrap().key\n"),
+                ("bang", "fn f(o: Safe?) -> i64:\n    o!.key\n"), ("tuple", "fn f() -> i64:\n    pair().0.key\n"),
+                ("element", "fn f() -> i64:\n    all()[0].key\n"), ("element local", "fn f() -> i64:\n    val xs = all()\n    xs[0].key\n"),
+                ("if", "fn f(a: Safe, b: Safe, c: bool) -> i64:\n    (if c: a else: b).key\n"),
+                ("if val", "fn f(o: Safe?) -> i64:\n    if val s = o: s.key else: 0\n"),
+                ("match", "fn f() -> i64:\n    match try_mk():\n        case Ok(s): s.key\n        case Err(_): 0\n"),
+                ("for", "fn f() -> i64:\n    var n = 0\n    for s in all():\n        n = n + s.key\n    n\n"),
+                ("lambda", "fn f(s: Safe) -> i64:\n    val g = \\x: s.key + x\n    g(1)\n"),
+                ("question", "fn f() -> Result<i64, text>:\n    Ok(try_mk()?.key)\n"),
+                ("interpolation", "fn f(s: Safe) -> text:\n    \"\{s.key\}\"\n"),
+                ("optional chain", "fn f(o: Safe?) -> bool:\n    o?.key.?\n"),
+                ("struct pattern", "fn f(s: Safe) -> i64:\n    match s:\n        case Safe(key: k, next: _): k\n"),
+                ("method", "class Wrap:\n    safe: Safe\n    fn f() -> i64:\n        self.safe.key\n")]:
+            val built = woven(USE + shape.1, on_get("Safe.key"))
+            expect(shape.0 + ": " + built.1.join("; ")).to_equal(shape.0 + ": ")
+            # A lambda is a function of its own and its known call is inlined.
+            val copies = if shape.0 == "lambda": 2 else: 1
+            expect(shape.0 + ": {guards(built.0, \"deny\")}").to_equal(shape.0 + ": {copies}")
+
+    it "guards a read in a module that does not import the class":
+        val built = woven("use lib.vault.\{mk\}\n\nfn f() -> i64:\n    mk().key\n", on_get("Safe.key"))
+        expect(built.1.join("; ")).to_equal("")
+        expect(guards(built.0, "deny")).to_equal(1)
+
+    it "guards both arms and leaves other fields and classes alone":
+        val both = woven(USE + "fn f(a: Safe, b: Safe, c: bool) -> i64:\n    if c: a.key else: b.key\n", on_get("Safe.key"))
+        expect(guards(both.0, "deny")).to_equal(2)
+        val other = woven(USE + "class Other:\n    key: i64\n\nfn f(o: Other, s: Safe) -> bool:\n    o.key == 1 and s.next.?\n", on_get("Safe.key"))
+        expect(other.1.join("; ")).to_equal("")
+        expect(guards(other.0, "deny")).to_equal(0)
+
+    it "guards the reads of a struct copy and of an equality":
+        for shape in [("copy", "fn f(s: Safe) -> Safe:\n    Safe(..s, next: None)\n", 1), ("copy that sets the field", "fn f(s: Safe) -> Safe:\n    Safe(..s, key: 1)\n", 0),
+                ("equal", "fn f(a: Safe, b: Safe) -> bool:\n    a == b\n", 2), ("not equal", "fn f(a: Safe, b: Safe) -> bool:\n    a != b\n", 2),
+                ("lists", "fn f(a: [Safe], b: [Safe]) -> bool:\n    a == b\n", 2),
+                ("payload", "enum Box:\n    Full(safe: Safe)\n    Empty\n\nfn f(a: Box, b: Box) -> bool:\n    a == b\n", 2),
+                ("optional", "fn f(a: Safe?, b: Safe?) -> bool:\n    a == b\n", 2),
+                ("tuple", "fn f(a: (Safe, i64), b: (Safe, i64)) -> bool:\n    a == b\n", 2),
+                ("contains", "fn f(a: [Safe], b: Safe) -> bool:\n    a.contains(b)\n", 2)]:
+            val built = woven(USE + shape.1, on_get("Safe.key"))
+            expect(shape.0 + ": " + built.1.join("; ")).to_equal(shape.0 + ": ")
+            expect(shape.0 + ": {guards(built.0, \"deny\")}").to_equal(shape.0 + ": {shape.2}")
+        val nested = USE + "struct In:\n    key: i64\n\nstruct Out:\n    inner: In\n\nfn f(a: Out, b: Out) -> bool:\n    a == b\n"
+        expect(guards(woven(nested, on_get("In.key")).0, "deny")).to_equal(2)
+
+    it "guards the copy of a generic function that compares a struct by value":
+        # A class is compared by address in generic code, which reads no field.
+        val generic = "fn same<T>(a: T, b: T) -> bool:\n    a == b\n\n"
+        expect(guards(woven(USE + generic + "struct Rec:\n    key: i64\n\nfn f(a: Rec, b: Rec) -> bool:\n    same(a, b)\n", on_get("Rec.key")).0, "deny")).to_equal(2)
+        expect(guards(woven(USE + generic + "fn f(a: Safe, b: Safe) -> bool:\n    same(a, b)\n", on_get("Safe.key")).0, "deny")).to_equal(0)
+
+    it "leaves out the advice itself, and no other function of that name":
+        val rules = [WeavingRule(predicate_text: "get(Safe.key)", advice_function: "app.user.deny", form: AdviceForm.Before, priority: 50)]
+        val built = woven(USE + "fn deny(s: Safe) -> i64:\n    s.key\n\nclass Z:\n    fn deny(s: Safe) -> i64:\n        s.key + 1\n", rules)
+        expect(built.1.join("; ")).to_equal("")
+        for func in built.0.functions.values():
+            var calls = 0
+            for block in func.blocks:
+                for inst in block.instructions:
+                    if callee_of(inst) == "app.user.deny": calls = calls + 1
+            expect(func.name + " {calls}").to_equal(func.name + (if func.name == "app.user.deny": " 0" else: " 1"))
+
+    it "refuses the build when a rule could match and the class is not known":
+        val source = USE + "fn f(s: any) -> i64:\n    s.key\n"
+        val refused = woven(source, on_get("Safe.key")).1.join("; ")
+        expect(refused).to_contain("E-AOP-FIELD-OWNER-UNKNOWN: 'app.user.f' accesses field 'key' of s (line 4)")
+        expect(refused).to_contain("rule 'get(Safe.key)'")
+        expect(woven(source, on_get("Safe.next")).1.join("; ")).to_not_contain("E-AOP")
+
+    it "tells a write from a read, and runs an after rule behind the access":
+        val rules = [WeavingRule(predicate_text: "set(Safe.key)", advice_function: "seen", form: AdviceForm.AfterSuccess, priority: 50)]
+        val write = woven(USE + "fn f(s: Safe):\n    s.key = 3\n", rules)
+        expect(write.1.join("; ")).to_equal("")
+        expect(guards(write.0, "seen")).to_equal(1)
+        for func in write.0.functions.values():
+            for block in func.blocks:
+                for i in 0..block.instructions.len():
+                    if callee_of(block.instructions[i]) == "seen":
+                        val before = match block.instructions[i - 1].kind:
+                            case MirInstKind.SetField(_, _, _): "write"
+                            case _: "other"
+                        expect(before).to_equal("write")
+        expect(guards(woven(USE + "fn f(s: Safe) -> i64:\n    s.key\n", rules).0, "seen")).to_equal(0)
+        val both = USE + "fn f(s: Safe):\n    s.key += 3\n"
+        expect(guards(woven(both, rules).0, "seen")).to_equal(1)
+        expect(guards(woven(both, on_get("Safe.key")).0, "deny")).to_equal(1)
+
+    it "keeps the guard in every copy the optimiser makes":
+        val built = woven(USE + "fn key_of(s: Safe) -> i64:\n    s.key\n\nfn f(s: Safe) -> i64:\n    key_of(s) + key_of(s)\n", on_get("Safe.key"))
+        expect(built.1.join("; ")).to_equal("")
+        val optimised = optimize_module_for_backend(built.0, OptLevel.Speed, "llvm")
+        var reads = 0
+        for func in optimised.functions.values():
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.GetField(_, _, _): reads = reads + 1
+                        case _: ()
+        expect(reads).to_be_greater_than(0)
+        expect(guards(optimised, "deny")).to_equal(reads)

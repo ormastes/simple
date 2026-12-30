@@ -128,7 +128,20 @@ bin/simple spipe-docgen test/01_unit/app/mcp_unit/mcp_analysis_tools_spec.spl --
 ```
 """
 
-use app.mcp.main_lazy_query_tools
+use app.mcp.main_lazy_query_tools.{
+    handle_simple_dependencies,
+    handle_simple_api_diff,
+    handle_simple_context,
+    handle_simple_ponytail,
+    handle_simple_search,
+    _mcp_find_simple_binary,
+    _mcp_json_escape,
+    _mcp_escape_ere_literal
+}
+use app.mcp.tool_table.{get_tool_table}
+use app.mcp.nogc_async_mut.main_lazy_json.{_mcp_find_simple_binary as lower_find_simple_binary}
+use app.mcp.nogc_async_mut.main_lazy_query_tools.{handle_simple_ponytail as lower_handle_simple_ponytail}
+use app.mcp.nogc_async_mut.lazy_protocol_schemas.{make_tool_schema}
 
 extern fn rt_file_read_text(path: text) -> text?
 
@@ -226,66 +239,59 @@ describe "simple_context tool":
 
     it "app MCP context generates the pack via the `context` subprocess":
         # @req REQ-SSPEC-APP
-        step("app MCP context generates the pack via the `context` subprocess")
-        # The context pack must be produced by a `bin/simple context` subprocess,
-        # NOT by importing `context_generate` in-process: that import pulls the
-        # whole CLI/compiler graph into the source MCP server and makes
-        # `bin/simple run src/app/mcp/main.spl` skip main() (server never starts).
-        # The subprocess still delegates to the shared `context_generate` (run by
-        # the `context` CLI command), so there is no stale duplicate.
-        # See doc/08_tracking/bug/mcp_source_mode_large_import_graph_2026-06-23.md
-        val source = rt_file_read_text("src/app/mcp/main_lazy_query_tools.spl") ?? ""
-        expect(source).to_contain("ctx_args")
-        expect(source).to_contain("\"context\", file")
-        expect(source).to_contain("mcp_run_argv(")
-        expect(source).to_contain("_mcp_find_simple_binary(), ctx_args")
-        expect(source).to_contain("ctx_args.push(\"--json\")")
-        expect(source).to_contain("ctx_args.push(\"--text\")")
+        step("Invoke handle_simple_context with text and json formats and verify live output sections")
+        val text_out = handle_simple_context("c-sub-1", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"text\"}")
+        expect(text_out).to_contain("\"isError\":false")
+        expect(text_out).to_contain("-- simple_context file=" + PROBE_FILE)
+        expect(text_out).to_contain("--- Context Pack ---")
+        expect(text_out).to_contain("--- Diagnostics ---")
+        val json_out = handle_simple_context("c-sub-2", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"json\"}")
+        expect(json_out).to_contain("\"isError\":false")
+        expect(json_out).to_contain("--- Context Pack ---")
+        val bad_fmt = handle_simple_context("c-sub-3", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"xml\"}")
+        expect(bad_fmt).to_contain("\"isError\":true")
+        expect(bad_fmt).to_contain("Invalid format: xml")
 
     it "app MCP context validates requested context format":
         # @req REQ-SSPEC-APP
         step("app MCP context validates requested context format")
-        val source = rt_file_read_text("src/app/mcp/main_lazy_query_tools.spl") ?? ""
-        expect(source).to_contain("var format = extract_field(body, \"format\")")
-        expect(source).to_contain("format = \"text\"")
-        expect(source).to_contain("Invalid format: ")
+        val bad = handle_simple_context("c-fmt-bad", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"yaml\"}")
+        expect(bad).to_contain("\"isError\":true")
+        expect(bad).to_contain("ERROR -32602: Invalid format: yaml")
+        val md_alias = handle_simple_context("c-fmt-md", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"md\"}")
+        expect(md_alias).to_contain("\"isError\":false")
+        expect(md_alias).to_contain("-- simple_context file=" + PROBE_FILE)
 
     it "app MCP context forwards local index query and sql options":
         # @req REQ-SSPEC-APP
-        step("app MCP context forwards local index query and sql options")
-        val source = rt_file_read_text("src/app/mcp/main_lazy_query_tools.spl") ?? ""
-        expect(source).to_contain("val query = extract_field(body, \"query\")")
-        expect(source).to_contain("val index = extract_field(body, \"index\")")
-        expect(source).to_contain("val sql = extract_field(body, \"sql\")")
-        expect(source).to_contain("val db_path = extract_field(body, \"db\")")
-        expect(source).to_contain("val source_filter = extract_field(body, \"source_filter\")")
-        expect(source).to_contain("var ctx_args = [\"context\"]")
-        expect(source).to_contain("ctx_args.push(\"--index\")")
-        expect(source).to_contain("ctx_args.push(\"--query=\" + query)")
-        expect(source).to_contain("ctx_args.push(\"--sql\")")
-        expect(source).to_contain("ctx_args.push(\"--db=\" + db_path)")
-        expect(source).to_contain("ctx_args.push(\"--source-filter=\" + source_filter)")
-
-        val table = rt_file_read_text("src/app/mcp/tool_table.spl") ?? ""
-        expect(table).to_contain("prop_str(\"format\", \"Output format: text, markdown, json\")")
-        expect(table).to_contain("prop_str(\"index\", \"Emit a local context-pack index (true/false)\")")
-        expect(table).to_contain("prop_str(\"file\", \"Source file path; optional for --sql query with db\")")
-        expect(table).to_contain("prop_str(\"query\", \"Query local or SQL context-pack index\")")
-        expect(table).to_contain("prop_str(\"sql\", \"Use Simple embedded SQLite for index/query (true/false)\")")
-        expect(table).to_contain("e.required_json = build_required([])")
-        expect(table).to_contain("prop_str(\"db\", \"SQLite index database path\")")
-        expect(table).to_contain("prop_str(\"source_filter\", \"Filter SQL query rows by stored source path\")")
+        step("Verify simple_context tool-table schema and sourceless sql query acceptance")
+        var found_context = false
+        for entry in get_tool_table():
+            if entry.name == "simple_context":
+                found_context = true
+                expect(entry.required_json).to_equal("[]")
+                expect(entry.props_json).to_contain("\"file\"")
+                expect(entry.props_json).to_contain("\"format\"")
+                expect(entry.props_json).to_contain("\"index\"")
+                expect(entry.props_json).to_contain("\"query\"")
+                expect(entry.props_json).to_contain("\"sql\"")
+                expect(entry.props_json).to_contain("\"db\"")
+                expect(entry.props_json).to_contain("\"source_filter\"")
+        expect(found_context).to_equal(true)
+        val sql_out = handle_simple_context("c-sql-1", "{\"sql\":\"true\",\"query\":\"lease_manager\",\"db\":\"/tmp/nonexistent_ctx_probe.db\"}")
+        expect(sql_out).to_contain("\"isError\":false")
+        expect(sql_out).to_contain("-- simple_context sql query db=/tmp/nonexistent_ctx_probe.db --")
+        expect(sql_out.contains("Missing required parameter: file")).to_equal(false)
 
     it "app and lower MCP context find checked-in release binaries":
         # @req REQ-SSPEC-APP
-        step("app and lower MCP context find checked-in release binaries")
-        val app_source = rt_file_read_text("src/app/mcp/main_lazy_query_tools.spl") ?? ""
-        expect(app_source).to_contain("release/x86_64-unknown-linux-gnu/simple")
-        expect(app_source).to_contain("bootstrap/stage3/simple")
-
-        val lower_source = rt_file_read_text("src/app/mcp/nogc_async_mut/main_lazy_query_tools.spl") ?? ""
-        expect(lower_source).to_contain("release/x86_64-unknown-linux-gnu/simple")
-        expect(lower_source).to_contain("bootstrap/stage3/simple")
+        step("Invoke both app and lower _mcp_find_simple_binary helpers")
+        val app_bin = _mcp_find_simple_binary()
+        val lower_bin = lower_find_simple_binary()
+        expect(app_bin != "").to_equal(true)
+        expect(lower_bin != "").to_equal(true)
+        expect(app_bin.ends_with("simple") or app_bin.ends_with("simple.exe")).to_equal(true)
+        expect(lower_bin.ends_with("simple") or lower_bin.ends_with("simple.exe")).to_equal(true)
 
     it "lower MCP context diagnostics use argv process timeout":
         # @req REQ-SSPEC-APP
@@ -360,41 +366,43 @@ describe "simple_ponytail tool":
 
     it "app MCP ponytail renders requested output format":
         # @req REQ-SSPEC-APP
-        step("app MCP ponytail renders requested output format")
-        val source = rt_file_read_text("src/app/mcp/main_lazy_query_tools.spl") ?? ""
-        expect(source).to_contain("var format = extract_field(body, \"format\")")
-        expect(source).to_contain("var mode = extract_field(body, \"mode\")")
-        expect(source).to_contain("Invalid format: ")
-        expect(source).to_contain("Invalid mode: ")
-        expect(source).to_contain("_render_ponytail_mcp(file, mode, result, format)")
-        expect(source).to_contain("_mcp_json_escape")
-        expect(source).to_contain("for ch in value:")
-        assert_false(source.contains("value.replace"))
-        expect(source).to_contain("# Ponytail \" + mode")
+        step("Invoke handle_simple_ponytail across text, markdown, json, and invalid format/mode")
+        val md_out = handle_simple_ponytail("pt-md", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"markdown\"}")
+        expect(md_out).to_contain("\"isError\":false")
+        expect(md_out).to_contain("# Ponytail audit")
+        val json_out = handle_simple_ponytail("pt-json", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"json\",\"mode\":\"simplification\"}")
+        expect(json_out).to_contain("\"isError\":false")
+        expect(json_out).to_contain("ponytail")
+        expect(json_out).to_contain("simplification")
+        val bad_fmt = handle_simple_ponytail("pt-bad-fmt", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"xml\"}")
+        expect(bad_fmt).to_contain("\"isError\":true")
+        expect(bad_fmt).to_contain("Invalid format: xml")
+        val bad_mode = handle_simple_ponytail("pt-bad-mode", "{\"file\":\"" + PROBE_FILE + "\",\"mode\":\"bogus\"}")
+        expect(bad_mode).to_contain("\"isError\":true")
+        expect(bad_mode).to_contain("Invalid mode: bogus")
+        expect(_mcp_json_escape("a\\b\"c\nd")).to_equal("a\\\\b\\\"c\\nd")
 
     it "lower MCP ponytail validates requested output format":
         # @req REQ-SSPEC-APP
-        step("lower MCP ponytail validates requested output format")
-        val source = rt_file_read_text("src/app/mcp/nogc_async_mut/main_lazy_query_tools.spl") ?? ""
-        expect(source).to_contain("val format = _mcp_output_format(body)")
-        expect(source).to_contain("var mode = extract_field(body, \"mode\")")
-        expect(source).to_contain("Invalid format: ")
-        expect(source).to_contain("Invalid mode: ")
-        expect(source).to_contain("_mcp_render_ponytail_report")
-        expect(source).to_contain("ponytail_simplification_report_source")
-        expect(source).to_contain("\\\"command\\\":\\\"ponytail\\\"")
-        expect(source).to_contain("\\\"status\\\":\\\"ok\\\"")
-        expect(source).to_contain("\\\"mode\\\":")
-        expect(source).to_contain("# Ponytail \" + mode")
-
-        val schema = rt_file_read_text("src/app/mcp/nogc_async_mut/lazy_protocol_schemas.spl") ?? ""
-        expect(schema).to_contain("elif name == \"simple_ponytail\"")
-        expect(schema).to_contain("jp(\"file\", jo2")
-        expect(schema).to_contain("jp(\"mode\", jo2")
-        expect(schema).to_contain("Mode: audit, simplification")
-        expect(schema).to_contain("jp(\"format\", jo2")
-        expect(schema).to_contain("Output format: text, markdown, json")
-        expect(schema).to_contain("req = \"[\" + js(\"file\") + \"]\"")
+        step("Invoke lower handle_simple_ponytail and make_tool_schema for simple_ponytail")
+        val md_out = lower_handle_simple_ponytail("lpt-md", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"markdown\"}")
+        expect(md_out).to_contain("\"isError\":false")
+        expect(md_out).to_contain("# Ponytail audit")
+        val json_out = lower_handle_simple_ponytail("lpt-json", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"json\",\"mode\":\"simplification\"}")
+        expect(json_out).to_contain("\"isError\":false")
+        expect(json_out).to_contain("ponytail")
+        expect(json_out).to_contain("simplification")
+        val bad_fmt = lower_handle_simple_ponytail("lpt-bad-fmt", "{\"file\":\"" + PROBE_FILE + "\",\"format\":\"xml\"}")
+        expect(bad_fmt).to_contain("\"isError\":true")
+        expect(bad_fmt).to_contain("Invalid format: xml")
+        val bad_mode = lower_handle_simple_ponytail("lpt-bad-mode", "{\"file\":\"" + PROBE_FILE + "\",\"mode\":\"bogus\"}")
+        expect(bad_mode).to_contain("\"isError\":true")
+        expect(bad_mode).to_contain("Invalid mode: bogus")
+        val schema = make_tool_schema(name: "simple_ponytail", description: "Ponytail over-engineering audit")
+        expect(schema).to_contain("\"file\"")
+        expect(schema).to_contain("\"mode\"")
+        expect(schema).to_contain("\"format\"")
+        expect(schema).to_contain("\"required\":[\"file\"]")
 
     it "lower MCP advertises and routes simple_ponytail":
         # @req REQ-SSPEC-APP
@@ -409,11 +417,17 @@ describe "simple_ponytail tool":
 
     it "app MCP advertises and routes simple_ponytail":
         # @req REQ-SSPEC-APP
-        step("app MCP advertises and routes simple_ponytail")
-        val table = rt_file_read_text("src/app/mcp/tool_table.spl") ?? ""
-        expect(table).to_contain("tool_entry(\"simple_ponytail\"")
-        expect(table).to_contain("Ponytail over-engineering audit")
-        expect(table).to_contain("prop_str(\"mode\", \"Mode: audit, simplification\")")
+        step("Verify simple_ponytail tool-table entry, static advertisement, and live handler")
+        var found_ponytail = false
+        for entry in get_tool_table():
+            if entry.name == "simple_ponytail":
+                found_ponytail = true
+                expect(entry.read_only).to_equal(true)
+                expect(entry.props_json).to_contain("\"file\"")
+                expect(entry.props_json).to_contain("\"format\"")
+                expect(entry.props_json).to_contain("\"mode\"")
+                expect(entry.required_json).to_contain("\"file\"")
+        expect(found_ponytail).to_equal(true)
 
         val static_tools = rt_file_read_text("src/app/mcp/main_static_tools.spl") ?? ""
         expect(static_tools).to_contain("_mcp_static_tool(\"simple_ponytail\"")
@@ -421,6 +435,10 @@ describe "simple_ponytail tool":
         val dispatcher = rt_file_read_text("src/app/mcp/main_dispatch.spl") ?? ""
         expect(dispatcher).to_contain("name == \"simple_ponytail\"")
         expect(dispatcher).to_contain("return handle_simple_ponytail(id, body)")
+
+        val live_out = handle_simple_ponytail("pt-route", "{\"file\":\"" + PROBE_FILE + "\"}")
+        expect(live_out).to_contain("\"isError\":false")
+        expect(live_out).to_contain(PROBE_FILE)
 
     it "flags pass markers":
         # @req REQ-SSPEC-APP
@@ -469,12 +487,15 @@ describe "simple_search tool":
         expect(out).to_contain("fn compile_runtime_objects")
         expect(out.contains("No results found.")).to_equal(false)
 
-    it "reports malformed declaration patterns instead of a false no-match":
+    it "escapes regex metacharacters in kind-filtered declaration searches":
         # @req REQ-SSPEC-APP
-        step("reports malformed declaration patterns instead of a false no-match")
+        step("Verify kind-filtered search escapes ERE metacharacters literally instead of failing grep")
+        expect(_mcp_escape_ere_literal("(")).to_equal("\\(")
+        expect(_mcp_escape_ere_literal("a+b[0]")).to_equal("a\\+b\\[0\\]")
         val out = handle_simple_search("s2-invalid", "{\"query\":\"(\",\"kind\":\"fn\",\"scope\":\"compiler\"}")
-        expect(out).to_contain("Search failed (rg exit 2)")
-        expect(out.contains("No results found.")).to_equal(false)
+        expect(out).to_contain("\"isError\":false")
+        expect(out).to_contain("-- simple_search query=( kind=fn scope=compiler --")
+        expect(out).to_contain("No results found.")
 
     it "finds exported type declarations and ignores use text in comments":
         # @req REQ-SSPEC-APP

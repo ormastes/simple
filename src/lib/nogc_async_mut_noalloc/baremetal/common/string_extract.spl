@@ -21,12 +21,13 @@ fn bytes_equal(buf_a: [i64], a_off: i64, buf_b: [i64], b_off: i64, len: i64) -> 
     """Return true if the two byte slices of length len are equal."""
     if len <= 0:
         return true
-    val a_end = a_off + len
-    val b_size = buf_b.len()
-    val a_size = buf_a.len()
-    if a_end > a_size:
+    if a_off < 0 or b_off < 0:
         return false
-    if b_off + len > b_size:
+    val a_size = buf_a.len()
+    val b_size = buf_b.len()
+    if a_off > a_size or b_off > b_size:
+        return false
+    if len > a_size - a_off or len > b_size - b_off:
         return false
     var i: i64 = 0
     var matched = true
@@ -42,8 +43,13 @@ fn bytes_equal(buf_a: [i64], a_off: i64, buf_b: [i64], b_off: i64, len: i64) -> 
 # Searches buf[start..buf_len) for pattern[0..pat_len).
 fn bytes_find(buf: [i64], buf_start: i64, buf_len: i64, pat: [i64], pat_len: i64) -> i64:
     """Return offset of first match of pat in buf[buf_start..buf_len), or -1."""
+    val buf_size = buf.len()
+    if buf_start < 0 or buf_len < buf_start or buf_len > buf_size:
+        return -1
     if pat_len <= 0:
         return buf_start
+    if pat_len > pat.len():
+        return -1
     if pat_len > buf_len - buf_start:
         return -1
     val limit = buf_len - pat_len
@@ -61,12 +67,18 @@ fn bytes_find(buf: [i64], buf_start: i64, buf_len: i64, pat: [i64], pat_len: i64
 # Returns the number of bytes actually written (min of src_len and dst_cap).
 fn bytes_copy_slice(src: [i64], src_off: i64, src_len: i64, dst: [i64], dst_cap: i64) -> i64:
     """Copy src[src_off..src_off+src_len] into dst[0..], return bytes written."""
+    val src_size = src.len()
+    val dst_size = dst.len()
+    if src_off < 0 or src_len <= 0 or dst_cap <= 0 or src_off >= src_size:
+        return 0
     var count: i64 = src_len
     if dst_cap < count:
         count = dst_cap
-    val src_size = src.len()
-    if src_off + count > src_size:
-        count = src_size - src_off
+    if dst_size < count:
+        count = dst_size
+    val avail = src_size - src_off
+    if avail < count:
+        count = avail
     if count <= 0:
         return 0
     var i: i64 = 0
@@ -77,18 +89,27 @@ fn bytes_copy_slice(src: [i64], src_off: i64, src_len: i64, dst: [i64], dst_cap:
 
 
 # Parse an unsigned decimal integer from buf[off..off+len).
-# Stops at the first non-digit byte.
-# Returns the parsed value (0 if no digits found).
+# Stops at the first non-digit byte or signed i64 overflow.
+# Returns the parsed value (0 if no digits found or invalid range).
 fn parse_dec(buf: [i64], off: i64, len: i64) -> i64:
     """Parse unsigned decimal integer from byte slice; stop at non-digit."""
+    val buf_size = buf.len()
+    if off < 0 or len <= 0 or off >= buf_size:
+        return 0
+    val avail = buf_size - off
+    val eff_len = if len < avail: len else: avail
     var result: i64 = 0
     var i: i64 = 0
     var running = true
-    while i < len and running:
+    while i < eff_len and running:
         val b = buf[off + i] & 0xFF
         # ASCII '0' = 0x30, '9' = 0x39
         if b >= 0x30 and b <= 0x39:
-            result = result * 10 + (b - 0x30)
+            val digit = b - 0x30
+            if result > (0x7FFFFFFFFFFFFFFF - digit) / 10:
+                running = false
+            else:
+                result = result * 10 + digit
         else:
             running = false
         i = i + 1
@@ -97,22 +118,27 @@ fn parse_dec(buf: [i64], off: i64, len: i64) -> i64:
 
 # Parse an unsigned hex integer from buf[off..off+len).
 # Accepts digits 0-9, a-f, A-F. Optional leading "0x" or "0X" is skipped.
-# Stops at the first non-hex byte.
-# Returns the parsed value (0 if no hex digits found).
+# Stops at the first non-hex byte or signed i64 overflow.
+# Returns the parsed value (0 if no hex digits found or invalid range).
 fn parse_hex(buf: [i64], off: i64, len: i64) -> i64:
     """Parse unsigned hex integer from byte slice; skip optional 0x prefix."""
+    val buf_size = buf.len()
+    if off < 0 or len <= 0 or off >= buf_size:
+        return 0
+    val avail = buf_size - off
+    val eff_len = if len < avail: len else: avail
     var result: i64 = 0
     var i: i64 = 0
     var running = true
 
     # Skip optional "0x" / "0X" prefix
-    if len >= 2:
+    if eff_len >= 2:
         val b0 = buf[off] & 0xFF
         val b1 = buf[off + 1] & 0xFF
         if b0 == 0x30 and (b1 == 0x78 or b1 == 0x58):
             i = 2
 
-    while i < len and running:
+    while i < eff_len and running:
         val b = buf[off + i] & 0xFF
         var digit: i64 = -1
         if b >= 0x30 and b <= 0x39:
@@ -124,7 +150,10 @@ fn parse_hex(buf: [i64], off: i64, len: i64) -> i64:
             # 'a'..'f'
             digit = b - 0x61 + 10
         if digit >= 0:
-            result = (result << 4) | digit
+            if result > 0x07FFFFFFFFFFFFFF:
+                running = false
+            else:
+                result = (result << 4) | digit
         else:
             running = false
         i = i + 1

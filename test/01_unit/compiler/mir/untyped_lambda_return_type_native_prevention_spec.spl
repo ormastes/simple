@@ -1,0 +1,148 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/leaving_lambda_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Lambdas and nested functions without written `-> R` infer exact return types or are refused (prevention, native)
+
+Prevention and residual closure for `untyped_lambda_lifted_with_i64_signature_native_2026-12-24`:
+`resolve_lambda_binding_hir_type_v1` previously fell back to `Int(64, true)` when
+a parameter-typed lambda (`fn(s: text): ...`), nullary lambda (`\: ...`), or
+nested `fn NAME(...)` had no written `-> R` and its body used conditionals,
+`match`, local bindings, field/index projections, method calls, coalescing, or
+instantiated generic calls. That silent `i64` signature printed `text` results
+as raw addresses, truncated `f64` results to integers, and routed capturing
+nullary `text`/`f64` lambdas onto the `i64`-only pool closure ABI.
+
+Verifies:
+1. Exact return-type inference across branches, blocks, local bindings, fields,
+   indexing, method calls, null-coalescing, generic calls, nullary capturing
+   lambdas, and recursive/non-recursive nested `fn`s.
+2. Clean compile-time refusal (never silent `i64`) when the body's return type
+   is contradictory or genuinely unknowable and no place supplies a function type.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+use test.helpers.native_program_run.{native_program_output}
+
+val TYPED_PARAM_BODY_INFERENCE_PROGRAM = r"""struct Rec:
+    label: text
+    weight: f64
+
+fn id_val<T>(v: T) -> T:
+    v
+
+fn take_text0(f: fn() -> text) -> text:
+    f()
+
+fn take_f640(f: fn() -> f64) -> f64:
+    f()
+
+fn take_opt0(f: fn() -> text?) -> text:
+    f() ?? "empty"
+
+fn ap0<T>(f: fn() -> T) -> T:
+    f()
+
+fn ap1<T>(f: fn(text) -> T, s: text) -> T:
+    f(s)
+
+fn main() -> i64:
+    val g_if_t = fn(c: bool): if c: "yes" else: "no"
+    var h_if_t = g_if_t
+    val r1 = h_if_t(true) + "/" + h_if_t(false)
+
+    val g_if_f = fn(c: bool): if c: 1.5 else: 2.5
+    var h_if_f = g_if_f
+    val r2 = h_if_f(true) + h_if_f(false)
+
+    val g_match = fn(n: i64):
+        match n:
+            case 0: "zero"
+            case 1: "one"
+            case _: "many"
+    val fs_match = [g_match]
+    val r3 = fs_match[0](1)
+
+    val g_blk_t = fn(s: text):
+        val mid = s + "!"
+        mid
+    val fs_blk_t = [g_blk_t]
+    val r4 = fs_blk_t[0]("x")
+
+    val g_blk_f = fn(x: f64):
+        val mid = x * 2.0
+        mid + 0.5
+    var h_blk_f = g_blk_f
+    val r5 = h_blk_f(1.5)
+
+    fn local_fmt(s: text):
+        val inner = "[" + s + "]"
+        inner
+    val h_local = local_fmt
+    val r6 = h_local("ok")
+
+    fn countdown_tag(n: i64):
+        if n <= 0:
+            return "done"
+        countdown_tag(n - 1)
+    val h_rec = countdown_tag
+    val r7 = h_rec(3)
+
+    val g_field = fn(rec: Rec): rec.label
+    val g_field_f = fn(rec: Rec): rec.weight
+    val rec_v = Rec(label: "item", weight: 4.25)
+    val fs_field = [g_field]
+    val fs_field_f = [g_field_f]
+    val r8 = fs_field[0](rec_v)
+    val r9 = fs_field_f[0](rec_v)
+
+    val g_idx = fn(xs: [text]): xs[1]
+    val g_method = fn(s: text): s.trim()
+    val g_coal = fn(o: text?): o ?? "fallback"
+    val g_gen = fn(s: text): id_val(s)
+    val fs_misc = [g_method]
+    var h_idx = g_idx
+    var h_coal = g_coal
+    val r10 = h_idx(["a", "b"]) + ":" + fs_misc[0]("  hi  ") + ":" + h_coal(None) + ":" + ap1(g_gen, "gen")
+
+    val cap_flag = true
+    val cap_word = "yo"
+    val n0_local = \:
+        val built = cap_word + "!"
+        built
+    var h_n0 = n0_local
+    val n0_if_t = \: if cap_flag: "T" else: "F"
+    val n0_if_f = \: if cap_flag: 1.25 else: 2.25
+    val n0_plain = \: "wrapped"
+    val r11 = h_n0() + ":" + take_text0(n0_if_t) + ":" + ap0(n0_if_t) + ":" + take_opt0(n0_plain)
+    val r12 = take_f640(n0_if_f)
+
+    print "{r1} | {r2} | {r3} | {r4} | {r5} | {r6} | {r7} | {r8} {r9} | {r10} | {r11} {r12}"
+    0
+"""
+
+describe "Lambda and nested fn body return-type inference without fallback i64 (prevention, native)":
+    if host_os() != "linux":
+        skip("infers non-i64 return signatures across branches, locals, projections, and nullary captures", "the link line uses Linux linker flags")
+    else:
+        it "infers non-i64 return signatures across branches, locals, projections, and nullary captures":
+            step("Compile and execute comprehensive return-type inference matrix natively")
+            val out = native_program_output(TYPED_PARAM_BODY_INFERENCE_PROGRAM, "ulam_ret_inference_matrix")
+            expect(out.trim()).to_equal("yes/no | 4.0 | one | x! | 3.5 | [ok] | done | item 4.25 | b:hi:fallback:gen | yo!:T:T:wrapped 1.25")
+
+        it "refuses lambdas and recursive local fns whose return type cannot be proven instead of fabricating i64":
+            step("Refuse conflicting branch types on a parameter-typed lambda used in an untyped slot")
+            val conflict_out = ae_run("fn main():\n    val g = fn(c: bool): if c: \"yes\" else: 42\n    val fs = [g]\n    print \"\{fs.len()\}\"\n", "ulam_ret_conflict")
+            expect(conflict_out).to_contain("the function type of the lambda in `g` is not known where it is used as a value")
+
+            step("Refuse inline parameter-typed lambda with conflicting branch types in an untyped list")
+            val inline_conflict_out = ae_run("fn main():\n    val fs = [fn(c: bool): if c: \"yes\" else: 42]\n    print \"\{fs.len()\}\"\n", "ulam_ret_inline_conflict")
+            expect(inline_conflict_out).to_contain("the function type of this lambda is not known here")
+
+            step("Refuse self-recursive nested fn with no base-case return type and no written -> R")
+            val spin_out = ae_run("fn main():\n    fn spin(n: i64):\n        spin(n)\n    val h = spin\n    print \"\{h(1)\}\"\n", "ulam_ret_spin")
+            expect(spin_out).to_contain("the result type of nested function `spin`, which calls itself, is not known")

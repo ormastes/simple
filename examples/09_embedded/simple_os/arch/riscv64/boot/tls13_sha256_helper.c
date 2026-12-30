@@ -148,16 +148,15 @@ spl_i64 rt_tls13_sha256(spl_i64 data_value) {
 
     {
         spl_i64 out = rt_crypto_byte_array_new_len(32);
-        spl_i64 *data = (spl_i64 *)(spl_u64)rt_array_data_ptr(out);
-        if (!data) {
+        if (!rt_array_data_ptr(out)) {
             return rt_empty_bytes();
         }
         for (spl_u32 i = 0U; i < 8U; i++) {
             spl_u32 word = state[i];
-            data[i * 4U + 0U] = rt_int((spl_i64)((word >> 24) & 0xffU));
-            data[i * 4U + 1U] = rt_int((spl_i64)((word >> 16) & 0xffU));
-            data[i * 4U + 2U] = rt_int((spl_i64)((word >> 8) & 0xffU));
-            data[i * 4U + 3U] = rt_int((spl_i64)(word & 0xffU));
+            rt_crypto_byte_array_store(out, i * 4U + 0U, (spl_u8)((word >> 24) & 0xffU));
+            rt_crypto_byte_array_store(out, i * 4U + 1U, (spl_u8)((word >> 16) & 0xffU));
+            rt_crypto_byte_array_store(out, i * 4U + 2U, (spl_u8)((word >> 8) & 0xffU));
+            rt_crypto_byte_array_store(out, i * 4U + 3U, (spl_u8)(word & 0xffU));
         }
         return out;
     }

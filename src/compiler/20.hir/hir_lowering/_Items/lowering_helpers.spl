@@ -54,9 +54,9 @@ extern fn rt_env_get(key: text) -> text?
 @unsafe(reason: "raw process termination ABI", capabilities: [ffi])
 extern fn rt_exit(code: i64)
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _hir_items_sffi_env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
-fn _sffi_env_get(key: text) -> text?:
+fn _hir_items_sffi_env_get(key: text) -> text?:
     unsafe(capabilities: [ffi]):
         rt_env_get(key)
 
@@ -66,18 +66,46 @@ fn _sffi_exit(code: i64) -> ():
     unsafe(capabilities: [ffi]):
         rt_exit(code)
 
+fn _lh_sort_symbol_id_keys_v1(keys: [SymbolId]) -> [SymbolId]:
+    var indices: [i64] = []
+    var ids: [i64] = []
+    var k = 0
+    while k < keys.len():
+        val sym: SymbolId = keys[k]
+        indices = indices.push(k)
+        ids = ids.push(sym.id)
+        k = k + 1
+    var i = 1
+    while i < indices.len():
+        val cur_idx: i64 = indices[i]
+        var j = i - 1
+        while j >= 0:
+            val prev_idx: i64 = indices[j]
+            if ids[prev_idx] <= ids[cur_idx]:
+                break
+            indices[j + 1] = prev_idx
+            j = j - 1
+        indices[j + 1] = cur_idx
+        i = i + 1
+    var out: [SymbolId] = []
+    var m = 0
+    while m < indices.len():
+        out = out.push(keys[indices[m]])
+        m = m + 1
+    out
+
 # HIR-cache replay of module_build.spl's bootstrap_flat_mode block: a cache
 # hit skips lowering, so the flat rows the bootstrap MIR bridge reads must be
 # published from the decoded module instead. Same flattening and scalar
 # SymbolId order as module_build.spl; a no-op outside bootstrap_flat_mode.
 pub fn bootstrap_hir_modules_add_from_module(module: HirModule, registry_module_name: text, is_entry: bool) -> ():
-    val bootstrap_mode = (_sffi_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
-    val sharded_per_module = ((_sffi_env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
-        (_sffi_env_get("SIMPLE_MIR_SHARD") ?? "") != "" or
-        (_sffi_env_get("SIMPLE_FILE_WORKER_UNIT") ?? "") == "1") and
-        (_sffi_env_get("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "") != "1"
+    val bootstrap_mode = (_hir_items_sffi_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
+    val sharded_per_module = ((_hir_items_sffi_env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
+        (_hir_items_sffi_env_get("SIMPLE_MIR_SHARD") ?? "") != "" or
+        (_hir_items_sffi_env_get("SIMPLE_FILE_WORKER_UNIT") ?? "") == "1") and
+        (_hir_items_sffi_env_get("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "") != "1"
     val bootstrap_flat_mode = bootstrap_mode and
-        (_sffi_env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") != "1" and
+        (_hir_items_sffi_env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") != "1" and
         not sharded_per_module
     if not bootstrap_flat_mode:
         return
@@ -106,28 +134,28 @@ pub fn bootstrap_hir_modules_add_from_module(module: HirModule, registry_module_
         flat_functions = flat_functions.push(function_values[function_index])
     var flat_constants: [HirConst] = []
     var constant_keys = module.constants.keys()
-    constant_keys.sort()
+    constant_keys = _lh_sort_symbol_id_keys_v1(constant_keys)
     var constant_i = 0
     while constant_i < constant_keys.len():
         flat_constants = flat_constants.push(module.constants[constant_keys[constant_i]])
         constant_i = constant_i + 1
     var flat_enums: [HirEnum] = []
     var enum_keys = module.enums.keys()
-    enum_keys.sort()
+    enum_keys = _lh_sort_symbol_id_keys_v1(enum_keys)
     var enum_i = 0
     while enum_i < enum_keys.len():
         flat_enums = flat_enums.push(module.enums[enum_keys[enum_i]])
         enum_i = enum_i + 1
     var flat_structs: [HirStruct] = []
     var struct_keys = module.structs.keys()
-    struct_keys.sort()
+    struct_keys = _lh_sort_symbol_id_keys_v1(struct_keys)
     var struct_i = 0
     while struct_i < struct_keys.len():
         flat_structs = flat_structs.push(module.structs[struct_keys[struct_i]])
         struct_i = struct_i + 1
     var flat_classes: [HirClass] = []
     var class_keys = module.classes.keys()
-    class_keys.sort()
+    class_keys = _lh_sort_symbol_id_keys_v1(class_keys)
     var class_i = 0
     while class_i < class_keys.len():
         flat_classes = flat_classes.push(module.classes[class_keys[class_i]])
@@ -137,7 +165,7 @@ pub fn bootstrap_hir_modules_add_from_module(module: HirModule, registry_module_
 pub fn bootstrap_hir_function_at(index: i64) -> HirFunction:
     if index >= 0 and index < bootstrap_hir_function_count():
         return bootstrap_hir_stored_function_at(index)
-    if index >= 0 and index < flat_bootstrap_function_count() and (_sffi_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1":
+    if index >= 0 and index < flat_bootstrap_function_count() and (_hir_items_sffi_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1":
         val fn_: ParserFunction = flat_bootstrap_function_at(index)
         var lowering = HirLowering.new()
         return lowering.lower_function(fn_)
@@ -202,9 +230,9 @@ fn bootstrap_function_names_from_env() -> [text]:
     var names: [text] = []
     var i = 0
     while i < 64:
-        val tag = _sffi_env_get("SIMPLE_BOOTSTRAP_DECL_TAG_" + int_to_str(i)) ?? ""
+        val tag = _hir_items_sffi_env_get("SIMPLE_BOOTSTRAP_DECL_TAG_" + int_to_str(i)) ?? ""
         if tag == "1":
-            val name = _sffi_env_get("SIMPLE_BOOTSTRAP_DECL_NAME_" + int_to_str(i)) ?? ""
+            val name = _hir_items_sffi_env_get("SIMPLE_BOOTSTRAP_DECL_NAME_" + int_to_str(i)) ?? ""
             if name != "":
                 names.push(name)
         i = i + 1
@@ -255,6 +283,12 @@ struct ReturnScan:
 
 fn return_scan_empty() -> ReturnScan:
     ReturnScan(found_value_return: false, resolved_name: "", ambiguous: false)
+
+# `()` is the unit value: `return ()` is a bare return, not a value return.
+fn ast_expr_is_unit_literal_v1(e: Expr) -> bool:
+    match e.kind:
+        case ExprKind.TupleLit(elements): elements.len() == 0
+        case _: false
 
 fn merge_return_scan(a_raw: ReturnScan, b_raw: ReturnScan) -> ReturnScan:
     # ANY-transport hazard: ReturnScan crosses the stage-native value ABI

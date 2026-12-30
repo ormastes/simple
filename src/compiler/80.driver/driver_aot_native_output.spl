@@ -17,7 +17,7 @@ use compiler.common.native_output_intent.{NativeOutputIntentV1, native_output_in
 #
 # Backend helpers for module compilation and backend resolution
 use std.io_runtime.{dir_create, dir_list_or_empty, file_copy, file_exists, hash_text,
-    file_size_raw, file_delete, getpid,
+    file_move_cross_device, file_size_raw, file_delete, getpid,
     file_write_exact, file_read_nullable,
     env_get_nullable, env_set, process_run}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_is_regular_no_follow,
@@ -63,7 +63,7 @@ use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient
 use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count_checked}
 use compiler.backend.backend.backend_types.{CompiledModule, CompileError}
 use compiler.backend.llvm_backend_tools.{llvm_bootstrap_last_object_path}
-use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
+use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc, runtime_core_c_only_owner_v1}
 use std.nogc_async_mut.io.env_ops.{host_os, host_arch}
 use compiler.driver.driver_log_helpers.{log_phase, log_error, build_trace_enabled,
     log_build_trace, build_trace_list, build_trace_detail, phase_elapsed_ms_v1,
@@ -108,6 +108,7 @@ use compiler.driver.driver_build.smf_staged_parts_v1.{smf_effective_output_is_bo
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_aot_pipeline.*  # CompilerDriver.go_to_end_finish_v1 lives in this impl block
 use compiler.driver.driver_phase_gates.{bootstrap_entry_module_name, driver_source_matches_entry}
+use compiler.driver.driver_source_loading.{_driver_entry_import_module_paths, _driver_entry_sibling_module_paths}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfacesByName}
 use compiler.common.config.{Logger}
 use compiler.common.cache.reverse_reference_key.{
@@ -163,8 +164,332 @@ use compiler.common.cache.phase_compatibility_path_io.{
     phase_compatibility_publish_staged_io_v1
 }
 use compiler.mir.mir_data.{MirModule}
+use compiler.mir._MirLowering.module_lowering.{mir_dynamic_module_init_name}
 use compiler.mir.mir_instruction_graph.{mir_unproven_call_origin_sites_v1}
 use compiler.mir_opt.mod.{TargetOptContext, target_opt_context_default}
+
+pub fn driver_module_init_topological_order_v1(
+    entry_module: text,
+    module_names: [text],
+    imports_by_module: Dict<text, [text]>,
+    init_symbols_by_module: Dict<text, text>
+) -> [text]:
+    """Order module initializer symbols in topological import order so every
+    imported module runs before its importer.
+
+    Traverses `imports_by_module` depth-first from `entry_module` following
+    each module's declared import order (matching
+    `hir_module_initializations_in_order` and the Rust seed interpreter), then
+    visits any unreached modules in deterministic alphabetical order. Cycles
+    break safely at the first-reached module."""
+    var known: Dict<text, bool> = {}
+    var sorted_modules: [text] = []
+    for name in module_names:
+        if name != "" and not known.contains_key(name):
+            known[name] = true
+            sorted_modules.push(name)
+    for name in imports_by_module.keys():
+        if name != "" and not known.contains_key(name):
+            known[name] = true
+            sorted_modules.push(name)
+    for name in init_symbols_by_module.keys():
+        if name != "" and not known.contains_key(name):
+            known[name] = true
+            sorted_modules.push(name)
+    sorted_modules.sort()
+
+    var roots: [text] = []
+    if entry_module != "" and known.contains_key(entry_module):
+        roots.push(entry_module)
+    for name in sorted_modules:
+        if name != entry_module:
+            roots.push(name)
+
+    var visited: Dict<text, bool> = {}
+    var emitted_syms: Dict<text, bool> = {}
+    var out: [text] = []
+
+    for root in roots:
+        if visited.contains_key(root):
+            continue
+        visited[root] = true
+        var stack: [text] = [root]
+        var next_idx: [i64] = [0]
+        while stack.len() > 0:
+            val top = stack.len() - 1
+            val current = stack[top]
+            val idx = next_idx[top]
+            val deps: [text] = if imports_by_module.contains_key(current):
+                imports_by_module[current]
+            else:
+                []
+            if idx < deps.len():
+                next_idx[top] = idx + 1
+                val dep = deps[idx]
+                if dep != "" and known.contains_key(dep) and not visited.contains_key(dep):
+                    visited[dep] = true
+                    stack.push(dep)
+                    next_idx.push(0)
+            else:
+                stack.pop()
+                next_idx.pop()
+                if init_symbols_by_module.contains_key(current):
+                    val sym = init_symbols_by_module[current]
+                    if sym != "" and not emitted_syms.contains_key(sym):
+                        emitted_syms[sym] = true
+                        out.push(sym)
+    out
+
+fn _driver_module_parent_prefix_v1(mod_name: text, pop_levels: i64) -> text:
+    val parts = mod_name.split(".")
+    val keep = parts.len() - pop_levels
+    if keep <= 0:
+        return ""
+    var out_parts: [text] = []
+    var i = 0
+    while i < keep:
+        out_parts.push(parts[i])
+        i = i + 1
+    out_parts.join(".")
+
+fn _driver_match_known_module_v1(candidate: text, known: Dict<text, bool>) -> text:
+    if candidate == "":
+        return ""
+    if known.contains_key(candidate):
+        return candidate
+    if known.contains_key(candidate + ".__init__"):
+        return candidate + ".__init__"
+    if known.contains_key(candidate + ".mod"):
+        return candidate + ".mod"
+    val last_dot = candidate.rfind(".")
+    if last_dot > 0:
+        val parent = candidate.substring(0, last_dot)
+        if known.contains_key(parent):
+            return parent
+    ""
+
+fn _driver_resolve_source_import_module_v1(
+    mod_name: text,
+    raw_import: text,
+    known: Dict<text, bool>
+) -> text:
+    val trimmed = raw_import.trim()
+    if trimmed == "":
+        return ""
+    if trimmed.starts_with("."):
+        var dots = 0
+        var tail = trimmed
+        while tail.starts_with("."):
+            dots = dots + 1
+            tail = tail.substring(1)
+        val prefix = _driver_module_parent_prefix_v1(mod_name, dots)
+        val rel_target = if prefix == "": tail elif tail == "": prefix else: prefix + "." + tail
+        return _driver_match_known_module_v1(rel_target, known)
+    val direct = _driver_match_known_module_v1(trimmed, known)
+    if direct != "":
+        return direct
+    if trimmed.starts_with("std."):
+        val rest = trimmed.substring(4)
+        val std_roots = [
+            "lib.common.",
+            "lib.nogc_sync_mut.",
+            "lib.nogc_async_mut.",
+            "lib.gc_async_mut.",
+            "lib.nogc_noalloc.",
+            "lib.gc_sync_mut."
+        ]
+        for root in std_roots:
+            val matched = _driver_match_known_module_v1(root + rest, known)
+            if matched != "":
+                return matched
+    ""
+
+pub fn driver_module_imports_from_sources_v1(
+    module_names: [text],
+    source_contents_by_module: Dict<text, text>
+) -> Dict<text, [text]>:
+    """Reconstruct per-module declared import edges directly from Phase-1
+    source text when link-only [mir-shard] orchestration skips frontend/HIR
+    lowering (native_module_initializers_sorted_by_name_2026-12-23)."""
+    var known: Dict<text, bool> = {}
+    for name in module_names:
+        if name != "":
+            known[name] = true
+    for name in source_contents_by_module.keys():
+        if name != "":
+            known[name] = true
+    var imports_by_module: Dict<text, [text]> = {}
+    for mod_name in known.keys():
+        val content = if source_contents_by_module.contains_key(mod_name):
+            source_contents_by_module[mod_name]
+        else:
+            ""
+        if content == "":
+            imports_by_module[mod_name] = []
+            continue
+        var deps: [text] = []
+        var seen_dep: Dict<text, bool> = {}
+        val raw_imports = _driver_entry_import_module_paths(content) + _driver_entry_sibling_module_paths(content)
+        for raw_imp in raw_imports:
+            val resolved = _driver_resolve_source_import_module_v1(mod_name, raw_imp, known)
+            if resolved != "" and resolved != mod_name and not seen_dep.contains_key(resolved):
+                seen_dep[resolved] = true
+                deps.push(resolved)
+        imports_by_module[mod_name] = deps
+    imports_by_module
+
+fn _driver_collect_source_contents_for_init_order_v1(
+    ctx: CompileContext,
+    candidate_modules: [text]
+) -> Dict<text, text>:
+    var contents: Dict<text, text> = {}
+    for source in ctx.sources:
+        if source.module_name != "" and source.content != "" and not contents.contains_key(source.module_name):
+            contents[source.module_name] = source.content
+    if ctx.source_module_names_owner.len() > 0 and
+            ctx.source_module_names_owner.len() == ctx.source_contents_owner.len():
+        var i = 0
+        while i < ctx.source_module_names_owner.len():
+            val m = ctx.source_module_names_owner[i]
+            val c = ctx.source_contents_owner[i]
+            if m != "" and c != "" and not contents.contains_key(m):
+                contents[m] = c
+            i = i + 1
+    for mod_name in candidate_modules:
+        if mod_name == "" or contents.contains_key(mod_name):
+            continue
+        var src = driver_native_module_cache_source(ctx, mod_name)
+        if src == "":
+            src = ctx.frozen_native_cache_source_v1(mod_name)
+        if src != "":
+            val disk_content = file_read_nullable(src) ?? ""
+            if disk_content != "":
+                contents[mod_name] = disk_content
+    contents
+
+pub fn driver_preferred_module_init_order_for_context_v1(
+    ctx: CompileContext,
+    entry_module_hint: text,
+    all_module_names: [text],
+    captured_init_symbols: Dict<text, text>
+) -> [text]:
+    _driver_preferred_module_init_order_v1(ctx, entry_module_hint, all_module_names, captured_init_symbols)
+
+fn _driver_preferred_module_init_order_v1(
+    ctx: CompileContext,
+    entry_module_hint: text,
+    all_module_names: [text],
+    captured_init_symbols: Dict<text, text>
+) -> [text]:
+    var init_syms: Dict<text, text> = {}
+    var alt_init_syms: Dict<text, text> = {}
+    for mod_name in captured_init_symbols.keys():
+        val sym = captured_init_symbols[mod_name]
+        if sym != "":
+            init_syms[mod_name] = sym
+    for r_mod in ctx.initializer_object_receipts_v1.keys():
+        val r_sym = ctx.initializer_object_receipts_v1[r_mod].bodies.plan.emitted_init_symbol
+        if r_sym != "" and not init_syms.contains_key(r_mod):
+            init_syms[r_mod] = r_sym
+
+    var imports_by_module: Dict<text, [text]> = {}
+    var seen_mod: Dict<text, bool> = {}
+    var candidate_modules: [text] = []
+    for snap_mod in ctx.native_module_input_fact_snapshots_v1.keys():
+        val snap = ctx.native_module_input_fact_snapshots_v1[snap_mod]
+        if snap.valid:
+            var deps: [text] = []
+            for dep in snap.dependencies:
+                if dep.module_id != "":
+                    deps.push(dep.module_id)
+            imports_by_module[snap_mod] = deps
+            if not seen_mod.contains_key(snap_mod):
+                seen_mod[snap_mod] = true
+                candidate_modules.push(snap_mod)
+    if ctx.hir_modules.len() > 0:
+        for h_mod in ctx.hir_modules.keys():
+            if not imports_by_module.contains_key(h_mod):
+                imports_by_module[h_mod] = ctx.hir_modules[h_mod].initialization_imports
+            if not seen_mod.contains_key(h_mod):
+                seen_mod[h_mod] = true
+                candidate_modules.push(h_mod)
+    for mod_name in all_module_names:
+        if mod_name == "":
+            continue
+        if not seen_mod.contains_key(mod_name):
+            seen_mod[mod_name] = true
+            candidate_modules.push(mod_name)
+    for owner_mod in ctx.source_module_names_owner:
+        if owner_mod != "" and not seen_mod.contains_key(owner_mod):
+            seen_mod[owner_mod] = true
+            candidate_modules.push(owner_mod)
+    for src_file in ctx.sources:
+        if src_file.module_name != "" and not seen_mod.contains_key(src_file.module_name):
+            seen_mod[src_file.module_name] = true
+            candidate_modules.push(src_file.module_name)
+    if imports_by_module.len() == 0 and candidate_modules.len() > 0:
+        val source_contents = _driver_collect_source_contents_for_init_order_v1(ctx, candidate_modules)
+        if source_contents.len() > 0:
+            imports_by_module = driver_module_imports_from_sources_v1(candidate_modules, source_contents)
+    var source_path_by_mod: Dict<text, text> = {}
+    for src_file in ctx.sources:
+        if src_file.module_name != "" and src_file.path != "" and not source_path_by_mod.contains_key(src_file.module_name):
+            source_path_by_mod[src_file.module_name] = src_file.path
+    if ctx.source_module_names_owner.len() > 0 and
+            ctx.source_module_names_owner.len() == ctx.source_paths_owner.len():
+        var pi = 0
+        while pi < ctx.source_module_names_owner.len():
+            val pm = ctx.source_module_names_owner[pi]
+            val pp = ctx.source_paths_owner[pi]
+            if pm != "" and pp != "" and not source_path_by_mod.contains_key(pm):
+                source_path_by_mod[pm] = pp
+            pi = pi + 1
+    for mod_name in candidate_modules:
+        var src = driver_native_module_cache_source(ctx, mod_name)
+        if src == "":
+            src = ctx.frozen_native_cache_source_v1(mod_name)
+        if src == "" and source_path_by_mod.contains_key(mod_name):
+            src = source_path_by_mod[mod_name]
+        val path_sym = if src != "": mir_dynamic_module_init_name(src) else: ""
+        val logical_sym = mir_dynamic_module_init_name(mod_name)
+        if not init_syms.contains_key(mod_name):
+            if path_sym != "":
+                init_syms[mod_name] = path_sym
+                if logical_sym != "" and logical_sym != path_sym:
+                    alt_init_syms[mod_name] = logical_sym
+            elif logical_sym != "":
+                init_syms[mod_name] = logical_sym
+        else:
+            val primary_sym = init_syms[mod_name]
+            if path_sym != "" and path_sym != primary_sym:
+                alt_init_syms[mod_name] = path_sym
+            elif logical_sym != "" and logical_sym != primary_sym:
+                alt_init_syms[mod_name] = logical_sym
+
+    if imports_by_module.len() == 0:
+        return []
+    val entry_mod = if entry_module_hint != "" and imports_by_module.contains_key(entry_module_hint):
+        entry_module_hint
+    elif ctx.bootstrap_entry_mir_name != "" and imports_by_module.contains_key(ctx.bootstrap_entry_mir_name):
+        ctx.bootstrap_entry_mir_name
+    else:
+        entry_module_hint
+    val primary_order = driver_module_init_topological_order_v1(entry_mod, candidate_modules, imports_by_module, init_syms)
+    if alt_init_syms.len() == 0:
+        return primary_order
+    # Emit both primary (source-path) and logical-name init symbol spellings
+    # per module in topological order; simpleos_order_module_init_symbols_v1
+    # strictly filters preferred symbols against discovered concrete .o symbols.
+    var alt_by_primary: Dict<text, text> = {}
+    for mod_name in alt_init_syms.keys():
+        if init_syms.contains_key(mod_name):
+            alt_by_primary[init_syms[mod_name]] = alt_init_syms[mod_name]
+    var expanded: [text] = []
+    for sym in primary_order:
+        expanded.push(sym)
+        if alt_by_primary.contains_key(sym):
+            expanded.push(alt_by_primary[sym])
+    expanded
 
 fn driver_publish_demand_scc_outputs_v1(ctx: CompileContext) -> bool:
     if ctx.demand_scc_publication.is_none():
@@ -241,7 +566,8 @@ use compiler.driver.driver_ice_boundary.{
     ice_boundary_finalize}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.cache.native_build_environment_identity.{NativeBuildEnvironmentFingerprintV1, native_build_module_environment_fingerprint_v1,
-    native_build_post_mir_environment_pair_v2, native_build_ordinary_scv_environment_pair_v1}
+    native_build_post_mir_environment_pair_v2, native_build_ordinary_scv_environment_pair_v1,
+    native_build_object_environment_digest_v1}
 use compiler.driver.driver_preclosed_alias_authority_v2.{preclosed_alias_owner_revalidate_v2}
 use compiler.driver.driver_build.native_entry_closure_receipt.{native_post_mir_source_admission_validate_v1, native_post_mir_source_admission_unpack_v1,
     native_post_mir_reuse_authority_unpack_v2, native_ordinary_scv_file_worker_transport_allowed_v1}
@@ -395,7 +721,7 @@ fn _driver_native_shadow_witness_from_mir_id_v1(
     # authoritative and empty of external dependencies/resolutions/layouts.
     # Opaque metadata, nonlocal macro/aspect work or initializer effects stay
     # on the full v1 environment even inside the isolated v2 namespace.
-    val witness_config = if leaf_semantic_options == "":
+    val witness_config = if not leaf_semantic_options.starts_with("post-mir-leaf-v2|"):
         config
     else:
         var blockers: [NativePostMirLeafBlockerV2] = []
@@ -413,14 +739,21 @@ fn _driver_native_shadow_witness_from_mir_id_v1(
             blockers.push(NativePostMirLeafBlockerV2.Macro)
         for blocker in native_module_post_mir_aspect_option_blockers_v2(ctx.options.aspect_params):
             blockers.push(blocker)
-        var live_advice = false
-        for hir_name in ctx.hir_modules.keys():
-            if ctx.hir_modules[hir_name].aop_advices.len() != 0:
-                live_advice = true
-                break
-        if live_advice or ctx.hir_aop_advices_saved.len() != 0 or ctx.directory_aspect_drafts_v2.len() != 0 or
-                ctx.directory_aspect_semantics_v2.len() != 0 or ctx.directory_aspect_objects_v2.len() != 0:
-            blockers.push(NativePostMirLeafBlockerV2.Aspect)
+        # Short-circuit the O(M) ctx.hir_modules.keys() scan whenever an earlier
+        # blocker or saved/directory aspect already disqualifies post-mir-leaf-v2
+        # (native_module_post_mir_leaf_config_v2 only checks blockers.len() != 0).
+        if blockers.len() == 0:
+            var has_aspect = ctx.hir_aop_advices_saved.len() != 0 or
+                ctx.directory_aspect_drafts_v2.len() != 0 or
+                ctx.directory_aspect_semantics_v2.len() != 0 or
+                ctx.directory_aspect_objects_v2.len() != 0
+            if not has_aspect:
+                for hir_name in ctx.hir_modules.keys():
+                    if ctx.hir_modules[hir_name].aop_advices.len() != 0:
+                        has_aspect = true
+                        break
+            if has_aspect:
+                blockers.push(NativePostMirLeafBlockerV2.Aspect)
         val selected = native_module_post_mir_leaf_config_v2(config, leaf_semantic_options, blockers)
         if selected.options_identity == leaf_semantic_options and
                 (env_get_nullable("SIMPLE_COMPILER_TRACE") ?? "") == "1":
@@ -508,6 +841,12 @@ fn _sffi_file_exists(path: text) -> bool:
 fn _sffi_file_copy(src: text, dst: text) -> bool:
     unsafe(capabilities: [ffi]):
         file_copy(src, dst)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_file_move_cross_device", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _sffi_file_move_cross_device(src: text, dst: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        file_move_cross_device(src, dst)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_dir_create", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
@@ -1989,16 +2328,20 @@ fn driver_native_link_failure_result(ctx: CompileContext, kind: text, err: text)
     text is ALWAYS preserved verbatim at the end -- never swallowed."""
     val names = driver_native_link_undefined_symbols(err)
     var sites: [text] = []
+    var owners: [text] = []
     for name in names:
-        sites = sites.push(driver_native_extern_decl_site(ctx, name))
-    CompileResult.CodegenError(driver_native_link_failure_message(kind, err, names, sites))
+        val site = driver_native_extern_decl_site(ctx, name)
+        sites = sites.push(site)
+        owners = owners.push(if site == "": "" else: runtime_core_c_only_owner_v1(name))
+    CompileResult.CodegenError(driver_native_link_failure_message(kind, err, names, sites, owners))
 
-pub fn driver_native_link_failure_message(kind: text, err: text, names: [text], sites: [text]) -> text:
+pub fn driver_native_link_failure_message(kind: text, err: text, names: [text], sites: [text], owners: [text]) -> text:
     """Assemble the link-failure diagnostic text. Pure.
 
     `names[i]` is an undefined symbol from the linker output and `sites[i]` its
     `extern fn` declaration site, or "" when the symbol is not a declared
-    extern. When NO name resolves to a declaration the raw linker text is
+    extern. `owners[i]` is the C file that has the symbol when only another
+    runtime bundle links it, or "". When NO name resolves to a declaration the raw linker text is
     passed through unrewritten -- an unrelated link failure (`cannot find
     -lfoo`) must never be reported as an extern problem. Otherwise the raw text
     is still appended verbatim at the end, never swallowed."""
@@ -2006,8 +2349,11 @@ pub fn driver_native_link_failure_message(kind: text, err: text, names: [text], 
     var i = 0
     for name in names:
         val site = if i < sites.len(): sites[i] else: ""
+        val owner = if i < owners.len(): owners[i] else: ""
         i = i + 1
-        if site != "":
+        if site != "" and owner != "":
+            found = found.push("  error: extern fn {name} is not in the runtime of this link; {owner} has it, build with --runtime-bundle core-c-bootstrap -- declared at {site}")
+        elif site != "":
             # Keep the literal "error:" on THIS line: native_build_main's
             # eprint_bounded preserves only diagnostic-looking LINES through
             # stderr truncation, so a bare continuation line would be the
@@ -2494,6 +2840,10 @@ impl CompilerDriver:
                     print "native-ordinary-scv-module-env-v1 role=file-worker-object transport={ordinary_scv_transport_environment} projected={ordinary_scv_module_environment}"
             elif trace:
                 print "native-ordinary-scv-module-env-v1 role=full-transport reason=not-admitted-file-worker-object-scope"
+        elif not post_mir_reuse_requested:
+            # In-process route: the object key leaves out the names of the
+            # frozen tree; the other keys below keep them.
+            ordinary_scv_module_environment = native_build_object_environment_digest_v1()
         val environment_identity = if post_mir_reuse_requested:
             NativeBuildEnvironmentFingerprintV1(true, post_mir_transport_environment, "ok")
         elif ordinary_scv_transport_environment != "":
@@ -2615,9 +2965,13 @@ impl CompilerDriver:
         # previously compiled object in this scope can be reused. Consume the
         # flag (clear the env) so it applies to this build only.
         if clean_requested:
-            if not _sffi_dir_remove_all(cache_scope_root):
-                return CompileResult.CodegenError(
-                    "native-build failed to remove clean cache scope {cache_scope_root}")
+            # Skip removal when the scope does not exist yet (first build of
+            # an entry); re-check on failure to tolerate concurrent removal
+            # while still failing loudly if the scope remains on disk.
+            if _sffi_file_exists(cache_scope_root) and not _sffi_dir_remove_all(cache_scope_root):
+                if _sffi_file_exists(cache_scope_root):
+                    return CompileResult.CodegenError(
+                        "native-build failed to remove clean cache scope {cache_scope_root}")
             if not env_set("SIMPLE_NATIVE_BUILD_CLEAN", ""):
                 return CompileResult.CodegenError(
                     "native-build failed to consume SIMPLE_NATIVE_BUILD_CLEAN")
@@ -2692,6 +3046,15 @@ impl CompilerDriver:
             (env_get_nullable("SIMPLE_KEEP_MIR") ?? "") != "1", effective_evict_format)
         _driver_install_frozen_source_table_v1(ctx)
         val all_module_names = ctx.mir_modules.keys()
+        val init_order_entry_hint = if ctx.bootstrap_entry_mir_name != "":
+            ctx.bootstrap_entry_mir_name
+        else:
+            bootstrap_entry_module_name(ctx)
+        var captured_init_symbols: Dict<text, text> = {}
+        for init_mod_name in all_module_names:
+            if val init_plan = ctx.mir_modules[init_mod_name].initializer_plan_v1:
+                if init_plan.emitted_init_symbol != "":
+                    captured_init_symbols[init_mod_name] = init_plan.emitted_init_symbol
         var module_names = all_module_names
         var native_group: NativeGroupManifestV1? = None
         var group_name_by_source: {text: text} = {}
@@ -2839,7 +3202,7 @@ impl CompilerDriver:
             if rebind_source != "":
                 scv_rebind_sources.push(rebind_source)
         val scv_rebound = build_cache_rebind_scv_snapshot_all_v1(
-            build_cache, scv_rebind_sources)
+            build_cache, scv_rebind_sources, cache_scope_root)
         var build_cache_dirty = scv_rebound > 0
         if trace:
             print "[NATIVE] scv snapshot rebind: {scv_rebound} entries"
@@ -3741,6 +4104,22 @@ impl CompilerDriver:
         val dynlib_unit_inits = unit_plan.dynlib_unit_inits
         val dynlib_retained_syms = unit_plan.dynlib_retained_syms
         val dynlib_extra_flags = unit_plan.dynlib_extra_flags
+        var init_order_module_names: [text] = []
+        var init_order_seen: Dict<text, bool> = {}
+        for m_name in all_module_names:
+            if m_name != "" and not init_order_seen.contains_key(m_name):
+                init_order_seen[m_name] = true
+                init_order_module_names.push(m_name)
+        for m_name in self.native_staged_codegen.scheduled_names:
+            if m_name != "" and not init_order_seen.contains_key(m_name):
+                init_order_seen[m_name] = true
+                init_order_module_names.push(m_name)
+        for m_name in build_module_objects.keys():
+            if m_name != "" and not init_order_seen.contains_key(m_name):
+                init_order_seen[m_name] = true
+                init_order_module_names.push(m_name)
+        val preferred_init_order = _driver_preferred_module_init_order_v1(
+            ctx, init_order_entry_hint, init_order_module_names, captured_init_symbols)
         if effective_backend == "llvm" or effective_backend == "llvm-lib":
             # LLVM path: compile C runtime and link with entry point
             if trace:
@@ -3775,6 +4154,7 @@ impl CompilerDriver:
                 unit_dynlibs: dynlib_unit_files,
                 retained_symbols: dynlib_retained_syms,
                 unit_init_symbols: dynlib_unit_inits,
+                preferred_init_order: preferred_init_order,
                 xray_thread_context_v1: llvm_thread_context,
                 xray_startup_consumer_v1: ctx.options.xray_startup_consumer_v1,
                 startup_extensions: if ctx.options.disable_startup_extensions: HostedStartupExtensionPolicy.Disabled else: HostedStartupExtensionPolicy.Enabled,
@@ -3827,6 +4207,7 @@ impl CompilerDriver:
                 unit_dynlibs: dynlib_unit_files,
                 retained_symbols: dynlib_retained_syms,
                 unit_init_symbols: dynlib_unit_inits,
+                preferred_init_order: preferred_init_order,
                 debug: ctx.options.debug_info,
                 strip_output: ctx.options.strip_output,
                 verbose: ctx.options.verbose,
@@ -4138,6 +4519,17 @@ fn _driver_group_pair_eligible_v1(
         return false
     true
 
+fn _driver_serial_codegen_announce_module_v1(name: text, backend_name: text, prefetched_object: text):
+    # Serial in-process backend sessions (e.g. Cranelift) never enter the
+    # out-of-process codegen pool, so a runtime trap or SIGABRT kills the
+    # build process before any post-call handler can run. Flush the active
+    # module name to stderr up front so the failing module is always visible.
+    if prefetched_object != "":
+        return
+    val builtin_llvm = backend_name == "llvm" or backend_name == "auto" or backend_name == ""
+    if not builtin_llvm:
+        eprint "[NATIVE] codegen-module: {name} (backend={backend_name})"
+
 fn _compile_frozen_module_capsule(
     batch: FrozenNativeModuleCapsuleBatchV1, backend_name: text, target: text,
     is_release: bool, opt_level: i64, provider_receipt_hash: text,
@@ -4226,6 +4618,7 @@ fn _compile_frozen_module_capsule_prefetched_v1(
         log_phase("native_group:codegen:start member={group_member_id} backend={backend_name}")
     # ICE boundary: the `start` breadcrumb is what lets the parent name this
     # module if the process dies inside its codegen (driver_ice_boundary.spl).
+    _driver_serial_codegen_announce_module_v1(name, backend_name, prefetched_object)
     val ice_gate = ice_boundary_module_start(name, capsule.cache_source, "codegen", backend_name)
     if ice_gate != "":
         return _aot_compile_failure(name,
@@ -4516,15 +4909,20 @@ fn _finish_selected_module_compile(
                 val obj_path = native_aot_object_path_v1(output_base, name)
                 if (env_get_nullable("SIMPLE_BOOTSTRAP") ?? "") == "1":
                     val bootstrap_obj = llvm_bootstrap_last_object_path()
-                    if bootstrap_obj != "" and _sffi_file_copy(bootstrap_obj, obj_path):
+                    if bootstrap_obj != "":
                         val keep_intermediates = (env_get_nullable("SIMPLE_KEEP_BUILD_INTERMEDIATES") ?? "") == "1"
                         val keep_ir = (env_get_nullable("SIMPLE_KEEP_LLVM_IR") ?? "") == "1"
-                        if not keep_intermediates:
-                            val _del_boot_obj = file_delete(bootstrap_obj)
-                            if not keep_ir and bootstrap_obj.ends_with(".o"):
+                        # Prefer O(1) same-FS atomic move (with cross-device copy+delete fallback)
+                        # when intermediates are not kept, avoiding a full multi-MB .o duplicate write.
+                        val published = if keep_intermediates:
+                            _sffi_file_copy(bootstrap_obj, obj_path)
+                        else:
+                            _sffi_file_move_cross_device(bootstrap_obj, obj_path)
+                        if published:
+                            if not keep_intermediates and not keep_ir and bootstrap_obj.ends_with(".o"):
                                 val boot_ir = bootstrap_obj.slice(0, bootstrap_obj.byte_len() - 1) + "ll"
                                 val _del_boot_ir = file_delete(boot_ir)
-                        return Ok(obj_path)
+                            return Ok(obj_path)
                 match write_elf_bytes_to_file(obj_path, obj_bytes):
                     case Ok(_):
                         Ok(obj_path)

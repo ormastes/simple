@@ -22,8 +22,20 @@ pub struct BrowserDomPresentationAttribute:
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_reconcile_animation_instances
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{
+    SimpleWebFocusOrigin, SimpleWebInteractionState, SimpleWebStateRule,
+    simple_web_interaction_arm, simple_web_interaction_disarm,
+    simple_web_state_rules, simple_web_state_rules_touch
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    STATE_HOVER, STATE_ACTIVE, STATE_FOCUS, STATE_FOCUS_VISIBLE,
+    STATE_FOCUS_WITHIN
+}
+use std.common.animation.timing.{TimingFunction, parse_timing_function}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
-    BrowserCssAnimationInstance
+    BrowserCssAnimationInstance, CssAnimEventTrack, CssFxEvent,
+    browser_css_animation_end_mono_ms, browser_css_animation_event_step,
+    browser_css_animation_total_ms
 }
 use std.gc_async_mut.gpu.browser_engine.dom.{
     BeDomNode, BeDomEvent, normalize_dom_event_type
@@ -80,29 +92,13 @@ use std.gc_async_mut.gpu.browser_engine.script.form_api.{
 }
 use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{
     CssTransitionState, LayoutElementSnapshot, LayoutReadbackResult,
-    layout_compute_dom_readback, layout_detect_transitions,
+    layout_compute_dom_readback, layout_detect_transitions, layout_transition_overlays,
     layout_find_node_id_for_target_key
 }
 use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
 use std.nogc_sync_mut.js.engine.js_error.{JsError}
 use std.nogc_sync_mut.js.engine.interpreter_types.{strict_equals}
 use lib.js.types.js_types.{JsValue}
-
-fn _browser_dom_with_transition_styles(
-    node: BeDomNode, overrides: Dict<text, text>
-) -> BeDomNode:
-    var new_children: [BeDomNode] = []
-    var any_child_changed = false
-    for child in node.children:
-        val patched_child = _browser_dom_with_transition_styles(child, overrides)
-        new_children.push(patched_child)
-    val ov_opt = overrides.get("{node.node_id}")
-    var patched = be_dom_set_children(node, new_children)
-    if val Some(ov) = ov_opt:
-        val prev_style = be_dom_get_attr(patched, "style")
-        val next_style = if prev_style != "": prev_style + ";" + ov else: ov
-        be_dom_set_attr(patched, "style", next_style)
-    patched
 
 fn _browser_dom_with_video_frames(
     node: BeDomNode, engine: BrowserMseSessionEngine, start_ordinal: i32
@@ -142,7 +138,12 @@ fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
         if b.script_type == "module" or browser_script_type_is_classic_js(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api, browser_script_type_is_classic_js}
+use std.gc_async_mut.web.browser_session_layout_js.{BROWSER_LAYOUT_READBACK_JS, BROWSER_WAAPI_JS}
+use std.gc_async_mut.web.browser_session_limits.{BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT}
+use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserHostStyle, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api, browser_script_type_is_classic_js}
+
+# Elements between <body> and its children in the rendered document when host_style_framed is true.
+val BROWSER_HOST_FRAME_DEPTH: i32 = 2
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -173,8 +174,31 @@ use std.common.encoding.utf8.{
 use std.common.convert.{digit_value}
 
 use std.common.string_core.{text_to_bytes}
-use std.gc_async_mut.web.browser_session.{BrowserCookie}
+use std.gc_async_mut.web.browser_cookie_types.{BrowserCookie}
+# Holds BrowserSession methods this file calls; native code needs the import.
+use std.gc_async_mut.web.browser_session_loading.{}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_find_by_tag,
+    be_dom_find_by_node_id,
+    be_dom_get_attr, be_dom_get_text_content,
+    be_dom_get_classes, be_dom_has_attr,
+    be_dom_serialize_children, be_dom_serialize_html, be_dom_serialize_html_for_render,
+    be_dom_serialize_html_for_render_within,
+    be_dom_set_children,
+    be_dom_keyboard_activation_event_for_target,
+    be_dom_input_blocks_implicit_submission,
+    BeDomRouteEventDispatch, _be_dom_default_listener_executor,
+    be_dom_focused_route, be_dom_node_for_route,
+    be_dom_find_by_tag_indexed,
+    be_dom_path_for_route, be_dom_dispatch_event_to_route,
+    be_dom_dispatch_keyboard_event_to_route,
+    be_dom_dispatch_input_event_to_route, be_dom_next_focus_route,
+    be_dom_checked_radio_route_for_target,
+    be_dom_form_owner_route, be_dom_submit_form_owner_route,
+    be_dom_reset_form_owner_route, be_dom_implicit_submit_route_result
+}
 
+# element.animate() keyframes run on the CSS engine under this name prefix.
 val BROWSER_STORAGE_MAX_ORIGINS: i32 = 64
 val BROWSER_STORAGE_MAX_RETAINED_BYTES: i64 = 16777216
 val _BROWSER_STORAGE_ORIGIN_MAX_BYTES: i64 = 5 * 1024 * 1024
@@ -185,6 +209,7 @@ val _BROWSER_PUMP_FLUSH_ROUND_LIMIT: i32 = 8
 val _BROWSER_AGENT_RECEIPT_MAX: i32 = 64
 val _BROWSER_VM_LOG_MAX: i32 = 64
 val _BROWSER_ELEMENT_SCROLL_MAX: i32 = 256
+val _BROWSER_HISTORY_OP_QUEUE_MAX: i64 = 256
 
 fn _simple_callback_is_dom_independent(source: text) -> bool:
     """True when a Simple callback only schedules or cancels timers.
@@ -1367,6 +1392,9 @@ class BrowserDomEventExecutor:
     data_transfer_map_id: i64
     wheel_delta_x: f64
     wheel_delta_y: f64
+    # AnimationEvent / TransitionEvent payload (animationName or propertyName).
+    fx_event_name: text
+    fx_event_elapsed_ms: i64
     worker_api_ready: bool
     origin_storage_allowed: bool
     error: text
@@ -1595,26 +1623,14 @@ class BrowserDomEventExecutor:
         self.runtime.set_host_property(
             event_id, "isTrusted", JsValue.Boolean(v: true)
         )
-        if event.event_type == "transitionend" or event.event_type == "transitionstart" or event.event_type == "transitionrun" or event.event_type == "transitioncancel":
+        if self.fx_event_name != "":
+            val name_key = if event.event_type.starts_with("transition"): "propertyName" else: "animationName"
             self.runtime.set_host_property(
-                event_id, "propertyName", JsValue.String(v: event.key)
-            )
-            val elapsed_code_t = event.code
-            val elapsed_t = if elapsed_code_t != "": elapsed_code_t.to_f64() else: 0.0
-            self.runtime.set_host_property(
-                event_id, "elapsedTime", JsValue.Number(v: elapsed_t)
+                event_id, name_key, JsValue.String(v: self.fx_event_name)
             )
             self.runtime.set_host_property(
-                event_id, "pseudoElement", JsValue.String(v: "")
-            )
-        if event.event_type == "animationend" or event.event_type == "animationstart" or event.event_type == "animationiteration" or event.event_type == "animationcancel":
-            self.runtime.set_host_property(
-                event_id, "animationName", JsValue.String(v: event.key)
-            )
-            val elapsed_code_a = event.code
-            val elapsed_a = if elapsed_code_a != "": elapsed_code_a.to_f64() else: 0.0
-            self.runtime.set_host_property(
-                event_id, "elapsedTime", JsValue.Number(v: elapsed_a)
+                event_id, "elapsedTime",
+                JsValue.Number(v: self.fx_event_elapsed_ms.to_f64() / 1000.0)
             )
             self.runtime.set_host_property(
                 event_id, "pseudoElement", JsValue.String(v: "")
@@ -2141,6 +2157,50 @@ fn _browser_session_optional_route_matches(
     if val Some(route) = candidate:
         return _browser_session_same_route(route, expected)
     false
+
+fn _browser_session_same_optional_route(
+    left: DomNodeRoute?, right: DomNodeRoute?
+) -> bool:
+    if val Some(route) = right:
+        return _browser_session_optional_route_matches(left, route)
+    left.is_none()
+
+# Can a rule testing one of `bits` apply to an element of `chain` from
+# position `start` down? A label passes its state on to its control, so any
+# rule that tests the state counts for a label.
+fn _browser_interaction_tail_restyles(
+    rules: [SimpleWebStateRule], chain: [BeDomNode], start: i64, bits: i32
+) -> bool:
+    var i: i64 = if start > 0: start else: 0
+    while i < chain.len():
+        val node = chain[i]
+        if node.tag_name == "label":
+            for rule in rules:
+                if (rule.bit & bits) != 0:
+                    return true
+        elif simple_web_state_rules_touch(
+            rules, bits, node.tag_name, be_dom_get_attr(node, "id"),
+            be_dom_get_attr(node, "class")
+        ):
+            return true
+        i = i + 1
+    false
+
+# The same for the elements that are in only one of two ancestor chains.
+fn _browser_interaction_chains_restyle(
+    rules: [SimpleWebStateRule], before: [BeDomNode], after: [BeDomNode],
+    bits: i32
+) -> bool:
+    var shared: i64 = 0
+    while (
+        shared < before.len() and shared < after.len() and
+        before[shared].node_id == after[shared].node_id
+    ):
+        shared = shared + 1
+    (
+        _browser_interaction_tail_restyles(rules, before, shared, bits) or
+        _browser_interaction_tail_restyles(rules, after, shared, bits)
+    )
 
 impl BrowserSession:
 
@@ -2739,6 +2799,9 @@ impl BrowserSession:
         var steps = 0
         while steps < BROWSER_PUMP_MAX_STEPS:
             var step_ms = current_time_ms
+            if val Some(draining_state) = self.runtime_state:
+                if draining_state.drain_dom_callable_listener_ops():
+                    self.runtime_state = Some(draining_state)
             val due = self._next_timer_step_ms()
             if due >= 0 and due < current_time_ms:
                 step_ms = due
@@ -2750,6 +2813,8 @@ impl BrowserSession:
                 step_ms = self.monotonic_time_ms
             val is_final_step = step_ms >= current_time_ms
             var step_ran: i64 = 0
+            # Page callbacks of this step read the time of the step.
+            self._publish_document_timeline()
             if self.mse_engine.is_some() and self.monotonic_time_ms > last_media_tick_ms:
                 val media_delta_ms = self.monotonic_time_ms - last_media_tick_ms
                 last_media_tick_ms = self.monotonic_time_ms
@@ -2821,10 +2886,12 @@ impl BrowserSession:
                         Some(self._capture_runtime_tx_snapshot())
                     else:
                         None
+            val prev_anim_phase = _browser_css_anim_track_phase_sum(self.css_anim_event_tracks)
             val fx_ran = self._tick_css_effects_to(self.monotonic_time_ms)
+            val anim_phase_moved = _browser_css_anim_track_phase_sum(self.css_anim_event_tracks) != prev_anim_phase
             step_ran = step_ran + fx_ran
             ran = ran + step_ran
-            if is_final_step or step_ran <= 0:
+            if is_final_step or (step_ran <= 0 and not anim_phase_moved):
                 break
             steps = steps + 1
         if pending_js_flush:
@@ -2936,6 +3003,7 @@ impl BrowserSession:
             val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var ran: i64 = 0
+        self._publish_document_timeline()
         if self.runtime_state.is_some():
             val tx_snap = self._capture_runtime_tx_snapshot()
             var pre_microtasks = false
@@ -2985,20 +3053,96 @@ impl BrowserSession:
                 val due = task.due_at_ms()
                 if not task.is_animation_frame and due >= 0 and (earliest < 0 or due < earliest):
                     earliest = due
-        for tr in self.css_transitions:
-            if not tr.fired_end:
-                val due = tr.end_ms()
-                if due >= 0 and (earliest < 0 or due < earliest):
-                    earliest = due
-        if self._needs_eager_css_animation_tick():
+        for ev in self.pending_css_fx_events:
+            if self._css_fx_event_wanted(ev.event_type):
+                if earliest < 0 or self.monotonic_time_ms < earliest:
+                    earliest = self.monotonic_time_ms
+                break
+        if self.css_transitions.len() > 0:
+            val want_tr_run = self._css_fx_event_wanted("transitionrun")
+            val want_tr_start = self._css_fx_event_wanted("transitionstart")
+            for tr in self.css_transitions:
+                if not tr.fired_run and want_tr_run:
+                    val run_due = if tr.start_time_ms < self.monotonic_time_ms: self.monotonic_time_ms else: tr.start_time_ms
+                    if run_due >= 0 and (earliest < 0 or run_due < earliest):
+                        earliest = run_due
+                if not tr.fired_start and want_tr_start:
+                    val raw_start = tr.start_time_ms + tr.delay_ms
+                    val start_due = if raw_start < self.monotonic_time_ms: self.monotonic_time_ms else: raw_start
+                    if start_due >= 0 and (earliest < 0 or start_due < earliest):
+                        earliest = start_due
+                if not tr.fired_end:
+                    val due = tr.end_ms()
+                    if due >= 0 and (earliest < 0 or due < earliest):
+                        earliest = due
+        if self._script_animation_events_pending() and (earliest < 0 or self.monotonic_time_ms < earliest):
+            earliest = self.monotonic_time_ms
+        val has_keyframes = self._html_has_keyframes()
+        if self.css_animation_instances.len() > 0:
+            val want_anim_start = if has_keyframes: self._css_fx_event_wanted("animationstart") else: false
+            val want_anim_iter = if has_keyframes: self._css_fx_event_wanted("animationiteration") else: false
+            var track_j: i64 = 0
+            var tracks_aligned = true
             for inst in self.css_animation_instances:
-                if not inst.paused and inst.iteration_count >= 0.0 and inst.duration_ms > 0:
-                    val key = _browser_anim_end_key(inst)
-                    if not self.fired_animation_end_keys.contains(key):
-                        val total_ms = inst.delay_ms + (inst.duration_ms.to_f64() * inst.iteration_count).round().to_i64()
-                        val due = self.animation_start_time_ms + inst.start_time_ms + total_ms
-                        if due >= 0 and (earliest < 0 or due < earliest):
-                            earliest = due
+                val due = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
+                if due >= 0 and (inst.script or not self.fired_animation_end_keys.contains_key(_browser_anim_end_key(inst))):
+                    if earliest < 0 or due < earliest:
+                        earliest = due
+                if (has_keyframes and not inst.script and inst.transition.len() == 0 and
+                    inst.name != "" and inst.duration_ms > 0):
+                    val cur_j = track_j
+                    track_j = track_j + 1
+                    var phase: i64 = -1
+                    if (tracks_aligned and cur_j < self.css_anim_event_tracks.len() and
+                        self.css_anim_event_tracks[cur_j].target_key == inst.target_key and
+                        self.css_anim_event_tracks[cur_j].name == inst.name):
+                        phase = self.css_anim_event_tracks[cur_j].phase
+                    else:
+                        tracks_aligned = false
+                        var ti: i64 = self.css_anim_event_tracks.len() - 1
+                        while ti >= 0:
+                            val tr = self.css_anim_event_tracks[ti]
+                            if tr.target_key == inst.target_key and tr.name == inst.name:
+                                phase = tr.phase
+                                break
+                            ti = ti - 1
+                    if not self._is_host_frame_key(inst.target_key) and (want_anim_start or want_anim_iter):
+                        if phase != -2:
+                            val total_ms = browser_css_animation_total_ms(inst)
+                            val start_mono = self.animation_start_time_ms + inst.start_time_ms
+                            if phase == -1:
+                                if inst.paused:
+                                    if want_anim_start and inst.paused_elapsed_ms - inst.delay_ms >= 0:
+                                        if earliest < 0 or self.monotonic_time_ms < earliest:
+                                            earliest = self.monotonic_time_ms
+                                else:
+                                    val can_iterate = total_ms < 0 or total_ms > inst.duration_ms
+                                    if want_anim_start or (want_anim_iter and can_iterate):
+                                        val raw_start = start_mono + inst.delay_ms
+                                        val start_due = if raw_start < self.monotonic_time_ms: self.monotonic_time_ms else: raw_start
+                                        if start_due >= 0 and (earliest < 0 or start_due < earliest):
+                                            earliest = start_due
+                            elif not inst.paused and want_anim_iter:
+                                val next_active = (phase + 1) * inst.duration_ms
+                                if total_ms < 0 or next_active < total_ms:
+                                    val raw_iter = start_mono + inst.delay_ms + next_active
+                                    val iter_due = if raw_iter < self.monotonic_time_ms: self.monotonic_time_ms else: raw_iter
+                                    if iter_due >= 0 and (earliest < 0 or iter_due < earliest):
+                                        earliest = iter_due
+        if has_keyframes and self.css_anim_event_tracks.len() > 0 and self._css_fx_event_wanted("animationcancel"):
+            for tr in self.css_anim_event_tracks:
+                if tr.phase >= 0:
+                    var still_live = false
+                    for inst in self.css_animation_instances:
+                        if (not inst.script and inst.transition.len() == 0 and
+                            inst.name != "" and inst.duration_ms > 0 and
+                            tr.target_key == inst.target_key and tr.name == inst.name):
+                            still_live = true
+                            break
+                    if not still_live:
+                        if earliest < 0 or self.monotonic_time_ms < earliest:
+                            earliest = self.monotonic_time_ms
+                        break
         earliest
 
     fn next_script_timer_due_ms() -> i64:
@@ -3128,7 +3272,9 @@ impl BrowserSession:
         if val Some(init_state) = self.runtime_state:
             var state = init_state
             var runtime = state.runtime
-            val body_text = if skip_text_content:
+            # The kept text is that of the kept HTML: a body that was written out
+            # anew can read differently from the page source it was made from.
+            val body_text = if skip_text_content and spliced_body_html.is_some():
                 match runtime.interpreter.host_body_text_content_value:
                     JsValue.String(cached): cached
                     _: html_to_text(next_body_html)
@@ -4071,7 +4217,10 @@ impl BrowserSession:
                         norm_type == "change" or norm_type == "keydown" or
                         norm_type == "keypress" or norm_type == "keyup"
                     )
-                    if has_listener or has_default_dom_behavior:
+                    val has_inline = _browser_dom_has_inline_event_handler(
+                        self.current_dom, norm_type
+                    )
+                    if has_listener or has_default_dom_behavior or has_inline:
                         val _ = self.publish_dom_snapshot(
                             self.current_dom, false, Some(state_to_check),
                             false, false
@@ -4080,6 +4229,7 @@ impl BrowserSession:
                 BROWSER_DOM_DISPATCH_LISTENER_MAX
             )
             self.last_dispatch_ran_js = false
+            self._publish_document_timeline()
             if self.layout_readback_active and self.layout_readback_dirty:
                 self._ensure_layout_readback_published()
         self.dom_dispatch_depth = self.dom_dispatch_depth + 1
@@ -4278,6 +4428,8 @@ impl BrowserSession:
                     data_transfer_map_id: -1,
                     wheel_delta_x: self.wheel_delta_x,
                     wheel_delta_y: self.wheel_delta_y,
+                    fx_event_name: self.pending_fx_event_name,
+                    fx_event_elapsed_ms: self.pending_fx_event_elapsed_ms,
                     worker_api_ready: state.worker_api_ready,
                     origin_storage_allowed: state.origin_storage_allowed,
                     error: ""
@@ -5102,6 +5254,53 @@ impl BrowserSession:
             self.clear_dom_text_selection()
         Ok(blur_dispatch)
 
+    fn ui_state_owner_route(route: DomNodeRoute) -> DomNodeRoute?:
+        """Nearest element that carries hover, press and focus styling. The set
+        matches INTERACTIVE in src/app/ui.electron/motion_runtime.js."""
+        val index = match self._live_dom_index_for_route(route):
+            Ok(value): value
+            Err(_): return None
+        val path = index.event_path_for_route(route)
+        var i = path.len() - 1
+        while i >= 0:
+            if val Some(node) = be_dom_node_for_route(self.current_dom, index, path[i]):
+                val tag = node.tag_name
+                if (tag == "button" or tag == "input" or tag == "select" or
+                    tag == "textarea" or be_dom_has_attr(node, "data-action") or
+                    be_dom_get_attr(node, "role") == "button" or
+                    be_dom_has_attr(node, "tabindex")):
+                    return Some(path[i])
+                for class_name in be_dom_get_classes(node):
+                    if (class_name == "menu-item" or class_name == "tree-label" or
+                        class_name == "widget-card"):
+                        return Some(path[i])
+            i = i - 1
+        None
+
+    me set_ui_state_attribute(
+        route: DomNodeRoute, attribute: text, active: bool
+    ) -> bool:
+        """Set or remove one data-ui-* state mark; false when nothing changed."""
+        val index = match self._live_dom_index_for_route(route):
+            Ok(value): value
+            Err(_): return false
+        val node = match be_dom_node_for_route(self.current_dom, index, route):
+            Some(value): value
+            None: return false
+        if be_dom_has_attr(node, attribute) == active:
+            return false
+        val before = _bsr_capture_pre_snapshots(self.current_dom, index, [route])
+        val action = if active:
+            "set-attr:" + attribute + "=true"
+        else:
+            "remove-attr:" + attribute
+        val marked = script_host_apply_action_to_route(
+            self.current_dom, index, route, action, false, false
+        )
+        self._publish_nonstructural_candidate(
+            marked, index.event_path_for_route(route), true, before
+        ).is_ok()
+
     me blur_dom_text_input_route(
         route: DomNodeRoute
     ) -> Result<BeDomRouteEventDispatch, text>:
@@ -5135,15 +5334,33 @@ impl BrowserSession:
                 self._sync_runtime_body_from_dom()
         self.clear_dom_text_selection()
 
-    me render(width: i32, height: i32) -> BeRenderResult:
-        var renderer = BrowserRenderer.create(width, height)
-        val html = self._render_html_document_with_transitions()
-        self.prepare_css_animation_instances_with_html(width, html)
-        val animation_time_ms = self.monotonic_time_ms - self.animation_start_time_ms
-        var result = renderer.render_html_to_pixels_at_time_with_animations_with_images(
-            html, animation_time_ms, self.css_animation_instances,
-            self.render_image_resources(html, 1)
+    # The animations and running transitions at this instant, on the
+    # renderer's clock.
+    fn css_render_overlay() -> CssRenderOverlay:
+        val time_ms = self.monotonic_time_ms - self.animation_start_time_ms
+        if self.css_transitions.len() == 0:
+            return CssRenderOverlay(time_ms: time_ms, instances: self.css_animation_instances)
+        # The renderer applies no overlay before its time 0.
+        val overlay_ms: i64 = if time_ms > 0: time_ms else: 0
+        CssRenderOverlay(
+            time_ms: overlay_ms,
+            instances: self.css_animation_instances + layout_transition_overlays(
+                self.css_transitions, self.monotonic_time_ms, overlay_ms)
         )
+
+    me render(width: i32, height: i32) -> BeRenderResult:
+        self._note_viewport_size(width, height)
+        var renderer = BrowserRenderer.create(width, height)
+        val html = self.render_html_document()
+        self.prepare_css_animation_instances_with_html(width, html)
+        val overlay = self.css_render_overlay()
+        # Fetched before arming: it may run page script, which may style too.
+        val images = self.render_image_resources(html, 1)
+        simple_web_interaction_arm(self._interaction_state())
+        var result = renderer.render_html_to_pixels_at_time_with_animations_with_images(
+            html, overlay.time_ms, overlay.instances, images
+        )
+        simple_web_interaction_disarm()
         result.node_count = _browser_session_dom_node_count(self.current_dom)
         result
 
@@ -5202,9 +5419,9 @@ impl BrowserSession:
         # delivered at the next pump point (advance_time / script flush).
         self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
-        val html = self._render_html_document_with_transitions()
+        val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
-        val animation_time_ms = self.monotonic_time_ms - self.animation_start_time_ms
+        val overlay = self.css_render_overlay()
         var active_scroll_id = ""
         var active_scroll_top: i32 = 0
         var si: i64 = 0
@@ -5214,16 +5431,18 @@ impl BrowserSession:
                 active_scroll_top = self.element_scroll_tops[si]
                 break
             si = si + 1
+        val images = self.render_image_resources(html, 1)
+        simple_web_interaction_arm(self._interaction_state())
         var result = if active_scroll_id != "":
             renderer.render_html_to_pixels_at_time_with_animations_with_images_with_element_scroll(
-                html, animation_time_ms, self.css_animation_instances,
-                self.render_image_resources(html, 1), active_scroll_id, active_scroll_top
+                html, overlay.time_ms, overlay.instances,
+                images, active_scroll_id, active_scroll_top
             )
         else:
             renderer.render_html_to_pixels_at_time_with_animations_with_images(
-                html, animation_time_ms, self.css_animation_instances,
-                self.render_image_resources(html, 1)
+                html, overlay.time_ms, overlay.instances, images
             )
+        simple_web_interaction_disarm()
         result.node_count = _browser_session_dom_node_count(self.current_dom)
         result
 
@@ -5243,65 +5462,49 @@ impl BrowserSession:
             return self.image_resources
         self.image_resources + page_canvas_resources_from_snapshot(self.page_canvas_snapshot_text(), k)
 
-    me _render_html_document_with_transitions() -> text:
-        if self.css_transitions.len() == 0:
-            return self.render_html_document()
-        var overrides: Dict<text, text> = {}
-        for tr in self.css_transitions:
-            if not tr.fired_end:
-                val key = "{tr.node_id}"
-                val decl = "{tr.property}:{tr.current_css_text(self.monotonic_time_ms)};"
-                val prev = overrides.get(key) ?? ""
-                overrides[key] = prev + decl
-        if overrides.len() == 0:
-            return self.render_html_document()
-        val title = if self.current_title != "": self.current_title else: self.current_url
-        val bodies = be_dom_find_by_tag(self.current_dom, "body")
-        val body_html = if bodies.len() > 0:
-            var patched_body = _browser_dom_with_transition_styles(bodies[0], overrides)
-            if val Some(eng) = self.mse_engine:
-                if eng.has_active_video_frames():
-                    val (with_vid, _ord) = _browser_dom_with_video_frames(patched_body, eng, 0)
-                    patched_body = with_vid
-            be_dom_serialize_html_for_render(patched_body)
-        else:
-            "<body>" + self.current_body_html + "</body>"
-        val style_html = bind_render_stylesheet_image_urls(
-            self.current_style_html, self.document_url,
-            self.admitted_image_sources
-        )
-        val html_nodes = be_dom_find_by_tag(self.current_dom, "html")
-        var html_open = "<html>"
-        if html_nodes.len() > 0:
-            val hnode = html_nodes[0]
-            var html_attrs = ""
-            val hid = be_dom_get_attr(hnode, "id")
-            if hid != "":
-                html_attrs = html_attrs + " id=\"{escape_html_text(hid)}\""
-            val hcls = be_dom_get_attr(hnode, "class")
-            if hcls != "":
-                html_attrs = html_attrs + " class=\"{escape_html_text(hcls)}\""
-            var hstyle = be_dom_get_attr(hnode, "style")
-            if val Some(h_ov) = overrides.get("{hnode.node_id}"):
-                hstyle = if hstyle != "": hstyle + ";" + h_ov else: h_ov
-            if hstyle != "":
-                html_attrs = html_attrs + " style=\"{escape_html_text(hstyle)}\""
-            if html_attrs != "":
-                html_open = "<html{html_attrs}>"
-        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}</head>{body_html}</html>"
+    me set_host_style(style: BrowserHostStyle) -> Result<bool, text>:
+        """Style and frame every page of this session until the next call.
+        Ok(false) when nothing changed; `BrowserHostStyle.none()` removes it."""
+        if style.css.lower().contains("</style"):
+            return Err("host css closes its style element")
+        for attributes in [style.root_attributes, style.outer_attributes, style.content_attributes]:
+            if attributes.contains("<") or attributes.contains(">"):
+                return Err("host attributes contain markup")
+        if style.equals(self.host_style):
+            return Ok(false)
+        self.host_style = style
+        self.host_style_framed = not style.is_none()
+        self.host_style_has_transition = style.css.contains("transition")
+        self.host_style_has_keyframes = style.css.contains("@keyframes")
+        self._advance_style_revision()
+        self._mark_css_animation_reconcile(false)
+        self.layout_readback_dirty = true
+        Ok(true)
 
     me render_html_document() -> text:
+        self._sync_script_animations()
         val title = if self.current_title != "": self.current_title else: self.current_url
         val bodies = be_dom_find_by_tag(self.current_dom, "body")
-        val body_html = if bodies.len() > 0:
+        val host = self.host_style
+        val frame_open = if self.host_style_framed:
+            "<div {host.outer_attributes}><div {host.content_attributes}>"
+        else:
+            ""
+        val frame_close = if self.host_style_framed: "</div></div>" else: ""
+        val body_html = if bodies.len() == 0:
+            "<body>" + frame_open + self.current_body_html + frame_close + "</body>"
+        else:
             var render_body = bodies[0]
             if val Some(eng) = self.mse_engine:
                 if eng.has_active_video_frames():
                     val (with_vid, _ord) = _browser_dom_with_video_frames(render_body, eng, 0)
                     render_body = with_vid
-            be_dom_serialize_html_for_render(render_body)
-        else:
-            "<body>" + self.current_body_html + "</body>"
+            if self.host_style_framed:
+                be_dom_serialize_html_for_render_within(render_body, frame_open, frame_close)
+            else:
+                be_dom_serialize_html_for_render(render_body)
+        # First in the document, so that a page rule wins at equal specificity.
+        val host_css = if host.css != "": "<style>" + host.css + "</style>" else: ""
         val style_html = bind_render_stylesheet_image_urls(
             self.current_style_html, self.document_url,
             self.admitted_image_sources
@@ -5311,18 +5514,87 @@ impl BrowserSession:
         if html_nodes.len() > 0:
             val hnode = html_nodes[0]
             var html_attrs = ""
-            val hid = be_dom_get_attr(hnode, "id")
-            if hid != "":
-                html_attrs = html_attrs + " id=\"{escape_html_text(hid)}\""
-            val hcls = be_dom_get_attr(hnode, "class")
-            if hcls != "":
-                html_attrs = html_attrs + " class=\"{escape_html_text(hcls)}\""
-            val hstyle = be_dom_get_attr(hnode, "style")
-            if hstyle != "":
-                html_attrs = html_attrs + " style=\"{escape_html_text(hstyle)}\""
+            for aname in hnode.attr_names():
+                if not aname.starts_with("\u0000"):
+                    val aval = be_dom_get_attr(hnode, aname)
+                    html_attrs = html_attrs + " {aname}=\"{escape_html_text(aval)}\""
+            if host.root_attributes != "":
+                html_attrs = html_attrs + " " + host.root_attributes
             if html_attrs != "":
                 html_open = "<html{html_attrs}>"
-        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}</head>{body_html}</html>"
+        elif host.root_attributes != "":
+            html_open = "<html " + host.root_attributes + ">"
+        val waapi_style = if self.waapi_style_css != "": "<style>" + self.waapi_style_css + "</style>" else: ""
+        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{host_css}{style_html}{waapi_style}</head>{body_html}</html>"
+
+    fn _document_timeline_ms() -> i64:
+        val t = self.monotonic_time_ms - self.animation_start_time_ms
+        if t > 0: t else: 0
+
+    fn _script_animation_events_pending() -> bool:
+        if not self.waapi_in_use:
+            return false
+        if val Some(state) = self.runtime_state:
+            return match state.runtime.get_host_property(state.document_id, "__simple_waapi_pending"):
+                JsValue.Boolean(b): b
+                _: false
+        false
+
+    me _sync_script_animations():
+        # element.animate() animations become script instances of the CSS
+        # animation engine, listed after the element's CSS animation. They are
+        # rebuilt when a script changed one or when the DOM (their target path) moved.
+        if not self._waapi_active():
+            return
+        if val Some(state) = self.runtime_state:
+            var runtime = state.runtime
+            val rev = match runtime.get_host_property(state.document_id, "__simple_waapi_rev"):
+                JsValue.Number(n): n.to_i64()
+                _: return
+            if rev == self.waapi_rev and self.dom_revision == self.waapi_dom_revision:
+                return
+            # Also after a DOM change alone: animations follow their element out
+            # of the document and back.
+            val _ = runtime.eval("__simple_waapi_publish();")
+            state.runtime = runtime
+            self.runtime_state = Some(state)
+            self.waapi_style_css = match runtime.get_host_property(state.document_id, "__simple_waapi_css"):
+                JsValue.String(css): css
+                _: ""
+            val records = match runtime.get_host_property(state.document_id, "__simple_waapi_state"):
+                JsValue.String(recs): recs
+                _: ""
+            var next: [BrowserCssAnimationInstance] = []
+            var had_script = false
+            for inst in self.css_animation_instances:
+                if inst.script:
+                    had_script = true
+                else:
+                    next.push(inst)
+            val css_count = next.len()
+            if records != "":
+                val index = self.current_dom_identity_index()
+                for record in records.split("\u001e"):
+                    val fields = record.split("\u001f")
+                    var target_key = ""
+                    if val JsValue.Object(targets_id) = runtime.get_host_property(state.document_id, "__simple_waapi_targets"):
+                        if val JsValue.Object(target_id) = runtime.get_host_property(targets_id, "t" + fields[0]):
+                            val ri = state.dom_route_index_by_object_id.get(target_id.to_text()) ?? -1
+                            if ri >= 0 and ri < state.dom_routes.len():
+                                if val Some(dom_index) = index:
+                                    val page_key = dom_index.layout_target_key_for_route(
+                                        DomNodeRoute(generation: dom_index.generation, node_id: state.dom_routes[ri].node_id)
+                                    ) ?? ""
+                                    target_key = if page_key != "": self._rendered_layout_key(page_key) else: ""
+                    if val Some(inst) = _browser_script_animation(fields, target_key):
+                        next.push(inst)
+            self.css_animation_instances = next
+            self.waapi_rev = rev
+            self.waapi_dom_revision = self.dom_revision
+            if had_script or next.len() > css_count:
+                self.layout_readback_dirty = true
+                # Hosts that repaint by revision see no DOM change here.
+                self._advance_style_revision()
 
     fn render_revisions() -> BrowserRenderRevisions:
         BrowserRenderRevisions(
@@ -5349,7 +5621,8 @@ impl BrowserSession:
             revisions: revisions,
             document_html: document_html,
             resources_changed:
-                revisions.resource_revision != resource_revision
+                revisions.resource_revision != resource_revision,
+            interaction: Some(self._interaction_state())
         )
 
     me close():
@@ -5405,7 +5678,14 @@ impl BrowserSession:
         self.css_transitions = []
         self.last_layout_snapshots = []
         self.last_layout_idx_by_nid = {}
-        self.fired_animation_end_keys = []
+        self.fired_animation_end_keys = {}
+        self.css_anim_event_tracks = []
+        self.pending_css_fx_events = []
+        self.waapi_style_css = ""
+        self.waapi_in_use = false
+        self.waapi_checked_doc_seq = -1
+        self.waapi_rev = -1
+        self.waapi_dom_revision = -1
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -5423,6 +5703,12 @@ impl BrowserSession:
             self.simple_script_executor.dom_vm = old_ss_vm
             self.ss_vm_dom_revision = -1
         self.pending_space_activation_route = nil
+        self.interaction_hovered = None
+        self.interaction_pressed = None
+        self.interaction_focused = None
+        self.interaction_focus_origin = SimpleWebFocusOrigin.Keyboard
+        self.interaction_rules = []
+        self.interaction_rules_css = ""
         self.text_selection_route = nil
         self.text_selection_anchor_byte = 0
         self.text_selection_focus_byte = 0
@@ -5444,6 +5730,145 @@ impl BrowserSession:
         if reset_descendants:
             self.css_animation_reset_descendants = true
 
+    # -- :hover, :active, :focus, :focus-visible, :focus-within ------------
+    #
+    # Once per input event a host names the element under the pointer, the
+    # pressed one and the focused one (none where there is none) and how the
+    # focus was made; simple_web_focus_origin_after() has the rule for that.
+    # This call opens no style-change pair of its own. To start transitions,
+    # a host brackets it, when interaction_state_would_restyle() says so:
+    #   begin_style_state_change() / set_interaction_state() /
+    #   finish_style_state_change()
+
+    # Records the state. True when an element's style may have changed: the
+    # style revision then moves, so the next render restyles the page.
+    # reason: true means a style may have changed and the page needs a repaint
+    # @allow(primitive_api)
+    me set_interaction_state(
+        hovered: DomNodeRoute?, pressed: DomNodeRoute?,
+        focused: DomNodeRoute?, focus_origin: SimpleWebFocusOrigin
+    ) -> bool:
+        val restyles = self.interaction_state_would_restyle(
+            hovered, pressed, focused, focus_origin
+        )
+        self.interaction_hovered = hovered
+        self.interaction_pressed = pressed
+        self.interaction_focused = focused
+        self.interaction_focus_origin = focus_origin
+        if restyles:
+            self.interaction_restyle_count = self.interaction_restyle_count + 1
+            self._advance_style_revision()
+            self.layout_readback_dirty = true
+            if self._html_has_keyframes():
+                self._mark_css_animation_reconcile(false)
+        restyles
+
+    # Would this state change the style of any element? Costs no style pass:
+    # only elements whose state changes are compared with the page's rules
+    # that test a state.
+    # reason: true means at least one element's style may change with this state
+    # @allow(primitive_api)
+    me interaction_state_would_restyle(
+        hovered: DomNodeRoute?, pressed: DomNodeRoute?,
+        focused: DomNodeRoute?, focus_origin: SimpleWebFocusOrigin
+    ) -> bool:
+        val same_hover = _browser_session_same_optional_route(self.interaction_hovered, hovered)
+        val same_press = _browser_session_same_optional_route(self.interaction_pressed, pressed)
+        val same_focus = _browser_session_same_optional_route(self.interaction_focused, focused)
+        val same_ring = same_focus and self.interaction_focus_origin == focus_origin
+        if same_hover and same_press and same_ring:
+            return false
+        self._refresh_interaction_rules()
+        val rules = self.interaction_rules
+        if rules.len() == 0:
+            return false
+        if not same_hover and self._interaction_crosses_frame(self.interaction_hovered, hovered, STATE_HOVER):
+            return true
+        if not same_press and self._interaction_crosses_frame(self.interaction_pressed, pressed, STATE_ACTIVE):
+            return true
+        if not same_focus and self._interaction_crosses_frame(self.interaction_focused, focused, STATE_FOCUS_WITHIN):
+            return true
+        if not same_hover and _browser_interaction_chains_restyle(
+            rules, self._interaction_chain(self.interaction_hovered),
+            self._interaction_chain(hovered), STATE_HOVER
+        ):
+            return true
+        if not same_press and _browser_interaction_chains_restyle(
+            rules, self._interaction_chain(self.interaction_pressed),
+            self._interaction_chain(pressed), STATE_ACTIVE
+        ):
+            return true
+        if same_ring:
+            return false
+        val before = self._interaction_chain(self.interaction_focused)
+        val after = self._interaction_chain(focused)
+        if same_focus:
+            return _browser_interaction_tail_restyles(
+                rules, after, after.len() - 1, STATE_FOCUS_VISIBLE
+            )
+        (
+            _browser_interaction_chains_restyle(rules, before, after, STATE_FOCUS_WITHIN) or
+            _browser_interaction_tail_restyles(rules, before, before.len() - 1, STATE_FOCUS | STATE_FOCUS_VISIBLE) or
+            _browser_interaction_tail_restyles(rules, after, after.len() - 1, STATE_FOCUS | STATE_FOCUS_VISIBLE)
+        )
+
+    # A <style> below <body> stays in the body text, so that is read too.
+    me _refresh_interaction_rules():
+        val css: text = if self.current_body_html.contains("<style"):
+            self.current_style_html + self.current_body_html
+        else:
+            self.current_style_html
+        val all_css = self.host_style.css + css
+        if all_css == self.interaction_rules_css:
+            return
+        self.interaction_rules_css = all_css
+        self.interaction_rules = simple_web_state_rules(all_css)
+
+    # Entering or leaving the page also enters or leaves the host's frame,
+    # whose elements are in no page chain.
+    fn _interaction_crosses_frame(
+        before: DomNodeRoute?, after: DomNodeRoute?, bits: i32
+    ) -> bool:
+        if not self.host_style_framed:
+            return false
+        val was_inside = self._interaction_chain(before).len() > 0
+        val is_inside = self._interaction_chain(after).len() > 0
+        if was_inside == is_inside:
+            return false
+        val rules = self.interaction_rules
+        (
+            _browser_frame_element_restyles(rules, bits, "div", self.host_style.outer_attributes) or
+            _browser_frame_element_restyles(rules, bits, "div", self.host_style.content_attributes) or
+            _browser_frame_element_restyles(rules, bits, "html", self.host_style.root_attributes)
+        )
+
+    # The elements from the document down to `route`; empty when it is gone.
+    fn _interaction_chain(route: DomNodeRoute?) -> [BeDomNode]:
+        if val Some(target) = route:
+            if val Ok(index) = self._live_dom_index_for_route(target):
+                return be_dom_path_for_route(self.current_dom, index, target)
+        []
+
+    fn _interaction_key(route: DomNodeRoute?) -> text:
+        if val Some(target) = route:
+            if val Ok(index) = self._live_dom_index_for_route(target):
+                if val Ok(key) = self.layout_target_key_for_route(target, self.dom_generation):
+                    return key
+                if val Some(node) = be_dom_node_for_route(self.current_dom, index, target):
+                    if node.tag_name == "html":
+                        return "html:"
+        ""
+
+    # The state by today's element positions; elements that have left the
+    # document are dropped.
+    fn _interaction_state() -> SimpleWebInteractionState:
+        SimpleWebInteractionState(
+            hovered_key: self._interaction_key(self.interaction_hovered),
+            pressed_key: self._interaction_key(self.interaction_pressed),
+            focused_key: self._interaction_key(self.interaction_focused),
+            focus_origin: self.interaction_focus_origin
+        )
+
     me prepare_css_animation_instances(width: i32):
         self.prepare_css_animation_instances_with_html(
             width, self.render_html_document()
@@ -5463,6 +5888,11 @@ impl BrowserSession:
             return
         val elapsed = self.monotonic_time_ms - self.animation_start_time_ms
         val current_time_ms = if elapsed > 0: elapsed else: 0
+        var script_instances: [BrowserCssAnimationInstance] = []
+        for inst in self.css_animation_instances:
+            if inst.script:
+                script_instances.push(inst)
+        simple_web_interaction_arm(self._interaction_state())
         self.css_animation_instances = (
             simple_web_layout_reconcile_animation_instances(
                 html, width, current_time_ms,
@@ -5471,7 +5901,8 @@ impl BrowserSession:
                 self.css_animation_instances,
                 height
             )
-        )
+        ) + script_instances
+        simple_web_interaction_disarm()
         self.css_animation_reconcile_pending = false
         self.css_animation_reset_descendants = false
 
@@ -5558,7 +5989,7 @@ impl BrowserSession:
         val next_dom = form_capture_defaults(visible_parse.doc)
         var page_needs_dom = _browser_dom_needs_eager_bind(next_dom)
         var page_needs_worker = false
-        if self.runtime_enabled and next_sandbox_policy.allow_scripts:
+        if self.runtime_enabled and next_sandbox_policy.allow_scripts and (page_needs_dom or _admitted_blocks_have_js(admitted_script_blocks)):
             for blk in admitted_script_blocks:
                 if blk.script_type == "module" or browser_script_type_is_classic_js(blk.script_type):
                     if blk.src != "":
@@ -5681,10 +6112,18 @@ impl BrowserSession:
         self.css_animation_reconcile_epoch_ms = 0
         self.css_animation_reset_descendants = true
         self.css_animation_viewport_width = -1
+        self.css_animation_viewport_height = -1
         self.css_transitions = []
         self.last_layout_snapshots = []
         self.last_layout_idx_by_nid = {}
-        self.fired_animation_end_keys = []
+        self.fired_animation_end_keys = {}
+        self.css_anim_event_tracks = []
+        self.pending_css_fx_events = []
+        self.waapi_style_css = ""
+        self.waapi_in_use = false
+        self.waapi_checked_doc_seq = -1
+        self.waapi_rev = -1
+        self.waapi_dom_revision = -1
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -5970,6 +6409,11 @@ impl BrowserSession:
                 else:
                     raw_href
                 if href.len() > 0:
+                    val was_history_state_op = (
+                        navigation_mode == "pushState" or
+                        navigation_mode == "replaceState"
+                    )
+                    var saved_prior_state = JsValue.Undefined
                     var next_href = old_url
                     var history_entry_state = JsValue.Null
                     var history_departing_state = JsValue.Undefined
@@ -6080,6 +6524,7 @@ impl BrowserSession:
                         val prior_state = state.runtime.get_host_property(
                             state.history_id, "__simple_prior_state"
                         )
+                        saved_prior_state = prior_state
                         state.runtime.set_host_property(
                             state.history_id, "__simple_departing_state",
                             JsValue.Undefined
@@ -6127,6 +6572,29 @@ impl BrowserSession:
                         self._append_warning(
                             "CSP sandbox blocked top navigation"
                         )
+                    if was_history_state_op and navigation_mode == "":
+                        var restore_state = saved_prior_state
+                        if strict_equals(restore_state, JsValue.Undefined):
+                            restore_state = state.runtime.get_host_property(
+                                state.history_id, "__simple_prior_state"
+                            )
+                        state.runtime.set_host_property(
+                            state.history_id, "__simple_departing_state",
+                            JsValue.Undefined
+                        )
+                        state.runtime.set_host_property(
+                            state.history_id, "__simple_prior_state",
+                            JsValue.Undefined
+                        )
+                        if not strict_equals(restore_state, JsValue.Undefined):
+                            state.runtime.set_host_property(
+                                state.history_id, "state", restore_state
+                            )
+                        if not history_loading:
+                            _browser_sync_history_length_to(
+                                state, self.history.len(), self.current_index
+                            )
+                            self._publish_history_length()
                     self.current_url = next_href
                     if (
                         navigation_mode == "pushState" or
@@ -6643,7 +7111,7 @@ impl BrowserSession:
         self.dom_ctx.mutations
 
     fn _html_has_keyframes() -> bool:
-        self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
+        self.host_style_has_keyframes or self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
 
     fn _html_has_transitions() -> bool:
         val has_transition = (
@@ -6672,7 +7140,7 @@ impl BrowserSession:
         self.source_html.contains("onanimationend") or self.current_body_html.contains("onanimationend")
 
     fn _html_has_css_fx() -> bool:
-        self._html_has_transitions() or self._html_has_keyframes() or self.css_animation_instances.len() > 0
+        self.host_style_has_transition or self.source_html.contains("transition") or self.current_style_html.contains("transition") or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
 
     fn _script_uses_layout(script: text) -> bool:
         script.contains("getComputedStyle") or
@@ -6684,47 +7152,46 @@ impl BrowserSession:
             script.contains("clientWidth") or
             script.contains("clientHeight") or
             script.contains("transitionend") or
-            script.contains("animationend")
+            script.contains("animationend") or
+            script.contains("animationstart") or
+            script.contains("animationiteration") or
+            script.contains("animationcancel") or
+            script.contains("transitionrun") or
+            script.contains("transitionstart") or
+            script.contains("transitioncancel") or
+            _script_uses_waapi(script)
 
+    # The target styles, without the values of running transitions.
     me _compute_raw_layout_readback() -> LayoutReadbackResult:
-        val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
-        val vh: i32 = self.viewport_height
-        val html = self.render_html_document()
-        self.prepare_css_animation_instances_with_html(vw, html)
-        val anim_elapsed = self.monotonic_time_ms - self.animation_start_time_ms
-        val anim_time_ms = if anim_elapsed > 0: anim_elapsed else: 0
-        layout_compute_dom_readback(
-            self.current_dom,
-            html,
-            vw,
-            vh,
-            anim_time_ms,
-            self.css_animation_instances,
-            [],
-            self.monotonic_time_ms,
-            self.viewport_scroll_x,
-            self.viewport_scroll_y
-        )
+        self._layout_readback_with([])
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
+        self._layout_readback_with(self.css_transitions)
+
+    me _layout_readback_with(transitions: [CssTransitionState]) -> LayoutReadbackResult:
+        self.layout_pass_count = self.layout_pass_count + 1
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
         val vh: i32 = self.viewport_height
         val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(vw, html)
         val anim_elapsed = self.monotonic_time_ms - self.animation_start_time_ms
         val anim_time_ms = if anim_elapsed > 0: anim_elapsed else: 0
-        layout_compute_dom_readback(
+        simple_web_interaction_arm(self._interaction_state())
+        val readback = layout_compute_dom_readback(
             self.current_dom,
             html,
             vw,
             vh,
             anim_time_ms,
             self.css_animation_instances,
-            self.css_transitions,
+            transitions,
             self.monotonic_time_ms,
             self.viewport_scroll_x,
-            self.viewport_scroll_y
+            self.viewport_scroll_y,
+            if self.host_style_framed: BROWSER_HOST_FRAME_DEPTH else: 0
         )
+        simple_web_interaction_disarm()
+        readback
 
     me _publish_layout_readback_to_runtime(res: LayoutReadbackResult):
         if val Some(state) = self.runtime_state:
@@ -6735,6 +7202,17 @@ impl BrowserSession:
             if not shim_ready:
                 val _ = runtime.eval(BROWSER_LAYOUT_READBACK_JS)
                 runtime.set_host_property(state.document_id, "__simple_layout_shim_ready", JsValue.Boolean(v: true))
+            if self._waapi_active():
+                val waapi_ready = match runtime.get_host_property(state.document_id, "__simple_waapi_shim_ready"):
+                    JsValue.Boolean(b): b
+                    _: false
+                if not waapi_ready:
+                    val _ = runtime.eval(BROWSER_WAAPI_JS)
+                    runtime.set_host_property(state.document_id, "__simple_waapi_shim_ready", JsValue.Boolean(v: true))
+                runtime.set_host_property(
+                    state.document_id, "__simple_timeline_ms",
+                    JsValue.Number(v: self._document_timeline_ms().to_f64())
+                )
             val rules_obj_id = match runtime.get_host_property(state.document_id, "__simple_var_rules"):
                 JsValue.Object(existing_id): existing_id
                 _:
@@ -6850,22 +7328,70 @@ impl BrowserSession:
             state.runtime = runtime
             self.runtime_state = Some(state)
 
+    fn _layout_readback_shim_installed() -> bool:
+        if val Some(state) = self.runtime_state:
+            val layout_ready = match state.runtime.get_host_property(state.document_id, "__simple_layout_shim_ready"):
+                JsValue.Boolean(b): b
+                _: false
+            if not layout_ready:
+                return false
+            if self._waapi_active():
+                return match state.runtime.get_host_property(state.document_id, "__simple_waapi_shim_ready"):
+                    JsValue.Boolean(b): b
+                    _: false
+        true
+
     me _ensure_layout_readback_published():
-        if not self.layout_readback_dirty and self.last_layout_snapshots.len() > 0:
+        if self.last_layout_snapshots.len() > 0:
+            # A pending change must be compared here: publishing it without
+            # detection would clear the flag and lose its transitions.
+            if self.layout_readback_dirty:
+                self._refresh_layout_and_detect_transitions()
+            elif not self._layout_readback_shim_installed():
+                val res = self._compute_current_layout_readback()
+                self._publish_layout_readback_to_runtime(res)
             return
         val res = self._compute_current_layout_readback()
-        if self.last_layout_snapshots.len() == 0:
-            self.last_layout_snapshots = res.snapshots
-            self.last_layout_idx_by_nid = res.snapshot_index_by_node_id
+        self.last_layout_snapshots = res.snapshots
+        self.last_layout_idx_by_nid = res.snapshot_index_by_node_id
         self._publish_layout_readback_to_runtime(res)
         self.layout_readback_dirty = false
 
+    # A host that changes style state itself (hover, press, focus) calls this
+    # once before the first change of an input event, after advancing the
+    # clock, and `finish_style_state_change` once after the last one.
+    me begin_style_state_change():
+        """Settle earlier changes and store the styles transitions start from."""
+        if self._html_has_css_fx():
+            self.layout_readback_active = true
+            self._ensure_layout_readback_published()
+
+    me finish_style_state_change():
+        """Start, keep or reverse the transitions of the changes since `begin`."""
+        if self._html_has_css_fx() and self.layout_readback_dirty:
+            self._refresh_layout_and_detect_transitions()
+
+    fn needs_animation_frames() -> bool:
+        """True while a transition or animation still changes the page. The
+        host draws one more frame after this turns false: the end state."""
+        if self.css_transitions.len() > 0:
+            return true
+        if self.css_animation_reconcile_pending and self._html_has_keyframes():
+            return true
+        for inst in self.css_animation_instances:
+            if not inst.paused and (inst.script or inst.duration_ms > 0):
+                val end_ms = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
+                if end_ms < 0 or self.monotonic_time_ms < end_ms:
+                    return true
+        false
+
     me _ensure_layout_readback_published_for_script(script: text):
+        self._note_waapi_use(script)
         if self.layout_readback_active:
-            if self.layout_readback_dirty:
+            if self.layout_readback_dirty or not self._layout_readback_shim_installed():
                 self._ensure_layout_readback_published()
             return
-        if self._script_uses_layout(script):
+        if self._script_uses_layout(script) or self._waapi_active() or self._html_has_css_fx():
             self.layout_readback_active = true
             self._ensure_layout_readback_published()
 
@@ -6881,6 +7407,7 @@ impl BrowserSession:
                 self.css_transitions,
                 self.monotonic_time_ms
             )
+            self._queue_css_transition_cancels(self.css_transitions, next_trs, self.monotonic_time_ms)
             self.css_transitions = next_trs
             if self.layout_readback_active:
                 if self.css_transitions.len() > 0:
@@ -6909,73 +7436,170 @@ impl BrowserSession:
         None
 
     me _tick_css_effects_to(now_ms: i64) -> i64:
-        var ran: i64 = 0
+        # Events are collected while state is updated, then dispatched after,
+        # so listeners that restyle the page never see half-updated state.
+        self._sync_script_animations()
+        var events: [CssFxEvent] = self.pending_css_fx_events
+        self.pending_css_fx_events = []
         if self.css_transitions.len() > 0:
             self.layout_readback_dirty = true
             var active_trs: [CssTransitionState] = []
-            var finished_nids: [i64] = []
-            var finished_props: [text] = []
-            var finished_elapsed: [text] = []
             for tr in self.css_transitions:
+                val start_due = tr.start_time_ms + tr.delay_ms
+                val raw_run = if tr.delay_ms < 0: 0 - tr.delay_ms else: 0
+                val run_elapsed = if raw_run > tr.duration_ms: tr.duration_ms else: raw_run
+                if not tr.fired_run:
+                    events.push(_browser_css_fx_node_event(tr.node_id, "transitionrun", tr.property, run_elapsed))
+                if not tr.fired_start and now_ms >= start_due:
+                    events.push(_browser_css_fx_node_event(tr.node_id, "transitionstart", tr.property, run_elapsed))
                 if not tr.fired_end and now_ms >= tr.end_ms():
-                    finished_nids.push(tr.node_id)
-                    finished_props.push(tr.property)
-                    finished_elapsed.push("{tr.duration_ms.to_f64() / 1000.0}")
+                    events.push(_browser_css_fx_node_event(tr.node_id, "transitionend", tr.property, tr.duration_ms))
                 elif now_ms < tr.end_ms():
-                    active_trs.push(tr)
+                    active_trs.push(tr.with_progress(tr.target_key, true, tr.fired_start or now_ms >= start_due))
             self.css_transitions = active_trs
-            var fi: i64 = 0
-            while fi < finished_nids.len():
-                val nid = finished_nids[fi]
-                val prop_name = finished_props[fi]
-                val elapsed_str = finished_elapsed[fi]
-                fi = fi + 1
-                if val Some(route) = self._route_for_node_id(nid):
-                    if val Ok(dispatch) = self._dispatch_dom_event_route_with_payload(
-                        route, "transitionend", true, false, prop_name, elapsed_str,
-                        false, None, "", false, true
-                    ):
-                        if dispatch.actions.len() > 0:
-                            ran = ran + 1
-        if self._needs_eager_css_animation_tick():
+        if self._html_has_keyframes():
             if self.css_animation_reconcile_pending:
                 val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
                 self.prepare_css_animation_instances(vw)
-            if self.css_animation_instances.len() > 0:
-                self.layout_readback_dirty = true
-            var finished_anim_nids: [i64] = []
-            var finished_anim_names: [text] = []
-            var finished_anim_elapsed: [text] = []
+            val step = browser_css_animation_event_step(
+                self.css_animation_instances, self.css_anim_event_tracks,
+                self.animation_start_time_ms, now_ms,
+                self.animation_start_time_ms + self.css_animation_reconcile_epoch_ms
+            )
+            self.css_anim_event_tracks = step.tracks
+            for ev in step.events:
+                events.push(ev)
+            var fired: Dict<text, bool> = {}
             for inst in self.css_animation_instances:
-                if not inst.paused and inst.iteration_count >= 0.0 and inst.duration_ms > 0:
+                if inst.script or inst.transition.len() > 0:
+                    continue
+                val end_mono = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
+                if end_mono >= 0 and now_ms >= end_mono:
                     val key = _browser_anim_end_key(inst)
-                    if not self.fired_animation_end_keys.contains(key):
-                        val total_ms = inst.delay_ms + (inst.duration_ms.to_f64() * inst.iteration_count).round().to_i64()
-                        val end_mono = self.animation_start_time_ms + inst.start_time_ms + total_ms
-                        if now_ms >= end_mono:
-                            self.fired_animation_end_keys.push(key)
-                            val nid = layout_find_node_id_for_target_key(self.current_dom, inst.target_key)
-                            if nid >= 0:
-                                finished_anim_nids.push(nid)
-                                val sig_bar = inst.signature.index_of("|")
-                                val anim_name = if sig_bar > 0: inst.signature.substring(0, sig_bar) else: inst.signature
-                                finished_anim_names.push(anim_name)
-                                val dur_sec = (inst.duration_ms.to_f64() * inst.iteration_count) / 1000.0
-                                finished_anim_elapsed.push("{dur_sec}")
-            var ai: i64 = 0
-            while ai < finished_anim_nids.len():
-                val nid = finished_anim_nids[ai]
-                val anim_name = finished_anim_names[ai]
-                val elapsed_str = finished_anim_elapsed[ai]
-                ai = ai + 1
+                    fired[key] = true
+                    if not self.fired_animation_end_keys.contains_key(key):
+                        events.push(CssFxEvent(
+                            target_key: inst.target_key, node_id: -1,
+                            event_type: "animationend", name: inst.name,
+                            elapsed_ms: browser_css_animation_total_ms(inst)
+                        ))
+            # Only live animations are kept, so the set stays bounded.
+            self.fired_animation_end_keys = fired
+        if self.css_animation_instances.len() > 0:
+            self.layout_readback_dirty = true
+        var script_due = self._script_animation_events_pending()
+        for inst in self.css_animation_instances:
+            if inst.script and inst.due_ms >= 0 and now_ms - self.animation_start_time_ms >= inst.due_ms:
+                script_due = true
+        if events.len() > 0:
+            if val Some(draining_state) = self.runtime_state:
+                if draining_state.drain_dom_callable_listener_ops():
+                    self.runtime_state = Some(draining_state)
+        var ran: i64 = 0
+        for ev in events:
+            if not self._css_fx_event_wanted(ev.event_type):
+                continue
+            var nid = ev.node_id
+            if ev.target_key != "" and not self._is_host_frame_key(ev.target_key):
+                nid = layout_find_node_id_for_target_key(
+                    self.current_dom, self._page_layout_key(ev.target_key)
+                )
+            if nid >= 0:
                 if val Some(route) = self._route_for_node_id(nid):
-                    if val Ok(dispatch) = self._dispatch_dom_event_route_with_payload(
-                        route, "animationend", true, false, anim_name, elapsed_str,
-                        false, None, "", false, true
-                    ):
-                        if dispatch.actions.len() > 0:
-                            ran = ran + 1
+                    self.pending_fx_event_name = ev.name
+                    self.pending_fx_event_elapsed_ms = ev.elapsed_ms
+                    val _ = self.dispatch_dom_event_route(route, ev.event_type, true, false)
+                    self.pending_fx_event_name = ""
+                    self.pending_fx_event_elapsed_ms = 0
+                ran = ran + 1
+        self._publish_document_timeline()
+        if script_due:
+            self._run_script_animation_update()
+            ran = ran + 1
         ran
+
+    me _publish_document_timeline():
+        if not self._waapi_active():
+            return
+        if val Some(state) = self.runtime_state:
+            var runtime = state.runtime
+            runtime.set_host_property(
+                state.document_id, "__simple_timeline_ms",
+                JsValue.Number(v: self._document_timeline_ms().to_f64())
+            )
+            state.runtime = runtime
+            self.runtime_state = Some(state)
+
+    me _run_script_animation_update():
+        # Web Animations "update animations and send events": settle ended
+        # animations, run their `finished` reactions, then the queued events.
+        # The calls are constant text; no page data reaches eval.
+        for call in ["__simple_waapi_update();", "__simple_waapi_dispatch();"]:
+            if val Some(state) = self.runtime_state:
+                var runtime = state.runtime
+                val _ = runtime.eval(call)
+                state.runtime = runtime
+                self.runtime_state = Some(state)
+            self._drain_runtime_microtasks_and_async_rounds()
+        # onfinish / finished handlers may have changed the page.
+        if val Err(reason) = self._flush_runtime_side_effects_and_pump_history(false):
+            self._append_warning("animation finish flush failed: {reason}")
+
+    me _waapi_active() -> bool:
+        # Per-frame WAAPI work (timeline publish, keyframes sync) runs only on
+        # documents whose source or eval'd scripts use it; the source scan
+        # runs once per document.
+        if self.waapi_in_use:
+            return true
+        if self.waapi_checked_doc_seq != self.current_document_seq:
+            self.waapi_checked_doc_seq = self.current_document_seq
+            self.waapi_in_use = _script_uses_waapi(self.source_html)
+        self.waapi_in_use
+
+    me _note_waapi_use(script: text):
+        if not self.waapi_in_use and _script_uses_waapi(script):
+            self.waapi_in_use = true
+            # Republish before this script so the WAAPI prelude is loaded.
+            self.layout_readback_dirty = true
+
+    fn _css_fx_event_wanted(event_type: text) -> bool:
+        # The rare start/iteration/cancel types cost a full DOM dispatch each;
+        # skip them unless a live DOM listener or inline on<event> handler is
+        # registered for that type.
+        if event_type == "animationend" or event_type == "transitionend":
+            return true
+        if val Some(state) = self.runtime_state:
+            if state.has_event_type_listener(event_type):
+                return true
+            val norm = normalize_dom_event_type(event_type)
+            val ops = state.runtime.interpreter.pending_host_event_ops
+            val types = state.runtime.interpreter.pending_host_event_types
+            var oi = 0
+            while oi < ops.len() and oi < types.len():
+                if ops[oi] == "add" and types[oi] == norm:
+                    return true
+                oi = oi + 1
+        _browser_dom_has_inline_event_handler(self.current_dom, event_type)
+
+    me _queue_css_transition_cancels(prev: [CssTransitionState], next: [CssTransitionState], now_ms: i64):
+        # A running transition that the restyle replaced or dropped before its
+        # end is cancelled (CSS Transitions 2: transitioncancel).
+        if prev.len() == 0:
+            return
+        var live: Dict<text, bool> = {}
+        for tr in next:
+            live["{tr.node_id}{tr.pseudo}:{tr.property}:{tr.start_time_ms}"] = true
+        for tr in prev:
+            if tr.fired_end or now_ms >= tr.end_ms():
+                continue
+            if live.contains_key("{tr.node_id}{tr.pseudo}:{tr.property}:{tr.start_time_ms}"):
+                continue
+            var active = now_ms - (tr.start_time_ms + tr.delay_ms)
+            if active < 0:
+                active = 0
+            if active > tr.duration_ms:
+                active = tr.duration_ms
+            self.pending_css_fx_events.push(_browser_css_fx_node_event(tr.node_id, "transitioncancel", tr.property, active))
 
     me _push_runtime_history_entry(same_document: bool = false):
         var source_html = self.source_html
@@ -7089,7 +7713,14 @@ impl BrowserSession:
             JsValue.Object(queue_id):
                 match state.runtime.get_host_property(queue_id, "n"):
                     JsValue.Number(n):
-                        return n.to_i64()
+                        if n != n or n <= 0.0:
+                            return 0
+                        if n >= _BROWSER_HISTORY_OP_QUEUE_MAX.to_f64():
+                            return _BROWSER_HISTORY_OP_QUEUE_MAX
+                        val count = n.to_i64()
+                        if count > _BROWSER_HISTORY_OP_QUEUE_MAX:
+                            return _BROWSER_HISTORY_OP_QUEUE_MAX
+                        return count
                     _:
                         pass_dn
             _:
@@ -7109,6 +7740,8 @@ impl BrowserSession:
         match state.runtime.get_host_property(state.history_id, "__simple_ops"):
             JsValue.Object(queue_id):
                 val i = self._queued_history_op_count(state)
+                if i >= _BROWSER_HISTORY_OP_QUEUE_MAX:
+                    return
                 state.runtime.set_host_property(queue_id, "m{i}", JsValue.String(v: mode))
                 state.runtime.set_host_property(queue_id, "u{i}", JsValue.String(v: url))
                 state.runtime.set_host_property(queue_id, "s{i}", entry_state)
@@ -7121,9 +7754,13 @@ impl BrowserSession:
     me _apply_queued_history_ops(state: BrowserRuntimeState) -> bool:
         """Apply the pushState/replaceState calls the history shim queued, in
         call order. Returns whether any call was queued."""
-        val count = self._queued_history_op_count(state)
-        if count <= 0:
+        val raw_count = self._queued_history_op_count(state)
+        if raw_count <= 0:
             return false
+        val count = if raw_count > _BROWSER_HISTORY_OP_QUEUE_MAX:
+            _BROWSER_HISTORY_OP_QUEUE_MAX
+        else:
+            raw_count
         match state.runtime.get_host_property(state.history_id, "__simple_ops"):
             JsValue.Object(queue_id):
                 state.runtime.set_host_property(queue_id, "n", JsValue.Number(v: 0.0))
@@ -7135,6 +7772,9 @@ impl BrowserSession:
                 state.runtime.set_host_property(
                     state.history_id, "__simple_departing_state", JsValue.Undefined
                 )
+                var any_applied = false
+                var any_blocked = false
+                var last_applied_state = JsValue.Undefined
                 var i: i64 = 0
                 while i < count:
                     var mode = ""
@@ -7144,20 +7784,55 @@ impl BrowserSession:
                         _:
                             pass_dn
                     if mode == "pushState" or mode == "replaceState":
-                        self._apply_history_op(
-                            state, mode,
-                            state.runtime.get_host_property(queue_id, "u{i}"),
-                            state.runtime.get_host_property(queue_id, "s{i}"),
-                            departing
+                        state.runtime.set_host_property(
+                            queue_id, "m{i}", JsValue.Undefined
                         )
-                        if mode == "pushState":
-                            departing = JsValue.Undefined
+                        val op_url = state.runtime.get_host_property(queue_id, "u{i}")
+                        val op_state = state.runtime.get_host_property(queue_id, "s{i}")
+                        val op_valid = _browser_validate_history_op_url(
+                            self.document_url, self.current_url,
+                            self.csp_sandbox_policy.allow_top_navigation,
+                            op_url
+                        ).is_ok()
+                        self._apply_history_op(
+                            state, mode, op_url, op_state, departing
+                        )
+                        if op_valid:
+                            any_applied = true
+                            last_applied_state = state.runtime.get_host_property(
+                                state.history_id, "state"
+                            )
+                            if mode == "pushState":
+                                departing = JsValue.Undefined
+                            elif not strict_equals(departing, JsValue.Undefined):
+                                departing = last_applied_state
+                        else:
+                            any_blocked = true
+                            if mode == "replaceState" and not strict_equals(departing, JsValue.Undefined):
+                                departing = if any_applied:
+                                    last_applied_state
+                                else:
+                                    state.runtime.get_host_property(
+                                        state.history_id, "__simple_prior_state"
+                                    )
                     i = i + 1
-                # A blocked later call restores the state these calls left.
-                state.runtime.set_host_property(
-                    state.history_id, "__simple_prior_state",
-                    state.runtime.get_host_property(state.history_id, "state")
-                )
+                if not strict_equals(departing, JsValue.Undefined):
+                    state.runtime.set_host_property(
+                        state.history_id, "__simple_departing_state", departing
+                    )
+                # Only update __simple_prior_state when a queued op actually
+                # committed; otherwise keep the pre-turn state so a blocked
+                # final op does not leak unreverted optimistic history.state.
+                if any_applied:
+                    state.runtime.set_host_property(
+                        state.history_id, "__simple_prior_state",
+                        last_applied_state
+                    )
+                if any_blocked and not (self.active_load.is_some() or self.is_loading):
+                    _browser_sync_history_length_to(
+                        state, self.history.len(), self.current_index
+                    )
+                    self._publish_history_length()
             _:
                 pass_dn
         true
@@ -7169,34 +7844,20 @@ impl BrowserSession:
         """One same-document pushState/replaceState: validate the URL against
         the document (same origin, <= 8192 bytes), move the location, then
         add or rewrite the entry and file its state."""
-        val document_url = self.document_url
-        var candidate = document_url
-        var valid = true
-        var raw = ""
-        var has_url = true
-        match url_val:
-            JsValue.String(s):
-                raw = s
-            JsValue.Null:
-                raw = "null"
-            JsValue.Undefined:
-                has_url = false
-            _:
-                valid = false
-        if valid and has_url:
-            match normalize_script_navigation_reference_url(document_url, raw):
-                Ok(resolved):
-                    candidate = resolved
-                Err(_):
-                    valid = false
-        val origin = url_origin(document_url)
-        if (not valid or origin == "" or url_origin(candidate) != origin or
-            text_to_bytes(candidate).len() > 8192):
-            self._append_warning("invalid history URL blocked")
-            return
-        if candidate != self.current_url and not self.csp_sandbox_policy.allow_top_navigation:
-            self._append_warning("CSP sandbox blocked top navigation")
-            return
+        val candidate = match _browser_validate_history_op_url(
+            self.document_url, self.current_url,
+            self.csp_sandbox_policy.allow_top_navigation,
+            url_val
+        ):
+            Ok(valid_url): valid_url
+            Err(warning_msg):
+                self._append_warning(warning_msg)
+                if not (self.active_load.is_some() or self.is_loading):
+                    _browser_sync_history_length_to(
+                        state, self.history.len(), self.current_index
+                    )
+                    self._publish_history_length()
+                return
         val entry_state = if _js_is_undefined(state_val): JsValue.Null else: state_val
         self.current_url = candidate
         self.document_url = candidate
@@ -7281,7 +7942,8 @@ impl BrowserSession:
         event_type: text, state_value: JsValue, old_url: text, new_url: text
     ):
         """Fire `popstate` / `hashchange` at the window: its listeners, then
-        its `on<type>` handler."""
+        its `on<type>` handler. `event_type` becomes part of a script, so
+        callers pass a literal, never page text."""
         if not self.csp_sandbox_policy.allow_scripts:
             return
         if val Some(state) = self.runtime_state:
@@ -7342,6 +8004,13 @@ impl BrowserSession:
         self.viewport_width = width
         self.viewport_height = height
         self.viewport_media_change_pending = true
+        self.layout_readback_dirty = true
+        if self.css_animation_viewport_width >= 0:
+            self._mark_css_animation_reconcile(false)
+        else:
+            self.css_animation_reconcile_pending = true
+        self.css_animation_viewport_width = -1
+        self.css_animation_viewport_height = -1
 
     me _write_runtime_viewport():
         if val Some(state) = self.runtime_state:
@@ -7365,6 +8034,8 @@ impl BrowserSession:
         if self.viewport_media_change_pending:
             self.viewport_media_change_pending = false
             self._write_runtime_viewport()
+            if self.layout_readback_active and self.layout_readback_dirty:
+                self._ensure_layout_readback_published()
             if self.csp_sandbox_policy.allow_scripts:
                 if val Some(state) = self.runtime_state:
                     var runtime = state.runtime
@@ -7455,8 +8126,136 @@ fn _browser_dom_js_i32_val(v: JsValue, fallback: i32) -> i32:
         JsValue.Number(n): n.round().to_i32()
         _: fallback
 
+# Whether a script can reach element.animate or document.timeline: `.animate` as
+# a whole word, or the name as a string. A page's own `function animate()` does
+# not count; jQuery's `.animate(` does, at the cost of the idle API.
+fn _script_uses_waapi(src: text) -> bool:
+    if src.contains("document.timeline") or src.contains("'animate'") or src.contains("\"animate\""):
+        return true
+    val parts = src.split(".animate")
+    var i = 1
+    while i < parts.len():
+        val next = parts[i].substring(0, 1)
+        if next == "" or not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$-".contains(next):
+            return true
+        i = i + 1
+    false
+
+fn _browser_attr_value(attrs: text, name: text) -> text:
+    if attrs == "":
+        return ""
+    for quote in ["'", "\""]:
+        val prefix = name + "=" + quote
+        val pos = attrs.index_of(prefix)
+        if pos >= 0:
+            val rest = attrs.slice(pos + prefix.byte_len(), attrs.byte_len())
+            val end = rest.index_of(quote)
+            if end >= 0:
+                return rest.slice(0, end)
+    ""
+
+fn _browser_frame_element_restyles(
+    rules: [SimpleWebStateRule], bits: i32, tag: text, attrs: text
+) -> bool:
+    val id = _browser_attr_value(attrs, "id")
+    val cls_raw = _browser_attr_value(attrs, "class")
+    simple_web_state_rules_touch(rules, bits, tag, id, cls_raw)
+
+class CssRenderOverlay:
+    time_ms: i64
+    instances: [BrowserCssAnimationInstance]
+
 fn _browser_anim_end_key(inst: BrowserCssAnimationInstance) -> text:
-    "{inst.target_key}:{inst.start_time_ms}"
+    if inst.list_index > 0:
+        return "{inst.target_key}#{inst.list_index}:{inst.start_time_ms}:{inst.name}"
+    "{inst.target_key}:{inst.start_time_ms}:{inst.name}"
+
+# One record of __simple_waapi_publish(): id, held, start, hold, duration,
+# delay, iterations (-1 infinite), rate, due, direction, fill, easing. The last
+# three are page text that the prelude checked against their CSS values, so none
+# can hold a separator.
+fn _browser_script_animation(fields: [text], target_key: text) -> BrowserCssAnimationInstance?:
+    if fields.len() != 12:
+        return None
+    val duration_ms = fields[4].to_f64().to_i64()
+    val iterations = fields[6].to_f64()
+    Some(BrowserCssAnimationInstance(
+        target_key: target_key, signature: "",
+        start_time_ms: fields[2].to_f64().to_i64(),
+        paused: fields[1] == "1", paused_elapsed_ms: fields[3].to_f64().to_i64(),
+        duration_ms: duration_ms, delay_ms: fields[5].to_f64().to_i64(),
+        timing: parse_timing_function(fields[11]) ?? TimingFunction.Linear,
+        iteration_count: if iterations < 0.0 and duration_ms <= 0: 1.0 else: iterations,
+        name: "__simple_waapi_" + fields[0],
+        script: true, direction: fields[9], fill_mode: fields[10],
+        rate: fields[7].to_f64(), due_ms: fields[8].to_f64().to_i64()
+    ))
+
+fn _browser_css_fx_node_event(node_id: i64, event_type: text, name: text, elapsed_ms: i64) -> CssFxEvent:
+    CssFxEvent(target_key: "", node_id: node_id, event_type: event_type, name: name, elapsed_ms: elapsed_ms)
+
+fn _browser_css_anim_track_phase_sum(tracks: [CssAnimEventTrack]) -> i64:
+    var total: i64 = tracks.len() * 1000
+    for tr in tracks:
+        total = total + tr.phase
+    total
+
+fn _browser_sync_history_length_to(
+    state: BrowserRuntimeState, history_len: i64, current_index: i32
+):
+    state.runtime.set_host_property(
+        state.history_id, "length",
+        JsValue.Number(v: history_len.to_f64())
+    )
+    state.runtime.set_host_property(
+        state.history_id, "__simple_index",
+        JsValue.Number(v: current_index.to_f64())
+    )
+
+fn _browser_validate_history_op_url(
+    document_url: text, current_url: text, allow_top_navigation: bool,
+    url_val: JsValue
+) -> Result<text, text>:
+    var candidate = document_url
+    var valid = true
+    var raw = ""
+    var has_url = true
+    match url_val:
+        JsValue.String(s):
+            raw = s
+        JsValue.Null:
+            raw = "null"
+        JsValue.Undefined:
+            has_url = false
+        _:
+            valid = false
+    if valid and has_url:
+        match normalize_script_navigation_reference_url(document_url, raw):
+            Ok(resolved):
+                candidate = resolved
+            Err(_):
+                valid = false
+    val origin = url_origin(document_url)
+    if (not valid or origin == "" or url_origin(candidate) != origin or
+        text_to_bytes(candidate).len() > 8192):
+        return Err("invalid history URL blocked")
+    if candidate != current_url and not allow_top_navigation:
+        return Err("CSP sandbox blocked top navigation")
+    Ok(candidate)
+
+fn _browser_dom_has_inline_event_handler(root: BeDomNode, event_type: text) -> bool:
+    val norm = normalize_dom_event_type(event_type)
+    if norm == "":
+        return false
+    _browser_dom_has_inline_event_attr(root, "on" + norm)
+
+fn _browser_dom_has_inline_event_attr(node: BeDomNode, attr_name: text) -> bool:
+    if be_dom_get_attr(node, attr_name) != "":
+        return true
+    for child in node.children:
+        if _browser_dom_has_inline_event_attr(child, attr_name):
+            return true
+    false
 
 fn _browser_set_obj_str(mut runtime: JsRuntime, obj_id: i64, key: text, val_text: text):
     runtime.set_host_property(obj_id, key, JsValue.String(v: val_text))

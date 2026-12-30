@@ -7,7 +7,7 @@
 #
 # Usage: simple check-arch [root_dir]
 
-use app.io.mod (cwd, shell)
+use app.io.mod (cwd, process_run)
 use std.io_runtime.{file_read}
 
 # ============================================================================
@@ -280,19 +280,39 @@ pub fn _transform_allows_entity_import(import_path: text, rules: [ArchRule], fil
 # Scan arch rules
 # ============================================================================
 
+fn _arch_has_control_byte(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _arch_safe_find_root(root: text) -> text:
+    if root == "" or _arch_has_control_byte(root):
+        return ""
+    if root.starts_with("-"):
+        return "./" + root
+    root
+
 fn scan_arch_rules(root: text) -> [ArchRule]:
     var rules: [ArchRule] = []
-
-    # Find all __init__.spl files
-    val find_result = shell("find '{root}' -name '__init__.spl' -type f 2>/dev/null | sort")
-    if find_result.exit_code != 0:
+    val safe_root = _arch_safe_find_root(root)
+    if safe_root == "":
         return rules
 
-    val stdout = find_result.stdout
+    # Find all __init__.spl files without invoking a shell
+    val (stdout, _stderr, exit_code) = process_run("find", [safe_root, "-name", "__init__.spl", "-type", "f"])
+    if exit_code != 0:
+        return rules
+
     if stdout.len() == 0:
         return rules
 
-    val files = stdout.split("\n")
+    var files = stdout.split("\n")
+    files.sort()
     for file_path in files:
         val trimmed = _str_trim(file_path)
         if trimmed.len() == 0:
@@ -371,17 +391,20 @@ pub fn _parse_imports_from_content(content: text) -> [text]:
 
 fn scan_imports(root: text) -> [FileImports]:
     var result: [FileImports] = []
-
-    # Find all .spl source files (exclude __init__.spl)
-    val find_result = shell("find '{root}/src' -name '*.spl' -type f ! -name '__init__.spl' 2>/dev/null | sort")
-    if find_result.exit_code != 0:
+    val safe_root = _arch_safe_find_root(root + "/src")
+    if safe_root == "":
         return result
 
-    val stdout = find_result.stdout
+    # Find all .spl source files (exclude __init__.spl) without invoking a shell
+    val (stdout, _stderr, exit_code) = process_run("find", [safe_root, "-name", "*.spl", "-type", "f", "!", "-name", "__init__.spl"])
+    if exit_code != 0:
+        return result
+
     if stdout.len() == 0:
         return result
 
-    val files = stdout.split("\n")
+    var files = stdout.split("\n")
+    files.sort()
     for file_path in files:
         val trimmed = _str_trim(file_path)
         if trimmed.len() == 0:

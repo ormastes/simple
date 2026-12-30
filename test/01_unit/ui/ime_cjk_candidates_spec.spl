@@ -1,0 +1,295 @@
+# @cover src/lib/nogc_sync_mut/ui/ime/japanese_kana_kanji.spl
+# @cover src/lib/nogc_sync_mut/ui/ime/chinese_pinyin.spl
+# @cover src/lib/nogc_sync_mut/ui/ime/candidate_popup.spl
+"""
+# Japanese Kana-Kanji, Chinese Pinyin & Studio Glass Candidate Popup Unit Spec
+
+Verifies:
+- Japanese Romaji -> Hiragana transducer (nihongo, kitte sokuon, kya yoon, kanji nasal n)
+- Hiragana <-> Katakana conversion (to_katakana / to_hiragana)
+- Multi-clause bunsetsu conversion (nihongonobunshouhenkan -> 日本語の文章変換, range (0, 3))
+- Clause navigation (next_clause / prev_clause), clause resizing (resize_clause), candidate cycling
+- 2-stage cancel_escape (converting -> raw Hiragana -> cleared)
+- Chinese Pinyin segmentation & disambiguation (nihao, xi'an vs xian, nh abbreviation, zhongwen)
+- Chinese candidate paging (page_candidates(1)/(-1)), partial & full select_candidate, punctuation, commit_raw_latin
+- Studio Glass candidate popup bounds clamping, bottom-edge flip, hit-testing, and Engine2D render
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts}
+use std.nogc_sync_mut.ui.ime.candidate_popup.{
+    CjkImeClause,
+    CjkImeUpdate,
+    StudioImeCandidatePopupState,
+    studio_ime_popup_bounds,
+    studio_ime_popup_hit_test,
+    studio_draw_ime_candidate_popup
+}
+use std.nogc_sync_mut.ui.ime.japanese_kana_kanji.{
+    JapaneseKanaKanjiIme,
+    hiragana_to_katakana,
+    katakana_to_hiragana
+}
+use std.nogc_sync_mut.ui.ime.chinese_pinyin.{
+    ChinesePinyinIme,
+    chinese_pinyin_segment,
+    chinese_fullwidth_punct
+}
+
+fn _test_ime_fonts() -> StudioMultiScriptFonts:
+    StudioMultiScriptFonts(
+        ui_sans: "",
+        code_mono: "",
+        cjk_hangul: "",
+        arabic: "",
+        devanagari: ""
+    )
+
+describe "Japanese Kana-Kanji IME":
+
+    it "transduces Romaji to Hiragana including sokuon, yoon, and nasal n":
+        var ime = JapaneseKanaKanjiIme.create()
+        val u1 = ime.feed_text("nihongo")
+        expect(u1.preedit).to_equal("にほんご")
+        expect(u1.consumed).to_equal(true)
+        ime.reset()
+
+        val u2 = ime.feed_text("kitte")
+        expect(u2.preedit).to_equal("きって")
+        ime.reset()
+
+        val u3 = ime.feed_text("kya")
+        expect(u3.preedit).to_equal("きゃ")
+        ime.reset()
+
+        val u4 = ime.feed_text("kanji")
+        expect(u4.preedit).to_equal("かんじ")
+        expect(ime.flush()).to_equal("かんじ")
+
+    it "converts Hiragana to Katakana via to_katakana() and back via to_hiragana()":
+        expect(hiragana_to_katakana("てきすと")).to_equal("テキスト")
+        expect(katakana_to_hiragana("テキスト")).to_equal("てきすと")
+
+        var ime = JapaneseKanaKanjiIme.create()
+        ime.feed_text("tekisuto")
+        val uk = ime.to_katakana()
+        expect(uk.preedit).to_equal("テキスト")
+        val uh = ime.to_hiragana()
+        expect(uh.preedit).to_equal("てきすと")
+
+    it "segments multi-clause bunsetsu on convert_space() with exact active highlight range":
+        var ime = JapaneseKanaKanjiIme.create()
+        ime.feed_text("nihongonobunshouhenkan")
+        val u = ime.convert_space()
+        expect(u.preedit).to_equal("日本語の文章変換")
+        expect(u.active_start_cp).to_equal(0)
+        expect(u.active_end_cp).to_equal(3)
+        expect(u.candidates[0]).to_equal("日本語")
+        expect(u.candidates[1]).to_equal("ニホンゴ")
+
+        # Navigate to next clause ("の") and then clause 2 ("文章")
+        val u_c1 = ime.next_clause()
+        expect(u_c1.active_start_cp).to_equal(3)
+        expect(u_c1.active_end_cp).to_equal(4)
+        expect(u_c1.reading).to_equal("の")
+
+        val u_c2 = ime.next_clause()
+        expect(u_c2.active_start_cp).to_equal(4)
+        expect(u_c2.active_end_cp).to_equal(6)
+        expect(u_c2.reading).to_equal("ぶんしょう")
+
+        # Cycle candidate on clause 2: 文章 -> 分掌
+        val u_cyc = ime.move_candidate(1)
+        expect(u_cyc.preedit).to_equal("日本語の分掌変換")
+        expect(u_cyc.selected_candidate).to_equal(1)
+
+        val u_commit = ime.commit_all()
+        expect(u_commit.committed).to_equal("日本語の分掌変換")
+        expect(u_commit.preedit).to_equal("")
+
+    it "resizes active clause and re-segments trailing clauses on resize_clause":
+        var ime = JapaneseKanaKanjiIme.create()
+        ime.feed_text("nihongonobunshou")
+        val u0 = ime.convert_space()
+        expect(u0.preedit).to_equal("日本語の文章")
+        expect(u0.reading).to_equal("にほんご")
+
+        # Shrink clause 0 by 1 kana: にほんご -> にほん (日本) + ご + の + ぶんしょう
+        val u_shorter = ime.resize_clause(-1)
+        expect(u_shorter.reading).to_equal("にほん")
+        expect(u_shorter.active_start_cp).to_equal(0)
+        expect(u_shorter.active_end_cp).to_equal(2)
+        expect(u_shorter.preedit).to_start_with("日本")
+        expect(u_shorter.preedit).to_end_with("の文章")
+
+        # Grow clause 0 back by 1 kana: にほん -> にほんご (日本語)
+        val u_longer = ime.resize_clause(1)
+        expect(u_longer.reading).to_equal("にほんご")
+        expect(u_longer.preedit).to_equal("日本語の文章")
+
+    it "performs 2-stage cancel_escape reverting to raw Hiragana first and clearing second":
+        var ime = JapaneseKanaKanjiIme.create()
+        ime.feed_text("nihongo")
+        val u_conv = ime.convert_space()
+        expect(u_conv.preedit).to_equal("日本語")
+        expect(ime.is_converting()).to_equal(true)
+
+        # Stage 1: revert to raw Hiragana
+        val u_esc1 = ime.cancel_escape()
+        expect(u_esc1.consumed).to_equal(true)
+        expect(u_esc1.preedit).to_equal("にほんご")
+        expect(u_esc1.candidates.len()).to_equal(0)
+        expect(ime.is_converting()).to_equal(false)
+
+        # Stage 2: clear preedit completely
+        val u_esc2 = ime.cancel_escape()
+        expect(u_esc2.consumed).to_equal(true)
+        expect(u_esc2.preedit).to_equal("")
+        expect(ime.is_composing()).to_equal(false)
+
+describe "Chinese Pinyin IME":
+
+    it "segments Pinyin, disambiguates xi'an vs xian, and resolves abbreviations":
+        expect(chinese_pinyin_segment("xi'an").len()).to_equal(2)
+        expect(chinese_pinyin_segment("xian").len()).to_equal(1)
+
+        var ime = ChinesePinyinIme.create(5)
+        val u_nh = ime.feed_text("nihao")
+        expect(u_nh.candidates[0]).to_equal("你好")
+        expect(u_nh.reading).to_equal("ni'hao")
+        ime.reset()
+
+        val u_xa = ime.feed_text("xi'an")
+        expect(u_xa.candidates[0]).to_equal("西安")
+        ime.reset()
+
+        val u_xian = ime.feed_text("xian")
+        expect(u_xian.candidates[0]).to_equal("先")
+        ime.reset()
+
+        val u_abbr = ime.feed_text("nh")
+        expect(u_abbr.candidates[0]).to_equal("你好")
+        ime.reset()
+
+        val u_zw = ime.feed_text("zhongwen")
+        expect(u_zw.candidates[0]).to_equal("中文")
+        expect(u_zw.reading).to_equal("zhong'wen")
+
+    it "pages candidates cleanly and commits partial or full prefixes on select_candidate":
+        var ime = ChinesePinyinIme.create(5)
+        # `ni` has 9 candidates -> 2 pages (5 on page 0, 4 on page 1)
+        val u0 = ime.feed_text("ni")
+        expect(u0.page_index).to_equal(0)
+        expect(u0.page_count).to_equal(2)
+        expect(u0.candidates.len()).to_equal(5)
+        expect(u0.candidates[0]).to_equal("你")
+
+        val u1 = ime.page_candidates(1)
+        expect(u1.page_index).to_equal(1)
+        expect(u1.candidates.len()).to_equal(4)
+        expect(u1.candidates[0]).to_equal("尼")
+
+        val u_back = ime.page_candidates(-1)
+        expect(u_back.page_index).to_equal(0)
+        expect(u_back.candidates[0]).to_equal("你")
+
+        val u_sel = ime.select_candidate(0)
+        expect(u_sel.committed).to_equal("你")
+        expect(u_sel.preedit).to_equal("")
+        expect(ime.is_composing()).to_equal(false)
+
+        # Partial consumption on multi-syllable compound `nihaoshijie`
+        ime.feed_text("nihaoshijie")
+        val u_part = ime.select_candidate(0)
+        expect(u_part.committed).to_equal("你好")
+        expect(u_part.preedit).to_equal("shi'jie")
+        expect(u_part.candidates[0]).to_equal("世界")
+        val u_rest = ime.select_candidate(0)
+        expect(u_rest.committed).to_equal("世界")
+        expect(u_rest.preedit).to_equal("")
+
+    it "maps full-width Chinese punctuation and supports commit_raw_latin()":
+        expect(chinese_fullwidth_punct(",")).to_equal("，")
+        expect(chinese_fullwidth_punct(".")).to_equal("。")
+
+        var ime = ChinesePinyinIme.create(5)
+        val u_p = ime.feed_char(",")
+        expect(u_p.committed).to_equal("，")
+        expect(u_p.consumed).to_equal(true)
+
+        ime.feed_text("pinyin")
+        val u_raw = ime.commit_raw_latin()
+        expect(u_raw.committed).to_equal("pinyin")
+        expect(u_raw.preedit).to_equal("")
+        expect(ime.is_composing()).to_equal(false)
+
+describe "Studio Glass IME Candidate Popup":
+
+    it "clamps X inside viewport and flips Y above anchor near bottom edge":
+        val fonts = _test_ime_fonts()
+        val upd = CjkImeUpdate(
+            committed: "",
+            preedit: "日本語",
+            active_start_cp: 0,
+            active_end_cp: 3,
+            candidates: ["日本語", "ニホンゴ", "にほんご"],
+            selected_candidate: 0,
+            page_index: 0,
+            page_count: 1,
+            reading: "にほんご",
+            consumed: true
+        )
+        # Right-edge X clamping
+        val p_right = StudioImeCandidatePopupState.from_update(upd, 760, 40, 24, 5)
+        val b_right = studio_ime_popup_bounds(p_right, 800, 600, fonts, 14)
+        expect(b_right.2).to_be_greater_than(100)
+        expect(b_right.0 + b_right.2).to_be_less_than(793)
+        expect(b_right.1).to_be_greater_than(40)
+
+        # Bottom-edge Y flip above anchor_y
+        val p_bot = StudioImeCandidatePopupState.from_update(upd, 120, 560, 24, 5)
+        val b_bot = studio_ime_popup_bounds(p_bot, 800, 600, fonts, 14)
+        expect(b_bot.1 + b_bot.3).to_be_less_than(560)
+
+    it "hit-tests candidate rows accurately and renders on Engine2D without error":
+        val fonts = _test_ime_fonts()
+        val upd = CjkImeUpdate(
+            committed: "",
+            preedit: "ni'hao",
+            active_start_cp: 0,
+            active_end_cp: 6,
+            candidates: ["你好", "拟好", "你"],
+            selected_candidate: 1,
+            page_index: 0,
+            page_count: 1,
+            reading: "ni'hao",
+            consumed: true
+        )
+        val popup = StudioImeCandidatePopupState.from_update(upd, 60, 80, 24, 5)
+        val bounds = studio_ime_popup_bounds(popup, 800, 600, fonts, 14)
+        val bx = bounds.0
+        val by = bounds.1
+        val bw = bounds.2
+
+        # Outside popup -> -1
+        expect(studio_ime_popup_hit_test(popup, 5, 5, 800, 600, fonts, 14)).to_equal(-1)
+        # Header region -> -1
+        expect(studio_ime_popup_hit_test(popup, bx + 20, by + 12, 800, 600, fonts, 14)).to_equal(-1)
+        # Row 0, Row 1, Row 2
+        val row0_y = by + 8 + 24 + 6 + 10
+        expect(studio_ime_popup_hit_test(popup, bx + 24, row0_y, 800, 600, fonts, 14)).to_equal(0)
+        expect(studio_ime_popup_hit_test(popup, bx + 24, row0_y + 30, 800, 600, fonts, 14)).to_equal(1)
+        expect(studio_ime_popup_hit_test(popup, bx + 24, row0_y + 60, 800, 600, fonts, 14)).to_equal(2)
+
+        # Smoke-render both liquid dark & aqua light surfaces
+        var eng = Engine2D.create_with_backend(400, 300, "software")
+        studio_draw_ime_candidate_popup(
+            eng, fonts, popup, 400, 300, true, false,
+            0xEE121A2Du32, 0x9938BDF8u32, 0xFF38BDF8u32, 0xFFF1F5F9u32, 0xFF94A3B8u32, 14
+        )
+        studio_draw_ime_candidate_popup(
+            eng, fonts, popup, 400, 300, false, true,
+            0xFFFDFEFEu32, 0x20000000u32, 0xFF007AFFu32, 0xFF1D1D1Fu32, 0xFF4A4A52u32, 14
+        )
+        expect(bw).to_be_greater_than(100)

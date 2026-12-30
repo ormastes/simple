@@ -149,6 +149,24 @@ static void write_atomic_replace_descriptor(void)
     write_u32(descriptor, 16, SECTOR_SIZE);
     write_u32(descriptor, 20, 0U);
     write_u32(descriptor, 20, crc32c_bytes(descriptor, SECTOR_SIZE));
+
+    /* An empty DONE record in bank 1, so that a torn first header in bank 0 has
+     * a valid bank to fall back to. The fixed CRC keeps it identical to
+     * fat32_replace_empty_journal_header in fat32_atomic_replace.spl, whose
+     * spec expects the same value. A driver refuses any other record. */
+    unsigned char *bank1 = g_image +
+        (size_t)(SIMPLEOS_REPLACE_JOURNAL_START +
+                 SIMPLEOS_REPLACE_JOURNAL_SECTORS / 2) * SECTOR_SIZE;
+    memset(bank1, 0, SECTOR_SIZE);
+    write_u32(bank1, 0, 0x4A524153U); /* "SARJ", little endian */
+    write_u32(bank1, 4, 1U);
+    write_u32(bank1, 8, 1U);  /* bank */
+    write_u32(bank1, 12, 3U); /* DONE */
+    write_u32(bank1, 24, SECTOR_SIZE);
+    uint32_t crc = crc32c_bytes(bank1, SECTOR_SIZE);
+    if (crc != 0x14462B6AU)
+        die("empty replace journal does not match the SimpleOS driver");
+    write_u32(bank1, 172, crc);
 }
 
 static size_t cluster_offset(int cluster)
@@ -501,15 +519,17 @@ static struct bytes elf_image(const char *marker, int machine, bool is64)
     write_u16(out.data, 18, (uint16_t)machine);
     write_u32(out.data, 20, 1);
     if (is64) {
-        write_u64(out.data, 24, 0x1000);
+        /* x86-64 programs may not use addresses below 1 GiB. */
+        uint64_t base = machine == 62 ? 0x40000000 : 0x1000;
+        write_u64(out.data, 24, base);
         write_u64(out.data, 32, 64);
         write_u16(out.data, 52, 64);
         write_u16(out.data, 54, 56);
         write_u16(out.data, 56, 1);
         write_u32(out.data, 64, 1);
         write_u32(out.data, 68, 5);
-        write_u64(out.data, 80, 0x1000);
-        write_u64(out.data, 88, 0x1000);
+        write_u64(out.data, 80, base);
+        write_u64(out.data, 88, base);
         write_u64(out.data, 96, out.len);
         write_u64(out.data, 104, out.len);
         write_u64(out.data, 112, 0x1000);

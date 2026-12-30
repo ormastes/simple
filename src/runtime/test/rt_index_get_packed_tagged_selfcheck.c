@@ -97,6 +97,8 @@ int main(void) {
     CHECK(generic && rt_array_push(generic, rt_value_int(56)));
     CHECK(rt_index_get((int64_t)(uintptr_t)generic, rt_value_int(0)) == rt_value_int(56));
     CHECK(rt_array_first((int64_t)(uintptr_t)generic) == rt_value_int(56));
+    SplArray* empty = rt_array_new(1);
+    CHECK(rt_array_first((int64_t)(uintptr_t)empty) == 3); /* nil, not a tagged 0 */
 
     printf("PASS rt_index_get_packed_tagged: %u checks\n", checks);
     return 0;

@@ -1,0 +1,1074 @@
+# spm compiled_bundle_v2 — Compiled library bundle v2 (`simple-libs-bundle/2`).
+#
+# Additive, opt-in, fail-closed store for precompiled library generations:
+# - Strict manifest validation (schema, metadata, relative-only member paths,
+#   lower-hex 64-char SHA-256 digests, unique paths, binary-only `.spl` ban).
+# - Exact 8-field variant matching with no source or ABI mismatch fallback.
+# - Atomic staged generation install + verified generation rollback via
+#   `active_generation.sdn` preserving `previous_generation`.
+# - Source-free import resolution from verified compiled interface/executable
+#   members (`source_files_opened == 0`).
+
+use std.io_runtime.{
+    file_read_result,
+    file_write_exact,
+    file_read_bytes_result,
+    file_write_bytes,
+    file_size_signed,
+    file_rename,
+    file_move_cross_device,
+    file_delete,
+    dir_create_all,
+    dir_remove_all,
+    is_file,
+    is_dir,
+    is_char_device,
+    dir_exists
+}
+use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+
+val COMPILED_LIB_BUNDLE_SCHEMA_V2 = "simple-libs-bundle/2"
+val COMPILED_LIB_ACTIVE_SCHEMA_V2 = "simple-libs-bundle-active/2"
+
+struct CompiledLibVariantKeyV2:
+    target_triple: text
+    object_format: text
+    abi_version: text
+    runtime_family: text
+    gc_mode: text
+    exec_mode: text
+    feature_set: text
+    cpu_baseline: text
+
+struct CompiledLibMemberV2:
+    role: text
+    relative_path: text
+    byte_len: i64
+    sha256: text
+
+struct CompiledLibBundleManifestV2:
+    schema: text
+    package_id: text
+    version: text
+    generation_id: text
+    producer_digest: text
+    variant: CompiledLibVariantKeyV2
+    interface_member: text
+    executable_member: text
+    members: [CompiledLibMemberV2]
+
+struct CompiledLibInstallReceiptV2:
+    schema: text
+    package_id: text
+    version: text
+    generation_id: text
+    previous_generation: text
+    generation_dir: text
+    active_pointer_path: text
+    manifest_path: text
+    producer_digest: text
+    member_count: i64
+    total_bytes: i64
+    manifest_sha256: text
+
+struct CompiledLibImportResultV2:
+    schema: text
+    package_id: text
+    version: text
+    generation_id: text
+    producer_digest: text
+    variant: CompiledLibVariantKeyV2
+    interface_path: text
+    executable_path: text
+    interface_sha256: text
+    executable_sha256: text
+    interface_byte_len: i64
+    executable_byte_len: i64
+    exports: [text]
+    source_files_opened: i64
+
+struct _ActiveGenerationPointerV2:
+    schema: text
+    package_id: text
+    active_generation: text
+    previous_generation: text
+    version: text
+    producer_digest: text
+    manifest_sha256: text
+
+struct _SdnKvV2:
+    key: text
+    value: text
+
+fn _has_control_or_nul_v2(value: text) -> bool:
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 0 or b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _has_non_escapable_control_or_nul_v2(value: text) -> bool:
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 0 or b == 127:
+            return true
+        if b < 32 and b != 9 and b != 10 and b != 13:
+            return true
+        i = i + 1
+    false
+
+fn _validate_nonempty_meta_v2(value: text, field_name: text) -> Result<text, text>:
+    if value == "":
+        return Err("missing required field: {field_name}")
+    if _has_non_escapable_control_or_nul_v2(value):
+        return Err("control or NUL character in field: {field_name}")
+    Ok("ok")
+
+fn _validate_safe_segment_v2(value: text, field_name: text) -> Result<text, text>:
+    if value == "":
+        return Err("missing required path segment: {field_name}")
+    if value == "." or value == "..":
+        return Err("invalid path segment '{value}' in {field_name}")
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 0 or b < 32 or b == 127:
+            return Err("control or NUL character in {field_name}")
+        if b == 47 or b == 92 or b == 58:
+            return Err("forbidden path separator or drive delimiter in {field_name}")
+        i = i + 1
+    Ok("ok")
+
+fn _validate_relative_path_v2(path: text, field_name: text) -> Result<text, text>:
+    if path == "":
+        return Err("empty member path in {field_name}")
+    var i: i64 = 0
+    val n = path.byte_len()
+    while i < n:
+        val b = path.byte_at(i)
+        if b == 0:
+            return Err("NUL byte rejected in {field_name}")
+        if b < 32 or b == 127:
+            return Err("control character rejected in {field_name}")
+        if b == 92:
+            return Err("backslash path rejected in {field_name}: {path}")
+        if b == 58:
+            return Err("drive or colon path rejected in {field_name}: {path}")
+        i = i + 1
+    if path.byte_at(0) == 47:
+        return Err("absolute path rejected in {field_name}: {path}")
+    val segments = path.split("/")
+    var si: i64 = 0
+    while si < segments.len():
+        val seg = segments[si]
+        if seg == "":
+            return Err("empty segment rejected in {field_name}: {path}")
+        if seg == "." or seg == "..":
+            return Err("path traversal segment '{seg}' rejected in {field_name}: {path}")
+        si = si + 1
+    Ok("ok")
+
+fn _validate_dir_root_v2(path: text, field_name: text) -> Result<text, text>:
+    if path == "":
+        return Err("empty directory path: {field_name}")
+    if _has_control_or_nul_v2(path):
+        return Err("control or NUL character in {field_name}")
+    Ok("ok")
+
+fn _validate_variant_key_v2(variant: CompiledLibVariantKeyV2, prefix: text) -> Result<text, text>:
+    match _validate_nonempty_meta_v2(variant.target_triple, "{prefix}.target_triple"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_nonempty_meta_v2(variant.object_format, "{prefix}.object_format"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_nonempty_meta_v2(variant.abi_version, "{prefix}.abi_version"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_nonempty_meta_v2(variant.runtime_family, "{prefix}.runtime_family"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_nonempty_meta_v2(variant.gc_mode, "{prefix}.gc_mode"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_nonempty_meta_v2(variant.exec_mode, "{prefix}.exec_mode"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_nonempty_meta_v2(variant.feature_set, "{prefix}.feature_set"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_nonempty_meta_v2(variant.cpu_baseline, "{prefix}.cpu_baseline"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    Ok("ok")
+
+fn _is_spl_source_path_v2(path: text) -> bool:
+    path.lower().ends_with(".spl")
+
+fn _join_path_v2(base: text, child: text) -> text:
+    if base == "":
+        return child
+    if base.ends_with("/") or base.ends_with("\\"):
+        return "{base}{child}"
+    "{base}/{child}"
+
+fn _parent_dir_v2(path: text) -> text:
+    val fwd = path.rfind("/")
+    val back = path.rfind("\\")
+    val sep = if back > fwd: back else: fwd
+    if sep < 0:
+        return ""
+    if sep == 0:
+        return path.substring(0, 1)
+    if sep == 2 and path.byte_len() >= 3 and path.byte_at(1) == 58:
+        return path.substring(0, 3)
+    path.substring(0, sep)
+
+fn compiled_bundle_validate_v2(manifest: CompiledLibBundleManifestV2, binary_only: bool) -> Result<text, text>:
+    if manifest.schema != COMPILED_LIB_BUNDLE_SCHEMA_V2:
+        return Err("unsupported bundle schema: {manifest.schema}")
+    match _validate_safe_segment_v2(manifest.package_id, "package_id"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_nonempty_meta_v2(manifest.version, "version"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_safe_segment_v2(manifest.generation_id, "generation_id"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    if not sha256_lower_hex_valid(manifest.producer_digest):
+        return Err("invalid producer_digest sha256: {manifest.producer_digest}")
+    match _validate_variant_key_v2(manifest.variant, "variant"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_relative_path_v2(manifest.interface_member, "interface_member"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_relative_path_v2(manifest.executable_member, "executable_member"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    if binary_only and _is_spl_source_path_v2(manifest.interface_member):
+        return Err("binary_only bundle rejects .spl interface_member: {manifest.interface_member}")
+    if binary_only and _is_spl_source_path_v2(manifest.executable_member):
+        return Err("binary_only bundle rejects .spl executable_member: {manifest.executable_member}")
+    if manifest.members.len() == 0:
+        return Err("bundle manifest has no members")
+    var seen_paths: [text] = []
+    var seen_lower: [text] = []
+    var found_interface = false
+    var found_executable = false
+    var i: i64 = 0
+    while i < manifest.members.len():
+        val member = manifest.members[i]
+        match _validate_nonempty_meta_v2(member.role, "members[{i}].role"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        match _validate_relative_path_v2(member.relative_path, "members[{i}].relative_path"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        if binary_only and _is_spl_source_path_v2(member.relative_path):
+            return Err("binary_only bundle rejects .spl source member: {member.relative_path}")
+        if member.byte_len < 0:
+            return Err("negative byte_len for member: {member.relative_path}")
+        if not sha256_lower_hex_valid(member.sha256):
+            return Err("invalid member sha256 for {member.relative_path}: {member.sha256}")
+        val lower_path = member.relative_path.lower()
+        var j: i64 = 0
+        while j < seen_paths.len():
+            if seen_paths[j] == member.relative_path:
+                return Err("duplicate member path: {member.relative_path}")
+            if seen_lower[j] == lower_path:
+                return Err("case-colliding member path: {member.relative_path}")
+            j = j + 1
+        seen_paths.push(member.relative_path)
+        seen_lower.push(lower_path)
+        if member.relative_path == manifest.interface_member:
+            found_interface = true
+        if member.relative_path == manifest.executable_member:
+            found_executable = true
+        i = i + 1
+    if not found_interface:
+        return Err("interface_member not found in members: {manifest.interface_member}")
+    if not found_executable:
+        return Err("executable_member not found in members: {manifest.executable_member}")
+    Ok(COMPILED_LIB_BUNDLE_SCHEMA_V2)
+
+fn compiled_bundle_variant_matches_v2(a: CompiledLibVariantKeyV2, b: CompiledLibVariantKeyV2) -> bool:
+    if a.target_triple != b.target_triple:
+        return false
+    if a.object_format != b.object_format:
+        return false
+    if a.abi_version != b.abi_version:
+        return false
+    if a.runtime_family != b.runtime_family:
+        return false
+    if a.gc_mode != b.gc_mode:
+        return false
+    if a.exec_mode != b.exec_mode:
+        return false
+    if a.feature_set != b.feature_set:
+        return false
+    if a.cpu_baseline != b.cpu_baseline:
+        return false
+    true
+
+fn _format_variant_v2(v: CompiledLibVariantKeyV2) -> text:
+    "{v.target_triple}|{v.object_format}|{v.abi_version}|{v.runtime_family}|{v.gc_mode}|{v.exec_mode}|{v.feature_set}|{v.cpu_baseline}"
+
+fn compiled_bundle_select_variant_v2(variants: [CompiledLibBundleManifestV2], host_variant: CompiledLibVariantKeyV2) -> Result<CompiledLibBundleManifestV2, text>:
+    match _validate_variant_key_v2(host_variant, "host_variant"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    var matched_idx: i64 = -1
+    var i: i64 = 0
+    while i < variants.len():
+        val candidate = variants[i]
+        if compiled_bundle_variant_matches_v2(candidate.variant, host_variant):
+            match compiled_bundle_validate_v2(candidate, true):
+                case Err(e):
+                    return Err("matching variant manifest invalid: {e}")
+                case Ok(_): ()
+            if matched_idx >= 0:
+                return Err("ambiguous duplicate compiled bundle variant for host: {_format_variant_v2(host_variant)}")
+            matched_idx = i
+        i = i + 1
+    if matched_idx < 0:
+        return Err("no compiled bundle variant matches host: {_format_variant_v2(host_variant)}")
+    Ok(variants[matched_idx])
+
+fn _sdn_escape_v2(value: text) -> text:
+    var parts: [text] = []
+    var start: i64 = 0
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i)
+        var esc = ""
+        if b == 92:
+            esc = "\\\\"
+        elif b == 34:
+            esc = "\\\""
+        elif b == 13:
+            esc = "\\r"
+        elif b == 10:
+            esc = "\\n"
+        elif b == 9:
+            esc = "\\t"
+        if esc != "":
+            if i > start:
+                parts.push(value.substring(start, i))
+            parts.push(esc)
+            start = i + 1
+        i = i + 1
+    if start < n:
+        parts.push(value.substring(start, n))
+    parts.join("")
+
+fn _sdn_unescape_quoted_v2(raw: text) -> Result<text, text>:
+    val n = raw.byte_len()
+    if n < 2 or raw.byte_at(0) != 34 or raw.byte_at(n - 1) != 34:
+        return Err("expected double-quoted SDN string")
+    val inner = raw.substring(1, n - 1)
+    var parts: [text] = []
+    var start: i64 = 0
+    var i: i64 = 0
+    val inner_len = inner.byte_len()
+    while i < inner_len:
+        val b = inner.byte_at(i)
+        if b == 0 or b < 32 or b == 127:
+            return Err("unescaped control character in SDN string")
+        if b == 34:
+            return Err("unescaped quote in SDN string")
+        if b == 92:
+            if i + 1 >= inner_len:
+                return Err("trailing backslash in SDN string")
+            if i > start:
+                parts.push(inner.substring(start, i))
+            val next_b = inner.byte_at(i + 1)
+            if next_b == 92:
+                parts.push("\\")
+            elif next_b == 34:
+                parts.push("\"")
+            elif next_b == 114:
+                parts.push("\r")
+            elif next_b == 110:
+                parts.push("\n")
+            elif next_b == 116:
+                parts.push("\t")
+            else:
+                return Err("unsupported escape sequence in SDN string")
+            i = i + 2
+            start = i
+        else:
+            i = i + 1
+    if start < inner_len:
+        parts.push(inner.substring(start, inner_len))
+    Ok(parts.join(""))
+
+fn _parse_nonneg_i64_v2(raw: text, field_name: text) -> Result<i64, text>:
+    val n = raw.byte_len()
+    if n == 0:
+        return Err("empty integer in {field_name}")
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b < 48 or b > 57:
+            return Err("invalid non-negative integer in {field_name}: {raw}")
+        val digit = b - 48
+        if acc > 922337203685477580:
+            return Err("integer overflow in {field_name}: {raw}")
+        if acc == 922337203685477580 and digit > 7:
+            return Err("integer overflow in {field_name}: {raw}")
+        acc = acc * 10 + digit
+        i = i + 1
+    Ok(acc)
+
+fn _sdn_parse_lines_v2(content: text) -> Result<[_SdnKvV2], text>:
+    var out: [_SdnKvV2] = []
+    var seen_keys: [text] = []
+    val lines = content.split("\n")
+    var li: i64 = 0
+    while li < lines.len():
+        val line = lines[li]
+        if line == "":
+            li = li + 1
+            continue
+        if line.starts_with("#"):
+            li = li + 1
+            continue
+        if _has_control_or_nul_v2(line):
+            return Err("control or NUL character on SDN line {li + 1}")
+        val colon = line.find(":")
+        if colon <= 0:
+            return Err("malformed SDN line {li + 1}: missing key colon")
+        val key = line.substring(0, colon)
+        if key.trim() != key or key == "":
+            return Err("malformed SDN key on line {li + 1}")
+        var k: i64 = 0
+        while k < seen_keys.len():
+            if seen_keys[k] == key:
+                return Err("duplicate SDN key: {key}")
+            k = k + 1
+        seen_keys.push(key)
+        var raw_val = line.substring(colon + 1, line.byte_len())
+        if raw_val.starts_with(" "):
+            raw_val = raw_val.substring(1, raw_val.byte_len())
+        out.push(_SdnKvV2(key: key, value: raw_val))
+        li = li + 1
+    Ok(out)
+
+fn _kv_find_v2(entries: [_SdnKvV2], key: text) -> text?:
+    var i: i64 = 0
+    while i < entries.len():
+        if entries[i].key == key:
+            return Some(entries[i].value)
+        i = i + 1
+    None
+
+fn _kv_require_str_v2(entries: [_SdnKvV2], key: text) -> Result<text, text>:
+    val found = _kv_find_v2(entries, key)
+    if found.is_none():
+        return Err("missing SDN key: {key}")
+    val raw = found.unwrap()
+    _sdn_unescape_quoted_v2(raw)
+
+fn _kv_require_i64_v2(entries: [_SdnKvV2], key: text) -> Result<i64, text>:
+    val found = _kv_find_v2(entries, key)
+    if found.is_none():
+        return Err("missing SDN key: {key}")
+    _parse_nonneg_i64_v2(found.unwrap(), key)
+
+fn _active_to_sdn_v2(active: _ActiveGenerationPointerV2) -> text:
+    var lines: [text] = []
+    lines.push("schema: \"{_sdn_escape_v2(active.schema)}\"")
+    lines.push("package_id: \"{_sdn_escape_v2(active.package_id)}\"")
+    lines.push("active_generation: \"{_sdn_escape_v2(active.active_generation)}\"")
+    lines.push("previous_generation: \"{_sdn_escape_v2(active.previous_generation)}\"")
+    lines.push("version: \"{_sdn_escape_v2(active.version)}\"")
+    lines.push("producer_digest: \"{_sdn_escape_v2(active.producer_digest)}\"")
+    lines.push("manifest_sha256: \"{_sdn_escape_v2(active.manifest_sha256)}\"")
+    lines.join("\n") + "\n"
+
+fn _active_from_sdn_v2(content: text) -> Result<_ActiveGenerationPointerV2, text>:
+    val entries = match _sdn_parse_lines_v2(content):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    if entries.len() != 7:
+        return Err("unexpected key count in active_generation.sdn: {entries.len()}")
+    val schema = match _kv_require_str_v2(entries, "schema"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    if schema != COMPILED_LIB_ACTIVE_SCHEMA_V2:
+        return Err("unsupported active_generation.sdn schema: {schema}")
+    val package_id = match _kv_require_str_v2(entries, "package_id"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val active_generation = match _kv_require_str_v2(entries, "active_generation"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val previous_generation = match _kv_require_str_v2(entries, "previous_generation"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val version = match _kv_require_str_v2(entries, "version"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val producer_digest = match _kv_require_str_v2(entries, "producer_digest"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val manifest_sha256 = match _kv_require_str_v2(entries, "manifest_sha256"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    match _validate_safe_segment_v2(package_id, "active.package_id"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_safe_segment_v2(active_generation, "active.active_generation"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    if previous_generation != "":
+        match _validate_safe_segment_v2(previous_generation, "active.previous_generation"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+    match _validate_nonempty_meta_v2(version, "active.version"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    if not sha256_lower_hex_valid(producer_digest):
+        return Err("invalid active producer_digest: {producer_digest}")
+    if not sha256_lower_hex_valid(manifest_sha256):
+        return Err("invalid active manifest_sha256: {manifest_sha256}")
+    Ok(_ActiveGenerationPointerV2(
+        schema: schema,
+        package_id: package_id,
+        active_generation: active_generation,
+        previous_generation: previous_generation,
+        version: version,
+        producer_digest: producer_digest,
+        manifest_sha256: manifest_sha256
+    ))
+
+fn _manifest_to_sdn_v2(manifest: CompiledLibBundleManifestV2) -> text:
+    var lines: [text] = []
+    lines.push("schema: \"{_sdn_escape_v2(manifest.schema)}\"")
+    lines.push("package_id: \"{_sdn_escape_v2(manifest.package_id)}\"")
+    lines.push("version: \"{_sdn_escape_v2(manifest.version)}\"")
+    lines.push("generation_id: \"{_sdn_escape_v2(manifest.generation_id)}\"")
+    lines.push("producer_digest: \"{_sdn_escape_v2(manifest.producer_digest)}\"")
+    lines.push("variant_target_triple: \"{_sdn_escape_v2(manifest.variant.target_triple)}\"")
+    lines.push("variant_object_format: \"{_sdn_escape_v2(manifest.variant.object_format)}\"")
+    lines.push("variant_abi_version: \"{_sdn_escape_v2(manifest.variant.abi_version)}\"")
+    lines.push("variant_runtime_family: \"{_sdn_escape_v2(manifest.variant.runtime_family)}\"")
+    lines.push("variant_gc_mode: \"{_sdn_escape_v2(manifest.variant.gc_mode)}\"")
+    lines.push("variant_exec_mode: \"{_sdn_escape_v2(manifest.variant.exec_mode)}\"")
+    lines.push("variant_feature_set: \"{_sdn_escape_v2(manifest.variant.feature_set)}\"")
+    lines.push("variant_cpu_baseline: \"{_sdn_escape_v2(manifest.variant.cpu_baseline)}\"")
+    lines.push("interface_member: \"{_sdn_escape_v2(manifest.interface_member)}\"")
+    lines.push("executable_member: \"{_sdn_escape_v2(manifest.executable_member)}\"")
+    lines.push("member_count: {manifest.members.len()}")
+    var i: i64 = 0
+    while i < manifest.members.len():
+        val m = manifest.members[i]
+        lines.push("member_{i}_role: \"{_sdn_escape_v2(m.role)}\"")
+        lines.push("member_{i}_relative_path: \"{_sdn_escape_v2(m.relative_path)}\"")
+        lines.push("member_{i}_byte_len: {m.byte_len}")
+        lines.push("member_{i}_sha256: \"{_sdn_escape_v2(m.sha256)}\"")
+        i = i + 1
+    lines.join("\n") + "\n"
+
+fn _manifest_from_sdn_v2(content: text) -> Result<CompiledLibBundleManifestV2, text>:
+    val entries = match _sdn_parse_lines_v2(content):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val schema = match _kv_require_str_v2(entries, "schema"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val package_id = match _kv_require_str_v2(entries, "package_id"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val version = match _kv_require_str_v2(entries, "version"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val generation_id = match _kv_require_str_v2(entries, "generation_id"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val producer_digest = match _kv_require_str_v2(entries, "producer_digest"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val target_triple = match _kv_require_str_v2(entries, "variant_target_triple"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val object_format = match _kv_require_str_v2(entries, "variant_object_format"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val abi_version = match _kv_require_str_v2(entries, "variant_abi_version"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val runtime_family = match _kv_require_str_v2(entries, "variant_runtime_family"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val gc_mode = match _kv_require_str_v2(entries, "variant_gc_mode"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val exec_mode = match _kv_require_str_v2(entries, "variant_exec_mode"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val feature_set = match _kv_require_str_v2(entries, "variant_feature_set"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val cpu_baseline = match _kv_require_str_v2(entries, "variant_cpu_baseline"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val interface_member = match _kv_require_str_v2(entries, "interface_member"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val executable_member = match _kv_require_str_v2(entries, "executable_member"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val member_count = match _kv_require_i64_v2(entries, "member_count"):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val expected_keys = 16 + member_count * 4
+    if entries.len() != expected_keys:
+        return Err("unexpected key count in manifest.sdn: {entries.len()} (expected {expected_keys})")
+    var members: [CompiledLibMemberV2] = []
+    var i: i64 = 0
+    while i < member_count:
+        val role = match _kv_require_str_v2(entries, "member_{i}_role"):
+            case Err(e): return Err(e)
+            case Ok(v): v
+        val rel_path = match _kv_require_str_v2(entries, "member_{i}_relative_path"):
+            case Err(e): return Err(e)
+            case Ok(v): v
+        val byte_len = match _kv_require_i64_v2(entries, "member_{i}_byte_len"):
+            case Err(e): return Err(e)
+            case Ok(v): v
+        val sha = match _kv_require_str_v2(entries, "member_{i}_sha256"):
+            case Err(e): return Err(e)
+            case Ok(v): v
+        members.push(CompiledLibMemberV2(
+            role: role,
+            relative_path: rel_path,
+            byte_len: byte_len,
+            sha256: sha
+        ))
+        i = i + 1
+    Ok(CompiledLibBundleManifestV2(
+        schema: schema,
+        package_id: package_id,
+        version: version,
+        generation_id: generation_id,
+        producer_digest: producer_digest,
+        variant: CompiledLibVariantKeyV2(
+            target_triple: target_triple,
+            object_format: object_format,
+            abi_version: abi_version,
+            runtime_family: runtime_family,
+            gc_mode: gc_mode,
+            exec_mode: exec_mode,
+            feature_set: feature_set,
+            cpu_baseline: cpu_baseline
+        ),
+        interface_member: interface_member,
+        executable_member: executable_member,
+        members: members
+    ))
+
+fn _atomic_write_text_v2(path: text, content: text) -> Result<text, text>:
+    val parent = _parent_dir_v2(path)
+    if parent != "" and not dir_exists(parent):
+        if not dir_create_all(parent):
+            return Err("failed to create parent directory: {parent}")
+    val tmp_path = "{path}.tmp"
+    if not file_write_exact(tmp_path, content):
+        return Err("failed to write temp file: {tmp_path}")
+    val written_size = file_size_signed(tmp_path)
+    if written_size != content.byte_len():
+        file_delete(tmp_path)
+        return Err("temp file size mismatch: {tmp_path}")
+    if not file_rename(tmp_path, path):
+        if not file_move_cross_device(tmp_path, path):
+            file_delete(tmp_path)
+            return Err("atomic rename failed: {tmp_path} -> {path}")
+    Ok("ok")
+
+fn _read_active_pointer_v2(active_path: text, expected_package_id: text) -> Result<_ActiveGenerationPointerV2, text>:
+    if not is_file(active_path) or is_dir(active_path) or is_char_device(active_path):
+        return Err("active generation pointer missing or not a regular file: {active_path}")
+    val content = match file_read_result(active_path):
+        case Err(e): return Err("failed to read active generation pointer: {e}")
+        case Ok(v): v
+    val active = match _active_from_sdn_v2(content):
+        case Err(e): return Err("corrupt active_generation.sdn: {e}")
+        case Ok(v): v
+    if active.package_id != expected_package_id:
+        return Err("active_generation.sdn package_id mismatch: {active.package_id} != {expected_package_id}")
+    Ok(active)
+
+fn _verify_member_file_v2(base_dir: text, member: CompiledLibMemberV2) -> Result<[u8], text>:
+    match _validate_relative_path_v2(member.relative_path, "member.relative_path"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    if member.byte_len < 0:
+        return Err("negative byte_len for member: {member.relative_path}")
+    if not sha256_lower_hex_valid(member.sha256):
+        return Err("invalid sha256 for member: {member.relative_path}")
+    val full_path = _join_path_v2(base_dir, member.relative_path)
+    if not is_file(full_path) or is_dir(full_path) or is_char_device(full_path):
+        return Err("member missing or not a regular file: {member.relative_path}")
+    val disk_size = file_size_signed(full_path)
+    if disk_size < 0:
+        return Err("failed to stat member: {member.relative_path}")
+    if disk_size != member.byte_len:
+        return Err("member byte_len mismatch for {member.relative_path}: got {disk_size}, expected {member.byte_len}")
+    val bytes = match file_read_bytes_result(full_path):
+        case Err(e): return Err("failed to read member {member.relative_path}: {e}")
+        case Ok(v): v
+    if (bytes.len() as i64) != member.byte_len:
+        return Err("member read length mismatch for {member.relative_path}: got {bytes.len()}, expected {member.byte_len}")
+    val actual_sha = sha256_u8_hex(bytes)
+    if actual_sha != member.sha256:
+        return Err("member sha256 mismatch for {member.relative_path}: got {actual_sha}, expected {member.sha256}")
+    Ok(bytes)
+
+fn _total_member_bytes_v2(members: [CompiledLibMemberV2]) -> i64:
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < members.len():
+        total = total + members[i].byte_len
+        i = i + 1
+    total
+
+fn _ascii_byte_text_v2(b: i64) -> text:
+    val table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if b >= 32 and b <= 126:
+        val idx = b - 32
+        return table.substring(idx, idx + 1)
+    ""
+
+fn _extract_exports_from_bytes_v2(iface_bytes: [u8]) -> [text]:
+    var exports: [text] = []
+    var line_chars: [text] = []
+    var i: i64 = 0
+    val n = iface_bytes.len() as i64
+    while i <= n:
+        val at_end = i == n
+        val b = if at_end: 10 else: (iface_bytes[i] as i64)
+        if b == 10 or b == 13:
+            val line = line_chars.join("").trim()
+            line_chars = []
+            if line.starts_with("export "):
+                val sym = line.substring(7, line.byte_len()).trim()
+                if sym != "":
+                    exports.push(sym)
+            elif line.starts_with("symbol:"):
+                val sym = line.substring(7, line.byte_len()).trim()
+                if sym != "":
+                    exports.push(sym)
+        elif b >= 32 and b <= 126:
+            line_chars.push(_ascii_byte_text_v2(b))
+        i = i + 1
+    exports
+
+fn _copy_verified_generation_v2(staging_dir: text, gen_dir: text, manifest: CompiledLibBundleManifestV2, manifest_sdn: text) -> Result<text, text>:
+    if not dir_create_all(gen_dir):
+        return Err("failed to create generation directory: {gen_dir}")
+    var i: i64 = 0
+    while i < manifest.members.len():
+        val member = manifest.members[i]
+        val bytes = match _verify_member_file_v2(staging_dir, member):
+            case Err(e): return Err(e)
+            case Ok(v): v
+        val dst_path = _join_path_v2(gen_dir, member.relative_path)
+        val dst_parent = _parent_dir_v2(dst_path)
+        if dst_parent != "" and not dir_exists(dst_parent):
+            if not dir_create_all(dst_parent):
+                return Err("failed to create member parent directory: {dst_parent}")
+        if not file_write_bytes(dst_path, bytes):
+            return Err("failed to write member to generation dir: {dst_path}")
+        match _verify_member_file_v2(gen_dir, member):
+            case Err(e): return Err("installed member verification failed: {e}")
+            case Ok(_): ()
+        i = i + 1
+    val dst_manifest_path = _join_path_v2(gen_dir, "manifest.sdn")
+    match _atomic_write_text_v2(dst_manifest_path, manifest_sdn):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    Ok("ok")
+
+fn _verify_existing_generation_v2(gen_dir: text, package_id: text, generation_id: text, expected_manifest_sha: text) -> Result<(CompiledLibBundleManifestV2, text), text>:
+    val manifest_path = _join_path_v2(gen_dir, "manifest.sdn")
+    if not is_file(manifest_path) or is_dir(manifest_path) or is_char_device(manifest_path):
+        return Err("generation manifest missing or not a regular file: {manifest_path}")
+    val manifest_text = match file_read_result(manifest_path):
+        case Err(e): return Err("failed to read generation manifest: {e}")
+        case Ok(v): v
+    val actual_manifest_sha = sha256_text(manifest_text)
+    if expected_manifest_sha != "" and actual_manifest_sha != expected_manifest_sha:
+        return Err("generation manifest sha256 mismatch: got {actual_manifest_sha}, expected {expected_manifest_sha}")
+    val manifest = match _manifest_from_sdn_v2(manifest_text):
+        case Err(e): return Err("corrupt generation manifest.sdn: {e}")
+        case Ok(v): v
+    if manifest.package_id != package_id:
+        return Err("generation manifest package_id mismatch: {manifest.package_id} != {package_id}")
+    if manifest.generation_id != generation_id:
+        return Err("generation manifest generation_id mismatch: {manifest.generation_id} != {generation_id}")
+    match compiled_bundle_validate_v2(manifest, true):
+        case Err(e): return Err("stored generation manifest invalid: {e}")
+        case Ok(_): ()
+    var i: i64 = 0
+    while i < manifest.members.len():
+        match _verify_member_file_v2(gen_dir, manifest.members[i]):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        i = i + 1
+    Ok((manifest, actual_manifest_sha))
+
+fn compiled_bundle_install_generation_v2(
+    store_root: text,
+    source_dir: text,
+    manifest: CompiledLibBundleManifestV2,
+    binary_only: bool
+) -> Result<CompiledLibInstallReceiptV2, text>:
+    match _validate_dir_root_v2(store_root, "store_root"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_dir_root_v2(source_dir, "source_dir"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match compiled_bundle_validate_v2(manifest, binary_only):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    val pkg_dir = _join_path_v2(store_root, manifest.package_id)
+    val generations_dir = _join_path_v2(pkg_dir, "generations")
+    val gen_dir = _join_path_v2(generations_dir, manifest.generation_id)
+    val staging_dir = _join_path_v2(generations_dir, ".staging-{manifest.generation_id}")
+    val active_path = _join_path_v2(pkg_dir, "active_generation.sdn")
+    val manifest_path = _join_path_v2(gen_dir, "manifest.sdn")
+    var previous_generation = ""
+    if is_file(active_path):
+        val existing_active = match _read_active_pointer_v2(active_path, manifest.package_id):
+            case Err(e): return Err(e)
+            case Ok(v): v
+        if existing_active.active_generation == manifest.generation_id:
+            previous_generation = existing_active.previous_generation
+        else:
+            previous_generation = existing_active.active_generation
+    if not dir_create_all(generations_dir):
+        return Err("failed to create generations directory: {generations_dir}")
+    if dir_exists(staging_dir):
+        dir_remove_all(staging_dir)
+    if not dir_create_all(staging_dir):
+        return Err("failed to create staging directory: {staging_dir}")
+    var i: i64 = 0
+    while i < manifest.members.len():
+        val member = manifest.members[i]
+        val bytes = match _verify_member_file_v2(source_dir, member):
+            case Err(e):
+                dir_remove_all(staging_dir)
+                return Err(e)
+            case Ok(v): v
+        val staged_path = _join_path_v2(staging_dir, member.relative_path)
+        val staged_parent = _parent_dir_v2(staged_path)
+        if staged_parent != "" and not dir_exists(staged_parent):
+            if not dir_create_all(staged_parent):
+                dir_remove_all(staging_dir)
+                return Err("failed to create staged parent directory: {staged_parent}")
+        if not file_write_bytes(staged_path, bytes):
+            dir_remove_all(staging_dir)
+            return Err("failed to write staged member: {staged_path}")
+        match _verify_member_file_v2(staging_dir, member):
+            case Err(e):
+                dir_remove_all(staging_dir)
+                return Err("staged member verification failed: {e}")
+            case Ok(_): ()
+        i = i + 1
+    val manifest_sdn = _manifest_to_sdn_v2(manifest)
+    val manifest_sha = sha256_text(manifest_sdn)
+    val staged_manifest_path = _join_path_v2(staging_dir, "manifest.sdn")
+    match _atomic_write_text_v2(staged_manifest_path, manifest_sdn):
+        case Err(e):
+            dir_remove_all(staging_dir)
+            return Err(e)
+        case Ok(_): ()
+    if dir_exists(gen_dir):
+        match _verify_existing_generation_v2(gen_dir, manifest.package_id, manifest.generation_id, manifest_sha):
+            case Err(e):
+                dir_remove_all(staging_dir)
+                return Err("existing generation {manifest.generation_id} conflicts or is corrupt: {e}")
+            case Ok(_):
+                dir_remove_all(staging_dir)
+    else:
+        if not file_rename(staging_dir, gen_dir):
+            match _copy_verified_generation_v2(staging_dir, gen_dir, manifest, manifest_sdn):
+                case Err(e):
+                    dir_remove_all(staging_dir)
+                    dir_remove_all(gen_dir)
+                    return Err(e)
+                case Ok(_):
+                    dir_remove_all(staging_dir)
+    val active_pointer = _ActiveGenerationPointerV2(
+        schema: COMPILED_LIB_ACTIVE_SCHEMA_V2,
+        package_id: manifest.package_id,
+        active_generation: manifest.generation_id,
+        previous_generation: previous_generation,
+        version: manifest.version,
+        producer_digest: manifest.producer_digest,
+        manifest_sha256: manifest_sha
+    )
+    match _atomic_write_text_v2(active_path, _active_to_sdn_v2(active_pointer)):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    Ok(CompiledLibInstallReceiptV2(
+        schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+        package_id: manifest.package_id,
+        version: manifest.version,
+        generation_id: manifest.generation_id,
+        previous_generation: previous_generation,
+        generation_dir: gen_dir,
+        active_pointer_path: active_path,
+        manifest_path: manifest_path,
+        producer_digest: manifest.producer_digest,
+        member_count: manifest.members.len() as i64,
+        total_bytes: _total_member_bytes_v2(manifest.members),
+        manifest_sha256: manifest_sha
+    ))
+
+fn compiled_bundle_rollback_generation_v2(store_root: text, package_id: text) -> Result<CompiledLibInstallReceiptV2, text>:
+    match _validate_dir_root_v2(store_root, "store_root"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_safe_segment_v2(package_id, "package_id"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    val pkg_dir = _join_path_v2(store_root, package_id)
+    val active_path = _join_path_v2(pkg_dir, "active_generation.sdn")
+    val current_active = match _read_active_pointer_v2(active_path, package_id):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    if current_active.previous_generation == "":
+        return Err("no previous_generation available for rollback: {package_id}")
+    val prev_gen_id = current_active.previous_generation
+    val prev_gen_dir = _join_path_v2(_join_path_v2(pkg_dir, "generations"), prev_gen_id)
+    val prev_manifest_path = _join_path_v2(prev_gen_dir, "manifest.sdn")
+    val (prev_manifest, prev_manifest_sha) = match _verify_existing_generation_v2(prev_gen_dir, package_id, prev_gen_id, ""):
+        case Err(e): return Err("rollback target generation verification failed: {e}")
+        case Ok(v): v
+    val rolled_pointer = _ActiveGenerationPointerV2(
+        schema: COMPILED_LIB_ACTIVE_SCHEMA_V2,
+        package_id: package_id,
+        active_generation: prev_manifest.generation_id,
+        previous_generation: current_active.active_generation,
+        version: prev_manifest.version,
+        producer_digest: prev_manifest.producer_digest,
+        manifest_sha256: prev_manifest_sha
+    )
+    match _atomic_write_text_v2(active_path, _active_to_sdn_v2(rolled_pointer)):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    Ok(CompiledLibInstallReceiptV2(
+        schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+        package_id: prev_manifest.package_id,
+        version: prev_manifest.version,
+        generation_id: prev_manifest.generation_id,
+        previous_generation: current_active.active_generation,
+        generation_dir: prev_gen_dir,
+        active_pointer_path: active_path,
+        manifest_path: prev_manifest_path,
+        producer_digest: prev_manifest.producer_digest,
+        member_count: prev_manifest.members.len() as i64,
+        total_bytes: _total_member_bytes_v2(prev_manifest.members),
+        manifest_sha256: prev_manifest_sha
+    ))
+
+fn compiled_bundle_resolve_import_source_free_v2(
+    store_root: text,
+    package_id: text,
+    host_variant: CompiledLibVariantKeyV2
+) -> Result<CompiledLibImportResultV2, text>:
+    match _validate_dir_root_v2(store_root, "store_root"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    match _validate_safe_segment_v2(package_id, "package_id"):
+        case Err(e): return Err(e)
+        case Ok(_): ()
+    val pkg_dir = _join_path_v2(store_root, package_id)
+    val active_path = _join_path_v2(pkg_dir, "active_generation.sdn")
+    val active = match _read_active_pointer_v2(active_path, package_id):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    val gen_dir = _join_path_v2(_join_path_v2(pkg_dir, "generations"), active.active_generation)
+    val manifest_path = _join_path_v2(gen_dir, "manifest.sdn")
+    if not is_file(manifest_path) or is_dir(manifest_path) or is_char_device(manifest_path):
+        return Err("active generation manifest missing: {manifest_path}")
+    val manifest_text = match file_read_result(manifest_path):
+        case Err(e): return Err("failed to read active generation manifest: {e}")
+        case Ok(v): v
+    val actual_manifest_sha = sha256_text(manifest_text)
+    if actual_manifest_sha != active.manifest_sha256:
+        return Err("active generation manifest tampered: got {actual_manifest_sha}, expected {active.manifest_sha256}")
+    val manifest = match _manifest_from_sdn_v2(manifest_text):
+        case Err(e): return Err("corrupt active generation manifest.sdn: {e}")
+        case Ok(v): v
+    if manifest.package_id != package_id:
+        return Err("active manifest package_id mismatch: {manifest.package_id} != {package_id}")
+    if manifest.generation_id != active.active_generation:
+        return Err("active manifest generation_id mismatch: {manifest.generation_id} != {active.active_generation}")
+    if manifest.version != active.version:
+        return Err("active manifest version mismatch: {manifest.version} != {active.version}")
+    if manifest.producer_digest != active.producer_digest:
+        return Err("active manifest producer_digest mismatch: {manifest.producer_digest} != {active.producer_digest}")
+    val selected = match compiled_bundle_select_variant_v2([manifest], host_variant):
+        case Err(e): return Err(e)
+        case Ok(v): v
+    var interface_bytes: [u8] = []
+    var interface_sha = ""
+    var interface_len: i64 = 0
+    var executable_sha = ""
+    var executable_len: i64 = 0
+    var i: i64 = 0
+    while i < selected.members.len():
+        val member = selected.members[i]
+        val bytes = match _verify_member_file_v2(gen_dir, member):
+            case Err(e): return Err(e)
+            case Ok(v): v
+        if member.relative_path == selected.interface_member:
+            interface_bytes = bytes
+            interface_sha = member.sha256
+            interface_len = member.byte_len
+        if member.relative_path == selected.executable_member:
+            executable_sha = member.sha256
+            executable_len = member.byte_len
+        i = i + 1
+    val exports = _extract_exports_from_bytes_v2(interface_bytes)
+    Ok(CompiledLibImportResultV2(
+        schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+        package_id: selected.package_id,
+        version: selected.version,
+        generation_id: selected.generation_id,
+        producer_digest: selected.producer_digest,
+        variant: selected.variant,
+        interface_path: _join_path_v2(gen_dir, selected.interface_member),
+        executable_path: _join_path_v2(gen_dir, selected.executable_member),
+        interface_sha256: interface_sha,
+        executable_sha256: executable_sha,
+        interface_byte_len: interface_len,
+        executable_byte_len: executable_len,
+        exports: exports,
+        source_files_opened: 0
+    ))
+
+export COMPILED_LIB_BUNDLE_SCHEMA_V2, COMPILED_LIB_ACTIVE_SCHEMA_V2
+export CompiledLibVariantKeyV2, CompiledLibMemberV2, CompiledLibBundleManifestV2
+export CompiledLibInstallReceiptV2, CompiledLibImportResultV2
+export compiled_bundle_validate_v2
+export compiled_bundle_variant_matches_v2
+export compiled_bundle_select_variant_v2
+export compiled_bundle_install_generation_v2
+export compiled_bundle_rollback_generation_v2
+export compiled_bundle_resolve_import_source_free_v2

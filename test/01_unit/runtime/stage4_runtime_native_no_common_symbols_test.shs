@@ -1,0 +1,29 @@
+#!/bin/sh
+# Regression test: runtime_native.c must not emit COMMON symbols. A tentative
+# (uninitialised) global is type 'C' on Mach-O, where llvm-objcopy
+# --localize-symbols cannot localize it, so the Stage-4 projection failed with
+# "retained unexpected global definitions: _rt_seed_closure_st_recent_v1".
+# -fcommon makes ELF hosts show the same defect.
+set -eu
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+CC_BIN=${CC:-clang}
+NM_BIN=${NM:-nm}
+command -v "$CC_BIN" >/dev/null 2>&1 || { echo "FAIL — compiler '$CC_BIN' not found" >&2; exit 1; }
+command -v "$NM_BIN" >/dev/null 2>&1 || { echo "FAIL — nm tool '$NM_BIN' not found" >&2; exit 1; }
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/stage4-no-common.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+"$CC_BIN" -std=gnu11 -fcommon -DSIMPLE_STAGE4_RUNTIME_NO_CTORS=1 -DSIMPLE_CORE_C_STANDALONE=1 \
+    -I"$REPO_ROOT/src/runtime" -I"$REPO_ROOT/src/runtime/platform" \
+    -c "$REPO_ROOT/src/runtime/runtime_native.c" -o "$WORK/rn.o"
+"$NM_BIN" -g -p "$WORK/rn.o" > "$WORK/nm"
+# Non-vacuous: the object really defines the symbol that broke Stage 4.
+grep -Eq '[[:space:]][BDS][[:space:]]+_?rt_seed_closure_st_recent_v1$' "$WORK/nm" || {
+    echo "FAIL — rt_seed_closure_st_recent_v1 is not a normal data definition:" >&2
+    grep 'rt_seed_closure_st_recent_v1' "$WORK/nm" >&2 || true
+    exit 1
+}
+if grep -E '[[:space:]]C[[:space:]]' "$WORK/nm" >&2; then
+    echo "FAIL — runtime_native.o emits COMMON symbols (listed above)" >&2
+    exit 1
+fi
+echo "PASS — runtime_native.c emits no COMMON symbols"

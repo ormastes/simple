@@ -27,7 +27,7 @@ use std.editor.services.debug_session_dap_protocol.{editor_debug_dap_response_co
 use std.editor.services.lsp_client.{LspNotification, lsp_response_from_json}
 use std.editor.services.md_lsp_config.{md_lsp_ensure_open, md_lsp_is_markdown_file, md_lsp_request}
 use std.editor.services.simple_lsp_config.{simple_lsp_ensure_open, simple_lsp_is_simple_file, simple_lsp_request}
-use std.editor.common.types.{editor_mode_normal}
+use std.editor.common.types.{editor_mode_normal, editor_mode_command}
 use std.editor.common.keybindings.*
 use std.editor.extensions.host.*
 use std.editor.extensions.builtin.md_edit_assist.*
@@ -269,6 +269,9 @@ impl EditorController:
         val key_text = key
         if me.session.mode == editor_mode_insert():
             return me._dispatch_insert_key(key_text)
+        # Command text may contain normal-mode prefixes such as g and z.
+        if me.session.mode == editor_mode_command():
+            return ctrl_handle_key(me, key_text, rects)
         if key_text.len() == 10 and key_text.starts_with("Ctrl+Space"):
             return me._request_completion_action()
         if key_text.len() == 1 and key_text.char_at(0) == "K":
@@ -632,25 +635,7 @@ impl EditorController:
         EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
 
     me _execute_daily_note_create(payload: text) -> EditorAction:
-        val date = _editor_payload_part(payload, 0)
-        if date == "":
-            me.status_msg = "missing daily note date"
-            return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
-        val folder = if _editor_payload_part(payload, 1) == "" then "Daily" else: _editor_payload_part(payload, 1)
-        val template_body = if _editor_payload_part(payload, 2) == "" then "# {{title}}\n\n" else: _editor_payload_part(payload, 2)
-        val title_format = if _editor_payload_part(payload, 3) == "" then "{{date}}" else: _editor_payload_part(payload, 3)
-        val config = md_wiki_daily_note_config_with_title(folder, title_format, _editor_payload_part(payload, 4), template_body)
-        val path = md_wiki_daily_note_path(config, date)
-        val content = md_wiki_daily_note_content(config, date)
-        if not file_atomic_write_existing_parent(path, content):
-            me.status_msg = "failed to create daily note"
-            return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
-        var session_daily = me.session
-        val target_doc_id = session_daily.open_file(path)
-        me._replace_session(session_daily)
-        ctrl_focus_lsp_target_doc(me, target_doc_id)
-        me.status_msg = "created daily note: " + path
-        EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
+        ctrl_wiki_daily_note_create(me, payload)
 
     me _execute_daily_note_picker(payload: text) -> EditorAction:
         val date = _editor_payload_part(payload, 0)
@@ -786,38 +771,10 @@ impl EditorController:
         me.status_msg = "no quick fixes"
         EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
 
-    # Toggle bold on the active markdown document. Routed through the extension
-    # kernel: host.dispatch_command("markdown.toggle_bold", payload) runs the
-    # typed handler registered by the markdown-language builtin.
     me _markdown_toggle_bold() -> EditorAction:
-        if me.session.active_index < 0 or me.session.active_index >= me.session.buffers.len():
-            me.status_msg = "no file open"
-            return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
-        val doc = me.session.documents[me.session.active_index]
-        if doc.language_id != "markdown":
-            me.status_msg = "markdown.toggle_bold: not a markdown document"
-            return EditorAction(redraw: false, quit: false, status_msg: me.status_msg)
-        val buffer = me.session.buffers[me.session.active_index]
-        val row = buffer.cursor_row
-        val line = buffer.line_at(row)
-        var sel_start = -1
-        var sel_end = -1
-        if buffer.selection_range.active:
-            if buffer.selection_range.start_row == row and buffer.selection_range.end_row == row:
-                sel_start = buffer.selection_range.start_col
-                sel_end = buffer.selection_range.end_col
-        val payload = buffer.cursor_col.to_text() + "|" + sel_start.to_text() + "|" +
-            sel_end.to_text() + "|" + line
-        val dispatch = me.extension_host.dispatch_command("markdown.toggle_bold", payload)
-        if val Ok(new_line) = dispatch:
-            if new_line != line:
-                _editor_markdown_replace_line(buffer, row, new_line)
-                me.session.update_active_buffer(buffer)
-            me.status_msg = "markdown: toggle bold"
-            return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
-        if val Err(reason) = dispatch:
-            me.status_msg = "markdown.toggle_bold failed: " + reason
-        EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
+        val action = editor_markdown_toggle_bold(me.session, me.extension_host)
+        me.status_msg = action.status_msg
+        action
 
     me _show_diagnostics_panel() -> EditorAction:
         me.diagnostics_view_mode = "all"
@@ -1839,7 +1796,7 @@ impl EditorController:
         for edge in edges:
             if path == "" or edge.source_path == path or edge.target != title:
                 ordered_edges.push(edge)
-        me.wiki_panel = wiki_panel_from_graph_edges_with_index(ordered_edges, index)
+        me.wiki_panel = wiki_panel_from_graph_edges_with_index(ordered_edges, index, path)
         me._show_right_dock("wiki-panel")
         me.status_msg = "wiki graph panel"
         EditorAction(redraw: true, quit: false, status_msg: me.status_msg)

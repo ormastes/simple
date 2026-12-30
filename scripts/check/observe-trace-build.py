@@ -8,6 +8,7 @@ contents, mmap/read activity, shell sourcing, or a performance verdict.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import signal
@@ -175,8 +176,15 @@ def capture_summary(output, command_status, command=None):
     return sum(row[1] for row in traces.values()), sum(row[2] for row in traces.values())
 
 
-def verify_source(expected):
-    run = lambda *args: subprocess.run(["git", *args], check=True, capture_output=True, text=True)
+def verify_source(expected, checkout):
+    # Only the provenance probes use the measured checkout's Git context.
+    # The command under observation keeps its caller-supplied environment.
+    git_env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+
+    def run(*args):
+        return subprocess.run(["git", "--no-replace-objects", *args], cwd=checkout, env=git_env,
+                              check=True, capture_output=True, text=True)
+
     require(run("rev-parse", "HEAD").stdout.strip() == expected, "Git HEAD differs from requested source")
     require(not run("status", "--porcelain", "--untracked-files=no").stdout,
             "tracked source checkout is dirty")
@@ -215,7 +223,8 @@ def main():
     args = parser.parse_args()
     require(bool(re.fullmatch(r"[0-9a-f]{40}", args.source)), "expected full Git commit SHA")
     require(args.command[:1] == ["--"] and len(args.command) > 1, "expected -- <command...>")
-    verify_source(args.source)
+    checkout = Path.cwd()
+    verify_source(args.source, checkout)
     strace = args.strace.resolve(strict=True)
     output = args.output.resolve()
     output.mkdir()
@@ -223,9 +232,9 @@ def main():
         run = subprocess.run([
             strace, "-ff", "-yy", "-s", "65535", "-e", f"trace={CALLS}",
             "-o", output / "task", "--", *args.command[1:],
-        ], stdout=log, stderr=subprocess.STDOUT)
+        ], cwd=checkout, stdout=log, stderr=subprocess.STDOUT)
     try:
-        verify_source(args.source)
+        verify_source(args.source, checkout)
         execs, opens = capture_summary(output, run.returncode, args.command[1])
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         write_receipt(output, args, strace, run.returncode, [

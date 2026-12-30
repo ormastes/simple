@@ -1,0 +1,80 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-ASPECT-TLDR-AW1
+# @cover src/compiler/80.driver/cache/tldr_summary_v1.spl
+"""
+Focused unit spec verifying that multiline generic/bracketed `fn` return types
+(e.g. `portable_body_graph.spl:71` `-> Result<(i64, i64, i64),\n PortableBodyErrorV1>:`)
+are accumulated intact in TLDR summaries instead of truncating into
+`stub-parse-error`, while `<` inside parameter default expressions does not
+over-consume, `# >` comments do not close `<` early, and unclosed return types
+at EOF stay fail-closed (`unclosed-header`).
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_stub_source_with_reason_v1}
+
+describe "TLDR multiline generic return type accumulation":
+    it "accumulates multiline Result<...> and array return types with comment safety":
+        val graph_src = "fn _charge_edge_key_v1(edge: PortableBodyDependencyEdgeV1,\n                       ledger: PortableBodyLedgerV1) -> Result<(i64, i64, i64),\n                           PortableBodyErrorV1>:\n    Err(PortableBodyErrorV1.UnsupportedSemantics)\n"
+        val g_rows = tldr_summary_entries_v1("probe.graph_ret", graph_src)
+        val (g_stub, g_reason) = module_tldr_stub_source_with_reason_v1(g_rows)
+        expect(g_reason).to_equal("")
+        expect(g_stub).to_contain("-> Result<(i64, i64, i64), PortableBodyErrorV1>:\n    pass")
+
+        val sem_src = "fn _portable_fn(a: i64) -> Result<i64, # >\n    text>:\n    Ok(a)\n"
+        val s_rows = tldr_summary_entries_v1("probe.comment_gt_ret", sem_src)
+        val (s_stub, s_reason) = module_tldr_stub_source_with_reason_v1(s_rows)
+        expect(s_reason).to_equal("")
+        expect(s_stub).to_contain("fn _portable_fn(a: i64) -> Result<i64, text>:\n    pass")
+
+        val cmp_src = "pub(package) fn cmp(x: i64, flag: bool = x < 10) -> i64:\n    x\n\npub fn next_fn(y: i64) -> i64:\n    y\n"
+        val c_rows = tldr_summary_entries_v1("probe.lt_default", cmp_src)
+        val (c_stub, c_reason) = module_tldr_stub_source_with_reason_v1(c_rows)
+        expect(c_reason).to_equal("")
+        expect(c_stub).to_contain("pub(package) fn cmp(x: i64, flag: bool = x < 10) -> i64:\n    pass")
+        expect(c_stub).to_contain("pub fn next_fn(y: i64) -> i64:\n    pass")
+
+        val inline_body_src = "fn is_neg(x: i64) -> bool: x < 0\n\npub fn is_pos(x: i64) -> bool: x > 0\n"
+        val ib_rows = tldr_summary_entries_v1("probe.inline_cmp", inline_body_src)
+        expect(ib_rows.contains("export|is_pos")).to_equal(true)
+        val (ib_stub, ib_reason) = module_tldr_stub_source_with_reason_v1(ib_rows)
+        expect(ib_reason).to_equal("")
+        expect(ib_stub).to_contain("fn is_neg(x: i64) -> bool: x < 0")
+        expect(ib_stub).to_contain("pub fn is_pos(x: i64) -> bool: x > 0")
+
+        val gen_src = "pub fn wrap<T>(x: T) -> Result<\n    T,\n    text\n>:\n    Ok(x)\n"
+        val gen_rows = tldr_summary_entries_v1("probe.generic_multiline_ret", gen_src)
+        val (gen_stub, gen_reason) = module_tldr_stub_source_with_reason_v1(gen_rows)
+        expect(gen_reason).to_equal("")
+        expect(gen_stub).to_contain("Ok(x)")
+        expect(gen_stub.contains("    pass")).to_equal(false)
+
+    it "keeps unclosed return types, missing generic body, bare-param split return, and untyped comment headers fail-closed":
+        val eof_src = "fn broken(a: i64) -> Result<i64,\n    text\n"
+        val e_rows = tldr_summary_entries_v1("probe.unclosed_ret", eof_src)
+        val (e_stub, e_reason) = module_tldr_stub_source_with_reason_v1(e_rows)
+        expect(e_stub).to_equal("")
+        expect(e_reason).to_equal("fallback-row")
+        expect(e_rows.contains("fallback|unclosed-header")).to_equal(true)
+
+        val missing_gen_rows: [text] = [
+            "decl|fn wrap id=id0 cfg= sig=pub fn wrap<T>(x: T) -> Result<T, text>:"
+        ]
+        val (mg_stub, mg_reason) = module_tldr_stub_source_with_reason_v1(missing_gen_rows)
+        expect(mg_stub).to_equal("")
+        expect(mg_reason).to_equal("missing-generic-body")
+
+        val cb_src = "pub fn apply_cb(cb, x: i64) -> Result<\n    i64,\n    text\n>:\n    Ok(cb(x))\n"
+        val cb_rows = tldr_summary_entries_v1("probe.bare_cb_multiline_ret", cb_src)
+        val (cb_stub, cb_reason) = module_tldr_stub_source_with_reason_v1(cb_rows)
+        expect(cb_stub).to_equal("")
+        expect(cb_reason).to_equal("fallback-row")
+        expect(cb_rows.contains("fallback|calls-bare-param")).to_equal(true)
+
+        val untyped_src = "fn untyped(x: i64): # -> [\n    x\n\npub fn after_untyped(y: i64) -> i64:\n    y\n"
+        val u_rows = tldr_summary_entries_v1("probe.untyped_comment_arrow", untyped_src)
+        expect(u_rows.contains("export|after_untyped")).to_equal(true)
+        val (u_stub, u_reason) = module_tldr_stub_source_with_reason_v1(u_rows)
+        expect(u_stub).to_equal("")
+        expect(u_reason).to_equal("untyped-fn")

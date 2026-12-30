@@ -1,0 +1,375 @@
+#![allow(REQC004)]
+# Hardened Tasks API Handler for DashboardServer:
+# POST /api/tasks/create and POST /api/tasks/cancel.
+#
+# Persists tasks in the scheduler's key=value `.task` directory
+# (.build/llm_dashboard/schedules by default, overridable via
+# DASH_TASKS_SCHED_DIR for isolated tests).
+#
+# Security controls:
+# - Strict JSON parsing via std.common.json.value (flat object, size bounded,
+#   known fields only, UTF-8 and NUL checked).
+# - Operator authorization: requires a verified authenticated operator username
+#   and honors optional DASH_TASKS_ALLOWED_USERS allowlist.
+# - Active task concurrency limit: rejects creation with 429 when active tasks
+#   reach DASH_TASKS_MAX_ACTIVE (default 8, bounded 1..64).
+
+use app.io.mod.{dir_create}
+use std.common.encoding.utf8.{text_truncate_bytes}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_get}
+use std.common.text_advanced.{escape_json}
+use std.common.text_bytes.{text_to_bytes}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.convert.{try_parse_int}
+use std.io_runtime.{
+    env_get, file_exists, read_file_text_result, file_write,
+    dir_list_or_empty, time_now_unix_micros
+}
+
+val DEFAULT_TASKS_SCHED_DIR: text = ".build/llm_dashboard/schedules"
+val DEFAULT_MAX_ACTIVE_TASKS: i64 = 8
+val MIN_MAX_ACTIVE_TASKS: i64 = 1
+val MAX_MAX_ACTIVE_TASKS: i64 = 64
+val MAX_TASK_BODY_BYTES: i64 = 65536
+val MAX_TASK_PROMPT_BYTES: i64 = 4096
+val MIN_LOOP_INTERVAL_SECONDS: i64 = 10
+val MAX_LOOP_INTERVAL_SECONDS: i64 = 86400
+val DEFAULT_LOOP_INTERVAL_SECONDS: i64 = 300
+
+var _tapi_id_seq: i64 = 0
+
+struct TasksApiRequest:
+    endpoint: text
+    kind: text
+    prompt: text
+    interval_seconds: i64
+    cron_expr: text
+    task_id: text
+
+fn _tapi_sched_dir() -> text:
+    val configured = (env_get("DASH_TASKS_SCHED_DIR") ?? "").trim()
+    if configured != "":
+        return configured
+    DEFAULT_TASKS_SCHED_DIR
+
+fn _tapi_http_status_text(status: i64) -> text:
+    match status:
+        case 200: "OK"
+        case 201: "Created"
+        case 400: "Bad Request"
+        case 403: "Forbidden"
+        case 404: "Not Found"
+        case 405: "Method Not Allowed"
+        case 429: "Too Many Requests"
+        case 503: "Service Unavailable"
+        case _: "Error"
+
+fn _tapi_json_http(status: i64, body: text) -> text:
+    var response = "HTTP/1.1 " + str(status) + " " + _tapi_http_status_text(status) + "\r\n"
+    response = response + "Content-Type: application/json\r\n"
+    response = response + "X-Content-Type-Options: nosniff\r\n"
+    response = response + "Cache-Control: no-store\r\n"
+    response = response + "Content-Length: " + str(text_to_bytes(body).len()) + "\r\nConnection: close\r\n\r\n"
+    response + body
+
+fn _tapi_error(status: i64, message: text) -> text:
+    _tapi_json_http(status, "{\"error\":\"" + escape_json(message) + "\"}")
+
+fn _tapi_operator_allowed(operator_user: text) -> bool:
+    val trimmed = operator_user.trim()
+    if trimmed == "":
+        return false
+    if trimmed.contains("\0") or trimmed.contains("\r") or trimmed.contains("\n"):
+        return false
+    val allow_raw = (env_get("DASH_TASKS_ALLOWED_USERS") ?? "").trim()
+    if allow_raw == "":
+        return true
+    for item in allow_raw.split(","):
+        if item.trim() == trimmed:
+            return true
+    false
+
+fn _tapi_max_active_tasks() -> i64:
+    val raw = (env_get("DASH_TASKS_MAX_ACTIVE") ?? "").trim()
+    if raw == "":
+        return DEFAULT_MAX_ACTIVE_TASKS
+    val parsed = try_parse_int(raw)
+    if parsed.is_none():
+        return DEFAULT_MAX_ACTIVE_TASKS
+    val n = parsed.unwrap()
+    if n < MIN_MAX_ACTIVE_TASKS:
+        return MIN_MAX_ACTIVE_TASKS
+    if n > MAX_MAX_ACTIVE_TASKS:
+        return MAX_MAX_ACTIVE_TASKS
+    n
+
+fn _tapi_parse_flat_json(body: text) -> Result<JsonValue, text>:
+    if text_to_bytes(body).len() > MAX_TASK_BODY_BYTES:
+        return Err("request too large")
+    if body.trim() == "":
+        return Err("JSON body required")
+    var depth = 0
+    var quoted = false
+    var escaped = false
+    for byte in text_to_bytes(body):
+        if quoted:
+            if escaped: escaped = false
+            elif byte == 92: escaped = true
+            elif byte == 34: quoted = false
+        elif byte == 34: quoted = true
+        elif byte == 91 or byte == 93: return Err("nested JSON is not supported")
+        elif byte == 123:
+            depth = depth + 1
+            if depth > 1: return Err("nested JSON is not supported")
+        elif byte == 125: depth = depth - 1
+    json_parse_value_strict(body)
+
+fn _tapi_field_text(obj: JsonValue, name: text) -> Result<text, text>:
+    match json_value_get(obj, name):
+        case None: Ok("")
+        case Some(value):
+            match value:
+                case JsonValue.Str(content):
+                    if content.contains("\0") or content.contains("\r") or content.contains("\n"):
+                        return Err("control characters are not allowed in " + name)
+                    if validated_utf8_bytes_to_text_linear(text_to_bytes(content)).is_err():
+                        return Err("invalid UTF8 in " + name)
+                    Ok(content)
+                case _: Err(name + " must be a string")
+
+fn _tapi_field_int(obj: JsonValue, name: text, default: i64) -> Result<i64, text>:
+    match json_value_get(obj, name):
+        case None: Ok(default)
+        case Some(value):
+            match value:
+                case JsonValue.Int(n): Ok(n)
+                case JsonValue.Str(s):
+                    if s.byte_len() == 0 or s.byte_len() > 9:
+                        return Err("invalid " + name)
+                    val parsed = try_parse_int(s)
+                    if parsed.is_none():
+                        return Err("invalid " + name)
+                    Ok(parsed.unwrap())
+                case _: Err("invalid " + name)
+
+fn _tapi_is_ascii_digits(s: text) -> bool:
+    if s.byte_len() == 0 or s.byte_len() > 4:
+        return false
+    for b in text_to_bytes(s):
+        if b < 48 or b > 57:
+            return false
+    true
+
+fn _tapi_cron_field_valid(field: text, min_val: i64, max_val: i64) -> bool:
+    if field == "*":
+        return true
+    if field.starts_with("*/"):
+        val step = field[2:]
+        if not _tapi_is_ascii_digits(step):
+            return false
+        val n = try_parse_int(step) ?? 0
+        return n >= 1 and n <= max_val
+    if field.contains(","):
+        val parts = field.split(",")
+        if parts.len() == 0 or parts.len() > 60:
+            return false
+        for part in parts:
+            if not _tapi_is_ascii_digits(part):
+                return false
+            val n = try_parse_int(part) ?? -1
+            if n < min_val or n > max_val:
+                return false
+        return true
+    val dash = field.find("-")
+    if dash > 0:
+        val lo_s = field[0:dash]
+        val hi_s = field[dash + 1:]
+        if not _tapi_is_ascii_digits(lo_s) or not _tapi_is_ascii_digits(hi_s):
+            return false
+        val lo = try_parse_int(lo_s) ?? -1
+        val hi = try_parse_int(hi_s) ?? -1
+        return lo >= min_val and hi >= lo and hi <= max_val
+    if not _tapi_is_ascii_digits(field):
+        return false
+    val n = try_parse_int(field) ?? -1
+    n >= min_val and n <= max_val
+
+fn _tapi_cron_expr_valid(expr: text) -> bool:
+    val trimmed = expr.trim()
+    if trimmed.byte_len() == 0 or trimmed.byte_len() > 64:
+        return false
+    for b in text_to_bytes(trimmed):
+        if b < 32 or b == 127:
+            return false
+    val fields = trimmed.split(" ")
+    if fields.len() != 5:
+        return false
+    if not _tapi_cron_field_valid(fields[0], 0, 59):
+        return false
+    if not _tapi_cron_field_valid(fields[1], 0, 23):
+        return false
+    if not _tapi_cron_field_valid(fields[2], 1, 31):
+        return false
+    if not _tapi_cron_field_valid(fields[3], 1, 12):
+        return false
+    _tapi_cron_field_valid(fields[4], 0, 7)
+
+fn _tapi_task_id_valid(task_id: text) -> bool:
+    val bytes = text_to_bytes(task_id)
+    if bytes.len() == 0 or bytes.len() > 128:
+        return false
+    if task_id.contains("..") or task_id.contains("/") or task_id.contains("\\"):
+        return false
+    for b in bytes:
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or
+            (b >= 97 and b <= 122) or b == 45 or b == 46 or b == 95
+        if not ok:
+            return false
+    true
+
+fn _tapi_kv_get(content: text, key: text) -> text:
+    val prefix = key + "="
+    for line in content.split("\n"):
+        if line.starts_with(prefix):
+            return line[prefix.byte_len():]
+    ""
+
+fn _tapi_count_active_tasks(sched_dir: text) -> Result<i64, text>:
+    if not file_exists(sched_dir):
+        return Ok(0)
+    val files = dir_list_or_empty(sched_dir)
+    var active: i64 = 0
+    for fname in files:
+        if fname.ends_with(".task"):
+            val path = sched_dir + "/" + fname
+            val content = match read_file_text_result(path):
+                case Ok(v): v
+                case Err(e): return Err("could not read scheduled task " + path + ": " + e)
+            if _tapi_kv_get(content, "state") == "active":
+                active = active + 1
+    Ok(active)
+
+fn _tapi_write_task_file(sched_dir: text, id: text, kind: text, prompt: text, interval_sec: i64, cron_expr: text, now_ms: i64, owner: text) -> bool:
+    dir_create(sched_dir, true)
+    val prefix = if kind == "schedule": "sched: " else: "loop: "
+    val name = prefix + text_truncate_bytes(prompt, 40)
+    val next_run = if interval_sec > 0: now_ms + (interval_sec * 1000) else: now_ms + 60000
+    var content = "id=" + id + "\n"
+    content = content + "kind=" + kind + "\n"
+    content = content + "name=" + name + "\n"
+    content = content + "command=" + prompt + "\n"
+    content = content + "interval_seconds=" + str(interval_sec) + "\n"
+    content = content + "cron_expr=" + cron_expr + "\n"
+    content = content + "state=active\n"
+    content = content + "last_run_time=0\n"
+    content = content + "next_run_time=" + str(next_run) + "\n"
+    content = content + "run_count=0\n"
+    content = content + "total_tokens=0\n"
+    content = content + "created_at=" + str(now_ms) + "\n"
+    content = content + "agent_id=\n"
+    content = content + "owner=" + owner + "\n"
+    file_write(sched_dir + "/" + id + ".task", content)
+
+fn _tapi_cancel_task_file(sched_dir: text, task_id: text) -> Result<bool, text>:
+    val path = sched_dir + "/" + task_id + ".task"
+    if not file_exists(path):
+        return Ok(false)
+    val content = match read_file_text_result(path):
+        case Ok(v): v
+        case Err(e): return Err("could not read task " + task_id + ": " + e)
+    var updated_lines: [text] = []
+    for line in content.split("\n"):
+        if line.starts_with("state="):
+            updated_lines.push("state=cancelled")
+        else:
+            updated_lines.push(line)
+    file_write(path, updated_lines.join("\n"))
+    Ok(true)
+
+fn _tapi_prepare_request(endpoint: text, query: text, body: text) -> Result<TasksApiRequest, text>:
+    if query != "":
+        return Err("mutation parameters must be in the JSON body")
+    val obj = _tapi_parse_flat_json(body)?
+    match obj:
+        case JsonValue.Object(keys, _):
+            if keys.len() > 8:
+                return Err("too many request fields")
+            for key in keys:
+                if not ["kind", "prompt", "interval_seconds", "cron_expr", "task_id"].contains(key):
+                    return Err("unknown request field")
+        case _:
+            return Err("JSON object required")
+    if endpoint == "/create":
+        val kind_raw = _tapi_field_text(obj, "kind")?
+        val kind = if kind_raw == "": "loop" else: kind_raw
+        if kind != "loop" and kind != "schedule":
+            return Err("kind must be loop or schedule")
+        val prompt = _tapi_field_text(obj, "prompt")?
+        if prompt.trim() == "":
+            return Err("prompt required")
+        if text_to_bytes(prompt).len() > MAX_TASK_PROMPT_BYTES:
+            return Err("prompt too large")
+        val interval_raw = _tapi_field_int(obj, "interval_seconds", 0)?
+        val cron_expr = _tapi_field_text(obj, "cron_expr")?
+        var interval = DEFAULT_LOOP_INTERVAL_SECONDS
+        if kind == "schedule":
+            if not _tapi_cron_expr_valid(cron_expr):
+                return Err("valid 5-field cron_expr required for schedule")
+            interval = 0
+        else:
+            if interval_raw < 0:
+                return Err("invalid interval_seconds")
+            interval = if interval_raw == 0: DEFAULT_LOOP_INTERVAL_SECONDS else: interval_raw
+            if interval < MIN_LOOP_INTERVAL_SECONDS or interval > MAX_LOOP_INTERVAL_SECONDS:
+                return Err("interval_seconds out of range")
+        return Ok(TasksApiRequest(
+            endpoint: endpoint, kind: kind, prompt: prompt,
+            interval_seconds: interval, cron_expr: cron_expr, task_id: ""
+        ))
+    val task_id = _tapi_field_text(obj, "task_id")?
+    if not _tapi_task_id_valid(task_id):
+        return Err("valid task_id required")
+    Ok(TasksApiRequest(
+        endpoint: endpoint, kind: "", prompt: "",
+        interval_seconds: 0, cron_expr: "", task_id: task_id
+    ))
+
+pub fn handle_tasks_api_http(method: text, path: text, body: text, operator_user: text) -> text:
+    val question = path.find("?")
+    val clean = if question >= 0: path[0:question] else: path
+    val query = if question >= 0: path[question + 1:] else: ""
+    if clean != "/api/tasks" and not clean.starts_with("/api/tasks/"):
+        return _tapi_error(404, "Unknown tasks endpoint")
+    val endpoint = clean[10:]
+    if endpoint != "/create" and endpoint != "/cancel":
+        return _tapi_error(404, "Unknown tasks endpoint")
+    if method != "POST":
+        return _tapi_error(405, "Method not supported")
+    if not _tapi_operator_allowed(operator_user):
+        return _tapi_error(403, "Operator is not authorized to manage scheduled tasks")
+    val prepared_res = _tapi_prepare_request(endpoint, query, body)
+    if prepared_res.is_err():
+        return _tapi_error(400, prepared_res.unwrap_err())
+    val req = prepared_res.unwrap()
+    val sched_dir = _tapi_sched_dir()
+    if req.endpoint == "/create":
+        val active_res = _tapi_count_active_tasks(sched_dir)
+        if active_res.is_err():
+            return _tapi_error(503, "task store unavailable: " + active_res.unwrap_err())
+        val limit = _tapi_max_active_tasks()
+        if active_res.unwrap() >= limit:
+            return _tapi_error(429, "active task limit reached (" + str(limit) + ")")
+        val now_ms = time_now_unix_micros() / 1000
+        _tapi_id_seq = _tapi_id_seq + 1
+        val prefix = if req.kind == "schedule": "sched_" else: "loop_"
+        val id = prefix + str(now_ms) + "_" + str(_tapi_id_seq)
+        val written = _tapi_write_task_file(sched_dir, id, req.kind, req.prompt, req.interval_seconds, req.cron_expr, now_ms, operator_user.trim())
+        if not written:
+            return _tapi_error(503, "could not persist scheduled task")
+        return _tapi_json_http(200, "{\"ok\":true,\"id\":\"" + escape_json(id) + "\"}")
+    val cancel_res = _tapi_cancel_task_file(sched_dir, req.task_id)
+    if cancel_res.is_err():
+        return _tapi_error(503, cancel_res.unwrap_err())
+    if not cancel_res.unwrap():
+        return _tapi_error(404, "task not found")
+    _tapi_json_http(200, "{\"ok\":true}")

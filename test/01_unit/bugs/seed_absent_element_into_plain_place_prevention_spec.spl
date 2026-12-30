@@ -1,0 +1,43 @@
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: optional places still accept stored None while plain assignments and returns stop
+
+Bug: seed_absent_element_into_plain_place_does_not_stop_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+fn run_snippet_stops(mode: text, code: text, expect_sub: text) -> bool:
+    val (out, err, code_rc) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "-c", code])
+    val combined = "{out}\n{err}"
+    val has_passed = out.contains("passed")
+    code_rc != 0 and (not has_passed) and combined.contains(expect_sub)
+
+describe "absent element into plain place prevention":
+    it "allows reading a stored None into an optional i64? place or coalescing it":
+        var xs: [i64?] = [None]
+        val p: i64? = xs.last()
+        val f: i64? = xs.first()
+        val q: i64? = xs.pop()
+        expect(p ?? 99).to_equal(99)
+        expect(f ?? 88).to_equal(88)
+        expect(q ?? 77).to_equal(77)
+
+    it "reads present elements cleanly through unwrap or coalesce":
+        var xs: [i64?] = [Some(11), Some(22)]
+        val first_val: i64 = xs.first() ?? 0
+        val last_val: i64 = xs.last() ?? 0
+        val pop_val: i64 = xs.pop() ?? 0
+        expect(first_val).to_equal(11)
+        expect(last_val).to_equal(22)
+        expect(pop_val).to_equal(22)
+
+    it "stops for assignment into an existing plain i64 variable and plain i64 return":
+        for mode in ["interpret", "jit"]:
+            val assign_src = "fn main():\n    var xs: [i64?] = [None]\n    var p: i64 = 1\n    p = xs.last()\n    print \"passed\"\n"
+            val ret_src = "fn give() -> i64:\n    var xs: [i64?] = [None]\n    xs.last()\nfn main():\n    val r = give()\n    print \"passed\"\n"
+            expect(run_snippet_stops(mode, assign_src, "E1003")).to_equal(true)
+            expect(run_snippet_stops(mode, ret_src, "E1003")).to_equal(true)

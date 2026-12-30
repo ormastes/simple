@@ -1,0 +1,245 @@
+# Purpose and audience: compiler engineers owning MIR enum-constructor payload admission.
+# @req REQ-SSPEC-COMPILER
+"""
+## Purpose and audience
+Purpose: Prove MIR lowers empty and contextual list/dict literals for optional container
+enum payloads (`Hd.Opt(Some([]))`, `Hd.Opt([])`, `Hd.Opt(Some({}))`, `Hd.Opt({})`,
+nested lists, packed `[u64]?`, multi-arg and named variants) with valid LLVM IR while
+remaining strictly fail-closed on ill-typed elements, wrong variables, scalars, and
+unsafe `nil`.
+Audience: Compiler MIR maintainers verifying bug
+`native_empty_list_in_optional_enum_payload_refused_2026-12-25`.
+"""
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+use std.spec
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn lower_optional_payload_errors(label: text, source: text) -> text:
+    val file = "app/{label}.spl"
+    val mod_name = "app.{label}"
+    val ast = parse_full_frontend(source, file, mod_name, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: file, content: source, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(mod_name, surfaces)
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val _mir = ml.lower_module(hir, [])
+    var errors: [text] = []
+    for e in hl.errors:
+        errors = errors.push("HIR: " + e.message)
+    for e in ml.errors:
+        if e.message.starts_with("non-exhaustive enum match on '"):
+            continue
+        errors = errors.push("MIR: " + e.message)
+    errors.join("\n")
+
+fn lower_optional_payload_llvm_ir(label: text, source: text) -> text:
+    val file = "app/{label}.spl"
+    val mod_name = "app.{label}"
+    val ast = parse_full_frontend(source, file, mod_name, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: file, content: source, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(mod_name, surfaces)
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir, [])
+    expect(ml.errors.len()).to_equal(0)
+    MirToLlvm.create(mod_name, CodegenTarget.X86_64, nil).translate_module(mir)
+
+fn user_ir_only(ir: text) -> text:
+    var out: [text] = []
+    var in_user = false
+    for line in ir.split("\n"):
+        if line.starts_with("define ") and not line.starts_with("define private "):
+            in_user = true
+            out = out.push(line)
+        elif in_user and line == "}":
+            in_user = false
+            out = out.push(line)
+        elif in_user:
+            out = out.push(line)
+    out.join("\n")
+
+val hd_def = (
+    "enum Hd:\n" +
+    "    Opt([i64]?)\n" +
+    "    Two(i64)\n\n"
+)
+
+describe "optional container literals in enum payload slots":
+    it "lowers Hd.Opt(Some([])) and reads its length in LLVM IR (exact reproducer)":
+        step("Hd.Opt(Some([])) builds empty array, wraps Some, constructs Hd.Opt, and unwraps length")
+        val lb = "{"
+        val rb = "}"
+        val source = hd_def + (
+            "fn shown() -> text:\n" +
+            "    val c = Hd.Opt(Some([]))\n" +
+            "    match c:\n" +
+            "        case Hd.Opt(o):\n" +
+            "            if val xs = o: \"" + lb + "xs.len()" + rb + "\" else: \"none\"\n" +
+            "        case _: \"other\"\n"
+        )
+        val ir = user_ir_only(lower_optional_payload_llvm_ir("hd_some_empty", source))
+        expect(ir).to_contain("call ptr @rt_array_new(i64 0)")
+        expect(ir).to_contain("call i64 @rt_enum_new(")
+        expect(ir).to_contain("call i1 @rt_is_some(")
+        expect(ir).to_contain("call i64 @rt_unwrap_or_self(")
+
+    it "lowers bare Hd.Opt([]) into plain-nullable optional list payload and reads its length":
+        step("Hd.Opt([]) constructs empty [i64] directly into optional payload slot")
+        val lb = "{"
+        val rb = "}"
+        val source = hd_def + (
+            "fn shown() -> text:\n" +
+            "    val c = Hd.Opt([])\n" +
+            "    match c:\n" +
+            "        case Hd.Opt(o):\n" +
+            "            if val xs = o: \"" + lb + "xs.len()" + rb + "\" else: \"none\"\n" +
+            "        case _: \"other\"\n"
+        )
+        val ir = user_ir_only(lower_optional_payload_llvm_ir("hd_bare_empty", source))
+        expect(ir).to_contain("call ptr @rt_array_new(i64 0)")
+        expect(ir).to_contain("call i64 @rt_enum_new(")
+        expect(ir).to_contain("call i1 @rt_is_some(")
+
+    it "admits Option.Some([]), bare [1], typed [i64] local, None, and match Some(xs)":
+        step("all valid optional list payload spellings lower cleanly without errors")
+        val source = hd_def + (
+            "fn probe_all() -> i64:\n" +
+            "    val e: [i64] = []\n" +
+            "    val a = Hd.Opt(Option.Some([]))\n" +
+            "    val b = Hd.Opt([1])\n" +
+            "    val c = Hd.Opt(e)\n" +
+            "    val d = Hd.Opt(Some(e))\n" +
+            "    val n = Hd.Opt(None)\n" +
+            "    match b:\n" +
+            "        case Hd.Opt(o):\n" +
+            "            match o:\n" +
+            "                case Some(xs): xs.len()\n" +
+            "                case None: -1\n" +
+            "        case _: -2\n"
+        )
+        expect(lower_optional_payload_errors("hd_all_valid", source)).to_equal("")
+
+    it "admits nested empty lists, double optional lists, dicts, multi-arg, and named variants":
+        step("contextual container propagation recurses through Optional, Array, Dict, multi-arg, and named slots")
+        val source = (
+            "enum ContainerOpt:\n" +
+            "    Matrix([[i64]]?)\n" +
+            "    Double(Option<[i64]?>)\n" +
+            "    DictOpt(Dict<text, i64>?)\n" +
+            "    Pair(i64, [i64]?)\n" +
+            "    Named(items: [i64]?)\n\n" +
+            "fn make_all() -> i64:\n" +
+            "    val m1 = ContainerOpt.Matrix(Some([[]]))\n" +
+            "    val m2 = ContainerOpt.Matrix([[]])\n" +
+            "    val d1 = ContainerOpt.Double(Some(Some([])))\n" +
+            "    val d2 = ContainerOpt.Double(None)\n" +
+            "    val k1 = ContainerOpt.DictOpt(Some({}))\n" +
+            "    val k2 = ContainerOpt.DictOpt({})\n" +
+            "    val p1 = ContainerOpt.Pair(1, Some([]))\n" +
+            "    val p2 = ContainerOpt.Pair(2, [])\n" +
+            "    val n1 = ContainerOpt.Named(items: Some([]))\n" +
+            "    val n2 = ContainerOpt.Named(items: [])\n" +
+            "    0\n"
+        )
+        expect(lower_optional_payload_errors("container_opt_variants", source)).to_equal("")
+
+    it "uses packed u64 array construction for optional [u64]? empty list payloads":
+        step("Opt([u64]?) with Some([]) and [] emits packed rt_array_new_with_cap_u64")
+        val source = (
+            "enum U64Opt:\n" +
+            "    Nums([u64]?)\n" +
+            "    Empty\n\n" +
+            "fn make() -> U64Opt:\n" +
+            "    val a = U64Opt.Nums(Some([]))\n" +
+            "    val b = U64Opt.Nums([])\n" +
+            "    b\n"
+        )
+        val ir = user_ir_only(lower_optional_payload_llvm_ir("u64_opt_empty", source))
+        expect(ir).to_contain("rt_array_new_with_cap_u64")
+
+    it "still rejects ill-typed list elements in Some([...]) and bare [...]":
+        step("non-vacuity: strings inside [i64]? list literals fail closed")
+        val some_bad = lower_optional_payload_errors(
+            "reject_some_bad_elem",
+            hd_def + "fn bad() -> Hd:\n    Hd.Opt(Some([\"bad\"]))\n"
+        )
+        expect(some_bad).to_contain("enum payload array element type mismatch")
+        val bare_bad = lower_optional_payload_errors(
+            "reject_bare_bad_elem",
+            hd_def + "fn bad() -> Hd:\n    Hd.Opt([\"bad\"])\n"
+        )
+        expect(bare_bad).to_contain("enum payload array element type mismatch")
+
+    it "still rejects wrong typed variables, scalar values, and unsafe nil":
+        step("non-vacuity: [text] local, scalar 42, and nil outside unsafe are refused")
+        val some_wrong_var = lower_optional_payload_errors(
+            "reject_some_wrong_var",
+            hd_def + "fn bad() -> Hd:\n    val s: [text] = []\n    Hd.Opt(Some(s))\n"
+        )
+        expect(some_wrong_var).to_contain("payload type mismatch at 0")
+        val bare_wrong_var = lower_optional_payload_errors(
+            "reject_bare_wrong_var",
+            hd_def + "fn bad() -> Hd:\n    val s: [text] = []\n    Hd.Opt(s)\n"
+        )
+        expect(bare_wrong_var).to_contain("payload type mismatch at 0")
+        val some_scalar = lower_optional_payload_errors(
+            "reject_some_scalar",
+            hd_def + "fn bad() -> Hd:\n    Hd.Opt(Some(42))\n"
+        )
+        expect(some_scalar).to_contain("payload type mismatch at 0")
+        val bare_scalar = lower_optional_payload_errors(
+            "reject_bare_scalar",
+            hd_def + "fn bad() -> Hd:\n    Hd.Opt(42)\n"
+        )
+        expect(bare_scalar).to_contain("payload type mismatch at 0")
+        val bare_nil = lower_optional_payload_errors(
+            "reject_bare_nil",
+            hd_def + "fn bad() -> Hd:\n    Hd.Opt(nil)\n"
+        )
+        expect(bare_nil).to_contain("nil outside unsafe into optional payload slot")
+
+    it "still rejects wrong dict keys/values and mismatched empty-array casts inside Some(...)":
+        step("non-vacuity: dict key/value mismatch and mismatched empty-array cast inside Some fail closed")
+        val bad_dict_key = lower_optional_payload_errors(
+            "reject_some_bad_dict_key",
+            "enum D:\n    M(Dict<text, i64>?)\nfn bad() -> D:\n    D.M(Some({7: 1}))\n"
+        )
+        expect(bad_dict_key).to_contain("enum payload dictionary key type mismatch")
+        val bad_dict_val = lower_optional_payload_errors(
+            "reject_bare_bad_dict_val",
+            "enum D:\n    M(Dict<text, i64>?)\nfn bad() -> D:\n    D.M({\"k\": \"bad\"})\n"
+        )
+        expect(bad_dict_val).to_contain("enum payload dictionary value type mismatch")
+        val bad_cast_some = lower_optional_payload_errors(
+            "reject_some_cast_empty",
+            hd_def + "fn bad() -> Hd:\n    Hd.Opt(Some([] as [text]))\n"
+        )
+        expect(bad_cast_some).to_contain("payload type mismatch at 0")
+        val bad_cast_bare = lower_optional_payload_errors(
+            "reject_bare_cast_empty",
+            hd_def + "fn bad() -> Hd:\n    Hd.Opt([] as [text])\n"
+        )
+        expect(bad_cast_bare).to_contain("payload type mismatch at 0")

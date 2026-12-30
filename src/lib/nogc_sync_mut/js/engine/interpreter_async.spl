@@ -722,9 +722,50 @@ impl JsInterpreter:
                     kept.push(trimmed)
         kept.join("\n")
 
+fn _json_hex_digit(n: i64) -> text:
+    if n >= 0 and n < 10:
+        return (48 + n).chr()
+    (97 + n - 10).chr()
+
+fn _json_quote_string(v: text) -> text:
+    var parts: [text] = ["\""]
+    var ei = 0
+    val elen = v.len()
+    while ei < elen:
+        val ch: text = v.slice(ei, ei + 1)
+        if ch == "\"":
+            parts.push("\\\"")
+        elif ch == "\\":
+            parts.push("\\\\")
+        elif ch == "\b":
+            parts.push("\\b")
+        elif ch == "\f":
+            parts.push("\\f")
+        elif ch == "\n":
+            parts.push("\\n")
+        elif ch == "\r":
+            parts.push("\\r")
+        elif ch == "\t":
+            parts.push("\\t")
+        elif ch.byte_len() == 1 and ch.byte_at(0) < 32:
+            val b = ch.byte_at(0)
+            parts.push("\\u00" + _json_hex_digit(b / 16) + _json_hex_digit(b % 16))
+        else:
+            parts.push(ch)
+        ei = ei + 1
+    parts.push("\"")
+    parts.join("")
+
+val _JS_JSON_MAX_DEPTH: i64 = 256
+
+impl JsInterpreter:
     # JSON.stringify(value): SerializeJSONProperty with the holder key "".
     me _json_stringify(value: JsValue) -> text:
-        self._json_serialize(self._json_apply_to_json(value, ""))
+        val root = self._json_apply_to_json(value, "")
+        if self.control_thrown:
+            return "undefined"
+        var seen: [i64] = []
+        self._json_serialize_guarded(root, seen, 0)
 
     # A callable `toJSON` replaces the value, called with the property key
     # (the member name, or the array index as a string). Applied once per
@@ -736,12 +777,24 @@ impl JsInterpreter:
                 if to_json >= 0 and to_json < self.functions.len() and self.functions[to_json].closure_env >= 0:
                     match self._invoke_function_with_this(to_json, [JsValue.String(v: key)], self.global_env, value):
                         Ok(replaced): return replaced
-                        Err(_): pass_dn
+                        Err(err):
+                            self.thrown_value = JsValue.String(v: _async_js_err_msg(err))
+                            self.control_thrown = true
+                            return JsValue.Undefined
             _: pass_dn
         value
 
     # Recursive JSON serialization of a value whose toJSON is already applied.
     me _json_serialize(value: JsValue) -> text:
+        var seen: [i64] = []
+        self._json_serialize_guarded(value, seen, 0)
+
+    me _json_serialize_guarded(value: JsValue, seen: [i64], depth: i64) -> text:
+        if self.control_thrown:
+            return "undefined"
+        if depth >= _JS_JSON_MAX_DEPTH:
+            self._native_throw_error("RangeError", "Maximum call stack size exceeded")
+            return "undefined"
         match value:
             JsValue.Undefined: return "undefined"
             JsValue.Null: return "null"
@@ -756,23 +809,15 @@ impl JsInterpreter:
                     return "null"
                 return js_to_string(value)
             JsValue.String(v):
-                # Escape special characters
-                var escaped = ""
-                var ei = 0
-                val elen = v.len()
-                while ei < elen:
-                    val ch = v[ei]
-                    if ch == "\"":
-                        escaped = escaped + "\\\""
-                    if ch == "\\":
-                        escaped = escaped + "\\\\"
-                    if ch != "\"" and ch != "\\":
-                        escaped = escaped + ch
-                    ei = ei + 1
-                return "\"" + escaped + "\""
+                return _json_quote_string(v)
             JsValue.Object(id):
+                for sid in seen:
+                    if sid == id:
+                        self._native_throw_error("TypeError", "Converting circular structure to JSON")
+                        return "undefined"
+                seen.push(id)
                 val obj = self.object_store.get_enumerable_object(id)
-                var result = "{"
+                var parts: [text] = [r"{"]
                 var oi = 0
                 var first = true
                 val plen = obj.properties.len()
@@ -782,27 +827,55 @@ impl JsInterpreter:
                     # JSON omits (undefined, functions) — tested after toJSON.
                     if prop.key != "__proto__" and not prop.key.starts_with("__simple_"):
                         val member = self._json_apply_to_json(self._own_slot_value(id, prop.key, prop.value), prop.key)
+                        if self.control_thrown:
+                            val _ = seen.pop()
+                            return "undefined"
                         val member_kind = typeof_value(member)
                         if member_kind != "undefined" and member_kind != "function":
                             if not first:
-                                result = result + ","
-                            result = result + "\"" + prop.key + "\":" + self._json_serialize(member)
+                                parts.push(",")
+                            val ser = self._json_serialize_guarded(member, seen, depth + 1)
+                            if self.control_thrown:
+                                val _ = seen.pop()
+                                return "undefined"
+                            parts.push(_json_quote_string(prop.key))
+                            parts.push(":")
+                            parts.push(ser)
                             first = false
                     oi = oi + 1
-                return result + "}"
+                val _ = seen.pop()
+                parts.push(r"}")
+                return parts.join("")
             JsValue.Array(id):
+                for sid in seen:
+                    if sid == id:
+                        self._native_throw_error("TypeError", "Converting circular structure to JSON")
+                        return "undefined"
+                seen.push(id)
                 val arr_len = self.object_store.array_length(id)
-                var result = "["
+                var parts: [text] = ["["]
                 var ai = 0
                 while ai < arr_len:
                     if ai > 0:
-                        result = result + ","
+                        parts.push(",")
                     val elem = self._json_apply_to_json(self.object_store.get_by_index(id, ai), "{ai}")
+                    if self.control_thrown:
+                        val _ = seen.pop()
+                        return "undefined"
                     val elem_kind = typeof_value(elem)
                     # In arrays undefined and functions serialize as null.
-                    result = result + (if elem_kind == "undefined" or elem_kind == "function": "null" else: self._json_serialize(elem))
+                    if elem_kind == "undefined" or elem_kind == "function":
+                        parts.push("null")
+                    else:
+                        val ser = self._json_serialize_guarded(elem, seen, depth + 1)
+                        if self.control_thrown:
+                            val _ = seen.pop()
+                            return "undefined"
+                        parts.push(ser)
                     ai = ai + 1
-                return result + "]"
+                val _ = seen.pop()
+                parts.push("]")
+                return parts.join("")
             JsValue.BigInt(_):
                 self._native_throw_error("TypeError", "Do not know how to serialize a BigInt")
                 return "undefined"

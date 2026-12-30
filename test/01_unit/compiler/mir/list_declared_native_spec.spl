@@ -1,0 +1,97 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A declared `list` keeps the kind of each element in native code
+
+`val d: list = [true, 1, "x"]` holds elements of three kinds. The literal was typed by
+its first element, so `d[1]` printed 0 and a match took `case false` for 1. The fixture
+is compared with `list_declared.txt`, which is what the interpreter prints.
+Row: `native_declared_list_local_takes_first_element_kind_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use compiler.mir.mir_types.{MirType, MirTypeKind}
+use compiler.mir.mir_lowering_types.{mir_type_map_without, i64_map_without}
+use test.helpers.array_element_program.{AE_DIR, ae_link_run, ae_native_ir, ae_run}
+
+fn ld_place(place: text, literal: text) -> text:
+    ae_run("fn main():\n    val d: list = " + literal + "\n    val a: " + place + " = d[0]\n    print \"went on\"\n", "list_declared_place")
+
+describe "A declared list, native":
+    if host_os() != "linux":
+        skip("reads each element by its own kind", "the link line uses Linux linker flags")
+    else:
+        it "reads each element by its own kind":
+            step("Literals, pushes, stores, matches, fields, defaults and arguments")
+            expect(ae_run(file_read(AE_DIR + "list_declared.spl"), "list_declared")).to_equal(file_read(AE_DIR + "list_declared.txt"))
+        it "reads one kind by its type: tuples, options, typed arrays, map":
+            step("A literal of one kind, a typed array as the source, a typed array as the target")
+            expect(ae_run(file_read(AE_DIR + "list_declared_shapes.spl"), "list_declared_shapes")).to_equal(file_read(AE_DIR + "list_declared_shapes.txt"))
+        it "takes any kind after a literal or an array of u64, u8, f64, f32 or bool":
+            step("Push, store, insert, assignment, fields, parameters and typed variables")
+            expect(ae_run(file_read(AE_DIR + "list_declared_u64.spl"), "list_declared_u64")).to_equal(file_read(AE_DIR + "list_declared_u64.txt"))
+        it "keeps no second array when the result of a function becomes a list field":
+            # Wave 2E-2 (maybe_free_replaced_array_field_v1) frees the overwritten
+            # old `[1]` buffer on `h.d = mk()` (+1 @rt_array_free on both cases):
+            # - [i64]: 0 conversion copies, 1 free (the replaced `[1]` field buffer)
+            # - [u64]: 1 conversion copy, 2 frees (consumed [u64] source + replaced `[1]`)
+            for (element, copies, frees) in [("i64", 0, 1), ("u64", 1, 2)]:
+                step("A [{element}] result: {copies} copy, {frees} free")
+                val made = "struct H:\n    d: list\nfn mk() -> [" + element + "]:\n    var xs: [" + element + "] = []\n    xs.push(5" + element + ")\n    xs\n"
+                val ir = ae_native_ir(made + "fn main():\n    var h = H(d: [1])\n    h.d = mk()\n    h.d.push(\"x\")\n    print \"\{h.d[0]\} \{h.d[1]\}\"\n", true)
+                val body = ir.split("define ").filter(\part: part.contains("__simple_main("))[0]
+                # The literal `[1]` makes one array.
+                expect(body.split("@rt_array_new(").len() - 2).to_equal(copies)
+                expect(body.split("@rt_array_free(").len() - 1).to_equal(frees)
+                expect(ae_link_run(ir, "list_fresh_" + element)).to_equal("5 x\n")
+        it "reads a literal without a type that mixes kinds as a list, and leaves one kind alone":
+            step("Decision 37: counted as W-ARRAY-MIXED-LITERAL, an error in a later release")
+            for name in ["list_unannotated_forms", "list_unannotated_same"]:
+                expect(ae_run(file_read(AE_DIR + name + ".spl"), name)).to_equal(file_read(AE_DIR + name + ".txt"))
+        for literal in ["[1, \"x\"]", "[nil, true]", "[\"x\", true]"]:
+            it "stops at a bool place for the first element of {literal}":
+                step("The place needs a bool and the element is none")
+                val out = ld_place("bool", literal)
+                expect(out).to_contain("list element is not a bool")
+                expect(out.contains("went on")).to_equal(false)
+        it "drops only the requested key from runtime_elem_value_type via mir_type_map_without":
+            step("absent key and empty map")
+            var empty: Dict<i64, MirType> = {}
+            expect(mir_type_map_without(empty, 1).len()).to_equal(0)
+            var notes: Dict<i64, MirType> = {}
+            notes[1] = MirType.f64()
+            notes[2] = MirType.i64()
+            expect(mir_type_map_without(notes, 9).len()).to_equal(2)
+            step("present key removed, sibling kept")
+            val kept = mir_type_map_without(notes, 1)
+            expect(kept.len()).to_equal(1)
+            expect(kept.contains_key(1)).to_equal(false)
+            expect(kept.contains_key(2)).to_equal(true)
+            expect(kept[2].kind).to_equal(MirTypeKind.I64)
+            step("last key removed yields empty map")
+            expect(mir_type_map_without(kept, 2).len()).to_equal(0)
+        it "drops only the requested key from i64-keyed i64 maps via i64_map_without":
+            step("absent key and empty map")
+            var empty: Dict<i64, i64> = {}
+            expect(i64_map_without(empty, 1).len()).to_equal(0)
+            var notes: Dict<i64, i64> = {}
+            notes[1] = 10
+            notes[2] = 20
+            expect(i64_map_without(notes, 9).len()).to_equal(2)
+            step("present key removed, sibling kept")
+            val kept = i64_map_without(notes, 1)
+            expect(kept.len()).to_equal(1)
+            expect(kept.contains_key(1)).to_equal(false)
+            expect(kept.contains_key(2)).to_equal(true)
+            expect(kept[2]).to_equal(20)
+            step("last key removed yields empty map")
+            expect(i64_map_without(kept, 2).len()).to_equal(0)
+        it "clears the first element note when a second kind is pushed or assigned":
+            step("text then int on empty list")
+            expect(ae_run("fn main():\n    var e: list = []\n    e.push(\"k\")\n    e.push(6)\n    print \"\{e[1]\}\"\n", "list_declared_text_then_int")).to_equal("6\n")
+            step("float then int on empty list")
+            expect(ae_run("fn main():\n    var f: list = []\n    f.push(2.5)\n    f.push(6)\n    print \"\{f[0]\} \{f[1]\}\"\n", "list_declared_float_then_int")).to_equal("2.5 6\n")
+            step("reassign declared list after text push")
+            expect(ae_run("fn main():\n    var d: list = []\n    d.push(\"k\")\n    d = [\"a\", 6]\n    print \"\{d[0]\} \{d[1]\}\"\n", "list_declared_reassign_after_text")).to_equal("a 6\n")

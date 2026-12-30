@@ -8,7 +8,7 @@ use simple_parser::{self as ast, Expr, Span};
 use crate::hir::lower::context::FunctionContext;
 use crate::hir::lower::deprecation_warning::DeprecationWarning;
 use crate::hir::lower::error::{LowerError, LowerResult};
-use crate::hir::lower::lowerer::{LiteralRange, Lowerer};
+use crate::hir::lower::lowerer::{BorrowedParam, LiteralRange, Lowerer};
 use crate::hir::types::*;
 use crate::value::{BUILTIN_JOIN, BUILTIN_REPLY, BUILTIN_SPAWN};
 
@@ -230,16 +230,40 @@ impl Lowerer {
         function: &HirExpr,
         args: &[ast::Argument],
     ) -> LowerResult<Vec<Option<TypeId>>> {
-        if !args.iter().any(|arg| matches!(arg.value, Expr::Array(_) | Expr::ArrayRepeat { .. }))
-            || args.iter().any(|arg| matches!(arg.value, Expr::Spread(_)))
-        {
+        if args.iter().any(|arg| matches!(arg.value, Expr::Spread(_))) {
             return Ok(Vec::new());
         }
         let fn_ty = self.global_fn_value_type(function).unwrap_or(function.ty);
         let Some(HirType::Function { params, .. }) = self.module.types.get(fn_ty) else { return Ok(Vec::new()) };
-        let target = |i: usize| params.get(i).copied().filter(|t| matches!(self.module.types.get(*t), Some(HirType::Array { .. })));
+        let is_float_or_opt_float = |t: TypeId| {
+            matches!(t, TypeId::F32 | TypeId::F64)
+                || matches!(
+                    self.option_payload(t).or_else(|| self.optional_enum_payload_inner(t)),
+                    Some(TypeId::F32 | TypeId::F64)
+                )
+        };
+        let target = |i: usize| {
+            params.get(i).copied().filter(|t| {
+                *t == TypeId::BOOL
+                    || is_float_or_opt_float(*t)
+                    || matches!(self.module.types.get(*t), Some(HirType::Array { .. }))
+            })
+        };
         if args.iter().all(|arg| arg.name.is_none()) {
-            return Ok((0..args.len()).map(target).collect());
+            let targets: Vec<Option<TypeId>> = (0..args.len())
+                .map(|i| {
+                    let t = target(i)?;
+                    if t == TypeId::BOOL
+                        || is_float_or_opt_float(t)
+                        || matches!(args[i].value, Expr::Array(_) | Expr::ArrayRepeat { .. })
+                    {
+                        Some(t)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            return Ok(targets);
         }
         let (Expr::Identifier(name), HirExprKind::Global(symbol)) = (callee, &function.kind) else { return Ok(Vec::new()) };
         let names = self.fn_param_names.get(symbol).or_else(|| {
@@ -251,7 +275,16 @@ impl Lowerer {
         let Some(names) = names else { return Ok(Vec::new()) };
         let mut by_source = vec![None; args.len()];
         for (i, slot) in Self::named_call_slots(name, names, args, std::iter::repeat(()))?.into_iter().enumerate() {
-            if let Some((source, ())) = slot { by_source[source] = target(i); }
+            if let Some((source, ())) = slot {
+                if let Some(t) = target(i) {
+                    if t == TypeId::BOOL
+                        || is_float_or_opt_float(t)
+                        || matches!(args[source].value, Expr::Array(_) | Expr::ArrayRepeat { .. })
+                    {
+                        by_source[source] = Some(t);
+                    }
+                }
+            }
         }
         Ok(by_source)
     }
@@ -269,6 +302,26 @@ impl Lowerer {
             ret: function.return_type,
         };
         let ty = self.module.types.register(fn_ty);
+        let resolved_project_row = self.project_borrowed_params.as_ref().and_then(|project| {
+            project.functions.get(symbol).or_else(|| {
+                (!self.own_declared_function_names.contains(symbol))
+                    .then(|| {
+                        self.qualified_import_functions
+                            .as_ref()
+                            .and_then(|m| m.get(symbol))
+                            .and_then(|mangled| project.functions.get(mangled))
+                    })
+                    .flatten()
+            })
+        });
+        if let Some(row) = resolved_project_row
+            .cloned()
+            .or_else(|| self.fn_param_borrowed.get(symbol).cloned())
+        {
+            if row.iter().any(Option::is_some) {
+                self.fn_type_borrowed_params.insert(ty, row);
+            }
+        }
         self.global_fn_value_type_memo.insert(symbol.to_string(), ty);
         if self.unannotated_fn_results.contains_key(symbol) {
             self.unannotated_fn_value_owner.insert(ty, symbol.to_string());
@@ -859,8 +912,16 @@ impl Lowerer {
         else {
             return None;
         };
+        let slot_borrowed = self.fn_type_borrowed_params.get(&slot).cloned();
+        let value_borrowed = self.fn_type_borrowed_params.get(&value).cloned();
         let slot = self.module.types.register(HirType::Function { params: ps, ret: TypeId::ANY });
         let value = self.module.types.register(HirType::Function { params: pv, ret: TypeId::ANY });
+        if let Some(row) = slot_borrowed {
+            self.fn_type_borrowed_params.insert(slot, row);
+        }
+        if let Some(row) = value_borrowed {
+            self.fn_type_borrowed_params.insert(value, row);
+        }
         Some((slot, value))
     }
 
@@ -1167,17 +1228,23 @@ impl Lowerer {
     }
 
     pub(super) fn arg_needs_presence_narrowing(&self, arg: &HirExpr, ctx: &FunctionContext) -> bool {
-        matches!(arg.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
+        self.is_slot_yielding_array_accessor(arg)
+            || self.yields_array_accessor(arg)
+            || self.is_scalar_join_with_nil(arg)
+            || matches!(arg.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
+            || Self::tested_accessor_subject(arg, ctx).is_some()
             || self.guarded_sequence_inner(arg, ctx).is_some()
             || self.guarded_payload_inner(arg, ctx).is_some()
     }
 
+    /// Gives each argument the form its declared slot takes, and refuses a
+    /// direct `a.pop()` for a plain slot. `args_hir` is in slot order.
     pub(super) fn narrow_method_args_for_key(
-        &self,
+        &mut self,
         key: &str,
         args_hir: &mut [HirExpr],
         ctx: &mut FunctionContext,
-    ) {
+    ) -> LowerResult<()> {
         for (i, arg) in args_hir.iter_mut().enumerate() {
             if !self.arg_needs_presence_narrowing(arg, ctx) {
                 continue;
@@ -1188,29 +1255,28 @@ impl Lowerer {
                 .and_then(|slots| slots.get(i))
                 .copied()
                 .unwrap_or(false);
-            if is_opt {
-                *arg = Self::narrowed_view_retarget(arg.clone(), true, ctx);
+            let name = self.method_param_type_names.get(key).and_then(|names| names.get(i)?.as_deref());
+            let inner = name.and_then(|n| self.lookup_type_resolving_alias(n));
+            if is_opt || inner.is_some_and(|ty| self.is_optional_source_type(ty)) {
+                let payload = inner.and_then(|ty| self.option_payload(ty)).or(inner);
+                *arg = self.optional_slot_value(arg.clone(), payload, ctx);
             } else if self.is_non_optional_trait_method_param(key, i) {
                 *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
-            } else if let Some(slot_ty) = self
-                .method_param_type_names
-                .get(key)
-                .and_then(|names| names.get(i))
-                .and_then(|n| n.as_deref())
-                .and_then(|n| self.module.types.lookup(n))
-            {
+            } else if let Some(slot_ty) = inner {
+                self.reject_accessor_argument(slot_ty, arg, i, key)?;
                 *arg = self.narrowed_value_for_slot(arg.clone(), slot_ty, ctx);
             }
         }
+        Ok(())
     }
 
     pub(super) fn narrow_fn_args_for_symbol(
-        &self,
+        &mut self,
         symbol: &str,
         fallback_symbol: Option<&str>,
         args_hir: &mut [HirExpr],
         ctx: &mut FunctionContext,
-    ) {
+    ) -> LowerResult<()> {
         let key = if self.fn_param_type_names.contains_key(symbol) {
             symbol
         } else if let Some(fb) = fallback_symbol.filter(|fb| self.fn_param_type_names.contains_key(*fb)) {
@@ -1222,7 +1288,7 @@ impl Lowerer {
             .imported_function_value_types
             .get(key)
             .and_then(|ty| match self.module.types.get(*ty) {
-                Some(HirType::Function { params, .. }) => Some(params.as_slice()),
+                Some(HirType::Function { params, .. }) => Some(params.clone()),
                 _ => None,
             });
         for (i, arg) in args_hir.iter_mut().enumerate() {
@@ -1235,21 +1301,23 @@ impl Lowerer {
                 .and_then(|slots| slots.get(i))
                 .copied()
                 .unwrap_or(false);
-            if is_opt {
-                *arg = Self::narrowed_view_retarget(arg.clone(), true, ctx);
+            let name = self.fn_param_type_names.get(key).and_then(|names| names.get(i)?.as_deref());
+            let resolved_slot = name
+                .and_then(|n| self.lookup_type_resolving_alias(n))
+                .or_else(|| fn_params.as_ref().and_then(|p| p.get(i).copied()));
+            if is_opt || resolved_slot.is_some_and(|ty| self.is_optional_source_type(ty)) {
+                let payload = resolved_slot
+                    .and_then(|ty| self.option_payload(ty))
+                    .or(resolved_slot);
+                *arg = self.optional_slot_value(arg.clone(), payload, ctx);
             } else if self.is_non_optional_trait_param(key, i) {
                 *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
-            } else if let Some(slot_ty) = self
-                .fn_param_type_names
-                .get(key)
-                .and_then(|names| names.get(i))
-                .and_then(|n| n.as_deref())
-                .and_then(|n| self.module.types.lookup(n))
-                .or_else(|| fn_params.and_then(|p| p.get(i).copied()))
-            {
+            } else if let Some(slot_ty) = resolved_slot {
+                self.reject_accessor_argument(slot_ty, arg, i, key)?;
                 *arg = self.narrowed_value_for_slot(arg.clone(), slot_ty, ctx);
             }
         }
+        Ok(())
     }
 
     pub(super) fn lower_call(
@@ -1258,7 +1326,7 @@ impl Lowerer {
         args: &[ast::Argument],
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
-        let _ = self.expected_target_type.take();
+        let call_expected_target = self.expected_target_type.take();
         let orig_callee = callee;
         let callee = match callee {
             Expr::GenericInst { expr, .. } => expr.as_ref(),
@@ -1320,7 +1388,29 @@ impl Lowerer {
                         kind: HirExprKind::Global(name.clone()),
                         ty: TypeId::ANY,
                     });
-                    let args_hir = self.lower_call_args(args, ctx)?;
+                    let expected_some_float_inner = if name == "Some" {
+                        call_expected_target
+                            .and_then(|ty| {
+                                self.option_payload(ty)
+                                    .or_else(|| self.optional_enum_payload_inner(ty))
+                            })
+                            .filter(|inner| matches!(*inner, TypeId::F32 | TypeId::F64))
+                    } else {
+                        None
+                    };
+                    let mut args_hir = if let Some(inner) = expected_some_float_inner {
+                        let prev = std::mem::replace(&mut self.expected_target_type, Some(inner));
+                        let lowered = self.lower_call_args(args, ctx);
+                        self.expected_target_type = prev;
+                        lowered?
+                    } else {
+                        self.lower_call_args(args, ctx)?
+                    };
+                    if let Some(inner) = expected_some_float_inner {
+                        if let Some(arg) = args_hir.pop() {
+                            args_hir.push(self.coerce_numeric_for_float_slot(arg, inner));
+                        }
+                    }
                     // Keep an already-known function or nominal record payload
                     // on Some, including record variables and call results.
                     // Otherwise `Some(owned)` binds ANY and a later field read
@@ -1390,23 +1480,25 @@ impl Lowerer {
                 return Ok(Self::finish_struct_init(TypeId::ANY, fields_hir, binding));
             }
 
+            let builtin_name = self.resolve_function_alias(name).unwrap_or(name.as_str()).to_string();
+
             // Handle special async/generator builtins
-            if let Some(result) = self.lower_async_builtin(name, args, ctx)? {
+            if let Some(result) = self.lower_async_builtin(&builtin_name, args, ctx)? {
                 return Ok(result);
             }
 
             // Handle I/O builtins
-            if let Some(result) = self.lower_io_builtin(name, args, ctx)? {
+            if let Some(result) = self.lower_io_builtin(&builtin_name, args, ctx)? {
                 return Ok(result);
             }
 
             // Handle math/conversion builtins
-            if let Some(result) = self.lower_utility_builtin(name, args, ctx)? {
+            if let Some(result) = self.lower_utility_builtin(&builtin_name, args, ctx)? {
                 return Ok(result);
             }
 
             // Handle the abort builtin
-            if let Some(result) = self.lower_abort_builtin(name, args, ctx)? {
+            if let Some(result) = self.lower_abort_builtin(&builtin_name, args, ctx)? {
                 return Ok(result);
             }
 
@@ -1423,6 +1515,18 @@ impl Lowerer {
                             || self.imported_function_names.contains(resolved)
                     })
                 || self.flatten_call_site_candidates(name).is_some();
+
+            // `len(x)` is `x.len()`. Without this it reached the generic runtime
+            // call, whose untyped result was read as a tagged value: `len("abc")`
+            // became nil.
+            if builtin_name == "len"
+                && args.len() == 1
+                && args[0].name.is_none()
+                && !has_user_binding
+                && !self.extern_fn_names.contains(name)
+            {
+                return self.lower_method_call(&args[0].value, "len", &[], ctx);
+            }
 
             // Check for spawn
             if name == BUILTIN_SPAWN && args.len() == 1 && !has_user_binding {
@@ -1557,20 +1661,41 @@ impl Lowerer {
         }
         // Preserve the resolved symbol even before its body has been lowered:
         // forward and recursive callees can still carry a scalar return type.
+        // A local or parameter (`HirExprKind::Local`) shadows any global or
+        // extern function of the same name: its return type comes strictly from
+        // its own `HirType::Function` (or optional `Function`) annotation, else `ANY`.
         let ret_ty = match (&func_hir.kind, callee) {
+            (HirExprKind::Local(_), _) => match self.module.types.get(func_hir.ty) {
+                Some(HirType::Function { ret, .. }) => *ret,
+                Some(HirType::Pointer { inner, .. }) => match self.module.types.get(*inner) {
+                    Some(HirType::Function { ret, .. }) => *ret,
+                    _ => TypeId::ANY,
+                },
+                Some(HirType::Enum { name, type_bindings, .. }) if name == "Option" => type_bindings
+                    .get("T")
+                    .and_then(|p| self.module.types.get(*p))
+                    .and_then(|t| match t {
+                        HirType::Function { ret, .. } => Some(*ret),
+                        _ => None,
+                    })
+                    .unwrap_or(TypeId::ANY),
+                _ => TypeId::ANY,
+            },
             (HirExprKind::Global(symbol), Expr::Identifier(_)) => {
                 self.call_return_type(&Expr::Identifier(symbol.clone()), func_hir.ty)
             }
             _ => self.call_return_type(callee, func_hir.ty),
         };
         let resolved_callee_symbol = match (&func_hir.kind, callee) {
+            (HirExprKind::Local(_), _) => None,
             (HirExprKind::Global(symbol), Expr::Identifier(_)) => Some(symbol.as_str()),
             (_, Expr::Identifier(name)) => Some(name.as_str()),
             (HirExprKind::Global(symbol), _) => Some(symbol.as_str()),
             _ => None,
         };
-        let ret_ty = match callee {
-            Expr::Identifier(name) => self.owner_scoped_extern_return(name).unwrap_or(ret_ty),
+        let ret_ty = match (&func_hir.kind, callee) {
+            (HirExprKind::Local(_), _) => ret_ty,
+            (_, Expr::Identifier(name)) => self.owner_scoped_extern_return(name).unwrap_or(ret_ty),
             _ => ret_ty,
         };
         let erased_ret_ty = ret_ty;
@@ -1639,11 +1764,17 @@ impl Lowerer {
                         let param_tys = param_tys.clone();
                         out.push(self.lower_lambda_with_param_types(params, body, *capture_all, ctx, &param_tys)?);
                     }
-                    (Expr::Array(_) | Expr::ArrayRepeat { .. }, _) if array_targets.get(i).copied().flatten().is_some() => {
-                        let saved = std::mem::replace(&mut self.expected_target_type, array_targets[i]);
+                    (_, _) if array_targets.get(i).copied().flatten().is_some() => {
+                        let target_ty = array_targets[i];
+                        let saved = std::mem::replace(&mut self.expected_target_type, target_ty);
                         let result = self.lower_expr(&arg.value, ctx);
                         self.expected_target_type = saved;
-                        out.push(result?);
+                        let lowered = result?;
+                        let lowered = match target_ty {
+                            Some(slot) => self.coerce_numeric_for_float_slot(lowered, slot),
+                            None => lowered,
+                        };
+                        out.push(lowered);
                     }
                     _ => out.push(self.lower_expr(&arg.value, ctx)?),
                 }
@@ -1675,8 +1806,7 @@ impl Lowerer {
         // A presence-narrowed name passed positionally takes the form its
         // parameter declares: the Option for `T?`, the payload for `T` or a
         // non-optional trait slot (whose `TypeId` is erased to `ANY`).
-        let mut args_hir = if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
-            && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+        let mut args_hir = if args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
             && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
         {
             let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
@@ -1843,6 +1973,26 @@ impl Lowerer {
             if args.iter().all(|a| a.name.is_none()) {
                 if let Some(params) = params {
                     self.fill_omitted_default_args(symbol, &params, &mut args_hir, ctx)?;
+                    let names = self.fn_param_names.get(symbol).or_else(|| {
+                        if own { return None; }
+                        self.current_file.as_ref().and_then(|path| {
+                            self.imported_fn_param_names
+                                .get(&crate::interpreter::normalize_path_key(path))
+                                .and_then(|contracts| contracts.get(name))
+                        })
+                    });
+                    if let Some(names) = names {
+                        let has_spread = args.iter().any(|a| matches!(a.value, Expr::Spread(_)));
+                        let inject_flags = self.fn_inject_params.get(symbol).map(|v| v.as_slice());
+                        Self::check_positional_call_arity_with_inject(
+                            symbol,
+                            names,
+                            Some(&params),
+                            inject_flags,
+                            args_hir.len(),
+                            has_spread,
+                        )?;
+                    }
                 }
             } else if let Some(params) = params {
                 // Named arguments: map every argument onto its declared slot
@@ -1890,7 +2040,7 @@ impl Lowerer {
                         .map(|names| {
                             names
                                 .iter()
-                                .map(|n| n.as_deref().and_then(|n| self.module.types.lookup(n)))
+                                .map(|n| n.as_deref().and_then(|n| self.lookup_type_resolving_alias(n)))
                                 .collect()
                         })
                         .unwrap_or_default(),
@@ -1909,20 +2059,19 @@ impl Lowerer {
                 _ => None,
             };
             let optional_slots = match callee_symbol {
-                Some(symbol) if is_forward_callee => self.fn_param_optional_slots.get(symbol).map(Vec::as_slice),
+                Some(symbol) if is_forward_callee => self.fn_param_optional_slots.get(symbol).cloned(),
                 _ => None,
             };
             // Only now do named arguments (and forward-declared callees) have
             // the same order as the slots.
-            if !ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty() {
+            if args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx)) {
                 for (i, arg) in args_hir.iter_mut().enumerate() {
                     let slot = slot_types.get(i).and_then(|s| *s);
                     let is_trait_slot = callee_symbol.is_some_and(|sym| self.is_non_optional_trait_param(sym, i));
-                    if (slot.is_some() || is_trait_slot) && self.arg_needs_presence_narrowing(arg, ctx) {
-                        *arg = if is_forward_callee
-                            && optional_slots.and_then(|s| s.get(i)).copied().unwrap_or(false)
-                        {
-                            Self::narrowed_view_retarget(arg.clone(), true, ctx)
+                    let is_optional = is_forward_callee && optional_slots.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(false);
+                    if (slot.is_some() || is_optional || is_trait_slot) && self.arg_needs_presence_narrowing(arg, ctx) {
+                        *arg = if is_optional {
+                            self.optional_slot_value(arg.clone(), slot, ctx)
                         } else if is_trait_slot {
                             self.narrowed_value_for_trait_slot(arg.clone(), ctx)
                         } else if let Some(ty) = slot {
@@ -1933,13 +2082,20 @@ impl Lowerer {
                     }
                 }
             }
+            let is_extern_callee = callee_symbol.is_some_and(|symbol| self.extern_fn_names.contains(symbol))
+                || matches!(callee, Expr::Identifier(name) if self.extern_fn_names.contains(name));
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
-                    if !optional_slots.and_then(|s| s.get(i)).copied().unwrap_or(false) {
+                    if !optional_slots.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(false) {
                         self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
+                        self.reject_accessor_argument(*pty, arg, i, callee_name)?;
+                        self.census_option_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1), ctx)?;
                     }
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
+                    if !is_extern_callee {
+                        self.reject_scalar_for_struct_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1), Some(ctx))?;
+                    }
                     self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                 }
             }
@@ -2000,6 +2156,257 @@ impl Lowerer {
         Ok(self.instantiate_generic_call(call, ret_ty))
     }
 
+    /// `f(place)` for a parameter `p: &mut T`: the callee leaves the final value
+    /// of `p` in the runtime's out slots, and the caller stores it into `place`
+    /// after the call. A list or a value struct needs none of this: the callee
+    /// writes the caller's own block.
+    /// `HirType::Function` type of a callable struct field (`holder.cb`), if
+    /// `call`'s receiver is a struct whose field named `method` holds a function.
+    fn callable_struct_field_fn_type(&self, receiver: &HirExpr, method: &str) -> Option<TypeId> {
+        let mut owner = receiver.ty;
+        while let Some(HirType::Pointer { inner, .. }) = self.module.types.get(owner) {
+            owner = *inner;
+        }
+        let Some(HirType::Struct { fields, .. }) = self.module.types.get(owner) else {
+            return None;
+        };
+        let (_, field_ty) = fields.iter().find(|(field_name, _)| field_name == method)?;
+        matches!(self.module.types.get(*field_ty), Some(HirType::Function { .. })).then_some(*field_ty)
+    }
+
+    pub(super) fn write_back_borrowed_args(&mut self, mut call: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+        let row = self.borrowed_params_of_call(&call, ctx);
+        // The position of the first argument among the callee's parameters.
+        // Callable struct fields (`holder.cb(n)`) carry no `self` argument.
+        let (first, args) = match &mut call.kind {
+            HirExprKind::Call { args, .. } => (0, args),
+            HirExprKind::MethodCall { receiver, method, args, .. } => {
+                let is_field = self.callable_struct_field_fn_type(receiver, method).is_some();
+                (if is_field { 0 } else { 1 }, args)
+            }
+            _ => return call,
+        };
+        let mut stores = Vec::new();
+        for (index, (arg, borrowed)) in args.iter_mut().zip(row).enumerate() {
+            let Some(borrowed) = borrowed else {
+                continue;
+            };
+            let place = match &mut arg.kind {
+                HirExprKind::Ref(place) => place.as_mut(),
+                _ => arg,
+            };
+            if self.borrow_writes_in_place(&borrowed, place.ty) {
+                continue;
+            }
+            if let Some(target) = Self::place_again(place, ctx) {
+                let ty = target.ty;
+                stores.push(HirStmt::Assign {
+                    target,
+                    value: HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_mut_param_take".to_string(),
+                            args: vec![HirExpr {
+                                kind: HirExprKind::Integer((first + index) as i64),
+                                ty: TypeId::I64,
+                            }],
+                        },
+                        ty,
+                    },
+                });
+            }
+        }
+        if stores.is_empty() {
+            return call;
+        }
+        let ty = call.ty;
+        if ty == TypeId::VOID {
+            stores.insert(0, HirStmt::Expr(call));
+        } else {
+            let local_index = ctx.add_local(
+                format!("$borrowed_result_{}", ctx.locals.len()),
+                ty,
+                simple_parser::ast::Mutability::Immutable,
+            );
+            stores.insert(
+                0,
+                HirStmt::Let {
+                    local_index,
+                    ty,
+                    value: Some(call),
+                },
+            );
+            stores.push(HirStmt::Expr(HirExpr {
+                kind: HirExprKind::Local(local_index),
+                ty,
+            }));
+        }
+        HirExpr {
+            kind: HirExprKind::Block(stores),
+            ty,
+        }
+    }
+
+    /// The `&mut` parameters of the callee, one entry per argument (see
+    /// `fn_param_borrowed`). Empty for an extern function or an unknown callee.
+    fn borrowed_params_of_call(&self, call: &HirExpr, ctx: &FunctionContext) -> Vec<Option<BorrowedParam>> {
+        match &call.kind {
+            HirExprKind::Call { func, args } => {
+                let HirExprKind::Global(symbol) = &func.kind else {
+                    return self
+                        .fn_type_borrowed_params
+                        .get(&func.ty)
+                        .cloned()
+                        .unwrap_or_default();
+                };
+                if self.extern_fn_names.contains(symbol) {
+                    return Vec::new();
+                }
+                if let Some(project) = self.project_borrowed_params.as_ref() {
+                    if let Some(row) = project.functions.get(symbol) {
+                        return row.clone();
+                    }
+                    if !self.own_declared_function_names.contains(symbol) {
+                        if let Some(mangled) = self.qualified_import_functions.as_ref().and_then(|m| m.get(symbol)) {
+                            if let Some(row) = project.functions.get(mangled) {
+                                return row.clone();
+                            }
+                        }
+                    }
+                }
+                if let Some(row) = self.fn_param_borrowed.get(symbol) {
+                    return row.clone();
+                }
+                if let Some(row) = self.method_param_borrowed.get(symbol) {
+                    let mut row = row.clone();
+                    // An instance method called by name takes `self` first.
+                    if args.len() == row.len() + 1 {
+                        row.insert(0, None);
+                    }
+                    return row;
+                }
+                Vec::new()
+            }
+            HirExprKind::MethodCall { receiver, method, .. } => {
+                if let Some(field_fn_ty) = self.callable_struct_field_fn_type(receiver, method) {
+                    return self
+                        .fn_type_borrowed_params
+                        .get(&field_fn_ty)
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                let mut owner = receiver.ty;
+                while let Some(HirType::Pointer { inner, .. }) = self.module.types.get(owner) {
+                    owner = *inner;
+                }
+                let Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) = self.module.types.get(owner) else {
+                    if let Some((trait_name, _, _)) = self.trait_method_param_rows(receiver, method, ctx) {
+                        let bare = trait_name.rsplit('.').next().unwrap_or(&trait_name);
+                        return self
+                            .method_param_borrowed
+                            .get(&format!("{bare}.{method}"))
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                    return Vec::new();
+                };
+                let bare = name.rsplit('.').next().unwrap_or(name);
+                self.method_param_borrowed
+                    .get(&format!("{bare}.{method}"))
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A list or a value struct: the callee's parameter is the caller's block.
+    /// The declaration of the callee says so too, for a `ty` that is unknown
+    /// here (a struct that this file does not import).
+    fn borrow_writes_in_place(&self, borrowed: &BorrowedParam, ty: TypeId) -> bool {
+        let declared = match borrowed {
+            BorrowedParam::Generic | BorrowedParam::WriteBack => return false,
+            BorrowedParam::List | BorrowedParam::InPlace => return true,
+            BorrowedParam::Named(name) => {
+                let local_resolved = self.module.type_is_value_kind(name).or_else(|| {
+                    self.module.types.lookup(name).and_then(|tid| match self.module.types.get(tid) {
+                        Some(HirType::Array { .. }) => Some(true),
+                        Some(HirType::Struct { name: target, .. }) => self.module.type_is_value_kind(target),
+                        _ => None,
+                    })
+                });
+                let project = self
+                    .project_borrowed_params
+                    .as_ref()
+                    .and_then(|project| project.value_kinds.get(name))
+                    .copied();
+                local_resolved.or(project) == Some(true)
+            }
+            BorrowedParam::Other => false,
+        };
+        declared || match self.module.types.get(ty) {
+            Some(HirType::Array { .. }) => true,
+            Some(HirType::Struct { name, .. }) => self.module.type_is_value_kind(name) == Some(true),
+            _ => false,
+        }
+    }
+
+    /// `place` once more, as the target of a store after the call. An index is
+    /// evaluated once: `place` keeps its value in a local. `None` when `place`
+    /// is no variable, field or element.
+    fn place_again(place: &mut HirExpr, ctx: &mut FunctionContext) -> Option<HirExpr> {
+        let ty = place.ty;
+        let kind = match &mut place.kind {
+            HirExprKind::Local(_) | HirExprKind::Global(_) => return Some(place.clone()),
+            HirExprKind::FieldAccess { receiver, field_index } => HirExprKind::FieldAccess {
+                receiver: Box::new(Self::place_again(receiver, ctx)?),
+                field_index: *field_index,
+            },
+            HirExprKind::Index { receiver, index } => {
+                let receiver = Box::new(Self::place_again(receiver, ctx)?);
+                if !matches!(index.kind, HirExprKind::Integer(_) | HirExprKind::String(_)) {
+                    let index_ty = index.ty;
+                    let local_idx = ctx.add_local(
+                        format!("$borrowed_index_{}", ctx.locals.len()),
+                        index_ty,
+                        simple_parser::ast::Mutability::Immutable,
+                    );
+                    let value = std::mem::replace(
+                        index.as_mut(),
+                        HirExpr {
+                            kind: HirExprKind::Nil,
+                            ty: TypeId::NIL,
+                        },
+                    );
+                    let local = HirExpr {
+                        kind: HirExprKind::Local(local_idx),
+                        ty: index_ty,
+                    };
+                    **index = HirExpr {
+                        kind: HirExprKind::LetIn {
+                            local_idx,
+                            value: Box::new(value),
+                            body: Box::new(local.clone()),
+                        },
+                        ty: index_ty,
+                    };
+                    return Some(HirExpr {
+                        kind: HirExprKind::Index {
+                            receiver,
+                            index: Box::new(local),
+                        },
+                        ty,
+                    });
+                }
+                HirExprKind::Index {
+                    receiver,
+                    index: index.clone(),
+                }
+            }
+            _ => return None,
+        };
+        Some(HirExpr { kind, ty })
+    }
+
     /// Check only proven optional locals at their final argument position.
     /// An immutable match binding or local can carry an absent value even
     /// when the enclosing variant matched. Guarded views use the payload.
@@ -2012,8 +2419,11 @@ impl Lowerer {
         ctx: &FunctionContext,
     ) -> LowerResult<()> {
         let HirExprKind::Local(index) = arg.kind else { return Ok(()) };
+        let Some(arg_inner) = self.module.types.optional_inner(arg.ty) else {
+            return Ok(());
+        };
         if ctx.unsafe_depth != 0
-            || self.module.types.optional_inner(arg.ty) != Some(expected)
+            || (arg_inner != expected && !self.module.types.same_declared_type(arg_inner, expected))
             || ctx.presence_guarded.contains(&index)
             || ctx.narrowed_view_payloads.contains_key(&index)
             || !ctx.locals.get(index).is_some_and(|local| local.mutability == simple_parser::ast::Mutability::Immutable)
@@ -2307,6 +2717,62 @@ impl Lowerer {
     /// stage3 `lower_module` SIGSEGV on an omitted `[MirFunction] = []`).
     /// A slot without a default (a required parameter) stops the fill and is
     /// left to arity checking.
+    pub(super) fn check_positional_call_arity(
+        callee: &str,
+        names: &[String],
+        defaults: Option<&[Option<Expr>]>,
+        provided_len: usize,
+        has_spread: bool,
+    ) -> LowerResult<()> {
+        Self::check_positional_call_arity_with_inject(callee, names, defaults, None, provided_len, has_spread)
+    }
+
+    pub(super) fn check_positional_call_arity_with_inject(
+        callee: &str,
+        names: &[String],
+        defaults: Option<&[Option<Expr>]>,
+        inject_flags: Option<&[bool]>,
+        provided_len: usize,
+        has_spread: bool,
+    ) -> LowerResult<()> {
+        if has_spread {
+            return Ok(());
+        }
+        let expected_len = names.len();
+        if let Some(d) = defaults {
+            if d.len() != expected_len {
+                return Ok(());
+            }
+        }
+        if provided_len > expected_len {
+            return Err(LowerError::Unsupported(format!(
+                "function '{callee}' accepts at most {expected_len} argument(s), but {provided_len} were provided"
+            )));
+        }
+        if provided_len < expected_len {
+            let mut missing: Vec<&str> = Vec::new();
+            for (idx, name) in names.iter().enumerate().skip(provided_len) {
+                let has_default = defaults
+                    .and_then(|d| d.get(idx))
+                    .is_some_and(Option::is_some);
+                let is_injected = inject_flags
+                    .and_then(|flags| flags.get(idx))
+                    .copied()
+                    .unwrap_or(false);
+                if !has_default && !is_injected {
+                    missing.push(name.as_str());
+                }
+            }
+            if !missing.is_empty() {
+                return Err(LowerError::Unsupported(format!(
+                    "function '{callee}' requires argument(s) {}, but {provided_len} were provided",
+                    missing.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn fill_omitted_default_args(
         &mut self,
         callee: &str,
@@ -2332,6 +2798,30 @@ impl Lowerer {
             }
         }
         Ok(())
+    }
+
+    /// A trait method's default belongs to the implementation that runs (`impl` may
+    /// declare another one), so a receiver of unknown type -- typed by the trait, by a
+    /// bound, or not at all -- cannot omit it.
+    pub(super) fn reject_default_of_unknown_receiver(
+        &self,
+        receiver: TypeId,
+        method: &str,
+        args: &[ast::Argument],
+    ) -> LowerResult<()> {
+        match self.trait_defaulted_method_arity.get(method) {
+            Some(arity)
+                if args.len() < *arity
+                    && receiver == TypeId::ANY
+                    && !args.iter().any(|a| matches!(a.value, Expr::Spread(_))) =>
+            {
+                Err(LowerError::Unsupported(format!(
+                    "call to `.{method}` omits an argument whose default depends on the type of the receiver, \
+                     which is not known here; pass the argument explicitly"
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Named arguments on a METHOD call (`q.m(b: p, a: o)`, `Q.s(b:, a:)`):
@@ -2423,15 +2913,41 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         if let Some(callee_owner) = self.fn_param_default_owners.get(callee).cloned() {
             if callee_owner != self.current_function_owner {
-                let prev_owner = std::mem::replace(&mut self.current_function_owner, callee_owner);
-                let prev_scope = self.enter_flatten_struct_scope();
-                let res = self.lower_expr(expr, ctx);
-                self.module.types.replace_scope_aliases(prev_scope);
-                self.current_function_owner = prev_owner;
-                return res;
+                return self.lower_expr_in_owner_scope(callee_owner, expr, ctx);
             }
         }
         self.lower_expr(expr, ctx)
+    }
+
+    /// Lower `expr` as code of the module `owner`.
+    pub(in crate::hir::lower) fn lower_expr_in_owner_scope(
+        &mut self,
+        owner: Option<String>,
+        expr: &Expr,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let prev_owner = std::mem::replace(&mut self.current_function_owner, owner);
+        let prev_scope = self.enter_flatten_struct_scope();
+        let res = self.lower_expr(expr, ctx);
+        self.module.types.replace_scope_aliases(prev_scope);
+        self.current_function_owner = prev_owner;
+        res
+    }
+
+    /// Lower the `= default` of a field of `type_name` as code of the module that
+    /// declares the type: its names are never the constructing function's locals,
+    /// nor what the constructing module imports.
+    pub(super) fn lower_field_default(
+        &mut self,
+        type_name: &str,
+        expr: &Expr,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let owner = self.struct_field_default_owners.get(type_name).cloned().flatten();
+        let caller_names = std::mem::take(&mut ctx.local_map);
+        let res = self.lower_expr_in_owner_scope(owner, expr, ctx);
+        ctx.local_map = caller_names;
+        res
     }
 
     fn is_flattened_unit(&self) -> bool {
@@ -2703,10 +3219,28 @@ impl Lowerer {
         if matches!(self.module.types.get(struct_ty), Some(HirType::Bitfield { .. })) {
             return self.lower_bitfield_constructor(struct_ty, args, ctx);
         }
+        self.reject_initializer_construction(name, struct_ty, args.len())?;
         // Reorder named args to declared field slots and fill defaulted/omitted fields.
         let provided: Vec<(Option<&str>, &Expr)> = args.iter().map(|a| (a.name.as_deref(), &a.value)).collect();
         let (fields_hir, binding) = self.lower_struct_init_fields(name, struct_ty, &provided, None, ctx)?;
         Ok(Self::finish_struct_init(struct_ty, fields_hir, binding))
+    }
+
+    /// `T(args)` runs `T.__init__`, or a `new` of that arity without a return type
+    /// (`instantiate_class_with_def`). Compiled construction only stores `args` in the
+    /// fields, which skips that body and leaves its omitted parameters unset.
+    fn reject_initializer_construction(&self, name: &str, struct_ty: TypeId, arg_count: usize) -> LowerResult<()> {
+        let owner = self.module.types.get_type_name(struct_ty).unwrap_or(name);
+        let runs_new = self.initializer_new_types.contains(owner)
+            && self.method_param_names.get(&format!("{owner}.new")).is_some_and(|names| names.len() == arg_count);
+        if runs_new || self.method_param_names.contains_key(&format!("{owner}.__init__")) {
+            return Err(LowerError::Unsupported(format!(
+                "construction `{name}(...)` runs the initializer `{}` of the class, which compiled code cannot do; \
+                 use a `static fn` that returns the object",
+                if runs_new { "new" } else { "__init__" }
+            )));
+        }
+        Ok(())
     }
 
     /// Lower a PAREN-form struct-update construction `S(..base, field: v)`.
@@ -3071,7 +3605,26 @@ impl Lowerer {
             // doc/08_tracking/bug/numeric_builtins_hardcode_i64_result_type_2026-08-10.md
             "abs" | "min" | "max" | "sqrt" | "floor" | "ceil" | "pow" => {
                 let args_hir = self.lower_call_args(args, ctx)?;
-                let ret_ty = Self::numeric_builtin_result_ty(&args_hir);
+                let ret_ty = if matches!(name, "min" | "max")
+                    && !args_hir.is_empty()
+                    && args_hir.iter().all(|a| {
+                        matches!(
+                            a.ty,
+                            TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+                        )
+                    }) {
+                    if args_hir.iter().any(|a| a.ty == TypeId::U64) {
+                        TypeId::U64
+                    } else if args_hir.iter().any(|a| a.ty == TypeId::U32) {
+                        TypeId::U32
+                    } else if args_hir.iter().any(|a| a.ty == TypeId::U16) {
+                        TypeId::U16
+                    } else {
+                        TypeId::U8
+                    }
+                } else {
+                    Self::numeric_builtin_result_ty(&args_hir)
+                };
                 Ok(Some(HirExpr {
                     kind: HirExprKind::BuiltinCall {
                         name: name.to_string(),
@@ -3094,7 +3647,15 @@ impl Lowerer {
             // interpreter_call/mod.rs; both are fenced now, and this name is
             // listed in `PRELUDE_UNSHADOWABLE`.)
             // doc/08_tracking/bug/prelude_builtins_rebindable_by_transitive_import_2026-08-10.md
-            "exit" => Ok(Some(self.lower_builtin_call("rt_exit", args, TypeId::NIL, ctx)?)),
+            //
+            // Exception: when the current module itself declares `extern fn exit`
+            // (e.g. `core_process.spl` / `core_string.spl`), keep the direct call
+            // to `exit` so `rt_exit` calls libc `exit` instead of recursing into
+            // itself and overflowing the stack.
+            // Bug: seed_built_simple_core_rt_exit_calls_itself_2026-12-25
+            "exit" if !(self.local_globals.contains("exit") && self.extern_fn_names.contains("exit")) => {
+                Ok(Some(self.lower_builtin_call("rt_exit", args, TypeId::NIL, ctx)?))
+            }
             // Option/Result constructors (needed for stdlib)
             "Some" | "Ok" => {
                 // Wrap value in Some/Ok variant - return ANY since it's a generic wrapper
@@ -3163,6 +3724,184 @@ impl Lowerer {
         Ok(())
     }
 
+    fn has_function_in_scope(&self, name: &str, ctx: &FunctionContext) -> bool {
+        ctx.lookup(name).is_some()
+            || self.globals.contains_key(name)
+            || self.fn_param_names.contains_key(name)
+            || self.imported_function_value_types.contains_key(name)
+            || self.declared_function_value_types.contains_key(name)
+            || self.module.functions.iter().any(|f| f.name == name)
+    }
+
+    fn normalize_kernel_launch_dim(&mut self, dim: HirExpr, which: &str) -> LowerResult<HirExpr> {
+        let is_int_ty = |ty: TypeId| {
+            matches!(
+                ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        };
+        if is_int_ty(dim.ty) {
+            let x_i64 = if dim.ty == TypeId::I64 {
+                dim
+            } else {
+                HirExpr {
+                    kind: HirExprKind::Cast {
+                        expr: Box::new(dim),
+                        target: TypeId::I64,
+                    },
+                    ty: TypeId::I64,
+                }
+            };
+            let one = HirExpr {
+                kind: HirExprKind::Integer(1),
+                ty: TypeId::I64,
+            };
+            let tuple_ty = self
+                .module
+                .types
+                .register(HirType::Tuple(vec![TypeId::I64, TypeId::I64, TypeId::I64]));
+            return Ok(HirExpr {
+                kind: HirExprKind::Tuple(vec![x_i64, one.clone(), one]),
+                ty: tuple_ty,
+            });
+        }
+        if matches!(
+            self.module.types.get(dim.ty),
+            Some(HirType::Tuple(elems))
+                if elems.len() == 3 && elems.iter().all(|e| is_int_ty(*e) || *e == TypeId::ANY)
+        ) {
+            return Ok(dim);
+        }
+        Err(LowerError::Unsupported(format!(
+            "kernel launch `<<<>>>` {which} must be an int or a 3-tuple of ints, got {}",
+            self.type_display_name(dim.ty)
+        )))
+    }
+
+    /// Lower `kernel<<<grid: g, block: b[, stream: s][, shared: n]>>>(args)` to
+    /// the host executor `gpu_launch_emulated(grid, block, \ -> kernel(args))`
+    /// matching interpreter `eval_kernel_launch` semantics.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_kernel_launch(
+        &mut self,
+        kernel: &Expr,
+        grid: &Expr,
+        block: &Expr,
+        stream: Option<&Expr>,
+        shared: Option<&Expr>,
+        args: &[ast::Argument],
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        const LAUNCHER: &str = "gpu_launch_emulated";
+        if !self.has_function_in_scope(LAUNCHER, ctx) {
+            return Err(LowerError::Unsupported(format!(
+                "kernel launch `<<<>>>` requires `use std.gc_async_mut.gpu_ops.*` (import `{LAUNCHER}`)"
+            )));
+        }
+
+        let grid_hir = self.lower_expr(grid, ctx)?;
+        let grid_tuple = self.normalize_kernel_launch_dim(grid_hir, "grid")?;
+        let block_hir = self.lower_expr(block, ctx)?;
+        let block_tuple = self.normalize_kernel_launch_dim(block_hir, "block")?;
+
+        let is_negative_int_literal = |expr: &HirExpr| -> bool {
+            match &expr.kind {
+                HirExprKind::Integer(n) => *n < 0,
+                HirExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    operand,
+                } => matches!(operand.kind, HirExprKind::Integer(n) if n > 0),
+                _ => false,
+            }
+        };
+
+        let mut pre_stmts = Vec::new();
+        if let Some(shared_expr) = shared {
+            let shared_hir = self.lower_expr(shared_expr, ctx)?;
+            let is_int = matches!(
+                shared_hir.ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::ANY
+            );
+            let is_neg_lit = is_negative_int_literal(&shared_hir);
+            if !is_int || is_neg_lit {
+                return Err(LowerError::Unsupported(format!(
+                    "kernel launch `<<<>>>` shared slot must be a non-negative int byte count, got {}",
+                    self.type_display_name(shared_hir.ty)
+                )));
+            }
+            pre_stmts.push(HirStmt::Expr(shared_hir));
+        }
+        if let Some(stream_expr) = stream {
+            let stream_hir = self.lower_expr(stream_expr, ctx)?;
+            let is_valid_ty = matches!(
+                stream_hir.ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::ANY
+            ) || matches!(
+                self.module.types.get(stream_hir.ty),
+                Some(HirType::Struct { fields, .. }) if fields.iter().any(|(name, _)| name == "handle")
+            );
+            let is_neg_lit = is_negative_int_literal(&stream_hir);
+            if !is_valid_ty || is_neg_lit {
+                return Err(LowerError::Unsupported(format!(
+                    "kernel launch `<<<>>>` stream slot must be a non-negative int handle or CudaStream, got {}",
+                    self.type_display_name(stream_hir.ty)
+                )));
+            }
+            pre_stmts.push(HirStmt::Expr(stream_hir));
+        }
+
+        let call_body = Expr::Call {
+            callee: Box::new(kernel.clone()),
+            args: args.to_vec(),
+        };
+        let closure_hir = self.lower_lambda(&[], &call_body, false, ctx)?;
+
+        let launcher_expr = Expr::Identifier(LAUNCHER.to_string());
+        let launcher_hir = self.lower_expr(&launcher_expr, ctx)?;
+        let ret_ty = self.call_return_type(&launcher_expr, launcher_hir.ty);
+        let ret_ty = if ret_ty == TypeId::ANY { TypeId::I64 } else { ret_ty };
+        let launch_call = HirExpr {
+            kind: HirExprKind::Call {
+                func: Box::new(launcher_hir),
+                args: vec![grid_tuple, block_tuple, closure_hir],
+            },
+            ty: ret_ty,
+        };
+
+        if pre_stmts.is_empty() {
+            Ok(launch_call)
+        } else {
+            pre_stmts.push(HirStmt::Expr(launch_call));
+            Ok(HirExpr {
+                kind: HirExprKind::Block(pre_stmts),
+                ty: ret_ty,
+            })
+        }
+    }
+
     /// Recognize gpu_*_x/y/z function calls as GPU intrinsics.
     fn lower_gpu_function_intrinsic(
         &mut self,
@@ -3170,6 +3909,18 @@ impl Lowerer {
         args: &[ast::Argument],
         ctx: &mut FunctionContext,
     ) -> LowerResult<Option<HirExpr>> {
+        // When running host/CPU code that imports `std.gc_async_mut.gpu_ops`,
+        // `gpu_global_id_x()` etc. are real Simple functions reading the
+        // host-emulation executor state updated by `gpu_launch_emulated`.
+        // Only lower to device GPU intrinsics inside `@gpu`/`@gpu_kernel`
+        // functions or when no non-extern Simple function of that name is in
+        // scope.
+        if !ctx.is_gpu_kernel
+            && !self.extern_fn_names.contains(name)
+            && self.has_function_in_scope(name, ctx)
+        {
+            return Ok(None);
+        }
         let (kind, dim) = match name {
             "gpu_global_id_x" => (GpuIntrinsicKind::GlobalId, 0u8),
             "gpu_global_id_y" => (GpuIntrinsicKind::GlobalId, 1),

@@ -1,0 +1,50 @@
+# Frames of a WebSocket client that arrive in pieces (RFC 6455 §5), for a server.
+#
+# ws_parse_frame answers None for a frame that is not complete and for one that
+# is wrong. A server that keeps the connection has to tell them apart.
+
+use std.http.ws.ws_frame.{
+    WsFrame, WS_FIN_BIT, WS_RSV1_BIT, WS_RSV2_BIT, WS_RSV3_BIT, WS_OPCODE_MASK, WS_OPCODE_PONG,
+    WS_MASK_BIT, WS_PAYLOAD_LEN_MASK, WS_MAX_CONTROL_PAYLOAD,
+    WS_CLOSE_PROTOCOL_ERROR, WS_CLOSE_MESSAGE_TOO_BIG,
+    ws_is_control_opcode, ws_is_data_opcode
+}
+use std.http.ws.ws_parser.{ws_parse_frame, ws_parse_frame_header}
+
+pub enum WsRead:
+    """`used`: the bytes of this frame, the next one starts behind them.
+    More: keep the bytes and read again. Bad: close with this status code."""
+    Frame(frame: WsFrame, used: i64)
+    More
+    Bad(close_code: i64)
+
+@allow(primitive_api)  # reason: received bytes, the place in them and a configured byte limit
+pub fn ws_read_frame(data: [u8], offset: i64, max_payload: i64) -> WsRead:
+    """The client frame that starts at `offset`. It is judged by its header, so
+    a frame that is wrong or too large is refused before its payload is there."""
+    if offset < 0:
+        return WsRead.Bad(WS_CLOSE_PROTOCOL_ERROR)
+    if data.len() < offset + 2:
+        return WsRead.More
+    val first: i64 = data[offset].to_i64()
+    val second: i64 = data[offset + 1].to_i64()
+    val opcode = first & WS_OPCODE_MASK
+    # No extension is agreed, so the reserved bits have no meaning.
+    if (first & (WS_RSV1_BIT | WS_RSV2_BIT | WS_RSV3_BIT)) != 0 or (second & WS_MASK_BIT) == 0:
+        return WsRead.Bad(WS_CLOSE_PROTOCOL_ERROR)
+    if ws_is_control_opcode(opcode):
+        if opcode > WS_OPCODE_PONG or (first & WS_FIN_BIT) == 0 or (second & WS_PAYLOAD_LEN_MASK) > WS_MAX_CONTROL_PAYLOAD:
+            return WsRead.Bad(WS_CLOSE_PROTOCOL_ERROR)
+    elif not ws_is_data_opcode(opcode):
+        return WsRead.Bad(WS_CLOSE_PROTOCOL_ERROR)
+    if val header = ws_parse_frame_header(data, offset):
+        if header.payload_len < 0:
+            return WsRead.Bad(WS_CLOSE_PROTOCOL_ERROR)
+        if header.payload_len > max_payload:
+            return WsRead.Bad(WS_CLOSE_MESSAGE_TOO_BIG)
+        if data.len() - header.payload_offset < header.payload_len:
+            return WsRead.More
+        if val frame = ws_parse_frame(data, offset):
+            return WsRead.Frame(frame, header.payload_offset + header.payload_len - offset)
+        return WsRead.Bad(WS_CLOSE_PROTOCOL_ERROR)
+    WsRead.More

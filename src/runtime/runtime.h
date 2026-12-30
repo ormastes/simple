@@ -407,7 +407,14 @@ int64_t  rt_value_unbox_int(int64_t value);
  * layout and its "UINT" magic are shared with the pure-Simple twin
  * src/runtime/simple_core/core_values.spl. */
 int64_t  rt_value_u64(int64_t bits);
+int64_t  rt_value_u64_compact(int64_t bits);
 int64_t  rt_value_as_u64(int64_t value);
+int8_t   rt_value_is_u64(int64_t value);
+/* Boxed unit/newtype in dynamic Any ([S6] RT_VALUE_HEAP_UNIT = 0x554E5431U). */
+int64_t  rt_value_unit(int64_t unit_type_id, int64_t inner_tagged_val);
+int8_t   rt_value_is_unit(int64_t value);
+int64_t  rt_unit_type_id(int64_t value);
+int64_t  rt_unit_inner(int64_t value);
 /* Takes a double, not the raw bit pattern -- every compiler backend passes an
  * f64 (xmm0 under SysV), matching the Rust runtime's extern "C" fn. */
 int64_t  rt_value_float(double value_f64);
@@ -433,6 +440,8 @@ void*    rt_struct_alloc_typed(int64_t size, int64_t type_id);
 int8_t   rt_struct_check_type(int64_t value, int64_t expected_type_id);
 int64_t  rt_struct_type_id(int64_t value);
 int8_t   rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width);
+/* NULL for a size other than 0 means refused (cached or counted text, foreign
+ * thread): the old block stays valid, so `p = rt_realloc(p, n)` loses it. */
 void*    rt_realloc(void* ptr, int64_t size);
 void     rt_free(void* ptr);
 int32_t  rt_provider_query_v1_call(int64_t fn_ptr, int64_t request_ptr, int64_t result_ptr);
@@ -560,6 +569,12 @@ int8_t rt_rc_retain(int64_t value);
 int8_t rt_rc_release(int64_t value);
 int64_t rt_rc_count(int64_t value);
 int64_t rt_heap_graph_bytes(int64_t value);
+/* Dedicated pointer-keyed side-table RC for boxed numeric leaves
+ * (RtCoreFloat, RtCoreWideInt, RtCoreUInt). Isolated from rt_core_rc_table
+ * and SIMPLE_NATIVE_TEXT_RC; immediate TAG_INT values return 0 lock-free. */
+int64_t rt_num_box_rc_share_fresh(int64_t value);
+int64_t rt_num_box_rc_retain(int64_t value);
+int64_t rt_num_box_rc_release(int64_t value);
 /* Build session heap (BSM T1, doc/05_design/compiler/memory/
  * build_session_memory_model_v1.md §4). One live session per thread; begin
  * returns its id (0 on failure / while a module scope is active), end frees
@@ -620,6 +635,8 @@ int64_t  rt_string_len(int64_t string);
 const uint8_t* rt_string_data(int64_t string);
 /* min(available physical, pagefile) bytes for admission; 0 if unavailable. */
 int64_t rt_host_memory_headroom_bytes_v1(void);
+/* Commit headroom (CommitLimit - CommitTotal) * PageSize bytes; 0 if unavailable. */
+int64_t rt_host_commit_headroom_bytes_v1(void);
 /* Caller-available disk bytes for a boxed UTF-8 path; 0 if unavailable. */
 int64_t rt_host_disk_headroom_bytes_v1(int64_t path);
 const char* rt_interp_cstr(int64_t value);
@@ -661,6 +678,7 @@ int64_t  __simple_rt_string_char_code_at(int64_t string, int64_t index);
 int64_t  rt_string_byte_at(int64_t string, int64_t index);
 int64_t  __simple_rt_string_byte_at(int64_t string, int64_t index);
 int64_t  rt_string_char_at(int64_t string, int64_t index);
+int64_t  rt_string_index_char(int64_t string, int64_t index);
 int64_t  rt_string_concat(int64_t left, int64_t right);
 
 /* Optional hosted OpenSSL provider; absent from the core runtime link set. */
@@ -692,6 +710,19 @@ int64_t  rt_tls_server_write_bytes(int64_t conn, int64_t data);
 int64_t  rt_tls_server_read_checked(int64_t conn, int64_t max_bytes);
 int8_t   rt_tls_server_close_connection(int64_t conn);
 int8_t   rt_tls_server_shutdown(int64_t server);
+/* TLS engine without a socket; contract: src/lib/nogc_sync_mut/tls_engine/engine.spl */
+int64_t  rt_tls_engine_config_server(int64_t cert_path, int64_t key_path, int64_t alpn);
+int64_t  rt_tls_engine_config_client(int64_t trust_path, int64_t server_name, int64_t alpn);
+int8_t   rt_tls_engine_config_free(int64_t handle);
+int64_t  rt_tls_engine_new(int64_t config_handle);
+int8_t   rt_tls_engine_free(int64_t handle);
+int64_t  rt_tls_engine_feed(int64_t handle, int64_t cipher);
+int64_t  rt_tls_engine_take(int64_t handle);
+int64_t  rt_tls_engine_read(int64_t handle, int64_t max_bytes);
+int64_t  rt_tls_engine_write(int64_t handle, int64_t plain);
+int8_t   rt_tls_engine_finish(int64_t handle, int64_t what);
+int64_t  rt_tls_engine_number(int64_t handle, int64_t what);
+int64_t  rt_tls_engine_name(int64_t handle, int64_t what);
 int64_t  rt_strcat_tagged(int64_t left, int64_t right);
 int64_t  rt_any_add(int64_t left, int64_t right);
 int64_t  rt_tagged_add(int64_t left, int64_t right);
@@ -737,6 +768,11 @@ void      rt_array_free(SplArray* array);  /* shallow: preserves element handles
  * registered string or array, and any internal alias or cycle. See the contract
  * comment in runtime_native.c. */
 int64_t   rt_array_free_deep(int64_t value);
+/* Opt-in deep array free for sole-owner lists of immediates and non-scoped,
+ * non-rc-rooted boxed numeric leaves (RT_VALUE_HEAP_FLOAT, RT_VALUE_HEAP_INT,
+ * RT_VALUE_HEAP_UINT). Refuses (0, freeing nothing) on strings, nested arrays,
+ * dicts, duplicates, rc-rooted boxes, or transient-scoped boxes. */
+int64_t   rt_array_free_deep_numbers(int64_t value);
 /* Deep dict free. Same all-or-nothing, refuse-biased contract as
  * rt_array_free_deep and the same shared planner: keys are classified exactly
  * like values (so an interned/short-cache string key refuses the whole call),
@@ -750,6 +786,8 @@ int64_t   rt_dict_free_deep(int64_t value);
 int64_t   rt_free_deep(int64_t value);
 SplArray* rt_byte_array_new(uint64_t cap);
 SplArray* rt_byte_array_new_len(uint64_t len);
+SplArray* rt_byte_array_from_hex(int64_t hex_text);
+SplArray* rt_array_from_hex_bytes(int64_t hex_text);
 int64_t   rt_random_bytes_c(uint64_t count);
 int64_t   rt_entropy_fill(uint64_t count);
 double    rt_random_random(void);
@@ -798,8 +836,10 @@ int64_t  rt_rsa_pss_sha512_verify(int64_t pubkey, int64_t message, int64_t signa
 int64_t  rt_rsa_pss_sha512_verify_checked(int64_t pubkey, int64_t message, int64_t signature);
 int64_t  rt_rsa_sha256_verify(int64_t pubkey, int64_t message, int64_t signature);
 int64_t  rt_rsa_sha256_verify_checked(int64_t pubkey, int64_t message, int64_t signature);
+int64_t  rt_rsa_sha256_sign_checked(int64_t pkcs8, int64_t message);
 int64_t  rt_rsa_sha512_verify(int64_t pubkey, int64_t message, int64_t signature);
 int64_t  rt_rsa_sha512_verify_checked(int64_t pubkey, int64_t message, int64_t signature);
+int64_t  rt_rsa_sha512_sign_checked(int64_t pkcs8, int64_t message);
 int64_t  rt_array_len(SplArray* array);
 int64_t  rt_array_len_safe(int64_t value);
 int64_t  rt_array_get(SplArray* array, int64_t idx);
@@ -845,6 +885,11 @@ int64_t  spl_wffi_call_i64_with_bytes(int64_t fptr, int64_t prefix_args,
 int64_t  spl_wffi_call_bool0_checked(int64_t fptr, int8_t* out_value);
 int64_t  spl_wffi_call_bool1_checked(int64_t fptr, int64_t arg0,
                                      int8_t* out_value);
+/* Negative count sentinel for rt_array_extend_i64: like any count < 0 it appends
+ * all elements of src, and when dst is empty, layouts match, neither is a tuple,
+ * and src is not RC-rooted, moves src's backing buffer into dst in O(1) by
+ * swapping (data, cap, len) so dst assumes ownership without O(N) copying. */
+#define RT_ARRAY_EXTEND_STEAL_EMPTY_DST (-2147483647LL)
 int8_t   rt_array_extend_i64(int64_t dst, int64_t src, int64_t count); /* append count (<0 = all) elems of src onto dst */
 int64_t  rt_array_get_i64_raw(SplArray* array, int64_t index);
 /* Closure-invoking collection ops. rt_array_reduce takes `init` BEFORE the
@@ -928,6 +973,7 @@ int64_t  rt_engine2d_rocm_download_pixels(int64_t src, int64_t pixels, int64_t b
 int64_t  rt_engine2d_rocm_upload_host_buf(int64_t dst, int64_t host_buf, int64_t byte_size);
 
 int64_t  rt_bytes_u8_at(SplArray* array, int64_t idx);
+int64_t  rt_array_u8_index_checked(SplArray* array, int64_t idx);
 int64_t  rt_bytes_u32_le_at(SplArray* array, int64_t idx);
 int64_t  rt_bytes_u64_le_at(SplArray* array, int64_t idx);
 int8_t   rt_bytes_u8_set(SplArray* array, int64_t idx, int64_t value);
@@ -971,6 +1017,7 @@ void     rt_trap_negative_exponent(void);
 double   rt_typed_f64_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_f64_set(SplArray* array, int64_t idx, double value);
 int8_t   rt_typed_f64_push(SplArray* array, double value);
+SplArray* rt_array_concat_checked(SplArray* a, SplArray* b, int64_t floats);
 int8_t   rt_float_array_extend(SplArray* dst, SplArray* src, int64_t bits, int64_t word_hint);
 double   rt_float_array_numeric_input(int64_t value, int64_t bits);
 void     rt_typed_f64_store_type_trap(void);
@@ -1003,6 +1050,8 @@ int64_t  rt_io_tcp_accept(int64_t fd);
 int64_t  rt_io_tcp_accept_timeout(int64_t fd, int64_t timeout_ms);
 int64_t  rt_io_tcp_connect(int64_t addr);
 int64_t  rt_io_tcp_connect_timeout(int64_t addr, int64_t timeout_ms);
+int64_t  rt_io_tcp_connect_start(int64_t addr);
+int64_t  rt_io_tcp_connect_poll(int64_t fd);
 int64_t  rt_io_tcp_read(int64_t fd, int64_t size);
 int64_t  rt_io_tcp_read_line(int64_t fd);
 int64_t  rt_io_tcp_drain_line(int64_t fd);
@@ -1057,8 +1106,11 @@ int64_t  rt_enum_release_fresh(int64_t value);
  * refuses (0) unit singletons, interned boxes and non-enums. */
 int64_t  rt_enum_box_free(int64_t value);
 int64_t  rt_option_release_local(int64_t value);
-/* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
+/* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped/rc-rooted boxes. */
 int64_t  rt_float_release_fresh(int64_t value);
+/* Free a compiler-proven dropped boxed numeric leaf (RtCoreFloat, RtCoreWideInt,
+ * or RtCoreUInt); refuses (0) non-numeric, unregistered, scoped, or rc-rooted boxes. */
+int64_t  rt_boxed_number_release_fresh(int64_t value);
 int64_t  rt_float_release_fresh_unless_returned(int64_t token, int64_t result);
 int64_t  rt_float_unscoped_token(int64_t value);
 /* Formation probe for heap-typed enum/Option payloads at fail-closed
@@ -1154,6 +1206,8 @@ int64_t  rt_string_to_lower(int64_t value);
 int64_t  rt_string_to_upper(int64_t value);
 int64_t  rt_string_to_float(int64_t value);
 int64_t  rt_char_from_code(int64_t code);
+int64_t  rt_char_to_string(int64_t value);
+int64_t  rt_any_cast_float_checked(int64_t value, int64_t bits);
 int64_t  text_dot_from_char_code(int64_t code);
 int64_t  rt_string_split(int64_t value, int64_t delimiter);
 int64_t  rt_string_split_limit(int64_t value, int64_t delimiter, int64_t limit);
@@ -1170,6 +1224,7 @@ int64_t  rt_box_flat_bool_option_for_any(int64_t raw);
 int64_t  rt_box_flat_f64_option_for_any(int64_t raw);
 int64_t  rt_box_tagged_option_for_any(int64_t v);
 int64_t  rt_unwrap_or_value(int64_t value, int64_t default_val);
+int64_t  rt_unwrap_or_else(int64_t value, int64_t closure_value);
 int64_t  rt_unwrap_or_trap(int64_t value);
 
 /* Codegen-emitted entry points recovered 2026-08-21 -- see
@@ -1259,7 +1314,8 @@ int8_t   rt_array_insert(int64_t array_value, int64_t index, int64_t value);
 /* Tagged array index or dictionary key; returns the removed element/value. */
 int64_t  rt_collection_remove(int64_t receiver, int64_t key);
 int64_t  rt_dict_new(int64_t cap_hint);
-/* Borrowed scope Dict<text, nonnegative i64>; scalar errors are -1. */
+/* Borrowed scope Dict<text, nonnegative i64>; -1 = refused/stale/invalid, -2 = lock busy. */
+#define RT_DICT_SCOPE_READ_BUSY_V1 (-2)
 int64_t rt_dict_scope_read_bound_v1(void);
 int64_t rt_dict_scope_read_owner_v1(int64_t dict, int64_t fuel);
 int64_t rt_dict_scope_read_epoch_v1(int64_t dict, int64_t owner, int64_t fuel);
@@ -1268,8 +1324,14 @@ int64_t rt_dict_scope_read_slot_v1(int64_t dict, int64_t owner, int64_t epoch, i
 int64_t  rt_dict_get(int64_t dict, int64_t key);
 int64_t  rt_dict_copy(int64_t dict);
 int8_t   rt_dict_set(int64_t dict, int64_t key, int64_t value);
+/* Overwrite/insert an entry and release the replaced boxed numeric leaf
+ * (RtCoreFloat/RtCoreWideInt/RtCoreUInt). Caller MUST prove no live alias to
+ * the overwritten value exists; rt_dict_set stays alias-safe. */
+int8_t   rt_dict_set_release_fresh_num(int64_t dict, int64_t key, int64_t value);
 int8_t   rt_dict_contains(int64_t dict, int64_t key);
 int8_t   rt_dict_remove(int64_t dict, int64_t key); /* legacy boolean result */
+/* Remove an entry and release its boxed numeric leaf when unaliased. */
+int8_t   rt_dict_remove_release_fresh_num(int64_t dict, int64_t key);
 int64_t  rt_dict_len(int64_t dict);
 int8_t   rt_dict_insert(int64_t dict, int64_t key, int64_t value);
 int64_t  rt_dict_get_i64_raw(int64_t dict, int64_t key);
@@ -1311,11 +1373,16 @@ int64_t  rt_string_trim(int64_t value);
 int64_t  rt_string_trim_start(int64_t value);
 int64_t  rt_string_trim_end(int64_t value);
 int64_t  rt_cli_run_file(int64_t path, int64_t args, uint8_t gc_log, uint8_t gc_off);
+int64_t  rt_cli_run_tests(int64_t args, int64_t gc_log, int64_t gc_off);
+int64_t  rt_compile_to_native(int64_t source_path, int64_t output_path);
+int64_t  rt_compile_to_native_with_opt(int64_t source_path, int64_t output_path, int64_t opt_level);
 int64_t  rt_string_to_int(int64_t value);
 int64_t  rt_string_to_int_lenient(int64_t value);
 int64_t  rt_to_int_dynamic(int64_t value);
 int64_t  rt_any_to_int(int64_t value);
 int64_t  rt_any_to_int_opt(int64_t value);
+int64_t  rt_any_cast_int(int64_t value);
+int64_t  rt_any_cast_int_checked(int64_t value, int64_t target);
 void     rt_print_str(const uint8_t* ptr, uint64_t len);
 void     rt_println_str(const uint8_t* ptr, uint64_t len);
 void     rt_eprint_str(const uint8_t* ptr, uint64_t len);
@@ -1568,6 +1635,10 @@ int64_t   rt_process_spawn_session_value(int64_t cmd, SplArray* args);
 int64_t   rt_process_run_timeout(const char* cmd, uint64_t cmd_len, SplArray* args, int64_t timeout_ms);
 SplArray* rt_process_run_bounded(const char* cmd, uint64_t cmd_len, SplArray* args,
                                  int64_t timeout_ms, int64_t max_output_bytes);
+#if defined(_WIN32)
+SplArray* rt_process_run_win_limited(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                     int64_t max_output_bytes);
+#endif
 SplArray* rt_process_run_with_limits(const char* cmd, uint64_t cmd_len, SplArray* args,
                                      int64_t timeout_ms, int64_t memory_bytes,
                                      int64_t cpu_seconds, int64_t max_fds,
@@ -3065,6 +3136,19 @@ int64_t  rt_log_is_enabled(int64_t level, const uint8_t* scope_ptr, uint64_t sco
 /* ===== Collections / Network / Coverage / Host GPU (runtime_native.c, runtime_coverage_core.c) ===== */
 int64_t  rt_range(int64_t start, int64_t end);
 int64_t  rt_dns_lookup_timeout_ms(int64_t hostname_value, int64_t timeout_ms);
+int64_t  rt_dns_lookup_start(int64_t hostname_value);
+int64_t  rt_dns_lookup_poll(int64_t handle);
+bool     rt_dns_lookup_cancel(int64_t handle);
+int64_t  rt_browser_http_job_start(int64_t scheme, int64_t host, int64_t port,
+                                   int64_t request, int64_t timeout_ms);
+int64_t  rt_browser_http_job_start_public_limited(int64_t scheme, int64_t host, int64_t port,
+                                                  int64_t request, int64_t timeout_ms,
+                                                  int64_t max_response_bytes);
+int64_t  rt_browser_http_job_poll(int64_t handle);
+int64_t  rt_browser_http_job_take_response(int64_t handle);
+int64_t  rt_browser_http_job_take_error(int64_t handle);
+bool     rt_browser_http_job_cancel(int64_t handle);
+bool     rt_browser_http_job_free(int64_t handle);
 int64_t  rt_host_gpu_queue_emit_payload(int64_t lane_code, int64_t kind_code, int64_t payload_size,
                                         int64_t backend_handle, int64_t payload_hash);
 char*    rt_coverage_dump_sdn_cstr(void);

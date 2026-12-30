@@ -34,6 +34,7 @@ struct BuildModeCapabilityV1:
     target_triple: text = ""
     host_os_name: text = ""
     cranelift_qualified: text = "false"
+    cranelift_runtime_available: text = "false"
     cranelift_spy_qualified: text = "true"
     internal_elf_qualified: text = "false"
     internal_coff_qualified: text = "false"
@@ -47,11 +48,14 @@ struct BuildModeCapabilityV1:
     shared_host_components_supported: text = "true"
 
 impl BuildModeCapabilityV1:
-    static fn from_probes(target_triple: text, host_os_name: text, mold_found: text, lld_found: text, ld_found: text) -> BuildModeCapabilityV1:
+    static fn from_probes(target_triple: text, host_os_name: text, mold_found: text, lld_found: text, ld_found: text, cranelift_available: text = "false") -> BuildModeCapabilityV1:
         var cap = BuildModeCapabilityV1.for_target(target_triple, host_os_name)
         cap.mold_available = if mold_found == "true": "true" else: "false"
         cap.lld_available = if lld_found == "true": "true" else: "false"
         cap.ld_available = if ld_found == "true": "true" else: "false"
+        cap.cranelift_runtime_available = if cranelift_available == "true": "true" else: "false"
+        if cap.cranelift_runtime_available == "true":
+            cap.cranelift_spy_qualified = "false"
         cap
 
     static fn for_target(target_triple: text, host_os_name: text) -> BuildModeCapabilityV1:
@@ -65,6 +69,7 @@ impl BuildModeCapabilityV1:
             target_triple: target_triple,
             host_os_name: host_os_name,
             cranelift_qualified: "false",
+            cranelift_runtime_available: "false",
             cranelift_spy_qualified: "true",
             internal_elf_qualified: if is_win or is_darwin: "false" else: "true",
             internal_coff_qualified: "false",
@@ -292,6 +297,8 @@ pub fn build_mode_valid_debug_storage_v1(raw: text) -> Result<text, text>:
 
 pub fn build_mode_valid_linker_v1(raw: text) -> Result<text, text>:
     val v = raw.trim().to_lower()
+    if v == "ld.lld":
+        return Ok("lld")
     if v == "auto" or v == "internal" or v == "lld" or v == "lld-link" or v == "mold" or v == "ld" or v == "native_prefer_mold":
         return Ok(v)
     Err("BUILD-MODE-E-LINKER: invalid --linker '{raw}' (expected auto, internal, lld, lld-link, mold, ld, or native_prefer_mold)")
@@ -643,12 +650,15 @@ pub fn build_mode_resolve_v1(
     var eff_backend = f_backend.value.trim().to_lower()
     if eff_backend == "llvmlib" or eff_backend == "llvm-lib":
         eff_backend = "llvm"
-    if eff_backend == "cranelift" and cap.cranelift_qualified != "true":
-        if f_backend.source != BuildModeFieldSourceV1.Preset:
-            return Err("BUILD-MODE-E-CAPABILITY: requested backend 'cranelift' is unqualified on this host/target; pass --backend=llvm")
-        eff_backend = "llvm"
-        fallbacks.push("backend=cranelift->llvm (cranelift unqualified)")
-        f_backend = ResolvedFieldV1(name: "backend", value: "llvm", source: f_backend.source, note: "fallback from cranelift preset")
+    if eff_backend == "cranelift":
+        val explicit_cranelift = f_backend.source != BuildModeFieldSourceV1.Preset
+        val cranelift_ok = cap.cranelift_qualified == "true" or (explicit_cranelift and cap.cranelift_runtime_available == "true")
+        if not cranelift_ok:
+            if explicit_cranelift:
+                return Err("BUILD-MODE-E-CAPABILITY: requested backend 'cranelift' is not available in this compiler binary; pass --backend=llvm")
+            eff_backend = "llvm"
+            fallbacks.push("backend=cranelift->llvm (cranelift unqualified)")
+            f_backend = ResolvedFieldV1(name: "backend", value: "llvm", source: f_backend.source, note: "fallback from cranelift preset")
 
     if eff_backend == "llvm" and preset == BuildProfilePresetV1.Dev and f_spy.source == BuildModeFieldSourceV1.Preset and norm_spy != "off":
         fallbacks.push("spy={norm_spy}->off (simple-spy-provider-unqualified-on-llvm)")
@@ -992,10 +1002,12 @@ pub fn build_mode_bootstrap_core_c_cranelift_requested_v1(args: [text]) -> bool:
     last_backend == "cranelift" and (last_bundle == "core-c-bootstrap" or last_bundle == "core_c_bootstrap")
 
 pub fn build_mode_capability_with_bootstrap_args_v1(base_cap: BuildModeCapabilityV1, args: [text]) -> BuildModeCapabilityV1:
-    """Qualify Cranelift only when argv explicitly requests --backend cranelift with --runtime-bundle core-c-bootstrap."""
+    """Return the compiler's probed capability unchanged.
+    --runtime-bundle selects what the built program links with and never proves
+    that the running compiler contains Cranelift; cranelift_runtime_available
+    comes strictly from probing the running compiler's own Cranelift bridge."""
     var out = base_cap
-    if build_mode_bootstrap_core_c_cranelift_requested_v1(args):
-        out.cranelift_qualified = "true"
+    if out.cranelift_runtime_available == "true":
         out.cranelift_spy_qualified = "false"
     out
 
@@ -1118,6 +1130,7 @@ pub fn build_mode_resolve_with_cap_from_args_v1(
     val cap = if probe_mode == "true":
         var c = BuildModeCapabilityV1.for_target(req.target_triple, host_os_name)
         c.cranelift_qualified = base_cap.cranelift_qualified
+        c.cranelift_runtime_available = base_cap.cranelift_runtime_available
         c.cranelift_spy_qualified = base_cap.cranelift_spy_qualified
         c.mold_available = base_cap.mold_available
         c.lld_available = base_cap.lld_available

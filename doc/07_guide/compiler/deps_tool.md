@@ -62,6 +62,27 @@ Lesson: a hub module with `export use x.*` makes a single-symbol import cost
 hundreds of files — exactly what `deps normal` exposes in the exclusive/shared
 breakdown. Avoid hub imports for single symbols. Use direct submodule imports.
 
+## What made the CLI bigger
+
+`scripts/check/check-cli-closure-growth.shs` lists the files that
+`src/app/cli/main.spl` pulls in and compares two such lists. For each new file it
+names the importer and the merges in between. By hand, from the repo root:
+
+```bash
+d=$HOME/.cache/cli-closure; mkdir -p "$d"; c=scripts/check/check-cli-closure-growth.shs
+sh $c --list "$PWD/bin/simple" "$d/new.tsv" && { [ ! -f "$d/last.tsv" ] || sh $c --compare "$d/last.tsv" "$d/new.tsv"; }
+mv "$d/new.tsv" "$d/last.tsv"   # the list for the next time
+```
+
+The first run has nothing to compare with and only leaves its list.
+
+- `.github/workflows/cli-closure-daily.yml` does the same once a day, but GitHub
+  starts it only from the file on `main`. Until the next promotion of
+  `release/1.0.0` to `main`, nothing watches the size daily.
+- The comparison is by count. Files swapped one for one pass and are printed as
+  NEW and GONE. A day that grew is red once; the next day compares with the grown
+  list. The limit is the ceiling in `slim_core_closure_ratchet_spec.spl`.
+
 ## Measurement knobs
 
 ```bash

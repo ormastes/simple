@@ -66,7 +66,11 @@ fn generate_agents_html_with_ios(store: AgentDashboardStore, is_ios: bool) -> te
     else:
         ""
     val favicon_link = "<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230A84FF'/%3E%3Crect x='7' y='9' width='18' height='12' rx='2' fill='white'/%3E%3Crect x='11' y='23' width='10' height='2' rx='1' fill='white'/%3E%3C/svg%3E\">"
-    val html_head = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">{ios_meta}\n{favicon_link}\n<title>LLM Agent Dashboard</title>\n<style>"
+    val viewport_content = if is_ios:
+        "width=device-width, initial-scale=1.0, viewport-fit=cover"
+    else:
+        "width=device-width, initial-scale=1.0"
+    val html_head = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"{viewport_content}\">{ios_meta}\n{favicon_link}\n<title>LLM Agent Dashboard</title>\n<style>"
     val html_mid = """</style>
 </head>
 <body>
@@ -167,7 +171,11 @@ function markPanelUpdated(name) {
 }
 
 function refreshPanel(name) {
-    fetch('/api/panel/' + name).then(function(r) { return r.text(); }).then(function(html) {
+    fetch('/api/panel/' + encodeURIComponent(name)).then(function(r) {
+        if (!r.ok) { return null; }
+        return r.text();
+    }).then(function(html) {
+        if (html === null) { return; }
         var mount = document.getElementById('panel-' + name);
         if (mount) { mount.innerHTML = html; }
         markPanelUpdated(name);
@@ -205,17 +213,31 @@ setInterval(tickPanelTimestamps, 1000);
 // per-room live updates are tracked as deferred (see per-app guide); until
 // then the room grid/tree/feed are as fresh as the last full page load.
 (function() {
+    var retryDelay = 3000;
     function connectWs() {
         try {
-            var ws = new WebSocket('ws://' + window.location.host + '/ws/agents');
+            var proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+            var ws = new WebSocket(proto + window.location.host + '/ws/agents');
+            ws.onopen = function() {
+                retryDelay = 3000;
+            };
             ws.onmessage = function(e) {
-                var data = JSON.parse(e.data);
-                if (data.type === 'refresh') {
-                    window.location.reload();
+                try {
+                    var data = JSON.parse(e.data);
+                    if (data && data.type === 'refresh') {
+                        window.location.reload();
+                    }
+                } catch(parseErr) {
+                    // Ignore malformed WebSocket frames.
                 }
             };
+            ws.onerror = function() {
+                // onclose handles reconnect backoff.
+            };
             ws.onclose = function() {
-                setTimeout(connectWs, 3000);
+                var delay = retryDelay;
+                retryDelay = Math.min(retryDelay * 2, 30000);
+                setTimeout(connectWs, delay);
             };
         } catch(e) {
             // No live-push transport available; panels still self-refresh above.

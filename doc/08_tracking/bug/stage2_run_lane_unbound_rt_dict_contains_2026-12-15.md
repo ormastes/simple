@@ -43,3 +43,9 @@ entries (and returning `false` for non-dict / unencodable keys, while rejecting 
 arity). Covered by `test/01_unit/compiler/backend/interpreter_dict_contains_spec.spl`
 (`5/5` pass in `--mode=interpreter`); status set to `verification_pending` until a
 rebuilt Stage-2 binary runs end-to-end verification.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Still `verification_pending`. A script calling rt_dict_contains with a present and an absent key prints contains=10 on Stage 2 (bound and correct). interpreter_dict_contains_spec.spl was killed at the 4G memory cap (exit 143) before any case ran.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

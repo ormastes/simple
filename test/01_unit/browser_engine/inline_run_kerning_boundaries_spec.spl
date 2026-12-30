@@ -1,0 +1,76 @@
+"""
+## Purpose and audience
+Pin where the glyph pair at an element boundary is kerned. Flex and grid
+items, floats, absolute boxes and elements with margin, border or padding
+between the two texts were kerned like one text. Where kerning is right, the
+next run started without it when the font gave no width in font units (tested
+with sans-serif here; Nunito GPOS pairs are covered in the text_layout wave),
+so a line that fitted was broken. Readers: layout maintainers.
+
+Expected rectangles: `getBoundingClientRect` in Chromium 148 (Electron
+42.5.0, Linux) for the same page at 1440x920, edges rounded to whole px.
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-INLINE-KERNING-BOUNDARY-001 — two runs kern only where they touch on one line of text, and the next run starts at the kerned width.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl 1%
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id
+}
+
+# "id x y w h" of each box, joined by "; ".
+fn boxes(body: text, ids: [text]) -> text:
+    val html = "<!DOCTYPE html><html><body style='margin:0;font:16px/20px sans-serif'>" + body + "</body></html>"
+    var out = ""
+    for id in ids:  # cpu-lane-loop-ok: at most four probed boxes of a small page
+        val x = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "x")
+        val y = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "y")
+        val w = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "w")
+        val h = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "h")
+        val one = id + " " + x + " " + y + " " + w + " " + h
+        out = if out == "": one else: out + "; " + one
+    out
+
+describe "kerning between inline runs":
+    it "does not kern across flex and grid items":
+        expect(boxes("<div id='m' style='display:flex;width:460px'><span id='a' style=''>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 0 46 20; b 46 0 29 20")
+        expect(boxes("<div id='m' style='display:flex;width:460px;justify-content:space-between'><span id='a' style=''>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 0 46 20; b 431 0 29 20")
+        expect(boxes("<div id='m' style='display:grid;grid-template-columns:auto auto;justify-content:start;width:460px'><span id='a' style=''>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 0 46 20; b 46 0 29 20")
+        expect(boxes("<div id='m' style='display:flex;flex-direction:column;align-items:flex-start;width:460px'><span id='a' style=''>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 40; a 0 0 46 20; b 0 20 29 20")
+
+    it "does not kern across floats and positioned boxes":
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style='float:left'>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 0 46 20; b 46 1 29 17")
+        expect(boxes("<div id='m' style='width:460px;position:relative'><span id='a' style='position:absolute;left:200px'>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 200 0 46 20; b 0 1 29 17")
+        expect(boxes("<div id='m' style='width:460px;position:relative'><span id='a' style=''>LTAVA</span><i style='position:absolute;left:300px'>x</i><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 46 17; b 46 1 29 17")
+        expect(boxes("<div id='m' style='width:460px;position:relative'><span id='a' style=''>LTAVA</span><i style='position:fixed;left:300px'>x</i><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 46 17; b 46 1 29 17")
+
+    it "does not kern across margin, border or padding":
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style=''>LTAVA</span><span id='b' style='padding-left:4px'>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 46 17; b 46 1 33 17")
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style='padding-right:4px'>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 50 17; b 50 1 29 17")
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style=''>LTAVA</span><span id='b' style='margin-left:4px'>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 46 17; b 50 1 29 17")
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style='margin-right:4px'>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 46 17; b 50 1 29 17")
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style=''>LTAVA</span><span id='b' style='margin-left:-1px'>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 46 17; b 45 1 29 17")
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style=''>LTAVA</span><span id='b' style='border-left:1px solid'>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 46 17; b 46 1 30 17")
+
+    it "kerns text that touches":
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style=''>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 45 17; b 45 1 29 17")
+        expect(boxes("<div id='m' style='display:flex;width:460px'><div id='o'><span id='a' style=''>LTAVA</span><span id='b' style=''>VAT</span></div></div>", ["m", "o", "a", "b"])).to_equal("m 0 0 460 20; o 0 0 74 20; a 0 1 45 17; b 45 1 29 17")
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style='padding-left:4px'>LTAVA</span><span id='b' style='padding-right:4px'>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 49 17; b 49 1 33 17")
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style=''>LTAVA</span><i style='display:none'>x</i><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 20; a 0 1 45 17; b 45 1 29 17")
+        expect(boxes("<div id='m' style='font-size:40px;line-height:48px;width:460px'><span id='a' style=''>LTAVA</span><span id='b' style=''>VAT</span></div>", ["m", "a", "b"])).to_equal("m 0 0 460 48; a 0 2 112 44; b 112 2 72 44")
+        expect(boxes("<div id='m' style='font-size:40px;line-height:48px;width:460px'>LTAVA<span id='b' style=''>VAT</span></div>", ["m", "b"])).to_equal("m 0 0 460 48; b 112 2 72 44")
+
+    it "starts the next run at the kerned width":
+        # Nunito GPOS kerning cases require text_layout GPOS/vfont support (out of
+        # scope for W4-5a); exercise the kerned next-run placement with sans-serif.
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style=''>LTAVA</span><span>VAT</span><i id='c' style='display:inline-block;width:10px;height:10px'></i></div>", ["m", "a", "c"])).to_equal("m 0 0 460 20; a 0 1 45 17; c 74 5 10 10")
+        expect(boxes("<div id='m' style='width:460px'><span id='a' style=''>LTAVA</span><i id='c' style='display:inline-block;width:10px;height:10px'></i><span>VAT</span></div>", ["m", "a", "c"])).to_equal("m 0 0 460 20; a 0 1 46 17; c 46 5 10 10")
+
+    it "keeps a line that fits with kerning":
+        expect(boxes("<div id='m' style='width:74px'><span id='a' style=''>LTAVA</span><span>VAT</span></div>", ["m", "a"])).to_equal("m 0 0 74 20; a 0 1 45 17")
+        expect(boxes("<div id='m' style='display:flow-root;width:460px'><div style='float:left'><span id='a' style=''>LTAVA</span><span>VAT</span></div></div>", ["m", "a"])).to_equal("m 0 0 460 20; a 0 1 45 17")
+
+    it "still breaks a line that does not fit":
+        expect(boxes("<div id='m' style='width:60px'><span id='a' style=''>LTAVA</span><span>VAT</span></div>", ["m", "a"])).to_equal("m 0 0 60 40; a 0 1 45 17")

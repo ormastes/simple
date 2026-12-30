@@ -1,0 +1,146 @@
+# Progressive, single-picture ProRes 422 elementary frame decoder.
+use std.common.media.core.{CodecError, ResourceBudget}
+use std.common.video.prores_slice.{prores_decode_422_slice}
+use std.common.video.prores_inverse_transform.{prores_reconstruct_progressive_10bit_block}
+
+@allow(primitive_api) # Visible raster geometry and unpacked 10-bit sample planes.
+pub struct ProRes422Frame:
+    width: i64
+    height: i64
+    y: [i64]
+    u: [i64]
+    v: [i64]
+
+fn word(data: [u8], off: i64) -> i64:
+    (data[off] as i64) * 256 + (data[off + 1] as i64)
+
+fn dword(data: [u8], off: i64) -> i64:
+    word(data, off) * 65536 + word(data, off + 2)
+
+fn matrix(data: [u8], off: i64, present: bool) -> [u8]:
+    var values: [u8] = []
+    for i in 0..64:
+        if present:
+            values.push(data[off+i])
+        else:
+            values.push(4u8)
+    values
+
+@allow(primitive_api) # One bounded packet containing exactly one frame.
+pub fn prores_decode_progressive_422_frame(data: [u8], budget: ResourceBudget) -> Result<ProRes422Frame, CodecError>:
+    budget.check_input_bytes(data.len())?
+    if data.len() < 28 or dword(data, 0) != data.len() or dword(data, 4) != 1768124518:
+        return Err(CodecError.InvalidHeader("ProRes frame length or identifier"))
+    val picture = 8 + word(data, 8)
+    if picture < 28 or picture + 8 > data.len():
+        return Err(CodecError.InvalidHeader("ProRes frame header length"))
+    if word(data, 10) != 0 or ((data[20] as i64) & 204) != 128 or ((data[25] as i64) & 15) != 0:
+        return Err(CodecError.UnsupportedProfile("ProRes progressive 422 without alpha required"))
+    val width = word(data, 16)
+    val height = word(data, 18)
+    val count = budget.check_dimensions(width, height)?
+    val chroma_width = (width + 1) / 2
+    val chroma_count = chroma_width * height
+    budget.check_output_bytes((count + 2 * chroma_count) * 8)?
+    val flags = data[27] as i64
+    val has_y = (flags & 2) != 0
+    val has_c = (flags & 1) != 0
+    var chroma_offset: i64 = 28
+    if has_y:
+        chroma_offset = chroma_offset + 64
+    var matrix_end = chroma_offset
+    if has_c:
+        matrix_end = matrix_end + 64
+    if matrix_end > picture:
+        return Err(CodecError.InvalidHeader("ProRes truncated quantization matrices"))
+    val y_matrix = matrix(data, 28, has_y)
+    var c_matrix = y_matrix
+    if has_c:
+        c_matrix = matrix(data, chroma_offset, true)
+    val pic_header = (data[picture] as i64) >> 3
+    val slices = word(data, picture+5)
+    val shape = data[picture+7] as i64
+    if pic_header < 8 or dword(data, picture+1) != data.len() - picture or slices == 0:
+        return Err(CodecError.InvalidHeader("ProRes picture size or slice count"))
+    if (shape & 15) != 0 or (shape >> 4) > 3:
+        return Err(CodecError.UnsupportedProfile("ProRes slice shape"))
+    val index = picture + pic_header
+    var payload = index + 2 * slices
+    if payload > data.len():
+        return Err(CodecError.InvalidHeader("ProRes truncated slice table"))
+    val columns = (width + 15) / 16
+    val rows = (height + 15) / 16
+    val span = 1 << (shape >> 4)
+    var per_row = columns / span
+    var remainder = columns % span
+    while remainder > 0:
+        per_row = per_row + (remainder & 1)
+        remainder = remainder >> 1
+    if slices != per_row * rows:
+        return Err(CodecError.InvalidHeader("ProRes slice table geometry"))
+    var declared = payload
+    for i in 0..slices:
+        val length = word(data, index + 2*i)
+        if length < 9:
+            return Err(CodecError.InvalidHeader("ProRes short slice"))
+        declared = declared + length
+    if declared != data.len():
+        return Err(CodecError.InvalidHeader("ProRes slice sizes do not cover picture"))
+    # At eight macroblocks the quantized planes hold 32 KiB of i64 values.
+    # Reserve the remaining 32 KiB for DC symbols, matrix and IDCT workspace.
+    if budget.max_frames < 1 or budget.max_scratch_bytes < 65536:
+        return Err(CodecError.ResourceLimitExceeded("ProRes frame or slice scratch budget"))
+    var y: [i64] = [0; count]
+    var u: [i64] = [0; chroma_count]
+    var v: [i64] = [0; chroma_count]
+    var row: i64 = 0
+    var column: i64 = 0
+    for s in 0..slices:
+        if row >= rows:
+            return Err(CodecError.InvalidHeader("ProRes extra slice"))
+        var mbs = 1 << (shape >> 4)
+        while column + mbs > columns:
+            mbs = mbs >> 1
+        val next = payload + word(data, index + 2*s)
+        val slice = prores_decode_422_slice(data, payload, next, mbs)?
+        for plane in 0..3:
+            var blocks = 2
+            var stride = chroma_width
+            var weights = c_matrix
+            var coefficients = slice.chroma_u
+            if plane == 0:
+                blocks = 4
+                stride = width
+                weights = y_matrix
+                coefficients = slice.luma
+            if plane == 2:
+                coefficients = slice.chroma_v
+            for mb in 0..mbs:
+                for b in 0..blocks:
+                    val start = (mb * blocks + b) * 64
+                    var block: [i64] = []
+                    for k in 0..64:
+                        block.push(coefficients[start+k])
+                    val pixels = prores_reconstruct_progressive_10bit_block(block, weights, slice.quantizer_scale)?
+                    val horizontal = blocks / 2
+                    val x0 = ((column + mb) * horizontal + b % horizontal) * 8
+                    val y0 = row * 16 + (b / horizontal) * 8
+                    for dy in 0..8:
+                        for dx in 0..8:
+                            if y0 + dy < height and x0 + dx < stride:
+                                val pos = (y0 + dy) * stride + x0 + dx
+                                val value = pixels[dy*8+dx]
+                                if plane == 0:
+                                    y[pos] = value
+                                elif plane == 1:
+                                    u[pos] = value
+                                else:
+                                    v[pos] = value
+        payload = next
+        column = column + mbs
+        if column == columns:
+            column = 0
+            row = row + 1
+    if row != rows or column != 0 or payload != data.len():
+        return Err(CodecError.InvalidHeader("ProRes incomplete picture or trailing payload"))
+    Ok(ProRes422Frame(width: width, height: height, y: y, u: u, v: v))

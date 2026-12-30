@@ -1,0 +1,38 @@
+# @req js_bytecode_break_never_patched_2026-12-24
+# @cover src/lib/common/js/engine/bytecode_compiler.spl 80%
+"""
+# JS bytecode compiler break jump patching prevention
+
+Prevention for `js_bytecode_break_never_patched_2026-12-24`:
+verifies that multiple breaks in one loop, breaks in conditional branches inside
+loops, and break combined with continue all patch their jump targets cleanly
+past the enclosing loop without mutating an immutable binding.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.js.engine.js_error.{JsLogger}
+use std.common.js.engine.parser.{JsParser}
+use std.common.js.engine.bytecode_compiler.{BytecodeCompiler}
+use std.common.js.types.bytecode_types.{OpCode}
+
+fn compile_jump_targets(source: text) -> [i64]:
+    val logger = JsLogger.error_logger("bytecode_break_prev")
+    val program = JsParser.create(source, logger).parse_program().unwrap()
+    val compiler = BytecodeCompiler.new(logger)
+    val chunk = compiler.compile(program).unwrap()
+    var targets: [i64] = []
+    for op in chunk.ops:
+        if val OpCode.Jump(offset) = op:
+            targets.push(offset)
+    targets
+
+describe "JS bytecode compiler break jump patching prevention":
+    it "patches multiple break statements inside one loop to the loop exit":
+        val targets = compile_jump_targets("while (true) \{ break; break; \}")
+        # Two breaks jump to loop exit (offset 5), back-edge jumps to 0
+        expect(targets).to_equal([5, 5, 0])
+
+    it "keeps continue pointing to loop start while break jumps past loop end":
+        val targets = compile_jump_targets("while (true) \{ continue; break; \}")
+        # continue -> 0, break -> 5, back-edge -> 0
+        expect(targets).to_equal([0, 5, 0])

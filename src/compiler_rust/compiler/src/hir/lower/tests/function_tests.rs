@@ -545,12 +545,72 @@ fn u8_array_rejected_in_annotated_let_and_assignment() {
             ("literal", "fn f() -> i64:\n    val w: [i64] = [1, 2]\n    w[0]\n"),
             ("same", "fn f(b: [u8]) -> i64:\n    val w: [u8] = b\n    0\n"),
             ("words", "fn f(a: [i64]) -> i64:\n    var w: [i64] = [1]\n    w = a\n    w[0]\n"),
-            ("word into u8 slot", "fn f(a: [i64]) -> i64:\n    val w: [u8] = a\n    0\n"),
             ("map", "fn f(b: [u8]) -> i64:\n    val w: [i64] = b.map(\\x: x as i64)\n    w[0]\n"),
             ("untyped empty", "fn f(b: [u8]) -> i64:\n    var w = []\n    w = b\n    0\n"),
             ("inferred", "fn f(b: [u8]) -> i64:\n    val w = b\n    0\n"),
         ],
     );
+}
+
+#[test]
+fn primitive_array_invariance_rejects_all_element_crossings() {
+    let bad = [
+        ("i64 into u16", "fn f(a: [i64]) -> i64:\n    val w: [u16] = a\n    0\n", "[u16]", "[i64]"),
+        ("u8 into i64", "fn f(b: [u8]) -> i64:\n    val w: [i64] = b\n    0\n", "[i64]", "[u8]"),
+        ("i32 into u32", "fn f(a: [i32]) -> i64:\n    val w: [u32] = a\n    0\n", "[u32]", "[i32]"),
+        ("u32 into i32", "fn f(a: [u32]) -> i64:\n    val w: [i32] = a\n    0\n", "[i32]", "[u32]"),
+        ("f64 into i64", "fn f(a: [f64]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[f64]"),
+        ("i64 into f64", "fn f(a: [i64]) -> i64:\n    val w: [f64] = a\n    0\n", "[f64]", "[i64]"),
+        ("f32 into f64", "fn f(a: [f32]) -> i64:\n    val w: [f64] = a\n    0\n", "[f64]", "[f32]"),
+        ("f64 into f32", "fn f(a: [f64]) -> i64:\n    val w: [f32] = a\n    0\n", "[f32]", "[f64]"),
+        ("i32 into i64", "fn f(a: [i32]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[i32]"),
+        ("i64 into u64", "fn f(a: [i64]) -> i64:\n    val w: [u64] = a\n    0\n", "[u64]", "[i64]"),
+        ("u64 into i64", "fn f(a: [u64]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[u64]"),
+        ("bool into i64", "fn f(a: [bool]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[bool]"),
+        ("text into i64", "fn f(a: [text]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[text]"),
+        ("i64 into text", "fn f(a: [i64]) -> i64:\n    val w: [text] = a\n    0\n", "[text]", "[i64]"),
+        ("param i32 into u32", "fn take(x: [u32]) -> i64:\n    0\n\nfn f(a: [i32]) -> i64:\n    take(a)\n", "[u32]", "[i32]"),
+        ("later param f64 into i64", "fn f(a: [f64]) -> i64:\n    take(a)\n\nfn take(x: [i64]) -> i64:\n    0\n", "[i64]", "[f64]"),
+        ("return i64 into f64", "fn f(a: [i64]) -> [f64]:\n    return a\n", "[f64]", "[i64]"),
+        ("field i32 into u32", "struct S:\n    xs: [u32]\n\nfn f(a: [i32]) -> S:\n    S(xs: a)\n", "[u32]", "[i32]"),
+        ("nested i32 into u32", "fn f(a: [i32]) -> i64:\n    val rows: [[u32]] = [a]\n    0\n", "[u32]", "[i32]"),
+        ("push i64 into u32 rows", "fn f(a: [i64]) -> i64:\n    var rows: [[u32]] = []\n    rows.push(a)\n    0\n", "[u32]", "[i64]"),
+        ("optional i32 into u32", "fn f(a: [i32]?) -> i64:\n    val w: [u32]? = a\n    0\n", "[u32]", "[i32]"),
+    ];
+    let good = [
+        ("untyped literal i64", "fn f() -> i64:\n    val w: [i64] = [1, 2]\n    0\n"),
+        ("untyped literal u8", "fn f() -> i64:\n    val w: [u8] = [1, 2]\n    0\n"),
+        ("untyped empty", "fn f() -> i64:\n    val w: [f64] = []\n    0\n"),
+        ("untyped fill", "fn f() -> i64:\n    val w: [u8] = [0; 4]\n    0\n"),
+        ("generic param", "fn gen<T>(xs: [T]) -> i64:\n    xs.len()\n\nfn f(a: [u8], b: [i32]) -> i64:\n    gen(a) + gen(b)\n"),
+        ("untyped list param", "fn take(xs: list) -> i64:\n    0\n\nfn f(a: [i32]) -> i64:\n    take(a)\n"),
+        ("widening single element", "fn f(b: u8) -> i64:\n    var xs: [i64] = []\n    xs.push(b)\n    0\n"),
+        ("explicit map", "fn f(a: [i32]) -> i64:\n    val w: [u32] = a.map(\\x: x as u32)\n    0\n"),
+        ("seed text.bytes into u8", "fn take(b: [u8]) -> i64:\n    0\n\nfn f(s: text) -> i64:\n    take(s.bytes())\n"),
+        ("seed text.bytes local into u8", "fn f(s: text) -> [u8]:\n    val b = s.bytes()\n    b\n"),
+    ];
+    let mut wrong = Vec::new();
+    for (label, src, want_ty, found_ty) in bad {
+        match parse_and_lower(src) {
+            Err(e) => {
+                let msg = format!("{e:?}");
+                if !msg.contains("error[E1003]")
+                    || !msg.contains("arrays do not convert element types")
+                    || !msg.contains(want_ty)
+                    || !msg.contains(found_ty)
+                {
+                    wrong.push(format!("{label}: expected E1003 {want_ty} vs {found_ty}, got {msg}"));
+                }
+            }
+            Ok(_) => wrong.push(format!("{label}: expected E1003, but it lowered")),
+        }
+    }
+    for (label, src) in good {
+        if let Err(e) = parse_and_lower(src) {
+            wrong.push(format!("{label}: must lower, got {e:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// Slot 2: a `[u8]` returned where a word array is declared, by `return`
@@ -1134,5 +1194,171 @@ fn probe(tr: Runner, o: Soft?) -> i64:
         trait_method_arg_ty,
         Some(soft_ty),
         "tr.run_trait(o) must narrow to Soft even when Backend is not imported"
+    );
+}
+
+#[test]
+fn module_call_binds_named_args_and_defaults_in_separate_compilation_lane() {
+    use crate::hir::{HirExprKind, HirStmt};
+    use crate::module_resolver::ModuleResolver;
+    use simple_parser::Parser;
+
+    const FIVE: &str = r#"
+const DEFAULT_B: i64 = 7
+
+pub fn pair(a: i64, b: i64) -> i64:
+    a * 10 + b
+
+pub fn opt(a: i64, b: i64 = 7) -> i64:
+    a * 10 + b
+
+pub fn opt_const(a: i64, b: i64 = DEFAULT_B) -> i64:
+    a * 10 + b
+
+pub fn triple(a: i64, b: i64 = 2, c: i64 = 3) -> i64:
+    a * 100 + b * 10 + c
+"#;
+
+    let lower_separate = |modules: &[(&str, &str)], main: &str, use_map: HashMap<String, String>| {
+        crate::fs_probe::clear_fs_probe_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let pkg = src.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        for (name, source) in modules {
+            std::fs::write(pkg.join(format!("{name}.spl")), source).unwrap();
+        }
+        let main_path = pkg.join("main.spl");
+        std::fs::write(&main_path, main).unwrap();
+        let ast = Parser::new(main).parse().map_err(|e| format!("parse: {e}"))?;
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src);
+        let mut lowerer = Lowerer::with_module_resolver(resolver, main_path);
+        lowerer.set_strict_mode(false);
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map));
+        lowerer.lower_module(&ast).map_err(|e| format!("{e}"))
+    };
+
+    let call_int_args = |module: &crate::hir::HirModule, fn_name: &str| -> Vec<i64> {
+        let f = module
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("missing fn {fn_name}"));
+        for stmt in &f.body {
+            if let HirStmt::Expr(expr) | HirStmt::Return(Some(expr)) = stmt {
+                if let HirExprKind::Call { args, .. } = &expr.kind {
+                    return args
+                        .iter()
+                        .map(|a| match a.kind {
+                            HirExprKind::Integer(v) => v,
+                            ref other => panic!("expected integer arg in {fn_name}, got {other:?}"),
+                        })
+                        .collect();
+                }
+            }
+        }
+        panic!("no Call stmt found in {fn_name}: {:?}", f.body);
+    };
+
+    let five_map = HashMap::from([
+        ("five.pair".to_string(), "pkg__five__pair".to_string()),
+        ("five.opt".to_string(), "pkg__five__opt".to_string()),
+        ("five.opt_const".to_string(), "pkg__five__opt_const".to_string()),
+        ("five.triple".to_string(), "pkg__five__triple".to_string()),
+    ]);
+    let mod_five = lower_separate(
+        &[("five", FIVE)],
+        r#"use pkg.five
+
+fn c_pair() -> i64:
+    five.pair(b: 2, a: 1)
+
+fn c_opt() -> i64:
+    five.opt(1)
+
+fn c_opt_const() -> i64:
+    five.opt_const(1)
+
+fn c_triple() -> i64:
+    five.triple(c: 8, a: 4)
+"#,
+        five_map.clone(),
+    )
+    .expect("separate use pkg.five must lower");
+    assert_eq!(call_int_args(&mod_five, "c_pair"), vec![1, 2]);
+    assert_eq!(call_int_args(&mod_five, "c_opt"), vec![1, 7]);
+    assert_eq!(call_int_args(&mod_five, "c_opt_const"), vec![1, 7]);
+    assert_eq!(call_int_args(&mod_five, "c_triple"), vec![4, 2, 8]);
+
+    let alias_map = HashMap::from([
+        ("f.pair".to_string(), "pkg__five__pair".to_string()),
+        ("f.opt".to_string(), "pkg__five__opt".to_string()),
+    ]);
+    let mod_alias = lower_separate(
+        &[("five", FIVE)],
+        r#"use pkg.five as f
+
+fn c_pair() -> i64:
+    f.pair(b: 2, a: 1)
+
+fn c_opt() -> i64:
+    f.opt(1)
+"#,
+        alias_map,
+    )
+    .expect("separate use pkg.five as f must lower");
+    assert_eq!(call_int_args(&mod_alias, "c_pair"), vec![1, 2]);
+    assert_eq!(call_int_args(&mod_alias, "c_opt"), vec![1, 7]);
+
+    let facade_map = HashMap::from([
+        ("facade.pair".to_string(), "pkg__five__pair".to_string()),
+        ("facade.opt".to_string(), "pkg__five__opt".to_string()),
+    ]);
+    let mod_facade = lower_separate(
+        &[
+            ("five", FIVE),
+            ("facade", "export use pkg.five.{pair, opt}\n"),
+        ],
+        r#"use pkg.facade
+
+fn c_pair() -> i64:
+    facade.pair(b: 2, a: 1)
+
+fn c_opt() -> i64:
+    facade.opt(1)
+"#,
+        facade_map,
+    )
+    .expect("separate use pkg.facade must lower");
+    assert_eq!(call_int_args(&mod_facade, "c_pair"), vec![1, 2]);
+    assert_eq!(call_int_args(&mod_facade, "c_opt"), vec![1, 7]);
+
+    assert!(
+        lower_separate(
+            &[("five", FIVE)],
+            "use pkg.five\nfn main() -> i64:\n    five.pair(a: 1)\n",
+            five_map.clone(),
+        )
+        .is_err(),
+        "missing required named arg must fail in separate compilation"
+    );
+    assert!(
+        lower_separate(
+            &[("five", FIVE)],
+            "use pkg.five\nfn main() -> i64:\n    five.pair(a: 1, c: 2)\n",
+            five_map.clone(),
+        )
+        .is_err(),
+        "unknown named arg must fail in separate compilation"
+    );
+    assert!(
+        lower_separate(
+            &[("five", FIVE)],
+            "use pkg.five\nfn main() -> i64:\n    five.pair(1, 2, 3)\n",
+            five_map,
+        )
+        .is_err(),
+        "excess positional arg must fail in separate compilation"
     );
 }

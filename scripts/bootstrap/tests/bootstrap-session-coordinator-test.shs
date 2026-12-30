@@ -528,4 +528,22 @@ if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
   printf '%s\n' "$darwin_out" | grep -q 'decision=admit' || fail "Darwin mem probe did not print decision=admit: $darwin_out"
 fi
 
+# MSYS/Cygwin meminfo carries MemFree but no MemAvailable: admit there, fail closed elsewhere.
+cat > "$fixture/msys-meminfo" <<'EOF'
+MemTotal:       66865260 kB
+MemFree:        42167932 kB
+EOF
+rc=0
+msys_out=$(env -u SIMPLE_BOOTSTRAP_DAEMON_MEM_TOTAL_KIB -u SIMPLE_BOOTSTRAP_DAEMON_MEM_AVAIL_KIB \
+  SIMPLE_BOOTSTRAP_MEMINFO_PATH="$fixture/msys-meminfo" SIMPLE_BOOTSTRAP_SESSION_DIR="$fixture/msys-coord" \
+  sh "$coord" daemon-workload-admit --requested-mem-mib=1 2>&1) || rc=$?
+case "$(uname -s 2>/dev/null || true)" in
+  MSYS*|MINGW*|CYGWIN*)
+    [ "$rc" -eq 0 ] || fail "MSYS MemFree fallback must admit 1 MiB workload (rc=$rc): $msys_out"
+    printf '%s\n' "$msys_out" | grep -q 'decision=admit' || fail "MSYS MemFree fallback did not admit: $msys_out" ;;
+  *)
+    [ "$rc" -eq 75 ] || fail "MemFree-only meminfo off MSYS must fail closed with 75 (got $rc: $msys_out)"
+    printf '%s\n' "$msys_out" | grep -q 'reason=meminfo-unavailable' || fail "MemFree-only meminfo off MSYS: missing reason: $msys_out" ;;
+esac
+
 echo "PASS — bootstrap-session-coordinator-test verified (all 9 scenario groups)"

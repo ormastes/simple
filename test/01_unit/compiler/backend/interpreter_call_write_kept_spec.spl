@@ -1,0 +1,93 @@
+"""
+A write into a place that is part of the running call is kept
+(interp_write_into_place_of_running_call_lost_2026-12-24): what an argument
+changes in the receiver, and what a `mut` parameter changes in the place behind
+its argument. The expected values are what native code gives.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn call_write_run(src: text) -> text:
+    val module = parse_full_frontend(src, "call_write_main.spl", "call_write_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("call_write_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+
+val DECLS = """class Holder:
+    xs: [i64]
+    d: Dict<text, i64>
+    name: text
+struct Row:
+    n: i64
+    me add(k: i64) -> i64:
+        self.n = self.n + k
+        self.n
+struct Wrap:
+    row: Row
+val H = Holder(xs: [1], d: {"a": 1}, name: "ab")
+fn grow() -> i64:
+    H.xs.push(8)
+    H.d["b"] = 2
+    H.name = "zz"
+    2
+fn pick() -> text:
+    H.d["b"] = 2
+    "a"
+fn count() -> i64:
+    H.xs.len()
+fn append(mut xs: [i64]):
+    xs.push(1)
+fn append_both(mut a: [i64], mut b: [i64]):
+    a.push(1)
+    b.push(2)
+"""
+
+fn shown(body: [text]) -> text:
+    """The text that `main` returns after running `body`."""
+    call_write_run(DECLS + "fn main() -> text:\n    " + body.join("\n    ") + "\n")
+
+describe "HIR interpreter: a write into a place of the running call":
+    it "keeps what an argument changes in a list or dictionary receiver":
+        expect(shown(["H.xs.push(grow())", "\"{{H.xs}}\""])).to_equal("str:[1, 8, 2]")
+        expect(shown(["H.xs.insert(0, grow())", "\"{{H.xs}}\""])).to_equal("str:[2, 1, 8]")
+        expect(shown(["var rows = [H]", "rows[0].xs.push(grow())", "\"{{H.xs}}\""])).to_equal("str:[1, 8, 2]")
+        expect(shown(["H.d.remove(pick())", "\"{{H.d.len()}} {{H.d[\"b\"]}}\""])).to_equal("str:1 2")
+
+    it "keeps what an argument changes in a struct receiver":
+        expect(shown(["var row = Row(n: 1)", "val sum = row.add(row.add(1))", "\"{{sum}} {{row.n}}\""])).to_equal("str:4 4")
+        expect(shown(["var w = Wrap(row: Row(n: 1))", "val sum = w.row.add(w.row.add(1))", "\"{{sum}} {{w.row.n}}\""])).to_equal("str:4 4")
+
+    it "reads a text receiver before the argument runs":
+        expect(shown(["val r = H.name.replace(\"a\", \"{{grow()}}\")", "r"])).to_equal("str:2b")
+
+    it "leaves a receiver alone that the argument only reads":
+        expect(shown(["H.xs.push(count())", "\"{{H.xs}}\""])).to_equal("str:[1, 1]")
+        expect(shown(["val b = H.xs", "H.xs.push(count())", "\"{{H.xs}}\""])).to_equal("str:[1, 1]")
+
+    it "reaches the place behind a changing call or an accessor":
+        expect(shown(["var a = [5]", "append(a.push(6))", "\"{{a}}\""])).to_equal("str:[5, 6, 1]")
+        expect(shown(["var rows = [[2], [3]]", "append(rows.last()!)", "\"{{rows}}\""])).to_equal("str:[[2], [3, 1]]")
+        expect(shown(["var rows = [[2], [3]]", "append(rows.first()!)", "\"{{rows}}\""])).to_equal("str:[[2, 1], [3]]")
+        expect(shown(["var rows = [Row(n: 1)]", "rows.last()!.add(1)", "\"{{rows[0].n}}\""])).to_equal("str:2")
+        expect(shown(["var rows = [Row(n: 1)]", "rows.last()!.add(rows.last()!.add(1))", "\"{{rows[0].n}}\""])).to_equal("str:4")
+        expect(shown(["var none: [[i64]] = []", "append(none.last() ?? [])", "\"{{none}}\""])).to_equal("str:[]")
+
+    it "keeps what a method changes in the value of a Result":
+        expect(shown(["var r: Result<Row, text> = Ok(Row(n: 1))", "r.unwrap().add(1)", "\"{{r.unwrap().n}}\""])).to_equal("str:2")
+
+    it "gives one opened list to two mut parameters":
+        expect(shown(["var both: [i64]? = Some([0])", "append_both(both!, both!)", "\"{{both!}}\""])).to_equal("str:[0, 1, 2]")
+        expect(shown(["var both = [0]", "append_both(both, both)", "\"{{both}}\""])).to_equal("str:[0, 1, 2]")

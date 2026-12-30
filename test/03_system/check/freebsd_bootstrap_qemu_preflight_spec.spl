@@ -64,8 +64,39 @@ fn receipt_value(output: text, key: text) -> text:
     else:
         ""
 
-fn step_freebsd_bootstrap_preflight(extra_env: text) -> (text, text, i64):
+fn step_freebsd_bootstrap_preflight_with_tools(extra_env: text, include_rsync: bool, base_media_override: text) -> (text, text, i64):
     step("Run the FreeBSD QEMU bootstrap preflight without network or QEMU")
+    val rsync_stub = if include_rsync:
+        "printf '%s\\n' '#!/bin/sh' 'exit 0' > \"$fixture/bin/rsync\"; "
+    else:
+        ""
+    val hide_host_rsync = if include_rsync:
+        "run_path=\"$fixture/bin:$PATH\"; "
+    else:
+        "clean_path=\"$fixture/bin\"; " +
+        "old_ifs=\"$IFS\"; IFS=:; " +
+        "for dir in $PATH; do " +
+        "  [ -n \"$dir\" ] || continue; " +
+        "  if [ -e \"$dir/rsync\" ] || [ -e \"$dir/rsync.exe\" ]; then " +
+        "    nodir=\"$fixture/no-rsync-$(printf '%s' \"$dir\" | tr '/: ' '___')\"; " +
+        "    mkdir -p \"$nodir\"; " +
+        "    for entry in \"$dir\"/*; do " +
+        "      [ -e \"$entry\" ] || continue; " +
+        "      name=$(basename \"$entry\"); " +
+        "      case \"$name\" in rsync|rsync.exe) continue ;; esac; " +
+        "      ln -s \"$entry\" \"$nodir/$name\" 2>/dev/null || cp -p \"$entry\" \"$nodir/$name\" 2>/dev/null || true; " +
+        "    done; " +
+        "    clean_path=\"$clean_path:$nodir\"; " +
+        "  else " +
+        "    clean_path=\"$clean_path:$dir\"; " +
+        "  fi; " +
+        "done; " +
+        "IFS=\"$old_ifs\"; " +
+        "run_path=\"$clean_path\"; "
+    val base_media_expr = if base_media_override == "":
+        "\"$fixture/base.qcow2\""
+    else:
+        "\"$fixture/" + base_media_override + "\""
     val command =
         "set -eu; " +
         "fixture=\"${" + "TMPDIR:-/tmp}/freebsd bootstrap qemu preflight spec-$$\"; " +
@@ -77,23 +108,27 @@ fn step_freebsd_bootstrap_preflight(extra_env: text) -> (text, text, i64):
         "printf '%s\\n' '#!/bin/sh' 'if [ \"${" + "1:-}\" = check ]; then exit 0; fi' 'exit 1' > \"$fixture/bin/qemu-img\"; " +
         "printf '%s\\n' '#!/bin/sh' 'if [ \"${" + "QEMU_FAKE_DISABLE_TCG:-0}\" = 1 ]; then exit 1; fi' 'echo tcg' > \"$fixture/bin/qemu-system-x86_64\"; " +
         "printf '%s\\n' '#!/bin/sh' 'echo aarch64' > \"$fixture/bin/uname\"; " +
-        "printf '%s\\n' '#!/bin/sh' 'exit 0' > \"$fixture/bin/rsync\"; " +
+        rsync_stub +
         "chmod 755 \"$fixture\"/bin/*; " +
         "printf '%s\\n' 'base image fixture' > \"$fixture/base.qcow2\"; " +
         "media_sha=$(sha256sum \"$fixture/base.qcow2\" | awk '{print $1}'); " +
         "printf '%s\\n' 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFreeBSDPreflightFixture freebsd-preflight' > \"$fixture/key public.pub\"; " +
         "printf '%s\\n' '-----BEGIN OPENSSH PRIVATE KEY-----' 'freebsd-preflight-fixture' '-----END OPENSSH PRIVATE KEY-----' > \"$fixture/key private\"; " +
-        "env PATH=\"$fixture/bin:$PATH\" " +
+        hide_host_rsync +
+        "env PATH=\"$run_path\" " +
         "QEMU_ARCH=amd64 " +
         "QEMU_SSH_PUBLIC_KEY=\"$fixture/key public.pub\" " +
         "QEMU_SSH_PRIVATE_KEY=\"$fixture/key private\" " +
-        "QEMU_BASE_VM_PATH=\"$fixture/base.qcow2\" " +
+        "QEMU_BASE_VM_PATH=" + base_media_expr + " " +
         "SIMPLE_FREEBSD_MEDIA_SHA256=\"$media_sha\" " +
         "QEMU_VM_DIR=\"$fixture/workspace\" " +
         "QEMU_MEM=8G QEMU_USER=freebsd " + extra_env + " " +
         "sh " + SCRIPT + " --preflight"
     val (sh_bin, sh_args) = resolve_shell_argv(command)
     process_run(sh_bin, sh_args)
+
+fn step_freebsd_bootstrap_preflight(extra_env: text) -> (text, text, i64):
+    step_freebsd_bootstrap_preflight_with_tools(extra_env, true, "")
 
 describe "FreeBSD QEMU bootstrap bounded preflight":
     # @manual_section: freebsd-bootstrap-qemu-preflight
@@ -175,6 +210,38 @@ describe "FreeBSD QEMU bootstrap bounded preflight":
         expect(code).to_equal(1)  # oracle: a present image whose digest does not match must be refused
         expect(receipt_value(stdout, "freebsd_qemu_preflight_reason")).to_equal("admitted_media")
         expect(receipt_value(stdout, "freebsd_qemu_preflight_status")).to_equal("fail")
+
+    it "reports reason=rsync when rsync is absent from PATH":
+        # Prevention/characterization for freebsd_qemu_check_windows_host_prereq_2026-12-24
+        step("Drive the preflight with rsync removed from PATH")
+        val (stdout, _stderr, code) = step_freebsd_bootstrap_preflight_with_tools("", false, "")
+        expect(code).to_equal(1)
+        expect(receipt_value(stdout, "freebsd_qemu_preflight_checks")).to_equal(PREFLIGHT_CHECKS)
+        expect(receipt_value(stdout, "freebsd_qemu_preflight_order")).to_equal(PREFLIGHT_ORDER)
+        expect(receipt_value(stdout, "freebsd_qemu_preflight_reason")).to_equal("rsync")
+        expect(receipt_value(stdout, "freebsd_qemu_preflight_status")).to_equal("fail")
+
+    it "reports admitted_media and image_missing when the FreeBSD base image does not exist":
+        # Prevention/characterization for freebsd_qemu_check_windows_host_prereq_2026-12-24
+        step("Drive the preflight and media checker with a nonexistent base qcow2 path")
+        val (stdout, _stderr, code) = step_freebsd_bootstrap_preflight_with_tools("", true, "missing-base.qcow2")
+        expect(code).to_equal(1)
+        expect(receipt_value(stdout, "freebsd_qemu_preflight_checks")).to_equal(PREFLIGHT_CHECKS)
+        expect(receipt_value(stdout, "freebsd_qemu_preflight_order")).to_equal(PREFLIGHT_ORDER)
+        expect(receipt_value(stdout, "freebsd_qemu_preflight_reason")).to_equal("admitted_media")
+        expect(receipt_value(stdout, "freebsd_qemu_preflight_status")).to_equal("fail")
+
+        val media_cmd =
+            "set -eu; " +
+            "fixture=\"${" + "TMPDIR:-/tmp}/freebsd-media-missing-$$\"; " +
+            "rm -rf \"$fixture\"; mkdir -p \"$fixture\"; " +
+            "trap 'rm -rf \"$fixture\"' EXIT INT TERM; " +
+            "sh scripts/qemu/simple-freebsd-media.shs --check --path \"$fixture/missing-base.qcow2\""
+        val (sh_bin, sh_args) = resolve_shell_argv(media_cmd)
+        val (m_out, _m_err, m_code) = process_run(sh_bin, sh_args)
+        expect(m_code).to_equal(1)
+        expect(receipt_value(m_out, "freebsd_media_status")).to_equal("fail")
+        expect(receipt_value(m_out, "freebsd_media_reason")).to_equal("image_missing")
 
     it "keeps PASS evidence scoped to the FreeBSD QEMU preflight contract":
         # @req REQ-FREEBSD-PREFLIGHT-006

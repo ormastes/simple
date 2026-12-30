@@ -7,10 +7,30 @@ use crate::mir::instructions::{MirInst, UnitOverflowBehavior, VReg};
 
 impl<'a> MirLowerer<'a> {
     pub(super) fn lower_struct_init_expr(&mut self, ty: TypeId, fields: &[HirExpr]) -> MirLowerResult<VReg> {
-        // Lower field expressions first
+        let track_coerced = std::mem::take(&mut self.track_struct_init_coerced_tokens);
+        let decl_field_types: Option<Vec<TypeId>> = self
+            .type_registry
+            .and_then(|tr| match tr.get(ty) {
+                Some(HirType::Struct { fields, .. }) => Some(fields.iter().map(|(_, ft)| *ft).collect()),
+                _ => None,
+            });
+        // Lower field expressions first, propagating declared array field types
+        // into array literals so fields declared `[u8]`/`[u16]`/`[i32]`/`[u32]`
+        // keep their declared element storage layout and width.
         let mut field_regs = Vec::new();
-        for field in fields {
-            field_regs.push(self.lower_expr(field)?);
+        for (i, field) in fields.iter().enumerate() {
+            let decl_ty = decl_field_types.as_ref().and_then(|fts| fts.get(i).copied());
+            let decl_is_array = decl_ty
+                .and_then(|ft| self.type_registry.and_then(|tr| tr.get_array_element(ft)))
+                .is_some();
+            let reg = match (&field.kind, decl_ty) {
+                (HirExprKind::Array(elems), Some(ft)) if decl_is_array => self.lower_array_expr(elems, ft)?,
+                (HirExprKind::ArrayRepeat { value, count }, Some(ft)) if decl_is_array => {
+                    self.lower_array_repeat_expr(value, count, ft)?
+                }
+                _ => self.lower_expr(field)?,
+            };
+            field_regs.push(reg);
         }
 
         // Todo 611 (heap fields): remember what each initializer lowered to,
@@ -56,6 +76,7 @@ impl<'a> MirLowerer<'a> {
         // it printed `<value:0x5>`; a non-generic `struct IPair: a: i64` was
         // unaffected because its field slot is raw on both sides.
         // See doc/08_tracking/bug/generic_struct_field_untagged_payload_seed_2026-08-21.md.
+        let mut coerced_tokens: Vec<(&'static str, Vec<VReg>)> = Vec::new();
         if let Some(HirType::Struct {
             fields: decl_fields, ..
         }) = self.type_registry.and_then(|tr| tr.get(ty)).cloned()
@@ -66,7 +87,41 @@ impl<'a> MirLowerer<'a> {
                 };
                 // `P(v: 3)` with `v: f64` stores a float constant.
                 let raw = self.float_slot_from_int_literal(*decl_ty, field, field_regs[i])?;
-                let boxed = self.box_scalar_for_tagged_slot(*decl_ty, field.ty, raw)?;
+                // `S<f64>(v: Some(3.5))`: the literal has no type of its own.
+                let boxed = if self.is_optional_any(*decl_ty) && self.is_f64_optional(field) {
+                    let release_source = self.struct_releases
+                        && !self.variant_tests_shadowed
+                        && !self.option_payload_helpers_shadowed
+                        && self.is_fresh_f64_option_temp(field);
+                    let (coerced, tokens) = self.f64_option_some_as_tagged_float(
+                        raw,
+                        track_coerced,
+                        true,
+                        false,
+                        release_source,
+                    )?;
+                    coerced_tokens.extend(tokens);
+                    coerced
+                } else {
+                    let is_boxed_float_field = track_coerced
+                        && self.slot_holds_tagged_value(*decl_ty)
+                        && (matches!(field.ty, TypeId::F32 | TypeId::F64)
+                            || (field.ty == TypeId::ANY && matches!(field.kind, HirExprKind::Float(_))));
+                    let boxed = self.box_scalar_for_tagged_slot(*decl_ty, field.ty, raw)?;
+                    if is_boxed_float_field && boxed != raw {
+                        let tok = self.with_func(|func, current_block| {
+                            let tok = func.new_vreg();
+                            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                                dest: Some(tok),
+                                target: CallTarget::from_name("rt_float_unscoped_token"),
+                                args: vec![boxed],
+                            });
+                            tok
+                        })?;
+                        coerced_tokens.push(("rt_float_release_fresh", vec![tok]));
+                    }
+                    boxed
+                };
                 // ...and the other direction: a TAGGED value (`any`, erased
                 // `T`, `T?`) stored into a RAW scalar field must be decoded,
                 // as a `val` binding, a return and a call argument already
@@ -223,8 +278,14 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })?;
+        if self.copies_as_value_struct(ty) {
+            self.fresh_value_struct_regs.insert(dest);
+        }
         if track_raw_fields {
             self.struct_init_raw_fields.insert(dest, raw_fields);
+        }
+        if !coerced_tokens.is_empty() {
+            self.struct_init_coerced_tokens.insert(dest, coerced_tokens);
         }
         Ok(dest)
     }
@@ -469,6 +530,13 @@ impl<'a> MirLowerer<'a> {
         {
             index_reg = self.unbox_scalar_for_raw_slot(TypeId::I64, TypeId::ANY, index_reg)?;
             index_ty = TypeId::I64;
+        }
+        let by_position = self.is_indexed_by_position(recovered_receiver_ty.unwrap_or(receiver_ty));
+        // A loop bound has already proved that the index is below the length, on
+        // Cranelift by an unsigned compare (`loop_len_bound_proof`;
+        // `codegen/instr/core.rs`). LLVM compares signed (own bug row).
+        if by_position && !has_loop_len_bound {
+            index_reg = self.position_of_index(index, index_ty, index_reg)?;
         }
         // Mirror `receiver_is_array` (and Dict #117): test the ANY-recovered
         // type, not the raw `receiver_ty`. When `[u8]`/`[u32]`/`[u64]` erases
@@ -778,7 +846,9 @@ impl<'a> MirLowerer<'a> {
                             | TypeId::U64
                     );
                 let needs_bool_boxing = index_ty == TypeId::BOOL;
-                if index_ty == TypeId::U64 {
+                // A position is a plain tagged integer, only a dict key needs
+                // the exact u64 box (see the store in `lowering_stmt.rs`).
+                if index_ty == TypeId::U64 && !by_position {
                     self.box_u64_runtime_value(index_reg)?
                 } else if needs_int_boxing {
                     self.with_func(|func, current_block| {

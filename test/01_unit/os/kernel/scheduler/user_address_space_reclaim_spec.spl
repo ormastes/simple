@@ -1,0 +1,100 @@
+"""
+Reclaim contract for unpublished user address spaces on non-x86_64 hosts.
+
+Covers:
+1. A refused start where PMM runs out returns every allocated frame.
+2. A refused start where no kernel stack is free returns every table and user page frame.
+3. destroy_unpublished_user_address_space ignores synthetic roots (0, 1) and
+   reclaims PMM-backed simulated tables + leaf pages cleanly.
+4. examples/09_embedded/simple_os/arch/riscv64/entry.spl initializes PMM before
+   spawning and rejects pid 0.
+"""
+use std.spec.{describe, it, expect}
+use std.fs.{file_read}
+use os.kernel.boot.mmio.{mmio_reset_for_test}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_alloc_page, pmm_free_pages, pmm_get_manager}
+use os.kernel.memory.vmm.{vmm_init_sparse_for_test}
+use os.kernel.memory.vmm_core.{vmm_map_page}
+use os.kernel.memory.vmm_address_space.{vmm_create_address_space}
+use os.kernel.memory.user_address_space.{destroy_unpublished_user_address_space, map_user_page_in}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.scheduler.kernel_stack_pool.{
+    KSTACK_POOL_SLOTS, kstack_active_count, kstack_alloc_for_task, kstack_reset_for_test
+}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags}
+use os.kernel.types.task_types.{AddressSpace, TaskPriority, UserProcessImage, UserLoadSegment}
+
+fn _memory_works():
+    mmio_reset_for_test()
+    kstack_reset_for_test()
+    expect(pmm_init_identity_range(0x240000u64, 0x100000u64, 0x200000u64)).to_equal(true)
+    expect(vmm_init_sparse_for_test(pmm_get_manager(), 0)).to_equal(true)
+    expect(vmm_map_page(VirtAddr(addr: 0x100000), PhysAddr(addr: 0x100000), VmFlags.kernel_rw())).to_equal(true)
+
+fn _mapped_image() -> UserProcessImage:
+    UserProcessImage(
+        binary_path: "/bin/mapped", entry: 0x40000000,
+        stack_top: 0x00007FFFFFFFF000, stack_size: 8192,
+        argv: ["/bin/mapped"], envp: [],
+        segments: [UserLoadSegment(
+            virt_addr: 0x40000000, file_offset: 0u64, mem_size: 4, file_size: 4, flags: 5,
+            align: 0x1000, data: [0x13.to_u8(), 0, 0, 0]
+        )],
+        segment_count: 1, file_bytes: [0x13.to_u8(), 0, 0, 0],
+        initial_sp: 0x00007FFFFFFFEFF0, initial_stack_bytes: [0x01.to_u8(), 0x02, 0x03, 0x04]
+    )
+
+describe "destroy_unpublished_user_address_space reclaim":
+    it "ignores synthetic roots 0 and 1 without corrupting PMM":
+        _memory_works()
+        val free_before = pmm_free_pages()
+        destroy_unpublished_user_address_space(AddressSpace(phys_root: 0u64, id: 0u64))
+        destroy_unpublished_user_address_space(AddressSpace(phys_root: 1u64, id: 0u64))
+        expect(pmm_free_pages()).to_equal(free_before)
+
+    it "reclaims every table and user page frame on explicit destroy":
+        _memory_works()
+        val free_before = pmm_free_pages()
+        val root = vmm_create_address_space()
+        expect(root > 1u64).to_equal(true)
+        val space = AddressSpace(phys_root: root, id: 1u64)
+        val leaf = pmm_alloc_page().unwrap()
+        val mapped = map_user_page_in(
+            space,
+            VirtAddr(addr: 0x40000000),
+            PhysAddr(addr: leaf.pfn * 4096u64),
+            VmFlags.user_rw()
+        )
+        expect(mapped).to_equal(true)
+        expect(pmm_free_pages() < free_before).to_equal(true)
+        destroy_unpublished_user_address_space(space)
+        expect(pmm_free_pages()).to_equal(free_before)
+
+    it "reclaims every frame when a start is refused due to OOM":
+        _memory_works()
+        val sched = Scheduler.new()
+        while pmm_free_pages() > 3u64:
+            val _taken = pmm_alloc_page()
+        expect(sched.create_user_task_pid(_mapped_image(), TaskPriority.Normal, CapabilitySet.empty())).to_equal(0u64)
+        expect(pmm_free_pages()).to_equal(3u64)
+
+    it "reclaims every frame when a start is refused due to exhausted kernel stacks":
+        _memory_works()
+        var owner: u64 = 1000u64
+        while kstack_active_count() < (KSTACK_POOL_SLOTS as u64):
+            val _stack = kstack_alloc_for_task(owner)
+            owner = owner + 1u64
+        val sched = Scheduler.new()
+        val free_before = pmm_free_pages()
+        expect(sched.create_user_task_pid(_mapped_image(), TaskPriority.Normal, CapabilitySet.empty())).to_equal(0u64)
+        expect(pmm_free_pages()).to_equal(free_before)
+
+    it "initializes PMM before spawning in riscv64 entry.spl":
+        val entry_src = file_read("examples/09_embedded/simple_os/arch/riscv64/entry.spl")
+        expect(entry_src).to_contain("pmm_init(boot_info)")
+        expect(entry_src).to_contain("if task_id.id == 0:")
+        val pmm_pos = entry_src.index_of("pmm_init(boot_info)")
+        val spawn_pos = entry_src.index_of("scheduler.create_user_task(")
+        expect(pmm_pos).to_be_greater_than(0)
+        expect(spawn_pos).to_be_greater_than(pmm_pos)

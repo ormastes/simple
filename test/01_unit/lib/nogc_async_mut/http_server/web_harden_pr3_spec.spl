@@ -1,0 +1,105 @@
+"""PR 3 regression specs for proxy hardening and O(1) LRU ResponseCache.
+
+Covers:
+- proxy.spl rejects bare LF-LF header terminators and weak raw_bytes.len()==0 upgrade path
+- proxy.spl strips custom hop-by-hop headers named in Connection header
+- proxy.spl rejects control bytes / bare CR/LF inside chunk extensions
+- proxy.spl returns Err / empty wire on tainted method/target/upstream_addr
+- response_cache.spl O(1) LRU eviction order (MRU preserved, LRU evicted)
+"""
+
+use std.spec
+use std.http_server.types.{HttpRequestData}
+use std.http_server.response_cache.{ResponseCache}
+use std.http_server.proxy.{
+    async_proxy_tunnel_connection,
+    async_proxy_tunnel_find_header_end_bytes,
+    async_proxy_tunnel_prepare_upstream_handshake,
+    async_proxy_filter_response_headers,
+    async_proxy_parse_chunk_size,
+    async_proxy_serialize_request,
+    async_proxy_serialize_request_checked
+}
+
+fn _req(method: text, path: text, peer: text, headers: [(text, text)]) -> HttpRequestData:
+    HttpRequestData(
+        method: method,
+        path: path,
+        query: "",
+        version: "HTTP/1.1",
+        headers: headers,
+        body: "",
+        params: {},
+        peer_addr: peer
+    )
+
+fn _text_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+describe "web hardening PR 3":
+    it "rejects bare LFLF in proxy tunnel header-end detection":
+        val bare = _text_bytes("HTTP/1.1 101 Switching Protocols\nUpgrade: websocket\nConnection: Upgrade\n\n")
+        expect(async_proxy_tunnel_find_header_end_bytes(bare).0).to_equal(-1)
+
+        val strict = _text_bytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        expect(async_proxy_tunnel_find_header_end_bytes(strict).0 > 0).to_equal(true)
+
+    it "rejects spoofed upgrade responses on the empty raw_bytes path":
+        val spoof = "HTTP/1.1 200 OK\r\nContent-Length: 101\r\nX-A: upgrade: websocket\r\nX-B: connection: upgrade\r\n\r\n"
+        var conn = async_proxy_tunnel_connection(1, 2, "127.0.0.1:9000", "upgrade", "", 0)
+        conn = async_proxy_tunnel_prepare_upstream_handshake(conn, spoof, [], 1)
+        expect(conn.upstream_handshake_valid).to_equal(false)
+        expect(conn.upstream_handshake_complete).to_equal(false)
+
+        val bare_lflf = "HTTP/1.1 101 Switching Protocols\nUpgrade: websocket\nConnection: Upgrade\n\n"
+        var conn2 = async_proxy_tunnel_connection(1, 2, "127.0.0.1:9000", "upgrade", "", 0)
+        conn2 = async_proxy_tunnel_prepare_upstream_handshake(conn2, bare_lflf, [], 1)
+        expect(conn2.upstream_handshake_complete).to_equal(false)
+
+    it "strips custom hop-by-hop headers named in Connection header":
+        val head = "HTTP/1.1 200 OK\r\nConnection: keep-alive, X-Internal-Hop, x-secret\r\nX-Internal-Hop: drop-me\r\nX-Secret: drop-too\r\nX-Keep: ok\r\nContent-Length: 2"
+        val filtered = async_proxy_filter_response_headers(head)
+        expect(filtered.contains("X-Keep: ok")).to_equal(true)
+        expect(filtered.contains("X-Internal-Hop")).to_equal(false)
+        expect(filtered.contains("X-Secret")).to_equal(false)
+
+    it "rejects control bytes and bare CR/LF inside chunk extensions":
+        expect(async_proxy_parse_chunk_size("5;ext=ok")).to_equal(5)
+        expect(async_proxy_parse_chunk_size("5;ext=bad\rsmuggle")).to_equal(-1)
+        expect(async_proxy_parse_chunk_size("5;ext=bad\nsmuggle")).to_equal(-1)
+        expect(async_proxy_parse_chunk_size("5;ext=bad\x01ctrl")).to_equal(-1)
+        expect(async_proxy_parse_chunk_size("5;ext=bad\x7fdel")).to_equal(-1)
+
+    it "returns explicit error instead of empty fields for tainted proxy request serialization":
+        val bad_method = _req("GET\r\nEvil: 1", "/ok", "127.0.0.1", [])
+        expect(async_proxy_serialize_request_checked(bad_method, "127.0.0.1:9000").is_err()).to_equal(true)
+        expect(async_proxy_serialize_request(bad_method, "127.0.0.1:9000")).to_equal("")
+
+        val bad_target = _req("GET", "/ok\r\nEvil: 1", "127.0.0.1", [])
+        expect(async_proxy_serialize_request_checked(bad_target, "127.0.0.1:9000").is_err()).to_equal(true)
+
+        val bad_upstream = _req("GET", "/ok", "127.0.0.1", [])
+        expect(async_proxy_serialize_request_checked(bad_upstream, "127.0.0.1:9000\r\nHost: evil").is_err()).to_equal(true)
+
+        val good = _req("GET", "/ok", "127.0.0.1", [("X-Ok", "1")])
+        expect(async_proxy_serialize_request_checked(good, "127.0.0.1:9000").is_ok()).to_equal(true)
+
+    it "evicts the least-recently-used entry in ResponseCache":
+        var cache = ResponseCache.create_bounded(3, 1024)
+        cache.put("/a", "aaa", 3, 1)
+        cache.put("/b", "bbb", 3, 2)
+        cache.put("/c", "ccc", 3, 3)
+        # Touch /a so /b becomes the LRU entry
+        expect(cache.get("/a")).to_equal(Some("aaa"))
+        cache.put("/d", "ddd", 3, 4)
+        expect(cache.get("/b")).to_be_nil()
+        expect(cache.get("/a")).to_equal(Some("aaa"))
+        expect(cache.get("/c")).to_equal(Some("ccc"))
+        expect(cache.get("/d")).to_equal(Some("ddd"))
+        expect(cache.entries.len()).to_equal(3)
+        expect(cache.current_bytes).to_equal(9)

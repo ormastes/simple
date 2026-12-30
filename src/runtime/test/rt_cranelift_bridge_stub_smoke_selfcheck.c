@@ -22,6 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 #if defined(_WIN32)
 #define SMOKE_POPEN _popen
@@ -76,6 +79,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && strcmp(argv[1], "--child") == 0) {
         int idx = atoi(argv[2]);
         if (idx < 0 || idx >= N_CASES) return 2;
+#if defined(__linux__)
+        /* Disable core dump pipe (apport/systemd-coredump) for intentional SIGABRT trap checks. */
+        (void)prctl(PR_SET_DUMPABLE, 0);
+#endif
         CASES[idx].call();
         printf("CHILD-RETURNED\n"); /* reaching here is the failure */
         return 0;
@@ -85,6 +92,10 @@ int main(int argc, char** argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     printf("cranelift bridge stub smoke\n");
+    {
+        int64_t probe = spl_cranelift_aot_opt_level_v2((int64_t)-1129464142LL);
+        check(probe == -2, "capability probe sentinel returns -2 without trapping", "spl_cranelift_aot_opt_level_v2");
+    }
     for (int i = 0; i < N_CASES; i++) {
         const char* sym = CASES[i].name;
         check(CASES[i].addr != NULL, "symbol resolves at link time", sym);

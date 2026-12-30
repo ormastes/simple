@@ -15,6 +15,9 @@
 //!   branch): `getuid`, `getgid`, `getegid`, `gettid`, `getpid`,
 //!   `readlinkat`, `fstatfs`, `ioctl`, `sysconf` (the runtime-core
 //!   `ioctl(fd, request, argp)` three-argument form is accepted too)
+//! * `src/lib/nogc_sync_mut/io/host_identity_store_abi_v1.spl` and
+//!   `src/lib/nogc_sync_mut/io/linux_protected_storage_abi_v1.spl` (Linux
+//!   branch): `mkdirat`, `fchmod`, `linkat`, `renameat`, `unlinkat`, `flock`
 //! * `src/lib/nogc_sync_mut/io/darwin_image_owner.spl` (macOS branch):
 //!   `_NSGetExecutablePath`
 //!
@@ -59,7 +62,7 @@ use std::sync::Mutex;
 /// Declared libc externs implemented on every Unix host ([`LINUX_NAMES`] are
 /// added on Linux in [`is_supported_name`]).
 const COMMON_NAMES: &[&str] = &[
-    "malloc", "free", "realpath", "readlink", "open", "read", "pread", "write", "close", "fsync",
+    "malloc", "free", "realpath", "readlink", "open", "read", "pread", "write", "close", "fsync", "umask",
 ];
 
 /// Externs `retained_file_abi.spl` and `linux_machine_policy_abi_v1.spl`
@@ -73,21 +76,37 @@ pub const LINUX_NAMES: &[&str] = &[
     "getuid",
     "getgid",
     "getegid",
+    "setuid",
+    "setgid",
     "gettid",
     "getpid",
     "readlinkat",
     "fstatfs",
     "ioctl",
     "sysconf",
+    "mkdirat",
+    "fchmod",
+    "linkat",
+    "renameat",
+    "unlinkat",
+    "flock",
 ];
 
 /// Externs `darwin_image_owner.spl` declares only in its macOS branch. They
 /// are claimed only there, so non-macOS hosts keep the explicit unknown-extern error.
-pub const MACOS_NAMES: &[&str] = &["_NSGetExecutablePath"];
+pub const MACOS_NAMES: &[&str] = &["_NSGetExecutablePath", "proc_listallpids", "proc_pidinfo"];
 
 #[cfg(target_os = "macos")]
 extern "C" {
     fn _NSGetExecutablePath(buf: *mut libc::c_char, bufsize: *mut u32) -> libc::c_int;
+    fn proc_listallpids(buffer: *mut libc::c_void, buffersize: libc::c_int) -> libc::c_int;
+    fn proc_pidinfo(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+        arg: u64,
+        buffer: *mut libc::c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
 }
 
 /// The libc errno-address function of this host, or `None` on a Unix host
@@ -259,6 +278,66 @@ fn ns_get_executable_path_fn(buf: i64, bufsize: i64) -> Value {
     Value::Int(result)
 }
 
+#[cfg(target_os = "macos")]
+fn proc_listallpids_fn(buf: i64, bufsize: i64) -> Value {
+    let Ok(bufsize_i32) = i32::try_from(bufsize) else {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    };
+    if bufsize_i32 < 0 {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    }
+    let ptr_arg: *mut libc::c_void = if buf == 0 {
+        if bufsize_i32 != 0 {
+            ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+            return Value::Int(-1);
+        }
+        std::ptr::null_mut()
+    } else {
+        let Ok(addr) = usize::try_from(buf) else {
+            ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+            return Value::Int(-1);
+        };
+        if addr % std::mem::align_of::<i32>() != 0 {
+            ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+            return Value::Int(-1);
+        }
+        addr as *mut libc::c_void
+    };
+    let result = unsafe { proc_listallpids(ptr_arg, bufsize_i32) } as i64;
+    capture_errno();
+    Value::Int(result)
+}
+
+#[cfg(target_os = "macos")]
+fn proc_pidinfo_fn(pid: i64, flavor: i64, arg: i64, buf: i64, bufsize: i64) -> Value {
+    let (Ok(pid_i32), Ok(flavor_i32), Ok(buf_addr), Ok(bufsize_i32)) = (
+        i32::try_from(pid),
+        i32::try_from(flavor),
+        usize::try_from(buf),
+        i32::try_from(bufsize),
+    ) else {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    };
+    if buf_addr == 0 || bufsize_i32 <= 0 {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    }
+    let result = unsafe {
+        proc_pidinfo(
+            pid_i32,
+            flavor_i32,
+            arg as u64,
+            buf_addr as *mut libc::c_void,
+            bufsize_i32,
+        )
+    } as i64;
+    capture_errno();
+    Value::Int(result)
+}
+
 fn ptr<T>(value: i64) -> *mut T {
     value as usize as *mut T
 }
@@ -270,7 +349,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         return Ok(Value::Int(errno_cell_address()));
     }
     let arity: &[usize] = match name {
-        "malloc" | "free" | "close" | "fsync" => &[1],
+        "malloc" | "free" | "close" | "fsync" | "umask" => &[1],
         "realpath" => &[2],
         "readlink" | "read" | "write" => &[3],
         // libc `open` is variadic; runtime-core declarations omit `mode`.
@@ -280,13 +359,20 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         // Fixed four-argument form: the declaration always passes `mode`.
         "openat" if cfg!(target_os = "linux") => &[4],
         "geteuid" | "getuid" | "getgid" | "getegid" | "gettid" | "getpid" if cfg!(target_os = "linux") => &[0],
+        "setuid" | "setgid" if cfg!(target_os = "linux") => &[1],
         "readlinkat" if cfg!(target_os = "linux") => &[4],
         "fstatfs" if cfg!(target_os = "linux") => &[2],
         // libc `ioctl` is variadic: linux_machine_policy_abi_v1.spl declares
         // the nsfs `(fd, request)` form, runtime-core `(fd, request, argp)`.
         "ioctl" if cfg!(target_os = "linux") => &[2, 3],
         "sysconf" if cfg!(target_os = "linux") => &[1],
+        "mkdirat" | "unlinkat" if cfg!(target_os = "linux") => &[3],
+        "fchmod" | "flock" if cfg!(target_os = "linux") => &[2],
+        "renameat" if cfg!(target_os = "linux") => &[4],
+        "linkat" if cfg!(target_os = "linux") => &[5],
         "_NSGetExecutablePath" if cfg!(target_os = "macos") => &[2],
+        "proc_listallpids" if cfg!(target_os = "macos") => &[2],
+        "proc_pidinfo" if cfg!(target_os = "macos") => &[5],
         _ => return Err(super::common::unknown_function(name)),
     };
     check_arity(name, args, arity)?;
@@ -300,6 +386,10 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         "readlink" => return Ok(readlink_fn(a[0], a[1], a[2])),
         #[cfg(target_os = "macos")]
         "_NSGetExecutablePath" => return Ok(ns_get_executable_path_fn(a[0], a[1])),
+        #[cfg(target_os = "macos")]
+        "proc_listallpids" => return Ok(proc_listallpids_fn(a[0], a[1])),
+        #[cfg(target_os = "macos")]
+        "proc_pidinfo" => return Ok(proc_pidinfo_fn(a[0], a[1], a[2], a[3], a[4])),
         _ => {}
     }
     // SAFETY: these are the exact libc entry points the declaring `.spl`
@@ -324,6 +414,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
             "write" => libc::write(a[0] as libc::c_int, ptr(a[1]), a[2] as usize) as i64,
             "close" => libc::close(a[0] as libc::c_int) as i64,
             "fsync" => libc::fsync(a[0] as libc::c_int) as i64,
+            "umask" => libc::umask(a[0] as libc::mode_t) as i64,
             #[cfg(target_os = "linux")]
             "statx" => libc::statx(
                 a[0] as libc::c_int,
@@ -346,6 +437,11 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
             "getgid" => libc::getgid() as i64,
             #[cfg(target_os = "linux")]
             "getegid" => libc::getegid() as i64,
+            // privdrop_v1.spl tries to become root again after a drop.
+            #[cfg(target_os = "linux")]
+            "setuid" => libc::setuid(a[0] as libc::uid_t) as i64,
+            #[cfg(target_os = "linux")]
+            "setgid" => libc::setgid(a[0] as libc::gid_t) as i64,
             #[cfg(target_os = "linux")]
             "gettid" => libc::gettid() as i64,
             #[cfg(target_os = "linux")]
@@ -361,6 +457,24 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
             }
             #[cfg(target_os = "linux")]
             "sysconf" => libc::sysconf(a[0] as libc::c_int) as i64,
+            #[cfg(target_os = "linux")]
+            "mkdirat" => libc::mkdirat(a[0] as libc::c_int, ptr(a[1]), a[2] as libc::mode_t) as i64,
+            #[cfg(target_os = "linux")]
+            "fchmod" => libc::fchmod(a[0] as libc::c_int, a[1] as libc::mode_t) as i64,
+            #[cfg(target_os = "linux")]
+            "linkat" => libc::linkat(
+                a[0] as libc::c_int,
+                ptr(a[1]),
+                a[2] as libc::c_int,
+                ptr(a[3]),
+                a[4] as libc::c_int,
+            ) as i64,
+            #[cfg(target_os = "linux")]
+            "renameat" => libc::renameat(a[0] as libc::c_int, ptr(a[1]), a[2] as libc::c_int, ptr(a[3])) as i64,
+            #[cfg(target_os = "linux")]
+            "unlinkat" => libc::unlinkat(a[0] as libc::c_int, ptr(a[1]), a[2] as libc::c_int) as i64,
+            #[cfg(target_os = "linux")]
+            "flock" => libc::flock(a[0] as libc::c_int, a[1] as libc::c_int) as i64,
             _ => return Err(super::common::unknown_function(name)),
         }
     };
@@ -443,6 +557,51 @@ mod tests {
         dispatch("free", &[Value::Int(buffer)]).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_libproc_queries_current_pid_and_rejects_bad_args() {
+        let est = int_of(dispatch("proc_listallpids", &[Value::Int(0), Value::Int(0)]));
+        assert!(est > 0);
+        let cap = (est + 128).min(65536);
+        let pid_bytes = cap * 4;
+        let pids_buf = int_of(dispatch("malloc", &[Value::Int(pid_bytes)]));
+        let info_buf = int_of(dispatch("malloc", &[Value::Int(232)]));
+        assert!(pids_buf != 0 && info_buf != 0);
+
+        let count = int_of(dispatch("proc_listallpids", &[Value::Int(pids_buf), Value::Int(pid_bytes)]));
+        assert!(count > 0);
+
+        let me = unsafe { libc::getpid() } as i64;
+        let got = int_of(dispatch(
+            "proc_pidinfo",
+            &[Value::Int(me), Value::Int(2), Value::Int(0), Value::Int(info_buf), Value::Int(232)],
+        ));
+        assert_eq!(got, 232);
+        let pbi_pid = unsafe { *((info_buf + 12) as *const u32) } as i64;
+        assert_eq!(pbi_pid, me);
+
+        assert_eq!(
+            int_of(dispatch("proc_listallpids", &[Value::Int(0), Value::Int(16)])),
+            -1
+        );
+        assert_eq!(
+            int_of(dispatch("proc_listallpids", &[Value::Int(pids_buf), Value::Int(-4)])),
+            -1
+        );
+        assert_eq!(
+            int_of(dispatch(
+                "proc_pidinfo",
+                &[Value::Int(me), Value::Int(2), Value::Int(0), Value::Int(0), Value::Int(232)]
+            )),
+            -1
+        );
+        assert!(dispatch("proc_listallpids", &[Value::Int(0)]).is_err());
+        assert!(dispatch("proc_pidinfo", &[Value::Int(me)]).is_err());
+
+        dispatch("free", &[Value::Int(info_buf)]).unwrap();
+        dispatch("free", &[Value::Int(pids_buf)]).unwrap();
+    }
+
     /// `retained_file_abi.spl` opens a no-follow child beneath an owned
     /// directory descriptor; before `openat` was served every such open died
     /// with "unknown extern function: openat" in the interpreter.
@@ -502,6 +661,15 @@ mod tests {
         assert!(dispatch("openat", &[Value::Int(0), Value::Int(0), Value::Int(0)]).is_err());
     }
 
+    #[test]
+    fn umask_sets_and_restores_creation_mask() {
+        assert!(dispatch("umask", &[]).is_err());
+        assert!(dispatch("umask", &[Value::Int(0o077), Value::Int(0)]).is_err());
+        let previous = int_of(dispatch("umask", &[Value::Int(0o077)]));
+        let observed = int_of(dispatch("umask", &[Value::Int(previous)]));
+        assert_eq!(observed, 0o077);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn geteuid_is_the_real_effective_uid_and_takes_no_arguments() {
@@ -527,6 +695,19 @@ mod tests {
         assert_eq!(pages, unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) } as i64);
         assert!(pages > 0);
         assert!(dispatch("sysconf", &[]).is_err());
+    }
+
+    /// privdrop_v1.spl reads -1 as "root cannot be regained". Skipped when the
+    /// tests run as root, where the call would change the test process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setuid_and_setgid_to_root_are_refused_without_privilege() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        assert_eq!(int_of(dispatch("setuid", &[Value::Int(0)])), -1);
+        assert_eq!(int_of(dispatch("setgid", &[Value::Int(0)])), -1);
+        assert!(dispatch("setuid", &[]).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -569,6 +750,128 @@ mod tests {
 
         assert_eq!(int_of(dispatch("close", &[Value::Int(fd)])), 0);
         for p in [name, buffer, root, statfs_buf, termios] {
+            dispatch("free", &[Value::Int(p)]).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_storage_externs_reach_libc_with_errno() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = c_text(temp.path().to_str().unwrap());
+        let dir_fd = int_of(dispatch(
+            "open",
+            &[Value::Int(dir), Value::Int((libc::O_RDONLY | libc::O_DIRECTORY) as i64)],
+        ));
+        assert!(dir_fd >= 0);
+        let cell = int_of(dispatch(ERRNO_ADDRESS_NAME.unwrap(), &[]));
+
+        // mkdirat creates a subdirectory and reports EEXIST on duplicate.
+        let sub = c_text("sub");
+        assert_eq!(
+            int_of(dispatch("mkdirat", &[Value::Int(dir_fd), Value::Int(sub), Value::Int(0o700)])),
+            0
+        );
+        assert!(temp.path().join("sub").is_dir());
+        assert_eq!(
+            int_of(dispatch("mkdirat", &[Value::Int(dir_fd), Value::Int(sub), Value::Int(0o700)])),
+            -1
+        );
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::EEXIST);
+
+        // fchmod updates mode bits and reports EBADF on an invalid fd.
+        let orig = c_text("orig");
+        let file_fd = int_of(dispatch(
+            "openat",
+            &[
+                Value::Int(dir_fd),
+                Value::Int(orig),
+                Value::Int((libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC) as i64),
+                Value::Int(0o600),
+            ],
+        ));
+        assert!(file_fd >= 0);
+        assert_eq!(int_of(dispatch("fchmod", &[Value::Int(file_fd), Value::Int(0o640)])), 0);
+        assert_eq!(
+            std::fs::metadata(temp.path().join("orig")).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(int_of(dispatch("fchmod", &[Value::Int(-1), Value::Int(0o600)])), -1);
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::EBADF);
+
+        // flock acquires and releases an exclusive non-blocking lock, and reports EBADF.
+        assert_eq!(
+            int_of(dispatch("flock", &[Value::Int(file_fd), Value::Int((libc::LOCK_EX | libc::LOCK_NB) as i64)])),
+            0
+        );
+        assert_eq!(int_of(dispatch("flock", &[Value::Int(file_fd), Value::Int(libc::LOCK_UN as i64)])), 0);
+        assert_eq!(int_of(dispatch("flock", &[Value::Int(-1), Value::Int(libc::LOCK_EX as i64)])), -1);
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::EBADF);
+        assert_eq!(int_of(dispatch("close", &[Value::Int(file_fd)])), 0);
+
+        // linkat creates a hard link and reports ENOENT for a missing source.
+        let linked = c_text("linked");
+        let missing = c_text("missing");
+        assert_eq!(
+            int_of(dispatch(
+                "linkat",
+                &[Value::Int(dir_fd), Value::Int(orig), Value::Int(dir_fd), Value::Int(linked), Value::Int(0)]
+            )),
+            0
+        );
+        assert!(temp.path().join("linked").exists());
+        assert_eq!(
+            int_of(dispatch(
+                "linkat",
+                &[Value::Int(dir_fd), Value::Int(missing), Value::Int(dir_fd), Value::Int(linked), Value::Int(0)]
+            )),
+            -1
+        );
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::ENOENT);
+
+        // renameat moves the linked entry and reports ENOENT for a missing source.
+        let renamed = c_text("renamed");
+        assert_eq!(
+            int_of(dispatch(
+                "renameat",
+                &[Value::Int(dir_fd), Value::Int(linked), Value::Int(dir_fd), Value::Int(renamed)]
+            )),
+            0
+        );
+        assert!(!temp.path().join("linked").exists());
+        assert!(temp.path().join("renamed").exists());
+        assert_eq!(
+            int_of(dispatch(
+                "renameat",
+                &[Value::Int(dir_fd), Value::Int(missing), Value::Int(dir_fd), Value::Int(renamed)]
+            )),
+            -1
+        );
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::ENOENT);
+
+        // unlinkat removes files and AT_REMOVEDIR directories, and reports ENOENT.
+        assert_eq!(int_of(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(orig), Value::Int(0)])), 0);
+        assert_eq!(int_of(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(renamed), Value::Int(0)])), 0);
+        assert_eq!(
+            int_of(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(sub), Value::Int(libc::AT_REMOVEDIR as i64)])),
+            0
+        );
+        assert!(!temp.path().join("sub").exists());
+        assert_eq!(int_of(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(missing), Value::Int(0)])), -1);
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::ENOENT);
+
+        // Arity mismatches fail closed before calling libc.
+        assert!(dispatch("mkdirat", &[Value::Int(dir_fd), Value::Int(sub)]).is_err());
+        assert!(dispatch("fchmod", &[Value::Int(dir_fd)]).is_err());
+        assert!(dispatch("linkat", &[Value::Int(dir_fd), Value::Int(orig), Value::Int(dir_fd), Value::Int(linked)]).is_err());
+        assert!(dispatch("renameat", &[Value::Int(dir_fd), Value::Int(orig), Value::Int(dir_fd)]).is_err());
+        assert!(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(orig)]).is_err());
+        assert!(dispatch("flock", &[Value::Int(dir_fd)]).is_err());
+
+        assert_eq!(int_of(dispatch("close", &[Value::Int(dir_fd)])), 0);
+        for p in [dir, sub, orig, linked, missing, renamed] {
             dispatch("free", &[Value::Int(p)]).unwrap();
         }
     }
@@ -691,5 +994,83 @@ mod tests {
         for p in [path, buffer] {
             dispatch("free", &[Value::Int(p)]).unwrap();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mkdirat_and_directory_storage_externs_run_through_interpreter() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir_path = temp.path().to_str().unwrap();
+        let src = format!(
+            "\
+extern fn malloc(size: u64) -> i64
+extern fn free(ptr: i64)
+extern fn open(path: i64, flags: i32, mode: u32) -> i32
+extern fn openat(dirfd: i32, path: i64, flags: i32, mode: u32) -> i32
+extern fn close(fd: i32) -> i32
+extern fn mkdirat(parent: i32, name: i64, mode: u32) -> i32
+extern fn fchmod(fd: i32, mode: u32) -> i32
+extern fn linkat(sp: i32, s: i64, tp: i32, t: i64, flags: i32) -> i32
+extern fn renameat(sp: i32, s: i64, tp: i32, t: i64) -> i32
+extern fn unlinkat(parent: i32, name: i64, flags: i32) -> i32
+extern fn flock(fd: i32, op: i32) -> i32
+extern fn __errno_location() -> i64
+extern fn rt_volatile_write_u8(addr: i64, byte: i64)
+extern fn rt_volatile_read_u32(addr: i64) -> i64
+
+fn cstr(s: text) -> i64:
+    val n = s.len()
+    val p = malloc((n + 1) as u64)
+    var i = 0
+    while i < n:
+        rt_volatile_write_u8(p + i, s.byte_at(i))
+        i = i + 1
+    rt_volatile_write_u8(p + n, 0)
+    p
+
+fn probe() -> i64:
+    val dir = cstr(\"{dir_path}\")
+    val dfd = open(dir, {o_rdonly_dir}, 0u32)
+    free(dir)
+    if dfd < 0:
+        return 1
+    val sub = cstr(\"sub\")
+    val r1 = mkdirat(dfd, sub, 448u32)
+    val r2 = mkdirat(dfd, sub, 448u32)
+    val e2 = rt_volatile_read_u32(__errno_location())
+    val orig = cstr(\"orig\")
+    val ffd = openat(dfd, orig, {o_creat_rdwr}, 384u32)
+    val r3 = fchmod(ffd, 416u32)
+    val r4 = flock(ffd, {lock_ex_nb})
+    val r5 = flock(ffd, {lock_un})
+    val _c1 = close(ffd)
+    val lnk = cstr(\"lnk\")
+    val r6 = linkat(dfd, orig, dfd, lnk, 0)
+    val ren = cstr(\"ren\")
+    val r7 = renameat(dfd, lnk, dfd, ren)
+    val r8 = unlinkat(dfd, orig, 0)
+    val r9 = unlinkat(dfd, ren, 0)
+    val r10 = unlinkat(dfd, sub, {at_removedir})
+    val _c2 = close(dfd)
+    free(sub)
+    free(orig)
+    free(lnk)
+    free(ren)
+    if r1 == 0 and r2 == -1 and e2 == {eexist} and r3 == 0 and r4 == 0 and r5 == 0 and r6 == 0 and r7 == 0 and r8 == 0 and r9 == 0 and r10 == 0:
+        return 42
+    99
+
+main = probe()
+",
+            o_rdonly_dir = libc::O_RDONLY | libc::O_DIRECTORY,
+            o_creat_rdwr = libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+            lock_ex_nb = libc::LOCK_EX | libc::LOCK_NB,
+            lock_un = libc::LOCK_UN,
+            at_removedir = libc::AT_REMOVEDIR,
+            eexist = libc::EEXIST,
+        );
+        let module = simple_parser::Parser::new(&src).parse().expect("parse");
+        let code = crate::interpreter::evaluate_module(&module.items).expect("evaluate");
+        assert_eq!(code, 42);
     }
 }

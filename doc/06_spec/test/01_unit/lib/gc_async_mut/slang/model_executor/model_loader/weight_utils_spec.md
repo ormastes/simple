@@ -171,7 +171,7 @@ expect(tensor_byte_len(shape, Dtype.F32)).to_equal(0)
 |-------|-------|
 | Category | Standard Library |
 | Status | Active |
-| Source | `test/01_unit/lib/gc_async_mut/svllm/model_executor/model_loader/weight_utils_spec.spl` |
+| Source | `test/01_unit/lib/gc_async_mut/slang/model_executor/model_loader/weight_utils_spec.spl` |
 | Updated | 2026-06-01 |
 | Generator | `simple spipe-docgen` (Simple) |
 

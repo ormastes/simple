@@ -1,0 +1,62 @@
+# @cover src/lib/nogc_sync_mut/spec.spl
+# doc/08_tracking/bug/db/spec_after_hook_failure_lost_after_skip_2026-12-23.sdn
+#
+# Direct verification of src/lib/nogc_sync_mut/spec.spl's _execute_it behavior
+# when skip() and a failing after_each hook occur in the same example.
+# Each scenario runs in a fresh child process that imports `std.nogc_sync_mut.spec`
+# directly and registers hooks via `after_hooks.push(...)` + records assertions
+# via `fail_assertion(...)` because the Rust seed intercepts `after_each` and
+# `expect` with its built-in bdd.rs handler.
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, file_write, file_delete}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn run_spec_probe(name: text, body: text) -> (text, i32):
+    val binary = env_get("SIMPLE_BINARY") ?? ""
+    if binary == "":
+        return ("ERROR: SIMPLE_BINARY is not set", 127)
+    val tmp_path = "{get_temp_dir()}/spec_after_hook_probe_{name}.spl"
+    val src = "use std.nogc_sync_mut.spec.\{_execute_it, skip, fail_assertion, after_hooks, _skipped_in_case, current_test_errors\}\nfn main() -> i64:\n{body}\n"
+    file_write(tmp_path, src)
+    val (stdout, stderr, code) = process_run_timeout("env", ["SIMPLE_LIB=src", "SIMPLE_TEST_RESULT_FILE=", binary, "run", tmp_path], 60000)
+    val _ = file_delete(tmp_path)
+    (stdout + "\n" + stderr, code)
+
+describe "std.nogc_sync_mut.spec after_each failure after skip":
+    it "fails when after_each fails after body skip()":
+        val body = "    after_hooks.push(fn():\n        fail_assertion(\"hook boom\")\n    )\n    val outcome = _execute_it(\"s\", fn():\n        skip(\"s\", \"no device\")\n    )\n    print \"OUTCOME:\" + outcome + \" LEAKED:\" + \"{_skipped_in_case.len()}\"\n    0\n"
+        val (out, code) = run_spec_probe("skip_then_after_fail", body)
+        expect(code).to_equal(0)
+        expect(out).to_contain("OUTCOME:fail LEAKED:0")
+        expect(out).to_contain("... FAILED")
+        expect(out).to_contain("hook boom")
+
+    it "stays skipped when after_each passes after body skip()":
+        val body = "    after_hooks.push(fn():\n        val _ = 1\n    )\n    val outcome = _execute_it(\"s\", fn():\n        skip(\"s\", \"no device\")\n    )\n    print \"OUTCOME:\" + outcome + \" LEAKED:\" + \"{_skipped_in_case.len()}\"\n    0\n"
+        val (out, code) = run_spec_probe("skip_then_after_pass", body)
+        expect(code).to_equal(0)
+        expect(out).to_contain("OUTCOME:skip LEAKED:0")
+        expect(out).to_contain("... skipped")
+
+    it "stays skipped when body fails after skip() without failing after_each":
+        val body = "    val outcome = _execute_it(\"s\", fn():\n        skip(\"s\", \"no device\")\n        fail_assertion(\"body boom after skip\")\n    )\n    print \"OUTCOME:\" + outcome + \" LEAKED:\" + \"{_skipped_in_case.len()}\"\n    0\n"
+        val (out, code) = run_spec_probe("skip_then_body_fail", body)
+        expect(code).to_equal(0)
+        expect(out).to_contain("OUTCOME:skip LEAKED:0")
+        expect(out).to_contain("... skipped")
+
+    it "fails when both body after skip() and after_each fail":
+        val body = "    after_hooks.push(fn():\n        fail_assertion(\"hook boom\")\n    )\n    val outcome = _execute_it(\"s\", fn():\n        skip(\"s\", \"no device\")\n        fail_assertion(\"body boom after skip\")\n    )\n    print \"OUTCOME:\" + outcome + \" LEAKED:\" + \"{_skipped_in_case.len()}\"\n    0\n"
+        val (out, code) = run_spec_probe("skip_then_body_and_after_fail", body)
+        expect(code).to_equal(0)
+        expect(out).to_contain("OUTCOME:fail LEAKED:0")
+        expect(out).to_contain("... FAILED")
+        expect(out).to_contain("hook boom")
+
+    it "fails when body fails before skip()":
+        val body = "    val outcome = _execute_it(\"s\", fn():\n        fail_assertion(\"body boom before skip\")\n        skip(\"s\", \"no device\")\n    )\n    print \"OUTCOME:\" + outcome + \" LEAKED:\" + \"{_skipped_in_case.len()}\"\n    0\n"
+        val (out, code) = run_spec_probe("body_fail_then_skip", body)
+        expect(code).to_equal(0)
+        expect(out).to_contain("OUTCOME:fail LEAKED:0")
+        expect(out).to_contain("... FAILED")
+        expect(out).to_contain("body boom before skip")

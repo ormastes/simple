@@ -189,6 +189,7 @@ static bool owned_win_start(const char* cmd, const char* const* argv,
     HANDLE stdin_handle = NULL;
     PROCESS_INFORMATION child; memset(&child, 0, sizeof(child));
     char* command = NULL; WCHAR* wide_command = NULL; WCHAR* application = NULL;
+    WCHAR* env_block = NULL;
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
     if (!slot) { error = EAGAIN; goto done; }
     memset(slot, 0, sizeof(*slot)); slot->used = 2; slot->exit_code = -1;
@@ -229,6 +230,8 @@ static bool owned_win_start(const char* cmd, const char* const* argv,
     /* owned_win_resolve_exe resolves bare names over PATH without the current
      * directory; no SearchPathW fallback (it searches the current directory). */
     if (!application) { error = ENOENT; goto done; }
+    env_block = owned_win_child_environment();
+    if (!env_block) { error = ENOMEM; goto done; }
     SIZE_T size = 0;
     InitializeProcThreadAttributeList(NULL, 1, 0, &size);
     attributes = (LPPROC_THREAD_ATTRIBUTE_LIST)RT_OWNED_HOST_MALLOC(size);
@@ -248,8 +251,9 @@ static bool owned_win_start(const char* cmd, const char* const* argv,
     slot->started = GetTickCount64();
     rt_win_suppress_crash_modal();
     if (!CreateProcessW(application, wide_command, NULL, NULL, TRUE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
-        NULL, NULL, &startup.StartupInfo, &child)) {
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW |
+        CREATE_UNICODE_ENVIRONMENT,
+        env_block, NULL, &startup.StartupInfo, &child)) {
         DWORD last = GetLastError();
         error = last == ERROR_FILE_NOT_FOUND || last == ERROR_PATH_NOT_FOUND ? ENOENT :
             last == ERROR_ACCESS_DENIED ? EACCES : EIO;
@@ -267,6 +271,7 @@ done:
     owned_win_close(&stdin_handle);
     if (attributes) { DeleteProcThreadAttributeList(attributes); RT_OWNED_HOST_FREE(attributes); }
     RT_OWNED_HOST_FREE(command); RT_OWNED_HOST_FREE(wide_command); RT_OWNED_HOST_FREE(application);
+    RT_OWNED_HOST_FREE(env_block);
     if (slot) {
         owned_win_close(&slot->out.write_end); owned_win_close(&slot->err.write_end);
         if (error) {

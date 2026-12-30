@@ -1,0 +1,90 @@
+# @req REQ-SSPEC-UNIT
+# Tracks: doc/08_tracking/bug/db/app_sources_call_unimported_private_helpers_2026-12-24.sdn
+"""
+# Every private helper a file calls has one owner
+
+A call of `_name` that the file neither defines nor imports is bound by the bare
+name, possibly to another module's function. This spec reads the four files in
+which that was found and lists such calls. `private_helper_calls_spec.spl` runs
+the callers.
+"""
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+# Names of the form `_name` that `source` calls, methods left out.
+fn private_calls(source: text) -> [text]:
+    var names: [text] = []
+    for line in source.split("\n"):
+        if line.trim().starts_with("#"):
+            continue
+        val parts = line.split("(")
+        for i in 0..parts.len() - 1:
+            val before = parts[i]
+            var start = before.len()
+            while start > 0 and is_name_char(before.slice(start - 1, start)):
+                start = start - 1
+            val name = before.slice(start, before.len())
+            val method = start > 0 and before.slice(start - 1, start) == "."
+            if name.starts_with("_") and not method and not names.contains(name):
+                names.push(name)
+    names
+
+fn is_name_char(ch: text) -> bool:
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch)
+
+fn defines(source: text, name: text) -> bool:
+    source.contains("fn " + name + "(") or source.contains("struct " + name + ":")
+
+# True if a braced import (one or several lines) lists `name`.
+fn imports_by_name(source: text, name: text) -> bool:
+    for part in source.split("\nuse ").slice(1, source.split("\nuse ").len()):
+        val end = part.index_of("}") ?? -1
+        if end >= 0:
+            val items = part.slice(0, end).replace("\n", " ").replace("\{", ",").split(",")
+            for item in items:
+                if item.trim() == name:
+                    return true
+    false
+
+# Private calls in `path` that neither the file nor a wildcard-imported file of
+# `globbed` defines and that no import names.
+fn calls_without_owner(path: text, globbed: [text]) -> [text]:
+    val source = file_read(path)
+    var missing: [text] = []
+    for name in private_calls(source):
+        var owned = defines(source, name) or imports_by_name(source, name)
+        for other in globbed:
+            owned = owned or defines(file_read(other), name)
+        if not owned:
+            missing.push(name)
+    missing
+
+describe "private helper calls with one owner":
+    it "the scan sees a call without an owner":
+        step("Definitions, imports, methods and comments do not count")
+        val source = "\nuse a.b.\{\n    c, _named\n}\n# _comment(1)\nfn _own(x: i64):\n    _own(1) + _named(2) + x._method(3) + _lost(4)\n"
+        expect(private_calls(source)).to_equal(["_own", "_named", "_lost"])
+        expect(imports_by_name(source, "_named")).to_equal(true)
+        expect(imports_by_name(source, "_lost")).to_equal(false)
+
+    it "the query commands name the helpers they take from other files":
+        expect(calls_without_owner("src/app/cli/query.spl", [])).to_equal([])
+        expect(calls_without_owner("src/app/cli/query_sem_query.spl", [])).to_equal([])
+
+    it "the editor shell core names the helpers it takes from the other shell file":
+        expect(calls_without_owner("src/app/editor/gui_shell_core.spl", [
+            "src/app/editor/editor_markdown_helpers.spl", "src/app/editor/editor_path_text_helpers.spl"])).to_equal([])
+
+    it "no file the taskbar runtime imports from has a helper of the same name":
+        val dir = "src/app/ui.web/"
+        val source = file_read(dir + "_HostTaskbarRuntime/host_taskbar_runtime.spl")
+        step("Its private helpers come from the wildcard import of the layout helpers")
+        expect(calls_without_owner(dir + "_HostTaskbarRuntime/host_taskbar_runtime.spl", [dir + "_HostTaskbarRuntime/mode_and_layout_helpers.spl"])).to_equal([])
+        step("A selective import must not offer a second owner")
+        var second: [text] = []
+        for other in ["taskbar_shell.spl", "host_adapter_contract.spl", "wire.spl", "taskbar_demo_app.spl", "html.spl"]:
+            for name in private_calls(source):
+                if not defines(source, name) and defines(file_read(dir + other), name):
+                    second.push(other + ":" + name)
+        expect(second).to_equal([])

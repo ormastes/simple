@@ -1,10 +1,10 @@
-use compiler.mir.mir_instruction_support.{MirCallOrigin, mir_call_origin_uses_local_symbols, mir_call_origin_uses_local_symbols_named}
+use compiler.mir.mir_instruction_support.{MirCallOrigin, GpuBarrierScope, mir_call_origin_uses_local_symbols, mir_call_origin_uses_local_symbols_named}
 use std.common.binary_io.{f64_to_bits}
 use std.common.math.ieee754_bits.{math_f64_round_to_f32_bits, math_f32_widen_bits}
-use std.nogc_async_mut.io.env_ops.{cwd}
+use std.nogc_async_mut.io.env_ops.{cwd, host_arch, host_os}
 # Part 1 of src/compiler/70.backend/backend/mir_to_llvm.spl
 use compiler.backend.mir_to_llvm.*
-use compiler.backend.backend.llvm_runtime_declarations.{llvm_pure_mutex_intrinsic_v1}
+use compiler.backend.backend.llvm_runtime_declarations.{llvm_pure_mutex_intrinsic_v1, llvm_int_pow_body_v1}
 use compiler.backend.llvm_xray_semantic_rows.{llvm_xray_semantic_attachment_v1}
 use compiler.backend.native.layout_solver.{layout_link_order}
 # MIR to LLVM IR Translation
@@ -13,13 +13,12 @@ use compiler.backend.native.layout_solver.{layout_link_order}
 # Implements MirTextCodegen trait for shared instruction dispatch.
 
 use compiler.mir.mir_data.*
-use compiler.mir.mir_instruction_support.{GpuBarrierScope}
 use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock, MirInst,
     mir_module_functions_sorted, mir_module_statics_sorted}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name, module_canonical_lexical_path}
+use compiler.common.module_path_naming.{module_path_without_scv_snapshot_v1, module_logical_name_from_path, module_canonical_fold_name, module_canonical_lexical_path}
 use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.mir.mir_lowering.{bootstrap_mir_function_count, bootstrap_mir_function_at, bootstrap_mir_function_name_at,
     bootstrap_mir_function_module_at, bootstrap_mir_function_return_type_tag_at,
@@ -52,13 +51,12 @@ fn xray_msvc_export_directives(ring_wrap: bool) -> [text]:
 # covered by mir_opt_facade_ssa_owner_spec.spl.
 use compiler.mir_opt.var_reassign_ssa.{ssa_var_transform_blocks, ssa_alloca_transform_blocks}
 use compiler.mir_opt.auto_vectorize_target.{auto_vectorize_target_level, AUTO_VECTORIZE_BASELINE_LEVEL}
-use std.nogc_async_mut.io.env_ops.{host_arch, host_os}
 use compiler.backend.backend_api.*
 use compiler.backend.llvm_target.{LlvmTargetTriple, LlvmTargetConfig}
 use compiler.backend.llvm_type_mapper.LlvmTypeMapper
 use compiler.backend.llvm_ir_builder.{LlvmIRBuilder, natural_alignment, is_integer_type, is_signed_int_type, is_float_type,
     llvm_ir_builder_build, llvm_ir_builder_handle,
-    llvm_ir_builder_push_line, llvm_codegen_error_module}
+    llvm_ir_builder_push_line, llvm_ir_with_call_location, llvm_codegen_error_module}
 use compiler.backend.common.mir_text_codegen.MirTextCodegen
 use compiler.mir.mir_call_ownership.{mir_runtime_owned_call_name}
 use compiler.mir.text_extern_abi.{runtime_tuple_result_facade}
@@ -69,7 +67,7 @@ use compiler.mir.mir_coverage_probe_admission.{
 @unsafe(reason: "raw string-builder length ABI; contract: current byte length of the builder's text", capabilities: [ffi])
 extern fn rt_string_builder_len(handle: i64) -> i64
 @unsafe(reason: "raw string-builder append ABI", capabilities: [ffi])
-extern fn rt_string_builder_push(handle: i64, value: text)
+extern fn rt_string_builder_push(handle: i64, value: text) -> i64
 
 pub fn llvm_aggregate_trace_operand_count_v1(operands: [MirOperand]) -> i64:
     operands.len()
@@ -134,7 +132,7 @@ fn _sffi_string_builder_len(handle: i64) -> i64:
 @always_inline
 fn _sffi_string_builder_push(handle: i64, value: text):
     unsafe(capabilities: [ffi]):
-        rt_string_builder_push(handle, value)
+        val _ = rt_string_builder_push(handle, value)
 
 # Debug-info path prefix map (live_object_key.sdn gap debug_info_path_prefix,
 # closed): a source path under the build root is emitted RELATIVE to it, so
@@ -144,7 +142,7 @@ fn _sffi_string_builder_push(handle: i64, value: text):
 # Separators are normalized to '/'; the root match ignores ASCII case on a
 # drive-letter path (Windows).
 pub fn debug_info_prefix_map_path(path: text, root: text) -> text:
-    val p = path.replace("\\", "/")
+    val p = module_path_without_scv_snapshot_v1(path).replace("\\", "/")
     var r = root.replace("\\", "/")
     while r.byte_len() > 1 and r.ends_with("/"):
         r = r.substring(0, r.byte_len() - 1)
@@ -192,9 +190,9 @@ extern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T?
 @unsafe(reason: "raw runtime-value integer projection ABI; contract: total unbox of a numeric runtime value", capabilities: [ffi])
 extern fn rt_value_as_int(value: i64) -> i64
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _llvm_codegen_sffi_env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
-fn _sffi_env_get(key: text) -> text?:
+fn _llvm_codegen_sffi_env_get(key: text) -> text?:
     unsafe(capabilities: [ffi]):
         rt_env_get(key)
 
@@ -227,7 +225,6 @@ fn _sffi_tuple_get<T>(tuple: i64, index: i64) -> T?:
     unsafe(capabilities: [ffi]):
         rt_tuple_get<T>(tuple, index)
 
-# @workaround bug=stage2_generic_tail_unwrap_reboxes_record_2026-11-19 reason=ROOT-FIXED+STAGE2-GATED retire_after_stage2_seed=162c481782f; erased_generic_required_getter_int_boxes_record_handles_even_with_explicit_return_use_concrete_payload_owners
 @always_inline
 fn _sffi_local_id_payload_req(tuple: i64, index: i64) -> LocalId:
     val payload: LocalId? = _sffi_tuple_get<LocalId>(tuple, index)
@@ -315,40 +312,57 @@ pub fn llvm_first_duplicate_ssa_def(ir: text) -> text:
     # the shape of
     # doc/08_tracking/bug/class_instances_copy_on_bind_and_for_loop_drops_mutation_2026-08-04.md.
     # A guard that silently stops recording is worse than no guard.
-    val lines = ir.split("\n")
-    var li = 0
-    while li < lines.len():
-        val raw_line = lines[li]
-        li = li + 1
-        # Fast-skip lines that cannot be a `define ` header or `%name = ...` SSA
-        # definition before allocating trimmed/split strings.
-        if raw_line == "" or raw_line.starts_with(";") or raw_line.starts_with("@") or raw_line.starts_with("declare ") or raw_line.starts_with("}") or raw_line.starts_with("  br ") or raw_line.starts_with("  store ") or raw_line.starts_with("  ret ") or raw_line.starts_with("  call "):
+    # Single-pass O(N) byte scan without allocating `ir.split("\n")` or tail
+    # substrings: only allocates tiny `%name` / `@fn` slices on definition lines.
+    val total_len = ir.byte_len()
+    var pos = 0
+    while pos < total_len:
+        val line_start = pos
+        var line_end = pos
+        while line_end < total_len and (ir.byte_at(line_end) as i64) != 10:
+            line_end = line_end + 1
+        pos = line_end + 1
+        var trim_end = line_end
+        if trim_end > line_start and (ir.byte_at(trim_end - 1) as i64) == 13:
+            trim_end = trim_end - 1
+        var tok_start = line_start
+        while tok_start < trim_end:
+            val ch = ir.byte_at(tok_start) as i64
+            if ch != 32 and ch != 9:
+                break
+            tok_start = tok_start + 1
+        if tok_start >= trim_end:
             continue
-        val trimmed = raw_line.trim()
-        if trimmed.starts_with("define "):
-            seen = {}
-            # Same reason as the value-name extraction below: take the `@name(`
-            # token by splitting, not by slicing. On run 24 the native lane's
-            # slice produced an EMPTY function name, which is exactly the piece
-            # of the diagnostic that matters.
-            current_fn = trimmed
-            val toks = trimmed.split(" ")
-            var ti = 0
-            while ti < toks.len():
-                val tok = toks[ti]
-                ti = ti + 1
-                if tok.starts_with("@"):
-                    current_fn = tok.split("(")[0]
+        val first_b = ir.byte_at(tok_start) as i64
+        if first_b == 100 and (trim_end - tok_start) >= 7:
+            if ir.substring(tok_start, tok_start + 7) == "define ":
+                seen = {}
+                val trimmed = ir.substring(tok_start, trim_end).trim()
+                current_fn = trimmed
+                val toks = trimmed.split(" ")
+                var ti = 0
+                while ti < toks.len():
+                    val tok = toks[ti]
+                    ti = ti + 1
+                    if tok.starts_with("@"):
+                        current_fn = tok.split("(")[0]
+                continue
+        if first_b != 37:
             continue
-        if not trimmed.starts_with("%"):
+        # Match `%name ... = ...`: locate ` = ` within this line without slicing RHS.
+        var eq_pos = -1
+        var scan = tok_start + 1
+        while scan + 2 < trim_end:
+            if (ir.byte_at(scan) as i64) == 32 and (ir.byte_at(scan + 1) as i64) == 61 and (ir.byte_at(scan + 2) as i64) == 32:
+                eq_pos = scan
+                break
+            scan = scan + 1
+        if eq_pos < 0:
             continue
-        # Split at " = " rather than scanning with index_of + splitting every RHS
-        # space token (calls/aggregates often have 15-30 RHS space tokens).
-        val eq_parts = trimmed.split(" = ")
-        if eq_parts.len() < 2:
-            continue
-        val lhs = eq_parts[0]
-        val name = if lhs.contains(" "): lhs.split(" ")[0] else: lhs
+        var name_end = tok_start + 1
+        while name_end < eq_pos and (ir.byte_at(name_end) as i64) != 32:
+            name_end = name_end + 1
+        val name = ir.substring(tok_start, name_end)
         if seen.has(name):
             return "{current_fn}:{name}"
         seen[name] = true
@@ -422,6 +436,36 @@ fn llvm_emit_trace_inst_count(blocks: [MirBlock]) -> i64:
         n = n + blocks[i].instructions.len()
         i = i + 1
     n
+
+fn llvm_bootstrap_ssa_blocks(
+    fn_: MirFunction,
+    bootstrap_mode: bool
+) -> [MirBlock]:
+    val trace_path = llvm_emit_trace_path()
+    if trace_path == "":
+        return llvm_bootstrap_ssa_blocks_impl(fn_, bootstrap_mode)
+    val t0 = llvm_emit_trace_now()
+    val out = llvm_bootstrap_ssa_blocks_impl(fn_, bootstrap_mode)
+    llvm_emit_trace_record(trace_path, "ssa", fn_.name, fn_.blocks.len(), llvm_emit_trace_inst_count(fn_.blocks), t0)
+    out
+
+fn llvm_bootstrap_ssa_blocks_impl(
+    fn_: MirFunction,
+    bootstrap_mode: bool
+) -> [MirBlock]:
+    if fn_.blocks.len() == 0:
+        return fn_.blocks
+    val alloca_rewritten = ssa_alloca_transform_blocks(fn_.blocks, fn_.locals, fn_.entry_block)
+    if alloca_rewritten.applied:
+        return alloca_rewritten.blocks
+    if alloca_rewritten.reason != "no slotted locals" and alloca_rewritten.reason != "empty function":
+        print "[llvm-ssa] fn={fn_.name} alloca-transform rejected: {alloca_rewritten.reason}"
+    if bootstrap_mode:
+        return fn_.blocks
+    val rewritten = ssa_var_transform_blocks(fn_.blocks)
+    if rewritten.applied:
+        return rewritten.blocks
+    fn_.blocks
 
 fn llvm_bootstrap_ssa_function(
     fn_: MirFunction,
@@ -525,7 +569,7 @@ fn llvm_paths_match_physical_entry(span_path: text, entry_path: text) -> bool:
     false
 
 fn llvm_module_is_native_entry(module_name: text) -> bool:
-    val native_entry = _sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
+    val native_entry = _llvm_codegen_sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
     if native_entry == "":
         return true
     # Exact, or one side is the canonical fold of the other (a repository tier
@@ -547,7 +591,7 @@ fn llvm_module_is_native_entry(module_name: text) -> bool:
 fn llvm_module_is_native_entry_for_module(module: MirModule) -> bool:
     if llvm_module_is_native_entry(module.name):
         return true
-    val native_entry = _sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
+    val native_entry = _llvm_codegen_sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
     if native_entry == "":
         return true
     for fn_ in mir_module_functions_sorted(module):
@@ -809,6 +853,12 @@ impl MirTextCodegen for MirToLlvm:
                         self.builder.emit("{g_name} = external global {g_ty}")
                         declared_external_globals[g_name] = true
                     continue
+                if not static_.is_mutable and static_.init.?:
+                    val const_init: MirConstant = static_.init.unwrap()
+                    val const_table_decl = self.format_const_word_tuple_static_v1(g_name, static_.alignment, const_init)
+                    if const_table_decl != "":
+                        self.builder.emit(const_table_decl)
+                        continue
                 var g_init = "zeroinitializer"
                 if static_.init.?:
                     val init_const: MirConstant = static_.init.unwrap()
@@ -882,31 +932,18 @@ impl MirTextCodegen for MirToLlvm:
                 bootstrap_fni = bootstrap_fni + 1
         else:
             for fn_ in sorted_funcs:
-                # Signature discovery needs no rewritten blocks. Both SSA
-                # transforms return MirFunction.with_blocks, which preserves
-                # the signature; lower the body once in the emission loop.
-                val body = MirBody.from_function(fn_)
+                # Signature discovery needs no MirBody deep-copy or rewritten
+                # blocks: read fn_.signature.return_type and fn_.blocks directly.
                 val fn_name = self.llvm_function_symbol_name(fn_.name)
-                var body_return_ty = body.bootstrap_return_type()
-                # Untyped fns lower to Unit here while their bodies still
-                # return values (crc32_finalize/crc32_chunked/crc32_verify in
-                # lib.nogc_sync_mut.compression.gzip.crc, params untyped):
-                # the Ret terminators then hit "unsupported LLVM value
-                # conversion <t> to void" and the whole module ICEs. The seed
-                # infers an untyped fn's return from its body; mirror that
-                # minimally -- a Unit-declared body whose Ret terminators
-                # return a local operand becomes word-returning (the canonical
-                # erased/int width). Const-only returns (ret_kind 3) stay
-                # Unit: `return 0` in a genuinely void fn must not change its
-                # ABI, and the crc family always has a local value return too.
+                var body_return_ty = fn_.signature.return_type
                 if body_return_ty.kind == MirTypeKind.Unit:
                     var blk_i = 0
-                    while blk_i < body.blocks.len():
-                        val blk_item: MirBlock = self.block_at(body.blocks, blk_i)
+                    while blk_i < fn_.blocks.len():
+                        val blk_item: MirBlock = self.block_at(fn_.blocks, blk_i)
                         val ret_kind = blk_item.bootstrap_ret_kind()
                         if ret_kind == 1 or ret_kind == 2:
                             body_return_ty = MirType.i64()
-                            blk_i = body.blocks.len()
+                            blk_i = fn_.blocks.len()
                         blk_i = blk_i + 1
                 val ret_ty = self.llvm_type_text(body_return_ty)
                 self.remember_function_return_type(fn_.name, ret_ty)
@@ -916,11 +953,22 @@ impl MirTextCodegen for MirToLlvm:
                 self.remember_function_return_unsigned(fn_name, ret_unsigned)
                 self.remember_function_param_types_from_signature(fn_.name, fn_.signature)
                 self.remember_function_param_types_from_signature(fn_name, fn_.signature)
+            val emit_trace_path = llvm_emit_trace_path()
             for fn_ in sorted_funcs:
-                val body = MirBody.from_function(llvm_bootstrap_ssa_function(
-                    fn_, self.bootstrap_mode_enabled()))
+                val ssa_blocks = llvm_bootstrap_ssa_blocks(fn_, self.bootstrap_mode_enabled())
                 val fn_name = self.llvm_function_symbol_name(fn_.name)
-                self.translate_function(fn_name, body, fn_.span)
+                if emit_trace_path == "":
+                    self.translate_function_parts_v1(
+                        fn_name, fn_.locals, ssa_blocks,
+                        fn_.signature.params.len(), fn_.signature.return_type,
+                        fn_.span, -1, -1)
+                else:
+                    val t0 = llvm_emit_trace_now()
+                    self.translate_function_parts_v1(
+                        fn_name, fn_.locals, ssa_blocks,
+                        fn_.signature.params.len(), fn_.signature.return_type,
+                        fn_.span, -1, -1)
+                    llvm_emit_trace_record(emit_trace_path, "translate", fn_name, ssa_blocks.len(), llvm_emit_trace_inst_count(ssa_blocks), t0)
 
         if self.unknown_func_decls.keys().len() > 0:
             self.builder.emit("")
@@ -974,48 +1022,6 @@ impl MirTextCodegen for MirToLlvm:
         self.release_transient_buffers()
         return llvm_assert_unique_ssa_defs(finished_ir)
 
-    me release_transient_buffers():
-        """Release per-module translation dicts and string-constant buffers after IR build."""
-        self.local_map = {}
-        self.string_globals = []
-        self.string_global_text = ""
-        self.local_types = {}
-        self.gep_element_types_by_name = {}
-        self.value_types = {}
-        self.defined_locals = {}
-        self.return_locals = {}
-        self.bool_locals = {}
-        self.ptr_locals = {}
-        self.alloca_elem_types = {}
-        self.alloca_elem_types_by_name = {}
-        self.alloca_elem_unsigned = {}
-        self.unsigned_locals = {}
-        self.function_return_types = {}
-        self.function_return_unsigned = {}
-        self.function_param_types = {}
-        self.unknown_func_decls = {}
-        self.struct_scalar_word_masks = {}
-        self.struct_field_counts = {}
-        self.defined_func_names = {}
-        self.global_static_names = {}
-        self.global_static_types = {}
-        self.owned_name_has_local = {}
-        self.export_symbol_names = {}
-        self.module_qualified_symbol_names = {}
-        self.fn_naked = {}
-        self.fn_inline = {}
-        self.fn_section = {}
-        self.fn_align = {}
-        self.fn_global = {}
-        self.fn_comdat = {}
-        self.fn_xray_mode = {}
-        self.xray_site = {}
-        self.fn_simd_enable = {}
-        self.fn_simd_prefer_scalable = {}
-        self.fn_simd_disabled = {}
-        self.current_fn_emitted_block_ids = {}
-        self.simd_loop_metadata_lines = []
-
     me register_bootstrap_signatures():
         var index = 0
         while index < bootstrap_mir_function_count():
@@ -1065,9 +1071,12 @@ impl MirTextCodegen for MirToLlvm:
                     g_init = "ptrtoint (ptr {g_init} to i64)"
             if not emitted_names.contains(g_name):
                 val g_alignment = bootstrap_mir_static_alignment_at(index)
-                val g_linkage = bootstrap_llvm_static_linkage(
-                    bootstrap_mir_static_visibility_at(index))
-                val line = "{g_name} = {g_linkage}global {g_ty} {g_init}, align {g_alignment}"
+                val line = if init_kind == 3:
+                    "{g_name} = internal constant {init_payload}, align {g_alignment}"
+                else:
+                    val g_linkage = bootstrap_llvm_static_linkage(
+                        bootstrap_mir_static_visibility_at(index))
+                    "{g_name} = {g_linkage}global {g_ty} {g_init}, align {g_alignment}"
                 val newline = "\n"
                 _sffi_string_builder_push(ir_handle, newline)
                 _sffi_string_builder_push(ir_handle, line)
@@ -1119,7 +1128,62 @@ impl MirTextCodegen for MirToLlvm:
         self.translate_function_with_ir_handle_impl(name, body, span, module_index, ir_handle)
         llvm_emit_trace_record(trace_path, "translate", name, body.blocks.len(), llvm_emit_trace_inst_count(body.blocks), t0)
 
+    me remember_slot_temps(blocks: [MirBlock]):
+        """Type the temporaries `ssa_alloca_transform_blocks` adds for slots.
+
+        That transform renames the definition of a slotted local to a fresh id
+        that is not in `body.locals`. Untyped, its arithmetic was emitted on
+        i64 and lost the fraction. Where the native integer is i64, integers need
+        no entry: i64 arithmetic truncated into the slot gives the same bits. A
+        32-bit target would compute an untyped i64 temporary on i32 and lose the
+        upper half, so i64 slots are recorded there. A constant keeps its own
+        type: a float slot is seeded with integer 0, converted at the store."""
+        var slot_types: Dict<i64, text> = {}
+        var constants: Dict<i64, bool> = {}
+        var bi = 0
+        while bi < blocks.len():
+            var ii = 0
+            while ii < blocks[bi].instructions.len():
+                match blocks[bi].instructions[ii].kind:
+                    case Alloc(slot, elem_type):
+                        val elem_ty: text = self.llvm_type_text(elem_type)
+                        if is_float_type(elem_ty) or (elem_ty == "i64" and self.native_int() != "i64"):
+                            slot_types[self.local_id_value(slot)] = elem_ty
+                    case Const(dest, _, _):
+                        constants[self.local_id_value(dest)] = true
+                    case _:
+                        ()
+                ii = ii + 1
+            bi = bi + 1
+        if slot_types.len() == 0:
+            return
+        bi = 0
+        while bi < blocks.len():
+            var ii = 0
+            while ii < blocks[bi].instructions.len():
+                match blocks[bi].instructions[ii].kind:
+                    case Store(ptr, value):
+                        val slot_id = self.slot_copy_local(ptr)
+                        val temp_id = self.slot_copy_local(value)
+                        if temp_id >= 0 and slot_types.contains_key(slot_id) and not constants.contains_key(temp_id):
+                            if not self.local_types.contains_key(temp_id):
+                                self.local_types[temp_id] = slot_types[slot_id]
+                    case _:
+                        ()
+                ii = ii + 1
+            bi = bi + 1
+
+    fn slot_copy_local(operand: MirOperand) -> i64:
+        match operand.kind:
+            case Copy(local): self.local_id_value(local)
+            case _: -1
+
     me translate_function_with_ir_handle_impl(name: text, body: MirBody, span: Span, module_index: i64, ir_handle: i64):
+        self.translate_function_parts_v1(
+            name, body.locals, body.blocks, body.arg_count,
+            body.bootstrap_return_type(), span, module_index, ir_handle)
+
+    me translate_function_parts_v1(name: text, locals: [MirLocal], blocks: [MirBlock], arg_count: i64, declared_return_ty: MirType, span: Span, module_index: i64, ir_handle: i64):
         """Translate a MIR function with optimization attributes.
 
         Renames 'main' to '__simple_main' so the entry point wrapper
@@ -1145,8 +1209,8 @@ impl MirTextCodegen for MirToLlvm:
         # flag onto an unrelated i32 local id N in the next function.
         var local_i = 0
         var return_slot_id = -1
-        while local_i < body.locals.len():
-            val local: MirLocal = body.locals[local_i]
+        while local_i < locals.len():
+            val local: MirLocal = locals[local_i]
             val llvm_ty: text = self.llvm_type_text(local.type_)
             val local_id = self.local_id_value(local.id)
             self.local_types[local_id] = llvm_ty
@@ -1175,6 +1239,7 @@ impl MirTextCodegen for MirToLlvm:
                 case _:
                     ()
             local_i = local_i + 1
+        self.remember_slot_temps(blocks)
         if bootstrap_debug:
             print "[mir-to-llvm] function:locals {name}"
 
@@ -1182,8 +1247,8 @@ impl MirTextCodegen for MirToLlvm:
         var param_types: [text] = []
         var arg_buckets: Dict<i64, [i64]> = {}
         var param_local_i = 0
-        while param_local_i < body.locals.len():
-            val local: MirLocal = body.locals[param_local_i]
+        while param_local_i < locals.len():
+            val local: MirLocal = locals[param_local_i]
             match local.kind:
                 case Arg(index):
                     val local_id = self.local_id_value(local.id)
@@ -1197,7 +1262,7 @@ impl MirTextCodegen for MirToLlvm:
                     ()
             param_local_i = param_local_i + 1
         var arg_i = 0
-        while arg_i < body.arg_count:
+        while arg_i < arg_count:
             if arg_buckets.contains_key(arg_i):
                 val bucket = arg_buckets[arg_i]
                 var bi = 0
@@ -1207,7 +1272,12 @@ impl MirTextCodegen for MirToLlvm:
                     val param_ty = self.valid_llvm_type(maybe_param_ty)
                     self.defined_locals[local_id] = true
                     param_types = param_types.push(param_ty)
-                    params = params.push("{param_ty} {self.get_local(local_id)}")
+                    # Erase Unit/Never parameters from the native LLVM signature
+                    # while keeping un-erased param_types index-aligned with MIR
+                    # args so call sites can distinguish a declared Unit param
+                    # from a corrupted void operand passed to a non-Unit param.
+                    if param_ty != "void":
+                        params = params.push("{param_ty} {self.get_local(local_id)}")
                     bi = bi + 1
             arg_i = arg_i + 1
         if bootstrap_debug:
@@ -1222,7 +1292,7 @@ impl MirTextCodegen for MirToLlvm:
             self.bootstrap_return_abi_unsigned = false
             self.bootstrap_return_abi_active = false
         else:
-            var body_return_ty = body.bootstrap_return_type()
+            var body_return_ty = declared_return_ty
             # Untyped fns lower to Unit while their bodies still return
             # values (crc32_finalize/crc32_chunked/crc32_verify in
             # lib.nogc_sync_mut.compression.gzip.crc, params untyped): the
@@ -1236,11 +1306,11 @@ impl MirTextCodegen for MirToLlvm:
             # always also has a local value return.
             if body_return_ty.kind == MirTypeKind.Unit:
                 var infer_blk_i = 0
-                while infer_blk_i < body.blocks.len():
-                    val infer_ret_kind = body.blocks[infer_blk_i].bootstrap_ret_kind()
+                while infer_blk_i < blocks.len():
+                    val infer_ret_kind = blocks[infer_blk_i].bootstrap_ret_kind()
                     if infer_ret_kind == 1 or infer_ret_kind == 2:
                         body_return_ty = MirType.i64()
-                        infer_blk_i = body.blocks.len()
+                        infer_blk_i = blocks.len()
                     infer_blk_i = infer_blk_i + 1
             ret_ty = self.llvm_type_text(body_return_ty)
             ret_unsigned = self.is_unsigned_mir_kind(body_return_ty.kind)
@@ -1252,8 +1322,8 @@ impl MirTextCodegen for MirToLlvm:
         var has_call = false
         var inst_count = 0
         var scan_block_i = 0
-        while scan_block_i < body.blocks.len():
-            val block = body.blocks[scan_block_i]
+        while scan_block_i < blocks.len():
+            val block = blocks[scan_block_i]
             var scan_inst_i = 0
             while scan_inst_i < block.instructions.len():
                 val inst = block.instructions[scan_inst_i]
@@ -1264,6 +1334,14 @@ impl MirTextCodegen for MirToLlvm:
                     case SetField(_, _, _): has_store = true
                     case Call(_, _, _): has_call = true
                     case CallIndirect(_, _, _, _): has_call = true
+                    # `**` with a signed exponent reports a negative one and
+                    # exits, so it is a call like any other.
+                    case BinOp(_, op, _, right):
+                        if op == MirBinOp.Pow and not self.get_operand_unsigned(right):
+                            has_call = true
+                    case CheckedBinOp(_, op, _, right):
+                        if op == MirBinOp.Pow and not self.get_operand_unsigned(right):
+                            has_call = true
                     case Intrinsic(_, intr_name, _):
                         # SSA phis and pure portable bitmanip intrinsics do not
                         # touch memory; keep other intrinsics conservative.
@@ -1335,6 +1413,7 @@ impl MirTextCodegen for MirToLlvm:
         self.remember_function_param_types(fn_name, param_types)
 
         var dbg_id: i64? = None
+        var call_location_id: i64 = -1
         if self.debug_info:
             val sub_id = self.builder.next_debug_id()
             # Synthetic functions (module init, generic specialization
@@ -1344,6 +1423,7 @@ impl MirTextCodegen for MirToLlvm:
             val dbg_line = if span.? and span.line > 0: span.line else: 1
             self.builder.emit_di_subprogram(sub_id, name, dbg_line)
             dbg_id = Some(sub_id)
+            call_location_id = self.builder.emit_di_call_location(sub_id, dbg_line)
 
         # Asm-embedding contract (design A.2): `@naked` -> `naked noinline`
         # (never alwaysinline), `@section` -> `section "..."`, `@align` ->
@@ -1426,22 +1506,23 @@ impl MirTextCodegen for MirToLlvm:
             val opening = "define {effective_ret_ty} @{fn_name}({param_str}){attrs}{dbg_suffix}{semantic_suffix} {{"
             val builder_handle = llvm_ir_builder_handle(self.builder)
             llvm_ir_builder_push_line(opening, builder_handle)
+        self.builder.call_location_id = call_location_id
         if bootstrap_debug:
             print "[mir-to-llvm] function:started {name}"
 
         val is_start = name == "_start"
         var block_i = 0
-        if self.xray_flag_guard and xray_mode > 0 and self.xray_site.has(name) and not placement_naked and body.blocks.len() > 0:
+        if self.xray_flag_guard and xray_mode > 0 and self.xray_site.has(name) and not placement_naked and blocks.len() > 0:
             self.builder.emit_label("xray_entry")
-            self.emit_xray_flag_guard(name, 0, "bb{body.blocks[0].bootstrap_block_id_value()}")
+            self.emit_xray_flag_guard(name, 0, "bb{blocks[0].bootstrap_block_id_value()}")
         if placement_naked:
             # Design A.2 `@naked`: never run the generic block translator --
             # it materialises locals/params as allocas inside a prologue-free
             # `naked` define (invalid code). Seed parity: compile_naked_function.
-            self.translate_naked_body(name, body)
-            block_i = body.blocks.len()
-        while block_i < body.blocks.len():
-            self.translate_block_at(body.blocks, block_i, effective_ret_ty, is_start, return_slot_id, module_index, ir_handle)
+            self.translate_naked_blocks_v1(name, blocks)
+            block_i = blocks.len()
+        while block_i < blocks.len():
+            self.translate_block_at(blocks, block_i, effective_ret_ty, is_start, return_slot_id, module_index, ir_handle)
             block_i = block_i + 1
 
         # Validate against the complete MIR body after every block has been
@@ -1449,13 +1530,14 @@ impl MirTextCodegen for MirToLlvm:
         # while rejecting a Call destination whose definition was silently
         # lost by staged payload dispatch before external LLVM assembly sees
         # malformed `%lN` text.
-        val missing_call_destination = self.first_unemitted_call_destination(body)
+        val missing_call_destination = self.first_unemitted_call_destination_blocks(blocks)
         if missing_call_destination >= 0:
             self.codegen_error("LLVM Call destination %l{missing_call_destination} was not emitted")
 
         if ir_handle >= 0:
             val closing = "\n}\n"
             _sffi_string_builder_push(ir_handle, closing)
+            self.builder.call_location_id = -1
         else:
             self.builder.end_function()
         if bootstrap_debug:
@@ -1624,6 +1706,9 @@ impl MirTextCodegen for MirToLlvm:
             self.builder.emit_label(continue_label)
 
     me translate_naked_body(name: text, body: MirBody):
+        self.translate_naked_blocks_v1(name, body.blocks)
+
+    me translate_naked_blocks_v1(name: text, blocks: [MirBlock]):
         """Design A.2 `@naked` (seed parity with compile_naked_function): the
         body MUST be exactly one raw `asm { }` block with no bound operands and
         no clobbers(...), falling through to `Ret(nil)`/`Unreachable`. Nothing
@@ -1635,8 +1720,8 @@ impl MirTextCodegen for MirToLlvm:
         var asm_blocks = 0
         var violation = ""
         var block_i = 0
-        while block_i < body.blocks.len() and violation == "":
-            val block = body.blocks[block_i]
+        while block_i < blocks.len() and violation == "":
+            val block = blocks[block_i]
             var inst_i = 0
             while inst_i < block.instructions.len() and violation == "":
                 val inst = block.instructions[inst_i]
@@ -1666,12 +1751,15 @@ impl MirTextCodegen for MirToLlvm:
         self.builder.emit("  unreachable")
 
     me first_unemitted_call_destination(body: MirBody) -> i64:
+        self.first_unemitted_call_destination_blocks(body.blocks)
+
+    me first_unemitted_call_destination_blocks(blocks: [MirBlock]) -> i64:
         """Return the first MIR Call destination without an emitted LLVM SSA
         definition, or -1 when every value-producing Call was emitted."""
         val call_disc = _sffi_mir_inst_kind_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
         var block_i = 0
-        while block_i < body.blocks.len():
-            val instructions = body.blocks[block_i].instructions
+        while block_i < blocks.len():
+            val instructions = blocks[block_i].instructions
             var instruction_i = 0
             while instruction_i < instructions.len():
                 val inst = instructions[instruction_i]
@@ -2087,7 +2175,7 @@ impl MirTextCodegen for MirToLlvm:
         no object is ever produced from a module that recorded an error."""
         val diagnostic = "compile error: {message} [module={self.builder.module_name} function={self.current_function_name} at={llvm_format_span(self.current_inst_span)}]"
         eprint("error: {message} [module={self.builder.module_name} function={self.current_function_name} at={llvm_format_span(self.current_inst_span)}]")
-        self.codegen_errors = self.codegen_errors.push(diagnostic)
+        self.codegen_errors.push(diagnostic)
 
     me llvm_callable_uses_local_symbols(origin: MirCallOrigin, callee: text) -> bool:
         """Callable authority for an operand of the module being translated.
@@ -2253,6 +2341,20 @@ impl MirTextCodegen for MirToLlvm:
             # message keeps fd783466423's function/value context verbatim.
             self.codegen_error("unsupported LLVM value conversion from {src_ty} to {dst_ty} function={self.current_function_name} value={value}")
             return "undef"
+        if cast_inst == "fptosi" or cast_inst == "fptoui":
+            # Plain fptosi / fptoui are poison outside the target's range. The
+            # `.sat` forms truncate, clamp to the target width and map NaN to 0.
+            if src_ty != "double" and src_ty != "float":
+                self.codegen_error("unsupported float type {src_ty} in a cast to {dst_ty} function={self.current_function_name} value={value}")
+                return "undef"
+            val float_suffix = if src_ty == "double": "f64" else: "f32"
+            val sat_name = "llvm.{cast_inst}.sat.{dst_ty}.{float_suffix}"
+            self.remember_function_return_type(sat_name, dst_ty)
+            self.remember_function_param_types(sat_name, [src_ty])
+            self.unknown_func_decls[sat_name] = true
+            val saturated = self.builder.fresh_local()
+            self.builder.emit("  {saturated} = call {dst_ty} @{sat_name}({src_ty} {value})")
+            return saturated
         val tmp = self.builder.fresh_local()
         self.builder.emit("  {tmp} = {cast_inst} {src_ty} {value} to {dst_ty}")
         tmp
@@ -2278,7 +2380,7 @@ impl MirTextCodegen for MirToLlvm:
         # signed sources). See is_unsigned_mir_kind.
         self.emit_value_type_conversion(value, src_ty, dst_ty, src_unsigned, dst_unsigned)
 
-    me get_operand_unsigned(operand: MirOperand) -> bool:
+    fn get_operand_unsigned(operand: MirOperand) -> bool:
         """Best-effort MIR-level signedness for an operand: true for a Const
         of an unsigned MirType, or a Copy/Move of a local whose declared
         type was recorded as unsigned (see translate_alloc/translate_load).
@@ -2396,6 +2498,14 @@ impl MirTextCodegen for MirToLlvm:
             return bootstrap_mir_function_return_unsigned_at(bootstrap_index)
         false
 
+    me int_pow_stop_symbol() -> text:
+        """Only the hosted runtimes define `rt_trap_negative_exponent`; SimpleOS,
+        WASI, wasm and bare-metal images link none of them."""
+        for hosted in ["linux", "freebsd", "darwin", "macos", "windows"]:
+            if self.target_os.starts_with(hosted):
+                return "rt_trap_negative_exponent"
+        "llvm.trap"
+
     me external_declare_line(name: text) -> text:
         """`declare <ret> @name(<params>)` for a callee this module does not
         define. The return type is the one this module ALREADY remembered for
@@ -2429,6 +2539,8 @@ impl MirTextCodegen for MirToLlvm:
                     return "define internal i64 @spl_f64_to_bits(double %value) alwaysinline nounwind memory(none) willreturn {\n  %bits = bitcast double %value to i64\n  ret i64 %bits\n}"
                 if name == "spl_bits_to_f64" and params[0] == "i64" and ret_ty == "double":
                     return "define internal double @spl_bits_to_f64(i64 %bits) alwaysinline nounwind memory(none) willreturn {\n  %value = bitcast i64 %bits to double\n  ret double %value\n}"
+        if name.starts_with("simple.ipow."):
+            return llvm_int_pow_body_v1(name, ret_ty, name.starts_with("simple.ipow.s."), self.int_pow_stop_symbol())
         if name.starts_with("spl_pure_mutex_") and self.builder.size_type == "i64" and self.function_param_types.has(name):
             val body = llvm_pure_mutex_intrinsic_v1(name, ret_ty, self.function_param_types[name])
             if body != "":
@@ -2441,14 +2553,19 @@ impl MirTextCodegen for MirToLlvm:
             name.starts_with("llvm.fshl.") or name.starts_with("llvm.fshr.") or
             name.starts_with("llvm.bswap.") or name.starts_with("llvm.ctpop.") or
             name.starts_with("llvm.ctlz.") or name.starts_with("llvm.cttz.") or
-            name.starts_with("llvm.bitreverse.") or name.starts_with("llvm.pow.")
+            name.starts_with("llvm.bitreverse.") or name.starts_with("llvm.pow.") or
+            name.starts_with("llvm.fptosi.sat.") or name.starts_with("llvm.fptoui.sat.")
         )
         val decl_attrs = if pure_llvm_intr: " nounwind memory(none) willreturn" elif name == "rt_interp_cstr": " nounwind willreturn" else: ""
         if self.function_param_types.has(name):
             # Keep the element type at the flat-Option boundary. The bootstrap
             # compiler otherwise erases this local's array receiver and can
             # resolve `join` to the unrelated ThreadHandle.join method.
-            val param_tys: [text] = self.function_param_types[name]
+            val raw_param_tys: [text] = self.function_param_types[name]
+            var param_tys: [text] = []
+            for pty in raw_param_tys:
+                if pty != "void":
+                    param_tys = param_tys.push(pty)
             return "declare {ret_ty} @{name}({param_tys.join(\", \")}){decl_attrs}"
         "declare {ret_ty} @{name}(...){decl_attrs}"
 
@@ -2722,6 +2839,10 @@ impl MirTextCodegen for MirToLlvm:
                         arg_ty = self.valid_llvm_type(param_ty)
                     elif arg_val == "0":
                         arg_val = self.ret_value_for_type(arg_ty, "0")
+                    if arg_ty == "void":
+                        self.codegen_error("call to {call_func_val} passes a void-typed value as argument {arg_i} ({arg_val}); its MIR local has Unit type")
+                        arg_ty = self.native_int()
+                        arg_val = "undef"
                     arg_vals = arg_vals.push("{arg_ty} {arg_val}")
                     arg_i = arg_i + 1
                     arg_index = arg_index + 1
@@ -3062,7 +3183,8 @@ impl MirTextCodegen for MirToLlvm:
             self.builder.emit_select(dest_name, is_neg_one, ty, negated, raw_res)
 
     me translate_binop(dest: LocalId, op: MirBinOp, left: MirOperand, right: MirOperand):
-        """Translate binary operation. Uses nsw for signed int arithmetic."""
+        """Translate binary operation. Only i64 arithmetic is nsw: a narrow
+        signed result is defined to wrap at its width."""
         val dest_id = self.local_id_value(dest)
         val dest_name = self.get_local(dest_id)
         val left_raw = self.translate_operand(left)
@@ -3084,7 +3206,7 @@ impl MirTextCodegen for MirToLlvm:
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                 if is_float_type(ty):
                     self.builder.emit_fadd(dest_name, ty, left_val, right_val)
-                elif is_signed_int_type(ty) and not bin_unsigned:
+                elif ty == "i64" and not bin_unsigned:
                     self.builder.emit_add_nsw(dest_name, ty, left_val, right_val)
                 else:
                     self.builder.emit_add(dest_name, ty, left_val, right_val)
@@ -3093,7 +3215,7 @@ impl MirTextCodegen for MirToLlvm:
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                 if is_float_type(ty):
                     self.builder.emit_fsub(dest_name, ty, left_val, right_val)
-                elif is_signed_int_type(ty) and not bin_unsigned:
+                elif ty == "i64" and not bin_unsigned:
                     self.builder.emit_sub_nsw(dest_name, ty, left_val, right_val)
                 else:
                     self.builder.emit_sub(dest_name, ty, left_val, right_val)
@@ -3102,7 +3224,7 @@ impl MirTextCodegen for MirToLlvm:
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                 if is_float_type(ty):
                     self.builder.emit_fmul(dest_name, ty, left_val, right_val)
-                elif is_signed_int_type(ty) and not bin_unsigned:
+                elif ty == "i64" and not bin_unsigned:
                     self.builder.emit_mul_nsw(dest_name, ty, left_val, right_val)
                 else:
                     self.builder.emit_mul(dest_name, ty, left_val, right_val)
@@ -3129,9 +3251,9 @@ impl MirTextCodegen for MirToLlvm:
                 else:
                     self.emit_signed_div_or_rem(dest_name, ty, left_val, right_val, true)
             case Pow:
-                val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
-                val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                 if is_float_type(ty):
+                    val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
+                    val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                     val fsuffix = if ty == "double": "f64" else: "f32"
                     val pow_name = "llvm.pow.{fsuffix}"
                     self.remember_function_return_type(pow_name, ty)
@@ -3139,8 +3261,22 @@ impl MirTextCodegen for MirToLlvm:
                     self.unknown_func_decls[pow_name] = true
                     self.builder.emit("  {dest_name} = call {ty} @{pow_name}({ty} {left_val}, {ty} {right_val})")
                 else:
-                    val nit = self.native_int()
-                    self.builder.emit("  {dest_name} = call {nit} @__simple_pow({nit} {left_val}, {nit} {right_val})")
+                    # Each operand widens by its own sign: `(-3) ** e` with an
+                    # unsigned `e` keeps its base, and a u8 exponent of 200
+                    # is not negative.
+                    val exp_unsigned = self.get_operand_unsigned(right)
+                    val base_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, self.get_operand_unsigned(left))
+                    val exp_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), "i64", exp_unsigned)
+                    val sign = if exp_unsigned: "u" else: "s"
+                    val pow_name = "simple.ipow.{sign}.{ty}"
+                    self.remember_function_return_type(pow_name, ty)
+                    self.unknown_func_decls[pow_name] = true
+                    if not exp_unsigned:
+                        val stop_name = self.int_pow_stop_symbol()
+                        self.remember_function_return_type(stop_name, "void")
+                        self.remember_function_param_types(stop_name, [])
+                        self.unknown_func_decls[stop_name] = true
+                    self.builder.emit("  {dest_name} = call {ty} @{pow_name}({ty} {base_val}, i64 {exp_val})")
             case BitAnd:
                 val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
@@ -3369,6 +3505,8 @@ impl MirTextCodegen for MirToLlvm:
                 call_func_name = "@simple.dense.u8_at"
             elif call_func_name == "@rt_typed_words_u64_at" and args.len() == 2:
                 call_func_name = "@simple.dense.u64_at"
+            elif call_func_name == "@rt_typed_words_u64_set" and args.len() == 3:
+                call_func_name = "@simple.dense.u64_set"
             elif call_func_name == "@rt_typed_words_u32_at" and args.len() == 2:
                 call_func_name = "@simple.dense.u32_at"
             elif call_func_name == "@rt_array_len" and args.len() == 1:
@@ -3394,6 +3532,12 @@ impl MirTextCodegen for MirToLlvm:
         while arg_i < args.len():
             if bootstrap_debug:
                 print "[mir-to-llvm] call:arg-before index={index} arg={arg_i}"
+            val param_ty = self.lookup_function_param_type(call_func_name, arg_i)
+            if param_ty == "void":
+                # Genuine declared Unit/Never parameter: erased at the callee
+                # definition and declaration, so omit it from the call too.
+                arg_i = arg_i + 1
+                continue
             val arg: MirOperand = self.operand_at(args, arg_i)
             var arg_val = self.translate_operand_at(args, arg_i)
             val maybe_arg_ty = self.get_operand_type_at(args, arg_i)
@@ -3406,7 +3550,6 @@ impl MirTextCodegen for MirToLlvm:
                         arg_ty = "ptr"
                 case _:
                     ()
-            val param_ty = self.lookup_function_param_type(call_func_name, arg_i)
             if param_ty != "":
                 # print()'s raw-format runtime helpers (lower_bootstrap_print_call
                 # in switch_operators_calls.spl) route every numeric type --
@@ -3451,7 +3594,7 @@ impl MirTextCodegen for MirToLlvm:
             if bootstrap_debug:
                 print "[mir-to-llvm] call:arg-after index={index} arg={arg_i} type={arg_ty}"
             arg_i = arg_i + 1
-        val args_str = arg_parts.join(", ")
+        var args_str = arg_parts.join(", ")
         # Reconcile arg count with the callee's declared parameter count. If a
         # method/short-form call reaches the backend with an argument count that
         # differs from the callee's `declare`d params, a bare `call @f(args)` is
@@ -3463,21 +3606,34 @@ impl MirTextCodegen for MirToLlvm:
         # KNOWN mismatch, so every matching call is emitted exactly as before.
         var call_sig = ""
         val declared_param_count = self.lookup_function_param_count(call_func_name)
-        if declared_param_count >= 0 and declared_param_count != args.len():
+        var erased_param_count = declared_param_count
+        if declared_param_count >= 0:
+            erased_param_count = 0
+            var ep_i = 0
+            while ep_i < declared_param_count:
+                if self.lookup_function_param_type(call_func_name, ep_i) != "void":
+                    erased_param_count = erased_param_count + 1
+                ep_i = ep_i + 1
+        if erased_param_count >= 0 and erased_param_count != arg_tys.len():
             call_sig = "({arg_tys.join(\", \")}) "
-        elif declared_param_count >= 0:
+        elif erased_param_count >= 0:
             # Same reconciliation for a TYPE mismatch, not just an arity one:
             # now that an external callee gets a real (non-varargs) `declare`,
             # a call whose argument types differ from it would be rejected by
             # llc. The explicit function-type form keeps such a call valid.
             var sig_i = 0
-            while sig_i < arg_tys.len():
+            var arg_pos = 0
+            while sig_i < declared_param_count and arg_pos < arg_tys.len():
                 val declared_ty = self.lookup_function_param_type(call_func_name, sig_i)
-                if declared_ty != "" and declared_ty != arg_tys[sig_i]:
+                if declared_ty == "void":
+                    sig_i = sig_i + 1
+                    continue
+                if declared_ty != "" and declared_ty != arg_tys[arg_pos]:
                     call_sig = "({arg_tys.join(\", \")}) "
-                    sig_i = arg_tys.len()
+                    arg_pos = arg_tys.len()
                 else:
                     sig_i = sig_i + 1
+                    arg_pos = arg_pos + 1
         if has_dest:
                 val name = dest_name
                 var ret_ty = self.valid_llvm_type(self.get_local_type(dest_id))
@@ -3514,7 +3670,8 @@ impl MirTextCodegen for MirToLlvm:
                     self.unsigned_locals[dest_id] = self.lookup_function_return_unsigned(call_func_name)
                 val call_line = "  {name} = call {ret_ty} {call_sig}{call_func_name}({args_str})"
                 if ir_handle >= 0:
-                    val emitted_call = "\n{call_line}"
+                    val located_call = llvm_ir_with_call_location(call_line, self.builder.call_location_id)
+                    val emitted_call = "\n{located_call}"
                     _sffi_string_builder_push(ir_handle, emitted_call)
                 else:
                     self.builder.emit(call_line)
@@ -3524,7 +3681,8 @@ impl MirTextCodegen for MirToLlvm:
             val ignored_return = if imported_argv or call_func_name == "@rt_get_args": "ptr" elif declared_return == "" or declared_return == "nil": "void" else: self.valid_llvm_type(declared_return)
             val call_line = "  call {ignored_return} {call_sig}{call_func_name}({args_str})"
             if ir_handle >= 0:
-                val emitted_call = "\n{call_line}"
+                val located_call = llvm_ir_with_call_location(call_line, self.builder.call_location_id)
+                val emitted_call = "\n{located_call}"
                 _sffi_string_builder_push(ir_handle, emitted_call)
             else:
                 self.builder.emit(call_line)
@@ -3543,7 +3701,7 @@ impl MirTextCodegen for MirToLlvm:
 
     # === Required: helpers ===
 
-    me llvm_type_text_at(types: [MirType], index: i64) -> text:
+    fn llvm_type_text_at(types: [MirType], index: i64) -> text:
         val ty = types[index]
         match ty.kind:
             case MirTypeKind.I64 | MirTypeKind.U64: "i64"
@@ -3615,7 +3773,7 @@ impl MirTextCodegen for MirToLlvm:
                     case Struct(_): "zeroinitializer  ; struct"
             case _: "0"
 
-    me get_operand_type_at(operands: [MirOperand], index: i64) -> text:
+    fn get_operand_type_at(operands: [MirOperand], index: i64) -> text:
         val operand = operands[index]
         match operand.kind:
             case Copy(local): self.get_local_type(self.local_id_value(local))
@@ -3625,7 +3783,7 @@ impl MirTextCodegen for MirToLlvm:
                 self.llvm_type_text_at(types, 0)
             case _: self.native_int()
 
-    me get_operand_unsigned_at(operands: [MirOperand], index: i64) -> bool:
+    fn get_operand_unsigned_at(operands: [MirOperand], index: i64) -> bool:
         val operand = operands[index]
         match operand.kind:
             case Copy(local) | Move(local):
@@ -3701,6 +3859,52 @@ impl MirTextCodegen for MirToLlvm:
         self.codegen_error("E-BACKEND-LLVM-CONST-TYPE: integer constant cannot initialize {llvm_ty}; use an explicit MIR Cast for numeric conversion")
         "0"
 
+    me format_const_word_tuple_static_v1(g_name: text, alignment: i64, init_const: MirConstant) -> text:
+        """Emit an immutable module-level word table (e.g. a native trait vtable)
+        as a read-only LLVM `[N x i64]` constant global so conversions take its
+        address with GlobalAddr instead of heap-allocating a copy per conversion."""
+        var slot_types: [MirType] = []
+        match init_const.type_.kind:
+            case MirTypeKind.Tuple(types): slot_types = types
+            case _: return ""
+        var elements: [MirConstValue] = []
+        match init_const.value:
+            case MirConstValue.Tuple(items): elements = items
+            case _: return ""
+        val count = elements.len()
+        if count == 0 or count != slot_types.len():
+            return ""
+        val slot = AGGREGATE_SLOT_TYPE
+        var parts: [text] = []
+        var i = 0
+        while i < count:
+            val elem = elements[i]
+            val slot_ty = slot_types[i]
+            var is_func_ptr = false
+            match slot_ty.kind:
+                case MirTypeKind.FuncPtr(_): is_func_ptr = true
+                case _: ()
+            var word_text = ""
+            match elem:
+                case MirConstValue.Str(name):
+                    if is_func_ptr:
+                        val fn_sym = self.llvm_function_symbol_name(name)
+                        word_text = "{slot} ptrtoint (ptr @{fn_sym} to {slot})"
+                    else:
+                        return ""
+                case MirConstValue.Bool(b):
+                    word_text = if b: "{slot} 1" else: "{slot} 0"
+                case MirConstValue.Int(v):
+                    word_text = "{slot} {v}"
+                case MirConstValue.Zero:
+                    word_text = "{slot} 0"
+                case _:
+                    return ""
+            parts.push(word_text)
+            i = i + 1
+        val g_align = if alignment > 0: alignment else: 8
+        "{g_name} = internal constant [{count} x {slot}] [" + parts.join(", ") + "], align {g_align}"
+
     me translate_const_value(value: MirConstValue) -> text:
         """Translate an untyped LLVM constant.
 
@@ -3763,7 +3967,7 @@ impl MirTextCodegen for MirToLlvm:
         """
         self.get_local(id)
 
-    me get_local_type(id: i64) -> text:
+    fn get_local_type(id: i64) -> text:
         """Get LLVM type for a local variable, falling back to native int type."""
         if self.ptr_locals.contains_key(id):
             return "ptr"
@@ -3862,13 +4066,13 @@ impl MirTextCodegen for MirToLlvm:
         self.local_types[id] = "ptr"
         self.ptr_locals[id] = true
 
-    me valid_llvm_type(ty: text) -> text:
+    fn valid_llvm_type(ty: text) -> text:
         if ty == "" or ty == "nil":
             self.native_int()
         else:
             ty
 
-    me get_operand_type(operand: MirOperand) -> text:
+    fn get_operand_type(operand: MirOperand) -> text:
         """Get the LLVM type string for an operand."""
         match operand.kind:
             case Copy(local):
@@ -3909,11 +4113,13 @@ impl MirTextCodegen for MirToLlvm:
         # Same fact, keyed by the emitted name -- the lookup that actually
         # round-trips. See alloca_elem_type_for_value.
         self.alloca_elem_types_by_name[dest_name] = llvm_ty
+        val elem_unsigned = self.is_unsigned_mir_kind(ty.kind)
         self.remember_gep_element_type(dest_name, llvm_ty)
-        self.alloca_elem_unsigned[dest_id] = self.is_unsigned_mir_kind(ty.kind)
+        self.remember_gep_element_unsigned(dest_name, elem_unsigned)
+        self.alloca_elem_unsigned[dest_id] = elem_unsigned
         self.builder.emit_alloca(dest_name, llvm_ty)
 
-    me operand_alloca_elem_type(ptr: MirOperand) -> text:
+    fn operand_alloca_elem_type(ptr: MirOperand) -> text:
         """Element type of the alloca slot behind `ptr`, or "" if unknown."""
         # MEASURED 2026-08-06: this local-id-keyed lookup is UNRELIABLE under
         # the native-built stage2 -- it returns "" for slots alloca'd earlier
@@ -3930,7 +4136,7 @@ impl MirTextCodegen for MirToLlvm:
             case _:
                 ""
 
-    me alloca_elem_type_for_value(ptr_val: text) -> text:
+    fn alloca_elem_type_for_value(ptr_val: text) -> text:
         """Element type of the alloca slot emitted as `ptr_val` (e.g. "%l112"),
         or "" if unknown.
 
@@ -3946,7 +4152,7 @@ impl MirTextCodegen for MirToLlvm:
         else:
             ""
 
-    me operand_alloca_elem_unsigned(ptr: MirOperand) -> bool:
+    fn operand_alloca_elem_unsigned(ptr: MirOperand) -> bool:
         """Unsigned bit of the alloca slot behind `ptr` (see translate_alloc).
         Defaults to false (signed) when the slot is unknown."""
         match ptr.kind:
@@ -3967,7 +4173,14 @@ impl MirTextCodegen for MirToLlvm:
         # kept as a fallback), dest's declared type last.
         val named_elem = self.alloca_elem_type_for_value(ptr_val)
         val slot_elem = if named_elem != "": named_elem else: self.operand_alloca_elem_type(ptr)
-        val load_ty_raw = if slot_elem != "": slot_elem else: self.valid_llvm_type(self.get_local_type(dest_id))
+        var load_ty_raw = if slot_elem != "": slot_elem else: self.valid_llvm_type(self.get_local_type(dest_id))
+        # An untracked dest defaults to the native integer. On a 32-bit target
+        # that drops the upper half of a 64-bit pointee (a `mut i64` parameter),
+        # so the pointer's recorded element type decides there.
+        if slot_elem == "" and self.native_int() != "i64" and not self.local_types.contains_key(dest_id):
+            val pointee = self.gep_element_type_for_value(ptr_val)
+            if pointee != "":
+                load_ty_raw = pointee
         # See translate_alloc: void spill slots are materialized as i64.
         val load_ty = if load_ty_raw == "void": "i64" else: load_ty_raw
         if load_ty == "ptr":
@@ -3979,7 +4192,10 @@ impl MirTextCodegen for MirToLlvm:
         # (`ret i64 0`). Mirrors translate_const's dest-type registration.
         self.local_types[dest_id] = load_ty
         self.value_types[dest_name] = load_ty
-        self.unsigned_locals[dest_id] = self.operand_alloca_elem_unsigned(ptr)
+        # The declared type of the result counts too: a slot whose pointer is
+        # itself spilled (a result that crosses blocks) is not known by name.
+        val declared_unsigned = if self.unsigned_locals.contains_key(dest_id): self.unsigned_locals[dest_id] else: false
+        self.unsigned_locals[dest_id] = declared_unsigned or self.operand_alloca_elem_unsigned(ptr) or self.gep_element_unsigned_for_value(ptr_val)
         self.builder.emit_load(dest_name, load_ty, ptr_val)
 
     me translate_store(ptr: MirOperand, value: MirOperand):

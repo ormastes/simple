@@ -83,10 +83,7 @@ impl RuntimeContractViolation {
         let layout = Layout::new::<Self>();
 
         unsafe {
-            let ptr = alloc(layout) as *mut Self;
-            if ptr.is_null() {
-                return ptr::null_mut();
-            }
+            let ptr = crate::oom::alloc("contract violation", layout) as *mut Self;
 
             // Initialize header
             (*ptr).header = HeapHeader::new(HeapObjectType::ContractViolation, std::mem::size_of::<Self>() as u32);

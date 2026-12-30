@@ -73,11 +73,20 @@ function compileSimulator(scope, argv, options, compiled) {
         'scv-revision-v2-' + 'c'.repeat(64), rel].join('/');
     const source = fs.readFileSync(sourceFile, 'utf8');
     assert.ok(source.includes('"' + name + '.entered"'));
+    const generic = name.startsWith('queue_generic_');
     if (scope === 'focused-api') {
         const providers = name.startsWith('queue_scope_')
-            ? ['queue_scope_submission.spl', 'queue_scope_completion.spl'] : ['queue_exports.spl', 'nvme_queue_config.spl'];
+            ? ['queue_scope_submission.spl', 'queue_scope_completion.spl']
+            : generic ? ['nvme_queue_config.spl'] : ['queue_exports.spl', 'nvme_queue_config.spl'];
         for (const selected of providers) {
             assert.equal(fs.statSync(path.join(path.dirname(sourceFile), selected)).isFile(), true);
+        }
+        if (generic) {
+            const args = { queue_generic_valid: 'id, depth', queue_generic_swapped: 'depth, id', queue_generic_raw: '7, depth' };
+            assert.ok(source.includes('use nvme_queue_config.{QueueId, QueueDepth, QueueConfig, configure_queue}'));
+            assert.ok(source.includes('    val id = apply_first([original.id], \\item: item)'));
+            assert.ok(source.includes('    val depth = apply_first([original.depth], \\item: item)'));
+            assert.equal(source.split('\n')[12], '    val config = configure_queue(' + args[name] + ')');
         }
     }
     const cache = path.join(root, '.builder-cache', 'native', name);
@@ -102,10 +111,11 @@ function compileSimulator(scope, argv, options, compiled) {
         if (check) log('Semantic check passed with complete syntax and semantic coverage (1 file(s))');
         else {
             fs.writeFileSync(argv.at(-1), 'synthetic');
-            const scopeProviders = name === 'queue_scope_valid' ? ['queue_scope_submission', 'queue_scope_completion'] : [];
-            log('[file-workers] 0 reused / ' + (1 + scopeProviders.length) + ' rebuilt / link=relinked');
+            const providers = name === 'queue_scope_valid' ? ['queue_scope_submission', 'queue_scope_completion']
+                : scope === 'focused-api' ? ['nvme_queue_config'] : [];
+            log('[file-workers] 0 reused / ' + (1 + providers.length) + ' rebuilt / link=relinked');
             log('[file-worker-unit-reuse] unit=' + snapshot + ' action=recompiled cache_key=' + 'a'.repeat(64));
-            for (const provider of scopeProviders) {
+            for (const provider of providers) {
                 const unit = snapshot.slice(0, -name.length - '.spl'.length) + provider + '.spl';
                 log('[file-worker-unit-reuse] unit=' + unit + ' action=recompiled cache_key=' + 'b'.repeat(64));
             }
@@ -125,13 +135,16 @@ function compileSimulator(scope, argv, options, compiled) {
             : '[hir-fatal] HIR lowering error in ' + name + ' (' + snapshot + ':' + at + '): ' + message);
     } else {
         const crossScope = name === 'queue_scope_swapped';
-        const at = crossScope ? '15:21' : scope === 'focused-api' ? '20:34' : '13:21';
+        const at = crossScope ? '15:21' : generic ? '13:34' : scope === 'focused-api' ? '20:34' : '13:21';
         const found = crossScope ? 'CompletionId' : name.endsWith('raw') ? 'i64' : 'QueueDepth';
         const message = 'type mismatch: expected QueueId, found ' + found;
         log(check ? rel + ':' + at + ': error[E1003]: ' + message
             : '[file-worker] first-error owner=w [typecheck] queue.' + name + ': ' + at + ': ' + message);
     }
-    if (!check) log('[file-worker] aggregate failure exit=1 failed_modules=1 blocked=; link blocked');
+    if (!check) {
+        const report = '[file-worker] aggregate failure exit=1 failed_modules=1 blocked=; link blocked';
+        log(name === 'sibling_qdepth' ? report + '\r' : report);
+    }
     return { status: 1 };
 }
 const capacityHelper = 'scripts/check/linux-delegated-capacity.cjs';
@@ -167,6 +180,7 @@ function focused(t, scope, delegated = false) {
         };
         args.compilerSha256 = gitGate.sha256File(args.compiler);
         const delegation = path.join(root, 'fixture 30%');
+        args.managerPin = gate.focusedManagerPin(args);
         if (delegated) {
             fs.mkdirSync(delegation);
             args['linux-delegated-cgroup'] = [delegation];
@@ -226,6 +240,24 @@ function focused(t, scope, delegated = false) {
         process.chdir(root);
         try {
             gate.managed(args);
+            if (scope === 'focused-local' && !delegated) {
+                // A replacement between the two matrices must fail before
+                // another manifest writer or runner can see the new inputs.
+                const api = { ...args, case: 'focused-api' };
+                const refused = /focused queue manager inputs changed/;
+                for (const name of ['runner', 'writer', 'template', 'runtime/core.a']) {
+                    localWrite(root, name, 'replacement');
+                    assert.throws(() => gate.managed(api), refused);
+                    localWrite(root, name);
+                }
+                const extra = localWrite(root, 'runtime/extra.o');
+                assert.throws(() => gate.managed(api), refused);
+                fs.unlinkSync(extra);
+                assert.throws(() => gate.managed({ ...api, memoryBytes: '2048' }), refused);
+                assert.throws(() => gate.managed({ ...api, managerPin: '' }), refused);
+                assert.equal(fs.readdirSync(results).length, 1);
+                assert.equal(gate.focusedManagerPin(api), args.managerPin);
+            }
         } finally {
             mock.mock.restore();
         }
@@ -233,6 +265,7 @@ function focused(t, scope, delegated = false) {
         assert.deepEqual(stagedCommands, ['writer', 'run', 'verify']);
         const [evidence] = fs.readdirSync(results).map(folder => path.join(results, folder));
         const identity = fs.readFileSync(path.join(evidence, 'identity.sdn'), 'utf8');
+        assert.ok(identity.includes('manager_inputs_sha256: "' + args.managerPin.split(' ').at(-1) + '"'));
         if (delegated) {
             assert.ok(identity.includes('linux_delegated_capacity_sha256: "' + gitGate.sha256File(path.join(evidence, policyFile)) + '"'));
             assert.ok(identity.includes('capacity_helper_sha256: "' + gitGate.sha256File(capacityHelper) + '"'));
@@ -247,23 +280,50 @@ function focused(t, scope, delegated = false) {
 
         const expected = gate.focusedFiles(scope);
         const good = 'queue_exports_valid.compile.log';
+        const direct = 'nvme_queue_config_valid.compile.log';
+        const exportedLog = fs.readFileSync(path.join(evidence, good), 'utf8');
+        const generic = 'queue_generic_valid.compile.log';
+        const genericLog = fs.readFileSync(path.join(evidence, generic), 'utf8');
         const bad = 'sibling_qdepth.compile.log';
+        const badLog = fs.readFileSync(path.join(evidence, bad), 'utf8');
+        const expectedRejection = /expected one native module rejection with no infrastructure blocker/;
         const reExport = 'queue_exports_qdepth.compile.log';
         const mutations = [
             ['sibling_qid.exe', ''], ['sibling_qdepth.entered', 'entered'],
             ['queue_exports_qid.entered', 'entered'],
             [reExport, fs.readFileSync(path.join(evidence, reExport), 'utf8').replace('20:53', '20:34')],
-            [good, fs.readFileSync(path.join(evidence, good), 'utf8').replace('worker-unit-reuse', 'other')],
-            [bad, fs.readFileSync(path.join(evidence, bad), 'utf8').replace('link blocked', 'linked')],
-            [bad, fs.readFileSync(path.join(evidence, bad), 'utf8').replace('20:53', '20:34')],
+            [good, exportedLog.replace('worker-unit-reuse', 'other')],
+            [direct, fs.readFileSync(path.join(evidence, direct), 'utf8')
+                .split('\n').filter(line => !line.includes('/nvme_queue_config.spl')).join('\n'), /expected queue source receipt/],
+            [good, exportedLog.replace('c'.repeat(64) + '/queue/queue_exports_valid/nvme_queue_config.spl',
+                'd'.repeat(64) + '/queue/queue_exports_valid/nvme_queue_config.spl'), /providers came from different snapshots/],
+            [bad, badLog.replace('link blocked', 'linked'), expectedRejection],
+            [bad, badLog.replace('failed_modules=1', 'failed_modules=0'), expectedRejection],
+            [bad, badLog.replace('blocked=;',
+                'blocked=incomplete worker or ledger publication: owner=w exit=1 claimed=1 sealed=1 finished=false;'),
+            expectedRejection],
+            [bad, badLog.replace('aggregate failure exit=1', 'aggregate failure exit=2'), expectedRejection],
+            [bad, badLog + badLog, expectedRejection],
+            [bad, badLog.replace('20:53', '20:34')],
             ['status.log', fs.readFileSync(path.join(evidence, 'status.log'), 'utf8').replace('exit=1', 'exit=0')],
             ['queue_scope_valid.compile.log', fs.readFileSync(path.join(evidence, 'queue_scope_valid.compile.log'), 'utf8')
                 .split('\n').filter(line => !line.includes('queue_scope_completion.spl')).join('\n')],
             ['queue_scope_swapped.check.log', fs.readFileSync(path.join(evidence, 'queue_scope_swapped.check.log'), 'utf8')
                 .replace('15:21', '15:22')],
             ['queue_scope_swapped.entered', 'entered'],
+            [generic, genericLog.split('\n').filter(line => !line.includes('nvme_queue_config.spl')).join('\n'),
+                /expected queue source receipt/],
+            [generic, genericLog.replace('c'.repeat(64) + '/queue/queue_generic_valid/nvme_queue_config.spl',
+                'd'.repeat(64) + '/queue/queue_generic_valid/nvme_queue_config.spl'), /providers came from different snapshots/],
+            ['queue_generic_swapped.check.log', fs.readFileSync(path.join(evidence, 'queue_generic_swapped.check.log'), 'utf8')
+                .replace('13:34', '13:41')],
+            ['queue_generic_swapped.compile.log', fs.readFileSync(path.join(evidence, 'queue_generic_swapped.compile.log'), 'utf8')
+                .replace('13:34', '13:41')],
+            ['queue_generic_raw.compile.log', fs.readFileSync(path.join(evidence, 'queue_generic_raw.compile.log'), 'utf8')
+                .replace('found i64', 'found QueueDepth')],
+            ['queue_generic_swapped.entered', 'entered'], ['queue_generic_raw.exe', 'stale'],
         ];
-        mutations.forEach(([name, value], index) => {
+        mutations.forEach(([name, value, error], index) => {
             const contents = path.join(root, 'contents-' + index);
             const destination = path.join(root, 'rejected-' + index);
             fs.mkdirSync(contents);
@@ -272,7 +332,7 @@ function focused(t, scope, delegated = false) {
             fs.writeFileSync(path.join(contents, name), value);
             const bundle = path.join(root, 'bad-' + index + '.zip');
             gate.createArchive(bundle, [...new Set([...expected, name])], contents);
-            assert.throws(() => gate.verifyFocused(bundle, scope, stage, destination));
+            assert.throws(() => gate.verifyFocused(bundle, scope, stage, destination), error);
         });
     });
 }
@@ -444,18 +504,27 @@ for (const scope of ['local', 'imported-api']) {
     });
 }
 
-test('managed legacy route pins inputs and refuses the other exact scenario archive', t => {
+test('managed incremental routes bind admitted inputs before invoking the mock runner', t => {
     sandbox(t, root => {
+        const requiredInputs = ['src/lib/fixture_selected.spl', 'src/runtime/fixture_selected.c'];
         for (const name of [gate.SCRIPT, gate.FIXTURE, 'scripts/check/git-input-verifier.cjs']) copySource(root, name);
         for (const name of ['examples/09_embedded/simple_os/arch/common/boot/freestanding_value_registry_impl.h',
             'examples/09_embedded/simple_os/arch/common/simpleos_reclaim_heap.h',
             'src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h',
             'src/compiler/70.backend/backend_plugin/abi/simple_llvm_ir_object_v1.h',
             'tools/counterpart/sdk/c/simple_counterpart_abi.h', 'src/lib/io_runtime.spl', 'src/runtime/core.c',
-            'compiler.bin', 'runner', 'writer', 'template', 'runtime/core.a']) localWrite(root, name);
+            ...requiredInputs, 'compiler.bin', 'runner', 'writer', 'template', 'runtime/core.a',
+            'runtime/libsimple_native_all.a']) localWrite(root, name);
+        const hosted = localWrite(root, 'runtime/deps/libspl_hosted_runtime.rlib', 'runtime');
+        const runtimeReceipt = localWrite(root, 'runtime/hosted-runtime.env',
+            'schema=simple-bootstrap-hosted-runtime-authority-v1\nstatus=frozen\n'
+            + 'relative_path=deps/libspl_hosted_runtime.rlib\nsha256=' + gitGate.sha256File(hosted) + '\n');
+        gitFixture(root, 'init', '-q', '--object-format=sha1');
+        const revision = commit(root);
         const args = { case: 'local', compiler: path.join(root, 'compiler.bin'), runner: path.join(root, 'runner'),
             writer: path.join(root, 'writer'), template: path.join(root, 'template'), runtime: path.join(root, 'runtime'),
-            memoryBytes: '1024' };
+            memoryBytes: '1024', sourceCommit: revision };
+        args.compilerSha256 = gitGate.sha256File(args.compiler);
         const steps = [];
         const fixture = fs.readFileSync(path.join(root, gate.FIXTURE), 'utf8');
         let changeRunner = false;
@@ -468,6 +537,8 @@ test('managed legacy route pins inputs and refuses the other exact scenario arch
                 const paths = fs.readFileSync(path.join(argv[3], 'inputs.txt'), 'utf8').trim().split('\n');
                 assert.deepEqual(paths, [...paths].sort((a, b) => a.toLowerCase() < b.toLowerCase() ? -1 : 1));
                 assert.ok(paths.includes('runtime/core.a') && paths.includes(gate.CLI));
+                assert.ok(paths.includes('runtime/deps/libspl_hosted_runtime.rlib'));
+                assert.ok(!paths.includes('runtime/libsimple_native_all.a'));
                 fs.writeFileSync(argv[argv.indexOf('--manifest') + 1], 'job');
             } else if (argv[0] === 'run') {
                 const directory = fs.mkdtempSync(path.join(root, 'legacy'));
@@ -498,11 +569,38 @@ test('managed legacy route pins inputs and refuses the other exact scenario arch
         });
         process.chdir(root);
         try {
+            const invalidCompiler = realSpawn(process.execPath, [gate.SCRIPT, '--case', 'local',
+                '--compiler', args.compiler, '--runner', args.runner, '--writer', args.writer,
+                '--template', args.template, '--runtime', args.runtime, '--memory-bytes', args.memoryBytes,
+                '--source-commit', args.sourceCommit, '--compiler-sha256', '0'.repeat(64)], { encoding: 'utf8' });
+            assert.equal(invalidCompiler.status, 1);
+            assert.match(invalidCompiler.stderr, /wrong admitted compiler/);
+            for (const scope of ['local', 'imported-api']) {
+                const current = { ...args, case: scope };
+                assert.throws(() => gate.managed({ ...current, sourceCommit: undefined }), /admitted source or compiler identity/);
+                assert.throws(() => gate.managed({ ...current, compilerSha256: '0'.repeat(64) }), /wrong admitted compiler/);
+                localWrite(root, 'runtime/deps/libspl_hosted_runtime.rlib', 'stale runtime');
+                assert.throws(() => gate.managed(current), /hosted runtime library mismatch/);
+                localWrite(root, 'runtime/deps/libspl_hosted_runtime.rlib', 'runtime');
+                localWrite(root, 'src/lib/io_runtime.spl', 'changed checkout input');
+                assert.throws(() => gate.managed(current), /staged source differs.*src\/lib\/io_runtime\.spl/);
+                localWrite(root, 'src/lib/io_runtime.spl');
+                for (const name of requiredInputs) {
+                    fs.unlinkSync(path.join(root, name));
+                    assert.throws(() => gate.managed(current), { message: 'required Git input missing from staged inventory: ' + name });
+                    localWrite(root, name);
+                }
+            }
+            assert.deepEqual(steps, []);
             gate.managed(args);
             const build = path.join(root, 'build');
-            const first = fs.readdirSync(build);
+            const qualifiedRuns = () => fs.readdirSync(build).filter(name => fs.existsSync(path.join(build, name, 'identity.sdn')));
+            const first = qualifiedRuns();
             assert.equal(first.length, 1);
             const identity = fs.readFileSync(path.join(build, first[0], 'identity.sdn'), 'utf8');
+            assert.ok(identity.includes('source_commit: "' + revision + '"'));
+            assert.ok(identity.includes('compiler_sha256: "' + args.compilerSha256 + '"'));
+            assert.ok(identity.includes('hosted_receipt_sha256: "' + gitGate.sha256File(runtimeReceipt) + '"'));
             for (const name of ['node', 'runner', 'manifest_writer', 'template', 'fixture', 'script', 'manifest']) {
                 assert.match(identity, new RegExp(name + '_sha256: "[a-f0-9]{64}"'));
             }
@@ -511,8 +609,7 @@ test('managed legacy route pins inputs and refuses the other exact scenario arch
             changeRunner = false;
             args.case = 'imported-api';
             assert.throws(() => gate.managed(args), /inventory/);
-            const qualified = fs.readdirSync(build).filter(name => fs.existsSync(path.join(build, name, 'identity.sdn')));
-            assert.deepEqual(qualified, first);
+            assert.deepEqual(qualifiedRuns(), first);
         } finally {
             stub.mock.restore();
         }

@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: CLOSED (P3) — 2026-12-22: Provider `rt_struct_receiver_valid` verified in host selfcheck (30/30), x86_64 strong-symbol closure, and live OVMF/QEMU x86_64 freestanding boot (`STRUCT_RX_VALID_OK`) via `test/fixtures/os/x86_64_struct_receiver_smoke.c`.
 
 ## Reproducer
 

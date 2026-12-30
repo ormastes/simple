@@ -1,0 +1,66 @@
+# @cover src/compiler_rust/compiler/src/interpreter_state.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/lowerer.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: selective import variable scoping and write-through parity across interpreter and JIT
+
+Verifies:
+- unlisted top-level writes and unaliased original names after aliased imports are rejected
+- listed and aliased selective imports write through to the defining module in both lanes
+- glob imports, explicit local `var`, and own module `var` declarations remain valid and isolated
+Bug: seed_unlisted_import_name_write_stays_local_2026-12-26
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{file_write, file_delete, getpid, process_run}
+
+fn uig_prev_run(mode: text, tag: text, leaf_src: text, main_src: text) -> text:
+    val dir = "/tmp/seed_unlisted_prev_{tag}_{getpid()}"
+    val _ = process_run("mkdir", ["-p", dir])
+    val leaf_path = "{dir}/leaf.spl"
+    val main_path = "{dir}/main.spl"
+    file_write(leaf_path, leaf_src)
+    file_write(main_path, main_src)
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), main_path])
+    file_delete(main_path)
+    file_delete(leaf_path)
+    val _ = process_run("rmdir", [dir])
+    val combined = out + err
+    if code != 0 and combined.contains("[E-IMPORT-UNLISTED]"):
+        return "rejected"
+    for line in out.split("\n"):
+        if line.starts_with("R "):
+            return line
+    "exit {code}: {combined}"
+
+fn uig_prev_both(tag: text, leaf_src: text, main_src: text) -> text:
+    uig_prev_run("interpreter", tag + "_i", leaf_src, main_src) + " | " + uig_prev_run("jit", tag + "_j", leaf_src, main_src)
+
+val LEAF_SRC = "pub var counter: i64 = 3\npub val limit: i64 = 10\npub fn read() -> i64:\n    counter\n"
+
+describe "selective import module variable scoping and write-through prevention":
+    it "rejects unlisted top-level writes in both interpreter and JIT":
+        val main_src = "use leaf.\{read\}\ncounter = 40\nprint \"R \{counter\} \{read()\}\"\n"
+        expect(uig_prev_both("top_unlisted", LEAF_SRC, main_src)).to_equal("rejected | rejected")
+
+    it "rejects the original name when only an alias is listed":
+        val main_src = "use leaf.\{counter as c, read\}\nfn main() -> i64:\n    counter = 40\n    print \"R \{c\} \{read()\}\"\n    0\n"
+        expect(uig_prev_both("alias_unlisted", LEAF_SRC, main_src)).to_equal("rejected | rejected")
+
+    it "writes through when counter is listed in selective import (fn and top-level)":
+        val fn_src = "use leaf.\{counter, read\}\nfn main() -> i64:\n    counter = 40\n    print \"R \{counter\} \{read()\}\"\n    0\n"
+        expect(uig_prev_both("listed_fn", LEAF_SRC, fn_src)).to_equal("R 40 40 | R 40 40")
+        val top_src = "use leaf.\{counter, read\}\ncounter = 40\nprint \"R \{counter\} \{read()\}\"\n"
+        expect(uig_prev_both("listed_top", LEAF_SRC, top_src)).to_equal("R 40 40 | R 40 40")
+
+    it "writes through when counter is imported under an alias":
+        val main_src = "use leaf.\{counter as c, read\}\nfn main() -> i64:\n    c = 40\n    print \"R \{c\} \{read()\}\"\n    0\n"
+        expect(uig_prev_both("aliased_fn", LEAF_SRC, main_src)).to_equal("R 40 40 | R 40 40")
+
+    it "allows glob imports and keeps explicit local or own module vars isolated":
+        val glob_src = "use leaf.*\nfn main() -> i64:\n    counter = 40\n    print \"R \{counter\} \{read()\} \{limit\}\"\n    0\n"
+        expect(uig_prev_both("glob", LEAF_SRC, glob_src)).to_equal("R 40 40 10 | R 40 40 10")
+        val local_src = "use leaf.\{read\}\nfn main() -> i64:\n    var counter: i64 = 40\n    counter = 41\n    print \"R \{counter\} \{read()\}\"\n    0\n"
+        expect(uig_prev_both("local", LEAF_SRC, local_src)).to_equal("R 41 3 | R 41 3")
+        val own_src = "use leaf.\{read\}\nvar counter: i64 = 50\nfn main() -> i64:\n    counter = 51\n    print \"R \{counter\} \{read()\}\"\n    0\n"
+        expect(uig_prev_both("own", LEAF_SRC, own_src)).to_equal("R 51 3 | R 51 3")

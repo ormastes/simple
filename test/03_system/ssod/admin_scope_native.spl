@@ -1,0 +1,52 @@
+# The ssod.admin gate in a native binary: both directions, gate by gate.
+# The seed also passes with the old `f()?.g()` form, so only a native run counts.
+# Prints one ok/FAIL line per case; exits 0 only when every case is right.
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.jwt.encode.{base64url_encode_bytes}
+use std.nogc_sync_mut.security.sso.pkce_v1.{create_pkce_pair}
+use std.nogc_sync_mut.security.ssod.access_session_v1.{ssod_access_scope_v1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{_require_admin_scope_v1, SsodClientRegistrationV1, SsodHttpRequestV1, SsodServerV1}
+
+fn _scoped(scope: text) -> text:
+    "h." + base64url_encode_bytes(crypto_text_to_bytes("{\"scope\":\"" + scope + "\"}")) + ".s"
+
+fn _admitted(token: text) -> bool:
+    match _require_admin_scope_v1(token):
+        case Ok(_): true
+        case Err(_): false
+
+fn _case(name: text, right: bool) -> i64:
+    if right:
+        print "ok   {name}"
+        return 0
+    print "FAIL {name}"
+    1
+
+fn main() -> i64:
+    var wrong = 0
+    for scope in ["openid ssod.admin", "ssod.admin"]:
+        wrong = wrong + _case("gate admits '{scope}'", _admitted(_scoped(scope)))
+    for scope in ["openid", "", " ", "ssod.administrator", "openid ssod.administrator", "xssod.admin", "ssod.admin.read", "SSOD.ADMIN"]:
+        wrong = wrong + _case("gate refuses '{scope}'", not _admitted(_scoped(scope)))
+    for token in ["", "a.b", "a.b.c.d", "h." + base64url_encode_bytes(crypto_text_to_bytes("ssod.admin")) + ".s"]:
+        val unreadable = match ssod_access_scope_v1(token):
+            case Ok(_): false
+            case Err(_): true
+        wrong = wrong + _case("scope of '{token}' is Err and the gate refuses it", unreadable and not _admitted(token))
+
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://sso.corp.local"]).unwrap()
+    srv.store.register_principal("root-admin")
+    srv.set_admin_principals(["root-admin"])
+    val back = "http://127.0.0.1:49152/cb"
+    srv.register_client(SsodClientRegistrationV1(client_id: "ssod-admin", redirect_uri: back, allowed_scopes: ["openid", "ssod.admin", "ssod.administrator"], is_public_client: true))
+    val verifier = "a123456789b123456789c123456789d123456789e1234"
+    val challenge = create_pkce_pair(verifier).unwrap().code_challenge
+    for scope in ["openid", "openid ssod.administrator", "openid ssod.admin"]:
+        val code = srv.authorize_pkce("ssod-admin", back, "s", "n", challenge, "S256", "root-admin", scope, 1800000000).unwrap()
+        val token = srv.exchange_authorization_code("ssod-admin", back, code, verifier, 1800000001).unwrap().access_token
+        val expected: i64 = if scope == "openid ssod.admin": 200 else: 403
+        val body = "{\"client_id\":\"cli\",\"redirect_uri\":\"" + back + "\",\"scope\":\"openid\"}"
+        val answer = srv.handle_request_v1(SsodHttpRequestV1(peer: "192.0.2.1:5000", method: "POST", path: "/ssod/v1/clients", body: body, login_principal: "", bearer_token: token), 1800000002)
+        wrong = wrong + _case("signed token with '{scope}' gets {expected}, got {answer.status}", answer.status == expected)
+    wrong

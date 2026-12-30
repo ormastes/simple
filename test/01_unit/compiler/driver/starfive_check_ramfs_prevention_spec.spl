@@ -1,0 +1,76 @@
+"""
+## Purpose and audience
+Regression and prevention specification for `starfive_check_deployed_simple_segv_2026-08-15`:
+deployed `x86_64-unknown-linux-gnu/simple check src/lib/nogc_async_mut/fs_driver/ramfs.spl`
+exited 139 (SIGSEGV) before emitting diagnostics.
+Audience: compiler driver, MIR lowering, and release toolchain engineers.
+
+## Covered invariants
+1. `RamFsDriver` (`src/lib/nogc_async_mut/fs_driver/ramfs.spl`) lowers and executes
+   its `[InodeEntry]`, `[FdEntry]`, `[DirEnt]`, and `RamFsKind` array-literal and
+   enum paths cleanly without metadata corruption or signal exit.
+2. `CompilerDriver` working-tree `CompileMode.Check` cold-init bypass (`75268f7c578`)
+   admits working-tree files without `cold-hir-module-source-mismatch`.
+3. Array-literal MIR lowering routes through `copy_local_hir_type_metadata` with
+   nil/raw-zero sentinel rejection.
+4. Release-wrapper self-delegation guard (`is_release_wrapper_self_delegation`)
+   and `scripts/lib/simple-compiler-select.shs` block recursive `bin/release/simple`
+   loops and Rust bootstrap seed substitution.
+"""
+# @req REQ-SSPEC-COMPILER
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{file_read}
+use std.fs_driver.ramfs.{RamFsDriver}
+
+describe "starfive ramfs deployed x86_64 check crash prevention":
+    it "lowers and executes RamFsDriver inode and directory array-literal paths cleanly":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify RamFsDriver.new() initializes root inode arrays and resolves directory entries without crash")
+        var drv = RamFsDriver.new()
+        expect(drv.name).to_equal("ramfs")
+        expect(drv.root_ino).to_equal(1)
+        expect(drv.find_inode_idx(1)).to_equal(0)
+        expect(drv.find_fd_idx(1)).to_equal(-1)
+        expect(drv.resolve_path("/")).to_equal(1)
+
+        val parts = drv.split_path_components("/starfive/jh7110/ramfs")
+        expect(parts.len()).to_equal(3)
+        expect(parts[0]).to_equal("starfive")
+        expect(parts[1]).to_equal("jh7110")
+        expect(parts[2]).to_equal("ramfs")
+
+        val child_ino = drv.alloc_ino()
+        expect(child_ino).to_equal(2)
+        expect(drv.add_dir_entry(1, "starfive", child_ino)).to_equal(true)
+        expect(drv.total_used_bytes()).to_equal(0)
+
+    it "preserves working-tree CompileMode.Check admission in driver_hir_pipeline_lowering (75268f7c578)":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify CompileMode.Check bypasses cold-init frozen-inventory rejection for working-tree files")
+        val lowering = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(lowering).to_contain("if not full_inventory_cold and self.ctx.options.mode == CompileMode.Check:")
+        expect(lowering).to_contain("return true")
+
+    it "keeps scalar HIR metadata copy and sentinel guards intact for ramfs array literals":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify MIR array-literal lowering routes through copy_local_hir_type_metadata with sentinel rejection")
+        val stmts = ((file_read("src/compiler/50.mir/mir_lowering_stmts.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringStmts/call_args_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringStmts/arm_joins_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringStmts/control_flow_loops_v1.spl")))
+        val types = file_read("src/compiler/50.mir/mir_lowering_types.spl")
+        expect(stmts).to_contain("self.copy_local_hir_type_metadata(init_local.id, result_arr.id)")
+        expect(types).to_contain("me copy_local_hir_type_metadata(source_local_id: i64, destination_local_id: i64)")
+        expect(types).to_contain("if source_type == None or source_type == 0:")
+
+    it "enforces release-wrapper self-delegation guard and non-seed compiler-select check probe":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify driver_public_shared wrapper guard and simple-compiler-select.shs non-seed check gate")
+        val shared = file_read("src/compiler/80.driver/driver_public_shared.spl")
+        expect(shared).to_contain("pub fn is_release_wrapper_self_delegation(resolved_bin: text, current_exe: text) -> bool:")
+        expect(shared).to_contain("current_exe.contains(\"/bin/release/\") or current_exe.contains(\"/bootstrap/\")")
+        expect(shared).to_contain("compile delegation loop detected: external fallback resolves to this same CLI")
+
+        val selector = file_read("scripts/lib/simple-compiler-select.shs")
+        expect(selector).to_contain("simple_compiler_is_seed()")
+        expect(selector).to_contain("*\"bootstrap seed only\"*|*compiler_rust*|*simple_seed*")
+        expect(selector).to_contain("simple_compiler_usable")

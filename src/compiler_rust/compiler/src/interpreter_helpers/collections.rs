@@ -8,7 +8,7 @@ use simple_parser::ast::{ClassDef, EnumDef, Expr, FunctionDef, LambdaParam, Patt
 use std::collections::HashMap;
 
 use super::super::{evaluate_expr, exec_function, Control, Enums, ImplMethods};
-use super::lambda_body::eval_lambda_body;
+use super::lambda_body::{bind_lambda_params, eval_lambda_body};
 use super::args::apply_lambda_to_vec;
 use super::patterns::bind_pattern;
 use crate::interpreter::interpreter_call::exec_function_with_values;
@@ -44,13 +44,7 @@ fn is_condition_present(condition_expr: &Expr, val: &Value) -> bool {
 
 /// Setup environment with single parameter binding for a lambda
 fn bind_lambda_param(captured: &Env, params: &[String], value: &Value) -> Env {
-    let mut env = captured.clone();
-    if let Some(param) = params.first() {
-        // Local, so a same-named imported fn (`error`) cannot win the lookup.
-        env.mark_local(param.clone());
-        env.insert(param.clone(), value.clone());
-    }
-    env
+    bind_lambda_params(captured, params, std::slice::from_ref(value))
 }
 
 /// Helper for array predicate operations (filter, find, any, all)
@@ -161,16 +155,11 @@ pub(crate) fn eval_array_reduce(
             let mut acc = init;
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
-                let mut local_env = Env::clone(&captured);
-                for p in params.iter().take(2) {
-                    local_env.mark_local(p.clone());
-                }
-                if params.len() >= 2 {
-                    local_env.insert(params[0].clone(), acc);
-                    local_env.insert(params[1].clone(), item.clone());
-                } else if let Some(param) = params.first() {
-                    local_env.insert(param.clone(), item.clone());
-                }
+                let mut local_env = if params.len() >= 2 {
+                    bind_lambda_params(&captured, &params, &[acc, item.clone()])
+                } else {
+                    bind_lambda_params(&captured, &params, std::slice::from_ref(item))
+                };
                 acc = eval_lambda_body(&body, &mut local_env, functions, classes, enums, impl_methods)?;
             }
             Ok(acc)
@@ -380,16 +369,18 @@ pub(crate) fn eval_dict_filter(
         let mut new_map = crate::value::DictMap::new();
         for (k, v) in map {
             crate::interpreter::check_execution_limit()?;
-            let mut local_env = captured.clone();
-            for p in params.iter().take(2) {
-                local_env.mark_local(p.clone());
-            }
-            if params.len() >= 2 {
-                local_env.insert(params[0].clone(), Value::dict_entry_key_for_iteration(v, k));
-                local_env.insert(params[1].clone(), Value::dict_entry_value_for_iteration(v));
-            } else if let Some(param) = params.first() {
-                local_env.insert(param.clone(), Value::dict_entry_value_for_iteration(v));
-            }
+            let mut local_env = if params.len() >= 2 {
+                bind_lambda_params(
+                    captured,
+                    params,
+                    &[
+                        Value::dict_entry_key_for_iteration(v, k),
+                        Value::dict_entry_value_for_iteration(v),
+                    ],
+                )
+            } else {
+                bind_lambda_params(captured, params, &[Value::dict_entry_value_for_iteration(v)])
+            };
             let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
             if is_condition_present(body, &pred_val) {
                 new_map.insert(k.clone(), v.clone());
@@ -447,16 +438,15 @@ pub(crate) fn eval_dict_for_each(
         }
     }
 
-    let bound: Vec<String> = if params.len() >= 2 {
-        vec![params[0].clone(), params[1].clone()]
-    } else if let Some(p) = params.first() {
-        vec![p.clone()]
-    } else {
-        Vec::new()
-    };
+    let bound: Vec<String> = params.clone();
     // Remember what the parameter names meant before the call so the binding
     // cannot outlive the traversal.
     let saved: Vec<(String, Option<Value>)> = bound.iter().map(|n| (n.clone(), env.get(n).cloned())).collect();
+    // Mark parameters block-local for the duration of the traversal so a
+    // same-named imported/module function cannot shadow a parameter.
+    for name in &bound {
+        env.enter_block_local(name.clone());
+    }
 
     let result = (|| -> Result<(), CompileError> {
         for (k, stored) in crate::value::dict_entries_ordered(map) {
@@ -466,6 +456,9 @@ pub(crate) fn eval_dict_for_each(
             if params.len() >= 2 {
                 env.insert(params[0].clone(), Value::dict_entry_key_for_iteration(stored, k));
                 env.insert(params[1].clone(), Value::dict_entry_value_for_iteration(stored));
+                for extra in params.iter().skip(2) {
+                    env.insert(extra.clone(), Value::Nil);
+                }
             } else if let Some(param) = params.first() {
                 env.insert(param.clone(), Value::dict_entry_value_for_iteration(stored));
             }
@@ -493,6 +486,7 @@ pub(crate) fn eval_dict_for_each(
     // Restore on BOTH the success and the error path — an error mid-traversal
     // must not leave the caller's scope carrying the loop variables.
     for (name, prev) in saved {
+        env.exit_block_local(&name);
         match prev {
             Some(v) => {
                 env.insert(name, v);
@@ -572,12 +566,8 @@ pub(crate) fn iter_to_vec(val: &Value) -> Result<Vec<Value>, CompileError> {
             })
             .collect()),
         Value::Object { class, fields } if class == BUILTIN_RANGE => {
-            // Range object
-            let start = fields.get("start").and_then(|v| v.as_int().ok()).unwrap_or(0);
-            let end = fields.get("end").and_then(|v| v.as_int().ok()).unwrap_or(0);
-            let inclusive = fields.get("inclusive").map(|v| v.truthy()).unwrap_or(false);
-            let step = fields.get("step").and_then(|v| v.as_int().ok()).unwrap_or(1);
-            Ok(range_object_values(start, end, inclusive, step))
+            // Range object (handles both signed i64 and unsigned u64 bounds)
+            Ok(range_fields_values(fields))
         }
         other => {
             let ctx = ErrorContext::new()
@@ -589,6 +579,61 @@ pub(crate) fn iter_to_vec(val: &Value) -> Result<Vec<Value>, CompileError> {
             ))
         }
     }
+}
+
+/// Materialise a range object from its `fields` map, preserving unsigned
+/// `Value::UInt` endpoints (including `u64` values >= 2^63) via `i128`
+/// comparisons and stepping so high-bit unsigned bounds never wrap negative.
+pub(crate) fn range_fields_values(fields: &HashMap<String, Value>) -> Vec<Value> {
+    let start_val = fields.get("start");
+    let end_val = fields.get("end");
+    let inclusive = fields.get("inclusive").map(|v| v.truthy()).unwrap_or(false);
+    let step = fields.get("step").and_then(|v| v.as_int().ok()).unwrap_or(1);
+    let unsigned_width = match (start_val, end_val) {
+        (Some(Value::UInt { width: w1, .. }), Some(Value::UInt { width: w2, .. })) => Some((*w1).max(*w2)),
+        (Some(Value::UInt { width, .. }), _) | (_, Some(Value::UInt { width, .. })) => Some(*width),
+        _ => None,
+    };
+    let Some(width) = unsigned_width else {
+        let start = start_val.and_then(|v| v.as_int().ok()).unwrap_or(0);
+        let end = end_val.and_then(|v| v.as_int().ok()).unwrap_or(0);
+        return range_object_values(start, end, inclusive, step);
+    };
+    let to_i128 = |v: Option<&Value>| -> i128 {
+        match v {
+            Some(Value::UInt { value, .. }) => i128::from(*value),
+            Some(Value::Int(n)) => i128::from(*n),
+            Some(other) => i128::from(other.as_int().unwrap_or(0)),
+            None => 0,
+        }
+    };
+    let start = to_i128(start_val);
+    let end = to_i128(end_val);
+    let step = i128::from(if step == 0 { 1 } else { step });
+    let mut values = Vec::new();
+    let mut i = start;
+    let max_for_width: i128 = if width >= 64 { i128::from(u64::MAX) } else { (1i128 << width) - 1 };
+    let make_val = |n: i128| -> Value {
+        if n >= 0 && n <= max_for_width {
+            Value::UInt { value: n as u64, width }
+        } else if n > i128::from(i64::MAX) && n <= i128::from(u64::MAX) {
+            Value::UInt { value: n as u64, width: 64 }
+        } else {
+            Value::Int(n as i64)
+        }
+    };
+    if step > 0 {
+        while if inclusive { i <= end } else { i < end } {
+            values.push(make_val(i));
+            i += step;
+        }
+    } else {
+        while if inclusive { i >= end } else { i > end } {
+            values.push(make_val(i));
+            i += step;
+        }
+    }
+    values
 }
 
 /// Materialise a range object's integer sequence, honouring an optional `step`.
@@ -710,6 +755,69 @@ mod iter_to_vec_list_tests {
         assert!(
             iter_to_vec(&other).is_err(),
             "an arbitrary ClassInstance is not iterable"
+        );
+    }
+
+    #[test]
+    fn range_fields_values_handles_u64_above_i64_max() {
+        let empty = super::super::objects::create_range_object_values(
+            Some(Value::UInt {
+                value: u64::MAX,
+                width: 64,
+            }),
+            Some(Value::UInt { value: 3, width: 64 }),
+            simple_parser::ast::RangeBound::Exclusive,
+        );
+        assert_eq!(iter_to_vec(&empty).unwrap(), Vec::<Value>::new());
+
+        let top_excl = super::super::objects::create_range_object_values(
+            Some(Value::UInt {
+                value: u64::MAX - 2,
+                width: 64,
+            }),
+            Some(Value::UInt {
+                value: u64::MAX,
+                width: 64,
+            }),
+            simple_parser::ast::RangeBound::Exclusive,
+        );
+        assert_eq!(
+            iter_to_vec(&top_excl).unwrap(),
+            vec![
+                Value::UInt {
+                    value: u64::MAX - 2,
+                    width: 64
+                },
+                Value::UInt {
+                    value: u64::MAX - 1,
+                    width: 64
+                },
+            ]
+        );
+
+        let top_incl = super::super::objects::create_range_object_values(
+            Some(Value::UInt {
+                value: u64::MAX - 1,
+                width: 64,
+            }),
+            Some(Value::UInt {
+                value: u64::MAX,
+                width: 64,
+            }),
+            simple_parser::ast::RangeBound::Inclusive,
+        );
+        assert_eq!(
+            iter_to_vec(&top_incl).unwrap(),
+            vec![
+                Value::UInt {
+                    value: u64::MAX - 1,
+                    width: 64
+                },
+                Value::UInt {
+                    value: u64::MAX,
+                    width: 64
+                },
+            ]
         );
     }
 }

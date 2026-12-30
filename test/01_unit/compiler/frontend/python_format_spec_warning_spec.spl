@@ -1,0 +1,98 @@
+"""Reproducer and prevention spec for python_style_format_specs_literal_on_self_hosted_2026-12-23:
+Self-hosted `string_interpolation_expand` matches the Rust seed parser
+(`literals.rs::is_python_format_hole`):
+- Python-style format specs (`{x:.2f}`, `{x:02}`, `{x:x}`, `{x:<20}`, `{x:#x}`, ...)
+  stay literal text and emit `W-STR-BRACE-001` naming `std.common.format` into
+  both `interp_brace_warnings` and stderr-emitted `interp_expr_hole_warnings`.
+- CSS, JS, JSON, dict, and shell brace text stays literal without emitting a
+  `std.common.format` warning or stderr expression-hole warning.
+- Valid neighbouring interpolations (`{a} {b:.2f} {c}`) still interpolate.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.core.string_interpolation_expand.{
+    parse_string_interpolation_regions,
+    decode_interpolation_brace_escapes,
+    interp_brace_warnings_reset,
+    interp_brace_warning_count,
+    interp_brace_warning_at,
+    interp_expr_hole_warnings_get
+}
+
+val PF_LB = "{"
+val PF_RB = "}"
+
+fn pf_hole(inner: text) -> text:
+    PF_LB + inner + PF_RB
+
+fn pf_warm():
+    val m = parse_and_build_module("fn pf_warm_ok() -> i64:\n    1\n", "pf_warm.spl")
+    expect(m.functions.contains("pf_warm_ok")).to_equal(true)
+
+describe "self-hosted Python-style format spec warning parity (bug 2026-12-23)":
+    it "keeps all Python-style format specs literal and warns naming std.common.format":
+        step("Verify all 27 Python-style format spec shapes match seed warning contract")
+        pf_warm()
+        val specs = [
+            "x:.2", "x:.0f", "x:.2f", "x:.1%", "x:02", "x:05d", "x:x", "x:04x", "x:08X", "x:#x",
+            "x:#06x", "x:b", "x:o", "x:>5", "x:<20", "x:^9", "x:*^20", "x:>7.1f", "x:+.1f",
+            "x:>+6.1f", "x:010.1f", "x:,", "x:e", "x:5d", "f(x, 1):.2f", "a.b:<4", "a - b:.2f"
+        ]
+        var checked = 0
+        for inner in specs:
+            val hole = pf_hole(inner)
+            interp_brace_warnings_reset()
+            val (rw, parts) = parse_string_interpolation_regions(hole)
+            expect(parts.len()).to_equal(0)
+            expect(decode_interpolation_brace_escapes(rw)).to_equal(hole)
+            expect(interp_brace_warning_count()).to_equal(1)
+            expect(interp_brace_warning_at(0)).to_contain("W-STR-BRACE-001")
+            expect(interp_brace_warning_at(0)).to_contain("std.common.format")
+            val stderr_warns = interp_expr_hole_warnings_get()
+            expect(stderr_warns.len()).to_equal(1)
+            expect(stderr_warns[0]).to_contain("std.common.format")
+            checked = checked + 1
+        expect(checked).to_equal(27)
+
+    it "keeps CSS, JS, JSON, dict, and shell brace text literal without a format warning":
+        step("Verify all 26 non-format colon shapes emit zero std.common.format warnings")
+        pf_warm()
+        val benign = [
+            "color:#fff", "color:#000", "color:#00b", "color:#123456", "color:#11223344", "margin:0",
+            "opacity:.5", "opacity:0.5", "scale:1.5", "line-height:.9", "max-width:100%", "margin-left:-10%",
+            "display:none", "order:2", "transition:5s",
+            "a:1", "a:-1", "a: 1", "port:8080", "1: 10", "1:10", "'id':42", "n: x",
+            "HOME:-", "JOBS:-2", "1:-"
+        ]
+        var checked = 0
+        for inner in benign:
+            val hole = pf_hole(inner)
+            interp_brace_warnings_reset()
+            val (rw, parts) = parse_string_interpolation_regions(hole)
+            expect(parts.len()).to_equal(0)
+            expect(decode_interpolation_brace_escapes(rw)).to_equal(hole)
+            val stderr_warns = interp_expr_hole_warnings_get()
+            expect(stderr_warns.len()).to_equal(0)
+            var has_fmt = false
+            var wi = 0
+            while wi < interp_brace_warning_count():
+                if interp_brace_warning_at(wi).contains("std.common.format"):
+                    has_fmt = true
+                wi = wi + 1
+            expect(has_fmt).to_equal(false)
+            checked = checked + 1
+        expect(checked).to_equal(26)
+
+    it "keeps valid neighbouring interpolations working beside a Python-style format spec":
+        step("Verify adjacent valid holes still interpolate while warning on b:.2f")
+        pf_warm()
+        val text_in = pf_hole("a") + " " + pf_hole("b:.2f") + " " + pf_hole("c")
+        interp_brace_warnings_reset()
+        val (rw, parts) = parse_string_interpolation_regions(text_in)
+        expect(parts.len()).to_equal(2)
+        expect(decode_interpolation_brace_escapes(rw)).to_equal(text_in)
+        val stderr_warns = interp_expr_hole_warnings_get()
+        expect(stderr_warns.len()).to_equal(1)
+        expect(stderr_warns[0]).to_contain("std.common.format")
+        expect(stderr_warns[0]).to_contain("b:.2f")

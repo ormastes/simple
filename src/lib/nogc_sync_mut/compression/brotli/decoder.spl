@@ -16,6 +16,8 @@
 
 use std.common.compress.types.{CompressionError}
 
+val BROTLI_MAX_OUTPUT: i64 = 256 * 1024 * 1024
+
 class BrotliDec:
     data: [u8]
     pos: i64
@@ -38,6 +40,9 @@ fn _bd_fail(d: BrotliDec, kind: i64, msg: text):
         d.errm = msg
 
 fn _bd_read(d: BrotliDec, n: i64) -> i64:
+    if n < 0 or n > 32:
+        _bd_fail(d, 2, "brotli invalid bit read width")
+        return 0
     if n == 0:
         return 0
     while d.nbits < n:
@@ -63,8 +68,12 @@ fn _huff_build(d: BrotliDec, lens: [i64]) -> BrotliHuff:
     var last_sym = 0
     i = 0
     while i < lens.len():
-        if lens[i] > 0:
-            count[lens[i]] = count[lens[i]] + 1
+        val ln = lens[i]
+        if ln < 0 or ln > 15:
+            _bd_fail(d, 2, "brotli prefix code length out of range")
+            return BrotliHuff(count: count, syms: [], single: -1)
+        if ln > 0:
+            count[ln] = count[ln] + 1
             used = used + 1
             last_sym = i
         i = i + 1
@@ -74,6 +83,14 @@ fn _huff_build(d: BrotliDec, lens: [i64]) -> BrotliHuff:
         return BrotliHuff(count: count, syms: syms, single: -1)
     if used == 1:
         return BrotliHuff(count: count, syms: syms, single: last_sym)
+    var rem = 1
+    var chk = 1
+    while chk < 16:
+        rem = (rem << 1) - count[chk]
+        if rem < 0:
+            _bd_fail(d, 2, "brotli oversubscribed prefix code")
+            return BrotliHuff(count: count, syms: syms, single: -1)
+        chk = chk + 1
     var offs: [i64] = []
     var acc = 0
     var l = 0
@@ -260,8 +277,11 @@ fn _read_prefix(d: BrotliDec, alpha: i64) -> BrotliHuff:
                 repeat = (repeat - 2) << ebits
             repeat = repeat + _bd_read(d, ebits) + 3
             val delta = repeat - old
-            if sym + delta > alpha:
+            if delta <= 0 or delta > alpha - sym:
                 _bd_fail(d, 2, "brotli code length repeat overflow")
+                return _huff_build(d, lens)
+            if repeat_len < 0 or repeat_len > 15:
+                _bd_fail(d, 2, "brotli code length out of range")
                 return _huff_build(d, lens)
             var q = 0
             while q < delta:
@@ -269,6 +289,9 @@ fn _read_prefix(d: BrotliDec, alpha: i64) -> BrotliHuff:
                 q = q + 1
             if repeat_len != 0:
                 sp = sp - (delta << (15 - repeat_len))
+                if sp < 0:
+                    _bd_fail(d, 2, "brotli prefix code oversubscribed")
+                    return _huff_build(d, lens)
             sym = sym + delta
     if sp != 0:
         _bd_fail(d, 2, "brotli prefix code is not complete")
@@ -310,12 +333,16 @@ fn _read_cmap(d: BrotliDec, size: i64, ntrees: i64) -> [i64]:
             i = i + 1
         elif s <= rlemax:
             val run = (1 << s) + _bd_read(d, s)
-            if i + run > size:
+            if run <= 0 or run > size - i:
                 _bd_fail(d, 2, "brotli context map run overflow")
                 return cmap
             i = i + run
         else:
-            cmap[i] = s - rlemax
+            val entry = s - rlemax
+            if entry < 0 or entry >= ntrees:
+                _bd_fail(d, 2, "brotli context map tree index out of range")
+                return cmap
+            cmap[i] = entry
             i = i + 1
     if _bd_read(d, 1) == 1:
         var mtf: [i64] = []
@@ -326,6 +353,9 @@ fn _read_cmap(d: BrotliDec, size: i64, ntrees: i64) -> [i64]:
         i = 0
         while i < size:
             val idx = cmap[i]
+            if idx < 0 or idx >= 256:
+                _bd_fail(d, 2, "brotli context map MTF index out of range")
+                return cmap
             val v = mtf[idx]
             cmap[i] = v
             var j = idx
@@ -531,6 +561,8 @@ fn _decode_compressed(d: BrotliDec, mlen: i64, win_max: i64):
     while left > 0:
         if bk.bleft[1] == 0:
             _switch_block(d, bk, 1)
+            if d.errk != 0:
+                return
         bk.bleft[1] = bk.bleft[1] - 1
         val cmd = _huff_decode(d, cmd_codes[bk.btype[1]])
         if d.errk != 0:
@@ -564,6 +596,9 @@ fn _decode_compressed(d: BrotliDec, mlen: i64, win_max: i64):
                 p2 = d.out[n - 2].to_i64()
             val ctx = _literal_context(cmode[bk.btype[0]], p1, p2, l0, l1, l2)
             val tree = cmap_l[bk.btype[0] * 64 + ctx]
+            if tree < 0 or tree >= lit_codes.len():
+                _bd_fail(d, 2, "brotli literal tree index out of range")
+                return
             val s = _huff_decode(d, lit_codes[tree])
             if d.errk != 0:
                 return
@@ -587,6 +622,9 @@ fn _decode_compressed(d: BrotliDec, mlen: i64, win_max: i64):
             if cp_len < 5:
                 dctx = cp_len - 2
             val tree = cmap_d[bk.btype[2] * 4 + dctx]
+            if tree < 0 or tree >= dist_codes.len():
+                _bd_fail(d, 2, "brotli distance tree index out of range")
+                return
             val dcode = _huff_decode(d, dist_codes[tree])
             if d.errk != 0:
                 return
@@ -612,6 +650,9 @@ fn _decode_compressed(d: BrotliDec, mlen: i64, win_max: i64):
             else:
                 val x = dcode - ndirect - 16
                 val nb = 1 + (x >> (npostfix + 1))
+                if nb < 1 or nb > 24:
+                    _bd_fail(d, 2, "brotli distance extra bits out of range")
+                    return
                 val hcode = x >> npostfix
                 val lcode = x & pmask
                 val off = ((2 + (hcode & 1)) << nb) - 4
@@ -695,7 +736,7 @@ fn brotli_decode(input: [u8]) -> Result<[u8], CompressionError>:
                 skip = skip + 1
             d.acc = 0
             d.nbits = 0
-            if d.pos + skip > d.data.len():
+            if skip < 0 or skip > d.data.len() - d.pos:
                 return Err(CompressionError.TruncatedInput("brotli metadata truncated"))
             d.pos = d.pos + skip
         else:
@@ -711,12 +752,14 @@ fn brotli_decode(input: [u8]) -> Result<[u8], CompressionError>:
                 uncompressed = _bd_read(d, 1) == 1
             if d.errk != 0:
                 return Err(_bd_error(d))
+            if mlen < 0 or mlen > BROTLI_MAX_OUTPUT - d.out.len():
+                return Err(CompressionError.CorruptStream("brotli output exceeds maximum size cap"))
             if uncompressed:
                 if d.acc != 0:
                     return Err(CompressionError.CorruptStream("brotli nonzero padding bits"))
                 d.acc = 0
                 d.nbits = 0
-                if d.pos + mlen > d.data.len():
+                if mlen > d.data.len() - d.pos:
                     return Err(CompressionError.TruncatedInput("brotli uncompressed block truncated"))
                 var i = 0
                 while i < mlen:

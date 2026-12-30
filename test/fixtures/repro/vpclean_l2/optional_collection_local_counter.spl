@@ -1,0 +1,102 @@
+# gzip_optional_collection_payload_provenance_2026_10_21: guarded optional
+# collections, with the single-evaluation check held in an object field so that
+# the result does not depend on module-global storage. It has 20 of the 25 checks
+# of probe_optional_collection_provenance.spl: the five on the untyped reader and
+# the integer conversion are not here. probe_optional_collection_main.spl has all 25.
+class ProducerCount:
+    calls: i64
+
+fn byte_payload(present: bool, count: ProducerCount) -> [u8]?:
+    count.calls = count.calls + 1
+    if not present:
+        return nil
+    [31u8, 139u8, 255u8]
+
+fn guarded_bytes(present: bool, count: ProducerCount) -> i64:
+    val bytes = byte_payload(present, count)
+    if bytes == nil:
+        return -1
+    bytes[0].to_i64() + bytes[1].to_i64() + bytes[2].to_i64()
+
+fn guarded_length(value: [u8]?) -> i64:
+    if value == nil:
+        return -1
+    value.len()
+
+fn header_payload(present: bool) -> [i64]?:
+    if not present:
+        return nil
+    [0, 305419896, 2, 3, 10]
+
+fn guarded_header(present: bool) -> i64:
+    val header = header_payload(present)
+    if header == nil:
+        return -1
+    header[1] + header[4]
+
+fn guarded_dictionary(value: Dict<text, i64>?) -> i64:
+    if value == nil:
+        return -1
+    value["count"] + value.len()
+
+fn else_length(value: [i64]?) -> i64:
+    if value == nil:
+        return -1
+    else:
+        return value.len()
+
+fn then_length(value: [i64]?) -> i64:
+    if value != nil:
+        return value.len()
+    -1
+
+fn guarded_text(value: text?) -> i64:
+    if value == nil:
+        return -1
+    else:
+        return value.len()
+
+struct ProbePoint:
+    x: i64
+
+fn guarded_point(value: ProbePoint?) -> i64:
+    if value == nil:
+        return -1
+    value.x
+
+fn check(actual: i64, expected: i64, label: text) -> i64:
+    if actual == expected:
+        return 0
+    print "FAIL {label} actual={actual} expected={expected}"
+    1
+
+fn main() -> i64:
+    var failures = 0
+    val count = ProducerCount(calls: 0)
+    failures = failures + check(guarded_bytes(true, count), 425, "byte payload")
+    failures = failures + check(guarded_bytes(false, count), -1, "absent byte payload")
+    failures = failures + check(count.calls, 2, "producer evaluated once per call")
+    failures = failures + check(guarded_length([31u8, 139u8]), 2, "byte array length")
+    val empty: [u8] = []
+    failures = failures + check(guarded_length(empty), 0, "empty array is present")
+    failures = failures + check(guarded_length(nil), -1, "absent array length")
+    failures = failures + check(guarded_header(true), 305419906, "header indexing")
+    failures = failures + check(guarded_header(false), -1, "absent header")
+    val counts: Dict<text, i64> = {"count": 7}
+    failures = failures + check(guarded_dictionary(counts), 8, "dictionary owner")
+    failures = failures + check(guarded_dictionary(nil), -1, "absent dictionary")
+    failures = failures + check(else_length([4, 5, 6]), 3, "else-branch array length")
+    failures = failures + check(else_length(nil), -1, "else-branch absent array")
+    failures = failures + check(then_length([4, 5]), 2, "then-branch array length")
+    failures = failures + check(then_length(nil), -1, "then-branch absent array")
+    failures = failures + check(guarded_text("abc"), 3, "else-branch text length")
+    failures = failures + check(guarded_text(nil), -1, "absent text")
+    failures = failures + check(guarded_point(ProbePoint(x: 9)), 9, "struct field")
+    failures = failures + check(guarded_point(nil), -1, "absent struct")
+    val no_items: [i64] = []
+    failures = failures + check(else_length(no_items), 0, "else-branch empty array is present")
+    failures = failures + check(then_length(no_items), 0, "then-branch empty array is present")
+    if failures > 0:
+        return 1
+    print "PASS optional collection provenance checks=20"
+    0

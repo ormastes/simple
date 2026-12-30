@@ -4,7 +4,7 @@
 
 use std.nogc_sync_mut.database.csm_seal.{csm_write_sealed}
 use std.common.hash.xxh3.{xxh3_64_hex_lf}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_copy}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded, file_copy}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.common.path_pure.{path_dirname}
 use app.test_runner_new.test_db_lock.{FileLock}
@@ -30,17 +30,12 @@ fn db_content_revision(file_present: bool, content: text) -> text:
 fn read_db_file(path: text) -> Result<text, text>:
     if not file_exists(path):
         return Ok("")
-    val content = file_read(path)
-    if content.len() > MAX_FILE_SIZE:
-        return Err("Database file {path} exceeds 500 MB limit")
-    Ok(content)
+    file_read_regular_no_follow_bounded(path, MAX_FILE_SIZE)
 
 fn read_db_file_with_revision(path: text) -> Result<(text, text), text>:
     if not file_exists(path):
         return Ok(("", "absent"))
-    val content = file_read(path)
-    if content.len() > MAX_FILE_SIZE:
-        return Err("Database file {path} exceeds 500 MB limit")
+    val content = file_read_regular_no_follow_bounded(path, MAX_FILE_SIZE)?
     Ok((content, db_content_revision(true, content)))
 
 # =========================================================================
@@ -61,7 +56,14 @@ fn write_db_file_locked_expected(path: text, content: text, expected_revision: t
     var lock: FileLock = acquired.unwrap()
 
     val file_present = file_exists(path)
-    val existing = if file_present: file_read(path) else: ""
+    val existing = if file_present:
+        match file_read_regular_no_follow_bounded(path, MAX_FILE_SIZE):
+            case Ok(data): data
+            case Err(reason):
+                lock.release()
+                return Err("Failed to read {path}: {reason}")
+    else:
+        ""
     val current_rev = db_content_revision(file_present, existing)
     if expected_revision != "" and current_rev != expected_revision:
         lock.release()
@@ -105,7 +107,11 @@ fn update_db_file(path: text, updater: fn(text) -> text) -> Result<(), text>:
 
     var content = ""
     if file_exists(path):
-        content = file_read(path)
+        content = match file_read_regular_no_follow_bounded(path, MAX_FILE_SIZE):
+            case Ok(data): data
+            case Err(reason):
+                lock.release()
+                return Err("Failed to read {path}: {reason}")
 
     val new_content = updater(content)
 

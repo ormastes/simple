@@ -15,6 +15,8 @@
 #include <ws2tcpip.h>
 #endif
 #include "runtime_alloc_observer.h"
+#include "runtime_oom_private.h"
+#include "runtime_os_random_private.h"
 #include "xray/xray_startup_owned_threads_v1.h"
 #if defined(SIMPLE_ALLOC_OBSERVER_V1) && SIMPLE_ALLOC_OBSERVER_V1
 const volatile int rt_alloc_observer_native_owner_v1 = 1;
@@ -47,6 +49,7 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #include "runtime_memory_guard.h"
 #include "runtime_object_scope_private.h"
 #include "rt_ptrmap.h"
+#include "rt_pointer_hash_private.h"
 #include "runtime_bounds_panic_private.h"
 #include "runtime_env_owned.h"
 #include "runtime_startup_args.h"
@@ -224,6 +227,7 @@ static int rt_msvc_clock_gettime(int clock_id, struct timespec* ts) {
 #include <linux/openat2.h>
 #endif
 #endif
+#include "platform/runtime_memory_limit.h"
 
 /* Isolate subsystem static storage, read-only tables, and cold helpers into
  * dedicated ELF sections so LLVM/Clang's GlobalMerge pass does not co-locate
@@ -254,36 +258,10 @@ int64_t rt_random_hex(int64_t len) {
     size_t byte_len = (size_t)len;
     unsigned char* random_bytes = NULL;
     if (byte_len > 0) {
-        random_bytes = (unsigned char*)rt_observed_malloc_v1(byte_len);
-        if (!random_bytes) return 3;
-#if defined(_WIN32)
-        typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-        if (byte_len > 0xffffffffu) { free(random_bytes); return 3; }
-        HMODULE library = LoadLibraryA("bcrypt.dll");
-        if (!library) { free(random_bytes); return 3; }
-        BCryptGenRandomFn fill = (BCryptGenRandomFn)GetProcAddress(library, "BCryptGenRandom");
-        long status = fill ? fill(NULL, random_bytes, (unsigned long)byte_len, 0x00000002) : -1;
-        FreeLibrary(library);
-        if (status != 0) { free(random_bytes); return 3; }
-#else
-        int fd = open("/dev/urandom", O_RDONLY);
-        if (fd < 0) { free(random_bytes); return 3; }
-        size_t offset = 0;
-        while (offset < byte_len) {
-            ssize_t count = read(fd, random_bytes + offset, byte_len - offset);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) {
-                rt_crt_close(fd);
-                free(random_bytes);
-                return 3;
-            }
-            offset += (size_t)count;
-        }
-        rt_crt_close(fd);
-#endif
+        random_bytes = (unsigned char*)rt_oom_malloc("random hex", byte_len);
+        if (!rt_os_random_fill(random_bytes, byte_len)) { free(random_bytes); return 3; }
     }
-    char* encoded = (char*)rt_observed_malloc_v1(byte_len * 2 + 1);
-    if (!encoded) { free(random_bytes); return 3; }
+    char* encoded = (char*)rt_oom_malloc("random hex", byte_len * 2 + 1);
     for (size_t i = 0; i < byte_len; i++) {
         encoded[i * 2] = hex[random_bytes[i] >> 4];
         encoded[i * 2 + 1] = hex[random_bytes[i] & 0x0f];
@@ -373,7 +351,130 @@ _Static_assert(RT_VALUE_HEAP_RWLOCK == 0x12U, "RtCore rwlock tag must match Heap
  * 32-bit transient scope id, 8-byte payload = the 16 bytes the twin's
  * `calloc(1, 16)` allocates), so every lifecycle switch treats it as the same
  * leaf shape. */
+#ifndef RT_VALUE_HEAP_UINT
 #define RT_VALUE_HEAP_UINT 0x55494E54U
+#endif
+/* In-band 32-bit RtCore*.kind leaf-box header tags coordinated with T1-L5:
+ * - RT_VALUE_HEAP_UNIT ("UNT1", 0x554E5431U; Rust HeapObjectType::Unit = 0x1F):
+ *   used by T1-L5 D2(B) when a transparent typed `unit`/`newtype` is boxed
+ *   into dynamic `any` (24B: kind, transient_scope_id, unit_type_id,
+ *   inner_tagged_val). Bit 62 of unit_type_id marks non-scalar underlying
+ *   types so numeric `as` casts reject them cleanly instead of leaking addresses.
+ * - RT_VALUE_HEAP_UINT ("UINT", 0x55494E54U): existing leaf box for T1-L5 D3(A)
+ *   boxed `u64` (VAL_U64) in dynamic `any` (no duplicate u64 tag invented). */
+#ifndef RT_VALUE_HEAP_UNIT
+#define RT_VALUE_HEAP_UNIT       0x554E5431U
+#endif
+#ifndef RT_VALUE_HEAP_BOXED_UNIT
+#define RT_VALUE_HEAP_BOXED_UNIT RT_VALUE_HEAP_UNIT
+#endif
+#define RT_UNIT_TYPE_ID_NONSCALAR_BIT (UINT64_C(1) << 62)
+_Static_assert(RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_STRING &&
+               RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_FLOAT &&
+               RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_INT &&
+               RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_UINT &&
+               RT_VALUE_HEAP_UNIT > 0xFFU,
+               "RT_VALUE_HEAP_UNIT must not collide with any RtCore heap kind");
+
+/* CRuby RBasic.flags-style 64-bit object header kind/flag layout stored via
+ * rt_struct_alloc_typed(size, flags) (shared with struct_type_registry_impl.h):
+ *   bits 63..60: orthogonal behavioral flags (RT_BASIC_FL_*)
+ *   bits 59..56: compact 4-bit non-overlapping kind (CLASS=0, STRUCT=1, BOXED_UNIT=2, BOXED_U64=3)
+ *   bits 55..0:  56-bit nominal runtime type ID (0 = anonymous struct copy block) */
+#ifndef SIMPLE_RT_BASIC_FLAGS_DEFINED
+#define SIMPLE_RT_BASIC_FLAGS_DEFINED 1
+#define RT_BASIC_TYPE_ID_MASK         0x00FFFFFFFFFFFFFFULL
+#define RT_BASIC_KIND_SHIFT           56
+#define RT_BASIC_KIND_MASK            0x0F00000000000000ULL
+#define RT_BASIC_FLAG_MASK            0xF000000000000000ULL
+
+#define RT_BASIC_KIND_CLASS           0x0000000000000000ULL
+#define RT_BASIC_KIND_STRUCT          0x0100000000000000ULL
+#define RT_BASIC_KIND_BOXED_UNIT      0x0200000000000000ULL
+#define RT_BASIC_KIND_BOXED_U64       0x0300000000000000ULL
+
+#define RT_BASIC_FL_VALUE_EQ          0x1000000000000000ULL
+#define RT_BASIC_FL_BOXED_SCALAR      0x2000000000000000ULL
+#define RT_BASIC_FL_IMMORTAL          0x4000000000000000ULL
+#define RT_BASIC_FL_STRUCT_MARK       0x8000000000000000ULL
+
+#define RT_BASIC_CLASS_HEADER         (RT_BASIC_KIND_CLASS)
+#define RT_BASIC_STRUCT_HEADER        (RT_BASIC_FL_STRUCT_MARK | RT_BASIC_FL_VALUE_EQ | RT_BASIC_KIND_STRUCT)
+#define RT_BASIC_BOXED_UNIT_HEADER    (RT_BASIC_FL_BOXED_SCALAR | RT_BASIC_FL_VALUE_EQ | RT_BASIC_KIND_BOXED_UNIT)
+#define RT_BASIC_BOXED_U64_HEADER     (RT_BASIC_FL_BOXED_SCALAR | RT_BASIC_FL_VALUE_EQ | RT_BASIC_KIND_BOXED_U64)
+
+#define RT_BASIC_KIND(flags)          (((uint64_t)(flags)) & RT_BASIC_KIND_MASK)
+#define RT_BASIC_NOMINAL_ID(flags)    (((uint64_t)(flags)) & RT_BASIC_TYPE_ID_MASK)
+#define RT_BASIC_IS_CLASS(flags)      (RT_BASIC_KIND(flags) == RT_BASIC_KIND_CLASS)
+#define RT_BASIC_IS_STRUCT(flags)     (RT_BASIC_KIND(flags) == RT_BASIC_KIND_STRUCT)
+#define RT_BASIC_IS_BOXED_UNIT(flags) (RT_BASIC_KIND(flags) == RT_BASIC_KIND_BOXED_UNIT)
+#define RT_BASIC_IS_BOXED_U64(flags)  (RT_BASIC_KIND(flags) == RT_BASIC_KIND_BOXED_U64)
+
+#define RT_STRUCT_VALUE_BYTES_QUERY_TAG  0x5ULL
+#define RT_STRUCT_VALUE_LAYOUT_QUERY_TAG 0x7ULL
+
+#define RT_STRUCT_SIZE_HAS_LAYOUT_BIT    (1ULL << 62)
+#define RT_STRUCT_SIZE_BYTES_MASK        0x00000000000FFFFFULL
+#define RT_STRUCT_SIZE_LAYOUT_SHIFT      20
+#define RT_STRUCT_LAYOUT_MASK            0x000003FFFFFFFFFFULL
+#define RT_STRUCT_LAYOUT_PRESENT_BIT     0x1ULL
+#define RT_STRUCT_LAYOUT_HAS_VTABLE_BIT  0x2ULL
+#define RT_STRUCT_LAYOUT_MAX_FIELDS      13U
+
+#define RT_SFIELD_AUTO   0U
+#define RT_SFIELD_RAW64  1U
+#define RT_SFIELD_BOOL   2U
+#define RT_SFIELD_F64    3U
+#define RT_SFIELD_F32    4U
+#define RT_SFIELD_TAGGED 5U
+
+static inline size_t spl_struct_unpack_size(uint64_t size_word) {
+    if ((size_word & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) != 0) {
+        return (size_t)(size_word & RT_STRUCT_SIZE_BYTES_MASK);
+    }
+    return (size_t)size_word;
+}
+
+static inline uint64_t spl_struct_unpack_layout(uint64_t size_word) {
+    if ((size_word & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) != 0) {
+        return ((size_word >> RT_STRUCT_SIZE_LAYOUT_SHIFT) & RT_STRUCT_LAYOUT_MASK) |
+               RT_STRUCT_LAYOUT_PRESENT_BIT;
+    }
+    return 0;
+}
+
+static inline uint64_t spl_struct_pack_size_layout(size_t bytes, uint64_t layout_desc) {
+    if (layout_desc == 0 || bytes == 0 || bytes > (size_t)RT_STRUCT_SIZE_BYTES_MASK) {
+        return (uint64_t)bytes;
+    }
+    uint64_t clean_layout = (layout_desc | RT_STRUCT_LAYOUT_PRESENT_BIT) & RT_STRUCT_LAYOUT_MASK;
+    return (uint64_t)bytes | (clean_layout << RT_STRUCT_SIZE_LAYOUT_SHIFT) | RT_STRUCT_SIZE_HAS_LAYOUT_BIT;
+}
+
+static inline uint32_t spl_struct_layout_field_kind(uint64_t layout_desc, size_t field_index) {
+    if ((layout_desc & RT_STRUCT_LAYOUT_PRESENT_BIT) == 0 || field_index >= RT_STRUCT_LAYOUT_MAX_FIELDS) {
+        return RT_SFIELD_AUTO;
+    }
+    return (uint32_t)((layout_desc >> (3U + 3U * (uint32_t)field_index)) & 0x7ULL);
+}
+#endif
+_Static_assert(((RT_STRUCT_LAYOUT_MASK << RT_STRUCT_SIZE_LAYOUT_SHIFT) & RT_STRUCT_SIZE_BYTES_MASK) == 0 &&
+               ((RT_STRUCT_LAYOUT_MASK << RT_STRUCT_SIZE_LAYOUT_SHIFT) & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) == 0 &&
+               (RT_STRUCT_SIZE_HAS_LAYOUT_BIT < (1ULL << 63)),
+               "Packed struct size+layout descriptor must fit positive int64_t without overlap");
+_Static_assert((RT_BASIC_TYPE_ID_MASK | RT_BASIC_KIND_MASK | RT_BASIC_FLAG_MASK) == UINT64_MAX &&
+               (RT_BASIC_TYPE_ID_MASK & RT_BASIC_KIND_MASK) == 0 &&
+               (RT_BASIC_KIND_MASK & RT_BASIC_FLAG_MASK) == 0 &&
+               (RT_BASIC_TYPE_ID_MASK & RT_BASIC_FLAG_MASK) == 0,
+               "RtBasicFlags masks must partition 64 bits without overlap");
+_Static_assert(RT_BASIC_IS_CLASS(RT_BASIC_CLASS_HEADER) &&
+               RT_BASIC_IS_STRUCT(RT_BASIC_STRUCT_HEADER) &&
+               RT_BASIC_IS_BOXED_UNIT(RT_BASIC_BOXED_UNIT_HEADER) &&
+               RT_BASIC_IS_BOXED_U64(RT_BASIC_BOXED_U64_HEADER) &&
+               !RT_BASIC_IS_STRUCT(RT_BASIC_CLASS_HEADER) &&
+               !RT_BASIC_IS_STRUCT(RT_BASIC_BOXED_UNIT_HEADER) &&
+               !RT_BASIC_IS_STRUCT(RT_BASIC_BOXED_U64_HEADER),
+               "RtBasicFlags 4-kind discrimination must be O(1) and non-overlapping");
 #define RT_CORE_ARRAY_FLAG_BYTES 0x08U
 #define RT_CORE_ARRAY_FLAG_U64_PACKED 0x10U
 /* Packed [f64]: `data` holds raw doubles, one 8-byte word per element. Always
@@ -729,6 +830,161 @@ bool rt_webgpu_compute_draw(int64_t handle, int32_t op_kind, int32_t x, int32_t 
 }
 #endif
 
+/* Optional-GPU backfill for Engine2D facade links on core-C hosts (e.g.
+ * Windows MSVC where sffi_cuda / sffi_intel / webgpu_sffi / oneapi_sffi /
+ * opengl_sffi are compiled into the Engine2D closure even when DirectX is the
+ * active backend). Uses private names + /alternatename on MSVC and weak
+ * symbols elsewhere so any real provider overrides cleanly regardless of link
+ * order. All 30 bodies are fail-closed constants matching each extern fn
+ * contract (bool -> false, counts/handles -> 0, CUDA/Engine2D status and
+ * transfer + oneAPI malloc_shared -> -3, oneAPI get_device -> -1,
+ * text -> "", text? -> nil). */
+int64_t rt_value_nil(void);
+#if defined(_MSC_VER)
+int64_t core_c_backfill_cuda_shutdown(void) { return -3; }
+int64_t core_c_backfill_engine2d_pack_args_4(int64_t a, int64_t b, int64_t c, int64_t d) {
+    (void)a; (void)b; (void)c; (void)d; return 0;
+}
+int64_t core_c_backfill_engine2d_pack_args_8(int64_t a, int64_t b, int64_t c, int64_t d,
+                                             int64_t e, int64_t f, int64_t g, int64_t h) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0;
+}
+int64_t core_c_backfill_engine2d_upload_pixels(int64_t dst, int64_t pixels, int64_t count) {
+    (void)dst; (void)pixels; (void)count; return -3;
+}
+int64_t core_c_backfill_engine2d_download_pixels(int64_t src, int64_t pixels, int64_t byte_size) {
+    (void)src; (void)pixels; (void)byte_size; return -3;
+}
+int64_t core_c_backfill_engine2d_upload_host_buf(int64_t dst, int64_t host_buf, int64_t byte_size) {
+    (void)dst; (void)host_buf; (void)byte_size; return -3;
+}
+bool core_c_backfill_intel_init(void) { return false; }
+bool core_c_backfill_intel_shutdown(void) { return false; }
+bool core_c_backfill_intel_is_available(void) { return false; }
+int64_t core_c_backfill_intel_driver_count(void) { return 0; }
+int64_t core_c_backfill_intel_device_count(void) { return 0; }
+int64_t core_c_backfill_intel_command_list_create(void) { return 0; }
+int64_t core_c_backfill_intel_kernel_create(int64_t module, int64_t name) {
+    (void)module; (void)name; return 0;
+}
+bool core_c_backfill_intel_launch_kernel(int64_t cmd, int64_t kernel, int64_t gx, int64_t gy, int64_t gz) {
+    (void)cmd; (void)kernel; (void)gx; (void)gy; (void)gz; return false;
+}
+int64_t core_c_backfill_intel_mem_alloc(int64_t size) { (void)size; return 0; }
+bool core_c_backfill_intel_mem_free(int64_t ptr) { (void)ptr; return false; }
+int64_t core_c_backfill_oneapi_device_name(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+int64_t core_c_backfill_oneapi_device_type(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+int64_t core_c_backfill_oneapi_device_memory(int64_t device) { (void)device; return 0; }
+bool core_c_backfill_oneapi_set_device(int64_t device) { (void)device; return false; }
+int64_t core_c_backfill_oneapi_get_device(void) { return -1; }
+int64_t core_c_backfill_oneapi_malloc_shared(int64_t size) { (void)size; return -3; }
+bool core_c_backfill_oneapi_memcpy_d2h(int64_t dst_data, int64_t src, int64_t size) {
+    (void)dst_data; (void)src; (void)size; return false;
+}
+bool core_c_backfill_oneapi_memcpy_h2d(int64_t dst, int64_t src_data, int64_t size) {
+    (void)dst; (void)src_data; (void)size; return false;
+}
+bool core_c_backfill_oneapi_synchronize(void) { return false; }
+int64_t core_c_backfill_oneapi_get_last_error(void) { return rt_string_new(NULL, 0); }
+int64_t core_c_backfill_opengl_get_last_error(void) { return rt_value_nil(); }
+int64_t core_c_backfill_webgpu_adapter_count(void) { return 0; }
+int64_t core_c_backfill_webgpu_adapter_name(int64_t index) { (void)index; return rt_string_new(NULL, 0); }
+bool core_c_backfill_webgpu_adapter_is_cpu(int64_t index) { (void)index; return false; }
+#if defined(_M_IX86)
+#define SPL_CORE_C_ALT(name) __pragma(comment(linker, "/alternatename:_rt_" #name "=_core_c_backfill_" #name))
+#else
+#define SPL_CORE_C_ALT(name) __pragma(comment(linker, "/alternatename:rt_" #name "=core_c_backfill_" #name))
+#endif
+SPL_CORE_C_ALT(cuda_shutdown)
+SPL_CORE_C_ALT(engine2d_pack_args_4)
+SPL_CORE_C_ALT(engine2d_pack_args_8)
+SPL_CORE_C_ALT(engine2d_upload_pixels)
+SPL_CORE_C_ALT(engine2d_download_pixels)
+SPL_CORE_C_ALT(engine2d_upload_host_buf)
+SPL_CORE_C_ALT(intel_init)
+SPL_CORE_C_ALT(intel_shutdown)
+SPL_CORE_C_ALT(intel_is_available)
+SPL_CORE_C_ALT(intel_driver_count)
+SPL_CORE_C_ALT(intel_device_count)
+SPL_CORE_C_ALT(intel_command_list_create)
+SPL_CORE_C_ALT(intel_kernel_create)
+SPL_CORE_C_ALT(intel_launch_kernel)
+SPL_CORE_C_ALT(intel_mem_alloc)
+SPL_CORE_C_ALT(intel_mem_free)
+SPL_CORE_C_ALT(oneapi_device_name)
+SPL_CORE_C_ALT(oneapi_device_type)
+SPL_CORE_C_ALT(oneapi_device_memory)
+SPL_CORE_C_ALT(oneapi_set_device)
+SPL_CORE_C_ALT(oneapi_get_device)
+SPL_CORE_C_ALT(oneapi_malloc_shared)
+SPL_CORE_C_ALT(oneapi_memcpy_d2h)
+SPL_CORE_C_ALT(oneapi_memcpy_h2d)
+SPL_CORE_C_ALT(oneapi_synchronize)
+SPL_CORE_C_ALT(oneapi_get_last_error)
+SPL_CORE_C_ALT(opengl_get_last_error)
+SPL_CORE_C_ALT(webgpu_adapter_count)
+SPL_CORE_C_ALT(webgpu_adapter_name)
+SPL_CORE_C_ALT(webgpu_adapter_is_cpu)
+#undef SPL_CORE_C_ALT
+#else
+#if defined(_WIN32)
+/* PE/COFF weak function definitions fail cross-TU resolution under MinGW/binutils. */
+#define SPL_OPTIONAL_GPU_BACKFILL_WEAK
+#else
+#define SPL_OPTIONAL_GPU_BACKFILL_WEAK SPL_RUST_PEER_WEAK
+#endif
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_cuda_shutdown(void) { return -3; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_pack_args_4(int64_t a, int64_t b, int64_t c, int64_t d) {
+    (void)a; (void)b; (void)c; (void)d; return 0;
+}
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_pack_args_8(int64_t a, int64_t b, int64_t c, int64_t d,
+                                                            int64_t e, int64_t f, int64_t g, int64_t h) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0;
+}
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_upload_pixels(int64_t dst, int64_t pixels, int64_t count) {
+    (void)dst; (void)pixels; (void)count; return -3;
+}
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_download_pixels(int64_t src, int64_t pixels, int64_t byte_size) {
+    (void)src; (void)pixels; (void)byte_size; return -3;
+}
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_upload_host_buf(int64_t dst, int64_t host_buf, int64_t byte_size) {
+    (void)dst; (void)host_buf; (void)byte_size; return -3;
+}
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_init(void) { return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_shutdown(void) { return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_is_available(void) { return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_driver_count(void) { return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_device_count(void) { return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_command_list_create(void) { return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_kernel_create(int64_t module, int64_t name) {
+    (void)module; (void)name; return 0;
+}
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_launch_kernel(int64_t cmd, int64_t kernel, int64_t gx, int64_t gy, int64_t gz) {
+    (void)cmd; (void)kernel; (void)gx; (void)gy; (void)gz; return false;
+}
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_mem_alloc(int64_t size) { (void)size; return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_mem_free(int64_t ptr) { (void)ptr; return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_device_name(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_device_type(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_device_memory(int64_t device) { (void)device; return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_oneapi_set_device(int64_t device) { (void)device; return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_get_device(void) { return -1; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_malloc_shared(int64_t size) { (void)size; return -3; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_oneapi_memcpy_d2h(int64_t dst_data, int64_t src, int64_t size) {
+    (void)dst_data; (void)src; (void)size; return false;
+}
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_oneapi_memcpy_h2d(int64_t dst, int64_t src_data, int64_t size) {
+    (void)dst; (void)src_data; (void)size; return false;
+}
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_oneapi_synchronize(void) { return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_get_last_error(void) { return rt_string_new(NULL, 0); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_opengl_get_last_error(void) { return rt_value_nil(); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_webgpu_adapter_count(void) { return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_webgpu_adapter_name(int64_t index) { (void)index; return rt_string_new(NULL, 0); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_webgpu_adapter_is_cpu(int64_t index) { (void)index; return false; }
+#undef SPL_OPTIONAL_GPU_BACKFILL_WEAK
+#endif
+
 /* Real POSIX fd helpers (mirror interpreter_extern/qmp_socket.rs semantics). */
 int64_t rt_fd_write(int64_t fd, const char* data, int64_t len) {
 #if defined(_WIN32)
@@ -751,8 +1007,7 @@ const char* rt_fd_read_until(int64_t fd, uint8_t stop_byte, int64_t max) {
     return "";
 #else
     if (fd < 0 || max <= 0) return "";
-    char* buf = (char*)rt_observed_malloc_v1((size_t)max + 1);
-    if (!buf) return "";
+    char* buf = (char*)rt_oom_malloc("read", (size_t)max + 1);
     int64_t count = 0;
     while (count < max) {
         char ch = 0;
@@ -846,8 +1101,7 @@ static char* rt_text_cstr_dup(int64_t value) {
     const char* data;
     size_t len;
     if (!rt_text_view_abi(value, &data, &len) || len == SIZE_MAX) return NULL;
-    char* out = (char*)rt_observed_malloc_v1(len + 1);
-    if (!out) return NULL;
+    char* out = (char*)rt_oom_malloc("text", len + 1);
     if (len) memcpy(out, data, len);
     out[len] = '\0';
     return out;
@@ -996,6 +1250,110 @@ int64_t rt_current_task_id(void) {
 }
 #endif
 
+/* The JIT sandbox exists only in the seed interpreter (interpreter_extern/
+   jit_sandbox_native.rs, jit_jir.rs). A core-C link has none, so no handle can
+   exist here and each entry refuses; none reports success. The only caller,
+   std.jit.sandboxed_jit, turns a create result <= 0 into a refused module and
+   scripts stay in the interpreter. A strong definition from a linked provider
+   overrides these where SPL_HOSTED_UNAVAILABLE_WEAK is weak (clang). It cannot
+   override the Rust runtime's twins (compiler_rust/runtime/src/
+   jit_sandbox_twins.rs): those are strong, so a provider linked beside them is
+   a duplicate symbol. */
+static int64_t spl_jit_sandbox_unavailable(void) {
+    static const char message[] = "sandbox: no JIT provider in this runtime";
+    return rt_string_new((const uint8_t*)message, sizeof(message) - 1);
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_create(int64_t imports) {
+    (void)imports;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_set_budget(int64_t handle, int64_t steps, int64_t task_micros, int64_t memory_bytes) {
+    (void)handle; (void)steps; (void)task_micros; (void)memory_bytes;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_compile(int64_t handle, int64_t source, int64_t trust) {
+    (void)handle; (void)source; (void)trust;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_jit_sandbox_has_function(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return false;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_arg_i64(int64_t handle, int64_t value) {
+    (void)handle; (void)value;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_invoke(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_result_i64(int64_t handle) {
+    (void)handle;
+    return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_error(int64_t handle) {
+    (void)handle;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_steps_used(int64_t handle) {
+    (void)handle;
+    return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_cleanup(int64_t handle) {
+    (void)handle;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_compile_ir(int64_t handle, int64_t module_id, int64_t ir_bytes, int64_t limits_blob) {
+    (void)handle; (void)module_id; (void)ir_bytes; (void)limits_blob;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_ir_function_count(int64_t handle, int64_t module_id) {
+    (void)handle; (void)module_id;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_call_desc(int64_t handle, int64_t module_id, int64_t function_index, int64_t desc, int64_t args) {
+    (void)handle; (void)module_id; (void)function_index; (void)desc; (void)args;
+    return (int64_t)(uintptr_t)rt_array_new(0);
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_entry_count(int64_t handle, int64_t module_id, int64_t function_index) {
+    (void)handle; (void)module_id; (void)function_index;
+    return -1;
+}
+/* Non-sandboxed JIT entries (tiered_jit.spl, jit_*_mixed.spl,
+   tiered_jit_manager.spl): refuse cleanly when no JIT provider is linked,
+   keeping W^X and baremetal/core-C builds linkable with non-JIT fallback. */
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_create(void) {
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_create_for_target(int64_t arch) {
+    (void)arch;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_backend_name(int64_t handle) {
+    (void)handle;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_compile_source(int64_t handle, int64_t source) {
+    (void)handle; (void)source;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_call_i64(int64_t handle, int64_t name, int64_t arg) {
+    (void)handle; (void)name; (void)arg;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_call_void(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_jit_has_function(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return false;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_cleanup(int64_t handle) {
+    (void)handle;
+    return -1;
+}
+
 #undef SPL_HOSTED_UNAVAILABLE_WEAK
 
 /* Core-C fallbacks. Full hosted builds provide stronger implementations. */
@@ -1069,8 +1427,7 @@ typedef struct RtCoreAtomicInt {
 } RtCoreAtomicInt;
 
 SPL_CORE_C_WEAK int64_t rt_atomic_int_new(int64_t initial) {
-    RtCoreAtomicInt* value = (RtCoreAtomicInt*)rt_observed_malloc_v1(sizeof(RtCoreAtomicInt));
-    if (!value) return 0;
+    RtCoreAtomicInt* value = (RtCoreAtomicInt*)rt_oom_malloc("atomic int new", sizeof(RtCoreAtomicInt));
     atomic_init(&value->value, initial);
     return (int64_t)(intptr_t)value;
 }
@@ -1128,8 +1485,7 @@ typedef struct RtCoreAtomicBool {
 } RtCoreAtomicBool;
 
 SPL_CORE_C_WEAK int64_t rt_atomic_bool_new(bool initial) {
-    RtCoreAtomicBool* value = (RtCoreAtomicBool*)rt_observed_malloc_v1(sizeof(RtCoreAtomicBool));
-    if (!value) return 0;
+    RtCoreAtomicBool* value = (RtCoreAtomicBool*)rt_oom_malloc("atomic bool new", sizeof(RtCoreAtomicBool));
     atomic_init(&value->value, initial);
     return (int64_t)(intptr_t)value;
 }
@@ -1665,10 +2021,20 @@ typedef struct RtCoreUInt {
     uint64_t value;
 } RtCoreUInt;
 
+/* [S6] 24-byte boxed unit/newtype wrapper for dynamic Any boundaries. */
+typedef struct RtCoreUnit {
+    uint32_t kind;               /* RT_VALUE_HEAP_UNIT (0x554E5431U, "UNT1") */
+    uint32_t transient_scope_id;
+    uint64_t unit_type_id;
+    int64_t  inner_tagged_val;
+} RtCoreUnit;
+
 static RtCoreDict* rt_core_as_dict(int64_t value);
 static int64_t rt_core_dict_lookup(RtCoreDict* d, int64_t key);
 static int rt_core_dict_put(RtCoreDict* d, int64_t key, int64_t value);
-static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t seq);
+static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t seq,
+                             int64_t* replaced_out, int64_t* replaced_key_out,
+                             int* did_replace);
 static int64_t* core_dict_ordered_slots(RtCoreDict* d, int64_t* count);
 static int rt_core_dict_has(RtCoreDict* d, int64_t key);
 static int rt_core_dict_del(RtCoreDict* d, int64_t key, int64_t* removed);
@@ -1719,9 +2085,24 @@ static inline void core_aux_array_data_free(RtCoreArray* a) {
     a->data = NULL;
 }
 
-/* Release a dict's entry table and its accounting. */
+static void core_dict_release_num_boxes(RtCoreDict* d, int lifecycle_locked);
+
+/* Release a dict's entry table and its accounting (caller does NOT hold
+ * rt_core_heap_lifecycle_lock). */
 static inline void core_aux_dict_entries_free(RtCoreDict* d) {
     if (!d) return;
+    core_dict_release_num_boxes(d, 0);
+    core_aux_note_dict(-core_aux_dict_entries_bytes(d));
+    free(d->entries);
+    d->entries = NULL;
+}
+
+/* Release a dict's entry table and its accounting (caller ALREADY holds
+ * rt_core_heap_lifecycle_lock — prevents lock recursion / deadlock during
+ * scope-end reclaim and RC dict teardown). */
+static inline void core_aux_dict_entries_free_locked(RtCoreDict* d) {
+    if (!d) return;
+    core_dict_release_num_boxes(d, 1);
     core_aux_note_dict(-core_aux_dict_entries_bytes(d));
     free(d->entries);
     d->entries = NULL;
@@ -1796,7 +2177,13 @@ SPL_BSS_SECTION("spl_core_heap") static atomic_flag rt_core_heap_lifecycle_lock 
 
 static void rt_core_heap_lifecycle_acquire(void) {
     while (atomic_flag_test_and_set_explicit(
-        &rt_core_heap_lifecycle_lock, memory_order_acquire)) {}
+        &rt_core_heap_lifecycle_lock, memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
 }
 
 static void rt_core_heap_lifecycle_release(void) {
@@ -1806,7 +2193,8 @@ static void rt_core_heap_lifecycle_release(void) {
 static uint32_t rt_core_registered_object_kind(void* ptr) {
     uint32_t wide_kind = *(uint32_t*)ptr;
     if (wide_kind == RT_VALUE_HEAP_STRING || wide_kind == RT_VALUE_HEAP_FLOAT ||
-        wide_kind == RT_VALUE_HEAP_INT || wide_kind == RT_VALUE_HEAP_UINT) {
+        wide_kind == RT_VALUE_HEAP_INT || wide_kind == RT_VALUE_HEAP_UINT ||
+        wide_kind == RT_VALUE_HEAP_UNIT) {
         return wide_kind;
     }
     return *(uint8_t*)ptr;
@@ -1880,12 +2268,11 @@ static int core_session_reserve(size_t extra) {
     }
     size_t next_cap = rt_core_session_heap_object_cap ? rt_core_session_heap_object_cap : 64;
     while (next_cap < need) {
-        if (next_cap > SIZE_MAX / 2 / sizeof(void*)) return 0;
+        if (next_cap > SIZE_MAX / 2 / sizeof(void*)) rt_oom_panic_size("session object list", (int64_t)next_cap, sizeof(void*));
         next_cap *= 2;
     }
-    void** next = (void**)rt_observed_realloc_v1(
+    void** next = (void**)rt_oom_realloc("session object list",
         rt_core_session_heap_objects, next_cap * sizeof(void*));
-    if (!next) return 0;
     rt_core_session_heap_objects = next;
     rt_core_session_heap_object_cap = next_cap;
     return 1;
@@ -1940,19 +2327,14 @@ static int core_transient_scope_reserve(size_t extra) {
         : rt_core_transient_heap_scope_object_cap;
     while (next_cap < need) {
         if (next_cap > SIZE_MAX / 2 || next_cap * 2 > SIZE_MAX / sizeof(void*)) {
-            return 0;
+            rt_oom_panic_size("transient object list", (int64_t)next_cap, sizeof(void*));
         }
         next_cap *= 2;
     }
-    uint32_t* next_scopes = (uint32_t*)rt_observed_realloc_v1(
+    uint32_t* next_scopes = (uint32_t*)rt_oom_realloc("transient object list",
         rt_core_transient_heap_scope_object_scopes, next_cap * sizeof(uint32_t));
-    if (!next_scopes) return 0;
-    void** next = (void**)rt_observed_realloc_v1(
+    void** next = (void**)rt_oom_realloc("transient object list",
         rt_core_transient_heap_scope_objects, next_cap * sizeof(void*));
-    if (!next) {
-        rt_core_transient_heap_scope_object_scopes = next_scopes;
-        return 0;
-    }
     rt_core_transient_heap_scope_object_scopes = next_scopes;
     rt_core_transient_heap_scope_objects = next;
     rt_core_transient_heap_scope_object_cap = next_cap;
@@ -2097,7 +2479,7 @@ static int rt_core_register_mutex(RtCoreMutex* mutex) {
         RtCoreMutex** next = (RtCoreMutex**)rt_observed_realloc_v1(rt_core_mutex_registry, next_cap * sizeof(RtCoreMutex*));
         if (!next) {
             atomic_flag_clear_explicit(&rt_core_mutex_registry_lock, memory_order_release);
-            return 0;
+            rt_oom_panic("mutex", next_cap * sizeof(RtCoreMutex*));
         }
         rt_core_mutex_registry = next;
         rt_core_mutex_registry_cap = next_cap;
@@ -2134,7 +2516,7 @@ static int rt_core_register_rwlock(RtCoreRwLock* rw) {
         RtCoreRwLock** next = (RtCoreRwLock**)rt_observed_realloc_v1(rt_core_rwlock_registry, next_cap * sizeof(RtCoreRwLock*));
         if (!next) {
             atomic_flag_clear_explicit(&rt_core_rwlock_registry_lock, memory_order_release);
-            return 0;
+            rt_oom_panic("rwlock", next_cap * sizeof(RtCoreRwLock*));
         }
         rt_core_rwlock_registry = next;
         rt_core_rwlock_registry_cap = next_cap;
@@ -2503,7 +2885,7 @@ static _Thread_local struct {
  *   through rt_core_immortal_registry_erase; a resize or fork freeze keeps
  *   every live pointer, so neither needs to clear the cache. */
 #define RT_CORE_IMMORTAL_ST_RECENT 4 /* core_immortal_st_recent_has is unrolled for 4 */
-SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT];
+SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT] = {0};
 #define core_immortal_st_recent rt_seed_closure_st_recent_v1
 #if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
 /* Selfcheck only: table probes that the recent-member cache did not answer. */
@@ -2568,10 +2950,29 @@ static inline void core_immortal_st_recent_forget(uintptr_t p) {
 }
 /* Set once any shard publishes a table or is frozen: cheap "registry empty" reject. */
 SPL_BSS_SECTION("spl_core_heap") static atomic_int rt_core_immortal_nonempty = 0;
+/* Lowest non-zero address ever registered in the immortal registry (0 = none).
+ * Replaces hardcoded 0x10000 floors for untagged text data pointers so low
+ * freestanding/32-bit heaps still recognize registered strings while hosted
+ * builds reject small integers above 64 KiB in one comparison. */
+SPL_BSS_SECTION("spl_core_heap") static _Atomic uintptr_t rt_core_immortal_min_addr = 0;
+
+static inline void rt_core_note_immortal_min_addr(uintptr_t p) {
+    if (!p) return;
+    uintptr_t cur = atomic_load_explicit(&rt_core_immortal_min_addr, memory_order_relaxed);
+    while (cur == 0 || p < cur) {
+        if (atomic_compare_exchange_weak_explicit(
+                &rt_core_immortal_min_addr, &cur, p,
+                memory_order_release, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
 /* Shard 0's writer lock. Kept under the old name for the try-lock gate of the
  * dict scope-read view and for the fork selfchecks that hold it. */
 #define rt_core_immortal_registry_lock (rt_core_immortal_shards[0].lock)
 
+/* Scatters every object, unlike rt_pointer_hash: core_dict_scope_read_heap_v1
+ * gives up after RT_DICT_SCOPE_READ_PROBE_LIMIT_V1 probes, so runs must be short. */
 static inline uint64_t rt_core_immortal_hash64(uintptr_t p) {
     uint64_t x = (uint64_t)p;
     x ^= x >> 33;
@@ -2654,7 +3055,7 @@ static size_t core_immortal_max_cap(void) {
 
 static int rt_core_transient_raw_insert_raw(uintptr_t ptr, size_t bytes) {
     size_t mask = rt_core_transient_raw_alloc_cap - 1;
-    size_t i = rt_core_immortal_hash_ptr(ptr) & mask;
+    size_t i = rt_pointer_hash(ptr) & mask;
     size_t first_tomb = SIZE_MAX;
     for (;;) {
         uintptr_t entry = rt_core_transient_raw_allocs[i].ptr;
@@ -2729,7 +3130,7 @@ static int rt_core_transient_raw_register(void* ptr, size_t bytes) {
 static RtCoreTransientRawAlloc* rt_core_transient_raw_lookup(uintptr_t ptr) {
     if (!ptr || rt_core_transient_raw_alloc_cap == 0) return NULL;
     size_t mask = rt_core_transient_raw_alloc_cap - 1;
-    size_t i = rt_core_immortal_hash_ptr(ptr) & mask;
+    size_t i = rt_pointer_hash(ptr) & mask;
     for (;;) {
         uintptr_t entry = rt_core_transient_raw_allocs[i].ptr;
         if (entry == 0) return NULL;
@@ -2834,7 +3235,7 @@ static size_t rt_core_reclaim_transient_raw(void) {
 }
 
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
-#define PERSISTENT_RAW_REGISTRY_HASH(ptr) rt_core_immortal_hash_ptr(ptr)
+#define PERSISTENT_RAW_REGISTRY_HASH(ptr) rt_pointer_hash(ptr)
 #include "persistent_raw_registry_impl.h"
 #endif
 
@@ -3356,6 +3757,7 @@ static int rt_core_immortal_registry_resize(RtCoreImmortalShard* s, size_t new_c
     if (new_cap > SIZE_MAX / sizeof(uintptr_t) - 1) return 0;
     /* block = {cap, slots[cap]}: lock-free readers get cap from slots[-1] */
     uintptr_t* block = (uintptr_t*)rt_observed_calloc_v1(new_cap + 1, sizeof(uintptr_t));
+    rt_huge_pages(block, (new_cap + 1) * sizeof(uintptr_t));
     if (!block) return 0;
     block[0] = (uintptr_t)new_cap;
     uintptr_t* fresh = block + 1;
@@ -3378,6 +3780,7 @@ static int rt_core_immortal_registry_resize(RtCoreImmortalShard* s, size_t new_c
 
 static int rt_core_register_immortal_ptr(void* ptr) {
     if (!ptr) return 0;
+    rt_core_note_immortal_min_addr((uintptr_t)ptr);
     RtCoreImmortalShard* s = core_immortal_shard((uintptr_t)ptr);
     core_immortal_shard_acquire(s);
     uintptr_t* frozen = atomic_load_explicit(&s->frozen, memory_order_relaxed);
@@ -3402,7 +3805,7 @@ static int rt_core_register_immortal_ptr(void* ptr) {
         }
         if (!rt_core_immortal_registry_resize(s, new_cap)) {
             core_immortal_shard_release(s);
-            return 0;
+            rt_oom_panic_size("object registry", (int64_t)new_cap, sizeof(uintptr_t));
         }
     }
     int inserted = rt_core_immortal_registry_insert_raw(s, (uintptr_t)ptr);
@@ -3533,6 +3936,61 @@ static int rt_core_unregister_immortal_ptr(void* ptr) {
     return erased;
 }
 
+static int core_rc_explicit_free_admits(void* ptr);
+static int core_rc_is_rooted(void* ptr);
+static int core_num_rc_is_rooted(void* ptr);
+static int64_t core_num_rc_release_locked(int64_t value);
+int64_t rt_num_box_rc_share_fresh(int64_t value);
+int64_t rt_num_box_rc_retain(int64_t value);
+int64_t rt_num_box_rc_release(int64_t value);
+static void core_array_retain_num_boxes(const int64_t* slots, int64_t count);
+static int core_enum_has_shared_holder(const void* ptr);
+
+static int spl_closure_has_pin_holder(const void* ptr) {
+    rt_core_heap_lifecycle_acquire();
+    int pinned = spl_closure_pin_find_locked(ptr) != NULL;
+    rt_core_heap_lifecycle_release();
+    return pinned;
+}
+
+static int rt_core_unregister_unpinned_closure_ptr(void* ptr) {
+    rt_core_heap_lifecycle_acquire();
+    int erased = 0;
+    if (!spl_closure_pin_find_locked(ptr)) {
+        erased = rt_core_immortal_registry_erase((uintptr_t)ptr);
+        if (erased) {
+            atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+            core_transient_share_forget((uintptr_t)ptr);
+        }
+    }
+    rt_core_heap_lifecycle_release();
+    return erased;
+}
+
+/* rt_free and rt_realloc (`moves`) on the header of a registered object: its
+ * registry entry and count row go with it. Else the scope end would free the
+ * object a second time, and what gets the address next would inherit both.
+ * Returns 1 when the caller may free or move `ptr`. Returns 0, and `ptr` must
+ * stay allocated (a leak, never a double free), for a process-wide cached
+ * text, a unit-singleton or interned enum, a pinned closure, an object with
+ * other counts (a free drops one, a move needs it uncounted), and when the
+ * entry was not removed (erase refused, or another thread removed it). Of an
+ * array or dict only the header is freed; its buffer leaks, rt_array_free /
+ * rt_dict_free free both. A raw block pays one lookup, without a lock unless
+ * a forked child still reads its frozen parent table. */
+int spl_object_entry_forget_v1(void* ptr, int moves) {
+    if (!core_immortal_table_has_ptr(ptr)) return 1;
+    uint32_t kind = rt_core_registered_object_kind(ptr);
+    if (kind == RT_VALUE_HEAP_STRING &&
+            (((RtCoreString*)ptr)->reserved & RT_CORE_STRING_FLAG_SHARED)) return 0;
+    if (kind == RT_VALUE_HEAP_ENUM && core_enum_has_shared_holder(ptr)) return 0;
+    if (kind == RT_VALUE_HEAP_CLOSURE && spl_closure_has_pin_holder(ptr)) return 0;
+    if (core_num_rc_is_rooted(ptr)) return 0;
+    if (moves ? core_rc_is_rooted(ptr) : !core_rc_explicit_free_admits(ptr)) return 0;
+    if (kind == RT_VALUE_HEAP_CLOSURE) return rt_core_unregister_unpinned_closure_ptr(ptr);
+    return rt_core_unregister_immortal_ptr(ptr);
+}
+
 /* Free one tracked object if it is still registered and still owned by
  * `scope_id` (strings: transient, unshared, and session-flagged exactly when
  * `session`). Caller holds the heap lifecycle lock. Shared by module-scope end
@@ -3568,6 +4026,9 @@ static int core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int 
         case RT_VALUE_HEAP_UINT:  /* identical leaf layout */
             object_scope = &((RtCoreFloat*)ptr)->transient_scope_id;
             break;
+        case RT_VALUE_HEAP_UNIT:
+            object_scope = &((RtCoreUnit*)ptr)->transient_scope_id;
+            break;
         default:
             break;
     }
@@ -3588,7 +4049,7 @@ static int core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int 
             core_aux_array_data_free((RtCoreArray*)ptr);
             break;
         case RT_VALUE_HEAP_DICT:
-            core_aux_dict_entries_free((RtCoreDict*)ptr);
+            core_aux_dict_entries_free_locked((RtCoreDict*)ptr);
             break;
         default:
             break;
@@ -3683,6 +4144,13 @@ static inline RtCoreUInt* rt_core_as_heap_uint(int64_t value) {
     return u;
 }
 
+static inline RtCoreUnit* rt_core_as_heap_unit(int64_t value) {
+    RtCoreUnit* u = (RtCoreUnit*)rt_core_untag_registered_immortal(value);
+    if (!u) return NULL;
+    if (u->kind != RT_VALUE_HEAP_UNIT) return NULL;
+    return u;
+}
+
 /* True when `v` survives the 61-bit tagged-immediate payload intact, i.e.
  * (v << 3) >> 3 == v. */
 static inline int rt_core_int_fits_tagged(int64_t v) {
@@ -3733,6 +4201,15 @@ static inline double rt_core_as_float(int64_t value) {
     /* Heap-boxed float: return the full stored double (lossless). */
     RtCoreFloat* f = rt_core_as_heap_float(value);
     if (f) return f->value;
+    if (rt_core_is_heap(value)) {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* u = rt_core_as_heap_unit(value);
+            if (!u || (u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) break;
+            value = u->inner_tagged_val;
+            RtCoreFloat* uf = rt_core_as_heap_float(value);
+            if (uf) return uf->value;
+        }
+    }
     /* Legacy inline TAG_FLOAT (low 3 mantissa bits already lost at box time). */
     uint64_t bits = ((uint64_t)value) & ~RT_VALUE_TAG_MASK;
     double result;
@@ -4074,7 +4551,8 @@ enum {
     RT_CORE_TRANSIENT_ENUM,
     RT_CORE_TRANSIENT_FLOAT,
     RT_CORE_TRANSIENT_CLOSURE,
-    RT_CORE_TRANSIENT_RAW
+    RT_CORE_TRANSIENT_RAW,
+    RT_CORE_TRANSIENT_UNIT
 };
 
 typedef struct RtCoreTransientNode {
@@ -4176,12 +4654,25 @@ static int rt_core_transient_plan_push(
  * registry membership is verified before the candidate header is read, so an
  * arbitrary aligned word is never dereferenced. Simple twin:
  * core_memory.spl transient_classify. */
-static int rt_core_transient_text_data_pointer(int64_t value, RtCoreTransientNode* node) {
+/* Candidate header pointer for an untagged RtCoreString.data word.
+ * Cheap rejects come first: misaligned words, values below offsetof(data),
+ * empty registry, or candidates below the lowest address ever registered.
+ * Callers MUST still verify registry membership before dereferencing. */
+static inline RtCoreString* rt_core_text_data_candidate(int64_t value) {
     const uint64_t data_off = offsetof(RtCoreString, data);
     uint64_t w = (uint64_t)value;
-    if ((w & (sizeof(uint64_t) - 1)) != 0 || w <= 0x10000 + data_off) return -1;
+    if ((w & (sizeof(uint64_t) - 1)) != 0 || w < data_off) return NULL;
+    uintptr_t min_addr = atomic_load_explicit(&rt_core_immortal_min_addr, memory_order_acquire);
+    if (min_addr == 0) return NULL;
+    uint64_t cand = w - data_off;
+    if (cand < (uint64_t)min_addr || cand > (uint64_t)UINTPTR_MAX) return NULL;
+    return (RtCoreString*)(uintptr_t)cand;
+}
+
+static int rt_core_transient_text_data_pointer(int64_t value, RtCoreTransientNode* node) {
+    RtCoreString* text = rt_core_text_data_candidate(value);
+    if (!text) return -1;
     if (!atomic_load_explicit(&rt_core_immortal_nonempty, memory_order_acquire)) return -1;
-    RtCoreString* text = (RtCoreString*)(uintptr_t)(w - data_off);
     if (!rt_core_is_registered_immortal_ptr(text) ||
             rt_core_registered_object_kind(text) != RT_VALUE_HEAP_STRING) {
         return -1;
@@ -4251,6 +4742,9 @@ static int rt_core_transient_classify(int64_t value, RtCoreTransientNode* node) 
             case RT_VALUE_HEAP_INT:   /* identical leaf layout */
             case RT_VALUE_HEAP_UINT:  /* identical leaf layout */
                 *node = (RtCoreTransientNode){ptr, RT_CORE_TRANSIENT_FLOAT, 0};
+                return 1;
+            case RT_VALUE_HEAP_UNIT:
+                *node = (RtCoreTransientNode){ptr, RT_CORE_TRANSIENT_UNIT, 0};
                 return 1;
             case RT_VALUE_HEAP_CLOSURE:
                 *node = (RtCoreTransientNode){ptr, RT_CORE_TRANSIENT_CLOSURE, 0};
@@ -4562,6 +5056,8 @@ int8_t rt_transient_heap_promote(int64_t value) {
             }
         } else if (node.kind == RT_CORE_TRANSIENT_ENUM) {
             ok = core_transient_add_child(&plan, ((RtCoreEnum*)node.ptr)->payload) == 1;
+        } else if (node.kind == RT_CORE_TRANSIENT_UNIT) {
+            ok = core_transient_add_child(&plan, ((RtCoreUnit*)node.ptr)->inner_tagged_val) == 1;
         } else if (node.kind == RT_CORE_TRANSIENT_CLOSURE) {
             RtCoreClosure* closure = (RtCoreClosure*)node.ptr;
             for (int64_t j = 0; j < closure->capture_count && ok; j++) {
@@ -4604,6 +5100,7 @@ int8_t rt_transient_heap_promote(int64_t value) {
                 case RT_CORE_TRANSIENT_ARRAY: object_scope = &((RtCoreArray*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_DICT: object_scope = &((RtCoreDict*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_ENUM: object_scope = &((RtCoreEnum*)node.ptr)->transient_scope_id; break;
+                case RT_CORE_TRANSIENT_UNIT: object_scope = &((RtCoreUnit*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_FLOAT: object_scope = &((RtCoreFloat*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_CLOSURE: object_scope = &((RtCoreClosure*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_RAW: {
@@ -4731,6 +5228,7 @@ static int core_adopt_module_owned(const RtCoreTransientNode* node, uint32_t mod
         case RT_CORE_TRANSIENT_ARRAY: return ((RtCoreArray*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_DICT: return ((RtCoreDict*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_ENUM: return ((RtCoreEnum*)node->ptr)->transient_scope_id == module_id;
+        case RT_CORE_TRANSIENT_UNIT: return ((RtCoreUnit*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_FLOAT: return ((RtCoreFloat*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_CLOSURE: return ((RtCoreClosure*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_RAW: {
@@ -4800,6 +5298,8 @@ int8_t rt_transient_heap_adopt(int64_t value) {
             }
         } else if (node.kind == RT_CORE_TRANSIENT_ENUM) {
             ok = core_adopt_add(&plan, ((RtCoreEnum*)node.ptr)->payload, module_id) == 1;
+        } else if (node.kind == RT_CORE_TRANSIENT_UNIT) {
+            ok = core_adopt_add(&plan, ((RtCoreUnit*)node.ptr)->inner_tagged_val, module_id) == 1;
         } else if (node.kind == RT_CORE_TRANSIENT_CLOSURE) {
             RtCoreClosure* closure = (RtCoreClosure*)node.ptr;
             for (int64_t j = 0; j < closure->capture_count && ok; j++) {
@@ -4830,6 +5330,7 @@ int8_t rt_transient_heap_adopt(int64_t value) {
             case RT_CORE_TRANSIENT_ARRAY: object_scope = &((RtCoreArray*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_DICT: object_scope = &((RtCoreDict*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_ENUM: object_scope = &((RtCoreEnum*)node.ptr)->transient_scope_id; break;
+            case RT_CORE_TRANSIENT_UNIT: object_scope = &((RtCoreUnit*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_FLOAT: object_scope = &((RtCoreFloat*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_CLOSURE: object_scope = &((RtCoreClosure*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_RAW: {
@@ -4980,16 +5481,9 @@ char* rt_stdin_read_line(void) {
         }
         got_any = 1;
         if (length == capacity) {
-            if (capacity > (size_t)INT64_MAX / 2) {
-                failed = 1;
-                break;
-            }
+            if (capacity > (size_t)INT64_MAX / 2) rt_oom_panic("line read", capacity);
             size_t next_capacity = capacity ? capacity * 2 : 256;
-            uint8_t *next = (uint8_t *)rt_observed_realloc_v1(bytes, next_capacity);
-            if (!next) {
-                failed = 1;
-                break;
-            }
+            uint8_t *next = (uint8_t *)rt_oom_realloc("stdin read line", bytes, next_capacity);
             bytes = next;
             capacity = next_capacity;
         }
@@ -5043,16 +5537,9 @@ int64_t rt_read_stdin_line(void) {
             break;
         }
         if (length == capacity) {
-            if (capacity > (size_t)INT64_MAX / 2) {
-                failed = 1;
-                break;
-            }
+            if (capacity > (size_t)INT64_MAX / 2) rt_oom_panic("line read", capacity);
             size_t next_capacity = capacity ? capacity * 2 : 256;
-            uint8_t *next = (uint8_t *)rt_observed_realloc_v1(bytes, next_capacity);
-            if (!next) {
-                failed = 1;
-                break;
-            }
+            uint8_t *next = (uint8_t *)rt_oom_realloc("read stdin line", bytes, next_capacity);
             bytes = next;
             capacity = next_capacity;
         }
@@ -5079,8 +5566,7 @@ int64_t rt_stdin_read_line_text(void) {
         if (stdin_raw_byte(&ch) <= 0) break;
         if (length == capacity) {
             size_t next_capacity = capacity ? capacity * 2 : 256;
-            uint8_t *next = (uint8_t *)rt_observed_realloc_v1(bytes, next_capacity);
-            if (!next) break;
+            uint8_t *next = (uint8_t *)rt_oom_realloc("stdin read line text", bytes, next_capacity);
             bytes = next;
             capacity = next_capacity;
         }
@@ -5096,10 +5582,7 @@ int64_t rt_stdin_read_chars_text(int64_t count) {
     if (count <= 0) {
         return rt_string_new(NULL, 0);
     }
-    char* buf = (char*)rt_observed_malloc_v1((size_t)count);
-    if (!buf) {
-        return rt_string_new(NULL, 0);
-    }
+    char* buf = (char*)rt_oom_malloc("stdin read chars text", (size_t)count);
     size_t n = 0;
     while (n < (size_t)count) {
         uint8_t ch = 0;
@@ -5177,10 +5660,28 @@ void (__cdecl *rt_win_set_binary_stdio_ptr)(void) = rt_win_set_binary_stdio_ctor
 /* Shared read opens use the Windows long-path helper on Windows and stdio on
  * other platforms. Keep this selector outside the Windows-only setup block. */
 #if defined(_WIN32)
-#define RT_FOPEN_READ_SHARED(p) rt_win_fopen_read_shared(p)
+#define RT_FOPEN_READ_SHARED(p) rt_fopen_checked(rt_win_fopen_read_shared(p))
 #else
-#define RT_FOPEN_READ_SHARED(p) fopen((p), "rb")
+#define RT_FOPEN_READ_SHARED(p) rt_fopen_checked(fopen((p), "rb"))
 #endif
+
+/* The readers answer nil for a file that cannot be opened; no memory for the
+ * stream is not that. How much was asked for is not known (FILE may be opaque):
+ * the message names the buffer. */
+static FILE* rt_fopen_checked(FILE* f) {
+    if (!f && errno == ENOMEM) rt_oom_panic("file open", BUFSIZ);
+#if !defined(_WIN32) && !defined(__simpleos__)
+    /* Linux opens a directory for reading and reports INT64_MAX as its end, so
+     * the readers that size from the end asked for that much memory. */
+    struct stat st;
+    if (f && fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
+        fclose(f);
+        errno = EISDIR;
+        return NULL;
+    }
+#endif
+    return f;
+}
 
 int64_t rt_stdout_write_text(const char* s) {
     if (!s) return 0;
@@ -5281,11 +5782,7 @@ int64_t rt_value_int_wide(int64_t value) {
     if (rt_core_int_fits_tagged(value)) {
         return (int64_t)(((uint64_t)value << 3) | RT_VALUE_TAG_INT);
     }
-    RtCoreWideInt* n = (RtCoreWideInt*)rt_observed_malloc_v1(sizeof(RtCoreWideInt));
-    if (!n) {
-        /* OOM: the truncating form is still wrong, but crashing here is worse. */
-        return (int64_t)(((uint64_t)value << 3) | RT_VALUE_TAG_INT);
-    }
+    RtCoreWideInt* n = (RtCoreWideInt*)rt_oom_malloc("integer", sizeof(RtCoreWideInt));
     n->kind = RT_VALUE_HEAP_INT;
     n->transient_scope_id = 0;
     n->value = value;
@@ -5299,8 +5796,17 @@ int64_t rt_value_int_wide(int64_t value) {
 /* Mirror unbox for rt_value_int_wide: heap-boxed wide int, else the plain
  * arithmetic `>> 3` the tagged immediate has always used. */
 int64_t rt_value_as_int_wide(int64_t value) {
+    if ((((uint64_t)value) & 0x7ULL) != RT_VALUE_TAG_HEAP) return value >> 3;
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u || (u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) break;
+        value = u->inner_tagged_val;
+        if ((((uint64_t)value) & 0x7ULL) != RT_VALUE_TAG_HEAP) return value >> 3;
+    }
     RtCoreWideInt* n = rt_core_as_heap_int(value);
     if (n) return n->value;
+    RtCoreUInt* u = rt_core_as_heap_uint(value);
+    if (u) return (int64_t)u->value;
     /* bug native_empty_dict_text_value_sigsegv_2026-07-20: codegen emits this
      * unbox on EVERY container read whose static element type is the erased i64
      * default -- including a `var d = {}` dict that actually holds text. A
@@ -5316,8 +5822,7 @@ int64_t rt_value_as_int_wide(int64_t value) {
      * whose `>> 3` behaviour other lowering deliberately relies on -- see
      * dict_get_preserve_flat_nil) keep the exact previous arithmetic, so no
      * correct existing consumer changes behaviour. */
-    if ((((uint64_t)value) & 0x7ULL) == RT_VALUE_TAG_HEAP) return value;
-    return value >> 3;
+    return value;
 }
 
 /* Box a raw u64 bit pattern losslessly (ABI contract §1.1, unsigned arm).
@@ -5335,8 +5840,7 @@ int64_t rt_value_as_int_wide(int64_t value) {
  * degrade-don't-crash choice rt_value_int_wide and rt_value_float already make,
  * and it is only reachable on OOM. */
 int64_t rt_value_u64(int64_t bits) {
-    RtCoreUInt* u = (RtCoreUInt*)rt_observed_malloc_v1(sizeof(RtCoreUInt));
-    if (!u) return (int64_t)(((uint64_t)bits << 3) | RT_VALUE_TAG_INT);
+    RtCoreUInt* u = (RtCoreUInt*)rt_oom_malloc("integer", sizeof(RtCoreUInt));
     u->kind = RT_VALUE_HEAP_UINT;
     u->transient_scope_id = 0;
     u->value = (uint64_t)bits;
@@ -5357,6 +5861,13 @@ int64_t rt_value_u64(int64_t bits) {
  * hold one. Without this arm such a box would be `>> 3`-mangled into a pointer
  * fragment. It cannot misfire: rt_core_as_heap_int is registry-guarded. */
 int64_t rt_value_as_u64(int64_t value) {
+    if ((((uint64_t)value) & 0x7ULL) != RT_VALUE_TAG_HEAP) return value >> 3;
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* wu = rt_core_as_heap_unit(value);
+        if (!wu || (wu->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) break;
+        value = wu->inner_tagged_val;
+        if ((((uint64_t)value) & 0x7ULL) != RT_VALUE_TAG_HEAP) return value >> 3;
+    }
     RtCoreUInt* u = rt_core_as_heap_uint(value);
     if (u) return (int64_t)u->value;
     RtCoreWideInt* n = rt_core_as_heap_int(value);
@@ -5377,9 +5888,19 @@ int64_t rt_value_as_u64(int64_t value) {
  * Safe on ANY input, including a raw untagged i64 -- that totality is what lets
  * codegen replace an inline select chain with a single call. */
 int64_t rt_value_unbox_int(int64_t value) {
-    RtCoreWideInt* n = rt_core_as_heap_int(value);
-    if (n) return n->value;
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) return value >> 3;
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP) {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* wu = rt_core_as_heap_unit(value);
+            if (!wu || (wu->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) break;
+            value = wu->inner_tagged_val;
+            if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) return value >> 3;
+        }
+        RtCoreWideInt* n = rt_core_as_heap_int(value);
+        if (n) return n->value;
+        RtCoreUInt* u = rt_core_as_heap_uint(value);
+        if (u) return (int64_t)u->value;
+    }
     if (value == 11) return 1;  /* TAG_SPECIAL | SPECIAL_TRUE  */
     if (value == 19) return 0;  /* TAG_SPECIAL | SPECIAL_FALSE */
     return value;
@@ -5391,7 +5912,54 @@ static int64_t rt_core_value_u64_compact(int64_t bits) {
     return rt_value_u64(bits);
 }
 
+/* [S9] Fast-path u64 Dynamic/Any box: TAG_INT immediate for u < 2^60 (zero
+ * malloc), RT_VALUE_HEAP_UINT ("UINT") box for u >= 2^60. */
+int64_t rt_value_u64_compact(int64_t bits) {
+    return rt_core_value_u64_compact(bits);
+}
+
+/* [S6] Allocate 24-byte RtCoreUnit ("UNT1") registered in rt_core_immortal. */
+int64_t rt_value_unit(int64_t unit_type_id, int64_t inner_tagged_val) {
+    RtCoreUnit* u = (RtCoreUnit*)rt_oom_malloc("unit", sizeof(RtCoreUnit));
+    u->kind = RT_VALUE_HEAP_UNIT;
+    u->transient_scope_id = 0;
+    u->unit_type_id = (uint64_t)unit_type_id;
+    u->inner_tagged_val = inner_tagged_val;
+    if (!rt_core_register_scoped_immortal(u, &u->transient_scope_id)) {
+        free(u);
+        return rt_core_nil();
+    }
+    return (int64_t)(((uint64_t)(uintptr_t)u) | RT_VALUE_TAG_HEAP);
+}
+
+int8_t rt_value_is_unit(int64_t value) {
+    return rt_core_as_heap_unit(value) != NULL ? 1 : 0;
+}
+
+int64_t rt_unit_type_id(int64_t value) {
+    RtCoreUnit* u = rt_core_as_heap_unit(value);
+    return u ? (int64_t)u->unit_type_id : 0;
+}
+
+int64_t rt_unit_inner(int64_t value) {
+    RtCoreUnit* u = rt_core_as_heap_unit(value);
+    return u ? u->inner_tagged_val : rt_core_nil();
+}
+
+int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width);
+int64_t rt_struct_type_id(int64_t value);
+
 int64_t rt_value_as_int(int64_t value) {
+    /* [S8] Unwrap RT_VALUE_HEAP_UNIT with depth cap; reject non-scalar units. */
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u) break;
+        if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31) {
+            fputs("error: semantic: type mismatch: cannot cast unit to i64\n", stderr);
+            exit(1);
+        }
+        value = u->inner_tagged_val;
+    }
     /* TEXT reaching an integer cast must be DECODED, not bit-shifted.
      *
      * This function backs the `ANY -> int` cast arm on the compiled lanes, and
@@ -5434,13 +6002,34 @@ int64_t rt_value_as_int(int64_t value) {
         }
         return rt_string_to_int_lenient(value);
     }
-    /* NOT rt_value_as_int_wide: that unbox passes any TAG_HEAP-shaped word
-     * through verbatim (container-read contract), which turned the RAW odd
-     * operands above (P4: 4097 -> 4097, 1 -> 1) into their own value instead
-     * of the bare shift. Same order as the Rust twin (value_ops.rs
-     * rt_value_as_int): a registered wide-int box decodes, else `>> 3`. */
     RtCoreWideInt* wide = rt_core_as_heap_int(value);
     if (wide) return wide->value;
+    RtCoreUInt* unsigned_value = rt_core_as_heap_uint(value);
+    if (unsigned_value) return (int64_t)unsigned_value->value;
+    /* [S8] Decode float boxes and tagged booleans; trap on any other registered
+     * heap object (array/dict/enum/closure/registered struct-or-class) so a
+     * heap pointer never leaks as `ptr >> 3`, while keeping `value >> 3` for
+     * unregistered raw integers (P4/P5). */
+    if (rt_core_is_float(value)) {
+        return (int64_t)rt_core_as_float(value);
+    }
+    if (value == 11) return 1;  /* TAG_SPECIAL | SPECIAL_TRUE  */
+    if (value == 19) return 0;  /* TAG_SPECIAL | SPECIAL_FALSE */
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) <= RT_VALUE_TAG_HEAP) {
+        uintptr_t cand = (uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+        if (cand >= 4096) {
+            int64_t tagged_cand = (int64_t)(((uint64_t)cand) | RT_VALUE_TAG_HEAP);
+            int is_registered_heap =
+                ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP &&
+                 rt_core_is_registered_immortal_ptr((void*)cand)) ||
+                rt_struct_receiver_valid(value, 0, 1) ||
+                rt_struct_type_id(tagged_cand) != 0;
+            if (is_registered_heap) {
+                fputs("error: semantic: type mismatch: cannot cast heap object to i64\n", stderr);
+                exit(1);
+            }
+        }
+    }
     return value >> 3;
 }
 
@@ -5481,11 +6070,7 @@ int64_t rt_value_float(double value_f64) {
         }
     }
 #endif
-    RtCoreFloat* f = (RtCoreFloat*)rt_observed_malloc_v1(sizeof(RtCoreFloat));
-    if (!f) {
-        /* OOM: fall back to the legacy lossy inline form rather than crash. */
-        return (int64_t)(((uint64_t)raw_bits & ~RT_VALUE_TAG_MASK) | RT_VALUE_TAG_FLOAT);
-    }
+    RtCoreFloat* f = (RtCoreFloat*)rt_oom_malloc("float", sizeof(RtCoreFloat));
     f->kind = RT_VALUE_HEAP_FLOAT;
     memcpy(&f->value, &raw_bits, sizeof(f->value));
     if (!rt_core_register_float(f)) {
@@ -5515,11 +6100,12 @@ static void spl_core_scratch_float_release(int64_t boxed) {
 }
 
 /* Free a compiler-proven dropped HeapFloat box (slab or malloc'd); refuses (0)
- * non-float, unregistered, or transient-scoped boxes. Twin of Rust's
+ * non-float, unregistered, transient-scoped, or rc-rooted boxes. Twin of Rust's
  * rt_float_release_fresh. */
 int64_t rt_float_release_fresh(int64_t value) {
     if (!rt_core_is_heap(value)) return 0;
     void* p = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (!p || core_num_rc_is_rooted(p) || core_rc_is_rooted(p)) return 0;
     if (core_float_slab_live(p)) {
         RtCoreFloat* f = (RtCoreFloat*)p;
         if (f->transient_scope_id != 0) return 0;
@@ -5533,6 +6119,41 @@ int64_t rt_float_release_fresh(int64_t value) {
     if (!f || f->transient_scope_id != 0) return 0;
     if (!rt_core_unregister_immortal_ptr(f)) return 0;
     free(f);
+    return 1;
+}
+
+/* Free a compiler-proven dropped boxed numeric leaf (RtCoreFloat, RtCoreWideInt,
+ * or RtCoreUInt). Fail-closed: refuses (0) tagged immediates, unregistered
+ * pointers, non-numeric heap objects, transient-scoped boxes, and rc-rooted
+ * boxes. Caller must prove no live alias to `value` exists. */
+int64_t rt_boxed_number_release_fresh(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    void* p = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+#if defined(RT_CORE_FLOAT_SLAB_CHUNK_BYTES)
+    if (core_float_slab_live(p)) {
+        return rt_float_release_fresh(value);
+    }
+#endif
+    if (!p || !rt_core_is_registered_immortal_ptr(p)) return 0;
+    uint32_t kind = rt_core_registered_object_kind(p);
+    uint32_t scope_id;
+    switch (kind) {
+        case RT_VALUE_HEAP_FLOAT:
+            scope_id = ((RtCoreFloat*)p)->transient_scope_id;
+            break;
+        case RT_VALUE_HEAP_INT:
+            scope_id = ((RtCoreWideInt*)p)->transient_scope_id;
+            break;
+        case RT_VALUE_HEAP_UINT:
+            scope_id = ((RtCoreUInt*)p)->transient_scope_id;
+            break;
+        default:
+            return 0;
+    }
+    if (scope_id != 0) return 0;
+    if (core_num_rc_is_rooted(p) || core_rc_is_rooted(p)) return 0;
+    if (!rt_core_unregister_immortal_ptr(p)) return 0;
+    free(p);
     return 1;
 }
 
@@ -5597,6 +6218,11 @@ int8_t rt_value_is_int(int64_t value) {
            rt_core_as_heap_uint(value) != NULL ? 1 : 0;
 }
 
+/* True for a heap-boxed unsigned 64-bit integer (RT_VALUE_HEAP_UINT). */
+int8_t rt_value_is_u64(int64_t value) {
+    return rt_core_as_heap_uint(value) != NULL ? 1 : 0;
+}
+
 int64_t rt_function_not_found(const uint8_t* name, uint64_t len) {
     fputs("Simple runtime error: function not found", stderr);
     if (name && len > 0) {
@@ -5641,35 +6267,6 @@ int64_t rt_value_not_callable(int64_t callee) {
     exit(70);
 }
 
-/* Commit headroom (CommitLimit - CommitTotal) * PageSize via
- * K32GetPerformanceInfo, resolved with GetProcAddress because the symbol
- * lives in kernel32 on modern Windows. Use the SDK's typed layout: PageSize is at
- * offset 80 on Win64; offset 88 contains HandleCount and ProcessCount.
- * Same interpreter-first rationale as rt_host_memory_headroom_bytes_v1.
- * Returns 0 when unavailable; callers keep the extern path as fallback. */
-int64_t rt_host_commit_headroom_bytes_v1(void) {
-#if defined(_WIN32)
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32");
-    if (!kernel32) return 0;
-    typedef BOOL (WINAPI *QueryCommitFn)(PPERFORMANCE_INFORMATION, DWORD);
-    QueryCommitFn query = (QueryCommitFn)(void (*)(void))GetProcAddress(kernel32, "K32GetPerformanceInfo");
-    if (!query) return 0;
-    PERFORMANCE_INFORMATION info;
-    memset(&info, 0, sizeof(info));
-    info.cb = (uint32_t)sizeof(info);
-    if (query(&info, (DWORD)sizeof(info)) == 0) return 0;
-    uint64_t commit_total = info.CommitTotal;
-    uint64_t commit_limit = info.CommitLimit;
-    uint64_t page_size = info.PageSize;
-    if (commit_limit < commit_total || page_size == 0) return 0;
-    uint64_t headroom_pages = commit_limit - commit_total;
-    if (headroom_pages > (uint64_t)INT64_MAX / page_size) return 0;
-    return (int64_t)(headroom_pages * page_size);
-#else
-    return 0;
-#endif
-}
-
 int64_t rt_interp_call(const uint8_t* name, uint64_t len, int64_t argc, const uint64_t* argv) {
     (void)argc;
     (void)argv;
@@ -5679,10 +6276,9 @@ int64_t rt_interp_call(const uint8_t* name, uint64_t len, int64_t argc, const ui
 static int64_t rt_string_new_uncached_impl(
     const uint8_t* bytes, uint64_t len, int persistent) {
     if (!bytes && len > 0) return rt_core_nil();
-    if (len > SIZE_MAX - sizeof(RtCoreString) - 1) return rt_core_nil();
+    if (len > SIZE_MAX - sizeof(RtCoreString) - 1) rt_oom_panic("text", len);
 
-    RtCoreString* s = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)len + 1);
-    if (!s) return rt_core_nil();
+    RtCoreString* s = (RtCoreString*)rt_oom_malloc("text", sizeof(RtCoreString) + (size_t)len + 1);
     s->kind = RT_VALUE_HEAP_STRING;
     s->reserved = 0;
     s->len = len;
@@ -5859,11 +6455,9 @@ int64_t rt_string_new_literal(const uint8_t* bytes, uint64_t len) {
  * cheap rejects, then registry membership BEFORE the header is read, so an
  * arbitrary pointer (e.g. a .rodata literal) is never dereferenced. */
 static RtCoreString* rt_core_string_from_data_pointer(int64_t value) {
-    const uint64_t data_off = offsetof(RtCoreString, data);
-    uint64_t w = (uint64_t)value;
-    if ((w & (sizeof(uint64_t) - 1)) != 0 || w <= 0x10000 + data_off) return NULL;
+    RtCoreString* s = rt_core_text_data_candidate(value);
+    if (!s) return NULL;
     if (!atomic_load_explicit(&rt_core_immortal_nonempty, memory_order_acquire)) return NULL;
-    RtCoreString* s = (RtCoreString*)(uintptr_t)(w - data_off);
     if (!rt_core_is_registered_immortal_ptr(s) ||
             rt_core_registered_object_kind(s) != RT_VALUE_HEAP_STRING) {
         return NULL;
@@ -5893,9 +6487,9 @@ static inline int rt_string_bytes_fast(int64_t value, const char** data, size_t*
 int64_t rt_string_len(int64_t string) {
     RtCoreString* s = rt_core_as_string(string);
     if (s) return (int64_t)s->len;
-    if (string < 0x10000) return -1;
     RtCoreString* owner = rt_core_string_from_data_pointer(string);
     if (owner) return (int64_t)owner->len;
+    if (string < 0x10000) return -1;
     return (int64_t)strlen((const char*)(uintptr_t)string);
 }
 
@@ -5982,6 +6576,15 @@ static int64_t spl_core_string_cp_len(RtCoreString* s) {
 const uint8_t* rt_string_data(int64_t string) {
     RtCoreString* s = rt_core_as_string(string);
     if (s) return (const uint8_t*)s->data;
+    if (rt_core_is_heap(string)) {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* u = rt_core_as_heap_unit(string);
+            if (!u) break;
+            string = u->inner_tagged_val;
+            s = rt_core_as_string(string);
+            if (s) return (const uint8_t*)s->data;
+        }
+    }
     return string >= 0x10000 ? (const uint8_t*)(uintptr_t)string : NULL;
 }
 
@@ -6039,8 +6642,7 @@ static RtStringBuilder* rt_string_builder_from_handle(int64_t handle) {
 }
 
 int64_t rt_string_builder_new(void) {
-    RtStringBuilder* builder = (RtStringBuilder*)rt_observed_calloc_v1(1, sizeof(RtStringBuilder));
-    if (!builder) return 0;
+    RtStringBuilder* builder = (RtStringBuilder*)rt_oom_calloc("text builder", 1, sizeof(RtStringBuilder));
     builder->magic = RT_STRING_BUILDER_MAGIC;
     return (int64_t)(uintptr_t)builder;
 }
@@ -6058,7 +6660,7 @@ int64_t rt_string_builder_push(int64_t handle, int64_t string) {
         return 0;
     }
     if (src_len == 0) return 1;
-    if (src_len > SIZE_MAX - builder->len) return 0;
+    if (src_len > SIZE_MAX - builder->len) rt_oom_panic("text builder", src_len);
 
     size_t required = builder->len + src_len;
     if (required > builder->cap) {
@@ -6070,8 +6672,7 @@ int64_t rt_string_builder_push(int64_t handle, int64_t string) {
             }
             next_cap *= 2;
         }
-        uint8_t* next = (uint8_t*)rt_observed_realloc_v1(builder->data, next_cap);
-        if (!next) return 0;
+        uint8_t* next = (uint8_t*)rt_oom_realloc("text builder", builder->data, next_cap);
         builder->data = next;
         builder->cap = next_cap;
     }
@@ -6115,6 +6716,15 @@ void rt_string_builder_free(int64_t handle) {
  * accessor + s->data buffer as rt_string_data above. */
 const char* rt_interp_cstr(int64_t v) {
     RtCoreString* s = rt_core_as_string(v);
+    if (!s && rt_core_is_heap(v)) {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* u = rt_core_as_heap_unit(v);
+            if (!u) break;
+            v = u->inner_tagged_val;
+            s = rt_core_as_string(v);
+            if (s) break;
+        }
+    }
     if (!s && v < 0x10000) return NULL;
     return s ? (const char*)s->data : (const char*)(uintptr_t)v;
 }
@@ -6304,8 +6914,29 @@ int64_t __simple_rt_string_byte_at(int64_t string, int64_t index) {
 
 int64_t rt_string_char_at(int64_t string, int64_t index) {
     RtCoreString* s = rt_core_as_string(string);
-    if (!s || index < 0 || (uint64_t)index >= s->len) return rt_core_nil();
-    return rt_string_new((const uint8_t*)s->data + index, 1);
+    if (!s) return rt_core_nil();
+    if (index < 0 || (uint64_t)index >= s->len) {
+        return rt_string_new((const uint8_t*)"", 0);
+    }
+    const uint8_t* data = (const uint8_t*)s->data;
+    uint64_t len = s->len;
+    if (spl_core_string_is_ascii(s)) {
+        return rt_string_new(data + index, 1);
+    }
+    uint64_t cp = 0;
+    for (uint64_t i = 0; i < len;) {
+        uint8_t lead = data[i];
+        uint64_t width = 1;
+        if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= len) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= len) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= len) width = 4;
+        if (cp == (uint64_t)index) {
+            return rt_string_new(data + i, width);
+        }
+        i += width;
+        cp += 1;
+    }
+    return rt_string_new((const uint8_t*)"", 0);
 }
 
 /* One checked allocation owner for infallible tagged text concatenation.
@@ -6323,7 +6954,7 @@ static int64_t rt_core_concat_bytes_v1(const uint8_t* left, uint64_t left_len,
     else
 #endif
     out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)length + 1);
-    if (!out) spl_panic("text concat: allocation failed");
+    if (!out) rt_oom_panic("text concat", sizeof(RtCoreString) + (uint64_t)length + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = length;
@@ -6343,12 +6974,14 @@ int64_t rt_string_concat(int64_t left, int64_t right) {
     RtCoreString* b = rt_core_as_string(right);
     int64_t left_text = left;
     int64_t right_text = right;
+    /* A nil operand stays empty text here, as before rt_to_string rendered
+     * nil as `nil`: native callers of text `+` may rely on it. */
     if (!a) {
-        left_text = rt_to_string(left);
+        left_text = left == rt_core_nil() ? rt_string_new(NULL, 0) : rt_to_string(left);
         a = rt_core_as_string(left_text);
     }
     if (!b) {
-        right_text = rt_to_string(right);
+        right_text = right == rt_core_nil() ? rt_string_new(NULL, 0) : rt_to_string(right);
         b = rt_core_as_string(right_text);
     }
     if (!a || !b) spl_panic("text concat: conversion failed");
@@ -6357,19 +6990,29 @@ int64_t rt_string_concat(int64_t left, int64_t right) {
 }
 
 /// Runtime dispatch for `any + any`: if either operand is a heap string, perform
-/// string concatenation; otherwise perform integer arithmetic addition.
+/// string concatenation; otherwise perform numeric addition (float, unsigned
+/// wide u64, or integer).
 /// This matches the interpreter's BinOp::Add behaviour for ANY-typed operands.
 int64_t rt_any_add(int64_t left, int64_t right) {
     if (rt_core_as_string(left) || rt_core_as_string(right)) {
         return rt_string_concat(left, right);
     }
+    RtCoreUInt* left_uint = rt_core_as_heap_uint(left);
+    RtCoreUInt* right_uint = rt_core_as_heap_uint(right);
     /* Float lane, as in rt_any_sub/mul (runtime_any_ops.c) and the Rust
      * runtime's rt_any_add: without it two tagged floats were added as raw
      * words, yielding a denormal (jit_error_paths_followups item 14). */
     if (rt_value_is_float(left) || rt_value_is_float(right)) {
-        double l = rt_value_is_float(left) ? rt_value_as_float(left) : (double)rt_value_as_int(left);
-        double r = rt_value_is_float(right) ? rt_value_as_float(right) : (double)rt_value_as_int(right);
+        double l = rt_value_is_float(left) ? rt_value_as_float(left)
+            : (left_uint ? (double)left_uint->value : (double)rt_value_as_int(left));
+        double r = rt_value_is_float(right) ? rt_value_as_float(right)
+            : (right_uint ? (double)right_uint->value : (double)rt_value_as_int(right));
         return rt_value_float(l + r);
+    }
+    if (left_uint || right_uint) {
+        uint64_t ul = left_uint ? left_uint->value : (uint64_t)rt_value_as_int(left);
+        uint64_t ur = right_uint ? right_uint->value : (uint64_t)rt_value_as_int(right);
+        return rt_value_u64((int64_t)(ul + ur));
     }
     return left + right;
 }
@@ -6383,11 +7026,29 @@ int64_t rt_tagged_add(int64_t left, int64_t right) {
     }
     RtCoreWideInt* left_wide = rt_core_as_heap_int(left);
     RtCoreWideInt* right_wide = rt_core_as_heap_int(right);
-    int left_integer = rt_core_is_int(left) || left_wide != NULL;
-    int right_integer = rt_core_is_int(right) || right_wide != NULL;
+    RtCoreUInt* left_uint = rt_core_as_heap_uint(left);
+    RtCoreUInt* right_uint = rt_core_as_heap_uint(right);
+    int left_signed = rt_core_is_int(left) || left_wide != NULL;
+    int right_signed = rt_core_is_int(right) || right_wide != NULL;
+    int left_integer = left_signed || left_uint != NULL;
+    int right_integer = right_signed || right_uint != NULL;
     int left_float = rt_core_is_float(left);
     int right_float = rt_core_is_float(right);
     if (left_integer && right_integer) {
+        if (left_uint || right_uint) {
+            uint64_t lhs = left_uint ? left_uint->value
+                : (uint64_t)(left_wide ? left_wide->value : rt_core_as_int(left));
+            uint64_t rhs = right_uint ? right_uint->value
+                : (uint64_t)(right_wide ? right_wide->value : rt_core_as_int(right));
+            uint64_t bits = lhs + rhs;
+            int64_t boxed = rt_value_u64((int64_t)bits);
+            RtCoreUInt* stored_u = rt_core_as_heap_uint(boxed);
+            if (stored_u && stored_u->value == bits) {
+                return boxed;
+            }
+            spl_panic("rt_tagged_add: lossless unsigned integer boxing failed");
+            return rt_core_nil();
+        }
         int64_t lhs = left_wide ? left_wide->value : rt_core_as_int(left);
         int64_t rhs = right_wide ? right_wide->value : rt_core_as_int(right);
         /* Native unchecked integer Add wraps at 64 bits. Avoid signed C UB;
@@ -6405,10 +7066,12 @@ int64_t rt_tagged_add(int64_t left, int64_t right) {
         return rt_core_nil();
     }
     if ((left_integer || left_float) && (right_integer || right_float)) {
-        double lhs = left_float ? rt_core_as_float(left) :
-            (double)(left_wide ? left_wide->value : rt_core_as_int(left));
-        double rhs = right_float ? rt_core_as_float(right) :
-            (double)(right_wide ? right_wide->value : rt_core_as_int(right));
+        double lhs = left_float ? rt_core_as_float(left)
+            : (left_uint ? (double)left_uint->value
+               : (double)(left_wide ? left_wide->value : rt_core_as_int(left)));
+        double rhs = right_float ? rt_core_as_float(right)
+            : (right_uint ? (double)right_uint->value
+               : (double)(right_wide ? right_wide->value : rt_core_as_int(right)));
         double sum = lhs + rhs;
         int64_t boxed = rt_value_float(sum);
         double stored = rt_core_as_float(boxed);
@@ -6419,9 +7082,9 @@ int64_t rt_tagged_add(int64_t left, int64_t right) {
         spl_panic("rt_tagged_add: lossless float boxing failed");
         return rt_core_nil();
     }
-    /* UInt has no admitted dynamic arithmetic policy in OperatorValue. Nil,
-     * bool, enum/error and other aggregate values are likewise not numeric.
-     * Never turn their tagged handles into a plausible integer result. */
+    /* Nil, bool, enum/error, unregistered pointers and other aggregate values
+     * are not numeric. Never turn their tagged handles into a plausible
+     * integer result. */
     spl_panic("rt_tagged_add: operands require signed integer, float or text");
     return rt_core_nil();
 }
@@ -6432,7 +7095,9 @@ int64_t rt_len(int64_t value) {
      * byte length is rt_string_len / byte_len(). */
     if (s) return spl_core_string_cp_len(s);
     RtCoreArray* a = rt_core_as_array(value);
-    return a ? a->len : 0;
+    if (a) return a->len;
+    RtCoreDict* d = rt_core_as_dict(value);
+    return d ? d->len : 0;
 }
 
 /* Defined further below in this file; declared here so rt_to_string's float
@@ -6475,6 +7140,18 @@ int64_t rt_to_string(int64_t value) {
          * return nil as if that were the formatted text. */
         int64_t enum_str = rt_core_format_enum(agg_enum, value);
         if (enum_str != rt_core_nil()) return enum_str;
+    }
+    {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (u) {
+            int64_t cur = value;
+            for (int depth = 0; depth < 32; ++depth) {
+                RtCoreUnit* cu = rt_core_as_heap_unit(cur);
+                if (!cu) return rt_to_string(cur);
+                cur = cu->inner_tagged_val;
+            }
+            return rt_string_new((const uint8_t*)"<unit>", 6);
+        }
     }
 
     char buf[64];
@@ -6527,8 +7204,19 @@ int64_t rt_to_string(int64_t value) {
             case RT_VALUE_SPECIAL_FALSE:
                 return rt_string_new((const uint8_t*)"false", 5);
             case RT_VALUE_SPECIAL_NIL:
-            default:
+                /* As the interpreter: a nil element of a `list`, a nil in an
+                 * interpolation or in a printed array/dict is `nil`
+                 * (native_nil_element_prints_empty_2026-12-23). Text
+                 * concatenation keeps nil as empty text: rt_string_concat. */
+                return rt_string_new((const uint8_t*)"nil", 3);
+            default: {
+                /* ADR-005 char (TAG_SPECIAL, payload = 1<<40 | code point). */
+                uint64_t sp = rt_core_special_payload(value);
+                if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
+                    return rt_char_from_code((int64_t)(sp & 0x1FFFFFULL));
+                }
                 return rt_string_new(NULL, 0);
+            }
         }
     }
     int len = snprintf(buf, sizeof(buf), "<value:0x%llx>", (unsigned long long)(uint64_t)value);
@@ -7133,8 +7821,8 @@ int64_t rt_simd_profile_name(void) {
 }
 
 typedef struct RtCoreEqPair {
-    RtCoreArray* left;
-    RtCoreArray* right;
+    const void* left;
+    const void* right;
 } RtCoreEqPair;
 
 /* Integer kind of a registered heap box: RT_VALUE_HEAP_INT (signed wide),
@@ -7182,7 +7870,8 @@ static int rt_core_value_eq_inner(
     int64_t left,
     int64_t right,
     RtCoreEqPair* visited,
-    size_t visited_len);
+    size_t visited_len,
+    int float_bits_eq);
 
 /* `expected` is a raw word from a bytes/u64-packed array, i.e. an UNSIGNED
  * value that may have its top bit set (packed `-1` == 2^64-1). The generic
@@ -7193,6 +7882,8 @@ static int rt_core_generic_int_eq(int64_t value, int64_t expected_raw) {
     uint64_t expected = (uint64_t)expected_raw;
     RtCoreUInt* u = rt_core_as_heap_uint(value);
     if (u) return u->value == expected;
+    RtCoreWideInt* n = rt_core_as_heap_int(value);
+    if (n) return n->value >= 0 && (uint64_t)n->value == expected;
     if (rt_core_is_int(value)) {
         int64_t signed_value = rt_core_as_int(value);
         return signed_value >= 0 && (uint64_t)signed_value == expected;
@@ -7201,11 +7892,13 @@ static int rt_core_generic_int_eq(int64_t value, int64_t expected_raw) {
 }
 
 static int64_t spl_core_slot_value(const RtCoreArray* array, int64_t i);
+static uint64_t rt_core_dict_float_bits(int64_t k);
 static int rt_core_array_eq(
     RtCoreArray* left,
     RtCoreArray* right,
     RtCoreEqPair* visited,
-    size_t visited_len) {
+    size_t visited_len,
+    int float_bits_eq) {
     if (left == right) return 1;
     if (!left || !right || left->len != right->len) return 0;
     for (size_t i = 0; i < visited_len; i++) {
@@ -7220,12 +7913,13 @@ static int rt_core_array_eq(
     int right_u64 = (right->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     if ((left->flags | right->flags) & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         /* Packed f64 on either side: compare element VALUES, exactly as two
-         * boxed arrays compare (NaN is unequal to itself, -0.0 equals 0.0, a
-         * float never equals an integer), never raw words. */
+         * boxed arrays compare (NaN is unequal to itself under IEEE ==, or
+         * bitwise equal when float_bits_eq is set for dict keys; -0.0 equals
+         * 0.0; a float never equals an integer), never raw words. */
         for (int64_t i = 0; i < left->len; i++) {
             int64_t lhs = spl_core_slot_value(left, i);
             int64_t rhs = spl_core_slot_value(right, i);
-            int same = rt_core_value_eq_inner(lhs, rhs, visited, visited_len);
+            int same = rt_core_value_eq_inner(lhs, rhs, visited, visited_len, float_bits_eq);
             if (left->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) spl_core_scratch_float_release(lhs);
             if (right->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) spl_core_scratch_float_release(rhs);
             if (!same) return 0;
@@ -7267,7 +7961,8 @@ static int rt_core_array_eq(
                        ((int64_t*)left->data)[i],
                        ((int64_t*)right->data)[i],
                        visited,
-                       visited_len)) {
+                       visited_len,
+                       float_bits_eq)) {
             return 0;
         }
     }
@@ -7278,15 +7973,17 @@ static int rt_core_enum_eq(
     RtCoreEnum* left,
     RtCoreEnum* right,
     RtCoreEqPair* visited,
-    size_t visited_len) {
+    size_t visited_len,
+    int float_bits_eq) {
     if (!left || !right || left->enum_id != right->enum_id ||
         left->discriminant != right->discriminant) {
         return 0;
     }
     /* Canonical Option (enum_id 1), positional Some = 0: a generic/untyped
      * producer stores a tagged float payload while an explicit typed `Some(x)`
-     * stores raw IEEE-754 bits. Compare both as floats (IEEE `==`) so
-     * `-0.0 == 0.0` is true and `NaN == NaN` is false. Rust twin:
+     * stores raw IEEE-754 bits. Compare both as floats (IEEE `==` for normal
+     * equality, or folded 64-bit bits in dictionary key mode so NaN members
+     * remain findable and -0.0/+0.0 collapse to one key). Rust twin:
      * value/sffi/equality.rs heap_value_eq. */
     if (left->enum_id == 1u && left->discriminant == 0 &&
         (rt_core_is_float(left->payload) || rt_core_is_float(right->payload))) {
@@ -7303,16 +8000,25 @@ static int rt_core_enum_eq(
         } else {
             memcpy(&r, &right->payload, sizeof(r));
         }
+        if (float_bits_eq) {
+            if (l == 0.0) l = 0.0;
+            if (r == 0.0) r = 0.0;
+            uint64_t lb = 0, rb = 0;
+            memcpy(&lb, &l, sizeof(lb));
+            memcpy(&rb, &r, sizeof(rb));
+            return lb == rb;
+        }
         return l == r;
     }
-    return rt_core_value_eq_inner(left->payload, right->payload, visited, visited_len);
+    return rt_core_value_eq_inner(left->payload, right->payload, visited, visited_len, float_bits_eq);
 }
 
 /* Equality for everything that is not an array/enum (identity, float, wide
  * int, special, string). Returns 0/1 when decided, -1 when the operands may be
  * containers and the caller must compare them structurally. */
-static int rt_core_eq_leaf(int64_t left, int64_t right) {
+static int rt_core_eq_leaf(int64_t left, int64_t right, int float_bits_eq) {
     if (left == right) {
+        if (float_bits_eq) return 1;
         /* One handle to a heap-boxed NaN is still unequal to itself, as `==`
          * on f64 is (Rust twin: value_eq_inner). Raw non-heap words keep the
          * identity answer. */
@@ -7320,8 +8026,11 @@ static int rt_core_eq_leaf(int64_t left, int64_t right) {
         return !(same && isnan(same->value));
     }
     if (rt_core_is_float(left) || rt_core_is_float(right)) {
-        return rt_core_is_float(left) && rt_core_is_float(right) &&
-            rt_core_as_float(left) == rt_core_as_float(right);
+        if (!rt_core_is_float(left) || !rt_core_is_float(right)) return 0;
+        if (float_bits_eq) {
+            return rt_core_dict_float_bits(left) == rt_core_dict_float_bits(right);
+        }
+        return rt_core_as_float(left) == rt_core_as_float(right);
     }
     {
         int numeric = spl_core_heap_int_eq(left, right);
@@ -7337,40 +8046,290 @@ static int rt_core_eq_leaf(int64_t left, int64_t right) {
     return -1;
 }
 
+static size_t rt_core_value_struct_info(int64_t value, uint64_t* layout_out) {
+    if (layout_out) *layout_out = 0;
+    if (value < 4096) return 0;
+    uint64_t tag = ((uint64_t)value) & RT_VALUE_TAG_MASK;
+    if (tag != RT_VALUE_TAG_HEAP && tag != 0ULL) return 0;
+    uintptr_t ptr = (uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (ptr < 4096) return 0;
+    int64_t bytes = rt_struct_type_id((int64_t)(ptr | (uintptr_t)RT_STRUCT_VALUE_BYTES_QUERY_TAG));
+    if (bytes <= 0) return 0;
+    if (layout_out) {
+        int64_t layout = rt_struct_type_id((int64_t)(ptr | (uintptr_t)RT_STRUCT_VALUE_LAYOUT_QUERY_TAG));
+        *layout_out = layout > 0 ? (uint64_t)layout : 0;
+    }
+    return (size_t)bytes;
+}
+
+static size_t rt_core_value_struct_bytes(int64_t value) {
+    return rt_core_value_struct_info(value, NULL);
+}
+
+static int rt_core_struct_eq(
+    const uint8_t* left,
+    size_t left_bytes,
+    uint64_t left_layout,
+    const uint8_t* right,
+    size_t right_bytes,
+    uint64_t right_layout,
+    RtCoreEqPair* visited,
+    size_t visited_len,
+    int float_bits_eq);
+
+/* Compare one 64-bit word inside a marked value struct according to its
+ * declared RtStructFieldKind (or conservative registry-verified inspection when
+ * RT_SFIELD_AUTO). Never decodes inline TAG_FLOAT or shifted TAG_INT on raw
+ * struct slots, and never runs raw memcmp over padding or vtable headers. */
+static int rt_core_struct_word_eq_kind(
+    int64_t left,
+    int64_t right,
+    uint32_t field_kind,
+    RtCoreEqPair* visited,
+    size_t visited_len,
+    int float_bits_eq) {
+    switch (field_kind) {
+        case RT_SFIELD_RAW64:
+            return left == right;
+        case RT_SFIELD_BOOL:
+            return (left != 0) == (right != 0);
+        case RT_SFIELD_F64: {
+            double dl = 0.0, dr = 0.0;
+            memcpy(&dl, &left, sizeof(double));
+            memcpy(&dr, &right, sizeof(double));
+            if (float_bits_eq) {
+                if (dl == 0.0) dl = 0.0;
+                if (dr == 0.0) dr = 0.0;
+                uint64_t lb = 0, rb = 0;
+                memcpy(&lb, &dl, sizeof(uint64_t));
+                memcpy(&rb, &dr, sizeof(uint64_t));
+                return lb == rb;
+            }
+            return dl == dr;
+        }
+        case RT_SFIELD_F32: {
+            uint32_t ul = (uint32_t)(uint64_t)left;
+            uint32_t ur = (uint32_t)(uint64_t)right;
+            float fl = 0.0f, fr = 0.0f;
+            memcpy(&fl, &ul, sizeof(float));
+            memcpy(&fr, &ur, sizeof(float));
+            if (float_bits_eq) {
+                if (fl == 0.0f) fl = 0.0f;
+                if (fr == 0.0f) fr = 0.0f;
+                uint32_t lb = 0, rb = 0;
+                memcpy(&lb, &fl, sizeof(uint32_t));
+                memcpy(&rb, &fr, sizeof(uint32_t));
+                return lb == rb;
+            }
+            return fl == fr;
+        }
+        default:
+            break;
+    }
+    if (left == right) {
+        if (float_bits_eq) return 1;
+        RtCoreFloat* same = rt_core_as_heap_float(left);
+        return !(same && isnan(same->value));
+    }
+    RtCoreString* sa = rt_core_as_string_or_data(left);
+    RtCoreString* sb = rt_core_as_string_or_data(right);
+    if (sa || sb) {
+        if (!sa || !sb || sa->len != sb->len) return 0;
+        return sa->len == 0 || memcmp(sa->data, sb->data, (size_t)sa->len) == 0;
+    }
+    RtCoreFloat* lf = rt_core_as_heap_float(left);
+    RtCoreFloat* rf = rt_core_as_heap_float(right);
+    if (lf || rf) {
+        if (!lf || !rf) return 0;
+        if (float_bits_eq) {
+            return rt_core_dict_float_bits(left) == rt_core_dict_float_bits(right);
+        }
+        return lf->value == rf->value;
+    }
+    uint32_t lk = spl_core_heap_int_kind(left);
+    uint32_t rk = spl_core_heap_int_kind(right);
+    if (lk || rk) {
+        if (!lk || !rk) return 0;
+        uint64_t a = 0, b = 0;
+        int au = 0, bu = 0;
+        if (!spl_core_int_operand(left, lk, &a, &au) ||
+            !spl_core_int_operand(right, rk, &b, &bu)) return 0;
+        if (au != bu && (int64_t)(au ? b : a) < 0) return 0;
+        return a == b;
+    }
+    RtCoreArray* la = rt_core_as_registered_array(left);
+    RtCoreArray* ra = rt_core_as_registered_array(right);
+    if (la || ra) {
+        return rt_core_array_eq(la, ra, visited, visited_len, float_bits_eq);
+    }
+    RtCoreEnum* le = rt_core_as_registered_enum(left);
+    RtCoreEnum* re = rt_core_as_registered_enum(right);
+    if (le || re) {
+        return rt_core_enum_eq(le, re, visited, visited_len, float_bits_eq);
+    }
+    uint64_t ls_layout = 0, rs_layout = 0;
+    size_t ls = rt_core_value_struct_info(left, &ls_layout);
+    size_t rs = rt_core_value_struct_info(right, &rs_layout);
+    if (ls > 0 || rs > 0) {
+        if (ls == 0 || ls != rs) return 0;
+        return rt_core_struct_eq(
+            (const uint8_t*)((uintptr_t)left & ~(uintptr_t)7),
+            ls,
+            ls_layout,
+            (const uint8_t*)((uintptr_t)right & ~(uintptr_t)7),
+            rs,
+            rs_layout,
+            visited,
+            visited_len,
+            float_bits_eq);
+    }
+    return 0;
+}
+
+static int rt_core_struct_eq(
+    const uint8_t* left,
+    size_t left_bytes,
+    uint64_t left_layout,
+    const uint8_t* right,
+    size_t right_bytes,
+    uint64_t right_layout,
+    RtCoreEqPair* visited,
+    size_t visited_len,
+    int float_bits_eq) {
+    if (!left || !right || left_bytes == 0 || left_bytes != right_bytes) return 0;
+    if (left == right && float_bits_eq) return 1;
+    for (size_t i = 0; i < visited_len; i++) {
+        if (visited[i].left == left && visited[i].right == right) return 1;
+    }
+    if (visited_len >= RT_CORE_EQ_MAX_ARRAY_PAIRS) return 0;
+    visited[visited_len++] = (RtCoreEqPair){left, right};
+
+    uint64_t layout = left_layout != 0 ? left_layout : right_layout;
+    size_t words = left_bytes / sizeof(int64_t);
+    size_t start_word = ((layout & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 && words > 0) ? 1 : 0;
+    for (size_t i = start_word; i < words; i++) {
+        int64_t lw = 0, rw = 0;
+        memcpy(&lw, left + i * sizeof(int64_t), sizeof(int64_t));
+        memcpy(&rw, right + i * sizeof(int64_t), sizeof(int64_t));
+        uint32_t fkind = spl_struct_layout_field_kind(layout, i - start_word);
+        if (!rt_core_struct_word_eq_kind(lw, rw, fkind, visited, visited_len, float_bits_eq)) {
+            return 0;
+        }
+    }
+    size_t tail = left_bytes & (sizeof(int64_t) - 1);
+    if (tail != 0) {
+        uint64_t lt = 0, rt = 0;
+        memcpy(&lt, left + words * sizeof(int64_t), tail);
+        memcpy(&rt, right + words * sizeof(int64_t), tail);
+        if (lt != rt) return 0;
+    }
+    return 1;
+}
+
 static int rt_core_value_eq_inner(
     int64_t left,
     int64_t right,
     RtCoreEqPair* visited,
-    size_t visited_len) {
-    int leaf = rt_core_eq_leaf(left, right);
+    size_t visited_len,
+    int float_bits_eq);
+
+static int rt_core_unit_eq(
+    RtCoreUnit* left_unit,
+    RtCoreUnit* right_unit,
+    RtCoreEqPair* visited,
+    size_t visited_len,
+    int float_bits_eq) {
+    if (!left_unit || !right_unit) return 0;
+    if (left_unit->unit_type_id != right_unit->unit_type_id) return 0;
+    if (visited_len >= RT_CORE_EQ_MAX_ARRAY_PAIRS) return 0;
+    visited[visited_len].left = (RtCoreArray*)left_unit;
+    visited[visited_len].right = (RtCoreArray*)right_unit;
+    return rt_core_value_eq_inner(
+        left_unit->inner_tagged_val,
+        right_unit->inner_tagged_val,
+        visited,
+        visited_len + 1,
+        float_bits_eq);
+}
+
+static int rt_core_value_eq_inner(
+    int64_t left,
+    int64_t right,
+    RtCoreEqPair* visited,
+    size_t visited_len,
+    int float_bits_eq) {
+    int leaf = rt_core_eq_leaf(left, right, float_bits_eq);
     if (leaf >= 0) return leaf;
+    RtCoreUnit* left_unit = rt_core_as_heap_unit(left);
+    RtCoreUnit* right_unit = rt_core_as_heap_unit(right);
+    if (left_unit || right_unit) {
+        return rt_core_unit_eq(left_unit, right_unit, visited, visited_len, float_bits_eq);
+    }
     RtCoreArray* left_array = rt_core_as_registered_array(left);
     RtCoreArray* right_array = rt_core_as_registered_array(right);
     if (left_array || right_array) {
-        return rt_core_array_eq(left_array, right_array, visited, visited_len);
+        return rt_core_array_eq(left_array, right_array, visited, visited_len, float_bits_eq);
     }
     RtCoreEnum* left_enum = rt_core_as_registered_enum(left);
     RtCoreEnum* right_enum = rt_core_as_registered_enum(right);
     if (left_enum || right_enum) {
-        return rt_core_enum_eq(left_enum, right_enum, visited, visited_len);
+        return rt_core_enum_eq(left_enum, right_enum, visited, visited_len, float_bits_eq);
+    }
+    uint64_t left_layout = 0, right_layout = 0;
+    size_t left_struct = rt_core_value_struct_info(left, &left_layout);
+    if (left_struct > 0) {
+        size_t right_struct = rt_core_value_struct_info(right, &right_layout);
+        if (right_struct != left_struct) return 0;
+        return rt_core_struct_eq(
+            (const uint8_t*)((uintptr_t)left & ~(uintptr_t)7),
+            left_struct,
+            left_layout,
+            (const uint8_t*)((uintptr_t)right & ~(uintptr_t)7),
+            right_struct,
+            right_layout,
+            visited,
+            visited_len,
+            float_bits_eq);
     }
     return 0;
 }
 
 int64_t rt_native_eq(int64_t left, int64_t right) {
-    int leaf = rt_core_eq_leaf(left, right);
+    int leaf = rt_core_eq_leaf(left, right, 0);
     if (leaf >= 0) return leaf;
+    RtCoreUnit* left_unit = rt_core_as_heap_unit(left);
+    RtCoreUnit* right_unit = rt_core_as_heap_unit(right);
     RtCoreArray* left_array = rt_core_as_registered_array(left);
     RtCoreArray* right_array = rt_core_as_registered_array(right);
     RtCoreEnum* left_enum = rt_core_as_registered_enum(left);
     RtCoreEnum* right_enum = rt_core_as_registered_enum(right);
-    if (!left_array && !right_array && !left_enum && !right_enum) return 0;
-
     RtCoreEqPair visited[RT_CORE_EQ_MAX_ARRAY_PAIRS];
-    if (left_array || right_array) {
-        return rt_core_array_eq(left_array, right_array, visited, 0);
+    if (left_unit || right_unit) {
+        return rt_core_unit_eq(left_unit, right_unit, visited, 0, 0);
     }
-    return rt_core_enum_eq(left_enum, right_enum, visited, 0);
+    if (left_array || right_array) {
+        return rt_core_array_eq(left_array, right_array, visited, 0, 0);
+    }
+    if (left_enum || right_enum) {
+        return rt_core_enum_eq(left_enum, right_enum, visited, 0, 0);
+    }
+    uint64_t left_layout = 0, right_layout = 0;
+    size_t left_struct = rt_core_value_struct_info(left, &left_layout);
+    if (left_struct > 0) {
+        size_t right_struct = rt_core_value_struct_info(right, &right_layout);
+        if (right_struct != left_struct) return 0;
+        return rt_core_struct_eq(
+            (const uint8_t*)((uintptr_t)left & ~(uintptr_t)7),
+            left_struct,
+            left_layout,
+            (const uint8_t*)((uintptr_t)right & ~(uintptr_t)7),
+            right_struct,
+            right_layout,
+            visited,
+            0,
+            0);
+    }
+    return 0;
 }
 
 int64_t rt_value_eq(int64_t left, int64_t right) {
@@ -7379,8 +8338,10 @@ int64_t rt_value_eq(int64_t left, int64_t right) {
 
 int64_t rt_string_eq(int64_t left, int64_t right) {
     RtCoreString* a = rt_core_as_string(left);
+    if (!a) return 0;
+    if (left == right) return 1;
     RtCoreString* b = rt_core_as_string(right);
-    if (!a || !b || a->len != b->len) return 0;
+    if (!b || a->len != b->len) return 0;
     return a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0;
 }
 
@@ -7522,12 +8483,35 @@ int64_t rt_native_cmp(int64_t left, int64_t right) {
      * legacy decoding in the explicitly tagged-value APIs, not this boundary. */
     RtCoreFloat* left_float = rt_core_as_heap_float(left);
     RtCoreFloat* right_float = rt_core_as_heap_float(right);
+    RtCoreWideInt* left_int = rt_core_as_heap_int(left);
+    RtCoreWideInt* right_int = rt_core_as_heap_int(right);
+    RtCoreUInt* left_uint = rt_core_as_heap_uint(left);
+    RtCoreUInt* right_uint = rt_core_as_heap_uint(right);
     if (left_float || right_float) {
-        double a = left_float ? left_float->value : (double)left;
-        double b = right_float ? right_float->value : (double)right;
+        double a = left_float ? left_float->value
+            : (left_uint ? (double)left_uint->value : (double)(left_int ? left_int->value : left));
+        double b = right_float ? right_float->value
+            : (right_uint ? (double)right_uint->value : (double)(right_int ? right_int->value : right));
         if (a < b) return -1;
         if (a > b) return 1;
         return 0;
+    }
+    /* T1-L5 D3(A): registered wide/unsigned integer boxes compare by numeric
+     * value against each other and against raw signed scalar operands, never by
+     * their heap pointer address. */
+    if (left_uint || right_uint) {
+        int64_t ls = left_uint ? 0 : (left_int ? left_int->value : left);
+        int64_t rs = right_uint ? 0 : (right_int ? right_int->value : right);
+        if (!left_uint && ls < 0) return -1;
+        if (!right_uint && rs < 0) return 1;
+        uint64_t a = left_uint ? left_uint->value : (uint64_t)ls;
+        uint64_t b = right_uint ? right_uint->value : (uint64_t)rs;
+        return a < b ? -1 : (a > b ? 1 : 0);
+    }
+    if (left_int || right_int) {
+        int64_t a = left_int ? left_int->value : left;
+        int64_t b = right_int ? right_int->value : right;
+        return a < b ? -1 : (a > b ? 1 : 0);
     }
     if (left < right) return -1;
     if (left > right) return 1;
@@ -7622,13 +8606,29 @@ int64_t spl_erased_key_hash(int64_t value) {
             rt_core_is_registered_immortal_ptr((void*)candidate)) {
         uint32_t kind = rt_core_registered_object_kind((void*)candidate);
         if (kind != RT_VALUE_HEAP_STRING && kind != RT_VALUE_HEAP_FLOAT &&
-                kind != RT_VALUE_HEAP_INT && kind != RT_VALUE_HEAP_UINT)
+                kind != RT_VALUE_HEAP_INT && kind != RT_VALUE_HEAP_UINT &&
+                kind != RT_VALUE_HEAP_UNIT)
             spl_erased_key_hash_refuse("heap kind", (unsigned)kind);
         registered_leaf = 1;
     }
     /* Records live in the struct allocation registry, not the immortal one. */
     if (rt_struct_receiver_valid(value, 0, 1))
         spl_erased_key_hash_refuse("struct allocation", 0);
+    RtCoreUnit* boxed_unit = rt_core_as_heap_unit(value);
+    if (boxed_unit) {
+        uint64_t h = boxed_unit->unit_type_id * UINT64_C(0x9E3779B97F4A7C15);
+        int64_t cur = boxed_unit->inner_tagged_val;
+        for (int depth = 0; depth < 31; ++depth) {
+            RtCoreUnit* inner_u = rt_core_as_heap_unit(cur);
+            if (!inner_u) {
+                uint64_t inner_h = (uint64_t)spl_erased_key_hash(cur);
+                return (int64_t)(h ^ (inner_h + UINT64_C(0x554E5431) + (h << 6) + (h >> 2)));
+            }
+            h ^= inner_u->unit_type_id * UINT64_C(0xBF58476D1CE4E5B9);
+            cur = inner_u->inner_tagged_val;
+        }
+        return (int64_t)h;
+    }
     if (rt_core_as_string(value)) return rt_hash_text(value);
     RtCoreFloat* boxed_float = rt_core_as_heap_float(value);
     if (boxed_float) {
@@ -7703,6 +8703,9 @@ int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step) {
                 }
                 out->len = k;
             }
+            if (out->len > 0 && !(out->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+                core_array_retain_num_boxes((const int64_t*)out->data, out->len);
+            }
         }
         return (int64_t)(uintptr_t)result;
     }
@@ -7742,8 +8745,7 @@ int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step) {
                 i += w;
             }
         }
-        RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)out_len + 1);
-        if (!out) return rt_core_nil();
+        RtCoreString* out = (RtCoreString*)rt_oom_malloc("text slice", sizeof(RtCoreString) + (size_t)out_len + 1);
         out->kind = RT_VALUE_HEAP_STRING;
         out->reserved = 0;
         out->len = out_len;
@@ -8015,8 +9017,7 @@ int64_t rt_string_rfind(int64_t value, int64_t needle) {
 }
 
 int64_t rt_mutex_new(int64_t initial) {
-    RtCoreMutex* mutex = (RtCoreMutex*)rt_observed_calloc_v1(1, sizeof(RtCoreMutex));
-    if (!mutex) return rt_core_nil();
+    RtCoreMutex* mutex = (RtCoreMutex*)rt_oom_calloc("mutex", 1, sizeof(RtCoreMutex));
     mutex->kind = RT_VALUE_HEAP_MUTEX;
     atomic_flag_clear(&mutex->lock);
     mutex->value = initial;
@@ -8152,8 +9153,7 @@ static int64_t rt_core_rwlock_snapshot(int64_t handle, int exclusive, int blocki
 }
 
 int64_t rt_rwlock_new(int64_t initial) {
-    RtCoreRwLock* rw = (RtCoreRwLock*)rt_observed_calloc_v1(1, sizeof(RtCoreRwLock));
-    if (!rw) return rt_core_nil();
+    RtCoreRwLock* rw = (RtCoreRwLock*)rt_oom_calloc("rwlock", 1, sizeof(RtCoreRwLock));
     if ((((uintptr_t)rw) & RT_VALUE_TAG_MASK) != 0) {
         free(rw);
         return rt_core_nil();
@@ -8240,8 +9240,7 @@ static int rt_string_promote_raw_receiver(int64_t value, int64_t* out);
 
 static int64_t rt_string_ascii_case(int64_t value, int to_lower) {
     RT_STRING_RECV_OR_PROMOTE(s, value, rt_core_nil(), rt_string_ascii_case(promoted, to_lower))
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)s->len + 1);
-    if (!out) return rt_core_nil();
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("string ascii case", sizeof(RtCoreString) + (size_t)s->len + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = s->len;
@@ -8483,7 +9482,7 @@ static int64_t spl_core_slot_value(const RtCoreArray* array, int64_t i) {
         return rt_value_float(((const double*)array->data)[i]);
     }
     if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
-        return rt_value_int(((const int64_t*)array->data)[i]);
+        return rt_core_value_u64_compact(((const int64_t*)array->data)[i]);
     }
     return ((const int64_t*)array->data)[i];
 }
@@ -8500,8 +9499,7 @@ int64_t rt_string_join(int64_t array_value, int64_t separator) {
     if (!array || !sep) return rt_core_nil();
     RtCoreString** items = NULL;
     if (array->len > 0) {
-        items = (RtCoreString**)rt_observed_malloc_v1((size_t)array->len * sizeof(RtCoreString*));
-        if (!items) return rt_core_nil();
+        items = (RtCoreString**)rt_oom_malloc("string join", (size_t)array->len * sizeof(RtCoreString*));
     }
     uint64_t total = 0;
     for (int64_t i = 0; i < array->len; i++) {
@@ -8513,11 +9511,7 @@ int64_t rt_string_join(int64_t array_value, int64_t separator) {
         if (item) total += item->len;
         if (i + 1 < array->len) total += sep->len;
     }
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)total + 1);
-    if (!out) {
-        free(items);
-        return rt_core_nil();
-    }
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("string join", sizeof(RtCoreString) + (size_t)total + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = total;
@@ -8571,8 +9565,7 @@ int64_t rt_array_join_any(int64_t array_value, int64_t separator) {
      * once, then join those handles. */
     int64_t* rendered = NULL;
     if ((array->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) && array->len > 0) {
-        rendered = (int64_t*)rt_observed_malloc_v1((size_t)array->len * sizeof(int64_t));
-        if (!rendered) return rt_string_new(NULL, 0);
+        rendered = (int64_t*)rt_oom_malloc("array join", (size_t)array->len * sizeof(int64_t));
         for (int64_t i = 0; i < array->len; i++) {
             int64_t value = spl_core_slot_value(array, i);
             rendered[i] = rt_to_string(value);
@@ -8594,8 +9587,7 @@ int64_t rt_array_join_any(int64_t array_value, int64_t separator) {
             total += sep_len;
         }
     }
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + total + 1);
-    if (!out) goto done;
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("array join", sizeof(RtCoreString) + total + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = (uint64_t)total;
@@ -8779,8 +9771,7 @@ int64_t rt_option_float_tag(int64_t value) {
 }
 
 static int64_t rt_enum_new_raw_f64_option(int64_t bits) {
-    RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
-    if (!value) return rt_core_nil();
+    RtCoreEnum* value = (RtCoreEnum*)rt_oom_calloc("enum", 1, sizeof(RtCoreEnum));
     value->kind = RT_VALUE_HEAP_ENUM;
     value->enum_id = (uint32_t)RT_OPTION_ENUM_ID;
     value->discriminant = 0;
@@ -8981,11 +9972,10 @@ int64_t rt_string_repeat(int64_t value, int64_t count) {
     if (count == 1) return value;
 
     uint64_t n = (uint64_t)count;
-    if (s->len != 0 && n > (uint64_t)SIZE_MAX / s->len) return rt_core_nil();
+    if (n > ((uint64_t)SIZE_MAX - sizeof(RtCoreString) - 1) / s->len) rt_oom_panic_size("string repeat", count, s->len);
     uint64_t out_len = s->len * n;
 
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)out_len + 1);
-    if (!out) return rt_core_nil();
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("string repeat", sizeof(RtCoreString) + (size_t)out_len + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = out_len;
@@ -9095,6 +10085,14 @@ int64_t rt_string_char_count(int64_t value) {
  * char::to_digit(10) accepts ASCII digits only, so the two lanes agree on
  * every input, non-ASCII included. Never a silent 0. */
 int64_t rt_string_to_digit(int64_t value) {
+    if (rt_core_is_special(value)) {
+        uint64_t sp = rt_core_special_payload(value);
+        if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
+            uint64_t cp = sp & 0x1FFFFFULL;
+            if (cp >= '0' && cp <= '9') return rt_option_some(rt_value_int((int64_t)(cp - '0')));
+            return rt_option_none();
+        }
+    }
     RT_STRING_RECV_OR_PROMOTE(s, value, rt_option_none(), rt_string_to_digit(promoted))
     if (s->len != 1) return rt_option_none();
     unsigned char c = (unsigned char)s->data[0];
@@ -9106,8 +10104,7 @@ int64_t rt_string_to_digit(int64_t value) {
 int64_t rt_string_capitalize(int64_t value) {
     RT_STRING_RECV_OR_PROMOTE(s, value, value, rt_string_capitalize(promoted))
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string capitalize", (size_t)s->len);
     uint64_t first = rt_utf8_width(s->data, 0, s->len);
     for (uint64_t i = 0; i < s->len; i++) {
         unsigned char c = (unsigned char)s->data[i];
@@ -9123,8 +10120,7 @@ int64_t rt_string_capitalize(int64_t value) {
 int64_t rt_string_swapcase(int64_t value) {
     RT_STRING_RECV_OR_PROMOTE(s, value, value, rt_string_swapcase(promoted))
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string swapcase", (size_t)s->len);
     for (uint64_t i = 0; i < s->len; i++) {
         unsigned char c = (unsigned char)s->data[i];
         if (c >= 'A' && c <= 'Z') out[i] = rt_ascii_lower(c);
@@ -9142,8 +10138,7 @@ int64_t rt_string_swapcase(int64_t value) {
 int64_t rt_string_title(int64_t value) {
     RT_STRING_RECV_OR_PROMOTE(s, value, value, rt_string_title(promoted))
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string title", (size_t)s->len);
     int capitalize_next = 1;
     for (uint64_t i = 0; i < s->len; i++) {
         unsigned char c = (unsigned char)s->data[i];
@@ -9231,8 +10226,7 @@ int64_t rt_string_squeeze(int64_t value, int64_t set) {
     RT_STRING_RECV_OR_PROMOTE(s, value, value, rt_string_squeeze(promoted, set))
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
     RtCoreString* set_s = rt_core_as_string(set);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string squeeze", (size_t)s->len);
     uint64_t out_len = 0;
     uint64_t prev_off = 0, prev_w = 0; /* previous character, empty until set */
     for (uint64_t i = 0; i < s->len;) {
@@ -9309,8 +10303,7 @@ int64_t rt_string_pad_left(int64_t value, int64_t width, int64_t pad) {
     uint64_t n = (uint64_t)(width - current);
     uint64_t npw = rt_checked_mul_u64(n, pw, "rt_string_pad_left: length overflow");
     uint64_t out_len = rt_checked_add_u64(npw, s->len, "rt_string_pad_left: length overflow");
-    char* out = (char*)rt_observed_malloc_v1((size_t)out_len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string pad left", (size_t)out_len);
     for (uint64_t i = 0; i < n; i++) memcpy(out + i * pw, pc, (size_t)pw);
     memcpy(out + n * pw, s->data, (size_t)s->len);
     int64_t result = rt_string_new((const uint8_t*)out, out_len);
@@ -9327,8 +10320,7 @@ int64_t rt_string_pad_right(int64_t value, int64_t width, int64_t pad) {
     uint64_t n = (uint64_t)(width - current);
     uint64_t npw = rt_checked_mul_u64(n, pw, "rt_string_pad_right: length overflow");
     uint64_t out_len = rt_checked_add_u64(s->len, npw, "rt_string_pad_right: length overflow");
-    char* out = (char*)rt_observed_malloc_v1((size_t)out_len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string pad right", (size_t)out_len);
     memcpy(out, s->data, (size_t)s->len);
     for (uint64_t i = 0; i < n; i++) memcpy(out + s->len + i * pw, pc, (size_t)pw);
     int64_t result = rt_string_new((const uint8_t*)out, out_len);
@@ -9348,8 +10340,7 @@ int64_t rt_string_center(int64_t value, int64_t width, int64_t pad) {
     uint64_t lr_pw = rt_checked_mul_u64(rt_checked_add_u64(left, right, "rt_string_center: length overflow"),
                                          pw, "rt_string_center: length overflow");
     uint64_t out_len = rt_checked_add_u64(lr_pw, s->len, "rt_string_center: length overflow");
-    char* out = (char*)rt_observed_malloc_v1((size_t)out_len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string center", (size_t)out_len);
     uint64_t o = 0;
     for (uint64_t i = 0; i < left; i++, o += pw) memcpy(out + o, pc, (size_t)pw);
     memcpy(out + o, s->data, (size_t)s->len); o += s->len;
@@ -9368,8 +10359,7 @@ int64_t rt_string_zfill(int64_t value, int64_t width) {
     uint64_t sign = (s->len > 0 && (s->data[0] == '+' || s->data[0] == '-')) ? 1 : 0;
     uint64_t zeros = (uint64_t)(width - current);
     uint64_t out_len = rt_checked_add_u64(s->len, zeros, "rt_string_zfill: length overflow");
-    char* out = (char*)rt_observed_malloc_v1((size_t)out_len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string zfill", (size_t)out_len);
     if (sign) out[0] = s->data[0];
     memset(out + sign, '0', (size_t)zeros);
     memcpy(out + sign + zeros, s->data + sign, (size_t)(s->len - sign));
@@ -9474,8 +10464,7 @@ static int64_t spl_core_array_value_at(SplArray* a, int64_t idx) {
 /* Reverse the CHARACTERS of a runtime string (helper, no receiver check). */
 static int64_t rt_string_reverse_chars(RtCoreString* s) {
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return rt_core_nil();
+    char* out = (char*)rt_oom_malloc("string reverse chars", (size_t)s->len);
     uint64_t o = s->len;
     for (uint64_t i = 0; i < s->len;) {
         uint64_t w = rt_utf8_width(s->data, i, s->len);
@@ -9949,38 +10938,26 @@ static int rt_sorted_value_cmp(int64_t a, int64_t b) {
         if (text_a->len == text_b->len) return 0;
         return text_a->len < text_b->len ? -1 : 1;
     }
-    RtCoreUInt* unsigned_a = rt_core_as_heap_uint(a);
-    RtCoreUInt* unsigned_b = rt_core_as_heap_uint(b);
-    if (unsigned_a && unsigned_b) {
-        return (unsigned_a->value > unsigned_b->value) -
-               (unsigned_a->value < unsigned_b->value);
-    }
-    if (unsigned_a && rt_core_is_int(b)) {
-        int64_t integer_b = rt_core_as_int(b);
-        if (integer_b < 0) return 1;
-        return (unsigned_a->value > (uint64_t)integer_b) -
-               (unsigned_a->value < (uint64_t)integer_b);
-    }
-    if (unsigned_b && rt_core_is_int(a)) {
-        int64_t integer_a = rt_core_as_int(a);
-        if (integer_a < 0) return -1;
-        return ((uint64_t)integer_a > unsigned_b->value) -
-               ((uint64_t)integer_a < unsigned_b->value);
-    }
-    int integer_a = rt_core_is_int(a);
-    int integer_b = rt_core_is_int(b);
+    uint32_t ka = spl_core_heap_int_kind(a), kb = spl_core_heap_int_kind(b);
+    uint64_t ua, ub;
+    int xu, yu;
+    int int_a = spl_core_int_operand(a, ka, &ua, &xu);
+    int int_b = spl_core_int_operand(b, kb, &ub, &yu);
     int float_a = rt_core_is_float(a);
     int float_b = rt_core_is_float(b);
-    if (integer_a && integer_b) {
-        int64_t x = rt_core_as_int(a), y = rt_core_as_int(b);
-        return (x > y) - (x < y);
+    if (int_a && int_b) {
+        int a_neg = !xu && (int64_t)ua < 0;
+        int b_neg = !yu && (int64_t)ub < 0;
+        if (a_neg != b_neg) return a_neg ? -1 : 1;
+        if (a_neg) return ((int64_t)ua > (int64_t)ub) - ((int64_t)ua < (int64_t)ub);
+        return (ua > ub) - (ua < ub);
     }
     if (float_a && float_b) {
         double x = rt_core_as_float(a), y = rt_core_as_float(b);
         return (x > y) - (x < y); /* NaN compares Equal, as in Rust. */
     }
-    if (integer_a && float_b) return -1;
-    if (float_a && integer_b) return 1;
+    if (int_a && float_b) return -1;
+    if (float_a && int_b) return 1;
     return 0;
 }
 
@@ -10098,7 +11075,13 @@ int64_t rt_take(int64_t receiver, int64_t n) {
         int64_t take = n < len ? n : len;
         SplArray* out = rt_array_new(take > 0 ? take : 0);
         if (!out) return rt_core_nil();
-        for (int64_t i = 0; i < take; i++) rt_array_push(out, spl_core_array_value_at(arr, i));
+        RtCoreArray* src_a = rt_core_array_ptr(arr);
+        int retain_num = src_a && !(src_a->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED));
+        for (int64_t i = 0; i < take; i++) {
+            int64_t elem = spl_core_array_value_at(arr, i);
+            if (retain_num) rt_num_box_rc_retain(elem);
+            rt_array_push(out, elem);
+        }
         return (int64_t)(uintptr_t)out;
     }
     RtCoreString* s = rt_core_as_string(receiver);
@@ -10120,7 +11103,13 @@ int64_t rt_drop(int64_t receiver, int64_t n) {
         int64_t start = n < len ? n : len;
         SplArray* out = rt_array_new(len - start > 0 ? len - start : 0);
         if (!out) return rt_core_nil();
-        for (int64_t i = start; i < len; i++) rt_array_push(out, spl_core_array_value_at(arr, i));
+        RtCoreArray* src_a = rt_core_array_ptr(arr);
+        int retain_num = src_a && !(src_a->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED));
+        for (int64_t i = start; i < len; i++) {
+            int64_t elem = spl_core_array_value_at(arr, i);
+            if (retain_num) rt_num_box_rc_retain(elem);
+            rt_array_push(out, elem);
+        }
         return (int64_t)(uintptr_t)out;
     }
     RtCoreString* s = rt_core_as_string(receiver);
@@ -10145,10 +11134,9 @@ int64_t rt_string_sorted(int64_t value) {
     /* Collect codepoint spans, insertion-sort them by codepoint value, emit. */
     uint64_t n = 0;
     for (uint64_t i = 0; i < s->len; i += rt_utf8_width(s->data, i, s->len)) n++;
-    uint64_t* off = (uint64_t*)rt_observed_malloc_v1((size_t)n * sizeof(uint64_t));
-    uint64_t* wid = (uint64_t*)rt_observed_malloc_v1((size_t)n * sizeof(uint64_t));
-    uint32_t* cp  = (uint32_t*)rt_observed_malloc_v1((size_t)n * sizeof(uint32_t));
-    if (!off || !wid || !cp) { free(off); free(wid); free(cp); return value; }
+    uint64_t* off = (uint64_t*)rt_oom_malloc("string sorted", (size_t)n * sizeof(uint64_t));
+    uint64_t* wid = (uint64_t*)rt_oom_malloc("string sorted", (size_t)n * sizeof(uint64_t));
+    uint32_t* cp  = (uint32_t*)rt_oom_malloc("string sorted", (size_t)n * sizeof(uint32_t));
     uint64_t k = 0;
     for (uint64_t i = 0; i < s->len;) {
         uint64_t w = rt_utf8_width(s->data, i, s->len);
@@ -10169,8 +11157,7 @@ int64_t rt_string_sorted(int64_t value) {
         while (j >= 0 && cp[j] > c) { off[j+1] = off[j]; wid[j+1] = wid[j]; cp[j+1] = cp[j]; j--; }
         off[j+1] = o; wid[j+1] = w; cp[j+1] = c;
     }
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) { free(off); free(wid); free(cp); return value; }
+    char* out = (char*)rt_oom_malloc("string sorted", (size_t)s->len);
     uint64_t o = 0;
     for (uint64_t i = 0; i < n; i++) { memcpy(out + o, s->data + off[i], (size_t)wid[i]); o += wid[i]; }
     int64_t result = rt_string_new((const uint8_t*)out, o);
@@ -10242,8 +11229,7 @@ int64_t rt_string_replace_first(int64_t value, int64_t pattern, int64_t replacem
         if (memcmp(s->data + i, p->data, (size_t)p->len) != 0) continue;
         uint64_t out_len = rt_checked_add_u64(s->len - p->len, r->len,
                                                "rt_string_replace_first: length overflow");
-        char* out = (char*)rt_observed_malloc_v1((size_t)out_len > 0 ? (size_t)out_len : 1);
-        if (!out) return value;
+        char* out = (char*)rt_oom_malloc("string replace first", (size_t)out_len > 0 ? (size_t)out_len : 1);
         memcpy(out, s->data, (size_t)i);
         memcpy(out + i, r->data, (size_t)r->len);
         memcpy(out + i + r->len, s->data + i + p->len, (size_t)(s->len - i - p->len));
@@ -10290,14 +11276,13 @@ int64_t rt_string_replace(int64_t value, int64_t old_value, int64_t new_value) {
     uint64_t out_len = s->len;
     if (new_s->len >= old_s->len) {
         uint64_t growth = new_s->len - old_s->len;
-        if (growth > (UINT64_MAX - out_len) / count) return rt_core_nil();
+        if (growth > (UINT64_MAX - out_len) / count) rt_oom_panic_size("string replace", (int64_t)count, growth);
         out_len += count * growth;
     } else {
         out_len -= count * (old_s->len - new_s->len);
     }
-    if (out_len > SIZE_MAX - sizeof(RtCoreString) - 1) return rt_core_nil();
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)out_len + 1);
-    if (!out) return rt_core_nil();
+    if (out_len > SIZE_MAX - sizeof(RtCoreString) - 1) rt_oom_panic("string replace", out_len);
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("string replace", sizeof(RtCoreString) + (size_t)out_len + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = out_len;
@@ -10399,8 +11384,7 @@ int64_t rt_string_to_int(int64_t value) {
     char* buf = stack_buf;
     if (s->len >= sizeof(stack_buf)) {
         if (s->len > SIZE_MAX - 1) return 0;
-        buf = (char*)rt_observed_malloc_v1((size_t)s->len + 1);
-        if (!buf) return 0;
+        buf = (char*)rt_oom_malloc("string to int", (size_t)s->len + 1);
     }
     if (s->len > 0) memcpy(buf, s->data, (size_t)s->len);
     buf[s->len] = '\0';
@@ -10441,6 +11425,15 @@ int64_t rt_to_int_dynamic(int64_t value) {
  * which for a tagged int is `n << 3` -- the JIT inflate decoder read every
  * byte 8x too large. Twin: Rust runtime value/collections.rs. */
 int64_t rt_any_to_int(int64_t value) {
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u) break;
+        if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31) {
+            fputs("error: semantic: type mismatch: cannot cast unit to i64\n", stderr);
+            exit(1);
+        }
+        value = u->inner_tagged_val;
+    }
     if (rt_core_as_string(value)) return rt_string_to_int(value);
     if (rt_value_is_float(value)) return (int64_t)rt_value_as_float(value);
     return rt_value_unbox_int(value);
@@ -10457,16 +11450,178 @@ int64_t rt_any_to_int_opt(int64_t value) {
     return rt_value_int(rt_any_to_int(value));
 }
 
-/* `v as <int>` with `v: any`: rt_any_to_int, except TEXT takes the CAST
- * contract of rt_value_as_int (one code point -> that code point, longer text
- * -> lenient parse) instead of the `.to_i64()` parse. `char_at` has no static
- * return type, so `s.char_at(i) as i64` lands here; the parse turned every
- * ASCII digit into its value (doc/08_tracking/bug/
- * char_at_as_i64_parses_digit_jit_ppm_header_2026-11-23.md).
- * Twin: Rust runtime value/collections.rs. */
+/* `v as <int>` with `v: any`: rt_any_to_int, except TEXT takes the strict
+ * cast contract of rt_any_cast_int_checked(value, 64) (one well-formed UTF-8
+ * code point -> that code point; empty, multi-char, or ill-formed text ->
+ * interpreter's type error, exit 1). `expr_dispatch.spl` routes `any as <int>`
+ * here on the pure-Simple native lane; `.to_i64()` / `int(x)` route to
+ * `rt_any_to_int` instead.
+ * Note: diverges intentionally from legacy Rust `rt_any_cast_int`, because
+ * Rust `lowering_expr_ops.rs` already routes `any as <int>` to
+ * `rt_any_cast_int_checked` and `collection_tests.rs` pins the old parse.
+ * Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn */
+int64_t rt_any_cast_int_checked(int64_t value, int64_t target);
 int64_t rt_any_cast_int(int64_t value) {
-    if (rt_core_as_string(value)) return rt_value_as_int(value);
+    if (rt_core_as_string(value)) return rt_any_cast_int_checked(value, 64);
     return rt_any_to_int(value);
+}
+
+/* `v as <int>` where `v` is text or `any`: text must be exactly one character,
+ * other text and `nil` are the interpreter's type error (exit 1). `target` is
+ * the width of the integer type, negative for an unsigned one.
+ * Twin: Rust runtime value/collections.rs. */
+int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u) break;
+        if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31) {
+            fprintf(stderr, "error: semantic: type mismatch: cannot cast unit to %c%d\n",
+                    target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
+            exit(1);
+        }
+        value = u->inner_tagged_val;
+    }
+    if (rt_value_is_nil(value)) {
+        fprintf(stderr, "error: semantic: type mismatch: cannot cast nil to %c%d\n",
+                target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
+        exit(1);
+    }
+    if (rt_core_is_special(value)) {
+        uint64_t sp = rt_core_special_payload(value);
+        if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
+            return (int64_t)(sp & 0x1FFFFFULL);
+        }
+    }
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (e) {
+        if (e->enum_id == 1u) {
+            fprintf(stderr, "error: semantic: type mismatch: cannot cast an optional `T?` to %c%d\n",
+                    target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
+            exit(1);
+        }
+        return (int64_t)e->discriminant;
+    }
+    if (target == -64 && rt_value_is_float(value)) {
+        double f = rt_value_as_float(value);
+        return f >= 0.0 ? (int64_t)(uint64_t)f : (int64_t)f;
+    }
+    RtCoreString* s = rt_core_as_string(value);
+    if (!s) return rt_any_to_int(value);
+    if (spl_utf8_well_formed((const uint8_t*)s->data, (size_t)s->len) &&
+        rt_string_char_count(value) == 1) {
+        return rt_string_char_code_at(value, 0);
+    }
+    fprintf(stderr, "error: semantic: type mismatch: cannot cast str to %c%d\n",
+            target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
+    exit(1);
+}
+
+/* `v as f64` / `v as f32` where `v` is `any`:
+ * - bits > 0 (32/64, explicit cast): accepts float, wide u64, signed int, bool.
+ * - bits < 0 (-32/-64, implicit scalar slot): accepts float, wide u64, signed int;
+ *   stops on bool/str/nil with exit 1.
+ * Twin: Rust runtime value/collections.rs. */
+int64_t rt_any_cast_float_checked(int64_t value, int64_t bits) {
+    int allow_bool = bits > 0;
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u) break;
+        if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31) {
+            fprintf(stderr, "error: semantic: type mismatch: cannot %s unit to f%d\n",
+                    allow_bool ? "cast" : "convert", (int)(bits < 0 ? -bits : bits));
+            exit(1);
+        }
+        value = u->inner_tagged_val;
+    }
+    if (rt_value_is_float(value)) {
+        return value;
+    }
+    RtCoreUInt* u = rt_core_as_heap_uint(value);
+    if (u) {
+        return rt_value_float((double)u->value);
+    }
+    RtCoreWideInt* n = rt_core_as_heap_int(value);
+    if (n) {
+        return rt_value_float((double)n->value);
+    }
+    if (rt_core_is_int(value)) {
+        return rt_value_float((double)rt_core_as_int(value));
+    }
+    if (allow_bool && rt_value_is_bool(value)) {
+        return rt_value_float(rt_value_as_bool(value) ? 1.0 : 0.0);
+    }
+    const char* kind = "any";
+    if (rt_value_is_nil(value)) {
+        kind = "nil";
+    } else if (rt_value_is_bool(value)) {
+        kind = "bool";
+    } else if (rt_core_as_string(value)) {
+        kind = "str";
+    }
+    fprintf(stderr, "error: semantic: type mismatch: cannot %s %s to f%d\n",
+            allow_bool ? "cast" : "convert", kind, (int)(bits < 0 ? -bits : bits));
+    exit(1);
+}
+
+/* Convert a `char`-typed runtime value to an owned single-character UTF-8 string.
+ * Always copies strings via rt_string_new so callers may safely free the result.
+ * Twin: Rust runtime value/collections.rs. */
+int64_t rt_char_to_string(int64_t value) {
+    if (rt_value_is_nil(value)) return rt_core_from_special(RT_VALUE_SPECIAL_NIL);
+    RtCoreString* s = rt_core_as_string(value);
+    if (s) return rt_string_new((const uint8_t*)s->data, (uint64_t)s->len);
+    if (rt_core_is_special(value)) {
+        uint64_t sp = rt_core_special_payload(value);
+        if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
+            return rt_char_from_code((int64_t)(sp & 0x1FFFFFULL));
+        }
+        return rt_core_from_special(RT_VALUE_SPECIAL_NIL);
+    }
+    uint64_t raw = (uint64_t)value;
+    if (rt_core_is_int(value) && raw <= 0x10FFFFULL) {
+        return rt_char_from_code((int64_t)raw);
+    }
+    uint64_t tag = raw & RT_VALUE_TAG_MASK;
+    if ((tag == RT_VALUE_TAG_FLOAT || tag == RT_VALUE_TAG_HEAP) &&
+        !rt_core_as_array(value) && !rt_core_as_dict(value) && !rt_core_as_enum(value) &&
+        !rt_core_as_heap_float(value) && !rt_core_as_heap_int(value) &&
+        !rt_core_as_heap_uint(value) && !rt_core_as_closure(value) &&
+        raw <= 0x10FFFFULL) {
+        return rt_char_from_code((int64_t)raw);
+    }
+    return rt_core_from_special(RT_VALUE_SPECIAL_NIL);
+}
+/* Final values of `&mut` parameters, by parameter position: the callee leaves
+ * them right before it returns, the caller takes them before any other call.
+ * Twin: Rust runtime value/collections.rs. */
+#define RT_MUT_PARAM_MAX 64
+static _Thread_local int64_t rt_mut_param_values[RT_MUT_PARAM_MAX];
+static _Thread_local unsigned char rt_mut_param_left[RT_MUT_PARAM_MAX];
+
+static int64_t* rt_mut_param_slot(int64_t index) {
+    if (index < 0 || index >= RT_MUT_PARAM_MAX) {
+        fprintf(stderr, "Runtime error: a `&mut` parameter must be one of the first %d parameters.\n", RT_MUT_PARAM_MAX);
+        exit(70);
+    }
+    return &rt_mut_param_values[index];
+}
+
+void rt_mut_param_set(int64_t index, int64_t value) {
+    *rt_mut_param_slot(index) = value;
+    rt_mut_param_left[index] = 1;
+}
+
+/* Once per value. None means that the callee wrote in the caller's own block
+ * and the caller did not know it: the value of an earlier call must never be
+ * stored. */
+int64_t rt_mut_param_take(int64_t index) {
+    int64_t value = *rt_mut_param_slot(index);
+    if (!rt_mut_param_left[index]) {
+        fprintf(stderr, "Runtime error: the called function left no new value for `&mut` parameter %lld.\n", (long long)index + 1);
+        exit(70);
+    }
+    rt_mut_param_left[index] = 0;
+    return value;
 }
 
 /* Task #178 (text3 lane): backs the `int("42")` global builtin's native MIR
@@ -10729,11 +11884,7 @@ void rt_set_args_wide(int argc, const wchar_t** argv) {
         spl_init_args(argc > 0 ? argc : 0, NULL);
         return;
     }
-    char** utf8_argv = (char**)rt_observed_calloc_v1((size_t)argc, sizeof(char*));
-    if (!utf8_argv) {
-        spl_init_args(0, NULL);
-        return;
-    }
+    char** utf8_argv = (char**)rt_oom_calloc("set args wide", (size_t)argc, sizeof(char*));
     for (int i = 0; i < argc; i++) {
         const wchar_t* wide = argv[i];
         if (!wide) {
@@ -10745,11 +11896,7 @@ void rt_set_args_wide(int argc, const wchar_t** argv) {
             utf8_argv[i] = _strdup("");
             continue;
         }
-        char* converted = (char*)rt_observed_malloc_v1((size_t)needed);
-        if (!converted) {
-            utf8_argv[i] = _strdup("");
-            continue;
-        }
+        char* converted = (char*)rt_oom_malloc("set args wide", (size_t)needed);
         WideCharToMultiByte(CP_UTF8, 0, wide, -1, converted, needed, NULL, NULL);
         utf8_argv[i] = converted;
     }
@@ -10913,13 +12060,13 @@ int64_t rt_net_http_plain_local_probe(void) {
  * Memory Operations
  * ================================================================ */
 
-#define STRUCT_ALLOC_REGISTRY_HASH(ptr) rt_core_immortal_hash_ptr(ptr)
+#define STRUCT_ALLOC_REGISTRY_HASH(ptr) rt_pointer_hash(ptr)
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
 #define STRUCT_ALLOC_REGISTRY_TEST_EXPORTS 1
 #endif
 #include "struct_alloc_registry_impl.h"
 
-#define STRUCT_TYPE_REGISTRY_HASH(ptr) rt_core_immortal_hash_ptr(ptr)
+#define STRUCT_TYPE_REGISTRY_HASH(ptr) rt_pointer_hash(ptr)
 #include "struct_type_registry_impl.h"
 
 static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
@@ -10971,7 +12118,7 @@ static int rt_core_raw_register_alloc(void* ptr, size_t size) {
 }
 
 static void* rt_core_alloc_registered(int64_t size, uint64_t ptrmap) {
-    if (size < 0) return NULL;
+    if (size < 0) rt_oom_panic_size("allocation", size, 1);
     const size_t stored = rt_ptrmap_pack((size_t)size, ptrmap);
     if (rt_mem_guard_should_sample((size_t)size)) {
         void* guarded = rt_mem_guard_alloc_sampled((size_t)size);
@@ -10983,21 +12130,16 @@ static void* rt_core_alloc_registered(int64_t size, uint64_t ptrmap) {
              * could not classify a tagged raw root that happened to be
              * sampled, so it refused, and a promoted live graph was reported
              * unpromotable under SIMPLE_MEM_GUARD_RATE. */
-            if (!rt_core_raw_register_alloc(guarded, stored)) {
-                rt_mem_guard_free_sampled(guarded);
-                return NULL;
-            }
+            if (!rt_core_raw_register_alloc(guarded, stored)) rt_oom_panic("allocation registry", (uint64_t)size);
             return guarded;
         }
         /* mmap/mprotect failed (or the slot table is full) -- fall through
          * to the normal allocator below rather than returning NULL for a
          * sampling decision that isn't itself an OOM. */
     }
-    void* ptr = rt_observed_calloc_v1(1, (size_t)size);
-    if (ptr && !rt_core_raw_register_alloc(ptr, stored)) {
-        free(ptr);
-        return NULL;
-    }
+    void* ptr = rt_oom_calloc("allocation", 1, (size_t)size);
+    if (!rt_core_raw_register_alloc(ptr, stored)) rt_oom_panic("allocation registry", (uint64_t)size);
+    spl_mem_limit_on_alloc((size_t)size);
     return ptr;
 }
 
@@ -11022,47 +12164,57 @@ int32_t spl_transient_ptrmap_mode_v1(int32_t mode) {
 }
 
 void* rt_struct_alloc(int64_t size) {
-    if (size <= 0) return NULL;
+    if (size == 0) return NULL;
     void* ptr = rt_alloc(size);
-    if (ptr && !rt_struct_alloc_register(ptr, (size_t)size)) {
-        rt_free(ptr);
-        return NULL;
-    }
+    if (!rt_struct_alloc_register(ptr, (size_t)size)) rt_oom_panic("object registry", (uint64_t)size);
     return ptr;
 }
 
 void* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
     if (size <= 0) return NULL;
-    void* ptr = rt_alloc(size);
-    if (ptr && type_id != 0) {
-        if (!rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
-            rt_free(ptr);
-            return NULL;
-        }
+    size_t actual_bytes = spl_struct_unpack_size((uint64_t)size);
+    if (actual_bytes == 0) return NULL;
+    uint64_t layout = spl_struct_unpack_layout((uint64_t)size);
+    void* ptr = rt_alloc((int64_t)actual_bytes);
+    if (type_id != 0 && !rt_struct_type_register_ptr_full(ptr, (uint64_t)type_id, actual_bytes, layout)) {
+        rt_oom_panic("object registry", (uint64_t)actual_bytes);
     }
     return ptr;
 }
 
 int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
-    if (expected_type_id == 0) return 0;
+    uint64_t expected_nominal = RT_BASIC_NOMINAL_ID((uint64_t)expected_type_id);
+    if (expected_nominal == 0) return 0;
     if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
     uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
     if (ptr < 4096) return 0;
-    uint64_t actual_type_id = 0;
-    if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_type_id)) return 0;
-    return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
+    uint64_t actual_flags = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_flags)) return 0;
+    return RT_BASIC_NOMINAL_ID(actual_flags) == expected_nominal ? 1 : 0;
 }
 
-/* The runtime type id a typed allocation registered for `value`, or 0 when
- * it is not a typed struct. An erased-receiver method call reads it once and
- * compares it with each candidate owner inline. */
+/* The nominal runtime type id (56-bit) a typed allocation registered for `value`
+ * (tag 1), or 0 when untyped/anonymous. Internal tag-5 queries return positive
+ * byte size iff `ptr` was registered with RT_BASIC_KIND_STRUCT; tag-7 queries
+ * return its packed field-kind layout descriptor (0 when unmapped/non-struct). */
 int64_t rt_struct_type_id(int64_t value) {
-    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t tag = ((uintptr_t)value) & (uintptr_t)7;
     uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
     if (ptr < 4096) return 0;
-    uint64_t type_id = 0;
-    if (!rt_struct_type_lookup_ptr((void*)ptr, &type_id)) return 0;
-    return (int64_t)type_id;
+    if (tag == (uintptr_t)RT_STRUCT_VALUE_BYTES_QUERY_TAG) {
+        size_t bytes = 0;
+        if (!rt_struct_value_lookup_info((void*)ptr, &bytes, NULL)) return 0;
+        return (int64_t)bytes;
+    }
+    if (tag == (uintptr_t)RT_STRUCT_VALUE_LAYOUT_QUERY_TAG) {
+        uint64_t layout = 0;
+        if (!rt_struct_value_lookup_info((void*)ptr, NULL, &layout)) return 0;
+        return (int64_t)layout;
+    }
+    if (tag != 1) return 0;
+    uint64_t flags = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &flags)) return 0;
+    return (int64_t)RT_BASIC_NOMINAL_ID(flags);
 }
 
 int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width) {
@@ -11094,7 +12246,7 @@ int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t a
 }
 
 void* rt_realloc(void* ptr, int64_t size) {
-    if (size < 0) return NULL;
+    if (size < 0) rt_oom_panic_size("reallocation", size, 1);
     if (!ptr) return rt_alloc(size);
     size_t persistent_old_size = 0;
     int persistent_tracked = rt_persistent_raw_lookup_size(ptr, &persistent_old_size);
@@ -11115,7 +12267,6 @@ void* rt_realloc(void* ptr, int64_t size) {
             return NULL;
         }
         void* next = rt_struct_alloc(size);
-        if (!next) return NULL;
         if (tracked_found) {
             RtCoreTransientRawAlloc* next_t = rt_core_transient_raw_lookup((uintptr_t)next);
             if (next_t) {
@@ -11125,14 +12276,12 @@ void* rt_realloc(void* ptr, int64_t size) {
             if (tracked_owned) {
                 rt_persistent_raw_unregister(next);
             } else if (!rt_persistent_raw_register(next, (size_t)size)) {
-                rt_free(next);
-                return NULL;
+                rt_oom_panic("allocation registry", (uint64_t)size);
             }
         } else if (persistent_tracked) {
             rt_core_transient_raw_erase(next);
             if (!rt_persistent_raw_register(next, (size_t)size)) {
-                rt_free(next);
-                return NULL;
+                rt_oom_panic("allocation registry", (uint64_t)size);
             }
         }
         memcpy(next, ptr, struct_bytes < (size_t)size ? struct_bytes : (size_t)size);
@@ -11154,18 +12303,14 @@ void* rt_realloc(void* ptr, int64_t size) {
             rt_mem_guard_free_sampled(ptr);
             return NULL;
         }
-        void* next = rt_observed_calloc_v1(1, (size_t)size);
-        if (!next) return NULL;
+        void* next = rt_oom_calloc("reallocation", 1, (size_t)size);
         if (tracked_found) {
             if (!rt_core_transient_raw_register_state(next, (size_t)size, tracked_owned) ||
                     (!tracked_owned && !rt_persistent_raw_register(next, (size_t)size))) {
-                rt_core_transient_raw_erase(next);
-                free(next);
-                return NULL;
+                rt_oom_panic("allocation registry", (uint64_t)size);
             }
         } else if (persistent_tracked && !rt_persistent_raw_register(next, (size_t)size)) {
-            free(next);
-            return NULL;
+            rt_oom_panic("allocation registry", (uint64_t)size);
         }
         memcpy(next, ptr, old_size < (size_t)size ? old_size : (size_t)size);
         rt_persistent_raw_unregister(ptr);
@@ -11178,12 +12323,13 @@ void* rt_realloc(void* ptr, int64_t size) {
             rt_free(ptr);
             return NULL;
         }
-        void* next = rt_observed_realloc_v1(ptr, (size_t)size);
-        if (next && persistent_tracked) {
+        if (!persistent_tracked && !spl_object_entry_forget_v1(ptr, 1)) return NULL;
+        void* next = rt_oom_realloc("reallocation", ptr, (size_t)size);
+        if (persistent_tracked) {
             if ((uintptr_t)next != (uintptr_t)ptr) {
                 rt_persistent_raw_unregister(ptr);
             }
-            (void)rt_persistent_raw_register(next, (size_t)size);
+            if (!rt_persistent_raw_register(next, (size_t)size)) rt_oom_panic("allocation registry", (uint64_t)size);
             if ((size_t)size > persistent_old_size) {
                 memset((uint8_t*)next + persistent_old_size, 0,
                        (size_t)size - persistent_old_size);
@@ -11197,13 +12343,10 @@ void* rt_realloc(void* ptr, int64_t size) {
         free(ptr);
         return NULL;
     }
-    void* next = rt_observed_calloc_v1(1, (size_t)size);
-    if (!next) return NULL;
+    void* next = rt_oom_calloc("reallocation", 1, (size_t)size);
     if (!rt_core_transient_raw_register_state(next, (size_t)size, tracked_owned) ||
             (!tracked_owned && !rt_persistent_raw_register(next, (size_t)size))) {
-        rt_core_transient_raw_erase(next);
-        free(next);
-        return NULL;
+        rt_oom_panic("allocation registry", (uint64_t)size);
     }
     memcpy(next, ptr, tracked_old_size < (size_t)size ? tracked_old_size : (size_t)size);
     rt_persistent_raw_unregister(ptr);
@@ -11213,7 +12356,7 @@ void* rt_realloc(void* ptr, int64_t size) {
 }
 
 void rt_free(void* ptr) {
-    if (!ptr) return;
+    if (!ptr || !spl_object_entry_forget_v1(ptr, 0)) return;
     rt_struct_alloc_unregister(ptr);
     rt_struct_type_unregister_ptr(ptr);
     rt_persistent_raw_unregister(ptr);
@@ -11793,15 +12936,15 @@ static SplArray* rt_core_array_publish_owned_data(RtCoreArray* a) {
 static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_items) {
     int64_t actual_cap = cap > 4 ? cap : 4;
     if (!rt_core_array_capacity_valid(actual_cap, flags)) {
-        return NULL;
+        rt_oom_panic_size("array", actual_cap, (flags & RT_CORE_ARRAY_FLAG_BYTES) ? 1 : 8);
     }
-    RtCoreArray* a = (RtCoreArray*)rt_observed_calloc_v1(1, sizeof(RtCoreArray));
-    if (!a) return NULL;
+    RtCoreArray* a = (RtCoreArray*)rt_oom_calloc("array", 1, sizeof(RtCoreArray));
     a->kind = RT_VALUE_HEAP_ARRAY;
     a->flags = flags;
     a->cap = actual_cap;
     size_t elem_size = (flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
-    a->data = zero_items ? rt_observed_calloc_v1((size_t)actual_cap, elem_size) : rt_observed_malloc_v1((size_t)actual_cap * elem_size);
+    a->data = zero_items ? rt_oom_calloc("array", (size_t)actual_cap, elem_size) : rt_oom_malloc("array", (size_t)actual_cap * elem_size);
+    rt_huge_pages(a->data, (size_t)actual_cap * elem_size);
     return rt_core_array_publish_owned_data(a);
 }
 
@@ -12032,12 +13175,14 @@ void rt_array_free(SplArray* value) {
 #define RT_CORE_DEEP_FREE_ARRAY 2
 #define RT_CORE_DEEP_FREE_REFUSE 3
 #define RT_CORE_DEEP_FREE_DICT 4
+#define RT_CORE_DEEP_FREE_NUMBER 5
+#define RT_CORE_DEEP_FREE_NUM_RC 6
 
 /* Dynamically grows with overflow checks; allocator OOM refuses atomically. */
 
 typedef struct RtCoreDeepFreeNode {
     void* ptr;
-    int kind; /* RT_CORE_DEEP_FREE_STRING or RT_CORE_DEEP_FREE_ARRAY */
+    int kind; /* RT_CORE_DEEP_FREE_{STRING,ARRAY,DICT,NUMBER,NUM_RC} */
 } RtCoreDeepFreeNode;
 
 typedef struct RtCoreDeepFreePlan {
@@ -12148,6 +13293,37 @@ static int rt_core_deep_free_classify(int64_t value, void** out_ptr) {
         }
     }
     return RT_CORE_DEEP_FREE_REFUSE;
+}
+
+/* Classify one element slot for rt_array_free_deep_numbers: accepts ONLY
+ * immediate leaves and non-scoped, non-rc-rooted boxed numeric leaves
+ * (RT_VALUE_HEAP_FLOAT slab/malloc, RT_VALUE_HEAP_INT, RT_VALUE_HEAP_UINT),
+ * distinguishing unrooted fresh boxes (RT_CORE_DEEP_FREE_NUMBER ->
+ * rt_boxed_number_release_fresh) from Wave 5C num-RC-rooted boxes
+ * (RT_CORE_DEEP_FREE_NUM_RC -> rt_num_box_rc_release). Refuses strings,
+ * nested arrays, dicts, enums, closures, transient-scoped boxes, generic
+ * rc-rooted boxes, and unregistered pointers. */
+static int rt_core_deep_free_classify_number_leaf(int64_t value, void** out_ptr) {
+    uintptr_t raw = (uintptr_t)value;
+    *out_ptr = NULL;
+    if (raw < 4096) return RT_CORE_DEEP_FREE_LEAF;
+    if ((raw & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return RT_CORE_DEEP_FREE_LEAF;
+    void* p = (void*)(raw & ~RT_VALUE_TAG_MASK);
+    if (!rt_core_is_registered_immortal_ptr(p)) return RT_CORE_DEEP_FREE_REFUSE;
+    uint32_t kind = rt_core_registered_object_kind(p);
+    if (kind != RT_VALUE_HEAP_FLOAT && kind != RT_VALUE_HEAP_INT && kind != RT_VALUE_HEAP_UINT) {
+        return RT_CORE_DEEP_FREE_REFUSE;
+    }
+    /* RtCoreFloat, RtCoreWideInt, and RtCoreUInt share identical leaf header
+     * layout (kind, transient_scope_id, 8-byte payload). Refuse transient-
+     * scoped or generic RC-rooted boxes so scope/RC owners never see
+     * UAF/double-free; Wave 5C num-RC boxes release one array-owned ref via
+     * rt_num_box_rc_release in phase 2. */
+    if (((const RtCoreFloat*)p)->transient_scope_id != 0) return RT_CORE_DEEP_FREE_REFUSE;
+    if (core_rc_is_rooted(p)) return RT_CORE_DEEP_FREE_REFUSE;
+    *out_ptr = p;
+    if (core_num_rc_is_rooted(p)) return RT_CORE_DEEP_FREE_NUM_RC;
+    return RT_CORE_DEEP_FREE_NUMBER;
 }
 
 /* Shared engine for rt_array_free_deep / rt_dict_free_deep / rt_free_deep.
@@ -12286,6 +13462,74 @@ int64_t rt_array_free_deep(int64_t value) {
     return rt_core_deep_free_run(root, RT_CORE_DEEP_FREE_ARRAY);
 }
 
+/* Dedicated opt-in deep array free for compiler-proven sole-owner lists of
+ * immediates and freshly boxed numeric leaves (RT_VALUE_HEAP_FLOAT slab/malloc,
+ * RT_VALUE_HEAP_INT, RT_VALUE_HEAP_UINT). Two-phase all-or-nothing: refuses (0,
+ * freeing NOTHING) if the root is invalid/rc-rooted or if ANY element is a
+ * string, nested array, dict, enum, closure, transient-scoped box, rc-rooted
+ * box, or internal duplicate/alias. Existing rt_array_free_deep / rt_dict_free_deep
+ * callers remain unchanged and continue refusing boxed numeric leaves. */
+int64_t rt_array_free_deep_numbers(int64_t value) {
+    uintptr_t root_raw = (uintptr_t)value;
+    if (root_raw < 4096) return 0;
+    if ((root_raw & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    RtCoreArray* root = rt_core_as_registered_array(value);
+    if (!root) return 0;
+    if (core_rc_is_rooted(root)) return 0;
+
+    RtCoreDeepFreePlan plan;
+    plan.nodes = NULL;
+    plan.len = 0;
+    plan.cap = 0;
+    plan.seen = NULL;
+    plan.seen_cap = 0;
+    plan.seen_len = 0;
+
+    int refused = 0;
+    if (rt_core_deep_free_seen_insert(&plan, (uintptr_t)root) != 1) refused = 1;
+    if (!refused && !rt_core_deep_free_plan_push(&plan, root, RT_CORE_DEEP_FREE_ARRAY)) refused = 1;
+
+    if (!refused && !(root->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) && root->data) {
+        const int64_t* slots = (const int64_t*)root->data;
+        for (int64_t k = 0; k < root->len; k++) {
+            void* child = NULL;
+            int kind = rt_core_deep_free_classify_number_leaf(slots[k], &child);
+            if (kind == RT_CORE_DEEP_FREE_LEAF) continue;
+            if (kind != RT_CORE_DEEP_FREE_NUMBER && kind != RT_CORE_DEEP_FREE_NUM_RC) {
+                refused = 1;
+                break;
+            }
+            if (rt_core_deep_free_seen_insert(&plan, (uintptr_t)child) != 1) {
+                refused = 1;
+                break;
+            }
+            if (!rt_core_deep_free_plan_push(&plan, child, kind)) {
+                refused = 1;
+                break;
+            }
+        }
+    }
+
+    if (!refused) {
+        if (rt_core_unregister_array(root)) {
+            core_aux_array_data_free(root);
+            free(root);
+        }
+        for (size_t i = 1; i < plan.len; i++) {
+            int64_t tagged = (int64_t)(((uintptr_t)plan.nodes[i].ptr) | RT_VALUE_TAG_HEAP);
+            if (plan.nodes[i].kind == RT_CORE_DEEP_FREE_NUM_RC) {
+                (void)rt_num_box_rc_release(tagged);
+            } else {
+                (void)rt_boxed_number_release_fresh(tagged);
+            }
+        }
+    }
+
+    free(plan.nodes);
+    free(plan.seen);
+    return refused ? 0 : 1;
+}
+
 /* ===========================================================================
  * rt_dict_free_deep -- deep (recursive) dict free
  * ===========================================================================
@@ -12416,6 +13660,13 @@ typedef struct RtCoreRcSet {
 } RtCoreRcSet;
 
 SPL_BSS_SECTION("spl_core_rc") static RtCoreRcSet rt_core_rc_table = {0};
+
+/* Dedicated pointer-keyed side-table RC for boxed numeric leaves
+ * (RtCoreFloat, RtCoreWideInt, RtCoreUInt). Isolated from rt_core_rc_table
+ * and SIMPLE_NATIVE_TEXT_RC so default AOT builds reclaim overwritten boxed
+ * numbers without changing sizeof(RtCoreFloat) == 16 or colliding with
+ * text/container graph RC. Guarded by rt_core_heap_lifecycle_lock. */
+SPL_BSS_SECTION("spl_core_rc") static RtCoreRcSet rt_core_num_rc_table = {0};
 
 static uint32_t* core_rc_set_find(RtCoreRcSet* set, uintptr_t p) {
     if (set->cap == 0) return NULL;
@@ -12728,18 +13979,70 @@ static int core_rc_owned(const RtCoreRcNode* n, uint32_t allowed_scope) {
     return !tag || *tag == 0 || *tag == allowed_scope;
 }
 
+#define RT_CORE_RC_WALK_INLINE_CAP 16
+
 typedef struct RtCoreRcWalk {
     RtCoreRcNode* nodes;
     size_t len;
     size_t cap;
     RtCoreRcSet seen;
+    RtCoreRcNode inline_nodes[RT_CORE_RC_WALK_INLINE_CAP];
 } RtCoreRcWalk;
 
+static inline void core_rc_walk_init(RtCoreRcWalk* w) {
+    w->nodes = NULL;
+    w->len = 0;
+    w->cap = 0;
+    w->seen = (RtCoreRcSet){0};
+}
+
+static inline RtCoreRcNode* core_rc_walk_items(RtCoreRcWalk* w) {
+    return w->nodes ? w->nodes : w->inline_nodes;
+}
+
+static inline int core_rc_walk_contains(RtCoreRcWalk* w, uintptr_t ptr) {
+    if (!w->nodes) {
+        for (size_t i = 0; i < w->len; i++) {
+            if ((uintptr_t)w->inline_nodes[i].ptr == ptr) return 1;
+        }
+        return 0;
+    }
+    return core_rc_set_find(&w->seen, ptr) != NULL;
+}
+
 static int core_rc_walk_push(RtCoreRcWalk* w, RtCoreRcNode n) {
-    if (core_rc_set_find(&w->seen, (uintptr_t)n.ptr)) return 1;
+    if (core_rc_walk_contains(w, (uintptr_t)n.ptr)) return 1;
+    if (!w->nodes) {
+        if (w->len < RT_CORE_RC_WALK_INLINE_CAP) {
+            w->inline_nodes[w->len++] = n;
+            return 1;
+        }
+        size_t next = RT_CORE_RC_WALK_INLINE_CAP * 4;
+        RtCoreRcNode* fresh = (RtCoreRcNode*)malloc(next * sizeof(RtCoreRcNode));
+        if (!fresh) return 0;
+        RtCoreRcSet seen = {0};
+        for (size_t i = 0; i < w->len; i++) {
+            if (!core_rc_set_insert(&seen, (uintptr_t)w->inline_nodes[i].ptr, 1)) {
+                free(fresh);
+                core_rc_set_free(&seen);
+                return 0;
+            }
+        }
+        if (!core_rc_set_insert(&seen, (uintptr_t)n.ptr, 1)) {
+            free(fresh);
+            core_rc_set_free(&seen);
+            return 0;
+        }
+        memcpy(fresh, w->inline_nodes, w->len * sizeof(RtCoreRcNode));
+        w->nodes = fresh;
+        w->cap = next;
+        w->seen = seen;
+        w->nodes[w->len++] = n;
+        return 1;
+    }
     if (!core_rc_set_insert(&w->seen, (uintptr_t)n.ptr, 1)) return 0;
     if (w->len == w->cap) {
-        size_t next = w->cap == 0 ? 32 : w->cap * 2;
+        size_t next = w->cap * 2;
         RtCoreRcNode* fresh = (RtCoreRcNode*)realloc(w->nodes, next * sizeof(RtCoreRcNode));
         if (!fresh) return 0;
         w->nodes = fresh;
@@ -12750,9 +14053,11 @@ static int core_rc_walk_push(RtCoreRcWalk* w, RtCoreRcNode n) {
 }
 
 static void core_rc_walk_free(RtCoreRcWalk* w) {
-    free(w->nodes);
-    core_rc_set_free(&w->seen);
-    *w = (RtCoreRcWalk){0};
+    if (w->nodes) {
+        free(w->nodes);
+        core_rc_set_free(&w->seen);
+    }
+    core_rc_walk_init(w);
 }
 
 /* Lifecycle lock held. Appends `root` and its owned non-rc descendants to
@@ -12760,10 +14065,10 @@ static void core_rc_walk_free(RtCoreRcWalk* w) {
 static int core_rc_collect(RtCoreRcNode root, uint32_t allowed_scope,
         RtCoreRcWalk* owned, RtCoreRcWalk* rc_children) {
     size_t start = owned->len;
-    if (core_rc_set_find(&owned->seen, (uintptr_t)root.ptr)) return 1;
+    if (core_rc_walk_contains(owned, (uintptr_t)root.ptr)) return 1;
     if (!core_rc_walk_push(owned, root)) return 0;
     for (size_t i = start; i < owned->len; i++) {
-        RtCoreRcNode n = owned->nodes[i];
+        RtCoreRcNode n = core_rc_walk_items(owned)[i];
         int64_t count = core_rc_child_count(&n);
         for (int64_t j = 0; j < count; j++) {
             int64_t value;
@@ -12771,6 +14076,9 @@ static int core_rc_collect(RtCoreRcNode root, uint32_t allowed_scope,
             if (!core_rc_child_at(&n, j, &value) || !core_rc_child_node(value, &child)) continue;
             if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)child.ptr)) {
                 if (rc_children && !core_rc_walk_push(rc_children, child)) return 0;
+                continue;
+            }
+            if (core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)child.ptr)) {
                 continue;
             }
             if (!core_rc_owned(&child, allowed_scope)) continue;
@@ -12842,7 +14150,7 @@ static void core_rc_free_node(RtCoreRcNode n) {
     atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
     core_transient_share_forget((uintptr_t)n.ptr);
     if (n.kind == RT_VALUE_HEAP_ARRAY) core_aux_array_data_free((RtCoreArray*)n.ptr);
-    else if (n.kind == RT_VALUE_HEAP_DICT) core_aux_dict_entries_free((RtCoreDict*)n.ptr);
+    else if (n.kind == RT_VALUE_HEAP_DICT) core_aux_dict_entries_free_locked((RtCoreDict*)n.ptr);
     core_registered_object_free(n.ptr);
 }
 
@@ -12851,10 +14159,21 @@ static uint32_t core_rc_active_scope(void) {
 }
 
 static int core_rc_is_leaf_node(const RtCoreRcNode* n) {
-    if (n->kind == RT_VALUE_HEAP_STRING) return 1;
+    if (n->kind == RT_VALUE_HEAP_STRING ||
+        n->kind == RT_VALUE_HEAP_FLOAT ||
+        n->kind == RT_VALUE_HEAP_INT ||
+        n->kind == RT_VALUE_HEAP_UINT) return 1;
     if (n->kind == RT_VALUE_HEAP_ARRAY) {
-        uint32_t flags = ((RtCoreArray*)n->ptr)->flags;
-        if (flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) return 1;
+        RtCoreArray* a = (RtCoreArray*)n->ptr;
+        if ((a->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) ||
+            !a->data || a->len == 0) return 1;
+    }
+    if (n->kind == RT_VALUE_HEAP_DICT) {
+        RtCoreDict* d = (RtCoreDict*)n->ptr;
+        if (!d->entries || d->len == 0) return 1;
+    }
+    if (n->kind == RT_VALUE_HEAP_CLOSURE) {
+        if (((RtCoreClosure*)n->ptr)->capture_count == 0) return 1;
     }
     return 0;
 }
@@ -12874,16 +14193,28 @@ static int8_t core_rc_share_locked(RtCoreRcNode root) {
         if (tag) *tag = 0;
         return 1;
     }
-    core_rc_raw_walk_load();
     const char* check = getenv("SIMPLE_RC_CYCLE_CHECK");
     int check_cycle = check && check[0] == '1';
+    uint32_t active_scope = core_rc_active_scope();
+    /* When no transient scope is active, core_rc_owned(child, 0) admits only
+     * children whose scope/transient tags are already 0, so walking owned
+     * descendants is a pure no-op when cycle checking is off. */
+    if (!check_cycle && active_scope == 0) {
+        if (!core_rc_set_insert(&rt_core_rc_table, (uintptr_t)root.ptr, 1)) return 0;
+        uint32_t* tag = core_rc_scope_slot(&root);
+        if (tag) *tag = 0;
+        return 1;
+    }
+    core_rc_raw_walk_load();
     if (check_cycle && core_rc_has_cycle(root) != 0) return 0;
-    RtCoreRcWalk owned = {0};
+    RtCoreRcWalk owned;
+    core_rc_walk_init(&owned);
     int8_t ok = 0;
-    if (core_rc_collect(root, core_rc_active_scope(), &owned, NULL) &&
+    if (core_rc_collect(root, active_scope, &owned, NULL) &&
             core_rc_set_insert(&rt_core_rc_table, (uintptr_t)root.ptr, 1)) {
+        RtCoreRcNode* items = core_rc_walk_items(&owned);
         for (size_t i = 0; i < owned.len; i++) {
-            RtCoreRcNode n = owned.nodes[i];
+            RtCoreRcNode n = items[i];
             if (n.kind == RT_VALUE_HEAP_STRING) {
                 ((RtCoreString*)n.ptr)->reserved &= ~RT_CORE_STRING_FLAG_TRANSIENT;
             } else {
@@ -12907,6 +14238,10 @@ int8_t rt_rc_share(int64_t value) {
     if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) {
         rt_core_heap_lifecycle_release();
         return 1;
+    }
+    if (core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)root.ptr)) {
+        rt_core_heap_lifecycle_release();
+        return 0;
     }
     int8_t ok = core_rc_share_locked(root);
     rt_core_heap_lifecycle_release();
@@ -12939,9 +14274,8 @@ static int core_rc_find_root(int64_t value, RtCoreRcNode* node, uint32_t** rc_ou
         *rc_out = rc;
         return 1;
     }
-    const uint64_t data_off = offsetof(RtCoreString, data);
-    if ((w & (sizeof(uint64_t) - 1)) == 0 && w > 0x10000 + data_off) {
-        RtCoreString* s = (RtCoreString*)(uintptr_t)(w - data_off);
+    RtCoreString* s = rt_core_text_data_candidate(value);
+    if (s) {
         rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)s);
         if (rc && rt_core_is_registered_immortal_ptr(s) &&
                 rt_core_registered_object_kind(s) == RT_VALUE_HEAP_STRING) {
@@ -12985,19 +14319,24 @@ int8_t rt_rc_release(int64_t value) {
      * 0. Everything is collected first and freed after, so no node is read
      * after it is freed. On OOM the uncollected remainder leaks (never freed
      * while reachable). */
-    RtCoreRcWalk dead = {0};
-    RtCoreRcWalk zero_roots = {0};
+    RtCoreRcWalk dead;
+    RtCoreRcWalk zero_roots;
+    core_rc_walk_init(&dead);
+    core_rc_walk_init(&zero_roots);
     core_rc_set_erase(&rt_core_rc_table, (uintptr_t)root.ptr);
     int ok = core_rc_walk_push(&zero_roots, root);
     for (size_t k = 0; ok && k < zero_roots.len; k++) {
-        RtCoreRcWalk kids = {0};
-        ok = core_rc_collect(zero_roots.nodes[k], 0, &dead, &kids);
+        RtCoreRcWalk kids;
+        core_rc_walk_init(&kids);
+        RtCoreRcNode zr = core_rc_walk_items(&zero_roots)[k];
+        ok = core_rc_collect(zr, 0, &dead, &kids);
+        RtCoreRcNode* kid_items = core_rc_walk_items(&kids);
         for (size_t i = 0; ok && i < kids.len; i++) {
-            uintptr_t kid = (uintptr_t)kids.nodes[i].ptr;
+            uintptr_t kid = (uintptr_t)kid_items[i].ptr;
             uint32_t* krc = core_rc_set_find(&rt_core_rc_table, kid);
             if (krc && --(*krc) == 0) {
                 core_rc_set_erase(&rt_core_rc_table, kid);
-                ok = core_rc_walk_push(&zero_roots, kids.nodes[i]);
+                ok = core_rc_walk_push(&zero_roots, kid_items[i]);
             }
         }
         core_rc_walk_free(&kids);
@@ -13005,27 +14344,28 @@ int8_t rt_rc_release(int64_t value) {
     /* Raw blocks are unregistered under the lifecycle lock (so no concurrent
      * release can claim them again) and rt_free'd after it: rt_free takes the
      * struct / raw registry locks.  Their slots in `dead` are reused. */
+    RtCoreRcNode* dead_items = core_rc_walk_items(&dead);
     size_t raw_dead = 0;
     for (size_t i = 0; i < dead.len; i++) {
-        if (dead.nodes[i].kind == RT_CORE_RC_RAW) {
+        if (dead_items[i].kind == RT_CORE_RC_RAW) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
             /* A foreign thread may not free owner blocks (rt_free no-ops):
              * keep the block registered and live, and count it. */
-            if (!spl_persistent_raw_unregister_v1((uintptr_t)dead.nodes[i].ptr)) {
+            if (!spl_persistent_raw_unregister_v1((uintptr_t)dead_items[i].ptr)) {
                 core_rc_raw_release_skipped++;
                 continue;
             }
 #else
-            rt_persistent_raw_unregister(dead.nodes[i].ptr);
+            rt_persistent_raw_unregister(dead_items[i].ptr);
 #endif
-            dead.nodes[raw_dead++] = dead.nodes[i];
+            dead_items[raw_dead++] = dead_items[i];
         } else {
-            core_rc_free_node(dead.nodes[i]);
+            core_rc_free_node(dead_items[i]);
         }
     }
     core_rc_walk_free(&zero_roots);
     rt_core_heap_lifecycle_release();
-    for (size_t i = 0; i < raw_dead; i++) rt_free(dead.nodes[i].ptr);
+    for (size_t i = 0; i < raw_dead; i++) rt_free(dead_items[i].ptr);
 #if defined(__GLIBC__)
     size_t freed_nodes = dead.len;
 #endif
@@ -13066,24 +14406,34 @@ int64_t rt_rc_release_value(int64_t value) {
         rt_core_heap_lifecycle_release();
         return 1;
     }
-    RtCoreRcWalk dead = {0};
+    RtCoreRcWalk dead;
+    core_rc_walk_init(&dead);
     int ok = core_rc_walk_push(&dead, root);
     for (size_t k = 0; ok && k < dead.len; k++) {
-        RtCoreRcNode n = dead.nodes[k];
+        RtCoreRcNode n = core_rc_walk_items(&dead)[k];
         int64_t count = core_rc_child_count(&n);
         for (int64_t j = 0; ok && j < count; j++) {
             int64_t child_value;
             RtCoreRcNode child;
             uint32_t* krc;
-            if (!core_rc_child_at(&n, j, &child_value) ||
-                    !core_rc_find_root(child_value, &child, &krc)) continue;
+            if (!core_rc_child_at(&n, j, &child_value)) continue;
+            if (!core_rc_find_root(child_value, &child, &krc)) {
+                /* Only array/tuple and enum boxes own num-rc children released
+                 * here: dicts already call core_dict_release_num_boxes in
+                 * core_rc_free_node, and pinned closures defer teardown. */
+                if (n.kind == RT_VALUE_HEAP_ARRAY || n.kind == RT_VALUE_HEAP_ENUM) {
+                    core_num_rc_release_locked(child_value);
+                }
+                continue;
+            }
             if (--(*krc) == 0) {
                 core_rc_set_erase(&rt_core_rc_table, (uintptr_t)child.ptr);
                 ok = core_rc_walk_push(&dead, child);
             }
         }
     }
-    for (size_t i = 0; i < dead.len; i++) core_rc_free_node(dead.nodes[i]);
+    RtCoreRcNode* dead_items = core_rc_walk_items(&dead);
+    for (size_t i = 0; i < dead.len; i++) core_rc_free_node(dead_items[i]);
     core_rc_walk_free(&dead);
     rt_core_heap_lifecycle_release();
     return 1;
@@ -13103,14 +14453,173 @@ int64_t rt_rc_share_fresh_value(int64_t value) {
     rt_core_heap_lifecycle_acquire();
     if (!core_rc_root_node(value, &root) ||
             !(root.kind == RT_VALUE_HEAP_STRING || root.kind == RT_VALUE_HEAP_ARRAY ||
+              root.kind == RT_VALUE_HEAP_FLOAT || root.kind == RT_VALUE_HEAP_INT ||
+              root.kind == RT_VALUE_HEAP_UINT ||
               (root.kind == RT_VALUE_HEAP_ENUM && core_rc_enum_box_private(root.ptr, value))) ||
-            core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) {
+            core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) ||
+            core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)root.ptr)) {
         rt_core_heap_lifecycle_release();
         return 0;
     }
     int8_t ok = core_rc_share_locked(root);
     rt_core_heap_lifecycle_release();
     return ok ? 1 : 0;
+}
+
+/* ==========================================================================
+ * Dedicated pointer-keyed side-table RC for boxed numeric leaves
+ * (RtCoreFloat, RtCoreWideInt, RtCoreUInt).
+ *
+ * Bug: doc/08_tracking/bug/db/native_replaced_boxed_number_never_freed_2026-12-26.sdn
+ * Isolated from rt_core_rc_table and SIMPLE_NATIVE_TEXT_RC.
+ * Keeps sizeof(RtCoreFloat) == 16 untouched and guards every dereference
+ * with slab/immortal registry membership before reading ->kind.
+ * ========================================================================== */
+
+static int core_num_rc_resolve(int64_t value, void** ptr_out, uint32_t* kind_out) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (!ptr) return 0;
+    if (core_float_slab_live(ptr)) {
+        *ptr_out = ptr;
+        *kind_out = RT_VALUE_HEAP_FLOAT;
+        return 1;
+    }
+    if (!core_immortal_table_has_ptr(ptr)) return 0;
+    uint32_t kind = rt_core_registered_object_kind(ptr);
+    if (kind == RT_VALUE_HEAP_FLOAT || kind == RT_VALUE_HEAP_INT || kind == RT_VALUE_HEAP_UINT) {
+        *ptr_out = ptr;
+        *kind_out = kind;
+        return 1;
+    }
+    return 0;
+}
+
+static int core_num_rc_is_rooted(void* ptr) {
+    if (!ptr || __atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
+    rt_core_heap_lifecycle_acquire();
+    int rooted = core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)ptr) != NULL;
+    rt_core_heap_lifecycle_release();
+    return rooted;
+}
+
+int64_t rt_num_box_rc_share_fresh(int64_t value) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    void* ptr = NULL;
+    uint32_t kind = 0;
+    rt_core_heap_lifecycle_acquire();
+    if (!core_num_rc_resolve(value, &ptr, &kind) ||
+            core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)ptr) != NULL ||
+            core_rc_set_find(&rt_core_rc_table, (uintptr_t)ptr) != NULL) {
+        rt_core_heap_lifecycle_release();
+        return 0;
+    }
+    if (!core_rc_set_insert(&rt_core_num_rc_table, (uintptr_t)ptr, 1)) {
+        rt_core_heap_lifecycle_release();
+        return 0;
+    }
+    /* Clear transient_scope_id so scope-end reclaim never double-frees.
+     * RtCoreFloat, RtCoreWideInt, RtCoreUInt share identical header layout. */
+    ((RtCoreFloat*)ptr)->transient_scope_id = 0;
+    rt_core_heap_lifecycle_release();
+    return 1;
+}
+
+int64_t rt_num_box_rc_retain(int64_t value) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (!ptr) return 0;
+    int64_t ok = 0;
+    rt_core_heap_lifecycle_acquire();
+    uint32_t* rc = core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)ptr);
+    if (rc && *rc < UINT32_MAX) {
+        void* vptr = NULL;
+        uint32_t kind = 0;
+        if (core_num_rc_resolve(value, &vptr, &kind)) {
+            (*rc)++;
+            ok = 1;
+        }
+    }
+    rt_core_heap_lifecycle_release();
+    return ok;
+}
+
+static void core_array_retain_num_boxes(const int64_t* slots, int64_t count) {
+    if (!slots || count <= 0) return;
+    if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return;
+    for (int64_t i = 0; i < count; i++) {
+        int64_t v = slots[i];
+        if ((((uint64_t)v) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP) {
+            rt_num_box_rc_retain(v);
+        }
+    }
+}
+
+/* Lifecycle lock held. */
+static int64_t core_num_rc_release_locked(int64_t value) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    if (rt_core_num_rc_table.len == 0) return 0;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (!ptr) return 0;
+    uint32_t* rc = core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)ptr);
+    if (!rc) return 0;
+    void* vptr = NULL;
+    uint32_t kind = 0;
+    if (!core_num_rc_resolve(value, &vptr, &kind)) {
+        core_rc_set_erase(&rt_core_num_rc_table, (uintptr_t)ptr);
+        return 0;
+    }
+    if (--(*rc) > 0) return 1;
+    /* Erase side-table row FIRST so a recycled slab/malloc address never
+     * inherits a stale count. */
+    core_rc_set_erase(&rt_core_num_rc_table, (uintptr_t)ptr);
+    if (kind == RT_VALUE_HEAP_FLOAT && core_float_slab_live(ptr)) {
+        if (core_float_slab_release(ptr)) {
+            atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+        }
+        return 1;
+    }
+    if (rt_core_immortal_registry_erase((uintptr_t)ptr)) {
+        atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+        core_transient_share_forget((uintptr_t)ptr);
+        core_registered_object_free(ptr);
+    }
+    return 1;
+}
+
+int64_t rt_num_box_rc_release(int64_t value) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
+    rt_core_heap_lifecycle_acquire();
+    int64_t ok = core_num_rc_release_locked(value);
+    rt_core_heap_lifecycle_release();
+    return ok;
+}
+
+static void core_dict_release_num_boxes(RtCoreDict* d, int lifecycle_locked) {
+    if (!d || !d->entries || d->cap <= 0) return;
+    if (lifecycle_locked) {
+        if (rt_core_num_rc_table.len == 0) return;
+        for (int64_t i = 0; i < d->cap; i++) {
+            if (d->entries[i].occupied == 1) {
+                core_num_rc_release_locked(d->entries[i].key);
+                core_num_rc_release_locked(d->entries[i].value);
+            }
+        }
+    } else {
+        if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return;
+        rt_core_heap_lifecycle_acquire();
+        if (rt_core_num_rc_table.len > 0) {
+            for (int64_t i = 0; i < d->cap; i++) {
+                if (d->entries[i].occupied == 1) {
+                    core_num_rc_release_locked(d->entries[i].key);
+                    core_num_rc_release_locked(d->entries[i].value);
+                }
+            }
+        }
+        rt_core_heap_lifecycle_release();
+    }
 }
 
 int64_t rt_rc_count(int64_t value) {
@@ -13134,10 +14643,12 @@ int64_t rt_heap_graph_bytes(int64_t value) {
     rt_core_heap_lifecycle_acquire();
     core_rc_raw_walk_load();
     if (core_rc_root_node(value, &root)) {
-        RtCoreRcWalk owned = {0};
+        RtCoreRcWalk owned;
+        core_rc_walk_init(&owned);
         if (core_rc_collect(root, core_rc_active_scope(), &owned, NULL)) {
+            RtCoreRcNode* items = core_rc_walk_items(&owned);
             total = 0;
-            for (size_t i = 0; i < owned.len; i++) total += core_rc_node_bytes(&owned.nodes[i]);
+            for (size_t i = 0; i < owned.len; i++) total += core_rc_node_bytes(&items[i]);
         }
         core_rc_walk_free(&owned);
     }
@@ -13146,9 +14657,7 @@ int64_t rt_heap_graph_bytes(int64_t value) {
 }
 
 SplArray* rt_byte_array_new(uint64_t cap) {
-    if (cap > (uint64_t)INT64_MAX) {
-        return NULL;
-    }
+    if (cap > (uint64_t)INT64_MAX) rt_oom_panic_size("byte array", (int64_t)cap, 1);
     return rt_core_array_new((int64_t)cap, RT_CORE_ARRAY_FLAG_BYTES);
 }
 
@@ -13158,6 +14667,51 @@ SplArray* rt_byte_array_new_len(uint64_t len) {
     if (array) {
         array->len = (int64_t)len;
     }
+    return a;
+}
+
+static inline uint8_t rt_hex_nibble_byte(uint8_t c) {
+    if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
+    if (c >= 'a' && c <= 'f') return (uint8_t)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (uint8_t)(c - 'A' + 10);
+    return 0;
+}
+
+SplArray* rt_byte_array_from_hex(int64_t hex_text) {
+    const char* data = NULL;
+    size_t len = 0;
+    if (!rt_string_bytes_fast(hex_text, &data, &len) || !data) {
+        return rt_byte_array_new_len(0);
+    }
+    const size_t byte_len = len / 2;
+    SplArray* a = rt_byte_array_new_len((uint64_t)byte_len);
+    RtCoreArray* array = rt_core_array_ptr(a);
+    if (!array || byte_len == 0) return a;
+    uint8_t* dst = (uint8_t*)array->data;
+    const uint8_t* src = (const uint8_t*)data;
+    for (size_t i = 0; i < byte_len; ++i) {
+        dst[i] = (uint8_t)((rt_hex_nibble_byte(src[i * 2]) << 4) | rt_hex_nibble_byte(src[i * 2 + 1]));
+    }
+    return a;
+}
+
+SplArray* rt_array_from_hex_bytes(int64_t hex_text) {
+    const char* data = NULL;
+    size_t len = 0;
+    if (!rt_string_bytes_fast(hex_text, &data, &len) || !data) {
+        return rt_array_new(0);
+    }
+    const size_t byte_len = len / 2;
+    SplArray* a = rt_array_new((uint64_t)byte_len);
+    RtCoreArray* array = rt_core_array_ptr(a);
+    if (!array || byte_len == 0) return a;
+    int64_t* dst = (int64_t*)array->data;
+    const uint8_t* src = (const uint8_t*)data;
+    for (size_t i = 0; i < byte_len; ++i) {
+        uint8_t b = (uint8_t)((rt_hex_nibble_byte(src[i * 2]) << 4) | rt_hex_nibble_byte(src[i * 2 + 1]));
+        dst[i] = ((int64_t)b) << 3;
+    }
+    array->len = (int64_t)byte_len;
     return a;
 }
 
@@ -13171,53 +14725,7 @@ int64_t rt_random_bytes_c(uint64_t count) {
     uint8_t* bytes = (uint8_t*)array->data;
     size_t length = (size_t)count;
     if (length == 0) return (int64_t)(uintptr_t)result;
-#if defined(_WIN32)
-    typedef long (WINAPI *RtBCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-    wchar_t bcrypt_path[MAX_PATH];
-    static const wchar_t bcrypt_leaf[] = L"\\bcrypt.dll";
-    UINT system_len = GetSystemDirectoryW(bcrypt_path, MAX_PATH);
-    HMODULE bcrypt = NULL;
-    if (system_len != 0 &&
-        system_len <= MAX_PATH - (sizeof(bcrypt_leaf) / sizeof(bcrypt_leaf[0]))) {
-        memcpy(bcrypt_path + system_len, bcrypt_leaf, sizeof(bcrypt_leaf));
-        bcrypt = LoadLibraryW(bcrypt_path);
-    }
-    RtBCryptGenRandomFn fill = bcrypt ?
-        (RtBCryptGenRandomFn)GetProcAddress(bcrypt, "BCryptGenRandom") : NULL;
-    int ok = fill != NULL;
-    size_t offset = 0;
-    while (ok && offset < length) {
-        unsigned long chunk = (unsigned long)((length - offset) > 1048576u ? 1048576u : (length - offset));
-        ok = fill(NULL, bytes + offset, chunk, 0x00000002) == 0;
-        offset += chunk;
-    }
-    if (bcrypt) FreeLibrary(bcrypt);
-#else
-    int ok = 1;
-    int fd = -1;
-    if (length != 0) {
-#ifdef O_CLOEXEC
-        fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-#else
-        fd = open("/dev/urandom", O_RDONLY);
-        if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-            rt_crt_close(fd);
-            fd = -1;
-        }
-#endif
-        ok = fd >= 0;
-    }
-    size_t offset = 0;
-    while (ok && offset < length) {
-        size_t chunk = length - offset > 1048576u ? 1048576u : length - offset;
-        ssize_t n = read(fd, bytes + offset, chunk);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { ok = 0; break; }
-        offset += (size_t)n;
-    }
-    if (fd >= 0) close(fd);
-#endif
-    if (!ok) {
+    if (!rt_os_random_fill(bytes, length)) {
         volatile uint8_t* wipe = bytes;
         for (size_t i = 0; i < length; i++) wipe[i] = 0;
         rt_array_free(result);
@@ -13227,9 +14735,8 @@ int64_t rt_random_bytes_c(uint64_t count) {
 }
 
 /* Platform entropy owner ABI (std.nogc_sync_mut.crypto.entropy_platform):
- * `count` fresh OS CSPRNG bytes (BCryptGenRandom on Windows, /dev/urandom
- * elsewhere via rt_random_bytes_c), or NIL on provider failure or a request
- * over 1 MiB. Fails closed: never a zero-filled stand-in. Rust lane:
+ * `count` fresh OS CSPRNG bytes (runtime_os_random_private.h), or NIL on
+ * provider failure or a request over 1 MiB. Fails closed: never a zero-filled stand-in. Rust lane:
  * src/compiler_rust/runtime/src/value/sffi/random.rs. */
 int64_t rt_entropy_fill(uint64_t count) {
     if (count > (1u << 20)) return rt_core_nil();
@@ -13237,8 +14744,7 @@ int64_t rt_entropy_fill(uint64_t count) {
 }
 
 SplArray* rt_bytes_alloc(int64_t len) {
-    if (len < 0) return NULL;
-    return rt_byte_array_new_len((uint64_t)len);
+    return rt_byte_array_new_len((uint64_t)len); /* a negative length stops there */
 }
 
 int64_t rt_text_to_bytes(int64_t text_value) {
@@ -13394,8 +14900,7 @@ int64_t rt_tls13_sha256(int64_t data_value) {
 typedef struct { uint32_t state[8]; uint8_t block[64]; uint64_t total; int failed; } RtSha256Ctx;
 
 int64_t rt_sha256_new(void) {
-    RtSha256Ctx* ctx = (RtSha256Ctx*)calloc(1, sizeof(RtSha256Ctx));
-    if (!ctx) return -1;
+    RtSha256Ctx* ctx = (RtSha256Ctx*)rt_oom_calloc("sha256 new", 1, sizeof(RtSha256Ctx));
     static const uint32_t iv[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
                                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
     memcpy(ctx->state, iv, sizeof(iv));
@@ -13656,12 +15161,11 @@ static int64_t spl_pbkdf2_hmac_sha2_512_family(
         (uint64_t)salt_len > SIZE_MAX - 4u) return rt_core_nil();
     uint32_t rounds = iterations <= 0 ? 1u :
         ((uint64_t)iterations > UINT32_MAX ? UINT32_MAX : (uint32_t)iterations);
-    uint8_t* password = (uint8_t*)malloc(password_len ? (size_t)password_len : 1u);
-    uint8_t* salt = (uint8_t*)malloc((size_t)salt_len + 4u);
+    uint8_t* password = (uint8_t*)rt_oom_malloc("pbkdf2 password", (size_t)password_len);
+    uint8_t* salt = (uint8_t*)rt_oom_malloc("pbkdf2 salt", (size_t)salt_len + 4u);
     uint8_t key_block[128] = {0}, u[64], accumulated[64];
     uint64_t inner[8], outer[8], state[8];
     int64_t result = rt_core_nil();
-    if (!password || !salt) goto cleanup;
     if (rt_array_bytes_copy_checked(password_value, password, password_len) != password_len ||
         rt_array_bytes_copy_checked(salt_value, salt, salt_len) != salt_len) goto cleanup;
     if (password_len > 128) {
@@ -13828,12 +15332,11 @@ static int64_t spl_pbkdf2_hmac_32bit_family(
         (uint64_t)salt_len > SIZE_MAX - 4u) return rt_core_nil();
     uint32_t rounds = iterations <= 0 ? 1u :
         ((uint64_t)iterations > UINT32_MAX ? UINT32_MAX : (uint32_t)iterations);
-    uint8_t* password = (uint8_t*)malloc(password_len ? (size_t)password_len : 1u);
-    uint8_t* salt = (uint8_t*)malloc((size_t)salt_len + 4u);
+    uint8_t* password = (uint8_t*)rt_oom_malloc("pbkdf2 password", (size_t)password_len);
+    uint8_t* salt = (uint8_t*)rt_oom_malloc("pbkdf2 salt", (size_t)salt_len + 4u);
     uint8_t key_block[64] = {0}, u[32], accumulated[32];
     uint32_t inner[8], outer[8], state[8];
     int64_t result = rt_core_nil();
-    if (!password || !salt) goto cleanup;
     if (rt_array_bytes_copy_checked(password_value, password, password_len) != password_len ||
         rt_array_bytes_copy_checked(salt_value, salt, salt_len) != salt_len) goto cleanup;
     if (password_len > 64) {
@@ -13923,8 +15426,7 @@ int64_t rt_bytes_to_text(int64_t bytes_value) {
     }
     int64_t length = rt_core_array_bytes_validate(bytes_value);
     if (length <= 0) return SPL_UTF8_TEXT_REJECTED; /* bad element: NIL like Rust */
-    uint8_t* narrowed = (uint8_t*)rt_observed_malloc_v1((size_t)length);
-    if (!narrowed) return rt_string_new(NULL, 0);
+    uint8_t* narrowed = (uint8_t*)rt_oom_malloc("bytes to text", (size_t)length);
     int64_t copied = rt_core_array_bytes_copy_checked(bytes_value, narrowed, length);
     int64_t result = copied > 0 ? spl_text_from_utf8_strict(narrowed, (size_t)copied) : SPL_UTF8_TEXT_REJECTED;
     free(narrowed);
@@ -13940,8 +15442,7 @@ int64_t rt_tls_wire_from_bytes(int64_t bytes_value) {
     }
     int64_t length = rt_core_array_bytes_validate(bytes_value);
     if (length <= 0) return rt_string_new(NULL, 0);
-    uint8_t* narrowed = (uint8_t*)rt_observed_malloc_v1((size_t)length);
-    if (!narrowed) return rt_string_new(NULL, 0);
+    uint8_t* narrowed = (uint8_t*)rt_oom_malloc("tls wire from bytes", (size_t)length);
     int64_t copied = rt_core_array_bytes_copy_checked(bytes_value, narrowed, length);
     int64_t result = copied > 0 ? rt_string_new(narrowed, (uint64_t)copied) : rt_string_new(NULL, 0);
     free(narrowed);
@@ -14252,6 +15753,23 @@ static void spl_core_f64_into_words_trap(void) {
     exit(70);
 }
 
+/* The first `n` elements of `src`, extended into a packed list of integers,
+ * must all be integers. Twin of the Rust runtime's int_list_extend_trap (same
+ * message, exit 70); called before the destination changes. */
+static void spl_core_check_integer_source(const RtCoreArray* src, int64_t n) {
+    int refused = (src->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    if (!(src->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        for (int64_t i = 0; i < n && !refused; i++) {
+            int64_t slot = ((const int64_t*)src->data)[i];
+            refused = !rt_core_is_int(slot) && !rt_core_as_heap_int(slot) && !rt_core_as_heap_uint(slot);
+        }
+    }
+    if (!refused) return;
+    fprintf(stderr,
+            "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.\n");
+    exit(70);
+}
+
 /* The double a generic store carries, or the trap. Callers decode BEFORE they
  * change the array, so a trapped store leaves it untouched. */
 static inline double spl_core_f64_store_arg(int64_t val) {
@@ -14266,9 +15784,24 @@ static inline double spl_core_f64_store_arg(int64_t val) {
  * the tagged slot itself. rt_array_set / rt_array_push keep the C lane's raw
  * word contract for U64_PACKED (paired with rt_array_get's raw read and pinned
  * by rt_array_packed_reverse_index_enumerate_selfcheck.c). */
+/* The raw integer a RuntimeValue `val` carries for a byte-packed (`[u8]`)
+ * array store: tagged int, signed wide box, or heap u64 box. Any non-integer
+ * (nil, float, bool, text, object, ...) stops with the message and exit status
+ * (70) of extend, matching the Rust runtime's `int_store_word`. */
+static int64_t spl_core_byte_store_arg(int64_t val) {
+    if (rt_core_is_int(val)) return rt_core_as_int(val);
+    RtCoreWideInt* wide = rt_core_as_heap_int(val);
+    if (wide) return wide->value;
+    RtCoreUInt* u = rt_core_as_heap_uint(val);
+    if (u) return (int64_t)u->value;
+    fprintf(stderr,
+            "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.\n");
+    exit(70);
+}
+
 static void spl_core_store_element(RtCoreArray* array, int64_t idx, int64_t val) {
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_packed_element_arg(val) & 0xff);
+        ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_byte_store_arg(val) & 0xff);
     } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[idx] = spl_core_f64_store_arg(val);
     } else if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
@@ -14284,7 +15817,7 @@ int8_t rt_array_set(SplArray* a, int64_t idx, int64_t val) {
     if (idx < 0) idx = array->len + idx;
     if (idx < 0 || idx >= array->len) return 0;
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[idx] = (uint8_t)(rt_core_numeric_arg(val) & 0xff);
+        ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_byte_store_arg(val) & 0xff);
     } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[idx] = spl_core_f64_store_arg(val);
     } else {
@@ -14305,13 +15838,15 @@ int8_t rt_array_push(SplArray* a, int64_t val) {
     RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return 0;
     double f64_val = 0.0;
+    uint8_t byte_val = 0;
     uint8_t flags = array->flags;
+    if (flags & RT_CORE_ARRAY_FLAG_BYTES) byte_val = (uint8_t)(spl_core_byte_store_arg(val) & 0xff);
     if (flags & RT_CORE_ARRAY_FLAG_F64_PACKED) f64_val = spl_core_f64_store_arg(val);
     if (array->len >= array->cap) {
         if (!rt_core_array_reserve_ptr(array, array->len + 1)) return 0;
     }
     if (flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[array->len++] = (uint8_t)(rt_core_numeric_arg(val) & 0xff);
+        ((uint8_t*)array->data)[array->len++] = byte_val;
     } else if (flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[array->len++] = f64_val;
     } else {
@@ -14329,7 +15864,7 @@ int8_t rt_array_push(SplArray* a, int64_t val) {
 int64_t rt_range(int64_t start, int64_t end) {
     if (end <= start) return (int64_t)(uintptr_t)rt_array_new(0);
     uint64_t len = (uint64_t)end - (uint64_t)start;
-    if (len > (uint64_t)INT64_MAX) return rt_core_nil();
+    if (len > (uint64_t)INT64_MAX) rt_oom_panic("range", len);
     /* FAIL FAST on an absurd bound. rt_range MATERIALISES its range -- one
      * rt_array_push per element -- so a bogus `end` does not error, it spins
      * for hours while allocating, which reads as a compiler HANG with no
@@ -14398,6 +15933,18 @@ int64_t rt_push(int64_t receiver, int64_t value) {
 int8_t rt_array_clear(SplArray* a) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
+    if (array->len > 0 && array->data &&
+        !(array->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) > 0) {
+            int64_t* items = (int64_t*)array->data;
+            int64_t n = array->len;
+            array->len = 0;
+            for (int64_t i = 0; i < n; i++) {
+                rt_num_box_rc_release(items[i]);
+            }
+            return 1;
+        }
+    }
     array->len = 0;
     return 1;
 }
@@ -14411,7 +15958,7 @@ int8_t rt_array_reserve(SplArray* a, int64_t additional) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
     if (additional <= 0) return 1;
-    if (array->len > INT64_MAX - additional) return 0;
+    if (array->len > INT64_MAX - additional) rt_oom_panic_size("array reserve", additional, 8);
     return rt_core_array_reserve(a, array->len + additional);
 }
 
@@ -14473,6 +16020,9 @@ int64_t rt_array_write_span(SplArray* dst, SplArray* src, int64_t dst_off,
     if (((d->flags ^ s->flags) & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0) rt_typed_f64_store_type_trap();
     if (d_bytes == s_bytes && d_u64 == s_u64) {
         size_t esz = d_bytes ? sizeof(uint8_t) : sizeof(int64_t);
+        if (!d_bytes && !d_u64) {
+            core_array_retain_num_boxes((const int64_t*)s->data + src_off, count);
+        }
         memmove((uint8_t*)d->data + (size_t)dst_off * esz,
                 (uint8_t*)s->data + (size_t)src_off * esz,
                 (size_t)count * esz);
@@ -14536,23 +16086,23 @@ int64_t rt_array_get_i64_raw(SplArray* a, int64_t index) {
 SplArray* rt_array_concat(SplArray* a, SplArray* b) {
     RtCoreArray* left = rt_core_array_ptr(a);
     RtCoreArray* right = rt_core_array_ptr(b);
-    if (!left || !right || left->len > INT64_MAX - right->len) return NULL;
+    if (!left || !right) return NULL;
 
     int64_t total = left->len + right->len;
     int left_bytes = (left->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
     int right_bytes = (right->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
-    if (!rt_core_array_capacity_valid(total,
-            left_bytes && right_bytes ? RT_CORE_ARRAY_FLAG_BYTES : 0)) return NULL;
-    /* Packed f64 + packed f64 stays packed (raw word copy). Packed f64 with
-     * anything else -- a [u64] included, reachable only through any/unsafe --
+    /* Each length is within the capacity limit, so the sum cannot overflow;
+     * a sum over the limit stops in the array constructor. */
+    /* Packed f64 + packed f64 stays packed (raw word copy); packed u64 + packed
+     * u64 stays packed. Packed f64 or packed u64 with any other layout
      * concatenates as the boxed array it stands for: both sides' elements are
-     * boxed into a tagged result, as in the Rust runtime. */
+     * boxed into a tagged result via spl_core_slot_value, as in the Rust and
+     * Simple-Core runtimes. */
     int left_f64 = (left->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
     int right_f64 = (right->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
     int both_f64 = left_f64 && right_f64;
     int left_u64 = !left_f64 && (left->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     int right_u64 = !right_f64 && (right->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
-    if (left_f64 == right_f64 && left_u64 != right_u64) return NULL;
 
     SplArray* result = left_bytes && right_bytes
         ? rt_byte_array_new((uint64_t)total)
@@ -14564,7 +16114,7 @@ SplArray* rt_array_concat(SplArray* a, SplArray* b) {
     if (left_bytes && right_bytes) {
         if (left->len > 0) memcpy(out->data, left->data, (size_t)left->len);
         if (right->len > 0) memcpy((uint8_t*)out->data + left->len, right->data, (size_t)right->len);
-    } else if (left_f64 != right_f64) {
+    } else if (left_f64 != right_f64 || left_u64 != right_u64) {
         int64_t* items = (int64_t*)out->data;
         for (int64_t i = 0; i < left->len; i++) items[i] = spl_core_slot_value(left, i);
         for (int64_t i = 0; i < right->len; i++) items[left->len + i] = spl_core_slot_value(right, i);
@@ -14589,7 +16139,29 @@ SplArray* rt_array_concat(SplArray* a, SplArray* b) {
         }
     }
     out->len = total;
+    if (total > 0 && !(out->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        core_array_retain_num_boxes((const int64_t*)out->data, total);
+    }
     return result;
+}
+
+/* `a.concat(b)` where the compiler does not know that `b` is an array, or knows
+ * that the result is a list of floats (`floats != 0`). Another argument, or a
+ * non-float for a list of floats, is a runtime type error. Twin of the Rust
+ * runtime's rt_array_concat_checked (same messages, exit 70). */
+SplArray* rt_array_concat_checked(SplArray* a, SplArray* b, int64_t floats) {
+    RtCoreArray* left = rt_core_array_ptr(a);
+    RtCoreArray* right = rt_core_array_ptr(b);
+    if (!left || !right) {
+        fprintf(stderr, "Runtime error: array concat expects an array argument.\n");
+        exit(70);
+    }
+    if ((floats || (left->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) &&
+        !(right->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) && right->len > 0) {
+        if (right->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) rt_typed_f64_store_type_trap();
+        for (int64_t i = 0; i < right->len; i++) (void)spl_core_f64_store_arg(((const int64_t*)right->data)[i]);
+    }
+    return rt_array_concat(a, b);
 }
 
 /* rt_array_copy: private shallow copy of an existing array's backing buffer,
@@ -14622,6 +16194,9 @@ SplArray* rt_array_copy(SplArray* a) {
         memcpy(out->data, src->data, (size_t)src->len * elem_size);
     }
     out->len = src->len;
+    if (out->len > 0 && !(out->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        core_array_retain_num_boxes((const int64_t*)out->data, out->len);
+    }
     return result;
 }
 
@@ -14649,6 +16224,9 @@ SplArray* rt_array_repeat(int64_t value, int64_t count) {
         if (chunk > n - filled) chunk = n - filled;
         memcpy(data + filled, data, (size_t)chunk * sizeof(int64_t));
         filled += chunk;
+    }
+    if (n > 1) {
+        core_array_retain_num_boxes(data + 1, n - 1);
     }
     return a;
 }
@@ -14950,15 +16528,20 @@ static int spl_wffi_append_int_args(int64_t value, int64_t* raw, int64_t* count)
 /* Byte-descriptor dispatch, twin of the Rust runtime's
  * spl_wffi_call_i64_with_bytes_checked: the callee receives
  * prefix..., ptr, len, suffix... (at most 8 foreign args); ptr is NULL when
- * len == 0 and is valid only for the duration of the call. */
+ * len == 0 and is valid only for the duration of the call. Accepts both
+ * byte-packed `[u8]` (zero-copy) and unpacked `[u8]` (staged temporary copy,
+ * validated via rt_core_array_bytes_validate). */
 int64_t spl_wffi_call_i64_with_bytes_checked(int64_t fptr, int64_t prefix_args,
                                              int64_t bytes, int64_t offset,
                                              int64_t length, int64_t suffix_args) {
     if (fptr == 0) return spl_wffi_i64_checked_result(SPL_WFFI_NULL_FUNCTION, 0);
     RtCoreArray* owner = rt_core_as_array(bytes);
-    if (!owner || !(owner->flags & RT_CORE_ARRAY_FLAG_BYTES) || offset < 0 || length < 0 ||
+    if (!owner || offset < 0 || length < 0 ||
         offset > INT64_MAX - length || offset + length > owner->len ||
         (length > 0 && !owner->data)) {
+        return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+    }
+    if (owner->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE)) {
         return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
     }
     int64_t raw[10] = {0};
@@ -14975,19 +16558,42 @@ int64_t spl_wffi_call_i64_with_bytes_checked(int64_t fptr, int64_t prefix_args,
     if (prefix_count + 2 + suffix_count > 8) {
         return spl_wffi_i64_checked_result(SPL_WFFI_UNSUPPORTED_SIGNATURE, 0);
     }
-    raw[count++] = length == 0 ? 0 : (int64_t)(uintptr_t)((uint8_t*)owner->data + offset);
+    uint8_t* staged = NULL;
+    int64_t byte_ptr = 0;
+    if (owner->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        byte_ptr = length == 0 ? 0 : (int64_t)(uintptr_t)((uint8_t*)owner->data + offset);
+    } else {
+        if (rt_core_array_bytes_validate(bytes) < 0) {
+            return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+        }
+        if (length > 0) {
+            staged = (uint8_t*)malloc((size_t)length);
+            if (!staged) return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+            const int64_t* items = (const int64_t*)owner->data;
+            for (int64_t i = 0; i < length; i++) {
+                staged[i] = (uint8_t)rt_core_as_int(items[offset + i]);
+            }
+            byte_ptr = (int64_t)(uintptr_t)staged;
+        }
+    }
+    raw[count++] = byte_ptr;
     raw[count++] = length;
     for (int64_t i = 0; i < suffix_count; i++) raw[count++] = suffix_raw[i];
     SplArray* packed = rt_array_new(count);
-    if (!packed) return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+    if (!packed) {
+        free(staged);
+        return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+    }
     for (int64_t i = 0; i < count; i++) {
         if (!rt_array_push(packed, rt_value_int(raw[i]))) {
             rt_array_free(packed);
+            free(staged);
             return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
         }
     }
     int64_t value = spl_wffi_call_i64(fptr, (int64_t)(uintptr_t)packed, count);
     rt_array_free(packed);
+    free(staged);
     return spl_wffi_i64_checked_result(SPL_WFFI_OK, value);
 }
 
@@ -15021,21 +16627,16 @@ int8_t rt_array_set_len_known_text(int64_t header_ptr, int64_t len) {
 
 static int8_t rt_core_array_reserve_ptr(RtCoreArray* array, int64_t min_cap) {
     if (!array) return 0;
-    if (!rt_core_array_capacity_valid(min_cap, array->flags)) return 0;
     if (array->cap >= min_cap) return 1;
+    size_t elem_size = (array->flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
+    if (!rt_core_array_capacity_valid(min_cap, array->flags)) rt_oom_panic_size("array growth", min_cap, elem_size);
     int64_t new_cap = array->cap > 0 ? array->cap : 4;
     int64_t limit = rt_core_array_capacity_limit(array->flags);
     while (new_cap < min_cap) {
         new_cap = new_cap > limit / 2 ? limit : new_cap * 2;
     }
-    if (!rt_core_array_capacity_valid(new_cap, array->flags)) return 0;
-    size_t elem_size = (array->flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
     int64_t old_bytes = core_aux_array_data_bytes(array);
-    void* data = rt_observed_realloc_v1(array->data, (size_t)new_cap * elem_size);
-    if (!data) {
-        /* C realloc leaves array->data untouched on failure; preserve len/cap/aux accounting. */
-        return 0;
-    }
+    void* data = rt_oom_realloc("array growth", array->data, (size_t)new_cap * elem_size);
     array->data = data;
     array->cap = new_cap;
     core_aux_note_array(core_aux_array_data_bytes(array) - old_bytes);
@@ -15056,6 +16657,34 @@ int64_t rt_bytes_u8_at(SplArray* a, int64_t idx) {
         return (int64_t)((uint8_t*)array->data)[idx];
     }
     return rt_core_as_int(((int64_t*)array->data)[idx]) & 0xff;
+}
+
+/* Decision 36 checked [u8] element read: -len..-1 counts from the end,
+ * while idx < -len or idx >= len traps with the canonical bounds diagnostic
+ * (reporting the original un-normalized index). Legacy rt_bytes_u8_at stays
+ * unchanged for C/FFI callers that rely on returning 0 out of range. */
+int64_t rt_array_u8_index_checked(SplArray* a, int64_t idx) {
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
+    int64_t len = array ? array->len : 0;
+    int64_t resolved = idx;
+    if (resolved < 0) {
+        if (len <= 0 || resolved < -len) {
+            rt_bounds_panic_private(idx, len);
+            return 0; /* unreachable */
+        }
+        resolved = len + resolved;
+    }
+    if (!array || resolved < 0 || resolved >= len || !array->data) {
+        rt_bounds_panic_private(idx, len);
+        return 0; /* unreachable */
+    }
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        return (int64_t)((uint8_t*)array->data)[resolved];
+    }
+    if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
+        return ((const int64_t*)array->data)[resolved] & 0xff;
+    }
+    return rt_value_as_u64(((const int64_t*)array->data)[resolved]) & 0xff;
 }
 
 /* Little-endian load of `width` bytes at `idx` (negative idx counts from the
@@ -15473,6 +17102,43 @@ int64_t rt_tuple_get(int64_t tuple, int64_t idx) {
     return ((int64_t*)array->data)[idx];
 }
 
+#if defined(SIMPLE_CORE_C_STANDALONE)
+/* Core-C standalone fail-closed owners for the native compile bridge tuple ABI
+ * ((bool, text)). Paired with rt_cli_run_file / rt_cli_run_tests above so the
+ * core-C lane links cleanly without colliding with the Rust seed's handlers. */
+static int64_t rt_compile_to_native_unavailable_tuple(const char* name) {
+    static const char prefix[] = "simple: ";
+    static const char suffix[] = " requires hosted compiler support";
+    char buf[128];
+    size_t n = strlen(prefix);
+    size_t name_len = name ? strlen(name) : 0;
+    size_t suf_len = strlen(suffix);
+    if (n + name_len + suf_len >= sizeof(buf)) {
+        name = "rt_compile_to_native";
+        name_len = strlen(name);
+    }
+    memcpy(buf, prefix, n);
+    memcpy(buf + n, name, name_len);
+    memcpy(buf + n + name_len, suffix, suf_len);
+    size_t total = n + name_len + suf_len;
+    int64_t pair = rt_tuple_new(2);
+    if (pair == rt_core_nil()) return pair;
+    rt_tuple_set(pair, 0, rt_value_bool(0));
+    rt_tuple_set(pair, 1, rt_string_new((const uint8_t*)buf, (uint64_t)total));
+    return pair;
+}
+
+int64_t rt_compile_to_native(int64_t source_path, int64_t output_path) {
+    (void)source_path; (void)output_path;
+    return rt_compile_to_native_unavailable_tuple("rt_compile_to_native");
+}
+
+int64_t rt_compile_to_native_with_opt(int64_t source_path, int64_t output_path, int64_t opt_level) {
+    (void)source_path; (void)output_path; (void)opt_level;
+    return rt_compile_to_native_unavailable_tuple("rt_compile_to_native_with_opt");
+}
+#endif
+
 int64_t rt_tuple_len(int64_t tuple) {
     /* Used by system_env_core.env_vars_nilable as a runtime-vs-native tuple
      * discriminator (returns arity for a registered runtime tuple/array, -1
@@ -15674,8 +17340,7 @@ static int64_t enum_new_unit_singleton(int32_t enum_id, int32_t discriminant, in
     int64_t existing = enum_unit_singleton_find(head, NULL, enum_id, discriminant, payload);
     if (existing) return existing;
 
-    RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
-    if (!value) return rt_core_nil();
+    RtCoreEnum* value = (RtCoreEnum*)rt_oom_calloc("enum", 1, sizeof(RtCoreEnum));
     value->kind = RT_VALUE_HEAP_ENUM;
     value->enum_id = (uint32_t)enum_id;
     value->discriminant = (uint32_t)discriminant;
@@ -15686,12 +17351,7 @@ static int64_t enum_new_unit_singleton(int32_t enum_id, int32_t discriminant, in
         return rt_core_nil();
     }
     int64_t tagged = (int64_t)(((uint64_t)(uintptr_t)value) | RT_VALUE_TAG_HEAP);
-    RtEnumUnitSingleton* node = (RtEnumUnitSingleton*)calloc(1, sizeof(RtEnumUnitSingleton));
-    if (!node) {
-        rt_core_unregister_immortal_ptr(value);
-        free(value);
-        return rt_core_nil();
-    }
+    RtEnumUnitSingleton* node = (RtEnumUnitSingleton*)rt_oom_calloc("enum", 1, sizeof(RtEnumUnitSingleton));
     node->enum_id = (uint32_t)enum_id;
     node->discriminant = (uint32_t)discriminant;
     node->payload = payload;
@@ -15728,8 +17388,7 @@ int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload) {
         int64_t interned = enum_intern_find(enum_id, discriminant, payload);
         if (interned) return interned;
     }
-    RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
-    if (!value) return rt_core_nil();
+    RtCoreEnum* value = (RtCoreEnum*)rt_oom_calloc("enum", 1, sizeof(RtCoreEnum));
     value->kind = RT_VALUE_HEAP_ENUM;
     value->enum_id = (uint32_t)enum_id;
     value->discriminant = (uint32_t)discriminant;
@@ -15764,6 +17423,20 @@ static int core_rc_enum_box_private(const void* ptr, int64_t value) {
     if (enum_payload_is_unit(e->payload)) return 0;
     if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) return 0;
     return enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) != value;
+}
+
+/* 1 when `ptr` is held by a process-lifetime enum table (`rt_enum_unit_singletons`
+ * or `rt_enum_intern_table`), so `rt_free` / `rt_realloc` must refuse to free
+ * or move it under its second holder. */
+static int core_enum_has_shared_holder(const void* ptr) {
+    const RtCoreEnum* e = (const RtCoreEnum*)ptr;
+    if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) return 0;
+    int64_t value = (int64_t)(((uint64_t)(uintptr_t)ptr) | RT_VALUE_TAG_HEAP);
+    if (enum_payload_is_unit(e->payload)) {
+        RtEnumUnitSingleton* head = atomic_load_explicit(&rt_enum_unit_singletons, memory_order_acquire);
+        return enum_unit_singleton_find(head, NULL, (int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value;
+    }
+    return enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value;
 }
 
 /* Free the box of an enum value the compiler proved the caller drops: a
@@ -15829,7 +17502,8 @@ int64_t rt_option_release_local(int64_t value) {
     if (rt_enum_box_free(value) != 1) return 0;
     void* wide = rt_core_as_heap_int(payload);
     if (!wide) wide = rt_core_as_heap_uint(payload);
-    if (wide && !core_rc_is_rooted(wide) && rt_core_unregister_immortal_ptr(wide)) {
+    if (wide && !core_rc_is_rooted(wide) && !core_num_rc_is_rooted(wide) &&
+            rt_core_unregister_immortal_ptr(wide)) {
         free(wide);
     }
     return 1;
@@ -15844,6 +17518,7 @@ int64_t rt_float_option_release_word(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e || (uint32_t)e->enum_id != RT_OPTION_ENUM_ID || rt_is_none(value)) return 0;
     if ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0) {
+        if (core_rc_is_rooted(e)) return 0;
         if (e->transient_scope_id != 0) return 0;
         if (!rt_core_unregister_immortal_ptr(e)) return 0;
         free(e);
@@ -15993,17 +17668,19 @@ int64_t rt_at(int64_t receiver, int64_t index) {
     if (rt_core_as_array(receiver)) {
         return rt_array_at((SplArray*)(uintptr_t)receiver, index);
     }
-    return rt_string_char_at(receiver, index);
+    /* `match s.at(i)`: out of range is nil here, where char_at gives "". */
+    int64_t character = rt_string_char_at(receiver, index);
+    RtCoreString* s = rt_core_as_string(character);
+    return s && s->len ? character : rt_core_nil();
 }
 
 static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, uint8_t flags, uint16_t text_word) {
     if (!func_ptr || capture_count < 0) return rt_core_nil();
     size_t count = (size_t)capture_count;
     size_t extra = text_word ? sizeof(text_word) : 0;
-    if (count > (SIZE_MAX - sizeof(RtCoreClosure) - extra) / sizeof(int64_t)) return rt_core_nil();
+    if (count > (SIZE_MAX - sizeof(RtCoreClosure) - extra) / sizeof(int64_t)) rt_oom_panic_size("closure", capture_count, sizeof(int64_t));
     RtCoreClosure* closure =
-        (RtCoreClosure*)rt_observed_calloc_v1(1, sizeof(RtCoreClosure) + count * sizeof(int64_t) + extra);
-    if (!closure) return rt_core_nil();
+        (RtCoreClosure*)rt_oom_calloc("closure", 1, sizeof(RtCoreClosure) + count * sizeof(int64_t) + extra);
     closure->kind = RT_VALUE_HEAP_CLOSURE;
     closure->returns_native_i64_v1 = flags;
     if (text_word) {
@@ -16175,11 +17852,12 @@ static int64_t rt_core_object_container_token(uint32_t scope_id) {
 
 int64_t rt_object_unscoped(int64_t value) {
     if (!rt_core_is_heap(value)) return 0;
-    /* No scope or session live: nothing can own it (the common case). */
-    if (!rt_core_transient_array_scope_active && !rt_core_session_heap_live_id) return 1;
     void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
     int8_t owned = 0;
-    if (rt_transient_raw_owner_query(ptr, NULL, &owned)) return owned ? rt_core_object_scope_token() : 1;
+    if (rt_transient_raw_owner_query(ptr, NULL, &owned)) {
+        if (!rt_core_transient_array_scope_active && !rt_core_session_heap_live_id) return 1;
+        return owned ? rt_core_object_scope_token() : 1;
+    }
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     uint64_t stored = 0;
     if (spl_persistent_raw_stored_v1((uintptr_t)ptr, &stored)) return 1;
@@ -16193,7 +17871,7 @@ int64_t rt_object_unscoped(int64_t value) {
     if (e) return rt_core_object_container_token(e->transient_scope_id);
     RtCoreDict* d = rt_core_as_dict(value);
     if (d) return rt_core_object_container_token(d->transient_scope_id);
-    return 1; /* untracked by any scope or session (as Rust answers) */
+    return 0; /* fail closed for unregistered / already-freed pointers */
 }
 
 /* Todo 1149: 1 when an object whose creation answered `token` may be
@@ -16244,7 +17922,7 @@ int64_t rt_closure_retain(int64_t closure_value) {
                 (RtCoreClosurePin*)rt_observed_realloc_v1(rt_core_closure_pins, cap * sizeof(RtCoreClosurePin));
             if (!grown) {
                 rt_core_heap_lifecycle_release();
-                return 0;
+                rt_oom_panic("closure pins", cap * sizeof(RtCoreClosurePin));
             }
             rt_core_closure_pins = grown;
             rt_core_closure_pin_cap = cap;
@@ -16411,6 +18089,16 @@ static inline int rt_core_value_truthy(int64_t value) {
     /* ADR-005 char (TAG_SPECIAL, payload = 1<<40 | code point; runtime_value.h RT_IS_CHAR): no truthiness, fail closed. */
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_SPECIAL && ((rt_core_special_payload(value) & ~0x1FFFFFULL) == (1ULL << 40)))
         spl_panic("truthiness of a char is a type error; compare explicitly");
+    {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* u = rt_core_as_heap_unit(value);
+            if (!u) break;
+            if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) return 1;
+            value = u->inner_tagged_val;
+            RtCoreString* us = rt_core_as_string(value);
+            if (us && !rt_core_as_heap_unit(value)) return us->len != 0;
+        }
+    }
     if (rt_core_is_float(value)) return rt_core_as_float(value) != 0.0;
     RtCoreUInt* unsigned_value = rt_core_as_heap_uint(value);
     if (unsigned_value) return unsigned_value->value != 0;
@@ -16481,6 +18169,7 @@ int64_t rt_array_filter(SplArray* array, int64_t closure_value) {
         int64_t token;
         int64_t item = spl_core_callback_item_at(array, i, consumes_item, &token);
         if (rt_core_value_truthy(func(closure_value, item))) {
+            if (!token) rt_num_box_rc_retain(item);
             rt_array_push(result, item);
         } else if (token) {
             rt_float_release_fresh(token);
@@ -16681,6 +18370,45 @@ int64_t rt_option_map(int64_t value, int64_t closure_value) {
     return rt_enum_new(1, 0, mapped);
 }
 
+typedef int64_t (*RtClosure0Fn)(int64_t closure);
+
+/* Option/Result::unwrap_or_else. Mirrors Rust rt_unwrap_or_else in
+ * runtime/src/value/objects.rs: returns the payload of a present Option.Some,
+ * Result.Ok, or flat-nullable value without invoking the closure; invokes
+ * closure() on nil/Option.None and closure(err_payload) on Result.Err. */
+int64_t rt_unwrap_or_else(int64_t value, int64_t closure_value) {
+    if (value == rt_core_nil()) {
+        int64_t func_ptr = rt_closure_func_ptr(closure_value);
+        if (!func_ptr) return rt_core_nil();
+        return ((RtClosure0Fn)(uintptr_t)func_ptr)(closure_value);
+    }
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e) return value; /* bare/flat-nullable present payload */
+
+    if (e->enum_id == RT_OPTION_ENUM_ID) {
+        if (e->discriminant == 0 || e->discriminant == RT_DISC_SOME) return e->payload;
+        if (e->discriminant == 1 || e->discriminant == RT_DISC_NONE) {
+            int64_t func_ptr = rt_closure_func_ptr(closure_value);
+            if (!func_ptr) return rt_core_nil();
+            return ((RtClosure0Fn)(uintptr_t)func_ptr)(closure_value);
+        }
+        return value;
+    }
+
+    if (rt_is_result_enum_id(e->enum_id)) {
+        if (rt_result_disc_is_ok(e->discriminant)) return e->payload;
+        if (rt_result_disc_is_err(e->discriminant)) {
+            int64_t func_ptr = rt_closure_func_ptr(closure_value);
+            if (!func_ptr) return rt_core_nil();
+            RtArrayElemFn func = (RtArrayElemFn)(uintptr_t)func_ptr;
+            return func(closure_value, e->payload);
+        }
+    }
+
+    /* Arbitrary user enum: preserve the pre-existing "return self" fallback. */
+    return value;
+}
+
 /* Receiver-polymorphic map: arrays go to rt_array_map, everything else keeps
  * the exact rt_option_map result. Mirrors the Rust rt_map. The in-tree comment
  * that claimed rt_option_map "also works for arrays" was WRONG in the silent
@@ -16697,6 +18425,8 @@ SPL_BSS_SECTION("spl_bdd") static _Atomic int64_t rt_bdd_passed = 0;
 SPL_BSS_SECTION("spl_bdd") static _Atomic int64_t rt_bdd_failed = 0;
 SPL_BSS_SECTION("spl_bdd") static int rt_bdd_current_failed = 0;
 SPL_BSS_SECTION("spl_bdd") static int64_t rt_bdd_skipped = 0;
+/* Set by a harness that resets or formats the results: it owns the exit code. */
+SPL_BSS_SECTION("spl_bdd") static int rt_bdd_harness_owns_exit = 0;
 
 static void rt_bdd_print_text(int64_t value) {
     RtCoreString* s = rt_core_as_string(value);
@@ -16818,7 +18548,8 @@ void rt_bdd_expect_eq_rv(int64_t actual, int64_t expected) {
         (expected == 1 && (actual == 16 || actual == (int64_t)rt_core_from_special(RT_VALUE_SPECIAL_TRUE))) ||
         (actual == 0 && (expected == 24 || expected == (int64_t)rt_core_from_special(RT_VALUE_SPECIAL_FALSE))) ||
         (expected == 0 && (actual == 24 || actual == (int64_t)rt_core_from_special(RT_VALUE_SPECIAL_FALSE)));
-    int64_t equal = (actual_string || expected_string || actual_array || expected_array)
+    int64_t equal = (actual_string || expected_string || actual_array || expected_array ||
+                     rt_core_as_heap_float(actual) || rt_core_as_heap_float(expected))
         ? rt_native_eq(actual, expected)
         : (bool_equal || rt_core_numeric_arg(actual) == rt_core_numeric_arg(expected));
     if (equal != 1) {
@@ -16837,12 +18568,14 @@ void rt_bdd_expect_truthy(int64_t value) {
 }
 
 int64_t rt_bdd_format_results(void) {
+    rt_bdd_harness_owns_exit = 1;
     rt_bdd_describe_end();
     (void)rt_bdd_skipped;
     return atomic_load_explicit(&rt_bdd_failed, memory_order_seq_cst);
 }
 
 void rt_bdd_clear_state(void) {
+    rt_bdd_harness_owns_exit = 1;
     atomic_store_explicit(&rt_bdd_passed, 0, memory_order_seq_cst);
     atomic_store_explicit(&rt_bdd_failed, 0, memory_order_seq_cst);
     rt_bdd_current_failed = 0;
@@ -16936,8 +18669,7 @@ static int64_t splc_utf8_array_to_bytes(int64_t value, uint8_t** out) {
     if (len < 0) return -1;
     if (len == 0) return 0;
     if (!array->data) return -1;
-    uint8_t* buf = (uint8_t*)rt_observed_malloc_v1((size_t)len);
-    if (!buf) return -1;
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("text", (size_t)len);
     for (int64_t i = 0; i < len; i++) {
         int64_t elem;
         if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
@@ -17349,8 +19081,8 @@ int64_t rt_clear(int64_t receiver) {
 
 /* Per-code-point text index (ADR-005), negative counts from the end, and an
  * out-of-range index panics with the same message as the Rust runtime's
- * rt_index_get and the interpreter. rt_string_char_at keeps its byte/nil
- * over-run policy for char_at callers. */
+ * rt_index_get and the interpreter. rt_string_char_at is code-point indexed
+ * and returns empty text for negative or out-of-range indices (2026-12-30). */
 static int64_t rt_string_index_checked(int64_t string, int64_t index) {
     RtCoreString* s = rt_core_as_string(string);
     const uint8_t* p = s ? (const uint8_t*)s->data : NULL;
@@ -17379,17 +19111,98 @@ static int64_t rt_string_index_checked(int64_t string, int64_t index) {
     return rt_core_nil();
 }
 
+/* ADR-005 / Decision 2026-12-23: zero-allocation per-code-point text indexing
+ * returning a TAG_SPECIAL char box (payload = 1<<40 | code point, RT_CHAR).
+ * Negative indices count from the end in code points; out-of-range indices
+ * raise the canonical string index out-of-bounds panic. */
+static uint32_t rt_utf8_decode_lossy_at(const uint8_t* p, uint64_t i, uint64_t n) {
+    uint8_t b0 = p[i];
+    if (b0 < 0x80U) return (uint32_t)b0;
+    if (b0 >= 0xC2U && b0 <= 0xDFU && i + 1 < n) {
+        uint8_t b1 = p[i + 1];
+        if ((b1 & 0xC0U) == 0x80U) return (((uint32_t)(b0 & 0x1FU)) << 6) | (uint32_t)(b1 & 0x3FU);
+    } else if (b0 >= 0xE0U && b0 <= 0xEFU && i + 2 < n) {
+        uint8_t b1 = p[i + 1], b2 = p[i + 2];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U) {
+            uint32_t cp = (((uint32_t)(b0 & 0x0FU)) << 12) | (((uint32_t)(b1 & 0x3FU)) << 6) | (uint32_t)(b2 & 0x3FU);
+            if (cp >= 0x800U && !(cp >= 0xD800U && cp <= 0xDFFFU)) return cp;
+        }
+    } else if (b0 >= 0xF0U && b0 <= 0xF4U && i + 3 < n) {
+        uint8_t b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U && (b3 & 0xC0U) == 0x80U) {
+            uint32_t cp = (((uint32_t)(b0 & 0x07U)) << 18) | (((uint32_t)(b1 & 0x3FU)) << 12) | (((uint32_t)(b2 & 0x3FU)) << 6) | (uint32_t)(b3 & 0x3FU);
+            if (cp >= 0x10000U && cp <= 0x10FFFFU) return cp;
+        }
+    }
+    return 0xFFFDU;
+}
+
+int64_t rt_string_index_char(int64_t string, int64_t index) {
+    RtCoreString* s = rt_core_as_string_or_data(string);
+    const uint8_t* p = NULL;
+    uint64_t n = 0;
+    int ascii = 1;
+    int64_t count = 0;
+    if (s) {
+        p = (const uint8_t*)s->data;
+        n = s->len;
+        ascii = spl_core_string_is_ascii(s);
+        count = ascii ? (int64_t)n : spl_core_string_cp_len(s);
+    } else if ((((uint64_t)string) & RT_VALUE_TAG_MASK) == 0 && (uint64_t)string >= 0x10000ULL) {
+        p = (const uint8_t*)(uintptr_t)string;
+        n = (uint64_t)strlen((const char*)p);
+        ascii = spl_text_bytes_ascii(p, n);
+        count = ascii ? (int64_t)n : (int64_t)spl_text_cp_len_bytes(p, n);
+    }
+    int64_t want = index < 0 ? count + index : index;
+    if (p && ascii && want >= 0 && want < count) {
+        return rt_core_from_special((1ULL << 40) | (uint64_t)p[want]);
+    }
+    if (p && want >= 0 && want < count) {
+        int64_t cp = -1;
+        for (uint64_t i = 0; i < n; i++) {
+            if ((p[i] & 0xC0U) == 0x80U) continue;
+            if (++cp == want) {
+                uint32_t code = rt_utf8_decode_lossy_at(p, i, n);
+                return rt_core_from_special((1ULL << 40) | ((uint64_t)code & 0x1FFFFFULL));
+            }
+        }
+    }
+    char msg[64];
+    int len = snprintf(msg, sizeof(msg), "error: string index %lld out of bounds", (long long)index);
+    rt_panic((const uint8_t*)msg, (uint64_t)(len > 0 ? len : 0));
+    return rt_core_nil();
+}
+
+/* Decode the position in `idx`: a tagged integer, or a boxed one, which is how
+ * compiled code passes a u64 when the receiver is untyped. 0 = no position. */
+static inline int rt_core_index_position(int64_t idx, int64_t* position) {
+    if ((idx & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) {
+        *position = idx >> 3;
+        return 1;
+    }
+    RtCoreUInt* u = rt_core_as_heap_uint(idx);
+    if (u && u->value <= (uint64_t)INT64_MAX) {
+        *position = (int64_t)u->value;
+        return 1;
+    }
+    RtCoreWideInt* n = rt_core_as_heap_int(idx);
+    if (n) *position = n->value;
+    return n != NULL;
+}
+
 int64_t rt_index_get(int64_t collection, int64_t idx) {
     RtCoreArray* a = rt_core_as_array(collection);
+    int64_t position;
     if (a) {
-        if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_core_nil();
+        if (!rt_core_index_position(idx, &position)) return rt_core_nil();
         /* RuntimeValue entry: packed slots must be tagged, never forwarded raw
          * (a raw byte 56 decoded as tagged 7 natively). */
-        return spl_core_array_value_at((SplArray*)a, idx >> 3);
+        return spl_core_array_value_at((SplArray*)a, position);
     }
     if (rt_core_as_string(collection)) {
-        if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_core_nil();
-        return rt_string_index_checked(collection, idx >> 3);
+        if (!rt_core_index_position(idx, &position)) return rt_core_nil();
+        return rt_string_index_checked(collection, position);
     }
     RtCoreDict* d = rt_core_as_dict(collection);
     if (d) return rt_core_dict_lookup(d, idx);
@@ -17404,15 +19217,15 @@ int64_t rt_index_get(int64_t collection, int64_t idx) {
  * for rt_index_get, so the codegen boxing rules are shared. */
 int64_t rt_get(int64_t collection, int64_t idx) {
     RtCoreArray* a = rt_core_as_array(collection);
+    int64_t raw_idx;
     if (a) {
         if (a->flags & RT_CORE_ARRAY_FLAG_TUPLE) {
-            if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_core_nil();
-            int64_t raw_idx = idx >> 3;
+            if (!rt_core_index_position(idx, &raw_idx)) return rt_core_nil();
             if (raw_idx < 0 || raw_idx >= a->len) return rt_core_nil();
             return rt_tuple_get(collection, raw_idx);
         }
-        if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_enum_new(1, 1, rt_core_nil());
-        return rt_array_at((SplArray*)a, idx >> 3);
+        if (!rt_core_index_position(idx, &raw_idx)) return rt_enum_new(1, 1, rt_core_nil());
+        return rt_array_at((SplArray*)a, raw_idx);
     }
     return rt_index_get(collection, idx);
 }
@@ -17420,8 +19233,8 @@ int64_t rt_get(int64_t collection, int64_t idx) {
 int8_t rt_index_set(int64_t collection, int64_t idx, int64_t val) {
     RtCoreArray* a = rt_core_as_array(collection);
     if (a) {
-        if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return 0;
-        int64_t raw_idx = idx >> 3;
+        int64_t raw_idx;
+        if (!rt_core_index_position(idx, &raw_idx)) return 0;
         if (raw_idx < 0) raw_idx += a->len;
         if (raw_idx < 0 || raw_idx >= a->len) return 0;
         spl_core_store_element(a, raw_idx, val);
@@ -17526,9 +19339,84 @@ static uint64_t rt_core_dict_text_hash(RtCoreString* s) {
 #define RT_CORE_DICT_HASH_MAX_DEPTH 8
 
 static uint64_t rt_core_dict_array_hash(RtCoreArray* a, int depth);
+static uint64_t rt_core_dict_struct_hash(const uint8_t* ptr, size_t bytes, uint64_t layout, int depth);
 
 static uint64_t rt_core_dict_int_hash(uint64_t value) {
     return rt_core_dict_mix(value ^ UINT64_C(0x55494e545f553634));
+}
+
+static uint64_t rt_core_dict_struct_word_hash(int64_t w, uint32_t field_kind, int depth) {
+    switch (field_kind) {
+        case RT_SFIELD_RAW64:
+            return rt_core_dict_mix((uint64_t)w);
+        case RT_SFIELD_BOOL:
+            return rt_core_dict_mix(w != 0 ? 1ULL : 0ULL);
+        case RT_SFIELD_F64: {
+            double dv = 0.0;
+            memcpy(&dv, &w, sizeof(double));
+            if (dv == 0.0) dv = 0.0;
+            uint64_t dbits = 0;
+            memcpy(&dbits, &dv, sizeof(uint64_t));
+            return rt_core_dict_mix(dbits);
+        }
+        case RT_SFIELD_F32: {
+            uint32_t u32 = (uint32_t)(uint64_t)w;
+            float fv = 0.0f;
+            memcpy(&fv, &u32, sizeof(float));
+            if (fv == 0.0f) fv = 0.0f;
+            double dv = (double)fv;
+            uint64_t dbits = 0;
+            memcpy(&dbits, &dv, sizeof(uint64_t));
+            return rt_core_dict_mix(dbits);
+        }
+        default:
+            break;
+    }
+    RtCoreString* s = rt_core_as_string_or_data(w);
+    if (s) return rt_core_dict_text_hash(s);
+    RtCoreFloat* hf = rt_core_as_heap_float(w);
+    if (hf) return rt_core_dict_mix(rt_core_dict_float_bits(w));
+    uint32_t int_kind = spl_core_heap_int_kind(w);
+    uint64_t bits = 0;
+    int is_u64 = 0;
+    if (int_kind && spl_core_int_operand(w, int_kind, &bits, &is_u64)) {
+        return rt_core_dict_int_hash(bits);
+    }
+    RtCoreArray* a = rt_core_as_registered_array(w);
+    if (a) return rt_core_dict_array_hash(a, depth + 1);
+    RtCoreEnum* e = rt_core_as_registered_enum(w);
+    if (e) return rt_core_dict_mix(((uint64_t)e->enum_id << 32) ^ e->discriminant ^ UINT64_C(0x454e554d));
+    uint64_t nested_layout = 0;
+    size_t struct_bytes = rt_core_value_struct_info(w, &nested_layout);
+    if (struct_bytes > 0) {
+        return rt_core_dict_struct_hash(
+            (const uint8_t*)((uintptr_t)w & ~(uintptr_t)7),
+            struct_bytes,
+            nested_layout,
+            depth + 1);
+    }
+    return rt_core_dict_mix((uint64_t)w);
+}
+
+static uint64_t rt_core_dict_struct_hash(const uint8_t* ptr, size_t bytes, uint64_t layout, int depth) {
+    size_t words = bytes / sizeof(int64_t);
+    size_t start_word = ((layout & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 && words > 0) ? 1 : 0;
+    uint64_t user_bytes = (uint64_t)(bytes - start_word * sizeof(int64_t));
+    uint64_t h = rt_core_dict_mix(user_bytes ^ UINT64_C(0x5354525543545631));
+    if (!ptr || depth > RT_CORE_DICT_HASH_MAX_DEPTH) return h;
+    for (size_t i = start_word; i < words; i++) {
+        int64_t w = 0;
+        memcpy(&w, ptr + i * sizeof(int64_t), sizeof(int64_t));
+        uint32_t fkind = spl_struct_layout_field_kind(layout, i - start_word);
+        h = (h * 1099511628211ULL) ^ rt_core_dict_struct_word_hash(w, fkind, depth);
+    }
+    size_t tail = bytes & (sizeof(int64_t) - 1);
+    if (tail != 0) {
+        uint64_t tail_word = 0;
+        memcpy(&tail_word, ptr + words * sizeof(int64_t), tail);
+        h = (h * 1099511628211ULL) ^ rt_core_dict_mix(tail_word);
+    }
+    return h;
 }
 
 static uint64_t rt_core_dict_element_hash(int64_t v, int depth) {
@@ -17544,6 +19432,15 @@ static uint64_t rt_core_dict_element_hash(int64_t v, int depth) {
     if (a) return rt_core_dict_array_hash(a, depth + 1);
     RtCoreEnum* e = rt_core_as_registered_enum(v);
     if (e) return rt_core_dict_mix(((uint64_t)e->enum_id << 32) ^ e->discriminant ^ UINT64_C(0x454e554d));
+    uint64_t struct_layout = 0;
+    size_t struct_bytes = rt_core_value_struct_info(v, &struct_layout);
+    if (struct_bytes > 0) {
+        return rt_core_dict_struct_hash(
+            (const uint8_t*)((uintptr_t)v & ~(uintptr_t)7),
+            struct_bytes,
+            struct_layout,
+            depth + 1);
+    }
     /* A tagged immediate integer, or a word compared by identity. */
     if (rt_core_is_int(v)) return rt_core_dict_int_hash((uint64_t)rt_core_as_int(v));
     return rt_core_dict_mix((uint64_t)v);
@@ -17581,9 +19478,24 @@ static uint64_t rt_core_dict_array_hash(RtCoreArray* a, int depth) {
  * so hashing it by address cannot hide a hit. Only an insert can add an array
  * key, and every insert (resize included) goes through core_dict_put_seq, so
  * the flag is never missing when needed; a spuriously set flag costs a probe. */
-#define RT_CORE_DICT_FLAG_ARRAY_KEYS 0x01U
+#define RT_CORE_DICT_FLAG_ARRAY_KEYS  0x01U
+#define RT_CORE_DICT_FLAG_STRUCT_KEYS 0x02U
 
 static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
+    RtCoreUnit* ku = rt_core_as_heap_unit(k);
+    if (ku) {
+        uint64_t h = rt_core_dict_mix(ku->unit_type_id ^ UINT64_C(0x554E5431554E4954));
+        int64_t cur = ku->inner_tagged_val;
+        for (int depth = 0; depth < 31; ++depth) {
+            RtCoreUnit* next_u = rt_core_as_heap_unit(cur);
+            if (!next_u) {
+                return rt_core_dict_mix(h ^ rt_core_dict_hash(d, cur, inserting));
+            }
+            h = rt_core_dict_mix(h ^ next_u->unit_type_id);
+            cur = next_u->inner_tagged_val;
+        }
+        return h;
+    }
     RtCoreString* s = rt_core_as_string(k);
     if (s) return rt_core_dict_text_hash(s);
     /* Float keys hash by VALUE, so two independent boxes of the same double --
@@ -17607,31 +19519,67 @@ static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
             return rt_core_dict_array_hash(a, 0);
         }
     }
-    /* Struct AND class values reach here as raw rt_alloc blocks tagged
-     * TAG_HEAP, and nothing the runtime records tells them apart: codegen
-     * allocates both through the same path, rt_struct_alloc_typed's type id is
-     * a name hash with no struct/class kind, and a struct copy is an untyped
-     * rt_alloc block. Hashing by value would merge distinct field-equal class
-     * objects (visited sets, memo tables), so these keys stay IDENTITY-keyed,
-     * consistent with rt_core_dict_key_eq. A copied struct key therefore
-     * misses; value semantics needs a codegen-recorded struct-only marker.
-     * See dict_struct_key_identity_keyed_copied_key_misses_2026-09-13 and
-     * src/runtime/test/rt_dict_struct_key_hash_selfcheck.c. */
+    /* Value-struct allocations/copies marked with RT_BASIC_KIND_STRUCT via
+     * rt_struct_alloc_typed hash structurally by VALUE, while class objects
+     * (rt_alloc or RT_BASIC_KIND_CLASS) fall through to IDENTITY hashing so
+     * distinct field-equal class instances never merge (todo #1221). Lookups
+     * on dicts that never received a struct key skip the probe completely. */
+    if (inserting || (d->flags & RT_CORE_DICT_FLAG_STRUCT_KEYS)) {
+        uint64_t struct_layout = 0;
+        size_t struct_bytes = rt_core_value_struct_info(k, &struct_layout);
+        if (struct_bytes > 0) {
+            d->flags |= RT_CORE_DICT_FLAG_STRUCT_KEYS;
+            return rt_core_dict_struct_hash(
+                (const uint8_t*)((uintptr_t)k & ~(uintptr_t)7),
+                struct_bytes,
+                struct_layout,
+                0);
+        }
+    }
     return rt_core_dict_mix((uint64_t)k);
 }
 
-/* Key equality for the slot scan. rt_native_eq everywhere EXCEPT float keys,
- * which are compared on the full 64-bit pattern rt_core_dict_float_bits
- * produces rather than by IEEE `==`. Bitwise is what a hash key needs: it is
- * exact (the truncating canon above was not) and it keeps a NaN key findable,
- * which IEEE `==` would not. -0.0/+0.0 stay one key via the fold. */
+/* Key equality for the slot scan. Structural equality everywhere (including
+ * RT_BASIC_KIND_STRUCT blocks, while RT_BASIC_KIND_CLASS / untyped class blocks
+ * remain identity-keyed), with floats (both top-level and inside tuple/array/
+ * enum/struct keys) compared on the full 64-bit pattern rt_core_dict_float_bits
+ * produces rather than by IEEE `==`. */
 static int rt_core_dict_key_eq(int64_t a, int64_t b) {
-    if (a == b) return 1;
-    if (rt_core_is_float(a) || rt_core_is_float(b)) {
-        if (!rt_core_is_float(a) || !rt_core_is_float(b)) return 0;
-        return rt_core_dict_float_bits(a) == rt_core_dict_float_bits(b);
+    int leaf = rt_core_eq_leaf(a, b, 1);
+    if (leaf >= 0) return leaf;
+    RtCoreUnit* left_unit = rt_core_as_heap_unit(a);
+    RtCoreUnit* right_unit = rt_core_as_heap_unit(b);
+    RtCoreArray* left_array = rt_core_as_registered_array(a);
+    RtCoreArray* right_array = rt_core_as_registered_array(b);
+    RtCoreEnum* left_enum = rt_core_as_registered_enum(a);
+    RtCoreEnum* right_enum = rt_core_as_registered_enum(b);
+    RtCoreEqPair visited[RT_CORE_EQ_MAX_ARRAY_PAIRS];
+    if (left_unit || right_unit) {
+        return rt_core_unit_eq(left_unit, right_unit, visited, 0, 1);
     }
-    return rt_native_eq(a, b) != 0;
+    if (left_array || right_array) {
+        return rt_core_array_eq(left_array, right_array, visited, 0, 1);
+    }
+    if (left_enum || right_enum) {
+        return rt_core_enum_eq(left_enum, right_enum, visited, 0, 1);
+    }
+    uint64_t left_layout = 0, right_layout = 0;
+    size_t left_struct = rt_core_value_struct_info(a, &left_layout);
+    if (left_struct > 0) {
+        size_t right_struct = rt_core_value_struct_info(b, &right_layout);
+        if (right_struct != left_struct) return 0;
+        return rt_core_struct_eq(
+            (const uint8_t*)((uintptr_t)a & ~(uintptr_t)7),
+            left_struct,
+            left_layout,
+            (const uint8_t*)((uintptr_t)b & ~(uintptr_t)7),
+            right_struct,
+            right_layout,
+            visited,
+            0,
+            1);
+    }
+    return 0;
 }
 
 /* Reader invalidation never prevents an ordinary dictionary mutation. Zero
@@ -17648,8 +19596,7 @@ static void rt_core_dict_resize(RtCoreDict* d, int64_t new_cap) {
      * that saw removes regains the ordered-view fast path. */
     int64_t live = 0;
     int64_t* order = core_dict_ordered_slots(d, &live);
-    RtCoreDictEntry* fresh = (RtCoreDictEntry*)rt_observed_calloc_v1((size_t)new_cap, sizeof(RtCoreDictEntry));
-    if (!fresh) { free(order); return; }
+    RtCoreDictEntry* fresh = (RtCoreDictEntry*)rt_oom_calloc("dict growth", (size_t)new_cap, sizeof(RtCoreDictEntry));
     core_dict_read_advance(d);
     if (d->read_backing == INT64_MAX) d->read_epoch = 0;
     else d->read_backing++;
@@ -17678,13 +19625,19 @@ static void rt_core_dict_resize(RtCoreDict* d, int64_t new_cap) {
 }
 
 static int rt_core_dict_put(RtCoreDict* d, int64_t key, int64_t value) {
-    return core_dict_put_seq(d, key, value, -1);
+    return core_dict_put_seq(d, key, value, -1, NULL, NULL, NULL);
 }
 
 /* seq < 0: a NEW key takes the next insertion stamp (appends to the order);
  * replacing an existing key's value keeps its stamp (keeps its position).
- * seq >= 0 is only passed by rt_core_dict_resize to carry stamps over. */
-static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t seq) {
+ * seq >= 0 is only passed by rt_core_dict_resize to carry stamps over.
+ * When an existing entry is overwritten and `did_replace` is non-NULL,
+ * `*did_replace` is set to 1 and the prior value/key are reported through
+ * `replaced_out` / `replaced_key_out`. */
+static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t seq,
+                             int64_t* replaced_out, int64_t* replaced_key_out,
+                             int* did_replace) {
+    if (did_replace) *did_replace = 0;
     if (!d || !d->entries) return 0;
     core_dict_read_advance(d);
     int64_t ck = rt_core_dict_canon_key(key);
@@ -17699,7 +19652,22 @@ static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t 
                 RtCoreDictEntry* pe = &d->entries[pre_idx];
                 if (pe->occupied == 0) break;
                 if (pe->occupied == 1 && pe->hash == h && rt_core_dict_key_eq(pe->key, ck)) {
-                    pe->value = value;
+                    int64_t old = pe->value;
+                    if (did_replace) *did_replace = 1;
+                    if (replaced_out) *replaced_out = old;
+                    if (replaced_key_out) *replaced_key_out = pe->key;
+                    if (seq < 0) {
+                        rt_num_box_rc_retain(value);
+                        pe->value = value;
+                        if (rt_num_box_rc_release(old)) {
+                            /* Already RC-managed and released: clear replaced_out/did_replace
+                             * so rt_dict_set_release_fresh_num never inspects a freed/reused slot. */
+                            if (did_replace) *did_replace = 0;
+                            if (replaced_out) *replaced_out = 0;
+                        }
+                    } else {
+                        pe->value = value;
+                    }
                     return 1;
                 }
                 pre_idx = (pre_idx + 1) & pre_mask;
@@ -17738,6 +19706,10 @@ static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t 
                 e = &d->entries[first_tomb];
                 d->tombstones--;
             }
+            if (seq < 0) {
+                rt_num_box_rc_retain(ck);
+                rt_num_box_rc_retain(value);
+            }
             e->key = ck;
             e->value = value;
             e->hash = h;
@@ -17749,7 +19721,22 @@ static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t 
         if (e->occupied == -1) {
             if (first_tomb < 0) first_tomb = idx;
         } else if (e->hash == h && rt_core_dict_key_eq(e->key, ck)) {
-            e->value = value;
+            int64_t old = e->value;
+            if (did_replace) *did_replace = 1;
+            if (replaced_out) *replaced_out = old;
+            if (replaced_key_out) *replaced_key_out = e->key;
+            if (seq < 0) {
+                rt_num_box_rc_retain(value);
+                e->value = value;
+                if (rt_num_box_rc_release(old)) {
+                    /* Already RC-managed and released: clear replaced_out/did_replace
+                     * so rt_dict_set_release_fresh_num never inspects a freed/reused slot. */
+                    if (did_replace) *did_replace = 0;
+                    if (replaced_out) *replaced_out = 0;
+                }
+            } else {
+                e->value = value;
+            }
             return 1;
         }
         idx = (idx + 1) & mask;
@@ -17783,20 +19770,30 @@ static int rt_core_dict_has(RtCoreDict* d, int64_t key) {
     return rt_core_dict_find(d, key) != NULL;
 }
 
-static int rt_core_dict_del(RtCoreDict* d, int64_t key, int64_t* removed) {
+static int rt_core_dict_del_kv(RtCoreDict* d, int64_t key, int64_t* removed, int64_t* removed_key) {
     RtCoreDictEntry* e = rt_core_dict_find(d, key);
     if (!e) return 0;
-    if (removed) *removed = e->value;
+    int64_t old_key = e->key;
+    int64_t old_val = e->value;
+    if (removed) *removed = old_val;
+    if (removed_key) *removed_key = old_key;
     core_dict_read_advance(d);
     e->occupied = -1;
     d->len--;
     d->tombstones++;
+    rt_num_box_rc_release(old_key);
+    if (!removed) {
+        rt_num_box_rc_release(old_val);
+    }
     return 1;
 }
 
+static int rt_core_dict_del(RtCoreDict* d, int64_t key, int64_t* removed) {
+    return rt_core_dict_del_kv(d, key, removed, NULL);
+}
+
 int64_t rt_dict_new(int64_t cap_hint) {
-    RtCoreDict* d = (RtCoreDict*)rt_observed_calloc_v1(1, sizeof(RtCoreDict));
-    if (!d) return rt_core_nil();
+    RtCoreDict* d = (RtCoreDict*)rt_oom_calloc("dict", 1, sizeof(RtCoreDict));
     d->kind = RT_VALUE_HEAP_DICT;
     int64_t init_cap = RT_CORE_DICT_INIT_CAP;
     if (cap_hint > 0) {
@@ -17808,11 +19805,7 @@ int64_t rt_dict_new(int64_t cap_hint) {
     d->cap = init_cap;
     d->len = 0;
     d->tombstones = 0;
-    d->entries = (RtCoreDictEntry*)rt_observed_calloc_v1((size_t)d->cap, sizeof(RtCoreDictEntry));
-    if (!d->entries) {
-        free(d);
-        return rt_core_nil();
-    }
+    d->entries = (RtCoreDictEntry*)rt_oom_calloc("dict", (size_t)d->cap, sizeof(RtCoreDictEntry));
     /* Sole RtCoreDict allocation site -- registering here is what lets
      * rt_core_as_dict test membership before dereferencing ->kind. An
      * unregistered dict would read back as "not a dict", so a failed
@@ -17849,6 +19842,19 @@ int8_t rt_dict_set(int64_t dict, int64_t key, int64_t value) {
     return (int8_t)rt_core_dict_put(d, key, value);
 }
 
+int8_t rt_dict_set_release_fresh_num(int64_t dict, int64_t key, int64_t value) {
+    RtCoreDict* d = rt_core_as_dict(dict);
+    if (!d) return 0;
+    int64_t replaced = 0;
+    int64_t replaced_key = 0;
+    int did_replace = 0;
+    int ok = core_dict_put_seq(d, key, value, -1, &replaced, &replaced_key, &did_replace);
+    if (ok && did_replace && replaced != value && replaced != replaced_key && replaced != key) {
+        rt_boxed_number_release_fresh(replaced);
+    }
+    return (int8_t)ok;
+}
+
 int8_t rt_dict_set_i64_raw(int64_t dict, int64_t key, int64_t value) {
     RtCoreDict* d = rt_core_as_dict(dict);
     if (!d) return 0;
@@ -17869,11 +19875,38 @@ int8_t rt_dict_remove(int64_t dict, int64_t key) {
     return (int8_t)rt_core_dict_del(rt_core_as_dict(dict), key, NULL);
 }
 
+int8_t rt_dict_remove_release_fresh_num(int64_t dict, int64_t key) {
+    RtCoreDict* d = rt_core_as_dict(dict);
+    if (!d) return 0;
+    int64_t removed = 0;
+    int64_t removed_key = 0;
+    int ok = rt_core_dict_del_kv(d, key, &removed, &removed_key);
+    if (ok) {
+        /* If RC-managed, always drop the dict slot's +1 (key and value each
+         * took +1 on insert, even when removed == key or removed == removed_key).
+         * Otherwise fall back to the unaliased fresh-box release guard. */
+        if (!rt_num_box_rc_release(removed) && removed != key && removed != removed_key) {
+            rt_boxed_number_release_fresh(removed);
+        }
+    }
+    return (int8_t)ok;
+}
+
 int8_t rt_dict_clear(int64_t dict) {
     RtCoreDict* d = rt_core_as_dict(dict);
     if (!d || !d->entries) return 0;
     core_dict_read_advance(d);
-    for (int64_t i = 0; i < d->cap; i++) d->entries[i].occupied = 0;
+    for (int64_t i = 0; i < d->cap; i++) {
+        if (d->entries[i].occupied == 1) {
+            int64_t k = d->entries[i].key;
+            int64_t v = d->entries[i].value;
+            d->entries[i].occupied = 0;
+            rt_num_box_rc_release(k);
+            rt_num_box_rc_release(v);
+        } else {
+            d->entries[i].occupied = 0;
+        }
+    }
     d->len = 0;
     d->tombstones = 0;
     d->next_seq = 0;
@@ -17887,28 +19920,57 @@ int8_t rt_dict_clear(int64_t dict) {
  * the dictionary's existing thread-safety contract. */
 /* One unit per registry probe plus one payload operation. The optional reader
  * permits at most 64 probes per membership; longer collision tails fail closed
- * instead of spending global registry capacity for every key byte. No waiting for a
- * contended registry lock: a concurrent owner is unsupported and fails closed. */
+ * instead of spending global registry capacity for every key byte. Contended
+ * registry locks retry for a small fixed budget (never deadlocking if held on
+ * the current thread) and return RT_DICT_SCOPE_READ_BUSY_V1 (-2) instead of
+ * conflating lock contention with stale/invalid (-1). */
 #define RT_DICT_SCOPE_READ_PROBE_LIMIT_V1 64
+#ifndef RT_DICT_SCOPE_READ_BUSY_V1
+#define RT_DICT_SCOPE_READ_BUSY_V1 (-2)
+#endif
+#define RT_DICT_SCOPE_READ_TRY_LOCK_ATTEMPTS_V1 64
+
+static int core_immortal_shard_try_acquire_bounded(RtCoreImmortalShard* s) {
+    for (int attempt = 0; attempt < RT_DICT_SCOPE_READ_TRY_LOCK_ATTEMPTS_V1; attempt++) {
+        if (!atomic_flag_test_and_set_explicit(&s->lock, memory_order_acquire)) {
+            return 1;
+        }
+#if defined(_WIN32)
+        SwitchToThread();
+#else
+        if ((attempt & 7) == 7) sched_yield();
+#endif
+    }
+    return 0;
+}
+
 int64_t rt_dict_scope_read_bound_v1(void) {
-    if (atomic_flag_test_and_set_explicit(&rt_core_immortal_registry_lock, memory_order_acquire)) return -1;
+    if (!core_immortal_shard_try_acquire_bounded(&rt_core_immortal_shards[0])) {
+        return RT_DICT_SCOPE_READ_BUSY_V1;
+    }
     size_t cap = core_immortal_max_cap();
     core_immortal_shard_release(&rt_core_immortal_shards[0]);
     size_t probes = cap < RT_DICT_SCOPE_READ_PROBE_LIMIT_V1 ? cap : RT_DICT_SCOPE_READ_PROBE_LIMIT_V1;
     return (int64_t)probes * 3 + 1;
 }
 
-static void* core_dict_scope_read_heap_v1(int64_t value, uint32_t kind, int64_t* fuel) {
+static void* core_dict_scope_read_heap_v1(int64_t value, uint32_t kind, int64_t* fuel, int* out_busy) {
+    if (out_busy) *out_busy = 0;
     uintptr_t raw = (uintptr_t)value;
     if (raw < 4096 || (raw & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return NULL;
     uintptr_t ptr = raw & ~RT_VALUE_TAG_MASK;
-    /* Shard 0 stays the single scope-read gate: a held gate fails closed
-     * for every dict, then the dict's own shard is try-locked too. */
+    /* Shard 0 stays the single scope-read gate: a held gate retries briefly and
+     * reports busy (-2) rather than stale (-1), then the dict's own shard is
+     * try-locked with the same bounded retry. */
     RtCoreImmortalShard* gate = &rt_core_immortal_shards[0];
     RtCoreImmortalShard* shard = core_immortal_shard(ptr);
-    if (atomic_flag_test_and_set_explicit(&gate->lock, memory_order_acquire)) return NULL;
-    if (shard != gate && atomic_flag_test_and_set_explicit(&shard->lock, memory_order_acquire)) {
+    if (!core_immortal_shard_try_acquire_bounded(gate)) {
+        if (out_busy) *out_busy = 1;
+        return NULL;
+    }
+    if (shard != gate && !core_immortal_shard_try_acquire_bounded(shard)) {
         core_immortal_shard_release(gate);
+        if (out_busy) *out_busy = 1;
         return NULL;
     }
     size_t cap = shard->cap;
@@ -17933,10 +19995,15 @@ static void* core_dict_scope_read_heap_v1(int64_t value, uint32_t kind, int64_t*
 }
 
 static RtCoreDict* core_dict_scope_read_checked_v1(
-    int64_t dict, int64_t owner, int64_t epoch, int64_t fuel) {
+    int64_t dict, int64_t owner, int64_t epoch, int64_t fuel, int* out_busy) {
+    if (out_busy) *out_busy = 0;
     int64_t bound = rt_dict_scope_read_bound_v1();
+    if (bound == RT_DICT_SCOPE_READ_BUSY_V1) {
+        if (out_busy) *out_busy = 1;
+        return NULL;
+    }
     if (bound < 0 || fuel < bound) return NULL;
-    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel);
+    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel, out_busy);
     if (!d || owner <= 0 || epoch <= 0 || d->read_owner != owner ||
         d->read_epoch != epoch || d->read_backing <= 0 || !d->entries)
         return NULL;
@@ -17945,22 +20012,30 @@ static RtCoreDict* core_dict_scope_read_checked_v1(
 
 int64_t rt_dict_scope_read_owner_v1(int64_t dict, int64_t fuel) {
     int64_t bound = rt_dict_scope_read_bound_v1();
+    if (bound == RT_DICT_SCOPE_READ_BUSY_V1) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (bound < 0 || fuel < bound) return -1;
-    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel);
+    int busy = 0;
+    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     return d && d->read_owner > 0 && d->read_epoch > 0 ? d->read_owner : -1;
 }
 
 int64_t rt_dict_scope_read_epoch_v1(int64_t dict, int64_t owner, int64_t fuel) {
     int64_t bound = rt_dict_scope_read_bound_v1();
+    if (bound == RT_DICT_SCOPE_READ_BUSY_V1) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (bound < 0 || fuel < bound) return -1;
-    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel);
+    int busy = 0;
+    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     return d && owner > 0 && d->read_owner == owner && d->read_epoch > 0
         ? d->read_epoch : -1;
 }
 
 int64_t rt_dict_scope_read_meta_v1(int64_t dict, int64_t owner,
     int64_t epoch, int64_t field, int64_t fuel) {
-    RtCoreDict* d = core_dict_scope_read_checked_v1(dict, owner, epoch, fuel);
+    int busy = 0;
+    RtCoreDict* d = core_dict_scope_read_checked_v1(dict, owner, epoch, fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (!d || d->cap <= 0 || d->len < 0 || d->len > d->cap ||
         (uint64_t)d->cap > INT64_MAX / sizeof(RtCoreDictEntry)) return -1;
     switch (field) {
@@ -17976,7 +20051,9 @@ int64_t rt_dict_scope_read_meta_v1(int64_t dict, int64_t owner,
 
 int64_t rt_dict_scope_read_slot_v1(int64_t dict, int64_t owner,
     int64_t epoch, int64_t slot, int64_t field, int64_t byte_index, int64_t fuel) {
-    RtCoreDict* d = core_dict_scope_read_checked_v1(dict, owner, epoch, fuel);
+    int busy = 0;
+    RtCoreDict* d = core_dict_scope_read_checked_v1(dict, owner, epoch, fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (!d || slot < 0 || slot >= d->cap) return -1;
     RtCoreDictEntry* entry = &d->entries[slot];
     if (field == 0) return entry->occupied == 1 ? 1 : 0;
@@ -17988,9 +20065,11 @@ int64_t rt_dict_scope_read_slot_v1(int64_t dict, int64_t owner,
         ? registry_cap : RT_DICT_SCOPE_READ_PROBE_LIMIT_V1;
     if ((uint64_t)fuel <= owner_probes) return -1;
     fuel -= (int64_t)owner_probes;
-    RtCoreString* key = core_dict_scope_read_heap_v1(entry->key, RT_VALUE_HEAP_STRING, &fuel);
+    RtCoreString* key = core_dict_scope_read_heap_v1(entry->key, RT_VALUE_HEAP_STRING, &fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (!key || key->len > INT64_MAX) return -1;
-    RtCoreWideInt* wide = core_dict_scope_read_heap_v1(entry->value, RT_VALUE_HEAP_INT, &fuel);
+    RtCoreWideInt* wide = core_dict_scope_read_heap_v1(entry->value, RT_VALUE_HEAP_INT, &fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (!wide && !rt_core_is_int(entry->value)) return -1;
     int64_t value = wide ? wide->value : rt_core_as_int(entry->value);
     if (value < 0) return -1;
@@ -18026,18 +20105,11 @@ static int core_dict_order_cmp(const void* a, const void* b) {
  * the last clear/resize the stamps are exactly 0..len-1, so each slot lands
  * at out[stamp]. Otherwise sort by stamp, O(n log n). Allocation failure is
  * fatal: a non-empty dict must never read back as empty. */
-static void core_dict_order_oom(int64_t len) {
-    fprintf(stderr, "rt_dict: out of memory building ordered view (len=%lld)\n", (long long)len);
-    fflush(stderr);
-    abort();
-}
-
 static int64_t* core_dict_ordered_slots(RtCoreDict* d, int64_t* count) {
     *count = 0;
     if (!d || !d->entries || d->len <= 0) return NULL;
     int64_t n = d->len;
-    int64_t* slots = (int64_t*)rt_observed_malloc_v1((size_t)n * sizeof(int64_t));
-    if (!slots) core_dict_order_oom(n);
+    int64_t* slots = (int64_t*)rt_oom_malloc("dict order", (size_t)n * sizeof(int64_t));
     if (d->next_seq == n) {
         int dense = 1;
         int64_t placed = 0;
@@ -18054,8 +20126,7 @@ static int64_t* core_dict_ordered_slots(RtCoreDict* d, int64_t* count) {
             return slots;
         }
     }
-    RtCoreDictOrderSlot* order = (RtCoreDictOrderSlot*)rt_observed_malloc_v1((size_t)n * sizeof(RtCoreDictOrderSlot));
-    if (!order) core_dict_order_oom(n);
+    RtCoreDictOrderSlot* order = (RtCoreDictOrderSlot*)rt_oom_malloc("dict order", (size_t)n * sizeof(RtCoreDictOrderSlot));
     int64_t m = 0;
     for (int64_t i = 0; i < d->cap && m < n; i++) {
         if (d->entries[i].occupied != 1) continue;
@@ -18082,6 +20153,7 @@ int64_t rt_dict_keys(int64_t dict) {
         int64_t* items = (int64_t*)out->data;
         for (int64_t i = 0; i < n; i++) items[i] = d->entries[slots[i]].key;
         out->len = n;
+        core_array_retain_num_boxes(items, n);
     }
     free(slots);
     return (int64_t)(uintptr_t)arr;
@@ -18099,6 +20171,7 @@ int64_t rt_dict_values(int64_t dict) {
         int64_t* items = (int64_t*)out->data;
         for (int64_t i = 0; i < n; i++) items[i] = d->entries[slots[i]].value;
         out->len = n;
+        core_array_retain_num_boxes(items, n);
     }
     free(slots);
     return (int64_t)(uintptr_t)arr;
@@ -18119,6 +20192,8 @@ int64_t rt_dict_entries(int64_t dict) {
             RtCoreDictEntry* e = &d->entries[slots[i]];
             int64_t pair = rt_tuple_new(2);
             if (pair != rt_core_nil()) {
+                rt_num_box_rc_retain(e->key);
+                rt_num_box_rc_retain(e->value);
                 rt_tuple_set(pair, 0, e->key);
                 rt_tuple_set(pair, 1, e->value);
             }
@@ -18837,11 +20912,52 @@ static void rt_io_file_require_fd(int64_t fd, const char* symbol) {
 
 /* Canonical descriptor provider for std.nogc_sync_mut.io.FileHandle. Mode
  * encoding matches runtime/src/value/sffi/file_io/io_file.rs exactly:
- * 0 read, 1 write/create/truncate, 2 read/write/create, 3 append/create. */
+ * 0 read, 1 write/create/truncate, 2 read/write/create, 3 append/create,
+ * 4 read/write existing regular file (no-follow, no-create),
+ * 5 read-only existing regular file (no-follow, no-create). */
 int64_t rt_io_file_open(const uint8_t* path_ptr, uint64_t path_len, int64_t mode) {
     char path[RT_TEXT_PATH_MAX];
     int flags;
     if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return -1;
+    if (mode == 4 || mode == 5) {
+        if (path_len == 0 || path[path_len - 1] == '/' || path[path_len - 1] == '\\') return -1;
+#if defined(_WIN32)
+        wchar_t* wide_path = rt_widen_long_path_rc(path);
+        if (!wide_path) return -1;
+        DWORD access = (mode == 4) ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+        HANDLE handle = CreateFileW(
+            wide_path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        free(wide_path);
+        if (handle == INVALID_HANDLE_VALUE) return -1;
+        BY_HANDLE_FILE_INFORMATION info;
+        if (GetFileType(handle) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(handle, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+            CloseHandle(handle);
+            return -1;
+        }
+        int crt_flags = (mode == 4 ? _O_RDWR : _O_RDONLY) | _O_BINARY;
+        int fd = _open_osfhandle((intptr_t)handle, crt_flags);
+        if (fd < 0) {
+            CloseHandle(handle);
+            return -1;
+        }
+        return (int64_t)fd;
+#elif defined(O_NOFOLLOW)
+        flags = (mode == 4 ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        int fd = open(path, flags);
+        if (fd < 0) return -1;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            rt_crt_close(fd);
+            return -1;
+        }
+        return (int64_t)fd;
+#else
+        return -1;
+#endif
+    }
     switch (mode) {
         case 0: flags = O_RDONLY; break;
         case 1: flags = O_WRONLY | O_CREAT | O_TRUNC; break;
@@ -18905,11 +21021,10 @@ static int64_t io_file_read_all_impl(int64_t fd, bool binary_descriptor) {
     size_t reserved_cap = cap;
 #endif
     size_t planned_length = 0;
-    uint8_t* bytes = (uint8_t*)rt_observed_malloc_v1(cap);
-    if (!bytes) return rt_core_nil();
+    uint8_t* bytes = (uint8_t*)rt_oom_malloc("file read", cap);
     for (;;) {
         if (len == cap) {
-            if (cap > SIZE_MAX / 2) { free(bytes); return rt_core_nil(); }
+            if (cap > SIZE_MAX / 2) rt_oom_panic("file read", cap);
             size_t next_cap = cap * 2;
 #if defined(_WIN32)
             if (cap == 4096) {
@@ -18966,7 +21081,7 @@ static int64_t io_file_read_all_impl(int64_t fd, bool binary_descriptor) {
                 next_cap = cap * 2;
                 grown = (uint8_t*)rt_observed_realloc_v1(bytes, next_cap);
             }
-            if (!grown) { free(bytes); return rt_core_nil(); }
+            if (!grown) rt_oom_panic("file read", next_cap);
             bytes = grown;
             cap = next_cap;
         }
@@ -18988,8 +21103,7 @@ static int64_t io_file_read_all_impl(int64_t fd, bool binary_descriptor) {
          * On shrink failure the input buffer still belongs to the copy path. */
         uint8_t* owned = (uint8_t*)rt_observed_realloc_v1(bytes, len);
         if (owned) {
-            RtCoreArray* array = (RtCoreArray*)rt_observed_calloc_v1(1, sizeof(RtCoreArray));
-            if (!array) { free(owned); return rt_core_nil(); }
+            RtCoreArray* array = (RtCoreArray*)rt_oom_calloc("file read", 1, sizeof(RtCoreArray));
             array->kind = RT_VALUE_HEAP_ARRAY;
             array->flags = RT_CORE_ARRAY_FLAG_BYTES;
             array->len = (int64_t)len;
@@ -19048,8 +21162,7 @@ int64_t rt_io_file_read(int64_t fd, int64_t size) {
     uint64_t usize = (uint64_t)size;
     uint8_t* buf = NULL;
     if (usize != 0) {
-        buf = (uint8_t*)rt_observed_malloc_v1((size_t)usize);
-        if (!buf) return rt_core_nil();
+        buf = (uint8_t*)rt_oom_malloc("file read", (size_t)usize);
     }
 #if defined(_WIN32)
     int n = 0;
@@ -19081,8 +21194,7 @@ int64_t rt_io_file_read(int64_t fd, int64_t size) {
 int64_t rt_io_file_read_line(int64_t fd) {
     if (fd < 0 || fd > INT_MAX) return rt_core_nil();
     size_t cap = 64, len = 0;
-    uint8_t* line = (uint8_t*)rt_observed_malloc_v1(cap);
-    if (!line) return rt_core_nil();
+    uint8_t* line = (uint8_t*)rt_oom_malloc("file read", cap);
     for (;;) {
         uint8_t byte_val;
 #if defined(_WIN32)
@@ -19095,8 +21207,7 @@ int64_t rt_io_file_read_line(int64_t fd) {
         if (n < 0) { free(line); return rt_core_nil(); }
         if (len == cap) {
             size_t next_cap = cap * 2;
-            uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(line, next_cap);
-            if (!grown) { free(line); return rt_core_nil(); }
+            uint8_t* grown = (uint8_t*)rt_oom_realloc("file read", line, next_cap);
             line = grown;
             cap = next_cap;
         }
@@ -19277,7 +21388,7 @@ int64_t rt_io_file_meta_modified(int64_t fd) {
  * io_file.rs::rt_io_file_meta_created. */
 int64_t rt_io_file_meta_created(int64_t fd) {
     if (fd < 0 || fd > INT_MAX) return 0;
-#if defined(__linux__)
+#if defined(__linux__) && !(defined(__ANDROID__) && __ANDROID_API__ < 30) /* bionic statx: API 30 */
     struct statx stx;
     if (statx((int)fd, "", AT_EMPTY_PATH, STATX_BTIME, &stx) == 0 &&
         (stx.stx_mask & STATX_BTIME) != 0) {
@@ -19321,8 +21432,8 @@ bool rt_io_file_delete(const uint8_t* path_ptr, uint64_t path_len) {
 
 /* Byte-count read to EOF, shared with runtime.c; this lane routes the
  * growable buffer through the allocation observer. */
-#define RT_FILE_SLURP_MALLOC(n) rt_observed_malloc_v1(n)
-#define RT_FILE_SLURP_REALLOC(p, n) rt_observed_realloc_v1((p), (n))
+#define RT_FILE_SLURP_MALLOC(n) rt_oom_malloc("file read", (n))
+#define RT_FILE_SLURP_REALLOC(p, n) rt_oom_realloc("file read", (p), (n))
 #include "runtime_file_slurp_impl.h"
 
 /* (ptr, len) -> RuntimeValue: see rt_text_arg_to_path above.
@@ -19446,6 +21557,14 @@ int64_t rt_file_read_regular_no_follow_last_failure(void) {
  * The extra byte still detects growth beyond max_bytes after the handle stat.
  * Bounded read requests also avoid faulting a policy-sized destination on host
  * filesystems when a file shrinks between stat and read. */
+static void rt_secure_free_bytes(uint8_t* bytes, size_t len) {
+    if (!bytes) return;
+    volatile uint8_t* p = (volatile uint8_t*)bytes;
+    for (size_t i = 0; i < len; i++) p[i] = 0;
+    rt_memory_barrier();
+    free(bytes);
+}
+
 static int rt_read_regular_no_follow_buffer(const uint8_t* path_ptr,
         uint64_t path_len, int64_t max_bytes, uint8_t** out, size_t* out_len) {
     char path[RT_TEXT_PATH_MAX];
@@ -19495,8 +21614,10 @@ static int rt_read_regular_no_follow_buffer(const uint8_t* path_ptr,
     while (total < limit) {
         if (total == capacity) {
             size_t grown = capacity > limit / 2 ? limit : capacity * 2;
-            uint8_t* replacement = (uint8_t*)rt_observed_realloc_v1(bytes, grown);
+            uint8_t* replacement = (uint8_t*)rt_observed_malloc_v1(grown);
             if (!replacement) { error = 9; goto done; }
+            if (total > 0) memcpy(replacement, bytes, total);
+            rt_secure_free_bytes(bytes, total);
             bytes = replacement;
             capacity = grown;
         }
@@ -19524,7 +21645,7 @@ done:
     rt_crt_close(fd);
 #endif
     if (error != 100) {
-        free(bytes);
+        rt_secure_free_bytes(bytes, total);
         return error;
     }
     *out = bytes;
@@ -19572,10 +21693,10 @@ int64_t rt_file_read_regular_no_follow_bounded_bytes(const uint8_t* path_ptr, ui
     if (status != 100) return RT_RNF_FAIL(status);
     rt_rnf_last_failure = 100;
     SplArray* result = rt_byte_array_new_len((uint64_t)total);
-    if (!result) { free(bytes); return RT_RNF_FAIL(9); }
+    if (!result) { rt_secure_free_bytes(bytes, total); return RT_RNF_FAIL(9); }
     RtCoreArray* array = rt_core_array_ptr(result);
     if (total > 0 && array) memcpy(array->data, bytes, total);
-    free(bytes);
+    rt_secure_free_bytes(bytes, total);
     return (int64_t)(uintptr_t)result;
 }
 
@@ -19868,7 +21989,7 @@ int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
                 size_t cwd_len = strlen(cwd);
                 if (cwd_len <= SIZE_MAX - 2 &&
                         (size_t)path_len <= SIZE_MAX - cwd_len - 2) {
-                    absolute = (char*)rt_observed_malloc_v1(cwd_len + (size_t)path_len + 2);
+                    absolute = (char*)rt_oom_malloc("path absolute", cwd_len + (size_t)path_len + 2);
                 }
                 if (absolute) {
                     memcpy(absolute, cwd, cwd_len);
@@ -20234,7 +22355,12 @@ static int rt_http_append(char** dst, size_t* len, size_t* cap,
     return 1;
 }
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#define rt_http_strncasecmp _strnicmp
+#else
+#define rt_http_strncasecmp strncasecmp
+#endif
+
 static const char* rt_http_header_end(const uint8_t* data, size_t len) {
     if (!data || len < 4) return NULL;
     for (size_t i = 0; i + 4 <= len; i++) {
@@ -20251,7 +22377,7 @@ static int rt_http_has_header(const char* headers, size_t len, const char* name)
         const char* next = strstr(line, "\r\n");
         if (!next || next > end) next = end;
         if ((size_t)(next - line) > name_len &&
-            strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') return 1;
+            rt_http_strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') return 1;
         line = next < end ? next + 2 : end;
     }
     return 0;
@@ -20270,7 +22396,7 @@ static int simple_http_response_transfer_coding(const char* headers, size_t len)
         const char* next = strstr(line, "\r\n");
         if (!next || next > end) next = end;
         if ((size_t)(next - line) > name_len &&
-            strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') {
+            rt_http_strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') {
             present = 1;
             const char* value = line + name_len + 1;
             while (value < next) {
@@ -20282,7 +22408,7 @@ static int simple_http_response_transfer_coding(const char* headers, size_t len)
                 /* RFC 9110 5.6.1.2 permits empty list elements. */
                 if (value < token_end) {
                     if ((size_t)(token_end - value) != 7 ||
-                        strncasecmp(value, "chunked", 7) != 0) return -2;
+                        rt_http_strncasecmp(value, "chunked", 7) != 0) return -2;
                     if (++chunked > 1) return -1;
                 }
                 value = separator < next ? separator + 1 : next;
@@ -20300,7 +22426,7 @@ static int64_t rt_http_content_length(const char* headers, size_t len) {
     while (line < end) {
         const char* next = strstr(line, "\r\n");
         if (!next || next > end) next = end;
-        if ((size_t)(next - line) >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
+        if ((size_t)(next - line) >= 15 && rt_http_strncasecmp(line, "Content-Length:", 15) == 0) {
             const char* value = line + 15;
             while (value < next && (*value == ' ' || *value == '\t')) value++;
             if (value == next || *value < '0' || *value > '9') return -2;
@@ -20375,7 +22501,6 @@ static int rt_http_decode_chunked(const uint8_t* src, size_t src_len,
     /* Exhausting the input after a data chunk is not a last-chunk. */
     free(result); return 0;
 }
-#endif /* !_WIN32 response parsing helpers */
 
 static int rt_http_token_char(unsigned char value) {
     return ('0' <= value && value <= '9') || ('A' <= value && value <= 'Z') ||
@@ -20471,7 +22596,13 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
     int fd = -1;
     for (struct addrinfo* item = results; item; item = item->ai_next) {
         if (deadline_ms != 0 && rt_http_remaining_ms(deadline_ms) == 0) break;
+        /* Close-on-exec: a child started during the request must not hold it. */
+#if defined(SOCK_CLOEXEC)
+        fd = socket(item->ai_family, item->ai_socktype | SOCK_CLOEXEC, item->ai_protocol);
+#else
         fd = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
+        if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
         if (fd < 0) continue;
         if (deadline_ms != 0) {
             int flags = fcntl(fd, F_GETFL, 0);
@@ -20686,6 +22817,438 @@ static int rt_http_win_timeout(int64_t deadline_ms) {
 
 #include "platform/runtime_http_win_async_private.h"
 
+/* WinHttpOpenRequest always canonicalizes dot-segments in the request-target
+ * (even with WINHTTP_FLAG_ESCAPE_DISABLE). Detect dot-segments in the path
+ * component of an http:// URL so they can be sent verbatim over Winsock2. */
+static int rt_http_win_path_has_dot_segment(const char* url) {
+    const char* authority = url + 7; /* caller verified strncmp(url, "http://", 7) == 0 */
+    const char* target = strpbrk(authority, "/?#");
+    if (!target || *target != '/') return 0;
+    const char* path_end = strpbrk(target, "?#");
+    if (!path_end) path_end = target + strlen(target);
+    for (const char* p = target; p < path_end; p++) {
+        if (*p != '/') continue;
+        size_t rem = (size_t)(path_end - p);
+        if (rem >= 4 && memcmp(p, "/../", 4) == 0) return 1;
+        if (rem >= 3 && memcmp(p, "/./", 3) == 0) return 1;
+        if (rem == 3 && memcmp(p, "/..", 3) == 0) return 1;
+        if (rem == 2 && memcmp(p, "/.", 2) == 0) return 1;
+    }
+    return 0;
+}
+
+static int rt_http_win_sock_remaining_ms(int64_t deadline_ms) {
+    if (deadline_ms == 0) return -1;
+    int64_t left = deadline_ms - rt_time_now_monotonic_ms();
+    if (left <= 0) return 0;
+    return left > INT_MAX ? INT_MAX : (int)left;
+}
+
+static int rt_http_win_sock_wait(SOCKET sock, int for_write, int64_t deadline_ms) {
+    int rem = rt_http_win_sock_remaining_ms(deadline_ms);
+    if (rem == 0) return 0;
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(sock, &set);
+    struct timeval tv;
+    struct timeval* tvp = NULL;
+    if (rem > 0) {
+        tv.tv_sec = rem / 1000;
+        tv.tv_usec = (rem % 1000) * 1000;
+        tvp = &tv;
+    }
+    int r = for_write ? select(0, NULL, &set, NULL, tvp)
+                      : select(0, &set, NULL, NULL, tvp);
+    return r > 0;
+}
+
+/* On Winsock2, a failed nonblocking connect() reports via exceptfds, not writefds. */
+static int rt_http_win_sock_wait_connect(SOCKET sock, int64_t deadline_ms) {
+    int rem = rt_http_win_sock_remaining_ms(deadline_ms);
+    if (rem == 0) return 0;
+    fd_set wset, errset;
+    FD_ZERO(&wset);
+    FD_ZERO(&errset);
+    FD_SET(sock, &wset);
+    FD_SET(sock, &errset);
+    struct timeval tv;
+    struct timeval* tvp = NULL;
+    if (rem > 0) {
+        tv.tv_sec = rem / 1000;
+        tv.tv_usec = (rem % 1000) * 1000;
+        tvp = &tv;
+    }
+    int r = select(0, NULL, &wset, &errset, tvp);
+    return r > 0 && (FD_ISSET(sock, &wset) || FD_ISSET(sock, &errset));
+}
+
+static int rt_http_win_sock_set_timeout(SOCKET sock, int64_t deadline_ms) {
+    int rem = rt_http_win_sock_remaining_ms(deadline_ms);
+    if (deadline_ms != 0 && rem == 0) return 0;
+    DWORD tv = rem > 0 ? (DWORD)rem : 0;
+    (void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, (int)sizeof(tv));
+    (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, (int)sizeof(tv));
+    return 1;
+}
+
+static int rt_http_win_sock_send_all(SOCKET sock, const void* data, size_t len,
+                                     int64_t deadline_ms, int* timed_out) {
+    const char* ptr = (const char*)data;
+    while (len > 0) {
+        if (deadline_ms != 0 && !rt_http_win_sock_wait(sock, 1, deadline_ms)) {
+            *timed_out = 1;
+            return 0;
+        }
+        if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+            *timed_out = 1;
+            return 0;
+        }
+        int chunk = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
+        int sent = send(sock, ptr, chunk, 0);
+        if (sent == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAETIMEDOUT) *timed_out = 1;
+            return 0;
+        }
+        if (sent <= 0) return 0;
+        ptr += (size_t)sent;
+        len -= (size_t)sent;
+    }
+    return 1;
+}
+
+/* Verbatim request-target HTTP/1.1 client over Winsock2 for plain http:// URLs
+ * whose path contains dot-segments, reusing the shared framing parser above. */
+static int rt_http_win_perform_raw_v1(const char* method, const char* url, RtCoreArray* headers,
+                           const uint8_t* body, size_t body_len, int64_t deadline_ms,
+                           size_t max_response_body, DWORD max_raw_header_bytes,
+                           const char* connect_address,
+                           int64_t* status_out,
+                           uint8_t** body_out, size_t* body_len_out,
+                           uint8_t** reason_out, size_t* reason_len_out,
+                           uint8_t** headers_out, size_t* headers_len_out,
+                           char* error, size_t error_cap) {
+    int ok = 0, wsa_started = 0;
+    SOCKET sock = INVALID_SOCKET;
+    struct addrinfo* results = NULL;
+    char* host_port = NULL;
+    char* host = NULL;
+    char* req_target = NULL;
+    char* header_block = NULL; size_t header_block_len = 0, header_block_cap = 0;
+    char* request = NULL; size_t request_len = 0, request_cap = 0;
+    uint8_t* response = NULL;
+    uint8_t* reason_copy = NULL; size_t status_reason_len = 0;
+    uint8_t* headers_copy = NULL; size_t header_len = 0;
+
+    const char* authority = url + 7;
+    const char* target = strpbrk(authority, "/?#");
+    const char* authority_end = target ? target : authority + strlen(authority);
+    if (authority_end == authority) { snprintf(error, error_cap, "HTTP URL has no host"); goto done; }
+    size_t authority_len = (size_t)(authority_end - authority);
+    host_port = (char*)rt_observed_malloc_v1(authority_len + 1);
+    host = (char*)rt_observed_malloc_v1(authority_len + 1);
+    if (!host_port || !host) { snprintf(error, error_cap, "out of memory"); goto done; }
+    memcpy(host_port, authority, authority_len); host_port[authority_len] = '\0';
+    memcpy(host, authority, authority_len); host[authority_len] = '\0';
+    int port = 80;
+    if (host[0] == '[') {
+        char* rbr = strchr(host, ']');
+        if (!rbr || (rbr[1] != '\0' && rbr[1] != ':')) {
+            snprintf(error, error_cap, "invalid HTTP host"); goto done;
+        }
+        if (rbr[1] == ':') {
+            if (rbr[2] == '\0') { snprintf(error, error_cap, "invalid HTTP port"); goto done; }
+            char* endp = NULL; long parsed = strtol(rbr + 2, &endp, 10);
+            if (*endp != '\0' || parsed < 1 || parsed > 65535) {
+                snprintf(error, error_cap, "invalid HTTP port"); goto done;
+            }
+            port = (int)parsed;
+        }
+        *rbr = '\0';
+        memmove(host, host + 1, strlen(host + 1) + 1);
+    } else {
+        char* colon = strrchr(host, ':');
+        if (colon && colon[1] != '\0') {
+            char* endp = NULL; long parsed = strtol(colon + 1, &endp, 10);
+            if (*endp != '\0' || parsed < 1 || parsed > 65535) {
+                snprintf(error, error_cap, "invalid HTTP port"); goto done;
+            }
+            *colon = '\0';
+            port = (int)parsed;
+        }
+    }
+    if (!host[0]) { snprintf(error, error_cap, "HTTP URL has no host"); goto done; }
+
+    /* Strip URL fragment (#...) while preserving path and query verbatim. */
+    if (!target || target[0] == '#') {
+        req_target = (char*)rt_observed_malloc_v1(2);
+        if (!req_target) { snprintf(error, error_cap, "out of memory"); goto done; }
+        req_target[0] = '/'; req_target[1] = '\0';
+    } else {
+        const char* frag = strchr(target, '#');
+        size_t tlen = frag ? (size_t)(frag - target) : strlen(target);
+        size_t prefix = (target[0] == '?') ? 1 : 0;
+        req_target = (char*)rt_observed_malloc_v1(prefix + tlen + 1);
+        if (!req_target) { snprintf(error, error_cap, "out of memory"); goto done; }
+        if (prefix) req_target[0] = '/';
+        memcpy(req_target + prefix, target, tlen);
+        req_target[prefix + tlen] = '\0';
+    }
+
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        snprintf(error, error_cap, "HTTP socket init failed"); goto done;
+    }
+    wsa_started = 1;
+
+    char port_text[8];
+    snprintf(port_text, sizeof(port_text), "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    const char* resolve_host = (connect_address && connect_address[0]) ? connect_address : host;
+    if (getaddrinfo(resolve_host, port_text, &hints, &results) != 0) {
+        snprintf(error, error_cap, "HTTP host lookup failed"); goto done;
+    }
+    int timed_out = 0;
+    for (struct addrinfo* item = results; item; item = item->ai_next) {
+        if (deadline_ms != 0 && rt_http_win_sock_remaining_ms(deadline_ms) == 0) {
+            timed_out = 1; break;
+        }
+        sock = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
+        if (sock == INVALID_SOCKET) continue;
+        if (deadline_ms != 0) {
+            u_long nb = 1;
+            if (ioctlsocket(sock, FIONBIO, &nb) != 0) {
+                closesocket(sock); sock = INVALID_SOCKET; continue;
+            }
+        }
+        int connected = connect(sock, item->ai_addr, (int)item->ai_addrlen) == 0;
+        if (!connected && deadline_ms != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
+            if (rt_http_win_sock_wait_connect(sock, deadline_ms)) {
+                int so_err = 0; int so_len = (int)sizeof(so_err);
+                connected = getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&so_err, &so_len) == 0 && so_err == 0;
+                if (!connected && so_err == WSAETIMEDOUT) timed_out = 1;
+            } else {
+                timed_out = 1;
+            }
+        }
+        if (connected) {
+            if (deadline_ms != 0) {
+                u_long nb = 0;
+                (void)ioctlsocket(sock, FIONBIO, &nb);
+            }
+            break;
+        }
+        closesocket(sock); sock = INVALID_SOCKET;
+    }
+    freeaddrinfo(results); results = NULL;
+    if (sock == INVALID_SOCKET) {
+        snprintf(error, error_cap, timed_out ? "HTTP request timed out" : "HTTP connection failed");
+        goto done;
+    }
+    if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+        snprintf(error, error_cap, "HTTP request timed out");
+        goto done;
+    }
+
+    if (headers) {
+        for (int64_t i = 0; i < headers->len; i++) {
+            RtCoreString* header = rt_core_as_string_or_data(((int64_t*)headers->data)[i]);
+            if (!header || memchr(header->data, '\r', header->len) || memchr(header->data, '\n', header->len)) continue;
+            if (!rt_http_append(&header_block, &header_block_len, &header_block_cap, header->data, header->len) ||
+                !rt_http_append(&header_block, &header_block_len, &header_block_cap, "\r\n", 2)) {
+                snprintf(error, error_cap, "out of memory"); goto done;
+            }
+        }
+    }
+    if (!rt_http_append(&request, &request_len, &request_cap, method, strlen(method)) ||
+        !rt_http_append(&request, &request_len, &request_cap, " ", 1) ||
+        !rt_http_append(&request, &request_len, &request_cap, req_target, strlen(req_target)) ||
+        !rt_http_append(&request, &request_len, &request_cap, " HTTP/1.1\r\n", 11)) {
+        snprintf(error, error_cap, "out of memory"); goto done;
+    }
+    if (!header_block || !rt_http_has_header(header_block, header_block_len, "Host")) {
+        if (!rt_http_append(&request, &request_len, &request_cap, "Host: ", 6) ||
+            !rt_http_append(&request, &request_len, &request_cap, host_port, strlen(host_port)) ||
+            !rt_http_append(&request, &request_len, &request_cap, "\r\n", 2)) {
+            snprintf(error, error_cap, "out of memory"); goto done;
+        }
+    }
+    if (!header_block || !rt_http_has_header(header_block, header_block_len, "Connection")) {
+        if (!rt_http_append(&request, &request_len, &request_cap, "Connection: close\r\n", 19)) {
+            snprintf(error, error_cap, "out of memory"); goto done;
+        }
+    }
+    if (header_block_len > 0 &&
+        !rt_http_append(&request, &request_len, &request_cap, header_block, header_block_len)) {
+        snprintf(error, error_cap, "out of memory"); goto done;
+    }
+    if (!rt_http_has_header(request, request_len, "Content-Length")) {
+        char cl_line[64];
+        int cl_len = snprintf(cl_line, sizeof(cl_line), "Content-Length: %zu\r\n", body_len);
+        if (cl_len <= 0 || (size_t)cl_len >= sizeof(cl_line) ||
+            !rt_http_append(&request, &request_len, &request_cap, cl_line, (size_t)cl_len)) {
+            snprintf(error, error_cap, "out of memory"); goto done;
+        }
+    }
+    if (!rt_http_append(&request, &request_len, &request_cap, "\r\n", 2)) {
+        snprintf(error, error_cap, "out of memory"); goto done;
+    }
+    timed_out = 0;
+    if (!rt_http_win_sock_send_all(sock, request, request_len, deadline_ms, &timed_out) ||
+        (body_len > 0 && !rt_http_win_sock_send_all(sock, body, body_len, deadline_ms, &timed_out))) {
+        snprintf(error, error_cap, timed_out ? "HTTP request timed out" : "HTTP request write failed");
+        goto done;
+    }
+
+    size_t max_total = ((size_t)max_raw_header_bytes <= SIZE_MAX - 4 &&
+                        max_response_body <= SIZE_MAX - (size_t)max_raw_header_bytes - 4)
+        ? (max_response_body + (size_t)max_raw_header_bytes + 4) : SIZE_MAX - 1;
+    size_t received = 0, capacity = max_total < 8192 ? max_total : 8192;
+    if (capacity < 1) capacity = 1;
+    response = (uint8_t*)rt_observed_malloc_v1(capacity + 1);
+    if (!response) { snprintf(error, error_cap, "out of memory"); goto done; }
+    for (;;) {
+        if (received == capacity) {
+            if (capacity >= max_total) {
+                if (deadline_ms != 0 && !rt_http_win_sock_wait(sock, 0, deadline_ms)) {
+                    snprintf(error, error_cap, "HTTP request timed out"); goto done;
+                }
+                if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+                    snprintf(error, error_cap, "HTTP request timed out"); goto done;
+                }
+                char extra = 0;
+                int probe = recv(sock, &extra, 1, 0);
+                if (probe == SOCKET_ERROR) {
+                    int werr = WSAGetLastError();
+                    snprintf(error, error_cap, werr == WSAETIMEDOUT ? "HTTP request timed out" : "HTTP response read failed");
+                    goto done;
+                }
+                if (probe == 0) break;
+                snprintf(error, error_cap, "HTTP response too large"); goto done;
+            }
+            size_t next = capacity > max_total / 2 ? max_total : capacity * 2;
+            uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(response, next + 1);
+            if (!grown) { snprintf(error, error_cap, "out of memory"); goto done; }
+            response = grown; capacity = next;
+        }
+        if (deadline_ms != 0 && !rt_http_win_sock_wait(sock, 0, deadline_ms)) {
+            snprintf(error, error_cap, "HTTP request timed out"); goto done;
+        }
+        if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+            snprintf(error, error_cap, "HTTP request timed out"); goto done;
+        }
+        size_t avail = capacity - received;
+        int want = avail > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)avail;
+        int n = recv(sock, (char*)response + received, want, 0);
+        if (n == SOCKET_ERROR) {
+            int werr = WSAGetLastError();
+            snprintf(error, error_cap, werr == WSAETIMEDOUT ? "HTTP request timed out" : "HTTP response read failed");
+            goto done;
+        }
+        if (n == 0) break;
+        received += (size_t)n;
+    }
+    closesocket(sock); sock = INVALID_SOCKET;
+    response[received] = '\0';
+
+    const char* header_end = rt_http_header_end(response, received);
+    if (!header_end) { snprintf(error, error_cap, "invalid HTTP response"); goto done; }
+    int status = 0;
+    if (sscanf((const char*)response, "HTTP/%*s %d", &status) != 1 || status < 100 || status > 999) {
+        snprintf(error, error_cap, "invalid HTTP status"); goto done;
+    }
+    const char* header_start = strchr((const char*)response, '\n');
+    if (!header_start || header_start >= header_end) {
+        snprintf(error, error_cap, "invalid HTTP headers"); goto done;
+    }
+    header_start++;
+    header_len = (size_t)(header_end - header_start);
+    const char* status_line_end = header_start - 1;
+    if ((reason_out && (size_t)(status_line_end - (const char*)response) > 8192) ||
+        (headers_out && header_len > (size_t)max_raw_header_bytes)) {
+        snprintf(error, error_cap, "HTTP response metadata too large"); goto done;
+    }
+    if (headers_out) {
+        size_t count = header_len > 0 ? 1 : 0;
+        for (size_t i = 0; i < header_len; i++) {
+            if (header_start[i] == '\n' && ++count > 1024) {
+                snprintf(error, error_cap, "too many HTTP response headers"); goto done;
+            }
+        }
+    }
+    if (reason_out) {
+        const char* sp1 = (const char*)memchr(response, ' ', (size_t)(status_line_end - (const char*)response));
+        const char* sp2 = sp1 ? (const char*)memchr(sp1 + 1, ' ', (size_t)(status_line_end - sp1 - 1)) : NULL;
+        if (sp2) {
+            const char* reason_start = sp2 + 1;
+            const char* reason_end = status_line_end;
+            if (reason_end > reason_start && reason_end[-1] == '\r') reason_end--;
+            status_reason_len = (size_t)(reason_end - reason_start);
+            if (status_reason_len > 0) {
+                reason_copy = (uint8_t*)rt_observed_malloc_v1(status_reason_len + 1);
+                if (!reason_copy) { snprintf(error, error_cap, "out of memory"); goto done; }
+                memcpy(reason_copy, reason_start, status_reason_len);
+                reason_copy[status_reason_len] = '\0';
+            }
+        }
+    }
+    if (headers_out && header_len > 0) {
+        headers_copy = (uint8_t*)rt_observed_malloc_v1(header_len + 1);
+        if (!headers_copy) { snprintf(error, error_cap, "out of memory"); goto done; }
+        memcpy(headers_copy, header_start, header_len);
+        headers_copy[header_len] = '\0';
+    }
+    const uint8_t* payload = (const uint8_t*)header_end + 4;
+    size_t payload_len = received - (size_t)(payload - response);
+    int transfer_coding = simple_http_response_transfer_coding(header_start, header_len);
+    if (transfer_coding != 0 && rt_http_has_header(header_start, header_len, "Content-Length")) {
+        snprintf(error, error_cap, "conflicting HTTP response framing"); goto done;
+    }
+    if (transfer_coding < 0) {
+        snprintf(error, error_cap, transfer_coding == -2 ?
+                 "unsupported HTTP transfer coding" : "invalid HTTP Transfer-Encoding"); goto done;
+    }
+    if (transfer_coding == 1) {
+        uint8_t* decoded = NULL; size_t decoded_len = 0;
+        if (!rt_http_decode_chunked(payload, payload_len, &decoded, &decoded_len)) {
+            snprintf(error, error_cap, "invalid chunked HTTP response"); goto done;
+        }
+        if (decoded_len > max_response_body) {
+            free(decoded); snprintf(error, error_cap, "HTTP response too large"); goto done;
+        }
+        free(response); response = decoded; payload_len = decoded_len;
+    } else {
+        int64_t declared = rt_http_content_length(header_start, header_len);
+        if (declared == -2) {
+            snprintf(error, error_cap, "invalid HTTP Content-Length"); goto done;
+        }
+        if (declared >= 0 && (uint64_t)declared > payload_len) {
+            snprintf(error, error_cap, "truncated HTTP response body"); goto done;
+        }
+        if (declared >= 0 && (uint64_t)declared < payload_len) payload_len = (size_t)declared;
+        if (payload_len > max_response_body) {
+            snprintf(error, error_cap, "HTTP response too large"); goto done;
+        }
+        memmove(response, payload, payload_len);
+        response[payload_len] = '\0';
+    }
+    *status_out = status;
+    *body_out = response; *body_len_out = payload_len; response = NULL;
+    if (reason_out) { *reason_out = reason_copy; reason_copy = NULL; }
+    if (reason_len_out) *reason_len_out = status_reason_len;
+    if (headers_out) { *headers_out = headers_copy; headers_copy = NULL; }
+    if (headers_len_out) *headers_len_out = header_len;
+    ok = 1;
+done:
+    if (results) freeaddrinfo(results);
+    if (sock != INVALID_SOCKET) closesocket(sock);
+    if (wsa_started) WSACleanup();
+    free(response); free(reason_copy); free(headers_copy);
+    free(request); free(header_block); free(req_target); free(host); free(host_port);
+    return ok;
+}
+
 /* Same contract as the POSIX rt_http_perform: http:// (and https:// with
  * WinHTTP's default certificate validation, never relaxed), no redirect
  * following, caller-supplied limits, exact binary bodies, overall deadline. */
@@ -20726,6 +23289,11 @@ static int rt_http_win_perform_internal_v1(const char* method, const char* url, 
         snprintf(error, error_cap, "native HTTP supports http:// and https:// only"); return 0;
     }
     if (body_len > (size_t)0xFFFFFFFFu) { snprintf(error, error_cap, "HTTP request body too large"); return 0; }
+    if (!secure && !retained && rt_http_win_path_has_dot_segment(url)) {
+        return rt_http_win_perform_raw_v1(method, url, headers, body, body_len, deadline_ms,
+            max_response_body, max_raw_header_bytes, connect_address, status_out, body_out, body_len_out,
+            reason_out, reason_len_out, headers_out, headers_len_out, error, error_cap);
+    }
 
     int ok = 0;
     HINTERNET session = NULL, connect = NULL, request = NULL;
@@ -21228,8 +23796,7 @@ int64_t rt_file_size(const uint8_t* path_ptr, uint64_t path_len) {
 
 static char* rt_core_text_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
     if ((!ptr && len != 0) || len > (uint64_t)SIZE_MAX - 1 || len > (uint64_t)INT64_MAX) return NULL;
-    char* out = (char*)rt_observed_malloc_v1((size_t)len + 1);
-    if (!out) return NULL;
+    char* out = (char*)rt_oom_malloc("text", (size_t)len + 1);
     if (len != 0) memcpy(out, ptr, (size_t)len);
     out[len] = '\0';
     return out;
@@ -21273,8 +23840,7 @@ int64_t rt_path_join(
     if (separator_len > SIZE_MAX - right_len) return rt_core_nil();
     if (left_len > SIZE_MAX - right_len - separator_len) return rt_core_nil();
     size_t joined_len = (size_t)(left_len + right_len + separator_len);
-    uint8_t* joined = (uint8_t*)rt_observed_malloc_v1(joined_len);
-    if (!joined) return rt_core_nil();
+    uint8_t* joined = (uint8_t*)rt_oom_malloc("path join", joined_len);
     memcpy(joined, left, (size_t)left_len);
     if (separator_len) joined[left_len] = '/';
     memcpy(joined + left_len + separator_len, right, (size_t)right_len);
@@ -21315,8 +23881,7 @@ static int64_t rt_env_get_cstr(const char* key) {
         free(wide_key);
         return error == ERROR_SUCCESS ? rt_string_new((const uint8_t*)"", 0) : rt_core_nil();
     }
-    wchar_t* wide = (wchar_t*)rt_observed_malloc_v1((size_t)capacity * sizeof(wchar_t));
-    if (!wide) { free(wide_key); return rt_core_nil(); }
+    wchar_t* wide = (wchar_t*)rt_oom_malloc("env get cstr", (size_t)capacity * sizeof(wchar_t));
     SetLastError(ERROR_SUCCESS);
     DWORD length = GetEnvironmentVariableW(wide_key, wide, capacity);
     DWORD read_error = GetLastError();
@@ -21386,8 +23951,7 @@ static uint64_t rt_lexer_first_char_byte(const uint8_t* bytes, uint64_t len) {
 bool rt_lexer_source_set(const uint8_t* source_ptr, uint64_t source_len) {
     if (!source_ptr && source_len != 0) return false;
     if (source_len > (uint64_t)(SIZE_MAX - 1)) return false;
-    uint8_t* replacement = (uint8_t*)rt_observed_malloc_v1((size_t)source_len + 1);
-    if (!replacement) return false;
+    uint8_t* replacement = (uint8_t*)rt_oom_malloc("lexer source set", (size_t)source_len + 1);
     if (source_len != 0) memcpy(replacement, source_ptr, (size_t)source_len);
     replacement[source_len] = 0;
     bool is_ascii = (source_len == 0) || spl_text_bytes_ascii(replacement, source_len);
@@ -21869,8 +24433,7 @@ int64_t rt_file_read_lines(const uint8_t* path_ptr, uint64_t path_len) {
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return rt_core_nil(); }
     long size = ftell(f);
     if (size < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return rt_core_nil(); }
-    char* content = (char*)rt_observed_malloc_v1((size_t)size + 1);
-    if (!content) { fclose(f); return rt_core_nil(); }
+    char* content = (char*)rt_oom_malloc("file read", (size_t)size + 1);
     size_t got = size > 0 ? fread(content, 1, (size_t)size, f) : 0;
     fclose(f);
     if (got != (size_t)size) { free(content); return rt_core_nil(); }
@@ -21959,7 +24522,8 @@ int64_t rt_file_mmap_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
 int64_t rt_dir_glob(const uint8_t* pattern_ptr, uint64_t pattern_len) {
     SplArray* out = rt_array_new(0);
     if (!out) return rt_core_nil();
-#if !defined(_WIN32) && !defined(__simpleos__)
+/* bionic has glob(3) from API 28 */
+#if !defined(_WIN32) && !defined(__simpleos__) && !(defined(__ANDROID__) && __ANDROID_API__ < 28)
     char* pattern = rt_core_text_arg_to_cstr(pattern_ptr, pattern_len);
     if (!pattern) return (int64_t)(uintptr_t)out;
     glob_t results;
@@ -22844,10 +25408,10 @@ static int64_t rt_bytes_buffer_to_array(int status, uint8_t* bytes, size_t total
     if (status != 100) return RT_RNF_FAIL(status);
     rt_rnf_last_failure = 100;
     SplArray* result = rt_byte_array_new_len((uint64_t)total);
-    if (!result) { free(bytes); return RT_RNF_FAIL(9); }
+    if (!result) { rt_secure_free_bytes(bytes, total); return RT_RNF_FAIL(9); }
     RtCoreArray* array = rt_core_array_ptr(result);
     if (total > 0 && array) memcpy(array->data, bytes, total);
-    free(bytes);
+    rt_secure_free_bytes(bytes, total);
     return (int64_t)(uintptr_t)result;
 }
 
@@ -23092,8 +25656,7 @@ int64_t rt_file_list_dir(int64_t path_value) {
     if (!path) return rt_core_nil();
 #if defined(_WIN32)
     size_t path_len = strlen(path);
-    char* pattern = (char*)rt_observed_malloc_v1(path_len + 3);
-    if (!pattern) { free(path); return rt_core_nil(); }
+    char* pattern = (char*)rt_oom_malloc("file list dir", path_len + 3);
     memcpy(pattern, path, path_len);
     /* Tolerate a trailing separator so "dir\" and "dir" behave alike. */
     if (path_len > 0 && (path[path_len - 1] == '\\' || path[path_len - 1] == '/')) path_len--;
@@ -23123,8 +25686,7 @@ int64_t rt_file_list_dir(int64_t path_value) {
         if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
         int utf8_len = WideCharToMultiByte(CP_UTF8, 0, data.cFileName, -1, NULL, 0, NULL, NULL);
         if (utf8_len <= 1) continue;
-        char* name = (char*)rt_observed_malloc_v1((size_t)utf8_len);
-        if (!name) continue;
+        char* name = (char*)rt_oom_malloc("file list dir", (size_t)utf8_len);
         if (WideCharToMultiByte(CP_UTF8, 0, data.cFileName, -1, name, utf8_len, NULL, NULL) > 0)
             rt_array_push(out, rt_string_new((const uint8_t*)name, (uint64_t)utf8_len - 1));
         free(name);
@@ -23200,11 +25762,7 @@ const char* rt_file_read_text_at(const char* path_value, int64_t offset, int64_t
     free(path);
     if (fd < 0) return "";
 
-    char* buffer = (char*)rt_observed_malloc_v1((size_t)size + 1);
-    if (!buffer) {
-        rt_crt_close(fd);
-        return "";
-    }
+    char* buffer = (char*)rt_oom_malloc("file read", (size_t)size + 1);
 
     ssize_t bytes_read = rt_file_read_at_fd(fd, buffer, (size_t)size, offset);
     rt_crt_close(fd);
@@ -23254,11 +25812,7 @@ int64_t rt_file_read_text_at_checked(int64_t path_value, int64_t offset, int64_t
         return rt_string_new(NULL, 0);
     }
 
-    uint8_t* buffer = (uint8_t*)rt_observed_malloc_v1((size_t)size);
-    if (!buffer) {
-        rt_crt_close(fd);
-        return rt_core_nil();
-    }
+    uint8_t* buffer = (uint8_t*)rt_oom_malloc("file read", (size_t)size);
     ssize_t bytes_read = rt_file_read_at_fd(fd, buffer, (size_t)size, offset);
     rt_crt_close(fd);
     if (bytes_read < 0) {
@@ -23341,8 +25895,7 @@ int64_t rt_env_cwd(void) {
 #if defined(_WIN32)
     DWORD capacity = GetCurrentDirectoryW(0, NULL);
     if (!capacity) return rt_core_nil();
-    wchar_t* wide = (wchar_t*)rt_observed_malloc_v1((size_t)capacity * sizeof(wchar_t));
-    if (!wide) return rt_core_nil();
+    wchar_t* wide = (wchar_t*)rt_oom_malloc("env cwd", (size_t)capacity * sizeof(wchar_t));
     DWORD length = GetCurrentDirectoryW(capacity, wide);
     int64_t result = length > 0 && length < capacity ?
         native_host_text_from_wide(wide, length) : rt_core_nil();
@@ -23395,6 +25948,8 @@ int64_t rt_package_host_evidence(void) {
     const char* arch = "i686";
 #elif defined(__riscv) && __riscv_xlen == 64
     const char* arch = "riscv64";
+#elif defined(__riscv) && __riscv_xlen == 32
+    const char* arch = "riscv32";
 #else
     const char* arch = NULL;
 #endif
@@ -23408,10 +25963,16 @@ int64_t rt_package_host_evidence(void) {
     const char* platform = "apple-darwin";
 #elif defined(__FreeBSD__)
     const char* platform = "unknown-freebsd";
+#elif defined(__SIMPLEOS__)
+    const char* platform = "unknown-simpleos";
+    libc = "simpleos";
 #elif defined(__linux__) && defined(__GLIBC__)
     const char* platform = "unknown-linux-gnu";
     libc = "glibc";
     libc_version = gnu_get_libc_version();
+#elif defined(__linux__) && defined(SIMPLE_TARGET_LINUX_MUSL)
+    const char* platform = "unknown-linux-musl";
+    libc = "musl";
 #else
     const char* platform = NULL;
 #endif
@@ -23535,57 +26096,60 @@ bool rt_dir_create(const uint8_t* path_ptr, uint64_t path_len, bool recursive) {
     return rt_dir_create_cpath(path, recursive);
 }
 
+/* Most bytes rt_process_run takes from one stream of a child. More is an
+ * error: memory that runs out stops the whole program. */
+#ifndef RT_PROCESS_RUN_OUTPUT_LIMIT
+#define RT_PROCESS_RUN_OUTPUT_LIMIT ((size_t)256 * 1024 * 1024)
+#endif
+
 #if !defined(_WIN32)
-static size_t rt_core_shell_quoted_len(const char* s) {
-    size_t len = 2;
-    if (!s) return len;
-    for (const char* p = s; *p; p++) {
-        len += (*p == '\'') ? 4 : 1;
+
+/* Drain one chunk from a child output pipe without exceeding the limit.
+ * Returns: 1 = keep polling, 0 = EOF or fatal read error, -1 = limit exceeded. */
+static int rt_process_pipe_read_chunk(int fd, char** buf_ptr, size_t* len_ptr, size_t* cap_ptr) {
+    char* buf = *buf_ptr;
+    size_t len = *len_ptr;
+    size_t cap = *cap_ptr;
+    if (!buf) {
+        cap = 4096;
+        if (cap > RT_PROCESS_RUN_OUTPUT_LIMIT + 1) {
+            cap = RT_PROCESS_RUN_OUTPUT_LIMIT + 1;
+        }
+        buf = (char*)rt_oom_malloc("process output", cap);
+        *buf_ptr = buf;
+        *cap_ptr = cap;
     }
-    return len;
+    if (len >= cap) {
+        /* One byte past the limit fits so we detect overflow without doubling. */
+        size_t max_cap = RT_PROCESS_RUN_OUTPUT_LIMIT + 1;
+        size_t next_cap = (cap > max_cap / 2) ? max_cap : (cap * 2);
+        if (next_cap <= cap) return -1;
+        buf = (char*)rt_oom_realloc("process output", buf, next_cap);
+        *buf_ptr = buf;
+        *cap_ptr = next_cap;
+        cap = next_cap;
+    }
+    ssize_t got = read(fd, buf + len, cap - len);
+    if (got < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+        return 0;
+    }
+    if (got == 0) return 0;
+    len += (size_t)got;
+    *len_ptr = len;
+    if (len > RT_PROCESS_RUN_OUTPUT_LIMIT) return -1;
+    return 1;
 }
 
-static char* rt_core_write_shell_quoted(char* dst, const char* s) {
-    *dst++ = '\'';
-    if (s) {
-        for (const char* p = s; *p; p++) {
-            if (*p == '\'') {
-                memcpy(dst, "'\\''", 4);
-                dst += 4;
-            } else {
-                *dst++ = *p;
-            }
-        }
+static void rt_process_close_fd(int* fd) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
     }
-    *dst++ = '\'';
-    return dst;
 }
 
-static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
-    *out_len = 0;
-    if (!stream) return NULL;
-    size_t cap = 4096;
-    size_t len = 0;
-    char* buf = (char*)rt_observed_malloc_v1(cap);
-    if (!buf) return NULL;
-    for (;;) {
-        size_t avail = cap - len;
-        if (avail <= 1) {
-            if (cap > SIZE_MAX / 2) break;
-            size_t next_cap = cap * 2;
-            char* grown = (char*)rt_observed_realloc_v1(buf, next_cap);
-            if (!grown) break;
-            buf = grown;
-            cap = next_cap;
-            avail = cap - len;
-        }
-        size_t got = fread(buf + len, 1, avail - 1, stream);
-        if (got == 0) break;
-        len += got;
-    }
-    buf[len] = '\0';
-    *out_len = len;
-    return buf;
+static void rt_process_reap_pid(pid_t pid, int* status) {
+    while (waitpid(pid, status, 0) < 0 && errno == EINTR) {}
 }
 #endif
 
@@ -23607,9 +26171,10 @@ static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
 static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArray* args) {
 #if defined(_WIN32)
     /* The Windows capture owner handles argv quoting, both output streams and
-     * raw exit codes. Zero deadline and -1 capture cap preserve unbounded run
-     * semantics; the POSIX popen/status encoding below is not a Windows ABI. */
-    return rt_process_run_bounded(cmd, cmd_len, args, 0, -1);
+     * raw exit codes, and enforces RT_PROCESS_RUN_OUTPUT_LIMIT by terminating
+     * the child Job and returning ("", "process output is larger than the limit", -1)
+     * on overflow, matching the POSIX path below. */
+    return rt_process_run_win_limited(cmd, cmd_len, args, (int64_t)RT_PROCESS_RUN_OUTPUT_LIMIT);
 #else
     SplArray* result = rt_array_new(3);
     if (!cmd || cmd_len == 0 || cmd_len > (uint64_t)SIZE_MAX - 1 || cmd_len > (uint64_t)INT64_MAX) {
@@ -23629,111 +26194,174 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
     memcpy(cmd_c, cmd, (size_t)cmd_len);
     cmd_c[cmd_len] = '\0';
 
-    size_t total_len = rt_core_shell_quoted_len(cmd_c);
     int64_t argc = args ? rt_array_len(args) : 0;
     if (argc < 0) argc = 0;
-    for (int64_t i = 0; i < argc; i++) {
-        int64_t arg = rt_array_get(args, i);
-        const uint8_t* arg_data = rt_string_data(arg);
-        const char* arg_s = arg_data ? (const char*)arg_data : "";
-        size_t qlen = rt_core_shell_quoted_len(arg_s);
-        if (qlen > SIZE_MAX - 2 - total_len) {
-            free(cmd_c);
-            rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
-            rt_array_push(result, rt_string_new((const uint8_t*)"command too long", 16));
-            rt_array_push(result, rt_value_int(-1));
-            return result;
-        }
-        total_len += 1 + qlen;
+    if ((uint64_t)argc > SIZE_MAX / sizeof(char*) - 2) {
+        free(cmd_c);
+        rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
+        rt_array_push(result, rt_string_new((const uint8_t*)"command too long", 16));
+        rt_array_push(result, rt_value_int(-1));
+        return result;
     }
 
-    /* stderr goes to a per-call mkstemp file that is read back after pclose.
-     * It used to go to the fixed shared path /tmp/simple_core_process_run_stderr
-     * and was never read, so every native process_run/shell returned an EMPTY
-     * stderr where the seed returns the child's text (and concurrent processes
-     * raced on the one file). If mkstemp fails, stderr is discarded rather than
-     * falling back to a shared path. */
-    char err_path[] = "/tmp/simple_process_run_stderr_XXXXXX";
-    int err_fd = mkstemp(err_path);
-    if (err_fd >= 0) {
-        close(err_fd);
-        size_t qerr_len = rt_core_shell_quoted_len(err_path);
-        if (qerr_len > SIZE_MAX - 4 - total_len) {
-            unlink(err_path);
-            free(cmd_c);
-            rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
-            rt_array_push(result, rt_string_new((const uint8_t*)"command too long", 16));
-            rt_array_push(result, rt_value_int(-1));
-            return result;
-        }
-        total_len += 3 + qerr_len;
-    } else {
-        const size_t suffix_len = sizeof(" 2>/dev/null") - 1;
-        if (suffix_len > SIZE_MAX - 1 - total_len) {
-            free(cmd_c);
-            rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
-            rt_array_push(result, rt_string_new((const uint8_t*)"command too long", 16));
-            rt_array_push(result, rt_value_int(-1));
-            return result;
-        }
-        total_len += suffix_len;
-    }
-
-    char* full_command = (char*)rt_observed_malloc_v1(total_len + 1);
-    if (!full_command) {
-        if (err_fd >= 0) unlink(err_path);
+    char** argv = (char**)rt_observed_calloc_v1((size_t)argc + 2, sizeof(char*));
+    if (!argv) {
         free(cmd_c);
         rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
         rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
         rt_array_push(result, rt_value_int(-1));
         return result;
     }
-
-    char* w = rt_core_write_shell_quoted(full_command, cmd_c);
-    free(cmd_c);
+    argv[0] = cmd_c;
     for (int64_t i = 0; i < argc; i++) {
         int64_t arg = rt_array_get(args, i);
         const uint8_t* arg_data = rt_string_data(arg);
-        const char* arg_s = arg_data ? (const char*)arg_data : "";
-        *w++ = ' ';
-        w = rt_core_write_shell_quoted(w, arg_s);
+        argv[i + 1] = (char*)(arg_data ? (const char*)arg_data : "");
     }
-    if (err_fd >= 0) {
-        memcpy(w, " 2>", 3);
-        w += 3;
-        w = rt_core_write_shell_quoted(w, err_path);
-    } else {
-        const size_t suffix_len = sizeof(" 2>/dev/null") - 1;
-        memcpy(w, " 2>/dev/null", suffix_len);
-        w += suffix_len;
-    }
-    *w = '\0';
+    argv[argc + 1] = NULL;
 
-    FILE* pipe = popen(full_command, "r");
-    free(full_command);
-    if (!pipe) {
-        if (err_fd >= 0) unlink(err_path);
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        int saved_errno = errno;
+        rt_process_close_fd(&out_pipe[0]);
+        rt_process_close_fd(&out_pipe[1]);
+        rt_process_close_fd(&err_pipe[0]);
+        rt_process_close_fd(&err_pipe[1]);
+        free(argv);
+        free(cmd_c);
+        char err_msg[256];
+        int err_n = snprintf(err_msg, sizeof(err_msg), "process spawn failed: %s (errno=%d)", strerror(saved_errno), saved_errno);
+        size_t msg_len = (err_n > 0)
+            ? ((size_t)err_n < sizeof(err_msg) ? (size_t)err_n : sizeof(err_msg) - 1)
+            : 0;
         rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
-        rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
+        if (msg_len > 0) {
+            rt_array_push(result, rt_string_new((const uint8_t*)err_msg, msg_len));
+        } else {
+            rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
+        }
         rt_array_push(result, rt_value_int(-1));
         return result;
     }
 
-    size_t stdout_len = 0;
-    char* stdout_buf = rt_slurp_stream_bytes(pipe, &stdout_len);
-    int status = pclose(pipe);
-    int exit_code = status == -1 ? -1 : (status >> 8);
+    pid_t pid = fork();
+    if (pid < 0) {
+        int saved_errno = errno;
+        rt_process_close_fd(&out_pipe[0]);
+        rt_process_close_fd(&out_pipe[1]);
+        rt_process_close_fd(&err_pipe[0]);
+        rt_process_close_fd(&err_pipe[1]);
+        free(argv);
+        free(cmd_c);
+        char err_msg[256];
+        int err_n = snprintf(err_msg, sizeof(err_msg), "process spawn failed: %s (errno=%d)", strerror(saved_errno), saved_errno);
+        size_t msg_len = (err_n > 0)
+            ? ((size_t)err_n < sizeof(err_msg) ? (size_t)err_n : sizeof(err_msg) - 1)
+            : 0;
+        rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
+        if (msg_len > 0) {
+            rt_array_push(result, rt_string_new((const uint8_t*)err_msg, msg_len));
+        } else {
+            rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
+        }
+        rt_array_push(result, rt_value_int(-1));
+        return result;
+    }
 
+    if (pid == 0) {
+        if (dup2(out_pipe[1], STDOUT_FILENO) < 0 || dup2(err_pipe[1], STDERR_FILENO) < 0) {
+            _exit(127);
+        }
+        if (out_pipe[0] > STDERR_FILENO) close(out_pipe[0]);
+        if (out_pipe[1] > STDERR_FILENO) close(out_pipe[1]);
+        if (err_pipe[0] > STDERR_FILENO) close(err_pipe[0]);
+        if (err_pipe[1] > STDERR_FILENO) close(err_pipe[1]);
+        execvp(argv[0], argv);
+        static const char msg[] = "process spawn failed\n";
+        ssize_t ignored = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void)ignored;
+        _exit(127);
+    }
+
+    free(argv);
+    free(cmd_c);
+    rt_process_close_fd(&out_pipe[1]);
+    rt_process_close_fd(&err_pipe[1]);
+
+    int out_flags = fcntl(out_pipe[0], F_GETFL, 0);
+    if (out_flags >= 0) (void)fcntl(out_pipe[0], F_SETFL, out_flags | O_NONBLOCK);
+    int err_flags = fcntl(err_pipe[0], F_GETFL, 0);
+    if (err_flags >= 0) (void)fcntl(err_pipe[0], F_SETFL, err_flags | O_NONBLOCK);
+
+    char* stdout_buf = NULL;
+    size_t stdout_len = 0;
+    size_t stdout_cap = 0;
     char* stderr_buf = NULL;
     size_t stderr_len = 0;
-    if (err_fd >= 0) {
-        FILE* err_file = fopen(err_path, "rb");
-        if (err_file) {
-            stderr_buf = rt_slurp_stream_bytes(err_file, &stderr_len);
-            fclose(err_file);
+    size_t stderr_cap = 0;
+    int overflow = 0;
+
+    while (out_pipe[0] >= 0 || err_pipe[0] >= 0) {
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+        int out_idx = -1;
+        int err_idx = -1;
+        if (out_pipe[0] >= 0) {
+            out_idx = (int)nfds;
+            fds[nfds].fd = out_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
         }
-        unlink(err_path);
+        if (err_pipe[0] >= 0) {
+            err_idx = (int)nfds;
+            fds[nfds].fd = err_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        int pr = poll(fds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (out_idx >= 0 && (fds[out_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            int rc = rt_process_pipe_read_chunk(out_pipe[0], &stdout_buf, &stdout_len, &stdout_cap);
+            if (rc < 0) {
+                overflow = 1;
+                break;
+            }
+            if (rc == 0) rt_process_close_fd(&out_pipe[0]);
+        }
+        if (err_idx >= 0 && (fds[err_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            int rc = rt_process_pipe_read_chunk(err_pipe[0], &stderr_buf, &stderr_len, &stderr_cap);
+            if (rc < 0) {
+                overflow = 1;
+                break;
+            }
+            if (rc == 0) rt_process_close_fd(&err_pipe[0]);
+        }
     }
+
+    rt_process_close_fd(&out_pipe[0]);
+    rt_process_close_fd(&err_pipe[0]);
+
+    int status = 0;
+    if (overflow) {
+        (void)kill(pid, SIGKILL);
+        rt_process_reap_pid(pid, &status);
+        static const char message[] = "process output is larger than the limit";
+        free(stdout_buf);
+        free(stderr_buf);
+        rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
+        rt_array_push(result, rt_string_new((const uint8_t*)message, sizeof(message) - 1));
+        rt_array_push(result, rt_value_int(-1));
+        return result;
+    }
+
+    rt_process_reap_pid(pid, &status);
+    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 
     rt_array_push(result, rt_string_new((const uint8_t*)(stdout_buf ? stdout_buf : ""), (uint64_t)stdout_len));
     if (stdout_buf) free(stdout_buf);
@@ -25109,23 +27737,20 @@ SHELL_C_WEAK int64_t rt_shell_exec(int64_t cmd_value) {
     rt_shell_last_status = -1;
     RtCoreString* cmd = rt_core_as_string(cmd_value);
     if (!cmd || memchr(cmd->data, '\0', (size_t)cmd->len)) return rt_core_nil();
-    char* command = (char*)rt_observed_malloc_v1((size_t)cmd->len + 1u);
-    if (!command) return rt_core_nil();
+    char* command = (char*)rt_oom_malloc("shell command", (size_t)cmd->len + 1u);
     memcpy(command, cmd->data, (size_t)cmd->len);
     command[cmd->len] = '\0';
     FILE* pipe = popen(command, "r");
     free(command);
     if (!pipe) return rt_core_nil();
     size_t cap = 4096, len = 0;
-    uint8_t* buf = (uint8_t*)rt_observed_malloc_v1(cap);
-    if (!buf) { pclose(pipe); return rt_core_nil(); }
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("shell output", cap);
     size_t got;
     while ((got = fread(buf + len, 1, cap - len, pipe)) > 0) {
         len += got;
         if (len == cap) {
-            if (cap > SIZE_MAX / 2) { free(buf); buf = NULL; break; }
-            uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(buf, cap * 2);
-            if (!grown) { free(buf); buf = NULL; break; }
+            if (cap > SIZE_MAX / 2) rt_oom_panic("shell output", cap);
+            uint8_t* grown = (uint8_t*)rt_oom_realloc("shell output", buf, cap * 2);
             buf = grown;
             cap *= 2;
         }
@@ -25719,9 +28344,11 @@ int rt_str_is_ascii_cached(RtCoreString* s) {
  * the thread driving that loop: no shared state, so no lock.
  * Token contract (shared with the Rust runtime and the interpreter): an event
  * for an fd with no registered token reports the fd itself as the token.
- * An error/hangup-only event (no EPOLLIN/EPOLLOUT) reports ready == 0 (Read).
- * The poll_results/poll_ready/poll_tokens getters below are process-wide
- * (the getter ABI has no loop argument): one in-flight poll at a time. */
+ * An error/hangup-only event: this epoll loop and the interpreter report
+ * ready == 0 (Read). The WSAPoll loop below and the Rust runtime report what the
+ * fd was registered for; kqueue does so by itself, it ends each filter with EV_EOF.
+ * The poll_results/poll_ready/poll_tokens getters below give the last poll of
+ * the calling thread (the getter ABI has no loop argument). */
 typedef struct { int64_t token; int64_t set; } RtEvReg;
 typedef struct { int epfd; RtEvReg* regs; int64_t cap; } RtEvLoop;
 
@@ -25858,17 +28485,18 @@ bool rt_event_loop_deregister(int64_t kqfd, int64_t fd) {
     return ok;
 }
 
-SPL_BSS_SECTION("spl_poll") static int64_t poll_results[256];
-SPL_BSS_SECTION("spl_poll") static int64_t poll_ready[256];
-SPL_BSS_SECTION("spl_poll") static int64_t poll_tokens[256];
+static _Thread_local int64_t poll_results[256];
+static _Thread_local int64_t poll_ready[256];
+static _Thread_local int64_t poll_tokens[256];
 
 int64_t rt_event_loop_poll(int64_t kqfd, int64_t max_events, int64_t timeout_ms) {
     struct kevent events[256];
+    if (max_events <= 0) return 0;
     if (max_events > 256) max_events = 256;
     struct timespec ts;
     ts.tv_sec = timeout_ms / 1000;
     ts.tv_nsec = (timeout_ms % 1000) * 1000000;
-    int n = kevent((int)kqfd, NULL, 0, events, (int)max_events, &ts);
+    int n = kevent((int)kqfd, NULL, 0, events, (int)max_events, timeout_ms < 0 ? NULL : &ts);
     if (n < 0) return 0;
     /* A mode-2 registration installs separate READ and WRITE filters; merge
      * both hits on one (fd, token) into a single ready == 2 entry, in
@@ -25982,10 +28610,9 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     if (!lp || max_events <= 0) return 0;
     if (max_events > 256) max_events = 256;
     if (lp->len == 0) {
-        if (timeout_ms > 0) {
-            DWORD wait_ms = timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
-            Sleep(wait_ms);
-        }
+        /* No limit: return now and then, a handle may have been registered. */
+        DWORD wait_ms = timeout_ms < 0 ? 100 : timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
+        if (wait_ms > 0) Sleep(wait_ms);
         return 0;
     }
     WSAPOLLFD stack_pfds[256];
@@ -26014,8 +28641,12 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     for (int64_t i = 0; i < lp->len && out < max_events; i++) {
         short rev = pfds[i].revents;
         if (rev == 0) continue;
-        int readable = (rev & (POLLRDNORM | POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0;
-        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0;
+        /* A failure is ready for whatever the socket waits for: WSAPoll does
+         * not set POLLRDNORM or POLLWRNORM with it. */
+        int64_t mode = lp->entries[i].mode;
+        int failed = (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+        int readable = (rev & (POLLRDNORM | POLLIN)) != 0 || (failed && mode != 1);
+        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0 || (failed && (mode == 1 || mode == 2));
         poll_results[out] = (int64_t)(uintptr_t)lp->entries[i].fd;
         poll_ready[out] = (readable && writable) ? 2 : (writable ? 1 : 0);
         poll_tokens[out] = lp->entries[i].token;
@@ -26187,6 +28818,36 @@ static int ws_compat_fcntl(SOCKET s, int command, int argument) {
 #define MSG_NOSIGNAL 0
 #endif /* _WIN32 */
 
+/* Bug child_process_inherits_http_server_sockets_2026-12-23: every socket this
+ * section makes or accepts is close-on-exec from creation, so a child started
+ * while a server runs holds neither its listener nor its connections. Atomic
+ * where the OS can (SOCK_CLOEXEC, accept4). Where it cannot (macOS) a fork
+ * between the call and fcntl can still copy the descriptor. Windows socket
+ * handles are not changed here. */
+static int rt_io_socket_cloexec(int af, int type) {
+#if !defined(_WIN32) && defined(SOCK_CLOEXEC)
+    return socket(af, type | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(af, type, 0);
+#if !defined(_WIN32)
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+#endif
+}
+
+static int rt_io_accept_cloexec(int listener, struct sockaddr* peer, socklen_t* length) {
+#if !defined(_WIN32) && defined(SOCK_CLOEXEC)
+    return accept4(listener, peer, length, SOCK_CLOEXEC);
+#else
+    int fd = (int)accept(listener, peer, length);
+#if !defined(_WIN32)
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+#endif
+}
+
 /* Socket address operands arrive in BOTH text conventions: a tagged
  * RtCoreString (seed, interpreter, and the compiler's boxed-text externs such
  * as rt_io_tcp_bind) or the bare char* the compiler's default extern text
@@ -26230,7 +28891,7 @@ static int rt_io_addr_arg(int64_t addr_val, struct sockaddr_in* sa) {
 
 /* socket(AF_INET, type) with SO_REUSEADDR bound to `sa`; -1 on any failure. */
 static int rt_io_socket_bind_reuse(int type, const struct sockaddr_in* sa) {
-    int fd = socket(AF_INET, type, 0);
+    int fd = rt_io_socket_cloexec(AF_INET, type);
     if (fd < 0) return -1;
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -26238,9 +28899,10 @@ static int rt_io_socket_bind_reuse(int type, const struct sockaddr_in* sa) {
     return fd;
 }
 
-/* Allocate a `size`-byte receive array; NULL (nothing leaked) on failure. */
+/* Allocate a `size`-byte receive array; NULL (nothing leaked) on failure. The
+ * storage is uninitialised: rt_io_recv_buffer_fit cuts it to the bytes received. */
 static SplArray* rt_io_recv_buffer_new(int64_t size, RtCoreArray** out_ca) {
-    SplArray* arr = rt_byte_array_new((uint64_t)size);
+    SplArray* arr = rt_core_array_new_fill(size, RT_CORE_ARRAY_FLAG_BYTES, 0);
     RtCoreArray* ca = rt_core_array_ptr(arr);
     if (!ca || (size > 0 && !ca->data)) {
         if (arr) rt_array_free(arr);
@@ -26250,18 +28912,48 @@ static SplArray* rt_io_recv_buffer_new(int64_t size, RtCoreArray** out_ca) {
     return arr;
 }
 
-static int64_t rt_make_addr_string(struct sockaddr_in* sa) {
-    char ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip));
+/* Publish the `n` received bytes. Callers ask for 64 KB and may receive one
+ * byte: a read that used at most half of its buffer is copied into an array of
+ * its own size. The old bytes may be a password, so they are wiped first; a
+ * shrinking realloc could move the block and free it unwiped. */
+static void rt_io_recv_buffer_fit(RtCoreArray* ca, int64_t n) {
+    ca->len = n;
+    int64_t fit = n > 4 ? n : 4;
+    if (fit > ca->cap / 2) return;
+    void* data = rt_observed_malloc_v1((size_t)fit);
+    if (!data) return; /* the larger block stays valid */
+    memcpy(data, ca->data, (size_t)n);
+    spl_pbkdf512_clear(ca->data, (size_t)n);
+    free(ca->data);
+    core_aux_note_array(fit - ca->cap);
+    ca->data = data;
+    ca->cap = fit;
+}
+
+/* "1.2.3.4:80" or "[::1]:80", as the Rust runtime writes it. A socket that the
+ * program inherits or is handed can be an IPv6 one. nil for other families. */
+static int64_t rt_make_addr_string(const struct sockaddr_storage* sa) {
+    char ip[INET6_ADDRSTRLEN];
     char buf[80];
-    int n = snprintf(buf, sizeof(buf), "%s:%d", ip, ntohs(sa->sin_port));
+    int n;
+    if (sa->ss_family == AF_INET6) {
+        const struct sockaddr_in6* six = (const struct sockaddr_in6*)sa;
+        inet_ntop(AF_INET6, &six->sin6_addr, ip, sizeof(ip));
+        n = snprintf(buf, sizeof(buf), "[%s]:%d", ip, ntohs(six->sin6_port));
+    } else if (sa->ss_family == AF_INET) {
+        const struct sockaddr_in* four = (const struct sockaddr_in*)sa;
+        inet_ntop(AF_INET, &four->sin_addr, ip, sizeof(ip));
+        n = snprintf(buf, sizeof(buf), "%s:%d", ip, ntohs(four->sin_port));
+    } else {
+        return rt_core_nil();
+    }
     return rt_string_new((const uint8_t*)buf, (uint64_t)n);
 }
 
 int64_t rt_io_tcp_socket_create(int64_t family) {
     if (family != 0 && family != 1) return -1;
     int af = family == 1 ? AF_INET6 : AF_INET;
-    return (int64_t)socket(af, SOCK_STREAM, 0);
+    return (int64_t)rt_io_socket_cloexec(af, SOCK_STREAM);
 }
 
 int64_t rt_io_tcp_bind(int64_t addr_val) {
@@ -26289,7 +28981,7 @@ bool rt_io_tcp_listen(int64_t fd, int64_t backlog) {
 int64_t rt_io_tcp_accept(int64_t fd) {
     struct sockaddr_in cl;
     socklen_t len = sizeof(cl);
-    return (int64_t)accept((int)fd, (struct sockaddr*)&cl, &len);
+    return (int64_t)rt_io_accept_cloexec((int)fd, (struct sockaddr*)&cl, &len);
 }
 
 int64_t rt_io_tcp_accept_timeout(int64_t fd, int64_t ms) {
@@ -26304,7 +28996,7 @@ int64_t rt_io_tcp_accept_timeout(int64_t fd, int64_t ms) {
 int64_t rt_io_tcp_connect(int64_t addr_val) {
     struct sockaddr_in sa;
     if (rt_io_addr_arg(addr_val, &sa) < 0) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = rt_io_socket_cloexec(AF_INET, SOCK_STREAM);
     if (fd < 0) return -1;
     if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
     return (int64_t)fd;
@@ -26314,7 +29006,7 @@ int64_t rt_io_tcp_connect_timeout(int64_t addr_val, int64_t ms) {
     if (ms <= 0) return -1;
     struct sockaddr_in socket_address;
     if (rt_io_addr_arg(addr_val, &socket_address) < 0) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = rt_io_socket_cloexec(AF_INET, SOCK_STREAM);
     if (fd < 0) return -1;
     int original_flags = fcntl(fd, F_GETFL, 0);
     if (original_flags < 0 || fcntl(fd, F_SETFL, original_flags | O_NONBLOCK) != 0) {
@@ -26351,6 +29043,59 @@ int64_t rt_io_tcp_connect_timeout(int64_t addr_val, int64_t ms) {
     return (int64_t)fd;
 }
 
+/* Non-blocking TCP connect: start returns a non-blocking fd >= 0 (even when
+ * already connected or EINPROGRESS/EINTR) or -1 on immediate failure. The caller
+ * owns the returned fd and drives completion with rt_io_tcp_connect_poll(fd),
+ * which returns 0=Pending, 1=Connected, -1=Failed without blocking or closing. */
+int64_t rt_io_tcp_connect_start(int64_t addr_val) {
+    struct sockaddr_in socket_address;
+    if (rt_io_addr_arg(addr_val, &socket_address) < 0) return -1;
+    int fd = rt_io_socket_cloexec(AF_INET, SOCK_STREAM);
+    if (fd < 0) return -1;
+    int original_flags = fcntl(fd, F_GETFL, 0);
+    if (original_flags < 0 || fcntl(fd, F_SETFL, original_flags | O_NONBLOCK) != 0) {
+        close(fd);
+        return -1;
+    }
+    int connected = connect(fd, (struct sockaddr*)&socket_address,
+                            sizeof(socket_address));
+    if (connected != 0 && errno != EINPROGRESS
+#if !defined(_WIN32)
+        && errno != EINTR
+#endif
+    ) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t rt_io_tcp_connect_poll(int64_t fd) {
+    if (fd < 0 || fd > 2147483647) return -1;
+    struct pollfd pfd;
+    memset(&pfd, 0, sizeof(pfd));
+    pfd.fd = (int)fd;
+    pfd.events = POLLOUT;
+    int ready = poll(&pfd, 1, 0);
+    if (ready == 0) return 0;
+    if (ready < 0) {
+#if !defined(_WIN32)
+        if (errno == EINTR) return 0;
+#endif
+        return -1;
+    }
+    if (pfd.revents & POLLNVAL) return -1;
+    if ((pfd.revents & (POLLOUT | POLLERR | POLLHUP)) == 0) return 0;
+    int socket_error = 0;
+    socklen_t error_length = sizeof(socket_error);
+    if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &socket_error, &error_length) != 0 ||
+        socket_error != 0) {
+        return -1;
+    }
+    if (pfd.revents & POLLERR) return -1;
+    return 1;
+}
+
 int64_t rt_io_tcp_read(int64_t fd, int64_t size) {
     if (size < 0) return rt_core_nil();
     RtCoreArray* ca;
@@ -26361,7 +29106,7 @@ int64_t rt_io_tcp_read(int64_t fd, int64_t size) {
         rt_array_free(arr);
         return rt_core_nil();
     }
-    ca->len = n;
+    rt_io_recv_buffer_fit(ca, n);
     return (int64_t)(uintptr_t)arr;
 }
 
@@ -26653,14 +29398,14 @@ bool rt_io_tcp_close(int64_t fd) {
 }
 
 int64_t rt_io_tcp_local_addr(int64_t fd) {
-    struct sockaddr_in sa;
+    struct sockaddr_storage sa;
     socklen_t len = sizeof(sa);
     if (getsockname((int)fd, (struct sockaddr*)&sa, &len) < 0) return rt_core_nil();
     return rt_make_addr_string(&sa);
 }
 
 int64_t rt_io_tcp_peer_addr(int64_t fd) {
-    struct sockaddr_in sa;
+    struct sockaddr_storage sa;
     socklen_t len = sizeof(sa);
     if (getpeername((int)fd, (struct sockaddr*)&sa, &len) < 0) return rt_core_nil();
     return rt_make_addr_string(&sa);
@@ -26769,7 +29514,7 @@ int64_t rt_io_udp_recv(int64_t fd, int64_t size) {
         rt_array_free(arr);
         return rt_core_nil();
     }
-    ca->len = n;
+    rt_io_recv_buffer_fit(ca, n);
     return (int64_t)(uintptr_t)arr;
 }
 
@@ -26844,14 +29589,14 @@ int64_t rt_io_udp_recv_from(int64_t fd, int64_t size) {
     RtCoreArray* ca;
     SplArray* arr = rt_io_recv_buffer_new(size, &ca);
     if (!arr) return rt_core_nil();
-    struct sockaddr_in from;
+    struct sockaddr_storage from;
     socklen_t fromlen = sizeof(from);
     ssize_t n = recvfrom((int)fd, ca->data, (size_t)size, 0, (struct sockaddr*)&from, &fromlen);
     if (n < 0) {
         rt_array_free(arr);
         return rt_core_nil();
     }
-    ca->len = n;
+    rt_io_recv_buffer_fit(ca, n);
     int64_t address = rt_make_addr_string(&from);
     if (address == rt_core_nil()) {
         rt_array_free(arr);
@@ -26885,12 +29630,24 @@ int64_t rt_io_udp_recv_from(int64_t fd, int64_t size) {
 typedef struct {
     atomic_int refs;
     atomic_int done;
+    int64_t handle;
     char host[1024];
     char joined[4096];
     size_t used;
 } RtDnsJob;
 
 SPL_BSS_SECTION("spl_dns") static atomic_int rt_dns_in_flight = 0;
+SPL_BSS_SECTION("spl_dns") static RtDnsJob* rt_dns_slots[RT_DNS_MAX_IN_FLIGHT];
+SPL_BSS_SECTION("spl_dns") static uint32_t rt_dns_next_gen = 0;
+static atomic_flag rt_dns_slots_lock = ATOMIC_FLAG_INIT;
+
+static void rt_dns_slots_acquire(void) {
+    while (atomic_flag_test_and_set_explicit(&rt_dns_slots_lock, memory_order_acquire)) {}
+}
+
+static void rt_dns_slots_release(void) {
+    atomic_flag_clear_explicit(&rt_dns_slots_lock, memory_order_release);
+}
 
 static void rt_dns_job_release(RtDnsJob* job) {
     if (atomic_fetch_sub(&job->refs, 1) == 1) free(job);
@@ -26954,11 +29711,7 @@ int64_t rt_dns_lookup_timeout_ms(int64_t hostname_value, int64_t timeout_ms) {
         atomic_fetch_sub(&rt_dns_in_flight, 1);
         return rt_string_new(NULL, 0);
     }
-    RtDnsJob* job = (RtDnsJob*)calloc(1, sizeof(RtDnsJob));
-    if (!job) {
-        atomic_fetch_sub(&rt_dns_in_flight, 1);
-        return rt_string_new(NULL, 0);
-    }
+    RtDnsJob* job = (RtDnsJob*)rt_oom_calloc("dns lookup timeout ms", 1, sizeof(RtDnsJob));
     memcpy(job->host, host_bytes, (size_t)host_len);
     atomic_init(&job->refs, 2);
     atomic_init(&job->done, 0);
@@ -27001,6 +29754,111 @@ int64_t rt_dns_lookup_timeout_ms(int64_t hostname_value, int64_t timeout_ms) {
 
 int64_t rt_dns_lookup(int64_t hostname_value) {
     return rt_dns_lookup_timeout_ms(hostname_value, RT_DNS_LOOKUP_TIMEOUT_MS);
+}
+
+/* Non-blocking DNS lookup: returns handle > 0 immediately, or -1 on invalid
+ * hostname, thread failure, or pool exhaustion (RT_DNS_MAX_IN_FLIGHT). */
+int64_t rt_dns_lookup_start(int64_t hostname_value) {
+    char host_buf[1024];
+    const char* host = rt_text_cstr_into(hostname_value, host_buf, sizeof(host_buf));
+    if (!host || host[0] == '\0') return -1;
+#if defined(_WIN32)
+    if (!InitOnceExecuteOnce(&ws_compat_init_once, ws_compat_init_cb, NULL, NULL)) return -1;
+#endif
+    if (atomic_fetch_add(&rt_dns_in_flight, 1) >= RT_DNS_MAX_IN_FLIGHT) {
+        atomic_fetch_sub(&rt_dns_in_flight, 1);
+        return -1;
+    }
+    RtDnsJob* job = (RtDnsJob*)rt_oom_calloc("dns lookup start", 1, sizeof(RtDnsJob));
+    size_t host_len = strlen(host);
+    memcpy(job->host, host, host_len + 1);
+    atomic_init(&job->refs, 2);
+    atomic_init(&job->done, 0);
+
+#if defined(_WIN32)
+    HANDLE thread = CreateThread(NULL, 0, rt_dns_job_thread, job, 0, NULL);
+    int created = thread ? 0 : -1;
+    if (thread) CloseHandle(thread);
+#else
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int created = pthread_create(&thread, &attr, rt_dns_job_thread, job);
+    pthread_attr_destroy(&attr);
+#endif
+    if (created != 0) {
+        atomic_fetch_sub(&rt_dns_in_flight, 1);
+        free(job);
+        return -1;
+    }
+
+    int slot = -1;
+    int64_t handle = -1;
+    rt_dns_slots_acquire();
+    for (int i = 0; i < RT_DNS_MAX_IN_FLIGHT; i++) {
+        if (!rt_dns_slots[i]) {
+            uint32_t gen = (++rt_dns_next_gen) & 0x00ffffffu;
+            if (gen == 0) gen = (++rt_dns_next_gen) & 0x00ffffffu;
+            handle = ((int64_t)gen << 8) | (int64_t)(i + 1);
+            job->handle = handle;
+            rt_dns_slots[i] = job;
+            slot = i;
+            break;
+        }
+    }
+    rt_dns_slots_release();
+    if (slot < 0) {
+        rt_dns_job_release(job);
+        return -1;
+    }
+    return handle;
+}
+
+/* Poll a non-blocking DNS handle without waiting. Returns nil while pending;
+ * once finished returns comma-separated numeric addresses (or "" on failure /
+ * invalid / cancelled handle) and releases the handle slot. */
+int64_t rt_dns_lookup_poll(int64_t handle) {
+    int slot = (int)((handle & 0xff) - 1);
+    if (handle <= 0 || slot < 0 || slot >= RT_DNS_MAX_IN_FLIGHT) {
+        return rt_string_new(NULL, 0);
+    }
+    RtDnsJob* finished = NULL;
+    int pending = 0;
+    rt_dns_slots_acquire();
+    RtDnsJob* job = rt_dns_slots[slot];
+    if (job && job->handle == handle) {
+        if (atomic_load_explicit(&job->done, memory_order_acquire)) {
+            rt_dns_slots[slot] = NULL;
+            finished = job;
+        } else {
+            pending = 1;
+        }
+    }
+    rt_dns_slots_release();
+    if (pending) return rt_core_nil();
+    if (!finished) return rt_string_new(NULL, 0);
+    int64_t out = rt_string_new((const uint8_t*)finished->joined, (uint64_t)finished->used);
+    rt_dns_job_release(finished);
+    return out;
+}
+
+/* Cancel a non-blocking DNS handle without blocking on the resolver thread.
+ * Returns true if the handle was active and released, false otherwise. */
+bool rt_dns_lookup_cancel(int64_t handle) {
+    int slot = (int)((handle & 0xff) - 1);
+    if (handle <= 0 || slot < 0 || slot >= RT_DNS_MAX_IN_FLIGHT) return false;
+    RtDnsJob* cancelled = NULL;
+    rt_dns_slots_acquire();
+    RtDnsJob* job = rt_dns_slots[slot];
+    if (job && job->handle == handle) {
+        rt_dns_slots[slot] = NULL;
+        cancelled = job;
+    }
+    rt_dns_slots_release();
+    if (!cancelled) return false;
+    rt_dns_job_release(cancelled);
+    return true;
 }
 
 #if defined(_WIN32)
@@ -27048,12 +29906,7 @@ static int64_t rt_channel_alloc_with_limit(int max_capacity) {
             pthread_mutex_init(&ch->lock, NULL);
             pthread_cond_init(&ch->not_empty, NULL);
             int init_cap = (max_capacity > 0 && max_capacity < RT_CHAN_QSIZE) ? max_capacity : RT_CHAN_QSIZE;
-            ch->queue = (int64_t*)rt_observed_malloc_v1(sizeof(int64_t) * init_cap);
-            if (!ch->queue) {
-                pthread_cond_destroy(&ch->not_empty);
-                pthread_mutex_destroy(&ch->lock);
-                return -1;
-            }
+            ch->queue = (int64_t*)rt_oom_malloc("channel", sizeof(int64_t) * init_cap);
             ch->capacity = init_cap;
             ch->max_capacity = max_capacity > 0 ? max_capacity : 0;
             ch->head = ch->tail = ch->count = 0;
@@ -27098,8 +29951,7 @@ int64_t rt_channel_send_checked(int64_t id, int64_t value) {
         int64_t* grown = (int64_t*)rt_observed_malloc_v1(sizeof(int64_t) * new_capacity);
         if (!grown) {
             pthread_mutex_unlock(&ch->lock);
-            fprintf(stderr, "rt_channel_send: failed to grow channel buffer\n");
-            abort();
+            rt_oom_panic("channel growth", sizeof(int64_t) * (uint64_t)new_capacity);
         }
         for (int i = 0; i < ch->count; i++) {
             grown[i] = ch->queue[(ch->head + i) % ch->capacity];
@@ -27369,6 +30221,17 @@ int32_t rt_cuda_sm_version(int32_t device) {
 
 SPL_TEXT_SECTION("spl_runtime_init")
 void __simple_runtime_init(void) {
+#if defined(__ANDROID__)
+    /* Android 11+ puts a tag in the top byte of every malloc pointer. A value
+     * here is a signed 64-bit integer, so such a pointer is negative and the
+     * raw-pointer checks (`v < 0x10000`) reject it: a string read as empty.
+     * -204 is M_BIONIC_SET_HEAP_TAGGING_LEVEL (the header hides it below API
+     * 31), 0 is NONE; older systems ignore it. On API 30 only the manifest
+     * attribute android:allowNativeHeapPointerTagging="false" does this. */
+    extern int mallopt(int, int) __attribute__((weak)); /* API 26+ */
+    if (mallopt) (void)mallopt(-204, 0);
+#endif
+    spl_mem_limit_init();
 }
 
 /* ----------------------------------------------------------------
@@ -27581,8 +30444,12 @@ int __simple_startup_before_main(int argc, char **argv) {
 
 SPL_TEXT_SECTION("spl_runtime_shutdown")
 void __simple_runtime_shutdown(void) {
+    spl_mem_limit_shutdown();
     fflush(stdout);
     fflush(stderr);
+    /* A compiled spec has no harness that turns a failed example into an exit
+     * code: main returns the value of __simple_main. exit() runs atexit work. */
+    if (!rt_bdd_harness_owns_exit && rt_bdd_failed_total() > 0) exit(1);
 }
 
 /* ================================================================
@@ -27861,10 +30728,7 @@ SPL_GPU_TRAP3(rt_gpu_atomic_cmpxchg_i64)
 
 /* collections.rs:4770 -- first element, or nil on an empty/non-array. */
 int64_t rt_array_first(int64_t array) {
-    SplArray* a = (SplArray*)(intptr_t)array;
-    if (a == NULL) return 0;
-    if (rt_array_len(a) <= 0) return 0;
-    return spl_core_array_value_at(a, 0);
+    return spl_core_array_value_at((SplArray*)(intptr_t)array, 0);
 }
 
 /* collections.rs:5963 -- [(i, elem), ...]: one 2-TUPLE per entry, with the
@@ -27881,11 +30745,15 @@ int64_t rt_array_enumerate(int64_t array) {
     n = rt_array_len(a);
     out = rt_array_new(n > 0 ? n : 1);
     if (out == NULL) return rt_core_nil();
+    RtCoreArray* src_a = rt_core_array_ptr(a);
+    int retain_num = src_a && !(src_a->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED));
     for (i = 0; i < n; i++) {
         int64_t pair = rt_tuple_new(2);
         if (pair == rt_core_nil()) return rt_core_nil();
+        int64_t elem = spl_core_array_value_at(a, i);
+        if (retain_num) rt_num_box_rc_retain(elem);
         rt_tuple_set(pair, 0, rt_value_int(i));
-        rt_tuple_set(pair, 1, spl_core_array_value_at(a, i));
+        rt_tuple_set(pair, 1, elem);
         rt_array_push(out, pair);
     }
     return (int64_t)(uintptr_t)out;
@@ -27979,6 +30847,9 @@ int64_t rt_array_take(int64_t array, int64_t n) {
     size_t elem_size = (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
     if (take > 0) memcpy(co->data, ca->data, (size_t)take * elem_size);
     co->len = take;
+    if (take > 0 && !(co->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        core_array_retain_num_boxes((const int64_t*)co->data, take);
+    }
     return (int64_t)(uintptr_t)out;
 }
 
@@ -28009,8 +30880,15 @@ int64_t rt_write_u32s_to_raw(int64_t ptr, int64_t values) {
     len = rt_array_len(a);
     if (len <= 0) return 0;
     dst = (uint32_t*)(uintptr_t)ptr;
-    for (i = 0; i < len; i++) {
-        dst[i] = (uint32_t)spl_core_array_elem_as_int(ca, rt_array_get(a, i));
+    if (!ca->data) return 0;
+    /* `ca` is validated once above; rt_array_get would re-validate the header
+     * for every element (17 ns/px, 145 ms for one 3840x2160 upload). */
+    if (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        const uint8_t* bytes = (const uint8_t*)ca->data;
+        for (i = 0; i < len; i++) dst[i] = bytes[i];
+    } else {
+        const int64_t* slots = (const int64_t*)ca->data;
+        for (i = 0; i < len; i++) dst[i] = (uint32_t)spl_core_array_elem_as_int(ca, slots[i]);
     }
     return len;
 }
@@ -28092,20 +30970,45 @@ int64_t rt_write_fill_u32s_to_raw_checksum(int64_t ptr, int64_t values, int64_t 
 int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
     SplArray* d = (SplArray*)(intptr_t)dst;
     SplArray* s = (SplArray*)(intptr_t)src;
+    RtCoreArray* da = rt_core_array_ptr(d);
+    RtCoreArray* sa = rt_core_array_ptr(s);
     int64_t n, i;
-    if (d == NULL || s == NULL) return 0;
+    if (!da || !sa) {
+        fprintf(stderr, "Runtime error: array extend expects an array argument.\n");
+        exit(70);
+    }
     n = rt_array_len(s);
     if (count >= 0 && count < n) n = count;
+    if (count == RT_ARRAY_EXTEND_STEAL_EMPTY_DST &&
+        da != sa && da->len == 0 && sa->len > 0 &&
+        da->data && sa->data &&
+        da->flags == sa->flags &&
+        !(da->flags & RT_CORE_ARRAY_FLAG_TUPLE) &&
+        !core_rc_is_rooted(sa)) {
+        /* O(1) buffer move for freshly-owned mut-list replacement: swap
+         * backing storage (data, cap, len) so dst assumes ownership of src's
+         * elements without O(N) allocation, element copies, or num-box RC
+         * retain/release churn, while src keeps dst's old empty buffer for
+         * its subsequent rt_array_clear + rt_array_free. Aux byte totals stay
+         * invariant because da and sa share the same element width/flags. */
+        void* old_data = da->data;
+        int64_t old_cap = da->cap;
+        da->data = sa->data;
+        da->cap = sa->cap;
+        da->len = sa->len;
+        sa->data = old_data;
+        sa->cap = old_cap;
+        sa->len = 0;
+        return 1;
+    }
     {
         /* Packed byte arrays: copy raw bytes, like the Rust runtime
          * (collections.rs rt_array_extend_i64). rt_array_get answers a raw
          * byte while rt_array_push decodes its argument as a tagged value, so
          * the generic loop divided every byte that looked like a tagged int
          * (multiples of 8) by 8 -- 0x10 became 0x02 in linked .eh_frame. */
-        RtCoreArray* da = rt_core_array_ptr(d);
-        RtCoreArray* sa = rt_core_array_ptr(s);
-        int d_bytes = da && (da->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
-        int s_bytes = sa && (sa->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
+        int d_bytes = (da->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
+        int s_bytes = (sa->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
         if (d_bytes || s_bytes) {
             if (!da || !sa) return 0;
             if (d_bytes && s_bytes) {
@@ -28117,18 +31020,20 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
                 da->len += n;
                 return 1;
             }
-            /* Convert [u8] <-> generic tagged array element-wise, mirroring
-             * [u64] <-> generic below, while still refusing [u8] <-> [u64]/[f64]/tuple. */
-            if ((da->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE)) ||
-                (sa->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE))) {
-                return 0;
-            }
+            if ((da->flags | sa->flags) & RT_CORE_ARRAY_FLAG_TUPLE) return 0;
             if (n <= 0) return 1;
+            /* [u8] on one side only: element by element, as in the Rust runtime.
+             * A [u8] takes the low byte of every integer; everything else is a
+             * type error, found before the first append. */
+            if (da->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
+            if (d_bytes) spl_core_check_integer_source(sa, n);
             if (!rt_core_array_reserve(d, da->len + n)) return 0;
-            da = rt_core_array_ptr(d);
-            sa = rt_core_array_ptr(s);
             for (i = 0; i < n; i++) {
-                spl_core_store_element(da, da->len, spl_core_slot_value(sa, i));
+                if (d_bytes && (sa->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)) {
+                    ((uint8_t*)da->data)[da->len] = (uint8_t)(((const int64_t*)sa->data)[i] & 0xff);
+                } else {
+                    spl_core_store_element(da, da->len, spl_core_slot_value(sa, i));
+                }
                 da->len++;
             }
             return 1;
@@ -28167,6 +31072,7 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
             }
             if (d_u64 || s_u64) {
                 if (n <= 0) return 1;
+                if (d_u64 && !s_u64) spl_core_check_integer_source(sa, n);
                 if (!rt_core_array_reserve(d, da->len + n)) return 0;
                 da = rt_core_array_ptr(d);
                 sa = rt_core_array_ptr(s); /* s may be d: reserve can move data */
@@ -28184,7 +31090,12 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
         }
     }
     for (i = 0; i < n; i++) {
-        if (!rt_array_push(d, rt_array_get(s, i))) return 0;
+        int64_t v = rt_array_get(s, i);
+        rt_num_box_rc_retain(v);
+        if (!rt_array_push(d, v)) {
+            rt_num_box_rc_release(v);
+            return 0;
+        }
     }
     return 1;
 }

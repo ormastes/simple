@@ -13,7 +13,7 @@ Fixture: a 9-line file with `fn add_one` and one call site.
 | textDocument/definition | `null` for every request | correct Location | lsp_fast_query_child_unresolvable_app_import_2026_11_07, lsp_int_text_single_digit_position_2026_11_07 |
 | textDocument/references | `[]` | decl + call sites | same |
 | textDocument/rename, prepareRename | -32601 Method not found (no handler, no renameProvider) | unchanged | lsp_rename_prepare_rename_not_implemented_2026_11_07 |
-| textDocument/codeAction | `[]` (heavy child dropped its subcommand, then 60s timeout) | subcommand fixed; still `[]` under seed (child ~60 s >= 60 s budget) | lsp_heavy_query_child_drops_subcommand_2026_11_07, lsp_heavy_query_child_exceeds_timeout_2026_11_07 |
+| textDocument/codeAction | `[]` (heavy child dropped its subcommand, then 60s timeout) | subcommand fixed; child too slow until 2026-12-23, when it took 41 to 43 s and returned the action | lsp_heavy_query_child_drops_subcommand_2026_11_07, lsp_heavy_query_child_exceeds_timeout_2026_11_07 |
 | simple/refactor/closure (rename via closure) | renamed decl only, call sites skipped | decl + all call sites | closure_rename_skips_free_function_call_sites_2026_11_07 |
 | simple/ast/views | works | works | - |
 | `simple code refactor --closure` | works (same rename gap) | works | same |

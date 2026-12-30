@@ -1,15 +1,19 @@
 # Profile activation plan shared by the GUI and TUI shells (REQ-CARET-EXT-003).
 #
-# "editor" (and an empty name) uses a narrow base activation plan: the two
-# always-on languages plus the explicit `onProfile:editor` event (never the
-# eager `event:*` wildcard). "caret" is chat-first: it activates only
+# "editor" (and an empty name) activates the Simple language and the
+# explicit `onProfile:editor` event. The initial document selects any
+# additional language support. "caret" is chat-first: it activates only
 # the Simple language plus the builtin `caret.workbench` extension (view
 # container + views), reached by the narrow `onProfile:caret` event, never the
 # wildcard. "studio" is the game studio: the Simple language plus the builtin
 # `game.studio` extension (scene open/save, Play-Here, export commands) via
-# `onProfile:studio`. Any other name is an explicit error with no steps.
+# `onProfile:studio`. "objects" adds the builtin `draw-sdd` viewport through
+# `onProfile:objects`; there is no "media" profile because nothing contributes
+# a media viewport yet. Any other name is an explicit error with no steps.
 
 use app.editor.editor_controller.{EditorController}
+use std.editor.core.session.{EditSession}
+use std.editor.extensions.host.{ExtensionHost}
 use std.editor.core.workspace.{workspace_load, workspace_get_setting, workspace_patch_setting}
 use std.io_runtime.{is_dir}
 use app.llm_caret.workbench.key_resolver.{KeyFocus}
@@ -21,16 +25,18 @@ struct ProfilePlan:
     error: text
 
 fn profile_names() -> [text]:
-    ["editor", "caret", "studio"]
+    ["editor", "caret", "studio", "objects"]
 
 fn profile_activation_plan(profile: text) -> ProfilePlan:
     if profile == "caret":
         return ProfilePlan(ok: true, steps: ["language:simple", "event:onProfile:caret"], error: "")
     if profile == "studio":
         return ProfilePlan(ok: true, steps: ["language:simple", "event:onProfile:studio"], error: "")
+    if profile == "objects":
+        return ProfilePlan(ok: true, steps: ["language:simple", "event:onProfile:objects"], error: "")
     if profile == "editor" or profile == "":
-        return ProfilePlan(ok: true, steps: ["language:simple", "language:markdown", "event:onProfile:editor"], error: "")
-    ProfilePlan(ok: false, steps: [], error: "unknown profile '{profile}' (expected editor, caret or studio)")
+        return ProfilePlan(ok: true, steps: ["language:simple", "event:onProfile:editor"], error: "")
+    ProfilePlan(ok: false, steps: [], error: "unknown profile '{profile}' (expected editor, caret, studio or objects)")
 
 # The chosen profile is a workspace setting (`ide.profile`) of the existing
 # workspace owner, patched in place (every other line of the file is kept)
@@ -53,16 +59,25 @@ fn profile_restore(root_path: text) -> text:
         return stored
     "editor"
 
-fn profile_apply(ctrl: EditorController, profile: text):
+pub fn profile_apply_host(host: ExtensionHost, session: EditSession, profile: text) -> ProfilePlan:
     val plan = profile_activation_plan(profile)
     if not plan.ok:
-        ctrl.status_msg = plan.error
-        return
+        return plan
     for step in plan.steps:
         if step.starts_with("event:"):
-            ctrl.extension_host.activate_event(step.slice(6, step.byte_len()))
+            host.activate_event(step.slice(6, step.byte_len()))
         elif step.starts_with("language:"):
-            ctrl.extension_host.activate_language(step.slice(9, step.byte_len()))
+            host.activate_language(step.slice(9, step.byte_len()))
+    if profile == "editor" or profile == "":
+        val doc = session.active_document()
+        if doc.path() != "" and doc.language_id != "simple":
+            host.activate_language(doc.language_id)
+    plan
+
+fn profile_apply(ctrl: EditorController, profile: text):
+    val plan = profile_apply_host(ctrl.extension_host, ctrl.session, profile)
+    if not plan.ok:
+        ctrl.status_msg = plan.error
 
 # Context keys the caret profile exposes to `when` clauses: the focused pane
 # kind plus (when a session is selected) its provider.

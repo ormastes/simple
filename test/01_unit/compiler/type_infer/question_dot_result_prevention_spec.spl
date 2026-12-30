@@ -1,0 +1,119 @@
+# Prevention spec for question_dot_drops_result_err_2026-12-23
+# Covers unannotated locals, generic returns, and direct HirExprKind.OptionalChain
+# on Result receivers, which are `(recv?).member` since 2026-12-29, while
+# confirming bound `?`, explicit `.ok?.`, `Option<T>`,
+# and `Option<Result<T, E>>` remain accepted without false positives.
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer.context.{HmInferContext}
+use compiler.types.type_infer.inference_expr.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, HirTypecheckReceiptV1}
+
+val PRELUDE = """
+struct Boxed:
+    name: text
+
+fn make_res() -> Result<Boxed, text>:
+    Ok(Boxed(name: "a"))
+
+fn make_opt() -> Boxed?:
+    Some(Boxed(name: "b"))
+
+fn make_opt_res() -> Result<Boxed, text>?:
+    Some(Ok(Boxed(name: "c")))
+
+fn passthrough<T>(value: T) -> T:
+    value
+"""
+
+fn qdot_prev_receipt(body: text) -> HirTypecheckReceiptV1:
+    val parsed = parse_full_frontend(PRELUDE + "\n" + body, "qdot_result_prev.spl", "qdot_result_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("qdot_result_prev.spl")
+    val module = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    collect_module_fn_value_receipt_v1("qdot_result_prev", module)
+
+fn err_named() -> Result<text, text>:
+    Err("lost")
+
+fn keep<T>(value: T) -> T:
+    value
+
+fn through_local() -> Result<i64, text>:
+    val r = err_named()
+    val n = r?.len()
+    Ok(n)
+
+fn through_generic() -> Result<i64, text>:
+    val n = keep(err_named())?.len()
+    Ok(n ?? 0)
+
+describe "Prevention: question_dot_drops_result_err_2026-12-23":
+    it "accepts ?. on an unannotated local holding a Result and on a generic Result return":
+        val local_src = """
+fn probe() -> Result<text, text>:
+    val r = make_res()
+    val n = r?.name
+    Ok("ok")
+"""
+        expect(qdot_prev_receipt(local_src).errors).to_equal([])
+        expect(through_local()).to_equal(Err("lost"))
+
+        val generic_src = """
+fn probe() -> Result<text, text>:
+    val n = passthrough(make_res())?.name
+    Ok("ok")
+"""
+        expect(qdot_prev_receipt(generic_src).errors).to_equal([])
+        expect(through_generic()).to_equal(Err("lost"))
+
+    it "types a direct HirExprKind.OptionalChain on a Result as the member, not an optional":
+        var ctx = HmInferContext.with_builtins()
+        val sym = SymbolId(id: 901)
+        val res_ty = HirType(
+            kind: HirTypeKind.Result(
+                HirType(kind: HirTypeKind.Str, span: Span.empty()),
+                HirType(kind: HirTypeKind.Str, span: Span.empty())
+            ),
+            span: Span.empty()
+        )
+        ctx.bind_mono(sym.id.to_text(), res_ty)
+        ctx.current_fn_name = "direct_probe"
+        val base = HirExpr(kind: HirExprKind.Var(sym), has_type_: true, type_: res_ty, span: Span.empty())
+        val chain = HirExpr(kind: HirExprKind.OptionalChain(base, "trim"), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())
+        val typed = ctx.synthesize_expr(chain)
+        expect(ctx.errors.len()).to_equal(0)
+        val optional = match typed.unwrap().kind:
+            case HirTypeKind.Optional(_): true
+            case _: false
+        expect(optional).to_equal(false)
+
+    it "accepts bound ?, explicit .ok?., Option<T>?., and Option<Result<T, E>>?.":
+        val allowed_src = """
+fn bound_try() -> Result<text, text>:
+    val b = make_res()?
+    Ok(b.name)
+
+fn explicit_ok() -> text?:
+    make_res().ok?.name
+
+fn plain_opt() -> text?:
+    make_opt()?.name
+
+fn opt_of_result() -> bool?:
+    make_opt_res()?.is_ok()
+"""
+        val receipt = qdot_prev_receipt(allowed_src)
+        expect(receipt.errors).to_equal([])

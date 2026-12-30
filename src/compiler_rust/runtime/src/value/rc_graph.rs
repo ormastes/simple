@@ -19,6 +19,7 @@
 //! runtime layout are untouched). Only rc roots have a row.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use super::collections::{
@@ -32,6 +33,12 @@ use super::RuntimeValue;
 /// rc side table: header address -> count. Lock order: this mutex, then the
 /// thread's transient scope, then the allocation registry (inside frees).
 static RC_TABLE: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+
+/// Dedicated pointer-keyed side-table RC for boxed numeric leaves
+/// (`HeapFloat`, `HeapInt`, `HeapUInt`). Isolated from `RC_TABLE` and
+/// `SIMPLE_NATIVE_TEXT_RC`. Lock order: `RC_TABLE` -> `NUM_RC_TABLE` (never reversed).
+static NUM_RC_TABLE: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+static NUM_RC_LEN: AtomicUsize = AtomicUsize::new(0);
 
 fn with_table<R>(f: impl FnOnce(&mut HashMap<usize, u32>) -> R) -> R {
     let mut guard = RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -109,6 +116,9 @@ fn collect(
                 }
                 continue;
             }
+            if num_rc_is_rooted(child) {
+                continue;
+            }
             if is_shared_string(child, kind) || (skip_scope_owned && rc_graph_scope_owns(child)) {
                 continue;
             }
@@ -179,12 +189,16 @@ fn node_bytes(value: RuntimeValue, kind: HeapObjectType) -> i64 {
 /// scope. Idempotent on an rc root. False for non-heap / unregistered /
 /// SHARED-string roots, and with `SIMPLE_RC_CYCLE_CHECK=1` on a back-edge.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_rc_share(value: RuntimeValue) -> bool {
     let Some((value, kind)) = rc_root(value) else { return false };
     let mut guard = RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     let table = guard.get_or_insert_with(HashMap::new);
     if table.contains_key(&addr(value)) {
         return true;
+    }
+    if num_rc_is_rooted(value) {
+        return false;
     }
     if is_shared_string(value, kind) {
         return false;
@@ -205,6 +219,7 @@ pub extern "C" fn rt_rc_share(value: RuntimeValue) -> bool {
 
 /// rc += 1; false if `value` is not an rc root.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_rc_retain(value: RuntimeValue) -> bool {
     let Some((value, _)) = rc_root(value) else { return false };
     with_table(|table| match table.get_mut(&addr(value)) {
@@ -259,6 +274,7 @@ pub extern "C" fn rt_rc_release(value: RuntimeValue) -> bool {
 
 /// Current count, or -1 if `value` is not an rc root.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_rc_count(value: RuntimeValue) -> i64 {
     let Some((value, _)) = rc_root(value) else { return -1 };
     with_table(|table| table.get(&addr(value)).map_or(-1, |rc| *rc as i64))
@@ -367,7 +383,12 @@ pub extern "C" fn rt_rc_release_value(value: RuntimeValue) -> i64 {
 pub extern "C" fn rt_rc_share_fresh_value(value: RuntimeValue) -> i64 {
     let Some((value, kind)) = rc_root(value) else { return 0 };
     match kind {
-        HeapObjectType::String | HeapObjectType::Array | HeapObjectType::Tuple => {}
+        HeapObjectType::String
+        | HeapObjectType::Array
+        | HeapObjectType::Tuple
+        | HeapObjectType::Float
+        | HeapObjectType::Int
+        | HeapObjectType::UInt => {}
         HeapObjectType::Enum => {
             // SAFETY: rc_root checked the registry and the Enum header type.
             let flags = unsafe { (*value.as_heap_ptr()).reserved };
@@ -377,6 +398,9 @@ pub extern "C" fn rt_rc_share_fresh_value(value: RuntimeValue) -> i64 {
         }
         _ => return 0,
     }
+    if num_rc_is_rooted(value) {
+        return 0;
+    }
     if with_table(|table| table.contains_key(&addr(value))) {
         return 0;
     }
@@ -385,5 +409,125 @@ pub extern "C" fn rt_rc_share_fresh_value(value: RuntimeValue) -> i64 {
 
 /// True when `value` is an rc root. Twin of `core_rc_is_rooted`.
 pub(crate) fn rc_is_rooted(value: RuntimeValue) -> bool {
+    if !value.is_heap() {
+        return false;
+    }
     with_table(|table| table.contains_key(&addr(value)))
+}
+
+/// True when `value` is tracked by the dedicated boxed-number RC side table.
+/// Twin of `core_num_rc_is_rooted` in `src/runtime/runtime_native.c`.
+pub(crate) fn num_rc_is_rooted(value: RuntimeValue) -> bool {
+    if !value.is_heap() || NUM_RC_LEN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let guard = NUM_RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|table| table.contains_key(&addr(value)))
+}
+
+fn is_boxed_number_kind(kind: HeapObjectType) -> bool {
+    matches!(kind, HeapObjectType::Float | HeapObjectType::Int | HeapObjectType::UInt)
+}
+
+/// Adopt a freshly boxed numeric leaf (`HeapFloat`, `HeapInt`, `HeapUInt`) into
+/// the dedicated boxed-number RC side table with count 1 and evict it from any
+/// live transient/session scope so scope end never double-frees it. Immediate
+/// `TAG_INT` / non-heap values return 0 lock-free.
+/// Twin of `rt_num_box_rc_share_fresh` in `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_num_box_rc_share_fresh(value: RuntimeValue) -> i64 {
+    if !value.is_heap() {
+        return 0;
+    }
+    let Some(kind) = registered_heap_type(value) else {
+        return 0;
+    };
+    if !is_boxed_number_kind(kind) {
+        return 0;
+    }
+    let a = addr(value);
+    {
+        // Obey documented lock order: RC_TABLE -> NUM_RC_TABLE (eliminates TOCTOU
+        // between rc_is_rooted and NUM_RC_TABLE insertion).
+        let rc_guard = RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        if rc_guard.as_ref().is_some_and(|rc_table| rc_table.contains_key(&a)) {
+            return 0;
+        }
+        let mut num_guard = NUM_RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        let table = num_guard.get_or_insert_with(HashMap::new);
+        if table.contains_key(&a) {
+            return 0;
+        }
+        table.insert(a, 1);
+        NUM_RC_LEN.store(table.len(), Ordering::Release);
+    }
+    let mut bits = HeapPtrSet::<u64>::default();
+    bits.insert(value.0);
+    rc_graph_scope_release(&bits);
+    1
+}
+
+/// Increment the boxed-number RC count for `value`. Lock-free fast-path rejects
+/// non-heap values and an empty side table; non-rooted / other heap kinds are
+/// safe no-ops returning 0.
+/// Twin of `rt_num_box_rc_retain` in `src/runtime/runtime_native.c`.
+#[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
+pub extern "C" fn rt_num_box_rc_retain(value: RuntimeValue) -> i64 {
+    if !value.is_heap() || NUM_RC_LEN.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let a = addr(value);
+    let mut guard = NUM_RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(table) = guard.as_mut() else {
+        return 0;
+    };
+    match table.get_mut(&a) {
+        Some(rc) if *rc < u32::MAX => {
+            if registered_heap_type(value).is_some_and(is_boxed_number_kind) {
+                *rc += 1;
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Decrement the boxed-number RC count for `value`; at 0, removes the side-table
+/// row FIRST (so recycled addresses never inherit a stale count) and frees the
+/// leaf box. Twin of `rt_num_box_rc_release` in `src/runtime/runtime_native.c`.
+#[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
+pub extern "C" fn rt_num_box_rc_release(value: RuntimeValue) -> i64 {
+    if !value.is_heap() || NUM_RC_LEN.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let a = addr(value);
+    let free_now = {
+        let mut guard = NUM_RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(table) = guard.as_mut() else {
+            return 0;
+        };
+        let Some(rc) = table.get_mut(&a) else {
+            return 0;
+        };
+        if !registered_heap_type(value).is_some_and(is_boxed_number_kind) {
+            table.remove(&a);
+            NUM_RC_LEN.store(table.len(), Ordering::Release);
+            return 0;
+        }
+        *rc -= 1;
+        if *rc > 0 {
+            return 1;
+        }
+        table.remove(&a);
+        NUM_RC_LEN.store(table.len(), Ordering::Release);
+        true
+    };
+    if free_now {
+        rc_graph_free(value);
+    }
+    1
 }

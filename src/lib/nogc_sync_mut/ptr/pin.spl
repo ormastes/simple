@@ -23,7 +23,7 @@ var g_pin_generations: [i64] = []
 var g_pin_values: [i64] = []
 var g_pin_depths: [i64] = []
 var g_pin_alive: [bool] = []
-var g_pin_active_tokens: Dict<i64, bool> = {}
+var g_pin_active_tokens: Dict<i64, PinnedResourceHandle> = {}
 var g_pin_next_epoch: i64 = 1
 
 var g_pin_acquire_count: i64 = 0
@@ -114,7 +114,8 @@ pub fn pin_token_read(token: PinnedBorrowToken) -> i64?:
         return None
     if not g_pin_active_tokens.contains_key(token.epoch):
         return None
-    if not g_pin_active_tokens[token.epoch]:
+    val bound = g_pin_active_tokens[token.epoch]
+    if bound.slot_id != token.slot_id or bound.generation != token.generation:
         return None
     Some(g_pin_values[idx])
 
@@ -128,15 +129,17 @@ pub fn pin_with_foreign_borrow_result(
     val idx = handle.slot_id
     if not _pin_valid_handle(handle):
         return Err("PIN-001: resource handle is released or stale")
+    if g_pin_next_epoch >= 9223372036854775807:
+        return Err("PIN-002: pin epoch counter exhausted")
     val epoch = g_pin_next_epoch
     g_pin_next_epoch = g_pin_next_epoch + 1
     g_pin_depths[idx] = g_pin_depths[idx] + 1
-    g_pin_active_tokens[epoch] = true
+    g_pin_active_tokens[epoch] = handle
     g_pin_enter_count = g_pin_enter_count + 1
     g_pin_events.push("pin-enter:{idx}:depth={g_pin_depths[idx]}")
     val token = PinnedBorrowToken(slot_id: idx, generation: handle.generation, epoch: epoch)
     val outcome = call_fn(token)
-    g_pin_active_tokens[epoch] = false
+    g_pin_active_tokens.remove(epoch)
     val after_depth = g_pin_depths[idx] - 1
     g_pin_depths[idx] = if after_depth > 0: after_depth else: 0
     g_pin_exit_count = g_pin_exit_count + 1

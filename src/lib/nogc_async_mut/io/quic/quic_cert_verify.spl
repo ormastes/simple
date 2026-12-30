@@ -1,0 +1,269 @@
+# QUIC Ed25519 X.509 Certificate Verification and Fixture Builder
+#
+# Delegates X.509 DER parsing and RFC 5280 / RFC 6125 chain validation to the
+# shared library owners (`std.cert.x509_typed` and `std.common.net.cert_chain_policy`),
+# enforcing QUIC's Ed25519-only (OID 1.3.101.112) signature and key policy.
+#
+# Zero C FFI, zero extern declarations, zero imports from src/os/tls13/*.
+
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.cert.x509_typed.{X509Cert}
+use std.common.net.cert_chain_policy.{CertRole, cert_chain_check}
+use std.common.string_core.{text_to_bytes}
+
+# Single-field numeric newtype (RFC 5280 validity comparisons; Unix seconds).
+pub struct QuicUnixTime:
+    seconds: i64
+
+enum QuicCertVerifyOutcome:
+    """Fail-closed result of verifying a peer certificate chain."""
+    Verified(leaf_ed25519_pub: [u8])
+    Rejected(reason: text)
+
+# PKCS#8 v1 Ed25519 Seed Extraction (RFC 8410)
+
+fn _qcert_is_all_zero(data: [u8]) -> bool:
+    var i: i64 = 0
+    while i < data.len():
+        if (data[i] as i64) != 0:
+            return false
+        i = i + 1
+    true
+
+fn _qcert_slice(data: [u8], start: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    if start < 0 or length < 0 or start > data.len() or length > data.len() - start:
+        return out
+    var i: i64 = 0
+    while i < length:
+        out.push(data[start + i])
+        i = i + 1
+    out
+
+fn _qcert_bytes_eq(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len():
+        if (a[i] as i64) != (b[i] as i64):
+            return false
+        i = i + 1
+    true
+
+fn _qcert_append(mut dst: [u8], src: [u8]):
+    var i: i64 = 0
+    while i < src.len():
+        dst.push(src[i])
+        i = i + 1
+
+fn quic_extract_ed25519_seed(key_der_or_seed: [u8]) -> Result<[u8], text>:
+    """Extract a validated 32-byte Ed25519 seed from raw 32B or PKCS#8 v1 48B DER."""
+    if key_der_or_seed.len() == 32:
+        if _qcert_is_all_zero(key_der_or_seed):
+            return Err("ed25519 seed must not be all zero")
+        return Ok(_qcert_slice(key_der_or_seed, 0, 32))
+    if key_der_or_seed.len() == 48:
+        val prefix: [u8] = [
+            0x30u8, 0x2eu8, 0x02u8, 0x01u8, 0x00u8,
+            0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8,
+            0x04u8, 0x22u8, 0x04u8, 0x20u8
+        ]
+        val head = _qcert_slice(key_der_or_seed, 0, 16)
+        if not _qcert_bytes_eq(head, prefix):
+            return Err("malformed PKCS#8 Ed25519 prefix")
+        val seed = _qcert_slice(key_der_or_seed, 16, 32)
+        if _qcert_is_all_zero(seed):
+            return Err("PKCS#8 ed25519 seed must not be all zero")
+        return Ok(seed)
+    Err("ed25519 key must be 32-byte seed or 48-byte PKCS#8 DER")
+
+# Ed25519 Policy & Chain Verification (delegated to std.common.net.cert_chain_policy)
+
+fn _qcert_is_ed25519_oid(oid: [i64]) -> bool:
+    oid.len() == 4 and oid[0] == 1 and oid[1] == 3 and oid[2] == 101 and oid[3] == 112
+
+fn _qcert_is_ed25519_sig_alg(cert: X509Cert) -> bool:
+    # RFC 8410: id-Ed25519 AlgorithmIdentifier has no parameters (exact 5-byte OID TLV).
+    _qcert_is_ed25519_oid(cert.sig_alg_oid) and cert.sig_alg.len() == 5
+
+fn _qcert_is_ed25519_spki(cert: X509Cert) -> bool:
+    _qcert_is_ed25519_oid(cert.spki_alg_oid) and cert.spki_params.len() == 0 and cert.spki_key.len() == 32
+
+fn _quic_verify_ed25519_link(child: X509Cert, issuer: X509Cert) -> Result<bool, text>:
+    if not _qcert_is_ed25519_spki(issuer):
+        return Err("issuer SPKI algorithm must be Ed25519")
+    if not _qcert_is_ed25519_sig_alg(child):
+        return Err("signatureAlgorithm must be Ed25519")
+    if child.sig_value.len() != 64:
+        return Err("Ed25519 signatureValue must be 64 aligned bytes")
+    Ok(pure_ed25519_verify(issuer.spki_key, child.signed, child.sig_value))
+
+pub fn quic_verify_peer_cert_chain(
+    chain: [[u8]],
+    trust_anchors: [[u8]],
+    expected_host: text,
+    now: QuicUnixTime
+) -> QuicCertVerifyOutcome:
+    """Verify an Ed25519 X.509 certificate chain against trust anchors and host."""
+    if chain.len() == 0:
+        return QuicCertVerifyOutcome.Rejected(reason: "empty certificate chain")
+    if trust_anchors.len() == 0:
+        return QuicCertVerifyOutcome.Rejected(reason: "empty trust anchors")
+    if now.seconds <= 0:
+        return QuicCertVerifyOutcome.Rejected(reason: "invalid verification clock")
+    if expected_host.len() == 0:
+        return QuicCertVerifyOutcome.Rejected(reason: "empty expected hostname")
+
+    match cert_chain_check(chain, trust_anchors, CertRole.Server(host: expected_host), now.seconds, _quic_verify_ed25519_link):
+        case Err(reason):
+            return QuicCertVerifyOutcome.Rejected(reason: reason)
+        case Ok(leaf):
+            if not _qcert_is_ed25519_spki(leaf):
+                return QuicCertVerifyOutcome.Rejected(reason: "certificate 0: SPKI algorithm must be Ed25519")
+            if not _qcert_is_ed25519_sig_alg(leaf):
+                return QuicCertVerifyOutcome.Rejected(reason: "certificate 0: signatureAlgorithm must be Ed25519")
+            return QuicCertVerifyOutcome.Verified(leaf_ed25519_pub: leaf.spki_key)
+
+# Deterministic DER Ed25519 X.509 Fixture Builder (tests/self-signed servers)
+
+fn _qcert_der_len(length: i64) -> [u8]:
+    if length < 128:
+        return [(length & 0xff) as u8]
+    if length < 256:
+        return [0x81u8, (length & 0xff) as u8]
+    if length < 65536:
+        return [0x82u8, ((length >> 8) & 0xff) as u8, (length & 0xff) as u8]
+    [0x83u8, ((length >> 16) & 0xff) as u8, ((length >> 8) & 0xff) as u8, (length & 0xff) as u8]
+
+fn _qcert_der_wrap(tag: i64, content: [u8]) -> [u8]:
+    var out: [u8] = [(tag & 0xff) as u8]
+    _qcert_append(out, _qcert_der_len(content.len()))
+    _qcert_append(out, content)
+    out
+
+fn _qcert_ed25519_alg_der() -> [u8]:
+    [0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8]
+
+fn _qcert_civil_from_days(days: i64) -> (i64, i64, i64):
+    val z = days + 719468
+    val era = if z >= 0: z / 146097 else: (z - 146096) / 146097
+    val doe = z - era * 146097
+    val yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    val mp = (5 * doy + 2) / 153
+    val d = doy - (153 * mp + 2) / 5 + 1
+    val m = if mp < 10: mp + 3 else: mp - 9
+    if m <= 2:
+        y = y + 1
+    (y, m, d)
+
+fn _qcert_push_2d(mut out: [u8], v: i64):
+    out.push((48 + (v / 10)) as u8)
+    out.push((48 + (v % 10)) as u8)
+
+fn _qcert_encode_gen_time(ts: i64) -> [u8]:
+    val days = ts / 86400
+    val rem = ts - days * 86400
+    val hour = rem / 3600
+    val minute = (rem - hour * 3600) / 60
+    val second = rem - hour * 3600 - minute * 60
+    val (y, m, d) = _qcert_civil_from_days(days)
+    var b: [u8] = []
+    _qcert_push_2d(b, y / 100)
+    _qcert_push_2d(b, y % 100)
+    _qcert_push_2d(b, m)
+    _qcert_push_2d(b, d)
+    _qcert_push_2d(b, hour)
+    _qcert_push_2d(b, minute)
+    _qcert_push_2d(b, second)
+    b.push(0x5au8)
+    _qcert_der_wrap(0x18, b)
+
+fn _qcert_encode_dn_cn(cn: text) -> [u8]:
+    val oid_cn: [u8] = [0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8]
+    var atv: [u8] = []
+    _qcert_append(atv, oid_cn)
+    _qcert_append(atv, _qcert_der_wrap(0x0c, text_to_bytes(cn)))
+    val rdn = _qcert_der_wrap(0x31, _qcert_der_wrap(0x30, atv))
+    _qcert_der_wrap(0x30, rdn)
+
+fn _qcert_build_single_cert(
+    serial_byte: i64,
+    issuer_dn: [u8],
+    subject_dn: [u8],
+    subject_pub: [u8],
+    is_ca: bool,
+    dns_name: text,
+    not_before: QuicUnixTime,
+    not_after: QuicUnixTime,
+    signer_seed: [u8],
+    signer_pub: [u8]
+) -> [u8]:
+    var tbs_body: [u8] = [0xa0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8, 0x02u8, 0x01u8, (serial_byte & 0x7f) as u8]
+    _qcert_append(tbs_body, _qcert_ed25519_alg_der())
+    _qcert_append(tbs_body, issuer_dn)
+    # validity
+    var val_body: [u8] = []
+    _qcert_append(val_body, _qcert_encode_gen_time(not_before.seconds))
+    _qcert_append(val_body, _qcert_encode_gen_time(not_after.seconds))
+    _qcert_append(tbs_body, _qcert_der_wrap(0x30, val_body))
+    # subject
+    _qcert_append(tbs_body, subject_dn)
+    # SPKI
+    var spki_bit: [u8] = [0x00u8]
+    _qcert_append(spki_bit, subject_pub)
+    var spki_body: [u8] = []
+    _qcert_append(spki_body, _qcert_ed25519_alg_der())
+    _qcert_append(spki_body, _qcert_der_wrap(0x03, spki_bit))
+    _qcert_append(tbs_body, _qcert_der_wrap(0x30, spki_body))
+    # Extensions
+    var exts_body: [u8] = []
+    val bc_val = if is_ca:
+        _qcert_der_wrap(0x30, [0x01u8, 0x01u8, 0xffu8])
+    else:
+        _qcert_der_wrap(0x30, [])
+    var bc_ext: [u8] = [0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x13u8, 0x01u8, 0x01u8, 0xffu8]
+    _qcert_append(bc_ext, _qcert_der_wrap(0x04, bc_val))
+    _qcert_append(exts_body, _qcert_der_wrap(0x30, bc_ext))
+    if dns_name.len() > 0:
+        val gn = _qcert_der_wrap(0x82, text_to_bytes(dns_name))
+        val san_val = _qcert_der_wrap(0x30, gn)
+        var san_ext: [u8] = [0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x11u8]
+        _qcert_append(san_ext, _qcert_der_wrap(0x04, san_val))
+        _qcert_append(exts_body, _qcert_der_wrap(0x30, san_ext))
+    _qcert_append(tbs_body, _qcert_der_wrap(0xa3, _qcert_der_wrap(0x30, exts_body)))
+
+    val tbs_der = _qcert_der_wrap(0x30, tbs_body)
+    val sig = pure_ed25519_sign(signer_seed, signer_pub, tbs_der)
+    var sig_bits: [u8] = [0x00u8]
+    _qcert_append(sig_bits, sig)
+    var cert_body: [u8] = []
+    _qcert_append(cert_body, tbs_der)
+    _qcert_append(cert_body, _qcert_ed25519_alg_der())
+    _qcert_append(cert_body, _qcert_der_wrap(0x03, sig_bits))
+    _qcert_der_wrap(0x30, cert_body)
+
+pub fn quic_build_ed25519_cert_fixture(
+    ca_seed: [u8],
+    leaf_seed: [u8],
+    dns_name: text,
+    not_before: QuicUnixTime,
+    not_after: QuicUnixTime
+) -> [[u8]]:
+    """Build [leaf_der, ca_der] Ed25519 X.509 test/self-signed fixture chain."""
+    val ca_pub = ed25519_pubkey(ca_seed)
+    val leaf_pub = ed25519_pubkey(leaf_seed)
+    val ca_dn = _qcert_encode_dn_cn("Simple QUIC Test CA")
+    val leaf_dn = _qcert_encode_dn_cn(dns_name)
+    val ca_der = _qcert_build_single_cert(
+        1, ca_dn, ca_dn, ca_pub, true, "", not_before, not_after, ca_seed, ca_pub
+    )
+    val leaf_der = _qcert_build_single_cert(
+        2, ca_dn, leaf_dn, leaf_pub, false, dns_name, not_before, not_after, ca_seed, ca_pub
+    )
+    [leaf_der, ca_der]
+
+export QuicUnixTime, QuicCertVerifyOutcome
+export quic_extract_ed25519_seed
+export quic_verify_peer_cert_chain, quic_build_ed25519_cert_fixture

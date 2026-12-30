@@ -37,8 +37,8 @@ class AtlasRegion:
     uv_h: f64
 
     static fn create(tid: TextureId, px_x: i64, px_y: i64, px_w: i64, px_h: i64, atlas_w: i64, atlas_h: i64) -> AtlasRegion:
-        val aw = atlas_w * 1.0
-        val ah = atlas_h * 1.0
+        val aw = if atlas_w > 0: atlas_w * 1.0 else: 1.0
+        val ah = if atlas_h > 0: atlas_h * 1.0 else: 1.0
         AtlasRegion(
             texture_id: tid,
             px_x: px_x,
@@ -93,9 +93,11 @@ class TextureAtlas2D:
     padding: i64
 
     static fn create(width: i64, height: i64) -> TextureAtlas2D:
+        val safe_w = if width > 0: width else: 0
+        val safe_h = if height > 0: height else: 0
         TextureAtlas2D(
-            atlas_width: width,
-            atlas_height: height,
+            atlas_width: safe_w,
+            atlas_height: safe_h,
             cursor_x: 0,
             cursor_y: 0,
             shelf_h: 0,
@@ -106,12 +108,21 @@ class TextureAtlas2D:
     fn pack(self, tid: TextureId, w: i64, h: i64) -> Result<AtlasRegion, text>:
         """Reserve a `w × h` slot for `tid`.  Returns Err if no space remains
         or if `tid` was already packed."""
+        if w <= 0 or h <= 0:
+            return Err("texture_atlas: invalid region size {w}x{h}")
+        if self.atlas_width <= 0 or self.atlas_height <= 0:
+            return Err("texture_atlas: invalid atlas dimensions")
+        if self.padding < 0 or w > self.atlas_width or h > self.atlas_height:
+            return Err("texture_atlas: atlas full (no room for {w}x{h})")
+        val max_i64: i64 = 9223372036854775807
+        if w > max_i64 - self.padding or h > max_i64 - self.padding:
+            return Err("texture_atlas: region size overflow")
         # Reject duplicates
         var i = 0
         while i < self.regions.len():
             val r = self.regions[i]
             if r.texture_id.raw == tid.raw:
-                return Err("texture_atlas: duplicate texture_id " + text(tid.raw))
+                return Err("texture_atlas: duplicate texture_id {tid.raw}")
             i = i + 1
 
         val pw = w + self.padding
@@ -121,14 +132,16 @@ class TextureAtlas2D:
         var x = self.cursor_x
         var y = self.cursor_y
         var sh = self.shelf_h
-        if x + pw > self.atlas_width:
+        if x > self.atlas_width or pw > self.atlas_width - x:
+            if y > self.atlas_height or sh > self.atlas_height - y or self.padding > self.atlas_height - y - sh:
+                return Err("texture_atlas: atlas full (no room for {w}x{h})")
             y = y + sh + self.padding
             x = 0
             sh = 0
 
         # Vertical overflow check
-        if y + ph > self.atlas_height:
-            return Err("texture_atlas: atlas full (no room for " + text(w) + "x" + text(h) + ")")
+        if y > self.atlas_height or ph > self.atlas_height - y:
+            return Err("texture_atlas: atlas full (no room for {w}x{h})")
 
         val region = AtlasRegion.create(tid, x, y, w, h, self.atlas_width, self.atlas_height)
 

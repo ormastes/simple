@@ -1,0 +1,82 @@
+# Native check of received datagrams, through the sync UdpSocket and through
+# IoDriver. Compile and run it; exit 0 = all passed. The interpreter never showed
+# the fault: native code read the header of the runtime's (bytes, sender) tuple
+# instead of its slots, see
+# doc/08_tracking/bug/native_extern_runtime_tuple_result_reads_header_words_2026-12-15.md
+# @req: REQ-NET-SERVICE-BASE-001
+
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+
+var failed = 0
+
+fn item(ok: bool, name: text, detail: text):
+    if ok:
+        print "ok   {name} ({detail})"
+    else:
+        failed = failed + 1
+        print "FAIL {name} ({detail})"
+
+# What one receive said: the bytes and the sender, or the error.
+fn heard(socket: UdpSocket, size: i64) -> text:
+    match socket.recv_from(size):
+        case Ok(pair): "{pair.0.len()} bytes {pair.0} from {pair.1}"
+        case Err(error): "error: {error.message}"
+
+fn main() -> i64:
+    var a = UdpSocket.bind("127.0.0.1:0").unwrap()
+    var b = UdpSocket.bind("127.0.0.1:0").unwrap()
+    a.set_read_timeout(Some(1000))
+    val a_addr = a.local_addr().unwrap()
+    val b_addr = b.local_addr().unwrap()
+
+    val sent = b.send_to([0u8, 7u8, 200u8, 255u8], a_addr)
+    item(sent.is_ok() and sent.unwrap() == 4, "sends 4 bytes", "")
+    var said = heard(a, 100)
+    item(said == "4 bytes [0, 7, 200, 255] from {b_addr}", "bytes and sender", said)
+    b.send_to([], a_addr)
+    said = heard(a, 100)
+    item(said == "0 bytes [] from {b_addr}", "an empty packet is a packet", said)
+    b.send_to([1u8, 2u8, 3u8, 4u8, 5u8], a_addr)
+    said = heard(a, 3)
+    item(said == "3 bytes [1, 2, 3] from {b_addr}", "a packet larger than the buffer is cut", said)
+    # .bytes() is a list of numbers in the native runtime, not packed bytes.
+    b.send_to("abc".bytes(), a_addr)
+    said = heard(a, 100)
+    item(said == "3 bytes [97, 98, 99] from {b_addr}", "the rest of a cut packet is gone, text goes out as its bytes", said)
+    a.set_read_timeout(Some(50))
+    said = heard(a, 100)
+    item(said == "error: recv_from failed", "no packet is an error, not an empty packet", said)
+
+    var driver = IoDriver.new()
+    for packet in [[9u8, 0u8, 128u8], [], [1u8, 2u8, 3u8, 4u8, 5u8]]:
+        val op = driver.submit_udp_recv(a.fd, 4)
+        b.send_to(packet, a_addr)
+        var result = -1
+        var data: [u8] = []
+        var sender = ""
+        var tries = 0
+        while result < 0 and tries < 20:
+            tries = tries + 1
+            val count = driver.poll(8, 100).len()
+            for i in 0..count:
+                if driver.poll_id(i) == op:
+                    result = driver.poll_result(i)
+                    data = driver.poll_recv_bytes(i)
+                    sender = driver.poll_data(i)
+        val want = if packet.len() > 4: 4 else: packet.len()
+        var same = data.len() == want and result == want
+        for i in 0..want:
+            if same and data[i] != packet[i]: same = false
+        item(same and sender == b_addr, "the driver hands over a packet of {packet.len()} bytes", "{result} {data} from {sender}")
+
+    a.close()
+    said = heard(a, 100)
+    item(said == "error: socket is closed", "a closed socket receives nothing", said)
+    item(a.send_to([1u8], b_addr).is_err(), "a closed socket sends nothing", "")
+    # The descriptor itself is gone: the runtime's own failure, not our flag.
+    said = heard(UdpSocket(fd: a.fd, open: true), 100)
+    item(said == "error: recv_from failed", "a dead descriptor is an error", said)
+    b.close()
+    if failed == 0: print "PASS" else: print "FAIL {failed}"
+    failed

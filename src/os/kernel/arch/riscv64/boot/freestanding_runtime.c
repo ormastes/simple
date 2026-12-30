@@ -72,6 +72,7 @@ void rt_riscv64_prefetch_i(spl_u64 addr) { __asm__ volatile(".option push\n.opti
  * integer operands here; without this bound those faulted mid-selftest. */
 #define RT_RAM_WINDOW_BASE 0x80000000ULL
 #define RT_RAM_WINDOW_END 0x88000000ULL
+#define RT_ARRAY_FLAG_BYTES 0x08U
 
 typedef struct RtHeapHeader {
     spl_u8 object_type;
@@ -372,6 +373,45 @@ spl_i64 rt_len(spl_i64 value) {
     return 0;
 }
 
+static int rt_array_is_packed_bytes(const RtArray *array) {
+    return array && (array->header.gc_flags & RT_ARRAY_FLAG_BYTES) != 0;
+}
+
+static spl_u8 *rt_array_byte_data(RtArray *array) {
+    return (spl_u8 *)(void *)array->data;
+}
+
+static const spl_u8 *rt_array_byte_data_const(const RtArray *array) {
+    return (const spl_u8 *)(const void *)array->data;
+}
+
+static spl_i64 rt_byte_array_alloc_len(spl_u64 len, spl_u64 cap) {
+    RtArray *array = (RtArray *)rt_alloc((spl_i64)sizeof(RtArray));
+    spl_u8 *bytes;
+    if (!array) {
+        return rt_nil();
+    }
+    if (cap < len) {
+        cap = len;
+    }
+    if (cap == 0ULL) {
+        cap = 1ULL;
+    }
+    bytes = (spl_u8 *)rt_alloc((spl_i64)cap);
+    if (!bytes) {
+        return rt_nil();
+    }
+    rt_heap_header_init(&array->header, RT_HEAP_ARRAY, sizeof(RtArray));
+    array->header.gc_flags = RT_ARRAY_FLAG_BYTES;
+    array->len = len;
+    array->capacity = cap;
+    array->data = (spl_i64 *)(void *)bytes;
+    for (spl_u64 i = 0; i < cap; i = i + 1) {
+        bytes[i] = 0;
+    }
+    return rt_heap(array);
+}
+
 spl_i64 rt_array_new(spl_i64 capacity_value) {
     spl_u64 capacity = capacity_value <= 4 ? 4 : (spl_u64)capacity_value;
     RtArray *array = (RtArray *)rt_alloc((spl_i64)sizeof(RtArray));
@@ -404,6 +444,9 @@ spl_i64 rt_array_get(spl_i64 collection, spl_i64 index_value) {
     if (index < 0) {
         return rt_nil();
     }
+    if (rt_array_is_packed_bytes(array)) {
+        return rt_int((spl_i64)rt_array_byte_data_const(array)[index]);
+    }
     return array->data[index];
 }
 
@@ -417,8 +460,70 @@ spl_i64 rt_array_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
     if (index < 0) {
         return 0;
     }
+    if (rt_array_is_packed_bytes(array)) {
+        rt_array_byte_data(array)[index] = (spl_u8)(rt_index_arg(value) & 0xffLL);
+        return 1;
+    }
     array->data[index] = value;
     return 1;
+}
+
+spl_i64 rt_bytes_u8_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
+    RtArray *array = rt_as_array(collection);
+    spl_i64 index;
+    if (!array) {
+        return 0;
+    }
+    index = rt_seq_resolve_index(index_value, array->len);
+    if (index < 0) {
+        return 0;
+    }
+    if (rt_array_is_packed_bytes(array)) {
+        rt_array_byte_data(array)[index] = (spl_u8)(value & 0xffLL);
+    } else {
+        array->data[index] = rt_int(value & 0xffLL);
+    }
+    return 1;
+}
+
+spl_i64 rt_array_is_byte_packed(spl_i64 collection) {
+    return rt_array_is_packed_bytes(rt_as_array(collection)) ? 1 : 0;
+}
+
+spl_i64 rt_array_copy(spl_i64 array_value) {
+    RtArray *src = rt_as_array(array_value);
+    if (!src) {
+        return array_value;
+    }
+    if (rt_array_is_packed_bytes(src)) {
+        spl_i64 out_val = rt_byte_array_alloc_len(src->len, src->len);
+        RtArray *out = rt_as_array(out_val);
+        if (!out) {
+            return rt_nil();
+        }
+        for (spl_u64 i = 0; i < src->len; i = i + 1) {
+            rt_array_byte_data(out)[i] = rt_array_byte_data_const(src)[i];
+        }
+        return out_val;
+    }
+    spl_i64 out_val = rt_array_new((spl_i64)src->len);
+    RtArray *out = rt_as_array(out_val);
+    if (!out) {
+        return rt_nil();
+    }
+    for (spl_u64 i = 0; i < src->len; i = i + 1) {
+        out->data[i] = src->data[i];
+    }
+    out->len = src->len;
+    return out_val;
+}
+
+spl_i64 rt_array_clone(spl_i64 array_value) {
+    RtArray *src = rt_as_array(array_value);
+    if (!src) {
+        return rt_nil();
+    }
+    return rt_array_copy(array_value);
 }
 
 spl_i64 rt_array_get_text(spl_i64 collection, spl_i64 index_value) {
@@ -435,6 +540,27 @@ spl_i64 rt_array_push(spl_i64 array_value, spl_i64 value) {
     spl_u64 new_capacity;
     if (!array) {
         return 0;
+    }
+    if (rt_array_is_packed_bytes(array)) {
+        if (array->len >= array->capacity) {
+            spl_u8 *new_bytes;
+            new_capacity = array->capacity < 4 ? 4 : array->capacity * 2;
+            new_bytes = (spl_u8 *)rt_alloc((spl_i64)new_capacity);
+            if (!new_bytes) {
+                return 0;
+            }
+            for (spl_u64 i = 0; i < array->len; i = i + 1) {
+                new_bytes[i] = rt_array_byte_data_const(array)[i];
+            }
+            for (spl_u64 i = array->len; i < new_capacity; i = i + 1) {
+                new_bytes[i] = 0;
+            }
+            array->data = (spl_i64 *)(void *)new_bytes;
+            array->capacity = new_capacity;
+        }
+        rt_array_byte_data(array)[array->len] = (spl_u8)(rt_index_arg(value) & 0xffLL);
+        array->len = array->len + 1;
+        return 1;
     }
     if (array->len >= array->capacity) {
         new_capacity = array->capacity < 4 ? 4 : array->capacity * 2;
@@ -459,15 +585,29 @@ spl_i64 rt_array_concat(spl_i64 left_value, spl_i64 right_value) {
     RtArray *right = rt_as_array(right_value);
     spl_u64 left_len = left ? left->len : 0ULL;
     spl_u64 right_len = right ? right->len : 0ULL;
+    if (rt_array_is_packed_bytes(left) && rt_array_is_packed_bytes(right)) {
+        spl_i64 out_val = rt_byte_array_alloc_len(left_len + right_len, left_len + right_len);
+        RtArray *out_arr = rt_as_array(out_val);
+        if (!out_arr) {
+            return rt_nil();
+        }
+        for (spl_u64 i = 0; i < left_len; i = i + 1) {
+            rt_array_byte_data(out_arr)[i] = rt_array_byte_data_const(left)[i];
+        }
+        for (spl_u64 i = 0; i < right_len; i = i + 1) {
+            rt_array_byte_data(out_arr)[left_len + i] = rt_array_byte_data_const(right)[i];
+        }
+        return out_val;
+    }
     spl_i64 out = rt_array_new((spl_i64)(left_len + right_len));
     if (!rt_as_array(out)) {
         return rt_nil();
     }
     for (spl_u64 i = 0; i < left_len; i = i + 1) {
-        rt_array_push(out, left->data[i]);
+        rt_array_push(out, rt_array_get(left_value, (spl_i64)i));
     }
     for (spl_u64 i = 0; i < right_len; i = i + 1) {
-        rt_array_push(out, right->data[i]);
+        rt_array_push(out, rt_array_get(right_value, (spl_i64)i));
     }
     return out;
 }
@@ -478,11 +618,7 @@ spl_i64 rt_index_get(spl_i64 collection, spl_i64 index_value) {
     RtString *string;
     spl_i64 index = rt_index_arg(index_value);
     if (array) {
-        index = rt_seq_resolve_index(index, array->len);
-        if (index < 0) {
-            return rt_nil();
-        }
-        return array->data[index];
+        return rt_array_get(collection, index);
     }
     tuple = rt_as_tuple(collection);
     if (tuple) {
@@ -509,12 +645,7 @@ spl_i64 rt_index_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
     if (!array) {
         return 0;
     }
-    index = rt_seq_resolve_index(index, array->len);
-    if (index < 0) {
-        return 0;
-    }
-    array->data[index] = value;
-    return 1;
+    return rt_array_set(collection, index, value);
 }
 
 spl_i64 rt_typed_words_u64_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
@@ -959,7 +1090,9 @@ spl_i64 rt_string_from_byte_array(spl_i64 array_value) {
     out->len = array->len;
     out->hash = 0;
     for (spl_u64 i = 0; i < array->len; i = i + 1) {
-        out->data[i] = (char)(rt_index_arg(array->data[i]) & 0xff);
+        out->data[i] = rt_array_is_packed_bytes(array)
+            ? (char)rt_array_byte_data_const(array)[i]
+            : (char)(rt_index_arg(array->data[i]) & 0xff);
     }
     out->data[array->len] = 0;
     return rt_heap(out);
@@ -985,6 +1118,17 @@ spl_i64 rt_bytes_slice(spl_i64 array_value, spl_i64 start_value, spl_i64 len_val
     if ((spl_u64)(start + len) > array->len) {
         len = (spl_i64)array->len - start;
     }
+    if (rt_array_is_packed_bytes(array)) {
+        out = rt_byte_array_alloc_len((spl_u64)len, (spl_u64)len);
+        RtArray *out_arr = rt_as_array(out);
+        if (!out_arr) {
+            return rt_nil();
+        }
+        for (spl_i64 i = 0; i < len; i = i + 1) {
+            rt_array_byte_data(out_arr)[i] = rt_array_byte_data_const(array)[start + i];
+        }
+        return out;
+    }
     out = rt_array_new(len);
     for (spl_i64 i = 0; i < len; i = i + 1) {
         rt_array_push(out, array->data[start + i]);
@@ -1004,6 +1148,9 @@ spl_i64 rt_bytes_u8_at(spl_i64 array_value, spl_i64 index_value) {
     if (index < 0 || (spl_u64)index >= array->len) {
         return 0;
     }
+    if (rt_array_is_packed_bytes(array)) {
+        return (spl_i64)rt_array_byte_data_const(array)[index];
+    }
     return rt_index_arg(array->data[index]) & 0xffLL;
 }
 
@@ -1014,12 +1161,15 @@ spl_i64 rt_bytes_concat(spl_i64 left_value, spl_i64 right_value) {
     if (!left || !right) {
         return rt_array_new(0);
     }
+    if (rt_array_is_packed_bytes(left) && rt_array_is_packed_bytes(right)) {
+        return rt_array_concat(left_value, right_value);
+    }
     out = rt_array_new((spl_i64)(left->len + right->len));
     for (spl_u64 i = 0; i < left->len; i = i + 1) {
-        rt_array_push(out, left->data[i]);
+        rt_array_push(out, rt_array_get(left_value, (spl_i64)i));
     }
     for (spl_u64 i = 0; i < right->len; i = i + 1) {
-        rt_array_push(out, right->data[i]);
+        rt_array_push(out, rt_array_get(right_value, (spl_i64)i));
     }
     return out;
 }
@@ -1037,6 +1187,42 @@ spl_i64 rt_any_add(spl_i64 lhs, spl_i64 rhs) {
         return rt_string_concat(lhs, rhs);
     }
     return lhs + rhs;
+}
+
+static void uart_write_bytes(const char *data, spl_u64 len);
+spl_i64 rt_value_int(spl_i64 value);
+spl_i64 rt_value_as_int(spl_i64 value);
+
+/* Compiler-admitted RuntimeValue addition. Mirrors runtime_native.c's
+ * rt_tagged_add within this minimal runtime's tag set (INT, HEAP STRING/ARRAY/
+ * TUPLE/ENUM, SPECIAL — no float tag or wide-int heap object). */
+spl_i64 rt_tagged_add(spl_i64 lhs, spl_i64 rhs) {
+    if (rt_as_string(lhs) || rt_as_string(rhs)) {
+        return rt_string_concat(lhs, rhs);
+    }
+    if ((((spl_u64)lhs) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT &&
+        (((spl_u64)rhs) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) {
+        spl_i64 l = lhs >> 3;
+        spl_i64 r = rhs >> 3;
+        spl_u64 bits = (spl_u64)l + (spl_u64)r;
+        spl_i64 sum = (spl_i64)bits;
+        spl_i64 boxed = rt_value_int(sum);
+        if (rt_value_as_int(boxed) == sum) {
+            return boxed;
+        }
+        static const char msg[] = "\r\n[PANIC] rt_tagged_add: integer overflow outside 61-bit tagged range\r\n";
+        uart_write_bytes(msg, (spl_u64)(sizeof(msg) - 1U));
+        for (;;) {
+            __asm__ volatile("wfi");
+        }
+        return rt_nil();
+    }
+    static const char msg[] = "\r\n[PANIC] rt_tagged_add: operands require signed integer or text\r\n";
+    uart_write_bytes(msg, (spl_u64)(sizeof(msg) - 1U));
+    for (;;) {
+        __asm__ volatile("wfi");
+    }
+    return rt_nil();
 }
 
 spl_u8 rt_mmio_read_u8(spl_i64 addr) {
@@ -1207,20 +1393,15 @@ spl_i64 rt_string_data(spl_i64 value) {
 }
 
 spl_i64 rt_byte_array_new(spl_i64 capacity_value) {
-    return rt_array_new(capacity_value);
+    spl_u64 cap = capacity_value <= 0 ? 4ULL : (spl_u64)capacity_value;
+    return rt_byte_array_alloc_len(0ULL, cap);
 }
 
 spl_i64 rt_byte_array_new_len(spl_i64 len_value) {
-    spl_i64 array = rt_array_new(len_value);
-    RtArray *arr = rt_as_array(array);
-    spl_i64 len = len_value;
-    if (!arr || len <= 0) {
-        return array;
+    if (len_value < 0) {
+        return rt_nil();
     }
-    for (spl_i64 i = 0; i < len; i = i + 1) {
-        rt_array_push(array, rt_int(0));
-    }
-    return array;
+    return rt_byte_array_alloc_len((spl_u64)len_value, (spl_u64)len_value);
 }
 
 spl_i64 rt_text_to_bytes(spl_i64 text_value) {
@@ -1312,10 +1493,24 @@ static void uart_line(const char *text) {
     uart_put_byte(10);
 }
 
+/* How often the time counter counts in a millisecond: 10 MHz on QEMU virt. A
+ * board with another rate defines it before it includes this file. */
+#ifndef RT_RISCV_TICKS_PER_MS
+#define RT_RISCV_TICKS_PER_MS 10000ULL
+#endif
+
 spl_i64 rt_time_now_unix_micros(void) {
     spl_u64 cycles;
+#if __riscv_xlen == 32
+    spl_u32 high, low, again;                    /* read again if the low half ran over between */
+    do {
+        __asm__ volatile("rdtimeh %0; rdtime %1; rdtimeh %2" : "=&r"(high), "=&r"(low), "=&r"(again));
+    } while (high != again);
+    cycles = (spl_u64)high << 32 | low;
+#else
     __asm__ volatile("rdtime %0" : "=r"(cycles));
-    return (spl_i64)(cycles / 10ULL);
+#endif
+    return (spl_i64)(cycles / (RT_RISCV_TICKS_PER_MS / 1000ULL));
 }
 
 void rt_thread_sleep(spl_i64 millis) {
@@ -2716,7 +2911,7 @@ spl_i64 rt_boot_tcp_send_plain_payload(spl_i64 fd, spl_i64 data_value) {
     packet[3] = (spl_u8)(packet_length & 0xffULL);
     packet[4] = (spl_u8)padding_len;
     for (spl_u64 i = 0ULL; i < payload_len; i = i + 1ULL) {
-        packet[5ULL + i] = (spl_u8)(rt_index_arg(array->data[i]) & 0xffLL);
+        packet[5ULL + i] = (spl_u8)rt_bytes_u8_at(data_value, (spl_i64)i);
     }
     rt_send_tcp_packet(0x18U, packet, (spl_u16)total_len);
     return (spl_i64)total_len;
@@ -2757,7 +2952,7 @@ spl_i64 rt_boot_tcp_take_version_text(spl_i64 fd) {
 spl_i64 rt_boot_tcp_take_version_bytes(spl_i64 fd) {
     spl_u64 line_end = 0ULL;
     if (fd != 200 || !g_boot_tcp_client_open) {
-        return rt_byte_array_new_len(rt_int(0));
+        return rt_byte_array_new_len(0);
     }
     for (spl_u64 polls = 0ULL; polls < 50000ULL; polls = polls + 1ULL) {
         while (line_end < g_boot_tcp_rx_len) {
@@ -2767,13 +2962,13 @@ spl_i64 rt_boot_tcp_take_version_bytes(spl_i64 fd) {
                 if (text_len > 0ULL && g_boot_tcp_rx_buf[text_len - 1ULL] == '\r') {
                     text_len = text_len - 1ULL;
                 }
-                spl_i64 out = rt_byte_array_new_len(rt_int((spl_i64)text_len));
-                spl_i64 *data = (spl_i64 *)(spl_u64)rt_array_data_ptr(out);
+                spl_i64 out = rt_byte_array_new_len((spl_i64)text_len);
+                spl_u8 *data = (spl_u8 *)(spl_u64)rt_array_data_ptr(out);
                 if (!data) {
-                    return rt_byte_array_new_len(rt_int(0));
+                    return rt_byte_array_new_len(0);
                 }
                 for (spl_u64 i = 0ULL; i < text_len; i = i + 1ULL) {
-                    data[i] = rt_int((spl_i64)g_boot_tcp_rx_buf[i]);
+                    data[i] = (spl_u8)g_boot_tcp_rx_buf[i];
                 }
                 spl_u64 unread = g_boot_tcp_rx_len - consume;
                 for (spl_u64 i = 0ULL; i < unread; i = i + 1ULL) {
@@ -2787,7 +2982,7 @@ spl_i64 rt_boot_tcp_take_version_bytes(spl_i64 fd) {
         }
         rt_poll_rx_once();
     }
-    return rt_byte_array_new_len(rt_int(0));
+    return rt_byte_array_new_len(0);
 }
 
 spl_i64 rt_boot_tcp_close(spl_i64 fd) {
@@ -2816,7 +3011,7 @@ spl_i64 rt_boot_tcp_write_bytes(spl_i64 fd, spl_i64 data_value) {
     while (offset < array->len) {
         copied = 0ULL;
         while (offset < array->len && copied < sizeof(payload)) {
-            payload[copied] = (spl_u8)(rt_index_arg(array->data[offset]) & 0xffLL);
+            payload[copied] = (spl_u8)rt_bytes_u8_at(data_value, (spl_i64)offset);
             copied = copied + 1ULL;
             offset = offset + 1ULL;
         }
@@ -3550,10 +3745,29 @@ spl_i64 rt_string_to_upper(spl_i64 value) {
 
 spl_i64 rt_string_char_at(spl_i64 string, spl_i64 index) {
     RtString *s = rt_as_string(string);
-    if (!s || index < 0 || (spl_u64)index >= s->len) {
+    if (!s) {
         return rt_nil();
     }
-    return rt_string_new((spl_i64)(spl_u64)(const spl_u8 *)(s->data + index), 1);
+    if (index < 0 || (spl_u64)index >= s->len) {
+        return rt_string_new(0, 0);
+    }
+    /* RtString has no dedicated ASCII memo field in its header, so step in one
+     * pass and stop as soon as cp == index (ASCII bytes advance by 1). */
+    spl_u64 cp = 0;
+    for (spl_u64 i = 0; i < s->len;) {
+        spl_u8 lead = (spl_u8)s->data[i];
+        spl_u64 remaining = s->len - i;
+        spl_u64 width = 1;
+        if (lead >= 0xC2 && lead <= 0xDF && remaining >= 2) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && remaining >= 3) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && remaining >= 4) width = 4;
+        if (cp == (spl_u64)index) {
+            return rt_string_new((spl_i64)(spl_u64)(const spl_u8 *)(s->data + i), (spl_i64)width);
+        }
+        i += width;
+        cp += 1;
+    }
+    return rt_string_new(0, 0);
 }
 
 spl_i64 rt_char_from_code(spl_i64 code) {

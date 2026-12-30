@@ -1,0 +1,88 @@
+# The Windows app sandbox compares directories and output files in one form.
+#
+# Pure text functions only, so every example runs on any host. The launch itself is covered
+# by app_container_v1_spec.spl, which needs Windows.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.windows_process_text.{windows_process_path_form_v1}
+use std.nogc_sync_mut.sosix.windows.app_container_v1.{_grants_reason, _streams_distinct}
+use std.nogc_sync_mut.sosix.windows.app_container_confinement_probe_v1.{WindowsAppContainerConfinementRequestV1, _placement_reason}
+
+val INVALID = "app-sandbox-request-invalid"
+val LONG = "\\\\?\\"
+
+fn form(path: text) -> text:
+    windows_process_path_form_v1(path)
+
+fn placement(inside: text, outside: text, view: text) -> text:
+    _placement_reason(WindowsAppContainerConfinementRequestV1(scope: "form", program: "C:/stage/probe.exe",
+        program_args_prefix: [], stage_dir: "C:/stage", view_dir: view, out_dir: "C:/out",
+        inside_path: inside, outside_path: outside))
+
+describe "windows path comparison form":
+    it "gives one form for every spelling of a directory":
+        for spelling in ["C:\\data", "C:/data/", "c:\\data", "C:\\DATA\\", "C:/data//", "C:\\\\data", LONG + "C:\\data", LONG + "c:\\Data\\"]:
+            expect(form(spelling)).to_equal("c:/data")
+
+    it "folds case outside ASCII":
+        expect(form("C:\\DONNÉES")).to_equal("c:/données")
+
+    it "keeps different directories apart":
+        expect(form("C:\\data2")).to_equal("c:/data2")
+        expect(form("D:\\data")).to_equal("d:/data")
+        expect(form("C:\\data\\sub")).to_equal("c:/data/sub")
+        expect(form("C:\\da.ta\\.cfg")).to_equal("c:/da.ta/.cfg")
+
+    it "removes one prefix only and has no form for a path that is not a drive path":
+        for path in [LONG + LONG + "C:\\data", LONG + "C:/data", LONG + "UNC\\server\\share", "\\\\server\\share", "\\\\.\\C:\\data", "relative/dir", ""]:
+            expect(form(path)).to_equal("")
+
+    it "has no form for a drive root":
+        for root in ["C:\\", "C:/", "C:\\\\", "C:", LONG + "C:\\", LONG + "C:\\\\"]:
+            expect(form(root)).to_equal("")
+
+    it "has no form for a component that ends in a dot or a space":
+        for path in ["C:\\data.", "C:\\data ", "C:\\data. .", "C:\\data.\\sub", "C:\\data \\sub", "C:\\data.\\", "C:\\a\\..\\data", "C:\\.\\data", LONG + "C:\\data."]:
+            expect(form(path)).to_equal("")
+
+    it "has no form for a stream name":
+        for path in ["C:\\out.txt:err", "C:\\out.txt::$DATA", "C:\\data::$INDEX_ALLOCATION", "C:\\data:s\\sub"]:
+            expect(form(path)).to_equal("")
+
+describe "windows app sandbox grants":
+    it "refuses one directory listed twice in different spellings":
+        for spelling in ["C:/data/", "c:\\data", LONG + "C:\\data", "C:\\data.", "C:\\data::$INDEX_ALLOCATION"]:
+            expect(_grants_reason([spelling], ["C:\\data"], "C:\\data")).to_equal(INVALID)
+            expect(_grants_reason(["C:\\data"], [spelling], "C:\\data")).to_equal(INVALID)
+
+    it "refuses a readonly directory inside a writable one":
+        expect(_grants_reason(["C:\\data\\ro"], ["C:/data/"], "C:\\data")).to_equal(INVALID)
+        expect(_grants_reason([LONG + "C:\\Data\\ro"], ["C:\\data"], "C:\\data")).to_equal(INVALID)
+
+    it "admits siblings that share a name prefix, and a writable directory inside a readonly one":
+        expect(_grants_reason(["C:\\data2"], ["C:\\data"], "C:\\data")).to_equal("")
+        expect(_grants_reason(["C:\\data"], ["C:\\data2"], "C:\\data2")).to_equal("")
+        expect(_grants_reason(["C:\\data"], ["C:\\data\\rw"], "C:\\data\\rw")).to_equal("")
+
+    it "finds the working directory in any spelling and refuses one that is not listed":
+        expect(_grants_reason(["C:/stage"], ["C:/data"], LONG + "c:\\DATA\\")).to_equal("")
+        expect(_grants_reason(["C:/stage"], ["C:/data"], "C:\\data2")).to_equal("app-sandbox-directory-not-granted")
+        expect(_grants_reason(["C:/stage"], ["C:/data"], "C:\\data.")).to_equal("app-sandbox-directory-not-granted")
+
+    it "refuses one output file named twice":
+        for spelling in ["c:/OUT/a.log", "C:\\out\\\\a.log", LONG + "C:\\out\\a.log", "C:\\out\\a.log.", "C:\\out\\a.log::$DATA"]:
+            expect(_streams_distinct("C:\\out\\a.log", spelling)).to_equal(false)
+            expect(_streams_distinct(spelling, "C:\\out\\a.log")).to_equal(false)
+        expect(_streams_distinct("C:\\out\\a.log", "C:\\out\\a.err")).to_equal(true)
+
+describe "windows confinement probe placement":
+    it "sees a target inside a granted directory in any spelling":
+        for view in ["C:\\view", "C:/view/", LONG + "C:\\View"]:
+            expect(placement("C:/view/in.txt", "C:/other/x.txt", view)).to_equal("")
+            expect(placement("C:/view/in.txt", LONG + "c:\\VIEW\\x.txt", view)).to_equal("outside-path-is-granted")
+            expect(placement("C:/view2/in.txt", "C:/other/x.txt", view)).to_equal("inside-path-not-in-view")
+        expect(placement("C:/view/in.txt", LONG + "C:\\stage\\x.txt", "C:/view")).to_equal("outside-path-is-granted")
+        expect(placement("C:/view/in.txt", "C:/view2/x.txt", "C:/view")).to_equal("")
+
+    it "refuses a path that has no comparison form":
+        expect(placement("C:/view/in.txt", "C:\\view.\\x.txt", "C:/view")).to_equal("path-form-invalid")
+        expect(placement("C:/view/in.txt", "C:\\other\\x.txt", "C:/view.")).to_equal("path-form-invalid")

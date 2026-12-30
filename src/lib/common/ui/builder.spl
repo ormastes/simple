@@ -763,6 +763,245 @@ impl WidgetNode:
     fn show_when_orientation(orientation: Orientation) -> WidgetNode:
         return with_show_when_orientation(self, orientation)
 
+# =========================================================================
+# Keyed Tabs, Adaptive Pair, App Header & Portability Lint (Cross-Platform UI)
+# =========================================================================
+
+@allow(primitive_api)  # reason: tab descriptor carries boolean closable/dirty flags
+pub struct TabItem:
+    key: text
+    label: text
+    closable: bool
+    dirty: bool
+
+pub fn keyed_tabs(id: text, items: [TabItem], active_key: text) -> WidgetNode:
+    """Create a tab bar whose tab identity is bound to immutable document keys,
+    preserving selection across insertion, reorder, and close."""
+    var node = WidgetNode.new(id, WidgetKind.Tabs.to_wire())
+    node = node.set_layout("hbox")
+    node = node.set_prop("tab_mode", "keyed")
+    var resolved_active = ""
+    var key_list: [text] = []
+    for item in items:
+        key_list.push(item.key)
+        if item.key == active_key:
+            resolved_active = item.key
+    if resolved_active == "" and items.len() > 0:
+        resolved_active = items[0].key
+    node = node.set_prop("active_tab_key", resolved_active)
+    node = node.set_prop("tab_keys", key_list.join(","))
+    for item in items:
+        var tab_node = WidgetNode.new("{id}_key_{item.key}", WidgetKind.Text.to_wire())
+        val display = if item.dirty: "{item.label} *" else: item.label
+        tab_node = tab_node.set_prop("label", display)
+        tab_node = tab_node.set_prop("tab_key", item.key)
+        tab_node = tab_node.set_prop("closable", if item.closable: "true" else: "false")
+        tab_node = tab_node.set_prop("dirty", if item.dirty: "true" else: "false")
+        tab_node = tab_node.set_prop("selected", if item.key == resolved_active: "true" else: "false")
+        tab_node = tab_node.set_prop("role", "tab")
+        node = node.add_child(tab_node)
+    return node
+
+# reason: index pair for reordering a list of TabItem values
+@allow(primitive_api)
+pub fn keyed_tabs_reorder(items: [TabItem], from_idx: i32, to_idx: i32) -> [TabItem]:
+    """Move tab at from_idx to to_idx while preserving every immutable TabItem.key."""
+    val count = items.len() as i32
+    if count <= 1 or from_idx < 0 or from_idx >= count or to_idx < 0 or to_idx >= count or from_idx == to_idx:
+        return items
+    val moved = items[from_idx]
+    var without: [TabItem] = []
+    var i: i32 = 0
+    while i < count:
+        if i != from_idx:
+            without.push(items[i])
+        i = i + 1
+    var out: [TabItem] = []
+    var j: i32 = 0
+    var inserted = false
+    while j < without.len() as i32:
+        if j == to_idx:
+            out.push(moved)
+            inserted = true
+        out.push(without[j])
+        j = j + 1
+    if not inserted:
+        out.push(moved)
+    out
+
+pub fn keyed_tabs_close(items: [TabItem], active_key: text, close_key: text) -> ([TabItem], text):
+    """Remove tab matching close_key and preserve active_key (or pick adjacent tab if closed)."""
+    var out: [TabItem] = []
+    var closed_idx: i32 = -1
+    var i: i32 = 0
+    while i < items.len() as i32:
+        if items[i].key == close_key:
+            closed_idx = i
+        else:
+            out.push(items[i])
+        i = i + 1
+    if out.len() == 0:
+        return (out, "")
+    if active_key != close_key:
+        for item in out:
+            if item.key == active_key:
+                return (out, active_key)
+    val next_idx = if closed_idx >= out.len() as i32: (out.len() as i32) - 1 elif closed_idx < 0: 0 else: closed_idx
+    (out, out[next_idx].key)
+
+@allow(primitive_api)  # reason: boolean open_detail mirrors list_detail_scaffold API
+pub fn adaptive_pair(id: text, list: WidgetNode, detail: WidgetNode, open_detail: bool, profile: LayoutProfile? = None) -> WidgetNode:
+    """Declarative list+detail pair: two panes when Expanded (>= 840w, >= 480h, >= 720 content),
+    single route otherwise with back_nav on detail."""
+    val two_pane = if val Some(p) = profile:
+        p.horizontal == SizeClass.Expanded and p.height >= 480 and p.width >= 720
+    else:
+        true
+    if two_pane:
+        var list_pane = with_flex(list, 1)
+        list_pane = list_pane.set_prop("min_width", "264")
+        list_pane = list_pane.set_prop("pane_role", "list")
+        var detail_pane = with_flex(detail, 2)
+        detail_pane = detail_pane.set_prop("min_width", "440")
+        detail_pane = detail_pane.set_prop("pane_role", "detail")
+        var pair = row(id, [list_pane, detail_pane])
+        pair = pair.set_prop("gap", "16")
+        pair = pair.set_prop("list_detail", "two_pane")
+        pair = pair.set_prop("pair_list_id", list.id)
+        pair = pair.set_prop("pair_detail_id", detail.id)
+        pair = pair.set_prop("detail_open", if open_detail: "true" else: "false")
+        return pair
+    if open_detail:
+        var detail_pane = detail.set_prop("back_nav", "true")
+        detail_pane = detail_pane.set_prop("pane_role", "detail")
+        var single = column(id, [detail_pane])
+        single = single.set_prop("list_detail", "single_detail")
+        single = single.set_prop("pair_list_id", list.id)
+        single = single.set_prop("pair_detail_id", detail.id)
+        single = single.set_prop("detail_open", "true")
+        return single
+    var list_pane = list.set_prop("pane_role", "list")
+    var single = column(id, [list_pane])
+    single = single.set_prop("list_detail", "single_list")
+    single = single.set_prop("pair_list_id", list.id)
+    single = single.set_prop("pair_detail_id", detail.id)
+    single = single.set_prop("detail_open", "false")
+    return single
+
+pub fn with_app_header(workspace: WidgetNode, docs: WidgetNode?, search: WidgetNode?, actions: [WidgetNode]) -> WidgetNode:
+    """Attach a portable header slot container above workspace so controls can move
+    between title bar, toolbar, mobile navigation bar, and terminal command row."""
+    var header_children: [WidgetNode] = []
+    var seen_ids: [text] = []
+    var tabs_id = ""
+    var search_id = ""
+    var action_ids: [text] = []
+    var duplicate_error = ""
+
+    if val Some(d) = docs:
+        tabs_id = d.id
+        seen_ids.push(d.id)
+        var dn = d.set_prop("header_slot", "tabs")
+        header_children.push(dn)
+
+    if val Some(s) = search:
+        if seen_ids.contains(s.id):
+            duplicate_error = "duplicate header ownership: {s.id}"
+        else:
+            search_id = s.id
+            seen_ids.push(s.id)
+            var sn = s.set_prop("header_slot", "search")
+            header_children.push(sn)
+
+    for act in actions:
+        if seen_ids.contains(act.id):
+            duplicate_error = "duplicate header ownership: {act.id}"
+        else:
+            seen_ids.push(act.id)
+            action_ids.push(act.id)
+            var an = act.set_prop("header_slot", "action")
+            header_children.push(an)
+
+    var header_bar = row("{workspace.id}_header", header_children)
+    header_bar = header_bar.set_prop("role", "app_header")
+    header_bar = header_bar.set_prop("header_tabs_id", tabs_id)
+    header_bar = header_bar.set_prop("header_search_id", search_id)
+    header_bar = header_bar.set_prop("header_action_ids", action_ids.join(","))
+    if duplicate_error != "":
+        header_bar = header_bar.set_prop("header_error", duplicate_error)
+
+    var shell = column("{workspace.id}_shell", [header_bar, with_flex(workspace, 1)])
+    shell = shell.set_prop("has_app_header", "true")
+    shell = shell.set_prop("header_id", header_bar.id)
+    if duplicate_error != "":
+        shell = shell.set_prop("header_error", duplicate_error)
+    return shell
+
+pub struct PortableUiLintFinding:
+    widget_id: text
+    code: text
+    target: text
+    message: text
+    fix: text
+
+fn _lint_portable_node(node: WidgetNode, mut findings: [PortableUiLintFinding]):
+    val layout_name = node.layout_name()
+    if layout_name == "fixed" and node.child_count() > 1:
+        findings.push(PortableUiLintFinding(
+            widget_id: node.id,
+            code: "UI-PORT-001",
+            target: "mobile,tui",
+            message: "Container '{node.id}' uses fixed/absolute layout with multiple children.",
+            fix: "Replace fixed layout with column/row/grid or adaptive_pair."
+        ))
+    val min_w_raw = node.get_prop("min_width").trim()
+    if min_w_raw != "":
+        val mw = min_w_raw.to_int() ?? 0
+        if mw > 360 and node.get_prop("pane_role") == "":
+            findings.push(PortableUiLintFinding(
+                widget_id: node.id,
+                code: "UI-PORT-002",
+                target: "mobile",
+                message: "Widget '{node.id}' has min_width={mw} exceeding a compact phone viewport.",
+                fix: "Wrap in adaptive_pair or lower min_width below 360dp."
+            ))
+    if node.kind_name() == "button":
+        val lbl = node.get_prop("label").trim()
+        val aria = node.get_prop("aria_label").trim()
+        if lbl == "" and aria == "":
+            findings.push(PortableUiLintFinding(
+                widget_id: node.id,
+                code: "UI-PORT-003",
+                target: "all",
+                message: "Icon-only button '{node.id}' has no label or aria_label.",
+                fix: "Set label or aria_label for accessibility and TUI command discovery."
+            ))
+    if node.get_prop("hover_only") == "true":
+        findings.push(PortableUiLintFinding(
+            widget_id: node.id,
+            code: "UI-PORT-004",
+            target: "mobile,tui",
+            message: "Widget '{node.id}' exposes an action reachable only by hover.",
+            fix: "Expose the same action in tap/overflow menu and keyboard palette."
+        ))
+    if node.kind_name() == "list" and node.child_count() > 200 and node.get_prop("virtualized") != "true":
+        findings.push(PortableUiLintFinding(
+            widget_id: node.id,
+            code: "UI-PORT-005",
+            target: "mobile,simpleos",
+            message: "Unbounded list '{node.id}' has {node.child_count()} eagerly mounted children.",
+            fix: "Enable virtualized=true or paginate the list."
+        ))
+    for child in node.children():
+        _lint_portable_node(child, findings)
+
+pub fn lint_portable_ui_tree(root: WidgetNode) -> [PortableUiLintFinding]:
+    """Run portability diagnostics (Section 3): fixed layouts, excessive min_width,
+    unlabeled icon controls, hover-only actions, and unbounded lists."""
+    var findings: [PortableUiLintFinding] = []
+    _lint_portable_node(root, findings)
+    findings
+
 export widget_scalar_text
 export column, row, grid_layout, panel, text_widget, label, text_input, button, checkbox, dropdown
 export wasm_dropdown_state_html, wasm_dropdown_state_event_response
@@ -778,3 +1017,5 @@ export with_on_mount, with_on_unmount, with_on_update, with_on_action, with_on_t
 export adaptive, with_profile, adaptive_stack, adaptive_sidebar, adaptive_grid, responsive, responsive_if_wide
 export with_responsive_layout, with_responsive_columns, with_show_when_at_most, with_show_when_at_least, with_show_when_orientation
 export with_padding_token, with_radius_token, with_surface_role
+export TabItem, keyed_tabs, keyed_tabs_reorder, keyed_tabs_close, adaptive_pair, with_app_header
+export PortableUiLintFinding, lint_portable_ui_tree

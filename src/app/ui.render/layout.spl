@@ -59,25 +59,33 @@ fn grid_layout(area: LayoutRect, rows: i32, cols: i32, gap: i32) -> [[LayoutRect
 
     Returns a list of rows, each row a list of LayoutRects.
     """
-    if rows <= 0 or cols <= 0:
+    if rows <= 0 or cols <= 0 or area.width <= 0 or area.height <= 0:
         return []
+    val safe_gap = if gap < 0: 0 else: gap
+    val max_dim: i64 = 1024
+    val safe_rows = if (rows as i64) > max_dim: 1024 else: rows
+    val safe_cols = if (cols as i64) > max_dim: 1024 else: cols
 
-    val total_gap_x = gap * (cols - 1)
-    val total_gap_y = gap * (rows - 1)
-    val cell_w = if cols > 0: (area.width - total_gap_x) / cols else: 0
-    val cell_h = if rows > 0: (area.height - total_gap_y) / rows else: 0
+    val total_gap_x: i64 = (safe_gap as i64) * ((safe_cols - 1) as i64)
+    val total_gap_y: i64 = (safe_gap as i64) * ((safe_rows - 1) as i64)
+    val avail_w: i64 = (area.width as i64) - total_gap_x
+    val avail_h: i64 = (area.height as i64) - total_gap_y
+    val cell_w: i32 = if avail_w > 0: (avail_w / (safe_cols as i64)) as i32 else: 0
+    val cell_h: i32 = if avail_h > 0: (avail_h / (safe_rows as i64)) as i32 else: 0
 
     var result: [[LayoutRect]] = []
     var r = 0
-    while r < rows:
+    while r < safe_rows:
         var row_rects: [LayoutRect] = []
         var c = 0
-        while c < cols:
-            val cx = area.x + c * (cell_w + gap)
-            val cy = area.y + r * (cell_h + gap)
-            # Last column/row absorbs rounding remainder
-            val w = if c == cols - 1: area.x + area.width - cx else: cell_w
-            val h = if r == rows - 1: area.y + area.height - cy else: cell_h
+        while c < safe_cols:
+            val cx = area.x + c * (cell_w + safe_gap)
+            val cy = area.y + r * (cell_h + safe_gap)
+            # Last column/row absorbs rounding remainder, clamped >= 0
+            val raw_w = if c == safe_cols - 1: area.x + area.width - cx else: cell_w
+            val raw_h = if r == safe_rows - 1: area.y + area.height - cy else: cell_h
+            val w = if raw_w < 0: 0 else: raw_w
+            val h = if raw_h < 0: 0 else: raw_h
             row_rects.push(LayoutRect(x: cx, y: cy, width: w, height: h))
             c = c + 1
         result.push(row_rects)
@@ -89,25 +97,45 @@ fn grid_layout(area: LayoutRect, rows: i32, cols: i32, gap: i32) -> [[LayoutRect
 # =========================================================================
 
 fn _is_ansi_terminator(ch: text) -> bool:
-    """Check if ch is a letter A-Z or a-z (terminates ANSI CSI sequence)."""
-    val terminators = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-    return terminators.contains(ch)
+    """Check if ch terminates an ANSI CSI sequence (final byte 0x40..0x7E)."""
+    return ch >= "@" and ch <= "~"
 
 fn text_width(s: text) -> i32:
-    """Visible width of `s`, stripping ANSI escape sequences."""
+    """Visible width of `s`, stripping ANSI CSI/OSC escape sequences."""
     var width = 0
-    var in_esc = false
+    # 0 = normal, 1 = after ESC, 2 = CSI, 3 = OSC, 4 = OSC saw ESC
+    var state = 0
     val chars = s.split("")
     for ch in chars:
         if ch == "":
             pass_dn
-        elif ch == "\u{001b}":
-            in_esc = true
-        elif in_esc:
+        elif state == 0:
+            if ch == "\u{001b}":
+                state = 1
+            else:
+                width = width + 1
+        elif state == 1:
+            if ch == "[":
+                state = 2
+            elif ch == "]":
+                state = 3
+            else:
+                state = 0
+        elif state == 2:
             if _is_ansi_terminator(ch):
-                in_esc = false
-        else:
-            width = width + 1
+                state = 0
+        elif state == 3:
+            if ch == "\u{0007}":
+                state = 0
+            elif ch == "\u{001b}":
+                state = 4
+        elif state == 4:
+            if ch == "\\" or ch == "\u{0007}":
+                state = 0
+            elif ch == "\u{001b}":
+                state = 4
+            else:
+                state = 3
     return width
 
 fn truncate_to_width(s: text, max_width: i32) -> text:
@@ -118,28 +146,57 @@ fn truncate_to_width(s: text, max_width: i32) -> text:
     """
     if max_width <= 0:
         return ""
+    if text_width(s) <= max_width:
+        return s
+    val budget = if max_width >= 3: max_width - 3 else: max_width
     var sb = StringBuilder.new()
     var visible = 0
-    var in_esc = false
+    var saw_esc = false
+    var state = 0
     val chars = s.split("")
     for ch in chars:
         if ch == "":
             pass_dn
-        elif ch == "\u{001b}":
-            in_esc = true
+        elif state == 0:
+            if ch == "\u{001b}":
+                saw_esc = true
+                state = 1
+                sb.push(ch)
+            else:
+                if visible >= budget:
+                    break
+                sb.push(ch)
+                visible = visible + 1
+        elif state == 1:
             sb.push(ch)
-        elif in_esc:
+            if ch == "[":
+                state = 2
+            elif ch == "]":
+                state = 3
+            else:
+                state = 0
+        elif state == 2:
             sb.push(ch)
             if _is_ansi_terminator(ch):
-                in_esc = false
-        else:
-            if visible >= max_width:
-                if max_width >= 3:
-                    val result = sb.to_text()
-                    return "{result}..."
-                return sb.to_text()
+                state = 0
+        elif state == 3:
             sb.push(ch)
-            visible = visible + 1
+            if ch == "\u{0007}":
+                state = 0
+            elif ch == "\u{001b}":
+                state = 4
+        elif state == 4:
+            sb.push(ch)
+            if ch == "\\" or ch == "\u{0007}":
+                state = 0
+            elif ch == "\u{001b}":
+                state = 4
+            else:
+                state = 3
+    if saw_esc:
+        sb.push("\u{001b}[0m")
+    if max_width >= 3:
+        sb.push("...")
     return sb.to_text()
 
 fn pad_to_width(s: text, width: i32) -> text:
@@ -147,9 +204,5 @@ fn pad_to_width(s: text, width: i32) -> text:
     val vis = text_width(s)
     if vis >= width:
         return s
-    var padded = s
-    var i = vis
-    while i < width:
-        padded = "{padded} "
-        i = i + 1
-    return padded
+    val pad_count = width - vis
+    return s + " ".repeat(pad_count)

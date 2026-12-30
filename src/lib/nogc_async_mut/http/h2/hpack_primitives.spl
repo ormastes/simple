@@ -50,6 +50,8 @@ pub fn hpack_encode_int(value: i64, prefix_bits: i64, prefix_byte: i64) -> [u8]:
     prefix_byte: the high bits of the first byte (already shifted into position).
     Returns encoded bytes.
     """
+    if prefix_bits < 1 or prefix_bits > 8 or value < 0:
+        return []
     val max_prefix = (1 << prefix_bits) - 1
     var out: [u8] = []
     if value < max_prefix:
@@ -94,7 +96,9 @@ pub fn hpack_decode_int(buf: [u8], offset: i64, prefix_bits: i64) -> HpackIntRes
         if (b & 0x80) == 0:
             break
         shift = shift + 7
-        if shift > 56:
+        # Four continuation bytes (28 bits) are far over every limit here; more
+        # could wrap to a negative length.
+        if shift > 21:
             return HpackIntResult.Err("prefixed integer overflow")
     return HpackIntResult.Ok(HpackIntOk(value: value, consumed: pos - offset))
 
@@ -113,16 +117,12 @@ pub fn hpack_encode_string_raw(s: text) -> [u8]:
 
     Format: 0x00 high bit (H=0) + 7-bit prefixed length + raw bytes.
     """
-    val slen = s.len()
+    val slen = s.byte_len()
     # H=0 means high bit = 0; prefix_byte=0x00, prefix_bits=7
     var out = hpack_encode_int(slen, 7, 0x00)
     var i = 0
     while i < slen:
-        val c = s[i]
-        # s[i] yields a 1-char text; take its byte before masking (text & int
-        # is a runtime type error — this loop never executed successfully before
-        # the fix, so every literal-without-indexing HPACK encode crashed).
-        out.push(c.byte_at(0) & 0xff)
+        out.push(s.byte_at(i) & 0xff)
         i = i + 1
     return out
 
@@ -150,16 +150,16 @@ pub fn hpack_decode_string(buf: [u8], offset: i64) -> HpackStringResult:
             val str_len = ok.value
             val header_consumed = ok.consumed
             val start = offset + header_consumed
-            val end = start + str_len
-            if end > buf.len():
+            if str_len > buf.len() - start:
                 return HpackStringResult.Err("string literal truncated")
+            val end = start + str_len
             # Build text from raw bytes. buf[i].to_text() rendered the DECIMAL
             # DIGITS of the byte ("bar" -> "9897114"); a raw octet becomes a
             # character via char_from_code, not to_text.
-            var result = ""
+            var parts: [text] = []
             var i = start
             while i < end:
-                result = result + char_from_code(buf[i] as i64)
+                parts.push(char_from_code(buf[i] as i64))
                 i = i + 1
             val total_consumed = header_consumed + str_len
-            return HpackStringResult.Ok(HpackStringOk(value: result, consumed: total_consumed))
+            return HpackStringResult.Ok(HpackStringOk(value: parts.join(""), consumed: total_consumed))

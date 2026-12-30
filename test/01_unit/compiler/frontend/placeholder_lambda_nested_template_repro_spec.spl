@@ -1,0 +1,106 @@
+"""Reproducer spec for nested placeholder lambdas in interpolated strings.
+
+Covers:
+1. `bugclose_c1`: `print("nested={apply_typed(_1 + 1, 4) + 0}")` must wrap
+   `apply_typed`'s `fn`-typed arg, NOT `print`'s whole template string.
+2. `bugclose-o1` counter-example: `my_conv([1, 2], "v={dbl(_1)}")` must wrap
+   `my_conv`'s `fn`-typed arg and leave `dbl(_1)` raw.
+3. The same `my_conv` call nested inside an outer `print(...)` template.
+4. A user function literally named `print` with a `fn`-typed parameter must
+   still wrap its template argument (type-based, not name-based).
+
+Bug: placeholder_lambda_as_fn_param_callback_unevaluated_2026-07-20
+@req: REQ-COMPILER-FRONTEND-001
+"""
+
+use std.spec.*
+use compiler.core.ast.{ast_reset}
+use compiler.core.ast_expr.{
+    EXPR_CALL, EXPR_IDENT, EXPR_LAMBDA, EXPR_INTERPOLATED_STRING,
+    expr_count, expr_owner_tag, expr_owner_str, expr_owner_args, expr_owner_left, expr_owner_len
+}
+use compiler.frontend.core.frontend.{core_frontend_parse_reset}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+
+val OB = "{"
+val CB = "}"
+
+fn arg_tag_for_call(callee_name: text, arg_idx: i64) -> i64:
+    var i = 0
+    while i < expr_count():
+        if expr_owner_tag(i) == EXPR_CALL:
+            val left = expr_owner_left(i)
+            if left >= 0 and left < expr_owner_len() and expr_owner_tag(left) == EXPR_IDENT and expr_owner_str(left) == callee_name:
+                val args = expr_owner_args(i)
+                if arg_idx < args.len():
+                    val a = args[arg_idx]
+                    if a >= 0 and a < expr_owner_len():
+                        return expr_owner_tag(a)
+        i = i + 1
+    -1
+
+fn parse_legacy(src: text):
+    ast_reset()
+    expect(core_frontend_parse_reset(src, "nested_ph_repro.spl")).to_equal(true)
+
+fn parse_driver(src: text):
+    ast_reset()
+    val _m = parse_and_build_module_scoped(src, "nested_ph_repro.spl", false)
+
+fn bugclose_c1_src() -> text:
+    "fn apply_typed(f: fn(i64) -> i64, x: i64) -> i64:\n    f(x)\n" +
+        "fn main():\n    print(\"nested=" + OB + "apply_typed(_1 + 1, 4) + 0" + CB + "\")\n"
+
+fn my_conv_src() -> text:
+    "fn dbl(x: i64) -> i64: x * 2\n" +
+        "fn my_conv(xs: [i64], f: fn(i64) -> text) -> text:\n    var out = \"\"\n    for x in xs:\n        out = out + f(x) + \";\"\n    out\n" +
+        "fn main():\n    val a = my_conv([1, 2], \"v=" + OB + "dbl(_1)" + CB + "\")\n"
+
+fn my_conv_outer_src() -> text:
+    "fn dbl(x: i64) -> i64: x * 2\n" +
+        "fn my_conv(xs: [i64], f: fn(i64) -> text) -> text:\n    var out = \"\"\n    for x in xs:\n        out = out + f(x) + \";\"\n    out\n" +
+        "fn main():\n    print(\"outer=" + OB + "my_conv([1, 2], \\\"v=" + OB + "dbl(_1)" + CB + "\\\")" + CB + "\")\n"
+
+fn user_print_callback_src() -> text:
+    "fn dbl(x: i64) -> i64: x * 2\n" +
+        "fn print(f: fn(i64) -> text) -> text: f(4)\n" +
+        "fn main():\n    val a = print(\"v=" + OB + "dbl(_1)" + CB + "\")\n"
+
+describe "nested placeholder lambda in interpolated template":
+    it "wraps apply_typed arg and leaves print template as string on both parse paths":
+        parse_legacy(bugclose_c1_src())
+        expect(arg_tag_for_call("print", 0)).to_equal(EXPR_INTERPOLATED_STRING)
+        expect(arg_tag_for_call("apply_typed", 0)).to_equal(EXPR_LAMBDA)
+
+        parse_driver(bugclose_c1_src())
+        expect(arg_tag_for_call("print", 0)).to_equal(EXPR_INTERPOLATED_STRING)
+        expect(arg_tag_for_call("apply_typed", 0)).to_equal(EXPR_LAMBDA)
+
+    it "keeps my_conv([1, 2], \"v={dbl(_1)}\") wrapping my_conv and not dbl on both parse paths":
+        parse_legacy(my_conv_src())
+        expect(arg_tag_for_call("my_conv", 1)).to_equal(EXPR_LAMBDA)
+        expect(arg_tag_for_call("dbl", 0)).to_equal(EXPR_IDENT)
+
+        parse_driver(my_conv_src())
+        expect(arg_tag_for_call("my_conv", 1)).to_equal(EXPR_LAMBDA)
+        expect(arg_tag_for_call("dbl", 0)).to_equal(EXPR_IDENT)
+
+    it "handles my_conv inside an outer print template on both parse paths":
+        parse_legacy(my_conv_outer_src())
+        expect(arg_tag_for_call("print", 0)).to_equal(EXPR_INTERPOLATED_STRING)
+        expect(arg_tag_for_call("my_conv", 1)).to_equal(EXPR_LAMBDA)
+        expect(arg_tag_for_call("dbl", 0)).to_equal(EXPR_IDENT)
+
+        parse_driver(my_conv_outer_src())
+        expect(arg_tag_for_call("print", 0)).to_equal(EXPR_INTERPOLATED_STRING)
+        expect(arg_tag_for_call("my_conv", 1)).to_equal(EXPR_LAMBDA)
+        expect(arg_tag_for_call("dbl", 0)).to_equal(EXPR_IDENT)
+
+    it "dispatches by parameter type so a user fn print(f: fn(i64) -> text) still wraps its arg":
+        parse_legacy(user_print_callback_src())
+        expect(arg_tag_for_call("print", 0)).to_equal(EXPR_LAMBDA)
+        expect(arg_tag_for_call("dbl", 0)).to_equal(EXPR_IDENT)
+
+        parse_driver(user_print_callback_src())
+        expect(arg_tag_for_call("print", 0)).to_equal(EXPR_LAMBDA)
+        expect(arg_tag_for_call("dbl", 0)).to_equal(EXPR_IDENT)

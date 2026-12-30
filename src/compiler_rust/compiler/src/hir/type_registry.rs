@@ -111,6 +111,8 @@ pub struct TypeRegistry {
     /// Const generic integer arguments bound on instantiated generic struct TypeIds
     /// (e.g., `FixedVec<i64, 4>` -> `{"N": 4}`).
     const_generic_bindings: HashMap<TypeId, HashMap<String, i64>>,
+    /// Declared integer values for enum variants (`A = 5, B, C = 9` -> `5, 6, 9`).
+    enum_variant_int_values: HashMap<TypeId, HashMap<String, i64>>,
 }
 
 impl TypeRegistry {
@@ -123,6 +125,7 @@ impl TypeRegistry {
             scope_aliases: HashMap::new(),
             merged_enum_ids: std::collections::HashSet::new(),
             const_generic_bindings: HashMap::new(),
+            enum_variant_int_values: HashMap::new(),
         };
 
         // Register built-in types
@@ -259,6 +262,26 @@ impl TypeRegistry {
         }
     }
 
+    /// Are `a` and `b` the same declared struct or enum?
+    ///
+    /// Lowering can register one declaration under several ids: in a large
+    /// import closure the type reached through a field annotation and the type
+    /// returned by a constructor carry different ids. Two ids count as the
+    /// same declaration when the name and the ordered member names agree.
+    /// Member types and generic bindings are not compared, so two same-named
+    /// types with the same member names are taken for one declaration.
+    pub fn same_declared_type(&self, a: TypeId, b: TypeId) -> bool {
+        match (self.types.get(&a), self.types.get(&b)) {
+            (Some(HirType::Struct { name: x, fields: xs, .. }), Some(HirType::Struct { name: y, fields: ys, .. })) => {
+                a == b || (x == y && xs.iter().map(|(n, _)| n).eq(ys.iter().map(|(n, _)| n)))
+            }
+            (Some(HirType::Enum { name: x, variants: xs, .. }), Some(HirType::Enum { name: y, variants: ys, .. })) => {
+                a == b || (x == y && xs.iter().map(|(n, _)| n).eq(ys.iter().map(|(n, _)| n)))
+            }
+            _ => false,
+        }
+    }
+
     /// Get the allocator for inspection (useful for verification).
     pub fn allocator(&self) -> &TypeIdAllocator {
         &self.allocator
@@ -298,6 +321,20 @@ impl TypeRegistry {
                 let id = self.register(ty);
                 self.name_to_id.insert(name, id);
                 return id;
+            }
+            // The name is an import alias onto a DIFFERENT nominal type
+            // (`use m.{Shared as Core}`, then a dependency's own `class Core`).
+            // Updating in place would turn Shared into Core for every user of
+            // Shared, so the declaration gets its own id instead.
+            let declared = Self::nominal_name(&ty);
+            let is_foreign_alias = declared == Some(name.as_str())
+                && self
+                    .types
+                    .get(&existing_id)
+                    .and_then(Self::nominal_name)
+                    .is_some_and(|existing| existing != name);
+            if is_foreign_alias {
+                return self.register_named(name, ty);
             }
             // Update in place - keep the same TypeId
             self.optional_type_ids.remove(&existing_id);
@@ -418,6 +455,13 @@ impl TypeRegistry {
                     .map(i64::from)
             }
             HirType::Pointer { inner, .. } if depth < 4 => self.declared_index_through(*inner, variant, depth + 1),
+            _ => None,
+        }
+    }
+
+    fn nominal_name(ty: &HirType) -> Option<&str> {
+        match ty {
+            HirType::Struct { name, .. } | HirType::Enum { name, .. } | HirType::Bitfield { name, .. } => Some(name),
             _ => None,
         }
     }
@@ -549,6 +593,16 @@ impl TypeRegistry {
     /// Return const-generic integer bindings associated with `ty`, if any.
     pub(crate) fn const_generic_bindings(&self, ty: TypeId) -> Option<&HashMap<String, i64>> {
         self.const_generic_bindings.get(&ty)
+    }
+
+    pub fn set_enum_variant_int_values(&mut self, type_id: TypeId, values: HashMap<String, i64>) {
+        if !values.is_empty() {
+            self.enum_variant_int_values.insert(type_id, values);
+        }
+    }
+
+    pub fn enum_variant_int_value(&self, type_id: TypeId, variant: &str) -> Option<i64> {
+        self.enum_variant_int_values.get(&type_id).and_then(|m| m.get(variant).copied())
     }
 
     /// Register a type alias - maps a name to an existing type ID

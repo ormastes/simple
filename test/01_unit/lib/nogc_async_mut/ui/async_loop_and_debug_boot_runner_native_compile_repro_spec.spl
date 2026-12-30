@@ -1,0 +1,134 @@
+# @tag: unit, lib, ui, qemu
+# @cover src/lib/nogc_async_mut/ui/async_loop.spl
+# @cover src/lib/nogc_async_mut_noalloc/qemu/debug_boot_runner.spl
+# @cover src/lib/nogc_async_mut_noalloc/qemu/boot_runner.spl
+# Tracks: async_loop_and_debug_boot_runner_do_not_compile_2026-12-24
+# @req REQ-SSPEC-LIB
+"""
+# Native/strict-JIT compilation reproducer for async_loop and debug_boot_runner
+
+Reproduces `async_loop_and_debug_boot_runner_do_not_compile_2026-12-24` by
+compiling and running standalone programs that import and exercise both
+`std.nogc_async_mut.ui.async_loop` and
+`std.nogc_async_mut_noalloc.qemu.debug_boot_runner` under `SIMPLE_JIT_STRICT=1`
+(no interpreter fallback) and compiling both to SMF, plus executing their core
+event-loop and debug-runner paths directly.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, file_write, getpid, process_run_timeout
+}
+use common.ui.widget.{UIEvent, UIMode, UIState, UITree}
+use std.nogc_async_mut.ui.async_loop.{new_event_bus, send_event, async_main_loop, stop_event_bus}
+use std.nogc_async_mut_noalloc.qemu.debug_boot_runner.{
+    DebugBootConfig, DebugBootRunner, DebugInfo, StackFrame,
+    parse_hex_value_u64, format_debug_info, analyze_crash
+}
+use std.qemu.mod.{QemuArch}
+
+fn _run_shell(cmd: text) -> (text, text, i64):
+    process_run_timeout("/bin/sh", ["-c", cmd], 120000)
+
+class _ReproRenderProbe:
+    count: i64
+    saw_command_mode: bool
+
+var _repro_probe = _ReproRenderProbe(count: 0, saw_command_mode: false)
+
+fn _record_repro_render(st: UIState):
+    _repro_probe.count = _repro_probe.count + 1
+    if st.mode == UIMode.Command:
+        _repro_probe.saw_command_mode = true
+
+describe "async_loop and debug_boot_runner strict compilation reproducer":
+    it "compiles and runs a program importing std.nogc_async_mut.ui.async_loop with SIMPLE_JIT_STRICT=1 and SMF compile":
+        val scratch = "build/test_tmp/repro_async_loop_{getpid()}"
+        val _rm0 = dir_remove_all(scratch)
+        expect(dir_create_all(scratch)).to_equal(true)
+        val prog = "{scratch}/main.spl"
+        val smf = "{scratch}/main.smf"
+        val src = [
+            r"use std.nogc_async_mut.ui.async_loop.{new_event_bus, send_event, stop_event_bus}",
+            r"use common.ui.widget.{UIEvent}",
+            r"fn main() -> i64:",
+            r"    val bus = new_event_bus()",
+            r"    send_event(bus, UIEvent.Quit)",
+            r"    stop_event_bus(bus)",
+            "    print \"async_loop_strict_ok\"",
+            r"    0"
+        ].join("\n") + "\n"
+        expect(file_write(prog, src)).to_equal(true)
+
+        step("compile and run under SIMPLE_JIT_STRICT=1 without interpreter fallback")
+        val bin = simple_binary()
+        val (out_jit, err_jit, rc_jit) = _run_shell("SIMPLE_JIT_STRICT=1 SIMPLE_LIB=src \"{bin}\" run \"{prog}\"")
+        step("compile to SMF artifact")
+        val (_out_smf, _err_smf, rc_smf) = _run_shell("SIMPLE_LIB=src \"{bin}\" compile \"{prog}\" -o \"{smf}\"")
+
+        val _rm1 = dir_remove_all(scratch)
+        expect(rc_jit).to_equal(0)
+        expect(out_jit).to_contain("async_loop_strict_ok")
+        expect(err_jit.contains("SIMPLE_JIT_STRICT")).to_equal(false)
+        expect(rc_smf).to_equal(0)
+
+    it "compiles and runs a program importing std.nogc_async_mut_noalloc.qemu.debug_boot_runner with SIMPLE_JIT_STRICT=1 and SMF compile":
+        val scratch = "build/test_tmp/repro_debug_boot_{getpid()}"
+        val _rm0 = dir_remove_all(scratch)
+        expect(dir_create_all(scratch)).to_equal(true)
+        val prog = "{scratch}/main.spl"
+        val smf = "{scratch}/main.smf"
+        val src = [
+            r"use std.nogc_async_mut_noalloc.qemu.debug_boot_runner.{DebugBootConfig, DebugBootRunner, DebugInfo, parse_hex_value_u64, format_debug_info}",
+            r"use std.qemu.mod.{QemuArch}",
+            r"fn main() -> i64:",
+            "    val cfg = DebugBootConfig.new(QemuArch.X86_64, \"kernel.elf\")",
+            r"    val runner = DebugBootRunner.new(cfg)",
+            "    val parsed = parse_hex_value_u64(\"0x1a2b\")",
+            r"    val info = DebugInfo.unavailable()",
+            r"    val formatted = format_debug_info(info)",
+            "    print \"debug_boot_strict_ok=\" + parsed.to_text() + \":\" + formatted.len().to_text()",
+            r"    0"
+        ].join("\n") + "\n"
+        expect(file_write(prog, src)).to_equal(true)
+
+        step("compile and run under SIMPLE_JIT_STRICT=1 without interpreter fallback")
+        val bin = simple_binary()
+        val (out_jit, err_jit, rc_jit) = _run_shell("SIMPLE_JIT_STRICT=1 SIMPLE_LIB=src \"{bin}\" run \"{prog}\"")
+        step("compile to SMF artifact")
+        val (_out_smf, _err_smf, rc_smf) = _run_shell("SIMPLE_LIB=src \"{bin}\" compile \"{prog}\" -o \"{smf}\"")
+
+        val _rm1 = dir_remove_all(scratch)
+        expect(rc_jit).to_equal(0)
+        expect(out_jit).to_contain("debug_boot_strict_ok=6699:31")
+        expect(err_jit.contains("SIMPLE_JIT_STRICT")).to_equal(false)
+        expect(rc_smf).to_equal(0)
+
+    it "processes queued events and terminates cleanly on Quit in async_main_loop":
+        val bus = new_event_bus()
+        val initial = UIState.new(UITree(root_id: "root", tokens: {}))
+        send_event(bus, UIEvent.CommandMode)
+        send_event(bus, UIEvent.Quit)
+        _repro_probe = _ReproRenderProbe(count: 0, saw_command_mode: false)
+        async_main_loop(bus, initial, _record_repro_render)
+        expect(bus.running).to_equal(false)
+        expect(_repro_probe.count).to_be_greater_than(1)
+        expect(_repro_probe.saw_command_mode).to_equal(true)
+
+    it "handles disconnected debug runner and crash formatting without Option/Result traps":
+        var cfg = DebugBootConfig.new(QemuArch.RiscV64, "test.elf")
+        cfg.enable_debug()
+        cfg.set_gdb_port(4567)
+        cfg.add_breakpoint(0x80000000)
+        val runner = DebugBootRunner.new(cfg)
+        expect(runner.read_registers().len()).to_equal(0)
+        expect(runner.read_stack_trace().len()).to_equal(0)
+        expect(runner.set_breakpoint(0x80000000).is_err()).to_equal(true)
+        expect(runner.extract_debug_info().available).to_equal(false)
+        runner.cleanup()
+        expect(parse_hex_value_u64("0xdeadbeef")).to_equal(3735928559)
+        val frame = StackFrame(frame_num: 0, address: 0x1234, function: "kmain", file: "kernel.spl", line: 42)
+        val info = DebugInfo.from_gdb({"pc": 0x1234}, [frame], 0x1234, "trap")
+        expect(format_debug_info(info)).to_contain("kmain")
+        expect(analyze_crash(DebugInfo.from_gdb({}, [], 0x100, "null"))).to_contain("null pointer dereference")

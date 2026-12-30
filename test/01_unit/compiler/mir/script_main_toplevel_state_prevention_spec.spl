@@ -1,0 +1,146 @@
+# @cover src/compiler/50.mir/_MirLowering/script_main_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Top-level state of a script without `fn main`
+
+Prevention for `native_script_main_toplevel_state_split_2026-12-22`.
+Verifies the exact `test/fixtures/compiler/stage3_rows/script_main_toplevel_state.spl`
+shape and side-effect ordering across both the HIR interpreter and LLVM IR
+compiled with clang and executed with the startup initializer invoked first.
+
+Checks:
+- Exact `script_main_toplevel_state.spl` sequence (calls=0, bump(), a, b, calls=10, bump()).
+- `pub val` initializers with side effects run once, at their place in main, not in startup init.
+- `calls` mutated before a `pub val` initializer is observed by that initializer.
+- Non-constant `var` initializer (`init_calls()`) runs once, not twice.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+val RUNTIME_C = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n" +
+    "void* rt_alloc(int64_t n) \{ return calloc(1, n > 0 ? n : 1); \}\n" +
+    "void rt_panic(const char* p, int64_t n) \{ fwrite(p, 1, n, stderr); exit(9); \}\n"
+
+fn script_hir(source: text, name: text) -> HirModule:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    expect(parser_get_errors().join("; ")).to_equal("")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.diagnostic_messages.join("; ")).to_equal("")
+    hir
+
+fn interpreted_answer(source: text, name: text) -> text:
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(script_hir(source + "\nanswer()\n", name)):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn native_answer(source: text, name: text) -> text:
+    val hir = script_hir(source, name)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val lowered = mir_lowering.lower_module(hir, [], true)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    val plan = lowered.initializer_plan_v1
+    val init = if val present = plan: present.emitted_init_symbol else: ""
+    val mir = optimize_module(lowered, OptLevel.NoOpt)
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/script_main_toplevel_state"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val declare_init = if init == "": "" else: "extern void " + init + "(void);\n"
+    val call_init = if init == "": "" else: init + "(); "
+    val declare_main = if ir.contains("@__simple_main("): "extern int64_t __simple_main(void);\n" else: "static int64_t __simple_main(void) \{ return 0; \}\n"
+    val entry = declare_init + declare_main +
+        "extern int64_t answer(void) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ " + call_init + "__simple_main(); printf(\"%lld\", (long long)answer()); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", RUNTIME_C + entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, _) = process_run_timeout(base + ".exe", [], 60000)
+    out + err
+
+fn native_init_symbol(source: text, name: text) -> text:
+    val hir = script_hir(source, name)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val lowered = mir_lowering.lower_module(hir, [], true)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    val plan = lowered.initializer_plan_v1
+    if val present = plan: present.emitted_init_symbol else: ""
+
+fn both(source: text, name: text) -> text:
+    interpreted_answer(source, name) + " | " + native_answer(source, name)
+
+describe "script without fn main top-level state (prevention)":
+    it "matches the exact script_main_toplevel_state.spl fixture sequence":
+        val fixture = file_read("test/fixtures/compiler/stage3_rows/script_main_toplevel_state.spl")
+        expect(fixture).to_contain("var calls: i64 = 0")
+        expect(fixture).to_contain("val a = bump()")
+        expect(fixture).to_contain("val b = bump()")
+        expect(fixture).to_contain("calls = 10")
+        val source = "var calls: i64 = 0\n" +
+            "var seen_a: i64 = 0\nvar seen_ac: i64 = 0\n" +
+            "var seen_b: i64 = 0\nvar seen_bc: i64 = 0\n" +
+            "var seen_c: i64 = 0\n" +
+            "fn bump() -> i64:\n    calls = calls + 1\n    calls\n" +
+            "pub fn answer() -> i64:\n" +
+            "    seen_a * 1000000 + seen_ac * 100000 + seen_b * 10000 + seen_bc * 1000 + seen_c\n" +
+            "val a = bump()\nseen_a = a\nseen_ac = calls\n" +
+            "val b = bump()\nseen_b = b\nseen_bc = calls\n" +
+            "calls = 10\nseen_c = bump()\n"
+        # A=(1,1), B=(2,2), C=11 -> 1122011
+        expect(both(source, "smts_fixture_seq")).to_equal("1122011 | 1122011")
+
+    it "runs pub val side-effect initializers once at their statement position":
+        val source = "var calls: i64 = 0\n" +
+            "fn bump() -> i64:\n    calls = calls + 1\n    calls\n" +
+            "pub val first = bump()\n" +
+            "calls = 10\n" +
+            "pub val second = bump()\n" +
+            "pub fn answer() -> i64:\n    first * 10000 + second * 100 + calls\n"
+        # first=1, calls set to 10, second=11, calls=11 -> 11111
+        expect(native_init_symbol(source, "smts_pub_once_sym")).to_equal("")
+        expect(both(source, "smts_pub_once")).to_equal("11111 | 11111")
+
+    it "observes mutations made before a pub val initializer":
+        val source = "var calls: i64 = 0\n" +
+            "fn bump() -> i64:\n    calls = calls + 1\n    calls\n" +
+            "calls = 5\n" +
+            "pub val after_set = bump()\n" +
+            "pub fn answer() -> i64:\n    after_set * 10 + calls\n"
+        # after_set=6, calls=6 -> 66
+        expect(both(source, "smts_after_set")).to_equal("66 | 66")
+
+    it "runs a non-constant module var initializer once":
+        val source = "var ticks: i64 = 0\n" +
+            "fn init_calls() -> i64:\n    ticks = ticks + 1\n    10\n" +
+            "var calls: i64 = init_calls()\n" +
+            "fn bump() -> i64:\n    calls = calls + 1\n    calls\n" +
+            "val a = bump()\nval b = bump()\ncalls = 100\nval c = bump()\n" +
+            "pub fn answer() -> i64:\n    ticks * 1000000 + a * 10000 + b * 100 + c\n"
+        # ticks=1, a=11, b=12, c=101 -> 1000000 + 110000 + 1200 + 101 = 1111301
+        expect(native_init_symbol(source, "smts_nonconst_var_sym")).to_equal("")
+        expect(both(source, "smts_nonconst_var")).to_equal("1111301 | 1111301")

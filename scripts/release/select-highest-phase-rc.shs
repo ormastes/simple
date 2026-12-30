@@ -1,0 +1,550 @@
+#!/bin/sh
+# Select and download the highest-phase Simple RC compiler package for a
+# platform, breaking phase ties in favor of the newest release tag.
+#
+# Reads phase cheaply from release manifests when available
+# (`phase-ladder-release.sdn` -> `highest_phase:`, or
+# `platform-wide-rc-manifest.sdn` -> `phase:`), and falls back to reading
+# `PHASE` from the verified `.spk` tarball for legacy releases that omit it.
+# Short-circuits immediately once a PHASE >= 4 package is found.
+#
+# Usage:
+#   sh scripts/release/select-highest-phase-rc.shs \
+#     --repo <owner/repo> --platform <plat> --out-dir <dir> \
+#     [--platform-regex <regex>] [--bin-names <csv>] \
+#     [--requested-tag <tag>] [--tag-regex <regex>] [--semver-tags] \
+#     [--max-tags <N>] [--out-env <file>] [--skip-version-check]
+#     [--resolve-only]
+#   sh scripts/release/select-highest-phase-rc.shs --selftest
+set -eu
+
+_sel_lib_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../lib" && pwd)
+. "$_sel_lib_dir/host.shs"
+
+sha256_file() {
+  host_sha256_file "$1"
+}
+
+is_hex64() {
+  case "$1" in
+    *[!0-9a-f]*|'') return 1 ;;
+    *) [ "${#1}" -eq 64 ] ;;
+  esac
+}
+
+is_uint() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+verify_sha256_sidecar() {
+  _vs_file=$1
+  _vs_sidecar=$2
+  [ -f "$_vs_file" ] && [ -s "$_vs_file" ] && [ -f "$_vs_sidecar" ] || return 1
+  _vs_expected=$(tr -d '\r' < "$_vs_sidecar" | awk 'NR == 1 { print $1 }')
+  _vs_recorded=$(tr -d '\r' < "$_vs_sidecar" | awk 'NR == 1 { print $2 }' | sed 's/^\*//')
+  is_hex64 "$_vs_expected" || return 1
+  if [ -n "$_vs_recorded" ] && [ "$_vs_recorded" != "$(basename -- "$_vs_file")" ]; then
+    return 1
+  fi
+  _vs_actual=$(sha256_file "$_vs_file")
+  [ "$_vs_actual" = "$_vs_expected" ]
+}
+
+parse_manifest_phase() {
+  _pmp_file=$1
+  _pmp_plat=$2
+  _pmp_field=$3
+  [ -f "$_pmp_file" ] || return 0
+  LC_ALL=C awk -v plat="$_pmp_plat" -v field="$_pmp_field" '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*-[[:space:]]*platform:[[:space:]]*/ {
+      val = $0
+      sub(/^[[:space:]]*-[[:space:]]*platform:[[:space:]]*/, "", val)
+      sub(/[[:space:]]*$/, "", val)
+      in_plat = (val == plat)
+      next
+    }
+    in_plat {
+      pat = "^[[:space:]]*" field ":[[:space:]]*"
+      if ($0 ~ pat) {
+        val = $0
+        sub(pat, "", val)
+        sub(/[[:space:]]*$/, "", val)
+        if (val ~ /^[0-9]+$/) {
+          print val
+          exit 0
+        }
+        exit 0
+      }
+    }
+  ' "$_pmp_file"
+}
+
+read_spk_phase() {
+  _rsp_spk=$1
+  _rsp_entry=$(tar -tzf - < "$_rsp_spk" 2>/dev/null | awk '
+    { sub(/\r$/, "") }
+    $0 == "PHASE" || $0 == "./PHASE" || $0 ~ /\/PHASE$/ { print; exit 0 }
+  ' || true)
+  [ -n "$_rsp_entry" ] || return 0
+  _rsp_val=$(tar -xzOf - "$_rsp_entry" < "$_rsp_spk" 2>/dev/null | tr -d '\r \t' | awk 'NR == 1 { print }' || true)
+  if is_uint "$_rsp_val"; then
+    printf '%s\n' "$_rsp_val"
+  fi
+}
+
+sort_tags_rc_desc() {
+  awk '
+    { sub(/\r$/, "") }
+    /^[A-Za-z0-9._-]+$/ {
+      t = $0
+      n = t
+      sub(/^.*-rc\./, "", n)
+      if (n ~ /^[0-9]+$/) printf "%010d\t%s\n", n + 0, t
+    }
+  ' | sort -t "$(printf '\t')" -k1,1nr -k2,2r | cut -f2-
+}
+
+sort_tags_semver_desc() {
+  awk '
+    { sub(/\r$/, "") }
+    /^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$/ {
+      t = $0
+      core = t
+      sub(/^(rc-|compiler-v)/, "", core)
+      rc_flag = 1
+      rc_num = 0
+      if (index(core, "-rc.") > 0) {
+        rc_flag = 0
+        rc_part = core
+        sub(/^.*-rc\./, "", rc_part)
+        rc_num = rc_part + 0
+        sub(/-rc\..*$/, "", core)
+      }
+      split(core, parts, ".")
+      printf "%06d\t%06d\t%06d\t%d\t%08d\t%s\n", parts[1] + 0, parts[2] + 0, parts[3] + 0, rc_flag, rc_num, t
+    }
+  ' | sort -t "$(printf '\t')" -k1,1nr -k2,2nr -k3,3nr -k4,4nr -k5,5nr | cut -f6-
+}
+
+find_extracted_bin() {
+  _feb_dir=$1
+  _feb_csv=$2
+  _feb_old_ifs=$IFS
+  IFS=','
+  for _feb_name in $_feb_csv; do
+    IFS=$_feb_old_ifs
+    _feb_hit=$(find "$_feb_dir" -type f -name "$_feb_name" | head -n 1 || true)
+    if [ -n "$_feb_hit" ]; then
+      printf '%s\n' "$_feb_hit"
+      return 0
+    fi
+    IFS=','
+  done
+  IFS=$_feb_old_ifs
+  return 1
+}
+
+write_outputs() {
+  _wo_env=$1
+  _wo_avail=$2
+  _wo_tag=$3
+  _wo_phase=$4
+  _wo_bin=$5
+  if [ -n "$_wo_env" ]; then
+    {
+      echo "available=$_wo_avail"
+      echo "rc_tag=$_wo_tag"
+      echo "rc_phase=$_wo_phase"
+      echo "rc_bin=$_wo_bin"
+    } >> "$_wo_env"
+  else
+    echo "available=$_wo_avail"
+    echo "rc_tag=$_wo_tag"
+    echo "rc_phase=$_wo_phase"
+    echo "rc_bin=$_wo_bin"
+  fi
+}
+
+run_selection() {
+  _rs_repo=$1
+  _rs_plat=$2
+  _rs_plat_re=$3
+  _rs_out_dir=$4
+  _rs_req_tag=$5
+  _rs_tag_re=$6
+  _rs_semver=$7
+  _rs_bin_names=$8
+  _rs_max_tags=$9
+  shift 9
+  _rs_out_env=$1
+  _rs_skip_ver=$2
+  _rs_resolve_only=${3:-0}
+
+  mkdir -p "$_rs_out_dir/dl" "$_rs_out_dir/meta" "$_rs_out_dir/extract"
+  _rs_asset_re="^simple-bootstrap-.*-${_rs_plat_re}\\.spk\$"
+
+  if [ -n "$_rs_req_tag" ]; then
+    _rs_tags=$(printf '%s\n' "$_rs_req_tag" | tr -d '\r')
+  else
+    _rs_raw_tags=$(gh release list --repo "$_rs_repo" --limit 100 --json tagName --jq '.[].tagName' | tr -d '\r' | grep -E "$_rs_tag_re" || true)
+    if [ -z "$_rs_raw_tags" ]; then
+      write_outputs "$_rs_out_env" "false" "" "0" ""
+      return 0
+    fi
+    if [ "$_rs_semver" -eq 1 ]; then
+      _rs_tags=$(printf '%s\n' "$_rs_raw_tags" | sort_tags_semver_desc | head -n "$_rs_max_tags")
+    else
+      _rs_tags=$(printf '%s\n' "$_rs_raw_tags" | sort_tags_rc_desc | head -n "$_rs_max_tags")
+    fi
+  fi
+
+  _rs_best_phase=-1
+  _rs_best_tag=""
+  _rs_best_asset=""
+  _rs_best_spk=""
+
+  for _rs_tag in $_rs_tags; do
+    _rs_tag=$(printf '%s' "$_rs_tag" | tr -d '\r')
+    [ -n "$_rs_tag" ] || continue
+    _rs_assets=$(gh release view "$_rs_tag" --repo "$_rs_repo" --json assets --jq '.assets[].name' 2>/dev/null | tr -d '\r' || true)
+    [ -n "$_rs_assets" ] || continue
+    _rs_asset=$(printf '%s\n' "$_rs_assets" | grep -E "$_rs_asset_re" | head -n 1 || true)
+    [ -n "$_rs_asset" ] || continue
+
+    _rs_cand_phase=""
+    _rs_cand_spk=""
+
+    # If the caller explicitly requested a single tag and needs the binary,
+    # skip scanning other tags and avoid redundant manifest downloads.
+    # With --resolve-only, prefer manifest phase metadata before falling back
+    # to downloading the SPK.
+    if [ -n "$_rs_req_tag" ] && [ "$_rs_resolve_only" -eq 0 ]; then
+      _rs_tag_dl="$_rs_out_dir/dl/$_rs_tag"
+      mkdir -p "$_rs_tag_dl"
+      gh release download "$_rs_tag" --repo "$_rs_repo" -p "$_rs_asset" -p "${_rs_asset}.sha256" -D "$_rs_tag_dl"
+      verify_sha256_sidecar "$_rs_tag_dl/$_rs_asset" "$_rs_tag_dl/${_rs_asset}.sha256" || {
+        echo "SHA-256 mismatch for $_rs_asset (tag=$_rs_tag)" >&2
+        return 1
+      }
+      _rs_cand_spk="$_rs_tag_dl/$_rs_asset"
+      _rs_cand_phase=$(read_spk_phase "$_rs_cand_spk" || true)
+      is_uint "${_rs_cand_phase:-}" || _rs_cand_phase=0
+      _rs_best_phase=$_rs_cand_phase
+      _rs_best_tag=$_rs_tag
+      _rs_best_asset=$_rs_asset
+      _rs_best_spk=$_rs_cand_spk
+      break
+    fi
+
+    if printf '%s\n' "$_rs_assets" | grep -Fxq "phase-ladder-release.sdn"; then
+      _rs_meta_dir="$_rs_out_dir/meta/$_rs_tag"
+      mkdir -p "$_rs_meta_dir"
+      gh release download "$_rs_tag" --repo "$_rs_repo" -p "phase-ladder-release.sdn" -D "$_rs_meta_dir" >/dev/null 2>&1 || true
+      _rs_cand_phase=$(parse_manifest_phase "$_rs_meta_dir/phase-ladder-release.sdn" "$_rs_plat" "highest_phase" || true)
+    elif printf '%s\n' "$_rs_assets" | grep -Fxq "platform-wide-rc-manifest.sdn"; then
+      _rs_meta_dir="$_rs_out_dir/meta/$_rs_tag"
+      mkdir -p "$_rs_meta_dir"
+      gh release download "$_rs_tag" --repo "$_rs_repo" -p "platform-wide-rc-manifest.sdn" -D "$_rs_meta_dir" >/dev/null 2>&1 || true
+      _rs_cand_phase=$(parse_manifest_phase "$_rs_meta_dir/platform-wide-rc-manifest.sdn" "$_rs_plat" "phase" || true)
+    fi
+
+    if ! is_uint "${_rs_cand_phase:-}"; then
+      _rs_tag_dl="$_rs_out_dir/dl/$_rs_tag"
+      mkdir -p "$_rs_tag_dl"
+      gh release download "$_rs_tag" --repo "$_rs_repo" -p "$_rs_asset" -p "${_rs_asset}.sha256" -D "$_rs_tag_dl"
+      verify_sha256_sidecar "$_rs_tag_dl/$_rs_asset" "$_rs_tag_dl/${_rs_asset}.sha256" || {
+        echo "SHA-256 mismatch for $_rs_asset (tag=$_rs_tag)" >&2
+        return 1
+      }
+      _rs_cand_spk="$_rs_tag_dl/$_rs_asset"
+      _rs_cand_phase=$(read_spk_phase "$_rs_cand_spk" || true)
+      is_uint "${_rs_cand_phase:-}" || _rs_cand_phase=0
+    fi
+
+    echo "select-highest-phase-rc: candidate tag=$_rs_tag platform=$_rs_plat phase=$_rs_cand_phase asset=$_rs_asset" >&2
+    if [ "$_rs_cand_phase" -gt "$_rs_best_phase" ]; then
+      _rs_best_phase=$_rs_cand_phase
+      _rs_best_tag=$_rs_tag
+      _rs_best_asset=$_rs_asset
+      _rs_best_spk=$_rs_cand_spk
+      if [ "$_rs_best_phase" -ge 4 ]; then
+        echo "select-highest-phase-rc: short-circuit at phase $_rs_best_phase (tag=$_rs_best_tag)" >&2
+        break
+      fi
+    fi
+  done
+
+  if [ -z "$_rs_best_tag" ]; then
+    write_outputs "$_rs_out_env" "false" "" "0" ""
+    return 0
+  fi
+
+  if [ "$_rs_resolve_only" -eq 1 ]; then
+    echo "select-highest-phase-rc: resolved tag=$_rs_best_tag platform=$_rs_plat phase=$_rs_best_phase asset=$_rs_best_asset" >&2
+    write_outputs "$_rs_out_env" "true" "$_rs_best_tag" "$_rs_best_phase" ""
+    return 0
+  fi
+
+  if [ -z "$_rs_best_spk" ]; then
+    _rs_win_dl="$_rs_out_dir/dl/$_rs_best_tag"
+    mkdir -p "$_rs_win_dl"
+    gh release download "$_rs_best_tag" --repo "$_rs_repo" -p "$_rs_best_asset" -p "${_rs_best_asset}.sha256" -D "$_rs_win_dl"
+    verify_sha256_sidecar "$_rs_win_dl/$_rs_best_asset" "$_rs_win_dl/${_rs_best_asset}.sha256" || {
+      echo "SHA-256 mismatch for $_rs_best_asset (tag=$_rs_best_tag)" >&2
+      return 1
+    }
+    _rs_best_spk="$_rs_win_dl/$_rs_best_asset"
+  fi
+
+  echo "select-highest-phase-rc: selected tag=$_rs_best_tag platform=$_rs_plat phase=$_rs_best_phase asset=$_rs_best_asset" >&2
+  tar -xzf - -C "$_rs_out_dir/extract" < "$_rs_best_spk"
+  _rs_bin=$(find_extracted_bin "$_rs_out_dir/extract" "$_rs_bin_names" || true)
+  [ -n "$_rs_bin" ] || { echo "missing simple binary inside $_rs_best_spk (looked for: $_rs_bin_names)" >&2; return 1; }
+  chmod +x "$_rs_bin"
+  if [ "$_rs_skip_ver" -eq 0 ]; then
+    "$_rs_bin" --version >&2
+  fi
+  write_outputs "$_rs_out_env" "true" "$_rs_best_tag" "$_rs_best_phase" "$_rs_bin"
+}
+
+mk_fake_spk() {
+  _mfs_dir=$1
+  _mfs_name=$2
+  _mfs_phase=$3
+  _mfs_stage="$_mfs_dir/.stage_$_mfs_name"
+  rm -rf "$_mfs_stage"
+  mkdir -p "$_mfs_stage/bin"
+  printf '%s\n' "$_mfs_phase" > "$_mfs_stage/PHASE"
+  cat > "$_mfs_stage/bin/simple" <<'EOF'
+#!/bin/sh
+echo "simple fake 1.0.0"
+EOF
+  chmod +x "$_mfs_stage/bin/simple"
+  tar -czf - -C "$_mfs_stage" . > "$_mfs_dir/$_mfs_name"
+  printf '%s  %s\n' "$(sha256_file "$_mfs_dir/$_mfs_name")" "$_mfs_name" > "$_mfs_dir/${_mfs_name}.sha256"
+  rm -rf "$_mfs_stage"
+}
+
+run_selftest() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/select-rc-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+  _st_bin="$_st_tmp/bin"
+  _st_fx="$_st_tmp/fixtures"
+  mkdir -p "$_st_bin" "$_st_fx"
+
+  cat > "$_st_bin/gh" <<'EOF'
+#!/bin/sh
+set -eu
+echo "gh $*" >> "$FAKE_GH_LOG"
+cmd1=$1
+cmd2=$2
+shift 2
+case "$cmd1 $cmd2" in
+  "release list")
+    cat "$FAKE_GH_FIXTURES/tags.txt"
+    ;;
+  "release view")
+    tag=$1
+    cat "$FAKE_GH_FIXTURES/$tag/assets.txt"
+    ;;
+  "release download")
+    tag=$1
+    shift
+    dest=""
+    pats=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --repo) shift 2 ;;
+        -D) dest=$2; shift 2 ;;
+        -p) pats="$pats $2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    mkdir -p "$dest"
+    for p in $pats; do
+      cp "$FAKE_GH_FIXTURES/$tag/$p" "$dest/$p"
+    done
+    ;;
+  *)
+    echo "unexpected fake gh invocation: $cmd1 $cmd2 $*" >&2
+    exit 2
+    ;;
+esac
+EOF
+  chmod +x "$_st_bin/gh"
+
+  PATH="$_st_bin:$PATH"
+  export PATH
+  FAKE_GH_FIXTURES="$_st_fx"
+  export FAKE_GH_FIXTURES
+
+  # Test 1: higher phase (rc.81 PHASE=2 via SPK fallback) beats newer tag (rc.82 PHASE=1 via phase-ladder-release.sdn)
+  rm -rf "$_st_fx"/*
+  printf 'rc-1.0.0-rc.82\nrc-1.0.0-rc.81\n' > "$_st_fx/tags.txt"
+  mkdir -p "$_st_fx/rc-1.0.0-rc.82" "$_st_fx/rc-1.0.0-rc.81"
+  mk_fake_spk "$_st_fx/rc-1.0.0-rc.82" "simple-bootstrap-1.0.0-rc.82-linux-x86_64.spk" 1
+  cat > "$_st_fx/rc-1.0.0-rc.82/phase-ladder-release.sdn" <<'EOF'
+platforms:
+  - platform: linux-x86_64
+    highest_phase: 1
+EOF
+  printf 'phase-ladder-release.sdn\nsimple-bootstrap-1.0.0-rc.82-linux-x86_64.spk\nsimple-bootstrap-1.0.0-rc.82-linux-x86_64.spk.sha256\n' > "$_st_fx/rc-1.0.0-rc.82/assets.txt"
+  mk_fake_spk "$_st_fx/rc-1.0.0-rc.81" "simple-bootstrap-1.0.0-rc.81-linux-x86_64.spk" 2
+  cat > "$_st_fx/rc-1.0.0-rc.81/platform-wide-rc-manifest.sdn" <<'EOF'
+platforms:
+  - platform: linux-x86_64
+    status: qualified
+EOF
+  printf 'platform-wide-rc-manifest.sdn\nsimple-bootstrap-1.0.0-rc.81-linux-x86_64.spk\nsimple-bootstrap-1.0.0-rc.81-linux-x86_64.spk.sha256\n' > "$_st_fx/rc-1.0.0-rc.81/assets.txt"
+  FAKE_GH_LOG="$_st_tmp/t1.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --repo o/r --platform linux-x86_64 --out-dir "$_st_tmp/o1" --out-env "$_st_tmp/e1" --skip-version-check 2>/dev/null
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.81' "$_st_tmp/e1" || { echo "SELFTEST FAIL t1: expected rc.81" >&2; cat "$_st_tmp/e1" >&2; exit 1; }
+  grep -Fxq 'rc_phase=2' "$_st_tmp/e1" || { echo "SELFTEST FAIL t1: expected rc_phase=2" >&2; exit 1; }
+  if grep -Fq 'simple-bootstrap-1.0.0-rc.82-linux-x86_64.spk' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t1: should not have downloaded rc.82 SPK when manifest declared highest_phase: 1" >&2; exit 1
+  fi
+
+  # Test 2: same phase prefers newest tag (rc.83 PHASE=2 vs rc.81 PHASE=2)
+  printf 'rc-1.0.0-rc.83\nrc-1.0.0-rc.82\nrc-1.0.0-rc.81\n' > "$_st_fx/tags.txt"
+  mkdir -p "$_st_fx/rc-1.0.0-rc.83"
+  mk_fake_spk "$_st_fx/rc-1.0.0-rc.83" "simple-bootstrap-1.0.0-rc.83-linux-x86_64.spk" 2
+  cat > "$_st_fx/rc-1.0.0-rc.83/platform-wide-rc-manifest.sdn" <<'EOF'
+platforms:
+  - platform: linux-x86_64
+    phase: 2
+EOF
+  printf 'platform-wide-rc-manifest.sdn\nsimple-bootstrap-1.0.0-rc.83-linux-x86_64.spk\nsimple-bootstrap-1.0.0-rc.83-linux-x86_64.spk.sha256\n' > "$_st_fx/rc-1.0.0-rc.83/assets.txt"
+  FAKE_GH_LOG="$_st_tmp/t2.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --repo o/r --platform linux-x86_64 --out-dir "$_st_tmp/o2" --out-env "$_st_tmp/e2" --skip-version-check 2>/dev/null
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.83' "$_st_tmp/e2" || { echo "SELFTEST FAIL t2: expected rc.83" >&2; exit 1; }
+  grep -Fxq 'rc_phase=2' "$_st_tmp/e2" || { echo "SELFTEST FAIL t2: expected rc_phase=2" >&2; exit 1; }
+
+  # Test 3: short-circuit at PHASE=4 (does not inspect older tags)
+  printf 'rc-1.0.0-rc.84\nrc-1.0.0-rc.83\nrc-1.0.0-rc.81\n' > "$_st_fx/tags.txt"
+  mkdir -p "$_st_fx/rc-1.0.0-rc.84"
+  mk_fake_spk "$_st_fx/rc-1.0.0-rc.84" "simple-bootstrap-1.0.0-rc.84-linux-x86_64.spk" 4
+  cat > "$_st_fx/rc-1.0.0-rc.84/platform-wide-rc-manifest.sdn" <<'EOF'
+platforms:
+  - platform: linux-x86_64
+    phase: 4
+EOF
+  printf 'platform-wide-rc-manifest.sdn\nsimple-bootstrap-1.0.0-rc.84-linux-x86_64.spk\nsimple-bootstrap-1.0.0-rc.84-linux-x86_64.spk.sha256\n' > "$_st_fx/rc-1.0.0-rc.84/assets.txt"
+  FAKE_GH_LOG="$_st_tmp/t3.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --repo o/r --platform linux-x86_64 --out-dir "$_st_tmp/o3" --out-env "$_st_tmp/e3" --skip-version-check 2>/dev/null
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.84' "$_st_tmp/e3" || { echo "SELFTEST FAIL t3: expected rc.84" >&2; exit 1; }
+  grep -Fxq 'rc_phase=4' "$_st_tmp/e3" || { echo "SELFTEST FAIL t3: expected rc_phase=4" >&2; exit 1; }
+  if grep -Fq 'rc-1.0.0-rc.83' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t3: should have short-circuited before viewing rc.83" >&2; exit 1
+  fi
+
+  # Test 4: manifest-first avoids downloading losing SPKs
+  printf 'rc-1.0.0-rc.83\nrc-1.0.0-rc.82\n' > "$_st_fx/tags.txt"
+  cat > "$_st_fx/rc-1.0.0-rc.82/phase-ladder-release.sdn" <<'EOF'
+platforms:
+  - platform: linux-x86_64
+    highest_phase: 3
+EOF
+  FAKE_GH_LOG="$_st_tmp/t4.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --repo o/r --platform linux-x86_64 --out-dir "$_st_tmp/o4" --out-env "$_st_tmp/e4" --skip-version-check 2>/dev/null
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.82' "$_st_tmp/e4" || { echo "SELFTEST FAIL t4: expected rc.82 (phase 3)" >&2; exit 1; }
+  if grep -Fq 'simple-bootstrap-1.0.0-rc.83-linux-x86_64.spk' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t4: should not have downloaded losing rc.83 SPK" >&2; exit 1
+  fi
+
+  # Test 5: explicit --requested-tag selects only that tag
+  FAKE_GH_LOG="$_st_tmp/t5.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --repo o/r --platform linux-x86_64 --requested-tag rc-1.0.0-rc.83 --out-dir "$_st_tmp/o5" --out-env "$_st_tmp/e5" --skip-version-check 2>/dev/null
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.83' "$_st_tmp/e5" || { echo "SELFTEST FAIL t5: expected requested rc.83" >&2; exit 1; }
+  grep -Fxq 'rc_phase=2' "$_st_tmp/e5" || { echo "SELFTEST FAIL t5: expected rc_phase=2" >&2; exit 1; }
+  if grep -Fq 'release list' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t5: --requested-tag should not list releases" >&2; exit 1
+  fi
+
+  # Test 6: missing platform returns available=false exit 0
+  FAKE_GH_LOG="$_st_tmp/t6.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --repo o/r --platform darwin-arm64 --out-dir "$_st_tmp/o6" --out-env "$_st_tmp/e6" --skip-version-check 2>/dev/null
+  grep -Fxq 'available=false' "$_st_tmp/e6" || { echo "SELFTEST FAIL t6: expected available=false" >&2; exit 1; }
+  grep -Fxq 'rc_phase=0' "$_st_tmp/e6" || { echo "SELFTEST FAIL t6: expected rc_phase=0" >&2; exit 1; }
+
+  # Test 7: --resolve-only picks highest phase from manifests without downloading any SPK
+  printf 'rc-1.0.0-rc.83\nrc-1.0.0-rc.82\n' > "$_st_fx/tags.txt"
+  FAKE_GH_LOG="$_st_tmp/t7.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --resolve-only --repo o/r --platform linux-x86_64 --out-dir "$_st_tmp/o7" --out-env "$_st_tmp/e7" 2>/dev/null
+  grep -Fxq 'available=true' "$_st_tmp/e7" || { echo "SELFTEST FAIL t7: expected available=true" >&2; exit 1; }
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.82' "$_st_tmp/e7" || { echo "SELFTEST FAIL t7: expected rc.82 (phase 3)" >&2; exit 1; }
+  grep -Fxq 'rc_phase=3' "$_st_tmp/e7" || { echo "SELFTEST FAIL t7: expected rc_phase=3" >&2; exit 1; }
+  grep -Fxq 'rc_bin=' "$_st_tmp/e7" || { echo "SELFTEST FAIL t7: expected empty rc_bin" >&2; exit 1; }
+  if grep -Fq '.spk' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t7: --resolve-only should not download any SPK when manifest has phase" >&2; exit 1
+  fi
+
+  # Test 8: --resolve-only --requested-tag resolves from manifest with no release list and no SPK
+  FAKE_GH_LOG="$_st_tmp/t8.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --resolve-only --repo o/r --platform linux-x86_64 --requested-tag rc-1.0.0-rc.83 --out-dir "$_st_tmp/o8" --out-env "$_st_tmp/e8" 2>/dev/null
+  grep -Fxq 'available=true' "$_st_tmp/e8" || { echo "SELFTEST FAIL t8: expected available=true" >&2; exit 1; }
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.83' "$_st_tmp/e8" || { echo "SELFTEST FAIL t8: expected rc.83" >&2; exit 1; }
+  grep -Fxq 'rc_phase=2' "$_st_tmp/e8" || { echo "SELFTEST FAIL t8: expected rc_phase=2" >&2; exit 1; }
+  grep -Fxq 'rc_bin=' "$_st_tmp/e8" || { echo "SELFTEST FAIL t8: expected empty rc_bin" >&2; exit 1; }
+  if grep -Fq 'release list' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t8: --requested-tag should not list releases" >&2; exit 1
+  fi
+  if grep -Fq '.spk' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t8: --resolve-only --requested-tag should not download any SPK when manifest has phase" >&2; exit 1
+  fi
+
+  echo "PASS — select-highest-phase-rc selftest: 8 fixture(s) checked, 0 failures"
+  exit 0
+}
+
+repo=""
+platform=""
+platform_regex=""
+out_dir=""
+requested_tag=""
+tag_regex='^rc-1\.0\.0-rc\.[0-9]+$'
+semver_tags=0
+bin_names="simple-runtime,simple"
+max_tags=12
+out_env=""
+skip_ver=0
+resolve_only=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --selftest) run_selftest ;;
+    --repo) repo=$2; shift 2 ;;
+    --platform) platform=$2; shift 2 ;;
+    --platform-regex) platform_regex=$2; shift 2 ;;
+    --out-dir) out_dir=$2; shift 2 ;;
+    --requested-tag) requested_tag=$2; shift 2 ;;
+    --tag-regex) tag_regex=$2; shift 2 ;;
+    --semver-tags) semver_tags=1; shift ;;
+    --bin-names) bin_names=$2; shift 2 ;;
+    --max-tags) max_tags=$2; shift 2 ;;
+    --out-env) out_env=$2; shift 2 ;;
+    --skip-version-check) skip_ver=1; shift ;;
+    --resolve-only) resolve_only=1; shift ;;
+    *) echo "select-highest-phase-rc: unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$repo" ] && [ -n "$platform" ] && [ -n "$out_dir" ] || {
+  echo "usage: $0 --repo <owner/repo> --platform <plat> --out-dir <dir> [options]" >&2
+  exit 2
+}
+is_uint "$max_tags" && [ "$max_tags" -ge 1 ] || {
+  echo "select-highest-phase-rc: invalid --max-tags: $max_tags" >&2
+  exit 2
+}
+if [ "$semver_tags" -eq 1 ] && [ "$tag_regex" = '^rc-1\.0\.0-rc\.[0-9]+$' ]; then
+  tag_regex='^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$'
+fi
+if [ -z "$platform_regex" ]; then
+  platform_regex="$platform"
+fi
+
+run_selection "$repo" "$platform" "$platform_regex" "$out_dir" "$requested_tag" "$tag_regex" "$semver_tags" "$bin_names" "$max_tags" "$out_env" "$skip_ver" "$resolve_only"

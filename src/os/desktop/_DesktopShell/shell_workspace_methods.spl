@@ -4,11 +4,9 @@ use os.desktop.shell.*
 use common.window_protocol.geometry.{WindowId, Px}
 use common.window_protocol.compositor_methods.{COMP_RESIZE_EVENT}
 use os.userlib.ipc_protocol.{COMP_CLOSE_REQUEST, COMP_FOCUS_CHANGED}
-use os.userlib.syscall_raw.{syscall}
 use os.desktop.app_switcher.{AppCard}
 use os.desktop.notification_center.{Notification}
 
-extern fn unsafe_addr_of(ref: any) -> u64
 
 val _SHELL_SYS_IPC_SEND: u64 = 20u64
 val _SHELL_IPC_COPIED_SERVICE_TAG: u64 = 0xFFFFFFFFFFFFFFFFu64
@@ -34,9 +32,7 @@ fn _shell_push_u64(mut buf: [u8], value: u64):
     buf.push(((value >> 56) & 0xFFu64).to_u8())
 
 fn _shell_ipc_send(dst_port: u64, src_port: u64, data: [u8]):
-    val data_ptr = unsafe_addr_of(data) + 16u64
-    val data_len = data.len().to_u64()
-    syscall(_SHELL_SYS_IPC_SEND, dst_port, src_port, data_ptr, data_len, _SHELL_IPC_COPIED_SERVICE_TAG)
+    wm_shell_ipc_send_bytes(_SHELL_SYS_IPC_SEND, dst_port, src_port, data, _SHELL_IPC_COPIED_SERVICE_TAG)
 
 impl DesktopShell:
     me pin_app(app_id: text, display_name: text, icon: text) -> bool:
@@ -123,7 +119,7 @@ impl DesktopShell:
                 return false
             content = content + line + "\n"
             i = i + 1
-        val wrote = g_vfs_write_file_text(
+        val wrote = wm_shell_vfs_write_text(
             TASKBAR_PIN_LAYOUT_PATH, content
         )
         self.pinned_layout_persisted = wrote
@@ -132,7 +128,7 @@ impl DesktopShell:
         wrote
 
     me load_pinned_layout() -> bool:
-        val content = g_vfs_read_file_text(TASKBAR_PIN_LAYOUT_PATH)
+        val content = wm_shell_vfs_read_text(TASKBAR_PIN_LAYOUT_PATH)
         self.pinned_layout_loaded = true
         if content == "":
             return false
@@ -181,33 +177,33 @@ impl DesktopShell:
         """
         if not self.wm.initialized:
             if self.wm.init():
-                log_info("[desktop] " + "[shell] init: wm service initialized")
+                wm_shell_log_info("[desktop] " + "[shell] init: wm service initialized")
             else:
-                log_info("[desktop] " + "[shell] init: wm service init failed")
+                wm_shell_log_info("[desktop] " + "[shell] init: wm service init failed")
         if not self.launcher_initialized:
             launcher_init()
             _sync_launcher_registry_with_manifests()
             self.launcher_initialized = true
-            log_info("[desktop] " + "[shell] init: launcher initialized")
+            wm_shell_log_info("[desktop] " + "[shell] init: launcher initialized")
         if not self.pinned_layout_loaded:
             self.load_pinned_layout()
-        log_info("[desktop] " + "[shell] init: skipping taskbar (builder DSL unavailable in baremetal)")
-        log_info("[desktop] " + "[shell] init: desktop shell initialized")
+        wm_shell_log_info("[desktop] " + "[shell] init: skipping taskbar (builder DSL unavailable in baremetal)")
+        wm_shell_log_info("[desktop] " + "[shell] init: desktop shell initialized")
 
     me init_baremetal():
         """Initialize the desktop without hosted manifest filesystem reads."""
         if not self.wm.initialized:
             if self.wm.init():
-                log_info("[desktop] " + "[shell] init: wm service initialized")
+                wm_shell_log_info("[desktop] " + "[shell] init: wm service initialized")
             else:
-                log_info("[desktop] " + "[shell] init: wm service init failed")
+                wm_shell_log_info("[desktop] " + "[shell] init: wm service init failed")
         if not self.launcher_initialized:
             launcher_init()
             self.launcher_initialized = true
-            log_info("[desktop] " + "[shell] init: canonical baremetal launcher initialized")
+            wm_shell_log_info("[desktop] " + "[shell] init: canonical baremetal launcher initialized")
         if not self.pinned_layout_loaded:
             self.load_pinned_layout()
-        log_info("[desktop] " + "[shell] init: desktop shell initialized")
+        wm_shell_log_info("[desktop] " + "[shell] init: desktop shell initialized")
 
     me update_taskbar():
         """Refresh the taskbar with current window list and clock."""
@@ -273,6 +269,7 @@ impl DesktopShell:
         if not self.launcher_visible:
             return
         self.compositor.destroy_window(self.launcher_id)
+        self._evict_content_frame(self.launcher_id.to_i64())
         self.launcher_id = 0
         self.launcher_visible = false
         self._admit_wm_full_damage("launcher-close")
@@ -290,9 +287,9 @@ impl DesktopShell:
         val pid = launcher_launch(name)
         if _app_uses_remote_window(name):
             if pid >= 0:
-                log_info("[desktop] " + "[shell] launch_app: waiting for remote window from {name} (PID {pid.to_u64()})")
+                wm_shell_log_info("[desktop] " + "[shell] launch_app: waiting for remote window from {name} (PID {pid.to_u64()})")
             else:
-                log_info("[desktop] " + "[shell] launch_app: launcher spawn failed for {name}")
+                wm_shell_log_info("[desktop] " + "[shell] launch_app: launcher spawn failed for {name}")
         else:
             # Calculate cascading position
             val win_count = self.compositor.window_count()
@@ -317,7 +314,7 @@ impl DesktopShell:
                 self.wm.register_window_owner_with_identity(wid, 0, process_id, app_id)
                 launcher_note_window_opened(process_id)
             else:
-                log_info("[desktop] " + "[shell] launch_app: launcher spawn failed for {name}, keeping local window only")
+                wm_shell_log_info("[desktop] " + "[shell] launch_app: launcher spawn failed for {name}, keeping local window only")
 
         # Close launcher if open
         if self.launcher_visible:
@@ -327,40 +324,44 @@ impl DesktopShell:
 
     me materialize_process_launch(name: text, pid: u64) -> bool:
         """Materialize a filesystem-created process into compositor windows."""
-        log_info("[desktop] " + "[shell] materialize-process:start name={name} pid={pid}")
+        wm_shell_log_info("[desktop] " + "[shell] materialize-process:start name={name} pid={pid}")
         if pid == 0:
             return false
-        log_info("[desktop] " + "[shell] materialize-process:lookup-app-id:start pid={pid}")
+        wm_shell_log_info("[desktop] " + "[shell] materialize-process:lookup-app-id:start pid={pid}")
         var app_id = launcher_get_process_app_id_for_pid(pid)
-        log_info("[desktop] " + "[shell] materialize-process:lookup-app-id:end pid={pid} app_id={app_id}")
+        wm_shell_log_info("[desktop] " + "[shell] materialize-process:lookup-app-id:end pid={pid} app_id={app_id}")
         if app_id == "":
             if name == "Simple Browser":
                 app_id = "/sys/apps/simple_browser"
             else:
                 app_id = _fallback_app_id_for_name(name)
-            log_info("[desktop] " + "[shell] materialize-process:fallback-app-id pid={pid} app_id={app_id}")
+            wm_shell_log_info("[desktop] " + "[shell] materialize-process:fallback-app-id pid={pid} app_id={app_id}")
         elif name == "Simple Browser":
             app_id = "/sys/apps/simple_browser"
         if app_id == "":
             return false
         if name == "Simple Browser":
-            log_info("[desktop] " + "[shell] simple-browser-fallback:start pid={pid}")
-            val wid = self.compositor.add_surface("Simple Browser", 120, 90, 920, 640)
-            log_info("[desktop] " + "[shell] simple-browser-fallback:create-window pid={pid} wid={wid.value}")
-            if wid.value == 0:
-                log_info("[desktop] " + "[shell] simple-browser-fallback:create-result pid={pid} created=false reason=create-window wid=0")
+            wm_shell_log_info("[desktop] " + "[shell] simple-browser-fallback:start pid={pid}")
+            val wid_i64 = self.compositor.compositor_materialize_process_surface_scalar(
+                "Simple Browser", 120, 90, 760, 500, pid.to_i64(), app_id,
+                self.browser_tool.render_html()
+            )
+            wm_shell_log_info("[desktop] " + "[shell] simple-browser-fallback:create-window pid={pid} wid={wid_i64}")
+            if wid_i64 <= 0:
+                wm_shell_log_info("[desktop] " + "[shell] simple-browser-fallback:create-result pid={pid} created=false reason=create-window wid=0")
                 return false
-            self.compositor.set_window_identity(wid.value.to_i32(), pid.to_i64(), app_id)
+            val wid = WindowId(value: wid_i64.to_u64())
+            self.compositor.focus_window(wid_i64.to_i32())
             self.wm.shadow_window_id = wid.value
             self.wm.shadow_owner_port = 0
             self.wm.shadow_process_id = pid
             self.wm.shadow_app_id = app_id
             self.wm.shadow_active = true
             launcher_note_window_opened(pid)
-            log_info("[desktop] " + "[shell] simple-browser-fallback:create-result pid={pid} created=true wid={wid.value}")
-            log_info("[desktop] " + "[simple_browser] window_created app_id={app_id} wid={wid.value} title=Simple Browser mode=filesystem-process pid={pid}")
-            log_info("[desktop] " + "[simple_browser] page_rendered app_id={app_id} wid={wid.value} page=about:network renderer=simple_web mode=filesystem-process pid={pid}")
-            log_info("[desktop] " + "[shell] simple-browser-fallback:end pid={pid}")
+            wm_shell_log_info("[desktop] " + "[shell] simple-browser-fallback:create-result pid={pid} created=true wid={wid.value}")
+            wm_shell_log_info("[desktop] " + "[simple_browser] window_created app_id={app_id} wid={wid.value} title=Simple Browser mode=filesystem-process pid={pid}")
+            wm_shell_log_info("[desktop] " + "[simple_browser] page_rendered app_id={app_id} wid={wid.value} page={self.browser_tool.url} renderer=simple_web mode=filesystem-process pid={pid}")
+            wm_shell_log_info("[desktop] " + "[shell] simple-browser-fallback:end pid={pid}")
             return true
         match name:
             case "Browser Demo":
@@ -380,13 +381,13 @@ impl DesktopShell:
                 self.register_materialized_window(hello_wid, pid, app_id)
                 true
             case "Editor":
-                log_raw_println("[desktop-e2e] editor-launch:start pid={pid} app=editor")
+                wm_shell_log_raw_println("[desktop-e2e] editor-launch:start pid={pid} app=editor")
                 val editor_wid = self.compositor.add_surface("Editor", 140, 100, 760, 420)
                 if editor_wid.value == 0:
-                    log_raw_println("[desktop-e2e] editor-launch:fail pid={pid} reason=create_window_failed")
+                    wm_shell_log_raw_println("[desktop-e2e] editor-launch:fail pid={pid} reason=create_window_failed")
                     return false
                 self.register_materialized_window(editor_wid, pid, app_id)
-                log_raw_println("[desktop-e2e] editor-launch:ok pid={pid} app=editor mode=filesystem-process")
+                wm_shell_log_raw_println("[desktop-e2e] editor-launch:ok pid={pid} app=editor mode=filesystem-process")
                 true
             case _:
                 val wid = self.compositor.add_surface(name, 80, 80, 640, 400)
@@ -437,18 +438,18 @@ impl DesktopShell:
             y = 180
             width = 400
             height = 240
-        log_raw_println("[surface-materialize] begin kind={app_kind} pid={pid}")
+        wm_shell_log_raw_println("[surface-materialize] begin kind={app_kind} pid={pid}")
         var next_compositor = self.compositor
         val window_id = next_compositor.compositor_materialize_process_surface_scalar(title, x, y, width, height, pid as i64, app_id, content)
         if window_id <= 0:
-            log_raw_println("[surface-materialize] failed kind={app_kind} pid={pid} reason=create")
+            wm_shell_log_raw_println("[surface-materialize] failed kind={app_kind} pid={pid} reason=create")
             return false
         self.compositor = next_compositor
         launcher_note_window_opened(pid)
         # Bind before interpolating — a two-level field+method chain inside an
         # f-string is the erased-receiver dispatch shape.
         val owned_count = self.process_owned_surface_count_scalar()
-        log_raw_println("[surface-materialize] committed kind={app_kind} pid={pid} wid={window_id} count={owned_count} content_len={content.len()}")
+        wm_shell_log_raw_println("[surface-materialize] committed kind={app_kind} pid={pid} wid={window_id} count={owned_count} content_len={content.len()}")
         true
 
     me handle_shortcut(modifier: text, key: text, baremetal: bool):
@@ -463,6 +464,8 @@ impl DesktopShell:
         for shortcut in self.shortcuts:
             if shortcut.modifier == modifier and shortcut.key == key:
                 val action = shortcut.action
+                if wm_key_log_enabled():
+                    wm_shell_serial_println("[wm-key-received] shell shortcut={modifier}+{key} action={action}")
                 if action.starts_with("launch_"):
                     val app_name = action.slice(7, action.len())
                     if baremetal:
@@ -503,9 +506,9 @@ impl DesktopShell:
             "aqua_dark"
         else:
             "liquid_dark"
-        val _snap = install_generated_simpleos_wm_theme_by_id(next_id)
+        val _snap = wm_theme_install(next_id)
         val _d = self._admit_wm_full_damage("wm-theme-cycle")
-        serial_println("[wm-theme] switched theme_id={next_id}")
+        wm_shell_serial_println("[wm-theme] switched theme_id={next_id}")
 
     fn _current_focused_window_id() -> u64:
         val idx = self.compositor.focused_idx
@@ -637,7 +640,31 @@ impl DesktopShell:
                 self._emit_focus_changed_for_port(new_wid, new_port, true)
         self.last_focused_window_id = new_wid
 
+    fn _tracked_surfaces_are_current() -> bool:
+        if self.tracked_window_ids.len() != self.compositor.surfaces.len():
+            return false
+        var i: i64 = 0
+        while i < self.tracked_window_ids.len():
+            val wid = self.compositor.surfaces[i].id.to_u64()
+            if self.tracked_window_ids[i] != wid:
+                return false
+            val wm_port = self.wm.find_owner(wid)
+            if self.tracked_owner_ports[i] != (if wm_port > 0u64: wm_port else: self.compositor.surfaces[i].owner_port):
+                return false
+            val wm_pid = self.wm.window_owner_process_id(wid)
+            val own_pid = self.compositor.surfaces[i].process_id
+            val s_pid = if own_pid > 0: own_pid.to_u64() else: 0u64
+            if self.tracked_process_ids[i] != (if wm_pid > 0u64: wm_pid else: s_pid):
+                return false
+            if self.tracked_widths[i] != self.compositor.surfaces[i].width or self.tracked_heights[i] != self.compositor.surfaces[i].height:
+                return false
+            i = i + 1
+        true
+
     me _snapshot_tracked_surfaces():
+        if self._tracked_surfaces_are_current():
+            self.last_focused_window_id = self._current_focused_window_id()
+            return
         var ids: [u64] = []
         var ports: [u64] = []
         var pids: [u64] = []
@@ -675,11 +702,14 @@ impl DesktopShell:
                     launcher_note_window_closed(old_pid)
                 val _d = self._admit_wm_window_damage(old_wid, 0u64, "window-close")
             else:
-                val s = self.compositor.surfaces[cur_idx]
-                if s.width != self.tracked_widths[i] or s.height != self.tracked_heights[i]:
+                # By field, here and in the snapshot: a copy of a surface stays in the
+                # heap, and both run on every input pass, so on every pointer move.
+                val now_w = self.compositor.surfaces[cur_idx].width
+                val now_h = self.compositor.surfaces[cur_idx].height
+                if now_w != self.tracked_widths[i] or now_h != self.tracked_heights[i]:
                     val eff_port = if old_port > 0u64: old_port else: self._resolve_owner_port(old_wid)
                     if eff_port > 0u64:
-                        self._emit_resize_event_for_port(old_wid, eff_port, s.width, s.height)
+                        self._emit_resize_event_for_port(old_wid, eff_port, now_w, now_h)
                     val _d = self._admit_wm_window_damage(old_wid, 0u64, "window-resize")
             i = i + 1
         val new_focused_wid = self._current_focused_window_id()
@@ -789,7 +819,7 @@ impl DesktopShell:
         var next_compositor = self.compositor
         next_compositor.destroy_window(window_id.to_i32())
         self.compositor = next_compositor
-        self._evict_baremetal_web_cache(window_id.to_i64())
+        self._evict_content_frame(window_id.to_i64())
         self.wm.remove_owner(window_id)
         if process_id > 0u64:
             launcher_note_window_closed(process_id)
@@ -976,7 +1006,7 @@ impl DesktopShell:
         ):
             if action.src_port > 0 and self.wm.initialized:
                 self.wm.send_status_reply(action.src_port, WM_STATUS_ERROR.value)
-            log_warn(
+            wm_shell_log_warn(
                 "[desktop] [shell] denied cross-owner WM action " +
                 "kind={action.kind} window={action.window_id}"
             )
@@ -992,14 +1022,14 @@ impl DesktopShell:
                         app_id = launcher_app_id
                 val create_action = wm_action_with_app_id(action, app_id)
                 if action.title == "Simple Browser":
-                    log_info("[desktop] " + "[shell] create_window:start pid={action.process_id} src_port={action.src_port} app_id={app_id}")
+                    wm_shell_log_info("[desktop] " + "[shell] create_window:start pid={action.process_id} src_port={action.src_port} app_id={app_id}")
                 val create_result = apply_wm_action_to_compositor(self.compositor, create_action)
                 self.compositor = create_result.compositor
                 val wid = WindowId(value: create_result.window_id)
                 if action.title == "Simple Browser":
-                    log_info("[desktop] " + "[shell] create_window:created pid={action.process_id} wid={wid.value}")
+                    wm_shell_log_info("[desktop] " + "[shell] create_window:created pid={action.process_id} wid={wid.value}")
                 if action.title == "Simple Browser":
-                    log_info("[desktop] " + "[shell] create_window:identity pid={action.process_id} wid={wid.value}")
+                    wm_shell_log_info("[desktop] " + "[shell] create_window:identity pid={action.process_id} wid={wid.value}")
                 self.wm.register_window_owner_with_identity(
                     wid,
                     action.owner_port,
@@ -1007,12 +1037,12 @@ impl DesktopShell:
                     app_id
                 )
                 if action.title == "Simple Browser":
-                    log_info("[desktop] " + "[shell] create_window:wm-owner pid={action.process_id} wid={wid.value}")
+                    wm_shell_log_info("[desktop] " + "[shell] create_window:wm-owner pid={action.process_id} wid={wid.value}")
                 if action.process_id > 0:
                     launcher_note_window_opened(action.process_id)
                 if action.src_port > 0 and self.wm.initialized:
                     if action.title == "Simple Browser":
-                        log_info("[desktop] " + "[shell] create_window:reply pid={action.process_id} wid={wid.value} dst_port={action.src_port}")
+                        wm_shell_log_info("[desktop] " + "[shell] create_window:reply pid={action.process_id} wid={wid.value} dst_port={action.src_port}")
                     self.wm.send_create_reply(action.src_port, wid)
                 val new_wid = self._current_focused_window_id()
                 if new_wid != prev_wid and prev_wid > 0u64:
@@ -1021,7 +1051,7 @@ impl DesktopShell:
                     self.last_focused_window_id = new_wid
                 val _d = self._admit_wm_window_damage(wid.value, 0u64, "create-window")
                 self._snapshot_tracked_surfaces()
-                log_info("[desktop] " + "[shell] Created window {wid} for port {action.src_port}: '{action.title}'")
+                wm_shell_log_info("[desktop] " + "[shell] Created window {wid} for port {action.src_port}: '{action.title}'")
             "create_web_window":
                 # Wave 3 apply-side: treat a web-window exactly like a
                 # regular window for placement / ownership; the rect is
@@ -1056,7 +1086,7 @@ impl DesktopShell:
                     self.last_focused_window_id = new_wid
                 val _d = self._admit_wm_window_damage(web_wid.value, 0u64, "create-web-window")
                 self._snapshot_tracked_surfaces()
-                log_info("[desktop] " + "[shell] Created web window {web_wid} for port {action.src_port}: url='{action.content}'")
+                wm_shell_log_info("[desktop] " + "[shell] Created web window {web_wid} for port {action.src_port}: url='{action.content}'")
             "destroy_window":
                 val process_id = self.wm.window_owner_process_id(action.window_id)
                 val owner_port = self._resolve_owner_port(action.window_id)
@@ -1073,12 +1103,13 @@ impl DesktopShell:
                         self.wm.send_status_reply(
                             action.src_port, WM_STATUS_ERROR.value
                         )
-                    log_warn(
+                    wm_shell_log_warn(
                         "[desktop] [shell] compositor rejected destroy " +
                         "window={action.window_id}"
                     )
                     return
                 self.compositor = destroy_result.compositor
+                self._evict_content_frame(action.window_id.to_i64())
                 self.wm.remove_owner(action.window_id)
                 if process_id > 0:
                     launcher_note_window_closed(process_id)
@@ -1103,7 +1134,7 @@ impl DesktopShell:
                     self.wm.send_status_reply(action.src_port, 0)
                 val _d = self._admit_wm_window_damage(action.window_id, 0u64, "destroy-window")
                 self._snapshot_tracked_surfaces()
-                log_info("[desktop] " + "[shell] Destroyed window {action.window_id}")
+                wm_shell_log_info("[desktop] " + "[shell] Destroyed window {action.window_id}")
             "focus":
                 val prev_wid = self._current_focused_window_id()
                 val prev_port = self._resolve_owner_port(prev_wid)
@@ -1172,6 +1203,6 @@ impl DesktopShell:
                 self._snapshot_tracked_surfaces()
                 if action.src_port > 0 and self.wm.initialized:
                     self.wm.send_status_reply(action.src_port, 0)
-                log_info("[desktop] " + "[shell] Applied tree update for window {action.window_id}")
+                wm_shell_log_info("[desktop] " + "[shell] Applied tree update for window {action.window_id}")
             _:
                 pass_dn

@@ -1,0 +1,87 @@
+# Purpose and audience: compiler engineers verifying that `path_basename` in
+# `sysinfo_ops` (string replace/split + indexed branch join) lowers through
+# `ssa_alloca_transform_blocks` and `MirToLlvm` with zero duplicate SSA defs.
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @cover src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl
+# @cover src/lib/nogc_sync_mut/io/sysinfo_ops.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: `sysinfo_ops.path_basename` MIR -> LLVM SSA uniqueness
+
+Verifies that `path_basename` (string `.replace` + `.split` + `if parts.len() > 0`
+indexed join) slots cleanly through `ssa_alloca_transform_blocks` and translates
+through `MirToLlvm.translate_module` in both default and bootstrap modes with:
+- `ssa_alloca_transform_blocks(...).applied == true`
+- `llvm_first_duplicate_ssa_def(ir) == ""` (no duplicate `%l5` or any other SSA def)
+- no `llvm-emitter-ssa-violation` or `compile error` emitted in IR
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:codegen
+# @tag:llvm
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.mir_to_llvm.{MirToLlvm, llvm_first_duplicate_ssa_def}
+use compiler.mir_opt.var_reassign_ssa.{ssa_alloca_transform_blocks}
+use std.io_runtime.{file_read}
+
+val PATH_BASENAME_SRC =
+    "fn path_basename(path: text) -> text:\n" +
+    "    val normalized = path.replace(\":\", \"/\")\n" +
+    "    val parts = normalized.split(\"/\")\n" +
+    "    if parts.len() > 0:\n" +
+    "        parts[parts.len() - 1]\n" +
+    "    else:\n" +
+    "        path\n"
+
+fn verify_module_ssa(src: text, file: text, module_name: text):
+    val parsed = parse_full_frontend(src, file, module_name, Logger(level: 0))
+    var hl = HirLowering.with_filename(file)
+    val hir_mod = hl.lower_module(parsed)
+    expect(hl.errors.len()).to_equal(0)
+
+    var ml = MirLowering.new_for_target(hir_mod.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir_mod = ml.lower_module(hir_mod)
+    expect(mir_mod.functions.len() >= 1).to_equal(true)
+
+    var checked_fn = false
+    for f in mir_mod.functions.values():
+        if f.name.contains("path_basename"):
+            val res = ssa_alloca_transform_blocks(f.blocks, f.locals, f.entry_block)
+            expect(res.applied).to_equal(true)
+            expect(res.reason).to_equal("ready")
+            checked_fn = true
+    expect(checked_fn).to_equal(true)
+
+    var ll_default = MirToLlvm.create(module_name, CodegenTarget.X86_64, nil)
+    val ir_default = ll_default.translate_module(mir_mod)
+    expect(llvm_first_duplicate_ssa_def(ir_default)).to_equal("")
+    expect(ir_default.contains("llvm-emitter-ssa-violation")).to_equal(false)
+    expect(ir_default.contains("compile error")).to_equal(false)
+    expect(ir_default.contains("path_basename")).to_equal(true)
+
+    var ll_boot = MirToLlvm.create(module_name, CodegenTarget.X86_64, nil)
+    ll_boot.set_group_bootstrap_mode(true)
+    val ir_boot = ll_boot.translate_module(mir_mod)
+    expect(llvm_first_duplicate_ssa_def(ir_boot)).to_equal("")
+    expect(ir_boot.contains("llvm-emitter-ssa-violation")).to_equal(false)
+    expect(ir_boot.contains("compile error")).to_equal(false)
+    expect(ir_boot.contains("path_basename")).to_equal(true)
+
+describe "sysinfo_ops.path_basename MIR -> LLVM SSA uniqueness":
+    it "slots standalone path_basename via ssa_alloca_transform_blocks with unique SSA defs":
+        verify_module_ssa(PATH_BASENAME_SRC, "testdata/sysinfo_path_basename_ssa.spl", "sysinfo_path_basename_ssa")
+
+    it "slots real src/lib/nogc_sync_mut/io/sysinfo_ops.spl with unique SSA defs":
+        val real_src = file_read("src/lib/nogc_sync_mut/io/sysinfo_ops.spl")
+        expect(real_src.contains("pub fn path_basename")).to_equal(true)
+        verify_module_ssa(real_src, "src/lib/nogc_sync_mut/io/sysinfo_ops.spl", "lib.nogc_sync_mut.io.sysinfo_ops")

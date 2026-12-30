@@ -1,0 +1,108 @@
+"""An unannotated method parameter is `any` to the method body, so every caller
+must pass a tagged word: for a trait method on `i64`, a trait method on a class
+and an inherent method, called from the same file or from another one. A field declared `any` holds a tagged
+word as well, whatever was stored in it."""
+
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+val OWNER: text = "trait Shown:\n    fn shown(e)\n\nimpl Shown for i64:\n    fn shown(e):\n        print \"a\"\n\nclass P:\n    k: i64\n\n    me inner(e, n: i64):\n        print \"b\"\n\nimpl Shown for P:\n    fn shown(e):\n        print \"c\"\n"
+val SCALAR: text = "    val x: i64 = 5\n    x.shown(7)\n    0\n"
+val OBJECT: text = "    P(k: 1).shown(7)\n    0\n"
+val INHERENT: text = "    var p = P(k: 1)\n    p.inner(7, 8)\n    0\n"
+val NAMED: text = "    var p = P(k: 1)\n    p.inner(n: 8, e: 7)\n    0\n"
+val FIELD: text = "class A:\n    a: any\n\n"
+
+fn tagged_ints(sources: [text]) -> i64:
+    """Calls that tag an integer in `probe`, a function of the last source."""
+    probe_calls(sources, "rt_value_int")
+
+fn probe_calls(sources: [text], name: text) -> i64:
+    val names = ["a.owner", "a.user"]
+    val paths = ["a/owner.spl", "a/user.spl"]
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    var asts: [ParserModule] = []
+    for i in 0..sources.len():
+        val ast = parse_full_frontend(sources[i], paths[i], names[i], Logger(level: 0))
+        modules[names[i]] = ast
+        asts.push(ast)
+        files.push(SourceFile(path: paths[i], content: sources[i], module_name: names[i]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    for i in 0..sources.len():
+        var lowering = hirlowering_for_module(paths[i], surfaces)
+        hirs.push(lowering.lower_module(asts[i]))
+    val last = sources.len() - 1
+    var lowering = MirLowering.new(hirs[last].symbols)
+    lowering.trait_impl_closure_complete = true
+    val mir = lowering.lower_module(hirs[last], if last == 1: [hirs[0]] else: [])
+    var count = 0
+    for key in mir.functions.keys():
+        val function: MirFunction = mir.functions[key]
+        if function.name.ends_with("probe"):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    if "{inst.kind}".contains(name): count = count + 1
+    count
+
+fn one_file(body: text) -> i64:
+    tagged_ints([OWNER + "\nfn probe() -> i64:\n" + body])
+
+fn two_files(body: text) -> i64:
+    tagged_ints([OWNER + "\nexport Shown, P\n", "use a.owner.\{Shown, P\}\n\nfn probe() -> i64:\n" + body])
+
+describe "unannotated method parameter":
+    it "gets a tagged word from a trait method on i64":
+        expect(one_file(SCALAR)).to_equal(1)
+        expect(two_files(SCALAR)).to_equal(1)
+
+    it "gets a tagged word from a trait method on a class":
+        expect(one_file(OBJECT)).to_equal(1)
+        expect(two_files(OBJECT)).to_equal(1)
+
+    it "gets a tagged word from an inherent method, whose typed parameter stays raw":
+        expect(one_file(INHERENT)).to_equal(1)
+        expect(two_files(INHERENT)).to_equal(1)
+
+    it "gets a tagged word from a named argument, in any order":
+        expect(one_file(NAMED)).to_equal(1)
+        expect(two_files(NAMED)).to_equal(1)
+
+describe "field declared any":
+    it "tags a stored integer and decodes it for a typed reader":
+        val source = FIELD + "fn probe(n: i64) -> i64:\n    var h = A(a: n)\n    h.a = n\n    h.a\n"
+        expect(tagged_ints([source])).to_equal(2)
+        expect(probe_calls([source], "rt_value_as_int")).to_equal(1)
+
+    it "stores the word of an untyped parameter as it is":
+        val source = FIELD + "fn probe(n) -> i64:\n    val h = A(a: n)\n    h.a\n"
+        expect(tagged_ints([source])).to_equal(0)
+        expect(probe_calls([source], "rt_value_as_int")).to_equal(1)
+
+    it "combines a compound assignment from the tags":
+        val source = FIELD + "fn probe(n):\n    var h = A(a: n)\n    h.a -= 1\n"
+        expect(probe_calls([source], "rt_any_sub")).to_equal(1)
+
+    it "tags a declared default":
+        val source = "class A:\n    k: i64\n    a: any = 5\n\nfn probe() -> i64:\n    val h = A(k: 1)\n    h.a\n"
+        expect(tagged_ints([source])).to_equal(1)
+        expect(probe_calls([source], "rt_value_as_int")).to_equal(1)
+
+    it "decodes for a `mut` parameter and tags what it writes back":
+        val source = FIELD + "fn bump(x: mut i64):\n    x = x + 1\n\nfn probe(n):\n    var h = A(a: n)\n    bump(h.a)\n"
+        expect(probe_calls([source], "rt_value_as_int")).to_equal(1)
+        expect(tagged_ints([source])).to_equal(1)

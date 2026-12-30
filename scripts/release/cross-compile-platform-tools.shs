@@ -12,8 +12,8 @@
 #
 # Canonical tool sets (--tools):
 #   mcp           : simple_mcp_server, simple_lsp_mcp_server, serial_mcp, t32_mcp, t32_lsp_mcp
-#   core          : simple_mcp_server, simple_lsp_mcp_server, simple_test_runner,
-#                   simple_build_runner, simple_interpreter
+#   core          : simple_mcp_server, simple_lsp_mcp_server, simple-lsp,
+#                   simple_test_runner, simple_build_runner, simple_interpreter
 #   caret         : caret, caret_suite, cs
 #   devhub        : devhub
 #   caret_devhub  : caret, caret_suite, cs, devhub
@@ -26,8 +26,9 @@
 #                   libsimple_tooling_kernel, libsimple_smux
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
 #   all           : real in-tree SDK/core/MCP/extended/ide_libs
-#                   (simple_mcp_server, simple_lsp_mcp_server, simple_test_runner,
-#                    simple_build_runner, simple_interpreter, spm, serial_mcp, sj,
+#                   (simple_mcp_server, simple_lsp_mcp_server, simple-lsp,
+#                    simple_test_runner, simple_build_runner, simple_interpreter,
+#                    spm, simple_lint, simple_doc_coverage, serial_mcp, sj,
 #                    cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli + ide_libs; excludes
 #                    moved split-repo apps such as llm_caret, browser, ide,
 #                    devhub, dev_server, which remain available via explicit
@@ -38,10 +39,13 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 # shellcheck source=../lib/host.shs
 . "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+# shellcheck source=./lib/cc-link-guard.shs
+. "$SCRIPT_DIR/lib/cc-link-guard.shs"
 
 ALL_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 windows-x86_64-msvc darwin-arm64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 MCP_TOOLS="simple_mcp_server,simple_lsp_mcp_server,serial_mcp,t32_mcp,t32_lsp_mcp"
-CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,spm"
+CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple-lsp,simple_test_runner,simple_build_runner,simple_interpreter,spm,simple_smf_run"
+SDK_TOOLS="simple_build_runner,simple_test_runner,spm,simple_lint,simple_doc_coverage,simple_smf_run"
 CARET_TOOLS="caret,caret_suite,cs"
 DEVHUB_TOOLS="devhub"
 CARET_DEVHUB_TOOLS="caret,caret_suite,cs,devhub"
@@ -49,7 +53,7 @@ IDE_LIB_TOOLS="libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_k
 CARET_SUITE_TOOLS="caret_suite,cs"
 CARET_SUITE_FULL_TOOLS="caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,$IDE_LIB_TOOLS"
 MACOS_SANDBOX_TOOLS="macos_sandbox_worker,macos_sandbox_host"
-ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,spm,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,$IDE_LIB_TOOLS"
+ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple-lsp,simple_test_runner,simple_build_runner,simple_interpreter,spm,simple_lint,simple_doc_coverage,simple_smf_run,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,$IDE_LIB_TOOLS"
 
 usage() {
   cat <<'EOF'
@@ -69,7 +73,7 @@ Options:
   --variant <mode>           release (default) | debug
   --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
   --threads <N>              Build worker threads (default: 2)
-  --file-workers <0|1>       Per-file workers: 1 (per-file file -> obj default on all platforms) | 0 (phased debug-only; requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
+  --file-workers <1>         Per-file workers: 1 (per-file file -> obj only; phased HIR/MIR/OBJ is permanently disabled)
   --library-units            Enable static library-unit archive/cache linking
   --no-library-units         Use flat src -> .o per-file linking (default)
   --stream-log               Tee compiler output live to stdout while writing logs
@@ -233,6 +237,7 @@ resolve_tools_csv() {
     case "$_tok" in
       all) _exp="$ALL_TOOLS" ;;
       core) _exp="$CORE_TOOLS" ;;
+      sdk) _exp="$SDK_TOOLS" ;;
       mcp) _exp="$MCP_TOOLS" ;;
       caret) _exp="$CARET_TOOLS" ;;
       devhub) _exp="$DEVHUB_TOOLS" ;;
@@ -274,6 +279,11 @@ resolve_tool() {
       TOOL_ENTRY="src/app/simple_lsp_mcp/main.spl"
       TOOL_KIND="mcp"
       ;;
+    simple-lsp|simple_lsp_server)
+      # `simple lsp` launches this sibling executable directly instead of compiling ~780 modules from source.
+      TOOL_ENTRY="src/app/lsp/main.spl"
+      TOOL_KIND="lsp"
+      ;;
     simple_test_runner)
       TOOL_ENTRY="src/app/test_runner_new/main.spl"
       TOOL_KIND="cli"
@@ -285,6 +295,9 @@ resolve_tool() {
       ;;
     simple_build_runner)
       TOOL_ENTRY="src/app/buildrunner/main.spl"
+      # The portable entry refuses every explicit root on Windows: only this one
+      # has the native reparse-point check and worker launcher.
+      case "${T_FAMILY:-}" in windows-*) TOOL_ENTRY="src/app/buildrunner/windows_main.spl" ;; esac
       TOOL_KIND="cli"
       ;;
     simple_interpreter)
@@ -395,6 +408,25 @@ resolve_tool() {
       else
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
       fi
+      ;;
+    simple_lint)
+      # `simple lint|fmt|fix` run this executable from the compiler's directory.
+      TOOL_ENTRY="src/app/cli/lint_entry.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    simple_doc_coverage)
+      # optional_tool_dispatch_v1.spl's entry for `simple doc-coverage`.
+      TOOL_ENTRY="src/app/stats/doc_coverage_dynamic.spl"
+      TOOL_KIND="cli"
+      ;;
+    simple_smf_run)
+      TOOL_ENTRY="src/app/smf_run/main.spl"
+      TOOL_KIND="cli"
       ;;
     simple_browser)
       # Backend-only by default: text/json render needs no window; the winit
@@ -567,6 +599,9 @@ write_linux_cc_wrapper() {
   _wrapper=$1
   _llvm_bin=$2
   _host_plat=$(host_platform_id)
+  _lock_root="${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}"
+  _ljobs="${SIMPLE_RELEASE_LINK_JOBS:-1}"
+  _lthreads="${SIMPLE_RELEASE_LINK_THREADS:-1}"
   mkdir -p "$(dirname -- "$_wrapper")"
   case "$T_FAMILY" in
     windows-mingw)
@@ -574,11 +609,8 @@ write_linux_cc_wrapper() {
         echo "cross-compile-platform-tools: missing llvm-mingw UCRT toolchain for $T_PLATFORM" >&2
         return 1
       }
-      cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_mingw/bin/clang" --target=$T_CLANG_TRIPLE -fuse-ld=lld "\$@"
-EOF
-      chmod +x "$_wrapper"
+      write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+        "$_mingw/bin/clang" "--target=$T_CLANG_TRIPLE" -fuse-ld=lld
       CC_PATH_PREFIX="$_mingw/bin:$_llvm_bin"
       ;;
     freebsd)
@@ -586,20 +618,15 @@ EOF
         echo "cross-compile-platform-tools: missing FreeBSD sysroot for $T_PLATFORM" >&2
         return 1
       }
-      cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS --sysroot="$_fbsd_sr" -fuse-ld=lld "\$@"
-EOF
-      chmod +x "$_wrapper"
+      # shellcheck disable=SC2086
+      write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+        "$_llvm_bin/clang" "--target=$T_CLANG_TRIPLE" $T_EXTRA_CFLAGS "--sysroot=$_fbsd_sr" -fuse-ld=lld
       CC_PATH_PREFIX="$_llvm_bin"
       ;;
     linux)
       if [ "$_host_plat" = "$T_PLATFORM" ]; then
-        cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" -fuse-ld=lld "\$@"
-EOF
-        chmod +x "$_wrapper"
+        write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+          "$_llvm_bin/clang" -fuse-ld=lld
         CC_PATH_PREFIX="$_llvm_bin"
       else
         _sr=$(discover_linux_sysroot) || {
@@ -615,11 +642,11 @@ EOF
         [ "$_sr" = "/" ] || _sr_flag="--sysroot=$_sr"
         _gcc_flags=""
         [ -z "$_gccdir" ] || _gcc_flags="-B$_gccdir -L$_gccdir"
-        cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS -fuse-ld=lld $_sr_flag -B$_sr_prefix/usr/$T_GNU_MULTIARCH/lib $_gcc_flags -L$_sr_prefix/usr/$T_GNU_MULTIARCH/lib -isystem $_sr_prefix/usr/$T_GNU_MULTIARCH/include "\$@"
-EOF
-        chmod +x "$_wrapper"
+        # shellcheck disable=SC2086
+        write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+          "$_llvm_bin/clang" "--target=$T_CLANG_TRIPLE" $T_EXTRA_CFLAGS -fuse-ld=lld $_sr_flag \
+          "-B$_sr_prefix/usr/$T_GNU_MULTIARCH/lib" $_gcc_flags \
+          "-L$_sr_prefix/usr/$T_GNU_MULTIARCH/lib" -isystem "$_sr_prefix/usr/$T_GNU_MULTIARCH/include"
         CC_PATH_PREFIX="$_llvm_bin"
       fi
       ;;
@@ -723,6 +750,21 @@ run_selftest() {
   for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS,$DEVHUB_TOOLS,$CARET_SUITE_FULL_TOOLS,simple_dev_server,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
     resolve_tool "$_t" || { echo "SELFTEST FAIL: rejected tool $_t" >&2; exit 1; }
   done
+  # The slim compiler runs lint/fmt/fix and doc-coverage as sibling executables,
+  # so they are SDK tools of the default catalog.
+  for _pair in simple_lint:src/app/cli/lint_entry.spl simple_doc_coverage:src/app/stats/doc_coverage_dynamic.spl; do
+    case ",$ALL_TOOLS," in *",${_pair%%:*},"*) ;; *) echo "SELFTEST FAIL: ${_pair%%:*} missing from ALL_TOOLS" >&2; exit 1 ;; esac
+    resolve_tool "${_pair%%:*}" && [ "$TOOL_ENTRY" = "${_pair#*:}" ] && [ "$TOOL_KIND" = cli ] || {
+      echo "SELFTEST FAIL: ${_pair%%:*} must build ${_pair#*:} (got ${TOOL_ENTRY:-none})" >&2; exit 1; }
+  done
+  case ",$ALL_TOOLS," in *,simple-lsp,*) ;; *) echo "SELFTEST FAIL: simple-lsp missing from ALL_TOOLS" >&2; exit 1 ;; esac
+  case ",$CORE_TOOLS," in *,simple-lsp,*) ;; *) echo "SELFTEST FAIL: simple-lsp missing from CORE_TOOLS" >&2; exit 1 ;; esac
+  resolve_tool simple-lsp && [ "$TOOL_ENTRY" = "src/app/lsp/main.spl" ] && [ "$TOOL_KIND" = lsp ] || {
+    echo "SELFTEST FAIL: simple-lsp must build src/app/lsp/main.spl as lsp (got ${TOOL_ENTRY:-none}/${TOOL_KIND:-none})" >&2; exit 1; }
+  for _pair in windows-mingw:windows_main windows-msvc:windows_main linux:main; do
+    (T_FAMILY=${_pair%%:*}; resolve_tool simple_build_runner; [ "$TOOL_ENTRY" = "src/app/buildrunner/${_pair#*:}.spl" ]) || {
+      echo "SELFTEST FAIL: simple_build_runner for ${_pair%%:*} is not built from ${_pair#*:}.spl" >&2; exit 1; }
+  done
   if resolve_tool "nonexistent_tool_xyz" >/dev/null 2>&1; then
     echo "SELFTEST FAIL: accepted unknown tool" >&2
     exit 1
@@ -733,12 +775,22 @@ run_selftest() {
   printf '%s\n' "$_dry_lin" | grep -Fq 'LIBRARY_UNITS=0' || { echo "SELFTEST FAIL: missing linux LIBRARY_UNITS=0 default" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_mcp_server' || { echo "SELFTEST FAIL: missing simple_mcp_server" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_lsp_mcp_server' || { echo "SELFTEST FAIL: missing simple_lsp_mcp_server" >&2; exit 1; }
+  printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple-lsp' || { echo "SELFTEST FAIL: missing simple-lsp" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_test_runner' || { echo "SELFTEST FAIL: missing simple_test_runner" >&2; exit 1; }
   _dry_fw0_err=0
   sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/fw0-refused" --tools core --file-workers=0 --dry-run >/dev/null 2>&1 || _dry_fw0_err=$?
-  [ "$_dry_fw0_err" -ne 0 ] || { echo "SELFTEST FAIL: --file-workers=0 must be refused without SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2; exit 1; }
-  _dry_fw0=$(SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/fw0" --tools core --file-workers=0 --dry-run)
-  printf '%s\n' "$_dry_fw0" | grep -Fq 'FILE_WORKERS=0' || { echo "SELFTEST FAIL: expected FILE_WORKERS=0 with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 --file-workers=0" >&2; exit 1; }
+  [ "$_dry_fw0_err" -ne 0 ] || { echo "SELFTEST FAIL: --file-workers=0 must be refused" >&2; exit 1; }
+  _dry_fw0_dbg_err=0
+  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/fw0-dbg-refused" --tools core --file-workers=0 --dry-run >/dev/null 2>&1 || _dry_fw0_dbg_err=$?
+  [ "$_dry_fw0_dbg_err" -ne 0 ] || { echo "SELFTEST FAIL: --file-workers=0 must be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2; exit 1; }
+  _dry_wp_err=0
+  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/wp-refused" --tools core --dry-run >/dev/null 2>&1 || _dry_wp_err=$?
+  [ "$_dry_wp_err" -ne 0 ] || { echo "SELFTEST FAIL: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 must be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2; exit 1; }
+  for _ph_env in SIMPLE_HIR_SHARDING=1 SIMPLE_MIR_SHARDING=1 SIMPLE_MIR_SHARD_INTERFACE_HIR=1; do
+    _ph_rc=0
+    env SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 "$_ph_env" sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/ph-refused" --tools core --dry-run >/dev/null 2>&1 || _ph_rc=$?
+    [ "$_ph_rc" -ne 0 ] || { echo "SELFTEST FAIL: $_ph_env must be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2; exit 1; }
+  done
   _dry_lmd=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lmd" --tools core --link-mode=dynlib --dry-run)
   printf '%s\n' "$_dry_lmd" | grep -Fq 'LINK_MODE=dynlib' || { echo "SELFTEST FAIL: expected LINK_MODE=dynlib" >&2; exit 1; }
   _dry_lms=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lms" --tools core --link-mode static --dry-run)
@@ -753,10 +805,12 @@ run_selftest() {
   printf '%s\n' "$_dry_win" | grep -Fq 'TOOL_ARTIFACT=simple_mcp_server.exe' || { echo "SELFTEST FAIL: missing simple_mcp_server.exe" >&2; exit 1; }
   _dry_lib=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lin-lib" --tools core --library-units --dry-run)
   printf '%s\n' "$_dry_lib" | grep -Fq 'LIBRARY_UNITS=1' || { echo "SELFTEST FAIL: --library-units did not set LIBRARY_UNITS=1" >&2; exit 1; }
+  _dry_tb=$(SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912 sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lin-tb" --tools core --dry-run)
+  printf '%s\n' "$_dry_tb" | grep -Fq 'TREE_MEMORY_BUDGET_KIB=12582912' || { echo "SELFTEST FAIL: SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB was not preserved" >&2; exit 1; }
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --tools all --dry-run)
   printf '%s\n' "$_dry_mac" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple" >&2; exit 1; }
   for _in_tree_art in \
-    simple_mcp_server simple_lsp_mcp_server simple_test_runner simple_build_runner \
+    simple_mcp_server simple_lsp_mcp_server simple-lsp simple_test_runner simple_build_runner \
     simple_interpreter spm serial_mcp sj cmm_lsp t32_mcp t32_lsp_mcp t32_cli \
     libsimple_editor.a libsimple_gui.a libsimple_skia.a libsimple_tooling_kernel.a libsimple_smux.a; do
     printf '%s\n' "$_dry_mac" | grep -Fqx "TOOL_ARTIFACT=$_in_tree_art" || {
@@ -840,7 +894,9 @@ run_selftest() {
   _spm_cnt=$(printf '%s\n' "$_dry_dedup" | grep -Fxc 'TOOL_ARTIFACT=spm' || true)
   [ "$_spm_cnt" -eq 1 ] || { echo "SELFTEST FAIL: expected deduplicated spm count=1, got $_spm_cnt" >&2; exit 1; }
   _self_abs="$DEFAULT_SOURCE_ROOT/scripts/release/$(basename -- "$0")"
-  mkdir -p "$_st_tmp/mock-llvm"
+  mkdir -p "$_st_tmp/mock-llvm/bin"
+  printf '#!/bin/sh\nexit 0\n' > "$_st_tmp/mock-llvm/bin/clang"
+  chmod +x "$_st_tmp/mock-llvm/bin/clang"
   cat > "$_st_tmp/mock-darwin-compiler" <<'EOF'
 #!/bin/sh
 set -eu
@@ -852,9 +908,14 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -n "$out" ] || exit 1
+printf 'link input\n' > "${TMPDIR:?}/mock-link-input.o"
+case "$out" in */mac-failed/*) exit 1 ;; esac
 mkdir -p "$(dirname -- "$out")"
-printf 'PWD=%s\nSDKROOT=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nSIMPLE_LLVM_BIN=%s\n' \
-  "$(pwd -P)" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${SIMPLE_LLVM_BIN:-}" > "${out}.env"
+printf 'PWD=%s\nSDKROOT=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nSIMPLE_LLVM_BIN=%s\nCC=%s\nSIMPLE_CC=%s\nSIMPLE_CORE_C_INCLUDE_HTTPS_OPENSSL=%s\nSIMPLE_BOOTSTRAP_SESSION_ID=%s\nSIMPLE_BOOTSTRAP_SESSION_EXEC=%s\nSIMPLE_BOOTSTRAP_RSS_CAP_MODE=%s\nSIMPLE_BOOTSTRAP_PROCESS_OBSERVER=%s\nSIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=%s\n' \
+  "$(pwd -P)" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${SIMPLE_LLVM_BIN:-}" "${CC:-}" "${SIMPLE_CC:-}" \
+  "${SIMPLE_CORE_C_INCLUDE_HTTPS_OPENSSL-__UNSET__}" \
+  "${SIMPLE_BOOTSTRAP_SESSION_ID-__UNSET__}" "${SIMPLE_BOOTSTRAP_SESSION_EXEC-__UNSET__}" "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE-__UNSET__}" \
+  "${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER-__UNSET__}" "${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256-__UNSET__}" > "${out}.env"
 printf 'mock-binary\n' > "$out"
 cp "$(dirname -- "$out")/../receipt.sdn" "${out}.receipt-during-build" 2>/dev/null || :
 EOF
@@ -862,7 +923,7 @@ EOF
   _mac_exec_rc=0
   (
     cd "$_st_tmp" && \
-    env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET sh "$_self_abs" \
+    env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN -u LLVM_PREFIX sh "$_self_abs" \
       --platform darwin-arm64 \
       --compiler "$_st_tmp/mock-darwin-compiler" \
       --out "$_st_tmp/mac-exec" \
@@ -871,10 +932,63 @@ EOF
   ) || _mac_exec_rc=$?
   [ "$_mac_exec_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin mock compiler failed rc=$_mac_exec_rc" >&2; exit 1; }
   _mac_env="$_st_tmp/mac-exec/bin/macos_sandbox_worker.env"
+  [ ! -e "$_st_tmp/mac-exec/tmp/macos_sandbox_worker/mock-link-input.o" ] || {
+    echo "SELFTEST FAIL: successful build retained link inputs" >&2; exit 1; }
+  if sh "$_self_abs" --platform darwin-arm64 \
+      --compiler "$_st_tmp/mock-darwin-compiler" --out "$_st_tmp/mac-failed" \
+      --tools macos_sandbox --llvm-bin "$_st_tmp/mock-llvm" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: failing mock compiler reported success" >&2; exit 1
+  fi
+  [ -s "$_st_tmp/mac-failed/tmp/macos_sandbox_worker/mock-link-input.o" ] || {
+    echo "SELFTEST FAIL: failed build lost link inputs" >&2; exit 1; }
   _mock_llvm_abs=$(CDPATH= cd -- "$_st_tmp/mock-llvm" && pwd -P)
   grep -Fqx "PWD=$DEFAULT_SOURCE_ROOT" "$_mac_env" || { echo "SELFTEST FAIL: expected PWD=$DEFAULT_SOURCE_ROOT" >&2; exit 1; }
   grep -Fqx "SIMPLE_LLVM_BIN=$_mock_llvm_abs" "$_mac_env" || { echo "SELFTEST FAIL: missing SIMPLE_LLVM_BIN" >&2; exit 1; }
+  grep -Fqx "SIMPLE_CORE_C_INCLUDE_HTTPS_OPENSSL=1" "$_mac_env" || { echo "SELFTEST FAIL: missing SIMPLE_CORE_C_INCLUDE_HTTPS_OPENSSL=1" >&2; exit 1; }
   grep -Eq '^MACOSX_DEPLOYMENT_TARGET=.+' "$_mac_env" || { echo "SELFTEST FAIL: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
+  _mac_prefix_rc=0
+  (
+    cd "$_st_tmp" && \
+    env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
+      -u SIMPLE_BOOTSTRAP_SESSION_ID -u SIMPLE_BOOTSTRAP_SESSION_EXEC -u SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
+      -u SIMPLE_BOOTSTRAP_PROCESS_OBSERVER -u SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256 \
+      LLVM_PREFIX="$_mock_llvm_abs" sh "$_self_abs" \
+      --platform darwin-arm64 \
+      --compiler "$_st_tmp/mock-darwin-compiler" \
+      --out "$_st_tmp/mac-prefix" \
+      --tools macos_sandbox >/dev/null
+  ) || _mac_prefix_rc=$?
+  [ "$_mac_prefix_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin LLVM_PREFIX mock compiler failed rc=$_mac_prefix_rc" >&2; exit 1; }
+  _mac_prefix_env="$_st_tmp/mac-prefix/bin/macos_sandbox_worker.env"
+  grep -Fqx "SIMPLE_LLVM_BIN=$_mock_llvm_abs/bin" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_LLVM_BIN from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fqx "CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing CC from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_ID=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_ID when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_EXEC=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_EXEC when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_RSS_CAP_MODE when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_PROCESS_OBSERVER when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256 when unset" >&2; exit 1; }
+  _mac_sess_rc=0
+  (
+    cd "$_st_tmp" && \
+    SIMPLE_BOOTSTRAP_SESSION_ID=4242 \
+    SIMPLE_BOOTSTRAP_SESSION_EXEC="/tmp/test session/bootstrap-session-exec" \
+    SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor \
+    SIMPLE_BOOTSTRAP_PROCESS_OBSERVER="/tmp/test session/observer" \
+    SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=deadbeef \
+    LLVM_PREFIX="$_mock_llvm_abs" sh "$_self_abs" \
+      --platform darwin-arm64 \
+      --compiler "$_st_tmp/mock-darwin-compiler" \
+      --out "$_st_tmp/mac-session" \
+      --tools macos_sandbox >/dev/null
+  ) || _mac_sess_rc=$?
+  [ "$_mac_sess_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin session env mock compiler failed rc=$_mac_sess_rc" >&2; exit 1; }
+  _mac_sess_env="$_st_tmp/mac-session/bin/macos_sandbox_worker.env"
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_ID=4242" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_SESSION_ID" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_EXEC=/tmp/test session/bootstrap-session-exec" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_SESSION_EXEC" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_RSS_CAP_MODE" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=/tmp/test session/observer" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_PROCESS_OBSERVER" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=deadbeef" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256" >&2; exit 1; }
   if [ "$(host_os 2>/dev/null || echo unknown)" = "macos" ]; then
     grep -Eq '^SDKROOT=.+' "$_mac_env" || { echo "SELFTEST FAIL: missing SDKROOT on macOS host" >&2; exit 1; }
   fi
@@ -905,7 +1019,81 @@ EOF
   grep -Fqx 'tool_ok_count: 2' "$_end" && grep -Fqx 'tool_fail_count: 0' "$_end" &&
     grep -Fqx 'tool_total_count: 2' "$_end" && grep -Fqx 'overall_status: ok' "$_end" || {
     echo "SELFTEST FAIL: completed receipt must report 2 of 2 tools, ok" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 17 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt verified)"
+  # Verify Windows MinGW tool archives stage libunwind.dll from the matching sysroot.
+  mkdir -p "$_st_tmp/mock-mingw/bin" "$_st_tmp/mock-mingw/x86_64-w64-mingw32/bin" "$_st_tmp/mock-mingw/aarch64-w64-mingw32/bin"
+  cp "$_st_tmp/mock-llvm/bin/clang" "$_st_tmp/mock-mingw/bin/clang"
+  cp "$_st_tmp/mock-llvm/bin/clang" "$_st_tmp/mock-llvm/bin/ld.lld"
+  printf 'dll-x86_64\n' > "$_st_tmp/mock-mingw/x86_64-w64-mingw32/bin/libunwind.dll"
+  printf 'dll-aarch64\n' > "$_st_tmp/mock-mingw/aarch64-w64-mingw32/bin/libunwind.dll"
+  for _wpair in windows-x86_64:x86_64-w64-mingw32 windows-aarch64:aarch64-w64-mingw32; do
+    _wplat=${_wpair%%:*}
+    _wtriple=${_wpair#*:}
+    sh "$_self_abs" \
+      --platform "$_wplat" \
+      --compiler "$_st_tmp/mock-darwin-compiler" \
+      --out "$_st_tmp/out-$_wplat" \
+      --tools spm \
+      --llvm-bin "$_st_tmp/mock-llvm/bin" \
+      --llvm-mingw "$_st_tmp/mock-mingw" >/dev/null || {
+      echo "SELFTEST FAIL: $_wplat mock tool build failed" >&2; exit 1; }
+    cmp -s "$_st_tmp/mock-mingw/$_wtriple/bin/libunwind.dll" "$_st_tmp/out-$_wplat/bin/libunwind.dll" || {
+      echo "SELFTEST FAIL: $_wplat libunwind.dll was not staged into bin/" >&2; exit 1; }
+    [ -f "$_st_tmp/out-$_wplat/bin/libunwind.dll.sha256" ] || {
+      echo "SELFTEST FAIL: $_wplat libunwind.dll.sha256 sidecar missing" >&2; exit 1; }
+  done
+  # Negative test: a Windows .exe importing libunwind.dll must fail closed if the DLL is absent.
+  mkdir -p "$_st_tmp/mock-mingw-nodll/bin" "$_st_tmp/mock-mingw-nodll/aarch64-w64-mingw32/bin"
+  cp "$_st_tmp/mock-llvm/bin/clang" "$_st_tmp/mock-mingw-nodll/bin/clang"
+  cat > "$_st_tmp/mock-unwind-compiler" <<'EOF'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out=$2; shift 2; else shift; fi
+done
+mkdir -p "$(dirname "$out")"
+printf 'MZ-mock-imports-libunwind.dll\n' > "$out"
+exit 0
+EOF
+  chmod +x "$_st_tmp/mock-unwind-compiler"
+  if sh "$_self_abs" \
+    --platform "windows-aarch64" \
+    --compiler "$_st_tmp/mock-unwind-compiler" \
+    --out "$_st_tmp/out-windows-aarch64-nodll" \
+    --tools spm \
+    --llvm-bin "$_st_tmp/mock-llvm/bin" \
+    --llvm-mingw "$_st_tmp/mock-mingw-nodll" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: windows-aarch64 tool importing libunwind.dll should fail when DLL is missing" >&2; exit 1
+  fi
+  grep -Fqx 'overall_status: failed' "$_st_tmp/out-windows-aarch64-nodll/receipt.sdn" && \
+    grep -Fqx '    status: failed_libunwind' "$_st_tmp/out-windows-aarch64-nodll/receipt.sdn" || {
+    echo "SELFTEST FAIL: missing libunwind.dll must record failed_libunwind receipt" >&2; exit 1; }
+  # Cross-arch Darwin build (e.g. darwin-x86_64 on arm64/aarch64) must wrap clang with --target=<triple>.
+  _cur_arch=$(host_arch 2>/dev/null || true)
+  case "$_cur_arch" in
+    arm64|aarch64) _xplat="darwin-x86_64"; _xtriple="x86_64-apple-darwin" ;;
+    x86_64) _xplat="darwin-arm64"; _xtriple="aarch64-apple-darwin" ;;
+    *) _xplat=""; _xtriple="" ;;
+  esac
+  if [ -n "$_xplat" ]; then
+    _mac_x_rc=0
+    (
+      cd "$_st_tmp" && \
+      SIMPLE_RELEASE_LINK_JOBS=1 SIMPLE_RELEASE_LINK_THREADS=1 \
+      LLVM_PREFIX="$_mock_llvm_abs" sh "$_self_abs" \
+        --platform "$_xplat" \
+        --compiler "$_st_tmp/mock-darwin-compiler" \
+        --out "$_st_tmp/mac-cross" \
+        --tools macos_sandbox >/dev/null
+    ) || _mac_x_rc=$?
+    [ "$_mac_x_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin cross ($_xplat) mock compiler failed rc=$_mac_x_rc" >&2; exit 1; }
+    _mac_x_cc="$_st_tmp/mac-cross/toolchain/darwin-clang"
+    [ -x "$_mac_x_cc" ] || { echo "SELFTEST FAIL: missing darwin cross clang wrapper $_mac_x_cc" >&2; exit 1; }
+    grep -Fq -- "--target=$_xtriple" "$_mac_x_cc" || {
+      echo "SELFTEST FAIL: darwin cross wrapper missing --target=$_xtriple" >&2; exit 1; }
+    grep -Fqx "CC=$_mac_x_cc" "$_st_tmp/mac-cross/bin/macos_sandbox_worker.env" || {
+      echo "SELFTEST FAIL: darwin cross build did not export wrapped CC" >&2; exit 1; }
+  fi
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 20 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + darwin cross target + per-tool receipt + windows libunwind.dll staging verified)"
   exit 0
 }
 
@@ -1030,13 +1218,21 @@ if [ -z "$FILE_WORKERS" ] || [ "$FILE_WORKERS" = "auto" ]; then
   FILE_WORKERS="1"
 fi
 case "$FILE_WORKERS" in
-  0|1) ;;
-  *) echo "cross-compile-platform-tools: invalid file-workers '$FILE_WORKERS' (expected 0 or 1)" >&2; exit 2 ;;
+  1) ;;
+  0) echo "cross-compile-platform-tools: --file-workers=0 (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--file-workers=1) is supported" >&2; exit 2 ;;
+  *) echo "cross-compile-platform-tools: invalid file-workers '$FILE_WORKERS' (expected 1)" >&2; exit 2 ;;
 esac
-if [ "$FILE_WORKERS" = "0" ] && [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
-  echo "cross-compile-platform-tools: --file-workers=0 selects phased HIR/MIR, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug" >&2
+if [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "cross-compile-platform-tools: SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 / SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (phased HIR/MIR/OBJ) are permanently disabled; only file -> obj is supported" >&2
   exit 2
 fi
+case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
+  ""|0) ;;
+  *)
+    echo "cross-compile-platform-tools: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM is disabled; only file -> obj build mode is allowed" >&2
+    exit 2
+    ;;
+esac
 case "$LIBRARY_UNITS" in
   1|true) LIBRARY_UNITS="1"; LIBRARY_UNITS_FLAG="--library-units" ;;
   0|false) LIBRARY_UNITS="0"; LIBRARY_UNITS_FLAG="" ;;
@@ -1058,6 +1254,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "LINK_MODE=$LINK_MODE"
   echo "FILE_WORKERS=$FILE_WORKERS"
   echo "LIBRARY_UNITS=$LIBRARY_UNITS"
+  echo "TREE_MEMORY_BUDGET_KIB=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-unset}"
   echo "CACHE_SCOPE=tools-$T_PLATFORM-$VARIANT"
   echo "TOOLS=$TOOLS_CSV"
   for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
@@ -1127,25 +1324,21 @@ run_tool_build() {
   shift 3
   mkdir -p "$_tcdir" "$OUT_DIR/tmp/$_tlabel"
   _single_low_mem=""
-  [ "$THREADS" -le 1 ] && [ "$FILE_WORKERS" -eq 1 ] && _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
-  _mir_shards="${SIMPLE_MIR_SHARD_COUNT:-}"
-  if [ -z "$_mir_shards" ]; then
-    if [ "$THREADS" -le 2 ]; then
-      _mir_shards="8"
-    else
-      _mir_shards="64"
-    fi
+  [ "$THREADS" -le 1 ] && _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
+  _tree_budget_kib="${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}"
+  if [ -z "$_tree_budget_kib" ] && [ "$THREADS" -gt 1 ]; then
+    _tree_budget_kib=$(resolve_release_tree_memory_budget_kib)
   fi
-  if [ "$FILE_WORKERS" -eq 1 ]; then
-    _msvc_mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
-    if [ -n "${SIMPLE_HIR_SHARDING:-}" ]; then
-      _msvc_mode_env="$_msvc_mode_env SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING}"
-    fi
-    _posix_mode_env="$_msvc_mode_env"
-  else
-    _msvc_mode_env="SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING:-0} SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1} SIMPLE_MIR_SHARD_COUNT=$_mir_shards SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
-    _posix_mode_env="SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING:-1} SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1} SIMPLE_MIR_SHARD_COUNT=$_mir_shards SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
+  _msvc_mode_env="SIMPLE_FILE_WORKERS=1"
+  if [ -n "${SIMPLE_FILE_WORKER_BATCH:-}" ]; then
+    _msvc_mode_env="$_msvc_mode_env SIMPLE_FILE_WORKER_BATCH=$SIMPLE_FILE_WORKER_BATCH"
+  elif [ -n "$_tree_budget_kib" ] && [ "$_tree_budget_kib" -le 12582912 ] 2>/dev/null; then
+    _msvc_mode_env="$_msvc_mode_env SIMPLE_FILE_WORKER_BATCH=8"
   fi
+  if [ "${SIMPLE_HIR_SHARDING:-}" = "0" ]; then
+    _msvc_mode_env="$_msvc_mode_env SIMPLE_HIR_SHARDING=0"
+  fi
+  _posix_mode_env="$_msvc_mode_env"
   _link_unit_env=""
   case "$LINK_MODE" in
     dynlib)
@@ -1162,7 +1355,12 @@ run_tool_build() {
   _win_env=""
   [ "$T_FAMILY" = "windows-mingw" ] && _win_env="SIMPLE_WINDOWS_ABI=gnu"
   _rc_file="$OUT_DIR/tmp/$_tlabel.rc"
-  rm -f "$_rc_file"
+  _rss_file="$OUT_DIR/tmp/$_tlabel.rss_kib"
+  rm -f "$_rc_file" "$_rss_file"
+  _time_bin=""
+  if [ -x /usr/bin/time ] && /usr/bin/time -f '%M' true >/dev/null 2>&1; then
+    _time_bin="/usr/bin/time"
+  fi
 
   _exec_tool() {
     cd "$SOURCE_ROOT"
@@ -1173,6 +1371,7 @@ run_tool_build() {
         _np_cdir=$(native_path "$_tcdir")
         _np_fe=$(native_path "$CACHE_DIR/frontend")
         _np_hir=$(native_path "$CACHE_DIR/hir")
+        ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
         env -i \
           HOME="${HOME:-/tmp}" \
           USER="${USER:-builder}" \
@@ -1189,6 +1388,12 @@ run_tool_build() {
           LIBPATH="${LIBPATH:-}" \
           MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:-CL=}" \
           SIMPLE_LLVM_PATH="${SIMPLE_LLVM_PATH:-}" \
+          ${SIMPLE_LLVM_ROOT:+"SIMPLE_LLVM_ROOT=$SIMPLE_LLVM_ROOT"} \
+          ${SIMPLE_LLVM_WIN_ROOT_23:+"SIMPLE_LLVM_WIN_ROOT_23=$SIMPLE_LLVM_WIN_ROOT_23"} \
+          SIMPLE_LINK_THREADS="${SIMPLE_LINK_THREADS:-2}" \
+          ${SIMPLE_LINK_LOW_MEMORY:+"SIMPLE_LINK_LOW_MEMORY=$SIMPLE_LINK_LOW_MEMORY"} \
+          ${SIMPLE_LINK_LOCK_FILE:+"SIMPLE_LINK_LOCK_FILE=$SIMPLE_LINK_LOCK_FILE"} \
+          ${SIMPLE_HOST_TOTAL_MEM_KIB_CACHED:+"SIMPLE_HOST_TOTAL_MEM_KIB_CACHED=$SIMPLE_HOST_TOTAL_MEM_KIB_CACHED"} \
           SIMPLE_CACHE="${SIMPLE_CACHE:-}" \
           SIMPLE_NATIVE_BUILD_CLEAN="${SIMPLE_NATIVE_BUILD_CLEAN:-}" \
           TMPDIR="$_np_tmp" \
@@ -1197,12 +1402,19 @@ run_tool_build() {
           SIMPLE_LIB="$_np_src" \
           SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
           ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \
+          ${_tree_budget_kib:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$_tree_budget_kib} \
+          ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+          ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+          ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+          ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+          ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
           SIMPLE_FRONTEND_CACHE="1" \
           SIMPLE_FRONTEND_CACHE_DIR="$_np_fe" \
           SIMPLE_HIR_CACHE="1" \
           SIMPLE_HIR_CACHE_DIR="$_np_hir" \
           SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
           SIMPLE_NATIVE_ARENA_DECLS="1" \
+          SIMPLE_CORE_C_INCLUDE_HTTPS_OPENSSL="1" \
           SIMPLE_NO_STUB_FALLBACK="1" \
           SIMPLE_NO_DEPRECATED_WARNINGS="1" \
           SIMPLE_WINDOWS_ABI="msvc" \
@@ -1232,11 +1444,34 @@ run_tool_build() {
           [ -n "$_sw_major" ] && _darwin_deploy_target="${_sw_major}.0"
         fi
         [ -n "$_darwin_deploy_target" ] || _darwin_deploy_target="15.0"
-        _darwin_llvm_bin="${LLVM_BIN:-${SIMPLE_LLVM_BIN:-}}"
+        _darwin_llvm_bin="${LLVM_BIN:-${SIMPLE_LLVM_BIN:-${LLVM_PREFIX:+$LLVM_PREFIX/bin}}}"
+        _darwin_cc="${SIMPLE_CC:-${CC:-}}"
+        if [ -z "$_darwin_cc" ] && [ -n "$_darwin_llvm_bin" ] && [ -x "$_darwin_llvm_bin/clang" ]; then
+          _darwin_cc="$_darwin_llvm_bin/clang"
+        elif [ -z "$_darwin_cc" ] && command -v clang >/dev/null 2>&1; then
+          _darwin_cc=$(command -v clang)
+        fi
+        _darwin_host_arch=$(host_arch 2>/dev/null || true)
+        _darwin_is_cross=0
+        case "$T_PLATFORM:$_darwin_host_arch" in
+          darwin-x86_64:arm64|darwin-x86_64:aarch64|darwin-arm64:x86_64) _darwin_is_cross=1 ;;
+        esac
+        if [ -n "$_darwin_cc" ] && { [ "$_darwin_is_cross" -eq 1 ] || [ -n "${SIMPLE_RELEASE_LINK_JOBS:-}${SIMPLE_RELEASE_LINK_THREADS:-}${SIMPLE_RELEASE_LINK_GUARD:-}" ]; }; then
+          _darwin_cc_wrap="$OUT_DIR/toolchain/darwin-clang"
+          if [ "$_darwin_is_cross" -eq 1 ]; then
+            write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
+              "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc" "--target=$T_CLANG_TRIPLE"
+          else
+            write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
+              "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc"
+          fi
+          _darwin_cc="$_darwin_cc_wrap"
+        fi
         _darwin_path="$PATH"
         [ -n "$_darwin_llvm_bin" ] && _darwin_path="$_darwin_llvm_bin:$_darwin_path"
         (
           cd "$SOURCE_ROOT" && \
+          ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
           env -i \
             HOME="$HOME" \
             USER="${USER:-builder}" \
@@ -1244,8 +1479,8 @@ run_tool_build() {
             LANG="en_US.UTF-8" \
             LC_ALL="en_US.UTF-8" \
             TMPDIR="$OUT_DIR/tmp/$_tlabel" \
-            CC="${CC:-}" \
-            SIMPLE_CC="${SIMPLE_CC:-}" \
+            ${_darwin_cc:+"CC=$_darwin_cc"} \
+            ${_darwin_cc:+"SIMPLE_CC=$_darwin_cc"} \
             SIMPLE_RUNTIME_PATH="${RUNTIME_PATH:-${SIMPLE_RUNTIME_PATH:-}}" \
             SDKROOT="$_darwin_sdkroot" \
             MACOSX_DEPLOYMENT_TARGET="$_darwin_deploy_target" \
@@ -1254,13 +1489,22 @@ run_tool_build() {
             HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-}" \
             SIMPLE_LIB="$SOURCE_ROOT/src" \
             SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
+            ${SIMPLE_LINK_THREADS:+"SIMPLE_LINK_THREADS=$SIMPLE_LINK_THREADS"} \
+            ${SIMPLE_LINK_LOCK_FILE:+"SIMPLE_LINK_LOCK_FILE=$SIMPLE_LINK_LOCK_FILE"} \
             ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \
+            ${_tree_budget_kib:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$_tree_budget_kib} \
+            ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+            ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+            ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+            ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+            ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
             SIMPLE_FRONTEND_CACHE="1" \
             SIMPLE_FRONTEND_CACHE_DIR="$CACHE_DIR/frontend" \
             SIMPLE_HIR_CACHE="1" \
             SIMPLE_HIR_CACHE_DIR="$CACHE_DIR/hir" \
             SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
             SIMPLE_NATIVE_ARENA_DECLS="1" \
+            SIMPLE_CORE_C_INCLUDE_HTTPS_OPENSSL="1" \
             SIMPLE_NO_STUB_FALLBACK="1" \
             SIMPLE_NO_DEPRECATED_WARNINGS="1" \
             SIMPLE_NATIVE_BUILD_TARGET="$T_TRIPLE" \
@@ -1277,6 +1521,7 @@ run_tool_build() {
         )
         ;;
       *)
+        ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
         env -i \
           HOME="$HOME" \
           USER="${USER:-builder}" \
@@ -1287,7 +1532,15 @@ run_tool_build() {
           SIMPLE_CC="$CC_WRAPPER" \
           SIMPLE_LIB="$SOURCE_ROOT/src" \
           SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
+          ${SIMPLE_LINK_THREADS:+"SIMPLE_LINK_THREADS=$SIMPLE_LINK_THREADS"} \
+          ${SIMPLE_LINK_LOCK_FILE:+"SIMPLE_LINK_LOCK_FILE=$SIMPLE_LINK_LOCK_FILE"} \
           ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \
+          ${_tree_budget_kib:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$_tree_budget_kib} \
+          ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+          ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+          ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+          ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+          ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
           SIMPLE_FRONTEND_CACHE="1" \
           SIMPLE_FRONTEND_CACHE_DIR="$CACHE_DIR/frontend" \
           SIMPLE_HIR_CACHE="1" \
@@ -1310,6 +1563,8 @@ run_tool_build() {
     esac
   }
 
+  _perf_t0=$(date +%s 2>/dev/null || echo 0)
+  _nb_rc=0
   if [ "$STREAM_LOG" -eq 1 ]; then
     (
       set +e
@@ -1318,10 +1573,22 @@ run_tool_build() {
     ) | tee "$_tlog"
     _nb_rc=$(cat "$_rc_file" 2>/dev/null || echo 1)
     rm -f "$_rc_file"
-    return "$_nb_rc"
   else
-    _exec_tool "$@" > "$_tlog" 2>&1
+    _exec_tool "$@" > "$_tlog" 2>&1 || _nb_rc=$?
   fi
+  _perf_t1=$(date +%s 2>/dev/null || echo "$_perf_t0")
+  _perf_elapsed=$((_perf_t1 - _perf_t0))
+  _perf_peak_kib=""
+  if [ -f "$_rss_file" ]; then
+    _perf_peak_kib=$(tail -n 1 "$_rss_file" 2>/dev/null | tr -cd '0-9' || true)
+    rm -f "$_rss_file"
+  fi
+  [ -n "$_perf_peak_kib" ] || _perf_peak_kib=$(sed -n 's/.*measured worker peak commit=\([0-9][0-9]*\) kB.*/\1/p' "$_tlog" 2>/dev/null | sort -n | tail -n 1 || true)
+  [ -n "$_perf_peak_kib" ] || _perf_peak_kib=$(sed -n 's/.*rss_mib=\([0-9][0-9]*\).*/\1/p' "$_tlog" 2>/dev/null | sort -n | tail -n 1 | awk '{if($1!="") print $1*1024}' || true)
+  mkdir -p "$OUT_DIR/logs" 2>/dev/null || true
+  printf 'platform=%s tool=%s rc=%s elapsed_s=%s peak_rss_kib=%s threads=%s\n' \
+    "$T_PLATFORM" "$_tlabel" "$_nb_rc" "$_perf_elapsed" "${_perf_peak_kib:-unknown}" "$THREADS" >> "$OUT_DIR/logs/perf-metrics.log" 2>/dev/null || true
+  return "$_nb_rc"
 }
 
 TOOL_ROWS="$OUT_DIR/tmp/tool-rows.sdn"
@@ -1335,7 +1602,9 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     TOOLS_TOTAL=$((TOOLS_TOTAL + 1))
   fi
 done
-rm -f "$CACHE_DIR/hir/"*.peak_kib 2>/dev/null || true
+if [ "${SIMPLE_CLEAR_PEAK_KIB:-0}" = "1" ]; then
+  rm -f "$CACHE_DIR/hir/"*.peak_kib 2>/dev/null || true
+fi
 
 # Rewritten before the first tool and after every tool, so a run that is killed
 # mid-build (CI step time limit) leaves a receipt for what it finished.
@@ -1368,6 +1637,42 @@ write_receipt() {
   mv -f "$OUT_DIR/receipt.sdn.tmp" "$OUT_DIR/receipt.sdn"
 }
 write_receipt
+
+stage_mingw_libunwind() {
+  _sml_bin=${1:-}
+  case "$T_PLATFORM" in
+    windows-x86_64) _sml_triple="x86_64-w64-mingw32" ;;
+    windows-aarch64) _sml_triple="aarch64-w64-mingw32" ;;
+    *) return 0 ;;
+  esac
+  _sml_needs=0
+  if [ -n "$_sml_bin" ] && [ -f "$_sml_bin" ]; then
+    _sml_grep=0
+    grep -qa 'libunwind\.dll' "$_sml_bin" || _sml_grep=$?
+    if [ "$_sml_grep" -eq 0 ]; then
+      _sml_needs=1
+    elif [ "$_sml_grep" -ne 1 ]; then
+      echo "ERROR: [tools-rc:$T_PLATFORM:$VARIANT] cannot read $_sml_bin to check libunwind.dll import" >&2
+      return 1
+    fi
+  fi
+  _sml_mingw=$(discover_llvm_mingw 2>/dev/null || true)
+  _sml_dll=""
+  if [ -n "$_sml_mingw" ]; then
+    _sml_dll="$_sml_mingw/$_sml_triple/bin/libunwind.dll"
+  fi
+  if [ -n "$_sml_dll" ] && [ -f "$_sml_dll" ]; then
+    cp -f "$_sml_dll" "$OUT_DIR/bin/libunwind.dll" || return 1
+    write_sha256_file "$OUT_DIR/bin/libunwind.dll" || return 1
+    echo "staged libunwind.dll for $T_PLATFORM from $_sml_dll"
+    return 0
+  fi
+  if [ "$_sml_needs" -eq 1 ]; then
+    echo "ERROR: [tools-rc:$T_PLATFORM:$VARIANT] $_sml_bin imports libunwind.dll, but ${_sml_dll:-<llvm-mingw>/$_sml_triple/bin/libunwind.dll} is missing" >&2
+    return 1
+  fi
+  return 0
+}
 
 for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   resolve_tool "$_t"
@@ -1416,23 +1721,33 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     else
       _t_profile="--profile=prod --release"
     fi
-    _tool_mode_flags="--emit-archive --no-mangle"
+    _tool_mode_flags="--emit-archive"
   else
     _t_profile="$PROFILE_ARGS"
     _tool_mode_flags="--mode one-binary"
     case "$LINK_MODE" in
       one-binary)
-        _tool_mode_flags="--mode one-binary${LIBRARY_UNITS_FLAG:+ $LIBRARY_UNITS_FLAG}"
+        if [ "$T_FAMILY" = "windows-msvc" ]; then
+          _tool_mode_flags="--mode dynload${LIBRARY_UNITS_FLAG:+ $LIBRARY_UNITS_FLAG}"
+        else
+          _tool_mode_flags="--mode one-binary${LIBRARY_UNITS_FLAG:+ $LIBRARY_UNITS_FLAG}"
+        fi
         ;;
       dynlib)
-        if [ "$T_FAMILY" = "windows-mingw" ] || [ "$T_FAMILY" = "windows-msvc" ]; then
+        if [ "$T_FAMILY" = "windows-mingw" ]; then
           _tool_mode_flags="--mode one-binary --library-units"
+        elif [ "$T_FAMILY" = "windows-msvc" ]; then
+          _tool_mode_flags="--mode dynload --library-units"
         else
           _tool_mode_flags="--mode dynload --library-units-dynlib"
         fi
         ;;
       static)
-        _tool_mode_flags="--mode one-binary --library-units"
+        if [ "$T_FAMILY" = "windows-msvc" ]; then
+          _tool_mode_flags="--mode dynload --library-units"
+        else
+          _tool_mode_flags="--mode one-binary --library-units"
+        fi
         ;;
     esac
   fi
@@ -1466,8 +1781,11 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   else
     run_tool_build "$TOOL_NAME" "$_tlog" "$_tcdir" "$@" || _trc=$?
   fi
-  rm -rf "$OUT_DIR/tmp/$TOOL_NAME" \
-    "$CACHE_DIR/.native-build-leases" \
+  # A failed linker can leave a command sidecar referencing this directory.
+  if [ "$_trc" -eq 0 ] && [ -s "$_art_path" ]; then
+    rm -rf "$OUT_DIR/tmp/$TOOL_NAME"
+  fi
+  rm -rf "$CACHE_DIR/.native-build-leases" \
     "$CACHE_DIR/build_cache.sdn.merge.lock" \
     "$CACHE_DIR/hir"/queue-* \
     "$CACHE_DIR/hir"/mir-queue-* \
@@ -1499,7 +1817,10 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
       if [ "$VERIFY" -eq 1 ] && ! verify_tool_artifact "$_art_path"; then
         _tstatus="failed_verify"
         rm -f "$_art_path"
-      elif [ "$SMOKE_HOST" -eq 1 ] && [ "$HOST_PLAT" = "$T_PLATFORM" ] && ! smoke_tool_on_host "$TOOL_NAME" "$TOOL_KIND" "$_art_path"; then
+      elif ! stage_mingw_libunwind "$_art_path"; then
+        _tstatus="failed_libunwind"
+        rm -f "$_art_path"
+      elif [ "$SMOKE_HOST" -eq 1 ] && { [ "$HOST_PLAT" = "$T_PLATFORM" ] || { [ "$HOST_PLAT" = "windows-x86_64" ] && [ "$T_PLATFORM" = "windows-x86_64-msvc" ]; }; } && ! smoke_tool_on_host "$TOOL_NAME" "$TOOL_KIND" "$_art_path"; then
         _tstatus="failed_smoke"
       else
         _tstatus="ok"

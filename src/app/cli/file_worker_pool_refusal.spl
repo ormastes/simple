@@ -359,11 +359,26 @@ fn _file_worker_pool_live_unit_usable_kb_v1() -> i64:
     return file_worker_pool_unit_admission_usable_kb_v1(avail_kb, declared_kb, cgroup_kb,
         rss_cap_kb, headroom_kb)
 
+# Guard unit-pool budgets derived from host `worker_mem_mib` against
+# under-pricing below the closure-size floor (e.g. a small host key like 1200 MiB
+# admitting 18+ concurrent workers on a 4,000-module closure). An explicit
+# `SIMPLE_{HIR,MIR}_SHARD_WORKER_KB` env override is still honored verbatim.
+# reason: KiB floor clamp matching sibling file_worker_pool_unit_* helpers
+@allow(primitive_api)
+pub fn file_worker_pool_unit_floor_clamp_kb_v1(env_field: text, budget_kb: i64, modules: i64) -> i64:
+    if shard_mem_available_kb_from_field(env_field) > 0:
+        return budget_kb
+    val floor_kb = file_worker_pool_unit_floor_kb_v1(modules)
+    if budget_kb > 0 and budget_kb < floor_kb:
+        return floor_kb
+    budget_kb
+
 pub(package) fn file_worker_pool_live_unit_hir_budget_kb_v1(modules: i64) -> i64:
     val env_field = env_get("SIMPLE_HIR_SHARD_WORKER_KB") ?? ""
     val host_field = host_limit_value("worker_mem_mib")
     val explicit = _file_worker_pool_unit_price_explicit_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
-    val budget = _file_worker_pool_unit_phase_price_kb_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
+    val raw_budget = _file_worker_pool_unit_phase_price_kb_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
+    val budget = file_worker_pool_unit_floor_clamp_kb_v1(env_field, raw_budget, modules)
     return file_worker_pool_nonzero_price_kb_v1(file_worker_pool_addressable_budget_kb_v1(
         _file_worker_pool_unit_scaled_budget_kb_v1(budget, _file_worker_pool_live_unit_usable_kb_v1(), explicit, modules),
         file_worker_pool_host_pointer_bits_v1()), FILE_WORKER_UNIT_WORKER_KB_V1)
@@ -372,7 +387,8 @@ pub(package) fn file_worker_pool_live_unit_mir_budget_kb_v1(modules: i64) -> i64
     val env_field = env_get("SIMPLE_MIR_SHARD_WORKER_KB") ?? ""
     val host_field = host_limit_value("worker_mem_mib")
     val explicit = _file_worker_pool_unit_price_explicit_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
-    val budget = _file_worker_pool_unit_phase_price_kb_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
+    val raw_budget = _file_worker_pool_unit_phase_price_kb_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
+    val budget = file_worker_pool_unit_floor_clamp_kb_v1(env_field, raw_budget, modules)
     return file_worker_pool_nonzero_price_kb_v1(file_worker_pool_addressable_budget_kb_v1(
         _file_worker_pool_unit_scaled_budget_kb_v1(budget, _file_worker_pool_live_unit_usable_kb_v1(), explicit, modules),
         file_worker_pool_host_pointer_bits_v1()), FILE_WORKER_UNIT_WORKER_KB_V1)
@@ -511,19 +527,41 @@ pub fn file_worker_pool_refusal_v1(hir_count: i64, mir_parallel: i64, avail_kb: 
     var cause_text = ""
     for c in causes:
         cause_text = if cause_text == "": c else: "{cause_text}; {c}"
-    return "error: per-file worker pool refused (hir_workers={hir_count} mir_workers={mir_parallel}, need >= 2): {cause_text}.{memory_note} No fallback to the two-pass or in-process whole-program build; set SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 for the explicit single-process build."
+    return "error: per-file worker pool refused (hir_workers={hir_count} mir_workers={mir_parallel}, need >= 2): {cause_text}.{memory_note} No fallback to the two-pass or in-process whole-program build; use --threads 1 (or SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1) for a 1-worker file -> obj pool. Phased/whole-program compilation is permanently disabled (USER APPROVAL REQUIRED to change policy)."
 
 # Memory-only serial degrade (phase-3 2026-11-15): when the pool is refused only
 # because free memory minus the tree headroom admits fewer than 2 workers, run
 # ONE worker instead of 0 if raw free memory still covers one worker estimate
-# plus the coordinator floor. An explicit HIR opt-out or a serial request is
-# never overridden; the RSS guard stays authoritative.
+# plus the coordinator footprint (measured parent peak when known, else the
+# conservative 4 GiB unknown-parent floor). An explicit HIR opt-out or a serial
+# request is never overridden; the RSS guard stays authoritative.
+# @allow(primitive_api) reason: internal bootstrap admission policy uses raw KiB/count primitives matching peer refusal helpers
+@allow(primitive_api)
 pub fn file_worker_pool_serial_memory_admits_v1(hir_count: i64, mir_parallel: i64, threads: i64,
-        hir_disabled_by: text, avail_kb: i64, budget_kb: i64) -> bool:
+        hir_disabled_by: text, avail_kb: i64, budget_kb: i64, parent_peak_kb: i64 = -1) -> bool:
     val parallel = if hir_count < mir_parallel: hir_count else: mir_parallel
     if parallel > 1 or threads <= 1 or hir_disabled_by != "" or budget_kb <= 0:
         return false
-    avail_kb >= file_worker_pool_sat_add_v1(budget_kb, SHARD_FLOOR_UNKNOWN_PARENT_KB_V1)
+    val parent_kb = if parent_peak_kb > 0: parent_peak_kb else: SHARD_FLOOR_UNKNOWN_PARENT_KB_V1
+    avail_kb >= file_worker_pool_sat_add_v1(budget_kb, parent_kb)
+
+# Explicit 1-worker memory check: when the caller explicitly requests 1 worker
+# (`--threads 1`, `--jobs 1`, `-j 1`, or `SIMPLE_NATIVE_BUILD_THREADS=1`) and
+# HIR caching/sharding is enabled (`hir_disabled_by == ""`), check whether host
+# memory fits at least 1 worker (either `hir_count >= 1` after memory clamping,
+# or raw free memory covers one worker estimate plus coordinator footprint).
+# Multi-worker requests (`threads != 1`), HIR opt-outs, and insufficient RAM
+# stay refused.
+# @allow(primitive_api) reason: internal bootstrap admission policy uses raw KiB/count primitives matching peer refusal helpers
+@allow(primitive_api)
+pub fn file_worker_pool_explicit_single_admits_v1(hir_count: i64, threads: i64,
+        hir_disabled_by: text, avail_kb: i64, budget_kb: i64, parent_peak_kb: i64 = -1) -> bool:
+    if threads != 1 or hir_disabled_by != "" or budget_kb <= 0:
+        return false
+    if hir_count >= 1:
+        return true
+    val parent_kb = if parent_peak_kb > 0: parent_peak_kb else: SHARD_FLOOR_UNKNOWN_PARENT_KB_V1
+    avail_kb >= file_worker_pool_sat_add_v1(budget_kb, parent_kb)
 
 # Bootstrap aggregate-failure line: carries the pool refusal or verdict so the
 # build log names the cause (phase-3 2026-11-15 printed only the bare line).

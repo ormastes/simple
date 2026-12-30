@@ -1,0 +1,160 @@
+"""What `cose_sign1_verify` and `cose_mac0_verify` accept.
+
+Every refused message below carries a right signature or MAC for its content, so
+only its form can be the reason for the refusal."""
+
+use std.spec
+use std.common.cbor.decode.{cbor_item_size, cbor_decode_bytes, cbor_decode_text}
+use std.common.cbor.encode.{cbor_encode_bytes}
+use std.common.encoding.cose.{COSE_ALG_EDDSA, COSE_ALG_HMAC_256_256, COSE_OK, COSE_ERR_BAD_STRUCTURE, COSE_ERR_BAD_MAC, COSE_ERR_BAD_SIGNATURE, COSE_ERR_UNSUPPORTED_ALG, cose_mac0_create, cose_mac0_verify, cose_sign1_create, cose_sign1_verify}
+use std.crypto.hmac.{hmac_sha256_bytes}
+use os.crypto.ed25519.{ed25519_keypair_from_seed, ed25519_sign}
+
+val KEY: [i64] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+val PAYLOAD: [i64] = [104, 105]
+val EMPTY_MAP: [i64] = [0xA0]
+val ED_HEADER: [i64] = [0xA1, 0x01, 0x27]
+val MAC_HEADER: [i64] = [0xA1, 0x01, 0x05]
+
+fn as_u8(source: [i64]) -> [u8]:
+    var out: [u8] = []
+    for byte in source: out.push(byte as u8)
+    out
+
+fn as_i64(source: [u8]) -> [i64]:
+    var out: [i64] = []
+    for byte in source: out.push(byte as i64)
+    out
+
+fn repeated(byte: i64, count: i64) -> [i64]:
+    var out: [i64] = []
+    for _ in 0..count: out.push(byte)
+    out
+
+fn mac_of(header: [i64]) -> [i64]:
+    # ["MAC0", header, h'', payload]
+    val signed = [0x84, 0x64, 0x4D, 0x41, 0x43, 0x30] + cbor_encode_bytes(header) + [0x40] + cbor_encode_bytes(PAYLOAD)
+    as_i64(hmac_sha256_bytes(as_u8(KEY), as_u8(signed)))
+
+fn mac_message(header: [i64], unprotected: [i64]) -> [i64]:
+    [0xD1, 0x84] + cbor_encode_bytes(header) + unprotected + cbor_encode_bytes(PAYLOAD) + cbor_encode_bytes(mac_of(header))
+
+fn mac_verdict(message: [i64]) -> i64:
+    cose_mac0_verify(message, KEY).1
+
+fn sign_message(header: [i64], unprotected: [i64]) -> [i64]:
+    # ["Signature1", header, h'', payload]
+    val signed = [0x84, 0x6A, 0x53, 0x69, 0x67, 0x6E, 0x61, 0x74, 0x75, 0x72, 0x65, 0x31] + cbor_encode_bytes(header) + [0x40] + cbor_encode_bytes(PAYLOAD)
+    val pair = ed25519_keypair_from_seed(as_u8(KEY))
+    [0xD2, 0x84] + cbor_encode_bytes(header) + unprotected + cbor_encode_bytes(PAYLOAD) + cbor_encode_bytes(as_i64(ed25519_sign(as_u8(KEY), pair.1, as_u8(signed))))
+
+fn sign_verdict(message: [i64]) -> i64:
+    cose_sign1_verify(message, ed25519_keypair_from_seed(as_u8(KEY)).1).1
+
+describe "a COSE message in its right form":
+    it "is accepted with and without its tag":
+        val mac = mac_message(MAC_HEADER, EMPTY_MAP)
+        expect(mac).to_equal(cose_mac0_create(PAYLOAD, KEY, COSE_ALG_HMAC_256_256))
+        expect(cose_mac0_verify(mac, KEY).0).to_equal(PAYLOAD)
+        expect(mac_verdict(mac)).to_equal(COSE_OK)
+        expect(mac_verdict(mac[1:])).to_equal(COSE_OK)
+        val signed = sign_message(ED_HEADER, EMPTY_MAP)
+        expect(sign_verdict(signed)).to_equal(COSE_OK)
+        expect(sign_verdict(signed[1:])).to_equal(COSE_OK)
+
+    it "may name more in its headers, in any order":
+        # {4: h'31', 1: 5}, then {"a": [1, 2]}
+        expect(mac_verdict(mac_message([0xA2, 0x04, 0x41, 0x31, 0x01, 0x05], EMPTY_MAP))).to_equal(COSE_OK)
+        expect(mac_verdict(mac_message(MAC_HEADER, [0xA1, 0x61, 0x61, 0x82, 0x01, 0x02]))).to_equal(COSE_OK)
+
+    it "is refused with a changed signature or MAC":
+        val mac = mac_message(MAC_HEADER, EMPTY_MAP)
+        expect(mac_verdict(mac[0:mac.len() - 1] + [mac[mac.len() - 1] ^ 1])).to_equal(COSE_ERR_BAD_MAC)
+        val signed = sign_message(ED_HEADER, EMPTY_MAP)
+        expect(sign_verdict(signed[0:signed.len() - 1] + [signed[signed.len() - 1] ^ 1])).to_equal(COSE_ERR_BAD_SIGNATURE)
+
+describe "the envelope of a COSE message":
+    it "ends with the array":
+        expect(mac_verdict(mac_message(MAC_HEADER, EMPTY_MAP) + [0x00])).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(sign_verdict(sign_message(ED_HEADER, EMPTY_MAP) + [0x00])).to_equal(COSE_ERR_BAD_STRUCTURE)
+
+    it "has every length in its shortest form":
+        val header = cbor_encode_bytes(MAC_HEADER)
+        val payload = cbor_encode_bytes(PAYLOAD)
+        val mac = cbor_encode_bytes(mac_of(MAC_HEADER))
+        expect(mac_verdict([0xD1, 0x84] + header + EMPTY_MAP + payload + mac)).to_equal(COSE_OK)
+        expect(mac_verdict([0xD8, 0x11, 0x84] + header + EMPTY_MAP + payload + mac)).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict([0xD1, 0x98, 0x04] + header + EMPTY_MAP + payload + mac)).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict([0xD1, 0x84, 0x58, 0x03] + MAC_HEADER + EMPTY_MAP + payload + mac)).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict([0xD1, 0x84] + header + EMPTY_MAP + [0x59, 0x00, 0x02] + PAYLOAD + mac)).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict([0xD1, 0x84] + header + EMPTY_MAP + payload + [0x5A, 0x00, 0x00, 0x00, 0x20] + mac_of(MAC_HEADER))).to_equal(COSE_ERR_BAD_STRUCTURE)
+
+    it "has no string or array of indefinite length":
+        val header = cbor_encode_bytes(MAC_HEADER)
+        val payload = cbor_encode_bytes(PAYLOAD)
+        val mac = cbor_encode_bytes(mac_of(MAC_HEADER))
+        expect(mac_verdict([0xD1, 0x9F] + header + EMPTY_MAP + payload + mac + [0xFF])).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict([0xD1, 0x84, 0x5F] + header + [0xFF] + EMPTY_MAP + payload + mac)).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict([0xD1, 0x84] + header + EMPTY_MAP + [0x5F] + payload + [0xFF] + mac)).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict([0xD1, 0x84] + header + EMPTY_MAP + payload + [0x5F] + mac + [0xFF])).to_equal(COSE_ERR_BAD_STRUCTURE)
+
+describe "the protected header of a COSE message":
+    it "names the algorithm that the caller verifies":
+        expect(mac_verdict(mac_message([0xA1, 0x01, 0x06], EMPTY_MAP))).to_equal(COSE_ERR_UNSUPPORTED_ALG)
+        expect(mac_verdict(mac_message([0xA1, 0x01, 0x61, 0x61], EMPTY_MAP))).to_equal(COSE_ERR_UNSUPPORTED_ALG)
+        expect(sign_verdict(sign_message([0xA1, 0x01, 0x26], EMPTY_MAP))).to_equal(COSE_ERR_UNSUPPORTED_ALG)
+        # 2^64 - 8, which is -8 in 64 bits
+        expect(sign_verdict(sign_message([0xA1, 0x01, 0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF8], EMPTY_MAP))).to_equal(COSE_ERR_UNSUPPORTED_ALG)
+
+    it "is there, and has an algorithm":
+        for header in [[], [0xA0], [0xA1, 0x04, 0x41, 0x31]]:
+            expect(mac_verdict(mac_message(header, EMPTY_MAP))).to_equal(COSE_ERR_BAD_STRUCTURE)
+            expect(sign_verdict(sign_message(header, EMPTY_MAP))).to_equal(COSE_ERR_BAD_STRUCTURE)
+
+    it "is one map with definite and shortest lengths":
+        val array_of_two = [0x82, 0x01, 0x05]
+        val indefinite = [0xBF, 0x01, 0x05, 0xFF]
+        val long_count = [0xB8, 0x01, 0x01, 0x05]
+        val long_label = [0xA1, 0x18, 0x01, 0x05]
+        val long_value = [0xA1, 0x01, 0x18, 0x05]
+        val long_inside = [0xA2, 0x01, 0x05, 0x04, 0x58, 0x01, 0x31]
+        val more_behind = [0xA1, 0x01, 0x05, 0x00]
+        val cut_off = [0xA2, 0x01, 0x05]
+        val label_is_array = [0xA2, 0x01, 0x05, 0x80, 0x00]
+        for header in [array_of_two, indefinite, long_count, long_label, long_value, long_inside, more_behind, cut_off, label_is_array]:
+            expect(mac_verdict(mac_message(header, EMPTY_MAP))).to_equal(COSE_ERR_BAD_STRUCTURE)
+
+    it "demands nothing that this reader does not know":
+        # {1: 5, 2: [4], 4: h'31'}
+        expect(mac_verdict(mac_message([0xA3, 0x01, 0x05, 0x02, 0x81, 0x04, 0x04, 0x41, 0x31], EMPTY_MAP))).to_equal(COSE_ERR_BAD_STRUCTURE)
+
+    it "has no label twice":
+        expect(mac_verdict(mac_message([0xA2, 0x01, 0x05, 0x01, 0x05], EMPTY_MAP))).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict(mac_message([0xA2, 0x01, 0x05, 0x01, 0x06], EMPTY_MAP))).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict(mac_message([0xA3, 0x01, 0x05, 0x61, 0x61, 0x00, 0x61, 0x61, 0x00], EMPTY_MAP))).to_equal(COSE_ERR_BAD_STRUCTURE)
+
+describe "the unprotected header of a COSE message":
+    it "is a map with at most eight levels":
+        # {1: [[...]]}: the map is the first level.
+        expect(mac_verdict(mac_message(MAC_HEADER, [0xA1, 0x04] + repeated(0x81, 7) + [0x00]))).to_equal(COSE_OK)
+        for opening in [0x81, 0xC0]:
+            expect(mac_verdict(mac_message(MAC_HEADER, [0xA1, 0x04] + repeated(opening, 8) + [0x00]))).to_equal(COSE_ERR_BAD_STRUCTURE)
+            expect(sign_verdict(sign_message(ED_HEADER, [0xA1, 0x04] + repeated(opening, 8) + [0x00]))).to_equal(COSE_ERR_BAD_STRUCTURE)
+        expect(mac_verdict(mac_message(MAC_HEADER, [0x00]))).to_equal(COSE_ERR_BAD_STRUCTURE)
+
+    it "is refused with 100000 levels, without ending the program":
+        for opening in [0x81, 0xC0]:
+            expect(mac_verdict([0xD1, 0x84] + cbor_encode_bytes(MAC_HEADER) + [0xA1, 0x04] + repeated(opening, 100000) + [0x00])).to_equal(COSE_ERR_BAD_STRUCTURE)
+
+describe "the size of a CBOR item":
+    it "is an error behind 128 levels":
+        expect(cbor_item_size(repeated(0x81, 128) + [0x00], 0)).to_equal(129)
+        expect(cbor_item_size(repeated(0x81, 129) + [0x00], 0)).to_equal(0)
+        expect(cbor_item_size(repeated(0xC0, 100000) + [0x00], 0)).to_equal(0)
+
+    it "is an error for a count or a length that the data cannot hold":
+        for lead in [0x5B, 0x7B, 0x9B, 0xBB]:
+            for first in [0x40, 0x7F, 0x80, 0xFF]:
+                expect(cbor_item_size([lead, first] + repeated(0xFF, 7), 0)).to_equal(0)
+        expect(cbor_decode_bytes([0x5B, 0x7F] + repeated(0xFF, 7), 0).1).to_equal(0)
+        expect(cbor_decode_text([0x7B, 0x7F] + repeated(0xFF, 7), 0).1).to_equal(0)

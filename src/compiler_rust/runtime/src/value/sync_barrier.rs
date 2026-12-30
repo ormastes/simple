@@ -33,11 +33,7 @@ pub extern "C" fn rt_barrier_new(thread_count: i64) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeBarrier;
-        if ptr.is_null() {
-            drop(Box::from_raw(inner));
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("barrier", layout) as *mut RuntimeBarrier;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Barrier, size as u32);
         (*ptr).inner = inner;

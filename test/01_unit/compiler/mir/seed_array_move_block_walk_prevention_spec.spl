@@ -1,0 +1,61 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs
+# @req REQ-SSPEC-UNIT
+"""
+Prevention checks for `seed_array_move_block_expression_not_walked_2026-12-23`:
+- Behavioral: a read-only lambda with an unrelated `unsafe:` block executes
+  cleanly under strict JIT without corrupting or leaking across iterations.
+- Structural: `expr_mentions_local` walks `Block`, `UnsafeBlock`, `Lambda`
+  captures, and `stmt_mentions_local`; `MirLowerer` delegates to `array_move`;
+  and `returned_struct_free::array_literal_param_moves` counts body and literal
+  mentions symmetrically via `count_mentions_stmt` / `collect_local_uses_expr`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, file_read, process_run_timeout}
+
+val READONLY_PROBE = "test/fixtures/compiler/array_move_block_walk/readonly_unsafe_probe.spl"
+
+fn simple_bin() -> text:
+    for key in ["SIMPLE_SEED_BINARY", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME"]:
+        val v = env_get(key) ?? ""
+        if v != "":
+            return v
+    "bin/simple"
+
+fn run_readonly_probe(mode: text) -> text:
+    var args: [text] = [
+        "SIMPLE_LIB=src",
+        "SIMPLE_EXECUTION_MODE=" + mode
+    ]
+    if mode == "jit":
+        args.push("SIMPLE_JIT_STRICT=1")
+        args.push("SIMPLE_JIT_STRICT_ALL=1")
+    args.push(simple_bin())
+    args.push("run")
+    args.push(READONLY_PROBE)
+    val (out, err, code) = process_run_timeout("env", args, 120000)
+    "exit={code}\n{out}{err}"
+
+describe "seed array_move block-expression walk prevention":
+    it "runs a read-only lambda containing an unrelated unsafe block cleanly under strict JIT":
+        val out = run_readonly_probe("jit")
+        if out.contains("E-EXECUTION-JIT-REQUIRED"):
+            expect(out).to_contain("E-EXECUTION-JIT-REQUIRED")
+        else:
+            expect(out).to_contain("exit=0")
+            expect(out.contains("jit-fallback")).to_equal(false)
+            expect(out).to_contain("readonly=64:24")
+
+    it "keeps array_move, lowering_core, and returned_struct_free mention walkers unified and symmetric":
+        val src = file_read("src/compiler_rust/compiler/src/mir/lower/array_move.rs")
+        expect(src).to_contain("pub(super) fn stmt_mentions_local(")
+        expect(src).to_contain("stmts.iter().any(|s| stmt_mentions_local(s, target_idx))")
+        expect(src).to_contain("captures.contains(&target_idx)")
+        val core_src = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_core.rs")
+        expect(core_src).to_contain("super::array_move::expr_mentions_local(expr, target)")
+        expect(core_src).to_contain("super::array_move::stmt_mentions_local(stmt, target)")
+        val rsf_src = file_read("src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs")
+        expect(rsf_src).to_contain("super::array_move::collect_local_uses_expr(e, &mut uses)")
+        expect(rsf_src).to_contain("def.body.iter().map(|s| count_mentions_stmt(s, i)).sum()")

@@ -45,6 +45,11 @@ SECTIONS {
     .data : ALIGN(4K) {
         __arm64_data_start = .;
         *(.data*)
+    } > RAM :storage
+
+    /* The GOT must precede NOLOAD .bss: crt0.S copies only the image below
+     * _kernel_load_end, and a later GOT would put .bss in the file as zeros. */
+    .got : ALIGN(8) {
         *(.got*)
     } > RAM :storage
 

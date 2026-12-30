@@ -220,21 +220,47 @@ fn _split_class_tokens(raw: text) -> [text]:
             out.push(p)
     out
 
-fn _next_node_id_seed(node: BeDomNode) -> i64:
+val _AGENT_MAX_STEPS: i64 = 4096
+val _AGENT_MAX_LOGS: i64 = 2048
+val _AGENT_MAX_ERRORS: i64 = 512
+val _AGENT_MAX_TREE_DEPTH: i32 = 512
+val _AGENT_I64_MAX: i64 = 9223372036854775807
+
+fn _agent_subtree_contains_id(node: BeDomNode, target_id: i64) -> bool:
+    var stack: [BeDomNode] = [node]
+    var visited: i64 = 0
+    while stack.len() > 0:
+        if visited >= 65536:
+            return true
+        val cur = stack.pop()
+        visited = visited + 1
+        if cur.node_id == target_id:
+            return true
+        var ci = cur.children.len() - 1
+        while ci >= 0:
+            stack.push(cur.children[ci])
+            ci = ci - 1
+    false
+
+fn _next_node_id_seed(node: BeDomNode, depth: i32 = 0) -> i64:
+    if depth > _AGENT_MAX_TREE_DEPTH:
+        return node.node_id + 1
     var max_id: i64 = node.node_id + 1
     for ch in node.children:
-        val sub = _next_node_id_seed(ch)
+        val sub = _next_node_id_seed(ch, depth + 1)
         if sub > max_id:
             max_id = sub
     max_id
 
-fn _reassign_node_ids(node: BeDomNode, start_id: i64) -> (BeDomNode, i64):
+fn _reassign_node_ids(node: BeDomNode, start_id: i64, depth: i32 = 0) -> (BeDomNode, i64):
     var cur = node
     cur.node_id = start_id
     var next_id = start_id + 1
+    if depth > _AGENT_MAX_TREE_DEPTH:
+        return (cur, next_id)
     var new_children: [BeDomNode] = []
     for child in cur.children:
-        var res = _reassign_node_ids(child, next_id)
+        var res = _reassign_node_ids(child, next_id, depth + 1)
         var c = res.0
         c.parent_id = start_id
         new_children.push(c)
@@ -378,7 +404,8 @@ fn _apply_mutation_on_node(node: BeDomNode, op: text, key: text, val_str: text, 
     if op == "click":
         cur.set_attr("data-clicked", "true")
         cur.set_attr("data-last-action", "click")
-        val prev_cnt = (cur.get_attr("data-click-count").to_int() ?? 0) + 1
+        val prev_raw = cur.get_attr("data-click-count").to_int() ?? 0
+        val prev_cnt = if prev_raw < _AGENT_I64_MAX: prev_raw + 1 else: _AGENT_I64_MAX
         cur.set_attr("data-click-count", "{prev_cnt}")
         if cur.tag_name == "input" and cur.get_attr("type").lower() == "checkbox":
             if cur.has_attr("checked"):
@@ -390,7 +417,9 @@ fn _apply_mutation_on_node(node: BeDomNode, op: text, key: text, val_str: text, 
         return (cur, nid)
     (cur, nid)
 
-fn _replace_node_by_id(node: BeDomNode, target_id: i64, op: text, key: text, val_str: text, next_id: i64) -> (BeDomNode, bool, i64):
+fn _replace_node_by_id(node: BeDomNode, target_id: i64, op: text, key: text, val_str: text, next_id: i64, depth: i32 = 0) -> (BeDomNode, bool, i64):
+    if depth > _AGENT_MAX_TREE_DEPTH:
+        return (node, false, next_id)
     if node.node_id == target_id:
         val res = _apply_mutation_on_node(node, op, key, val_str, next_id)
         return (res.0, true, res.1)
@@ -399,7 +428,7 @@ fn _replace_node_by_id(node: BeDomNode, target_id: i64, op: text, key: text, val
         return (node, false, next_id)
     var i: i64 = 0
     while i < child_count:
-        val cr = _replace_node_by_id(node.children[i], target_id, op, key, val_str, next_id)
+        val cr = _replace_node_by_id(node.children[i], target_id, op, key, val_str, next_id, depth + 1)
         if cr.1:
             var new_children: [BeDomNode] = []
             var j: i64 = 0
@@ -417,7 +446,9 @@ fn _replace_node_by_id(node: BeDomNode, target_id: i64, op: text, key: text, val
         i = i + 1
     (node, false, next_id)
 
-fn _detach_node_by_id(node: BeDomNode, target_id: i64) -> (BeDomNode, BeDomNode?):
+fn _detach_node_by_id(node: BeDomNode, target_id: i64, depth: i32 = 0) -> (BeDomNode, BeDomNode?):
+    if depth > _AGENT_MAX_TREE_DEPTH:
+        return (node, None)
     val child_count = node.children.len()
     if child_count == 0:
         return (node, None)
@@ -434,7 +465,7 @@ fn _detach_node_by_id(node: BeDomNode, target_id: i64) -> (BeDomNode, BeDomNode?
             var cur = node
             cur.children = new_children
             return (cur, Some(child))
-        val sub = _detach_node_by_id(child, target_id)
+        val sub = _detach_node_by_id(child, target_id, depth + 1)
         if sub.1.is_some():
             var new_children: [BeDomNode] = []
             var j: i64 = 0
@@ -452,7 +483,9 @@ fn _detach_node_by_id(node: BeDomNode, target_id: i64) -> (BeDomNode, BeDomNode?
         i = i + 1
     (node, None)
 
-fn _append_child_by_id(node: BeDomNode, target_id: i64, child_to_add: BeDomNode) -> (BeDomNode, bool):
+fn _append_child_by_id(node: BeDomNode, target_id: i64, child_to_add: BeDomNode, depth: i32 = 0) -> (BeDomNode, bool):
+    if depth > _AGENT_MAX_TREE_DEPTH:
+        return (node, false)
     if node.node_id == target_id:
         var cur = node
         var ch = child_to_add
@@ -464,7 +497,7 @@ fn _append_child_by_id(node: BeDomNode, target_id: i64, child_to_add: BeDomNode)
         return (node, false)
     var i: i64 = 0
     while i < child_count:
-        val sub = _append_child_by_id(node.children[i], target_id, child_to_add)
+        val sub = _append_child_by_id(node.children[i], target_id, child_to_add, depth + 1)
         if sub.1:
             var new_children: [BeDomNode] = []
             var j: i64 = 0
@@ -499,7 +532,7 @@ pub fn dom_tree_move_selector(root: BeDomNode, src_sel: text, dst_sel: text) -> 
     val dst_opt = be_dom_query_selector(root, dst_sel)
     if val Some(src) = src_opt:
         if val Some(dst) = dst_opt:
-            if src.node_id == dst.node_id:
+            if src.node_id == dst.node_id or _agent_subtree_contains_id(src, dst.node_id):
                 return (root, false)
             val det = _detach_node_by_id(root, src.node_id)
             if val Some(moved_raw) = det.1:
@@ -508,7 +541,9 @@ pub fn dom_tree_move_selector(root: BeDomNode, src_sel: text, dst_sel: text) -> 
                 moved.set_attr("data-drop-target", dst_sel)
                 moved.set_attr("data-last-action", "drag")
                 val ins = _append_child_by_id(det.0, dst.node_id, moved)
-                return (ins.0, ins.1)
+                if ins.1:
+                    return (ins.0, true)
+                return (root, false)
     (root, false)
 
 # reason: next_node_id tracks monotonic node ID assignment across DOM mutations
@@ -533,11 +568,16 @@ impl AgentScriptExecutor:
     fn serialized_html() -> text:
         be_dom_serialize_html(self.dom)
 
+    me _record_log(msg: text):
+        if self.receipt.logs.len().to_i64() < _AGENT_MAX_LOGS:
+            self.receipt.logs.push(msg)
+
     me _record_fail(msg: text):
         self.receipt.failed = self.receipt.failed + 1
         self.receipt.ok = false
-        self.receipt.errors.push(msg)
-        self.receipt.logs.push("ERR: " + msg)
+        if self.receipt.errors.len().to_i64() < _AGENT_MAX_ERRORS:
+            self.receipt.errors.push(msg)
+        self._record_log("ERR: " + msg)
 
     me _record_mutation(ok: bool, err_msg: text):
         if ok:
@@ -558,11 +598,14 @@ impl AgentScriptExecutor:
             if toks.len() == 0:
                 continue
             val verb = toks[0].lower()
+            if self.receipt.steps_run >= _AGENT_MAX_STEPS:
+                self._record_fail("line {line_idx}: step limit exceeded ({_AGENT_MAX_STEPS})")
+                break
             self.receipt.steps_run = self.receipt.steps_run + 1
 
             if verb == "log":
                 val msg = if toks.len() > 1: toks[1] else: ""
-                self.receipt.logs.push(msg)
+                self._record_log(msg)
                 self.receipt.passed = self.receipt.passed + 1
                 continue
 

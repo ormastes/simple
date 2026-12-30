@@ -1,0 +1,152 @@
+"""
+# x86_64 boot runtime executes the 13 newly added array and dict functions
+
+Contract test for simpleos_x86_64_boot_runtime_lacks_array_calls_2026-12-25.
+Extracts the real newly implemented functions from x86_64/boot/baremetal_stubs.c
+and executes them on host for tagged, packed-byte, and packed-f64 arrays.
+"""
+# @tag:unix
+# @cover examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+describe "x86_64 boot runtime newly added array and dict helpers":
+    it "flattens, enumerates, looks up f64, reports byte packing, and refuses deep free":
+        val (out, err, code) = process_run("sh", ["-c", """
+set -eu
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+src=examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c
+awk '/^RuntimeValue rt_array_flatten\(/ { on = 1 } on { print } /^int64_t rt_dict_free_deep\(/ { exit }' "$src" > "$work/arr.inc"
+cat > "$work/test.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int64_t RuntimeValue;
+#define TAG_MASK 0x7ULL
+#define TAG_INT 0x0ULL
+#define TAG_HEAP 0x1ULL
+#define TAG_FLOAT 0x2ULL
+#define TAG_SPECIAL 0x3ULL
+#define NIL_VALUE ((RuntimeValue)TAG_SPECIAL)
+#define IS_NIL(v) ((v) == NIL_VALUE)
+#define IS_FLOAT(v) (((uint64_t)(v) & TAG_MASK) == TAG_FLOAT)
+#define ENCODE_INT(v) ((RuntimeValue)(((uint64_t)(int64_t)(v) << 3) | TAG_INT))
+#define ENCODE_PTR(p) ((RuntimeValue)((uint64_t)(uintptr_t)(p) | TAG_HEAP))
+#define DECODE_PTR(v) ((void*)((uint64_t)(v) & ~TAG_MASK))
+#define HEAP_ARRAY 2
+#define BYTE_PACKED 0x08
+#define WORDS_PACKED 0x10
+static char _heap[1 << 20] __attribute__((aligned(16)));
+static size_t _heap_off = 0;
+typedef struct { union { uint32_t type; struct { uint8_t object_type, gc_flags; uint16_t reserved; }; }; uint32_t size; } HeapHeader;
+typedef struct { HeapHeader hdr; uint32_t len, cap; RuntimeValue *items; } RuntimeArray;
+static void *rt_object_alloc(size_t n) {
+    size_t a = (n + 15u) & ~(size_t)15u;
+    void *p = _heap + _heap_off; _heap_off += a; return p;
+}
+static void rt_heap_exhausted(size_t n) { (void)n; abort(); }
+static RuntimeValue *runtime_array_inline_items(RuntimeArray *a) { return (RuntimeValue *)(a + 1); }
+static RuntimeValue *runtime_array_items(RuntimeArray *a) { return a->items; }
+static RuntimeArray *runtime_array_from_abi(RuntimeValue v) {
+    if (((uint64_t)v & TAG_MASK) != TAG_HEAP) return NULL;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(v);
+    return a && a->hdr.object_type == HEAP_ARRAY ? a : NULL;
+}
+static RuntimeValue _array_get(RuntimeArray *a, uint64_t i) {
+    if (a->hdr.gc_flags & BYTE_PACKED) return (RuntimeValue)((uint8_t *)a->items)[i];
+    return a->items[i];
+}
+static RuntimeValue rt_array_new(RuntimeValue cap_val) {
+    uint64_t c = cap_val > 0 ? (uint64_t)cap_val : 1ULL;
+    RuntimeArray *a = rt_object_alloc(sizeof(RuntimeArray) + c * sizeof(RuntimeValue));
+    a->hdr.type = HEAP_ARRAY; a->hdr.size = (uint32_t)(sizeof(RuntimeArray) + c * sizeof(RuntimeValue));
+    a->len = 0; a->cap = (uint32_t)c; a->items = runtime_array_inline_items(a);
+    return ENCODE_PTR(a);
+}
+static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val) {
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    a->items[a->len++] = val; return arr;
+}
+static RuntimeValue rt_array_len(RuntimeValue arr) {
+    RuntimeArray *a = runtime_array_from_abi(arr); return a ? (RuntimeValue)a->len : 0;
+}
+static RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx) {
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    return a && (uint64_t)idx < a->len ? _array_get(a, (uint64_t)idx) : NIL_VALUE;
+}
+static int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val) {
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || (uint64_t)idx >= a->len) return 0;
+    a->items[idx] = val; return 1;
+}
+static RuntimeValue rt_tuple_new(RuntimeValue len) { return rt_array_new(len); }
+static RuntimeValue rt_tuple_set(RuntimeValue t, RuntimeValue i, RuntimeValue v) {
+    RuntimeArray *a = runtime_array_from_abi(t);
+    if (i >= (RuntimeValue)a->len) a->len = (uint32_t)i + 1;
+    a->items[i] = v; return t;
+}
+static RuntimeValue rt_array_clone(RuntimeValue arr) {
+    RuntimeArray *s = runtime_array_from_abi(arr);
+    if (!s) return NIL_VALUE;
+    RuntimeValue c = rt_array_new((RuntimeValue)s->len);
+    for (uint32_t i = 0; i < s->len; i++) rt_array_push_handle(c, s->items[i]);
+    return c;
+}
+static RuntimeValue rt_array_sort(RuntimeValue arr) {
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    for (uint32_t i = 1; i < a->len; i++) {
+        RuntimeValue k = a->items[i]; uint32_t j = i;
+        while (j > 0 && a->items[j - 1] > k) { a->items[j] = a->items[j - 1]; j--; }
+        a->items[j] = k;
+    }
+    return arr;
+}
+static RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep) { (void)sep; return rt_array_len(arr); }
+RuntimeValue rt_map_entries(RuntimeValue map) { return map; }
+#include "arr.inc"
+int main(void) {
+    int fails = 0;
+    RuntimeValue inner = rt_array_new(2);
+    rt_array_push_handle(inner, ENCODE_INT(1));
+    rt_array_push_handle(inner, ENCODE_INT(2));
+    RuntimeValue outer = rt_array_new(2);
+    rt_array_push_handle(outer, inner);
+    rt_array_push_handle(outer, ENCODE_INT(3));
+    RuntimeValue flat = rt_array_flatten(outer);
+    if (rt_array_len_safe(flat) != 3) fails++;
+    if (rt_array_get(flat, 0) != ENCODE_INT(1) || rt_array_get(flat, 2) != ENCODE_INT(3)) fails++;
+    RuntimeValue en = rt_array_enumerate(flat);
+    if (rt_array_len_safe(en) != 3) fails++;
+    RuntimeValue p1 = rt_array_get(en, 1);
+    if (rt_array_get(p1, 0) != ENCODE_INT(1) || rt_array_get(p1, 1) != ENCODE_INT(2)) fails++;
+    RuntimeValue unsorted = rt_array_new(3);
+    rt_array_push_handle(unsorted, ENCODE_INT(30));
+    rt_array_push_handle(unsorted, ENCODE_INT(10));
+    rt_array_push_handle(unsorted, ENCODE_INT(20));
+    RuntimeValue sorted = rt_array_sorted(unsorted);
+    if (rt_array_get(sorted, 0) != ENCODE_INT(10) || rt_array_get(unsorted, 0) != ENCODE_INT(30)) fails++;
+    RuntimeValue fa = rt_array_new_with_cap_f64(2);
+    RuntimeArray *fap = runtime_array_from_abi(fa);
+    double d1 = 1.5, d2 = 2.5;
+    __builtin_memcpy(&fap->items[0], &d1, 8);
+    __builtin_memcpy(&fap->items[1], &d2, 8);
+    fap->len = 2;
+    if (rt_array_lookup_f64(fa, 2.5, 0) != 1 || rt_array_lookup_f64(fa, 9.0, 0) != -1) fails++;
+    if (rt_array_is_byte_packed(fa) != 0) fails++;
+    if (rt_array_free_deep(fa) != 0) fails++;
+    if (rt_dict_entries(fa) != fa) fails++;
+    if (!fails) printf("PASS x86_64 array/dict helpers\n");
+    return fails ? 1 : 0;
+}
+EOF
+/usr/lib/llvm-23/bin/clang -std=gnu11 -Wall -Wno-unused-function -I"$work" "$work/test.c" -o "$work/test"
+"$work/test"
+"""])
+        val report = "exit={code} " + out + err
+        if code != 0:
+            print report
+        expect(report).to_start_with("exit=0 ")
+        expect(report).to_contain("PASS x86_64 array/dict helpers")

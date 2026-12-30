@@ -1,0 +1,703 @@
+#![allow(primitive_api)] # counts of fields, saves and log frames, compared with array lengths and with numbers in the store
+# Durable form of the ssod authority state on the embedded SQL engine.
+#
+# One table of key/value rows. The database is read at the start and then dropped;
+# from then on save() appends the rows that the store marked as changed to its
+# log, as one synced line, and costs nothing when none is.
+#
+# PureDatabase drops a last line that was cut short, and a whole log whose base
+# differs, without saying so, which could undo a revocation. Each line therefore
+# ends with a save number, and open() refuses a store that is behind its own log.
+# A log always exists, and names its image, except while it is being folded into
+# the image; then the marker "<path>.fold" exists. So a log that is missing or
+# belongs to another image is noticed too. The log is folded from the files at the
+# start and at a clean stop. When it is over 4 MB while the server runs, it is
+# folded from the lines that each save has kept up to date (store.lines), which
+# takes a small part of that time; from the files only when these have no room.
+# NOT detected: the whole state directory put back to an older copy, and whole
+# lines cut off the end of the log.
+#
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, DeviceId, PrincipalId, RealmId, SessionId}
+use std.common.contracts.security.authority_descriptor_v1.{EnrollmentChallengeV1, EnrollmentReceiptV1, EnrollmentStatusV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.database.pure_sql.{PureDatabase, PureImageLinesV1, PureLogWriterV1}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{file_size_signed}
+use std.nogc_sync_mut.io.file_ops.{directory_fsync, file_atomic_write, file_atomic_write_last_non_atomic, file_create_exclusive, file_delete, file_exists, file_fsync, file_is_regular_no_follow, file_publish_noreplace, file_read_regular_no_follow_bounded, file_rename, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, LinkedExternalIdentityV1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{RefreshFamilyRecordV1, SsodLimitsV1, ssod_small_limits_v1}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1, secret_file_reserve_v1, secret_file_restrict_v1}
+
+# Fields as "<byte length>:<bytes>", so no field content can shift another.
+pub fn ssod_pack_fields_v1(fields: [text]) -> text:
+    var out = ""
+    for field in fields:
+        out = out + "{field.byte_len()}:" + field
+    out
+
+pub fn ssod_unpack_fields_v1(packed: text, count: i64) -> Result<[text], text>:
+    var fields: [text] = []
+    var at: i64 = 0
+    val total: i64 = packed.byte_len()
+    while at < total:
+        var size: i64 = 0
+        var digits: i64 = 0
+        while at < total and packed.byte_at(at) as i64 != 58:
+            val digit: i64 = packed.byte_at(at) as i64 - 48
+            if digit < 0 or digit > 9 or digits >= 9:
+                return Err("SSOD_STORE_CORRUPT")
+            size = size * 10 + digit
+            digits = digits + 1
+            at = at + 1
+        if digits == 0 or at >= total or size > total - at - 1:
+            return Err("SSOD_STORE_CORRUPT")
+        fields.push(packed.slice(at + 1, at + 1 + size))
+        at = at + 1 + size
+    if count >= 0 and fields.len() as i64 != count:
+        return Err("SSOD_STORE_CORRUPT")
+    Ok(fields)
+
+fn _int(value: text) -> Result<i64, text>:
+    match value.to_int():
+        case Some(number):
+            if "{number}" == value: Ok(number) else: Err("SSOD_STORE_CORRUPT")
+        case None: Err("SSOD_STORE_CORRUPT")
+
+fn _flag(value: text) -> Result<bool, text>:
+    if value == "true": return Ok(true)
+    if value == "false": return Ok(false)
+    Err("SSOD_STORE_CORRUPT")
+
+fn _status_text(status: EnrollmentStatusV1) -> text:
+    match status:
+        EnrollmentStatusV1.PendingApproval: "pending"
+        EnrollmentStatusV1.Approved: "approved"
+        EnrollmentStatusV1.Rejected: "rejected"
+
+fn _status_from(value: text) -> Result<EnrollmentStatusV1, text>:
+    if value == "pending": return Ok(EnrollmentStatusV1.PendingApproval)
+    if value == "approved": return Ok(EnrollmentStatusV1.Approved)
+    if value == "rejected": return Ok(EnrollmentStatusV1.Rejected)
+    Err("SSOD_STORE_CORRUPT")
+
+fn _receipt_row(r: EnrollmentReceiptV1) -> text:
+    ssod_pack_fields_v1([r.device_id.value, r.realm.value, r.principal.value, r.device_pubkey_hex, r.key_fingerprint,
+        r.role, _status_text(r.status), "{r.trust_revision}", "{r.issued_at_sec}"])
+
+fn _receipt_from(row: text) -> Result<EnrollmentReceiptV1, text>:
+    val f = ssod_unpack_fields_v1(row, 9)?
+    Ok(EnrollmentReceiptV1(device_id: DeviceId(value: f[0]), realm: RealmId(value: f[1]), principal: PrincipalId(value: f[2]),
+        device_pubkey_hex: f[3], key_fingerprint: f[4], role: f[5], status: _status_from(f[6])?,
+        trust_revision: _int(f[7])?, issued_at_sec: _int(f[8])?))
+
+# The version of the rows, the seventh field of "meta". Raise it with every
+# change that an older ssod would misread. Rows without it are from before the
+# server drew its session numbers and codes at random. "3" also says that the
+# file with the time exists, so that its loss is noticed.
+val _FORMAT = "2"
+val _FORMAT_CLOCK = "3"
+# The same two when there are rows "timed/<id>", operations that end. The first
+# such row is saved together with this number, and it never goes back.
+val _FORMAT_TIMED = "4"
+val _FORMAT_TIMED_CLOCK = "5"
+
+# True for the rows of an older version.
+fn _outdated(saved: Dict<text, text>) -> Result<bool, text>:
+    if not saved.contains_key("meta"):
+        return Ok(false)
+    val meta = ssod_unpack_fields_v1(saved["meta"], -1)?
+    if meta.len() as i64 > 6 and not [_FORMAT, _FORMAT_CLOCK, _FORMAT_TIMED, _FORMAT_TIMED_CLOCK].contains(meta[6]):
+        return Err("SSOD_STORE_NEWER: this state was written by a newer ssod")
+    if meta.len() as i64 < 5 or (meta.len() as i64 > 6 and meta.len() as i64 != 11):
+        return Err("SSOD_STORE_CORRUPT")
+    Ok(meta.len() as i64 < 7)
+
+# An older "meta" row, with the fields that it lacks.
+fn _with_format(row: text) -> Result<text, text>:
+    var fields = ssod_unpack_fields_v1(row, -1)?
+    if fields.len() as i64 == 5:
+        fields.push("0")
+    fields.push(_FORMAT)
+    for _more in 0..4: fields.push("0")
+    Ok(ssod_pack_fields_v1(fields))
+
+# The key of every row the store has now.
+fn _row_keys(store: AuthorityStoreV1) -> [text]:
+    var keys = ["meta", "revoked-serials", "revoked-fingerprints"]
+    for id in store.principals.keys(): keys.push("principal/" + id)
+    for id in store.external_links.keys(): keys.push("link/" + id)
+    for id in store.challenges.keys(): keys.push("challenge/" + id)
+    for id in store.consumed_challenges.keys(): keys.push("consumed/" + id)
+    for id in store.devices.keys(): keys.push("device/" + id)
+    for id in store.pending_devices.keys(): keys.push("pending/" + id)
+    for id in store.session_rows.keys(): keys.push("session/" + id)
+    for id in store.refresh_families.keys(): keys.push("family/" + id)
+    for id in store.operation_ledger.keys():
+        if store.operation_ends.has(id): keys.push("timed/" + id)
+        else: keys.push("operation/" + id)
+    keys
+
+fn _format_of(store: AuthorityStoreV1) -> text:
+    if store.timed_rows:
+        return if store.clock_file: _FORMAT_TIMED_CLOCK else: _FORMAT_TIMED
+    if store.clock_file: _FORMAT_CLOCK else: _FORMAT
+
+# One row, or "" when the store no longer has it. No row is empty: a principal
+# without a name cannot be registered.
+fn _row(store: AuthorityStoreV1, key: text) -> text:
+    if key == "meta":
+        return ssod_pack_fields_v1([store.realm, "{store.policy_revision}", "{store.revocation_epoch}",
+            "{store.next_serial}", "{store.next_seq}", "{store.clock_row_sec}",
+            _format_of(store), "{store.clock_steps_sec}", "{store.signed_until_sec}",
+            "{store.reset_serial}", "{store.reset_until_sec}"])
+    if key == "revoked-serials":
+        var serials: [text] = []
+        for serial in store.revoked_serials:
+            val number = "{serial}"
+            serials.push(if store.revoked_until.contains_key(number): number + ":{store.revoked_until[number]}" else: number)
+        return "n" + ssod_pack_fields_v1(serials)
+    if key == "revoked-fingerprints":
+        return "n" + ssod_pack_fields_v1(store.revoked_fingerprints)
+    val kind = key.split("/")[0]
+    val id = key.slice(kind.byte_len() + 1, key.byte_len())
+    if kind == "principal" and store.principals.contains_key(id):
+        return store.principals[id].value
+    if kind == "link" and store.external_links.contains_key(id):
+        val l = store.external_links[id]
+        return ssod_pack_fields_v1([l.issuer, l.subject, l.principal_id.value, "{l.linked_at_sec}"])
+    if kind == "challenge" and store.challenges.contains_key(id):
+        val c = store.challenges[id]
+        return ssod_pack_fields_v1([c.tx_id, c.realm.value, c.principal.value, c.requested_role,
+            c.device_pubkey_hex, c.key_fingerprint, c.nonce_hex, "{c.expires_at_sec}"])
+    if kind == "consumed" and store.consumed_challenges.contains_key(id):
+        return "{store.consumed_challenges[id]}"
+    if kind == "device" and store.devices.contains_key(id):
+        return _receipt_row(store.devices[id])
+    if kind == "pending" and store.pending_devices.contains_key(id):
+        return _receipt_row(store.pending_devices[id])
+    if kind == "session" and store.session_rows.contains_key(id):
+        val s = store.session_rows.at(id)
+        return ssod_pack_fields_v1([s.session_id.value, s.realm.value, s.principal.value, s.device_id.value,
+            "{s.session_generation}", "{s.policy_revision}", "{s.expires_at_ms}", "{s.revoked}", s.assurance])
+    if kind == "family" and store.refresh_families.contains_key(id):
+        val r = store.refresh_families.at(id)
+        return ssod_pack_fields_v1([r.family_id, r.client_id, r.principal_id, r.session_id, r.current_token,
+            r.shared_part, "{r.revoked}", "{r.generation}", r.scope])
+    if kind == "timed" and store.operation_ledger.contains_key(id) and store.operation_ends.has(id):
+        return ssod_pack_fields_v1(["{store.operation_ends.end_of(id)}", store.operation_ledger[id]])
+    if kind == "operation" and store.operation_ledger.contains_key(id) and not store.operation_ends.has(id):
+        return store.operation_ledger[id]
+    ""
+
+# A list row starts with "n", so an empty list is not an empty row.
+fn _list(row: text) -> Result<[text], text>:
+    if not row.starts_with("n"):
+        return Err("SSOD_STORE_CORRUPT")
+    ssod_unpack_fields_v1(row.slice(1, row.byte_len()), -1)
+
+# Puts one stored row back. Unknown keys are an error, not ignored.
+fn _restore_row(mut store: AuthorityStoreV1, key: text, row: text) -> Result<(), text>:
+    store.lasting = true
+    if key == "meta":
+        val f = ssod_unpack_fields_v1(row, 11)?
+        if f[0] != store.realm:
+            return Err("SSOD_STORE_REALM")
+        store.policy_revision = _int(f[1])?
+        store.revocation_epoch = _int(f[2])?
+        store.next_serial = _int(f[3])?
+        store.next_seq = _int(f[4])?
+        store.clock_saved_sec = _int(f[5])?
+        store.clock_seen_sec = store.clock_saved_sec
+        store.clock_row_sec = store.clock_saved_sec
+        store.clock_file = f[6] == _FORMAT_CLOCK or f[6] == _FORMAT_TIMED_CLOCK
+        store.timed_rows = f[6] == _FORMAT_TIMED or f[6] == _FORMAT_TIMED_CLOCK
+        store.clock_steps_sec = _int(f[7])?
+        if store.clock_steps_sec < 0 or store.clock_steps_sec > store.clock_row_sec: return Err("SSOD_STORE_CORRUPT")
+        store.signed_until_sec = _int(f[8])?
+        store.reset_serial = _int(f[9])?
+        store.reset_until_sec = _int(f[10])?
+        # No clock that is accepted signs beyond the year 9999.
+        if store.signed_until_sec < 0 or store.signed_until_sec > 253403000000 or store.reset_serial < 0 or store.reset_serial >= store.next_serial or
+                store.reset_until_sec < 0 or store.reset_until_sec > store.signed_until_sec: return Err("SSOD_STORE_CORRUPT")
+        return Ok(())
+    if key == "revoked-serials":
+        var serials: [i64] = []
+        for item in _list(row)?:
+            val parts = item.split(":")
+            if parts.len() > 2: return Err("SSOD_STORE_CORRUPT")
+            serials.push(_int(parts[0])?)
+            if parts.len() == 2: store.revoked_until[parts[0]] = _int(parts[1])?
+        store.revoked_serials = serials
+        return Ok(())
+    if key == "revoked-fingerprints":
+        store.revoked_fingerprints = _list(row)?
+        return Ok(())
+    val kind = key.split("/")[0]
+    if kind.byte_len() == key.byte_len():
+        return Err("SSOD_STORE_CORRUPT")
+    val id = key.slice(kind.byte_len() + 1, key.byte_len())
+    if kind == "principal":
+        store.principals[id] = PrincipalId(value: row)
+    elif kind == "link":
+        val f = ssod_unpack_fields_v1(row, 4)?
+        store.external_links[id] = LinkedExternalIdentityV1(issuer: f[0], subject: f[1],
+            principal_id: PrincipalId(value: f[2]), linked_at_sec: _int(f[3])?)
+    elif kind == "challenge":
+        val f = ssod_unpack_fields_v1(row, 8)?
+        store.challenges[id] = EnrollmentChallengeV1(tx_id: f[0], realm: RealmId(value: f[1]), principal: PrincipalId(value: f[2]),
+            requested_role: f[3], device_pubkey_hex: f[4], key_fingerprint: f[5], nonce_hex: f[6], expires_at_sec: _int(f[7])?)
+    elif kind == "consumed":
+        store.consumed_challenges[id] = _flag(row)?
+    elif kind == "device":
+        store.devices[id] = _receipt_from(row)?
+    elif kind == "pending":
+        store.pending_devices[id] = _receipt_from(row)?
+    elif kind == "session":
+        val f = ssod_unpack_fields_v1(row, 9)?
+        val row_session = AuthenticatedSessionV1(session_id: SessionId(value: f[0]), realm: RealmId(value: f[1]),
+            principal: PrincipalId(value: f[2]), device_id: DeviceId(value: f[3]), session_generation: _int(f[4])?,
+            policy_revision: _int(f[5])?, expires_at_ms: _int(f[6])?, revoked: _flag(f[7])?, assurance: f[8])
+        if store.session_rows.full():
+            store.forget_ended_v1(store.clock_seen_sec * 1000)
+        if store.session_rows.full():
+            return Err("SSOD_STORE_FULL: more sessions are saved than --max-sessions allows")
+        if not store.keep_session_v1(id, row_session):
+            return Err("SSOD_STORE_CORRUPT")
+    elif kind == "family":
+        val f = ssod_unpack_fields_v1(row, 9)?
+        val row_family = RefreshFamilyRecordV1(family_id: f[0], client_id: f[1], principal_id: f[2], session_id: f[3],
+            current_token: f[4], shared_part: f[5], revoked: _flag(f[6])?, generation: _int(f[7])?, scope: f[8])
+        if store.refresh_families.full():
+            store.forget_ended_v1(store.clock_seen_sec * 1000)
+        if store.refresh_families.full():
+            return Err("SSOD_STORE_FULL: more refresh families are saved than --max-families allows")
+        if not store.refresh_families.put(id, row_family):
+            return Err("SSOD_STORE_CORRUPT")
+    elif kind == "operation":
+        if store.operation_ledger.contains_key(id): return Err("SSOD_STORE_CORRUPT")
+        store.operation_ledger[id] = row
+    elif kind == "timed":
+        val f = ssod_unpack_fields_v1(row, 2)?
+        val until = _int(f[0])?
+        # The number of the version came with the first of these rows.
+        if not store.timed_rows or store.operation_ledger.contains_key(id) or until <= 0 or until > 253438000000:
+            return Err("SSOD_STORE_CORRUPT")
+        store.operation_ledger[id] = f[1]
+        store.operation_ends.extend(id, until)
+    else:
+        return Err("SSOD_STORE_CORRUPT")
+    Ok(())
+
+val _SAVE_KEY: text = "x-save"
+# At this size the log is folded into the image.
+val _FOLD_BYTES: i64 = 4194304
+val _MAX_LOG_BYTES: i64 = 1073741824
+# What PureDatabase writes after such a frame.
+val _REFUSED_FRAME: text = "VOID"
+
+# The save number of one log line, -1 when it has none. It is the last thing in
+# a frame, so nothing a client sent can stand in its place.
+fn _line_save(line: text) -> i64:
+    val parts = line.split("save-")
+    if parts.len() < 2:
+        return -1
+    val number = parts[parts.len() - 1].split("-")
+    if number.len() != 2:
+        return -1
+    match number[0].to_int():
+        case Some(found): found
+        case None: -1
+
+# Ok when no finished line of the log is newer than the opened state. A last
+# line without its newline, or with zeros where a block was never written, was
+# not acknowledged and PureDatabase has dropped it. `settled` is false for a
+# store without a first save, and while the log is being folded.
+fn _log_applied(path: text, saves: i64, settled: bool) -> Result<(), text>:
+    # A log is empty when its first write was cut off, right after it was made.
+    if not file_exists(path + ".wal") or file_size_signed(path + ".wal") == 0:
+        return if settled: Err("SSOD_STORE_LOG_MISSING") else: Ok(())
+    val log = match file_read_regular_no_follow_bounded(path + ".wal", _MAX_LOG_BYTES):
+        case Ok(content): content
+        case Err(_): return Err("SSOD_STORE_CORRUPT")
+    val lines = log.split("\n")
+    if settled:
+        val image = match file_read_regular_no_follow_bounded(path, _MAX_LOG_BYTES):
+            case Ok(content): content
+            case Err(_): return Err("SSOD_STORE_CORRUPT")
+        val header = lines[0].split("|")
+        if header.len() < 2 or header[1] != sha256_text(image):
+            return Err("SSOD_STORE_LOG_FOREIGN")
+    var i: i64 = 1
+    val finished = lines.len() as i64 - 1
+    while i < finished:
+        # A frame that could not be synced is taken back by the line after it.
+        if i + 1 < finished and lines[i + 1] == _REFUSED_FRAME:
+            i = i + 2
+            continue
+        if i + 1 == finished and lines[i].contains("\0"):
+            break
+        val number = _line_save(lines[i])
+        if number < 0 or number > saves:
+            return Err("SSOD_STORE_CORRUPT")
+        i = i + 1
+    Ok(())
+
+fn _lines_of(store: AuthorityStoreV1) -> PureImageLinesV1:
+    var lines = store.lines
+    PureImageLinesV1(put: \key, line: lines.put(key, line), remove: \key: lines.remove(key), all: \: lines.all(), clear: \: lines.clear())
+
+fn _dir_of(path: text) -> text:
+    val parts = path.split("/")
+    val name = parts[parts.len() - 1]
+    val dir = path.slice(0, path.byte_len() - name.byte_len())
+    if dir == "": "." else: dir
+
+# A new image at `staged`, and then under its name.
+fn _image_made(staged: text, path: text) -> Result<(), text>:
+    var db = match PureDatabase.open_deferred(staged):
+        case Ok(made): made
+        case Err(_): return Err("SSOD_STORE_OPEN")
+    if db.exec("CREATE TABLE authority (k TEXT PRIMARY KEY, v TEXT)", []).is_err() or db.checkpoint().is_err() or
+            not secret_file_restrict_v1(staged):
+        return Err("SSOD_STORE_WRITE")
+    match file_publish_noreplace(staged, path):
+        case Ok(done): if done: Ok(()) else: Err("SSOD_STORE_EXISTS")
+        case Err(_): Err("SSOD_STORE_WRITE")
+
+# Before the first line of a log: its file is only for its owner from the start.
+fn _log_reserved(log_path: text, bytes: i64) -> bool:
+    bytes > 0 or file_exists(log_path) or secret_file_reserve_v1(log_path)
+
+# Beside the image once a start has found that it cannot be replaced.
+val _IN_PLACE: text = ".in-place"
+fn _in_place_advice(path: text) -> text:
+    "{path} cannot be replaced by another file; mount its folder and not the file, then delete {path}{_IN_PLACE}"
+
+pub class SsodAuthorityDbV1:
+    # What open() read, for the start; forget_v1 drops it.
+    db: PureDatabase?
+    saved: Dict<text, text>
+    path: text
+    # From start_v1 on.
+    log: PureLogWriterV1?
+    saves: i64
+    # The size at which the log is folded; larger for a while after a failure.
+    fold_at: i64
+    # Only for reset-clock: load() then does without the file with the time.
+    clock_reset: bool
+
+    # A new, empty store. Refuses to replace an existing one.
+    pub static fn create(path: text) -> Result<SsodAuthorityDbV1, text>:
+        if file_exists(path) or file_exists(path + ".wal"):
+            return Err("SSOD_STORE_EXISTS")
+        # In a folder that nobody else can enter, so that the image is never open to
+        # others, not even while it is empty. It keeps its mode when it is replaced.
+        val stage = match secure_temp_dir(_dir_of(path), ".authority"):
+            case Ok(made): made
+            case Err(_): return Err("SSOD_STORE_OPEN")
+        val published = _image_made(stage + "/new.db", path)
+        dir_remove_all(stage)
+        published?
+        SsodAuthorityDbV1.open(path)
+
+    # A missing store is an error: starting empty would forget revocations.
+    pub static fn open(path: text) -> Result<SsodAuthorityDbV1, text>:
+        if not file_is_regular_no_follow(path):
+            return Err("SSOD_STORE_FILE")
+        var db = match PureDatabase.open_deferred(path):
+            case Ok(made): made
+            case Err(reason):
+                # It names the file and the line, and what can be done.
+                eprint("ssod: {reason.message()}")
+                return Err("SSOD_STORE_CORRUPT")
+        val found = match db.query("SELECT k, v FROM authority", []):
+            case Ok(list): list
+            case Err(_): return Err("SSOD_STORE_CORRUPT")
+        var saved: Dict<text, text> = {}
+        for row in found:
+            match row.values[0]:
+                case Text(key):
+                    match row.values[1]:
+                        case Text(value):
+                            if saved.contains_key(key):
+                                return Err("SSOD_STORE_CORRUPT")
+                            saved[key] = value
+                        case _: return Err("SSOD_STORE_CORRUPT")
+                case _: return Err("SSOD_STORE_CORRUPT")
+        val saves = if saved.contains_key(_SAVE_KEY): _line_save(saved[_SAVE_KEY]) else: 0
+        # An older version removed its log when it folded it.
+        val older = match _outdated(saved):
+            case Ok(answer): answer
+            case Err(_): false
+        val settled = saved.contains_key(_SAVE_KEY) and not file_exists(path + ".fold") and not older
+        _log_applied(path, saves, settled)?
+        Ok(SsodAuthorityDbV1(db: Some(db), saved: saved, path: path, log: None, saves: saves, fold_at: _FOLD_BYTES, clock_reset: false))
+
+    # The saved state for `realm`; an empty state when nothing was saved yet. The
+    # state of an older version keeps everything but its sessions.
+    pub fn load(realm: text) -> Result<AuthorityStoreV1, text>:
+        var store = AuthorityStoreV1.new(realm)
+        self.load_into_v1(store)?
+        Ok(store)
+
+    # The same into the tables of `store`; what it held is forgotten.
+    pub fn load_into_v1(mut store: AuthorityStoreV1) -> Result<(), text>:
+        store.forget_all_v1()
+        store.lasting = true
+        if self.saved.keys().len() > 0 and not self.saved.contains_key("meta"):
+            return Err("SSOD_STORE_CORRUPT")
+        val outdated = _outdated(self.saved)?
+        # The time first, then the sessions, then their families: a full table
+        # makes room by what has ended.
+        if self.saved.contains_key("meta"):
+            _restore_row(store, "meta", if outdated: _with_format(self.saved["meta"])? else: self.saved["meta"])?
+        for families in [false, true]:
+            for key in self.saved.keys():
+                if not key.starts_with("x-") and key != "meta" and key.starts_with("family/") == families:
+                    _restore_row(store, key, self.saved[key])?
+        if outdated:
+            # Their numbers could be guessed.
+            for sid in store.session_rows.keys():
+                store.revoke_session(sid)
+            store.challenges = {}
+            store.note_v1("store-upgrade", "", "every session")
+        # The later of the row and the file: either may be the newer one.
+        val clock = self.path + ".clock"
+        if self.clock_reset:
+            return Ok(())
+        if not file_exists(clock):
+            if store.clock_file:
+                return Err("SSOD_STORE_CLOCK: {clock} is missing; put it back, or see `ssod reset-clock`")
+        else:
+            # Mode 0600 and readable: it is this user's own, unless ssod runs as root.
+            if not file_is_regular_no_follow(clock) or not secret_file_is_owner_only_v1(clock):
+                return Err("SSOD_STORE_CLOCK: {clock} must be a regular file of this user with mode 0600")
+            val saved = match file_read_regular_no_follow_bounded(clock, 32):
+                case Ok(content): _int(content)?
+                case Err(_): return Err("SSOD_STORE_CORRUPT")
+            if saved < 0:
+                return Err("SSOD_STORE_CORRUPT")
+            if saved > store.clock_seen_sec:
+                store.clock_seen_sec = saved
+                store.clock_saved_sec = saved
+        Ok(())
+
+    # Before a clock is set back: with the later time of this file the smaller sum of
+    # the steps would end revocations early. Without it no start is possible until
+    # the reset is complete, so an operator repeats one that was cut off.
+    pub fn drop_clock_v1() -> Result<(), text>:
+        val clock = self.path + ".clock"
+        if file_exists(clock) and not (file_delete(clock) and directory_fsync(self._dir())): return Err("SSOD_STORE_WRITE")
+        Ok(())
+
+    # The time alone, in a file that is replaced as a whole; keeps nothing in
+    # memory. Written after the rows.
+    pub fn save_clock_v1(store: AuthorityStoreV1) -> Result<(), text>:
+        val clock = self.path + ".clock"
+        val staged = clock + ".new"
+        # What a crash left behind; the lock of the directory allows one writer.
+        if file_exists(staged):
+            file_delete(staged)
+        if file_create_exclusive(staged, "{store.clock_saved_sec}") and secret_file_restrict_v1(staged) and
+                file_fsync(staged) and file_rename(staged, clock) and directory_fsync(self._dir()):
+            return Ok(())
+        if file_exists(staged):
+            file_delete(staged)
+        Err("SSOD_STORE_WRITE")
+
+    # Rows the server keeps beside the store, as open() read them. Their keys
+    # start with "x-".
+    pub fn extra_rows() -> Dict<text, text>:
+        var rows: Dict<text, text> = {}
+        for key in self.saved.keys():
+            if key.starts_with("x-"):
+                rows[key] = self.saved[key]
+        rows
+
+    # After the start nobody needs the rows that were read.
+    pub me forget_v1(mut store: AuthorityStoreV1):
+        store.lasting = true
+        self.db = None
+        self.saved = {}
+
+    # Keys whose saved row differs from the store, marked or not. Reads the
+    # files: for specs.
+    pub fn unsaved_v1(store: AuthorityStoreV1) -> [text]:
+        match SsodAuthorityDbV1.open(self.path):
+            case Ok(now): now._differing(store)
+            case Err(reason): [reason]
+
+    fn _differing(store: AuthorityStoreV1) -> [text]:
+        var differs: [text] = []
+        var live: Dict<text, bool> = {}
+        for key in _row_keys(store):
+            live[key] = true
+            if not self.saved.contains_key(key) or self.saved[key] != _row(store, key):
+                differs.push(key)
+        for key in self.saved.keys():
+            if not key.starts_with("x-") and not live.contains_key(key):
+                differs.push(key)
+        differs
+
+    # From here on this process is the only one that writes. Folds the log that
+    # was read, then saves every difference, marked or not, and `extra` rows.
+    pub me start_v1(mut store: AuthorityStoreV1, extra: Dict<text, text>) -> Result<(), text>:
+        store.lasting = true
+        val refused = self.path + _IN_PLACE
+        if file_exists(refused):
+            return Err("SSOD_STORE_IN_PLACE: " + _in_place_advice(self.path))
+        self._mark_fold()?
+        # Whoever put the files here, perhaps from a backup, may not have synced them.
+        self._sync()?
+        match self.db:
+            case Some(db):
+                if db.checkpoint().is_err():
+                    return Err("SSOD_STORE_WRITE")
+                # The image was overwritten, not replaced: the file itself is a mount.
+                # Then a power failure during a fold leaves half an image and no
+                # log. The next start has nothing to fold and would not notice.
+                if file_atomic_write_last_non_atomic():
+                    self._sync()?
+                    file_create_exclusive(refused, "")
+                    return Err("SSOD_STORE_IN_PLACE: " + _in_place_advice(self.path))
+            case None: return Err("SSOD_STORE_OPEN")
+        # The image holds everything now. A log that is still there belongs to the
+        # image before: a fold was cut off before it could remove it.
+        if file_exists(self.path + ".wal") and not file_delete(self.path + ".wal"):
+            return Err("SSOD_STORE_WRITE")
+        self._sync()?
+        match PureLogWriterV1.open(self.path, "authority", 0):
+            case Ok(made):
+                var log = made
+                # Rows without room are no error: then a fold reads the files.
+                if log.hold_lines(_lines_of(store)).is_err():
+                    store.note_v1("fold-slow", "", self.path)
+                self.log = Some(log)
+            case Err(_): return Err("SSOD_STORE_OPEN")
+        self._append(store, self._differing(store), extra)?
+        self._unmark_fold()
+
+    # Saves what the store marked, and `extra` rows. After an error the caller
+    # must stop using this store.
+    pub me save(mut store: AuthorityStoreV1, extra: Dict<text, text>) -> Result<(), text>:
+        if store.changed.len() as i64 == 0 and extra.len() as i64 == 0:
+            return Ok(())
+        self._append(store, store.changed.keys(), extra)?
+        match self.log:
+            case Some(log):
+                if log.bytes() < self.fold_at: Ok(()) else: self._fold(store, true)
+            case None: Err("SSOD_STORE_OPEN")
+
+    # Folds the log into the image, from the files. When that is not possible the
+    # log is kept and grows on, and a notice says so. Err only when this store can
+    # no longer be used. Holds every row twice for that time: call it inside an
+    # event.
+    pub me fold_v1(mut store: AuthorityStoreV1) -> Result<(), text>:
+        self._fold(store, false)
+
+    # `held`: from the lines that the saves have kept. Only right after a save.
+    #
+    # Every sync holds up all requests, so there are six and each has its reason.
+    # What a power failure can leave after each step:
+    #   1. marker synced, 2. folder synced: the old image and its log, with or, before
+    #      2, without the marker. The old image itself needs no sync: this function
+    #      runs only with an open log, and start_v1 opened that after it had synced
+    #      image and folder; every later image comes from step 3 and 4 or from the
+    #      _sync below.
+    #   3. new image synced under another name, then renamed, 4. folder synced: the
+    #      old or the new image, whole, with the marker and the old log. The log is
+    #      deleted only after 4, so never while the old image could come back.
+    #   5. new log synced, 6. folder synced: the new image with the marker and the old
+    #      log, none, or a new one that is whole or cut short. Nothing but the save
+    #      number is in it yet. Its file is made with 0600 in a folder of its own
+    #      and then renamed, so it is never open to others; 6 covers that rename too.
+    #   Then the marker is deleted. When it comes back the next start folds once more.
+    # After every one of them a start finds each change that was confirmed: ssod_kill_spec
+    # has these states, and fold_kill.shs kills a server before each system call.
+    me _fold(mut store: AuthorityStoreV1, held: bool) -> Result<(), text>:
+        # The end of an event has taken the lines out for its walk.
+        if store.lines.fixed.is_none(): return Err("SSOD_STORE_BUSY")
+        var log = match self.log:
+            case Some(found): found
+            case None: return Err("SSOD_STORE_OPEN")
+        # Durable before the log can disappear, and gone when the next one exists.
+        if self._mark_fold().is_err():
+            self._not_folded(store, log)
+            return Ok(())
+        # The writer remembers which image it belongs to.
+        store.lasting = true
+        var folded = false
+        if held and log.holds_lines():
+            # From the tables of the server, not from the lines; only for the rows
+            # beside the store there is no other list.
+            folded = log.fold_held(_row_keys(store).len() as i64 + store.lines.extra_len()).is_ok()
+            # A line is missing or one too many: nothing was written.
+            if not log.holds_lines():
+                store.note_v1("fold-slow", "", self.path)
+                folded = log.fold().is_ok()
+        else:
+            folded = log.fold().is_ok()
+        # A fold that succeeded has synced both (3 and 4). After a failure the new
+        # image may stand there unsynced, and so it does when the folder allows no
+        # new file and the image was written in its place.
+        if not folded or file_atomic_write_last_non_atomic():
+            self._sync()?
+        self._append(store, store.changed.keys(), {})?
+        self._unmark_fold()?
+        if folded:
+            self.fold_at = _FOLD_BYTES
+        else:
+            self._not_folded(store, log)
+        Ok(())
+
+    me _not_folded(mut store: AuthorityStoreV1, log: PureLogWriterV1):
+        self.fold_at = log.bytes() + _FOLD_BYTES
+        store.note_v1("fold-failed", "", self.path)
+
+    fn _mark_fold() -> Result<(), text>:
+        if not file_atomic_write(self.path + ".fold", "folding\n"):
+            return Err("SSOD_STORE_WRITE")
+        if not directory_fsync(self._dir()):
+            return Err("SSOD_STORE_SYNC")
+        Ok(())
+
+    # An image or log of an older version may be open to others.
+    fn _unmark_fold() -> Result<(), text>:
+        if secret_file_restrict_v1(self.path) and secret_file_restrict_v1(self.path + ".wal") and file_delete(self.path + ".fold"):
+            return Ok(())
+        Err("SSOD_STORE_WRITE")
+
+    # One line with the current rows of `keys`, durable on return. An empty row
+    # removes the saved one. The save number stands last.
+    me _append(mut store: AuthorityStoreV1, keys: [text], extra: Dict<text, text>) -> Result<(), text>:
+        if store.lines.fixed.is_none(): return Err("SSOD_STORE_BUSY")
+        # With any other key its line would be freed at the end of the event.
+        for key in extra.keys():
+            if not key.starts_with("x-"): return Err("SSOD_STORE_KEY")
+        var rows: [[DbValue]] = []
+        var gone: [DbValue] = []
+        for key in keys:
+            val row = _row(store, key)
+            if row == "": gone.push(DbValue.Text(key)) else: rows.push([DbValue.Text(key), DbValue.Text(row)])
+        for key in extra.keys():
+            if extra[key] == "": gone.push(DbValue.Text(key)) else: rows.push([DbValue.Text(key), DbValue.Text(extra[key])])
+        rows.push([DbValue.Text(_SAVE_KEY), DbValue.Text("save-{self.saves + 1}-")])
+        val written = match self.log:
+            case Some(log): _log_reserved(self.path + ".wal", log.bytes()) and log.commit(rows, gone).is_ok()
+            case None: false
+        if not written:
+            return Err("SSOD_STORE_WRITE")
+        self.saves = self.saves + 1
+        store.changed.clear()
+        Ok(())
+
+    fn _dir() -> text:
+        _dir_of(self.path)
+
+    fn _sync() -> Result<(), text>:
+        if not file_fsync(self.path) or not directory_fsync(self._dir()):
+            return Err("SSOD_STORE_SYNC")
+        Ok(())
+
+export SsodAuthorityDbV1, ssod_pack_fields_v1, ssod_unpack_fields_v1

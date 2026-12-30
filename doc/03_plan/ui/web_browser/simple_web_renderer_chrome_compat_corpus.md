@@ -670,7 +670,12 @@ Measured blocker:
 Out of scope:
 
 - Claiming full Chrome compatibility.
-- Fetching or storing live third-party site HTML.
+- Storing third-party site content in git. (Owner decision 2026-12-22, replacing
+  "fetching or storing live third-party site HTML": captures of the top-100
+  corpus are kept outside git in a content-addressed store, and the repository
+  holds only their digests in
+  `config/ui/browser_top100_corpus_manifest_v1.sdn`. The 132 synthetic
+  `famous_site_corpus` fixtures of this plan are unchanged.)
 - Bitwise acceptance for text-antialiased live pages.
 
 Tracked follow-up:

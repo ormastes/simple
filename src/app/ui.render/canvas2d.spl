@@ -24,6 +24,47 @@ fn color_css(color: u32) -> text:
     val b = c % 256
     return "#" + _hex2(r) + _hex2(g) + _hex2(b)
 
+fn _escape_js_single(s: text) -> text:
+    """Escape a string for safe embedding inside a single-quoted JS literal in <script>."""
+    var parts: [text] = []
+    for ch in s.split(""):
+        if ch == "":
+            pass_dn
+        elif ch == "\\":
+            parts.push("\\\\")
+        elif ch == "'":
+            parts.push("\\'")
+        elif ch == "\"":
+            parts.push("\\\"")
+        elif ch == "\n":
+            parts.push("\\n")
+        elif ch == "\r":
+            parts.push("\\r")
+        elif ch == "\t":
+            parts.push("\\t")
+        elif ch == "<":
+            parts.push("\\u003c")
+        elif ch == ">":
+            parts.push("\\u003e")
+        elif ch == "\u{2028}":
+            parts.push("\\u2028")
+        elif ch == "\u{2029}":
+            parts.push("\\u2029")
+        else:
+            parts.push(ch)
+    parts.join("")
+
+fn _sanitize_canvas_id(id: text) -> text:
+    """Keep only safe HTML/JS identifier characters for canvas element IDs."""
+    var parts: [text] = []
+    for ch in id.split(""):
+        if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "-":
+            parts.push(ch)
+    val cleaned = parts.join("")
+    if cleaned == "":
+        return "canvas"
+    cleaned
+
 fn _js_command(cmd: SceneCommand) -> text:
     # Each command maps to a Canvas 2D context call. No braces are emitted so
     # the script needs no literal-brace escaping in Simple string templates.
@@ -34,11 +75,13 @@ fn _js_command(cmd: SceneCommand) -> text:
         "stroke_rect" =>
             return "c.strokeStyle='{col}';c.lineWidth={cmd.stroke_width};c.strokeRect({cmd.x},{cmd.y},{cmd.width},{cmd.height});"
         "text" =>
-            return "c.fillStyle='{col}';c.font='{cmd.font_size}px -apple-system,sans-serif';c.fillText('{cmd.text_val}',{cmd.x},{cmd.y});"
+            val safe_text = _escape_js_single(cmd.text_val)
+            return "c.fillStyle='{col}';c.font='{cmd.font_size}px -apple-system,sans-serif';c.fillText('{safe_text}',{cmd.x},{cmd.y});"
         "line" =>
             return "c.strokeStyle='{col}';c.lineWidth={cmd.stroke_width};c.beginPath();c.moveTo({cmd.x},{cmd.y});c.lineTo({cmd.width},{cmd.height});c.stroke();"
         "circle" =>
-            return "c.fillStyle='{col}';c.beginPath();c.arc({cmd.x},{cmd.y},{cmd.width},0,6.2832);c.fill();"
+            val radius = if cmd.width < 0: 0 else: cmd.width
+            return "c.fillStyle='{col}';c.beginPath();c.arc({cmd.x},{cmd.y},{radius},0,6.2832);c.fill();"
         _ =>
             return ""
 
@@ -47,15 +90,22 @@ pub fn scene_to_canvas_html(scene: RenderScene, canvas_id: text) -> text:
 
     The canvas backing store is sized to the scene viewport; CSS keeps it
     responsive (max-width 100%) so it scales to phone screens."""
-    var body = ""
+    val safe_id = _sanitize_canvas_id(canvas_id)
+    val vw = if scene.viewport_w < 0: 0 else: scene.viewport_w
+    val vh = if scene.viewport_h < 0: 0 else: scene.viewport_h
+    var body_parts: [text] = []
     for cmd in scene.commands:
-        body = body + _js_command(cmd)
+        val js = _js_command(cmd)
+        if js != "":
+            body_parts.push(js)
+    val body = body_parts.join("")
 
-    var html = "<canvas id=\"{canvas_id}\" class=\"widget-canvas\" width=\"{scene.viewport_w}\" height=\"{scene.viewport_h}\" style=\"max-width:100%;height:auto;border-radius:12px;background:#0b1020;\"></canvas>"
-    html = html + "<script>"
-    html = html + "var el_{canvas_id}=document.getElementById('{canvas_id}');"
-    html = html + "var c=el_{canvas_id}.getContext('2d');"
-    html = html + "c.textBaseline='top';"
-    html = html + body
-    html = html + "</script>"
-    return html
+    var parts: [text] = [
+        "<canvas id=\"", safe_id, "\" class=\"widget-canvas\" width=\"", "{vw}", "\" height=\"", "{vh}",
+        "\" style=\"max-width:100%;height:auto;border-radius:12px;background:#0b1020;\"></canvas>",
+        "<script>(function(){var el=document.getElementById('", safe_id,
+        "');if(!el||!el.getContext)return;var c=el.getContext('2d');if(!c)return;c.textBaseline='top';",
+        body,
+        "})();</script>"
+    ]
+    return parts.join("")

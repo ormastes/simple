@@ -33,6 +33,7 @@ impl Lowerer {
                 type_name_hint: param.ty.as_ref().and_then(type_name_hint),
                 trait_dispatch_owner: None,
                 mutability: param.mutability,
+                borrowed_mut: false,
                 inject: param.inject,
                 is_ghost: false,
             });

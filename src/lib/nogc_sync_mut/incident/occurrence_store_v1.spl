@@ -179,11 +179,13 @@ fn _read_meta_counters(spool_dir: text) -> _PersistedSpoolCounters:
                 if line.starts_with("dropped_count,"):
                     val parts = line.split(",")
                     if parts.len() == 2:
-                        dropped = parts[1].trim().parse_i64() ?? 0
+                        val parsed_d = parts[1].trim().parse_i64() ?? 0
+                        dropped = if parsed_d > 0: parsed_d else: 0
                 elif line.starts_with("write_errors,"):
                     val parts = line.split(",")
                     if parts.len() == 2:
-                        errs = parts[1].trim().parse_i64() ?? 0
+                        val parsed_e = parts[1].trim().parse_i64() ?? 0
+                        errs = if parsed_e > 0: parsed_e else: 0
             _PersistedSpoolCounters(dropped_count: dropped, write_errors: errs)
 
 fn _write_meta_counters(spool_dir: text, dropped: i64, errs: i64):
@@ -268,9 +270,13 @@ pub class OccurrenceStoreV1:
         if self.config.max_spool_files.value > 0 and current_stats.file_count.value >= self.config.max_spool_files.value:
             self._record_drop(false)
             return Err("spool file quota reached ({self.config.max_spool_files.value})")
-        if self.config.max_spool_bytes.value > 0 and current_stats.total_bytes.value + encoded.byte_len() > self.config.max_spool_bytes.value:
-            self._record_drop(false)
-            return Err("spool byte quota exceeded ({self.config.max_spool_bytes.value})")
+        if self.config.max_spool_bytes.value > 0:
+            val max_bytes_cap = self.config.max_spool_bytes.value
+            val cur_bytes = current_stats.total_bytes.value
+            val enc_bytes = encoded.byte_len()
+            if cur_bytes >= max_bytes_cap or enc_bytes > max_bytes_cap - cur_bytes:
+                self._record_drop(false)
+                return Err("spool byte quota exceeded ({max_bytes_cap})")
 
         if not dir_create_all(self.config.spool_dir):
             self._record_drop(true)
@@ -443,7 +449,11 @@ pub class OccurrenceStoreV1:
             val sz = file_size(self.config.spool_dir + "/" + base)
             count = count + 1
             if sz > 0:
-                total_bytes = total_bytes + sz
+                val max_i64: i64 = 9223372036854775807
+                if total_bytes > max_i64 - sz:
+                    total_bytes = max_i64
+                else:
+                    total_bytes = total_bytes + sz
         val q_count = _quarantine_names(self.config.spool_dir).len()
         val persisted = _read_meta_counters(self.config.spool_dir)
         val drops = if self.dropped_count.value > persisted.dropped_count: self.dropped_count.value else: persisted.dropped_count

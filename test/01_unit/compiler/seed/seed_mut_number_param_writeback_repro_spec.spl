@@ -1,0 +1,43 @@
+# Reproducer spec for mut_number_parameter_not_written_back_2026-12-25
+#
+# Verifies that `fn set(n: mut i64): n = 7` writes back into both a plain
+# variable `set(v)` and a list element `set(xs[1])` in both the Rust seed
+# interpreter and strict seed JIT lanes.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed n: mut i64 parameter write-back reproducer":
+    it "treats exclusive mut T parameters as mutable borrows in interpreter and HIR":
+        val fn_exec = file_read("src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs")
+        val mod_pass = file_read("src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs")
+        expect(fn_exec).to_contain(r"Type::Capability {")
+        expect(fn_exec).to_contain("capability: simple_parser::ast::ReferenceCapability::Exclusive")
+        expect(mod_pass).to_contain("capability: ReferenceCapability::Exclusive")
+
+    it "writes n: mut i64 back to both plain variables and list elements in interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "fn set(n: mut i64):\n    n = 7\nfn main():\n    var v = 1\n    set(v)\n    var xs = [10, 20, 30]\n    set(xs[1])\n    print(v)\n    print(xs[0])\n    print(xs[1])\n    print(xs[2])\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _i_err, i_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, _j_err, j_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("7\n10\n7\n30")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("7\n10\n7\n30")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_param_ufcs_p2.rs")
+            expect(test_rs).to_contain("fn b2_mut_i64_param_writes_back_to_var_and_list_element()")

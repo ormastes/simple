@@ -3,10 +3,10 @@
 
 use std.io_runtime.{file_exists, file_size, dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.dir_ops.{is_dir}
-use std.nogc_sync_mut.io.file_ops.{file_hash_sha256}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_is_regular_no_follow}
 use std.nogc_sync_mut.package.paths.{PackagePaths}
 use std.nogc_sync_mut.package.manifest.{PackageManifest}
-use std.nogc_sync_mut.package.safe_extract.{ExtractionLimits, extract_targz_file_to_private_stage}
+use std.nogc_sync_mut.package.safe_extract.{ExtractionLimits, extract_targz_file_to_private_stage, validate_archive_entry_path}
 
 class PackageVerify:
     static fn run(args: [text]):
@@ -49,7 +49,7 @@ class PackageVerify:
 
         # Check manifest
         val manifest_path = tmp_dir + "/manifest.sdn"
-        if not file_exists(manifest_path):
+        if not file_exists(manifest_path) or not file_is_regular_no_follow(manifest_path):
             print "FAILED: Missing manifest.sdn"
             dir_remove_all(tmp_dir)
             return
@@ -66,7 +66,7 @@ class PackageVerify:
 
         # Verify runtime binary
         val runtime_path = tmp_dir + "/bin/simple"
-        if not file_exists(runtime_path):
+        if not file_exists(runtime_path) or not file_is_regular_no_follow(runtime_path):
             print "FAILED: Missing runtime binary"
             dir_remove_all(tmp_dir)
             return
@@ -105,11 +105,18 @@ class PackageVerify:
         print "Runtime SHA-256 verified: {actual_hash}"
 
         # Verify stdlib files
+        val path_limits = ExtractionLimits.defaults()
         var missing_stdlib = 0
         for file in manifest.stdlib_files:
-            val path = tmp_dir + "/lib/simple/stdlib/{file}"
-            if not file_exists(path):
-                print "Missing stdlib file: {file}"
+            val norm_file = match validate_archive_entry_path(file, false, path_limits):
+                case Ok(p): p
+                case Err(err):
+                    print "FAILED: Invalid stdlib path '{file}': {err}"
+                    dir_remove_all(tmp_dir)
+                    return
+            val path = tmp_dir + "/lib/simple/stdlib/{norm_file}"
+            if not file_exists(path) or not file_is_regular_no_follow(path):
+                print "Missing stdlib file: {norm_file}"
                 missing_stdlib = missing_stdlib + 1
 
         if missing_stdlib == 0:
@@ -122,9 +129,15 @@ class PackageVerify:
         # Verify app directories
         var missing_apps = 0
         for app in manifest.app_dirs:
-            val path = tmp_dir + "/lib/simple/app/{app}"
+            val norm_app = match validate_archive_entry_path(app, true, path_limits):
+                case Ok(p): p
+                case Err(err):
+                    print "FAILED: Invalid app path '{app}': {err}"
+                    dir_remove_all(tmp_dir)
+                    return
+            val path = tmp_dir + "/lib/simple/app/{norm_app}"
             if not file_exists(path):
-                print "Missing app directory: {app}"
+                print "Missing app directory: {norm_app}"
                 missing_apps = missing_apps + 1
 
         if missing_apps == 0:

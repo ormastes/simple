@@ -1,0 +1,181 @@
+# @cover src/lib/common/config_core/server_policy_types_v1.spl
+# @cover src/lib/common/contracts/orchestration/server_policy_codec_v1.spl
+# @cover src/lib/nogc_sync_mut/orchestration/server_policy_load_v1.spl
+use std.spec.*
+use std.common.config_core.server_context_types_v1.*
+use std.common.config_core.server_context_decode_v1.decode_server_config_v1
+use std.common.config_core.server_policy_types_v1.*
+use std.common.contracts.orchestration.server_policy_codec_v1.*
+use std.nogc_sync_mut.orchestration.server_policy_load_v1.*
+
+fn _all_enabled_policy() -> ServerMachinePolicyV1:
+    ServerMachinePolicyV1(
+        allow_outbound_scv: true,
+        allow_outbound_orchestrator: true,
+        allow_outbound_lan_inference: true,
+        allow_outbound_usage_sync: true,
+        allow_inbound_scv: true,
+        allow_inbound_controller: true,
+        allow_inbound_inference: true,
+        allow_worker_auto_join: true,
+        allow_github_publish: true
+    )
+
+fn _sample_config_with_default() -> ServerConfigV1:
+    val source = (
+        "version: 1\n" +
+        "currentContext: local\n" +
+        "servers:\n" +
+        "    local:\n" +
+        "        transport: local\n" +
+        "    default-srv:\n" +
+        "        transport: ssh\n" +
+        "        host: default.server.home.arpa\n" +
+        "        port: 22\n" +
+        "        authRef: \"secret://lan/default-login\"\n" +
+        "        tlsRef: \"trust://lan/default-host-key\"\n" +
+        "        remoteExecutable: /opt/simple/bin/simple-orchestrator\n" +
+        "    explicit-srv:\n" +
+        "        transport: ssh\n" +
+        "        host: orchestrator.server.home.arpa\n" +
+        "        port: 22\n" +
+        "        authRef: \"secret://lan/orch-login\"\n" +
+        "        tlsRef: \"trust://lan/orch-host-key\"\n" +
+        "        remoteExecutable: /opt/simple/bin/simple-orchestrator\n" +
+        "contexts:\n" +
+        "    local:\n" +
+        "        sharedServer: local\n" +
+        "    lan:\n" +
+        "        sharedServer: explicit-srv\n"
+    )
+    decode_server_config_v1(source).unwrap()
+
+describe "server machine policy V1 and default lookup":
+    it "defaults every permission switch off and rejects unknown features":
+        val p = default_server_machine_policy_v1()
+        val features = [
+            "outbound-scv", "outbound-orchestrator", "outbound-lan-inference",
+            "outbound-usage-sync", "inbound-scv", "inbound-controller",
+            "inbound-inference", "worker-auto-join", "github-publish"
+        ]
+        for f in features:
+            expect(server_policy_feature_valid_v1(f)).to_equal(true)
+            expect(server_policy_check_feature_v1(p, f).unwrap_err()).to_equal("server-policy-denied:" + f)
+        expect(server_policy_feature_valid_v1("ssh-root")).to_equal(false)
+        expect(server_policy_check_feature_v1(p, "ssh-root").unwrap_err()).to_equal("server-policy-feature-unknown")
+
+    it "lets user policy narrow machine policy but never widen a machine denial":
+        var machine = default_server_machine_policy_v1()
+        machine.allow_outbound_orchestrator = true
+        machine.allow_outbound_scv = true
+        val user = _all_enabled_policy()
+        val narrowed = server_policy_narrow_v1(machine, user)
+        expect(narrowed.allow_outbound_orchestrator).to_equal(true)
+        expect(narrowed.allow_outbound_scv).to_equal(true)
+        expect(narrowed.allow_worker_auto_join).to_equal(false)
+        expect(narrowed.allow_inbound_controller).to_equal(false)
+        expect(narrowed.allow_github_publish).to_equal(false)
+        var user_off = _all_enabled_policy()
+        user_off.allow_outbound_scv = false
+        val tighter = server_policy_narrow_v1(machine, user_off)
+        expect(tighter.allow_outbound_scv).to_equal(false)
+        expect(tighter.allow_outbound_orchestrator).to_equal(true)
+
+    it "keeps Local standalone working with all remote switches off":
+        val cfg = _sample_config_with_default()
+        val denied = default_server_machine_policy_v1()
+        val local_sel = resolve_server_context_with_policy_v1(cfg, denied, "caret", "", "", false).unwrap()
+        expect(local_sel.record.transport).to_equal("local")
+        expect(resolve_server_context_with_policy_v1(cfg, denied, "orchestrator", "", "lan", false).unwrap_err()).to_equal("server-policy-denied:outbound-orchestrator")
+        expect(resolve_server_context_with_policy_v1(cfg, denied, "orchestrator", "explicit-srv", "", false).unwrap_err()).to_equal("server-policy-denied:outbound-orchestrator")
+        var allowed = default_server_machine_policy_v1()
+        allowed.allow_outbound_orchestrator = true
+        val lan_sel = resolve_server_context_with_policy_v1(cfg, allowed, "orchestrator", "", "lan", false).unwrap()
+        expect(lan_sel.record.host).to_equal("orchestrator.server.home.arpa")
+
+    it "handles default.server.home.arpa fallback, explicit precedence, and policy denial":
+        val cfg = _sample_config_with_default()
+        val denied = default_server_machine_policy_v1()
+        # No default server name -> stays Local cleanly even when policy denies remote.
+        val local_only = server_default_lookup_resolve_v1(cfg, denied, "orchestrator", "", "", false, "", "outbound-orchestrator").unwrap()
+        expect(local_only.record.transport).to_equal("local")
+        # Policy denial blocks fallback to default-srv.
+        expect(server_default_lookup_resolve_v1(cfg, denied, "orchestrator", "", "", false, "default-srv", "outbound-orchestrator").unwrap_err()).to_equal("server-policy-denied:outbound-orchestrator")
+        var allowed = default_server_machine_policy_v1()
+        allowed.allow_outbound_orchestrator = true
+        # Unspecified remote falls back to default-srv tagged as default_lookup.
+        val fb = server_default_lookup_resolve_v1(cfg, allowed, "orchestrator", "", "", false, "default-srv", "outbound-orchestrator").unwrap()
+        expect(fb.record.name).to_equal("default-srv")
+        expect(fb.record.host).to_equal("default.server.home.arpa")
+        expect(fb.source).to_equal("default_lookup")
+        # Explicit server takes precedence over default-srv.
+        val ex = server_default_lookup_resolve_v1(cfg, allowed, "orchestrator", "explicit-srv", "", false, "default-srv", "outbound-orchestrator").unwrap()
+        expect(ex.record.name).to_equal("explicit-srv")
+        expect(ex.source).to_equal("explicit_server")
+        # Container scope with local context still falls back to allowed default-srv.
+        val ctr = server_default_lookup_resolve_v1(cfg, allowed, "agent", "", "", true, "default-srv", "outbound-orchestrator").unwrap()
+        expect(ctr.record.host).to_equal("default.server.home.arpa")
+        expect(ctr.source).to_equal("default_lookup")
+        # Policy denial still blocks container fallback.
+        expect(server_default_lookup_resolve_v1(cfg, denied, "agent", "", "", true, "default-srv", "outbound-orchestrator").unwrap_err()).to_equal("server-policy-denied:outbound-orchestrator")
+
+    it "round-trips canonical SDN policy and rejects invalid keys, versions, and types":
+        var p = default_server_machine_policy_v1()
+        p.allow_outbound_orchestrator = true
+        p.allow_worker_auto_join = true
+        val encoded = server_policy_encode_v1(p)
+        val decoded = server_policy_decode_v1(encoded).unwrap()
+        expect(decoded.allow_outbound_orchestrator).to_equal(true)
+        expect(decoded.allow_worker_auto_join).to_equal(true)
+        expect(decoded.allow_outbound_scv).to_equal(false)
+        expect(decoded.allow_github_publish).to_equal(false)
+        # Omitted booleans default to false.
+        val minimal = "version: 1\nkind: \"server-machine-policy\"\nallowOutboundScv: true\n"
+        val min_p = server_policy_decode_v1(minimal).unwrap()
+        expect(min_p.allow_outbound_scv).to_equal(true)
+        expect(min_p.allow_inbound_controller).to_equal(false)
+        # Reject unknown keys, wrong kind, wrong version, non-boolean coercion, empty input.
+        expect(server_policy_decode_v1("").unwrap_err()).to_equal("server-policy-source-limit")
+        expect(server_policy_decode_v1("version: 2\nkind: \"server-machine-policy\"\n").unwrap_err()).to_equal("server-policy-version-unsupported")
+        expect(server_policy_decode_v1("version: 1\nkind: \"servers\"\n").unwrap_err()).to_equal("server-policy-kind-invalid")
+        expect(server_policy_decode_v1("version: 1\nkind: \"server-machine-policy\"\nunknownKey: true\n").is_err()).to_equal(true)
+        expect(server_policy_decode_v1("version: 1\nkind: \"server-machine-policy\"\nallowOutboundScv: \"true\"\n").unwrap_err()).to_equal("server-policy-bool-required:allowOutboundScv")
+        expect(server_policy_decode_v1("version: 1\nkind: \"server-machine-policy\"\nallowOutboundScv: 1\n").unwrap_err()).to_equal("server-policy-bool-required:allowOutboundScv")
+
+    it "loads absent machine policy as all-denied and fails closed on bad/symlink/relative paths":
+        val machine_path = "/etc/simple/server-policy.sdn"
+        val user_path = "/home/dev/.config/simple/server-policy.sdn"
+        val absent_hooks = ServerPolicyLoadHooksV1(
+            exists_fn: \p: false,
+            is_regular_fn: \p: true,
+            read_fn: \p: Err("should-not-read")
+        )
+        val eff_absent = server_policy_load_effective_with_hooks_v1(machine_path, user_path, absent_hooks).unwrap()
+        expect(eff_absent.allow_outbound_orchestrator).to_equal(false)
+        expect(eff_absent.allow_worker_auto_join).to_equal(false)
+        expect(server_policy_load_effective_with_hooks_v1("relative.sdn", "", absent_hooks).unwrap_err()).to_equal("server-policy-absolute-path-required")
+        # Symlink / non-regular machine file fails closed.
+        val nonreg_hooks = ServerPolicyLoadHooksV1(
+            exists_fn: \p: p == machine_path,
+            is_regular_fn: \p: false,
+            read_fn: \p: Ok("")
+        )
+        expect(server_policy_load_effective_with_hooks_v1(machine_path, "", nonreg_hooks).unwrap_err()).to_equal("server-policy-regular-file-required")
+        # User policy narrows machine policy; cannot widen.
+        val m_src = "version: 1\nkind: \"server-machine-policy\"\nallowOutboundOrchestrator: true\nallowWorkerAutoJoin: false\n"
+        val u_src = "version: 1\nkind: \"server-machine-policy\"\nallowOutboundOrchestrator: false\nallowWorkerAutoJoin: true\n"
+        val both_hooks = ServerPolicyLoadHooksV1(
+            exists_fn: \p: p == machine_path or p == user_path,
+            is_regular_fn: \p: true,
+            read_fn: \p: if p == machine_path: Ok(m_src) else: Ok(u_src)
+        )
+        val eff_both = server_policy_load_effective_with_hooks_v1(machine_path, user_path, both_hooks).unwrap()
+        expect(eff_both.allow_outbound_orchestrator).to_equal(false)
+        expect(eff_both.allow_worker_auto_join).to_equal(false)
+        # Malformed machine file fails closed (never falls back silently).
+        val bad_hooks = ServerPolicyLoadHooksV1(
+            exists_fn: \p: p == machine_path,
+            is_regular_fn: \p: true,
+            read_fn: \p: Ok("version: 1\nkind: \"server-machine-policy\"\nextra: true\n")
+        )
+        expect(server_policy_load_effective_with_hooks_v1(machine_path, "", bad_hooks).is_err()).to_equal(true)

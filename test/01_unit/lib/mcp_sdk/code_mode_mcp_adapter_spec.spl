@@ -1,0 +1,94 @@
+# Unit tests for McpServer & Router opt-in Code Mode integration
+
+use std.spec.{describe, it, expect}
+use std.mcp_sdk.server.app.{
+    mcp_server_init, mcp_server_enable_code_mode, mcp_server_is_code_mode,
+    mcp_server_set_code_mode_policy, mcp_server_set_tool_read_only,
+    mcp_server_tool, mcp_server_tool_result, mcp_server_handle, mcp_server_reset
+}
+use std.mcp_sdk.server.registry.{registry_schemas_built}
+use std.mcp_sdk.server.builder.{server_config}
+use std.mcp_sdk.server.router.{dispatch_method, router_set_code_mode, router_is_code_mode, router_clear_caches}
+use std.common.code_mode.mcp_adapter.{cm_json_str}
+
+fn _unwrap_resp(opt: text?) -> text:
+    match opt:
+        case Some(v): v
+        case None: ""
+
+fn _rpc(id: i64, method: text, params_json: text) -> text:
+    "{\"jsonrpc\":\"2.0\",\"id\":" + "{id}" + ",\"method\":" + cm_json_str(method) + ",\"params\":" + params_json + "}"
+
+fn _tool_call(id: i64, name: text, args_json: text) -> text:
+    val params = "{\"name\":" + cm_json_str(name) + ",\"arguments\":" + args_json + "}"
+    _rpc(id, "tools/call", params)
+
+describe "std.mcp_sdk Code Mode adapter":
+    it "keeps direct mode unchanged by default and exposes 3-tool surface when opted in":
+        mcp_server_reset()
+        mcp_server_init("demo-mcp", "1.0.0")
+        mcp_server_tool(
+            "demo_read",
+            "Read a demo item.",
+            fn() -> text: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}" + "},\"required\":[\"id\"]}",
+            fn(a: text) -> text: "read:" + a
+        )
+        mcp_server_tool_result(
+            "demo_count",
+            "Count demo items.",
+            fn() -> text: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+            fn(a: text) -> Result<text, text>: Ok("count=7")
+        )
+        mcp_server_tool_result(
+            "demo_delete",
+            "Delete a demo item.",
+            fn() -> text: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+            fn(a: text) -> Result<text, text>: Ok("deleted")
+        )
+        mcp_server_set_tool_read_only("demo_delete", false)
+
+        mcp_server_enable_code_mode(true)
+        expect(mcp_server_is_code_mode()).to_equal(true)
+
+        val init_resp = _unwrap_resp(mcp_server_handle(_rpc(1, "initialize", "{}")))
+        expect(init_resp).to_contain("instructions")
+        expect(init_resp).to_contain("code_search")
+
+        val list_resp = _unwrap_resp(mcp_server_handle(_rpc(2, "tools/list", "{}")))
+        expect(list_resp).to_contain("\"name\":\"code_search\"")
+        expect(list_resp).to_contain("\"name\":\"code_describe\"")
+        expect(list_resp).to_contain("\"name\":\"code_run\"")
+        expect(registry_schemas_built()).to_equal(0)
+
+        val search_resp = _unwrap_resp(mcp_server_handle(_tool_call(3, "code_search", "{\"query\":\"demo\"}")))
+        expect(search_resp).to_contain("demo_read")
+        expect(search_resp).to_contain("demo_count")
+        expect(registry_schemas_built()).to_equal(0)
+
+        val desc_resp = _unwrap_resp(mcp_server_handle(_tool_call(4, "code_describe", "{\"tool_id\":\"demo_read\"}")))
+        expect(desc_resp).to_contain("fn demo_read(")
+        expect(registry_schemas_built()).to_equal(1)
+
+        val run_args = "{\"source\":" + cm_json_str("val a = demo_read({})?\nval b = demo_count({})?\nreturn b") + "}"
+        val run_resp = _unwrap_resp(mcp_server_handle(_tool_call(5, "code_run", run_args)))
+        expect(run_resp).to_contain("count=7")
+        expect(run_resp).to_contain("status")
+
+        val deny_args = "{\"source\":" + cm_json_str("val d = demo_delete({})?\nreturn d") + "}"
+        val deny_resp = _unwrap_resp(mcp_server_handle(_tool_call(6, "code_run", deny_args)))
+        expect(deny_resp).to_contain("\"isError\":true")
+        expect(deny_resp).to_contain("approval_required")
+
+        mcp_server_reset()
+
+    it "supports opt-in Code Mode in shared server router across runtime families":
+        router_clear_caches()
+        val cfg = server_config("router-demo", "1.0.0")
+        router_set_code_mode(true)
+        expect(router_is_code_mode()).to_equal(true)
+        val resp = dispatch_method(cfg, "tools/list", "1")
+        expect(resp).to_contain("\"name\":\"code_search\"")
+        expect(resp).to_contain("\"name\":\"code_describe\"")
+        expect(resp).to_contain("\"name\":\"code_run\"")
+        router_set_code_mode(false)
+        router_clear_caches()

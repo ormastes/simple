@@ -9,6 +9,7 @@ use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
 
 fn callback_hir(source: text, name: text) -> HirFunction:
     val ast = parse_full_frontend(source, "callback.spl", "callback", Logger(level: 0))
@@ -30,8 +31,9 @@ fn callback_mir_errors(source: text, runtime_bundle: text = "core-c-bootstrap") 
     lowering.lower_module(hir)
     env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
     var errors = ""
+    # A warning does not stop a build, so it is no refusal.
     for error in lowering.errors:
-        errors = errors + error.message + "\n"
+        if mir_error_is_fatal(error): errors = errors + error.message + "\n"
     errors
 
 describe "inferred callback callable authority":
@@ -65,6 +67,22 @@ describe "inferred callback callable authority":
     it "adapts integer and float named and materialized function values":
         val source = "fn invoke(callback, value):\n    callback(value)\nfn integer(value: i64) -> i64:\n    value\nfn floating(value: f64) -> f64:\n    value\nfn main():\n    val local: fn(f64) -> f64 = floating\n    print(invoke(integer, 5))\n    print(invoke(floating, 2.5))\n    print(invoke(local, 2.5))\n"
         expect(callback_mir_errors(source)).to_equal("")
+
+    it "adapts a named callback without a result":
+        val source = "fn invoke(callback):\n    callback()\nfn hello():\n    print(\"hello\")\nfn main():\n    invoke(hello)\n"
+        expect(callback_mir_errors(source)).to_equal("")
+
+    it "adapts a named callback with a parameter and no result":
+        val source = "fn invoke(callback, value):\n    callback(value)\nfn show(value: i64):\n    print(value)\nfn main():\n    invoke(show, 5)\n"
+        expect(callback_mir_errors(source)).to_equal("")
+
+    it "adapts a lambda whose body calls a function without a result":
+        val source = "fn invoke(callback):\n    callback()\nfn hello():\n    print(\"hello\")\nfn main():\n    invoke(\\: hello())\n"
+        expect(callback_mir_errors(source)).to_equal("")
+
+    it "still refuses a call without a result as an operand of a lambda body":
+        val source = "fn invoke(callback):\n    callback()\nfn hello():\n    print(\"hello\")\nfn main():\n    invoke(\\: hello() == nil)\n"
+        expect(callback_mir_errors(source)).to_contain("dynamic callback lambda body has no admitted scalar effect adapter")
 
     it "rejects a typed callback with incompatible arity":
         val source = "fn invoke(callback, value):\n    callback(value)\nfn pair(left: i64, right: i64) -> i64:\n    left\nfn main():\n    print(invoke(pair, 5))\n"
@@ -116,5 +134,5 @@ describe "inferred callback callable authority":
         expect(callback_mir_errors(source)).to_equal("")
 
     it "visits concretely typed interpolation expressions in contextual lambdas":
-        val source = "fn invoke(callback, value):\n    callback(value)\nfn main():\n    print(invoke(\\value: \"n={value}\", 5))\n"
+        val source = "fn invoke(callback, value):\n    callback(value)\nfn main():\n    print(invoke(\\value: \"n=\{value\}\", 5))\n"
         expect(callback_mir_errors(source)).to_equal("")

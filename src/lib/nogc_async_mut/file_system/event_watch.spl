@@ -8,7 +8,7 @@
 # src/runtime/fswatch/ and back fswatch_native_open with it. Until that lands
 # the native bridge fails EXPLICITLY (it never silently degrades to polling).
 
-use std.nogc_async_mut.io.dir_ops.{dir_walk, is_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk, is_dir}
 use std.nogc_async_mut.io.file_ops.{file_hash_sha256}
 
 struct FsWatchEvent:
@@ -52,11 +52,29 @@ fn fswatch_open(root: text, ignores: [text]) -> FsWatchState:
     FsWatchState(root: root, next_seq: 1, ignores: ignores,
                  snapshot: fswatch_scan(root, ignores), overflowed: false, pending: [])
 
+fn _fswatch_split_row(row: text) -> (text, text):
+    """Split a 'stamp\\tpath' row on the first tab byte only."""
+    val rlen = row.byte_len()
+    var i = 0
+    while i < rlen:
+        if row.byte_at(i) == 9:
+            return (row.substring(0, i), row.substring(i + 1, rlen))
+        i = i + 1
+    ("", "")
+
+fn _fswatch_snapshot_map(snapshot: [text]) -> Dict<text, text>:
+    var out: Dict<text, text> = {}
+    for row in snapshot:
+        val (stamp, path) = _fswatch_split_row(row)
+        if path != "":
+            out[path] = stamp
+    out
+
 fn fswatch_snapshot_lookup(snapshot: [text], path: text) -> text:
     for row in snapshot:
-        val parts = row.split("\t")
-        if parts.len() >= 2 and parts[1] == path:
-            return parts[0]
+        val (stamp, row_path) = _fswatch_split_row(row)
+        if row_path == path:
+            return stamp
     ""
 
 # Deterministic test injection: queue an event without touching the disk.
@@ -87,20 +105,21 @@ fn fswatch_poll(state: FsWatchState) -> (FsWatchState, [FsWatchEvent]):
         next.snapshot = fswatch_scan(next.root, next.ignores)
         return (next, events)
     val fresh = fswatch_scan(next.root, next.ignores)
+    val old_map = _fswatch_snapshot_map(next.snapshot)
+    val fresh_map = _fswatch_snapshot_map(fresh)
     for row in fresh:
-        val parts = row.split("\t")
-        if parts.len() >= 2:
-            val old = fswatch_snapshot_lookup(next.snapshot, parts[1])
-            if old == "":
-                events.push(FsWatchEvent(seq: next.next_seq, kind: "created", path: parts[1], related: ""))
+        val (stamp, path) = _fswatch_split_row(row)
+        if path != "":
+            if not old_map.contains_key(path):
+                events.push(FsWatchEvent(seq: next.next_seq, kind: "created", path: path, related: ""))
                 next.next_seq = next.next_seq + 1
-            elif old != parts[0]:
-                events.push(FsWatchEvent(seq: next.next_seq, kind: "modified", path: parts[1], related: ""))
+            elif old_map[path] != stamp:
+                events.push(FsWatchEvent(seq: next.next_seq, kind: "modified", path: path, related: ""))
                 next.next_seq = next.next_seq + 1
     for row in next.snapshot:
-        val parts = row.split("\t")
-        if parts.len() >= 2 and fswatch_snapshot_lookup(fresh, parts[1]) == "":
-            events.push(FsWatchEvent(seq: next.next_seq, kind: "deleted", path: parts[1], related: ""))
+        val (_stamp, path) = _fswatch_split_row(row)
+        if path != "" and not fresh_map.contains_key(path):
+            events.push(FsWatchEvent(seq: next.next_seq, kind: "deleted", path: path, related: ""))
             next.next_seq = next.next_seq + 1
     for ev in next.pending:
         events.push(ev)
@@ -108,32 +127,50 @@ fn fswatch_poll(state: FsWatchState) -> (FsWatchState, [FsWatchEvent]):
     next.snapshot = fresh
     (next, events)
 
-fn _fswatch_seq_used(used: [i64], seq: i64) -> bool:
-    for u in used:
-        if u == seq:
-            return true
-    false
-
 # Rename pairing: a rename_from and a rename_to sharing the same cookie
 # (`related`) collapse into one "renamed" event (path = new, related = old).
 fn fswatch_pair_renames(events: [FsWatchEvent]) -> [FsWatchEvent]:
+    var to_by_cookie: Dict<text, [i64]> = {}
+    var to_cursor: Dict<text, i64> = {}
+    var i = 0
+    while i < events.len():
+        val ev = events[i]
+        if ev.kind == "rename_to" and ev.related != "":
+            if to_by_cookie.contains_key(ev.related):
+                var indices = to_by_cookie[ev.related]
+                indices.push(i)
+                to_by_cookie[ev.related] = indices
+            else:
+                to_by_cookie[ev.related] = [i]
+                to_cursor[ev.related] = 0
+        i = i + 1
     var out: [FsWatchEvent] = []
-    var used: [i64] = []
-    for ev in events:
-        if _fswatch_seq_used(used, ev.seq):
+    var used: Dict<text, bool> = {}
+    var j = 0
+    while j < events.len():
+        val ev = events[j]
+        val key = "{j}"
+        if used.contains_key(key):
+            j = j + 1
             continue
-        if ev.kind == "rename_from" and ev.related != "":
-            var paired = false
-            for other in events:
-                if not paired and other.kind == "rename_to" and other.related == ev.related and not _fswatch_seq_used(used, other.seq):
-                    out.push(FsWatchEvent(seq: other.seq, kind: "renamed", path: other.path, related: ev.path))
-                    used.push(ev.seq)
-                    used.push(other.seq)
-                    paired = true
-            if not paired:
+        if ev.kind == "rename_from" and ev.related != "" and to_by_cookie.contains_key(ev.related):
+            val indices = to_by_cookie[ev.related]
+            var cur = to_cursor[ev.related]
+            while cur < indices.len() and used.contains_key("{indices[cur]}"):
+                cur = cur + 1
+            if cur < indices.len():
+                val other_idx = indices[cur]
+                val other = events[other_idx]
+                out.push(FsWatchEvent(seq: other.seq, kind: "renamed", path: other.path, related: ev.path))
+                used[key] = true
+                used["{other_idx}"] = true
+                to_cursor[ev.related] = cur + 1
+            else:
+                to_cursor[ev.related] = cur
                 out.push(ev)
         else:
             out.push(ev)
+        j = j + 1
     out
 
 # Native Rust notify bridge — NOT yet extracted (see TODO at top).

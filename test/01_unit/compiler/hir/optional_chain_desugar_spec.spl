@@ -1,6 +1,6 @@
 # @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl 5%
 """
-# Safe navigation (`?.`) lowers to the if-val shape native MIR already supports
+# `?.` lowers to `?` on a Result and to the if-val shape on an optional
 
 **Category:** Compiler / HIR lowering
 **Guide:** doc/07_guide/quick_reference/syntax_quick_reference.md § Safe Navigation
@@ -13,8 +13,12 @@ and `src/app/svim/tui_shell.spl` failed. HIR lowering now desugars both forms to
     { val __optchain_<line>_<col>_<depth> = recv.?     # bind_optional_payload
       if __optchain_.. != nil: __optchain_...f  else: nil }
 
-The first group pins that shape; the second pins the observable semantics
-(Some/None/nil/Ok/Err receivers, `??`, chains) the desugar must preserve.
+A receiver that is statically a `Result` is `(recv?).f` instead, so an `Err`
+returns from the enclosing function. When the type is unknown, the payload in
+the if-val shape goes through `?` and its value decides at run time.
+
+The first group pins these shapes; the second pins the observable semantics
+(Some/None/nil/Ok/Err receivers, `??`, chains).
 """
 use std.spec.*
 use compiler.common.diagnostics.span.{Span}
@@ -47,26 +51,32 @@ fn oc_lowered_shape(hir: HirExpr) -> text:
         case HirExprKind.OptionalChain(_, _): return "OptionalChain"
         case _: return "other"
 
-fn oc_present_source(hir: HirExpr) -> text:
-    """What the desugared binding tests for presence: `ok-projection` when
-    the receiver goes through `.ok`, `receiver` when it is tested as-is."""
+fn oc_opened(hir: HirExpr) -> text:
+    """How the member reads the receiver: `try` for `(recv?).f`, `temp?` when
+    the presence-tested payload goes through `?`, `temp` when it is read as is."""
     match hir.kind:
         case HirExprKind.Block(block):
-            if block.stmts.len() < 1:
-                return "empty-block"
-            match block.stmts[0].kind:
-                case HirStmtKind.Let(_, _, init):
-                    match init.kind:
-                        case HirExprKind.ExistsCheck(base):
-                            match base.kind:
-                                case HirExprKind.Field(_, name, _):
-                                    if name == "ok":
-                                        return "ok-projection"
-                                    return "field"
-                                case _: return "receiver"
-                        case _: return "no-exists-check"
-                case _: return "block-without-let"
-        case _: return "other"
+            match block.value.kind:
+                case HirExprKind.If(_, then_block, _):
+                    if oc_reads_try(then_block.value): return "temp?"
+                    return "temp"
+                case _: return "other"
+        case _: ()
+    if oc_reads_try(hir): "try" else: "other"
+
+fn oc_reads_try(access: HirExpr) -> bool:
+    val receiver: HirExpr? = match access.kind:
+        case HirExprKind.MethodCall(base, _, _, _): Some(base)
+        case HirExprKind.Field(base, _, _): Some(base)
+        case _: None
+    if val base = receiver:
+        match base.kind:
+            case HirExprKind.Try(_): return true
+            case _: ()
+    false
+
+fn oc_optional_type() -> HirType:
+    HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Str, span: Span.empty())), span: Span.empty())
 
 fn oc_result_type() -> HirType:
     HirType(kind: HirTypeKind.Result(HirType(kind: HirTypeKind.Int(64, true), span: Span.empty()), HirType(kind: HirTypeKind.Str, span: Span.empty())), span: Span.empty())
@@ -86,22 +96,26 @@ describe "HIR lowering desugars safe navigation":
         val call = Expr(kind: ExprKind.Call(callee, [arg]), span: Span.empty())
         expect(oc_lowered_shape(hir.lower_hir_expr(call))).to_equal("let+if")
 
-    it "tests a static Result receiver through its .ok projection":
-        # Err(e)?.f must be absent and Ok(v)?.f must read v.f natively; the
-        # shared `.?`/if-val presence keeps a Result opaque-present.
+    it "lowers a static Result receiver as (recv?).member":
         var hir = HirLowering.new()
         hir.symbols.define("res", SymbolKind.Parameter, oc_result_type(), Span.empty(), Visibility.Private, false, nil)
         val field_chain = Expr(kind: ExprKind.OptionalChain(oc_ident("res"), "f"), span: Span.empty())
-        expect(oc_present_source(hir.lower_hir_expr(field_chain))).to_equal("ok-projection")
+        expect(oc_opened(hir.lower_hir_expr(field_chain))).to_equal("try")
         val callee = Expr(kind: ExprKind.OptionalChain(oc_ident("res"), "m"), span: Span.empty())
         val call = Expr(kind: ExprKind.Call(callee, []), span: Span.empty())
-        expect(oc_present_source(hir.lower_hir_expr(call))).to_equal("ok-projection")
+        expect(oc_opened(hir.lower_hir_expr(call))).to_equal("try")
 
-    it "tests a non-Result receiver as-is":
+    it "reads the payload of a static optional receiver as is":
+        var hir = HirLowering.new()
+        hir.symbols.define("opt", SymbolKind.Parameter, oc_optional_type(), Span.empty(), Visibility.Private, false, nil)
+        val chain = Expr(kind: ExprKind.OptionalChain(oc_ident("opt"), "f"), span: Span.empty())
+        expect(oc_opened(hir.lower_hir_expr(chain))).to_equal("temp")
+
+    it "lets the value decide when the receiver type is unknown":
         var hir = HirLowering.new()
         hir.symbols.define("recv", SymbolKind.Parameter, nil, Span.empty(), Visibility.Private, false, nil)
         val chain = Expr(kind: ExprKind.OptionalChain(oc_ident("recv"), "f"), span: Span.empty())
-        expect(oc_present_source(hir.lower_hir_expr(chain))).to_equal("receiver")
+        expect(oc_opened(hir.lower_hir_expr(chain))).to_equal("temp?")
 
     it "gives nested links distinct temporaries":
         val inner = Expr(kind: ExprKind.OptionalChain(oc_ident("a"), "b"), span: Span.empty())
@@ -124,6 +138,18 @@ fn oc_make(ok: bool) -> Result<OcBox, text>:
         return Ok(OcBox(v: 4, next: nil))
     Err("no")
 
+fn oc_ok_field(r: Result<OcBox, text>) -> Result<i64, text>:
+    Ok(r?.v)
+
+fn oc_ok_method(r: Result<OcBox, text>) -> Result<i64, text>:
+    Ok(r?.get() ?? -1)
+
+fn oc_call_field(ok: bool) -> Result<i64, text>:
+    Ok(oc_make(ok)?.v)
+
+fn oc_call_method(ok: bool) -> Result<i64, text>:
+    Ok(oc_make(ok)?.get())
+
 describe "safe navigation semantics":
     it "accesses a field of a present receiver and yields nil otherwise":
         val some_box: OcBox? = Some(OcBox(v: 7, next: nil))
@@ -137,18 +163,18 @@ describe "safe navigation semantics":
         expect(some_box?.get() ?? -1).to_equal(7)
         expect(none_box?.get() ?? -1).to_equal(-1)
 
-    it "unwraps Ok and treats Err as absent":
+    it "opens Ok and returns Err from the enclosing function":
         val ok: Result<OcBox, text> = Ok(OcBox(v: 9, next: nil))
         val er: Result<OcBox, text> = Err("e")
-        expect(ok?.v ?? -1).to_equal(9)
-        expect(er?.v ?? -1).to_equal(-1)
-        expect(ok?.get() ?? -1).to_equal(9)
-        expect(er?.get() ?? -2).to_equal(-2)
+        expect(oc_ok_field(ok)).to_equal(Ok(9))
+        expect(oc_ok_field(er)).to_equal(Err("e"))
+        expect(oc_ok_method(ok)).to_equal(Ok(9))
+        expect(oc_ok_method(er)).to_equal(Err("e"))
 
-    it "projects a Result returned by a call":
-        expect(oc_make(true)?.v ?? -1).to_equal(4)
-        expect(oc_make(false)?.v ?? -1).to_equal(-1)
-        expect(oc_make(false)?.get() == nil).to_equal(true)
+    it "does the same for a Result returned by a call":
+        expect(oc_call_field(true)).to_equal(Ok(4))
+        expect(oc_call_field(false)).to_equal(Err("no"))
+        expect(oc_call_method(false)).to_equal(Err("no"))
 
     it "short-circuits a chain on the first absent link":
         val tail = OcBox(v: 3, next: nil)

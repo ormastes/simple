@@ -21,18 +21,37 @@ source_root="$out/source"
 mkdir "$source_root"
 # Always materialize the exact commit, even for default HEAD. Dirty source or
 # headers in this worktree must not be attributed to a committed revision.
-git -C "$root" archive "$source_commit" examples/09_embedded/simple_os/arch >"$out/source.tar"
+set -- examples/09_embedded/simple_os/arch
+for extra_inc in \
+    src/os/drivers/virtio/arm64_virtio_net_array.inc.h \
+    src/runtime/startup/baremetal/atomic_slot_owner.inc.c; do
+    if git -C "$root" cat-file -e "$source_commit:$extra_inc" 2>/dev/null; then
+        set -- "$@" "$extra_inc"
+    fi
+done
+git -C "$root" archive "$source_commit" "$@" >"$out/source.tar"
 tar -xf "$out/source.tar" -C "$source_root"
-owner="$source_root/examples/09_embedded/simple_os/arch/$arch/boot/baremetal_stubs.c"
+boot_dir="$source_root/examples/09_embedded/simple_os/arch/$arch/boot"
+owner="$boot_dir/baremetal_stubs.c"
 # Compile whole real owners, keep function sections, link only reachable code.
 # No extraction, replacement functions, libc runtime or production boot is used.
 "$cc" --target="$target" -O2 -ffreestanding -fno-builtin -fno-stack-protector \
     -fno-pie -ffunction-sections -fdata-sections -c "$owner" -o "$out/owner.o" >"$out/compile.log" 2>&1
+set -- "$out/owner.o"
+for sibling in rt_extras freestanding_value_registry; do
+    sibling_src="$boot_dir/$sibling.c"
+    if [ -f "$sibling_src" ]; then
+        sibling_obj="$out/$sibling.o"
+        "$cc" --target="$target" -O2 -ffreestanding -fno-builtin -fno-stack-protector \
+            -fno-pie -ffunction-sections -fdata-sections -c "$sibling_src" -o "$sibling_obj" >>"$out/compile.log" 2>&1
+        set -- "$@" "$sibling_obj"
+    fi
+done
 "$cc" --target="$target" -O2 -ffreestanding -fno-builtin -fno-stack-protector \
     -fno-pie -c "$here/main.c" -o "$out/test.o" >>"$out/compile.log" 2>&1
 "$cc" --target="$target" -c "$here/start.S" -o "$out/start.o" >>"$out/compile.log" 2>&1
 "$cc" --target="$target" -fuse-ld=lld -nostdlib -static \
-    -Wl,--gc-sections,-e,repro_start "$out/owner.o" "$out/test.o" "$out/start.o" \
+    -Wl,--gc-sections,-e,repro_start "$@" "$out/test.o" "$out/start.o" \
     -o "$out/repro" >>"$out/compile.log" 2>&1
 set +e
 timeout -k 2 15 "$runner" "$out/repro" >"$out/result.log" 2>&1
@@ -42,6 +61,12 @@ printf 'architecture: "%s"\nsource_commit: "%s"\nexit_code: %s\n' \
     "$arch" "$source_commit" "$result" >"$out/result.sdn"
 linker=$("$cc" --print-prog-name=ld.lld)
 linker=$(command -v "$linker")
-sha256sum "$here/run.shs" "$out/source.tar" "$linker" "$owner" "$here/main.c" "$here/start.S" "$out/owner.o" "$out/repro" "$(command -v "$cc")" "$(command -v "$runner")" >"$out/sha256.txt"
+set -- "$here/run.shs" "$out/source.tar" "$linker" "$owner"
+for sibling in rt_extras freestanding_value_registry; do
+    if [ -f "$boot_dir/$sibling.c" ]; then
+        set -- "$@" "$boot_dir/$sibling.c" "$out/$sibling.o"
+    fi
+done
+sha256sum "$@" "$here/main.c" "$here/start.S" "$out/owner.o" "$out/repro" "$(command -v "$cc")" "$(command -v "$runner")" >"$out/sha256.txt"
 tail -1 "$out/result.log"
 exit "$result"

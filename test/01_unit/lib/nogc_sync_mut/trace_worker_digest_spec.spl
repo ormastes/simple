@@ -1,9 +1,16 @@
 use std.spec.*
 use std.io_runtime.{file_hash_sha256_or_empty, host_os}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable}
 use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
-use std.nogc_sync_mut.spec.trace_events.{trace_worker_case_facts_v1}
-use std.common.traceability.case_events.{TraceCaseEvent, encode_trace_case_event, collect_trace_event_documents, decode_trace_case_events}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_unset}
+use std.nogc_sync_mut.spec.trace_events.{
+    trace_worker_case_facts_v1, record_trace_module_hit_v1, reset_trace_attempt_buffers_v1
+}
+use std.common.traceability.case_events.{
+    TraceCaseEvent, TraceCaptureCompletenessV1, encode_trace_case_event, collect_trace_event_documents,
+    decode_trace_case_events, trace_case_events_completed, build_attempt_observation_bundles_v1
+}
 
 describe "Trace worker executable identity":
     it "round trips the running worker digest and keeps it across case outcomes":
@@ -27,3 +34,33 @@ describe "Trace worker executable identity":
             expect(first.host.unwrap().value).to_equal(arch + "-" + host_os())
         else:
             expect(first.host.?).to_equal(false)
+
+    it "preserves the verdict when module-hit capture is requested without a producer":
+        val saved = env_get_nullable("SIMPLE_TRACE_MODULE_HITS")
+        reset_trace_attempt_buffers_v1()
+        val enabled = env_set("SIMPLE_TRACE_MODULE_HITS", "1")
+        val start = trace_worker_case_facts_v1("")
+        record_trace_module_hit_v1("mod:unbound")
+        val finish = trace_worker_case_facts_v1("")
+        reset_trace_attempt_buffers_v1()
+        val disabled = env_unset("SIMPLE_TRACE_MODULE_HITS")
+        val inactive = trace_worker_case_facts_v1("")
+        if val prior = saved:
+            val _ = env_set("SIMPLE_TRACE_MODULE_HITS", prior)
+
+        expect(enabled).to_equal(true)
+        expect(disabled).to_equal(true)
+        expect(inactive.capture_completeness.?).to_equal(false)
+        expect(inactive.module_hits.len()).to_equal(0)
+        expect(start.capture_completeness.unwrap()).to_equal("unsupported_boundary")
+
+        val started = TraceCaseEvent(case_name: "probe", phase: "started", outcome: "not_finished", facts: Some(start))
+        val finished = TraceCaseEvent(case_name: "probe", phase: "finished", outcome: "passed", facts: Some(finish))
+        val wire = encode_trace_case_event(started) + "\n" + encode_trace_case_event(finished) + "\n"
+        val decoded = decode_trace_case_events(collect_trace_event_documents(wire)).unwrap()
+        val completed = trace_case_events_completed(decoded).unwrap()
+        val attempts = build_attempt_observation_bundles_v1(completed, "run-1", "rev:probe", "linux")
+        expect(attempts.len()).to_equal(1)
+        expect(attempts[0].test_outcome).to_equal("passed")
+        expect(attempts[0].capture_completeness).to_equal(TraceCaptureCompletenessV1.UnsupportedBoundary)
+        expect(attempts[0].module_hits.len()).to_equal(0)

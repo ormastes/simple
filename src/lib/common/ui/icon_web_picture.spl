@@ -35,23 +35,46 @@ struct IconPictureConfig:
     css_class: text
 
 fn icon_web_escape_attr(raw: text) -> text:
-    var out = ""
+    raw.replace("\0", "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+
+fn _icon_web_strip_controls(raw: text) -> text:
+    var parts: [text] = []
     var i: i64 = 0
-    val n = raw.len()
+    val n = raw.byte_len()
     while i < n:
-        val ch = raw.slice(i, i + 1)
-        if ch == "&":
-            out = out + "&amp;"
-        elif ch == "\"":
-            out = out + "&quot;"
-        elif ch == "<":
-            out = out + "&lt;"
-        elif ch == ">":
-            out = out + "&gt;"
-        else:
-            out = out + ch
+        val b = raw.byte_at(i) as i64
+        if b > 32 and b != 127:
+            parts.push(raw.slice(i, i + 1))
         i = i + 1
-    out
+    parts.join("")
+
+fn _icon_web_safe_url(raw: text) -> text:
+    val norm = _icon_web_strip_controls(raw).lower()
+    if norm.starts_with("javascript:") or norm.starts_with("vbscript:") or norm.starts_with("file:"):
+        return ""
+    if norm.starts_with("data:"):
+        val ok_img = norm.starts_with("data:image/png;base64,") or
+            norm.starts_with("data:image/jpeg;base64,") or
+            norm.starts_with("data:image/gif;base64,") or
+            norm.starts_with("data:image/webp;base64,") or
+            norm.starts_with("data:image/jxl;base64,") or
+            norm.starts_with("data:image/bmp;base64,")
+        if not ok_img:
+            return ""
+    raw
+
+fn _icon_web_safe_css_id(raw: text) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = raw.byte_len()
+    while i < n:
+        val b = raw.byte_at(i) as i64
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
+            (b >= 48 and b <= 57) or b == 45 or b == 95
+        if ok:
+            parts.push(raw.slice(i, i + 1))
+        i = i + 1
+    parts.join("")
 
 fn _poster_mime(path: text) -> text:
     val lo = path.trim().lower()
@@ -71,17 +94,20 @@ fn icon_web_picture_html(cfg: IconPictureConfig) -> text:
     val cls_attr = if cfg.css_class != "": " class=\"{icon_web_escape_attr(cfg.css_class)}\"" else: ""
     var parts: [text] = ["<picture{cls_attr} data-icon-id=\"{icon_web_escape_attr(resolved)}\" data-theme=\"{icon_web_escape_attr(cfg.theme_id)}\">"]
 
-    val poster = if cfg.static_poster_src != "": cfg.static_poster_src elif cfg.svg_src != "": cfg.svg_src else: cfg.png_src
+    val poster = _icon_web_safe_url(if cfg.static_poster_src != "": cfg.static_poster_src elif cfg.svg_src != "": cfg.svg_src else: cfg.png_src)
     if poster != "":
         parts.push("  <source media=\"(prefers-reduced-motion: reduce)\" srcset=\"{icon_web_escape_attr(poster)}\" type=\"{_poster_mime(poster)}\">")
-    if cfg.animated_src != "":
-        parts.push("  <source media=\"(prefers-reduced-motion: no-preference)\" srcset=\"{icon_web_escape_attr(cfg.animated_src)}\" type=\"{_poster_mime(cfg.animated_src)}\">")
-    if cfg.jxl_src != "":
-        parts.push("  <source srcset=\"{icon_web_escape_attr(cfg.jxl_src)}\" type=\"image/jxl\">")
-    if cfg.svg_src != "":
-        parts.push("  <source srcset=\"{icon_web_escape_attr(cfg.svg_src)}\" type=\"image/svg+xml\">")
+    val anim = _icon_web_safe_url(cfg.animated_src)
+    if anim != "":
+        parts.push("  <source media=\"(prefers-reduced-motion: no-preference)\" srcset=\"{icon_web_escape_attr(anim)}\" type=\"{_poster_mime(anim)}\">")
+    val jxl = _icon_web_safe_url(cfg.jxl_src)
+    if jxl != "":
+        parts.push("  <source srcset=\"{icon_web_escape_attr(jxl)}\" type=\"image/jxl\">")
+    val svg = _icon_web_safe_url(cfg.svg_src)
+    if svg != "":
+        parts.push("  <source srcset=\"{icon_web_escape_attr(svg)}\" type=\"image/svg+xml\">")
 
-    val fallback = if cfg.png_src != "": cfg.png_src elif cfg.svg_src != "": cfg.svg_src else: cfg.jxl_src
+    val fallback = _icon_web_safe_url(if cfg.png_src != "": cfg.png_src elif cfg.svg_src != "": cfg.svg_src else: cfg.jxl_src)
     val aria = if cfg.decorative:
         "alt=\"\" aria-hidden=\"true\""
     else:
@@ -173,7 +199,7 @@ fn icon_web_studio_theme_css(theme_id: text) -> text:
     val st = app_icon_theme_style(theme_id)
     val tok = _css_tokens_for_theme(theme_id)
     val lines: [text] = [
-        ":root[data-studio-theme=\"{icon_web_escape_attr(st.theme_id)}\"] {{",
+        ":root[data-studio-theme=\"{_icon_web_safe_css_id(st.theme_id)}\"] {{",
         "  --app-content-well: {tok.0};",
         "  --app-content-well-secondary: {tok.1};",
         "  --color-accent: {tok.2};",

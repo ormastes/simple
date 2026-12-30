@@ -6,7 +6,7 @@
 use std.nogc_async_mut.sosix.host_facade.{sosix_file_read}
 use std.nogc_async_mut.io.process_ops.{shell}
 use common.text.{NL}
-use std.common.string_core.{char_from_code}
+use std.common.string_core.{char_from_code, bytes_to_text}
 
 # --- SDK imports (replace local duplicate implementations) ---
 use std.mcp_sdk.core.json.{jo1, jo2, jo3, escape_json, unwrap_idx, extract_json_string, extract_json_value, extract_nested_string}
@@ -25,8 +25,57 @@ fn RB() -> text:
 fn Q() -> text:
     "\""
 
+fn _mcp_compat_is_ws_byte(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+fn _mcp_compat_find_bytes(hay: text, needle: text) -> i64:
+    val hlen = hay.byte_len()
+    val nlen = needle.byte_len()
+    if nlen == 0:
+        return 0
+    if nlen > hlen:
+        return -1
+    val last = hlen - nlen
+    val first = needle.byte_at(0).to_i64()
+    var i: i64 = 0
+    while i <= last:
+        if hay.byte_at(i).to_i64() == first:
+            var j: i64 = 1
+            while j < nlen and hay.byte_at(i + j).to_i64() == needle.byte_at(j).to_i64():
+                j = j + 1
+            if j == nlen:
+                return i
+        i = i + 1
+    -1
+
+fn _mcp_compat_byte_slice(s: text, start: i64, end: i64) -> text:
+    val slen = s.byte_len()
+    val safe_start = if start < 0: 0 else: start
+    val safe_end = if end > slen: slen else: end
+    if safe_start >= safe_end:
+        return ""
+    var out: [u8] = []
+    var i = safe_start
+    while i < safe_end:
+        out.push(s.byte_at(i).to_u8())
+        i = i + 1
+    bytes_to_text(out)
+
+fn _mcp_compat_shell_quote(value: text) -> text:
+    "'" + value.replace("'", "'\"'\"'") + "'"
+
+fn _mcp_compat_has_nul_or_crlf(value: text) -> bool:
+    val vlen = value.byte_len()
+    var i: i64 = 0
+    while i < vlen:
+        val b = value.byte_at(i).to_i64()
+        if b == 0 or b == 10 or b == 13:
+            return true
+        i = i + 1
+    false
+
 fn jp(key: text, value: text) -> text:
-    Q() + key + Q() + ":" + value
+    Q() + escape_json(key) + Q() + ":" + value
 
 fn js(value: text) -> text:
     Q() + escape_json(value) + Q()
@@ -43,19 +92,6 @@ fn make_error_response(id: String, code: Int, message: String) -> String:
     jsonrpc_error(id, code, message)
 
 # --- Local-only helpers (not in SDK) ---
-
-# Helper: parse integer from string
-fn parse_int(s: String) -> Result<Int, String>:
-    var result = 0
-    var i = 0
-    while i < s.len():
-        val ch = s[i]
-        if ch >= '0' and ch <= '9':
-            result = result * 10 + (ch as int - '0' as int)
-        else:
-            return Err("Invalid digit: " + ch.to_string())
-        i = i + 1
-    Ok(result)
 
 # Helper: minimum of two integers
 fn min_int(a: Int, b: Int) -> Int:
@@ -90,79 +126,127 @@ fn extract_arguments_dict(body: String) -> Dict<String, String>:
 
     # Find params object
     val params_search = Q() + "params" + Q() + ":"
-    val params_idx = unwrap_idx(body.index_of(params_search))
+    val params_idx = _mcp_compat_find_bytes(body, params_search)
     if params_idx < 0:
         return result
 
-    val params_start = params_idx + params_search.byte_len()
-    val params_section = body.substring(params_start)
+    val params_section = _mcp_compat_byte_slice(body, params_idx + params_search.byte_len(), body.byte_len())
 
     # Find arguments object within params
     val args_search = Q() + "arguments" + Q() + ":"
-    val args_idx = unwrap_idx(params_section.index_of(args_search))
+    val args_idx = _mcp_compat_find_bytes(params_section, args_search)
     if args_idx < 0:
         return result
 
-    val args_start = args_idx + args_search.byte_len()
-    val after_args = params_section.substring(args_start)
-    val trimmed = after_args.trim()
+    val pslen = params_section.byte_len()
+    var start = args_idx + args_search.byte_len()
+    while start < pslen and _mcp_compat_is_ws_byte(params_section.byte_at(start).to_i64()):
+        start = start + 1
 
-    # Extract content between braces
-    if not trimmed.starts_with(LB()):
+    if start >= pslen or params_section.byte_at(start).to_i64() != 123:
         return result
 
-    # Find matching closing brace
-    var brace_count = 0
-    var idx = 0
-    var args_content = ""
+    # Find matching closing brace (string/escape-aware)
+    var brace_count = 1
+    var in_str = false
+    var escaped = false
+    var i = start + 1
+    var end_idx: i64 = -1
+    while i < pslen:
+        val b = params_section.byte_at(i).to_i64()
+        if in_str:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_str = false
+        else:
+            if b == 34:
+                in_str = true
+            elif b == 123:
+                brace_count = brace_count + 1
+            elif b == 125:
+                brace_count = brace_count - 1
+                if brace_count == 0:
+                    end_idx = i
+                    break
+        i = i + 1
 
-    for ch in trimmed:
-        if ch == LB():
-            brace_count = brace_count + 1
-        elif ch == RB():
-            brace_count = brace_count - 1
-            if brace_count == 0:
-                # Extract content between braces
-                args_content = trimmed.substring(1, idx)
-                break
-        idx = idx + 1
-
-    if args_content == "":
+    if end_idx <= start + 1:
         return result
 
-    # Parse key-value pairs from args_content
-    val pairs = args_content.split(",")
-    for pair in pairs:
-        val colon_idx = unwrap_idx(pair.index_of(":"))
-        if colon_idx >= 0:
-            var key = pair.substring(0, colon_idx).trim()
-            var value = pair.substring(colon_idx + 1).trim()
-
-            # Remove quotes from key and value
-            if key.starts_with(Q()):
-                key = key.substring(1)
-            if key.ends_with(Q()):
-                key = key.substring(0, key.byte_len() - 1)
-
-            if value.starts_with(Q()):
-                value = value.substring(1)
-            if value.ends_with(Q()):
-                value = value.substring(0, value.byte_len() - 1)
-
-            result[key] = value
+    val args_content = _mcp_compat_byte_slice(params_section, start + 1, end_idx)
+    val aclen = args_content.byte_len()
+    # Split top-level key-value pairs (string/escape/nesting-aware)
+    var pair_start: i64 = 0
+    var depth: i64 = 0
+    in_str = false
+    escaped = false
+    var pos: i64 = 0
+    while pos <= aclen:
+        val at_end = pos == aclen
+        val b = if at_end: 44 else: args_content.byte_at(pos).to_i64()
+        if not at_end:
+            if in_str:
+                if escaped:
+                    escaped = false
+                elif b == 92:
+                    escaped = true
+                elif b == 34:
+                    in_str = false
+                pos = pos + 1
+                continue
+            if b == 34:
+                in_str = true
+                pos = pos + 1
+                continue
+            if b == 123 or b == 91:
+                depth = depth + 1
+                pos = pos + 1
+                continue
+            if b == 125 or b == 93:
+                if depth > 0:
+                    depth = depth - 1
+                pos = pos + 1
+                continue
+        if b == 44 and depth == 0:
+            val pair = _mcp_compat_byte_slice(args_content, pair_start, pos)
+            val colon_idx = _mcp_compat_find_bytes(pair, ":")
+            if colon_idx >= 0:
+                var key = _mcp_compat_byte_slice(pair, 0, colon_idx).trim()
+                var value = _mcp_compat_byte_slice(pair, colon_idx + 1, pair.byte_len()).trim()
+                if key.byte_len() >= 2 and key.starts_with(Q()) and key.ends_with(Q()):
+                    key = _mcp_compat_byte_slice(key, 1, key.byte_len() - 1)
+                if value.byte_len() >= 2 and value.starts_with(Q()) and value.ends_with(Q()):
+                    value = _mcp_compat_byte_slice(value, 1, value.byte_len() - 1)
+                if key != "":
+                    result[key] = value
+            pair_start = pos + 1
+        pos = pos + 1
 
     result
 
 # --- File helpers ---
 
 fn read_file_safe(path: String) -> String:
+    if path == "" or _mcp_compat_has_nul_or_crlf(path):
+        return "Error: invalid file path"
     val content = sosix_file_read(path)
     if content == "":
         return "Error: could not read file: " + path
     content
 
 fn list_spl_files(dir: String) -> String:
-    val result = shell("find " + dir + " -name '*.spl' -type f | sort")
+    if dir == "" or dir.starts_with("-") or _mcp_compat_has_nul_or_crlf(dir):
+        var err_parts: [text] = []
+        err_parts.push(LB())
+        err_parts.push(jp(key: "error", value: js(value: "Invalid directory")))
+        err_parts.push(",")
+        err_parts.push(jp(key: "directory", value: js(value: dir)))
+        err_parts.push(RB())
+        return err_parts.join("")
+    val result = shell("find " + _mcp_compat_shell_quote(dir) + " -name '*.spl' -type f | sort")
     if result.exit_code != 0:
         var parts: [text] = []
         parts.push(LB())
@@ -263,7 +347,7 @@ fn make_progress_notification(token: String, progress: Int, total: Int, message:
         parts.push(jp(key: "total", value: total.to_string()))
     if message != "":
         parts.push(",")
-        parts.push(jp(key: "message", value: js(value: escape_json(message))))
+        parts.push(jp(key: "message", value: js(value: message)))
     parts.push(RB())
     make_notification(method: "notifications/progress", params: parts.join(""))
 
@@ -293,10 +377,10 @@ fn make_log_notification(level: String, data: String, logger: String) -> String:
     parts.push(LB())
     parts.push(jp(key: "level", value: js(value: level)))
     parts.push(",")
-    parts.push(jp(key: "data", value: js(value: escape_json(data))))
+    parts.push(jp(key: "data", value: js(value: data)))
     if logger != "":
         parts.push(",")
-        parts.push(jp(key: "logger", value: js(value: escape_json(logger))))
+        parts.push(jp(key: "logger", value: js(value: logger)))
     parts.push(RB())
     make_notification(method: "notifications/message", params: parts.join(""))
 
@@ -308,7 +392,7 @@ fn make_log_notification_raw(level: String, data_json: String, logger: String) -
     parts.push(jp(key: "data", value: data_json))
     if logger != "":
         parts.push(",")
-        parts.push(jp(key: "logger", value: js(value: escape_json(logger))))
+        parts.push(jp(key: "logger", value: js(value: logger)))
     parts.push(RB())
     make_notification(method: "notifications/message", params: parts.join(""))
 
@@ -326,7 +410,7 @@ fn make_prompts_list_changed() -> String:
 # --- Resource subscription notifications ---
 
 fn make_resource_updated_notification(uri: String) -> String:
-    val params = jo1(pair: jp(key: "uri", value: js(value: escape_json(uri))))
+    val params = jo1(pair: jp(key: "uri", value: js(value: uri)))
     make_notification(method: "notifications/resources/updated", params: params)
 
 # --- Content type helpers ---
@@ -358,9 +442,9 @@ fn make_resource_link_content(uri: String, name: String) -> String:
     parts.push(LB())
     parts.push(jp(key: "type", value: js(value: "resource_link")))
     parts.push(",")
-    parts.push(jp(key: "uri", value: js(value: escape_json(uri))))
+    parts.push(jp(key: "uri", value: js(value: uri)))
     parts.push(",")
-    parts.push(jp(key: "name", value: js(value: escape_json(name))))
+    parts.push(jp(key: "name", value: js(value: name)))
     parts.push(RB())
     parts.join("")
 
@@ -369,15 +453,15 @@ fn make_resource_link_content_full(uri: String, name: String, title: String, des
     parts.push(LB())
     parts.push(jp(key: "type", value: js(value: "resource_link")))
     parts.push(",")
-    parts.push(jp(key: "uri", value: js(value: escape_json(uri))))
+    parts.push(jp(key: "uri", value: js(value: uri)))
     parts.push(",")
-    parts.push(jp(key: "name", value: js(value: escape_json(name))))
+    parts.push(jp(key: "name", value: js(value: name)))
     if title != "":
         parts.push(",")
-        parts.push(jp(key: "title", value: js(value: escape_json(title))))
+        parts.push(jp(key: "title", value: js(value: title)))
     if description != "":
         parts.push(",")
-        parts.push(jp(key: "description", value: js(value: escape_json(description))))
+        parts.push(jp(key: "description", value: js(value: description)))
     if mime_type != "":
         parts.push(",")
         parts.push(jp(key: "mimeType", value: js(value: mime_type)))
@@ -390,9 +474,9 @@ fn make_resource_link_content_full(uri: String, name: String, title: String, des
 fn make_embedded_resource_content(uri: String, text_content: String, mime_type: String) -> String:
     var parts: [text] = []
     parts.push(LB())
-    parts.push(jp(key: "uri", value: js(value: escape_json(uri))))
+    parts.push(jp(key: "uri", value: js(value: uri)))
     parts.push(",")
-    parts.push(jp(key: "text", value: js(value: escape_json(text_content))))
+    parts.push(jp(key: "text", value: js(value: text_content)))
     if mime_type != "":
         parts.push(",")
         parts.push(jp(key: "mimeType", value: js(value: mime_type)))
@@ -423,7 +507,7 @@ fn make_content_annotations(audience: [String], priority: String, last_modified:
     parts.join("")
 
 fn make_tool_result_with_structured(id: String, content: String, structured_content: String) -> String:
-    val text_obj = jo2(p1: jp(key: "type", value: js(value: "text")), p2: jp(key: "text", value: js(value: escape_json(content))))
+    val text_obj = jo2(p1: jp(key: "type", value: js(value: "text")), p2: jp(key: "text", value: js(value: content)))
     var parts: [text] = []
     parts.push(LB())
     parts.push(jp(key: "content", value: "[" + text_obj + "]"))
@@ -494,7 +578,7 @@ fn make_sampling_request(id: String, messages: String, model_prefs: String, syst
         parts.push(jp(key: "modelPreferences", value: model_prefs))
     if system_prompt != "":
         parts.push(",")
-        parts.push(jp(key: "systemPrompt", value: js(value: escape_json(system_prompt))))
+        parts.push(jp(key: "systemPrompt", value: js(value: system_prompt)))
     parts.push(",")
     parts.push(jp(key: "maxTokens", value: max_tokens.to_string()))
     parts.push(RB())
@@ -509,7 +593,7 @@ fn make_sampling_request_full(id: String, messages: String, model_prefs: String,
         parts.push(jp(key: "modelPreferences", value: model_prefs))
     if system_prompt != "":
         parts.push(",")
-        parts.push(jp(key: "systemPrompt", value: js(value: escape_json(system_prompt))))
+        parts.push(jp(key: "systemPrompt", value: js(value: system_prompt)))
     parts.push(",")
     parts.push(jp(key: "maxTokens", value: max_tokens.to_string()))
     if temperature != "":
@@ -530,7 +614,7 @@ fn make_sampling_request_full(id: String, messages: String, model_prefs: String,
 fn make_elicitation_request(id: String, message: String, schema: String) -> String:
     var parts: [text] = []
     parts.push(LB())
-    parts.push(jp(key: "message", value: js(value: escape_json(message))))
+    parts.push(jp(key: "message", value: js(value: message)))
     parts.push(",")
     parts.push(jp(key: "requestedSchema", value: schema))
     parts.push(RB())
@@ -608,7 +692,7 @@ fn detect_mime_type(path: String) -> String:
 fn send_notification_message(notification: String):
     var parts: [text] = []
     parts.push("Content-Length: ")
-    parts.push(notification.len().to_string())
+    parts.push(notification.byte_len().to_string())
     parts.push("\r{NL}\r{NL}")
     print_raw(parts.join(""))
     print_raw(notification)
@@ -633,7 +717,7 @@ fn send_resource_updated(uri: String):
 # --- Single-property tool schema builder ---
 
 fn make_tool_schema(name: String, desc: String, prop_name: String, prop_desc: String, required: Bool, read_only: Bool, destructive: Bool, idempotent: Bool) -> String:
-    val prop = jo2(p1: jp(key: "type", value: js(value: "string")), p2: jp(key: "description", value: js(value: desc)))
+    val prop = jo2(p1: jp(key: "type", value: js(value: "string")), p2: jp(key: "description", value: js(value: prop_desc)))
     val props = jo1(pair: jp(key: prop_name, value: prop))
     var req_arr = "[]"
     if required:
@@ -665,7 +749,7 @@ fn make_tool_schema(name: String, desc: String, prop_name: String, prop_desc: St
     parts.push(LB())
     parts.push(jp(key: "name", value: js(value: name)))
     parts.push(",")
-    parts.push(jp(key: "description", value: js(value: escape_json(desc))))
+    parts.push(jp(key: "description", value: js(value: desc)))
     parts.push(",")
     parts.push(jp(key: "inputSchema", value: schema))
     parts.push(",")
@@ -701,7 +785,7 @@ fn make_no_param_tool(name: String, desc: String, read_only: Bool, destructive: 
     parts.push(LB())
     parts.push(jp(key: "name", value: js(value: name)))
     parts.push(",")
-    parts.push(jp(key: "description", value: js(value: escape_json(desc))))
+    parts.push(jp(key: "description", value: js(value: desc)))
     parts.push(",")
     parts.push(jp(key: "inputSchema", value: schema))
     parts.push(",")
@@ -710,13 +794,13 @@ fn make_no_param_tool(name: String, desc: String, read_only: Bool, destructive: 
     parts.join("")
 
 fn make_prop(name: String, desc: String) -> String:
-    jp(key: name, value: jo2(p1: jp(key: "type", value: js(value: "string")), p2: jp(key: "description", value: js(value: escape_json(desc)))))
+    jp(key: name, value: jo2(p1: jp(key: "type", value: js(value: "string")), p2: jp(key: "description", value: js(value: desc))))
 
 fn make_prop_bool(name: String, desc: String) -> String:
-    jp(key: name, value: jo2(p1: jp(key: "type", value: js(value: "boolean")), p2: jp(key: "description", value: js(value: escape_json(desc)))))
+    jp(key: name, value: jo2(p1: jp(key: "type", value: js(value: "boolean")), p2: jp(key: "description", value: js(value: desc))))
 
 fn make_prop_int(name: String, desc: String) -> String:
-    jp(key: name, value: jo2(p1: jp(key: "type", value: js(value: "integer")), p2: jp(key: "description", value: js(value: escape_json(desc)))))
+    jp(key: name, value: jo2(p1: jp(key: "type", value: js(value: "integer")), p2: jp(key: "description", value: js(value: desc))))
 
 # --- Exports (unchanged API surface) ---
 

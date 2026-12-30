@@ -1,0 +1,133 @@
+#!/bin/sh
+# check-wsl-distro-rootfs-rw.shs — detects a WSL distro whose root filesystem
+# is mounted read-only (TODO 986: the `ubuntu-p2` root came up ro /
+# emergency_ro and needs operator filesystem recovery on the Windows host).
+#
+# Run on the Windows host that owns the distro (Git Bash):
+#   sh scripts/check/check-wsl-distro-rootfs-rw.shs [--distro ubuntu-p2]
+#   sh scripts/check/check-wsl-distro-rootfs-rw.shs --selftest
+#
+# Checks, as root inside the distro:
+#   1 the LAST `/` entry of /proc/mounts (the effective root) has `rw` and no
+#     `ro` / `emergency_ro` option;
+#   2 a write probe under /var/tmp succeeds and is removed again.
+# This script only reads and probes; it never remounts or repairs anything.
+#
+# $WSL_EXE overrides wsl.exe (the selftest uses a fake).
+#
+# Verdict (last line of stdout):
+#   PASS — 2 check(s) passed, <distro> root is rw and writable        exit 0
+#   FAIL — <distro> root <reason>                                     exit 1
+#   ERROR — nothing was checked (<reason>)                            exit 2
+# Missing wsl.exe or an unregistered distro is ERROR, never PASS.
+set -u
+
+die_error() { echo "ERROR — nothing was checked ($1)"; exit 2; }
+
+# root_mount_state <mounts-file> -> rw | ro:<options> | none
+root_mount_state() {
+    awk '$2 == "/" { opts = $4; seen = 1 }
+         END {
+           if (!seen) { print "none"; exit }
+           n = split(opts, o, ",")
+           rw = 0; ro = 0
+           for (i = 1; i <= n; i++) {
+             if (o[i] == "rw") rw = 1
+             if (o[i] == "ro" || o[i] == "emergency_ro") ro = 1
+           }
+           if (rw && !ro) print "rw"; else print "ro:" opts
+         }' "$1"
+}
+
+check_distro() {
+    _d=$1; _work=$2
+    command -v "$WSL_EXE" >/dev/null 2>&1 || die_error "$WSL_EXE not found"
+    WSL_UTF8=1 MSYS_NO_PATHCONV=1 "$WSL_EXE" -l -q > "$_work/list" 2>&1
+    _rc=$?
+    _list=$(tr -d '\000\r' < "$_work/list")
+    [ "$_rc" -eq 0 ] || die_error "wsl -l -q failed: $(printf '%s' "$_list" | head -1)"
+    printf '%s\n' "$_list" | awk -v d="$_d" '{ sub(/^[* ]+/, ""); sub(/[[:space:]]+$/, "") } tolower($0) == tolower(d) { f = 1 } END { exit !f }' ||
+        die_error "WSL distro '$_d' is not registered on this host"
+    WSL_UTF8=1 MSYS_NO_PATHCONV=1 "$WSL_EXE" -d "$_d" -u root --exec cat /proc/mounts > "$_work/mounts" 2>"$_work/err" ||
+        die_error "cannot read /proc/mounts in '$_d': $(tr -d '\000\r' < "$_work/err" | head -1)"
+    _state=$(root_mount_state "$_work/mounts")
+    case "$_state" in
+        none) die_error "no / entry in /proc/mounts of '$_d'" ;;
+        rw) echo "  ok   root-mount-rw" ;;
+        *) echo "FAIL — $_d root is mounted read-only (${_state#ro:}); operator filesystem recovery needed"; exit 1 ;;
+    esac
+    if WSL_UTF8=1 MSYS_NO_PATHCONV=1 "$WSL_EXE" -d "$_d" -u root --exec sh -c \
+        'p=/var/tmp/.simple-rootfs-rw-probe.$$; echo probe > "$p" && rm -f "$p"' >"$_work/probe" 2>&1; then
+        echo "  ok   root-write-probe"
+    else
+        echo "FAIL — $_d root mount says rw but the write probe failed: $(tr -d '\000\r' < "$_work/probe" | head -1)"
+        exit 1
+    fi
+    echo "PASS — 2 check(s) passed, $_d root is rw and writable"
+    exit 0
+}
+
+selftest() {
+    _st=$(mktemp -d 2>/dev/null || echo "${TMPDIR:-/tmp}/wslrw.$$")
+    mkdir -p "$_st"
+    trap 'rm -rf "$_st"' EXIT
+    _fail=0
+    want() { # <name> <got> <want>
+        if [ "$2" = "$3" ]; then echo "  selftest ok   $1"; else echo "  selftest FAIL $1 (got '$2', want '$3')"; _fail=1; fi
+    }
+    printf 'none / tmpfs rw 0 0\n/dev/sdc / ext4 rw,relatime,discard 0 0\n' > "$_st/m_rw"
+    want parse_rw "$(root_mount_state "$_st/m_rw")" rw
+    printf '/dev/sdc / ext4 ro,relatime 0 0\n' > "$_st/m_ro"
+    want parse_ro "$(root_mount_state "$_st/m_ro")" "ro:ro,relatime"
+    printf '/dev/sdc / ext4 rw,relatime,emergency_ro 0 0\n' > "$_st/m_eme"
+    want parse_emergency_ro "$(root_mount_state "$_st/m_eme")" "ro:rw,relatime,emergency_ro"
+    printf '/dev/sdc / ext4 rw 0 0\n/dev/sdd / ext4 ro 0 0\n' > "$_st/m_last"
+    want parse_last_wins "$(root_mount_state "$_st/m_last")" "ro:ro"
+    printf 'proc /proc proc rw 0 0\n' > "$_st/m_none"
+    want parse_no_root "$(root_mount_state "$_st/m_none")" none
+    # fake wsl.exe: distro list + mounts from $FAKE_MOUNTS, write probe by $FAKE_PROBE,
+    # list exit status by $FAKE_LIST_RC
+    cat > "$_st/wsl" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-l" ]; then printf 'Ubuntu-24.04\nubuntu-p2\n'; exit "${FAKE_LIST_RC:-0}"; fi
+case "$*" in
+    *"cat /proc/mounts"*) cat "$FAKE_MOUNTS" ;;
+    *"sh -c"*) exit "$FAKE_PROBE" ;;
+    *) exit 9 ;;
+esac
+EOF
+    chmod +x "$_st/wsl"
+    run_fake() { # <name> <mounts> <probe-rc> <distro> <want-exit> <want-text>
+        _o=$(WSL_EXE="$_st/wsl" FAKE_MOUNTS="$2" FAKE_PROBE="$3" sh "$0" --distro "$4" 2>&1); _r=$?
+        if [ "$_r" -eq "$5" ] && printf '%s' "$_o" | grep -qF -- "$6"; then echo "  selftest ok   $1"
+        else echo "  selftest FAIL $1 (exit $_r, want $5 + '$6')"; printf '%s\n' "$_o" | tail -2; _fail=1; fi
+    }
+    run_fake e2e_rw "$_st/m_rw" 0 ubuntu-p2 0 "PASS — "
+    run_fake e2e_ro "$_st/m_ro" 0 ubuntu-p2 1 "read-only"
+    run_fake e2e_probe_fails "$_st/m_rw" 1 ubuntu-p2 1 "write probe failed"
+    run_fake e2e_absent "$_st/m_rw" 0 no-such-distro 2 "not registered"
+    # the list still names the distro, so only the exit status can stop the run
+    FAKE_LIST_RC=1; export FAKE_LIST_RC
+    run_fake e2e_list_fails "$_st/m_rw" 0 ubuntu-p2 2 "wsl -l -q failed"
+    unset FAKE_LIST_RC
+    _o=$(WSL_EXE="$_st/no-wsl" sh "$0" 2>&1); _r=$?
+    want e2e_no_wsl "$_r" 2
+    if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; exit 1; fi
+    echo "PASS — 11 selftest fixture(s) checked"
+    exit 0
+}
+
+WSL_EXE=${WSL_EXE:-wsl.exe}
+distro=ubuntu-p2
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --distro) distro=${2:-}; shift 2 ;;
+        --selftest) selftest ;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+        *) die_error "unknown argument $1" ;;
+    esac
+done
+[ -n "$distro" ] || die_error "empty --distro"
+work=$(mktemp -d 2>/dev/null) || die_error "cannot create a temp dir"
+trap 'rm -rf "$work"' EXIT
+check_distro "$distro" "$work"

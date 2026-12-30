@@ -1,0 +1,100 @@
+# Values read out of a freed struct, and values stored into a global, stay alive
+# under SIMPLE_NATIVE_TEXT_RC=3. Built and checked by
+# test/01_unit/compiler/mir/native_rc_level3_struct_field_spec.spl.
+enum Kind:
+    Word(w: text)
+    Nothing
+
+struct Opt:
+    note: text?
+    n: i64
+
+struct Res:
+    r: Result<text, text>
+    n: i64
+
+struct Ek:
+    kind: Kind
+    n: i64
+
+var G: text? = nil
+
+fn word(k: i64) -> text:
+    "word-{k}-{k * 7}"
+
+fn make_opt(k: i64) -> Opt:
+    Opt(note: word(k), n: k)
+
+fn make_res(k: i64) -> Res:
+    Res(r: Ok(word(k)), n: k)
+
+fn make_kind(k: i64) -> Ek:
+    Ek(kind: Kind.Word(word(k)), n: k)
+
+fn note_of(k: i64) -> text?:
+    val m = make_opt(k)
+    m.note
+
+fn note_early(k: i64) -> text?:
+    val m = make_opt(k)
+    if m.n >= 0:
+        return m.note
+    nil
+
+fn result_of(k: i64) -> Result<text, text>:
+    val m = make_res(k)
+    m.r
+
+fn kind_of(k: i64) -> Kind:
+    val m = make_kind(k)
+    m.kind
+
+fn stash(v: text?):
+    G = v
+
+fn fill(k: i64):
+    var xs: [text?] = []
+    xs.push(word(k))
+    stash(xs[0])
+
+# Reuses freed blocks, so a value that died early reads as other text.
+fn churn(k: i64) -> i64:
+    val other = "junk-{k}-{k * 3}"
+    other.len()
+
+fn main():
+    var bad_note = 0
+    var bad_early = 0
+    var bad_result = 0
+    var bad_kind = 0
+    var bad_global = 0
+    var total = 0
+    for k in 0..3000:
+        val want = word(k)
+        val a = note_of(k)
+        total = total + churn(k)
+        if (a ?? "") != want:
+            bad_note = bad_note + 1
+        val b = note_early(k)
+        total = total + churn(k)
+        if (b ?? "") != want:
+            bad_early = bad_early + 1
+        val c = result_of(k)
+        total = total + churn(k)
+        match c:
+            case Ok(t):
+                if t != want:
+                    bad_result = bad_result + 1
+            case Err(_): bad_result = bad_result + 1
+        val d = kind_of(k)
+        total = total + churn(k)
+        match d:
+            case Kind.Word(t):
+                if t != want:
+                    bad_kind = bad_kind + 1
+            case Kind.Nothing: bad_kind = bad_kind + 1
+        fill(k)
+        total = total + churn(k)
+        if (G ?? "") != want:
+            bad_global = bad_global + 1
+    print "note={bad_note} early={bad_early} result={bad_result} kind={bad_kind} global={bad_global} total={total}"

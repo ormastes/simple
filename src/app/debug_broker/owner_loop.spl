@@ -10,6 +10,7 @@ use std.daemon_sdk.protocol.{read_daemon_requests, write_daemon_response, read_d
 use std.daemon_sdk.types.{DaemonResponse}
 use std.io_runtime.{file_exists, file_delete, read_file_text, dir_list_or_empty, mkdir_p, getpid, thread_sleep, time_now_unix_micros, time_now_monotonic_ms}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_is_tmp_name_v1}
 use app.debug_broker.state.{SessionRecordV1, record_encode, record_decode}
 use app.debug_broker.owner.{BrokerOwnerV1, OwnerStepBV1, owner_start, owner_handle_raw_b, owner_with_sid_prefix, owner_drain_b}
@@ -92,12 +93,12 @@ fn record_from_file(raw: text) -> Option<SessionRecordV1>:
         if not line.contains("="):
             continue
         val parts = line.split("=")
-        var value = parts[1]
-        var i = 2
+        var rest: [text] = []
+        var i = 1
         while i < parts.len():
-            value = "{value}={parts[i]}"
+            rest.push(parts[i])
             i = i + 1
-        f[parts[0]] = value
+        f[parts[0]] = rest.join("=")
     match record_decode(f):
         case Ok(r): Some(r)
         case Err(_): None
@@ -348,8 +349,9 @@ pub fn broker_owner_serve_lane(root: text, daemon: text, kind: text, lane: text,
         file_delete(stop)
     # The stop request is authenticated: only a `stop` carrying this owner's token (published
     # in the private broker dir) ends the loop; a stray or earlier owner's stop is discarded.
-    val stop_token = "{getpid()}-{time_now_unix_micros()}"
-    if not file_atomic_write(broker_stop_token_path(root, daemon), stop_token):
+    # Without a secure random source there is no token, and no owner.
+    val stop_token = random_hex(32) ?? ""
+    if stop_token == "" or not file_atomic_write(broker_stop_token_path(root, daemon), stop_token):
         broker_owner_release(receipt)
         return (false, backend)
     # R27: listen first, then advertise only the lane actually served (file IPC otherwise).
@@ -366,10 +368,20 @@ pub fn broker_owner_serve_lane(root: text, daemon: text, kind: text, lane: text,
         case IpcLaneV1.File: pass
     ipc_lane_advertise(broker_dir(root, daemon), probe)
     if not file_atomic_write("{broker_dir(root, daemon)}/kind", kind):
+        ipc_lane_advertise(broker_dir(root, daemon), ipc_lane_file("owner start failed"))
+        match listener:
+            case Some(l): broker_sock_close(l)
+            case None: pass
+        file_delete(broker_stop_token_path(root, daemon))
         broker_owner_release(receipt)
         return (false, backend)
     var owner = owner_with_sid_prefix(owner_load_state(cfg, daemon, time_now_monotonic_ms()), owner_sid_prefix_for(kind))
     if not owner_publish_state(cfg, owner):
+        ipc_lane_advertise(broker_dir(root, daemon), ipc_lane_file("owner start failed"))
+        match listener:
+            case Some(l): broker_sock_close(l)
+            case None: pass
+        file_delete(broker_stop_token_path(root, daemon))
         broker_owner_release(receipt)
         return (false, backend)
     registry_publish(root, DaemonRecordV1(name: daemon, endpoint_dir: broker_dir(root, daemon), pid: getpid(),

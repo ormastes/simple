@@ -1,0 +1,113 @@
+# Host WM pointer scene reuse (deterministic, no wall clock).
+#
+# Bug: doc/08_tracking/bug/ui_session_dispatch_cost_per_pointer_event_2026-12-21.md
+# The host pointer loop keeps the window scene between events. Every case warms
+# the cache with one event, changes one input of the scene and checks that the
+# next event sees the change. Each case fails when its key is dropped.
+
+use std.spec
+use app.ui.web.wm_bridge.{WmBridge, _host_wm_scene_from_session, _host_wm_build_scene}
+use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset, host_taskbar_runtime_enable}
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.widget.{UITree}
+use common.ui.window_scene.{SharedWmScene, shared_wm_scene_layout_key}
+use common.ui.window_surface_registry.{UI_SURFACE_KIND_HEADLESS}
+use common.ui.wm_chrome_theme.{wm_chrome_theme, register_wm_chrome_theme, reset_wm_chrome_theme}
+use nogc_sync_mut.ui.session.{UISession, new_session}
+
+fn _tree(id: text, x: text, y: text) -> UITree:
+    val root = column("{id}_root", [label("{id}_label", id)])
+    root.set_prop("x", x)
+    root.set_prop("y", y)
+    root.set_prop("width", "300")
+    root.set_prop("height", "200")
+    build_tree_with_title(root, id, "glass_dark")
+
+# hw_one at 10,40 and hw_two at 80,120, both 300x200, hw_two on top.
+fn _session() -> UISession:
+    var session = new_session(build_tree_with_title(column("hw_main", []), "main", "glass_dark"))
+    val _one = session.open_surface("hw_one", _tree("hw_one", "10", "40"))
+    val _two = session.open_surface("hw_two", _tree("hw_two", "80", "120"))
+    session.bind_window_surface_with_kind("win1", "hw_one", 42u64, "demo.one", "One", UI_SURFACE_KIND_HEADLESS)
+    session.bind_window_surface_with_kind("win2", "hw_two", 43u64, "demo.two", "Two", UI_SURFACE_KIND_HEADLESS)
+    session
+
+fn _bridge() -> WmBridge:
+    host_taskbar_runtime_reset()
+    host_taskbar_runtime_enable("embedded", false)
+    WmBridge.new(_session())
+
+fn _hover(bridge: WmBridge) -> text:
+    """Marker of a hover at (200, 200), a point both windows cover."""
+    match bridge.handle_host_wm_pointer_event(200, 200, "", "move", 800, 600, 0, 0):
+        Ok(marker): marker
+        Err(_): "denied"
+
+fn _same(session: UISession) -> bool:
+    val kept = _host_wm_scene_from_session(session, 800, 600)
+    val built = _host_wm_build_scene(session, 800, 600)
+    shared_wm_scene_layout_key(kept) == shared_wm_scene_layout_key(built) and kept.background == built.background
+
+describe "host WM scene reuse":
+    it "keeps the scene inputs unchanged across a repeated click on the front window":
+        var bridge = _bridge()
+        for kind in ["down", "up"]:
+            val _r = bridge.handle_host_wm_pointer_event(200, 200, "left", kind, 800, 600, 0, 0)
+        val bindings = bridge.session.window_surfaces.revision
+        val roots = bridge.session.surfaces.roots_revision
+        for kind in ["down", "up"]:
+            val _r = bridge.handle_host_wm_pointer_event(200, 200, "left", kind, 800, 600, 0, 0)
+        expect(bridge.session.window_surfaces.revision).to_equal(bindings)
+        expect(bridge.session.surfaces.roots_revision).to_equal(roots)
+        expect(_same(bridge.session)).to_equal(true)
+
+    it "follows a window that moved":
+        var bridge = _bridge()
+        expect(_hover(bridge)).to_contain("content_surface=hw_two")
+        val _x = bridge.session.set_surface_widget_prop("hw_two", "hw_two_root", "x", "500")
+        expect(_hover(bridge)).to_contain("content_surface=hw_one")
+
+    it "follows a raise, a rebind and an unbind":
+        var bridge = _bridge()
+        expect(_hover(bridge)).to_contain("content_surface=hw_two")
+        bridge.session.window_surfaces.raise_surface("hw_one")
+        expect(_hover(bridge)).to_contain("content_surface=hw_one")
+        bridge.session.bind_window_surface_with_kind("win9", "hw_one", 42u64, "demo.one", "One", UI_SURFACE_KIND_HEADLESS)
+        val scene = _host_wm_scene_from_session(bridge.session, 800, 600)
+        var ids = ""
+        for window in scene.windows:
+            ids = ids + window.window_id + ";"
+        expect(ids).to_equal("win2;win9;")
+        bridge.session.window_surfaces.clear_surface("hw_one")
+        expect(_hover(bridge)).to_contain("content_surface=hw_two")
+        bridge.session.window_surfaces.clear_window("win2")
+        expect(_hover(bridge)).to_contain("content=none")
+
+    it "follows a surface that closed or got another root":
+        var bridge = _bridge()
+        # Built first, so that swapping it in writes nothing to the widget store.
+        val other = _tree("hw_other", "500", "120")
+        expect(_hover(bridge)).to_contain("content_surface=hw_two")
+        bridge.session.surfaces.update_tree("hw_two", other)
+        expect(_hover(bridge)).to_contain("content_surface=hw_one")
+        val handle = bridge.session.surfaces.handle_for("hw_one")
+        expect(handle.is_some()).to_equal(true)
+        if val Some(one) = handle:
+            expect(bridge.session.surfaces.close(one)).to_equal(true)
+        expect(_hover(bridge)).to_contain("content=none")
+
+    it "does not mix two sessions, two sizes or two themes":
+        var bridge = _bridge()
+        var other = _session()
+        other.window_surfaces.clear_window("win2")
+        expect(_same(bridge.session)).to_equal(true)
+        expect(_same(other)).to_equal(true)
+        expect(_same(bridge.session)).to_equal(true)
+        expect(_host_wm_scene_from_session(bridge.session, 640, 480).width).to_equal(640)
+        expect(_same(bridge.session)).to_equal(true)
+        var colors = wm_chrome_theme()
+        colors.compositor_bg = 0xff102030u32
+        register_wm_chrome_theme(colors)
+        expect(_same(bridge.session)).to_equal(true)
+        reset_wm_chrome_theme()
+        expect(_same(bridge.session)).to_equal(true)

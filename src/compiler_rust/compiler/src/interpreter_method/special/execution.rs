@@ -265,9 +265,11 @@ pub fn exec_function_with_self_return(
     );
 
     // Bind arguments (skip self parameter)
+    crate::interpreter::interpreter_call::reject_accessor_args(&func.name, &func.params, args, outer_env, classes, enums)?;
     let self_mode = simple_parser::ast::SelfMode::SkipSelf;
     let bound = bind_args(
-        &func.params,
+        func,
+        None,
         args,
         outer_env,
         functions,
@@ -306,7 +308,7 @@ pub fn exec_function_with_self_return(
     }
 
     write_back_borrow_arguments(
-        func, args, outer_env, &local_env, functions, classes, enums, impl_methods, self_mode,
+        func, args, None, outer_env, &local_env, functions, classes, enums, impl_methods, self_mode,
     )?;
 
     // Extract the potentially modified self (remove avoids an extra Arc clone)
@@ -453,7 +455,8 @@ pub fn exec_function_with_self_return_values(
     );
     let self_mode = simple_parser::ast::SelfMode::SkipSelf;
     let bound = crate::interpreter::interpreter_call::bind_args_with_values_named(
-        &func.params,
+        func,
+        None,
         arg_vals,
         arg_exprs,
         outer_env,
@@ -535,6 +538,7 @@ pub fn exec_function_with_self_return_values(
     write_back_borrow_arguments(
         func,
         arg_exprs,
+        None,
         outer_env,
         &local_env,
         functions,
@@ -588,8 +592,11 @@ pub fn exec_resolved_method_with_self_owned_values(
     )
 }
 
-/// Evaluate a call's arguments in `env` (receiver still in place).
+/// Evaluate a call's arguments in `env` (receiver still in place), propagating
+/// `bool` / `Array` parameter target types from `resolved` so `obj.take(b.?)`
+/// and `obj.take(if c: b.? else: false)` agree with free functions and HIR.
 pub fn evaluate_call_args(
+    resolved: &ResolvedMethod,
     args: &[Argument],
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -597,9 +604,39 @@ pub fn evaluate_call_args(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Vec<Value>, CompileError> {
-    let _expected_target_guard = crate::interpreter::push_expected_target_type(None);
+    let params: Vec<&simple_parser::ast::Parameter> = resolved
+        .def()
+        .params
+        .iter()
+        .filter(|p| p.name != "self")
+        .collect();
+    let named_params: std::collections::HashSet<&str> = args.iter().filter_map(|a| a.name.as_deref()).collect();
+    let mut positional_idx = 0usize;
     let mut vals = Vec::with_capacity(args.len());
     for arg in args {
+        let matched_param = if let Some(name) = &arg.name {
+            params.iter().copied().find(|p| &p.name == name)
+        } else {
+            while positional_idx < params.len() && named_params.contains(params[positional_idx].name.as_str()) {
+                positional_idx += 1;
+            }
+            let p = params.get(positional_idx).copied();
+            positional_idx += 1;
+            p
+        };
+        let target_ty = matched_param.and_then(|p| p.ty.as_ref()).and_then(|ty| {
+            let resolved_ty = crate::interpreter::resolve_declared_type_alias(ty);
+            if matches!(resolved_ty, simple_parser::ast::Type::Simple(ref n) if n == "bool") {
+                Some(resolved_ty)
+            } else if matches!(arg.value, simple_parser::ast::Expr::Array(_) | simple_parser::ast::Expr::ArrayRepeat { .. })
+                && matches!(resolved_ty, simple_parser::ast::Type::Array { .. })
+            {
+                Some(resolved_ty)
+            } else {
+                None
+            }
+        });
+        let _expected_target_guard = crate::interpreter::push_expected_target_type(target_ty);
         vals.push(crate::interpreter::evaluate_expr(
             &arg.value,
             env,

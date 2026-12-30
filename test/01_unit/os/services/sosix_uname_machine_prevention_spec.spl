@@ -1,0 +1,51 @@
+# @cover src/os/services/sosix/uname_v1.spl 60%
+# Prevention spec for doc/08_tracking/bug/db/terminal_uname_text_is_fixed_2026-12-24.sdn
+"""Prevents hardcoded architecture literals from re-entering uname outputs across
+SimpleOS kernel uname, terminal, shell, settings, and compositor app_content."""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use os.apps.settings.settings_app.{SettingsApp}
+use os.apps.shell.shell_tools.{tool_uname}
+use os.apps.terminal.local_commands.{LocalCommands}
+use os.apps.terminal.terminal.{Terminal}
+use os.services.sosix.interface_v1.{SOSIX_UTSNAME_MACHINE}
+
+describe "SimpleOS uname machine identity prevention":
+    it "keeps Terminal, shell tool_uname (-m and -a), and SettingsApp consistent with SOSIX_UTSNAME_MACHINE":
+        var commands = LocalCommands.new()
+        expect(commands.run("uname -m")).to_equal(SOSIX_UTSNAME_MACHINE)
+        expect(commands.run("uname -a")).to_contain(" {SOSIX_UTSNAME_MACHINE} ")
+
+        var term_m = Terminal.new(80, 24)
+        expect(tool_uname(["-m"], term_m)).to_equal(0)
+        expect(term_m.take_mirrored_output()).to_contain(SOSIX_UTSNAME_MACHINE)
+
+        var term_a = Terminal.new(80, 24)
+        expect(tool_uname(["-a"], term_a)).to_equal(0)
+        expect(term_a.take_mirrored_output()).to_contain(SOSIX_UTSNAME_MACHINE)
+
+        expect(SettingsApp.new().arch_label).to_equal(SOSIX_UTSNAME_MACHINE)
+
+    it "defines SOSIX_UTSNAME_MACHINE per target arch and uses it in every uname consumer":
+        val iface = file_read("src/os/services/sosix/interface_v1.spl")
+        expect(iface.contains("@cfg(x86_64)")).to_equal(true)
+        expect(iface.contains("@cfg(arm64)")).to_equal(true)
+        expect(iface.contains("@cfg(riscv64)")).to_equal(true)
+        expect(iface.contains("export SOSIX_UTSNAME_MACHINE")).to_equal(true)
+
+        val consumers: [text] = [
+            "src/os/services/sosix/uname_v1.spl",
+            "src/os/apps/terminal/local_commands.spl",
+            "src/os/apps/settings/settings_app.spl",
+            "src/os/apps/shell/_ShellApp/commands_script.spl",
+            "src/os/apps/shell/_ShellTools/system_tools.spl",
+            "src/os/compositor/app_content.spl"
+        ]
+        for path in consumers:
+            val content = file_read(path)
+            expect(content.contains("SOSIX_UTSNAME_MACHINE")).to_equal(true)
+            expect(content.contains("SimpleOS 1.0 aarch64")).to_equal(false)
+            expect(content.contains("SimpleOS 1.0.0 aarch64")).to_equal(false)
+            expect(content.contains("SimpleOS simpleos 0.1.0 x86_64")).to_equal(false)
+            expect(content.contains("SimpleOS simpleos 0.1.0 aarch64")).to_equal(false)

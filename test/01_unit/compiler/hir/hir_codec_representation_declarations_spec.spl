@@ -1,0 +1,252 @@
+"""Unit spec for bounded canonical HIR codec transport of RepresentationDeclarationV1."""
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.assurance.representation_manifest_v1.{
+    RepresentationManifestV1, RepresentationDeclarationV1}
+use compiler.semantics.symbol_id.stable_id.{SymbolComponents}
+use compiler.frontend.core.flat_pool_codec.{FlatPoolReader}
+use compiler.hir.hir_codec.{
+    HIR_CODEC_VERSION, HIR_CANONICAL_CODEC_VERSION,
+    hir_codec_header, hir_canonical_codec_header,
+    hir_module_encode, hir_module_encode_reason,
+    hir_module_decode, hir_module_decode_stable}
+use compiler.hir.hir_codec_support.{
+    HirCodecWriter,
+    hc_enc_opaque_representation_declaration_v1,
+    hc_dec_opaque_representation_declaration_v1}
+use compiler.hir.hir_types.{HirModule, SymbolTable}
+use compiler.driver.driver_hir_cache.{hir_cache_snapshot_root_rebind_v1}
+
+fn rep_test_span(start: i64, end: i64, line: i64, col: i64, file: text) -> Span:
+    Span(start: start, end: end, line: line, col: col, file: file, length: end - start)
+
+fn make_decl_with_manifest(file: text, requires_manifest: bool) -> RepresentationDeclarationV1:
+    RepresentationDeclarationV1(
+        components: SymbolComponents(
+            package: "fixture_pkg",
+            module_path: "fixture_pkg.device_word",
+            item_kind: "fn",
+            owner_id: "",
+            name: "encode_word",
+            signature: "fn encode_word(bits: u32) -> u32"),
+        declaration_id: "0123456789abcdef0123456789abcdef",
+        local_symbol_id: 42,
+        declaration_span: rep_test_span(10, 90, 2, 1, file),
+        attribute_span: rep_test_span(0, 9, 1, 1, file),
+        owned_intervals: [
+            rep_test_span(20, 45, 3, 5, file),
+            rep_test_span(60, 88, 5, 5, file)
+        ],
+        source_digest: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        manifest: Some(RepresentationManifestV1(
+            schema_version: 1,
+            kind: "layout",
+            reason: "Encode fixed\nlayout word\\raw",
+            reviewers: ["layout-owner", "platform-owner"],
+            capabilities: ["ffi", "raw_ptr"])),
+        metadata_errors: ["warn-a", "warn-b"],
+        region_capabilities: ["ffi"],
+        requires_manifest: requires_manifest)
+
+fn make_decl_without_manifest(file: text) -> RepresentationDeclarationV1:
+    RepresentationDeclarationV1(
+        components: SymbolComponents(
+            package: "fixture_pkg",
+            module_path: "fixture_pkg.device_word",
+            item_kind: "struct",
+            owner_id: "fedcba9876543210fedcba9876543210",
+            name: "DeviceWord",
+            signature: "struct DeviceWord"),
+        declaration_id: "abcdef0123456789abcdef0123456789",
+        local_symbol_id: 7,
+        declaration_span: rep_test_span(100, 140, 8, 1, file),
+        attribute_span: rep_test_span(100, 100, 8, 1, file),
+        owned_intervals: [rep_test_span(110, 138, 9, 5, file)],
+        source_digest: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        manifest: None,
+        metadata_errors: [],
+        region_capabilities: ["mmio", "inline_asm"],
+        requires_manifest: false)
+
+fn make_empty_module(path: text, decls: [RepresentationDeclarationV1]) -> HirModule:
+    HirModule(
+        name: "fixture_pkg.device_word",
+        path: path,
+        imports: [],
+        exports: [],
+        symbols: SymbolTable.new(),
+        functions: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: {},
+        extend_enums: [],
+        representation_declarations: decls)
+
+fn encode_decl_canonical(decl: RepresentationDeclarationV1) -> text:
+    var w = HirCodecWriter.create_canonical()
+    hc_enc_opaque_representation_declaration_v1(w, decl)
+    expect(w.ok).to_equal(true)
+    w.finish()
+
+fn decode_decl_bounded(wire: text) -> (RepresentationDeclarationV1?, FlatPoolReader):
+    var r = FlatPoolReader.new_bounded(wire, 1024 * 1024, 16 * 1024 * 1024, 10000, 64, 100000)
+    val decoded = hc_dec_opaque_representation_declaration_v1(r)
+    (decoded, r)
+
+describe "HIR codec RepresentationDeclarationV1 transport":
+    it "publishes v32/canonical v22 headers":
+        expect(HIR_CODEC_VERSION).to_start_with("spl-hircodec-v32-representation-declarations-")
+        expect(HIR_CANONICAL_CODEC_VERSION).to_start_with("spl-hircodec-canonical-v22-representation-declarations-")
+        expect(hir_codec_header()).to_start_with("spl-hircodec-v32-")
+        expect(hir_canonical_codec_header()).to_start_with("spl-hircodec-canonical-v22-")
+
+    it "round-trips Some(manifest), None, intervals, errors, caps, and requires_manifest byte-identically":
+        val file = "/repo/old/src/app/device_word.spl"
+        val decl_a = make_decl_with_manifest(file, true)
+        val decl_b = make_decl_without_manifest(file)
+
+        val wire_a = encode_decl_canonical(decl_a)
+        val res_a = decode_decl_bounded(wire_a)
+        expect(res_a[1].ok).to_equal(true)
+        expect(res_a[0].?).to_equal(true)
+        val got_a = res_a[0].unwrap()
+        expect(encode_decl_canonical(got_a)).to_equal(wire_a)
+        expect(got_a.components.package).to_equal("fixture_pkg")
+        expect(got_a.components.owner_id).to_equal("")
+        expect(got_a.local_symbol_id).to_equal(42)
+        expect(got_a.owned_intervals.len()).to_equal(2)
+        expect(got_a.owned_intervals[1].file).to_equal(file)
+        expect(got_a.owned_intervals[1].length).to_equal(28)
+        expect(got_a.manifest.unwrap().reason).to_equal("Encode fixed\nlayout word\\raw")
+        expect(got_a.manifest.unwrap().reviewers.len()).to_equal(2)
+        expect(got_a.manifest.unwrap().capabilities.len()).to_equal(2)
+        expect(got_a.metadata_errors.len()).to_equal(2)
+        expect(got_a.region_capabilities.len()).to_equal(1)
+        expect(got_a.requires_manifest).to_equal(true)
+
+        val wire_b = encode_decl_canonical(decl_b)
+        val res_b = decode_decl_bounded(wire_b)
+        expect(res_b[1].ok).to_equal(true)
+        expect(res_b[0].?).to_equal(true)
+        val got_b = res_b[0].unwrap()
+        expect(encode_decl_canonical(got_b)).to_equal(wire_b)
+        expect(got_b.manifest).to_be_nil()
+        expect(got_b.metadata_errors.len()).to_equal(0)
+        expect(got_b.region_capabilities.len()).to_equal(2)
+        expect(got_b.requires_manifest).to_equal(false)
+
+        val module = make_empty_module(file, [decl_a, decl_b])
+        expect(hir_module_encode_reason(module)).to_equal("")
+        val module_wire = hir_module_encode(module)
+        expect(module_wire != "").to_equal(true)
+        val module_decoded = hir_module_decode_stable(module_wire)
+        expect(module_decoded.?).to_equal(true)
+        expect(hir_module_encode(module_decoded.unwrap())).to_equal(module_wire)
+
+    it "fails closed on truncated frame, bad tags, nil required text, nil scalars, and stale v31 header":
+        val file = "/repo/src/app/device_word.spl"
+        val wire = encode_decl_canonical(make_decl_with_manifest(file, true))
+        val lines = wire.split("\n")
+
+        # Truncated frame
+        val truncated = lines.slice(0, 5).join("\n") + "\n"
+        val trunc_res = decode_decl_bounded(truncated)
+        expect(trunc_res[0]).to_be_nil()
+        expect(trunc_res[1].ok).to_equal(false)
+
+        # Bad outer tag
+        var bad_outer = lines
+        bad_outer[0] = "9"
+        val bad_outer_res = decode_decl_bounded(bad_outer.join("\n"))
+        expect(bad_outer_res[0]).to_be_nil()
+        expect(bad_outer_res[1].ok).to_equal(false)
+
+        # Nil (\N) in required text (components.package at line index 1)
+        var nil_text = lines
+        nil_text[1] = "\\N"
+        val nil_text_res = decode_decl_bounded(nil_text.join("\n"))
+        expect(nil_text_res[0]).to_be_nil()
+        expect(nil_text_res[1].ok).to_equal(false)
+
+        # Nil ("N") and malformed non-"N" values in non-optional scalar (local_symbol_id at line index 8)
+        for bad_local_id in ["N", "01", "abc"]:
+            var bad_scalar = lines
+            bad_scalar[8] = bad_local_id
+            val bad_scalar_res = decode_decl_bounded(bad_scalar.join("\n"))
+            expect(bad_scalar_res[0]).to_be_nil()
+            expect(bad_scalar_res[1].ok).to_equal(false)
+
+        # Bad manifest tag (find manifest tag after source_digest)
+        # Line layout:
+        # 0: tag(0)
+        # 1..6: components (6)
+        # 7: declaration_id
+        # 8: local_symbol_id
+        # 9..14: declaration_span (6)
+        # 15..20: attribute_span (6)
+        # 21: owned_intervals.len (2)
+        # 22..27: owned_intervals[0] (6)
+        # 28..33: owned_intervals[1] (6)
+        # 34: source_digest
+        # 35: manifest tag (1)
+        var bad_manifest = lines
+        expect(bad_manifest[35]).to_equal("1")
+        bad_manifest[35] = "2"
+        val bad_manifest_res = decode_decl_bounded(bad_manifest.join("\n"))
+        expect(bad_manifest_res[0]).to_be_nil()
+        expect(bad_manifest_res[1].ok).to_equal(false)
+
+        # Nil ("N") and malformed non-"N" values in manifest.schema_version (line index 36)
+        for bad_schema_ver in ["N", "01", "abc"]:
+            var bad_schema = lines
+            bad_schema[36] = bad_schema_ver
+            val bad_schema_res = decode_decl_bounded(bad_schema.join("\n"))
+            expect(bad_schema_res[0]).to_be_nil()
+            expect(bad_schema_res[1].ok).to_equal(false)
+
+        # Nil ("N") and malformed bool value in requires_manifest (last non-empty line)
+        val last_idx = lines.len() - 2
+        expect(lines[last_idx]).to_equal("1")
+        for bad_flag in ["N", "2"]:
+            var bad_bool = lines
+            bad_bool[last_idx] = bad_flag
+            val bad_bool_res = decode_decl_bounded(bad_bool.join("\n"))
+            expect(bad_bool_res[0]).to_be_nil()
+            expect(bad_bool_res[1].ok).to_equal(false)
+
+        # Stale v31 header rejected
+        val module_wire = hir_module_encode(make_empty_module(file, [make_decl_with_manifest(file, false)]))
+        val stale_v31_wire = module_wire.replace(
+            "spl-hircodec-v32-representation-declarations-", "spl-hircodec-v31-")
+        expect(stale_v31_wire != module_wire).to_equal(true)
+        expect(hir_module_decode(stale_v31_wire)).to_be_nil()
+
+    it "rebases declaration_span, attribute_span, and owned_intervals paths via hir_cache_snapshot_root_rebind_v1":
+        val old_path = "/snapshot/old/src/app/device_word.spl"
+        val new_path = "/workspace/new/src/app/device_word.spl"
+        val module = make_empty_module(old_path, [make_decl_with_manifest(old_path, true)])
+        val wire = hir_module_encode(module)
+        expect(wire != "").to_equal(true)
+        val rebind = hir_cache_snapshot_root_rebind_v1(wire, new_path)
+        expect(rebind.len()).to_equal(2)
+        expect(rebind[0]).to_equal("/snapshot/old/")
+        expect(rebind[1]).to_equal("/workspace/new/")
+        val rebased_wire = wire.replace("\n" + rebind[0], "\n" + rebind[1])
+        val decoded = hir_module_decode(rebased_wire)
+        expect(decoded.?).to_equal(true)
+        val decl = decoded.unwrap().representation_declarations[0]
+        expect(decl.declaration_span.file).to_equal(new_path)
+        expect(decl.attribute_span.file).to_equal(new_path)
+        expect(decl.owned_intervals.len()).to_equal(2)
+        expect(decl.owned_intervals[0].file).to_equal(new_path)
+        expect(decl.owned_intervals[1].file).to_equal(new_path)

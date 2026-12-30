@@ -10,25 +10,61 @@ use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     interp_hir_expr_unsigned,
+    interp_hir_expr_unsigned_ctx,
     interp_int_to_f64,
     interp_trace_enabled,
     itrace
 }
 use compiler.backend.interpreter_calls.{interp_binop_disc}
+use compiler.backend.interpreter_optional.{interp_absent}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_check_i64_binop_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use std.common.math.math.{math_pow}
 
+# A zero divisor gives a NaN, as in compiled code. It is written out because the
+# interpreter of the Rust seed stops there with "modulo by zero".
+fn interp_float_rem(left: f64, right: f64) -> f64:
+    if right == 0.0:
+        return 0.0 / 0.0
+    left % right
+
+fn interp_u64_order(l: i64, r: i64) -> i64:
+    """-1, 0 or 1 for two words read as u64."""
+    if l == r:
+        return 0
+    if (l < 0) == (r < 0):
+        return if l < r: 0 - 1 else: 1
+    if l < 0: 1 else: 0 - 1
+
+fn interp_mixed_order(l: i64, l_unsigned: bool, r: i64, r_unsigned: bool) -> i64:
+    """Order by value: a negative signed operand is below every unsigned one."""
+    if not l_unsigned and l < 0:
+        return if not r_unsigned and r < 0: (if l < r: 0 - 1 elif l > r: 1 else: 0) else: 0 - 1
+    if not r_unsigned and r < 0:
+        return 1
+    interp_u64_order(l, r)
+
+fn interp_u64_div(l: i64, r: i64) -> i64:
+    """Quotient of two words read as u64; `r` is not zero."""
+    if r < 0:
+        return if interp_u64_order(l, r) >= 0: 1 else: 0
+    if l >= 0:
+        return l / r
+    val half = (l >> 1) & 9223372036854775807
+    val quotient = (half / r) << 1
+    val rest = l - quotient * r
+    if interp_u64_order(rest, r) >= 0: quotient + 1 else: quotient
+
 fn interp_pow_i64(base: i64, exp: i64) -> i64:
-    """Integer exponentiation by squaring for non-negative exponents."""
+    """Integer exponentiation by squaring; reads `exp` as an unsigned 64-bit count."""
     var acc: i64 = 1
     var b = base
     var e = exp
-    while e > 0:
-        if (e & 1) == 1:
+    while e != 0:
+        if (e & 1) != 0:
             acc = acc * b
-        e = e >> 1
-        if e > 0:
+        e = (e >> 1) & 9223372036854775807
+        if e != 0:
             b = b * b
     acc
 
@@ -42,6 +78,20 @@ fn interp_repeat_text(s: text, count: i64) -> text:
         parts.push(s)
         i = i + 1
     parts.join("")
+
+fn interp_opt_eq_nil_v1(left: Value, right: Value) -> bool?:
+    """Option compared with bare Nil asks whether the option is absent."""
+    match left:
+        case Value.Option(_):
+            match right:
+                case Value.Nil: return Some(interp_absent(left))
+                case _: ()
+        case Value.Nil:
+            match right:
+                case Value.Option(_): return Some(interp_absent(right))
+                case _: ()
+        case _: ()
+    None
 
 fn interp_binop_name(op: HirBinOp) -> text:
     match op:
@@ -82,30 +132,80 @@ fn interp_binop_name(op: HirBinOp) -> text:
         case HirBinOp.Concat: "++"
 
 impl InterpreterBackendImpl:
-    fn eval_binop_dunder(op: HirBinOp, left: Value, right: Value, ctx: EvalContext) -> Result<Value, BackendError>?:
-        var owner = ""
-        match left:
-            case Value.Object(ov): owner = ctx.env.store.class_name_of(ov.handle)
-            case Value.Struct(stype, _): owner = stype
-            case _: return None
-        if owner == "":
-            return None
-        val dunder = match op:
+    fn binop_method_name_v1(op: HirBinOp) -> text:
+        match op:
             case HirBinOp.Add: "__add__"
             case HirBinOp.Sub: "__sub__"
             case HirBinOp.Mul: "__mul__"
             case HirBinOp.Div: "__div__"
             case HirBinOp.Mod: "__mod__"
+            case HirBinOp.Lt: "__lt__"
+            case HirBinOp.Gt: "__gt__"
+            case HirBinOp.LtEq: "__le__"
+            case HirBinOp.GtEq: "__ge__"
+            case _: ""
+
+    fn eval_binop_dunder(op: HirBinOp, left: Value, right: Value, ctx: EvalContext) -> Result<Value, BackendError>?:
+        var owner = ""
+        match left:
+            case Value.Object(ov):
+                val stored = ctx.env.store.class_name_of(ov.handle)
+                owner = if stored != "": stored else: ov.class_name
+            case Value.Struct(stype, _): owner = stype
+            case Value.Enum(identity, _, _):
+                val ename = left.type_name()
+                owner = if ctx.env.has_same_named_types and ctx.env.same_named_types.has(ename): identity else: ename
             case _: return None
+        if owner == "":
+            return None
+        if op == HirBinOp.Eq:
+            if interp_absent(right):
+                return None
+            val eq_args: [Value] = [left, right]
+            return self.call_method_by_key("{owner}::__eq__", eq_args, ctx)
+        if op == HirBinOp.NotEq:
+            if interp_absent(right):
+                return None
+            val ne_args: [Value] = [left, right]
+            if val ne_res = self.call_method_by_key("{owner}::__ne__", ne_args, ctx):
+                return Some(ne_res)
+            if val eq_res = self.call_method_by_key("{owner}::__eq__", ne_args, ctx):
+                match eq_res:
+                    case Ok(Value.Bool(eq_b)): return Some(Ok(Value.Bool(not eq_b)))
+                    case Ok(other): return Some(Ok(Value.Bool(not other.is_truthy())))
+                    case Err(err): return Some(Err(err))
+            return None
+        val dunder = self.binop_method_name_v1(op)
+        if dunder == "":
+            return None
         val dunder_args: [Value] = [left, right]
         self.call_method_by_key("{owner}::{dunder}", dunder_args, ctx)
 
     fn eval_binop_expr(op: HirBinOp, left: Value, right: Value, left_expr: HirExpr, right_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val left_unsigned = match op:
-            case HirBinOp.Shr: interp_hir_expr_unsigned(left_expr)
-            case _:
-                if left.is_int() and not right.is_int(): interp_hir_expr_unsigned(left_expr) else: false
-        val right_unsigned = if right.is_int() and not left.is_int(): interp_hir_expr_unsigned(right_expr) else: false
+        var left_unsigned = false
+        var right_unsigned = false
+        if left_expr.has_type_ or right_expr.has_type_:
+            val by_value_op = match op:
+                case HirBinOp.Div | HirBinOp.Mod | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.Eq | HirBinOp.NotEq: left.is_int() and right.is_int()
+                case _: false
+            val is_shr = match op:
+                case HirBinOp.Shr: true
+                case _: false
+            val is_pow = match op:
+                case HirBinOp.Pow: true
+                case _: false
+            if left_expr.has_type_ and (is_shr or by_value_op or (left.is_int() and not right.is_int())):
+                left_unsigned = interp_hir_expr_unsigned(left_expr)
+            if is_pow and right.is_int():
+                right_unsigned = interp_hir_expr_unsigned_ctx(right_expr, ctx)
+            elif right_expr.has_type_ and (by_value_op or (right.is_int() and not left.is_int())):
+                right_unsigned = interp_hir_expr_unsigned(right_expr)
+        elif right.is_int():
+            val is_pow_untyped = match op:
+                case HirBinOp.Pow: true
+                case _: false
+            if is_pow_untyped:
+                right_unsigned = interp_hir_expr_unsigned_ctx(right_expr, ctx)
         self.eval_binop_values(op, left, right, left_unsigned, right_unsigned, ctx, span)
 
     fn eval_binop_values(op: HirBinOp, left: Value, right: Value, left_unsigned: bool, right_unsigned: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
@@ -143,6 +243,34 @@ impl InterpreterBackendImpl:
                                 )
                                 if not chk.ok and sess.stop_before_effect:
                                     return Err(BackendError.runtime_error("spy pre-effect integer check failed", Some(span)))
+                        # An unsigned operand makes `/ % < <= > >=` unsigned: a
+                        # u64 of 2^63 or more was divided and ordered as a
+                        # negative i64. A signed operand beside it compares by
+                        # value: a negative one is below every unsigned value.
+                        # Bug: selfhosted_u64_divide_and_order_signed_2026-12-23
+                        if left_unsigned or right_unsigned:
+                            match op_t:
+                                case HirBinOp.Div:
+                                    if r == 0:
+                                        return Err(BackendError.runtime_error("division by zero", Some(span)))
+                                    return Ok(Value.Int(interp_u64_div(l, r)))
+                                case HirBinOp.Mod:
+                                    if r == 0:
+                                        return Err(BackendError.runtime_error("modulo by zero", Some(span)))
+                                    return Ok(Value.Int(l - interp_u64_div(l, r) * r))
+                                case HirBinOp.Lt:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) < 0))
+                                case HirBinOp.LtEq:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) <= 0))
+                                case HirBinOp.Gt:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) > 0))
+                                case HirBinOp.GtEq:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) >= 0))
+                                case HirBinOp.Eq:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) == 0))
+                                case HirBinOp.NotEq:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) != 0))
+                                case _: ()
                         match op_t:
                             case HirBinOp.Add:
                                 if tracing:
@@ -162,7 +290,7 @@ impl InterpreterBackendImpl:
                                     return Err(BackendError.runtime_error("modulo by zero", Some(span)))
                                 return Ok(Value.Int(l % r))
                             case HirBinOp.Pow:
-                                if r < 0:
+                                if not right_unsigned and r < 0:
                                     return Err(BackendError.runtime_error("negative exponent not supported for integers", Some(span)))
                                 return Ok(Value.Int(interp_pow_i64(l, r)))
                             case HirBinOp.Lt:
@@ -238,10 +366,31 @@ impl InterpreterBackendImpl:
                     case _:
                         pass
             case Value.Object(_) | Value.Struct(_, _):
+                if val on_units = self.eval_unit_binop_v1(op_t, left, right, left_unsigned, right_unsigned, ctx, span):
+                    return on_units
                 if val dunder_res = self.eval_binop_dunder(op_t, left, right, ctx):
                     return dunder_res
+            case Value.Enum(_, _, _):
+                if val dunder_res = self.eval_binop_dunder(op_t, left, right, ctx):
+                    return dunder_res
+            case Value.Option(lopt):
+                if op_t == HirBinOp.Eq or op_t == HirBinOp.NotEq:
+                    match right:
+                        case Value.Option(ropt):
+                            if val lv = lopt:
+                                if val rv = ropt:
+                                    if val on_units = self.eval_unit_binop_v1(op_t, lv, rv, left_unsigned, right_unsigned, ctx, span):
+                                        return on_units
+                                    if val dunder_res = self.eval_binop_dunder(op_t, lv, rv, ctx):
+                                        return dunder_res
+                        case _: ()
             case _:
                 pass
+        match right:
+            case Value.Struct(_, _):
+                if val on_units = self.eval_unit_binop_v1(op_t, left, right, left_unsigned, right_unsigned, ctx, span):
+                    return on_units
+            case _: ()
         self.eval_binop(op_t, left, right, span, left_unsigned, right_unsigned)
 
     fn eval_binop(op: HirBinOp, left: Value, right: Value, span: Span, left_unsigned: bool, right_unsigned: bool) -> Result<Value, BackendError>:
@@ -354,6 +503,8 @@ impl InterpreterBackendImpl:
                             case Value.Int(r):
                                 if r == 0:
                                     Err(BackendError.runtime_error("division by zero", Some(span)))
+                                elif left_unsigned or right_unsigned:
+                                    Ok(Value.Int(interp_u64_div(l, r)))
                                 else:
                                     Ok(Value.Int(l / r))
                             case Value.Float(r):
@@ -378,8 +529,20 @@ impl InterpreterBackendImpl:
                             case Value.Int(r):
                                 if r == 0:
                                     Err(BackendError.runtime_error("modulo by zero", Some(span)))
+                                elif left_unsigned or right_unsigned:
+                                    Ok(Value.Int(l - interp_u64_div(l, r) * r))
                                 else:
                                     Ok(Value.Int(l % r))
+                            case Value.Float(r):
+                                Ok(Value.Float(interp_float_rem(interp_int_to_f64(l, left_unsigned), r)))
+                            case _:
+                                Err(BackendError.type_error("invalid operands for %", Some(span)))
+                    case Value.Float(l):
+                        match right:
+                            case Value.Float(r):
+                                Ok(Value.Float(interp_float_rem(l, r)))
+                            case Value.Int(r):
+                                Ok(Value.Float(interp_float_rem(l, interp_int_to_f64(r, right_unsigned))))
                             case _:
                                 Err(BackendError.type_error("invalid operands for %", Some(span)))
                     case _:
@@ -390,7 +553,7 @@ impl InterpreterBackendImpl:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                if r < 0:
+                                if not right_unsigned and r < 0:
                                     Err(BackendError.runtime_error("negative exponent not supported for integers", Some(span)))
                                 else:
                                     Ok(Value.Int(interp_pow_i64(l, r)))
@@ -409,12 +572,15 @@ impl InterpreterBackendImpl:
                     case _:
                         Err(BackendError.type_error("invalid operands for **", Some(span)))
 
-            case HirBinOp.Eq:
+            case HirBinOp.Eq | HirBinOp.Is:
                 match left:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                Ok(Value.Bool(l == r))
+                                if left_unsigned or right_unsigned:
+                                    Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) == 0))
+                                else:
+                                    Ok(Value.Bool(l == r))
                             case _:
                                 Ok(Value.Bool(self.values_equal(left, right)))
                     case Value.Float(l):
@@ -436,14 +602,19 @@ impl InterpreterBackendImpl:
                             case _:
                                 Ok(Value.Bool(self.values_equal(left, right)))
                     case _:
+                        if val opt_nil = interp_opt_eq_nil_v1(left, right):
+                            return Ok(Value.Bool(opt_nil))
                         Ok(Value.Bool(self.values_equal(left, right)))
 
-            case HirBinOp.NotEq:
+            case HirBinOp.NotEq | HirBinOp.IsNot:
                 match left:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                Ok(Value.Bool(l != r))
+                                if left_unsigned or right_unsigned:
+                                    Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) != 0))
+                                else:
+                                    Ok(Value.Bool(l != r))
                             case _:
                                 Ok(Value.Bool(not self.values_equal(left, right)))
                     case Value.Float(l):
@@ -465,6 +636,8 @@ impl InterpreterBackendImpl:
                             case _:
                                 Ok(Value.Bool(not self.values_equal(left, right)))
                     case _:
+                        if val opt_nil = interp_opt_eq_nil_v1(left, right):
+                            return Ok(Value.Bool(not opt_nil))
                         Ok(Value.Bool(not self.values_equal(left, right)))
 
             case HirBinOp.Lt:
@@ -472,7 +645,10 @@ impl InterpreterBackendImpl:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                Ok(Value.Bool(l < r))
+                                if left_unsigned or right_unsigned:
+                                    Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) < 0))
+                                else:
+                                    Ok(Value.Bool(l < r))
                             case Value.Float(r):
                                 Ok(Value.Bool(interp_int_to_f64(l, left_unsigned) < r))
                             case _:
@@ -499,7 +675,10 @@ impl InterpreterBackendImpl:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                Ok(Value.Bool(l <= r))
+                                if left_unsigned or right_unsigned:
+                                    Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) <= 0))
+                                else:
+                                    Ok(Value.Bool(l <= r))
                             case Value.Float(r):
                                 Ok(Value.Bool(interp_int_to_f64(l, left_unsigned) <= r))
                             case _:
@@ -522,8 +701,18 @@ impl InterpreterBackendImpl:
                         Err(BackendError.type_error("invalid operands for <=", Some(span)))
 
             case HirBinOp.Gt:
+                if left_unsigned or right_unsigned:
+                    match (left, right):
+                        case (Value.Int(l), Value.Int(r)):
+                            return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) > 0))
+                        case _: ()
                 self.eval_gt(left, right, span, left_unsigned, right_unsigned)
             case HirBinOp.GtEq:
+                if left_unsigned or right_unsigned:
+                    match (left, right):
+                        case (Value.Int(l), Value.Int(r)):
+                            return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) >= 0))
+                        case _: ()
                 self.eval_gteq(left, right, span, left_unsigned, right_unsigned)
 
             case HirBinOp.And:
@@ -592,7 +781,10 @@ impl InterpreterBackendImpl:
             case Value.Dict(entries):
                 match backend_dict_key_encode_v1(needle):
                     case Some(k): Ok(entries.contains_key(k))
-                    case None: Err(BackendError.type_error("invalid operands for in: left={needle.type_name()} right=dict", Some(span)))
+                    case None:
+                        if interp_absent(needle):
+                            return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+                        Err(BackendError.type_error("invalid operands for in: left={needle.type_name()} right=dict", Some(span)))
             case _:
                 Err(BackendError.type_error("invalid operands for in: left={needle.type_name()} right={haystack.type_name()}", Some(span)))
 

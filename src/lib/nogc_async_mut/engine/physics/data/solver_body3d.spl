@@ -4,6 +4,7 @@
 
 use std.common.engine.ids.{NodeId}
 use std.nogc_async_mut.engine.physics.config.{Vec3}
+use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{rotation_matrix_3d}
 
 class SolverBodyStore3D:
     pos_x: [f64]
@@ -34,9 +35,15 @@ class SolverBodyStore3D:
     torque_y: [f64]
     torque_z: [f64]
     inv_mass: [f64]
+    # Symmetric inverse inertia in the body's own axes; the products xy, xz and yz
+    # are zero for a single centred shape. World-space response goes through
+    # world_inv_inertia_mul.
     inv_inertia_x: [f64]
     inv_inertia_y: [f64]
     inv_inertia_z: [f64]
+    inv_inertia_xy: [f64]
+    inv_inertia_xz: [f64]
+    inv_inertia_yz: [f64]
     linear_damping: [f64]
     angular_damping: [f64]
     gravity_scale: [f64]
@@ -57,6 +64,7 @@ impl SolverBodyStore3D:
             torque_x: [], torque_y: [], torque_z: [],
             inv_mass: [],
             inv_inertia_x: [], inv_inertia_y: [], inv_inertia_z: [],
+            inv_inertia_xy: [], inv_inertia_xz: [], inv_inertia_yz: [],
             linear_damping: [], angular_damping: [],
             gravity_scale: [],
             body_type: [],
@@ -66,8 +74,9 @@ impl SolverBodyStore3D:
 
     me add_dynamic(node_id: NodeId, x: f64, y: f64, z: f64, mass: f64) -> i64:
         val idx = self.body_count
-        val im = 1.0 / mass
-        val inertia = mass * 0.4
+        val safe_mass = if mass == mass and mass - mass == 0.0 and mass > 0.0: mass else: 1.0
+        val im = 1.0 / safe_mass
+        val inertia = safe_mass * 0.4
         val ii = 1.0 / inertia
         self.pos_x.push(x)
         self.pos_y.push(y)
@@ -99,6 +108,9 @@ impl SolverBodyStore3D:
         self.inv_inertia_x.push(ii)
         self.inv_inertia_y.push(ii)
         self.inv_inertia_z.push(ii)
+        self.inv_inertia_xy.push(0.0)
+        self.inv_inertia_xz.push(0.0)
+        self.inv_inertia_yz.push(0.0)
         self.linear_damping.push(0.01)
         self.angular_damping.push(0.01)
         self.gravity_scale.push(1.0)
@@ -139,6 +151,9 @@ impl SolverBodyStore3D:
         self.inv_inertia_x.push(0.0)
         self.inv_inertia_y.push(0.0)
         self.inv_inertia_z.push(0.0)
+        self.inv_inertia_xy.push(0.0)
+        self.inv_inertia_xz.push(0.0)
+        self.inv_inertia_yz.push(0.0)
         self.linear_damping.push(0.0)
         self.angular_damping.push(0.0)
         self.gravity_scale.push(0.0)
@@ -149,6 +164,62 @@ impl SolverBodyStore3D:
 
     me is_dynamic(idx: i64) -> bool:
         self.body_type[idx] == 2
+
+    # Inverse inertia of a solid box about its centre: I_x = m/3 * (hy^2 + hz^2).
+    # A static body or a box without volume keeps its values.
+    me set_box_inertia(idx: i64, hx: f64, hy: f64, hz: f64):
+        if idx < 0 or idx >= self.body_count:
+            return
+        val sx = hy * hy + hz * hz
+        val sy = hx * hx + hz * hz
+        val sz = hx * hx + hy * hy
+        if self.inv_mass[idx] > 0.0 and sx > 0.0 and sy > 0.0 and sz > 0.0:
+            val k = 3.0 * self.inv_mass[idx]
+            self.inv_inertia_x[idx] = k / sx
+            self.inv_inertia_y[idx] = k / sy
+            self.inv_inertia_z[idx] = k / sz
+            self.inv_inertia_xy[idx] = 0.0
+            self.inv_inertia_xz[idx] = 0.0
+            self.inv_inertia_yz[idx] = 0.0
+
+    # Sets the inverse inertia in body axes from [xx, yy, zz, xy, xz, yz].
+    me set_inverse_inertia(idx: i64, inverse: [f64]):
+        if idx < 0 or idx >= self.body_count or inverse.len() < 6:
+            return
+        self.inv_inertia_x[idx] = inverse[0]
+        self.inv_inertia_y[idx] = inverse[1]
+        self.inv_inertia_z[idx] = inverse[2]
+        self.inv_inertia_xy[idx] = inverse[3]
+        self.inv_inertia_xz[idx] = inverse[4]
+        self.inv_inertia_yz[idx] = inverse[5]
+
+    # World-space inverse inertia times (x, y, z): R * D * transpose(R) * v.
+    # A sphere-like or unrotated body skips the rotation, which is then exact.
+    fn world_inv_inertia_mul(idx: i64, x: f64, y: f64, z: f64) -> [f64]:
+        val ix = self.inv_inertia_x[idx]
+        val iy = self.inv_inertia_y[idx]
+        val iz = self.inv_inertia_z[idx]
+        val ixy = self.inv_inertia_xy[idx]
+        val ixz = self.inv_inertia_xz[idx]
+        val iyz = self.inv_inertia_yz[idx]
+        val coupled = ixy != 0.0 or ixz != 0.0 or iyz != 0.0
+        val qx = self.rot_x[idx]
+        val qy = self.rot_y[idx]
+        val qz = self.rot_z[idx]
+        if not coupled and ((ix == iy and iy == iz) or (qx == 0.0 and qy == 0.0 and qz == 0.0)):
+            return [ix * x, iy * y, iz * z]
+        val r = rotation_matrix_3d(self.rot_w[idx], qx, qy, qz)
+        val bx = r[0] * x + r[3] * y + r[6] * z
+        val by = r[1] * x + r[4] * y + r[7] * z
+        val bz = r[2] * x + r[5] * y + r[8] * z
+        val lx = bx * ix + by * ixy + bz * ixz
+        val ly = by * iy + bx * ixy + bz * iyz
+        val lz = bz * iz + bx * ixz + by * iyz
+        [
+            r[0] * lx + r[1] * ly + r[2] * lz,
+            r[3] * lx + r[4] * ly + r[5] * lz,
+            r[6] * lx + r[7] * ly + r[8] * lz
+        ]
 
     me save_prev_transforms():
         var i = 0
@@ -172,7 +243,9 @@ impl SolverBodyStore3D:
                 val ax = (self.force_x[i] * self.inv_mass[i]) + gravity_x
                 val ay = (self.force_y[i] * self.inv_mass[i]) + gravity_y
                 val az = (self.force_z[i] * self.inv_mass[i]) + gravity_z
-                val damp = 1.0 - self.linear_damping[i] * dt
+                var damp = 1.0 - self.linear_damping[i] * dt
+                if damp < 0.0: damp = 0.0
+                if damp > 1.0: damp = 1.0
                 self.vel_x[i] = (self.vel_x[i] + ax * dt) * damp
                 self.vel_y[i] = (self.vel_y[i] + ay * dt) * damp
                 self.vel_z[i] = (self.vel_z[i] + az * dt) * damp
@@ -180,13 +253,13 @@ impl SolverBodyStore3D:
                 self.pos_y[i] = self.pos_y[i] + self.vel_y[i] * dt
                 self.pos_z[i] = self.pos_z[i] + self.vel_z[i] * dt
                 # Angular integration
-                val ang_damp = 1.0 - self.angular_damping[i] * dt
-                val tx = self.torque_x[i] * self.inv_inertia_x[i]
-                val ty = self.torque_y[i] * self.inv_inertia_y[i]
-                val tz = self.torque_z[i] * self.inv_inertia_z[i]
-                self.ang_vel_x[i] = (self.ang_vel_x[i] + tx * dt) * ang_damp
-                self.ang_vel_y[i] = (self.ang_vel_y[i] + ty * dt) * ang_damp
-                self.ang_vel_z[i] = (self.ang_vel_z[i] + tz * dt) * ang_damp
+                var ang_damp = 1.0 - self.angular_damping[i] * dt
+                if ang_damp < 0.0: ang_damp = 0.0
+                if ang_damp > 1.0: ang_damp = 1.0
+                val spin = self.world_inv_inertia_mul(i, self.torque_x[i], self.torque_y[i], self.torque_z[i])
+                self.ang_vel_x[i] = (self.ang_vel_x[i] + spin[0] * dt) * ang_damp
+                self.ang_vel_y[i] = (self.ang_vel_y[i] + spin[1] * dt) * ang_damp
+                self.ang_vel_z[i] = (self.ang_vel_z[i] + spin[2] * dt) * ang_damp
                 # Quaternion integration: q' = q + 0.5 * dt * omega * q
                 val wx = self.ang_vel_x[i]
                 val wy = self.ang_vel_y[i]
@@ -206,17 +279,30 @@ impl SolverBodyStore3D:
                 val ny = self.rot_y[i]
                 val nz = self.rot_z[i]
                 val len_sq = nw * nw + nx * nx + ny * ny + nz * nz
-                if len_sq > 0.0001:
+                if len_sq > 0.0001 and len_sq == len_sq and len_sq - len_sq == 0.0:
                     var len = len_sq
                     var iter = 0
                     while iter < 8:
+                        if len <= 0.0 or len != len or len - len != 0.0:
+                            break
                         len = (len + len_sq / len) / 2.0
                         iter = iter + 1
-                    val inv_len = 1.0 / len
-                    self.rot_w[i] = nw * inv_len
-                    self.rot_x[i] = nx * inv_len
-                    self.rot_y[i] = ny * inv_len
-                    self.rot_z[i] = nz * inv_len
+                    if len > 0.0 and len == len and len - len == 0.0:
+                        val inv_len = 1.0 / len
+                        self.rot_w[i] = nw * inv_len
+                        self.rot_x[i] = nx * inv_len
+                        self.rot_y[i] = ny * inv_len
+                        self.rot_z[i] = nz * inv_len
+                    else:
+                        self.rot_w[i] = 1.0
+                        self.rot_x[i] = 0.0
+                        self.rot_y[i] = 0.0
+                        self.rot_z[i] = 0.0
+                elif len_sq != len_sq or len_sq - len_sq != 0.0:
+                    self.rot_w[i] = 1.0
+                    self.rot_x[i] = 0.0
+                    self.rot_y[i] = 0.0
+                    self.rot_z[i] = 0.0
                 # Clear forces
                 self.force_x[i] = 0.0
                 self.force_y[i] = 0.0

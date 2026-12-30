@@ -85,7 +85,14 @@ pub fn compute_parse_kind(name: text) -> Option<ComputeKind>:
 
 fn _numel(shape: [i64]) -> i64:
     var n: i64 = 1
+    val max_i64: i64 = 9223372036854775807
     for d in shape:
+        if d < 0:
+            return -1
+        if d == 0:
+            return 0
+        if n > max_i64 / d:
+            return -1
         n = n * d
     n
 
@@ -286,10 +293,14 @@ pub fn compute_upload(ops: ComputeOps, t: PureTensor) -> Result<DeviceTensor, te
 # Little-endian F32 bytes[offset .. offset + numel*4] straight to the backend.
 @allow(primitive_api)  # reason: tensor positions, head counts and argmax indices mirror the provider kernel parameters
 pub fn compute_upload_f32_bytes(ops: ComputeOps, bytes: [u8], offset: i64, shape: [i64]) -> Result<DeviceTensor, text>:
-    if offset < 0 or offset + _numel(shape) * 4 > bytes.len():
-        return Err("compute: {_numel(shape) * 4} bytes at offset {offset} exceed the {bytes.len()}-byte source")
+    val count = _numel(shape)
+    if count < 0 or count > 9223372036854775807 / 4:
+        return Err("compute: invalid or overflowing tensor shape")
+    val byte_count = count * 4
+    if offset < 0 or offset > bytes.len() or byte_count > bytes.len() - offset:
+        return Err("compute: {byte_count} bytes at offset {offset} exceed the {bytes.len()}-byte source")
     match ops.kind:
-        ComputeKind.Cpu: Ok(_from_cpu(tensor_decode_f32_le(bytes, offset, _numel(shape), shape)))
+        ComputeKind.Cpu: Ok(_from_cpu(tensor_decode_f32_le(bytes, offset, count, shape)))
         ComputeKind.Rocm: _wrap_rocm(rocm_tensor_upload_f32_bytes(_rocm_h(ops)?, bytes, offset, shape))
         ComputeKind.Cuda: _wrap_cuda(cuda_tensor_upload_f32_bytes(_cuda_h(ops)?, bytes, offset, shape))
         ComputeKind.Vulkan: _wrap_vk(vk_tensor_upload_f32_bytes(_vk_h(ops)?, bytes, offset, shape))

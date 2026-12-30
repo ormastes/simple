@@ -83,6 +83,8 @@ pub fn row_major_to_col_major(data: [f64], rows: i64, cols: i64) -> [f64]:
     pass data directly to a Fortran-convention routine that does NOT go
     through the operand-swap Layer B trick.
     """
+    if rows <= 0 or cols <= 0 or cols > 9223372036854775807 / rows or data.len() < rows * cols:
+        return []
     var out: [f64] = []
     var c = 0
     while c < cols:
@@ -95,6 +97,8 @@ pub fn row_major_to_col_major(data: [f64], rows: i64, cols: i64) -> [f64]:
 
 pub fn col_major_to_row_major(data: [f64], rows: i64, cols: i64) -> [f64]:
     """Convert a flat column-major buffer to row-major order."""
+    if rows <= 0 or cols <= 0 or cols > 9223372036854775807 / rows or data.len() < rows * cols:
+        return []
     var out: [f64] = []
     var r = 0
     while r < rows:
@@ -115,7 +119,7 @@ pub fn alloc_ipiv_buf(n: i64) -> i64:
     Returns the raw pointer as i64, or 0 on allocation failure.
     Caller must free with rt_free(ptr).
     """
-    if n <= 0:
+    if n <= 0 or n > 9223372036854775807 / 8:
         return 0
     rt_alloc(n * 8)
 
@@ -125,6 +129,8 @@ pub fn write_ipiv_buf(buf: i64, ipiv: [i64]) -> i64:
     Returns the count written.  Converts to 1-based convention expected
     by LAPACK/cuSOLVER (adds 1 to each element).
     """
+    if buf == 0:
+        return 0
     var i = 0
     while i < ipiv.len():
         rt_ptr_write_i64(buf, i * 8, ipiv[i] + 1)
@@ -137,6 +143,8 @@ pub fn read_ipiv_buf(buf: i64, n: i64) -> [i64]:
     Converts from 1-based LAPACK convention to 0-based Simple convention
     (subtracts 1 from each element).
     """
+    if buf == 0 or n <= 0:
+        return []
     var out: [i64] = []
     var i = 0
     while i < n:
@@ -160,10 +168,16 @@ pub fn lapack_dgesv_values(n: i64, nrhs: i64, a: [f64], b: [f64]) -> Result<[f64
     LP64 ABI: all index/info arguments are passed as i64 through the _bits
     interface.
     """
+    if n < 0 or nrhs < 0:
+        return Err(BackendError.BackendExecutionFailed("lapack_dgesv_values: negative dimension"))
+    if (n > 0 and n > 9223372036854775807 / n) or (n > 0 and nrhs > 9223372036854775807 / n):
+        return Err(BackendError.BackendExecutionFailed("lapack_dgesv_values: dimension overflow"))
     val a_size = n * n
     val b_size = n * nrhs
     if a.len() < a_size or b.len() < b_size:
         return Err(BackendError.BackendExecutionFailed("lapack_dgesv_values: buffer too small"))
+    if a_size > 9223372036854775807 / 8 or b_size > 9223372036854775807 / 8:
+        return Err(BackendError.BackendExecutionFailed("lapack_dgesv_values: byte size overflow"))
 
     val a_bytes = a_size * 8
     val b_bytes = b_size * 8
@@ -206,10 +220,11 @@ pub fn lapack_dgesv_values(n: i64, nrhs: i64, a: [f64], b: [f64]) -> Result<[f64
     val rc = _scilib_call_n("rt_scilib_openblas_dgesv_bits", [params_buf, a_buf, b_buf, out_buf])
 
     var out: [f64] = []
-    i = 0
-    while i < b_size:
-        out.push(spl_bits_to_f64(rt_ptr_read_i64(out_buf, i * 8)))
-        i = i + 1
+    if rc == 0:
+        i = 0
+        while i < b_size:
+            out.push(spl_bits_to_f64(rt_ptr_read_i64(out_buf, i * 8)))
+            i = i + 1
 
     rt_free(a_buf)
     rt_free(b_buf)

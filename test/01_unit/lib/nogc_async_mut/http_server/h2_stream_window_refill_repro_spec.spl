@@ -1,0 +1,148 @@
+"""
+Reproducer spec for http2_stream_window_is_never_refilled_2026-12-24.
+
+Verifies that H2Connection.handle_data emits WINDOW_UPDATE frames for BOTH
+the connection (stream 0) and the active stream (stream 1) when receiving
+bodies larger than the 65535-byte initial stream window, both directly on
+H2Connection and over a real loopback TCP socket with Worker.
+"""
+use std.spec.{describe, it, expect}
+use std.concurrent.channel.{channel_new}
+use std.http.h2.h2_preface.{h2_connection_preface_bytes}
+use std.http_server.h2_connection.{H2Connection}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_response_data, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+fn headers_open(stream_id: i64) -> [u8]:
+    # POST /, END_HEADERS only (0x04)
+    [0u8, 0u8, 6u8, 1u8, 4u8, 0u8, 0u8, 0u8, stream_id as u8, 0x83u8, 0x86u8, 0x84u8, 0x41u8, 0x01u8, 0x61u8]
+
+fn data_frame(stream_id: i64, size: i64, end_stream: bool) -> [u8]:
+    val flags: u8 = if end_stream: 1u8 else: 0u8
+    var frame: [u8] = [
+        ((size >> 16) & 255) as u8,
+        ((size >> 8) & 255) as u8,
+        (size & 255) as u8,
+        0u8, flags, 0u8, 0u8, 0u8, stream_id as u8
+    ]
+    var i = 0
+    while i < size:
+        frame.push(120u8)
+        i = i + 1
+    frame
+
+fn window_updates_for(wire: [u8], target_stream: i64) -> i64:
+    var total = 0
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = (wire[at].to_i64() * 256 + wire[at + 1].to_i64()) * 256 + wire[at + 2].to_i64()
+        val kind = wire[at + 3].to_i64()
+        val sid = wire[at + 8].to_i64()
+        if kind == 8 and sid == target_stream and length == 4 and at + 13 <= wire.len():
+            val inc = ((wire[at + 9].to_i64() * 256 + wire[at + 10].to_i64()) * 256 + wire[at + 11].to_i64()) * 256 + wire[at + 12].to_i64()
+            total = total + inc
+        at = at + 9 + length
+    total
+
+fn turn(worker: Worker):
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    for i in 0..count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+
+fn echo_len(req: HttpRequestData, loc: LocationConfig) -> HttpResponseData:
+    default_response_data(200, "OK", "len={req.body_bytes.len()}")
+
+describe "HTTP/2 stream window refill reproducer":
+    it "refills both connection window (stream 0) and stream window (stream 1) for >65535B upload":
+        var cfg = default_server_config()
+        cfg.client_max_body_size = 200000
+        var conn = H2Connection.new(1, "127.0.0.1:4444", 100)
+        conn.limit_bodies(cfg)
+        val _pre = conn.take_pending_writes()
+        expect(conn.h2_on_data_received(h2_connection_preface_bytes(), 100)).to_equal(true)
+        expect(conn.h2_on_data_received(headers_open(1), 101)).to_equal(true)
+        # Send 6 x 16384 = 98304 bytes + final 1696 bytes = 100000 bytes total.
+        var conn_inc = 0
+        var stream_inc = 0
+        for _ in 0..6:
+            expect(conn.h2_on_data_received(data_frame(1, 16384, false), 102)).to_equal(true)
+            expect(conn.consume_frames()).to_equal(true)
+            val out = conn.take_pending_writes()
+            conn_inc = conn_inc + window_updates_for(out, 0)
+            stream_inc = stream_inc + window_updates_for(out, 1)
+        expect(conn_inc >= 65536).to_equal(true)
+        expect(stream_inc >= 65536).to_equal(true)
+        expect(conn.h2_on_data_received(data_frame(1, 1696, true), 103)).to_equal(true)
+        expect(conn.consume_frames()).to_equal(true)
+        val decoded = conn.take_decoded_requests(100)
+        expect(decoded.len()).to_equal(1)
+        expect(decoded[0].1.body_bytes.len()).to_equal(100000)
+
+    it "completes a 100000-byte upload over a real loopback socket with stream WINDOW_UPDATE":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        var cfg = default_server_config()
+        cfg.listen_addr = listener.local_addr().unwrap()
+        listener.close()
+        cfg.http2 = true
+        cfg.client_max_body_size = 200000
+        var reg = HandlerRegistry.new()
+        reg.register("echo", echo_len)
+        val router = AsyncRouter.new([LocationConfig(pattern: "/", match_type: "prefix", handler_type: "echo", root: "", proxy_pass: "", middlewares: [])])
+        var worker = Worker.create(0, cfg, router, build_default_pipeline(), reg, channel_new(), None).unwrap()
+        worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+        val client = TcpStream.connect(cfg.listen_addr).unwrap()
+        client.set_read_timeout(20)
+
+        val settings: [u8] = [0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        client.write_all(h2_connection_preface_bytes() + settings + headers_open(1))
+        var stream_window = 65535
+        var remaining = 100000
+        var total_stream_refill = 0
+        var wire: [u8] = []
+        var saw_data_reply = false
+        var rounds = 0
+        while rounds < 80 and not saw_data_reply:
+            if remaining > 0 and stream_window > 0:
+                val chunk = if remaining < 16384: remaining else: 16384
+                if chunk <= stream_window:
+                    remaining = remaining - chunk
+                    stream_window = stream_window - chunk
+                    client.write_all(data_frame(1, chunk, remaining == 0))
+            turn(worker)
+            match client.read(65536):
+                Ok(got):
+                    if got.len() > 0:
+                        wire = wire + got
+                Err(_): rounds = rounds + 1
+            val inc = window_updates_for(wire, 1)
+            if inc > total_stream_refill:
+                stream_window = stream_window + (inc - total_stream_refill)
+                total_stream_refill = inc
+            # Check if response DATA frame arrived with "len=100000"
+            var at = 0
+            while at + 9 <= wire.len():
+                val length = (wire[at].to_i64() * 256 + wire[at + 1].to_i64()) * 256 + wire[at + 2].to_i64()
+                if wire[at + 3] == 0u8 and wire[at + 8] == 1u8 and at + 9 + length <= wire.len():
+                    val body = text.from_bytes(wire.slice(at + 9, at + 9 + length))
+                    if body == "len=100000":
+                        saw_data_reply = true
+                at = at + 9 + length
+            rounds = rounds + 1
+
+        client.close()
+        worker.abort_start()
+        expect(remaining).to_equal(0)
+        expect(total_stream_refill >= 65536).to_equal(true)
+        expect(saw_data_reply).to_equal(true)

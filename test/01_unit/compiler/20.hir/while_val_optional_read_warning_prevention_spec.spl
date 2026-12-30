@@ -1,0 +1,54 @@
+# Prevention spec for while_val_over_builtin_read_of_optionals_stops_at_first_none_no_warning_2026-12-24
+#
+# Ensures W-WHILE-VAL-OPT-READ stays silent for:
+# - non-optional element lists ([i64]) and dicts (Dict<text, i64>)
+# - user functions and iterator/custom `next()` calls
+# - user struct/class methods named `pop`/`get`/`first`
+# - the recommended drain loop `while not xs.is_empty(): if val w = xs.pop(): ...`
+# - standalone `if val w = xs.pop(): ...`
+# And verifies it reports once per site for local `var xs: [i64?]`, struct
+# field `s.xs.pop()`, and `while val Some(w) = xs.pop():`.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn count_while_val_opt_warnings(source: text) -> i64:
+    val ast = parse_full_frontend(source, "wv_prev.spl", "wv_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("wv_prev.spl")
+    val _hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var count = 0
+    for msg in hir_lowering.diagnostic_messages:
+        if msg.contains("[W-WHILE-VAL-OPT-READ]"):
+            count = count + 1
+    count
+
+describe "W-WHILE-VAL-OPT-READ prevention":
+    it "is silent on non-optional lists and dicts":
+        val list_src = "fn drain(xs: [i64]) -> i64:\n    var total = 0\n    while val w = xs.pop():\n        total = total + w\n    while val a = xs.first():\n        total = total + a\n        break\n    while val b = xs.last():\n        total = total + b\n        break\n    while val c = xs.get(0):\n        total = total + c\n        break\n    while val d = xs.find(\\x: x > 0):\n        total = total + d\n        break\n    while val e = xs.min():\n        total = total + e\n        break\n    while val f = xs.max():\n        total = total + f\n        break\n    total\n"
+        expect(count_while_val_opt_warnings(list_src)).to_equal(0)
+        val dict_src = "fn read(d: Dict<text, i64>, k: text) -> i64:\n    var n = 0\n    while val v = d.get(k):\n        n = n + v\n        break\n    n\n"
+        expect(count_while_val_opt_warnings(dict_src)).to_equal(0)
+
+    it "is silent on user functions, next(), and user struct methods":
+        val user_fn_src = "fn next_item(xs: [i64?]) -> i64?:\n    None\nfn f(xs: [i64?]) -> i64:\n    var n = 0\n    while val w = next_item(xs):\n        n = n + w\n    n\n"
+        expect(count_while_val_opt_warnings(user_fn_src)).to_equal(0)
+        val iter_src = "struct Cursor:\n    items: [i64?]\n    fn next() -> i64?:\n        None\n    fn pop() -> i64?:\n        None\nfn f(c: Cursor) -> i64:\n    var n = 0\n    while val a = c.next():\n        n = n + a\n    while val b = c.pop():\n        n = n + b\n    n\n"
+        expect(count_while_val_opt_warnings(iter_src)).to_equal(0)
+
+    it "is silent on the recommended drain loop and standalone if val":
+        val safe_drain = "fn drain(xs: [i64?]) -> i64:\n    var total = 0\n    while not xs.is_empty():\n        if val w = xs.pop():\n            total = total + w\n    total\n"
+        expect(count_while_val_opt_warnings(safe_drain)).to_equal(0)
+        val if_val_only = "fn peek(xs: [i64?]) -> i64:\n    if val w = xs.first():\n        return w\n    0\n"
+        expect(count_while_val_opt_warnings(if_val_only)).to_equal(0)
+
+    it "warns for local var [i64?], struct field [i64?], and while val Some(w)":
+        val local_src = "fn f() -> i64:\n    var xs: [i64?] = [Some(1), None, Some(3)]\n    var n = 0\n    while val w = xs.pop():\n        n = n + w\n    n\n"
+        expect(count_while_val_opt_warnings(local_src)).to_equal(1)
+        val field_src = "struct Bag:\n    xs: [i64?]\nfn f(b: Bag) -> i64:\n    var n = 0\n    while val w = b.xs.pop():\n        n = n + w\n    n\n"
+        expect(count_while_val_opt_warnings(field_src)).to_equal(1)
+        val pat_src = "fn f(xs: [i64?]) -> i64:\n    var n = 0\n    while val Some(w) = xs.pop():\n        n = n + w\n    n\n"
+        expect(count_while_val_opt_warnings(pat_src)).to_equal(1)

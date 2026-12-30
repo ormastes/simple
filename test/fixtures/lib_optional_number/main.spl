@@ -1,0 +1,47 @@
+# Library code that tests an optional number for presence, with the number 3:
+# in a native program 3 is also the word for "none".
+# Give one part: query, udp or tcp. Native, from the repository root:
+#   simple native-build --source src/lib --entry-closure --entry <this file> -o OUT
+#   for p in query udp tcp; do timeout 10 OUT $p; done
+# A lost 3 ms timeout waits for ever: exit 124 in udp or tcp is the fault.
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinPair}
+use std.common.processing.db_join_u32_records.{processing_db_gather_joined_records}
+use std.nogc_sync_mut.database.sql.query_builder.{SelectQuery}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+use std.nogc_sync_mut.io_runtime.{get_args}
+
+fn row(name: text, good: bool):
+    print "{if good: "ok " else: "BAD"} {name}"
+
+fn query_part():
+    var rows = SelectQuery.from("t")
+    val (sql, params) = rows.limit(3).offset(3).build()
+    row("LIMIT 3 OFFSET 3 in the query", sql.contains("LIMIT ?") and sql.contains("OFFSET ?") and params.len() == 2)
+    val pairs = [ProcessingDbJoinPair(left: Some(3), right: None)]
+    row("outer join keeps left row 3", processing_db_gather_joined_records([10, 11, 12, 13], [20], pairs).is_ok())
+
+fn udp_part():
+    val socket = UdpSocket.bind("127.0.0.1:0").unwrap()
+    row("UDP timeout set", socket.set_read_timeout(Some(3)).is_ok())
+    row("UDP read ends", socket.recv_from(16).is_err())
+
+fn tcp_part():
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val stream = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+    row("TCP timeout set", stream.set_read_timeout(Some(3)).is_ok())
+    val got = stream.read(16)
+    row("TCP read ends", got.is_err() or got.unwrap().len() == 0)
+
+fn main() -> i64:
+    val part = get_args().last() ?? ""
+    if part == "query":
+        query_part()
+    else if part == "udp":
+        udp_part()
+    else if part == "tcp":
+        tcp_part()
+    else:
+        print "give one part: query, udp or tcp"
+        return 2
+    0

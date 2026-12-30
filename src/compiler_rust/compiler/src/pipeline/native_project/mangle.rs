@@ -293,7 +293,15 @@ fn requalify_enum_check_variant_ids(
 fn is_enum_helper_method(name: &str) -> bool {
     matches!(
         name,
-        "unwrap" | "unwrap_or" | "unwrap_err" | "expect" | "is_some" | "is_none" | "is_ok" | "is_err"
+        "unwrap"
+            | "unwrap_or"
+            | "unwrap_or_else"
+            | "unwrap_err"
+            | "expect"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
     )
 }
 
@@ -434,6 +442,46 @@ pub(super) fn method_owner_matches(candidate: &str, type_part: &str) -> bool {
 }
 
 pub(crate) use crate::mir::apply_native_abi_symbol_overrides as apply_abi_symbol_overrides;
+
+/// The result type of every direct call, in call order (`None` where the table
+/// does not know the callee). `types` is keyed by source names, so take this
+/// before `mangle_mir` renames the calls.
+pub(crate) fn callee_result_types(
+    mir: &crate::mir::MirModule,
+    types: &std::collections::HashMap<String, crate::hir::TypeId>,
+) -> Vec<Option<crate::hir::TypeId>> {
+    direct_callees(mir).map(|name| types.get(name).copied()).collect()
+}
+
+/// `callee_result_types` keyed by the names the same calls use now.
+/// `mangle_mir` renames calls in place and never adds, drops or reorders one.
+pub(crate) fn result_types_by_callee(
+    mir: &crate::mir::MirModule,
+    result_types: Vec<Option<crate::hir::TypeId>>,
+) -> std::collections::HashMap<String, crate::hir::TypeId> {
+    let count = direct_callees(mir).count();
+    debug_assert_eq!(count, result_types.len());
+    if count != result_types.len() {
+        return std::collections::HashMap::new();
+    }
+    direct_callees(mir)
+        .zip(result_types)
+        .filter_map(|(name, ty)| Some((name.to_string(), ty?)))
+        .collect()
+}
+
+fn direct_callees(mir: &crate::mir::MirModule) -> impl Iterator<Item = &str> {
+    use crate::mir::MirInst;
+    mir.functions
+        .iter()
+        .flat_map(|func| &func.blocks)
+        .flat_map(|block| &block.instructions)
+        .filter_map(|inst| match inst {
+            MirInst::Call { target, .. } => Some(target.name()),
+            MirInst::MethodCallStatic { func_name, .. } => Some(func_name.as_str()),
+            _ => None,
+        })
+}
 
 /// Apply name mangling to a MIR module for the LLVM backend.
 pub(crate) fn mangle_mir(
@@ -663,6 +711,15 @@ pub(crate) fn mangle_mir(
             mir.local_globals.insert(mangled.clone());
         } else {
             mir.local_globals.insert(name);
+        }
+    }
+
+    let old_dynamic = std::mem::take(&mut mir.dynamic_init_globals);
+    for name in old_dynamic {
+        if let Some(mangled) = local_global_mangled.get(&name) {
+            mir.dynamic_init_globals.insert(mangled.clone());
+        } else {
+            mir.dynamic_init_globals.insert(name);
         }
     }
 
@@ -986,6 +1043,62 @@ pub(crate) fn mangle_mir(
 /// (`codegen/instr/calls.rs` `compile_call`), next to the identical
 /// "ambiguous private global must be imported explicitly" check in
 /// `common_backend.rs` `declare_globals`.
+/// Fail closed when a bare function call or function-value reference targets a
+/// name provided by two or more star imports (`use a.*` + `use b.*`) with
+/// distinct definitions, unless this module defines the name itself (own
+/// function / extern / local global). Runs before backend mangling/codegen so
+/// both Cranelift and LLVM native builds refuse the ambiguous call instead of
+/// silently taking one import (bug
+/// `two_star_imports_of_one_name_pick_one_silently_2026-12-26`).
+pub(crate) fn reject_ambiguous_glob_call_targets(
+    mir: &crate::mir::MirModule,
+    glob_ambiguous: &std::collections::HashMap<String, Vec<String>>,
+    module_prefix: &str,
+) -> Result<(), String> {
+    if glob_ambiguous.is_empty() {
+        return Ok(());
+    }
+    use crate::mir::MirInst;
+    let local_defs: std::collections::HashSet<&str> = mir
+        .functions
+        .iter()
+        .filter(|f| !f.blocks.is_empty())
+        .map(|f| f.name.as_str())
+        .chain(mir.extern_fn_names.iter().map(|s| s.as_str()))
+        .chain(mir.local_globals.iter().map(|s| s.as_str()))
+        .collect();
+    let check_name = |name: &str, caller: &str| -> Result<(), String> {
+        if let Some(providers) = glob_ambiguous.get(name) {
+            if !local_defs.contains(name) && !is_runtime_or_builtin_name(name, &mir.extern_fn_names) {
+                return Err(format!(
+                    "ambiguous call to `{name}` in `{caller}`: {} glob imports of `{module_prefix}` \
+                     provide it ({}) and the module neither defines nor selectively imports it, so no \
+                     definition can be selected. Qualify the reference with a selective import \
+                     (`use <module>.{{{name}}}`) naming the intended definition, or rename the \
+                     duplicate definitions to unique names. \
+                     [compiler_cross_module_private_symbol_collision]",
+                    providers.len(),
+                    providers.join(", "),
+                ));
+            }
+        }
+        Ok(())
+    };
+    for func in &mir.functions {
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                match inst {
+                    MirInst::Call { target, .. } => check_name(target.name(), &func.name)?,
+                    MirInst::ClosureCreate { func_name, .. } => check_name(func_name, &func.name)?,
+                    MirInst::GlobalLoad { global_name, .. } => check_name(global_name, &func.name)?,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn reject_leaked_ambiguous_private_call_targets(
     mir: &crate::mir::MirModule,
     ambiguous_names: &std::collections::HashSet<String>,
@@ -1133,7 +1246,7 @@ fn resolve_call_target(
     if !lookup_name.contains('.')
         && matches!(
             lookup_name,
-            "unwrap" | "unwrap_or" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
+            "unwrap" | "unwrap_or" | "unwrap_or_else" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
         )
     {
         // Preserve bare enum-helper call targets so codegen can route them to the
@@ -1394,7 +1507,7 @@ fn resolve_method_call_static(
         if !has_type_qualifier
             && matches!(
                 method,
-                "unwrap" | "unwrap_or" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
+                "unwrap" | "unwrap_or" | "unwrap_or_else" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
             )
         {
             // Preserve enum helper method names when the receiver type could not be

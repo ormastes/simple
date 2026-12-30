@@ -8,8 +8,27 @@ use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestOption
 use app.test_runner.nogc_async_mut.test_executor_parsing.{find_simple_binary, build_child_args, make_result_from_output, parse_test_output}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
-use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
-use std.io_runtime.{shell}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout, eprint}
+use std.nogc_sync_mut.io.thread.{thread_sleep_ms}
+
+val _COMPOSITE_MAX_TIMEOUT_SECS: i64 = 86400
+
+fn _composite_timeout_ms(timeout_secs: i64, fallback_ms: i64) -> i64:
+    if timeout_secs <= 0:
+        return fallback_ms
+    if timeout_secs > _COMPOSITE_MAX_TIMEOUT_SECS:
+        return _COMPOSITE_MAX_TIMEOUT_SECS * 1000
+    timeout_secs * 1000
+
+fn _has_control_byte(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 0 or b == 10 or b == 13:
+            return true
+        i = i + 1
+    false
 use std.nogc_sync_mut.jit.jit_types.{JitBinary}
 use std.nogc_sync_mut.jit.jit_util.{hex_i64}
 use std.nogc_sync_mut.debug.remote.exec.types.{MemoryMap, Architecture}
@@ -136,7 +155,7 @@ fn run_test_file_baremetal_via_interpreter(file_path: text, options: TestOptions
     val setup_start = time_now_unix_micros()
     val binary = find_simple_binary()
     val child_args = build_child_args(file_path, options)
-    val timeout_ms = options.timeout * 1000
+    val timeout_ms = _composite_timeout_ms(options.timeout, 0)
     val setup_end = time_now_unix_micros()
     val setup_ms = (setup_end - setup_start) / 1000
 
@@ -192,14 +211,18 @@ fn run_test_file_baremetal_ghdl(file_path: text, options: TestOptions, elf_path:
     """Execute a prebuilt ELF on the RV32 GHDL semihosting runner."""
     val setup_start = time_now_unix_micros()
     val timeout_secs = if options.timeout <= 0: 30 else: options.timeout
+    if elf_path == "" or elf_path.starts_with("-") or _has_control_byte(elf_path):
+        return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
+            duration_ms: 0, setup_ms: 0, error: "Invalid ELF path for GHDL runner", timed_out: false, cached: false)
     val setup_end = time_now_unix_micros()
     val setup_ms = (setup_end - setup_start) / 1000
 
-    val timeout_ms = timeout_secs * 1000
+    val timeout_ms = _composite_timeout_ms(timeout_secs, 30000)
+    val clamped_secs = timeout_ms / 1000
     val test_start = time_now_unix_micros()
     val (stdout, stderr, exit_code) = process_run_timeout(
         "bash",
-        ["src/lib/nogc_async_mut_noalloc/baremetal/ghdl_runner.shs", elf_path, "--timeout={timeout_secs}"],
+        ["src/lib/nogc_async_mut_noalloc/baremetal/ghdl_runner.shs", elf_path, "--timeout={clamped_secs}"],
         timeout_ms
     )
     val test_end = time_now_unix_micros()
@@ -233,7 +256,7 @@ fn run_test_file_baremetal_qemu(file_path: text, options: TestOptions, arch: tex
     val setup_end = time_now_unix_micros()
     val setup_ms = (setup_end - setup_start) / 1000
 
-    val timeout_ms = options.timeout * 1000
+    val timeout_ms = _composite_timeout_ms(options.timeout, 0)
     val test_start = time_now_unix_micros()
     val (stdout, stderr, exit_code) = process_run_timeout(qemu_bin, qemu_args, timeout_ms)
     val test_end = time_now_unix_micros()
@@ -367,7 +390,7 @@ fn run_test_file_jit_stm32h7(file_path: text, source: text, options: TestOptions
     match readback_result:
         Err(msg):
             # Skipped in interpreter mode or hardware unavailable — log and continue
-            shell("echo 'SRAM readback skipped: {msg}' >&2")
+            eprint("SRAM readback skipped: {msg}")
         Ok(readback):
             var mismatch = false
             var idx = 0
@@ -426,7 +449,7 @@ fn run_test_file_jit_stm32h7(file_path: text, source: text, options: TestOptions
                 duration_ms: 0, setup_ms: setup_ms,
                 error: "JIT resume failed: {msg}", timed_out: false, cached: false)
 
-    shell("sleep 0.5")
+    thread_sleep_ms(500)
     val r0_result = stm32h7_read_register(0)
     val pc_after_result = stm32h7_read_register(15)
     val exec_end = time_now_unix_micros()

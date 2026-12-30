@@ -1,0 +1,90 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for generic class `Some(local)` / `Some(arg)` across types, consumers, and modules
+
+Prevents regressions of `native_generic_class_method_some_of_local_times_eight_2026-12-25`:
+- `first_val()` (`for v in self.hash.values(): return Some(v)`), `wrap_arg(d: T)`, `local_idx(k)`,
+  and chained internal calls (`self.wrap_arg(v)`)
+- Types: i64 (0, 3, -5, wide), f64, f32, bool, text, u64 (including > 2^60), and struct record
+- Consumers: `if val`, `??`, `.unwrap()`, `.is_some()`
+- Cross-module generic class import via `native_modules_output`
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val OPT_DEF =
+    "class Opt<T>:\n" +
+    "    hash: Dict<i64, T>\n" +
+    "impl Opt<T>:\n" +
+    "    fn first_val() -> T?:\n" +
+    "        for v in self.hash.values():\n" +
+    "            return Some(v)\n" +
+    "        None\n" +
+    "    fn wrap_arg(d: T) -> T?:\n" +
+    "        Some(d)\n" +
+    "    fn local_idx(k: i64) -> T?:\n" +
+    "        val v = self.hash[k]\n" +
+    "        Some(v)\n" +
+    "    fn chain_wrap(k: i64) -> T?:\n" +
+    "        val v = self.hash[k]\n" +
+    "        self.wrap_arg(v)\n"
+
+describe "generic class Some(local) / Some(arg) prevention":
+    if host_os() != "linux":
+        skip("preserves values across all types and cross-module imports natively", "the link line uses Linux linker flags")
+    else:
+        it "preserves values across i64, f64, f32, bool, text, u64, and struct natively":
+            val src =
+                "struct Item:\n" +
+                "    id: i64\n" +
+                "    tag: text\n" +
+                OPT_DEF +
+                "fn main() -> i64:\n" +
+                "    val oi = Opt(hash: \{1: 3, 2: 0, 3: -5, 4: 1099511627776\})\n" +
+                "    val iv = if val x = oi.local_idx(1): x + 10 else: -1\n" +
+                "    print(\"i:\{oi.local_idx(1) ?? 9}|\{oi.local_idx(2) ?? 9}|\{oi.local_idx(3) ?? 9}|\{oi.local_idx(4) ?? 9}|\{oi.wrap_arg(5).unwrap()}|\{oi.chain_wrap(1) ?? 9}|\{iv}\")\n" +
+                "    val of = Opt(hash: \{1: 1.5, 2: -0.25, 3: 0.0\})\n" +
+                "    print(\"f:\{of.local_idx(1) ?? 9.0}|\{of.local_idx(2) ?? 9.0}|\{of.local_idx(3) ?? 9.0}|\{of.wrap_arg(2.5) ?? 9.0}|\{of.chain_wrap(1) ?? 9.0}\")\n" +
+                "    val hf32: Dict<i64, f32> = \{1: 2.5\}\n" +
+                "    val of32 = Opt(hash: hf32)\n" +
+                "    print(\"f32:\{of32.local_idx(1)}|\{of32.wrap_arg(3.5f32)}\")\n" +
+                "    val ob = Opt(hash: \{1: true, 2: false\})\n" +
+                "    print(\"b:\{ob.local_idx(1) ?? false}|\{ob.local_idx(2) ?? true}|\{ob.wrap_arg(true) ?? false}|\{ob.wrap_arg(false) ?? true}\")\n" +
+                "    val ot = Opt(hash: \{1: \"ok\", 2: \"\"})\n" +
+                "    print(\"t:\{ot.local_idx(1) ?? \"no\"}|[\{ot.local_idx(2) ?? \"no\"}]|\{ot.wrap_arg(\"hi\") ?? \"no\"}|\{ot.chain_wrap(1) ?? \"no\"}\")\n" +
+                "    val hu: Dict<i64, u64> = \{1: 3u64, 2: 9000000000000000000u64\}\n" +
+                "    val ou = Opt(hash: hu)\n" +
+                "    print(\"u:\{ou.local_idx(1)}|\{ou.local_idx(2)}|\{ou.wrap_arg(7u64)}\")\n" +
+                "    val or_ = Opt(hash: \{1: Item(id: 7, tag: \"a\")\})\n" +
+                "    val r1 = or_.local_idx(1).unwrap()\n" +
+                "    val r2 = or_.wrap_arg(Item(id: 8, tag: \"b\")).unwrap()\n" +
+                "    val r3 = or_.first_val().unwrap()\n" +
+                "    print(\"r:\{r1.id}:\{r1.tag}|\{r2.id}:\{r2.tag}|\{r3.id}:\{r3.tag}\")\n" +
+                "    0\n"
+            val expected =
+                "i:3|0|-5|1099511627776|5|3|13\n" +
+                "f:1.5|-0.25|0.0|2.5|1.5\n" +
+                "f32:2.5|3.5\n" +
+                "b:true|false|true|false\n" +
+                "t:ok|[]|hi|ok\n" +
+                "u:3|9000000000000000000|7\n" +
+                "r:7:a|8:b|7:a\n"
+            expect(native_program_output(src, "c7_some_local_prevention")).to_equal(expected)
+
+        it "preserves values across cross-module generic class calls natively":
+            val lib_src = "export Opt\n\n" + OPT_DEF
+            val main_src =
+                "use c7_sl_lib.\{Opt\}\n" +
+                "fn main() -> i64:\n" +
+                "    val oi = Opt(hash: \{1: 3\})\n" +
+                "    val of = Opt(hash: \{1: 1.5\})\n" +
+                "    val ot = Opt(hash: \{1: \"ok\"})\n" +
+                "    print(\"\{oi.first_val()} \{oi.wrap_arg(5)} \{oi.local_idx(1)} \{of.wrap_arg(2.5)} \{of.local_idx(1)} \{ot.wrap_arg(\"hi\")} \{ot.local_idx(1)}\")\n" +
+                "    0\n"
+            expect(native_modules_output(["c7_sl_lib", "c7_sl_main"], [lib_src, main_src], "c7_some_local_modules")).to_equal("3 5 3 2.5 1.5 hi ok\n")

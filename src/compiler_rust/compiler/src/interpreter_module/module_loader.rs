@@ -319,48 +319,75 @@ fn slice_contains_ident(text: &str, ident: &str) -> bool {
 }
 
 fn source_reexports_any_name(source: &str, requested_names: &[String]) -> bool {
-    if !source.contains("export") {
+    if !source.contains("export") && !source.contains("pub use") {
         return false;
     }
-    let mut in_braced_export_use = false;
+    let mut in_braced_reexport = false;
+    let mut in_comma_reexport = false;
     for line in source.lines() {
         let code = line.split('#').next().unwrap_or("");
         let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if !in_braced_export_use {
-            let Some(after_export) = trimmed.strip_prefix("export") else {
-                continue;
-            };
-            if !after_export.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let after_export = after_export.trim_start();
-            let Some(after_use) = after_export.strip_prefix("use") else {
-                continue;
-            };
-            if !after_use.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let body = after_use.trim_start();
-            if body.contains(".*")
-                || requested_names.iter().any(|name| slice_contains_ident(body, name))
-            {
-                return true;
-            }
-            if body.contains('{') && !body.contains('}') {
-                in_braced_export_use = true;
-            }
-        } else {
+        if in_braced_reexport {
             if trimmed.contains(".*")
                 || requested_names.iter().any(|name| slice_contains_ident(trimmed, name))
             {
                 return true;
             }
             if trimmed.contains('}') {
-                in_braced_export_use = false;
+                in_braced_reexport = false;
             }
+            continue;
+        }
+        if in_comma_reexport {
+            if trimmed.contains(".*")
+                || requested_names.iter().any(|name| slice_contains_ident(trimmed, name))
+            {
+                return true;
+            }
+            in_comma_reexport = trimmed.ends_with(',');
+            continue;
+        }
+        let body = if let Some(after_export) = trimmed.strip_prefix("export") {
+            if !after_export.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let after_export = after_export.trim_start();
+            if let Some(after_use) = after_export.strip_prefix("use") {
+                if after_use.starts_with(char::is_whitespace) {
+                    after_use.trim_start()
+                } else {
+                    after_export
+                }
+            } else {
+                after_export
+            }
+        } else if let Some(after_pub) = trimmed.strip_prefix("pub") {
+            if !after_pub.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let after_pub = after_pub.trim_start();
+            let Some(after_use) = after_pub.strip_prefix("use") else {
+                continue;
+            };
+            if !after_use.starts_with(char::is_whitespace) {
+                continue;
+            }
+            after_use.trim_start()
+        } else {
+            continue;
+        };
+        if body.contains(".*")
+            || requested_names.iter().any(|name| slice_contains_ident(body, name))
+        {
+            return true;
+        }
+        if body.contains('{') && !body.contains('}') {
+            in_braced_reexport = true;
+        } else if body.ends_with(',') {
+            in_comma_reexport = true;
         }
     }
     false
@@ -933,7 +960,8 @@ fn fn_visibility_outcome(name: &str, owner: &Arc<str>, current: &str) -> FnVisib
     // `check_private_use_names`, where `_`-prefixed names are exempted from
     // the exemption). This evaluator is dir-agnostic on purpose.
     let owner_clean = clean_visibility_path(owner);
-    if private_import_is_baselined(Path::new(&owner_clean), name) {
+    let current_clean = clean_visibility_path(current);
+    if private_import_is_baselined(Path::new(&owner_clean), name, Path::new(&current_clean)) {
         return FnVisibilityOutcome::Allowed;
     }
     let is_friend = is_declared_friend_path(&policy.friends, current);
@@ -1204,7 +1232,7 @@ fn check_private_use_name_list(
         } else if has_policy {
             fn_visibility_outcome(name, &owner_key, &importer_str)
         } else if provided.private_fns.contains(name) {
-            if private_import_is_baselined(module_path, name) {
+            if private_import_is_baselined(module_path, name, importer) {
                 FnVisibilityOutcome::Allowed
             } else {
                 FnVisibilityOutcome::Private
@@ -1214,7 +1242,7 @@ fn check_private_use_name_list(
         };
         if matches!(outcome, FnVisibilityOutcome::Allowed) {
             if (provided.private_fns.contains(name) || lookup_owner_policy(&owner_key).is_some_and(|p| p.private_fns.contains(name)))
-                && private_import_is_baselined(module_path, name)
+                && private_import_is_baselined(module_path, name, importer)
                 && !simple_common::tool_closure_quiet::tool_closure_quiet()
                 && !use_warning_seen(format!("priv\u{1}{}\u{1}{}\u{1}{}", module_path.display(), name, importer.display()))
             {
@@ -1259,45 +1287,56 @@ const PRIVATE_IMPORT_BASELINE: &str = "scripts/check/private_import_baseline.txt
 
 /// Repo-root-relative, `/`-separated form of `module_path` plus the baseline
 /// entries of the repo that contains it. Only the baseline at the repository
-/// root counts; a module outside any repo (a scratch fixture) has no baseline,
-/// so every private import of it is "new".
-fn private_import_baseline_for(module_path: &Path) -> Option<(String, Arc<std::collections::HashSet<String>>)> {
+/// root counts. Outside any repo the baseline of an installed package counts
+/// for imports between the package's own files (`private_import_package_root`);
+/// every other private import there is "new".
+fn private_import_baseline_for(
+    module_path: &Path,
+    importer: &Path,
+) -> Option<(String, Arc<std::collections::HashSet<String>>)> {
     static CACHE: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<std::collections::HashSet<String>>>>> =
         OnceLock::new();
     let abs = std::fs::canonicalize(module_path).unwrap_or_else(|_| module_path.to_path_buf());
-    let mut dir = abs.parent();
-    while let Some(d) = dir {
-        // Only the baseline at the REPOSITORY ROOT (the first ancestor holding a
-        // `.git` entry) counts; a nested copy cannot whitelist pairs.
-        if !d.join(".git").exists() {
-            dir = d.parent();
-            continue;
-        }
-        let candidate = d.join(PRIVATE_IMPORT_BASELINE);
-        if !candidate.is_file() {
-            return None;
-        }
-        {
-            let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-            let set = {
-                let mut guard = cache.lock().ok()?;
-                guard
-                    .entry(d.to_path_buf())
-                    .or_insert_with(|| {
-                        let text = fs::read_to_string(&candidate).unwrap_or_default();
-                        Arc::new(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
-                    })
-                    .clone()
-            };
-            let rel = abs.strip_prefix(d).ok()?.to_string_lossy().replace('\\', "/");
-            return Some((rel, set));
-        }
+    // Only the baseline at the REPOSITORY ROOT (the first ancestor holding a
+    // `.git` entry) counts; a nested copy cannot whitelist pairs.
+    let root = match abs.ancestors().skip(1).find(|d| d.join(".git").exists()) {
+        Some(repo) => repo,
+        None => private_import_package_root(&abs, importer)?,
+    };
+    let candidate = root.join(PRIVATE_IMPORT_BASELINE);
+    if !candidate.is_file() {
+        return None;
     }
-    None
+    let set = CACHE
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?
+        .entry(root.to_path_buf())
+        .or_insert_with(|| {
+            let text = fs::read_to_string(&candidate).unwrap_or_default();
+            Arc::new(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        })
+        .clone();
+    let rel = abs.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+    Some((rel, set))
 }
 
-fn private_import_is_baselined(module_path: &Path, name: &str) -> bool {
-    match private_import_baseline_for(module_path) {
+/// Root of the installed package (no `.git`) that holds both files: the first
+/// ancestor of `module_abs` carrying the baseline. A baseline key does not name
+/// the importer, so it excuses only the package's own sources (`src/`,
+/// `examples/`); a program elsewhere is still refused. Mirror of the
+/// self-hosted `private_import_package_root`.
+fn private_import_package_root<'a>(module_abs: &'a Path, importer: &Path) -> Option<&'a Path> {
+    let root = module_abs.ancestors().skip(1).find(|d| d.join(PRIVATE_IMPORT_BASELINE).is_file())?;
+    let importer_abs = std::fs::canonicalize(importer).ok()?;
+    ["src", "examples"]
+        .iter()
+        .any(|tree| importer_abs.starts_with(root.join(tree)))
+        .then_some(root)
+}
+
+fn private_import_is_baselined(module_path: &Path, name: &str, importer: &Path) -> bool {
+    match private_import_baseline_for(module_path, importer) {
         Some((rel, set)) => set.contains(&format!("{rel}|{name}")),
         None => false,
     }
@@ -3764,6 +3803,51 @@ mod private_fn_visibility_tests {
         assert!(check("scripts/check/tool.spl").is_err());
     }
 
+    /// private_stdlib_imports_refused_outside_baseline_checkout_2026-12-23: a
+    /// package has no `.git`; its baseline excuses only its own files.
+    #[test]
+    fn package_baseline_excuses_only_the_packages_own_files() {
+        let base = std::env::temp_dir().join(format!("simple_pkg_baseline_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let put = |rel: &str, text: &str| {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for pkg in ["pkg", "repo/pkg"] {
+            put(&format!("{pkg}/{}", super::PRIVATE_IMPORT_BASELINE), "src/lib/a/p.spl|listed\n");
+            put(&format!("{pkg}/src/lib/a/p.spl"), "");
+            put(&format!("{pkg}/src/lib/b/u.spl"), "");
+        }
+        put("repo/.git/HEAD", "");
+        put("pkg/examples/e.spl", "");
+        put("pkg/main.spl", "");
+        put("user/main.spl", "");
+        let allowed = |module: &str, name: &str, importer: &str| {
+            super::check_private_use_name_list(
+                &[name.to_string()],
+                Some(&base.join(importer)),
+                &base.join(module),
+                "lib.a.p",
+                &provided_with_private(&["listed", "unlisted"]),
+            )
+            .is_ok()
+        };
+        let module = "pkg/src/lib/a/p.spl";
+        assert!(allowed(module, "listed", "pkg/src/lib/b/u.spl"));
+        assert!(allowed(module, "listed", "pkg/examples/e.spl"));
+        assert!(!allowed(module, "unlisted", "pkg/src/lib/b/u.spl"));
+        assert!(!allowed(module, "listed", "user/main.spl"));
+        assert!(!allowed(module, "listed", "pkg/main.spl"));
+        assert!(!allowed("repo/pkg/src/lib/a/p.spl", "listed", "repo/pkg/src/lib/b/u.spl"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("user/main.spl"), base.join("pkg/examples/link.spl")).unwrap();
+            assert!(!allowed(module, "listed", "pkg/examples/link.spl"));
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn same_directory_sibling_and_pub_names_are_allowed() {
         let u = use_of("use app.lib_mod.{secret_helper}
@@ -3960,6 +4044,8 @@ thread_local! {
 pub(crate) struct ClosureOriginGuard {
     origin: Option<bool>,
     top_level: Option<Option<Arc<str>>>,
+    /// `CURRENT_EXEC_MODULE` before a closure written in another module ran.
+    exec: Option<Option<Arc<str>>>,
 }
 
 impl ClosureOriginGuard {
@@ -3969,7 +4055,7 @@ impl ClosureOriginGuard {
         let top_level = origin_is_test
             .is_none()
             .then(|| TOP_LEVEL_MODULE.with(|c| c.borrow_mut().take()));
-        ClosureOriginGuard { origin, top_level }
+        ClosureOriginGuard { origin, top_level, exec: None }
     }
 
     /// Top-level code of module `module_path` (an imported module's
@@ -3981,18 +4067,29 @@ impl ClosureOriginGuard {
         let origin = CLOSURE_ORIGIN_IS_TEST.with(|c| c.replace(Some(module_path.is_some_and(is_test_file_path))));
         let key = module_path.map(|p| super::module_cache::module_owner_key(Path::new(p)));
         let top_level = Some(TOP_LEVEL_MODULE.with(|c| c.replace(key)));
-        ClosureOriginGuard { origin, top_level }
+        ClosureOriginGuard { origin, top_level, exec: None }
     }
 
     /// A closure body (lambda, block closure, owner-less nested `fn`) runs as
     /// the module that wrote it: its captured env's stamps (`stamp_closure_origin`).
+    /// Its private functions, imports and module variables are the writer's,
+    /// whoever runs it
+    /// (seed_closure_runs_names_of_the_module_that_calls_it_2026-12-24).
     /// An unstamped env leaves the caller to the invoking frame.
     pub(crate) fn enter_closure(env: &Env) -> Self {
         let origin = CLOSURE_ORIGIN_IS_TEST.with(|c| c.replace(Some(env.closure_in_test())));
         let top_level = env
             .closure_caller()
             .map(|caller| TOP_LEVEL_MODULE.with(|c| c.replace(Some(Arc::clone(caller)))));
-        ClosureOriginGuard { origin, top_level }
+        let exec = env.closure_caller().and_then(|caller| {
+            let owner = exec_owner_of(caller);
+            crate::interpreter::CURRENT_EXEC_MODULE.with(|c| {
+                let mut current = c.borrow_mut();
+                // Same module: keep `None` (the entry's top level) as it is.
+                (current.as_deref().unwrap_or("<entry>") != &*owner).then(|| current.replace(owner))
+            })
+        });
+        ClosureOriginGuard { origin, top_level, exec }
     }
 
     /// An owned fn body run without a named frame (a decorator applied as a
@@ -4009,7 +4106,7 @@ impl ClosureOriginGuard {
             Arc::from(owner)
         };
         let top_level = Some(TOP_LEVEL_MODULE.with(|c| c.replace(Some(caller))));
-        ClosureOriginGuard { origin, top_level }
+        ClosureOriginGuard { origin, top_level, exec: None }
     }
 }
 
@@ -4019,6 +4116,24 @@ impl Drop for ClosureOriginGuard {
         if let Some(prev) = self.top_level.take() {
             TOP_LEVEL_MODULE.with(|c| *c.borrow_mut() = prev);
         }
+        if let Some(prev) = self.exec.take() {
+            crate::interpreter::CURRENT_EXEC_MODULE.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+}
+
+/// `caller` (a `private_call_caller` key) as `CURRENT_EXEC_MODULE` and
+/// `FUNCTION_MODULE_OWNER` spell it: the entry file is `<entry>` there.
+pub(crate) fn exec_owner_of(caller: &Arc<str>) -> Arc<str> {
+    let is_entry = crate::interpreter::CURRENT_FILE.with(|c| {
+        c.borrow()
+            .as_deref()
+            .is_some_and(|entry| super::module_cache::module_owner_key(entry) == *caller)
+    });
+    if is_entry {
+        Arc::from("<entry>")
+    } else {
+        Arc::clone(caller)
     }
 }
 
@@ -4291,10 +4406,13 @@ mod private_call_visibility_tests {
                     let _closure = ClosureOriginGuard::enter_closure(&written);
                     assert_eq!(slashes(&private_call_caller()), "/zz_fx_caller/src/app/sub/lamlib.spl", "closure writer");
                     {
-                        // ... and a named fn it calls is that fn's owner again.
+                        // ... and a named fn it calls is that fn's owner again
+                        // (its frame sets the module first and restores it).
+                        set_owner(Some("/zz_fx_caller/src/app/runner/run.spl"));
                         let _named = ClosureOriginGuard::enter(None);
                         assert_eq!(slashes(&private_call_caller()), "/zz_fx_caller/src/app/runner/run.spl", "no leak");
                     }
+                    set_owner(Some("/zz_fx_caller/src/app/sub/lamlib.spl"));
                     let _owned = ClosureOriginGuard::enter_owned("/zz_fx_caller/src/app/sub/deco.spl");
                     assert_eq!(slashes(&private_call_caller()), "/zz_fx_caller/src/app/sub/deco.spl", "decorator owner");
                 }
@@ -4548,5 +4666,55 @@ mod private_call_visibility_tests {
         .unwrap();
         assert_eq!(rev_env.get("a"), Some(&crate::value::Value::Int(1)));
         assert_eq!(rev_env.get("b"), Some(&crate::value::Value::Int(2)));
+    }
+
+    #[test]
+    fn bare_export_facade_resolves_sibling_bare_and_pub_use_reexports() {
+        // Bug: std_init_bare_export_of_reexported_name_unbound_2026-12-22.
+        // Put the defining module in a separate `inner/` directory so `pkg/reexporter.spl`
+        // is the ONLY sibling of `pkg/__init__.spl` that surfaces `leaf_a`, `leaf_b`, `leaf_c`.
+        use std::fs;
+        use simple_parser::Parser;
+
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::module_cache::clear_module_cache();
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = tmp.path().join("inner");
+        let pkg = tmp.path().join("pkg");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            inner.join("leaf.spl"),
+            "fn leaf_a() -> i64:\n    11\nfn leaf_b() -> i64:\n    22\nfn leaf_c() -> i64:\n    33\nexport leaf_a, leaf_b, leaf_c\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("reexporter.spl"),
+            concat!(
+                "use inner.leaf.{leaf_a}\n",
+                "export leaf_a\n",
+                "pub use inner.leaf.{leaf_b}\n",
+                "export use inner.leaf.{\n",
+                "    leaf_c,\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(pkg.join("__init__.spl"), "export leaf_a, leaf_b, leaf_c\n").unwrap();
+
+        let main_path = tmp.path().join("main.spl");
+        let main_src = "use pkg.{leaf_a, leaf_b, leaf_c}\nval total = leaf_a() + leaf_b() + leaf_c()\n";
+        fs::write(&main_path, main_src).unwrap();
+
+        let items = Parser::new(main_src).parse().unwrap().items;
+        let (env, _, _, _, _) = super::evaluate_module_exports(
+            &items,
+            Some(&main_path),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(env.get("total"), Some(&crate::value::Value::Int(66)));
     }
 }

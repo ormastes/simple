@@ -1,0 +1,247 @@
+"""
+# Directory Manifest Parser and Visibility Prevention Specification
+
+Prevention coverage for `type_domain_resolver_directory_manifest_never_read_2026-12-24`:
+verifies `__init__.spl` manifest parsing (`mod`, `pub mod`, `export use`, `common use`,
+`#[bypass]` / `@bypass`, `#[no_prelude]` / `@no_prelude`, comments, multi-line groups,
+nested facades, private child access enforcement, and fail-closed error handling).
+"""
+# @req REQ-SSPEC-COMPILER
+
+use std.spipe.*
+use compiler.loader.module_resolver.types.{
+    ModuleResolver, ModulePath, Capability, ManifestImportTarget,
+    moduleresolver_new, resolvedmodule_directory
+}
+use compiler.loader.module_resolver.manifest
+use compiler.loader.module_resolver.resolution
+use compiler.common.dependency.visibility.{Visibility, AccessPolicy, SymbolName, check_access}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+
+fn _make_temp_root(tag: text) -> text:
+    val root = "/tmp/simple_dir_manifest_spec_" + tag
+    dir_remove_all(root)
+    dir_create_all(root)
+    root
+
+describe "directory manifest parser":
+    it "parses mod, pub mod, export use single/group/aliased/glob, common use, comments, and blank lines":
+        val resolver = moduleresolver_new("/workspace", "/workspace/src")
+        val src = """
+# Top-level directory comment
+mod http
+
+pub mod router   # public child module
+mod internal     # private helper module
+
+common use crate.core.base.*
+common use crate.core.types.{Error, Result}
+
+export use router.Router
+export use router.{Request, Response as Resp}
+export use router.Client:HttpClient
+export use http.*
+
+auto import router.route
+"""
+        match resolver.parse_manifest(src, "/workspace/src/http"):
+            case Err(e):
+                fail("expected manifest to parse cleanly, got: {e}")
+            case Ok(manifest):
+                expect(manifest.name).to_equal("http")
+                expect(manifest.is_bypass).to_equal(false)
+                expect(manifest.child_modules.len()).to_equal(2)
+                expect(manifest.child_modules[0].name).to_equal("router")
+                expect(manifest.child_modules[0].visibility).to_equal(Visibility.Public)
+                expect(manifest.child_modules[1].name).to_equal("internal")
+                expect(manifest.child_modules[1].visibility).to_equal(Visibility.Private)
+                expect(manifest.common_uses.len()).to_equal(2)
+                expect(manifest.exports.len()).to_equal(4)
+                expect(manifest.auto_imports.len()).to_equal(1)
+                expect(manifest.auto_imports[0].macro_name).to_equal("route")
+
+                val exports = manifest.exported_names()
+                expect(exports.contains("Router")).to_equal(true)
+                expect(exports.contains("Request")).to_equal(true)
+                expect(exports.contains("Resp")).to_equal(true)
+                expect(exports.contains("HttpClient")).to_equal(true)
+                expect(exports.contains("router")).to_equal(true)
+                expect(exports.contains("internal")).to_equal(false)
+
+    it "parses multi-line export use brace groups with trailing commas":
+        val resolver = moduleresolver_new("/workspace", "/workspace/src")
+        val src = "mod api\npub mod v1\nexport use api.v1.{\n    Alpha,\n    Beta,\n}\n"
+        match resolver.parse_manifest(src, "/workspace/src/api"):
+            case Err(e):
+                fail("expected multi-line export group to parse, got: {e}")
+            case Ok(manifest):
+                val exports = manifest.exported_names()
+                expect(exports.contains("Alpha")).to_equal(true)
+                expect(exports.contains("Beta")).to_equal(true)
+                expect(exports.contains("v1")).to_equal(true)
+
+    it "parses #[bypass], @bypass, #[no_prelude], and @no_prelude attributes":
+        val resolver = moduleresolver_new("/workspace", "/workspace/src")
+
+        val bypass_bracket = "#[bypass]\n#[no_prelude]\nmod lib\npub mod io\n"
+        match resolver.parse_manifest(bypass_bracket, "/workspace/src/lib"):
+            case Err(e):
+                fail("expected #[bypass]/#[no_prelude] manifest to parse, got: {e}")
+            case Ok(m):
+                expect(m.is_bypass).to_equal(true)
+                expect(m.is_no_prelude()).to_equal(true)
+                expect(m.access_policy()).to_equal(AccessPolicy.Bypass)
+                expect(check_access(m.to_tracker_visibility_manifest(), m.access_policy(), SymbolName.new("anything"))).to_equal(true)
+                expect(m.child_modules.len()).to_equal(1)
+
+        val bypass_at = "@bypass\n@no_prelude\npub mod core\n"
+        match resolver.parse_manifest(bypass_at, "/workspace/src/prelude"):
+            case Err(e):
+                fail("expected @bypass/@no_prelude manifest to parse, got: {e}")
+            case Ok(m):
+                expect(m.is_bypass).to_equal(true)
+                expect(m.is_no_prelude()).to_equal(true)
+                expect(m.is_child_public("core")).to_equal(true)
+
+    it "enforces nested facade exports, private child access, and common use inheritance on disk":
+        val root = _make_temp_root("nested_facade")
+        val src_root = root + "/src"
+        val outer_dir = src_root + "/type"
+        val inner_dir = outer_dir + "/simple_lang"
+        dir_create_all(inner_dir)
+
+        expect(file_write(
+            outer_dir + "/__init__.spl",
+            "mod type\npub mod simple_lang\nmod secret_domain\ncommon use crate.core.prelude.*\nexport use type.simple_lang\n"
+        )).to_equal(true)
+        expect(file_write(
+            inner_dir + "/__init__.spl",
+            "mod simple_lang\npub mod I64\npub mod Text\nmod internal\ncommon use crate.type.base.*\nexport use type.simple_lang.*\n"
+        )).to_equal(true)
+        expect(file_write(inner_dir + "/I64.spl", "type I64 = i64\n")).to_equal(true)
+        expect(file_write(inner_dir + "/Text.spl", "type Text = text\n")).to_equal(true)
+        expect(file_write(inner_dir + "/internal.spl", "type Hidden = i64\n")).to_equal(true)
+
+        var resolver = moduleresolver_new(root, src_root)
+
+        # Load outer and inner manifests (and verify cache hit on second call)
+        val outer_m = match resolver.load_manifest(outer_dir):
+            case Ok(m): m
+            case Err(e):
+                dir_remove_all(root)
+                fail("failed to load outer manifest: {e}")
+        val inner_m = match resolver.load_manifest(inner_dir):
+            case Ok(m): m
+            case Err(e):
+                dir_remove_all(root)
+                fail("failed to load inner manifest: {e}")
+        val inner_cached = match resolver.load_manifest(inner_dir):
+            case Ok(m): m
+            case Err(e):
+                dir_remove_all(root)
+                fail("failed to load cached inner manifest: {e}")
+        expect(inner_cached.name).to_equal("simple_lang")
+
+        # Verify on-demand get_exports when ResolvedModule.manifest is None
+        val resolved_inner = resolvedmodule_directory(
+            inner_dir + "/__init__.spl",
+            ModulePath(segments: ["type", "simple_lang"]),
+            None
+        )
+        match resolver.get_exports(resolved_inner):
+            case Err(e):
+                dir_remove_all(root)
+                fail("get_exports failed on disk facade: {e}")
+            case Ok(exports):
+                expect(exports.contains("I64")).to_equal(true)
+                expect(exports.contains("Text")).to_equal(true)
+                expect(exports.contains("internal")).to_equal(false)
+
+        # Verify private child access enforcement at both facade levels
+        match resolver.check_child_module_access(outer_dir, "simple_lang"):
+            case Ok(allowed): expect(allowed).to_equal(true)
+            case Err(e):
+                dir_remove_all(root)
+                fail("expected public nested facade simple_lang to be accessible: {e}")
+
+        match resolver.check_child_module_access(outer_dir, "secret_domain"):
+            case Ok(_):
+                dir_remove_all(root)
+                fail("expected private child secret_domain to be denied")
+            case Err(e):
+                expect("{e}").to_contain("private child module `secret_domain`")
+
+        match resolver.check_child_module_access(inner_dir, "I64"):
+            case Ok(allowed): expect(allowed).to_equal(true)
+            case Err(e):
+                dir_remove_all(root)
+                fail("expected public child I64 to be accessible: {e}")
+
+        match resolver.check_child_module_access(inner_dir, "internal"):
+            case Ok(_):
+                dir_remove_all(root)
+                fail("expected private child internal to be denied")
+            case Err(e):
+                expect("{e}").to_contain("private child module `internal`")
+
+        # Verify common_uses collected walking up from inner file to source_root
+        val inherited_uses = resolver.get_common_uses(inner_dir + "/I64.spl")
+        expect(inherited_uses.len()).to_equal(2)
+
+        # Verify formal visibility model enforcement
+        expect(resolver.effective_visibility(outer_m, "secret_domain", "Secret", Visibility.Public)).to_equal(Visibility.Private)
+        expect(resolver.effective_visibility(inner_m, "I64", "I64", Visibility.Public)).to_equal(Visibility.Public)
+        expect(resolver.effective_visibility(inner_m, "internal", "Hidden", Visibility.Public)).to_equal(Visibility.Private)
+
+        dir_remove_all(root)
+
+    it "fails closed on malformed manifest directives and unreadable/missing manifest files":
+        val resolver = moduleresolver_new("/workspace", "/workspace/src")
+
+        # Unexpected/malformed directive
+        match resolver.parse_manifest("not_a_directive foo bar\n", "/workspace/src/bad"):
+            case Ok(_): fail("expected malformed directive to fail")
+            case Err(e): expect("{e}").to_contain("malformed directory manifest")
+
+        # Invalid module identifier
+        match resolver.parse_manifest("pub mod 123bad\n", "/workspace/src/bad"):
+            case Ok(_): fail("expected invalid pub mod identifier to fail")
+            case Err(e): expect("{e}").to_contain("invalid module name")
+
+        # Unclosed brace group
+        match resolver.parse_manifest("export use foo.{\n    Bar,\n", "/workspace/src/bad"):
+            case Ok(_): fail("expected unclosed brace group to fail")
+            case Err(e): expect("{e}").to_contain("unclosed brace")
+
+        # Unclosed attribute bracket
+        match resolver.parse_manifest("#[bypass\nmod bad\n", "/workspace/src/bad"):
+            case Ok(_): fail("expected unclosed attribute to fail")
+            case Err(e): expect("{e}").to_contain("unclosed attribute")
+
+        # Unknown capability in requires
+        match resolver.parse_manifest("requires [pure, teleport]\n", "/workspace/src/bad"):
+            case Ok(_): fail("expected unknown capability to fail")
+            case Err(e): expect("{e}").to_contain("unknown capability")
+
+        # Missing manifest file when get_exports loads on demand
+        val missing_resolved = resolvedmodule_directory(
+            "/tmp/simple_nonexistent_dir_manifest_xyz/__init__.spl",
+            ModulePath(segments: ["missing"]),
+            None
+        )
+        match resolver.get_exports(missing_resolved):
+            case Ok(_): fail("expected unreadable/missing __init__.spl to fail")
+            case Err(e): expect("{e}").to_contain("failed to read file")
+
+        # Directory standing where __init__.spl file should be (unreadable as file)
+        val root = _make_temp_root("unreadable_init")
+        dir_create_all(root + "/__init__.spl")
+        var mut_resolver = moduleresolver_new(root, root)
+        match mut_resolver.load_manifest(root):
+            case Ok(_):
+                dir_remove_all(root)
+                fail("expected directory-as-__init__.spl to fail closed")
+            case Err(e):
+                expect("{e}").to_contain("failed to read file")
+        dir_remove_all(root)

@@ -23,6 +23,8 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 # shellcheck source=../lib/host.shs
 . "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+# shellcheck source=./lib/cc-link-guard.shs
+. "$SCRIPT_DIR/lib/cc-link-guard.shs"
 
 ALL_CROSS_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 EXTENDED_CROSS_PLATFORMS="$ALL_CROSS_PLATFORMS linux-i686 linux-armv7"
@@ -49,7 +51,7 @@ Options:
   --reuse-debug-bin <file>   Reuse an already-built simple debug binary for this platform
   --skip-dynlibs             Do not build backend dynlibs (binary only)
   --threads <N>              Build worker threads (default: 2)
-  --file-workers <0|1>       Per-file workers: 1 (per-file file -> obj default) | 0 (phased debug-only; requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
+  --file-workers <1>         Per-file workers: 1 (per-file file -> obj only; phased HIR/MIR/OBJ is permanently disabled)
   --library-units            Enable static library-unit archive/cache linking
   --no-library-units         Use flat src -> .o per-file linking (default)
   --stream-log               Tee compiler output live to stdout while writing logs
@@ -296,6 +298,9 @@ write_cc_wrapper() {
   _wrapper=$1
   _llvm_bin=$2
   _host_plat=$(host_linux_platform)
+  _lock_root="${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}"
+  _ljobs="${SIMPLE_RELEASE_LINK_JOBS:-1}"
+  _lthreads="${SIMPLE_RELEASE_LINK_THREADS:-1}"
   mkdir -p "$(dirname -- "$_wrapper")"
   case "$T_FAMILY" in
     windows-mingw)
@@ -303,11 +308,8 @@ write_cc_wrapper() {
         echo "cross-compile-platform-rc: missing llvm-mingw UCRT toolchain for $T_PLATFORM (pass --llvm-mingw or set SIMPLE_LLVM_MINGW)" >&2
         return 1
       }
-      cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_mingw/bin/clang" --target=$T_CLANG_TRIPLE -fuse-ld=lld "\$@"
-EOF
-      chmod +x "$_wrapper"
+      write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+        "$_mingw/bin/clang" "--target=$T_CLANG_TRIPLE" -fuse-ld=lld
       CC_PATH_PREFIX="$_mingw/bin:$_llvm_bin"
       ;;
     freebsd)
@@ -315,20 +317,15 @@ EOF
         echo "cross-compile-platform-rc: missing FreeBSD sysroot for $T_PLATFORM (pass --freebsd-sysroot <dir> with extracted base.txz)" >&2
         return 1
       }
-      cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS --sysroot="$_fbsd_sr" -fuse-ld=lld "\$@"
-EOF
-      chmod +x "$_wrapper"
+      # shellcheck disable=SC2086
+      write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+        "$_llvm_bin/clang" "--target=$T_CLANG_TRIPLE" $T_EXTRA_CFLAGS "--sysroot=$_fbsd_sr" -fuse-ld=lld
       CC_PATH_PREFIX="$_llvm_bin"
       ;;
     linux)
       if [ "$_host_plat" = "$T_PLATFORM" ]; then
-        cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" -fuse-ld=lld "\$@"
-EOF
-        chmod +x "$_wrapper"
+        write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+          "$_llvm_bin/clang" -fuse-ld=lld
         CC_PATH_PREFIX="$_llvm_bin"
       else
         _sr=$(discover_linux_sysroot) || {
@@ -348,11 +345,11 @@ EOF
         if [ -n "$_gccdir" ]; then
           _gcc_flags="-B$_gccdir -L$_gccdir"
         fi
-        cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS -fuse-ld=lld $_sr_flag -B$_sr_prefix/usr/$T_GNU_MULTIARCH/lib $_gcc_flags -L$_sr_prefix/usr/$T_GNU_MULTIARCH/lib -isystem $_sr_prefix/usr/$T_GNU_MULTIARCH/include "\$@"
-EOF
-        chmod +x "$_wrapper"
+        # shellcheck disable=SC2086
+        write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+          "$_llvm_bin/clang" "--target=$T_CLANG_TRIPLE" $T_EXTRA_CFLAGS -fuse-ld=lld $_sr_flag \
+          "-B$_sr_prefix/usr/$T_GNU_MULTIARCH/lib" $_gcc_flags \
+          "-L$_sr_prefix/usr/$T_GNU_MULTIARCH/lib" -isystem "$_sr_prefix/usr/$T_GNU_MULTIARCH/include"
         CC_PATH_PREFIX="$_llvm_bin"
       fi
       ;;
@@ -456,23 +453,41 @@ run_selftest() {
     echo "SELFTEST FAIL: cross target linux-riscv64 must not request Stage 4 capsule build" >&2
     exit 1
   }
-  _dry_l64=$(sh "$0" --platform linux-aarch64 --compiler /bin/true --out "$_st_tmp/l64" --backends none --dry-run)
+  _dry_l64=$(sh "$0" --platform "$(host_linux_platform)" --compiler /bin/true --out "$_st_tmp/l64" --backends none --dry-run)
   printf '%s\n' "$_dry_l64" | grep -Fq 'STAGE4_BIN=1' &&
     printf '%s\n' "$_dry_l64" | grep -Fq 'STAGE4_RUNTIME_PATH=missing' || {
-    echo "SELFTEST FAIL: dry-run must report a Stage 4 bin build with a missing runtime path for linux-aarch64 (and not fail)" >&2
+    echo "SELFTEST FAIL: dry-run must report a Stage 4 bin build with a missing runtime path for host platform $(host_linux_platform) (and not fail)" >&2
+    exit 1
+  }
+  case "$(host_linux_platform)" in
+    linux-aarch64) _cross_linux="linux-x86_64" ;;
+    *) _cross_linux="linux-aarch64" ;;
+  esac
+  _dry_cross=$(sh "$0" --platform "$_cross_linux" --compiler /bin/true --out "$_st_tmp/cross-linux" --backends none --dry-run)
+  printf '%s\n' "$_dry_cross" | grep -Fq 'STAGE4_BIN=0' || {
+    echo "SELFTEST FAIL: cross-host target $_cross_linux must not request Stage 4 capsule build on $(host_linux_platform)" >&2
     exit 1
   }
   _dry_fw0_err=0
   sh "$0" --platform linux-riscv64 --compiler /bin/true --out "$_st_tmp/fw0-refused" --backends none --file-workers=0 --dry-run >/dev/null 2>&1 || _dry_fw0_err=$?
   [ "$_dry_fw0_err" -ne 0 ] || {
-    echo "SELFTEST FAIL: --file-workers=0 must be refused without SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2
+    echo "SELFTEST FAIL: --file-workers=0 must be refused" >&2
     exit 1
   }
-  _dry_fw0=$(SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh "$0" --platform linux-riscv64 --compiler /bin/true --out "$_st_tmp/fw0" --backends none --file-workers=0 --dry-run)
-  printf '%s\n' "$_dry_fw0" | grep -Fq 'FILE_WORKERS=0' || {
-    echo "SELFTEST FAIL: dry-run expected FILE_WORKERS=0 with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 --file-workers=0" >&2
+  _dry_fw0_dbg_err=0
+  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh "$0" --platform linux-riscv64 --compiler /bin/true --out "$_st_tmp/fw0-dbg-refused" --backends none --file-workers=0 --dry-run >/dev/null 2>&1 || _dry_fw0_dbg_err=$?
+  [ "$_dry_fw0_dbg_err" -ne 0 ] || {
+    echo "SELFTEST FAIL: --file-workers=0 must be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2
     exit 1
   }
+  for _ph_env in SIMPLE_HIR_SHARDING=1 SIMPLE_MIR_SHARDING=1 SIMPLE_MIR_SHARD_INTERFACE_HIR=1; do
+    _ph_rc=0
+    env SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 "$_ph_env" sh "$0" --platform linux-riscv64 --compiler /bin/true --out "$_st_tmp/ph-refused" --backends none --dry-run >/dev/null 2>&1 || _ph_rc=$?
+    [ "$_ph_rc" -ne 0 ] || {
+      echo "SELFTEST FAIL: $_ph_env must be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2
+      exit 1
+    }
+  done
   printf '%s\n' "$_dry_rv" | grep -Fq 'LIBRARY_UNITS=0' || {
     echo "SELFTEST FAIL: dry-run expected default LIBRARY_UNITS=0" >&2
     exit 1
@@ -557,6 +572,11 @@ printf 'SEEN_FW=%s\nSEEN_HS=%s\nSEEN_WP=%s\nSEEN_BUDGET=%s\n' \
 printf 'SEEN_RECLAIM=%s/%s/%s\n' "${SIMPLE_BATCH_MIR_RECLAIM:-unset}" \
   "${SIMPLE_RC_RAW_GRAPH:-unset}" "${SIMPLE_MIR_RETRACT_PROVIDER_TYPES:-unset}"
 printf 'SEEN_RT=%s\n' "${SIMPLE_RUNTIME_PATH:-unset}"
+printf 'SEEN_SESS_ID=%s\nSEEN_SESS_EXEC=%s\nSEEN_RSS_MODE=%s\nSEEN_OBS=%s\nSEEN_OBS_SHA=%s\n' \
+  "${SIMPLE_BOOTSTRAP_SESSION_ID-__UNSET__}" "${SIMPLE_BOOTSTRAP_SESSION_EXEC-__UNSET__}" \
+  "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE-__UNSET__}" "${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER-__UNSET__}" \
+  "${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256-__UNSET__}"
+printf 'SEEN_ARGS=%s\n' "$*"
 [ -n "$out" ] && printf 'mock-bin\n' > "$out"
 EOF
   chmod +x "$_st_tmp/mock-compiler"
@@ -583,18 +603,42 @@ EOF
     echo "SELFTEST FAIL: whole-program variable was set by default in nonstreaming clean env" >&2
     exit 1
   }
+  _wp_err=0
   SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=37748736 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
     --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
-    --out "$_st_tmp/out-wp-nonstream" --variant release --skip-dynlibs >/dev/null || {
-    echo "SELFTEST FAIL: nonstreaming mock native build with whole-program forwarding failed" >&2
+    --out "$_st_tmp/out-wp-blocked" --variant release --skip-dynlibs >/dev/null 2>&1 || _wp_err=$?
+  [ "$_wp_err" -ne 0 ] || {
+    echo "SELFTEST FAIL: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 must be refused" >&2
     exit 1
   }
-  grep -Fq 'SEEN_BUDGET=37748736' "$_st_tmp/out-wp-nonstream/logs/simple-bin.log" || {
+  _wp_dbg_err=0
+  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=37748736 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-wp-dbg-blocked" --variant release --skip-dynlibs >/dev/null 2>&1 || _wp_dbg_err=$?
+  [ "$_wp_dbg_err" -ne 0 ] || {
+    echo "SELFTEST FAIL: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 must be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2
+    exit 1
+  }
+  _wp_sv_err=0
+  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=stream-value sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-wp-stream-blocked" --variant release --skip-dynlibs --stream-log >/dev/null 2>&1 || _wp_sv_err=$?
+  [ "$_wp_sv_err" -ne 0 ] || {
+    echo "SELFTEST FAIL: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=stream-value must be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2
+    exit 1
+  }
+  SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=37748736 sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-budget-nonstream" --variant release --skip-dynlibs >/dev/null || {
+    echo "SELFTEST FAIL: nonstreaming mock native build with budget forwarding failed" >&2
+    exit 1
+  }
+  grep -Fq 'SEEN_BUDGET=37748736' "$_st_tmp/out-budget-nonstream/logs/simple-bin.log" || {
     echo "SELFTEST FAIL: SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB was dropped across nonstreaming env -i" >&2
     exit 1
   }
-  grep -Fq 'SEEN_WP=1' "$_st_tmp/out-wp-nonstream/logs/simple-bin.log" || {
-    echo "SELFTEST FAIL: whole-program value was dropped across nonstreaming env -i" >&2
+  grep -Fq 'SEEN_WP=unset' "$_st_tmp/out-budget-nonstream/logs/simple-bin.log" || {
+    echo "SELFTEST FAIL: whole-program variable must stay unset on file -> obj build" >&2
     exit 1
   }
   sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
@@ -611,17 +655,7 @@ EOF
     echo "SELFTEST FAIL: SIMPLE_RUNTIME_PATH was dropped across streaming env -i" >&2
     exit 1
   }
-  SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=stream-value sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
-    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
-    --out "$_st_tmp/out-wp-stream" --variant release --skip-dynlibs --stream-log >/dev/null || {
-    echo "SELFTEST FAIL: streaming mock native build with whole-program forwarding failed" >&2
-    exit 1
-  }
-  grep -Fq 'SEEN_WP=stream-value' "$_st_tmp/out-wp-stream/logs/simple-bin.log" || {
-    echo "SELFTEST FAIL: exact whole-program value was dropped across streaming env -i" >&2
-    exit 1
-  }
-  grep -Fq 'SEEN_RECLAIM=unset/unset/unset' "$_st_tmp/out-wp-stream/logs/simple-bin.log" || {
+  grep -Fq 'SEEN_RECLAIM=unset/unset/unset' "$_st_tmp/out-wp-default-stream/logs/simple-bin.log" || {
     echo "SELFTEST FAIL: MIR reclaim knobs were set by default in clean env" >&2
     exit 1
   }
@@ -647,6 +681,42 @@ EOF
     echo "SELFTEST FAIL: MIR reclaim knobs were dropped across streaming env -i" >&2
     exit 1
   }
+  unset SIMPLE_BOOTSTRAP_SESSION_ID SIMPLE_BOOTSTRAP_SESSION_EXEC SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
+    SIMPLE_BOOTSTRAP_PROCESS_OBSERVER SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256
+  sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-sess-unset" --variant release --skip-dynlibs >/dev/null || {
+    echo "SELFTEST FAIL: mock native build without session env failed" >&2
+    exit 1
+  }
+  for _sk in SEEN_SESS_ID SEEN_SESS_EXEC SEEN_RSS_MODE SEEN_OBS SEEN_OBS_SHA; do
+    grep -Fxq "${_sk}=__UNSET__" "$_st_tmp/out-sess-unset/logs/simple-bin.log" || {
+      echo "SELFTEST FAIL: unexpected ${_sk} when unset" >&2
+      exit 1
+    }
+  done
+  for _sflag in "" "--stream-log"; do
+    _sout="$_st_tmp/out-sess-$( [ -n "$_sflag" ] && echo stream || echo nonstream )"
+    SIMPLE_BOOTSTRAP_SESSION_ID=4242 \
+      SIMPLE_BOOTSTRAP_SESSION_EXEC="/tmp/test session/bootstrap-session-exec" \
+      SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor \
+      SIMPLE_BOOTSTRAP_PROCESS_OBSERVER="/tmp/test session/observer" \
+      SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=deadbeef \
+      sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+      --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+      --out "$_sout" --variant release --skip-dynlibs $_sflag >/dev/null || {
+      echo "SELFTEST FAIL: mock native build with session env failed ($_sflag)" >&2
+      exit 1
+    }
+    grep -Fxq 'SEEN_SESS_ID=4242' "$_sout/logs/simple-bin.log" &&
+    grep -Fxq 'SEEN_SESS_EXEC=/tmp/test session/bootstrap-session-exec' "$_sout/logs/simple-bin.log" &&
+    grep -Fxq 'SEEN_RSS_MODE=monitor' "$_sout/logs/simple-bin.log" &&
+    grep -Fxq 'SEEN_OBS=/tmp/test session/observer' "$_sout/logs/simple-bin.log" &&
+    grep -Fxq 'SEEN_OBS_SHA=deadbeef' "$_sout/logs/simple-bin.log" || {
+      echo "SELFTEST FAIL: session env dropped across env -i ($_sflag)" >&2
+      exit 1
+    }
+  done
   # 6. Stage 4 bin builds need the compiler backfill archive, checked before any compile
   unset SIMPLE_RUNTIME_PATH
   _st4_rc=0
@@ -708,7 +778,57 @@ EOF
     echo "SELFTEST FAIL: SIMPLE_RUNTIME_PATH was forwarded to a non-Stage 4 build" >&2
     exit 1
   }
-  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding, Stage 4 runtime-path early-fail and forwarding verified)"
+  printf '#!/bin/sh\necho reused-simple\n' > "$_st_tmp/reused-bin"
+  chmod +x "$_st_tmp/reused-bin"
+  sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-dynlib" --variant release \
+    --reuse-bin "$_st_tmp/reused-bin" --phase 2 --backends c >/dev/null || {
+    echo "SELFTEST FAIL: mock backend dynlib build failed" >&2
+    exit 1
+  }
+  grep -Fq -- '--emit-shared' "$_st_tmp/out-dynlib/logs/dynlib-backend_c.log" || {
+    echo "SELFTEST FAIL: cross dynlib missing --emit-shared" >&2
+    exit 1
+  }
+  grep -Fq -- '--runtime-bundle core-c-bootstrap' "$_st_tmp/out-dynlib/logs/dynlib-backend_c.log" || {
+    echo "SELFTEST FAIL: cross dynlib missing --runtime-bundle core-c-bootstrap" >&2
+    exit 1
+  }
+  _st_head=$(git -C "$DEFAULT_SOURCE_ROOT" rev-parse HEAD 2>/dev/null || true)
+  if [ -n "$_st_head" ]; then
+    grep -Fxq "source_revision=$_st_head" "$_st_tmp/out-dynlib/lib/STATUS" || {
+      echo "SELFTEST FAIL: lib/STATUS missing source_revision=$_st_head" >&2
+      exit 1
+    }
+  fi
+  # Windows MinGW binaries (x86_64 and aarch64) get their toolchain's
+  # libunwind.dll; without one only that platform's receipt fails.
+  mkdir -p "$_st_tmp/mingw/bin" "$_st_tmp/mingw/x86_64-w64-mingw32/bin" "$_st_tmp/mingw/aarch64-w64-mingw32/bin"
+  cp "$_st_tmp/llvm/clang" "$_st_tmp/mingw/bin/clang"
+  printf 'MZ\000libunwind.dll\000' > "$_st_tmp/gnu.exe"
+  for _st_pair in windows-x86_64:x86_64-w64-mingw32 windows-aarch64:aarch64-w64-mingw32; do
+    _st_plat=${_st_pair%%:*}
+    _st_triple=${_st_pair#*:}
+    for _st_want in failed_libunwind ok; do
+      [ "$_st_want" != ok ] || printf 'dll-%s\n' "$_st_plat" > "$_st_tmp/mingw/$_st_triple/bin/libunwind.dll"
+      sh "$0" --platform "$_st_plat" --compiler "$_st_tmp/mock-compiler" \
+        --llvm-bin "$_st_tmp/llvm" --llvm-mingw "$_st_tmp/mingw" \
+        --out "$_st_tmp/out-unwind-$_st_plat-$_st_want" --variant both --skip-dynlibs \
+        --reuse-bin "$_st_tmp/gnu.exe" --reuse-debug-bin "$_st_tmp/gnu.exe" >/dev/null 2>&1 || :
+      for _st_field in bin_status debug_bin_status; do
+        grep -Fxq "$_st_field: $_st_want" "$_st_tmp/out-unwind-$_st_plat-$_st_want/receipt.sdn" || {
+          echo "SELFTEST FAIL: $_st_plat $_st_field is not $_st_want" >&2
+          exit 1
+        }
+      done
+    done
+    cmp -s "$_st_tmp/mingw/$_st_triple/bin/libunwind.dll" "$_st_tmp/out-unwind-$_st_plat-ok/bin/libunwind.dll" || {
+      echo "SELFTEST FAIL: $_st_plat libunwind.dll was not handed over next to simple.exe" >&2
+      exit 1
+    }
+  done
+  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding, Stage 4 runtime-path early-fail and forwarding, dynlib runtime bundle, windows-x86_64/windows-aarch64 libunwind.dll handover verified)"
   exit 0
 }
 
@@ -834,13 +954,21 @@ case "${FILE_WORKERS:-1}" in
   ""|auto) FILE_WORKERS="1" ;;
 esac
 case "$FILE_WORKERS" in
-  0|1) ;;
-  *) echo "cross-compile-platform-rc: invalid file-workers '$FILE_WORKERS' (expected 0 or 1)" >&2; exit 2 ;;
+  1) ;;
+  0) echo "cross-compile-platform-rc: --file-workers=0 (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--file-workers=1) is supported" >&2; exit 2 ;;
+  *) echo "cross-compile-platform-rc: invalid file-workers '$FILE_WORKERS' (expected 1)" >&2; exit 2 ;;
 esac
-if [ "$FILE_WORKERS" = "0" ] && [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
-  echo "cross-compile-platform-rc: --file-workers=0 selects phased HIR/MIR, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug" >&2
+if [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "cross-compile-platform-rc: SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 / SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (phased HIR/MIR/OBJ) are permanently disabled; only file -> obj is supported" >&2
   exit 2
 fi
+case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
+  ""|0) ;;
+  *)
+    echo "cross-compile-platform-rc: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM is disabled; only file -> obj build mode is allowed" >&2
+    exit 2
+    ;;
+esac
 
 case "$COMPOSITION" in
   auto|core-host-slim|default) ;;
@@ -909,6 +1037,7 @@ stage4_bin_requested() {
     linux-x86_64|linux-aarch64) ;;
     *) return 1 ;;
   esac
+  [ "$T_PLATFORM" = "$(host_linux_platform)" ] || return 1
   case "$ENTRY" in
     *cli/main.spl|*os/main.spl) ;;
     *) return 1 ;;
@@ -1055,18 +1184,15 @@ run_clean_native_build() {
   if [ "$T_FAMILY" = "windows-mingw" ]; then
     _win_env="SIMPLE_WINDOWS_ABI=gnu"
   fi
-  _eff_fw="$FILE_WORKERS"
   _single_low_mem=""
-  if [ "$THREADS" -le 1 ] && [ "${_eff_fw:-0}" -eq 1 ]; then
+  if [ "$THREADS" -le 1 ]; then
     _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
-  fi
-  _whole_program_env=""
-  if [ -n "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" ]; then
-    _whole_program_env="SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM}"
   fi
   _budget_env=""
   if [ -n "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" ]; then
     _budget_env="SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB}"
+  elif [ "$THREADS" -gt 1 ]; then
+    _budget_env="SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$(resolve_release_tree_memory_budget_kib)"
   fi
   # Opt-in MIR batch reclaim knobs (mir_shard_staged_batch_rss_growth bug doc):
   # forwarded only when set, never defaulted.
@@ -1077,21 +1203,9 @@ run_clean_native_build() {
       _reclaim_env="$_reclaim_env $_rk=$_rv"
     fi
   done
-  _mir_shards="${SIMPLE_MIR_SHARD_COUNT:-}"
-  if [ -z "$_mir_shards" ]; then
-    if [ "$THREADS" -le 2 ]; then
-      _mir_shards="8"
-    else
-      _mir_shards="64"
-    fi
-  fi
-  if [ "${_eff_fw:-0}" -eq 1 ]; then
-    _mode_env="SIMPLE_FILE_WORKERS=1${SIMPLE_FILE_WORKER_BATCH:+ SIMPLE_FILE_WORKER_BATCH=$SIMPLE_FILE_WORKER_BATCH}"
-    if [ -n "${SIMPLE_HIR_SHARDING:-}" ]; then
-      _mode_env="$_mode_env SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING}"
-    fi
-  else
-    _mode_env="SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING:-1} SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1} SIMPLE_MIR_SHARD_COUNT=$_mir_shards SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
+  _mode_env="SIMPLE_FILE_WORKERS=1${SIMPLE_FILE_WORKER_BATCH:+ SIMPLE_FILE_WORKER_BATCH=$SIMPLE_FILE_WORKER_BATCH}"
+  if [ "${SIMPLE_HIR_SHARDING:-}" = "0" ]; then
+    _mode_env="$_mode_env SIMPLE_HIR_SHARDING=0"
   fi
   _stage_env=""
   if [ "$_label" = "bin" ] || [ "$_label" = "bin-debug" ]; then
@@ -1116,11 +1230,19 @@ run_clean_native_build() {
     *SIMPLE_BOOTSTRAP_STAGE4=1*) _runtime_env="SIMPLE_RUNTIME_PATH=$STAGE4_RUNTIME_DIR" ;;
   esac
   _rc_file="$OUT_DIR/tmp/$_label.rc"
-  rm -f "$_rc_file"
+  _rss_file="$OUT_DIR/tmp/$_label.rss_kib"
+  rm -f "$_rc_file" "$_rss_file"
+  _perf_t0=$(date +%s 2>/dev/null || echo 0)
+  _nb_rc=0
+  _time_bin=""
+  if [ -x /usr/bin/time ] && /usr/bin/time -f '%M' true >/dev/null 2>&1; then
+    _time_bin="/usr/bin/time"
+  fi
   if [ "$STREAM_LOG" -eq 1 ]; then
     (
       cd "$SOURCE_ROOT"
       set +e
+      ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
       env -i \
         HOME="$HOME" \
         USER="${USER:-builder}" \
@@ -1132,9 +1254,9 @@ run_clean_native_build() {
         SIMPLE_LIB="$SOURCE_ROOT/src" \
         SIMPLE_CACHE_SCOPE="$_scope" \
         SIMPLE_FRONTEND_CACHE="1" \
-        SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
+        SIMPLE_FRONTEND_CACHE_DIR="${SIMPLE_FRONTEND_CACHE_DIR:-$CACHE_DIR/frontend}" \
         SIMPLE_HIR_CACHE="1" \
-        SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
+        SIMPLE_HIR_CACHE_DIR="${SIMPLE_HIR_CACHE_DIR:-$CACHE_DIR/hir}" \
         SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
         SIMPLE_NATIVE_ARENA_DECLS="1" \
         SIMPLE_NO_STUB_FALLBACK="1" \
@@ -1145,21 +1267,28 @@ run_clean_native_build() {
         SIMPLE_STAGE3_STREAMING_SURFACES="1" \
         SIMPLE_MIR_SHARD_WORKER_KB="4194304" \
         SIMPLE_SHARD_MEM_CLAMP="1" \
+        ${SIMPLE_LINK_THREADS:+"SIMPLE_LINK_THREADS=$SIMPLE_LINK_THREADS"} \
+        ${SIMPLE_LINK_LOCK_FILE:+"SIMPLE_LINK_LOCK_FILE=$SIMPLE_LINK_LOCK_FILE"} \
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
         SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
-        $_stage_env $_mode_env $_win_env $_single_low_mem $_whole_program_env $_budget_env $_reclaim_env \
+        $_stage_env $_mode_env $_win_env $_single_low_mem $_budget_env $_reclaim_env \
         ${_runtime_env:+"$_runtime_env"} \
+        ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+        ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+        ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+        ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+        ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
         "$COMPILER" native-build "$@" 2>&1
       printf '%s\n' "$?" > "$_rc_file"
     ) | tee "$_log"
     _nb_rc=$(cat "$_rc_file" 2>/dev/null || echo 1)
     rm -f "$_rc_file"
-    return "$_nb_rc"
   else
     (
       cd "$SOURCE_ROOT"
       # Clean env avoids HIR worker profile rejection of ambient shell/agent keys
       # while keeping TMPDIR isolated per target so runtime object caches never collide.
+      ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
       env -i \
         HOME="$HOME" \
         USER="${USER:-builder}" \
@@ -1171,9 +1300,9 @@ run_clean_native_build() {
         SIMPLE_LIB="$SOURCE_ROOT/src" \
         SIMPLE_CACHE_SCOPE="$_scope" \
         SIMPLE_FRONTEND_CACHE="1" \
-        SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
+        SIMPLE_FRONTEND_CACHE_DIR="${SIMPLE_FRONTEND_CACHE_DIR:-$CACHE_DIR/frontend}" \
         SIMPLE_HIR_CACHE="1" \
-        SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
+        SIMPLE_HIR_CACHE_DIR="${SIMPLE_HIR_CACHE_DIR:-$CACHE_DIR/hir}" \
         SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
         SIMPLE_NATIVE_ARENA_DECLS="1" \
         SIMPLE_NO_STUB_FALLBACK="1" \
@@ -1184,13 +1313,54 @@ run_clean_native_build() {
         SIMPLE_STAGE3_STREAMING_SURFACES="1" \
         SIMPLE_MIR_SHARD_WORKER_KB="4194304" \
         SIMPLE_SHARD_MEM_CLAMP="1" \
+        ${SIMPLE_LINK_THREADS:+"SIMPLE_LINK_THREADS=$SIMPLE_LINK_THREADS"} \
+        ${SIMPLE_LINK_LOCK_FILE:+"SIMPLE_LINK_LOCK_FILE=$SIMPLE_LINK_LOCK_FILE"} \
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
         SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
-        $_stage_env $_mode_env $_win_env $_single_low_mem $_whole_program_env $_budget_env $_reclaim_env \
+        $_stage_env $_mode_env $_win_env $_single_low_mem $_budget_env $_reclaim_env \
         ${_runtime_env:+"$_runtime_env"} \
+        ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+        ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+        ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+        ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+        ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
         "$COMPILER" native-build "$@"
-    ) > "$_log" 2>&1
+    ) > "$_log" 2>&1 || _nb_rc=$?
   fi
+  _perf_t1=$(date +%s 2>/dev/null || echo "$_perf_t0")
+  _perf_elapsed=$((_perf_t1 - _perf_t0))
+  _perf_peak_kib=""
+  if [ -f "$_rss_file" ]; then
+    _perf_peak_kib=$(tail -n 1 "$_rss_file" 2>/dev/null | tr -cd '0-9' || true)
+    rm -f "$_rss_file"
+  fi
+  [ -n "$_perf_peak_kib" ] || _perf_peak_kib=$(sed -n 's/.*measured worker peak commit=\([0-9][0-9]*\) kB.*/\1/p' "$_log" 2>/dev/null | sort -n | tail -n 1 || true)
+  [ -n "$_perf_peak_kib" ] || _perf_peak_kib=$(sed -n 's/.*rss_mib=\([0-9][0-9]*\).*/\1/p' "$_log" 2>/dev/null | sort -n | tail -n 1 | awk '{if($1!="") print $1*1024}' || true)
+  mkdir -p "$OUT_DIR/logs" 2>/dev/null || true
+  printf 'platform=%s label=%s rc=%s elapsed_s=%s peak_rss_kib=%s threads=%s\n' \
+    "$T_PLATFORM" "$_label" "$_nb_rc" "$_perf_elapsed" "${_perf_peak_kib:-unknown}" "$THREADS" >> "$OUT_DIR/logs/perf-metrics.log" 2>/dev/null || true
+  return "$_nb_rc"
+}
+
+# <binary>: llvm-mingw binaries import libunwind.dll, which Windows does not
+# have; package-phase1-spk.shs ships the copy next to the binary. Missing here
+# fails this platform's receipt instead of the packaging of every platform.
+hand_over_libunwind() {
+  case "$T_PLATFORM" in
+    windows-x86_64) _hol_triple="x86_64-w64-mingw32" ;;
+    windows-aarch64) _hol_triple="aarch64-w64-mingw32" ;;
+    *) return 0 ;;
+  esac
+  grep -qa 'libunwind\.dll' "$1" || return 0
+  _hol_mingw=$(discover_llvm_mingw) || {
+    echo "ERROR: [cross-rc:$T_PLATFORM] ${1##*/} needs libunwind.dll, and llvm-mingw cannot be found" >&2
+    return 1
+  }
+  _hol_dll="$_hol_mingw/$_hol_triple/bin/libunwind.dll"
+  cp "$_hol_dll" "$OUT_DIR/bin/libunwind.dll" || {
+    echo "ERROR: [cross-rc:$T_PLATFORM] ${1##*/} needs libunwind.dll, and $_hol_dll cannot be copied" >&2
+    return 1
+  }
 }
 
 if [ "$WANT_RELEASE" -eq 1 ]; then
@@ -1201,6 +1371,8 @@ if [ "$WANT_RELEASE" -eq 1 ]; then
       chmod +x "$BIN_PATH" 2>/dev/null || true
       if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
         BIN_STATUS="failed_verify"
+      elif ! hand_over_libunwind "$BIN_PATH"; then
+        BIN_STATUS="failed_libunwind"
       else
         BIN_STATUS="ok"
         BIN_SHA=$(sha256_of "$BIN_PATH")
@@ -1235,6 +1407,8 @@ if [ "$WANT_RELEASE" -eq 1 ]; then
         BIN_STATUS="failed_closure_budget"
       elif [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
         BIN_STATUS="failed_verify"
+      elif ! hand_over_libunwind "$BIN_PATH"; then
+        BIN_STATUS="failed_libunwind"
       else
         BIN_STATUS="ok"
         BIN_SHA=$(sha256_of "$BIN_PATH")
@@ -1257,6 +1431,8 @@ if [ "$WANT_DEBUG" -eq 1 ]; then
       chmod +x "$DEBUG_BIN_PATH" 2>/dev/null || true
       if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
         DEBUG_BIN_STATUS="failed_verify"
+      elif ! hand_over_libunwind "$DEBUG_BIN_PATH"; then
+        DEBUG_BIN_STATUS="failed_libunwind"
       else
         DEBUG_BIN_STATUS="ok"
         DEBUG_BIN_SHA=$(sha256_of "$DEBUG_BIN_PATH")
@@ -1316,6 +1492,8 @@ if [ "$WANT_DEBUG" -eq 1 ]; then
         DEBUG_BIN_STATUS="failed_closure_budget"
       elif [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
         DEBUG_BIN_STATUS="failed_verify"
+      elif ! hand_over_libunwind "$DEBUG_BIN_PATH"; then
+        DEBUG_BIN_STATUS="failed_libunwind"
       else
         DEBUG_BIN_STATUS="ok"
         DEBUG_BIN_SHA=$(sha256_of "$DEBUG_BIN_PATH")
@@ -1335,6 +1513,9 @@ DYNLIB_ROWS="$OUT_DIR/tmp/dynlib-rows.sdn"
 : > "$OUT_DIR/lib/STATUS"
 
 if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
+  if [ -n "$SOURCE_REV" ] && [ "$SOURCE_REV" != "unknown" ]; then
+    echo "source_revision=$SOURCE_REV" >> "$OUT_DIR/lib/STATUS"
+  fi
   for _b in $(printf '%s' "$BACKENDS_CSV" | tr ',' ' '); do
     _b=${_b#backend_}
     _entry="src/plugins/backend_${_b}/provider_entry.spl"
@@ -1351,6 +1532,7 @@ if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
     run_clean_native_build "dynlib-$_b" "$_dlog" "cross-rc-dynlib-$T_PLATFORM-$_b" "$CACHE_DIR/dynlib-$_b" \
       --target "$T_TRIPLE" \
       --backend llvm \
+      --runtime-bundle core-c-bootstrap \
       --source src/compositions/kernel_llvm_cranelift \
       --source src/compiler \
       --source src/app \

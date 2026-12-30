@@ -16,7 +16,7 @@ use crate::module_resolver::ModuleResolver;
 
 use super::{effective_target, is_entry_file, safe_canonicalize, source_root_for_file, ModuleImports, NativeProjectBuilder};
 use super::aggregate_layout::resolve_owner_has_vtable;
-use super::imports::{build_suffix_index, build_use_map_from_ast};
+use super::imports::{build_suffix_index, build_use_map_with_glob_ambiguities};
 use super::mangle::{mangle_mir, qualify_enum_runtime_names};
 use super::module_global_init::inject_freestanding_module_global_init;
 
@@ -523,7 +523,7 @@ impl NativeProjectBuilder {
                 if verbose && is_entry {
                     eprintln!("  [entry] {}", path.display());
                 }
-                match compile_file_safe(
+                match compile_file_safe_to_path(
                     std::sync::Arc::clone(source),
                     path.clone(),
                     project_root.clone(),
@@ -539,20 +539,18 @@ impl NativeProjectBuilder {
                     global_suffix_index.clone(),
                     global_ambiguous_fields.clone(),
                     &admission,
+                    temp_dir.clone(),
+                    *idx,
+                    cache_path.clone(),
                 ) {
-                    Ok(obj_code) => {
-                        let obj_path =
-                            store_compiled_object(&temp_dir, *idx, cache_path.as_deref(), &obj_code, path)?;
+                    Ok(obj_path) => {
                         let done = completed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         if verbose && done % 50 == 0 {
                             eprintln!("  [{}/{}] compiled", done, total);
                         }
                         Ok((*idx, obj_path))
                     }
-                    Err(e) => {
-                        let msg = format!("{}: {}", path.display(), e);
-                        Err((path.clone(), msg))
-                    }
+                    Err(e) => Err((path.clone(), e)),
                 }
             })
             .collect()
@@ -593,7 +591,7 @@ impl NativeProjectBuilder {
                 if self.config.verbose && is_entry {
                     eprintln!("  [entry] {}", path.display());
                 }
-                match compile_file_safe(
+                match compile_file_safe_to_path(
                     std::sync::Arc::clone(source),
                     path.clone(),
                     self.project_root.clone(),
@@ -609,19 +607,17 @@ impl NativeProjectBuilder {
                     global_suffix_index.clone(),
                     global_ambiguous_fields.clone(),
                     admission,
+                    temp_dir.to_path_buf(),
+                    *idx,
+                    cache_path.clone(),
                 ) {
-                    Ok(obj_code) => {
-                        let obj_path =
-                            store_compiled_object(temp_dir, *idx, cache_path.as_deref(), &obj_code, path)?;
+                    Ok(obj_path) => {
                         if self.config.verbose && (progress_i + 1) % 10 == 0 {
                             eprintln!("  [{}/{}] compiled", progress_i + 1, total);
                         }
                         Ok((*idx, obj_path))
                     }
-                    Err(e) => {
-                        let msg = format!("{}: {}", path.display(), e);
-                        Err((path.clone(), msg))
-                    }
+                    Err(e) => Err((path.clone(), e)),
                 }
             })
             .collect()
@@ -797,11 +793,11 @@ pub(crate) fn compile_file_to_object(
     // Same rule as the module loader: a nested fn / lambda must not assign a
     // captured enclosing local (closures are read-only by value).
     if let Some(write) = simple_parser::capture_write_check::find_captured_local_writes(&ast).into_iter().next() {
-        return Err(format!("{}: semantic: {}", file_path.display(), write.message()));
+        return Err(format!("semantic: {}", write.located_message(&file_path.display().to_string())));
     }
     simple_parser::nil_outside_unsafe::report_nil_outside_unsafe(file_path, None);
-    for m in simple_parser::capture_write_check::find_captured_local_mutations(&ast) {
-        eprintln!("{}: {}", file_path.display(), m.message());
+    for line in simple_parser::capture_write_check::warnings(&ast) {
+        eprintln!("{}: {line}", file_path.display());
     }
     let is_freestanding = matches!(
         target.os,
@@ -817,8 +813,15 @@ pub(crate) fn compile_file_to_object(
         inject_freestanding_module_global_init(&mut ast, &module_prefix);
     }
 
-    // Build per-module use_map from AST `use` statements.
-    let use_map = build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+    // Build per-module use_map from AST `use` statements, recording bare free
+    // functions brought by multiple star imports with distinct definitions.
+    let (use_map, glob_ambiguous) = build_use_map_with_glob_ambiguities(
+        &ast,
+        &imports.all_mangled,
+        &imports.re_exports,
+        &imports.free_fn_symbols,
+        &imports.public_fn_symbols,
+    );
 
     // HIR
     let resolver_roots = native_hir_resolver_roots(project_root, source_dirs);
@@ -828,7 +831,6 @@ pub(crate) fn compile_file_to_object(
     let mut lowerer = Lowerer::with_module_resolver(resolver, file_path.to_path_buf());
     lowerer.set_strict_mode(false);
     lowerer.set_lenient_types(true);
-    lowerer.set_enforce_val_array_immutability(false);
     // Pass the global struct defs to the lowerer so cross-module field access
     // can resolve to a FieldGet instead of a dynamic method call.
     //
@@ -876,6 +878,8 @@ pub(crate) fn compile_file_to_object(
     // reached via the global import map (no `use` import) get a real result
     // type instead of ANY (Pass 0.5c in module_pass.rs resolves them).
     lowerer.set_global_fn_return_types(std::sync::Arc::clone(&imports.fn_return_types));
+    lowerer.set_project_borrowed_params(std::sync::Arc::clone(&imports.borrowed_params));
+    lowerer.set_project_readonly_params(std::sync::Arc::clone(&imports.readonly_params));
     lowerer.set_global_method_param_defaults(std::sync::Arc::clone(&imports.method_param_defaults));
     lowerer.set_qualified_import_functions(std::sync::Arc::new(use_map.clone()));
     lowerer.set_inherited_default_symbols(std::sync::Arc::clone(&imports.inherited_default_symbols));
@@ -921,6 +925,8 @@ pub(crate) fn compile_file_to_object(
     )
     .map_err(|e| format!("{}: mir: {e}", file_path.display()))?;
     drop(hir);
+    super::mangle::reject_ambiguous_glob_call_targets(&mir, &glob_ambiguous, &module_prefix)
+        .map_err(|e| format!("{}: {e}", file_path.display()))?;
     if !imports.runtime_shadow_exports.is_empty() {
         let declared: std::collections::HashSet<_> = mir.functions.iter().map(|f| &f.name).collect();
         let shadows: std::collections::HashMap<_, _> = use_map.iter()
@@ -1067,6 +1073,8 @@ pub(crate) fn compile_file_to_object(
             use crate::codegen::llvm::LlvmBackend;
 
             let mut mir = mir;
+            // Renaming the calls leaves the table's source names behind.
+            let result_types = super::mangle::callee_result_types(&mir, &function_return_types);
 
             if !no_mangle {
                 let prefix = module_prefix.clone();
@@ -1104,6 +1112,7 @@ pub(crate) fn compile_file_to_object(
                     .map_err(|e| format!("{}: llvm init: {e}", file_path.display()))?;
             llvm.set_import_map(imports.import_map.clone());
             llvm.set_fn_arities(imports.fn_arities.clone());
+            llvm.set_function_return_types(super::mangle::result_types_by_callee(&mir, result_types));
             llvm.set_data_exports(imports.data_exports.clone());
             llvm.set_vtable_trait_redirects(imports.vtable_trait_redirects.clone());
             llvm.set_runtime_shadow_exports(imports.runtime_shadow_exports.clone());
@@ -1226,6 +1235,22 @@ impl NativeCompileAdmission {
     }
 }
 
+/// Clear thread-local compile caches and return freed heap pages to the OS.
+pub(super) fn clear_thread_local_compile_caches() {
+    crate::interpreter::clear_parsed_source_cache();
+    crate::interpreter::clear_probe_source_cache();
+    crate::fs_probe::clear_fs_probe_cache();
+    crate::module_resolver::clear_numbered_dir_cache();
+    crate::mem_trace::release_thread_heap();
+}
+
+/// Apply compile-phase retention limits to the calling thread's loader caches.
+/// Safe to invoke repeatedly; idempotent once set on a persistent worker thread.
+pub(super) fn init_compile_worker_cache_limits() {
+    crate::interpreter::parsed_source_cache_set_limit(crate::interpreter::parsed_source_cache_compile_max());
+    crate::interpreter::probe_source_cache_set_limit(crate::interpreter::probe_source_cache_compile_max());
+}
+
 /// Drop any persistent timed-compile worker parked in calling thread's TLS so
 /// worker stacks and `PARSED_SOURCE_CACHE` entries are released before linking.
 pub(super) fn clear_thread_local_compile_worker() {
@@ -1234,10 +1259,7 @@ pub(super) fn clear_thread_local_compile_worker() {
     });
 }
 
-type CompileWorkerJob = (
-    Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>,
-    std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-);
+type CompileWorkerJob = Box<dyn FnOnce() + Send>;
 
 struct PersistentCompileWorker {
     stack_size: usize,
@@ -1252,10 +1274,10 @@ impl PersistentCompileWorker {
             .name("compile-worker".to_string())
             .stack_size(stack_size)
             .spawn(move || {
-                while let Ok((job, reply)) = rx.recv() {
-                    let result = job();
-                    let _ = reply.send(result);
+                while let Ok(job) = rx.recv() {
+                    job();
                 }
+                clear_thread_local_compile_caches();
             })
             .map_err(|e| format!("spawn: {e}"))?;
         Ok(Self {
@@ -1265,15 +1287,18 @@ impl PersistentCompileWorker {
         })
     }
 
-    fn run(
+    fn run<T: Send + 'static>(
         &self,
-        job: Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>,
+        job: impl FnOnce() -> Result<T, String> + Send + 'static,
         timeout_secs: u64,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<T, String> {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let tx = self.tx.as_ref().ok_or_else(|| "compile worker closed".to_string())?;
-        tx.send((job, reply_tx))
-            .map_err(|_| "compile worker disconnected".to_string())?;
+        tx.send(Box::new(move || {
+            let result = job();
+            let _ = reply_tx.send(result);
+        }))
+        .map_err(|_| "compile worker disconnected".to_string())?;
         if timeout_secs == 0 {
             return reply_rx.recv().map_err(|_| "thread join error".to_string())?;
         }
@@ -1327,11 +1352,11 @@ fn execute_compile_file_job(
     global_suffix_index: &Option<std::sync::Arc<std::collections::HashMap<String, Vec<String>>>>,
     global_ambiguous_fields: &Option<std::sync::Arc<std::collections::HashSet<String>>>,
 ) -> Result<Vec<u8>, String> {
-    // Bound this worker's parsed-source memo once per persistent thread so it
-    // stays warm across files without growing unboundedly.
+    // Bound this worker's parsed-source and probe-source memos once per
+    // persistent thread so they stay warm across files without growing unboundedly.
     COMPILE_CACHE_LIMIT_INIT.with(|init| {
         if !init.get() {
-            crate::interpreter::parsed_source_cache_set_limit(crate::interpreter::parsed_source_cache_compile_max());
+            init_compile_worker_cache_limits();
             init.set(true);
         }
     });
@@ -1414,8 +1439,87 @@ fn execute_compile_file_job(
     result
 }
 
+/// Compile a file and stream its emitted `.o` bytes to disk on the worker
+/// thread itself, dropping the object buffer on its allocating thread so only
+/// the resulting `PathBuf` crosses back to the parent/rayon thread.
+#[allow(clippy::too_many_arguments)]
+fn compile_file_safe_to_path(
+    source: std::sync::Arc<str>,
+    file_path: PathBuf,
+    project_root: PathBuf,
+    source_dirs: Vec<PathBuf>,
+    fallback_root: PathBuf,
+    timeout_secs: u64,
+    stack_size: usize,
+    no_mangle: bool,
+    backend: String,
+    opt_level: crate::optimizations::NativeOptimizationLevel,
+    is_entry: bool,
+    imports: ModuleImports,
+    global_suffix_index: Option<std::sync::Arc<std::collections::HashMap<String, Vec<String>>>>,
+    global_ambiguous_fields: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    admission: &NativeCompileAdmission,
+    temp_dir: PathBuf,
+    idx: usize,
+    cache_path: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let run_and_store = move || -> Result<PathBuf, String> {
+        let obj_code = execute_compile_file_job(
+            &source,
+            &file_path,
+            &project_root,
+            &source_dirs,
+            &fallback_root,
+            no_mangle,
+            &backend,
+            opt_level,
+            is_entry,
+            &imports,
+            &global_suffix_index,
+            &global_ambiguous_fields,
+        )
+        .map_err(|e| format!("{}: {}", file_path.display(), e))?;
+        let obj_path = store_compiled_object(&temp_dir, idx, cache_path.as_deref(), &obj_code, &file_path)
+            .map_err(|(_, msg)| msg)?;
+        drop(obj_code);
+        Ok(obj_path)
+    };
+    admission.run(|| {
+        let on_compile_pool = std::thread::current()
+            .name()
+            .is_some_and(|name| name.starts_with("spl-compile-"));
+        if timeout_secs == 0 && on_compile_pool {
+            return run_and_store();
+        }
+        PERSISTENT_COMPILE_WORKER.with(|slot| {
+            let mut slot_ref = slot.borrow_mut();
+            let needs_respawn = match slot_ref.as_ref() {
+                Some(worker) => worker.stack_size < stack_size,
+                None => true,
+            };
+            if needs_respawn {
+                *slot_ref = Some(PersistentCompileWorker::spawn(stack_size)?);
+            }
+            let result = slot_ref
+                .as_ref()
+                .expect("worker initialized")
+                .run(run_and_store, timeout_secs);
+            if let Err(err) = &result {
+                if (err.starts_with("timeout (") && err.ends_with(')')) || err == "compile worker disconnected" {
+                    if let Some(mut wedged) = slot_ref.take() {
+                        wedged.tx.take();
+                        wedged.handle.take();
+                    }
+                }
+            }
+            result
+        })
+    })
+}
+
 /// Compile a file with panic catching and timeout.
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
+#[allow(dead_code)]
 pub(crate) fn compile_file_safe(
     source: std::sync::Arc<str>,
     file_path: PathBuf,
@@ -1748,7 +1852,7 @@ mod native_compile_timeout_tests {
         let timed_out = worker.run(
             Box::new(|| {
                 std::thread::sleep(Duration::from_millis(1_100));
-                Ok(Vec::new())
+                Ok(Vec::<u8>::new())
             }),
             1,
         );
@@ -1786,6 +1890,78 @@ mod native_compile_timeout_tests {
         let (cow, ast) = super::bootstrap_rewrite_or_parse(legacy, false);
         assert!(matches!(cow, std::borrow::Cow::Owned(_)));
         assert!(ast.is_none());
+    }
+
+    #[test]
+    fn compile_worker_bounds_and_clears_probe_and_parsed_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe_limit = crate::interpreter::probe_source_cache_compile_max();
+        assert!(probe_limit > 0 && probe_limit <= 64, "unexpected compile probe limit: {probe_limit}");
+        super::init_compile_worker_cache_limits();
+
+        let total = probe_limit + 12;
+        for idx in 0..total {
+            let path = dir.path().join(format!("mod_{idx}.spl"));
+            std::fs::write(&path, format!("fn f_{idx}() -> i64:\n    {idx}\n")).unwrap();
+            let _ = crate::interpreter::probe_source_cached(&path, u64::MAX);
+        }
+        assert!(
+            crate::interpreter::probe_source_cache_len() <= probe_limit,
+            "probe cache exceeded compile-worker cap: {} > {}",
+            crate::interpreter::probe_source_cache_len(),
+            probe_limit
+        );
+
+        let sample = dir.path().join("mod_0.spl");
+        let _ = crate::interpreter::shared_source(&sample);
+        assert!(crate::interpreter::parsed_source_cache_len() > 0);
+        assert!(crate::interpreter::probe_source_cache_len() > 0);
+
+        super::clear_thread_local_compile_caches();
+        assert_eq!(crate::interpreter::parsed_source_cache_len(), 0);
+        assert_eq!(crate::interpreter::probe_source_cache_len(), 0);
+    }
+
+    #[test]
+    fn compile_worker_streams_object_to_disk_and_returns_only_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_dir = dir.path().join("staging");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_path = cache_dir.join("streamed.o");
+        let source_path = std::path::PathBuf::from("src/streamed.spl");
+        let payload = b"STREAMED_OBJ_BYTES".to_vec();
+
+        let worker = super::PersistentCompileWorker::spawn(2 * 1024 * 1024).unwrap();
+        let worker_tid = worker
+            .run(|| Ok(std::thread::current().id()), 0)
+            .unwrap();
+        let caller_tid = std::thread::current().id();
+        assert_ne!(worker_tid, caller_tid);
+
+        let cache_path_clone = cache_path.clone();
+        let returned_path = worker
+            .run(
+                move || {
+                    let stored = super::store_compiled_object(
+                        &temp_dir,
+                        7,
+                        Some(&cache_path_clone),
+                        &payload,
+                        &source_path,
+                    )
+                    .map_err(|(_, msg)| msg)?;
+                    drop(payload);
+                    Ok(stored)
+                },
+                0,
+            )
+            .unwrap();
+
+        assert_eq!(returned_path, cache_path);
+        assert_eq!(std::fs::read(&cache_path).unwrap(), b"STREAMED_OBJ_BYTES");
+        assert!(!dir.path().join("staging").join("mod_7.o").exists());
     }
 }
 
@@ -2473,6 +2649,16 @@ fn qualify_native_struct_layouts(
             }
         }
     }
+    for init in mir.global_init_structs.values_mut() {
+        if let Some(name) = init.struct_name.as_mut() {
+            if let Some((owner, _)) = resolve_exact_owner(name) {
+                if let Some(kind) = mir.type_value_kinds.get(name).copied() {
+                    mir.type_value_kinds.entry(owner.clone()).or_insert(kind);
+                }
+                *name = owner;
+            }
+        }
+    }
     for function in &mut mir.functions {
         for block in &mut function.blocks {
             for instruction in &mut block.instructions {
@@ -2483,6 +2669,9 @@ fn qualify_native_struct_layouts(
                         ..
                     } => {
                         if let Some((owner, _)) = resolve_exact_owner(name) {
+                            if let Some(kind) = mir.type_value_kinds.get(name).copied() {
+                                mir.type_value_kinds.entry(owner.clone()).or_insert(kind);
+                            }
                             if vtable_type_owners.contains(&owner) {
                                 let selected_symbol = vtable_symbols.get(&owner).cloned().ok_or_else(|| {
                                     format!(
@@ -2591,8 +2780,15 @@ fn qualify_native_struct_layouts(
                             all_mangled,
                             vtable_type_owners,
                         )?);
+                        if let Some(name) = type_name.as_mut() {
+                            if let Some((owner, _)) = resolve_exact_owner(name) {
+                                *name = owner;
+                            }
+                            mir.type_value_kinds.insert(name.clone(), true);
+                        }
                         resolve_deep_field_vtables(
                             deep_fields,
+                            &mut mir.type_value_kinds,
                             &resolve_exact_owner,
                             ambiguous_names,
                             all_mangled,
@@ -2614,6 +2810,7 @@ fn qualify_native_struct_layouts(
 /// of the enclosing struct.
 fn resolve_deep_field_vtables(
     deep_fields: &mut [crate::mir::AggregateFieldCopy],
+    type_value_kinds: &mut std::collections::HashMap<String, bool>,
     resolve_exact_owner: &impl Fn(&str) -> Option<(String, bool)>,
     ambiguous_names: &std::collections::HashSet<String>,
     all_mangled: &std::collections::HashMap<String, Vec<String>>,
@@ -2627,8 +2824,15 @@ fn resolve_deep_field_vtables(
             all_mangled,
             vtable_type_owners,
         )?);
+        if let Some(name) = field.type_name.as_mut() {
+            if let Some((owner, _)) = resolve_exact_owner(name) {
+                *name = owner;
+            }
+            type_value_kinds.insert(name.clone(), true);
+        }
         resolve_deep_field_vtables(
             &mut field.nested,
+            type_value_kinds,
             resolve_exact_owner,
             ambiguous_names,
             all_mangled,
@@ -2819,7 +3023,9 @@ mod aggregate_layout_tests {
             vec!["a__Shared".to_string(), "b__Shared".to_string()],
         )]);
         let owners = HashSet::from(["a__Shared".to_string()]);
-        let error = resolve_deep_field_vtables(&mut fields, &resolve, &ambiguous, &candidates, &owners).unwrap_err();
+        let mut kinds = HashMap::new();
+        let error =
+            resolve_deep_field_vtables(&mut fields, &mut kinds, &resolve, &ambiguous, &candidates, &owners).unwrap_err();
         assert!(error.contains("Shared"));
         assert_eq!(fields[0].owner_has_vtable, Some(false));
         assert_eq!(fields[0].nested[0].owner_has_vtable, None);

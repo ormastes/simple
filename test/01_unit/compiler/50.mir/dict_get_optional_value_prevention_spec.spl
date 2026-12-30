@@ -1,0 +1,44 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for `Dict<K, T?>.get(k)` across scalar optional types and consumers
+
+Prevents regressions of `native_dict_get_optional_value_reads_tagged_2026-12-23`:
+- missing keys, stored `0`, stored `3` (never confused with `RT_NIL == 3`), negative and wide `i64`
+- binding `val x = d.get(k)` and `val y = d[k]` before `??`, `if val`, `.is_some()`, `.unwrap()`
+- dynamic writes `d["e"] = 7`
+- `Dict<text, bool?>` (bare `true`/`false`, `Some(false)`, `None`, miss)
+- `Dict<text, f64?>` (bare `1.5`, `Some(2.5)`, `None`, miss)
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Dict<K, T?>.get prevention across scalar optionals":
+    if host_os() != "linux":
+        skip("decodes i64?, bool?, and f64? dict entries natively", "the link line uses Linux linker flags")
+    else:
+        it "decodes i64?, bool?, and f64? dict entries natively":
+            val src =
+                "fn check_i64(d: Dict<text, i64?>) -> text:\n" +
+                "    val ga = d.get(\"a\")\n" +
+                "    val ia = d[\"a\"]\n" +
+                "    val iv_a = if val v = d.get(\"a\"): v else: 99\n" +
+                "    val iv_c = if val v = d.get(\"c\"): v else: 99\n" +
+                "    val iv_m = if val v = d.get(\"missing\"): v else: 99\n" +
+                "    \"\{ga ?? 9}|\{ia ?? 9}|\{d.get(\"z\") ?? 9}|\{d.get(\"neg\") ?? 9}|\{d.get(\"wide\") ?? 9}|\{d.get(\"missing\") ?? 9}|\{iv_a}|\{iv_c}|\{iv_m}|\{ga.is_some()}|\{d.get(\"c\").is_some()}|\{d.get(\"missing\").is_some()}|\{ga.unwrap()}\"\n" +
+                "fn main():\n" +
+                "    var d: Dict<text, i64?> = {\"a\": 3, \"b\": Some(4), \"c\": None, \"z\": 0, \"neg\": -5, \"wide\": 1099511627776}\n" +
+                "    d[\"e\"] = 7\n" +
+                "    val db: Dict<text, bool?> = {\"t\": true, \"f\": false, \"sf\": Some(false), \"n\": None}\n" +
+                "    val df: Dict<text, f64?> = {\"a\": 1.5, \"b\": Some(2.5), \"c\": None}\n" +
+                "    print check_i64(d)\n" +
+                "    print \"\{d.get(\"e\") ?? 9}|\{d.get(\"b\") ?? 9}|\{db.get(\"t\") ?? false}|\{db.get(\"f\") ?? true}|\{db.get(\"sf\") ?? true}|\{db.get(\"n\") ?? true}|\{db.get(\"miss\") ?? true}\"\n" +
+                "    print \"\{(df.get(\"a\") ?? 9.5) * 2.0}|\{(df.get(\"b\") ?? 9.5) * 2.0}|\{(df.get(\"c\") ?? 9.5) * 2.0}|\{(df.get(\"miss\") ?? 9.5) * 2.0}\"\n"
+            val expected =
+                "3|3|0|-5|1099511627776|9|3|99|99|true|false|false|3\n" +
+                "7|4|true|false|false|true|true\n" +
+                "3.0|5.0|19.0|19.0\n"
+            expect(native_program_output(src, "dict_get_opt_prevention")).to_equal(expected)

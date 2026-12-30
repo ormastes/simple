@@ -1,0 +1,135 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# Bug: accessor_of_call_result_typed_as_element_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Prevention matrix for `accessor_of_call_result_typed_as_element_2026-12-24`:
+verifies the `hir_is_plain_place` / `hir_accessor_reads_place` boundary in
+`binding_source_type`:
+1. Plain places (`xs`, `s.xs`, `rows[0]`, `rows[i]`) keep their sized integer
+   element type (`i32`, `u8`, `u64`, `i16`, `u32`) when untested.
+2. Call-derived receivers (`mk()`, `rows()[0]`, `xs[idx()]`, `obj.all()`) do
+   NOT get typed as bare sized integers across `pop`/`first`/`last`/`min`/`max`.
+3. `if val` bindings (`bind_optional_payload = true`) still project to the
+   sized integer payload type even on call results.
+4. Both present and absent call-result accessors work end-to-end in the HIR
+   interpreter.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirTypeKind, SymbolKind}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn find_local_type_tag(src: text, var_name: text) -> text:
+    val module = parse_full_frontend(src, "accessor_call_prev.spl", "accessor_call_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("accessor_call_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir_err:" + lowering.errors[0].message
+    for sym in hir.symbols.symbols.values():
+        if sym.name == var_name and sym.kind == SymbolKind.Variable:
+            if val ty = sym.type_:
+                match ty.kind:
+                    case HirTypeKind.Int(bits, signed):
+                        val pfx = if signed: "i" else: "u"
+                        return "{pfx}{bits}"
+                    case HirTypeKind.Optional(_): return "optional"
+                    case HirTypeKind.Error: return "error"
+                    case HirTypeKind.Infer(_, _): return "infer"
+                    case _: return "other"
+            return "none"
+    "missing"
+
+fn run_interp(src: text) -> text:
+    val module = parse_full_frontend(src, "accessor_call_prev.spl", "accessor_call_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("accessor_call_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir_err:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: HIR plain-place vs call-result accessor binding types":
+    it "keeps sized integer element types on plain places (var, field, fixed index)":
+        val src = """struct Holder:
+    xs: [u64]
+fn main() -> text:
+    var xs_i32: [i32] = [5]
+    val p_var = xs_i32.pop()
+    val h = Holder(xs: [18446744073709551615])
+    val p_field = h.xs.last()
+    val rows: [[u8]] = [[250u8]]
+    val p_idx = rows[0].first()
+    "{p_var} {p_field} {p_idx}"
+"""
+        expect(find_local_type_tag(src, "p_var")).to_equal("i32")
+        expect(find_local_type_tag(src, "p_field")).to_equal("u64")
+        expect(find_local_type_tag(src, "p_idx")).to_equal("u8")
+        expect(run_interp(src)).to_equal("str:5 18446744073709551615 250")
+
+    it "does not type call-result or call-indexed accessors (including min/max) as bare elements":
+        val src = """fn mk_u32(n: i64) -> [u32]: if n > 0: [5u32] else: []
+fn mk_i16(n: i64) -> [i16]: if n > 0: [5i16] else: []
+fn idx() -> i64: 0
+fn main() -> text:
+    val rows: [[u32]] = [[5u32]]
+    val p_call_idx = rows[idx()].first()
+    val p_min = mk_u32(0).min()
+    val p_max = mk_i16(0).max()
+    "{p_call_idx ?? 9u32} {p_min ?? 9u32} {p_max ?? 9i16}"
+"""
+        expect(find_local_type_tag(src, "p_call_idx") != "u32").to_equal(true)
+        expect(find_local_type_tag(src, "p_min") != "u32").to_equal(true)
+        expect(find_local_type_tag(src, "p_max") != "i16").to_equal(true)
+        expect(run_interp(src)).to_equal("str:5 9 9")
+
+    it "still projects sized integer payload in if val over a call result":
+        val src = """fn mk_u64(n: i64) -> [u64]: if n > 0: [18446744073709551615] else: []
+fn main() -> text:
+    if val w = mk_u64(1).last():
+        return "{w}"
+    "none"
+"""
+        expect(find_local_type_tag(src, "w")).to_equal("u64")
+        expect(run_interp(src)).to_equal("str:18446744073709551615")
+
+    it "handles both present and absent call-result accessors across i32, u8, u64":
+        val src = """struct L:
+    xs: [i32]
+    fn all() -> [i32]: self.xs
+fn or7_i32(x: i32?) -> i32: x ?? 7
+fn mk_i32(n: i64) -> [i32]: if n > 0: [5] else: []
+fn rows_i32(n: i64) -> [[i32]]: [mk_i32(n)]
+fn uses_i32(n: i64) -> text:
+    val a = mk_i32(n).pop()
+    val b = mk_i32(n).first()
+    val c = mk_i32(n).last()
+    val d = rows_i32(n)[0].last()
+    "{or7_i32(a)} {or7_i32(b)} {or7_i32(c)} {or7_i32(d)}"
+fn or7_u8(x: u8?) -> u8: x ?? 7
+fn mk_u8(n: i64) -> [u8]: if n > 0: [5] else: []
+fn uses_u8(n: i64) -> text:
+    val a = mk_u8(n).pop()
+    val b = mk_u8(n).first()
+    val c = mk_u8(n).last()
+    "{or7_u8(a)} {or7_u8(b)} {or7_u8(c)}"
+fn or7_u64(x: u64?) -> u64: x ?? 7
+fn mk_u64(n: i64) -> [u64]: if n > 0: [5] else: []
+fn uses_u64(n: i64) -> text:
+    val a = mk_u64(n).pop()
+    val b = mk_u64(n).first()
+    val c = mk_u64(n).last()
+    "{or7_u64(a)} {or7_u64(b)} {or7_u64(c)}"
+fn main() -> text:
+    val m1 = L(xs: mk_i32(1)).all().first()
+    val m0 = L(xs: mk_i32(0)).all().first()
+    "{uses_i32(1)}|{uses_i32(0)}|{uses_u8(1)}|{uses_u8(0)}|{uses_u64(1)}|{uses_u64(0)}|{or7_i32(m1)} {or7_i32(m0)}"
+"""
+        expect(run_interp(src)).to_equal("str:5 5 5 5|7 7 7 7|5 5 5|7 7 7|5 5 5|7 7 7|5 7")

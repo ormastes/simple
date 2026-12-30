@@ -440,6 +440,31 @@ csm_strip_legacy() { # file
     awk 'f || !/^#sdn-crc32:/ {f=1; print}' "$1" > "$_cs_tmp" && mv "$_cs_tmp" "$1"
 }
 
+# csm_glued_tables <dir-prefix> < paths -> "<path>\t<table>\t<line>" for the first
+# table header of each file that has no blank line between it and the table above.
+# SdnDatabase.load splits a file at empty lines only, so it reads such a header as
+# a row of the table above. With fewer fields than that table has columns, the whole
+# file does not load; otherwise the glued table is silently lost. A seal cannot see it.
+csm_glued_tables() {
+    awk -v dir="$1" '
+        {
+            open = 0; n = 0; hit = 0; f = dir $0
+            while ((rc = getline line < f) > 0) {
+                n++
+                if (line == "" || line == "\r") { open = 0; continue }
+                if (line !~ /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*[|][^|]+[|][ \t\r]*$/) continue
+                if (open && !hit) {
+                    hit = 1; t = line; sub(/[ \t]*[|].*$/, "", t); sub(/^[ \t]+/, "", t)
+                    print $0 "\t" t "\t" n
+                }
+                open = 1
+            }
+            if (rc < 0) { failed = 1; exit 2 }
+            close(f)
+        }
+        END { if (failed) exit 2 }'
+}
+
 # Seal <file>: strip legacy header, add the new sidecar, delete every other.
 # Prints "resealed <algo>_<hex>" or "already <algo>_<hex>".
 csm_seal_file() { # file algo

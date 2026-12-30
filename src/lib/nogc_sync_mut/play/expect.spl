@@ -15,7 +15,18 @@ use std.play.types.{
     ERR_ASSERTION, DEFAULT_EXPECT_TIMEOUT_MS, DEFAULT_POLL_INTERVAL_MS
 }
 
+use std.nogc_sync_mut.sffi.system.{sleep_ms}
 use std.io_runtime.{time_now_unix_micros}
+
+val _EXPECT_MAX_TIMEOUT_MS: i64 = 600000
+
+fn _expect_deadline(timeout_ms: i64) -> i64:
+    val bounded = if timeout_ms <= 0: 0 elif timeout_ms > _EXPECT_MAX_TIMEOUT_MS: _EXPECT_MAX_TIMEOUT_MS else: timeout_ms
+    time_now_unix_micros() + (bounded * 1000)
+
+fn _expect_poll_sleep():
+    val ms = if DEFAULT_POLL_INTERVAL_MS > 0: DEFAULT_POLL_INTERVAL_MS else: 50
+    sleep_ms(ms)
 
 # ============================================================================
 # PageExpect — matchers that operate on a whole Page
@@ -26,7 +37,7 @@ class PageExpect:
     timeout_ms: i64
 
     me _deadline() -> i64:
-        time_now_unix_micros() + (self.timeout_ms * 1000)
+        _expect_deadline(self.timeout_ms)
 
     me to_have_title(expected: text) -> Result<(), PlayError>:
         val deadline = self._deadline()
@@ -36,6 +47,7 @@ class PageExpect:
             last = t
             if t == expected: return Ok(())
             if t.contains(expected): return Ok(())
+            _expect_poll_sleep()
         Err(play_error_with_detail(ERR_ASSERTION, "to_have_title failed: expected '" + expected + "', got '" + last + "'", ""))
 
     me to_have_url(expected: text) -> Result<(), PlayError>:
@@ -45,6 +57,7 @@ class PageExpect:
             val u = self.page.url()?
             last = u
             if u.contains(expected): return Ok(())
+            _expect_poll_sleep()
         Err(play_error_with_detail(ERR_ASSERTION, "to_have_url failed: expected '" + expected + "', got '" + last + "'", ""))
 
 # ============================================================================
@@ -56,13 +69,14 @@ class LocatorExpect:
     timeout_ms: i64
 
     me _deadline() -> i64:
-        time_now_unix_micros() + (self.timeout_ms * 1000)
+        _expect_deadline(self.timeout_ms)
 
     me to_be_visible() -> Result<(), PlayError>:
         val deadline = self._deadline()
         while time_now_unix_micros() < deadline:
             val v = self.locator.is_visible()?
             if v: return Ok(())
+            _expect_poll_sleep()
         Err(play_error(ERR_ASSERTION, "to_be_visible failed"))
 
     me to_be_hidden() -> Result<(), PlayError>:
@@ -70,6 +84,7 @@ class LocatorExpect:
         while time_now_unix_micros() < deadline:
             val v = self.locator.is_visible()?
             if not v: return Ok(())
+            _expect_poll_sleep()
         Err(play_error(ERR_ASSERTION, "to_be_hidden failed"))
 
     me to_have_text(expected: text) -> Result<(), PlayError>:
@@ -80,6 +95,7 @@ class LocatorExpect:
             last = tc
             if tc == expected or tc.contains(expected):
                 return Ok(())
+            _expect_poll_sleep()
         Err(play_error_with_detail(ERR_ASSERTION, "to_have_text failed: expected '" + expected + "', got '" + last + "'", ""))
 
     me to_contain_text(expected: text) -> Result<(), PlayError>:
@@ -89,6 +105,7 @@ class LocatorExpect:
             val tc = self.locator.text_content()?
             last = tc
             if tc.contains(expected): return Ok(())
+            _expect_poll_sleep()
         Err(play_error_with_detail(ERR_ASSERTION, "to_contain_text failed: expected substring '" + expected + "', got '" + last + "'", ""))
 
     me to_have_count(expected: i64) -> Result<(), PlayError>:
@@ -98,6 +115,7 @@ class LocatorExpect:
             val c = self.locator.count()?
             last = c
             if c == expected: return Ok(())
+            _expect_poll_sleep()
         Err(play_error(ERR_ASSERTION, "to_have_count failed: expected {expected}, got {last}"))
 
 # ============================================================================

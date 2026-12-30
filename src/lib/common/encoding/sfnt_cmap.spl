@@ -19,7 +19,8 @@ class CmapFormat12:
     start_glyph_ids: [u32]
 
 fn parse_cmap_format12(font: OtFont) -> Option<CmapFormat12>:
-    val blob = font.blob
+    # Read through `font.blob` directly: `val blob = font.blob` lowers to a
+    # full rt_array_copy of the font on every glyph lookup.
     val cmap_tag: u32 = 1668112752
     val maybe_tbl = find_table(font, cmap_tag)
     val tbl = match maybe_tbl:
@@ -31,9 +32,9 @@ fn parse_cmap_format12(font: OtFont) -> Option<CmapFormat12>:
     if table_length < 4 or base > blob_length or table_length > blob_length - base:
         return None
     val table_end = base + table_length
-    if read_u16_be(blob, base) != 0:
+    if read_u16_be(font.blob, base) != 0:
         return None
-    val num_subtables = read_u16_be(blob, base + 2) as i64
+    val num_subtables = read_u16_be(font.blob, base + 2) as i64
     if num_subtables > (table_end - base - 4) / 8:
         return None
     var selected: i64 = -1
@@ -41,12 +42,12 @@ fn parse_cmap_format12(font: OtFont) -> Option<CmapFormat12>:
     var i: i64 = 0
     while i < num_subtables:
         val rec = base + 4 + i * 8
-        val platform_id = read_u16_be(blob, rec)
-        val encoding_id = read_u16_be(blob, rec + 2)
-        val sub_offset = read_u32_be(blob, rec + 4) as i64
-        if sub_offset <= table_length - 16:
+        val platform_id = read_u16_be(font.blob, rec)
+        val encoding_id = read_u16_be(font.blob, rec + 2)
+        val sub_offset = read_u32_be(font.blob, rec + 4) as i64
+        if table_length >= 16 and sub_offset <= table_length - 16:
             val sub_abs = base + sub_offset
-            if read_u16_be(blob, sub_abs) == 12:
+            if read_u16_be(font.blob, sub_abs) == 12:
                 var score: i64 = -1
                 if platform_id == 0 and (encoding_id == 4 or encoding_id == 6):
                     score = 2
@@ -56,12 +57,12 @@ fn parse_cmap_format12(font: OtFont) -> Option<CmapFormat12>:
                     selected = sub_abs
                     selected_score = score
         i = i + 1
-    if selected < 0 or read_u16_be(blob, selected + 2) != 0:
+    if selected < 0 or read_u16_be(font.blob, selected + 2) != 0:
         return None
-    val sub_length = read_u32_be(blob, selected + 4) as i64
+    val sub_length = read_u32_be(font.blob, selected + 4) as i64
     if sub_length < 16 or sub_length > table_end - selected:
         return None
-    val group_count = read_u32_be(blob, selected + 12) as i64
+    val group_count = read_u32_be(font.blob, selected + 12) as i64
     if group_count > (sub_length - 16) / 12 or sub_length != 16 + group_count * 12:
         return None
     var starts: [u32] = []
@@ -71,9 +72,9 @@ fn parse_cmap_format12(font: OtFont) -> Option<CmapFormat12>:
     i = 0
     while i < group_count:
         val group = selected + 16 + i * 12
-        val start = read_u32_be(blob, group)
-        val end = read_u32_be(blob, group + 4)
-        val glyph = read_u32_be(blob, group + 8)
+        val start = read_u32_be(font.blob, group)
+        val end = read_u32_be(font.blob, group + 4)
+        val glyph = read_u32_be(font.blob, group + 8)
         val span = end as i64 - start as i64
         if start > end or end > 1114111 or start as i64 <= previous_end:
             return None
@@ -110,8 +111,10 @@ fn cmap12_lookup(cmap: CmapFormat12, codepoint: u32) -> u32:
         return 0
     (glyph + delta) as u32
 
-fn parse_cmap_format4(font: OtFont) -> Option<CmapFormat4>:
-    val blob = font.blob
+# Offset of the checked format 4 subtable, or -1.
+fn _cmap4_offset(font: OtFont) -> i64:
+    # Read through `font.blob` directly: `val blob = font.blob` lowers to a
+    # full rt_array_copy of the font on every glyph lookup.
     # Tag 'cmap' = 0x636D6170
     val cmap_tag: u32 = 1668112752
     val maybe_tbl = find_table(font, cmap_tag)
@@ -119,29 +122,29 @@ fn parse_cmap_format4(font: OtFont) -> Option<CmapFormat4>:
         Some(value):
             value
         None:
-            return None
+            return -1
     val base = tbl.offset as i64
     val table_length = tbl.length as i64
-    val blob_length = blob.len() as i64
+    val blob_length = font.blob.len() as i64
     if table_length < 4 or base > blob_length or table_length > blob_length - base:
-        return None
+        return -1
     val table_end = base + table_length
-    if read_u16_be(blob, base) != 0:
-        return None
-    val num_subtables = read_u16_be(blob, base + 2) as i64
+    if read_u16_be(font.blob, base) != 0:
+        return -1
+    val num_subtables = read_u16_be(font.blob, base + 2) as i64
     if num_subtables > (table_length - 4) / 8:
-        return None
+        return -1
     # Walk encoding records looking for format 4 (prefer platform 3 encoding 1, or platform 0)
     var fmt4_offset: i64 = -1
     var i: i64 = 0
     while i < num_subtables:
         val rec = base + 4 + i * 8
-        val platform_id = read_u16_be(blob, rec)
-        val encoding_id = read_u16_be(blob, rec + 2)
-        val sub_offset = read_u32_be(blob, rec + 4) as i64
-        if sub_offset <= table_length - 14:
+        val platform_id = read_u16_be(font.blob, rec)
+        val encoding_id = read_u16_be(font.blob, rec + 2)
+        val sub_offset = read_u32_be(font.blob, rec + 4) as i64
+        if table_length >= 14 and sub_offset <= table_length - 14:
             val sub_abs = base + sub_offset
-            val fmt = read_u16_be(blob, sub_abs)
+            val fmt = read_u16_be(font.blob, sub_abs)
             if fmt == 4:
                 if fmt4_offset < 0:
                     fmt4_offset = sub_abs
@@ -150,19 +153,25 @@ fn parse_cmap_format4(font: OtFont) -> Option<CmapFormat4>:
                     fmt4_offset = sub_abs
         i = i + 1
     if fmt4_offset < 0:
-        return None
+        return -1
     # Parse format 4 subtable
-    val sub_length = read_u16_be(blob, fmt4_offset + 2) as i64
+    val sub_length = read_u16_be(font.blob, fmt4_offset + 2) as i64
     if sub_length < 16 or sub_length > table_end - fmt4_offset:
-        return None
-    val sub_end = fmt4_offset + sub_length
-    val seg_count_x2 = read_u16_be(blob, fmt4_offset + 6) as i64
+        return -1
+    val seg_count_x2 = read_u16_be(font.blob, fmt4_offset + 6) as i64
     if seg_count_x2 == 0 or seg_count_x2 % 2 != 0:
+        return -1
+    # a two-byte pad and four arrays come before the glyph id array
+    if seg_count_x2 / 2 > (sub_length - 16) / 8:
+        return -1
+    fmt4_offset
+
+fn parse_cmap_format4(font: OtFont) -> Option<CmapFormat4>:
+    val fmt4_offset = _cmap4_offset(font)
+    if fmt4_offset < 0:
         return None
-    val seg_count_i64 = seg_count_x2 / 2
-    if seg_count_i64 > (sub_length - 16) / 8:
-        return None
-    val seg_count = seg_count_i64 as u32
+    val sub_end = fmt4_offset + read_u16_be(font.blob, fmt4_offset + 2) as i64
+    val seg_count = read_u16_be(font.blob, fmt4_offset + 6) / 2u32
     val end_code_base = fmt4_offset + 14
     var end_codes: [u32] = []
     var start_codes: [u32] = []
@@ -170,37 +179,35 @@ fn parse_cmap_format4(font: OtFont) -> Option<CmapFormat4>:
     var id_range_offsets: [u32] = []
     var j: i64 = 0
     while j < seg_count as i64:
-        val ec = read_u16_be(blob, end_code_base + j * 2)
+        val ec = read_u16_be(font.blob, end_code_base + j * 2)
         end_codes.append(ec)
         j = j + 1
     # reserved pad at end_code_base + seg_count * 2
     val start_code_base = end_code_base + seg_count as i64 * 2 + 2
     j = 0
     while j < seg_count as i64:
-        val sc = read_u16_be(blob, start_code_base + j * 2)
+        val sc = read_u16_be(font.blob, start_code_base + j * 2)
         start_codes.append(sc)
         j = j + 1
     val delta_base = start_code_base + seg_count as i64 * 2
     j = 0
     while j < seg_count as i64:
-        val delta = read_i16_be(blob, delta_base + j * 2)
+        val delta = read_i16_be(font.blob, delta_base + j * 2)
         id_deltas.append(delta)
         j = j + 1
     val range_base = delta_base + seg_count as i64 * 2
     j = 0
     while j < seg_count as i64:
-        val ro = read_u16_be(blob, range_base + j * 2)
+        val ro = read_u16_be(font.blob, range_base + j * 2)
         id_range_offsets.append(ro)
         j = j + 1
     # glyph id array follows range offsets
     val gid_base = range_base + seg_count as i64 * 2
-    if gid_base > sub_end:
-        return None
     val gid_count = (sub_end - gid_base) / 2
     var glyph_ids: [u32] = []
     j = 0
     while j < gid_count and j < 65536:
-        val gid = read_u16_be(blob, gid_base + j * 2)
+        val gid = read_u16_be(font.blob, gid_base + j * 2)
         glyph_ids.append(gid)
         j = j + 1
     Some(CmapFormat4(
@@ -214,6 +221,9 @@ fn parse_cmap_format4(font: OtFont) -> Option<CmapFormat4>:
 
 fn cmap_lookup(cmap: CmapFormat4, codepoint: u32) -> u32:
     val n = cmap.seg_count as i64
+    if (n <= 0 or cmap.end_codes.len() < n or cmap.start_codes.len() < n or
+        cmap.id_deltas.len() < n or cmap.id_range_offsets.len() < n):
+        return 0
     # Binary search end_codes for first segment where end_code >= codepoint
     var lo: i64 = 0
     var hi: i64 = n - 1
@@ -259,7 +269,7 @@ fn cmap_lookup(cmap: CmapFormat4, codepoint: u32) -> u32:
 # runs the same two lookups in the same order over the same parsed subtables.
 fn _find_cmap_format12_subtable(font: OtFont) -> [i64]:
     # Returns [sub_abs, group_count] when a valid format-12 subtable exists, or [].
-    val blob = font.blob
+    # Read through `font.blob` directly: see `parse_cmap_format12`.
     val cmap_tag: u32 = 1668112752
     val maybe_tbl = find_table(font, cmap_tag)
     val tbl = match maybe_tbl:
@@ -267,13 +277,13 @@ fn _find_cmap_format12_subtable(font: OtFont) -> [i64]:
         None: return []
     val base = tbl.offset as i64
     val table_length = tbl.length as i64
-    val blob_length = blob.len() as i64
+    val blob_length = font.blob.len() as i64
     if table_length < 4 or base > blob_length or table_length > blob_length - base:
         return []
     val table_end = base + table_length
-    if read_u16_be(blob, base) != 0:
+    if read_u16_be(font.blob, base) != 0:
         return []
-    val num_subtables = read_u16_be(blob, base + 2) as i64
+    val num_subtables = read_u16_be(font.blob, base + 2) as i64
     if num_subtables > (table_end - base - 4) / 8:
         return []
     var selected: i64 = -1
@@ -281,12 +291,12 @@ fn _find_cmap_format12_subtable(font: OtFont) -> [i64]:
     var i: i64 = 0
     while i < num_subtables:
         val rec = base + 4 + i * 8
-        val platform_id = read_u16_be(blob, rec)
-        val encoding_id = read_u16_be(blob, rec + 2)
-        val sub_offset = read_u32_be(blob, rec + 4) as i64
-        if sub_offset <= table_length - 16:
+        val platform_id = read_u16_be(font.blob, rec)
+        val encoding_id = read_u16_be(font.blob, rec + 2)
+        val sub_offset = read_u32_be(font.blob, rec + 4) as i64
+        if table_length >= 16 and sub_offset <= table_length - 16:
             val sub_abs = base + sub_offset
-            if read_u16_be(blob, sub_abs) == 12:
+            if read_u16_be(font.blob, sub_abs) == 12:
                 var score: i64 = -1
                 if platform_id == 0 and (encoding_id == 4 or encoding_id == 6):
                     score = 2
@@ -296,12 +306,12 @@ fn _find_cmap_format12_subtable(font: OtFont) -> [i64]:
                     selected = sub_abs
                     selected_score = score
         i = i + 1
-    if selected < 0 or read_u16_be(blob, selected + 2) != 0:
+    if selected < 0 or read_u16_be(font.blob, selected + 2) != 0:
         return []
-    val sub_length = read_u32_be(blob, selected + 4) as i64
+    val sub_length = read_u32_be(font.blob, selected + 4) as i64
     if sub_length < 16 or sub_length > table_end - selected:
         return []
-    val group_count = read_u32_be(blob, selected + 12) as i64
+    val group_count = read_u32_be(font.blob, selected + 12) as i64
     if group_count <= 0 or group_count > (sub_length - 16) / 12 or sub_length != 16 + group_count * 12:
         return []
     [selected + 16, group_count]
@@ -335,7 +345,6 @@ fn _cmap12_lookup_raw(blob: [u8], groups_base: i64, group_count: i64, codepoint:
 
 fn _find_cmap_format4_subtable(font: OtFont) -> [i64]:
     # Returns [end_code_base, seg_count, sub_end] when a valid format-4 subtable exists, or [].
-    val blob = font.blob
     val cmap_tag: u32 = 1668112752
     val maybe_tbl = find_table(font, cmap_tag)
     val tbl = match maybe_tbl:
@@ -343,25 +352,25 @@ fn _find_cmap_format4_subtable(font: OtFont) -> [i64]:
         None: return []
     val base = tbl.offset as i64
     val table_length = tbl.length as i64
-    val blob_length = blob.len() as i64
+    val blob_length = font.blob.len() as i64
     if table_length < 4 or base > blob_length or table_length > blob_length - base:
         return []
     val table_end = base + table_length
-    if read_u16_be(blob, base) != 0:
+    if read_u16_be(font.blob, base) != 0:
         return []
-    val num_subtables = read_u16_be(blob, base + 2) as i64
+    val num_subtables = read_u16_be(font.blob, base + 2) as i64
     if num_subtables > (table_length - 4) / 8:
         return []
     var fmt4_offset: i64 = -1
     var i: i64 = 0
     while i < num_subtables:
         val rec = base + 4 + i * 8
-        val platform_id = read_u16_be(blob, rec)
-        val encoding_id = read_u16_be(blob, rec + 2)
-        val sub_offset = read_u32_be(blob, rec + 4) as i64
-        if sub_offset <= table_length - 14:
+        val platform_id = read_u16_be(font.blob, rec)
+        val encoding_id = read_u16_be(font.blob, rec + 2)
+        val sub_offset = read_u32_be(font.blob, rec + 4) as i64
+        if table_length >= 14 and sub_offset <= table_length - 14:
             val sub_abs = base + sub_offset
-            val fmt = read_u16_be(blob, sub_abs)
+            val fmt = read_u16_be(font.blob, sub_abs)
             if fmt == 4:
                 if fmt4_offset < 0:
                     fmt4_offset = sub_abs
@@ -370,11 +379,11 @@ fn _find_cmap_format4_subtable(font: OtFont) -> [i64]:
         i = i + 1
     if fmt4_offset < 0:
         return []
-    val sub_length = read_u16_be(blob, fmt4_offset + 2) as i64
+    val sub_length = read_u16_be(font.blob, fmt4_offset + 2) as i64
     if sub_length < 16 or sub_length > table_end - fmt4_offset:
         return []
     val sub_end = fmt4_offset + sub_length
-    val seg_count_x2 = read_u16_be(blob, fmt4_offset + 6) as i64
+    val seg_count_x2 = read_u16_be(font.blob, fmt4_offset + 6) as i64
     if seg_count_x2 == 0 or seg_count_x2 % 2 != 0:
         return []
     val seg_count = seg_count_x2 / 2
@@ -430,7 +439,6 @@ fn sfnt_cmap_glyph_ids_into(font: OtFont, codepoints: [i64], mut out: [i64]):
     while i < count:
         out[i] = 0
         i = i + 1
-    val blob = font.blob
     val f12 = _find_cmap_format12_subtable(font)
     if f12.len() == 2:
         val groups_base = f12[0]
@@ -439,7 +447,7 @@ fn sfnt_cmap_glyph_ids_into(font: OtFont, codepoints: [i64], mut out: [i64]):
         while i < count:
             val cp = codepoints[i]
             if cp >= 0 and cp <= 1114111:
-                out[i] = _cmap12_lookup_raw(blob, groups_base, group_count, cp as u32) as i64
+                out[i] = _cmap12_lookup_raw(font.blob, groups_base, group_count, cp as u32) as i64
             i = i + 1
     val f4 = _find_cmap_format4_subtable(font)
     if f4.len() == 3:
@@ -451,17 +459,55 @@ fn sfnt_cmap_glyph_ids_into(font: OtFont, codepoints: [i64], mut out: [i64]):
             if out[i] == 0:
                 val cp = codepoints[i]
                 if cp >= 0 and cp <= 65535:
-                    out[i] = _cmap4_lookup_raw(blob, end_code_base, seg_count, sub_end, cp as u32) as i64
+                    out[i] = _cmap4_lookup_raw(font.blob, end_code_base, seg_count, sub_end, cp as u32) as i64
             i = i + 1
 
+# `cmap_lookup` over the subtable in the font bytes. Parsing it first rebuilds
+# five arrays for one character, and native code keeps them: 0.4 MB and 6 ms
+# per Hangul character. Same steps and limits as the parse and `cmap_lookup`.
+# ponytail: format 12 is still parsed per lookup; do the same there if a font needs it.
+fn _cmap4_find(font: OtFont, codepoint: u32) -> u32:
+    val sub = _cmap4_offset(font)
+    if sub < 0:
+        return 0
+    val n = (read_u16_be(font.blob, sub + 6) as i64) / 2
+    val ends = sub + 14
+    val starts = ends + n * 2 + 2
+    var lo: i64 = 0
+    var hi: i64 = n - 1
+    var seg: i64 = n
+    while lo <= hi:
+        val mid = (lo + hi) / 2
+        if read_u16_be(font.blob, ends + mid * 2) >= codepoint:
+            seg = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    if seg >= n:
+        return 0
+    val start = read_u16_be(font.blob, starts + seg * 2)
+    if start > codepoint:
+        return 0
+    val delta = read_i16_be(font.blob, starts + n * 2 + seg * 2)
+    val ro = read_u16_be(font.blob, starts + n * 4 + seg * 2)
+    if ro == 0:
+        val raw = (codepoint as i32 + delta) & 0xFFFF
+        return raw as u32
+    val gids = starts + n * 6
+    val sub_end = sub + read_u16_be(font.blob, sub + 2) as i64
+    val at = (ro / 2) as i64 + (codepoint as i64 - start as i64) - (n - seg)
+    if at < 0 or at >= (sub_end - gids) / 2:
+        return 0
+    val gid = read_u16_be(font.blob, gids + at * 2)
+    if gid == 0:
+        return 0
+    val adjusted = (gid as i32 + delta) & 0xFFFF
+    adjusted as u32
+
 fn sfnt_cmap_glyph_id(font: OtFont, codepoint: u32) -> u32:
-    val blob = font.blob
     val f12 = _find_cmap_format12_subtable(font)
     if f12.len() == 2:
-        val glyph = _cmap12_lookup_raw(blob, f12[0], f12[1], codepoint)
+        val glyph = _cmap12_lookup_raw(font.blob, f12[0], f12[1], codepoint)
         if glyph != 0:
             return glyph
-    val f4 = _find_cmap_format4_subtable(font)
-    if f4.len() == 3:
-        return _cmap4_lookup_raw(blob, f4[0], f4[1], f4[2], codepoint)
-    0
+    _cmap4_find(font, codepoint)

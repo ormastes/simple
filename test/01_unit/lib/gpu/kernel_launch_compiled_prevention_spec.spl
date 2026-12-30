@@ -1,0 +1,86 @@
+"""
+# Compiled kernel launch prevention
+
+Prevention for seed_compiled_kernel_launch_does_nothing_2026-12-23.
+Verifies multi-dimensional grid/block dimensions, argument forwarding, optional
+stream/shared slots, and fail-closed rejection when `gpu_launch_emulated` is not
+imported or when grid/block dimensions have an invalid type.
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu_ops.{gpu_launch_emulated, gpu_global_id_x, gpu_global_id_y, gpu_block_id_x, gpu_local_id_x}
+use std.io_runtime.{env_get, file_exists, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+var _coords: [i64] = []
+var _sum: i64 = 0
+
+fn record_block_local():
+    _coords.push(gpu_block_id_x() * 100 + gpu_local_id_x())
+
+fn record_2d():
+    _coords.push(gpu_global_id_y() * 10 + gpu_global_id_x())
+
+fn add_with_id(v: i64):
+    _sum = _sum + v + gpu_global_id_x()
+
+fn write_case(label: text, source: text) -> text:
+    val dir = "build/tmp/kernel_launch_prev_{label}_{getpid()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    val path = dir + "/main.spl"
+    expect(file_write(path, source)).to_equal(true)
+    path
+
+fn run_strict_jit(path: text) -> (text, i32):
+    val bin = env_get("SIMPLE_BINARY") ?? ""
+    expect(bin).to_not_equal("")
+    expect(file_exists(bin)).to_equal(true)
+    val (out, err, code) = process_run_timeout(
+        "/usr/bin/env",
+        ["SIMPLE_JIT_STRICT=1", bin, "run", "--mode=jit", path],
+        60000
+    )
+    ((out + err).replace("\r\n", "\n"), code)
+
+describe "seed_compiled_kernel_launch_does_nothing_2026-12-23 prevention":
+    it "supports bare int dims, 2-D tuple dims, launch arguments, and optional shared/stream slots":
+        _coords = []
+        val n1 = record_block_local<<<grid: 3, block: 2>>>()
+        expect(n1).to_equal(6)
+        expect(_coords).to_equal([0, 1, 100, 101, 200, 201])
+
+        _coords = []
+        val n2 = record_2d<<<grid: (2, 2, 1), block: (2, 1, 1)>>>()
+        expect(n2).to_equal(8)
+        expect(_coords.contains(13)).to_equal(true)
+
+        _sum = 0
+        val n3 = add_with_id<<<grid: 1, block: 4, shared: 64, stream: 0>>>(10)
+        expect(n3).to_equal(4)
+        expect(_sum).to_equal(46)
+
+    it "fails closed in strict JIT when gpu_launch_emulated is not imported":
+        val src = "fn mark(tag: i64):\n    print \"{{tag}}\"\nfn main() -> i64:\n    mark<<<grid: 1, block: 2>>>(7)\n    0\n"
+        val path = write_case("no_import", src)
+        val (log, code) = run_strict_jit(path)
+        expect(code).to_not_equal(0)
+        expect(log).to_contain("gpu_launch_emulated")
+
+    it "fails closed in strict JIT when grid dimension is neither int nor 3-tuple":
+        val src = "use std.gc_async_mut.gpu_ops.*\nfn mark():\n    pass_dn\nfn main() -> i64:\n    mark<<<grid: \"bad\", block: 2>>>()\n    0\n"
+        val path = write_case("bad_grid", src)
+        val (log, code) = run_strict_jit(path)
+        expect(code).to_not_equal(0)
+        expect(log).to_contain("grid must be an int or a 3-tuple of ints")
+
+    it "fails closed in strict JIT on negative shared or stream slots":
+        val src_shared = "use std.gc_async_mut.gpu_ops.*\nfn mark():\n    pass_dn\nfn main() -> i64:\n    mark<<<grid: 1, block: 2, shared: -1>>>()\n    0\n"
+        val (log_s, code_s) = run_strict_jit(write_case("neg_shared", src_shared))
+        expect(code_s).to_not_equal(0)
+        expect(log_s).to_contain("shared slot must be a non-negative int")
+
+        val src_stream = "use std.gc_async_mut.gpu_ops.*\nfn mark():\n    pass_dn\nfn main() -> i64:\n    mark<<<grid: 1, block: 2, stream: -1>>>()\n    0\n"
+        val (log_st, code_st) = run_strict_jit(write_case("neg_stream", src_stream))
+        expect(code_st).to_not_equal(0)
+        expect(log_st).to_contain("stream slot must be a non-negative int")

@@ -3,12 +3,13 @@ use compiler.hir.hir_lowering._Items.module_lowering.*
 # `ReturnScan` is used in DECLARATION position here (return type of
 # scan_ast_block_for_returns :359, scan_ast_stmt_for_returns :365,
 # scan_ast_expr_for_returns :417) with NO import of it at all.
-use compiler.hir.hir_lowering._Items.lowering_helpers.{ReturnScan, return_scan_empty, merge_return_scan, hir_type_simple_name, hir_type_kind_from_simple_name, hir_simple_type_name_is_known, ast_binop_is_comparison, ast_binop_is_arith}   # ReturnScan declared: src/compiler/20.hir/hir_lowering/_Items/lowering_helpers.spl:444
+use compiler.hir.hir_lowering._Items.lowering_helpers.{ReturnScan, return_scan_empty, merge_return_scan, ast_expr_is_unit_literal_v1, hir_type_simple_name, hir_type_kind_from_simple_name, hir_simple_type_name_is_known, ast_binop_is_comparison, ast_binop_is_arith}   # ReturnScan declared: src/compiler/20.hir/hir_lowering/_Items/lowering_helpers.spl:444
 # HIR Lowering - Item Lowering
 #
 # This module handles lowering of top-level items (functions, classes, structs, enums, traits, impls) from AST to HIR.
 
 use compiler.hir.hir_types.*
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.primitive_method_identity.{hir_primitive_owner_name}
 use compiler.hir.hir_definitions.*
 use compiler.frontend.parser_types.*
@@ -23,6 +24,7 @@ use compiler.hir.hir_lowering.types.{hir_type_env_get}
 use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_surface_has_explicit_named_import_v1, hir_dependency_type_name, hir_dependency_is_builtin_type, hir_dependency_is_builtin_container}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{CallbackArityScanV1, ast_scan_callback_param_arity_v1}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
 use compiler.common.dependency.visibility.{Visibility}
@@ -202,8 +204,16 @@ impl HirLowering:
         self.written_any_unsafe_depth = saved_written_any_depth
 
     me prescan_generic_function_return(symbol: SymbolId, fn_decl: ParserFunction):
-        """Record a local generic function's declared return type and ordered binders."""
-        if not symbol.is_valid() or fn_decl.type_params.len() == 0 or not fn_decl.has_return_type:
+        """Record a local generic function's declared return type and ordered
+        binders, and the parameter types when it takes a function: a call can
+        be lowered before the function itself."""
+        var callback = false
+        for raw_param in fn_decl.params:
+            if raw_param.has_type_:
+                match raw_param.type_.kind:
+                    case TypeKind.Function(_, _): callback = true
+                    case _: ()
+        if not symbol.is_valid() or fn_decl.type_params.len() == 0 or not (fn_decl.has_return_type or callback):
             return
         if self.registering_import_symbols:
             return
@@ -220,12 +230,23 @@ impl HirLowering:
             self.prescan_type_parameters[parameter.symbol.id] = HirType(
                 kind: HirTypeKind.TypeParam(parameter.name, parameter.bounds),
                 span: parameter.span)
-        val declared_return: Type = fn_decl.return_type
-        val lowered = self.lower_type(declared_return)
+        var places: [HirType] = []
+        if callback:
+            for raw_param in fn_decl.params:
+                val open_place = HirType(kind: HirTypeKind.Error, span: fn_decl.span)
+                places.push(if raw_param.has_type_: self.lower_type(raw_param.type_) else: open_place)
+        var lowered = HirType(kind: HirTypeKind.Error, span: fn_decl.span)
+        if fn_decl.has_return_type:
+            val declared_return: Type = fn_decl.return_type
+            lowered = self.lower_type(declared_return)
         self.symbols.pop_scope()
         self.prescan_type_parameters = saved_parameters
         self.written_any_unsafe_depth = saved_written_any_depth
         val sym_key = symbol.id.to_text()
+        if callback:
+            self.class_method_return_types_by_name["#fn_sig#" + sym_key] = HirType(kind: HirTypeKind.Function(places, lowered, []), span: fn_decl.span)
+        if not fn_decl.has_return_type:
+            return
         self.class_method_return_types_by_name["#fn_ret#" + sym_key] = lowered
         self.struct_type_param_names_by_name["#fn_tp#" + sym_key] = tp_names
 
@@ -310,12 +331,14 @@ impl HirLowering:
     me tail_value_return_type_v1(fn_decl: ParserFunction) -> HirType?:
         """Return type implied by a value-only tail expression, or nil.
 
-        Only side-effect-free value shapes count (literals, locals, operators,
-        field/index reads, collection/struct literals, ...). Calls, method
-        calls, `if`/`match` and blocks may legitimately be Unit procedures, so
-        they keep the Unit default. A sole string literal is a docstring.
-        A value shape whose type cannot be resolved here returns Any and is
-        reported as W-RET-INFER-001.
+        Owner decision 2026-12-30 (bug native_undeclared_return_call_tail_is_unit_2026-12-30):
+        infers return type from literals, locals, operators, field/index reads,
+        collection/struct literals, constructors, declared non-Unit calls,
+        known non-Unit method calls, and agreeing `if`/`match` branch arms when
+        no bare `return` exists before the tail. Unit callees/mutators, `if`
+        without `else`, and early bare `return` procedures keep Unit. A sole
+        string literal is a docstring. A value shape whose type cannot be
+        resolved here returns Any and is reported as W-RET-INFER-001.
         """
         val fn_body_stmts: [Stmt] = fn_decl.body.stmts
         if fn_body_stmts.len() == 0:
@@ -326,6 +349,11 @@ impl HirLowering:
         if val tail_expr = tail_opt:
             var value_shape = false
             var type_name = ""
+            # An untyped `main` is the program entry: its tail call runs for its
+            # effect, and the call's type would turn its value into the exit code.
+            # A method that answers to a trait without a result returns nothing,
+            # also when it ends in a call that returns bool.
+            val infer_call_tail = not self.ambient_bootstrap_enabled() and fn_decl.name != "main" and not self.typing_trait_method
             match tail_expr.kind:
                 case ExprKind.StringLit(_, _):
                     if tail_index == 0:
@@ -335,6 +363,13 @@ impl HirLowering:
                 case ExprKind.Ident(name):
                     value_shape = true
                     type_name = self.tail_binding_simple_type_name_v1(fn_body_stmts, tail_index, name, fn_params)
+                    if type_name == "" and not self.ambient_bootstrap_enabled() and tail_tuple_block_stays_v1(fn_body_stmts, 0):
+                        if val ident_ty = self.tuple_ident_hir_type_v1(name, fn_body_stmts, tail_index, fn_params, 0):
+                            match ident_ty.kind:
+                                case HirTypeKind.Tuple(_):
+                                    if self.hir_collect_type_param_names(ident_ty, []).len() == 0:
+                                        return Some(ident_ty)
+                                case _: ()
                 case ExprKind.IntLit(_) | ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_) | ExprKind.BoolLit(_) | ExprKind.Binary(_, _, _) | ExprKind.Unary(_, _) | ExprKind.Cast(_, _):
                     value_shape = true
                     type_name = self.infer_simple_type_name_ast(tail_expr, fn_params) ?? ""
@@ -345,8 +380,37 @@ impl HirLowering:
                     if tail_elements.len() == 0:
                         return None
                     value_shape = true
+                    # Bug native_undeclared_return_tuple_shifted_2026-12-24: with
+                    # every element type known the function returns that tuple;
+                    # Any made each caller read the tuple pointer as a tagged word.
+                    val tail_items: [Expr] = tail_elements
+                    if not self.ambient_bootstrap_enabled() and tail_tuple_block_stays_v1(fn_body_stmts, 0):
+                        if val tail_tuple = self.tuple_literal_hir_type_v1(tail_items, fn_body_stmts, tail_index, fn_params, 0, fn_decl.span):
+                            return Some(tail_tuple)
+                case ExprKind.Call(_, _):
+                    if infer_call_tail and not tail_has_bare_return_prefix_v1(fn_body_stmts, tail_index) and not tail_has_bare_return_expr_v1(tail_expr, 0):
+                        if val call_ret = self.tail_call_return_type_v1(tail_expr, fn_body_stmts, tail_index, fn_params, fn_decl.span):
+                            return Some(call_ret)
+                case ExprKind.MethodCall(_, _, _):
+                    if infer_call_tail and not tail_has_bare_return_prefix_v1(fn_body_stmts, tail_index) and not tail_has_bare_return_expr_v1(tail_expr, 0):
+                        if val meth_ret = self.tail_method_call_return_type_v1(tail_expr, fn_body_stmts, tail_index, fn_params, fn_decl.span, 0):
+                            return Some(meth_ret)
                 case ExprKind.ArrayLit(_) | ExprKind.ArrayRepeat(_, _) | ExprKind.DictLit(_) | ExprKind.SetLit(_) | ExprKind.Field(_, _) | ExprKind.Index(_, _) | ExprKind.OptionalChain(_, _) | ExprKind.NullCoalesce(_, _) | ExprKind.ExistsCheck(_) | ExprKind.ForceUnwrap(_) | ExprKind.Range(_, _, _, _) | ExprKind.StructLit(_, _) | ExprKind.ListComprehension(_, _) | ExprKind.DictComprehension(_, _, _):
                     value_shape = true
+                case ExprKind.IfChain(_, _) | ExprKind.If(_, _, _) | ExprKind.MatchCase(_, _):
+                    # Bug native_undeclared_word_beside_nil_reads_three_as_nil_2026-12-26:
+                    # an untyped function whose tail `if`/`match` joins a known
+                    # payload with `nil`/optional must publish `Optional(payload)`
+                    # instead of Unit.
+                    if not self.ambient_bootstrap_enabled() and tail_tuple_prefix_stays_v1(fn_body_stmts, tail_index):
+                        if val tail_opt_ret = self.tail_optional_branch_return_type_v1(tail_expr, fn_body_stmts, tail_index, fn_params, fn_decl.span):
+                            return Some(tail_opt_ret)
+                    # Owner decision 2026-12-30: when all arms (including else /
+                    # exhaustive match) agree on the same concrete non-Unit type
+                    # and no bare `return` exists, infer that type.
+                    if infer_call_tail and not tail_has_bare_return_prefix_v1(fn_body_stmts, tail_index) and not tail_has_bare_return_expr_v1(tail_expr, 0):
+                        if val tail_br_ret = self.tail_branch_return_type_v1(tail_expr, fn_body_stmts, tail_index, fn_params, fn_decl.span, 0):
+                            return Some(tail_br_ret)
                 case _: ()
             if not value_shape:
                 return None
@@ -356,6 +420,340 @@ impl HirLowering:
                 self.warning("[W-RET-INFER-001] untyped function '{fn_decl.name}' ends in a value whose type cannot be inferred; it is returned dynamically. Add '-> T'", fn_decl.span)
             return Some(HirType(kind: HirTypeKind.Any, span: fn_decl.span))
         None
+
+    me tail_concrete_non_unit_return_v1(ret: HirType) -> HirType?:
+        """`ret` if it is a concrete non-Unit return type with no unresolved type params."""
+        match ret.kind:
+            case HirTypeKind.Unit | HirTypeKind.Nil | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.TypeParam(_, _) | HirTypeKind.Never:
+                return None
+            case _: ()
+        if self.hir_collect_type_param_names(ret, []).len() > 0:
+            return None
+        Some(ret)
+
+    me tail_call_return_type_v1(tail_expr: Expr, stmts: [Stmt], bound_before: i64, params: [Param], span: Span) -> HirType?:
+        """Concrete non-Unit return type of a tail call expression, or nil."""
+        if tail_expr.explicit_call_types.len() > 0:
+            return None
+        match tail_expr.kind:
+            case ExprKind.Call(callee, _):
+                val callee_expr: Expr = callee
+                match callee_expr.kind:
+                    case ExprKind.Ident(cname):
+                        if tuple_name_is_locally_shadowed_v1(cname, stmts, bound_before, params):
+                            return None
+                        if val record_ty = self.tuple_own_nongeneric_record_type_v1(cname, span):
+                            return Some(record_ty)
+                        val fn_ret_key = "#local_fn_ret#" + cname
+                        if self.class_method_return_types_by_name.has(fn_ret_key):
+                            val local_ret: HirType = self.class_method_return_types_by_name[fn_ret_key]
+                            return self.tail_concrete_non_unit_return_v1(local_ret)
+                        val callee_sym_id = self.symbols.lookup_or_invalid(cname)
+                        if callee_sym_id.is_valid():
+                            if val callee_sym = self.symbols.get_symbol_raw(callee_sym_id.id):
+                                if callee_sym.kind == SymbolKind.Function:
+                                    if callee_sym.generic_param_count == 0:
+                                        val sym_ty_opt: HirType? = callee_sym.type_
+                                        if val sym_ty = sym_ty_opt:
+                                            match sym_ty.kind:
+                                                case HirTypeKind.Function(_, ret, _):
+                                                    val ret_ty: HirType = ret
+                                                    return self.tail_concrete_non_unit_return_v1(ret_ty)
+                                                case _: ()
+                                elif callee_sym.kind == SymbolKind.Struct or callee_sym.kind == SymbolKind.Class:
+                                    if self.owner_type_param_names_raw(callee_sym.id.id).len() == 0:
+                                        return Some(HirType(kind: HirTypeKind.Named(callee_sym.id, []), span: span))
+                    case _: ()
+            case _: ()
+        None
+
+    me tail_binding_hir_type_for_receiver_v1(name: text, stmts: [Stmt], bound_before: i64, params: [Param], depth: i64) -> HirType?:
+        """Resolve a local binding or parameter's concrete HirType for method receivers."""
+        if depth > 4:
+            return None
+        var found_binding = false
+        var found_type: HirType? = None
+        var si: i64 = 0
+        while si < bound_before:
+            match stmts[si].kind:
+                case StmtKind.Val(bound_name, bound_type, init):
+                    if bound_name == name or bound_name.starts_with("("):
+                        found_binding = true
+                        found_type = None
+                    if bound_name == name:
+                        var declared_is_absent = true
+                        val bound_type_opt: Type? = bound_type
+                        if val declared_bound = bound_type_opt:
+                            val declared_type: HirType = self.lower_type(declared_bound)
+                            match declared_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _:
+                                    declared_is_absent = false
+                                    found_type = self.tail_concrete_non_unit_return_v1(declared_type)
+                        if declared_is_absent:
+                            val init_expr: Expr = init
+                            found_type = self.tail_simple_receiver_hir_type_v1(init_expr, stmts, si, params, depth + 1)
+                case StmtKind.Var(bound_name, bound_type, init):
+                    if bound_name == name or bound_name.starts_with("("):
+                        found_binding = true
+                        found_type = None
+                    if bound_name == name:
+                        var declared_is_absent = true
+                        val bound_type_opt: Type? = bound_type
+                        if val declared_bound = bound_type_opt:
+                            val declared_type: HirType = self.lower_type(declared_bound)
+                            match declared_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _:
+                                    declared_is_absent = false
+                                    found_type = self.tail_concrete_non_unit_return_v1(declared_type)
+                        if declared_is_absent:
+                            val init_opt: Expr? = init
+                            if val init_e = init_opt:
+                                found_type = self.tail_simple_receiver_hir_type_v1(init_e, stmts, si, params, depth + 1)
+                case StmtKind.SharedVal(bound_name, _, _):
+                    if bound_name == name:
+                        found_binding = true
+                        found_type = None
+                case StmtKind.SharedVar(bound_name, _, _):
+                    if bound_name == name:
+                        found_binding = true
+                        found_type = None
+                case _: ()
+            si = si + 1
+        if not found_binding:
+            for raw_param in params:
+                val param: Param = raw_param
+                if param.name == name and param.has_type_:
+                    found_type = self.tail_concrete_non_unit_return_v1(self.lower_type(param.type_))
+        found_type
+
+    me tail_simple_receiver_hir_type_v1(recv: Expr, stmts: [Stmt], bound_before: i64, params: [Param], depth: i64) -> HirType?:
+        """Conservative concrete HirType of a receiver expression for tail inference."""
+        if depth > 4:
+            return None
+        match recv.kind:
+            case ExprKind.StringLit(_, _):
+                return Some(HirType(kind: HirTypeKind.Str, span: recv.span))
+            case ExprKind.IntLit(_):
+                return Some(HirType(kind: HirTypeKind.Int(64, true), span: recv.span))
+            case ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_):
+                return Some(HirType(kind: HirTypeKind.Float(64), span: recv.span))
+            case ExprKind.BoolLit(_):
+                return Some(HirType(kind: HirTypeKind.Bool, span: recv.span))
+            case ExprKind.ArrayLit(_):
+                return Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: recv.span), None), span: recv.span))
+            case ExprKind.DictLit(_):
+                val any_t = HirType(kind: HirTypeKind.Any, span: recv.span)
+                return Some(HirType(kind: HirTypeKind.Dict(any_t, any_t), span: recv.span))
+            case ExprKind.Ident(name):
+                return self.tail_binding_hir_type_for_receiver_v1(name, stmts, bound_before, params, depth + 1)
+            case ExprKind.Call(_, _):
+                return self.tail_call_return_type_v1(recv, stmts, bound_before, params, recv.span)
+            case ExprKind.MethodCall(_, _, _):
+                return self.tail_method_call_return_type_v1(recv, stmts, bound_before, params, recv.span, depth + 1)
+            case ExprKind.StructLit(sname, _):
+                if not tuple_name_is_locally_shadowed_v1(sname, stmts, bound_before, params):
+                    return self.tuple_own_nongeneric_record_type_v1(sname, recv.span)
+            case ExprKind.Cast(_, target):
+                val target_type: Type = target
+                return self.tail_concrete_non_unit_return_v1(self.lower_type(target_type))
+            case ExprKind.Field(base, field_name):
+                val base_expr: Expr = base
+                if val base_ty = self.tail_simple_receiver_hir_type_v1(base_expr, stmts, bound_before, params, depth + 1):
+                    match base_ty.kind:
+                        case HirTypeKind.Named(owner_sym, args):
+                            if args.len() == 0:
+                                if val owner_info = self.symbols.get_symbol_raw(owner_sym.id):
+                                    val owner_mod = owner_info.defining_module ?? ""
+                                    val owner_name = owner_info.name
+                                    val qual_key = if owner_mod != "": owner_mod + "." + owner_name else: ""
+                                    if qual_key != "" and self.struct_field_types_by_name.has(qual_key):
+                                        val fdict: Dict<text, HirType> = self.struct_field_types_by_name[qual_key]
+                                        if fdict.has(field_name):
+                                            return self.tail_concrete_non_unit_return_v1(fdict[field_name])
+                                    if (owner_mod == "" or hir_symbol_owner_module(owner_mod) == hir_symbol_owner_module(self.module_filename)) and self.struct_field_types_by_name.has(owner_name):
+                                        val fdict: Dict<text, HirType> = self.struct_field_types_by_name[owner_name]
+                                        if fdict.has(field_name):
+                                            return self.tail_concrete_non_unit_return_v1(fdict[field_name])
+                        case _: ()
+            case _: ()
+        None
+
+    me tail_method_call_return_type_v1(tail_expr: Expr, stmts: [Stmt], bound_before: i64, params: [Param], span: Span, depth: i64) -> HirType?:
+        """Concrete non-Unit return type of a tail method call, or nil."""
+        if depth > 4:
+            return None
+        match tail_expr.kind:
+            case ExprKind.MethodCall(recv, method, _):
+                val recv_expr: Expr = recv
+                if val recv_ty = self.tail_simple_receiver_hir_type_v1(recv_expr, stmts, bound_before, params, depth + 1):
+                    match recv_ty.kind:
+                        case HirTypeKind.Str:
+                            match method:
+                                case "trim" | "trim_start" | "trim_end" | "to_lower" | "to_upper" | "lower" | "upper" | "replace" | "substring" | "slice" | "char_at":
+                                    return Some(HirType(kind: HirTypeKind.Str, span: span))
+                                case "len" | "byte_len" | "index_of" | "last_index_of" | "find" | "rfind" | "char_code_at" | "byte_at":
+                                    return Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+                                case "contains" | "starts_with" | "ends_with" | "is_empty":
+                                    return Some(HirType(kind: HirTypeKind.Bool, span: span))
+                                case _: return None
+                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                            match method:
+                                case "len":
+                                    return Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+                                case "is_empty":
+                                    return Some(HirType(kind: HirTypeKind.Bool, span: span))
+                                case _: return None
+                        case HirTypeKind.Named(owner_sym, args):
+                            if args.len() != 0:
+                                return None
+                            if val owner_info = self.symbols.get_symbol_raw(owner_sym.id):
+                                val owner_mod = owner_info.defining_module ?? ""
+                                val owner_name = owner_info.name
+                                if owner_mod != "":
+                                    val qual_mkey = owner_mod + "." + owner_name + "::" + method
+                                    if self.class_method_return_types_by_name.has(qual_mkey):
+                                        return self.tail_concrete_non_unit_return_v1(self.class_method_return_types_by_name[qual_mkey])
+                                if owner_mod == "" or hir_symbol_owner_module(owner_mod) == hir_symbol_owner_module(self.module_filename):
+                                    val bare_mkey = owner_name + "::" + method
+                                    if self.class_method_return_types_by_name.has(bare_mkey):
+                                        return self.tail_concrete_non_unit_return_v1(self.class_method_return_types_by_name[bare_mkey])
+                                if val method_id = self.symbols.lookup_method_in_type_raw(owner_sym.id, method):
+                                    if val method_info = self.symbols.get_symbol_raw(method_id.id):
+                                        if method_info.generic_param_count == 0:
+                                            val mty_opt: HirType? = method_info.type_
+                                            if val mty = mty_opt:
+                                                match mty.kind:
+                                                    case HirTypeKind.Function(_, ret, _):
+                                                        val ret_ty: HirType = ret
+                                                        return self.tail_concrete_non_unit_return_v1(ret_ty)
+                                                    case _: ()
+                        case _: ()
+            case _: ()
+        None
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in tail_branch_return_type_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    me tail_branch_return_type_v1(tail_expr: Expr, fn_body_stmts: [Stmt], tail_index: i64, fn_params: [Param], span: Span, depth: i64) -> HirType?:
+        """Concrete non-Unit type agreed on by every arm of a tail `if`/`match`, or nil."""
+        if depth > 4:
+            return None
+        var arm_blocks: [Block] = []
+        val tail_kind = tail_expr.kind
+        val if_exemplar = ExprKind.If(Expr(kind: ExprKind.NilLit, span: tail_expr.span),
+            Block(stmts: [], span: tail_expr.span), None)
+        if rt_enum_discriminant(tail_kind) == rt_enum_discriminant(if_exemplar):
+            val if_payload = rt_enum_payload(tail_kind)
+            val if_then_opt: Block? = unsafe(capabilities: [ffi]):
+                rt_tuple_get<Block>(if_payload, 1)
+            val if_else: Block? = unsafe(capabilities: [ffi]):
+                rt_tuple_get<Block>(if_payload, 2)
+            if val if_then = if_then_opt:
+                if val else_b = if_else:
+                    arm_blocks.push(if_then)
+                    arm_blocks.push(else_b)
+                else:
+                    return None
+            else:
+                return None
+        else:
+            match tail_kind:
+                case ExprKind.IfChain(arms, else_):
+                    if arms.len() == 0:
+                        return None
+                    for raw_arm in arms:
+                        val arm: IfArm = raw_arm
+                        val then_block: Block = arm.then_
+                        arm_blocks.push(then_block)
+                    val else_opt: Block? = else_
+                    if val else_b = else_opt:
+                        arm_blocks.push(else_b)
+                    else:
+                        return None
+                case ExprKind.MatchCase(_, arms):
+                    if arms.len() == 0:
+                        return None
+                    if not tail_match_arms_cover_v1(arms):
+                        return None
+                    for raw_arm in arms:
+                        val arm: MatchArm = raw_arm
+                        if not tail_match_pattern_is_binding_free_v1(arm.pattern):
+                            return None
+                        arm_blocks.push(arm.body)
+                case _:
+                    return None
+        var has_type = false
+        var agreed = HirType(kind: HirTypeKind.Unit, span: span)
+        for raw_arm_block in arm_blocks:
+            val arm_block: Block = raw_arm_block
+            val arm_stmts: [Stmt] = arm_block.stmts
+            if arm_stmts.len() == 0:
+                return None
+            val arm_tail: i64 = arm_stmts.len() - 1
+            if tail_has_bare_return_prefix_v1(arm_stmts, arm_tail):
+                return None
+            val arm_expr_opt: Expr? = hir_ast_expr_statement_payload_v1(arm_stmts[arm_tail].kind)
+            if val arm_expr = arm_expr_opt:
+                if tail_has_bare_return_expr_v1(arm_expr, 0):
+                    return None
+                val arm_ty_opt: HirType? = self.tail_branch_concrete_expr_type_v1(arm_expr, arm_stmts, arm_tail, fn_body_stmts, tail_index, fn_params, span, depth + 1)
+                if val arm_ty = arm_ty_opt:
+                    if not has_type:
+                        has_type = true
+                        agreed = arm_ty
+                    elif not tail_hir_types_same_v1(agreed, arm_ty):
+                        return None
+                else:
+                    return None
+            else:
+                return None
+        if has_type:
+            return Some(agreed)
+        None
+
+    me tail_branch_concrete_expr_type_v1(e: Expr, arm_stmts: [Stmt], arm_tail: i64, outer_stmts: [Stmt], outer_bound: i64, params: [Param], span: Span, depth: i64) -> HirType?:
+        """Concrete non-Unit type of a single `if`/`match` arm tail expression."""
+        if depth > 4:
+            return None
+        match e.kind:
+            case ExprKind.NilLit:
+                return None
+            case ExprKind.Call(_, _):
+                if val outer_call = self.tail_call_return_type_v1(e, outer_stmts, outer_bound, params, span):
+                    # Ensure arm-local binding did not shadow callee name.
+                    match e.kind:
+                        case ExprKind.Call(callee, _):
+                            val ce: Expr = callee
+                            match ce.kind:
+                                case ExprKind.Ident(cname):
+                                    if tail_stmts_bind_name_v1(arm_stmts, arm_tail, cname):
+                                        return None
+                                case _: ()
+                        case _: ()
+                    return Some(outer_call)
+                return None
+            case ExprKind.MethodCall(_, _, _):
+                match e.kind:
+                    case ExprKind.MethodCall(recv, _, _):
+                        val recv_e: Expr = recv
+                        if tail_expr_references_bound_name_v1(recv_e, arm_stmts, arm_tail, 0):
+                            return self.tail_method_call_return_type_v1(e, arm_stmts, arm_tail, params, span, depth + 1)
+                    case _: ()
+                return self.tail_method_call_return_type_v1(e, outer_stmts, outer_bound, params, span, depth + 1)
+            case ExprKind.IfChain(_, _) | ExprKind.If(_, _, _) | ExprKind.MatchCase(_, _):
+                if tail_expr_references_bound_name_v1(e, arm_stmts, arm_tail, 0):
+                    return None
+                return self.tail_branch_return_type_v1(e, outer_stmts, outer_bound, params, span, depth + 1)
+            case ExprKind.StructLit(sname, _):
+                if not tuple_name_is_locally_shadowed_v1(sname, outer_stmts, outer_bound, params) and not tail_stmts_bind_name_v1(arm_stmts, arm_tail, sname):
+                    return self.tuple_own_nongeneric_record_type_v1(sname, span)
+                return None
+            case _:
+                if val br_ty = self.tail_branch_arm_hir_type_v1(e, arm_stmts, arm_tail, outer_stmts, outer_bound, params, depth):
+                    return self.tail_concrete_non_unit_return_v1(br_ty)
+                if tail_expr_references_bound_name_v1(e, arm_stmts, arm_tail, 0):
+                    return None
+                return self.tail_simple_receiver_hir_type_v1(e, outer_stmts, outer_bound, params, depth + 1)
 
     me tail_binding_simple_type_name_v1(stmts: [Stmt], tail_index: i64, name: text, params: [Param]) -> text:
         """Simple type name of the newest top-level binding of `name` before
@@ -501,11 +899,12 @@ impl HirLowering:
             Block(stmts: [], span: e.span), None)
         if rt_enum_discriminant(e_kind) == rt_enum_discriminant(if_exemplar):
             val if_payload = rt_enum_payload(e_kind)
-            val if_then: Block = unsafe(capabilities: [ffi]):
+            val if_then_opt: Block? = unsafe(capabilities: [ffi]):
                 rt_tuple_get<Block>(if_payload, 1)
             val if_else: Block? = unsafe(capabilities: [ffi]):
                 rt_tuple_get<Block>(if_payload, 2)
-            out = self.bare_tuple_returned_literal_v1(if_then, params)
+            if val if_then = if_then_opt:
+                out = self.bare_tuple_returned_literal_v1(if_then, params)
             if val else_b = if_else:
                 val else_elems: [Expr] = self.bare_tuple_returned_literal_v1(else_b, params)
                 if else_elems.len() > out.len():
@@ -516,12 +915,337 @@ impl HirLowering:
                 for raw_item in items:
                     val item: Expr = raw_item
                     out.push(item)
+            case ExprKind.IfChain(arms, else_):
+                for raw_arm in arms:
+                    val arm: IfArm = raw_arm
+                    val then_block: Block = arm.then_
+                    val arm_elems: [Expr] = self.bare_tuple_returned_literal_v1(then_block, params)
+                    if arm_elems.len() > out.len():
+                        out = arm_elems
+                val else_opt: Block? = else_
+                if val else_b = else_opt:
+                    val else_elems: [Expr] = self.bare_tuple_returned_literal_v1(else_b, params)
+                    if else_elems.len() > out.len():
+                        out = else_elems
+            case ExprKind.MatchCase(_, arms):
+                for raw_arm in arms:
+                    val arm: MatchArm = raw_arm
+                    val arm_elems: [Expr] = self.bare_tuple_returned_literal_v1(arm.body, params)
+                    if arm_elems.len() > out.len():
+                        out = arm_elems
             case ExprKind.Return(rv):
                 val rv_opt: Expr? = rv
                 if val rve = rv_opt:
                     out = self.bare_tuple_literal_elements_v1(rve, params)
             case _: ()
         out
+
+    me tuple_literal_hir_type_v1(items: [Expr], stmts: [Stmt], bound_before: i64, params: [Param], depth: i64, span: Span) -> HirType?:
+        """Tuple type of a literal whose element types are all known, or nil.
+
+        Bug native_undeclared_return_tuple_shifted_2026-12-24. One element
+        without a known type leaves the whole literal untyped: a partly typed
+        tuple would still read that member through the wrong representation.
+        """
+        if items.len() == 0:
+            return None
+        var elems: [HirType] = []
+        for raw_item in items:
+            val item: Expr = raw_item
+            val elem_opt: HirType? = self.tuple_element_hir_type_v1(item, stmts, bound_before, params, depth)
+            if val elem = elem_opt:
+                # `T` of a generic owner is not substituted at the call here.
+                if self.hir_collect_type_param_names(elem, []).len() > 0:
+                    return None
+                elems.push(elem)
+            else:
+                return None
+        Some(HirType(kind: HirTypeKind.Tuple(elems), span: span))
+
+    me tuple_element_hir_type_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: [Param], depth: i64) -> HirType?:
+        """Type of one element of a returned tuple literal, or nil.
+
+        Known: a nested literal of known elements, a name (see
+        tuple_ident_hir_type_v1), a cast, and what infer_simple_type_name_ast
+        names (literals, arithmetic on typed parameters, comparisons).
+        `stmts[0..bound_before)` are the bindings in scope: the body before the tail.
+        """
+        if depth > 4:
+            return None
+        match e.kind:
+            case ExprKind.TupleLit(items):
+                val nested_items: [Expr] = items
+                return self.tuple_literal_hir_type_v1(nested_items, stmts, bound_before, params, depth + 1, e.span)
+            case ExprKind.Ident(name):
+                return self.tuple_ident_hir_type_v1(name, stmts, bound_before, params, depth)
+            case ExprKind.Cast(_, target):
+                val target_type: Type = target
+                return tuple_known_hir_type_v1(self.lower_type(target_type))
+            case ExprKind.StructLit(sname, _):
+                if not tuple_name_is_locally_shadowed_v1(sname, stmts, bound_before, params):
+                    return self.tuple_own_nongeneric_record_type_v1(sname, e.span)
+                return None
+            case ExprKind.Call(callee, _):
+                if e.explicit_call_types.len() == 0:
+                    val callee_expr: Expr = callee
+                    match callee_expr.kind:
+                        case ExprKind.Ident(cname):
+                            if not tuple_name_is_locally_shadowed_v1(cname, stmts, bound_before, params):
+                                if val record_ty = self.tuple_own_nongeneric_record_type_v1(cname, e.span):
+                                    return Some(record_ty)
+                                val fn_ret_key = "#local_fn_ret#" + cname
+                                if self.class_method_return_types_by_name.has(fn_ret_key):
+                                    val local_ret: HirType = self.class_method_return_types_by_name[fn_ret_key]
+                                    if self.hir_collect_type_param_names(local_ret, []).len() == 0:
+                                        return tuple_known_hir_type_v1(local_ret)
+                        case _: ()
+                return None
+            case _: ()
+        if not self.tuple_operand_names_are_params_v1(e, stmts, bound_before, params):
+            return None
+        val simple_name: text = self.infer_simple_type_name_ast(e, params) ?? ""
+        val simple_kind: HirTypeKind = hir_type_kind_from_simple_name(simple_name)
+        match simple_kind:
+            case HirTypeKind.Unit: return None
+            case _: ()
+        Some(HirType(kind: simple_kind, span: e.span))
+
+    me tuple_ident_hir_type_v1(name: text, stmts: [Stmt], bound_before: i64, params: [Param], depth: i64) -> HirType?:
+        """Type of a name used as a tuple element, or nil.
+
+        The newest binding of `name` in `stmts[0..bound_before)` decides: its
+        annotation, else the type of its initializer. A destructuring binding
+        hides every name. With no binding the name is a typed parameter.
+        """
+        var found_binding = false
+        var found_type: HirType? = None
+        var si: i64 = 0
+        while si < bound_before:
+            match stmts[si].kind:
+                case StmtKind.Val(bound_name, bound_type, init):
+                    if bound_name == name or bound_name.starts_with("("):
+                        found_binding = true
+                        found_type = None
+                    if bound_name == name:
+                        val bound_type_opt: Type? = bound_type
+                        # An absent annotation can arrive as a present `Infer` type.
+                        var declared_is_absent = true
+                        if val declared_bound = bound_type_opt:
+                            val declared_type: HirType = self.lower_type(declared_bound)
+                            match declared_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _:
+                                    declared_is_absent = false
+                                    found_type = Some(declared_type)
+                        if declared_is_absent:
+                            val init_expr: Expr = init
+                            found_type = self.tuple_element_hir_type_v1(init_expr, stmts, si, params, depth + 1)
+                case StmtKind.Var(bound_name, bound_type, init):
+                    if bound_name == name or bound_name.starts_with("("):
+                        found_binding = true
+                        found_type = None
+                    if bound_name == name:
+                        val bound_type_opt: Type? = bound_type
+                        # An absent annotation can arrive as a present `Infer` type.
+                        var declared_is_absent = true
+                        if val declared_bound = bound_type_opt:
+                            val declared_type: HirType = self.lower_type(declared_bound)
+                            match declared_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _:
+                                    declared_is_absent = false
+                                    found_type = Some(declared_type)
+                        if declared_is_absent:
+                            val init_opt: Expr? = init
+                            if val init_e = init_opt:
+                                found_type = self.tuple_element_hir_type_v1(init_e, stmts, si, params, depth + 1)
+                case StmtKind.SharedVal(bound_name, _, _):
+                    if bound_name == name:
+                        found_binding = true
+                        found_type = None
+                case StmtKind.SharedVar(bound_name, _, _):
+                    if bound_name == name:
+                        found_binding = true
+                        found_type = None
+                case _: ()
+            si = si + 1
+        if not found_binding:
+            for raw_param in params:
+                val param: Param = raw_param
+                if param.name == name and param.has_type_:
+                    found_type = Some(self.lower_type(param.type_))
+        if val ident_type = found_type:
+            return tuple_known_hir_type_v1(ident_type)
+        None
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in tail_optional_branch_return_type_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    me tail_optional_branch_return_type_v1(tail_expr: Expr, fn_body_stmts: [Stmt], tail_index: i64, fn_params: [Param], span: Span) -> HirType?:
+        """Optional payload type for a tail `if`/`elif`/`match` that joins a
+        known payload type with `nil` (or an optional arm), else nil.
+
+        Only fires when every branch is present, stays (no early `return`/`?`),
+        ends in a `nil`/optional or a single agreed known payload type, and at
+        least one branch is `nil` or optional. Any branch expression without a
+        `nil`/optional arm returns nil so callers keep the Unit default.
+        """
+        var arm_blocks: [Block] = []
+        val tail_kind = tail_expr.kind
+        val if_exemplar = ExprKind.If(Expr(kind: ExprKind.NilLit, span: tail_expr.span),
+            Block(stmts: [], span: tail_expr.span), None)
+        if rt_enum_discriminant(tail_kind) == rt_enum_discriminant(if_exemplar):
+            val if_payload = rt_enum_payload(tail_kind)
+            val if_cond_opt: Expr? = unsafe(capabilities: [ffi]):
+                rt_tuple_get<Expr>(if_payload, 0)
+            val if_then_opt: Block? = unsafe(capabilities: [ffi]):
+                rt_tuple_get<Block>(if_payload, 1)
+            val if_else: Block? = unsafe(capabilities: [ffi]):
+                rt_tuple_get<Block>(if_payload, 2)
+            if val if_cond = if_cond_opt:
+                if not tail_tuple_expr_stays_v1(if_cond, 0):
+                    return None
+            else:
+                return None
+            if val if_then = if_then_opt:
+                if val else_b = if_else:
+                    arm_blocks.push(if_then)
+                    arm_blocks.push(else_b)
+                else:
+                    return None
+            else:
+                return None
+        else:
+            match tail_kind:
+                case ExprKind.IfChain(arms, else_):
+                    if arms.len() == 0:
+                        return None
+                    for raw_arm in arms:
+                        val arm: IfArm = raw_arm
+                        if not tail_tuple_expr_stays_v1(arm.cond, 0):
+                            return None
+                        val then_block: Block = arm.then_
+                        arm_blocks.push(then_block)
+                    val else_opt: Block? = else_
+                    if val else_b = else_opt:
+                        arm_blocks.push(else_b)
+                    else:
+                        return None
+                case ExprKind.MatchCase(scrutinee, arms):
+                    val scrut_expr: Expr = scrutinee
+                    if not tail_tuple_expr_stays_v1(scrut_expr, 0):
+                        return None
+                    if arms.len() == 0:
+                        return None
+                    for raw_arm in arms:
+                        val arm: MatchArm = raw_arm
+                        if arm.has_guard and not tail_tuple_expr_stays_v1(arm.guard, 0):
+                            return None
+                        if not tail_match_pattern_is_binding_free_v1(arm.pattern):
+                            return None
+                        arm_blocks.push(arm.body)
+                case _:
+                    return None
+        var has_nil = false
+        var has_payload = false
+        var payload_type = HirType(kind: HirTypeKind.Unit, span: span)
+        for raw_arm_block in arm_blocks:
+            val arm_block: Block = raw_arm_block
+            val arm_stmts: [Stmt] = arm_block.stmts
+            if arm_stmts.len() == 0:
+                return None
+            if not tail_tuple_block_stays_v1(arm_stmts, 0):
+                return None
+            val arm_tail: i64 = arm_stmts.len() - 1
+            val arm_expr_opt: Expr? = hir_ast_expr_statement_payload_v1(arm_stmts[arm_tail].kind)
+            if val arm_expr = arm_expr_opt:
+                match arm_expr.kind:
+                    case ExprKind.NilLit:
+                        has_nil = true
+                    case _:
+                        val arm_ty_opt: HirType? = self.tail_branch_arm_hir_type_v1(arm_expr, arm_stmts, arm_tail, fn_body_stmts, tail_index, fn_params, 0)
+                        if val arm_ty = arm_ty_opt:
+                            var eff_ty: HirType = arm_ty
+                            match arm_ty.kind:
+                                case HirTypeKind.Optional(inner):
+                                    has_nil = true
+                                    val inner_t: HirType = inner
+                                    val known_inner_opt: HirType? = tuple_known_hir_type_v1(inner_t)
+                                    if val known_inner = known_inner_opt:
+                                        eff_ty = known_inner
+                                    else:
+                                        return None
+                                case _: ()
+                            if self.hir_collect_type_param_names(eff_ty, []).len() > 0:
+                                return None
+                            if not has_payload:
+                                has_payload = true
+                                payload_type = eff_ty
+                            elif not tail_hir_types_same_v1(payload_type, eff_ty):
+                                return None
+                        else:
+                            return None
+            else:
+                return None
+        if has_nil and has_payload:
+            return Some(HirType(kind: HirTypeKind.Optional(payload_type), span: span))
+        None
+
+    me tail_branch_arm_hir_type_v1(e: Expr, arm_stmts: [Stmt], arm_tail: i64, outer_stmts: [Stmt], outer_bound: i64, params: [Param], depth: i64) -> HirType?:
+        """Known type of a tail branch arm expression, or nil."""
+        if depth > 4:
+            return None
+        match e.kind:
+            case ExprKind.Index(base, _):
+                val base_expr: Expr = base
+                val base_ty_opt: HirType? = self.tail_branch_arm_hir_type_v1(base_expr, arm_stmts, arm_tail, outer_stmts, outer_bound, params, depth + 1)
+                if val base_ty = base_ty_opt:
+                    match base_ty.kind:
+                        case HirTypeKind.Array(elem, _):
+                            val elem_t: HirType = elem
+                            return tuple_known_hir_type_v1(elem_t)
+                        case HirTypeKind.Slice(elem):
+                            val elem_t: HirType = elem
+                            return tuple_known_hir_type_v1(elem_t)
+                        case _: return None
+                return None
+            case ExprKind.Ident(name):
+                if tail_stmts_bind_name_v1(arm_stmts, arm_tail, name):
+                    return self.tuple_ident_hir_type_v1(name, arm_stmts, arm_tail, params, depth + 1)
+                return self.tuple_ident_hir_type_v1(name, outer_stmts, outer_bound, params, depth + 1)
+            case _: ()
+        if not self.tuple_operand_names_are_params_v1(e, arm_stmts, arm_tail, params):
+            return None
+        self.tuple_element_hir_type_v1(e, outer_stmts, outer_bound, params, depth)
+
+    me tuple_operand_names_are_params_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: [Param]) -> bool:
+        """Whether every name in an operator expression is still the parameter.
+
+        infer_simple_type_name_ast reads a name as the parameter of that name;
+        a local binding of the same name would be given the parameter's type.
+        """
+        match e.kind:
+            case ExprKind.Ident(name):
+                var si: i64 = 0
+                while si < bound_before:
+                    match stmts[si].kind:
+                        case StmtKind.Val(bound_name, _, _):
+                            if bound_name == name or bound_name.starts_with("("):
+                                return false
+                        case StmtKind.Var(bound_name, _, _):
+                            if bound_name == name or bound_name.starts_with("("):
+                                return false
+                        case _: ()
+                    si = si + 1
+                true
+            case ExprKind.Unary(_, operand):
+                val operand_expr: Expr = operand
+                self.tuple_operand_names_are_params_v1(operand_expr, stmts, bound_before, params)
+            case ExprKind.Binary(_, left, right):
+                val left_expr: Expr = left
+                val right_expr: Expr = right
+                if not self.tuple_operand_names_are_params_v1(left_expr, stmts, bound_before, params):
+                    return false
+                self.tuple_operand_names_are_params_v1(right_expr, stmts, bound_before, params)
+            case _: true
 
     me declared_callable_type(fn_decl: ParserFunction, owner_symbol: SymbolId?) -> HirType?:
         # Generic callables keep the existing untyped-symbol behavior.
@@ -572,10 +1296,10 @@ impl HirLowering:
             # like the generic/import cases above and the sibling
             # `declared_surface_callable_type` below.
             if not raw_param.has_type_:
-                # Only publish the dynamic signature when the body proves an
-                # Any callback tail. Other undeclared signatures retain their
+                # Only publish the dynamic signature when the body proves a
+                # callback parameter. Other undeclared signatures retain their
                 # existing inference path.
-                if self.dynamic_callback_function_type(fn_decl).is_none():
+                if not self.fn_has_dynamic_callback_param_v1(fn_decl):
                     self.written_any_unsafe_depth = saved_written_any_depth
                     return None
                 val callback_type = self.dynamic_callback_param_type(fn_decl, raw_param)
@@ -617,14 +1341,67 @@ impl HirLowering:
         self.written_any_unsafe_depth = saved_written_any_depth
         callable_type
 
+    me tuple_own_nongeneric_record_type_v1(name: text, span: Span) -> HirType?:
+        """Nominal type of an own-module non-generic struct, class, or bitfield."""
+        var sym_id = SymbolId(id: -1)
+        if self.module_filename != "":
+            val qraw = self.symbols.lookup_qualified_type_raw(self.module_filename, name)
+            if qraw >= 0:
+                sym_id = SymbolId(id: qraw)
+        if not sym_id.is_valid():
+            val local_sym = self.symbols.lookup_or_invalid(name)
+            if local_sym.is_valid() and self.symbols.symbol_defining_module_scalar_raw(local_sym.id) == self.module_filename:
+                sym_id = local_sym
+        if sym_id.is_valid() and self.nongeneric_record_owners.has(sym_id.id):
+            return Some(HirType(kind: HirTypeKind.Named(sym_id, []), span: span))
+        None
+
+    me inferred_imported_surface_tuple_return_v1(callable: ModuleSurfaceCallable, imported_module_name: text) -> HirType?:
+        """Projected tuple (or dynamic Any) return type inferred on an imported
+        non-generic callable surface (`native_undeclared_return_tuple_shifted_2026-12-24`)."""
+        if self.ambient_bootstrap_enabled() or callable.type_params.len() > 0:
+            return None
+        if callable.inferred_tuple_elements_v1.len() > 0:
+            val errors_before = self.errors.len()
+            val saved_written_any_depth = self.written_any_unsafe_depth
+            self.written_any_unsafe_depth = saved_written_any_depth + 1
+            var projected_elems: [HirType] = []
+            for raw_elem in callable.inferred_tuple_elements_v1:
+                val elem_type: Type = raw_elem
+                val lowered = if imported_module_name != "":
+                    self.imported_surface_type(elem_type, imported_module_name)
+                else:
+                    self.lower_type(elem_type)
+                if self.errors.len() != errors_before:
+                    self.written_any_unsafe_depth = saved_written_any_depth
+                    return None
+                val known_opt = tuple_known_hir_type_v1(lowered)
+                if val known_elem = known_opt:
+                    if self.hir_collect_type_param_names(known_elem, []).len() > 0:
+                        self.written_any_unsafe_depth = saved_written_any_depth
+                        return None
+                    projected_elems = projected_elems.push(known_elem)
+                else:
+                    self.written_any_unsafe_depth = saved_written_any_depth
+                    return None
+            self.written_any_unsafe_depth = saved_written_any_depth
+            return Some(HirType(kind: HirTypeKind.Tuple(projected_elems), span: callable.span))
+        if callable.inferred_dynamic_tuple_return_v1:
+            return Some(HirType(kind: HirTypeKind.Any, span: callable.span))
+        None
+
     me declared_surface_callable_type(callable: ModuleSurfaceCallable, owner_symbol: SymbolId?) -> HirType?:
         if callable.type_params.len() > 0:
             return None
         # A bodyless extern with no arrow has a complete Unit return contract;
         # retaining its callable type is required for imported alias authority.
-        # Ordinary untyped functions keep the existing inference path.
+        # Ordinary untyped functions keep the existing inference path unless
+        # the surface carries an inferred tuple return.
+        var inferred_return_opt: HirType? = None
         if not callable.has_return_type and not callable.is_extern:
-            return None
+            inferred_return_opt = self.inferred_imported_surface_tuple_return_v1(callable, "")
+            if inferred_return_opt.is_none():
+                return None
         if self.registering_import_symbols:
             return None
         val saved_written_any_depth = self.written_any_unsafe_depth
@@ -642,13 +1419,22 @@ impl HirLowering:
             case None:
                 ()
         while param_idx < callable.params.len():
-            if not callable.params[param_idx].has_type_:
+            val param: ModuleSurfaceParam = callable.params[param_idx]
+            param_idx = param_idx + 1
+            if not param.has_type_:
+                if imported_untyped_param_is_any_v1(callable, param):
+                    param_types = param_types.push(HirType(kind: HirTypeKind.Any, span: param.span))
+                    continue
+                if val default_ty = imported_default_param_hir_type_v1(callable, param):
+                    param_types = param_types.push(default_ty)
+                    continue
                 self.written_any_unsafe_depth = saved_written_any_depth
                 return None
-            param_types = param_types.push(self.lower_type(callable.params[param_idx].type_))
-            param_idx = param_idx + 1
+            param_types = param_types.push(self.lower_type(param.type_))
         val return_type = if callable.has_return_type:
             self.lower_type(callable.return_type)
+        elif val inferred_ret = inferred_return_opt:
+            inferred_ret
         else:
             HirType(kind: HirTypeKind.Unit, span: callable.span)
         self.written_any_unsafe_depth = saved_written_any_depth
@@ -674,6 +1460,12 @@ impl HirLowering:
     # conservative: only when the initial qualified lookup failed AND exactly
     # one loaded surface declares the name; otherwise no-op.
     me repair_singleton_declarer_type_v1(name: text, arguments: [HirType], span: Span) -> HirType?:
+        # Builtin primitive spellings resolve in lower_named_kind, never from a
+        # module surface. Looking up a singleton owner for `f64`/`i64`/etc.
+        # hits an imported function of that name and recurses forever while
+        # lowering its own signature.
+        if hir_dependency_is_builtin_type(hir_dependency_type_name(name)):
+            return None
         val singleton_owners = self.surface_decl_owner_indices(name)
         if singleton_owners.len() != 1:
             return None
@@ -956,6 +1748,8 @@ impl HirLowering:
         if owner_type_params.len() == 0:
             return self.declared_imported_surface_callable_type(
                 callable, imported_module_name, Some(owner_symbol))
+        if not callable.has_return_type and not callable.is_extern:
+            return None
         val saved_parameters = self.prescan_type_parameters
         self.prescan_type_parameters = {}
         self.symbols.push_scope(ScopeKind.Class)
@@ -1029,6 +1823,11 @@ impl HirLowering:
         # temporary scope so `T` lowers as TypeParam (the erased tagged-word
         # ABI the callers decode), and publish the declared shape
         # (generics = one erased body, 2026-11-01).
+        # Declaration-level `@unsafe(capabilities: [type_erasure])`, see
+        # lower_function: the importer lowers the same written parameter and
+        # return types (nothing else is lowered by the inner function), so it
+        # honours the same grant.
+        val any_grant = if callable.signature_type_erasure_grant: 1 else: 0
         if callable.type_params.len() > 0:
             # Keep the owner's binders (a generic method of a generic owner
             # arrives inside declared_imported_owner_callable_type's scope);
@@ -1036,19 +1835,28 @@ impl HirLowering:
             val saved_parameters = self.prescan_type_parameters
             self.symbols.push_scope(ScopeKind.Class)
             self.project_imported_owner_type_parameters(callable.type_params, imported_module_name)
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth + any_grant
             val generic_callable_type = self.declared_imported_surface_callable_type_inner(
                 callable, imported_module_name, owner_symbol)
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth - any_grant
             self.symbols.pop_scope()
             self.prescan_type_parameters = saved_parameters
             return generic_callable_type
-        self.declared_imported_surface_callable_type_inner(callable, imported_module_name, owner_symbol)
+        self.written_any_unsafe_depth = self.written_any_unsafe_depth + any_grant
+        val callable_type = self.declared_imported_surface_callable_type_inner(callable, imported_module_name, owner_symbol)
+        self.written_any_unsafe_depth = self.written_any_unsafe_depth - any_grant
+        callable_type
 
     me declared_imported_param_types_v1(callable: ModuleSurfaceCallable, imported_module_name: text, owner_symbol: SymbolId?) -> [HirType]?:
         # Parameters are declaration evidence, independently of inferred return.
         # Uninstantiated generic signatures remain unknown, not erased guesses.
         if callable.type_params.len() > 0:
             return None
-        val errors_before = self.errors.len()
+        val errors_before = self.errors.len() + self.warnings.len()
+        # A written `any` is diagnosed where it is declared. Diagnosed here
+        # again it grew `errors` and discarded the whole parameter record.
+        val saved_written_any_depth = self.written_any_unsafe_depth
+        self.written_any_unsafe_depth = saved_written_any_depth + 1
         var params: [HirType] = []
         var index = 0
         if val owner = owner_symbol:
@@ -1060,20 +1868,30 @@ impl HirLowering:
                         index = 1
         while index < callable.params.len():
             val param: ModuleSurfaceParam = callable.params[index]
-            if not param.has_type_:
+            if param.has_type_:
+                params.push(self.imported_surface_type_projected(
+                    param.type_, param.type_name, param.array_element_name, imported_module_name))
+            elif imported_untyped_param_is_any_v1(callable, param):
+                params.push(HirType(kind: HirTypeKind.Any, span: param.span))
+            elif val default_ty = imported_default_param_hir_type_v1(callable, param):
+                params.push(default_ty)
+            else:
+                self.written_any_unsafe_depth = saved_written_any_depth
                 return None
-            params.push(self.imported_surface_type_projected(
-                param.type_, param.type_name, param.array_element_name, imported_module_name))
             index = index + 1
-        if self.errors.len() != errors_before:
+        self.written_any_unsafe_depth = saved_written_any_depth
+        if self.errors.len() + self.warnings.len() != errors_before:
             return None
         Some(params)
 
     me declared_imported_surface_callable_type_inner(callable: ModuleSurfaceCallable, imported_module_name: text, owner_symbol: SymbolId?) -> HirType?:
         # A bodyless extern with no arrow has a complete Unit return contract;
         # retaining its callable type is required for imported alias authority.
+        var inferred_return_opt: HirType? = None
         if not callable.has_return_type and not callable.is_extern:
-            return None
+            inferred_return_opt = self.inferred_imported_surface_tuple_return_v1(callable, imported_module_name)
+            if inferred_return_opt.is_none():
+                return None
         var param_types: [HirType] = []
         var param_idx = 0
         if val owner_id = owner_symbol:
@@ -1084,18 +1902,26 @@ impl HirLowering:
                     if receiver.name == "self" or receiver.name == "me":
                         param_idx = 1
         while param_idx < callable.params.len():
-            if not callable.params[param_idx].has_type_:
-                return None
             val param: ModuleSurfaceParam = callable.params[param_idx]
+            param_idx = param_idx + 1
+            if not param.has_type_:
+                if imported_untyped_param_is_any_v1(callable, param):
+                    param_types = param_types.push(HirType(kind: HirTypeKind.Any, span: param.span))
+                    continue
+                if val default_ty = imported_default_param_hir_type_v1(callable, param):
+                    param_types = param_types.push(default_ty)
+                    continue
+                return None
             param_types = param_types.push(self.imported_surface_type_projected(
                 param.type_, param.type_name, param.array_element_name, imported_module_name))
-            param_idx = param_idx + 1
         val return_type = if callable.has_return_type:
             self.imported_surface_type_projected(
                 callable.return_type,
                 callable.return_type_name,
                 callable.return_array_element_name,
                 imported_module_name)
+        elif val inferred_ret = inferred_return_opt:
+            inferred_ret
         else:
             HirType(kind: HirTypeKind.Unit, span: callable.span)
         HirType(
@@ -1131,19 +1957,37 @@ impl HirLowering:
             return HirType(kind: HirTypeKind.Any, span: fn_decl.span)
         None
 
+    me fn_has_dynamic_callback_param_v1(fn_decl: ParserFunction) -> bool:
+        for raw_param in fn_decl.params:
+            val param: Param = raw_param
+            if not param.has_type_ and not param.has_default:
+                if self.dynamic_callback_param_type(fn_decl, param).is_some():
+                    return true
+        false
+
     me dynamic_callback_param_type(fn_decl: ParserFunction, param: Param) -> HirType?:
-        if param.has_type_ or param.has_default:
+        if self.ambient_bootstrap_enabled() or param.has_type_ or param.has_default:
             return None
-        if val callback_type = self.dynamic_callback_function_type(fn_decl):
-            if val tail_expr = hir_ast_expr_statement_payload_v1(fn_decl.body.stmts[0].kind):
-                match tail_expr.kind:
-                    case ExprKind.Call(callee, _):
-                        match callee.kind:
-                            case ExprKind.Ident(name):
-                                if name == param.name: return callback_type
-                            case _: ()
-                    case _: ()
-        None
+        for raw_param in fn_decl.params:
+            val other: Param = raw_param
+            if not other.has_type_ and other.has_default:
+                return None
+        if fn_decl.body.stmts.len() == 0:
+            return None
+        val scan: CallbackArityScanV1 = ast_scan_callback_param_arity_v1(fn_decl.body, param)
+        if not scan.found or scan.conflict:
+            return None
+        var argument_types: [HirType] = []
+        var arg_i = 0
+        while arg_i < scan.arity:
+            argument_types = argument_types.push(HirType(kind: HirTypeKind.Any, span: scan.span))
+            arg_i = arg_i + 1
+        HirType(
+            kind: HirTypeKind.Function(
+                argument_types,
+                HirType(kind: HirTypeKind.Any, span: scan.span),
+                []),
+            span: scan.span)
 
     me dynamic_callback_function_type(fn_decl: ParserFunction) -> HirType?:
         # A default-Any parameter used as a callee has a dynamic Any result.
@@ -1213,7 +2057,7 @@ impl HirLowering:
                 var found: HirType? = None
                 while i < params.len():
                     val param: Param = params[i]
-                    if param.name == name:
+                    if param.name == name and param.has_type_:
                         found = self.lower_type(param.type_)
                     i = i + 1
                 var found_name: text? = None
@@ -1299,7 +2143,8 @@ impl HirLowering:
                 var ret_scan = return_scan_empty()
                 val value_opt: Expr? = value
                 if val v = value_opt:
-                    ret_scan = ReturnScan(found_value_return: true, resolved_name: self.infer_simple_type_name_ast(v, params) ?? "", ambiguous: false)
+                    if not ast_expr_is_unit_literal_v1(v):
+                        ret_scan = ReturnScan(found_value_return: true, resolved_name: self.infer_simple_type_name_ast(v, params) ?? "", ambiguous: false)
                 ret_scan
             case StmtKind.For(_, iter, body):
                 val iter_expr: Expr = iter
@@ -1363,14 +2208,14 @@ impl HirLowering:
             val if_payload = rt_enum_payload(e_kind_for_if)
             # Keep the nominal payload types at the existing foreign boundary;
             # no SPL wrapper specialization is needed for this borrowed read.
-            val if_cond: Expr = unsafe(capabilities: [ffi]):
+            val if_cond_opt: Expr? = unsafe(capabilities: [ffi]):
                 rt_tuple_get<Expr>(if_payload, 0)
-            val if_then: Block = unsafe(capabilities: [ffi]):
+            val if_then_opt: Block? = unsafe(capabilities: [ffi]):
                 rt_tuple_get<Block>(if_payload, 1)
             val if_else: Block? = unsafe(capabilities: [ffi]):
                 rt_tuple_get<Block>(if_payload, 2)
-            val cond_scan: ReturnScan = self.scan_ast_expr_for_returns(if_cond, params)
-            val then_scan: ReturnScan = self.scan_ast_block_for_returns(if_then, params)
+            val cond_scan: ReturnScan = if val if_cond = if_cond_opt: self.scan_ast_expr_for_returns(if_cond, params) else: return_scan_empty()
+            val then_scan: ReturnScan = if val if_then = if_then_opt: self.scan_ast_block_for_returns(if_then, params) else: return_scan_empty()
             val if_merge: ReturnScan = merge_return_scan(cond_scan, then_scan)
             var if_acc = if_merge
             val if_else_opt: Block? = if_else
@@ -1384,7 +2229,8 @@ impl HirLowering:
                 var ret_scan = return_scan_empty()
                 val value_opt: Expr? = value
                 if val v = value_opt:
-                    ret_scan = ReturnScan(found_value_return: true, resolved_name: self.infer_simple_type_name_ast(v, params) ?? "", ambiguous: false)
+                    if not ast_expr_is_unit_literal_v1(v):
+                        ret_scan = ReturnScan(found_value_return: true, resolved_name: self.infer_simple_type_name_ast(v, params) ?? "", ambiguous: false)
                 ret_scan
             case ExprKind.If(cond, then_, else_):
                 val cond_expr: Expr = cond
@@ -1588,6 +2434,31 @@ impl HirLowering:
             case _:
                 return_scan_empty()
 
+fn imported_untyped_param_is_any_v1(callable: ModuleSurfaceCallable, param: ModuleSurfaceParam) -> bool:
+    """Whether the declaring module types this unannotated parameter `any`
+    (`lower_param`). With a default it takes the default's type (carried on
+    the surface when settled); a receiver takes its owner; a function that only
+    calls its parameter gives it a function type. These stay unknown."""
+    not callable.is_extern and not callable.calls_unannotated_param_v1 and not param.has_type_ and not param.has_default and param.name != "self" and param.name != "me"
+
+fn imported_default_param_hir_type_v1(callable: ModuleSurfaceCallable, param: ModuleSurfaceParam) -> HirType?:
+    """Concrete type carried on the module surface for an unannotated
+    defaulted parameter (`pub fn k(value, n = 5)`). Never returns `Infer`: an
+    unsettled default (`""`, e.g. `= nil` or a call) stays `None` so importers
+    keep the signature unknown."""
+    if callable.is_extern or callable.calls_unannotated_param_v1 or param.has_type_ or not param.has_default:
+        return None
+    if param.name == "self" or param.name == "me":
+        return None
+    match param.default_type_name:
+        case "i64": Some(HirType(kind: HirTypeKind.Int(64, true), span: param.span))
+        case "f64": Some(HirType(kind: HirTypeKind.Float(64), span: param.span))
+        case "text": Some(HirType(kind: HirTypeKind.Str, span: param.span))
+        case "bool": Some(HirType(kind: HirTypeKind.Bool, span: param.span))
+        case "char": Some(HirType(kind: HirTypeKind.Char, span: param.span))
+        case _: None
+
+
 # A bound erases only for a builtin trait spelling (the set the local
 # where-bound lowering erases), without type arguments, that the declaring
 # owner module does not itself declare or import.
@@ -1596,4 +2467,578 @@ pub fn hir_imported_bound_erases_builtin_v1(name: text, arg_count: i64, owner_de
         return false
     match name:
         case "Clone" | "Copy" | "Debug" | "Default" | "Drop" | "Eq" | "Ord": true
+        case _: false
+
+fn tuple_known_hir_type_v1(t: HirType) -> HirType?:
+    """`t` when it names a type a tuple member can be read with, else nil."""
+    match t.kind:
+        case HirTypeKind.Unit | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.Never | HirTypeKind.Nil | HirTypeKind.TypeParam(_, _):
+            return None
+        case HirTypeKind.Tuple(elements):
+            val members: [HirType] = elements
+            for raw_member in members:
+                val member: HirType = raw_member
+                if tuple_known_hir_type_v1(member).is_none():
+                    return None
+        case _: ()
+    Some(t)
+
+
+# The tail tuple of an untyped function is its only result when nothing in the
+# body can end the function earlier. Only shapes that are known to have no
+# `return` and no `?` count; every other shape is taken as an early exit, and
+# the function stays as it was (Any, W-RET-INFER-001).
+fn tail_tuple_prefix_stays_v1(stmts: [Stmt], end_index: i64) -> bool:
+    var si: i64 = 0
+    while si < end_index:
+        if not tail_tuple_stmt_stays_v1(stmts[si], 0):
+            return false
+        si = si + 1
+    true
+
+fn tail_match_arms_cover_v1(arms: [MatchArm]) -> bool:
+    """Conservative check that a tail `match` covers all inputs (unguarded
+    wildcard or both `true` and `false` bool literals)."""
+    var has_true = false
+    var has_false = false
+    for raw_arm in arms:
+        val arm: MatchArm = raw_arm
+        if arm.has_guard:
+            continue
+        match arm.pattern.kind:
+            case PatternKind.Wildcard:
+                return true
+            case PatternKind.Or(subs):
+                for raw_sub in subs:
+                    val sub: Pattern = raw_sub
+                    match sub.kind:
+                        case PatternKind.Wildcard: return true
+                        case PatternKind.Literal(lit):
+                            match lit.kind:
+                                case ExprKind.BoolLit(b):
+                                    if b:
+                                        has_true = true
+                                    else:
+                                        has_false = true
+                                case _: ()
+                        case _: ()
+            case PatternKind.Literal(lit):
+                match lit.kind:
+                    case ExprKind.BoolLit(b):
+                        if b:
+                            has_true = true
+                        else:
+                            has_false = true
+                    case _: ()
+            case _: ()
+    has_true and has_false
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in tail_expr_references_bound_name_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn tail_expr_references_bound_name_v1(e: Expr, stmts: [Stmt], bound_before: i64, depth: i64) -> bool:
+    """True if any identifier referenced inside `e` is bound in `stmts[0..bound_before)`."""
+    if bound_before <= 0 or depth > 16:
+        return bound_before > 0 and depth > 16
+    val e_is_nil = unsafe(capabilities: [ffi]):
+        e == nil
+    if e_is_nil:
+        return false
+    val e_kind = e.kind
+    val if_exemplar = ExprKind.If(Expr(kind: ExprKind.NilLit, span: e.span),
+        Block(stmts: [], span: e.span), None)
+    if rt_enum_discriminant(e_kind) == rt_enum_discriminant(if_exemplar):
+        return true
+    match e_kind:
+        case ExprKind.Ident(name):
+            tail_stmts_bind_name_v1(stmts, bound_before, name)
+        case ExprKind.Field(base, _) | ExprKind.OptionalChain(base, _) | ExprKind.Unary(_, base) | ExprKind.Cast(base, _) | ExprKind.ExistsCheck(base) | ExprKind.ForceUnwrap(base) | ExprKind.Await(base) | ExprKind.Try(base) | ExprKind.New(_, base):
+            val b: Expr = base
+            tail_expr_references_bound_name_v1(b, stmts, bound_before, depth + 1)
+        case ExprKind.Index(left, right) | ExprKind.Binary(_, left, right) | ExprKind.NullCoalesce(left, right) | ExprKind.ArrayRepeat(left, right):
+            val l: Expr = left
+            val r: Expr = right
+            tail_expr_references_bound_name_v1(l, stmts, bound_before, depth + 1) or tail_expr_references_bound_name_v1(r, stmts, bound_before, depth + 1)
+        case ExprKind.Call(callee, args):
+            val ce: Expr = callee
+            if tail_expr_references_bound_name_v1(ce, stmts, bound_before, depth + 1):
+                return true
+            for raw_a in args:
+                val a: CallArg = raw_a
+                if tail_expr_references_bound_name_v1(a.value, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.MethodCall(recv, _, args):
+            val re: Expr = recv
+            if tail_expr_references_bound_name_v1(re, stmts, bound_before, depth + 1):
+                return true
+            for raw_a in args:
+                val a: CallArg = raw_a
+                if tail_expr_references_bound_name_v1(a.value, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.ArrayLit(items) | ExprKind.TupleLit(items) | ExprKind.SetLit(items):
+            for raw_it in items:
+                val it: Expr = raw_it
+                if tail_expr_references_bound_name_v1(it, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.StructLit(_, fields):
+            for raw_f in fields:
+                val f: (text, Expr) = raw_f
+                if tail_expr_references_bound_name_v1(f.1, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.DictLit(entries):
+            for raw_en in entries:
+                val en: (Expr, Expr) = raw_en
+                if tail_expr_references_bound_name_v1(en.0, stmts, bound_before, depth + 1) or tail_expr_references_bound_name_v1(en.1, stmts, bound_before, depth + 1):
+                    return true
+            false
+        case ExprKind.IfChain(_, _) | ExprKind.MatchCase(_, _) | ExprKind.Block(_) | ExprKind.LossBlock(_) | ExprKind.NogradBlock(_) | ExprKind.UnsafeBlock(_, _):
+            true
+        case ExprKind.IntLit(_) | ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_) | ExprKind.BoolLit(_) | ExprKind.NilLit:
+            false
+        case ExprKind.StringLit(_, parts):
+            val parts_opt: [Interpolation]? = parts
+            if val held = parts_opt:
+                for raw_part in held:
+                    val part: Interpolation = raw_part
+                    if tail_expr_references_bound_name_v1(part.expr, stmts, bound_before, depth + 1):
+                        return true
+            false
+        case _:
+            true
+
+fn tail_has_bare_return_comp_clauses_v1(clauses: [ComprehensionClause], depth: i64) -> bool:
+    for raw_clause in clauses:
+        val clause: ComprehensionClause = raw_clause
+        match clause.kind:
+            case ComprehensionKind.For(_, iter):
+                val it: Expr = iter
+                if tail_has_bare_return_expr_v1(it, depth + 1):
+                    return true
+            case ComprehensionKind.If(cond):
+                val c: Expr = cond
+                if tail_has_bare_return_expr_v1(c, depth + 1):
+                    return true
+    false
+
+fn tail_has_bare_return_prefix_v1(stmts: [Stmt], end_index: i64) -> bool:
+    """True if any statement in `stmts[0..end_index)` contains a bare/Unit `return`."""
+    var si: i64 = 0
+    while si < end_index:
+        if tail_has_bare_return_stmt_v1(stmts[si], 0):
+            return true
+        si = si + 1
+    false
+
+fn tail_has_bare_return_block_v1(stmts: [Stmt], depth: i64) -> bool:
+    if depth > 24:
+        return true
+    for raw_stmt in stmts:
+        val stmt: Stmt = raw_stmt
+        if tail_has_bare_return_stmt_v1(stmt, depth):
+            return true
+    false
+
+fn tail_has_bare_return_stmt_v1(s: Stmt, depth: i64) -> bool:
+    if depth > 24:
+        return true
+    if val expr = hir_ast_expr_statement_payload_v1(s.kind):
+        return tail_has_bare_return_expr_v1(expr, depth)
+    match s.kind:
+        case StmtKind.Return(value):
+            val value_opt: Expr? = value
+            if val v = value_opt:
+                if ast_expr_is_unit_literal_v1(v):
+                    return true
+                return tail_has_bare_return_expr_v1(v, depth + 1)
+            return true
+        case StmtKind.Val(_, _, init):
+            val init_expr: Expr = init
+            tail_has_bare_return_expr_v1(init_expr, depth)
+        case StmtKind.Var(_, _, init):
+            val init_opt: Expr? = init
+            if val init_e = init_opt:
+                return tail_has_bare_return_expr_v1(init_e, depth)
+            false
+        case StmtKind.Assign(target, _, value):
+            val target_expr: Expr = target
+            val value_expr: Expr = value
+            tail_has_bare_return_expr_v1(target_expr, depth) or tail_has_bare_return_expr_v1(value_expr, depth)
+        case StmtKind.For(_, iter, body):
+            val iter_expr: Expr = iter
+            val body_block: Block = body
+            tail_has_bare_return_expr_v1(iter_expr, depth) or tail_has_bare_return_block_v1(body_block.stmts, depth + 1)
+        case StmtKind.While(cond, body):
+            val cond_expr: Expr = cond
+            val body_block: Block = body
+            tail_has_bare_return_expr_v1(cond_expr, depth) or tail_has_bare_return_block_v1(body_block.stmts, depth + 1)
+        case StmtKind.Loop(body):
+            val body_block: Block = body
+            tail_has_bare_return_block_v1(body_block.stmts, depth + 1)
+        case StmtKind.With(_, body):
+            val body_block: Block = body
+            tail_has_bare_return_block_v1(body_block.stmts, depth + 1)
+        case StmtKind.Yield(value):
+            val value_opt: Expr? = value
+            if val yv = value_opt:
+                return tail_has_bare_return_expr_v1(yv, depth)
+            false
+        case _: false
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in tail_has_bare_return_expr_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn tail_has_bare_return_expr_v1(e: Expr, depth: i64) -> bool:
+    val e_is_nil = unsafe(capabilities: [ffi]):
+        e == nil
+    if e_is_nil:
+        return false
+    if depth > 24:
+        return true
+    val e_kind = e.kind
+    val if_exemplar = ExprKind.If(Expr(kind: ExprKind.NilLit, span: e.span),
+        Block(stmts: [], span: e.span), None)
+    if rt_enum_discriminant(e_kind) == rt_enum_discriminant(if_exemplar):
+        val if_payload = rt_enum_payload(e_kind)
+        val if_cond_opt: Expr? = unsafe(capabilities: [ffi]):
+            rt_tuple_get<Expr>(if_payload, 0)
+        val if_then_opt: Block? = unsafe(capabilities: [ffi]):
+            rt_tuple_get<Block>(if_payload, 1)
+        val if_else: Block? = unsafe(capabilities: [ffi]):
+            rt_tuple_get<Block>(if_payload, 2)
+        if val if_cond = if_cond_opt:
+            if tail_has_bare_return_expr_v1(if_cond, depth + 1):
+                return true
+        if val if_then = if_then_opt:
+            if tail_has_bare_return_block_v1(if_then.stmts, depth + 1):
+                return true
+        if val else_b = if_else:
+            if tail_has_bare_return_block_v1(else_b.stmts, depth + 1):
+                return true
+        return false
+    match e_kind:
+        case ExprKind.Return(value):
+            val value_opt: Expr? = value
+            if val v = value_opt:
+                if ast_expr_is_unit_literal_v1(v):
+                    return true
+                return tail_has_bare_return_expr_v1(v, depth + 1)
+            true
+        case ExprKind.Lambda(_, _): false
+        case ExprKind.IfChain(arms, else_):
+            for raw_arm in arms:
+                val arm: IfArm = raw_arm
+                val then_block: Block = arm.then_
+                if tail_has_bare_return_expr_v1(arm.cond, depth + 1) or tail_has_bare_return_block_v1(then_block.stmts, depth + 1):
+                    return true
+            val else_opt: Block? = else_
+            if val else_b = else_opt:
+                return tail_has_bare_return_block_v1(else_b.stmts, depth + 1)
+            false
+        case ExprKind.MatchCase(scrutinee, arms):
+            val scrut_expr: Expr = scrutinee
+            if tail_has_bare_return_expr_v1(scrut_expr, depth + 1):
+                return true
+            for raw_arm in arms:
+                val arm: MatchArm = raw_arm
+                if arm.has_guard and tail_has_bare_return_expr_v1(arm.guard, depth + 1):
+                    return true
+                if tail_has_bare_return_block_v1(arm.body.stmts, depth + 1):
+                    return true
+            false
+        case ExprKind.Block(block) | ExprKind.LossBlock(block) | ExprKind.NogradBlock(block) | ExprKind.UnsafeBlock(block, _):
+            val body_block: Block = block
+            tail_has_bare_return_block_v1(body_block.stmts, depth + 1)
+        case ExprKind.Binary(_, left, right) | ExprKind.NullCoalesce(left, right) | ExprKind.Index(left, right) | ExprKind.ArrayRepeat(left, right):
+            val l: Expr = left
+            val r: Expr = right
+            tail_has_bare_return_expr_v1(l, depth + 1) or tail_has_bare_return_expr_v1(r, depth + 1)
+        case ExprKind.Unary(_, operand) | ExprKind.Cast(operand, _) | ExprKind.Field(operand, _) | ExprKind.OptionalChain(operand, _) | ExprKind.ExistsCheck(operand) | ExprKind.ForceUnwrap(operand) | ExprKind.Await(operand) | ExprKind.Try(operand) | ExprKind.New(_, operand):
+            val op: Expr = operand
+            tail_has_bare_return_expr_v1(op, depth + 1)
+        case ExprKind.Call(callee, args):
+            val ce: Expr = callee
+            if tail_has_bare_return_expr_v1(ce, depth + 1):
+                return true
+            for raw_a in args:
+                val a: CallArg = raw_a
+                if tail_has_bare_return_expr_v1(a.value, depth + 1):
+                    return true
+            false
+        case ExprKind.MethodCall(recv, _, args):
+            val re: Expr = recv
+            if tail_has_bare_return_expr_v1(re, depth + 1):
+                return true
+            for raw_a in args:
+                val a: CallArg = raw_a
+                if tail_has_bare_return_expr_v1(a.value, depth + 1):
+                    return true
+            false
+        case ExprKind.ArrayLit(items) | ExprKind.TupleLit(items) | ExprKind.SetLit(items):
+            for raw_it in items:
+                val it: Expr = raw_it
+                if tail_has_bare_return_expr_v1(it, depth + 1):
+                    return true
+            false
+        case ExprKind.DictLit(entries):
+            for raw_entry in entries:
+                val entry: (Expr, Expr) = raw_entry
+                if tail_has_bare_return_expr_v1(entry.0, depth + 1) or tail_has_bare_return_expr_v1(entry.1, depth + 1):
+                    return true
+            false
+        case ExprKind.StructLit(_, fields):
+            for raw_field in fields:
+                val field: (text, Expr) = raw_field
+                if tail_has_bare_return_expr_v1(field.1, depth + 1):
+                    return true
+            false
+        case ExprKind.Range(start, end, _, step):
+            val start_opt: Expr? = start
+            if val s = start_opt:
+                if tail_has_bare_return_expr_v1(s, depth + 1):
+                    return true
+            val end_opt: Expr? = end
+            if val en = end_opt:
+                if tail_has_bare_return_expr_v1(en, depth + 1):
+                    return true
+            val step_opt: Expr? = step
+            if val st = step_opt:
+                if tail_has_bare_return_expr_v1(st, depth + 1):
+                    return true
+            false
+        case ExprKind.ListComprehension(expr, clauses):
+            val body_e: Expr = expr
+            if tail_has_bare_return_expr_v1(body_e, depth + 1):
+                return true
+            tail_has_bare_return_comp_clauses_v1(clauses, depth + 1)
+        case ExprKind.DictComprehension(key, val_e, clauses):
+            val k: Expr = key
+            val v: Expr = val_e
+            if tail_has_bare_return_expr_v1(k, depth + 1) or tail_has_bare_return_expr_v1(v, depth + 1):
+                return true
+            tail_has_bare_return_comp_clauses_v1(clauses, depth + 1)
+        case ExprKind.StringLit(_, parts):
+            val parts_opt: [Interpolation]? = parts
+            if val held = parts_opt:
+                for raw_part in held:
+                    val part: Interpolation = raw_part
+                    if tail_has_bare_return_expr_v1(part.expr, depth + 1):
+                        return true
+            false
+        case _: false
+
+fn tuple_name_is_locally_shadowed_v1(name: text, stmts: [Stmt], bound_before: i64, params: [Param]) -> bool:
+    if tail_stmts_bind_name_v1(stmts, bound_before, name):
+        return true
+    for raw_param in params:
+        val param: Param = raw_param
+        if param.name == name:
+            return true
+    false
+
+fn tail_stmts_bind_name_v1(stmts: [Stmt], end_index: i64, name: text) -> bool:
+    var si: i64 = 0
+    while si < end_index:
+        match stmts[si].kind:
+            case StmtKind.Val(bound_name, _, _):
+                if bound_name == name or bound_name.starts_with("("):
+                    return true
+            case StmtKind.Var(bound_name, _, _):
+                if bound_name == name or bound_name.starts_with("("):
+                    return true
+            case StmtKind.SharedVal(bound_name, _, _):
+                if bound_name == name:
+                    return true
+            case StmtKind.SharedVar(bound_name, _, _):
+                if bound_name == name:
+                    return true
+            case _: ()
+        si = si + 1
+    false
+
+fn tail_match_pattern_is_binding_free_v1(pat: Pattern) -> bool:
+    match pat.kind:
+        case PatternKind.Wildcard | PatternKind.Literal(_) | PatternKind.Range(_, _, _): true
+        case PatternKind.Enum(_, _, payload): payload.is_none()
+        case PatternKind.Or(subs):
+            for raw_sub in subs:
+                val sub: Pattern = raw_sub
+                if not tail_match_pattern_is_binding_free_v1(sub):
+                    return false
+            true
+        case _: false
+
+fn tail_hir_types_same_v1(a: HirType, b: HirType) -> bool:
+    match a.kind:
+        case HirTypeKind.Int(b1, s1):
+            match b.kind:
+                case HirTypeKind.Int(b2, s2): b1 == b2 and s1 == s2
+                case _: false
+        case HirTypeKind.Float(b1):
+            match b.kind:
+                case HirTypeKind.Float(b2): b1 == b2
+                case _: false
+        case HirTypeKind.Bool:
+            match b.kind:
+                case HirTypeKind.Bool: true
+                case _: false
+        case HirTypeKind.Str:
+            match b.kind:
+                case HirTypeKind.Str: true
+                case _: false
+        case HirTypeKind.Char:
+            match b.kind:
+                case HirTypeKind.Char: true
+                case _: false
+        case HirTypeKind.Named(sym1, args1):
+            match b.kind:
+                case HirTypeKind.Named(sym2, args2):
+                    sym1.id == sym2.id and args1.len() == 0 and args2.len() == 0
+                case _: false
+        case HirTypeKind.Tuple(es1):
+            match b.kind:
+                case HirTypeKind.Tuple(es2):
+                    if es1.len() != es2.len():
+                        return false
+                    var ti: i64 = 0
+                    while ti < es1.len():
+                        val e1: HirType = es1[ti]
+                        val e2: HirType = es2[ti]
+                        if not tail_hir_types_same_v1(e1, e2):
+                            return false
+                        ti = ti + 1
+                    true
+                case _: false
+        case HirTypeKind.Array(elem1, sz1):
+            match b.kind:
+                case HirTypeKind.Array(elem2, sz2):
+                    val s1_opt: i64? = sz1
+                    val s2_opt: i64? = sz2
+                    val same_sz = match s1_opt:
+                        case Some(v1):
+                            match s2_opt:
+                                case Some(v2): v1 == v2
+                                case None: false
+                        case None: s2_opt.is_none()
+                    if not same_sz:
+                        return false
+                    val e1: HirType = elem1
+                    val e2: HirType = elem2
+                    tail_hir_types_same_v1(e1, e2)
+                case _: false
+        case HirTypeKind.Slice(elem1):
+            match b.kind:
+                case HirTypeKind.Slice(elem2):
+                    val e1: HirType = elem1
+                    val e2: HirType = elem2
+                    tail_hir_types_same_v1(e1, e2)
+                case _: false
+        case _: false
+
+fn tail_tuple_block_stays_v1(stmts: [Stmt], depth: i64) -> bool:
+    if depth > 24:
+        return false
+    for raw_stmt in stmts:
+        val stmt: Stmt = raw_stmt
+        if not tail_tuple_stmt_stays_v1(stmt, depth):
+            return false
+    true
+
+fn tail_tuple_stmt_stays_v1(s: Stmt, depth: i64) -> bool:
+    if val expr = hir_ast_expr_statement_payload_v1(s.kind):
+        return tail_tuple_expr_stays_v1(expr, depth)
+    match s.kind:
+        case StmtKind.Val(_, _, init):
+            val init_expr: Expr = init
+            tail_tuple_expr_stays_v1(init_expr, depth)
+        case StmtKind.Var(_, _, init):
+            val init_opt: Expr? = init
+            if val init_e = init_opt:
+                return tail_tuple_expr_stays_v1(init_e, depth)
+            true
+        case StmtKind.Assign(target, _, value):
+            val target_expr: Expr = target
+            val value_expr: Expr = value
+            tail_tuple_expr_stays_v1(target_expr, depth) and tail_tuple_expr_stays_v1(value_expr, depth)
+        case StmtKind.For(_, iter, body):
+            val iter_expr: Expr = iter
+            val body_block: Block = body
+            tail_tuple_expr_stays_v1(iter_expr, depth) and tail_tuple_block_stays_v1(body_block.stmts, depth + 1)
+        case StmtKind.While(cond, body):
+            val cond_expr: Expr = cond
+            val body_block: Block = body
+            tail_tuple_expr_stays_v1(cond_expr, depth) and tail_tuple_block_stays_v1(body_block.stmts, depth + 1)
+        case _: false
+
+fn tail_tuple_exprs_stay_v1(items: [Expr], depth: i64) -> bool:
+    for raw_item in items:
+        val item: Expr = raw_item
+        if not tail_tuple_expr_stays_v1(item, depth):
+            return false
+    true
+
+fn tail_tuple_args_stay_v1(args: [CallArg], depth: i64) -> bool:
+    for raw_arg in args:
+        val arg: CallArg = raw_arg
+        if not tail_tuple_expr_stays_v1(arg.value, depth):
+            return false
+    true
+
+fn tail_tuple_expr_stays_v1(e: Expr, depth: i64) -> bool:
+    if depth > 24:
+        return false
+    match e.kind:
+        case ExprKind.IntLit(_): true
+        case ExprKind.FloatLit(_): true
+        case ExprKind.FloatLexeme(_): true
+        case ExprKind.BoolLit(_): true
+        case ExprKind.NilLit: true
+        case ExprKind.Ident(_): true
+        case ExprKind.StringLit(_, parts):
+            val parts_opt: [Interpolation]? = parts
+            if val held = parts_opt:
+                for raw_part in held:
+                    val part: Interpolation = raw_part
+                    if not tail_tuple_expr_stays_v1(part.expr, depth + 1):
+                        return false
+            true
+        case ExprKind.Binary(_, left, right):
+            val left_expr: Expr = left
+            val right_expr: Expr = right
+            tail_tuple_expr_stays_v1(left_expr, depth + 1) and tail_tuple_expr_stays_v1(right_expr, depth + 1)
+        case ExprKind.NullCoalesce(left, right):
+            val left_expr: Expr = left
+            val right_expr: Expr = right
+            tail_tuple_expr_stays_v1(left_expr, depth + 1) and tail_tuple_expr_stays_v1(right_expr, depth + 1)
+        case ExprKind.Unary(_, operand):
+            val operand_expr: Expr = operand
+            tail_tuple_expr_stays_v1(operand_expr, depth + 1)
+        case ExprKind.Cast(expr, _):
+            val cast_expr: Expr = expr
+            tail_tuple_expr_stays_v1(cast_expr, depth + 1)
+        case ExprKind.Field(base, _):
+            val base_expr: Expr = base
+            tail_tuple_expr_stays_v1(base_expr, depth + 1)
+        case ExprKind.Index(base, index):
+            val base_expr: Expr = base
+            val index_expr: Expr = index
+            tail_tuple_expr_stays_v1(base_expr, depth + 1) and tail_tuple_expr_stays_v1(index_expr, depth + 1)
+        case ExprKind.TupleLit(elements): tail_tuple_exprs_stay_v1(elements, depth + 1)
+        case ExprKind.ArrayLit(elements): tail_tuple_exprs_stay_v1(elements, depth + 1)
+        case ExprKind.Call(callee, args):
+            val callee_expr: Expr = callee
+            tail_tuple_expr_stays_v1(callee_expr, depth + 1) and tail_tuple_args_stay_v1(args, depth + 1)
+        case ExprKind.MethodCall(receiver, _, args):
+            val receiver_expr: Expr = receiver
+            tail_tuple_expr_stays_v1(receiver_expr, depth + 1) and tail_tuple_args_stay_v1(args, depth + 1)
+        # Every written `if` is an IfChain; an If comes from a desugared match or `?`.
+        case ExprKind.IfChain(arms, else_):
+            for raw_arm in arms:
+                val arm: IfArm = raw_arm
+                val then_block: Block = arm.then_
+                if not tail_tuple_expr_stays_v1(arm.cond, depth + 1) or not tail_tuple_block_stays_v1(then_block.stmts, depth + 1):
+                    return false
+            val else_opt: Block? = else_
+            if val else_b = else_opt:
+                return tail_tuple_block_stays_v1(else_b.stmts, depth + 1)
+            true
         case _: false

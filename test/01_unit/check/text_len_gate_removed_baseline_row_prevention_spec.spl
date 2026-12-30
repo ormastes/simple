@@ -1,0 +1,71 @@
+"""Prevention contract for text_len_gate_misses_removed_row_of_untouched_file_2026-12-25.
+
+Verifies:
+1. `check-text-len-unit-mix.shs --selftest` passes including its removed-baseline-row fixtures.
+2. Removing a `text_len_unit_mix_baseline.txt` row without touching its `.spl` file FAILS `--changed`.
+3. Removing a stale baseline row whose untouched `.spl` file is already clean PASSES `--changed`.
+"""
+
+use std.spec.*
+use std.io_runtime.{process_run_timeout}
+
+describe "text-len gate removed baseline row prevention":
+    it "passes check-text-len-unit-mix.shs --selftest with removed-baseline-row fixtures":
+        val cmd = r"""
+set -eu
+gate="$PWD/scripts/check/check-text-len-unit-mix.shs"
+tdir=$(mktemp -d)
+trap 'rm -rf "$tdir"' EXIT
+printf 'fn ok(s: text) -> i64:\n    s.byte_len()\n' > "$tdir/ok.spl"
+: > "$tdir/b1"
+: > "$tdir/b2"
+TEXT_LEN_BASELINE="$tdir/b1" TEXT_LEN_MIX_BASELINE="$tdir/b2" sh "$gate" --selftest "$tdir"
+"""
+        val (stdout, stderr, code) = process_run_timeout("sh", ["-c", cmd], 30000)
+        val combined = stdout + "\n" + stderr
+        expect(code).to_equal(0)
+        expect(combined).to_contain("removed-baseline-row fixtures OK")
+        expect(combined).to_contain("PASS")
+
+    it "fails --changed when a unit-mix baseline row is removed without touching its .spl file":
+        val cmd = r"""
+set -eu
+gate="$PWD/scripts/check/check-text-len-unit-mix.shs"
+tdir=$(mktemp -d)
+trap 'rm -rf "$tdir"' EXIT
+mkdir -p "$tdir/src/lib" "$tdir/scripts/check"
+printf 'fn mixed(s: text) -> text:\n    var i = 0\n    while i < s.byte_len():\n        if s[i:i + 1] == " ": return s[0:i]\n        i = i + 1\n    s\n' > "$tdir/src/lib/mix.spl"
+: > "$tdir/scripts/check/text_len_bounded_byte_scan_baseline.txt"
+printf 'src/lib/mix.spl s\n' > "$tdir/scripts/check/text_len_unit_mix_baseline.txt"
+(cd "$tdir" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm base)
+: > "$tdir/scripts/check/text_len_unit_mix_baseline.txt"
+(cd "$tdir" && git add -A && git -c user.name=t -c user.email=t@t commit -qm drop-mix)
+cd "$tdir"
+sh "$gate" --changed HEAD~1..HEAD
+"""
+        val (stdout, stderr, code) = process_run_timeout("sh", ["-c", cmd], 30000)
+        val combined = stdout + "\n" + stderr
+        expect(code).to_equal(1)
+        expect(combined).to_contain("src/lib/mix.spl s (NEW")
+        expect(combined).to_contain("FAIL")
+
+    it "passes --changed when a stale baseline row is removed for an already-clean untouched .spl file":
+        val cmd = r"""
+set -eu
+gate="$PWD/scripts/check/check-text-len-unit-mix.shs"
+tdir=$(mktemp -d)
+trap 'rm -rf "$tdir"' EXIT
+mkdir -p "$tdir/src/lib" "$tdir/scripts/check"
+printf 'fn clean(s: text) -> i64:\n    s.byte_len()\n' > "$tdir/src/lib/clean.spl"
+printf 'src/lib/clean.spl old_fn s\n' > "$tdir/scripts/check/text_len_bounded_byte_scan_baseline.txt"
+: > "$tdir/scripts/check/text_len_unit_mix_baseline.txt"
+(cd "$tdir" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm base)
+: > "$tdir/scripts/check/text_len_bounded_byte_scan_baseline.txt"
+(cd "$tdir" && git add -A && git -c user.name=t -c user.email=t@t commit -qm drop-stale)
+cd "$tdir"
+sh "$gate" --changed HEAD~1..HEAD
+"""
+        val (stdout, stderr, code) = process_run_timeout("sh", ["-c", cmd], 30000)
+        val combined = stdout + "\n" + stderr
+        expect(code).to_equal(0)
+        expect(combined).to_contain("PASS")

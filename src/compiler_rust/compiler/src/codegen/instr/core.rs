@@ -179,13 +179,39 @@ fn ensure_i64_vreg<M: Module>(
     ensure_i64_typed(builder, val, signed)
 }
 
+/// Convert an integer Cranelift value to a floating-point value (`F32` or `F64`),
+/// widening narrow integers with the right extension (`sextend` for signed,
+/// `uextend` for unsigned or unknown) and emitting `fcvt_from_uint` when the
+/// operand is statically unsigned (`Some(false)`), else `fcvt_from_sint`.
+pub(crate) fn int_to_float(
+    builder: &mut FunctionBuilder,
+    val: cranelift_codegen::ir::Value,
+    target_float: cranelift_codegen::ir::Type,
+    signed: Option<bool>,
+) -> cranelift_codegen::ir::Value {
+    let wide = ensure_i64_typed(builder, val, signed);
+    if signed == Some(false) {
+        builder.ins().fcvt_from_uint(target_float, wide)
+    } else {
+        builder.ins().fcvt_from_sint(target_float, wide)
+    }
+}
+
 /// Coerce both operands to matching types for binary operations.
-/// If either is float, convert the other to float too.
-/// If both are int, ensure both are i64.
+/// If either is float, convert the other to float too (honoring unsigned
+/// integers via `fcvt_from_uint` and narrow signed integers via `sextend`).
+/// When `widen_f32_for_int` is true (comparisons `==`, `!=`, `<`, `<=`, `>`,
+/// `>=`), an `f32` paired with an integer is widened to `f64` (exact for every
+/// `f32`) and the integer converts to `f64` rather than narrowing the integer
+/// to 24-bit `f32` precision, matching the interpreter's `numeric_float_equality`
+/// and ordering rules. If both are int, ensure both are i64.
 fn coerce_binop_operands(
     builder: &mut FunctionBuilder,
     lhs: cranelift_codegen::ir::Value,
     rhs: cranelift_codegen::ir::Value,
+    lhs_signed: Option<bool>,
+    rhs_signed: Option<bool>,
+    widen_f32_for_int: bool,
 ) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, bool) {
     let lhs_type = builder.func.dfg.value_type(lhs);
     let rhs_type = builder.func.dfg.value_type(rhs);
@@ -204,20 +230,42 @@ fn coerce_binop_operands(
         (l, r, true)
     } else if lhs_is_float && !rhs_is_float {
         // lhs float, rhs int - convert rhs to float
-        let target_float = if lhs_type == types::F32 { types::F32 } else { types::F64 };
-        let rhs_i64 = ensure_i64(builder, rhs);
-        let rhs_f = builder.ins().fcvt_from_sint(target_float, rhs_i64);
-        (lhs, rhs_f, true)
+        if lhs_type == types::F32 && widen_f32_for_int {
+            let lhs_f64 = builder.ins().fpromote(types::F64, lhs);
+            let rhs_f64 = int_to_float(builder, rhs, types::F64, rhs_signed);
+            (lhs_f64, rhs_f64, true)
+        } else {
+            let target_float = if lhs_type == types::F32 { types::F32 } else { types::F64 };
+            let rhs_f = int_to_float(builder, rhs, target_float, rhs_signed);
+            (lhs, rhs_f, true)
+        }
     } else if !lhs_is_float && rhs_is_float {
         // lhs int, rhs float - convert lhs to float
-        let target_float = if rhs_type == types::F32 { types::F32 } else { types::F64 };
-        let lhs_i64 = ensure_i64(builder, lhs);
-        let lhs_f = builder.ins().fcvt_from_sint(target_float, lhs_i64);
-        (lhs_f, rhs, true)
+        if rhs_type == types::F32 && widen_f32_for_int {
+            let lhs_f64 = int_to_float(builder, lhs, types::F64, lhs_signed);
+            let rhs_f64 = builder.ins().fpromote(types::F64, rhs);
+            (lhs_f64, rhs_f64, true)
+        } else {
+            let target_float = if rhs_type == types::F32 { types::F32 } else { types::F64 };
+            let lhs_f = int_to_float(builder, lhs, target_float, lhs_signed);
+            (lhs_f, rhs, true)
+        }
     } else {
         // Both int - ensure both are i64
         (ensure_i64(builder, lhs), ensure_i64(builder, rhs), false)
     }
+}
+
+/// Division and remainder use unsigned `udiv`/`urem` only when at least one
+/// operand is `u64` (does not fit in `i64`) or both operands are statically
+/// unsigned (`u8`/`u16`/`u32` pairs). Every narrow unsigned value (`u8`,
+/// `u16`, `u32`) fits in `i64`, so beside any signed operand it widens by
+/// value and divides signed in 64 bits.
+/// Bug: doc/08_tracking/bug/seed_narrow_unsigned_beside_i64_divides_unsigned_2026-12-26.md
+pub(crate) fn div_mod_is_unsigned(lhs_ty: Option<TypeId>, rhs_ty: Option<TypeId>) -> bool {
+    let is_u64 = |ty: Option<TypeId>| ty == Some(TypeId::U64);
+    let is_unsigned = |ty: Option<TypeId>| matches!(ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64));
+    is_u64(lhs_ty) || is_u64(rhs_ty) || (is_unsigned(lhs_ty) && is_unsigned(rhs_ty))
 }
 
 /// `+ - *` whose static result type is u8/u16/u32 wraps modulo 2^width at the
@@ -267,6 +315,86 @@ pub(crate) fn wrap_narrow_unsigned_arith<M: Module>(
     }
 }
 
+/// The vregs of `func` that hold an integer literal: the dest of a `ConstInt`
+/// or a `Copy` of one (an inlined `-> u64` body returns its literal through a
+/// copy). A vreg with any other definition is left out. Keyed on MIR, not on
+/// Cranelift `iconst`, because a local read in the same block hands back its
+/// defining value. `Neg` is not followed: `-1` is a signed value, and an
+/// inlined `a: i64` parameter bound to it must take the mixed-sign path.
+pub(crate) fn literal_int_vregs(func: &crate::mir::MirFunction) -> std::collections::HashSet<VReg> {
+    use crate::mir::MirInst;
+    let mut literal = std::collections::HashSet::new();
+    let mut other = std::collections::HashSet::new();
+    let mut copies: Vec<(VReg, VReg)> = Vec::new();
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            match inst {
+                MirInst::ConstInt { dest, .. } => {
+                    literal.insert(*dest);
+                }
+                MirInst::Copy { dest, src } => copies.push((*dest, *src)),
+                _ => other.extend(inst.defs()),
+            }
+        }
+    }
+    // A vreg with any non-literal definition is out before copies spread.
+    literal.retain(|v| !other.contains(v));
+    // A copy can come before the definition it reads in block order.
+    loop {
+        let before = literal.len();
+        for (dest, src) in &copies {
+            if literal.contains(src) {
+                literal.insert(*dest);
+            }
+        }
+        if literal.len() == before {
+            break;
+        }
+    }
+    for (dest, src) in &copies {
+        if !literal.contains(src) {
+            other.insert(*dest);
+        }
+    }
+    literal.retain(|v| !other.contains(v));
+    literal
+}
+
+/// `==` / `!=` of a non-literal signed integer and an unsigned one compare by
+/// value: a negative signed side equals no unsigned value, even when the bit
+/// patterns match (`-1 == 18446744073709551615u64` is false).
+/// Bug: doc/08_tracking/bug/selfhosted_u64_divide_and_order_signed_2026-12-23.md
+fn compile_mixed_sign_equality<M: Module>(
+    ctx: &InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    is_eq: bool,
+    pre_lhs: cranelift_codegen::ir::Value,
+    pre_rhs: cranelift_codegen::ir::Value,
+    left_vreg: VReg,
+    right_vreg: VReg,
+) -> Option<cranelift_codegen::ir::Value> {
+    let lhs_signed = vreg_is_signed(ctx, left_vreg);
+    let rhs_signed = vreg_is_signed(ctx, right_vreg);
+    let signed_lhs = lhs_signed == Some(true) && rhs_signed == Some(false) && !ctx.literal_vregs.contains(&left_vreg);
+    let signed_rhs = lhs_signed == Some(false) && rhs_signed == Some(true) && !ctx.literal_vregs.contains(&right_vreg);
+    if !(signed_lhs || signed_rhs) {
+        return None;
+    }
+    let lhs = ensure_i64_typed(builder, pre_lhs, Some(signed_lhs));
+    let rhs = ensure_i64_typed(builder, pre_rhs, Some(signed_rhs));
+    let signed_side = if signed_lhs { lhs } else { rhs };
+    let cmp_i8 = if is_eq {
+        let same = builder.ins().icmp(IntCC::Equal, lhs, rhs);
+        let non_neg = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, signed_side, 0);
+        builder.ins().band(non_neg, same)
+    } else {
+        let differ = builder.ins().icmp(IntCC::NotEqual, lhs, rhs);
+        let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, signed_side, 0);
+        builder.ins().bor(neg, differ)
+    };
+    Some(ensure_i64(builder, cmp_i8))
+}
+
 pub(crate) fn compile_binop<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
@@ -281,10 +409,11 @@ pub(crate) fn compile_binop<M: Module>(
     // sshr vs ushr and sextend vs uextend on shift operations — the RHS is a
     // non-negative shift count and always widens uextend.
     let lhs_signed = vreg_is_signed(ctx, left_vreg);
-    // Division and remainder are unsigned when EITHER operand is statically
-    // unsigned, the same rule the ordering comparisons below use: in
-    // `100 / x_u64` the literal is typed i64 but the quotient is a u64.
-    let unsigned_divide = lhs_signed == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
+    let rhs_signed = vreg_is_signed(ctx, right_vreg);
+    let unsigned_divide = div_mod_is_unsigned(
+        ctx.vreg_types.get(&left_vreg).copied(),
+        ctx.vreg_types.get(&right_vreg).copied(),
+    );
 
     // A cross-block f64 operand is carried through an i64-typed Cranelift
     // Variable (cross-block VRegs are declared i64; `def_var` bitcasts f64->i64
@@ -325,14 +454,29 @@ pub(crate) fn compile_binop<M: Module>(
     let pre_rhs_is_int = !matches!(builder.func.dfg.value_type(pre_rhs), types::F32 | types::F64);
 
     // Coerce operands to matching types (handles mixed int/float)
-    let (lhs, rhs, is_float) = coerce_binop_operands(builder, lhs, rhs);
+    let is_comparison = matches!(
+        op,
+        BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
+    );
+    let (lhs, rhs, is_float) = coerce_binop_operands(builder, lhs, rhs, lhs_signed, rhs_signed, is_comparison);
     // Sandboxed module: a zero integer divisor leaves the sandbox with a trap
     // code instead of raising #DE (SIGFPE/SIGILL) in the host process.
     if !is_float
         && matches!(op, BinOp::Div | BinOp::Mod)
         && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_some()
     {
-        crate::codegen::jit_sandbox::emit_div_zero_guard(builder, ctx.module.isa().default_call_conv(), rhs);
+        let flush_fuel = (!ctx.sandbox_regfuel_body)
+            .then(|| {
+                ctx.sandbox_fuel_var
+                    .and_then(|fv| crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).map(|sa| (sa, fv)))
+            })
+            .flatten();
+        crate::codegen::jit_sandbox::emit_div_zero_guard_with_fuel(
+            builder,
+            ctx.module.isa().default_call_conv(),
+            rhs,
+            flush_fuel,
+        );
     } else if !is_float
         && matches!(op, BinOp::Div | BinOp::Mod)
         && (jit_reports_runtime_errors(ctx)
@@ -385,24 +529,36 @@ pub(crate) fn compile_binop<M: Module>(
         BinOp::Div => {
             if is_float {
                 builder.ins().fdiv(lhs, rhs)
-            } else if unsigned_divide {
-                builder.ins().udiv(lhs, rhs)
             } else {
-                // INT64_MIN / -1 overflows the signed quotient. x86 `idiv`
-                // raises #DE for it, so a bare `sdiv` here killed the process
-                // with SIGFPE (rc 136) while the interpreter wrapped to
-                // INT64_MIN. Wrapping is this language's documented integer
-                // rule -- `0 - INT64_MIN` and `INT64_MIN.abs()` already wrap on
-                // BOTH engines -- so the JIT was the wrong one. Divide by 1
-                // instead and negate, which wraps identically. Division by ZERO
-                // is deliberately left alone: it still traps, as before.
-                let ty = builder.func.dfg.value_type(lhs);
-                let is_neg_one = builder.ins().icmp_imm(IntCC::Equal, rhs, -1);
-                let one = builder.ins().iconst(ty, 1);
-                let safe_rhs = builder.ins().select(is_neg_one, one, rhs);
-                let quotient = builder.ins().sdiv(lhs, safe_rhs);
-                let negated = builder.ins().ineg(lhs);
-                builder.ins().select(is_neg_one, negated, quotient)
+                let li = if pre_lhs_is_int {
+                    ensure_i64_typed(builder, pre_lhs, lhs_signed)
+                } else {
+                    lhs
+                };
+                let ri = if pre_rhs_is_int {
+                    ensure_i64_typed(builder, pre_rhs, rhs_signed)
+                } else {
+                    rhs
+                };
+                if unsigned_divide {
+                    builder.ins().udiv(li, ri)
+                } else {
+                    // INT64_MIN / -1 overflows the signed quotient. x86 `idiv`
+                    // raises #DE for it, so a bare `sdiv` here killed the process
+                    // with SIGFPE (rc 136) while the interpreter wrapped to
+                    // INT64_MIN. Wrapping is this language's documented integer
+                    // rule -- `0 - INT64_MIN` and `INT64_MIN.abs()` already wrap on
+                    // BOTH engines -- so the JIT was the wrong one. Divide by 1
+                    // instead and negate, which wraps identically. Division by ZERO
+                    // is deliberately left alone: it still traps, as before.
+                    let ty = builder.func.dfg.value_type(li);
+                    let is_neg_one = builder.ins().icmp_imm(IntCC::Equal, ri, -1);
+                    let one = builder.ins().iconst(ty, 1);
+                    let safe_rhs = builder.ins().select(is_neg_one, one, ri);
+                    let quotient = builder.ins().sdiv(li, safe_rhs);
+                    let negated = builder.ins().ineg(li);
+                    builder.ins().select(is_neg_one, negated, quotient)
+                }
             }
         }
         BinOp::Mod => {
@@ -413,17 +569,27 @@ pub(crate) fn compile_binop<M: Module>(
                 let prod = builder.ins().fmul(truncated, rhs);
                 builder.ins().fsub(lhs, prod)
             } else {
+                let li = if pre_lhs_is_int {
+                    ensure_i64_typed(builder, pre_lhs, lhs_signed)
+                } else {
+                    lhs
+                };
+                let ri = if pre_rhs_is_int {
+                    ensure_i64_typed(builder, pre_rhs, rhs_signed)
+                } else {
+                    rhs
+                };
                 if unsigned_divide {
-                    builder.ins().urem(lhs, rhs)
+                    builder.ins().urem(li, ri)
                 } else {
                     // Same #DE as Div above: `INT64_MIN % -1` faults on x86
                     // even though its mathematical answer, 0, is representable.
                     // `x % -1 == 0` for every x, so select it directly.
-                    let ty = builder.func.dfg.value_type(lhs);
-                    let is_neg_one = builder.ins().icmp_imm(IntCC::Equal, rhs, -1);
+                    let ty = builder.func.dfg.value_type(li);
+                    let is_neg_one = builder.ins().icmp_imm(IntCC::Equal, ri, -1);
                     let one = builder.ins().iconst(ty, 1);
-                    let safe_rhs = builder.ins().select(is_neg_one, one, rhs);
-                    let remainder = builder.ins().srem(lhs, safe_rhs);
+                    let safe_rhs = builder.ins().select(is_neg_one, one, ri);
+                    let remainder = builder.ins().srem(li, safe_rhs);
                     let zero = builder.ins().iconst(ty, 0);
                     builder.ins().select(is_neg_one, zero, remainder)
                 }
@@ -566,7 +732,49 @@ pub(crate) fn compile_binop<M: Module>(
                 // Native integer comparison. Works correctly for raw untagged
                 // integers (which is what native codegen uses). String ordering
                 // via < > operators is handled by the vreg_is_text arm above.
-                let use_unsigned = lhs_signed == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
+                let rhs_signed = vreg_is_signed(ctx, right_vreg);
+                let use_unsigned = lhs_signed == Some(false) || rhs_signed == Some(false);
+                // selfhosted_u64_divide_and_order_signed_2026-12-23: a signed
+                // value against an unsigned one (`a: i64 < b: u64`) must order
+                // by value, not by bit pattern: a negative signed side is below
+                // every unsigned value. An integer literal is typed i64 but
+                // stands for a u64 beside one (`x < 18446744073709551615`), so
+                // only a non-literal signed operand (literal_int_vregs) takes
+                // this path.
+                let mixed_signed_lhs =
+                    lhs_signed == Some(true) && rhs_signed == Some(false) && !ctx.literal_vregs.contains(&left_vreg);
+                let mixed_signed_rhs =
+                    lhs_signed == Some(false) && rhs_signed == Some(true) && !ctx.literal_vregs.contains(&right_vreg);
+                if mixed_signed_lhs || mixed_signed_rhs {
+                    let lhs = ensure_i64_typed(builder, pre_lhs, Some(mixed_signed_lhs));
+                    let rhs = ensure_i64_typed(builder, pre_rhs, Some(mixed_signed_rhs));
+                    let ucc = match op {
+                        BinOp::Lt => IntCC::UnsignedLessThan,
+                        BinOp::Gt => IntCC::UnsignedGreaterThan,
+                        BinOp::LtEq => IntCC::UnsignedLessThanOrEqual,
+                        BinOp::GtEq => IntCC::UnsignedGreaterThanOrEqual,
+                        _ => unreachable!(),
+                    };
+                    let ucmp = builder.ins().icmp(ucc, lhs, rhs);
+                    let signed_side = if mixed_signed_lhs { lhs } else { rhs };
+                    // A negative signed operand is below every unsigned value:
+                    // true when that makes the comparison hold (`s < u`,
+                    // `s <= u`, `u > s`, `u >= s`), false when it makes it fail.
+                    let holds_if_signed_negative = matches!(
+                        (op, mixed_signed_lhs),
+                        (BinOp::Lt | BinOp::LtEq, true) | (BinOp::Gt | BinOp::GtEq, false)
+                    );
+                    let cmp_i8 = if holds_if_signed_negative {
+                        // negative signed side => comparison holds
+                        let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, signed_side, 0);
+                        builder.ins().bor(neg, ucmp)
+                    } else {
+                        // negative signed side => comparison fails
+                        let non_neg = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, signed_side, 0);
+                        builder.ins().band(non_neg, ucmp)
+                    };
+                    return Ok(ensure_i64(builder, cmp_i8));
+                }
                 let lhs = ensure_i64_typed(builder, pre_lhs, Some(!use_unsigned));
                 let rhs = ensure_i64_typed(builder, pre_rhs, Some(!use_unsigned));
                 let cc = match (op, use_unsigned) {
@@ -593,12 +801,18 @@ pub(crate) fn compile_binop<M: Module>(
                 compile_text_eq_with_identity_fast_path(ctx, builder, lhs, rhs)
             } else if vreg_is_native_equality_scalar(ctx, left_vreg) && vreg_is_native_equality_scalar(ctx, right_vreg)
             {
-                let use_unsigned =
-                    vreg_is_signed(ctx, left_vreg) == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
-                let lhs = ensure_i64_typed(builder, lhs, Some(!use_unsigned));
-                let rhs = ensure_i64_typed(builder, rhs, Some(!use_unsigned));
-                let cmp_i8 = builder.ins().icmp(IntCC::Equal, lhs, rhs);
-                ensure_i64(builder, cmp_i8)
+                if let Some(cmp) =
+                    compile_mixed_sign_equality(ctx, builder, true, pre_lhs, pre_rhs, left_vreg, right_vreg)
+                {
+                    cmp
+                } else {
+                    let use_unsigned =
+                        vreg_is_signed(ctx, left_vreg) == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
+                    let lhs = ensure_i64_typed(builder, lhs, Some(!use_unsigned));
+                    let rhs = ensure_i64_typed(builder, rhs, Some(!use_unsigned));
+                    let cmp_i8 = builder.ins().icmp(IntCC::Equal, lhs, rhs);
+                    ensure_i64(builder, cmp_i8)
+                }
             } else {
                 // Use rt_native_eq for safe equality of native codegen values.
                 // Handles both raw untagged integers (icmp fast path) and
@@ -618,12 +832,18 @@ pub(crate) fn compile_binop<M: Module>(
                 ensure_i64(builder, neq)
             } else if vreg_is_native_equality_scalar(ctx, left_vreg) && vreg_is_native_equality_scalar(ctx, right_vreg)
             {
-                let use_unsigned =
-                    vreg_is_signed(ctx, left_vreg) == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
-                let lhs = ensure_i64_typed(builder, lhs, Some(!use_unsigned));
-                let rhs = ensure_i64_typed(builder, rhs, Some(!use_unsigned));
-                let cmp_i8 = builder.ins().icmp(IntCC::NotEqual, lhs, rhs);
-                ensure_i64(builder, cmp_i8)
+                if let Some(cmp) =
+                    compile_mixed_sign_equality(ctx, builder, false, pre_lhs, pre_rhs, left_vreg, right_vreg)
+                {
+                    cmp
+                } else {
+                    let use_unsigned =
+                        vreg_is_signed(ctx, left_vreg) == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
+                    let lhs = ensure_i64_typed(builder, lhs, Some(!use_unsigned));
+                    let rhs = ensure_i64_typed(builder, rhs, Some(!use_unsigned));
+                    let cmp_i8 = builder.ins().icmp(IntCC::NotEqual, lhs, rhs);
+                    ensure_i64(builder, cmp_i8)
+                }
             } else {
                 // Use rt_native_neq for safe inequality of native codegen values.
                 call_runtime_2(ctx, builder, "rt_native_neq", lhs, rhs)
@@ -737,7 +957,7 @@ pub(crate) fn compile_binop<M: Module>(
                 } else if rhs_type.is_float() {
                     rhs
                 } else {
-                    builder.ins().fcvt_from_sint(types::F64, rhs)
+                    int_to_float(builder, rhs, types::F64, rhs_signed)
                 };
                 let res = call_runtime_2(ctx, builder, "rt_math_pow", lhs_f64, rhs_f64);
                 if lhs_type == types::F32 {
@@ -746,7 +966,8 @@ pub(crate) fn compile_binop<M: Module>(
                     res
                 }
             } else {
-                if !ctx.fam_arrays {
+                let unsigned_exp = vreg_is_signed(ctx, right_vreg) == Some(false);
+                if !ctx.fam_arrays && !unsigned_exp {
                     // A negative integer exponent is a runtime error, as on the
                     // interpreter; the loop below used to run zero times and
                     // answer 1. Sandboxed modules leave through `before_fatal`.
@@ -763,30 +984,40 @@ pub(crate) fn compile_binop<M: Module>(
                     builder.switch_to_block(pow_entry);
                     builder.seal_block(pow_entry);
                 }
+                // By squaring: at most 64 rounds, wrapping like the interpreter.
                 let loop_header = builder.create_block();
                 let loop_body = builder.create_block();
                 let loop_exit = builder.create_block();
 
                 builder.append_block_param(loop_header, types::I64);
                 builder.append_block_param(loop_header, types::I64);
+                builder.append_block_param(loop_header, types::I64);
                 builder.append_block_param(loop_exit, types::I64);
 
                 let one = builder.ins().iconst(types::I64, 1);
-                builder.ins().jump(loop_header, &[one, rhs]);
+                builder.ins().jump(loop_header, &[one, lhs, rhs]);
 
                 builder.switch_to_block(loop_header);
                 let result_param = builder.block_params(loop_header)[0];
-                let exp_param = builder.block_params(loop_header)[1];
-                let zero = builder.ins().iconst(types::I64, 0);
-                let cond = builder.ins().icmp(IntCC::SignedGreaterThan, exp_param, zero);
+                let square_param = builder.block_params(loop_header)[1];
+                let exp_param = builder.block_params(loop_header)[2];
+                let more = if unsigned_exp {
+                    IntCC::NotEqual
+                } else {
+                    IntCC::SignedGreaterThan
+                };
+                let cond = builder.ins().icmp_imm(more, exp_param, 0);
                 builder.ins().brif(cond, loop_body, &[], loop_exit, &[result_param]);
                 builder.seal_block(loop_body);
                 builder.seal_block(loop_exit);
 
                 builder.switch_to_block(loop_body);
-                let new_result = builder.ins().imul(result_param, lhs);
-                let new_exp = builder.ins().isub(exp_param, one);
-                builder.ins().jump(loop_header, &[new_result, new_exp]);
+                let odd = builder.ins().band_imm(exp_param, 1);
+                let product = builder.ins().imul(result_param, square_param);
+                let new_result = builder.ins().select(odd, product, result_param);
+                let new_square = builder.ins().imul(square_param, square_param);
+                let new_exp = builder.ins().ushr_imm(exp_param, 1);
+                builder.ins().jump(loop_header, &[new_result, new_square, new_exp]);
                 builder.seal_block(loop_header);
 
                 builder.switch_to_block(loop_exit);
@@ -886,7 +1117,13 @@ fn narrow_arith_width<M: Module>(
             (None, None) => return None,
         },
         // A shift has the type of its left operand; the count is any int.
-        BinOp::ShiftLeft => return width_of(left_vreg).map(|(ty, signed, _)| (ty, signed)),
+        // HIR types `u8 << n` and `u16 << n` as i64 (`b0 << 8 | b1`), so those
+        // keep the i64 result.
+        BinOp::ShiftLeft => {
+            return width_of(left_vreg)
+                .filter(|&(_, signed, bits)| signed || bits == 32)
+                .map(|(ty, signed, _)| (ty, signed))
+        }
         _ => return None,
     };
     let (ty, signed, bits) = narrow;
@@ -1121,7 +1358,10 @@ pub(crate) fn compile_interp_call<M: Module>(
             Some(TypeId::I64 | TypeId::U64) => {
                 arg_val = call_runtime_1(ctx, builder, "rt_value_int", arg_val);
             }
-            Some(TypeId::F64) => {
+            Some(TypeId::F32 | TypeId::F64) => {
+                if builder.func.dfg.value_type(arg_val) == types::F32 {
+                    arg_val = builder.ins().fpromote(types::F64, arg_val);
+                }
                 arg_val = call_runtime_1(ctx, builder, "rt_value_float", arg_val);
             }
             _ => {}
@@ -1166,6 +1406,9 @@ pub(crate) fn compile_interp_call<M: Module>(
             && (ctx.vreg_types.get(d).copied() == Some(TypeId::F64) || interp_call_returns_f64(func_name))
         {
             call_runtime_1(ctx, builder, "rt_value_as_float", result)
+        } else if !keep_boxed_result && ctx.vreg_types.get(d).copied() == Some(TypeId::F32) {
+            let wide = call_runtime_1(ctx, builder, "rt_value_as_float", result);
+            builder.ins().fdemote(types::F32, wide)
         } else if !keep_boxed_result && (is_extern_bridge || vreg_is_native_equality_scalar(ctx, *d)) {
             call_runtime_1(ctx, builder, "rt_value_raw_i64", result)
         } else {
@@ -1178,8 +1421,11 @@ pub(crate) fn compile_interp_call<M: Module>(
 
 #[cfg(test)]
 mod ordering_dispatch_tests {
-    use super::ordering_needs_dynamic_cmp;
+    use super::{coerce_binop_operands, div_mod_is_unsigned, int_to_float, ordering_needs_dynamic_cmp};
     use crate::hir::TypeId;
+    use cranelift_codegen::ir::{types, AbiParam, Function, InstBuilder, Signature};
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
     #[test]
     fn only_explicit_any_selects_tag_aware_ordering_for_untyped_values() {
@@ -1189,5 +1435,135 @@ mod ordering_dispatch_tests {
         assert!(!ordering_needs_dynamic_cmp(Some(TypeId::I64), None));
         assert!(!ordering_needs_dynamic_cmp(None, None));
         assert!(!ordering_needs_dynamic_cmp(Some(TypeId::ANY), Some(TypeId::I64)));
+    }
+
+    #[test]
+    fn div_mod_narrow_unsigned_beside_signed_uses_signed_64bit() {
+        // Narrow unsigned beside signed widens by value and divides signed.
+        assert!(!div_mod_is_unsigned(Some(TypeId::I64), Some(TypeId::U32)));
+        assert!(!div_mod_is_unsigned(Some(TypeId::U32), Some(TypeId::I64)));
+        assert!(!div_mod_is_unsigned(Some(TypeId::I64), Some(TypeId::U16)));
+        assert!(!div_mod_is_unsigned(Some(TypeId::U16), Some(TypeId::I64)));
+        assert!(!div_mod_is_unsigned(Some(TypeId::I64), Some(TypeId::U8)));
+        assert!(!div_mod_is_unsigned(Some(TypeId::U8), Some(TypeId::I64)));
+        assert!(!div_mod_is_unsigned(Some(TypeId::I32), Some(TypeId::U32)));
+        assert!(!div_mod_is_unsigned(Some(TypeId::U32), Some(TypeId::I32)));
+        assert!(!div_mod_is_unsigned(Some(TypeId::I64), Some(TypeId::I64)));
+        assert!(!div_mod_is_unsigned(None, Some(TypeId::U32)));
+
+        // Both unsigned or either side u64 stays unsigned.
+        assert!(div_mod_is_unsigned(Some(TypeId::U32), Some(TypeId::U32)));
+        assert!(div_mod_is_unsigned(Some(TypeId::U8), Some(TypeId::U16)));
+        assert!(div_mod_is_unsigned(Some(TypeId::U64), Some(TypeId::U64)));
+        assert!(div_mod_is_unsigned(Some(TypeId::U64), Some(TypeId::I64)));
+        assert!(div_mod_is_unsigned(Some(TypeId::I64), Some(TypeId::U64)));
+        assert!(div_mod_is_unsigned(Some(TypeId::U64), Some(TypeId::U8)));
+        assert!(div_mod_is_unsigned(Some(TypeId::U8), Some(TypeId::U64)));
+    }
+
+    fn build_coerce_clif(
+        lhs_ty: types::Type,
+        rhs_ty: types::Type,
+        lhs_signed: Option<bool>,
+        rhs_signed: Option<bool>,
+        widen_f32_for_int: bool,
+    ) -> String {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(lhs_ty));
+        sig.params.push(AbiParam::new(rhs_ty));
+        sig.returns.push(AbiParam::new(types::F64));
+        let mut func = Function::with_name_signature(cranelift_codegen::ir::UserFuncName::user(0, 0), sig);
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let lhs = builder.block_params(entry)[0];
+        let rhs = builder.block_params(entry)[1];
+        let (l, r, is_float) = coerce_binop_operands(&mut builder, lhs, rhs, lhs_signed, rhs_signed, widen_f32_for_int);
+        assert!(is_float);
+        let sum = builder.ins().fadd(l, r);
+        let ret = if builder.func.dfg.value_type(sum) == types::F32 {
+            builder.ins().fpromote(types::F64, sum)
+        } else {
+            sum
+        };
+        builder.ins().return_(&[ret]);
+        builder.finalize();
+        func.display().to_string()
+    }
+
+    #[test]
+    fn coerce_binop_u64_beside_float_emits_fcvt_from_uint() {
+        let clif_fu = build_coerce_clif(types::F64, types::I64, None, Some(false), false);
+        assert!(clif_fu.contains("fcvt_from_uint"), "expected fcvt_from_uint:\n{clif_fu}");
+        assert!(
+            !clif_fu.contains("fcvt_from_sint"),
+            "unexpected fcvt_from_sint:\n{clif_fu}"
+        );
+
+        let clif_uf = build_coerce_clif(types::I64, types::F64, Some(false), None, false);
+        assert!(clif_uf.contains("fcvt_from_uint"), "expected fcvt_from_uint:\n{clif_uf}");
+        assert!(
+            !clif_uf.contains("fcvt_from_sint"),
+            "unexpected fcvt_from_sint:\n{clif_uf}"
+        );
+
+        let clif_f32u = build_coerce_clif(types::F32, types::I64, None, Some(false), false);
+        assert!(
+            clif_f32u.contains("fcvt_from_uint.f32"),
+            "expected fcvt_from_uint.f32:\n{clif_f32u}"
+        );
+    }
+
+    #[test]
+    fn coerce_binop_int_f32_comparison_widens_both_to_f64() {
+        let clif_if32 = build_coerce_clif(types::I64, types::F32, Some(true), None, true);
+        assert!(clif_if32.contains("fpromote.f64"), "expected fpromote.f64:\n{clif_if32}");
+        assert!(
+            clif_if32.contains("fcvt_from_sint.f64"),
+            "expected fcvt_from_sint.f64:\n{clif_if32}"
+        );
+        assert!(
+            !clif_if32.contains("fcvt_from_sint.f32"),
+            "must not narrow i64 to f32 for comparison:\n{clif_if32}"
+        );
+
+        let clif_f32u64 = build_coerce_clif(types::F32, types::I64, None, Some(false), true);
+        assert!(clif_f32u64.contains("fpromote.f64"), "expected fpromote.f64:\n{clif_f32u64}");
+        assert!(
+            clif_f32u64.contains("fcvt_from_uint.f64"),
+            "expected fcvt_from_uint.f64:\n{clif_f32u64}"
+        );
+    }
+
+    #[test]
+    fn coerce_binop_narrow_signed_int_beside_float_sextends_and_uses_sint() {
+        let clif = build_coerce_clif(types::I32, types::F64, Some(true), None, false);
+        assert!(clif.contains("sextend.i64"), "expected sextend.i64:\n{clif}");
+        assert!(clif.contains("fcvt_from_sint"), "expected fcvt_from_sint:\n{clif}");
+        assert!(!clif.contains("fcvt_from_uint"), "unexpected fcvt_from_uint:\n{clif}");
+    }
+
+    #[test]
+    fn int_to_float_dispatches_signedness_for_pow_and_calls() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::F64));
+        let mut func = Function::with_name_signature(cranelift_codegen::ir::UserFuncName::user(0, 1), sig);
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let p = builder.block_params(entry)[0];
+        let u = int_to_float(&mut builder, p, types::F64, Some(false));
+        builder.ins().return_(&[u]);
+        builder.finalize();
+        let clif = func.display().to_string();
+        assert!(clif.contains("fcvt_from_uint.f64"), "expected fcvt_from_uint:\n{clif}");
+        assert!(!clif.contains("fcvt_from_sint"), "unexpected fcvt_from_sint:\n{clif}");
     }
 }

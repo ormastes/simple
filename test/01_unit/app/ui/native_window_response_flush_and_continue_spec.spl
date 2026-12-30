@@ -1,0 +1,183 @@
+# Prevention spec for bug:native_window_request_reader_one_chunk_per_poll_2026-12-23
+# Verifies:
+# 1. Responses over 60 KB (e.g. 96 KB) flush within a 60 Hz frame budget (< 250 ms)
+#    instead of timing out after ~60 KB at 4 KB/poll.
+# 2. Clients sending Expect: 100-continue receive HTTP/1.1 100 Continue and can
+#    deliver their body inside the deadline; unknown Expect values are refused.
+# 3. Multiple active slots make progress on the same lane poll without starving.
+
+use std.spec.{describe, it, expect, fail}
+use std.common.string_core.{text_to_bytes}
+use app.ui.native_gui_control.{NativeWindowRequest, NativeWindowRequestReader,
+    NativeWindowAccessLane, NativeWindowAccessTurn}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream, tcp_listener_accept_fd_timeout,
+    tcp_fd_write_text, tcp_fd_read_text_or_empty, tcp_fd_close}
+use std.io_runtime.{thread_sleep}
+
+describe "Native window response flush, Expect 100-continue, and multi-slot polling":
+    it "flushes a 96 KB JSON response inside a 12-poll 60 Hz frame budget":
+        var payload_chunk = "abcdefgh01234567"
+        while payload_chunk.byte_len() < 98304:
+            payload_chunk = payload_chunk + payload_chunk
+        val json_body = "{\"ok\":true,\"data\":\"" + payload_chunk.slice(0, 98304) + "\"}"
+        var listener = match TcpListener.bind("127.0.0.1:0"):
+            case Ok(value): value
+            case Err(_):
+                fail("could not bind the fixture listener")
+                return
+        val address = match listener.local_addr():
+            case Ok(value): value
+            case Err(_):
+                _ = listener.close()
+                fail("could not read the fixture listener address")
+                return
+        var lane = NativeWindowAccessLane.empty()
+        val client = TcpStream.connect_fd_timeout(address, 100)
+        val accepted = tcp_listener_accept_fd_timeout(listener.fd, 100)
+        expect(tcp_fd_write_text(client, "GET /api/test/ui/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n")).to_be(true)
+        lane.start(accepted)
+        var dispatched = false
+        var polls = 0
+        while polls < 4 and not dispatched:
+            polls = polls + 1
+            match lane.poll():
+                case NativeWindowAccessTurn.Ready(slot, reader, _):
+                    var r = reader
+                    r.respond_json(200, json_body)
+                    lane.store(slot, r)
+                    dispatched = true
+                case _: thread_sleep(2)
+        expect(dispatched).to_be(true)
+
+        # Drive the lane once per 16 ms frame (at most 12 polls = 192 ms < 250 ms)
+        # while the client drains the socket so kernel buffer stays clear.
+        var client_stream = TcpStream.from_accepted_fd(client)
+        _ = client_stream.enable_nonblocking()
+        var received_bytes: i64 = 0
+        var write_polls = 0
+        while write_polls < 12 and lane.has_active():
+            write_polls = write_polls + 1
+            _ = lane.poll()
+            var draining = true
+            while draining:
+                match client_stream.read(16384):
+                    case Ok(chunk):
+                        if chunk.len() <= 0:
+                            draining = false
+                        else:
+                            received_bytes = received_bytes + chunk.len()
+                    case Err(_):
+                        draining = false
+            if lane.has_active():
+                thread_sleep(16)
+        # Final drain after server closed cleanly.
+        var draining = true
+        while draining:
+            match client_stream.read(16384):
+                case Ok(chunk):
+                    if chunk.len() <= 0:
+                        draining = false
+                    else:
+                        received_bytes = received_bytes + chunk.len()
+                case Err(_):
+                    draining = false
+        lane.close()
+        _ = tcp_fd_close(client)
+        _ = listener.close()
+        expect(received_bytes > json_body.byte_len()).to_be(true)
+        expect(write_polls <= 12).to_be(true)
+
+    it "answers Expect: 100-continue and accepts the subsequent body while refusing unknown Expect":
+        # Unknown Expect header must still be refused.
+        var bad = NativeWindowRequestReader.empty()
+        match bad.feed(text_to_bytes("POST / HTTP/1.1\r\nExpect: bogus-extension\r\nContent-Length: 4\r\n\r\n")):
+            case NativeWindowRequest.Refused: expect(bad.body_start).to_equal(0)
+            case _: fail("unknown Expect header accepted")
+
+        # Live loopback Expect: 100-continue handshake.
+        var listener = match TcpListener.bind("127.0.0.1:0"):
+            case Ok(value): value
+            case Err(_):
+                fail("could not bind the fixture listener")
+                return
+        val address = match listener.local_addr():
+            case Ok(value): value
+            case Err(_):
+                _ = listener.close()
+                fail("could not read the fixture listener address")
+                return
+        var lane = NativeWindowAccessLane.empty()
+        val client = TcpStream.connect_fd_timeout(address, 100)
+        val accepted = tcp_listener_accept_fd_timeout(listener.fd, 100)
+        val body = "{\"value\":\"continued-payload\"}"
+        val headers = "POST /api/test/ui/type HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: " + body.byte_len().to_text() + "\r\n\r\n"
+        expect(tcp_fd_write_text(client, headers)).to_be(true)
+        lane.start(accepted)
+
+        # First poll reads headers and writes HTTP/1.1 100 Continue.
+        var got_continue = false
+        var attempt = 0
+        while attempt < 8 and not got_continue:
+            _ = lane.poll()
+            val reply = tcp_fd_read_text_or_empty(client, 25)
+            if reply == "HTTP/1.1 100 Continue\r\n\r\n":
+                got_continue = true
+            else:
+                thread_sleep(2)
+            attempt = attempt + 1
+        expect(got_continue).to_be(true)
+
+        # Client now sends the body and lane dispatches Ready.
+        expect(tcp_fd_write_text(client, body)).to_be(true)
+        var got_body = ""
+        var body_polls = 0
+        while body_polls < 8 and got_body == "":
+            match lane.poll():
+                case NativeWindowAccessTurn.Ready(slot, reader, request):
+                    got_body = request.body
+                    lane.store(slot, reader)
+                case _: thread_sleep(2)
+            body_polls = body_polls + 1
+        lane.close()
+        _ = tcp_fd_close(client)
+        _ = listener.close()
+        expect(got_body).to_equal(body)
+
+    it "services multiple active slots in one poll without starving later ready slots":
+        var listener = match TcpListener.bind("127.0.0.1:0"):
+            case Ok(value): value
+            case Err(_):
+                fail("could not bind the fixture listener")
+                return
+        val address = match listener.local_addr():
+            case Ok(value): value
+            case Err(_):
+                _ = listener.close()
+                fail("could not read the fixture listener address")
+                return
+        var lane = NativeWindowAccessLane.empty()
+        val p1 = TcpStream.connect_fd_timeout(address, 100)
+        val a1 = tcp_listener_accept_fd_timeout(listener.fd, 100)
+        val p2 = TcpStream.connect_fd_timeout(address, 100)
+        val a2 = tcp_listener_accept_fd_timeout(listener.fd, 100)
+        val p3 = TcpStream.connect_fd_timeout(address, 100)
+        val a3 = tcp_listener_accept_fd_timeout(listener.fd, 100)
+        lane.start(a1)
+        lane.start(a2)
+        lane.start(a3)
+        expect(tcp_fd_write_text(p1, "GET /slow1 HTTP/1.1\r\nHost: localhost\r\n")).to_be(true)
+        expect(tcp_fd_write_text(p2, "GET /slow2 HTTP/1.1\r\nHost: localhost\r\n")).to_be(true)
+        expect(tcp_fd_write_text(p3, "GET /slot3 HTTP/1.1\r\nHost: localhost\r\n\r\n")).to_be(true)
+        thread_sleep(5)
+        var got_path = ""
+        match lane.poll():
+            case NativeWindowAccessTurn.Ready(slot, reader, request):
+                got_path = request.path
+                lane.store(slot, reader)
+            case _: ()
+        lane.close()
+        _ = tcp_fd_close(p1)
+        _ = tcp_fd_close(p2)
+        _ = tcp_fd_close(p3)
+        _ = listener.close()
+        expect(got_path).to_equal("/slot3")

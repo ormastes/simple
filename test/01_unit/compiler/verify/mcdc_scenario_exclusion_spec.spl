@@ -6,39 +6,36 @@ exclusions: a `# @mcdc-exclude:` directive parser that accepts only fresh,
 capability-unproducible scenario expressions with evidence digests, an
 explicit EXCLUDED report channel that never reports an exclusion as covered
 or passed, and an audit trail that fails the normal-mode exact denominator
-gate. Written for the MC/DC reporting owner who will land the directive
-scanner next to the shipped `std.common.mcdc.model` contracts.
+gate. Written for the MC/DC reporting owner of the directive scanner in
+`src/compiler/90.tools/verify/mcdc_scenario_exclusion.spl` and the shipped
+`std.common.mcdc.model` contracts.
 
 ## Operator workflow
 
-Run one spec: `./src/compiler_rust/target/bootstrap/simple run
+Run one spec: `bin/simple test
 test/01_unit/compiler/verify/mcdc_scenario_exclusion_spec.spl`. The shipped
-half of the contract is exercised through real `std.common.mcdc.model`
-calls (`mcdc_exclusion_error`, `mcdc_is_exact_complete`). The drafted
-directive-scanner half (`parse_mcdc_scenario_exclusion_v1`,
-`mcdc_scenario_exclusion_audit_v1`, ...) exists nowhere in `src/`
-(grep-verified 2026-09-06), so those scenarios are absence tripwires against
-the drafted module path using the real filesystem extern.
+model half is exercised through real `std.common.mcdc.model` calls
+(`mcdc_exclusion_error`, `mcdc_is_exact_complete`). The directive-scanner
+half is exercised through the real
+`compiler.tools.verify.mcdc_scenario_exclusion` API
+(`parse_mcdc_scenario_exclusion_v1`, `mcdc_scenario_exclusion_report_v1`,
+`scan_mcdc_scenario_exclusions_v1`, `mcdc_scenario_exclusion_normal_gate_v1`,
+`mcdc_audited_normal_gate_v1_passes`).
 
 ## Compatibility and limitations
 
-The exclusion timestamps, window bounds and audit counters of the drafted
-scanner cannot be exercised until `src/lib/common/mcdc/scenario_exclusion.spl`
-lands. Each tripwire fails closed in both directions: if the drafted module
-appears on disk, or if `SIMPLE_MCDC_SCENARIO_EXCLUSION_DRAFTED=1` claims it
-landed, the scenario aborts and demands a rewrite against the real API.
-Scenario 4 asserts the shipped stale-exclusion codes only; the timestamp
-window math stays with the drafted scanner.
+Epochs are fixed unix-second fixtures around `NOW`; the freshness bound is
+the module's `MCDC_EXCLUSION_MAX_FRESHNESS_EPOCHS` (90 days). Binary-row
+binding and signed evidence receipts are covered by
+`test/01_unit/compiler/90.tools/mcdc_exclusion_tools_spec.spl` and the
+system specs, not here.
 
 ## Verification guidance and troubleshooting
 
-A failure saying the module "now exists" means the scanner landed: port the
-tripwired scenarios onto the real parse/audit API and delete the tripwire
-helper. A failure naming the env flag means
-`SIMPLE_MCDC_SCENARIO_EXCLUSION_DRAFTED=1` was set without landing the
-module; unset it or implement the scanner. Failures in scenarios 3 or 6 name
-shipped `std.common.mcdc.model` regressions directly (MCDC-E-EXCLUSION-* or
-a wrong exact-completeness verdict) and are genuine product defects.
+A failure naming a `McdcScenarioExclusionStatusV1` verdict is a scanner
+regression in `src/compiler/90.tools/verify/mcdc_scenario_exclusion.spl`.
+Failures in scenarios 3 or 6 that name MCDC-E-EXCLUSION-* or a wrong
+exact-completeness verdict are shipped `std.common.mcdc.model` regressions.
 """
 # Lifecycle: doc/01_research/domain/mcdc_rt_hal_hardening.md ;
 # doc/03_plan/agent_tasks/mcdc_rt_hal_hardening.md ;
@@ -48,25 +45,45 @@ a wrong exact-completeness verdict) and are genuine product defects.
 
 use std.spec.*
 use std.common.mcdc.model.{McdcExclusion, mcdc_exclusion_error, mcdc_is_exact_complete}
+use std.common.structural.mcdc.contracts.{
+    McdcReportModeV1, mcdc_normal_gate_v1, mcdc_coverage_summary_v1
+}
+use compiler.tools.verify.mcdc_scenario_exclusion.{
+    MCDC_EXCLUSION_PREFIX, MCDC_EXCLUSION_MAX_FRESHNESS_EPOCHS,
+    MCDC_EXCLUSION_MAX_DIRECTIVES, McdcScenarioExclusionStatusV1,
+    parse_mcdc_scenario_exclusion_v1, mcdc_scenario_exclusion_accepted_v1,
+    mcdc_scenario_exclusion_report_v1, mcdc_scenario_exclusion_audit_v1,
+    mcdc_scenario_exclusion_audit_add_v1, scan_mcdc_scenario_exclusions_v1,
+    mcdc_scenario_exclusion_normal_gate_v1, mcdc_audited_normal_gate_v1_passes
+}
 
-extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_read_text(path: text) -> text?
-use std.io_runtime.{env_get}
 
-# Fail-closed absence tripwire for the drafted directive scanner module.
-# True only while the drafted module is absent AND unclaimed; aborts the
-# scenario the moment either condition changes, so the spec can never pass
-# silently against a tree where the scanner landed.
-fn exclusion_scanner_still_absent() -> bool:
-    val module_path = "src/lib/common/mcdc/scenario_exclusion.spl"
-    if rt_file_exists(module_path):
-        fail("mcdc scenario exclusion: {module_path} now exists - port the tripwired scenarios onto the real parse/audit API and delete the tripwire helper")
-    if env_get("SIMPLE_MCDC_SCENARIO_EXCLUSION_DRAFTED") == "1":
-        fail("mcdc scenario exclusion: SIMPLE_MCDC_SCENARIO_EXCLUSION_DRAFTED=1 claims the scanner landed but {module_path} is absent - implement it or unset the flag")
-    true
+# Fixed "current" unix epoch for every scenario; all window fixtures are
+# expressed relative to it so the 90-day bound arithmetic is visible.
+val NOW: i64 = 1800000000
+val DAY: i64 = 86400
+
+fn digest() -> text:
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn directive(scenario: text, producible: text, observed: i64, reviewed: i64,
+             expires: i64) -> text:
+    MCDC_EXCLUSION_PREFIX + " scenario=" + scenario +
+        " | decision=u64:00000000000000a1 | source=u64:00000000000000b2" +
+        " | conditions=u64:0000000000000003 | condition-count=2" +
+        " | kind=capability-unavailable | code=rt-clock-rollback" +
+        " | capability=host-clock-rollback | predicate=capability.unavailable" +
+        " | producible=" + producible +
+        " | reason=host clock cannot roll back under test" +
+        " | evidence=" + digest() + " | observed={observed}" +
+        " | owner=runtime.safety | reviewed={reviewed} | expires={expires}"
+
+fn fresh(scenario: text) -> text:
+    directive(scenario, "false", NOW - 10 * DAY, NOW - 5 * DAY, NOW + 30 * DAY)
 
 # Source contract: the shipped model must not silently grow a half-copy of
-# the drafted directive parser. Genuinely named for the contract it guards.
+# the directive parser that lives in compiler.tools.verify.
 fn model_source_keeps_directive_parser_out() -> bool:
     not (rt_file_read_text("src/lib/common/mcdc/model.spl") ?? "").contains(
         "parse_mcdc_scenario_exclusion_v1")
@@ -74,16 +91,38 @@ fn model_source_keeps_directive_parser_out() -> bool:
 describe "reason-bearing MC/DC scenario exclusions":
     it "accepts only a fresh capability-unproducible scenario expression":
         # @req REQ-004
-        # @capture(statistics): drafted-scanner probe verdict for fresh directive acceptance
-        step("Probe for the drafted directive parser module under std.common.mcdc")
-        expect(exclusion_scanner_still_absent()).to_be(true)  # oracle: freshness/window acceptance is drafted-scanner behavior, so module absence is the only verifiable contract today
-        expect(model_source_keeps_directive_parser_out()).to_be(true)  # oracle: the shipped model must stay free of the drafted parser until the real module lands, else two exclusion grammars would coexist
+        # @capture(statistics): parse verdicts for fresh, producible and mismatched-predicate directives
+        step("Parse a fresh capability-unavailable directive with producible=false")
+        val accepted = parse_mcdc_scenario_exclusion_v1(fresh("rt.clock.rollback"), NOW)
+        expect(mcdc_scenario_exclusion_accepted_v1(accepted)).to_be(true)  # oracle: every field is well formed, observed/reviewed lie inside the 90-day window and expiry is in the future
+        expect(accepted.scenario_id).to_equal("rt.clock.rollback")  # oracle: the accepted record carries the stable scenario id verbatim
+        expect(accepted.producible).to_be(false)  # oracle: an accepted exclusion is by definition unproducible
+        expect(accepted.evidence_sha256).to_equal(digest())  # oracle: the evidence digest is retained for the report
+        step("Reject the same directive when it claims the scenario is producible")
+        val producible = parse_mcdc_scenario_exclusion_v1(
+            directive("rt.clock.rollback", "true", NOW - 10 * DAY, NOW - 5 * DAY, NOW + 30 * DAY), NOW)
+        expect(producible.status == McdcScenarioExclusionStatusV1.InvalidEvidence).to_be(true)  # oracle: a producible scenario must be tested, never excluded, so the parser rejects producible=true as invalid evidence
+        step("Reject a directive whose predicate does not match its kind")
+        val mismatched = parse_mcdc_scenario_exclusion_v1(
+            fresh("rt.clock.rollback").replace("predicate=capability.unavailable", "predicate=fixture.unavailable"), NOW)
+        expect(mismatched.status == McdcScenarioExclusionStatusV1.InvalidEvidence).to_be(true)  # oracle: capability-unavailable accepts only the capability.unavailable predicate
+        expect(model_source_keeps_directive_parser_out()).to_be(true)  # oracle: the shipped model must stay free of a second copy of the directive parser, else two exclusion grammars would coexist
 
     it "reports an exclusion explicitly and never as covered or passed":
         # @req REQ-005
-        # @capture(statistics): drafted-scanner probe verdict for the explicit EXCLUDED report
-        step("Probe for the drafted module that owns the EXCLUDED report channel")
-        expect(exclusion_scanner_still_absent()).to_be(true)  # oracle: the EXCLUDED-vs-covered report split is defined only by the drafted scanner, so its absence probe is the live check
+        # @capture(statistics): report lines for an accepted and a stale exclusion
+        step("Render the report line for an accepted exclusion")
+        val report = mcdc_scenario_exclusion_report_v1(
+            parse_mcdc_scenario_exclusion_v1(fresh("rt.clock.rollback"), NOW))
+        expect(report.starts_with("EXCLUDED scenario=rt.clock.rollback")).to_be(true)  # oracle: an exclusion is reported on its own EXCLUDED channel
+        expect(report).to_contain("reason=host clock cannot roll back under test")  # oracle: the report carries the human reason
+        expect(report).to_contain("evidence=" + digest())  # oracle: the report carries the evidence digest
+        expect(report.contains("COVERED") or report.contains("covered")).to_be(false)  # oracle: an exclusion is never reported as covered
+        expect(report.contains("PASS") or report.contains("passed")).to_be(false)  # oracle: an exclusion is never reported as passed
+        step("Render the report line for an expired exclusion")
+        val stale = parse_mcdc_scenario_exclusion_v1(
+            directive("rt.clock.rollback", "false", NOW - 20 * DAY, NOW - 15 * DAY, NOW - DAY), NOW)
+        expect(mcdc_scenario_exclusion_report_v1(stale)).to_equal("ERROR mcdc-exclusion stale")  # oracle: a stale exclusion is an error line, never an EXCLUDED or covered line
 
     it "rejects missing reasons evidence and unstable identities":
         # @req REQ-018
@@ -114,15 +153,50 @@ describe "reason-bearing MC/DC scenario exclusions":
 
     it "rejects expired future-reviewed and overlong review windows":
         # @req REQ-004
-        # @capture(statistics): drafted-scanner probe verdict for window rejection
-        step("Probe for the drafted module that owns review window arithmetic")
-        expect(exclusion_scanner_still_absent()).to_be(true)  # oracle: the stale/future/overlong timestamp window math lives only in the drafted scanner, so its absence is the checkable state
+        # @capture(statistics): parse verdicts at each review-window boundary
+        step("Reject an exclusion whose expiry has passed")
+        val expired = parse_mcdc_scenario_exclusion_v1(
+            directive("w.expired", "false", NOW - 20 * DAY, NOW - 15 * DAY, NOW), NOW)
+        expect(expired.status == McdcScenarioExclusionStatusV1.Stale).to_be(true)  # oracle: expires <= now makes the exclusion stale
+        step("Reject an exclusion whose observation is older than the freshness bound")
+        val old_observation = parse_mcdc_scenario_exclusion_v1(
+            directive("w.old", "false", NOW - 100 * DAY, NOW - 20 * DAY, NOW + 10 * DAY), NOW)
+        expect(old_observation.status == McdcScenarioExclusionStatusV1.Stale).to_be(true)  # oracle: now - observed is 100 days, over the 90-day MCDC_EXCLUSION_MAX_FRESHNESS_EPOCHS bound
+        step("Reject an exclusion reviewed in the future")
+        val future = parse_mcdc_scenario_exclusion_v1(
+            directive("w.future", "false", NOW - DAY, NOW + DAY, NOW + 30 * DAY), NOW)
+        expect(future.status == McdcScenarioExclusionStatusV1.InvalidReview).to_be(true)  # oracle: reviewed > now is an impossible review
+        step("Reject an expiry window longer than the freshness bound")
+        val overlong = parse_mcdc_scenario_exclusion_v1(
+            directive("w.overlong", "false", NOW - 10 * DAY, NOW - 5 * DAY,
+                      NOW - 5 * DAY + MCDC_EXCLUSION_MAX_FRESHNESS_EPOCHS + 1), NOW)
+        expect(overlong.status == McdcScenarioExclusionStatusV1.InvalidReview).to_be(true)  # oracle: expires - reviewed is one second over the 90-day bound
+        step("Accept an expiry window exactly at the freshness bound")
+        val at_bound = parse_mcdc_scenario_exclusion_v1(
+            directive("w.bound", "false", NOW - 10 * DAY, NOW - 5 * DAY,
+                      NOW - 5 * DAY + MCDC_EXCLUSION_MAX_FRESHNESS_EPOCHS), NOW)
+        expect(mcdc_scenario_exclusion_accepted_v1(at_bound)).to_be(true)  # oracle: the bound is inclusive, so exactly 90 days is accepted
 
     it "fails the normal-mode audit on any malformed or stale directive":
         # @req REQ-005
-        # @capture(statistics): drafted-scanner probe verdict for the audit gate
-        step("Probe for the drafted audit accumulator and its normal gate")
-        expect(exclusion_scanner_still_absent()).to_be(true)  # oracle: the audit trail that flips the normal gate on any malformed directive is drafted-only, so the module probe is the assertion
+        # @capture(statistics): audit counters and normal-gate verdicts per source
+        step("Audit a source holding only a fresh directive")
+        val clean = scan_mcdc_scenario_exclusions_v1(fresh("a.clean") + "\n", NOW)
+        expect(clean.directive_count).to_equal(1)  # oracle: one directive line
+        expect(clean.accepted_count).to_equal(1)  # oracle: it is fresh and well formed
+        expect(mcdc_scenario_exclusion_normal_gate_v1(clean)).to_be(true)  # oracle: every directive accepted, none rejected or stale
+        step("Audit a source adding a malformed directive")
+        val malformed = scan_mcdc_scenario_exclusions_v1(
+            fresh("a.clean") + "\n" + MCDC_EXCLUSION_PREFIX + " scenario=a.broken\n", NOW)
+        expect(malformed.directive_count).to_equal(2)  # oracle: the malformed line still counts as a directive
+        expect(malformed.rejected_count).to_equal(1)  # oracle: the one-field directive is rejected
+        expect(mcdc_scenario_exclusion_normal_gate_v1(malformed)).to_be(false)  # oracle: any rejected directive fails the normal gate
+        step("Audit a source adding a stale directive")
+        val stale = scan_mcdc_scenario_exclusions_v1(
+            fresh("a.clean") + "\n" +
+                directive("a.stale", "false", NOW - 20 * DAY, NOW - 15 * DAY, NOW - DAY) + "\n", NOW)
+        expect(stale.stale_count).to_equal(1)  # oracle: the expired directive is counted stale
+        expect(mcdc_scenario_exclusion_normal_gate_v1(stale)).to_be(false)  # oracle: any stale directive fails the normal gate
 
     it "composes the directive audit with the exact normal-mode denominator gate":
         # @req REQ-018
@@ -131,17 +205,53 @@ describe "reason-bearing MC/DC scenario exclusions":
         expect(mcdc_is_exact_complete(8, 8)).to_be(true)  # oracle: exact mode requires covered == required, so 8 of 8 is the only accepting boundary pair here
         step("Check the shipped exact denominator gate one condition short")
         expect(mcdc_is_exact_complete(7, 8)).to_be(false)  # oracle: 7 of 8 leaves one required condition uncovered and exact mode must not round up
-        step("Probe for the drafted audit that composes with this gate")
-        expect(exclusion_scanner_still_absent()).to_be(true)  # oracle: the audit composition half is drafted-only, so the module absence completes this scenario
+        step("Compose a clean directive audit with an exact normal-mode gate")
+        val exact_gate = mcdc_normal_gate_v1(McdcReportModeV1.Normal, true,
+            mcdc_coverage_summary_v1(8, 0, 8), 0, 0, 0)
+        val clean_audit = scan_mcdc_scenario_exclusions_v1(fresh("c.clean") + "\n", NOW)
+        expect(mcdc_audited_normal_gate_v1_passes(exact_gate, clean_audit)).to_be(true)  # oracle: exact 8/8 coverage and a fully accepted audit pass together
+        step("Compose a rejected directive audit with the same exact gate")
+        val bad_audit = mcdc_scenario_exclusion_audit_add_v1(clean_audit,
+            parse_mcdc_scenario_exclusion_v1(MCDC_EXCLUSION_PREFIX + " scenario=c.broken", NOW))
+        expect(mcdc_audited_normal_gate_v1_passes(exact_gate, bad_audit)).to_be(false)  # oracle: a rejected directive fails the composed gate even at exact coverage
+        step("Compose a clean audit with a gate one condition short")
+        val short_gate = mcdc_normal_gate_v1(McdcReportModeV1.Normal, true,
+            mcdc_coverage_summary_v1(8, 0, 7), 0, 0, 0)
+        expect(mcdc_audited_normal_gate_v1_passes(short_gate, clean_audit)).to_be(false)  # oracle: a clean audit never rounds 7 of 8 up to exact
 
     it "ignores ordinary source lines instead of treating them as exclusions":
         # @req REQ-004
-        # @capture(statistics): drafted-scanner probe verdict for non-directive lines
-        step("Probe for the drafted line scanner that must skip ordinary source")
-        expect(exclusion_scanner_still_absent()).to_be(true)  # oracle: non-directive line skipping is implemented only inside the drafted scanner, so absence is the live contract
+        # @capture(statistics): audit counters for a source with no directive lines
+        step("Parse an ordinary comment line")
+        val comment = parse_mcdc_scenario_exclusion_v1("# ordinary comment about mcdc-exclude", NOW)
+        expect(comment.status == McdcScenarioExclusionStatusV1.NotDirective).to_be(true)  # oracle: only lines starting with the exact directive prefix are directives
+        val unchanged = mcdc_scenario_exclusion_audit_add_v1(mcdc_scenario_exclusion_audit_v1(), comment)
+        expect(unchanged.directive_count).to_equal(0)  # oracle: a non-directive line never enters the audit
+        step("Scan ordinary source, including a mid-line mention of the prefix")
+        val source = "fn f(a: bool, b: bool) -> bool:\n    a and b\n# plain comment\nval s = \"" +
+            MCDC_EXCLUSION_PREFIX + " scenario=x\"\n"
+        val audit = scan_mcdc_scenario_exclusions_v1(source, NOW)
+        expect(audit.directive_count).to_equal(0)  # oracle: the prefix inside a string literal is not at line start, so nothing is a directive
+        expect(audit.rejected_count).to_equal(0)  # oracle: ordinary lines are skipped, not rejected
+        expect(mcdc_scenario_exclusion_normal_gate_v1(audit)).to_be(true)  # oracle: a source with no directives leaves the normal gate unaffected
 
     it "scans once with bounded storage and rejects duplicate stable scenarios":
         # @req REQ-018
-        # @capture(statistics): drafted-scanner probe verdict for the single bounded scan
-        step("Probe for the drafted bounded single-pass scanner")
-        expect(exclusion_scanner_still_absent()).to_be(true)  # oracle: the one-pass bounded scan with duplicate rejection exists only in the drafted module, so its absence probe is the assertion
+        # @capture(statistics): audit counters for duplicate and over-cap directive sources
+        step("Scan two directives with the same stable scenario id")
+        val dup = scan_mcdc_scenario_exclusions_v1(fresh("d.same") + "\n" + fresh("d.same") + "\n", NOW)
+        expect(dup.directive_count).to_equal(2)  # oracle: both lines are directives
+        expect(dup.accepted_count).to_equal(1)  # oracle: the first occurrence is accepted
+        expect(dup.rejected_count).to_equal(1)  # oracle: the duplicate stable scenario is rejected
+        expect(mcdc_scenario_exclusion_normal_gate_v1(dup)).to_be(false)  # oracle: a duplicate fails the normal gate
+        step("Scan one directive more than the bounded directive cap")
+        var many = ""
+        var i = 0
+        while i <= MCDC_EXCLUSION_MAX_DIRECTIVES:
+            many = many + fresh("b.s{i}") + "\n"
+            i = i + 1
+        val capped = scan_mcdc_scenario_exclusions_v1(many, NOW)
+        expect(capped.accepted_count).to_equal(MCDC_EXCLUSION_MAX_DIRECTIVES)  # oracle: the first 256 distinct fresh directives are accepted
+        expect(capped.directive_count).to_equal(MCDC_EXCLUSION_MAX_DIRECTIVES + 1)  # oracle: the scan stops at the first directive past the cap
+        expect(capped.rejected_count).to_equal(1)  # oracle: the over-cap directive is rejected rather than stored
+        expect(mcdc_scenario_exclusion_normal_gate_v1(capped)).to_be(false)  # oracle: exceeding bounded storage fails the normal gate

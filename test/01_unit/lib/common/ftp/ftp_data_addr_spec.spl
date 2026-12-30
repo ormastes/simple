@@ -1,0 +1,96 @@
+"""
+## Purpose and audience
+Purpose: data-connection address codecs and the RFC 2577 admission rule of std.common.ftp.
+Audience: engineers of the FTP client (lane L4) and server (lane L5).
+Plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md sections 4.5 and L4.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+
+use std.spec.*
+use std.common.ftp.data_addr.{
+    FtpDataAddr, ftp_pasv_parse, ftp_port_parse, ftp_port_render, ftp_epsv_parse, ftp_epsv_render,
+    ftp_eprt_parse, ftp_eprt_render, ftp_data_addr_admitted
+}
+
+fn shown(result: Result<FtpDataAddr, text>) -> text:
+    match result:
+        case Ok(addr): "{addr.host} {addr.port}"
+        case Err(_): "err"
+
+fn port_shown(result: Result<i64, text>) -> i64:
+    match result:
+        case Ok(port): port
+        case Err(_): -1
+
+fn text_shown(result: Result<text, text>) -> text:
+    match result:
+        case Ok(value): value
+        case Err(_): "err"
+
+describe "PASV and PORT addresses":
+    it "reads a 227 text with and without parentheses":
+        expect(shown(ftp_pasv_parse("Entering Passive Mode (192,168,1,2,7,138)."))).to_equal("192.168.1.2 1930")
+        expect(shown(ftp_pasv_parse("Entering Passive Mode 10,0,0,1,255,255"))).to_equal("10.0.0.1 65535")
+
+    it "refuses a 227 text with missing, extra, oversized or unclosed octets":
+        expect(shown(ftp_pasv_parse("Entering Passive Mode"))).to_equal("err")
+        expect(shown(ftp_pasv_parse("(1,2,3,4,5)"))).to_equal("err")
+        expect(shown(ftp_pasv_parse("(1,2,3,4,5,6,7)"))).to_equal("err")
+        expect(shown(ftp_pasv_parse("1,2,3,4,5,6,7"))).to_equal("err")
+        expect(shown(ftp_pasv_parse("(1,2,3,4,5,6"))).to_equal("err")
+        expect(shown(ftp_pasv_parse("(1,2,3,-4,5,6)"))).to_equal("err")
+        expect(shown(ftp_pasv_parse("(1,2,3,99999999999999999999,5,6)"))).to_equal("err")
+
+    it "reads PORT strictly and renders it back":
+        expect(shown(ftp_port_parse("127,0,0,1,4,1"))).to_equal("127.0.0.1 1025")
+        expect(shown(ftp_port_parse("127,0,0,1,4,1 "))).to_equal("err")
+        expect(shown(ftp_port_parse("(127,0,0,1,4,1)"))).to_equal("err")
+        expect(text_shown(ftp_port_render(FtpDataAddr(host: "127.0.0.1", port: 1025)))).to_equal("127,0,0,1,4,1")
+        expect(text_shown(ftp_port_render(FtpDataAddr(host: "::1", port: 1025)))).to_equal("err")
+        expect(text_shown(ftp_port_render(FtpDataAddr(host: "127.0.0.1", port: 65536)))).to_equal("err")
+
+describe "EPSV and EPRT addresses":
+    it "reads and renders a 229 text":
+        expect(port_shown(ftp_epsv_parse("Entering Extended Passive Mode (|||6446|)"))).to_equal(6446)
+        expect(port_shown(ftp_epsv_parse("x (!!!6446!)."))).to_equal(6446)
+        expect(port_shown(ftp_epsv_parse(ftp_epsv_render(1024)))).to_equal(1024)
+
+    it "refuses a 229 text with a bad port, an address or mixed delimiters":
+        expect(port_shown(ftp_epsv_parse("(|||0|)"))).to_equal(-1)
+        expect(port_shown(ftp_epsv_parse("(|||65536|)"))).to_equal(-1)
+        expect(port_shown(ftp_epsv_parse("(|||-5|)"))).to_equal(-1)
+        expect(port_shown(ftp_epsv_parse("(||||)"))).to_equal(-1)
+        expect(port_shown(ftp_epsv_parse("(|1|10.0.0.9|6446|)"))).to_equal(-1)
+        expect(port_shown(ftp_epsv_parse("(|||6446"))).to_equal(-1)
+        expect(port_shown(ftp_epsv_parse("(1116446)"))).to_equal(-1)
+        expect(port_shown(ftp_epsv_parse(""))).to_equal(-1)
+
+    it "reads and renders EPRT for both families":
+        expect(shown(ftp_eprt_parse("|1|132.235.1.2|6275|"))).to_equal("132.235.1.2 6275")
+        expect(shown(ftp_eprt_parse("|2|1080::8:800:200c:417a|5282|"))).to_equal("1080::8:800:200c:417a 5282")
+        expect(text_shown(ftp_eprt_render(FtpDataAddr(host: "::1", port: 5282)))).to_equal("|2|::1|5282|")
+        expect(text_shown(ftp_eprt_render(FtpDataAddr(host: "host", port: 5282)))).to_equal("err")
+
+    it "refuses an EPRT family that does not match its address":
+        expect(shown(ftp_eprt_parse("|2|132.235.1.2|6275|"))).to_equal("err")
+        expect(shown(ftp_eprt_parse("|3|132.235.1.2|6275|"))).to_equal("err")
+        expect(shown(ftp_eprt_parse("|1|132.235.1.2|6275|x"))).to_equal("err")
+        expect(shown(ftp_eprt_parse("|1|132.235.1.2|"))).to_equal("err")
+        expect(shown(ftp_eprt_parse("|"))).to_equal("err")
+
+describe "data address admission":
+    it "admits only the control peer's own address on an unprivileged port":
+        expect(ftp_data_addr_admitted("10.0.0.5:4000", "10.0.0.5:1024")).to_equal(true)
+        expect(ftp_data_addr_admitted("10.0.0.5:4000", "10.0.0.6:2000")).to_equal(false)
+        expect(ftp_data_addr_admitted("10.0.0.5:4000", "10.0.0.5:22")).to_equal(false)
+        expect(ftp_data_addr_admitted("10.0.0.5:4000", "10.0.0.5:1023")).to_equal(false)
+
+    it "compares IPv6 addresses by value and sees through the mapped form":
+        expect(ftp_data_addr_admitted("[::1]:4000", "[0:0:0:0:0:0:0:1]:2000")).to_equal(true)
+        expect(ftp_data_addr_admitted("[::ffff:10.0.0.5]:4000", "10.0.0.5:2000")).to_equal(true)
+        expect(ftp_data_addr_admitted("[::1]:4000", "127.0.0.1:2000")).to_equal(false)
+
+    it "refuses names, missing ports and empty text":
+        expect(ftp_data_addr_admitted("localhost:4000", "localhost:2000")).to_equal(false)
+        expect(ftp_data_addr_admitted("10.0.0.5", "10.0.0.5:2000")).to_equal(false)
+        expect(ftp_data_addr_admitted("", "")).to_equal(false)

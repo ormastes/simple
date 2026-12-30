@@ -78,40 +78,46 @@ fn _ring_read_sector(lba: u64) -> [u8]:
         Err(_):
             []
 
+val RING_MAX_SLOTS: i64 = 65536
+var _ring_last_flush_ok: bool = true
+
 fn _ring_put_i64_le(mut buf: [u8], off: i64, v: i64) -> [u8]:
-    buf[off]     = (v % 256) as u8
-    buf[off + 1] = ((v / 256) % 256) as u8
-    buf[off + 2] = ((v / 65536) % 256) as u8
-    buf[off + 3] = ((v / 16777216) % 256) as u8
-    val hi = v / 4294967296
-    buf[off + 4] = (hi % 256) as u8
-    buf[off + 5] = ((hi / 256) % 256) as u8
-    buf[off + 6] = ((hi / 65536) % 256) as u8
-    buf[off + 7] = ((hi / 16777216) % 256) as u8
+    buf[off]     = (v & 0xFF) as u8
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8
+    buf[off + 2] = ((v >> 16) & 0xFF) as u8
+    buf[off + 3] = ((v >> 24) & 0xFF) as u8
+    buf[off + 4] = ((v >> 32) & 0xFF) as u8
+    buf[off + 5] = ((v >> 40) & 0xFF) as u8
+    buf[off + 6] = ((v >> 48) & 0xFF) as u8
+    buf[off + 7] = ((v >> 56) & 0xFF) as u8
     buf
 
 fn _ring_get_i64_le(buf: [u8], off: i64) -> i64:
-    val b0 = buf[off] as i64
-    val b1 = buf[off + 1] as i64
-    val b2 = buf[off + 2] as i64
-    val b3 = buf[off + 3] as i64
-    val b4 = buf[off + 4] as i64
-    val b5 = buf[off + 5] as i64
-    val b6 = buf[off + 6] as i64
-    val b7 = buf[off + 7] as i64
-    b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + (b4 + b5 * 256 + b6 * 65536 + b7 * 16777216) * 4294967296
+    val b0 = (buf[off] as u64)
+    val b1 = (buf[off + 1] as u64) << 8
+    val b2 = (buf[off + 2] as u64) << 16
+    val b3 = (buf[off + 3] as u64) << 24
+    val b4 = (buf[off + 4] as u64) << 32
+    val b5 = (buf[off + 5] as u64) << 40
+    val b6 = (buf[off + 6] as u64) << 48
+    val b7 = (buf[off + 7] as u64) << 56
+    (b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) as i64
 
 fn _ring_flush_to_device():
     if not _ring_dev_ready:
+        _ring_last_flush_ok = true
         return
     val sz = _ring_dev_store[0].sector_size() as i64
-    val n = _ring_cb_slots.len() as i64
-    var hdr = _alloc_zeroed_bytes(sz)
-    hdr = _ring_put_i64_le(hdr, 0, n)
-    val base_lba = _ring_dev_base as u64
-    val _ = _ring_write_sector(base_lba, hdr)
     val entry_size: i64 = 25
+    if sz < entry_size or _ring_dev_base < 0:
+        _ring_last_flush_ok = false
+        return
+    val n = _ring_cb_slots.len() as i64
+    if n < 0 or n > RING_MAX_SLOTS:
+        _ring_last_flush_ok = false
+        return
     val entries_per_sector = sz / entry_size
+    # Write data sectors first, then commit header count.
     var ri: i64 = 0
     var sec_idx: i64 = 1
     while ri < n:
@@ -128,36 +134,48 @@ fn _ring_flush_to_device():
             ri = ri + 1
             count = count + 1
         val lba = ((_ring_dev_base + sec_idx) as u64)
-        val _ = _ring_write_sector(lba, sec_buf)
+        if not _ring_write_sector(lba, sec_buf):
+            _ring_last_flush_ok = false
+            return
         sec_idx = sec_idx + 1
+    var hdr = _alloc_zeroed_bytes(sz)
+    hdr = _ring_put_i64_le(hdr, 0, n)
+    val base_lba = _ring_dev_base as u64
+    _ring_last_flush_ok = _ring_write_sector(base_lba, hdr)
 
 fn _ring_load_from_device():
     if not _ring_dev_ready:
         return
     val sz = _ring_dev_store[0].sector_size() as i64
+    val entry_size: i64 = 25
+    if sz < entry_size or _ring_dev_base < 0:
+        return
     val base_lba = _ring_dev_base as u64
     val hdr = _ring_read_sector(base_lba)
     if hdr.len() < 8:
         return
     val n = _ring_get_i64_le(hdr, 0)
-    _ring_cb_slots = []
-    val entry_size: i64 = 25
+    if n < 0 or n > RING_MAX_SLOTS:
+        return
+    var loaded: [RingSlotEntry] = []
     val entries_per_sector = sz / entry_size
     var ri: i64 = 0
     var sec_idx: i64 = 1
     while ri < n:
         val lba = ((_ring_dev_base + sec_idx) as u64)
         val sec_buf = _ring_read_sector(lba)
-        if sec_buf.len() == 0:
+        if sec_buf.len() as i64 < entry_size:
             return
         var pos: i64 = 0
         var count: i64 = 0
         while count < entries_per_sector and ri < n:
+            if pos + entry_size > sec_buf.len() as i64:
+                return
             val slot_idx = _ring_get_i64_le(sec_buf, pos)
             val slot_gen = _ring_get_i64_le(sec_buf, pos + 8)
             val slot_clean = sec_buf[pos + 16] != 0u8
             val slot_root = _ring_get_i64_le(sec_buf, pos + 17)
-            _ring_cb_slots.push(RingSlotEntry(
+            loaded.push(RingSlotEntry(
                 idx: slot_idx,
                 slot: RingSlot(slot_gen: slot_gen, clean: slot_clean, btree_root_page: slot_root)
             ))
@@ -165,6 +183,7 @@ fn _ring_load_from_device():
             ri = ri + 1
             count = count + 1
         sec_idx = sec_idx + 1
+    _ring_cb_slots = loaded
 
 fn ring_register_persist_callback(tag: text):
     _ring_persist_cb_registered = true
@@ -257,6 +276,8 @@ struct SharedCheckpointRing:
     me fn write_slot(idx: i64, slot: RingSlot) -> Result<(), text>:
         if not me.is_open:
             return Err("checkpoint_ring: not open")
+        if idx < 0 or (me.max_slots > 0 and idx >= me.max_slots):
+            return Err("checkpoint_ring: slot index out of bounds")
         var new_slots: [RingSlotEntry] = []
         var found: bool = false
         var wi: i32 = 0
@@ -301,6 +322,8 @@ struct SharedCheckpointRing:
     me fn flush() -> Result<(), text>:
         if not me.is_open:
             return Err("checkpoint_ring: not open")
+        if _ring_persist_cb_registered and not _ring_last_flush_ok:
+            return Err("checkpoint_ring: device write failed")
         Ok(())
 
     me fn close() -> Result<(), text>:

@@ -1,5 +1,8 @@
 # Post-mono MIR-to-object batching requests for Phase 3 / Phase 4 (v1)
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Request (2026-10-24): "build src to obj in phase3. not hir, mir, obj. fix
 default phase3 and 4 build setting." Plus: the default must USE THE CACHE and
 GO TO END (every producible object, every failure named, no fake success).

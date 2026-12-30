@@ -304,3 +304,38 @@ across 38 primitives, and Simple matches the C reference byte for byte.
   `bin/release/macos-arm64/simple test` (Apr-11) counts `it` blocks without executing them.
 - Device lanes gate on `SIMPLE_GPU_TEST=1` via `std.spec` `get_env` + `skip_if`; never `@tag:in-development`.
 - Plan/acceptance map: `doc/03_plan/ui/gpu_scheduler_hardening_gpu_resident_rendering.md`.
+
+## Metal device paths and parity runs (2026-12-23)
+
+- Shadow, rounded outline, layer and CSS opacity group composites run as Metal
+  kernels (`backend_metal_msl.spl`). Each is a twin of a CPU function and must
+  stay bit-exact with it; change both together.
+- A device method that returns false has painted nothing, so the caller may take
+  the CPU or readback path. `draw_layer_device` declines a mirrored backend
+  (`create_with_backend`), because it does not update the CPU mirror.
+- Prove a change natively; the Metal provider refuses interpreter mode:
+  `test/02_integration/rendering/engine2d_cpu_metal_parity_run.spl` (backend)
+  and `engine2d_metal_engine_ops_parity_run.spl` (public `Engine2D` API, clipped
+  and off-frame cases).
+- Annotate a local bound to an if-expression before calling `.to_i64()` on it
+  (`val x: i32 = if ...`): untyped, it silently becomes 0 in native code. See
+  `doc/08_tracking/bug/native_if_expression_local_to_i64_returns_zero_2026-12-22.md`.
+- Return a large pixel array directly, not inside a tuple: unpacking the tuple
+  copies it element by element (440 ms at 4K).
+- Plan: `doc/03_plan/ui/gpu_offload/metal_2d_web_render_fix_plan_2026-12-22.md`.
+
+## One picture on the host and on SimpleOS (2026-12-29)
+
+- `backend_emu.spl` has the 2D shapes. The baremetal and VirtIO-GPU backends call
+  it; do not write a second circle, line or rounded rectangle in a backend. Check:
+  `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_baremetal_software_parity_spec.spl`.
+- A solid colour blends with `blend_solid`, a picture with `blend`. They differ by
+  one level in some pixels, and the C code of SimpleOS has both.
+- A window that opens or gets another size keeps the rules of its sheet
+  (`style/kept_sheet.spl`): the rules depend on the size only through the
+  `@media` blocks that apply. On SimpleOS this took opening a program from about
+  400 ms to about 70 ms.
+- Do not bind a struct with pixels to a name in a hot path: that copies them. Use
+  the index in the call.
+- Hosted code reaches windows, the renderer pipe and HTTP jobs through
+  `std.nogc_sync_mut.sosix.window_winit` and `std.nogc_sync_mut.sosix.browser`.

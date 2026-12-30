@@ -1,0 +1,139 @@
+# Bytes that compiled code keeps per call. KEPT_FORM names one form to run alone;
+# without it all run in turn. RSS comes from /proc, so small values are coarse.
+extern fn rt_env_get(key: text) -> text?
+extern fn rt_file_read_text(path: text) -> text?
+
+struct Item:
+    path: text
+    size: i64
+
+struct Opt:
+    path: text
+    note: text?
+
+class Counter:
+    name: text
+    items: [Item]
+
+    fn count(i: i64) -> i64:
+        self.name.len() + i
+
+trait Add:
+    fn add(i: i64) -> i64
+
+struct Base:
+    base: i64
+
+impl Add for Base:
+    fn add(i: i64) -> i64: self.base + i
+
+enum Step:
+    Wait
+    Done(size: i64)
+
+fn rss() -> i64:
+    val s = rt_file_read_text("/proc/self/status") ?? ""
+    val part = s.split("VmRSS:")[1].split("kB")[0].trim()
+    part.to_int() ?? 0
+
+fn f_empty(i: i64) -> i64: i
+fn f_concat(i: i64) -> i64:
+    val t = "a {i} c"
+    t.len()
+fn f_split(i: i64) -> i64:
+    val t = "a longer b c"
+    t.split(" ")[1].len()
+fn f_text_slice(i: i64) -> i64:
+    val t = "a longer b c"
+    t.slice(2, 8).len()
+fn f_lower(i: i64) -> i64:
+    val t = "Some Words"
+    t.lower().trim().len()
+fn f_bytes(i: i64) -> i64:
+    val b = "a longer b c".bytes()
+    b.len()
+fn f_byte_slice(i: i64) -> i64:
+    val b = "a longer b c".bytes()
+    val c = b.slice(2, 9)
+    c.len()
+fn f_byte_push(i: i64) -> i64:
+    var b: [u8] = []
+    for k in 0..64: b.push(65u8)
+    b.len()
+fn f_byte_add(i: i64) -> i64:
+    var b: [u8] = "ab".bytes()
+    b = b + "cd".bytes()
+    b.len()
+fn f_record(i: i64) -> i64:
+    val r = Item(path: "x", size: i)
+    r.size
+fn take(r: Item) -> i64: r.size
+fn f_record_arg(i: i64) -> i64: take(Item(path: "x", size: i))
+fn f_record_list(i: i64) -> i64:
+    var l: [Item] = []
+    for k in 0..4: l.push(Item(path: "x", size: k))
+    l.len()
+fn f_optional(i: i64) -> i64:
+    val o = Opt(path: "x", note: Some("n"))
+    if o.note.?: 1 else: 0
+fn f_pairs(i: i64) -> i64:
+    val h: [(text, text)] = [("one", "a"), ("two", "b")]
+    h.len()
+fn f_dict(i: i64) -> i64:
+    var d: Dict<text, text> = {}
+    d["one"] = "a"
+    d.len()
+fn ok(i: i64) -> Result<Item, text>: Ok(Item(path: "x", size: i))
+fn f_result(i: i64) -> i64:
+    match ok(i):
+        Ok(r): r.size
+        Err(_): 0
+fn step(i: i64) -> Step: Step.Done(size: i)
+fn f_enum(i: i64) -> i64:
+    match step(i):
+        Step.Done(n): n
+        _: 0
+fn f_class(i: i64) -> i64:
+    val s = Counter(name: "s", items: [])
+    s.count(i)
+fn f_closure(i: i64) -> i64:
+    val g = \x: x + i
+    g(1)
+fn via(r: Add, i: i64) -> i64: r.add(i)
+fn f_trait(i: i64) -> i64: via(Base(base: 1), i)
+
+fn run(name: text, form: fn(i64) -> i64):
+    val only = rt_env_get("KEPT_FORM") ?? ""
+    if only != "" and only != name: return
+    val n = if only == "": 100000 else: 1000000
+    var sum = 0
+    for i in 0..2000: sum = sum + form(i)
+    val a = rss()
+    for i in 0..n: sum = sum + form(i)
+    val b = rss()
+    for i in 0..n: sum = sum + form(i)
+    val c = rss()
+    print "{name}: {(b - a) * 1024 / n} and {(c - b) * 1024 / n} bytes per call"
+
+fn main() -> i64:
+    run("empty", f_empty)
+    run("text with a value", f_concat)
+    run("text split", f_split)
+    run("text slice", f_text_slice)
+    run("lower, trim", f_lower)
+    run("text to bytes", f_bytes)
+    run("byte slice", f_byte_slice)
+    run("64 byte pushes", f_byte_push)
+    run("bytes + bytes", f_byte_add)
+    run("record", f_record)
+    run("record as argument", f_record_arg)
+    run("list of 4 records", f_record_list)
+    run("record with optional", f_optional)
+    run("list of 2 text pairs", f_pairs)
+    run("dictionary", f_dict)
+    run("Result of a record", f_result)
+    run("enum with a value", f_enum)
+    run("class and method", f_class)
+    run("closure", f_closure)
+    run("trait call", f_trait)
+    0

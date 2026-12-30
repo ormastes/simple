@@ -1,0 +1,79 @@
+# @cover src/lib/common/ui/web_render_api.spl 5%
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_glass_material.spl 5%
+# @tag: unit, gpu, web_browser, glass
+"""Glass drawn by a device is counted and named for every device backend.
+
+Vulkan reported its glass as `vulkan-device-glass-v1`, but the draw loop
+counted only the Metal and DirectX names, so a page with glass drawn by Vulkan
+looked like a page whose glass was never drawn.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.ui.web_render_api.{web_render_material_on_device}
+use std.common.ui.window_scene.{wm_web_material_realization_valid}
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
+    Engine2dGlassExecutionResult,
+    engine2d_glass_execution_cpu,
+    engine2d_glass_execution_directx,
+    engine2d_glass_execution_metal,
+    engine2d_glass_execution_on_device,
+    engine2d_glass_execution_unavailable,
+    engine2d_glass_execution_vulkan
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_compose_support.{
+    SimpleWebLayoutMaterialWitness,
+    simple_web_layout_material_provenance_after_backend_execution
+}
+
+val SHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn _kind(cpu_count: i32, device_count: i32, target: text, readback: text, handle: i64, identity: i64) -> text:
+    val witness = SimpleWebLayoutMaterialWitness(
+        cpu_composited_count: 2, cpu_composited_sha256: SHA,
+        solid_material_count: 0, solid_material_sha256: "")
+    val made = simple_web_layout_material_provenance_after_backend_execution(
+        witness, 0, 256, 256, cpu_count, device_count, target, readback, handle, identity)
+    "{made.kind}|{made.reason}"
+
+describe "glass drawn by a device":
+    it "is recognised for Vulkan, DirectX and Metal":
+        step("every device result counts")
+        expect(engine2d_glass_execution_on_device(engine2d_glass_execution_vulkan(7, 11))).to_equal(true)
+        expect(engine2d_glass_execution_on_device(engine2d_glass_execution_directx(7, 11))).to_equal(true)
+        expect(engine2d_glass_execution_on_device(engine2d_glass_execution_metal(7, 11))).to_equal(true)
+        step("CPU glass, a missing device and a failed dispatch do not")
+        expect(engine2d_glass_execution_on_device(engine2d_glass_execution_cpu())).to_equal(false)
+        expect(engine2d_glass_execution_on_device(engine2d_glass_execution_vulkan(0, 11))).to_equal(false)
+        expect(engine2d_glass_execution_on_device(engine2d_glass_execution_vulkan(7, 0))).to_equal(false)
+        expect(engine2d_glass_execution_on_device(engine2d_glass_execution_unavailable("x"))).to_equal(false)
+        step("a device name without an executed draw does not")
+        expect(engine2d_glass_execution_on_device(Engine2dGlassExecutionResult(
+            applied: false, execution_target: "vulkan-device-glass-v1",
+            backend_handle: 7, device_identity: 11, failure_reason: "x"))).to_equal(false)
+
+    it "gives the frame the name of the device path that drew it":
+        step("each target has its own kind and reason")
+        expect(_kind(0, 2, "vulkan-device-glass-v1", "device_readback", 7, 11)).to_equal("vulkan-device-composited-material|vulkan-device-glass-dispatch")
+        expect(_kind(0, 2, "directx-device-glass-v1", "device_readback", 7, 11)).to_equal("directx-device-composited-material|directx-device-glass-dispatch")
+        expect(_kind(0, 2, "metal-device-glass-v1", "device_readback", 7, 11)).to_equal("metal-device-composited-material|metal-device-glass-dispatch")
+
+    it "refuses Vulkan glass without the full proof":
+        step("missing or extra draws, CPU pixels, no handle, no device")
+        expect(_kind(0, 1, "vulkan-device-glass-v1", "device_readback", 7, 11)).to_equal("none|not_requested")
+        expect(_kind(1, 1, "vulkan-device-glass-v1", "device_readback", 7, 11)).to_equal("none|not_requested")
+        expect(_kind(0, 2, "vulkan-device-glass-v1", "cpu_mirror", 7, 11)).to_equal("none|not_requested")
+        expect(_kind(0, 2, "vulkan-device-glass-v1", "device_readback", 0, 11)).to_equal("none|not_requested")
+        expect(_kind(0, 2, "vulkan-device-glass-v1", "device_readback", 7, 0)).to_equal("none|not_requested")
+        expect(_kind(0, 2, "vulkan", "device_readback", 7, 11)).to_equal("none|not_requested")
+
+    it "is accepted by the window manager and is no host round trip":
+        step("kind and reason belong together")
+        for name in ["vulkan", "directx", "metal"]:
+            expect(wm_web_material_realization_valid("{name}-device-composited-material", "{name}-device-glass-dispatch")).to_equal(true)
+            expect(web_render_material_on_device("{name}-device-composited-material")).to_equal(true)
+        expect(wm_web_material_realization_valid("vulkan-device-composited-material", "metal-device-glass-dispatch")).to_equal(false)
+        expect(wm_web_material_realization_valid("solid-material", "cpu-raster-backdrop-sampling-unavailable")).to_equal(true)
+        expect(wm_web_material_realization_valid("cpu-composited-material", "native-device-backdrop-path-pending")).to_equal(true)
+        expect(wm_web_material_realization_valid("none", "not_requested")).to_equal(false)
+        expect(web_render_material_on_device("cpu-composited-material")).to_equal(false)
+        expect(web_render_material_on_device("solid-material")).to_equal(false)

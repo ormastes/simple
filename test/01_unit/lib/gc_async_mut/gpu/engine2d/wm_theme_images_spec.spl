@@ -1,0 +1,213 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/wm_theme_images.spl 80%
+"""Wallpaper of the window manager, painted from a theme's gradient layers.
+
+The expected pixels come from the CSS gradient formulas in floating point. The
+same formulas agree with a Chromium picture of the two themes at 1440x900,
+within one step per channel where nothing lies over the wallpaper.
+"""
+
+use std.spec.{describe, it, expect}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DRAW_IR_SOURCE_WM_SCENE, DrawIrCommand, DrawIrComposition, draw_ir_image_command, draw_ir_batch_with_source, draw_ir_composition, draw_ir_embedding_config, draw_ir_source_info}
+use common.ui.generated.glass_dark_theme_snapshot.{glass_dark_theme_render_snapshot}
+use common.ui.generated.glass_light_theme_snapshot.{glass_light_theme_render_snapshot}
+use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
+use common.ui.theme_app_glyph.{ThemeAppGlyph}
+use common.ui.theme_render_snapshot.{ThemeChromeSurface, ThemeDesktopChrome, ThemeGradientLayer, ThemeShadowLayer}
+use common.ui.window_scene_draw_ir.{wm_theme_wallpaper_uri}
+use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_unchecked, apply_theme_render_snapshot_to_wm_chrome, reset_wm_chrome_theme}
+use common.ui.wm_theme_chrome_draw_ir.{wm_theme_glyph_uri, wm_theme_shadow_commands, wm_theme_shadow_picture}
+use common.ui.wm_theme_chrome_layout.{WmChromeBox}
+use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages, wm_theme_glyph_pixels, wm_theme_shadow_pixels, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10, wm_theme_wallpaper_pixels}
+
+fn _liquid_layers() -> [ThemeGradientLayer]:
+    [
+        ThemeGradientLayer(angle_deg: 180, colors: [0x00FFFFFFu32, 0x4DFFFFFFu32], positions_permille: [620, 1000]),
+        ThemeGradientLayer(radial: true, circle: true, center_x_permille: 140, center_y_permille: 160, colors: [0x995AAAFFu32, 0x005AAAFFu32], positions_permille: [0, 400]),
+        ThemeGradientLayer(radial: true, circle: true, center_x_permille: 860, center_y_permille: 100, colors: [0x75BE96FFu32, 0x00BE96FFu32], positions_permille: [0, 380]),
+        ThemeGradientLayer(radial: true, circle: true, center_x_permille: 720, center_y_permille: 880, colors: [0x6B50DCC8u32, 0x0050DCC8u32], positions_permille: [0, 400]),
+        ThemeGradientLayer(radial: true, circle: true, center_x_permille: 220, center_y_permille: 900, colors: [0x5CFFAA82u32, 0x00FFAA82u32], positions_permille: [0, 320]),
+        ThemeGradientLayer(angle_deg: 160, colors: [0xFFF4F9FFu32, 0xFFE3EFFFu32, 0xFFE6F7F4u32], positions_permille: [0, 480, 1000])
+    ]
+
+fn _glass_layers() -> [ThemeGradientLayer]:
+    [
+        ThemeGradientLayer(angle_deg: 180, colors: [0x00FFFFFFu32, 0x4DFFFFFFu32], positions_permille: [620, 1000]),
+        ThemeGradientLayer(radial: true, center_x_permille: 200, center_y_permille: 0, colors: [0x70636EE6u32, 0x00636EE6u32], positions_permille: [0, 550]),
+        ThemeGradientLayer(radial: true, center_x_permille: 900, center_y_permille: 1000, colors: [0x66FFA060u32, 0x00FFA060u32], positions_permille: [0, 500]),
+        ThemeGradientLayer(angle_deg: 145, colors: [0xFFF4F3F0u32, 0xFFE6E9F2u32, 0xFFEEEBF3u32], positions_permille: [0, 550, 1000])
+    ]
+
+# Largest channel difference of two opaque colours.
+fn _difference(a: u32, b: u32) -> i32:
+    var worst = 0
+    for shift in [0u32, 8u32, 16u32, 24u32]:
+        val ca = ((a >> shift) & 0xFFu32) as i32
+        val cb = ((b >> shift) & 0xFFu32) as i32
+        val d = if ca > cb: ca - cb else: cb - ca
+        if d > worst:
+            worst = d
+    worst
+
+fn _shadow_frame(width: i32) -> DrawIrComposition:
+    val commands = wm_theme_shadow_commands(active_wm_theme_snapshot_unchecked(), "s", "focused", WmChromeBox(x: 100, y: 100, width: width, height: 400), 1)
+    draw_ir_composition("test", "test", DRAW_IR_BACKEND_CPU, [draw_ir_batch_with_source("shadow-1", DRAW_IR_BACKEND_CPU, draw_ir_embedding_config("s", "s", 0, 0, 1440, 900, 10, 1000, true), commands, draw_ir_source_info(DRAW_IR_SOURCE_WM_SCENE, "test", "", "", "", "", "test", "1"))])
+
+fn _glyph_frame(labels: [text]) -> DrawIrComposition:
+    var commands: [DrawIrCommand] = []
+    for label in labels:
+        commands.push(draw_ir_image_command("g", 0, 0, 16, 16, wm_theme_glyph_uri(active_wm_theme_snapshot_unchecked(), label, 1), []))
+    draw_ir_composition("test", "test", DRAW_IR_BACKEND_CPU, [draw_ir_batch_with_source("glyph-1", DRAW_IR_BACKEND_CPU, draw_ir_embedding_config("s", "s", 0, 0, 1440, 900, 10, 1000, true), commands, draw_ir_source_info(DRAW_IR_SOURCE_WM_SCENE, "test", "", "", "", "", "test", "1"))])
+
+# A buffer to paint over needs a name: the parameter is written to.
+fn _wallpaper(old: [u32], width: i32, height: i32, base: u32, layers: [ThemeGradientLayer]) -> [u32]:
+    var buffer: [u32] = []
+    for pixel in old:
+        buffer.push(pixel)
+    wm_theme_wallpaper_pixels(buffer, width, height, base, layers)
+
+describe "window manager theme images":
+    it "ends circles and ellipses at the farthest corner":
+        val circle = wm_theme_gradient_geometry_q10(ThemeGradientLayer(radial: true, circle: true, center_x_permille: 250, center_y_permille: 0), 400, 400)
+        expect(circle[0]).to_equal(102400)
+        expect(circle[1]).to_equal(0)
+        expect(circle[2]).to_equal(512000)
+        expect(circle[3]).to_equal(512000)
+        val ellipse = wm_theme_gradient_geometry_q10(ThemeGradientLayer(radial: true, center_x_permille: 0, center_y_permille: 0), 200, 100)
+        expect(ellipse[2]).to_equal(289630)
+        expect(ellipse[3]).to_equal(144815)
+
+    it "runs a linear layer along its angle":
+        val down = wm_theme_gradient_geometry_q10(ThemeGradientLayer(angle_deg: 180), 200, 100)
+        expect(down).to_equal([102400, 0, 102400, 102400])
+        val right = wm_theme_gradient_geometry_q10(ThemeGradientLayer(angle_deg: 90), 200, 100)
+        expect(right).to_equal([0, 51200, 204800, 51200])
+
+    it "paints the liquid wallpaper like the browser":
+        val out = _wallpaper([], 144, 90, 0xFFE3EFFFu32, _liquid_layers())
+        expect(out.len()).to_equal(12960)
+        expect(_difference(out[0], 0xFFBEDDFFu32) <= 2).to_be(true)
+        expect(_difference(out[143], 0xFFDBD7FFu32) <= 2).to_be(true)
+        expect(_difference(out[45 * 144 + 72], 0xFFDCEEFCu32) <= 2).to_be(true)
+        expect(_difference(out[89 * 144 + 30], 0xFFF2E7E3u32) <= 2).to_be(true)
+        expect(_difference(out[89 * 144 + 110], 0xFFCBF3EEu32) <= 2).to_be(true)
+
+    it "paints the glass wallpaper like the browser":
+        val out = _wallpaper([], 144, 90, 0xFFE6E9F2u32, _glass_layers())
+        expect(_difference(out[0], 0xFFC8CBEDu32) <= 2).to_be(true)
+        expect(_difference(out[143], 0xFFE7E9F2u32) <= 2).to_be(true)
+        expect(_difference(out[45 * 144 + 72], 0xFFDDDEEDu32) <= 2).to_be(true)
+        expect(_difference(out[89 * 144 + 30], 0xFFEEF0F6u32) <= 2).to_be(true)
+        expect(_difference(out[89 * 144 + 110], 0xFFF6E0D6u32) <= 2).to_be(true)
+
+    it "covers only what lies outside the arc of a content corner":
+        val edge = 12
+        val out = wm_theme_corner_pixels(edge, 12, 0, 0xFFEEF2FBu32)
+        expect(out.len()).to_equal(edge * edge * 4)
+        # The outermost pixel is the shell, the arc's centre shows the content.
+        expect(out[0]).to_equal(0xFFEEF2FBu32)
+        expect((out[(edge - 1) * edge * 2 + edge - 1] >> 24u32) as i32).to_equal(0)
+        # A square lower corner leaves the content alone.
+        expect((out[(edge * 2 - 1) * edge * 2] >> 24u32) as i32).to_equal(0)
+        # Where the content is cut away the window itself shows.
+        val cut = wm_theme_corner_pixels(edge, 12, 12, 0xFFEEF2FBu32, [2, 1])
+        expect((cut[(edge * 2 - 1) * edge * 2 + 1] >> 24u32) as i32).to_equal(0)
+        expect((cut[(edge * 2 - 1) * edge * 2 + 2] >> 24u32) as i32).to_equal(255)
+        expect((cut[(edge * 2 - 2) * edge * 2] >> 24u32) as i32).to_equal(0)
+        # Left and right are mirror images.
+        for y in 0..edge:
+            for x in 0..edge:
+                expect(out[y * edge * 2 + x]).to_equal(out[y * edge * 2 + edge * 2 - 1 - x])
+
+    it "leaves nothing of the old wallpaper in a reused buffer":
+        val fresh = _wallpaper([], 40, 70, 0xFFE3EFFFu32, _liquid_layers())
+        val used = _wallpaper([0xFF123456u32; 2800], 40, 70, 0xFFE3EFFFu32, _liquid_layers())
+        expect(used == fresh).to_be(true)
+
+    it "paints once per theme and size and nothing for other themes":
+        var images = WmThemeImages()
+        apply_theme_render_snapshot_to_wm_chrome(fluid_light_theme_render_snapshot())
+        expect(images.prepare(40, 30)).to_be(false)
+        var snapshot = liquid_light_theme_render_snapshot()
+        snapshot.chrome = ThemeDesktopChrome(present: true, wallpaper: _liquid_layers())
+        apply_theme_render_snapshot_to_wm_chrome(snapshot)
+        expect(images.prepare(40, 30)).to_be(true)
+        expect(images.prepare(40, 30)).to_be(true)
+        expect(images.paint_count).to_equal(1)
+        expect(images.images[0].image_uri).to_equal(wm_theme_wallpaper_uri(snapshot, 40, 30))
+        expect(images.images[0].pixels.len()).to_equal(1200)
+        expect(images.prepare(50, 30)).to_be(true)
+        expect(images.paint_count).to_equal(2)
+        expect(images.images[0].pixels.len()).to_equal(1500)
+        reset_wm_chrome_theme()
+
+    it "blurs a box as a Gaussian of half the CSS blur does":
+        # 200 x 200, radius 12, 0 8px 32px. Reference: the box in 8 x 8 samples
+        # per pixel, blurred with sigma 16 in floating point.
+        val surface = ThemeChromeSurface(radius_px: 12, shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 8, blur_radius_px: 32, spread_radius_px: 0, rgba: 0xFF000000u32, inset: false)])
+        val shot = wm_theme_shadow_picture(surface, 200, 200, 1)
+        val pixels = wm_theme_shadow_pixels([], surface, 200, 200, 1)
+        expect(pixels.len()).to_equal((shot.width * shot.height) as i64)
+        val points = [[40, 82, 80], [24, 16, 0], [44, 36, 22], [50, 42, 48], [117, 12, 3], [117, 38, 70], [117, 175, 195], [117, 179, 174], [117, 201, 46], [189, 181, 66], [117, 109, 255]]
+        for point in points:
+            val alpha = (pixels[point[1] * shot.width + point[0]] >> 24) as i32
+            val off = if alpha > point[2]: alpha - point[2] else: point[2] - alpha
+            expect(off).to_be_less_than(2)
+
+    it "draws a ring for a layer without blur":
+        val surface = ThemeChromeSurface(radius_px: 0, shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 0, blur_radius_px: 0, spread_radius_px: 1, rgba: 0x80FF0000u32, inset: false)])
+        val shot = wm_theme_shadow_picture(surface, 3, 3, 1)
+        val pixels = wm_theme_shadow_pixels([], surface, 3, 3, 1)
+        expect(pixels[0]).to_equal(0x80FF0000u32)
+        expect(pixels[shot.width * 4 + 4]).to_equal(0x80FF0000u32)
+
+    it "keeps the shadow pictures and overwrites them for the next theme":
+        val images = WmThemeImages()
+        apply_theme_render_snapshot_to_wm_chrome(glass_light_theme_render_snapshot())
+        expect(images.prepare_shadows(_shadow_frame(600)).len()).to_equal(1)
+        expect(images.prepare_shadows(_shadow_frame(900)).len()).to_equal(1)
+        expect(images.paint_count).to_equal(1)
+        val first = images.shadows.len()
+        apply_theme_render_snapshot_to_wm_chrome(glass_dark_theme_render_snapshot())
+        expect(images.prepare_shadows(_shadow_frame(600)).len()).to_equal(1)
+        expect(images.paint_count).to_equal(2)
+        expect(images.shadows.len()).to_equal(first)
+        # A window narrower than two corners has its own picture, same buffer.
+        expect(images.prepare_shadows(_shadow_frame(90)).len()).to_equal(1)
+        expect(images.prepare_shadows(_shadow_frame(91)).len()).to_equal(1)
+        expect(images.shadows.len()).to_equal(first)
+        reset_wm_chrome_theme()
+
+    it "draws a glyph's line with round ends":
+        # 2 px wide, from 4 to 12 px along the middle of a 16 px box.
+        val line = ThemeAppGlyph(ok: true, points: [1024, 2048, 3072, 2048], counts: [2])
+        val pixels = wm_theme_glyph_pixels([], line, 16, 512, 0xFF102030u32)
+        expect(pixels.len()).to_equal(256)
+        expect(pixels[7 * 16 + 4]).to_equal(0xFF102030u32)
+        expect(pixels[8 * 16 + 11]).to_equal(0xFF102030u32)
+        # Half a pixel past the end on both axes: 181 of 256 from the line.
+        expect(pixels[7 * 16 + 3]).to_equal(0xCA102030u32)
+        expect(pixels[7 * 16 + 2]).to_equal(0u32)
+        expect(pixels[6 * 16 + 8]).to_equal(0u32)
+        # Two equal points are a dot; an empty glyph leaves nothing behind.
+        val dot = wm_theme_glyph_pixels(pixels, ThemeAppGlyph(ok: true, points: [2048, 2048, 2048, 2048], counts: [2]), 16, 512, 0xFF102030u32)
+        expect(dot[7 * 16 + 7]).to_equal(0xCA102030u32)
+        expect(dot[7 * 16 + 4]).to_equal(0u32)
+        expect(wm_theme_glyph_pixels(dot, ThemeAppGlyph(), 16, 512, 0xFF102030u32)[7 * 16 + 7]).to_equal(0u32)
+
+    it "keeps one picture per app glyph and overwrites them":
+        val images = WmThemeImages()
+        apply_theme_render_snapshot_to_wm_chrome(liquid_light_theme_render_snapshot())
+        # Two editors share a picture; an unknown app has the default one.
+        expect(images.prepare_glyphs(_glyph_frame(["Editor", "Text Editor", "Zebra"])).len()).to_equal(2)
+        expect(images.prepare_glyphs(_glyph_frame(["Editor", "Quagga"])).len()).to_equal(2)
+        expect(images.paint_count).to_equal(2)
+        expect(images.glyphs[0].pixels == images.glyphs[1].pixels).to_equal(false)
+        apply_theme_render_snapshot_to_wm_chrome(liquid_dark_theme_render_snapshot())
+        expect(images.prepare_glyphs(_glyph_frame(["Editor", "Zebra"])).len()).to_equal(2)
+        expect(images.glyphs.len()).to_equal(2)
+        expect(images.paint_count).to_equal(4)
+        apply_theme_render_snapshot_to_wm_chrome(fluid_light_theme_render_snapshot())
+        expect(wm_theme_glyph_uri(fluid_light_theme_render_snapshot(), "Editor", 1)).to_equal("")
+        reset_wm_chrome_theme()

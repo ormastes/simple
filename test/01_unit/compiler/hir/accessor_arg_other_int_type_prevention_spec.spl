@@ -1,0 +1,96 @@
+"""
+# Accessor argument type-alias and optional-slot prevention
+
+Prevention for seed_jit_accepts_accessor_argument_other_int_type_2026-12-23.
+Verifies that:
+- Type aliases of plain types (`type Count = i64`) refuse direct array
+  accessor arguments in both JIT and interpreter (including cross-width `[u8]`
+  and forward callees).
+- Type aliases of optional types (`type MaybeCount = i64?`), plain optional
+  slots (`i64?`), generic slots (`T`), and explicit `.unwrap()` / `??` remain
+  accepted and yield exact values in both JIT and interpreter.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, file_exists, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+type AccPlainInt = i64
+type AccMaybeInt = i64?
+
+fn take_plain_alias(n: AccPlainInt) -> i64:
+    n + 1
+
+fn take_opt_alias(n: AccMaybeInt) -> i64:
+    n ?? 9
+
+fn take_opt(n: i64?) -> i64:
+    n ?? 9
+
+fn take_generic<T>(x: T) -> i64:
+    1
+
+fn write_case(label: text, source: text) -> text:
+    val dir = "build/tmp/accessor_prev_{label}_{getpid()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    val path = dir + "/main.spl"
+    expect(file_write(path, source)).to_equal(true)
+    path
+
+fn run_lane(mode: text, path: text) -> (text, i32):
+    val bin = env_get("SIMPLE_BINARY") ?? ""
+    expect(bin).to_not_equal("")
+    expect(file_exists(bin)).to_equal(true)
+    if mode == "jit":
+        val (out, err, code) = process_run_timeout(
+            "/usr/bin/env",
+            ["SIMPLE_JIT_STRICT=1", bin, "run", "--mode=jit", path],
+            60000
+        )
+        return ((out + err).replace("\r\n", "\n"), code)
+    val (out, err, code) = process_run_timeout(
+        bin,
+        ["run", "--mode=interpreter", path],
+        60000
+    )
+    ((out + err).replace("\r\n", "\n"), code)
+
+describe "seed_jit_accepts_accessor_argument_other_int_type_2026-12-23 prevention":
+    it "refuses direct accessor arguments into plain float and plain type-alias slots on both JIT and interpreter":
+        val src_cross = "type AccPlainInt = i64\nfn take(n: AccPlainInt) -> i64:\n    n + 1\nfn main():\n    var bytes: [u8] = [5]\n    print take(bytes.pop())\n"
+        val src_same = "type AccPlainInt = i64\nfn take(n: AccPlainInt) -> i64:\n    n + 1\nfn main():\n    val xs: [i64] = [5]\n    print take(xs.last())\n"
+        val src_f64 = "fn take_f(x: f64) -> f64:\n    x + 1.0\nfn main():\n    var bytes: [u8] = [5]\n    print take_f(bytes.pop())\n"
+        val src_f32 = "fn take_f32(x: f32) -> f32:\n    x\nfn main():\n    var fs: [f64] = [2.5]\n    print take_f32(fs.pop())\n"
+        val src_real = "type AccReal = f64\nfn take_r(x: AccReal) -> f64:\n    x + 1.0\nfn main():\n    var bytes: [u8] = [5]\n    print take_r(bytes.pop())\n"
+        val p_cross = write_case("alias_cross", src_cross)
+        val p_same = write_case("alias_same", src_same)
+        val p_f64 = write_case("u8_to_f64", src_f64)
+        val p_f32 = write_case("f64_to_f32", src_f32)
+        val p_real = write_case("alias_real", src_real)
+        for path in [p_cross, p_same, p_f64, p_f32, p_real]:
+            for mode in ["interpreter", "jit"]:
+                val (log, code) = run_lane(mode, path)
+                expect(code).to_not_equal(0)
+                expect(log).to_contain("argument type mismatch at 0")
+
+    it "accepts optional aliases, T? slots (including cross-numeric f64?), generic slots, and explicit unwrap or coalesce":
+        var full: [i64] = [5]
+        var empty: [i64] = []
+        expect(take_opt_alias(full.pop())).to_equal(5)
+        expect(take_opt_alias(empty.pop())).to_equal(9)
+
+        var full2: [i64] = [7]
+        expect(take_opt(full2.pop())).to_equal(7)
+        expect(take_generic(full2.pop())).to_equal(1)
+
+        var bytes: [u8] = [5u8]
+        expect(take_plain_alias(bytes.pop().unwrap() as i64)).to_equal(6)
+        expect(take_plain_alias((bytes.pop() ?? 2u8) as i64)).to_equal(3)
+
+        val ok_src = "type AccPlainInt = i64\ntype AccMaybeInt = i64?\nfn take(n: AccPlainInt) -> i64:\n    n + 1\nfn keep(n: AccMaybeInt) -> i64:\n    n ?? 9\nfn take_opt_f(x: f64?) -> f64:\n    x ?? 9.5\nfn main():\n    var full: [i64] = [5]\n    var empty: [i64] = []\n    var bytes: [u8] = [5u8]\n    var u8_full: [u8] = [5u8]\n    var u8_empty: [u8] = []\n    val a = keep(full.pop())\n    val b = keep(empty.pop())\n    val c = take(bytes.pop().unwrap() as i64)\n    val d = take((bytes.pop() ?? 2u8) as i64)\n    val e = take_opt_f(u8_full.pop())\n    val f = take_opt_f(u8_empty.pop())\n    print \"{{a}} {{b}} {{c}} {{d}} {{e}} {{f}}\"\n"
+        val p_ok = write_case("ok_forms", ok_src)
+        for mode in ["interpreter", "jit"]:
+            val (out, code) = run_lane(mode, p_ok)
+            expect(code).to_equal(0)
+            expect(out).to_contain("5 9 6 3 5.0 9.5")

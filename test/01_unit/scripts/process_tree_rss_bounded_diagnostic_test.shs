@@ -62,6 +62,13 @@ my %fixture = (
 for my $path ($parent_path, "$parent_path/supervisor", "$parent_path/worker") {
  $fixture{"$path/cgroup.type"} = 'domain';
 }
+# Real bounded_read contract for vanished paths: allowed only when opted in.
+use File::Temp qw(tempdir);
+my $missing_dir = tempdir(CLEANUP => 1);
+my $missing_cgroup = "$missing_dir/missing-cgroup";
+defined(bounded_read($missing_cgroup, 0, 1)) and die 'vanished path with allow_vanished must return undef';
+eval { bounded_read($missing_cgroup, 0, 0); 1 } and die 'vanished path without allow_vanished must die';
+
 my $directory_identity = '10:100';
 {
  no warnings 'redefine';
@@ -88,6 +95,50 @@ for my $case (@bad) {
 $directory_identity = '10:101';
 eval { verify_independent_cgroup(); 1 } and die 'replaced parent accepted';
 print "PASS: real proof policy rejects limit, identity, domain, controller, OOM, mount and membership mutations\n";
+
+# Member exit vs live escape vs self disappearance during verify_independent_cgroup.
+$directory_identity = '10:100';
+$independent_cgroup_identity = undef;
+$independent_checks = 0;
+my $member_all = {
+ 4242 => { parent => $$, group => 4242, session => 4242, rss => 0, zombie => 0, identity => 't1' },
+ 4244 => { parent => $$, group => 4244, session => 4244, rss => 0, zombie => 0, identity => 't2' },
+};
+{
+ no warnings 'redefine';
+ local $fixture{'/proc/4244/cgroup'} = "0::$relative_path/worker";
+ local *bounded_read = sub {
+  my ($p, $prot, $allow_vanished) = @_;
+  if ($p eq '/proc/4242/cgroup') {
+   $allow_vanished or die "member exit read must opt into allow_vanished";
+   return undef;
+  }
+  if ($p eq "/proc/$$/cgroup") {
+   !$allow_vanished or die "self cgroup read must never allow vanished";
+  }
+  exists($fixture{$p}) or die "missing fixture $p";
+  return $fixture{$p};
+ };
+ local *members = sub { return (4242, 4244) };
+ verify_independent_cgroup($member_all);
+ $independent_checks == 1 or die 'exited member caused verify_independent_cgroup failure';
+ # A live member outside the parent must still fail closed.
+ local $fixture{'/proc/4243/cgroup'} = '0::/unbounded/worker';
+ local *members = sub { return (4243) };
+ eval { verify_independent_cgroup({ 4243 => { parent => $$, group => 4243, zombie => 0, identity => 't3' } }); 1 }
+  and die 'escaped live member accepted';
+ $@ =~ /process 4243 is outside the independent parent/ or die "unexpected escape error: $@";
+ # Empty cgroup read on a live member must fail closed (proc_task_exited returns 0).
+ local $fixture{'/proc/4245/cgroup'} = '';
+ local *members = sub { return (4245) };
+ local *proc_task_exited = sub { return 0 };
+ eval { verify_independent_cgroup({ 4245 => { parent => $$, group => 4245, zombie => 0, identity => 't4' } }); 1 }
+  and die 'empty cgroup on live member accepted';
+ # Empty cgroup read on an exited member is skipped (proc_task_exited returns 1).
+ local *proc_task_exited = sub { return 1 };
+ verify_independent_cgroup({ 4245 => { parent => $$, group => 4245, zombie => 0, identity => 't4' } });
+}
+print "PASS: verify_independent_cgroup skips exited members and keeps live escapes and self fatal\n";
 '''
 program = tmp / 'proof.pl'
 program.write_text(prefix + probe)

@@ -331,9 +331,9 @@ fn bound_push_result_copies_exactly_when_the_copy_is_released() {
         // Elements the block-end release does not cover.
         ("fn f(p: [text]) -> i64:\n    var s = p.push(\"x\")\n    s.push(\"y\")\n    s.len()\n".into(), 0),
         ("fn f(p: [[i64]]) -> i64:\n    var s = p.push([1])\n    s.push([2])\n    s.len()\n".into(), 0),
-        // Todo #1001: a discarded unbound scalar push chain copies once and
-        // frees the throwaway copy immediately (p keeps only its own push).
-        ("fn f(p: [i64]) -> i64:\n    p.push(1).push(2)\n    p.len()\n".into(), 1),
+        // seed_chained_list_change_loses_the_second_2026-12-26: a discarded
+        // unbound push chain mutates `p` in place with zero copies/frees.
+        ("fn f(p: [i64]) -> i64:\n    p.push(1).push(2)\n    p.len()\n".into(), 0),
         // Write-back keeps 0 copies (linear loop).
         ("fn f(n: i64) -> i64:\n    var r: [i64] = []\n    var i = 0\n    while i < n:\n        r = r.push(i)\n        r = r.push(i).push(i)\n        i = i + 1\n    r.len()\n".into(), 0),
         // Field stores never copy a push result: same slot through an index
@@ -349,11 +349,11 @@ fn bound_push_result_copies_exactly_when_the_copy_is_released() {
         // A lane with no block-end release never copies.
         assert_eq!(copies_in(&lower(src, false), "f"), 0, "non-JIT: {src}");
     }
-    // Todo #1001: a returned unbound scalar push chain copies once so `p`
-    // keeps only its own push; the caller receives the copy (0 frees inside f).
+    // seed_chained_list_change_loses_the_second_2026-12-26: a returned unbound
+    // push chain mutates `p` in place with zero copies/frees inside f.
     let ret_chain = "fn f(p: [i64]) -> [i64]:\n    p.push(1).push(2)\n";
     let ret_mir = lower(ret_chain, true);
-    assert_eq!((copies_in(&ret_mir, "f"), frees_in(&ret_mir, "f")), (1, 0), "{ret_chain}");
+    assert_eq!((copies_in(&ret_mir, "f"), frees_in(&ret_mir, "f")), (0, 0), "{ret_chain}");
     assert_eq!(copies_in(&lower(ret_chain, false), "f"), 0, "non-JIT: {ret_chain}");
     // The uncopied `result` of `hp` is the caller's own buffer: `hp` is not a
     // fresh-array factory, so its caller frees nothing.
@@ -478,7 +478,9 @@ fn group_a_packed_for_and_overloaded_fresh_call() {
     let packed = "fn f() -> i64:\n    val a: [u64] = [1, 2]\n    var s = 0\n    for v in a:\n        s = s + (v as i64)\n    s\n";
     assert!(frees_in(&lower(packed, true), "f") <= 1, "{packed}");
     let overloaded = "fn mk(n: i64) -> [i64]:\n    [n]\n\nfn mk(n: i64, m: i64) -> [i64]:\n    [n, m]\n\nfn f(n: i64) -> i64:\n    var a: [i64] = [n]\n    a = mk(n, n)\n    a.len()\n";
-    let frees = frees_in(&lower(overloaded, true), "f");
+    let frees = crate::impl_duplicate_check::with_duplicate_function_check_level("off", || {
+        frees_in(&lower(overloaded, true), "f")
+    });
     assert!(frees == 0 || frees == 2, "{overloaded}: {frees}");
 }
 
@@ -1427,7 +1429,7 @@ fn keeps_span_that_write_span_does_not_only_borrow() {
     let src = "fn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    g_keep = span\n    sw.buf.write_span(span, 0, 0, 4)\n";
     assert_eq!(jit_method_frees(src, "f"), 0);
     // Not the source position.
-    let src = "fn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    span.write_span(sw.buf, 0, 0, 4)\n";
+    let src = "fn f(sw: Sw, c: u32) -> i64:\n    var span = [c; 4]\n    span.write_span(sw.buf, 0, 0, 4)\n";
     assert_eq!(jit_method_frees(src, "f"), 0);
     // A class with its own `write_span` that keeps the source.
     let src = "class Kp:\n    kept: [u32]\n\n    me write_span(src: [u32], a: i64, b: i64, n: i64) -> i64:\n        self.kept = src\n        n\n\nfn f(kp: Kp, c: u32) -> i64:\n    val span = [c; 4]\n    kp.write_span(span, 0, 0, 4)\n";
@@ -1445,4 +1447,20 @@ fn keeps_span_outside_the_write_span_source_shape() {
     // A method declared on the array type turns the rule off.
     let src = "impl Array:\n    fn write_span(src: [u32], a: i64, b: i64, n: i64) -> i64:\n        n\n\nfn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    sw.buf.write_span(span, 0, 0, 4)\n";
     assert_eq!(jit_method_frees(src, "f"), 0);
+}
+
+/// Every Metal call passes a fresh list to `spl_wffi_call_i64`, which only
+/// copies the integers out of it. Any other extern, and a user function of
+/// that name, may keep the list.
+#[test]
+fn releases_the_argument_list_of_a_dynamic_i64_call() {
+    let f = "fn f(p: i64, n: i64) -> i64:\n    val xs = [n, 1]\n    val r = NAME(p, xs, 2)\n    r\n";
+    let with = |decl: &str, name: &str| frees_in(&lower(&format!("{decl}\n{}", f.replace("NAME", name)), true), "f");
+    let sig = "(fptr: i64, args: [i64], nargs: i64) -> i64";
+    assert_eq!(with(&format!("extern fn spl_wffi_call_i64{sig}\n"), "spl_wffi_call_i64"), 1);
+    assert_eq!(with(&format!("extern fn some_other_call{sig}\n"), "some_other_call"), 0);
+    assert_eq!(
+        with(&format!("fn spl_wffi_call_i64{sig}:\n    g_slot = args\n    1\n"), "spl_wffi_call_i64"),
+        0
+    );
 }

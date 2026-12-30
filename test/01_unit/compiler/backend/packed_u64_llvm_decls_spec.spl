@@ -1,0 +1,97 @@
+# @tag: unit, compiler, backend
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# Regression spec for native_u64_array_store_ge_2pow60_leaks_box_2026-12-23:
+# LLVM declarations and dense-array fast path for packed [u64] allocation and store.
+
+use std.spec.{describe, it, expect}
+use compiler.backend.{MirToLlvm}
+use compiler.backend._MirToLlvm.core_codegen.{llvm_first_duplicate_ssa_def}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+fn make_u64_fn(origin: MirCallOrigin) -> MirFunction:
+    val l_cap = LocalId(id: 0)
+    val l_arr = LocalId(id: 1)
+    val l_idx = LocalId(id: 2)
+    val l_val = LocalId(id: 3)
+    val l_set = LocalId(id: 4)
+    val arr_ty = MirType.ptr(MirType.i64(), false)
+    val new_op = MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_new_with_cap_u64"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: arr_ty, is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+    val set_op = MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_typed_words_u64_set"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [arr_ty, MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+    val call_new = MirInst(kind: MirInstKind.Call(Some(l_arr), new_op, [mir_operand_copy(l_cap)]), span: None)
+    val call_set = MirInst(kind: MirInstKind.Call(Some(l_set), set_op, [mir_operand_copy(l_arr), mir_operand_copy(l_idx), mir_operand_copy(l_val)]), span: None)
+    val block = MirBlock(
+        id: BlockId.entry(),
+        label: Some("entry"),
+        instructions: [call_new, call_set],
+        terminator: MirTerminator.Ret(Some(mir_operand_copy(l_set)))
+    )
+    MirFunction(
+        symbol: SymbolId(id: 1),
+        name: "u64_packed_store_kernel",
+        signature: MirSignature(params: [MirType.i64(), arr_ty, MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false),
+        locals: [
+            MirLocal(id: l_cap, name: Some("cap"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: l_arr, name: Some("arr"), type_: arr_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_idx, name: Some("idx"), type_: MirType.i64(), kind: LocalKind.Arg(2), is_ghost: false),
+            MirLocal(id: l_val, name: Some("val"), type_: MirType.i64(), kind: LocalKind.Arg(3), is_ghost: false),
+            MirLocal(id: l_set, name: Some("ok"), type_: MirType(kind: MirTypeKind.I8), kind: LocalKind.Temp, is_ghost: false)
+        ],
+        blocks: [block],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+
+fn make_u64_ir(debug: bool) -> text:
+    val func = make_u64_fn(MirCallOrigin.Runtime)
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[func.symbol] = func
+    val module = MirModule(name: "packed_u64_llvm_test", functions: functions, statics: {}, constants: {}, types: {})
+    var translator = MirToLlvm.create("packed_u64_llvm_test", CodegenTarget.X86_64, None)
+    if debug:
+        translator.enable_debug_info()
+    translator.translate_module(module)
+
+describe "packed u64 LLVM declarations and dense store fast path":
+    it "emits declarations and routes rt_typed_words_u64_set through simple.dense.u64_set":
+        val ir = make_u64_ir(false)
+        expect(llvm_first_duplicate_ssa_def(ir)).to_equal("")
+        expect(ir).to_contain("declare ptr @rt_array_new_with_cap_u64(i64) nounwind willreturn")
+        expect(ir).to_contain("declare i8 @rt_typed_words_u64_set(ptr, i64, i64) nounwind willreturn")
+        expect(ir).to_contain("define private i8 @simple.dense.u64_set(ptr %arr, i64 %idx, i64 %val) alwaysinline nounwind willreturn {")
+        expect(ir).to_contain("%fl_mask = and i8 %fl, -104")
+        expect(ir).to_contain("%is_u64 = icmp eq i8 %fl_mask, 16")
+        expect(ir).to_contain("call i8 @simple.dense.u64_set(")
+        expect(ir).to_contain("call i8 @rt_typed_words_u64_set(ptr %arr, i64 %idx, i64 %val) cold")
+
+    it "keeps direct rt_typed_words_u64_set call when debug info is enabled":
+        val ir = make_u64_ir(true)
+        expect(llvm_first_duplicate_ssa_def(ir)).to_equal("")
+        expect(ir.contains("@simple.dense.u64_set")).to_equal(false)
+        expect(ir).to_contain("call i8 @rt_typed_words_u64_set(")

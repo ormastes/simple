@@ -1,0 +1,63 @@
+# @req REQ-ORCH-NETBOOT-002
+# @cover src/lib/common/contracts/orchestration/netboot_dhcp_pxe_v1.spl
+use std.spec.{describe, it, expect}
+use std.common.contracts.orchestration.netboot_dhcp_pxe_v1.{
+    DhcpServerConfigV1,
+    DHCP_MSG_OFFER_V1, DHCP_MSG_ACK_V1, DHCP_OPT_BOOTFILE_NAME_V1,
+    DHCP_OPT_MSG_TYPE_V1, DHCP_OPT_CLIENT_ARCH_V1,
+    dhcp_build_discover_v1, dhcp_encode_packet_v1, dhcp_parse_packet_v1,
+    dhcp_option_client_arch_v1, dhcp_option_msg_type_v1,
+    dhcp_option_text_v1, dhcp_is_ipxe_client_v1,
+    dhcp_build_reply_v1
+}
+
+fn _lab_cfg(allow_bios: bool) -> DhcpServerConfigV1:
+    DhcpServerConfigV1(
+        server_ip: "192.0.2.10",
+        offered_ip: "192.0.2.101",
+        subnet_mask: "255.255.255.0",
+        router_ip: "192.0.2.1",
+        lease_seconds: 600,
+        next_server_ip: "192.0.2.10",
+        tftp_server_name: "lab-boot",
+        bios_bootfile: "undionly.kpxe",
+        efi_x64_bootfile: "ipxe-x86_64.efi",
+        efi_arm64_bootfile: "ipxe-arm64.efi",
+        uefi_http_boot_url: "https://192.0.2.10/boot/ipxe.efi",
+        ipxe_script_url: "https://192.0.2.10/boot/menu.ipxe",
+        allow_legacy_bios: allow_bios
+    )
+
+describe "netboot_dhcp_pxe_v1 wire codec":
+    it "round-trips DHCPDISCOVER with IANA Option 93 and responds with DHCPOFFER":
+        val disc = dhcp_build_discover_v1(0x12345678, "52:54:00:12:34:56", 0x0007, "", "PXEClient:Arch:00007").unwrap()
+        val wire = dhcp_encode_packet_v1(disc).unwrap()
+        val parsed = dhcp_parse_packet_v1(wire).unwrap()
+        expect(parsed.xid).to_equal(0x12345678)
+        expect(dhcp_option_client_arch_v1(parsed).unwrap()).to_equal(0x0007)
+        val offer = dhcp_build_reply_v1(parsed, _lab_cfg(false), false).unwrap()
+        expect(dhcp_option_msg_type_v1(offer).unwrap()).to_equal(DHCP_MSG_OFFER_V1)
+        expect(offer.yiaddr).to_equal("192.0.2.101")
+        expect(offer.file).to_equal("ipxe-x86_64.efi")
+
+    it "prevents iPXE chainload loop by serving script URL for Option 77 iPXE":
+        val disc = dhcp_build_discover_v1(0x2222, "52:54:00:12:34:56", 0x0007, "iPXE", "PXEClient").unwrap()
+        expect(dhcp_is_ipxe_client_v1(disc)).to_equal(true)
+        val offer = dhcp_build_reply_v1(disc, _lab_cfg(false), true).unwrap()
+        expect(offer.yiaddr).to_equal("0.0.0.0")
+        expect(dhcp_option_text_v1(offer, DHCP_OPT_BOOTFILE_NAME_V1)).to_equal("https://192.0.2.10/boot/menu.ipxe")
+
+    it "selects UEFI HTTP Boot URL for Option 93 0x0010 and 0x0013 and ARM64 for 0x000b":
+        val http_disc = dhcp_build_discover_v1(1, "52:54:00:11:22:33", 0x0010, "", "HTTPClient:Arch:00016").unwrap()
+        val http_offer = dhcp_build_reply_v1(http_disc, _lab_cfg(false), false).unwrap()
+        expect(http_offer.file).to_equal("https://192.0.2.10/boot/ipxe.efi")
+        val arm_disc = dhcp_build_discover_v1(2, "52:54:00:11:22:33", 0x000b, "", "PXEClient").unwrap()
+        val arm_offer = dhcp_build_reply_v1(arm_disc, _lab_cfg(false), false).unwrap()
+        expect(arm_offer.file).to_equal("ipxe-arm64.efi")
+
+    it "rejects legacy BIOS when disallowed and rejects bad magic cookie":
+        val bios_disc = dhcp_build_discover_v1(3, "52:54:00:11:22:33", 0x0000, "", "PXEClient").unwrap()
+        expect(dhcp_build_reply_v1(bios_disc, _lab_cfg(false), false).is_err()).to_equal(true)
+        expect(dhcp_build_reply_v1(bios_disc, _lab_cfg(true), false).unwrap().file).to_equal("undionly.kpxe")
+        var bad: [u8] = [0u8; 245]
+        expect(dhcp_parse_packet_v1(bad).is_err()).to_equal(true)

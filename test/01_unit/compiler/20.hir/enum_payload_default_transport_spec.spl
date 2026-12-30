@@ -1,0 +1,42 @@
+# Tracks: doc/08_tracking/bug/enum_named_payload_default_dropped_2026_10_16.md
+"""
+# A default written on a named enum payload field reaches HIR
+
+Parses real source and lowers it; no AST or HIR is built by hand.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+
+fn payload_defaults(src: text) -> text:
+    val parsed = parse_full_frontend(src, "enum_payload_defaults.spl", "enum_payload_defaults", Logger(level: 0))
+    var lowering = HirLowering.with_filename("enum_payload_defaults.spl")
+    val hir = lowering.lower_module(parsed)
+    if lowering.errors.len() != 0: return "hir errors"
+    var out = ""
+    for raw_enum in hir.enums.values():
+        val enum_def: HirEnum = raw_enum
+        if enum_def.name != "Payload": continue
+        for raw_variant in enum_def.variants:
+            val variant: HirVariant = raw_variant
+            match variant.kind:
+                case HirVariantKind.Struct(fields):
+                    for field in fields:
+                        var shown = "none"
+                        if field.has_default:
+                            match field.default.kind:
+                                case HirExprKind.IntLit(value, _): shown = value.to_text()
+                                case _: shown = "other"
+                        out = out + variant.name + "." + field.name + "=" + shown + ";"
+                case _: out = out + variant.name + ";"
+    out
+
+describe "enum payload defaults through the flat parser and HIR":
+    it "keeps the default of a named payload field and the absence of one":
+        val src = "enum Payload:\n    First(required: text, value: i64 = 9)\n"
+        expect(payload_defaults(src)).to_equal("First.required=none;First.value=9;")

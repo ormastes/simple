@@ -1,0 +1,234 @@
+#!/bin/sh
+# Selftest (Windows Git Bash only): Stage 3 materialized consumer must
+#  (1) accept a real NTFS directory junction (src/app/t32_demo -> ../../examples/t32_demo,
+#      kind=directory, 0xA0000003) alongside a normal file hardlink (kind=file);
+#  (2) succeed when TMPDIR resides on a different Windows volume from STAGE3_OUTPUT
+#      (e.g. C:\ temp -> D:\ output) without throwing publication.parent-or-volume,
+#      leaving no .stage3-snapshot.*.tmp sibling behind, while PublishSnapshot
+#      itself still refuses direct cross-volume renames fail-closed;
+#  (3) keep dirty_fingerprint identical when output lives inside the repo root
+#      (staging happens only after AuditTree and Inventory finish);
+#  (4) fail closed on negative escape tests:
+#      - target escaping repo root (receipt.target-escape),
+#      - directory junction retargeted outside repo (identity.volume-file-id.mismatch),
+#      - STAGE3_OUTPUT under a directory-junction parent (ancestor.reparse).
+set -u
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) echo "SKIP — not Windows"; exit 0 ;; esac
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+. "$root/scripts/check/lib/bootstrap-stage3/authority.shs"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+rm_junction() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        _pw=$(cygpath -aw "$1") || return 0
+        powershell -NoProfile -NonInteractive -Command "if ([IO.Directory]::Exists('$_pw')) { [IO.Directory]::Delete('$_pw', \$false) }" >/dev/null 2>&1 || :
+    fi
+}
+
+# Pick output volume: prefer D:\ when available so we exercise a genuine
+# cross-volume TMPDIR (C:\) -> output (D:\) path when LOCALAPPDATA is on C:\.
+use_cross_vol=0
+c_tmp_base=""
+if [ -d /d ] && [ -n "${LOCALAPPDATA:-}" ]; then
+    c_tmp_win=$(cygpath -aw "$LOCALAPPDATA/Temp")
+    case "$c_tmp_win" in
+        [Cc]:\\*)
+            use_cross_vol=1
+            base="/d/stage3-mat-junc-test-$$"
+            c_tmp_base="$(cygpath -u "$LOCALAPPDATA")/Temp/stage3-mat-ctmp-$$"
+            mkdir -p "$c_tmp_base" || fail "cannot create C: temp dir"
+            ;;
+        *)
+            base=$(mktemp -d "${TMPDIR:-/tmp}/stage3-mat-junc-test.XXXXXX") || fail "cannot create base dir"
+            ;;
+    esac
+else
+    base=$(mktemp -d "${TMPDIR:-/tmp}/stage3-mat-junc-test.XXXXXX") || fail "cannot create base dir"
+fi
+mkdir -p "$base" || fail "cannot create base dir"
+repo="$base/repo"
+outside_dir="$base/outside_dir"
+junc_parent_real="$base/out_parent_real"
+junc_parent_link="$base/out_parent_junc"
+
+cleanup() {
+    rm_junction "$repo/src/app/t32_demo"
+    rm_junction "$junc_parent_link"
+    rm -rf -- "$base"
+    if [ -n "$c_tmp_base" ]; then rm -rf -- "$c_tmp_base"; fi
+}
+trap cleanup EXIT HUP INT TERM
+
+# Build disposable repo with one directory link + one file link.
+mkdir -p "$repo/scripts/setup" "$repo/src/app" "$repo/examples/t32_demo" "$outside_dir" "$junc_parent_real" || fail "mkdir fixture"
+cp "$root/scripts/setup/materialize-symlinks-windows.shs" \
+   "$root/scripts/setup/windows-materialized-pending-policy.tsv" \
+   "$repo/scripts/setup/" || fail "copy producer"
+printf 't32 payload\n' >"$repo/examples/t32_demo/main.spl"
+printf 'outside payload\n' >"$outside_dir/secret.txt"
+printf 'file payload\n' >"$repo/target.txt"
+printf '../../examples/t32_demo' >"$repo/src/app/t32_demo"
+printf 'target.txt' >"$repo/alias_file"
+git -c core.longpaths=true -C "$repo" init -q || fail "git init"
+git -C "$repo" config core.symlinks false
+git -C "$repo" config core.autocrlf false
+git -C "$repo" config core.longpaths true
+git -C "$repo" add scripts examples target.txt src/app/t32_demo alias_file || fail "git add"
+for link in src/app/t32_demo alias_file; do
+    blob=$(git -C "$repo" hash-object -w -- "$repo/$link") || fail "hash-object $link"
+    git -C "$repo" update-index --cacheinfo "120000,$blob,$link" || fail "update-index $link"
+done
+tree=$(git -C "$repo" write-tree) || fail "write-tree"
+head=$(printf 'junction fixture\n' | GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@e GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@e git -C "$repo" commit-tree "$tree") || fail "commit-tree"
+git -C "$repo" update-ref HEAD "$head" || fail "update-ref"
+
+receipt="$base/receipt.env"
+/usr/bin/sh "$repo/scripts/setup/materialize-symlinks-windows.shs" --strict-missing --receipt "$receipt" "$repo" >"$base/mat.out" 2>"$base/mat.err" || {
+    cat "$base/mat.err" >&2
+    fail "materialize-symlinks-windows.shs failed"
+}
+grep -qx 'failed=0' "$receipt" || fail "expected failed=0 in receipt"
+grep -qx 'record_count=2' "$receipt" || fail "expected record_count=2 in receipt"
+grep -q 'kind=directory|state=created' "$receipt" || fail "missing directory junction record"
+grep -q 'kind=file|state=created' "$receipt" || fail "missing file hardlink record"
+
+# (1) + (2) Accept junction + file hardlink, with cross-volume TMPDIR when available.
+consumer_tmp="${c_tmp_base:-$base}"
+out_outside="$base/state-outside.env"
+TMPDIR="$consumer_tmp" bootstrap_stage3_materialized_git_state "$repo" "$out_outside" "$receipt" >"$base/c1.out" 2>"$base/c1.err" || {
+    cat "$base/c1.err" >&2
+    fail "consumer rejected valid junction + file receipt (cross_vol=$use_cross_vol)"
+}
+[ ! -s "$base/c1.out" ] || fail "consumer must emit no stdout"
+grep -Eq '^dirty_fingerprint=[0-9a-f]{64}$' "$out_outside" || fail "missing dirty_fingerprint"
+grep -qx 'alias_collapse_count=1' "$out_outside" || fail "expected alias_collapse_count=1"
+leftover=$(find "$base" -maxdepth 1 -name '.stage3-snapshot.*.tmp' | wc -l)
+[ "$leftover" -eq 0 ] || fail "leaked $leftover sibling temp file(s)"
+fp_outside=$(sed -n 's/^dirty_fingerprint=//p' "$out_outside")
+
+# (3) Output inside repo root must produce identical dirty_fingerprint (no sibling temp during Inventory).
+out_inside="$repo/state-inside.env"
+TMPDIR="$consumer_tmp" bootstrap_stage3_materialized_git_state "$repo" "$out_inside" "$receipt" >"$base/c2.out" 2>"$base/c2.err" || {
+    cat "$base/c2.err" >&2
+    fail "consumer failed when output is inside repo root"
+}
+fp_inside=$(sed -n 's/^dirty_fingerprint=//p' "$out_inside")
+[ "$fp_outside" = "$fp_inside" ] || fail "dirty_fingerprint changed when output inside repo: $fp_outside vs $fp_inside"
+leftover_inside=$(find "$repo" -maxdepth 1 -name '.stage3-snapshot.*.tmp' | wc -l)
+[ "$leftover_inside" -eq 0 ] || fail "leaked $leftover_inside sibling temp file(s) inside repo"
+rm -f "$out_inside"
+
+# (2b) Direct PublishSnapshot cross-volume must still refuse fail-closed (no copy fallback).
+if [ "$use_cross_vol" -eq 1 ]; then
+    cross_src="$c_tmp_base/direct-src.env"
+    cross_dst="$base/direct-dst.env"
+    printf 'cross volume sentinel\n' >"$cross_src"
+    AUTH_PS1="$base/direct-check.ps1"
+    AUTH_PATH=$(cygpath -aw "$root/scripts/check/lib/bootstrap-stage3/authority.shs")
+    SRC_WIN=$(cygpath -aw "$cross_src")
+    DST_WIN=$(cygpath -aw "$cross_dst")
+    cat >"$AUTH_PS1" <<'PS1_EOF'
+$ErrorActionPreference = 'Stop'
+$authority = [IO.File]::ReadAllText($env:AUTH_PATH)
+$helper = [regex]::Match($authority, "(?s)bootstrap_stage3_materialized_native_source\(\)\s*\{\s*cat <<'STAGE3_NATIVE'\r?\n(.*?)\r?\nSTAGE3_NATIVE")
+$code = [regex]::Match($helper.Groups[1].Value, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@")
+Add-Type -TypeDefinition $code.Groups[1].Value
+$caught = $null
+try { [Stage3MaterializedConsumer]::PublishSnapshot($env:SRC_WIN, $env:DST_WIN) } catch { $caught = $_.Exception.Message }
+if (!$caught -or !$caught.Contains('publication.parent-or-volume:cross-volume')) {
+    throw "expected publication.parent-or-volume:cross-volume; got $caught"
+}
+if (Test-Path -LiteralPath $env:DST_WIN) { throw "cross-volume refusal created destination" }
+PS1_EOF
+    AUTH_PATH="$AUTH_PATH" SRC_WIN="$SRC_WIN" DST_WIN="$DST_WIN" powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -aw "$AUTH_PS1")" >"$base/cv.out" 2>"$base/cv.err" || {
+        cat "$base/cv.err" >&2
+        fail "direct cross-volume PublishSnapshot check failed"
+    }
+fi
+
+# (4a) Negative test: literal junction-parent STAGE3_OUTPUT is refused by
+# Stage3MaterializedConsumer's sibling staging / Parents() guard with ancestor.reparse.
+# (Invoke consumer directly because MSYS cygpath -aw/-w dereferences junctions.)
+junc_real_win=$(cygpath -aw "$junc_parent_real")
+junc_link_win="${junc_real_win%\\out_parent_real}\\out_parent_junc"
+cmd.exe //d //c mklink //J "$junc_link_win" "$junc_real_win" >/dev/null || fail "mklink /J out_parent_junc"
+JUNC_PS1="$base/junc-parent-check.ps1"
+bootstrap_stage3_materialized_native_source >"$JUNC_PS1" || fail "emit native source"
+STAGE3_ROOT=$(cygpath -aw "$repo") \
+STAGE3_ROOT_B64=$(printf %s "$repo" | base64 -w0) \
+STAGE3_RECEIPT=$(cygpath -aw "$receipt") \
+STAGE3_OUTPUT="${junc_link_win}\\state.env" \
+STAGE3_GIT=$(cygpath -aw "$(command -v git)") \
+STAGE3_SH=$(cygpath -aw /usr/bin/sh.exe) \
+env -u STAGE3_RESULT powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -aw "$JUNC_PS1")" >"$base/c3.out" 2>"$base/c3.err" && {
+    fail "expected refusal for output under literal junction parent"
+}
+grep -Fq 'ancestor.reparse:' "$base/c3.err" || { cat "$base/c3.err" >&2; fail "expected ancestor.reparse for junction parent"; }
+[ ! -e "$junc_parent_real/state.env" ] || fail "junction-parent refusal wrote destination"
+leftover_junc=$(find "$junc_parent_real" -maxdepth 1 -name '.stage3-snapshot.*.tmp' | wc -l)
+[ "$leftover_junc" -eq 0 ] || fail "junction-parent refusal created sibling temp file"
+rm_junction "$junc_parent_link"
+
+# (4b) Negative test: directory junction retargeted outside repo root is refused.
+rm_junction "$repo/src/app/t32_demo"
+cmd.exe //d //c mklink //J "$(cygpath -aw "$repo/src/app/t32_demo")" "$(cygpath -aw "$outside_dir")" >/dev/null || fail "mklink /J escape"
+out_escape="$base/state-escape.env"
+if TMPDIR="$consumer_tmp" bootstrap_stage3_materialized_git_state "$repo" "$out_escape" "$receipt" >"$base/c4.out" 2>"$base/c4.err"; then
+    fail "expected refusal for retargeted directory junction"
+fi
+grep -Fq 'identity.volume-file-id.mismatch' "$base/c4.err" || { cat "$base/c4.err" >&2; fail "expected identity.volume-file-id.mismatch"; }
+[ ! -e "$out_escape" ] || fail "retargeted-junction refusal wrote destination"
+rm_junction "$repo/src/app/t32_demo"
+cmd.exe //d //c mklink //J "$(cygpath -aw "$repo/src/app/t32_demo")" "$(cygpath -aw "$repo/examples/t32_demo")" >/dev/null || fail "restore t32_demo junction"
+
+# (4c) Negative test: recorded 120000 symlink target escaping repo root is refused with receipt.target-escape.
+esc_repo="$base/esc_repo"
+mkdir -p "$esc_repo/scripts/setup" "$esc_repo/src/app" || fail "mkdir esc_repo"
+cp "$root/scripts/setup/materialize-symlinks-windows.shs" \
+   "$root/scripts/setup/windows-materialized-pending-policy.tsv" \
+   "$esc_repo/scripts/setup/" || fail "copy esc producer"
+printf '../../../outside_dir' >"$esc_repo/src/app/escape"
+git -c core.longpaths=true -C "$esc_repo" init -q || fail "git init esc_repo"
+git -C "$esc_repo" config core.symlinks false
+git -C "$esc_repo" config core.autocrlf false
+git -C "$esc_repo" add scripts src/app/escape || fail "git add esc_repo"
+esc_blob=$(git -C "$esc_repo" hash-object -w -- "$esc_repo/src/app/escape") || fail "hash-object escape"
+git -C "$esc_repo" update-index --cacheinfo "120000,$esc_blob,src/app/escape" || fail "update-index escape"
+esc_tree=$(git -C "$esc_repo" write-tree) || fail "write-tree esc"
+esc_head=$(printf 'escape fixture\n' | GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@e GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@e git -C "$esc_repo" commit-tree "$esc_tree") || fail "commit-tree esc"
+git -C "$esc_repo" update-ref HEAD "$esc_head" || fail "update-ref esc"
+esc_root_posix=$(CDPATH= cd -- "$esc_repo" && pwd -P)
+esc_producer_sha=$(sha256sum "$esc_repo/scripts/setup/materialize-symlinks-windows.shs" | awk '{print $1}')
+esc_policy_sha=$(sha256sum "$esc_repo/scripts/setup/windows-materialized-pending-policy.tsv" | awk '{print $1}')
+esc_path_hex=$(printf '%s' 'src/app/escape' | od -An -tx1 | tr -d ' \n')
+esc_tgt_hex=$(printf '%s' '../../../outside_dir' | od -An -tx1 | tr -d ' \n')
+esc_row="path_len=14|path_hex=${esc_path_hex}|target_len=20|target_hex=${esc_tgt_hex}|target_resolved_len=0|target_resolved_hex=-|target_volume=-|target_file_id=-|target_size=-|target_sha256=-|kind=unknown|state=pending-untracked"
+esc_records_sha=$(printf '%s\n' "$esc_row" | sha256sum | awk '{print $1}')
+cat >"$base/escape.receipt" <<EOF
+schema=simple-windows-materialized-links-v2
+root=$esc_root_posix
+head=$esc_head
+producer_sha256=$esc_producer_sha
+policy_sha256=$esc_policy_sha
+tracked_mode120000=1
+created=0
+already_ok=0
+skipped_pending=0
+failed=0
+pending_untracked=1
+record_count=1
+records_sha256=$esc_records_sha
+pending_count=1
+pending_requires_consumer_revalidation=1
+result=complete
+records_begin
+$esc_row
+records_end
+EOF
+if TMPDIR="$consumer_tmp" bootstrap_stage3_materialized_git_state "$esc_repo" "$base/esc.state" "$base/escape.receipt" >"$base/c5.out" 2>"$base/c5.err"; then
+    fail "expected refusal for escaping symlink target"
+fi
+grep -Fq 'receipt.target-escape' "$base/c5.err" || { cat "$base/c5.err" >&2; fail "expected receipt.target-escape"; }
+[ ! -e "$base/esc.state" ] || fail "escape refusal wrote destination"
+
+echo "PASS — 5 checks (dir-junction+file-link, cross_vol=$use_cross_vol, in-repo-output, junction-parent/retarget/escape refusals)"

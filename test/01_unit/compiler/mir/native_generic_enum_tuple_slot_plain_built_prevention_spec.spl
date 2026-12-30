@@ -1,0 +1,90 @@
+# @cover src/compiler/50.mir/_MirLowering/declaration_enum_metadata_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic enum tuple slot prevention across sibling variants and types (native)
+
+Prevention for `native_generic_enum_tuple_slot_plain_built_divided_2026-12-26`:
+Verifies `Pair(p: (i64, T))` alongside `[T]`, `T?`, and bare `T` variants for
+i64, f64, bool, text, and value-struct payloads, both plain-built and
+generic-built.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val ENUM_TUPLE_SLOT_PREV_PROGRAM = r"""struct Rec:
+    a: i64
+    b: i64
+
+enum Many<T>:
+    Pair(p: (i64, T))
+    Both(tag: i64, p: (i64, T))
+    Items(xs: [T])
+    Opt(o: T?)
+    One(v: T)
+
+fn mk_pair<T>(v: T) -> Many<T>:
+    Many.Pair((7, v))
+
+fn main() -> i64:
+    val mt_p = Many.Pair((7, "ok")) as Many<text>
+    val mt_g: Many<text> = mk_pair("hi")
+    val mb_p = Many.Pair((7, true)) as Many<bool>
+    val mb_g: Many<bool> = mk_pair(false)
+    val mr_p = Many.Pair((7, Rec(a: 11, b: 22))) as Many<Rec>
+    val mr_g: Many<Rec> = mk_pair(Rec(a: 33, b: 44))
+    val ms_p = Many.Both(5, (9, 40)) as Many<i64>
+    val rt_p = match mt_p:
+        case Pair(p): "{p.0}:{p.1}"
+        case Both(_, _): ""
+        case Items(_): ""
+        case Opt(_): ""
+        case One(v): v
+    val rt_g = match mt_g:
+        case Pair(p): "{p.0}:{p.1}"
+        case Both(_, _): ""
+        case Items(_): ""
+        case Opt(_): ""
+        case One(v): v
+    val rb_p = match mb_p:
+        case Pair(p): p.1
+        case Both(_, _): false
+        case Items(_): false
+        case Opt(_): false
+        case One(v): v
+    val rb_g = match mb_g:
+        case Pair(p): p.1
+        case Both(_, _): true
+        case Items(_): true
+        case Opt(_): true
+        case One(v): v
+    val rr_p = match mr_p:
+        case Pair(p): p.1.a + p.1.b
+        case Both(_, _): 0
+        case Items(_): 0
+        case Opt(_): 0
+        case One(v): v.a
+    val rr_g = match mr_g:
+        case Pair(p): p.1.a + p.1.b
+        case Both(_, _): 0
+        case Items(_): 0
+        case Opt(_): 0
+        case One(v): v.a
+    val rms = match ms_p:
+        case Both(tag, p): "{tag}:{p.0}:{p.1}"
+        case _: ""
+    print "t:{rt_p} {rt_g} b:{rb_p} {rb_g} r:{rr_p} {rr_g} m:{rms}"
+    0
+"""
+
+describe "Generic enum tuple slot across types and sibling variants (prevention, native)":
+    if host_os() != "linux":
+        skip("preserves text, bool, and struct payloads in both plain and generic builds", "the link line uses Linux linker flags")
+    else:
+        it "preserves text, bool, and struct payloads in both plain and generic builds":
+            step("Compile and execute Many<text>, Many<bool>, and Many<Rec> natively")
+            val out = native_program_output(ENUM_TUPLE_SLOT_PREV_PROGRAM, "enum_tuple_slot_plain_prev")
+            expect(out.trim()).to_equal("t:7:ok 7:hi b:true false r:33 77 m:5:9:40")

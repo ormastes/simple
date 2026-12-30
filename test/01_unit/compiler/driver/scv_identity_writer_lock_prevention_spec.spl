@@ -1,0 +1,56 @@
+# @tag: unit, compiler, driver, scv
+# @cover src/compiler/80.driver/scv/identity.spl
+# @cover src/compiler/80.driver/scv/identity_corrections.spl
+"""Prevention guard for scv_identity_no_writer_lock_2026-12-22.
+
+Verifies that the SCV identity lock helpers acquire/release cleanly without
+blocking subsequent allocations, and keeps writer-lock guards wired across
+every mutating entrypoint in identity.spl and identity_corrections.spl.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.scv.store.{scv_init_repo}
+use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_record_copy, scv_identity_record_move, scv_identity_record_delete, scv_identity_lookup_by_path, scv_identity_state, scv_identity_lock_acquire, scv_identity_lock_release}
+use compiler.driver.scv.identity_corrections.{scv_identity_correct_link, scv_identity_correct_unlink, scv_identity_correct_split, scv_identity_correct_merge}
+
+describe "scv identity writer lock prevention":
+    it "acquires and releases the writer lock across allocate, copy, move, delete, and corrections without deadlock":
+        val root = get_temp_dir() + "/scv_lock_prev_{getpid()}_{time_now_unix_micros()}"
+        val _ = dir_create_all(root)
+        scv_init_repo(root)
+        val h1 = scv_identity_lock_acquire(root)
+        expect(h1 >= 0).to_equal(true)
+        scv_identity_lock_release(h1)
+
+        expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_1")
+        expect(scv_identity_record_copy(root, "a.txt", "b.txt", "c1", "copy")).to_equal("file_2")
+        expect(scv_identity_record_move(root, "b.txt", "b2.txt", "c2", "mv", 1000, "accepted")).to_equal("file_2")
+        val split_out = scv_identity_correct_split(root, "file_2", "s1.txt", "s2.txt", "split")
+        expect(split_out).to_start_with("PASS")
+        expect(scv_identity_state(root, "file_2")).to_equal("split")
+        expect(scv_identity_correct_unlink(root, "s1.txt", "unlink")).to_start_with("PASS")
+        expect(scv_identity_correct_link(root, "file_3", "s1_fix.txt", "link")).to_start_with("PASS")
+        expect(scv_identity_allocate(root, "d.txt", "c3")).to_equal("file_5")
+        expect(scv_identity_correct_merge(root, "file_1", "file_5", "merge")).to_start_with("PASS")
+        expect(scv_identity_record_delete(root, "s2.txt", "c4")).to_equal("file_4")
+        expect(scv_identity_lookup_by_path(root, "s1_fix.txt")).to_equal("file_3")
+
+        val h2 = scv_identity_lock_acquire(root)
+        expect(h2 >= 0).to_equal(true)
+        scv_identity_lock_release(h2)
+        val _ = dir_remove_all(root)
+
+    it "keeps writer lock guards wired across all mutating entrypoints":
+        val ident = file_read("src/compiler/80.driver/scv/identity.spl") ?? ""
+        val corr = file_read("src/compiler/80.driver/scv/identity_corrections.spl") ?? ""
+        expect(ident).to_contain("fn scv_identity_lock_acquire(root: text) -> i64:")
+        expect(ident).to_contain("fn scv_identity_lock_release(handle: i64):")
+        expect(ident).to_contain("file_lock(scv_identity_lock_path(root), 30)")
+        expect(ident).to_contain("fn scv_identity_split_rows_unlocked(")
+        expect(corr).to_contain("scv_identity_split_rows_unlocked(root, file_id, path_a, path_b, commit)")
+        expect(corr).to_contain("fn _scv_identity_correct_link_unlocked(")
+        expect(corr).to_contain("fn _scv_identity_correct_unlink_unlocked(")
+        expect(corr).to_contain("fn _scv_identity_correct_split_unlocked(")
+        expect(corr).to_contain("fn _scv_identity_correct_merge_unlocked(")

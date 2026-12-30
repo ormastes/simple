@@ -9,6 +9,9 @@ Measured on thor (Linux 6.8.12-1021-tegra aarch64, user without root):
 - Podman: not installed.
 - Rootless user namespaces: `unshare -Ur true` -> "write failed /proc/self/uid_map:
   Operation not permitted"; `kernel.apparmor_restrict_unprivileged_userns = 1`.
+- Correction 2026-12-22: bare rootless runc does work here through `/usr/sbin/runc`,
+  the path the distribution AppArmor profile covers (probe container exit 0).
+  `/usr/bin/runc` is still denied. No engine in this repo uses runc yet (TODO 1096).
 - sudo: password required (no non-interactive root).
 - SSH: no private keys and no known_hosts in ~/.ssh (inbound authorized_keys only),
   so no outbound SSH worker can be enrolled from this host.

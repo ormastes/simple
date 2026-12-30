@@ -1,0 +1,39 @@
+# Purpose and audience: ssod serve refuses to start without valid config,
+# keystore, or --insecure-loopback on plain HTTP, and has no hardcoded keys.
+# @req REQ-SSOD-HARDENING-APP
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{process_run_timeout}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.spec.engine_probe.{simple_binary}
+
+val _PROGRAM = "src/app/ssod/main.spl"
+
+describe "ssod refuses unsafe start without keystore or config":
+    it "refuses to serve without --insecure-loopback or --config":
+        val ran = process_run_timeout(simple_binary(), ["run", _PROGRAM, "serve", "--state-dir", "/nonexistent-ssod-dir"], 60000)
+        expect(ran.2 as i64).to_equal(3)
+        expect(ran.0.contains("listening")).to_equal(false)
+
+    it "refuses to serve on a non-loopback address even with --insecure-loopback":
+        val ran = process_run_timeout(simple_binary(), [
+            "run", _PROGRAM, "serve",
+            "--state-dir", "/nonexistent-ssod-dir",
+            "--accounts", "/nonexistent-accounts.sdn",
+            "--insecure-loopback",
+            "--listen", "0.0.0.0:8443"
+        ], 60000)
+        expect(ran.2 as i64).to_equal(3)
+        expect(ran.0.contains("listening")).to_equal(false)
+
+    it "refuses jwks without an initialized sealed keystore":
+        val ran = process_run_timeout(simple_binary(), ["run", _PROGRAM, "jwks", "--state-dir", "/nonexistent-ssod-dir"], 60000)
+        expect(ran.2 as i64).to_equal(1)
+        expect(ran.0.contains("\"keys\"")).to_equal(false)
+
+    it "has no deterministic demo signing keys left":
+        val source = file_read(_PROGRAM)
+        expect(source.contains("_deterministic_seed")).to_equal(false)
+        expect(source.contains("SsodKeystoreV1.open")).to_equal(true)
+        expect(source.contains("SsodKeystoreV1.create")).to_equal(true)
+        expect(source.contains("password_worker_if_asked")).to_equal(true)
+        expect(source.contains("ServicePump")).to_equal(true)

@@ -87,7 +87,7 @@ canonical cross-platform workflow:
   without seed fallback.
 - **Compile mode (`file` default via `simple_build_runner`, `shard` debug-only):**
   `--compile-mode=file` (`file -> obj` via `simple_build_runner`, `SIMPLE_FILE_WORKERS=1`) is **DEFAULT** in `bootstrap.shs`, `phase4.shs`, `build-phase3-phase4.shs`, and CI (`build-next-phase-ci.shs`, `phase-ladder-step.shs`).
-  Never use `--compile-mode=shard`, `--build-mode=phased`, `--parse-sharding`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, or `SIMPLE_MIR_SHARDING=1` unless diagnosing a phased-only bug and explicitly setting `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+  Never use `--compile-mode=shard`, `--build-mode=phased`, `--parse-sharding`, `--hir-shards`, `--mir-parallel`, `--no-file-workers`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`, or non-boolean `SIMPLE_FILE_WORKERS` (like `=2`) unless the user explicitly allows it (`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`; non-boolean `SIMPLE_FILE_WORKERS` is always rejected).
   `SIMPLE_PARSE_SHARDING` env control was removed (`--parse-sharding=1` is deprecated CLI-only).
   To install prebuilt pure-Simple `simple`, `simple_build_runner`, and `simple_test_runner` from GH RC into `bin/release/<triple>/` without rebuilding from scratch, run `sh scripts/release/deploy-gh-rc-local.shs` (see `/gh-rc-local-deploy`).
   `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}` enforces the mandatory
@@ -135,9 +135,9 @@ canonical cross-platform workflow:
    - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
    - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
 
-## Historical note (2026-10-25; script default superseded by `--compile-mode=shard` above)
+## Historical note (2026-10-25; reconciled 2026-12-27: `file -> obj` is DEFAULT everywhere)
 
 Shard knobs, frozen-Stage-2 Stage 3, `.spab`/DigestV1 cache protocol and Lean
 cache gates: [bootstrap options](../../../doc/07_guide/tooling/bootstrap_options.md).
-*(Note: standalone compiler driver `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1="1"` below applies only when `SIMPLE_FILE_WORKERS` is unset outside bootstrap scripts; `build-phase3-phase4.sh` defaults to `--compile-mode=shard` / `SIMPLE_FILE_WORKERS=0`.)*
+*(Reconciled 2026-12-27: **`file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`) is DEFAULT everywhere — both pure-Simple AND Rust seed.** Phased HIR/MIR/OBJ builds are disabled and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. `SIMPLE_FILE_WORKERS` is a boolean flag; use `--threads` / `SIMPLE_NATIVE_BUILD_THREADS` for worker count.)*
 Per-file src to obj in standalone `native-build` (#4525 compiler, #4542 guide, scripts PR 2026-10-25): each module lowers to its own `aot-<hash>.o` in the per-module object cache under `SIMPLE_NATIVE_BUILD_CACHE_DIR`, codegen fans out over `SIMPLE_NATIVE_BUILD_THREADS` (scripts: host.sdn `max_build_jobs`), then all objects link into one binary. Stage 3 scripts pass `SIMPLE_BOOTSTRAP=` empty so the bootstrap_fixed shortcut is not forced; `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` opts back into the whole-program lane (hashed into the Stage 3 args). First-object proof: 9-module closure, 9 objects, first at 160 s, last at 174 s, binary runs. Never `git stash`.

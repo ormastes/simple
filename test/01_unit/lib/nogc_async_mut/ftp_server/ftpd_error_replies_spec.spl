@@ -1,0 +1,128 @@
+"""
+## Purpose and audience
+Purpose: Prove ftpd maps FsError.Transient to 450 and FsError.TooLarge to 552 instead of 550 Permission denied.
+Audience: authors and reviewers of the FTP server.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-FTPD-001 — FTP server on the shared service base.
+
+use std.spec.*
+use std.nogc_async_mut.ftp.server_files.{FtpFiles}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use .ftpd_fixture.{FakeWorld, FakeClient, fake_shared, fake_client, fake_files}
+
+fn code(reply: text) -> text:
+    reply.slice(0, 3)
+
+class FaultyOp:
+    op: text
+    err: FsError
+
+fn faulty_files(world: FakeWorld, fault: FaultyOp) -> FtpFiles:
+    val base = fake_files(world)
+    val base_stat = base.stat
+    val base_open_read = base.open_read
+    val base_read = base.read
+    val base_open_write = base.open_write
+    val base_write = base.write
+    val base_finish_write = base.finish_write
+    val base_list_open = base.list_open
+    val base_list_next = base.list_next
+    val base_remove = base.remove
+    val base_mkdir = base.mkdir
+    val base_rename = base.rename
+    FtpFiles(
+        open_home: base.open_home,
+        stat: \path: if fault.op == "stat": Err(fault.err) else: base_stat(path),
+        open_read: \path, offset: if fault.op == "open_read": Err(fault.err) else: base_open_read(path, offset),
+        read: \max: if fault.op == "read": Err(fault.err) else: base_read(max),
+        open_write: \path, append: if fault.op == "open_write": Err(fault.err) else: base_open_write(path, append),
+        write: \data: if fault.op == "write": Err(fault.err) else: base_write(data),
+        finish_write: \path: if fault.op == "finish_write": Err(fault.err) else: base_finish_write(path),
+        list_open: \path: if fault.op == "list_open": Err(fault.err) else: base_list_open(path),
+        list_next: \max: if fault.op == "list_next": Err(fault.err) else: base_list_next(max),
+        remove: \path, is_dir: if fault.op == "remove": Err(fault.err) else: base_remove(path, is_dir),
+        mkdir: \path: if fault.op == "mkdir": Err(fault.err) else: base_mkdir(path),
+        rename: \from, to: if fault.op == "rename": Err(fault.err) else: base_rename(from, to),
+        abandon: base.abandon,
+        close_home: base.close_home,
+        free_bytes: base.free_bytes
+    )
+
+fn client_with_fault(op: text, err: FsError) -> FakeClient:
+    val world = FakeWorld.new()
+    val shared = fake_shared(world, false)
+    val fault = FaultyOp(op: op, err: err)
+    shared.new_files = \slot: faulty_files(world, fault)
+    val client = fake_client(shared, 0, "127.0.0.1")
+    client.login("alice")
+    client.say("TYPE I")
+    client
+
+describe "ftpd FsError.Transient and FsError.TooLarge replies":
+    it "answers 450 for FsError.Transient on control commands":
+        val transient = FsError.Transient(code: 11)
+        expect(code(client_with_fault("stat", transient).say("CWD d"))).to_equal("450")
+        expect(code(client_with_fault("stat", transient).say("SIZE a.txt"))).to_equal("450")
+        expect(code(client_with_fault("stat", transient).say("MDTM a.txt"))).to_equal("450")
+        expect(code(client_with_fault("stat", transient).say("MLST a.txt"))).to_equal("450")
+        expect(code(client_with_fault("stat", transient).say("RNFR a.txt"))).to_equal("450")
+        expect(code(client_with_fault("remove", transient).say("DELE a.txt"))).to_equal("450")
+        expect(code(client_with_fault("remove", transient).say("RMD d"))).to_equal("450")
+        expect(code(client_with_fault("mkdir", transient).say("MKD sub"))).to_equal("450")
+        val ren = client_with_fault("rename", transient)
+        expect(code(ren.say("RNFR a.txt"))).to_equal("350")
+        expect(code(ren.say("RNTO b.txt"))).to_equal("450")
+
+    it "answers 552 for FsError.TooLarge on control commands and upload publish":
+        expect(code(client_with_fault("mkdir", FsError.TooLarge).say("MKD sub"))).to_equal("552")
+        val open_stor = client_with_fault("open_write", FsError.TooLarge)
+        open_stor.passive()
+        expect(code(open_stor.say("STOR big.txt"))).to_equal("552")
+        val pub_stor = client_with_fault("finish_write", FsError.TooLarge)
+        pub_stor.passive()
+        expect(code(pub_stor.say("STOR big.txt"))).to_equal("150")
+        pub_stor.data_open("127.0.0.1:41000")
+        pub_stor.data_bytes("payload")
+        expect(code(pub_stor.data_close("peer_closed"))).to_equal("552")
+
+    it "answers 450 for FsError.Transient on upload open, write, publish and download read":
+        val transient = FsError.Transient(code: 11)
+        val open_retr = client_with_fault("open_read", transient)
+        open_retr.passive()
+        expect(code(open_retr.say("RETR a.txt"))).to_equal("450")
+        val open_stor = client_with_fault("open_write", transient)
+        open_stor.passive()
+        expect(code(open_stor.say("STOR up.txt"))).to_equal("450")
+        val open_list = client_with_fault("list_open", transient)
+        open_list.passive()
+        expect(code(open_list.say("LIST"))).to_equal("450")
+        val pub_stor = client_with_fault("finish_write", transient)
+        pub_stor.passive()
+        expect(code(pub_stor.say("STOR up.txt"))).to_equal("150")
+        pub_stor.data_open("127.0.0.1:41000")
+        pub_stor.data_bytes("payload")
+        expect(code(pub_stor.data_close("peer_closed"))).to_equal("450")
+        val wr_stor = client_with_fault("write", transient)
+        wr_stor.passive()
+        expect(code(wr_stor.say("STOR up.txt"))).to_equal("150")
+        wr_stor.data_open("127.0.0.1:41000")
+        wr_stor.data_bytes("payload")
+        expect(code(wr_stor.data_close("local write error"))).to_equal("450")
+        val rd_retr = client_with_fault("read", transient)
+        rd_retr.passive()
+        expect(code(rd_retr.say("RETR a.txt"))).to_equal("150")
+        rd_retr.data_open("127.0.0.1:41000")
+        expect(code(rd_retr.data_close("temporary read error"))).to_equal("450")
+
+    it "answers 552 when driver write returns FsError.TooLarge during STOR":
+        val wr_big = client_with_fault("write", FsError.TooLarge)
+        wr_big.passive()
+        expect(code(wr_big.say("STOR big.txt"))).to_equal("150")
+        wr_big.data_open("127.0.0.1:41000")
+        wr_big.data_bytes("payload")
+        expect(code(wr_big.data_close("local write error"))).to_equal("552")
+
+    it "keeps 550 for FsError.Permission and 452 for FsError.NoSpace":
+        expect(code(client_with_fault("remove", FsError.Permission).say("DELE a.txt"))).to_equal("550")
+        expect(code(client_with_fault("mkdir", FsError.NoSpace).say("MKD full"))).to_equal("452")

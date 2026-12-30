@@ -43,11 +43,18 @@ ROOT="$DEFAULT_ROOT"
 DRY_RUN=0
 TRACE_QUEUE=0
 LANGUAGE_REFERENCE=0
+J03_SPEC=test/02_integration/app/fixtures/j03_authored_locator_snapshot_spec.spl
+J03_GATE=scripts/check/trace-enforce-gate.shs
+J03_TRACKED_INPUTS="$J03_SPEC $J03_GATE scripts/check/trace-queue-anchors.shs scripts/lib/host.shs config/simple.test.sdn"
 SUMMARY_FILE=whole-test-lanes.sdn
 SELFTEST=0
 PRODUCER_PHASE=""
 PRODUCER_DIGEST=""
 EXPECTED_CLI_DIGEST=""
+RESOLVED_TEST_RUNNER=""
+RESOLVED_TEST_RUNNER_DIGEST=""
+RESOLVED_TEST_TOOL_DIR=""
+RESOLVED_TEST_TOOL_OS=""
 SOURCE_COMMIT=""
 COMPILER_SOURCE_COMMIT=unknown
 PRODUCER_SOURCE_COMMIT=unknown
@@ -55,7 +62,7 @@ BLOCKED_REASON=""
 
 usage() {
     cat <<'USAGE'
-usage: sh scripts/check/run-whole-test-lanes.shs --lane <all|md|comment|unit|sspec|typed-queue> [OPTIONS]
+usage: sh scripts/check/run-whole-test-lanes.shs --lane <all|md|comment|unit|sspec|typed-queue|j03-authored-locators> [OPTIONS]
 
 Options:
   --lane <name>            all (md, comment, unit, sspec), one lane, or typed-queue (attested native only)
@@ -71,6 +78,8 @@ Options:
   --compiler-source-commit <sha>  Full CLI source commit
   --producer-source-commit <sha>  Admitted producer source commit
   --trace-queue            Require fresh interpreter S1/S2 evidence before the attested sspec lane
+  --lane j03-authored-locators
+                           Explicit attested interpreter lane for typed snapshot extraction
   --language-reference     Profile three authored guides separately (md, interpreter, stamped
                            --compiler and explicit resolver outputs required, see below).
                            --root must be the clean Git checkout of --source-commit.
@@ -87,7 +96,8 @@ Compiler policy (fail-closed):
   - Any new compiler build MUST start from Phase 3 or later (phase >= 3).
   - Running whole-test lanes requires a Phase 4+ full CLI supporting `test --help`.
 
-Run the focused check first with the admitted CLI and resolver outputs:
+Use an admitted tool directory and its independently recorded runner digest:
+  export SIMPLE_TOOL_DIR="$admitted_tool_dir" WHOLE_TEST_RUNNER_SHA256="$test_runner_sha256"
   set -- --lane md --mode interpreter --compiler "$CLI" --cli-digest "$cli_digest" \
     --source-commit "$(git rev-parse HEAD)" --compiler-source-commit "$compiler_source_commit" \
     --producer-phase "$producer_phase" --producer-digest "$producer_digest" \
@@ -224,6 +234,17 @@ typed_queue_case_valid() (
     esac
 )
 
+typed_queue_manager_pin() (
+    # Resolve relative paths from the same checkout as the focused adapter.
+    cd "$1" || exit 1
+    node -e '
+        const [reader, runner, writer, template, runtime, memoryBytes] = process.argv.slice(1);
+        process.stdout.write(require(reader).focusedManagerPin({ runner, writer, template, runtime, memoryBytes }));
+    ' "$DEFAULT_ROOT/scripts/check/check-typed-queue-incremental.cjs" \
+        "$TYPED_QUEUE_RUNNER" "$TYPED_QUEUE_WRITER" "$TYPED_QUEUE_TEMPLATE" \
+        "$TYPED_QUEUE_RUNTIME" "$TYPED_QUEUE_MEMORY_BYTES"
+)
+
 typed_queue_identity_valid() (
     dir=$1 focus=$2 count=$3
     for file in identity.sdn job.sdn queue.sdn queue-evidence.zip; do
@@ -243,13 +264,19 @@ typed_queue_identity_valid() (
     done
     case $source$compiler$manifest$receipt$bundle in *[!0-9a-f]*) exit 1 ;; esac
     case $capacity in -) ;; *[!0-9a-f]*) exit 1 ;; esac
-    LC_ALL=C awk -v source="$source" -v compiler="$compiler" -v focus="$focus" \
+    LC_ALL=C awk -v source="$source" -v compiler="$compiler" -v focus="$focus" -v pin="$_rl_queue_manager_pin" \
         -v count="$count" -v manifest="$manifest" -v receipt="$receipt" -v bundle="$bundle" -v capacity="$capacity" '
         BEGIN {
             quote = "\""
             expected["format"] = quote "typed-queue-focused-v1" quote
             expected["source_commit"] = quote source quote
             expected["compiler_sha256"] = quote compiler quote
+            n = split("runner manifest_writer template node hosted_receipt manager_inputs", roles, " ")
+            if (split(pin, digests, " ") != n) exit 1
+            for (i = 1; i <= n; i++) {
+                if (length(digests[i]) != 64 || digests[i] ~ /[^0-9a-f]/) exit 1
+                expected[roles[i] "_sha256"] = quote digests[i] quote
+            }
             expected["case"] = quote focus quote
             expected["mode"] = quote "file-to-object" quote
             expected["backend"] = quote "llvm" quote
@@ -296,7 +323,8 @@ parse_lane_counts() {
             else
                 _plc_cases="nvme_queue_config_valid nvme_queue_config_swapped nvme_queue_config_raw
                     queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth
-                    queue_exports_qid queue_exports_qdepth queue_scope_valid queue_scope_swapped"
+                    queue_exports_qid queue_exports_qdepth queue_scope_valid queue_scope_swapped
+                    queue_generic_valid queue_generic_swapped queue_generic_raw"
                 _plc_pass="PASS NVMe queue constructors, command bounds, imports and re-exports"
                 _plc_focus=focused-api
             fi
@@ -325,6 +353,7 @@ parse_lane_counts() {
             # Explicit doctest lanes have their own summaries. A generic
             # Results line can be green even when the requested lane never ran.
             _plc_counts=$(awk -F '[,[:space:]]+' -v lane="$_plc_lane" '
+                { sub(/\r$/, "") }
                 lane == "md" && /^SDoctest Results[ :(]/ {
                     seen++
                     if ($0 ~ /^SDoctest Results: [0-9]+ total, [0-9]+ passed, [0-9]+ failed, [0-9]+ skipped, [0-9]+ errors$/) {
@@ -334,7 +363,8 @@ parse_lane_counts() {
                 (lane == "md" && /^Sdoctest:[[:space:]]*[0-9]/) ||
                 (lane == "comment" && /^SPL Doctest:[[:space:]]*[0-9]/) {
                     seen++
-                    if ($0 ~ /:[[:space:]]+[0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$/) {
+                    if (index($0, "\r") == 0 &&
+                        $0 ~ /^(Sdoctest|SPL Doctest):[[:space:]]+[0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$/) {
                         offset=(lane == "comment" ? 1 : 0)
                         pass=$(2+offset); fail=$(4+offset); skip=$(6+offset)
                         total=pass+fail+skip; errors=0; valid=1
@@ -546,6 +576,68 @@ p3_to_p4_hint() {
     printf '  sh scripts/bootstrap/build-phase3-phase4.shs --phase=p4 --p3b-bin=%s --non-interactive\n' "$1" >&2
 }
 
+# Match the optional-tool dispatcher's first test-runner name in the first
+# search directory. Other installed tool directories cannot supply this role.
+resolve_focused_test_runner() {
+    _fr_digest=${WHOLE_TEST_RUNNER_SHA256:-}
+    [ "${#_fr_digest}" -eq 64 ] && ! printf '%s' "$_fr_digest" | grep -q '[^0-9a-f]' || {
+        echo 'ERROR — focused test lanes require the admitted WHOLE_TEST_RUNNER_SHA256' >&2
+        return 2
+    }
+    _fr_os=$(unset SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE _host_cached_live_os; host_os) || return 2
+    _fr_dir=${SIMPLE_TOOL_DIR:-}
+    _fr_name=simple_test_runner
+    _fr_separator=:
+    if [ "$_fr_os" = windows ]; then
+        _fr_name=simple_test_runner.exe
+        _fr_separator=';'
+    fi
+    case $_fr_dir in
+        ''|*"$_fr_separator"*)
+            echo 'ERROR — focused test lanes require one admitted SIMPLE_TOOL_DIR' >&2
+            return 2 ;;
+    esac
+    _fr_dir=$(CDPATH= cd -- "$_fr_dir" 2>/dev/null && pwd -P) || return 2
+    case $_fr_dir in
+        *"$_fr_separator"*|*[[:space:]]|*\\)
+            echo 'ERROR — admitted tool directory cannot be represented as one optional-tool search entry' >&2
+            return 2 ;;
+    esac
+    RESOLVED_TEST_RUNNER="$_fr_dir/$_fr_name"
+    RESOLVED_TEST_TOOL_DIR=$(
+        unset SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE _host_cached_live_os
+        _host_dry=0
+        host_path_native "$_fr_dir"
+    ) || return 2
+    RESOLVED_TEST_TOOL_OS=$_fr_os
+    focused_test_runner_current || return 2
+    RESOLVED_TEST_RUNNER_DIGEST=$_fr_digest
+}
+
+focused_test_runner_current() (
+    [ -f "$RESOLVED_TEST_RUNNER" ] && [ ! -L "$RESOLVED_TEST_RUNNER" ] &&
+        [ -x "$RESOLVED_TEST_RUNNER" ] || {
+        echo "ERROR — missing or nonregular admitted test runner: $RESOLVED_TEST_RUNNER" >&2
+        exit 2
+    }
+    _host_dry=0
+    [ "$(file_sha256 "$RESOLVED_TEST_RUNNER")" = "$WHOLE_TEST_RUNNER_SHA256" ] || {
+        echo "ERROR — admitted test runner digest mismatch: $RESOLVED_TEST_RUNNER" >&2
+        exit 2
+    }
+)
+
+export_focused_test_tool_environment() {
+    export SIMPLE_TOOL_DIR="$RESOLVED_TEST_TOOL_DIR"
+    # The optional-tool dispatcher derives its executable suffix and path
+    # separator from OS. Match the host used to admit the first candidate.
+    if [ "$RESOLVED_TEST_TOOL_OS" = windows ]; then
+        export OS=Windows_NT
+    else
+        unset OS
+    fi
+}
+
 # Validate a candidate compiler. Sets RESOLVED_COMPILER and RESOLVED_VERSION on success.
 validate_compiler() {
     _vc_raw=$1
@@ -601,6 +693,9 @@ validate_compiler() {
         return 2
     fi
 
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ] || [ "$LANE" = j03-authored-locators ]; then
+        resolve_focused_test_runner || return 2
+    fi
     _vc_ver_out=$("$_vc_abs" --version 2>&1)
     _vc_ver_rc=$?
     if [ "$_vc_ver_rc" -ne 0 ]; then
@@ -620,7 +715,16 @@ validate_compiler() {
             return 2 ;;
     esac
 
-    if ! "$_vc_abs" test --help >/dev/null 2>&1; then
+    _vc_help_rc=0
+    (
+        if [ -n "$RESOLVED_TEST_TOOL_DIR" ]; then
+            export_focused_test_tool_environment
+            focused_test_runner_current || exit 2
+        fi
+        "$_vc_abs" test --help >/dev/null 2>&1 || exit 1
+    ) || _vc_help_rc=$?
+    [ "$_vc_help_rc" -ne 2 ] || return 2
+    if [ "$_vc_help_rc" -ne 0 ]; then
         echo "ERROR — $_vc_abs does not support 'test --help' (likely a Phase 3 bootstrap-only compiler); whole-test lanes require a Phase 4+ full CLI" >&2
         p3_to_p4_hint "$_vc_abs"
         return 2
@@ -701,6 +805,7 @@ verify_reference_examples() {
     [ -r "$_vre_manifest" ] && [ -r "$_vre_log" ] || return 2
     LC_ALL=C awk -F '"' -v path="$_vre_path" -v passed="$_vre_passed" '
         function digest(value) { return length(value) == 64 && value ~ /^[0-9a-f]+$/ }
+        { sub(/\r$/, "") }
         FILENAME == ARGV[1] {
             if (/^#/ || /^$/) next
             if ($0 == "examples |path, id, payload_sha256|") {
@@ -730,7 +835,7 @@ verify_reference_examples() {
             }
             matched++
         }
-        END { exit (bad || headers != 1 || count == 0 || count > passed || matched != count) ? 2 : 0 }
+        END { exit (bad || headers != 1 || count == 0 || count != passed || matched != count) ? 2 : 0 }
     ' "$_vre_manifest" "$_vre_log"
 }
 
@@ -741,12 +846,19 @@ exec_lane_command() (
     shift 2
     export SIMPLE_BINARY="$_elc_compiler" SIMPLE_TEST_BINARY="$_elc_compiler"
     unset SIMPLE_SDOCTEST_REVIEWED_EVIDENCE
-    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ]; then
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ] || [ "$LANE" = j03-authored-locators ]; then
         # The admitted CLI must also execute any child source runs.
         export SIMPLE_NO_BOOTSTRAP_DELEGATE=1
+        export_focused_test_tool_environment
+        focused_test_runner_current || exit 2
+    fi
+    if [ "$LANE" = j03-authored-locators ]; then
+        export SIMPLE_LIB=src SIMPLE_J03_FIXTURE_MANIFEST_SHA256="$_rl_j03_manifest"
+        SIMPLE_J03_FIXTURE_READY=$(host_path_native "$_rl_j03_ready") || exit 2
+        export SIMPLE_J03_FIXTURE_READY
     fi
     if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
-        export SIMPLE_SDOCTEST_PROFILE=1 SIMPLE_SDOCTEST_REVIEWED_EVIDENCE=1
+        export SIMPLE_LIB=src SIMPLE_SDOCTEST_PROFILE=1 SIMPLE_SDOCTEST_REVIEWED_EVIDENCE=1
         if [ ! -f "$_elc_root/$_rl_target" ] || [ ! -r "$_elc_root/$_rl_target" ]; then
             echo "ERROR — missing or unreadable language reference: $_rl_target" >&2
             exit 2
@@ -759,6 +871,7 @@ exec_lane_command() (
         export SIMPLE_BIN="$_elc_compiler" SIMPLE_NO_BOOTSTRAP_DELEGATE=1
         export TYPED_QUEUE_RESULTS_ROOT="$_rl_out/$_rl_target"
         export TYPED_QUEUE_SOURCE_COMMIT="$SOURCE_COMMIT" TYPED_QUEUE_COMPILER_SHA256="$RESOLVED_CLI_DIGEST"
+        export TYPED_QUEUE_MANAGER_PIN="$_rl_queue_manager_pin"
         mkdir "$TYPED_QUEUE_RESULTS_ROOT" || exit 2
         CDPATH= cd -- "$_elc_root" && exec "$@"
         exit 2
@@ -789,7 +902,8 @@ write_lane_sdn() {
     _wls_pphase=${PRODUCER_PHASE:-0}
     _wls_commit_e=$(sdn_escape "${SOURCE_COMMIT:-unknown}")
 
-    cat > "$_wls_file" <<EOF
+    {
+        cat <<EOF || return 2
 # Whole-test lane receipt (SDN)
 whole_test_lane:
   schema: simple-whole-test-lane-v1
@@ -817,6 +931,21 @@ whole_test_lane:
   log_file: "$_wls_log_e"
   command: "$_wls_cmd_e"
 EOF
+        if [ -n "$RESOLVED_TEST_RUNNER_DIGEST" ]; then
+            printf '  test_runner_digest: "%s"\n' "$RESOLVED_TEST_RUNNER_DIGEST"
+        fi
+        if [ "$_wls_lane" = j03-authored-locators ] && [ "$_wls_status" = pass ]; then
+            cat <<EOF
+  evidence_scope: typed-snapshot-extraction
+  fixture_ready: "${_rl_j03_ready#"$_rl_out"/}"
+  fixture_manifest_sha256: "$_rl_j03_manifest"
+  fixture_bundle_sha256: "$_rl_j03_bundle"
+  gate_sha256: "$_rl_j03_gate"
+  spec_sha256: "$_rl_j03_spec"
+  log_sha256: "$_rl_j03_log"
+EOF
+        fi
+    } > "$_wls_file"
 }
 
 # Require explicit resolver outputs before compiler discovery can supply defaults.
@@ -901,7 +1030,65 @@ run_trace_queue() (
         "$RESOLVED_CLI_DIGEST" "$_rtq_dir"
 )
 
+# Bind the original managed files by canonical path and bytes across the broad
+# suite. Keep the snapshot in the lane process, outside the results directory.
+trace_queue_evidence_snapshot() (
+    _tqe_queue="$1/queue"
+    [ "$(CDPATH= cd -- "$_tqe_queue" && pwd -P)" = "$_tqe_queue" ] || return 2
+    set -- "$_tqe_queue"/trace-queue.*
+    [ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || return 2
+    set -- "$_tqe_queue/gate.log" "$1/result" "$1/result.expectations" "$1/result.trace-events.sdnstream"
+    for _tqe_file do
+        [ -f "$_tqe_file" ] && [ ! -L "$_tqe_file" ] && [ -s "$_tqe_file" ] || return 2
+    done
+    _host_dry=0
+    host_sha256_batch "$@"
+)
+
+# The guard and its Node modules run before the staged Git verifier can
+# validate them. Compare the actual bytes, independent of index flags and
+# clean filters. Keep the controller's own reader for the pin and projection.
+typed_queue_drivers_valid() (
+    set -- scripts/check/check-typed-queue-incremental.cjs \
+        scripts/check/check-typed-queue.shs scripts/check/git-input-verifier.cjs
+    if [ "${TYPED_QUEUE_LINUX_DELEGATED_CGROUP+x}" = x ]; then
+        set -- "$@" scripts/check/linux-delegated-capacity.cjs
+    fi
+    [ ! -L scripts ] && [ ! -L scripts/check ] || exit 1
+    for driver do
+        [ -f "$driver" ] && [ ! -L "$driver" ] && [ -s "$driver" ] || exit 1
+        case "$driver" in
+            scripts/check/check-typed-queue-incremental.cjs|scripts/check/git-input-verifier.cjs)
+                reader="$DEFAULT_ROOT/$driver"
+                [ -f "$reader" ] && [ ! -L "$reader" ] && cmp -s "$driver" "$reader" || exit 1 ;;
+        esac
+    done
+    # Keep the fixed path list in Git tree order. hash-object reads the
+    # working files directly, including skip-worktree and assume-unchanged.
+    entries=$(git ls-tree "$SOURCE_COMMIT" -- "$@") || exit 1
+    expected=$(printf '%s\n' "$entries" | LC_ALL=C awk -v count="$#" '
+        $1 !~ /^100(644|755)$/ || $2 != "blob" || NF != 4 { exit 1 }
+        { print $3 }
+        END { if (NR != count) exit 1 }
+    ') || exit 1
+    observed=$(git hash-object --no-filters -- "$@") || exit 1
+    [ "$observed" = "$expected" ]
+)
+
 # Bind the candidate to this checkout, independent of a caller's Git context.
+j03_fixture_identity() (
+    _jfi_root=$1
+    _jfi_ready=$2
+    [ -d "$_jfi_ready" ] && [ ! -L "$_jfi_ready" ] || exit 2
+    for _jfi_file in "$_jfi_ready/fixture.sdn" "$_jfi_ready/snapshots.bundle" \
+        "$_jfi_root/$J03_GATE" "$_jfi_root/$J03_SPEC"; do
+        [ -f "$_jfi_file" ] && [ ! -L "$_jfi_file" ] || exit 2
+        _jfi_hash=$(file_sha256 "$_jfi_file")
+        [ "${#_jfi_hash}" -eq 64 ] && ! printf '%s' "$_jfi_hash" | grep -q '[^0-9a-f]' || exit 2
+        printf '%s\n' "$_jfi_hash"
+    done
+)
+
 reference_checkout_valid() (
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
     CDPATH= cd -- "$1" || exit 1
@@ -909,7 +1096,52 @@ reference_checkout_valid() (
         echo "ERROR — focused checkout HEAD must match --source-commit" >&2
         exit 1
     }
-    _ref_changes=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || exit 1
+    _ref_root=$(git rev-parse --show-toplevel) || exit 1
+    _ref_root=$(CDPATH= cd -- "$_ref_root" && pwd -P) || exit 1
+    [ "$(pwd -P)" = "$_ref_root" ] || exit 1
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
+        # The runner consumes these files and expands imports below src/.
+        _ref_entries=$(git -c core.fsmonitor=false ls-files -v --error-unmatch -- \
+            src config/sdoctest.sdn config/simple.test.sdn \
+            config/traceability/language-reference-examples.sdn $_rl_list) || {
+            echo "ERROR — focused checkout is missing tracked Markdown execution inputs" >&2
+            exit 1
+        }
+        _ref_unchecked=$(printf '%s\n' "$_ref_entries" | LC_ALL=C awk '/^[a-zS] / { print substr($0, 3); exit }') ||
+            exit 1
+        if [ -n "$_ref_unchecked" ]; then
+            echo "ERROR — focused checkout has an unverifiable Markdown input: $_ref_unchecked" >&2
+            exit 1
+        fi
+    elif [ "$LANE" = j03-authored-locators ]; then
+        # Word splitting is intentional for the fixed, whitespace-free input paths.
+        _ref_entries=$(git -c core.fsmonitor=false ls-files -v --error-unmatch -- \
+            src $J03_TRACKED_INPUTS) || exit 1
+        if printf '%s\n' "$_ref_entries" | LC_ALL=C grep -q '^[a-zS] '; then
+            echo "ERROR — focused checkout has an unverifiable J03 input" >&2
+            exit 1
+        fi
+        for _ref_input in $J03_TRACKED_INPUTS; do
+            _ref_tree_entry=$(git ls-tree --format='%(objectmode) %(objectname)' "$SOURCE_COMMIT" -- "$_ref_input") || exit 1
+            if [ ! -f "$_ref_input" ] || [ -L "$_ref_input" ] ||
+                    ! _ref_raw_blob=$(git hash-object --no-filters -- "$_ref_input") ||
+                    { [ "$_ref_tree_entry" != "100644 $_ref_raw_blob" ] && [ "$_ref_tree_entry" != "100755 $_ref_raw_blob" ]; }; then
+                echo "ERROR — raw J03 input differs from committed regular file: $_ref_input" >&2
+                exit 1
+            fi
+        done
+        _ref_ignored=$(git -c core.quotePath=false ls-files --others --ignored --exclude-standard -- 'src/*.spl' 'test/*.spl') ||
+            exit 1
+        if [ -n "$_ref_ignored" ]; then
+            printf 'ERROR — ignored Simple source in J03 checkout:\n%s\n' "$_ref_ignored" >&2
+            exit 1
+        fi
+    elif [ "$LANE" = typed-queue ] && ! typed_queue_drivers_valid; then
+        echo "ERROR — focused checkout has missing or mismatched typed queue drivers" >&2
+        exit 1
+    fi
+    set -- -c core.fsmonitor=false -c core.ignoreStat=false -c core.trustctime=true -c core.checkStat=default
+    _ref_changes=$(git "$@" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit 1
     [ -z "$_ref_changes" ] || {
         echo "ERROR — focused checkout has tracked or untracked changes" >&2
         exit 1
@@ -926,12 +1158,22 @@ run_lanes() {
     case "$_rl_lane" in
         all) _rl_list="md comment unit sspec" ;;
         typed-queue) _rl_list="typed-queue-local typed-queue-api" ;;
-        md|comment|unit|sspec) _rl_list="$_rl_lane" ;;
+        md|comment|unit|sspec|j03-authored-locators) _rl_list="$_rl_lane" ;;
         *)
-            echo "ERROR — invalid --lane '$_rl_lane' (expected all|md|comment|unit|sspec|typed-queue)" >&2
+            echo "ERROR — invalid --lane '$_rl_lane' (see --help)" >&2
             return 2 ;;
     esac
 
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ] || [ "$LANE" = j03-authored-locators ]; then
+        _rl_git_vars=$(git rev-parse --local-env-vars) || {
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "cannot isolate focused checkout Git inputs"
+            return 2
+        }
+        for _rl_git_var in $_rl_git_vars; do
+            unset "$_rl_git_var"
+        done
+        export GIT_NO_REPLACE_OBJECTS=1
+    fi
     if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
         _rl_lane=md-language-reference
         _rl_list="doc/07_guide/quick_reference/syntax_quick_reference.md
@@ -953,7 +1195,8 @@ run_lanes() {
         return 2
     fi
 
-    if { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ]; } && ! reference_checkout_valid "$_rl_root"; then
+    if { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ] || [ "$LANE" = j03-authored-locators ]; } &&
+            ! reference_checkout_valid "$_rl_root"; then
         write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "focused checkout must be clean at the candidate commit"
         return 2
     fi
@@ -962,6 +1205,12 @@ run_lanes() {
         write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "compiler qualification failed"
         return 2
     }
+    if [ "$_rl_lane" = typed-queue ] && [ "$_rl_dry" -eq 0 ]; then
+        if ! _rl_queue_manager_pin=$(typed_queue_manager_pin "$_rl_root") || [ -z "$_rl_queue_manager_pin" ]; then
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "typed queue manager inputs unavailable"
+            return 2
+        fi
+    fi
 
     mkdir -p "$_rl_out" || {
         echo "ERROR — cannot create results directory: $_rl_out" >&2
@@ -972,9 +1221,35 @@ run_lanes() {
         return 2
     }
 
-    if [ "$TRACE_QUEUE" -eq 1 ] && ! run_trace_queue "$_rl_root" "$_rl_out"; then
-        write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "queue evidence failed (see queue/gate.log)"
-        return 2
+    if [ "$TRACE_QUEUE" -eq 1 ]; then
+        if ! run_trace_queue "$_rl_root" "$_rl_out" || ! _rl_queue_snapshot=$(trace_queue_evidence_snapshot "$_rl_out"); then
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "queue evidence failed (see queue/gate.log)"
+            return 2
+        fi
+    fi
+    if [ "$LANE" = j03-authored-locators ]; then
+        if ! _rl_j03_dir=$(mktemp -d "$_rl_out/j03-fixture.XXXXXX") ||
+                ! (CDPATH= cd -- "$_rl_root" && sh "$J03_GATE" --selftest-j03-export "$_rl_j03_dir/handoff") \
+                    >"$_rl_out/j03-fixture-export.log" 2>&1 ||
+                ! _rl_j03_identity=$(j03_fixture_identity "$_rl_root" "$_rl_j03_dir/handoff/ready"); then
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "J03 fixture export failed (see j03-fixture-export.log)"
+            return 2
+        fi
+        _rl_j03_ready="$_rl_j03_dir/handoff/ready"
+        {
+            read -r _rl_j03_manifest
+            read -r _rl_j03_bundle
+            read -r _rl_j03_gate
+            read -r _rl_j03_spec
+        } <<EOF
+$_rl_j03_identity
+EOF
+        if ! reference_checkout_valid "$_rl_root" ||
+                [ "$(file_sha256 "$RESOLVED_COMPILER")" != "$RESOLVED_CLI_DIGEST" ] ||
+                ! focused_test_runner_current; then
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "J03 checkout or admitted tools changed before execution"
+            return 2
+        fi
     fi
 
     _rl_dry_bool=false
@@ -986,7 +1261,7 @@ run_lanes() {
     _rl_total=0
     _rl_passed=0
     _rl_failed=0
-    _rl_checkout_blocked=0
+    _rl_blocked_reason=""
     _rl_failed_names=""
     _rl_sum_expected=0
     _rl_sum_executed=0
@@ -999,6 +1274,7 @@ run_lanes() {
         _rl_total=$((_rl_total + 1))
         _rl_cur=$_rl_target
         _rl_kind=$_rl_target
+        _rl_single=0
         # Build the exact argv once for both the receipt and execution.
         case "$_rl_target" in
             *.md)
@@ -1015,6 +1291,7 @@ run_lanes() {
                 fi
                 set -- "$@" test/01_unit ;;
             sspec) set -- test test/02_integration test/03_system test/04_smoke ;;
+            j03-authored-locators) _rl_single=1; set -- test "$J03_SPEC" ;;
             typed-queue-local) set -- sh scripts/check/check-typed-queue.shs ;;
             typed-queue-api) set -- sh scripts/check/check-typed-queue.shs --api ;;
             *) return 2 ;;
@@ -1057,7 +1334,7 @@ run_lanes() {
             cat "$_rl_log"
             if [ "$_rl_lane" = typed-queue ] && [ "$_rl_rc" -ne 0 ]; then
                 echo "ERROR — $_rl_cur guard failed, no completed matrix credit" >&2
-            elif ! parse_lane_counts "$_rl_kind" "$_rl_log" && [ "$_rl_rc" -eq 0 ]; then
+            elif ! parse_lane_counts "$_rl_kind" "$_rl_log" "$_rl_single" && [ "$_rl_rc" -eq 0 ]; then
                 echo "ERROR — $_rl_cur did not report one complete, nonempty, passing lane summary" >&2
                 _rl_rc=2
             fi
@@ -1073,12 +1350,29 @@ run_lanes() {
             _rl_sum_failed=$((_rl_sum_failed + LANE_FAILED))
             _rl_sum_skipped=$((_rl_sum_skipped + LANE_SKIPPED))
             _rl_sum_pending=$((_rl_sum_pending + LANE_PENDING))
-            # The pilot intake reads sspec.sdn, so checkout drift must block
-            # this receipt before publication, even with a green queue worker.
-            if [ "$_rl_rc" -eq 0 ] && [ "$TRACE_QUEUE" -eq 1 ] && ! reference_checkout_valid "$_rl_root"; then
+            if [ -z "$_rl_blocked_reason" ] && [ -n "$RESOLVED_TEST_RUNNER" ] && ! focused_test_runner_current; then
+                _rl_blocked_reason="admitted test runner changed during execution"
+            fi
+            # A passing focused receipt can be consumed independently of the
+            # summary. Check the checkout before publishing it.
+            if [ -z "$_rl_blocked_reason" ] && [ "$_rl_rc" -eq 0 ] &&
+                    { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$_rl_lane" = typed-queue ] || [ "$TRACE_QUEUE" -eq 1 ] ||
+                      [ "$_rl_lane" = j03-authored-locators ]; }; then
+                if ! reference_checkout_valid "$_rl_root"; then
+                    _rl_blocked_reason="focused checkout changed during execution"
+                elif [ "$TRACE_QUEUE" -eq 1 ] &&
+                        { ! _rl_queue_after=$(trace_queue_evidence_snapshot "$_rl_out") || [ "$_rl_queue_after" != "$_rl_queue_snapshot" ]; }; then
+                    _rl_blocked_reason="managed queue evidence missing or changed during SSpec"
+                elif [ "$_rl_lane" = j03-authored-locators ] &&
+                        { [ "$(j03_fixture_identity "$_rl_root" "$_rl_j03_ready")" != "$_rl_j03_identity" ] ||
+                          [ "$(file_sha256 "$RESOLVED_COMPILER")" != "$RESOLVED_CLI_DIGEST" ] ||
+                          ! _rl_j03_log=$(file_sha256 "$_rl_log") || [ "${#_rl_j03_log}" -ne 64 ]; }; then
+                    _rl_blocked_reason="J03 fixture or admitted CLI changed during SSpec, or raw log could not be pinned"
+                fi
+            fi
+            if [ -n "$_rl_blocked_reason" ]; then
                 _rl_st="blocked"
                 _rl_rc=2
-                _rl_checkout_blocked=1
             elif [ "$_rl_rc" -eq 0 ]; then
                 _rl_st="pass"
                 _rl_passed=$((_rl_passed + 1))
@@ -1097,7 +1391,7 @@ run_lanes() {
     done
 
     _rl_summary_status="pass"
-    if [ "$_rl_checkout_blocked" -eq 1 ]; then
+    if [ -n "$_rl_blocked_reason" ]; then
         _rl_summary_status="blocked"
     elif [ "$_rl_failed" -gt 0 ]; then
         _rl_summary_status="fail"
@@ -1106,6 +1400,7 @@ run_lanes() {
     elif { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ]; } && ! reference_checkout_valid "$_rl_root"; then
         # Preserve the observed counts, but never credit a changed checkout.
         _rl_summary_status="blocked"
+        _rl_blocked_reason="focused checkout changed during execution"
     fi
 
     _rl_comp_e=$(sdn_escape "$RESOLVED_COMPILER")
@@ -1144,7 +1439,7 @@ whole_test_lanes_summary:
   status: $_rl_summary_status
 EOF
         if [ "$_rl_summary_status" = blocked ]; then
-            echo '  blocked_reason: "focused checkout changed during execution"'
+            printf '  blocked_reason: "%s"\n' "$_rl_blocked_reason"
         fi
         cat <<EOF
 
@@ -1155,7 +1450,7 @@ EOF
     rm -f "$_rl_rows_file"
 
     if [ "$_rl_summary_status" = blocked ]; then
-        echo "BLOCKED — focused checkout changed during execution (receipt: $_rl_summary)" >&2
+        echo "BLOCKED — $_rl_blocked_reason (receipt: $_rl_summary)" >&2
         return 2
     fi
     if [ "$_rl_failed" -gt 0 ]; then
@@ -1171,6 +1466,7 @@ EOF
 }
 
 run_selftest() {
+    unset GIT_ATTR_SOURCE
     _st_dir=$(mktemp -d "${TMPDIR:-/tmp}/whole-test-lanes-st.XXXXXX") || {
         echo "ERROR — nothing was checked (cannot create selftest scratch dir)"
         exit 2
@@ -1276,14 +1572,24 @@ EOF
     cat > "$_st_dir/p4_pkg/bin/simple" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
+    if [ -n "${MOCK_CHANGE_RUNNER_DURING_VERSION:-}" ]; then
+        printf '%s\n' 'changed runner bytes' >> "$MOCK_CHANGE_RUNNER_DURING_VERSION"
+    fi
     echo "simple 1.0.0"
     exit 0
 fi
 if [ "${1:-}" = "test" ] && [ "${2:-}" = "--help" ]; then
+    if [ -n "${MOCK_HELP_MARKER:-}" ]; then
+        printf '%s\n' "${SIMPLE_TOOL_DIR:-}" "${OS-unset}" > "$MOCK_HELP_MARKER"
+    fi
     echo "usage: simple test [options]"
     exit 0
 fi
 printf 'MOCK_ARGV:%s\n' "$*"
+if [ -n "${MOCK_EXPECT_TEST_TOOL_DIR:-}" ]; then
+    [ "${SIMPLE_TOOL_DIR:-}" = "$MOCK_EXPECT_TEST_TOOL_DIR" ] &&
+        [ "${OS-unset}" = "$MOCK_EXPECT_TEST_TOOL_OS" ] || exit 9
+fi
 [ "${SIMPLE_BINARY:-}" = "$0" ] && [ "${SIMPLE_TEST_BINARY:-}" = "$0" ] || exit 3
 case " $* " in
     *' --mode=native --native-backend=llvm ') [ "${SIMPLE_NO_STUB_FALLBACK:-}" = 1 ] || exit 4 ;;
@@ -1297,12 +1603,44 @@ if [ -n "${MOCK_FAIL_PATTERN:-}" ]; then
     esac
 fi
 echo "MOCK_OK:$*"
+mock_doctest_line() {
+    if [ "${MOCK_DOCTEST_EOL:-lf}" = crlf ]; then
+        printf '%s\r\n' "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
 case "$*" in
+    *j03_authored_locator_snapshot_spec.spl*)
+        [ "$#" -eq 4 ] && [ "$1" = test ] &&
+            [ "$2" = test/02_integration/app/fixtures/j03_authored_locator_snapshot_spec.spl ] &&
+            [ "$3" = --no-db ] && [ "$4" = --mode=interpreter ] || exit 10
+        [ "${SIMPLE_LIB:-}" = src ] && [ "${SIMPLE_NO_BOOTSTRAP_DELEGATE:-}" = 1 ] &&
+            [ "${GIT_NO_REPLACE_OBJECTS:-}" = 1 ] && [ -z "${GIT_DIR:-}${GIT_CONFIG_COUNT:-}" ] || exit 11
+        j03_manifest="$SIMPLE_J03_FIXTURE_READY/fixture.sdn"
+        j03_bundle="$SIMPLE_J03_FIXTURE_READY/snapshots.bundle"
+        . ./scripts/lib/host.shs || exit 12
+        [ -s "$j03_manifest" ] && [ -s "$j03_bundle" ] &&
+            manifest_sum=$(host_sha256_file "$j03_manifest") && [ "$manifest_sum" = "$SIMPLE_J03_FIXTURE_MANIFEST_SHA256" ] &&
+            grep -Fq 'schema: "simple.trace-j03-git-fixture/v2"' "$j03_manifest" || exit 12
+        echo 'Files: 1 discovered, 1 executed'
+        case "${MOCK_J03_RESULT:-pass}" in
+            missing) ;;
+            zero) echo 'Results: 0 total, 0 passed, 0 failed' ;;
+            skipped) echo 'Results: 1 total, 1 passed, 0 failed, 1 skipped' ;;
+            duplicate) printf '%s\n' 'Results: 1 total, 1 passed, 0 failed' 'Results: 1 total, 1 passed, 0 failed' ;;
+            pass|changed)
+                if [ "${MOCK_J03_RESULT:-pass}" = changed ]; then printf 'drift\n' >> "$j03_bundle"; fi
+                echo 'Results: 1 total, 1 passed, 0 failed' ;;
+        esac
+        exit 0 ;;
     *--sdoctest*)
         case "${3:-}" in
             *.md)
-                [ "${SIMPLE_SDOCTEST_PROFILE:-}" = 1 ] &&
-                    [ "${SIMPLE_SDOCTEST_REVIEWED_EVIDENCE:-}" = 1 ] || exit 7
+                [ "${SIMPLE_LIB:-}" = src ] && [ "${SIMPLE_SDOCTEST_PROFILE:-}" = 1 ] &&
+                    [ "${SIMPLE_SDOCTEST_REVIEWED_EVIDENCE:-}" = 1 ] &&
+                    [ -z "${GIT_DIR:-}${GIT_CONFIG_COUNT:-}" ] &&
+                    [ "${GIT_NO_REPLACE_OBJECTS:-}" = 1 ] || exit 7
                 if [ "${MOCK_EXPECT_NO_DELEGATE:-}" = 1 ]; then
                     [ "${SIMPLE_NO_BOOTSTRAP_DELEGATE:-}" = 1 ] &&
                         [ "${SIMPLE_BOOTSTRAP_DRIVER:-}" = fixture-unadmitted ] || exit 8
@@ -1311,17 +1649,22 @@ case "$*" in
                 _mock_zero=0000000000000000000000000000000000000000000000000000000000000000
                 _mock_record="sdoctest_reviewed: [\"$3\", \"example-fixture\", \"$_mock_zero\", \"$_mock_zero\"]"
                 case "${MOCK_REFERENCE_RECEIPT_MODE:-valid}" in
-                    valid) printf '%s\n' "$_mock_record" ;;
+                    valid) mock_doctest_line "$_mock_record" ;;
                     missing) ;;
                     duplicate) printf '%s\n' "$_mock_record" "$_mock_record" ;;
                     stale) printf '%s\n' "$_mock_record" | sed 's/0000/1111/' ;;
                     wrong-path) printf '%s\n' "$_mock_record" | sed 's@doc/07_guide/@elsewhere/@' ;;
+                    interior-cr) printf '%s\r]\r\n' "${_mock_record%]}" ;;
                 esac
                 if [ "${MOCK_DIRTY_PAGE:-}" = "$3" ]; then echo "changed" >> "$3"; fi
-                if [ "$3" = "${MOCK_EMPTY_PAGE:-}" ]; then MOCK_MD_SUMMARY=empty; fi ;;
+                MOCK_MD_SUMMARY=reference
+                if [ "$3" = "${MOCK_EMPTY_PAGE:-}" ]; then MOCK_MD_SUMMARY=empty; fi
+                if [ "$3" = "${MOCK_EXTRA_PASS_PAGE:-}" ]; then MOCK_MD_SUMMARY=reference-extra; fi ;;
         esac
         case "${MOCK_MD_SUMMARY:-valid}" in
             valid) echo 'SDoctest Results: 12 total, 11 passed, 0 failed, 1 skipped, 0 errors' ;;
+            reference) mock_doctest_line 'SDoctest Results: 2 total, 1 passed, 0 failed, 1 skipped, 0 errors' ;;
+            reference-extra) echo 'SDoctest Results: 3 total, 2 passed, 0 failed, 1 skipped, 0 errors' ;;
             compact) echo 'Sdoctest: 11 passed, 0 failed, 1 skipped' ;;
             missing) echo 'Results: 12 total, 12 passed, 0 failed' ;;
             empty) echo 'Sdoctest: 0 passed, 0 failed, 0 skipped' ;;
@@ -1330,8 +1673,15 @@ case "$*" in
             accepted) echo 'SDoctest Results (fail-as-success): 12 total, 12 passed, 0 failed, 1 accepted, 0 skipped, 0 errors' ;;
             inconsistent) echo 'SDoctest Results: 12 total, 9 passed, 0 failed, 1 skipped, 0 errors' ;;
             duplicate) printf '%s\n' 'Sdoctest: 1 passed, 0 failed, 0 skipped' 'Sdoctest: 1 passed, 0 failed, 0 skipped' ;;
+            interior-cr) printf 'SDoctest Results: 12 total, 11 passed, 0 failed, 1 skipped, 0 err\rors\r\n' ;;
+            misleading-zero) echo 'Sdoctest: 1 note 0 note 0 note: 0 passed, 0 failed, 0 skipped' ;;
         esac ;;
-    *--spl-doctest*) echo 'SPL Doctest: 7 passed, 0 failed, 2 skipped' ;;
+    *--spl-doctest*)
+        case "${MOCK_COMMENT_SUMMARY:-valid}" in
+            interior-cr) printf 'SPL Doctest:\r 7 passed, 0 failed, 2 skipped\r\n' ;;
+            misleading-zero) echo 'SPL Doctest: 1 note 0 note 0 note: 0 passed, 0 failed, 0 skipped' ;;
+            *) mock_doctest_line 'SPL Doctest: 7 passed, 0 failed, 2 skipped' ;;
+        esac ;;
     *test/01_unit*)
         echo 'Files:   2 discovered, 2 executed'
         echo 'Results: 13 total, 13 passed, 0 failed' ;;
@@ -1451,7 +1801,11 @@ EOF
     for _st_page in $_st_pages; do
         : > "$_st_ref_root/doc/07_guide/$_st_page.md"
     done
-    mkdir -p "$_st_ref_root/config/traceability"
+    mkdir -p "$_st_ref_root/config/traceability" "$_st_ref_root/src"
+    : > "$_st_ref_root/src/reference_library.spl"
+    : > "$_st_ref_root/config/sdoctest.sdn"
+    : > "$_st_ref_root/config/simple.test.sdn"
+    : > "$_st_ref_root/doc/unrelated.md"
     {
         printf '%s\n' 'examples |path, id, payload_sha256|'
         for _st_page in $_st_pages; do
@@ -1460,7 +1814,7 @@ EOF
     } > "$_st_ref_root/config/traceability/language-reference-examples.sdn"
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
     git init -q "$_st_ref_root" &&
-        git -C "$_st_ref_root" add doc config &&
+        git -C "$_st_ref_root" add doc config src &&
         git -C "$_st_ref_root" -c core.hooksPath=/dev/null -c user.name=Fixture \
             -c user.email=fixture@example.invalid commit -q --no-gpg-sign -m "Reference fixture" || exit 2
     _st_ref_commit=$(git -C "$_st_ref_root" rev-parse HEAD) || exit 2
@@ -1494,16 +1848,77 @@ EOF
     st_expect_grep "reference-malformed-reason" "$_st_dir/last.err" "requires a phase-stamped full CLI"
     st_expect_grep "reference-blocked-summary" "$_st_summary_path" "status: blocked"
     st_expect_grep "reference-blocked-preserves-broad" "$_st_ref_out/whole-test-lanes.sdn" "requested_lane: all"
-    st_expect_rc "reference-pages" 0 env SIMPLE_SDOCTEST_PROFILE=0 \
+    _st_tool_dir="$_st_dir/admitted tools"
+    _st_runner_name=simple_test_runner
+    _st_test_tool_os=unset
+    _st_foreign_os=Windows_NT
+    if [ "$(host_os)" = windows ]; then
+        _st_runner_name=simple_test_runner.exe
+        _st_test_tool_os=Windows_NT
+        _st_foreign_os=Linux
+    fi
+    mkdir -p "$_st_tool_dir"
+    _st_runner_file="$_st_tool_dir/$_st_runner_name"
+    printf '%s\n' 'fixture test runner bytes' > "$_st_runner_file"
+    chmod +x "$_st_runner_file"
+    _st_runner_hash=$(file_sha256 "$_st_runner_file")
+    _st_help_marker="$_st_dir/runner-help-marker"
+    st_expect_rc "reference-unbound-runner" 2 env WHOLE_TEST_RUNNER_SHA256= \
+        SIMPLE_TOOL_DIR="$_st_tool_dir" MOCK_HELP_MARKER="$_st_help_marker" "$@" --lane md
+    st_expect_rc "reference-mismatched-runner" 2 env WHOLE_TEST_RUNNER_SHA256="$_st_p4_sha" \
+        SIMPLE_TOOL_DIR="$_st_tool_dir" MOCK_HELP_MARKER="$_st_help_marker" "$@" --lane md
+    st_expect_grep "reference-runner-mismatch-reason" "$_st_dir/last.err" "test runner digest mismatch"
+    st_expect_rc "reference-missing-runner-no-sibling-fallback" 2 env WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" \
+        SIMPLE_TOOL_DIR="$_st_dir/p4_pkg/bin" MOCK_HELP_MARKER="$_st_help_marker" "$@" --lane md
+    st_expect_grep "reference-runner-missing-reason" "$_st_dir/last.err" "missing or nonregular admitted test runner"
+    st_expect_rc "reference-runner-changed-before-help" 2 env WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" \
+        SIMPLE_TOOL_DIR="$_st_tool_dir" MOCK_HELP_MARKER="$_st_help_marker" \
+        MOCK_CHANGE_RUNNER_DURING_VERSION="$_st_runner_file" "$@" --lane md
+    st_expect_grep "reference-runner-changed-reason" "$_st_dir/last.err" "test runner digest mismatch"
+    st_expect_rc "reference-refused-before-runner-help" 1 test -e "$_st_help_marker"
+    printf '%s\n' 'fixture test runner bytes' > "$_st_runner_file"
+    set -- env SIMPLE_TOOL_DIR="$_st_tool_dir" WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" "$@"
+    _st_native_tool_dir=$(host_path_native "$(CDPATH= cd -- "$_st_tool_dir" && pwd -P)") || exit 2
+    st_expect_rc "reference-pages" 0 env SIMPLE_SDOCTEST_PROFILE=0 OS="$_st_foreign_os" \
+        SIMPLE_LIB=fixture-unbound GIT_DIR="$_st_dir/not-a-repository" \
+        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0="$_st_dir/repo_no_00" \
         SIMPLE_NO_BOOTSTRAP_DELEGATE=0 SIMPLE_BOOTSTRAP_DRIVER=fixture-unadmitted \
-        MOCK_EXPECT_NO_DELEGATE=1 "$@" --lane md
+        MOCK_EXPECT_TEST_TOOL_DIR="$_st_native_tool_dir" MOCK_EXPECT_TEST_TOOL_OS="$_st_test_tool_os" \
+        MOCK_EXPECT_NO_DELEGATE=1 MOCK_HELP_MARKER="$_st_help_marker" "$@" --lane md
+    st_expect_grep "reference-runner-help-pin" "$_st_help_marker" 'admitted tools'
+    st_expect_grep "reference-runner-help-host" "$_st_help_marker" "$_st_test_tool_os"
+    st_expect_grep "reference-runner-digest-receipt" "$_st_ref_out/md-syntax.sdn" "test_runner_digest: \"$_st_runner_hash\""
     for _st_page in $_st_pages; do
         st_expect_grep "reference-$_st_page" "$_st_ref_out/md-${_st_page##*/}.log" \
             "MOCK_ARGV:test --sdoctest doc/07_guide/$_st_page.md --no-db --mode=interpreter"
         st_expect_grep "reference-no-delegate-$_st_page" "$_st_ref_out/md-${_st_page##*/}.log" \
             "MOCK_NO_BOOTSTRAP_DELEGATE:1"
     done
-    for _st_receipt_mode in missing duplicate stale wrong-path; do
+    _st_unverified_help="$_st_dir/unverified-help-marker"
+    for _st_input in doc/07_guide/language/syntax.md config/sdoctest.sdn config/simple.test.sdn \
+            config/traceability/language-reference-examples.sdn; do
+        git -C "$_st_ref_root" update-index --assume-unchanged -- "$_st_input" || exit 2
+        st_expect_rc "reference-unverified-$_st_input" 2 env MOCK_HELP_MARKER="$_st_unverified_help" "$@" --lane md
+        st_expect_grep "reference-unverified-diagnostic-$_st_input" "$_st_dir/last.err" \
+            "unverifiable Markdown input: $_st_input"
+        git -C "$_st_ref_root" update-index --no-assume-unchanged -- "$_st_input" || exit 2
+    done
+    git -C "$_st_ref_root" update-index --skip-worktree -- src/reference_library.spl || exit 2
+    st_expect_rc "reference-unverified-library" 2 env MOCK_HELP_MARKER="$_st_unverified_help" "$@" --lane md
+    st_expect_grep "reference-unverified-library-diagnostic" "$_st_dir/last.err" \
+        "unverifiable Markdown input: src/reference_library.spl"
+    git -C "$_st_ref_root" update-index --no-skip-worktree -- src/reference_library.spl || exit 2
+    st_expect_rc "reference-unverified-before-help" 1 test -e "$_st_unverified_help"
+    git -C "$_st_ref_root" update-index --skip-worktree -- doc/unrelated.md || exit 2
+    st_expect_rc "reference-unrelated-sparse" 0 "$@" --lane md
+    git -C "$_st_ref_root" update-index --no-skip-worktree -- doc/unrelated.md || exit 2
+    st_expect_rc "reference-crlf-records" 0 env MOCK_DOCTEST_EOL=crlf "$@" --lane md
+    st_expect_grep "reference-crlf-pass-count" "$_st_summary_path" "passed: 3"
+    _st_crlf_inventory="$_st_dir/reference-crlf.sdn"
+    awk '{ printf "%s\r\n", $0 }' "$_st_ref_root/config/traceability/language-reference-examples.sdn" > "$_st_crlf_inventory"
+    st_expect_rc "reference-crlf-inventory" 0 verify_reference_examples "$_st_crlf_inventory" \
+        doc/07_guide/language/syntax.md "$_st_ref_out/md-syntax.log" 1
+    for _st_receipt_mode in missing duplicate stale wrong-path interior-cr; do
         st_expect_rc "reference-receipt-$_st_receipt_mode" 1 env \
             MOCK_REFERENCE_RECEIPT_MODE="$_st_receipt_mode" "$@" --lane md
         st_expect_grep "reference-receipt-$_st_receipt_mode-diagnostic" "$_st_dir/last.err" \
@@ -1512,25 +1927,119 @@ EOF
     st_expect_rc "reference-restore-receipts" 0 "$@" --lane md
     st_expect_grep "reference-scope" "$_st_summary_path" "requested_lane: md-language-reference"
     st_expect_grep "reference-only-three" "$_st_summary_path" "total_lanes: 3"
+    st_expect_grep "reference-exact-pass-count" "$_st_summary_path" "passed: 3"
+    st_expect_grep "reference-illustrative-skips" "$_st_summary_path" "skipped: 3"
     st_expect_grep "reference-live-preserves-broad" "$_st_ref_out/whole-test-lanes.sdn" "requested_lane: all"
+    st_expect_rc "reference-unreviewed-extra-pass" 1 env MOCK_EXTRA_PASS_PAGE=doc/07_guide/language/syntax.md "$@" --lane md
+    st_expect_grep "reference-extra-pass-diagnostic" "$_st_dir/last.err" "did not report the complete exact reviewed example set"
+    st_expect_grep "reference-extra-pass-fails-page" "$_st_ref_out/md-syntax.sdn" "status: fail"
     st_expect_rc "reference-zero-page" 1 env MOCK_EMPTY_PAGE=doc/07_guide/language/syntax.md "$@" --lane md
     st_expect_grep "reference-zero-count" "$_st_ref_out/md-syntax.sdn" "executed: 0"
     st_expect_grep "reference-one-failed" "$_st_summary_path" "failed_lanes: 1"
     st_expect_rc "reference-dirty-during-run" 2 env MOCK_DIRTY_PAGE=doc/07_guide/language/syntax.md "$@" --lane md
     st_expect_grep "reference-dirty-after" "$_st_summary_path" "status: blocked"
-    st_expect_grep "reference-dirty-actual-count" "$_st_summary_path" "executed: 33"
+    st_expect_grep "reference-dirty-actual-count" "$_st_summary_path" "executed: 3"
+    st_expect_grep "reference-dirty-earlier-page" "$_st_ref_out/md-syntax_quick_reference.sdn" "status: pass"
+    for _st_page in syntax type_system; do
+        st_expect_grep "reference-dirty-$_st_page-blocked" "$_st_ref_out/md-$_st_page.sdn" "status: blocked"
+        st_expect_grep "reference-dirty-$_st_page-exit" "$_st_ref_out/md-$_st_page.sdn" "exit_code: 2"
+        st_expect_grep "reference-dirty-$_st_page-observed" "$_st_ref_out/md-$_st_page.sdn" "executed: 1"
+    done
 
     st_expect_rc "live-md-compact-summary" 0 env MOCK_MD_SUMMARY=compact sh "$_st_self" --lane md --compiler "$_st_dir/p4_pkg/bin/simple" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_compact"
-    for _st_summary in missing empty all-skipped error accepted inconsistent duplicate; do
+    for _st_summary in missing empty all-skipped error accepted inconsistent duplicate interior-cr misleading-zero; do
         st_expect_rc "reject-md-$_st_summary" 1 env MOCK_MD_SUMMARY="$_st_summary" sh "$_st_self" --lane md --compiler "$_st_dir/p4_pkg/bin/simple" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_$_st_summary"
         st_expect_grep "receipt-md-$_st_summary" "$_st_dir/out_$_st_summary/md.sdn" "status: fail"
     done
+    st_expect_grep "reject-md-misleading-zero-count" "$_st_dir/out_misleading-zero/md.sdn" "executed: 0"
+
+    st_expect_rc "live-comment-crlf-summary" 0 env MOCK_DOCTEST_EOL=crlf \
+        sh "$_st_self" --lane comment --compiler "$_st_dir/p4_pkg/bin/simple" \
+        --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_comment_crlf"
+    st_expect_grep "live-comment-crlf-count" "$_st_dir/out_comment_crlf/comment.sdn" "executed: 7"
+    st_expect_rc "reject-comment-interior-cr-summary" 1 env MOCK_COMMENT_SUMMARY=interior-cr \
+        sh "$_st_self" --lane comment --compiler "$_st_dir/p4_pkg/bin/simple" \
+        --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_comment_interior_cr"
+    st_expect_rc "reject-comment-misleading-zero-summary" 1 env MOCK_COMMENT_SUMMARY=misleading-zero \
+        sh "$_st_self" --lane comment --compiler "$_st_dir/p4_pkg/bin/simple" \
+        --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_comment_misleading_zero"
+    st_expect_grep "reject-comment-misleading-zero-count" \
+        "$_st_dir/out_comment_misleading_zero/comment.sdn" "executed: 0"
 
     st_expect_rc "live-fail-comment" 1 env MOCK_FAIL_PATTERN="--spl-doctest" sh "$_st_self" --lane all --compiler "$_st_dir/p4_pkg/bin/simple" --mode interpreter --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_live_fail"
     st_expect_grep "live-fail-summary-status" "$_st_dir/out_live_fail/whole-test-lanes.sdn" "status: fail"
     st_expect_grep "live-fail-summary-count" "$_st_dir/out_live_fail/whole-test-lanes.sdn" "failed_lanes: 1"
     st_expect_grep "live-fail-comment-rc" "$_st_dir/out_live_fail/comment.sdn" "exit_code: 1"
     st_expect_grep "live-fail-ran-remaining" "$_st_dir/out_live_fail/sspec.sdn" "status: pass"
+
+    # J03 uses the stock export and a mock CLI for the wrapper/receipt boundary.
+    _st_j03_root="$_st_dir/j03-checkout"
+    _st_j03_out="$_st_dir/out-j03"
+    _st_j03_lane="$_st_j03_out/j03-authored-locators.sdn"
+    _st_j03_summary="$_st_j03_out/j03-authored-locators-summary.sdn"
+    mkdir -p "$_st_j03_root/scripts/check" "$_st_j03_root/scripts/lib" "$_st_j03_root/${J03_SPEC%/*}" \
+        "$_st_j03_root/src" "$_st_j03_root/config" || exit 2
+    cp "$DEFAULT_ROOT/$J03_SPEC" "$_st_j03_root/$J03_SPEC" &&
+        cp "$SCRIPT_DIR/../lib/host.shs" "$_st_j03_root/scripts/lib/" &&
+        cp "$DEFAULT_ROOT/$J03_GATE" "$SCRIPT_DIR/trace-queue-anchors.shs" "$_st_j03_root/scripts/check/" || exit 2
+    : > "$_st_j03_root/src/fixture_source.spl"
+    : > "$_st_j03_root/config/simple.test.sdn"
+    for _st_j03_file in $J03_TRACKED_INPUTS; do
+        printf '%s filter=j03-test\n' "$_st_j03_file"
+    done > "$_st_j03_root/.gitattributes"
+    git init -q "$_st_j03_root" &&
+        git -C "$_st_j03_root" config filter.j03-test.clean "sed '/^# filtered physical J03 bytes$/d'" &&
+        git -C "$_st_j03_root" -c core.autocrlf=false add .gitattributes scripts test src config &&
+        git -C "$_st_j03_root" -c core.hooksPath=/dev/null -c user.name=Fixture \
+            -c user.email=fixture@example.invalid commit -q --no-gpg-sign -m "J03 lane checkout" || exit 2
+    _st_j03_commit=$(git -C "$_st_j03_root" rev-parse HEAD) || exit 2
+    set -- sh "$_st_self" --lane j03-authored-locators --root "$_st_j03_root" \
+        --results-dir "$_st_j03_out" --compiler "$_st_dir/p4_pkg/bin/simple"
+    st_expect_rc "j03-unattested" 2 "$@"
+    st_expect_grep "j03-unattested-zero" "$_st_j03_summary" "executed: 0"
+    set -- env SIMPLE_TOOL_DIR="$_st_tool_dir" WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" \
+        SIMPLE_J03_FIXTURE_READY=wrong SIMPLE_J03_FIXTURE_MANIFEST_SHA256=wrong \
+        "$@" --source-commit "$_st_j03_commit" --compiler-source-commit "$_st_j03_commit" \
+        --producer-phase 4 --producer-digest "$_st_p4_sha" --producer-source-commit "$_st_j03_commit" \
+        --cli-digest "$_st_p4_sha"
+    st_expect_rc "j03-native-refused" 2 "$@" --mode native
+    for _st_j03_file in $J03_TRACKED_INPUTS; do
+        printf '%s\n' '# filtered physical J03 bytes' >> "$_st_j03_root/$_st_j03_file"
+        git -C "$_st_j03_root" -c core.autocrlf=false add -- "$_st_j03_file" || exit 2
+        st_expect_rc "j03-filter-is-invisible-to-status-$_st_j03_file" 0 \
+            test -z "$(git -C "$_st_j03_root" status --porcelain)"
+        st_expect_rc "j03-refuses-filtered-bytes-$_st_j03_file" 2 "$@"
+        st_expect_grep "j03-raw-byte-refusal-$_st_j03_file" "$_st_dir/last.err" \
+            "raw J03 input differs from committed regular file: $_st_j03_file"
+        st_expect_grep "j03-raw-byte-zero-$_st_j03_file" "$_st_j03_summary" "executed: 0"
+        git -C "$_st_j03_root" cat-file blob "$_st_j03_commit:$_st_j03_file" > "$_st_j03_root/$_st_j03_file" || exit 2
+        git -C "$_st_j03_root" -c core.autocrlf=false add -- "$_st_j03_file" || exit 2
+    done
+    mkdir "$_st_j03_root/src/ignored" || exit 2
+    printf '/src/ignored/\n' >> "$_st_j03_root/.git/info/exclude"
+    printf 'val hidden_source = true\n' > "$_st_j03_root/src/ignored/untracked.spl"
+    st_expect_rc "j03-ignored-spl-invisible-to-status" 0 test -z "$(git -C "$_st_j03_root" status --porcelain)"
+    st_expect_rc "j03-refuses-ignored-spl" 2 "$@"
+    st_expect_grep "j03-ignored-source-reason" "$_st_dir/last.err" "src/ignored/untracked.spl"
+    st_expect_grep "j03-ignored-source-zero" "$_st_j03_summary" "executed: 0"
+    rm -f "$_st_j03_root/src/ignored/untracked.spl"
+    st_expect_rc "j03-export-refused" 2 env TMPDIR="$_st_dir/absent-tmp" "$@"
+    st_expect_grep "j03-export-refused-zero" "$_st_j03_summary" "executed: 0"
+    st_expect_rc "j03-export-pass" 0 "$@"
+    if ! grep -Fxq '  status: pass' "$_st_j03_summary"; then
+        cat "$_st_j03_out/j03-fixture-export.log" >&2
+    fi
+    st_expect_grep "j03-pass-summary" "$_st_j03_summary" "status: pass"
+    st_expect_grep "j03-pass-count" "$_st_j03_lane" "executed: 1"
+    st_expect_grep "j03-pass-scope" "$_st_j03_lane" "evidence_scope: typed-snapshot-extraction"
+    st_expect_grep "j03-pass-runner" "$_st_j03_lane" "test_runner_digest: \"$_st_runner_hash\""
+    for _st_j03_result in missing zero skipped duplicate; do
+        st_expect_rc "j03-refuses-$_st_j03_result" 1 env MOCK_J03_RESULT="$_st_j03_result" "$@"
+        st_expect_grep "j03-nonpass-$_st_j03_result" "$_st_j03_lane" "status: fail"
+    done
+    st_expect_rc "j03-changed-evidence" 2 env MOCK_J03_RESULT=changed "$@"
+    st_expect_grep "j03-stale-evidence-blocked" "$_st_j03_summary" "J03 fixture or admitted CLI changed"
+    st_expect_rc "j03-stale-no-pass-scope" 1 grep -q evidence_scope "$_st_j03_lane"
 
     # 6. Attested digest verification, producer identity, count parsing, and blocked receipts
     st_expect_rc "digest-mismatch-refused" 2 sh "$_st_self" --lane unit --compiler "$_st_dir/p4_pkg/bin/simple" --cli-digest "0000000000000000000000000000000000000000000000000000000000000000" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_bad_digest" --dry-run
@@ -1564,6 +2073,7 @@ echo "fixture: no worker receipt"
 EOF
     st_expect_rc "queue-receipt-required" 2 env \
         SIMPLE_NO_BOOTSTRAP_DELEGATE=0 SIMPLE_BOOTSTRAP_DRIVER=fixture-unadmitted \
+        SIMPLE_TOOL_DIR="$_st_tool_dir" WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" \
         sh "$_st_scripts/check/run-whole-test-lanes.shs" \
         --lane sspec --mode native --trace-queue --compiler "$_st_dir/p4_pkg/bin/simple" \
         --cli-digest "$_st_p4_sha" --producer-phase 3 --producer-digest "$_st_cnt_sha" \
@@ -1603,6 +2113,7 @@ EOF
             }
             createArchive(path.join(dir, "queue-evidence.zip"), names, dir);
         ' "$DEFAULT_ROOT/scripts/check/check-typed-queue-incremental.cjs" "$dir" "$focus" || exit 1
+        set -- $_rl_queue_manager_pin
         cat > "$dir/identity.sdn" <<EOF
 format: "typed-queue-focused-v1"
 source_commit: "$SOURCE_COMMIT"
@@ -1615,11 +2126,32 @@ executed_count: $count
 manifest_sha256: "$(file_sha256 "$dir/job.sdn")"
 receipt_sha256: "$(file_sha256 "$dir/queue.sdn")"
 bundle_sha256: "$(file_sha256 "$dir/queue-evidence.zip")"
-runner_sha256: "$RESOLVED_CLI_DIGEST"
+runner_sha256: "$1"
+manifest_writer_sha256: "$2"
+template_sha256: "$3"
+node_sha256: "$4"
+hosted_receipt_sha256: "$5"
+manager_inputs_sha256: "$6"
 EOF
     )
     SOURCE_COMMIT=$_st_compiler_commit
     RESOLVED_CLI_DIGEST=$_st_p4_sha
+    _st_pin_dir="$_st_dir/manager pin"
+    mkdir -p "$_st_pin_dir/runtime/deps" || exit 1
+    for _st_role in runner writer template runtime/deps/libspl_hosted_runtime.rlib; do
+        printf '%s\n' "$_st_role" > "$_st_pin_dir/$_st_role" || exit 1
+    done
+    cat > "$_st_pin_dir/runtime/hosted-runtime.env" <<EOF
+schema=simple-bootstrap-hosted-runtime-authority-v1
+status=frozen
+relative_path=deps/libspl_hosted_runtime.rlib
+sha256=$(file_sha256 "$_st_pin_dir/runtime/deps/libspl_hosted_runtime.rlib")
+EOF
+    _rl_queue_manager_pin=$(
+        TYPED_QUEUE_RUNNER=runner TYPED_QUEUE_WRITER=writer TYPED_QUEUE_TEMPLATE=template
+        TYPED_QUEUE_RUNTIME=runtime TYPED_QUEUE_MEMORY_BYTES=1024
+        typed_queue_manager_pin "$_st_pin_dir"
+    ) || exit 1
     _st_queue="$_st_dir/typed-queue-local/typed-queue.fixture"
     _st_queue_log="$_st_dir/typed-queue-local.log"
     mkdir -p "$_st_queue" || exit 1
@@ -1661,7 +2193,9 @@ EOF
     st_expect_rc "typed-queue-missing-capacity-policy" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
     sed '/^linux_delegated_capacity_sha256:/d' "$_st_queue/identity.sdn" > "$_st_dir/typed-queue-identity.sdn"
     cp "$_st_dir/typed-queue-identity.sdn" "$_st_queue/identity.sdn" || exit 1
-    for _st_row in 'executed_count: 0' 'status: "FAIL"' 'source_commit: "stale"' 'compiler_sha256: "wrong"'; do
+    for _st_row in 'executed_count: 0' 'status: "FAIL"' 'source_commit: "stale"' 'compiler_sha256: "wrong"' \
+            'runner_sha256: "wrong"' 'manifest_writer_sha256: "wrong"' 'template_sha256: "wrong"' \
+            'node_sha256: "wrong"' 'hosted_receipt_sha256: "wrong"' 'manager_inputs_sha256: "wrong"'; do
         _st_key=${_st_row%%:*}
         sed "s/^$_st_key:.*/$_st_row/" "$_st_dir/typed-queue-identity.sdn" > "$_st_queue/identity.sdn"
         st_expect_rc "typed-queue-reject-$_st_key" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
@@ -1688,7 +2222,8 @@ EOF
     echo 'PASS NVMe queue constructors, command bounds, imports and re-exports' > "$_st_api_log"
     for _st_case in nvme_queue_config_valid nvme_queue_config_swapped nvme_queue_config_raw \
         queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth \
-        queue_exports_qid queue_exports_qdepth queue_scope_valid queue_scope_swapped; do
+        queue_exports_qid queue_exports_qdepth queue_scope_valid queue_scope_swapped \
+        queue_generic_valid queue_generic_swapped queue_generic_raw; do
         case $_st_case in
             *_valid)
                 for _st_suffix in check.log compile.log stderr exe entered run.log; do
@@ -1701,17 +2236,28 @@ EOF
                 printf '%s check exit=1\n%s compile exit=1\n' "$_st_case" "$_st_case" ;;
         esac
     done > "$_st_api/status.log"
-    st_typed_queue_identity "$_st_api" focused-api 12 || exit 1
+    st_typed_queue_identity "$_st_api" focused-api 15 || exit 1
     st_expect_rc "typed-queue-api-complete-raw-files" 0 parse_lane_counts typed-queue-api "$_st_api_log"
     rm "$_st_api/queue_exports_qdepth.compile.log" || exit 1
     st_expect_rc "typed-queue-api-missing-re-export-suffix-proof" 1 parse_lane_counts typed-queue-api "$_st_api_log"
     cp "$_st_queue/swapped.compile.log" "$_st_api/queue_exports_qdepth.compile.log" || exit 1
     rm "$_st_api/queue_scope_swapped.compile.log" || exit 1
     st_expect_rc "typed-queue-api-missing-scope-proof" 1 parse_lane_counts typed-queue-api "$_st_api_log"
+    cp "$_st_queue/swapped.compile.log" "$_st_api/queue_scope_swapped.compile.log" || exit 1
+    rm "$_st_api/queue_generic_raw.compile.log" || exit 1
+    st_expect_rc "typed-queue-api-missing-generic-proof" 1 parse_lane_counts typed-queue-api "$_st_api_log"
 
     # A clean reference tree and a stamped CLI probe let the controls prove
     # that bad manager roles stop before any compiler invocation.
     : > "$_st_ref_root/doc/07_guide/language/syntax.md"
+    mkdir -p "$_st_ref_root/scripts/check" || exit 2
+    for _st_driver in check-typed-queue.shs check-typed-queue-incremental.cjs git-input-verifier.cjs linux-delegated-capacity.cjs; do
+        cp "$SCRIPT_DIR/$_st_driver" "$_st_ref_root/scripts/check/" || exit 2
+    done
+    git -C "$_st_ref_root" add scripts/check &&
+        git -C "$_st_ref_root" -c core.hooksPath=/dev/null -c user.name=Fixture \
+            -c user.email=fixture@example.invalid commit -q --no-gpg-sign -m "Queue driver fixture" || exit 2
+    _st_ref_commit=$(git -C "$_st_ref_root" rev-parse HEAD) || exit 2
     _st_manager="$_st_dir/manager images"
     _st_cli_probe="$_st_dir/p4_pkg/bin/simple_probe"
     _st_cli_marker="$_st_dir/typed-queue-cli-probe"
@@ -1763,7 +2309,28 @@ EOF
             st_expect_rc "$_st_label-cli-uninvoked" 1 test -e "$_st_cli_marker"
         done
     done
-    st_expect_rc "typed-queue-usable-roles-reach-cli" 2 st_typed_queue_preflight "$_st_dir/out_typed_cli_probe"
+    for _st_flag in assume-unchanged skip-worktree; do
+        _st_driver=scripts/check/check-typed-queue.shs
+        git -C "$_st_ref_root" update-index "--$_st_flag" -- "$_st_driver" || exit 2
+        printf '\n# changed after checkout\n' >> "$_st_ref_root/$_st_driver"
+        _st_role_out="$_st_dir/typed-queue-$_st_flag"
+        st_expect_rc "typed-queue-hidden-$_st_flag" 2 st_typed_queue_preflight "$_st_role_out"
+        st_expect_grep "typed-queue-hidden-$_st_flag-reason" "$_st_dir/last.err" "mismatched typed queue drivers"
+        st_expect_grep "typed-queue-hidden-$_st_flag-zero" "$_st_role_out/typed-queue.sdn" "executed: 0"
+        st_expect_rc "typed-queue-hidden-$_st_flag-no-cli" 1 test -e "$_st_cli_marker"
+        cp "$DEFAULT_ROOT/$_st_driver" "$_st_ref_root/$_st_driver" || exit 2
+        git -C "$_st_ref_root" update-index "--no-$_st_flag" -- "$_st_driver" || exit 2
+    done
+    # A different controller checkout must supply exactly the same reader.
+    cp "$SCRIPT_DIR/check-typed-queue-incremental.cjs" "$SCRIPT_DIR/git-input-verifier.cjs" "$_st_scripts/check/" || exit 2
+    printf '\n// stale reader\n' >> "$_st_scripts/check/git-input-verifier.cjs"
+    _st_self="$_st_scripts/check/run-whole-test-lanes.shs" \
+        st_expect_rc "typed-queue-split-stale" 2 st_typed_queue_preflight "$_st_dir/out_typed_stale"
+    st_expect_grep "typed-queue-split-stale-reason" "$_st_dir/last.err" "mismatched typed queue drivers"
+    st_expect_rc "typed-queue-split-stale-no-cli" 1 test -e "$_st_cli_marker"
+    GIT_DIR="$_st_dir/not-a-repository" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree \
+        GIT_CONFIG_VALUE_0="$_st_dir/repo_no_00" \
+        st_expect_rc "typed-queue-usable-roles-reach-cli" 2 st_typed_queue_preflight "$_st_dir/out_typed_cli_probe"
     st_expect_grep "typed-queue-cli-probe-observed" "$_st_cli_marker" "probe args: --version"
     st_expect_grep "typed-queue-cli-probe-refusal" "$_st_dir/last.err" "compiler --version failed (rc=42)"
 
@@ -1809,6 +2376,16 @@ if [ "$LANE" = typed-queue ]; then
     fi
 fi
 
+if [ "$LANE" = j03-authored-locators ]; then
+    : "${RESULTS_DIR:=$ROOT/build/whole-test-lanes/j03-authored-locators}"
+    SUMMARY_FILE=j03-authored-locators-summary.sdn
+    if [ -z "$BLOCKED_REASON" ] &&
+            { [ "$MODE" != interpreter ] || [ "$DRY_RUN" -ne 0 ] || [ "$TRACE_QUEUE" -ne 0 ] ||
+              [ "$LANGUAGE_REFERENCE" -ne 0 ] || ! resolver_inputs_valid; }; then
+        BLOCKED_REASON="j03-authored-locators requires standalone interpreter execution and an attested CLI and producer for this candidate"
+    fi
+fi
+
 if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
     if [ "$LANE" != md ] || [ "$MODE" != interpreter ] || [ "$TRACE_QUEUE" -eq 1 ]; then
         echo "ERROR — --language-reference requires --lane md --mode interpreter without --trace-queue" >&2
@@ -1830,7 +2407,7 @@ if [ -n "$BLOCKED_REASON" ]; then
 fi
 
 if [ -z "$LANE" ]; then
-    echo "run-whole-test-lanes: --lane is required (all|md|comment|unit|sspec|typed-queue)" >&2
+    echo "run-whole-test-lanes: --lane is required (see --help)" >&2
     usage >&2
     exit 2
 fi

@@ -3,7 +3,7 @@
 - **Severity:** P2
 - **Found:** 2026-12-13, lane sub4-s2-me-receiver
 - **Component:** test specs (stale import); Stage 2 HIR lowering rejects it correctly
-- **Status:** verification_pending (slice4 import fixed; gated on interp_frontend_gap_chain_2026-12-14)
+- **Status:** FIXED (closed 2026-12-22, lane-vp-4 — all 328 remaining specs migrated to `ParserModule`; `slice4` functional frontend-interpreter gap tracked separately in `interp_frontend_gap_chain_2026-12-14`)
 
 ## Reproduction
 
@@ -42,3 +42,10 @@ The slice4 import is renamed in `42e84544b46`, and slice4 now loads on Stage 2. 
 fails inside the interpreted frontend, so this bug stays verification-pending, linked to
 [`interp_frontend_gap_chain_2026-12-14`](interp_frontend_gap_chain_2026-12-14.md). The
 other specs that still import `parser_types.Module` are not yet renamed.
+
+## Status 2026-12-22 (FIXED — lane-vp-4)
+
+- Migrated all 328 remaining spec files in `test/` from removed `compiler.frontend.parser_types.{Module}` to `ParserModule`; `git grep` across `test/` and `src/` is now empty (`0` stale imports, `448` `ParserModule` imports).
+- Added reproducer spec `test/01_unit/compiler/20.hir/parser_types_removed_module_import_repro_spec.spl` (1/1 PASS: verifies real `src/compiler/10.frontend/parser_types.spl` declares `ParserModule` and not `Module`, reproduces pure-Simple `HirLowering` `W-HIR-UNDECL-IMPORT-001` + `unresolved type: Module (undeclared import from 'compiler.frontend.parser_types.Module')` on `parser_types.{Module}`, and lowers `parser_types.{ParserModule}` with zero HIR errors).
+- Added prevention spec `test/01_unit/compiler/20.hir/parser_types_no_stale_module_import_prevention_spec.spl` (0/3 RED before migration -> 3/3 PASS after).
+- Re-verified `test/01_unit/compiler/backend/interpreter_backend_walker_slice4_spec.spl` (10/10 PASS) and representative migrated compiler specs (`private_fn_import_visibility_enforcement_spec` 5/5, `hir_import_registration_cov_kinds_spec` 22/22, `private_symbol_collision_sshd_prevention_spec` 2/2, `bare_return_in_valued_fn_spec` 4/4, `leak_check_import_hygiene_spec` 3/3).

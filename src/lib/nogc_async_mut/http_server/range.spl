@@ -6,13 +6,40 @@ Note: static_file.spl has a simpler single-range path for StaticFileHandler.
 """
 
 use std.http_server.types.{HttpRequestData, HttpResponseData}
-use std.nogc_async_mut.io.file_ops.{file_read_text_at}
+
+val _MAX_RANGE_COUNT: i64 = 32
+
+fn _range_header_name_eq_lower(name: text, lower_target: text) -> bool:
+    if name == lower_target:
+        return true
+    val n = name.byte_len()
+    if n != lower_target.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var b = name.byte_at(i).to_i64()
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != lower_target.byte_at(i).to_i64():
+            return false
+        i = i + 1
+    true
+
+fn _range_header_value_clean(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i).to_i64()
+        if (b < 32 and b != 9) or b == 127:
+            return false
+        i = i + 1
+    true
 
 fn find_header(headers: [(text, text)], name: text) -> text?:
     """Find a header value by case-insensitive name."""
     val lower = name.lower()
     for h in headers:
-        if h.0.lower() == lower:
+        if _range_header_name_eq_lower(h.0, lower):
             return h.1
     nil
 
@@ -29,7 +56,10 @@ fn parse_range_header(header_value: text, file_size: i64) -> Result<[(i64, i64)]
         return Err("empty range spec")
 
     val parts = _split_comma(spec)
+    if parts.len() > _MAX_RANGE_COUNT:
+        return Err("too many ranges")
     var ranges: [(i64, i64)] = []
+    var total_bytes: i64 = 0
     for part in parts:
         val trimmed = part.trim()
         if trimmed.len() == 0:
@@ -37,6 +67,10 @@ fn parse_range_header(header_value: text, file_size: i64) -> Result<[(i64, i64)]
         val parsed = _parse_single_range(trimmed, file_size)
         if parsed.0 == -1 and parsed.1 == -1:
             return Err("unsatisfiable range: {trimmed}")
+        val range_len = parsed.1 - parsed.0 + 1
+        if range_len > file_size - total_bytes:
+            return Err("range amplification limit exceeded")
+        total_bytes = total_bytes + range_len
         ranges.push(parsed)
     if ranges.len() == 0:
         return Err("no valid ranges")
@@ -47,7 +81,7 @@ fn _split_comma(s: text) -> [text]:
     var start = 0
     var i = 0
     while i < s.byte_len():
-        if s.char_at(i) == ",":
+        if s.substring(i, i + 1) == ",":
             parts.push(s.slice(start, i))
             start = i + 1
         i = i + 1
@@ -61,17 +95,15 @@ fn _parse_single_range(spec: text, file_size: i64) -> (i64, i64):
         return (-1, -1)
     val before = spec.slice(0, dash_pos)
     val after = spec.slice(dash_pos + 1, spec.byte_len())
-    var start: i64
-    var end: i64
+    var start: i64 = 0
+    var end: i64 = 0
     if before.len() == 0:
         if after.len() == 0:
             return (-1, -1)
         val suffix = _parse_i64(after)
         if suffix <= 0:
             return (-1, -1)
-        start = file_size - suffix
-        if start < 0:
-            start = 0
+        start = if suffix >= file_size: 0 else: file_size - suffix
         end = file_size - 1
     elif after.len() == 0:
         start = _parse_i64(before)
@@ -95,12 +127,30 @@ fn _parse_i64(s: text) -> i64:
         val b = s.byte_at(i)
         if b < 48 or b > 57:
             return -1
-        n = n * 10 + (b - 48)
+        # Past every file size already; more digits would wrap.
+        if n < 100000000000000000:
+            n = n * 10 + (b - 48)
         i = i + 1
     n
 
 fn build_range_response(ranges: [(i64, i64)], file_size: i64, content_type: text, file_path: text, etag: text) -> HttpResponseData:
     """Build 206 Partial Content for a single range. Uses sendfile via body_file."""
+    if ranges.len() == 0 or file_size <= 0 or not _range_header_value_clean(content_type) or not _range_header_value_clean(etag):
+        return HttpResponseData(
+            status: 416,
+            reason: "Range Not Satisfiable",
+            headers: [
+                ("Content-Range", "bytes */{file_size}"),
+                ("Accept-Ranges", "bytes"),
+                ("Server", "SimpleServer")
+            ],
+            body: "",
+            body_bytes: [],
+            body_file: "",
+            body_offset: 0,
+            body_length: 0,
+            chunked: false
+        )
     val start = ranges[0].0
     val end = ranges[0].1
     val length = end - start + 1
@@ -123,53 +173,3 @@ fn build_range_response(ranges: [(i64, i64)], file_size: i64, content_type: text
         body_length: length,
         chunked: false
     )
-
-fn build_multipart_range_response(ranges: [(i64, i64)], file_size: i64, content_type: text, boundary: text, file_path: text, etag: text) -> HttpResponseData:
-    """Build 206 multipart/byteranges for multiple ranges. Reads slices into memory."""
-    var body = ""
-    for r in ranges:
-        val start = r.0
-        val end = r.1
-        val length = end - start + 1
-        val cr = "bytes {start}-{end}/{file_size}"
-        val chunk = match file_read_text_at(file_path, start, length):
-            case Ok(value): value
-            case Err(_):
-                return HttpResponseData(
-                    status: 500,
-                    reason: "Internal Server Error",
-                    headers: [("Content-Type", "text/plain"), ("Server", "SimpleServer")],
-                    body: "failed to read requested file range",
-                    body_bytes: [],
-                    body_file: "",
-                    body_offset: 0,
-                    body_length: 0,
-                    chunked: false
-                )
-        body = body + "--{boundary}\r\n"
-        body = body + "Content-Type: {content_type}\r\n"
-        body = body + "Content-Range: {cr}\r\n"
-        body = body + "\r\n"
-        body = body + chunk
-        body = body + "\r\n"
-    body = body + "--{boundary}--\r\n"
-    HttpResponseData(
-        status: 206,
-        reason: "Partial Content",
-        headers: [
-            ("Content-Type", "multipart/byteranges; boundary={boundary}"),
-            ("Accept-Ranges", "bytes"),
-            ("ETag", etag),
-            ("Server", "SimpleServer")
-        ],
-        body: body,
-        body_bytes: [],
-        body_file: "",
-        body_offset: 0,
-        body_length: 0,
-        chunked: false
-    )
-
-fn generate_boundary() -> text:
-    """Generate a boundary string for multipart responses."""
-    "SimpleServerBoundary00rangedelim"

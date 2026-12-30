@@ -16,7 +16,6 @@
 #   line/column, byte offset, arena/node index, function body, doc text.
 
 use std.common.crypto.sha256.{sha256_text}
-use std.common.string_builder.{StringBuilder, string_builder}
 
 # ============================================================================
 # Components
@@ -143,12 +142,12 @@ fn normalize_signature(sig: text) -> text:
     val close = matching_close(s, open)
     if close < 0:
         return strip_ws(s)
-    val inner = s.slice(open + 1, close)
-    val after = s.slice(close + 1)
+    val inner = s.substring(open + 1, close)
+    val after = s.substring(close + 1, s.byte_len())
     var ret = ""
     val arrow = find_sub(after, "->")
     if arrow >= 0:
-        ret = strip_ws(after.slice(arrow + 2))
+        ret = strip_ws(after.substring(arrow + 2, after.byte_len()))
     var types: [text] = []
     if strip_ws(inner) != "":
         val parts = split_top_level(inner, ",")
@@ -165,84 +164,118 @@ fn param_type_of(p: text) -> text:
     var body = p
     val eq = find_char_top(body, "=")
     if eq >= 0:
-        body = body.slice(0, eq)
+        body = body.substring(0, eq)
     val colon = find_char_top(body, ":")
     if colon >= 0:
-        body = body.slice(colon + 1)
+        body = body.substring(colon + 1, body.byte_len())
     body
 
 fn strip_ws(s: text) -> text:
-    val sb = string_builder()
-    for i in 0..s.len():
-        val ch = s.slice(i, i + 1)
-        if ch != " " and ch != "\t" and ch != "\n" and ch != "\r":
-            sb.push(ch)
-    sb.build()
+    val n = s.byte_len()
+    var run_start = -1
+    var parts: [text] = []
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 32 or b == 9 or b == 10 or b == 13:
+            if run_start >= 0:
+                parts.push(s.substring(run_start, i))
+                run_start = -1
+        elif run_start < 0:
+            run_start = i
+        i = i + 1
+    if run_start == 0:
+        return s
+    if run_start > 0:
+        parts.push(s.substring(run_start, n))
+    if parts.len() == 0:
+        return ""
+    if parts.len() == 1:
+        return parts[0]
+    parts.join("")
 
 # --- top-level (bracket-depth-0) scanning helpers ---------------------------
 
-fn is_open_bracket(ch: text) -> bool:
-    ch == "(" or ch == "[" or ch == "{{" or ch == "<"
+# In Simple interpolated strings, `"{{"` represents a single `'{'` (ASCII 123).
+fn _is_open_bracket_byte(b: i64) -> bool:
+    b == 40 or b == 91 or b == 123 or b == 60
 
-fn is_close_bracket(ch: text, prev: text) -> bool:
+fn _is_close_bracket_byte(b: i64, prev_b: i64) -> bool:
     # ">" preceded by "-" is the arrow "->", not a closing angle bracket.
-    ch == ")" or ch == "]" or ch == "}" or (ch == ">" and prev != "-")
+    b == 41 or b == 93 or b == 125 or (b == 62 and prev_b != 45)
 
 fn find_char_top(s: text, target: text) -> i64:
-    """Index of first occurrence of target at bracket depth 0, or -1."""
+    """Byte index of first occurrence of target at bracket depth 0, or -1."""
+    val tb = if target.byte_len() == 1: target.byte_at(0) else: -1
+    val n = s.byte_len()
     var depth = 0
-    var prev = ""
-    for i in 0..s.len():
-        val ch = s.slice(i, i + 1)
-        if depth == 0 and ch == target:
-            return i
-        if is_open_bracket(ch):
+    var prev_b = -1
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if depth == 0:
+            if tb >= 0:
+                if b == tb:
+                    return i
+            elif target.byte_len() > 0 and i + target.byte_len() <= n and s.substring(i, i + target.byte_len()) == target:
+                return i
+        if _is_open_bracket_byte(b):
             depth = 1 + depth
-        elif is_close_bracket(ch, prev):
+        elif _is_close_bracket_byte(b, prev_b):
             depth = depth - 1
-        prev = ch
+        prev_b = b
+        i = i + 1
     -1
 
 fn matching_close(s: text, open: i64) -> i64:
-    """Index of the ')' matching the '(' at open, or -1."""
+    """Byte index of the ')' matching the '(' at open, or -1."""
+    val n = s.byte_len()
     var depth = 0
-    for i in open..s.len():
-        val ch = s.slice(i, i + 1)
-        if ch == "(":
+    var i = open
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 40:
             depth = 1 + depth
-        elif ch == ")":
+        elif b == 41:
             depth = depth - 1
             if depth == 0:
                 return i
+        i = i + 1
     -1
 
 fn split_top_level(s: text, sep: text) -> [text]:
     """Split on sep occurrences at bracket depth 0 (angle-aware, arrow-safe)."""
+    val sep_len = sep.byte_len()
+    val sb = if sep_len == 1: sep.byte_at(0) else: -1
+    val n = s.byte_len()
     var parts: [text] = []
-    var cur = string_builder()
+    var start = 0
     var depth = 0
-    var prev = ""
-    for i in 0..s.len():
-        val ch = s.slice(i, i + 1)
-        if depth == 0 and ch == sep:
-            parts = parts.push(cur.build())
-            cur = string_builder()
-        else:
-            if is_open_bracket(ch):
-                depth = 1 + depth
-            elif is_close_bracket(ch, prev):
-                depth = depth - 1
-            cur.push(ch)
-        prev = ch
-    parts = parts.push(cur.build())
+    var prev_b = -1
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if depth == 0 and sb >= 0 and b == sb:
+            parts.push(s.substring(start, i))
+            start = i + 1
+        elif depth == 0 and sb < 0 and sep_len > 0 and i + sep_len <= n and s.substring(i, i + sep_len) == sep:
+            parts.push(s.substring(start, i))
+            i = i + sep_len
+            start = i
+            prev_b = sep.byte_at(sep_len - 1)
+            continue
+        elif _is_open_bracket_byte(b):
+            depth = 1 + depth
+        elif _is_close_bracket_byte(b, prev_b):
+            depth = depth - 1
+        prev_b = b
+        i = i + 1
+    parts.push(s.substring(start, n))
     parts
 
 fn find_sub(s: text, needle: text) -> i64:
-    """First index of substring needle in s, or -1. (Manual scan on purpose.)"""
-    val n = needle.byte_len()
-    if n == 0 or n > s.len():
+    """First byte index of substring needle in s, or -1."""
+    val nb = needle.byte_len()
+    if nb == 0 or nb > s.byte_len():
         return -1
-    for i in 0..(s.len() - n + 1):
-        if s.slice(i, i + n) == needle:
-            return i
-    -1
+    s.index_of(needle)

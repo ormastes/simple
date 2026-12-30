@@ -177,7 +177,10 @@ impl LlvmBackend {
                 let rv_type = self.runtime_int_type();
                 let i64_type = rv_type; // alias for compatibility (i32 on freestanding 32-bit targets, i64 otherwise)
                 let rv_width = rv_type.get_bit_width();
-                let use_sext_l = matches!(op, BinOp::ShiftRight) && lhs_signed.unwrap_or(true);
+                let use_sext_l = (matches!(op, BinOp::ShiftRight) && lhs_signed.unwrap_or(true))
+                    || (matches!(op, BinOp::Div | BinOp::Mod) && lhs_signed == Some(true));
+                let use_sext_r = matches!(op, BinOp::Div | BinOp::Mod)
+                    && matches!(rhs_type, Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64));
                 let l = if l.get_type().get_bit_width() < rv_width {
                     if use_sext_l {
                         builder
@@ -196,9 +199,15 @@ impl LlvmBackend {
                     l
                 };
                 let r = if r.get_type().get_bit_width() < rv_width {
-                    builder
-                        .build_int_z_extend(r, rv_type, "zext_r")
-                        .map_err(|e| crate::error::factory::llvm_build_failed("zext", &e))?
+                    if use_sext_r {
+                        builder
+                            .build_int_s_extend(r, rv_type, "sext_r")
+                            .map_err(|e| crate::error::factory::llvm_build_failed("sext", &e))?
+                    } else {
+                        builder
+                            .build_int_z_extend(r, rv_type, "zext_r")
+                            .map_err(|e| crate::error::factory::llvm_build_failed("zext", &e))?
+                    }
                 } else if r.get_type().get_bit_width() > rv_width {
                     builder
                         .build_int_truncate(r, rv_type, "trunc_r")
@@ -207,6 +216,35 @@ impl LlvmBackend {
                     r
                 };
 
+                // One unsigned operand makes ordering unsigned; division and
+                // remainder are unsigned only when either side is `u64` or both
+                // sides are unsigned (narrow u8/u16/u32 beside signed widen by
+                // value to signed 64-bit, matching Cranelift and interpreter).
+                let is_unsigned = |ty| matches!(ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64));
+                let is_signed = |ty| matches!(ty, Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64));
+                let either_unsigned = is_unsigned(lhs_type) || is_unsigned(rhs_type);
+                let unsigned_div_mod = lhs_type == Some(TypeId::U64)
+                    || rhs_type == Some(TypeId::U64)
+                    || (is_unsigned(lhs_type) && is_unsigned(rhs_type));
+                // A negative signed operand is below every unsigned value and
+                // equal to none, so a mixed comparison has a fixed answer then.
+                let fix_mixed_sign = |cmp: inkwell::values::IntValue<'static>| -> Result<inkwell::values::IntValue<'static>, CompileError> {
+                    let (signed_side, answer) = if is_signed(lhs_type) && is_unsigned(rhs_type) {
+                        (l, matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::NotEq))
+                    } else if is_unsigned(lhs_type) && is_signed(rhs_type) {
+                        (r, matches!(op, BinOp::Gt | BinOp::GtEq | BinOp::NotEq))
+                    } else {
+                        return Ok(cmp);
+                    };
+                    let negative = builder
+                        .build_int_compare(IntPredicate::SLT, signed_side, i64_type.const_zero(), "neg")
+                        .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+                    let answer = self.context_ref().bool_type().const_int(answer as u64, false);
+                    builder
+                        .build_select(negative, answer, cmp, "mixed_sign")
+                        .map(|v| v.into_int_value())
+                        .map_err(|e| crate::error::factory::llvm_build_failed("build_select", &e))
+                };
                 let native_scalar_eq = lhs_type.zip(rhs_type).is_some_and(|(lhs, rhs)| {
                     Self::is_native_scalar_equality_type(lhs) && Self::is_native_scalar_equality_type(rhs)
                 });
@@ -220,14 +258,18 @@ impl LlvmBackend {
                     BinOp::Mul => builder
                         .build_int_mul(l, r, "mul")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_mul", &e))?,
+                    BinOp::Div if unsigned_div_mod => builder
+                        .build_int_unsigned_div(l, r, "udiv")
+                        .map_err(|e| crate::error::factory::llvm_build_failed("build_int_unsigned_div", &e))?,
                     BinOp::Div => builder
                         .build_int_signed_div(l, r, "div")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_signed_div", &e))?,
                     BinOp::Eq => {
                         let cmp = if native_scalar_eq {
-                            builder
+                            let cmp = builder
                                 .build_int_compare(IntPredicate::EQ, l, r, "eq")
-                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?
+                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+                            fix_mixed_sign(cmp)?
                         } else {
                             // Use rt_native_eq for safe equality (handles mixed raw int / tagged string)
                             let rt_func = module.get_function("rt_native_eq").unwrap_or_else(|| {
@@ -250,9 +292,10 @@ impl LlvmBackend {
                     }
                     BinOp::NotEq => {
                         let cmp = if native_scalar_eq {
-                            builder
+                            let cmp = builder
                                 .build_int_compare(IntPredicate::NE, l, r, "neq")
-                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?
+                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+                            fix_mixed_sign(cmp)?
                         } else {
                             // Use rt_native_neq for safe inequality
                             let rt_func = module.get_function("rt_native_neq").unwrap_or_else(|| {
@@ -354,6 +397,18 @@ impl LlvmBackend {
                             builder
                                 .build_int_compare(pred, raw, zero, "native_cmp_bool")
                                 .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?
+                        } else if either_unsigned {
+                            let pred = match op {
+                                BinOp::Lt => IntPredicate::ULT,
+                                BinOp::LtEq => IntPredicate::ULE,
+                                BinOp::Gt => IntPredicate::UGT,
+                                BinOp::GtEq => IntPredicate::UGE,
+                                _ => unreachable!(),
+                            };
+                            let unsigned = builder
+                                .build_int_compare(pred, l, r, "ucmp")
+                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+                            fix_mixed_sign(unsigned)?
                         } else {
                             // Fast path unchanged: both operands PROVEN
                             // numeric by static type -- raw icmp on the
@@ -372,6 +427,9 @@ impl LlvmBackend {
                         };
                         self.scalar_bool_from_i1(cmp, builder)?
                     }
+                    BinOp::Mod if unsigned_div_mod => builder
+                        .build_int_unsigned_rem(l, r, "umod")
+                        .map_err(|e| crate::error::factory::llvm_build_failed("build_int_unsigned_rem", &e))?,
                     BinOp::Mod => builder
                         .build_int_signed_rem(l, r, "mod")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_signed_rem", &e))?,
@@ -412,8 +470,11 @@ impl LlvmBackend {
                     BinOp::Compose => builder
                         .build_right_shift(l, r, false, "shr")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_right_shift", &e))?,
-                    BinOp::Pow => self.build_int_pow(l, r, builder, module)?,
-                    // Operators that require runtime support — return first operand as fallback
+                    BinOp::Pow => self.build_int_pow(l, r, !is_unsigned(rhs_type), builder, module)?,
+                    // Operators that require runtime support — return first operand as fallback.
+                    // MIR `In`/`NotIn` never reach here: the MirInst::BinOp dispatch in
+                    // functions.rs lowers them via `build_membership_binop` (rt_contains).
+                    // Returning `l` for them was seed_llvm_in_operator_result_is_wrong_bool_2026-12-24.
                     BinOp::In | BinOp::NotIn | BinOp::MatMul | BinOp::Parallel => l,
                     _ => return Err(crate::error::factory::unsupported_operation("integer binop", &op)),
                 };
@@ -429,17 +490,30 @@ impl LlvmBackend {
                     | BinOp::BitXor
                     | BinOp::ShiftLeft
                     | BinOp::ShiftRight
-                    | BinOp::Compose => match lhs_type {
-                        Some(TypeId::I8) => self.normalize_integer_width(result, 8, true, builder)?,
-                        Some(TypeId::I16) => self.normalize_integer_width(result, 16, true, builder)?,
-                        Some(TypeId::I32) | Some(TypeId::CHAR) => {
-                            self.normalize_integer_width(result, 32, true, builder)?
+                    | BinOp::Compose => {
+                        let mixed_narrow_signed_div = matches!(op, BinOp::Div | BinOp::Mod)
+                            && ((matches!(lhs_type, Some(TypeId::U8 | TypeId::U16 | TypeId::U32))
+                                && is_signed(rhs_type))
+                                || (matches!(lhs_type, Some(TypeId::I8 | TypeId::I16 | TypeId::I32))
+                                    && matches!(rhs_type, Some(TypeId::U8 | TypeId::U16 | TypeId::U32))));
+                        if mixed_narrow_signed_div {
+                            result
+                        } else {
+                            match lhs_type {
+                                Some(TypeId::I8) => self.normalize_integer_width(result, 8, true, builder)?,
+                                Some(TypeId::I16) => self.normalize_integer_width(result, 16, true, builder)?,
+                                Some(TypeId::I32) | Some(TypeId::CHAR) => {
+                                    self.normalize_integer_width(result, 32, true, builder)?
+                                }
+                                // HIR types `u8 << n` and `u16 << n` as i64.
+                                Some(TypeId::U8 | TypeId::U16) if matches!(op, BinOp::ShiftLeft) => result,
+                                Some(TypeId::U8) => self.normalize_integer_width(result, 8, false, builder)?,
+                                Some(TypeId::U16) => self.normalize_integer_width(result, 16, false, builder)?,
+                                Some(TypeId::U32) => self.normalize_integer_width(result, 32, false, builder)?,
+                                _ => result,
+                            }
                         }
-                        Some(TypeId::U8) => self.normalize_integer_width(result, 8, false, builder)?,
-                        Some(TypeId::U16) => self.normalize_integer_width(result, 16, false, builder)?,
-                        Some(TypeId::U32) => self.normalize_integer_width(result, 32, false, builder)?,
-                        _ => result,
-                    },
+                    }
                     _ => result,
                 };
                 Ok(result.into())
@@ -916,6 +990,7 @@ impl LlvmBackend {
         &self,
         op: crate::hir::UnaryOp,
         operand: inkwell::values::BasicValueEnum<'static>,
+        operand_ty: Option<crate::hir::TypeId>,
         builder: &Builder<'static>,
     ) -> Result<inkwell::values::BasicValueEnum<'static>, CompileError> {
         use crate::hir::UnaryOp;
@@ -933,9 +1008,43 @@ impl LlvmBackend {
                             .map_err(|e| crate::error::factory::llvm_build_failed("build_not", &e))?;
                         self.scalar_bool_from_i1(negated, builder)?
                     }
-                    UnaryOp::BitNot => builder
-                        .build_not(val, "bitnot")
-                        .map_err(|e| crate::error::factory::llvm_build_failed("build_not", &e))?,
+                    UnaryOp::BitNot => {
+                        let inverted = builder
+                            .build_not(val, "bitnot")
+                            .map_err(|e| crate::error::factory::llvm_build_failed("build_not", &e))?;
+                        let narrow = match operand_ty {
+                            Some(crate::hir::TypeId::U8) => Some((8, false)),
+                            Some(crate::hir::TypeId::U16) => Some((16, false)),
+                            Some(crate::hir::TypeId::U32) => Some((32, false)),
+                            Some(crate::hir::TypeId::I8) => Some((8, true)),
+                            Some(crate::hir::TypeId::I16) => Some((16, true)),
+                            Some(crate::hir::TypeId::I32) => Some((32, true)),
+                            _ => None,
+                        };
+                        let carrier = inverted.get_type();
+                        if let Some((bits, signed)) = narrow {
+                            if carrier.get_bit_width() > bits {
+                                let narrow_ty = match bits {
+                                    8 => self.context_ref().i8_type(),
+                                    16 => self.context_ref().i16_type(),
+                                    _ => self.context_ref().i32_type(),
+                                };
+                                let trunc = builder
+                                    .build_int_truncate(inverted, narrow_ty, "bitnot_narrow")
+                                    .map_err(|e| crate::error::factory::llvm_build_failed("build_int_truncate", &e))?;
+                                if signed {
+                                    builder.build_int_s_extend(trunc, carrier, "bitnot_sext")
+                                } else {
+                                    builder.build_int_z_extend(trunc, carrier, "bitnot_zext")
+                                }
+                                .map_err(|e| crate::error::factory::llvm_build_failed("bitnot_extend", &e))?
+                            } else {
+                                inverted
+                            }
+                        } else {
+                            inverted
+                        }
+                    }
                     _ => return Err(crate::error::factory::unsupported_operation("integer unary op", &op)),
                 };
                 Ok(result.into())
@@ -1337,6 +1446,7 @@ impl LlvmBackend {
         &self,
         base: inkwell::values::IntValue<'static>,
         exp: inkwell::values::IntValue<'static>,
+        exp_is_signed: bool,
         builder: &Builder<'static>,
         module: &Module<'static>,
     ) -> Result<inkwell::values::IntValue<'static>, CompileError> {
@@ -1349,28 +1459,32 @@ impl LlvmBackend {
             .get_parent()
             .ok_or_else(|| failed("int pow", &"insert block has no function"))?;
         let context = self.context_ref();
-        let neg_exp = context.append_basic_block(function, "ipow_neg_exp");
         let header = context.append_basic_block(function, "ipow_header");
         let body = context.append_basic_block(function, "ipow_body");
         let done = context.append_basic_block(function, "ipow_done");
         let one = ty.const_int(1, false);
         let zero = ty.const_zero();
-        let is_neg = builder
-            .build_int_compare(IntPredicate::SLT, exp, zero, "ipow_is_neg")
-            .map_err(|e| failed("icmp", &e))?;
-        builder
-            .build_conditional_branch(is_neg, neg_exp, header)
-            .map_err(|e| failed("br", &e))?;
+        if exp_is_signed {
+            let neg_exp = context.append_basic_block(function, "ipow_neg_exp");
+            let is_neg = builder
+                .build_int_compare(IntPredicate::SLT, exp, zero, "ipow_is_neg")
+                .map_err(|e| failed("icmp", &e))?;
+            builder
+                .build_conditional_branch(is_neg, neg_exp, header)
+                .map_err(|e| failed("br", &e))?;
 
-        builder.position_at_end(neg_exp);
-        let trap_func = module.get_function("rt_trap_negative_exponent").unwrap_or_else(|| {
-            let fn_type = context.void_type().fn_type(&[], false);
-            module.add_function("rt_trap_negative_exponent", fn_type, None)
-        });
-        builder
-            .build_call(trap_func, &[], "ipow_trap")
-            .map_err(|e| failed("rt_trap_negative_exponent", &e))?;
-        builder.build_unreachable().map_err(|e| failed("unreachable", &e))?;
+            builder.position_at_end(neg_exp);
+            let trap_func = module.get_function("rt_trap_negative_exponent").unwrap_or_else(|| {
+                let fn_type = context.void_type().fn_type(&[], false);
+                module.add_function("rt_trap_negative_exponent", fn_type, None)
+            });
+            builder
+                .build_call(trap_func, &[], "ipow_trap")
+                .map_err(|e| failed("rt_trap_negative_exponent", &e))?;
+            builder.build_unreachable().map_err(|e| failed("unreachable", &e))?;
+        } else {
+            builder.build_unconditional_branch(header).map_err(|e| failed("br", &e))?;
+        }
 
         builder.position_at_end(header);
         let acc = builder.build_phi(ty, "ipow_acc").map_err(|e| failed("phi", &e))?;
@@ -1379,8 +1493,13 @@ impl LlvmBackend {
         let acc_v = acc.as_basic_value().into_int_value();
         let cur_v = cur.as_basic_value().into_int_value();
         let left_v = left.as_basic_value().into_int_value();
+        let more_pred = if exp_is_signed {
+            IntPredicate::SGT
+        } else {
+            IntPredicate::NE
+        };
         let more = builder
-            .build_int_compare(IntPredicate::SGT, left_v, zero, "ipow_more")
+            .build_int_compare(more_pred, left_v, zero, "ipow_more")
             .map_err(|e| failed("icmp", &e))?;
         builder
             .build_conditional_branch(more, body, done)
@@ -1464,7 +1583,7 @@ mod tests {
                 let scalar = backend.scalar_bool_from_runtime_truthiness(value, builder).unwrap();
                 assert_eq!(scalar.get_zero_extended_constant(), Some(expected));
                 let negated = backend.compile_unaryop(
-                    crate::hir::UnaryOp::Not, value.into(), builder,
+                    crate::hir::UnaryOp::Not, value.into(), None, builder,
                 ).unwrap().into_int_value();
                 assert_eq!(negated.get_zero_extended_constant(), Some(1 - expected));
                 let mut values = HashMap::new();
@@ -1812,6 +1931,106 @@ mod tests {
         assert!(ir.contains("icmp ne i32 %neq, 0"), "{ir}");
         assert!(!ir.contains("declare i64 @rt_native_eq"), "{ir}");
         assert!(!ir.contains("declare i64 @rt_native_neq"), "{ir}");
+        backend.verify().unwrap();
+    }
+
+    #[test]
+    fn unsigned_ordering_compares_use_unsigned_icmp() {
+        let target = Target::new(TargetArch::X86_64, TargetOS::Linux);
+        let backend = LlvmBackend::new(target).unwrap();
+        backend.create_module("unsigned_ordering_test").unwrap();
+
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let rv_type = backend.runtime_int_type();
+            let fn_type = rv_type.fn_type(&[rv_type.into(), rv_type.into()], false);
+
+            for (ty_label, ty_id) in [
+                ("u8", crate::hir::TypeId::U8),
+                ("u16", crate::hir::TypeId::U16),
+                ("u32", crate::hir::TypeId::U32),
+                ("u64", crate::hir::TypeId::U64),
+            ] {
+                for (op_label, op) in [
+                    ("lt", crate::hir::BinOp::Lt),
+                    ("le", crate::hir::BinOp::LtEq),
+                    ("gt", crate::hir::BinOp::Gt),
+                    ("ge", crate::hir::BinOp::GtEq),
+                ] {
+                    let fn_name = format!("{op_label}_{ty_label}");
+                    let function = module.add_function(&fn_name, fn_type, None);
+                    let entry = backend.context_ref().append_basic_block(function, "entry");
+                    builder.position_at_end(entry);
+                    let left = function.get_nth_param(0).unwrap();
+                    let right = function.get_nth_param(1).unwrap();
+                    let result = backend
+                        .compile_binop(op, left, right, builder, module, None, Some(ty_id), Some(ty_id))
+                        .unwrap()
+                        .into_int_value();
+                    builder.build_return(Some(&result)).unwrap();
+                }
+            }
+        }
+
+        let ir = backend.get_ir().unwrap();
+        assert_eq!(ir.matches("icmp ult i64").count(), 4, "{ir}");
+        assert_eq!(ir.matches("icmp ule i64").count(), 4, "{ir}");
+        assert_eq!(ir.matches("icmp ugt i64").count(), 4, "{ir}");
+        assert_eq!(ir.matches("icmp uge i64").count(), 4, "{ir}");
+        assert!(!ir.contains("icmp slt"), "{ir}");
+        assert!(!ir.contains("icmp sle"), "{ir}");
+        assert!(!ir.contains("icmp sgt"), "{ir}");
+        assert!(!ir.contains("icmp sge"), "{ir}");
+        assert!(!ir.contains("rt_native_cmp"), "{ir}");
+        backend.verify().unwrap();
+    }
+
+    #[test]
+    fn mixed_sign_ordering_compares_guard_negative_signed() {
+        let target = Target::new(TargetArch::X86_64, TargetOS::Linux);
+        let backend = LlvmBackend::new(target).unwrap();
+        backend.create_module("mixed_sign_ordering_test").unwrap();
+
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let rv_type = backend.runtime_int_type();
+            let fn_type = rv_type.fn_type(&[rv_type.into(), rv_type.into()], false);
+
+            for (name, op, lhs_ty, rhs_ty) in [
+                ("i64_lt_u64", crate::hir::BinOp::Lt, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+                ("i64_le_u64", crate::hir::BinOp::LtEq, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+                ("u64_gt_i64", crate::hir::BinOp::Gt, crate::hir::TypeId::U64, crate::hir::TypeId::I64),
+                ("u64_ge_i64", crate::hir::BinOp::GtEq, crate::hir::TypeId::U64, crate::hir::TypeId::I64),
+                ("i64_eq_u64", crate::hir::BinOp::Eq, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+                ("i64_ne_u64", crate::hir::BinOp::NotEq, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+            ] {
+                let function = module.add_function(name, fn_type, None);
+                let entry = backend.context_ref().append_basic_block(function, "entry");
+                builder.position_at_end(entry);
+                let left = function.get_nth_param(0).unwrap();
+                let right = function.get_nth_param(1).unwrap();
+                let result = backend
+                    .compile_binop(op, left, right, builder, module, None, Some(lhs_ty), Some(rhs_ty))
+                    .unwrap()
+                    .into_int_value();
+                builder.build_return(Some(&result)).unwrap();
+            }
+        }
+
+        let ir = backend.get_ir().unwrap();
+        assert!(ir.contains("icmp ult i64"), "{ir}");
+        assert!(ir.contains("icmp ule i64"), "{ir}");
+        assert!(ir.contains("icmp ugt i64"), "{ir}");
+        assert!(ir.contains("icmp uge i64"), "{ir}");
+        assert!(ir.contains("icmp slt i64 %0, 0"), "{ir}");
+        assert!(ir.contains("icmp slt i64 %1, 0"), "{ir}");
+        assert_eq!(ir.matches("select i1 %neg").count(), 6, "{ir}");
         backend.verify().unwrap();
     }
 }

@@ -60,6 +60,11 @@ class MirToLlvm:
     # Opaque LLVM pointers erase pointee width. Keep declared raw Ptr/Ref
     # element types separately so GEP scales byte/narrow/float addresses.
     gep_element_types_by_name: Dict<text, text>
+    # Unsigned bit for the pointee element type, parallel to
+    # gep_element_types_by_name. llvm_type_text collapses I8/U8 etc. to "i8",
+    # so translate_load needs this to distinguish a `mut u8`/`mut u16`/`mut u32`
+    # pointer parameter from a signed one.
+    gep_element_unsigned_by_name: Dict<text, bool>
     value_types: Dict<text, text>
     defined_locals: Dict<i64, bool>
     return_locals: Dict<i64, bool>
@@ -107,6 +112,9 @@ class MirToLlvm:
     struct_scalar_word_masks: Dict<i64, i64>
     struct_field_counts: Dict<i64, i64>
     struct_ptrmap_enabled: bool
+    value_struct_alloc_flags: Dict<i64, i64>
+    value_struct_layout_descs: Dict<i64, i64>
+    hosted_struct_marker_supported: bool
     defined_func_names: Dict<text, bool>
     native_int_type: text      # "i32" for 32-bit targets, "i64" for 64-bit
     current_return_type: text
@@ -212,7 +220,7 @@ class MirToLlvm:
     simd_loop_metadata_lines: [text] = []
     simd_x86_feature_attr: text = ""
 
-    me native_int() -> text:
+    fn native_int() -> text:
         """Return the native integer type for the current target."""
         self.native_int_type
 
@@ -256,6 +264,7 @@ class MirToLlvm:
         self.defined_func_names[name] = true
         self.local_types = {}
         self.gep_element_types_by_name = {}
+        self.gep_element_unsigned_by_name = {}
         self.value_types = {}
         self.defined_locals = {}
         self.return_locals = {}
@@ -278,6 +287,51 @@ class MirToLlvm:
         self.current_fn_simd_sc_md_id = -1
         if self.has_simd_tag_funcs:
             self.current_fn_emitted_block_ids = {}
+
+    me release_transient_buffers():
+        """Release per-module translation dicts and string-constant buffers after IR build."""
+        self.local_map = {}
+        self.string_globals = []
+        self.string_global_text = ""
+        self.local_types = {}
+        self.gep_element_types_by_name = {}
+        self.gep_element_unsigned_by_name = {}
+        self.value_types = {}
+        self.defined_locals = {}
+        self.return_locals = {}
+        self.bool_locals = {}
+        self.ptr_locals = {}
+        self.alloca_elem_types = {}
+        self.alloca_elem_types_by_name = {}
+        self.alloca_elem_unsigned = {}
+        self.unsigned_locals = {}
+        self.function_return_types = {}
+        self.function_return_unsigned = {}
+        self.function_param_types = {}
+        self.unknown_func_decls = {}
+        self.struct_scalar_word_masks = {}
+        self.struct_field_counts = {}
+        self.value_struct_alloc_flags = {}
+        self.value_struct_layout_descs = {}
+        self.defined_func_names = {}
+        self.global_static_names = {}
+        self.global_static_types = {}
+        self.owned_name_has_local = {}
+        self.export_symbol_names = {}
+        self.module_qualified_symbol_names = {}
+        self.fn_naked = {}
+        self.fn_inline = {}
+        self.fn_section = {}
+        self.fn_align = {}
+        self.fn_global = {}
+        self.fn_comdat = {}
+        self.fn_xray_mode = {}
+        self.xray_site = {}
+        self.fn_simd_enable = {}
+        self.fn_simd_prefer_scalable = {}
+        self.fn_simd_disabled = {}
+        self.current_fn_emitted_block_ids = {}
+        self.simd_loop_metadata_lines = []
 
     me set_function_return_type(return_type: text):
         """Select the active LLVM return type through the class owner."""
@@ -336,7 +390,7 @@ class MirToLlvm:
             case _:
                 false
 
-    me llvm_pointer_element_type(ty: MirType) -> text:
+    fn llvm_pointer_element_type(ty: MirType) -> text:
         match ty.kind:
             case MirTypeKind.Ptr(element, _) | MirTypeKind.Ref(element, _):
                 val element_type = self.llvm_type_text(element)
@@ -345,28 +399,59 @@ class MirToLlvm:
             case _: ()
         ""
 
-    me remember_gep_pointer_type(local_id: i64, ty: MirType):
-        val name = self.get_local(local_id)
-        val element = self.llvm_pointer_element_type(ty)
-        if element != "" or self.gep_element_types_by_name.contains_key(name):
-            self.gep_element_types_by_name[name] = element
+    fn llvm_pointer_element_unsigned(ty: MirType) -> bool:
+        match ty.kind:
+            case MirTypeKind.Ptr(element, _) | MirTypeKind.Ref(element, _):
+                return self.is_unsigned_mir_kind(element.kind)
+            case _: ()
+        false
 
-    me gep_element_type_for_value(name: text) -> text:
+    me remember_gep_pointer_type(local_id: i64, ty: MirType):
+        match ty.kind:
+            case MirTypeKind.Ptr(_, _) | MirTypeKind.Ref(_, _):
+                val name = self.get_local(local_id)
+                val element = self.llvm_pointer_element_type(ty)
+                if element != "" or self.gep_element_types_by_name.contains_key(name):
+                    self.gep_element_types_by_name[name] = element
+                val unsigned = self.llvm_pointer_element_unsigned(ty)
+                if unsigned or self.gep_element_unsigned_by_name.contains_key(name):
+                    self.gep_element_unsigned_by_name[name] = unsigned
+            case _:
+                if self.gep_element_types_by_name.len() > 0 or self.gep_element_unsigned_by_name.len() > 0:
+                    val name = self.get_local(local_id)
+                    if self.gep_element_types_by_name.contains_key(name):
+                        self.gep_element_types_by_name[name] = ""
+                    if self.gep_element_unsigned_by_name.contains_key(name):
+                        self.gep_element_unsigned_by_name[name] = false
+
+    fn gep_element_type_for_value(name: text) -> text:
         if self.gep_element_types_by_name.contains_key(name):
             self.gep_element_types_by_name[name]
         else:
             ""
 
+    fn gep_element_unsigned_for_value(name: text) -> bool:
+        if self.gep_element_unsigned_by_name.contains_key(name):
+            self.gep_element_unsigned_by_name[name]
+        else:
+            false
+
     me remember_gep_element_type(name: text, element: text):
         self.gep_element_types_by_name[name] = element
+
+    me remember_gep_element_unsigned(name: text, unsigned: bool):
+        if unsigned or self.gep_element_unsigned_by_name.contains_key(name):
+            self.gep_element_unsigned_by_name[name] = unsigned
 
     me inherit_gep_pointer_type(dest_name: text, source_name: text):
         if self.gep_element_type_for_value(dest_name) == "":
             val element = self.gep_element_type_for_value(source_name)
             if element != "":
                 self.gep_element_types_by_name[dest_name] = element
+                if self.gep_element_unsigned_for_value(source_name):
+                    self.gep_element_unsigned_by_name[dest_name] = true
 
-    me llvm_type_text(ty: MirType) -> text:
+    fn llvm_type_text(ty: MirType) -> text:
         val kind: MirTypeKind = ty.kind
         match kind:
             case MirTypeKind.I64 | MirTypeKind.U64: return "i64"
@@ -494,6 +579,7 @@ class MirToLlvm:
             inline_bytes_zero_global_emitted: false,
             local_types: {},
             gep_element_types_by_name: {},
+            gep_element_unsigned_by_name: {},
             value_types: {},
             defined_locals: {},
             return_locals: {},
@@ -510,6 +596,9 @@ class MirToLlvm:
             struct_scalar_word_masks: {},
             struct_field_counts: {},
             struct_ptrmap_enabled: llvm_struct_ptrmap_target_supported(target_os, bare_metal) and llvm_env_flag_is_one("SIMPLE_LLVM_STRUCT_PTRMAP"),
+            value_struct_alloc_flags: {},
+            value_struct_layout_descs: {},
+            hosted_struct_marker_supported: llvm_struct_ptrmap_target_supported(target_os, bare_metal),
             defined_func_names: {},
             native_int_type: nit,
             current_return_type: "void",

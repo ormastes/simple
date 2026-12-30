@@ -1,0 +1,63 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering files: per-function size budget (native compile-time guard)
+
+## Overview
+
+Prevention spec of bug `stage2_method_calls_literals_300s_timeout_2026-11-08`.
+One 3,396-line method took 317.8 s in the Stage 2 native-build (LLVM), over
+the fixed 300 s per-file timeout, because the backend cost is superlinear in
+function size. `method_calls_literals_function_size_budget_spec` guards that
+one file. This spec guards every file of the two MIR lowering directories, so
+that the same growth in a sibling file fails here and not in a bootstrap.
+
+The budget is 2,400 lines. The largest body, `lower_expr_impl`, has 2,226 lines;
+at 2,172 lines it compiled inside the default 300 s in the Stage 2 build of
+2026-12-22. The size that timed out was 3,396. Lower it when `lower_expr_impl` is split.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read, list_dir}
+
+val DIRS = ["src/compiler/50.mir/_MirLowering", "src/compiler/50.mir/_MirLoweringExpr"]
+val MAX_FUNCTION_LINES = 2400
+
+fn is_function_header(line: text) -> bool:
+    line.starts_with("    me ") or line.starts_with("    fn ") or line.starts_with("fn ") or line.starts_with("pub fn ")
+
+fn lowering_files() -> [text]:
+    var files: [text] = []
+    for dir in DIRS:
+        for name in list_dir(dir):
+            if name.ends_with(".spl"):
+                files.push("{dir}/{name}")
+    files
+
+# "path:line (n lines)" of each function body over the budget.
+fn oversized_functions(path: text, source: text) -> [text]:
+    var found: [text] = []
+    var start = 0
+    var line_no = 0
+    for line in source.lines():
+        line_no = line_no + 1
+        if is_function_header(line):
+            if start > 0 and line_no - start > MAX_FUNCTION_LINES:
+                found.push("{path}:{start} ({line_no - start} lines)")
+            start = line_no
+    if start > 0 and line_no + 1 - start > MAX_FUNCTION_LINES:
+        found.push("{path}:{start} ({line_no + 1 - start} lines)")
+    found
+
+describe "MIR lowering files per-function size budget":
+    it "finds the lowering files of both directories":
+        val files = lowering_files()
+        expect(files.contains("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl")).to_equal(true)
+        expect(files.contains("src/compiler/50.mir/_MirLowering/module_lowering.spl")).to_equal(true)
+
+    it "keeps every function body under the native compile-time budget":
+        var offenders: [text] = []
+        for path in lowering_files():
+            for found in oversized_functions(path, file_read(path)):
+                offenders.push(found)
+        expect(offenders.join("; ")).to_equal("")

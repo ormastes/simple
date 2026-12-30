@@ -1,0 +1,70 @@
+# Purpose and audience: a DPoP proof is accepted once, with bounded memory.
+# @req REQ-SSOD-HARDENING-DPOP
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.ed25519.{ed25519_pubkey}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.types.{bytes_to_hex}
+use std.nogc_sync_mut.security.sso.dpop_v1.{DpopVerifierV1, create_dpop_proof}
+
+val _URL = "https://sso.corp.local/api"
+
+fn _proof(seed: u8, jti: text, iat: i64) -> text:
+    create_dpop_proof([seed; 32], "GET", _URL, jti, iat, "token").unwrap()
+
+fn _thumb(seed: u8) -> text:
+    bytes_to_hex(sha256_bytes(ed25519_pubkey([seed; 32])))
+
+fn _accept(mut verifier: DpopVerifierV1, proof: text, now: i64) -> text:
+    _accept_from(verifier, proof, _thumb(1u8), now)
+
+fn _accept_from(mut verifier: DpopVerifierV1, proof: text, thumb: text, now: i64) -> text:
+    match verifier.accept_v1(proof, "GET", _URL, "token", thumb, now):
+        case Ok(_): "ok"
+        case Err(reason): reason
+
+describe "DPoP proof reuse":
+    it "accepts a proof once within its window and never after it":
+        var verifier = DpopVerifierV1.new(60)
+        val proof = _proof(1u8, "one", 1000)
+        expect(_accept(verifier, proof, 1000)).to_equal("ok")
+        expect(_accept(verifier, proof, 1000)).to_equal("DPoP proof was already used")
+        expect(_accept(verifier, proof, 1060)).to_equal("DPoP proof was already used")
+        expect(_accept(verifier, proof, 1061)).to_equal("DPoP proof stale or future-dated")
+        # The same jti in a new proof of the same key is still a reuse; another key is not.
+        expect(_accept(verifier, _proof(1u8, "one", 1010), 1010)).to_equal("DPoP proof was already used")
+        expect(_accept_from(verifier, _proof(2u8, "one", 1010), _thumb(2u8), 1010)).to_equal("ok")
+
+    it "remembers no proof that failed another check":
+        var verifier = DpopVerifierV1.new(60)
+        val proof = _proof(1u8, "one", 1000)
+        expect(verifier.accept_v1(proof, "POST", _URL, "token", _thumb(1u8), 1000).is_err()).to_equal(true)
+        expect(verifier.seen.len()).to_equal(0)
+        # A proof of another key, and a caller that names no key.
+        expect(_accept_from(verifier, proof, _thumb(2u8), 1000)).to_equal("DPoP key thumbprint mismatch")
+        expect(_accept_from(verifier, proof, "", 1000)).to_equal("DPoP key thumbprint required")
+        expect(verifier.seen.len()).to_equal(0)
+        expect(_accept(verifier, proof, 1000)).to_equal("ok")
+
+    it "refuses when the table is full and forgets only stale proofs":
+        var verifier = DpopVerifierV1.new(60)
+        verifier.max_proofs = 3
+        expect(_accept(verifier, _proof(1u8, "a", 1000), 1000)).to_equal("ok")
+        expect(_accept(verifier, _proof(1u8, "b", 1030), 1030)).to_equal("ok")
+        expect(_accept(verifier, _proof(1u8, "c", 1030), 1030)).to_equal("ok")
+        expect(_accept(verifier, _proof(1u8, "d", 1040), 1040)).to_equal("DPoP replay table is full")
+        expect(_accept(verifier, _proof(1u8, "d", 1040), 1061)).to_equal("ok")
+        expect(_accept(verifier, _proof(1u8, "b", 1030), 1061)).to_equal("DPoP proof was already used")
+        expect(verifier.seen.len()).to_equal(3)
+
+    it "lets the holder of one key take no room from another":
+        var verifier = DpopVerifierV1.new(60)
+        for n in 0..64:
+            expect(_accept(verifier, _proof(1u8, "p{n}", 1000 + n / 8), 1010)).to_equal("ok")
+        expect(_accept(verifier, _proof(1u8, "more", 1010), 1010)).to_equal("DPoP key has too many proofs")
+        expect(_accept_from(verifier, _proof(2u8, "p1", 1010), _thumb(2u8), 1010)).to_equal("ok")
+        expect(verifier.seen.len()).to_equal(65)
+        # The place of a stale proof is free again; the valid ones are still known.
+        expect(_accept(verifier, _proof(1u8, "more", 1010), 1061)).to_equal("ok")
+        expect(_accept(verifier, _proof(1u8, "p63", 1007), 1061)).to_equal("DPoP proof was already used")

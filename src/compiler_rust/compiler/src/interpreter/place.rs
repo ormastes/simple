@@ -49,12 +49,16 @@ pub(crate) enum Projection {
     Unwrap,
 }
 
-/// A resolved lvalue: a variable slot in `env` plus the projections that lead
-/// from it to the target storage.
+/// A resolved lvalue: a variable slot in `env` (or a shared `ClassInstance`
+/// returned by a call) plus the projections that lead from it to the target
+/// storage.
 #[derive(Debug, Clone)]
 pub(crate) struct Place {
-    /// Name of the root variable in the environment.
+    /// Name of the root variable in the environment (empty when `root_instance` is `Some`).
     pub root: String,
+    /// Shared reference-semantics class instance root (e.g., `k.held().r`,
+    /// `k.held().rs[0]`). Reads and writes target the shared instance directly.
+    pub root_instance: Option<Arc<crate::value::ClassInstance>>,
     /// Projections applied to the root, outermost first.
     pub projections: Vec<Projection>,
 }
@@ -71,7 +75,7 @@ pub(crate) fn borrow_param_marker(name: &str) -> String {
 pub(crate) fn place_has_index(expr: &Expr) -> bool {
     match expr {
         Expr::Index { .. } => true,
-        Expr::FieldAccess { receiver, .. } => place_has_index(receiver),
+        Expr::FieldAccess { receiver, .. } | Expr::TupleIndex { receiver, .. } => place_has_index(receiver),
         Expr::ForceUnwrap(inner) => place_has_index(inner),
         _ => false,
     }
@@ -96,9 +100,13 @@ pub(crate) fn resolve_place(
 ) -> Result<Option<Place>, CompileError> {
     match expr {
         Expr::Identifier(name) => {
+            if !env.is_local(name) {
+                crate::interpreter::check_unlisted_selective_global(name, env)?;
+            }
             if env.contains_key(name) {
                 Ok(Some(Place {
                     root: name.clone(),
+                    root_instance: None,
                     projections: Vec::new(),
                 }))
             } else {
@@ -121,6 +129,15 @@ pub(crate) fn resolve_place(
                 Some(mut place) => {
                     let index_val = evaluate_expr(index, env, functions, classes, enums, impl_methods)?;
                     place.projections.push(Projection::Index(index_val));
+                    Ok(Some(place))
+                }
+                None => Ok(None),
+            }
+        }
+        Expr::TupleIndex { receiver, index } => {
+            match resolve_place(receiver, env, functions, classes, enums, impl_methods)? {
+                Some(mut place) => {
+                    place.projections.push(Projection::Index(Value::Int(*index as i64)));
                     Ok(Some(place))
                 }
                 None => Ok(None),
@@ -216,7 +233,9 @@ pub(crate) fn bind_call_root(
 ) -> Result<Option<(Expr, CallRootBinding)>, CompileError> {
     fn root_of(expr: &Expr) -> &Expr {
         match expr {
-            Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } => root_of(receiver),
+            Expr::FieldAccess { receiver, .. }
+            | Expr::Index { receiver, .. }
+            | Expr::TupleIndex { receiver, .. } => root_of(receiver),
             Expr::ForceUnwrap(inner) => root_of(inner),
             other => other,
         }
@@ -231,11 +250,15 @@ pub(crate) fn bind_call_root(
                 receiver: Box::new(replace_root(receiver, name)),
                 index: index.clone(),
             },
+            Expr::TupleIndex { receiver, index } => Expr::TupleIndex {
+                receiver: Box::new(replace_root(receiver, name)),
+                index: *index,
+            },
             Expr::ForceUnwrap(inner) => Expr::ForceUnwrap(Box::new(replace_root(inner, name))),
             _ => Expr::Identifier(name.to_string()),
         }
     }
-    if !matches!(expr, Expr::FieldAccess { .. } | Expr::Index { .. }) {
+    if !matches!(expr, Expr::FieldAccess { .. } | Expr::Index { .. } | Expr::TupleIndex { .. }) {
         return Ok(None);
     }
     let root = root_of(expr);
@@ -263,24 +286,93 @@ pub(crate) fn unbind_call_root(env: &mut Env, binding: CallRootBinding) {
     }
 }
 
-/// Normalize a possibly-negative index against a container length.
+/// Normalize a possibly-negative signed index or non-negative unsigned index
+/// against a container length. Unsigned values never count from the end.
 fn normalize_index(len: usize, index: &Value) -> Option<usize> {
-    let raw = match index {
-        Value::Int(i) => *i,
-        Value::UInt { value, .. } => *value as i64,
-        _ => return None,
-    };
-    let resolved = if raw < 0 { len as i64 + raw } else { raw };
-    if resolved < 0 || resolved as usize >= len {
-        return None;
+    match index {
+        Value::Int(raw) => {
+            let resolved = if *raw < 0 { len as i64 + *raw } else { *raw };
+            if resolved < 0 || resolved as usize >= len {
+                None
+            } else {
+                Some(resolved as usize)
+            }
+        }
+        Value::UInt { value, .. } => usize::try_from(*value).ok().filter(|&idx| idx < len),
+        _ => None,
     }
-    Some(resolved as usize)
+}
+
+/// Reject any non-integer index targeting an array, byte array, fixed-size
+/// array, or tuple along `place` before `write_place` runs, so deep and
+/// compound stores (`grid[true][0] = 9`, `a.b.c[1.5] = 9`, `xs[true] += 1`)
+/// report the same `"must be an integer"` diagnostic as single-level stores.
+pub(crate) fn validate_place_index_types(env: &Env, place: &Place) -> Result<(), CompileError> {
+    let mut current = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => match env.get(&place.root) {
+            Some(v) => v.clone(),
+            None => return Ok(()),
+        },
+    };
+    for projection in &place.projections {
+        if let Projection::Index(idx) = projection {
+            let container = match &current {
+                Value::Array(_)
+                | Value::ByteArray(_)
+                | Value::FrozenArray(_)
+                | Value::FrozenByteArray(_)
+                | Value::FixedSizeArray { .. } => Some("array"),
+                Value::Tuple(_) => Some("tuple"),
+                _ => None,
+            };
+            if let Some(container) = container {
+                if !matches!(idx, Value::Int(_) | Value::UInt { .. }) {
+                    let article = if container.starts_with('a') { "an" } else { "a" };
+                    return Err(CompileError::semantic_with_context(
+                        format!(
+                            "the index of {article} {container} store must be an integer, got {}",
+                            idx.type_name()
+                        ),
+                        ErrorContext::new()
+                            .with_code(codes::INVALID_INDEX_TYPE)
+                            .with_help(format!("{container} indices must be integers")),
+                    ));
+                }
+            }
+        }
+        current = match (&current, projection) {
+            (Value::ClassInstance(instance), Projection::Field(name)) => match instance.field(name) {
+                Some(v) => v,
+                None => return Ok(()),
+            },
+            (Value::Array(items), Projection::Index(index)) => match normalize_index(items.len(), index) {
+                Some(i) => match items.get_value(i) {
+                    Some(v) => v,
+                    None => return Ok(()),
+                },
+                None => return Ok(()),
+            },
+            (Value::ByteArray(bytes), Projection::Index(index)) => match normalize_index(bytes.len(), index) {
+                Some(i) => Value::UInt {
+                    value: u64::from(bytes[i]),
+                    width: 8,
+                },
+                None => return Ok(()),
+            },
+            _ => match step_ref(&current, projection) {
+                Some(next) => next.clone(),
+                None => return Ok(()),
+            },
+        };
+    }
+    Ok(())
 }
 
 fn value_as_u8(value: &Value) -> Option<u8> {
     match value {
-        Value::UInt { value, .. } => u8::try_from(*value).ok(),
-        Value::Int(value) => u8::try_from(*value).ok(),
+        Value::UInt { value, .. } => Some(*value as u8),
+        Value::Int(value) => Some(*value as u8),
         _ => None,
     }
 }
@@ -407,10 +499,21 @@ fn project_mut<'a>(root: &'a mut Value, projections: &[Projection]) -> Option<&'
 /// shared-container carry (see `merge_shared_collection_fields`); scalar
 /// fields keep value semantics. Returns true when the root changed.
 pub(crate) fn merge_place_containers(root: &mut Value, projections: &[Projection], binding: &Value) -> bool {
-    let Some(leaf) = project_mut(root, projections) else {
-        return false;
+    let Some((head, rest)) = projections.split_first() else {
+        return crate::interpreter::interpreter_call::merge_shared_collection_fields(root, binding);
     };
-    crate::interpreter::interpreter_call::merge_shared_collection_fields(leaf, binding)
+    if let (Value::ClassInstance(instance), Projection::Field(name)) = (&*root, head) {
+        let Some(mut inner) = instance.replace_field(name, Value::Nil) else {
+            return false;
+        };
+        let merged = merge_place_containers(&mut inner, rest, binding);
+        instance.replace_field(name, inner);
+        return merged;
+    }
+    match step_mut(root, head) {
+        Some(next) => merge_place_containers(next, rest, binding),
+        None => false,
+    }
 }
 
 /// Write `value` at the end of `projections`, starting from `slot`.
@@ -526,6 +629,82 @@ fn store_last(container: &mut Value, projection: &Projection, value: Value) -> b
     }
 }
 
+/// Return `(class_name, field_name)` if `place` writes directly to a field of
+/// a `unit` / `newtype` value (`is_record_unit_class`). Inspects only the base
+/// of the final `Projection::Field`, so replacing a unit-typed field on an
+/// ordinary struct (`l.len = Dist(6)`) returns `None` while mutating the unit
+/// itself (`l.len.value = 6`) returns `Some(("Dist", "value"))`.
+pub(crate) fn find_unit_field_write_target(env: &Env, place: &Place) -> Option<(String, String)> {
+    let (last, prefix) = place.projections.split_last()?;
+    let Projection::Field(field) = last else {
+        return None;
+    };
+    let mut current = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => env.get(&place.root)?.clone(),
+    };
+    for projection in prefix {
+        current = match (&current, projection) {
+            (Value::ClassInstance(instance), Projection::Field(name)) => instance.field(name)?,
+            (Value::Array(items), Projection::Index(index)) => {
+                items.get_value(normalize_index(items.len(), index)?)?
+            }
+            (Value::ByteArray(bytes), Projection::Index(index)) => {
+                let idx = normalize_index(bytes.len(), index)?;
+                Value::UInt {
+                    value: u64::from(bytes[idx]),
+                    width: 8,
+                }
+            }
+            _ => step_ref(&current, projection)?.clone(),
+        };
+    }
+    match current {
+        Value::ClassInstance(inst) if crate::interpreter_unit::is_record_unit_class(inst.class()) => {
+            Some((inst.class().to_string(), field.clone()))
+        }
+        Value::Object { class, .. } if crate::interpreter_unit::is_record_unit_class(&class) => {
+            Some((class, field.clone()))
+        }
+        Value::Unit { family, suffix, .. } => Some((family.unwrap_or(suffix), field.clone())),
+        _ => None,
+    }
+}
+
+/// When `place` writes to an array index whose runtime container is a declared
+/// `[f32]` / `[f64]` array, return its `FloatArrayKind` so `checked_write_place`
+/// rejects non-float stores even through unannotated parameters.
+pub(crate) fn find_float_array_write_target(env: &Env, place: &Place) -> Option<crate::value::FloatArrayKind> {
+    let (last, prefix) = place.projections.split_last()?;
+    let Projection::Index(_) = last else {
+        return None;
+    };
+    let mut current = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => env.get(&place.root)?.clone(),
+    };
+    for projection in prefix {
+        current = match (&current, projection) {
+            (Value::ClassInstance(instance), Projection::Field(name)) => instance.field(name)?,
+            (Value::Array(items), Projection::Index(index)) => {
+                items.get_value(normalize_index(items.len(), index)?)?
+            }
+            (Value::ByteArray(bytes), Projection::Index(index)) => {
+                let idx = normalize_index(bytes.len(), index)?;
+                Value::UInt {
+                    value: u64::from(bytes[idx]),
+                    width: 8,
+                }
+            }
+            _ => step_ref(&current, projection)?.clone(),
+        };
+    }
+    match current {
+        Value::Array(items) => items.float_kind(),
+        _ => None,
+    }
+}
+
 /// Write `value` through `place`.
 ///
 /// Returns `true` when the write landed, `false` when the path does not resolve
@@ -534,6 +713,13 @@ fn store_last(container: &mut Value, projection: &Projection, value: Value) -> b
 /// place after all" and fall back to their previous behavior rather than
 /// erroring, so this never turns a previously-working program into a failure.
 pub(crate) fn write_place(env: &mut Env, place: &Place, value: Value) -> bool {
+    if let Some(instance) = &place.root_instance {
+        if place.projections.is_empty() {
+            return false;
+        }
+        let mut root_slot = Value::ClassInstance(Arc::clone(instance));
+        return write_through(&mut root_slot, &place.projections, value);
+    }
     if place.projections.is_empty() {
         // No projections: a bare variable write.
         env.insert(place.root.clone(), value);
@@ -553,24 +739,35 @@ pub(crate) fn write_place(env: &mut Env, place: &Place, value: Value) -> bool {
 /// Mirror a mutated root back into MODULE_GLOBALS when it is a module-level
 /// binding, matching what the identifier and two-level paths already do.
 pub(crate) fn sync_module_global(env: &mut Env, root: &str) {
+    // A parameter or local that only shares the name of a module global.
+    if env.is_local(root) {
+        return;
+    }
     // A global with owner provenance publishes to its defining owner's store,
     // which is what reads resolve through. The flat map's entry under this
     // bare name may be an unrelated module's, so an import never writes it.
-    if !env.is_local(root) {
-        if let Some((owner, source_name)) = env.global_binding(root) {
-            let foreign = env.scope().map_or(true, |scope| *scope.owner() != owner);
-            if let Some(value) = env.get(root).cloned() {
-                let scoped = env.scope().is_some();
-                if scoped {
-                    env.release_scope();
-                }
-                crate::interpreter::set_owned_global(&owner, &source_name, value, false);
-                if scoped {
-                    env.refresh_scope(crate::interpreter::owned_globals_snapshot());
-                }
+    if let Some((owner, source_name)) = env.global_binding(root) {
+        let foreign = env.scope().map_or(true, |scope| *scope.owner() != owner);
+        if let Some(value) = env.get(root).cloned() {
+            let scoped = env.scope().is_some();
+            if scoped {
+                env.release_scope();
             }
-            if foreign {
-                return;
+            crate::interpreter::set_owned_global(&owner, &source_name, value, false);
+            if scoped {
+                env.refresh_scope(crate::interpreter::owned_globals_snapshot());
+            }
+        }
+        if foreign {
+            return;
+        }
+    } else if env.scope().is_none() {
+        let owner = crate::interpreter::CURRENT_EXEC_MODULE
+            .with(|cell| cell.borrow().clone())
+            .unwrap_or_else(|| std::sync::Arc::from("<entry>"));
+        if crate::interpreter::owned_global_present(&owner, root) {
+            if let Some(value) = env.get(root).cloned() {
+                crate::interpreter::set_owned_global(&owner, root, value, false);
             }
         }
     }
@@ -587,7 +784,10 @@ pub(crate) fn sync_module_global(env: &mut Env, root: &str) {
 /// their caller to apply. This gives them the same arbitrary-depth write-through
 /// in that shape.
 pub(crate) fn updated_root(env: &Env, place: &Place, value: Value) -> Option<Value> {
-    let mut root = env.get(&place.root)?.clone();
+    let mut root = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => env.get(&place.root)?.clone(),
+    };
     if place.projections.is_empty() {
         return None;
     }
@@ -625,7 +825,9 @@ pub(crate) fn place_slot_mut<'a>(env: &'a mut Env, place: &Place) -> Option<&'a 
 /// authoritative for non-local bindings, so a write cannot publish a stale
 /// env snapshot over the user code's update.
 pub(crate) fn refresh_module_global_root(env: &mut Env, root: &str) {
-    if env.is_local(root) {
+    // `n = 5` followed by `n += 1` in one frame: the store still holds the
+    // value from before the assignment.
+    if env.is_local(root) || env.holds_unpublished_global(root) {
         return;
     }
     // A global with owner provenance reads through its owner's store, the
@@ -636,6 +838,15 @@ pub(crate) fn refresh_module_global_root(env: &mut Env, root: &str) {
         }
         return;
     }
+    if env.scope().is_none() {
+        let owner = crate::interpreter::CURRENT_EXEC_MODULE
+            .with(|cell| cell.borrow().clone())
+            .unwrap_or_else(|| std::sync::Arc::from("<entry>"));
+        if let Some(current) = super::interpreter_state::owned_global(&owner, root) {
+            env.insert(root.to_string(), current);
+            return;
+        }
+    }
     if let Some(current) = MODULE_GLOBALS.with(|cell| cell.borrow().get(root).cloned()) {
         env.insert(root.to_string(), current);
     }
@@ -645,7 +856,10 @@ pub(crate) fn refresh_module_global_root(env: &mut Env, root: &str) {
 /// also reads packed array elements and `ClassInstance` fields (neither has a
 /// `&Value` to lend). Used by `place op= rhs`, which needs the old value once.
 pub(crate) fn place_read(env: &Env, place: &Place) -> Option<Value> {
-    let mut current = env.get(&place.root)?.clone();
+    let mut current = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => env.get(&place.root)?.clone(),
+    };
     for projection in &place.projections {
         current = match (&current, projection) {
             (Value::ClassInstance(instance), Projection::Field(name)) => instance.field(name)?,
@@ -692,6 +906,12 @@ pub(crate) fn step_ref<'a>(slot: &'a Value, projection: &Projection) -> Option<&
 /// Deliberately read-only: it must not promote the root out of the shared
 /// environment base just to answer a question.
 pub(crate) fn place_is_live(env: &Env, place: &Place) -> bool {
+    if let Some(instance) = &place.root_instance {
+        if place.projections.is_empty() {
+            return true;
+        }
+        return projections_live(&Value::ClassInstance(Arc::clone(instance)), &place.projections);
+    }
     let Some(slot) = env.get(&place.root) else {
         return false;
     };
@@ -842,13 +1062,13 @@ mod tests {
             let mut env = Env::new();
             env.insert("item".into(), wrapped.clone());
             env.insert("alias".into(), wrapped);
-            let place = Place { root: "item".into(),
+            let place = Place { root: "item".into(), root_instance: None,
                 projections: vec![Projection::Unwrap, Projection::Field("n".into())] };
             assert!(place_is_live(&env, &place));
             assert_eq!(place_read(&env, &place), Some(Value::Int(5)));
             assert!(write_place(&mut env, &place, Value::Int(7)));
             assert_eq!(place_read(&env, &place), Some(Value::Int(7)));
-            let alias = Place { root: "alias".into(), projections: place.projections.clone() };
+            let alias = Place { root: "alias".into(), root_instance: None, projections: place.projections.clone() };
             assert_eq!(place_read(&env, &alias), Some(Value::Int(5)));
             assert!(matches!(env.get("item"), Some(Value::Enum { enum_name, variant: actual, .. })
                 if enum_name == owner && actual == variant));
@@ -866,11 +1086,11 @@ mod tests {
         ] {
             let mut env = Env::new();
             env.insert("item".into(), original.clone());
-            let place = Place { root: "item".into(), projections: vec![Projection::Unwrap] };
+            let place = Place { root: "item".into(), root_instance: None, projections: vec![Projection::Unwrap] };
             assert!(!place_is_live(&env, &place));
             assert_eq!(place_read(&env, &place), None);
             assert!(!write_place(&mut env, &place, Value::Int(7)));
-            let field = Place { root: "item".into(),
+            let field = Place { root: "item".into(), root_instance: None,
                 projections: vec![Projection::Unwrap, Projection::Field("n".into())] };
             assert!(!write_place(&mut env, &field, Value::Int(7)));
             assert_eq!(env.get("item"), Some(&original));
@@ -895,7 +1115,7 @@ mod tests {
         let mut env = Env::new();
         env.insert("item".into(), p1_enum_opt_wrapped("Option", "Some",
             Some(p1_enum_opt_wrapped("Result", "Ok", Some(Value::Int(5))))));
-        let place = Place { root: "item".into(),
+        let place = Place { root: "item".into(), root_instance: None,
             projections: vec![Projection::Unwrap, Projection::Unwrap] };
         assert!(write_place(&mut env, &place, Value::Int(7)));
         assert_eq!(env.get("item"), Some(&p1_enum_opt_wrapped("Option", "Some",
@@ -910,7 +1130,7 @@ mod tests {
         let mut env = Env::new();
         env.insert("item".into(), p1_enum_opt_wrapped("Option", "Some",
             Some(Value::ClassInstance(instance.clone()))));
-        let place = Place { root: "item".into(),
+        let place = Place { root: "item".into(), root_instance: None,
             projections: vec![Projection::Unwrap, Projection::Field("n".into())] };
         assert!(write_place(&mut env, &place, Value::Int(7)));
         assert_eq!(instance.field("n"), Some(Value::Int(7)));
@@ -970,6 +1190,7 @@ mod tests {
 
         let place = Place {
             root: "root".into(),
+            root_instance: None,
             projections: vec![
                 Projection::Field("mid".into()),
                 Projection::Field("inner".into()),
@@ -995,6 +1216,7 @@ mod tests {
 
         let place = Place {
             root: "root".into(),
+            root_instance: None,
             projections: vec![
                 Projection::Field("mid".into()),
                 Projection::Field("inner".into()),
@@ -1017,6 +1239,7 @@ mod tests {
 
         let place = Place {
             root: "h".into(),
+            root_instance: None,
             projections: vec![
                 Projection::Field("items".into()),
                 Projection::Index(Value::Int(0)),
@@ -1058,6 +1281,7 @@ mod tests {
 
         let place = Place {
             root: "d".into(),
+            root_instance: None,
             projections: vec![Projection::Index(Value::text("k")), Projection::Field("v".into())],
         };
         assert!(place_is_live(&env, &place), "an existing class field is a live leaf");
@@ -1083,6 +1307,7 @@ mod tests {
 
         let place = Place {
             root: "h".into(),
+            root_instance: None,
             projections: vec![
                 Projection::Field("items".into()),
                 Projection::Index(Value::Int(0)),
@@ -1110,6 +1335,7 @@ mod tests {
 
         let place = Place {
             root: "a".into(),
+            root_instance: None,
             projections: vec![Projection::Field("me".into()), Projection::Field("v".into())],
         };
         // Holding `a`'s write lock across the nested hop would block here forever.
@@ -1129,6 +1355,7 @@ mod tests {
 
         let place = Place {
             root: "root".into(),
+            root_instance: None,
             projections: vec![Projection::Field("mid".into()), Projection::Field("inner".into())],
         };
         assert!(!place_is_live(&env, &place));
@@ -1143,6 +1370,7 @@ mod tests {
 
         let place = Place {
             root: "h".into(),
+            root_instance: None,
             projections: vec![Projection::Field("items".into()), Projection::Index(Value::Int(5))],
         };
         assert!(!place_is_live(&env, &place));
@@ -1155,6 +1383,7 @@ mod tests {
         env.insert("alias".into(), env.get("bytes").unwrap().clone());
         let first = Place {
             root: "bytes".into(),
+            root_instance: None,
             projections: vec![Projection::Index(Value::Int(0))],
         };
         assert!(write_place(&mut env, &first, Value::UInt { value: 9, width: 8 }));
@@ -1163,6 +1392,7 @@ mod tests {
 
         let second = Place {
             root: "bytes".into(),
+            root_instance: None,
             projections: vec![Projection::Index(Value::Int(1))],
         };
         assert!(write_place(&mut env, &second, Value::text("not a byte")));

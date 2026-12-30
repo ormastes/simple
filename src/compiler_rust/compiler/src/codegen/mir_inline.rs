@@ -6,6 +6,7 @@ pub fn inline_small_pure_functions(mir: &MirModule, functions: Vec<MirFunction>)
     let mut functions = inline_in_pool(functions);
     devirtualize_closure_calls(&mut functions);
     let mut functions = inline_in_pool(functions);
+    release_answered_boxes_after_use(&mut functions);
     release_direct_lambda_call_boxes(&mut functions);
     let mut functions = inline_outlined_lambda_calls(&mir.type_registry, functions);
     eliminate_dead_closures(&mut functions);
@@ -459,6 +460,47 @@ fn tail_call_in_block(block: &MirBlock) -> Option<(usize, Option<VReg>, &CallTar
         })
 }
 
+fn collect_mutated_params(callee: &MirFunction) -> std::collections::HashSet<usize> {
+    // Any parameter whose slot is written (via `Store`) or whose address
+    // escapes (used by anything other than `Load`) cannot have its loads
+    // forwarded to the entry call argument: doing so discards writes made to
+    // the parameter inside the callee (e.g., `mut` array/dict writeback's
+    // `current != incoming` check saw `incoming != incoming`).
+    let mut param_addr_slots: HashMap<VReg, usize> = HashMap::new();
+    for block in &callee.blocks {
+        for inst in &block.instructions {
+            if let MirInst::LocalAddr { dest, local_index } = inst {
+                if *local_index < callee.params.len() {
+                    param_addr_slots.insert(*dest, *local_index);
+                }
+            }
+        }
+    }
+    let mut mutated_params = std::collections::HashSet::new();
+    if !param_addr_slots.is_empty() {
+        for block in &callee.blocks {
+            for inst in &block.instructions {
+                match inst {
+                    MirInst::Load { .. } | MirInst::LocalAddr { .. } => {}
+                    _ => {
+                        for u in inst.uses() {
+                            if let Some(&param_idx) = param_addr_slots.get(&u) {
+                                mutated_params.insert(param_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            for u in block.terminator.uses() {
+                if let Some(&param_idx) = param_addr_slots.get(&u) {
+                    mutated_params.insert(param_idx);
+                }
+            }
+        }
+    }
+    mutated_params
+}
+
 fn inline_call(
     caller: &mut MirFunction,
     block_index: usize,
@@ -504,6 +546,8 @@ fn inline_call(
         }
     }
 
+    let mutated_params = collect_mutated_params(callee);
+
     let mut vreg_map = HashMap::new();
     for block in &callee.blocks {
         let new_block = block_map[&block.id];
@@ -530,6 +574,7 @@ fn inline_call(
             &local_map,
             &call_args,
             &callee.params,
+            &mutated_params,
         );
         let terminator = remap_terminator(
             caller,
@@ -559,10 +604,12 @@ fn remap_instructions(
     local_map: &HashMap<usize, usize>,
     call_args: &[VReg],
     callee_params: &[crate::mir::MirLocal],
+    mutated_params: &std::collections::HashSet<usize>,
 ) {
     let mut index = 0;
     while index < source.len() {
-        if let Some(inst) = remap_param_load(caller, source, index, vreg_map, call_args, callee_params) {
+        if let Some(inst) = remap_param_load(caller, source, index, vreg_map, call_args, callee_params, mutated_params)
+        {
             out.push(inst);
             index += 2;
             continue;
@@ -579,6 +626,7 @@ fn remap_param_load(
     vreg_map: &mut HashMap<VReg, VReg>,
     call_args: &[VReg],
     callee_params: &[crate::mir::MirLocal],
+    mutated_params: &std::collections::HashSet<usize>,
 ) -> Option<MirInst> {
     let MirInst::LocalAddr {
         dest: addr,
@@ -587,6 +635,9 @@ fn remap_param_load(
     else {
         return None;
     };
+    if mutated_params.contains(local_index) {
+        return None;
+    }
     let Some(arg) = call_args.get(*local_index).copied() else {
         return None;
     };
@@ -597,14 +648,19 @@ fn remap_param_load(
     // an integer: `floor(-0.41)` gave -1610612736 and bitmap text_bg glyphs
     // lost most of their coverage under the JIT.
     // doc/08_tracking/bug/jit_inlined_float_param_cast_reads_f64_bits_as_int_2026-10-05.md
-    // Forwarding an i64 caller argument also loses an i8/i16/i32 parameter's
-    // declared width, so arithmetic such as unary negation stops wrapping.
+    // Forwarding an i64 caller argument also loses an i8/i16/i32 or
+    // u8/u16/u32/u64 parameter's declared width/signedness, so ops such as
+    // unary negation, bitwise not, and shifts stop honoring the parameter type.
     if callee_params.get(*local_index).is_some_and(|param| {
         matches!(
             param.ty,
             crate::hir::TypeId::I8
                 | crate::hir::TypeId::I16
                 | crate::hir::TypeId::I32
+                | crate::hir::TypeId::U8
+                | crate::hir::TypeId::U16
+                | crate::hir::TypeId::U32
+                | crate::hir::TypeId::U64
                 | crate::hir::TypeId::F32
                 | crate::hir::TypeId::F64
         )
@@ -952,9 +1008,133 @@ fn preserves_float_box_scope(inst: &MirInst) -> bool {
         MirInst::Call { target, .. } => matches!(target.name(),
             "rt_any_add" | "rt_any_sub" | "rt_any_mul" | "rt_any_div" | "rt_any_mod"
             | "rt_any_lt" | "rt_any_gt" | "rt_any_le" | "rt_any_ge"
-            | "rt_float_unscoped_token" | "rt_float_release_fresh" | "rt_closure_get_capture"
+            | "rt_any_cast_float_checked"
+            | "rt_enum_release_fresh"
+            | "rt_float_unscoped_token" | "rt_float_release_fresh"
+            | "rt_float_release_fresh_unless_returned" | "rt_closure_get_capture"
         ),
         _ => false,
+    }
+}
+
+/// Operations that only read an erased argument.
+const ANY_NON_RETAINING: [&str; 13] = [
+    "rt_any_add",
+    "rt_any_sub",
+    "rt_any_mul",
+    "rt_any_div",
+    "rt_any_mod",
+    "rt_any_lt",
+    "rt_any_gt",
+    "rt_any_le",
+    "rt_any_ge",
+    "print",
+    "println",
+    "rt_print_value",
+    "rt_println_value",
+];
+
+/// A callee may answer the float box its caller made for an argument
+/// (`x ?? d`), so lowering frees that box only when it is not the result. When
+/// the result has one more use, a non-retaining one in the same block, the box
+/// is dead after it: free it there, whether it was answered or not.
+/// seed_jit_float_option_into_type_parameter_leaks_2026-12-24
+fn release_answered_boxes_after_use(functions: &mut [MirFunction]) {
+    // A replaced operator may keep its operand.
+    if functions.iter().any(|f| crate::mir::ERASED_FLOAT_OPERATORS.contains(&f.name.as_str())) {
+        return;
+    }
+    let guarded = |inst: &MirInst| match inst {
+        MirInst::Call { dest: None, target, args } if target.name() == "rt_float_release_fresh_unless_returned" => {
+            Some((args[0], args[1]))
+        }
+        _ => None,
+    };
+    for func in functions.iter_mut() {
+        if !func.blocks.iter().flat_map(|b| &b.instructions).any(|inst| guarded(inst).is_some()) {
+            continue;
+        }
+        let mut defs: HashMap<VReg, usize> = HashMap::new();
+        let mut uses: HashMap<VReg, Vec<(usize, usize)>> = HashMap::new();
+        for (bi, block) in func.blocks.iter().enumerate() {
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                inst.for_each_def(|v| *defs.entry(v).or_insert(0) += 1);
+                if guarded(inst).is_none() {
+                    inst.for_each_use(|v| uses.entry(v).or_default().push((bi, ii)));
+                }
+            }
+            for v in block.terminator.uses() {
+                uses.entry(v).or_default().push((bi, usize::MAX));
+            }
+        }
+        for (bi, block) in func.blocks.iter_mut().enumerate() {
+            // Position and the token to free there; `None` removes the old release.
+            let mut edits: Vec<(usize, Option<VReg>)> = Vec::new();
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                let Some((token, result)) = guarded(inst) else {
+                    continue;
+                };
+                let answered_here = defs.get(&result) == Some(&1)
+                    && block.instructions[..ii]
+                        .iter()
+                        .any(|def| matches!(def, MirInst::Call { dest: Some(dest), .. } if *dest == result));
+                let Some(&[(use_block, at)]) = uses.get(&result).map(Vec::as_slice) else {
+                    continue;
+                };
+                if !answered_here || use_block != bi || at == usize::MAX || at <= ii {
+                    continue;
+                }
+                let release_at = match &block.instructions[at] {
+                    MirInst::UnboxFloat { .. } => Some(at),
+                    MirInst::Call { target, .. } if ANY_NON_RETAINING.contains(&target.name()) => Some(at),
+                    MirInst::Call {
+                        dest: Some(checked),
+                        target,
+                        args,
+                    } if target.name() == "rt_any_cast_float_checked" && args.first() == Some(&result) => {
+                        if defs.get(checked) == Some(&1) {
+                            match uses.get(checked).map(Vec::as_slice) {
+                                Some(&[(ub2, at2)])
+                                    if ub2 == bi
+                                        && at2 != usize::MAX
+                                        && at2 > at
+                                        && matches!(&block.instructions[at2], MirInst::UnboxFloat { value, .. } if *value == *checked)
+                                        && block.instructions[at + 1..at2]
+                                            .iter()
+                                            .all(preserves_float_box_scope) =>
+                                {
+                                    Some(at2)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(release_at) = release_at {
+                    edits.push((ii, None));
+                    edits.push((release_at + 1, Some(token)));
+                }
+            }
+            // Back to front, so that the earlier positions stay valid.
+            edits.sort_by_key(|&(pos, freed)| (std::cmp::Reverse(pos), freed.is_some()));
+            for (pos, freed) in edits {
+                let Some(token) = freed else {
+                    block.instructions.remove(pos);
+                    continue;
+                };
+                block.instructions.insert(
+                    pos,
+                    MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name("rt_float_release_fresh"),
+                        args: vec![token],
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -976,6 +1156,8 @@ fn preserves_float_box_scope(inst: &MirInst) -> bool {
 ///   operand of a non-retaining `rt_any_*` arithmetic/comparison helper;
 /// - an `rt_any_{add,sub,mul,div,mod}` result (always a new value) whose
 ///   only use, later in the same block, is an `UnboxFloat`;
+/// - a `BoxFloat` made for one operand of such a helper, `rt_any_add`
+///   excepted, or for a print;
 /// - the answer of `a.reduce(init, f)` (see the arm).
 /// The release goes right after that only use. A box that is bound to a
 /// local, stored, pushed, returned, captured, passed elsewhere or read in
@@ -995,23 +1177,6 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
         return;
     }
     const ANY_ARITH: [&str; 5] = ["rt_any_add", "rt_any_sub", "rt_any_mul", "rt_any_div", "rt_any_mod"];
-    // Printing formats the value and never retains it.
-    const PRINT_NON_RETAINING: [&str; 4] = ["print", "println", "rt_print_value", "rt_println_value"];
-    const ANY_NON_RETAINING: [&str; 13] = [
-        "rt_any_add",
-        "rt_any_sub",
-        "rt_any_mul",
-        "rt_any_div",
-        "rt_any_mod",
-        "rt_any_lt",
-        "rt_any_gt",
-        "rt_any_le",
-        "rt_any_ge",
-        "print",
-        "println",
-        "rt_print_value",
-        "rt_println_value",
-    ];
     let signatures: HashMap<_, _> = functions
         .iter()
         .filter(|f| !f.blocks.is_empty() && crate::codegen::closure_boxed_entry::is_outlined_lambda(f))
@@ -1071,13 +1236,29 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
         // last use, box, optional result that may alias the box).
         let mut inserts: Vec<(usize, usize, usize, VReg, Option<VReg>)> = Vec::new();
         for (bi, block) in func.blocks.iter().enumerate() {
-            let consumed_by = |v: VReg, at: usize, unbox_only: bool| -> bool {
+            let consumed_at = |v: VReg, at: usize, unbox_only: bool| -> Option<usize> {
                 match &block.instructions[at] {
-                    MirInst::UnboxFloat { value, .. } => *value == v,
-                    MirInst::Call { target, args, .. } => {
-                        !unbox_only && ANY_NON_RETAINING.contains(&target.name()) && args.contains(&v)
+                    MirInst::UnboxFloat { value, .. } if *value == v => Some(at),
+                    MirInst::Call {
+                        dest: Some(checked),
+                        target,
+                        args,
+                    } if target.name() == "rt_any_cast_float_checked" && args.first() == Some(&v) => {
+                        if let Some(at2) = only_use_after(*checked, bi, at) {
+                            if matches!(&block.instructions[at2], MirInst::UnboxFloat { value, .. } if *value == *checked)
+                                && block.instructions[at + 1..at2].iter().all(preserves_float_box_scope)
+                            {
+                                return Some(at2);
+                            }
+                        }
+                        None
                     }
-                    _ => false,
+                    MirInst::Call { target, args, .. }
+                        if !unbox_only && ANY_NON_RETAINING.contains(&target.name()) && args.contains(&v) =>
+                    {
+                        Some(at)
+                    }
+                    _ => None,
                 }
             };
             for (ii, inst) in block.instructions.iter().enumerate() {
@@ -1111,11 +1292,12 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                             && block.instructions[box_floats[&args[0]].1 + 1..ii]
                                 .iter().all(preserves_float_box_scope);
                         if let (true, Some(facts), Some(at)) = (own_init, facts, only_use_after(*answer, bi, ii)) {
-                            if facts.consumed_params.len() == 2 && facts.fresh_result && consumed_by(*answer, at, false)
-                            {
-                                inserts.push((bi, ii, at, *answer, None));
-                                if facts.consumed_params[0] {
-                                    inserts.push((bi, box_floats[&args[0]].1, ii, args[0], Some(*answer)));
+                            if facts.consumed_params.len() == 2 && facts.fresh_result {
+                                if let Some(release_at) = consumed_at(*answer, at, false) {
+                                    inserts.push((bi, ii, release_at, *answer, None));
+                                    if facts.consumed_params[0] {
+                                        inserts.push((bi, box_floats[&args[0]].1, ii, args[0], Some(*answer)));
+                                    }
                                 }
                             }
                         }
@@ -1125,13 +1307,17 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 if let MirInst::BoxFloat { dest, .. } = inst {
                     // Printing a raw float (e.g. the result of a lambda
                     // inferred `fn(f64) -> f64`, todo 1121) boxes it for
-                    // `print`. A box made in this block whose single use is a
-                    // non-retaining print dies right after that call.
+                    // `print`, and `x * 1.0` on an erased x boxes the 1.0. A box
+                    // made in this block whose single use is such a
+                    // non-retaining call dies right after that call. Addition
+                    // also joins texts and is left out.
                     if let Some(at) = only_use_after(*dest, bi, ii) {
                         if matches!(
                             &block.instructions[at],
                             MirInst::Call { target, args, .. }
-                                if PRINT_NON_RETAINING.contains(&target.name()) && args.contains(dest)
+                                if ANY_NON_RETAINING.contains(&target.name())
+                                    && target.name() != "rt_any_add"
+                                    && args.contains(dest)
                         ) {
                             inserts.push((bi, ii, at, *dest, None));
                         }
@@ -1145,8 +1331,8 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 if ANY_ARITH.contains(&name) {
                     if let Some(r) = *dest {
                         if let Some(at) = only_use_after(r, bi, ii) {
-                            if consumed_by(r, at, true) {
-                                inserts.push((bi, ii, at, r, None));
+                            if let Some(release_at) = consumed_at(r, at, true) {
+                                inserts.push((bi, ii, release_at, r, None));
                             }
                         }
                     }
@@ -1170,8 +1356,8 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 // cleanup could not have changed the allocation scope.
                 if let (Some(r), true, true) = (*dest, facts.fresh_result && *stable, *ret == crate::hir::TypeId::ANY) {
                     if let Some(at) = only_use_after(r, bi, ii) {
-                        if consumed_by(r, at, false) {
-                            inserts.push((bi, ii, at, r, None));
+                        if let Some(release_at) = consumed_at(r, at, false) {
+                            inserts.push((bi, ii, release_at, r, None));
                         }
                     }
                 }
@@ -1338,6 +1524,7 @@ fn inline_lambda_call(
 ) {
     let implicit_before = crate::codegen::shared::implicit_local_param_slots(caller);
     let capture_vregs: HashMap<usize, VReg> = cap_locals.iter().copied().zip(captures.iter().copied()).collect();
+    let mutated_params = collect_mutated_params(callee);
 
     // Detect if any non-capture callee param/local actually needs a stack slot in caller.
     let mut non_elided_local_needed = false;
@@ -1350,8 +1537,16 @@ fn inline_lambda_call(
                     continue;
                 }
             }
-            if remap_param_load(caller, &block.instructions, idx, &mut HashMap::new(), &call_args, &callee.params)
-                .is_some()
+            if remap_param_load(
+                caller,
+                &block.instructions,
+                idx,
+                &mut HashMap::new(),
+                &call_args,
+                &callee.params,
+                &mutated_params,
+            )
+            .is_some()
             {
                 idx += 2;
                 continue;
@@ -1456,6 +1651,7 @@ fn inline_lambda_call(
                 &mut vreg_map,
                 &call_args,
                 &callee.params,
+                &mutated_params,
             ) {
                 instructions.push(inst);
                 idx += 2;
@@ -2148,10 +2344,10 @@ mod tests {
                     caller.blocks[1].instructions = insts;
                     caller.blocks[1].terminator = Terminator::Return(Some(bx));
                 }
-                "rt_any_add" => {
+                "rt_any_add" | "rt_any_mul" => {
                     insts.push(MirInst::Call {
                         dest: Some(other),
-                        target: CallTarget::from_name("rt_any_add"),
+                        target: CallTarget::from_name(sink),
                         args: vec![bx, other],
                     });
                     caller.blocks[1].instructions = insts;
@@ -2197,7 +2393,116 @@ mod tests {
         let (released, bx) = released_for("rt_println_value", true);
         assert_eq!(released, vec![bx]);
         assert!(released_for("print", false).0.is_empty(), "cross-block box is kept");
+        let (released, bx) = released_for("rt_any_mul", true);
+        assert_eq!(released, vec![bx], "a product is a new value");
         assert!(released_for("rt_any_add", true).0.is_empty(), "any-arith operand may alias");
         assert!(released_for("return", true).0.is_empty(), "returned box escapes");
+    }
+
+    #[test]
+    fn inline_does_not_forward_load_of_mutated_parameter_slot() {
+        // Reproduces seed_jit_mut_list_parameter_handed_on_lost_2026-12-25 and
+        // seed_jit_mut_f64_list_handed_on_replaced_2026-12-25: when an inlined
+        // callee stores a new value into parameter 0 and then reloads parameter 0
+        // (as `emit_mut_array_writeback_branch` does to compare `current != incoming`),
+        // `remap_param_load` must NOT replace that Load with `Copy(entry_arg)`.
+        use crate::hir::{BinOp, TypeId};
+        use crate::mir::{MirLocal, Visibility};
+
+        let mut inner = MirFunction::new("inner".to_string(), TypeId::VOID, Visibility::Private);
+        inner.params.push(MirLocal {
+            name: "r".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        inner.params.push(MirLocal {
+            name: "v".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        let a0 = inner.new_vreg();
+        let incoming = inner.new_vreg();
+        let a1 = inner.new_vreg();
+        let v_val = inner.new_vreg();
+        let a0_w = inner.new_vreg();
+        let a0_r = inner.new_vreg();
+        let current = inner.new_vreg();
+        let neq = inner.new_vreg();
+        inner.blocks[0].instructions = vec![
+            MirInst::LocalAddr { dest: a0, local_index: 0 },
+            MirInst::Load { dest: incoming, addr: a0, ty: TypeId::ANY },
+            MirInst::LocalAddr { dest: a1, local_index: 1 },
+            MirInst::Load { dest: v_val, addr: a1, ty: TypeId::ANY },
+            MirInst::LocalAddr { dest: a0_w, local_index: 0 },
+            MirInst::Store { addr: a0_w, value: v_val, ty: TypeId::ANY },
+            MirInst::LocalAddr { dest: a0_r, local_index: 0 },
+            MirInst::Load { dest: current, addr: a0_r, ty: TypeId::ANY },
+            MirInst::BinOp { dest: neq, op: BinOp::NotEq, left: current, right: incoming },
+        ];
+        inner.blocks[0].terminator = Terminator::Return(None);
+
+        let mut outer = MirFunction::new("outer".to_string(), TypeId::VOID, Visibility::Public);
+        outer.params.push(MirLocal {
+            name: "r".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        outer.params.push(MirLocal {
+            name: "v".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        let oa0 = outer.new_vreg();
+        let or_val = outer.new_vreg();
+        let oa1 = outer.new_vreg();
+        let ov_val = outer.new_vreg();
+        let call_res = outer.new_vreg();
+        outer.blocks[0].instructions = vec![
+            MirInst::LocalAddr { dest: oa0, local_index: 0 },
+            MirInst::Load { dest: or_val, addr: oa0, ty: TypeId::ANY },
+            MirInst::LocalAddr { dest: oa1, local_index: 1 },
+            MirInst::Load { dest: ov_val, addr: oa1, ty: TypeId::ANY },
+            MirInst::Call {
+                dest: Some(call_res),
+                target: CallTarget::from_name("inner"),
+                args: vec![or_val, ov_val],
+            },
+        ];
+        outer.blocks[0].terminator = Terminator::Return(None);
+
+        let module = MirModule::new();
+        let result = inline_small_pure_functions(&module, vec![inner, outer]);
+        let inlined_outer = result.iter().find(|f| f.name == "outer").unwrap();
+        let inlined_insts: Vec<&MirInst> = inlined_outer
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .collect();
+
+        // Parameter 0 was mutated via Store, so the post-store reload must
+        // remain a `Load` from the remapped slot, NOT `Copy { src: or_val }`.
+        let binop = inlined_insts
+            .iter()
+            .find_map(|inst| match inst {
+                MirInst::BinOp { op: BinOp::NotEq, left, right, .. } => Some((*left, *right)),
+                _ => None,
+            })
+            .expect("inlined NotEq comparison");
+        assert!(
+            inlined_insts
+                .iter()
+                .any(|inst| matches!(inst, MirInst::Load { dest, .. } if *dest == binop.0)),
+            "post-store reload of mutated parameter 0 must remain a Load, not a Copy of the entry arg: {inlined_insts:?}"
+        );
+        assert!(
+            inlined_insts
+                .iter()
+                .any(|inst| matches!(inst, MirInst::Load { dest, .. } if *dest == binop.1)),
+            "entry read of mutated parameter 0 must also read from its remapped slot: {inlined_insts:?}"
+        );
     }
 }

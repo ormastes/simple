@@ -190,70 +190,35 @@ fn parse_cookies(cookie_header: text) -> list:
 
     cookies
 
-# Create Set-Cookie header value
+fn _cookie_part_safe(s: text, reject_semicolon: bool) -> bool:
+    for raw_b in s.bytes():
+        val b = raw_b as i64
+        if b < 32 or b == 127:
+            return false
+        if reject_semicolon and b == 59:
+            return false
+    true
+
+# Create Set-Cookie header value (returns "" if inputs contain CRLF/NUL/controls or ';')
 fn create_cookie(name: text, value: text, max_age: i64, path: text, http_only: bool) -> text:
-    var cookie = "{name}={value}"
+    if name == "" or not _cookie_part_safe(name, true) or name.contains("=") or name.contains(" "):
+        return ""
+    if not _cookie_part_safe(value, true):
+        return ""
+    if not _cookie_part_safe(path, true):
+        return ""
+    var parts: [text] = ["{name}={value}"]
 
     if max_age > 0:
-        cookie = cookie + "; Max-Age={max_age}"
+        parts.push("; Max-Age={max_age}")
 
     if path.length() > 0:
-        cookie = cookie + "; Path={path}"
+        parts.push("; Path={path}")
 
     if http_only:
-        cookie = cookie + "; HttpOnly"
+        parts.push("; HttpOnly")
 
-    cookie
-
-# =============================================================================
-# Session Management
-# =============================================================================
-
-# Generate session ID (simple implementation)
-fn generate_session_id(timestamp: i64, random_seed: i64) -> text:
-    var combined = timestamp * 1000 + random_seed
-    var id_str = combined.to_string()
-    "session_{id_str}"
-
-# Create session: [id, data, expires]
-fn create_session(session_id: text, expires: i64) -> list:
-    var data = []
-    [session_id, data, expires]
-
-# Add data to session
-fn session_add_data(session: list, key: text, value: text) -> list:
-    var session_id = session[0]
-    var data = session[1]
-    var expires = session[2]
-
-    var new_data = data
-    new_data.append([key, value])
-
-    [session_id, new_data, expires]
-
-# Get data from session
-fn session_get_data(session: list, key: text) -> text:
-    var data = session[1]
-    var result = ""
-
-    var i = 0
-    while i < data.length():
-        var pair = data[i]
-        var data_key = pair[0]
-        var data_value = pair[1]
-
-        if data_key == key:
-            result = data_value
-            break
-
-        i = i + 1
-
-    result
-
-# Check if session is expired
-fn is_session_expired(session: list, current_time: i64) -> bool:
-    var expires = session[2]
-    current_time >= expires
+    parts.join("")
 
 # =============================================================================
 # Authentication Utilities
@@ -311,42 +276,28 @@ pub struct MultipartPart:
 # unquoted; a segment without `=` (the media type itself) is skipped.
 fn header_params(value: text) -> [(text, text)]:
     var segments: [text] = []
-    var current = ""
+    var cur_parts: [text] = []
     var quoted = false
     for ch in value.chars():
         if ch == "\"":
             quoted = not quoted
-            current = current + ch
+            cur_parts.push(ch)
         elif ch == ";" and not quoted:
-            segments.push(current)
-            current = ""
+            segments.push(cur_parts.join(""))
+            cur_parts = []
         else:
-            current = current + ch
-    segments.push(current)
+            cur_parts.push(ch)
+    segments.push(cur_parts.join(""))
     var params: [(text, text)] = []
     for segment in segments:
-        var key = ""
-        var raw = ""
-        var seen_eq = false
-        for ch in segment.chars():
-            if seen_eq:
-                raw = raw + ch
-            elif ch == "=":
-                seen_eq = true
-            else:
-                key = key + ch
-        if not seen_eq:
+        val eq_idx = segment.index_of("=")
+        if eq_idx < 0:
             continue
+        val key = segment.slice(0, eq_idx)
+        val raw = segment.slice(eq_idx + 1, segment.byte_len())
         var item = raw.trim()
-        val count = item.chars().len()
-        if count >= 2 and item.starts_with("\"") and item.ends_with("\""):
-            var inner = ""
-            var index = 0
-            for ch in item.chars():
-                if index > 0 and index < count - 1:
-                    inner = inner + ch
-                index = index + 1
-            item = inner
+        if item.byte_len() >= 2 and item.starts_with("\"") and item.ends_with("\""):
+            item = item.slice(1, item.byte_len() - 1)
         params.push((key.trim().to_lower(), item))
     params
 
@@ -356,6 +307,17 @@ fn header_param(value: text, key: text) -> text:
         if pair.0 == wanted:
             return pair.1
     ""
+
+fn _multipart_starts_at(hay: [u8], needle: [u8], at: i64) -> bool:
+    val n = needle.len()
+    if n == 0 or at < 0 or at + n > hay.len():
+        return false
+    var k: i64 = 0
+    while k < n:
+        if hay[at + k] != needle[k]:
+            return false
+        k = k + 1
+    true
 
 fn _multipart_find(hay: [u8], needle: [u8], from: i64) -> i64:
     val n = needle.len()
@@ -390,19 +352,32 @@ fn _multipart_delimiter_end(body: [u8], at: i64) -> i64:
 # Next line-anchored delimiter (`CRLF--B` then `--`, padding or CRLF) at or
 # after `from`; the position of its CRLF, or -1.
 fn _multipart_next_delimiter(body: [u8], crlf_dash_boundary: [u8], from: i64) -> i64:
+    _multipart_next_delimiter_before(body, crlf_dash_boundary, from, body.len())
+
+fn _multipart_next_delimiter_before(body: [u8], crlf_dash_boundary: [u8], from: i64, limit: i64) -> i64:
+    val n = crlf_dash_boundary.len()
+    if n == 0:
+        return -1
+    val first = crlf_dash_boundary[0]
+    var last = limit - n
+    val max_last = body.len() - n
+    if last > max_last:
+        last = max_last
     var at = from
-    while true:
-        val found = _multipart_find(body, crlf_dash_boundary, at)
-        if found < 0:
-            return -1
-        if _multipart_delimiter_end(body, found + crlf_dash_boundary.len()) != -1:
-            return found
-        at = found + 1
+    while at <= last:
+        if body[at] == first:
+            var k = 1
+            while k < n and body[at + k] == crlf_dash_boundary[k]:
+                k = k + 1
+            if k == n and _multipart_delimiter_end(body, at + n) != -1:
+                return at
+        at = at + 1
     -1
 
 # Cap on one part's header block (octets between its delimiter line and the
-# blank line that ends it).
+# blank line that ends it) and on total parts per body.
 val MULTIPART_PART_HEADER_LIMIT: i64 = 16384
+val MULTIPART_MAX_PARTS: i64 = 1000
 
 # Split a multipart/form-data body (HttpRequest.body_bytes) into parts whose
 # data stays raw bytes, so binary uploads (wav, png) survive unchanged.
@@ -417,7 +392,7 @@ pub fn parse_multipart_bytes(body: [u8], content_type: text) -> Result<[Multipar
     # _multipart_next_delimiter only returns real delimiter lines, so from
     # here on cursor is a part start (>= 0) or the close delimiter (-2).
     var cursor: i64 = -1
-    if _multipart_find(body, dash_boundary, 0) == 0:
+    if _multipart_starts_at(body, dash_boundary, 0):
         cursor = _multipart_delimiter_end(body, dash_boundary.len())
     if cursor == -1:
         val found = _multipart_next_delimiter(body, crlf_dash_boundary, 0)
@@ -426,8 +401,10 @@ pub fn parse_multipart_bytes(body: [u8], content_type: text) -> Result<[Multipar
         cursor = _multipart_delimiter_end(body, found + crlf_dash_boundary.len())
     var parts: [MultipartPart] = []
     while cursor != -2:
+        if parts.len() >= MULTIPART_MAX_PARTS:
+            return Err("multipart: too many parts (limit {MULTIPART_MAX_PARTS})")
         # A delimiter line right after a delimiter line: an empty part.
-        if _multipart_find(body, dash_boundary, cursor) == cursor:
+        if _multipart_starts_at(body, dash_boundary, cursor):
             val next = _multipart_delimiter_end(body, cursor + dash_boundary.len())
             if next != -1:
                 parts.push(MultipartPart(name: "", filename: "", content_type: "", data: []))
@@ -449,8 +426,8 @@ pub fn parse_multipart_bytes(body: [u8], content_type: text) -> Result<[Multipar
                 return Err("multipart: unterminated part headers")
             if headers_stop - cursor > MULTIPART_PART_HEADER_LIMIT:
                 return Err("multipart: part header block exceeds {MULTIPART_PART_HEADER_LIMIT} bytes")
-            val inner = _multipart_next_delimiter(body, crlf_dash_boundary, cursor)
-            if inner >= 0 and inner < headers_stop:
+            val inner = _multipart_next_delimiter_before(body, crlf_dash_boundary, cursor, headers_stop)
+            if inner >= 0:
                 return Err("multipart: part header block contains the boundary")
             header_text = match io_legacy_utf8(body.slice(cursor, headers_stop)):
                 Ok(value): value
@@ -477,4 +454,6 @@ pub fn parse_multipart_bytes(body: [u8], content_type: text) -> Result<[Multipar
         parts.push(MultipartPart(name: name, filename: filename, content_type: part_type,
             data: body.slice(data_start, data_stop)))
         cursor = _multipart_delimiter_end(body, data_stop + crlf_dash_boundary.len())
+        if cursor == -1:
+            return Err("multipart: malformed delimiter")
     Ok(parts)

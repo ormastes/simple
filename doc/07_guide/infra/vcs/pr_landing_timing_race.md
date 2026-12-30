@@ -83,7 +83,9 @@ checks green is often shorter than the time it takes to earn them.
   does (measured 2026-09-06 with `bypass_actors: []`: `Required status check
   "SPipe Self Review Admission" is expected.`). **Since 2026-09-28 the owner is
   listed with `bypass_mode: pull_request`**, so `gh pr merge <n> --admin --merge`
-  now lands a reviewed PR and skips this whole loop; direct push stays rejected.
+  now lands a reviewed PR without update-branch or the admission dispatch, but only
+  after `Code Idiom & Structural Ratchet Gates` has passed on its head (owner,
+  2026-12-30); direct push stays rejected.
   Recipe and rules: `.claude/rules/vcs.md` § "Force-landing a PR". The loop below
   remains the non-admin path.
 
@@ -235,6 +237,53 @@ all workflows, runs and refs of this repository:
   wait behind a nightly), short jobs (`resolve`, `select`, `publish`,
   installers), the daily 02:00-04:00 UTC workflows, and the lanes a push to
   `main` starts.
+
+## A release PR that landed before its job ran (2026-12-26)
+
+Most release PRs are merged before their required job gets a runner (47 of 56
+runs measured). The live tip then contains the head, the merge to judge is the
+live tip itself, and five such runs failed only because the tip moved in both
+rounds. So before each round, and before the refusal after the last one, the
+last step of the job (`scripts/check/release-base-revalidate.shs`) asks whether
+the head is an ancestor of the live tip of the PR's own base (`ls-remote`,
+complete history). If it is, the step ends with a verdict of its own, which it
+also writes to the run's summary:
+
+```
+PASS — NOTE, nothing revalidated: head <h> is already in <branch> at <sha>; the job checked it on base <b>, <branch> has moved on
+```
+
+It judges nothing, and only this step ends: all other steps ran. The commit
+must be contained, an equal tree does not count. A failed fetch or a rewound
+line gives no NOTE, and an open PR is judged as before.
+
+## Two tiers of the required job: `local` and `job` (2026-12-26)
+
+Both are rows of `config/check/must_check_gates.sdn`, and both the job and the
+landing run read them there. The difference is whose scripts run:
+
+| tier | scripts | use it for |
+|------|---------|------------|
+| `local` | the base's copy | a check that a PR must not weaken for itself |
+| `job` | the PR's own copy | selftests and fixtures, to catch a checker that the PR breaks |
+
+The row list always comes from the base, so a PR cannot drop a row for itself.
+The limit of tier `job`: it catches a checker that the PR broke, not one that
+the PR weakened for itself. Choose the tier by that rule. A new row first runs
+on the PR after the one that adds it. Taking a row out needs two landings,
+first the row and then its script, because the base's list still names it.
+Checks that need the data of the PR event (seals of the merge, size of the
+merged tree, traceability, changed guide links) are steps of the workflow and
+not rows.
+
+Four groups in tier `job` judge the product and still run the PR's copy: the C
+kernels of Engine2D, the ROCm provider, the end of a guarded child when its
+parent dies, and the bootstrap scripts. Checker and code change together there,
+and the base's copy would refuse such a PR.
+
+```bash
+sh scripts/check/run-gate-tier.shs --tier job --range BASE..HEAD --ref HEAD --base BASE --manifest-rev HEAD --jobs 8 --budget 600
+```
 
 ## Notes
 

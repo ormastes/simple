@@ -120,18 +120,27 @@ impl HierarchyPanel:
         self.entries.len()
 
     me scroll_by(delta: f64):
+        if delta != delta or delta > 1e30 or delta < -1e30:
+            return
         self.scroll_offset = self.scroll_offset + delta
-        if self.scroll_offset < 0.0:
+        if not (self.scroll_offset >= 0.0):
             self.scroll_offset = 0.0
 
 # ============================================================================
 # build_hierarchy_entries — walk scene graph depth-first
 # ============================================================================
 
-fn walk_children(scene: SceneFile, parent_id: i32, depth: i32, selection: SelectionState, output: [HierarchyEntry]) -> [HierarchyEntry]:
+val MAX_HIERARCHY_DEPTH: i32 = 256
+
+fn _walk_children_guarded(scene: SceneFile, parent_id: i32, depth: i32, selection: SelectionState, output: [HierarchyEntry], visited: {i32: bool}) -> [HierarchyEntry]:
+    if depth >= MAX_HIERARCHY_DEPTH:
+        return output
     val children = scene.children_of(parent_id)
     var result = output
     for child in children:
+        if visited.contains_key(child.node_id):
+            continue
+        visited[child.node_id] = true
         val child_node_id = NodeId(id: child.node_id)
         val grandchildren = scene.children_of(child.node_id)
         val has_kids = grandchildren.len() > 0
@@ -145,16 +154,25 @@ fn walk_children(scene: SceneFile, parent_id: i32, depth: i32, selection: Select
             selected: is_selected
         )
         result = result.push(entry)
-        if has_kids:
-            result = walk_children(scene, child.node_id, depth + 1, selection, result)
+        if has_kids and depth + 1 < MAX_HIERARCHY_DEPTH:
+            result = _walk_children_guarded(scene, child.node_id, depth + 1, selection, result, visited)
     result
 
+fn walk_children(scene: SceneFile, parent_id: i32, depth: i32, selection: SelectionState, output: [HierarchyEntry]) -> [HierarchyEntry]:
+    var visited: {i32: bool} = {}
+    visited[parent_id] = true
+    _walk_children_guarded(scene, parent_id, depth, selection, output, visited)
+
 fn build_hierarchy_entries(scene: SceneFile, selection: SelectionState) -> [HierarchyEntry]:
-    # Walk scene nodes depth-first, building HierarchyEntry list.
+    # Walk scene nodes depth-first with cycle guard and depth cap.
     # Mark selected nodes based on SelectionState.
     val roots = scene.root_nodes()
     var result: [HierarchyEntry] = []
+    var visited: {i32: bool} = {}
     for root in roots:
+        if visited.contains_key(root.node_id):
+            continue
+        visited[root.node_id] = true
         val root_node_id = NodeId(id: root.node_id)
         val children = scene.children_of(root.node_id)
         val has_kids = children.len() > 0
@@ -169,5 +187,5 @@ fn build_hierarchy_entries(scene: SceneFile, selection: SelectionState) -> [Hier
         )
         result = result.push(entry)
         if has_kids:
-            result = walk_children(scene, root.node_id, 1, selection, result)
+            result = _walk_children_guarded(scene, root.node_id, 1, selection, result, visited)
     result

@@ -1,0 +1,240 @@
+# @req REQ-SSPEC-LIB
+# Focused regression spec for S41 IO ops, process, buffer, and disk hardening.
+use std.spec.{describe, it, expect}
+use std.io.types.{IoError, IoErrorKind}
+use std.io.traits.{Read, Write, Close}
+use std.nogc_sync_mut.io.file_shell.{file_shell_write, file_shell_size, file_shell_delete}
+use std.nogc_sync_mut.io.ssh_serial.{
+    SshSerialSession, ssh_serial_connect, ssh_serial_connect_native,
+    ssh_serial_exec, ssh_serial_exec_native
+}
+use std.nogc_sync_mut.io.file_ops.{
+    secure_temp_dir, file_apply_staged_mode_under_root,
+    file_munmap, file_madvise, file_msync, file_read_text, file_exists
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all, dir_create_all}
+use std.nogc_sync_mut.io.disk_admission.{disk_admission_decide}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_enforce, disk_bound_keep_newest_dirs}
+use std.nogc_sync_mut.io.windows_redirected_process.{windows_redirected_disk_ceiling}
+use std.nogc_sync_mut.io.process_limit_enforcer.{
+    build_ulimit_command, build_timeout_wrapper, profile_to_ulimit_params
+}
+use std.nogc_sync_mut.process_limits.{ResourceProfile}
+use std.nogc_sync_mut.io.buffer.{BufferedReader, BufferedWriter}
+use std.nogc_sync_mut.io.pipe.{Stdin}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io.network_text_helpers.{network_text_slice}
+use std.nogc_sync_mut.io.telnet_serial_bridge.{bridge_rx_pending}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+
+class PartialWriter with Write, Close:
+    max_chunk: i64
+    chunks: [u8]
+    calls: i64
+
+    fn write(data: [u8]) -> Result<i64, IoError>:
+        val n = data.len()
+        val take = if n > self.max_chunk: self.max_chunk else: n
+        var i = 0
+        while i < take:
+            self.chunks.push(data[i])
+            i = i + 1
+        self.calls = self.calls + 1
+        Ok(take)
+
+    fn write_all(data: [u8]) -> Result<(), IoError>:
+        var offset = 0
+        while offset < data.len():
+            val slice = if offset == 0: data else: data.slice(offset, data.len())
+            val written = self.write(slice)?
+            offset = offset + written
+        Ok(())
+
+    fn write_text(s: text) -> Result<(), IoError>:
+        Ok(())
+
+    fn flush() -> Result<(), IoError>:
+        Ok(())
+
+    me close() -> Result<(), IoError>:
+        Ok(())
+
+    fn is_open() -> bool:
+        true
+
+class EmptyReader with Read, Close:
+    fn read(size: i64) -> Result<[u8], IoError>:
+        Ok([])
+
+    fn read_exact(size: i64) -> Result<[u8], IoError>:
+        Ok([])
+
+    fn read_all() -> Result<[u8], IoError>:
+        Ok([])
+
+    fn read_text() -> Result<text, IoError>:
+        Ok("")
+
+    fn read_line() -> Result<text, IoError>:
+        Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "eof", source: None))
+
+    me close() -> Result<(), IoError>:
+        Ok(())
+
+    fn is_open() -> bool:
+        true
+
+describe "file_shell hardening":
+    it "rejects empty and NUL-containing paths or content":
+        expect(file_shell_write("", "hello")).to_equal(false)
+        expect(file_shell_write("/tmp/a\0b", "hello")).to_equal(false)
+        expect(file_shell_write("/tmp/nonexistent_s41_test", "a\0b")).to_equal(false)
+        expect(file_shell_delete("")).to_equal(false)
+        expect(file_shell_delete("/tmp/a\0b")).to_equal(false)
+        expect(file_shell_size("")).to_equal(0)
+        expect(file_shell_size("/tmp/a\0b")).to_equal(0)
+
+    it "handles single quotes, leading dash, and heredoc sentinel safely":
+        val root = secure_temp_dir("/tmp", "s41-shell-").unwrap()
+        val tricky_path = root + "/-weird'name.txt"
+        val sentinel_content = "line1\nSIMPLE_WRITE_EOF\nline3"
+        expect(file_shell_write(tricky_path, sentinel_content)).to_equal(true)
+        expect(file_shell_size(tricky_path) > 0).to_equal(true)
+        val read_back = file_read_text(tricky_path)
+        expect(read_back).to_contain("SIMPLE_WRITE_EOF")
+        expect(read_back).to_contain("line3")
+        expect(file_shell_delete(tricky_path)).to_equal(true)
+        expect(file_exists(tricky_path)).to_equal(false)
+        val _ = dir_remove_all(root)
+
+describe "ssh_serial hardening":
+    it "accepts valid device, baud, and user":
+        val sess = ssh_serial_connect("/dev/ttyUSB0", 115200, "root")
+        expect(sess.is_valid).to_equal(true)
+        val native = ssh_serial_connect_native("/dev/ttyS0", 9600, "admin")
+        expect(native.is_valid).to_equal(true)
+
+    it "rejects shell metacharacters, commas, leading dashes, whitespace, and bad baud":
+        expect(ssh_serial_connect("/dev/ttyUSB0;id", 115200, "root").is_valid).to_equal(false)
+        expect(ssh_serial_connect("/dev/ttyUSB0,exec", 115200, "root").is_valid).to_equal(false)
+        expect(ssh_serial_connect("/dev/ttyUSB0 $(id)", 115200, "root").is_valid).to_equal(false)
+        expect(ssh_serial_connect("-oProxyCommand=id", 115200, "root").is_valid).to_equal(false)
+        expect(ssh_serial_connect("/dev/ttyUSB0", 0, "root").is_valid).to_equal(false)
+        expect(ssh_serial_connect("/dev/ttyUSB0", -1, "root").is_valid).to_equal(false)
+        expect(ssh_serial_connect("/dev/ttyUSB0", 115200, "-oProxyCommand=id").is_valid).to_equal(false)
+        expect(ssh_serial_connect("/dev/ttyUSB0", 115200, "root;id").is_valid).to_equal(false)
+        expect(ssh_serial_connect_native("/dev/ttyUSB0|id", 115200, "root").is_valid).to_equal(false)
+
+    it "re-validates forged sessions in exec and exec_native":
+        val forged = SshSerialSession(device: "/dev/ttyUSB0;id", baud: 115200, user: "root", is_valid: true)
+        expect(ssh_serial_exec(forged, "uname").exit_code).to_equal(-1)
+        expect(ssh_serial_exec_native(forged, "uname", "bin/simple").exit_code).to_equal(-1)
+        val ok_sess = ssh_serial_connect("/dev/ttyUSB0", 115200, "root")
+        expect(ssh_serial_exec(ok_sess, "a\0b").exit_code).to_equal(-1)
+        expect(ssh_serial_exec_native(ok_sess, "uname", "bin/simple;id").exit_code).to_equal(-1)
+
+describe "file_ops hardening":
+    it "rejects traversal and NUL in secure_temp_dir and staged mode":
+        expect(secure_temp_dir("/tmp", ".").is_err()).to_equal(true)
+        expect(secure_temp_dir("/tmp", "..").is_err()).to_equal(true)
+        expect(secure_temp_dir("/tmp", "a\0b").is_err()).to_equal(true)
+        expect(secure_temp_dir("/tmp\0x", "ok").is_err()).to_equal(true)
+        expect(file_apply_staged_mode_under_root("", "a", 420).is_err()).to_equal(true)
+        expect(file_apply_staged_mode_under_root("/tmp", "", 420).is_err()).to_equal(true)
+        expect(file_apply_staged_mode_under_root("/tmp\0a", "b", 420).is_err()).to_equal(true)
+        expect(file_apply_staged_mode_under_root("/tmp", "a\0b", 420).is_err()).to_equal(true)
+
+    it "rejects null address and non-positive size in mmap helpers":
+        expect(file_munmap(0, 4096)).to_equal(false)
+        expect(file_munmap(4096, 0)).to_equal(false)
+        expect(file_munmap(4096, -1)).to_equal(false)
+        expect(file_madvise(0, 4096, 0)).to_equal(false)
+        expect(file_madvise(4096, 0, 0)).to_equal(false)
+        expect(file_msync(0, 4096)).to_equal(false)
+        expect(file_msync(4096, -8)).to_equal(false)
+
+describe "disk_admission and disk_bound hardening":
+    it "refuses negative write_bytes in disk_admission_decide":
+        expect(disk_admission_decide(10000, -1, 1000)).to_equal(false)
+        expect(disk_admission_decide(10000, 1000, 9000)).to_equal(true)
+
+    it "handles huge cap without overflow and blocks traversal in current":
+        val root = secure_temp_dir("/tmp", "s41-disk-").unwrap()
+        val child = root + "/cache"
+        val _mk = dir_create_all(child)
+        expect(disk_bound_enforce(child, 9_000_000_000_000_000_000)).to_equal(0)
+        expect(disk_bound_keep_newest_dirs(child, "../escape", "k-", 6, 1, 0, false)).to_equal(0)
+        expect(file_exists(root + "/.last-use")).to_equal(false)
+        val _rm = dir_remove_all(root)
+
+describe "overflow guards in process helpers":
+    it "saturates windows_redirected_disk_ceiling on huge and non-positive inputs":
+        expect(windows_redirected_disk_ceiling(0)).to_equal(67_108_864)
+        expect(windows_redirected_disk_ceiling(-5)).to_equal(67_108_864)
+        expect(windows_redirected_disk_ceiling(576_460_752_303_423_488)).to_equal(9_223_372_036_854_775_807)
+        expect(windows_redirected_disk_ceiling(9_223_372_036_854_775_807)).to_equal(9_223_372_036_854_775_807)
+
+    it "saturates build_ulimit_command, profile_to_ulimit_params, and build_timeout_wrapper":
+        val huge_profile = ResourceProfile(
+            name: "huge",
+            mem_mb: 9_007_199_254_740_999,
+            cpu_ms: 2000,
+            timeout_ms: 9_223_372_036_854_775_807,
+            max_fds: 64,
+            max_procs: 8
+        )
+        val (mem_kb, cpu_s, fds, procs) = profile_to_ulimit_params(huge_profile)
+        expect(mem_kb > 0).to_equal(true)
+        expect(cpu_s).to_equal(2)
+        expect(fds).to_equal(64)
+        expect(procs).to_equal(8)
+        expect(build_ulimit_command(huge_profile)).to_contain("ulimit -v 9223372036854774784;")
+        expect(build_timeout_wrapper(9_223_372_036_854_775_807, "echo ok")).to_contain("9223372036854780s")
+
+describe "buffer, pipe, tcp, network_text_helpers, and bridge hardening":
+    it "clamps non-positive capacities and rejects negative read/read_exact":
+        var r = BufferedReader.with_capacity(EmptyReader(), 0)
+        expect(r.buf_size).to_equal(8192)
+        expect(r.read(0).unwrap().len()).to_equal(0)
+        expect(r.read(-1).unwrap().len()).to_equal(0)
+        expect(r.read_exact(-1).is_err()).to_equal(true)
+
+        var w = BufferedWriter.with_capacity(PartialWriter(max_chunk: 2, chunks: [], calls: 0), 0)
+        expect(w.buf_size).to_equal(8192)
+
+    it "loops on partial writes in BufferedWriter.write_all":
+        val inner = PartialWriter(max_chunk: 2, chunks: [], calls: 0)
+        val w = BufferedWriter.with_capacity(inner, 4)
+        val payload: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8]
+        expect(w.write_all(payload).is_ok()).to_equal(true)
+        expect(w.flush().is_ok()).to_equal(true)
+        expect(inner.chunks.len()).to_equal(5)
+        expect(inner.calls).to_equal(3)
+
+    it "rejects negative sizes in Stdin and TcpStream":
+        val stdin = Stdin.new()
+        expect(stdin.read(-1).is_err()).to_equal(true)
+        expect(stdin.read_exact(-1).is_err()).to_equal(true)
+
+        var stream = TcpStream(fd: -1, open: true, read_deadline_us: 0)
+        expect(stream.read(-1).is_err()).to_equal(true)
+        expect(stream.read_exact(-1).is_err()).to_equal(true)
+        expect(stream.read_line_bounded(-1).is_err()).to_equal(true)
+        expect(stream.read_line_until(-1, 0).is_err()).to_equal(true)
+        stream.set_read_deadline(9_223_372_036_854_775_807)
+        expect(stream.read_deadline_us > 0).to_equal(true)
+
+    it "rejects out-of-bounds slices in network_text_slice":
+        val bytes: [u8] = [65u8, 66u8, 67u8]
+        expect(network_text_slice(bytes, -1, 2).is_err()).to_equal(true)
+        expect(network_text_slice(bytes, 2, 1).is_err()).to_equal(true)
+        expect(network_text_slice(bytes, 0, 4).is_err()).to_equal(true)
+        expect(network_text_slice(bytes, 1, 3).unwrap().len()).to_equal(2)
+
+    it "clamps negative rx_offset in bridge_rx_pending":
+        val root = secure_temp_dir("/tmp", "s41-bridge-").unwrap()
+        val rx = root + "/rx.bin"
+        val _w = file_write(rx, "abc")
+        val got = bridge_rx_pending(rx, -10)
+        expect(got.len()).to_equal(3)
+        val _rm = dir_remove_all(root)

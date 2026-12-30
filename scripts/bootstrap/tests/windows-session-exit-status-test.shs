@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Exercise native exit and exception status through the real Windows Job guard.
+# Usage: bash windows-session-exit-status-test.shs [--cc <clang>] [--output-root <dir>]
+# Exit: 0 PASS, 1 FAIL, 2 ERROR/UNSUPPORTED (nothing was checked).
+[ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
+set -u
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/../../.." && pwd)
+cc=${CC:-clang}
+output=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --cc) cc=$2; shift 2 ;;
+        --output-root) output=$2; shift 2 ;;
+        *) echo "ERROR — unknown argument $1"; exit 2 ;;
+    esac
+done
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) echo "ERROR — nothing was checked (UNSUPPORTED: actual Windows Job execution required)"; exit 2 ;;
+esac
+if [ -z "$output" ]; then
+    output=$(mktemp -d "${TMPDIR:-/tmp}/win-session-exit.XXXXXX") || exit 2
+else
+    [ -e "$output" ] && { echo "ERROR — output root already exists: $output"; exit 2; }
+    mkdir -p "$output" || exit 2
+fi
+output=$(CDPATH= cd -- "$output" && pwd)
+
+cat > "$output/fixture.c" <<'FIXTURE'
+#include <intrin.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 125;
+    if (!strcmp(argv[1], "exit-minus-one")) exit(-1);
+    if (!strcmp(argv[1], "exit-minus-two")) exit(-2);
+    if (!strcmp(argv[1], "fastfail")) __fastfail(7);
+    if (!strcmp(argv[1], "access-violation")) {
+        volatile int *invalid = (volatile int *)0;
+        *invalid = 1;
+    }
+    return 125;
+}
+FIXTURE
+if ! "$cc" -O0 "$output/fixture.c" -o "$output/fixture.exe"; then
+    echo "ERROR — cannot compile native exit fixture"; exit 2
+fi
+
+cd "$root" || exit 2
+passed=0
+failed=0
+run_case() {
+    name=$1
+    expected=$2
+    abnormal=$3
+    receipt=$output/$name.env
+    rc=0
+    SIMPLE_BOOTSTRAP_SESSION_HELPER_CACHE=$(cygpath -u "$output/helper-cache") \
+    CC=$cc \
+        timeout 90 perl scripts/resource/process-tree-rss-watchdog.pl \
+        --budget-scope=aggregate-tests --aggregate-workers=1 \
+        --max-rss-kib=1048576 --interval-ms=100 --timeout-seconds=30 \
+        "--receipt=$receipt" -- "$output/fixture.exe" "$name" \
+        > "$output/$name.stdout" 2> "$output/$name.stderr" || rc=$?
+    if [ "$rc" -eq "$expected" ] && [ -f "$receipt" ] &&
+        grep -qx 'status=complete' "$receipt" &&
+        grep -qx "exit_status=$expected" "$receipt" &&
+        grep -qx "abnormal_exit_ntstatus=$abnormal" "$receipt"; then
+        passed=$((passed + 1))
+        echo "PASS — $name exit=$expected abnormal=$abnormal"
+    else
+        failed=$((failed + 1))
+        echo "FAIL — $name exit=$rc expected=$expected; inspect $receipt"
+        [ ! -f "$receipt" ] || grep -E '^(status|exit_status|root_exit_raw|abnormal_exit_ntstatus)=' "$receipt"
+    fi
+}
+run_case exit-minus-one 127 0x0
+run_case exit-minus-two 127 0x0
+run_case fastfail 134 0xc0000409
+run_case access-violation 139 0xc0000005
+printf 'checks=4 passed=%s failed=%s\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]

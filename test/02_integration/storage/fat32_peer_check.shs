@@ -1,0 +1,131 @@
+#!/bin/sh
+# Let dosfstools judge what the native FAT32 image tool writes.
+#
+# Usage: fat32_peer_check.shs <native fat32_image_tool> [<work directory>]
+# Needs mkfs.vfat and fsck.vfat; no root and no mount.
+# After every cut, fsck.vfat -a also repairs one copy of the volume before our
+# next mount and one after it. The names that must exist then still open with
+# their content. When the cut left two names for one file, a checker that comes
+# first can empty one of them, so there one of the names must have it.
+# Verdict is the last line. Exit 0 PASS, 1 FAIL, 2 ERROR (nothing was checked).
+#
+# fsck.vfat findings that are allowed after a cut only: the "not clean" mark, a
+# wrong free-cluster count, clusters that no file uses, and a second FAT that is
+# one write behind the first, which every system reads.
+LC_ALL=C
+export LC_ALL
+tool=$1
+work=${2:-$(mktemp -d)}
+if [ ! -x "$tool" ] || ! command -v mkfs.vfat >/dev/null || ! command -v fsck.vfat >/dev/null; then
+    echo "ERROR - nothing was checked (needs the native tool, mkfs.vfat and fsck.vfat)"
+    exit 2
+fi
+mkdir -p "$work" || exit 2
+checks=0
+failures=0
+
+fail() {
+    failures=$((failures + 1))
+    echo "FAIL $1"
+}
+
+run_tool() { # image, script text with \t between the words
+    printf '%b\n' "$2" > "$work/script"
+    "$tool" "$1" "$work/script" > "$work/out" 2>&1
+}
+
+fsck_clean() { # image, label, extra allowed pattern
+    checks=$((checks + 1))
+    # The images are smaller than the format asks for; that warning is expected.
+    fsck.vfat -n -l "$1" > "$work/fsck" 2>&1
+    bad=$(grep -vE "^fsck\.fat |^Checking (file|we can)|^Leaving filesystem|files?, [0-9]+/[0-9]+ clusters|Auto-(setting|correct)|^File |^Warning: Filesystem is FAT32 according|^  but has only [0-9]+ clusters|^  This may lead to problems on some|^  ?/|^$|^There (is|are) differences between boot|${3:-^$}" "$work/fsck")
+    if [ -n "$bad" ]; then
+        fail "$2: fsck.vfat says:"
+        echo "$bad" | head -5
+    fi
+}
+
+new_image() {
+    rm -f "$1"
+    truncate -s 2M "$1" && mkfs.vfat -F 32 -s 1 "$1" > /dev/null 2>&1
+}
+
+expect_line() { # label, text that the tool must have printed
+    checks=$((checks + 1))
+    grep -qF -- "$2" "$work/out" || { fail "$1: no line '$2'"; head -12 "$work/out"; }
+}
+
+new_image "$work/a.img" || { echo "ERROR - nothing was checked (mkfs.vfat failed)"; exit 2; }
+run_tool "$work/a.img" 'mkdir\t/DOCS\nmkdir\t/DOCS/SUB\nput\t/A.TXT\t1500\t65\nput\t/DOCS/B.TXT\t10\t66\nadd\t/A.TXT\t3000\t67\nmv\t/DOCS/SUB\t/SUB\nmv\t/A.TXT\t/DOCS/C.TXT\nput\t/GONE.TXT\t700\t68\nrm\t/GONE.TXT\nrmdir\t/DOCS\nrmdir\t/SUB\ncat\t/DOCS/C.TXT\nls\t/DOCS'
+expect_line "content" "cat /DOCS/C.TXT: ok size=4500 sum=298500"
+expect_line "not empty" "rmdir /DOCS: error: directory not empty"
+expect_line "remove" "rmdir /SUB: ok"
+fsck_clean "$work/a.img" "changes"
+checks=$((checks + 1))
+grep -qiE '/DOCS/C\.TXT' "$work/fsck" || fail "fsck.vfat does not list /DOCS/C.TXT"
+
+repaired() { # label, image, script, pattern of the lines that must be there
+    checks=$((checks + 1))
+    fsck.vfat -a "$2" > "$work/fsck" 2>&1
+    run_tool "$2" "$3"
+    grep -qE -- "$4" "$work/out" || { fail "$1: a name does not open after fsck.vfat -a"; cat "$work/fsck" "$work/out"; }
+}
+
+cut_test() { # label, preparing script, script to cut, script to look, readable names, their content
+    new_image "$work/base.img"
+    run_tool "$work/base.img" "$2"
+    stop=0
+    done_at=-1
+    while [ "$stop" -lt 60 ] && [ "$done_at" -lt 0 ]; do
+        cp "$work/base.img" "$work/cut.img"
+        run_tool "$work/cut.img" "stop\t$stop\n$3"
+        grep -q 'error' "$work/out" || done_at=$stop
+        cp "$work/cut.img" "$work/raw.img"
+        # The next mount may repair; look at the result with both programs.
+        run_tool "$work/cut.img" "$4"
+        checks=$((checks + 1))
+        found=$(grep -c ': ok size=' "$work/out")
+        [ "$found" = "$5" ] || { fail "$1, cut after $stop writes: $found readable names, expected $5"; cat "$work/out"; }
+        fsck_clean "$work/cut.img" "$1, cut after $stop writes" "FATs differ but appear to be intact|Using first FAT|^Free cluster summary|[Dd]irty bit|not properly unmounted|^Reclaimed|^Orphan|unused clusters?|^ +Contains a free cluster"
+        repaired "$1, cut after $stop writes, checker first" "$work/raw.img" "$4" "$6"
+        repaired "$1, cut after $stop writes, our mount first" "$work/cut.img" "$4" "$6"
+        checks=$((checks + 1))
+        found=$(grep -cE -- "$6" "$work/out")
+        [ "$found" = "$5" ] || fail "$1, cut after $stop writes: $found good names after fsck.vfat -a, expected $5"
+        stop=$((stop + 1))
+    done
+    [ "$done_at" -ge 1 ] || fail "$1: the change never finished"
+    echo "$1: $done_at writes, cut after each"
+}
+
+cut_test "rename" 'put\t/A.TXT\t600\t65' 'mv\t/A.TXT\t/B.TXT' 'cat\t/A.TXT\ncat\t/B.TXT' 1 '^cat /[AB].TXT: ok size=600 sum=39000$'
+cut_test "move" 'mkdir\t/DOCS\nput\t/A.TXT\t600\t65' 'mv\t/A.TXT\t/DOCS/A.TXT' 'cat\t/A.TXT\ncat\t/DOCS/A.TXT' 1 '^cat .*/A.TXT: ok size=600 sum=39000$'
+cut_test "move a directory" 'mkdir\t/DOCS\nmkdir\t/SUB\nput\t/SUB/A.TXT\t600\t65' 'mv\t/SUB\t/DOCS/SUB' 'cat\t/SUB/A.TXT\ncat\t/DOCS/SUB/A.TXT' 1 '^cat .*/A.TXT: ok size=600 sum=39000$'
+cut_test "replace" 'put\t/KEEP.TXT\t1600\t65\nput\t/A.TXT\t600\t66' 'replace\t/A.TXT\t/KEEP.TXT' 'cat\t/KEEP.TXT' 1 '^cat /KEEP.TXT: ok size=(1600 sum=104000|600 sum=39600)$'
+cut_test "delete" 'put\t/K.TXT\t600\t65\nput\t/A.TXT\t1600\t65' 'rm\t/A.TXT' 'cat\t/K.TXT' 1 '^cat /K.TXT: ok size=600 sum=39000$'
+cut_test "mkdir" 'put\t/K.TXT\t600\t65' 'mkdir\t/DOCS' 'cat\t/K.TXT\nls\t/DOCS' 1 '^cat /K.TXT: ok size=600 sum=39000$'
+
+# The mark that a cut replace leaves in the source entry (byte 12, 0x40): fsck.vfat
+# must not complain about it, and must keep it when it writes the volume back.
+new_image "$work/base.img"
+run_tool "$work/base.img" 'put\t/KEEP.TXT\t1600\t65\nput\t/A.TXT\t600\t66'
+run_tool "$work/base.img" 'stop\t3\nreplace\t/A.TXT\t/KEEP.TXT'
+mark_byte() {
+    at=$(grep -abo 'A       TXT' "$work/base.img" | head -1 | cut -d: -f1)
+    od -An -tu1 -j $((at + 12)) -N 1 "$work/base.img" | tr -d ' '
+}
+checks=$((checks + 1))
+[ "$(mark_byte)" = 64 ] || fail "mark: the source entry is not marked ($(mark_byte))"
+fsck_clean "$work/base.img" "mark" "^Free cluster summary|[Dd]irty bit|not properly unmounted"
+fsck.vfat -a "$work/base.img" > "$work/fsck" 2>&1
+checks=$((checks + 1))
+[ "$(mark_byte)" = 64 ] || fail "mark: fsck.vfat -a changed it to $(mark_byte)"
+run_tool "$work/base.img" 'cat\t/KEEP.TXT\ncat\t/A.TXT'
+expect_line "mark" "cat /KEEP.TXT: ok size=1600 sum=104000"
+expect_line "mark" "cat /A.TXT: ok size=600 sum=39600"
+
+if [ "$failures" -gt 0 ]; then
+    echo "FAIL - $checks check(s), $failures failed"
+    exit 1
+fi
+echo "PASS - $checks check(s), 0 failed"

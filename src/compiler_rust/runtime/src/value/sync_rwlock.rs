@@ -27,11 +27,7 @@ pub extern "C" fn rt_rwlock_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeRwLock;
-        if ptr.is_null() {
-            drop(Box::from_raw(inner));
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("rw lock", layout) as *mut RuntimeRwLock;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::RwLock, size as u32);
         (*ptr).inner = inner;

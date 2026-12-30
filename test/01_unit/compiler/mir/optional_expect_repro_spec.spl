@@ -1,0 +1,100 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Optional `.expect(msg)` works in self-hosted HIR interpreter and native LLVM
+
+Reproducer for `selfhosted_optional_expect_unresolved_2026-12-24`:
+`x.expect(message)` on an optional value (`T?` / `Option<T>`) failed in the
+self-hosted compiler/interpreter while `x.unwrap()` worked. Both the fixture
+`test/fixtures/repro/vpclean_r2d/optional_expect.spl` and absent `.expect(msg)`
+must work in the HIR interpreter and in native LLVM codegen.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+fn interp_run_optional_expect(src: text) -> text:
+    val module = parse_full_frontend(src, "opt_expect_repro.spl", "opt_expect_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("opt_expect_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir_err:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+val INTERP_FIXTURE_SRC = """
+fn find(n: i64) -> i64?:
+    if n > 0:
+        return n
+    nil
+
+fn name(n: i64) -> text?:
+    if n > 0:
+        return "ab"
+    nil
+
+fn main() -> text:
+    val a = find(7).expect("none")
+    var b: [u8] = [3u8]
+    val c = b.pop().expect("no byte")
+    val d = name(1).expect("none")
+    "{a}/{c}/{d}"
+"""
+
+val INTERP_ABSENT_SRC = """
+fn find(n: i64) -> i64?:
+    if n > 0:
+        return n
+    nil
+
+fn main() -> i64:
+    find(0).expect("missing find value")
+"""
+
+val NATIVE_ABSENT_SRC = """
+fn find(n: i64) -> i64?:
+    if n > 0:
+        return n
+    nil
+
+fn main() -> i64:
+    print find(0).expect("missing find value")
+    0
+"""
+
+describe "Optional .expect(msg) reproducer (selfhosted_optional_expect_unresolved_2026-12-24)":
+    it "evaluates present optional .expect(msg) in the self-hosted HIR interpreter":
+        step("Run find(7).expect, b.pop().expect, and name(1).expect in the HIR interpreter")
+        expect(interp_run_optional_expect(INTERP_FIXTURE_SRC)).to_equal("str:7/3/ab")
+
+    it "stops with the caller message on absent optional .expect(msg) in the HIR interpreter":
+        step("Run find(0).expect(\"missing find value\") in the HIR interpreter")
+        expect(interp_run_optional_expect(INTERP_ABSENT_SRC)).to_equal("err:missing find value")
+
+    if host_os() != "linux":
+        skip("compiles and runs test/fixtures/repro/vpclean_r2d/optional_expect.spl natively", "the link line uses Linux linker flags")
+    else:
+        it "compiles and runs test/fixtures/repro/vpclean_r2d/optional_expect.spl natively":
+            step("Lower optional_expect.spl via HIR->MIR->LLVM, link with C runtime, and check stdout")
+            val fixture_src = file_read("test/fixtures/repro/vpclean_r2d/optional_expect.spl")
+            expect(native_program_output(fixture_src, "optional_expect_repro_fixture")).to_equal("7\n3\nab\n")
+
+        it "panics with caller message on absent optional .expect(msg) natively":
+            step("Lower absent find(0).expect(\"missing find value\") natively and check exit and message")
+            val out = native_program_output(NATIVE_ABSENT_SRC, "optional_expect_repro_absent")
+            expect(out.starts_with("exit ")).to_equal(true)
+            expect(out).to_contain("missing find value")

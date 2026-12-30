@@ -29,12 +29,12 @@ fn call_arg_is_unboxed_int(func: &MirFunction, callee: &str, arg_index: usize) -
     let insts = instructions(func);
     // A tagged word is decoded either by `UnboxInt` or, for a generic call
     // result (HIR `any -> i64` cast, since a30fee1a6db / 2cca2ea9b06), by the
-    // runtime decoder `rt_any_cast_int`; an identity `Cast` may follow.
+    // runtime decoder `rt_any_cast_int_checked`; an identity `Cast` may follow.
     let mut unboxed: Vec<_> = insts
         .iter()
         .filter_map(|inst| match inst {
             MirInst::UnboxInt { dest, .. } => Some(*dest),
-            MirInst::Call { dest: Some(dest), target, .. } if target.name() == "rt_any_cast_int" => Some(*dest),
+            MirInst::Call { dest: Some(dest), target, .. } if target.name() == "rt_any_cast_int_checked" => Some(*dest),
             _ => None,
         })
         .collect();

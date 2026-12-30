@@ -1,188 +1,76 @@
-# Purpose and audience: executable specification evidence for the owning engineering team.
-# @req REQ-SSPEC-LIB
-# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
-
-# Purpose and audience: executable specification evidence for the owning engineering team.
-# @req REQ-SSPEC-LIB
-# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
-
 # @tag: unit, ui, web_render, engine2d, vulkan, oracle
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_renderer.spl
 """
-# Web-Render Engine2D Surface
-
-**Category:** Runtime
-**Status:** Implemented
-**Requirements:** N/A
-**Design:** doc/04_architecture/ui/simple_gui_stack.md
-
-## Overview
-
-The second API surface (web-render) composites a web page scene through the real
-Engine2D backends — Vulkan, Metal-on-Vulkan, DirectX-on-Vulkan — with HONEST
-provenance. The scene is rendered through `Engine2D.create_requested_backend`, so
-the pixels genuinely come from the named backend and the reported backend name is
-the one that actually rendered (not a fabricated label like the legacy web pixel
-path). Each GPU backend must match the `SoftwareBackend` reference pixel-for-pixel
-WHEN it genuinely rendered through that backend; otherwise it must report a name
-that does NOT claim the backend (truthful fallback). No false-greening either way.
-
-## Key Concepts
-
-| Concept | Description |
-|---------|-------------|
-| Vulkan device prime | A direct `VulkanBackend` `it` runs first so the SSpec runner resolves the real device for the later Engine2D-routed steps |
-| Inline render | The Engine2D create+draw must stay inline in each `it` (a helper fn or wrapper module makes the runner fall back to CPU) |
-| Opaque page background | The background is composited opaquely — a deterministic copy on every backend, sidestepping the non-opaque blend-vs-copy divergence |
-| Reference oracle | A direct `SoftwareBackend.create()` rendering of the same scene — never the GPU compared to itself |
-
-## Related Specifications
-
-- [Vulkan Compute Oracle](../engine2d/vulkan_compute_oracle_spec.md) — the same three backends verified directly on the Engine2D API
+## Purpose and audience
+A web page rendered through a requested Engine2D backend is the whole page, and
+the result names the backend that made the pixels. Audience: maintainers of the
+page readback entry and of the GPU backends.
+This spec used to fill one rectangle with the page background and call it the
+page, so it stayed green with every element missing.
+## Operator workflow
+bin/simple test test/01_unit/lib/gc_async_mut/ui/web_render_engine2d_surface_spec.spl
+## Compatibility and limitations
+The page holds boxes only: glyph edges may differ by one level between GPU and
+CPU, and text parity has its own spec
+(test/02_integration/rendering/web_engine2d_gpu_offload_parity_spec.spl).
+On a host without the requested device the result names another backend; the
+page must be the same all the same, and the run prints that no GPU was proved.
+## Verification guidance and troubleshooting
+A count mismatch in the first scenario is a layout or paint fault on the CPU. A
+mismatch only in a later one belongs to that backend.
 """
+# @manual_section: web-render Engine2D surface
 
-use std.spec.step
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_result_with_engine2d_backend}
 
-use std.spec.*
-use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
-use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
-use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
-use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_scene}
+# Two boxes on a dark page: 20x10 red at (4,2), 8x6 green at (4,12).
+val HTML: text = "<html><body style='margin:0;padding:2px 4px;background-color:#224466'><div style='width:20px;height:10px;background-color:#ff0000'></div><div style='width:8px;height:6px;background-color:#00ff00'></div></body></html>"
 
+fn count_color(px: [u32], color: u32) -> i64:
+    var n: i64 = 0
+    for p in px:
+        if p == color:
+            n = n + 1
+    n
 
-extern fn rt_vulkan_device_count() -> i64
+# The page through `requested`, compared with the software page.
+fn expect_same_page(requested: text):
+    val software = simple_web_render_html_to_readback_result_with_engine2d_backend(HTML, 48, 32, "software")
+    val result = simple_web_render_html_to_readback_result_with_engine2d_backend(HTML, 48, 32, requested)
+    if result.resolved_backend != requested:
+        print "[web-surface] {requested} NOT PROVED on this host: rendered by {result.resolved_backend}"
+    expect(result.render_degraded).to_equal(false)
+    expect(result.readback.pixels.len()).to_equal(48 * 32)
+    expect(result.readback.pixels).to_equal(software.readback.pixels)
 
-# NOTE: avoid CSS `{...}` braces in this literal — Simple treats `{ident}` in
-# string literals as interpolation. Use an inline style attribute instead.
-val HTML: text = "<html><body style='background:#224466'><main><p>web</p></main></body></html>"
+describe "A web page on a requested Engine2D backend":
+    it "paints the page's boxes at their places on the software backend":
+        # @req REQ-WEB-RENDER-001
+        step("Render the two-box page on the software backend")
+        val result = simple_web_render_html_to_readback_result_with_engine2d_backend(HTML, 48, 32, "software")
+        val px = result.readback.pixels
+        expect(result.resolved_backend).to_equal("software")
+        step("Verify every pixel is one of the three authored colours, in the authored amounts")
+        expect(count_color(px, 0xFFFF0000u32)).to_equal(20 * 10)
+        expect(count_color(px, 0xFF00FF00u32)).to_equal(8 * 6)
+        expect(count_color(px, 0xFF224466u32)).to_equal(48 * 32 - 20 * 10 - 8 * 6)
+        step("Verify the first box corner is at (4,2)")
+        expect(px[2 * 48 + 4]).to_equal(0xFFFF0000u32)
+        expect(px[2 * 48 + 3]).to_equal(0xFF224466u32)
 
-# Render the web scene on a fresh SoftwareBackend (the direct reference) — used
-# as the per-it comparison oracle, matching how the oracle spec builds its
-# reference with SoftwareBackend.create() rather than Engine2D("software").
-fn software_web_scene() -> [u32]:
-    val scene = simple_web_render_html_to_scene(HTML, 48, 32)
-    var sw = SoftwareBackend.create()
-    sw.init(48, 32)
-    sw.clear(0xFFFFFFFFu32)
-    var i = 0
-    while i < scene.commands.len():
-        if scene.commands[i].kind == "fill_rect":
-            sw.draw_rect_filled(0, 0, 48, 32, scene.commands[i].color | 0xFF000000u32)
-        i = i + 1
-    sw.read_pixels()
+    it "renders the same page when Vulkan is requested":
+        # @req REQ-WEB-RENDER-001
+        step("Render through vulkan and compare with the software page")
+        expect_same_page("vulkan")
 
-fn pixel_mismatches(a: [u32], b: [u32]) -> i64:
-    var m = 0
-    var i = 0
-    val n = if a.len() < b.len(): a.len() else: b.len()
-    while i < n:
-        if a[i] != b[i]:
-            m = m + 1
-        i = i + 1
-    m
+    it "renders the same page when Metal-on-Vulkan is requested":
+        # @req REQ-WEB-RENDER-001
+        step("Render through metal-on-vulkan and compare with the software page")
+        expect_same_page("metal-on-vulkan")
 
-describe "Web-render surface composited through Engine2D backends":
-    # @manual scenario evidence
-
-    # @inline
-    it "primes the real Vulkan device for the Engine2D-routed web render":
-        # @req REQ-SSPEC-LIB
-        step("primes the real Vulkan device for the Engine2D-routed web render")
-        step("Create a direct VulkanBackend (primes rt_vulkan_* for the runner)")
-        var vb = VulkanBackend.create()
-        val ok = vb.init(32, 32)
-
-        step("If real Vulkan is unavailable, assert the device count is honestly zero")
-        if not ok:
-            expect(rt_vulkan_device_count()).to_equal(0)
-            return
-
-        step("A direct clear+readback returns the exact clear color")
-        vb.clear(0xFF112233u32)
-        val px = vb.read_pixels()
-        expect(px.len()).to_equal(32 * 32)
-        expect(px[0]).to_equal(0xFF112233u32)
-
-    # @prev("primes the real Vulkan device for the Engine2D-routed web render")
-    it "software reference composites the page background into a uniform opaque surface":
-        # @req REQ-SSPEC-LIB
-        step("software reference composites the page background into a uniform opaque surface")
-        step("Composite the web scene through the SoftwareBackend reference")
-        val px = software_web_scene()
-        expect(px.len()).to_equal(48 * 32)
-
-        step("Every pixel is the same fully-opaque color (a uniform page background)")
-        val first = px[0]
-        var uniform = true
-        var alpha_ok = true
-        var i = 0
-        while i < px.len():
-            if px[i] != first:
-                uniform = false
-            if (px[i] / 16777216) % 256 != 255:
-                alpha_ok = false
-            i = i + 1
-        expect(uniform).to_be(true)
-        expect(alpha_ok).to_be(true)
-
-    # @prev("primes the real Vulkan device for the Engine2D-routed web render")
-    it "Vulkan-backed web render matches the software reference":
-        # @req REQ-SSPEC-LIB
-        step("Vulkan-backed web render matches the software reference")
-        step("Render the page scene inline through the Vulkan backend, compare to the SoftwareBackend reference")
-        val sw = software_web_scene()
-        val scene = simple_web_render_html_to_scene(HTML, 48, 32)
-        var r = Engine2D.create_requested_backend(48, 32, "vulkan")
-        var eng = r.unwrap()
-        val name = eng.backend_name()
-        eng.clear(0xFFFFFFFFu32)
-        var i = 0
-        while i < scene.commands.len():
-            if scene.commands[i].kind == "fill_rect":
-                eng.draw_rect_filled(0, 0, 48, 32, scene.commands[i].color | 0xFF000000u32)
-            i = i + 1
-        val px = eng.read_pixels()
-        step("When genuinely Vulkan, pixels match the reference; otherwise the name does not claim Vulkan")
-        val ok = if name == "vulkan": pixel_mismatches(px, sw) == 0 and px.len() == 48 * 32 else: name != "vulkan"
-        expect(ok).to_be(true)
-
-    # @prev("primes the real Vulkan device for the Engine2D-routed web render")
-    it "Metal-on-Vulkan web render matches the software reference":
-        # @req REQ-SSPEC-LIB
-        step("Metal-on-Vulkan web render matches the software reference")
-        step("Render the page scene inline through the Metal-on-Vulkan backend, compare to the reference")
-        val sw = software_web_scene()
-        val scene = simple_web_render_html_to_scene(HTML, 48, 32)
-        var r = Engine2D.create_requested_backend(48, 32, "metal-on-vulkan")
-        var eng = r.unwrap()
-        val name = eng.backend_name()
-        eng.clear(0xFFFFFFFFu32)
-        var i = 0
-        while i < scene.commands.len():
-            if scene.commands[i].kind == "fill_rect":
-                eng.draw_rect_filled(0, 0, 48, 32, scene.commands[i].color | 0xFF000000u32)
-            i = i + 1
-        val px = eng.read_pixels()
-        step("When genuinely metal-on-vulkan, pixels match the reference; otherwise the name does not claim it")
-        val ok = if name == "metal-on-vulkan": pixel_mismatches(px, sw) == 0 and px.len() == 48 * 32 else: name != "metal-on-vulkan"
-        expect(ok).to_be(true)
-
-    # @prev("primes the real Vulkan device for the Engine2D-routed web render")
-    it "DirectX-on-Vulkan web render matches the software reference":
-        # @req REQ-SSPEC-LIB
-        step("DirectX-on-Vulkan web render matches the software reference")
-        step("Render the page scene inline through the DirectX-on-Vulkan backend, compare to the reference")
-        val sw = software_web_scene()
-        val scene = simple_web_render_html_to_scene(HTML, 48, 32)
-        var r = Engine2D.create_requested_backend(48, 32, "directx-on-vulkan")
-        var eng = r.unwrap()
-        val name = eng.backend_name()
-        eng.clear(0xFFFFFFFFu32)
-        var i = 0
-        while i < scene.commands.len():
-            if scene.commands[i].kind == "fill_rect":
-                eng.draw_rect_filled(0, 0, 48, 32, scene.commands[i].color | 0xFF000000u32)
-            i = i + 1
-        val px = eng.read_pixels()
-        step("When genuinely directx-on-vulkan, pixels match the reference; otherwise the name does not claim it")
-        val ok = if name == "directx-on-vulkan": pixel_mismatches(px, sw) == 0 and px.len() == 48 * 32 else: name != "directx-on-vulkan"
-        expect(ok).to_be(true)
+    it "renders the same page when DirectX-on-Vulkan is requested":
+        # @req REQ-WEB-RENDER-001
+        step("Render through directx-on-vulkan and compare with the software page")
+        expect_same_page("directx-on-vulkan")

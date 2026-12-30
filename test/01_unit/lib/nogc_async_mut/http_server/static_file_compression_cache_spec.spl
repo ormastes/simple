@@ -22,6 +22,7 @@ use std.nogc_async_mut.http_server.static_file.{
     is_mime_compressible,
 }
 use std.spec.step
+use std.common.compress.gzip.{gzip_decompress}
 
 # ---------------------------------------------------------------------------
 # Payload helper (module-level — not inside it blocks).
@@ -158,24 +159,21 @@ describe "static_file compression cache integration":
         expect(r2.body_bytes.len() > 0).to_equal(true)
         expect(cache.entries.len()).to_equal(2)
 
-    it "compression error (gzip not yet wired) falls back to plain response":
+    it "gzip is produced, unpacks to the file and is cached":
         # @req: REQ-LIB-HTTP_SERVER_STATIC_FILE_COMPRE-001
-        step("Verify: compression error (gzip not yet wired) falls back to plain response")
-        # `compress_response_body` returns Err for gzip today. The handler
-        # must NOT fail the request — it falls back to identity.
-        val cache = StaticCompressionCache.new(8, 65536)
+        step("Verify: gzip is produced, unpacks to the file and is cached")
+        var cache = StaticCompressionCache.new(8, 65536)
         val body = _make_text_payload()
-        val resp = serve_compressed_or_plain(
-            body, "text/html; charset=utf-8", "/page.html", "gzip", cache
+        val resp = cache.serve_compressed_or_plain(
+            body, "text/html; charset=utf-8", "/page.html", "gzip"
         )
-        expect(resp.status).to_equal(200)  # oracle: expected value pinned by spec
-        expect(resp.body).to_equal(body)
-        expect(resp.body_bytes.len()).to_equal(0)  # oracle: expected value pinned by spec
-        # Cache must remain empty — failed compression never stores.
-        expect(cache.entries.len()).to_equal(0)  # oracle: expected value pinned by spec
-        # No misleading Content-Encoding header on the fallback.
-        var has_ce: bool = false
+        expect(resp.status).to_equal(200)
+        expect(resp.body).to_equal("")
+        expect(resp.body_bytes.len() < body.byte_len()).to_equal(true)
+        expect(gzip_decompress(resp.body_bytes)).to_equal(body.bytes())
+        expect(cache.entries.len()).to_equal(1)
+        var encoding = ""
         for h in resp.headers:
             if h.0.lower() == "content-encoding":
-                has_ce = true
-        expect(has_ce).to_equal(false)
+                encoding = h.1
+        expect(encoding).to_equal("gzip")

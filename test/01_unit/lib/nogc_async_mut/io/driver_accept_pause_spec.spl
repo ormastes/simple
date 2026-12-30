@@ -1,0 +1,67 @@
+"""
+## Purpose and audience
+Purpose: Prove that a listener whose accept failed (no free descriptor) is always tried again, so a server cannot stay deaf.
+Audience: maintainers of std.nogc_async_mut.io.driver and of servers on it.
+**Requirements:** REQ-NET-SERVICE-BASE-001
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — accepting resumes after descriptors ran out.
+
+use std.spec.*
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_close}
+
+describe "a paused accept":
+    it "ends by the monotonic clock, so setting the system clock back does not prolong it":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_accept(listener)
+        driver._pause_accept(listener)
+        val left = driver._accept_resume_ms - time_now_nanos() / 1000000
+        expect(left > 0 and left <= 1000).to_equal(true)
+        driver.close()
+        tcp_backend_close(listener)
+
+    it "registers the listener again when it is over":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_accept(listener)
+        driver._pause_accept(listener)
+        expect(driver.registered_fds().len()).to_equal(0)
+        driver._accept_resume_ms = 0
+        expect(driver._resume_accepts()).to_equal(0)
+        expect(driver.registered_fds()).to_equal([listener])
+        driver.close()
+        tcp_backend_close(listener)
+
+    it "ends when its end was read from another clock, so it cannot last for days":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_accept(listener)
+        driver._pause_accept(listener)
+        driver._accept_resume_ms = driver._accept_resume_ms + 1000000000
+        expect(driver._resume_accepts()).to_equal(0)
+        expect(driver.registered_fds()).to_equal([listener])
+        driver.close()
+        tcp_backend_close(listener)
+
+    it "stays on the list when the event loop refuses it, and the others resume":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        # No such descriptor: the event loop refuses it.
+        val refused = 987654
+        driver.submit_accept(refused)
+        driver.submit_accept(listener)
+        driver._pause_accept(refused)
+        driver._pause_accept(listener)
+        driver._accept_resume_ms = 0
+        expect(driver._resume_accepts() > 0).to_equal(true)
+        expect(driver.registered_fds()).to_equal([listener])
+        expect(driver._accept_paused).to_equal([refused])
+        # Nobody waits for it any more: it leaves the list.
+        driver.cancel_fd(refused)
+        driver._accept_resume_ms = 0
+        expect(driver._resume_accepts()).to_equal(0)
+        expect(driver._accept_paused.len()).to_equal(0)
+        driver.close()
+        tcp_backend_close(listener)

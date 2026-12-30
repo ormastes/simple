@@ -1,0 +1,153 @@
+"""
+Prevention spec for generic record value-copy semantics:
+verifies that copying a generic struct `Gen<T>` recursively copies concrete
+value-struct fields across local bindings, by-value parameters, constructor
+Site-F snapshots, tail/explicit returns, match-arm bindings, and nested generic
+records, while preserving reference semantics for classes and avoiding mis-copy
+on scalars, text, enums, optionals, units, and erased generic functions.
+"""
+# @bug native_record_element_binding_shares_2026-12-23
+# @bug native_returned_struct_is_not_copied_2026-12-26
+# @req REQ-COMPILER-MIR
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_PROGRAM = """
+struct In:
+    a: i64
+    t: text
+
+struct Gen<T>:
+    v: T
+    n: i64
+
+struct Mid<T>:
+    item: T
+    k: i64
+
+struct Outer<T>:
+    mid: Mid<T>
+    tag: i64
+
+class Shared:
+    a: i64
+
+enum Tag:
+    One(i64)
+    Empty
+
+unit Dist: i64
+
+fn mk(i: i64) -> In:
+    In(a: i, t: "t{i}")
+
+var held_gen: Gen<In> = Gen(v: mk(10), n: 1)
+var held_opt: Gen<In>? = Some(Gen(v: mk(20), n: 2))
+
+fn get_gen_tail() -> Gen<In>:
+    held_gen
+
+fn get_gen_exp() -> Gen<In>:
+    return held_gen
+
+fn get_gen_opt_match() -> Gen<In>:
+    match held_opt:
+        case Some(g): g
+        case None: Gen(v: mk(0), n: 0)
+
+fn chg_nested(o: Outer<In>) -> i64:
+    var o2 = o
+    o2.mid.item.a = 88
+    o2.mid.item.a + o.mid.item.a
+
+fn chg_double_gen(gg: Gen<Gen<In>>) -> i64:
+    var gg2 = gg
+    gg2.v.v.a = 99
+    gg2.v.v.a + gg.v.v.a
+
+fn id_gen<T>(g: Gen<T>) -> Gen<T>:
+    g
+
+fn main() -> i64:
+    # 1. Constructor Site-F snapshot of existing value struct into Gen<In>
+    var orig = mk(3)
+    val g_ctor = Gen(v: orig, n: 1)
+    orig.a = 33
+    print "ctor {g_ctor.v.a} {orig.a}"
+
+    # 2. Tail return, explicit return, and match-arm binding of held Gen<In>
+    var rt = get_gen_tail()
+    rt.v.a = 111
+    var re = get_gen_exp()
+    re.v.a = 222
+    print "ret {held_gen.v.a} {rt.v.a} {re.v.a}"
+
+    var rm = get_gen_opt_match()
+    rm.v.a = 333
+    match held_opt:
+        case Some(b):
+            var d = b
+            d.v.a = 444
+        case None: pass
+    print "opt {held_opt.unwrap().v.a} {rm.v.a}"
+
+    # 3. Nested generic records: Outer<In> -> Mid<In> -> In, and Gen<Gen<In>>
+    val o = Outer(mid: Mid(item: mk(7), k: 1), tag: 2)
+    var o_copy = o
+    o_copy.mid.item.a = 77
+    print "outer {o.mid.item.a} {o_copy.mid.item.a} {chg_nested(o)} {o.mid.item.a}"
+
+    val gg = Gen(v: Gen(v: mk(9), n: 1), n: 2)
+    var gg_copy = gg
+    gg_copy.v.v.a = 90
+    print "double {gg.v.v.a} {gg_copy.v.v.a} {chg_double_gen(gg)} {gg.v.v.a}"
+
+    # 4. Negative cases: scalars, text, class (stays shared!), enum, optional, unit, erased generic fn
+    val gi = Gen(v: 42, n: 1)
+    var gi2 = gi
+    val gi3 = id_gen(gi2)
+    print "int {gi.v} {gi2.v} {gi3.v}"
+
+    val gt = Gen(v: "hello", n: 2)
+    var gt2 = gt
+    print "text {gt.v} {gt2.v}"
+
+    val sh = Shared(a: 1)
+    val gc = Gen(v: sh, n: 3)
+    var gc2 = gc
+    gc2.v.a = 55
+    print "class {sh.a} {gc.v.a} {gc2.v.a}"
+
+    val ge = Gen(v: Tag.One(8), n: 4)
+    var ge2 = ge
+    val e_val = match ge2.v:
+        case One(k): k
+        case Empty: -1
+    print "enum {e_val}"
+
+    val go: Gen<In?> = Gen(v: Some(mk(12)), n: 5)
+    var go2 = go
+    print "opt_in {go.v.unwrap().a} {go2.v.unwrap().a}"
+
+    val gd = Gen(v: Dist(15), n: 6)
+    var gd2 = gd
+    print "unit {gd.v.value} {gd2.v.value}"
+
+    val erased_in = id_gen(Gen(v: mk(6), n: 7))
+    print "erased {erased_in.v.a}"
+    0
+"""
+
+val EXPECTED_OUTPUT = "ctor 3 33\nret 10 111 222\nopt 20 333\nouter 7 77 95 7\ndouble 9 90 108 9\nint 42 42 42\ntext hello hello\nclass 55 55 55\nenum 8\nopt_in 12 12\nunit 15 15\nerased 6\n"
+
+describe "MIR lowering: generic record field copy prevention":
+    it "preserves value isolation and non-struct safety across all generic shapes natively":
+        if host_os() == "linux":
+            step("Build and execute generic record prevention program natively")
+            expect(native_program_output(PREVENTION_PROGRAM, "native_generic_record_field_copy_prevention")).to_equal(EXPECTED_OUTPUT)

@@ -5,7 +5,7 @@ use common.string_core.{char_from_code}
 use os.kernel.boot.mmio.{mmio_read32, mmio_write32, mmio_read64, mmio_read16, mmio_read8, mmio_write8}
 use std.io.dma.{DmaOwner, DmaCachePolicy, SharedDmaBuffer}
 use os.kernel.log.klog_api.{log_raw_println}
-use os.kernel.loader.app_registry.{app_registry_load, app_registry_load_hardcoded_fallback, app_registry_root_alias, app_registry_cached_bytes, app_registry_cache_bytes, app_registry_cache_boot_app_id, app_registry_boot_seed_entries, app_registry_leaf_for_canonical, app_registry_lookup}
+use os.kernel.loader.app_registry.{app_registry_load, app_registry_load_hardcoded_fallback, app_registry_root_alias, app_registry_cached_bytes, app_registry_cache_bytes, app_registry_boot_seed_entries, app_registry_leaf_for_canonical, app_registry_lookup}
 @unsafe(reason: "raw boot diagnostic line output ABI", capabilities: [ffi])
 extern fn serial_println(msg: text)
 @unsafe(reason: "foreign packed-byte allocation result is not artifact-verified", capabilities: [ffi])
@@ -83,7 +83,18 @@ var g_direct_fat32_boot_reader: DirectFat32BootReader = DirectFat32BootReader(
     fat_hop_prints: 0
 )
 
+# Last FAT sector read by _vfs_boot_fat32_next_cluster, held in the top
+# bytes_per_sector bytes of the 4 KiB scratch page (cluster reads only use
+# the bottom sectors_per_cluster * bytes_per_sector bytes). One FAT sector
+# holds bytes_per_sector / 4 entries, so a contiguous chain re-read the same
+# sector on almost every hop: 52,231 hops for the 2026-12-21 desktop font
+# set, each a full NVMe command whose small per-command objects the bump heap
+# never reclaims (~200 MiB of boot heap).
+val VFS_BOOT_FAT_CACHE_NONE: u64 = 0xFFFFFFFFFFFFFFFFu64
+var g_vfs_boot_fat_cache_lba: u64 = 0xFFFFFFFFFFFFFFFFu64
+
 fn direct_fat32_boot_reader_reset():
+    g_vfs_boot_fat_cache_lba = VFS_BOOT_FAT_CACHE_NONE
     # Replacing the complete value is the deterministic owner-side reset; no
     # parser or DMA borrower can retain a partially reset geometry snapshot.
     g_direct_fat32_boot_reader = DirectFat32BootReader(
@@ -166,6 +177,11 @@ fn _vfs_boot_fat32_bpb_bytes_look_valid(b: [u8]) -> bool:
     (bps == 512u32 or bps == 1024u32 or bps == 2048u32 or bps == 4096u32) and
         spc > 0u32 and reserved > 0u32 and fats > 0u32 and fat_size > 0u32 and root_cluster >= 2u32
 
+# @allow(primitive_api) yes/no answer for the desktop entry's disk notice
+pub fn direct_fat32_boot_reader_ready() -> bool:
+    """Whether this boot read a FAT32 boot sector from the disk."""
+    g_direct_fat32_boot_reader.direct_ready
+
 fn _vfs_boot_init_direct_fat32_reader_from_addr(addr: u64) -> bool:
     _vfs_boot_serial_println("[vfs-init] fat32 scalar geometry begin")
     val bps = _vfs_boot_mem_u16_le(addr, 11u64)
@@ -208,6 +224,7 @@ fn _vfs_boot_init_direct_fat32_reader_from_addr(addr: u64) -> bool:
     g_direct_fat32_boot_reader.scratch_cpu_addr = scratch.virt
     g_direct_fat32_boot_reader.scratch_phys_addr = scratch.phys
     g_direct_fat32_boot_reader.scratch_byte_len = 4096u64
+    g_vfs_boot_fat_cache_lba = VFS_BOOT_FAT_CACHE_NONE
     g_direct_fat32_boot_reader.direct_ready = true
     _vfs_boot_serial_println("[vfs-init] fat32 scalar mount ready")
     true
@@ -305,20 +322,32 @@ fn _vfs_boot_fat32_next_cluster(cluster: u32) -> u32:
     if g_direct_fat32_boot_reader.scratch_cpu_addr == 0u64 or g_direct_fat32_boot_reader.scratch_phys_addr == 0u64 or g_direct_fat32_boot_reader.scratch_byte_len < g_direct_fat32_boot_reader.bytes_per_sector.to_u64():
         _vfs_boot_serial_println("[vfs-init] fat next scratch invalid c={cluster}")
         return 0x0FFFFFFFu32
-    val scratch = SharedDmaBuffer(
-        cpu_virt_addr: g_direct_fat32_boot_reader.scratch_cpu_addr,
-        host_phys_addr: g_direct_fat32_boot_reader.scratch_phys_addr,
-        device_addr: g_direct_fat32_boot_reader.scratch_phys_addr,
-        byte_len: g_direct_fat32_boot_reader.scratch_byte_len,
-        cache_policy: DmaCachePolicy.Coherent,
-        owner: DmaOwner(task_id: 0u64, bdf_bus: 0u8, bdf_device: 0u8, bdf_function: 0u8),
-        allocation_id: 2u64
-    )
-    val read = nvme_boot_runtime_read_system_shared(fat_lba, 1u32, scratch)
-    if read.is_err():
-        _vfs_boot_serial_println("[vfs-init] fat next read failed c={cluster} lba={fat_lba}")
-        return 0x0FFFFFFFu32
-    val next: u32 = _vfs_boot_mem_u32_le(g_direct_fat32_boot_reader.scratch_cpu_addr, entry_in_sector.to_u64()) & 0x0FFFFFFFu32
+    val sector_bytes: u64 = g_direct_fat32_boot_reader.bytes_per_sector.to_u64()
+    val cluster_bytes: u64 = g_direct_fat32_boot_reader.sectors_per_cluster.to_u64() * sector_bytes
+    # Cache slot = the last sector of the scratch page; only usable when a
+    # cluster read cannot reach it.
+    val cache_off: u64 = g_direct_fat32_boot_reader.scratch_byte_len - sector_bytes
+    val cache_ok = cluster_bytes <= cache_off
+    val fat_cpu: u64 = if cache_ok: g_direct_fat32_boot_reader.scratch_cpu_addr + cache_off else: g_direct_fat32_boot_reader.scratch_cpu_addr
+    val fat_phys: u64 = if cache_ok: g_direct_fat32_boot_reader.scratch_phys_addr + cache_off else: g_direct_fat32_boot_reader.scratch_phys_addr
+    if not cache_ok or g_vfs_boot_fat_cache_lba != fat_lba:
+        g_vfs_boot_fat_cache_lba = VFS_BOOT_FAT_CACHE_NONE
+        val scratch = SharedDmaBuffer(
+            cpu_virt_addr: fat_cpu,
+            host_phys_addr: fat_phys,
+            device_addr: fat_phys,
+            byte_len: sector_bytes,
+            cache_policy: DmaCachePolicy.Coherent,
+            owner: DmaOwner(task_id: 0u64, bdf_bus: 0u8, bdf_device: 0u8, bdf_function: 0u8),
+            allocation_id: 2u64
+        )
+        val read = nvme_boot_runtime_read_system_shared(fat_lba, 1u32, scratch)
+        if read.is_err():
+            _vfs_boot_serial_println("[vfs-init] fat next read failed c={cluster} lba={fat_lba}")
+            return 0x0FFFFFFFu32
+        if cache_ok:
+            g_vfs_boot_fat_cache_lba = fat_lba
+    val next: u32 = _vfs_boot_mem_u32_le(fat_cpu, entry_in_sector.to_u64()) & 0x0FFFFFFFu32
     if g_direct_fat32_boot_reader.fat_hop_prints < 4:
         g_direct_fat32_boot_reader.fat_hop_prints = g_direct_fat32_boot_reader.fat_hop_prints + 1
         _vfs_boot_serial_println("[vfs-init] fat next c={cluster} lba={fat_lba} off={entry_in_sector} -> {next}")

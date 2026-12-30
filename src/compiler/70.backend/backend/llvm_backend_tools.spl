@@ -16,8 +16,8 @@ use compiler.interp.interpreter.llvm.tools.*
 use compiler.backend.io_compat.{backend_shell_tuple}
 use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists,
     file_is_regular_no_follow, file_size_raw, file_read_text, secure_temp_dir_raw}
-use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_read_bytes_at, file_write_bytes}
-use std.nogc_sync_mut.sffi.io.{file_write as llvm_native_write_text}
+use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_move_cross_device, file_read_bytes_at, file_write_bytes}
+use std.nogc_sync_mut.sffi.io.{file_write_text as llvm_native_write_text}
 use std.common.fs.host_path.{host_path_native}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
@@ -307,6 +307,34 @@ fn _llvm_clang_needed_for_build_mode_v1() -> bool:
     val dbg_env = (env_raw_106 ?? "").trim().to_lower()
     lto_env == "thin" or lto_env == "full" or dbg_storage_env == "split-dwarf" or (dbg_env != "" and dbg_env != "none")
 
+fn _llvm_resolve_object_tools_for_target_v1(target_triple: text) -> (text, text, text):
+    val clang_needed = _llvm_clang_needed_for_build_mode_v1()
+    val want_arch = llvm_target_arch_for_triple(target_triple)
+    val clang_key_suffix = if want_arch == "": "" else: "|target={want_arch}"
+    val clang_diag_key = [clang_probe_candidates().join(",") + clang_key_suffix]
+    val llc_diag_key = [llc_probe_candidates().join(",") + clang_key_suffix]
+    if not native_tool_strict_requested_v1() or clang_needed:
+        val clang = find_clang_for_target(target_triple)
+        if clang != "" and (not native_tool_strict_requested_v1() or _llvm_is_gnu_clang_driver_v1(clang)):
+            return ("", clang, "")
+        if not native_tool_strict_requested_v1():
+            val clang_cached_diag = tool_probe_diagnostic_for_candidates(clang_diag_key)
+            val clang_probe_diag = if clang_cached_diag != "": clang_cached_diag else: last_tool_probe_diagnostic()
+            val llc = find_llc_for_target(target_triple)
+            val llc_probe_diag = if llc == "": last_tool_probe_diagnostic() else: ""
+            if llc != "":
+                return (llc, "", "")
+            val llc_cached_diag = tool_probe_diagnostic_for_candidates(llc_diag_key)
+            val effective_llc_diag = if llc_cached_diag != "": llc_cached_diag else: llc_probe_diag
+            return ("", "", llvm_combine_tool_probe_diagnostics_v1(effective_llc_diag, clang_probe_diag))
+    val llc = find_llc_for_target(target_triple)
+    val llc_probe_diag = if llc == "": last_tool_probe_diagnostic() else: ""
+    if llc == "":
+        val strict_clang = llvm_object_tool_choice_v1(true, "", find_clang_for_target(target_triple))
+        if strict_clang != "":
+            return ("", strict_clang, "")
+    (llc, "", llc_probe_diag)
+
 fn _llvm_resolve_object_tools_v1() -> (text, text, text):
     # Resolve clang once in non-strict mode (avoiding the prior double find_clang()
     # probe per unit that doubled transient/absent miss counts on failure). In strict
@@ -394,6 +422,15 @@ pub fn llvm_object_tool_pick_v1() -> (text, text):
     val llc = llvm_object_llc_v1()
     (llc, llvm_object_tool_for_v1(llc))
 
+pub fn llvm_object_tool_pick_for_target_v1(target_triple: text) -> (text, text):
+    """Target-aware (llc, tool) resolved once for `target_triple`."""
+    if llvm_target_arch_for_triple(target_triple) == "":
+        return llvm_object_tool_pick_v1()
+    val (llc, clang, _diag) = _llvm_resolve_object_tools_for_target_v1(target_triple)
+    if llc != "":
+        return (llc, llc)
+    (llc, clang)
+
 pub fn llvm_object_tool_v1() -> text:
     """The IR -> object tool: clang, else llc, else ""."""
     val (llc, clang) = _llvm_preferred_object_tools_v1()
@@ -444,7 +481,9 @@ pub fn extract_symbols_nm_checked_v1(obj_path: text) -> Result<[CompiledSymbol],
     val nm = native_tool_strict_resolve_v1("nm")?
     val (stdout, stderr, code) = process_run(nm, [obj_path])
     if code != 0:
-        return Err("admitted nm failed for '" + obj_path + "': " + stderr)
+        val detail = stderr.trim()
+        val reason = if detail != "": ": " + detail elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("admitted '" + nm + "' failed for '" + obj_path + "' (exit code " + "{code}" + ")" + reason)
     Ok(extract_symbols_nm_output_v1(stdout))
 
 # Exact binding is required here; CompiledSymbol intentionally drops nm binding.
@@ -481,7 +520,9 @@ pub fn xray_startup_require_export_v1(user_objects: [text]) -> Result<bool, text
     for obj in user_objects:
         val (stdout, stderr, code) = process_run(nm, [obj])
         if code != 0:
-            return Err("XRAY-E-STARTUP-SYMBOL: admitted nm failed for '" + obj + "': " + stderr)
+            val detail = stderr.trim()
+            val reason = if detail != "": ": " + detail elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+            return Err("XRAY-E-STARTUP-SYMBOL: admitted '" + nm + "' failed for '" + obj + "' (exit code " + "{code}" + ")" + reason)
         val found = xray_startup_nm_definition_count_v1(stdout)?
         count = count + found
         if count > 1: return Err("XRAY-E-STARTUP-SYMBOL: duplicate consumer definition")
@@ -573,7 +614,11 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
         val bitcode_debug = env_get("SIMPLE_LLVM_BITCODE_DEBUG") == "1"
         val remove_stage = not keep_intermediates and not keep_ir and not bitcode_debug
         if result.is_ok():
-            if not file_copy(stage + "/module.o", last_obj):
+            val retained_obj = if remove_stage:
+                file_move_cross_device(stage + "/module.o", last_obj)
+            else:
+                file_copy(stage + "/module.o", last_obj)
+            if not retained_obj:
                 if remove_stage:
                     if not dir_remove(stage, true):
                         print "[llvm-tools] Could not remove bootstrap temporary directory {stage}"
@@ -597,7 +642,7 @@ fn llvm_compile_ir_at_paths_v1(llvm_ir: text, config: LlvmTargetConfig, opt_leve
         retain_target_arguments: bool, ir_path: text, bitcode_path: text, obj_path: text,
         bootstrap_io: bool, fresh_stage: bool) -> Result<LlvmObjectCode, text>:
     # clang compiles the IR by default; llc only when no clang resolves.
-    val (llc, clang, probe_diag) = _llvm_resolve_object_tools_v1()
+    val (llc, clang, probe_diag) = _llvm_resolve_object_tools_for_target_v1(config.triple.to_text())
     if llc == "" and clang == "":
         var probed_lines: [text] = []
         for path in tool_probe_locations("llc"):
@@ -914,7 +959,7 @@ pub fn compile_ir_to_object_path(
         return llvm_publish_staged_object_v1(stage_dir, staged_obj_path, obj_path,
             diagnostic_path, false, llvm_ir)
     # clang compiles the IR by default; llc only when no clang resolves.
-    val (llc, clang, probe_diag) = _llvm_resolve_object_tools_v1()
+    val (llc, clang, probe_diag) = _llvm_resolve_object_tools_for_target_v1(frozen_target_triple)
     if llc == "" and clang == "":
         return llvm_object_stage_fail(
             stage_dir, diagnostic_path,
@@ -1142,11 +1187,20 @@ fn generate_wasm_runtime_declarations(target: CodegenTarget) -> text:
 
     # Array/Collection operations
     decls = decls + "declare ptr @rt_array_new({size_ty})\n"
+    decls = decls + "declare ptr @rt_byte_array_new(i64)\n"
+    decls = decls + "declare ptr @rt_byte_array_new_len(i64)\n"
+    decls = decls + "declare ptr @rt_array_clone(ptr)\n"
+    decls = decls + "declare ptr @rt_array_copy(ptr)\n"
+    decls = decls + "declare i64 @rt_array_is_byte_packed(ptr)\n"
     decls = decls + "declare {size_ty} @rt_array_len(ptr)\n"
     decls = decls + "declare ptr @rt_array_get(ptr, {size_ty})\n"
     decls = decls + "declare i64 @rt_bytes_u8_at(ptr, {size_ty})\n"
+    decls = decls + "declare i8 @rt_bytes_u8_set(ptr, {size_ty}, i64)\n"
+    decls = decls + "declare i64 @rt_array_u8_index_checked(ptr, {size_ty})\n"
     decls = decls + "declare i64 @rt_typed_words_u32_at(ptr, i64)\n"
+    decls = decls + "declare ptr @rt_array_new_with_cap_u64(i64)\n"
     decls = decls + "declare i64 @rt_typed_words_u64_at(ptr, i64)\n"
+    decls = decls + "declare i8 @rt_typed_words_u64_set(ptr, i64, i64)\n"
     decls = decls + "declare i8 @rt_typed_words_u64_push(ptr, i64)\n"
     decls = decls + "declare ptr @rt_array_new_with_cap_f64(i64)\n"
     decls = decls + "declare double @rt_typed_f64_at(ptr, i64)\n"
@@ -1210,9 +1264,12 @@ fn compile_ir_to_wasm(llvm_ir: text, config: LlvmTargetConfig, opt_level: Optimi
     if codegen_error != "":
         return Err(codegen_error)
     # Find required tools
-    val llc = find_llc()
+    val triple = config.triple.to_text()
+    val llc = find_llc_for_target(triple)
     if llc == "":
-        val wasm_llc_cached = tool_probe_diagnostic_for_candidates(llc_probe_candidates())
+        val wasm_arch = llvm_target_arch_for_triple(triple)
+        val wasm_key = if wasm_arch == "": llc_probe_candidates() else: [llc_probe_candidates().join(",") + "|target={wasm_arch}"]
+        val wasm_llc_cached = tool_probe_diagnostic_for_candidates(wasm_key)
         val wasm_llc_diag = if wasm_llc_cached != "": wasm_llc_cached else: last_tool_probe_diagnostic()
         return Err(llvm_llc_not_found_message_v1(
             "llc not found. Install LLVM for WASM compilation.",
@@ -1226,6 +1283,8 @@ fn compile_ir_to_wasm(llvm_ir: text, config: LlvmTargetConfig, opt_level: Optimi
     val tmp_dir = _get_temp_dir()
     val ir_path = "{tmp_dir}/simple_wasm_{pid}_{ts}.ll"
     val obj_path = "{tmp_dir}/simple_wasm_{pid}_{ts}.o"
+    val rt_obj_path = "{tmp_dir}/simple_wasm_rt_{pid}_{ts}.o"
+    val wasm_rt_src = "src/plugins/backend_wasm/runtime/wasm_array_runtime.c"
 
     # Step 1: Write IR to temp file
     if not file_write_bytes(ir_path, text_to_bytes(llvm_ir)):
@@ -1234,7 +1293,6 @@ fn compile_ir_to_wasm(llvm_ir: text, config: LlvmTargetConfig, opt_level: Optimi
     # Step 2: Compile IR to wasm object via llc
     val opt_flag = llvm_llc_opt_flag(opt_level)
 
-    val triple = config.triple.to_text()
     val llc_cmd_str = "{llc} -mtriple={triple} -filetype=obj --function-sections --data-sections {opt_flag} -o {obj_path} {ir_path} 2>&1"
     val (wasm_llc_out, wasm_llc_err, wasm_llc_code) = backend_shell_tuple(llc_cmd_str)
 
@@ -1243,6 +1301,14 @@ fn compile_ir_to_wasm(llvm_ir: text, config: LlvmTargetConfig, opt_level: Optimi
     if wasm_llc_code != 0:
         file_delete(obj_path)
         return Err("llc WASM compilation failed:\n{wasm_llc_out}")
+
+    var has_wasm_rt_obj = false
+    val clang_cmd = find_clang_for_target(triple)
+    if clang_cmd != "" and file_exists(wasm_rt_src):
+        val rt_cc_cmd = "{clang_cmd} --target={triple} -ffreestanding -nostdlib -ffunction-sections -fdata-sections {opt_flag} -c -o {rt_obj_path} {wasm_rt_src} 2>&1"
+        val (_rt_out, _rt_err, rt_code) = backend_shell_tuple(rt_cc_cmd)
+        if rt_code == 0 and file_exists(rt_obj_path):
+            has_wasm_rt_obj = true
 
     # Step 3: Link with wasm-ld
     var ld_args = "{wasm_ld_cmd}"
@@ -1266,10 +1332,15 @@ fn compile_ir_to_wasm(llvm_ir: text, config: LlvmTargetConfig, opt_level: Optimi
         # Standalone mode without libc
         ld_args = ld_args + " --no-entry --export-all"
 
-    ld_args = ld_args + " -o {output_path} {obj_path} 2>&1"
+    ld_args = ld_args + " -o {output_path} {obj_path}"
+    if has_wasm_rt_obj:
+        ld_args = ld_args + " {rt_obj_path}"
+    ld_args = ld_args + " 2>&1"
 
     val (ld_out, ld_err, ld_code) = backend_shell_tuple(ld_args)
     file_delete(obj_path)
+    if has_wasm_rt_obj:
+        file_delete(rt_obj_path)
 
     if ld_code != 0:
         return Err("wasm-ld linking failed:\n{ld_out}")
@@ -1313,7 +1384,7 @@ export llvm_target_flags, generate_wasm_runtime_declarations
 export compile_ir_to_wasm, to_mir_opt_level
 export compile_ir_to_object, llvm_write_ir_file_v1
 export LlvmObjectPathProviderV1, compile_ir_to_object_path, llvm_llc_object_argv_v1, llvm_llc_effective_triple_v1, llvm_staged_object_magic_recognized_v1
-export llvm_object_llc_v1, llvm_object_tool_for_v1, llvm_object_tool_v1, llvm_object_argv_v1, llvm_llc_not_found_message_v1, llvm_combine_tool_probe_diagnostics_v1
+export llvm_object_llc_v1, llvm_object_tool_for_v1, llvm_object_tool_v1, llvm_object_tool_pick_v1, llvm_object_tool_pick_for_target_v1, llvm_object_argv_v1, llvm_llc_not_found_message_v1, llvm_combine_tool_probe_diagnostics_v1
 export find_llc, find_opt, opt_available, llc_available
 export find_wasm_ld, find_wasm_opt, find_wasi_sysroot
 # ============================================================================

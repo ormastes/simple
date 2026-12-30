@@ -1,0 +1,69 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: coalesce of options vs coalesce to plain fallback value
+
+Prevention spec for `interpreter_option_method_on_coalesce_of_options_refused_2026-12-26`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_coalesce_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "coalesce_opt_prev.spl", "coalesce_opt_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("coalesce_opt_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: interpreter_option_method_on_coalesce_of_options_refused_2026-12-26":
+    it "handles both-None, class options, scalar options, and unwrap_or":
+        val src = """
+struct R:
+    n: i64
+class C:
+    n: i64
+
+fn main() -> text:
+    val r1: R? = None
+    val r2: R? = None
+    val empty: [R] = []
+    val k_none = r1 ?? r2
+    val k_empty = r1 ?? empty.last()
+    val c1: C? = None
+    val c2: C? = C(n: 5)
+    val c3: C? = C(n: 8)
+    val i1: i64? = Some(10)
+    val i2: i64? = Some(20)
+    val k_u = k_none.unwrap_or(R(n: 99)).n
+    "{k_none.is_none()} {k_empty.is_none()} {k_u} {(c1 ?? c2).unwrap().n} {(c3 ?? c2).unwrap().n} {(i1 ?? i2).unwrap()}"
+"""
+        expect(run_hir_coalesce_prev(src)).to_equal("str:true true 99 5 8 10")
+
+    it "still unwraps when the final right-hand side is a plain non-optional value":
+        val src = """
+struct R:
+    n: i64
+
+fn main() -> text:
+    val a: R? = None
+    val b: R? = R(n: 4)
+    val c: R? = None
+    val x = a ?? b ?? R(n: 9)
+    val y = a ?? c ?? R(n: 9)
+    val z = b ?? R(n: 9)
+    "{x.n} {y.n} {z.n}"
+"""
+        expect(run_hir_coalesce_prev(src)).to_equal("str:4 9 4")

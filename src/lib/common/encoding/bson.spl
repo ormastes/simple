@@ -47,6 +47,8 @@
 # right-shifts we mask the top bits explicitly so sign-extension doesn't
 # pollute the lower bytes we care about.
 
+use std.common.text_bytes.{bytes_to_text}
+
 fn _bson_mask8(x: i64) -> i64:
     x & 0xFF
 
@@ -150,8 +152,9 @@ fn _bson_err(e: BsonError) -> _BsonDecResult:
     _BsonDecResult(ok: false, value: BsonValue.Null, consumed: 0, error: e)
 
 fn _bson_need(bytes: [u8], pos: i64, n: i64) -> bool:
-    """Return true if at least n bytes are available from pos."""
-    pos >= 0 and n >= 0 and (pos + n) <= bytes.len()
+    """Return true if at least n bytes are available from pos without overflow."""
+    val blen = bytes.len()
+    pos >= 0 and n >= 0 and pos <= blen and n <= blen - pos
 
 fn _bson_read_u8(bytes: [u8], pos: i64) -> i64:
     if pos < 0 or pos >= bytes.len():
@@ -234,10 +237,9 @@ fn _bson_encode_cstring(s: text) -> [u8]:
     """Encode a cstring: UTF-8 bytes + null terminator."""
     var result: [u8] = []
     var i = 0
-    val slen = s.len()
+    val slen = s.byte_len()
     while i < slen:
-        val ch = s[i]
-        result.push(_bson_mask8(ch.ord()))
+        result.push(_bson_mask8(s.byte_at(i)))
         i = i + 1
     result.push(0x00)
     result
@@ -246,10 +248,9 @@ fn _bson_encode_string(s: text) -> [u8]:
     """Encode a BSON string: int32(len_with_null) + bytes + 0x00."""
     var body: [u8] = []
     var i = 0
-    val slen = s.len()
+    val slen = s.byte_len()
     while i < slen:
-        val ch = s[i]
-        body.push(_bson_mask8(ch.ord()))
+        body.push(_bson_mask8(s.byte_at(i)))
         i = i + 1
     # string length includes the null terminator
     val byte_len = body.len() + 1
@@ -367,11 +368,75 @@ fn _bson_encode_doc_body(doc_pairs: [(text, BsonValue)]) -> [u8]:
 # Public encoder
 # ============================================================================
 
+fn _bson_has_nul(s: text) -> bool:
+    var i = 0
+    val slen = s.byte_len()
+    while i < slen:
+        if _bson_mask8(s.byte_at(i)) == 0:
+            return true
+        i = i + 1
+    false
+
+fn _bson_validate_doc(doc_pairs: [(text, BsonValue)], levels: i64) -> Result<bool, BsonError>:
+    if levels <= 0:
+        return Err(BsonError.LengthMismatch)
+    var i = 0
+    while i < doc_pairs.len():
+        val pair = doc_pairs[i]
+        if _bson_has_nul(pair.0):
+            return Err(BsonError.InvalidCString)
+        val vr = _bson_validate_value(pair.1, levels - 1)
+        match vr:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                ()
+        i = i + 1
+    Ok(true)
+
+fn _bson_validate_value(v: BsonValue, levels: i64) -> Result<bool, BsonError>:
+    match v:
+        case BsonValue.Doc(ps):
+            _bson_validate_doc(ps, levels)
+        case BsonValue.Array(arr):
+            if levels <= 0:
+                return Err(BsonError.LengthMismatch)
+            var i = 0
+            while i < arr.len():
+                val vr = _bson_validate_value(arr[i], levels - 1)
+                match vr:
+                    case Err(e):
+                        return Err(e)
+                    case Ok(_):
+                        ()
+                i = i + 1
+            Ok(true)
+        case BsonValue.ObjectId(oid):
+            if oid.len() != 12:
+                return Err(BsonError.LengthMismatch)
+            Ok(true)
+        case BsonValue.Decimal128(d128):
+            if d128.len() != 16:
+                return Err(BsonError.LengthMismatch)
+            Ok(true)
+        case BsonValue.Regex(pat, opt):
+            if _bson_has_nul(pat) or _bson_has_nul(opt):
+                return Err(BsonError.InvalidCString)
+            Ok(true)
+        case _:
+            Ok(true)
+
 fn bson_encode(doc: BsonValue) -> Result<[u8], BsonError>:
     """Encode a BsonValue::Doc to BSON bytes.
     The top-level value must be a Doc; returns Err(NotADocument) otherwise."""
     match doc:
         case BsonValue.Doc(ps):
+            val ok = _bson_validate_doc(ps, _bson_max_depth())
+            match ok:
+                case Err(e):
+                    return Err(e)
+                case Ok(_):
+                    ()
             Ok(_bson_encode_doc_body(ps))
         case _:
             Err(BsonError.NotADocument)
@@ -396,52 +461,66 @@ fn _bson_extract_doc_pairs(v: BsonValue) -> [(text, BsonValue)]:
         case _:
             []
 
-fn _bson_decode_cstring(bytes: [u8], pos: i64) -> _BsonDecResult:
-    """Decode a cstring from bytes at pos. Returns Str(text) with consumed = len + 1."""
-    var parts: [text] = []
+fn _bson_max_depth() -> i64:
+    128
+
+fn _bson_need_within(pos: i64, n: i64, limit: i64) -> bool:
+    pos >= 0 and n >= 0 and pos <= limit and n <= limit - pos
+
+fn _bson_decode_cstring(bytes: [u8], pos: i64, limit: i64) -> _BsonDecResult:
+    """Decode a UTF-8 cstring from bytes at pos within limit. Returns Str(text) with consumed = len + 1."""
+    if pos < 0 or pos >= limit:
+        return _bson_err(BsonError.InvalidCString)
     var cur = pos
     var found = false
     while not found:
-        if cur >= bytes.len():
+        if cur >= limit:
             return _bson_err(BsonError.InvalidCString)
         val b = _bson_read_u8(bytes, cur)
         if b == 0:
             found = true
         else:
-            parts.push(b.chr())
             cur = cur + 1
-    val consumed = (cur - pos) + 1
-    _bson_ok(BsonValue.Str(parts.join("")), consumed)
+    val slen = cur - pos
+    var out: [u8] = [0u8; slen]
+    var i: i64 = 0
+    while i < slen:
+        out[i] = _bson_read_u8(bytes, pos + i).to_u8()
+        i = i + 1
+    val consumed = slen + 1
+    _bson_ok(BsonValue.Str(bytes_to_text(out)), consumed)
 
-fn _bson_decode_string(bytes: [u8], pos: i64) -> _BsonDecResult:
-    """Decode a BSON string: int32(len) + bytes + 0x00. Returns Str(text)."""
-    if not _bson_need(bytes, pos, 4):
+fn _bson_decode_string(bytes: [u8], pos: i64, limit: i64) -> _BsonDecResult:
+    """Decode a BSON UTF-8 string: int32(len) + bytes + 0x00 within limit. Returns Str(text)."""
+    if not _bson_need_within(pos, 4, limit):
         return _bson_err(BsonError.UnexpectedEnd)
-    val slen = _bson_decode_u32_le(bytes, pos)
+    val slen = _bson_decode_i32_le(bytes, pos)
     if slen < 1:
         return _bson_err(BsonError.InvalidCString)
-    if not _bson_need(bytes, pos + 4, slen):
+    if not _bson_need_within(pos + 4, slen, limit):
         return _bson_err(BsonError.UnexpectedEnd)
     if _bson_read_u8(bytes, pos + 4 + slen - 1) != 0:
         return _bson_err(BsonError.InvalidCString)
-    var parts: [text] = []
+    val body_len = slen - 1
+    var out: [u8] = [0u8; body_len]
     var i: i64 = 0
-    while i < slen - 1:
-        val b = _bson_read_u8(bytes, pos + 4 + i)
-        parts.push(b.chr())
+    while i < body_len:
+        out[i] = _bson_read_u8(bytes, pos + 4 + i).to_u8()
         i = i + 1
     # slen includes null terminator which we skip
     val consumed = 4 + slen
-    _bson_ok(BsonValue.Str(parts.join("")), consumed)
+    _bson_ok(BsonValue.Str(bytes_to_text(out)), consumed)
 
-fn _bson_decode_doc_at(bytes: [u8], pos: i64) -> _BsonDecResult:
-    """Decode a BSON document starting at pos. Returns Doc with consumed = total_length."""
-    if not _bson_need(bytes, pos, 4):
+fn _bson_decode_doc_at(bytes: [u8], pos: i64, limit: i64, levels: i64) -> _BsonDecResult:
+    """Decode a BSON document starting at pos within limit. Returns Doc with consumed = total_length."""
+    if levels <= 0:
+        return _bson_err(BsonError.UnexpectedEnd)
+    if not _bson_need_within(pos, 4, limit):
         return _bson_err(BsonError.UnexpectedEnd)
     val doc_len = _bson_decode_i32_le(bytes, pos)
     if doc_len < 5:
         return _bson_err(BsonError.UnexpectedEnd)
-    if not _bson_need(bytes, pos, doc_len):
+    if not _bson_need_within(pos, doc_len, limit):
         return _bson_err(BsonError.UnexpectedEnd)
     val doc_end = pos + doc_len
     var doc_pairs: [(text, BsonValue)] = []
@@ -457,42 +536,40 @@ fn _bson_decode_doc_at(bytes: [u8], pos: i64) -> _BsonDecResult:
             cur = cur + 1
             if cur >= doc_end:
                 return _bson_err(BsonError.InvalidCString)
-            # decode key cstring
-            val kr = _bson_decode_cstring(bytes, cur)
+            # decode key cstring strictly within doc_end
+            val kr = _bson_decode_cstring(bytes, cur, doc_end)
             if not kr.ok:
                 return _bson_err(kr.error)
-            if cur + kr.consumed > doc_end:
-                return _bson_err(BsonError.InvalidCString)
             val key_text = _bson_extract_str(kr.value)
             cur = cur + kr.consumed
-            # decode value
-            val vr = _bson_decode_value(bytes, cur, type_byte)
+            # decode value strictly within doc_end and remaining depth
+            val vr = _bson_decode_value(bytes, cur, type_byte, doc_end, levels - 1)
             if not vr.ok:
                 return _bson_err(vr.error)
-            if cur + vr.consumed > doc_end:
+            if vr.consumed > doc_end - cur:
                 return _bson_err(BsonError.UnexpectedEnd)
             doc_pairs.push((key_text, vr.value))
             cur = cur + vr.consumed
-    if cur != pos + doc_len - 1:
+    if cur != doc_end - 1:
         return _bson_err(BsonError.LengthMismatch)
     _bson_ok(BsonValue.Doc(doc_pairs), doc_len)
 
-fn _bson_decode_value(bytes: [u8], pos: i64, type_byte: i64) -> _BsonDecResult:
-    """Decode a BSON value of the given type_byte starting at pos."""
+fn _bson_decode_value(bytes: [u8], pos: i64, type_byte: i64, limit: i64, levels: i64) -> _BsonDecResult:
+    """Decode a BSON value of the given type_byte starting at pos within limit."""
     if type_byte == 0x01:
         # Double — deferred: read 8 bytes, return Double(0.0)
-        if not _bson_need(bytes, pos, 8):
+        if not _bson_need_within(pos, 8, limit):
             return _bson_err(BsonError.UnexpectedEnd)
         _bson_ok(BsonValue.Double(0.0), 8)
     elif type_byte == 0x02:
         # String
-        _bson_decode_string(bytes, pos)
+        _bson_decode_string(bytes, pos, limit)
     elif type_byte == 0x03:
         # Embedded document
-        _bson_decode_doc_at(bytes, pos)
+        _bson_decode_doc_at(bytes, pos, limit, levels)
     elif type_byte == 0x04:
         # Array — decode as doc, then convert keys to array
-        val dr = _bson_decode_doc_at(bytes, pos)
+        val dr = _bson_decode_doc_at(bytes, pos, limit, levels)
         if not dr.ok:
             return _bson_err(dr.error)
         var arr_items: [BsonValue] = []
@@ -504,11 +581,13 @@ fn _bson_decode_value(bytes: [u8], pos: i64, type_byte: i64) -> _BsonDecResult:
         _bson_ok(BsonValue.Array(arr_items), dr.consumed)
     elif type_byte == 0x05:
         # Binary: int32(len) + subtype(1) + bytes
-        if not _bson_need(bytes, pos, 5):
+        if not _bson_need_within(pos, 5, limit):
             return _bson_err(BsonError.UnexpectedEnd)
-        val bin_len = _bson_decode_u32_le(bytes, pos)
+        val bin_len = _bson_decode_i32_le(bytes, pos)
+        if bin_len < 0:
+            return _bson_err(BsonError.LengthMismatch)
         val bin_subtype = _bson_read_u8(bytes, pos + 4)
-        if not _bson_need(bytes, pos + 5, bin_len):
+        if not _bson_need_within(pos + 5, bin_len, limit):
             return _bson_err(BsonError.UnexpectedEnd)
         var bin_data: [u8] = []
         var i: i64 = 0
@@ -521,7 +600,7 @@ fn _bson_decode_value(bytes: [u8], pos: i64, type_byte: i64) -> _BsonDecResult:
         _bson_ok(BsonValue.Undefined, 0)
     elif type_byte == 0x07:
         # ObjectId — 12 bytes
-        if not _bson_need(bytes, pos, 12):
+        if not _bson_need_within(pos, 12, limit):
             return _bson_err(BsonError.UnexpectedEnd)
         var oid: [u8] = []
         var i: i64 = 0
@@ -531,7 +610,7 @@ fn _bson_decode_value(bytes: [u8], pos: i64, type_byte: i64) -> _BsonDecResult:
         _bson_ok(BsonValue.ObjectId(oid), 12)
     elif type_byte == 0x08:
         # Boolean — 1 byte
-        if not _bson_need(bytes, pos, 1):
+        if not _bson_need_within(pos, 1, limit):
             return _bson_err(BsonError.UnexpectedEnd)
         val bv = _bson_read_u8(bytes, pos)
         if bv == 0x00:
@@ -542,41 +621,41 @@ fn _bson_decode_value(bytes: [u8], pos: i64, type_byte: i64) -> _BsonDecResult:
             _bson_err(BsonError.InvalidBool)
     elif type_byte == 0x09:
         # UTC Datetime — int64
-        if not _bson_need(bytes, pos, 8):
+        if not _bson_need_within(pos, 8, limit):
             return _bson_err(BsonError.UnexpectedEnd)
         _bson_ok(BsonValue.DateTime(_bson_decode_i64_le(bytes, pos)), 8)
     elif type_byte == 0x0A:
         # Null — no payload
         _bson_ok(BsonValue.Null, 0)
     elif type_byte == 0x0B:
-        # Regex — two cstrings: pattern + options
-        val pr = _bson_decode_cstring(bytes, pos)
+        # Regex — two cstrings: pattern + options strictly within limit
+        val pr = _bson_decode_cstring(bytes, pos, limit)
         if not pr.ok:
             return _bson_err(pr.error)
         val rx_pat = _bson_extract_str(pr.value)
-        val or2 = _bson_decode_cstring(bytes, pos + pr.consumed)
+        val or2 = _bson_decode_cstring(bytes, pos + pr.consumed, limit)
         if not or2.ok:
             return _bson_err(or2.error)
         val rx_opts = _bson_extract_str(or2.value)
         _bson_ok(BsonValue.Regex(rx_pat, rx_opts), pr.consumed + or2.consumed)
     elif type_byte == 0x10:
         # Int32 — 4 bytes LE
-        if not _bson_need(bytes, pos, 4):
+        if not _bson_need_within(pos, 4, limit):
             return _bson_err(BsonError.UnexpectedEnd)
         _bson_ok(BsonValue.Int32(_bson_decode_i32_le(bytes, pos)), 4)
     elif type_byte == 0x11:
         # Timestamp — 8 bytes LE (MongoDB internal)
-        if not _bson_need(bytes, pos, 8):
+        if not _bson_need_within(pos, 8, limit):
             return _bson_err(BsonError.UnexpectedEnd)
         _bson_ok(BsonValue.Timestamp(_bson_decode_i64_le(bytes, pos)), 8)
     elif type_byte == 0x12:
         # Int64 — 8 bytes LE
-        if not _bson_need(bytes, pos, 8):
+        if not _bson_need_within(pos, 8, limit):
             return _bson_err(BsonError.UnexpectedEnd)
         _bson_ok(BsonValue.Int64(_bson_decode_i64_le(bytes, pos)), 8)
     elif type_byte == 0x13:
         # Decimal128 — 16 bytes (deferred, stored opaque)
-        if not _bson_need(bytes, pos, 16):
+        if not _bson_need_within(pos, 16, limit):
             return _bson_err(BsonError.UnexpectedEnd)
         var d128: [u8] = []
         var i: i64 = 0
@@ -607,7 +686,7 @@ fn bson_decode(bytes: [u8]) -> Result<BsonValue, BsonError>:
     val declared = _bson_decode_i32_le(bytes, 0)
     if declared != bytes.len():
         return Err(BsonError.LengthMismatch)
-    val r = _bson_decode_doc_at(bytes, 0)
+    val r = _bson_decode_doc_at(bytes, 0, bytes.len(), _bson_max_depth())
     if r.ok:
         Ok(r.value)
     else:

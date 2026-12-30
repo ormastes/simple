@@ -1,0 +1,53 @@
+"""Prevention spec for module constants computed from named i64 constants.
+
+Covers the real runtime archive constant `CORE_FILE_VIEW_FD_REGISTRY_BYTES` in
+`src/runtime/simple_core/core_file_view_fd_registry.spl`, multi-hop and
+reverse-order chains, unary operations over named constants, and fail-closed
+cases (narrow, unsigned, float, comparison, logical, and mixed operands).
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirTypeKind}
+
+fn lower_const_type(source: text, filename: text, name: text) -> text:
+    val parsed = parse_and_build_module(source, filename)
+    var lowering = HirLowering.with_filename(filename)
+    for const_ in lowering.lower_module(parsed).constants.values():
+        if const_.name == name:
+            return match const_.type_.kind:
+                case HirTypeKind.Int(bits, signed): "int{bits}{signed}"
+                case HirTypeKind.Float(bits): "float{bits}"
+                case HirTypeKind.Bool: "bool"
+                case HirTypeKind.Infer(_, _): "infer"
+                case _: "other"
+    "missing"
+
+describe "module constant named product prevention":
+    it "settles CORE_FILE_VIEW_FD_REGISTRY_BYTES in core_file_view_fd_registry.spl to i64":
+        val src = file_read("src/runtime/simple_core/core_file_view_fd_registry.spl")
+        expect(src).to_contain("CORE_FILE_VIEW_FD_REGISTRY_BYTES")
+        expect(lower_const_type(src, "core_file_view_fd_registry.spl", "CORE_FILE_VIEW_FD_REGISTRY_BYTES")).to_equal("int64true")
+
+    it "settles multi-hop, reverse-order, and unary chains over named i64 constants":
+        val chain = "pub val D = (C >> 1) | 1\npub val C = B + A\npub val B = A * 2\nval A = 1024\n"
+        expect(lower_const_type(chain, "chain.spl", "B")).to_equal("int64true")
+        expect(lower_const_type(chain, "chain.spl", "C")).to_equal("int64true")
+        expect(lower_const_type(chain, "chain.spl", "D")).to_equal("int64true")
+        val unary = "val A = 1024\npub val NEG = -A\npub val INV = ~A\npub val SUM = NEG + INV\n"
+        expect(lower_const_type(unary, "unary.spl", "NEG")).to_equal("int64true")
+        expect(lower_const_type(unary, "unary.spl", "INV")).to_equal("int64true")
+        expect(lower_const_type(unary, "unary.spl", "SUM")).to_equal("int64true")
+
+    it "preserves same-width explicit integer types and keeps mixed, float, comparison, and logical ops inferred":
+        expect(lower_const_type("val A: i32 = 4\nval B: i32 = 8\npub val C = A * B\n", "narrow.spl", "C")).to_equal("int32true")
+        expect(lower_const_type("val A: u64 = 4\nval B: u64 = 8\npub val C = A + B\n", "unsigned.spl", "C")).to_equal("int64false")
+        expect(lower_const_type("val A: i32 = 4\nval B: i64 = 8\npub val C = A * B\n", "mixed_int.spl", "C")).to_equal("infer")
+        expect(lower_const_type("val A: u64 = 4\nval B = 8\npub val C = A + B\n", "mixed_sign.spl", "C")).to_equal("infer")
+        expect(lower_const_type("val A: f64 = 1.5\nval B: f64 = 2.0\npub val C = A * B\n", "float.spl", "C")).to_equal("infer")
+        expect(lower_const_type("val A = 4\nval B = 8\npub val C = A == B\n", "cmp.spl", "C")).to_equal("infer")
+        expect(lower_const_type("val A = true\nval B = false\npub val C = A and B\n", "logic.spl", "C")).to_equal("infer")

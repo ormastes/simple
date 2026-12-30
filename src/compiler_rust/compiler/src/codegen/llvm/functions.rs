@@ -35,6 +35,22 @@ type VRegTypes = std::collections::HashMap<crate::mir::VReg, crate::hir::TypeId>
 #[cfg(not(feature = "llvm"))]
 type VRegMap = std::collections::HashMap<crate::mir::VReg, ()>;
 
+/// The writers that lowering emits for the assignment `a[i] = v`.
+#[cfg(feature = "llvm")]
+fn is_index_store(name: &str, arg_count: usize) -> bool {
+    arg_count == 3
+        && matches!(
+            name,
+            "rt_index_set"
+                | "rt_array_set_text"
+                | "rt_typed_bytes_u8_set"
+                | "rt_typed_f64_set"
+                | "rt_typed_words_u32_set"
+                | "rt_typed_words_u64_set"
+                | "rt_typed_words_i64_set"
+        )
+}
+
 #[cfg(feature = "llvm")]
 fn unit_bits_to_type_id(bits: u8, signed: bool) -> Option<crate::hir::TypeId> {
     use crate::hir::TypeId;
@@ -96,6 +112,8 @@ fn binop_result_type(
         BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => Some(TypeId::BOOL),
         BinOp::Is | BinOp::In | BinOp::NotIn => Some(TypeId::BOOL),
         BinOp::And | BinOp::Or | BinOp::AndSuspend | BinOp::OrSuspend => Some(TypeId::BOOL),
+        // As HIR types it: `(b << 8) + 1` of a u8 is an i64.
+        BinOp::ShiftLeft if matches!(lhs_ty, Some(TypeId::U8 | TypeId::U16)) => Some(TypeId::I64),
         _ => lhs_ty,
     }
 }
@@ -404,10 +422,11 @@ pub(in crate::codegen::llvm) fn llvm_rt_arg_is_tagged_value(
     }
     match rt_name {
         "rt_contains" => true,
-        "rt_get" => matches!(
+        "rt_get" | "rt_dict_remove" | "rt_collection_remove" => matches!(
             arg_ty,
             Some(
-                TypeId::I8
+                TypeId::BOOL
+                    | TypeId::I8
                     | TypeId::I16
                     | TypeId::I32
                     | TypeId::I64
@@ -433,6 +452,63 @@ pub(in crate::codegen::llvm) fn llvm_get_owner_is_array(func_name: &str) -> bool
 }
 
 impl LlvmBackend {
+    /// Lower `needle in collection` / `needle not in collection` through
+    /// `rt_contains`, mirroring Cranelift (codegen/instr/core.rs BinOp::In).
+    /// The generic integer binop path used to return the needle itself for
+    /// `In`/`NotIn`, so `9 in {7: 1}` was truthy (9) and a present key's
+    /// result was its key value, not 1
+    /// (doc/08_tracking/bug/db/seed_llvm_in_operator_result_is_wrong_bool_2026-12-24.sdn).
+    /// The needle is boxed exactly like `.contains(x)`; the u8 result (i1 or
+    /// i8 depending on which declaration the module saw first; anything wider
+    /// is truncated to its low byte) is compared against zero, so stray upper
+    /// return-register bits cannot leak, and the MIR bool is a raw 0/1.
+    #[cfg(feature = "llvm")]
+    pub(in crate::codegen::llvm) fn build_membership_binop(
+        &self,
+        negate: bool,
+        needle_vreg: crate::mir::VReg,
+        needle: inkwell::values::BasicValueEnum<'static>,
+        collection: inkwell::values::BasicValueEnum<'static>,
+        vreg_types: &VRegTypes,
+        builder: &Builder<'static>,
+        module: &Module<'static>,
+    ) -> Result<inkwell::values::BasicValueEnum<'static>, CompileError> {
+        use inkwell::IntPredicate;
+        let i64_type = self.runtime_int_type();
+        let needle = self.build_wrap_membership_needle(needle_vreg, needle, vreg_types, builder, module)?;
+        let needle = self.coerce_value_to_type(needle, Some(i64_type.into()), builder)?;
+        let collection = self.coerce_value_to_type(collection, Some(i64_type.into()), builder)?;
+        let bool_type = self.context_ref().bool_type();
+        let func = module.get_function("rt_contains").unwrap_or_else(|| {
+            let fn_type = bool_type.fn_type(&[i64_type.into(), i64_type.into()], false);
+            module.add_function("rt_contains", fn_type, None)
+        });
+        let call = builder
+            .build_call(func, &[collection.into(), needle.into()], "in_contains")
+            .map_err(|e| crate::error::factory::llvm_build_failed("rt_contains", &e))?;
+        let raw = call
+            .try_as_basic_value()
+            .basic()
+            .map(|v| v.into_int_value())
+            .unwrap_or_else(|| bool_type.const_zero());
+        let i8_type = self.context_ref().i8_type();
+        let low = if raw.get_type().get_bit_width() > 8 {
+            builder
+                .build_int_truncate(raw, i8_type, "in_low_byte")
+                .map_err(|e| crate::error::factory::llvm_build_failed("trunc", &e))?
+        } else {
+            raw
+        };
+        let pred = if negate { IntPredicate::EQ } else { IntPredicate::NE };
+        let cond = builder
+            .build_int_compare(pred, low, low.get_type().const_zero(), "in_bool")
+            .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+        let result = builder
+            .build_int_z_extend(cond, i64_type, "in_result")
+            .map_err(|e| crate::error::factory::llvm_build_failed("bool zero extend", &e))?;
+        Ok(result.into())
+    }
+
     /// Box a membership-test needle (`.contains(x)` / `.has(k)` / `x in c`) so
     /// an int/bool/float key compares equal to what the tagged store path
     /// recorded (dict/array stores box keys/elements via `rt_value_*`, i.e.
@@ -627,6 +703,100 @@ impl LlvmBackend {
         Ok(unboxed)
     }
 
+    /// `a[i] = v` whose writer answered false: outside an array that is the
+    /// runtime error of the read `a[i]`; a receiver that is not an array keeps
+    /// the writer's own rule. Twin: Cranelift's `report_dropped_index_store`.
+    /// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+    #[cfg(feature = "llvm")]
+    fn report_dropped_index_store(
+        &self,
+        stored: inkwell::values::BasicValueEnum<'static>,
+        args: &[crate::mir::VReg],
+        index_is_tagged: bool,
+        vreg_map: &VRegMap,
+        builder: &Builder<'static>,
+        module: &Module<'static>,
+    ) -> Result<(), CompileError> {
+        let failed = |what: &str, e: &dyn std::fmt::Display| crate::error::factory::llvm_build_failed(what, e);
+        let word = self.runtime_int_type();
+        let byte = self.context_ref().i8_type();
+        let function = builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .ok_or_else(|| failed("index store", &"builder is not inside a function"))?;
+        let [dropped, heap, report, done] = ["store_dropped", "store_heap", "store_oob", "store_done"]
+            .map(|name| self.context_ref().append_basic_block(function, name));
+        let stored = stored.into_int_value();
+        let is_dropped = builder
+            .build_int_compare(inkwell::IntPredicate::EQ, stored, stored.get_type().const_zero(), "store_is_dropped")
+            .map_err(|e| failed("icmp", &e))?;
+        builder
+            .build_conditional_branch(is_dropped, dropped, done)
+            .map_err(|e| failed("br", &e))?;
+
+        builder.position_at_end(dropped);
+        let array = self
+            .coerce_value_to_type(self.get_vreg(&args[0], vreg_map)?, Some(word.into()), builder)?
+            .into_int_value();
+        let index = self
+            .coerce_value_to_type(self.get_vreg(&args[1], vreg_map)?, Some(word.into()), builder)?
+            .into_int_value();
+        let tag = builder
+            .build_and(array, word.const_int(7, false), "store_tag")
+            .map_err(|e| failed("and", &e))?;
+        let is_heap = builder
+            .build_int_compare(inkwell::IntPredicate::EQ, tag, word.const_int(1, false), "store_is_heap")
+            .map_err(|e| failed("icmp", &e))?;
+        builder
+            .build_conditional_branch(is_heap, heap, done)
+            .map_err(|e| failed("br", &e))?;
+
+        builder.position_at_end(heap);
+        let header = builder
+            .build_and(array, word.const_int(!7u64, false), "store_header")
+            .map_err(|e| failed("and", &e))?;
+        let header = builder
+            .build_int_to_ptr(header, self.context_ref().ptr_type(inkwell::AddressSpace::default()), "store_ptr")
+            .map_err(|e| failed("inttoptr", &e))?;
+        let object_type = builder
+            .build_load(byte, header, "store_object_type")
+            .map_err(|e| failed("load", &e))?
+            .into_int_value();
+        let is_array = builder
+            .build_int_compare(inkwell::IntPredicate::EQ, object_type, byte.const_int(2, false), "store_is_array")
+            .map_err(|e| failed("icmp", &e))?;
+        builder
+            .build_conditional_branch(is_array, report, done)
+            .map_err(|e| failed("br", &e))?;
+
+        builder.position_at_end(report);
+        let index: inkwell::values::BasicMetadataValueEnum = if index_is_tagged {
+            let untag = module.get_function("rt_value_unbox_int").unwrap_or_else(|| {
+                module.add_function("rt_value_unbox_int", word.fn_type(&[word.into()], false), None)
+            });
+            builder
+                .build_call(untag, &[index.into()], "store_index")
+                .map_err(|e| failed("rt_value_unbox_int", &e))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| failed("rt_value_unbox_int", &"returned no value"))?
+                .into()
+        } else {
+            index.into()
+        };
+        let trap = module.get_function("rt_trap_index_oob").unwrap_or_else(|| {
+            let fn_type = self.context_ref().void_type().fn_type(&[word.into(), word.into()], false);
+            module.add_function("rt_trap_index_oob", fn_type, None)
+        });
+        builder
+            .build_call(trap, &[array.into(), index], "")
+            .map_err(|e| failed("rt_trap_index_oob", &e))?;
+        builder.build_unreachable().map_err(|e| failed("unreachable", &e))?;
+
+        builder.position_at_end(done);
+        Ok(())
+    }
+
     /// Packed `[f64]` accessors (`rt_typed_f64_at/_set/_push`) pass and return
     /// a raw `double`. The generic runtime-call path declares every non-narrow
     /// parameter and result as a word, which would put the double in an
@@ -709,6 +879,22 @@ impl LlvmBackend {
     ) -> Result<inkwell::values::FloatValue<'static>, CompileError> {
         let rv_type = self.runtime_int_type();
         let f64_type = self.context_ref().f64_type();
+        let f32_type = self.context_ref().f32_type();
+
+        // Mirror Cranelift's `MirInst::UnboxFloat` (`codegen/instr/mod.rs`):
+        // preserve already-unboxed floats directly, and carry the tagged nil
+        // word (3) through as `f64::from_bits(3)` instead of letting
+        // `rt_value_as_float(NIL)` collapse it to `0.0` (which made empty
+        // `[f64].first() ?? 7.0` yield `0.0` and `if val x = [].last()` take
+        // the present branch; seed_llvm_empty_float_accessor_present_2026-12-24).
+        if let inkwell::values::BasicValueEnum::FloatValue(fv) = val {
+            if fv.get_type() == f32_type {
+                return builder
+                    .build_float_ext(fv, f64_type, "unbox_fext")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("unbox float ext", &e));
+            }
+            return Ok(fv);
+        }
 
         let int_val = self
             .coerce_value_to_type(val, Some(rv_type.into()), builder)?
@@ -723,10 +909,19 @@ impl LlvmBackend {
         let call = builder
             .build_call(func, &[int_val.into()], "rt_value_as_float")
             .map_err(|e| crate::error::factory::llvm_build_failed("call rt_value_as_float", &e))?;
-        Ok(call
+        let unboxed = call
             .try_as_basic_value()
             .basic()
             .ok_or_else(|| CompileError::semantic("rt_value_as_float returned no value".to_string()))?
+            .into_float_value();
+        let nil_i = rv_type.const_int(3, false);
+        let is_nil = builder
+            .build_int_compare(inkwell::IntPredicate::EQ, int_val, nil_i, "unbox_f_is_nil")
+            .map_err(|e| crate::error::factory::llvm_build_failed("icmp unbox float nil", &e))?;
+        let nil_f = f64_type.const_float(f64::from_bits(3));
+        Ok(builder
+            .build_select(is_nil, nil_f, unboxed, "unbox_f_nil_keep")
+            .map_err(|e| crate::error::factory::llvm_build_failed("select unbox float nil", &e))?
             .into_float_value())
     }
 
@@ -964,6 +1159,7 @@ impl LlvmBackend {
         let mut vreg_map: VRegMap = HashMap::new();
         let function_return_types = self.function_return_types.borrow();
         let vreg_types = build_vreg_types(func, &function_return_types);
+        *self.literal_vregs.borrow_mut() = crate::codegen::instr::core::literal_int_vregs(func);
 
         // ======================================================================
         // Pre-allocate allocas for ALL vregs at the entry block.
@@ -1343,9 +1539,9 @@ impl LlvmBackend {
                 dest,
                 src,
                 byte_size,
+                type_name,
                 owner_has_vtable,
                 deep_fields,
-                ..
             } => {
                 // FIXED (was sj-segv-2026-08-27 TODO): `owner_has_vtable` is
                 // now resolved by `qualify_native_struct_layouts` from
@@ -1357,17 +1553,42 @@ impl LlvmBackend {
                     *dest,
                     *src,
                     *byte_size,
+                    type_name.as_deref(),
                     *owner_has_vtable,
                     deep_fields,
                     vreg_map,
                     builder,
                 )?;
             }
+            MirInst::BinOp { dest, op, left, right }
+                if matches!(op, crate::hir::BinOp::In | crate::hir::BinOp::NotIn) =>
+            {
+                let left_val = self.get_vreg(left, vreg_map)?;
+                let right_val = self.get_vreg(right, vreg_map)?;
+                let result = self.build_membership_binop(
+                    matches!(op, crate::hir::BinOp::NotIn),
+                    *left,
+                    left_val,
+                    right_val,
+                    vreg_types,
+                    builder,
+                    module,
+                )?;
+                vreg_map.insert(*dest, result);
+            }
             MirInst::BinOp { dest, op, left, right } => {
                 let left_val = self.get_vreg(left, vreg_map)?;
                 let right_val = self.get_vreg(right, vreg_map)?;
-                let lhs_ty = vreg_types.get(left).copied();
-                let rhs_ty = vreg_types.get(right).copied();
+                let mut lhs_ty = vreg_types.get(left).copied();
+                let mut rhs_ty = vreg_types.get(right).copied();
+                // An integer literal is typed i64 but stands for a value of
+                // the unsigned type beside it (`x < 18446744073709551615`).
+                let is_literal = |v| self.literal_vregs.borrow().contains(v);
+                if vreg_is_signed(vreg_types, *left) == Some(false) && is_literal(right) {
+                    rhs_ty = lhs_ty;
+                } else if vreg_is_signed(vreg_types, *right) == Some(false) && is_literal(left) {
+                    lhs_ty = rhs_ty;
+                }
                 let result = self.compile_binop(
                     *op,
                     left_val,
@@ -1382,7 +1603,7 @@ impl LlvmBackend {
             }
             MirInst::UnaryOp { dest, op, operand } => {
                 let operand_val = self.get_vreg(operand, vreg_map)?;
-                let result = self.compile_unaryop(*op, operand_val, builder)?;
+                let result = self.compile_unaryop(*op, operand_val, vreg_types.get(operand).copied(), builder)?;
                 vreg_map.insert(*dest, result);
             }
             MirInst::Cast {
@@ -1455,8 +1676,16 @@ impl LlvmBackend {
 
             // Calls
             MirInst::Call { dest, target, args } => {
-                if !self.compile_typed_f64_array_call(*dest, target.name(), args, vreg_map, builder, module)? {
-                    self.compile_call(*dest, target, args, vreg_map, vreg_types, builder, module)?;
+                // `a[i] = v`: ask the writer for its answer.
+                let stored = (dest.is_none() && self.jit_runtime_errors && is_index_store(target.name(), args.len()))
+                    .then_some(crate::mir::VReg(u32::MAX));
+                let dest = dest.or(stored);
+                if !self.compile_typed_f64_array_call(dest, target.name(), args, vreg_map, builder, module)? {
+                    self.compile_call(dest, target, args, vreg_map, vreg_types, builder, module)?;
+                }
+                if let Some(stored) = stored.and_then(|reg| vreg_map.remove(&reg)) {
+                    let index_is_tagged = target.name() == "rt_index_set";
+                    self.report_dropped_index_store(stored, args, index_is_tagged, vreg_map, builder, module)?;
                 }
             }
             MirInst::InlineAsm {
@@ -2569,41 +2798,6 @@ impl LlvmBackend {
                                 .basic()
                                 .unwrap_or_else(|| i64_type.const_int(0, false).into())
                         }
-                        FStringPart::ExprWithFormat(vreg, format_spec) => {
-                            let value_format_fn = module.get_function("rt_value_format_string").unwrap_or_else(|| {
-                                let fn_type =
-                                    i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
-                                module.add_function("rt_value_format_string", fn_type, None)
-                            });
-                            let val = self.get_vreg(vreg, vreg_map)?;
-                            // Same float-tagging requirement as FStringPart::Expr above.
-                            let coerced = if val.is_float_value() {
-                                self.build_box_float_value(val, builder, module)?.into()
-                            } else {
-                                self.coerce_value_to_type(val, Some(i64_type.into()), builder)?
-                            };
-                            // Create format spec string constant
-                            let spec_val = self.context_ref().const_string(format_spec.as_bytes(), false);
-                            let spec_global = module.add_global(spec_val.get_type(), None, "fmtspec");
-                            spec_global.set_initializer(&spec_val);
-                            spec_global.set_constant(true);
-                            spec_global.set_linkage(inkwell::module::Linkage::Private);
-                            let spec_ptr = spec_global.as_pointer_value();
-                            let spec_ptr_int = builder
-                                .build_ptr_to_int(spec_ptr, i64_type, "fmtspec_ptr_int")
-                                .map_err(|e| crate::error::factory::llvm_build_failed("ptrtoint", &e))?;
-                            let spec_len = i64_type.const_int(format_spec.len() as u64, false);
-                            let call = builder
-                                .build_call(
-                                    value_format_fn,
-                                    &[coerced.into(), spec_ptr_int.into(), spec_len.into()],
-                                    "fmt_str",
-                                )
-                                .map_err(|e| crate::error::factory::llvm_build_failed("rt_value_format_string", &e))?;
-                            call.try_as_basic_value()
-                                .basic()
-                                .unwrap_or_else(|| i64_type.const_int(0, false).into())
-                        }
                     };
 
                     let concat_call = builder
@@ -2731,10 +2925,22 @@ impl LlvmBackend {
                 if direct_func.is_some()
                     && (func_name.contains('.') || func_name.contains("_dot_") || func_name == "set")
                 {
-                    let mut all_args = vec![*receiver];
-                    all_args.extend_from_slice(args);
                     let func = direct_func.unwrap();
                     let declared_param_types = func.get_type().get_param_types();
+                    // Mirror Cranelift (`closures_structs.rs`): omit `receiver`
+                    // when the lowered callee dropped its unused `self` param
+                    // (e.g. generic instance methods `S.pick<A>(x: A)` /
+                    // `S.same<A>(x: A)`); passing `self` shifted the struct
+                    // pointer into `x` and printed `<value:0x...>`
+                    // (seed_llvm_generic_instance_method_prints_address_2026-12-24).
+                    let mut all_args = if declared_param_types.len() == args.len() {
+                        Vec::with_capacity(args.len())
+                    } else {
+                        let mut v = Vec::with_capacity(args.len() + 1);
+                        v.push(*receiver);
+                        v
+                    };
+                    all_args.extend_from_slice(args);
                     let mut arg_vals: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
                     for (i, arg) in all_args.iter().enumerate() {
                         let val = self.get_vreg(arg, vreg_map)?;
@@ -3253,16 +3459,34 @@ impl LlvmBackend {
                 }
 
                 if matches!(method, "min" | "max") && args.len() == 1 {
+                    let is_unsigned = matches!(
+                        vreg_types.get(receiver).copied(),
+                        Some(
+                            crate::hir::TypeId::U8
+                                | crate::hir::TypeId::U16
+                                | crate::hir::TypeId::U32
+                                | crate::hir::TypeId::U64
+                        )
+                    ) || matches!(
+                        vreg_types.get(&args[0]).copied(),
+                        Some(
+                            crate::hir::TypeId::U8
+                                | crate::hir::TypeId::U16
+                                | crate::hir::TypeId::U32
+                                | crate::hir::TypeId::U64
+                        )
+                    );
                     let lhs = self.get_vreg(receiver, vreg_map)?;
                     let rhs = self.get_vreg(&args[0], vreg_map)?;
                     let lhs = self.coerce_value_to_type(lhs, Some(i64_type.into()), builder)?;
                     let rhs = self.coerce_value_to_type(rhs, Some(i64_type.into()), builder)?;
                     let lhs = lhs.into_int_value();
                     let rhs = rhs.into_int_value();
-                    let pred = if method == "min" {
-                        inkwell::IntPredicate::SLE
-                    } else {
-                        inkwell::IntPredicate::SGE
+                    let pred = match (method, is_unsigned) {
+                        ("min", true) => inkwell::IntPredicate::ULE,
+                        ("min", false) => inkwell::IntPredicate::SLE,
+                        (_, true) => inkwell::IntPredicate::UGE,
+                        (_, false) => inkwell::IntPredicate::SGE,
                     };
                     let cmp = builder
                         .build_int_compare(pred, lhs, rhs, "int_minmax_cmp")
@@ -3345,7 +3569,14 @@ impl LlvmBackend {
                     let owner = dotted.rsplit_once('.').map(|(o, _)| o).unwrap_or("");
                     matches!(
                         leaf,
-                        "unwrap" | "unwrap_or" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
+                        "unwrap"
+                            | "unwrap_or"
+                            | "unwrap_or_else"
+                            | "unwrap_err"
+                            | "is_some"
+                            | "is_none"
+                            | "is_ok"
+                            | "is_err"
                     ) && !owner.is_empty()
                         && !owner.contains("__")
                 };
@@ -3385,6 +3616,7 @@ impl LlvmBackend {
                     "write_span" => Some("rt_array_write_span"),
                     "fill_span" => Some("rt_array_fill_span"),
                     "pop" => Some("rt_array_pop"),
+                    "sum" => Some("rt_array_sum"),
                     // Keep the LLVM bootstrap table synchronized with the
                     // Cranelift and pure-Simple lowerers. `write_span` is an
                     // array-only mutator whose expression result is the count
@@ -3500,6 +3732,7 @@ impl LlvmBackend {
                     // would abort on the very receiver it exists to read.
                     "unwrap" => Some("rt_unwrap_or_trap"),
                     "unwrap_or" => Some("rt_unwrap_or_value"),
+                    "unwrap_or_else" => Some("rt_unwrap_or_else"),
                     "unwrap_err" => Some("rt_enum_payload"),
                     "is_none" => Some("rt_is_none"),
                     "is_some" => Some("rt_is_some"),
@@ -4095,7 +4328,7 @@ impl LlvmBackend {
                     ("Tuple" | "tuple", "len") => Some("rt_tuple_len"),
                     ("Tuple" | "tuple", "set") => Some("rt_tuple_set"),
                     ("Array" | "array", "slice") | ("String" | "string", "slice") => Some("rt_slice_text_bytes"),
-                    ("Array" | "array", "join") => Some("rt_array_join"),
+                    ("Array" | "array", "join") => Some("rt_string_join"),
                     ("Array" | "array", "sort") => Some("rt_array_sort"),
                     ("Array" | "array", "reverse") => Some("rt_array_reverse"),
                     ("Array" | "array", "filter") => Some("rt_array_filter"),
@@ -5017,6 +5250,231 @@ mod tests {
             "shared dispatch must not shift tagged bools or heap handles: {ir}"
         );
         backend.verify().unwrap();
+    }
+    #[test]
+    fn shared_emitter_box_int_uses_runtime_helper() {
+        let backend = LlvmBackend::new(Target::new(TargetArch::X86_64, TargetOS::Windows)).unwrap();
+        backend.create_module("box_int_rt").unwrap();
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let ty = backend.runtime_int_type();
+            let function = module.add_function("box_val", ty.fn_type(&[ty.into()], false), None);
+            builder.position_at_end(backend.context_ref().append_basic_block(function, "entry"));
+            let mut values = HashMap::new();
+            values.insert(VReg(0), function.get_first_param().unwrap());
+            backend
+                .compile_emitter_simd_instruction(
+                    &MirInst::BoxInt {
+                        dest: VReg(1),
+                        value: VReg(0),
+                    },
+                    &mut values,
+                    &HashMap::new(),
+                    builder,
+                    module,
+                )
+                .unwrap();
+            builder.build_return(Some(&values[&VReg(1)])).unwrap();
+        }
+        let ir = backend.get_ir().unwrap();
+        assert!(ir.contains("call i64 @rt_value_int(i64"), "{ir}");
+        assert!(
+            !ir.contains("shl"),
+            "shared emitter BoxInt must not open-code shift: {ir}"
+        );
+        backend.verify().unwrap();
+    }
+    #[test]
+    fn global_wide_int_array_init_uses_rt_value_int() {
+        let backend = LlvmBackend::new(Target::new(TargetArch::X86_64, TargetOS::Windows)).unwrap();
+        backend.create_module("global_wide_int_arr").unwrap();
+        let mut mir_module = crate::mir::MirModule::new();
+        mir_module
+            .globals
+            .push(("WIDE_ARR".to_string(), crate::hir::TypeId::I64, false));
+        mir_module.local_globals.insert("WIDE_ARR".to_string());
+        mir_module.global_init_arrays.insert(
+            "WIDE_ARR".to_string(),
+            crate::hir::HirGlobalArrayInit {
+                element_type: crate::hir::TypeId::I64,
+                values: vec![1i64 << 61],
+                string_values: None,
+            },
+        );
+        backend.declare_globals(&mir_module);
+        backend.generate_module_init(&mir_module).unwrap();
+        let ir = backend.get_ir().unwrap();
+        assert!(
+            ir.contains("@rt_value_int(i64 2305843009213693952)"),
+            "global int array init must call rt_value_int with wide value: {ir}"
+        );
+        assert!(
+            !ir.contains("shl i64"),
+            "global int array init must not open-code shl: {ir}"
+        );
+        backend.verify().unwrap();
+    }
+    #[cfg(all(unix, feature = "llvm"))]
+    #[test]
+    fn llvm_aot_wide_int_object_executes_against_rust_runtime() {
+        use crate::hir::TypeId;
+        use simple_parser::ast::Visibility;
+        let Ok(runtime_lib) = std::env::var("SIMPLE_RUNTIME_STATICLIB") else {
+            return;
+        };
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("wide_int_aot_exec").unwrap();
+        let mut mir_module = crate::mir::MirModule::new();
+        mir_module
+            .globals
+            .push(("WIDE_ARR".to_string(), crate::hir::TypeId::I64, false));
+        mir_module.local_globals.insert("WIDE_ARR".to_string());
+        let global_values: Vec<i64> = vec![
+            1i64 << 60,
+            -(1i64 << 60) - 1,
+            1i64 << 61,
+            1i64 << 62,
+            i64::MAX,
+            i64::MIN,
+        ];
+        mir_module.global_init_arrays.insert(
+            "WIDE_ARR".to_string(),
+            crate::hir::HirGlobalArrayInit {
+                element_type: crate::hir::TypeId::I64,
+                values: global_values.clone(),
+                string_values: None,
+            },
+        );
+        backend.declare_globals(&mir_module);
+
+        let mut f_round = MirFunction::new("wide_box_unbox".to_string(), TypeId::I64, Visibility::Public);
+        f_round.params.push(MirLocal {
+            name: "x".to_string(),
+            ty: TypeId::I64,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        f_round.blocks[0].instructions.push(MirInst::BoxInt {
+            dest: VReg(1),
+            value: VReg(0),
+        });
+        f_round.blocks[0].instructions.push(MirInst::UnboxInt {
+            dest: VReg(2),
+            value: VReg(1),
+        });
+        f_round.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+        backend.compile_function(&f_round).unwrap();
+
+        let mut f_box = MirFunction::new("wide_box_only".to_string(), TypeId::ANY, Visibility::Public);
+        f_box.params.push(MirLocal {
+            name: "x".to_string(),
+            ty: TypeId::I64,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        f_box.blocks[0].instructions.push(MirInst::BoxInt {
+            dest: VReg(1),
+            value: VReg(0),
+        });
+        f_box.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+        backend.compile_function(&f_box).unwrap();
+
+        let mut f_g = MirFunction::new("wide_global_handle".to_string(), TypeId::ANY, Visibility::Public);
+        f_g.blocks[0].instructions.push(MirInst::GlobalLoad {
+            dest: VReg(0),
+            global_name: "WIDE_ARR".to_string(),
+            ty: TypeId::ANY,
+        });
+        f_g.blocks[0].terminator = Terminator::Return(Some(VReg(0)));
+        backend.compile_function(&f_g).unwrap();
+
+        backend.generate_module_init(&mir_module).unwrap();
+        backend.verify().unwrap();
+        let object = backend.emit_object(&mir_module).unwrap();
+        assert!(!object.is_empty(), "LLVM AOT object must be non-empty");
+
+        let init_sym = crate::codegen::common_backend::module_init_symbol(None);
+        let dir = tempfile::tempdir().unwrap();
+        let obj_path = dir.path().join("wide_int.o");
+        let c_path = dir.path().join("main.c");
+        let exe_path = dir.path().join("wide_int_aot");
+        std::fs::write(&obj_path, &object).unwrap();
+        let c_src = format!(
+            r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <limits.h>
+extern int64_t wide_box_unbox(int64_t x);
+extern int64_t wide_box_only(int64_t x);
+extern int64_t wide_global_handle(void);
+extern int64_t rt_value_as_int(int64_t v);
+extern int64_t rt_array_get(int64_t arr, int64_t idx);
+extern void {init_sym}(void);
+int main(void) {{
+    int64_t vals[] = {{
+        (int64_t)1152921504606846976LL,
+        (int64_t)-1152921504606846977LL,
+        (int64_t)2305843009213693952LL,
+        (int64_t)4611686018427387904LL,
+        INT64_MAX,
+        INT64_MIN,
+        0LL,
+        -1LL,
+        42LL
+    }};
+    int n = (int)(sizeof(vals) / sizeof(vals[0]));
+    for (int i = 0; i < n; i++) {{
+        int64_t r = wide_box_unbox(vals[i]);
+        int64_t b = rt_value_as_int(wide_box_only(vals[i]));
+        if (r != vals[i] || b != vals[i]) {{
+            fprintf(stderr, "FAIL idx=%d want=%lld round=%lld box=%lld\n", i, (long long)vals[i], (long long)r, (long long)b);
+            return 1;
+        }}
+        printf("BOX_OK %d %lld\n", i, (long long)r);
+    }}
+    {init_sym}();
+    int64_t arr = wide_global_handle();
+    for (int i = 0; i < 6; i++) {{
+        int64_t g = rt_value_as_int(rt_array_get(arr, i));
+        if (g != vals[i]) {{
+            fprintf(stderr, "FAIL global idx=%d want=%lld got=%lld\n", i, (long long)vals[i], (long long)g);
+            return 2;
+        }}
+        printf("GLOBAL_OK %d %lld\n", i, (long long)g);
+    }}
+    printf("RUST_LLVM_AOT_WIDE_INT: ALL PASS\n");
+    return 0;
+}}
+"#
+        );
+        std::fs::write(&c_path, c_src).unwrap();
+        let cc = std::env::var("CC").unwrap_or_else(|_| "clang-23".to_string());
+        let link = std::process::Command::new(&cc)
+            .arg(&c_path)
+            .arg(&obj_path)
+            .arg(&runtime_lib)
+            .args(["-lpthread", "-ldl", "-lm", "-lrt", "-o"])
+            .arg(&exe_path)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "link failed: {}\n{}",
+            String::from_utf8_lossy(&link.stdout),
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = std::process::Command::new(&exe_path).output().unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.success() && stdout.contains("RUST_LLVM_AOT_WIDE_INT: ALL PASS"),
+            "exe failed rc={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            run.status.code()
+        );
+        println!("{stdout}");
     }
     #[test]
     fn text_float_cast_parses_and_unboxes_instead_of_converting_handle() {
@@ -5986,6 +6444,57 @@ mod tests {
         backend.verify().unwrap();
     }
 
+    /// `x in c` / `x not in c` must call `rt_contains` with a boxed needle and
+    /// produce a 0/1 bool, not pass the needle through as the result
+    /// (seed_llvm_in_operator_result_is_wrong_bool_2026-12-24).
+    #[test]
+    fn membership_binop_calls_rt_contains_with_boxed_needle() {
+        for (op, pred) in [(crate::hir::BinOp::In, "icmp ne i1"), (crate::hir::BinOp::NotIn, "icmp eq i1")] {
+            let backend = LlvmBackend::new(Target::host()).unwrap();
+            backend.create_module("membership_binop").unwrap();
+            let mut func = MirFunction::new(
+                "member".to_string(),
+                crate::hir::TypeId::BOOL,
+                simple_parser::ast::Visibility::Private,
+            );
+            func.params.push(MirLocal {
+                name: "d".to_string(),
+                ty: crate::hir::TypeId::ANY,
+                kind: LocalKind::Parameter,
+                is_ghost: false,
+            });
+            func.blocks[0].instructions.push(MirInst::LocalAddr {
+                dest: VReg(0),
+                local_index: 0,
+            });
+            func.blocks[0].instructions.push(MirInst::Load {
+                dest: VReg(1),
+                addr: VReg(0),
+                ty: crate::hir::TypeId::ANY,
+            });
+            func.blocks[0].instructions.push(MirInst::ConstInt {
+                dest: VReg(2),
+                value: 9,
+            });
+            func.blocks[0].instructions.push(MirInst::BinOp {
+                dest: VReg(3),
+                op,
+                left: VReg(2),
+                right: VReg(1),
+            });
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(3)));
+
+            backend.compile_function(&func).unwrap();
+            backend.verify().unwrap();
+            let ir = backend.get_ir().unwrap();
+            assert!(ir.contains("%wrap_needle = call i64 @rt_value_int("), "needle must be boxed: {ir}");
+            assert!(ir.contains("call i1 @rt_contains(i64 %v14, i64 %wrap_needle)"), "{ir}");
+            assert!(ir.contains(pred), "{op:?} must compare the rt_contains result: {ir}");
+            assert!(ir.contains("zext i1 %in_bool"), "{ir}");
+            assert!(ir.contains("store i64 %in_result, ptr %v3"), "{op:?} must store the bool, not the needle: {ir}");
+        }
+    }
+
     #[test]
     fn rv32_param_guard_branch_uses_runtime_parameter() {
         let target = Target::new(TargetArch::Riscv32, TargetOS::SimpleOS);
@@ -6697,6 +7206,30 @@ mod tests {
             assert!(ir.contains("declare i64 @rt_cranelift_fconst(i64, i64, double)"), "{ir}");
             assert!(ir.contains("bitcast i64 %") && ir.contains(" to double"), "{ir}");
             assert!(ir.contains("@rt_cranelift_fconst(i64 %") && ir.contains(", double %"), "{ir}");
+        }
+    }
+
+    /// A runtime callee that returns a C `double` answers in a float register.
+    /// Declared as a word, `sqrt(1.25)` printed 1.25 on LLVM native.
+    /// doc/08_tracking/bug/seed_llvm_extern_f64_return_read_as_word_2026-12-22.md
+    #[test]
+    fn extern_runtime_f64_return_is_declared_as_double() {
+        use crate::hir::TypeId;
+        for arch in [TargetArch::Aarch64, TargetArch::X86_64] {
+            let backend = LlvmBackend::new(Target::new(arch, TargetOS::Linux)).unwrap();
+            backend.create_module("f64_return").unwrap();
+            let mut func = MirFunction::new("root".to_string(), TypeId::F64, simple_parser::ast::Visibility::Public);
+            func.params.push(mir_param("x", TypeId::F64));
+            func.blocks[0].instructions.push(MirInst::Call {
+                dest: Some(VReg(1)),
+                target: CallTarget::from_name("rt_math_sqrt"),
+                args: vec![VReg(0)],
+            });
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+            backend.compile_function(&func).unwrap();
+            backend.verify().unwrap();
+            let ir = backend.get_ir().unwrap();
+            assert!(ir.contains("declare double @rt_math_sqrt(double)"), "{ir}");
         }
     }
 

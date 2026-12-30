@@ -1,0 +1,64 @@
+"""The synchronous server answers ambiguous framing once and closes: a request
+behind it is never answered, or a proxy would hand it to another client."""
+
+use std.spec
+use std.common.string_core.{bytes_to_text}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val READ_TIMEOUT_MS: i64 = 2000
+val NEXT = "GET /next HTTP/1.1\r\nHost: a\r\n\r\n"
+
+fn received_until_end(client: TcpStream) -> text:
+    """Everything the server sent, then "<end>", or "<open>" if it did not close."""
+    var received = ""
+    var turns = 0
+    while turns < 100:
+        turns = turns + 1
+        val started = current_time_ms()
+        match client.read(65536):
+            Ok(data):
+                if data.len() == 0:
+                    return received + "<end>"
+                received = received + bytes_to_text(data)
+            Err(_):
+                # `read` reports a reset (closed with unread bytes) and its own
+                # timeout alike; only the timeout takes long.
+                val reset = current_time_ms() - started < READ_TIMEOUT_MS / 2
+                return received + (if reset: "<end>" else: "<open>")
+    received + "<open>"
+
+fn exchange(address: text, wire: text, served: bool) -> text:
+    match TcpListener.bind(address):
+        Err(_): "not bound"
+        Ok(bound):
+            var listener = bound
+            var seen = "not connected"
+            if val client = TcpStream.connect(address).ok():
+                val limited = client.set_read_timeout_status(READ_TIMEOUT_MS)
+                val sent = client.write_text(wire)
+                if val connection = listener.accept().ok():
+                    var accepted = connection
+                    var server = SimpleHttpServer.new("127.0.0.1", 0, Router.new())
+                    if served:
+                        server.handle_connection(accepted)
+                    seen = received_until_end(client)
+                    # Held until here, so only the server can have closed it.
+                    val released = accepted.close()
+                val closed = client.close()
+            val stopped = listener.close()
+            seen
+
+describe "ambiguous framing on the synchronous server":
+    it "is answered once, then the connection is closed":
+        for entry in [("Content-Length: 5\r\nTransfer-Encoding: chunked", "501"),
+            ("Content-Length: 5\r\nContent-Length: 6", "400"), ("Content-Length: +5", "400")]:
+            val seen = exchange("127.0.0.1:18972", "POST / HTTP/1.1\r\nHost: a\r\n{entry.0}\r\n\r\nhello{NEXT}", true)
+            expect("{entry.0}: {seen}").to_start_with("{entry.0}: HTTP/1.1 {entry.1}")
+            expect(seen.split("HTTP/1.1 ").len()).to_equal(2)
+            expect(seen.ends_with("<end>")).to_equal(true)
+
+    it "would be noticed if the connection stayed open":
+        expect(exchange("127.0.0.1:18973", NEXT, false)).to_equal("<open>")

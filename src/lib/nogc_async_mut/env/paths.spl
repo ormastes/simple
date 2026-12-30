@@ -1,20 +1,15 @@
+#![allow(primitive_api)] # pre-existing std.env PATH surface consolidated into single async owner (ADR-007)
 # PATH Environment Variable Operations
 #
 # Functions for working with the PATH environment variable and searching for executables.
 
 use std.path.{join2}
-use std.env.variables.{env_get}
-use std.env.platform.{detect_os}
-use std.nogc_async_mut.env.types.{rt_process_run}
+use std.nogc_async_mut.env.variables.{env_get}
+use std.nogc_async_mut.env.platform.{detect_os}
+use std.nogc_async_mut.io.file_meta.{file_exists}
 
-extern fn rt_file_exists(path: text) -> bool
+@unsafe(reason: "raw directory-existence ABI", capabilities: [ffi])
 extern fn rt_dir_exists(path: text) -> bool
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _async_path_process_run_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-@always_inline
-fn _async_path_process_run_raw(cmd: text, args: [text]) -> (text, text, i64):
-    unsafe(capabilities: [ffi]):
-        rt_process_run(cmd, args)
 
 # ============================================================================
 # PATH Operations
@@ -32,7 +27,7 @@ pub fn path_separator() -> text:
     else:
         ":"
 
-fn split_path(path: text) -> [text]:
+pub fn split_path(path: text) -> [text]:
     """Split PATH environment variable into list of directories.
 
     Example:
@@ -50,7 +45,7 @@ pub fn join_env_paths(paths: [text]) -> text:
     val sep = path_separator()
     paths.join(sep)
 
-fn path_add(path: text, dir: text) -> text:
+pub fn path_add(path: text, dir: text) -> text:
     """Add directory to end of PATH.
 
     Example:
@@ -62,7 +57,7 @@ fn path_add(path: text, dir: text) -> text:
     val sep = path_separator()
     path + sep + dir
 
-fn path_prepend(path: text, dir: text) -> text:
+pub fn path_prepend(path: text, dir: text) -> text:
     """Add directory to beginning of PATH.
 
     Example:
@@ -74,7 +69,7 @@ fn path_prepend(path: text, dir: text) -> text:
     val sep = path_separator()
     dir + sep + path
 
-fn path_remove(path: text, dir: text) -> text:
+pub fn path_remove(path: text, dir: text) -> text:
     """Remove directory from PATH.
 
     Example:
@@ -89,7 +84,7 @@ fn path_remove(path: text, dir: text) -> text:
 
     join_env_paths(result)
 
-fn path_contains(path: text, dir: text) -> bool:
+pub fn path_contains(path: text, dir: text) -> bool:
     """Check if PATH contains directory.
 
     Example:
@@ -103,24 +98,28 @@ fn path_contains(path: text, dir: text) -> bool:
 
     false
 
-fn search_path(executable: text) -> text:
+pub fn search_path(executable: text) -> text:
     """Search for executable in PATH. Returns full path or empty string.
 
     Example:
         search_path("ls")  # "/usr/bin/ls"
         search_path("nonexistent")  # ""
     """
+    if executable == "":
+        return ""
     val path_env = env_get("PATH")
     val dirs = split_path(path_env)
 
     for dir in dirs:
+        if dir == "":
+            continue
         val full_path = join2(dir, executable)
         if file_exists(full_path):
             return full_path
 
     ""
 
-fn which(executable: text) -> text:
+pub fn which(executable: text) -> text:
     """Alias for search_path. Find executable in PATH.
 
     Example:
@@ -128,7 +127,7 @@ fn which(executable: text) -> text:
     """
     search_path(executable)
 
-fn path_deduplicate(path: text) -> text:
+pub fn path_deduplicate(path: text) -> text:
     """Remove duplicate directories from PATH.
 
     Example:
@@ -151,7 +150,7 @@ fn path_deduplicate(path: text) -> text:
 
     join_env_paths(result)
 
-fn path_normalize(path: text) -> text:
+pub fn path_normalize(path: text) -> text:
     """Normalize PATH by removing duplicates and non-existent dirs.
 
     Example:
@@ -161,7 +160,7 @@ fn path_normalize(path: text) -> text:
     var result = []
 
     for part in parts:
-        if part != "" and dir_exists(part):
+        if part != "" and _env_path_dir_exists(part):
             var is_duplicate = false
             for seen in result:
                 if seen == part:
@@ -173,24 +172,28 @@ fn path_normalize(path: text) -> text:
 
     join_env_paths(result)
 
-fn path_find_all(executable: text) -> [text]:
+pub fn path_find_all(executable: text) -> [text]:
     """Find all occurrences of executable in PATH.
 
     Example:
         path_find_all("python")  # ["/usr/bin/python", "/usr/local/bin/python"]
     """
+    if executable == "":
+        return []
     val path_env = env_get("PATH")
     val dirs = split_path(path_env)
     var results = []
 
     for dir in dirs:
+        if dir == "":
+            continue
         val full_path = join2(dir, executable)
         if file_exists(full_path):
             results.push(full_path)
 
     results
 
-fn path_get_index(path: text, dir: text) -> i64:
+pub fn path_get_index(path: text, dir: text) -> i64:
     """Get index of directory in PATH, or -1 if not found.
 
     Example:
@@ -206,23 +209,24 @@ fn path_get_index(path: text, dir: text) -> i64:
 
     -1
 
-fn path_insert(path: text, dir: text, index: i64) -> text:
+pub fn path_insert(path: text, dir: text, index: i64) -> text:
     """Insert directory at specific position in PATH.
 
     Example:
         path_insert("/usr/bin:/usr/local/bin", "/opt/bin", 1)  # "/usr/bin:/opt/bin:/usr/local/bin"
     """
     val parts = split_path(path)
+    val insert_at = if index < 0: 0 else: index
     var result: [text] = []
     var i = 0
 
     for part in parts:
-        if i == index:
+        if i == insert_at:
             result.push(dir)
         result.push(part)
         i = i + 1
 
-    if index >= parts.len():
+    if insert_at >= parts.len():
         result.push(dir)
 
     join_env_paths(result)
@@ -231,26 +235,11 @@ fn path_insert(path: text, dir: text, index: i64) -> text:
 # Helper Functions
 # ============================================================================
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_exists", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn file_exists(path: text) -> bool:
-    """Check if file exists (simple implementation).
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _env_path_dir_exists", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _env_path_dir_exists(path: text) -> bool:
+    """Check if directory exists (no-shell native primitive).
 
     Internal helper.
     """
-    # NO-SHELL (2026-09-02): was `process_run("/bin/sh", ["-c", "test -f ..."])`,
-    # which cannot work on a bare Windows host (no /bin/sh) and returns the -1
-    # process_run sentinel under the interpreter, making this ALWAYS false.
-    # `rt_file_exists` is the cross-platform native primitive (std::path on
-    # hosted targets, VFS-backed on baremetal) and needs no shell anywhere.
-    unsafe(capabilities: [ffi]):
-        rt_file_exists(path)
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in dir_exists", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn dir_exists(path: text) -> bool:
-    """Check if directory exists (simple implementation).
-
-    Internal helper.
-    """
-    # NO-SHELL (2026-09-02): see file_exists above; same defect, same fix.
     unsafe(capabilities: [ffi]):
         rt_dir_exists(path)

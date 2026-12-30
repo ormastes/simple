@@ -22,10 +22,25 @@ fn _indent_of(line: text) -> i64:
     n
 
 fn _strip_comment(line: text) -> text:
-    val hash = line.index_of("#")
-    if hash < 0:
-        return line
-    line.slice(0, hash)
+    var in_quote = false
+    var escaped = false
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        val ch = line.slice(i, i + 1)
+        if escaped:
+            escaped = false
+        elif in_quote:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_quote = false
+        elif ch == "\"":
+            in_quote = true
+        elif ch == "#":
+            return line.slice(0, i)
+        i = i + 1
+    line
 
 # Pull the text between the first pair of double quotes, e.g. from
 # `@alias("candidate_name")` return `candidate_name`.
@@ -53,7 +68,24 @@ fn split_attributes(source: text) -> [text]:
     var current: [text] = []
     var depth = 0
     var started = false
+    var in_quote = false
+    var escaped = false
     for ch in source.slice(at, source.byte_len()).chars():
+        if escaped:
+            current.push(ch)
+            escaped = false
+            continue
+        if in_quote:
+            current.push(ch)
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_quote = false
+            continue
+        if ch == "\"":
+            in_quote = true
+            current.push(ch)
+            continue
         if ch == "@":
             if depth == 0:
                 if started:
@@ -63,7 +95,7 @@ fn split_attributes(source: text) -> [text]:
                 continue
         if ch == "(":
             depth = depth + 1
-        if ch == ")":
+        if ch == ")" and depth > 0:
             depth = depth - 1
         current.push(ch)
     if started:
@@ -107,7 +139,7 @@ fn _field_from(source: text, line_no: i64) -> SamlField?:
             alias = _quoted_arg(attr)
         if attr.starts_with("description("):
             description = _quoted_arg(attr)
-        if attr.starts_with("sensitive("):
+        if attr.starts_with("sensitive(") and attr.ends_with(")"):
             sensitive = attr.slice(10, attr.byte_len() - 1).trim()
         i = i + 1
     SamlField(
@@ -221,8 +253,7 @@ fn parse_saml(source: text, source_path: text) -> SamlModule:
 
         if trimmed.starts_with("#"):
             val comment = trimmed.slice(1, trimmed.byte_len())
-            val example = parse_example_comment(comment, line_no)
-            if example != nil:
+            if val example = parse_example_comment(comment, line_no):
                 pending_examples.push(example)
             else:
                 if pending_doc == "":
@@ -296,7 +327,7 @@ fn parse_saml(source: text, source_path: text) -> SamlModule:
             if code.starts_with("llm fn "):
                 val open = code.index_of("(")
                 val close = code.index_of(")")
-                if open < 0 or close < 0:
+                if open < 0 or close < 0 or close < open:
                     diagnostics.push(SamlDiagnostic(
                         code: "E-SAML-1000", severity: "error",
                         message: "llm fn declaration is missing its parameter list",
@@ -352,15 +383,14 @@ fn parse_saml(source: text, source_path: text) -> SamlModule:
 
         # Indented lines belong to the open block.
         if block == "class" or block == "struct":
-            val field = _field_from(code, line_no)
-            if field == nil:
+            if val field = _field_from(code, line_no):
+                cur_fields.push(field)
+            else:
                 diagnostics.push(SamlDiagnostic(
                     code: "E-SAML-1000", severity: "warning",
                     message: "unrecognised field in " + cur_name + ": " + code,
                     line: line_no
                 ))
-            else:
-                cur_fields.push(field)
             continue
 
         if block == "enum":

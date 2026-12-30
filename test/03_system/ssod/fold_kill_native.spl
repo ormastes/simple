@@ -1,0 +1,90 @@
+# A server that folds its log once, to be killed on the way (native)
+#
+#   fold_kill_native fold <new directory> held|files    folds between two printed lines
+#   fold_kill_native check <directory>                  starts again after the kill
+#
+# Run by fold_kill.shs. Before the fold every row that a save has confirmed is
+# written to <directory>/expected; `check` compares the store with it, before the
+# start, after the start, and after one more save and start.
+use std.io_runtime.{exit, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1, ssod_pack_fields_v1, ssod_unpack_fields_v1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1}
+use std.sffi.cli_args.{cli_get_args}
+
+val _T: i64 = 1800000000
+
+fn _server(path: text) -> SsodServerV1:
+    var server = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    val db = if file_exists(path): SsodAuthorityDbV1.open(path) else: SsodAuthorityDbV1.create(path)
+    match server.attach_db_v1(db.unwrap()):
+        case Ok(_): server
+        case Err(why):
+            # unwrap would hide the reason, and fold_kill.shs looks for it.
+            print "refused: {why}"
+            exit(1)
+            server
+
+# Every row but the number of saves, in the order of their keys.
+fn _rows(path: text) -> Dict<text, text>:
+    var rows = SsodAuthorityDbV1.open(path).unwrap().saved
+    rows.remove("x-save")
+    rows
+
+fn _same(name: text, found: Dict<text, text>, expected: Dict<text, text>) -> bool:
+    var differ = 0
+    for key in expected.keys():
+        if not found.contains_key(key) or found[key] != expected[key]: differ = differ + 1
+    for key in found.keys():
+        if not expected.contains_key(key): differ = differ + 1
+    print "{name}: {expected.keys().len()} rows expected, {differ} differ"
+    differ == 0 and expected.keys().len() > 40
+
+fn _fold(dir: text, held: bool) -> i64:
+    if not dir_create_all(dir): return 2
+    val path = dir + "/authority.db"
+    var server = _server(path)
+    server.store.register_principal("alice")
+    for n in 0..30:
+        val made = server.store.create_session("alice", "device {n}", "test", _T * 1000 + n, 28800000).unwrap()
+        server.store.issue_refresh_family("cli", "alice", made.session_id.value, "token {n}")
+        if n % 3 == 0: server.store.revoke_session(made.session_id.value)
+        server.keep_extra_v1("x-device/user{n % 7}", if n % 5 == 0: "" else: "digest {n}")
+        server.save_v1().unwrap()
+    var fields: [text] = []
+    val rows = _rows(path)
+    for key in rows.keys():
+        fields.push(key)
+        fields.push(rows[key])
+    if not file_atomic_write(dir + "/expected", ssod_pack_fields_v1(fields)): return 2
+    # On stderr, which is written at once.
+    eprint("fold begins")
+    server.db.unwrap()._fold(server.store, held).unwrap()
+    eprint("fold ended")
+    0
+
+fn _check(dir: text) -> i64:
+    val path = dir + "/authority.db"
+    val fields = ssod_unpack_fields_v1(file_read(dir + "/expected"), -1).unwrap()
+    var expected: Dict<text, text> = {}
+    var at = 0
+    while at + 1 < fields.len():
+        expected[fields[at]] = fields[at + 1]
+        at = at + 2
+    var good = _same("before the start", _rows(path), expected)
+    var server = _server(path)
+    if not _same("after the start", _rows(path), expected) or file_exists(path + ".fold"): good = false
+    server.keep_extra_v1("x-device/new", "digest")
+    server.save_v1().unwrap()
+    expected["x-device/new"] = "digest"
+    if not _same("after one more save", _rows(path), expected): good = false
+    if good: 0 else: 1
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() == 4 and args[1] == "fold": return _fold(args[2], args[3] == "held")
+    if args.len() == 3 and args[1] == "check": return _check(args[2])
+    print "usage: fold_kill_native fold <new directory> held|files | check <directory>"
+    2

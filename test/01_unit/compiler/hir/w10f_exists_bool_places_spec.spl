@@ -1,0 +1,122 @@
+# @cover src/compiler/20.hir/hir_exists_places_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/types.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `x.?` is marked as bool presence in `[bool]`, typed lambdas, and bool equality
+
+Regression spec for `native_exists_in_list_element_typed_lambda_and_equality_is_no_presence_2026-12-25`:
+Decision 40 requires `x.?` to mean presence (typed `bool`, `implicit_option_binding == false`)
+in every bool-typed place, including:
+- `[bool]` list literal elements and repeat initializers
+- `fn(T?) -> bool` lambda return bodies
+- `x.? == true`, `x.? == false`, `true == x.?`, and `x.? != false`
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.hir.hir_definitions.*
+
+fn collect_exists_marks(expr: HirExpr, out: [text]) -> [text]:
+    var acc = out
+    match expr.kind:
+        case HirExprKind.ExistsCheck(_):
+            val is_bool = expr.has_type_ and expr.type_.kind == HirTypeKind.Bool
+            acc.push("bool={is_bool}:opt={expr.implicit_option_binding}")
+        case HirExprKind.ArrayLit(elems, _):
+            for el in elems:
+                acc = collect_exists_marks(el, acc)
+        case HirExprKind.ArrayRepeat(val_expr, _, _):
+            acc = collect_exists_marks(val_expr, acc)
+        case HirExprKind.Lambda(_, body, _):
+            acc = collect_exists_marks(body, acc)
+        case HirExprKind.Binary(_, left, right):
+            acc = collect_exists_marks(left, acc)
+            acc = collect_exists_marks(right, acc)
+        case HirExprKind.Block(block):
+            for stmt in block.stmts:
+                match stmt.kind:
+                    case HirStmtKind.Let(_, _, init): acc = collect_exists_marks(init, acc)
+                    case HirStmtKind.Expr(inner): acc = collect_exists_marks(inner, acc)
+                    case _: ()
+            if block.has:
+                acc = collect_exists_marks(block.value, acc)
+        case HirExprKind.If(_, then_b, else_b):
+            acc = collect_exists_marks(HirExpr(kind: HirExprKind.Block(then_b), has_type_: false, type_: expr.type_, span: expr.span), acc)
+            if val eb = else_b:
+                acc = collect_exists_marks(HirExpr(kind: HirExprKind.Block(eb), has_type_: false, type_: expr.type_, span: expr.span), acc)
+        case _: ()
+    acc
+
+fn exists_marks_in_fn(source: text, fn_name: text) -> [text]:
+    val ast = parse_full_frontend(source, "exists_places.spl", "exists_places", Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var hl = HirLowering.with_filename("exists_places.spl")
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var marks: [text] = []
+    for fid in hir.functions.keys():
+        val f = hir.functions[fid]
+        if f.name == fn_name:
+            marks = collect_exists_marks(HirExpr(kind: HirExprKind.Block(f.body), has_type_: false, type_: f.return_type, span: f.span), marks)
+    marks
+
+describe "x.? in unmarked bool places (Decision 40)":
+    it "marks x.? as bool presence inside [bool] and [[bool]] literals":
+        val src = """fn f(a: i64?, b: bool?) -> bool:
+    val bs: [bool] = [a.?, false]
+    val cs: [bool] = [b.?, true]
+    val ds: [[bool]] = [[a.?]]
+    bs[0] and cs[0] and ds[0][0]
+"""
+        expect(exists_marks_in_fn(src, "f")).to_equal([
+            "bool=true:opt=false",
+            "bool=true:opt=false",
+            "bool=true:opt=false"
+        ])
+
+    it "marks x.? as bool presence inside [bool] repeat initializer":
+        val src = """fn f(a: i64?) -> bool:
+    val bs: [bool] = [a.?; 2]
+    bs[0]
+"""
+        expect(exists_marks_in_fn(src, "f")).to_equal(["bool=true:opt=false"])
+
+    it "marks o.? as bool presence in a typed fn(T?) -> bool lambda":
+        val src = "fn f(a: i64?, b: bool?, c: text?) -> bool:\n" +
+            "    val g1: fn(i64?) -> bool = \\o: o.?\n" +
+            "    val g2: fn(bool?) -> bool = \\o: o.?\n" +
+            "    val g3: fn(text?) -> bool = \\o: o.?\n" +
+            "    g1(a) and g2(b) and g3(c)\n"
+        expect(exists_marks_in_fn(src, "f")).to_equal([
+            "bool=true:opt=false",
+            "bool=true:opt=false",
+            "bool=true:opt=false"
+        ])
+
+    it "marks x.? as bool presence beside == true, == false, true ==, and != false":
+        val src = """fn f(a: i64?, b: bool?) -> bool:
+    val r1 = a.? == true
+    val r2 = a.? == false
+    val r3 = true == b.?
+    val r4 = b.? != false
+    r1 and not r2 and r3 and r4
+"""
+        expect(exists_marks_in_fn(src, "f")).to_equal([
+            "bool=true:opt=false",
+            "bool=true:opt=false",
+            "bool=true:opt=false",
+            "bool=true:opt=false"
+        ])
+
+    it "does not mark bare untyped x.? in a non-bool binding":
+        val src = """fn f(a: i64?):
+    val x = a.?
+    x
+"""
+        expect(exists_marks_in_fn(src, "f")).to_equal(["bool=false:opt=false"])

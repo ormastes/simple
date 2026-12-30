@@ -1,0 +1,197 @@
+# @req: REQ-UNI-INST-001
+# @req: REQ-UNI-INST-004
+# @req: REQ-UNI-INST-006
+# @req: REQ-UNI-INST-008
+# Integration test: install web host -> register service -> deploy site -> deferred update -> clean removal.
+
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.intent_v1.{
+    InstallOperationKindV1, InstallScopeV1, InstallTargetKindV1,
+    ComponentRoleV1, InstallTargetV1, InstallIntentV1, InstallStatusV1
+}
+use std.common.install.service_contract_v1.{
+    ServiceKeyV1, ServiceBindingV1, ServiceSupervisorKindV1,
+    ServiceStartModeV1, ServiceStateV1, ServiceDrainStatusV1
+}
+use std.common.install.web_deploy_contract_v1.{
+    WebDeploymentV1, WebComponentKindV1, WebMigrationClassV1, WebRetentionPolicyV1
+}
+use std.common.install.update_contract_v1.{
+    UpdateCandidateV1, UpdateSurfaceV1, UpdateCheckOutcomeV1
+}
+use std.nogc_sync_mut.install.provider_v1.{
+    InstallStagedFileV1,
+    install_provider_new_v1, install_provider_plan_v1,
+    install_provider_apply_v1, install_provider_verify_v1,
+    install_provider_remove_v1
+}
+use std.nogc_sync_mut.install.service_provider_v1.{
+    service_provider_new_v1, service_provider_reconcile_v1,
+    service_provider_start_v1, service_provider_drain_stop_v1,
+    service_provider_deregister_v1
+}
+use std.nogc_sync_mut.install.web_deploy_v1.{
+    web_deploy_engine_new_v1, web_deploy_stage_and_commit_v1,
+    web_deploy_undeploy_v1
+}
+use std.nogc_sync_mut.install.update_coordinator_v1.{
+    update_coordinator_new_v1, update_coordinator_begin_launch_v1,
+    update_coordinator_record_background_result_v1,
+    update_coordinator_claim_notice_v1,
+    update_coordinator_observe_installed_v1
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_unset}
+
+describe "install.universal_installer_lifecycle integration":
+    it "runs end-to-end host install, service registration, site deploy, deferred update, and teardown":
+        val root = "/tmp/simple_lane_a_integration_test"
+        dir_remove_all(root)
+        env_unset("SIMPLE_NO_UPDATE_NOTIFIER")
+
+        step("1. Install simple-web-server payload into transaction-rooted generation")
+        val provider = install_provider_new_v1("local-tx", root + "/tx", ["aarch64-unknown-linux-gnu"], 65536)
+        val payload = "simple-web-server-1.0.0"
+        val intent = InstallIntentV1(
+            operation_id: "op-int-1",
+            operation: InstallOperationKindV1.Install,
+            component_id: "simple-web-server",
+            exact_version: "1.0.0",
+            target: InstallTargetV1(
+                kind: InstallTargetKindV1.HostTarget,
+                triple: "aarch64-unknown-linux-gnu",
+                abi: "gnu",
+                host_id: "ws-local"
+            ),
+            scope: InstallScopeV1.User,
+            channel: "stable",
+            config_ref: "",
+            retention_policy: "retain",
+            release_digest: sha256_text(payload),
+            relative_root: "apps/web",
+            role: ComponentRoleV1.WebHost
+        )
+        val plan = install_provider_plan_v1(provider, intent, ["ok"], ["stage", "commit"], ["gen-1"], ["user_fs"]).unwrap()
+        val receipt = install_provider_apply_v1(
+            provider, intent, plan, plan.plan_digest, "gen-1",
+            [InstallStagedFileV1(rel_path: "bin/simple_web_server", content: payload, expected_sha256: sha256_text(payload))],
+            "spm"
+        ).unwrap()
+        expect receipt.status to_equal InstallStatusV1.Committed
+        expect install_provider_verify_v1(provider, "simple-web-server", receipt).unwrap() to_be true
+
+        step("2. Register and start service under systemd user provider")
+        val svc_prov = service_provider_new_v1(root + "/svc", root + "/units", ServiceSupervisorKindV1.SystemdUser, "ws-local")
+        val binding = ServiceBindingV1(
+            key: ServiceKeyV1(target: "aarch64-unknown-linux-gnu", scope: "user", principal: "yoon", component: "simple-web-server", instance: "default"),
+            owner_package: "simple-web-server",
+            owner_receipt: receipt.operation_id,
+            supervisor: ServiceSupervisorKindV1.SystemdUser,
+            binary_digest: sha256_text(payload),
+            executable_rel_path: "bin/simple_web_server",
+            argv: ["serve", "--port", "8080"],
+            working_dir_rel: "srv/web",
+            account_ref: "user-self",
+            config_ref: "",
+            state_root_ref: "",
+            secret_refs: [],
+            allowed_capabilities: ["net_listen_loopback"],
+            depends_on: [],
+            listen_claims: ["127.0.0.1:8080"],
+            start_mode: ServiceStartModeV1.Manual,
+            restart_max_attempts: 3,
+            drain_deadline_ms: 5000,
+            web_policy: "loopback_only"
+        )
+        val svc_rec = service_provider_reconcile_v1(svc_prov, binding, 0, "op-svc-1", "gen-1").unwrap()
+        expect svc_rec.revision to_equal 1
+        val svc_start = service_provider_start_v1(svc_prov, binding.key, "gen-1", "op-svc-2").unwrap()
+        expect svc_start.state to_equal ServiceStateV1.Running
+
+        step("3. Deploy site onto web host via CAS snapshot")
+        val web = web_deploy_engine_new_v1(root + "/web", "ws-local")
+        val html = "<html><body>Hello Simple</body></html>"
+        val dep = WebDeploymentV1(
+            host_id: "ws-local",
+            tenant: "team-a",
+            site: "portal",
+            release_lock: "lock-1",
+            generation: "gen-1",
+            expected_route_revision: 0,
+            hostname: "portal.local",
+            path_prefix: "/",
+            component_kind: WebComponentKindV1.StaticSite,
+            backend_handle: "local:static",
+            identity_policy: "public-read",
+            secret_refs: [],
+            health_path: "/health",
+            migration_class: WebMigrationClassV1.Stateless,
+            retention_policy: WebRetentionPolicyV1.KeepData,
+            artifact_digest: sha256_text(html),
+            staging_rel_root: "stage/portal",
+            tls_cert_ref: ""
+        )
+        val snap = web_deploy_stage_and_commit_v1(web, dep, "index.html", html).unwrap()
+        expect snap.revision to_equal 1
+        expect snap.routes.len() to_equal 1
+
+        step("4. Record deferred update in Launch A, suggest in Launch B, clear in Launch C")
+        val upd = update_coordinator_new_v1(
+            root + "/upd", "inst-sws", "yoon", "spm", "simple-web-server",
+            "Simple Web Server", "stable", "aarch64-unknown-linux-gnu", "aarch64", false
+        )
+        val la = update_coordinator_begin_launch_v1(upd, "launch-A")
+        val cand = UpdateCandidateV1(
+            installation_id: "inst-sws",
+            package_id: "simple-web-server",
+            display_name: "Simple Web Server",
+            owner: "spm",
+            channel: "stable",
+            target: "aarch64-unknown-linux-gnu",
+            arch: "aarch64",
+            installed_version: "1.0.0",
+            candidate_version: "1.1.0",
+            candidate_build: "2",
+            artifact_digest: sha256_text("simple-web-server-1.1.0"),
+            metadata_ref: "rel-1.1.0",
+            release_notes: "Perf improvements",
+            mandatory: false,
+            observed_at_ms: 1000,
+            expires_at_ms: 9999999999,
+            producing_launch_id: "launch-A",
+            committed_revision: 0,
+            download_size_bytes: 4096
+        )
+        update_coordinator_record_background_result_v1(upd, "launch-A", la.captured_revision, cand, 1000).unwrap()
+        val lb = update_coordinator_begin_launch_v1(upd, "launch-B")
+        val notice_b = update_coordinator_claim_notice_v1(upd, lb, "1.0.0", UpdateSurfaceV1.CliStderr, 2000)
+        expect notice_b.outcome to_equal UpdateCheckOutcomeV1.CandidateAvailable
+        expect notice_b.notice.candidate_version to_equal "1.1.0"
+        val cleared = update_coordinator_observe_installed_v1(upd, "1.1.0").unwrap()
+        expect cleared.has_candidate to_be false
+
+        step("5. Clean teardown: undeploy site -> drain stop -> deregister -> remove package keeping data")
+        val snap_empty = web_deploy_undeploy_v1(web, "team-a", "portal", 1).unwrap()
+        expect snap_empty.routes.len() to_equal 0
+        expect service_provider_drain_stop_v1(svc_prov, binding.key, "gen-1", 5000, "op-stop").unwrap() to_equal ServiceDrainStatusV1.Drained
+        expect service_provider_deregister_v1(svc_prov, binding.key, 3, "op-dereg").unwrap().state to_equal ServiceStateV1.Unregistered
+        val rm_intent = InstallIntentV1(
+            operation_id: "op-int-rm",
+            operation: InstallOperationKindV1.Remove,
+            component_id: "simple-web-server",
+            exact_version: "1.0.0",
+            target: intent.target,
+            scope: InstallScopeV1.User,
+            channel: "stable",
+            config_ref: "",
+            retention_policy: "retain",
+            release_digest: intent.release_digest,
+            relative_root: "apps/web",
+            role: ComponentRoleV1.WebHost
+        )
+        val rm_plan = install_provider_plan_v1(provider, rm_intent, ["ok"], ["remove"], ["clean"], ["user_fs"]).unwrap()
+        val rm_rec = install_provider_remove_v1(provider, rm_intent, rm_plan, rm_plan.plan_digest, "spm", true).unwrap()
+        expect rm_rec.retained_data.len() to_be_greater_than 0
+
+        dir_remove_all(root)

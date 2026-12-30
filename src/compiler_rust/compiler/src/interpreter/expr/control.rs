@@ -66,6 +66,11 @@ pub(super) fn eval_control_expr(
             // For move closures, we capture by value (clone the environment)
             // For regular closures, we share the environment reference
             // In the interpreter, both behave the same since we clone env anyway
+            // Publish any dirty module global writes in this frame before capturing:
+            // selective capture marks projected globals in `refreshed_globals`, so
+            // builtin lambda invokers (filter/map/etc.) that skip `publish_and_repoint`
+            // read the live owned store instead of the capture overlay.
+            crate::interpreter::interpreter_call::publish_before_block_clone(env);
             let mut captured = if *capture_all {
                 let mut captured = env.clone();
                 // A capture must not pin the store version at capture time;
@@ -305,7 +310,7 @@ pub(super) fn eval_control_expr(
             for arm in arms {
                 crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, env)?;
                 let mut arm_bindings = HashMap::new();
-                if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject_val, &mut arm_bindings, enums, classes)? {
+                if crate::interpreter::interpreter_patterns::match_arm_matches_in_env(&arm.pattern, &subject_val, &mut arm_bindings, enums, classes, env)? {
                     if let Some(guard) = &arm.guard {
                         let mut guard_env = env.clone();
                         for (name, value) in &arm_bindings {
@@ -751,11 +756,19 @@ fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut 
             kernel,
             grid,
             block,
+            stream,
+            shared,
             args,
         } => {
             collect_free_vars_recursive(kernel, bound, vars);
             collect_free_vars_recursive(grid, bound, vars);
             collect_free_vars_recursive(block, bound, vars);
+            if let Some(s) = stream {
+                collect_free_vars_recursive(s, bound, vars);
+            }
+            if let Some(sh) = shared {
+                collect_free_vars_recursive(sh, bound, vars);
+            }
             for arg in args {
                 collect_free_vars_recursive(&arg.value, bound, vars);
             }
@@ -918,7 +931,7 @@ fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut 
                 collect_free_vars_recursive(value, bound, vars);
             }
             for part in parts {
-                if let FStringPart::Expr(expr) | FStringPart::ExprWithFormat(expr, _) = part {
+                if let FStringPart::Expr(expr) | FStringPart::DebugExpr(expr) = part {
                     // Bare identifiers name placeholders, while complex expressions run inline.
                     if !matches!(expr, Expr::Identifier(_)) {
                         collect_free_vars_recursive(expr, bound, vars);
@@ -929,7 +942,7 @@ fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut 
         Expr::FString { parts, .. } => {
             for part in parts {
                 match part {
-                    FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => {
+                    FStringPart::Expr(e) | FStringPart::DebugExpr(e) => {
                         collect_free_vars_recursive(e, bound, vars);
                     }
                     _ => {}

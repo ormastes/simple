@@ -54,3 +54,12 @@ lost.
    `async_driver_sffi::tests::io_uring_provider_completes_positioned_io_and_cancellation_once`
    at `runtime/src/async_driver_sffi.rs:1030` (`left: 0, right: 1`). It was
    not checked serially, and it may depend on the host's io_uring.
+
+## Two more tests that fail now and then (2026-12-23, aarch64 Linux)
+
+Full `simple-runtime` lib runs of the seed integration branch (5a53be73931) and of release/1.0.0 (c2229183eec). No cause known.
+
+- `cuda_runtime::tests::test_raw_sffi_can_load_and_launch_noop_kernel_when_cuda_is_available`: failed in 1 of 4 runs on the branch, in
+  0 of 4 on release ("expected second CUDA context, got -2").
+- `value::sffi::env_process::tests::bounded_tuple_facade_frees_owner_tuple_per_spawn`: failed in 1 of 4 runs on the branch, in 0 of 3 on
+  release ("owner tuples leaked across 200 spawns: live Tuple delta 187").

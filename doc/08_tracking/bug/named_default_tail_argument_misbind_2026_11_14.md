@@ -1,6 +1,6 @@
 # Named arguments skip omitted defaults and bind the wrong slot
 
-Status: verification_pending (2026-12-19, Wave C W12): reverted from `closed` because `9cc907f4cd1` substantively touched `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` after `c1f6d40415a5`, so `STAGE2_TIP` (`c1f6d40415a5`) predates `9cc907f4cd1`. Re-verified at `8f9e1dfeaa0` (`>= 9cc907f4cd1`) via `SEED_TIP` (`named_default_earlier_param_scope_spec.spl` 8/8 PASS, `named_default_builtin_none_spec.spl` 14/14 PASS, `named_default_empty_array_spec.spl` 2/2 PASS); native probe `named_default_slot_binding_repro.spl` awaits a Stage-2 binary rebuilt `>= 9cc907f4cd1`. See `doc/08_tracking/evidence/wavec_w2_stage2_native_p1_2026-12-19.md`.
+**Status:** CLOSED (2026-12-22; verified on linux_x86_64, see the last section)
 Owner: codex-named-tail-20261114. Date: 2026-11-14. Updated: 2026-12-13.
 
 Actual native RED is retained at
@@ -82,3 +82,9 @@ variadic, spread, or indirect-call support.
   - `test/01_unit/compiler/50.mir/named_default_earlier_param_scope_spec.spl`: TIMEOUT (`242.81s`, >240s bound)
   - `test/01_unit/compiler/mir/named_default_builtin_none_spec.spl`: TIMEOUT (`242.6s`, >240s bound)
 - **Disposition:** Reverted to `verification_pending` (2026-12-19, Wave C W12): `9cc907f4cd1` modified `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` after `c1f6d40415a5`, invalidating the `c1f6d40415a5` `STAGE2_TIP` native receipt (`wavec_w2_bug3_native_stage2` marked `stale`). `SEED_TIP` unit specs re-passed at `8f9e1dfeaa0` (`8/8`, `14/14`, `2/2` PASS); Stage-2 binary rebuilt `>= 9cc907f4cd1` is required to re-verify `test/fixtures/compiler/named_default_slot_binding_repro.spl`.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Closed. named_default_slot_binding_repro.spl native-build --backend llvm BUILD_EXIT=0 RUN_EXIT=0; named_default_earlier_param_scope_spec.spl 8/8 PASS; named_default_builtin_none_spec.spl 14/14 PASS. All 83 lines 9cc907f4cd1 added to switch_operators_calls.spl are present in the Stage 2 source; the only later change to that file up to 0a0c1ef6725 is an 8-line memo of is_class_erased_container_owner_v1 in struct construction (erased_owner_state), which does not touch argument binding.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

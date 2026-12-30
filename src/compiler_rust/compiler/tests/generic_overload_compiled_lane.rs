@@ -20,18 +20,22 @@ fn write(root: &Path, rel: &str, body: &str) {
 }
 
 fn lower_hir(files: &[(&str, &str)], main: &str) -> hir::HirModule {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let src = dir.path().join("src");
-    for (rel, body) in files {
-        write(&src, rel, body);
-    }
-    let main_path = src.join("main.spl");
-    fs::write(&main_path, main).unwrap();
-    simple_compiler::interpreter::clear_module_cache();
-    simple_compiler::interpreter::clear_interpreter_state();
-    let module = simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new())
-        .expect("flatten");
-    hir::lower_with_context_lenient(&module, &main_path).expect("hir")
+    // This suite exercises legacy seed overload scoring when top-level
+    // overloads are explicitly opted into via SIMPLE_DUPLICATE_FUNCTION_CHECK=off.
+    simple_compiler::impl_duplicate_check::with_duplicate_function_check_level("off", || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        for (rel, body) in files {
+            write(&src, rel, body);
+        }
+        let main_path = src.join("main.spl");
+        fs::write(&main_path, main).unwrap();
+        simple_compiler::interpreter::clear_module_cache();
+        simple_compiler::interpreter::clear_interpreter_state();
+        let module = simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new())
+            .expect("flatten");
+        hir::lower_with_context_lenient(&module, &main_path).expect("hir")
+    })
 }
 
 const KLIB: &str = "pub class Other:\n    k: i64\n\npub fn kind<T>(value: T) -> i64:\n    1\n\npub fn kind(o: Other) -> i64:\n    2\n";

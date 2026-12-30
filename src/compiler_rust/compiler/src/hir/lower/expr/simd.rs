@@ -327,7 +327,46 @@ impl Lowerer {
 
         let qualified_name = format!("{}.{}", class_name, method);
 
-        let mut args_hir = self.lower_call_args(args, ctx)?;
+        // Propagate `TypeId::BOOL` target type to static-method arguments whose
+        // declared parameter is non-optional `bool` so `C.sm(f.?)` lowers `.?`
+        // as the presence predicate (`rt_is_present`) rather than the `T?` payload.
+        // Bug: seed_presence_test_of_false_or_zero_in_bool_slot_2026-12-24.
+        let static_bool_targets: Option<Vec<bool>> = if !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_))) {
+            let bare_owner = class_name.split('<').next().unwrap_or(class_name);
+            let bare_owner = bare_owner.rsplit('.').next().unwrap_or(bare_owner);
+            let bare_key = format!("{bare_owner}.{method}");
+            let matched_key = if self.method_param_type_names.contains_key(&qualified_name) {
+                Some(qualified_name.as_str())
+            } else if self.method_param_type_names.contains_key(&bare_key) {
+                Some(bare_key.as_str())
+            } else {
+                None
+            };
+            matched_key.and_then(|key| {
+                let type_names = self.method_param_type_names.get(key)?;
+                let opt_slots = self.method_param_optional_slots.get(key).map(|v| v.as_slice());
+                let param_names = self.method_param_names.get(key).map(|v| v.as_slice());
+                Self::bool_arg_targets_from_rows(args, type_names, opt_slots, param_names)
+            })
+        } else {
+            None
+        };
+        let mut args_hir = if let Some(bool_targets) = static_bool_targets {
+            let mut out = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                if bool_targets[i] {
+                    let saved = std::mem::replace(&mut self.expected_target_type, Some(TypeId::BOOL));
+                    let res = self.lower_expr(&arg.value, ctx);
+                    self.expected_target_type = saved;
+                    out.push(res?);
+                } else {
+                    out.push(self.lower_expr(&arg.value, ctx)?);
+                }
+            }
+            out
+        } else {
+            self.lower_call_args(args, ctx)?
+        };
         // `[u8]` into a word-array parameter of a declared-`static` method.
         if args_hir.iter().any(|a| self.array_argument_needs_slot_check(a))
             && args
@@ -357,23 +396,59 @@ impl Lowerer {
                 .unwrap_or_default();
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
-                    self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{bare_key}`", i + 1))?;
+                    let optional = self
+                        .method_param_optional_slots
+                        .get(&bare_key)
+                        .and_then(|row| row.get(i))
+                        .copied()
+                        .unwrap_or(false);
+                    self.reject_float_for_method_slot(*pty, optional, arg, &format!("argument {} of `{bare_key}`", i + 1))?;
                 }
             }
         }
         if args.iter().all(|arg| arg.name.is_none()) {
-            if let Some(params) = self.fn_param_defaults.get(&qualified_name)
+            let owner_bare = class_name.rsplit('.').next().unwrap_or(class_name);
+            let bare_key = format!("{owner_bare}.{method}");
+            let is_static = self.static_method_names.contains(&qualified_name)
+                || self.static_method_names.contains(&bare_key);
+            let params = self.fn_param_defaults.get(&qualified_name)
                 .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&qualified_name)))
-                .cloned() {
-                self.fill_omitted_default_args(&qualified_name, &params, &mut args_hir, ctx)?;
+                .or_else(|| self.fn_param_defaults.get(&bare_key))
+                .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&bare_key)))
+                .cloned();
+            if is_static {
+                if let Some(ref params) = params {
+                    self.fill_omitted_default_args(&qualified_name, params, &mut args_hir, ctx)?;
+                }
+            }
+            let names = self.method_param_names.get(&qualified_name)
+                .or_else(|| self.method_param_names.get(&bare_key));
+            if let Some(names) = names.filter(|n| !n.is_empty()) {
+                let has_spread = args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)));
+                let provided_len = if is_static {
+                    Some(args_hir.len())
+                } else if !args_hir.is_empty() {
+                    // Unbound instance method call (`T.m(recv, ...)`): first arg is `self`.
+                    Some(args_hir.len() - 1)
+                } else {
+                    None
+                };
+                if let Some(provided_len) = provided_len {
+                    Self::check_positional_call_arity(
+                        &qualified_name,
+                        names,
+                        params.as_deref(),
+                        provided_len,
+                        has_spread,
+                    )?;
+                }
             }
         } else if !args.iter().any(|arg| matches!(arg.value, ast::Expr::Spread(_))) {
             let owner = class_name.rsplit('.').next().unwrap_or(class_name).to_string();
             args_hir = self.bind_named_method_args(Some(&owner), method, args, args_hir, ctx)?.0;
         }
 
-        if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
-            && !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)))
+        if !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)))
             && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
         {
             let owner = class_name.rsplit('.').next().unwrap_or(class_name);
@@ -382,14 +457,16 @@ impl Lowerer {
                 && (args.iter().all(|a| a.name.is_none())
                     || self.method_param_names.get(&key).is_some_and(|row| !row.is_empty()))
             {
-                self.narrow_method_args_for_key(&key, &mut args_hir, ctx);
+                self.narrow_method_args_for_key(&key, &mut args_hir, ctx)?;
             }
         }
 
         // Named calls have just been rebound to declared slots when the
         // owner has a name row. Avoid interpreting source order as slot order.
+        let has_rebound_range_arg = args_hir.iter().any(|a| Self::value_int_literals(a).is_some());
+        let has_rebound_scalar_arg = args_hir.iter().any(|a| self.is_primitive_scalar_type(a.ty));
         if !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)))
-            && args_hir.iter().any(|a| Self::value_int_literals(a).is_some())
+            && (has_rebound_range_arg || has_rebound_scalar_arg)
         {
             let owner = class_name.rsplit('.').next().unwrap_or(class_name);
             let key = format!("{owner}.{method}");
@@ -399,7 +476,13 @@ impl Lowerer {
                 if let Some(types) = self.method_param_type_names.get(&key) {
                     for (i, (arg, name)) in args_hir.iter().zip(types).enumerate() {
                         if let Some(ty) = name.as_deref().and_then(|n| self.module.types.lookup(n)) {
-                            self.reject_out_of_range_literal(ty, arg, &format!("argument {} of `{key}`", i + 1))?;
+                            let slot = format!("argument {} of `{key}`", i + 1);
+                            if has_rebound_range_arg {
+                                self.reject_out_of_range_literal(ty, arg, &slot)?;
+                            }
+                            if has_rebound_scalar_arg {
+                                self.reject_scalar_for_struct_slot(ty, arg, &slot, Some(ctx))?;
+                            }
                         }
                     }
                 }

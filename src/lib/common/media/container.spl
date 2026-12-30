@@ -141,8 +141,28 @@ pub fn ogg_crc32(data: [u8]) -> u32:
         i = i + 1
     crc as u32
 
+fn _is_printable_ascii_fourcc(bytes: [u8]) -> bool:
+    if bytes.len() != 4:
+        return false
+    var i: i64 = 0
+    while i < 4:
+        val b = bytes[i]
+        if b < 32u8 or b > 126u8:
+            return false
+        i = i + 1
+    true
+
 pub fn ogg_encode_page(page: OggPage) -> Result<[u8], text>:
     """Encode an OggPage with RFC 3533 lacing table and exact CRC-32."""
+    var total_lacing: i64 = 0
+    var p0: i64 = 0
+    while p0 < page.packets.len():
+        val segs = (page.packets[p0].len() / 255) + 1
+        if segs > 255 - total_lacing:
+            return Err("ogg: page requires >255 lacing segments (max 255)")
+        total_lacing = total_lacing + segs
+        p0 = p0 + 1
+
     var lacing: [u8] = []
     var body: [u8] = []
 
@@ -157,9 +177,6 @@ pub fn ogg_encode_page(page: OggPage) -> Result<[u8], text>:
         lacing.push(rem as u8)
         body = _append_bytes(body, pkt)
         p = p + 1
-
-    if lacing.len() > 255:
-        return Err("ogg: page requires {lacing.len()} lacing segments (max 255)")
 
     # Capture pattern "OggS" + version 0 + header_type
     var out: [u8] = [79u8, 103u8, 103u8, 83u8, 0u8, page.header_type]
@@ -322,6 +339,9 @@ pub fn ebml_decode_vint(data: [u8], pos: i64) -> Result<(i64, i64), text>:
     while i < width:
         value = (value << 8) | (data[pos + i] as i64)
         i = i + 1
+    val unknown_sentinel = (1 << (7 * width)) - 1
+    if value == unknown_sentinel:
+        return Err("ebml: unknown/indeterminate VINT size at offset {pos}")
     Ok((value, width))
 
 fn _ebml_encode_id(element_id: i64) -> Result<[u8], text>:
@@ -1110,8 +1130,8 @@ pub fn bmff_encode_box(
 ) -> Result<[u8], text>:
     """Encode an ISO BMFF box using 32-bit size or 64-bit largesize (size32 == 1)."""
     val tag = box_type.bytes()
-    if tag.len() != 4:
-        return Err("bmff: box_type must be 4 ASCII bytes, got {tag.len()}")
+    if not _is_printable_ascii_fourcc(tag):
+        return Err("bmff: box_type must be 4 printable ASCII bytes")
     val standard_size = 8 + payload.len()
     var out: [u8] = []
     if not force_largesize and standard_size <= 0xFFFFFFFF:
@@ -1175,6 +1195,71 @@ pub fn bmff_walk_boxes_bounded(
 
     Ok(boxes)
 
+pub struct BmffFragmentByteLimit:
+    value: i64
+
+pub struct BmffChildBoxLimit:
+    value: i64
+
+pub struct BmffTrackFragmentBudget:
+    max_payload_bytes: BmffFragmentByteLimit
+    max_child_boxes: BmffChildBoxLimit
+    max_samples: BmffRunSampleLimit
+
+pub struct BmffTrackFragment:
+    header: BmffTrackFragmentHeader
+    base_decode_time: Option<BmffDecodeTime>
+    runs: [BmffTrackRun]
+
+pub fn bmff_decode_traf_bounded(
+    box: BmffBox,
+    budget: BmffTrackFragmentBudget
+) -> Result<BmffTrackFragment, text>:
+    """Read clear track fragment control boxes and retain run order."""
+    val max_bytes = budget.max_payload_bytes.value
+    val max_samples = budget.max_samples.value
+    if box.box_type != "traf":
+        return Err("bmff: expected a traf box")
+    if max_bytes < 0 or max_samples < 0 or box.payload.len() > max_bytes:
+        return Err("bmff: invalid or exceeded traf budget")
+    val children = bmff_walk_boxes_bounded(box.payload, budget.max_child_boxes.value, max_bytes)
+    if val Err(message) = children:
+        return Err(message)
+    var header: Option<BmffTrackFragmentHeader> = None
+    var decode_time: Option<BmffDecodeTime> = None
+    var runs: [BmffTrackRun] = []
+    var remaining_samples = max_samples
+    for child in children.unwrap():
+        if child.box_type == "tfhd":
+            if not header.is_none():
+                return Err("bmff: duplicate tfhd in traf")
+            val decoded = bmff_decode_tfhd(child)
+            if val Err(message) = decoded:
+                return Err(message)
+            header = Some(decoded.unwrap())
+        elif child.box_type == "tfdt":
+            if not decode_time.is_none():
+                return Err("bmff: duplicate tfdt in traf")
+            val decoded = bmff_decode_tfdt(child)
+            if val Err(message) = decoded:
+                return Err(message)
+            decode_time = Some(decoded.unwrap())
+        elif child.box_type == "trun":
+            val decoded = bmff_decode_trun(child, BmffRunSampleLimit(value: remaining_samples))
+            if val Err(message) = decoded:
+                return Err(message)
+            val run = decoded.unwrap()
+            remaining_samples = remaining_samples - run.samples.len()
+            runs.push(run)
+        elif child.box_type == "senc" or child.box_type == "saiz" or child.box_type == "saio":
+            return Err("bmff: traf auxiliary sample data requires a supported provider")
+    if header.is_none():
+        return Err("bmff: traf missing tfhd")
+    val fragment = header.unwrap()
+    if fragment.duration == BmffFragmentDuration.Empty and remaining_samples != max_samples:
+        return Err("bmff: empty-duration traf contains samples")
+    Ok(BmffTrackFragment(header: fragment, base_decode_time: decode_time, runs: runs))
+
 # ============================================================================
 # Packet-Preserving Remux: Ogg -> ISO BMFF (ftyp + moov + mdat)
 # ============================================================================
@@ -1193,8 +1278,8 @@ pub fn remux_ogg_to_bmff_mdat(
 ) -> Result<RemuxResult, text>:
     """Remux Ogg compressed packets verbatim into ISO BMFF ftyp+moov+mdat without decoding."""
     val brand_bytes = brand.bytes()
-    if brand_bytes.len() != 4:
-        return Err("remux: ISO BMFF major brand must be 4 ASCII bytes")
+    if not _is_printable_ascii_fourcc(brand_bytes):
+        return Err("remux: ISO BMFF major brand must be 4 printable ASCII bytes")
 
     val pages_r = ogg_decode_pages_bounded(ogg_bytes, max_pages, max_bytes)
     if val Err(e) = pages_r:

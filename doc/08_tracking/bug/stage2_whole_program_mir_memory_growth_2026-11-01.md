@@ -1,6 +1,6 @@
 # Stage2 whole-program memory growth (38 GB -> 66.6 GB), 2026-11-01
 
-- Status: OPEN (diagnosed by static/log analysis only; launch-only workaround proposed)
+- Status: verification_pending (2026-12-23; fix landed in PR #5791, see below)
 - Severity: P1 (blocks Phase 3 stage3 build on the frozen stage2)
 - Frozen compiler: `C:/dev/p3new/stage2.exe` (built from `ef0681fc0e1`), unchanged across runs
 - Source range: `640144fa932` (run 12, peak 38.31 GB) .. `3273833de3d` (runs 15/16, killed at 64.34 / 66.58 GB)
@@ -129,3 +129,8 @@ Fix landed in 728ddb0170f (#5791); spec `test/01_unit/compiler/driver/smf_staged
 - **Source & script verification:** Confirmed PR `#5791` (`smf_staged_parts_spec.spl` 6/6 pass) and `p3_groups_partition_coverage_spec.spl` (4/4 pass) on `release/1.0.0`; `scripts/bootstrap/p3-entry-groups.shs` line 223 (`stage2_runtime_list_missing_process_tree_2026_11_01`) kept untouched.
 - **Test fix:** `test/01_unit/app/build/p3_entry_groups_cache_and_entry_spec.spl` previously failed example 3 (`expected "" to contain $env:SIMPLE_P3_RUN="P3-GROUPS"`) because its two `p3-entry-groups.shs` invocations omitted `SIMPLE_ALLOW_LEGACY_P3_SCRIPT=1` added in `af66943d438`; updated both invocations to export `SIMPLE_ALLOW_LEGACY_P3_SCRIPT=1`.
 - **Script disposition:** Kept `scripts/bootstrap/p3-entry-groups.shs:37` (`# @workaround bug=stage2_whole_program_mir_memory_growth_2026-11-01`); native Stage 2 RSS measurement with `#5791` remains pending before deprecating the `@workaround` guard on frozen-Stage-2 builds.
+
+
+## 2026-12-30 Lane A2 Telemetry (`spark-f0ce`, `linux_aarch64`, Stage-2 `6092edd06d1c`)
+
+- 2026-12-30 vp-a2 (linux_aarch64 spark-f0ce, Stage-2 source_sha=6092edd06d1c694e8d178b9288e4bdf03f578e97 sha256=d431057fd662765258af06769c15ea9d96dfc078616d4f344b93b167669d4d81): HELD verification_pending. Default --mode dynload native-build (main_and_help.spl, MemoryMax=63500M MemorySwapMax=0, 1 active worker) EXCEEDED the 38.31 GB threshold even before finishing: sampler peak_tree_rss_kib=43873336 (41.84 GiB / 44.93 GB dec), cgroup memory.peak=45086232576 B (41.99 GiB / 45.09 GB dec), single worker peak 42639388 KiB (40.66 GiB) during ast_semantic_value LLVM IR translation; stopped cleanly at 3946s (242/4701 .o). Blocker blk_c21fb_run retained. Evidence: doc/08_tracking/bug/evidence/rel100_vp_a2_stage2_cli_rss_2026-12-30.md

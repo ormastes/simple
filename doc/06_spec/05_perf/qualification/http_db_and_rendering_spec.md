@@ -424,7 +424,7 @@ print "QUAL_W5B_DB upd_direct_100_us={upd_direct_us} upd_sql_100_us={upd_sql_us}
 - Verify append-only WAL frames for BEGIN/COMMIT and commit_wal(), replay on open(), and checkpoint() compaction
    - Expected: file_exists(wal_path) is false
    - Expected: file_exists(wal_path) is true
-   - Expected: wal_after_t1.starts_with("#puredb-wal-v1|") is true
+   - Expected: wal_after_t1.starts_with("#puredb-wal-v2|") is true
    - Expected: wal_after_t1 contains `TX|`
    - Expected: db1.update_by_key("items", "id", DbValue.Integer(value: 3), pk_mv).unwrap() equals `1`
    - Expected: db1.commit_wal().is_ok() is true
@@ -505,7 +505,7 @@ db1.put("items", [DbValue.Integer(value: 2), DbValue.Text(value: "beta"), DbValu
 db1.exec("COMMIT", []).unwrap()
 expect(file_exists(wal_path)).to_equal(true)
 val wal_after_t1 = file_read(wal_path)
-expect(wal_after_t1.starts_with("#puredb-wal-v1|")).to_equal(true)
+expect(wal_after_t1.starts_with("#puredb-wal-v2|")).to_equal(true)
 expect(wal_after_t1.contains("TX|")).to_equal(true)
 
 # Open a second handle before txn2 to verify concurrent commit conflict on WAL append

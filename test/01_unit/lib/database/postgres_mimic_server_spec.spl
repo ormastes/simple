@@ -2,6 +2,19 @@
 
 use std.spec
 use std.database.postgres_mimic.{PostgresMimicServer, PgResponseKind}
+use std.database.postgres_mimic.sql_split.{pg_split_statements, pg_transaction_command}
+
+fn ids(server: PostgresMimicServer, session: i64) -> text:
+    var out = ""
+    for row in server.simple_query(session, "SELECT id FROM t ORDER BY id").rows:
+        out = out + row.values[0].to_text() + " "
+    out.trim()
+
+fn table_server() -> PostgresMimicServer:
+    var server = PostgresMimicServer.memory().unwrap()
+    val setup = server.startup("simple", "app", "sspec").unwrap()
+    expect(server.simple_query(setup, "CREATE TABLE t (id INTEGER, body TEXT)").kind).to_equal(PgResponseKind.CommandComplete)
+    server
 
 describe "Postgres mimic server":
     it "should start a session and advertise compatibility":
@@ -46,3 +59,68 @@ describe "Postgres mimic server":
         val session = server.startup("simple", "app", "sspec").unwrap()
         expect(server.terminate(session)).to_equal(true)
         expect(server.simple_query(session, "SELECT 1").sqlstate).to_equal("08003")
+
+    it "keeps one session's transaction away from every other session":
+        var server = table_server()
+        val a = server.startup("a", "app", "sspec").unwrap()
+        val b = server.startup("b", "app", "sspec").unwrap()
+        expect(server.simple_query(a, "BEGIN").transaction_status).to_equal("T")
+        expect(server.simple_query(a, "INSERT INTO t VALUES (1, 'a')").tag).to_equal("INSERT 0 1")
+        # Without the refusal b read the uncommitted row, and b's own insert
+        # was undone by a's ROLLBACK although it had been acknowledged.
+        expect(server.simple_query(b, "SELECT id FROM t").sqlstate).to_equal("55P03")
+        expect(server.simple_query(b, "INSERT INTO t VALUES (2, 'b')").sqlstate).to_equal("55P03")
+        expect(server.simple_query(a, "ROLLBACK").tag).to_equal("ROLLBACK")
+        expect(server.simple_query(b, "INSERT INTO t VALUES (2, 'b')").tag).to_equal("INSERT 0 1")
+        expect(ids(server, a)).to_equal("2")
+
+    it "rolls back the open transaction of a session that ends":
+        var server = table_server()
+        val a = server.startup("a", "app", "sspec").unwrap()
+        val b = server.startup("b", "app", "sspec").unwrap()
+        server.simple_query(a, "BEGIN")
+        server.simple_query(a, "INSERT INTO t VALUES (1, 'a')")
+        expect(server.terminate(a)).to_equal(true)
+        expect(server.simple_query(b, "INSERT INTO t VALUES (2, 'b')").tag).to_equal("INSERT 0 1")
+        expect(ids(server, b)).to_equal("2")
+
+    it "tracks every spelling of the transaction commands":
+        var server = table_server()
+        val a = server.startup("a", "app", "sspec").unwrap()
+        expect(server.simple_query(a, "begin;").transaction_status).to_equal("T")
+        expect(server.simple_query(a, "END").tag).to_equal("COMMIT")
+        expect(server.simple_query(a, "START TRANSACTION").transaction_status).to_equal("T")
+        expect(server.simple_query(a, "nonsense").transaction_status).to_equal("E")
+        expect(server.simple_query(a, "SELECT 1").sqlstate).to_equal("25P02")
+        expect(server.simple_query(a, "COMMIT").tag).to_equal("ROLLBACK")
+        expect(server.simple_query(a, "SELECT 1").tag).to_equal("SELECT 1")
+        expect(pg_transaction_command("ROLLBACK TO SAVEPOINT s")).to_equal("")
+
+    it "runs several statements as one unit and reports the first error":
+        var server = table_server()
+        val a = server.startup("a", "app", "sspec").unwrap()
+        val failed = server.simple_query(a, "INSERT INTO t VALUES (1, 'x'); SELECT * FROM missing; INSERT INTO t VALUES (2, 'y')")
+        expect(failed.sqlstate).to_equal("42P01")
+        expect(failed.transaction_status).to_equal("I")
+        expect(ids(server, a)).to_equal("")
+        val done = server.simple_query_all(a, "INSERT INTO t VALUES (1, 'x'); INSERT INTO t VALUES (2, 'y');")
+        expect(done.len()).to_equal(2)
+        expect(done[1].transaction_status).to_equal("I")
+        expect(ids(server, a)).to_equal("1 2")
+
+    it "accepts semicolons in literals, comments and any white space":
+        var server = table_server()
+        val a = server.startup("a", "app", "sspec").unwrap()
+        expect(server.simple_query(a, "INSERT INTO t VALUES (1, 'a;b -- ñ ''q''')").tag).to_equal("INSERT 0 1")
+        val selected = server.simple_query(a, "-- note\nSELECT\nbody FROM t /* a; /* b */ */;")
+        expect(selected.rows.len()).to_equal(1)
+        expect(selected.rows[0].values[0].to_text()).to_equal("a;b -- ñ 'q'")
+        expect(server.simple_query(a, " ; -- nothing").kind).to_equal(PgResponseKind.EmptyQuery)
+        expect(pg_split_statements("a 'é;' ; b --x\n c")).to_equal(["a 'é;'", "b  \n c"])
+
+    it "reports the engine's reason":
+        var server = table_server()
+        val a = server.startup("a", "app", "sspec").unwrap()
+        val missing = server.simple_query(a, "SELECT * FROM missing")
+        expect(missing.sqlstate).to_equal("42P01")
+        expect(missing.message).to_contain("missing")

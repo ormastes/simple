@@ -1,0 +1,144 @@
+"""
+Reproducer & prevention spec for simpleos_x86_64_server_rollback_task_not_collected_2026-12-24.
+Verifies the server scheduler bridge collects rolled-back tasks using the
+task's actual parent (including non-zero current parent) and never leaves a
+zombie slot behind when DB creation fails after web starts.
+"""
+use std.spec.{describe, it, expect}
+use os.kernel.loader.x86_64_server_admission.{
+    X86_64_SERVER_WEB_PATH, X86_64_SERVER_DB_PATH, X86_64_SERVER_PROFILE,
+    X86_64ServerAdmissionInput,
+    x86_64_server_web_profile, x86_64_server_db_profile
+}
+use os.kernel.loader.artifact_manifest.{manifest_sha256_hex}
+use os.kernel.loader.x86_64_server_scheduler_bridge.{
+    x86_64_server_schedule_admitted_input
+}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.types.task_types.{TaskId, TaskPriority}
+use test.helpers.syscall_fixture.{spawn_machine_begin}
+
+fn _push_u16(bytes: [u8], value: i64) -> [u8]:
+    var out = bytes
+    out.push((value & 0xff).to_u8())
+    out.push(((value >> 8) & 0xff).to_u8())
+    out
+
+fn _push_u32(bytes: [u8], value: i64) -> [u8]:
+    var out = _push_u16(bytes, value)
+    out = _push_u16(out, value >> 16)
+    out
+
+fn _push_u64(bytes: [u8], value: i64) -> [u8]:
+    var out = _push_u32(bytes, value)
+    out = _push_u32(out, value >> 32)
+    out
+
+fn _minimal_x86_64_elf(marker: u8) -> [u8]:
+    var out: [u8] = [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]
+    while out.len() < 16: out.push(0)
+    out = _push_u16(out, 2)
+    out = _push_u16(out, 62)
+    out = _push_u32(out, 1)
+    out = _push_u64(out, 0x40000000)
+    out = _push_u64(out, 64)
+    out = _push_u64(out, 0)
+    out = _push_u32(out, 0)
+    out = _push_u16(out, 64)
+    out = _push_u16(out, 56)
+    out = _push_u16(out, 1)
+    out = _push_u16(out, 0)
+    out = _push_u16(out, 0)
+    out = _push_u16(out, 0)
+    out = _push_u32(out, 1)
+    out = _push_u32(out, 5)
+    out = _push_u64(out, 0x80)
+    out = _push_u64(out, 0x40000000)
+    out = _push_u64(out, 0x40000000)
+    out = _push_u64(out, 4)
+    out = _push_u64(out, 4)
+    out = _push_u64(out, 0x1000)
+    while out.len() < 0x80: out.push(0)
+    out.push(marker)
+    out.push(0x90.to_u8())
+    out.push(0x90.to_u8())
+    out.push(0x90.to_u8())
+    out
+
+describe "x86_64 server scheduler bridge rollback collection":
+    before_each:
+        expect(spawn_machine_begin()).to_equal(true)
+
+    it "collects the rolled-back web server when current parent is non-zero":
+        val web = _minimal_x86_64_elf(0x90.to_u8())
+        # Valid-length non-ELF DB bytes pass admission hash checks and fail DB ELF creation.
+        var bad_db: [u8] = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+        val input = X86_64ServerAdmissionInput(
+            web_path: X86_64_SERVER_WEB_PATH,
+            db_path: X86_64_SERVER_DB_PATH,
+            web_bytes: web,
+            db_bytes: bad_db,
+            web_version: "1.0.0",
+            db_version: "1.0.0",
+            web_sha256: manifest_sha256_hex(web),
+            db_sha256: manifest_sha256_hex(bad_db),
+            image_id: "unit-fat32-image",
+            image_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            launch_id: "rollback-nonzero-parent",
+            runtime_profile: X86_64_SERVER_PROFILE,
+            web_profile: x86_64_server_web_profile("rollback-nonzero-parent"),
+            db_profile: x86_64_server_db_profile("rollback-nonzero-parent")
+        )
+        var sched = Scheduler.new()
+        val launcher = sched.create_task(0x2000, TaskPriority.Normal, CapabilitySet.empty())
+        sched.current = launcher
+        expect(launcher.id).to_be_greater_than(0u64)
+
+        val res = x86_64_server_schedule_admitted_input(input, sched, IpcManager.new())
+        expect(res.accepted).to_equal(false)
+        # If admission rejected bad_db earlier, no web task was started; otherwise verify it was reaped.
+        if res.rolled_back_web_pid > 0u64:
+            expect(res.reason).to_equal("db-create-failed-web-rolled-back")
+            expect(res.scheduler.get_task(TaskId(id: res.rolled_back_web_pid)).is_none()).to_equal(true)
+        else:
+            expect(res.reason.starts_with("admission-rejected:")).to_equal(true)
+            # Also exercise real DB failure after web creation by filling all but one task slot.
+            var full = Scheduler.new()
+            val p2 = full.create_task(0x2000, TaskPriority.Normal, CapabilitySet.empty())
+            full.current = p2
+            val one = full.get_task(p2)
+            var tasks = full.tasks
+            var free_seen = 0
+            var slot = tasks.len() - 1
+            while slot >= 0:
+                if tasks[slot].is_none():
+                    if free_seen == 0:
+                        free_seen = 1
+                    else:
+                        tasks[slot] = one
+                slot = slot - 1
+            full.tasks = tasks
+            val db_ok = _minimal_x86_64_elf(0xc3.to_u8())
+            val input2 = X86_64ServerAdmissionInput(
+                web_path: X86_64_SERVER_WEB_PATH,
+                db_path: X86_64_SERVER_DB_PATH,
+                web_bytes: web,
+                db_bytes: db_ok,
+                web_version: "1.0.0",
+                db_version: "1.0.0",
+                web_sha256: manifest_sha256_hex(web),
+                db_sha256: manifest_sha256_hex(db_ok),
+                image_id: "unit-fat32-image",
+                image_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                launch_id: "rollback-full-slot",
+                runtime_profile: X86_64_SERVER_PROFILE,
+                web_profile: x86_64_server_web_profile("rollback-full-slot"),
+                db_profile: x86_64_server_db_profile("rollback-full-slot")
+            )
+            val res2 = x86_64_server_schedule_admitted_input(input2, full, IpcManager.new())
+            expect(res2.accepted).to_equal(false)
+            expect(res2.rolled_back_web_pid).to_be_greater_than(0u64)
+            expect(res2.reason).to_equal("db-create-failed-web-rolled-back")
+            expect(res2.scheduler.get_task(TaskId(id: res2.rolled_back_web_pid)).is_none()).to_equal(true)

@@ -1,6 +1,9 @@
 // QEMU virt driver regression. Exercise real TX/RX without a hosted runtime.
 #include <stdint.h>
 
+// The probe runs with the MMU off, where unaligned accesses fault.
+#pragma clang attribute push(__attribute__((target("strict-align"))), apply_to = function)
+
 extern long rt_arm64_virtio_net_init(void);
 extern long rt_arm64_virtio_net_send(long, long);
 extern long rt_arm64_virtio_net_recv(long, long);
@@ -93,3 +96,5 @@ void probe(void) {
     serial("DHCP ACK 10.0.2.15\n");
     __asm__ volatile("mov x0, #8\nmovk x0, #0x8400, lsl #16\nhvc #0"); // PSCI SYSTEM_OFF
 }
+
+#pragma clang attribute pop

@@ -11,7 +11,7 @@
 
 use std.spipe.*
 use std.common.hpack.encoder.{HpackHeader, HpackEncoderState, HpackDecoderState, hpack_encoder_new, hpack_decoder_new}
-use std.common.hpack.decoder.{hpack_decode}
+use std.common.hpack.decoder.{hpack_decode, hpack_decode_bounded}
 
 # ============================================================================
 # Module-level helpers — all byte arrays and header lists must be built here
@@ -817,3 +817,30 @@ describe "HPACK decoder — adversarial inputs":
         expect(r2.is_ok()).to_equal(true)
         val state2 = r2.unwrap().1
         expect(_dec_table_len(state2)).to_equal(0)
+
+# x: 100 bytes, stored, and named `count` times (133 bytes each as RFC 7541 4.1 counts); then y: z, stored.
+fn _repeated(count: i64) -> [u8]:
+    var bytes: [u8] = [0x40u8, 0x01u8, 0x78u8, 0x64u8]
+    for index in 0..100:
+        bytes.push(0x61u8)
+    for index in 0..count:
+        bytes.push(0xbeu8)
+    bytes + [0x40u8, 0x01u8, 0x79u8, 0x01u8, 0x7au8]
+
+describe "HPACK decoder with a limit for the header list":
+    it "returns a list of exactly the limit":
+        val decoded = hpack_decode_bounded(_repeated(2), hpack_decoder_new(4096), 3 * 133 + 34).unwrap()
+        expect(decoded.0.len()).to_equal(4)
+        expect(decoded.2).to_equal(true)
+
+    it "keeps no field of a longer list, but the whole table":
+        for limit in [3 * 133 + 33, 133, 0]:
+            val decoded = hpack_decode_bounded(_repeated(2), hpack_decoder_new(4096), limit).unwrap()
+            expect(decoded.0.len()).to_equal(0)
+            expect(decoded.2).to_equal(false)
+            # y: z is the newest entry, x the one before.
+            val next = hpack_decode([0xbeu8, 0xbfu8], decoded.1).unwrap().0
+            expect("{next[0].name} {next[0].value} {next[1].name} {next[1].value.len()}").to_equal("y z x 100")
+
+    it "still refuses a block that is broken behind the limit":
+        expect(hpack_decode_bounded(_repeated(2) + [0x80u8], hpack_decoder_new(4096), 100).is_err()).to_equal(true)

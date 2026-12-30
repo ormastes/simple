@@ -1,0 +1,221 @@
+# Purpose and audience: executable specification evidence for the Simple Web -> Engine2D -> DirectX pipeline.
+# @req REQ-SSPEC-LIB
+# @tag: gpu, rendering, browser-engine, directx, render-diff
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_renderer.spl 15%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_engine2d_renderer.spl 10%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_engine2d_presenter.spl 10%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_layout_engine2d_fast.spl 5%
+# @cover src/app/browser/render_lane.spl 25%
+
+use std.spec.step
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_resolved_engine2d_backend_name,
+    simple_web_resolved_engine2d_backend_name_with_reason,
+    simple_web_render_html_to_pixels_with_resolved_engine2d_backend,
+    simple_web_render_html_to_readback_with_engine2d_backend,
+    simple_web_render_html_to_readback_with_engine2d_backend_at_scroll
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_engine2d_presenter.{
+    web_gpu_paint_backend_verdict,
+    web_gpu_readback_device_proven_for_frame
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    web_fast_device_token_binds_readback,
+    web_draw_ir_readback_absence
+}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback, engine2d_readback}
+use app.browser.render_lane.{
+    BROWSER_RENDER_LANE_DIRECTX,
+    BROWSER_RENDER_LANE_VULKAN,
+    browser_render_lane_is_known,
+    browser_backend_preference_from_text,
+    browser_render_lane_for_backend,
+    browser_render_html_directx,
+    browser_render_html_directx_at_scroll
+}
+use app.browser.browser_types.{BrowserBackendPreference}
+
+val HTML: text = "<html><head><style>" +
+    "body { margin: 0; padding: 0; background-color: #f0f4f8; }" +
+    ".row { display: flex; flex-direction: row; width: 32px; }" +
+    ".col1 { width: 16px; height: 10px; background-color: #2050a0; border: 2px solid #ff8800; color: #ffffff; }" +
+    ".col2 { width: 16px; height: 10px; background-color: #44aa22; border: 2px solid #111111; color: #000000; }" +
+    ".below { width: 32px; height: 20px; background-color: #cc2244; color: #ffffff; }" +
+    "</style></head><body>" +
+    "<div class='row'><div class='col1'>Hi</div><div class='col2'>DX</div></div>" +
+    "<div class='below'>Scroll</div>" +
+    "</body></html>"
+
+val W: i32 = 32
+val H: i32 = 16
+val SCROLL_Y: i32 = 10
+
+fn _rgb_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var mismatched: i64 = 0
+    var i: i64 = 0
+    while i < a.len().to_i64():
+        if (a[i] & 0xFFFFFFu32) != (b[i] & 0xFFFFFFu32):
+            mismatched = mismatched + 1
+        i = i + 1
+    mismatched
+
+fn _count_rgb(pixels: [u32], want: u32) -> i64:
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < pixels.len().to_i64():
+        if (pixels[i] & 0xFFFFFFu32) == want:
+            count = count + 1
+        i = i + 1
+    count
+
+describe "Simple Web DirectX Engine2D lane":
+    it "recognizes directx and all D3D/DX aliases across presenter and render lane":
+        # @req REQ-SSPEC-LIB
+        step("presenter classifies directx and all D3D/DX aliases as gpu-paint-candidate")
+        expect(web_gpu_paint_backend_verdict("directx")).to_equal("gpu-paint-candidate")
+        expect(web_gpu_paint_backend_verdict("d3d11")).to_equal("gpu-paint-candidate")
+        expect(web_gpu_paint_backend_verdict("d3d12")).to_equal("gpu-paint-candidate")
+        expect(web_gpu_paint_backend_verdict("dx11")).to_equal("gpu-paint-candidate")
+        expect(web_gpu_paint_backend_verdict("dx12")).to_equal("gpu-paint-candidate")
+
+        step("browser render lane recognizes directx and parses all D3D/DX aliases")
+        expect(browser_render_lane_is_known(BROWSER_RENDER_LANE_DIRECTX)).to_equal(true)
+        expect(BROWSER_RENDER_LANE_DIRECTX == BROWSER_RENDER_LANE_VULKAN).to_equal(false)
+        expect(browser_render_lane_for_backend(BrowserBackendPreference.DirectX)).to_equal(BROWSER_RENDER_LANE_DIRECTX)
+        match browser_backend_preference_from_text("d3d11"):
+            Ok(pref): expect(pref).to_equal(BrowserBackendPreference.DirectX)
+            Err(msg): expect(msg).to_equal("")
+        match browser_backend_preference_from_text("d3d12"):
+            Ok(pref): expect(pref).to_equal(BrowserBackendPreference.DirectX)
+            Err(msg): expect(msg).to_equal("")
+        match browser_backend_preference_from_text("dx11"):
+            Ok(pref): expect(pref).to_equal(BrowserBackendPreference.DirectX)
+            Err(msg): expect(msg).to_equal("")
+        match browser_backend_preference_from_text("dx12"):
+            Ok(pref): expect(pref).to_equal(BrowserBackendPreference.DirectX)
+            Err(msg): expect(msg).to_equal("")
+
+    it "enforces fail-closed device readback provenance contracts":
+        # @req REQ-SSPEC-LIB
+        step("device token binding requires device_readback plus exact nonzero handle and device identity")
+        expect(web_fast_device_token_binds_readback("device_readback", 11, 22, 11, 22)).to_equal(true)
+        expect(web_fast_device_token_binds_readback("cpu_mirror", 11, 22, 11, 22)).to_equal(false)
+        expect(web_fast_device_token_binds_readback("cpu_fallback", 11, 22, 11, 22)).to_equal(false)
+        expect(web_fast_device_token_binds_readback("device_readback", 0, 22, 0, 22)).to_equal(false)
+        expect(web_fast_device_token_binds_readback("device_readback", 11, 0, 11, 0)).to_equal(false)
+        expect(web_fast_device_token_binds_readback("device_readback", 11, 22, 99, 22)).to_equal(false)
+        expect(web_fast_device_token_binds_readback("device_readback", 11, 22, 11, 99)).to_equal(false)
+
+        step("presenter provenance rejects missing handles, cpu sources, and wrong pixel counts")
+        val ok_rb = Engine2DReadback(
+            pixels: [0u32; 4], source: "device_readback",
+            backend_handle: 101, device_identity: 202,
+            pixel_count: 4, checksum: 0)
+        val no_handle_rb = Engine2DReadback(
+            pixels: [0u32; 4], source: "device_readback",
+            backend_handle: 0, device_identity: 202,
+            pixel_count: 4, checksum: 0)
+        val no_dev_rb = Engine2DReadback(
+            pixels: [0u32; 4], source: "device_readback",
+            backend_handle: 101, device_identity: 0,
+            pixel_count: 4, checksum: 0)
+        val wrong_len_rb = Engine2DReadback(
+            pixels: [0u32; 2], source: "device_readback",
+            backend_handle: 101, device_identity: 202,
+            pixel_count: 2, checksum: 0)
+        val cpu_rb = engine2d_readback([0u32; 4], "cpu_mirror")
+        val empty_dev_rb = Engine2DReadback(
+            pixels: [], source: "device_readback",
+            backend_handle: 101, device_identity: 202,
+            pixel_count: 0, checksum: 0)
+
+        expect(web_gpu_readback_device_proven_for_frame(ok_rb, 2, 2)).to_equal(true)
+        expect(web_gpu_readback_device_proven_for_frame(no_handle_rb, 2, 2)).to_equal(false)
+        expect(web_gpu_readback_device_proven_for_frame(no_dev_rb, 2, 2)).to_equal(false)
+        expect(web_gpu_readback_device_proven_for_frame(wrong_len_rb, 2, 2)).to_equal(false)
+        expect(web_gpu_readback_device_proven_for_frame(cpu_rb, 2, 2)).to_equal(false)
+        expect(web_draw_ir_readback_absence(cpu_rb)).to_equal("device-lost")
+        expect(web_draw_ir_readback_absence(empty_dev_rb)).to_equal("zero-length-readback")
+
+        step("browser_render_html_directx_at_scroll refuses zero and negative viewport extents")
+        val neg_both = browser_render_html_directx_at_scroll(HTML, -4, -4, 0)
+        val neg_one = browser_render_html_directx_at_scroll(HTML, -4, 4, 0)
+        val zero_dim = browser_render_html_directx_at_scroll(HTML, 0, 16, 0)
+        expect(neg_both.backend).to_equal("software")
+        expect(neg_both.reason).to_contain("invalid viewport extent")
+        expect(neg_one.backend).to_equal("software")
+        expect(neg_one.reason).to_contain("invalid viewport extent")
+        expect(zero_dim.backend).to_equal("software")
+        expect(zero_dim.reason).to_contain("invalid viewport extent")
+
+    it "resolves directx honestly to directx or software with matching alias behavior":
+        # @req REQ-SSPEC-LIB
+        step("resolve directx and d3d11 aliases with reason")
+        val (resolved, reason) = simple_web_resolved_engine2d_backend_name_with_reason(W, H, "directx")
+        val resolved_alias = simple_web_resolved_engine2d_backend_name(W, H, "d3d11")
+        val resolved_d3d12 = simple_web_resolved_engine2d_backend_name(W, H, "d3d12")
+        expect(resolved == "directx" or resolved == "software").to_equal(true)
+        expect(resolved_alias).to_equal(resolved)
+        expect(resolved_d3d12).to_equal(resolved)
+        if resolved == "directx":
+            expect(reason).to_equal("")
+        else:
+            expect(reason.len()).to_be_greater_than(0)
+
+    it "renders HTML+CSS flex columns, borders, and scrolled content with parity and honest provenance":
+        # @req REQ-SSPEC-LIB
+        step("render software oracle at scroll_y=0 and scroll_y=10")
+        val oracle_0 = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(HTML, W, H, "software")
+        val oracle_s = simple_web_render_html_to_readback_with_engine2d_backend_at_scroll(HTML, W, H, SCROLL_Y, "software").pixels
+        expect(oracle_0.len()).to_equal(W * H)
+        expect(oracle_s.len()).to_equal(W * H)
+        expect(_count_rgb(oracle_0, 0x2050A0u32)).to_be_greater_than(0)
+        expect(_count_rgb(oracle_0, 0x44AA22u32)).to_be_greater_than(0)
+        expect(_count_rgb(oracle_0, 0xFF8800u32)).to_be_greater_than(0)
+        expect(_count_rgb(oracle_s, 0xCC2244u32)).to_be_greater_than(0)
+        expect(_rgb_mismatches(oracle_0, oracle_s)).to_be_greater_than(0)
+
+        step("render directx facade at scroll_y=0 and scroll_y=10")
+        val dx_probe = Engine2D.probe_backend(W, H, "directx")
+        val (resolved, reason) = simple_web_resolved_engine2d_backend_name_with_reason(W, H, "directx")
+        val hw_directx = resolved == "directx" and dx_probe.selected_name == "directx"
+        val rb_0 = simple_web_render_html_to_readback_with_engine2d_backend(HTML, W, H, "directx")
+        val rb_s = simple_web_render_html_to_readback_with_engine2d_backend_at_scroll(HTML, W, H, SCROLL_Y, "directx")
+        expect(rb_0.pixels.len()).to_equal(W * H)
+        expect(rb_s.pixels.len()).to_equal(W * H)
+        expect(_rgb_mismatches(rb_0.pixels, oracle_0)).to_equal(0)
+        expect(_rgb_mismatches(rb_s.pixels, oracle_s)).to_equal(0)
+        if hw_directx:
+            print("[probe-gpu] browser-directx: GPU-PROVEN source={rb_0.source} handle={rb_0.backend_handle} device={rb_0.device_identity}")
+            expect(rb_0.source).to_equal("device_readback")
+            expect(rb_0.backend_handle).to_be_greater_than(0)
+            expect(rb_0.device_identity).to_be_greater_than(0)
+            expect(rb_s.source).to_equal("device_readback")
+            expect(rb_s.backend_handle).to_be_greater_than(0)
+            expect(rb_s.device_identity).to_be_greater_than(0)
+        else:
+            print("[probe-gpu] browser-directx: GPU BRANCH SKIPPED (resolved={resolved} selected={dx_probe.selected_name} source={rb_0.source} reason='{reason}')")
+            expect(web_gpu_readback_device_proven_for_frame(rb_0, W, H)).to_equal(false)
+            expect(web_gpu_readback_device_proven_for_frame(rb_s, W, H)).to_equal(false)
+
+        step("render through browser_render_html_directx and scrolled twin with honest provenance")
+        val br_0 = browser_render_html_directx(HTML, W, H)
+        val br_s = browser_render_html_directx_at_scroll(HTML, W, H, SCROLL_Y)
+        expect(br_0.pixels.len()).to_equal(W * H)
+        expect(br_s.pixels.len()).to_equal(W * H)
+        expect(_rgb_mismatches(br_0.pixels, oracle_0)).to_equal(0)
+        expect(_rgb_mismatches(br_s.pixels, oracle_s)).to_equal(0)
+        if hw_directx:
+            expect(br_0.backend).to_equal("directx")
+            expect(br_0.reason).to_equal("")
+            expect(br_s.backend).to_equal("directx")
+            expect(br_s.reason).to_equal("")
+        else:
+            expect(br_0.backend).to_equal("software")
+            expect(br_0.reason).to_contain("not device-proven")
+            expect(br_s.backend).to_equal("software")
+            expect(br_s.reason).to_contain("not device-proven")

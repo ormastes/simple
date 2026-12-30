@@ -1,0 +1,49 @@
+# `parse_offset_table` keeps the fonts parsed last: an `OtFont` holds its own copy
+# of the bytes, and native code never frees one. The Hangul face is 55 MB and was
+# parsed once per new glyph.
+use std.spec
+use std.common.encoding.sfnt.{OtFont, OtTable, parse_offset_table}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes}
+
+val FACE = "assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf"
+
+fn parsed(blob: [u8]) -> OtFont:
+    match parse_offset_table(blob):
+        case Some(f): f
+        case None: OtFont(blob: [], tables: [])
+
+describe "parse_offset_table":
+    it "hands out one record for the same bytes":
+        val blob = file_read_bytes(FACE)
+        val first = parsed(blob)
+        val count = first.tables.len()
+        expect(count > 5).to_equal(true)
+        # a mark on the record shows whether the next parse made a new one
+        first.tables.push(OtTable(tag: 1u32, offset: 0u32, length: 0u32))
+        expect(parsed(blob).tables.len()).to_equal(count + 1)
+
+        # one byte differs, the length does not: another font, another record
+        var other = file_read_bytes(FACE)
+        val last = other.len() - 1
+        other[last] = ((other[last] as i64 + 1) % 256) as u8
+        val second = parsed(other)
+        expect(second.tables.len()).to_equal(count)
+        expect(second.blob[last]).to_equal(other[last])
+        expect(parsed(blob).blob[last]).to_equal(blob[last])
+
+    it "stays right after more fonts than it keeps":
+        val blob = file_read_bytes(FACE)
+        val last = blob.len() - 1
+        var round = 0
+        while round < 2:
+            var i = 0
+            while i < 10:
+                var made = file_read_bytes(FACE)
+                made[last] = (i + 10) as u8
+                expect(parsed(made).blob[last] as i64).to_equal(i + 10)
+                i = i + 1
+            round = round + 1
+
+    it "still refuses bytes that are no font":
+        expect(parse_offset_table([]).is_none()).to_equal(true)
+        expect(parse_offset_table([0u8, 1u8, 2u8]).is_none()).to_equal(true)

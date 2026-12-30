@@ -200,11 +200,14 @@ static int rt_owned_v2_decode_limits_array(SplArray* limits_arr, RtOwnedProcessL
 #endif
 #ifdef RT_OWNED_DARWIN_V4
 #include <CommonCrypto/CommonDigest.h>
+#include <crt_externs.h>
 #include <libproc.h>
 #include <spawn.h>
 #include <sys/clonefile.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
+#else
+extern char** environ;
 #endif
 #if defined(__GNUC__) || defined(__clang__)
 #define RT_OWNED_MAYBE_UNUSED __attribute__((unused))
@@ -1493,6 +1496,58 @@ RT_OWNED_MAYBE_UNUSED static int owned_confirm_exec_v4(pid_t pid, int exec_error
  * before any slot or child exists, on every path that fexecve()s a pin. The
  * prefix rule is deliberate: glibc honours more than the three well-known
  * names. */
+/* _SIMPLE_STACK_SET is internal stack plumbing: never hand it to an owned
+ * child, matching owned_win_child_environment() and runtime_process.c. */
+RT_OWNED_MAYBE_UNUSED static int owned_posix_is_stack_marker_entry(const char* entry) {
+    static const char hidden[] = "_SIMPLE_STACK_SET=";
+    return entry && strncmp(entry, hidden, sizeof(hidden) - 1) == 0;
+}
+
+RT_OWNED_MAYBE_UNUSED static char** owned_posix_environ_slot(void) {
+#ifdef RT_OWNED_DARWIN_V4
+    char*** slot = _NSGetEnviron();
+    return slot ? *slot : NULL;
+#else
+    return environ;
+#endif
+}
+
+RT_OWNED_MAYBE_UNUSED static void owned_posix_set_child_environ(char** child_envp) {
+#ifdef RT_OWNED_DARWIN_V4
+    char*** slot = _NSGetEnviron();
+    if (slot) *slot = child_envp;
+#else
+    environ = child_envp;
+#endif
+}
+
+/* Build a NULL-terminated shallow copy of `source` with every
+ * `_SIMPLE_STACK_SET=` entry removed. Allocated before fork() so the child
+ * swaps its environ pointer without calling malloc() or unsetenv() after
+ * fork(). Fails closed with ENOMEM on allocation failure or overflow. */
+RT_OWNED_MAYBE_UNUSED static char** owned_posix_filter_stack_marker_env(char* const* source) {
+    size_t count = 0;
+    while (source && source[count]) {
+        if (count >= SIZE_MAX / sizeof(char*) - 1) {
+            errno = ENOMEM;
+            return NULL;
+        }
+        count++;
+    }
+    char** filtered = (char**)RT_OWNED_HOST_MALLOC((count + 1) * sizeof(*filtered));
+    if (!filtered) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t out = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!owned_posix_is_stack_marker_entry(source[i]))
+            filtered[out++] = source[i];
+    }
+    filtered[out] = NULL;
+    return filtered;
+}
+
 RT_OWNED_MAYBE_UNUSED static int pov4_environment_steers_loader(char* const* environment) {
     for (size_t i = 0; environment && environment[i]; i++)
         if (strncmp(environment[i], "LD_", 3) == 0) return 1;
@@ -1526,20 +1581,28 @@ RT_OWNED_MAYBE_UNUSED static void rt_pin_launch_libs_release(RtPinLaunchLibs* li
     if (libs) libs->count = 0;
 }
 
-/* The pinned launch environment: the caller's entries, refused outright when
- * any of them steers the loader (LD_*), plus the runtime's own LD_PRELOAD
- * naming the sealed private libraries when the pin carries any. Only the
- * array is allocated (free() it); the strings are borrowed. */
+/* The pinned launch environment: the caller's entries (with internal
+ * _SIMPLE_STACK_SET stripped), refused outright when any of them steers the
+ * loader (LD_*), plus the runtime's own LD_PRELOAD naming the sealed private
+ * libraries when the pin carries any. Only the array is allocated (free() it);
+ * the strings are borrowed. */
 RT_OWNED_MAYBE_UNUSED static char** rt_pin_launch_environment(char* const* environment,
                                                               const RtPinLaunchLibs* libs) {
     if (pov4_environment_steers_loader(environment)) { errno = EPERM; return NULL; }
     size_t count = 0;
-    while (environment && environment[count]) count++;
+    while (environment && environment[count]) {
+        if (count >= SIZE_MAX / sizeof(char*) - 2) { errno = ENOMEM; return NULL; }
+        count++;
+    }
     char** result = (char**)malloc((count + 2) * sizeof(*result));
     if (!result) { errno = ENOMEM; return NULL; }
-    for (size_t i = 0; i < count; i++) result[i] = environment[i];
-    if (libs && libs->count > 0) result[count++] = (char*)libs->preload;
-    result[count] = NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!owned_posix_is_stack_marker_entry(environment[i]))
+            result[out++] = environment[i];
+    }
+    if (libs && libs->count > 0) result[out++] = (char*)libs->preload;
+    result[out] = NULL;
     return result;
 }
 
@@ -1678,6 +1741,17 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
         receipt->runtime_error = saved; owned_release(index, generation); RT_OWNED_HOST_FREE(input_copy); owned_close_start_fds(pinned_executable_fd, configured_cwd_fd); return false;
     }
 #endif
+    char** execvp_envp = NULL;
+    if (pinned_executable_fd < 0) {
+        execvp_envp = owned_posix_filter_stack_marker_env(owned_posix_environ_slot());
+        if (!execvp_envp) {
+            int saved = errno ? errno : ENOMEM;
+            close(out_pipe[0]); close(out_pipe[1]); close(err_pipe[0]); close(err_pipe[1]);
+            if (pipe_stdin) { close(in_pipe[0]); close(in_pipe[1]); }
+            close(exec_pipe[0]); close(exec_pipe[1]);
+            receipt->runtime_error = saved; owned_release(index, generation); RT_OWNED_HOST_FREE(input_copy); owned_close_start_fds(pinned_executable_fd, configured_cwd_fd); return false;
+        }
+    }
     pid_t pid = fork();
     if (pid == 0) {
         close(exec_pipe[0]);
@@ -1724,12 +1798,18 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
                     pinned_executable_fd, exec_pipe[1], &launch_libs))
                 owned_child_exec_failed(exec_pipe[1], errno ? errno : EIO);
             fexecve(pinned_executable_fd, (char* const*)argv, launch_environment);
-        } else execvp(cmd, (char* const*)argv);
+        } else {
+            owned_posix_set_child_environ(execvp_envp);
+            execvp(cmd, (char* const*)argv);
+        }
 #else
+        owned_posix_set_child_environ(execvp_envp);
         execvp(cmd, (char* const*)argv);
 #endif
         owned_child_exec_failed(exec_pipe[1], errno);
     }
+    int fork_errno = pid < 0 ? errno : 0;
+    RT_OWNED_HOST_FREE(execvp_envp);
 #ifdef __linux__
     rt_pin_launch_libs_release(&launch_libs); free(launch_environment);
 #endif
@@ -1739,7 +1819,7 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
     if (pinned_executable_fd >= 0) { close(pinned_executable_fd); pinned_executable_fd = -1; }
     if (configured_cwd_fd >= 0) { close(configured_cwd_fd); configured_cwd_fd = -1; }
     if (pid < 0) {
-        int saved = errno; close(exec_pipe[0]); close(out_pipe[0]); close(err_pipe[0]); if (pipe_stdin) close(in_pipe[1]);
+        int saved = fork_errno ? fork_errno : EAGAIN; close(exec_pipe[0]); close(out_pipe[0]); close(err_pipe[0]); if (pipe_stdin) close(in_pipe[1]);
         receipt->runtime_error = saved; owned_release(index, generation); RT_OWNED_HOST_FREE(input_copy); return false;
     }
     int64_t process_started_ns = owned_now_ns();
@@ -3562,11 +3642,17 @@ static int pov4_darwin_spawn_suspended(pid_t* pid, const char* image_path,
     if (!error) error = posix_spawnattr_setflags(&attributes, (short)(
         POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK |
         POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_START_SUSPENDED));
+    char** filtered_env = NULL;
+    if (!error) {
+        filtered_env = owned_posix_filter_stack_marker_env(environment);
+        if (!filtered_env) error = ENOMEM;
+    }
     if (!error) {
         *admission_error=pov5_submission_admission_check(submission_expires_unix_ms);
         error=*admission_error;
-        if (!error) error = posix_spawn(pid, image_path, &actions, &attributes, argv, environment);
+        if (!error) error = posix_spawn(pid, image_path, &actions, &attributes, argv, filtered_env);
     }
+    RT_OWNED_HOST_FREE(filtered_env);
     if (actions_ready) (void)posix_spawn_file_actions_destroy(&actions);
     if (attributes_ready) (void)posix_spawnattr_destroy(&attributes);
     return error;
@@ -5221,11 +5307,13 @@ static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
     uint64_t applied_limits_mask = 0;
     uint64_t limit_violations = 0;
     int64_t cancel_after_ms = limits ? limits->cancel_after_ms : 0;
+#ifndef RT_OWNED_DARWIN_V4
     int64_t posix_mem_limit = 0;
+#endif
     if (limits) {
+#ifndef RT_OWNED_DARWIN_V4
         posix_mem_limit = limits->max_job_memory_bytes > 0
             ? limits->max_job_memory_bytes : limits->max_process_memory_bytes;
-#ifndef RT_OWNED_DARWIN_V4
         if (posix_mem_limit > 0) applied_limits_mask |= RT_PROCESS_APPLIED_LIMIT_PROCESS_MEMORY;
 #endif
         if (limits->max_cpu_ms > 0) applied_limits_mask |= RT_PROCESS_APPLIED_LIMIT_CPU_TIME;
@@ -5256,6 +5344,13 @@ static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
         goto done;
     }
+    char** child_envp = owned_posix_filter_stack_marker_env(owned_posix_environ_slot());
+    if (!child_envp) {
+        receipt->runtime_error = errno ? errno : ENOMEM;
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        goto done;
+    }
     pid_t pid = fork();
     if (pid == 0) {
         (void)setpgid(0, 0);
@@ -5276,12 +5371,15 @@ static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
             if (limits->max_active_processes > 0 && owned_posix_apply_rlimit(RLIMIT_NPROC, (uint64_t)limits->max_active_processes) != 0) _exit(125);
 #endif
         }
+        owned_posix_set_child_environ(child_envp);
         execvp(cmd, (char* const*)argv);
         _exit(127);
     }
+    int fork_errno = pid < 0 ? errno : 0;
+    RT_OWNED_HOST_FREE(child_envp);
     close(out_pipe[1]); close(err_pipe[1]);
     cleanup.out_fd = out_pipe[0]; cleanup.err_fd = err_pipe[0];
-    if (pid < 0) { receipt->runtime_error = errno; goto done; }
+    if (pid < 0) { receipt->runtime_error = fork_errno ? fork_errno : EAGAIN; goto done; }
     cleanup.pid = pid; cleanup.pgid = pid;
 
     if (setpgid(pid, pid) != 0 && errno != EACCES && errno != EEXIST) {
@@ -7053,6 +7151,47 @@ static WCHAR* owned_win_widen(const char* s) {
     return spl_win_utf8_to_wide(s, -1, 0, RT_OWNED_HOST_MALLOC, RT_OWNED_HOST_FREE, NULL);
 }
 
+/* Copy the parent environment into a double-NUL UTF-16 block while stripping
+ * _SIMPLE_STACK_SET (case-insensitive per Windows env rules), matching
+ * win_filtered_environment / win_piped_strip_stack_env_v1 in runtime_process.c.
+ * Returns NULL on OS/allocation failure or size overflow so callers fail closed
+ * instead of passing NULL to CreateProcessW and leaking the marker. */
+static WCHAR* owned_win_child_environment(void) {
+    static const WCHAR hidden[] = L"_SIMPLE_STACK_SET=";
+    const size_t hidden_len = sizeof(hidden) / sizeof(hidden[0]) - 1;
+    const size_t max_units = SIZE_MAX / sizeof(WCHAR);
+    LPWCH source = GetEnvironmentStringsW();
+    if (!source) return NULL;
+    size_t total = 0;
+    for (const WCHAR* entry = source; *entry; ) {
+        size_t len = wcslen(entry);
+        if (_wcsnicmp(entry, hidden, hidden_len) != 0) {
+            if (total > max_units - 2 || len >= max_units - 2 - total) {
+                FreeEnvironmentStringsW(source);
+                return NULL;
+            }
+            total += len + 1;
+        }
+        entry += len + 1;
+    }
+    /* Double-NUL terminator: allocate at least two NULs even when empty. */
+    size_t alloc_units = total == 0 ? 2 : total + 1;
+    WCHAR* filtered = (WCHAR*)RT_OWNED_HOST_CALLOC(alloc_units, sizeof(WCHAR));
+    if (filtered) {
+        WCHAR* out = filtered;
+        for (const WCHAR* entry = source; *entry; ) {
+            size_t len = wcslen(entry);
+            if (_wcsnicmp(entry, hidden, hidden_len) != 0) {
+                memcpy(out, entry, (len + 1) * sizeof(WCHAR));
+                out += len + 1;
+            }
+            entry += len + 1;
+        }
+    }
+    FreeEnvironmentStringsW(source);
+    return filtered;
+}
+
 static int owned_win_is_file(const WCHAR* p) {
     DWORD a = GetFileAttributesW(p);
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
@@ -7352,6 +7491,7 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
     char* cmdline = NULL;
     WCHAR* wcmdline = NULL;
     WCHAR* wapp = NULL;
+    WCHAR* env_block = NULL;
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
@@ -7458,6 +7598,8 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
     /* Never fall back to CreateProcessW's own search (it includes the current
      * directory): an unresolved program is ENOENT. */
     if (!wapp) { rt_err = ENOENT; goto done; }
+    env_block = owned_win_child_environment();
+    if (!env_block) { rt_err = ENOMEM; goto done; }
 
     /* Inherit EXACTLY the three std handles. A bare bInheritHandles=TRUE hands
      * the child every inheritable handle in the process, so two concurrent
@@ -7496,8 +7638,9 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
      * grandchild that would otherwise escape the bound. */
     rt_win_suppress_crash_modal();
     if (!CreateProcessW(wapp, wcmdline, NULL, NULL, TRUE,
-                        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
-                        NULL, NULL, &si.StartupInfo, &pi)) {
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW |
+                        CREATE_UNICODE_ENVIRONMENT,
+                        env_block, NULL, &si.StartupInfo, &pi)) {
         DWORD gle = GetLastError();
         rt_err = (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_PATH_NOT_FOUND) ? ENOENT
                : (gle == ERROR_ACCESS_DENIED) ? EACCES
@@ -7672,6 +7815,7 @@ done:
     RT_OWNED_HOST_FREE(cmdline);
     RT_OWNED_HOST_FREE(wcmdline);
     RT_OWNED_HOST_FREE(wapp);
+    RT_OWNED_HOST_FREE(env_block);
     if (obs_v2) {
         if (!obs_v2->runtime_error) obs_v2->runtime_error = rt_err;
         rt_owned_v2_store_last(obs_v2);

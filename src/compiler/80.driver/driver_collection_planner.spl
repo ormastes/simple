@@ -8,7 +8,9 @@ use compiler.semantics.perf_facts.registry.{
     CollectionRegistryBindingV1, collection_registry_parse, collection_registry_bind_modules
 }
 use compiler.semantics.perf.collection_plan_analysis.{analyze_collection_module_v1, collection_has_declared_u32_ranges, collection_scope_u32_ranges}
-use compiler.hir.hir_types.{SymbolId, HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.hir.hir_function_lookup.{hir_functions_by_symbol_number_v1}
+use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_codec.{hir_module_encode}
 use compiler.semantics.perf_facts.u32_range_field_identity.{U32DeclarationIndex}
 use compiler.semantics.perf.collection_u32_column.{collection_declared_u32_range_indexed}
@@ -81,12 +83,16 @@ impl CompilerDriver:
                 self.ctx.add_error("collection-analysis-module-path-ambiguous")
                 return false
             names_by_path[path] = name
+        var functions_by_path: Dict<text, Dict<i64, HirFunction>> = {}
         for binding in self.collection_bindings:
             if not names_by_path.has(binding.module_path):
                 self.ctx.add_error("collection-binding-module-missing")
                 return false
             val module = self.ctx.hir_modules[names_by_path[binding.module_path]]
-            match collection_driver_validate_binding_v1(module, binding, self.ctx.options.backend):
+            if not functions_by_path.has(binding.module_path):
+                functions_by_path[binding.module_path] = hir_functions_by_symbol_number_v1(module)
+            val local_functions: Dict<i64, HirFunction> = functions_by_path[binding.module_path]
+            match collection_driver_validate_binding_v1(module, local_functions, binding, self.ctx.options.backend):
                 case Err(reason):
                     self.ctx.add_error(reason)
                     return false
@@ -99,7 +105,7 @@ impl CompilerDriver:
             if not registry.is_structurally_valid() or not summary.?:
                 self.ctx.add_error("collection-registry-invalid-at-hir-boundary")
                 return false
-            if summary.unwrap().explicit_argument_count != module.functions[SymbolId(id: binding.symbol_id)].params.len() - 1:
+            if summary.unwrap().explicit_argument_count != local_functions[binding.symbol_id].params.len() - 1:
                 self.ctx.add_error("collection-binding-typed-arity-mismatch")
                 return false
         for name in self.ctx.hir_modules.keys():

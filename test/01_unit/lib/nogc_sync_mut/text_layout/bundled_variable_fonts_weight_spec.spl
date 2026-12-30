@@ -1,0 +1,143 @@
+# @tag: unit, text, font
+# Regression & prevention spec for text_bundled_variable_fonts_default_weight_only_2026-12-23.
+# Verifies that bundled variable fonts beyond Nunito (Caveat, Roboto Slab,
+# Pixelify Sans, Noto Sans Mono, Noto Emoji, Noto Sans SC, and Noto Indic/Arabic
+# variable faces) apply their CSS `wght` axis, round-trip face identities, and
+# produce strictly heavier rendered ink density / distinct metrics across weights.
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.common.encoding.sfnt.{font_face_spec_weight}
+use std.common.encoding.sfnt_instance.{sfnt_face_spec_bytes}
+use std.common.encoding.sfnt_glyf.{SFNT_GLYPH_SELECTOR_CODEPOINT, sfnt_render_glyph_lcd}
+use std.common.encoding.font_registry.{
+    selected_font_asset_face_spec_with_root,
+    selected_font_asset_local_path_for_identity
+}
+use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_identity_for_path}
+use std.nogc_sync_mut.text_layout.font_provider.{
+    browser_font_candidates_for_family,
+    browser_font_family_for_style,
+    browser_font_family_for_css_weight
+}
+use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language}
+
+val CAVEAT_PATH: text = "assets/fonts/google-fonts/ofl/caveat/Caveat[wght].ttf"
+val ROBOTO_SLAB_PATH: text = "assets/fonts/google-fonts/apache/robotoslab/RobotoSlab[wght].ttf"
+val PIXELIFY_PATH: text = "assets/fonts/google-fonts/ofl/pixelifysans/PixelifySans[wght].ttf"
+val NOTO_MONO_PATH: text = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+val NOTO_SC_PATH: text = "assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf"
+val NOTO_DEVA_PATH: text = "assets/fonts/google-fonts/ofl/notosansdevanagari/NotoSansDevanagari[wdth,wght].ttf"
+val NOTO_ARAB_PATH: text = "assets/fonts/google-fonts/ofl/notosansarabic/NotoSansArabic[wdth,wght].ttf"
+val BUNGEE_PATH: text = "assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf"
+val UNIFRAKTUR_PATH: text = "assets/fonts/google-fonts/ofl/unifrakturcook/UnifrakturCook-Bold.ttf"
+
+fn _first_candidate(family: text) -> text:
+    val all = browser_font_candidates_for_family(family)
+    if all.len() == 0: "" else: all[0]
+
+fn _glyph_ink(face: [u8], codepoint: i64, size: i64) -> i64:
+    var sum: i64 = 0
+    if val Some(g) = sfnt_render_glyph_lcd(face, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint, size, 1):
+        for v in g.slg_rgb:
+            sum = sum + (v as i64)
+    sum
+
+describe "bundled variable fonts apply wght axis beyond Nunito":
+    it "routes normal and bold CSS weights to distinct face specs for bundled variable families":
+        val families = [
+            ("Caveat", CAVEAT_PATH),
+            ("Roboto Slab", ROBOTO_SLAB_PATH),
+            ("Pixelify Sans", PIXELIFY_PATH),
+            ("Noto Sans Mono", NOTO_MONO_PATH),
+            ("Noto Sans SC", NOTO_SC_PATH),
+            ("Noto Sans Devanagari", NOTO_DEVA_PATH),
+            ("Noto Sans Arabic", NOTO_ARAB_PATH)
+        ]
+        for pair in families:
+            val family = pair.0
+            val path = pair.1
+            val spec400 = selected_font_asset_face_spec_with_root(path, 400, "")
+            val spec700 = selected_font_asset_face_spec_with_root(path, 700, "")
+            expect(spec400).to_equal(path + "@wght=400")
+            expect(spec700).to_equal(path + "@wght=700")
+            expect(font_face_spec_weight(spec700)).to_equal(700)
+            expect(_first_candidate(family)).to_equal(spec400)
+            expect(_first_candidate(browser_font_family_for_style(family, true, false))).to_equal(spec700)
+            val id700 = selected_font_asset_identity_for_path(spec700)
+            expect(id700.contains("wght=700")).to_equal(true)
+            expect(selected_font_asset_local_path_for_identity(id700)).to_equal(spec700)
+
+    it "keeps static bundled fonts unchanged without adding a wght spec":
+        expect(selected_font_asset_face_spec_with_root(BUNGEE_PATH, 700, "")).to_equal(BUNGEE_PATH)
+        expect(selected_font_asset_face_spec_with_root(UNIFRAKTUR_PATH, 700, "")).to_equal(UNIFRAKTUR_PATH)
+
+    it "renders strictly heavier glyph ink at bold weight for Caveat, Roboto Slab, Pixelify Sans, and Noto Sans Mono":
+        val fonts = [
+            (CAVEAT_PATH, 65),
+            (ROBOTO_SLAB_PATH, 65),
+            (PIXELIFY_PATH, 65),
+            (NOTO_MONO_PATH, 65)
+        ]
+        for entry in fonts:
+            val path = entry.0
+            val cp = entry.1
+            val raw = file_read_bytes(path)
+            val face400 = sfnt_face_spec_bytes(raw, selected_font_asset_face_spec_with_root(path, 400, ""))
+            val face700 = sfnt_face_spec_bytes(raw, selected_font_asset_face_spec_with_root(path, 700, ""))
+            val ink400 = _glyph_ink(face400, cp, 24)
+            val ink700 = _glyph_ink(face700, cp, 24)
+            expect(ink400).to_be_greater_than(0)
+            expect(ink700).to_be_greater_than(ink400)
+
+    it "renders Roboto Slab across 300, 400, 700, and 900 with strictly increasing ink":
+        val raw = file_read_bytes(ROBOTO_SLAB_PATH)
+        val ink300 = _glyph_ink(sfnt_face_spec_bytes(raw, selected_font_asset_face_spec_with_root(ROBOTO_SLAB_PATH, 300, "")), 65, 24)
+        val ink400 = _glyph_ink(sfnt_face_spec_bytes(raw, selected_font_asset_face_spec_with_root(ROBOTO_SLAB_PATH, 400, "")), 65, 24)
+        val ink700 = _glyph_ink(sfnt_face_spec_bytes(raw, selected_font_asset_face_spec_with_root(ROBOTO_SLAB_PATH, 700, "")), 65, 24)
+        val ink900 = _glyph_ink(sfnt_face_spec_bytes(raw, selected_font_asset_face_spec_with_root(ROBOTO_SLAB_PATH, 900, "")), 65, 24)
+        expect(ink300).to_be_greater_than(0)
+        expect(ink400).to_be_greater_than(ink300)
+        expect(ink700).to_be_greater_than(ink400)
+        expect(ink900).to_be_greater_than(ink700)
+
+    it "renders Noto Sans SC at normal 400 heavier than default 100 Thin and 700 heavier than 400":
+        val raw = file_read_bytes(NOTO_SC_PATH)
+        val ink100 = _glyph_ink(raw, 20013, 24)
+        val face400 = sfnt_face_spec_bytes(raw, selected_font_asset_face_spec_with_root(NOTO_SC_PATH, 400, ""))
+        val face700 = sfnt_face_spec_bytes(raw, selected_font_asset_face_spec_with_root(NOTO_SC_PATH, 700, ""))
+        val ink400 = _glyph_ink(face400, 20013, 24)
+        val ink700 = _glyph_ink(face700, 20013, 24)
+        expect(ink100).to_be_greater_than(0)
+        expect(ink400).to_be_greater_than(ink100)
+        expect(ink700).to_be_greater_than(ink400)
+
+    it "renders Noto Sans Devanagari and Noto Sans Arabic heavier at bold 700":
+        val deva_raw = file_read_bytes(NOTO_DEVA_PATH)
+        val deva400 = _glyph_ink(sfnt_face_spec_bytes(deva_raw, selected_font_asset_face_spec_with_root(NOTO_DEVA_PATH, 400, "")), 2309, 24)
+        val deva700 = _glyph_ink(sfnt_face_spec_bytes(deva_raw, selected_font_asset_face_spec_with_root(NOTO_DEVA_PATH, 700, "")), 2309, 24)
+        expect(deva400).to_be_greater_than(0)
+        expect(deva700).to_be_greater_than(deva400)
+
+        val arab_raw = file_read_bytes(NOTO_ARAB_PATH)
+        val arab400 = _glyph_ink(sfnt_face_spec_bytes(arab_raw, selected_font_asset_face_spec_with_root(NOTO_ARAB_PATH, 400, "")), 1575, 24)
+        val arab700 = _glyph_ink(sfnt_face_spec_bytes(arab_raw, selected_font_asset_face_spec_with_root(NOTO_ARAB_PATH, 700, "")), 1575, 24)
+        expect(arab400).to_be_greater_than(0)
+        expect(arab700).to_be_greater_than(arab400)
+
+    it "resolves distinct font identities and measured widths for Caveat and Roboto Slab at 400 vs 700":
+        val cav_reg = resolve_font_metrics_with_language("Caveat", "Hello World", 20, "und")
+        val cav_bold = resolve_font_metrics_with_language(browser_font_family_for_style("Caveat", true, false), "Hello World", 20, "und")
+        expect(cav_reg.valid).to_equal(true)
+        expect(cav_bold.valid).to_equal(true)
+        expect(cav_reg.identity.ends_with(";axes=wght=400")).to_equal(true)
+        expect(cav_bold.identity.ends_with(";axes=wght=700")).to_equal(true)
+        expect(cav_bold.width_milli).to_be_greater_than(cav_reg.width_milli)
+
+        val slab_reg = resolve_font_metrics_with_language("Roboto Slab", "Hello World", 20, "und")
+        val slab_bold = resolve_font_metrics_with_language(browser_font_family_for_css_weight("Roboto Slab", true, 700, false), "Hello World", 20, "und")
+        expect(slab_reg.valid).to_equal(true)
+        expect(slab_bold.valid).to_equal(true)
+        expect(slab_reg.identity.ends_with(";axes=wght=400")).to_equal(true)
+        expect(slab_bold.identity.ends_with(";axes=wght=700")).to_equal(true)
+        expect(slab_bold.width_milli).to_be_greater_than(slab_reg.width_milli)

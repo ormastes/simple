@@ -1,0 +1,243 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: a bare call never names a method
+
+Reproducer and prevention for
+`stage2_interp_free_fn_same_name_as_method_calls_method_2026-12-22`. HIR keeps
+methods in `functions` under their bare name, so the by-name index let a method
+replace the free function of the same name.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.jit_interpreter.{JitInterpreterBackend, JitInterpreterConfig}
+
+fn collide_lower(src: text, name: text) -> HirModule:
+    val module = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    lowering.lower_module(module)
+
+fn collide_text(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+fn collide_run(src: text) -> text:
+    val hir = collide_lower(src, "collide_main")
+    var backend = InterpreterBackendImpl.new()
+    collide_text(backend.interpret_hir_module(hir))
+
+fn collide_run_with_provider(src: text, provider_src: text) -> text:
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    modules["collide_provider"] = parse_full_frontend(provider_src, "collide_provider.spl", "collide_provider", log)
+    modules["collide_main"] = parse_full_frontend(src, "collide_main.spl", "collide_main", log)
+    val sources = [
+        SourceFile(path: "collide_provider.spl", content: provider_src, module_name: "collide_provider"),
+        SourceFile(path: "collide_main.spl", content: src, module_name: "collide_main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var provider_lowering = hirlowering_for_module("collide_provider", surfaces)
+    val provider = provider_lowering.lower_module(modules["collide_provider"])
+    var main_lowering = hirlowering_for_module("collide_main", surfaces)
+    val hir = main_lowering.lower_module(modules["collide_main"])
+    val providers: Dict<text, HirModule> = {"collide_provider": provider}
+    var backend = InterpreterBackendImpl.new()
+    collide_text(backend.interpret_verified_hir_module_with_live_providers(hir, providers))
+
+fn collide_run_jit(src: text) -> text:
+    val hir = collide_lower(src, "collide_main")
+    var backend = JitInterpreterBackend.new(JitInterpreterConfig.interpret_only())
+    collide_text(backend.process_module(hir))
+
+describe "HIR interpreter free function and method with one name":
+    it "runs the free function with a mut array parameter":
+        step("the bug document's program: P only has to exist")
+        val program = r"""class P:
+    n: i64
+    me add(v: i64):
+        self.n = self.n + v
+
+fn add(mut xs: [i64], v: i64):
+    xs.push(v)
+
+fn main() -> i64:
+    var a = [1, 2]
+    add(a, 5)
+    a.len() * 100 + a[2]
+"""
+        expect(collide_run(program)).to_equal("int:305")
+
+    it "runs the free function without mut when the method is a plain fn":
+        val program = r"""class P:
+    n: i64
+    fn add(v: i64) -> i64:
+        self.n + v
+
+fn add(xs: [i64], v: i64) -> i64:
+    xs.len() + v
+
+fn main() -> i64:
+    add([1, 2], 5)
+"""
+        expect(collide_run(program)).to_equal("int:7")
+
+    it "runs the free function when a static fn has its name":
+        val program = r"""struct P:
+    n: i64
+
+impl P:
+    static fn make(v: i64) -> i64:
+        v + 1000
+
+fn make(v: i64) -> i64:
+    v + 1
+
+fn main() -> i64:
+    make(1) * 10000 + P.make(1)
+"""
+        expect(collide_run(program)).to_equal("int:21001")
+
+    it "runs the free function when a trait default method has its name":
+        val program = r"""trait T:
+    fn need() -> i64
+    fn score() -> i64:
+        1000
+
+struct S:
+    k: i64
+
+impl T for S:
+    fn need() -> i64:
+        self.k
+
+fn score() -> i64:
+    3
+
+fn main() -> i64:
+    val s = S(k: 7)
+    score() * 10000 + s.score() + s.need()
+"""
+        expect(collide_run(program)).to_equal("int:31007")
+
+    it "passes the free function, not the method, as a function value":
+        val program = r"""class P:
+    n: i64
+    fn twice(v: i64) -> i64:
+        self.n + v
+
+fn twice(v: i64) -> i64:
+    v * 2
+
+fn apply(f: fn(i64) -> i64, v: i64) -> i64:
+    f(v)
+
+fn main() -> i64:
+    apply(twice, 21)
+"""
+        expect(collide_run(program)).to_equal("int:42")
+
+    it "keeps methods reachable through their receiver":
+        val program = r"""class P:
+    n: i64
+    me add(v: i64):
+        self.n = self.n + v
+    fn get() -> i64:
+        self.n
+    fn both() -> i64:
+        self.get() + get()
+
+class Q:
+    n: i64
+    fn get() -> i64:
+        self.n * 100
+
+fn get() -> i64:
+    3
+
+fn add(a: i64, b: i64) -> i64:
+    a + b
+
+fn main() -> i64:
+    var p = P(n: 1)
+    p.add(4)
+    val q = Q(n: 2)
+    add(p.both(), q.get())
+"""
+        expect(collide_run(program)).to_equal("int:208")
+
+    it "runs an imported free function although the caller has a method of that name":
+        val program = r"""use collide_provider.{area}
+
+class P:
+    n: i64
+    fn area(v: i64) -> i64:
+        self.n + v
+
+fn main() -> i64:
+    area(6)
+"""
+        val provider = r"""pub fn area(v: i64) -> i64:
+    v * 7
+"""
+        expect(collide_run_with_provider(program, provider)).to_equal("int:42")
+
+    it "runs an imported free function although its module has a method of that name":
+        val program = r"""use collide_provider.{area}
+
+fn main() -> i64:
+    area(6)
+"""
+        val provider = r"""class P:
+    n: i64
+    fn area(v: i64) -> i64:
+        self.n + v
+
+pub fn area(v: i64) -> i64:
+    v * 7
+"""
+        expect(collide_run_with_provider(program, provider)).to_equal("int:42")
+
+    it "runs the free main through the JIT entry although a method is named main":
+        val program = r"""fn main() -> i64:
+    11
+
+class App:
+    n: i64
+    fn main() -> i64:
+        7
+"""
+        expect(collide_run_jit(program)).to_equal("int:11")
+
+    it "never takes a method named main for the entry point":
+        val program = r"""class App:
+    n: i64
+    fn main() -> i64:
+        7
+"""
+        expect(collide_run(program)).to_equal("err:module has no main function")
+
+    it "refuses a bare call that only a method could answer":
+        step("the seed reports function `mk` not found")
+        val program = r"""class P:
+    n: i64
+    static fn mk() -> i64:
+        5
+
+fn main() -> i64:
+    mk()
+"""
+        expect(collide_run(program)).to_start_with("err:")

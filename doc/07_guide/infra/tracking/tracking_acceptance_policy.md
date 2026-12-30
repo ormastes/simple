@@ -24,6 +24,7 @@ All automated and manual closures MUST evaluate `tracking_policy_evaluate_accept
    - If `disposition` is `duplicate`, `obsolete`, `invalid`, `wontfix`, or `superseded`:
      - Return **`allowed_non_fix_terminal`**.
      - These dispositions are **not** counted as verified fixes; any residual acceptance criteria on surviving work MUST be transferred separately.
+     - **Split-repo `superseded` provenance & root-cause ownership (§6):** Compiler, toolchain, bootstrap seed, runtime, shared `src/lib/` stdlib, and `ormastes/simple`-owned P5 CI records **stay in `ormastes/simple`**; product-only items move to their canonical satellite repo (`ormastes/simple-os`, `ormastes/simple-ide`, `ormastes/simple-browser`, `ormastes/simple-caret-suite`, `ormastes/simple-spostgre`, `ormastes/svllm`, `ormastes/simple-erp`, `ormastes/simple-payment`, `ormastes/simple-restaurant`, `ormastes/simple.nvim`) via `simple tracking migrate-repo --mode=<plan|export|supersede>` ([repo_split_db_migration.md](repo_split_db_migration.md); receipt e.g. `doc/03_plan/infra/ecosystem_presentation/repo_split_db_migration_receipt_2026-12-22.sdn`). Donor rows preserve original IDs as `status=closed` + `*_disposition=superseded` tombstones pointing to the destination repo's immutable 40-hex GitHub blob URL (`https://github.com/ormastes/<dest_repo>/blob/<40-hex-sha>/doc/08_tracking/...`; for bugs, `.../doc/08_tracking/bug/db/<id>.sdn` enforced fail-closed by `scripts/check/check-bug-close-evidence.shs`; for features, also populate `external_system=github`, `external_id=<dest_repo>:<id>`, `external_url`).
 2. **Step 2 — Applicability Triage Gate:**
    - If `classification.applicability == unknown`:
      - Return **`needs_triage`** (`missing_criteria: ["triage:applicability"]`).
@@ -97,6 +98,11 @@ All automated and manual closures MUST evaluate `tracking_policy_evaluate_accept
 3. **Zero-Execution / Unprovenance Receipts:** Receipts with `executed_count <= 0` (under execution policies), missing `source_sha`, missing `evidence_ref`, or missing `environment_id` fail as `refused_invalid_receipt`.
 4. **Scope / Code Drift:** Editing the item's `applicability` or selector groups, or landing new commits that invalidate the tested `source_sha`, marks prior receipts `stale` until re-verified.
 5. **Release Qualification Independence:** `allowed_common_global` closes the individual tracking item under the common-fix lane, **never** waives platform-specific release qualification suites (Linux, Windows, macOS, FreeBSD, SimpleOS) required by `/release`.
+
+### 4.3 Storage Seals, Sharding & Gate Invariants
+- **Bug DB (`doc/08_tracking/bug/`):** `bug_db.sdn` is **frozen legacy forever** (never append, edit, or prune). Canonical mutable records live in per-bug shards `doc/08_tracking/bug/db/<bug_id>.sdn` (exactly one `*.xxh3_*.csm` sidecar per shard; reseal via `sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/bug/db/<bug_id>.sdn`; overrides matching legacy `id` on load per `src/lib/nogc_sync_mut/database/bug.spl`, while canonical totals load `bug_db.sdn` + shard overrides).
+- **TODO & Feature DBs:** `doc/08_tracking/todo/todo_db.sdn` carries one `.xxh3_*.csm` sidecar (`reseal-sdn-crc32.shs`); `doc/08_tracking/feature/feature_db.sdn` carries the frozen 27-col `features` table + 8 `feature_*` v2 side tables and currently **no** `.csm` sidecar. **Never renumber or delete** numeric TODO IDs or feature IDs.
+- **Required tracking gates:** `scripts/check/check-sdn-crc32-sealed.shs`, `scripts/check/check-sdn-row-shape.shs`, `scripts/check/check-tracking-db-unique-ids.shs`, `scripts/check/check-bug-close-evidence.shs`, `scripts/check/check-bug-status-consistency.shs`, and `scripts/check/bug-db-shard.shs check`.
 
 ---
 

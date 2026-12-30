@@ -84,6 +84,12 @@ extern fn rt_hal_buffer_access_consume_v3(
     trace_identity_lo: i64, trace_cursor: i64,
     generation: i64, result_capacity: i64, result_length: i64) -> i32
 
+@unsafe(reason: "native bytes-basis discriminator returns logical byte count or -1 for nonpacked backing", capabilities: [ffi])
+extern fn rt_array_bytes_basis_len(data: [u8]) -> i64
+
+@unsafe(reason: "native bytes-basis address returns contiguous packed byte pointer or 0 for nonpacked backing", capabilities: [ffi, raw_ptr])
+extern fn rt_array_bytes_basis_ptr(data: [u8]) -> i64
+
 fn rt_hal_buffer_status_v3(code: i32) -> RtHalBufferStatusV3:
     if code == 0: return RtHalBufferStatusV3.Ok
     if code == 2: return RtHalBufferStatusV3.State
@@ -488,6 +494,31 @@ fn hal_random_fill_buffer_v3(access_generation: i64, fixture_id: i64, captured_s
             access_generation, captured_length, output_capacity): return 1
     _hal_random_fill_buffer_v3_raw(access_generation, fixture_id, captured_status, error_domain, error_code, error_detail, captured, captured_length, output, output_capacity, trace_identity_hi, trace_identity_lo, trace_cursor, trace_length, trace_capacity)
 
+# Raw C buffer dispatch requires packed byte storage (1 byte per element).
+# Unpacked [u8] arrays hold 8-byte tagged words; reading or memmove-writing
+# through their raw data pointer would read/corrupt tagged slots.
+fn _rt_hal_buffer_packed_ok_v3(bytes: [u8], require_nonempty: bool) -> bool:
+    val length = bytes.len()
+    if length < 0 or length > RT_HAL_BUFFER_MAX_BYTES_V3: return false
+    if require_nonempty and length == 0: return false
+    val basis_len = unsafe(capabilities: [ffi]):
+        rt_array_bytes_basis_len(bytes)
+    if basis_len != length: return false
+    if length == 0: return true
+    val basis_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_array_bytes_basis_ptr(bytes)
+    basis_ptr != 0
+
+@unsafe(reason: "borrows validated packed byte-array storage for one synchronous HAL buffer call", capabilities: [ffi, raw_ptr])
+fn _rt_hal_buffer_packed_ptr_v3(bytes: [u8]) -> i64:
+    val length = bytes.len()
+    if length <= 0 or length > RT_HAL_BUFFER_MAX_BYTES_V3: return 0
+    val basis_len = unsafe(capabilities: [ffi]):
+        rt_array_bytes_basis_len(bytes)
+    if basis_len != length: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_array_bytes_basis_ptr(bytes)
+
 # Untagged production entry points.  Each owns the complete transition from a
 # planned instruction through physical execution and one-shot tagged replay.
 # The captured pointer is derived from the same array passed to the executor,
@@ -498,16 +529,21 @@ fn hal_file_read_buffer_executed_v3(owner: RtHalBufferExecutedAccessOwnerV3,
         argument_bytes: [u8], captured_bytes: [u8], output_bytes: [u8],
         trace_identity_hi: i64, trace_identity_lo: i64,
         trace_cursor: i64, trace_length: i64, trace_capacity: i64) -> i32:
-    if output_bytes.len() <= 0
-            or output_bytes.len() > RT_HAL_BUFFER_MAX_BYTES_V3: return 1
+    if not _rt_hal_buffer_packed_ok_v3(captured_bytes, false)
+            or not _rt_hal_buffer_packed_ok_v3(output_bytes, true): return 1
     val executed = owner.execute(1001, extraction, executor, policy,
         argument_bytes, captured_bytes, trace_identity_hi, trace_identity_lo,
         trace_cursor, trace_length, trace_capacity)
     if executed.0 <= 0: return 1
+    val captured_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(captured_bytes)
+    val output_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(output_bytes)
+    if output_ptr == 0 or (executed.1 > 0 and captured_ptr == 0): return 1
     hal_file_read_buffer_v3(executed.0, extraction.instruction.invocation_id,
         0, 0, 0, 0,
-        captured_bytes.ptr(), executed.1,
-        output_bytes.ptr() as *mut u8, output_bytes.len(), trace_identity_hi,
+        captured_ptr as *u8, executed.1,
+        output_ptr as *mut u8, output_bytes.len(), trace_identity_hi,
         trace_identity_lo, trace_cursor, trace_length, trace_capacity)
 
 fn hal_stream_read_buffer_executed_v3(owner: RtHalBufferExecutedAccessOwnerV3,
@@ -516,16 +552,21 @@ fn hal_stream_read_buffer_executed_v3(owner: RtHalBufferExecutedAccessOwnerV3,
         argument_bytes: [u8], captured_bytes: [u8], output_bytes: [u8],
         trace_identity_hi: i64, trace_identity_lo: i64,
         trace_cursor: i64, trace_length: i64, trace_capacity: i64) -> i32:
-    if output_bytes.len() <= 0
-            or output_bytes.len() > RT_HAL_BUFFER_MAX_BYTES_V3: return 1
+    if not _rt_hal_buffer_packed_ok_v3(captured_bytes, false)
+            or not _rt_hal_buffer_packed_ok_v3(output_bytes, true): return 1
     val executed = owner.execute(1004, extraction, executor, policy,
         argument_bytes, captured_bytes, trace_identity_hi, trace_identity_lo,
         trace_cursor, trace_length, trace_capacity)
     if executed.0 <= 0: return 1
+    val captured_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(captured_bytes)
+    val output_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(output_bytes)
+    if output_ptr == 0 or (executed.1 > 0 and captured_ptr == 0): return 1
     hal_stream_read_buffer_v3(executed.0, extraction.instruction.invocation_id,
         0, 0, 0, 0,
-        captured_bytes.ptr(), executed.1,
-        output_bytes.ptr() as *mut u8, output_bytes.len(), trace_identity_hi,
+        captured_ptr as *u8, executed.1,
+        output_ptr as *mut u8, output_bytes.len(), trace_identity_hi,
         trace_identity_lo, trace_cursor, trace_length, trace_capacity)
 
 fn hal_stream_write_buffer_executed_v3(owner: RtHalBufferExecutedAccessOwnerV3,
@@ -534,16 +575,21 @@ fn hal_stream_write_buffer_executed_v3(owner: RtHalBufferExecutedAccessOwnerV3,
         argument_bytes: [u8], captured_bytes: [u8], output_bytes: [u8],
         trace_identity_hi: i64, trace_identity_lo: i64,
         trace_cursor: i64, trace_length: i64, trace_capacity: i64) -> i32:
-    if output_bytes.len() <= 0
-            or output_bytes.len() > RT_HAL_BUFFER_MAX_BYTES_V3: return 1
+    if not _rt_hal_buffer_packed_ok_v3(captured_bytes, false)
+            or not _rt_hal_buffer_packed_ok_v3(output_bytes, true): return 1
     val executed = owner.execute(1005, extraction, executor, policy,
         argument_bytes, captured_bytes, trace_identity_hi, trace_identity_lo,
         trace_cursor, trace_length, trace_capacity)
     if executed.0 <= 0: return 1
+    val captured_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(captured_bytes)
+    val output_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(output_bytes)
+    if output_ptr == 0 or (executed.1 > 0 and captured_ptr == 0): return 1
     hal_stream_write_buffer_v3(executed.0, extraction.instruction.invocation_id,
         0, 0, 0, 0,
-        captured_bytes.ptr(), executed.1,
-        output_bytes.ptr() as *mut u8, output_bytes.len(), trace_identity_hi,
+        captured_ptr as *u8, executed.1,
+        output_ptr as *mut u8, output_bytes.len(), trace_identity_hi,
         trace_identity_lo, trace_cursor, trace_length, trace_capacity)
 
 fn hal_environment_get_buffer_executed_v3(owner: RtHalBufferExecutedAccessOwnerV3,
@@ -552,16 +598,21 @@ fn hal_environment_get_buffer_executed_v3(owner: RtHalBufferExecutedAccessOwnerV
         argument_bytes: [u8], captured_bytes: [u8], output_bytes: [u8],
         trace_identity_hi: i64, trace_identity_lo: i64,
         trace_cursor: i64, trace_length: i64, trace_capacity: i64) -> i32:
-    if output_bytes.len() <= 0
-            or output_bytes.len() > RT_HAL_BUFFER_MAX_BYTES_V3: return 1
+    if not _rt_hal_buffer_packed_ok_v3(captured_bytes, false)
+            or not _rt_hal_buffer_packed_ok_v3(output_bytes, true): return 1
     val executed = owner.execute(102, extraction, executor, policy,
         argument_bytes, captured_bytes, trace_identity_hi, trace_identity_lo,
         trace_cursor, trace_length, trace_capacity)
     if executed.0 <= 0: return 1
+    val captured_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(captured_bytes)
+    val output_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(output_bytes)
+    if output_ptr == 0 or (executed.1 > 0 and captured_ptr == 0): return 1
     hal_environment_get_buffer_v3(executed.0,
         extraction.instruction.invocation_id, 0, 0,
-        0, 0, captured_bytes.ptr(),
-        executed.1, output_bytes.ptr() as *mut u8,
+        0, 0, captured_ptr as *u8,
+        executed.1, output_ptr as *mut u8,
         output_bytes.len(), trace_identity_hi, trace_identity_lo, trace_cursor,
         trace_length, trace_capacity)
 
@@ -571,16 +622,21 @@ fn hal_random_fill_buffer_executed_v3(owner: RtHalBufferExecutedAccessOwnerV3,
         argument_bytes: [u8], captured_bytes: [u8], output_bytes: [u8],
         trace_identity_hi: i64, trace_identity_lo: i64,
         trace_cursor: i64, trace_length: i64, trace_capacity: i64) -> i32:
-    if output_bytes.len() <= 0
-            or output_bytes.len() > RT_HAL_BUFFER_MAX_BYTES_V3: return 1
+    if not _rt_hal_buffer_packed_ok_v3(captured_bytes, false)
+            or not _rt_hal_buffer_packed_ok_v3(output_bytes, true): return 1
     val executed = owner.execute(1011, extraction, executor, policy,
         argument_bytes, captured_bytes, trace_identity_hi, trace_identity_lo,
         trace_cursor, trace_length, trace_capacity)
     if executed.0 <= 0: return 1
+    val captured_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(captured_bytes)
+    val output_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _rt_hal_buffer_packed_ptr_v3(output_bytes)
+    if output_ptr == 0 or (executed.1 > 0 and captured_ptr == 0): return 1
     hal_random_fill_buffer_v3(executed.0, extraction.instruction.invocation_id,
         0, 0, 0, 0,
-        captured_bytes.ptr(), executed.1,
-        output_bytes.ptr() as *mut u8, output_bytes.len(), trace_identity_hi,
+        captured_ptr as *u8, executed.1,
+        output_ptr as *mut u8, output_bytes.len(), trace_identity_hi,
         trace_identity_lo, trace_cursor, trace_length, trace_capacity)
 
 export RT_HAL_BUFFER_MAX_BYTES_V3

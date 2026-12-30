@@ -1,0 +1,145 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# An operand read from a tuple, a branch or `??` keeps its integer type
+
+`(t.0 + t.1)`, `((if c: a else: b) + 1i32)` and `((o ?? 0i32) + 1i32)` did not
+wrap on the HIR interpreter, `>>` of a u64 read the same way filled with the
+sign, and native code did not wrap the `??` form.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run. The expected values are those of the Rust seed, except for the
+shift of a u64 tuple slot: the seed fills with the sign there, the spec does not.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn uo_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "uo.spl", "uo", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("uo.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn uo_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/untyped_operand_width"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    # Stand-ins for the Option runtime: a box is a 16-byte cell tagged 1.
+    val runtime = "#include <stdlib.h>\nlong long rt_enum_new(int id, int d, long long p) \{ long long *b = aligned_alloc(16, 16); b[0] = d; b[1] = p; return (long long)b | 1; \}\n" +
+        "int rt_is_some(long long v) \{ return v != 3 && v != 0 && !((v & 15) == 1 && *(long long *)(v & ~15LL) == 1); \}\nint rt_is_none(long long v) \{ return !rt_is_some(v); \}\n" +
+        "long long rt_unwrap_or_self(long long v) \{ return (v & 15) == 1 ? ((long long *)(v & ~15LL))[1] : v; \}\n" +
+        "void *rt_alloc(long long n) \{ return aligned_alloc(16, (n + 15) & ~15LL); \}\nlong long rt_string_new_literal(char *s, long long n) \{ return (long long)s; \}\nlong long rt_value_as_u64(long long v) \{ return v; \}\nlong long rt_value_u64(long long v) \{ return v; \}\n"
+    val entry = "#include <stdio.h>\n" + runtime + "extern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn uo_both(name: text, functions: text, answers: [text]) -> text:
+    uo_both_at(name, functions, answers, OptLevel.NoOpt)
+
+fn uo_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    program = program + "    0 - 1\n\n"
+    uo_interpret(program + line + "\"\n") + " | " + uo_native(program, name, answers.len(), level)
+
+
+fn uo_twice(expected: text) -> text:
+    expected + " | " + expected
+
+val UO_MIN = "-2147483648"
+val UO_BIG = "18446744073709551615u64"
+
+describe "integer operand without a type of its own":
+    it "wraps the slots of a tuple":
+        val functions = "fn slot(a: i32) -> i64:\n    val t = (a, 1i32)\n    (t.0 + t.1) as i64\n\n" +
+            "fn byte(a: u8) -> i64:\n    val t = (\"x\", a)\n    (t.1 + 1u8) as i64\n\n" +
+            "fn direct(a: i32) -> i64:\n    ((a, 1i32).0 + 1i32) as i64\n\n" +
+            "fn wide(a: i32) -> i64:\n    val t = (a as i64, 1)\n    t.0 + t.1\n\n"
+        expect(uo_both("uo_tuple", functions, ["slot(2147483647i32)", "byte(255u8)", "direct(2147483647i32)", "wide(2147483647i32)"])).to_equal(uo_twice(UO_MIN + " 0 " + UO_MIN + " 2147483648"))
+
+    it "wraps the value of a branch":
+        val functions = "fn br(a: i32, c: bool) -> i64:\n    ((if c: a else: 0i32) + 1i32) as i64\n\n" +
+            "fn bound(a: i32, c: bool) -> i64:\n    val x = if c: a else: 0i32\n    (x + 1i32) as i64\n\n" +
+            "fn chain(a: i32, k: i64) -> i64:\n    ((if k == 1: 0i32 elif k == 2: a else: 5i32) + 1i32) as i64\n\n" +
+            "fn mixed(a: i32, b: i64, c: bool) -> i64:\n    (if c: a as i64 else: b) + 1\n\n"
+        expect(uo_both("uo_branch", functions, ["br(2147483647i32, true)", "bound(2147483647i32, true)", "chain(2147483647i32, 2)", "chain(2147483647i32, 3)", "mixed(2147483647i32, 4, true)"])).to_equal(uo_twice(UO_MIN + " " + UO_MIN + " " + UO_MIN + " 6 2147483648"))
+
+    it "wraps the value of `??`":
+        val functions = "fn opt(o: i32?) -> i64:\n    ((o ?? 0i32) + 1i32) as i64\n\n" +
+            "fn bound(o: i32?) -> i64:\n    val x = o ?? 0i32\n    (x + 1i32) as i64\n\n" +
+            "fn plain(o: u8?) -> i64:\n    ((o ?? 0) + 1u8) as i64\n\n" +
+            "fn named(o: i32?, d: i32) -> i64:\n    ((o ?? d) + 1i32) as i64\n\n" +
+            "fn wide(o: i64?) -> i64:\n    (o ?? 0) + 1\n\n"
+        expect(uo_both("uo_coalesce", functions, ["opt(2147483647i32)", "opt(None)", "bound(2147483647i32)", "plain(255u8)", "named(None, 2147483647i32)", "wide(2147483647)"])).to_equal(uo_twice(UO_MIN + " 1 " + UO_MIN + " 0 " + UO_MIN + " 2147483648"))
+
+    it "wraps a chain of `??`":
+        val functions = "fn chain(a: i32?, b: i32?) -> i64:\n    ((a ?? b ?? 9i32) + 1i32) as i64\n\n"
+        expect(uo_both("uo_chain", functions, ["chain(2147483647i32, None)", "chain(None, 2147483647i32)", "chain(None, None)"])).to_equal(uo_twice(UO_MIN + " " + UO_MIN + " 10"))
+
+    it "shifts a u64 right without its sign":
+        val functions = "fn tup(a: u64) -> i64:\n    val t = (a, 1u64)\n    (t.0 >> 60u64) as i64\n\n" +
+            "fn br(a: u64, c: bool) -> i64:\n    ((if c: a else: 0u64) >> 60u64) as i64\n\n" +
+            "fn opt(o: u64?) -> i64:\n    ((o ?? 0u64) >> 60u64) as i64\n\n" +
+            "fn signed(a: i64, c: bool) -> i64:\n    (if c: a else: 0) >> 1\n\n"
+        expect(uo_both("uo_shift", functions, ["tup(" + UO_BIG + ")", "br(" + UO_BIG + ", true)", "opt(" + UO_BIG + ")", "signed(-8, true)"])).to_equal(uo_twice("15 15 15 -4"))
+
+    it "wraps `??` over a builtin optional read on the interpreter":
+        val functions = "fn lookup(k: text) -> i64:\n    var d: Dict<text, i32> = \{\}\n    d[\"a\"] = 2147483647i32\n    ((d.get(k) ?? 4i32) + 1i32) as i64\n\n" +
+            "fn first(a: i32) -> i64:\n    val xs: [i32] = [a, 3i32]\n    ((xs.first() ?? 0i32) + 1i32) as i64\n\n"
+        expect(uo_interpret(functions + "fn main() -> text:\n    \"\{lookup(\"a\")\} \{lookup(\"b\")\} \{first(2147483647i32)\}\"\n")).to_equal(UO_MIN + " 5 " + UO_MIN)

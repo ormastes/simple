@@ -1,0 +1,78 @@
+# @cover src/compiler/10.frontend/core/string_interpolation_expand.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for native_interpolation_width_hole_prints_as_written_2026-12-26:
+Verifies that all width/alignment/zero-pad spec shapes stay literal and warn
+with `W-STR-BRACE-001` naming `std.common.format`, while neighbouring valid
+interpolations (`{a}`, `{a:?}`, `{b}`) continue interpolating natively and
+benign CSS/JSON colon braces (`{color:#fff}`, `{a:1}`) stay literal without
+format-spec warnings.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.core.string_interpolation_expand.{
+    parse_string_interpolation_regions,
+    decode_interpolation_brace_escapes,
+    interp_brace_warnings_reset,
+    interp_brace_warning_count,
+    interp_brace_warning_at,
+    interp_expr_hole_warnings_get
+}
+use test.helpers.native_program_run.{native_program_output}
+
+val LB = "{"
+val RB = "}"
+
+val NATIVE_PREV_SRC =
+    "fn mk_int(ok: bool) -> Result<i64, text>:\n" +
+    "    if ok:\n" +
+    "        return Ok(7)\n" +
+    "    Err(\"bad\")\n" +
+    "fn main():\n" +
+    "    val a: Result<i64, text> = mk_int(true)\n" +
+    "    val b: Result<i64, text> = mk_int(false)\n" +
+    "    val s = \"hi\"\n" +
+    "    val n = 42\n" +
+    "    print \"mix=\{a\} [\{a:>16\}] \{b\} \{a:?\}\"\n" +
+    "    print \"align=[\{s:>6\}][\{s:<6\}][\{s:^6\}][\{n:05\}]\"\n" +
+    "    print \"benign=\{color:#fff\} \{a:1\} \{n\}\"\n"
+
+describe "interpolation width hole unified rule prevention (2026-12-26)":
+    it "warns with W-STR-BRACE-001 on every width/alignment/zero-pad shape and stays quiet on benign colon braces":
+        val warm = parse_and_build_module("fn _w_prev() -> i64:\n    1\n", "width_prev_warm.spl")
+        expect(warm.functions.contains("_w_prev")).to_equal(true)
+        val width_specs = ["a:>16", "s:>6", "s:<6", "s:^6", "s:*^10", "n:05", "n:5d"]
+        for spec in width_specs:
+            val hole = LB + spec + RB
+            interp_brace_warnings_reset()
+            val (rw, parts) = parse_string_interpolation_regions(hole)
+            expect(parts.len()).to_equal(0)
+            expect(decode_interpolation_brace_escapes(rw)).to_equal(hole)
+            expect(interp_brace_warning_count()).to_equal(1)
+            expect(interp_brace_warning_at(0)).to_contain("W-STR-BRACE-001")
+            expect(interp_brace_warning_at(0)).to_contain("std.common.format")
+            val stderr_warns = interp_expr_hole_warnings_get()
+            expect(stderr_warns.len()).to_equal(1)
+            expect(stderr_warns[0]).to_contain("std.common.format")
+        val benign_shapes = ["color:#fff", "a:1"]
+        for benign in benign_shapes:
+            val hole = LB + benign + RB
+            interp_brace_warnings_reset()
+            val (rw, parts) = parse_string_interpolation_regions(hole)
+            expect(parts.len()).to_equal(0)
+            expect(decode_interpolation_brace_escapes(rw)).to_equal(hole)
+            expect(interp_expr_hole_warnings_get().len()).to_equal(0)
+
+    if host_os() != "linux":
+        skip("keeps width/alignment holes literal while interpolating adjacent holes natively", "the link line uses Linux linker flags")
+    else:
+        it "keeps width/alignment holes literal while interpolating adjacent holes natively":
+            val expected =
+                "mix=Result::Ok(7) [" + LB + "a:>16" + RB + "] Result::Err(bad) Result::Ok(7)\n" +
+                "align=[" + LB + "s:>6" + RB + "][" + LB + "s:<6" + RB + "][" + LB + "s:^6" + RB + "][" + LB + "n:05" + RB + "]\n" +
+                "benign=" + LB + "color:#fff" + RB + " " + LB + "a:1" + RB + " 42\n"
+            expect(native_program_output(NATIVE_PREV_SRC, "interp_width_hole_prev")).to_equal(expected)

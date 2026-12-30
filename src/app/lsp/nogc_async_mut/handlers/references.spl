@@ -4,7 +4,11 @@
 import app.lsp.nogc_async_mut.protocol as protocol
 import app.lsp.nogc_async_mut.transport as transport
 use compiler.treesitter.{TreeSitter, OutlineModule, ParseError}
+use app.lsp.nogc_sync_mut.handlers.tree_walk.{tree_node_ids}
 # LIMITATION: Awaiting tree-sitter satellite SFFI
+
+val _REFERENCES_MAX_TREE_DEPTH: i64 = 512
+val _REFERENCES_MAX_COUNT: i64 = 10000
 
 # Reference location
 class Reference:
@@ -26,7 +30,9 @@ fn find_node_at_position(tree: Tree, line: Int, column: Int) -> Option<Node>:
             return false
         true
 
-    fn traverse(node_id: NodeId, best: Option<Node>) -> Option<Node>:
+    fn traverse(node_id: NodeId, best: Option<Node>, depth: i64) -> Option<Node>:
+        if depth > _REFERENCES_MAX_TREE_DEPTH:
+            return best
         match tree.arena.get(node_id):
             case None:
                 best
@@ -35,20 +41,22 @@ fn find_node_at_position(tree: Tree, line: Int, column: Int) -> Option<Node>:
                     return best
                 var new_best = Some(node)
                 for child_id in node.children:
-                    new_best = traverse(child_id, new_best)
+                    new_best = traverse(child_id, new_best, depth + 1)
                 new_best
 
-    traverse(tree.root_node, nil)
+    traverse(tree.root_node, nil, 0)
 
 # Find all references to a symbol in the tree
 fn find_all_references(tree: Tree, symbol_name: String, include_declaration: Bool) -> [Reference]:
     var references: [Reference] = []
 
     # Traverse tree and collect all identifier nodes matching symbol_name
-    fn traverse(node_id: NodeId):
+    for node_id in tree_node_ids(tree):
+        if references.len() >= _REFERENCES_MAX_COUNT:
+            break
         match tree.arena.get(node_id):
             case None:
-                return
+                continue
             case Some(node):
                 # Check if this node is a reference to the symbol
                 val is_reference = match node.kind:
@@ -66,11 +74,6 @@ fn find_all_references(tree: Tree, symbol_name: String, include_declaration: Boo
                         val ref = Reference.new(node.span, node_id, context)
                         references.push(ref)
 
-                # Traverse children
-                for child_id in node.children:
-                    traverse(child_id)
-
-    traverse(tree.root_node)
     references
 
 # Determine if an identifier is a definition or reference
@@ -145,7 +148,9 @@ fn determine_context(tree: Tree, identifier_id: NodeId) -> String:
 
 # Find parent node of a given node (simplified - O(n) search)
 fn find_parent(tree: Tree, target_id: NodeId) -> Option<NodeId>:
-    fn search(node_id: NodeId) -> Option<NodeId>:
+    fn search(node_id: NodeId, depth: i64) -> Option<NodeId>:
+        if depth > _REFERENCES_MAX_TREE_DEPTH:
+            return None
         match tree.arena.get(node_id):
             case None:
                 nil
@@ -157,7 +162,7 @@ fn find_parent(tree: Tree, target_id: NodeId) -> Option<NodeId>:
 
                 # Recursively search children
                 for child_id in node.children:
-                    match search(child_id):
+                    match search(child_id, depth + 1):
                         case Some(parent):
                             return Some(parent)
                         case None:
@@ -165,7 +170,7 @@ fn find_parent(tree: Tree, target_id: NodeId) -> Option<NodeId>:
 
                 nil
 
-    search(tree.root_node)
+    search(tree.root_node, 0)
 
 # Convert references to LSP locations
 fn references_to_locations(references: [Reference]) -> [Dict]:
@@ -238,7 +243,9 @@ fn find_scope(tree: Tree, target_id: NodeId) -> Option<Scope>:
     # Find parent nodes that define scopes
     val scope_kinds = ["function_def", "class_def", "struct_def", "impl_block", "module", "block"]
 
-    fn find_scope_ancestor(node_id: NodeId) -> Option<Scope>:
+    fn find_scope_ancestor(node_id: NodeId, depth: i64) -> Option<Scope>:
+        if depth > _REFERENCES_MAX_TREE_DEPTH:
+            return None
         match tree.arena.get(node_id):
             nil:
                 nil
@@ -257,7 +264,7 @@ fn find_scope(tree: Tree, target_id: NodeId) -> Option<Scope>:
                 for child_id in node.children:
                     if contains_node(tree, subtree_id=child_id, target_id=target_id):
                         # Recurse into this subtree
-                        match find_scope_ancestor(child_id):
+                        match find_scope_ancestor(child_id, depth + 1):
                             Some(scope):
                                 return Some(scope)
                             nil:
@@ -267,21 +274,24 @@ fn find_scope(tree: Tree, target_id: NodeId) -> Option<Scope>:
                 nil
 
     # Start from root and find the innermost scope containing target
-    find_scope_ancestor(tree.root_node)
+    find_scope_ancestor(tree.root_node, 0)
 
 # Check if a subtree contains a specific node
 fn contains_node(tree: Tree, subtree_id: NodeId, target_id: NodeId) -> Bool:
-    if subtree_id == target_id:
-        return true
-
-    match tree.arena.get(subtree_id):
-        nil:
-            false
-        Some(node):
-            for child_id in node.children:
-                if contains_node(tree, subtree_id=child_id, target_id=target_id):
-                    return true
-            false
+    fn walk(node_id: NodeId, depth: i64) -> Bool:
+        if depth > _REFERENCES_MAX_TREE_DEPTH:
+            return false
+        if node_id == target_id:
+            return true
+        match tree.arena.get(node_id):
+            nil:
+                false
+            Some(node):
+                for child_id in node.children:
+                    if walk(child_id, depth + 1):
+                        return true
+                false
+    walk(subtree_id, 0)
 
 # Check if a reference is in the same scope or a child scope
 fn is_in_scope_or_child(ref_scope: Option<Scope>, original_scope: Option<Scope>, tree: Tree, ref_node_id: NodeId) -> Bool:

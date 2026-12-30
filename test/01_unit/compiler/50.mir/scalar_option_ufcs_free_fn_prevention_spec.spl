@@ -1,0 +1,122 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: scalar and Optional UFCS edge cases and precedence
+
+Prevention coverage for:
+`free_function_as_method_of_scalar_unresolved_2026-12-25`
+
+Covers:
+- generic free functions invoked via UFCS on scalar receivers (`y.mirror()`),
+- `f64?` optional UFCS (`fn floor(o: f64?) -> i64`) handing the option itself
+  while plain `f64.floor()` still uses the builtin,
+- `i64?` with a plain-scalar free fn (`fn twice(n: i64) -> i64`) opening a
+  present `Some(3)` to `6` and stopping on `None` instead of passing `None` to
+  an `i64` parameter,
+- free function with default trailing parameter called via scalar UFCS.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn ufp_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "ufp.spl", "ufp", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("ufp.spl")
+    val hir = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn ufp_mir_errors(source: text) -> text:
+    val ast = parse_full_frontend(source, "ufp_m.spl", "ufp_m", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("ufp_m.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for err in hir_lowering.errors:
+        return "hir: " + err.message
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val _ = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        return "mir: " + err.message
+    ""
+
+val UFP_GENERIC_DEFAULT_SRC = "fn mirror<T>(x: T) -> T:\n" +
+    "    x\n" +
+    "\n" +
+    "fn bump(n: i64, by: i64 = 10) -> i64:\n" +
+    "    n + by\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    val y: i64 = 5\n" +
+    "    val a = y.mirror()\n" +
+    "    val b = y.bump()\n" +
+    "    val c = y.bump(2)\n" +
+    "    \"\{a\} \{b\} \{c\}\"\n"
+
+val UFP_F64_OPT_SRC = "fn floor(o: f64?) -> i64:\n" +
+    "    match o:\n" +
+    "        case Some(v): 200 + (v as i64)\n" +
+    "        case None: -9\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    val a: f64? = Some(3.9)\n" +
+    "    val b: f64? = None\n" +
+    "    val plain: f64 = 3.9\n" +
+    "    \"\{a.floor()\} \{b.floor()\} \{plain.floor() as i64\}\"\n"
+
+val UFP_OPT_SCALAR_OPEN_SRC = "fn twice(n: i64) -> i64:\n" +
+    "    n * 2\n" +
+    "\n" +
+    "fn main() -> i64:\n" +
+    "    val x: i64? = Some(4)\n" +
+    "    x.twice()\n"
+
+val UFP_OPT_SCALAR_NONE_SRC = "fn twice(n: i64) -> i64:\n" +
+    "    n * 2\n" +
+    "\n" +
+    "fn main() -> i64:\n" +
+    "    val x: i64? = None\n" +
+    "    x.twice()\n"
+
+describe "scalar and Optional UFCS prevention":
+    it "resolves generic free fn and defaulted-parameter scalar UFCS in interpreter and MIR":
+        step("y.mirror() and y.bump() / y.bump(2) lower cleanly and return expected values")
+        expect(ufp_interp(UFP_GENERIC_DEFAULT_SRC)).to_equal("5 15 7")
+        expect(ufp_mir_errors(UFP_GENERIC_DEFAULT_SRC)).to_equal("")
+
+    it "hands f64? option to free fn floor(o: f64?) while preserving builtin f64.floor()":
+        step("Some(3.9) -> 203, None -> -9, plain 3.9.floor() -> 3")
+        expect(ufp_interp(UFP_F64_OPT_SRC)).to_equal("203 -9 3")
+        expect(ufp_mir_errors(UFP_F64_OPT_SRC)).to_equal("")
+
+    it "opens present i64? for plain scalar UFCS and refuses passing None as i64":
+        step("Some(4).twice() == 8; None.twice() errors instead of calling twice with None")
+        expect(ufp_interp(UFP_OPT_SCALAR_OPEN_SRC)).to_equal("8")
+        expect(ufp_mir_errors(UFP_OPT_SCALAR_OPEN_SRC)).to_equal("")
+        expect(ufp_interp(UFP_OPT_SCALAR_NONE_SRC)).to_start_with("error: ")

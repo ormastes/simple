@@ -32,6 +32,7 @@ use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
 use common.window_protocol.geometry.{Size}
 
 var _failures = 0
+val GPU_OFFLOAD_STAGES: [text] = ["all", "parity", "gradient_rect", "rounded_rect", "indexed_fill", "image", "text_edge", "text_heavy", "wm", "perf-small", "perf-big"]
 
 # ---------------------------------------------------------------------------
 # Canonical GUI paint scenes (shared by CPU and Metal so the scene is identical)
@@ -515,35 +516,44 @@ fn _wm_test_window(id: i64, title: text, x: i32, y: i32, w: i32, h: i32, focused
     )
 
 # Render ONE composed WM frame (chrome + two app windows + taskbar) on the
-# named Engine2D backend and return the COMPOSITOR: pixels must be read
-# through comp.backend, NOT a local backend binding — mutations through
-# comp.backend do not write back into the local copy (value semantics; same
-# trap documented in wm_gui_window_drawing_evidence.spl).
-fn wm_composite_frame(w: i32, h: i32, backend_name: text) -> HostCompositor:
-    val backend = Engine2dCompositorBackend.create_named(w, h, backend_name)
+# given backend. comp.backend is a trait object with no pixel access in native
+# code, so the caller keeps the concrete backend (a class, hence the same
+# object; HostCompositor.new_headless does the same) and reads through that.
+fn wm_composite_frame(backend: Engine2dCompositorBackend, w: i32, h: i32):
     var comp = HostCompositor.new(backend, Size(width: w.to_u64(), height: h.to_u64()))
     comp.windows = [
         _wm_test_window(1, "Alpha", 24, 20, 200, 160, false),
         _wm_test_window(2, "Beta", 140, 96, 220, 170, true)
     ]
     comp.render_frame()
-    comp
+
+# A frame that never reached the backend is uniform; two of those would match.
+fn _wm_frame_painted(px: [u32]) -> bool:
+    for p in px:
+        if p != px[0]:
+            return true
+    false
 
 fn wm_parity(w: i32, h: i32):
     host_wm_force_direct_chrome(true)
     val t0 = time_now_micros()
-    var cpu_comp = wm_composite_frame(w, h, "software")
+    var cpu_backend = Engine2dCompositorBackend.create_named(w, h, "software")
+    wm_composite_frame(cpu_backend, w, h)
     val t1 = time_now_micros()
     print "stage-time wm_cpu_frame_us={t1 - t0}"
-    var metal_comp = wm_composite_frame(w, h, "metal")
+    var metal_backend = Engine2dCompositorBackend.create_named(w, h, "metal")
+    wm_composite_frame(metal_backend, w, h)
     val t2 = time_now_micros()
     print "stage-time wm_metal_frame_us={t2 - t1}"
-    val cpu_rb = cpu_comp.backend.engine.read_pixels_with_source()
-    val metal_rb = metal_comp.backend.engine.read_pixels_with_source()
-    compare_exact("wm_composite", cpu_rb, metal_rb)
+    val cpu_rb = cpu_backend.engine.read_pixels_with_source()
+    val metal_rb = metal_backend.engine.read_pixels_with_source()
+    if not _wm_frame_painted(cpu_rb.pixels):
+        _failures = _failures + 1
+        print "wm_composite: DIVERGE reason=blank-cpu-frame"
+    compare_exact("wm_composite", w, h, cpu_rb, metal_rb)
     print "PROVENANCE wm_composite backend=metal source={metal_rb.source}"
-    cpu_comp.backend.shutdown()
-    metal_comp.backend.shutdown()
+    cpu_backend.shutdown()
+    metal_backend.shutdown()
     host_wm_force_direct_chrome(false)
 
 # WM composite perf: persistent compositor+session reused across frames
@@ -551,7 +561,7 @@ fn wm_parity(w: i32, h: i32):
 # identical in both lanes — the delta isolates the raster backend).
 fn wm_perf(w: i32, h: i32, frames: i64, backend_name: text) -> i64:
     host_wm_force_direct_chrome(true)
-    val backend = Engine2dCompositorBackend.create_named(w, h, backend_name)
+    var backend = Engine2dCompositorBackend.create_named(w, h, backend_name)
     var comp = HostCompositor.new(backend, Size(width: w.to_u64(), height: h.to_u64()))
     comp.windows = [
         _wm_test_window(1, "Alpha", 24, 20, 200, 160, false),
@@ -562,11 +572,11 @@ fn wm_perf(w: i32, h: i32, frames: i64, backend_name: text) -> i64:
     while f < frames:
         val t0 = time_now_micros()
         comp.render_frame()
-        val px = comp.backend.engine.read_pixels()
+        val px = backend.engine.read_pixels()
         val t1 = time_now_micros()
         times.push(t1 - t0)
         f = f + 1
-    comp.backend.shutdown()
+    backend.shutdown()
     host_wm_force_direct_chrome(false)
     median_tail(times)
 
@@ -590,7 +600,14 @@ fn main() -> i64:
             print "GPU_OFFLOAD: skip reason=metal-unavailable backend={pname}"
             return 2
 
-    val stage = env_get("GPU_OFFLOAD_STAGE") ?? "all"
+    # Native env_get answers "" (not nil) for an unset variable; without this no
+    # stage ran and the harness still reported a pass.
+    var stage = env_get("GPU_OFFLOAD_STAGE") ?? ""
+    if stage == "":
+        stage = "all"
+    if not GPU_OFFLOAD_STAGES.contains(stage):
+        print "GPU_OFFLOAD: fail reason=unknown-stage stage={stage}"
+        return 1
     val frames = (env_get("GPU_OFFLOAD_FRAMES") ?? "4").parse_i64() ?? 4
 
     if stage == "all" or stage == "parity":

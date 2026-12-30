@@ -1,0 +1,38 @@
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @req REQ-SSPEC-UNIT
+"""
+# A list parameter without `mut` that gets a new value
+
+`a = a + [7]`, `a += [7]` and `a = [7]` give the name a new list. The caller
+keeps the old one, in every lane; only `mut` replaces the caller's (decision
+43). The seed interpreter carried the new list back to the caller.
+`a = put(a, x)`, where `put` appends in place and returns its parameter, is no
+new list: the caller sees the append.
+Bug: seed_interp_assigned_list_parameter_reaches_caller_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_read}
+
+val FIXTURES = "test/fixtures/compiler/param_write"
+val ROW = "sum 1/2  plus 1/2  two 1/3  whole 1/2  loop 1/3  branch 1/2"
+val TYPES = ["i64", "u8", "i32", "f64", "bool", "text", "Box", "Obj", "[i64]", "i64?"]
+
+fn output(mode: text, name: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", "{FIXTURES}/{name}.spl"])
+    if code != 0: "exit {code}: {err}" else: out.trim()
+
+describe "a list parameter without mut that gets a new value":
+    for mode in ["interpreter", "jit"]:
+        it "leaves the caller's list alone, ten element types and a dictionary: {mode}":
+            val wanted = TYPES.map(\t: "{t}: {ROW}").join("\n") + "\ndict 1/2  text 1/2"
+            expect(output(mode, "list_parameter_assigned")).to_equal(wanted)
+        it "does so on every way of passing it, while mut writes back: {mode}":
+            expect(output(mode, "list_parameter_assigned_paths")).to_equal(file_read("{FIXTURES}/list_parameter_assigned_paths.txt").trim())
+        it "keeps the appends of a helper that returns the same list, ten element types: {mode}":
+            expect(output(mode, "list_parameter_append_helper")).to_equal(file_read("{FIXTURES}/list_parameter_append_helper.txt").trim())
+        it "stores through set on a named byte list: {mode}":
+            expect(output(mode, "byte_list_set")).to_equal(file_read("{FIXTURES}/byte_list_set.txt").trim())
+    it "writes a dictionary and a `mut [i64]` back in the interpreter":
+        expect(output("interpreter", "mut_dictionary_assigned")).to_equal("2 [1, 7]")

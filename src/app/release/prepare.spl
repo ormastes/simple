@@ -3,7 +3,9 @@
 # Automates the release preparation process
 # Migrated from scripts/prepare-release.sh
 
+use std.common.format.{format_zero_pad}
 use app.io
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, timestamp_year, timestamp_month, timestamp_day}
 use app.utils.colors (success, error, warning, info)
 use std.format_utils.{format_size}
 
@@ -20,8 +22,34 @@ fn main():
     val new_version = args[0]
     prepare_release(new_version)
 
+fn _is_safe_release_version(version: text) -> bool:
+    if version == "" or version.byte_len() > 64:
+        return false
+    val n = version.byte_len()
+    var i = 0
+    while i < n:
+        val b = version.byte_at(i)
+        val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val is_digit = b >= 48 and b <= 57
+        val is_sym = b == 46 or b == 45 or b == 43
+        if not (is_alpha or is_digit or is_sym):
+            return false
+        i = i + 1
+    not version.contains("..")
+
+fn _find_bootstrap_packages() -> [text]:
+    var matches: [text] = []
+    for entry in dir_list("."):
+        if entry.starts_with("simple-bootstrap-") and entry.ends_with(".spk") and file_exists(entry):
+            matches.push(entry)
+    matches.sort()
+    matches
+
 fn prepare_release(new_version: text):
     """Prepare a new release"""
+    if not _is_safe_release_version(new_version):
+        print error("Invalid release version: {new_version}")
+        exit(1)
 
     print_header()
 
@@ -199,14 +227,12 @@ fn build_bootstrap() -> bool:
     ])
 
     if code == 0:
-        # Find package file
-        val (stdout, _, _) = process_run("ls", ["simple-bootstrap-*.spk"])
-        val pkg_files = stdout.split("\n")
+        # Find package file without shell globbing (ls does not expand wildcards)
+        val pkg_files = _find_bootstrap_packages()
         for pkg_file in pkg_files:
-            if pkg_file.len() > 0 and file_exists(pkg_file):
-                val size = file_size(pkg_file)
-                print "  Package: {pkg_file} ({format_size(size)})"
-                break
+            val size = file_size(pkg_file)
+            print "  Package: {pkg_file} ({format_size(size)})"
+            break
 
     code == 0
 
@@ -256,16 +282,18 @@ fn show_next_steps():
     print ""
     print "Files ready for distribution:"
 
-    val (stdout, _, _) = process_run("ls", ["-lh", "simple-bootstrap-*.spk"])
-    if stdout.len() > 0:
-        print stdout
+    val pkg_files = _find_bootstrap_packages()
+    if pkg_files.len() > 0:
+        for pkg_file in pkg_files:
+            print "  {pkg_file} ({format_size(file_size(pkg_file))})"
     else:
         print "  (No packages found - run build-bootstrap.sh)"
     print ""
 
 fn current_date() -> text:
     """Get current date in YYYY-MM-DD format"""
-    val year = timestamp_year()
-    val month = timestamp_month()
-    val day = timestamp_day()
-    "{year}-{month:02}-{day:02}"
+    val micros = time_now_unix_micros()
+    val year = timestamp_year(micros)
+    val month = timestamp_month(micros)
+    val day = timestamp_day(micros)
+    "{year}-{format_zero_pad(str(month), 2)}-{format_zero_pad(str(day), 2)}"

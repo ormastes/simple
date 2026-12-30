@@ -1,68 +1,53 @@
-# LLM Dashboard iOS Smoke Test (runs in interpreter mode)
-#
-# Tests that the LLM dashboard starts in iOS mode, serves HTTP 200,
-# and includes iOS CSS markers in the response body.
-# Run: bin/simple run test/03_system/tools/llm_dashboard_ios_smoke.spl
+# @cover src/app/llm_dashboard/main.spl 80%
+# @cover src/app/llm_dashboard/gui/ios_css.spl 80%
+# @cover src/app/llm_dashboard/gui/html_views.spl 80%
+# @tag: system, ui, ios, mobile, llm_dashboard
 
-extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+"""
+# LLM Dashboard iOS Mode System Smoke Specification
 
-fn ios_server_cmd(port: i64) -> text:
-    """Start dashboard in iOS mode on given port, curl the agents page, then kill server."""
-    return "(bin/simple agents --gui --ios --port {port} &); SERVER_PID=$!; sleep 2; HTTP_CODE=$(curl -s -o /tmp/ios_dash_{port}.html -w '%{{http_code}}' http://localhost:{port}/agents 2>/dev/null); kill $SERVER_PID 2>/dev/null; echo $HTTP_CODE"
+Verifies that the LLM Agent Dashboard selects iOS/mobile mode cleanly (even when
+combined with `--gui` / `--web`) and renders a full mobile-ready HTML document
+with `viewport-fit=cover`, `apple-mobile-web-app-capable`, touch-target rules
+(`min-height: 44px`), iOS accent color (`#007AFF`), and smooth scrolling
+(`-webkit-overflow-scrolling`).
+"""
 
-fn ios_body_check_cmd(port: i64, marker: text) -> text:
-    """Check that the response body file contains the given marker string."""
-    return "grep -q '{marker}' /tmp/ios_dash_{port}.html && echo found || echo missing"
+use std.spec.{describe, it, expect, step}
+use app.llm_dashboard.main.{dashboard_mode_from_args}
+use app.llm_dashboard.data.store.{AgentDashboardStore}
+use app.llm_dashboard.gui.ios_css.{ios_css_overrides}
+use app.llm_dashboard.gui.html_views.{generate_agents_html, generate_agents_html_with_ios}
 
-fn main():
-    var passed = 0
-    var failed = 0
-    val port = 3002
+describe "LLM Dashboard iOS & Mobile System Smoke":
 
-    print "=== LLM Dashboard iOS Smoke Tests ==="
+    it "selects ios mode when --ios or --mobile is passed with or without --gui":
+        step("verify --ios and --mobile take precedence over --gui / --web")
+        expect(dashboard_mode_from_args(["--ios"])).to_equal("ios")
+        expect(dashboard_mode_from_args(["--gui", "--ios", "--port", "3002"])).to_equal("ios")
+        expect(dashboard_mode_from_args(["--web", "--mobile"])).to_equal("ios")
+        expect(dashboard_mode_from_args(["--gui"])).to_equal("web")
+        expect(dashboard_mode_from_args(["--tui"])).to_equal("tui")
+        expect(dashboard_mode_from_args([])).to_equal("tui")
 
-    # Test 1: Server starts in iOS mode and returns HTTP 200 on /agents
-    print "[1] iOS mode server responds HTTP 200"
-    val (out1, _, c1) = rt_process_run("/bin/bash", ["-c", ios_server_cmd(port)])
-    val http_code = out1.trim()
-    if c1 == 0 and http_code == "200":
-        print "  ok: HTTP {http_code}"
-        passed = passed + 1
-    else:
-        print "  FAIL: exit={c1} http={http_code}"
-        failed = failed + 1
+    it "emits iOS CSS overrides with accent color, touch targets, and momentum scrolling":
+        step("inspect ios_css_overrides()")
+        val css = ios_css_overrides()
+        expect(css).to_contain("-webkit-overflow-scrolling")
+        expect(css).to_contain("#007AFF")
+        expect(css).to_contain("min-height: 44px")
 
-    # Test 2: Response body contains iOS CSS marker -webkit-overflow-scrolling
-    print "[2] response body contains -webkit-overflow-scrolling"
-    val (out2, _, c2) = rt_process_run("/bin/bash", ["-c", ios_body_check_cmd(port, "-webkit-overflow-scrolling")])
-    if c2 == 0 and out2.trim() == "found":
-        print "  ok: iOS scroll marker present"
-        passed = passed + 1
-    else:
-        print "  FAIL: marker absent (exit={c2})"
-        failed = failed + 1
+    it "renders full iOS-mode agents HTML with mobile viewport, web-app meta, and iOS CSS":
+        step("render agents HTML in iOS mode vs desktop mode")
+        val store = AgentDashboardStore.new()
+        val ios_html = generate_agents_html_with_ios(store, true)
+        val desktop_html = generate_agents_html(store)
 
-    # Test 3: Response body contains iOS accent color #007AFF
-    print "[3] response body contains #007AFF"
-    val (out3, _, c3) = rt_process_run("/bin/bash", ["-c", ios_body_check_cmd(port, "#007AFF")])
-    if c3 == 0 and out3.trim() == "found":
-        print "  ok: iOS accent color present"
-        passed = passed + 1
-    else:
-        print "  FAIL: color absent (exit={c3})"
-        failed = failed + 1
-
-    # Test 4: Response body contains touch-target min-height: 44px
-    print "[4] response body contains min-height: 44px"
-    val (out4, _, c4) = rt_process_run("/bin/bash", ["-c", ios_body_check_cmd(port, "min-height: 44px")])
-    if c4 == 0 and out4.trim() == "found":
-        print "  ok: touch target min-height present"
-        passed = passed + 1
-    else:
-        print "  FAIL: touch target absent (exit={c4})"
-        failed = failed + 1
-
-    print ""
-    print "=== Results: {passed}/{passed + failed} passed ==="
-    if failed == 0:
-        print "ALL TESTS PASSED"
+        expect(ios_html).to_contain("<!DOCTYPE html>")
+        expect(ios_html).to_contain("viewport-fit=cover")
+        expect(ios_html).to_contain("apple-mobile-web-app-capable")
+        expect(ios_html).to_contain("-webkit-overflow-scrolling")
+        expect(ios_html).to_contain("#007AFF")
+        expect(ios_html).to_contain("min-height: 44px")
+        expect(ios_html).to_contain("LLM Agent Dashboard")
+        expect(desktop_html).to_contain("LLM Agent Dashboard")

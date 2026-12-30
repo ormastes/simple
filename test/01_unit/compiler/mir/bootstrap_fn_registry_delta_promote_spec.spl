@@ -7,8 +7,8 @@
 use std.spec.*
 use compiler.mir.mir_types.*
 use compiler.mir.mir_data.*
-use compiler.hir.hir_definitions.{HirParam, HirExpr, HirExprKind}
-use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirParam, HirExpr, HirExprKind, HirConst}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolTable}
 use compiler.common.diagnostics.span.{Span}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
@@ -69,6 +69,7 @@ fn delta_is_registry_name(trimmed: text) -> bool:
         not trimmed.starts_with("_bootstrap_fn_dirty_") and
         not trimmed.starts_with("_bootstrap_fn_registries_adopted") and not trimmed.starts_with("_bootstrap_fn_promote_last_roots") and
         not trimmed.starts_with("_bootstrap_fn_promote_failed_names") and
+        not trimmed.starts_with("_bootstrap_fn_inventory_cut_calls_v1") and
         not trimmed.starts_with("_bootstrap_fn_delta_")
 
 # Static coverage: an in-scope registry write that is not journaled is a
@@ -87,8 +88,11 @@ fn delta_unjournaled_writes() -> [text]:
         if line.starts_with("fn "):
             # Session-end wholesale reset (BSM P6, 5965c032f38) replaces every
             # registry with a fresh handle and calls _bootstrap_fn_delta_reset itself.
+            # `_bootstrap_fn_merge_promoted_staged_v1` runs only while the
+            # transient scope is paused after the staged maps were promoted.
             in_reset = line.starts_with("fn _bootstrap_fn_delta_reset") or
-                line.starts_with("fn bootstrap_fn_registries_reset_after_session_v1")
+                line.starts_with("fn bootstrap_fn_registries_reset_after_session_v1") or
+                line.starts_with("fn _bootstrap_fn_merge_promoted_staged_v1")
         if not in_reset and delta_is_registry_name(trimmed):
             if trimmed.contains("] = "):
                 val key = trimmed.split("[")[1].split("]")[0]
@@ -290,3 +294,113 @@ describe "bootstrap fn registry promotion is per-module delta":
         expect(bootstrap_fn_param_defaults_lookup("ambig.def.conflict").is_none()).to_equal(true)
         expect(bootstrap_fn_param_defaults_lookup("ambig.def.owner_conflict").is_none()).to_equal(true)
         expect(bootstrap_fn_param_defaults_lookup("ambig.def.kept").is_some()).to_equal(true)
+
+    it "promotes param defaults and default providers in O(delta) roots per module, not O(N^2)":
+        val sp = Span(start: 0, end: 0, line: 0, col: 1, file: "synthetic", length: 0)
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val nil_expr = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: i64_ty, span: sp)
+        val p0 = HirParam(symbol: SymbolId(id: 10), name: "a", type_: i64_ty, has_default: false, default: nil_expr, span: sp, is_mutable: false)
+        val p1 = HirParam(symbol: SymbolId(id: 11), name: "b", type_: i64_ty, has_default: true, default: nil_expr, span: sp, is_mutable: false)
+        var counts: [i64] = []
+        var module_index = 0
+        while module_index < DELTA_MODULES:
+            val owner = "delta.def.mod{module_index}"
+            expect(transient_scope_begin()).to_equal(true)
+            val empty_consts: [HirConst] = []
+            bootstrap_default_provider_register(owner, SymbolTable.new(), empty_consts)
+            var entry_index = 0
+            while entry_index < DELTA_ENTRIES:
+                bootstrap_fn_param_defaults_register("delta_def_m{module_index}_f{entry_index}", [p0, p1], owner)
+                entry_index = entry_index + 1
+            # In-scope lookups must observe staged rows before promote.
+            expect(bootstrap_fn_param_defaults_lookup("delta_def_m{module_index}_f0").is_some()).to_equal(true)
+            expect(bootstrap_fn_param_defaults_lookup_owned(owner, "delta_def_m{module_index}_f0").is_some()).to_equal(true)
+            expect(bootstrap_fn_param_default_owner("delta_def_m{module_index}_f0")).to_equal(owner)
+            expect(bootstrap_default_provider_symbols(owner).is_some()).to_equal(true)
+            expect(bootstrap_default_provider_globals(owner).is_some()).to_equal(true)
+            val paused = transient_scope_pause()
+            val promoted = if paused: bootstrap_fn_registries_promote() else: false
+            val ended = transient_scope_end()
+            expect(paused and promoted and ended).to_equal(true)
+            counts.push(bootstrap_fn_registries_last_promote_roots_v1())
+            module_index = module_index + 1
+        # After module 0 (which may adopt wholesale), every later module must
+        # promote only its own DELTA_ENTRIES * 2 (plain + owned) param/owner
+        # rows plus 2 default-provider rows.
+        expect(counts[DELTA_MODULES - 1]).to_equal(counts[1])
+        expect(counts[DELTA_MODULES - 1] <= DELTA_ENTRIES * 4 + 2).to_equal(true)
+        # All rows across every module remain readable after all scopes end.
+        var verify_mod = 0
+        while verify_mod < DELTA_MODULES:
+            val owner = "delta.def.mod{verify_mod}"
+            expect(bootstrap_fn_param_defaults_lookup("delta_def_m{verify_mod}_f0").is_some()).to_equal(true)
+            expect(bootstrap_fn_param_defaults_lookup_owned(owner, "delta_def_m{verify_mod}_f0").is_some()).to_equal(true)
+            expect(bootstrap_fn_param_default_owner("delta_def_m{verify_mod}_f0")).to_equal(owner)
+            expect(bootstrap_default_provider_symbols(owner).is_some()).to_equal(true)
+            expect(bootstrap_default_provider_globals(owner).is_some()).to_equal(true)
+            verify_mod = verify_mod + 1
+
+    it "discards staged param-default and default-provider rows after an aborted transient scope":
+        val sp = Span(start: 0, end: 0, line: 0, col: 1, file: "aborted-scope", length: 0)
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val nil_expr = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: i64_ty, span: sp)
+        val p0 = HirParam(symbol: SymbolId(id: 99), name: "aborted_arg", type_: i64_ty, has_default: true, default: nil_expr, span: sp, is_mutable: false)
+        val baseline_entries = bootstrap_fn_registries_entry_count_v1()
+        val owner = "aborted.scope.owner"
+        val fn_name = "aborted_scope_fn"
+        val empty_consts: [HirConst] = []
+
+        expect(transient_scope_begin()).to_equal(true)
+        bootstrap_default_provider_register(owner, SymbolTable.new(), empty_consts)
+        bootstrap_fn_param_defaults_register(fn_name, [p0], owner)
+        # Visible in-scope before abort.
+        expect(bootstrap_fn_param_defaults_lookup(fn_name).is_some()).to_equal(true)
+        expect(bootstrap_fn_param_default_owner(fn_name)).to_equal(owner)
+        expect(bootstrap_default_provider_symbols(owner).is_some()).to_equal(true)
+        expect(bootstrap_default_provider_globals(owner).is_some()).to_equal(true)
+        # Abort without promote, then discard at state == 0.
+        expect(transient_scope_end()).to_equal(true)
+        bootstrap_fn_registries_discard_delta_v1()
+
+        expect(bootstrap_fn_param_defaults_lookup(fn_name).is_none()).to_equal(true)
+        expect(bootstrap_fn_param_defaults_lookup_owned(owner, fn_name).is_none()).to_equal(true)
+        expect(bootstrap_fn_param_default_owner(fn_name)).to_equal("")
+        expect(bootstrap_default_provider_symbols(owner).is_none()).to_equal(true)
+        expect(bootstrap_default_provider_globals(owner).is_none()).to_equal(true)
+        expect(bootstrap_fn_registries_entry_count_v1()).to_equal(baseline_entries)
+
+    it "reuses empty journal arrays without freeing them across repeated promotes":
+        val journals = [
+            "_bootstrap_fn_journal_texts",
+            "_bootstrap_fn_journal_mir_types",
+            "_bootstrap_fn_journal_hir_types",
+            "_bootstrap_fn_journal_hir_type_lists",
+            "_bootstrap_fn_journal_params",
+            "_bootstrap_fn_journal_symbol_tables",
+            "_bootstrap_fn_journal_consts"
+        ]
+        # Alternating empty and non-empty scoped promotes must all succeed.
+        var round = 0
+        while round < 4:
+            expect(transient_scope_begin()).to_equal(true)
+            if round % 2 == 1:
+                bootstrap_fn_ret_shape_register("empty_journal_round_{round}", "Shape{round}")
+            val paused = transient_scope_pause()
+            val promoted = if paused: bootstrap_fn_registries_promote() else: false
+            val ended = transient_scope_end()
+            expect(paused and promoted and ended).to_equal(true)
+            expect(bootstrap_fn_registries_failed_names_v1()).to_equal("")
+            round = round + 1
+
+        # Static contract: each journal array is guarded by .len() > 0 before
+        # _promote_and_release_journal_named, immediately replaced with [], and
+        # never probed with .len() inside _bootstrap_fn_delta_reset().
+        val src = rt_file_read_text("src/compiler/50.mir/mir_data.spl") ?? ""
+        val reset_start = src.index_of("fn _bootstrap_fn_delta_reset() -> ():") ?? -1
+        expect(reset_start).to_be_greater_than(-1)
+        val reset_end = src.index_of("fn bootstrap_fn_ret_type_register(") ?? -1
+        expect(reset_end).to_be_greater_than(reset_start)
+        val reset_body = src.substring(reset_start, reset_end)
+        for name in journals:
+            expect(reset_body.contains("{name}.len()")).to_equal(false)
+            expect(src.contains("if {name}.len() > 0:\n        ok = _promote_and_release_journal_named(\"{name}\", {name}) and ok\n        {name} = []")).to_equal(true)

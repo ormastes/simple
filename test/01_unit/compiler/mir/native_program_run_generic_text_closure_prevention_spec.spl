@@ -1,0 +1,100 @@
+# @cover test/helpers/native_program_run.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic struct text field closures prevention matrix via native_program_output
+
+Prevention for `native_program_helper_lambda_generic_text_prints_address_2026-12-25`:
+Verifies `native_program_output` prints exact text/scalar values (never raw pointer
+addresses) across untyped, typed, aliased, reassigned (`var`), absent-optional,
+multi-param generic, and non-generic struct text/scalar fields inside closures.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_SRC = """
+struct Cell<T>:
+    item: T?
+
+struct Plain<T>:
+    item: T
+
+struct Pair<A, B>:
+    first: A
+    second: B?
+
+struct Own:
+    item: text
+
+fn apply_text(f: fn() -> text) -> text:
+    f()
+
+fn main() -> i64:
+    val cell_some = Cell<text>(item: Some("ab-"))
+    val cell_nil = Cell<text>(item: nil)
+    val word = Plain<text>(item: "ab-")
+    val pair = Pair<text, text>(first: "p-", second: Some("q-"))
+    val pair_nil = Pair<text, text>(first: "r-", second: nil)
+    val own = Own(item: "o-")
+
+    val r_some = \: cell_some.item ?? "none"
+    val r_nil = \: cell_nil.item ?? "fallback"
+    val r_joined = \: (cell_some.item ?? "none") + "t"
+    val r_nil_joined = \: (cell_nil.item ?? "fallback") + "!"
+    val r_plain = \: word.item + "t"
+    val r_pair = \: pair.first + (pair.second ?? "z")
+    val r_pair_nil = \: pair_nil.first + (pair_nil.second ?? "z")
+    val r_own = \: own.item + "t"
+
+    print "some {r_some()}"
+    print "nil {r_nil()}"
+    print "joined {r_joined()}"
+    print "nil_joined {r_nil_joined()}"
+    print "plain {r_plain()}"
+    print "pair {r_pair()}"
+    print "pair_nil {r_pair_nil()}"
+    print "own {r_own()}"
+
+    var v_read: fn() -> text = \: cell_some.item ?? "none"
+    print "var1 {v_read()}"
+    v_read = \: word.item + "2"
+    print "var2 {v_read()}"
+    v_read = \: cell_nil.item ?? "def"
+    print "var3 {v_read()}"
+
+    val alias_plain: fn() -> text = \: word.item + "t"
+    print "alias_plain {alias_plain()}"
+
+    print "apply_some {apply_text(\: cell_some.item ?? "none")}"
+    print "apply_nil {apply_text(\: cell_nil.item ?? "def")}"
+    print "apply_plain {apply_text(\: word.item + "3")}"
+
+    val ci = Cell<i64>(item: Some(42))
+    val ci_nil = Cell<i64>(item: nil)
+    val ri = \: ci.item ?? -1
+    val ri_nil = \: ci_nil.item ?? -1
+    print "int {ri()} {ri_nil()}"
+    val cf = Cell<f64>(item: Some(1.5))
+    val cf_nil = Cell<f64>(item: nil)
+    val rf = \: cf.item ?? 2.5
+    val rf_nil = \: cf_nil.item ?? 2.5
+    print "float {rf()} {rf_nil()}"
+    val cb = Cell<bool>(item: Some(true))
+    val cb_nil = Cell<bool>(item: nil)
+    val rb = \: cb.item ?? false
+    val rb_nil = \: cb_nil.item ?? false
+    print "bool {rb()} {rb_nil()}"
+    0
+"""
+
+val EXPECTED_PREVENTION = "some ab-\nnil fallback\njoined ab-t\nnil_joined fallback!\nplain ab-t\npair p-q-\npair_nil r-z\nown o-t\nvar1 ab-\nvar2 ab-2\nvar3 def\nalias_plain ab-t\napply_some ab-\napply_nil def\napply_plain ab-3\nint 42 -1\nfloat 1.5 2.5\nbool true false\n"
+
+describe "native_program_output generic struct closure prevention matrix":
+    if host_os() != "linux":
+        skip("prints exact values across generic closure shapes", "the link line uses Linux linker flags")
+    else:
+        it "preserves text and scalar types across untyped, reassigned, absent, and multi-param generic closures":
+            step("Run native_program_output on prevention matrix covering present/absent/reassigned/multi-param generic closures")
+            expect(native_program_output(PREVENTION_SRC, "generic_field_text_closure_prevention")).to_equal(EXPECTED_PREVENTION)

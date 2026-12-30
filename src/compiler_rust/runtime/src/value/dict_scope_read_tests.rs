@@ -227,7 +227,7 @@ fn collision_fuel_generation_overflow_and_epoch_overflow_latch() {
     let dict = rt_dict_new(0);
     let (owner, _) = view(dict);
     {
-        let mut registry = super::registry().lock().unwrap();
+        let mut registry = super::registry().write().unwrap();
         let index = registry.lifecycle_index(dict.as_heap_ptr() as usize).unwrap();
         let descriptor = registry.slots[index].bytes as usize;
         registry.dictionaries[descriptor].epoch = i64::MAX;
@@ -270,7 +270,7 @@ fn deletion_churn_compacts_used_slots_and_unrelated_frees_skip_registry() {
         "absent lifecycle probes after sparse-live churn: {max_absent_probes}"
     );
     // An unrelated free must return before acquiring the private registry.
-    let _locked = super::registry().lock().unwrap();
+    let _locked = super::registry().write().unwrap();
     unregistered(0x1000, HeapObjectType::Array as u8);
     println!("HOSTED_RUST_REGISTRY_CHURN peak_slots={peak_capacity} churn=20000 max_absent_probes={max_absent_probes}");
 }
@@ -319,8 +319,11 @@ fn realistic_scope_reads_allocate_nothing_and_do_not_wait() {
     let (owner, epoch) = view(dict);
     let index = first_live(dict, owner, epoch);
     {
-        let _locked = registry().lock().unwrap();
-        assert_eq!(rt_dict_scope_read_owner_v1(dict, READ_BOUND), -1);
+        let _locked = registry().write().unwrap();
+        assert_eq!(rt_dict_scope_read_owner_v1(dict, READ_BOUND), READ_BUSY);
+        assert_eq!(rt_dict_scope_read_epoch_v1(dict, owner, READ_BOUND), READ_BUSY);
+        assert_eq!(rt_dict_scope_read_meta_v1(dict, owner, epoch, 1, READ_BOUND), READ_BUSY);
+        assert_eq!(slot(dict, owner, epoch, index, 0, 0), READ_BUSY);
     }
     let start = std::time::Instant::now();
     COUNT.with(|count| count.set(Some(0)));
@@ -343,7 +346,7 @@ fn realistic_scope_reads_allocate_nothing_and_do_not_wait() {
 #[test]
 fn z_large_scope_construction_churn_registry_footprint_and_rss() {
     fn registry_bytes() -> (usize, usize) {
-        let registry = registry().lock().unwrap();
+        let registry = registry().read().unwrap();
         (
             registry.slots.capacity() * std::mem::size_of::<Entry>()
                 + registry.dictionaries.capacity() * std::mem::size_of::<Descriptor>()
@@ -393,5 +396,71 @@ fn z_large_scope_construction_churn_registry_footprint_and_rss() {
         }
     }
     println!("HOSTED_RUST_LARGE_SCOPE bindings=65537 construction_us={} replacements=100000 replacement_us={} scan_slots={capacity} scan_us={} allocations={allocations} registry_slots={registry_slots} registry_bytes={registry_bytes} registry_growth_bytes={} entry_stride={} max_rss_kib={max_rss_kib}", construction.as_micros(), churn.as_micros(), scan.as_micros(), registry_bytes - before_bytes, std::mem::size_of::<Entry>());
+    rt_dict_free(dict);
+}
+
+#[test]
+fn concurrent_dict_creation_never_reports_unchanged_dict_as_stale() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let dict = rt_dict_new(0);
+    assert!(rt_dict_set(dict, text("unchanged"), RuntimeValue::from_int(42)));
+    let (owner, epoch) = view(dict);
+    let index = first_live(dict, owner, epoch);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for worker_id in 0..7 {
+        let stop = Arc::clone(&stop);
+        workers.push(std::thread::spawn(move || {
+            let mut n: i64 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let d = rt_dict_new(0);
+                let _ = rt_dict_set(d, text(&format!("w{worker_id}-{}", n & 15)), RuntimeValue::from_int(n));
+                rt_dict_free(d);
+                n = n.wrapping_add(1);
+            }
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut busy_count = 0usize;
+    for _ in 0..10_000 {
+        let bound = rt_dict_scope_read_bound_v1();
+        assert_ne!(bound, -1, "unchanged dict bound must never report stale (-1)");
+        if bound == READ_BUSY {
+            busy_count += 1;
+            continue;
+        }
+        let got_owner = rt_dict_scope_read_owner_v1(dict, bound);
+        assert_ne!(got_owner, -1, "unchanged dict owner must never report stale (-1)");
+        if got_owner == READ_BUSY {
+            busy_count += 1;
+            continue;
+        }
+        assert_eq!(got_owner, owner);
+        let got_epoch = rt_dict_scope_read_epoch_v1(dict, owner, bound);
+        assert_ne!(got_epoch, -1, "unchanged dict epoch must never report stale (-1)");
+        if got_epoch == READ_BUSY {
+            busy_count += 1;
+            continue;
+        }
+        assert_eq!(got_epoch, epoch);
+        let got_val = rt_dict_scope_read_slot_v1(dict, owner, epoch, index, 1, 0, bound);
+        assert_ne!(got_val, -1, "unchanged dict slot must never report stale (-1)");
+        if got_val == READ_BUSY {
+            busy_count += 1;
+            continue;
+        }
+        assert_eq!(got_val, 42);
+        ok_count += 1;
+    }
+
+    stop.store(true, Ordering::Release);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert!(ok_count > 0, "expected successful concurrent reads, got ok={ok_count} busy={busy_count}");
     rt_dict_free(dict);
 }

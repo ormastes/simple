@@ -11,7 +11,9 @@ use compiler.semantics.perf_facts.registry.{CollectionRegistryBindingV1,
 use compiler.semantics.perf_facts.types.{HirPerfReceiverKind, CollectionOperationRegistry}
 use compiler.semantics.perf.collection_plan_analysis.{CollectionModuleAnalysisV1,
     analyze_collection_module_v1}
-use compiler.hir.hir_types.{HirModule, SymbolId}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.hir.hir_function_lookup.{hir_functions_by_symbol_number_v1}
+use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_codec_support.{HirCodecWriter}
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
@@ -66,16 +68,17 @@ fn collection_archive_analyze_module_in_owned_scope_v1(module: HirModule,
         return Err("collection archive analysis requires active unpaused scope")
     val snapshot = collection_registry_parse(source)?
     val registries = collection_registry_bind_modules(snapshot, bindings)?
+    val local_functions: Dict<i64, HirFunction> = hir_functions_by_symbol_number_v1(module)
     for binding in bindings:
         if binding.module_path != module.path: continue
-        val _valid = collection_driver_validate_binding_v1(module, binding, backend)?
+        val _valid = collection_driver_validate_binding_v1(module, local_functions, binding, backend)?
         if not registries.has(module.path):
             return Err("collection-binding-module-registry-missing")
         val registry = registries[module.path]
         val summary = registry.lookup(binding.symbol_id)
         if not registry.is_structurally_valid() or not summary.?:
             return Err("collection-registry-invalid-at-hir-boundary")
-        if summary.unwrap().explicit_argument_count != module.functions[SymbolId(id: binding.symbol_id)].params.len() - 1:
+        if summary.unwrap().explicit_argument_count != local_functions[binding.symbol_id].params.len() - 1:
             return Err("collection-binding-typed-arity-mismatch")
     val registry = if registries.has(module.path): registries[module.path] else: CollectionOperationRegistry.new(snapshot.metadata_version)
     Ok(analyze_collection_module_v1(module, registry, body_digest))

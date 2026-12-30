@@ -1,0 +1,47 @@
+"""Backend messages for typed, NULL and oversized results."""
+
+use std.spec
+use std.database.sql.types.{DbRow, DbValue}
+use std.database.postgres_mimic.server.{PgResponse, PgResponseKind}
+use std.database.postgres_mimic.wire_encode.{pgwire_encode_results}
+
+fn rows(values: [[DbValue]]) -> PgResponse:
+    var out: [DbRow] = []
+    for value in values: out.push(DbRow(columns: ["c"], values: value))
+    PgResponse(kind: PgResponseKind.RowSet, tag: "SELECT {values.len()}", columns: ["c"], rows: out,
+        sqlstate: "", message: "", transaction_status: "T")
+
+fn encoded(response: PgResponse) -> [i64]:
+    var out: [i64] = []
+    for byte in pgwire_encode_results([response], 4096).unwrap(): out.push(byte.to_i64())
+    out
+
+# RowDescription is T, length, count, "c\0", table, attribute, then the OID.
+fn oid(response: PgResponse) -> i64:
+    val bytes = encoded(response)
+    bytes[17] * 256 + bytes[18]
+
+describe "Postgres mimic backend encoding":
+    it "announces a type only when every value of the column has it":
+        expect(oid(rows([[DbValue.Integer(1)], [DbValue.Null]]))).to_equal(20)
+        expect(oid(rows([[DbValue.Real(1.5)]]))).to_equal(701)
+        expect(oid(rows([[DbValue.Bool(true)]]))).to_equal(16)
+        expect(oid(rows([[DbValue.Integer(1)], [DbValue.Text("x")]]))).to_equal(25)
+        expect(oid(rows([[DbValue.Null]]))).to_equal(25)
+
+    it "encodes NULL, empty text and UTF-8 distinctly":
+        val bytes = encoded(rows([[DbValue.Null], [DbValue.Text("")], [DbValue.Text("é")]]))
+        expect(bytes.slice(27, 59)).to_equal([
+            68, 0, 0, 0, 10, 0, 1, 255, 255, 255, 255,
+            68, 0, 0, 0, 10, 0, 1, 0, 0, 0, 0,
+            68, 0, 0, 0, 12, 0, 1, 0, 0, 0])
+        expect(bytes.slice(59, 62)).to_equal([2, 195, 169])
+
+    it "ends with one ReadyForQuery carrying the last status":
+        val two = pgwire_encode_results([rows([]), rows([])], 4096).unwrap()
+        expect(two[two.len() - 1].to_i64()).to_equal(84)
+        expect(two[two.len() - 6].to_i64()).to_equal(90)
+        expect(two.len()).to_equal((encoded(rows([])).len() - 6) * 2 + 6)
+
+    it "refuses a result over the limit":
+        expect(pgwire_encode_results([rows([[DbValue.Text("0123456789")]])], 40).is_err()).to_equal(true)

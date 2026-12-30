@@ -1,0 +1,105 @@
+# @cover src/lib/nogc_sync_mut/package/dist.spl
+# @cover src/lib/nogc_sync_mut/package/build.spl
+# @cover src/lib/nogc_async_mut/package/build.spl
+# @cover src/lib/gc_async_mut/package/build.spl
+# @cover scripts/release/write-package-launcher.shs
+# @req REQ-SSPEC-UNIT
+"""
+# Package library launcher parity and safety prevention
+
+Prevention for `package_library_launchers_fail_through_symlink_2026-12-25`:
+verifies that all four Simple package launcher writers emit the exact same
+POSIX launcher as `scripts/release/write-package-launcher.shs`, refuse bare
+command names without a slash (never running a planted `./simple-runtime`),
+enforce the 40-hop circular symlink limit, and never regress to
+`SCRIPT_DIR=$(dirname "$0")`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_remove_all, cwd_process, getpid, host_os, process_run}
+use std.nogc_sync_mut.package.dist.{DistConfig, DistributionBuilder, Platform}
+use std.nogc_sync_mut.package.build.{write_nogc_sync_posix_package_launcher}
+use std.nogc_async_mut.package.build.{write_nogc_async_posix_package_launcher}
+use std.gc_async_mut.package.build.{write_gc_async_posix_package_launcher}
+
+describe "Package library launcher parity and safety guards":
+    if host_os() == "windows":
+        skip("matches write-package-launcher.shs and enforces bare-name and loop guards", "POSIX launcher script")
+    else:
+        it "matches scripts/release/write-package-launcher.shs byte-for-byte across all 4 library writers":
+            step("Generate reference launcher via write-package-launcher.shs and compare against all 4 Simple writers")
+            val root = cwd_process() + "/build/test/pkg_lib_launcher_prev_{getpid()}_parity"
+            val dist_pkg = root + "/dist_pkg"
+            expect(dir_create_all(dist_pkg + "/bin")).to_equal(true)
+            val ref_path = root + "/ref_simple"
+            val (_ro, _re, rrc) = process_run("sh", ["scripts/release/write-package-launcher.shs", ref_path, "simple-runtime"])
+            expect(rrc).to_equal(0)
+            val reference = file_read(ref_path)
+
+            val builder = DistributionBuilder.new(DistConfig.default())
+            builder.create_wrapper(dist_pkg, Platform.LinuxX64)
+            expect(file_read(dist_pkg + "/bin/simple")).to_equal(reference)
+
+            val sync_path = root + "/nogc_sync_simple"
+            expect(write_nogc_sync_posix_package_launcher(sync_path)).to_equal(true)
+            expect(file_read(sync_path)).to_equal(reference)
+
+            val async_path = root + "/nogc_async_simple"
+            expect(write_nogc_async_posix_package_launcher(async_path)).to_equal(true)
+            expect(file_read(async_path)).to_equal(reference)
+
+            val gc_path = root + "/gc_async_simple"
+            expect(write_gc_async_posix_package_launcher(gc_path)).to_equal(true)
+            expect(file_read(gc_path)).to_equal(reference)
+
+            expect(dir_remove_all(root)).to_equal(true)
+
+        it "refuses bare-name invocation and never executes a planted ./simple-runtime":
+            step("Invoke launcher as bare `sh simple` from a directory containing a planted ./simple-runtime")
+            val root = cwd_process() + "/build/test/pkg_lib_launcher_prev_{getpid()}_bare"
+            val elsewhere = root + "/elsewhere"
+            expect(dir_create_all(elsewhere)).to_equal(true)
+            expect(file_write(elsewhere + "/simple-runtime", "#!/bin/sh\necho planted\n")).to_equal(true)
+            val (_co, _ce, crc) = process_run("chmod", ["755", elsewhere + "/simple-runtime"])
+            expect(crc).to_equal(0)
+            expect(write_nogc_sync_posix_package_launcher(elsewhere + "/simple")).to_equal(true)
+
+            val (out, err, rc) = process_run("sh", ["-c", "cd \"$1\" && exec sh simple run", "sh", elsewhere])
+            expect(dir_remove_all(root)).to_equal(true)
+            expect(rc).to_equal(127)
+            expect(out.trim()).to_equal("")
+            expect(err).to_contain("error: cannot find the Simple package from the name 'simple'")
+
+        it "stops with exit 127 on a circular symlink chain beyond 40 hops":
+            step("Create loop_a <-> loop_b symlinks and run launcher text with $0 set to loop_a")
+            val root = cwd_process() + "/build/test/pkg_lib_launcher_prev_{getpid()}_loop"
+            val links = root + "/links"
+            expect(dir_create_all(links)).to_equal(true)
+            val launcher_path = root + "/simple"
+            expect(write_gc_async_posix_package_launcher(launcher_path)).to_equal(true)
+            val (_l1o, _l1e, l1rc) = process_run("ln", ["-s", links + "/loop_b", links + "/loop_a"])
+            expect(l1rc).to_equal(0)
+            val (_l2o, _l2e, l2rc) = process_run("ln", ["-s", links + "/loop_a", links + "/loop_b"])
+            expect(l2rc).to_equal(0)
+
+            val launcher_text = file_read(launcher_path)
+            val (out, err, rc) = process_run("sh", ["-c", launcher_text, links + "/loop_a", "--version"])
+            expect(dir_remove_all(root)).to_equal(true)
+            expect(rc).to_equal(127)
+            expect(out.trim()).to_equal("")
+            expect(err).to_contain("error: too many symbolic links while resolving")
+
+        it "has no remaining dirname-only POSIX launcher templates in the 4 package library writers":
+            step("Inspect all 4 package library source files for the old broken template")
+            val paths: [text] = [
+                "src/lib/nogc_sync_mut/package/dist.spl",
+                "src/lib/nogc_sync_mut/package/build.spl",
+                "src/lib/nogc_async_mut/package/build.spl",
+                "src/lib/gc_async_mut/package/build.spl"
+            ]
+            for path in paths:
+                val src = file_read(path)
+                expect(src.contains("SCRIPT_DIR=$(dirname")).to_equal(false)
+                expect(src.contains("readlink \\\"$self\\\"")).to_equal(true)
+                expect(src.contains("pwd -P")).to_equal(true)

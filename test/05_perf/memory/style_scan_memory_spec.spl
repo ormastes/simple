@@ -1,0 +1,73 @@
+# @jit_spec_entry
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style_block.spl 1%
+# @tag: perf, gui, web, cpu, rss
+"""A search in a style sheet keeps no memory.
+
+Each frame that lays out a window searches its style sheet for `@keyframes`. The
+search cut a new text at every byte to compare it. The SimpleOS desktop, whose
+kernel heap has no collector, lost 1.7 MB to it with every key.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/memory/style_scan_memory_spec.spl`
+"""
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.style_block.{
+    find_matching_brace, sb_find, sb_find_matching_paren, sb_skip_ws_comments,
+    sb_split_char, sb_split_selector_list, sb_split_ws}
+use std.nogc_sync_mut.sffi.host_heap.{heap_alloc_count}
+fn sheet() -> text:
+    var rules = r".a { color: red; }"
+    while rules.byte_len() < 30000:
+        rules = rules + rules
+    r"@media screen {" + rules + r"}"
+describe "searching a style sheet":
+    it "allocates nothing per byte when the word is not there":
+        val css = sheet()
+        val before = heap_alloc_count()
+        expect(sb_find(css, "@keyframes", 0)).to_equal(999999999)
+        val used = heap_alloc_count() - before
+        print "[style-scan] bytes={css.byte_len()} allocations={used}"
+        expect(used < 100).to_equal(true)
+
+    it "allocates nothing per byte on the way to the closing brace":
+        val css = sheet()
+        val end = css.byte_len() - 1
+        val before = heap_alloc_count()
+        expect(find_matching_brace(css, 14) as i64).to_equal(end)
+        val used = heap_alloc_count() - before
+        print "[brace-scan] allocations={used}"
+        expect(used < 100).to_equal(true)
+
+    it "allocates only the parts when it splits or skips":
+        val css = sheet()
+        val before = heap_alloc_count()
+        expect(sb_split_char(css, "|").len()).to_equal(1)
+        expect(sb_split_selector_list(css.replace(",", " ")).len()).to_equal(1)
+        expect(sb_find_matching_paren(r"(" + css, 0)).to_equal(999999999)
+        expect(sb_skip_ws_comments(css, 0)).to_equal(0)
+        val used = heap_alloc_count() - before
+        print "[split-scan] allocations={used}"
+        expect(used < 200).to_equal(true)
+
+    it "splits as before":
+        expect(sb_split_char("a,é,,b", ",").join("|")).to_equal("a|é||b")
+        expect(sb_split_char("a,b,", ",").join("|")).to_equal("a|b")
+        expect(sb_split_char("a::b", "::").join("|")).to_equal("a::b")
+        expect(sb_split_selector_list("a:is(b, c), é ,d").join("|")).to_equal("a:is(b, c)| é |d")
+        expect(sb_split_ws(" a\té\n\r b ").join("|")).to_equal("a|é|b")
+        expect(sb_skip_ws_comments(" \n/* é */ /**/x", 0)).to_equal(15)
+        expect(sb_skip_ws_comments("/ x", 0)).to_equal(0)
+        expect(sb_skip_ws_comments(" /* x", 0)).to_equal(1)
+        expect(sb_find_matching_paren("é(a(b)c)", 2)).to_equal(8)
+
+    it "keeps what sets it apart from web_find_from":
+        # Not found is 999999999, not -1; an empty word past the end is not found.
+        expect(sb_find("abc", "x", 0)).to_equal(999999999)
+        expect(sb_find("abc", "", 3)).to_equal(3)
+        expect(sb_find("abc", "", 4)).to_equal(999999999)
+        expect(sb_find("abc", "c", 999999999)).to_equal(999999999)
+
+    it "answers in bytes, also behind letters of more than one byte":
+        expect(sb_find(r"café {x}", r"{", 0)).to_equal(6)
+        expect(sb_find("a.b", ".", 2)).to_equal(999999999)
+        expect(find_matching_brace(r"{ é {} }", 0) as i64).to_equal(8)
+        expect(find_matching_brace(r"} {}", 0) as i64).to_equal(999999999)

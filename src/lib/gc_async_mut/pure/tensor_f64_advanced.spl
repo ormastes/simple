@@ -13,6 +13,33 @@ use std.pure.tensor_f64 (TensorF64, from_data, zeros, compute_strides)
 # Stack - Stack tensors along new dimension
 # ============================================================================
 
+val _ADV_MAX_ELEMENTS: i64 = 16777216
+
+fn _adv_checked_numel(shape: [i64]) -> i64:
+    var total: i64 = 1
+    var i = 0
+    while i < shape.len():
+        val dim = shape[i]
+        if dim < 0:
+            return -1
+        if dim == 0:
+            return 0
+        if total > _ADV_MAX_ELEMENTS / dim:
+            return -1
+        total = total * dim
+        i = i + 1
+    total
+
+fn _adv_shapes_equal(a: [i64], b: [i64]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
 fn stack(tensors: [TensorF64], dim: i64) -> TensorF64:
     """Stack tensors along a new dimension.
 
@@ -32,27 +59,30 @@ fn stack(tensors: [TensorF64], dim: i64) -> TensorF64:
 
     val base_shape = tensors[0].shape
     val base_ndim = base_shape.len()
+    if dim < 0 or dim > base_ndim:
+        return zeros([0])
+    val base_numel = _adv_checked_numel(base_shape)
+    if base_numel < 0:
+        return zeros([0])
+    for t in tensors:
+        if not _adv_shapes_equal(t.shape, base_shape) or t.data.len() != base_numel:
+            return zeros([0])
 
     # Build new shape with added dimension
     var new_shape: [i64] = []
-    var d = 0
-    while d < base_ndim + 1:
-        if d == dim:
+    var bd = 0
+    while bd < base_ndim:
+        if bd == dim:
             new_shape.push(tensors.len())
-        if d < base_ndim:
-            val idx = if d < dim: d else: d - 1
-            new_shape.push(base_shape[idx])
-        elif d == base_ndim and dim == base_ndim:
-            new_shape.push(tensors.len())
-        d = d + 1
+        new_shape.push(base_shape[bd])
+        bd = bd + 1
+    if dim == base_ndim:
+        new_shape.push(tensors.len())
 
-    # Compute new strides
     val new_strides = compute_strides(new_shape)
-
-    # Allocate result data
-    var numel = 1
-    for s in new_shape:
-        numel = numel * s
+    val numel = _adv_checked_numel(new_shape)
+    if numel < 0:
+        return zeros([0])
 
     var result_data: [f64] = []
     var i = 0
@@ -60,17 +90,16 @@ fn stack(tensors: [TensorF64], dim: i64) -> TensorF64:
         result_data.push(0.0)
         i = i + 1
 
+    if numel == 0 or base_numel == 0:
+        return from_data(result_data, new_shape)
+
     # Copy data from each tensor
     var tensor_idx = 0
     while tensor_idx < tensors.len():
         val t = tensors[tensor_idx]
         var elem_idx = 0
         while elem_idx < t.data.len():
-            # Compute multi-dimensional index in result
-            var result_offset = 0
             var remaining = elem_idx
-
-            # Build index for base dimensions
             var base_idx: [i64] = []
             var base_d = base_ndim - 1
             while base_d >= 0:
@@ -81,16 +110,14 @@ fn stack(tensors: [TensorF64], dim: i64) -> TensorF64:
 
             # Insert tensor index at dim position
             var full_idx: [i64] = []
-            var fd = 0
-            while fd < base_ndim + 1:
-                if fd == dim:
+            var bi = 0
+            while bi < base_ndim:
+                if bi == dim:
                     full_idx.push(tensor_idx)
-                if fd < base_ndim:
-                    val bidx = if fd < dim: fd else: fd - 1
-                    full_idx.push(base_idx[bidx])
-                elif fd == base_ndim and dim == base_ndim:
-                    full_idx.push(tensor_idx)
-                fd = fd + 1
+                full_idx.push(base_idx[bi])
+                bi = bi + 1
+            if dim == base_ndim:
+                full_idx.push(tensor_idx)
 
             # Compute flat offset
             var off = 0
@@ -129,10 +156,24 @@ fn concat(tensors: [TensorF64], dim: i64) -> TensorF64:
 
     val base_shape = tensors[0].shape
     val ndim = base_shape.len()
+    if dim < 0 or dim >= ndim:
+        return zeros([0])
 
-    # Compute concatenated size along dim
+    # Validate shapes and compute concatenated size along dim
     var concat_size = 0
     for t in tensors:
+        if t.shape.len() != ndim:
+            return zeros([0])
+        var cd = 0
+        while cd < ndim:
+            if t.shape[cd] < 0:
+                return zeros([0])
+            if cd != dim and t.shape[cd] != base_shape[cd]:
+                return zeros([0])
+            cd = cd + 1
+        val t_numel = _adv_checked_numel(t.shape)
+        if t_numel < 0 or t.data.len() != t_numel:
+            return zeros([0])
         concat_size = concat_size + t.shape[dim]
 
     # Build new shape
@@ -145,10 +186,9 @@ fn concat(tensors: [TensorF64], dim: i64) -> TensorF64:
             new_shape.push(base_shape[d])
         d = d + 1
 
-    # Allocate result
-    var numel = 1
-    for s in new_shape:
-        numel = numel * s
+    val numel = _adv_checked_numel(new_shape)
+    if numel < 0:
+        return zeros([0])
 
     var result_data: [f64] = []
     var i = 0
@@ -156,11 +196,17 @@ fn concat(tensors: [TensorF64], dim: i64) -> TensorF64:
         result_data.push(0.0)
         i = i + 1
 
+    if numel == 0:
+        return from_data(result_data, new_shape)
+
     val new_strides = compute_strides(new_shape)
 
     # Copy each tensor with offset along dim
     var dim_offset = 0
     for t in tensors:
+        if t.data.len() == 0:
+            dim_offset = dim_offset + t.shape[dim]
+            continue
         var elem_idx = 0
         while elem_idx < t.data.len():
             # Compute source multi-dim index
@@ -219,6 +265,15 @@ fn split(tensor: TensorF64, sizes: [i64], dim: i64) -> [TensorF64]:
     """
     var results: [TensorF64] = []
     val ndim = tensor.shape.len()
+    if dim < 0 or dim >= ndim:
+        return []
+    var size_sum = 0
+    for cs in sizes:
+        if cs < 0:
+            return []
+        size_sum = size_sum + cs
+    if size_sum > tensor.shape[dim]:
+        return []
 
     var dim_offset = 0
     for chunk_size in sizes:
@@ -232,14 +287,13 @@ fn split(tensor: TensorF64, sizes: [i64], dim: i64) -> [TensorF64]:
                 chunk_shape.push(tensor.shape[d])
             d = d + 1
 
-        # Allocate chunk data
-        var chunk_numel = 1
-        for s in chunk_shape:
-            chunk_numel = chunk_numel * s
+        val chunk_numel = _adv_checked_numel(chunk_shape)
+        if chunk_numel < 0:
+            return []
 
         var chunk_data: [f64] = []
 
-        # Copy elements for this chunk
+        # Copy elements for this chunk (chunk_numel > 0 guarantees all dims > 0)
         var elem_idx = 0
         while elem_idx < chunk_numel:
             # Compute multi-dim index in chunk
@@ -300,14 +354,29 @@ fn reshape(tensor: TensorF64, shape: [i64]) -> TensorF64:
 
     # Find -1 dimension and compute inferred size
     var inferred_dim = -1
-    var known_product = 1
+    var known_product: i64 = 1
     var d = 0
     while d < shape.len():
-        if shape[d] == -1:
+        val s = shape[d]
+        if s == -1:
+            if inferred_dim >= 0:
+                return zeros([0])
             inferred_dim = d
+        elif s < 0:
+            return zeros([0])
+        elif s == 0:
+            known_product = 0
+        elif known_product > 0 and known_product <= _ADV_MAX_ELEMENTS / s:
+            known_product = known_product * s
         else:
-            known_product = known_product * shape[d]
+            return zeros([0])
         d = d + 1
+
+    if inferred_dim >= 0:
+        if known_product <= 0 or total_elems % known_product != 0:
+            return zeros([0])
+    elif known_product != total_elems:
+        return zeros([0])
 
     # Build final shape
     var final_shape: [i64] = []
@@ -346,6 +415,19 @@ fn permute(tensor: TensorF64, dims: [i64]) -> TensorF64:
         -> result shape [4, 2, 3]
     """
     val ndim = tensor.shape.len()
+    if dims.len() != ndim:
+        return zeros([0])
+
+    # Validate permutation (bounds and uniqueness)
+    var seen: [bool] = []
+    var si = 0
+    while si < ndim:
+        seen.push(false)
+        si = si + 1
+    for d in dims:
+        if d < 0 or d >= ndim or seen[d]:
+            return zeros([0])
+        seen[d] = true
 
     # Build new shape
     var new_shape: [i64] = []
@@ -353,12 +435,17 @@ fn permute(tensor: TensorF64, dims: [i64]) -> TensorF64:
         new_shape.push(tensor.shape[d])
 
     # Allocate result
-    var numel = tensor.numel()
+    val numel = _adv_checked_numel(new_shape)
+    if numel < 0 or numel != tensor.data.len():
+        return zeros([0])
     var result_data: [f64] = []
     var i = 0
     while i < numel:
         result_data.push(0.0)
         i = i + 1
+
+    if numel == 0:
+        return from_data(result_data, new_shape)
 
     val new_strides = compute_strides(new_shape)
 

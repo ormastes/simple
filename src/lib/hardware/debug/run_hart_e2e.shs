@@ -7,7 +7,7 @@
 # elaboration from CWD, so this harness stages a deterministic payload in a
 # scratch run dir (it does NOT touch any repo .mem consumed by other gates).
 #
-# PASS when the run prints "JTAG HART E2E: ALL PASS".
+# Require a clean simulator exit and the ordered testbench checkpoints.
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
@@ -38,13 +38,33 @@ ghdl -a --std=$STD --workdir=. "$DEBUG_DIR/tb_hart_integration.vhd"
 ghdl -e --std=$STD --workdir=. tb_hart_integration
 
 LOG="$RUN_DIR/tb_hart_integration.log"
-ghdl -r --std=$STD --workdir=. tb_hart_integration > "$LOG" 2>&1 || true
+sim_status=0
+ghdl -r --std=$STD --workdir=. tb_hart_integration --assert-level=error --stop-time=50ms \
+  > "$LOG" 2>&1 || sim_status=$?
+printf '%s\n' "$sim_status" > "$RUN_DIR/sim.status"
 cat "$LOG"
 
-if grep -q "JTAG HART E2E: ALL PASS" "$LOG"; then
+if [ "$sim_status" -ne 0 ]; then
+  echo "run_hart_e2e: FAIL (ghdl -r exited $sim_status, see $LOG)" >&2
+  exit "$sim_status"
+fi
+
+if awk '
+    BEGIN { split("A B C D D+ E", expected, " ") }
+    tolower($0) ~ /:error:|\((assertion|report) (error|failure)\)/ { bad = 1 }
+    /tb_hart_integration\.vhd:[0-9]+:[0-9]+:@[^:]+:\(report note\): HART-INT STAGE [A-Z+]+ PASS:/ {
+      stage = $0
+      sub(/^.*HART-INT STAGE /, "", stage); sub(/ PASS:.*/, "", stage)
+      if (terminal || stage != expected[++seen]) bad = 1
+    }
+    /tb_hart_integration\.vhd:[0-9]+:[0-9]+:@[^:]+:\(report note\): JTAG HART E2E: ALL PASS$/ {
+      if (seen != 6) bad = 1
+      terminal++
+    }
+    END { exit (bad || seen != 6 || terminal != 1) }
+  ' "$LOG"; then
   echo "run_hart_e2e: PASS"
   exit 0
-else
-  echo "run_hart_e2e: FAIL (no ALL PASS marker; see $LOG)"
-  exit 1
 fi
+echo "run_hart_e2e: FAIL (missing, unordered or invalid testbench checkpoints; see $LOG)"
+exit 1

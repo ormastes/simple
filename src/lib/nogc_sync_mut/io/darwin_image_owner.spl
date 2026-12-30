@@ -2,11 +2,19 @@
 @when(os="macos"):
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.nogc_sync_mut.io.path_identity_abi.{malloc, free, realpath}
-use std.nogc_sync_mut.io.volatile_ops.{volatile_write_u32, volatile_read_u8}
+use std.nogc_sync_mut.io.volatile_ops.{volatile_write_u32, volatile_read_u8, volatile_read_u32, volatile_read_u64}
 
 # contract: caller-owned nonnull buffer and u32 bufsize; non-zero return means failure or truncation
 @unsafe(reason: "dyld copies current Mach-O executable path into caller-owned nonnull buffer and updates u32 capacity", capabilities: [ffi, raw_ptr])
 extern fn _NSGetExecutablePath(buffer: i64, bufsize: i64) -> i32
+
+# contract: buffer is 0 (count query) or caller-owned buffer of buffersize bytes; returns count of PIDs or <= 0 on error
+@unsafe(reason: "libproc copies active PID table into caller-owned buffer without spawning setuid /bin/ps", capabilities: [ffi, raw_ptr])
+extern fn proc_listallpids(buffer: i64, buffersize: i32) -> i32
+
+# contract: flavor 2 (PROC_PIDTASKALLINFO) writes 232-byte proc_taskallinfo into caller-owned buffer; returns bytes written or <= 0
+@unsafe(reason: "libproc writes proc_taskallinfo struct for readable PIDs into caller-owned buffer", capabilities: [ffi, raw_ptr])
+extern fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: i64, buffersize: i32) -> i32
 
 # Capacity is exposed for genuine dyld truncation qualification.
 # @allow(primitive_api): byte-buffer capacity bound exposed for genuine dyld truncation testing
@@ -50,10 +58,69 @@ pub fn darwin_image_path_with_capacity(capacity: i64) -> Result<text, text>:
     if decoded == "" or not decoded.starts_with("/") or decoded.ends_with(".spl"):
         return Err("Darwin image query invalid executable path")
     Ok(decoded)
+
+val DARWIN_PROC_PIDTASKALLINFO: i32 = 2
+val DARWIN_PROC_TASKALLINFO_SIZE: i64 = 232
+val DARWIN_PBI_STATUS_OFFSET: i64 = 4
+val DARWIN_PBI_PID_OFFSET: i64 = 12
+val DARWIN_PBI_PPID_OFFSET: i64 = 16
+val DARWIN_PTI_RESIDENT_SIZE_OFFSET: i64 = 144
+val DARWIN_PROC_SZOMB: i64 = 5
+val DARWIN_PROC_LIST_MAX_PIDS: i64 = 65536
+
+@unsafe(reason: "bounded libproc PID + proc_taskallinfo buffers allocated via malloc and freed before return", capabilities: [ffi, raw_ptr])
+fn _darwin_process_table_snapshot_impl(include_state: bool) -> Result<text, text>:
+    val est = proc_listallpids(0, 0) as i64
+    if est <= 0:
+        return Err("Darwin proc_listallpids count query failed")
+    var cap = est + 128
+    if cap > DARWIN_PROC_LIST_MAX_PIDS:
+        cap = DARWIN_PROC_LIST_MAX_PIDS
+    val pid_bytes = cap * 4
+    val pids_buf = malloc(pid_bytes as u64)
+    if pids_buf == 0:
+        return Err("Darwin process table pid buffer allocation failed")
+    val info_buf = malloc(DARWIN_PROC_TASKALLINFO_SIZE as u64)
+    if info_buf == 0:
+        free(pids_buf)
+        return Err("Darwin process table info buffer allocation failed")
+    val count = proc_listallpids(pids_buf, pid_bytes as i32) as i64
+    if count <= 0:
+        free(info_buf)
+        free(pids_buf)
+        return Err("Darwin proc_listallpids read failed")
+    val limit = if count > cap: cap else: count
+    var lines: [text] = []
+    var i: i64 = 0
+    while i < limit:
+        val pid_val = volatile_read_u32(pids_buf + i * 4) as i64
+        if pid_val > 0 and pid_val <= 2147483647:
+            val got = proc_pidinfo(pid_val as i32, DARWIN_PROC_PIDTASKALLINFO, 0u64, info_buf, DARWIN_PROC_TASKALLINFO_SIZE as i32) as i64
+            if got == DARWIN_PROC_TASKALLINFO_SIZE:
+                val pbi_pid = volatile_read_u32(info_buf + DARWIN_PBI_PID_OFFSET) as i64
+                val pbi_ppid = volatile_read_u32(info_buf + DARWIN_PBI_PPID_OFFSET) as i64
+                if pbi_pid > 0:
+                    if include_state:
+                        val pbi_status = volatile_read_u32(info_buf + DARWIN_PBI_STATUS_OFFSET) as i64
+                        val st = if pbi_status == DARWIN_PROC_SZOMB: "Z" else: "R"
+                        lines.push("{pbi_pid} {pbi_ppid} {st}")
+                    else:
+                        val rss_bytes = volatile_read_u64(info_buf + DARWIN_PTI_RESIDENT_SIZE_OFFSET)
+                        val rss_kib = if rss_bytes > 0: rss_bytes / 1024 else: 0
+                        lines.push("{pbi_pid} {pbi_ppid} {rss_kib}")
+        i = i + 1
+    free(info_buf)
+    free(pids_buf)
+    if lines.len() == 0:
+        return Err("Darwin proc_pidinfo returned no readable processes")
+    Ok(lines.join("\n") + "\n")
 @else:
 # @allow(primitive_api): byte-buffer capacity bound exposed for genuine dyld truncation testing
 pub fn darwin_image_path_with_capacity(capacity: i64) -> Result<text, text>:
     Err("Darwin image query unavailable on this platform")
+
+fn _darwin_process_table_snapshot_impl(include_state: bool) -> Result<text, text>:
+    Err("Darwin process query unavailable on this platform")
 @end
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in darwin_image_path", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
@@ -61,4 +128,14 @@ pub fn darwin_image_path() -> Result<text, text>:
     unsafe(capabilities: [ffi, raw_ptr]):
         darwin_image_path_with_capacity(32768)
 
-export darwin_image_path_with_capacity, darwin_image_path
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in darwin_process_rss_snapshot", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+pub fn darwin_process_rss_snapshot() -> Result<text, text>:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        _darwin_process_table_snapshot_impl(false)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in darwin_process_live_snapshot", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+pub fn darwin_process_live_snapshot() -> Result<text, text>:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        _darwin_process_table_snapshot_impl(true)
+
+export darwin_image_path_with_capacity, darwin_image_path, darwin_process_rss_snapshot, darwin_process_live_snapshot

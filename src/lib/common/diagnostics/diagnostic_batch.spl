@@ -216,27 +216,32 @@ impl DiagnosticBatchV1:
     fn push(id: text, diagnostic: DiagnosticV1) -> DiagnosticBatchV1:
         var result = self
         result.diagnostics.push(BatchDiagnostic(id: id, diagnostic: diagnostic))
+        result.finalized = false
         result
 
     fn with_status(status: BatchStatus, reason: text) -> DiagnosticBatchV1:
         var result = self
         result.status = status
         result.incomplete_reason = Some(reason)
+        result.finalized = false
         result
 
     fn with_related_file(path: text) -> DiagnosticBatchV1:
         var result = self
         result.related_files.push(path)
+        result.finalized = false
         result
 
     fn with_target_profile(profile: BatchTargetProfileV1) -> DiagnosticBatchV1:
         var result = self
         result.target_profile = Some(profile)
+        result.finalized = false
         result
 
     fn with_coverage(receipt: CoverageReceiptV1) -> DiagnosticBatchV1:
         var result = self
         result.coverage = Some(receipt)
+        result.finalized = false
         result
 
     fn has_fast_lint_scope_admission() -> bool:
@@ -269,10 +274,14 @@ impl DiagnosticBatchV1:
     fn verdict_name() -> text:
         if self.status != BatchStatus.Complete:
             return self.status.name()
+        if self.incomplete_reason.?:
+            return "incomplete"
         if self.diagnostics.len() > 0:
             return "findings"
         match self.coverage:
             case Some(cov):
+                if cov.requested_rules <= 0 or not cov.counts_conserved():
+                    return "incomplete"
                 if cov.timed_out_rules > 0:
                     return "timed_out"
                 if cov.budget_exhausted:
@@ -282,6 +291,8 @@ impl DiagnosticBatchV1:
                 if cov.skipped_rules > 0:
                     if self.has_fast_lint_scope_admission():
                         return "fast_clean"
+                    return "incomplete"
+                if cov.executed_rules <= 0:
                     return "incomplete"
                 "clean"
             case None:
@@ -326,7 +337,7 @@ impl DiagnosticBatchV1:
                         return Err("cannot finalize batch as complete when unsupported_rules > 0")
                     if cov.skipped_rules > 0 and not self.has_fast_lint_scope_admission():
                         return Err("cannot finalize batch as complete with skipped_rules > 0 without fast_lint scope admission")
-                    if cov.executed_rules <= 0 and cov.exempted_rules <= 0:
+                    if cov.executed_rules <= 0:
                         return Err("cannot finalize batch as complete with zero executed_rules")
                 case None:
                     val _ = 0

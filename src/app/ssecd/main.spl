@@ -7,10 +7,26 @@ use std.sffi.cli_args.{cli_get_args}
 use std.nogc_sync_mut.security.providers.linux_provider_v1.{linux_software_vault_capabilities}
 use std.nogc_sync_mut.security.providers.windows_provider_v1.{windows_dpapi_vault_capabilities, windows_cng_tpm_capabilities}
 use std.nogc_sync_mut.security.providers.macos_provider_v1.{macos_keychain_capabilities, macos_secure_enclave_capabilities}
+use std.nogc_sync_mut.security.providers.registry_v1.{register_bsd_and_simpleos_providers}
+use std.nogc_sync_mut.security.providers.simpleos_provider_v1.{SimpleOsHalCapabilitiesV1}
 use std.nogc_sync_mut.security.broker.ssecd_service_v1.{SsecdBrokerV1}
 
 fn _print_provider_line(name: text, assurance: text, hw: bool):
     print "provider={name} assurance={assurance} hardware_nonexportable={hw}"
+
+pub fn ssecd_build_broker() -> Result<SsecdBrokerV1, text>:
+    var broker = SsecdBrokerV1.new(1, "local.default", 64, 256)
+    broker.registry.register_provider(linux_software_vault_capabilities(false))
+    broker.registry.register_provider(windows_dpapi_vault_capabilities())
+    broker.registry.register_provider(windows_cng_tpm_capabilities(false))
+    broker.registry.register_provider(macos_keychain_capabilities())
+    broker.registry.register_provider(macos_secure_enclave_capabilities(false))
+    # Catalog capability descriptors only (hardware_nonexportable=false); does
+    # not attest live hardware or start an IPC listener.
+    val simpleos_hal = SimpleOsHalCapabilitiesV1.full(broker.incarnation, false)
+    match register_bsd_and_simpleos_providers(broker.registry, false, simpleos_hal):
+        case Ok(_): Ok(broker)
+        case Err(err): Err(err.message)
 
 fn main() -> i64:
     val args = cli_get_args()
@@ -18,12 +34,11 @@ fn main() -> i64:
     if args.len() > 1:
         cmd = args[1]
 
-    var broker = SsecdBrokerV1.new(1, "local.default", 64, 256)
-    broker.registry.register_provider(linux_software_vault_capabilities(false))
-    broker.registry.register_provider(windows_dpapi_vault_capabilities())
-    broker.registry.register_provider(windows_cng_tpm_capabilities(false))
-    broker.registry.register_provider(macos_keychain_capabilities())
-    broker.registry.register_provider(macos_secure_enclave_capabilities(false))
+    val broker = match ssecd_build_broker():
+        case Ok(b): b
+        case Err(msg):
+            print "ssecd error: {msg}"
+            return 1
 
     if cmd == "providers":
         val list = broker.registry.list_providers()
@@ -37,3 +52,5 @@ fn main() -> i64:
 
     print "usage: ssecd [status|providers]"
     1
+
+export ssecd_build_broker

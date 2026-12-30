@@ -11,6 +11,9 @@ val WS_PAYLOAD_LEN_16BIT = 126   # Use 16-bit extended length
 val WS_PAYLOAD_LEN_64BIT = 127   # Use 64-bit extended length
 val WS_MAX_16BIT_PAYLOAD = 65535  # Maximum value for 16-bit payload length
 
+# Maximum accepted frame payload size (64 MiB)
+val WS_MAX_FRAME_PAYLOAD = 67108864
+
 # Maximum payload for a control frame (RFC 6455 Section 5.5)
 val WS_MAX_CONTROL_PAYLOAD = 125
 
@@ -196,7 +199,7 @@ fn decode_frame(data: text) -> Result<WsFrame>:
         if payload_len == WS_PAYLOAD_LEN_64BIT:
             if data.len() < pos + 8:
                 return Err(parse_error("ws: frame too short for 64-bit payload length"))
-            # Read the lower 4 bytes (ignore upper 4 for practical sizes)
+            # Only lengths that fit the lower 4 bytes are accepted.
             val b7 = decode_byte_val(data, pos)
             val b6 = decode_byte_val(data, pos + 1)
             val b5 = decode_byte_val(data, pos + 2)
@@ -205,8 +208,20 @@ fn decode_frame(data: text) -> Result<WsFrame>:
             val b2 = decode_byte_val(data, pos + 5)
             val b1 = decode_byte_val(data, pos + 6)
             val b0 = decode_byte_val(data, pos + 7)
+            if b7 + b6 + b5 + b4 > 0 or b3 >= 128:
+                return Err(parse_error("ws: 64-bit payload length is too large"))
             payload_len = b3 * 16777216 + b2 * 65536 + b1 * 256 + b0
             pos = pos + 8
+
+    if payload_len < 0 or payload_len > WS_MAX_FRAME_PAYLOAD:
+        return Err(parse_error("ws: payload length exceeds maximum"))
+
+    # RFC 6455 Section 5.5: control frames must not be fragmented and <= 125 bytes
+    if is_control_opcode(opcode):
+        if not fin:
+            return Err(parse_error("ws: fragmented control frame rejected"))
+        if payload_len > WS_MAX_CONTROL_PAYLOAD:
+            return Err(parse_error("ws: control frame payload exceeds 125 bytes"))
 
     # Masking key (4 bytes if masked)
     var mask_key = []
@@ -219,8 +234,8 @@ fn decode_frame(data: text) -> Result<WsFrame>:
         mask_key.push(decode_byte_val(data, pos + 3))
         pos = pos + 4
 
-    # Payload data
-    if data.len() < pos + payload_len:
+    # Payload data (overflow-safe subtraction check)
+    if data.len() - pos < payload_len:
         return Err(parse_error("ws: frame too short for payload (need {pos + payload_len}, have {data.len()})"))
 
     val payload = if payload_len > 0:

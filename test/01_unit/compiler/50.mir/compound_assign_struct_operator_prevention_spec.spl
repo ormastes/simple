@@ -1,0 +1,88 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for compound assignment on user structs across operators and places
+
+Prevents regressions of `native_compound_assign_ignores_own_operator_2026-12-25`:
+- multi-field struct with `__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__`
+- chained compound assignments on locals (`w -= a; w -= b`) preserve struct metadata
+- struct field places (`box.v += ...`), unannotated dict/list places, and module globals
+- struct without a matching operator fails MIR lowering cleanly instead of emitting `add ptr`
+- scalar/text/array `+=` continues to work unchanged
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+describe "compound assignment struct operator prevention":
+    it "refuses compound assignment on a struct without a matching operator impl":
+        val src =
+            "struct Plain:\n" +
+            "    x: i64\n" +
+            "fn main():\n" +
+            "    var p = Plain(x: 1)\n" +
+            "    p -= Plain(x: 2)\n"
+        val ast = parse_full_frontend(src, "compound_struct_missing_op.spl", "compound_struct_missing_op", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("compound_struct_missing_op.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val _ = mir_lowering.lower_module(hir)
+        expect(mir_lowering.errors.len()).to_be_greater_than(0)
+        expect(mir_lowering.errors[0].message).to_contain("operator overload for struct")
+
+    if host_os() != "linux":
+        skip("executes multi-field operators, fields, globals, and containers natively", "the link line uses Linux linker flags")
+    else:
+        it "executes multi-field operators, fields, globals, and containers natively":
+            val src =
+                "struct Vec2:\n" +
+                "    x: i64\n" +
+                "    y: i64\n" +
+                "impl Vec2:\n" +
+                "    fn __add__(other: Vec2) -> Vec2:\n" +
+                "        Vec2(x: self.x + other.x, y: self.y + other.y)\n" +
+                "    fn __sub__(other: Vec2) -> Vec2:\n" +
+                "        Vec2(x: self.x - other.x, y: self.y - other.y)\n" +
+                "    fn __mul__(other: Vec2) -> Vec2:\n" +
+                "        Vec2(x: self.x * other.x, y: self.y * other.y)\n" +
+                "    fn __div__(other: Vec2) -> Vec2:\n" +
+                "        Vec2(x: self.x / other.x, y: self.y / other.y)\n" +
+                "    fn __mod__(other: Vec2) -> Vec2:\n" +
+                "        Vec2(x: self.x % other.x, y: self.y % other.y)\n" +
+                "struct Holder:\n" +
+                "    v: Vec2\n" +
+                "var g_vec = Vec2(x: 10, y: 20)\n" +
+                "fn main():\n" +
+                "    var w = Vec2(x: 10, y: 20)\n" +
+                "    w -= Vec2(x: 3, y: 4)\n" +
+                "    w -= Vec2(x: 1, y: 2)\n" +
+                "    w *= Vec2(x: 2, y: 3)\n" +
+                "    w /= Vec2(x: 3, y: 7)\n" +
+                "    w %= Vec2(x: 3, y: 5)\n" +
+                "    var h = Holder(v: Vec2(x: 1, y: 2))\n" +
+                "    h.v += Vec2(x: 4, y: 6)\n" +
+                "    h.v -= Vec2(x: 2, y: 1)\n" +
+                "    g_vec += Vec2(x: 5, y: 7)\n" +
+                "    var d = {\"a\": Vec2(x: 2, y: 9)}\n" +
+                "    d[\"a\"] += Vec2(x: 5, y: 1)\n" +
+                "    d[\"a\"] -= Vec2(x: 1, y: 4)\n" +
+                "    var xs = [Vec2(x: 3, y: 4), Vec2(x: 5, y: 6)]\n" +
+                "    xs[1] += xs[0]\n" +
+                "    xs[1] -= Vec2(x: 1, y: 2)\n" +
+                "    var nums = [2, 3]\n" +
+                "    nums[1] += nums[0]\n" +
+                "    var s = \"hi\"\n" +
+                "    s += \"!\"\n" +
+                "    var dm = {\"k\": 2}\n" +
+                "    dm[\"k\"] += 5\n" +
+                "    print \"\{w.x},\{w.y}|\{h.v.x},\{h.v.y}|\{g_vec.x},\{g_vec.y}|\{d[\"a\"].x},\{d[\"a\"].y}|\{xs[1].x},\{xs[1].y}|\{nums[1]}|\{s}|\{dm[\"k\"]}\"\n"
+            expect(native_program_output(src, "compound_struct_prevention")).to_equal("1,1|3,7|15,27|6,6|7,8|5|hi!|7\n")

@@ -122,12 +122,14 @@ class CdpSession:
 
     me wait_for_selector(selector: text, timeout_ms: i64) -> Result<(), PlayError>:
         val js = "(() => { return document.querySelector('" + _js_escape(selector) + "') !== null; })()"
-        val poll_ms = 100
-        val deadline = time_now_unix_micros() + (timeout_ms * 1000)
+        val poll_ms = 50
+        val bounded = if timeout_ms <= 0: 0 elif timeout_ms > 600000: 600000 else: timeout_ms
+        val deadline = time_now_unix_micros() + (bounded * 1000)
         while time_now_unix_micros() < deadline:
             val body = cdp_runtime_evaluate(self.client, self.session_id, js, true, false)?
             if body.contains("\"value\":true"):
                 return Ok(())
+            sleep_ms(poll_ms)
         Err(play_error("TIMEOUT", "wait_for_selector timed out: " + selector))
 
 # ============================================================================
@@ -144,13 +146,47 @@ fn _session_extract_string(s: text, key: text) -> text:
     val rest = parts[1]
     rest.split("\"")[0]
 
+fn _session_is_int_text(s: text) -> bool:
+    if s.byte_len() == 0:
+        return false
+    var i: i64 = 0
+    if s.byte_at(0) == 45:
+        if s.byte_len() == 1:
+            return false
+        i = 1
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn _session_is_float_text(s: text) -> bool:
+    if s.byte_len() == 0:
+        return false
+    var i: i64 = 0
+    if s.byte_at(0) == 45:
+        if s.byte_len() == 1:
+            return false
+        i = 1
+    var saw_digit = false
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        val ok = (b >= 48 and b <= 57) or b == 46 or b == 101 or b == 69 or b == 43 or b == 45
+        if not ok:
+            return false
+        if b >= 48 and b <= 57:
+            saw_digit = true
+        i = i + 1
+    saw_digit
+
 fn _session_int_after_key(s: text, key: text, default_val: i64) -> i64:
     if not s.contains(key): return default_val
     val parts = s.split(key)
     if parts.len() < 2: return default_val
     val rest = parts[1].trim()
     val num_str = rest.split(",")[0].split("}")[0].split("]")[0].split(" ")[0].trim()
-    if num_str == "": return default_val
+    if not _session_is_int_text(num_str): return default_val
     int(num_str)
 
 fn _session_float_after_key(s: text, key: text, default_val: f64) -> f64:
@@ -159,19 +195,21 @@ fn _session_float_after_key(s: text, key: text, default_val: f64) -> f64:
     if parts.len() < 2: return default_val
     val rest = parts[1].trim()
     val num_str = rest.split(",")[0].split("}")[0].split("]")[0].split(" ")[0].trim()
-    if num_str == "": return default_val
+    if not _session_is_float_text(num_str): return default_val
     float(num_str)
 
 fn _js_escape(selector: text) -> text:
     var r = selector.replace("\\", "\\\\")
     r = r.replace("'", "\\'")
+    r = r.replace("\r", "\\r")
+    r = r.replace("\n", "\\n")
+    r = r.replace("\0", "\\0")
+    r = r.replace("\u2028", "\\u2028")
+    r = r.replace("\u2029", "\\u2029")
     r
 
 fn _js_string_literal(value: text) -> text:
-    var r = value.replace("\\", "\\\\")
-    r = r.replace("'", "\\'")
-    r = r.replace("\n", "\\n")
-    r = r.replace("\r", "\\r")
-    "'" + r + "'"
+    "'" + _js_escape(value) + "'"
 
+use std.nogc_sync_mut.sffi.system.{sleep_ms}
 use std.io_runtime.{time_now_unix_micros}

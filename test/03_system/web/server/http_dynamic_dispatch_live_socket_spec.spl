@@ -26,6 +26,7 @@ use std.nogc_sync_mut.http_server.router.{Router}
 use std.nogc_sync_mut.http_server.server.{SimpleHttpServer}
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.concurrent.thread.{thread_sleep}
 
 val DYN_MARKER = "DYN-HANDLER-RAN-91"
 
@@ -48,6 +49,7 @@ fn drive_one_request(request_bytes: text) -> text:
                 Ok(addr):
                     var router = Router.new()
                     router.get("/api/dyn", dyn_handler)
+                    router.head("/api/dyn", dyn_handler)
                     val server = SimpleHttpServer.new("127.0.0.1", 0, router)
                     match TcpStream.connect(addr):
                         Err(_):
@@ -101,3 +103,29 @@ describe "sync http server — dynamic dispatch over a live loopback socket":
         val wire = drive_one_request("POST /api/dyn HTTP/1.1\r\nHost: loopback\r\nContent-Length : 4\r\nConnection: close\r\n\r\nWiki")
         expect(wire).to_contain("HTTP/1.1 400")
         expect(wire.contains(DYN_MARKER)).to_equal(false)
+
+    it "answers HEAD with the GET length and no body on the wire":
+        val get_wire = drive_one_request("GET /api/dyn HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n")
+        val head_wire = drive_one_request("HEAD /api/dyn HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n")
+        val body = get_wire.split("\r\n\r\n")[1]
+        expect(body).to_contain(DYN_MARKER)
+        expect(head_wire).to_contain("HTTP/1.1 200")
+        expect(head_wire).to_contain("Content-Length: {body.byte_len()}\r\n")
+        expect(head_wire).to_end_with("\r\n\r\n")
+
+    it "applies one read deadline across reads, however the peer drips":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val client = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        val conn = listener.accept().unwrap()
+        conn.set_read_deadline(1500)
+        expect(client.write_text_status("a")).to_equal(true)
+        expect(conn.read(10).is_ok()).to_equal(true)
+        thread_sleep(1700)
+        # Data is waiting, so only the elapsed total can refuse this read.
+        expect(client.write_text_status("b")).to_equal(true)
+        expect(conn.read(10).is_ok()).to_equal(false)
+        conn.set_read_deadline(0)
+        expect(conn.read(10).is_ok()).to_equal(true)
+        val _ = client.close()
+        val _ = conn.close()
+        val _ = listener.close()

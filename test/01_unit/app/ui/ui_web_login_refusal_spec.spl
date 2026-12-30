@@ -1,0 +1,68 @@
+# @req REQ-SSPEC-APP
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use app.ui.web.server.{WebServer}
+use app.ui.web.async_server.{AsyncWebServer}
+use app.ui.web.tls_serve_loop.{TlsWebServer, ConnStream}
+use app.ui.web.web_access.{UiWebAccess}
+use ui_web_login_fixture.{LOGIN_UI_FILE, LOGIN_PORT, login_env, request_text, ws_request, exchange}
+
+val ORIGIN = "Origin: http://127.0.0.1:18999\r\n"
+
+# Runs `check(kind, ask)` for each server; `ask` sends one request to it.
+fn each_server(check: fn(text, fn(text) -> text)):
+    login_env()
+    for kind in ["sync", "wm"]:
+        val server = WebServer.new(LOGIN_UI_FILE, LOGIN_PORT, kind == "wm").unwrap()
+        check(kind, \request: exchange(request, \far: server.handle_connection(far)))
+    val concurrent = AsyncWebServer.new(LOGIN_UI_FILE, LOGIN_PORT).unwrap()
+    check("async", \request: exchange(request, \far: concurrent.handle_connection(far)))
+    # The TLS handler over a plain socket: this runtime has no TLS server.
+    val access = UiWebAccess.create("http", "127.0.0.1", 18999, "", false).unwrap()
+    val tls = TlsWebServer.new(LOGIN_UI_FILE, LOGIN_PORT, "", access).unwrap()
+    check("tls", \request: exchange(request, \far: tls.handle_connection(ConnStream.from_tcp(far))))
+
+fn status(answer: text) -> text:
+    val parts = answer.split(" ")
+    if parts.len() < 2: "none" else: parts[1]
+
+describe "ui.web without the start secret":
+    it "serves a page that carries no grant and no state":
+        each_server(\kind, ask:
+            val page = ask(request_text("GET", "/", "", ""))
+            expect("{kind} {status(page)}").to_equal("{kind} 403")
+            expect(page).to_contain("Open the URL that the server printed")
+            for leak in ["simple-ui-login-grant", "id=\"app\"", "hello browser", "Access-Control-Allow-Origin", "Set-Cookie"]:
+                expect("{kind} {leak} {page.contains(leak)}").to_equal("{kind} {leak} false")
+        )
+
+    it "gives no state and no WebSocket":
+        each_server(\kind, ask:
+            for request in [request_text("GET", "/api/state", ORIGIN, ""), ws_request(ORIGIN)]:
+                expect("{kind} {status(ask(request))}").to_equal("{kind} 403")
+        )
+
+    it "gives no token for a missing or guessed grant":
+        each_server(\kind, ask:
+            for body in ["{}", "{\"capability_grant\":\"legacy\"}"]:
+                val answer = ask(request_text("POST", "/ui/login", ORIGIN, body))
+                expect("{kind} {status(answer)} {answer.contains(\"token\")}").to_equal("{kind} 403 false")
+        )
+
+    it "refuses a foreign Host before any route":
+        each_server(\kind, ask:
+            for host in ["evil.example:18999", "127.0.0.1.evil.example:18999", "127.0.0.1:80", ""]:
+                val foreign = request_text("GET", "/wm.js", "", "").replace("Host: 127.0.0.1:18999", "Host: " + host)
+                expect(ask(foreign)).to_contain("forbidden_host")
+        )
+
+    it "treats another loopback port as a foreign Origin":
+        each_server(\kind, ask:
+            expect(ask(request_text("POST", "/ui/login", "Origin: http://127.0.0.1:3000\r\n", "{}"))).to_contain("forbidden_origin")
+        )
+
+    it "keeps the native window page behind the session":
+        each_server(\kind, ask:
+            if kind == "sync" or kind == "wm":
+                expect(status(ask(request_text("GET", "/wm/native_window?app_id=x", "", "")))).to_equal("403")
+        )

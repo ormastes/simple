@@ -29,6 +29,7 @@ use compiler.backend.linker.obj_taker.*
 use compiler.backend.linker.smf_reader.*
 use compiler.loader.object_provider.{ObjectProvider, ObjectProviderConfig}
 use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory, SmfRelocEntry}
+use compiler.loader.reloc_value.{loader_smf_check_code_relocs}
 use .object_mapper.{LoaderMapper, LoaderMapperConfig, ResolvedSymbol, apply_smf_relocations}
 use compiler.loader.segment_mapper.{SegmentMapper}
 use compiler.loader.smf_segment_load.{SmfSectionExtent, smf_section_extent, smf_section_bytes}
@@ -265,7 +266,9 @@ fn moduleloader_release_segment_gots(self: LazyModuleLoader, path: text) -> bool
         for k in self.segment_gots.keys():
             if k != path:
                 kept[k] = self.segment_gots[k]
-        self.segment_gots = kept
+        self.segment_gots.clear()
+        for k in kept.keys():
+            self.segment_gots[k] = kept[k]
         all_freed
 
 
@@ -369,6 +372,10 @@ fn moduleloader_load(self: LazyModuleLoader, path: text) -> LoadResult:
             lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
             return LoadResult.Error(message: relocs_result.unwrap_err())
         val relocs = relocs_result.unwrap()
+        val reloc_check = loader_smf_check_code_relocs(reader.header.arch, relocs, ordered_symbols)
+        if reloc_check.is_err():
+            lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+            return LoadResult.Error(message: reloc_check.unwrap_err())
         for reloc in relocs:
             if reloc.source_section_index != 0:
                 lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
@@ -679,7 +686,9 @@ fn moduleloader_release_hot_swap(self: LazyModuleLoader, path: text) -> Result<i
     for k in self.hot_swap_slots.keys():
         if k != path:
             kept[k] = self.hot_swap_slots[k]
-    self.hot_swap_slots = kept
+    self.hot_swap_slots.clear()
+    for k in kept.keys():
+        self.hot_swap_slots[k] = kept[k]
     Ok(freed)
 
 fn moduleloader_resolve_symbol(self: LazyModuleLoader, name: text) -> SymbolResult:
@@ -916,7 +925,9 @@ fn moduleloader_release_native_group_data(self: LazyModuleLoader,
             updated[key] = self.native_group_data_sections[key]
     if kept.len() > 0:
         updated[path] = kept
-    self.native_group_data_sections = updated
+    self.native_group_data_sections.clear()
+    for key in updated.keys():
+        self.native_group_data_sections[key] = updated[key]
     all_released
 
 # Drop the shared provider's cached SMF/object bytes for `path` so a later
@@ -985,8 +996,10 @@ fn moduleloader_try_unload_v1(self: LazyModuleLoader, path: text) -> Result<bool
 
     # 4. Remove global table entries and JIT bookkeeping for owned + module-triggered JIT symbols
     #    in a single O(G + S) pass instead of rebuilding the full map per symbol.
-    self.global_symbols = globals_without_owned
-    self.global_symbols = global_symbols_without_names(self.global_symbols, jit_symbols_to_free)
+    val _kept_global_symbols = global_symbols_without_names(globals_without_owned, jit_symbols_to_free)
+    self.global_symbols.clear()
+    for _gk in _kept_global_symbols.keys():
+        self.global_symbols[_gk] = _kept_global_symbols[_gk]
     var dead_addrs: Dict<text, bool> = {}
     for sym_name in owned_symbols:
         dead_addrs[sym_name] = true
@@ -999,7 +1012,9 @@ fn moduleloader_try_unload_v1(self: LazyModuleLoader, path: text) -> Result<bool
         for _k in self.global_symbol_addresses.keys():
             if not dead_addrs.has(_k):
                 _kept_self_global_symbol_addresses[_k] = self.global_symbol_addresses[_k]
-        self.global_symbol_addresses = _kept_self_global_symbol_addresses
+        self.global_symbol_addresses.clear()
+        for _k in _kept_self_global_symbol_addresses.keys():
+            self.global_symbol_addresses[_k] = _kept_self_global_symbol_addresses[_k]
 
     # 6. Clear template metadata for this module.
     jit.loaded_metadata = loaded_metadata_remove_path(jit.loaded_metadata, path)
@@ -1008,24 +1023,28 @@ fn moduleloader_try_unload_v1(self: LazyModuleLoader, path: text) -> Result<bool
         for _k in self.semantic_exports.keys():
             if _k != path:
                 _kept_self_semantic_exports[_k] = self.semantic_exports[_k]
-        self.semantic_exports = _kept_self_semantic_exports
+        self.semantic_exports.clear()
+        for _k in _kept_self_semantic_exports.keys():
+            self.semantic_exports[_k] = _kept_self_semantic_exports[_k]
     if self.semantic_dependencies.has(path):
         var _kept_self_semantic_dependencies: Dict<text, [text]> = {}
         for _k in self.semantic_dependencies.keys():
             if _k != path:
                 _kept_self_semantic_dependencies[_k] = self.semantic_dependencies[_k]
-        self.semantic_dependencies = _kept_self_semantic_dependencies
+        self.semantic_dependencies.clear()
+        for _k in _kept_self_semantic_dependencies.keys():
+            self.semantic_dependencies[_k] = _kept_self_semantic_dependencies[_k]
     # 7. Remove module from cache.
     moduleloader_drop_semantic_cache_record(self, path)
-    # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-    # natively (rt_dict_remove); assigning it back destroys the map on the
-    # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-    # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+    # Mutate in place via clear() + re-insert so struct by-value `self` handles
+    # stay aliased on the interpreter while avoiding Dict.remove return divergence natively.
     var _kept_self_modules: Dict<text, LazyLoadedModule> = {}
     for _k in self.modules.keys():
         if _k != path:
             _kept_self_modules[_k] = self.modules[_k]
-    self.modules = _kept_self_modules
+    self.modules.clear()
+    for _k in _kept_self_modules.keys():
+        self.modules[_k] = _kept_self_modules[_k]
     Ok(true)
 
 fn moduleloader_destroy(self: LazyModuleLoader):
@@ -1055,7 +1074,7 @@ fn moduleloader_try_destroy_v1(self: LazyModuleLoader) -> Result<bool, text>:
     if self.segment_mapper_cell.has(0):
         var seg_mapper = self.segment_mapper_cell[0]
         seg_mapper.clear()
-        self.segment_mapper_cell = {}
+        self.segment_mapper_cell.clear()
     if moduleloader_lifecycle_created(self):
         val lifecycle = self.lifecycle_cell[0]
         if moduleloader_jit_service_created(self):
@@ -1070,22 +1089,22 @@ fn moduleloader_try_destroy_v1(self: LazyModuleLoader) -> Result<bool, text>:
     if moduleloader_compiler_ctx_created(self):
         compiler_destroy_context(self.compiler_ctx_cell[0].handle)
 
-    self.compiler_ctx_cell = {}
-    self.obj_taker_cell = {}
-    self.provider_cell = {}
-    self.jit_cell = {}
-    self.loader_mapper_cell = {}
-    self.lifecycle_cell = {}
-    self.segment_mapper_cell = {}
-    self.segment_gots = {}
-    self.modules = {}
-    self.global_symbols = {}
-    self.global_symbol_addresses = {}
-    self.native_group_data_sections = {}
-    self.semantic_fingerprints = {}
-    self.dependency_semantic_fingerprints = {}
-    self.semantic_exports = {}
-    self.semantic_dependencies = {}
+    self.compiler_ctx_cell.clear()
+    self.obj_taker_cell.clear()
+    self.provider_cell.clear()
+    self.jit_cell.clear()
+    self.loader_mapper_cell.clear()
+    self.lifecycle_cell.clear()
+    self.segment_mapper_cell.clear()
+    self.segment_gots.clear()
+    self.modules.clear()
+    self.global_symbols.clear()
+    self.global_symbol_addresses.clear()
+    self.native_group_data_sections.clear()
+    self.semantic_fingerprints.clear()
+    self.dependency_semantic_fingerprints.clear()
+    self.semantic_exports.clear()
+    self.semantic_dependencies.clear()
     Ok(true)
 
 # ============================================================================

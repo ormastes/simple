@@ -1,0 +1,57 @@
+# Static source closure of an entry file, with the file that first imported each one.
+# Used by the ratchet spec (slim_core_closure_ratchet_spec.spl) and by the daily list
+# (scripts/check/check-cli-closure-growth.shs). No product code may import this file:
+# it would then count itself.
+
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+use compiler.driver.driver_entry_closure_core.{
+    driver_closure_import_specs_v1, driver_resolve_closure_import_v1,
+    driver_closure_native_owner_v1, driver_closure_importer_module_v1,
+    _driver_physical_source_key, _driver_entry_import_dirname
+}
+
+# Source roots of the full CLI build, in lookup order.
+pub val DRIVER_CLI_CLOSURE_ROOTS_V1 = [
+    "src/compositions/kernel_llvm_cranelift",
+    "src/compositions/cuda_disabled",
+    "src/compositions/core_host_slim",
+    "src/compositions/backends_host_only",
+    "src/compiler",
+    "src/app",
+    "src/lib",
+    "src/os"
+]
+
+pub struct DriverEntryClosureWalkV1:
+    files: [text]        # entry first, then breadth first
+    importers: [text]    # importers[i] first imported files[i]; "" for the entry
+    unresolved: [text]   # spellings that name no file
+
+pub fn driver_entry_closure_walk_v1(entry: text, roots: [text]) -> DriverEntryClosureWalkV1:
+    """Unique physical source files reachable from `entry` over its imports."""
+    var queue: [text] = [entry]
+    var importers: [text] = [""]
+    var queued: Dict<text, bool> = {}
+    queued[_driver_physical_source_key(entry)] = true
+    var seen: Dict<text, bool> = {}
+    var unresolved: [text] = []
+    var head: i64 = 0
+    while head < queue.len():
+        val current = queue[head]
+        head = head + 1
+        val dir = _driver_entry_import_dirname(current)
+        val module = driver_closure_importer_module_v1(current)
+        for spec in driver_closure_import_specs_v1(current):
+            val spelling = if spec.starts_with(".") and not spec.starts_with(".."): module + spec else: spec
+            if seen.contains_key(dir + "|" + spelling): continue
+            seen[dir + "|" + spelling] = true
+            match driver_resolve_closure_import_v1(spec, roots, dir):
+                case SourceRootResolutionV1.Found(path):
+                    val owner = driver_closure_native_owner_v1(path, spelling, dir)
+                    val key = _driver_physical_source_key(owner)
+                    if not queued.contains_key(key):
+                        queued[key] = true
+                        queue = queue.push(owner)
+                        importers = importers.push(current)
+                case _: unresolved = unresolved.push(spelling)
+    DriverEntryClosureWalkV1(files: queue, importers: importers, unresolved: unresolved)

@@ -1,0 +1,31 @@
+use std.common.media.dash_vod.{DashRendition, select_dash_rendition}
+use std.common.media.dash_fmp4.{DashFragmentSamples, dash_fmp4_samples}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_validate_v1}
+use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_dash_get_bytes}
+
+pub struct AcquiredDashSegment:
+    rendition: DashRendition
+    initialization_bytes: [u8]
+    fragment: DashFragmentSamples
+
+fn sibling(master: BoundedHttpTargetV1, file: text) -> BoundedHttpTargetV1:
+    var slash = master.path.byte_len()-1
+    while slash > 0 and master.path.byte_at(slash) != 47:
+        slash = slash-1
+    BoundedHttpTargetV1(tls: master.tls, host: master.host, address: master.address,
+        port: master.port, path: master.path.slice(0,slash+1)+file)
+
+@allow(primitive_api) # The caller supplies a bandwidth budget in bits/s and a zero-based segment index.
+pub fn acquire_dash_avc_segment(master: BoundedHttpTargetV1, bandwidth: i64, codecs: [text], index: i64) -> Result<AcquiredDashSegment,text>:
+    bounded_http_target_validate_v1(master)?
+    if bandwidth <= 0 or index < 0 or index >= 256:
+        return Err("invalid DASH selection")
+    val manifest = bounded_dash_get_bytes(master,"application/dash+xml",5000,65536)?
+    val rendition = select_dash_rendition(validated_utf8_bytes_to_text_linear(manifest)?,bandwidth,codecs)?
+    if index >= rendition.segments.len():
+        return Err("segment outside DASH representation")
+    val init = bounded_dash_get_bytes(sibling(master,rendition.initialization),"video/mp4",5000,262144)?
+    val media = bounded_dash_get_bytes(sibling(master,rendition.segments[index]),"video/mp4",5000,3145728)?
+    val fragment = dash_fmp4_samples(init,media,rendition.codec)?
+    Ok(AcquiredDashSegment(rendition: rendition, initialization_bytes: init, fragment: fragment))

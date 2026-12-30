@@ -1,0 +1,306 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/wm_theme_images.spl 60%
+"""Glass of the window manager's chrome, painted ahead from the wallpaper.
+
+A bar, a dock or a window shows the wallpaper behind it blurred and tinted, as
+`backdrop-filter` does in the theme's CSS. The pictures are painted once per
+theme and size. These cases compare them with the glass material itself, which
+stands for the browser: where nothing but the wallpaper lies behind a surface,
+the prepared picture must show the same pixels.
+"""
+
+use std.spec.{describe, it, expect}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DrawIrComposition}
+use common.ui.generated.aqua_light_theme_snapshot.{aqua_light_theme_render_snapshot}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.generated.glass_dark_theme_snapshot.{glass_dark_theme_render_snapshot}
+use common.ui.generated.glass_light_theme_snapshot.{glass_light_theme_render_snapshot}
+use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
+use common.ui.liquid_glass_optical.{liquid_wcag_contrast_milli}
+use common.ui.taskbar_model.{AppRef, TaskbarModel}
+use common.ui.theme_render_snapshot.{ThemeChromeSurface, ThemeRenderSnapshot}
+use common.ui.window_scene.{SharedWmScene, SharedWmWindow, WM_CHROME_KIND_TITLED, shared_wm_background_color}
+use common.ui.window_scene_draw_ir.{shared_wm_scene_draw_ir_composition}
+use common.ui.window_surface_registry.{UI_SURFACE_KIND_SIMPLE_WEB}
+use common.ui.wm_chrome_theme.{apply_theme_render_snapshot_to_wm_chrome, reset_wm_chrome_theme, set_wm_theme_glass}
+use common.ui.wm_theme_chrome_draw_ir.{WM_THEME_GLASS_PREFIX, wm_theme_color_over}
+use common.ui.wm_theme_chrome_layout.{WmChromeBox, wm_theme_bar_box, wm_theme_dock_height, wm_theme_reserved_bottom}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dResolvedDrawIrImage, engine2d_draw_ir_adv_composition_with_images}
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{engine2d_draw_ir_glass_material_pixels}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
+use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages, wm_theme_glass_config, wm_theme_glass_step, wm_theme_strip_glass_pixels, wm_theme_wallpaper_pixels, wm_theme_window_glass_pixels}
+
+fn _themes() -> [ThemeRenderSnapshot]:
+    [liquid_dark_theme_render_snapshot(), liquid_light_theme_render_snapshot(), glass_dark_theme_render_snapshot(), glass_light_theme_render_snapshot()]
+
+fn _wallpaper(snapshot: ThemeRenderSnapshot, width: i32, height: i32) -> [u32]:
+    var plane: [u32] = [0u32; width * height]
+    wm_theme_wallpaper_pixels(plane, width, height, snapshot.material.desktop_fill_rgba, snapshot.chrome.wallpaper)
+
+fn _window_glass(paper: [u32], surface: ThemeChromeSurface, width: i32, height: i32, step: i32) -> [u32]:
+    var plane: [u32] = [0u32; (width / step) * (height / step)]
+    wm_theme_window_glass_pixels(plane, paper, surface, width, height, 1, step)
+
+# The strip starts as rubbish: nothing of an old picture may stay.
+fn _strip_glass(paper: [u32], surface: ThemeChromeSurface, box: WmChromeBox, width: i32, height: i32) -> [u32]:
+    var strip: [u32] = [0xFF123456u32; width * box.height]
+    wm_theme_strip_glass_pixels(strip, paper, surface, box, width, height, 1)
+
+fn _difference(a: u32, b: u32) -> i32:
+    var worst = 0
+    for shift in [0u32, 8u32, 16u32, 24u32]:
+        val ca = ((a >> shift) & 0xFFu32) as i32
+        val cb = ((b >> shift) & 0xFFu32) as i32
+        val d = if ca > cb: ca - cb else: cb - ca
+        if d > worst:
+            worst = d
+    worst
+
+fn _window(x: i32, y: i32, focused: bool) -> SharedWmWindow:
+    SharedWmWindow(surface_id: "s1", window_id: "1", surface_kind: UI_SURFACE_KIND_SIMPLE_WEB, process_id: 1u64, app_id: "terminal", title: "Terminal", language: "und", x: x, y: y, width: 300, height: 200, tree: nil, html: "", minimized: false, focused: focused, maximized: false, z_index: 1, chrome_kind: WM_CHROME_KIND_TITLED)
+
+fn _scene(x: i32, y: i32) -> SharedWmScene:
+    SharedWmScene(width: 640, height: 480, backend: "test", windows: [_window(x, y, true)], background: shared_wm_background_color("#101010"))
+
+fn _taskbar() -> TaskbarModel:
+    TaskbarModel(pinned: [AppRef(app_id: "terminal", display_name: "Terminal", icon: "term")], running: [], tray: [])
+
+fn _composition(x: i32, y: i32) -> DrawIrComposition:
+    shared_wm_scene_draw_ir_composition(_scene(x, y), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 0)
+
+fn _glass_commands(composition: DrawIrComposition) -> i32:
+    var count: i32 = 0
+    for batch in composition.batches:
+        for command in batch.commands:
+            if command.image_uri.starts_with(WM_THEME_GLASS_PREFIX):
+                count = count + 1
+    count
+
+# The frame of one window, bar and dock, with every picture the scene names.
+fn _frame(x: i32, y: i32) -> [u32]:
+    var images = WmThemeImages()
+    images.prepare(640, 480)
+    val composition = _composition(x, y)
+    var used: [Engine2dResolvedDrawIrImage] = []
+    for image in images.images:
+        used.push(image)
+    for image in images.prepare_named(composition):
+        used.push(image)
+    var engine = Engine2D.create_with_backend(640, 480, "software")
+    val result = engine2d_draw_ir_adv_composition_with_images(engine, composition, false, used)
+    val pixels = result.pixels
+    engine.shutdown()
+    pixels
+
+# Darkest and brightest pixel among the opaque ones.
+fn _ends(pixels: [u32]) -> [u32]:
+    var dark: u32 = 0xFFFFFFFFu32
+    var bright: u32 = 0xFF000000u32
+    var low: i64 = 1000000
+    var high: i64 = -1
+    for pixel in pixels:
+        if (pixel >> 24) == 255u32:
+            val light = ((pixel >> 16) & 0xFFu32) as i64 * 21 + ((pixel >> 8) & 0xFFu32) as i64 * 72 + (pixel & 0xFFu32) as i64 * 7
+            if light < low:
+                low = light
+                dark = pixel
+            if light > high:
+                high = light
+                bright = pixel
+    [dark, bright]
+
+fn _dock_box(snapshot: ThemeRenderSnapshot, width: i32, height: i32) -> WmChromeBox:
+    WmChromeBox(x: width / 4, y: height - wm_theme_reserved_bottom(snapshot.chrome, 1), width: width / 2, height: wm_theme_dock_height(snapshot.chrome, 1))
+
+describe "prepared glass of the window manager":
+    it "draws solid surfaces unless it is switched on":
+        for snapshot in _themes():
+            apply_theme_render_snapshot_to_wm_chrome(snapshot)
+            set_wm_theme_glass(false)
+            expect(_glass_commands(_composition(100, 90))).to_equal(0)
+            set_wm_theme_glass(true)
+            expect(_glass_commands(_composition(100, 90))).to_be_greater_than(2)
+        set_wm_theme_glass(false)
+        reset_wm_chrome_theme()
+
+    it "changes nothing for themes without their own chrome":
+        for snapshot in [fluid_light_theme_render_snapshot(), aqua_light_theme_render_snapshot()]:
+            apply_theme_render_snapshot_to_wm_chrome(snapshot)
+            set_wm_theme_glass(false)
+            val plain = _composition(100, 90)
+            set_wm_theme_glass(true)
+            val glass = _composition(100, 90)
+            expect(glass.batches.len()).to_equal(plain.batches.len())
+            var b: i64 = 0
+            while b < plain.batches.len():
+                expect(glass.batches[b].commands.len()).to_equal(plain.batches[b].commands.len())
+                b = b + 1
+            expect(_glass_commands(glass)).to_equal(0)
+        set_wm_theme_glass(false)
+        reset_wm_chrome_theme()
+
+    it "equals the glass material for bar and dock":
+        for snapshot in _themes():
+            val paper = _wallpaper(snapshot, 640, 480)
+            for part in ["bar", "dock"]:
+                val surface: ThemeChromeSurface = if part == "bar": snapshot.chrome.bar else: snapshot.chrome.dock
+                val box: WmChromeBox = if part == "bar": wm_theme_bar_box(snapshot.chrome, 640, 1) else: _dock_box(snapshot, 640, 480)
+                var config = wm_theme_glass_config(surface, box, 640, 480, 1)
+                config.radius = surface.radius_px
+                val real = engine2d_draw_ir_glass_material_pixels(paper, config)
+                val strip = _strip_glass(paper, surface, box, 640, 480)
+                expect(real.len()).to_equal((box.width * box.height) as i64)
+                val half = box.height / 2
+                val radius = if surface.radius_px > half: half else: surface.radius_px
+                var wrong = 0
+                var beside = 0
+                var y = 0
+                while y < box.height:
+                    var x = 0
+                    while x < 640:
+                        val got = strip[y * 640 + x]
+                        val inside = x >= box.x and x < box.x + box.width
+                        if not inside:
+                            if got != 0u32:
+                                beside = beside + 1
+                        else:
+                            val cover = rounded_rect_coverage256(x - box.x, y, 0, 0, box.width, box.height, radius, radius, radius, radius)
+                            if cover == 256:
+                                if got != real[y * box.width + x - box.x]:
+                                    wrong = wrong + 1
+                            elif (got >> 24) as i32 > cover:
+                                wrong = wrong + 1
+                        x = x + 1
+                    y = y + 1
+                expect(wrong).to_equal(0)
+                expect(beside).to_equal(0)
+
+    it "equals the glass material for a window as large as the screen":
+        for snapshot in _themes():
+            val paper = _wallpaper(snapshot, 640, 480)
+            val surface = snapshot.chrome.window_focused
+            val real = engine2d_draw_ir_glass_material_pixels(paper, wm_theme_glass_config(surface, WmChromeBox(x: 0, y: 0, width: 640, height: 480), 640, 480, 1))
+            val made = _window_glass(paper, surface, 640, 480, 1)
+            expect(real.len()).to_equal(307200)
+            expect(made == real).to_be(true)
+
+    it "stays within four levels of the material at ordinary window places":
+        # The browser blurs the wallpaper under each window alone and mirrors it
+        # at the window's edges; the shared picture was blurred as a whole.
+        for snapshot in _themes():
+            val paper = _wallpaper(snapshot, 1440, 900)
+            val surface = snapshot.chrome.window_focused
+            val shared = _window_glass(paper, surface, 1440, 900, 1)
+            var worst = 0
+            for place in [[120, 90, 640, 420], [700, 300, 600, 400], [0, 60, 500, 700], [980, 500, 460, 340]]:
+                val box = WmChromeBox(x: place[0], y: place[1], width: place[2], height: place[3])
+                val real = engine2d_draw_ir_glass_material_pixels(paper, wm_theme_glass_config(surface, box, 1440, 900, 1))
+                expect(real.len()).to_equal((box.width * box.height) as i64)
+                var y = 0
+                while y < box.height:
+                    var x = 0
+                    while x < box.width:
+                        val d = _difference(real[y * box.width + x], shared[(box.y + y) * 1440 + box.x + x])
+                        if d > worst:
+                            worst = d
+                        x = x + 1
+                    y = y + 1
+            print "largest difference {snapshot.id}: {worst}"
+            expect(worst <= 4).to_be(true)
+
+    it "stays within four levels when a 4K screen keeps a quarter-size picture":
+        expect(wm_theme_glass_step(1440, 900)).to_equal(1)
+        expect(wm_theme_glass_step(3840, 2160)).to_equal(4)
+        # Compared at 1440x900, where the same blur meets a steeper wallpaper.
+        for snapshot in _themes():
+            val paper = _wallpaper(snapshot, 1440, 900)
+            val surface = snapshot.chrome.window_focused
+            val full = _window_glass(paper, surface, 1440, 900, 1)
+            val small = _window_glass(paper, surface, 1440, 900, 4)
+            expect(small.len()).to_equal(81000)
+            var worst = 0
+            var y = 0
+            while y < 900:
+                var x = 0
+                while x < 1440:
+                    val d = _difference(full[y * 1440 + x], small[(y / 4) * 360 + x / 4])
+                    if d > worst:
+                        worst = d
+                    x = x + 1
+                y = y + 1
+            print "quarter size {snapshot.id}: {worst}"
+            expect(worst <= 4).to_be(true)
+
+    it "shows the screen picture at the window's own place":
+        for snapshot in _themes():
+            apply_theme_render_snapshot_to_wm_chrome(snapshot)
+            set_wm_theme_glass(true)
+            val shared = _window_glass(_wallpaper(snapshot, 640, 480), snapshot.chrome.window_focused, 640, 480, 1)
+            for place in [[90, 100], [250, 160]]:
+                val frame = _frame(place[0], place[1])
+                expect(frame.len()).to_equal(307200)
+                # A free stretch of the title row, and the lowest free row.
+                var wrong = 0
+                var i = 130
+                while i < 170:
+                    val at = (place[1] + 30) * 640 + place[0] + i
+                    if frame[at] != shared[at]:
+                        wrong = wrong + 1
+                    i = i + 1
+                expect(wrong).to_equal(0)
+        set_wm_theme_glass(false)
+        reset_wm_chrome_theme()
+
+    it "paints once and reuses its pictures after a theme switch":
+        var images = WmThemeImages()
+        set_wm_theme_glass(true)
+        for snapshot in _themes():
+            apply_theme_render_snapshot_to_wm_chrome(snapshot)
+            images.prepare(640, 480)
+            expect(images.prepare_glass(_composition(100, 90)).len()).to_equal(3)
+            val painted = images.paint_count
+            # A dragged window needs no new picture.
+            expect(images.prepare_glass(_composition(140, 120)).len()).to_equal(3)
+            expect(images.paint_count).to_equal(painted)
+        expect(images.window_glass.len()).to_equal(1)
+        expect(images.strip_glass.len() <= 8).to_be(true)
+        set_wm_theme_glass(false)
+        reset_wm_chrome_theme()
+
+    it "keeps text and symbols readable over the darkest and brightest place":
+        for snapshot in _themes():
+            val chrome = snapshot.chrome
+            val paper = _wallpaper(snapshot, 1440, 900)
+            val window = _ends(_window_glass(paper, chrome.window_focused, 1440, 900, 1))
+            val bar_box = wm_theme_bar_box(chrome, 1440, 1)
+            val bar = _ends(_strip_glass(paper, chrome.bar, bar_box, 1440, 900))
+            val dock_box = _dock_box(snapshot, 1440, 900)
+            val dock = _ends(_strip_glass(paper, chrome.dock, dock_box, 1440, 900))
+            val ink = 0xFF000000u32 | (snapshot.material.text_rgba & 0x00FFFFFFu32)
+            var text_least = 100000
+            for under in [window[0], window[1], bar[0], bar[1], dock[0], dock[1]]:
+                val ratio = liquid_wcag_contrast_milli(ink, under)
+                if ratio < text_least:
+                    text_least = ratio
+            var idle_least = 100000
+            var symbol_least = 100000
+            var idle_symbol_least = 100000
+            for under in window:
+                val title = liquid_wcag_contrast_milli(wm_theme_color_over(under, snapshot.material.secondary_text_rgba), under)
+                if title < idle_least:
+                    idle_least = title
+                val group = wm_theme_color_over(under, chrome.button_group.fill_rgba)
+                val face = wm_theme_color_over(group, chrome.button.fill_rgba)
+                val symbol = liquid_wcag_contrast_milli(wm_theme_color_over(face, chrome.button_glyph_rgba), face)
+                if symbol < symbol_least:
+                    symbol_least = symbol
+                val faded = ((((chrome.button_glyph_rgba >> 24) & 0xFFu32) * (chrome.button_glyph_idle_opacity_milli as u32) / 1000u32) << 24) | (chrome.button_glyph_rgba & 0x00FFFFFFu32)
+                val idle = liquid_wcag_contrast_milli(wm_theme_color_over(face, faded), face)
+                if idle < idle_symbol_least:
+                    idle_symbol_least = idle
+            print "contrast {snapshot.id}: text {text_least} idle title {idle_least} symbol {symbol_least} idle symbol {idle_symbol_least}"
+            expect(text_least).to_be_greater_than(4499)
+            expect(idle_least).to_be_greater_than(4499)
+            expect(symbol_least).to_be_greater_than(2999)
+            expect(idle_symbol_least).to_be_greater_than(2999)

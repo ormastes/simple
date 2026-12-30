@@ -1,0 +1,56 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, hir
+#
+# Safe code may not pass a literal `None` to a parameter that cannot hold it.
+# An `any` parameter can. The exemption compared the type name with `any` only;
+# the flat parser registers a written `any` as the named type `Any`, so on the
+# self-hosted compiler `f(None)` for `fn f(value: any)` was refused with
+# "passes None to parameter value, which is not declared optional".
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+
+fn none_refusals(source: text) -> i64:
+    val parsed = parse_full_frontend(source, "none/m.spl", "none.m", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["none.m"] = parsed
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "none/m.spl", content: source, module_name: "none.m")])
+    var lowering = hirlowering_for_module("none/m.spl", surfaces.unwrap())
+    lowering.lower_module(parsed)
+    var count = 0
+    for e in lowering.errors:
+        if e.message.contains("passes None to parameter"):
+            count = count + 1
+    count
+
+fn calls(decl: text, args: [text]) -> text:
+    var source = decl + "\n    1\n\nfn main() -> i64:\n    val o: i64? = None\n"
+    for arg in args:
+        source = source + "    f(" + arg + ")\n"
+    source + "    0\n"
+
+val PRESENT_AND_ABSENT = ["None", "nil", "Some(3)", "o", "3"]
+
+describe "None passed to a parameter":
+    it "is accepted by a parameter written `any`":
+        expect(none_refusals(calls("fn f(value: any) -> i64:", PRESENT_AND_ABSENT))).to_equal(0)
+
+    it "is accepted by a parameter written `Any`":
+        expect(none_refusals(calls("fn f(value: Any) -> i64:", PRESENT_AND_ABSENT))).to_equal(0)
+
+    it "is accepted by a parameter without a type":
+        expect(none_refusals(calls("fn f(value) -> i64:", PRESENT_AND_ABSENT))).to_equal(0)
+
+    it "is accepted as an element of an `[any]` argument":
+        expect(none_refusals(calls("fn f(values: [any]) -> i64:", ["[None, 1]"]))).to_equal(0)
+
+    it "is accepted by an optional parameter":
+        expect(none_refusals(calls("fn f(value: i64?) -> i64:", ["None", "o", "3"]))).to_equal(0)
+
+    it "is still refused by a parameter declared i64":
+        expect(none_refusals(calls("fn f(value: i64) -> i64:", ["None"]))).to_equal(1)

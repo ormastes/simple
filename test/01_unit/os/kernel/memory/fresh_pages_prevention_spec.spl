@@ -1,0 +1,96 @@
+"""
+## Purpose and audience
+Every page is clean, not only the first one or its ends: a segment that is longer
+than its file content, a DMA buffer of several pages, and frames that go round.
+Prevention for simpleos_program_reads_uncleared_frames_2026-12-24, next to
+fresh_pages_spec. Finds the frames that were given out by what is no longer free.
+Audience: maintainers of kernel/memory and kernel/loader.
+"""
+# @req: REQ-TEST-MEMORY_ADDRESS_SPACE-001
+
+use std.spec.*
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read64, mmio_write64}
+use os.kernel.loader.segment_mapper.{map_segment}
+use os.kernel.memory.memory_dma_syscall_owner.{memory_dma_owned_allocate}
+use os.kernel.memory.memory_leveling_runtime.{memory_leveling_runtime_reset_for_test}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager, pmm_alloc_page_raw, pmm_free_page_raw}
+use os.kernel.memory.user_address_space.{create_user_address_space}
+use os.kernel.memory.vmm.{vmm_init_sparse_for_test}
+use os.kernel.memory.vmm_core.{vmm_map_page}
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags}
+use os.kernel.types.task_types.{UserLoadSegment}
+
+val _FIRST: u64 = 0x200000
+val _END: u64 = 0x240000
+val _LEFT: u64 = 0x5EC2E7
+# The byte offsets that are looked at: ends, middle and beside them.
+val _OFFSETS: [u64] = [0, 8, 512, 2040, 2048, 3584, 4080, 4088]
+
+fn _take_all() -> [u64]:
+    var frames: [u64] = []
+    var frame = pmm_alloc_page_raw()
+    while frame != 0:
+        frames.push(frame)
+        frame = pmm_alloc_page_raw()
+    frames
+
+fn _use_free_memory() -> i64:
+    """Writes to every free frame and gives it back; how many there are."""
+    val frames = _take_all()
+    for used in frames:
+        for offset in _OFFSETS:
+            mmio_write64(used + offset, _LEFT)
+        pmm_free_page_raw(used)
+    frames.len()
+
+fn _boot() -> i64:
+    mmio_reset_for_test()
+    expect(pmm_init_identity_range(_END, 0x100000, _FIRST)).to_be(true)
+    expect(vmm_init_sparse_for_test(pmm_get_manager(), 0)).to_be(true)
+    # An x86-64 program gets a copy of the kernel's low half, so there is one.
+    expect(vmm_map_page(VirtAddr(addr: 0x100000), PhysAddr(addr: 0x100000), VmFlags.kernel_rw())).to_be(true)
+    memory_leveling_runtime_reset_for_test()
+    _use_free_memory()
+
+fn _given_out(free_before: i64) -> (i64, i64):
+    """Frames that are no longer free, and words in them that somebody else wrote."""
+    val free = _take_all()
+    var old_words = 0
+    var frame = _FIRST
+    while frame < _END:
+        if not free.contains(frame):
+            for offset in _OFFSETS:
+                if mmio_read64(frame + offset) == _LEFT: old_words = old_words + 1
+        frame = frame + 4096
+    for unused in free:
+        pmm_free_page_raw(unused)
+    (free_before - free.len(), old_words)
+
+fn _map_four_pages() -> bool:
+    val segment = UserLoadSegment(virt_addr: 0x40000000, mem_size: 16384, file_size: 0,
+        flags: 6, align: 4096, data: [])
+    map_segment(create_user_address_space(), segment, []).is_ok()
+
+describe "every page that is given out":
+    it "is clean in a segment without file content":
+        val free = _boot()
+        expect(_map_four_pages()).to_be(true)
+        val (given, old_words) = _given_out(free)
+        expect(given).to_be_greater_than(3)
+        expect(old_words).to_equal(0)
+
+    it "is clean in a DMA buffer":
+        val free = _boot()
+        expect(memory_dma_owned_allocate(7, 0x10000000000, 16384).ok).to_be(true)
+        val (given, old_words) = _given_out(free)
+        expect(given).to_be_greater_than(3)
+        expect(old_words).to_equal(0)
+
+    it "is clean after the rest of the memory was used again":
+        _boot()
+        expect(_map_four_pages()).to_be(true)
+        val free = _use_free_memory()
+        expect(_map_four_pages()).to_be(true)
+        val (given, old_words) = _given_out(free)
+        expect(given).to_be_greater_than(3)
+        expect(old_words).to_equal(0)

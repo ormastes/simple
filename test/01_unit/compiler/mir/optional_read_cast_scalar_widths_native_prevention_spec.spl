@@ -1,0 +1,71 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_cast_of_optional_read_gives_discriminant_2026-12-24`:
+Native scalar casts directly on builtin optional reads (`first`, `last`, `pop`, `get`)
+unwrap the element before converting across integer/float widths, trap on absent
+elements (`first` on empty array and `get` on missing key), and refuse casts on
+declared `T?` bindings (`[E-OPT-CAST-001]`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val SCALAR_WIDTHS_SRC = r"""fn tail_as_f64(xs: [i64]) -> f64:
+    (xs.last() as f64) + 0.5
+
+fn main() -> i64:
+    var ints: [i64] = [12, 34, 56]
+    val a = (ints.first() as i64) + 1
+    val b = (ints.last() as i32)
+    val c = (ints.pop() as f64)
+    val d = (ints.last() as u64)
+    val bytes: [u8] = [200u8, 250u8]
+    val b_first = (bytes.first() as i64)
+    val b_last = (bytes.last() as u64)
+    val u32s: [u32] = [7u32, 4000000000u32]
+    val u32_last = (u32s.last() as i64)
+    val wide: [u64] = [5u64, 9007199254740993u64]
+    val w_first = (wide.first() as f64)
+    val w_last = (wide.last() as i64)
+    val reals: [f64] = [3.75, 8.25]
+    val r_first = (reals.first() as i64)
+    val r_last = (reals.last() as u32)
+    val tbl: {text: i64} = {"k": 9, "zero": 0}
+    val g_f = (tbl.get("k") as f64)
+    val g_i = (tbl.get("k") as i32)
+    val g_z = (tbl.get("zero") as i64)
+    print "ints {a} {b} {c} {d} {tail_as_f64([4, 9])}"
+    print "unsigned {b_first} {b_last} {u32_last} {w_first} {w_last}"
+    print "reals_get {r_first} {r_last} {g_f} {g_i} {g_z}"
+    0
+"""
+
+val ABSENT_GET_SRC = r"""fn main() -> i64:
+    val tbl: {text: i64} = {"a": 1}
+    val v = (tbl.get("missing") as i64)
+    print "reached {v}"
+    0
+"""
+
+val DECLARED_OPT_INT_CAST_SRC = r"""fn main() -> i64:
+    val opt: i64? = Some(7)
+    print "{(opt as i64)}"
+    0
+"""
+
+describe "native scalar casts on builtin optional reads prevention":
+    if host_os() == "linux":
+        it "unwraps and converts across integer and float widths in expressions and return positions":
+            expect(native_program_output(SCALAR_WIDTHS_SRC, "opt_read_cast_prev_widths")).to_equal(
+                "ints 13 56 56.0 34 9.5\nunsigned 200 250 4000000000 5.0 9007199254740993\nreals_get 3 8 9.0 9 0\n"
+            )
+
+        it "traps on an absent dict.get cast without reaching subsequent code":
+            val out = native_program_output(ABSENT_GET_SRC, "opt_read_cast_prev_absent_get")
+            expect(out.starts_with("exit ")).to_equal(true)
+            expect(out.contains("reached")).to_equal(false)
+
+        it "still refuses casting a declared optional binding to an integer with E-OPT-CAST-001":
+            expect(native_program_output(DECLARED_OPT_INT_CAST_SRC, "opt_read_cast_prev_decl_opt")).to_contain("[E-OPT-CAST-001]")

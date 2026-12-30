@@ -43,13 +43,35 @@ fn unit_bits_to_type_id(bits: u8, signed: bool) -> Option<TypeId> {
 
 /// Result type of a `BinOp` given the operand types.
 /// Comparisons, membership, and identity produce BOOL; logical ops produce BOOL;
-/// arithmetic, bitwise, and shift ops keep the left-operand type
+/// narrow unsigned (`u8`/`u16`/`u32`) `/` or `%` beside a signed operand
+/// (except an in-range non-negative literal RHS) produces `i64`;
+/// arithmetic, bitwise, and shift ops otherwise keep the left-operand type
 /// (unknown operand → unknown result).
-fn binop_result_type(op: BinOp, lhs_ty: Option<TypeId>) -> Option<TypeId> {
+fn binop_result_type(
+    op: BinOp,
+    lhs_ty: Option<TypeId>,
+    rhs_ty: Option<TypeId>,
+    rhs_in_range_narrow_lit: bool,
+) -> Option<TypeId> {
     match op {
         BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => Some(TypeId::BOOL),
         BinOp::Is | BinOp::In | BinOp::NotIn => Some(TypeId::BOOL),
         BinOp::And | BinOp::Or | BinOp::AndSuspend | BinOp::OrSuspend => Some(TypeId::BOOL),
+        // As HIR types it: `(b << 8) + 1` of a u8 is an i64.
+        BinOp::ShiftLeft if matches!(lhs_ty, Some(TypeId::U8 | TypeId::U16)) => Some(TypeId::I64),
+        BinOp::Div | BinOp::Mod
+            if matches!(lhs_ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32))
+                && matches!(rhs_ty, Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64))
+                && !rhs_in_range_narrow_lit =>
+        {
+            Some(TypeId::I64)
+        }
+        BinOp::Div | BinOp::Mod
+            if matches!(lhs_ty, Some(TypeId::I8 | TypeId::I16 | TypeId::I32))
+                && matches!(rhs_ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32)) =>
+        {
+            Some(TypeId::I64)
+        }
         _ => lhs_ty,
     }
 }
@@ -70,6 +92,14 @@ pub(crate) fn build_vreg_types(
     function_return_types: &HashMap<String, TypeId>,
 ) -> HashMap<VReg, TypeId> {
     let mut types_map: HashMap<VReg, TypeId> = HashMap::new();
+    let mut const_ints: HashMap<VReg, i64> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            if let MirInst::ConstInt { dest, value } = inst {
+                const_ints.insert(*dest, *value);
+            }
+        }
+    }
 
     // Iterate to a fixpoint: the MIR inliner appends callee blocks after the
     // caller block that uses their result, so one forward walk misses uses
@@ -99,9 +129,21 @@ pub(crate) fn build_vreg_types(
                             types_map.insert(*dest, ty);
                         }
                     }
-                    MirInst::BinOp { dest, op, left, .. } => {
+                    MirInst::BinOp {
+                        dest,
+                        op,
+                        left,
+                        right,
+                    } => {
                         let lhs_ty = types_map.get(left).copied();
-                        if let Some(ty) = binop_result_type(*op, lhs_ty) {
+                        let rhs_ty = types_map.get(right).copied();
+                        let rhs_in_range_narrow_lit = match (lhs_ty, const_ints.get(right).copied()) {
+                            (Some(TypeId::U8), Some(n)) => (0..=0xFF).contains(&n),
+                            (Some(TypeId::U16), Some(n)) => (0..=0xFFFF).contains(&n),
+                            (Some(TypeId::U32), Some(n)) => (0..=0xFFFF_FFFF).contains(&n),
+                            _ => false,
+                        };
+                        if let Some(ty) = binop_result_type(*op, lhs_ty, rhs_ty, rhs_in_range_narrow_lit) {
                             types_map.insert(*dest, ty);
                         }
                     }
@@ -198,18 +240,38 @@ pub(crate) fn build_vreg_types(
                     // of scope for this contained fix.
                     MirInst::MethodCallStatic {
                         dest: Some(d),
+                        receiver,
                         func_name,
                         ..
-                    } if func_name == "trim"
-                        || func_name == "trim_start"
-                        || func_name == "trim_end"
-                        || func_name == "appended"
-                        || func_name == "prepended"
-                        || func_name.ends_with(".trim")
-                        || func_name.ends_with(".trim_start")
-                        || func_name.ends_with(".trim_end")
-                        || func_name.ends_with(".appended")
-                        || func_name.ends_with(".prepended") =>
+                    } if {
+                        // Only stamp STRING for string-owned calls or bare
+                        // calls whose receiver is not a known non-string type
+                        // and where no user type defines a non-string-returning
+                        // method of the same name (e.g. `Word.trim() -> Word`;
+                        // seed_jit_own_len_after_own_trim_gives_minus_one_2026-12-26).
+                        let is_text_method = |m: &str| {
+                            matches!(m, "trim" | "trim_start" | "trim_end" | "appended" | "prepended")
+                        };
+                        match func_name.rsplit_once('.') {
+                            Some((owner, m)) if is_text_method(m) => {
+                                matches!(owner, "str" | "String" | "string" | "text")
+                                    || matches!(function_return_types.get(func_name.as_str()), Some(&TypeId::STRING))
+                            }
+                            None if is_text_method(func_name.as_str()) => {
+                                match types_map.get(receiver).copied() {
+                                    Some(TypeId::STRING) => true,
+                                    Some(ty) if ty != TypeId::ANY => false,
+                                    _ => {
+                                        let suffix = format!(".{func_name}");
+                                        !function_return_types
+                                            .iter()
+                                            .any(|(k, v)| k.ends_with(&suffix) && *v != TypeId::STRING)
+                                    }
+                                }
+                            }
+                            _ => false,
+                        }
+                    } =>
                     {
                         types_map.insert(*d, TypeId::STRING);
                     }
@@ -430,7 +492,8 @@ pub(crate) fn build_vreg_types(
                             | "rt_typed_words_u64_unchecked"
                             | "rt_typed_words_u64_data_at"
                             | "rt_typed_words_u64_data_at_checked"
-                            | "rt_typed_words_u64_raw_data_at" => Some(TypeId::U64),
+                            | "rt_typed_words_u64_raw_data_at"
+                            | "rt_value_as_u64" => Some(TypeId::U64),
                             // Text-in/text-out runtime helpers. These names are
                             // string-only (no array overload), so the result is a
                             // String regardless of what typed the receiver.
@@ -470,7 +533,7 @@ pub(crate) fn build_vreg_types(
                         // so they never reach that helper — this arm is where the
                         // Call-shaped half of the family must be typed.
                         let ty = ty.or_else(|| match base {
-                            "rt_slice" | "rt_slice_text_bytes" | "rt_string_slice_fresh" | "rt_take" | "rt_drop" | "rt_reverse" | "rt_concat" => {
+                            "rt_slice" | "rt_slice_text_bytes" | "rt_string_slice_fresh" | "rt_take" | "rt_drop" | "rt_reverse" | "rt_reverse_mut" | "rt_concat" => {
                                 match args.first().and_then(|a| types_map.get(a).copied()) {
                                     Some(TypeId::STRING) => Some(TypeId::STRING),
                                     _ => None,
@@ -842,6 +905,9 @@ pub fn compile_function_body<M: Module>(
     fn_arities: &std::sync::Arc<std::collections::HashMap<String, usize>>,
     function_return_types: &HashMap<String, TypeId>,
     enum_defs: &std::sync::Arc<std::collections::HashMap<String, Vec<(String, Option<Vec<simple_parser::Type>>)>>>,
+    type_value_kinds: &HashMap<String, bool>,
+    type_registry: &crate::hir::TypeRegistry,
+    module_tests_struct_types: bool,
     tag_runtime_pool_join_result: bool,
     // True when the compilation target is freestanding/baremetal
     // (`Target::is_baremetal()`). Threaded into `InstrContext` so the inline
@@ -864,6 +930,46 @@ pub fn compile_function_body<M: Module>(
         return compile_naked_function_body(module, cranelift_func, func, func_ids);
     }
 
+    if let (Some(state_addr), Some(target_name)) = (
+        super::super::jit_sandbox::sandbox_state_addr(func),
+        super::super::jit_sandbox::sandbox_regfuel_entry_target(func),
+    ) {
+        let mut func_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(cranelift_func, &mut func_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let mut call_args: Vec<cranelift_codegen::ir::Value> = builder.block_params(entry).to_vec();
+        let flags = cranelift_codegen::ir::MemFlags::trusted();
+        let call_conv = module.isa().default_call_conv();
+        let state = builder.ins().iconst(types::I64, state_addr);
+        let mut enter_sig = cranelift_codegen::ir::Signature::new(call_conv);
+        enter_sig.params.push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        enter_sig.returns.push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        let enter_sig_ref = builder.import_signature(enter_sig);
+        let enter_fn = builder.ins().iconst(
+            types::I64,
+            super::super::jit_sandbox::sandbox_regfuel_enter as *const () as usize as i64,
+        );
+        let enter_call = builder.ins().call_indirect(enter_sig_ref, enter_fn, &[state]);
+        let reg_fuel = builder.inst_results(enter_call)[0];
+        call_args.push(reg_fuel);
+        let target_id = *func_ids
+            .get(target_name)
+            .ok_or_else(|| format!("missing register-fuel body '{target_name}'"))?;
+        let target_ref = module.declare_func_in_func(target_id, builder.func);
+        let call = builder.ins().call(target_ref, &call_args);
+        let res = builder.inst_results(call)[0];
+        let out_reg_fuel = builder.inst_results(call)[1];
+        let rem_fuel = builder.ins().load(types::I64, flags, state, 0);
+        let synced_fuel = builder.ins().iadd(rem_fuel, out_reg_fuel);
+        builder.ins().store(flags, synced_fuel, state, 0);
+        builder.ins().return_(&[res]);
+        builder.finalize();
+        return Ok(());
+    }
+
     let mut func_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(cranelift_func, &mut func_ctx);
 
@@ -872,6 +978,7 @@ pub fn compile_function_body<M: Module>(
     let mut var_idx = 0u32;
     let implicit_param_slots = implicit_local_param_slots(func);
     let float_closure_creates = super::closures_structs::float_closure_creates(func);
+    let literal_vregs = super::core::literal_int_vregs(func);
     let closure_release_plan = super::closures_structs::closure_release_plan(func);
     let mut closure_result_release: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
     let mut pinned_float = super::pinned_float::FreshArguments::new(func, !func_ids.pinned_float_readers().is_empty());
@@ -991,17 +1098,35 @@ pub fn compile_function_body<M: Module>(
     // every function entry (codegen/jit_sandbox.rs).
     let sandbox_state = super::super::jit_sandbox::sandbox_state_addr(func);
     let sandbox_call_conv = module.isa().default_call_conv();
-    // A function that cannot run other sandboxed code carries the fuel in a
-    // register across its loops. The index sits in the unused gap below
-    // `extra_var_base`.
+    // A function that cannot run other sandboxed code (or a synthesized
+    // self-recursive register-fuel body) carries the fuel in a register.
+    // The index sits in the unused gap below `extra_var_base`.
     let mut sandbox_fuel_var: Option<Variable> = None;
+    let mut sandbox_regfuel_body = false;
     if let Some(state_addr) = sandbox_state {
-        super::super::jit_sandbox::emit_tick(&mut builder, sandbox_call_conv, state_addr, true);
-        if super::super::jit_sandbox::fuel_in_register(func) {
+        if super::super::jit_sandbox::is_sandbox_regfuel_body(func) {
+            let extra_base = implicit_param_slots + func.params.len();
+            let init_fuel = builder.block_params(entry_block)[extra_base];
             let fuel_var = Variable::from_u32(var_idx + 512);
             builder.declare_var(fuel_var, types::I64);
-            super::super::jit_sandbox::emit_load_fuel(&mut builder, state_addr, fuel_var);
+            builder.def_var(fuel_var, init_fuel);
+            super::super::jit_sandbox::emit_regfuel_entry_tick(
+                &mut builder,
+                sandbox_call_conv,
+                state_addr,
+                fuel_var,
+            );
             sandbox_fuel_var = Some(fuel_var);
+            sandbox_regfuel_body = true;
+        } else {
+            let check_stack = super::super::jit_sandbox::func_needs_stack_check(func);
+            super::super::jit_sandbox::emit_tick(&mut builder, sandbox_call_conv, state_addr, check_stack);
+            if super::super::jit_sandbox::fuel_in_register(func) {
+                let fuel_var = Variable::from_u32(var_idx + 512);
+                builder.declare_var(fuel_var, types::I64);
+                super::super::jit_sandbox::emit_load_fuel(&mut builder, state_addr, fuel_var);
+                sandbox_fuel_var = Some(fuel_var);
+            }
         }
     }
     let aot_safepoint_var = if !jit_runtime_errors && runtime_funcs.contains_key("rt_pool_safepoint") {
@@ -1400,6 +1525,7 @@ pub fn compile_function_body<M: Module>(
                     extra_var_base,
                     implicit_param_slots,
                     float_closure_creates: &float_closure_creates,
+                    literal_vregs: &literal_vregs,
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
                     pinned_text: &mut pinned_text,
@@ -1417,8 +1543,13 @@ pub fn compile_function_body<M: Module>(
                     use_map,
                     data_exports,
                     vtable_data_ids,
+                    sandbox_fuel_var,
+                    sandbox_regfuel_body,
                     vtable_type_ids,
                     vtable_trait_redirects,
+                    type_value_kinds,
+                    type_registry,
+                    module_tests_struct_types,
                     vreg_types: &mut vreg_types,
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
@@ -1456,6 +1587,7 @@ pub fn compile_function_body<M: Module>(
                     extra_var_base,
                     implicit_param_slots,
                     float_closure_creates: &float_closure_creates,
+                    literal_vregs: &literal_vregs,
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
                     pinned_text: &mut pinned_text,
@@ -1473,8 +1605,13 @@ pub fn compile_function_body<M: Module>(
                     use_map,
                     data_exports,
                     vtable_data_ids,
+                    sandbox_fuel_var,
+                    sandbox_regfuel_body,
                     vtable_type_ids,
                     vtable_trait_redirects,
+                    type_value_kinds,
+                    type_registry,
+                    module_tests_struct_types,
                     vreg_types: &mut vreg_types,
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
@@ -1540,16 +1677,36 @@ pub fn compile_function_body<M: Module>(
                     builder.seal_block(release);
                     let release_ref = module.declare_func_in_func(release_id, builder.func);
                     let call = builder.ins().call(release_ref, &[closure]);
-                    if let (Some(&(source, accepted)), Some(&free_id)) = (reader_sources.get(v), runtime_funcs.get("rt_array_free")) {
+                    if let (Some(&cleanup), Some(&free_id)) = (reader_sources.get(v), runtime_funcs.get("rt_array_free")) {
                         let released = builder.inst_results(call)[0];
                         let released = builder.ins().icmp_imm(IntCC::NotEqual, released, 0);
-                        let may_free = builder.ins().band(released, accepted);
-                        let free = builder.create_block();
-                        builder.ins().brif(may_free, free, &[], cont, &[]);
-                        builder.switch_to_block(free);
-                        builder.seal_block(free);
-                        let free_ref = module.declare_func_in_func(free_id, builder.func);
-                        builder.ins().call(free_ref, &[source]);
+                        if cleanup.free_source {
+                            let may_free = builder.ins().band(released, cleanup.accepted);
+                            let free = builder.create_block();
+                            let after_src = builder.create_block();
+                            builder.ins().brif(may_free, free, &[], after_src, &[]);
+                            builder.switch_to_block(free);
+                            builder.seal_block(free);
+                            let free_ref = module.declare_func_in_func(free_id, builder.func);
+                            builder.ins().call(free_ref, &[cleanup.source]);
+                            builder.ins().jump(after_src, &[]);
+                            builder.switch_to_block(after_src);
+                            builder.seal_block(after_src);
+                        }
+                        if let Some(copy_val) = cleanup.fallback_copy {
+                            let has_copy = builder.ins().icmp_imm(IntCC::NotEqual, copy_val, 0);
+                            let may_free_copy = builder.ins().band(released, has_copy);
+                            let free_copy = builder.create_block();
+                            let after_copy = builder.create_block();
+                            builder.ins().brif(may_free_copy, free_copy, &[], after_copy, &[]);
+                            builder.switch_to_block(free_copy);
+                            builder.seal_block(free_copy);
+                            let free_ref = module.declare_func_in_func(free_id, builder.func);
+                            builder.ins().call(free_ref, &[copy_val]);
+                            builder.ins().jump(after_copy, &[]);
+                            builder.switch_to_block(after_copy);
+                            builder.seal_block(after_copy);
+                        }
                     }
                     builder.ins().jump(cont, &[]);
                     builder.switch_to_block(cont);
@@ -1580,6 +1737,14 @@ pub fn compile_function_body<M: Module>(
                 .any(|succ| sandbox_emitted_blocks.contains(succ))
             {
                 match sandbox_fuel_var {
+                    Some(fuel_var) if sandbox_regfuel_body => {
+                        super::super::jit_sandbox::emit_regfuel_entry_tick(
+                            &mut builder,
+                            sandbox_call_conv,
+                            state_addr,
+                            fuel_var,
+                        )
+                    }
                     Some(fuel_var) => super::super::jit_sandbox::emit_tick_in_register(
                         &mut builder,
                         sandbox_call_conv,
@@ -1594,6 +1759,20 @@ pub fn compile_function_body<M: Module>(
         }
         match &mir_block.terminator {
             Terminator::Return(val) => {
+                macro_rules! emit_sandbox_return {
+                    ($ret_val:expr) => {{
+                        let rv = $ret_val;
+                        if sandbox_regfuel_body {
+                            let cur_fuel = builder.use_var(sandbox_fuel_var.expect("regfuel body has fuel_var"));
+                            builder.ins().return_(&[rv, cur_fuel]);
+                        } else {
+                            if let (Some(sa), Some(fv)) = (sandbox_state, sandbox_fuel_var) {
+                                super::super::jit_sandbox::emit_store_fuel(&mut builder, sa, fv);
+                            }
+                            builder.ins().return_(&[rv]);
+                        }
+                    }};
+                }
                 let mut mark_done = false;
                 let mut next_state_val = generator_done_state as i64;
                 if let Some(map) = generator_state_map.as_ref() {
@@ -1640,7 +1819,7 @@ pub fn compile_function_body<M: Module>(
                                 }
                                 builder.ins().iconst(types::I64, 0)
                             };
-                            builder.ins().return_(&[ret_val]);
+                            emit_sandbox_return!(ret_val);
                         }
                     } else {
                         // Use signature return type (main returns I32 for C ABI,
@@ -1664,13 +1843,30 @@ pub fn compile_function_body<M: Module>(
                                 if val_type.bits() > ret_ty.bits() {
                                     builder.ins().ireduce(ret_ty, rv)
                                 } else if val_type.bits() < ret_ty.bits() {
-                                    builder.ins().uextend(ret_ty, rv)
+                                    let is_signed = matches!(
+                                        func.return_type,
+                                        TypeId::I8 | TypeId::I16 | TypeId::I32
+                                    ) || (matches!(func.return_type, TypeId::I64)
+                                        && matches!(
+                                            vreg_types.get(v).copied(),
+                                            Some(TypeId::I8 | TypeId::I16 | TypeId::I32)
+                                        ));
+                                    if is_signed {
+                                        builder.ins().sextend(ret_ty, rv)
+                                    } else {
+                                        builder.ins().uextend(ret_ty, rv)
+                                    }
                                 } else {
                                     rv
                                 }
                             } else if val_type.is_int() && ret_ty.is_float() {
                                 // Int to float conversion for return value
-                                builder.ins().fcvt_from_sint(ret_ty, rv)
+                                let signed = match vreg_types.get(v).copied() {
+                                    Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64) => Some(true),
+                                    Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64) => Some(false),
+                                    _ => None,
+                                };
+                                super::core::int_to_float(&mut builder, rv, ret_ty, signed)
                             } else if val_type.is_float() && ret_ty == types::I64 {
                                 // Uniform tagged-i64 ABI slot: preserve the float's
                                 // BITS (promote f32 first), matching how callers
@@ -1730,21 +1926,25 @@ pub fn compile_function_body<M: Module>(
                             let wrap_call = adapted_call(&mut builder, wrap_ref, &[ret_val]);
                             ret_val = builder.inst_results(wrap_call)[0];
                         }
-                        builder.ins().return_(&[ret_val]);
+                        if ret_ty == types::I32 && func.name == "main" {
+                            builder.ins().return_(&[ret_val]);
+                        } else {
+                            emit_sandbox_return!(ret_val);
+                        }
                     }
                 } else if generator_states.is_some() {
                     let nil_id = runtime_funcs["rt_value_nil"];
                     let nil_ref = module.declare_func_in_func(nil_id, builder.func);
                     let call = adapted_call(&mut builder, nil_ref, &[]);
                     let nil_val = builder.inst_results(call)[0];
-                    builder.ins().return_(&[nil_val]);
+                    emit_sandbox_return!(nil_val);
                 } else if func.return_type == TypeId::VOID {
                     if func.name == "main" {
                         let zero = builder.ins().iconst(types::I32, 0);
                         builder.ins().return_(&[zero]);
                     } else {
                         let nil_val = builder.ins().iconst(types::I64, 0);
-                        builder.ins().return_(&[nil_val]);
+                        emit_sandbox_return!(nil_val);
                     }
                 } else if func.return_type == TypeId::ANY {
                     // A function with no declared return type whose body ends
@@ -1760,8 +1960,11 @@ pub fn compile_function_body<M: Module>(
                     // ObjectModule backend does not register "rt_value_nil"
                     // in `runtime_funcs`, so no runtime call here.
                     let nil_val = builder.ins().iconst(types::I64, 3);
-                    builder.ins().return_(&[nil_val]);
+                    emit_sandbox_return!(nil_val);
                 } else {
+                    if let (Some(sa), Some(fv)) = (sandbox_state, sandbox_fuel_var) {
+                        super::super::jit_sandbox::emit_store_fuel(&mut builder, sa, fv);
+                    }
                     super::super::jit_sandbox::emit_raise_before_trap(&mut builder, func, sandbox_call_conv);
                     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
                 }
@@ -1841,6 +2044,9 @@ pub fn compile_function_body<M: Module>(
             }
 
             Terminator::Unreachable => {
+                if let (Some(sa), Some(fv)) = (sandbox_state, sandbox_fuel_var) {
+                    super::super::jit_sandbox::emit_store_fuel(&mut builder, sa, fv);
+                }
                 super::super::jit_sandbox::emit_raise_before_trap(&mut builder, func, sandbox_call_conv);
                 builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
             }

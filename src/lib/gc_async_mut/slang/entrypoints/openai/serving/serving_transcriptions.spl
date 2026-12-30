@@ -12,7 +12,7 @@
 #   - Asr model (whisper.cpp ggml file): whisper_runner, 16 kHz wav only.
 #   - any other kind is 400 wrong_model_kind, never answered without audio.
 
-use std.gc_async_mut.slang.entrypoints.openai.protocol.{ApiResponse, json_string_field, json_int_field, base64_payload_is_strict, openai_error_response}
+use std.gc_async_mut.slang.entrypoints.openai.protocol.{ApiResponse, json_string_field, json_int_field, json_text_literal, base64_payload_is_strict, openai_error_response}
 use std.gc_async_mut.slang.entrypoints.openai.serving_chat.{model_not_found_response, engine_refusal_response}
 use std.gc_async_mut.slang.model_executor.model_loader.native_formats.{NativeModel, scan_model_root}
 use std.gc_async_mut.slang.engine.llm_engine.{engine_backend_available, engine_complete_chat_media, engine_media_caps_for}
@@ -23,29 +23,14 @@ use std.gc_async_mut.slang.model_executor.backend.{MediaBlob, chat_frame, SLANG_
 use std.common.base_encoding.base64.{base64_decode_bytes}
 
 val DEFAULT_ASR_MAX_TOKENS: i64 = 448
-
-fn _escape_json(s: text) -> text:
-    var out = ""
-    for ch in s.chars():
-        if ch == "\\":
-            out = out + "\\\\"
-        elif ch == "\"":
-            out = out + "\\\""
-        elif ch == "\n":
-            out = out + "\\n"
-        elif ch == "\r":
-            out = out + "\\r"
-        elif ch == "\t":
-            out = out + "\\t"
-        else:
-            out = out + ch
-    out
+val MAX_ASR_MAX_TOKENS: i64 = 4096
+val MAX_ASR_AUDIO_BYTES: i64 = 33554432
 
 fn _wrong_kind(model: NativeModel) -> ApiResponse:
     openai_error_response(400, "model '" + model.id + "' is a " + model_kind_text(model.profile.kind) + " model without audio input; /v1/audio/transcriptions needs an asr model or a chat model that takes audio", "invalid_request_error", "wrong_model_kind", "")
 
 fn transcription_response(text_value: text) -> ApiResponse:
-    ApiResponse(status: 200, body: "{\"text\":\"" + _escape_json(text_value) + "\"}")
+    ApiResponse(status: 200, body: "{\"text\":" + json_text_literal(text_value) + "}")
 
 # Qwen3-ASR answers "language English<asr_text>The transcript." (and
 # "language None<asr_text>" for silence). Everything up to and including the
@@ -90,6 +75,8 @@ fn _serve_whisper(model: NativeModel, file_b64: text, format: text) -> ApiRespon
                 return openai_error_response(400, reason, "invalid_request_error", "invalid_media", "")
             openai_error_response(503, "model '" + model.id + "' cannot be served: " + reason, "server_error", "model_not_runnable", "")
         Ok(done):
+            if done.parts.len() == 0:
+                return openai_error_response(500, "whisper returned no transcription output", "server_error", "transcription_failed", "")
             transcription_response(done.parts[0].text)
 
 fn _find_model(model_root: text, id: text) -> Option<NativeModel>:
@@ -100,7 +87,7 @@ fn _find_model(model_root: text, id: text) -> Option<NativeModel>:
 
 fn _serve_model(model: NativeModel, model_root: text, body: text, file_b64: text) -> ApiResponse:
     val limit = json_int_field(body, "max_tokens", -1)
-    val max_tokens = if limit > 0: limit else: DEFAULT_ASR_MAX_TOKENS
+    val max_tokens = if limit <= 0: DEFAULT_ASR_MAX_TOKENS elif limit > MAX_ASR_MAX_TOKENS: MAX_ASR_MAX_TOKENS else: limit
     if model_kind_eq(model.profile.kind, ModelKind.Chat) and _takes_audio(model):
         return _serve_audio_chat(model, model_root, file_b64, max_tokens)
     if model_kind_eq(model.profile.kind, ModelKind.Asr):
@@ -116,6 +103,8 @@ fn serve_transcriptions(model_root: text, body: text) -> ApiResponse:
         return openai_error_response(400, "file_b64 (base64 audio) is required until multipart upload is available", "invalid_request_error", "invalid_request", "")
     if not base64_payload_is_strict(file_b64):
         return openai_error_response(400, "file_b64 is not strict base64", "invalid_request_error", "invalid_media", "")
+    if file_b64.byte_len() > ((MAX_ASR_AUDIO_BYTES + 2) / 3) * 4 + 4:
+        return openai_error_response(413, "audio payload exceeds " + MAX_ASR_AUDIO_BYTES.to_text() + " bytes limit", "invalid_request_error", "request_too_large", "")
     val response_format = json_string_field(body, "response_format")
     if response_format != "" and response_format != "json":
         return openai_error_response(400, "response_format '" + response_format + "' is not supported; only json is served", "invalid_request_error", "invalid_request", "")

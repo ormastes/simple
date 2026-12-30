@@ -151,15 +151,15 @@ describe "library_unit_partition_and_archive_closure_v1":
             expect(_compile_static_spec_c_obj(cc, "{root}/objs/prim.c", "{root}/objs/prim.o",
                 "int prim_static_val(void) { return 10; }\n")).to_equal(true)
             expect(_compile_static_spec_c_obj(cc, "{root}/objs/std_mod.c", "{root}/objs/std_mod.o",
-                "extern int prim_static_val(void);\nint std_static_fn(void) { return prim_static_val() + 1; }\n")).to_equal(true)
+                "extern int prim_static_val(void);\nstatic int std_inited = 0;\nvoid __module_init_std_client(void) { std_inited = 1; }\nint std_static_fn(void) { return prim_static_val() + std_inited; }\n")).to_equal(true)
             expect(_compile_static_spec_c_obj(cc, "{root}/objs/common_mod.c", "{root}/objs/common_mod.o",
-                "extern int std_static_fn(void);\nint common_static_fn(void) { return std_static_fn() + 1; }\n")).to_equal(true)
+                "extern int std_static_fn(void);\nstatic int common_inited = 0;\nvoid __module_init_common_types(void) { common_inited = 1; }\nint common_static_fn(void) { return std_static_fn() + common_inited; }\n")).to_equal(true)
             expect(_compile_static_spec_c_obj(cc, "{root}/objs/compiler_mod.c", "{root}/objs/compiler_mod.o",
-                "extern int common_static_fn(void);\nint compiler_static_fn(void) { return common_static_fn() + 10; }\n")).to_equal(true)
+                "extern int common_static_fn(void);\nstatic int comp_inited = 0;\nvoid __module_init_compiler_driver(void) { comp_inited = 10; }\nint compiler_static_fn(void) { return common_static_fn() + comp_inited; }\n")).to_equal(true)
             expect(_compile_static_spec_c_obj(cc, "{root}/objs/app_helper.c", "{root}/objs/app_helper.o",
-                "extern int compiler_static_fn(void);\nint app_static_fn(void) { return compiler_static_fn() + 20; }\n")).to_equal(true)
+                "extern int compiler_static_fn(void);\nstatic int app_inited = 0;\nvoid __module_init_app_helper(void) { app_inited = 20; }\nint app_static_fn(void) { return compiler_static_fn() + app_inited; }\n")).to_equal(true)
             expect(_compile_static_spec_c_obj(cc, "{root}/objs/entry_main.c", "{root}/objs/entry_main.o",
-                "extern int app_static_fn(void);\nint main(void) { return app_static_fn() == 42 ? 0 : 1; }\n")).to_equal(true)
+                "extern void __module_init_std_client(void);\nextern void __module_init_common_types(void);\nextern void __module_init_compiler_driver(void);\nextern void __module_init_app_helper(void);\nextern int app_static_fn(void);\nint main(void) { __module_init_std_client(); __module_init_common_types(); __module_init_compiler_driver(); __module_init_app_helper(); return app_static_fn() == 42 ? 0 : 1; }\n")).to_equal(true)
 
             val host_tag = library_unit_resolve_host_tag_v1("", host_os(), host_arch())
             val rows = [
@@ -195,6 +195,13 @@ describe "library_unit_partition_and_archive_closure_v1":
             expect(cold.effective_link_objects[0]).to_equal("{root}/objs/entry_main.o")
             expect(cold.effective_link_objects[1]).to_contain("libsimple-primitive-{host_tag.platform}-{host_tag.cpu}.a")
             expect(cold.extra_linker_flags.len() > 0).to_equal(true)
+            val expected_inits = [
+                "__module_init_std_client",
+                "__module_init_common_types",
+                "__module_init_compiler_driver",
+                "__module_init_app_helper"
+            ]
+            expect(cold.unit_init_symbols).to_equal(expected_inits)
             for art in cold.unit_artifacts:
                 expect(art.reused).to_equal(false)
                 expect(file_exists(art.archive_path)).to_equal(true)
@@ -204,6 +211,7 @@ describe "library_unit_partition_and_archive_closure_v1":
                 val rcpt = library_unit_receipt_read_v1(art.unit_dir)
                 expect(rcpt.is_ok()).to_equal(true)
                 expect(rcpt.unwrap().artifact_kind).to_equal(LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1)
+                expect(rcpt.unwrap().init_symbols).to_equal(art.init_symbols)
                 expect(art.object_paths.len() > 0).to_equal(true)
                 for op in art.object_paths:
                     expect(file_exists(op)).to_equal(true)
@@ -211,6 +219,7 @@ describe "library_unit_partition_and_archive_closure_v1":
             expect(warm_res.is_ok()).to_equal(true)
             val warm = warm_res.unwrap()
             expect(warm.unit_artifacts.len()).to_equal(4)
+            expect(warm.unit_init_symbols).to_equal(expected_inits)
             for art in warm.unit_artifacts:
                 expect(art.reused).to_equal(true)
 

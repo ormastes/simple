@@ -1,3 +1,5 @@
+# reason: Omnibox IME/selection cursor-offset and pixel pointer APIs mirror StudioTextFieldState coordinates
+#![allow(primitive_api)]
 # Browser Navigation Controller — Single Truth over BrowserSession.
 #
 # Drives Go, Back, Forward, Refresh/Stop, editable Address Input
@@ -9,6 +11,8 @@
 use std.common.encoding.utf8.{text_without_last_codepoint}
 use std.common.types.{DurationMs}
 use std.common.web.html_escape.{html_escape_core}
+use nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts}
+use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState}
 use std.gc_async_mut.web.browser_session.{
     BrowserSession, BrowserBookmarkSnapshot, BrowserResponse,
     browser_bookmark_title_or_url
@@ -47,7 +51,136 @@ use app.browser.browser_shell_panels.{
     classify_browser_error_surface, is_safe_browser_url
 }
 
-pub val BROWSER_HOME_HTML: text = "<html><head><title>Simple Browser</title></head><body><div class=\"browser-page\"><h1 class=\"browser-page-title\">Hello, World!</h1><p class=\"browser-page-lede\">Welcome to Simple Browser.</p></div></body></html>"
+pub val BROWSER_HOME_PNG_DATA_URI: text = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQAgMAAABinRfyAAAADFBMVEUQS54JMnD///+65v1nnQVXAAAAQElEQVR42mNgAAH+//8/MEAAUwOQ4FoAJLRWAInVr4BC6381MISt/zWVIXT1q1CG0KyVQCJqKZAImwokgABBAAAlrBaGeHHFWQAAAABJRU5ErkJggg=="
+
+val BROWSER_HOME_PAGE_CSS: text =
+    r"html, body { margin: 0; padding: 28px 32px; background: #FFFFFF; color: #111318; font-family: 'Inter', 'Plus Jakarta Sans', 'Noto Sans', sans-serif; box-sizing: border-box; }" +
+    r" @media (prefers-color-scheme: dark) { html, body { background: #14161B; color: #EDEDEF; } }"
+
+pub val BROWSER_HOME_SHOWCASE_CSS: text =
+    r".browser-page { max-width: 1080px; margin: 0 auto; color: #111318; }" +
+    r" .showcase-hero { display: flex; justify-content: space-between; align-items: center; gap: 18px; position: relative; background: #F7F8FA; border: 1px solid rgba(15, 23, 42, 0.10); border-radius: 14px; padding: 20px 24px; margin-bottom: 18px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 16px rgba(15, 23, 42, 0.06); }" +
+    r" .showcase-hero-brand { display: flex; align-items: center; gap: 16px; }" +
+    r" .showcase-emblems { display: flex; align-items: center; gap: 12px; }" +
+    r" .showcase-emblem-png-frame { width: 48px; height: 48px; border-radius: 11px; background: linear-gradient(135deg, #104B9E, #093270); display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.14); }" +
+    r" .showcase-emblem-png { border-radius: 6px; display: block; }" +
+    r" .showcase-emblem-svg { display: block; }" +
+    r" .browser-page-title { font-size: 22px; font-weight: 700; color: #111318; margin: 0 0 4px 0; line-height: 1.25; }" +
+    r" .browser-page-lede { font-size: 13px; color: #555B66; margin: 0; line-height: 1.5; }" +
+    r" .showcase-hero-badge { background: linear-gradient(135deg, #104B9E, #0071E3); color: #FFFFFF; font-size: 11px; font-weight: 700; padding: 8px 16px; border-radius: 9px; }" +
+    r" .showcase-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; margin-bottom: 18px; }" +
+    r" .showcase-card { position: relative; background: #F7F8FA; border: 1px solid rgba(15, 23, 42, 0.10); border-radius: 14px; padding: 18px 20px 20px 20px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 16px rgba(15, 23, 42, 0.06); }" +
+    r" .showcase-card-title { font-size: 15px; font-weight: 700; color: #111318; margin: 0 0 8px 0; }" +
+    r" .showcase-card-copy { font-size: 12px; color: #555B66; margin: 0 0 14px 0; line-height: 1.5; }" +
+    r" .showcase-status-pill { position: absolute; top: 16px; right: 16px; background: #0A583C; color: #FFFFFF; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 9px; }" +
+    r" .showcase-pill-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }" +
+    r" .showcase-pill { background: #FFFFFF; color: #111318; border: 1px solid rgba(15, 23, 42, 0.12); font-size: 11px; font-weight: 600; padding: 6px 12px; border-radius: 9px; }" +
+    r" .showcase-opacity-chip { background: #4752C4; color: #FFFFFF; opacity: 0.92; font-size: 11px; font-weight: 600; padding: 6px 12px; border-radius: 9px; }" +
+    r" .showcase-swatch-row { display: flex; gap: 10px; margin-bottom: 12px; }" +
+    r" .showcase-linear-swatch { flex: 1; height: 36px; border-radius: 10px; background: linear-gradient(135deg, #104B9E, #0071E3); }" +
+    r" .showcase-radial-swatch { flex: 1; height: 36px; border-radius: 10px; background: radial-gradient(circle, #38BDF8, #104B9E 68%, #093270); }" +
+    r" .showcase-motion-label { display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 600; color: #555B66; margin-bottom: 6px; }" +
+    r" .showcase-track { background: #E2E8F0; border-radius: 999px; height: 12px; margin-bottom: 12px; overflow: hidden; }" +
+    r" @keyframes prismPulse { 0% { width: 28px; opacity: 0.55; background-color: #104B9E; } 100% { width: 180px; opacity: 1; background-color: #0071E3; } }" +
+    r" #css-pulse-bar { height: 12px; width: 28px; border-radius: 999px; background-color: #104B9E; animation: prismPulse 2000ms ease-in-out infinite alternate; }" +
+    r" #js-orbit-bar { height: 12px; width: 32px; border-radius: 999px; background-color: #0A583C; }" +
+    r" #anim-tick-badge { background: #FFFFFF; color: #111318; border: 1px solid rgba(15, 23, 42, 0.12); border-radius: 9px; padding: 3px 9px; font-size: 11px; font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'DejaVu Sans Mono', monospace; }" +
+    r" .showcase-table-card { background: #F7F8FA; border: 1px solid rgba(15, 23, 42, 0.10); border-radius: 14px; padding: 18px 20px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 16px rgba(15, 23, 42, 0.06); }" +
+    r" .showcase-table { width: 100%; border-collapse: collapse; font-size: 13px; color: #111318; }" +
+    r" .showcase-table th { text-align: left; font-size: 11px; font-weight: 700; color: #111318; background: #FFFFFF; padding: 9px 12px; border: 1px solid #E2E8F0; }" +
+    r" .showcase-table td { padding: 9px 12px; border: 1px solid #E2E8F0; color: #111318; }" +
+    r" .showcase-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'DejaVu Sans Mono', monospace; font-size: 12px; color: #3B46B8; }" +
+    r" @media (prefers-color-scheme: dark) {" +
+    r" .browser-page { color: #EDEDEF; }" +
+    r" .showcase-hero, .showcase-card, .showcase-table-card { background: #1A1D24; border-color: rgba(255, 255, 255, 0.09); box-shadow: none; }" +
+    r" .browser-page-title, .showcase-card-title { color: #EDEDEF; }" +
+    r" .browser-page-lede, .showcase-card-copy, .showcase-motion-label { color: #9BA1AB; }" +
+    r" .showcase-pill, #anim-tick-badge { background: #14161B; color: #EDEDEF; border-color: rgba(255, 255, 255, 0.12); }" +
+    r" .showcase-opacity-chip { background: #4F5BD5; color: #FFFFFF; }" +
+    r" .showcase-track { background: #262A34; }" +
+    r" .showcase-table, .showcase-table td { color: #EDEDEF; border-color: #2B2F3A; }" +
+    r" .showcase-table th { background: #14161B; color: #EDEDEF; border-color: #2B2F3A; }" +
+    r" .showcase-mono { color: #9BA8FF; }" +
+    r" }"
+
+pub val BROWSER_HOME_BODY_HTML: text =
+    "<div class=\"browser-page\">" +
+        "<div class=\"showcase-hero\">" +
+            "<div class=\"showcase-hero-brand\">" +
+                "<div class=\"showcase-emblems\">" +
+                    "<div class=\"showcase-emblem-png-frame\"><img id=\"showcase-png\" class=\"showcase-emblem-png\" width=\"32\" height=\"32\" alt=\"Simple Prism Emblem\" src=\"" + BROWSER_HOME_PNG_DATA_URI + "\" /></div>" +
+                    "<svg id=\"showcase-svg\" class=\"showcase-emblem-svg\" width=\"48\" height=\"48\" viewBox=\"0 0 48 48\">" +
+                        "<rect x=\"2\" y=\"2\" width=\"44\" height=\"44\" rx=\"11\" fill=\"#104B9E\" />" +
+                        "<rect x=\"2\" y=\"24\" width=\"44\" height=\"22\" rx=\"10\" fill=\"#093270\" />" +
+                        "<rect x=\"8\" y=\"4\" width=\"32\" height=\"2\" rx=\"1\" fill=\"#BAE6FD\" />" +
+                        "<rect x=\"11\" y=\"13\" width=\"18\" height=\"18\" rx=\"4\" fill=\"#BAE6FD\" />" +
+                        "<rect x=\"19\" y=\"17\" width=\"18\" height=\"18\" rx=\"4\" fill=\"#FFFFFF\" />" +
+                        "<rect x=\"23\" y=\"21\" width=\"10\" height=\"10\" rx=\"2\" fill=\"#104B9E\" />" +
+                        "<rect x=\"26\" y=\"24\" width=\"4\" height=\"4\" rx=\"1\" fill=\"#BAE6FD\" />" +
+                    "</svg>" +
+                "</div>" +
+                "<div>" +
+                    "<h1 class=\"browser-page-title\">Hello, World!</h1>" +
+                    "<p class=\"browser-page-lede\">Welcome to Simple Browser.</p>" +
+                "</div>" +
+            "</div>" +
+            "<div class=\"showcase-hero-badge\">Pure-Simple Studio Engine</div>" +
+        "</div>" +
+        "<div class=\"showcase-grid\">" +
+            "<div class=\"showcase-card\">" +
+                "<h2 class=\"showcase-card-title\">Image &amp; Vector</h2>" +
+                "<p class=\"showcase-card-copy\">Embedded PNG decoded to ARGB alongside native inline SVG geometry.</p>" +
+                "<div class=\"showcase-pill-row\">" +
+                    "<span class=\"showcase-pill\">PNG ARGB</span>" +
+                    "<span class=\"showcase-pill\">SVG Rects</span>" +
+                    "<span class=\"showcase-opacity-chip\">Alpha 85%</span>" +
+                "</div>" +
+            "</div>" +
+            "<div class=\"showcase-card\">" +
+                "<span class=\"showcase-status-pill\">WCAG AAA</span>" +
+                "<h2 class=\"showcase-card-title\">CSS Materials</h2>" +
+                "<p class=\"showcase-card-copy\">Linear and radial gradients, rounded surfaces, and achromatic elevation.</p>" +
+                "<div class=\"showcase-swatch-row\">" +
+                    "<div class=\"showcase-linear-swatch\"></div>" +
+                    "<div class=\"showcase-radial-swatch\"></div>" +
+                "</div>" +
+                "<div class=\"showcase-pill-row\">" +
+                    "<span class=\"showcase-pill\">Radius 14px</span>" +
+                    "<span class=\"showcase-opacity-chip\">Layered 0.85</span>" +
+                "</div>" +
+            "</div>" +
+            "<div class=\"showcase-card\">" +
+                "<h2 class=\"showcase-card-title\">Live Motion</h2>" +
+                "<div class=\"showcase-motion-label\"><span>CSS @keyframes</span><span class=\"showcase-mono\">prismPulse</span></div>" +
+                "<div class=\"showcase-track\"><div id=\"css-pulse-bar\"></div></div>" +
+                "<div class=\"showcase-motion-label\"><span>JS rAF / Timer</span><span id=\"anim-tick-badge\">Frame 0</span></div>" +
+                "<div class=\"showcase-track\"><div id=\"js-orbit-bar\"></div></div>" +
+            "</div>" +
+        "</div>" +
+        "<div class=\"showcase-table-card\">" +
+            "<h2 class=\"showcase-card-title\">Primitive Rendering Matrix</h2>" +
+            "<table class=\"showcase-table\">" +
+                "<tr><th>Primitive</th><th>Pipeline</th><th>Verification</th></tr>" +
+                "<tr><td>Image &amp; Vector</td><td class=\"showcase-mono\">data:image/png + inline &lt;svg&gt;</td><td>Native ARGB</td></tr>" +
+                "<tr><td>Layout</td><td class=\"showcase-mono\">Flex Hero, 3-Col Grid, Table</td><td>Native Box Tree</td></tr>" +
+                "<tr><td>CSS Materials</td><td class=\"showcase-mono\">Linear/Radial, Radius, Shadow</td><td>WCAG AAA</td></tr>" +
+                "<tr><td>Live Motion</td><td class=\"showcase-mono\">@keyframes + rAF / setInterval</td><td>Animated</td></tr>" +
+            "</table>" +
+        "</div>" +
+    "</div>"
+
+val BROWSER_HOME_SCRIPT_JS: text =
+    r"(function() { var frame = 0; var badge = document.getElementById('anim-tick-badge'); var bar = document.getElementById('js-orbit-bar');" +
+    r" function tick() { frame = frame + 1; var phase = frame % 24; var span = phase <= 12 ? phase : (24 - phase); var w = 32 + span * 12;" +
+    r" if (bar) { bar.style.width = w + 'px'; } if (badge) { badge.textContent = 'Frame ' + frame; }" +
+    r" if (typeof requestAnimationFrame === 'function') { requestAnimationFrame(tick); } }" +
+    r" if (typeof requestAnimationFrame === 'function') { requestAnimationFrame(tick); } else if (typeof setInterval === 'function') { setInterval(tick, 50); } })();"
+
+pub val BROWSER_HOME_HTML: text =
+    "<!DOCTYPE html><html><head><title>Simple Browser</title><style>" +
+    BROWSER_HOME_PAGE_CSS + BROWSER_HOME_SHOWCASE_CSS +
+    "</style></head><body>" + BROWSER_HOME_BODY_HTML +
+    "<script>" + BROWSER_HOME_SCRIPT_JS + "</script></body></html>"
 
 pub struct BrowserNavigationOutcome:
     accepted: BrowserFlag
@@ -67,6 +200,8 @@ pub fn browser_normalize_top_level_url(raw_input: text) -> Result<text, text>:
     if (
         lower.starts_with("simple://") or lower.starts_with("about:") or
         lower.starts_with("file:") or lower.starts_with("javascript:") or
+        lower.starts_with("vbscript:") or lower.starts_with("view-source:") or
+        lower.starts_with("mailto:") or lower.starts_with("tel:") or
         lower.starts_with("data:") or lower.starts_with("blob:") or
         lower.starts_with("ftp:") or lower.starts_with("ws:") or
         lower.starts_with("wss:")
@@ -144,7 +279,7 @@ fn _infer_browser_error_kind(url: text, reason: text) -> text:
     "unknown_error"
 
 pub fn browser_error_page_html(url: text, reason: text) -> text:
-    """Honest local error page HTML for refused/failed loads with XSS escaping and origin badging."""
+    """Honest local error page HTML for refused/failed loads with XSS escaping, Studio card layout, and origin badging."""
     val kind = _infer_browser_error_kind(url, reason)
     val surf = classify_browser_error_surface(kind, url, reason, 0)
     val esc_url = html_escape_core(url)
@@ -152,13 +287,29 @@ pub fn browser_error_page_html(url: text, reason: text) -> text:
     val esc_origin = html_escape_core(surf.origin_label)
     val esc_code = html_escape_core(surf.error_code)
     val esc_heading = html_escape_core(surf.heading)
-    "<html><head><title>Load Error</title></head><body><div class=\"browser-page\" data-error-category=\"{esc_code}\"><h1 class=\"browser-page-title\">Page Not Loaded</h1><div class=\"origin-badge\" data-untrusted-origin=\"true\">Untrusted Origin: {esc_origin}</div><p class=\"browser-page-subtitle\">{esc_heading}</p><p class=\"browser-page-lede\">Could not load {esc_url}: {esc_reason}</p></div></body></html>"
+    val err_css =
+        r"html, body { margin: 0; padding: 32px; background: #FFFFFF; color: #111318; font-family: 'Inter', 'Plus Jakarta Sans', 'Noto Sans', sans-serif; }" +
+        r" .browser-page { max-width: 680px; margin: 24px auto; background: #F7F8FA; border: 1px solid rgba(15, 23, 42, 0.12); border-radius: 14px; padding: 24px 28px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 20px rgba(15, 23, 42, 0.06); }" +
+        r" .browser-page-title { font-size: 20px; font-weight: 700; color: #111318; margin: 0 0 10px 0; }" +
+        r" .origin-badge { display: inline-block; background: #FEE2E2; color: #991B1B; border: 1px solid #FECACA; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 9px; margin-bottom: 12px; }" +
+        r" .browser-page-subtitle { font-size: 14px; font-weight: 600; color: #1E293B; margin: 0 0 8px 0; }" +
+        r" .browser-page-lede { font-size: 13px; color: #555B66; margin: 0; line-height: 1.5; }" +
+        r" @media (prefers-color-scheme: dark) {" +
+        r" html, body { background: #14161B; color: #EDEDEF; }" +
+        r" .browser-page { background: #1A1D24; border-color: rgba(255, 255, 255, 0.10); box-shadow: none; }" +
+        r" .browser-page-title { color: #EDEDEF; }" +
+        r" .origin-badge { background: #450A0A; color: #FCA5A5; border-color: #7F1D1D; }" +
+        r" .browser-page-subtitle { color: #E2E8F0; }" +
+        r" .browser-page-lede { color: #9BA1AB; }" +
+        r" }"
+    "<html><head><title>Load Error</title><style>" + err_css + "</style></head><body><div class=\"browser-page\" data-error-category=\"{esc_code}\"><h1 class=\"browser-page-title\">Page Not Loaded</h1><div class=\"origin-badge\" data-untrusted-origin=\"true\">Untrusted Origin: {esc_origin}</div><p class=\"browser-page-subtitle\">{esc_heading}</p><p class=\"browser-page-lede\">Could not load {esc_url}: {esc_reason}</p></div></body></html>"
 
 pub class BrowserNavigationController:
     session: BrowserSession
     address_focused: BrowserFocusTarget
     address_select_all: BrowserFlag
     address_cursor: BrowserCoord
+    address_field: StudioTextFieldState
     show_bookmarks_bar: BrowserFlag
     bookmarks_path: text
     load_status: BrowserLoadStatus
@@ -185,6 +336,7 @@ impl BrowserNavigationController:
             address_focused: BrowserFocusTarget.Page,
             address_select_all: BrowserFlag.Off,
             address_cursor: BrowserCoord(value: 0),
+            address_field: StudioTextFieldState.create(BROWSER_PAGE_HOME_URL, "Search or enter address", false),
             show_bookmarks_bar: BrowserFlag.On,
             bookmarks_path: bookmarks_path,
             load_status: BrowserLoadStatus.Idle,
@@ -211,6 +363,7 @@ impl BrowserNavigationController:
             address_focused: BrowserFocusTarget.Page,
             address_select_all: BrowserFlag.Off,
             address_cursor: BrowserCoord(value: 0),
+            address_field: StudioTextFieldState.create(BROWSER_PAGE_HOME_URL, "Search or enter address", false),
             show_bookmarks_bar: BrowserFlag.On,
             bookmarks_path: bookmarks_path,
             load_status: BrowserLoadStatus.Idle,
@@ -346,26 +499,105 @@ impl BrowserNavigationController:
             return self.session.current_url
         BROWSER_PAGE_HOME_URL
 
+    fn _cp_to_byte_offset(s: text, cp_target: i64) -> i64:
+        val n = s.byte_len()
+        if cp_target <= 0 or n <= 0:
+            return 0
+        var i: i64 = 0
+        var cp: i64 = 0
+        while i < n and cp < cp_target:
+            val step = self._next_codepoint_width(s, i)
+            if step <= 0:
+                break
+            i = i + step
+            cp = cp + 1
+        i
+
+    me _sync_legacy_address_fields():
+        val af = self.address_field
+        val byte_off = self._cp_to_byte_offset(af.text, af.cursor_cp)
+        self.address_cursor = BrowserCoord(value: byte_off.to_i32())
+        val total_cp = af.codepoint_len()
+        val rng = af.selection_range()
+        self.address_select_all = if total_cp > 0 and rng.0 == 0 and rng.1 == total_cp:
+            BrowserFlag.On
+        else:
+            BrowserFlag.Off
+
     me _sync_cursor_to_end():
         val draft = self.current_display_address()
-        self.address_cursor = BrowserCoord(value: draft.byte_len().to_i32())
+        var af = self.address_field
+        if af.text != draft:
+            af.set_text(draft)
+        af.focused = (self.address_focused == BrowserFocusTarget.AddressInput)
+        if not af.focused:
+            af.on_pointer_up()
+            af.scroll_x_px = 0
+        val total = af.codepoint_len()
+        af.cursor_cp = total
+        af.sel_anchor_cp = if self.address_select_all == BrowserFlag.On: 0 else: total
+        self.address_field = af
+        self._sync_legacy_address_fields()
+
+    me _commit_address_field_to_session(prev_text: text, prev_cur: i64, prev_anc: i64) -> BrowserFlag:
+        val candidate = self.address_field.text
+        match self.session.apply_address_update("", candidate, true):
+            Ok(_):
+                self._sync_legacy_address_fields()
+                BrowserFlag.On
+            Err(reason):
+                var af = self.address_field
+                af.set_text(prev_text)
+                af.cursor_cp = prev_cur
+                af.sel_anchor_cp = prev_anc
+                self.address_field = af
+                self._sync_legacy_address_fields()
+                self.status_message = reason
+                BrowserFlag.Off
 
     me focus_address_bar(select_all: BrowserFlag):
         self.address_focused = BrowserFocusTarget.AddressInput
-        self.address_select_all = select_all
         if not self.session.address_draft_active:
             val seed_url = if self.session.current_url != "" and self.session.current_url != "about:blank":
                 self.session.current_url
             else:
                 BROWSER_PAGE_HOME_URL
             val _ = self.session.apply_address_update("", seed_url, true)
-        self._sync_cursor_to_end()
+        val draft = self.current_display_address()
+        var af = self.address_field
+        if af.text != draft:
+            af.set_text(draft)
+        af.focused = true
+        if select_all == BrowserFlag.On:
+            af.select_all()
+        else:
+            val total = af.codepoint_len()
+            af.cursor_cp = total
+            af.sel_anchor_cp = total
+        self.address_field = af
+        self._sync_legacy_address_fields()
 
     me blur_address_bar():
+        var af = self.address_field
+        val flushed = af.flush_ime_preedit()
+        af.on_pointer_up()
+        af.focused = false
+        af.scroll_x_px = 0
+        self.address_field = af
+        if flushed:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
         self.address_focused = BrowserFocusTarget.Page
         self.address_select_all = BrowserFlag.Off
+        val byte_off = self._cp_to_byte_offset(self.address_field.text, self.address_field.cursor_cp)
+        self.address_cursor = BrowserCoord(value: byte_off.to_i32())
 
     me revert_address_bar():
+        var af = self.address_field
+        af.set_ime_preedit("", 0, 0)
+        af.on_pointer_up()
+        af.focused = false
+        af.scroll_x_px = 0
+        self.address_field = af
         self.session._clear_address_draft()
         self.address_focused = BrowserFocusTarget.Page
         self.address_select_all = BrowserFlag.Off
@@ -374,108 +606,302 @@ impl BrowserNavigationController:
     me type_address_text(input: text) -> BrowserFlag:
         if self.address_focused != BrowserFocusTarget.AddressInput or input == "":
             return BrowserFlag.Off
-        if self.address_select_all == BrowserFlag.On:
-            match self.session.apply_address_update("", input, true):
-                Ok(updated):
-                    self.address_select_all = BrowserFlag.Off
-                    self.address_cursor = BrowserCoord(value: updated.byte_len().to_i32())
-                    return BrowserFlag.On
-                Err(reason):
-                    self.status_message = reason
-                    return BrowserFlag.Off
-        val draft = self.session.address_draft
-        val pos = self._clamped_cursor(draft)
-        val prefix = draft.slice(0, pos)
-        val suffix = draft.slice(pos, draft.byte_len())
-        val next_val = prefix + input + suffix
-        match self.session.apply_address_update("", next_val, true):
-            Ok(_):
-                self.address_cursor = BrowserCoord(value: (pos + input.byte_len()).to_i32())
-                BrowserFlag.On
-            Err(reason):
-                self.status_message = reason
-                BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        af.focused = true
+        af.insert_text(input)
+        self.address_field = af
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    me replace_address_text(input: text) -> BrowserFlag:
+        self.focus_address_bar(BrowserFlag.On)
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        af.focused = true
+        af.set_text(input)
+        self.address_field = af
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
 
     me backspace_address() -> BrowserFlag:
         if self.address_focused != BrowserFocusTarget.AddressInput:
             return BrowserFlag.Off
-        if self.address_select_all == BrowserFlag.On:
-            val _ = self.session.apply_address_update("", "", true)
-            self.address_select_all = BrowserFlag.Off
-            self.address_cursor = BrowserCoord(value: 0)
-            return BrowserFlag.On
-        val draft = self.session.address_draft
-        val pos = self._clamped_cursor(draft)
-        if pos <= 0:
+        val prev_txt = self.address_field.text
+        val prev_pre = self.address_field.ime_preedit
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        if prev_txt == "" and prev_pre == "":
             return BrowserFlag.Off
-        if pos >= draft.byte_len():
-            match browser_address_backspace(draft, false):
-                Ok(updated):
-                    val _ = self.session.apply_address_update("", updated, true)
-                    self.address_cursor = BrowserCoord(value: updated.byte_len().to_i32())
-                    return BrowserFlag.On
-                Err(reason):
-                    self.status_message = reason
-                    return BrowserFlag.Off
-        val prefix = draft.slice(0, pos)
-        val suffix = draft.slice(pos, draft.byte_len())
-        val trimmed_prefix = text_without_last_codepoint(prefix)
-        val next_val = trimmed_prefix + suffix
-        match self.session.apply_address_update("", next_val, true):
-            Ok(_):
-                self.address_cursor = BrowserCoord(value: trimmed_prefix.byte_len().to_i32())
-                BrowserFlag.On
-            Err(reason):
-                self.status_message = reason
-                BrowserFlag.Off
+        var af = self.address_field
+        af.focused = true
+        af.backspace()
+        self.address_field = af
+        if af.text == prev_txt and af.ime_preedit == prev_pre and af.cursor_cp == prev_cur and af.sel_anchor_cp == prev_anc:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
 
     me delete_address() -> BrowserFlag:
         if self.address_focused != BrowserFocusTarget.AddressInput:
             return BrowserFlag.Off
-        if self.address_select_all == BrowserFlag.On:
-            val _ = self.session.apply_address_update("", "", true)
-            self.address_select_all = BrowserFlag.Off
-            self.address_cursor = BrowserCoord(value: 0)
-            return BrowserFlag.On
-        val draft = self.session.address_draft
-        val pos = self._clamped_cursor(draft)
-        if pos >= draft.byte_len():
+        val prev_txt = self.address_field.text
+        val prev_pre = self.address_field.ime_preedit
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        if prev_txt == "" and prev_pre == "":
             return BrowserFlag.Off
-        val prefix = draft.slice(0, pos)
-        val step = self._next_codepoint_width(draft, pos)
-        val suffix = draft.slice(pos + step, draft.byte_len())
-        val next_val = prefix + suffix
-        match self.session.apply_address_update("", next_val, true):
-            Ok(_):
-                self.address_cursor = BrowserCoord(value: pos.to_i32())
-                BrowserFlag.On
-            Err(reason):
-                self.status_message = reason
-                BrowserFlag.Off
+        var af = self.address_field
+        af.focused = true
+        af.delete_forward()
+        self.address_field = af
+        if af.text == prev_txt and af.ime_preedit == prev_pre and af.cursor_cp == prev_cur and af.sel_anchor_cp == prev_anc:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    me delete_word_back_address() -> BrowserFlag:
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_pre = self.address_field.ime_preedit
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        if prev_txt == "" and prev_pre == "":
+            return BrowserFlag.Off
+        var af = self.address_field
+        af.focused = true
+        af.delete_word_back()
+        self.address_field = af
+        if af.text == prev_txt and af.ime_preedit == prev_pre:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
 
     me move_address_cursor(delta: BrowserCoord):
         if self.address_focused != BrowserFocusTarget.AddressInput:
             return
-        self.address_select_all = BrowserFlag.Off
-        val draft = self.session.address_draft
-        var next = self._clamped_cursor(draft) + delta.value.to_i64()
-        if next < 0:
-            next = 0
-        if next > draft.byte_len():
-            next = draft.byte_len()
-        self.address_cursor = BrowserCoord(value: next.to_i32())
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        if delta.value < 0:
+            var n = 0 - delta.value
+            while n > 0:
+                af.move_left(false)
+                n = n - 1
+        elif delta.value > 0:
+            var n = delta.value
+            while n > 0:
+                af.move_right(false)
+                n = n - 1
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    # reason: font size in pixels matching StudioTextFieldState.move_visual_left
+    # @allow(primitive_api)
+    me move_address_visual_left(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_visual_left(extend_sel, fonts, size_px)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    # reason: font size in pixels matching StudioTextFieldState.move_visual_right
+    # @allow(primitive_api)
+    me move_address_visual_right(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_visual_right(extend_sel, fonts, size_px)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me move_address_word_left(extend_sel: bool):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_word_left(extend_sel)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me move_address_word_right(extend_sel: bool):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_word_right(extend_sel)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
 
     me home_address_cursor():
-        if self.address_focused != BrowserFocusTarget.AddressInput:
-            return
-        self.address_select_all = BrowserFlag.Off
-        self.address_cursor = BrowserCoord(value: 0)
+        self.move_address_home(false)
 
     me end_address_cursor():
+        self.move_address_end(false)
+
+    me move_address_home(extend_sel: bool):
         if self.address_focused != BrowserFocusTarget.AddressInput:
             return
-        self.address_select_all = BrowserFlag.Off
-        self.address_cursor = BrowserCoord(value: self.session.address_draft.byte_len().to_i32())
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_home(extend_sel)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me move_address_end(extend_sel: bool):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_end(extend_sel)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me select_all_address():
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.select_all()
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me copy_address_selection() -> text:
+        var af = self.address_field
+        val copied = af.copy_selection()
+        self.address_field = af
+        copied
+
+    me cut_address_selection() -> text:
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return ""
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        val cut = af.cut_selection()
+        self.address_field = af
+        if cut != "":
+            val _ = self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+        cut
+
+    me paste_address_text(clip: text) -> BrowserFlag:
+        if self.address_focused != BrowserFocusTarget.AddressInput or clip == "":
+            return BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        af.focused = true
+        af.paste_text(clip)
+        self.address_field = af
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    me undo_address() -> BrowserFlag:
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        val ok = af.undo()
+        self.address_field = af
+        if not ok:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    me redo_address() -> BrowserFlag:
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        val ok = af.redo()
+        self.address_field = af
+        if not ok:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    # reason: codepoint range matching StudioTextFieldState.set_ime_preedit
+    # @allow(primitive_api)
+    me set_address_ime_preedit(preedit: text, cursor_start_cp: i64, cursor_end_cp: i64):
+        var af = self.address_field
+        af.set_ime_preedit(preedit, cursor_start_cp, cursor_end_cp)
+        self.address_field = af
+
+    me flush_address_ime_preedit() -> BrowserFlag:
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        val flushed = af.flush_ime_preedit()
+        self.address_field = af
+        if not flushed:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    # reason: pixel coordinates and timestamps matching StudioTextFieldState.on_pointer_down
+    # @allow(primitive_api)
+    me pointer_down_address(
+        rel_x_px: i64,
+        shift_down: bool,
+        now_ms: i64,
+        fonts: StudioMultiScriptFonts,
+        size_px: i64,
+        viewport_w: i64
+    ):
+        val was_focused = self.address_focused == BrowserFocusTarget.AddressInput
+        if not was_focused:
+            self.focus_address_bar(BrowserFlag.Off)
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.focused = true
+        af.on_pointer_down(rel_x_px, shift_down, now_ms, fonts, size_px)
+        af.ensure_cursor_visible(viewport_w, fonts, size_px)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    # reason: pixel coordinates matching StudioTextFieldState.on_pointer_drag
+    # @allow(primitive_api)
+    me pointer_drag_address(
+        rel_x_px: i64,
+        viewport_w: i64,
+        fonts: StudioMultiScriptFonts,
+        size_px: i64
+    ) -> BrowserFlag:
+        var af = self.address_field
+        val changed = af.on_pointer_drag(rel_x_px, viewport_w, fonts, size_px)
+        self.address_field = af
+        if changed:
+            self._sync_legacy_address_fields()
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    me pointer_up_address():
+        var af = self.address_field
+        af.on_pointer_up()
+        self.address_field = af
 
     fn _clamped_cursor(draft: text) -> i64:
         var pos = self.address_cursor.value.to_i64()
@@ -619,6 +1045,11 @@ impl BrowserNavigationController:
         while hop <= 5:
             var verified_tls_report: HttpsCredentialReport? = None
             val req_lower = cur_req.url.trim().lower()
+            # Retain pre-content TLS handshake intentionally: `verify_https_endpoint_live`
+            # enforces the TLS >= 1.2 fail-closed gate BEFORE sending HTTP request headers
+            # and populates `last_credential_report` (negotiated protocol/cipher + badge).
+            # `FetchEngine` / `BrowserPageLoadResult` does not yet return TLS session metadata,
+            # so removing this call would drop security badge & credential-report invariants.
             if self.live_fetch_enabled == BrowserFlag.On and req_lower.starts_with("https://"):
                 val tls_report = verify_https_endpoint_live(cur_req.url, DurationMs(value: 5000))
                 if tls_report.delivery_gate != ContentDeliveryGate.AllowContent:
@@ -723,11 +1154,13 @@ impl BrowserNavigationController:
                         page_res.headers
                     else:
                         "Content-Type: text/html; charset=utf-8"
+                    val parsed_status = page_res.http_status_code.to_int() ?? 200
+                    val ok_status = if parsed_status > 0: parsed_status.to_i32() else: 200i32
                     val resp = BrowserResponse.create(
                         request_id: cur_req.id,
                         kind: cur_req.kind,
                         url: cur_req.url,
-                        status: 200,
+                        status: ok_status,
                         headers: resp_headers,
                         body: page_res.body,
                         error: ""
@@ -899,6 +1332,7 @@ impl BrowserNavigationController:
                 )
 
     me submit_address() -> BrowserNavigationOutcome:
+        val _fl = self.flush_address_ime_preedit()
         val target = self.current_display_address()
         self.navigate_to(target)
 
@@ -1011,6 +1445,7 @@ impl BrowserNavigationController:
                         url: self.session.pending_url,
                         message: self.status_message
                     )
+                self.session = browser_drain_subresources(self.session)
                 self.load_status = BrowserLoadStatus.Committed
                 self.last_error = ""
                 self._sync_security_badge_from_current_url()

@@ -1,7 +1,9 @@
 # native-build cold-init SCV admission takes ~386 s even for a hello entry
 
 - **ID:** `native_build_cold_init_admission_wall_386s_2026-11-07`
-Status: VERIFICATION_PENDING (P2) — 2026-12-20 rel100-bug-lane-1: scoped cold-init + per-root cold digest cache landed at `ff13892c789c5f01e368d86e89e84fe824129533`; awaits Stage-2 native binary wall-time confirmation (< 30 s)
+Status: VERIFICATION_PENDING (held 2026-12-23, vpclean-l1). Missing: a cold-init run below 30 s on an idle host; under load it took 68.6 s wall, 37.7 s CPU. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+Previous status: VERIFICATION_PENDING (P2) — 2026-12-20 rel100-bug-lane-1: scoped cold-init + per-root cold digest cache landed at `ff13892c789c5f01e368d86e89e84fe824129533`; awaits Stage-2 native binary wall-time confirmation (< 30 s)
 - **Priority:** P2 (perf)
 - **Area:** `src/app/compiler_entrypoint/source_authority.spl` (`compiler_source_authority_acquire_v1`), `src/app/compiler_entrypoint/inventory_events.spl`
 

@@ -54,7 +54,7 @@ use compiler.core.tokens.{TOK_PLUS}
 use compiler.core.interpreter.env.{env_lookup}
 use compiler.core.interpreter.value.{val_get_int}
 use compiler.core.interpreter.eval_state.{
-    EVAL_MAX_CALL_DEPTH,
+    EVAL_MAX_CALL_DEPTH, interp_set_call_depth,
     eval_depth_overflow, eval_fuel_enabled, eval_fuel_exhausted, eval_runtime_trap,
     eval_post_call_trap_active, interp_set_runtime_trap,
     interp_set_fuel_budget, interp_clear_fuel_budget,
@@ -332,11 +332,12 @@ describe "JIR cross-function inlining":
             ],
             entry_counter: false
         )
-        # Caller makes enough calls to saturate max_instructions=65536 if all inlined, wait:
-        # Build a large caller with 8200 calls to leaf8 (8200 * 9 = 73800 > 65536)
+        # Caller stays within jir_limits_hard().max_blocks (4096) while making
+        # enough calls to saturate max_registers (1024) during inlining
+        # (each inlined leaf8 adds 3 registers -> 400 * 3 = 1200 > 1024).
         var caller_insts: [JirInst] = []
         var ci = 0
-        while ci < 7500:
+        while ci < 400:
             caller_insts.push(jir_call(1, 1, [0]))
             ci = ci + 1
         val big_caller = JirFunction(
@@ -347,7 +348,7 @@ describe "JIR cross-function inlining":
         )
         val res_lim = jir_inline_module(_mk_jir_mod([_sig_1_i64()], [big_caller, leaf8]))
         expect(res_lim.inlined_count > 0).to_equal(true)
-        expect(res_lim.inlined_count < 7500).to_equal(true)
+        expect(res_lim.inlined_count < 400).to_equal(true)
         expect(jir_validate_with_imports(res_lim.module, [], jir_limits_hard())).to_equal(0)
 
 describe "Core interpreter post-call trap check":
@@ -459,6 +460,10 @@ describe "Core interpreter post-call trap check":
         val rec_did = decl_fn("inf_rec", [], [], 0, rec_body, 0, [], 0)
         func_table_register("inf_rec", rec_did)
 
+        # Start near EVAL_MAX_CALL_DEPTH so genuine recursive guest frames hit
+        # the guest depth guard cleanly without exceeding the host interpreter's
+        # default recursion depth cap (1000) under double interpretation.
+        interp_set_call_depth(EVAL_MAX_CALL_DEPTH - 8)
         val assign_s = stmt_assign_stmt(expr_ident("after_overflow", 0), expr_call(expr_ident("inf_rec", 0), [], 0), 0)
         val s_res = eval_stmt(assign_s)
         expect(EVAL_MAX_CALL_DEPTH).to_equal(512)
@@ -466,6 +471,7 @@ describe "Core interpreter post-call trap check":
         expect(eval_depth_overflow).to_equal(true)
         expect(eval_post_call_trap_active()).to_equal(true)
         expect(val_get_int(env_lookup("after_overflow"))).to_equal(0)
+        interp_set_call_depth(0)
 
 describe "Core interpreter per-iteration fuel sandbox & leaf inline fast-path":
     it "fails closed when budget <= 0 and restores unbounded execution on clear":

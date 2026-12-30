@@ -1,0 +1,35 @@
+# Purpose: a released source never freezes a capsule under the hash of nothing,
+# and several released sources keep their own identities.
+# Bug: stage2_capsule_source_identity_is_sha256_of_empty_2026-09-13
+# @tag:unit
+use std.spec.*
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.driver_core_types.{CompileOptions, SourceFile}
+use compiler.driver.driver_types.{CompileContext}
+
+fn released_context(identities: [text]) -> CompileContext:
+    var ctx = CompileContext.create(CompileOptions.default())
+    ctx.sources = [
+        SourceFile(path: "/probe/one.spl", content: "val one = 1\n", module_name: "one"),
+        SourceFile(path: "/probe/two.spl", content: "val two = 2\n", module_name: "two")]
+    ctx.source_paths_owner = ["/probe/one.spl", "/probe/two.spl"]
+    ctx.source_module_names_owner = ["one", "two"]
+    ctx.source_identities_owner = identities
+    ctx.evict_sources()
+    ctx
+
+describe "native capsule identity of released sources":
+    it "refuses a captured identity that is the hash of an empty text":
+        step("Capture sha256 of nothing for module one, then release the sources")
+        val ctx = released_context([sha256_text(""), sha256_text("val two = 2\n")])
+        expect(ctx.sources[0].content).to_equal("")
+        expect(ctx.frozen_native_cache_source_identity_v1("one")).to_equal("")
+        expect(ctx.frozen_native_cache_source_identity_v1("two")).to_equal(sha256_text("val two = 2\n"))
+
+    it "keeps two released sources apart":
+        step("The fault gave both sources the same identity")
+        val ctx = released_context([sha256_text("val one = 1\n"), sha256_text("val two = 2\n")])
+        val one = ctx.frozen_native_cache_source_identity_v1("one")
+        expect(one).to_equal(sha256_text("val one = 1\n"))
+        expect(one == ctx.frozen_native_cache_source_identity_v1("two")).to_equal(false)

@@ -1,0 +1,97 @@
+#!/bin/sh
+# rt_array_write_span and rt_array_fill_span of the riscv64 kernel:
+# extracts the real function bodies from rv64_codegen_calls.inc.h and runs
+# them on the host under ASan+UBSan, checking copy, overlap, overflow refusal,
+# volatile tagged fill, and out-of-range panic halt (via setjmp/longjmp).
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
+source=$root/examples/09_embedded/simple_os/arch/riscv64/boot/rv64_codegen_calls.inc.h
+work=$(mktemp -d "${TMPDIR:-/tmp}/rv64-span.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+cat > "$work/a.c" <<'C'
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef int64_t RuntimeValue;
+typedef struct { uint64_t len; RuntimeValue *items; } RuntimeArray;
+#define ENCODE_INT(v) ((RuntimeValue)(((uint64_t)(int64_t)(v) << 3) | 0U))
+static RuntimeArray *simpleos_as_array(int64_t v) { return (RuntimeArray *)v; }
+#define runtime_array_items(a) ((a)->items)
+static int refused;
+static int panicked;
+static jmp_buf panic_jmp;
+static void serial_puts(const char *s)
+{
+    if (s[0] == '[' && s[1] == 'P') panicked++;
+    else refused++;
+}
+C
+awk '
+    /^__attribute__\(\(noreturn\)\) void rt_array_range_fail\(/ { on = 1 }
+    on && /__asm__ volatile\("wfi"\);/ { print "    longjmp(panic_jmp, 1);"; next }
+    on { print }
+    on && /^}/ { on = 0 }
+    /^int64_t rt_array_write_span\(/ { on = 1; print }
+    /^int64_t rt_array_fill_span\(/ { on = 1; print }
+' "$source" >> "$work/a.c"
+cat >> "$work/a.c" <<'C'
+static int64_t make(uint64_t len, int64_t first)
+{
+    RuntimeArray *a = malloc(sizeof *a);
+    a->len = len;
+    a->items = malloc(len * sizeof *a->items);
+    for (uint64_t i = 0; i < len; i++) a->items[i] = ENCODE_INT(first + (int64_t)i);
+    return (int64_t)a;
+}
+static int bad;
+static void check(const char *name, int ok) { if (!ok) { bad = 1; printf("BAD  %s\n", name); } }
+int main(void)
+{
+    int64_t d = make(8, 100), s = make(4, 1);
+    RuntimeValue *out = simpleos_as_array(d)->items;
+    check("write_span copies", rt_array_write_span(d, s, 3, 1, 3) == 3 &&
+        out[2] == ENCODE_INT(102) && out[3] == ENCODE_INT(2) &&
+        out[5] == ENCODE_INT(4) && out[6] == ENCODE_INT(106));
+    check("write_span up to end", rt_array_write_span(d, s, 4, 0, 4) == 4 && out[7] == ENCODE_INT(4));
+    check("write_span count 0", rt_array_write_span(d, s, 100, 100, 0) == 0 && refused == 0);
+    check("write_span negative count", rt_array_write_span(d, s, 100, 100, -5) == 0 && refused == 0);
+    const int64_t wrong[][3] = {{5, 0, 4}, {0, 1, 4}, {8, 0, 1}, {0, 4, 1}, {-1, 0, 1}, {0, -1, 1},
+                                {0, 0, 5}, {1, 0, INT64_MAX}, {INT64_MAX, 0, 2}, {0, INT64_MAX, 2}};
+    int64_t before = 0, after = 0;
+    for (int i = 0; i < 8; i++) before = before * 31 + out[i];
+    for (int i = 0; i < 10; i++) check("write_span oob", rt_array_write_span(d, s, wrong[i][0], wrong[i][1], wrong[i][2]) == -1);
+    check("write_span null", rt_array_write_span(0, s, 0, 0, 1) == -1 && rt_array_write_span(d, 0, 0, 0, 1) == -1);
+    for (int i = 0; i < 8; i++) after = after * 31 + out[i];
+    check("write_span refused leaves dst unchanged", before == after && refused == 12);
+    int64_t o = make(6, 0);
+    check("write_span overlap up", rt_array_write_span(o, o, 1, 0, 5) == 5 &&
+        simpleos_as_array(o)->items[1] == ENCODE_INT(0) && simpleos_as_array(o)->items[5] == ENCODE_INT(4));
+    check("write_span overlap down", rt_array_write_span(o, o, 0, 1, 5) == 5 &&
+        simpleos_as_array(o)->items[0] == ENCODE_INT(0) && simpleos_as_array(o)->items[4] == ENCODE_INT(4));
+
+    int64_t f = make(6, 10);
+    RuntimeValue *fout = simpleos_as_array(f)->items;
+    check("fill_span fills tagged", rt_array_fill_span(f, 1, 3, 7) == 3 &&
+        fout[0] == ENCODE_INT(10) && fout[1] == ENCODE_INT(7) &&
+        fout[3] == ENCODE_INT(7) && fout[4] == ENCODE_INT(14));
+    check("fill_span count 0", rt_array_fill_span(f, 99, 0, 1) == 0);
+    check("fill_span negative count", rt_array_fill_span(f, 99, -2, 1) == 0);
+    check("fill_span null", rt_array_fill_span(0, 0, 1, 1) == -1);
+    const int64_t fwrong[][2] = {{-1, 1}, {6, 1}, {4, 3}, {1, INT64_MAX}, {INT64_MAX, 2}};
+    for (int i = 0; i < 5; i++) {
+        int prev = panicked;
+        if (setjmp(panic_jmp) == 0) {
+            (void)rt_array_fill_span(f, fwrong[i][0], fwrong[i][1], 99);
+            check("fill_span oob must panic", 0);
+        } else {
+            check("fill_span oob panicked", panicked == prev + 1);
+        }
+    }
+    check("fill_span oob leaves dst unchanged", fout[0] == ENCODE_INT(10) && fout[5] == ENCODE_INT(15));
+    return bad;
+}
+C
+"${CC:-clang}" -std=gnu11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Wno-unused-function -o "$work/a" "$work/a.c"
+ASAN_OPTIONS=detect_leaks=0 "$work/a"
+echo "PASS: riscv64 rt_array_write_span and rt_array_fill_span"

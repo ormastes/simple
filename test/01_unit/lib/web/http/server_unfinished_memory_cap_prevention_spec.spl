@@ -1,0 +1,147 @@
+"""
+Prevention for web_http_server_memory_for_unfinished_requests_is_not_bounded_2026-12-24.
+
+Pins all bounding and accounting invariants of `std.web.http.server`:
+1. Safe non-zero defaults and fluent limit builders with normalization of
+   non-positive overrides.
+2. Reading-connection cap enforcement (`max_reading_connections`) returning 503
+   and recovering on release.
+3. Per-request body limit (`max_body_bytes`) returning 413 and freeing bytes.
+4. Zero-leak byte accounting across disconnect (EOF), timeout/eviction
+   (`release`), malformed header/request errors (400/431), and normal completion.
+"""
+use std.spec.{describe, it, expect}
+use std.web.http.server.{
+    HttpServer, HttpRequest, HttpResponse,
+    HttpByteLimit, HttpConnectionLimit, HttpConnSlot, HttpTimeMs,
+    HttpServerLimits, UnfinishedRequestTable, ReadingAdmit, ReadingStep,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_UNFINISHED_BYTES, DEFAULT_MAX_READING_CONNECTIONS
+}
+
+fn _ok_handler(req: HttpRequest) -> HttpResponse:
+    HttpResponse.ok().text_body("ok:{req.body_bytes.len()}")
+
+fn _admit_rejected_text(res: ReadingAdmit) -> text:
+    match res:
+        ReadingAdmit.Rejected(msg): msg
+        _: ""
+
+fn _step_response(step: ReadingStep) -> text:
+    match step:
+        ReadingStep.Respond(body): body
+        _: ""
+
+fn _step_is_close(step: ReadingStep) -> bool:
+    match step:
+        ReadingStep.Close: true
+        _: false
+
+fn _step_is_continue(step: ReadingStep) -> bool:
+    match step:
+        ReadingStep.ContinueReading: true
+        _: false
+
+describe "std.web.http.server unfinished-request bounds and accounting (prevention)":
+    it "configures bounded defaults and normalizes non-positive limit overrides":
+        var server = HttpServer.localhost(0)
+        expect(server.limits.max_unfinished_bytes.bytes).to_equal(DEFAULT_MAX_UNFINISHED_BYTES)
+        expect(server.limits.max_body_bytes.bytes).to_equal(DEFAULT_MAX_BODY_BYTES)
+        expect(server.limits.max_reading_connections.count).to_equal(DEFAULT_MAX_READING_CONNECTIONS)
+
+        server = server
+            .max_unfinished_bytes(HttpByteLimit(bytes: 4096))
+            .max_body_bytes(HttpByteLimit(bytes: 1024))
+            .max_reading_connections(HttpConnectionLimit(count: 16))
+        expect(server.limits.max_unfinished_bytes.bytes).to_equal(4096)
+        expect(server.limits.max_body_bytes.bytes).to_equal(1024)
+        expect(server.limits.max_reading_connections.count).to_equal(16)
+
+        # Non-positive values normalize back to safe defaults rather than disabling bounds.
+        server = server.with_limits(HttpServerLimits(
+            max_unfinished_bytes: HttpByteLimit(bytes: 0),
+            max_body_bytes: HttpByteLimit(bytes: -5),
+            max_reading_connections: HttpConnectionLimit(count: 0)
+        ))
+        expect(server.limits.max_unfinished_bytes.bytes).to_equal(DEFAULT_MAX_UNFINISHED_BYTES)
+        expect(server.limits.max_body_bytes.bytes).to_equal(DEFAULT_MAX_BODY_BYTES)
+        expect(server.limits.max_reading_connections.count).to_equal(DEFAULT_MAX_READING_CONNECTIONS)
+
+    it "enforces max_reading_connections with 503 and recovers after release":
+        val limits = HttpServerLimits(
+            max_unfinished_bytes: HttpByteLimit(bytes: 8192),
+            max_body_bytes: HttpByteLimit(bytes: 4096),
+            max_reading_connections: HttpConnectionLimit(count: 2)
+        )
+        var table = UnfinishedRequestTable.create(limits)
+        val t0 = HttpTimeMs(ms: 100)
+
+        expect(_admit_rejected_text(table.admit(HttpConnSlot(fd: 1), t0))).to_equal("")
+        expect(_admit_rejected_text(table.admit(HttpConnSlot(fd: 2), t0))).to_equal("")
+        expect(table.active_connections().count).to_equal(2)
+
+        val rejected = _admit_rejected_text(table.admit(HttpConnSlot(fd: 3), t0))
+        expect(rejected).to_start_with("HTTP/1.1 503")
+        expect(table.active_connections().count).to_equal(2)
+
+        table.release(HttpConnSlot(fd: 1))
+        expect(table.active_connections().count).to_equal(1)
+        expect(_admit_rejected_text(table.admit(HttpConnSlot(fd: 3), t0))).to_equal("")
+        expect(table.active_connections().count).to_equal(2)
+
+    it "enforces per-request max_body_bytes with 413 and releases accounted bytes":
+        var server = HttpServer.localhost(0)
+        server = server.handler(_ok_handler)
+        val limits = HttpServerLimits(
+            max_unfinished_bytes: HttpByteLimit(bytes: 4096),
+            max_body_bytes: HttpByteLimit(bytes: 64),
+            max_reading_connections: HttpConnectionLimit(count: 8)
+        )
+        var table = UnfinishedRequestTable.create(limits)
+        val slot = HttpConnSlot(fd: 10)
+        val t0 = HttpTimeMs(ms: 500)
+
+        expect(_admit_rejected_text(table.admit(slot, t0))).to_equal("")
+        val too_large = "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 128\r\n\r\nhello".bytes()
+        val step = table.feed_bytes(slot, too_large, t0, server)
+        expect(_step_response(step)).to_start_with("HTTP/1.1 413")
+        expect(table.unfinished_bytes().bytes).to_equal(0)
+        expect(table.active_connections().count).to_equal(0)
+
+    it "releases held bytes on EOF disconnect, explicit timeout/eviction, and malformed 400":
+        var server = HttpServer.localhost(0)
+        server = server.handler(_ok_handler)
+        val limits = HttpServerLimits(
+            max_unfinished_bytes: HttpByteLimit(bytes: 2048),
+            max_body_bytes: HttpByteLimit(bytes: 1024),
+            max_reading_connections: HttpConnectionLimit(count: 8)
+        )
+        var table = UnfinishedRequestTable.create(limits)
+        val t0 = HttpTimeMs(ms: 1000)
+
+        # 1. Partial request followed by EOF (empty chunk).
+        val s_eof = HttpConnSlot(fd: 21)
+        expect(_admit_rejected_text(table.admit(s_eof, t0))).to_equal("")
+        val part = "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 50\r\n\r\nabc".bytes()
+        expect(_step_is_continue(table.feed_bytes(s_eof, part, t0, server))).to_equal(true)
+        expect(table.unfinished_bytes().bytes).to_equal(part.len())
+        expect(_step_is_close(table.feed_bytes(s_eof, [], t0, server))).to_equal(true)
+        expect(table.unfinished_bytes().bytes).to_equal(0)
+        expect(table.active_connections().count).to_equal(0)
+
+        # 2. Partial request followed by timeout/eviction release.
+        val s_evict = HttpConnSlot(fd: 22)
+        expect(_admit_rejected_text(table.admit(s_evict, t0))).to_equal("")
+        expect(_step_is_continue(table.feed_bytes(s_evict, part, t0, server))).to_equal(true)
+        expect(table.unfinished_bytes().bytes).to_equal(part.len())
+        table.release(s_evict)
+        expect(table.unfinished_bytes().bytes).to_equal(0)
+        expect(table.active_connections().count).to_equal(0)
+
+        # 3. Malformed request line -> 400 and zero leftover bytes.
+        val s_bad = HttpConnSlot(fd: 23)
+        expect(_admit_rejected_text(table.admit(s_bad, t0))).to_equal("")
+        val bad_req = "NOT_HTTP\r\n\r\n".bytes()
+        val bad_step = table.feed_bytes(s_bad, bad_req, t0, server)
+        expect(_step_response(bad_step)).to_start_with("HTTP/1.1 400")
+        expect(table.unfinished_bytes().bytes).to_equal(0)
+        expect(table.active_connections().count).to_equal(0)

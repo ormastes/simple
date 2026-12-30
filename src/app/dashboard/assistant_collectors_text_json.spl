@@ -1,10 +1,15 @@
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.io_runtime.{env_get}
 use std.json.parser.{json_parse}
 use std.json.types.{json_get_type, json_to_string, json_to_number, json_to_boolean}
 use std.json.object_ops.{json_object_get}
 use std.json.array_ops.{json_array_get, json_array_length}
 use std.json.path_ops.{json_path_get}
 use app.dashboard.assistant_collectors.*
+use app.mcp.assistant.session_store_helpers.{
+    ASSISTANT_STORE_ROOT, ASSISTANT_STORE_SESSIONS,
+    ASSISTANT_STORE_TIMELINES, ASSISTANT_STORE_NOTIFICATIONS
+}
 
 fn assistant_record_is_transcript(record: any) -> bool:
     if json_text_at(record, "type") != "":
@@ -24,6 +29,12 @@ fn assistant_record_is_transcript(record: any) -> bool:
     if json_text_at(record, "data.hookName") != "":
         return true
     false
+
+fn assistant_history_path() -> text:
+    val home = env_get("HOME")
+    if home != "":
+        return "{home}/.claude/history.jsonl"
+    ".claude/history.jsonl"
 
 fn assistant_is_history_path(path: text) -> bool:
     path == assistant_history_path()
@@ -196,10 +207,11 @@ fn assistant_extract_between(text: text, start: text, finish: text) -> text:
     if start_idx < 0:
         return ""
     val after = start_idx + start.byte_len()
-    val end_idx = text.index_of(finish)
-    if end_idx < 0 or end_idx <= after:
+    val tail = text.slice(after, text.byte_len())
+    val rel_end = tail.index_of(finish)
+    if rel_end <= 0:
         return ""
-    text.slice(after, end_idx).trim()
+    tail.slice(0, rel_end).trim()
 
 fn assistant_strip_tags(text: text) -> text:
     var out = text.replace("<command-name>", "")
@@ -214,6 +226,8 @@ fn assistant_strip_tags(text: text) -> text:
     short_text(normalized, 96)
 
 fn short_text(value: text, max_len: i64) -> text:
+    if max_len <= 0:
+        return ""
     val trimmed = value.trim()
     val normalized = trimmed.replace("\n", " ")
     if normalized.len() <= max_len:
@@ -236,10 +250,9 @@ fn json_text_at(value: any, path: text) -> text:
         return ""
     val target_type = json_get_type(target)
     if target_type == "string":
-        val s = json_to_string(target)
-        if s.is_none():
-            return ""
-        return s
+        if val Some(s) = json_to_string(target):
+            return s
+        return ""
     if target_type == "number":
         val n = json_to_number(target)
         if n.is_none():
@@ -249,7 +262,7 @@ fn json_text_at(value: any, path: text) -> text:
         val b = json_to_boolean(target)
         if b.is_none():
             return ""
-        if b:
+        if b ?? false:
             return "true"
         return "false"
     ""
@@ -274,3 +287,5 @@ fn json_array_length_safe(value: any) -> i64:
     if not json_is_array(value):
         return 0
     json_array_length(value)
+
+export assistant_history_path, assistant_is_history_path, assistant_history_file_has_transcripts, assistant_file_has_transcripts

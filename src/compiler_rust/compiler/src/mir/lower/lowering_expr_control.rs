@@ -110,6 +110,22 @@ impl<'a> MirLowerer<'a> {
         Ok(result)
     }
 
+    /// Box the plain scalar arm of a join whose type is an optional scalar
+    /// (`if c: nil else: 3` is `i64?`: the raw word 3 is the nil word) or `any`
+    /// (`if c: v else: 5` with `v: any` must tag `5`, not leave raw `0x5`;
+    /// `seed_any_join_raw_scalar_arm_2026-12-23`).
+    fn box_scalar_join_arm(&mut self, join_ty: TypeId, arm_ty: TypeId, value: VReg) -> MirLowerResult<VReg> {
+        let tagged_join = join_ty == TypeId::ANY
+            || matches!(
+                self.type_registry.and_then(|types| types.get(join_ty)),
+                Some(crate::hir::HirType::Pointer { inner, .. }) if Self::is_raw_scalar_type(*inner)
+            );
+        if !tagged_join {
+            return Ok(value);
+        }
+        self.box_scalar_for_tagged_slot(join_ty, arm_ty, value)
+    }
+
     pub(super) fn lower_if_expr(
         &mut self,
         condition: &HirExpr,
@@ -163,7 +179,20 @@ impl<'a> MirLowerer<'a> {
             (then_id, else_id, merge_id)
         })?;
 
+        let then_shared = self.hir_expr_yields_shared_struct(then_branch);
+        let else_shared = else_branch
+            .as_ref()
+            .is_some_and(|e| self.hir_expr_yields_shared_struct(e));
+        // The failure arm of `x!` never reaches the merge, so it is not a fresh
+        // value: a copy would lose what `x!.method()` writes. Only `!` names the
+        // place; `x?` gives a value, as in the interpreter.
+        let copy_mixed_shared_branch = self.copies_as_value_struct(expr_ty)
+            && then_shared != else_shared
+            && !matches!(&then_branch.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_panic");
+
         // Lower then branch
+        let saved_zero_int_locals = self.zero_int_locals.clone();
+        let saved_capacity_sources = self.array_capacity_local_sources.clone();
         self.set_current_block(then_id)?;
         let then_raw = self.lower_expr(then_branch)?;
         let then_plain_call = self.last_plain_call.clone();
@@ -174,6 +203,12 @@ impl<'a> MirLowerer<'a> {
         // stored into a raw-scalar merge slot must be decoded, exactly like a
         // return/val slot; otherwise a boxed FALSE reads as true under the JIT.
         let then_value = self.unbox_scalar_for_raw_slot(expr_ty, then_branch.ty, then_raw)?;
+        let then_value = self.box_scalar_join_arm(expr_ty, then_branch.ty, then_value)?;
+        let then_value = if copy_mixed_shared_branch && then_shared {
+            self.copy_if_value_type(then_value, expr_ty)?
+        } else {
+            then_value
+        };
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Store {
@@ -185,6 +220,8 @@ impl<'a> MirLowerer<'a> {
         self.finalize_block_jump(merge_id)?;
 
         // Lower else branch
+        self.zero_int_locals = saved_zero_int_locals;
+        self.array_capacity_local_sources = saved_capacity_sources;
         self.set_current_block(else_id)?;
         let (else_raw, else_wrapped_proof, else_scalar_ok) = if let Some(else_expr) = else_branch {
             let ev = self.lower_expr(else_expr)?;
@@ -204,7 +241,15 @@ impl<'a> MirLowerer<'a> {
             (ev, None, false)
         };
         let else_value = match else_branch {
-            Some(else_expr) => self.unbox_scalar_for_raw_slot(expr_ty, else_expr.ty, else_raw)?,
+            Some(else_expr) => {
+                let value = self.unbox_scalar_for_raw_slot(expr_ty, else_expr.ty, else_raw)?;
+                let value = self.box_scalar_join_arm(expr_ty, else_expr.ty, value)?;
+                if copy_mixed_shared_branch && else_shared {
+                    self.copy_if_value_type(value, expr_ty)?
+                } else {
+                    value
+                }
+            }
             None => else_raw,
         };
         self.with_func(|func, current_block| {
@@ -229,6 +274,9 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })?;
+        if copy_mixed_shared_branch {
+            self.fresh_value_struct_regs.insert(dest);
+        }
         if let (Some(tp), Some(ep)) = (then_wrapped_proof, else_wrapped_proof) {
             if then_value == then_raw && else_value == else_raw {
                 if let Some(merged) = self.merge_wrapped_confirm_proof(tp, ep) {
@@ -239,6 +287,8 @@ impl<'a> MirLowerer<'a> {
         if then_scalar_ok && else_scalar_ok && then_value == then_raw && else_value == else_raw {
             self.last_fresh_scalar_option_if = Some((dest, expr_ty));
         }
+        self.zero_int_locals.clear();
+        self.array_capacity_local_sources.clear();
         Ok(dest)
     }
 
@@ -251,6 +301,21 @@ impl<'a> MirLowerer<'a> {
     ) -> MirLowerResult<VReg> {
         // Store the value into the local variable, then evaluate body
         let val_reg = self.lower_expr(value)?;
+        if self.expr_is_fresh_wrapped_call(value) {
+            self.fresh_wrapped_subject_locals.insert(local_idx);
+        } else {
+            self.fresh_wrapped_subject_locals.remove(&local_idx);
+        }
+        if self.hir_expr_yields_shared_struct(value)
+            && !self.fresh_value_struct_regs.contains(&val_reg)
+            && !self.is_array_copy_reg(val_reg)?
+        {
+            self.uncopied_shared_locals.insert(local_idx);
+        } else {
+            self.uncopied_shared_locals.remove(&local_idx);
+        }
+        self.zero_int_locals.remove(&local_idx);
+        self.record_array_capacity_local_source(local_idx, None);
         let value_ty = value.ty;
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
@@ -356,9 +421,13 @@ impl<'a> MirLowerer<'a> {
 
         let mut merged_wrapped_proof: Option<Option<super::lowering_core::WrappedConfirmProof>> = None;
         let mut all_scalar_ok = true;
+        let saved_zero_int_locals = self.zero_int_locals.clone();
+        let saved_capacity_sources = self.array_capacity_local_sources.clone();
 
         // Lower each arm body into its block, store result, jump to merge.
         for ((_, arm_body), (_, arm_block)) in cases.iter().zip(case_blocks.iter()) {
+            self.zero_int_locals = saved_zero_int_locals.clone();
+            self.array_capacity_local_sources = saved_capacity_sources.clone();
             self.set_current_block(*arm_block)?;
             let v = self.lower_expr(arm_body)?;
             let arm_plain_call = self.last_plain_call.clone();
@@ -370,6 +439,7 @@ impl<'a> MirLowerer<'a> {
                 (Some(_), _) => None,
             });
             all_scalar_ok &= self.confirm_scalar_option_expr_for_slot(arm_body, v, result_ty, true)?;
+            let v = self.box_scalar_join_arm(result_ty, arm_body.ty, v)?;
             self.with_func(|func, current_block| {
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Store {
@@ -382,6 +452,8 @@ impl<'a> MirLowerer<'a> {
         }
 
         // Default arm.
+        self.zero_int_locals = saved_zero_int_locals;
+        self.array_capacity_local_sources = saved_capacity_sources;
         self.set_current_block(default_id)?;
         let v = self.lower_expr(default)?;
         let default_plain_call = self.last_plain_call.clone();
@@ -393,6 +465,7 @@ impl<'a> MirLowerer<'a> {
             (Some(_), _) => None,
         });
         all_scalar_ok &= self.confirm_scalar_option_expr_for_slot(default, v, result_ty, true)?;
+        let v = self.box_scalar_join_arm(result_ty, default.ty, v)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Store {
@@ -404,6 +477,8 @@ impl<'a> MirLowerer<'a> {
         self.finalize_block_jump(merge_id)?;
 
         // Merge block: load the result and return it.
+        self.zero_int_locals.clear();
+        self.array_capacity_local_sources.clear();
         self.set_current_block(merge_id)?;
         let dest = self.with_func(|func, current_block| {
             let dest = func.new_vreg();

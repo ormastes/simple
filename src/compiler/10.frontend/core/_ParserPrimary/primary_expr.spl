@@ -12,6 +12,7 @@ use compiler.frontend.core._ParserPrimary.asm_match_suffix.{parser_validate_unit
 # - ASM parsing: asm match, asm assert, target spec parsing
 
 use compiler.core.tokens.{tok_kind_name, keyword_lookup}
+use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
 use compiler.frontend.trace_policy.{frontend_compiler_trace_enabled}
 use compiler.core.tokens.{TOK_INT_LIT, TOK_FLOAT_LIT, TOK_STRING_LIT}
 use compiler.core.tokens.{TOK_BOOL_LIT, TOK_NIL_LIT, TOK_IDENT}
@@ -49,7 +50,7 @@ use compiler.core.ast.{expr_dict_lit}
 use compiler.core.ast.{macro_fact_use_push}
 # D1 arrow lambda: a parenthesised element list is a PARAMETER list only when
 # every element is a bare identifier, which needs the arena tag directly.
-use compiler.core.ast_expr.{EXPR_IDENT}
+use compiler.core.ast_expr.{EXPR_IDENT, EXPR_ASSIGN, EXPR_COMPOUND_ASSIGN}
 use compiler.core.ast.{expr_binary}
 use compiler.core.ast.{expr_suffixed_int,expr_suffixed_float, expr_suffixed_bool, expr_suffixed_string}
 use compiler.common.suffix_registry.{SuffixRegistry, CheckedSuffixLookupResult, validate_checked_text_literal}
@@ -76,7 +77,7 @@ use compiler.core.parser.{parser_parse_type}
 # Forward declarations for mutual recursion
 use compiler.frontend.core.parser_stmts.{parse_block, parse_statement, parse_if_expr, parse_unsafe_block_expr_if_present}
 use compiler.frontend.core.parser_stmts.{parse_match_stmt_tail, parse_match_expr_tail, g33_kw_ident_follow}
-use compiler.frontend.core.parser_expr.{parse_expr, parse_not, parse_unary, parser_in_pattern_context}
+use compiler.frontend.core.parser_expr.{parse_expr, parse_not, parse_unary, parser_in_pattern_context, parser_paren_expr_mark, brace_struct_suppress_set}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 
 fn parser_primary_trace_enabled() -> bool:
@@ -84,6 +85,47 @@ fn parser_primary_trace_enabled() -> bool:
 
 fn parser_primary_trace_line_enabled() -> bool:
     parser_primary_trace_enabled() and par_line_get() >= 60
+
+fn parse_comp_iter_single_name_v1() -> text:
+    if par_kind_get() == TOK_IDENT or par_kind_get() == TOK_UNDERSCORE:
+        val name = par_text_get()
+        parser_advance()
+        return name
+    val fallback = par_text_get()
+    parser_expect(TOK_IDENT)
+    fallback
+
+fn parse_comp_iter_tuple_parts_v1() -> text:
+    parser_advance()
+    var parts: [text] = []
+    while par_kind_get() != TOK_RPAREN and par_kind_get() != TOK_EOF:
+        if par_kind_get() == TOK_LPAREN:
+            parts.push(parse_comp_iter_tuple_parts_v1())
+        else:
+            parts.push(parse_comp_iter_single_name_v1())
+        if par_kind_get() == TOK_COMMA:
+            parser_advance()
+            if par_kind_get() == TOK_RPAREN:
+                break
+        else:
+            break
+    parser_expect(TOK_RPAREN)
+    "(" + parts.join(",") + ")"
+
+fn parse_comp_iter_var_v1() -> text:
+    if par_kind_get() == TOK_LPAREN:
+        return parse_comp_iter_tuple_parts_v1()
+    val first = parse_comp_iter_single_name_v1()
+    if par_kind_get() == TOK_COMMA:
+        var parts: [text] = [first]
+        while par_kind_get() == TOK_COMMA:
+            parser_advance()
+            if par_kind_get() == TOK_LPAREN:
+                parts.push(parse_comp_iter_tuple_parts_v1())
+            else:
+                parts.push(parse_comp_iter_single_name_v1())
+        return "(" + parts.join(",") + ")"
+    first
 
 # `_path` is a construction suffix, not an interpolation operator.  Keep the
 # accepted grammar aligned with the Rust bootstrap lexer: escaped/empty braces
@@ -185,6 +227,25 @@ fn parser_path_literal_has_interpolation(value: text) -> bool:
 # see parser_stmts.spl parse_statement's TOK_KW_FN case).
 use compiler.frontend.core.representation_declarations_v1.{representation_declaration_begin_v1, representation_declaration_header_v1, representation_declaration_end_v1}
 
+val LAMBDA_BLOCK_REMEDY = "put it on its own indented line below the lambda's ':'"
+val LAMBDA_FORM_REMEDY = "this lambda form has no block body, use fn(...): with the assignment on its own indented line below"
+
+# The body of a lambda written on one line. parse_expr accepts an assignment,
+# which nothing after the parser can lower inside a lambda.
+# `remedy` differs per form: only `\x:` and `fn(x):` can take an indented body.
+fn _parse_lambda_expr_body(remedy: text) -> i64:
+    val (start_nums, start_text) = parser_tok_save()
+    val body = parse_expr()
+    if body >= 0 and body < expr_owner_len():
+        val tag = expr_owner_tag(body)
+        if tag == EXPR_ASSIGN or tag == EXPR_COMPOUND_ASSIGN:
+            # Report at the assignment, not at the token after it.
+            val (end_nums, end_text) = parser_tok_save()
+            parser_tok_restore(start_nums, start_text)
+            parser_error("an assignment is not an expression; " + remedy)
+            parser_tok_restore(end_nums, end_text)
+    body
+
 pub fn parse_fn_lambda_after_kw_typed() -> (i64, i64):
     val representation_owner = representation_declaration_begin_v1("nested_callable")
     parser_lexical_scope_enter()
@@ -266,14 +327,12 @@ pub fn parse_fn_lambda_after_kw_typed() -> (i64, i64):
         fn_lam_stmts.push(expr_block(fn_blk, -1, 0))
         lex_disable_forced_indentation()
     else:
-        val fn_body_e = parse_expr()
+        val fn_body_e = _parse_lambda_expr_body(LAMBDA_BLOCK_REMEDY)
         fn_lam_stmts.push(fn_body_e)
         lex_disable_forced_indentation()
     parser_lexical_scope_leave()
     representation_declaration_end_v1(representation_owner, -1, "")
     val lam_eid = expr_lambda(fn_param_names, fn_lam_stmts, 0)
-    if fn_has_param_types:
-        expr_set_call_type_args(lam_eid, fn_param_types)
     var fn_type_tag = 0
     if fn_ret_type > 0:
         var all_params_typed = true
@@ -282,6 +341,16 @@ pub fn parse_fn_lambda_after_kw_typed() -> (i64, i64):
                 all_params_typed = false
         if all_params_typed:
             fn_type_tag = parser_function_type_tag(fn_param_types, fn_ret_type)
+    if fn_has_param_types or fn_ret_type > 0:
+        # Preserve an explicit `-> ReturnType` right after the parameter types
+        # so expression-position `fn(...) -> R:` lambdas keep their return slot
+        # through the flat AST bridge (float_array_int_literal_in_lambda_with_own_return_type_2026-12-24).
+        var lam_type_slots: [i64] = []
+        for pt in fn_param_types:
+            lam_type_slots.push(pt)
+        if fn_ret_type > 0:
+            lam_type_slots.push(fn_ret_type)
+        expr_set_call_type_args(lam_eid, lam_type_slots)
     (lam_eid, fn_type_tag)
 
 fn parse_fn_lambda_after_kw() -> i64:
@@ -855,6 +924,35 @@ pub fn parse_primary_expr() -> i64:
         parser_advance()
         return expr_atom(atom_name, 0)
 
+    # Symbol literal: `:name` (e.g. `:ok`, `:not_found`) in primary expression
+    # position. Requires immediate adjacency (same line, no whitespace after `:`)
+    # so type annotations, slice colons, dict colons, and block colons stay with
+    # their enclosing constructs.
+    if par_kind_get() == TOK_COLON:
+        val sym_colon_start = lex_token_start_get()
+        val sym_colon_end = lex_token_end_get()
+        val sym_colon_line = par_line_get()
+        val sym_colon_col = par_col_get()
+        val sym_snap = lex_snapshot_save()
+        val (sym_tok_nums, sym_tok_text) = parser_tok_save()
+        parser_advance()
+        val sym_next_kind = par_kind_get()
+        val sym_next_text = par_text_get()
+        val sym_adjacent = par_line_get() == sym_colon_line and lex_token_start_get() == sym_colon_end
+        var sym_name = ""
+        if sym_adjacent:
+            if sym_next_kind == TOK_IDENT or sym_next_kind == TOK_BOOL_LIT or sym_next_kind == TOK_UNDERSCORE:
+                sym_name = sym_next_text
+            else:
+                sym_name = declaration_identifier_text(sym_next_kind, sym_next_text)
+        if sym_name != "":
+            val sym_end = lex_token_end_get()
+            lex_snapshot_commit(sym_snap)
+            parser_advance()
+            return expr_atom(sym_name, flat_span_new(sym_colon_start, sym_end, sym_colon_line, sym_colon_col))
+        lex_snapshot_rollback(sym_snap)
+        parser_tok_restore(sym_tok_nums, sym_tok_text)
+
     if par_kind_get() == 140:
         parser_advance()
         if par_kind_get() == 141:
@@ -869,10 +967,11 @@ pub fn parse_primary_expr() -> i64:
                 parser_advance()
                 parser_lexical_scope_enter()
                 var zero_body: [i64] = []
-                zero_body.push(parse_expr())
+                zero_body.push(_parse_lambda_expr_body(LAMBDA_FORM_REMEDY))
                 parser_lexical_scope_leave()
                 return expr_lambda([], zero_body, 0)
             return expr_unit(0)
+        val paren_bs_prev = brace_struct_suppress_set(false)
         val inner = parse_expr()
         # G29: tuple literal — (e1, e2, ...)
         if par_kind_get() == 160:
@@ -884,6 +983,7 @@ pub fn parse_primary_expr() -> i64:
                     break
                 tup_elems.push(parse_expr())
             parser_expect(141)
+            brace_struct_suppress_set(paren_bs_prev)
             # D1: multi-parameter arrow lambda — `(x, y) => expr`. Same
             # production as the zero-parameter form above, only with a
             # non-empty parameter list. The parenthesised element list has
@@ -901,13 +1001,14 @@ pub fn parse_primary_expr() -> i64:
                     for parameter in tup_elems:
                         parser_lexical_bind_value(expr_get_str(parameter))
                     var multi_body: [i64] = []
-                    multi_body.push(parse_expr())
+                    multi_body.push(_parse_lambda_expr_body(LAMBDA_FORM_REMEDY))
                     parser_lexical_scope_leave()
                     return expr_lambda(tup_elems, multi_body, 0)
             return expr_tuple(tup_elems, 0)
         val rparen_line = par_line_get()
         val rparen_col = par_col_get()
         parser_expect(141)
+        brace_struct_suppress_set(paren_bs_prev)
         # `(expr)_sfx`: unit suffix glued to a group (seed parity,
         # collections.rs apply_paren_unit_suffix) -> `expr * 1_sfx`.
         # Bug: paren_expr_unit_suffix_parsed_as_call_2026-11-16.
@@ -929,9 +1030,10 @@ pub fn parse_primary_expr() -> i64:
                 parser_lexical_scope_enter()
                 parser_lexical_bind_value(expr_get_str(inner))
                 var one_body: [i64] = []
-                one_body.push(parse_expr())
+                one_body.push(_parse_lambda_expr_body(LAMBDA_FORM_REMEDY))
                 parser_lexical_scope_leave()
                 return expr_lambda(one_params, one_body, 0)
+        parser_paren_expr_mark(inner)
         return inner
 
     if par_kind_get() == 144:
@@ -941,15 +1043,12 @@ pub fn parse_primary_expr() -> i64:
         if par_kind_get() == 145:
             parser_advance()
             return expr_array_lit([], 0)
+        val arr_bs_prev = brace_struct_suppress_set(false)
         # For-first comprehension: [for x in items if cond: expr]
         if par_kind_get() == 45:
             parser_advance()
-            # `_` is a valid discard iteration variable: [0 for _ in 0..n]
-            val comp_iter_var = par_text_get()
-            if par_kind_get() == TOK_IDENT or par_kind_get() == TOK_UNDERSCORE:
-                parser_advance()
-            else:
-                parser_expect(TOK_IDENT)
+            # `_` and tuple patterns `(a, b)` are valid iteration binders
+            val comp_iter_var = parse_comp_iter_var_v1()
             parser_expect(50)
             val comp_iterable = parse_expr()
             var comp_cond = -1
@@ -959,6 +1058,7 @@ pub fn parse_primary_expr() -> i64:
             parser_expect(161)
             val comp_body = parse_expr()
             parser_expect(145)
+            brace_struct_suppress_set(arr_bs_prev)
             return expr_list_comp(comp_iter_var, comp_iterable, comp_body, comp_cond, 0)
         # Parse first element
         val first_elem = parse_expr()
@@ -967,16 +1067,13 @@ pub fn parse_primary_expr() -> i64:
             parser_advance()
             val repeat_count = parse_expr()
             parser_expect(145)
+            brace_struct_suppress_set(arr_bs_prev)
             return expr_array_repeat(first_elem, repeat_count, 0)
         # For-last comprehension: [expr for x in items if cond]
         if par_kind_get() == 45:
             parser_advance()
-            # `_` is a valid discard iteration variable: [0 for _ in 0..n]
-            val comp_iter_var = par_text_get()
-            if par_kind_get() == TOK_IDENT or par_kind_get() == TOK_UNDERSCORE:
-                parser_advance()
-            else:
-                parser_expect(TOK_IDENT)
+            # `_` and tuple patterns `(a, b)` are valid iteration binders
+            val comp_iter_var = parse_comp_iter_var_v1()
             parser_expect(50)
             val comp_iterable = parse_expr()
             var comp_cond = -1
@@ -984,6 +1081,7 @@ pub fn parse_primary_expr() -> i64:
                 parser_advance()
                 comp_cond = parse_expr()
             parser_expect(145)
+            brace_struct_suppress_set(arr_bs_prev)
             return expr_list_comp(comp_iter_var, comp_iterable, first_elem, comp_cond, 0)
         # Regular array literal: [first, second, ...]
         #
@@ -1009,6 +1107,7 @@ pub fn parse_primary_expr() -> i64:
                 break
             elements.push(parse_expr())
         parser_expect(145)
+        brace_struct_suppress_set(arr_bs_prev)
         return expr_array_lit(elements, 0)
 
     if par_kind_get() == 49:
@@ -1133,7 +1232,7 @@ pub fn parse_primary_expr() -> i64:
         parser_expect(121)
         parser_lexical_scope_enter()
         var pipe_stmts: [i64] = []
-        pipe_stmts.push(parse_expr())
+        pipe_stmts.push(_parse_lambda_expr_body(LAMBDA_FORM_REMEDY))
         parser_lexical_scope_leave()
         return expr_lambda(pipe_params, pipe_stmts, 0)
 
@@ -1235,7 +1334,7 @@ pub fn parse_primary_expr() -> i64:
             lex_disable_forced_indentation()
         else:
             # Expression body (single expression becomes sole body expr)
-            val body_e = parse_expr()
+            val body_e = _parse_lambda_expr_body(LAMBDA_BLOCK_REMEDY)
             lam_stmts.push(body_e)
             lex_disable_forced_indentation()
         parser_lexical_scope_leave()
@@ -1277,15 +1376,12 @@ pub fn parse_primary_expr() -> i64:
             parser_advance()
             return expr_dict_lit(key_exprs, value_exprs, 0)
 
+        val dict_bs_prev = brace_struct_suppress_set(false)
         # Dict comprehension for-first: {for x in items if cond: (key, val)}
         if par_kind_get() == 45:
             parser_advance()
-            # `_` is a valid discard iteration variable
-            val dc_iter_var = par_text_get()
-            if par_kind_get() == TOK_IDENT or par_kind_get() == TOK_UNDERSCORE:
-                parser_advance()
-            else:
-                parser_expect(TOK_IDENT)
+            # `_` and tuple patterns `(a, b)` are valid iteration binders
+            val dc_iter_var = parse_comp_iter_var_v1()
             parser_expect(50)
             val dc_iterable = parse_expr()
             var dc_cond = -1
@@ -1300,6 +1396,7 @@ pub fn parse_primary_expr() -> i64:
             val dc_val = parse_expr()
             parser_expect(141)
             parser_expect(143)
+            brace_struct_suppress_set(dict_bs_prev)
             return expr_dict_comp(dc_iter_var, dc_iterable, dc_key, dc_val, dc_cond, 0)
 
         # Parse first key
@@ -1310,12 +1407,8 @@ pub fn parse_primary_expr() -> i64:
         # Dict comprehension for-last: {k: v for x in items if cond}
         if par_kind_get() == 45:
             parser_advance()
-            # `_` is a valid discard iteration variable
-            val dc_iter_var = par_text_get()
-            if par_kind_get() == TOK_IDENT or par_kind_get() == TOK_UNDERSCORE:
-                parser_advance()
-            else:
-                parser_expect(TOK_IDENT)
+            # `_` and tuple patterns `(a, b)` are valid iteration binders
+            val dc_iter_var = parse_comp_iter_var_v1()
             parser_expect(50)
             val dc_iterable = parse_expr()
             var dc_cond = -1
@@ -1323,6 +1416,7 @@ pub fn parse_primary_expr() -> i64:
                 parser_advance()
                 dc_cond = parse_expr()
             parser_expect(143)
+            brace_struct_suppress_set(dict_bs_prev)
             return expr_dict_comp(dc_iter_var, dc_iterable, key, value, dc_cond, 0)
 
         # Regular dict literal continues
@@ -1362,6 +1456,7 @@ pub fn parse_primary_expr() -> i64:
             val next_value = parse_expr()
             value_exprs.push(next_value)
 
+        brace_struct_suppress_set(dict_bs_prev)
         return expr_dict_lit(key_exprs, value_exprs, 0)
 
     # Lambda: \x: expr or \x, y: expr

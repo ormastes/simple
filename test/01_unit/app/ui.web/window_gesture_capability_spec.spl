@@ -1,0 +1,112 @@
+# Regression spec for ui_web_protocol_version_unchanged_for_window_gesture_2026-12-23:
+# Server advertises "window_gesture" in its hello -> capabilities reply, and
+# wm.js detects an older server that omits it instead of silently sending
+# unanswered window_gesture frames.
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+fn extract_js_case_block(src: text, marker: text, end_marker: text) -> text:
+    val start = src.index_of(marker) ?? -1
+    if start < 0: return ""
+    val rest = src.substring(start)
+    val end = rest.index_of(end_marker) ?? -1
+    if end < 0: return ""
+    rest.substring(0, end + end_marker.len())
+
+describe "ui.web window_gesture capability negotiation":
+    it "server advertises window_gesture in hello capabilities reply":
+        val routes = file_read("src/app/ui.web/ui_routes.spl")
+        expect(routes).to_contain("val caps_payload = \"{\\\"granted\\\": [\\\"window_gesture\\\"]}\"")
+        expect(routes).to_contain("make_wire_frame(\"capabilities\"")
+
+    it "keeps PROTOCOL_VERSION at 1 in wm.js and ui_session.spl":
+        val wm = file_read("src/app/ui.web/wm.js")
+        val session = file_read("src/app/ui.web/ui_session.spl")
+        expect(wm).to_contain("const PROTOCOL_VERSION = 1;")
+        expect(session).to_contain("pub val UI_WS_PROTOCOL_VERSION: i32 = 1")
+
+    it "wm.js checks granted capabilities and suppresses window_gesture on older servers":
+        val (check_out, check_err, check_code) = process_run("node", ["--check", "src/app/ui.web/wm.js"])
+        expect(check_code).to_equal(0)
+
+        val wm = file_read("src/app/ui.web/wm.js")
+        val cap_block = extract_js_case_block(wm, "case 'capabilities': {", "break;\n      }")
+        expect(cap_block).to_contain("this.windowGestureSupported")
+        val send_block = extract_js_case_block(wm, "_sendWindowGesture(kind, e, extra = {}) {", "\n  }")
+        expect(send_block).to_contain("this.windowGestureSupported === false")
+
+        val driver = r"""const fs = require('fs'), vm = require('vm');
+const errors = [], huds = [];
+const ctx = { console: { error: (m) => errors.push(m) }, window: { innerWidth: 800, innerHeight: 600 }, document: {}, setTimeout() {}, clearTimeout() {} };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('src/app/ui.web/wm.js', 'utf8') + ';this.WM = SimpleWindowManager;', ctx);
+function make() {
+  const w = Object.create(ctx.WM.prototype);
+  const desktop = { dataset: {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }), querySelectorAll: () => [], querySelector: () => null };
+  return Object.assign(w, { sent: [], sessionId: 's', transport: 'ws', _hostAnswers: true, _pendingResume: null, _gesture: null, _gestureSeq: 0, windowGestureSupported: null, _windowGestureWarned: false, desktop,
+    _send(f) { this.sent.push(f); }, _startAckTimer() {}, _hideResizeHud() {}, _setDragFeedback() {}, _markSnapLayoutFeedback() {},
+    _showSystemHud(...a) { huds.push(a[1]); }, _createGhost: () => ({ dataset: {}, classList: { add() {} }, remove() {} }) });
+}
+const h = make();
+const caps = (granted) => h._dispatch({ t: 'capabilities', payload: { granted } });
+h._sendWindowGesture('drag_begin', { clientX: 10, clientY: 20, buttons: 1 });
+const beforeCap = h.sent.length;
+caps([]);
+const supAfterEmpty = h.windowGestureSupported;
+const sentBeforeDrop = h.sent.length;
+h._sendWindowGesture('drag_begin', { clientX: 10, clientY: 20, buttons: 1 });
+h._sendWindowGesture('pointer_move', { clientX: 15, clientY: 25, buttons: 1 });
+const droppedCount = h.sent.length - sentBeforeDrop;
+const errCountAfterDrop = errors.length;
+caps(['window_gesture']);
+const supAfterGrant = h.windowGestureSupported;
+const sentBeforeAllow = h.sent.length;
+h._sendWindowGesture('drag_begin', { clientX: 10, clientY: 20, buttons: 1 });
+const allowedCount = h.sent.length - sentBeforeAllow;
+console.log(JSON.stringify({ beforeCap, supAfterEmpty, droppedCount, errCountAfterDrop, supAfterGrant, allowedCount }));"""
+        val (out, err, code) = process_run("node", ["-e", driver])
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal(r"""{"beforeCap":1,"supAfterEmpty":false,"droppedCount":0,"errCountAfterDrop":2,"supAfterGrant":true,"allowedCount":1}""")
+
+    it "holds no gesture and says so once per action when the server lacks the capability":
+        val driver = r"""const fs = require('fs'), vm = require('vm');
+const errors = [], huds = [];
+const ctx = { console: { error: (m) => errors.push(m) }, window: { innerWidth: 800, innerHeight: 600 }, document: {}, setTimeout() {}, clearTimeout() {} };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('src/app/ui.web/wm.js', 'utf8') + ';this.WM = SimpleWindowManager;', ctx);
+function make() {
+  const w = Object.create(ctx.WM.prototype);
+  const desktop = { dataset: {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }), querySelectorAll: () => [], querySelector: () => null };
+  return Object.assign(w, { sent: [], sessionId: 's', transport: 'ws', _hostAnswers: true, _pendingResume: null, _gesture: null, _gestureSeq: 0, windowGestureSupported: null, _windowGestureWarned: false, desktop,
+    _send(f) { this.sent.push(f); }, _startAckTimer() {}, _hideResizeHud() {}, _setDragFeedback() {}, _markSnapLayoutFeedback() {},
+    _showSystemHud(...a) { huds.push(a[1]); }, _createGhost: () => ({ dataset: {}, classList: { add() {} }, remove() {} }) });
+}
+const h = make();
+const caps = (granted) => h._dispatch({ t: 'capabilities', payload: { granted } });
+const ev = (x, buttons) => ({ clientX: x, clientY: 5, buttons, preventDefault() {}, target: { closest: () => null } });
+const win = { dataset: { surfaceId: 'win1' }, offsetLeft: 1, offsetTop: 2, offsetWidth: 300, offsetHeight: 200 };
+const kinds = () => h.sent.splice(0).filter((f) => f.t === 'window_gesture').map((f) => f.payload.kind).join();
+const said = () => huds.splice(0).join();
+const out = {};
+caps([]); h.sent.length = 0;
+h._onTitlebarMousedown(ev(0, 1), win); h._onMousemove(ev(1, 1)); h._onMousemove(ev(2, 1)); h._onMouseup(ev(3, 0));
+out.drag = [kinds(), said(), h._gesture === null];
+h._onResizeMousedown(ev(0, 1), win, 'e'); h._onMousemove(ev(1, 1)); h._onMouseup(ev(2, 0));
+out.resize = [kinds(), said(), win.dataset.resizeActive === 'true'];
+for (const zone of ['left', 'right', 'full']) h._sendWindowGesture('snap_preview', null, { zone });
+h._applySnapLayoutChoice('win1', 'left');
+out.snap = [kinds(), said()];
+caps(['window_gesture']); h.sent.length = 0;
+h._onTitlebarMousedown(ev(0, 1), win); h._onMousemove(ev(1, 1)); h._onMousemove(ev(2, 1));
+const held = h._gesture.moveInFlight && !!h._gesture.nextMove;
+caps([]);
+h._onMousemove(ev(3, 1)); h._onMouseup(ev(4, 0));
+out.reconnected = [held, kinds(), h._gesture === null];
+caps(['window_gesture']); h.sent.length = 0; said();
+h._onTitlebarMousedown(ev(0, 1), win); h._onMousemove(ev(1, 1)); h._onMouseup(ev(2, 0));
+out.granted = [kinds(), said()];
+console.log(JSON.stringify(out));"""
+        val (out, _err, code) = process_run("node", ["-e", driver])
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal(r"""{"drag":["","not supported by this host",true],"resize":["","not supported by this host",false],"snap":["","not supported by this host"],"reconnected":[true,"drag_begin,pointer_move",true],"granted":["drag_begin,pointer_move,pointer_up",""]}""")

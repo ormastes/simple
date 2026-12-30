@@ -23,7 +23,7 @@ function gitCommand(args, cwd, input) {
     return result.stdout.trimEnd();
 }
 
-function fixture(t) {
+function fixture(t, { queue = false, changedNamespace = false } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'release-source-fixture-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const origin = path.join(root, 'official');
@@ -32,8 +32,29 @@ function fixture(t) {
     gitCommand(['config', 'user.name', 'Source fixture'], origin);
     gitCommand(['config', 'user.email', 'source@example.invalid'], origin);
     const blob = gitCommand(['hash-object', '-w', '--stdin'], origin, 'candidate data\n');
-    const tree = gitCommand(['mktree'], origin, `100644 blob ${blob}\tfixture.md\n`);
-    const base = gitCommand(['commit-tree', tree, '-m', 'release base'], origin);
+    const entries = [['100644 blob', blob, 'fixture.md']];
+    const makeTree = rows => gitCommand(['mktree'], origin,
+        rows.map(([kind, oid, name]) => kind + ' ' + oid + '\t' + name + '\n').join(''));
+    const blobOf = data => gitCommand(['hash-object', '-w', '--stdin'], origin, data);
+    const queueTree = change => {
+        const registry = blobOf([
+            'schema: "simple.trace-namespaces/v1"',
+            'namespaces |namespace_id, feature_key, owner, declaration_path, prefix_code, delegated_roots|',
+            '    queue_ctrl, queue_ctrl_pilot, queue-ctrl-team, doc/08_tracking/trace/features/queue_ctrl_pilot.sdn, QUEUE, '
+                + (change ? 'src/app/' : 'src/app/queue_ctrl_pilot/') + '\n',
+        ].join('\n'));
+        const declaration = blobOf('design_path: "doc/05_design/queue progress.md"\n');
+        const featureTree = makeTree([['100644 blob', declaration, 'queue_ctrl_pilot.sdn']]);
+        const traceTree = makeTree([['040000 tree', featureTree, 'features']]);
+        const trackingTree = makeTree([['040000 tree', traceTree, 'trace']]);
+        const docTree = makeTree([['040000 tree', trackingTree, '08_tracking']]);
+        const policyTree = makeTree([['100644 blob', registry, 'namespaces.sdn']]);
+        const configTree = makeTree([['040000 tree', policyTree, 'traceability']]);
+        return makeTree([...entries, ['040000 tree', docTree, 'doc'], ['040000 tree', configTree, 'config']]);
+    };
+    const baseTree = queue ? queueTree(false) : makeTree(entries);
+    const tree = changedNamespace ? queueTree(true) : baseTree;
+    const base = gitCommand(['commit-tree', baseTree, '-m', 'release base'], origin);
     const head = gitCommand(['commit-tree', tree, '-p', base, '-m', 'PR head'], origin);
     const candidate = gitCommand(['commit-tree', tree, '-p', base, '-p', head, '-m', 'merge ref'], origin);
     gitCommand(['update-ref', `refs/pull/${pr}/merge`, candidate], origin);
@@ -92,6 +113,46 @@ test('collects the exact official ref into a standalone bounded data pack', (t) 
     assert.equal(gitCommand(['cat-file', 'blob', f.blob], imported), 'candidate data');
     assert.equal(gitCommand(['rev-list', '--count', 'HEAD'], imported), '3');
     assert.equal(gitCommand(['remote'], imported), '');
+});
+
+test('observes registered queue paths from stock source data and refuses changed authority', t => {
+    let shell;
+    try {
+        shell = resolveExecutable('sh');
+    } catch (error) {
+        if (process.platform !== 'win32') throw error;
+        t.skip('requires a POSIX shell on PATH');
+        return;
+    }
+    const helper = path.join(__dirname, '..', 'observe-release-pr-queue-paths.shs').split(path.sep).join('/');
+    for (const changedNamespace of [false, true]) {
+        const f = fixture(t, { queue: true, changedNamespace });
+        collect(f.options, f);
+        const ready = path.join(f.options.output, 'ready');
+        const sourceReceipt = sha256File(path.join(ready, 'source.sdn'));
+        const data = spawnSync(shell, [helper, ready.split(path.sep).join('/'), f.root.split(path.sep).join('/')],
+            { encoding: 'utf8' });
+        assert.ifError(data.error);
+        if (changedNamespace) {
+            assert.equal(data.status, 2, data.stderr);
+            assert.equal(data.stdout, '');
+            assert.match(data.stderr, /candidate namespace registry differs from BASE/);
+        } else {
+            assert.equal(data.status, 0, data.stderr);
+            const lines = data.stdout.trimEnd().split(/\r?\n/);
+            assert.deepEqual(lines.filter(line => line.startsWith('commit: ')), [
+                'commit: "' + f.base + '"', 'commit: "' + f.candidate + '"',
+            ]);
+            assert.deepEqual(lines.filter(line => line.startsWith('    ')), [
+                '    1, 15, 31, "doc/05_design/queue progress.md"',
+                '    1, 15, 31, "doc/05_design/queue progress.md"',
+            ]);
+            assert.equal(lines.filter(line => line === 'scope: "selected-feature-declaration"').length, 2);
+        }
+        assert.deepEqual(fs.readdirSync(ready).sort(), ['snapshot.sdn', 'source.pack', 'source.sdn']);
+        assert.equal(sha256File(path.join(ready, 'source.sdn')), sourceReceipt);
+        assert.deepEqual(fs.readdirSync(f.root).sort(), ['official', 'output']);
+    }
 });
 
 test('refuses when the official ref changed before fetch', (t) => {
@@ -166,7 +227,8 @@ test('head-pinned collection waits for a new official merge after the release ba
         }
         const value = f.api(endpoint);
         if (isPull(endpoint)) {
-            if (++pulls <= 2) return { ...value, mergeable: null };
+            if (++pulls === 1) return value;
+            if (pulls === 2) return { ...value, mergeable: null };
             return { ...value, base: { ...value.base, sha: base }, merge_commit_sha: candidate };
         }
         if (endpoint.includes('/branches/')) return { ...value, commit: { sha: base } };
@@ -183,12 +245,17 @@ test('head-pinned collection waits for a new official merge after the release ba
         ['snapshot.sdn', 'source.pack', 'source.sdn']);
 });
 
-test('only literal pending mergeability gets bounded retries on the same pinned PR', async (t) => {
+test('only pending mergeability or a stale published base gets bounded retries on the same pinned PR', async (t) => {
     const f = fixture(t);
     const cases = [
         [() => ({ mergeable: null }), [1000, 2000, 4000, 8000], /still pending/],
         [() => ({ mergeable: false }), [], /expected a mergeable pull request/],
         [() => ({ mergeable: undefined }), [], /expected a mergeable pull request/],
+        [value => ({ base: { ...value.base, sha: 'a'.repeat(40) } }), [1000, 2000, 4000, 8000], /base is still stale/],
+        [value => ({ base: { ...value.base, sha: 'malformed' } }), [], /invalid pull request base/],
+        [value => ({ mergeable: null, base: { ...value.base, sha: 'malformed' } }), [], /invalid pull request base/],
+        [(value, n) => ({ base: { ...value.base, sha: 'a'.repeat(40) }, id: value.id + (n > 1 ? 1 : 0) }),
+            [1000], /identity changed/],
         [(value) => ({ mergeable: null, head: { ...value.head, sha: f.base } }), [], /identity changed/],
         [(value, n) => ({ mergeable: null, id: value.id + (n > 1 ? 1 : 0) }), [1000], /identity changed/],
         [(value, n) => n === 1 ? { mergeable: null }
@@ -203,7 +270,9 @@ test('only literal pending mergeability gets bounded retries on the same pinned 
             if (!isPull(endpoint)) return value;
             return { ...value, ...mutation(value, ++pulls) };
         };
-        await assert.rejects(collectSelectedSource(headPinned(f), { api, wait: async ms => waits.push(ms) }), diagnostic);
+        await assert.rejects(collectSelectedSource(headPinned(f), {
+            api, wait: async ms => waits.push(ms), runGit: () => assert.fail('an unselected candidate must not reach Git'),
+        }), diagnostic);
         assert.deepEqual(waits, expectedWaits);
         assert.equal(pulls, expectedWaits.length + 1);
         assert.ok(!fs.existsSync(f.options.output));
@@ -257,6 +326,41 @@ test('once pinned, a new base during packaging is refused without reselection', 
     assert.ok(!fs.existsSync(f.options.output));
 });
 
+test('an exact pull request refusal before fetching or publishing never retries or publishes', async (t) => {
+    const f = fixture(t);
+    const refusals = [
+        [{ state: 'closed', mergeable: null }, 'expected an open pull request'],
+        [{ mergeable: null }, 'mergeability is pending'],
+        [{ mergeable: false }, 'pull request is unmergeable'],
+        [{ mergeable: undefined }, 'invalid GitHub pull request mergeability value'],
+    ];
+    for (const [patch, diagnostic] of refusals) {
+        for (const final of [false, true]) {
+            let pulls = 0;
+            let fetches = 0;
+            let packed = false;
+            const api = endpoint => {
+                const value = f.api(endpoint);
+                if (!isPull(endpoint) || ++pulls === 1) return value;
+                return (final ? packed : true) ? { ...value, ...patch } : value;
+            };
+            const runGit = (exe, argv, config) => {
+                if (argv.includes('fetch')) fetches++;
+                const output = f.runGit(exe, argv, config);
+                if (argv.includes('pack-objects')) packed = true;
+                return output;
+            };
+            const wait = async () => assert.fail('a selected candidate must never wait or reselect');
+            const stage = final ? 'before publishing source' : 'before fetching source';
+            await assert.rejects(collectSelectedSource(headPinned(f), { api, runGit, wait }),
+                new RegExp(`${stage}: .*${diagnostic}`));
+            assert.equal(fetches, Number(final));
+            assert.equal(pulls, final ? 4 : 2);
+            assert.ok(!fs.existsSync(f.options.output));
+        }
+    }
+});
+
 test('old exact-SHA route never waits, and the CLI requires exactly one selector', async (t) => {
     const f = fixture(t);
     const wait = async () => assert.fail('exact SHA mode must never wait or reselect');
@@ -264,7 +368,12 @@ test('old exact-SHA route never waits, and the CLI requires exactly one selector
         const value = f.api(endpoint);
         return isPull(endpoint) ? { ...value, mergeable: null } : value;
     };
-    await assert.rejects(collectSelectedSource(f.options, { api, wait }), /expected an open, mergeable pull request/);
+    await assert.rejects(collectSelectedSource(f.options, { api, wait }), /before fetching source: .*mergeability is pending/);
+    const stale = endpoint => {
+        const value = f.api(endpoint);
+        return isPull(endpoint) ? { ...value, base: { ...value.base, sha: 'a'.repeat(40) } } : value;
+    };
+    await assert.rejects(collectSelectedSource(f.options, { api: stale, wait }), /pull request base is stale/);
     await assert.rejects(collectSelectedSource({ ...f.options, candidateSha: 'a'.repeat(40) }, { api: f.api, wait }),
         /does not match the exact requested candidate/);
     const producer = path.join(__dirname, '../pack-release-pr-source.cjs');

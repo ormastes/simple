@@ -1,0 +1,84 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: array and text `.ptr()` / `.data_ptr()` never divide the address by 8
+
+Complements `test/03_system/compiler/data_pointer_address_spec.spl` for
+`seed_array_ptr_cast_gives_an_eighth_2026-12-24`. Exercises typed arrays
+(`[u8]`, `[u32]`, `[i64]`, `[f64]`) and `text` across JIT and Cranelift
+native-build, verifying `.ptr()` and `.data_ptr()` match the runtime pointer
+(never `address / 8`) across direct casts, function return values, struct
+fields, and `rt_memcpy` round-trips.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{dir_create_all, file_write, process_run, remove_file_if_exists}
+use app.io.sysinfo_ops.{getpid}
+
+val PROBE_SRC = r"""
+extern fn rt_array_data_ptr(a: [u8]) -> i64
+extern fn rt_string_data(s: text) -> i64
+extern fn rt_memcpy(to: i64, from: i64, count: i64) -> i64
+
+struct BufWrap:
+    data: [u8]
+
+fn ret_ptr(xs: [u8]) -> u64:
+    xs.ptr() as u64
+
+fn ret_data_ptr(xs: [u8]) -> i64:
+    xs.data_ptr()
+
+fn check_addr(label: text, got: i64, want: i64) -> text:
+    if got == want and got != 0:
+        label + "=ok"
+    elif got == want / 8:
+        label + "=eighth"
+    else:
+        label + "=bad"
+
+fn main():
+    val b: [u8] = [10u8, 20u8, 30u8, 40u8]
+    val want_b = rt_array_data_ptr(b)
+    val w = BufWrap(data: b)
+    val s = "seed-ptr-check"
+    val want_s = rt_string_data(s)
+    print(check_addr("ret_u64", ret_ptr(b) as i64, want_b))
+    print(check_addr("ret_data", ret_data_ptr(b), want_b))
+    print(check_addr("struct_field", (w.data.ptr() as u64) as i64, want_b))
+    print(check_addr("data_ptr_u64", (b.data_ptr() as u64) as i64, want_b))
+    print(check_addr("text_i64", s.ptr() as i64, want_s))
+    print(check_addr("text_u64", (s.ptr() as u64) as i64, want_s))
+    val dst: [u8] = [0u8, 0u8, 0u8, 0u8]
+    rt_memcpy(dst.data_ptr(), b.ptr(), 4)
+    print("copy=" + dst[0].to_text() + "," + dst[1].to_text() + "," + dst[2].to_text() + "," + dst[3].to_text())
+"""
+
+val EXPECTED = "ret_u64=ok\nret_data=ok\nstruct_field=ok\ndata_ptr_u64=ok\ntext_i64=ok\ntext_u64=ok\ncopy=10,20,30,40"
+
+describe "array and text pointer casts stay exact across JIT and native-build":
+    it "preserves exact addresses in JIT mode":
+        val dir = "build/tmp/seed_array_ptr_prev_" + getpid().to_text()
+        expect(dir_create_all(dir)).to_equal(true)
+        val src = dir + "/probe.spl"
+        expect(file_write(src, PROBE_SRC)).to_equal(true)
+        val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE=jit", simple_binary(), "run", src])
+        expect(code).to_equal(0)
+        expect(out.replace("\r\n", "\n").trim()).to_equal(EXPECTED)
+
+    it "preserves exact addresses in a Cranelift native-build binary":
+        val dir = "build/tmp/seed_array_ptr_prev_nat_" + getpid().to_text()
+        expect(dir_create_all(dir)).to_equal(true)
+        val src = dir + "/probe.spl"
+        val bin = dir + "/probe"
+        expect(file_write(src, PROBE_SRC)).to_equal(true)
+        expect(remove_file_if_exists(bin)).to_equal(true)
+        val (bout, berr, bcode) = process_run("env", [
+            "SIMPLE_BOOTSTRAP=1",
+            "SIMPLE_NATIVE_BUILD_RUST=1",
+            simple_binary(), "native-build", "--entry", src, "-o", bin
+        ])
+        expect(bcode).to_equal(0)
+        val (out, err, code) = process_run(bin, [])
+        expect(code).to_equal(0)
+        expect(out.replace("\r\n", "\n").trim()).to_equal(EXPECTED)

@@ -74,6 +74,13 @@ impl<'a> MirLowerer<'a> {
                 };
                 elem_regs.push(boxed);
             } else {
+                let reg = if self.hir_expr_yields_shared_struct(elem)
+                    || self.pending_struct_array_copies.contains_key(&reg)
+                {
+                    self.copy_if_value_type(reg, elem.ty)?
+                } else {
+                    reg
+                };
                 elem_regs.push(reg);
             }
         }
@@ -104,9 +111,17 @@ impl<'a> MirLowerer<'a> {
     /// where the DECLARED type says so: a literal typed `[f64]` by its elements
     /// may still be bound to an `[any]` slot, which must stay boxed.
     pub(super) fn lower_expr_for_slot(&mut self, slot_ty: TypeId, expr: &HirExpr) -> MirLowerResult<VReg> {
+        let slot_is_array = self
+            .type_registry
+            .and_then(|tr| tr.get_array_element(slot_ty))
+            .is_some();
         match &expr.kind {
             HirExprKind::Array(elements) if self.is_f64_lane_literal(elements, slot_ty) => {
                 self.lower_f64_lane_literal(elements)
+            }
+            HirExprKind::Array(elements) if slot_is_array => self.lower_array_expr(elements, slot_ty),
+            HirExprKind::ArrayRepeat { value, count } if slot_is_array => {
+                self.lower_array_repeat_expr(value, count, slot_ty)
             }
             _ => self.lower_expr(expr),
         }
@@ -180,7 +195,17 @@ impl<'a> MirLowerer<'a> {
                 dest
             });
         }
-        if !elements.is_empty() && (elements.iter().all(|elem| elem.ty == TypeId::U8) || outer_is_u8_array) {
+        let outer_elem_for_pack = self.type_registry.and_then(|tr| tr.get_array_element(outer_ty));
+        let outer_is_non_u8_narrow_int = outer_elem_for_pack
+            .is_some_and(|et| Self::is_narrow_int_array_element(et) && et != TypeId::U8);
+        let outer_is_tagged_optional = outer_elem_for_pack
+            .is_some_and(|et| self.slot_holds_tagged_optional(et));
+        if !elements.is_empty()
+            && ((elements.iter().all(|elem| elem.ty == TypeId::U8)
+                && !outer_is_non_u8_narrow_int
+                && !outer_is_tagged_optional)
+                || outer_is_u8_array)
+        {
             if !self.array_push_returns_header && elements.len() > ARRAY_LITERAL_REPEAT_MIN {
                 let first = &elements[0];
                 if Self::repeat_scalar_element(first) && elements.iter().all(|elem| elem == first) {
@@ -190,6 +215,42 @@ impl<'a> MirLowerer<'a> {
                     };
                     return self.lower_u8_array_repeat_expr(first, &count_expr);
                 }
+            }
+            // Large constant `[u8]` literals (e.g. embedded SPIR-V / font tables)
+            // emit a single static hex string + `rt_byte_array_from_hex` call
+            // instead of 2 MIR instructions per byte in one giant basic block,
+            // avoiding quadratic Cranelift compile time & memory blowup.
+            if !self.array_push_returns_header
+                && self.signed_word_lane
+                && elements.len() >= 64
+                && elements
+                    .iter()
+                    .all(|elem| matches!(elem.kind, HirExprKind::Integer(v) if (0..=255).contains(&v)))
+            {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut hex = String::with_capacity(elements.len() * 2);
+                for elem in elements {
+                    if let HirExprKind::Integer(v) = elem.kind {
+                        let b = v as u8;
+                        hex.push(HEX[(b >> 4) as usize] as char);
+                        hex.push(HEX[(b & 0x0f) as usize] as char);
+                    }
+                }
+                return self.with_func(|func, current_block| {
+                    let hex_reg = func.new_vreg();
+                    let dest = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::ConstString {
+                        dest: hex_reg,
+                        value: hex,
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: CallTarget::from_name("rt_byte_array_from_hex"),
+                        args: vec![hex_reg],
+                    });
+                    dest
+                });
             }
             let capacity = elements.len() as i64;
             let capacity_reg = self.with_func(|func, current_block| {
@@ -230,7 +291,13 @@ impl<'a> MirLowerer<'a> {
             return Ok(array_reg);
         }
 
-        if !elements.is_empty() && (elements.iter().all(|elem| elem.ty == TypeId::U64) || outer_is_u64_array) {
+        if !elements.is_empty()
+            && ((elements.iter().all(|elem| elem.ty == TypeId::U64)
+                && !outer_is_non_u8_narrow_int
+                && !outer_is_u8_array
+                && !outer_is_tagged_optional)
+                || outer_is_u64_array)
+        {
             let capacity = elements.len() as i64;
             let capacity_reg = self.with_func(|func, current_block| {
                 let reg = func.new_vreg();
@@ -317,8 +384,20 @@ impl<'a> MirLowerer<'a> {
                 });
                 dest
             })?;
+            let outer_elem_ty = self.type_registry.and_then(|tr| tr.get_array_element(outer_ty));
+            let outer_elem_is_array = outer_elem_ty
+                .and_then(|et| self.type_registry.and_then(|tr| tr.get_array_element(et)))
+                .is_some();
             for elem in elements {
-                let reg = self.lower_expr(elem)?;
+                let reg = match (&elem.kind, outer_elem_ty) {
+                    (HirExprKind::Array(inner_elems), Some(et)) if outer_elem_is_array => {
+                        self.lower_array_expr(inner_elems, et)?
+                    }
+                    (HirExprKind::ArrayRepeat { value, count }, Some(et)) if outer_elem_is_array => {
+                        self.lower_array_repeat_expr(value, count, et)?
+                    }
+                    _ => self.lower_expr(elem)?,
+                };
                 let elem_is_function = outer_function_element
                     || matches!(elem.kind, HirExprKind::Lambda { .. })
                     || self
@@ -326,7 +405,8 @@ impl<'a> MirLowerer<'a> {
                         .and_then(|tr| tr.get(elem.ty))
                         .is_some_and(|ty| matches!(ty, HirType::Function { .. }));
                 let reg = if !elem_is_function
-                    && self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize))
+                    && (self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize))
+                        || self.single_place_array_struct_copies.contains(&(elem as *const HirExpr as usize)))
                 {
                     self.copy_if_value_type(reg, elem.ty)?
                 } else {
@@ -368,15 +448,23 @@ impl<'a> MirLowerer<'a> {
                         });
                         boxed
                     })?
-                } else if elem.ty == TypeId::U64 {
+                } else if elem.ty == TypeId::U64
+                    && !outer_elem_ty.is_some_and(Self::is_narrow_int_array_element)
+                {
                     self.box_u64_runtime_value(reg)?
                 } else if needs_int_boxing {
+                    let narrowed = match outer_elem_ty {
+                        Some(et) if Self::is_narrow_int_array_element(et) => {
+                            self.narrow_int_for_array_element(et, reg, elem.ty)?
+                        }
+                        _ => reg,
+                    };
                     self.with_func(|func, current_block| {
                         let boxed = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
                         block.instructions.push(MirInst::BoxInt {
                             dest: boxed,
-                            value: reg,
+                            value: narrowed,
                         });
                         boxed
                     })?
@@ -414,6 +502,7 @@ impl<'a> MirLowerer<'a> {
             let first = &elements[0];
             if Self::repeat_scalar_element(first) && elements.iter().all(|elem| elem == first) {
                 // Same boxing per type as the per-element loop below.
+                let outer_elem_ty = self.type_registry.and_then(|tr| tr.get_array_element(outer_ty));
                 let reg = self.lower_expr(first)?;
                 let boxed = if matches!(first.ty, TypeId::F32 | TypeId::F64) {
                     self.with_func(|func, current_block| {
@@ -430,6 +519,16 @@ impl<'a> MirLowerer<'a> {
                             dest: Some(dest),
                             target: CallTarget::from_name("rt_value_bool"),
                             args: vec![reg],
+                        });
+                        dest
+                    })?
+                } else if let Some(et) = outer_elem_ty.filter(|&et| Self::is_narrow_int_array_element(et)) {
+                    let narrowed = self.narrow_int_for_array_element(et, reg, first.ty)?;
+                    self.with_func(|func, current_block| {
+                        let dest = func.new_vreg();
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::BoxInt {
+                            dest,
+                            value: narrowed,
                         });
                         dest
                     })?
@@ -455,9 +554,80 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
+        let outer_elem_ty = self.type_registry.and_then(|tr| tr.get_array_element(outer_ty));
+        // Large constant integer-byte array literals (e.g. embedded SPIR-V shaders
+        // returned from `fn () -> [u8]` where the literal's HIR type is `[i64]`):
+        // emit 2 MIR instructions (`ConstString` + `rt_array_from_hex_bytes`)
+        // instead of 2*N per-element `ConstInt` + `BoxInt` + `ArrayLit` operands.
+        if !self.array_push_returns_header
+            && self.signed_word_lane
+            && elements.len() >= 64
+            && outer_elem_ty.is_none_or(|et| {
+                matches!(
+                    et,
+                    TypeId::I8
+                        | TypeId::I16
+                        | TypeId::I32
+                        | TypeId::I64
+                        | TypeId::U8
+                        | TypeId::U16
+                        | TypeId::U32
+                        | TypeId::ANY
+                )
+            })
+            && elements.iter().all(|elem| {
+                matches!(elem.kind, HirExprKind::Integer(v) if (0..=255).contains(&v))
+                    && matches!(
+                        elem.ty,
+                        TypeId::I8
+                            | TypeId::I16
+                            | TypeId::I32
+                            | TypeId::I64
+                            | TypeId::U8
+                            | TypeId::U16
+                            | TypeId::U32
+                    )
+            })
+        {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut hex = String::with_capacity(elements.len() * 2);
+            for elem in elements {
+                if let HirExprKind::Integer(v) = elem.kind {
+                    let b = v as u8;
+                    hex.push(HEX[(b >> 4) as usize] as char);
+                    hex.push(HEX[(b & 0x0f) as usize] as char);
+                }
+            }
+            return self.with_func(|func, current_block| {
+                let hex_reg = func.new_vreg();
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstString {
+                    dest: hex_reg,
+                    value: hex,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: CallTarget::from_name("rt_array_from_hex_bytes"),
+                    args: vec![hex_reg],
+                });
+                dest
+            });
+        }
+        let outer_elem_is_array = outer_elem_ty
+            .and_then(|et| self.type_registry.and_then(|tr| tr.get_array_element(et)))
+            .is_some();
         let mut elem_regs = Vec::new();
         for (elem_index, elem) in elements.iter().enumerate() {
-            let reg = self.lower_expr(elem)?;
+            let reg = match (&elem.kind, outer_elem_ty) {
+                (HirExprKind::Array(inner_elems), Some(et)) if outer_elem_is_array => {
+                    self.lower_array_expr(inner_elems, et)?
+                }
+                (HirExprKind::ArrayRepeat { value, count }, Some(et)) if outer_elem_is_array => {
+                    self.lower_array_repeat_expr(value, count, et)?
+                }
+                _ => self.lower_expr(elem)?,
+            };
             // Box native-typed elements so they become RuntimeValues for the array
             let needs_int_boxing = matches!(
                 elem.ty,
@@ -473,7 +643,15 @@ impl<'a> MirLowerer<'a> {
             let needs_float_boxing = matches!(elem.ty, TypeId::F32 | TypeId::F64);
             let needs_bool_boxing = elem.ty == TypeId::BOOL;
             if needs_int_boxing || needs_float_boxing || needs_bool_boxing {
-                let boxed = if elem.ty == TypeId::U64 {
+                let boxed = if let Some(boxed_float) = outer_elem_ty
+                    .map(|et| self.box_int_for_optional_float(et, elem.ty, reg))
+                    .transpose()?
+                    .flatten()
+                {
+                    boxed_float
+                } else if elem.ty == TypeId::U64
+                    && !outer_elem_ty.is_some_and(Self::is_narrow_int_array_element)
+                {
                     self.box_u64_runtime_value(reg)?
                 } else if needs_bool_boxing {
                     self.with_func(|func, current_block| {
@@ -497,12 +675,18 @@ impl<'a> MirLowerer<'a> {
                         boxed
                     })?
                 } else {
+                    let narrowed = match outer_elem_ty {
+                        Some(et) if Self::is_narrow_int_array_element(et) => {
+                            self.narrow_int_for_array_element(et, reg, elem.ty)?
+                        }
+                        _ => reg,
+                    };
                     self.with_func(|func, current_block| {
                         let boxed = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
                         block.instructions.push(MirInst::BoxInt {
                             dest: boxed,
-                            value: reg,
+                            value: narrowed,
                         });
                         boxed
                     })?
@@ -518,7 +702,8 @@ impl<'a> MirLowerer<'a> {
                 // treats single-mention places as NOT owned (`array_literal_dup_place`).
                 // Fresh values are not places. Class/scalar/text decline in `copy_if_value_type`.
                 let is_place = super::returned_struct_free::array_literal_dup_place(elements, elem_index)
-                    || self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize));
+                    || self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize))
+                    || self.single_place_array_struct_copies.contains(&(elem as *const HirExpr as usize));
                 // A planned value-struct store (`decide_struct`) never moves.
                 let moved = self.array_param_moves.contains(&(elem as *const HirExpr))
                     && !self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize));
@@ -888,17 +1073,49 @@ impl<'a> MirLowerer<'a> {
         count: &HirExpr,
         outer_ty: TypeId,
     ) -> MirLowerResult<VReg> {
-        let outer_is_u8_array = self
-            .type_registry
-            .and_then(|tr| tr.get(outer_ty))
-            .is_some_and(|t| matches!(t, HirType::Array { element, .. } if *element == TypeId::U8));
-        if !self.array_push_returns_header && (value.ty == TypeId::U8 || outer_is_u8_array) {
+        let outer_elem_for_pack = self.type_registry.and_then(|tr| tr.get_array_element(outer_ty));
+        let outer_is_u8_array = outer_elem_for_pack == Some(TypeId::U8);
+        let outer_is_tagged_optional = outer_elem_for_pack
+            .is_some_and(|et| self.slot_holds_tagged_optional(et));
+        if !self.array_push_returns_header && ((value.ty == TypeId::U8 && !outer_is_tagged_optional) || outer_is_u8_array) {
             return self.lower_u8_array_repeat_expr(value, count);
         }
         // Array repeat: [value; count] - creates array with count copies of value
         let raw_value_reg = self.lower_expr(value)?;
         let count_reg = self.lower_expr(count)?;
-        let value_reg = self.box_value_as_runtime(raw_value_reg, value.ty)?;
+        let outer_elem_ty = self.type_registry.and_then(|tr| tr.get_array_element(outer_ty));
+        let value_is_int = matches!(
+            value.ty,
+            TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+        );
+        let value_reg = if let Some(et) = outer_elem_ty
+            .filter(|&et| Self::is_narrow_int_array_element(et) && (value_is_int || value.ty == TypeId::ANY))
+        {
+            let unboxed = if value.ty == TypeId::ANY {
+                self.unbox_scalar_for_raw_slot(et, TypeId::ANY, raw_value_reg)?
+            } else {
+                raw_value_reg
+            };
+            let from_ty = if value.ty == TypeId::ANY { TypeId::I64 } else { value.ty };
+            let narrowed = self.narrow_int_for_array_element(et, unboxed, from_ty)?;
+            self.with_func(|func, current_block| {
+                let boxed = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::BoxInt {
+                    dest: boxed,
+                    value: narrowed,
+                });
+                boxed
+            })?
+        } else {
+            self.box_value_as_runtime(raw_value_reg, value.ty)?
+        };
 
         self.with_func(|func, current_block| {
             let dest = func.new_vreg();

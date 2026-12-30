@@ -778,7 +778,7 @@ impl TypeChecker {
         }
     }
 
-    fn bind_pattern(&mut self, pattern: &Pattern) {
+    pub(crate) fn bind_pattern(&mut self, pattern: &Pattern) {
         match pattern {
             Pattern::Identifier(name) => {
                 let ty = self.fresh_var();

@@ -46,3 +46,10 @@ Still unverified: a Cranelift-compiled callee that reads or writes a module
 global. The compile step does not run under seed-run
 (`unknown static method new_for_target on class MirLowering`), so this needs a
 native binary that links the JIT backend.
+
+## 2026-12-22 lane-vp-3 (`verification_pending`, `linux_aarch64`)
+
+- Re-verified at `205bda09dc5ef79bfad6f29845e0e35584c1748b` on `bin/local/simple` (`380c1296513a66266a61d2ea6f57e28aea4a4a12`, SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`):
+  - `test/01_unit/compiler/backend/jit_interpreter_script_module_global_spec.spl`: 6/6 PASS (`--mode=interpreter`).
+  - `test/01_unit/compiler/backend/jit_interpreter_entry_context_spec.spl`: 6/6 PASS (`--mode=interpreter`).
+- Kept `verification_pending` honestly: executing a Cranelift-compiled callee reading/writing a module global and compiling `jit_interpreter.spl` itself requires a full self-hosted Stage-2/3/4 native binary linking the self-hosted Cranelift JIT backend (`doc/08_tracking/evidence/lane_vp3_jit_interp_runtime_closures_2026-12-22.md`).

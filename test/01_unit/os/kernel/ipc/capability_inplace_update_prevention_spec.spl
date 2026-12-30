@@ -1,0 +1,82 @@
+"""
+Prevention spec for Option-safe session helpers and in-place capability record
+updates in `src/os/kernel/ipc/capability.spl` (upstream ormastes/simple-os#341).
+"""
+use std.spec.{describe, it, expect}
+use os.kernel.types.task_types.{TaskId}
+use os.kernel.types.capability_types.{CapabilityToken, CapabilityKind, CapabilitySet}
+use os.kernel.ipc.capability.{CapabilityManager, Session, SessionKind}
+
+fn _file_caps(owner: u64) -> CapabilitySet:
+    val read = CapabilityToken(
+        kind: CapabilityKind.FileRead(path_prefix: "/"),
+        generation: 1,
+        owner: owner,
+        token_id: 100u64,
+        parent_token_id: 0u64,
+        depth: 0
+    )
+    val write = CapabilityToken(
+        kind: CapabilityKind.FileWrite(path_prefix: "/"),
+        generation: 1,
+        owner: owner,
+        token_id: 101u64,
+        parent_token_id: 0u64,
+        depth: 0
+    )
+    CapabilitySet(caps: [read, write], is_pledged: true)
+
+describe "CapabilityManager Option-safe sessions and in-place updates":
+    it "narrows a live parent session monotonically in open_subrole":
+        var mgr = CapabilityManager.new()
+        val root = mgr.login("alice", _file_caps(1u64))
+        val sub = mgr.open_subrole(root, [CapabilityKind.FileRead(path_prefix: "/")])
+        expect(sub.sealed).to_equal(false)
+        expect(sub.parent).to_equal(root.id)
+        expect(sub.current.is_pledged).to_equal(true)
+        expect(sub.current.caps.len()).to_equal(1)
+
+    it "fails closed when open_subrole receives an unknown parent session":
+        var mgr = CapabilityManager.new()
+        val ghost = Session(
+            id: 9999u64,
+            kind: SessionKind.User,
+            epoch: 1u64,
+            principal: "ghost",
+            ceiling: _file_caps(1u64),
+            current: _file_caps(1u64),
+            budget: 0u64,
+            parent: 0u64,
+            children: [],
+            sealed: false
+        )
+        val sub = mgr.open_subrole(ghost, [CapabilityKind.FileRead(path_prefix: "/")])
+        expect(sub.sealed).to_equal(true)
+        expect(sub.current.caps.len()).to_equal(0)
+
+    it "binds task to live session epoch and falls back to 0 for unknown session":
+        var mgr = CapabilityManager.new()
+        val t1 = TaskId(id: 10u64)
+        val t2 = TaskId(id: 11u64)
+        mgr.init_task(t1, _file_caps(t1.id))
+        mgr.init_task(t2, _file_caps(t2.id))
+        val root = mgr.login("bob", _file_caps(t1.id))
+        mgr.bind_task_to_session(t1, root.id)
+        mgr.bind_task_to_session(t2, 99999u64)
+        expect(mgr.records[0].session_id).to_equal(root.id)
+        expect(mgr.records[0].session_epoch).to_equal(root.epoch)
+        expect(mgr.records[1].session_id).to_equal(99999u64)
+        expect(mgr.records[1].session_epoch).to_equal(0u64)
+
+    it "deduplicates repeated unveil calls in place without growing capability records":
+        var mgr = CapabilityManager.new()
+        val t = TaskId(id: 20u64)
+        mgr.init_task(t, _file_caps(t.id))
+        var i = 0
+        while i < 50:
+            mgr.unveil(t, "/etc", "r")
+            i = i + 1
+        expect(mgr.records.len()).to_equal(1)
+        expect(mgr.records[0].unveil_paths.len()).to_equal(1)
+        expect(mgr.check_file_access(t, "/etc/hosts", "r")).to_equal(true)
+        expect(mgr.check_file_access(t, "/etc/hosts", "w")).to_equal(false)

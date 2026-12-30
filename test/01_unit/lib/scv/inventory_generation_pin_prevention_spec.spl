@@ -1,0 +1,123 @@
+# Prevention spec for scv_inventory_generation_reclaimed_during_build_2026-12-22:
+# verifies direct GC, prune, dead-PID pin reaping, and invalid-argument refusal.
+# @cover src/compiler/80.driver/scv/compile_source_inventory.spl
+
+use std.spec.*
+use compiler.driver.scv.compile_source_inventory.{
+    CompileSourceInventoryV1,
+    compile_source_inventory_apply_event_v1,
+    compile_source_inventory_git_event_v1,
+    compile_source_inventory_publish_reasoned_v1,
+    compile_source_inventory_gc_generations_v1,
+    compile_source_inventory_prune_generations_v1,
+    compile_source_inventory_generation_pin_acquire_v1,
+    compile_source_inventory_generation_pin_release_v1,
+    compile_source_inventory_generation_has_live_pin_v1
+}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove, file_exists, file_write, getpid, process_run}
+
+fn _make_inv(count: i64) -> CompileSourceInventoryV1:
+    var inv = CompileSourceInventoryV1(1, 0, [])
+    var i = 0
+    while i < count:
+        inv = compile_source_inventory_apply_event_v1(
+            inv,
+            compile_source_inventory_git_event_v1(
+                "create",
+                "src/pin_prev_{i}.spl",
+                "fn pin_prev_{i}() -> i64:\n    {i}\n"
+            )
+        ).inventory!
+        i = i + 1
+    inv
+
+describe "SCV inventory generation pin prevention":
+    it "skips live-pinned aged generation in direct gc while deleting unpinned aged generation":
+        val base_dir = "build/test-artifacts/scv-gen-pin-prev-gc-{getpid()}"
+        val cache = base_dir + "/build/scv"
+        dir_remove(base_dir, true)
+
+        val (d1, r1) = compile_source_inventory_publish_reasoned_v1(cache, _make_inv(1))
+        val (d2, r2) = compile_source_inventory_publish_reasoned_v1(cache, _make_inv(2))
+        val (d3, r3) = compile_source_inventory_publish_reasoned_v1(cache, _make_inv(3))
+        expect(r1).to_equal("ok")
+        expect(r2).to_equal("ok")
+        expect(r3).to_equal("ok")
+
+        val p1 = "{cache}/source-inventory/generations/{d1}.inventory"
+        val p2 = "{cache}/source-inventory/generations/{d2}.inventory"
+        val (_o1, _e1, rc1) = process_run("touch", ["-d", "2 hours ago", p1])
+        val (_o2, _e2, rc2) = process_run("touch", ["-d", "2 hours ago", p2])
+        expect(rc1).to_equal(0)
+        expect(rc2).to_equal(0)
+
+        expect(compile_source_inventory_generation_pin_acquire_v1(cache, d1)).to_equal(true)
+        val removed = compile_source_inventory_gc_generations_v1(cache, 1)
+        expect(removed).to_equal(1)
+        expect(file_exists(p1)).to_equal(true)
+        expect(file_exists(p2)).to_equal(false)
+
+        expect(compile_source_inventory_generation_pin_release_v1(cache, d1)).to_equal(true)
+        dir_remove(base_dir, true)
+
+    it "preserves live-pinned aged generation in prune while pruning unpinned excess":
+        val base_dir = "build/test-artifacts/scv-gen-pin-prev-prune-{getpid()}"
+        val cache = base_dir + "/build/scv"
+        dir_remove(base_dir, true)
+
+        val (d1, _) = compile_source_inventory_publish_reasoned_v1(cache, _make_inv(1))
+        val (d2, _) = compile_source_inventory_publish_reasoned_v1(cache, _make_inv(2))
+        val (d3, _) = compile_source_inventory_publish_reasoned_v1(cache, _make_inv(3))
+        val (d4, _) = compile_source_inventory_publish_reasoned_v1(cache, _make_inv(4))
+
+        val p1 = "{cache}/source-inventory/generations/{d1}.inventory"
+        val p2 = "{cache}/source-inventory/generations/{d2}.inventory"
+        val p3 = "{cache}/source-inventory/generations/{d3}.inventory"
+        process_run("touch", ["-d", "20 minutes ago", p1])
+        process_run("touch", ["-d", "20 minutes ago", p2])
+        process_run("touch", ["-d", "20 minutes ago", p3])
+
+        expect(compile_source_inventory_generation_pin_acquire_v1(cache, d1)).to_equal(true)
+        val pruned = compile_source_inventory_prune_generations_v1(cache, d4, 1, 1)
+        expect(pruned).to_equal(1)
+        expect(file_exists(p1)).to_equal(true)
+        expect(file_exists(p2)).to_equal(false)
+        expect(file_exists(p3)).to_equal(true)
+
+        expect(compile_source_inventory_generation_pin_release_v1(cache, d1)).to_equal(true)
+        dir_remove(base_dir, true)
+
+    it "reaps dead-PID pin files and allows subsequent sweep reclamation":
+        val base_dir = "build/test-artifacts/scv-gen-pin-prev-dead-{getpid()}"
+        val cache = base_dir + "/build/scv"
+        dir_remove(base_dir, true)
+
+        val (d1, _) = compile_source_inventory_publish_reasoned_v1(cache, _make_inv(1))
+        val (_d2, _) = compile_source_inventory_publish_reasoned_v1(cache, _make_inv(2))
+        val p1 = "{cache}/source-inventory/generations/{d1}.inventory"
+        process_run("touch", ["-d", "2 hours ago", p1])
+
+        val pins_dir = "{cache}/source-inventory/pins"
+        expect(dir_create_all(pins_dir)).to_equal(true)
+        val dead_pin = "{pins_dir}/{d1}.pin.99999999"
+        file_write(dead_pin, "99999999\n")
+
+        expect(compile_source_inventory_generation_has_live_pin_v1(cache, d1)).to_equal(false)
+        expect(file_exists(dead_pin)).to_equal(false)
+        expect(compile_source_inventory_gc_generations_v1(cache, 1)).to_equal(1)
+        expect(file_exists(p1)).to_equal(false)
+
+        dir_remove(base_dir, true)
+
+    it "rejects invalid cache roots and digests without creating pin files":
+        expect(compile_source_inventory_generation_pin_acquire_v1("", "abc")).to_equal(false)
+        expect(compile_source_inventory_generation_pin_release_v1("", "abc")).to_equal(false)
+        expect(compile_source_inventory_generation_has_live_pin_v1("", "abc")).to_equal(false)
+        val base_dir = "build/test-artifacts/scv-gen-pin-prev-bad-{getpid()}"
+        val cache = base_dir + "/build/scv"
+        dir_remove(base_dir, true)
+        expect(compile_source_inventory_generation_pin_acquire_v1(cache, "not-a-sha256")).to_equal(false)
+        expect(compile_source_inventory_generation_pin_release_v1(cache, "not-a-sha256")).to_equal(false)
+        expect(compile_source_inventory_generation_has_live_pin_v1(cache, "not-a-sha256")).to_equal(false)
+        expect(file_exists("{cache}/source-inventory/pins")).to_equal(false)
+        dir_remove(base_dir, true)

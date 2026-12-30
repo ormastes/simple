@@ -32,6 +32,7 @@ mod crypto.types
 mod crypto.sha256
 mod crypto.sha512
 mod crypto.legacy_hash
+use std.common.crypto.constant_time.{constant_time_compare}
 
 use std.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
 use std.crypto.sha256.{sha256_bytes}
@@ -46,16 +47,62 @@ use std.crypto.legacy_hash.{md5_bytes}
 # Uses XOR-accumulate over the byte representations.
 # reason: positional http auth digest API
 fn _digest_ct_equal(a: text, b: text) -> bool:
-    if a.length() != b.length():
-        return false
-    val ab = crypto_text_to_bytes(a)
-    val bb = crypto_text_to_bytes(b)
-    var diff = 0
-    var i = 0
-    while i < ab.len():
-        diff = diff | ((ab[i] as i64) ^ (bb[i] as i64))
+    constant_time_compare(a, b)
+
+fn _digest_has_crlf_or_nul(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b == 0 or b == 10 or b == 13:
+            return true
         i = i + 1
-    diff == 0
+    false
+
+fn _digest_is_valid_alg(algorithm: text) -> bool:
+    algorithm == "MD5" or algorithm == "SHA-256" or algorithm == "SHA-512-256"
+
+fn _digest_is_safe_quoted(s: text, forbid_colon: bool) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 32 or b == 127 or b == 34 or b == 92:
+            return false
+        if forbid_colon and b == 58:
+            return false
+        i = i + 1
+    true
+
+fn _digest_is_safe_method(method: text) -> bool:
+    val n = method.byte_len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = method.byte_at(i).to_i64()
+        if b <= 32 or b >= 127 or b == 58 or b == 34 or b == 92:
+            return false
+        i = i + 1
+    true
+
+fn _digest_is_valid_nc(nc: text) -> bool:
+    if nc.byte_len() != 8:
+        return false
+    var i: i64 = 0
+    while i < 8:
+        val b = nc.byte_at(i).to_i64()
+        val is_digit = b >= 48 and b <= 57
+        val is_lower_hex = b >= 97 and b <= 102
+        if not is_digit and not is_lower_hex:
+            return false
+        i = i + 1
+    true
+
+fn _digest_is_valid_qop(qop: text) -> bool:
+    qop == "" or qop == "auth"
 
 # Hash a [u8] byte array with the named algorithm.
 # Returns a lowercase hex string.
@@ -145,6 +192,12 @@ fn _digest_compute_response(
 # Returns the full header value string (without the "WWW-Authenticate: " prefix).
 # reason: positional http auth digest API
 fn http_digest_make_challenge(realm: text, nonce: text, algorithm: text, qop: text) -> text:
+    if not _digest_is_valid_alg(algorithm):
+        return ""
+    if not _digest_is_valid_qop(qop):
+        return ""
+    if not _digest_is_safe_quoted(realm, false) or not _digest_is_safe_quoted(nonce, false):
+        return ""
     var result = "Digest realm=\"" + realm + "\""
     result = result + ", nonce=\"" + nonce + "\""
     result = result + ", algorithm=" + algorithm
@@ -186,6 +239,18 @@ fn http_digest_make_response(params: tuple) -> text:
     val nc        = params.7
     val cnonce    = params.8
     val qop       = params.9
+
+    if not _digest_is_valid_alg(algorithm) or not _digest_is_valid_qop(qop):
+        return ""
+    if not _digest_is_safe_quoted(username, true) or not _digest_is_safe_quoted(realm, false):
+        return ""
+    if not _digest_is_safe_method(method) or not _digest_is_safe_quoted(uri, false):
+        return ""
+    if not _digest_is_safe_quoted(nonce, false) or _digest_has_crlf_or_nul(password):
+        return ""
+    if qop == "auth":
+        if not _digest_is_valid_nc(nc) or not _digest_is_safe_quoted(cnonce, false):
+            return ""
 
     val ha1 = _digest_ha1(algorithm, username, realm, password)
     if ha1 == "":
@@ -232,6 +297,20 @@ fn http_digest_verify(params: tuple, expected_password: text) -> bool:
     val cnonce        = params.8
     val qop           = params.9
     val response_hex  = params.10
+
+    if not _digest_is_valid_alg(algorithm) or not _digest_is_valid_qop(qop):
+        return false
+    if not _digest_is_safe_quoted(username, true) or not _digest_is_safe_quoted(realm, false):
+        return false
+    if not _digest_is_safe_method(method) or not _digest_is_safe_quoted(uri, false):
+        return false
+    if not _digest_is_safe_quoted(nonce, false) or _digest_has_crlf_or_nul(expected_password):
+        return false
+    if _digest_has_crlf_or_nul(response_hex):
+        return false
+    if qop == "auth":
+        if not _digest_is_valid_nc(nc) or not _digest_is_safe_quoted(cnonce, false):
+            return false
 
     val ha1 = _digest_ha1(algorithm, username, realm, expected_password)
     if ha1 == "":

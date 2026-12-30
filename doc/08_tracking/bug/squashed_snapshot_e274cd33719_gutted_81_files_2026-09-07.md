@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-07
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: CLOSED (P3) — 2026-12-26 o6-qemu-ci-fw-fpga (`0ba1c5d3c98`): fixed `component_id` to `infrastructure.ci`; restored remaining 4 NVMe-FW guards (`hil`, `ftl_journal`, `power_thermal`, `firmware`); `test_fw.spl` 1336/1336 PASS (`ALL FIRMWARE SELF-TESTS PASS`), `hil_queue_backpressure_check.spl` OK, `durability_check.spl` OK, `gc_safety_check.spl` OK, `ftl_map_rain_check.spl` OK, `nvme_fw_ftl_map_spec.spl` 4/4, `dirty_rect_spec.spl` 34/34, `dirty_rect_checkpoint_spec.spl` 6/6, `simple_web_qemu_panel_spec.spl` 3/3, `headless_display_adapter_spec.spl` 4/4, `reflink_test.spl` 8/8; `simple_gui_hosted_wm.spl` has 0 callers (frozen in `src/os/`).
 **Severity:** High — product code on `main` was silently rolled back, and the
 rollback is invisible to every push guard, because a reverted file is
 structurally perfect: correctly sized, non-conflicted, symbol-preserving, and it

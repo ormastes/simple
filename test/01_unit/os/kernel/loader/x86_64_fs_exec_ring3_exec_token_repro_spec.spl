@@ -1,0 +1,70 @@
+# Reproducer spec for simpleos_x86_64_ring3_loader_installs_no_exit_token_2026-12-24
+# Verifies _x86_64_fs_exec_enter_ring3 brackets ring-3 execution with the
+# exec-token lifecycle and that the 4 boot entries call defined functions.
+# @req REQ-SSPEC-OS-KERNEL
+
+use std.spec.{describe, it, expect, step}
+use std.io.{file_read}
+
+val LOADER_PATH: text = "src/os/kernel/loader/x86_64_fs_exec_ring3.spl"
+
+fn _find_from(hay: text, needle: text, start: i64) -> i64:
+    if start < 0 or start >= hay.len():
+        return -1
+    val sub = hay.slice(start, hay.len())
+    val rel = sub.index_of(needle) ?? -1
+    if rel < 0:
+        return -1
+    start + rel
+
+describe "x86_64 ring-3 loader exec token lifecycle (reproducer)":
+    it "acquires slot, installs token, enters ring 3, takes result, and releases slot in order":
+        step("read loader source and locate each lifecycle step inside _x86_64_fs_exec_enter_ring3")
+        val src = file_read(LOADER_PATH)
+        val fn_pos = _find_from(src, "fn _x86_64_fs_exec_enter_ring3(", 0)
+        expect(fn_pos).to_be_greater_than(0)
+
+        val acquire_pos = _find_from(src, "rt_x86_exec_token_result_slot_acquire_v2()", fn_pos)
+        val install_pos = _find_from(src, "rt_x86_exec_token_install(fs_exec_task.id, token_gen, space.phys_root)", acquire_pos)
+        val enter_pos = _find_from(src, "x86_64_enter_user_task(ctx, space.phys_root)", install_pos)
+        val take_pos = _find_from(src, "rt_x86_exec_token_take_result_v2(fs_exec_task.id, token_gen, space.phys_root, output as i64)", enter_pos)
+        val read_pos = _find_from(src, "rt_volatile_read_u64(output)", take_pos)
+        val release_pos = _find_from(src, "rt_x86_exec_token_result_slot_release_v2(output)", read_pos)
+        val finish_pos = _find_from(src, "g_shim_scheduler.finish_adopted_user_task_v1(fs_exec_task, prev_task, exit_rc.to_i32())", release_pos)
+        val destroy_pos = _find_from(src, "destroy_loaded_user_address_space(space)", finish_pos)
+        val log_pos = _find_from(src, "[spawn] ring3 program exited rc=", destroy_pos)
+
+        expect(acquire_pos).to_be_greater_than(fn_pos)
+        expect(install_pos).to_be_greater_than(acquire_pos)
+        expect(enter_pos).to_be_greater_than(install_pos)
+        expect(take_pos).to_be_greater_than(enter_pos)
+        expect(read_pos).to_be_greater_than(take_pos)
+        expect(release_pos).to_be_greater_than(read_pos)
+        expect(finish_pos).to_be_greater_than(release_pos)
+        expect(destroy_pos).to_be_greater_than(finish_pos)
+        expect(log_pos).to_be_greater_than(destroy_pos)
+
+    it "declares all required exec token FFI bindings in x86_64_fs_exec_ring3":
+        step("verify extern declarations match the boot layer contract")
+        val src = file_read(LOADER_PATH)
+        expect(src).to_contain("extern fn rt_x86_exec_token_install(")
+        expect(src).to_contain("extern fn rt_x86_exec_token_cancel(")
+        expect(src).to_contain("extern fn rt_x86_exec_token_take_result_v2(")
+        expect(src).to_contain("extern fn rt_x86_exec_token_result_slot_acquire_v2()")
+        expect(src).to_contain("extern fn rt_x86_exec_token_result_slot_release_v2(")
+        expect(src).to_contain("extern fn rt_volatile_read_u64(")
+
+    it "removes calls to deleted loader entrypoints from the 4 ring-3 boot entries":
+        step("verify none of the 4 boot entries reference undefined functions")
+        val entries: [text] = [
+            "examples/09_embedded/simple_os/arch/x86_64/fs_exec_general_ring3_entry.spl",
+            "examples/09_embedded/simple_os/arch/x86_64/fs_exec_prod_ring3_entry.spl",
+            "examples/09_embedded/simple_os/arch/x86_64/fs_exec_stream_ring3_entry.spl",
+            "examples/09_embedded/simple_os/arch/x86_64/fs_exec_clang_stream_ring3_entry.spl"
+        ]
+        for path in entries:
+            val entry = file_read(path)
+            expect(entry.contains("x86_64_fs_exec_enter_image_ring3")).to_equal(false)
+            expect(entry.contains("x86_64_fs_exec_enter_stream_ring3")).to_equal(false)
+            expect(entry.contains("x86_64_fs_exec_enter_stream_heap_ring3")).to_equal(false)
+            expect(entry).to_contain("_x86_64_fs_exec_enter_ring3(")

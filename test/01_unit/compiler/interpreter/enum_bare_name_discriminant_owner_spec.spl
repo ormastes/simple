@@ -1,0 +1,63 @@
+"""
+## Purpose and audience
+Purpose: Regression spec for the pure-Simple interpreter residual of
+enum_bare_name_collision_registry_2026-08-01: module-qualified `Name.Variant`
+discriminant storage/lookup and immutable declaration-owner registration on
+append-mode module loads.
+Audience: compiler engineers.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all}
+use compiler.core.interpreter.eval_tables.{
+    enum_table_reset,
+    enum_table_register_in,
+    enum_table_lookup_in,
+    enum_discriminant_register_in,
+    enum_discriminant_lookup_in
+}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_get_int}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+
+val FIXTURE_DIR: text = "build/tmp/enum_bare_name_discriminant_owner_spec"
+
+describe "interpreter enum Name.Variant discriminant ownership":
+    it "keeps distinct discriminants per declaring file when bare enum names collide":
+        enum_table_reset()
+        enum_discriminant_register_in("a.spl", "Mode", "Alpha", 0)
+        enum_discriminant_register_in("a.spl", "Mode", "Beta", 1)
+        enum_discriminant_register_in("b.spl", "Mode", "Beta", 0)
+        enum_discriminant_register_in("b.spl", "Mode", "Gamma", 1)
+
+        expect(enum_discriminant_lookup_in("a.spl", "Mode", "Alpha")).to_equal(0)
+        expect(enum_discriminant_lookup_in("a.spl", "Mode", "Beta")).to_equal(1)
+        expect(enum_discriminant_lookup_in("b.spl", "Mode", "Beta")).to_equal(0)
+        expect(enum_discriminant_lookup_in("b.spl", "Mode", "Gamma")).to_equal(1)
+        expect(enum_discriminant_lookup_in("c.spl", "Mode", "Beta")).to_equal(-1)
+        expect(enum_discriminant_lookup_in("", "Mode", "Beta")).to_equal(-1)
+
+    it "clears module-qualified discriminants on enum_table_reset":
+        enum_table_reset()
+        enum_discriminant_register_in("a.spl", "Mode", "Beta", 1)
+        expect(enum_discriminant_lookup_in("a.spl", "Mode", "Beta")).to_equal(1)
+        enum_table_reset()
+        expect(enum_discriminant_lookup_in("a.spl", "Mode", "Beta")).to_equal(-1)
+
+    it "resolves each module's own Mode.Beta discriminant under core_interpret":
+        dir_create_all(FIXTURE_DIR)
+        val mod_a = FIXTURE_DIR + "/mod_a.spl"
+        val mod_b = FIXTURE_DIR + "/mod_b.spl"
+        val entry = FIXTURE_DIR + "/main.spl"
+        file_write(mod_a, "enum Mode:\n    Alpha\n    Beta\n\nfn a_beta_disc() -> i64:\n    val m = Mode.Beta\n    m as i64\n\nfn a_beta_expr_disc() -> i64:\n    Mode.Beta as i64\n")
+        file_write(mod_b, "enum Mode:\n    Beta\n    Gamma\n\nfn b_beta_disc() -> i64:\n    val m = Mode.Beta\n    m as i64\n\nfn b_beta_expr_disc() -> i64:\n    Mode.Beta as i64\n")
+        val src = r"use mod_a.{a_beta_disc, a_beta_expr_disc}" + "\n" + r"use mod_b.{b_beta_disc, b_beta_expr_disc}" + "\n\nfn main() -> i64:\n    a_beta_disc() * 1000 + a_beta_expr_disc() * 100 + b_beta_disc() * 10 + b_beta_expr_disc()\n"
+        file_write(entry, src)
+
+        val result = core_interpret(src, entry)
+        val err = eval_get_error()
+        expect(err).to_equal("")
+        # a_beta_disc=1, a_beta_expr_disc=1, b_beta_disc=0, b_beta_expr_disc=0
+        expect(val_get_int(result)).to_equal(1100)
+        expect(enum_table_lookup_in(mod_a, "Mode")).to_equal("Alpha,Beta")
+        expect(enum_table_lookup_in(mod_b, "Mode")).to_equal("Beta,Gamma")

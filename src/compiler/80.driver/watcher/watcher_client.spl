@@ -23,11 +23,9 @@ use compiler.driver.watcher.watcher_types.{
 }
 use compiler.driver.watcher.watcher_lock.{is_watcher_running}
 use compiler.driver.shb.shb_types.{ShbModuleInterface}
-use compiler.driver.shb.shb_extractor.{shb_extract}
-use compiler.driver.shb.shb_writer.{shb_write_with_source_mtime}
+use compiler.driver.shb.shb_extractor.{parse_extract_write_shb}
 use std.daemon_sdk.client.{daemon_submit_and_wait}
 use std.daemon_sdk.types.{DaemonResponse}
-use std.nogc_async_mut.io.file_meta.{file_modified_time}
 
 # HOISTED (2026-08-21): these were FUNCTION-LOCAL `use` lines. The parser
 # DISCARDS function-local `use` outright (10.frontend/core/parser_stmts.spl ->
@@ -186,13 +184,14 @@ fn get_or_generate_shb(source_path: text, config: WatcherConfig) -> ShbModuleInt
     if source == "":
         return shb_module_interface_new(0, 0)
 
-    val iface = shb_extract(source, source_path)
-
+    # Parses the source: this resets the parser's node arena, so do not call it while another module is being lowered.
     mkdir_p(config.shb_dir)
     val shb_path = source_to_cache_path(source_path, config.shb_dir, ".shb")
-    shb_write_with_source_mtime(iface, shb_path, file_modified_time(source_path))
-
-    iface
+    if parse_extract_write_shb(source, source_path, shb_path).ok:
+        val reader = ShbReader.open(shb_path)
+        if reader.is_valid():
+            return reader.read_all()
+    shb_module_interface_new(0, 0)
 
 fn get_or_generate_smf(source_path: text, output: text, backend: text, opt_level: i64, release: bool, debug_info: bool, gc_off: bool, profile: text, allowed_families: [text], native_target: text = "") -> Result<text, text>:
 

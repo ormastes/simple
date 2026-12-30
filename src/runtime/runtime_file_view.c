@@ -7,6 +7,7 @@
  * index this TU's private table, not host file
  * descriptors, so a forged handle cannot close an unrelated descriptor.
  */
+#include "runtime_oom_private.h"
 #include "runtime.h"
 #include "runtime_utf8_well_formed.h"
 
@@ -105,7 +106,7 @@ int64_t spl_file_view_array_bytes_basis_ptr_default(SplArray *array) {
     return 0;
 }
 #pragma comment(linker, "/alternatename:rt_array_bytes_basis_ptr=spl_file_view_array_bytes_basis_ptr_default")
-#if !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER)
+#if !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER) && !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS)
 int64_t spl_file_view_string_new_default(const uint8_t *bytes, uint64_t len) {
     (void)bytes;
     (void)len;
@@ -118,7 +119,10 @@ extern int64_t rt_array_bytes_basis_ptr(SplArray *array) __attribute__((weak));
 #if !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER)
 extern int64_t rt_string_new(const uint8_t *bytes, uint64_t len) __attribute__((weak));
 #endif
-#elif !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER) && (defined(__GNUC__) || defined(__clang__))
+/* Stage-4 builds (SIMPLE_STAGE4_RUNTIME_NO_CTORS) always link runtime_native
+ * as the canonical strong owner of rt_string_new and reject weak+strong archive
+ * overlaps in runtime_core_c_supplement (matching runtime_core_host_services.c). */
+#elif !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER) && !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((weak)) int64_t rt_string_new(const uint8_t *bytes, uint64_t len) {
     (void)bytes;
     (void)len;
@@ -573,7 +577,7 @@ static int64_t read_exact_array(int64_t handle, uint64_t offset, uint64_t length
     uint8_t *buffer = (uint8_t *)malloc((size_t)length);
     if (!buffer) {
         ReleaseSRWLockExclusive(&file_view_lock);
-        return 3;
+        rt_oom_panic("file view read", length);
     }
     int ok = mapped
         ? read_mapped_win32(h, offset, length, buffer)
@@ -958,7 +962,10 @@ static int64_t read_exact_array(int64_t handle, uint64_t offset, uint64_t length
         return 3;
     }
     uint8_t *buffer = length ? (uint8_t *)malloc((size_t)length) : NULL;
-    if (length && !buffer) { pthread_mutex_unlock(&file_view_lock); return 3; }
+    if (length && !buffer) {
+        pthread_mutex_unlock(&file_view_lock);
+        rt_oom_panic("file view read", length);
+    }
     int ok = 1;
     if (mapped && length) {
         long page = sysconf(_SC_PAGESIZE);

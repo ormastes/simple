@@ -1,0 +1,93 @@
+# Purpose and audience: prevention specification for bug
+# python_style_format_specs_literal_on_self_hosted_2026-12-23 ensuring zero
+# Python-style hex format specs or unescaped hosted CSS hex braces return in
+# the 7 converted SimpleOS source files.
+# @req REQ-SSPEC-UNIT
+"""
+# SimpleOS Format-Spec Zero-Residual Prevention Specification
+
+Guards the 5 SimpleOS device/boot files and 2 hosted browser files against
+reintroducing Python-style format specs (`:x`, `:02x`, `:04x`, `:#x`) or
+unescaped `{background-color:#...}` CSS braces.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.common.format.{format_hex, format_zero_pad}
+
+val OS_FMT_FILES: [text] = [
+    "examples/09_embedded/simple_os/arch/arm64/gui_entry_desktop.spl",
+    "src/os/tools/dev/devinfo_tool.spl",
+    "src/os/tools/dev/lspci_tool.spl",
+    "src/os/tools/dev/lsusb_tool.spl",
+    "src/os/userlib/device.spl"
+]
+
+val OS_PADDED_TOOL_FILES: [text] = [
+    "src/os/tools/dev/devinfo_tool.spl",
+    "src/os/tools/dev/lspci_tool.spl",
+    "src/os/tools/dev/lsusb_tool.spl"
+]
+
+val OS_HOSTED_CSS_FILES: [text] = [
+    "src/os/hosted/hosted_browser_render_evidence.spl",
+    "src/os/hosted/hosted_entry.spl"
+]
+
+describe "SimpleOS format-spec zero-residual prevention (bug 2026-12-23)":
+    it "keeps all 5 SimpleOS device and boot files free of Python-style hex format specs":
+        step("Scan the 5 converted SimpleOS files for legacy :x, :02x, :04x, and :#x format specs")
+        val bad_suffixes = [
+            r":" + r"x}",
+            r":" + r"02x}",
+            r":" + r"04x}",
+            r":" + r"#x}"
+        ]
+        var files_checked = 0
+        for path in OS_FMT_FILES:
+            val src = file_read(path)
+            expect(src.len()).to_be_greater_than(0)
+            expect(src).to_contain("std.common.format")
+            expect(src).to_contain("format_hex(")
+            for suffix in bad_suffixes:
+                expect(src.contains(suffix)).to_equal(false)
+            files_checked = files_checked + 1
+        expect(files_checked).to_equal(5)
+
+    it "uses format_zero_pad in all 3 PCI/USB dev tool files":
+        step("Verify devinfo_tool, lspci_tool, and lsusb_tool all call format_zero_pad")
+        var checked = 0
+        for path in OS_PADDED_TOOL_FILES:
+            val src = file_read(path)
+            expect(src).to_contain("format_zero_pad(")
+            checked = checked + 1
+        expect(checked).to_equal(3)
+
+    it "keeps hosted browser evidence CSS hex-color braces doubled in non-raw strings":
+        step("Verify doubled-brace CSS rules in hosted_browser_render_evidence.spl and hosted_entry.spl")
+        val evidence_src = file_read(OS_HOSTED_CSS_FILES[0])
+        val entry_src = file_read(OS_HOSTED_CSS_FILES[1])
+        val raw_red = r"{background-color:#ef4444}"
+        val raw_blue = r"{background-color:#2563eb}"
+        val escaped_red = r"{{background-color:#ef4444}}"
+        val escaped_blue = r"{{background-color:#2563eb}}"
+
+        expect(evidence_src).to_contain(escaped_red)
+        expect(evidence_src).to_contain(escaped_blue)
+        expect(evidence_src.contains("from" + raw_red)).to_equal(false)
+        expect(evidence_src.contains("to" + raw_blue)).to_equal(false)
+        expect(evidence_src.contains("#stage" + raw_blue)).to_equal(false)
+
+        expect(entry_src).to_contain("input[value='z']" + escaped_blue)
+        expect(entry_src.contains("input[value='z']" + raw_blue)).to_equal(false)
+
+    it "preserves format_hex and format_zero_pad boundary values relied on by SimpleOS":
+        step("Verify 0, single-nibble, u8 max, u16 max, and 64-bit two's complement hex formatting")
+        expect(format_zero_pad(format_hex(0), 2)).to_equal("00")
+        expect(format_zero_pad(format_hex(0), 4)).to_equal("0000")
+        expect(format_zero_pad(format_hex(0x0F), 2)).to_equal("0f")
+        expect(format_zero_pad(format_hex(0xFF), 2)).to_equal("ff")
+        expect(format_zero_pad(format_hex(0xFFFF), 4)).to_equal("ffff")
+        expect(format_zero_pad(format_hex(0x12345), 4)).to_equal("12345")
+        expect("0x{format_hex(0xAB)}").to_equal("0xab")
+        expect(format_hex(-1)).to_equal("ffffffffffffffff")

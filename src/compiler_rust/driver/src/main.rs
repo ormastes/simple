@@ -376,7 +376,6 @@ fn command_is_pure_simple_tool(name: &str) -> bool {
             | "dashboard"
             | "coverage"
             | "spl-coverage"
-            | "depgraph"
             | "lsp"
             | "dap"
             | "spipe-docgen"
@@ -1066,17 +1065,6 @@ const COMMAND_TABLE: &[CommandEntry] = &[
         env_override: "",
         needs_rust_flags: &[],
     },
-    // Dependency graph (app-only)
-    CommandEntry {
-        name: "depgraph",
-        app_path: "src/app/depgraph/main.spl",
-        rust_handler: Handler::Custom(|_| {
-            eprintln!("error: depgraph app not found (install Simple or run from project root)");
-            1
-        }),
-        env_override: "",
-        needs_rust_flags: &[],
-    },
     // LSP (app-only)
     CommandEntry {
         name: "lsp",
@@ -1369,8 +1357,9 @@ fn real_main() {
     let sandbox_start = std::time::Instant::now();
     if let Some(sandbox_config) = parse_sandbox_config(&args) {
         if let Err(e) = apply_sandbox(&sandbox_config) {
-            eprintln!("warning: {}", e);
-            eprintln!("Continuing without full sandboxing...");
+            eprintln!("error: {}", e);
+            eprintln!("Refusing to run without requested sandboxing.");
+            std::process::exit(1);
         }
         metrics.record(simple_driver::StartupPhase::SandboxSetup, sandbox_start.elapsed());
     }

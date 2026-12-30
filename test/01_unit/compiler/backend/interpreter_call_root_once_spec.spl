@@ -1,0 +1,255 @@
+"""
+A call at the root of a receiver or an assignment target runs once
+(interp_call_in_receiver_chain_runs_twice_2026-12-24). `G` counts the calls;
+the expected counts are what the seed gives for the same programs.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn call_root_run(src: text) -> text:
+    val module = parse_full_frontend(src, "call_root_main.spl", "call_root_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("call_root_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+
+val DECLS = "var G: i64 = 0\n\nclass Box:\n    items: [i64]\n    n: i64\n    d: Dict<text, i64>\n    grid: [[i64]]\n\n    static fn make() -> Box:\n        box()\n\n    me bump():\n        self.n = self.n + 1\n\nstruct Row:\n    items: [i64]\n    n: i64\n\n    me bump():\n        self.n = self.n + 1\n\nclass Outer:\n    box: Box\n    row: Row\n\nclass Keeper:\n    b: Box\n\n    fn held() -> Box:\n        G = G + 1\n        self.b\n\n    fn me_too() -> Keeper:\n        G = G + 1\n        self\n\nfn plain() -> Box:\n    Box(items: [3, 1, 2], n: 1, d: \{\"a\": 1\}, grid: [[1, 2]])\n\nfn box() -> Box:\n    G = G + 1\n    plain()\n\nfn row() -> Row:\n    G = G + 1\n    Row(items: [3, 1, 2], n: 1)\n\nfn outer() -> Outer:\n    G = G + 1\n    Outer(box: plain(), row: Row(items: [3, 1], n: 1))\n\nfn rows() -> [[i64]]:\n    G = G + 1\n    [[1, 2]]\n\nfn boxes() -> [Box]:\n    G = G + 1\n    [plain()]\n\nfn crates() -> [Row]:\n    G = G + 1\n    [Row(items: [3, 1], n: 1)]\n\nfn wrap(b: Box) -> Box:\n    G = G + 1\n    b\n\nfn maybe() -> Box?:\n    G = G + 1\n    Some(plain())\n\nfn grow(mut xs: [i64]):\n    xs.push(9)\n\n"
+
+fn calls(stmt: text) -> text:
+    call_root_run(DECLS + "fn main() -> i64:\n    val k = Keeper(b: plain())\n    {stmt}\n    G\n")
+
+fn value(body: text) -> text:
+    call_root_run(DECLS + "fn code(a: [i64]) -> i64:\n    var n = 0\n    for x in a:\n        n = n * 10 + x\n    n\n\nfn main() -> i64:\n    val k = Keeper(b: plain())\n    {body}\n")
+
+describe "HIR interpreter: a call at the root of a place runs once":
+    it "in every mutating list and dict method":
+        expect(calls("box().items.clear()")).to_equal("int:1")
+        expect(calls("box().d.remove(\"a\")")).to_equal("int:1")
+        expect(calls("box().items.extend([1])")).to_equal("int:1")
+        expect(calls("box().items.insert(0, 1)")).to_equal("int:1")
+        expect(calls("box().items.len()")).to_equal("int:1")
+        expect(calls("box().items.pop()")).to_equal("int:1")
+        expect(calls("box().items.push(4)")).to_equal("int:1")
+        expect(calls("box().items.remove(0)")).to_equal("int:1")
+        expect(calls("box().items.reverse()")).to_equal("int:1")
+        expect(calls("box().items.sort()")).to_equal("int:1")
+
+    it "behind struct fields and elements":
+        expect(calls("outer().box.items.push(4)")).to_equal("int:1")
+        expect(calls("outer().row.items.push(4)")).to_equal("int:1")
+        expect(calls("box().grid[0].push(4)")).to_equal("int:1")
+        expect(calls("boxes()[0].items.push(4)")).to_equal("int:1")
+        expect(calls("rows()[0].push(4)")).to_equal("int:1")
+        expect(calls("row().items.push(4)")).to_equal("int:1")
+
+    it "when the root is a nested, method or static call":
+        expect(calls("(if true: box() else: box()).items.push(4)")).to_equal("int:1")
+        expect(calls("k.me_too().held().items.push(4)")).to_equal("int:2")
+        expect(calls("k.held().items.push(4)")).to_equal("int:1")
+        expect(calls("grow(box().items)")).to_equal("int:1")
+        expect(calls("wrap(box()).items.push(4)")).to_equal("int:2")
+        expect(calls("Box.make().items.push(4)")).to_equal("int:1")
+        expect(calls("box().items.push(box().n)")).to_equal("int:2")
+        expect(calls("maybe().unwrap().items.push(4)")).to_equal("int:1")
+
+    it "in a user method":
+        expect(calls("outer().box.bump()")).to_equal("int:1")
+        expect(calls("box().bump()")).to_equal("int:1")
+        expect(calls("outer().row.bump()")).to_equal("int:1")
+        expect(calls("crates()[0].bump()")).to_equal("int:1")
+
+    it "in an assignment":
+        expect(calls("box().n = 5")).to_equal("int:1")
+        expect(calls("box().grid[0][0] = 5")).to_equal("int:1")
+        expect(calls("box().items[0] = 5")).to_equal("int:1")
+        expect(calls("row().items[0] = 5")).to_equal("int:1")
+
+    it "in a compound assignment":
+        expect(calls("outer().box.items[0] += 1")).to_equal("int:1")
+        expect(calls("box().d[\"a\"] += 1")).to_equal("int:1")
+        expect(calls("box().n += 1")).to_equal("int:1")
+        expect(calls("box().grid[0][0] += 1")).to_equal("int:1")
+        expect(calls("box().items[0] += 1")).to_equal("int:1")
+        expect(calls("outer().row.n += 1")).to_equal("int:1")
+
+    it "still changes the object the call handed out":
+        expect(value("k.held().items.push(4)\n    code(k.b.items)")).to_equal("int:3124")
+        expect(value("k.held().items[0] = 7\n    code(k.b.items)")).to_equal("int:712")
+        expect(value("k.held().grid[0][1] += 5\n    code(k.b.grid[0])")).to_equal("int:17")
+        expect(value("k.held().d[\"a\"] += 4\n    k.b.d[\"a\"]")).to_equal("int:5")
+
+    it "evaluates the assigned value before the target, as before":
+        expect(value("k.held().items[0] = G + 5\n    code(k.b.items)")).to_equal("int:512")
+
+    it "refuses a write that would only reach a copy of an existing struct":
+        expect(value("val r = row()\n    (if true: r else: r).items.push(4)\n    0")).to_start_with("err:")
+
+    it "runs the call once under a chain of changing methods":
+        expect(calls("box().items.push(4).push(5)")).to_equal("int:1")
+        expect(value("k.held().items.push(4).push(5)\n    code(k.b.items)")).to_equal("int:31245")
+
+val PLACES = """
+trait Poke:
+    me poke()
+
+struct Row:
+    n: i64
+    xs: [i64]
+
+    me bump():
+        self.n = self.n + 1
+
+impl Poke for Row:
+    me poke():
+        self.n = self.n + 10
+
+class Box:
+    r: Row
+    rs: [Row]
+    o: Row?
+    l: [i64]?
+
+class Keeper:
+    b: Box
+    row: Row
+
+    fn held() -> Box:
+        self.b
+
+    fn held_row() -> Row:
+        self.row
+
+fn one() -> Row:
+    Row(n: 1, xs: [1])
+
+fn keeper() -> Keeper:
+    Keeper(b: Box(r: one(), rs: [one()], o: Some(one()), l: Some([1])), row: one())
+
+struct Opt:
+    o: Row?
+
+"""
+
+fn place(body: text) -> text:
+    call_root_run(PLACES + "fn main() -> i64:\n    val k = keeper()\n    var n = Opt(o: Some(one()))\n    {body}\n")
+
+# interp_me_method_on_struct_field_of_a_call_loses_write_2026-12-24: held()
+# returns the class object itself, so its fields and elements are places.
+describe "HIR interpreter: a place inside the object a call returned":
+    it "keeps what a me method changed":
+        expect(place("k.held().r.bump()\n    k.b.r.n")).to_equal("int:2")
+        expect(place("k.held().rs[0].bump()\n    k.b.rs[0].n")).to_equal("int:2")
+        expect(place("k.held().r.poke()\n    k.b.r.n")).to_equal("int:11")
+
+    it "runs a me method of a returned struct on the temporary":
+        expect(place("k.held_row().bump()\n    k.row.n")).to_equal("int:1")
+        expect(place("k.held_row().xs.push(2)\n    k.row.xs.len()")).to_equal("int:1")
+
+describe "HIR interpreter: a place opened with !":
+    it "takes an assignment":
+        expect(place("n.o!.n = 9\n    n.o!.n")).to_equal("int:9")
+        expect(place("n.o!.n += 4\n    n.o!.n")).to_equal("int:5")
+        expect(place("n.o!.xs[0] = 7\n    n.o!.xs[0]")).to_equal("int:7")
+        expect(place("var v: Row? = Some(one())\n    v!.n = 3\n    v!.n")).to_equal("int:3")
+        expect(place("k.held().o!.n = 4\n    k.b.o!.n")).to_equal("int:4")
+
+    it "takes a mutating method":
+        expect(place("n.o!.xs.push(5)\n    n.o!.xs.len()")).to_equal("int:2")
+        expect(place("k.b.l!.push(5)\n    k.b.l!.len()")).to_equal("int:2")
+        expect(place("k.held().l!.push(5)\n    k.b.l!.len()")).to_equal("int:2")
+        expect(place("n.o!.bump()\n    n.o!.n")).to_equal("int:2")
+        expect(place("n.o.expect(\"none\").bump()\n    n.o!.n")).to_equal("int:2")
+        expect(place("n.o.unwrap().n = 7\n    n.o!.n")).to_equal("int:7")
+        expect(place("k.held().o!.bump()\n    k.b.o!.n")).to_equal("int:2")
+
+    it "leaves a copy made before the write alone":
+        expect(place("val before = n.o\n    n.o!.n = 9\n    before!.n")).to_equal("int:1")
+
+    it "still stops at an absent value":
+        expect(place("n.o = None\n    n.o!.n = 9\n    0")).to_start_with("err:")
+
+val MUTS = """
+var CALLS: i64 = 0
+
+fn grow(mut xs: [i64]):
+    xs.push(9)
+
+fn raise(mut r: Row):
+    r.n = r.n + 100
+
+fn both(mut r: Row, mut xs: [i64]):
+    r.n = r.n + xs.len()
+    xs.push(4)
+
+class Counter:
+    b: Box
+
+    fn next() -> Box:
+        CALLS = CALLS + 1
+        self.b
+
+    fn add(mut xs: [i64], n: i64):
+        xs.push(n)
+
+struct Shelf:
+    row: Row
+
+    fn get() -> Row:
+        self.row
+
+    fn push() -> Row:
+        self.row
+
+fn bump_all(mut xs: [i64]) -> i64:
+    xs.push(1)
+    xs.len()
+
+"""
+
+fn muts(body: text) -> text:
+    call_root_run(PLACES + MUTS + "fn main() -> i64:\n    val k = keeper()\n    val c = Counter(b: k.b)\n    {body}\n")
+
+# interp_mut_argument_behind_a_call_loses_write_2026-12-24: `mut` is the
+# caller's place all the way down, also inside the object a call returned.
+describe "HIR interpreter: a mut argument inside the object a call returned":
+    it "keeps the change to a list, a struct, an element and an opened optional":
+        expect(muts("grow(k.held().r.xs)\n    k.b.r.xs.len()")).to_equal("int:2")
+        expect(muts("raise(k.held().r)\n    k.b.r.n")).to_equal("int:101")
+        expect(muts("raise(k.held().rs[0])\n    k.b.rs[0].n")).to_equal("int:101")
+        expect(muts("grow(k.held().l!)\n    k.b.l!.len()")).to_equal("int:2")
+        expect(muts("raise(k.held().o.unwrap())\n    k.b.o!.n")).to_equal("int:101")
+        expect(muts("grow(k.held().o.expect(\"none\").xs)\n    k.b.o!.xs.len()")).to_equal("int:2")
+        expect(muts("k.b.o = nil\n    raise(k.held().o.expect(\"no row\"))\n    0")).to_equal("err:no row")
+
+    it "runs the call once and keeps two such arguments apart":
+        expect(muts("raise(c.next().r)\n    CALLS")).to_equal("int:1")
+        expect(muts("both(c.next().r, c.next().rs[0].xs)\n    CALLS * 1000 + k.b.r.n * 10 + k.b.rs[0].xs.len()")).to_equal("int:2022")
+        expect(muts("val j = keeper()\n    both(k.held().r, j.held().r.xs)\n    k.b.r.n * 100 + k.b.r.xs.len() * 10 + j.b.r.xs.len()")).to_equal("int:212")
+
+    it "keeps the change in a method argument and in a nested call":
+        expect(muts("c.add(k.held().r.xs, 7)\n    k.b.r.xs[1]")).to_equal("int:7")
+        expect(muts("c.add(k.held().r.xs, bump_all(k.held().rs[0].xs))\n    k.b.r.xs[1] * 10 + k.b.rs[0].xs.len()")).to_equal("int:22")
+
+    it "takes a user method named like an accessor for a call":
+        expect(muts("val s = Shelf(row: one())\n    s.get().xs.push(9)\n    s.push().xs.sort()\n    s.row.xs.len()")).to_equal("int:1")
+
+    it "leaves a returned struct to the call":
+        expect(muts("grow(k.held_row().xs)\n    k.row.xs.len()")).to_equal("int:1")
+
+    it "still reads and cuts such an argument when the parameter is not mut":
+        expect(muts("bump_all(k.held().r.xs[0..1])\n    k.b.r.xs.len()")).to_equal("int:1")
+        expect(muts("val f = \\n: n + 1\n    f(k.held().rs[0..1][k.b.r.n - 1].n)")).to_equal("int:2")
+        expect(muts("val f = \\n: n + 1\n    f(c.next().r.n) * 10 + CALLS")).to_equal("int:21")
+

@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 use super::super::{
-    eval_arg, eval_arg_usize, eval_array_all, eval_array_any, eval_array_filter, eval_array_find, eval_array_map,
+    eval_arg, eval_arg_int, eval_arg_usize, eval_array_all, eval_array_any, eval_array_filter, eval_array_find, eval_array_map,
     eval_array_reduce, eval_dict_filter, eval_dict_for_each, eval_dict_map_values, evaluate_expr, exec_function,
     instantiate_class, Enums, ImplMethods,
 };
 use crate::error::{codes, CompileError, ErrorContext};
+use crate::interpreter::interpreter_helpers::{index_out_of_bounds, normalize_index};
 use crate::value::{Env, Value};
 use simple_parser::ast::{Argument, ClassDef, Expr, FunctionDef};
 use std::collections::HashMap;
@@ -296,8 +297,8 @@ pub(crate) fn byte_array_fill_span(
     fill_span_range_check(dst.len(), dst_off, count)?;
     let (d, n) = (dst_off as usize, count as usize);
     let byte = match value {
-        Value::UInt { value, width: 8 } => u8::try_from(*value).ok(),
-        Value::Int(value) => u8::try_from(*value).ok(),
+        Value::UInt { value, .. } => Some(*value as u8),
+        Value::Int(value) => Some(*value as u8),
         _ => None,
     };
     match byte {
@@ -363,13 +364,99 @@ fn array_ndim(arr: &[Value]) -> i64 {
 /// method kernel.  Packed `[u8]` is deliberately widened only at this
 /// polymorphic boundary; callers that can retain byte semantics repack the
 /// result afterwards.
-fn generic_array_values(value: &Value) -> Option<Vec<Value>> {
+pub(crate) fn generic_array_values(value: &Value) -> Option<Vec<Value>> {
     match value {
         Value::Array(values) | Value::FrozenArray(values) => Some(values.to_vec()),
         Value::ByteArray(bytes) | Value::FrozenByteArray(bytes) => Some(Value::byte_array_values(bytes)),
         Value::FixedSizeArray { data, .. } => Some(data.clone()),
         _ => None,
     }
+}
+
+fn not_an_array_argument() -> CompileError {
+    CompileError::semantic_with_context(
+        "concat/extend/merge expects array argument",
+        ErrorContext::new()
+            .with_code(codes::TYPE_MISMATCH)
+            .with_help("concat/extend/merge expects an array argument"),
+    )
+}
+
+pub(crate) fn check_integer_items(items: &[Value]) -> Result<(), CompileError> {
+    match items.iter().find(|item| !matches!(item, Value::Int(_) | Value::UInt { .. })) {
+        None => Ok(()),
+        Some(wrong) => Err(CompileError::semantic_with_context(
+            format!("a list of integers takes only integers, got {}", wrong.type_name()),
+            ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+        )),
+    }
+}
+
+/// `extend`/`merge` on a packed `[u8]`. Packed bytes are appended in place;
+/// integers truncate modulo 256 into `u8`, matching `push` and compiled `[u8]`.
+/// Anything that is no integer is a type error, as in compiled code.
+pub(crate) fn byte_array_extend(bytes: &mut Vec<u8>, other: &Value) -> Result<Option<Vec<Value>>, CompileError> {
+    if let Value::ByteArray(more) | Value::FrozenByteArray(more) = other {
+        bytes.extend_from_slice(more);
+        return Ok(None);
+    }
+    let items = generic_array_values(other).ok_or_else(not_an_array_argument)?;
+    check_integer_items(&items)?;
+    for item in &items {
+        match item {
+            Value::UInt { value, .. } => bytes.push(*value as u8),
+            Value::Int(value) => bytes.push(*value as u8),
+            _ => unreachable!("check_integer_items verified every element is an integer"),
+        }
+    }
+    Ok(None)
+}
+
+/// `concat` on a list of floats: another element is a runtime type error, never
+/// a mixed list. An integer is not converted, as in compiled code.
+pub(crate) fn float_array_concat(
+    arr: &[Value],
+    other: &Value,
+    float_kind: Option<crate::value::FloatArrayKind>,
+) -> Result<Value, CompileError> {
+    let items = generic_array_values(other).ok_or_else(not_an_array_argument)?;
+    if let Some(wrong) = items.iter().find(|item| !matches!(item, Value::Float(_) | Value::Float32(_))) {
+        return Err(CompileError::semantic_with_context(
+            format!("a list of floats takes only floats (an integer is not converted), got {}", wrong.type_name()),
+            ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+        ));
+    }
+    let mut joined = arr.to_vec();
+    match float_kind {
+        Some(kind) => {
+            for item in items {
+                joined.push(kind.check_runtime_float_value(item)?);
+            }
+        }
+        None => joined.extend(items),
+    }
+    Ok(Value::array(crate::value::ArrayData::from(joined).with_float_kind(float_kind)))
+}
+
+/// Element equality for `contains` / `has` / `index_of` / `last_index_of`:
+/// bridges `nil` <-> `Option::None` and bare `x` <-> `Option::Some(x)` (one
+/// layer) while keeping strict `PartialEq` between unwrapped values (so
+/// `Int(1) != Float(1.0)` and `Some(None) != None`).
+fn array_elem_eq(a: &Value, b: &Value) -> bool {
+    if a.is_nil_like() || b.is_nil_like() {
+        return a.is_nil_like() && b.is_nil_like();
+    }
+    a.unwrap_option_payload() == b.unwrap_option_payload()
+}
+
+pub(crate) fn array_push_value_with_float_kind(
+    arr: &[Value],
+    item: Value,
+    float_kind: Option<crate::value::FloatArrayKind>,
+) -> Value {
+    let mut new_arr = arr.to_vec();
+    new_arr.push(item);
+    Value::array(crate::value::ArrayData::from(new_arr).with_float_kind(float_kind))
 }
 
 /// Search in index order without reversing or widening the receiver.
@@ -542,7 +629,7 @@ pub fn handle_array_methods(
         }
         "has" | "contains" => {
             let needle = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            Value::Bool(arr.contains(&needle))
+            Value::Bool(arr.iter().any(|item| array_elem_eq(item, &needle)))
         }
         "push" | "append" => {
             let item = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
@@ -635,22 +722,17 @@ pub fn handle_array_methods(
                 new_arr.extend(other_arr);
                 Value::array(new_arr)
             } else {
-                let ctx = ErrorContext::new()
-                    .with_code(codes::TYPE_MISMATCH)
-                    .with_help("concat/extend/merge expects an array argument");
-                return Err(CompileError::semantic_with_context(
-                    "concat/extend/merge expects array argument",
-                    ctx,
-                ));
+                return Err(not_an_array_argument());
             }
         }
         "insert" => {
-            let idx = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize;
             let item = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
             let mut new_arr = arr.to_vec();
-            if idx <= new_arr.len() {
-                new_arr.insert(idx, item);
+            if idx > new_arr.len() {
+                return Err(index_out_of_bounds(idx as i64, new_arr.len()));
             }
+            new_arr.insert(idx, item);
             Value::array(new_arr)
         }
         // Returns the REMOVED ELEMENT, not the mutated array. The mutation is
@@ -662,16 +744,12 @@ pub fn handle_array_methods(
         // `expect removed == 2`.
         // doc/08_tracking/bug/array_remove_returns_mutated_array_not_removed_element_2026-07-20.md
         "remove" => {
-            let idx = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize;
             let mut new_arr = arr.to_vec();
-            // Out of range is a no-op yielding Nil, mirroring `pop` on an empty
-            // array. Never a panic: `remove` on an out-of-range index would
-            // abort the whole interpreter.
-            if idx < new_arr.len() {
-                new_arr.remove(idx)
-            } else {
-                Value::Nil
+            if idx >= new_arr.len() {
+                return Err(index_out_of_bounds(idx as i64, new_arr.len()));
             }
+            new_arr.remove(idx)
         }
         "rev" | "reverse" => {
             let mut new_arr = arr.to_vec();
@@ -679,16 +757,13 @@ pub fn handle_array_methods(
             Value::array(new_arr)
         }
         "slice" => {
-            let start = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
-            let end = args
-                .get(1)
-                .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-                .transpose()?
-                .map(|v| v.as_int().unwrap_or(arr.len() as i64) as usize)
-                .unwrap_or(arr.len());
-            let end = end.min(arr.len());
-            let start = start.min(end);
-            Value::array(arr[start..end].to_vec())
+            // A negative bound counts from the end, as `arr[a:b]` and `rt_slice` do.
+            let len = arr.len() as i64;
+            let start = eval_arg(args, 0, Value::Int(0), env, functions, classes, enums, impl_methods)?;
+            let end = eval_arg(args, 1, Value::Int(len), env, functions, classes, enums, impl_methods)?;
+            let start = normalize_index(start.as_int().unwrap_or(0), len);
+            let end = normalize_index(end.as_int().unwrap_or(len), len).max(start);
+            Value::array(arr[start as usize..end as usize].to_vec())
         }
         "map" => {
             let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
@@ -774,9 +849,10 @@ pub fn handle_array_methods(
         "join" => {
             let sep =
                 eval_arg(args, 0, Value::text(""), env, functions, classes, enums, impl_methods)?.to_display_string();
-            // Byte-aware join: text-like items contribute raw bytes so
-            // mid-codepoint slice fragments (Value::StrBytes) reassemble and
-            // re-validate instead of being lossy-rendered to U+FFFD.
+            // Decision 39: join takes text elements only; non-text elements stop
+            // with the same error as the self-hosted interpreter and native lanes.
+            // Text-like items contribute raw bytes so mid-codepoint slice fragments
+            // (Value::StrBytes) reassemble without lossy U+FFFD replacement.
             let mut joined: Vec<u8> = Vec::new();
             for (i, v) in arr.iter().enumerate() {
                 if i > 0 {
@@ -784,7 +860,7 @@ pub fn handle_array_methods(
                 }
                 match v.text_bytes_view() {
                     Some(b) => joined.extend_from_slice(b),
-                    None => joined.extend_from_slice(v.to_display_string().as_bytes()),
+                    None => return Err(CompileError::runtime("join needs text elements")),
                 }
             }
             Value::text_from_bytes(joined)
@@ -801,7 +877,7 @@ pub fn handle_array_methods(
         }
         "index_of" | "last_index_of" => {
             let needle = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            array_lookup(method, arr.len(), |i| arr[i] == needle)
+            array_lookup(method, arr.len(), |i| array_elem_eq(&arr[i], &needle))
         }
         "sort" => {
             let mut new_arr = arr.to_vec();
@@ -821,6 +897,20 @@ pub fn handle_array_methods(
             // ordering) or a bool (true = a before b). Stable merge sort so a
             // comparator error propagates instead of panicking.
             let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+            // A call drops surplus arguments, so a key function with fewer than
+            // two parameters would silently produce a wrong order.
+            let param_count = match &func {
+                Value::Lambda { params, .. } => Some(params.len()),
+                Value::Function { def, .. } => Some(def.params.len()),
+                _ => None,
+            };
+            if let Some(n) = param_count {
+                if n < 2 {
+                    return Err(CompileError::semantic(
+                        "sort_by takes a comparison with two parameters, such as `\\x, y: x - y`; for a key function use sort_by_key of std.nogc_sync_mut.collection_helpers".to_string(),
+                    ));
+                }
+            }
             let mut items = arr.to_vec();
             let mut width = 1;
             while width < items.len() {
@@ -957,12 +1047,21 @@ pub fn handle_array_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
-                    }
-                    let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                        &captured,
+                        &params,
+                        std::slice::from_ref(item),
+                    );
+                    let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                        &body,
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     if !is_condition_present(&body, &pred) {
                         break;
                     }
@@ -981,13 +1080,22 @@ pub fn handle_array_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
                     if dropping {
-                        let mut local_env = Env::clone(&*captured);
-                        if let Some(param) = params.first() {
-                            local_env.insert(param.clone(), item.clone());
-                        }
-                        let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                        let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                            &captured,
+                            &params,
+                            std::slice::from_ref(item),
+                        );
+                        let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                            &body,
+                            &mut local_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
                         if !is_condition_present(&body, &pred) {
                             dropping = false;
                             result.push(item.clone());
@@ -1040,27 +1148,76 @@ pub fn handle_array_methods(
             max_val.cloned().unwrap_or(Value::Nil)
         }
         "count" => {
+            if args.len() != 1 {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::TYPE_MISMATCH)
+                    .with_help("pass a predicate function, such as `xs.count(\\x: x == value)`");
+                return Err(CompileError::semantic_with_context(
+                    "type error: count takes a predicate function; pass a function",
+                    ctx,
+                ));
+            }
             let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            if let Value::Lambda {
-                params,
-                body,
-                env: captured,
-            } = func
-            {
-                let mut count = 0i64;
-                for item in arr {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
+            match func {
+                Value::Lambda {
+                    params,
+                    body,
+                    env: captured,
+                } => {
+                    let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
+                    let mut count = 0i64;
+                    for item in arr {
+                        let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                            &captured,
+                            &params,
+                            std::slice::from_ref(item),
+                        );
+                        let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                            &body,
+                            &mut local_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
+                        if is_condition_present(&body, &pred) {
+                            count += 1;
+                        }
                     }
-                    let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
-                    if is_condition_present(&body, &pred) {
-                        count += 1;
-                    }
+                    Value::Int(count)
                 }
-                Value::Int(count)
-            } else {
-                Value::Int(arr.len() as i64)
+                Value::Function {
+                    ref def,
+                    ref captured_env,
+                    ..
+                } => {
+                    let mut count = 0i64;
+                    for item in arr {
+                        let mut call_env = Env::clone(captured_env);
+                        let pred = crate::interpreter::interpreter_call::exec_function_with_values(
+                            def,
+                            std::slice::from_ref(item),
+                            &mut call_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
+                        if pred.truthy() {
+                            count += 1;
+                        }
+                    }
+                    Value::Int(count)
+                }
+                _ => {
+                    let ctx = ErrorContext::new()
+                        .with_code(codes::TYPE_MISMATCH)
+                        .with_help("pass a predicate function, such as `xs.count(\\x: x == value)`");
+                    return Err(CompileError::semantic_with_context(
+                        "type error: count takes a predicate function, not a value; pass a function",
+                        ctx,
+                    ));
+                }
             }
         }
         "partition" => {
@@ -1073,12 +1230,21 @@ pub fn handle_array_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
-                    }
-                    let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                        &captured,
+                        &params,
+                        std::slice::from_ref(item),
+                    );
+                    let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                        &body,
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     if is_condition_present(&body, &pred) {
                         pass.push(item.clone());
                     } else {
@@ -1097,12 +1263,21 @@ pub fn handle_array_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
-                    }
-                    let key = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                        &captured,
+                        &params,
+                        std::slice::from_ref(item),
+                    );
+                    let key = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                        &body,
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     groups
                         .entry(key.to_key_string())
                         .or_insert_with(|| (key, Vec::new()))
@@ -1230,7 +1405,7 @@ pub fn handle_array_methods(
         }
         "fetch" => {
             // Get element at index with default value if out of bounds
-            let idx = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize;
             let default = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
             arr.get(idx).cloned().unwrap_or(default)
         }
@@ -1318,7 +1493,7 @@ pub fn handle_tuple_methods(
         "len" | "length" => Value::Int(tup.len() as i64),
         "is_empty" => Value::Bool(tup.is_empty()),
         "get" => {
-            let idx = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize;
             tup.get(idx).cloned().unwrap_or(Value::Nil)
         }
         "first" => tup.first().cloned().unwrap_or(Value::Nil),
@@ -1350,13 +1525,22 @@ pub fn handle_tuple_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 let mut result = Vec::new();
                 for item in tup {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
-                    }
-                    let mapped = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                        &captured,
+                        &params,
+                        std::slice::from_ref(item),
+                    );
+                    let mapped = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                        &body,
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     result.push(mapped);
                 }
                 Value::Tuple(result)
@@ -1466,7 +1650,7 @@ pub fn handle_byte_array_methods(
     if frozen
         && matches!(
             method,
-            "push" | "append" | "pop" | "insert" | "remove" | "clear" | "reverse" | "sort" | "extend"
+            "push" | "append" | "pop" | "insert" | "remove" | "clear" | "reverse" | "sort" | "extend" | "merge"
         )
     {
         let ctx = ErrorContext::new()
@@ -1505,6 +1689,12 @@ pub fn handle_byte_array_methods(
             };
             item == needle
         })));
+    }
+    if matches!(method, "extend" | "merge") {
+        let other = eval_arg(args, 0, Value::array(vec![]), env, functions, classes, enums, impl_methods)?;
+        let mut joined = bytes.to_vec();
+        let widened = byte_array_extend(&mut joined, &other)?;
+        return Ok(Some(widened.map_or_else(|| Value::byte_array(joined), Value::array)));
     }
     // `write_span` validates and yields the COUNT; the receiver write-back is
     // the caller's (`evaluate_method_call_with_self_update` tail / the place and
@@ -1789,6 +1979,7 @@ pub(crate) fn dict_read_method_on_values(
             map.get(&key)
                 .cloned()
                 .map(|stored| Value::unwrap_dict_entry(&key_val, stored))
+                .map(|stored| if method == "get" { some_result(stored) } else { stored })
                 .unwrap_or(default)
         }
         "keys" => {
@@ -1814,6 +2005,15 @@ pub(crate) fn dict_read_method_on_values(
         _ => return Ok(None),
     };
     Ok(Some(result))
+}
+
+/// `dict.get(k)` is a `T?` that is returned bare, except for a `Result`:
+/// `get(k)?.is_err()` must navigate to the `Result`, not return its `Err`.
+fn some_result(value: Value) -> Value {
+    match &value {
+        Value::Enum { enum_name, .. } if enum_name == "Result" => Value::some(value),
+        _ => value,
+    }
 }
 
 /// Handle Dict methods
@@ -1858,7 +2058,7 @@ pub fn handle_dict_methods(
                 }
             }
             stored
-                .map(|stored| Value::unwrap_dict_entry(&key_val, stored))
+                .map(|stored| some_result(Value::unwrap_dict_entry(&key_val, stored)))
                 .unwrap_or(Value::Nil)
         }
         // `keys`/`values`/`entries` all iterate in INSERTION order through
@@ -2096,13 +2296,17 @@ pub fn handle_dict_methods(
                         body,
                         env: captured,
                     } => {
-                        // Call the lambda
-                        let mut local_env = Env::clone(captured);
-                        for (i, param) in params.iter().enumerate() {
-                            let arg_val = eval_arg(args, i, Value::Nil, env, functions, classes, enums, impl_methods)?;
-                            local_env.insert(param.clone(), arg_val);
-                        }
-                        let result = evaluate_expr(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                        let result = crate::interpreter::interpreter_call::exec_lambda(
+                            params,
+                            body,
+                            args,
+                            env,
+                            &mut Env::clone(captured),
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
                         return Ok(Some(result));
                     }
                     Value::Constructor { class_name } => {

@@ -1,0 +1,159 @@
+# @cover src/compiler/10.frontend/desugar/placeholder_lambda.spl
+# @req REQ-COMPILER-FRONTEND-001
+"""
+# Nested interpolated call placeholder handling
+
+Bug: `placeholder_lambda_as_fn_param_callback_unevaluated_2026-07-20`
+
+Verifies:
+1. Higher-order calls taking interpolated templates with nested ordinary calls
+   (`map("b:{wrap(str(_1), 5)}")`, `map("b:{wrap(str(_), 5)}")`, two-hole
+   templates with arithmetic + nested calls) produce a single outer lambda and
+   evaluate end-to-end.
+2. Expressions mixing an outer placeholder with an interpolated call placeholder
+   (`map(wrap("b:{str(_1)}", _1))`, `if _1 > 7: "big:{wrap(str(_1), 5)}" else: ...`,
+   `"{_1}=" + wrap(str(_1), 2)`, multi-parameter `apply_two(wrap("a={_2}", _1), ...)`,
+   and `val` initializers) defer Pass-1 wrapping until template expansion so no
+   inner `_` / `_N` leaks unbound.
+3. Nested higher-order calls across outer and inner templates
+   (`[[1, 2], [3]].map(_1.map("v={_1 + 10}").join(","))`) bind each scope cleanly.
+4. Pipe RHS placeholders inside interpolation holes (`"p={5 |> (_1 * 3)}"`) and
+   pipes into placeholder templates (`5 |> "p={wrap(str(_1), 2)}"`) bind cleanly.
+5. `placeholder_in_template_text` ignores escaped `{{_1}}` braces and quoted
+   non-template `"_"` separators while detecting nested `"inner:{str(_1)}"` templates.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.core.ast.{ast_reset}
+use compiler.core.ast_expr.{
+    EXPR_CALL, EXPR_METHOD_CALL, EXPR_LAMBDA, EXPR_INTERPOLATED_STRING,
+    expr_count, expr_owner_tag, expr_owner_str, expr_owner_args, expr_owner_left, expr_owner_len
+}
+use compiler.frontend.core.frontend.{core_frontend_parse_reset}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.desugar.placeholder_lambda.{placeholder_in_template_text}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val OB = "{"
+val CB = "}"
+
+fn run_pure_simple(name: text, src: text) -> text:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse_error: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(parsed)
+    if lowering.errors.len() > 0:
+        var msgs: [text] = []
+        for e in lowering.errors:
+            msgs.push(e.message)
+        return "hir_error: " + msgs.join("; ")
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(hir, none, {name: hir}):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "{n}"
+        case Ok(BackendResult.Value(v)): "{v}"
+        case Ok(_): "no value"
+        case Err(e):
+            "runtime_error: " + e.message
+
+fn method_arg_tag(method_name: text, arg_idx: i64) -> i64:
+    var i = 0
+    while i < expr_count():
+        if expr_owner_tag(i) == EXPR_METHOD_CALL and expr_owner_str(i) == method_name:
+            val args = expr_owner_args(i)
+            if arg_idx < args.len():
+                return expr_owner_tag(args[arg_idx])
+        i = i + 1
+    -1
+
+val HELPERS = """fn wrap(s: text, width: i64) -> text:
+    "<" + s + ":" + "{width}" + ">"
+
+fn dbl(n: i64) -> i64:
+    n * 2
+
+fn sum2(a: i64, b: i64) -> i64:
+    a + b
+"""
+
+describe "nested interpolated call placeholder handling":
+    it "evaluates numbered and unnumbered placeholders inside nested interpolated calls":
+        val src = HELPERS +
+            "fn main() -> text:\n" +
+            "    val a = [7, 8].map(\"b:" + OB + "wrap(\"" + OB + "_1" + CB + "\", 5)" + CB + "\").join(\",\")\n" +
+            "    val b = [7, 8].map(\"b:" + OB + "wrap(_1.to_text(), 5)" + CB + "\").join(\",\")\n" +
+            "    val c = [7, 8].map(\"b:" + OB + "wrap(_.to_text(), 5)" + CB + "\").join(\",\")\n" +
+            "    val d = [7].map(\"" + OB + "sum2(_1 + 1, 2)" + CB + "/" + OB + "wrap(_1.to_text(), 1)" + CB + "\")[0]\n" +
+            "    val e = [7].map(\"" + OB + "sum2(_ + 1, 2)" + CB + "/" + OB + "wrap(_.to_text(), 1)" + CB + "\")[0]\n" +
+            "    val xs = [1, 2, 3]\n" +
+            "    val f = \"n=" + OB + "xs.map(_1 * 2).len()" + CB + "\"\n" +
+            "    a + \"|\" + b + \"|\" + c + \"|\" + d + \"|\" + e + \"|\" + f\n"
+        expect(run_pure_simple("ph_nested_interp_calls", src)).to_equal(
+            "b:<7:5>,b:<8:5>|b:<7:5>,b:<8:5>|b:<7:5>,b:<8:5>|10/<7:1>|10/<7:1>|n=3"
+        )
+
+    it "defers Pass-1 wrapping when outer placeholders mix with interpolated call placeholders":
+        val src = HELPERS +
+            "fn main() -> text:\n" +
+            "    val a = [7, 8].map(wrap(\"b:" + OB + "_1.to_text()" + CB + "\", _1)).join(\",\")\n" +
+            "    val b = [6, 8].map(if _1 > 7: \"big:" + OB + "wrap(_1.to_text(), 5)" + CB + "\" else: \"small:" + OB + "_1" + CB + "\").join(\",\")\n" +
+            "    val c = [7].map(\"" + OB + "_1" + CB + "=\" + wrap(_1.to_text(), 2))[0]\n" +
+            "    val d = [(\"hi\", 3)].map(wrap(\"a=" + OB + "_1.0" + CB + "\", _1.1))[0]\n" +
+            "    val fn_val = if _1 > 0: \"v:" + OB + "dbl(_1)" + CB + "\" else: \"zero\"\n" +
+            "    a + \"|\" + b + \"|\" + c + \"|\" + d + \"|\" + fn_val(7)\n"
+
+        ast_reset()
+        expect(core_frontend_parse_reset(src, "ph_mixed_core.spl")).to_equal(true)
+        expect(method_arg_tag("map", 0)).to_equal(EXPR_LAMBDA)
+
+        ast_reset()
+        val _m = parse_and_build_module_scoped(src, "ph_mixed_driver.spl", false)
+        expect(method_arg_tag("map", 0)).to_equal(EXPR_LAMBDA)
+
+        expect(run_pure_simple("ph_mixed_outer_and_tpl", src)).to_equal(
+            "<b:7:7>,<b:8:8>|small:6,big:<8:5>|7=<7:2>|<a=hi:3>|v:14"
+        )
+
+        # Outside a higher-order callee, Decision 27 keeps non-bare placeholder args refused
+        val refused_src = HELPERS +
+            "fn main() -> text:\n" +
+            "    val fn_bad = wrap(\"v:" + OB + "_1.to_text()" + CB + "\", _1 + 1)\n" +
+            "    \"ok\"\n"
+        expect(run_pure_simple("ph_mixed_refused", refused_src)).to_contain("E-HIR-PLACEHOLDER-002")
+
+    it "binds nested higher-order calls with inner templates inside outer higher-order calls":
+        val src = "fn main() -> text:\n" +
+            "    val groups = [[1, 2], [3]]\n" +
+            "    val a = groups.map(_1.map(\"v=" + OB + "_1 + 10" + CB + "\").join(\",\")).join(\"|\")\n" +
+            "    val b = [1, 2].map(\"g=" + OB + "_1" + CB + ":\" + [10, 20].map(\"k=" + OB + "_1 + 1" + CB + "\").join(\",\")).join(\";\")\n" +
+            "    a + \"/\" + b\n"
+        expect(run_pure_simple("ph_nested_ho_tpl", src)).to_equal(
+            "v=11,v=12|v=13/g=1:k=11,k=21;g=2:k=11,k=21"
+        )
+
+    it "binds pipe RHS placeholders inside interpolation holes and pipes into templates":
+        val src = HELPERS +
+            "fn main() -> text:\n" +
+            "    val a = \"p=" + OB + "5 |> (_1 * 3)" + CB + "\"\n" +
+            "    val b = 5 |> \"q=" + OB + "dbl(_1)" + CB + "\"\n" +
+            "    val c = [3, 4].map(\"r=" + OB + "(0.._1).len()" + CB + "\").join(\",\")\n" +
+            "    a + \"|\" + b + \"|\" + c\n"
+        expect(run_pure_simple("ph_pipe_and_range_interp", src)).to_equal(
+            "p=15|q=10|r=3,r=4"
+        )
+
+    it "distinguishes real template placeholders from escaped braces and quoted separators":
+        expect(placeholder_in_template_text("hello " + OB + OB + "_1" + CB + CB)).to_equal(false)
+        expect(placeholder_in_template_text("x=" + OB + "xs.join(\"_\")" + CB)).to_equal(false)
+        expect(placeholder_in_template_text("x=" + OB + "ch == '_'" + CB)).to_equal(false)
+        expect(placeholder_in_template_text("v=" + OB + "_1" + CB)).to_equal(true)
+        expect(placeholder_in_template_text("b:" + OB + "wrap(_.to_text(), 5)" + CB)).to_equal(true)
+        expect(placeholder_in_template_text("outer:" + OB + "wrap(\"inner:" + OB + "_1" + CB + "\", 5)" + CB)).to_equal(true)

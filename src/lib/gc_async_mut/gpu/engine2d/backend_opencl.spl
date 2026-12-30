@@ -12,7 +12,7 @@ use std.gpu.engine2d.sffi_opencl.{OpenClFfi}
 use std.gpu.engine2d.helpers_text.{text_blit_buffer, TextBlitCache}
 use std.common.gpu.font_atlas_composite.{font_atlas_composite_opencl_source, font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity}
 use std.common.crypto.sha256.{sha256_text}
-use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_render_batch_atlas_owner_identity}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_atlas_pixel_count, font_render_batch_atlas_owner_identity}
 use std.gpu.engine2d.backend_emu.{
     emu_draw_ellipse, emu_draw_ellipse_filled,
     emu_draw_arc, emu_draw_bezier,
@@ -36,20 +36,34 @@ extern fn rt_ptr_write_u8(addr: i64, offset: i64, value: i64)
 @unsafe(reason: "nonnull caller-owned host buffer with checked eight-byte offset", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
 
+val OPENCL_MAX_FRAMEBUFFER_DIM: i64 = 32768
+val OPENCL_MAX_FRAMEBUFFER_PIXELS: i64 = 100000000
+val OPENCL_MAX_ALLOC_BYTES: i64 = 400000000
+
 fn opencl_host_alloc(size: i64) -> i64:
+    if size <= 0 or size > OPENCL_MAX_ALLOC_BYTES:
+        return 0
     rt_alloc(size)
 
 fn opencl_host_free(ptr: i64, size: i64):
+    if ptr <= 0:
+        return
     rt_free(ptr)
 
 fn opencl_host_read_i32(addr: i64, offset: i64) -> i32:
+    if addr <= 0 or offset < 0:
+        return 0
     rt_ptr_read_i32(addr, offset)
 
 fn opencl_host_write_u8(addr: i64, offset: i64, value: i64):
+    if addr <= 0 or offset < 0:
+        return
     unsafe(capabilities: [ffi, raw_ptr]):
         rt_ptr_write_u8(addr, offset, value)
 
 fn opencl_host_write_i64(addr: i64, offset: i64, value: i64):
+    if addr <= 0 or offset < 0:
+        return
     unsafe(capabilities: [ffi, raw_ptr]):
         rt_ptr_write_i64(addr, offset, value)
 
@@ -268,10 +282,15 @@ fn opencl_font_atlas_dirty_upload_bytes(batch: FontRenderBatch, current_generati
             return 0
         if rect.width > batch.atlas_width - rect.atlas_x or rect.height > batch.atlas_height - rect.atlas_y:
             return 0
-        bytes = bytes + _i64(rect.width) * _i64(rect.height) * 4
+        val rect_bytes = _i64(rect.width) * _i64(rect.height) * 4
+        if rect_bytes <= 0 or rect_bytes > OPENCL_MAX_ALLOC_BYTES or bytes > OPENCL_MAX_ALLOC_BYTES - rect_bytes:
+            return 0
+        bytes = bytes + rect_bytes
     bytes
 
 fn _read_u32_pixels_from_host(ptr: i64, count: i32) -> [u32]:
+    if ptr <= 0 or count <= 0 or count.to_i64() > OPENCL_MAX_FRAMEBUFFER_PIXELS:
+        return []
     var out: [u32] = [0u32; count]
     var idx = 0
     while idx < count:
@@ -280,10 +299,17 @@ fn _read_u32_pixels_from_host(ptr: i64, count: i32) -> [u32]:
     out
 
 fn _write_u32_pixels_to_host(ptr: i64, pixels: [u32], count: i32):
-    var idx = 0
-    while idx < count:
+    if ptr <= 0 or count <= 0:
+        return
+    var safe_count = count.to_i64()
+    if safe_count > pixels.len().to_i64():
+        safe_count = pixels.len().to_i64()
+    if safe_count > OPENCL_MAX_FRAMEBUFFER_PIXELS:
+        return
+    var idx: i64 = 0
+    while idx < safe_count:
         val pixel = pixels[idx] as i64
-        val base = _i64(idx) * 4
+        val base = idx * 4
         opencl_host_write_u8(ptr, base, pixel & 0xFF)
         opencl_host_write_u8(ptr, base + 1, (pixel >> 8) & 0xFF)
         opencl_host_write_u8(ptr, base + 2, (pixel >> 16) & 0xFF)
@@ -364,7 +390,7 @@ class OpenClBackend:
         if self.initialized or self.owns_session:
             self.last_probe = _opencl_probe_failure("OpenCL backend already owns an active session", "opencl_context")
             return false
-        if width <= 0 or height <= 0:
+        if width <= 0 or height <= 0 or _i64(width) > OPENCL_MAX_FRAMEBUFFER_DIM or _i64(height) > OPENCL_MAX_FRAMEBUFFER_DIM or _i64(width) * _i64(height) > OPENCL_MAX_FRAMEBUFFER_PIXELS:
             self.last_probe = _opencl_probe_failure("invalid OpenCL framebuffer dimensions", "opencl_surface")
             self.initialized = false
             return false
@@ -478,12 +504,13 @@ class OpenClBackend:
             return false
         if w <= 0 or h <= 0:
             return true
-        val pixel_count = w * h
-        if pixel_count > pixels.len():
+        val pixel_count_i64 = _i64(w) * _i64(h)
+        if pixel_count_i64 <= 0 or pixel_count_i64 > OPENCL_MAX_FRAMEBUFFER_PIXELS or pixel_count_i64 > pixels.len().to_i64():
             return false
         if not self._ensure_device_current():
             return false
-        val image_bytes = _i64(pixel_count) * 4
+        val pixel_count = pixel_count_i64 as i32
+        val image_bytes = pixel_count_i64 * 4
         val host_pixels = opencl_host_alloc(image_bytes)
         val d_pixels = self.session.alloc(image_bytes)
         if host_pixels != 0 and d_pixels != 0:
@@ -534,7 +561,7 @@ class OpenClBackend:
         if not batch.valid or batch.atlas_width <= 0 or batch.atlas_height <= 0:
             return false
         val pixel_count_i64 = _i64(batch.atlas_width) * _i64(batch.atlas_height)
-        if pixel_count_i64 <= 0 or pixel_count_i64 > 2147483647 or batch.atlas_pixels.len() != pixel_count_i64:
+        if pixel_count_i64 <= 0 or pixel_count_i64 > OPENCL_MAX_FRAMEBUFFER_PIXELS or font_atlas_pixel_count(batch.atlas) != pixel_count_i64:
             return false
         val pixel_count = pixel_count_i64 as i32
         val required_bytes = pixel_count_i64 * 4
@@ -579,7 +606,7 @@ class OpenClBackend:
         val owner_matches = self.font_atlas_owner_identity == owner_identity
         if owner_matches and self.font_atlas_generation == batch.atlas_generation:
             return true
-        _write_u32_pixels_to_host(self.font_atlas_host_ptr, batch.atlas_pixels, pixel_count)
+        _write_u32_pixels_to_host(self.font_atlas_host_ptr, batch.atlas.pixels, pixel_count)
         val dirty_upload_bytes = opencl_font_atlas_dirty_upload_bytes(batch, self.font_atlas_generation, allocated or not owner_matches)
         if dirty_upload_bytes > 0:
             if self._write_font_atlas_dirty_rects(batch):
@@ -613,12 +640,15 @@ class OpenClBackend:
         var submitted: i64 = 0
         while submitted < batch.quads.len():
             val quad = batch.quads[submitted]
+            if (quad.width <= 0 or quad.height <= 0 or quad.atlas_x < 0 or quad.atlas_y < 0 or
+                quad.width > batch.atlas_width - quad.atlas_x or quad.height > batch.atlas_height - quad.atlas_y):
+                return submitted
             val rc = self.session.launch_font_atlas_composite_u32(
                 self.font_atlas_buffer,
                 self.d_framebuffer,
                 _i64(batch.atlas_width),
                 _i64(batch.atlas_height),
-                batch.atlas_pixels.len(),
+                font_atlas_pixel_count(batch.atlas),
                 _i64(quad.atlas_x),
                 _i64(quad.atlas_y),
                 _i64(quad.width),

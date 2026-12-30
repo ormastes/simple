@@ -1,0 +1,341 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+"""
+## Purpose and audience
+Regression specifications for the four live P1 BrowserSession bugs identified
+by the Fable PR Re-Audit (#18664, #18977, #18999, #19367):
+- Viewport resize invalidating cached animation viewport width and scheduling
+  CSS animation re-reconciliation, plus `render(width, height)` noting viewport
+  dimensions before initial `@media` height/orientation animation reconciliation.
+- History op queue upper-bound cap against hostile `history.__simple_ops.n`
+  DoS, `history.length`/`__simple_index` rollback on blocked `pushState`/
+  `replaceState`, and preserving `__simple_prior_state` when all queued ops
+  and the final op are blocked.
+- Draining deferred DOM callable listeners and honoring inline `on<event>`
+  attributes in `_css_fx_event_wanted`, plus waking `_next_timer_step_ms()`
+  for `pending_css_fx_events` (orphaned `transitioncancel`), `transitionrun`,
+  and CSS `animationstart`/`animationiteration` (including infinite animations).
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserResponse}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.types.js_types.{JsValue}
+
+fn _eval_text(session: BrowserSession, source: text) -> text:
+    match session.eval_script(source):
+        Ok(JsValue.String(v)): v
+        Ok(JsValue.Number(n)): "{n}"
+        Ok(JsValue.Boolean(b)): if b: "true" else: "false"
+        Ok(JsValue.Null): "null"
+        Ok(JsValue.Undefined): "undefined"
+        Ok(_): "[object]"
+        Err(e): "ERR:{e}"
+
+describe "BrowserSession P1 Fable regressions (#18664, #18999) viewport and animation reconcile":
+
+    it "invalidates stale animation viewport width and reconciles media animations on set_viewport_size":
+        step("Open a page with width and orientation @media rules and prime layout at 1280x720")
+        var session = BrowserSession.new()
+        val html = (
+            "<html><head><style>" +
+            "@keyframes pulse { from { opacity: 0 } to { opacity: 1 } }" +
+            "#box { width: 200px; height: 20px; }" +
+            "@media (max-width: 500px) and (orientation: portrait) {" +
+            "  #box { width: 80px; animation: pulse 100ms infinite; }" +
+            "}" +
+            "</style></head><body><div id='box'>hi</div><script>" +
+            "var log = [];" +
+            "var box = document.getElementById('box');" +
+            "box.addEventListener('animationstart', function(e) { log.push('start:' + e.animationName); });" +
+            "</script></body></html>"
+        )
+        expect(session.open_html("https://viewport.test/resize", html).is_ok()).to_equal(true)
+        expect(_eval_text(session, "getComputedStyle(box).width")).to_equal("200px")
+        val _ = session.advance_time(16)
+        expect(session.css_animation_instances.len()).to_equal(0)
+
+        step("Resize to 400x600 portrait: layout readback uses 400x600, not stale 1280x600")
+        session.set_viewport_size(400, 600)
+        expect(_eval_text(session, "getComputedStyle(box).width")).to_equal("80px")
+
+        step("advance_time reconciles @media animation rules after resize")
+        val _ = session.advance_time(32)
+        expect(session.css_animation_instances.len()).to_equal(1)
+        expect(_eval_text(session, "log.join(',')")).to_equal("start:pulse")
+
+    it "reconciles @media height/orientation animations on height-only resize":
+        step("Open at 600x400 landscape, then resize height to 600x800 portrait")
+        var session = BrowserSession.new()
+        val html = (
+            "<html><head><style>" +
+            "@keyframes tall { from { opacity: 0 } to { opacity: 1 } }" +
+            "#t { width: 50px; height: 50px; }" +
+            "@media (orientation: portrait) and (min-height: 700px) {" +
+            "  #t { animation: tall 100ms infinite; }" +
+            "}" +
+            "</style></head><body><div id='t'></div><script>" +
+            "var hits = [];" +
+            "document.getElementById('t').addEventListener('animationstart', function(e) { hits.push(e.animationName); });" +
+            "</script></body></html>"
+        )
+        expect(session.open_html("https://viewport.test/height", html).is_ok()).to_equal(true)
+        session.set_viewport_size(600, 400)
+        val _ = session.advance_time(16)
+        expect(session.css_animation_instances.len()).to_equal(0)
+
+        session.set_viewport_size(600, 800)
+        val _ = session.advance_time(32)
+        expect(session.css_animation_instances.len()).to_equal(1)
+        expect(_eval_text(session, "hits.join(',')")).to_equal("tall")
+
+    it "notes viewport dimensions in render(width, height) before initial @media animation reconcile":
+        step("Call render(400, 600) directly from default 1280x720 without prior set_viewport_size")
+        var session = BrowserSession.new()
+        val html = (
+            "<html><head><style>" +
+            "@keyframes port { from { opacity: 0 } to { opacity: 1 } }" +
+            "#p { width: 40px; height: 40px; }" +
+            "@media (orientation: portrait) and (max-height: 600px) {" +
+            "  #p { animation: port 200ms infinite; }" +
+            "}" +
+            "</style></head><body><div id='p'>p</div></body></html>"
+        )
+        expect(session.open_html("https://viewport.test/render", html).is_ok()).to_equal(true)
+        val _res = session.render(400, 600)
+        expect(session.viewport_width).to_equal(400)
+        expect(session.viewport_height).to_equal(600)
+        expect(session.css_animation_instances.len()).to_equal(1)
+        expect(session.css_animation_instances[0].name).to_equal("port")
+
+describe "BrowserSession P1 Fable regressions (#18977) history queue DoS and blocked state/length sync":
+
+    it "caps hostile history.__simple_ops.n without hanging and keeps state intact":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://app.test/home",
+            "<html><body><script>history.replaceState('safe', '');</script></body></html>"
+        ).is_ok()).to_equal(true)
+
+        step("Tamper __simple_ops.n to 1e9, Infinity, and NaN")
+        expect(_eval_text(session, "history.__simple_ops.n = 1000000000; 'ok'")).to_equal("ok")
+        expect(_eval_text(session, "String(history.__simple_ops.n)")).to_equal("0")
+        expect(_eval_text(session, "String(history.state)")).to_equal("safe")
+        expect(_eval_text(session, "String(history.length)")).to_equal("1")
+        expect(_eval_text(session, "history.__simple_ops.n = Infinity; 'ok'")).to_equal("ok")
+        expect(_eval_text(session, "String(history.__simple_ops.n)")).to_equal("0")
+        expect(_eval_text(session, "history.__simple_ops.n = NaN; 'ok'")).to_equal("ok")
+        expect(_eval_text(session, "String(history.state)")).to_equal("safe")
+
+    it "does not leak rejected state or desync history.length/index when multiple pushState calls are all blocked":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://app.test/home",
+            "<html><body><script>history.replaceState('good', '');</script></body></html>"
+        ).is_ok()).to_equal(true)
+
+        step("Issue two blocked cross-origin pushState calls in one turn")
+        expect(_eval_text(session,
+            "history.pushState('evil1', '', 'https://evil.test/1');" +
+            "history.pushState('evil2', '', 'https://evil.test/2'); 'ok'"
+        )).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/home")
+        expect(session.history.len()).to_equal(1)
+        expect(_eval_text(session, "String(history.state)")).to_equal("good")
+        expect(_eval_text(session, "String(history.length)")).to_equal("1")
+        expect(_eval_text(session, "String(history.__simple_index)")).to_equal("0")
+        expect(_eval_text(session, "history.go(-1); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/home")
+
+        step("Valid pushState followed by blocked pushState keeps the valid state and length")
+        expect(_eval_text(session,
+            "history.pushState('ok1', '', '/ok1');" +
+            "history.pushState('evil3', '', 'https://evil.test/3'); 'ok'"
+        )).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/ok1")
+        expect(session.history.len()).to_equal(2)
+        expect(_eval_text(session, "String(history.state)")).to_equal("ok1")
+        expect(_eval_text(session, "String(history.length)")).to_equal("2")
+        expect(_eval_text(session, "String(history.__simple_index)")).to_equal("1")
+
+        step("Blocked pushState followed by valid pushState preserves departing state on back")
+        expect(_eval_text(session,
+            "history.pushState('evil4', '', 'https://evil.test/4');" +
+            "history.pushState('ok2', '', '/ok2'); 'ok'"
+        )).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/ok2")
+        expect(session.history.len()).to_equal(3)
+        expect(_eval_text(session, "String(history.state)")).to_equal("ok2")
+        expect(_eval_text(session, "String(history.length)")).to_equal("3")
+        expect(session.go_back().is_ok()).to_equal(true)
+        expect(_eval_text(session, "String(history.state)")).to_equal("ok1")
+
+    it "reverts history.length, __simple_index and history.state on CSP sandbox blocked pushState":
+        var session = BrowserSession.new()
+        expect(session.begin_network_navigation("https://sandbox.test/app", "GET", "", "", "").is_ok()).to_equal(true)
+        val req = session.take_pending_request().unwrap()
+        expect(session.commit_network_response(BrowserResponse.create(
+            request_id: req.id,
+            kind: req.kind,
+            url: req.url,
+            status: 200,
+            headers: "Content-Security-Policy: sandbox allow-scripts allow-same-origin",
+            body: "<html><body><script>history.replaceState('init', '');</script></body></html>",
+            error: ""
+        )).is_ok()).to_equal(true)
+        expect(_eval_text(session, "history.pushState('blocked', '', '/moved'); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://sandbox.test/app")
+        expect(session.history.len()).to_equal(1)
+        expect(_eval_text(session, "String(history.state)")).to_equal("init")
+        expect(_eval_text(session, "String(history.length)")).to_equal("1")
+        expect(_eval_text(session, "String(history.__simple_index)")).to_equal("0")
+
+    it "does not leak a blocked replaceState into the previous entry via departing state":
+        step("Blocked replaceState followed by valid pushState keeps pre-turn state on entry 0")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://app.test/home",
+            "<html><body><script>history.replaceState('good', '');</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(_eval_text(session,
+            "history.replaceState('evil', '', 'https://evil.test/1');" +
+            "history.pushState('ok', '', '/ok'); 'ok'"
+        )).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/ok")
+        expect(session.history.len()).to_equal(2)
+        expect(_eval_text(session, "String(history.state)")).to_equal("ok")
+        expect(session.go_back().is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://app.test/home")
+        expect(_eval_text(session, "String(history.state)")).to_equal("good")
+
+        step("Valid replaceState -> blocked replaceState -> valid pushState keeps valid replaced state on entry 0")
+        expect(_eval_text(session,
+            "history.replaceState('mid', '', '/mid');" +
+            "history.replaceState('evil2', '', 'https://evil.test/2');" +
+            "history.pushState('ok2', '', '/ok2'); 'ok'"
+        )).to_equal("ok")
+        expect(session.go_back().is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://app.test/mid")
+        expect(_eval_text(session, "String(history.state)")).to_equal("mid")
+
+describe "BrowserSession P1 Fable regressions (#19367) CSS fx listener drain, inline handlers, and deadlines":
+
+    it "drains listeners added in a timer callback before firing CSS effect events":
+        var session = BrowserSession.new()
+        val html = (
+            "<html><head><style>" +
+            "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }" +
+            "#a { animation: fade 100ms 100ms 1; }" +
+            "</style></head><body><div id='a'>x</div><script>" +
+            "var log = [];" +
+            "var a = document.getElementById('a');" +
+            "setTimeout(function() {" +
+            "  a.addEventListener('animationstart', function(e) { log.push(e.type + ':' + e.animationName); });" +
+            "}, 100);" +
+            "</script></body></html>"
+        )
+        expect(session.open_html("https://fx.test/drain", html).is_ok()).to_equal(true)
+        val _ = session.advance_time(250)
+        expect(_eval_text(session, "log.join(',')")).to_equal("animationstart:fade")
+
+    it "dispatches inline HTML onanimationstart and onanimationiteration handlers without addEventListener":
+        var session = BrowserSession.new()
+        val html = (
+            "<html><head><style>" +
+            "@keyframes spin { from { opacity: 0 } to { opacity: 1 } }" +
+            "#s { animation: spin 100ms 2; }" +
+            "</style></head><body>" +
+            "<div id='s' onanimationstart=\"window.inlineLog.push('s:' + event.animationName + ':' + event.elapsedTime)\" " +
+            "onanimationiteration=\"window.inlineLog.push('i:' + event.animationName + ':' + event.elapsedTime)\">x</div>" +
+            "<script>window.inlineLog = [];</script>" +
+            "</body></html>"
+        )
+        expect(session.open_html("https://fx.test/inline", html).is_ok()).to_equal(true)
+        val _ = session.advance_time(300)
+        expect(_eval_text(session, "window.inlineLog.join(',')")).to_equal("s:spin:0,i:spin:0.1")
+
+    it "wakes advance_time for infinite animation iterations, transitionrun, and orphaned transitioncancel":
+        step("Infinite animation wakes for animationstart and iterations in order with setTimeout")
+        var session = BrowserSession.new()
+        val inf_html = (
+            "<html><head><style>" +
+            "@keyframes loop { from { opacity: 0 } to { opacity: 1 } }" +
+            "#inf { animation: loop 100ms infinite; }" +
+            "</style></head><body><div id='inf'>x</div><script>" +
+            "var log = [];" +
+            "var el = document.getElementById('inf');" +
+            "el.addEventListener('animationstart', function(e) { log.push('start:' + e.elapsedTime); });" +
+            "el.addEventListener('animationiteration', function(e) { log.push('iter:' + e.elapsedTime); });" +
+            "setTimeout(function() { log.push('t150'); }, 150);" +
+            "</script></body></html>"
+        )
+        expect(session.open_html("https://fx.test/inf", inf_html).is_ok()).to_equal(true)
+        val _ = session.advance_time(250)
+        expect(_eval_text(session, "log.join(',')")).to_equal("start:0,iter:0.1,t150,iter:0.2")
+
+        step("animationiteration-only listener still wakes without an animationstart listener")
+        var iter_only = BrowserSession.new()
+        val iter_html = (
+            "<html><head><style>" +
+            "@keyframes loop2 { from { opacity: 0 } to { opacity: 1 } }" +
+            "#i2 { animation: loop2 100ms infinite; }" +
+            "</style></head><body><div id='i2'>x</div><script>" +
+            "var log = [];" +
+            "document.getElementById('i2').addEventListener('animationiteration', function(e) { log.push('iter:' + e.elapsedTime); });" +
+            "</script></body></html>"
+        )
+        expect(iter_only.open_html("https://fx.test/iter-only", iter_html).is_ok()).to_equal(true)
+        val _ = iter_only.advance_time(250)
+        expect(_eval_text(iter_only, "log.join(',')")).to_equal("iter:0.1,iter:0.2")
+
+        step("transitionrun wakes before delay timeout and orphaned transitioncancel wakes before later timers")
+        var tr_sess = BrowserSession.new()
+        val tr_html = (
+            "<html><body><div id='b' style='width:10px;height:10px;transition:width 200ms linear 50ms'></div>" +
+            "<script>" +
+            "var log = [];" +
+            "var b = document.getElementById('b');" +
+            "b.addEventListener('transitionrun', function(e) { log.push('run'); });" +
+            "b.addEventListener('transitionstart', function(e) { log.push('start'); });" +
+            "b.addEventListener('transitioncancel', function(e) { log.push('cancel'); });" +
+            "</script></body></html>"
+        )
+        expect(tr_sess.open_html("https://fx.test/tr", tr_html).is_ok()).to_equal(true)
+        expect(_eval_text(tr_sess,
+            "getComputedStyle(b).width; b.style.width = '100px';" +
+            "setTimeout(function() { log.push('t20'); }, 20); 'armed'"
+        )).to_equal("armed")
+        val _ = tr_sess.advance_time(80)
+        expect(_eval_text(tr_sess, "log.join(',')")).to_equal("run,t20,start")
+
+        step("Cancel the transition so css_transitions is empty; orphaned transitioncancel wakes before t150")
+        expect(_eval_text(tr_sess,
+            "b.style.transition = 'none'; b.style.width = '10px'; getComputedStyle(b).width;" +
+            "setTimeout(function() { log.push('t150'); }, 70); 'cancelled'"
+        )).to_equal("cancelled")
+        expect(tr_sess.css_transitions.len()).to_equal(0)
+        val _ = tr_sess.advance_time(200)
+        expect(_eval_text(tr_sess, "log.join(',')")).to_equal("run,t20,start,cancel,t150")
+
+    it "tracks duplicate animation names on one element without stalling advance_time":
+        var session = BrowserSession.new()
+        val dup_html = (
+            "<html><head><style>" +
+            "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }" +
+            "#a { animation: fade 200ms infinite, fade 100ms infinite; }" +
+            "</style></head><body><div id='a'>x</div><script>" +
+            "var log = [];" +
+            "var a = document.getElementById('a');" +
+            "a.addEventListener('animationstart', function(e) { log.push('s:' + e.animationName + ':' + e.elapsedTime); });" +
+            "a.addEventListener('animationiteration', function(e) { log.push('i:' + e.animationName + ':' + e.elapsedTime); });" +
+            "setTimeout(function() { log.push('t250'); }, 250);" +
+            "</script></body></html>"
+        )
+        expect(session.open_html("https://fx.test/dup", dup_html).is_ok()).to_equal(true)
+        val _ = session.advance_time(350)
+        expect(_eval_text(session, "log.join(',')")).to_equal(
+            "s:fade:0,s:fade:0,i:fade:0.1,i:fade:0.2,i:fade:0.2,t250,i:fade:0.3"
+        )

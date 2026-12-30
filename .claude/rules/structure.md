@@ -24,7 +24,7 @@ doc/                # Documentation — each phase organized by feature domain
   05_design/<domain>/<topic>/   # Design by domain/topic
   06_spec/                # Specs — generated from sspec, mirrors test/ paths (DO NOT refactor)
   07_guide/<domain>/<topic>/    # Guides by domain/topic (+quick_reference/)
-  08_tracking/            # Bugs, tests, todos — auto-generated (DO NOT refactor)
+  08_tracking/            # Sharded bug/db/*.sdn (+ frozen bug_db.sdn), features, tests, todos (DO NOT refactor)
   09_report/              # Reports — temporal (DO NOT refactor)
   10_metrics/             # Metrics — auto-generated (DO NOT refactor)
   11_archive/             # Archived docs (DO NOT refactor)
@@ -51,15 +51,19 @@ bin/                # Binaries (bin/simple → release/<triple>/simple symlink)
   `--plan` prints a proposed (never-applied) file→subdirectory split for an
   over-limit directory; `--selftest` is fatal and runs before every scan.
 
-## Auto-Generated Docs
-| What | Where | When |
-|------|-------|------|
-| Feature test evidence | `build/tracking/spipe/feature.md`, `pending_feature.md`, `group/*.md` | Full test sweep |
+## Tracking DBs & Auto-Generated Docs (`doc/08_tracking/`)
+| What | Where | Seal / Mutation Contract |
+|------|-------|--------------------------|
+| Bug shards (canonical mutable) | `doc/08_tracking/bug/db/<bug_id>.sdn` | Exactly 1 `*.xxh3_*.csm` sidecar per shard (`reseal-sdn-crc32.shs`); overrides frozen `bug_db.sdn` on load (`src/lib/nogc_sync_mut/database/bug.spl`) |
+| Legacy bug DB (frozen forever) | `doc/08_tracking/bug/bug_db.sdn` | Frozen legacy + `.xxh3_*.csm` — NEVER append, edit, or prune; loaded with shard overrides for canonical totals |
+| Bug readable report | `doc/08_tracking/bug/recent_bugs.md` | Generated via `bin/simple bug-gen` |
+| Feature DB | `doc/08_tracking/feature/feature_db.sdn` | Frozen 27-col `features` + 8 `feature_*` v2 side tables (no `.csm` sidecar); NEVER renumber/delete IDs |
 | Canonical feature workflow reports | `doc/08_tracking/feature/feature.md`, `lifecycle_feature.md`, request/current/done lists | `bin/simple feature-gen` |
-| Test results | `doc/08_tracking/test/test_result.md` | Every test run |
-| Test DB | `doc/08_tracking/test/test_db.sdn` | Every test run |
-| TODOs | `doc/TODO.md` | `bin/simple todo-scan` |
-| Todo DB | `doc/08_tracking/todo/todo_db.sdn` | `bin/simple todo-scan` |
+| Feature test evidence | `build/tracking/spipe/feature.md`, `pending_feature.md`, `group/*.md` | Full test sweep |
+| Test results & Test DB | `doc/08_tracking/test/test_result.md`, `test_db.sdn` | Every test run |
+| Todo DB & readable view | `doc/08_tracking/todo/todo_db.sdn`, `doc/TODO.md` | Single `.xxh3_*.csm` sidecar (`reseal-sdn-crc32.shs`); NEVER renumber/delete numeric IDs |
+
+**Split-repo ownership (§6):** Compiler, toolchain, bootstrap seed, runtime, shared `src/lib/`, and `ormastes/simple`-owned P5 CI records stay in `ormastes/simple`; product-only items belong in their canonical satellite repo's `doc/08_tracking/` (`ormastes/simple-os`, `ormastes/simple-ide`, `ormastes/simple-browser`, `ormastes/simple-caret-suite`, `ormastes/simple-spostgre`, `ormastes/svllm`, `ormastes/simple-erp`, `ormastes/simple-payment`, `ormastes/simple-restaurant`, `ormastes/simple.nvim`). Migrate via `simple tracking migrate-repo` (`closed` + `*_disposition=superseded` tombstones with immutable 40-hex GitHub blob URLs; see `doc/07_guide/infra/tracking/repo_split_db_migration.md`).
 
 **In-development tag (`@tag:in-development`).** Specs/features marked
 in-development are expected to FAIL, are SKIPPED in whole-suite runs, and are

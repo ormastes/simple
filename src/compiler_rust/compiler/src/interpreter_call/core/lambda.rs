@@ -65,11 +65,6 @@ fn exec_lambda_impl(
         mark_nodes_locals, publish_and_repoint, refresh_live_bound_globals, sync_live_bound_globals,
     };
 
-    // The body's lexical caller for the private-fn call rule is where the
-    // lambda was written, not the frame invoking it.
-    let _closure_origin =
-        crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured_env);
-
     // Diagram tracing for lambda execution
     if diagram_sffi::is_diagram_enabled() {
         diagram_sffi::trace_call("<lambda>");
@@ -84,6 +79,7 @@ fn exec_lambda_impl(
         local_env.mark_local(param.clone());
     }
 
+    let mut bound_params: Vec<String> = Vec::with_capacity(args.len());
     for (arg_idx, arg) in args.iter().enumerate() {
         let val = match values.and_then(|v| v.get(arg_idx)) {
             Some(pre) => pre.clone(),
@@ -95,7 +91,9 @@ fn exec_lambda_impl(
         // Automatically await Promise arguments
         let val = await_value(val)?;
         if let Some(name) = &arg.name {
+            local_env.mark_local(name.clone());
             local_env.insert(name.clone(), val);
+            bound_params.push(name.clone());
         } else {
             if positional_idx >= params.len() {
                 let ctx = ErrorContext::new()
@@ -106,18 +104,23 @@ fn exec_lambda_impl(
                     ctx,
                 ));
             }
-            local_env.insert(params[positional_idx].clone(), val);
+            let param_name = &params[positional_idx];
+            local_env.insert(param_name.clone(), val);
+            bound_params.push(param_name.clone());
             positional_idx += 1;
         }
     }
 
     for param in params {
-        if !local_env.contains_key(param) {
+        if !bound_params.iter().any(|b| b == param) {
             local_env.insert(param.clone(), Value::Nil);
         }
     }
 
     call_env.release_scope();
+    // The body runs as the module that wrote it, not as the frame invoking
+    // it. The arguments above and the write-back below are the invoker's code.
+    let closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(captured_env);
     let _lambda_return_guard = crate::interpreter::push_current_fn_return_type(None);
     let _lambda_expected_guard = crate::interpreter::push_expected_target_type(None);
     let result = if let Expr::DoBlock(nodes) = body {
@@ -141,6 +144,7 @@ fn exec_lambda_impl(
     };
     drop(_lambda_expected_guard);
     drop(_lambda_return_guard);
+    drop(closure_origin);
     local_env.release_scope();
     sync_live_bound_globals(&local_env, call_env);
 
@@ -176,17 +180,27 @@ fn exec_lambda_impl(
                             if let Some(mut caller_val) = taken.or_else(|| call_env.get(caller_name).cloned()) {
                                 if merge_shared_collection_fields(&mut caller_val, callee_val) {
                                     call_env.insert(caller_name.clone(), caller_val);
+                                    if !call_env.is_local(caller_name) {
+                                        crate::interpreter::place::sync_module_global(call_env, caller_name);
+                                    }
                                 } else if took {
                                     call_env.restore_frame_owned(caller_name.clone(), caller_val);
                                 }
                             }
                         } else if matches!(
                             callee_val,
-                            Value::Array(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
+                            Value::Array(_)
+                                | Value::ByteArray(_)
+                                | Value::Dict(_)
+                                | Value::Object { .. }
+                                | Value::Tuple(_)
                         ) && call_env.contains_key(caller_name)
                         {
                             let new_val = callee_val.clone();
                             call_env.insert(caller_name.clone(), new_val);
+                            if !call_env.is_local(caller_name) {
+                                crate::interpreter::place::sync_module_global(call_env, caller_name);
+                            }
                         }
                     }
                 }
@@ -220,6 +234,9 @@ fn exec_lambda_impl(
                                         };
                                         if merged {
                                             call_env.insert(obj_name.clone(), obj_val);
+                                            if !call_env.is_local(obj_name) {
+                                                crate::interpreter::place::sync_module_global(call_env, obj_name);
+                                            }
                                         } else if took {
                                             call_env.restore_frame_owned(obj_name.clone(), obj_val);
                                         }
@@ -228,7 +245,11 @@ fn exec_lambda_impl(
                                 }
                             } else if matches!(
                                 callee_val,
-                                Value::Array(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
+                                Value::Array(_)
+                                    | Value::ByteArray(_)
+                                    | Value::Dict(_)
+                                    | Value::Object { .. }
+                                    | Value::Tuple(_)
                             ) {
                                 // Same dead-alias copy-on-write the named-fn
                                 // write-back had (function_exec.rs): with
@@ -242,6 +263,18 @@ fn exec_lambda_impl(
                                     Some(Value::Object { class, mut fields }) => {
                                         Arc::make_mut(&mut fields).insert(field.clone(), callee_val);
                                         call_env.insert(obj_name.clone(), Value::Object { class, fields });
+                                        if !call_env.is_local(obj_name) {
+                                            crate::interpreter::place::sync_module_global(call_env, obj_name);
+                                        }
+                                    }
+                                    Some(Value::ClassInstance(instance)) => {
+                                        instance.set_field(field.clone(), callee_val);
+                                        if took {
+                                            call_env.restore_frame_owned(
+                                                obj_name.clone(),
+                                                Value::ClassInstance(instance),
+                                            );
+                                        }
                                     }
                                     Some(other) if took => {
                                         call_env.restore_frame_owned(obj_name.clone(), other);

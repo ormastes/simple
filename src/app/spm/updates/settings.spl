@@ -1,0 +1,126 @@
+# reason: settings expose bounded day/hour counts and on/off switches
+#![allow(primitive_api)]
+# The `updates:` block of <config_dir>/config.sdn.
+#
+# A missing block or key keeps its default. An invalid value is an error: the
+# automatic path then stays silent and `spm app updates status` prints it.
+
+use app.spm.updates.types.{NoticePresentation, NotificationMode, UpdateSettings}
+
+val MAX_INTERVAL_HOURS: i64 = 8760
+val MAX_DAYS: i64 = 3650
+
+pub fn default_update_settings() -> UpdateSettings:
+    UpdateSettings(enabled: true, check_interval_hours: 24, notification: NotificationMode.Once,
+        reminder_days: 30, later_days: 30, presentation: NoticePresentation.Banner, allow_metered: false)
+
+pub fn notification_name(mode: NotificationMode) -> text:
+    match mode:
+        case NotificationMode.Off: "off"
+        case NotificationMode.Once: "once"
+        case NotificationMode.Repeat: "repeat"
+
+pub fn presentation_name(mode: NoticePresentation) -> text:
+    match mode:
+        case NoticePresentation.Banner: "banner"
+        case NoticePresentation.Dialog: "dialog"
+
+fn _strip_comment(raw: text) -> text:
+    val hash = raw.index_of("#") ?? -1
+    if hash >= 0:
+        return raw.substring(0, hash).trim()
+    raw.trim()
+
+fn _unquote(raw: text) -> text:
+    if raw.byte_len() >= 2 and raw.starts_with("\"") and raw.ends_with("\""):
+        return raw.substring(1, raw.byte_len() - 1)
+    raw
+
+fn _parse_switch(key: text, value: text) -> Result<bool, text>:
+    match value:
+        case "true": Ok(true)
+        case "false": Ok(false)
+        case _: Err("updates.{key}: expected true or false, got '{value}'")
+
+fn _parse_count(key: text, value: text, max: i64) -> Result<i64, text>:
+    val parsed = value.to_int() ?? 0
+    if parsed < 1 or parsed > max:
+        return Err("updates.{key}: expected 1..{max}, got '{value}'")
+    Ok(parsed)
+
+# Set one key. Shared by the file parser and `spm app updates configure`.
+pub fn apply_update_setting(current: UpdateSettings, key: text, value: text) -> Result<UpdateSettings, text>:
+    var out = current
+    match key:
+        case "enabled": out.enabled = _parse_switch(key, value)?
+        case "check_interval_hours": out.check_interval_hours = _parse_count(key, value, MAX_INTERVAL_HOURS)?
+        case "notification":
+            match value:
+                case "off": out.notification = NotificationMode.Off
+                case "once": out.notification = NotificationMode.Once
+                case "repeat": out.notification = NotificationMode.Repeat
+                case _: return Err("updates.notification: expected off, once or repeat, got '{value}'")
+        case "reminder_days": out.reminder_days = _parse_count(key, value, MAX_DAYS)?
+        case "later_days": out.later_days = _parse_count(key, value, MAX_DAYS)?
+        case "presentation":
+            match value:
+                case "banner": out.presentation = NoticePresentation.Banner
+                case "dialog": out.presentation = NoticePresentation.Dialog
+                case _: return Err("updates.presentation: expected banner or dialog, got '{value}'")
+        case "allow_metered": out.allow_metered = _parse_switch(key, value)?
+        case _: return Err("updates.{key}: unknown setting")
+    Ok(out)
+
+fn _is_indented(raw: text) -> bool:
+    raw.starts_with(" ") or raw.starts_with("\t")
+
+pub fn parse_update_settings(config_sdn: text) -> Result<UpdateSettings, text>:
+    var out = default_update_settings()
+    var in_block = false
+    for raw in config_sdn.replace("\r\n", "\n").split("\n"):
+        val line = _strip_comment(raw)
+        if line == "":
+            continue
+        if not _is_indented(raw):
+            in_block = line == "updates:"
+            continue
+        if not in_block:
+            continue
+        val sep = line.index_of(":") ?? -1
+        if sep <= 0:
+            return Err("updates: malformed line '{line}'")
+        val key = line.substring(0, sep).trim()
+        val value = _unquote(line.substring(sep + 1, line.byte_len()).trim())
+        out = apply_update_setting(out, key, value)?
+    Ok(out)
+
+pub fn render_update_settings(s: UpdateSettings) -> text:
+    [
+        "updates:",
+        "  enabled: {s.enabled}",
+        "  check_interval_hours: {s.check_interval_hours}",
+        "  notification: {notification_name(s.notification)}",
+        "  reminder_days: {s.reminder_days}",
+        "  later_days: {s.later_days}",
+        "  presentation: {presentation_name(s.presentation)}",
+        "  allow_metered: {s.allow_metered}"
+    ].join("\n") + "\n"
+
+# Replace (or append) only the `updates:` block; every other line is kept.
+pub fn replace_update_settings(config_sdn: text, s: UpdateSettings) -> text:
+    var kept: [text] = []
+    var in_block = false
+    for raw in config_sdn.replace("\r\n", "\n").split("\n"):
+        if raw.trim() != "" and not _is_indented(raw):
+            in_block = _strip_comment(raw) == "updates:"
+        if not in_block:
+            kept.push(raw)
+    var head = kept.join("\n")
+    while head.ends_with("\n"):
+        head = head.substring(0, head.byte_len() - 1)
+    if head.trim() == "":
+        return render_update_settings(s)
+    head + "\n" + render_update_settings(s)
+
+export default_update_settings, notification_name, presentation_name
+export apply_update_setting, parse_update_settings, render_update_settings, replace_update_settings

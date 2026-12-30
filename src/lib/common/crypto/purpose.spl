@@ -15,10 +15,12 @@ use std.common.hash.xxh3.{xxh3_128_hex}
 use std.common.binary_inspect.{hex_to_bytes}
 use std.common.crypto.blake3.{blake3_hash, blake3_hex}
 use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
-use std.common.crypto.constant_time.{black_box, constant_time_compare}
+use std.common.crypto.constant_time.{constant_time_compare, constant_time_compare_bytes}
 use std.common.crypto.aes_gcm.{aes256_gcm_encrypt, aes256_gcm_decrypt, AesGcmResult}
 use std.common.crypto.argon2.{argon2id_bytes}
+use std.common.account.kdf_profile.{account_kdf_profile}
 use std.common.crypto.hkdf.{hkdf_sha512}
+use std.common.jwt.encode.{base64url_decode_to_bytes}
 pub use std.common.crypto.purpose_release_stream.{
     TaggedDigest, tagged_digest_valid, tagged_digest_format, tagged_digest_parse,
     ReleaseDigest512, StreamingReleaseDigest512, streaming_release_digest_new,
@@ -36,16 +38,6 @@ pub use std.common.crypto.purpose_release_stream.{
 # ============================================================================
 # Helpers
 # ============================================================================
-
-fn _ct_bytes_equal(a: [u8], b: [u8]) -> bool:
-    if a.len() != b.len():
-        return false
-    var diff: i64 = 0
-    var i: u64 = 0
-    while i < a.len():
-        diff = diff | ((a[i] as i64) ^ (b[i] as i64))
-        i = i + 1
-    black_box(diff) == 0
 
 fn _push_u32_be(dst: [u8], value: i64) -> [u8]:
     var out = dst
@@ -156,7 +148,7 @@ pub fn content_identity_verify(expected: ContentIdentity256, bytes: [u8]) -> boo
     if expected.digest.len() != 32:
         return false
     val actual = blake3_hash(bytes)
-    _ct_bytes_equal(expected.digest, actual)
+    constant_time_compare_bytes(expected.digest, actual)
 
 # ============================================================================
 # 3. Release / Firmware Digest & Manifest (re-exported from purpose_release_stream)
@@ -197,7 +189,7 @@ pub fn sealer_new(
     start_counter: i64,
     max_messages: i64
 ) -> NonceCounterSealer:
-    val ok = (key.len() == 32) and (key_id != "") and (writer_id >= 0) and (start_counter >= 0) and (max_messages > start_counter)
+    val ok = (key.len() == 32) and (key_id != "") and (writer_id >= 0) and (writer_id <= 0xFFFFFFFF) and (start_counter >= 0) and (max_messages > start_counter)
     NonceCounterSealer(
         key: key,
         key_id: key_id,
@@ -227,7 +219,11 @@ pub fn sealer_seal(sealer: NonceCounterSealer, plaintext: [u8], aad: [u8]) -> Se
         return SealResult.Err(reason: "invalid sealer configuration")
     if sealer.key.len() != 32:
         return SealResult.Err(reason: "aes-256-gcm key must be 32 bytes")
-    if sealer.next_counter < 0 or sealer.next_counter >= sealer.max_messages:
+    if sealer.key_id == "":
+        return SealResult.Err(reason: "sealer key_id must not be empty")
+    if sealer.writer_id < 0 or sealer.writer_id > 0xFFFFFFFF:
+        return SealResult.Err(reason: "writer_id outside u32 nonce domain")
+    if sealer.max_messages <= 0 or sealer.next_counter < 0 or sealer.next_counter >= sealer.max_messages:
         return SealResult.Err(reason: "nonce counter exhausted; rotate key")
 
     val nonce = _derive_counter_nonce(sealer.writer_id, sealer.next_counter)
@@ -257,13 +253,14 @@ pub fn sealer_seal(sealer: NonceCounterSealer, plaintext: [u8], aad: [u8]) -> Se
         ciphertext: ct,
         tag: tag
     )
+    val next_counter = sealer.next_counter + 1
     val updated = NonceCounterSealer(
         key: sealer.key,
         key_id: sealer.key_id,
         writer_id: sealer.writer_id,
-        next_counter: sealer.next_counter + 1,
+        next_counter: next_counter,
         max_messages: sealer.max_messages,
-        valid: true
+        valid: next_counter < sealer.max_messages
     )
     SealResult.Ok(record: record, next_sealer: updated)
 
@@ -326,6 +323,22 @@ pub fn password_policy_default_v1() -> PasswordPolicyV1:
         max_lanes: 16
     )
 
+# The one cost of a login, for every server: the one of the accounts file. A
+# record with a higher cost cannot be read.
+pub fn password_policy_login_v1() -> PasswordPolicyV1:
+    val account = account_kdf_profile()
+    PasswordPolicyV1(
+        version: 19,
+        memory_kib: account.m_cost_kib,
+        time_cost: account.t_cost,
+        lanes: account.parallelism,
+        salt_bytes: 16,
+        tag_bytes: 32,
+        max_memory_kib: account.m_cost_kib,
+        max_time_cost: account.t_cost,
+        max_lanes: account.parallelism
+    )
+
 pub fn password_policy_validate(
     policy: PasswordPolicyV1,
     memory_kib: i64,
@@ -334,7 +347,11 @@ pub fn password_policy_validate(
     salt_len: i64,
     tag_len: i64
 ) -> PasswordPolicyCheckResult:
-    if lanes < policy.lanes or lanes > policy.max_lanes:
+    if policy.lanes < 1 or policy.time_cost < 1 or policy.memory_kib < 8 or policy.salt_bytes < 8 or policy.tag_bytes < 4:
+        return PasswordPolicyCheckResult.Err(reason: "invalid password policy minimum bounds")
+    if policy.max_lanes < policy.lanes or policy.max_time_cost < policy.time_cost or policy.max_memory_kib < policy.memory_kib:
+        return PasswordPolicyCheckResult.Err(reason: "invalid password policy upper bounds")
+    if lanes < policy.lanes or lanes > policy.max_lanes or lanes > 16777215:
         return PasswordPolicyCheckResult.Err(reason: "argon2id lanes outside policy bounds")
     if time_cost < policy.time_cost or time_cost > policy.max_time_cost:
         return PasswordPolicyCheckResult.Err(reason: "argon2id time_cost outside policy bounds")
@@ -410,51 +427,86 @@ pub fn password_hash_argon2id(
     val encoded = "$argon2id$v=19$m=" + policy.memory_kib.to_text() + ",t=" + policy.time_cost.to_text() + ",p=" + policy.lanes.to_text() + "$" + bytes_to_hex(salt) + "$" + bytes_to_hex(tag)
     PasswordHashResult.Ok(encoded: encoded)
 
+val _PASSWORD_WRONG: text = "password verification failed"
+
+# The time of a check without a record to check against: whoever measures must
+# not learn that there is no account, or none with a readable record.
+fn _password_reject(policy: PasswordPolicyV1, password: [u8], reason: text) -> PasswordVerifyResult:
+    if policy.lanes < 1 or policy.lanes > 16777215 or policy.time_cost < 1 or policy.memory_kib < 8 * policy.lanes or policy.tag_bytes < 4:
+        return PasswordVerifyResult.Rejected(reason: reason)
+    val salt = [0u8; 16]
+    val tag = argon2id_bytes(password, salt, policy.time_cost, policy.memory_kib, policy.lanes, policy.tag_bytes)
+    # Compared, so that no compiler can leave the work out.
+    if constant_time_compare_bytes(tag, salt):
+        return PasswordVerifyResult.Rejected(reason: "argon2id verification failed")
+    PasswordVerifyResult.Rejected(reason: reason)
+
+# Takes as long for "" or a damaged record as for a record of this policy. Pass
+# "" for an unknown name; do not skip the call.
 pub fn password_verify_argon2id(
     policy: PasswordPolicyV1,
     stored_record: text,
     password: [u8]
 ) -> PasswordVerifyResult:
     val parts = stored_record.split("$")
-    if parts.len() != 6:
-        return PasswordVerifyResult.Rejected(reason: "malformed argon2id record")
-    if parts[0] != "" or parts[1] != "argon2id":
-        return PasswordVerifyResult.Rejected(reason: "unsupported password hash algorithm")
-    val version = _purpose_parse_kv_uint(parts[2], "v=")
+    # "$argon2id$v=19$<costs>$<salt>$<tag>" in hex, or the form of the accounts
+    # file, "argon2id$<costs>$<salt>$<tag>" in base64url.
+    val of_account = parts.len() == 4 and parts[0] == "argon2id"
+    if parts.len() != 6 and not of_account:
+        return _password_reject(policy, password, "malformed argon2id record")
+    if not of_account and (parts[0] != "" or parts[1] != "argon2id"):
+        return _password_reject(policy, password, "unsupported password hash algorithm")
+    val version = if of_account: 19 else: _purpose_parse_kv_uint(parts[2], "v=")
     if version != 19:
-        return PasswordVerifyResult.Rejected(reason: "unsupported argon2id version")
+        return _password_reject(policy, password, "unsupported argon2id version")
 
-    val param_parts = parts[3].split(",")
+    val param_parts = parts[parts.len() - 3].split(",")
     if param_parts.len() != 3:
-        return PasswordVerifyResult.Rejected(reason: "malformed argon2id parameters")
+        return _password_reject(policy, password, "malformed argon2id parameters")
     val m_cost = _purpose_parse_kv_uint(param_parts[0], "m=")
     val t_cost = _purpose_parse_kv_uint(param_parts[1], "t=")
     val lanes = _purpose_parse_kv_uint(param_parts[2], "p=")
 
     if policy.max_lanes < 1 or policy.max_time_cost < 1 or policy.max_memory_kib < 8:
-        return PasswordVerifyResult.Rejected(reason: "invalid password policy upper bounds")
-    if lanes < 1 or lanes > policy.max_lanes:
-        return PasswordVerifyResult.Rejected(reason: "argon2id lanes outside policy bounds")
+        return _password_reject(policy, password, "invalid password policy upper bounds")
+    if lanes < 1 or lanes > policy.max_lanes or lanes > 16777215:
+        return _password_reject(policy, password, "argon2id lanes outside policy bounds")
     if t_cost < 1 or t_cost > policy.max_time_cost:
-        return PasswordVerifyResult.Rejected(reason: "argon2id time_cost outside policy bounds")
+        return _password_reject(policy, password, "argon2id time_cost outside policy bounds")
     if m_cost < 8 * lanes or m_cost > policy.max_memory_kib:
-        return PasswordVerifyResult.Rejected(reason: "argon2id memory_kib outside policy bounds")
+        return _password_reject(policy, password, "argon2id memory_kib outside policy bounds")
 
-    val salt = _purpose_decode_hex_u8(parts[4])
+    val salt = if of_account: base64url_decode_to_bytes(parts[2]) else: _purpose_decode_hex_u8(parts[4])
     if (salt.len() as i64) < 8:
-        return PasswordVerifyResult.Rejected(reason: "invalid or undersized argon2id salt")
-    val expected_tag = _purpose_decode_hex_u8(parts[5])
+        return _password_reject(policy, password, "invalid or undersized argon2id salt")
+    val expected_tag = if of_account: base64url_decode_to_bytes(parts[3]) else: _purpose_decode_hex_u8(parts[5])
     if (expected_tag.len() as i64) < 4 or (expected_tag.len() as i64) > 1024:
-        return PasswordVerifyResult.Rejected(reason: "invalid argon2id tag length")
+        return _password_reject(policy, password, "invalid argon2id tag length")
 
     val actual_tag = argon2id_bytes(password, salt, t_cost, m_cost, lanes, expected_tag.len() as i64)
     if actual_tag.len() != expected_tag.len():
         return PasswordVerifyResult.Rejected(reason: "argon2id verification failed")
-    if not _ct_bytes_equal(actual_tag, expected_tag):
-        return PasswordVerifyResult.Rejected(reason: "password verification failed")
+    if not constant_time_compare_bytes(actual_tag, expected_tag):
+        return PasswordVerifyResult.Rejected(reason: _PASSWORD_WRONG)
 
     val rehash = password_needs_rehash(policy, version, m_cost, t_cost, lanes) or ((salt.len() as i64) < policy.salt_bytes) or ((expected_tag.len() as i64) < policy.tag_bytes)
     PasswordVerifyResult.Matched(needs_rehash: rehash)
+
+# The check of a login, as a password worker makes it. Some(matches); "" (no such account, or it has no password) is
+# Some(false); None: the record cannot be read or has another cost than the
+# policy. All take the same time; a cheaper record would tell that it exists.
+# Matches or not is the whole answer.
+@allow(primitive_api)
+pub fn password_check_argon2id(policy: PasswordPolicyV1, stored_record: text, password: [u8]) -> Option<bool>:
+    val costs = "m=" + policy.memory_kib.to_text() + ",t=" + policy.time_cost.to_text() + ",p=" + policy.lanes.to_text() + "$"
+    if stored_record != "" and not stored_record.starts_with("argon2id$" + costs) and not stored_record.starts_with("$argon2id$v=19$" + costs):
+        # The full time all the same.
+        _password_reject(policy, password, "another cost")
+        return None
+    match password_verify_argon2id(policy, stored_record, password):
+        case PasswordVerifyResult.Matched(_): Some(true)
+        case PasswordVerifyResult.Rejected(reason):
+            if stored_record == "" or reason == _PASSWORD_WRONG: Some(false) else: None
 
 # ============================================================================
 # 5b. Domain-Separated HKDF-SHA-512 Session Key Derivation

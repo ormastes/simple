@@ -17,6 +17,8 @@ use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.mir.mir.*
 use compiler.backend.mir_to_llvm.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
+use plugins.backend_c.c_backend_translate.{MirToC}
+use plugins.backend_c.c_backend_translate_ops.*
 use std.io_runtime.{read_file_text}
 
 fn first_asm_template(src: text) -> text:
@@ -93,6 +95,14 @@ fn lower_inline_asm_mir(src: text) -> MirModule:
     var mir_lowering = MirLowering.new(hir.symbols)
     mir_lowering.lower_module(hir)
 
+fn variable_local_ids(function: MirFunction) -> [i64]:
+    var ids: [i64] = []
+    for local in function.locals:
+        match local.kind:
+            case LocalKind.Var: ids.push(local.id.id)
+            case _: pass
+    ids
+
 fn mir_metadata_score(mir: MirModule) -> i64:
     var score = 0
     var asm_output_local = -1
@@ -117,8 +127,9 @@ fn mir_metadata_score(mir: MirModule) -> i64:
                                 case _: pass
                     case MirInstKind.Copy(destination, source):
                         if source.id == asm_output_local and destination.id != asm_input_local:
-                            for local in function.locals:
-                                if local.id.id == destination.id and (local.name ?? "") == "output": score = score + 200
+                            # MIR names no source variable; `var output` is the only
+                            # variable of the program, so it is the only Var local.
+                            if variable_local_ids(function) == [destination.id]: score = score + 200
                     case _: pass
     score
 
@@ -192,13 +203,13 @@ describe "Flat AST bridge inline asm fidelity":
     it "retains clobbers ABI options and inout output through the typed bridge":
         # @req REQ-SSPEC-COMPILER
         step("retains clobbers ABI options and inout output through the typed bridge")
-        val src = "fn test(input: i64):\n    var output = 0\n    asm volatile(\"add {0}, {0}, 1\", inout(reg) input => output, clobber_abi(\"C\"), options(nostack, readonly))\n"
+        val src = "fn test(input: i64):\n    var output = 0\n    asm volatile(\"add {{0}}, {{0}}, 1\", inout(reg) input => output, clobber_abi(\"C\"), options(nostack, readonly))\n"
         expect(asm_metadata_score(src)).to_equal(190)  # oracle: 190 — named expected value from the requirement
 
     it "retains metadata and distinct inout expressions through MIR and LLVM backend":
         # @req REQ-SSPEC-COMPILER
         step("retains metadata and distinct inout expressions through MIR and LLVM backend")
-        val src = "fn test(input: i64):\n    var output = 0\n    asm volatile(\"add {0}, {0}, 1\", inout(reg) input => output, clobber_abi(\"C\"), options(nostack, readonly))\n"
+        val src = "fn test(input: i64):\n    var output = 0\n    asm volatile(\"add {{0}}, {{0}}, 1\", inout(reg) input => output, clobber_abi(\"C\"), options(nostack, readonly))\n"
         val mir = lower_inline_asm_mir(src)
         expect(mir_metadata_score(mir)).to_equal(390)  # oracle: 390 — named expected value from the requirement
         val llvm = MirToLlvm.create("test.inline.asm.metadata", CodegenTarget.X86_64, nil).translate_module(mir)
@@ -212,5 +223,5 @@ describe "Flat AST bridge inline asm fidelity":
     it "pairs duplicate-named inout operands by stable source index":
         # @req REQ-SSPEC-COMPILER
         step("pairs duplicate-named inout operands by stable source index")
-        val src = "fn test(left: i64, right: i64):\n    var first = 0\n    var second = 0\n    asm volatile(\"add {0}, {1}, 1\", io = inout(reg) left => first, io = inout(reg) right => second)\n"
+        val src = "fn test(left: i64, right: i64):\n    var first = 0\n    var second = 0\n    asm volatile(\"add {{0}}, {{1}}, 1\", io = inout(reg) left => first, io = inout(reg) right => second)\n"
         expect(mir_pair_identity_score(lower_inline_asm_mir(src))).to_equal(3)  # oracle: 3 — named expected value from the requirement

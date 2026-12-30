@@ -1,0 +1,139 @@
+# @cover src/plugins/backend_c/_CBackendTranslate/class_core.spl
+# @cover src/plugins/backend_c/_CBackendTranslate/instruction_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# C backend prevention: sanitized symbols, aligned Arg IDs, and typed record locals
+
+Prevention spec paired with `c_backend_named_module_param_record_spec.spl` for
+`c_backend_function_with_parameter_or_module_name_does_not_compile_2026-12-25`:
+- verifies `sanitize_c_name` strips dots, slashes, dashes, colons, `$`, and
+  leading digits;
+- verifies non-Unit functions with `LocalKind.Return` at `_l0` and
+  `LocalKind.Arg(0..N-1)` at `_l1.._lN` never redeclare `_l0` as a parameter
+  and never omit `_l1` from the signature;
+- verifies Unit-return functions with `LocalKind.Arg(0)` at `_l0` keep `_l0`
+  as the parameter without redeclaring it in the body;
+- verifies typed struct pointers are assigned via typed casts (`(Dist*)(void*)`)
+  and `get_operand_type` reads `local.id` rather than the `LocalId` wrapper.
+"""
+use std.spec.{describe, it, expect, step}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_types.{MirType, MirTypeKind, MirSignature, MirLocal, LocalId, LocalKind, MirTypeDef, MirTypeDefKind, MirFieldDef}
+use compiler.mir.mir_instruction_support.{BlockId, MirTerminator, MirOperand, MirOperandKind}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_graph.{MirModule, MirFunction, MirBlock, MirInst}
+use plugins.backend_c.c_backend_translate.{MirToC, sanitize_c_name}
+
+fn build_record_module() -> MirModule:
+    val dist_sym = SymbolId(id: 77)
+    val dist_ty = MirType(kind: MirTypeKind.Struct(dist_sym))
+    val dist_def = MirTypeDef(
+        symbol: dist_sym,
+        name: "Dist",
+        kind: MirTypeDefKind.Struct([
+            MirFieldDef(name: "meters", type_: MirType.i64(), offset: 0, has_bits_attr: false, bits_width: 0)
+        ]),
+        is_export_c: false,
+        export_name: ""
+    )
+    val non_void_fn = MirFunction(
+        symbol: SymbolId(id: 1),
+        name: "geo.unit.read_dist",
+        signature: MirSignature(params: [dist_ty], return_type: MirType.i64(), is_variadic: false),
+        locals: [
+            MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false),
+            MirLocal(id: LocalId(id: 1), name: Some("d"), type_: dist_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: LocalId(id: 2), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+        ],
+        blocks: [MirBlock(
+            id: BlockId.entry(),
+            label: Some("entry"),
+            instructions: [
+                MirInst(kind: MirInstKind.GetField(LocalId(id: 2), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 0), span: None)
+            ],
+            terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2)))))
+        )],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0,
+        nogc_strict: false
+    )
+    val void_fn = MirFunction(
+        symbol: SymbolId(id: 2),
+        name: "geo.unit.touch_dist",
+        signature: MirSignature(params: [dist_ty], return_type: MirType.unit(), is_variadic: false),
+        locals: [
+            MirLocal(id: LocalId(id: 0), name: Some("d"), type_: dist_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: LocalId(id: 1), name: None, type_: MirType.ptr(dist_ty, true), kind: LocalKind.Temp, is_ghost: false)
+        ],
+        blocks: [MirBlock(
+            id: BlockId.entry(),
+            label: Some("entry"),
+            instructions: [
+                MirInst(kind: MirInstKind.Alloc(LocalId(id: 1), dist_ty), span: None),
+                MirInst(kind: MirInstKind.Store(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)))), span: None)
+            ],
+            terminator: MirTerminator.Ret(None)
+        )],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0,
+        nogc_strict: false
+    )
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[non_void_fn.symbol] = non_void_fn
+    functions[void_fn.symbol] = void_fn
+    var types: Dict<SymbolId, MirTypeDef> = {}
+    types[dist_def.symbol] = dist_def
+    MirModule(name: "geo.unit", functions: functions, statics: {}, constants: {}, types: types)
+
+describe "C backend named-module and parameter prevention":
+    it "sanitizes punctuation and leading digits in C identifiers":
+        step("Exercise sanitize_c_name on dotted, hyphenated, path-like, and digit-led names")
+        expect(sanitize_c_name("a.b.c")).to_equal("a_b_c")
+        expect(sanitize_c_name("pkg/mod-v1::fn$1")).to_equal("pkg_mod_v1_fn_1")
+        expect(sanitize_c_name("0unit_value")).to_equal("_0unit_value")
+
+    it "aligns LocalKind.Arg IDs for both non-Unit and Unit functions and types Store operands":
+        step("Translate synthetic MIR module with Return=_l0/Arg(0)=_l1 and Unit Arg(0)=_l0")
+        val mod = build_record_module()
+        var translator = MirToC.create("geo.unit")
+        val cpp = translator.translate_module(mod)
+        val hdr = translator.build_header()
+
+        expect(cpp).to_contain("typedef struct Dist_s Dist;")
+        expect(cpp).to_contain("int64_t geo_unit_read_dist(Dist* _l1);")
+        expect(cpp).to_contain("int64_t geo_unit_read_dist(Dist* _l1) {")
+        expect(cpp).to_contain("void geo_unit_touch_dist(Dist* _l0);")
+        expect(cpp).to_contain("void geo_unit_touch_dist(Dist* _l0) {")
+        expect(cpp).to_contain("*(Dist**)_l1 = _l0;")
+        expect(cpp.contains("geo.unit.")).to_equal(false)
+        expect(hdr).to_contain("int64_t geo_unit_read_dist(Dist* _l1);")
+        expect(hdr).to_contain("void geo_unit_touch_dist(Dist* _l0);")

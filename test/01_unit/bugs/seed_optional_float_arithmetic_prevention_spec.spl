@@ -1,0 +1,81 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/operators.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: `f64?` and `f32?` arithmetic never computes on the Option heap word
+
+Complements `test/01_unit/bugs/seed_optional_float_arithmetic_spec.spl` for
+`seed_jit_optional_float_arithmetic_reads_option_word_2026-12-23`. Verifies:
+- `a.last()` into `f64?` with `if x.?: x + 5.0` is refused by strict JIT with
+  an optional-operand error (and falls back cleanly in default JIT to `8.1 true`),
+- `f32?` multiplication under `if x.?:` is likewise refused in strict JIT,
+- explicitly unwrapped `f64?` (`if val` and `??`) compiles and computes `8.1`
+  under strict JIT without falling back.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{dir_create_all, file_write, process_run}
+use app.io.sysinfo_ops.{getpid}
+
+val LAST_F64_SRC = r"""
+fn main():
+    val a: [f64] = [3.1]
+    val x: f64? = a.last()
+    if x.?:
+        val y = x + 5.0
+        print(y.to_text() + " " + (x > 2.0).to_text())
+"""
+
+val FIRST_F32_SRC = r"""
+fn main():
+    val a: [f32] = [2.5f32]
+    val x: f32? = a.first()
+    if x.?:
+        val y = x * 2.0f32
+        print(y.to_text())
+"""
+
+val UNWRAPPED_F64_SRC = r"""
+fn main():
+    val a: [f64] = [3.1]
+    val x: f64? = a.last()
+    val s1 = (x ?? 0.0) + 5.0
+    var s2 = 0.0
+    if val v = x:
+        s2 = v + 5.0
+    print(s1.to_text() + " " + s2.to_text())
+"""
+
+describe "optional float arithmetic guard prevention":
+    it "refuses un-unwrapped f64? from a.last() in strict JIT and computes 8.1 in interpreter":
+        val dir = "build/tmp/seed_opt_float_prev_" + getpid().to_text()
+        expect(dir_create_all(dir)).to_equal(true)
+        val src = dir + "/last_f64.spl"
+        expect(file_write(src, LAST_F64_SRC)).to_equal(true)
+
+        val (i_out, _i_err, i_code) = process_run("env", ["SIMPLE_EXECUTION_MODE=interpreter", simple_binary(), "run", src])
+        expect(i_code).to_equal(0)
+        expect(i_out.trim()).to_equal("8.1 true")
+
+        val (s_out, s_err, s_code) = process_run("env", ["SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", simple_binary(), "run", src])
+        expect(s_code != 0).to_equal(true)
+        expect((s_out + s_err).contains("cannot apply `Add` to an optional value")).to_equal(true)
+
+    it "refuses un-unwrapped f32? multiplication in strict JIT":
+        val dir = "build/tmp/seed_opt_float_prev_f32_" + getpid().to_text()
+        expect(dir_create_all(dir)).to_equal(true)
+        val src = dir + "/first_f32.spl"
+        expect(file_write(src, FIRST_F32_SRC)).to_equal(true)
+
+        val (s_out, s_err, s_code) = process_run("env", ["SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", simple_binary(), "run", src])
+        expect(s_code != 0).to_equal(true)
+        expect((s_out + s_err).contains("cannot apply `Mul` to an optional value")).to_equal(true)
+
+    it "accepts unwrapped f64? via coalesce and if-val in strict JIT":
+        val dir = "build/tmp/seed_opt_float_prev_ok_" + getpid().to_text()
+        expect(dir_create_all(dir)).to_equal(true)
+        val src = dir + "/unwrapped_f64.spl"
+        expect(file_write(src, UNWRAPPED_F64_SRC)).to_equal(true)
+
+        val (j_out, _j_err, j_code) = process_run("env", ["SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", simple_binary(), "run", src])
+        expect(j_code).to_equal(0)
+        expect(j_out.trim()).to_equal("8.1 8.1")

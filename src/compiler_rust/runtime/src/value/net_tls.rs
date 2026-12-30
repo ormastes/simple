@@ -305,6 +305,18 @@ fn tls_client_upgrade_registered(
     conn
 }
 
+fn runtime_text_utf8<'a>(val: crate::value::RuntimeValue) -> Option<&'a str> {
+    let (ptr, len) = runtime_text_ptr_len(val)?;
+    if len < 0 {
+        return None;
+    }
+    if ptr == 0 {
+        return if len == 0 { Some("") } else { None };
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    std::str::from_utf8(bytes).ok()
+}
+
 /// Wrap an already-connected plaintext TCP stream (`rt_io_tcp_connect*` handle)
 /// in a TLS client session after a STARTTLS exchange. On success the TCP handle
 /// is consumed and the result is a handle for `rt_tls_client_*`. Returns -1,
@@ -312,8 +324,7 @@ fn tls_client_upgrade_registered(
 /// TCP stream or the handshake fails.
 #[no_mangle]
 pub extern "C" fn rt_tls_client_upgrade_tcp(tcp_handle: i64, server_name: crate::value::RuntimeValue) -> i64 {
-    let Some((s_ptr, s_len)) = runtime_text_ptr_len(server_name) else { return -1; };
-    let sni_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(s_ptr as *const u8, s_len as usize)) };
+    let Some(sni_str) = runtime_text_utf8(server_name) else { return -1; };
     tls_client_upgrade_registered(tcp_handle, sni_str, None)
 }
 
@@ -352,10 +363,9 @@ fn register_tls_client_and_handshake(
 
 #[no_mangle]
 pub extern "C" fn rt_tls_client_connect(host: crate::value::RuntimeValue, port: i64) -> i64 {
-    let Some((ptr, len)) = runtime_text_ptr_len(host) else {
+    let Some(host_str) = runtime_text_utf8(host) else {
         return -1;
     };
-    let host_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr as *const u8, len as usize)) };
     tls_client_connect_impl_with_timeout(host_str, port, host_str, TLS_CLIENT_IO_TIMEOUT)
 }
 
@@ -365,10 +375,8 @@ pub extern "C" fn rt_tls_client_connect_with_sni(
     port: i64,
     server_name: crate::value::RuntimeValue,
 ) -> i64 {
-    let Some((h_ptr, h_len)) = runtime_text_ptr_len(host) else { return -1; };
-    let Some((s_ptr, s_len)) = runtime_text_ptr_len(server_name) else { return -1; };
-    let host_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(h_ptr as *const u8, h_len as usize)) };
-    let sni_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(s_ptr as *const u8, s_len as usize)) };
+    let Some(host_str) = runtime_text_utf8(host) else { return -1; };
+    let Some(sni_str) = runtime_text_utf8(server_name) else { return -1; };
     tls_client_connect_impl_with_timeout(host_str, port, sni_str, TLS_CLIENT_IO_TIMEOUT)
 }
 
@@ -379,10 +387,8 @@ pub extern "C" fn rt_tls_client_connect_address_with_sni_timeout(
     server_name: crate::value::RuntimeValue,
     timeout_ms: i64,
 ) -> i64 {
-    let Some((addr_ptr, addr_len)) = runtime_text_ptr_len(address) else { return -1; };
-    let Some((sni_ptr, sni_len)) = runtime_text_ptr_len(server_name) else { return -1; };
-    let address_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(addr_ptr as *const u8, addr_len as usize)) };
-    let sni_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(sni_ptr as *const u8, sni_len as usize)) };
+    let Some(address_str) = runtime_text_utf8(address) else { return -1; };
+    let Some(sni_str) = runtime_text_utf8(server_name) else { return -1; };
     let timeout = match tls_client_timeout_from_ms(timeout_ms) {
         Some(t) => t.min(TLS_CLIENT_IO_TIMEOUT),
         None => return -1,
@@ -396,6 +402,7 @@ pub extern "C" fn rt_tls_client_write(conn: i64, data: crate::value::RuntimeValu
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tls_client_write_timeout(
     conn: i64,
     data: crate::value::RuntimeValue,
@@ -601,9 +608,8 @@ fn parse_der_length(bytes: &[u8]) -> Option<(usize, usize)> {
 /// Try to interpret raw DER key bytes as a private key.
 /// Attempts PKCS8 first, then falls back to PKCS1 (RSA) and SEC1 (EC).
 fn parse_der_private_key(bytes: &[u8]) -> Result<rustls::pki_types::PrivateKeyDer<'static>, String> {
-    let owned = bytes.to_vec();
     // Try PKCS8 (most common for modern tooling)
-    let pkcs8 = rustls::pki_types::PrivatePkcs8KeyDer::from(owned.clone());
+    let pkcs8 = rustls::pki_types::PrivatePkcs8KeyDer::from(bytes.to_vec());
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8);
     // Validate by attempting to build a signing key — if that fails, try other formats.
     // rustls doesn't expose a cheap validation, so we try each variant and let
@@ -612,7 +618,6 @@ fn parse_der_private_key(bytes: &[u8]) -> Result<rustls::pki_types::PrivateKeyDe
     //
     // For now, return PKCS8 and let rustls validate during config build.
     // If users hit issues with PKCS1/SEC1 DER keys, extend the fallback here.
-    let _ = owned; // consumed by pkcs8 clone above
     Ok(key)
 }
 
@@ -630,6 +635,7 @@ pub extern "C" fn rt_tls_server_create_from_der(
         eprintln!("rt_tls_server_create_from_der: failed to read key_der as [u8]");
         return -1;
     };
+    let key_bytes = zeroize::Zeroizing::new(key_bytes); // wiped on every return
     if cert_bytes.is_empty() || key_bytes.is_empty() {
         eprintln!("rt_tls_server_create_from_der: cert_der or key_der is empty");
         return -1;
@@ -683,8 +689,7 @@ pub extern "C" fn rt_tls_server_create_on(
     cert_path: crate::value::RuntimeValue,
     key_path: crate::value::RuntimeValue,
 ) -> i64 {
-    let Some((host_ptr, host_len)) = runtime_text_ptr_len(host) else { return -1; };
-    let host_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(host_ptr as *const u8, host_len as usize)) };
+    let Some(host_str) = runtime_text_utf8(host) else { return -1; };
     tls_server_create_on_impl(host_str, port, cert_path, key_path)
 }
 
@@ -1270,5 +1275,18 @@ mod server_upgrade_tests {
         assert_eq!(wait_for_probe(plain, 1), 1, "peer EOF is Closed");
         assert!(rt_io_tcp_close(plain));
         assert!(rt_io_tcp_close(listener));
+    }
+
+    #[test]
+    fn invalid_utf8_text_arguments_return_minus_one() {
+        let bad = crate::value::rt_string_new([0xFFu8, 0xFEu8].as_ptr(), 2);
+        let ok = text("localhost");
+        assert_eq!(super::rt_tls_client_upgrade_tcp(-1, bad), -1);
+        assert_eq!(super::rt_tls_client_connect(bad, 443), -1);
+        assert_eq!(super::rt_tls_client_connect_with_sni(bad, 443, ok), -1);
+        assert_eq!(super::rt_tls_client_connect_with_sni(ok, 443, bad), -1);
+        assert_eq!(super::rt_tls_client_connect_address_with_sni_timeout(bad, 443, ok, 100), -1);
+        assert_eq!(super::rt_tls_client_connect_address_with_sni_timeout(ok, 443, bad, 100), -1);
+        assert_eq!(super::rt_tls_server_create_on(bad, 0, ok, ok), -1);
     }
 }

@@ -5,12 +5,14 @@ name: Phase Ladder
 # the default compiler (config/bootstrap.sdn `compiler: auto`) moves forward.
 #
 # Lanes: linux-x86_64, linux-aarch64, linux-riscv64 (cross + qemu-user),
-# darwin-arm64, darwin-x86_64, windows-x86_64, freebsd-x86_64 (VM).
+# darwin-arm64, windows-x86_64, windows-x86_64-msvc, freebsd-x86_64 (VM).
+# darwin-x86_64 is targeted by platform-wide-rc.yml: Homebrew has no Intel LLVM
+# bottle, so an Intel runner spends its whole job compiling LLVM.
 # freebsd-riscv64 has no hosted runner and climbs in a local QEMU guest (see the guide).
 # Guide: doc/07_guide/infra/toolchain/phase_ladder_ci.md
 on:
   push:
-    branches: ['release/**', release_phase3]
+    branches: [release_phase3]
     paths:
       - 'src/**'
       - 'scripts/bootstrap/**'
@@ -51,7 +53,7 @@ on:
         type: string
         default: ""
       rc_tag:
-        description: "Optional exact next numbered RC tag (must equal the next available tag)"
+        description: "Optional exact numbered RC tag (must be >= the next available immutable tag)"
         type: string
         default: ""
       windows_crash_capture:
@@ -78,9 +80,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Two chains: each rung waits for its whole previous rung, so the slow Intel
-  # macOS lane (2-3x the others per rung) climbs on its own and no longer holds
-  # every other lane back. A manual `lanes=` run uses the main chain only.
+  # Each rung waits for its whole previous rung.
   rung1:
     uses: ./.github/workflows/phase-ladder-rung.yml
     with: { rung: 1, lanes: "${{ (!inputs.lanes || inputs.lanes == 'all') && 'linux-x86_64,linux-aarch64,linux-riscv64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,freebsd-x86_64' || inputs.lanes }}", build_jobs: "${{ fromJSON(format('{0}', github.event_name == 'workflow_dispatch' && inputs.build_jobs || 0)) }}", fresh: "${{ inputs.fresh == true }}", commit: "${{ inputs.commit || '' }}", windows_crash_capture: "${{ inputs.windows_crash_capture == true }}", recover_rung2_cache_run: "${{ inputs.recover_rung2_cache_run || '' }}", cache_recovery_permitted: "${{ github.event_name == 'workflow_dispatch' && github.ref_protected && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.0.0') && inputs.lanes == 'linux-x86_64' && inputs.fresh && !inputs.publish && inputs.retain_handoff && github.run_attempt == 1 && inputs.max_rung != '1' }}" }
@@ -100,29 +100,9 @@ jobs:
     uses: ./.github/workflows/phase-ladder-rung.yml
     with: { rung: 4, lanes: "${{ (!inputs.lanes || inputs.lanes == 'all') && 'linux-x86_64,linux-aarch64,linux-riscv64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,freebsd-x86_64' || inputs.lanes }}", build_jobs: "${{ fromJSON(format('{0}', github.event_name == 'workflow_dispatch' && inputs.build_jobs || 0)) }}", fresh: "${{ inputs.fresh == true }}", commit: "${{ inputs.commit || '' }}", windows_crash_capture: "${{ inputs.windows_crash_capture == true }}", recover_rung2_cache_run: "${{ inputs.recover_rung2_cache_run || '' }}", cache_recovery_permitted: "${{ github.event_name == 'workflow_dispatch' && github.ref_protected && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.0.0') && inputs.lanes == 'linux-x86_64' && inputs.fresh && !inputs.publish && inputs.retain_handoff && github.run_attempt == 1 && inputs.max_rung != '1' }}" }
 
-  slow-rung1:
-    if: ${{ !inputs.lanes || inputs.lanes == 'all' }}
-    uses: ./.github/workflows/phase-ladder-rung.yml
-    with: { rung: 1, lanes: darwin-x86_64, build_jobs: "${{ fromJSON(format('{0}', github.event_name == 'workflow_dispatch' && inputs.build_jobs || 0)) }}", fresh: "${{ inputs.fresh == true }}", commit: "${{ inputs.commit || '' }}", windows_crash_capture: "${{ inputs.windows_crash_capture == true }}" }
-  slow-rung2:
-    needs: slow-rung1
-    if: always() && needs.slow-rung1.result != 'skipped' && (github.event_name != 'workflow_dispatch' || inputs.max_rung == '' || fromJSON(inputs.max_rung) >= 2)
-    uses: ./.github/workflows/phase-ladder-rung.yml
-    with: { rung: 2, lanes: darwin-x86_64, build_jobs: "${{ fromJSON(format('{0}', github.event_name == 'workflow_dispatch' && inputs.build_jobs || 0)) }}", fresh: "${{ inputs.fresh == true }}", commit: "${{ inputs.commit || '' }}", windows_crash_capture: "${{ inputs.windows_crash_capture == true }}" }
-  slow-rung3:
-    needs: slow-rung2
-    if: always() && needs.slow-rung2.result != 'skipped' && (github.event_name != 'workflow_dispatch' || inputs.max_rung == '' || fromJSON(inputs.max_rung) >= 3)
-    uses: ./.github/workflows/phase-ladder-rung.yml
-    with: { rung: 3, lanes: darwin-x86_64, build_jobs: "${{ fromJSON(format('{0}', github.event_name == 'workflow_dispatch' && inputs.build_jobs || 0)) }}", fresh: "${{ inputs.fresh == true }}", commit: "${{ inputs.commit || '' }}", windows_crash_capture: "${{ inputs.windows_crash_capture == true }}" }
-  slow-rung4:
-    needs: slow-rung3
-    if: always() && needs.slow-rung3.result != 'skipped' && (github.event_name != 'workflow_dispatch' || inputs.max_rung == '' || fromJSON(inputs.max_rung) >= 4)
-    uses: ./.github/workflows/phase-ladder-rung.yml
-    with: { rung: 4, lanes: darwin-x86_64, build_jobs: "${{ fromJSON(format('{0}', github.event_name == 'workflow_dispatch' && inputs.build_jobs || 0)) }}", fresh: "${{ inputs.fresh == true }}", commit: "${{ inputs.commit || '' }}", windows_crash_capture: "${{ inputs.windows_crash_capture == true }}" }
-
   handoff:
     name: Retain private Linux x86_64 producer handoff
-    needs: [rung2, rung4, slow-rung4]
+    needs: [rung2, rung4]
     if: always() && github.event_name == 'workflow_dispatch' && inputs.retain_handoff && (inputs.recover_rung2_cache_run == '' || needs.rung2.outputs.recovery_verified == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -201,7 +181,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [rung4, slow-rung4]
+    needs: [rung4]
     if: always() && (github.event_name != 'workflow_dispatch' || (inputs.publish && !inputs.retain_handoff && !inputs.recover_rung2_cache_run))
     concurrency:
       group: numbered-prerelease-publish-${{ github.repository }}
@@ -216,15 +196,22 @@ jobs:
         with:
           ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          pattern: ladder-*
-          path: build/ladder/in
-      - name: Download lane attempt receipts
-        uses: actions/download-artifact@v7
-        with:
-          pattern: bootstrap-ladder-receipts-*
-          path: build/ladder/receipts
+      # Not actions/download-artifact: it extracts a pattern that matches one
+      # artifact straight into `path`, so a run of one lane had no
+      # ladder-<lane>-r<rung>/ directory and never qualified.
+      - name: Download lane handoffs and attempt receipts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p build/ladder/in build/ladder/receipts
+          names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name')
+          if printf '%s\n' "$names" | grep -q '^ladder-'; then
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'ladder-*' -D build/ladder/in
+          fi
+          if printf '%s\n' "$names" | grep -q '^bootstrap-ladder-receipts-'; then
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'bootstrap-ladder-receipts-*' -D build/ladder/receipts
+          fi
       - name: Select next numbered RC
         id: tag
         env:
@@ -232,16 +219,10 @@ jobs:
           VERSION_FILE: VERSION
           REQUESTED_TAG: ${{ inputs.rc_tag }}
         run: |
+          set -euo pipefail
           BASE=$(sed 's/-.*$//' "$VERSION_FILE")
-          BASE_DOTS=$(printf '%s\n' "$BASE" | sed 's/\./\\./g')
-          LAST=$(gh release list --limit 100 --json tagName --jq '.[].tagName' \
-            | sed -n "s/^rc-$BASE_DOTS-rc\\.\\([0-9][0-9]*\\)$/\\1/p" | sort -n | tail -1)
-          if [ -z "$LAST" ]; then LAST=0; fi
-          TAG="rc-$BASE-rc.$((LAST + 1))"
-          if [ -n "$REQUESTED_TAG" ] && [ "$REQUESTED_TAG" != "$TAG" ]; then
-            echo "requested RC tag must be the next available immutable tag: $TAG" >&2
-            exit 1
-          fi
+          TAG=$(gh release list --limit 100 --json tagName --jq '.[].tagName' \
+            | sh scripts/release/next-immutable-rc-tag.shs --prefix rc --base-version "$BASE" --requested "$REQUESTED_TAG")
           mkdir -p build/ladder
           set +e
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>build/ladder/tag-ref.stderr
@@ -268,7 +249,7 @@ jobs:
           : > build/ladder/package-failures.txt
           echo "| lane | phase | essentials |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          for platform in linux-x86_64 linux-aarch64 linux-riscv64 darwin-arm64 darwin-x86_64 windows-x86_64 windows-x86_64-msvc freebsd-x86_64; do
+          for platform in linux-x86_64 linux-aarch64 linux-riscv64 darwin-arm64 windows-x86_64 windows-x86_64-msvc freebsd-x86_64; do
             dir=
             for p in 4 3 2 1; do
               for rung in 4 3 2 1; do
@@ -321,7 +302,18 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
           SOURCE_REVISION: ${{ steps.policy.outputs.source_revision }}
         run: |
-          gh release create "$TAG" --prerelease --target "$SOURCE_REVISION" \
-            --title "$TAG (phase ladder)" \
-            --notes "Phase-ladder RC from $SOURCE_REVISION. See the attached source-bound platform manifest and run summary $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." \
-            simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 build/ladder/phase-ladder-release.sdn
+          set -euo pipefail
+          create_rc_release() {
+            gh release create "$TAG" --prerelease --target "$SOURCE_REVISION" \
+              --title "$TAG (phase ladder)" \
+              --notes "Phase-ladder RC from $SOURCE_REVISION. See the attached source-bound platform manifest and run summary $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." \
+              simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 build/ladder/phase-ladder-release.sdn
+          }
+          if ! create_rc_release; then
+            echo "::warning::Initial gh release create failed for $TAG; collecting non-secret API diagnostics and retrying once with GH_DEBUG=api"
+            echo "diag: TAG=$TAG SOURCE_REVISION=$SOURCE_REVISION EVENT=${{ github.event_name }}"
+            gh api "repos/$GITHUB_REPOSITORY" --jq '{permissions, allow_forking, private}' || true
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '{ref, object}' || echo "diag: tag $TAG does not exist yet"
+            sleep 5
+            GH_DEBUG=api create_rc_release
+          fi

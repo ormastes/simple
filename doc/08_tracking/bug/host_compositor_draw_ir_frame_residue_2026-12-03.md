@@ -1,6 +1,6 @@
 # Hosted compositor Draw IR lanes still grow per frame after the frames are released (2026-12-03)
 
-Status: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
+Status: OPEN (reopened 2026-12-23): the memory spec fails its 536 KB per frame bound on linux_aarch64 with the seed JIT, direct lane 10915 KB, software lane 43201 KB. The Vulkan lane was not exercised.
 (`vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`, consumer part).
 
 ## What R5 changed

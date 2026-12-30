@@ -1,0 +1,177 @@
+use std.spec.{describe, it, expect}
+use std.common.jwt.claims.{numeric_date_seconds}
+use std.common.jwt.decode.{jwt_require_header_alg, json_parse_unique_object}
+use std.common.jwt.encode.{base64url_encode, json_encode_object, base64url_decode_to_bytes}
+use std.common.base_encoding.base64.{base64url_decode}
+use std.common.jwt.eddsa.{jwt_sign_eddsa_v1, jwt_verify_signature_eddsa_v1}
+use std.common.jwt.sign.{jwt_sign_hs256, jwt_verify_signature_hs256}
+use std.common.jwt.jwks.{JwkEntryV1, JwksKeyCacheV1, jwk_ec_p256_to_spki, jwk_rsa_to_spki, jwk_okp_ed25519_pubkey}
+use std.common.jwt.verify.{verify_signature, verify_jwt_with_jwks}
+use std.common.jwt.utilities.{is_token_expired, is_algorithm_secure}
+use std.common.crypto.ed25519.{ed25519_pubkey}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.json.value.{json_value_field, json_value_text_or}
+use std.common.path_pure.{to_slash}
+use std.io_runtime.{file_exists, file_write, file_read, dir_remove_all, getpid}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.fs.path.{Path, Directory, File as PathFile}
+use std.nogc_sync_mut.fs.flat.{File as FlatFile}
+use app.dashboard.main.{dashboard_plan_cli, dashboard_execute_plan}
+use app.dashboard.assistant_import.{assistant_dashboard_import_snapshot}
+use app.dashboard.assistant_collectors.{collect_assistant_timeline}
+
+fn _test_seed() -> [u8]:
+    var out: [u8] = []
+    for i in 0..32:
+        out.push(((i * 7 + 3) % 256).to_u8())
+    out
+
+fn _tmp_root(tag: text) -> text:
+    val base = to_slash(get_temp_dir())
+    "{base}/simple_s21_{tag}_{getpid()}"
+
+describe "JWT hardening fixes":
+    it "quotes digit- and hyphen-prefixed injection strings in json_encode_object":
+        val out = json_encode_object([
+            ("sub", "123,\"admin\":true"),
+            ("neg", "-foo"),
+            ("mix", "1abc"),
+            ("exp", 1735689600),
+            ("off", -7),
+            ("ok", true)
+        ])
+        expect(out).to_equal("{\"sub\":\"123,\\\"admin\\\":true\",\"neg\":\"-foo\",\"mix\":\"1abc\",\"exp\":1735689600,\"off\":-7,\"ok\":true}")
+
+    it "escapes control characters including NUL in json_encode_object":
+        val out = json_encode_object([("k", "a\0b\tc")])
+        expect(out).to_contain("\\u0000")
+        expect(out).to_contain("\\t")
+
+    it "rejects trailing decimal points in numeric_date_seconds":
+        expect(numeric_date_seconds("123.", false).is_err()).to_equal(true)
+        expect(numeric_date_seconds("123", false).unwrap()).to_equal(123)
+        expect(numeric_date_seconds("123.5", true).unwrap()).to_equal(124)
+
+    it "rejects empty or mixed-case none expected_alg and non-base64url header":
+        val hdr = base64url_encode("{\"alg\":\"none\"}")
+        expect(jwt_require_header_alg(hdr, "none").is_err()).to_equal(true)
+        expect(jwt_require_header_alg(hdr, "nOnE").is_err()).to_equal(true)
+        expect(jwt_require_header_alg(hdr, "").is_err()).to_equal(true)
+        expect(jwt_require_header_alg("!!invalid!!", "HS256").is_err()).to_equal(true)
+
+    it "rejects signature malleability via invalid base64url characters":
+        val key = crypto_text_to_bytes("super-secret-signing-key-32bytes")
+        val hs_tok = jwt_sign_hs256("{\"sub\":\"alice\"}", key)
+        expect(jwt_verify_signature_hs256(hs_tok, key).is_ok()).to_equal(true)
+        expect(jwt_verify_signature_hs256(hs_tok + "!", key).is_err()).to_equal(true)
+
+        val seed = _test_seed()
+        val pubk = ed25519_pubkey(seed)
+        val ed_tok = jwt_sign_eddsa_v1("{\"sub\":\"bob\"}", seed, "k1").unwrap()
+        expect(jwt_verify_signature_eddsa_v1(ed_tok, pubk).is_ok()).to_equal(true)
+        expect(jwt_verify_signature_eddsa_v1(ed_tok + "!", pubk).is_err()).to_equal(true)
+
+    it "escapes kid in EdDSA JWT header to prevent header JSON injection":
+        val seed = _test_seed()
+        val pubk = ed25519_pubkey(seed)
+        val evil_kid = "k1\",\"jku\":\"https://evil.example/jwks"
+        val tok = jwt_sign_eddsa_v1("{\"sub\":\"carol\"}", seed, evil_kid).unwrap()
+        expect(jwt_verify_signature_eddsa_v1(tok, pubk).is_ok()).to_equal(true)
+        val parts = tok.split(".")
+        val hdr_bytes = base64url_decode_to_bytes(parts[0])
+        expect(parts.len()).to_equal(3)
+        expect(hdr_bytes.len() > 0u64).to_equal(true)
+        val obj = json_parse_unique_object(base64url_decode(parts[0])).unwrap()
+        expect(json_value_text_or(json_value_field(obj, "kid"), "")).to_equal(evil_kid)
+
+    it "rejects mixed-case none and null jku/x5u in JWKS verification":
+        val hdr = base64url_encode("{\"alg\":\"EdDSA\",\"jku\":null}")
+        val pay = base64url_encode("{\"sub\":\"a\"}")
+        val tok = hdr + "." + pay + ".AAAA"
+        expect(verify_signature(tok, "{\"keys\":[]}", "nOnE")).to_equal(false)
+        val err = verify_jwt_with_jwks(tok, "{\"keys\":[]}", ["EdDSA"])
+        expect(err.is_err()).to_equal(true)
+        match err:
+            Err(msg): expect(msg).to_contain("jku/x5u")
+            Ok(_): expect(true).to_equal(false)
+
+    it "prevents JwksKeyCacheV1 delimiter collision, unbounded negative cache, and overflow":
+        var cache = JwksKeyCacheV1.new(2, 60)
+        val jwks = "{\"keys\":[{\"kid\":\"c\",\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}"
+        expect(cache.put_jwks("a|b", "sig", jwks).is_ok()).to_equal(true)
+        expect(cache.get_key("a|b", "c", "sig").?).to_equal(true)
+        expect(cache.get_key("a", "b|c", "sig").?).to_equal(false)
+
+        cache.record_negative_miss("iss", "k1", "sig", 100)
+        cache.record_negative_miss("iss", "k2", "sig", 100)
+        cache.record_negative_miss("iss", "k3", "sig", 100)
+        expect((cache.negative_misses.len() as i64) <= 2).to_equal(true)
+
+        cache.record_negative_miss("iss", "kmax", "sig", 9223372036854775800)
+        expect(cache.is_negatively_cached("iss", "kmax", "sig", 9223372036854775800)).to_equal(true)
+
+        var zero_cache = JwksKeyCacheV1.new(0, 60)
+        expect(zero_cache.put_jwks("a", "sig", jwks).unwrap()).to_equal(0)
+        expect(zero_cache.get_key("a", "c", "sig").?).to_equal(false)
+
+    it "rejects non-base64url JWK material in SPKI/pubkey helpers":
+        val bad_ec = JwkEntryV1(kid: "", kty: "EC", alg: "", use_claim: "", crv: "P-256", x: "!!bad!!", y: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", n: "", e: "")
+        val bad_rsa = JwkEntryV1(kid: "", kty: "RSA", alg: "", use_claim: "", crv: "", x: "", y: "", n: "!!bad!!", e: "AQAB")
+        val bad_ed = JwkEntryV1(kid: "", kty: "OKP", alg: "", use_claim: "", crv: "Ed25519", x: "!!bad!!", y: "", n: "", e: "")
+        expect(jwk_ec_p256_to_spki(bad_ec).is_err()).to_equal(true)
+        expect(jwk_rsa_to_spki(bad_rsa).is_err()).to_equal(true)
+        expect(jwk_okp_ed25519_pubkey(bad_ed).is_err()).to_equal(true)
+
+    it "treats malformed base64url payloads as expired and rejects mixed-case none algorithm":
+        val hdr = base64url_encode("{\"alg\":\"HS256\"}")
+        expect(is_token_expired(hdr + ".!!bad!!.sig")).to_equal(true)
+        expect(is_algorithm_secure("nOnE")).to_equal(false)
+        expect(is_algorithm_secure("")).to_equal(false)
+
+describe "FS hardening fixes":
+    it "handles shell metacharacters safely in Directory.create_all and File.delete":
+        val root = _tmp_root("fs_shell")
+        val sentinel = "{root}_injected"
+        val dir_path = Path.new("{root}/dir$(touch {sentinel})")
+        val d = Directory.new(dir_path)
+        expect(d.create_all()).to_equal(true)
+        expect(file_exists(sentinel)).to_equal(false)
+        val f_path = dir_path.join("a\"b.txt")
+        expect(file_write(f_path.to_string(), "ok")).to_equal(true)
+        val pf = PathFile.new(f_path)
+        expect(pf.delete()).to_equal(true)
+        expect(file_exists(f_path.to_string())).to_equal(false)
+        expect(file_exists(sentinel)).to_equal(false)
+        dir_remove_all(root)
+
+    it "returns None for missing FlatFile metadata":
+        val root = _tmp_root("fs_meta")
+        expect(FlatFile.metadata("{root}/missing.txt").?).to_equal(false)
+
+describe "Dashboard hardening fixes":
+    it "handles --surface=tui and rejects bare --surface value via shared log_modes":
+        val plan = dashboard_plan_cli(["--surface=tui", "status"])
+        expect(plan.valid).to_equal(true)
+        expect(plan.command).to_equal("status")
+        val bare = dashboard_plan_cli(["--surface", "tui", "status"])
+        expect(bare.valid).to_equal(false)
+        expect(bare.error).to_contain("--surface=<stdout|tui>")
+
+    it "escapes tab and control chars in dashboard JSON error output":
+        val plan = dashboard_plan_cli(["--json", "bad\tcmd"])
+        val (out, code) = dashboard_execute_plan(plan)
+        expect(code).to_equal(1)
+        expect(out).to_contain("\\t")
+
+    it "blocks path traversal session_ids in dashboard import and collector":
+        val root = _tmp_root("dash_import")
+        val evil_outside = "{root}_escaped.json"
+        val snap = "{\"sessions\":[{\"session_id\":\"../../../../escaped\",\"summary\":\"bad\"},{\"session_id\":\"valid_s1\",\"summary\":\"has \\\"child_tasks\\\":[] literal\",\"child_tasks\":[]}],\"timeline\":[{\"session_id\":\"valid_s1\",\"event_id\":\"e1\",\"kind\":\"note\",\"detail\":\"one\"},{\"session_id\":\"valid_s1\",\"event_id\":\"e2\",\"kind\":\"note\",\"detail\":\"two\"},{\"session_id\":\"../bad\",\"event_id\":\"e3\",\"kind\":\"note\",\"detail\":\"nope\"}],\"notifications\":[]}"
+        val res = assistant_dashboard_import_snapshot(root, snap)
+        expect(res.session_count).to_equal(1)
+        expect(res.timeline_count).to_equal(2)
+        expect(file_exists(evil_outside)).to_equal(false)
+        val written = file_read("{root}/sessions/valid_s1.json")
+        expect(written).to_contain("valid_s1")
+        expect(collect_assistant_timeline("../../etc/passwd").len()).to_equal(0)
+        dir_remove_all(root)

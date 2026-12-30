@@ -12,7 +12,7 @@
 use app.io.mod (file_exists, file_read)
 use compiler.driver.scv.core.{scv_status_index_path, scv_chunk_path, scv_line_set_contains}
 use compiler.driver.scv.working_copy.{scv_snapshot, scv_line_chunk}
-use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_lookup_by_path, scv_identity_state, scv_identity_current_path, scv_identity_record_move, scv_identity_record_delete, scv_identity_history}
+use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_lookup_by_path, scv_identity_state, scv_identity_current_path, scv_identity_record_move, scv_identity_record_delete, scv_identity_history, scv_identity_refusal}
 
 val SCV_SIMILARITY_SUGGEST_MILLI = 600
 
@@ -76,6 +76,13 @@ fn scv_history_hint_target(rename_hints: [text], old_path: text) -> text:
             return parts[1]
     ""
 
+# Give `rel` an id. Returns its log line, or an ERROR line when it got none.
+fn _scv_history_create(root: text, rel: text, commit: text, suffix: text) -> text:
+    val id = scv_identity_allocate(root, rel, commit)
+    if id == "":
+        return "ERROR identity: no file id for {rel}: {scv_identity_refusal(root, rel)}\n"
+    "identity {id} create {rel}{suffix}\n"
+
 # Reconcile identity between two status indexes at `commit`.
 # Returns the log of identity decisions, one line each.
 fn scv_identity_reconcile(root: text, old_index: text, new_index: text, commit: text, rename_hints: [text]) -> text:
@@ -100,8 +107,7 @@ fn scv_identity_reconcile(root: text, old_index: text, new_index: text, commit: 
         if scv_line_set_contains(old_paths, rel):
             # path survived: ensure it has an id (first snapshot bootstrap)
             if scv_identity_lookup_by_path(root, rel) == "":
-                val id = scv_identity_allocate(root, rel, commit)
-                out = out + "identity {id} create {rel}\n"
+                out = out + _scv_history_create(root, rel, commit, "")
             continue
         # appeared path — evidence order over vanished candidates
         var matched = ""
@@ -156,16 +162,18 @@ fn scv_identity_reconcile(root: text, old_index: text, new_index: text, commit: 
                     status = "suggested"
         if matched != "":
             val id = scv_identity_record_move(root, matched, rel, commit, evidence, confidence, status)
-            out = out + "identity {id} move {matched} -> {rel} evidence={evidence} status={status}\n"
+            if id != "":
+                out = out + "identity {id} move {matched} -> {rel} evidence={evidence} status={status}\n"
             consumed = consumed + matched + "\n"
-            if status == "suggested":
+            if id == "":
+                # The old path never got an id (its allocation was refused).
+                out = out + _scv_history_create(root, rel, commit, "")
+            elif status == "suggested":
                 # 5) user decision pending — the new path still needs an id of
                 # its own until the suggestion is accepted.
-                val new_id = scv_identity_allocate(root, rel, commit)
-                out = out + "identity {new_id} create {rel} (pending suggestion)\n"
+                out = out + _scv_history_create(root, rel, commit, " (pending suggestion)")
         else:
-            val id = scv_identity_allocate(root, rel, commit)
-            out = out + "identity {id} create {rel}\n"
+            out = out + _scv_history_create(root, rel, commit, "")
     # unmatched vanished rows are terminal deletes (atomic-save temporaries
     # never appear in a snapshot index, so tmp-write-rename-delete coalesces
     # to a plain content update of the target path)
@@ -179,6 +187,8 @@ fn scv_identity_reconcile(root: text, old_index: text, new_index: text, commit: 
     out
 
 # Snapshot with identity resolution — the implicit-snapshot entry point.
+# When a file got no id the result starts with ERROR. The snapshot itself is
+# recorded, and the next one gives the file its id.
 fn scv_snapshot_with_identity(root: text, rename_hints: [text]) -> text:
     val old_index = scv_history_read_index(root)
     val result = scv_snapshot(root)
@@ -188,7 +198,10 @@ fn scv_snapshot_with_identity(root: text, rename_hints: [text]) -> text:
     val parts = result.trim().split(" ")
     val commit = if parts.len() >= 2: parts[1] else: ""
     val new_index = scv_history_read_index(root)
-    result + scv_identity_reconcile(root, old_index, new_index, commit, rename_hints)
+    val log = scv_identity_reconcile(root, old_index, new_index, commit, rename_hints)
+    if log.starts_with("ERROR") or log.contains("\nERROR"):
+        return "ERROR snapshot: recorded, but not every file has an identity\n" + result + log
+    result + log
 
 # `scv file-history <path-or-id>` — resolved id, current path/state, and the
 # ordered relation history from the append-only edge log.

@@ -49,15 +49,21 @@ caps, which must fit the owning manifest's audited upper bound. Raw extern
 signatures keep MC001/public-type checking: reviewer text and an `ffi` kind
 are not generated checked-wrapper evidence.
 
-This candidate refuses flat-AST and HIR body cache/archive serialization for
-modules with source-authored representation metadata. Ordinary unannotated
-unsafe modules retain their existing body-cache eligibility. Missing reviewer
-metadata is observed from actual unsafe HIR nodes on both cold and warm paths.
-ABI signature projection remains available and conveys no exemption.
-It rejects old codec versions instead of reusing dropped or stale authority.
-The codec generator's opaque-carrier refusal is explicit; generator execution,
-cache performance, compiler/MCP smoke, and runtime tests remain unqualified.
-No automatic annotation insertion or invented reviewer/reason is provided.
+The HIR codec transports `RepresentationDeclarationV1` using a bounded
+canonical tag-`0` wire format (`spl-hircodec-v32-representation-declarations-...`
+/ `spl-hircodec-canonical-v22-representation-declarations-...`) and puts each
+`Span.file` on its own line for `hir_cache_snapshot_root_rebind_v1` rebasing.
+`RepresentationAdmissionV1` is never serialized: callers must re-bind decoded
+declarations against the current invocation's project and source context via
+`representation_bind_hir_v1` (missing or stale contexts fail closed with
+`E-MC-REP-002` / `E-MC-REP-004`). Flat-AST pool snapshots
+(`flat_pools_dump_all()`) continue to refuse source-authored representation
+metadata. Ordinary unannotated unsafe modules retain their existing body-cache
+eligibility. Missing reviewer metadata is observed from actual unsafe HIR
+nodes on both cold and warm paths. ABI signature projection remains available
+and conveys no exemption. Older codec versions (`v31` and earlier) are
+rejected instead of reusing stale headers. No automatic annotation insertion
+or invented reviewer/reason is provided.
 
 ## Owners and reviewers (owner decision 2026-11-03)
 

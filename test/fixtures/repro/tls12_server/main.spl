@@ -1,0 +1,141 @@
+# TLS 1.2 servers on the loopback interface for a client outside of the repository.
+#   main server PORTFILE          one handshake for each connection, then close
+#   main stream-server PORTFILE   AsyncTlsStream: sends "welcome", echoes, ends after "quit"
+#   main worker ADDRESS           the HTTP worker, answers "hello PATH"
+# TLS_CERT and TLS_KEY name PEM files; without them a 512-bit test key and no certificate.
+# TLS_LEAVE=1: stream-server does not close its streams, so descriptors add up.
+# What the client checks: doc/08_tracking/evidence/tls12_server_rfc_form_2026-12-25.md
+use std.io.types.{IoError}
+use std.io_runtime.{get_args, file_read, file_exists}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.tcp.{tcp_backend_bind, tcp_backend_local_addr, tcp_backend_set_nonblocking, tcp_listener_accept_fd_timeout, tcp_backend_close}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tls_common.{TlsConfig, wire_to_bytes, bytes_to_wire}
+use std.nogc_async_mut.io.tls_handshake.{server_handshake}
+use std.nogc_async_mut.io.tls.{AsyncTlsListener, AsyncTlsStream}
+use std.tls.certificate.{TlsCertificate, TlsCertificateChain, TlsPrivateKey}
+use std.base_encoding.base64.{base64_decode_bytes}
+use std.concurrent.channel.{channel_new}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_server_config}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.response.{build_text}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.worker.{Worker}
+
+val KEY_DER = "30820139020100024100ac95ba189a6f0744166f3f77fbbaa666abc2dbed68d80cf88bb76c8cfab5a3f471ae4b356df237ba89b44a3087b5c043d749c63cd945ce8270a839176473d8030203010001024017a5dc7e0a8b341fac434a1b12af1ca5ecdb226f81723934c55038db886ee32c1db731e0d8a976eac839b873853fe36aeb5a603f558c33827d28bd920fadec81022100c3a5b7d9e1f30517293b4d5f61738597a9bbcdeff1031527394b5d6f718395d1022100e1d2c3b4a5968778695a4b3c2d1e0ff1e2d3c4b5a69788796a5b4c3d2e1f019302202b00d0e16645a957c6eb4efd690920530eaec5fc38686a0cde0e0fb2802be11102203fe16a4130d25b3221c34c2312b43d58748ce949657dda3a566ecb2b475fb807022038c1942d884941c2d94d841e3f21bd6dbc6eaed86a18a1d8bcf131578a8e43af"
+
+fn to_i64s(values: [u8]) -> [i64]:
+    var out: [i64] = []
+    for value in values: out.push(value.to_i64())
+    out
+
+fn from_hex(digits: text) -> [u8]:
+    val alphabet = "0123456789abcdef"
+    var out: [u8] = []
+    for i in 0..digits.len() / 2:
+        out.push(((alphabet.index_of(digits.substring(2 * i, 2 * i + 1)) ?? 0) * 16 + (alphabet.index_of(digits.substring(2 * i + 1, 2 * i + 2)) ?? 0)).to_u8())
+    out
+
+fn der_of(path: text) -> [u8]:
+    var body = ""
+    for line in file_read(path).split("\n"):
+        if not line.starts_with("-----"): body = body + line.trim()
+    base64_decode_bytes(body)
+
+fn server_config() -> TlsConfig:
+    val cert = env_get("TLS_CERT") ?? ""
+    if cert == "": return TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: bytes_to_wire(to_i64s(from_hex(KEY_DER))), key_type: "rsa"))
+    match TlsCertificateChain.from_pem(file_read(cert)):
+        Ok(chain):
+            # raw_der of from_pem is damaged (tls_pem_blocks_decoded_as_text_2026-12-25).
+            val one = chain.certs[0]
+            val whole = TlsCertificate(raw_der: bytes_to_wire(to_i64s(der_of(cert))), parsed: one.parsed, subject_cn: one.subject_cn, issuer_cn: one.issuer_cn)
+            TlsConfig.server(TlsCertificateChain(certs: [whole]), TlsPrivateKey(raw_der: bytes_to_wire(to_i64s(der_of(env_get("TLS_KEY") ?? ""))), key_type: "rsa"))
+        Err(message):
+            print "server: {message}"
+            TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: "", key_type: "rsa"))
+
+fn serve(port_file: text):
+    val listener = tcp_backend_bind("127.0.0.1:0")
+    if not file_atomic_write(port_file, tcp_backend_local_addr(listener) ?? ""): print "server: no port file"
+    val config = server_config()
+    while true:
+        val fd = tcp_listener_accept_fd_timeout(listener, 120000)
+        if fd < 0: return
+        val _nonblocking = tcp_backend_set_nonblocking(fd, true)
+        val verdict = match server_handshake(fd, config, 10000):
+            case Ok(_): "accepted"
+            case Err(error): error.message
+        print "handshake: {verdict}"
+        val _closed = tcp_backend_close(fd)
+
+fn hello(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    build_text("hello {request.path}\n")
+
+fn serve_worker(address: text):
+    var config = default_server_config()
+    config.listen_addr = address
+    config.locations = [LocationConfig(pattern: "/", match_type: "prefix", handler_type: "hello", root: "", proxy_pass: "", middlewares: [])]
+    var registry = HandlerRegistry.new()
+    registry.register("hello", hello)
+    match Worker.create(0, config, AsyncRouter.new(config.locations), MiddlewarePipeline.new(), registry, channel_new(), None):
+        Ok(made):
+            var worker = made
+            worker.tls_config = Some(server_config())
+            print "worker: ready"
+            worker.run()
+        Err(_): print "worker: failed"
+
+fn serve_streams(port_file: text):
+    val config = server_config()
+    match AsyncTlsListener.bind(IoDriver.new(), "127.0.0.1:0", config):
+        Err(error): print "server: {error.message}"
+        Ok(bound):
+            var listener = bound
+            if not file_atomic_write(port_file, tcp_backend_local_addr(listener.listener_fd) ?? ""): print "server: no port file"
+            var serving = true
+            while serving:
+                match listener.accept():
+                    Err(error): print "refused: {error.message}"
+                    Ok(accepted):
+                        serving = serve_stream(accepted)
+            listener.close()
+
+fn write_result(result: Result<i64, IoError>) -> text:
+    match result:
+        Ok(_): "written"
+        Err(error): error.message
+
+fn serve_stream(accepted: AsyncTlsStream) -> bool:
+    var stream = accepted
+    var records = 0
+    var ended = write_result(stream.write("welcome"))
+    var last = ""
+    while ended == "written":
+        match stream.read_bytes(16384):
+            Err(error): ended = error.message
+            Ok(bytes):
+                val plain = if bytes.len() == 4: (if bytes == "quit".bytes(): "quit" else: "") else: ""
+                last = plain
+                records = records + 1
+                ended = if bytes.len() == 0: "ended by the peer" else if plain == "quit": "quit" else: write_result(stream.write_bytes("echo:".bytes() + bytes))
+    val was_open = not stream.is_closed
+    val later = match stream.read(16384):
+        Ok(more): (if more == "": "the end" else: "read")
+        Err(error): error.message
+    print "{records} read, then: {ended}; open {was_open}; next read: {later}"
+    # With TLS_LEAVE set only the stream itself can give the descriptor back.
+    if (env_get("TLS_LEAVE") ?? "") != "": return last != "quit"
+    if was_open: stream.close()
+    stream.close()
+    last != "quit"
+
+fn main():
+    val args = get_args()
+    val role = args[args.len() - 2]
+    val target = args[args.len() - 1]
+    if role == "server": serve(target)
+    elif role == "worker": serve_worker(target)
+    else: serve_streams(target)

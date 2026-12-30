@@ -20,8 +20,9 @@ use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use app.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_read_regular_no_follow_bounded,
-    file_hash_sha256, file_is_regular_no_follow, file_exists, file_write_bytes, secure_temp_dir, file_atomic_write}
+    file_hash_sha256, file_is_regular_no_follow, file_exists, file_write_bytes, file_delete, secure_temp_dir, file_atomic_write}
 use app.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{dir_remove}
 use compiler.driver.cache.scv_semantic_validation_v1.{
     ScvSemanticValidationRequestV1, ScvSemanticValidationStatusV1}
 use compiler.driver.cache.gateway.scv_semantic_validation_adapter_v1.{
@@ -172,17 +173,36 @@ fn build_runner_scv_managed_parent_v1(path: text) -> text:
 
 # The newly claimed private root has no untrusted preexisting children. Never
 # rewrite a retained tree; transport rehashes every copied input before launch.
+fn _scv_managed_cleanup_stage_v1(root: text, created_files: [text]):
+    for rel in created_files:
+        val _d = file_delete(root + "/" + rel)
+    val _r = dir_remove(root, true)
+
 fn build_runner_scv_managed_stage_v1(owner: BuildRunnerScvManagedV1, state_root: text,
         task: BuildTaskV1) -> Result<BuildRunnerScvManagedV1, text>:
     val root = secure_temp_dir(state_root, "scv-managed")?
+    var created_files: [text] = []
     for entry in owner.snapshot.entries:
         val parent = build_runner_scv_managed_parent_v1(entry.path)
-        if parent != "" and not dir_create_all(root + "/" + parent): return Err("scv-managed-staging-parent-failed")
-        if not file_write_bytes(root + "/" + entry.path, entry.bytes): return Err("scv-managed-staging-write-failed")
-    if not builder_regular_input_parents_safe_v1(task, root): return Err("scv-managed-staging-path-unsafe")
+        if parent != "" and not dir_create_all(root + "/" + parent):
+            _scv_managed_cleanup_stage_v1(root, created_files)
+            return Err("scv-managed-staging-parent-failed")
+        if not file_write_bytes(root + "/" + entry.path, entry.bytes):
+            _scv_managed_cleanup_stage_v1(root, created_files)
+            return Err("scv-managed-staging-write-failed")
+        created_files.push(entry.path)
+    if not builder_regular_input_parents_safe_v1(task, root):
+        _scv_managed_cleanup_stage_v1(root, created_files)
+        return Err("scv-managed-staging-path-unsafe")
     for input in task.inputs:
-        val bytes = file_read_regular_no_follow_bounded_bytes(root + "/" + input.path, 16777216)?
-        if sha256_u8_hex(bytes) != input.digest: return Err("scv-managed-staging-digest-differs")
+        val bytes = match file_read_regular_no_follow_bounded_bytes(root + "/" + input.path, 16777216):
+            case Ok(b): b
+            case Err(msg):
+                _scv_managed_cleanup_stage_v1(root, created_files)
+                return Err(msg)
+        if sha256_u8_hex(bytes) != input.digest:
+            _scv_managed_cleanup_stage_v1(root, created_files)
+            return Err("scv-managed-staging-digest-differs")
     var staged = owner
     staged.staging_root = root
     Ok(staged)

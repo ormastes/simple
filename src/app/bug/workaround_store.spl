@@ -87,9 +87,19 @@ fn workaround_zero_pad(value: i64, width: i64) -> text:
 # its listing, minus a margin, so every delta a concurrent writer published
 # while it folded sorts after it and is applied again (idempotently) rather
 # than replaced: compaction can never lose an update.
+fn _workaround_fragment_is_base(content: text) -> bool:
+    val header = "workaround_fragment |schema, revision, base, complete|\n"
+    if not content.starts_with(header):
+        return false
+    val start = header.byte_len()
+    val tail = content.substring(start)
+    val nl = tail.find("\n")
+    val line1 = if nl >= 0: tail.substring(0, nl) else: tail
+    line1.ends_with(", true, true") or line1.ends_with(", true, false")
+
 fn workaround_fragment_publish(root: text, fragment: WorkaroundFragment, clock: i64) -> Result<text, text>:
     val content = encode_workaround_fragment(fragment)
-    if content.len() > WORKAROUND_FRAGMENT_MAX_BYTES: return Err("workaround fragment exceeded bound")
+    if content.byte_len() > WORKAROUND_FRAGMENT_MAX_BYTES: return Err("workaround fragment exceeded bound")
     val checked = decode_workaround_fragment(content)?
     if checked.links.len() != fragment.links.len(): return Err("workaround fragment round trip failed")
     val directory = workaround_fragment_dir(root)
@@ -110,23 +120,11 @@ fn workaround_fragment_publish(root: text, fragment: WorkaroundFragment, clock: 
 # Lock-free reclamation. Every fragment published before the newest base
 # fragment is fully superseded; delete those older than the age floor, plus
 # abandoned stages. A delete that loses to a concurrent sweep is not an error.
-fn workaround_fragment_gc(root: text, names: [text]) -> i64:
+fn workaround_fragment_gc(root: text, names: [text], newest_base: i64) -> i64:
     val directory = workaround_fragment_dir(root)
     val now = workaround_host_now_micros() / 1000000
-    var newest_base = -1
-    var i = 0
-    while i < names.len():
-        val path = directory + "/" + names[i]
-        val content: text = match workaround_host_read(path, WORKAROUND_FRAGMENT_MAX_BYTES):
-            case Ok(v): v
-            case Err(_): ""
-        val lines = content.split("\n")
-        if lines.len() > 1 and content.starts_with("workaround_fragment |schema, revision, base, complete|\n") and
-                (lines[1].ends_with(", true, true") or lines[1].ends_with(", true, false")):
-            newest_base = i
-        i = i + 1
     var removed = 0
-    i = 0
+    var i = 0
     while i < newest_base:
         val path = directory + "/" + names[i]
         val modified = workaround_host_modified_time(path)
@@ -140,7 +138,7 @@ fn workaround_fragment_gc(root: text, names: [text]) -> i64:
             if modified > 0 and now - modified >= WORKAROUND_FRAGMENT_MIN_AGE_S:
                 if workaround_host_remove(path): removed = removed + 1
     removed
-use std.nogc_sync_mut.database.bug.{BugDatabase, merge_bug_database_shards_checked}
+use std.nogc_sync_mut.database.bug.{BugDatabase, merge_bug_database_shards_readonly_checked}
 use std.nogc_sync_mut.database.core.{SdnDatabase, SdnRow, SdnTable, parse_sdn_table, interner_from_sdn}
 use std.nogc_sync_mut.database.csm_seal.{csm_verify_bytes, csm_strip_legacy_header, CsmVerdict, CSM_CORRUPT}
 use std.common.encoding.external_text.{bytes_to_text_checked}
@@ -177,7 +175,7 @@ fn _workaround_status_v2_path(record: text) -> Result<text, text>:
     if parts.len() <= fields: return Err("malformed workaround Git status record")
     var offset = 0
     for i in 0..fields:
-        val size = parts[i].len()
+        val size = parts[i].byte_len()
         if size == 0: return Err("malformed workaround Git status record")
         offset = offset + size + 1
     Ok(record.substring(offset))
@@ -298,7 +296,7 @@ pub fn workaround_git(root: text, args: [text]) -> Result<text, text>:
     val (out, err, code) = workaround_host_process("git", invocation, timeout_ms, max_bytes)
     if code != 0:
         return Err("workaround Git failed ({code}): {err} (limits: timeout {timeout_ms}ms, output {max_bytes} bytes; raise SIMPLE_WORKAROUND_GIT_TIMEOUT_MS / SIMPLE_WORKAROUND_GIT_MAX_BYTES)")
-    if out.len() >= max_bytes:
+    if out.byte_len() >= max_bytes:
         return Err("workaround Git output exceeded bound {max_bytes} bytes; raise SIMPLE_WORKAROUND_GIT_MAX_BYTES")
     Ok(out)
 
@@ -322,8 +320,11 @@ pub fn workaround_fold(root: text) -> Result<[WorkaroundFragment], text>:
         match decode_workaround_index(content):
             case Ok(index):
                 var paths: [text] = []
+                var path_set: Dict<text, bool> = {}
                 for link in index.links:
-                    if not paths.contains(link.path): paths.push(link.path)
+                    if not path_set.contains_key(link.path):
+                        path_set[link.path] = true
+                        paths.push(link.path)
                 fragments.push(WorkaroundFragment(revision: index.revision, base: WorkaroundFragmentKind.Base,
                     complete: index.complete, paths: paths, links: index.links))
             case Err(reason): damaged = reason
@@ -390,7 +391,7 @@ pub fn workaround_bug_snapshot(root: text) -> Result<BugDatabase, text>:
                 if table_name == "bugs" or table_name == "bugs_active": found = true
             case None: pass
     if not found: return Err("canonical bug database has no bug table")
-    merge_bug_database_shards_checked(db, path)
+    merge_bug_database_shards_readonly_checked(db, path)
 
 
 fn workaround_refresh_lockless(root: text, revision: text, fullscan: bool, discovered: [text]) -> Result<WorkaroundIndex, text>:
@@ -447,7 +448,7 @@ fn workaround_refresh_lockless(root: text, revision: text, fullscan: bool, disco
     updated.revision = revision
     updated.complete = if fullscan or (previous.complete == WorkaroundCompleteness.Complete and previous.revision == revision): WorkaroundCompleteness.Complete else: WorkaroundCompleteness.Partial
     val encoded = encode_workaround_index(updated)
-    if encoded.len() > 16777216: return Err("workaround index exceeded bound")
+    if encoded.byte_len() > 16777216: return Err("workaround index exceeded bound")
     # Validate the exact publication payload before touching the old index.
     val checked = decode_workaround_index(encoded)?
     # An unchanged incremental refresh has no publication to protect. Its
@@ -468,22 +469,30 @@ fn workaround_refresh_lockless(root: text, revision: text, fullscan: bool, disco
     # exists, superseded fragments wait for the age sweep, and counting them
     # would make every refresh in that window publish another base.
     var deltas_since_base = 0
-    for name in fragment_names:
-        val path = workaround_fragment_dir(root) + "/" + name
+    var newest_base = -1
+    var fi = 0
+    while fi < fragment_names.len():
+        val path = workaround_fragment_dir(root) + "/" + fragment_names[fi]
         val content: text = match workaround_host_read(path, WORKAROUND_FRAGMENT_MAX_BYTES):
             case Ok(v): v
             case Err(_): ""
-        val lines = content.split("\n")
-        if lines.len() > 1 and (lines[1].ends_with(", true, true") or lines[1].ends_with(", true, false")):
+        if _workaround_fragment_is_base(content):
             deltas_since_base = 0
+            newest_base = fi
         else:
             deltas_since_base = deltas_since_base + 1
+        fi = fi + 1
     val compaction = not fullscan and deltas_since_base >= WORKAROUND_FRAGMENT_COMPACT_AT
     val base = fullscan or compaction
     var fragment_paths = paths
     if base:
+        var fp_set: Dict<text, bool> = {}
+        for p in fragment_paths:
+            fp_set[p] = true
         for link in checked.links:
-            if not fragment_paths.contains(link.path): fragment_paths.push(link.path)
+            if not fp_set.contains_key(link.path):
+                fp_set[link.path] = true
+                fragment_paths.push(link.path)
     val fragment = if base:
         WorkaroundFragment(revision: revision, base: WorkaroundFragmentKind.Base, complete: checked.complete,
             paths: fragment_paths, links: checked.links)
@@ -496,7 +505,7 @@ fn workaround_refresh_lockless(root: text, revision: text, fullscan: bool, disco
     # after it and is re-applied. Compaction: `started` minus the margin.
     val clock = if compaction: started - WORKAROUND_FRAGMENT_COMPACT_MARGIN_US elif fullscan: started else: 0
     val _name = workaround_fragment_publish(root, fragment, clock)?
-    val _reclaimed = workaround_fragment_gc(root, fragment_names)
+    val _reclaimed = workaround_fragment_gc(root, fragment_names, newest_base)
     Ok(checked)
 
 fn workaround_refresh_discover(root: text, fullscan: bool, known_paths: [text]) -> Result<WorkaroundIndex, text>:

@@ -33,7 +33,7 @@ use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_pro
 # facade already used by the sibling llvm_backend_tools.spl for process_run);
 # resolves doc/08_tracking/bug/compiler_native_link_direct_runtime_facade_2026-07-12.md.
 use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_remove_all, rename_path}
-use compiler.backend.simpleos_native_guards.{simpleos_module_init_symbols, simpleos_module_init_symbols_checked_v1}
+use compiler.backend.simpleos_native_guards.{simpleos_module_init_symbols, simpleos_module_init_symbols_checked_v1, simpleos_order_module_init_symbols_v1}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
 # ============================================================================
 # Configuration
@@ -58,6 +58,7 @@ struct NativeLinkOptions:
     unit_dynlibs: [text] = []
     retained_symbols: [text] = []
     unit_init_symbols: [text] = []
+    preferred_init_order: [text] = []
     startup_extensions: HostedStartupExtensionPolicy = HostedStartupExtensionPolicy.Enabled
     xray_thread_context_v1: bool = false
     xray_startup_consumer_v1: bool = false
@@ -85,6 +86,7 @@ impl NativeLinkOptions:
             unit_dynlibs: [],
             retained_symbols: [],
             unit_init_symbols: [],
+            preferred_init_order: [],
             startup_extensions: HostedStartupExtensionPolicy.Enabled,
             xray_thread_context_v1: false,
             xray_startup_consumer_v1: false,
@@ -238,6 +240,15 @@ fn hosted_c_target_matches_host(target: text, host_os_name: text, host_arch_name
 # C-Based Entry Point Compiler (no llc needed)
 # ============================================================================
 
+fn entry_point_c_target_is_freestanding(target_triple: text) -> bool:
+    if target_triple == "":
+        return false
+    if target_triple.ends_with("-pc-windows-gnu") or target_triple.ends_with("-pc-windows-gnullvm") or target_triple.ends_with("-w64-mingw32") or target_triple.ends_with("-w64-windows-gnu"):
+        return false
+    if target_triple.ends_with("-linux-gnu") or target_triple.ends_with("-linux-gnueabihf") or target_triple.ends_with("-unknown-freebsd"):
+        return false
+    true
+
 pub fn entry_point_c_target_args(target_triple: text) -> [text]:
     if target_triple == "":
         return []
@@ -298,7 +309,7 @@ pub fn compile_entry_point_c(user_objects: [text], pid: i64, verbose: bool, opt_
         case Err(message): Err(message)
 
 # @allow(primitive_api) cache-contract predicate/scalar: bool validity verdicts and i64 epochs/limits/pids match the sibling v1 cache API surface
-pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, verbose: bool, opt_level: i64, compiler: text = "", target_triple: text = "", xray_thread_context_v1: bool = false, xray_startup_consumer_v1: bool = false, extra_init_symbols: [text] = [], startup_extensions: HostedStartupExtensionPolicy = HostedStartupExtensionPolicy.Enabled, hosted_policy_target: text = "", standalone_simple_core: bool = false, pure_linux_aarch64_ownership_v1: bool = false) -> Result<NativeEntryObjectV2, text>:
+pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, verbose: bool, opt_level: i64, compiler: text = "", target_triple: text = "", xray_thread_context_v1: bool = false, xray_startup_consumer_v1: bool = false, extra_init_symbols: [text] = [], startup_extensions: HostedStartupExtensionPolicy = HostedStartupExtensionPolicy.Enabled, hosted_policy_target: text = "", standalone_simple_core: bool = false, pure_linux_aarch64_ownership_v1: bool = false, preferred_init_order: [text] = []) -> Result<NativeEntryObjectV2, text>:
     """Compile entry point as C source (no llc needed)."""
     val policy_error = startup_extensions.admission_error(hosted_policy_target)
     if policy_error != "":
@@ -352,6 +363,7 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
                 val _clean_entry = cleanup_entry_object_v1(entry_o)
                 return Err(err)
     else: simpleos_module_init_symbols(user_objects)
+    val ordered_discovered_init_names = simpleos_order_module_init_symbols_v1(discovered_init_names, preferred_init_order)
     var init_names: [text] = []
     var init_seen: Dict<text, bool> = {}
     for extra_init in extra_init_symbols:
@@ -362,7 +374,7 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
                 not init_seen.contains_key(normalized_init):
             init_seen[normalized_init] = true
             init_names.push(normalized_init)
-    for disc_init in discovered_init_names:
+    for disc_init in ordered_discovered_init_names:
         if not init_seen.contains_key(disc_init):
             init_seen[disc_init] = true
             init_names.push(disc_init)
@@ -437,7 +449,7 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     # constructor-hosted lanes are unaffected.
     if standalone_simple_core:
         c_parts.push("    simple_core_refuse_renderer(argc, argv, (char**)0);\n")
-    else:
+    elif not entry_point_c_target_is_freestanding(target_triple):
         c_parts.push("#if !defined(_WIN32)\n")
         c_parts.push("    { extern char** environ; extern void rt_browser_renderer_preinit_enter(int, char**, char**); rt_browser_renderer_preinit_enter(argc, argv, environ); }\n")
         c_parts.push("#endif\n")

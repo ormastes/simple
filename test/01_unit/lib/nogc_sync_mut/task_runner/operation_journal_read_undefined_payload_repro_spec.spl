@@ -1,0 +1,72 @@
+# @cover src/lib/nogc_sync_mut/task_runner/distributed_operation_journal_v2.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Distributed operation journal read undefined payload reproducer
+
+Reproducer for `operation_journal_read_tests_undefined_payload_2026-12-30`.
+`operation_read_held_v3` previously checked `payload.byte_len() > 8388608`
+despite having no `payload` parameter (fixed in PR #22323, commit
+`baeffdb291cc851383182fd99469d3d612023317`). This spec exercises
+`distributed_operation_journal_read_v3` and
+`distributed_operation_journal_read_required_v3` directly so both interpreter
+and native builds compile and run `operation_read_held_v3` cleanly.
+"""
+
+use std.spec.{describe, it, expect, fail}
+use std.nogc_sync_mut.task_runner.distributed_operation_journal_v2.{
+    DistributedOperationJournalV2,
+    DistributedOperationJournalOpenV2,
+    distributed_operation_journal_open_owned_v2,
+    distributed_operation_journal_open_cleanup_v2,
+    distributed_operation_journal_close_owned_v2,
+    distributed_operation_journal_publish_v3,
+    distributed_operation_journal_read_v3,
+    distributed_operation_journal_read_required_v3
+}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_remove}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val REPRO_TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn repro_open_owned(root: text, nonce: text) -> DistributedOperationJournalV2:
+    match distributed_operation_journal_open_owned_v2(root, "a".repeat(64), nonce, 50):
+        case DistributedOperationJournalOpenV2.Ready(owner): owner
+        case DistributedOperationJournalOpenV2.CleanupRequired(cleanup, reason):
+            val closed = distributed_operation_journal_open_cleanup_v2(cleanup)
+            expect(closed.closed).to_equal(true)
+            fail(reason)
+        case DistributedOperationJournalOpenV2.Rejected(reason):
+            fail(reason)
+
+fn repro_close_owned(owner: DistributedOperationJournalV2):
+    val closed = distributed_operation_journal_close_owned_v2(owner)
+    expect(closed.closed).to_equal(true)
+    expect(closed.error).to_equal("")
+    expect(closed.cleanup.is_none()).to_equal(true)
+
+describe "operation_journal_read_tests_undefined_payload_2026-12-30 reproducer":
+    it "reads a missing record via distributed_operation_journal_read_v3 without undefined payload":
+        val root = secure_temp_dir(REPRO_TMP_ROOT, "op-journal-read-repro-miss").unwrap()
+        val owner = repro_open_owned(root, "b".repeat(64))
+        val absent = distributed_operation_journal_read_v3(owner, "records/absent", 4096).unwrap()
+        expect(absent.is_none()).to_equal(true)
+        val required = distributed_operation_journal_read_required_v3(owner, "records/absent", 4096)
+        expect(required.is_err()).to_equal(true)
+        expect(required.unwrap_err()).to_equal("OPERATION_JOURNAL_RECORD_MISSING:records/absent")
+        repro_close_owned(owner)
+        expect(dir_remove(root, true)).to_equal(true)
+
+    it "publishes and reads back exact bytes via distributed_operation_journal_read_v3":
+        val root = secure_temp_dir(REPRO_TMP_ROOT, "op-journal-read-repro-hit").unwrap()
+        val owner = repro_open_owned(root, "c".repeat(64))
+        val body = "journal-record-payload-v3\n"
+        expect(distributed_operation_journal_publish_v3(owner, "records/sample", body).unwrap()).to_equal(true)
+        expect(distributed_operation_journal_publish_v3(owner, "records/sample", body).unwrap()).to_equal(false)
+        val read_opt = distributed_operation_journal_read_v3(owner, "records/sample", 4096).unwrap()
+        expect(read_opt.is_some()).to_equal(true)
+        expect(read_opt.unwrap()).to_equal(body)
+        val read_req = distributed_operation_journal_read_required_v3(owner, "records/sample", 4096).unwrap()
+        expect(read_req).to_equal(body)
+        repro_close_owned(owner)
+        expect(dir_remove(root, true)).to_equal(true)

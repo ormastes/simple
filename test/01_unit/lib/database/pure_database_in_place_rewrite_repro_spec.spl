@@ -1,0 +1,73 @@
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: pure_database_image_rewritten_in_place_can_be_lost_2026-12-25
+"""
+# PureDatabase refuses non-atomic in-place image rewrite (reproducer)
+
+Reproduces pure_database_image_rewritten_in_place_can_be_lost_2026-12-25:
+when staging or atomic rename is refused (for example a read-only parent
+directory yielding EACCES on temp-open, or a bind-mounted database file
+yielding EBUSY/EXDEV on rename), PureDatabase must refuse the checkpoint
+instead of rewriting the image in place (unsynced and non-atomic) and deleting
+the WAL.
+"""
+
+use std.spec.{describe, it, expect}
+use std.database.pure_sql.{PureDatabase}
+use std.database.sql.types.{DbValue}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_last_non_atomic}
+use std.io_runtime.{
+    file_read, file_exists, dir_create_all, dir_remove_all,
+    getpid, time_now_unix_micros, process_run, env_get_or
+}
+
+fn _fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/puredb_inplace_repro_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn _chmod(path: text, mode: text):
+    process_run("chmod", [mode, path])
+
+describe "pure_database_image_rewritten_in_place_can_be_lost_2026-12-25 reproducer":
+    it "refuses checkpoint without rewriting image in place or deleting WAL when atomic staging is refused":
+        val dir = _fresh_dir("ro_dir")
+        val path = dir + "/state.sdb"
+        val wal_path = path + ".wal"
+
+        var db = PureDatabase.open(path).unwrap()
+        expect(db.exec_sql("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)").is_ok()).to_equal(true)
+        expect(db.exec_sql("INSERT INTO kv VALUES ('one', 'persisted')").is_ok()).to_equal(true)
+        expect(db.checkpoint().is_ok()).to_equal(true)
+
+        # Append a second row to the WAL (not yet folded into the image)
+        expect(db.exec_sql("INSERT INTO kv VALUES ('two', 'in_wal')").is_ok()).to_equal(true)
+        expect(file_exists(wal_path)).to_equal(true)
+
+        val before_image = file_read(path)
+        val before_wal = file_read(wal_path)
+
+        # Lock directory to 0555 while keeping db, wal, and commit.lock writable:
+        # file_atomic_write would fall back to an unsynced in-place rewrite here.
+        _chmod(dir, "0555")
+        val cp_res = db.checkpoint()
+        val fell_back = file_atomic_write_last_non_atomic()
+        _chmod(dir, "0755")
+
+        expect(cp_res.is_err()).to_equal(true)
+        expect(fell_back).to_equal(false)
+        expect(file_read(path)).to_equal(before_image)
+        expect(file_exists(wal_path)).to_equal(true)
+        expect(file_read(wal_path)).to_equal(before_wal)
+
+        # Reopening after restoring directory permissions must recover both rows.
+        var reader = PureDatabase.open(path).unwrap()
+        val r1 = reader.get("kv", "k", DbValue.Text(value: "one")).unwrap()
+        val r2 = reader.get("kv", "k", DbValue.Text(value: "two")).unwrap()
+        expect(r1.is_some()).to_equal(true)
+        expect(r1.unwrap().get("v").unwrap().to_text()).to_equal("persisted")
+        expect(r2.is_some()).to_equal(true)
+        expect(r2.unwrap().get("v").unwrap().to_text()).to_equal("in_wal")
+        reader.close().unwrap()
+        dir_remove_all(dir)

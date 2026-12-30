@@ -13,6 +13,11 @@ use app.build.targets.target_executor.{
     target_action_reusable, target_output_collision, target_provider_admission
 }
 use app.io.cli_compile.{cli_native_build}
+use app.cli.native_build_main.{run_native_build_worker}
+use app.cli._CliMain.native_request_policy.{cli_native_build_uses_coordinator_policy_v1}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use app.io.cli_ops.{cli_current_exe_path}
+use app.io.env_ops.{env_get, env_set}
 use std.io_runtime.{file_exists}
 use app.io.mod.{file_delete, file_hash_sha256, file_size_raw, getpid, file_rename}
 
@@ -90,8 +95,23 @@ pub fn execute_target_plan(repo_root: text, ts: TargetSet, name: text) -> Target
         if target.deps.len() > 0 and not manifest_path.starts_with(action.cache_dir + "/manifests/"):
             return TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, target.name,
                 manifest_path)
-        val rc = cli_native_build(target_action_args_with_manifest(
-            repo_root, candidate_action, manifest_path))
+        val action_args = target_action_args_with_manifest(
+            repo_root, candidate_action, manifest_path)
+        val rc = if _target_executor_in_simple_cli_v1() and action_args.len() > 1 and
+                action_args[0] == "native-build" and
+                cli_native_build_uses_coordinator_policy_v1(
+                    action_args, env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "",
+                    env_get("SIMPLE_PARSE_SHARD") ?? "", env_get("SIMPLE_HIR_SHARD") ?? "",
+                    env_get("SIMPLE_MIR_SHARD") ?? "", env_get("SIMPLE_HIR_SHARDING") ?? "",
+                    env_get("SIMPLE_MIR_SHARDING") ?? ""):
+            val marker = "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING"
+            val old_marker = native_build_env_saved_v1(marker)
+            env_set(marker, "1")
+            val coord_rc = run_native_build_worker(action_args.slice(1))
+            native_build_env_restore_v1(marker, old_marker)
+            coord_rc
+        else:
+            cli_native_build(action_args)
         executed = executed + 1
         rebuilt = rebuilt + 1
         if rc != 0:
@@ -117,6 +137,15 @@ pub fn execute_target_plan(repo_root: text, ts: TargetSet, name: text) -> Target
                 "target-error: output-publish-failed: " + target.name + ": " + action.output)
         i = i + 1
     TargetExecutionSummary(plan.order.len(), executed, rebuilt, reused, unknown, "", "")
+
+# True only when running inside the main `simple` CLI executable (never a
+# standalone `simple_build_tools` binary, whose self_exe() cannot serve as
+# native-build worker producer).
+fn _target_executor_in_simple_cli_v1() -> bool:
+    val exe = cli_current_exe_path().replace("\\", "/")
+    val slash = exe.last_index_of("/")
+    val base = if slash >= 0: exe.substring(slash + 1) else: exe
+    base == "simple" or base == "simple.exe"
 
 # Absent/unreadable file == no identity: nil never counts as a digest.
 fn _file_sha256_present_v1(path: text) -> bool:

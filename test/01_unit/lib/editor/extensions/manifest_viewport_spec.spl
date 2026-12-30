@@ -1,0 +1,111 @@
+# Extension manifest viewport contribution (schema "simple.ide.extension/2").
+#
+# Covers: full decode of one viewport with its four slots, optional slots,
+# diagnostics that do not lose the manifest, and v1 / older v2 compatibility.
+
+use std.spec
+use std.spec.step
+use std.editor.extensions.manifest.*
+use std.editor.extensions.manifest_sdn.*
+
+fn _cad_manifest(schema: text, viewports: text) -> text:
+    r"""extension:
+  schema: """ + schema + r"""
+  id: acme.cad
+  version: 1.0.0
+  host: builtin
+activation:
+  events: ["onDocumentKind:acme.part"]
+contributes:
+  commands: [{id: "acme.tools", title: "Tools"}, {id: "acme.outline", title: "Outline"}]
+""" + viewports
+
+fn _full_viewport() -> text:
+    r"""  viewports: [{id: "acme.view", title: "Part", document_kinds: ["acme.part", "acme.assembly"], tool_palette: {command: "acme.tools", label: "Part tools"}, outliner: {command: "acme.outline", label: "Part tree", available: false, disabled_reason: "no tree provider"}}]
+"""
+
+fn _slot_summary(slot: ExtensionViewportSlot?) -> text:
+    match slot:
+        case Some(s): s.command + "|" + s.label + "|" + extension_disabled_reason(s.availability)
+        case None: "none"
+
+fn _issue_at(load: ExtensionManifestLoad, path: text, needle: text) -> bool:
+    for issue in load.issues:
+        if issue.path == path and issue.message.contains(needle):
+            return true
+    false
+
+describe "viewport contribution in the extension manifest":
+
+    it "decodes the id, document kinds and slots":
+        step("decode a v2 manifest with one viewport")
+        val load = extension_manifest_decode(_cad_manifest("simple.ide.extension/2", _full_viewport()))
+        expect(load.issues.len()).to_equal(0)
+        expect(load.manifest.contributes_viewports.len()).to_equal(1)
+        val v = load.manifest.contributes_viewports[0]
+        expect(v.id).to_equal("acme.view")
+        expect(v.title).to_equal("Part")
+        expect(v.document_kinds).to_equal(["acme.part", "acme.assembly"])
+        expect(extension_disabled_reason(v.availability)).to_equal("")
+        expect(_slot_summary(v.tool_palette)).to_equal("acme.tools|Part tools|")
+        expect(_slot_summary(v.outliner)).to_equal("acme.outline|Part tree|no tree provider")
+
+    it "leaves undeclared slots absent":
+        val load = extension_manifest_decode(_cad_manifest("simple.ide.extension/2", _full_viewport()))
+        val v = load.manifest.contributes_viewports[0]
+        expect(_slot_summary(v.asset_palette)).to_equal("none")
+        expect(_slot_summary(v.inspector)).to_equal("none")
+
+    it "reports unknown viewport and slot fields and keeps the viewport":
+        step("decode a viewport with two unknown fields")
+        val load = extension_manifest_decode(_cad_manifest("simple.ide.extension/2",
+            r"""  viewports: [{id: "acme.view", document_kinds: ["acme.part"], gizmo: "big", inspector: {command: "acme.tools", label: "Inspect", icon: "eye"}}]
+"""))
+        expect(load.ok).to_equal(true)
+        expect(load.issues.len()).to_equal(2)
+        expect(_issue_at(load, "contributes.viewports.0.gizmo", "unknown viewport field 'gizmo'")).to_equal(true)
+        expect(_issue_at(load, "contributes.viewports.0.inspector.icon", "unknown viewport slot field 'icon'")).to_equal(true)
+        val v = load.manifest.contributes_viewports[0]
+        expect(v.title).to_equal("acme.view")
+        expect(_slot_summary(v.inspector)).to_equal("acme.tools|Inspect|")
+
+    it "reports an availability that contradicts its reason":
+        val load = extension_manifest_decode(_cad_manifest("simple.ide.extension/2",
+            r"""  viewports: [{id: "acme.view", document_kinds: ["acme.part"], tool_palette: {command: "acme.tools", label: "A", available: false}, outliner: {command: "acme.outline", label: "B", disabled_reason: "why"}}]
+"""))
+        expect(load.issues.len()).to_equal(2)
+        expect(_issue_at(load, "contributes.viewports.0.tool_palette.disabled_reason", "missing reason")).to_equal(true)
+        expect(_issue_at(load, "contributes.viewports.0.outliner.disabled_reason", "slot is available")).to_equal(true)
+        val v = load.manifest.contributes_viewports[0]
+        expect(_slot_summary(v.tool_palette)).to_equal("acme.tools|A|unavailable")
+        expect(_slot_summary(v.outliner)).to_equal("acme.outline|B|")
+
+    it "drops a slot whose command is not contributed, and says so":
+        val load = extension_manifest_decode(_cad_manifest("simple.ide.extension/2",
+            r"""  viewports: [{id: "acme.view", document_kinds: ["acme.part"], tool_palette: {command: "ghost.cmd", label: "A"}}]
+"""))
+        expect(_issue_at(load, "contributes.viewports.0.tool_palette.command", "undeclared command 'ghost.cmd'")).to_equal(true)
+        expect(_slot_summary(load.manifest.contributes_viewports[0].tool_palette)).to_equal("none")
+
+    it "refuses a viewport without document kinds and a repeated id":
+        val load = extension_manifest_decode(_cad_manifest("simple.ide.extension/2",
+            r"""  viewports: [{id: "bare"}, {id: "acme.view", document_kinds: ["acme.part"]}, {id: "acme.view", document_kinds: ["acme.other"]}]
+"""))
+        expect(load.issues.len()).to_equal(2)
+        expect(_issue_at(load, "contributes.viewports.0.document_kinds", "missing required field")).to_equal(true)
+        expect(_issue_at(load, "contributes.viewports.2.id", "duplicate viewport id 'acme.view'")).to_equal(true)
+        expect(load.manifest.contributes_viewports.len()).to_equal(1)
+        expect(load.manifest.contributes_viewports[0].document_kinds).to_equal(["acme.part"])
+
+    it "needs schema /2 like every other v2 section":
+        val load = extension_manifest_decode(_cad_manifest("simple.ide.extension/1", _full_viewport()))
+        expect(_issue_at(load, "contributes.viewports", "requires schema 'simple.ide.extension/2'")).to_equal(true)
+        expect(load.manifest.contributes_viewports.len()).to_equal(0)
+        expect(load.manifest.contributes_commands.len()).to_equal(2)
+
+    it "parses manifests written before viewports existed with no issue":
+        for schema in ["simple.ide.extension/1", "simple.ide.extension/2"]:
+            val load = extension_manifest_decode(_cad_manifest(schema, ""))
+            expect(load.issues.len()).to_equal(0)
+            expect(load.manifest.contributes_commands.len()).to_equal(2)
+            expect(load.manifest.contributes_viewports.len()).to_equal(0)

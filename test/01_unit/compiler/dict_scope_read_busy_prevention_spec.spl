@@ -1,0 +1,57 @@
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for dict_scope_reader_refuses_unchanged_dict_while_other_threads_work_2026-12-24.
+
+Guards against regressions that would re-conflate lock contention (-2 / Busy)
+with staleness (-1 / Stale) across the Simple wrapper, C runtime, Rust runtime,
+heap metadata reader, and semaphore try-acquire.
+"""
+use std.spec.*
+use std.io_runtime.{read_file}
+use compiler.common.dict_scope_read_v1.{
+    DictScopeReadErrorV1, DICT_SCOPE_READ_BUSY_V1, dict_scope_read_classify_error_v1
+}
+
+fn error_name(err: DictScopeReadErrorV1) -> text:
+    match err:
+        case DictScopeReadErrorV1.Resource: "Resource"
+        case DictScopeReadErrorV1.Unavailable: "Unavailable"
+        case DictScopeReadErrorV1.Stale: "Stale"
+        case DictScopeReadErrorV1.Busy: "Busy"
+
+describe "dict scope reader busy vs stale prevention invariants":
+    it "keeps Busy distinct from Stale, Unavailable, and Resource in DictScopeReadErrorV1":
+        expect(DICT_SCOPE_READ_BUSY_V1).to_equal(-2)
+        expect(error_name(dict_scope_read_classify_error_v1(DICT_SCOPE_READ_BUSY_V1, DictScopeReadErrorV1.Stale))).to_equal("Busy")
+        expect(error_name(dict_scope_read_classify_error_v1(DICT_SCOPE_READ_BUSY_V1, DictScopeReadErrorV1.Unavailable))).to_equal("Busy")
+        expect(error_name(dict_scope_read_classify_error_v1(DICT_SCOPE_READ_BUSY_V1, DictScopeReadErrorV1.Resource))).to_equal("Busy")
+        expect(error_name(dict_scope_read_classify_error_v1(-1, DictScopeReadErrorV1.Stale))).to_equal("Stale")
+        expect(error_name(dict_scope_read_classify_error_v1(0, DictScopeReadErrorV1.Unavailable))).to_equal("Unavailable")
+
+    it "routes all DictScopeReadV1 FFI failures through busy-aware classification":
+        val wrapper = read_file("src/compiler/00.common/dict_scope_read_v1.spl")
+        expect(wrapper).to_contain("enum DictScopeReadErrorV1:")
+        expect(wrapper).to_contain("    Busy")
+        expect(wrapper).to_contain("val DICT_SCOPE_READ_BUSY_V1: i64 = -2")
+        expect(wrapper).to_contain("dict_scope_read_classify_error_v1(bound, DictScopeReadErrorV1.Unavailable)")
+        expect(wrapper).to_contain("dict_scope_read_classify_error_v1(owner, DictScopeReadErrorV1.Unavailable)")
+        expect(wrapper).to_contain("dict_scope_read_classify_error_v1(epoch, DictScopeReadErrorV1.Stale)")
+        expect(wrapper).to_contain("dict_scope_read_classify_error_v1(backing, DictScopeReadErrorV1.Stale)")
+        expect(wrapper).to_contain("dict_scope_read_classify_error_v1(value, DictScopeReadErrorV1.Stale)")
+
+    it "enforces bounded retry and distinct -2 busy code in C and Rust runtimes plus semaphore lock":
+        val c_rt = read_file("src/runtime/runtime_native.c")
+        expect(c_rt).to_contain("RT_DICT_SCOPE_READ_BUSY_V1 (-2)")
+        expect(c_rt).to_contain("core_immortal_shard_try_acquire_bounded")
+
+        val rust_rt = read_file("src/compiler_rust/runtime/src/value/dict_scope_read.rs")
+        expect(rust_rt).to_contain("const READ_BUSY: i64 = -2")
+        expect(rust_rt).to_contain("OnceLock<RwLock<Registry>>")
+        expect(rust_rt).to_contain("HeapMetaRead::Busy => return ReadOutcome::Busy")
+
+        val heap_rt = read_file("src/compiler_rust/runtime/src/value/heap.rs")
+        expect(heap_rt).to_contain("enum HeapMetaRead")
+        expect(heap_rt).to_contain("try_read_registered_object_meta_v2")
+
+        val sem_rt = read_file("src/compiler_rust/runtime/src/value/sync_semaphore.rs")
+        expect(sem_rt).to_contain("rt_semaphore_try_acquire")
+        expect(sem_rt.contains("inner.count.try_lock()")).to_equal(false)

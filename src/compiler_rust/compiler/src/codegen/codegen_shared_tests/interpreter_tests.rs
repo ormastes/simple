@@ -123,6 +123,45 @@ mod interpreter_value_checks {
     }
 
     #[test]
+    fn box_unbox_int_wide_roundtrip() {
+        let cases = [
+            // Inline 61-bit signed values (including exact boundaries)
+            0i64,
+            42,
+            -1,
+            (1i64 << 60) - 1,
+            -(1i64 << 60),
+            // Wide (>61-bit signed) values that previously truncated under << 3 / >> 3
+            1i64 << 60,
+            -(1i64 << 60) - 1,
+            1i64 << 62,
+            i64::MAX,
+            i64::MIN,
+        ];
+        for v in cases {
+            let insts = vec![
+                MirInst::ConstInt {
+                    dest: VReg(0),
+                    value: v,
+                },
+                MirInst::BoxInt {
+                    dest: VReg(1),
+                    value: VReg(0),
+                },
+                MirInst::UnboxInt {
+                    dest: VReg(2),
+                    value: VReg(1),
+                },
+            ];
+            assert_eq!(
+                interpreter_value(&insts, VReg(2)),
+                v,
+                "BoxInt/UnboxInt roundtrip failed for {v:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn global_store_load_roundtrip() {
         let insts = vec![
             MirInst::ConstInt {

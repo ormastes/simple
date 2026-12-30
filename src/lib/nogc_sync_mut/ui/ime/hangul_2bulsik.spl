@@ -1,0 +1,468 @@
+#![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)]
+# Korean 2-Bulsik (두벌식) Hangul IME Automaton & NFD->NFC Normalizer
+#
+# Pure-Simple deterministic 7-state automaton implementing:
+#   - Standard KS X 5002 Korean 2-Bulsik QWERTY key mapping (19 consonants, 14 vowels)
+#   - Canonical Unicode Hangul syllable composition: S = 0xAC00 + (L * 21 + V) * 28 + T
+#   - Compatibility Jamo display for lone choseong (U+3131..U+314E) & lone vowel (U+314F..U+3163)
+#   - All 7 compound vowels (겹모음) and all 11 compound finals (겹받침)
+#   - Single and compound Dokkaebibul (도깨비불) jongseong-to-choseong splitting
+#   - Jamo-by-Jamo Backspace peel-back while composing, pass-through when idle
+#   - Atomic right-edge flush() for click, drag, blur, arrow keys, Tab, and Enter
+#   - Unicode NFD Conjoining Jamo (U+1100..U+11C2) -> NFC precomposed normalization
+
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+
+pub struct HangulStepResult:
+    committed: text
+    preedit: text
+    consumed: bool
+
+pub fn hangul_compose_syllable(l_idx: i64, v_idx: i64, t_idx: i64) -> text:
+    """Compose a precomposed Unicode Hangul syllable S = 0xAC00 + (L * 21 + V) * 28 + T."""
+    if l_idx < 0 or l_idx > 18:
+        return ""
+    if v_idx < 0 or v_idx > 20:
+        return ""
+    if t_idx < 0 or t_idx > 27:
+        return ""
+    val cp = 0xAC00 + (l_idx * 21 + v_idx) * 28 + t_idx
+    char_from_codepoint(cp)
+
+pub fn hangul_compat_choseong(l_idx: i64) -> text:
+    """Map choseong index (0..18) to Hangul Compatibility Jamo (U+3131..U+314E)."""
+    val cp = match l_idx:
+        0: 0x3131   # ㄱ
+        1: 0x3132   # ㄲ
+        2: 0x3134   # ㄴ
+        3: 0x3137   # ㄷ
+        4: 0x3138   # ㄸ
+        5: 0x3139   # ㄹ
+        6: 0x3141   # ㅁ
+        7: 0x3142   # ㅂ
+        8: 0x3143   # ㅃ
+        9: 0x3145   # ㅅ
+        10: 0x3146  # ㅆ
+        11: 0x3147  # ㅇ
+        12: 0x3148  # ㅈ
+        13: 0x3149  # ㅉ
+        14: 0x314A  # ㅊ
+        15: 0x314B  # ㅋ
+        16: 0x314C  # ㅌ
+        17: 0x314D  # ㅍ
+        18: 0x314E  # ㅎ
+        _: -1
+    if cp < 0:
+        return ""
+    char_from_codepoint(cp)
+
+pub fn hangul_compat_jungseong(v_idx: i64) -> text:
+    """Map jungseong index (0..20) to Hangul Compatibility Jamo (U+314F..U+3163)."""
+    if v_idx < 0 or v_idx > 20:
+        return ""
+    char_from_codepoint(0x314F + v_idx)
+
+pub fn hangul_combine_vowel(v1: i64, v2: i64) -> i64:
+    """Combine two medial vowels into one of the 7 compound vowels (겹모음), or -1."""
+    if v1 == 8 and v2 == 0:
+        return 9    # ㅗ + ㅏ -> ㅘ
+    if v1 == 8 and v2 == 1:
+        return 10   # ㅗ + ㅐ -> ㅙ
+    if v1 == 8 and v2 == 20:
+        return 11   # ㅗ + ㅣ -> ㅚ
+    if v1 == 13 and v2 == 4:
+        return 14   # ㅜ + ㅓ -> ㅝ
+    if v1 == 13 and v2 == 5:
+        return 15   # ㅜ + ㅔ -> ㅞ
+    if v1 == 13 and v2 == 20:
+        return 16   # ㅜ + ㅣ -> ㅟ
+    if v1 == 18 and v2 == 20:
+        return 19   # ㅡ + ㅣ -> ㅢ
+    -1
+
+pub fn hangul_split_vowel(v: i64) -> (i64, i64):
+    """Split a compound vowel back into (base, second), or (-1, -1) if simple."""
+    match v:
+        9: (8, 0)     # ㅘ -> ㅗ + ㅏ
+        10: (8, 1)    # ㅙ -> ㅗ + ㅐ
+        11: (8, 20)   # ㅚ -> ㅗ + ㅣ
+        14: (13, 4)   # ㅝ -> ㅜ + ㅓ
+        15: (13, 5)   # ㅞ -> ㅜ + ㅔ
+        16: (13, 20)  # ㅟ -> ㅜ + ㅣ
+        19: (18, 20)  # ㅢ -> ㅡ + ㅣ
+        _: (-1, -1)
+
+pub fn hangul_choseong_to_jongseong(l_idx: i64) -> i64:
+    """Convert choseong index (0..18) to jongseong index (1..27), or -1 for ㄸ/ㅃ/ㅉ."""
+    match l_idx:
+        0: 1    # ㄱ
+        1: 2    # ㄲ
+        2: 4    # ㄴ
+        3: 7    # ㄷ
+        5: 8    # ㄹ
+        6: 16   # ㅁ
+        7: 17   # ㅂ
+        9: 19   # ㅅ
+        10: 20  # ㅆ
+        11: 21  # ㅇ
+        12: 22  # ㅈ
+        14: 23  # ㅊ
+        15: 24  # ㅋ
+        16: 25  # ㅌ
+        17: 26  # ㅍ
+        18: 27  # ㅎ
+        _: -1
+
+pub fn hangul_jongseong_to_choseong(t_idx: i64) -> i64:
+    """Convert a single jongseong index (1..27) to choseong index (0..18), or -1."""
+    match t_idx:
+        1: 0    # ㄱ
+        2: 1    # ㄲ
+        4: 2    # ㄴ
+        7: 3    # ㄷ
+        8: 5    # ㄹ
+        16: 6   # ㅁ
+        17: 7   # ㅂ
+        19: 9   # ㅅ
+        20: 10  # ㅆ
+        21: 11  # ㅇ
+        22: 12  # ㅈ
+        23: 14  # ㅊ
+        24: 15  # ㅋ
+        25: 16  # ㅌ
+        26: 17  # ㅍ
+        27: 18  # ㅎ
+        _: -1
+
+pub fn hangul_combine_final(t1: i64, t2: i64) -> i64:
+    """Combine two single jongseong indices into one of the 11 compound finals (겹받침), or -1."""
+    if t1 == 1 and t2 == 19:
+        return 3    # ㄱ + ㅅ -> ㄳ
+    if t1 == 4 and t2 == 22:
+        return 5    # ㄴ + ㅈ -> ㄵ
+    if t1 == 4 and t2 == 27:
+        return 6    # ㄴ + ㅎ -> ㄶ
+    if t1 == 8 and t2 == 1:
+        return 9    # ㄹ + ㄱ -> ㄺ
+    if t1 == 8 and t2 == 16:
+        return 10   # ㄹ + ㅁ -> ㄻ
+    if t1 == 8 and t2 == 17:
+        return 11   # ㄹ + ㅂ -> ㄼ
+    if t1 == 8 and t2 == 19:
+        return 12   # ㄹ + ㅅ -> ㄽ
+    if t1 == 8 and t2 == 25:
+        return 13   # ㄹ + ㅌ -> ㄾ
+    if t1 == 8 and t2 == 26:
+        return 14   # ㄹ + ㅍ -> ㄿ
+    if t1 == 8 and t2 == 27:
+        return 15   # ㄹ + ㅎ -> ㅀ
+    if t1 == 17 and t2 == 19:
+        return 18   # ㅂ + ㅅ -> ㅄ
+    -1
+
+pub fn hangul_split_final(t: i64) -> (i64, i64):
+    """Split a compound jongseong back into (t1, t2), or (-1, -1) if simple."""
+    match t:
+        3: (1, 19)    # ㄳ -> ㄱ + ㅅ
+        5: (4, 22)    # ㄵ -> ㄴ + ㅈ
+        6: (4, 27)    # ㄶ -> ㄴ + ㅎ
+        9: (8, 1)     # ㄺ -> ㄹ + ㄱ
+        10: (8, 16)   # ㄻ -> ㄹ + ㅁ
+        11: (8, 17)   # ㄼ -> ㄹ + ㅂ
+        12: (8, 19)   # ㄽ -> ㄹ + ㅅ
+        13: (8, 25)   # ㄾ -> ㄹ + ㅌ
+        14: (8, 26)   # ㄿ -> ㄹ + ㅍ
+        15: (8, 27)   # ㅀ -> ㄹ + ㅎ
+        18: (17, 19)  # ㅄ -> ㅂ + ㅅ
+        _: (-1, -1)
+
+fn _key_to_choseong(key: text) -> i64:
+    """Map standard 2-Bulsik QWERTY consonant key to choseong index (0..18), or -1."""
+    match key:
+        "r": 0    # ㄱ
+        "R": 1    # ㄲ
+        "s": 2    # ㄴ
+        "S": 2    # ㄴ (no shifted variant)
+        "e": 3    # ㄷ
+        "E": 4    # ㄸ
+        "f": 5    # ㄹ
+        "F": 5    # ㄹ (no shifted variant)
+        "a": 6    # ㅁ
+        "A": 6    # ㅁ (no shifted variant)
+        "q": 7    # ㅂ
+        "Q": 8    # ㅃ
+        "t": 9    # ㅅ
+        "T": 10   # ㅆ
+        "d": 11   # ㅇ
+        "D": 11   # ㅇ (no shifted variant)
+        "w": 12   # ㅈ
+        "W": 13   # ㅉ
+        "c": 14   # ㅊ
+        "C": 14   # ㅊ (no shifted variant)
+        "z": 15   # ㅋ
+        "Z": 15   # ㅋ (no shifted variant)
+        "x": 16   # ㅌ
+        "X": 16   # ㅌ (no shifted variant)
+        "v": 17   # ㅍ
+        "V": 17   # ㅍ (no shifted variant)
+        "g": 18   # ㅎ
+        "G": 18   # ㅎ (no shifted variant)
+        _: -1
+
+fn _key_to_jungseong(key: text) -> i64:
+    """Map standard 2-Bulsik QWERTY vowel key to jungseong index (0..20), or -1."""
+    match key:
+        "k": 0    # ㅏ
+        "K": 0    # ㅏ (no shifted variant)
+        "o": 1    # ㅐ
+        "i": 2    # ㅑ
+        "I": 2    # ㅑ (no shifted variant)
+        "O": 3    # ㅒ
+        "j": 4    # ㅓ
+        "J": 4    # ㅓ (no shifted variant)
+        "p": 5    # ㅔ
+        "u": 6    # ㅕ
+        "U": 6    # ㅕ (no shifted variant)
+        "P": 7    # ㅖ
+        "h": 8    # ㅗ
+        "H": 8    # ㅗ (no shifted variant)
+        "y": 12   # ㅛ
+        "Y": 12   # ㅛ (no shifted variant)
+        "n": 13   # ㅜ
+        "N": 13   # ㅜ (no shifted variant)
+        "b": 17   # ㅠ
+        "B": 17   # ㅠ (no shifted variant)
+        "m": 18   # ㅡ
+        "M": 18   # ㅡ (no shifted variant)
+        "l": 20   # ㅣ
+        "L": 20   # ㅣ (no shifted variant)
+        _: -1
+
+pub fn hangul_normalize_nfd_to_nfc(s: text) -> text:
+    """Collapse NFD Conjoining Jamo sequences (U+1100..U+11C2) into NFC precomposed syllables."""
+    val cps = text_codepoints(s)
+    val n = cps.len()
+    var out = ""
+    var i: i64 = 0
+    while i < n:
+        val cp = cps[i]
+        if cp >= 0x1100 and cp <= 0x1112 and i + 1 < n and cps[i + 1] >= 0x1161 and cps[i + 1] <= 0x1175:
+            val l = cp - 0x1100
+            val v = cps[i + 1] - 0x1161
+            if i + 2 < n and cps[i + 2] >= 0x11A8 and cps[i + 2] <= 0x11C2:
+                val t = cps[i + 2] - 0x11A7
+                out = out + hangul_compose_syllable(l, v, t)
+                i = i + 3
+            else:
+                out = out + hangul_compose_syllable(l, v, 0)
+                i = i + 2
+        elif cp >= 0xAC00 and cp <= 0xD7A3 and (cp - 0xAC00) % 28 == 0 and i + 1 < n and cps[i + 1] >= 0x11A8 and cps[i + 1] <= 0x11C2:
+            val t = cps[i + 1] - 0x11A7
+            out = out + char_from_codepoint(cp + t)
+            i = i + 2
+        else:
+            out = out + char_from_codepoint(cp)
+            i = i + 1
+    out
+
+pub class Hangul2BulsikAutomaton:
+    l_idx: i64
+    v_idx: i64
+    t_idx: i64
+
+    static fn new() -> Hangul2BulsikAutomaton:
+        Hangul2BulsikAutomaton(l_idx: -1, v_idx: -1, t_idx: 0)
+
+    fn is_composing() -> bool:
+        self.l_idx >= 0 or self.v_idx >= 0
+
+    fn preedit() -> text:
+        if self.l_idx >= 0 and self.v_idx >= 0:
+            return hangul_compose_syllable(self.l_idx, self.v_idx, self.t_idx)
+        if self.l_idx >= 0:
+            return hangul_compat_choseong(self.l_idx)
+        if self.v_idx >= 0:
+            return hangul_compat_jungseong(self.v_idx)
+        ""
+
+    me reset():
+        self.l_idx = -1
+        self.v_idx = -1
+        self.t_idx = 0
+
+    me flush() -> text:
+        """Atomically commit current preedit syllable/jamo and reset to idle."""
+        val out = self.preedit()
+        self.reset()
+        out
+
+    me feed_key(key: text) -> HangulStepResult:
+        """Process one QWERTY keystroke in Korean 2-Bulsik mode."""
+        val c_idx = _key_to_choseong(key)
+        if c_idx >= 0:
+            return self._feed_consonant(c_idx)
+        val v_in = _key_to_jungseong(key)
+        if v_in >= 0:
+            return self._feed_vowel(v_in)
+        # Non-jamo key (space, punctuation, digit, etc.): right-edge flush, pass key through.
+        val flushed = self.flush()
+        HangulStepResult(committed: flushed, preedit: "", consumed: false)
+
+    me feed_text(keys: text) -> HangulStepResult:
+        """Feed a sequence of single-character keys, accumulating committed output."""
+        val cps = text_codepoints(keys)
+        var acc_committed = ""
+        var last_preedit = self.preedit()
+        var last_consumed = false
+        var i: i64 = 0
+        while i < cps.len():
+            val ch = char_from_codepoint(cps[i])
+            val step = self.feed_key(ch)
+            if step.committed != "":
+                acc_committed = acc_committed + step.committed
+            last_preedit = step.preedit
+            last_consumed = step.consumed
+            i = i + 1
+        HangulStepResult(committed: acc_committed, preedit: last_preedit, consumed: last_consumed)
+
+    me _feed_consonant(c_idx: i64) -> HangulStepResult:
+        # S0: Idle -> S1 (lone choseong)
+        if self.l_idx < 0 and self.v_idx < 0:
+            self.l_idx = c_idx
+            self.v_idx = -1
+            self.t_idx = 0
+            return HangulStepResult(committed: "", preedit: self.preedit(), consumed: true)
+
+        # S6: Lone vowel -> commit lone vowel, start S1
+        if self.l_idx < 0 and self.v_idx >= 0:
+            val committed = self.preedit()
+            self.l_idx = c_idx
+            self.v_idx = -1
+            self.t_idx = 0
+            return HangulStepResult(committed: committed, preedit: self.preedit(), consumed: true)
+
+        # S1: Lone choseong -> commit lone choseong, start new S1
+        if self.l_idx >= 0 and self.v_idx < 0:
+            val committed = self.preedit()
+            self.l_idx = c_idx
+            self.v_idx = -1
+            self.t_idx = 0
+            return HangulStepResult(committed: committed, preedit: self.preedit(), consumed: true)
+
+        # S2/S3: L + V (no jongseong yet)
+        if self.t_idx == 0:
+            val j = hangul_choseong_to_jongseong(c_idx)
+            if j > 0:
+                self.t_idx = j
+                return HangulStepResult(committed: "", preedit: self.preedit(), consumed: true)
+            # ㄸ, ㅃ, ㅉ cannot be jongseong: commit L+V and start new choseong
+            val committed = self.preedit()
+            self.l_idx = c_idx
+            self.v_idx = -1
+            self.t_idx = 0
+            return HangulStepResult(committed: committed, preedit: self.preedit(), consumed: true)
+
+        # S4/S5: L + V + T -> try forming compound final (겹받침)
+        val j2 = hangul_choseong_to_jongseong(c_idx)
+        if j2 > 0:
+            val combined = hangul_combine_final(self.t_idx, j2)
+            if combined > 0:
+                self.t_idx = combined
+                return HangulStepResult(committed: "", preedit: self.preedit(), consumed: true)
+
+        # Cannot combine into compound final: commit current syllable, start new S1
+        val committed = self.preedit()
+        self.l_idx = c_idx
+        self.v_idx = -1
+        self.t_idx = 0
+        HangulStepResult(committed: committed, preedit: self.preedit(), consumed: true)
+
+    me _feed_vowel(v_in: i64) -> HangulStepResult:
+        # S0: Idle -> S6 (lone vowel)
+        if self.l_idx < 0 and self.v_idx < 0:
+            self.l_idx = -1
+            self.v_idx = v_in
+            self.t_idx = 0
+            return HangulStepResult(committed: "", preedit: self.preedit(), consumed: true)
+
+        # S6: Lone vowel -> try compound vowel, else commit and start new lone vowel
+        if self.l_idx < 0 and self.v_idx >= 0:
+            val combined = hangul_combine_vowel(self.v_idx, v_in)
+            if combined >= 0:
+                self.v_idx = combined
+                return HangulStepResult(committed: "", preedit: self.preedit(), consumed: true)
+            val committed = self.preedit()
+            self.l_idx = -1
+            self.v_idx = v_in
+            self.t_idx = 0
+            return HangulStepResult(committed: committed, preedit: self.preedit(), consumed: true)
+
+        # S1: Lone choseong -> S2 (L + V)
+        if self.l_idx >= 0 and self.v_idx < 0:
+            self.v_idx = v_in
+            self.t_idx = 0
+            return HangulStepResult(committed: "", preedit: self.preedit(), consumed: true)
+
+        # S2/S3: L + V (no jongseong) -> try compound vowel, else commit and start lone vowel
+        if self.t_idx == 0:
+            val combined = hangul_combine_vowel(self.v_idx, v_in)
+            if combined >= 0:
+                self.v_idx = combined
+                return HangulStepResult(committed: "", preedit: self.preedit(), consumed: true)
+            val committed = self.preedit()
+            self.l_idx = -1
+            self.v_idx = v_in
+            self.t_idx = 0
+            return HangulStepResult(committed: committed, preedit: self.preedit(), consumed: true)
+
+        # S4/S5: L + V + T + vowel -> Dokkaebibul (도깨비불) splitting!
+        val split = hangul_split_final(self.t_idx)
+        if split.0 > 0 and split.1 > 0:
+            # Compound jongseong (T1, T2): commit L+V+T1, start choseong(T2) + v_in
+            val committed = hangul_compose_syllable(self.l_idx, self.v_idx, split.0)
+            self.l_idx = hangul_jongseong_to_choseong(split.1)
+            self.v_idx = v_in
+            self.t_idx = 0
+            return HangulStepResult(committed: committed, preedit: self.preedit(), consumed: true)
+
+        # Single jongseong T: commit L+V, start choseong(T) + v_in
+        val committed = hangul_compose_syllable(self.l_idx, self.v_idx, 0)
+        self.l_idx = hangul_jongseong_to_choseong(self.t_idx)
+        self.v_idx = v_in
+        self.t_idx = 0
+        HangulStepResult(committed: committed, preedit: self.preedit(), consumed: true)
+
+    me backspace() -> HangulStepResult:
+        """Jamo-by-Jamo Backspace peel-back while composing; consumed=false when idle."""
+        if not self.is_composing():
+            return HangulStepResult(committed: "", preedit: "", consumed: false)
+
+        if self.t_idx > 0:
+            val split_t = hangul_split_final(self.t_idx)
+            if split_t.0 > 0:
+                self.t_idx = split_t.0
+            else:
+                self.t_idx = 0
+            return HangulStepResult(committed: "", preedit: self.preedit(), consumed: true)
+
+        if self.v_idx >= 0:
+            val split_v = hangul_split_vowel(self.v_idx)
+            if split_v.0 >= 0:
+                self.v_idx = split_v.0
+            else:
+                self.v_idx = -1
+            return HangulStepResult(committed: "", preedit: self.preedit(), consumed: true)
+
+        # Lone choseong -> idle
+        self.l_idx = -1
+        self.v_idx = -1
+        self.t_idx = 0
+        HangulStepResult(committed: "", preedit: "", consumed: true)
+
+export HangulStepResult, Hangul2BulsikAutomaton
+export hangul_compose_syllable, hangul_compat_choseong, hangul_compat_jungseong
+export hangul_combine_vowel, hangul_split_vowel
+export hangul_choseong_to_jongseong, hangul_jongseong_to_choseong
+export hangul_combine_final, hangul_split_final
+export hangul_normalize_nfd_to_nfc

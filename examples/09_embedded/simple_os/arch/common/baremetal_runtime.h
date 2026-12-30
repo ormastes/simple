@@ -43,7 +43,7 @@ typedef int64_t RuntimeValue;
 #define TAG_SPECIAL 0x3ULL
 
 #define ENCODE_INT(v)  ((RuntimeValue)(((uint64_t)(int64_t)(v) << 3) | TAG_INT))
-#define DECODE_INT(v)  ((int64_t)((uint64_t)(v) >> 3))
+#define DECODE_INT(v)  ((int64_t)(v) >> 3)  /* keeps the sign */
 
 #define ENCODE_PTR(p)  ((RuntimeValue)((uint64_t)(uintptr_t)(p) | TAG_HEAP))
 #define DECODE_PTR(v)  ((void*)((uint64_t)(v) & ~TAG_MASK))
@@ -55,6 +55,8 @@ typedef int64_t RuntimeValue;
 #define IS_NIL(v)      ((v) == (RuntimeValue)TAG_SPECIAL)
 
 #define NIL_VALUE      ((RuntimeValue)TAG_SPECIAL)
+
+#include "object_header.h"
 
 /* The values CODEGEN actually produces and consumes for a Simple `bool`.
  *
@@ -102,6 +104,7 @@ static inline void runtime_heap_header_init(HeapHeader *header, uint8_t type) {
 }
 
 #define BAREMETAL_GC_BYTE_PACKED 0x08u
+#define BAREMETAL_GC_WORDS_PACKED 0x10u /* [u64] of raw words, x86_64 only */
 
 /* len MUST be uint64_t (data therefore at offset 16). Codegen inlines
  * `text.len()` as an i64 load at offset 8 and emits string objects with a
@@ -119,12 +122,39 @@ typedef struct {
 _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at offset 8: codegen inlines .len() as an i64 load there");
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16 to match compiler-emitted string objects");
 
+/* A test on another host asks for this layout by name. */
+#if defined(__x86_64__) || defined(SIMPLEOS_TEST_X86_64_LAYOUT)
+#include "x86_64_array_layout.h"
+/* The layout x86_64 codegen and baremetal_stubs.c use: 64-bit len and cap and
+ * an items POINTER. Reading such an array through the inline-items layout below
+ * takes the capacity as element 0 and the pointer as element 1. */
+typedef struct {
+    HeapHeader    hdr;
+    uint64_t      len;
+    uint64_t      cap;
+    RuntimeValue *items;
+} RuntimeArray;
+SIMPLEOS_CHECK_ARRAY_LAYOUT(RuntimeArray);
+#else
 typedef struct {
     HeapHeader   hdr;
     uint32_t     len;
     uint32_t     cap;
     RuntimeValue items[];
 } RuntimeArray;
+#endif
+
+RuntimeValue simpleos_word_value(uint64_t word);
+
+/* One element as a tagged value; a packed [u8] stores raw bytes. */
+static inline RuntimeValue runtime_array_element(const RuntimeArray *array, uint64_t index) {
+    if (array->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED)
+        return ENCODE_INT(((const uint8_t *)array->items)[index]);
+#if defined(__x86_64__) || defined(SIMPLEOS_TEST_X86_64_LAYOUT)
+    if (array->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED) return simpleos_word_value((uint64_t)array->items[index]);
+#endif
+    return array->items[index];
+}
 
 typedef struct {
     HeapHeader    hdr;

@@ -29,8 +29,30 @@ class LoadResult:
 # Public API
 # ---------------------------------------------------------------------------
 
+fn _is_safe_store_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    val segments = path.split("/")
+    for seg in segments:
+        if seg == "..":
+            return false
+    val bs_segments = path.split("\\")
+    for seg in bs_segments:
+        if seg == "..":
+            return false
+    true
+
 fn save_sdn(store: PrivilegeStore, path: text) -> SaveResult:
     """Serialize `store` to `path`. Write via `.tmp` then move into place."""
+    if not _is_safe_store_path(path):
+        return SaveResult(ok: false, error: "invalid privilege store path")
     val content = privilege_store_encode(store)
     if not file_atomic_write(path, content):
         return SaveResult(ok: false, error: "failed to finalise {path}")
@@ -38,11 +60,15 @@ fn save_sdn(store: PrivilegeStore, path: text) -> SaveResult:
 
 fn load_sdn(path: text) -> LoadResult:
     """Load a privilege store from `path`. Missing file → empty store."""
+    if not _is_safe_store_path(path):
+        return LoadResult(ok: false, value: PrivilegeStore.new(), error: "invalid privilege store path")
     if not is_file(path):
         return LoadResult(ok: true, value: PrivilegeStore.new(), error: "")
     val content = read_file(path)
     if content == "":
         return LoadResult(ok: true, value: PrivilegeStore.new(), error: "")
+    if content.contains("\0"):
+        return LoadResult(ok: false, value: PrivilegeStore.new(), error: "invalid null byte in privilege store")
     val decoded = privilege_store_decode(content)
     if not decoded.ok:
         return LoadResult(ok: false, value: PrivilegeStore.new(), error: decoded.error)

@@ -13,7 +13,18 @@ Production composition selects `build/database/postgres_mimic_server.smf`, a
 compiled `.lsm` library, or a native executable. Interpreter-mode tools connect
 to or load the cached artifact; they do not interpret database hot paths.
 
-Current compatibility boundary: session/simple-query semantics are implemented.
-Binary PostgreSQL v3 framing, TLS, SCRAM, extended query, COPY, replication, and
-live TCP acceptance require later contract-tested adapters and must not be
-advertised as supported yet.
+The hosted listener is `src/app/postgres_mimic_server/wire_serve.spl`
+(`--pgwire`). One loop owns the listener, all connections and the database;
+sockets never block and statements run one at a time, so there are no locks.
+The engine has a single transaction, so while one connection is inside
+`BEGIN..COMMIT` the others' statements wait, and an owner idle for 15 s is
+rolled back and disconnected. `scram.spl` holds the server side of
+SCRAM-SHA-256; without a user file only loopback may be bound.
+
+Supported: protocol 3.0 startup, simple queries (several statements per
+message run as one unit), transactions, errors, NULL, int8/float8/bool/bytea/text
+result types, SCRAM-SHA-256.
+
+Not supported and not to be advertised: TLS (SSLRequest is declined), the
+extended query protocol (Parse/Bind, answered with SQLSTATE 0A000), COPY,
+CancelRequest, SET/SHOW, `pg_catalog`, replication, per-user permissions.

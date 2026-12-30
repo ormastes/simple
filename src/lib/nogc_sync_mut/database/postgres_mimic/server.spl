@@ -6,7 +6,11 @@ kept behind a later transport adapter so the database engine remains testable.
 
 use std.database.pure_sql.{PureDatabase, pure_database_changes}
 use std.database.sql.types.{DbRow, DbError, DbValue}
+use nogc_sync_mut.database.pure_sql.schema.{PureColumnTypeV1}
 use nogc_sync_mut.database.pure_sql.database.{PureDatabaseBitmapReducerV1}
+use nogc_sync_mut.database.postgres_mimic.sql_split.{
+    pg_split_statements, pg_first_keyword, pg_transaction_command
+}
 
 enum PgSessionState:
     Starting
@@ -21,6 +25,7 @@ enum PgResponseKind:
     ReadyForQuery
     RowSet
     CommandComplete
+    EmptyQuery
     ErrorResponse
 
 struct PgResponse:
@@ -38,6 +43,8 @@ struct PgSession:
     database: text
     application_name: text
     state: PgSessionState
+    # Only queries and transaction commands are allowed.
+    read_only: bool
 
 fn pg_response(kind: PgResponseKind, tag: text, message: text) -> PgResponse:
     PgResponse(kind: kind, tag: tag, columns: [], rows: [], sqlstate: "", message: message, transaction_status: "I")
@@ -46,27 +53,69 @@ fn pg_error(sqlstate: text, message: text, status: text) -> PgResponse:
     PgResponse(kind: PgResponseKind.ErrorResponse, tag: "ERROR", columns: [], rows: [], sqlstate: sqlstate,
         message: message, transaction_status: status)
 
-fn first_keyword(sql: text) -> text:
-    val normalized = sql.trim().to_upper()
-    if normalized == "": return ""
-    normalized.split(" ")[0]
+fn pg_engine_error(error: DbError, status: text) -> PgResponse:
+    # The engine has no error codes, so the code is read from its message.
+    val message = match error:
+        DbError.QueryFailed(_, detail): detail
+        DbError.ConnectionFailed(_, detail): detail
+        _: error.message()
+    val sqlstate = if message.contains("UNIQUE constraint"): "23505"
+        elif message.contains("NOT NULL constraint"): "23502"
+        elif message == "canceling statement due to user request": "57014"
+        elif message.contains("no such table"): "42P01"
+        elif message.contains("no such column"): "42703"
+        elif message.contains("stale database handle") or message.contains("concurrent commit conflict"): "40001"
+        else: "42601"
+    pg_error(sqlstate, message, status)
 
 fn command_tag(sql: text, changes: i64) -> text:
-    match first_keyword(sql):
+    match pg_first_keyword(sql):
         "INSERT": "INSERT 0 {changes}"
         "UPDATE": "UPDATE {changes}"
         "DELETE": "DELETE {changes}"
         "CREATE": "CREATE"
         "DROP": "DROP"
-        "BEGIN": "BEGIN"
-        "COMMIT": "COMMIT"
-        "ROLLBACK": "ROLLBACK"
         keyword: keyword
+
+fn _pg_type_oid(declared: PureColumnTypeV1?) -> i64:
+    if declared.is_none(): return 0
+    match declared.unwrap():
+        PureColumnTypeV1.Integer: 20
+        PureColumnTypeV1.Real: 701
+        PureColumnTypeV1.Text: 25
+        PureColumnTypeV1.Boolean: 16
+        PureColumnTypeV1.Blob: 17
+
+# A loop: native lowering cannot resolve `.map` on another class's result.
+fn _pg_type_oids(declared: [PureColumnTypeV1?]) -> [i64]:
+    var out: [i64] = []
+    for one in declared: out.push(_pg_type_oid(one))
+    out
+
+fn pg_new_counters() -> Dict<text, i64>:
+    var out: Dict<text, i64> = {}
+    for name in ["connections_accepted", "connections_refused", "logins", "login_failures", "protocol_errors",
+            "timeouts", "cancel_requests", "statements", "statement_errors", "commits", "rollbacks"]:
+        out[name] = 0
+    out
 
 class PostgresMimicServer:
     db: PureDatabase
     sessions: Dict<i64, PgSession>
     next_session_id: i64
+    # The engine holds one transaction for the whole database. This is the
+    # session that opened it, 0 for none; every other session is refused until
+    # it ends, else their writes would join it and vanish on its ROLLBACK.
+    transaction_session: i64
+    # Type OIDs the last query declares for its columns; 0 where it declares none.
+    row_types: [i64]
+    # What a CancelRequest must name for each session, the sessions named by
+    # one, and the session whose statement is running, 0 for none.
+    cancel_keys: Dict<i64, i64>
+    cancelled: Dict<i64, bool>
+    running: i64
+    # What happened since the start, readable with `SHOW server_stats`.
+    counters: Dict<text, i64>
     # Opt-in RowBitmap AND reducer (an admitted vector provider). None = the
     # ordinary PureDatabase query path, which stays the default.
     bitmap: PureDatabaseBitmapReducerV1?
@@ -82,7 +131,7 @@ class PostgresMimicServer:
         Ok(PostgresMimicServer.with_db(PureDatabase.open(path)?))
 
     static fn with_db(db: PureDatabase) -> PostgresMimicServer:
-        PostgresMimicServer(db: db, sessions: {}, next_session_id: 1, bitmap: None,
+        PostgresMimicServer(db: db, sessions: {}, next_session_id: 1, transaction_session: 0, row_types: [], cancel_keys: {}, cancelled: {}, running: 0, counters: pg_new_counters(), bitmap: None,
             bitmap_provider_queries: 0, bitmap_provider_and_calls: 0,
             bitmap_ordinary_queries: 0, bitmap_last_reason: "")
 
@@ -92,8 +141,28 @@ class PostgresMimicServer:
         val id = self.next_session_id
         self.next_session_id = id + 1
         self.sessions[id] = PgSession(id: id, user: user, database: database,
-            application_name: application_name, state: PgSessionState.Ready)
+            application_name: application_name, state: PgSessionState.Ready, read_only: false)
         Ok(id)
+
+    me count(name: text):
+        if self.counters.contains_key(name):
+            self.counters[name] = self.counters[name] + 1
+
+    # A request with a wrong key is ignored, and as in PostgreSQL nobody is told.
+    me request_cancel(session_id: i64, key: i64):
+        if self.cancel_keys.has(session_id) and self.cancel_keys[session_id] == key: self.cancelled[session_id] = true
+
+    fn is_cancelled(session_id: i64) -> bool: self.cancelled.len() > 0 and self.cancelled.has(session_id)
+
+    # A request never outlives the statement it was meant for.
+    me clear_cancel(session_id: i64):
+        if self.is_cancelled(session_id): self.cancelled.remove(session_id)
+
+    me make_read_only(session_id: i64):
+        if not self.sessions.contains_key(session_id): return
+        var session = self.sessions[session_id]
+        session.read_only = true
+        self.sessions[session_id] = session
 
     fn startup_responses(session_id: i64) -> [PgResponse]:
         if not self.sessions.contains_key(session_id):
@@ -105,36 +174,167 @@ class PostgresMimicServer:
             pg_response(PgResponseKind.ReadyForQuery, "READY", "")
         ]
 
+    # A query string may hold several statements. The answer is the first error,
+    # else the last response, which is what libpq's PQexec returns.
     me simple_query(session_id: i64, sql: text) -> PgResponse:
-        if not self.sessions.contains_key(session_id): return pg_error("08003", "connection does not exist", "I")
-        var session = self.sessions[session_id]
-        if session.state == PgSessionState.Closed: return pg_error("08003", "connection is closed", "I")
-        val keyword = first_keyword(sql)
-        if keyword == "": return pg_error("42601", "empty query", self.status_byte(session.state))
-        if session.state == PgSessionState.FailedTransaction and keyword != "ROLLBACK":
-            return pg_error("25P02", "current transaction is aborted; issue ROLLBACK", "E")
+        val responses = self.simple_query_all(session_id, sql)
+        responses[responses.len() - 1]
 
-        if keyword == "SELECT" or keyword == "WITH" or keyword == "VALUES":
-            val queried = if self.bitmap.is_some(): self._bitmap_query_v1(sql) else: self.db.query(sql, [])
-            if queried.is_err():
-                if session.state == PgSessionState.InTransaction: session.state = PgSessionState.FailedTransaction
-                self.sessions[session_id] = session
-                return pg_error("42601", "query failed", self.status_byte(session.state))
+    # One response per statement executed; nothing runs after an error.
+    # Several statements outside a transaction commit or roll back together.
+    me simple_query_all(session_id: i64, sql: text) -> [PgResponse]:
+        if not self.sessions.contains_key(session_id): return [pg_error("08003", "connection does not exist", "I")]
+        val statements = pg_split_statements(sql)
+        val state = self.sessions[session_id].state
+        if statements.len() == 0:
+            var empty = pg_response(PgResponseKind.EmptyQuery, "", "")
+            empty.transaction_status = self.status_byte(state)
+            return [empty]
+        var grouped = statements.len() > 1 and state == PgSessionState.Ready
+        for statement in statements:
+            if pg_transaction_command(statement) != "": grouped = false
+        if grouped:
+            val begun = self._statement(session_id, "BEGIN", [])
+            if begun.kind == PgResponseKind.ErrorResponse: return [begun]
+        var responses: [PgResponse] = []
+        for statement in statements:
+            val response = self._statement(session_id, statement, [])
+            responses.push(response)
+            if response.kind == PgResponseKind.ErrorResponse: break
+        if grouped:
+            var last = responses[responses.len() - 1]
+            val ended = self._statement(session_id, "COMMIT", [])
+            if ended.kind == PgResponseKind.ErrorResponse:
+                responses.push(ended)
+            else:
+                last.transaction_status = "I"
+                responses[responses.len() - 1] = last
+        responses
+
+    # Runs one statement, as split by pg_split_statements, with its parameters.
+    me execute(session_id: i64, sql: text, params: [DbValue]) -> PgResponse:
+        if not self.sessions.contains_key(session_id): return pg_error("08003", "connection does not exist", "I")
+        self._statement(session_id, sql, params)
+
+    # Type OID of each `$n`, 0 where the statement does not tell.
+    me parameter_types(sql: text) -> [i64]: _pg_type_oids(self.db.parameter_types(sql))
+
+    fn returns_rows(sql: text) -> bool:
+        val keyword = pg_first_keyword(sql)
+        keyword == "SELECT" or keyword == "WITH" or keyword == "VALUES" or keyword == "SHOW"
+
+    # An error outside a statement also aborts the transaction it came in.
+    me fail_transaction(session_id: i64):
+        if self.transaction_session == session_id: self._set_state(session_id, PgSessionState.FailedTransaction)
+
+    # Not in a transaction.
+    fn is_idle(session_id: i64) -> bool: self.session_status(session_id) == "I"
+
+    fn session_status(session_id: i64) -> text:
+        if self.sessions.contains_key(session_id): self.status_byte(self.sessions[session_id].state) else: "I"
+
+    me _statement(session_id: i64, sql: text, params: [DbValue]) -> PgResponse:
+        self.count("statements")
+        self.running = session_id
+        # Stopping a COMMIT or ROLLBACK would leave its transaction open; a
+        # BEGIN can be stopped while it waits for the transaction of another.
+        val blocked = self.transaction_session != 0 and self.transaction_session != session_id
+        val stoppable = blocked or pg_transaction_command(sql) == ""
+        val stopped = stoppable and (self.db.stop_requested() or self.is_cancelled(session_id))
+        if stopped: self.fail_transaction(session_id)
+        val response = if stopped: pg_error("57014", "canceling statement due to user request", self.session_status(session_id))
+            else: self._run_statement(session_id, sql, params)
+        self.running = 0
+        # The BEGIN put before a batch must not use up the request meant for it.
+        if stoppable: self.clear_cancel(session_id)
+        if response.kind == PgResponseKind.ErrorResponse: self.count("statement_errors")
+        response
+
+    fn _show(sql: text, session: PgSession) -> PgResponse:
+        val status = self.status_byte(session.state)
+        val name = sql.slice(4, sql.byte_len()).trim().to_lower()
+        if name != "server_stats": return pg_error("42704", "unrecognized configuration parameter \"{name}\"", status)
+        val columns = ["name", "value"]
+        var rows: [DbRow] = []
+        for key in self.counters.keys():
+            rows.push(DbRow(columns: columns, values: [DbValue.Text(value: key), DbValue.Integer(value: self.counters[key])]))
+        PgResponse(kind: PgResponseKind.RowSet, tag: "SHOW", columns: columns, rows: rows, sqlstate: "", message: "",
+            transaction_status: status)
+
+    me _run_statement(session_id: i64, sql: text, params: [DbValue]) -> PgResponse:
+        var session = self.sessions[session_id]
+        if self.transaction_session != 0 and self.transaction_session != session_id:
+            return pg_error("55P03", "another session has an open transaction", self.status_byte(session.state))
+        val command = pg_transaction_command(sql)
+        if command != "": return self._transaction_command(session_id, command)
+        if session.state == PgSessionState.FailedTransaction:
+            return pg_error("25P02", "current transaction is aborted; issue ROLLBACK", "E")
+        self.row_types = []
+        if pg_first_keyword(sql) == "SHOW":
+            val shown = self._show(sql, session)
+            if shown.kind == PgResponseKind.ErrorResponse: self.fail_transaction(session_id)
+            return shown
+        if self.returns_rows(sql):
+            val queried = if self.bitmap.is_some() and params.len() == 0: self._bitmap_query_v1(sql) else: self.db.query(sql, params)
+            if queried.is_err(): return self._statement_failed(session_id, queried.unwrap_err())
             val rows = queried.unwrap()
-            val columns = if rows.len() > 0: rows[0].columns else: []
+            self.row_types = _pg_type_oids(self.db.last_column_types())
+            val columns = if rows.len() > 0: rows[0].columns else: self.db.last_columns()
             return PgResponse(kind: PgResponseKind.RowSet, tag: "SELECT {rows.len()}", columns: columns,
                 rows: rows, sqlstate: "", message: "", transaction_status: self.status_byte(session.state))
 
-        val executed = self.db.exec_sql(sql)
-        if executed.is_err():
-            if session.state == PgSessionState.InTransaction: session.state = PgSessionState.FailedTransaction
-            self.sessions[session_id] = session
-            return pg_error("42601", "statement failed", self.status_byte(session.state))
-        if keyword == "BEGIN": session.state = PgSessionState.InTransaction
-        elif keyword == "COMMIT" or keyword == "ROLLBACK": session.state = PgSessionState.Ready
+        if session.read_only:
+            self.fail_transaction(session_id)
+            return pg_error("42501", "permission denied: user \"{session.user}\" is read-only", self.session_status(session_id))
+        val executed = self.db.exec(sql, params)
+        if executed.is_err(): return self._statement_failed(session_id, executed.unwrap_err())
+        self._completed(command_tag(sql, pure_database_changes(self.db)), session.state)
+
+    fn _completed(tag: text, state: PgSessionState) -> PgResponse:
+        PgResponse(kind: PgResponseKind.CommandComplete, tag: tag, columns: [], rows: [],
+            sqlstate: "", message: "", transaction_status: self.status_byte(state))
+
+    me _statement_failed(session_id: i64, error: DbError) -> PgResponse:
+        self.fail_transaction(session_id)
+        pg_engine_error(error, self.status_byte(self.sessions[session_id].state))
+
+    me _set_state(session_id: i64, state: PgSessionState):
+        var session = self.sessions[session_id]
+        session.state = state
         self.sessions[session_id] = session
-        PgResponse(kind: PgResponseKind.CommandComplete, tag: command_tag(sql, pure_database_changes(self.db)), columns: [], rows: [],
-            sqlstate: "", message: "", transaction_status: self.status_byte(session.state))
+
+    # As in PostgreSQL: BEGIN inside a transaction and COMMIT/ROLLBACK outside
+    # one succeed without effect, and COMMIT of a failed transaction rolls back.
+    me _transaction_command(session_id: i64, command: text) -> PgResponse:
+        val state = self.sessions[session_id].state
+        if command == "BEGIN":
+            if state == PgSessionState.FailedTransaction:
+                return pg_error("25P02", "current transaction is aborted; issue ROLLBACK", "E")
+            if state == PgSessionState.Ready:
+                val begun = self.db.exec_sql("BEGIN")
+                if begun.is_err(): return pg_engine_error(begun.unwrap_err(), "I")
+                self.transaction_session = session_id
+                self._set_state(session_id, PgSessionState.InTransaction)
+            return self._completed("BEGIN", PgSessionState.InTransaction)
+        if state == PgSessionState.Ready: return self._completed(command, state)
+        if command == "COMMIT" and state == PgSessionState.InTransaction:
+            val committed = self.db.exec_sql("COMMIT")
+            if committed.is_err():
+                # A refused COMMIT leaves the engine transaction open.
+                self._roll_back(session_id)
+                return pg_engine_error(committed.unwrap_err(), "I")
+            self.transaction_session = 0
+            self.count("commits")
+            self._set_state(session_id, PgSessionState.Ready)
+            return self._completed("COMMIT", PgSessionState.Ready)
+        self._roll_back(session_id)
+        self._completed("ROLLBACK", PgSessionState.Ready)
+
+    me _roll_back(session_id: i64):
+        val _ = self.db.exec_sql("ROLLBACK")
+        self.count("rollbacks")
+        self.transaction_session = 0
+        self._set_state(session_id, PgSessionState.Ready)
 
     # SELECTs eligible for the two-term RowBitmap AND go through the installed
     # reducer; PureDatabase falls back to its ordinary path for everything else
@@ -166,9 +366,10 @@ class PostgresMimicServer:
 
     me terminate(session_id: i64) -> bool:
         if not self.sessions.contains_key(session_id): return false
-        var session = self.sessions[session_id]
-        session.state = PgSessionState.Closed
-        self.sessions[session_id] = session
+        if self.transaction_session == session_id: self._roll_back(session_id)
+        self.sessions.remove(session_id)
+        self.cancel_keys.remove(session_id)
+        self.clear_cancel(session_id)
         true
 
     fn status_byte(state: PgSessionState) -> text:
@@ -215,22 +416,15 @@ fn postgres_mimic_put_row_v1(server: PostgresMimicServer, table: text,
     server.db.put(table, values).is_ok()
 
 fn postgres_mimic_join_text(values: [text], separator: text) -> text:
-    var result = ""
-    var i = 0
-    while i < values.len():
-        if i > 0: result = result + separator
-        result = result + values[i]
-        i = i + 1
-    result
+    values.join(separator)
 
 fn postgres_mimic_row_tsv(row: DbRow) -> text:
-    var result = ""
+    var parts: [text] = []
     var i = 0
     while i < row.values.len():
-        if i > 0: result = result + "\t"
-        result = result + row.values[i].to_text()
+        parts.push(row.values[i].to_text())
         i = i + 1
-    result
+    parts.join("\t")
 
 export PgSessionState, PgResponseKind, PgResponse, PgSession, PostgresMimicServer
 export postgres_mimic_open, postgres_mimic_startup, postgres_mimic_simple_query

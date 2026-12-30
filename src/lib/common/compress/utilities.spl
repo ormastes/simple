@@ -83,12 +83,12 @@ pub fn write_u64_le(buf: [u8], value: u64) -> [u8]:
     result
 
 pub fn read_u16_le(data: [u8], pos: i64) -> Result<u16, CompressionError>:
-    if pos + 2 > data.len():
+    if pos < 0 or data.len() - pos < 2:
         return Err(CompressionError.TruncatedInput("need 2 bytes"))
     Ok(data[pos].to_u16() | (data[pos + 1].to_u16() << 8))
 
 pub fn read_u32_le(data: [u8], pos: i64) -> Result<u32, CompressionError>:
-    if pos + 4 > data.len():
+    if pos < 0 or data.len() - pos < 4:
         return Err(CompressionError.TruncatedInput("need 4 bytes"))
     Ok(data[pos].to_u32() |
         (data[pos + 1].to_u32() << 8) |
@@ -96,7 +96,7 @@ pub fn read_u32_le(data: [u8], pos: i64) -> Result<u32, CompressionError>:
         (data[pos + 3].to_u32() << 24))
 
 pub fn read_u64_le(data: [u8], pos: i64) -> Result<u64, CompressionError>:
-    if pos + 8 > data.len():
+    if pos < 0 or data.len() - pos < 8:
         return Err(CompressionError.TruncatedInput("need 8 bytes"))
     var value: u64 = 0u64
     var shift: u64 = 0u64
@@ -111,6 +111,8 @@ pub fn read_u64_le(data: [u8], pos: i64) -> Result<u64, CompressionError>:
 
 pub fn push_many_byte(buf: [u8], byte: u8, count: i64) -> [u8]:
     var result = buf
+    if count <= 0:
+        return result
     var i = 0
     while i < count:
         result.push(byte)
@@ -127,8 +129,9 @@ pub fn append_bytes(buf: [u8], bytes: [u8]) -> [u8]:
 
 pub fn append_bytes_range(buf: [u8], bytes: [u8], start: i64, end: i64) -> [u8]:
     var result = buf
-    var i = start
-    while i < end:
+    var i = if start < 0: 0 else: start
+    val limit = if end > bytes.len(): bytes.len() else: end
+    while i < limit:
         result.push(bytes[i])
         i = i + 1
     result
@@ -136,6 +139,8 @@ pub fn append_bytes_range(buf: [u8], bytes: [u8], start: i64, end: i64) -> [u8]:
 pub fn append_self_overlap_copy(buf: [u8], offset: i64, count: i64) -> Result<[u8], CompressionError>:
     if offset <= 0 or offset > buf.len():
         return Err(CompressionError.CorruptStream("invalid overlap copy offset"))
+    if count < 0:
+        return Err(CompressionError.CorruptStream("invalid overlap copy count"))
     var result = buf
     var i = 0
     while i < count:
@@ -157,7 +162,7 @@ pub fn append_self_overlap_copy_for_tier(buf: [u8], offset: i64, count: i64, tie
     append_self_overlap_copy(buf, offset, count)
 
 pub fn append_literal_copy(out: [u8], src: [u8], src_pos: i64, length: i64, context: text) -> Result<LiteralCopyResult, CompressionError>:
-    if src_pos + length > src.len():
+    if src_pos < 0 or length < 0 or src_pos > src.len() or length > src.len() - src_pos:
         return Err(CompressionError.TruncatedInput(context + " truncated"))
     var result = out
     var i = src_pos
@@ -167,6 +172,8 @@ pub fn append_literal_copy(out: [u8], src: [u8], src_pos: i64, length: i64, cont
     Ok(LiteralCopyResult(out: result, next_pos: src_pos + length))
 
 pub fn decode_match_extension_length(base: i64, data: [u8], pos: i64, context: text) -> Result<MatchExtensionResult, CompressionError>:
+    if base < 0 or pos < 0:
+        return Err(CompressionError.CorruptStream(context + " invalid match extension bounds"))
     var total = base
     var cur = pos
     while true:
@@ -174,6 +181,8 @@ pub fn decode_match_extension_length(base: i64, data: [u8], pos: i64, context: t
             return Err(CompressionError.TruncatedInput(context + " match extension truncated"))
         val b = data[cur].to_i64()
         cur = cur + 1
+        if total > 9223372036854775807 - b:
+            return Err(CompressionError.CorruptStream(context + " match extension length overflow"))
         total = total + b
         if b < 255:
             break

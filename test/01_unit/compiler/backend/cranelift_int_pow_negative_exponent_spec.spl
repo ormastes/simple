@@ -1,0 +1,59 @@
+# @cover src/compiler/70.backend/backend/cranelift_codegen_adapter.spl
+# @cover src/compiler/70.backend/backend/cranelift_runtime_imports.spl
+"""
+# Pure-Simple Cranelift stops on a negative integer exponent
+
+Reproducer for BUG-INT-POW-NEGATIVE-EXPONENT-LANES-DIFFER-20261209: the adapter
+of the self-hosted compiler returned 0 where the interpreter, the seed and the
+LLVM lowering report an error and exit 1.
+"""
+use std.spec.{describe, it, expect, step}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{env_get, process_run_timeout}
+use compiler.backend.cranelift_runtime_imports.{cl_aot_call_abi_begin, cl_aot_call_abi_end, cl_runtime_is_hosted}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_links_hosted_runtime}
+
+fn child_binary() -> text:
+    val named = env_get("SIMPLE_BINARY") ?? ""
+    if named != "": named else: simple_binary()
+
+fn run_case(name: text) -> (text, text, i64):
+    process_run_timeout(child_binary(),
+        ["run", "test/fixtures/compiler/cranelift_int_pow_stop.spl", name], 150000)
+
+describe "Cranelift adapter: integer ** with a negative exponent":
+    it "computes the powers whose exponent is not negative":
+        step("Exponent 0, a run-time exponent, and unsigned exponents from 2^63")
+        val (out, err, code) = run_case("values")
+        expect(out.trim()).to_equal("2 ** 3 = 8\n-3 ** 3 = -27\n7 ** 0 = 1\n0 ** 0 = 1\n" +
+            "2 ** 5 at run time = 32\n7 ** 0 at run time = 1\n1u64 ** 2^63 = 1\n2u64 ** 2^63 = 0\n" +
+            "1u64 ** max = 1\n1u64 ** 2^63 at run time = 1")
+        expect(err.contains("negative exponent")).to_equal(false)
+        expect(code).to_equal(0)
+
+    it "reports the error and exits 1 for a negative exponent":
+        for name in ["minus-one", "i64-min", "run-time"]:
+            step("Exponent case " + name)
+            val (out, err, code) = run_case(name)
+            expect(out.trim()).to_equal("")
+            expect(err).to_contain("negative exponent not supported for integers")
+            expect(code).to_equal(1)
+
+    it "names the runtime report only where the hosted runtime is linked":
+        expect(cranelift_links_hosted_runtime("", false)).to_equal(true)
+        expect(cranelift_links_hosted_runtime("aarch64-unknown-linux-gnu", false)).to_equal(true)
+        expect(cranelift_links_hosted_runtime("x86_64-pc-windows-gnu", false)).to_equal(true)
+        expect(cranelift_links_hosted_runtime("aarch64-apple-darwin", false)).to_equal(true)
+        expect(cranelift_links_hosted_runtime("x86_64-unknown-simpleos", false)).to_equal(false)
+        expect(cranelift_links_hosted_runtime("riscv64gc-unknown-none-elf", false)).to_equal(false)
+        expect(cranelift_links_hosted_runtime("x86_64-unknown-linux-gnu", true)).to_equal(false)
+
+    it "keeps the target of one module out of the next":
+        cl_aot_call_abi_begin(41, false)
+        expect(cl_runtime_is_hosted(41)).to_equal(false)
+        expect(cl_runtime_is_hosted(43)).to_equal(true)
+        cl_aot_call_abi_end()
+        expect(cl_runtime_is_hosted(41)).to_equal(true)
+        cl_aot_call_abi_begin(41)
+        expect(cl_runtime_is_hosted(41)).to_equal(true)
+        cl_aot_call_abi_end()

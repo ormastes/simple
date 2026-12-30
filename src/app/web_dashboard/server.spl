@@ -1,8 +1,11 @@
 #![allow(REQC004)]
 use app.web_dashboard.dashboard_html.{generate_full_dashboard_html_with_diagnostics_and_tooling}
 use app.web_dashboard.tmux_api.{handle_tmux_api}
+use app.web_dashboard.tasks_api.{handle_tasks_api_http}
+use app.web_dashboard.terminal_ws.{handle_terminal_ws, validate_terminal_ws_request, terminal_ws_handshake_response}
 use app.llm_dashboard.http_auth_boundary.{dashboard_header, dashboard_local_origin}
 use std.common.text_bytes.{text_to_bytes}
+use std.common.web.html_escape.{html_escape_core}
 use std.convert.{try_parse_int}
 use app.llm_dashboard.collectors.diagnostics_jsonl_collector.{collect_llm_diagnostics_jsonl, render_llm_diagnostics_panel_html}
 use app.llm_dashboard.collectors.tooling_artifact_collector.{collect_llm_tooling_artifacts, render_llm_tooling_artifacts_panel_html}
@@ -38,13 +41,82 @@ use app.llm_dashboard.web_login.{
 use std.io_runtime.{env_get}
 
 val DEFAULT_DIAGNOSTICS_JSONL = ".build/llm_dashboard/diagnostics/session.jsonl"
+val MAX_HEADER_LINE_BYTES: i64 = 8192
+val MAX_HEADER_COUNT: i64 = 128
+val MAX_HEADER_BYTES: i64 = 65536
+val MAX_BODY_BYTES: i64 = 65536
+val MAX_AGENT_LIVE_LINES: i64 = 500
+val DASHBOARD_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 # Auth is opt-in (DASH_AUTH=1) so plain localhost dev usage needs no login.
 fn _dash_auth_enabled() -> bool:
     env_get("DASH_AUTH") == "1"
 
+fn _header_has_ctl(value: text) -> bool:
+    value.contains("\r") or value.contains("\n") or value.contains("\0")
+
+fn _sanitize_header_value(value: text) -> text:
+    if _header_has_ctl(value):
+        return ""
+    value.trim()
+
+fn _sanitize_redirect_location(location: text) -> text:
+    if _header_has_ctl(location):
+        return "/"
+    val clean = location.trim()
+    if clean == "" or not clean.starts_with("/") or clean.starts_with("//") or clean.starts_with("/\\"):
+        return "/"
+    clean
+
+fn _security_headers() -> text:
+    "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nCache-Control: no-store\r\nContent-Security-Policy: " + DASHBOARD_CSP + "\r\n"
+
+fn _strip_single_crlf(line: text) -> text:
+    var s = line
+    if s.ends_with("\n"):
+        s = s.slice(0, s.byte_len() - 1)
+    if s.ends_with("\r"):
+        s = s.slice(0, s.byte_len() - 1)
+    s
+
+fn _is_ascii_digits_strict(value: text) -> bool:
+    val bytes = text_to_bytes(value)
+    if bytes.len() == 0 or bytes.len() > 10:
+        return false
+    for b in bytes:
+        if b < 48 or b > 57:
+            return false
+    true
+
+fn _is_valid_http_method(method: text) -> bool:
+    val bytes = text_to_bytes(method)
+    if bytes.len() == 0 or bytes.len() > 16:
+        return false
+    for b in bytes:
+        if b < 65 or b > 90:
+            return false
+    true
+
+fn _has_unsafe_path(path: text) -> bool:
+    if path == "" or not path.starts_with("/") or path.starts_with("//"):
+        return true
+    for b in text_to_bytes(path):
+        if b < 32 or b == 127:
+            return true
+    val clean = _clean_path(path)
+    if clean == "/.." or clean.contains("/../") or clean.ends_with("/..") or clean.contains("\\"):
+        return true
+    val lower_clean = clean.lower()
+    if lower_clean.contains("%2e%2e") or lower_clean.contains("%2f") or lower_clean.contains("%5c") or lower_clean.contains("%00"):
+        return true
+    false
+
+fn _is_tmux_api_path(path: text) -> bool:
+    path == "/api/tmux" or path.starts_with("/api/tmux/")
+
 fn _status_text(status: i64) -> text:
     match status:
+        case 101: "Switching Protocols"
         case 200:
             "OK"
         case 201: "Created"
@@ -53,6 +125,7 @@ fn _status_text(status: i64) -> text:
         case 404: "Not Found"
         case 405: "Method Not Allowed"
         case 413: "Payload Too Large"
+        case 429: "Too Many Requests"
         case 431: "Request Header Fields Too Large"
         case 502: "Bad Gateway"
         case 503: "Service Unavailable"
@@ -64,19 +137,40 @@ fn _status_text(status: i64) -> text:
             "Error"
 
 pub fn http_response(status: i64, content_type: text, body: text) -> text:
-    var response = "HTTP/1.1 " + str(status) + " " + _status_text(status) + "\r\n"
-    response = response + "Content-Type: " + content_type + "\r\n"
-    response = response + "Content-Length: " + str(text_to_bytes(body).len()) + "\r\nConnection: close\r\n\r\n"
-    response + body
+    val clean_ct = _sanitize_header_value(content_type).trim()
+    val safe_ct = if clean_ct == "": "text/plain" else: clean_ct
+    [
+        "HTTP/1.1 ",
+        str(status),
+        " ",
+        _status_text(status),
+        "\r\nContent-Type: ",
+        safe_ct,
+        "\r\nContent-Length: ",
+        str(text_to_bytes(body).len()),
+        "\r\n",
+        _security_headers(),
+        "Connection: close\r\n\r\n",
+        body
+    ].join("")
 
 pub fn http_redirect(location: text) -> text:
-    "HTTP/1.1 302 Found\r\nLocation: " + location + "\r\nContent-Length: 0\r\n\r\n"
+    http_redirect_with_headers(location, [])
 
 pub fn http_redirect_with_headers(location: text, extra_headers: [text]) -> text:
-    var response = "HTTP/1.1 302 Found\r\nLocation: " + location + "\r\n"
+    val safe_loc = _sanitize_redirect_location(location)
+    var parts: [text] = [
+        "HTTP/1.1 302 Found\r\nLocation: ",
+        safe_loc,
+        "\r\n",
+        _security_headers()
+    ]
     for header in extra_headers:
-        response = response + header + "\r\n"
-    response + "Content-Length: 0\r\n\r\n"
+        if not _header_has_ctl(header) and header.trim() != "":
+            parts.push(header)
+            parts.push("\r\n")
+    parts.push("Content-Length: 0\r\nConnection: close\r\n\r\n")
+    parts.join("")
 
 pub fn http_error(status: i64, message: text) -> text:
     http_response(status, "text/plain", message)
@@ -112,6 +206,9 @@ pub struct DashboardServer:
     # dispatching every request through route_http (auth optionally gated by
     # DASH_AUTH=1; see dash_route_request).
     fn start():
+        if self.port < 1 or self.port > 65535:
+            print "Error: Invalid port {self.port}; must be between 1 and 65535"
+            return
         print "Starting LLM dashboard web server on http://localhost:{self.port}"
         print "Press Ctrl+C to stop"
         match TcpListener.bind("127.0.0.1:{self.port}"):
@@ -134,47 +231,74 @@ pub struct DashboardServer:
         if stream.set_read_timeout(Some(15000)).is_err() or stream.set_write_timeout(Some(15000)).is_err():
             val _ = stream.close()
             return
-        match stream.read_line_bounded(8192):
+        match stream.read_line_bounded(MAX_HEADER_LINE_BYTES):
             Err(_):
                 val _ = stream.close()
                 return
-            Ok(request_line):
+            Ok(raw_request_line):
+                val request_line = _strip_single_crlf(raw_request_line)
+                if _header_has_ctl(request_line):
+                    val _ = stream.write_text(http_error(400, "Bad Request"))
+                    val _ = stream.close()
+                    return
                 val parts = request_line.split(" ")
-                if parts.len() < 2:
+                if parts.len() != 3:
                     val _ = stream.write_text(http_error(400, "Bad Request"))
                     val _ = stream.close()
                     return
                 val method = parts[0]
                 val path = parts[1]
+                val version = parts[2]
+                if not _is_valid_http_method(method) or (version != "HTTP/1.1" and version != "HTTP/1.0") or _has_unsafe_path(path):
+                    val _ = stream.write_text(http_error(400, "Bad Request"))
+                    val _ = stream.close()
+                    return
 
-                var headers = ""
+                var header_lines: [text] = []
                 var content_length = 0
                 var length_seen = false
                 var header_count = 0
+                var header_bytes = 0
                 loop:
-                    match stream.read_line_bounded(8192):
-                        Ok(header_line):
-                            if header_line.trim() == "":
+                    match stream.read_line_bounded(MAX_HEADER_LINE_BYTES):
+                        Ok(raw_header_line):
+                            val header_line = _strip_single_crlf(raw_header_line)
+                            if header_line == "":
                                 break
+                            if _header_has_ctl(header_line) or header_line.starts_with(" ") or header_line.starts_with("\t"):
+                                val _ = stream.write_text(http_error(400, "Invalid header"))
+                                val _ = stream.close()
+                                return
+                            if header_line.find(":") <= 0:
+                                val _ = stream.write_text(http_error(400, "Malformed header"))
+                                val _ = stream.close()
+                                return
                             header_count = header_count + 1
-                            if header_count > 128 or text_to_bytes(headers).len() + text_to_bytes(header_line).len() > 65536:
+                            header_bytes = header_bytes + text_to_bytes(header_line).len() + 1
+                            if header_count > MAX_HEADER_COUNT or header_bytes > MAX_HEADER_BYTES:
                                 val _ = stream.write_text(http_error(431, "Headers too large"))
                                 val _ = stream.close()
                                 return
-                            headers = "{headers}{header_line}\n"
-                            if header_line.lower().starts_with("transfer-encoding:"):
+                            header_lines.push(header_line)
+                            val lower_header = header_line.lower()
+                            if lower_header.starts_with("transfer-encoding:"):
                                 val _ = stream.write_text(http_error(400, "Transfer-Encoding not supported"))
                                 val _ = stream.close()
                                 return
-                            if header_line.lower().starts_with("content-length:"):
-                                val parsed = try_parse_int(header_line[15:].trim())
-                                if length_seen or parsed.is_none():
+                            if lower_header.starts_with("content-length:"):
+                                val raw_len = header_line[15:].trim()
+                                if length_seen or not _is_ascii_digits_strict(raw_len):
+                                    val _ = stream.write_text(http_error(400, "Invalid Content-Length"))
+                                    val _ = stream.close()
+                                    return
+                                val parsed = try_parse_int(raw_len)
+                                if parsed.is_none():
                                     val _ = stream.write_text(http_error(400, "Invalid Content-Length"))
                                     val _ = stream.close()
                                     return
                                 length_seen = true
                                 content_length = parsed.unwrap()
-                                if content_length < 0 or content_length > 65536:
+                                if content_length < 0 or content_length > MAX_BODY_BYTES:
                                     val _ = stream.write_text(http_error(413, "Body exceeds 65536 bytes"))
                                     val _ = stream.close()
                                     return
@@ -182,6 +306,7 @@ pub struct DashboardServer:
                             val _ = stream.write_text(http_error(400, "Incomplete headers"))
                             val _ = stream.close()
                             return
+                val headers = header_lines.join("\n")
 
                 var body = ""
                 if content_length > 0:
@@ -193,6 +318,15 @@ pub struct DashboardServer:
                             val _ = stream.close()
                             return
 
+                if _clean_path(path) == "/ws/terminal":
+                    val ws_precheck = self.dash_route_request(method, path, body, headers)
+                    if ws_precheck.starts_with("HTTP/1.1 101 "):
+                        handle_terminal_ws(stream, headers, _path_query(path))
+                    else:
+                        val _ = stream.write_text(ws_precheck)
+                    val _ = stream.close()
+                    return
+
                 val response = self.dash_route_request(method, path, body, headers)
                 val _ = stream.write_text(response)
                 val _ = stream.close()
@@ -200,6 +334,8 @@ pub struct DashboardServer:
     # Mux control always needs live operator authentication. The development
     # bypass applies only to unrelated read-only dashboard surfaces.
     fn dash_route_request(method: text, path: text, body: text, headers: text) -> text:
+        if _has_unsafe_path(path):
+            return http_error(400, "Invalid request path")
         val clean_path = _clean_path(path)
         val session = auth_session_from_headers(headers)
         if clean_path == "/login":
@@ -218,13 +354,29 @@ pub struct DashboardServer:
                 val active: DashboardAuthSession = session!
                 auth_delete_session(active.session_id)
             return http_redirect_with_headers("/login", [auth_clear_cookie_header()])
-        if clean_path.starts_with("/api/tmux"):
+        if clean_path == "/ws/terminal":
+            if not dashboard_local_origin(headers, self.port, true):
+                return http_error(403, "Same-origin operator request required")
+            if session.is_none():
+                return http_error(403, "Authenticated operator session required")
+            if method != "GET":
+                return http_error(405, "Method not supported")
+            val ws_check = validate_terminal_ws_request(headers, _path_query(path))
+            if ws_check.is_err():
+                return http_error(400, ws_check.unwrap_err())
+            return terminal_ws_handshake_response(ws_check.unwrap())
+        if _is_tmux_api_path(clean_path) or _is_tasks_api_path(clean_path):
             if not dashboard_local_origin(headers, self.port, method == "POST" or method == "DELETE"):
                 return http_error(403, "Same-origin operator request required")
             if session.is_some():
                 val active: DashboardAuthSession = session!
                 return self.route_http(method, path, body, active.session_id)
             return http_error(403, "Authenticated operator session required")
+        if _is_vllm_control_path(clean_path):
+            val action = _vllm_param(path, body, "action")
+            val require_origin = method != "GET" or not _vllm_is_read_only_action(action)
+            if not dashboard_local_origin(headers, self.port, require_origin):
+                return http_error(403, "Local operator origin required")
         if not _dash_auth_enabled():
             return self.route_http(method, path, body, "local-dev")
         if session.is_some():
@@ -262,10 +414,24 @@ pub struct DashboardServer:
         )
 
     fn route_http(method: text, path: text, body: text, session: text?) -> text:
+        if _has_unsafe_path(path):
+            return http_error(400, "Invalid request path")
         val clean_path = _clean_path(path)
+        if clean_path == "/ws/terminal":
+            if auth_session_lookup(session ?? "").is_none():
+                return http_error(403, "Authenticated operator session required")
+            if method != "GET":
+                return http_error(405, "Method not supported")
+            return http_error(400, "WebSocket upgrade headers required")
         if clean_path.starts_with("/api/tmux"):
             if auth_session_lookup(session ?? "").is_none():
                 return http_error(403, "Authenticated operator session required")
+        if _is_tasks_api_path(clean_path):
+            val verified = auth_session_lookup(session ?? "")
+            if verified.is_none():
+                return http_error(403, "Authenticated operator session required")
+            val active: DashboardAuthSession = verified!
+            return handle_tasks_api_http(method, path, body, active.username)
         if not _session_authenticated(session):
             if _is_agents_path(clean_path):
                 return http_redirect("/login")
@@ -284,10 +450,13 @@ pub struct DashboardServer:
             if method != "GET":
                 return http_error(401, "Method not supported")
             return http_response(200, "text/html", self.render_panel_fragment(_panel_name_from_path(clean_path)))
-        if path.starts_with("/api/vllm/control"):
-            if method != "GET":
-                return http_error(401, "Method not supported")
-            return http_response(200, "application/json", self._route_vllm_control(path))
+        if _is_vllm_control_path(clean_path):
+            if method != "GET" and method != "POST":
+                return http_error(405, "Method not supported")
+            val action = _vllm_param(path, body, "action")
+            if method == "GET" and not _vllm_is_read_only_action(action):
+                return http_error(405, "POST required for vLLM control mutations")
+            return http_response(200, "application/json", self._route_vllm_control(path, body, action))
         if path.starts_with("/api/tmux"):
             val reply = handle_tmux_api(method, path, body)
             return http_response(reply.0, reply.1, reply.2)
@@ -332,21 +501,28 @@ pub struct DashboardServer:
         val snapshot = collect_assistant_snapshot_from_root(self.agent_dir)
         val view = assistant_dashboard_live_view_from_snapshot(snapshot, assistant_bridge_default_policy(), 0, 0, false)
         val lines = assistant_dashboard_render_live_view(view)
-        var html = "<!doctype html><html><head><title>Agents</title></head><body><main id=\"agent-dashboard\"><h1>Agents</h1>"
-        html = html + "<section id=\"agent-live-view\">"
+        var parts: [text] = [
+            "<!doctype html><html><head><title>Agents</title></head><body><main id=\"agent-dashboard\"><h1>Agents</h1>",
+            "<section id=\"agent-live-view\">"
+        ]
+        var count: i64 = 0
         for line in lines:
-            html = html + "<p>" + _html_escape(line) + "</p>"
-        html = html + "</section></main></body></html>"
-        html
+            if count >= MAX_AGENT_LIVE_LINES:
+                break
+            parts.push("<p>")
+            parts.push(_html_escape(line))
+            parts.push("</p>")
+            count = count + 1
+        parts.push("</section></main></body></html>")
+        parts.join("")
 
-    fn _route_vllm_control(path: text) -> text:
-        val action = _query_value(path, "action")
-        val pid = _query_i64(path, "pid", -1)
-        val base_model = _query_value(path, "base_model")
-        val fallback_base_model = _query_value(path, "base-model")
-        val endpoint = _query_value(path, "endpoint")
-        val vllm_available = _query_bool_either(path, "vllm_available", "vllm-available", true)
-        val gpu_available = _query_bool_either(path, "gpu_available", "gpu-available", true)
+    fn _route_vllm_control(path: text, body: text, action: text) -> text:
+        val pid = _vllm_i64(path, body, "pid", -1)
+        val base_model = _vllm_param(path, body, "base_model")
+        val fallback_base_model = _vllm_param(path, body, "base-model")
+        val endpoint = _vllm_param(path, body, "endpoint")
+        val vllm_available = _vllm_bool_either(path, body, "vllm_available", "vllm-available", true)
+        val gpu_available = _vllm_bool_either(path, body, "gpu_available", "gpu-available", true)
         val selected_base_model = _selected_non_empty(base_model, fallback_base_model)
         val boundary_jsonl = llm_runtime_dashboard_live_boundary_jsonl(action, vllm_available, gpu_available)
         if _is_vllm_side_effect_action(action):
@@ -367,6 +543,55 @@ fn _clean_path(path: text) -> text:
         return path
     parts[0]
 
+fn _path_query(path: text) -> text:
+    val at = path.find("?")
+    if at < 0:
+        return ""
+    path[at + 1:]
+
+fn _is_vllm_control_path(path: text) -> bool:
+    path == "/api/vllm/control" or path.starts_with("/api/vllm/control/")
+
+fn _vllm_is_read_only_action(action: text) -> bool:
+    val normalized = action.trim().to_lower()
+    normalized == "" or normalized == "preflight"
+
+fn _vllm_body_value(body: text, key: text) -> text:
+    if body == "":
+        return ""
+    val marker = key + "="
+    for raw in body.split("&"):
+        if raw.starts_with(marker):
+            return raw.slice(marker.byte_len(), raw.byte_len())
+    ""
+
+fn _vllm_param(path: text, body: text, key: text) -> text:
+    val qv = _query_value(path, key)
+    if qv != "":
+        return qv
+    _vllm_body_value(body, key)
+
+fn _vllm_i64(path: text, body: text, key: text, fallback: i64) -> i64:
+    val value = _vllm_param(path, body, key)
+    if value.trim() == "":
+        return fallback
+    value.to_int() ?? fallback
+
+fn _vllm_bool(path: text, body: text, key: text, fallback: bool) -> bool:
+    val value = _vllm_param(path, body, key).trim().to_lower()
+    if value == "":
+        return fallback
+    value == "true" or value == "1" or value == "yes"
+
+fn _vllm_bool_either(path: text, body: text, first: text, second: text, fallback: bool) -> bool:
+    val first_value = _vllm_param(path, body, first)
+    if first_value.trim() != "":
+        return _vllm_bool(path, body, first, fallback)
+    _vllm_bool(path, body, second, fallback)
+
+fn _is_tasks_api_path(path: text) -> bool:
+    path == "/api/tasks" or path.starts_with("/api/tasks/")
+
 fn _is_agents_path(path: text) -> bool:
     path == "/agents" or path.starts_with("/agents/")
 
@@ -384,10 +609,7 @@ fn _session_authenticated(session: text?) -> bool:
     false
 
 fn _html_escape(value: text) -> text:
-    var escaped = value.split("&").join("&amp;")
-    escaped = escaped.split("<").join("&lt;")
-    escaped = escaped.split(">").join("&gt;")
-    escaped.split("\"").join("&quot;")
+    html_escape_core(value)
 
 fn _query_value(path: text, key: text) -> text:
     val marker = key + "="
@@ -426,10 +648,15 @@ fn _is_vllm_side_effect_action(action: text) -> bool:
     val normalized = action.trim().to_lower()
     normalized == "start" or normalized == "poll" or normalized == "probe" or normalized == "stop"
 
+fn _strip_manifest_newlines(value: text) -> text:
+    value.replace("\r", "").replace("\n", "").replace("\0", "")
+
 fn _vllm_manifest_text_with_overrides(manifest_text: text, base_model: text, endpoint: text) -> text:
     var out = manifest_text
-    if base_model.trim() != "":
-        out = out + "\nbase_model=" + base_model.trim()
-    if endpoint.trim() != "":
-        out = out + "\nendpoint=" + endpoint.trim()
+    val safe_model = _strip_manifest_newlines(base_model).trim()
+    val safe_endpoint = _strip_manifest_newlines(endpoint).trim()
+    if safe_model != "":
+        out = out + "\nbase_model=" + safe_model
+    if safe_endpoint != "":
+        out = out + "\nendpoint=" + safe_endpoint
     out

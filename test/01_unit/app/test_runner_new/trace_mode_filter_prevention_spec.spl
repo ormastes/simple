@@ -1,0 +1,38 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.spec.{describe, it, expect}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource, verify_trace_source_mode}
+use std.nogc_sync_mut.test_runner.mode_filter.{content_mode_matches}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+fn _trace_src(path: text, content: text) -> TraceSpecSource:
+    TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+
+describe "trace mode filter prevention":
+    it "refuses excluded sources in both comment and multiline docstring forms":
+        val q = "\"\"\""
+        val comment_skip = _trace_src("a_spec.spl", "# @skip_mode: interpreter\n")
+        val doc_skip = _trace_src("b_spec.spl", q + "\nDoc\n@skip_mode: interpreter\n" + q + "\n")
+        val doc_only_native = _trace_src("c_spec.spl", q + "\nDoc\n# @mode: native\n" + q + "\n")
+        expect(verify_trace_source_mode(comment_skip, "interpreter").is_err()).to_equal(true)
+        expect(verify_trace_source_mode(doc_skip, "interpreter").is_err()).to_equal(true)
+        expect(verify_trace_source_mode(doc_only_native, "interpreter").is_err()).to_equal(true)
+
+    it "lets skip_mode override positive mode directives":
+        val both = _trace_src("both_spec.spl", "# @mode: interpreter, native\n# @skip_mode: interpreter\n")
+        expect(verify_trace_source_mode(both, "interpreter").is_err()).to_equal(true)
+        expect(verify_trace_source_mode(both, "native").is_ok()).to_equal(true)
+        expect(content_mode_matches(both.content, "all-modes")).to_equal(true)
+
+    it "does not falsely exclude a valid source after a single-line or inline-closing docstring":
+        val q = "\"\"\""
+        val single_line = _trace_src("single_spec.spl", q + "One-line summary." + q + "\n@mode: native\n")
+        val inline_close = _trace_src("inline_spec.spl", q + "\nMulti-line summary." + q + "\n@skip_mode: interpreter\n")
+        expect(verify_trace_source_mode(single_line, "interpreter").is_ok()).to_equal(true)
+        expect(verify_trace_source_mode(inline_close, "interpreter").is_ok()).to_equal(true)
+
+    it "still enforces comment directives that follow a single-line or inline-closing docstring":
+        val q = "\"\"\""
+        val single_line_skip = _trace_src("s_skip_spec.spl", q + "One-line summary." + q + "\n# @skip_mode: interpreter\n")
+        val inline_close_skip = _trace_src("i_skip_spec.spl", q + "\nMulti-line summary." + q + "\n# @skip_mode: interpreter\n")
+        expect(verify_trace_source_mode(single_line_skip, "interpreter").is_err()).to_equal(true)
+        expect(verify_trace_source_mode(inline_close_skip, "interpreter").is_err()).to_equal(true)

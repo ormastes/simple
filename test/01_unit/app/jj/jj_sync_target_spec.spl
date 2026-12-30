@@ -1,0 +1,36 @@
+# @req REQ-SSPEC-APP
+# Work lands on release lines as well as on main. `simple jj sync` must rebase onto the
+# line that was named, and must do nothing at all when none was named.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.jj.sync.{sync_target_valid, sync_target_from_args, sync_rebase_args, jj_sync}
+
+describe "jj sync target":
+    it "rebases onto the release line that was named":
+        val target = sync_target_from_args(["--no-push", "--target", "release/1.0.0"])
+        expect(target).to_equal("release/1.0.0")
+        expect(sync_rebase_args(target)).to_equal(["raw", "jj", "rebase", "-d", "release/1.0.0@origin"])
+        expect(sync_rebase_args("main")).to_equal(["raw", "jj", "rebase", "-d", "main@origin"])
+
+    it "accepts main and versioned release lines only":
+        expect(sync_target_valid("main")).to_equal(true)
+        expect(sync_target_valid("release/1.0")).to_equal(true)
+        for bad in ["", "release/", "release/next", "release/1", "release/1.", "release/1..0", "release/.1",
+                "work/topic", "main@origin", "release/1.0 | all()", "all()"]:
+            expect(sync_target_valid(bad)).to_equal(false)
+
+    it "has no default line":
+        expect(sync_target_from_args(["--no-push"])).to_equal("")
+        expect(sync_target_from_args(["--target"])).to_equal("")
+
+    it "stops before any command when the line is missing or unknown":
+        for bad in ["", "work/topic"]:
+            val result = jj_sync(true, bad)
+            expect(result.success).to_equal(false)
+            expect(result.steps.len()).to_equal(1)
+            expect(result.steps[0].output).to_contain("--target main|release/X.Y")
+
+    it "documents the launcher-safe invocation in CLI and jj help text":
+        for path in ["src/app/cli/cli_helpers.spl", "src/app/cli/command_registry.spl", "src/app/jj/main.spl", "src/app/jj/sync.spl"]:
+            val src = file_read(path)
+            expect(src).to_contain("run src/app/jj/main.spl sync --target")

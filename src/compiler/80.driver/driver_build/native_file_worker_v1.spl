@@ -130,9 +130,10 @@ pub fn native_unit_pool_pricing_selected_v1(pool_entered: bool, file_workers_fla
 # Authoritative OutputFormat.Both detector across coordinator, link worker, and
 # per-file unit children (`SIMPLE_FILE_WORKER_UNIT=1` + `SIMPLE_MIR_SHARD`).
 # Compiled Stage-2/3 struct transport can zero enum `CompileOptions.output_format`
-# to `OutputFormat.Native` inside positional unit children even when
-# `bootstrap_main` bound `SIMPLE_NATIVE_BUILD_MODE=dynload` (same struct-enum
-# transport hazard as `CompileOptions.mode`). Using one predicate keeps MIR
+# to `OutputFormat.Native` inside positional unit children (same struct-enum
+# transport hazard as `CompileOptions.mode`), so they read the coordinator's
+# decision from `SIMPLE_NATIVE_EMIT_SMF`. The build mode decides nothing here:
+# `native_build_output_format_v1` is the one switch. Using one predicate keeps MIR
 # eviction, `FILE_WORKER_REUSE`, `.smfpart` writing, and `.smfpart` link-time
 # assembly strictly aligned.
 # reason: pure boolean/env-field output-format reconciliation across worker roles
@@ -142,21 +143,13 @@ pub fn native_file_worker_effective_output_is_both_v1(
     format_is_both: bool,
     format_is_smf: bool,
     format_is_self_contained: bool,
-    build_mode_env: text,
-    emit_object_env: text,
-    group_request_path: text,
-    bootstrap_stage3_env: text,
-    bootstrap_stage4_env: text
+    emit_smf_env: text
 ) -> bool:
     if format_is_both:
         return true
     if format_is_smf or format_is_self_contained:
         return false
-    (build_mode_env == "dynload" and
-        emit_object_env == "" and
-        group_request_path == "" and
-        bootstrap_stage3_env != "1" and
-        bootstrap_stage4_env != "1")
+    emit_smf_env == "1"
 
 # SMF companion sidecars on `OutputFormat.Both` (`emit_both_smf_half_v1`) require
 # ELF relocatable object sections (`extract_code_from_object` rejects Mach-O and
@@ -322,6 +315,17 @@ fn _native_file_worker_spec_count_v1(spec: text) -> i64:
     val count = spec.substring(slash + 1, spec.byte_len()).to_int() ?? 0
     if count > 0: count else: 1
 
+# Workers that share the closure: the pool's admitted count (raw, exported as
+# SIMPLE_NATIVE_FILE_WORKERS at spawn) when it is below the configured count in
+# `spec`. A fresh cache admits one of 14, and a batch cut for 14 then gives the
+# one worker 60 children for 594 modules, each with a full frontend pass.
+# reason: raw environment count beside the worker spec text, as the sibling helpers
+@allow(primitive_api)
+pub fn native_file_worker_live_count_v1(spec: text, admitted_raw: text) -> i64:
+    val configured = _native_file_worker_spec_count_v1(spec)
+    val admitted = admitted_raw.trim().to_int() ?? 0
+    if admitted > 0 and admitted < configured: admitted else: configured
+
 # Bounded adaptive unit batch when SIMPLE_FILE_WORKER_BATCH is unset:
 #   * explicit env (> 0) wins, except that <= 16 GiB hosts clamp it to
 #     NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 (4) and (16 GiB, 24 GiB] hosts clamp
@@ -339,10 +343,12 @@ fn _native_file_worker_spec_count_v1(spec: text) -> i64:
 # RSS watchdog and live pool throttling stay the authoritative memory caps.
 pub const NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1: i64 = 64
 pub const NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1: i64 = 16
+const NATIVE_FILE_WORKER_MID_LOW_BATCH_MAX_V1: i64 = 8
 pub const NATIVE_FILE_WORKER_MID_MEM_HOST_KIB_V1: i64 = 25165824
 pub const NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1: i64 = 4
 pub const NATIVE_FILE_WORKER_LOW_MEM_HOST_KIB_V1: i64 = 16777216
-
+pub const NATIVE_FILE_WORKER_MEDIUM_CLOSURE_MAX_V1: i64 = 2048
+pub const NATIVE_FILE_WORKER_MEDIUM_CLOSURE_HOST_MIN_KIB_V1: i64 = 12582912
 # reason: raw host physical-memory KiB and adaptive batch-cap scalar matching sibling helpers
 @allow(primitive_api)
 pub fn native_file_worker_host_batch_cap_v1(host_total_kib: i64) -> i64:
@@ -383,8 +389,10 @@ pub fn native_file_worker_plan_batch_for_host_v1(explicit_raw: text, spec: text,
 # Enforced tree RSS caps (SIMPLE_PROCESS_TREE_RSS_CAP_KIB / cgroup memory.max /
 # SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB) bound unit batch size even on large-RAM
 # hosts so one worker child never buffers 64 modules under an 8 GiB process-tree cap.
-pub const NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1: i64 = 4194304
+pub const NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1: i64 = 6291456
 pub const NATIVE_FILE_WORKER_MID_TREE_CAP_KIB_V1: i64 = 10485760
+pub const NATIVE_FILE_WORKER_SHARED_TREE_BATCH_MAX_V1: i64 = 32
+pub const NATIVE_FILE_WORKER_SHARED_TREE_PER_WORKER_KIB_V1: i64 = 16777216
 
 # reason: scalar KiB tree cap to unit batch cap mapping matching native_file_worker_host_batch_cap_v1
 @allow(primitive_api)
@@ -393,6 +401,23 @@ pub fn native_file_worker_tree_cap_batch_cap_v1(tree_cap_kib: i64) -> i64:
         return NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1
     if tree_cap_kib > 0 and tree_cap_kib <= NATIVE_FILE_WORKER_MID_TREE_CAP_KIB_V1:
         return NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
+    NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1
+
+# Shared process-tree RSS caps bound multi-worker unit batch sizes by each
+# worker's equal share so 4-worker pools on ~44-54 GiB hosts do not buffer
+# 64 modules per child simultaneously.
+# reason: scalar KiB tree cap and worker count to per-worker unit batch cap matching sibling helpers
+@allow(primitive_api)
+pub fn native_file_worker_per_worker_tree_batch_cap_v1(tree_cap_kib: i64, worker_count: i64) -> i64:
+    if worker_count <= 2 or tree_cap_kib <= 0:
+        return NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1
+    val per_worker_kib = tree_cap_kib / worker_count
+    if per_worker_kib <= NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1:
+        return NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1
+    if per_worker_kib <= NATIVE_FILE_WORKER_MID_TREE_CAP_KIB_V1:
+        return NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
+    if per_worker_kib <= NATIVE_FILE_WORKER_SHARED_TREE_PER_WORKER_KIB_V1:
+        return NATIVE_FILE_WORKER_SHARED_TREE_BATCH_MAX_V1
     NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1
 
 # reason: raw KiB tree cap and declared tree budget scalars matching shard_mem_clamp helpers
@@ -416,9 +441,22 @@ pub fn native_file_worker_plan_batch_for_host_and_tree_cap_v1(
     tree_cap_kib: i64
 ) -> NativeFileWorkerBatchPlanV1:
     val plan = native_file_worker_plan_batch_v1(explicit_raw, spec, closure_counts)
-    val host_cap = native_file_worker_host_batch_cap_v1(host_total_kib)
+    val closure_modules = if closure_counts.len() > 0: closure_counts[0] else: -1
+    var host_cap = native_file_worker_host_batch_cap_v1(host_total_kib)
+    if host_cap == NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 and closure_modules > 32 and closure_modules <= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_MAX_V1 and host_total_kib >= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_HOST_MIN_KIB_V1:
+        host_cap = NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
+    # Smallest tree cap that lets one worker on a 12-16 GiB host raise batch
+    # size on a large closure. At [8 GiB, 10 GiB), batch 16 exceeded CI's
+    # 9,321,816 KiB WS cap (9,343,384 KiB WS / 16.28 GiB commit at batch 28),
+    # so cap that band at 8 and reserve 16 for >= 10 GiB tree caps.
+    val large_closure_tree_cap_min_kib: i64 = 8388608
+    val large_closure_full_mid_tree_cap_kib: i64 = 10485760
+    if host_cap == NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 and plan.worker_count == 1 and closure_modules > NATIVE_FILE_WORKER_MEDIUM_CLOSURE_MAX_V1 and host_total_kib >= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_HOST_MIN_KIB_V1 and tree_cap_kib >= large_closure_tree_cap_min_kib:
+        host_cap = if tree_cap_kib < large_closure_full_mid_tree_cap_kib: NATIVE_FILE_WORKER_MID_LOW_BATCH_MAX_V1 else: NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
     val tree_cap = native_file_worker_tree_cap_batch_cap_v1(tree_cap_kib)
-    val effective_cap = if host_cap < tree_cap: host_cap else: tree_cap
+    val per_worker_cap = native_file_worker_per_worker_tree_batch_cap_v1(tree_cap_kib, plan.worker_count)
+    val base_cap = if host_cap < tree_cap: host_cap else: tree_cap
+    val effective_cap = if base_cap < per_worker_cap: base_cap else: per_worker_cap
     val explicit = explicit_raw.trim().to_int() ?? 0
     if explicit > 0 and effective_cap >= NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1:
         return plan
@@ -1089,11 +1127,12 @@ fn _native_file_worker_publish_one_failure_v1(queue: text, owner: text, label: t
     var wrote = false
     if reason != "":
         wrote = native_file_worker_error_reason_publish_v1(queue, owner, reason)
-    if label == "mir-shard":
+    if label == "mir-shard" or label == "file-worker":
         val in_flight = native_file_worker_in_flight_claims_v1(queue, owner)
         val mods = if in_flight.len() == 0: "<before-first-claim>" else: in_flight.join(", ")
+        val diag_prefix = if label == "file-worker": "file-worker-abort" else: "mir-worker-abort"
         val diag_path = build_outcome_write_diag_artifact_v1(
-            build_outcome_diagnostics_dir_v1(queue), "mir-worker-abort",
+            build_outcome_diagnostics_dir_v1(queue), diag_prefix,
             mods, owner, code, false, "queue={queue} label={label}", reason)
         if native_file_worker_error_reason_publish_v1(
                 queue, owner, native_file_worker_mir_exit_reason_v1(label, code, in_flight, diag_path)):
@@ -1137,6 +1176,8 @@ pub fn native_file_worker_env_failure_receipt_publish_v1(args: [text], code: i64
 @allow(primitive_api)
 pub fn native_build_exit_is_crash_v1(exit_code: i64) -> bool:
     if exit_code == 0: return false
+    # A budget kill is a timeout (native_file_worker_seal_state_v1), not a crash.
+    if exit_code == NATIVE_FILE_WORKER_TIMEOUT_CODE_V1: return false
     if exit_code < 0: return true
     if exit_code >= 128: return true
     false

@@ -1638,9 +1638,21 @@ fn inline_shell_document_script(html: &str) -> String {
     format!(
         r#"(function() {{
             var parsed = new DOMParser().parseFromString(`{}`, 'text/html');
+            if (parsed.documentElement && document.documentElement) {{
+                for (var i = 0; i < parsed.documentElement.attributes.length; i++) {{
+                    var attr = parsed.documentElement.attributes[i];
+                    document.documentElement.setAttribute(attr.name, attr.value);
+                }}
+            }}
             if (parsed.title) document.title = parsed.title;
             if (parsed.head) document.head.innerHTML = parsed.head.innerHTML;
-            if (parsed.body) document.body.innerHTML = parsed.body.innerHTML;
+            if (parsed.body && document.body) {{
+                for (var j = 0; j < parsed.body.attributes.length; j++) {{
+                    var battr = parsed.body.attributes[j];
+                    document.body.setAttribute(battr.name, battr.value);
+                }}
+                document.body.innerHTML = parsed.body.innerHTML;
+            }}
         }})();"#,
         js_escape(html)
     )
@@ -1746,10 +1758,12 @@ pub fn run() {
             .unwrap_or(false);
 
         if use_in_process {
+            let prebuilt_html =
+                MOBILE_PREBUILT_HTML.and_then(|bytes| std::str::from_utf8(bytes).ok());
             let mut bridge = embedded_runtime::EmbeddedRuntimeBridge::from_entry(
                 "com.simple.ui",
                 entry_file.as_deref(),
-                None,
+                prebuilt_html,
             );
             let initial_html = bridge.initial_render_html(mdi_shell_html());
             eprintln!(
@@ -1901,7 +1915,12 @@ pub fn run() {
                 .title("Simple Window Manager")
                 .inner_size(1280.0, 720.0);
             let _win = builder.build()?;
+            #[cfg(target_os = "ios")]
+            eprintln!(
+                "[tauri-shell] ios renderer context: backend=WKWebView metal_expected=true metal_layer=CAMetalLayer"
+            );
             if let Some(ref html) = initial_inline_html {
+                eprintln!("[tauri-shell] render, html_len={}", html.len());
                 let js = inline_shell_document_script(html);
                 match _win.eval(&js) {
                     Ok(_) => eprintln!("[tauri-shell] inline shell eval OK"),
@@ -1914,6 +1933,12 @@ pub fn run() {
                 let delayed_html = html.clone();
                 thread::spawn(move || {
                     thread::sleep(std::time::Duration::from_millis(1200));
+                    if MDI_OPEN_WINDOW_COUNT.load(Ordering::SeqCst) > 0 {
+                        eprintln!(
+                            "[tauri-shell] delayed inline shell eval skipped reason=mdi-opened"
+                        );
+                        return;
+                    }
                     if let Some(win) = delayed_handle.get_webview_window("main") {
                         let js = inline_shell_document_script(&delayed_html);
                         match win.eval(&js) {

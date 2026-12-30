@@ -14,6 +14,13 @@ use common.io.window_event.{
     WindowEventRecord,
 }
 use common.ui.widget.{UIEvent}
+use os.compositor.wm_display_transition.{WmPxCoord, WmPxExtent}
+use os.compositor.wm_gui_session_store.{
+    WM_GUI_MOD_ALT, WM_GUI_MOD_CTRL, WM_GUI_MOD_SHIFT, WM_GUI_MOD_SUPER,
+    WmGuiHitStatus, WmGuiKeyModifierMask, WmGuiScrollDeltaMilli,
+    wm_gui_dispatch_session_key, wm_gui_dispatch_session_scroll_milli,
+    wm_gui_dispatch_session_text, wm_gui_project_pointer
+}
 use common.ui.window_scene_draw_ir.{shared_wm_browser_content_extra_height}
 use nogc_sync_mut.ui.session.{UISession}
 use os.compositor.host_compositor_core.{HostCompositor}
@@ -82,23 +89,19 @@ impl HostGuiEventRouter:
         sets last_local_x/y to the point in that window's content space."""
         var target_window_id: i64 = 0
         for window in compositor.windows:
-            val content_x = window.x + 4
-            val content_y = window.y + 32 + (
-                shared_wm_browser_content_extra_height(window.app_id)
+            val extra = shared_wm_browser_content_extra_height(window.app_id)
+            val point = wm_gui_project_pointer(
+                WmPxCoord(value: window.x), WmPxCoord(value: window.y),
+                WmPxExtent(value: window.w), WmPxExtent(value: window.h),
+                WmPxExtent(value: 28), WmPxExtent(value: extra),
+                WmPxCoord(value: self.pointer_x), WmPxCoord(value: self.pointer_y)
             )
-            val content_width = window.w - 8
-            val content_height = window.h - 36 - (
-                shared_wm_browser_content_extra_height(window.app_id)
-            )
-            if (
-                not window.minimized and
-                self.pointer_x >= content_x and
-                self.pointer_x < content_x + content_width and
-                self.pointer_y >= content_y and
-                self.pointer_y < content_y + content_height
-            ):
-                val local_x = self.pointer_x - content_x
-                val local_y = self.pointer_y - content_y
+            val inside = match point.hit:
+                WmGuiHitStatus.Inside: true
+                WmGuiHitStatus.Outside: false
+            if not window.minimized and inside:
+                val local_x = point.local_x.value
+                val local_y = point.local_y.value
                 if (
                     window.passthrough_w > 0 and window.passthrough_h > 0 and
                     local_x >= window.passthrough_x and
@@ -165,10 +168,15 @@ impl HostGuiEventRouter:
         for window in compositor.windows:
             if (window.id == self.internal_window_id and
                 not window.minimized):
-                self.last_local_x = self.pointer_x - window.x - 4
-                self.last_local_y = self.pointer_y - window.y - 32 - (
-                    shared_wm_browser_content_extra_height(window.app_id)
+                val extra = shared_wm_browser_content_extra_height(window.app_id)
+                val point = wm_gui_project_pointer(
+                    WmPxCoord(value: window.x), WmPxCoord(value: window.y),
+                    WmPxExtent(value: window.w), WmPxExtent(value: window.h),
+                    WmPxExtent(value: 28), WmPxExtent(value: extra),
+                    WmPxCoord(value: self.pointer_x), WmPxCoord(value: self.pointer_y)
                 )
+                self.last_local_x = point.local_x.value
+                self.last_local_y = point.local_y.value
                 return true
         false
 
@@ -274,18 +282,19 @@ impl HostGuiEventRouter:
                 delta_y_milli.to_f64() / 1000.0
             )
             if self.update_client_target(compositor):
-                session.dispatch(UIEvent.ScrollEvent(
-                    self.last_local_x.to_f64(),
-                    self.last_local_y.to_f64(),
-                    (0 - delta_x_milli).to_f64() / 100.0,
-                    (0 - delta_y_milli).to_f64() / 100.0
-                ))
+                wm_gui_dispatch_session_scroll_milli(
+                    session,
+                    WmPxCoord(value: self.last_local_x),
+                    WmPxCoord(value: self.last_local_y),
+                    WmGuiScrollDeltaMilli(value: delta_x_milli),
+                    WmGuiScrollDeltaMilli(value: delta_y_milli)
+                )
                 return true
             return false
 
         if kind == WINDOW_EVENT_TEXT:
             if committed_text != "" and self.window_focused(compositor):
-                session.dispatch(UIEvent.CompositionCommit(committed_text))
+                val _ = wm_gui_dispatch_session_text(session, committed_text)
                 return true
             return false
 
@@ -295,16 +304,11 @@ impl HostGuiEventRouter:
             val key = host_glfw_key_name(key_code)
             if key == "":
                 return false
-            val shift = (modifiers & WINDOW_MOD_SHIFT) != 0
-            if key == "tab":
-                session.dispatch(if shift: UIEvent.FocusPrev else: UIEvent.FocusNext)
-            else:
-                session.dispatch_key_with_modifiers(
-                    key,
-                    (modifiers & WINDOW_MOD_CTRL) != 0,
-                    shift,
-                    (modifiers & WINDOW_MOD_ALT) != 0,
-                    (modifiers & WINDOW_MOD_SUPER) != 0
-                )
+            var mask: i32 = 0
+            if (modifiers & WINDOW_MOD_CTRL) != 0: mask = mask | WM_GUI_MOD_CTRL
+            if (modifiers & WINDOW_MOD_SHIFT) != 0: mask = mask | WM_GUI_MOD_SHIFT
+            if (modifiers & WINDOW_MOD_ALT) != 0: mask = mask | WM_GUI_MOD_ALT
+            if (modifiers & WINDOW_MOD_SUPER) != 0: mask = mask | WM_GUI_MOD_SUPER
+            val _ = wm_gui_dispatch_session_key(session, key, WmGuiKeyModifierMask(value: mask))
             return true
         false

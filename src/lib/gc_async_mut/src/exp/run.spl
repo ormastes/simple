@@ -8,8 +8,11 @@
 #   - Status (running, completed, failed, interrupted)
 #   - Tags and notes
 
-use std.exp.config
-use std.exp.storage
+use std.gc_async_mut.src.exp.config.{ExpConfig, load_sdn_config}
+use std.gc_async_mut.src.exp.storage.{
+    Event, init_exp_dir, ensure_run_dir, run_dir_path, run_exists, append_event,
+    read_events, write_run_meta, read_run_meta, update_index
+}
 use std.db_atomic.{atomic_write, DbConfig}
 use std.io.{time_now_unix_micros, env_get}
 
@@ -213,8 +216,17 @@ pub fn start_run(config: ExpConfig, tags: [text]) -> Run:
         metrics: {}
     )
 
+fn _is_safe_run_id(run_id: text) -> bool:
+    if run_id == "" or run_id == "." or run_id == "..":
+        return false
+    if run_id.contains("/") or run_id.contains("\\") or run_id.contains("..") or run_id.contains("\0"):
+        return false
+    true
+
 pub fn resume_run(run_id: text) -> Result<Run, text>:
     """Resume an existing run by loading its state."""
+    if not _is_safe_run_id(run_id):
+        return Err("Invalid run id: {run_id}")
     if not run_exists(run_id):
         return Err("Run not found: {run_id}")
 
@@ -301,7 +313,11 @@ fn generate_run_id(config: ExpConfig, vcs_hash: text) -> text:
     val combined = "{config_hash}:{vcs_hash}:{ts}"
     # Use timestamp-based ID since we don't have SHA256 SFFI yet
     val micros = time_now_unix_micros()
-    "{micros}"[-12:]
+    val micros_str = "{micros}"
+    if micros_str.len() > 12:
+        micros_str[micros_str.len() - 12:]
+    else:
+        micros_str
 
 fn write_file(path: text, content: text):
     """Atomically write file with backup."""

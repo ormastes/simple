@@ -48,11 +48,15 @@ fn aliases_and_distinct_input_types_remain_valid() {
         "text",
     )
     .unwrap();
-    load(
+    // Decision 31 (`seed_two_explicit_imports_of_one_name_last_wins_silently_2026-12-24`):
+    // two explicit imports of one local name from different defining modules are
+    // refused even when parameter types differ; distinct aliases above stay valid.
+    let err = load(
         "use pkg.required.{file_mode_bits}\nuse pkg.optional.{file_mode_bits}",
         "i64",
     )
-    .unwrap();
+    .unwrap_err();
+    assert!(err.contains("ambiguous import of `file_mode_bits`"), "{err}");
 }
 
 fn unflattened(imports: &str, nested: bool) -> Result<i32, String> {

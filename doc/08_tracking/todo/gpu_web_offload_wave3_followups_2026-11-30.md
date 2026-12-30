@@ -16,8 +16,7 @@ frame, and no degraded render. A lane that is not exercised is never a pass.
 
 ## 1. W3: GUI content offload
 
-Files: `src/lib/gc_async_mut/ui/gui_content_renderer.spl`,
-`src/lib/gc_async_mut/ui/web_render_engine2d_surface.spl`.
+File: `src/lib/gc_async_mut/ui/gui_content_renderer.spl`.
 
 - Route GUI content frames through the engine2d Vulkan and cuda_vulkan lanes,
   with the same readback-provenance record that the web path carries.

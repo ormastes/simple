@@ -144,7 +144,7 @@ static void inheritable_stdio(STARTUPINFOW *si) {
 /* Crash classification parity with POSIX 128+signal. A native process that
  * dies from an exception exits with its NTSTATUS; mapping it keeps e.g. an
  * access violation at 139 instead of its truncated low byte (0x05 -> "exit 5"). */
-static int ntstatus_to_posix(DWORD status) {
+static int mapped_ntstatus_to_posix(DWORD status) {
     switch (status) {
     case 0xC0000005: case 0xC0000006: case 0xC00000FD: return 128 + 11; /* SIGSEGV */
     case 0xC000001D: case 0xC0000096: return 128 + 4;                   /* SIGILL */
@@ -154,8 +154,14 @@ static int ntstatus_to_posix(DWORD status) {
     case 0x80000002: return 128 + 7;                                    /* SIGBUS */
     case 0x80000003: case 0x80000004: return 128 + 5;                   /* SIGTRAP */
     case 0xC000013A: return 128 + 2;                                    /* SIGINT */
-    default: return 128 + 6; /* SIGABRT: fastfail 0xC0000409 and any other fatal status */
+    case 0xC0000409: return 128 + 6;                                    /* SIGABRT */
+    default: return 0;
     }
+}
+
+static int ntstatus_to_posix(DWORD status) {
+    int code = mapped_ntstatus_to_posix(status);
+    return code ? code : 128 + 6; /* SIGABRT: any other fatal status */
 }
 
 /* Map a root exit code to a POSIX-style status. `abnormal` is the NTSTATUS of
@@ -286,7 +292,8 @@ static DWORD WINAPI abnormal_exit_watch(LPVOID port) {
     LPOVERLAPPED data;
     while (GetQueuedCompletionStatus((HANDLE)port, &message, &key, &data, INFINITE)) {
         /* Not every fatal status is on the kernel's "abnormal" list (e.g. the
-         * fastfail 0xC0000409 arrives as a plain exit), so inspect both. */
+         * fastfail 0xC0000409 arrives as a plain exit), so inspect both. Plain
+         * exits preserve only explicit fatal mappings, not negative exit codes. */
         int abnormal = message == JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS;
         if (!abnormal && message != JOB_OBJECT_MSG_EXIT_PROCESS) continue;
         DWORD code = 0;
@@ -295,7 +302,8 @@ static DWORD WINAPI abnormal_exit_watch(LPVOID port) {
             if (!GetExitCodeProcess(h, &code)) code = 0;
             CloseHandle(h);
         }
-        if (code >= 0x80000000) InterlockedExchange(&abnormal_status, (LONG)code);
+        if (code >= 0x80000000 && (abnormal || mapped_ntstatus_to_posix(code)))
+            InterlockedExchange(&abnormal_status, (LONG)code);
         else if (abnormal) InterlockedExchange(&abnormal_status, (LONG)0xC0000000); /* unreadable */
     }
     return 0;
@@ -867,7 +875,7 @@ static int reaper_owner(int argc, char **argv) {
     if (argc < 7 || strcmp(argv[5], "--") ||
         !reap_number(argv[2], INT_MAX, &input) || input < 3 ||
         !reap_number(argv[3], INT_MAX, &output) || output < 3 || input == output ||
-        !reap_number(argv[4], 30000, &budget) || budget < 1000) return reject("invalid reaper owner arguments");
+        !reap_number(argv[4], 60000, &budget) || budget < 1000) return reject("invalid reaper owner arguments");
     pid_t parent = getppid();
     struct sigaction sa = {0};
     sa.sa_handler = reap_interrupted;

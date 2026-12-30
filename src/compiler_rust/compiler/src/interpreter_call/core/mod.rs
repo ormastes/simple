@@ -36,15 +36,15 @@ pub(crate) mod aop_runtime;
 // Re-export public interface for backward compatibility
 pub(crate) use arg_binding::{
     bind_args, bind_args_with_injected, bind_args_with_values, bind_args_with_values_named, name_callee,
-    reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self,
+    reject_accessor_args, reject_accessor_payload, reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self,
 };
 pub(crate) use arg_eval::{eval_arg, eval_arg_int};
 pub(crate) use class_instantiation::{instantiate_class, instantiate_class_with_def, noinit_named_type_default};
 pub(crate) use function_exec::{
-    captured_env_with_live_globals, exec_function, exec_function_with_bound_args, exec_function_with_captured_env,
+    captured_env_with_live_globals, evaluate_default, with_definition_env, exec_function, exec_function_with_captured_env,
     exec_function_with_values, exec_function_with_values_and_captured_env, exec_function_with_values_and_self, exec_ufcs_function_with_values,
-    exec_function_with_values_and_writeback, evaluate_arguments_with_places,
-    execute_function_body, write_back_borrow_arguments, publish_and_repoint, publish_before_block_clone, publish_live_bound_globals, refresh_live_bound_globals,
+    exec_function_with_values_and_writeback, evaluate_arguments_with_places, evaluate_arguments_with_places_for_candidates,
+    execute_function_body, write_back_borrow_arguments, mark_nodes_locals, publish_and_repoint, publish_before_block_clone, publish_live_bound_globals, refresh_live_bound_globals,
     sync_live_bound_globals, sync_owned_captured_globals,
 };
 pub(crate) use lambda::{exec_lambda, exec_lambda_with_values};

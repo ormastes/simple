@@ -1,0 +1,148 @@
+# @cover src/plugins/backend_c/_CBackendTranslate/class_core.spl
+# @cover src/plugins/backend_c/_CBackendTranslate/instruction_lowering.spl
+# @cover src/plugins/backend_c/c_ir_builder.spl
+# @req REQ-SSPEC-UNIT
+"""
+# C backend: named module functions with parameters and record types
+
+Regression spec for
+`c_backend_function_with_parameter_or_module_name_does_not_compile_2026-12-25`:
+- dotted module/function names (`ummark.back`, `geo.ummark.weighted`) must be
+  sanitized to valid C++ identifiers in declarations, definitions, and calls;
+- parameter numbering must follow `LocalKind.Arg` instead of `0..arg_count` so
+  non-Unit functions do not emit `_l0` in both head and body while reading `_l1`;
+- record/struct types (`Dist`) must be declared before use in both header and
+  standalone `.cpp` translation output;
+- the emitted C++20 must compile cleanly with `clang++ -std=c++20` and compute
+  the expected value at runtime.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_instruction_graph.{MirModule}
+use compiler.backend.llvm_capability.{find_clang_portable}
+use plugins.backend_c.c_backend_translate.{MirToC, sanitize_c_name}
+
+fn lower_named_module(src: text, module_name: text) -> MirModule:
+    val module_path = module_name.replace(".", "/") + ".spl"
+    val ast = parse_full_frontend(src, module_path, module_name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(module_path)
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var mir = mir_lowering.lower_module(hir)
+    mir.name = module_name
+    mir
+
+fn compile_and_check_obj(dir: text, stem: text, cpp_source: text, h_source: text?, header_rel: text) -> (text, i64):
+    expect(dir_create_all(dir)).to_equal(true)
+    if h_source.?:
+        val header_path = dir + "/" + header_rel
+        val slash = header_path.last_index_of("/")
+        if slash > 0:
+            expect(dir_create_all(header_path.substring(0, slash))).to_equal(true)
+        expect(file_write(header_path, h_source.unwrap())).to_equal(true)
+    val cpp_path = dir + "/" + stem + ".cpp"
+    val obj_path = dir + "/" + stem + ".o"
+    expect(file_write(cpp_path, cpp_source)).to_equal(true)
+    val (_, err, code) = process_run_timeout(
+        find_clang_portable(),
+        ["-x", "c++", "-std=c++20", "-c", "-I" + dir, "-Isrc/runtime", cpp_path, "-o", obj_path],
+        120000
+    )
+    (err, code)
+
+fn build_and_run_exe(dir: text, stem: text, cpp_source: text, extra_cpp: text) -> (text, i64):
+    expect(dir_create_all(dir)).to_equal(true)
+    val cpp_path = dir + "/" + stem + "_run.cpp"
+    val exe_path = dir + "/" + stem + "_run.exe"
+    expect(file_write(cpp_path, cpp_source + "\n" + extra_cpp)).to_equal(true)
+    val (_, build_err, build_code) = process_run_timeout(
+        find_clang_portable(),
+        ["-x", "c++", "-std=c++20", "-Isrc/runtime", cpp_path, "-o", exe_path],
+        120000
+    )
+    if build_code != 0:
+        return (build_err, -build_code)
+    val (_, run_err, run_code) = process_run_timeout(exe_path, [], 60000)
+    (run_err, run_code)
+
+describe "C backend named module with parameter and record":
+    it "sanitizes dotted identifiers to valid C++ symbols":
+        step("Check sanitize_c_name on dotted module/function names and generics")
+        expect(sanitize_c_name("ummark.back")).to_equal("ummark_back")
+        expect(sanitize_c_name("ummark.Dist.0unit_value")).to_equal("ummark_Dist_0unit_value")
+        expect(sanitize_c_name("Box<i64>")).to_equal("Box_i64")
+
+    it "compiles and runs module ummark with unit Dist and fn back(d: Dist) -> i64":
+        step("Lower module ummark with unit Dist and fn back(d: Dist) -> i64: d as i64")
+        val src = "unit Dist: i64 as km\n\nfn back(d: Dist) -> i64:\n    d as i64\n\nfn main() -> i64:\n    val d: Dist = 7_km\n    back(d)\n"
+        val mir = lower_named_module(src, "ummark")
+        var translator = MirToC.create("ummark")
+        val cpp = translator.translate_module(mir)
+        val hdr = translator.build_header()
+
+        step("Verify sanitized names, aligned parameter local ID, and Dist declaration")
+        expect(cpp).to_contain("int64_t ummark_back(int64_t _l1);")
+        expect(cpp).to_contain("int64_t ummark_back(int64_t _l1) {")
+        expect(cpp).to_contain("typedef struct Dist_s Dist;")
+        expect(cpp).to_contain("ummark_back((int64_t)(intptr_t)(_l3));")
+        expect(cpp.contains("ummark.back")).to_equal(false)
+        expect(hdr).to_contain("int64_t ummark_back(int64_t _l1);")
+        expect(hdr.contains("ummark.back")).to_equal(false)
+
+        step("Compile standalone .cpp and .cpp+.h with clang++ -std=c++20 -c")
+        val base_dir = cwd_process() + "/build/test/c_backend_named_module_param_record"
+        val (solo_err, solo_code) = compile_and_check_obj(base_dir + "/unit_solo", "ummark", cpp, None, "ummark.h")
+        expect(solo_err + "code {solo_code}").to_equal("code 0")
+        val (pair_err, pair_code) = compile_and_check_obj(base_dir + "/unit_pair", "ummark", cpp, Some(hdr), "ummark.h")
+        expect(pair_err + "code {pair_code}").to_equal("code 0")
+
+        step("Link and execute the translated C++ binary and verify exit value 7")
+        val (run_err, exit_val) = build_and_run_exe(base_dir + "/unit_exec", "ummark", cpp, "")
+        expect(run_err).to_equal("")
+        expect(exit_val).to_equal(7)
+
+    it "compiles and runs module ummark with struct Dist constructor and field read":
+        step("Lower module ummark with struct Dist, make(n), and back(d)")
+        val src = "struct Dist:\n    v: i64\n\nfn make(n: i64) -> Dist:\n    Dist(v: n)\n\nfn back(d: Dist) -> i64:\n    d.v\n\nfn main() -> i64:\n    val x = make(42)\n    back(x)\n"
+        val mir = lower_named_module(src, "ummark")
+        var translator = MirToC.create("ummark")
+        val cpp = translator.translate_module(mir)
+        val hdr = translator.build_header()
+
+        step("Verify Dist* parameter/return signatures and sanitized names")
+        expect(cpp).to_contain("Dist* ummark_make(int64_t _l1);")
+        expect(cpp).to_contain("int64_t ummark_back(Dist* _l1);")
+        expect(cpp.contains("ummark.make")).to_equal(false)
+        expect(cpp.contains("ummark.back")).to_equal(false)
+
+        step("Compile with clang++ -std=c++20 -c and execute returning 42")
+        val base_dir = cwd_process() + "/build/test/c_backend_named_module_param_record"
+        val (obj_err, obj_code) = compile_and_check_obj(base_dir + "/struct_pair", "ummark", cpp, Some(hdr), "ummark.h")
+        expect(obj_err + "code {obj_code}").to_equal("code 0")
+        val shim = "extern \"C\" int8_t rt_is_none(int64_t v) { return (v == 3) ? 1 : 0; }\n"
+        val (run_err, exit_val) = build_and_run_exe(base_dir + "/struct_exec", "ummark", cpp, shim)
+        expect(run_err).to_equal("")
+        expect(exit_val).to_equal(42)
+
+    it "handles multi-parameter functions in nested dotted modules":
+        step("Lower nested module geo.ummark with two-parameter function")
+        val src = "unit Dist: i64 as km\n\nfn weighted(d: Dist, scale: i64) -> i64:\n    (d as i64) * scale\n\nfn main() -> i64:\n    val d: Dist = 7_km\n    weighted(d, 3)\n"
+        val mir = lower_named_module(src, "geo.ummark")
+        var translator = MirToC.create("geo.ummark")
+        val cpp = translator.translate_module(mir)
+        val hdr = translator.build_header()
+
+        expect(cpp).to_contain("int64_t geo_ummark_weighted(int64_t _l1, int64_t _l2);")
+        expect(cpp.contains("geo.ummark.")).to_equal(false)
+
+        val base_dir = cwd_process() + "/build/test/c_backend_named_module_param_record"
+        val (obj_err, obj_code) = compile_and_check_obj(base_dir + "/nested_pair", "geo_ummark", cpp, Some(hdr), "geo/ummark.h")
+        expect(obj_err + "code {obj_code}").to_equal("code 0")
+        val (run_err, exit_val) = build_and_run_exe(base_dir + "/nested_exec", "geo_ummark", cpp, "")
+        expect(run_err).to_equal("")
+        expect(exit_val).to_equal(21)

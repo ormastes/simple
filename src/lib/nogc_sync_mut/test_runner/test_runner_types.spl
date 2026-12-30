@@ -2,7 +2,7 @@
 #
 # Core types used throughout the test runner.
 
-use std.common.perf.execution_metrics.{ResourceUsage}
+use std.common.process.resource_contract_v1.{ResourceUsage}
 use std.nogc_sync_mut.io.process_completion.{ProcessCompletionV1}
 
 # Shared by native runner modules and re-exported by the package facade.
@@ -29,15 +29,6 @@ pub enum TestLevel:
     Integration
     System
     Smoke
-
-# =========================================================================
-# Output Format
-# =========================================================================
-
-pub enum OutputFormat:
-    Text
-    Doc
-    Both  # seed-compiler duplicate-name compatibility
 
 # =========================================================================
 # Stable top-level outcome
@@ -355,7 +346,14 @@ pub fn classify_test_run_result(result: TestRunResult, empty_is_success: bool) -
             return TestRunOutcome.EmptySelection
         return TestRunOutcome.Pass
     var admission_failed = false
+    var first_unverified = false
+    var first_blocked = false
+    var first_unsupported = false
+    var first_internal_error = false
+    var saw_file_timeout = false
     for file_result in result.files:
+        if file_result.timed_out:
+            saw_file_timeout = true
         if test_file_result_outcome_class(file_result) == "ADMISSION":
             admission_failed = true
             continue
@@ -363,15 +361,28 @@ pub fn classify_test_run_result(result: TestRunResult, empty_is_success: bool) -
         # are UNVERIFIED, not failures. Checked BEFORE the InternalError rule
         # below so a contended host cannot manufacture a phantom code defect.
         if test_file_result_is_unverified(file_result):
-            return TestRunOutcome.Unverified
+            first_unverified = true
+            continue
         if file_result.blocked > 0:
-            return TestRunOutcome.BlockedScenario
+            first_blocked = true
+            continue
         if file_result.unsupported > 0:
-            return TestRunOutcome.UnsupportedScenario
+            first_unsupported = true
+            continue
         if file_result.error != "" and file_result.failed == 0:
-            return TestRunOutcome.InternalError
+            first_internal_error = true
+    if saw_file_timeout:
+        return TestRunOutcome.TimeoutResourceFailure
     if result.total_failed > 0:
         return TestRunOutcome.AssertionOrChildFailure
+    if first_unverified:
+        return TestRunOutcome.Unverified
+    if first_blocked:
+        return TestRunOutcome.BlockedScenario
+    if first_unsupported:
+        return TestRunOutcome.UnsupportedScenario
+    if first_internal_error:
+        return TestRunOutcome.InternalError
     if admission_failed:
         return TestRunOutcome.UsageError
     TestRunOutcome.Pass
@@ -403,12 +414,14 @@ pub fn test_outcome_class_token(err: text) -> text:
     if err == "":
         return ""
     val colon = err.find(":")
-    val head = if colon > 0: err[0:colon] else: err
+    val head = if colon > 0: err.substring(0, colon) else: err
     head.trim().upper().replace("_", " ")
 
 # Total: every TestFileResult maps to exactly one of
 # OK / SKIP / ADMISSION / ERROR / CRASHED / TERMINATED / TIMEOUT / NOT_RUN / VACUOUS.
 pub fn test_file_result_outcome_class(file_result: TestFileResult) -> text:
+    if file_result.passed < 0 or file_result.failed < 0 or file_result.skipped < 0 or file_result.pending < 0 or file_result.in_development < 0:
+        return "ERROR"
     val token = test_outcome_class_token(file_result.error)
     if token == "COVER ADMISSION FAILED":
         return "ADMISSION"
@@ -530,7 +543,7 @@ pub fn execution_mode_base_runtime(mode: TestExecutionMode) -> text:
         case TestExecutionMode.Composite(spec):
             val first_paren = spec.find("(")
             if first_paren > 0:
-                spec[0:first_paren].trim()
+                spec.substring(0, first_paren).trim()
             else:
                 "interpreter"
 

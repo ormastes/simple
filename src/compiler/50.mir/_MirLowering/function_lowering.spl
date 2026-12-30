@@ -1,8 +1,12 @@
 use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.hir.return_type_interface_v1.{rti_method_parts, rti_symbol_defining_module, rti_type_param_names}
 # Part of src/compiler/50.mir/mir_lowering.spl: function/const/type/block/range/inline-asm lowering, field resolution
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 use compiler.mir._MirLowering.bootstrap_globals.*
 use compiler.mir._MirLowering.asm_and_targets.*
 use compiler.mir._MirLowering.native_trait_registration.*
@@ -31,8 +35,13 @@ export use compiler.mir._MirLowering.stmt_probe_disc.{mir_stmt_kind_probe_disc}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.{MirModule, MirFunction, mir_operand_const_int}
 use compiler.mir.array_move.mir_array_move.{array_move_sites_for, array_move_sites_empty, am_block_has_place_let}
-use compiler.mir.array_move.text_accum_release_v1.{text_accum_release_v1, text_loop_char_release_v1, text_local_release_v1}
+use compiler.mir.array_move.text_accum_release_v1.{text_accum_release_v1, text_accum_exit_release_v1, text_loop_char_release_v1, text_local_release_v1}
+use compiler.mir.array_move.text_array_elem_release_v1.{text_array_elem_release_v1}
+use compiler.mir.array_move.mir_m6_ownership_v1.{m6_fn_is_pointer_identity_helper_v1, m6_compute_dead_store_sites_v1, mir_m6_drop_insertion_v1}
 use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
+use compiler.mir.array_move.boxed_number_rc_v1.{boxed_number_rc_v1}
+use compiler.mir.mir_aop_injection.{mir_field_access_marker_v1}
+use compiler.hir.generated.hir_visit.{hir_expr_kind_name}
 use compiler.hir.hir_types.*
 use compiler.hir.ownership_types.{hir_type_is_short_candidate}
 use compiler.mir.mir_types.{MirLocal, LayoutPhase}
@@ -46,7 +55,7 @@ use compiler.blocks.value.BlockValue
 use compiler.types.type_layout.{compute_struct_layout, layoutattr_default_, FieldLayout}
 use compiler.core.types.{TYPE_BOOL, TYPE_I64, TYPE_F64}
 use compiler.mir.synthetic_driver_codegen.{apply_synthetic_driver_codegen}
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_bound_or_key_v1}
 use compiler.semantics.value_match_exhaustiveness.{value_match_code, value_match_env_name, value_match_env_raw, value_match_mode_current, value_match_mode_is_unknown, vm_span_key, vm_return_is_unit, vm_statement_match_keys}
 use compiler.hir.exhaustiveness.value_match_coverage.{vm_has_unguarded_catch_all, vm_check_arms, vm_message, vm_desugar_verdict_at}
 use compiler.common.attributes.{FunctionAttr, ExportAttr}
@@ -81,7 +90,7 @@ fn struct_param_read_only_leaf_v1(body: HirBlock, param_id: i64, symbols: Symbol
     or an index into one, and the body runs no user code, so the caller's
     original cannot change while the callee reads it. Whitelist walk: any
     other node kind keeps the copy."""
-    val lets = struct_param_let_inits_v1(body)
+    val (lets, builtin_for_vars) = struct_param_let_inits_v1(body)
     var work: [HirNode] = hir_children_of_block(body)
     var index = 0
     while index < work.len():
@@ -108,19 +117,22 @@ fn struct_param_read_only_leaf_v1(body: HirBlock, param_id: i64, symbols: Symbol
                     # Operators on a user type may dispatch to user code
                     # (operator overloads, indexing, conversions).
                     case HirExprKind.Binary(_, left, right):
-                        if not struct_param_builtin_operand_v1(left, lets, symbols, 0) or not struct_param_builtin_operand_v1(right, lets, symbols, 0):
+                        if not struct_param_builtin_operand_v1(left, lets, builtin_for_vars, symbols, 0) or not struct_param_builtin_operand_v1(right, lets, builtin_for_vars, symbols, 0):
                             return false
                     case HirExprKind.Unary(_, operand):
-                        if not struct_param_builtin_operand_v1(operand, lets, symbols, 0):
+                        if not struct_param_builtin_operand_v1(operand, lets, builtin_for_vars, symbols, 0):
                             return false
                     case HirExprKind.Index(index_base, index_value):
-                        if not struct_param_builtin_operand_v1(index_base, lets, symbols, 0) or not struct_param_builtin_operand_v1(index_value, lets, symbols, 0):
+                        if not struct_param_builtin_operand_v1(index_base, lets, builtin_for_vars, symbols, 0) or not struct_param_builtin_operand_v1(index_value, lets, builtin_for_vars, symbols, 0):
                             return false
-                    case HirExprKind.Cast(cast_value, _):
-                        if not struct_param_builtin_operand_v1(cast_value, lets, symbols, 0):
+                    case HirExprKind.Cast(cast_value, cast_ty):
+                        if not struct_param_builtin_type_v1(cast_ty) or not struct_param_builtin_operand_v1(cast_value, lets, builtin_for_vars, symbols, 0):
                             return false
                     case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.While(_, _, _) | HirExprKind.Loop(_, _) | HirExprKind.Block(_):
                         ()
+                    case HirExprKind.For(loop_sym, _, _, _):
+                        if loop_sym.id == param_id or not builtin_for_vars.has(loop_sym.id):
+                            return false
                     case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_):
                         ()
                     case HirExprKind.MethodCall(receiver, method, _, _):
@@ -140,24 +152,24 @@ fn struct_param_read_only_leaf_v1(body: HirBlock, param_id: i64, symbols: Symbol
                             case HirExprKind.Index(base, index_expr):
                                 if struct_param_field_chain_root_v1(base) == param_id:
                                     return false
-                                if not struct_param_builtin_operand_v1(base, lets, symbols, 0) or not struct_param_builtin_operand_v1(index_expr, lets, symbols, 0):
+                                if not struct_param_builtin_operand_v1(base, lets, builtin_for_vars, symbols, 0) or not struct_param_builtin_operand_v1(index_expr, lets, builtin_for_vars, symbols, 0):
                                     return false
                                 match base.kind:
                                     case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
-                                        work = work.push(HirNode.Expr(index_expr))
+                                        work.push(HirNode.Expr(index_expr))
                                     case _:
                                         return false
                             case _:
                                 return false
                         descend = false
-                        work = work.push(HirNode.Expr(value))
+                        work.push(HirNode.Expr(value))
                     case _:
                         return false
             case _:
                 ()
         if descend:
             for child in hir_children_of(node):
-                work = work.push(child)
+                work.push(child)
     true
 
 fn struct_param_field_chain_root_v1(expr: HirExpr) -> i64:
@@ -181,9 +193,11 @@ fn struct_param_builtin_type_v1(t: HirType) -> bool:
         case _:
             false
 
-fn struct_param_let_inits_v1(body: HirBlock) -> Dict<i64, HirStmt>:
-    """Every `val`/`var` binding of the body, keyed by symbol id."""
+fn struct_param_let_inits_v1(body: HirBlock) -> (Dict<i64, HirStmt>, Dict<i64, bool>):
+    """Every `val`/`var` binding of the body and every `for` loop variable over a
+    proven builtin array/text iterable, keyed by symbol id."""
     var lets: Dict<i64, HirStmt> = {}
+    var builtin_for_vars: Dict<i64, bool> = {}
     var work: [HirNode] = hir_children_of_block(body)
     var index = 0
     while index < work.len():
@@ -195,12 +209,24 @@ fn struct_param_let_inits_v1(body: HirBlock) -> Dict<i64, HirStmt>:
                     case HirStmtKind.Let(symbol, _, _):
                         lets[symbol.id] = stmt
                     case _: ()
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.For(loop_sym, iter_expr, _, _):
+                        if iter_expr.has_type_:
+                            match iter_expr.type_.kind:
+                                case HirTypeKind.Array(elem_t, _) | HirTypeKind.Slice(elem_t):
+                                    if struct_param_builtin_type_v1(elem_t):
+                                        builtin_for_vars[loop_sym.id] = true
+                                case HirTypeKind.Str:
+                                    builtin_for_vars[loop_sym.id] = true
+                                case _: ()
+                    case _: ()
             case _: ()
         for child in hir_children_of(node):
-            work = work.push(child)
-    lets
+            work.push(child)
+    (lets, builtin_for_vars)
 
-fn struct_param_builtin_operand_v1(expr: HirExpr, lets: Dict<i64, HirStmt>, symbols: SymbolTable, depth: i64) -> bool:
+fn struct_param_builtin_operand_v1(expr: HirExpr, lets: Dict<i64, HirStmt>, builtin_for_vars: Dict<i64, bool>, symbols: SymbolTable, depth: i64) -> bool:
     """An operand known to be a scalar, text or array, so no operator on it
     can dispatch to a user dunder. Body HIR is mostly untyped, so an untyped
     variable is resolved through its declared symbol type or its own binding;
@@ -214,9 +240,11 @@ fn struct_param_builtin_operand_v1(expr: HirExpr, lets: Dict<i64, HirStmt>, symb
             true
         # Each operator and method node is checked on its own visit; a
         # builtin operator or whitelisted method yields a builtin value.
-        case HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _) | HirExprKind.MethodCall(_, _, _, _):
+        case HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _) | HirExprKind.MethodCall(_, _, _, _) | HirExprKind.Index(_, _) | HirExprKind.Cast(_, _):
             true
         case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            if builtin_for_vars.has(symbol.id):
+                return true
             if val info = symbols.get_symbol_raw(symbol.id):
                 val declared: HirSymbol = info
                 if val declared_type = declared.type_:
@@ -227,7 +255,7 @@ fn struct_param_builtin_operand_v1(expr: HirExpr, lets: Dict<i64, HirStmt>, symb
                     case HirStmtKind.Let(_, let_type, init):
                         if struct_param_builtin_type_v1(let_type):
                             return true
-                        return struct_param_builtin_operand_v1(init, lets, symbols, depth + 1)
+                        return struct_param_builtin_operand_v1(init, lets, builtin_for_vars, symbols, depth + 1)
                     case _:
                         return false
             false
@@ -285,9 +313,40 @@ use compiler.mir.mir_lowering_types.{MirLowering, MirError}
 
 # Import split modules so their impl blocks are linked
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
+use compiler.hir.hir_exists_places_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
 use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringStmts.assignments_v1.*
+use compiler.mir._MirLoweringStmts.call_args_v1.*
+use compiler.mir._MirLoweringStmts.typed_slots_v1.*
+use compiler.mir._MirLoweringStmts.arm_joins_v1.*
+use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 use compiler.mir.mir_lowering_ml.*
 
 
@@ -575,11 +634,13 @@ impl MirLowering:
         self.tagged_text_locals = {}
         self.fresh_text_temps = {}
         self.decoded_text_option_locals = {}
+        self.erased_scalar_result_types = {}
         self.exists_collection_locals = {}
         self.option_none_locals = {}
         self.empty_array_lit_locals = {}
         self.option_value_locals = {}
         self.native_trait_concrete_option_locals = {}
+        self.erased_flat_opt_tuple_slots = {}
         self.nil_locals = {}
         self.untyped_result_ctor_locals = {}
         self.untyped_ok_ctor_payload_types = {}
@@ -587,6 +648,7 @@ impl MirLowering:
         self.extern_result_locals = {}
         self.static_scalar_locals = {}
         self.exists_scalar_word_locals = {}
+        self.kept_exists_int_locals = {}
         self.presence_word_locals = {}
         self.resource_owned_locals = []
         self.consumed_resource_locals = {}
@@ -601,6 +663,7 @@ impl MirLowering:
         self.returned_struct_wrapped_syms = {}
         self.returned_struct_wrapped_array_syms = {}
         self.returned_struct_release_frames = []
+        self.loop_list_copies = []
         self.literal_struct_release_syms = {}
         self.literal_struct_lend_count = {}
         self.for_destructure_elided_syms = {}
@@ -703,7 +766,7 @@ impl MirLowering:
                                     case _: ()
                                 descend = false
                                 for arg in args:
-                                    work = work.push(HirNode.Expr(arg.value))
+                                    work.push(HirNode.Expr(arg.value))
                         case HirExprKind.Call(callee, args, _):
                             var slots: [HirType] = []
                             match callee.kind:
@@ -711,18 +774,18 @@ impl MirLowering:
                                     slots = self.resolved_call_hir_param_types(callee_symbol)
                                 case _: ()
                             descend = false
-                            work = work.push(HirNode.Expr(callee))
+                            work.push(HirNode.Expr(callee))
                             var position = 0
                             for arg in args:
                                 val passes_object = not arg.has_name and position < slots.len() and self.native_bounded_param_ref(arg.value, object_symbols) and self.native_trait_owner_for_type(slots[position]) != ""
                                 if not passes_object:
-                                    work = work.push(HirNode.Expr(arg.value))
+                                    work.push(HirNode.Expr(arg.value))
                                 position = position + 1
                         case _: ()
                 case _: ()
             if descend:
                 for child in hir_children_of(node):
-                    work = work.push(child)
+                    work.push(child)
         None
 
     fn native_bounded_param_ref(expr: HirExpr, object_symbols: [i64]) -> bool:
@@ -741,18 +804,25 @@ impl MirLowering:
         # lowering body. A wrapper restores it even if that body returns early.
         val caller_params = self.current_rti_consumer_params
         self.current_rti_consumer_params = rti_type_param_names(fn_.type_params)
-        if fn_.is_method:
+        if fn_.is_method or fn_.is_static:
             if val method_symbol = self.symbols.get_symbol_raw(fn_.symbol.id):
                 val parts = rti_method_parts(method_symbol.name)
                 if parts.len() == 2:
                     val owner_raw = self.symbols.lookup_qualified_type_raw(rti_symbol_defining_module(self.symbols, fn_.symbol), parts[0])
                     if owner_raw >= 0:
+                        var owner_matches = false
                         if val owner_method = self.symbols.lookup_method_in_type(SymbolId(id: owner_raw), parts[1]):
                             if owner_method.id == fn_.symbol.id:
-                                if val owner_symbol = self.symbols.get_symbol_raw(owner_raw):
-                                    val owner_key = self.composite_layout_key(owner_symbol)
-                                    if self.struct_type_param_names.has(owner_key):
-                                        self.current_rti_consumer_params = self.current_rti_consumer_params + self.struct_type_param_names[owner_key]
+                                owner_matches = true
+                        if not owner_matches:
+                            if val static_method = self.symbols.lookup_static_method_raw(owner_raw, parts[1]):
+                                if static_method.id == fn_.symbol.id:
+                                    owner_matches = true
+                        if owner_matches:
+                            if val owner_symbol = self.symbols.get_symbol_raw(owner_raw):
+                                val owner_key = self.composite_layout_key(owner_symbol)
+                                if self.struct_type_param_names.has(owner_key):
+                                    self.current_rti_consumer_params = self.current_rti_consumer_params + self.struct_type_param_names[owner_key]
         val result = self.lower_function_with_gpu_metadata_scoped_v1(fn_, is_gpu_kernel, gpu_target, gpu_backend_order)
         self.current_rti_consumer_params = caller_params
         result
@@ -766,8 +836,12 @@ impl MirLowering:
         # inside this function and therefore keep these bindings until exit.
         val caller_lambda_bindings: Dict<i64, HirExpr> = self.lambda_bindings
         val caller_lambda_snapshots: Dict<i64, Dict<i64, LocalId>> = self.lambda_capture_snapshot
+        val caller_lambda_scope_body: [HirBlock] = self.lambda_scope_body
         self.lambda_bindings = {}
         self.lambda_capture_snapshot = {}
+        self.lambda_scope_body = [fn_.body]
+        val caller_outside_body = self.outside_function_body
+        self.outside_function_body = false
         self.unsafe_depth = 0
         self.mir_tag_probe_active_function = fn_.name + ""
         self.type_transport_owner = fn_.name + ""
@@ -809,6 +883,14 @@ impl MirLowering:
         val caller_lend_bad: Dict<i64, bool> = self.param_copy_lend_bad
         val caller_bind_lets: Dict<i64, i64> = self.param_copy_bind_lets
         val caller_literal_binds: Dict<i64, i64> = self.literal_bind_params
+        val caller_element_aliases: Dict<i64, i64> = self.element_alias_lines
+        val caller_mut_params: Dict<i64, bool> = self.mut_param_syms
+        val caller_element_places: Dict<i64, HirExpr> = self.element_alias_places
+        val caller_element_changed: Dict<i64, i64> = self.element_alias_changed
+        self.element_alias_lines = {}
+        self.mut_param_syms = {}
+        self.element_alias_places = {}
+        self.element_alias_changed = {}
         # todo 611: the literal / factory / lend release state is per function too.
         val caller_literal_syms: Dict<i64, bool> = self.literal_object_release_syms
         val caller_owned_field_plan: Dict<i64, [text]> = self.literal_object_owned_field_plan
@@ -819,6 +901,7 @@ impl MirLowering:
         val caller_release_revoked: Dict<i64, bool> = self.object_release_revoked_syms
         val caller_literal_dests: Dict<i64, bool> = self.literal_object_dest_locals
         val caller_frame_loops: [i64] = self.returned_struct_release_frame_loops
+        val caller_loop_copies: [i64] = self.loop_list_copies
         val caller_fresh_object_symbol: i64 = self.current_fresh_object_symbol
         val caller_borrow_proof_syms: Dict<i64, bool> = self.object_borrow_proof_syms
         val caller_lend_symbol: Dict<i64, i64> = self.object_lend_symbol
@@ -830,6 +913,11 @@ impl MirLowering:
         val caller_last_method_factory_name: text = self.last_plain_method_factory_name
         val caller_last_method_factory_local: i64 = self.last_plain_method_factory_local
         val caller_push_copy_lets: Dict<i64, bool> = self.push_copy_let_syms
+        val caller_borrow_body: HirBlock? = self.array_borrow_body
+        val caller_accessor_body: HirBlock? = self.accessor_tests_body
+        val caller_accessor_result = self.accessor_tests_result
+        val caller_accessor_known: bool = self.accessor_tests_known
+        val caller_accessor_syms: Dict<i64, bool> = self.accessor_tested_syms
         val caller_push_chain_depth: i64 = self.push_chain_copy_depth
         val caller_push_chain_copied: bool = self.push_chain_copied
         self.reset_function_local_tracking()
@@ -842,6 +930,32 @@ impl MirLowering:
         else:
             array_move_sites_empty()
         self.array_move_let_symbols = array_move_sites.let_symbols
+        self.array_borrow_body = Some(fn_.body)
+        self.accessor_tests_body = Some(fn_.body)
+        self.accessor_tests_result = fn_.return_type
+        self.accessor_tests_known = false
+        self.accessor_tested_syms = {}
+        val resolved_function_attr = fn_.func_attr
+        val fn_is_noalloc = (resolved_function_attr.is_no_alloc or resolved_function_attr.is_naked or
+            resolved_function_attr.is_interrupt or resolved_function_attr.is_boot or is_gpu_kernel or
+            self.m6_module_or_target_is_noalloc_v1())
+        val caller_fn_is_no_alloc = self.current_fn_is_no_alloc
+        val caller_m6_ptr_id_depth = self.m6_pointer_identity_depth
+        val caller_m6_dead_sites = self.m6_dead_store_sites
+        val caller_m6_owned_arr_syms = self.m6_owned_local_array_syms
+        val caller_m6_copied_arr_locals = self.m6_copied_array_locals
+        val caller_fresh_tuple_destr_slots = self.fresh_tuple_destr_slots
+        val caller_m6_trait_cast_dests = self.m6_trait_cast_dests
+        self.current_fn_is_no_alloc = fn_is_noalloc
+        self.m6_pointer_identity_depth = if m6_fn_is_pointer_identity_helper_v1(fn_.name): 1 else: 0
+        self.m6_owned_local_array_syms = {}
+        self.m6_copied_array_locals = {}
+        self.fresh_tuple_destr_slots = {}
+        self.m6_trait_cast_dests = {}
+        self.m6_dead_store_sites = if self.m6_value_ownership_enabled_v1():
+            m6_compute_dead_store_sites_v1(fn_, self.symbols)
+        else:
+            {}
         self.compute_array_literal_moves_v1(fn_)
         self.compute_struct_return_releases_v1(fn_)
         self.param_copy_lend_planned = {}
@@ -857,7 +971,6 @@ impl MirLowering:
             print "[mir-lower] real-lower:params {fn_.name}"
         if trace_enabled:
             print "[mir-lower] lower_function:params {fn_.name}"
-        val resolved_function_attr = fn_.func_attr
         var gpu_kernel_target = ""
         if is_gpu_kernel:
             gpu_kernel_target = normalize_gpu_target_metadata_name(gpu_target)
@@ -1075,6 +1188,8 @@ impl MirLowering:
         var freed_copy_sids: [i64] = []
         var freed_copy_inner: [[i64]] = []
         var freed_copy_layouts: [text] = []
+        var freed_copy_cloned_containers: [bool] = []
+        var entry_copied_param_syms: Dict<i64, bool> = {}
         if trace_enabled:
             print "[mir-lower] lower_function:param-map-start {fn_.name} count={fn_.params.len()}"
         while pli < fn_.params.len():
@@ -1087,6 +1202,10 @@ impl MirLowering:
                 LocalId(id: pli + parameter_local_offset)
             val param_symbol_id = param.symbol.id
             self.bind_local(param_symbol_id, local)
+            val hands_place = match param.type_.kind:
+                case HirTypeKind.Ref(_, true): true
+                case _: param.is_mutable
+            if hands_place and param.name != "self": self.mut_param_syms[param_symbol_id] = true
             # `x: mut i64` (bug mut_param_annotation_no_reference_propagation_
             # 2026-07-20): the arg is the caller's address. Work on a loaded
             # copy; MirBuilder.set_terminator stores it back before every Ret.
@@ -1258,6 +1377,12 @@ impl MirLowering:
                                         self.struct_value_syms[local.id] = reference_owner_name
                         case _: ()
                 case Named(type_symbol, _):
+                    if self.bitfield_map.has(type_symbol.id):
+                        self.bitfield_value_syms[local.id] = type_symbol.id
+                    else:
+                        val canonical_bf_param = self.canonical_mir_type_symbol(type_symbol)
+                        if canonical_bf_param.id >= 0 and self.bitfield_map.has(canonical_bf_param.id):
+                            self.bitfield_value_syms[local.id] = canonical_bf_param.id
                     # Presence does not unwrap HirSymbol?: a Some box used as concrete HirSymbol reads its enum header as a struct header (4710b22a991 class).
                     val optional_parameter_type: HirSymbol? = self.symbols.get_symbol_raw(type_symbol.id)
                     var parameter_type_name = ""
@@ -1271,14 +1396,15 @@ impl MirLowering:
                                 parameter_type_name = self.struct_value_layout_key(parameter_type)
                                 is_class_param = self.class_type_names.has(parameter_type_name)
                             case _: ()
-                    # A unit / newtype over a primitive is registered as a
-                    # one-field struct but lower_type passes it as its word, so
-                    # it is never a record here: value-copying it dereferenced
-                    # the raw payload (`ratio(10 as Dist, ...)` read address
-                    # 0xa, SIGSEGV; unit_range_cast_native_execution_blocked).
-                    val is_custom_primitive = custom_primitive_underlying_type_tag_by_symbol(self.symbol_id_value(type_symbol)) >= 0 or
-                        custom_primitive_underlying_type_tag_by_name(parameter_type_name) >= 0
+                    # [S7] D2(B): a unit / newtype is #[repr(transparent)]
+                    # unboxed to its underlying field on typed hot paths (never
+                    # defensively copied as a struct record on entry), while
+                    # still binding struct_value_syms so casts and `.value`
+                    # accesses know the parameter's nominal unit layout.
+                    val is_custom_primitive = custom_primitive_bound_or_key_v1(self.symbols, self.symbol_id_value(type_symbol), parameter_type_name) or self.layout_is_unit_v1(parameter_type_name)
                     val is_named_struct = parameter_type_name != "" and self.struct_field_order.has(parameter_type_name) and not is_custom_primitive
+                    if is_custom_primitive and parameter_type_name != "" and self.struct_field_order.has(parameter_type_name):
+                        self.struct_value_syms[local.id] = parameter_type_name
                     # bug s19_class_free_fn_mutation_dropped_native_2026-07-17:
                     # a plain (non-`mut`, non-`me`) `class`-typed param used to
                     # fall into the `elif is_named_struct` Bug #167 value-copy
@@ -1352,9 +1478,13 @@ impl MirLowering:
                         # that is neither a `me` receiver nor `mut`-marked,
                         # in legacy mode. Strict short parameters have already
                         # taken the direct binding branch above.
-                        val copy_local = self.copy_struct_value_recursive(local, parameter_type_name, type_symbol, [parameter_type_name])
+                        val entry_clone_containers = not rsf_param_is_container_read_only_v1(
+                            fn_.body, param_symbol_id, self.symbols, parameter_type_name,
+                            self.struct_field_order, self.struct_field_hir_type)
+                        val copy_local = self.copy_struct_value_recursive(local, parameter_type_name, type_symbol, [parameter_type_name], entry_clone_containers)
                         val actual_copy_inner = self.rsf_last_copied_struct_inner_tree_v1()
                         self.bind_local(param_symbol_id, copy_local)
+                        entry_copied_param_syms[param_symbol_id] = true
                         # Free on exit (emit_param_copy_frees_v1) when only
                         # field chains, or bare lends to a parameter the
                         # callee copies on entry (#13963 twin), mention the
@@ -1366,7 +1496,7 @@ impl MirLowering:
                         # (`rsf_has_body_hazard_v1`), execution runs straight
                         # to Ret without a suspension frame, so the non-escaping
                         # exit-free plan applies soundly.
-                        val async_exit_free_safe = not fn_.is_async or (not fn_.has_suspension and not rsf_has_body_hazard_v1(fn_.body))
+                        val async_exit_free_safe = not fn_.is_async or (not fn_.has_suspension and not self.rsf_fn_has_body_hazard_v1(fn_))
                         if self.free_param_struct_copies and not is_gpu_kernel and async_exit_free_safe:
                             val param_layout = self.rsf_value_struct_layout_key_v1(param.type_)
                             val copy_plan = self.rsf_param_copy_exit_plan_v1(fn_, param_symbol_id, param_layout)
@@ -1378,6 +1508,11 @@ impl MirLowering:
                                 freed_copy_sids.push(param_symbol_id)
                                 freed_copy_inner.push(self.rsf_intersect_inner_trees_v1(copy_plan.1, actual_copy_inner))
                                 freed_copy_layouts.push(param_layout)
+                                val plain_copy_frame = not fn_.has_suspension and not fn_.is_async and not self.rsf_fn_has_transient_scope_control_v1(fn_)
+                                val free_cloned_containers = entry_clone_containers and plain_copy_frame and rsf_param_cloned_containers_can_free_on_exit_v1(
+                                    fn_.body, param_symbol_id, self.symbols, parameter_type_name,
+                                    self.struct_field_order, self.struct_field_hir_type)
+                                freed_copy_cloned_containers.push(free_cloned_containers)
                 case _:
                     ()
             pli = pli + 1
@@ -1424,6 +1559,10 @@ impl MirLowering:
         self.current_fn_returns_bool = fn_returns_bool
         val previous_fn_is_method = self.current_fn_is_method
         self.current_fn_is_method = fn_.is_method
+        val previous_active_return_fn = self.active_return_hir_fn
+        val previous_active_entry_copied = self.active_entry_copied_param_syms
+        self.active_return_hir_fn = Some(fn_)
+        self.active_entry_copied_param_syms = entry_copied_param_syms
         # ... and for a scalar-optional function whose TAIL is a conditional:
         # each arm must box its own value (see lower_expr_for_slot), which the
         # threaded expected type does. Any other tail of a `-> T?` function
@@ -1455,7 +1594,7 @@ impl MirLowering:
                 case HirTypeKind.Optional(_):
                     tail_return_type = declared_tail_return
                 case _:
-                    if self.native_trait_owner_for_type(declared_tail_return) != "":
+                    if self.native_trait_owner_for_type(declared_tail_return) != "" or self.native_trait_tuple_has_slot(declared_tail_return):
                         tail_return_type = declared_tail_return
                         fn_tail_into_trait = true
                     else:
@@ -1468,7 +1607,7 @@ impl MirLowering:
                             fn_tail_conditional_into_scalar_optional = tail_if_else != None
                         case HirExprKind.IfChain(_, tail_chain_else):
                             fn_tail_conditional_into_scalar_optional = tail_chain_else != None
-                        case HirExprKind.MatchCase(_, _):
+                        case HirExprKind.MatchCase(_, _) | HirExprKind.Block(_):
                             fn_tail_conditional_into_scalar_optional = true
                         case _: ()
             case _: ()
@@ -1507,19 +1646,19 @@ impl MirLowering:
         var fn_tail_conditional_into_plain_tuple = false
         if fn_.body.has and fn_.body.value != None:
             fn_tail_conditional_into_plain_tuple = self.is_plain_tuple_conditional_return_v1(tail_plain_expected, fn_.body.value)
-        # ... and for a `-> [u8]` function whose tail is an array literal, so
-        # lower_block_expected emits packed byte storage (`rt_byte_array_new` +
-        # `rt_typed_bytes_u8_push`) instead of generic boxed slots.
-        var fn_tail_array_lit_into_u8 = false
+        # ... and for a `-> [u8]` or `-> [u64]` function whose tail is an array
+        # literal, so lower_block_expected emits packed storage (bytes, or raw
+        # 64-bit words) instead of generic boxed slots.
+        var fn_tail_packed_array_lit = false
         match tail_plain_expected.kind:
             case HirTypeKind.Array(tail_arr_elem, _):
                 val tail_arr_elem_mir = self.lower_type(tail_arr_elem)
                 match tail_arr_elem_mir.kind:
-                    case MirTypeKind.U8:
+                    case MirTypeKind.U8 | MirTypeKind.U64:
                         if fn_.body.has and fn_.body.value != None:
                             match fn_.body.value.kind:
                                 case HirExprKind.ArrayLit(_, _):
-                                    fn_tail_array_lit_into_u8 = true
+                                    fn_tail_packed_array_lit = true
                                 case _: ()
                     case _: ()
             case _: ()
@@ -1527,6 +1666,15 @@ impl MirLowering:
         match tail_plain_expected.kind:
             case HirTypeKind.Result(_, _):
                 fn_tail_into_result = true
+            case _: ()
+        # ... and for a `-> fn(..) -> R` function: a lambda in the tail gets its
+        # parameter types from there, as after an explicit `return`. A signature
+        # with an open type keeps the plain path.
+        # Bug: native_returned_closure_param_untyped_2026-12-24
+        var fn_tail_into_function = false
+        match tail_plain_expected.kind:
+            case HirTypeKind.Function(_, _, _):
+                fn_tail_into_function = lambda_abi_type_resolved(tail_plain_expected)
             case _: ()
         var fn_tail_into_u64_option_ctor = false
         match tail_return_type.kind:
@@ -1544,10 +1692,11 @@ impl MirLowering:
         # below: this is a hot site, and an if/elif over `LocalId?` arms is
         # the construct class this bug doc is about.
         var tail_block_expected: HirType = tail_return_type
-        if fn_tail_conditional_into_plain_tuple or fn_tail_array_lit_into_u8 or fn_tail_into_result:
+        if fn_tail_conditional_into_plain_tuple or fn_tail_packed_array_lit or fn_tail_into_result or fn_tail_into_function:
             tail_block_expected = tail_plain_expected
         val has_narrow_return_literal = narrow_return_literal.is_some()
-        val result = if has_narrow_return_literal or narrow_return_enum_match or fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8 or fn_tail_into_result or fn_tail_into_u64_option_ctor:
+        val value_open = if fn_.body.has: self.unit_value_expect_return_v1(fn_.body.value, Some(tail_plain_expected)) else: 0
+        val result = if has_narrow_return_literal or narrow_return_enum_match or fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_packed_array_lit or fn_tail_into_result or fn_tail_into_function or fn_tail_into_u64_option_ctor:
             self.lower_block_expected(fn_.body, tail_block_expected, narrow_return_literal)
         else:
             # This path lowers the tail without an expected type. Check the
@@ -1556,13 +1705,23 @@ impl MirLowering:
                 case HirTypeKind.Optional(_): tail_return_type
                 case _: tail_plain_expected
             self.check_integer_block_value(fn_.body, return_slot)
-            self.lower_block(fn_.body)
+            var accessor_tail = ""
+            if fn_.body.has and array_accessor_name_v1(fn_.body.value) != "" and self.is_plain_accessor_place_v1(return_slot):
+                accessor_tail = array_accessor_site_of_v1(fn_.body.value)
+                self.accessor_plain_sites[accessor_tail] = true
+            val tail_local = self.lower_block_expected(self.int_slot_block_v1(fn_.body, return_slot), None, late_slot: Some(return_slot))
+            if accessor_tail != "":
+                self.accessor_plain_sites.remove(accessor_tail)
+            tail_local
+        if fn_.body.has: self.unit_value_done_v1(value_open)
         if self.current_fresh_object_symbol >= 0 and fn_.body.has and not self.builder.current_block_has_explicit_terminator():
             self.confirm_fresh_object_result_v1(result ?? LocalId(id: -1))
         self.check_object_release_proofs_v1()
         self.current_fresh_object_symbol = -1
         self.current_fn_returns_bool = previous_fn_returns_bool
         self.current_fn_is_method = previous_fn_is_method
+        self.active_return_hir_fn = previous_active_return_fn
+        self.active_entry_copied_param_syms = previous_active_entry_copied
         if trace_enabled:
             print "[mir-lower] lower_function:body-done {fn_.name}"
         if bootstrap_trace:
@@ -1596,6 +1755,7 @@ impl MirLowering:
                 # Stage4 can enter that arm without copying its LocalId payload.
                 val tail_local = result ?? LocalId(id: 0)
                 var returned_tail_local = tail_local
+                self.check_result_slot_payload_records(tail_local, tail_plain_expected, "Result return", if fn_.body.has: fn_.body.value.span else: fn_.span)
                 if fn_.body.has:
                     returned_tail_local = self.coerce_native_trait_object(tail_local, fn_.body.value, tail_return_type)
                 # A declared plain `-> T` (record/text/collection) whose tail
@@ -1612,7 +1772,7 @@ impl MirLowering:
                             returned_tail_local = narrowed_tail
                 match tail_return_type.kind:
                     case HirTypeKind.Any:
-                        returned_tail_local = self.box_runtime_value(tail_local)
+                        returned_tail_local = self.box_runtime_value(self.box_unit_for_any_v1(tail_local))
                     case HirTypeKind.TypeParam(_, _):
                         # `-> Any` and free/Dict-erased `-> T` share the tagged
                         # ABI boundary; non-Dict class-erased containers return
@@ -1632,7 +1792,10 @@ impl MirLowering:
                         # declaration (bootstrap erases the declared `T?`).
                         # Wrap the coerced local: for `-> Trait?` the original
                         # Some still carries the raw struct payload.
+                        val before_tail_opt = returned_tail_local
+                        val tail_opt_src_hir = self.find_local_hir_type(returned_tail_local.id)
                         returned_tail_local = self.ensure_option_handle(returned_tail_local, tail_return_type)
+                        returned_tail_local = self.coerce_int_option_to_float_option_v1(before_tail_opt, returned_tail_local, tail_return_type, tail_opt_src_hir)
                     case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                         # Scalar tail that is a scalar Optional local (`v`
                         # after `if v == nil: return ..`): return the payload,
@@ -1647,8 +1810,43 @@ impl MirLowering:
                                     case HirTypeKind.Int(64, false): MirType(kind: MirTypeKind.U64)
                                     case _: return_type
                                 returned_tail_local = self.decode_runtime_value(returned_tail_local, tail_decode_type)
+                        if tail_plain_expected.kind == HirTypeKind.Char:
+                            returned_tail_local = self.coerce_local_to_char_v1(returned_tail_local, fn_.span)
+                    case HirTypeKind.Named(ret_type_sym, ret_type_args):
+                        # Value structs returned from a place/alias-yielding tail
+                        # (module var, field, match arm, unwrap) must hand the
+                        # caller a fresh copy, not the holder's storage.
+                        # Classes (reference), units/newtypes (Decision
+                        # 2026-12-25: stay uncopied), @no_gc(strict), move/short
+                        # ownership transfers, entry-copied by-value params, and
+                        # provably fresh non-escaping locals are excluded so we
+                        # never double-copy or leak.
+                        if fn_.body.has and not self.nogc_strict and mir_expr_kind_may_alias_place(fn_.body.value.kind):
+                            val tail_moves = self.ownership_assignment_requires_move(returned_tail_local, fn_.body.value.kind, fn_.span)
+                            val tail_is_short = self.ownership_assignment_is_short(returned_tail_local)
+                            if not tail_moves and not tail_is_short:
+                                if val ret_sym = self.symbols.get_symbol_raw(ret_type_sym.id):
+                                    if ret_sym.kind == SymbolKind.Struct:
+                                        val ret_layout = self.struct_value_layout_key(ret_sym)
+                                        if ret_layout != "" and not custom_primitive_bound_or_key_v1(self.symbols, self.symbol_id_value(ret_type_sym), ret_layout) and not self.layout_is_unit_v1(ret_layout):
+                                            if not self.tail_struct_is_owned_fresh_v1(fn_, fn_.body.value, ret_layout, entry_copied_param_syms):
+                                                if ret_type_args.len() > 0 and not self.hir_type_mentions_type_param(tail_plain_expected, self.symbols):
+                                                    var tail_has_generic_args = false
+                                                    if val existing_tail_hir = self.find_local_hir_type(returned_tail_local.id):
+                                                        match existing_tail_hir.kind:
+                                                            case HirTypeKind.Named(_, existing_args):
+                                                                tail_has_generic_args = existing_args.len() > 0
+                                                            case _: ()
+                                                    if not tail_has_generic_args:
+                                                        self.remember_local_hir_type(returned_tail_local.id, tail_plain_expected, 2, 0)
+                                                if val copied_ret = self.maybe_copy_struct_value(returned_tail_local, Some(ret_layout), true):
+                                                    returned_tail_local = copied_ret
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                        if fn_.body.has and self.m6_value_ownership_enabled_v1():
+                            returned_tail_local = self.m6_materialize_returned_array_v1(fn_.body.value, returned_tail_local, tail_plain_expected)
                     case _:
-                        ()
+                        if fn_.body.has and self.m6_value_ownership_enabled_v1() and (self.hir_is_untyped_list_v1(tail_plain_expected) or self.runtime_dict_locals.contains(returned_tail_local.id)):
+                            returned_tail_local = self.m6_materialize_returned_array_v1(fn_.body.value, returned_tail_local, tail_plain_expected)
                 # WP-E: the function's own tail value moves the resource out
                 # to the caller on this exit -- exclude it from the drop
                 # sweep (see emit_pending_resource_drops's `returned_local`).
@@ -1692,6 +1890,7 @@ impl MirLowering:
             var kept_words: [LocalId] = []
             var kept_inner: [[i64]] = []
             var kept_layouts: [text] = []
+            var kept_cloned_containers: [bool] = []
             var fci = 0
             while fci < freed_copy_words.len():
                 if self.param_copy_lends_confirmed_v1(freed_copy_sids[fci]):
@@ -1699,9 +1898,10 @@ impl MirLowering:
                     kept_words.push(freed_copy_words[fci])
                     kept_inner.push(freed_copy_inner[fci])
                     kept_layouts.push(freed_copy_layouts[fci])
+                    kept_cloned_containers.push(freed_copy_cloned_containers[fci])
                 fci = fci + 1
-            if kept_words.len() > 0:
-                self.emit_param_copy_frees_v1(kept_incoming, kept_words, kept_inner, kept_layouts)
+            if kept_words.len() > 0 and not fn_is_noalloc:
+                self.emit_param_copy_frees_v1(kept_incoming, kept_words, kept_inner, kept_layouts, kept_cloned_containers)
 
         var bldr3 = self.builder
         if bootstrap_trace:
@@ -1711,21 +1911,48 @@ impl MirLowering:
         # Each pass result gets a fresh binding: `fn_result = pass(fn_result)`
         # made the seed copy planner deep-copy the whole MirFunction (blocks,
         # instructions, locals) before every pass.
-        # TODO 510: free the replaced value of a proven-unique text
-        # accumulator at each `out = out + ...` copy-back (no-op otherwise).
-        val accum_fn = text_accum_release_v1(ended_fn)
+        # [S4] Suppress all post-MIR runtime-call injection inside @noalloc / baremetal / GPU / strict-noalloc functions.
+        val accum_fn = if fn_is_noalloc: ended_fn else: text_accum_release_v1(ended_fn)
         # PR #14231 parity: devirtualize known-target closure call diamonds and
         # eliminate provably-dead rt_closure_new + rt_closure_set_capture pairs.
         val closure_fn = _mir_optimize_closures_v1(accum_fn)
         # Seed #14468 twin: free a text loop's per-iteration character string that is only read. Same
         # opt-in as the other twin releases (AOT LLVM).
-        val frees_structs = self.free_returned_structs
-        val char_fn = if frees_structs: text_loop_char_release_v1(closure_fn) else: closure_fn
+        val frees_structs = self.free_returned_structs and not fn_is_noalloc
+        val accum_exit_fn = if frees_structs and self.m6_release_drops_enabled: text_accum_exit_release_v1(closure_fn) else: closure_fn
+        val char_fn = if frees_structs: text_loop_char_release_v1(accum_exit_fn) else: accum_exit_fn
         val local_fn = if frees_structs: text_local_release_v1(char_fn) else: char_fn
         # Stage 3 tuple drops stand down where the returned-struct pass
         # does: a transient scope or suspension may own the block.
-        val rc_tuples_ok = if frees_structs: not fn_.has_suspension and not fn_.is_async and not rsf_has_error_recovery_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body) else: false
-        var fn_result = if frees_structs: native_text_rc_v1(local_fn, self.fresh_rc_tuple_returns, rc_tuples_ok) else: local_fn
+        val fn_body_plain_no_err_ts = not fn_.has_suspension and not fn_.is_async and (self.rsf_cached_body_flags_v1(fn_) & (RSF_BODY_FLAG_ERROR | RSF_BODY_FLAG_TRANSIENT_SCOPE)) == 0
+        val rc_tuples_ok = if frees_structs: fn_body_plain_no_err_ts else: false
+        val m6_drops_ok = if (frees_structs or (self.m6_release_drops_enabled and not fn_is_noalloc)): fn_body_plain_no_err_ts else: false
+        val m6_dropped_fn = if m6_drops_ok and self.m6_release_drops_enabled and not self.nogc_strict:
+            self.run_m6_drop_insertion_for_fn_v1(local_fn)
+        else:
+            local_fn
+        val taer_rc_mode = mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+        val elem_released_fn = if rc_tuples_ok and not self.nogc_strict and not self.verification_capture_enabled and taer_rc_mode != "2" and taer_rc_mode != "3":
+            text_array_elem_release_v1(m6_dropped_fn)
+        else:
+            m6_dropped_fn
+        if frees_structs and taer_rc_mode == "3":
+            for l in elem_released_fn.locals:
+                match l.type_.kind:
+                    case MirTypeKind.Struct(sym):
+                        val ek = "#enum_sym#{sym.id}"
+                        if not self.fresh_rc_tuple_returns.has(ek):
+                            var is_enum_sym = self.symbols.symbol_is_enum_declaration_scalar_raw(sym.id)
+                            if not is_enum_sym:
+                                val ckey = self.canonical_mir_type_key_v1(sym.id)
+                                if ckey != "" and self.mir_layout_or_runtime_key_is_enum(ckey):
+                                    is_enum_sym = true
+                            if is_enum_sym:
+                                self.fresh_rc_tuple_returns[ek] = 1
+                    case _: ()
+        val text_rc_fn = if frees_structs: native_text_rc_v1(elem_released_fn, self.fresh_rc_tuple_returns, rc_tuples_ok) else: elem_released_fn
+        val frees_boxed_nums = (self.free_returned_structs or self.free_boxed_numbers) and not fn_is_noalloc
+        var fn_result = if frees_boxed_nums: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names) else: text_rc_fn
         # Cold record (driver manifest, VHDL metadata, contract) carried as one
         # value; MIR keeps @export as is_export_c/export_name below.
         fn_result.cold = cold_for_mir_v1(fn_.cold)
@@ -1760,6 +1987,8 @@ impl MirLowering:
         self.mir_tag_probe_active_function = ""
         self.lambda_bindings = caller_lambda_bindings
         self.lambda_capture_snapshot = caller_lambda_snapshots
+        self.lambda_scope_body = caller_lambda_scope_body
+        self.outside_function_body = caller_outside_body
         self.array_move_let_symbols = caller_array_move_lets
         self.returned_struct_release_syms = caller_ret_struct_syms
         self.returned_struct_bound_locals = caller_ret_struct_locals
@@ -1778,6 +2007,10 @@ impl MirLowering:
         self.param_copy_lend_bad = caller_lend_bad
         self.param_copy_bind_lets = caller_bind_lets
         self.literal_bind_params = caller_literal_binds
+        self.element_alias_lines = caller_element_aliases
+        self.mut_param_syms = caller_mut_params
+        self.element_alias_places = caller_element_places
+        self.element_alias_changed = caller_element_changed
         self.literal_object_release_syms = caller_literal_syms
         self.literal_object_owned_field_plan = caller_owned_field_plan
         self.factory_object_release_syms = caller_factory_syms
@@ -1787,6 +2020,7 @@ impl MirLowering:
         self.object_release_revoked_syms = caller_release_revoked
         self.literal_object_dest_locals = caller_literal_dests
         self.returned_struct_release_frame_loops = caller_frame_loops
+        self.loop_list_copies = caller_loop_copies
         self.current_fresh_object_symbol = caller_fresh_object_symbol
         self.object_borrow_proof_syms = caller_borrow_proof_syms
         self.object_lend_symbol = caller_lend_symbol
@@ -1794,13 +2028,73 @@ impl MirLowering:
         self.object_temp_enabled = caller_object_temp_enabled
         self.object_temp_suppress = caller_object_temp_suppress
         self.plain_literal_object_symbols = caller_plain_literal_symbols
+        self.current_fn_is_no_alloc = caller_fn_is_no_alloc
+        self.m6_pointer_identity_depth = caller_m6_ptr_id_depth
+        self.m6_dead_store_sites = caller_m6_dead_sites
+        self.m6_owned_local_array_syms = caller_m6_owned_arr_syms
+        self.m6_copied_array_locals = caller_m6_copied_arr_locals
+        self.fresh_tuple_destr_slots = caller_fresh_tuple_destr_slots
+        self.m6_trait_cast_dests = caller_m6_trait_cast_dests
         self.plain_object_factory_locals = caller_plain_factory_locals
         self.last_plain_method_factory_name = caller_last_method_factory_name
         self.last_plain_method_factory_local = caller_last_method_factory_local
         self.push_copy_let_syms = caller_push_copy_lets
+        self.array_borrow_body = caller_borrow_body
+        self.accessor_tests_body = caller_accessor_body
+        self.accessor_tests_result = caller_accessor_result
+        self.accessor_tests_known = caller_accessor_known
+        self.accessor_tested_syms = caller_accessor_syms
         self.push_chain_copy_depth = caller_push_chain_depth
         self.push_chain_copied = caller_push_chain_copied
         final_fn
+
+    fn rsf_find_single_fresh_call_let_v1(body: HirBlock, target_id: i64, target_layout: text) -> bool:
+        """True when `target_id` is bound by exactly one `Let` whose initializer is a
+        direct Call in `fresh_struct_returns` matching `target_layout`."""
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        var count: i64 = 0
+        var init_ok = false
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(symbol, _, init):
+                            if symbol.id == target_id:
+                                count = count + 1
+                                val call_link = self.rsf_expr_fresh_call_link_v1(init)
+                                if count == 1 and call_link != "" and (self.fresh_struct_returns.get(call_link) ?? "") == target_layout:
+                                    init_ok = true
+                                else:
+                                    return false
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work.push(child)
+        count == 1 and init_ok
+
+    fn tail_struct_is_owned_fresh_v1(fn_: HirFunction, tail: HirExpr, ret_layout: text, entry_copied_param_syms: Dict<i64, bool>) -> bool:
+        """True when `tail` is already a private fresh/entry-copied struct allocation
+        that does not escape outside the tail expression (so tail-copying would
+        double-allocate and leak the first copy)."""
+        if self.rsf_leaves_fresh_struct_v1(fn_, [tail], ret_layout):
+            return true
+        val sid = rsf_bare_symbol_v1(tail)
+        if sid < 0:
+            return false
+        if entry_copied_param_syms.has(sid):
+            return rsf_escape_scan_v1(fn_.body, sid, -1) == 1
+        if not self.rsf_find_single_fresh_call_let_v1(fn_.body, sid, ret_layout):
+            return false
+        rsf_escape_scan_v1(fn_.body, sid, sid) == 1
+
+    fn active_return_is_owned_fresh_v1(rv: HirExpr, ret_layout: text) -> bool:
+        """Explicit-`return` counterpart to `tail_struct_is_owned_fresh_v1`."""
+        if val active_fn = self.active_return_hir_fn:
+            return self.tail_struct_is_owned_fresh_v1(active_fn, rv, ret_layout, self.active_entry_copied_param_syms)
+        false
 
     me lower_vulkan_kernel_param_type(param: HirParam) -> MirType:
         """Lower source array parameters to Vulkan's storage-buffer ABI."""
@@ -1855,7 +2149,7 @@ impl MirLowering:
             return MirType.ptr(self.lower_type(element), param.is_mutable)
         self.lower_type(param.type_)
 
-    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]], copy_layouts: [text] = []):
+    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]], copy_layouts: [text] = [], copy_cloned_containers: [bool] = []):
         """Site-J free-on-exit, twin of the seed's emit_param_copy_frees
         (lowering_core.rs). Rewrites every block whose terminator is Ret, so
         early returns and every tail form are covered without per-exit hooks;
@@ -1899,6 +2193,7 @@ impl MirLowering:
                 b.switch_to_block(free_block)
                 val rc3_on = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
                 val copy_layout = if ci < copy_layouts.len(): copy_layouts[ci] else: ""
+                val containers_cloned = if ci < copy_cloned_containers.len(): copy_cloned_containers[ci] else: true
                 if inner_lists[ci].len() > 0:
                     self.builder = b
                     val eff_copy = if rc3_on: self.rsf_effective_struct_layout_v1(copy_layout) else: ""
@@ -1911,18 +2206,22 @@ impl MirLowering:
                             var child_layout = ""
                             if eff_copy != "" and node[0] >= 0 and node[0] < eff_copy_types.len():
                                 child_layout = self.rsf_value_struct_layout_key_v1(self.rsf_rebound_field_type_v1(eff_copy, node[0], eff_copy_types[node[0]]))
-                            self.emit_guarded_literal_struct_free_rc3_v1(inner_word, child_layout, rsf_tree_children_v1(node))
+                            self.emit_guarded_literal_struct_free_rc3_v1(inner_word, child_layout, rsf_tree_children_v1(node), true)
                         else:
                             self.emit_guarded_struct_free_with_inner_v1(inner_word, rsf_tree_children_v1(node))
                     b = self.builder
                 if rc3_on and copy_layout != "":
                     self.builder = b
-                    val copy_rc_fields = self.rsf_rc3_counted_field_indices_v1(copy_layout)
+                    val copy_rc_fields = self.rsf_rc3_counted_field_indices_v1(copy_layout, true)
                     b = self.builder
                     for rc_fi in copy_rc_fields:
                         val rc_word = b.emit_get_field(mir_operand_copy(copy_words[ci]), rc_fi, MirType.i64())
                         _ = b.emit_call(rsf_rt_operand_v1("rt_rc_release_value", [MirType.i64()], MirType.i64()),
                             [mir_operand_copy(rc_word)], MirType.i64())
+                elif containers_cloned and self.m6_value_ownership_enabled_v1() and copy_layout != "":
+                    self.builder = b
+                    self.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout)
+                    b = self.builder
                 val untag_mask = b.emit_const_int(-8)
                 val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(copy_words[ci]), mir_operand_copy(untag_mask), MirType.i64())
                 val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
@@ -1990,10 +2289,16 @@ impl MirLowering:
             result.layout_phase = Some(LayoutPhase.Cold)
         result
 
+    me folded_binding_v1(const_: HirConst) -> MirConstValue?:
+        """The compile-time constant of a module binding, if it has one. A scalar
+        optional has none: the plain word 3 is also the word of nil.
+        Bug: native_module_value_of_scalar_optional_reads_three_as_absent_2026-12-25"""
+        if hir_type_is_scalar_option_v1(const_.type_): None else: self.lower_const_expr(const_.value)
+
     me lower_const(const_: HirConst):
         """Lower HIR constant to MIR static."""
         self.check_integer_literal_range(const_.value.kind, const_.type_, const_.value.span)
-        val value = self.lower_const_expr(const_.value)
+        val value = self.folded_binding_v1(const_)
         # array_global_2026-07-25: register the module-scope binding
         # UNCONDITIONALLY, even when `value` folds to nil. A compound
         # initializer (e.g. `val ITEMS: [i64] = [2, 3]`) does NOT fold here
@@ -2009,6 +2314,7 @@ impl MirLowering:
         val sym_id_always = const_.symbol.id
         if sym_id_always >= 0:
             self.global_symbol_ids[sym_id_always] = true
+            if const_.is_mutable: self.module_var_ids[sym_id_always] = true
             # A Unit-typed global has no storage (lower_static), so a read
             # falls back to this expression; recording the initializer would
             # RE-RUN it (`val r = unit_fn()` then `r` calling unit_fn again).
@@ -2173,8 +2479,14 @@ impl MirLowering:
         if _sffi_hir_type_discriminant(type_.kind) == named_type_disc:
             match type_.kind:
                 case HirTypeKind.Named(symbol, _):
+                    # [S7] D2(B) Rust #[repr(transparent)]: units and newtypes
+                    # lower to their underlying MIR type across all modules
+                    # (zero heap alloc, zero tag check, zero FFI ABI penalty).
                     self.record_external_layout_reference(symbol)
-                    val underlying = custom_primitive_underlying_type_tag_by_symbol(self.symbol_id_value(symbol))
+                    val unit_layout = self.struct_symbol_layout_v1(symbol)
+                    if self.layout_is_unit_v1(unit_layout):
+                        return self.lower_type(self.struct_field_hir_type[unit_layout][0])
+                    val underlying = custom_primitive_tag_of_bound_symbol_v1(self.symbols, self.symbol_id_value(symbol))
                     if underlying == TYPE_BOOL:
                         return MirType(kind: MirTypeKind.Bool)
                     if underlying == TYPE_I64:
@@ -2227,7 +2539,7 @@ impl MirLowering:
         if _sffi_hir_type_discriminant(type_.kind) == array_type_disc:
             match type_.kind:
                 case HirTypeKind.Array(element, size):
-                    val array_size = if size != None: size else: 0
+                    val array_size: i64 = if val sz = size: sz else: 0
                     return MirType(kind: MirTypeKind.Array(self.lower_collection_element_type(element, type_), array_size))
                 case _:
                     self.type_payload_decode_failed("HirTypeKind.Array", type_.span)
@@ -2282,7 +2594,7 @@ impl MirLowering:
                     mir_elements = mir_elements.push(self.lower_type(e))
                 MirType(kind: MirTypeKind.Tuple(mir_elements))
             case HirTypeKind.Array(element, size):
-                val array_size = if size != None: size else: 0
+                val array_size: i64 = if val sz = size: sz else: 0
                 MirType(kind: MirTypeKind.Array(self.lower_collection_element_type(element, type_), array_size))
             case HirTypeKind.Dict(key, value):
                 MirType(kind: MirTypeKind.Dict(self.lower_type(key), self.lower_type(value)))
@@ -2323,12 +2635,15 @@ impl MirLowering:
                     if named_symbol.kind == SymbolKind.Trait:
                         return native_trait_object_type()
                 self.record_external_layout_reference(symbol)
-                val underlying = custom_primitive_underlying_type_tag_by_symbol(self.symbol_id_value(symbol))
-                if underlying == TYPE_BOOL:
+                val unit_layout2 = self.struct_symbol_layout_v1(symbol)
+                if self.layout_is_unit_v1(unit_layout2):
+                    return self.lower_type(self.struct_field_hir_type[unit_layout2][0])
+                val underlying2 = custom_primitive_tag_of_bound_symbol_v1(self.symbols, self.symbol_id_value(symbol))
+                if underlying2 == TYPE_BOOL:
                     return MirType(kind: MirTypeKind.Bool)
-                if underlying == TYPE_I64:
+                if underlying2 == TYPE_I64:
                     return MirType(kind: MirTypeKind.I64)
-                if underlying == TYPE_F64:
+                if underlying2 == TYPE_F64:
                     return MirType(kind: MirTypeKind.F64)
                 MirType(kind: MirTypeKind.Struct(
                     self.canonical_mir_type_symbol(symbol)))
@@ -2497,8 +2812,10 @@ impl MirLowering:
         self.lower_block_expected(block, None)
 
     me lower_block_expected(block: HirBlock, expected_type: HirType?,
-        narrow_return_literal: i64? = None) -> LocalId?:
-        """Lower HIR block to MIR, return result local if any."""
+        narrow_return_literal: i64? = None, late_slot: HirType? = None) -> LocalId?:
+        """Lower HIR block to MIR, return result local if any. `late_slot` is the
+        return slot of a tail `Some(u)`: the type of `u` is known only after the
+        statements."""
         # Use struct fields directly. A `val` declared without an initializer and
         # then assigned inside a match case is not bound in the outer scope by the
         # seed interpreter (-> 'variable block_stmts not found'). HirBlock carries
@@ -2541,10 +2858,15 @@ impl MirLowering:
                     "<none>"
                 eprint("[mir-lower-stmt-probe] stmt={blk_i} fn={stmt_probe_fn} kind_disc={mir_stmt_kind_probe_disc(stmt.kind)}\n")
             self.lower_stmt(stmt)
-            # A return/break/continue owns the completed block. Lowering its
-            # unreachable suffix (including the tail) would finalize it again
-            # and replace both the live instructions and its terminator.
-            if self.builder.current_block_has_explicit_terminator():
+            # A return/break/continue/panic/exit owns the completed block.
+            # Lowering its unreachable suffix (including the tail) would
+            # finalize it again and replace both the live instructions and
+            # its terminator. A diverging call (`panic`/`exit`) switches into
+            # a dead orphan block whose default terminator is Unreachable;
+            # seal it with Abort so enclosing joins see an explicit terminator.
+            if self.builder.current_block_has_explicit_terminator() or self.builder.current_block_is_dead():
+                if not self.builder.current_block_has_explicit_terminator():
+                    self.builder.terminate_abort("unreachable after diverging statement")
                 # todo 611: an unreachable suffix is never lowered, so a lend
                 # counted there is never confirmed (not a failed proof). Only a
                 # lend COUNT per symbol is recorded, so a skipped lend can
@@ -2583,17 +2905,30 @@ impl MirLowering:
             # lower_function only threads a non-nil expected_type here for
             # bool-returning functions, so nothing else changes shape.
             var tail_bool_position = false
+            var tail_optional_position = false
+            var tail_result_position = false
             if val tail_expected = expected_type:
                 match tail_expected.kind:
                     case HirTypeKind.Bool:
                         tail_bool_position = true
+                    case HirTypeKind.Optional(_):
+                        tail_optional_position = true
+                    case HirTypeKind.Result(_, _):
+                        tail_result_position = true
                     case _:
                         ()
             var tail_coerced_to_bool = false
             var tail_literal_coerced = false
             var tail_trait_expected = false
+            var tail_lambda_lowered = false
             if val trait_expected = expected_type:
-                tail_trait_expected = self.native_trait_owner_for_type(trait_expected) != ""
+                tail_trait_expected = self.native_trait_owner_for_type(trait_expected) != "" or self.native_trait_tuple_has_slot(trait_expected)
+            # An `if` or `match` typed as a scalar `T?` keeps its type inside a
+            # block without one: `if val v = a: v else: nil` is such a block.
+            var arms_type: HirType? = expected_type
+            # The same for a join in a declared f64 place (hir_float_slot_part_v1).
+            if expected_type.is_none() and value.has_type_ and (hir_type_is_scalar_option_v1(value.type_) or hir_type_is_declared_float_slot(value.type_)):
+                arms_type = Some(value.type_)
             # Decode IfChain via value_access before pattern dispatch, matching
             # expr_dispatch.spl: staged native multi-field enum matches can miss
             # IfChain's ([HirIfArm], HirBlock?) tuple payload and fall into
@@ -2605,34 +2940,51 @@ impl MirLowering:
                 val tail_if_chain_arms_opt: [HirIfArm]? = compiler_value_tuple_at<[HirIfArm]>(tail_if_chain_payload, 0)
                 val tail_if_chain_arms: [HirIfArm] = tail_if_chain_arms_opt ?? []
                 val tail_if_chain_else: HirBlock? = compiler_value_tuple_at<HirBlock>(tail_if_chain_payload, 1)
-                local = self.lower_if_chain(tail_if_chain_arms, tail_if_chain_else, expected_type)
+                local = self.lower_if_chain(tail_if_chain_arms, tail_if_chain_else, arms_type)
             else:
                 match value.kind:
                     case HirExprKind.If(cond, then_, else_):
-                        local = self.lower_if(cond, then_, else_, expected_type)
+                        local = self.lower_if(cond, then_, else_, arms_type)
                     case HirExprKind.IfChain(arms, else_):
-                        local = self.lower_if_chain(arms, else_, expected_type)
+                        local = self.lower_if_chain(arms, else_, arms_type)
                     case HirExprKind.MatchCase(scrutinee, arms):
-                        local = self.lower_match_case(scrutinee, arms, expected_type)
+                        local = self.lower_match_case(scrutinee, arms, arms_type)
                     case HirExprKind.Block(inner_block):
                         # A desugared match (text/tuple patterns: `{ let s; if-chain }`)
-                        # into a `-> Trait` tail: keep the expected type so every
-                        # arm converts; lower_expr's Block arm would drop it.
-                        if tail_trait_expected:
+                        # into a `-> Trait`, `bool`, `T?`, or `Result<T, E>` tail: keep the
+                        # expected type so every arm converts; lower_expr's Block arm would drop it.
+                        # The same for a scalar `T?`, which each arm has to make itself.
+                        if tail_trait_expected or tail_bool_position or tail_optional_position or tail_result_position or hir_type_is_scalar_option_v1(arms_type):
                             self.vm_check_desugared_match_block(value, inner_block)
-                            val inner_local = self.lower_block_expected(inner_block, expected_type)
+                            val inner_local = self.lower_block_expected(inner_block, arms_type)
                             local = inner_local ?? LocalId(id: 0)
                         else:
                             local = self.lower_expr(value)
-                    case HirExprKind.ExistsCheck(_):
+                    case HirExprKind.Lambda(_, _, _) | HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                        if val function_slot = expected_type:
+                            match function_slot.kind:
+                                case HirTypeKind.Function(_, _, _):
+                                    local = self.lower_expr_for_slot(value, function_slot)
+                                    tail_lambda_lowered = true
+                                case _: ()
+                        if not tail_lambda_lowered:
+                            # `g` into `(fn(text) -> text)?`: the slot types its lambda.
+                            val tail_read = if val read_slot = expected_type: self.int_slot_value_v1(value, read_slot) else: value
+                            local = self.lower_expr(tail_read)
+                    case HirExprKind.ExistsCheck(exists_base):
                         if tail_bool_position:
                             local = self.lower_cond_expr(value)
                             tail_coerced_to_bool = true
+                        elif hir_type_is_wordless_option_v1(expected_type):
+                            # `x.?` is the `T?` that x is. Its own word has no
+                            # presence for these payloads.
+                            local = self.lower_expr(exists_base)
                         else:
                             local = self.lower_expr(value)
                     case _:
+                        val slot_value = if val slot_type = expected_type: self.int_slot_value_v1(value, slot_type) elif val late = late_slot: self.some_of_optional_v1(value, late) else: value
                         var tail_typed_literal: LocalId? = None
-                        var tail_packed_u8_literal: LocalId? = None
+                        var tail_packed_literal: LocalId? = None
                         if val tail_expected_hir = expected_type:
                             if val literal = narrow_return_literal:
                                 # The declared slot fixes the unsuffixed literal's width.
@@ -2647,13 +2999,15 @@ impl MirLowering:
                             else:
                                 tail_typed_literal = self.lower_literal_for_typed_slot(value, tail_expected_hir)
                                 if tail_typed_literal == None:
-                                    tail_packed_u8_literal = self.lower_packed_u8_array_lit_v1(value, tail_expected_hir)
+                                    tail_packed_literal = self.lower_packed_u8_array_lit_v1(slot_value, tail_expected_hir)
+                                    if tail_packed_literal == None:
+                                        tail_packed_literal = self.lower_packed_u64_array_lit_v1(slot_value, tail_expected_hir)
                         if val literal_local = tail_typed_literal:
                             local = literal_local
                             # value.type_ names the literal's i64; do not record it.
                             tail_literal_coerced = true
-                        else if val packed_u8_local = tail_packed_u8_literal:
-                            local = packed_u8_local
+                        else if val packed_local = tail_packed_literal:
+                            local = packed_local
                             tail_literal_coerced = true
                         else:
                             var has_expected_enum = false
@@ -2665,13 +3019,37 @@ impl MirLowering:
                             if has_expected_enum:
                                 val prev_expected_enum = self.expected_enum_construct_hir_type
                                 self.expected_enum_construct_hir_type = expected_type
-                                local = self.lower_expr(value)
+                                local = self.lower_expr(slot_value)
                                 self.expected_enum_construct_hir_type = prev_expected_enum
+                            elif tail_trait_expected:
+                                if val tail_tuple_hir = expected_type:
+                                    if self.native_trait_tuple_has_slot(tail_tuple_hir):
+                                        local = self.lower_expr_for_slot(slot_value, tail_tuple_hir)
+                                    else:
+                                        local = self.lower_expr(slot_value)
+                                else:
+                                    local = self.lower_expr(slot_value)
                             else:
-                                local = self.lower_expr(value)
+                                var lowered_tail_tuple = false
+                                val tuple_slot_candidate = expected_type ?? late_slot
+                                if val tail_tuple_hir = tuple_slot_candidate:
+                                    if self.tuple_needs_slot_types_v1(tail_tuple_hir):
+                                        local = self.lower_expr_for_slot(slot_value, tail_tuple_hir)
+                                        lowered_tail_tuple = true
+                                if not lowered_tail_tuple:
+                                    local = self.lower_expr(slot_value)
             # A tail match may return/abort on every path. Its reserved result
             # has no definition; never box or otherwise consume it afterward.
             if self.builder.current_block_has_explicit_terminator():
+                self.pop_struct_release_frame_v1(false)
+                return None
+            if self.builder.current_block_is_dead():
+                # A diverging tail (`panic(...)` / `exit(...)`) already aborted
+                # the live block and switched into an unreachable continuation.
+                # Seal it with Abort so enclosing joins and trait-returning
+                # tails treat this path as diverging instead of coercing or
+                # copying the unreachable unit temp.
+                self.builder.terminate_abort("unreachable after diverging block tail")
                 self.pop_struct_release_frame_v1(false)
                 return None
             var tail_trait_converted = false
@@ -2679,7 +3057,10 @@ impl MirLowering:
             if val found_expected = expected_type:
                 match found_expected.kind:
                     case HirTypeKind.Optional(_):
+                        val before_block_opt = local
+                        val block_opt_src_hir = self.find_local_hir_type(local.id)
                         local = self.ensure_option_handle(local, found_expected)
+                        local = self.coerce_int_option_to_float_option_v1(before_block_opt, local, found_expected, block_opt_src_hir)
                     case HirTypeKind.Tuple(_):
                         # A plain tuple slot (a declared return threaded by
                         # is_plain_tuple_conditional_return_v1, or, in typed
@@ -2728,7 +3109,7 @@ impl MirLowering:
             # the rt_is_some predicate, not the `T?` that value.type_ names, and
             # recording the stale Option type would mislead every downstream
             # consumer of local_hir_types (option handling, field resolution).
-            if value.has_type_ and not tail_coerced_to_bool and not tail_literal_coerced and not tail_trait_converted and not tail_tuple_narrowed:
+            if value.has_type_ and not tail_coerced_to_bool and not tail_literal_coerced and not tail_lambda_lowered and not tail_trait_converted and not tail_tuple_narrowed:
                 self.remember_local_hir_type(local.id, value.type_, 0, 0)
             if trace_enabled:
                 print "[mir-lower] block:value-lowered"
@@ -2739,6 +3120,10 @@ impl MirLowering:
         else:
             if bootstrap_trace:
                 print "[mir-lower] block:no-value"
+            if not self.builder.current_block_has_explicit_terminator() and self.builder.current_block_is_dead():
+                self.builder.terminate_abort("unreachable after diverging block")
+                self.pop_struct_release_frame_v1(false)
+                return None
             self.pop_struct_release_frame_v1(true)
             None
 
@@ -2754,12 +3139,12 @@ impl MirLowering:
         or rt_range_inclusive_step(start, end, step) instead.
         """
         # Lower start and end to locals
-        var start_local: LocalId = 0
+        var start_local: LocalId = LocalId(id: 0)
         if val start_expr = start:
             start_local = self.lower_expr(start_expr)
         else:
             start_local = self.builder.emit_const_int(0)
-        var end_local: LocalId = 0
+        var end_local: LocalId = LocalId(id: 0)
         if val end_expr = end:
             end_local = self.lower_expr(end_expr)
         else:
@@ -2886,11 +3271,53 @@ impl MirLowering:
 # Field Resolution
 # ============================================================================
 
-    me resolve_field_index(base: HirExpr, base_local: LocalId, field_name: text, resolved: SymbolId?) -> i64:
+    # Marks the access and resolves its slot: every read and write of a field
+    # comes through here, with the receiver's class that also picks the offset.
+    me resolve_field_index(base: HirExpr, base_local: LocalId, field_name: text, resolved: SymbolId?, access: text = "read") -> i64:
+        self.note_field_access_v1(access, base, base_local, field_name)
+        self.field_slot_of_v1(base, base_local, field_name, resolved)
+
+    me note_field_access_v1(access: text, base: HirExpr, base_local: LocalId, field_name: text):
+        if not self.mark_field_access:
+            return
+        var owner = ""
+        if val layout = self.resolve_base_struct_name(base, base_local):
+            owner = layout
+        elif val declared = self.receiver_declared_type(base):
+            # A captured value of an inlined lambda has only its symbol's type.
+            val value_type = match declared.kind:
+                case HirTypeKind.Optional(inner): inner
+                case _: declared
+            match value_type.kind:
+                case HirTypeKind.Named(symbol, _): owner = self.symbols.symbol_name_scalar_raw(symbol.id)
+                case _: ()
+        self.mark_field_of_v1(access, owner, field_name, "{self.receiver_text_v1(base)} (line {base.span.line})")
+
+    # An access whose class is known without a receiver expression, right before it.
+    me mark_field_of_v1(access: text, layout: text, field_name: text, receiver: text):
+        if not self.mark_field_access:
+            return
+        val parts = layout.replace("::", ".").split(".")
+        var b = self.builder
+        val _marker = b.emit_call(MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(mir_field_access_marker_v1(access, parts[parts.len() - 1], field_name, receiver)),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))),
+            call_origin: MirCallOrigin.Runtime), [], MirType.unit())
+        self.builder = b
+
+    # The receiver as an error names it.
+    fn receiver_text_v1(base: HirExpr) -> text:
+        match base.kind:
+            case HirExprKind.Var(symbol): self.symbols.symbol_name_scalar_raw(symbol.id)
+            case HirExprKind.NamedVar(_, name): name
+            case HirExprKind.Field(inner, field, _): "{self.receiver_text_v1(inner)}.{field}"
+            case _: "a value of kind " + hir_expr_kind_name(base)
+
+    me field_slot_of_v1(base: HirExpr, base_local: LocalId, field_name: text, resolved: SymbolId?) -> i64:
         """Resolve field index within a struct/class type.
 
-        Uses lowered value provenance before the base expression's type.
-        Falls back to 0 if type cannot be determined.
+        Uses lowered value provenance before the receiver's type. A receiver
+        whose class no tier knows fails closed with E-FIELD-UNKNOWN-RECEIVER.
         """
         if self.result_err_record_owners.contains(base_local.id):
             val owner = self.checked_result_err_record_owner(base_local.id, base.span)
@@ -2906,28 +3333,29 @@ impl MirLowering:
         # entry-closure build. A lowered local's name-keyed provenance is
         # therefore authoritative when available.
         if self.struct_value_syms.contains(base_local.id):
-            val value_name = self.struct_value_syms[base_local.id]
-            self.provider_layout_demand_v1(value_name)
+            val raw_value_name = self.struct_value_syms[base_local.id]
+            self.provider_layout_demand_v1(raw_value_name)
+            val value_name = self.declared_struct_layout_key(raw_value_name)
             # A bare name registered with conflicting field lists is ambiguous:
             # skip it so the module-qualified tier below decides.
             if self.struct_field_order.contains(value_name) and not self.struct_field_order_conflict_warned.contains(value_name):
-                val value_fields = self.struct_field_order[value_name]
-                var value_idx = 0
-                while value_idx < value_fields.len():
-                    if value_fields[value_idx] == field_name:
-                        return value_idx
-                    value_idx = value_idx + 1
-                if value_name.contains("::"):
-                    self.error_fatal("field '{field_name}' is absent from exact value layout '{value_name}'", Some(base.span))
-                    return 0
-                provenance_lacking_owner = value_name
+                if val value_fields = self.struct_field_order.get(value_name):
+                    var value_idx = 0
+                    while value_idx < value_fields.len():
+                        if value_fields[value_idx] == field_name:
+                            return value_idx
+                        value_idx = value_idx + 1
+                    if value_name.contains("::"):
+                        self.error_fatal("field '{field_name}' is absent from exact value layout '{value_name}'", Some(base.span))
+                        return 0
+                    provenance_lacking_owner = value_name
 
         if self.result_err_record_owners.contains(base_local.id):
             self.error_fatal("Result Err record field has no exact provider layout: {field_name}", Some(base.span))
             return 0
 
         # Try to get the type symbol from the base expression's type
-        val type_sym = self.expr_type_symbol(base)
+        val type_sym = self.receiver_type_symbol_v1(base, base_local)
         if val found_type_sym = type_sym:
             # MODULE-QUALIFIED name tier FIRST (stage3 borrow-checker
             # field-index-collision SIGSEGV, 2026-08-07): both fallback tiers
@@ -2957,61 +3385,61 @@ impl MirLowering:
                     self.error_fatal("field '{field_name}' has conflicting exact layout '{qualified_key}'", Some(base.span))
                     return 0
                 if qualified_key != q_type_symbol.name and self.struct_field_order.has(qualified_key):
-                    val qualified_fields = self.struct_field_order[qualified_key]
-                    layout_owner = qualified_key
-                    var q_idx = 0
-                    while q_idx < qualified_fields.len():
-                        if qualified_fields[q_idx] == field_name:
-                            return q_idx
-                        q_idx = q_idx + 1
-                    self.error_fatal("field '{field_name}' is absent from exact struct/class layout '{qualified_key}'", Some(base.span))
-                    return 0
+                    if val qualified_fields = self.struct_field_order.get(qualified_key):
+                        layout_owner = qualified_key
+                        var q_idx = 0
+                        while q_idx < qualified_fields.len():
+                            if qualified_fields[q_idx] == field_name:
+                                return q_idx
+                            q_idx = q_idx + 1
+                        self.error_fatal("field '{field_name}' is absent from exact struct/class layout '{qualified_key}'", Some(base.span))
+                        return 0
             val sym_id = found_type_sym.id
             # Presence does not unwrap HirSymbol?: a Some box used as concrete HirSymbol reads its enum header as a struct header (4710b22a991 class).
             val optional_fm_type_symbol: HirSymbol? = self.symbols.get_symbol_raw(found_type_sym.id)
             if self.field_map.has(sym_id):
-                val fields = self.field_map[sym_id]
-                # FAIL CLOSED on a cross-module SymbolId collision. field_map is
-                # keyed by per-module numeric SymbolIds, which collide in an
-                # entry-closure build, and the qualified tier above cannot save
-                # us because its key is not normalized across the import
-                # boundary (see mir_qualified_field_key_namespace_mismatch
-                # _2026-08-08.md). A collision here does not fail loudly: it
-                # returns SOME index, so the field is read at another type's
-                # offset. Measured 2026-08-30: CompilerConfig (14 fields, 112
-                # bytes, mcdc_owner_bytes at #10/0x50) was read at #26/0xd0 --
-                # MirLowering's layout -- i.e. 96 bytes past the end of the
-                # allocation, silently.
-                # The name-keyed tier immediately below is right in exactly the
-                # cases this one is wrong, so when the two disagree the honest
-                # move is to distrust the ambiguous key rather than the specific
-                # one. When they agree, or no name-keyed entry exists, behaviour
-                # is unchanged.
-                var fm_trusted = true
-                if val present_fm_type_symbol = optional_fm_type_symbol:
-                    val fm_type_symbol: HirSymbol = present_fm_type_symbol
-                    if self.struct_field_order_conflict_warned.contains(fm_type_symbol.name):
-                        fm_trusted = false
-                    if self.struct_field_order.has(fm_type_symbol.name):
-                        val fm_named = self.struct_field_order[fm_type_symbol.name]
-                        if fm_named.len() != fields.len():
+                if val fields = self.field_map.get(sym_id):
+                    # FAIL CLOSED on a cross-module SymbolId collision. field_map is
+                    # keyed by per-module numeric SymbolIds, which collide in an
+                    # entry-closure build, and the qualified tier above cannot save
+                    # us because its key is not normalized across the import
+                    # boundary (see mir_qualified_field_key_namespace_mismatch
+                    # _2026-08-08.md). A collision here does not fail loudly: it
+                    # returns SOME index, so the field is read at another type's
+                    # offset. Measured 2026-08-30: CompilerConfig (14 fields, 112
+                    # bytes, mcdc_owner_bytes at #10/0x50) was read at #26/0xd0 --
+                    # MirLowering's layout -- i.e. 96 bytes past the end of the
+                    # allocation, silently.
+                    # The name-keyed tier immediately below is right in exactly the
+                    # cases this one is wrong, so when the two disagree the honest
+                    # move is to distrust the ambiguous key rather than the specific
+                    # one. When they agree, or no name-keyed entry exists, behaviour
+                    # is unchanged.
+                    var fm_trusted = true
+                    if val present_fm_type_symbol = optional_fm_type_symbol:
+                        val fm_type_symbol: HirSymbol = present_fm_type_symbol
+                        if self.struct_field_order_conflict_warned.contains(fm_type_symbol.name):
                             fm_trusted = false
-                        else:
-                            var fm_i = 0
-                            while fm_i < fm_named.len():
-                                if fm_named[fm_i] != fields[fm_i]:
+                        if self.struct_field_order.has(fm_type_symbol.name):
+                            if val fm_named = self.struct_field_order.get(fm_type_symbol.name):
+                                if fm_named.len() != fields.len():
                                     fm_trusted = false
-                                fm_i = fm_i + 1
-                if fm_trusted:
-                    val n = fields.len()
-                    var idx = 0
-                    while idx < n:
-                        if fields[idx] == field_name:
-                            return idx
-                        idx = idx + 1
-                elif (mir_lower_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
-                    if val present_trace_symbol = optional_fm_type_symbol:
-                        print "[field-idx-collision] type={present_trace_symbol.name} field={field_name} sym_id={sym_id} field_map_len={fields.len()}"
+                                else:
+                                    var fm_i = 0
+                                    while fm_i < fm_named.len():
+                                        if fm_named[fm_i] != fields[fm_i]:
+                                            fm_trusted = false
+                                        fm_i = fm_i + 1
+                    if fm_trusted:
+                        val n = fields.len()
+                        var idx = 0
+                        while idx < n:
+                            if fields[idx] == field_name:
+                                return idx
+                            idx = idx + 1
+                    elif (mir_lower_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
+                        if val present_trace_symbol = optional_fm_type_symbol:
+                            print "[field-idx-collision] type={present_trace_symbol.name} field={field_name} sym_id={sym_id} field_map_len={fields.len()}"
             if val present_type_symbol = optional_fm_type_symbol:
                 val type_symbol: HirSymbol = present_type_symbol
                 if self.struct_field_order_conflict_warned.contains(type_symbol.name):
@@ -3021,12 +3449,12 @@ impl MirLowering:
                     self.error_fatal("field '{field_name}' on ambiguous struct/class name '{type_symbol.name}': no module-qualified layout matched and the bare name has conflicting field lists", Some(base.span))
                     return 0
                 if self.struct_field_order.has(type_symbol.name):
-                    val named_fields = self.struct_field_order[type_symbol.name]
-                    var named_idx = 0
-                    while named_idx < named_fields.len():
-                        if named_fields[named_idx] == field_name:
-                            return named_idx
-                        named_idx = named_idx + 1
+                    if val named_fields = self.struct_field_order.get(type_symbol.name):
+                        var named_idx = 0
+                        while named_idx < named_fields.len():
+                            if named_fields[named_idx] == field_name:
+                                return named_idx
+                            named_idx = named_idx + 1
 
         # Backstop: under layout demand a provider declaration with this leaf
         # must have been registered by now (demand-on-read above); silently
@@ -3036,7 +3464,7 @@ impl MirLowering:
                 if self.provider_layout_missed_v1(fallback_symbol.name):
                     self.error_fatal("provider layout for '{fallback_symbol.name}' was never registered in this consumer (field '{field_name}')", Some(base.span))
         if self.struct_value_syms.contains(base_local.id):
-            val unresolved_owner = self.struct_value_syms[base_local.id]
+            val unresolved_owner = self.declared_struct_layout_key(self.struct_value_syms[base_local.id])
             if self.struct_field_order_conflict_warned.contains(unresolved_owner):
                 self.error_fatal("field '{field_name}' on ambiguous struct/class owner '{unresolved_owner}': no exact layout", Some(base.span))
         if (mir_lower_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
@@ -3069,7 +3497,30 @@ impl MirLowering:
                     self.error_fatal("field '{field_name}' on erased generic value '{binder_name}': no record identity could be inferred at this call site", Some(base.span))
                     return 0
                 case _: ()
-        0  # Default fallback when type is unknown
+        # Decision 50: fail closed with a fatal MIR lowering error instead of
+        # silently using field slot 0 on an unknown receiver.
+        self.error_fatal("E-FIELD-UNKNOWN-RECEIVER: field '{field_name}' of {self.receiver_text_v1(base)}: the receiver's class or its fields are not known here; declare the receiver's type", Some(base.span))
+        0
+
+    me receiver_type_symbol_v1(base: HirExpr, base_local: LocalId) -> SymbolId?:
+        """Symbol of the receiver's type: from the expression, else the type
+        recorded for its local, else the declared type of the named value (a
+        unit parameter, a captured value of an inlined lambda)."""
+        val direct = self.expr_type_symbol(base)
+        if direct.is_some():
+            return direct
+        if val recorded = self.find_local_hir_type(base_local.id):
+            match recorded.kind:
+                case HirTypeKind.Named(symbol, _): return Some(symbol)
+                case _: ()
+        if val declared = self.receiver_declared_type(base):
+            val value_type = match declared.kind:
+                case HirTypeKind.Optional(inner): inner
+                case _: declared
+            match value_type.kind:
+                case HirTypeKind.Named(symbol, _): return Some(symbol)
+                case _: ()
+        None
 
     me resolve_base_struct_name(base: HirExpr, base_local: LocalId) -> text?:
         """Resolve the struct/class type NAME that `base` evaluates to.
@@ -3084,8 +3535,9 @@ impl MirLowering:
         defaults the second lookup to field index 0.
         """
         if self.struct_value_syms.contains(base_local.id):
-            val value_owner = self.struct_value_syms[base_local.id]
-            self.provider_layout_demand_v1(value_owner)
+            val raw_value_owner = self.struct_value_syms[base_local.id]
+            self.provider_layout_demand_v1(raw_value_owner)
+            val value_owner = self.declared_struct_layout_key(raw_value_owner)
             if not self.struct_field_order_conflict_warned.contains(value_owner):
                 return Some(value_owner)
         val type_sym = self.expr_type_symbol(base)
@@ -3336,6 +3788,164 @@ fn _mir_clo_collect_usage(func: MirFunction) -> _MirCloUsage:
             case _:
                 return _MirCloUsage(ok: false, defs: defs, uses: uses)
     _MirCloUsage(ok: true, defs: defs, uses: uses)
+
+impl MirLowering:
+    me m6_emit_copied_struct_container_field_frees_v1(struct_word: LocalId, layout: text):
+        """Release deep-cloned array/dict container fields of a non-escaping
+        entry-copied value struct right before its outer `rt_free`."""
+        val eff = self.rsf_effective_struct_layout_v1(layout)
+        if eff == "" or not self.struct_field_hir_type.has(eff):
+            return
+        val ftypes: [HirType] = self.struct_field_hir_type[eff]
+        var fi = 0
+        while fi < ftypes.len():
+            val ft = self.rsf_rebound_field_type_v1(eff, fi, ftypes[fi])
+            if self.hir_is_untyped_list_v1(ft):
+                var b = self.builder
+                val arr_w = b.emit_get_field(mir_operand_copy(struct_word), fi, MirType.i64())
+                self.builder = b
+                self.emit_array_buffer_free_v1(arr_w)
+            else:
+                match ft.kind:
+                    case HirTypeKind.Array(elem_t, _) | HirTypeKind.Slice(elem_t):
+                        var b = self.builder
+                        val arr_w = b.emit_get_field(mir_operand_copy(struct_word), fi, MirType.i64())
+                        self.builder = b
+                        var nested_container = false
+                        match elem_t.kind:
+                            case HirTypeKind.Array(inner_t, _) | HirTypeKind.Slice(inner_t):
+                                match inner_t.kind:
+                                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Unit:
+                                        nested_container = true
+                                    case _: ()
+                            case _: ()
+                        if nested_container:
+                            var bd = self.builder
+                            _ = bd.emit_call(rsf_rt_operand_v1("rt_array_free_deep", [MirType.i64()], MirType.i64()),
+                                [mir_operand_copy(arr_w)], MirType.i64())
+                            self.builder = bd
+                        else:
+                            self.emit_array_buffer_free_v1(arr_w)
+                    case HirTypeKind.Dict(_, _):
+                        var b = self.builder
+                        val dict_w = b.emit_get_field(mir_operand_copy(struct_word), fi, MirType.i64())
+                        _ = b.emit_call(rsf_rt_operand_v1("rt_dict_clear", [MirType.i64()], MirType(kind: MirTypeKind.I8)),
+                            [mir_operand_copy(dict_w)], MirType(kind: MirTypeKind.I8))
+                        _ = b.emit_call(rsf_rt_operand_v1("rt_dict_free_deep", [MirType.i64()], MirType.i64()),
+                            [mir_operand_copy(dict_w)], MirType.i64())
+                        self.builder = b
+                    case _: ()
+            fi = fi + 1
+
+    fn run_m6_drop_insertion_for_fn_v1(func: MirFunction) -> MirFunction:
+        var class_canon: Dict<i64, bool> = {}
+        for cname in self.class_type_names.keys():
+            if val msym = self.struct_symbol_for_layout_key(cname):
+                val mcanon = self.canonical_mir_type_symbol(msym)
+                class_canon[mcanon.id] = true
+                class_canon[msym.id] = true
+            val bare = if cname.contains("."):
+                val dot = cname.rfind(".")
+                cname.substring(dot + 1)
+            elif cname.contains("::"):
+                val col = cname.rfind("::")
+                cname.substring(col + 2)
+            elif cname.contains("__"):
+                val us = cname.rfind("__")
+                cname.substring(us + 2)
+            else:
+                cname
+            val csym = self.symbols.lookup_or_invalid(bare)
+            if csym.is_valid():
+                val canon = self.canonical_mir_type_symbol(csym)
+                class_canon[canon.id] = true
+                class_canon[csym.id] = true
+        for sym_id in self.canonical_type_symbol_names.keys():
+            val mname = self.canonical_type_symbol_names[sym_id]
+            if self.class_type_names.contains(mname):
+                class_canon[sym_id] = true
+        var prim_links: Dict<text, bool> = {}
+        for link in self.fresh_array_returns.keys():
+            if self.fresh_array_returns[link] == "#prim":
+                prim_links[link] = true
+        var fresh_structs: Dict<text, bool> = {}
+        for slink in self.fresh_struct_returns.keys():
+            fresh_structs[slink.replace("::", ".")] = true
+        for ulink in self.m6_fresh_unit_returns.keys():
+            fresh_structs[ulink.replace("::", ".")] = true
+        var fresh_opt_structs: Dict<text, bool> = {}
+        var fresh_res_structs: Dict<text, bool> = {}
+        for wlink in self.fresh_wrapped_returns.keys():
+            val wenum = self.fresh_wrapped_enum.get(wlink) ?? ""
+            if wenum == "Option":
+                fresh_opt_structs[wlink.replace("::", ".")] = true
+            elif wenum == "Result":
+                fresh_res_structs[wlink.replace("::", ".")] = true
+        var trait_vtable_syms: Dict<i64, bool> = {}
+        for ts in self.native_trait_tables:
+            trait_vtable_syms[ts.symbol.id] = true
+        var record_prim_array_fields: Dict<i64, [i64]> = {}
+        if self.m6_value_ownership_enabled_v1():
+            for sname in self.struct_field_hir_type.keys():
+                if self.class_type_names.contains(sname) or self.mir_layout_or_runtime_key_is_enum(sname):
+                    continue
+                val ftypes = self.struct_field_hir_type[sname]
+                var arr_fidxs: [i64] = []
+                var sfi = 0
+                while sfi < ftypes.len():
+                    match ftypes[sfi].kind:
+                        case HirTypeKind.Array(elem_ht, _):
+                            var is_unboxed_scalar = false
+                            match elem_ht.kind:
+                                case HirTypeKind.Bool | HirTypeKind.Char:
+                                    is_unboxed_scalar = true
+                                case HirTypeKind.Int(bits, signed):
+                                    if signed or bits < 64:
+                                        is_unboxed_scalar = true
+                                case _: ()
+                            if is_unboxed_scalar:
+                                arr_fidxs.push(sfi)
+                        case _: ()
+                    sfi = sfi + 1
+                if arr_fidxs.len() > 0:
+                    if val smsym = self.struct_symbol_for_layout_key(sname):
+                        val smcanon = self.canonical_mir_type_symbol(smsym)
+                        if not class_canon.contains(smcanon.id) and not class_canon.contains(smsym.id):
+                            record_prim_array_fields[smcanon.id] = arr_fidxs
+                            record_prim_array_fields[smsym.id] = arr_fidxs
+                    elif not sname.contains("::") and not sname.contains(".") and not self.struct_field_order_conflict_warned.contains(sname):
+                        val scsym = self.symbols.lookup_or_invalid(sname)
+                        if scsym.is_valid():
+                            if val scinfo = self.symbols.get_symbol_raw(scsym.id):
+                                if scinfo.kind == SymbolKind.Struct:
+                                    val scprov = self.struct_value_provenance_key(scinfo)
+                                    val owner_ok = not self.struct_bare_layout_owner.contains(sname) or self.struct_bare_layout_owner[sname] == scprov or scprov == ""
+                                    val no_qual_entry = scprov == "" or scprov == sname or not self.struct_field_hir_type.contains(scprov)
+                                    if owner_ok and no_qual_entry:
+                                        val scanon = self.canonical_mir_type_symbol(scsym)
+                                        if not class_canon.contains(scanon.id) and not class_canon.contains(scsym.id):
+                                            if not record_prim_array_fields.contains(scanon.id):
+                                                record_prim_array_fields[scanon.id] = arr_fidxs
+                                            if not record_prim_array_fields.contains(scsym.id):
+                                                record_prim_array_fields[scsym.id] = arr_fidxs
+        val rc3_mode = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
+        mir_m6_drop_insertion_v1(
+            func,
+            class_canon,
+            prim_links,
+            self.m6_borrowing_params,
+            fresh_structs,
+            self.m6_fresh_class_returns,
+            self.m6_fresh_option_returns,
+            fresh_opt_structs,
+            trait_vtable_syms,
+            self.m6_trait_cast_dests,
+            fresh_res_structs,
+            rc3_mode,
+            record_prim_array_fields,
+            self.m6_fresh_struct_prim_fields,
+            self.m6_struct_ctor_copy_params
+        )
 
 fn _mir_clo_term_succs(term: MirTerminator) -> [i64]:
     match term:

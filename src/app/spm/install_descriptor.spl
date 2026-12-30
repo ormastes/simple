@@ -1,0 +1,498 @@
+# reason: Install descriptor codec exposes port numbers, timeouts, TLS flag, and validation predicates
+#![allow(primitive_api)]
+# Canonical SPM Install Descriptor (`simple-spm-install-descriptor/1`).
+#
+# Shared schema for installing libraries, apps, servers, web servers, daemons,
+# appstore bundles, tools, and plugins through the durable SPM store, service
+# registration layer, web mount installer, and Portal AppStore catalog.
+#
+# Security & validation rules:
+# - Rejects empty or invalid package/site/service IDs (no traversal, `/`, `\`, spaces, control chars).
+# - Rejects path traversal (`..`, `\`, leading `/`) and control chars in relative paths.
+# - Rejects invalid ports (< 1 or > 65535) when specified.
+# - Rejects control characters in any text field.
+
+use std.common.json.value.{JsonValue, json_value_object_from}
+use std.common.string_core.{str_to_lower}
+
+pub val SPM_INSTALL_DESCRIPTOR_SCHEMA: text = "simple-spm-install-descriptor/1"
+
+pub enum InstallPackageKind:
+    Lib
+    App
+    Server
+    WebServer
+    Daemon
+    AppStore
+    Tool
+    Plugin
+
+pub fn install_kind_to_text(kind: InstallPackageKind) -> text:
+    match kind:
+        case InstallPackageKind.Lib: "lib"
+        case InstallPackageKind.App: "app"
+        case InstallPackageKind.Server: "server"
+        case InstallPackageKind.WebServer: "web_server"
+        case InstallPackageKind.Daemon: "daemon"
+        case InstallPackageKind.AppStore: "appstore"
+        case InstallPackageKind.Tool: "tool"
+        case InstallPackageKind.Plugin: "plugin"
+
+pub fn install_kind_from_text(raw: text) -> Result<InstallPackageKind, text>:
+    val key = str_to_lower(raw.trim())
+    match key:
+        case "lib" | "library": Ok(InstallPackageKind.Lib)
+        case "app" | "application": Ok(InstallPackageKind.App)
+        case "server": Ok(InstallPackageKind.Server)
+        case "web_server" | "web-server" | "webserver": Ok(InstallPackageKind.WebServer)
+        case "daemon" | "service": Ok(InstallPackageKind.Daemon)
+        case "appstore" | "app-store" | "app_store": Ok(InstallPackageKind.AppStore)
+        case "tool": Ok(InstallPackageKind.Tool)
+        case "plugin": Ok(InstallPackageKind.Plugin)
+        case _: Err("Invalid install package kind '{raw}' (expected lib|app|server|web_server|daemon|appstore|tool|plugin)")
+
+pub struct DaemonInstallSpec:
+    service_name: text
+    args: [text]
+    health_probe: text
+    stop_timeout_ms: i64
+    start_policy: text
+
+pub fn empty_daemon_spec() -> DaemonInstallSpec:
+    DaemonInstallSpec(
+        service_name: "",
+        args: [],
+        health_probe: "",
+        stop_timeout_ms: 10000,
+        start_policy: "manual"
+    )
+
+@allow(primitive_api) # reason: tls_enabled mirrors SDN descriptor boolean flag
+pub struct WebServerMountSpec:
+    site_id: text
+    host: text
+    path_prefix: text
+    mount_kind: text
+    upstream_port: i64
+    static_root: text
+    health_path: text
+    tls_enabled: bool
+
+pub fn empty_web_mount_spec() -> WebServerMountSpec:
+    WebServerMountSpec(
+        site_id: "",
+        host: "localhost",
+        path_prefix: "/",
+        mount_kind: "static",
+        upstream_port: 0,
+        static_root: "",
+        health_path: "/health",
+        tls_enabled: false
+    )
+
+pub struct AppStoreListingMeta:
+    display_name: text
+    summary: text
+    category: text
+    tags: [text]
+    repository_url: text
+    license: text
+    install_hint: text
+
+pub fn empty_appstore_meta() -> AppStoreListingMeta:
+    AppStoreListingMeta(
+        display_name: "",
+        summary: "",
+        category: "general",
+        tags: [],
+        repository_url: "",
+        license: "MIT",
+        install_hint: ""
+    )
+
+@allow(primitive_api) # reason: explicit boolean flags mark optional daemon/web_server sections
+pub struct SpmInstallDescriptor:
+    schema: text
+    pkg_id: text
+    version: text
+    kind: InstallPackageKind
+    entry_path: text
+    source_path: text
+    channel: text
+    has_daemon: bool
+    daemon: DaemonInstallSpec
+    has_web_server: bool
+    web_server: WebServerMountSpec
+    appstore: AppStoreListingMeta
+
+pub fn make_basic_descriptor(
+    pkg_id: text,
+    version: text,
+    kind: InstallPackageKind,
+    entry_path: text,
+    source_path: text,
+    channel: text,
+    display_name: text,
+    summary: text,
+    category: text,
+    tags: [text],
+    repository_url: text,
+    license: text,
+    install_hint: text
+) -> SpmInstallDescriptor:
+    SpmInstallDescriptor(
+        schema: SPM_INSTALL_DESCRIPTOR_SCHEMA,
+        pkg_id: pkg_id,
+        version: version,
+        kind: kind,
+        entry_path: entry_path,
+        source_path: source_path,
+        channel: channel,
+        has_daemon: false,
+        daemon: empty_daemon_spec(),
+        has_web_server: false,
+        web_server: empty_web_mount_spec(),
+        appstore: AppStoreListingMeta(
+            display_name: display_name,
+            summary: summary,
+            category: category,
+            tags: tags,
+            repository_url: repository_url,
+            license: license,
+            install_hint: install_hint
+        )
+    )
+
+# ============================================================================
+# Validation Helpers
+# ============================================================================
+
+fn _has_control_chars(s: text) -> bool:
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+pub fn validate_descriptor_id(raw: text, label: text) -> Result<text, text>:
+    val clean = raw.trim()
+    val n = clean.byte_len()
+    if n == 0 or n > 128:
+        return Err("Invalid {label}: must be 1..128 bytes")
+    if _has_control_chars(clean):
+        return Err("Invalid {label}: contains control character")
+    if clean == "." or clean == ".." or clean.contains("..") or clean.contains("/") or clean.contains("\\"):
+        return Err("Invalid {label}: '{raw}' contains illegal path sequence")
+    var i = 0
+    while i < n:
+        val b = clean.byte_at(i) as i64
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or
+            b == 45 or b == 95 or b == 46
+        if not ok:
+            return Err("Invalid {label}: unsupported character in '{raw}'")
+        i = i + 1
+    Ok(clean)
+
+pub fn validate_relative_path(raw: text, label: text, allow_empty: bool) -> Result<text, text>:
+    val clean = raw.trim()
+    if clean == "":
+        if allow_empty:
+            return Ok("")
+        return Err("Invalid {label}: path cannot be empty")
+    if _has_control_chars(clean):
+        return Err("Invalid {label}: contains control character")
+    if clean.starts_with("/") or clean.contains("\\"):
+        return Err("Invalid {label}: must be a relative POSIX path (got '{raw}')")
+    for seg in clean.split("/"):
+        if seg == "..":
+            return Err("Invalid {label}: path traversal '..' forbidden (got '{raw}')")
+    Ok(clean)
+
+fn _validate_port(port: i64, label: text, allow_zero: bool) -> Result<(), text>:
+    if port == 0 and allow_zero:
+        return Ok(())
+    if port < 1 or port > 65535:
+        return Err("Invalid {label}: port {port} out of range 1..65535")
+    Ok(())
+
+fn _validate_text_field(raw: text, label: text) -> Result<(), text>:
+    if _has_control_chars(raw):
+        return Err("Invalid {label}: contains control character")
+    Ok(())
+
+pub fn validate_daemon_spec(spec: DaemonInstallSpec) -> Result<(), text>:
+    validate_descriptor_id(spec.service_name, "daemon.service_name")?
+    for arg in spec.args:
+        _validate_text_field(arg, "daemon.args")?
+    _validate_text_field(spec.health_probe, "daemon.health_probe")?
+    if spec.stop_timeout_ms < 0 or spec.stop_timeout_ms > 600000:
+        return Err("Invalid daemon.stop_timeout_ms: {spec.stop_timeout_ms} out of range 0..600000")
+    val policy = str_to_lower(spec.start_policy.trim())
+    if policy != "" and policy != "manual" and policy != "on-boot" and policy != "on-login" and policy != "on-demand":
+        return Err("Invalid daemon.start_policy '{spec.start_policy}'")
+    Ok(())
+
+pub fn validate_web_mount_spec(spec: WebServerMountSpec) -> Result<(), text>:
+    validate_descriptor_id(spec.site_id, "web_server.site_id")?
+    _validate_text_field(spec.host, "web_server.host")?
+    if spec.host.trim() == "":
+        return Err("Invalid web_server.host: cannot be empty")
+    _validate_text_field(spec.path_prefix, "web_server.path_prefix")?
+    if not spec.path_prefix.trim().starts_with("/"):
+        return Err("Invalid web_server.path_prefix: must start with '/' (got '{spec.path_prefix}')")
+    if spec.path_prefix.contains("..") or spec.path_prefix.contains("\\"):
+        return Err("Invalid web_server.path_prefix: traversal forbidden (got '{spec.path_prefix}')")
+    val mkind = str_to_lower(spec.mount_kind.trim())
+    if mkind != "static" and mkind != "proxy" and mkind != "ssr" and mkind != "swa":
+        return Err("Invalid web_server.mount_kind '{spec.mount_kind}' (expected static|proxy|ssr|swa)")
+    val require_port = mkind == "proxy"
+    _validate_port(spec.upstream_port, "web_server.upstream_port", not require_port)?
+    validate_relative_path(spec.static_root, "web_server.static_root", true)?
+    _validate_text_field(spec.health_path, "web_server.health_path")?
+    if spec.health_path.trim() != "" and not spec.health_path.trim().starts_with("/"):
+        return Err("Invalid web_server.health_path: must start with '/'")
+    Ok(())
+
+pub fn validate_install_descriptor(desc: SpmInstallDescriptor) -> Result<(), text>:
+    if desc.schema != SPM_INSTALL_DESCRIPTOR_SCHEMA:
+        return Err("Unsupported install descriptor schema '{desc.schema}' (expected '{SPM_INSTALL_DESCRIPTOR_SCHEMA}')")
+    validate_descriptor_id(desc.pkg_id, "pkg_id")?
+    if desc.version.trim() == "" or _has_control_chars(desc.version):
+        return Err("Invalid version '{desc.version}'")
+    validate_relative_path(desc.entry_path, "entry_path", true)?
+    validate_relative_path(desc.source_path, "source_path", true)?
+    val ch = str_to_lower(desc.channel.trim())
+    if ch != "" and ch != "stable" and ch != "beta" and ch != "rc" and ch != "prerelease":
+        return Err("Invalid channel '{desc.channel}' (expected stable|beta|rc|prerelease)")
+    if desc.has_daemon:
+        validate_daemon_spec(desc.daemon)?
+    if desc.has_web_server:
+        validate_web_mount_spec(desc.web_server)?
+    _validate_text_field(desc.appstore.display_name, "appstore.display_name")?
+    _validate_text_field(desc.appstore.summary, "appstore.summary")?
+    _validate_text_field(desc.appstore.category, "appstore.category")?
+    _validate_text_field(desc.appstore.repository_url, "appstore.repository_url")?
+    _validate_text_field(desc.appstore.license, "appstore.license")?
+    _validate_text_field(desc.appstore.install_hint, "appstore.install_hint")?
+    for tag in desc.appstore.tags:
+        _validate_text_field(tag, "appstore.tags")?
+    Ok(())
+
+# ============================================================================
+# Canonical SDN Codec
+# ============================================================================
+
+fn _quote(s: text) -> text:
+    var out = s.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    "\"" + out + "\""
+
+fn _unquote(raw: text) -> text:
+    val s = raw.trim()
+    if s.byte_len() >= 2 and s.starts_with("\"") and s.ends_with("\""):
+        val inner = s.substring(1, s.byte_len() - 1)
+        var out = inner.replace("\\\"", "\"")
+        out = out.replace("\\\\", "\\")
+        return out
+    s
+
+fn _join_list(items: [text]) -> text:
+    if items.len() == 0:
+        return "[]"
+    var parts: [text] = []
+    for item in items:
+        parts.push(_quote(item))
+    "[" + parts.join(", ") + "]"
+
+fn _parse_list(raw: text) -> [text]:
+    val s = raw.trim()
+    if s == "" or s == "[]":
+        return []
+    var body = s
+    if body.starts_with("[") and body.ends_with("]") and body.byte_len() >= 2:
+        body = body.substring(1, body.byte_len() - 1).trim()
+    if body == "":
+        return []
+    var out: [text] = []
+    for part in body.split(","):
+        val clean = _unquote(part.trim())
+        if clean != "":
+            out.push(clean)
+    out
+
+fn _parse_bool(raw: text) -> bool:
+    val v = str_to_lower(raw.trim())
+    v == "true" or v == "1" or v == "yes"
+
+pub fn encode_install_descriptor_sdn(desc: SpmInstallDescriptor) -> text:
+    var lines: [text] = []
+    lines.push("schema: {_quote(desc.schema)}")
+    lines.push("pkg_id: {_quote(desc.pkg_id)}")
+    lines.push("version: {_quote(desc.version)}")
+    lines.push("kind: {_quote(install_kind_to_text(desc.kind))}")
+    lines.push("entry_path: {_quote(desc.entry_path)}")
+    lines.push("source_path: {_quote(desc.source_path)}")
+    lines.push("channel: {_quote(if desc.channel != \"\": desc.channel else: \"stable\")}")
+    if desc.has_daemon:
+        lines.push("")
+        lines.push("daemon:")
+        lines.push("  service_name: {_quote(desc.daemon.service_name)}")
+        lines.push("  args: {_join_list(desc.daemon.args)}")
+        lines.push("  health_probe: {_quote(desc.daemon.health_probe)}")
+        lines.push("  stop_timeout_ms: {desc.daemon.stop_timeout_ms}")
+        lines.push("  start_policy: {_quote(desc.daemon.start_policy)}")
+    if desc.has_web_server:
+        lines.push("")
+        lines.push("web_server:")
+        lines.push("  site_id: {_quote(desc.web_server.site_id)}")
+        lines.push("  host: {_quote(desc.web_server.host)}")
+        lines.push("  path_prefix: {_quote(desc.web_server.path_prefix)}")
+        lines.push("  mount_kind: {_quote(desc.web_server.mount_kind)}")
+        lines.push("  upstream_port: {desc.web_server.upstream_port}")
+        lines.push("  static_root: {_quote(desc.web_server.static_root)}")
+        lines.push("  health_path: {_quote(desc.web_server.health_path)}")
+        lines.push("  tls_enabled: {desc.web_server.tls_enabled}")
+    lines.push("")
+    lines.push("appstore:")
+    lines.push("  display_name: {_quote(desc.appstore.display_name)}")
+    lines.push("  summary: {_quote(desc.appstore.summary)}")
+    lines.push("  category: {_quote(desc.appstore.category)}")
+    lines.push("  tags: {_join_list(desc.appstore.tags)}")
+    lines.push("  repository_url: {_quote(desc.appstore.repository_url)}")
+    lines.push("  license: {_quote(desc.appstore.license)}")
+    lines.push("  install_hint: {_quote(desc.appstore.install_hint)}")
+    lines.join("\n") + "\n"
+
+pub fn decode_install_descriptor_sdn(content: text) -> Result<SpmInstallDescriptor, text>:
+    var desc = make_basic_descriptor(
+        "", "", InstallPackageKind.Lib, "", "", "stable",
+        "", "", "general", [], "", "MIT", ""
+    )
+    var kind_seen = false
+    var section = ""
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line == "daemon:":
+            section = "daemon"
+            desc.has_daemon = true
+            continue
+        if line == "web_server:":
+            section = "web_server"
+            desc.has_web_server = true
+            continue
+        if line == "appstore:":
+            section = "appstore"
+            continue
+        val sep = line.find(":")
+        if sep <= 0:
+            return Err("Malformed install descriptor line: '{line}'")
+        val key = line.substring(0, sep).trim()
+        val raw_val = line.substring(sep + 1, line.byte_len()).trim()
+        val v = _unquote(raw_val)
+        if section == "":
+            match key:
+                case "schema": desc.schema = v
+                case "pkg_id": desc.pkg_id = v
+                case "version": desc.version = v
+                case "kind":
+                    desc.kind = install_kind_from_text(v)?
+                    kind_seen = true
+                case "entry_path": desc.entry_path = v
+                case "source_path": desc.source_path = v
+                case "channel": desc.channel = v
+                case _: return Err("Unknown install descriptor key '{key}'")
+        elif section == "daemon":
+            match key:
+                case "service_name": desc.daemon.service_name = v
+                case "args": desc.daemon.args = _parse_list(raw_val)
+                case "health_probe": desc.daemon.health_probe = v
+                case "stop_timeout_ms":
+                    match v.to_int():
+                        case Some(ms): desc.daemon.stop_timeout_ms = ms
+                        case None: return Err("Invalid daemon.stop_timeout_ms '{v}'")
+                case "start_policy": desc.daemon.start_policy = v
+                case _: return Err("Unknown daemon key '{key}'")
+        elif section == "web_server":
+            match key:
+                case "site_id": desc.web_server.site_id = v
+                case "host": desc.web_server.host = v
+                case "path_prefix": desc.web_server.path_prefix = v
+                case "mount_kind": desc.web_server.mount_kind = v
+                case "upstream_port":
+                    match v.to_int():
+                        case Some(p): desc.web_server.upstream_port = p
+                        case None: return Err("Invalid web_server.upstream_port '{v}'")
+                case "static_root": desc.web_server.static_root = v
+                case "health_path": desc.web_server.health_path = v
+                case "tls_enabled": desc.web_server.tls_enabled = _parse_bool(v)
+                case _: return Err("Unknown web_server key '{key}'")
+        elif section == "appstore":
+            match key:
+                case "display_name": desc.appstore.display_name = v
+                case "summary": desc.appstore.summary = v
+                case "category": desc.appstore.category = v
+                case "tags": desc.appstore.tags = _parse_list(raw_val)
+                case "repository_url": desc.appstore.repository_url = v
+                case "license": desc.appstore.license = v
+                case "install_hint": desc.appstore.install_hint = v
+                case _: return Err("Unknown appstore key '{key}'")
+    if not kind_seen:
+        return Err("Missing required field 'kind' in install descriptor")
+    validate_install_descriptor(desc)?
+    Ok(desc)
+
+pub fn descriptor_to_json_value(desc: SpmInstallDescriptor) -> JsonValue:
+    var tags_json: [JsonValue] = []
+    for t in desc.appstore.tags:
+        tags_json.push(JsonValue.Str(t))
+    var pairs: [(text, JsonValue)] = [
+        ("schema", JsonValue.Str(desc.schema)),
+        ("pkg_id", JsonValue.Str(desc.pkg_id)),
+        ("version", JsonValue.Str(desc.version)),
+        ("kind", JsonValue.Str(install_kind_to_text(desc.kind))),
+        ("entry_path", JsonValue.Str(desc.entry_path)),
+        ("source_path", JsonValue.Str(desc.source_path)),
+        ("channel", JsonValue.Str(desc.channel)),
+        ("display_name", JsonValue.Str(desc.appstore.display_name)),
+        ("summary", JsonValue.Str(desc.appstore.summary)),
+        ("category", JsonValue.Str(desc.appstore.category)),
+        ("tags", JsonValue.Array(tags_json)),
+        ("repository_url", JsonValue.Str(desc.appstore.repository_url)),
+        ("license", JsonValue.Str(desc.appstore.license)),
+        ("install_hint", JsonValue.Str(desc.appstore.install_hint))
+    ]
+    if desc.has_daemon:
+        var args_json: [JsonValue] = []
+        for a in desc.daemon.args:
+            args_json.push(JsonValue.Str(a))
+        pairs.push(("daemon", json_value_object_from([
+            ("service_name", JsonValue.Str(desc.daemon.service_name)),
+            ("args", JsonValue.Array(args_json)),
+            ("health_probe", JsonValue.Str(desc.daemon.health_probe)),
+            ("stop_timeout_ms", JsonValue.Int(desc.daemon.stop_timeout_ms)),
+            ("start_policy", JsonValue.Str(desc.daemon.start_policy))
+        ])))
+    if desc.has_web_server:
+        pairs.push(("web_server", json_value_object_from([
+            ("site_id", JsonValue.Str(desc.web_server.site_id)),
+            ("host", JsonValue.Str(desc.web_server.host)),
+            ("path_prefix", JsonValue.Str(desc.web_server.path_prefix)),
+            ("mount_kind", JsonValue.Str(desc.web_server.mount_kind)),
+            ("upstream_port", JsonValue.Int(desc.web_server.upstream_port)),
+            ("static_root", JsonValue.Str(desc.web_server.static_root)),
+            ("health_path", JsonValue.Str(desc.web_server.health_path)),
+            ("tls_enabled", JsonValue.Bool(desc.web_server.tls_enabled))
+        ])))
+    json_value_object_from(pairs)
+
+export SPM_INSTALL_DESCRIPTOR_SCHEMA
+export InstallPackageKind, DaemonInstallSpec, WebServerMountSpec, AppStoreListingMeta, SpmInstallDescriptor
+export install_kind_to_text, install_kind_from_text
+export empty_daemon_spec, empty_web_mount_spec, empty_appstore_meta, make_basic_descriptor
+export validate_descriptor_id, validate_relative_path, validate_daemon_spec, validate_web_mount_spec, validate_install_descriptor
+export encode_install_descriptor_sdn, decode_install_descriptor_sdn, descriptor_to_json_value

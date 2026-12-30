@@ -1,0 +1,84 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: HIR interpreter dictionary stringification matches native rt_core_format_dict
+
+Covers insertion order, integer keys (decoded through `backend_dict_key_decode_v1`),
+tab-prefixed text keys, nested containers (arrays and nested dicts), and option/bool
+values in `InterpreterBackendImpl.value_to_string`.
+"""
+
+# @tag: unit, compiler, backend, interpreter
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendError, BackendResult, Value, backend_dict_key_encode_v1}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val OB = "{"
+val CB = "}"
+
+fn interp_run(src: text) -> text:
+    val module = parse_full_frontend(src, "dict_to_string_prev.spl", "dict_to_string_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("dict_to_string_prev.spl")
+    val hir = lowering.lower_module(module)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+describe "Prevention: HIR interpreter dictionary stringification":
+    it "preserves insertion order across multiple entries and matches native":
+        val body = "fn render() -> text:\n" +
+            "    var d: Dict<text, i64> = " + OB + CB + "\n" +
+            "    d[\"b\"] = 2\n" +
+            "    d[\"a\"] = 1\n" +
+            "    d[\"c\"] = 3\n" +
+            "    \"" + OB + "d" + CB + "\"\n"
+        expect(interp_run(body + "fn main() -> text:\n    render()\n")).to_equal("{b: 2, a: 1, c: 3}")
+        if host_os() == "linux":
+            expect(ae_run(body + "fn main():\n    print render()\n", "dict_to_string_prev_order")).to_equal("{b: 2, a: 1, c: 3}\n")
+
+    it "decodes integer keys and matches native formatting":
+        val body = "fn render() -> text:\n" +
+            "    var d: Dict<i64, text> = " + OB + CB + "\n" +
+            "    d[10] = \"ten\"\n" +
+            "    d[2] = \"two\"\n" +
+            "    \"" + OB + "d" + CB + "\"\n"
+        expect(interp_run(body + "fn main() -> text:\n    render()\n")).to_equal("{10: ten, 2: two}")
+        if host_os() == "linux":
+            expect(ae_run(body + "fn main():\n    print render()\n", "dict_to_string_prev_intkey")).to_equal("{10: ten, 2: two}\n")
+
+    it "formats nested arrays, nested dicts, bools, options, and tab-prefixed text keys":
+        val body = "fn render() -> text:\n" +
+            "    var inner: Dict<text, i64> = " + OB + CB + "\n" +
+            "    inner[\"x\"] = 7\n" +
+            "    var outer: Dict<text, Dict<text, i64>> = " + OB + CB + "\n" +
+            "    outer[\"m\"] = inner\n" +
+            "    var arr_d: Dict<text, [i64]> = " + OB + CB + "\n" +
+            "    arr_d[\"xs\"] = [1, 2]\n" +
+            "    \"" + OB + "outer" + CB + "|" + OB + "arr_d" + CB + "\"\n"
+        expect(interp_run(body + "fn main() -> text:\n    render()\n")).to_equal("{m: {x: 7}}|{xs: [1, 2]}")
+        if host_os() == "linux":
+            expect(ae_run(body + "fn main():\n    print render()\n", "dict_to_string_prev_nested")).to_equal("{m: {x: 7}}|{xs: [1, 2]}\n")
+
+        val backend = InterpreterBackendImpl.new()
+        var m: Dict<text, Value> = {}
+        val tk = backend_dict_key_encode_v1(Value.String("\tk")).unwrap()
+        m[tk] = Value.Bool(true)
+        val ok_k = backend_dict_key_encode_v1(Value.String("opt")).unwrap()
+        m[ok_k] = Value.Option(Some(Value.Int(4)))
+        val none_k = backend_dict_key_encode_v1(Value.String("abs")).unwrap()
+        m[none_k] = Value.Option(None)
+        expect(backend.value_to_string(Value.Dict(m))).to_equal("{\tk: true, opt: Option::Some(4), abs: Option::None}")

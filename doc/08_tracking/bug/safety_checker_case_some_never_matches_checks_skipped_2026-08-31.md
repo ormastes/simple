@@ -1,7 +1,7 @@
 # Safety checker's `case Some` arms never match — E1047 and transfer checks are silently skipped
 
 - **Filed:** 2026-08-31
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: CLOSED (P3) — 2026-12-22: verified natively on Stage-4 `p4/simple` (`bare_hit=42 bare_miss=1 some_hit=42 some_miss=1`) and `18/18` + `2/2` seed unit specs; see `doc/08_tracking/evidence/rel100_open_bugfixes_2026-12-22.md`.
 - **Severity:** correctness. Diagnostics that are supposed to fire never fire.
 - **Component:** `src/compiler/35.semantics/safety_checker.spl`, `safety_checker_expr.spl`, `safety_checker_transfer.spl`
 
@@ -137,3 +137,10 @@ No source change.
 
 - Re-verified on ARM64 Linux (`--mode=interpreter`): `param_mutability_semantic_spec.spl` `5/5 PASS`, `iterator_invalidation_spec.spl` `5/5 PASS`, `transfer_share_semantic_spec.spl` `8/8 PASS` (`18/18`).
 - `safety_checker.spl:203-317` and `safety_checker_transfer.spl:169` still match `case Some(...)` over nullable helpers; native behavior and `src/` rejection count remain unverified without a self-hosted native compiler. Status set to `blocked`.
+
+## Addendum 2026-12-22 — Closed on Stage-4 `p4/simple` (`dd6ad615d4f`)
+
+- Compiled & ran standalone probe matching the `safety_lookup_param` / `safety_lookup_iter` / `safety_transfer_lookup` shape on Stage-4 `p4/simple` (`core-c-bootstrap --threads 2 --low-memory`, `MemoryMax=8G`): `probe_compile_rc=0`, `bare_hit=42 bare_miss=1 some_hit=42 some_miss=1`, `probe_run_rc=0`.
+- Verified `sffi_method_resolution_symbol` (`src/compiler/20.hir/sffi_identity.spl:33-40`) already returns explicit `Some(...)`/`None`.
+- Seed unit specs: `param_mutability_semantic_spec.spl` `5/5`, `iterator_invalidation_spec.spl` `5/5`, `transfer_share_semantic_spec.spl` `8/8`, `safety_checker_nullable_case_some_repro_spec.spl` `2/2`.
+- No `src/compiler/**` change required. Evidence: `doc/08_tracking/evidence/rel100_open_bugfixes_2026-12-22.md`.

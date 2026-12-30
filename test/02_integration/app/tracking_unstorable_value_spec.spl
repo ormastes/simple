@@ -1,0 +1,109 @@
+# @tag:unix
+# @cover src/app/bug_add/main.spl
+# @cover src/app/todo_scan/storage.spl
+# Todo row 1595 through the commands: bug-add and todo-scan store a value that
+# loads back exactly or refuse it, and a refused run changes no file.
+use std.spec.*
+use std.env.{env_get}
+use std.io.file_ops.{secure_temp_dir}
+use std.io.dir_ops.{dir_remove_all}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all, dir_list_or_empty}
+use std.nogc_sync_mut.database.csm_seal.{csm_write_sealed}
+use std.nogc_sync_mut.database.bug.{load_bug_database}
+
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+val BUGS = "bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n    old_1, P2, open, \"d[\\\"k\\\"] is a copy\", f.spl, 1, r, 2026-12-01, 2026-12-01, true\n"
+val TODOS = "todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|\n"
+
+fn workspace() -> text:
+    var parent = env_get("TMPDIR")
+    if parent == "": parent = "/tmp"
+    secure_temp_dir(parent, "tracking-unstorable").unwrap()
+
+fn run_app(root: text, app: text, args: [text]) -> (text, text, i64):
+    val repo = rt_process_run("/bin/pwd", []).0.trim()
+    val script = "cd \"$1\" && SIMPLE_LIB=\"$2/src\"; export SIMPLE_LIB; repo=$2; app=$3; shift 3; exec \"$repo/bin/simple\" run \"$repo/src/app/$app/main.spl\" \"$@\""
+    rt_process_run("/bin/sh", ["-c", script, "sh", root, repo, app] + args)
+
+fn bug_add(root: text, id: text, title: text) -> (text, text, i64):
+    run_app(root, "bug_add", ["--id=" + id, "--severity=p2", "--title=" + title, "--file=f.spl", "--date=2026-12-22", "--db=" + root + "/bug_db.sdn"])
+
+fn todo_fixture(marker: text, rows: text) -> text:
+    val root = workspace()
+    dir_create_all(root + "/src")
+    dir_create_all(root + "/doc/08_tracking/todo")
+    file_write(root + "/src/m.spl", marker + "\nfn ok() -> i64:\n    0\n")
+    csm_write_sealed(root + "/doc/08_tracking/todo/todo_db.sdn", TODOS + rows)
+    root
+
+fn todo_db(root: text) -> text:
+    file_read(root + "/doc/08_tracking/todo/todo_db.sdn")
+
+# Files of one database: data, seal, journal, locks. The runtime adds .simple/.
+fn db_files(dir: text, stem: text) -> i64:
+    var n = 0
+    for name in dir_list_or_empty(dir):
+        if name.contains(stem): n = n + 1
+    n
+
+describe "bug-add":
+    it "stores an odd title and keeps the rows already there readable":
+        val root = workspace()
+        expect(csm_write_sealed(root + "/bug_db.sdn", BUGS)).to_equal(true)
+        val res = bug_add(root, "new_1", "say \"hi\", x")
+        expect(res.2).to_equal(0)
+        val db = load_bug_database(root + "/bug_db.sdn").unwrap()
+        expect(db.get_bug("new_1").unwrap().title).to_equal("say \"hi\", x")
+        expect(db.get_bug("old_1").unwrap().title).to_equal("d[\\\"k\\\"] is a copy")
+        dir_remove_all(root)
+
+    it "refuses a title that would make the file unreadable":
+        val root = workspace()
+        expect(csm_write_sealed(root + "/bug_db.sdn", BUGS)).to_equal(true)
+        val names = db_files(root, "bug_db")
+        for title in ["q\"x", "one\ntwo"]:
+            val res = bug_add(root, "new_1", title)
+            expect(res.2).to_equal(1)
+            expect(res.0).to_contain("cannot store bugs row 'new_1', column 'title'")
+            expect(file_read(root + "/bug_db.sdn")).to_equal(BUGS)
+            expect(db_files(root, "bug_db")).to_equal(names)
+        dir_remove_all(root)
+
+    it "writes no shard for a refused title":
+        val root = workspace()
+        expect(csm_write_sealed(root + "/bug_db.sdn", BUGS)).to_equal(true)
+        expect(dir_create_all(root + "/db")).to_equal(true)
+        expect(bug_add(root, "new_1", "q\"x").2).to_equal(1)
+        expect(dir_list_or_empty(root + "/db").len()).to_equal(0)
+        dir_remove_all(root)
+
+describe "todo-scan":
+    it "keeps committed rows byte for byte, also after a multibyte character":
+        val rows = "    4, TODO, gpu, P1, \"probe \u{2014} needs a host\", doc/08_tracking/todo/a.md, 30, , , open, true\n    5, TODO, cs, P2, \"plain\", doc/08_tracking/todo/b.md, 1, , \"done \u{2014} 7/7, 9/9\", closed, true\n    6, TODO, cs, P2, bare text, doc/08_tracking/todo/c.md, 1, , bare note, closed, true\n"
+        val root = todo_fixture("# TODO: [runtime][P2] new marker", rows)
+        expect(run_app(root, "todo_scan", ["--no-progress"]).2).to_equal(0)
+        expect(todo_db(root)).to_equal(TODOS + rows + "    7, TODO, runtime, P2, \"new marker\", src/m.spl, 1, , \"\", open, true\n")
+        dir_remove_all(root)
+
+    it "refuses a marker whose row would not load and names it":
+        val rows = "    4, TODO, gpu, P1, \"kept\", doc/08_tracking/todo/a.md, 30, , \"\", open, true\n"
+        for marker in ["# TODO: [runtime][P2] ends in a \\", "# TODO: [a, b][P2] comma in a field", "# TODO: [runtime][P2] odd [blocked:say \"x]"]:
+            val root = todo_fixture(marker, rows)
+            val names = db_files(root + "/doc/08_tracking/todo", "todo_db")
+            val res = run_app(root, "todo_scan", ["--no-progress"])
+            expect(res.2).to_equal(1)
+            expect(res.0 + res.1).to_contain("cannot store the TODO at src/m.spl:1")
+            expect(todo_db(root)).to_equal(TODOS + rows)
+            expect(db_files(root + "/doc/08_tracking/todo", "todo_db")).to_equal(names)
+            expect(file_exists(root + "/doc/TODO.md")).to_equal(false)
+            dir_remove_all(root)
+
+    it "stops at a committed row it cannot read instead of deleting it":
+        val rows = "    4, TODO, gpu, P1, \"kept\", a.md, 30, , \"\", open, true\n    5, TODO, short row\n"
+        val root = todo_fixture("# TODO: [runtime][P2] new marker", rows)
+        val res = run_app(root, "todo_scan", ["--no-progress"])
+        expect(res.2).to_equal(1)
+        expect(res.0 + res.1).to_contain("unreadable todo row")
+        expect(todo_db(root)).to_equal(TODOS + rows)
+        dir_remove_all(root)

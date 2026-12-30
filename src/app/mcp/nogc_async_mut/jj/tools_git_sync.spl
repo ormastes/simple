@@ -4,7 +4,7 @@
 
 use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, extract_nested_string, extract_arguments_dict}
 use std.nogc_async_mut.mcp.helpers_compat.{make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int}
-use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run, jj_run_with_args, shell_quote}
+use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run_with_args, jj_is_safe_operand, jj_is_safe_remote_url}
 
 fn owned_work_bookmark(name: String) -> bool:
     if not name.starts_with("work/") or name.len() > 96 or name.ends_with("/") or name.contains("..") or name.contains("//"):
@@ -25,10 +25,12 @@ pub fn schema_git_fetch() -> String:
 
 pub fn handle_git_fetch(id: String, body: String, repo_path: String) -> String:
     val remote = extract_nested_string(body, "arguments", "remote")
-    var cmd = "git fetch"
+    if not jj_is_safe_operand(remote):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var cmd_args: [String] = ["git", "fetch"]
     if remote != "":
-        cmd = cmd + " --remote " + shell_quote(remote)
-    handle_git_result_simple(id, jj_run(cmd, repo_path), "git_fetch", "jj git fetch", "jj_fetch")
+        cmd_args.push("--remote=" + remote)
+    handle_git_result_simple(id, jj_run_with_args(cmd_args, repo_path), "git_fetch", "jj git fetch", "jj_fetch")
 
 # =============================================================================
 # Tool 16: git_pull -> jj git fetch (no pull in jj)
@@ -39,10 +41,12 @@ pub fn schema_git_pull() -> String:
 
 pub fn handle_git_pull(id: String, body: String, repo_path: String) -> String:
     val remote = extract_nested_string(body, "arguments", "remote")
-    var cmd = "git fetch"
+    if not jj_is_safe_operand(remote):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var cmd_args: [String] = ["git", "fetch"]
     if remote != "":
-        cmd = cmd + " --remote " + shell_quote(remote)
-    val result = jj_run(cmd, repo_path)
+        cmd_args.push("--remote=" + remote)
+    val result = jj_run_with_args(cmd_args, repo_path)
     if result.success:
         val warning = git_compat_warning("git_pull", "jj git fetch", "jj_fetch")
         var parts = []
@@ -76,11 +80,13 @@ pub fn handle_git_push(id: String, body: String, repo_path: String) -> String:
     val bookmark = args.get("bookmark") ?? ""
     if not owned_work_bookmark(bookmark):
         return make_error_response(id, -32602, "bookmark must be an explicit owned work/* ref; protected and bulk pushes are denied")
-    var cmd = "git push"
+    if not jj_is_safe_operand(remote):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var cmd_args: [String] = ["git", "push"]
     if remote != "":
-        cmd = cmd + " --remote " + shell_quote(remote)
-    cmd = cmd + " --bookmark " + shell_quote(bookmark)
-    handle_git_result_simple(id, jj_run(cmd, repo_path), "git_push", "jj git push", "jj_push")
+        cmd_args.push("--remote=" + remote)
+    cmd_args.push("--bookmark=" + bookmark)
+    handle_git_result_simple(id, jj_run_with_args(cmd_args, repo_path), "git_push", "jj git push", "jj_push")
 
 # =============================================================================
 # Tool 18: git_remote -> jj git remote
@@ -102,16 +108,19 @@ pub fn schema_git_remote() -> String:
     make_tool_schema_multi("git_remote", "[Git compat] Manage remotes (translates to jj git remote)", props, required, false, false, false)
 
 pub fn handle_git_remote(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val action = args.get("action") ?? ""
-    val name = args.get("name") ?? ""
-    val url = args.get("url") ?? ""
-    val new_name = args.get("new_name") ?? ""
+    val action = extract_nested_string(body, "arguments", "action")
+    val name = extract_nested_string(body, "arguments", "name")
+    val url = extract_nested_string(body, "arguments", "url")
+    val new_name = extract_nested_string(body, "arguments", "new_name")
     if action == "":
         return make_error_response(id, -32602, "Missing required parameter: action")
+    if not jj_is_safe_operand(name) or not jj_is_safe_operand(new_name):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    if url != "" and not jj_is_safe_remote_url(url):
+        return make_error_response(id, -32602, "Invalid parameter: unsafe remote URL disallowed")
     val warning = git_compat_warning("git_remote", "jj git remote", "jj_remote")
     if action == "list":
-        val result = jj_run("git remote list", repo_path)
+        val result = jj_run_with_args(["git", "remote", "list"], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -119,7 +128,9 @@ pub fn handle_git_remote(id: String, body: String, repo_path: String) -> String:
     elif action == "add":
         if name == "" or url == "":
             return make_error_response(id, -32602, "Missing required parameters: name, url (for add)")
-        val result = jj_run("git remote add " + shell_quote(name) + " " + shell_quote(url), repo_path)
+        if not jj_is_safe_remote_url(url):
+            return make_error_response(id, -32602, "Invalid parameter: unsafe remote URL disallowed")
+        val result = jj_run_with_args(["git", "remote", "add", "--", name, url], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -127,7 +138,7 @@ pub fn handle_git_remote(id: String, body: String, repo_path: String) -> String:
     elif action == "remove":
         if name == "":
             return make_error_response(id, -32602, "Missing required parameter: name (for remove)")
-        val result = jj_run("git remote remove " + shell_quote(name), repo_path)
+        val result = jj_run_with_args(["git", "remote", "remove", "--", name], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -135,7 +146,7 @@ pub fn handle_git_remote(id: String, body: String, repo_path: String) -> String:
     elif action == "rename":
         if name == "" or new_name == "":
             return make_error_response(id, -32602, "Missing required parameters: name, new_name (for rename)")
-        val result = jj_run("git remote rename " + shell_quote(name) + " " + shell_quote(new_name), repo_path)
+        val result = jj_run_with_args(["git", "remote", "rename", "--", name, new_name], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -151,7 +162,7 @@ pub fn schema_git_tag() -> String:
     make_no_param_tool("git_tag", "[Git compat] List tags (translates to jj tag list). Note: jj only supports listing tags.", true, false, true)
 
 pub fn handle_git_tag(id: String, body: String, repo_path: String) -> String:
-    val result = jj_run("tag list", repo_path)
+    val result = jj_run_with_args(["tag", "list"], repo_path)
     if result.success:
         val warning = git_compat_warning("git_tag", "jj tag list", "jj_tag")
         var msg = warning

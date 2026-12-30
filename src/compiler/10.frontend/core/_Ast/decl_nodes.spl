@@ -287,7 +287,8 @@ const DECL_LAZY_VAL = 12   # lazy val name = expr (module-level deferred init)
 const DECL_CLI = 13        # cli Name: declarative arg parsing block
 const DECL_AOP_ADVICE = 14 # on pc{...} use handler form [priority N]
 const DECL_ARCH_RULE = 16  # forbid/allow pc{...} "message"
-const DECL_TYPE_ALIAS = 17 # type X = Y (name + aliased-type tag only; TAL1 lane)
+const DECL_TYPE_ALIAS = 17 # type X = Y / alias X = Y
+const DECL_FN_ALIAS = 18   # fn new_name = target_name
 
 # ===== Declaration Arena Pools =====
 var decl_tag: [i64] = []
@@ -326,6 +327,7 @@ val DECL_FLAG_TRAIT: i64 = 128
 val DECL_FLAG_HARDWARE: i64 = 256
 val DECL_FLAG_FLATTEN_OUT: i64 = 512
 val DECL_FLAG_VALUE_TYPE: i64 = 1024
+val DECL_FLAG_MIXIN: i64 = 2048
 var decl_flags: [i64] = []
 
 fn _decl_flag_get(idx: i64, bit: i64) -> i64:
@@ -798,7 +800,8 @@ pub fn decl_var_binding(name: text, type_tag: i64, init_expr: i64, span_id: i64)
     decl_body_stmts_flat[idx] = ast_i64_list_join([init_expr])
     idx
 
-fn decl_set_var_init(idx: i64, init_expr: i64) -> ():
+@allow(primitive_api)  # reason: arena indexes, like the other declaration accessors
+pub fn decl_set_var_init(idx: i64, init_expr: i64) -> ():
     """Replace the initializer of a DECL_VAR/DECL_VAL binding (same storage as
     decl_var_binding). Used by the end-of-module no-initializer resolution."""
     if not ast_decl_prefer_arena():
@@ -821,6 +824,22 @@ pub fn decl_type_alias(name: text, aliased_type_tag: i64, span_id: i64) -> i64:
         ast_decl_direct_set(ast_decl_ret_key(idx), int_to_str(aliased_type_tag))
     decl_name[idx] = name
     decl_ret_type[idx] = aliased_type_tag
+    idx
+
+@allow(primitive_api)  # reason: core-parser AST arena handle, matches decl_type_alias
+pub fn decl_fn_alias(name: text, target: text, span_id: i64) -> i64:
+    """fn NAME = TARGET -- function alias declaration. Stores target name in
+    decl_imports[idx] so it round-trips through the flat-pool codec cleanly."""
+    val idx = decl_alloc(DECL_FN_ALIAS, span_id)
+    val payload: [text] = [target]
+    if not ast_decl_prefer_arena():
+        ast_decl_direct_set(ast_decl_tag_key(idx), "18")
+        ast_decl_text_set(idx, "NAME", name)
+        ast_decl_direct_set(ast_decl_name_key(idx), name)
+        ast_decl_text_set(idx, "IMPORTS", ast_text_list_join(payload))
+        ast_decl_direct_set(ast_decl_imports_key(idx), ast_text_list_join(payload))
+    decl_name[idx] = name
+    decl_imports[idx] = payload
     idx
 
 # Parser-owned role, distinct from source-spelled identifiers and ordinary use.
@@ -1007,7 +1026,30 @@ pub fn decl_get_impl_trait_type_tag(idx: i64) -> i64:
         return -1
     ast_parse_i64(stored[marker + 1:])
 
+# `impl Show for Box<i64>:` / `impl Box<i64>:` -- the target applies type
+# arguments that are not the impl's own parameters. The parser drops those
+# arguments, so two such blocks of one type cannot be told apart later; the
+# fact is kept as a trailing `@` on the IMPL_TRAIT text (flat-pool layout
+# unchanged) and every other reader sees the text without it.
+val DECL_IMPL_TARGET_CONCRETE_MARKER = "@"
+
+# @allow(primitive_api) flat AST arena accessor matching the sibling decl_* API
+pub fn decl_mark_impl_target_concrete_v1(idx: i64) -> ():
+    val stored = decl_impl_trait_slot(idx)
+    if not stored.ends_with(DECL_IMPL_TARGET_CONCRETE_MARKER):
+        decl_set_impl_trait(idx, stored + DECL_IMPL_TARGET_CONCRETE_MARKER)
+
+# @allow(primitive_api) flat AST arena accessor matching the sibling decl_* API
+pub fn decl_get_impl_target_concrete_v1(idx: i64) -> bool:
+    decl_impl_trait_slot(idx).ends_with(DECL_IMPL_TARGET_CONCRETE_MARKER)
+
 fn decl_get_impl_trait_raw(idx: i64) -> text:
+    val stored = decl_impl_trait_slot(idx)
+    if stored.ends_with(DECL_IMPL_TARGET_CONCRETE_MARKER):
+        return stored.substring(0, stored.byte_len() - DECL_IMPL_TARGET_CONCRETE_MARKER.byte_len())
+    stored
+
+fn decl_impl_trait_slot(idx: i64) -> text:
     if ast_decl_prefer_arena():
         if idx >= 0 and idx < decl_impl_trait.len():
             return decl_impl_trait[idx]
@@ -1040,6 +1082,44 @@ pub fn decl_get_is_trait(idx: i64) -> i64:
     if env_value != 0:
         return env_value
     _decl_flag_get(idx, DECL_FLAG_TRAIT)
+
+# Mark a struct-shaped decl as a `mixin` and carry its method decl ids in the
+# shared BODY slot (exact mirror of decl_set_trait / decl_get_is_trait).
+# @allow(primitive_api) flat AST arena accessor matching decl_set_trait
+pub fn decl_set_mixin(idx: i64, method_decl_ids: [i64]) -> ():
+    _decl_flag_set(idx, DECL_FLAG_MIXIN, 1)
+    if not ast_decl_prefer_arena():
+        ast_decl_i64_set(idx, "IS_MIXIN", 1)
+        ast_decl_text_set(idx, "BODY", ast_i64_list_join(method_decl_ids))
+        ast_decl_direct_set(ast_decl_body_key(idx), ast_i64_list_join(method_decl_ids))
+    if idx >= 0 and idx < decl_body_stmts.len():
+        decl_body_stmts[idx] = method_decl_ids
+    if idx >= 0 and idx < decl_body_stmts_flat.len():
+        decl_body_stmts_flat[idx] = ast_i64_list_join(method_decl_ids)
+
+# @allow(primitive_api) flat AST arena accessor matching decl_get_is_trait
+pub fn decl_get_is_mixin(idx: i64) -> i64:
+    if ast_decl_prefer_arena():
+        return _decl_flag_get(idx, DECL_FLAG_MIXIN)
+    val env_value = ast_decl_i64_get(idx, "IS_MIXIN")
+    if env_value != 0:
+        return env_value
+    _decl_flag_get(idx, DECL_FLAG_MIXIN)
+
+# Record mixin references (`with Mixin` / body `use Mixin`) on a struct/class/mixin
+# decl using the unused decl_imports[idx] slot.
+# @allow(primitive_api) flat AST arena accessor matching decl_get_imports
+pub fn decl_set_mixins(idx: i64, mixin_refs: [text]) -> ():
+    if idx >= 0 and idx < decl_imports.len():
+        decl_imports[idx] = mixin_refs
+    if not ast_decl_prefer_arena():
+        val joined = ast_text_list_join(mixin_refs)
+        ast_decl_direct_set(ast_decl_imports_key(idx), joined)
+        ast_decl_text_set(idx, "IMPORTS", joined)
+
+# @allow(primitive_api) flat AST arena accessor matching decl_get_imports
+pub fn decl_get_mixins(idx: i64) -> [text]:
+    decl_get_imports(idx)
 
 pub fn decl_cli_def(name: text, field_names: [text], field_types: [i64], field_defaults: [i64], body_stmts: [i64], imports: [text], span_id: i64) -> i64:
     # cli Name: block — name = struct name for parsed args,

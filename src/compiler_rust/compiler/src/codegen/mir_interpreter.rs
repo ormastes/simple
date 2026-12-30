@@ -777,8 +777,10 @@ impl CodegenEmitter for MirInterpreterEmitter {
     // Boxing
     // =========================================================================
     fn emit_box_int(&mut self, dest: VReg, value: VReg) -> Result<(), Self::Error> {
-        // RuntimeValue tag: (value << 3) | TAG_INT(0)
-        self.set(dest, self.get(value) << 3);
+        // Delegate to RuntimeValue::from_int so inline values keep (v << 3) | TAG_INT(0)
+        // and wide (>61-bit signed) values are heap-boxed without truncation.
+        let boxed = simple_runtime::value::RuntimeValue::from_int(self.get(value));
+        self.set(dest, boxed.to_raw() as i64);
         Ok(())
     }
     fn emit_box_float(&mut self, dest: VReg, value: VReg) -> Result<(), Self::Error> {
@@ -788,7 +790,8 @@ impl CodegenEmitter for MirInterpreterEmitter {
         Ok(())
     }
     fn emit_unbox_int(&mut self, dest: VReg, value: VReg) -> Result<(), Self::Error> {
-        self.set(dest, self.get(value) >> 3);
+        let unboxed = simple_runtime::value::RuntimeValue::from_raw(self.get(value) as u64).as_int();
+        self.set(dest, unboxed);
         Ok(())
     }
     fn emit_unbox_float(&mut self, dest: VReg, value: VReg) -> Result<(), Self::Error> {

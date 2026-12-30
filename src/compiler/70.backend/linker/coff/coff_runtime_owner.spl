@@ -139,7 +139,11 @@ fn _owner_section_number(data: [u8], record: i64, bigobj: bool) -> i64:
         val raw = _owner_u32(data, record + 12)
         return if raw >= 2147483648: raw - 4294967296 else: raw
     val raw = _owner_u16(data, record + 12)
-    if raw >= 32768: raw - 65536 else: raw
+    # Classic COFF SectionNumber is unsigned (1..0xfeff); only 0xffff
+    # (absolute, -1) and 0xfffe (debug, -2) are special values.
+    if raw == 0xffff: return -1
+    if raw == 0xfffe: return -2
+    raw
 
 fn _owner_name(data: [u8], base: i64, layout: CoffOwnerLayoutV1, record: i64) -> Result<text, text>:
     var start = record
@@ -160,7 +164,8 @@ fn _owner_weak_default_defined(data: [u8], base: i64, layout: CoffOwnerLayoutV1,
     val default_index = _owner_u32(data, record + layout.symbol_size)
     if default_index < 0 or default_index >= layout.symbol_count: return false
     val default_record = base + layout.symbol_table + default_index * layout.symbol_size
-    _owner_section_number(data, default_record, layout.bigobj) > 0
+    val section = _owner_section_number(data, default_record, layout.bigobj)
+    section > 0 and section <= layout.section_count
 
 fn _owner_object_definitions(data: [u8], base: i64, size: i64, into: {text: bool}) -> {text: bool}:
     var result = into
@@ -176,7 +181,9 @@ fn _owner_object_definitions(data: [u8], base: i64, size: i64, into: {text: bool
         # `__attribute__((weak))` fallback) is still the C owner's definition:
         # ceding the Rust copy lets its default bind. A weak REFERENCE (default
         # undefined or absolute) is not a definition.
-        val strong = storage == COFF_OWNER_CLASS_EXTERNAL and _owner_section_number(data, record, layout.bigobj) > 0
+        val section = _owner_section_number(data, record, layout.bigobj)
+        val strong = storage == COFF_OWNER_CLASS_EXTERNAL and
+            section > 0 and section <= layout.section_count
         val weak_definition = storage == COFF_OWNER_CLASS_WEAK_EXTERNAL and aux > 0 and
             _owner_weak_default_defined(data, base, layout, record)
         if strong or weak_definition:
@@ -259,7 +266,8 @@ fn _runtime_owner_cede_archive_file_impl_v1(archive_path: text, owned: {text: bo
                 val record = base + layout.symbol_table + i * layout.symbol_size
                 val storage = bytes[record + class_offset] as i64
                 val aux = bytes[record + class_offset + 1] as i64
-                if storage == COFF_OWNER_CLASS_EXTERNAL and _owner_section_number(bytes, record, layout.bigobj) > 0:
+                val section = _owner_section_number(bytes, record, layout.bigobj)
+                if storage == COFF_OWNER_CLASS_EXTERNAL and section > 0 and section <= layout.section_count:
                     # Owned names are all valid UTF-8, so an undecodable name never matches.
                     val owned_hit = match _owner_name(bytes, base, layout, record):
                         case Ok(name): owned.has(name)

@@ -5,12 +5,10 @@
 # functions are NOT auto-invoked -- callers must register manually because
 # activation doesn't execute extension entry code"): a hook runs exactly
 # once the first time its extension activates, an Err hook becomes a
-# diagnostic + recorded crash-state failure instead of crashing the host,
+# diagnostic and leaves the extension indexed without publishing routes,
 # and the sheets/slides builtin fixtures (DOUBLE(n), title_diagram) are now
 # reachable through extension_host_with_builtins() alone -- no manual
 # `*_register_builtins()` call required.
-
-use std.spec.step
 
 use std.spec
 use std.spec.step
@@ -27,6 +25,18 @@ fn _counting_hook(name: text) -> Result<text, text>:
     _hook_calls = _hook_calls + 1
     Ok("counted:" + name)
 
+var _activation_order: [text] = []
+
+fn _record_activation(name: text) -> Result<text, text>:
+    _activation_order = _activation_order.push(name)
+    Ok(name)
+
+fn _oversized_failing_hook(_name: text) -> Result<text, text>:
+    var detail = "민감"
+    while detail.byte_len() <= 512:
+        detail = detail + detail
+    Err(detail)
+
 fn _failing_hook(name: text) -> Result<text, text>:
     Err("boom:" + name)
 
@@ -41,8 +51,8 @@ fn hook_demo_manifest() -> ExtensionManifest:
 fn failing_demo_manifest() -> ExtensionManifest:
     extension_manifest_basic(
         "hook-fail-demo", "1.0.0", "",
-        ["onStartup"],
-        [],
+        ["onCommand:failure.run"],
+        [ExtensionCommand(id: "failure.run", title: "Failure", category: "Demo")],
         []
     )
 
@@ -84,17 +94,257 @@ describe "extension activation hooks (L6b)":
         expect(host.activate("hook-demo")).to_equal(true)
         expect(_hook_calls).to_equal(2)
 
-    it "an Err hook rolls back activation cleanly, records a diagnostic, and keeps the host functional":
+    it "keeps unrelated hooks dormant across profile activation with a thousand manifests":
+        step("Index a thousand manifests spanning two profile selectors and dormant commands")
+        var host = ExtensionHost.new()
+        _activation_order = []
+        var index: i64 = 0
+        while index < 1000:
+            var manifest = hook_demo_manifest()
+            manifest.name = "profile-probe-" + index.to_text()
+            manifest.contributes_commands = [ExtensionCommand(id: manifest.name, title: manifest.name, category: "Test")]
+            manifest.activation_events = ["onCommand:" + manifest.name]
+            if index == 500:
+                manifest.activation_events = ["onProfile:studio"]
+            elif index == 999:
+                manifest.activation_events = ["onProfile:office"]
+            host.register_manifest(manifest, "<" + manifest.name + ">")
+            host.register_activation_hook(manifest.name, _record_activation)
+            index = index + 1
+        expect(host.extension_count()).to_equal(1000)
+        expect(host.active_count()).to_equal(0)
+        expect(_activation_order.len()).to_equal(0)
+        expect(host.command_registered("profile-probe-500")).to_equal(false)
+
+        step("Activate each profile and check only its exact owner hook runs")
+        expect(host.activate_event("onProfile:studio-other")).to_equal(0)
+        expect(host.activate_event("onProfile:studio")).to_equal(1)
+        expect(host.activate_event("onProfile:studio")).to_equal(0)
+        expect(host.find_command("profile-probe-500").extension_name).to_equal("profile-probe-500")
+        expect(host.command_registered("profile-probe-501")).to_equal(false)
+        expect(host.command_registered("profile-probe-999")).to_equal(false)
+        expect(host.activate_event("onProfile:office")).to_equal(1)
+        expect(host.find_command("profile-probe-999").extension_name).to_equal("profile-probe-999")
+        expect(host.active_count()).to_equal(2)
+        expect(_activation_order).to_equal(["profile-probe-500", "profile-probe-999"])
+
+    it "orders indexed exact and wildcard activations and replaces old selectors":
+        step("index exact, wildcard and duplicate selectors")
+        var host = ExtensionHost.new()
+        _activation_order = []
+        var first = hook_demo_manifest()
+        first.name = "hook-first"
+        first.activation_events = ["*"]
+        host.register_manifest(first, "<first>")
+        host.register_activation_hook(first.name, _record_activation)
+        var second = hook_demo_manifest()
+        second.name = "hook-second"
+        second.activation_events = ["old-event"]
+        host.register_manifest(second, "<second>")
+        host.register_activation_hook(second.name, _record_activation)
+        var third = hook_demo_manifest()
+        third.name = "hook-third"
+        third.activation_events = ["target-event", "target-event", "*"]
+        host.register_manifest(third, "<third>")
+        host.register_activation_hook(third.name, _record_activation)
+
+        step("replace the second selector without changing owner order")
+        second.activation_events = ["target-event"]
+        host.register_manifest(second, "<replacement>")
+        expect(host.activate_event("target-event")).to_equal(3)
+        expect(_activation_order).to_equal(["hook-first", "hook-second", "hook-third"])
+        expect(host.deactivate(second.name)).to_equal(true)
+        expect(host.activate_event("old-event")).to_equal(0)
+        expect(host.activate_event("target-event")).to_equal(1)
+        expect(_activation_order).to_equal(["hook-first", "hook-second", "hook-third", "hook-second"])
+
+    it "counts exact and wildcard context subscriptions once across owner changes":
+        step("subscribe exact and wildcard contexts to the same topic")
+        var host = ExtensionHost.new()
+        var exact = hook_demo_manifest()
+        exact.name = "context-exact"
+        exact.activation_events = ["doc.saved", "doc.saved"]
+        var wildcard = hook_demo_manifest()
+        wildcard.name = "context-wild"
+        wildcard.activation_events = ["*", "doc.saved"]
+        host.register_manifest(exact, "<exact>")
+        host.register_manifest(wildcard, "<wild>")
+        expect(host.activate(exact.name)).to_equal(true)
+        expect(host.activate(wildcard.name)).to_equal(true)
+        expect(host.emit_event("doc.saved", "payload")).to_equal(2)
+        expect(host.emit_event("doc.changed", "payload")).to_equal(1)
+
+        step("promote a context to wildcard, deactivate one owner and replace the other")
+        expect(host.subscribe(exact.name, "*")).to_equal(true)
+        expect(host.subscribe(exact.name, "*")).to_equal(true)
+        expect(host.emit_event("doc.saved", "payload")).to_equal(2)
+        expect(host.emit_event("*", "payload")).to_equal(2)
+        expect(host.deactivate(wildcard.name)).to_equal(true)
+        expect(host.emit_event("doc.changed", "payload")).to_equal(1)
+        exact.activation_events = ["doc.changed"]
+        host.register_manifest(exact, "<replacement>")
+        expect(host.emit_event("doc.saved", "payload")).to_equal(0)
+        expect(host.emit_event("doc.changed", "payload")).to_equal(1)
+
+    it "discards success after a hook replaces itself during activation":
+        step("Replace the running hook and request nested activation")
+        var host = ExtensionHost.new()
+        _hook_calls = 0
+        host.register_manifest(hook_demo_manifest(), "<original>")
+        fn replace_hook(name: text) -> Result<text, text>:
+            host.register_activation_hook(name, _counting_hook)
+            expect(host.activate(name)).to_equal(false)
+            Ok(name)
+        host.register_activation_hook("hook-demo", replace_hook)
+        expect(host.activate("hook-demo")).to_equal(false)
+        expect(host.is_active("hook-demo")).to_equal(false)
+        expect(host.activation_hook_ran("hook-demo")).to_equal(false)
+        expect(_hook_calls).to_equal(0)
+
+        step("Activate the replacement once after the original callback returns")
+        expect(host.activate("hook-demo")).to_equal(true)
+        expect(_hook_calls).to_equal(1)
+
+    it "leaves the new manifest unpublished when the original hook succeeds":
+        step("Replace the manifest during successful preparation")
+        var host = ExtensionHost.new()
+        _hook_calls = 0
+        host.register_manifest(failing_demo_manifest(), "<original>")
+        fn swap_manifest(name: text) -> Result<text, text>:
+            _hook_calls = _hook_calls + 1
+            if _hook_calls == 1:
+                host.register_manifest(failing_demo_manifest(), "<replacement>")
+            Ok(name)
+        host.register_activation_hook("hook-fail-demo", swap_manifest)
+        expect(host.activate_command("failure.run")).to_equal(0)
+        expect(host.find_extension("hook-fail-demo").path).to_equal("<replacement>")
+        expect(host.activation_diagnostic_count()).to_equal(0)
+        expect(host.find_command("failure.run").command.id).to_equal("")
+
+        step("Prepare the replacement independently before exposing its command")
+        expect(host.activate_command("failure.run")).to_equal(1)
+        expect(_hook_calls).to_equal(2)
+        expect(host.find_command("failure.run").extension_name).to_equal("hook-fail-demo")
+
+    it "discards a stale failure when a callback replaces its manifest":
+        step("Replace only the manifest and reject the original generation")
+        var host = ExtensionHost.new()
+        _hook_calls = 0
+        host.register_manifest(failing_demo_manifest(), "<original>")
+        fn replace_manifest(name: text) -> Result<text, text>:
+            _hook_calls = _hook_calls + 1
+            if _hook_calls == 1:
+                host.register_manifest(failing_demo_manifest(), "<replacement>")
+                return Err("obsolete")
+            Ok(name)
+        host.register_activation_hook("hook-fail-demo", replace_manifest)
+        expect(host.activate_command("failure.run")).to_equal(0)
+        expect(host.find_extension("hook-fail-demo").path).to_equal("<replacement>")
+        expect(host.activation_diagnostic_count()).to_equal(0)
+        expect(host.find_command("failure.run").command.id).to_equal("")
+
+        step("Prepare the replacement independently before exposing its command")
+        expect(host.activate_command("failure.run")).to_equal(1)
+        expect(_hook_calls).to_equal(2)
+        expect(host.find_command("failure.run").extension_name).to_equal("hook-fail-demo")
+
+    it "keeps failed activation unpublished and permits retry after hook replacement":
+        step("Register a lazy command whose activation hook refuses preparation")
         val host = ExtensionHost.new()
         host.register_manifest(failing_demo_manifest(), "<test>")
         host.register_activation_hook("hook-fail-demo", _failing_hook)
+        host.register_command_handler("hook-fail-demo", "failure.run", "Failure", sibling_handler)
         val before_diag = host.activation_diagnostic_count()
+        val before_registrations = host.extension_leftover_count("hook-fail-demo")
 
-        val activated = host.activate("hook-fail-demo")
-        expect(activated).to_equal(false)
+        step("Verify the refused command stays unpublished and cannot dispatch")
+        expect(host.activate_command("failure.run")).to_equal(0)
+        expect(host.activate("hook-fail-demo")).to_equal(false)
         expect(host.is_active("hook-fail-demo")).to_equal(false)
+        expect(host.find_command("failure.run").command.id).to_equal("")
+        expect(host.extension_leftover_count("hook-fail-demo")).to_equal(before_registrations)
+        expect(host.dispatch_external_command("failure.run", "").status).to_equal("missing")
+        match host.dispatch_command("failure.run", "hi"):
+            case Err(reason):
+                expect(reason).to_equal("extension not active: hook-fail-demo")
+            case Ok(_):
+                fail("refused extension ran its command")
         expect(host.activation_diagnostic_count()).to_equal(before_diag + 1)
-        expect(host.last_activation_diagnostic().contains("hook-fail-demo")).to_equal(true)
+        expect(host.last_activation_diagnostic().contains("boom:hook-fail-demo")).to_equal(true)
+
+        step("Replace the hook and verify lazy activation publishes the command")
+        _hook_calls = 0
+        host.register_activation_hook("hook-fail-demo", _counting_hook)
+        expect(host.activate_command("failure.run")).to_equal(1)
+        expect(host.is_active("hook-fail-demo")).to_equal(true)
+        expect(host.find_command("failure.run").extension_name).to_equal("hook-fail-demo")
+        match host.dispatch_command("failure.run", "hi"):
+            case Ok(out):
+                expect(out).to_equal("pong:hi")
+            case Err(reason):
+                fail(reason)
+        expect(_hook_calls).to_equal(1)
+
+    it "refused replacement keeps its live manifest routes and pending invocation":
+        step("publish the first manifest and admit one external invocation")
+        _hook_calls = 0
+        var host = ExtensionHost.new()
+        var live = sibling_demo_manifest()
+        val kept_command = ExtensionCommand(id: "sibling.keep", title: "Keep", category: "Demo")
+        live.contributes_commands = live.contributes_commands.push(kept_command)
+        host.register_manifest(live, "<live>")
+        host.register_activation_hook("hook-sibling-demo", _counting_hook)
+        host.register_command_handler("hook-sibling-demo", "sibling.ping", "Sibling Ping", sibling_handler)
+        host.register_command_handler("hook-sibling-demo", "sibling.keep", "Keep", sibling_handler)
+        host.register_command_handler("hook-sibling-demo", "sibling.internal", "Internal", sibling_handler)
+        expect(host.activate("hook-sibling-demo")).to_equal(true)
+        expect(host.set_workspace_state("hook-sibling-demo", "kept", "yes")).to_equal(true)
+        val pending = host.dispatch_external_command("sibling.ping", "queued")
+        expect(pending.status).to_equal("pending-runtime")
+        var replacement = sibling_demo_manifest()
+        replacement.contributes_commands = [kept_command, ExtensionCommand(id: "sibling.next", title: "Next", category: "Demo")]
+
+        step("reject candidate hooks without changing the live owner")
+        var attempt = 0
+        while attempt < 3:
+            host.register_activation_hook("hook-sibling-demo", _oversized_failing_hook)
+            host.register_manifest(replacement, "<replacement>")
+            attempt = attempt + 1
+        host.register_manifest(replacement, "<replacement>")
+        expect(host.activation_diagnostic_count()).to_equal(3)
+        expect(host.last_activation_diagnostic()).to_equal(
+            "replacement hook failed for 'hook-sibling-demo': <detail too long>")
+        expect(host.find_extension("hook-sibling-demo").path).to_equal("<live>")
+        expect(host.get_workspace_state("hook-sibling-demo", "kept")).to_equal("yes")
+        expect(host.command_registered("sibling.ping")).to_equal(true)
+        expect(host.command_registered("sibling.next")).to_equal(false)
+        expect(host.pending_invocation_count()).to_equal(1)
+        match host.dispatch_command("sibling.ping", "live"):
+            case Ok(out): expect(out).to_equal("pong:live")
+            case Err(reason): fail(reason)
+
+        step("publish a prepared replacement and cancel the earlier invocation")
+        host.register_activation_hook("hook-sibling-demo", _counting_hook)
+        host.register_manifest(replacement, "<replacement>")
+        expect(host.find_extension("hook-sibling-demo").path).to_equal("<replacement>")
+        expect(host.command_registered("sibling.next")).to_equal(true)
+        expect(host.command_handler_registered("sibling.ping")).to_equal(false)
+        expect(host.command_handler_registered("sibling.keep")).to_equal(true)
+        expect(host.command_handler_registered("sibling.internal")).to_equal(true)
+        expect(host.lifetime_disposable_count("hook-sibling-demo")).to_equal(2)
+        match host.dispatch_command("sibling.ping", "removed"):
+            case Ok(_): fail("removed contribution can still dispatch")
+            case Err(reason): expect(reason).to_equal("no handler registered for command 'sibling.ping'")
+        match host.dispatch_command("sibling.keep", "kept"):
+            case Ok(out): expect(out).to_equal("pong:kept")
+            case Err(reason): fail(reason)
+        match host.dispatch_command("sibling.internal", "internal"):
+            case Ok(out): expect(out).to_equal("pong:internal")
+            case Err(reason): fail(reason)
+        expect(host.pending_invocation_count()).to_equal(0)
+        expect(host.last_runtime_dispatch().invocation_id).to_equal(pending.id)
+        expect(host.last_runtime_dispatch().status).to_equal("cancelled-runtime")
+        expect(_hook_calls).to_equal(2)
 
     it "host stays functional after a failing hook: an unrelated extension still activates and dispatches":
         val host = ExtensionHost.new()

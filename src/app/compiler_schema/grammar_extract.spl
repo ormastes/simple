@@ -224,13 +224,13 @@ fn build_tag_index(sources: [text]) -> TagIndex:
             val trimmed = _strip_comment(raw).trim()
             if trimmed.starts_with("const ") and trimmed.find("=") > 0:
                 val name = _fn_name_of("fn " + trimmed.substring(6, trimmed.byte_len()).trim())
-                if _is_tag_name(name) and seen[name] == nil:
+                if _is_tag_name(name) and not seen.contains(name):
                     seen[name] = 1
                     tags.push(name)
                     val value = _digits_after(trimmed, trimmed.find("=") + 1)
                     if value != "":
                         val vkey = _tag_prefix(name) + ":" + value
-                        if by_value[vkey] == nil:
+                        if not by_value.contains(vkey):
                             by_value[vkey] = name
     var ctor_tag: {text: text} = {}
     # ctor -> first OTHER ctor its body calls, for one-hop inheritance
@@ -246,7 +246,7 @@ fn build_tag_index(sources: [text]) -> TagIndex:
                 continue
             if trimmed.starts_with("fn "):
                 val fname = _fn_name_of(trimmed)
-                if _is_ctor_name(fname) and ctor_tag[fname] == nil:
+                if _is_ctor_name(fname) and not ctor_tag.contains(fname):
                     current_ctor = fname
                 else:
                     current_ctor = ""
@@ -257,26 +257,22 @@ fn build_tag_index(sources: [text]) -> TagIndex:
                     if _is_tag_name(w):
                         resolved = w
                         break
-                    if _is_ctor_name(w) and w != current_ctor and ctor_delegate[current_ctor] == nil:
+                    if _is_ctor_name(w) and w != current_ctor and not ctor_delegate.contains(current_ctor):
                         ctor_delegate[current_ctor] = w
                 if resolved == "":
                     val ap = trimmed.find("_alloc(")
                     if ap > 0:
                         val value = _digits_after(trimmed, ap + 7)
                         if value != "":
-                            val hit = by_value[_tag_prefix(current_ctor) + ":" + value]
-                            if hit != nil:
+                            if val hit = by_value.get(_tag_prefix(current_ctor) + ":" + value):
                                 resolved = hit
                 if resolved != "":
                     ctor_tag[current_ctor] = resolved
                     current_ctor = ""
     for name in ctor_delegate.keys():
-        if ctor_tag[name] == nil:
-            val target = ctor_delegate[name]
-            if target != nil:
-                val inherited = ctor_tag[target]
-                if inherited != nil:
-                    ctor_tag[name] = inherited
+        if not ctor_tag.contains(name):
+            if val inherited = ctor_tag.get(ctor_delegate[name]):
+                ctor_tag[name] = inherited
     TagIndex(_sort_texts(tags), ctor_tag)
 
 # ===== pass 2: productions =====
@@ -341,13 +337,12 @@ fn extract_rows(repo_root: text, path: text, source: text, index: TagIndex, kind
         for w in _words(trimmed):
             if w.starts_with("TOK_"):
                 dispatch = _push_unique(dispatch, w)
-            elif tagset[w] != nil:
+            elif tagset.contains(w):
                 produces = _push_unique(produces, w)
             elif _is_production_name(w):
                 calls = _push_unique(calls, w)
             else:
-                val mapped = index.ctor_tag[w]
-                if mapped != nil:
+                if val mapped = index.ctor_tag.get(w):
                     produces = _push_unique(produces, mapped)
     if in_fn and (kind == "parser" or produces.len() > 0):
         rows.push(ProductionRow(kind: kind, path: rel, line: start_line, name: name, dispatch: _sort_texts(dispatch), produces: _sort_texts(produces), calls: _sort_texts(calls)))
@@ -377,7 +372,7 @@ fn collect_call_sites(source: text) -> [text]:
         if trimmed.starts_with("use ") or trimmed.starts_with("export "):
             continue
         for w in _words(trimmed):
-            if _is_production_name(w) and w != current_fn and seen[w] == nil:
+            if _is_production_name(w) and w != current_fn and not seen.contains(w):
                 seen[w] = 1
                 out.push(w)
     out
@@ -424,33 +419,30 @@ fn build_grammar_model(repo_root: text) -> GrammarModel:
     var reserved: [text] = []
     var stale: [text] = []
     for t in _sort_texts(reserved_map.keys()):
-        val reason = reserved_map[t]
-        if reason == nil:
-            continue
-        reserved.push(t + ": " + reason)
-        if tagset[t] == nil:
+        reserved.push(t + ": " + reserved_map[t])
+        if not tagset.contains(t):
             stale.push("E-GRAMMAR-STALE-RESERVED " + t + ": const no longer declared")
-        elif produced[t] != nil:
+        elif produced.contains(t):
             stale.push("E-GRAMMAR-STALE-RESERVED " + t + ": now stamped by a production")
     var entry: {text: i64} = {}
     for e in GRAMMAR_ENTRY_POINTS:
         entry[e] = 1
-        if declared_names[e] == nil:
+        if not declared_names.contains(e):
             stale.push("E-GRAMMAR-STALE-ENTRY " + e + ": no such production")
-        elif called[e] != nil:
+        elif called.contains(e):
             stale.push("E-GRAMMAR-STALE-ENTRY " + e + ": called inside the scanned roots")
     # Cross-check A: every flat-AST tag must be produced by >=1 row, or be
     # reserved with a reason.
     var orphans: [text] = []
     for t in index.tags:
-        if produced[t] == nil and reserved_map[t] == nil:
+        if not produced.contains(t) and not reserved_map.contains(t):
             orphans.push(t)
     # Cross-check B: a parser production that stamps no tag, is called from
     # nowhere in the scanned roots, and is not a declared entry point is
     # unreachable grammar.
     var dead: [text] = []
     for row in productions:
-        if row.kind == "parser" and row.produces.len() == 0 and called[row.name] == nil and entry[row.name] == nil:
+        if row.kind == "parser" and row.produces.len() == 0 and not called.contains(row.name) and not entry.contains(row.name):
             dead.push(production_id(row))
     GrammarModel(productions, index.tags, _sort_texts(orphans), _sort_texts(dead), reserved, _sort_texts(stale))
 
@@ -505,7 +497,7 @@ fn render_grammar(model: GrammarModel) -> text:
             parts.push("  id: " + id + "\n")
             parts.push("  name: " + row.name + "\n")
             parts.push("  kind: " + row.kind + "\n")
-            if entry[row.name] != nil:
+            if entry.contains(row.name):
                 parts.push("  entry_point: yes\n")
             parts.push("  declared_in: " + row.path + ":{row.line}\n")
             parts.push("  dispatch: " + _join_words(row.dispatch) + "\n")

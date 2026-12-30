@@ -18,24 +18,12 @@
 # @tag: unit, compiler, driver, slim_core, closure
 
 use std.spec
-use compiler.driver.driver_entry_closure_core.{driver_closure_import_specs_v1, driver_resolve_closure_import_v1, driver_closure_native_owner_v1, driver_closure_importer_module_v1, _driver_physical_source_key, _driver_entry_import_dirname}
-use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+use compiler.driver.driver_entry_closure_walk_v1.{driver_entry_closure_walk_v1, DRIVER_CLI_CLOSURE_ROOTS_V1}
 
 # Ceiling: the closure may shrink but must never grow past this (PR #13710).
 val DEFAULT_COMPOSITION_CLOSURE_CEILING = 26 # src/compiler/15.blocks/blocks/default_composition.spl
 
 val CLI_MAIN_CLOSURE_CEILING = 1669 # src/app/cli/main.spl (walk basis 2026-12-06 @a6cac20e541; was 1460 build-attribution, never walk-achievable — walk was 1644 at bdca762c50e)
-
-val CLOSURE_ROOTS = [
-    "src/compositions/kernel_llvm_cranelift",
-    "src/compositions/cuda_disabled",
-    "src/compositions/core_host_slim",
-    "src/compositions/backends_host_only",
-    "src/compiler",
-    "src/app",
-    "src/lib",
-    "src/os"
-]
 
 # Slim P3 build source order (build_p3_sources_str with P4_COMPOSITION=core-host-slim):
 # core_host_slim before backends_host_only and src/compiler, omitting src/os.
@@ -53,38 +41,10 @@ val BOOTSTRAP_ROOTS = [
 fn only_known_unresolved(unresolved: [text]) -> bool:
     unresolved.len() == 1 and unresolved[0] == "type_infer_types"
 
-# Unique physical source files reachable from `entry` (entry included), plus the
-# number of import specs that did not resolve. Same walk as
-# test/01_unit/compiler/bootstrap/closure_walk_parity_spec.spl (native-owner redirect).
+# (files, unresolved specs) of the closure of `entry`, entry included.
 fn slim_closure(entry: text) -> (i64, i64):
-    val (files, unresolved) = slim_closure_walk(entry, CLOSURE_ROOTS)
-    (files.len(), unresolved.len())
-
-fn slim_closure_walk(entry: text, roots: [text]) -> ([text], [text]):
-    var queue: [text] = [entry]
-    var queued: Dict<text, bool> = {}
-    queued[_driver_physical_source_key(entry)] = true
-    var seen: Dict<text, bool> = {}
-    var unresolved: [text] = []
-    var head: i64 = 0
-    while head < queue.len():
-        val current = queue[head]
-        head = head + 1
-        val dir = _driver_entry_import_dirname(current)
-        val module = driver_closure_importer_module_v1(current)
-        for spec in driver_closure_import_specs_v1(current):
-            val spelling = if spec.starts_with(".") and not spec.starts_with(".."): module + spec else: spec
-            if seen.contains_key(dir + "|" + spelling): continue
-            seen[dir + "|" + spelling] = true
-            match driver_resolve_closure_import_v1(spec, roots, dir):
-                case SourceRootResolutionV1.Found(path):
-                    val owner = driver_closure_native_owner_v1(path, spelling, dir)
-                    val key = _driver_physical_source_key(owner)
-                    if not queued.contains_key(key):
-                        queued[key] = true
-                        queue = queue.push(owner)
-                case _: unresolved = unresolved.push(spelling)
-    (queue, unresolved)
+    val walk = driver_entry_closure_walk_v1(entry, DRIVER_CLI_CLOSURE_ROOTS_V1)
+    (walk.files.len(), walk.unresolved.len())
 
 describe "slim-core static closure ratchet":
     it "default_composition closure resolves fully and stays within its ceiling":
@@ -96,7 +56,9 @@ describe "slim-core static closure ratchet":
         expect(count <= DEFAULT_COMPOSITION_CLOSURE_CEILING).to_equal(true)
 
     it "cli main.spl closure stays within its ceiling":
-        val (files, unresolved) = slim_closure_walk("src/app/cli/main.spl", CLOSURE_ROOTS)
+        val walk = driver_entry_closure_walk_v1("src/app/cli/main.spl", DRIVER_CLI_CLOSURE_ROOTS_V1)
+        val files = walk.files
+        val unresolved = walk.unresolved
         print("slim-closure cli_main=" + files.len().to_string() + " unresolved=" + unresolved.len().to_string())
         expect(only_known_unresolved(unresolved)).to_equal(true)
         expect(files.len() > 1).to_equal(true)

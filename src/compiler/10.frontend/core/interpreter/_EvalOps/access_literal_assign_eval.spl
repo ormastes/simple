@@ -6,8 +6,8 @@ use compiler.core.ast.{decl_fn, decl_get, expr_get}
 use compiler.core.ast_expr.{EXPR_FIELD_ACCESS, EXPR_IDENT, EXPR_INDEX, EXPR_RANGE, expr_owner_int, expr_owner_int_set}
 use compiler.core.ast_stmt.{stmt_expr_stmt}
 use compiler.core.interpreter.eval_state.{eval_current_decl_id, eval_had_error, eval_post_call_trap_active, eval_return_value, eval_returning, interp_charge_fuel_step}
-use compiler.core.interpreter.eval.{coverage_owner_file, eval_expr, eval_option_binding_value, eval_set_error, eval_set_error_at}
-use compiler.core.interpreter.eval_tables.{decl_owner_file_set, enum_table_lookup, func_table_lookup, func_table_register, struct_resolve_for_caller}
+use compiler.core.interpreter.eval.{coverage_owner_file, eval_caller_file, eval_expr, eval_option_binding_value, eval_set_error, eval_set_error_at}
+use compiler.core.interpreter.eval_tables.{decl_owner_file_set, enum_table_lookup_in, func_table_lookup, func_table_register, struct_decl_name_for, struct_member_decl, struct_resolve_for_caller}
 use compiler.frontend.core.interpreter.eval_ops.*
 # Core Interpreter — Complex Expression Evaluators
 #
@@ -30,6 +30,7 @@ use compiler.core.interpreter.ops.*
 use compiler.core.interpreter.eval_calls.{val_copy_if_value_struct, val_make_array_snapshot}
 use compiler.core.interpreter.value_places.{eval_mutable_value_place, eval_prepare_value_place}
 use compiler.core.interpreter.resolve.{resolve_is_fast_local}
+use compiler.frontend.core.string_interpolation_expand.{interpolation_region_debug_flags}
 use std.common.string_core.{text_count_non_overlapping}
 
 # Raw O(1) byte read out of the text buffer. Registered for this engine in
@@ -68,6 +69,11 @@ fn _core_eval_trim_matches(s: text, pat: text, from_end: bool) -> text:
         while out.starts_with(pat):
             out = out.substring(pat_bytes, out.byte_len())
     out
+
+fn _eval_text_char_at(src: text, idx: i64) -> text:
+    if idx >= 0 and idx < src.len():
+        return src[idx:idx + 1]
+    ""
 
 fn eval_text_method(receiver: i64, method_name: text, arg_eids: [i64]) -> i64:
     val s = val_get_text(receiver)
@@ -339,53 +345,37 @@ fn eval_text_method(receiver: i64, method_name: text, arg_eids: [i64]) -> i64:
             return val_make_int(s.last_index_of(r_needle))
         return val_make_int(-1)
 
-    # char_at is left BYTE-indexed on purpose: the compiled lanes lower it to
-    # rt_string_char_at, which is `rt_string_new(s->data + index, 1)` -- a raw
-    # one-byte slice (runtime_native.c). The seed disagrees (it uses
-    # `s.chars().nth(idx)`), so char_at is a genuine cross-lane divergence in
-    # its own right, but the split is between the SEED and the RUNTIME, not
-    # something this interpreter introduced -- matching the seed here would
-    # break agreement with native/JIT. Tracked separately in
-    # doc/08_tracking/bug/2026-08-01_interpreter_char_code_at_byte_indexed.md;
-    # do not "fix" one side of it in isolation.
+    # char_at is CODE-POINT indexed across all engines under the 2026-12-30
+    # owner decision (matching len(), s[i], s[a:b], Rust seed/JIT, and both
+    # contract specs). Negative and out-of-range indices return "".
+    # Use the code-point slice `s[i:i + 1]` so runtimes with an ASCII memo
+    # stay linear instead of re-walking UTF-8 in Simple code.
     if method_name == "char_at":
         if arg_eids.len() > 0:
             val ca_idx_val = eval_expr(arg_eids[0])
             if eval_post_call_trap_active(): return -1
             val ca_idx = val_get_int(ca_idx_val)
-            if ca_idx >= 0 and ca_idx < s.len():
-                return val_make_text(s.substring(ca_idx, ca_idx + 1))
-            return val_make_text("")
+            return val_make_text(_eval_text_char_at(s, ca_idx))
         return val_make_text("")
 
-    # Text `at`: bounds-checked byte access returning Option in the FLAT
-    # encoding — a one-byte text is its own `Some`, `nil` is `None`. Deliberately
-    # NOT an alias of `char_at`, and deliberately NOT the seed's semantics:
+    # Text `at`: bounds-checked character access returning Option in the FLAT
+    # encoding — a one-character text is its own `Some`, `nil` is `None`. The
+    # index unit is char_at's, the out-of-range value deliberately is not:
     #
     #   | lane                                | index | out of range |
     #   |-------------------------------------|-------|--------------|
     #   | seed `interpreter_method/string.rs` | char  | `""`         |
     #   |   (`"char_at" | "at"` share one arm)|       |              |
-    #   | C runtime `rt_string_char_at`       | byte  | `nil`        |
-    #   |   (what `s[i]` lowers to via rt_index_get)                  |
+    #   | C runtime `rt_at` on text           | char  | `nil`        |
+    #   |   (through `rt_string_char_at`)     |       |              |
     #   | live array `at` (call_method_eval)  | n/a   | `nil`        |
-    #   | THIS arm                            | byte  | `nil`        |
+    #   | THIS arm                            | char  | `nil`        |
     #
-    # Two properties are being preserved, and they both point the same way:
-    #   1. `.at` is this codebase's bounds-checked Option accessor. Array `.at`
-    #      returns flat-None for an out-of-range index, and 250+ call sites
-    #      `match x.at(i)` as Some/None. An `""` return would make every such
-    #      match take the Some branch on an out-of-range read.
-    #   2. Byte indexing keeps `at` composable with `len` / `index_of` / `slice`
-    #      / `char_at`, which all hand out byte offsets here, and keeps the
-    #      interpreter in agreement with native/JIT, which lower text indexing to
-    #      `rt_string_char_at`. Interpreter/native agreement is the property that
-    #      matters for a compiler lane — the same reasoning recorded on `char_at`
-    #      above and in
-    #      doc/08_tracking/bug/2026-08-01_interpreter_char_code_at_byte_indexed.md.
-    #
-    # So this arm agrees with the runtime on BOTH axes and diverges from the seed
-    # on both. Do not "fix" it toward the seed in isolation. Recorded in
+    # `.at` is this codebase's bounds-checked Option accessor. Array `.at`
+    # returns flat-None for an out-of-range index, and 250+ call sites
+    # `match x.at(i)` as Some/None. An `""` return would make every such match
+    # take the Some branch on an out-of-range read. Do not "fix" it toward the
+    # seed in isolation. Recorded in
     # doc/08_tracking/bug/2026-08-01_interpreter_evalops_export_gaps.md.
     if method_name == "at":
         if arg_eids.len() == 0:
@@ -395,7 +385,7 @@ fn eval_text_method(receiver: i64, method_name: text, arg_eids: [i64]) -> i64:
         if eval_post_call_trap_active(): return -1
         val at_idx = val_get_int(at_idx_val)
         if at_idx >= 0 and at_idx < s.len():
-            return val_make_text(s.substring(at_idx, at_idx + 1))
+            return val_make_text(_eval_text_char_at(s, at_idx))
         return val_make_nil()
 
     if method_name == "parse_int":
@@ -454,12 +444,16 @@ pub fn eval_field_access(eid: i64) -> i64:
     val base_tag = base_node2.tag
     if base_tag == EXPR_IDENT and expr_owner_int(base_eid) < 0:
         val type_name = base_node2.s_val
-        val enum_variants = enum_table_lookup(type_name)
+        val enum_variants = enum_table_lookup_in(eval_caller_file(), type_name)
         if enum_variants != "":
             return eval_enum_variant_access(type_name, field_name)
         # Check for static method reference: Type.method
         val static_fn = type_name + "__" + field_name
-        val static_decl = func_table_lookup(static_fn)
+        val path_struct = struct_resolve_for_caller(eval_caller_file(), type_name)
+        val static_decl = if path_struct >= 0:
+            struct_member_decl(path_struct, struct_decl_name_for(path_struct, type_name), field_name)
+        else:
+            func_table_lookup(static_fn)
         if static_decl >= 0:
             return val_make_function(static_fn, static_decl)
 
@@ -505,13 +499,12 @@ pub fn eval_index_expr(eid: i64) -> i64:
         if not val_is_int(index_val):
             eval_set_error("type error: array index must be int, got " + val_kind_name(val_get_kind(index_val)))
             return -1
-        val idx = val_get_int(index_val)
-        if idx >= 0:
-            val element = val_array_at(base_val, idx)
-            if element != -1: return element
-            # Preserve a stored -1 without reporting an out-of-bounds error.
-            if idx < val_array_len(base_val): return element
-        eval_set_error("array index out of bounds: " + "{idx}")
+        val raw_idx = val_get_int(index_val)
+        val arr_len = val_array_len(base_val)
+        val idx = if raw_idx < 0: arr_len + raw_idx else: raw_idx
+        if idx >= 0 and idx < arr_len:
+            return val_array_at(base_val, idx)
+        eval_set_error("array index out of bounds: index is {raw_idx} but length is {arr_len}")
         return -1
 
     if base_kind == VAL_TEXT:
@@ -519,11 +512,12 @@ pub fn eval_index_expr(eid: i64) -> i64:
         if not val_is_int(index_val):
             eval_set_error("type error: string index must be int, got " + val_kind_name(val_get_kind(index_val)))
             return -1
-        val idx = val_get_int(index_val)
-        if idx >= 0:
-            if idx < s.len():
-                return val_make_text(s[idx])
-        eval_set_error("string index out of bounds: " + "{idx}")
+        val raw_idx = val_get_int(index_val)
+        val slen = s.len()
+        val idx = if raw_idx < 0: slen + raw_idx else: raw_idx
+        if idx >= 0 and idx < slen:
+            return val_make_text(s[idx:idx + 1])
+        eval_set_error("string index out of bounds: index is {raw_idx} but length is {slen}")
         return -1
 
     if base_kind == VAL_STRUCT and val_get_struct_name(base_val) == "__dict":
@@ -792,9 +786,15 @@ pub fn eval_assign_expr(eid: i64) -> i64:
             val_struct_upsert_field(base_val, val_to_text(key_val), new_val)
             return new_val
         if val_is_array(base_val) and val_is_int(key_val):
-            val idx = val_get_int(key_val)
-            if val_array_set(base_val, idx, new_val):
-                return new_val
+            val raw_idx = val_get_int(key_val)
+            val arr_len = val_array_len(base_val)
+            val idx = if raw_idx < 0: arr_len + raw_idx else: raw_idx
+            if idx >= 0 and idx < arr_len:
+                if val_array_set(base_val, idx, new_val):
+                    return new_val
+            else:
+                eval_set_error("array index out of bounds: index is {raw_idx} but length is {arr_len}")
+                return -1
         eval_set_error("invalid index assignment")
         return -1
 
@@ -897,13 +897,11 @@ pub fn eval_compound_assign_expr(eid: i64) -> i64:
 
         if val_is_array(ix_base):
             if val_is_int(ix_key):
-                val ix_i = val_get_int(ix_key)
-                var ix_in_range = false
-                if ix_i >= 0:
-                    if ix_i < val_array_len(ix_base):
-                        ix_in_range = true
-                if ix_in_range == false:
-                    eval_set_error("array index out of bounds: " + "{ix_i}")
+                val ix_raw_i = val_get_int(ix_key)
+                val ix_len = val_array_len(ix_base)
+                val ix_i = if ix_raw_i < 0: ix_len + ix_raw_i else: ix_raw_i
+                if ix_i < 0 or ix_i >= ix_len:
+                    eval_set_error("array index out of bounds: index is {ix_raw_i} but length is {ix_len}")
                     return -1
                 val ix_old = val_array_at(ix_base, ix_i)
                 val ix_rhs = rhs_val
@@ -1020,13 +1018,18 @@ pub fn eval_interpolated_string(eid: i64) -> i64:
     if segments.len() != parts.len() + 1:
         eval_set_error("invalid interpolated string")
         return -1
+    val debug_flags = interpolation_region_debug_flags(node.s_val)
+    val has_debug_flags = debug_flags.len() == parts.len()
     var result_parts: [text] = [segments[0]]
     var i = 0
     while i < parts.len():
         val part_eid = parts[i]
         val part_val = eval_expr(part_eid)
         if eval_post_call_trap_active(): return -1
-        result_parts.push(val_to_text(part_val))
+        if has_debug_flags and debug_flags[i]:
+            result_parts.push(val_to_debug_text(part_val))
+        else:
+            result_parts.push(val_to_text(part_val))
         result_parts.push(segments[i + 1])
         i = i + 1
     val_make_text(result_parts.join(""))

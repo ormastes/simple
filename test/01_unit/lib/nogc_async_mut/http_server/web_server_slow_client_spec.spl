@@ -1,0 +1,61 @@
+"""std.web.http.server sends its whole answer to a client that reads slowly.
+
+It used to close the connection after the first send, however little of the
+answer the socket had taken.
+
+Row: http_worker_ignores_short_sends_2026-12-25."""
+
+use std.spec
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_kill, process_spawn_async}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+fn free_address() -> text:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val address = listener.local_addr().unwrap()
+    listener.close()
+    address
+
+fn connected(address: text) -> TcpStream?:
+    var tries = 0
+    while tries < 300:
+        match TcpStream.connect(address):
+            Ok(client): return Some(client)
+            Err(_): sleep_ms(200)
+        tries = tries + 1
+    None
+
+fn slow_answer(client: TcpStream) -> text:
+    """The end of what arrives for a client that waits before it reads."""
+    client.set_read_timeout(5000)
+    client.write_all("GET /big HTTP/1.1\r\nHost: a\r\n\r\n".bytes())
+    sleep_ms(2000)
+    var length = 0
+    var last: [u8] = []
+    var open = true
+    while open:
+        match client.read(262144):
+            Err(_): open = false
+            Ok(chunk):
+                open = chunk.len() > 0
+                length = length + chunk.len()
+                if open:
+                    last = chunk
+    client.close()
+    val end = last.slice(last.len() - 3, last.len())
+    if length > 6000003 and length < 6001000 and end == "end".bytes(): "whole" else: "{length} bytes, end {end}"
+
+describe "std.web.http.server and a client that reads slowly":
+    it "sends the whole answer":
+        # run() never returns, so the server is a program of its own.
+        val configured = env_get("SIMPLE_BIN") ?? ""
+        val simple = if configured == "": "bin/simple" else: configured
+        val address = free_address()
+        val pid = process_spawn_async("env", ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=interpret", "HTTP_BODY_PORT=" + address.split(":")[1], simple, "run", "test/fixtures/lib/http_request_body/web_server.spl"])
+        expect(pid > 0).to_equal(true)
+        var answer = "no connection"
+        if val client = connected(address):
+            answer = slow_answer(client)
+        val _killed = process_kill(pid)
+        expect(answer).to_equal("whole")

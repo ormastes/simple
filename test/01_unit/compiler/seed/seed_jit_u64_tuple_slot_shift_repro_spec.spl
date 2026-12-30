@@ -1,0 +1,37 @@
+# Reproducer spec for seed_jit_u64_tuple_slot_shifts_signed_2026-12-25
+#
+# Verifies that `>>` of a `u64` extracted from a tuple (`t.0 >> 60u64`,
+# inline `(a, 1u64).0 >> 60u64`, and declared `(u64, u64)`) performs logical
+# unsigned right shift (`ushr`) and produces `15` rather than `-1` in seed JIT.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+val FIXTURE = "test/fixtures/repro/vpclean_r3b/tuple_slot_width.spl"
+
+describe "Seed JIT u64 tuple slot shift reproducer":
+    it "stamps TypeId::U64 on rt_value_as_u64 results in build_vreg_types":
+        val body_rs = file_read("src/compiler_rust/compiler/src/codegen/instr/body.rs")
+        expect(body_rs).to_contain("\"rt_value_as_u64\" => Some(TypeId::U64)")
+
+    it "prints 15 15 15 -2147483648 -2147483648 for tuple_slot_width.spl in strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["run", FIXTURE], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("15 15 15 -2147483648 -2147483648")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_boxed_u64_optional_elem.rs")
+            expect(test_rs).to_contain("fn u64_tuple_slot_shift_right_and_unsigned_ops()")

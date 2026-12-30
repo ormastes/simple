@@ -12,7 +12,7 @@ doc/04_architecture/platform/container/pure_simple_container.md section 4.4.
 
 use std.common.contracts.sosix.containment_v1.{SosixContainFlagV1}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_hardlink, file_clone_extents, file_seal_readonly, secure_temp_dir_raw, file_publish_noreplace_raw,
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_fsync, file_hardlink, file_clone_extents, file_seal_readonly, secure_temp_dir_raw, file_publish_noreplace_raw,
     file_read_regular_no_follow_bounded_bytes, file_write_bytes,
     file_is_regular_no_follow}
 
@@ -28,6 +28,8 @@ fn _sfs_rejected(reason: text) -> SosixFsShareV1:
 pub fn sosix_fs_link_readonly_v1(source: text, destination: text,
         allow_copy: SosixContainFlagV1) -> SosixFsShareV1:
     if source == "" or destination == "":
+        return _sfs_rejected("share-path-empty")
+    if source.contains("\0") or destination.contains("\0"):
         return _sfs_rejected("share-path-empty")
     if source == destination:
         return _sfs_rejected("share-path-same")
@@ -56,7 +58,13 @@ pub fn sosix_fs_link_readonly_v1(source: text, destination: text,
 pub fn sosix_fs_copy_readonly_v1(source: text, destination: text) -> SosixFsShareV1:
     if source == "" or destination == "":
         return _sfs_rejected("share-path-empty")
+    if source.contains("\0") or destination.contains("\0"):
+        return _sfs_rejected("share-path-empty")
+    if source == destination:
+        return _sfs_rejected("share-path-same")
     val norm = destination.replace("\\", "/")
+    if norm.ends_with("/"):
+        return _sfs_rejected("share-destination-parent-missing")
     val slash = norm.last_index_of("/")
     if slash <= 0:
         return _sfs_rejected("share-destination-parent-missing")
@@ -71,10 +79,11 @@ pub fn sosix_fs_copy_readonly_v1(source: text, destination: text) -> SosixFsShar
         return _sfs_rejected("share-copy-stage-failed")
     val staged = stage + "/payload"
     if not file_write_bytes(staged, bytes):
-        dir_remove_all(stage)
+        val _cleaned_fail = dir_remove_all(stage)
         return _sfs_rejected("share-copy-write-failed")
+    val _synced = file_fsync(staged)
     val published = file_publish_noreplace_raw(staged, destination)
-    dir_remove_all(stage)
+    val _cleaned = dir_remove_all(stage)
     if published == 0:
         return _sfs_rejected("share-destination-exists")
     if published != 1:

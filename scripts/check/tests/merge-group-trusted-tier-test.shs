@@ -1,0 +1,135 @@
+#!/bin/sh
+# Replay the required workflow's merge-group route on small committed trees.
+set -eu
+
+scripts=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
+workspace=$(CDPATH= cd -- "$scripts/../.." && pwd -P)
+. "$workspace/scripts/lib/host.shs"
+route=$(awk '
+/^      - name: Run the trusted merge-group gate tier$/ {
+    if (trace) exit 1
+    step = 1
+    next
+}
+step && /^        run: [|]$/ { body = found = 1; next }
+/^      - name: Exercise traceability enforcement on the candidate$/ { trace = 1 }
+body && /^      - / { body = step = 0 }
+body && /^          / { print substr($0, 11) }
+END { exit (!trace || !found) }' "$workspace/.github/workflows/required-gates.yml")
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+repo=$tmp/repo
+mkdir -p "$repo/scripts/check/lib" "$repo/config/check" "$repo/src"
+cp "$scripts/trace-enforce-gate.shs" "$scripts/trace-queue-anchors.shs" \
+    "$scripts/run-trusted-base-gate.shs" "$scripts/run-gate-tier.shs" "$repo/scripts/check/"
+cp "$scripts/lib/gate-clock.shs" "$repo/scripts/check/lib/"
+g() { git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.com -c commit.gpgsign=false "$@"; }
+g init -q
+printf 'ok\n' > "$repo/src/gate-verdict.txt"
+checker=scripts/check/check-queue-fixture.shs
+cat > "$repo/$checker" <<'EOF'
+#!/bin/sh
+set -eu
+test "$1" = "$EXPECTED_RANGE"
+if [ "$(git rev-list --count "$1")" != "$EXPECTED_COMMIT_COUNT" ]; then
+    echo 'queue fixture tier saw incomplete range history' >&2
+    exit 2
+fi
+if ! grep -Fxq ok src/gate-verdict.txt; then
+    echo 'queue fixture tier rejected the candidate data' >&2
+    exit 1
+fi
+echo 'queue fixture tier checked the candidate data'
+EOF
+digest=$(host_sha256_file "$repo/$checker")
+manifest=$repo/config/check/bootstrap_protected_scripts.sdn
+printf 'bootstrap_protected_scripts |path, banner_kind, sha256, syntax_shell|\n    %s, sh, %s, sh\n' \
+    "$checker" "$digest" > "$manifest"
+seal=$(python3 -c 'import sys, zlib; print(f"{zlib.crc32(sys.stdin.buffer.read()):08x}")' < "$manifest")
+: > "$repo/config/check/bootstrap_protected_scripts.crc32_$seal.csm"
+tier_manifest=$repo/config/check/must_check_gates.sdn
+printf 'must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, description|\n    local-queue-fixture, local, true, range, "sh %s {range}", fast-gates, -, "fixture"\n' \
+    "$checker" > "$tier_manifest"
+g add .
+g commit -qm 'base with the trusted tier and one row'
+primary=$(g rev-parse HEAD)
+
+candidate() {
+    g checkout -q --detach "$1"
+    g commit -q --allow-empty -m 'existing queued commit'
+    queued=$(g rev-parse HEAD)
+    g checkout -q --detach "$1"
+    printf '%s\n' "$2" > "$repo/src/gate-verdict.txt"
+    printf '#!/bin/sh\necho "fixture candidate trace is inert"\nexit 0\n' > "$repo/scripts/check/trace-enforce-gate.shs"
+    g add src/gate-verdict.txt scripts/check/trace-enforce-gate.shs
+    g commit -q --allow-empty -m 'candidate payload'
+    g commit -q --allow-empty -m 'later topic commit'
+    g commit -q --allow-empty -m 'topic tip'
+    topic=$(g rev-parse HEAD)
+    g checkout -q --detach "$queued"
+    g merge --no-ff -qm 'combined queue candidate' "$topic"
+    head=$(g rev-parse HEAD)
+    [ "$(g rev-parse HEAD^1)" = "$queued" ]
+    [ "$(g rev-parse HEAD^2)" = "$topic" ]
+    [ "$queued" != "$1" ]
+}
+
+replay() (
+    cd "$1"
+    GITHUB_EVENT_NAME=merge_group GITHUB_WORKSPACE="$1" RUNNER_TEMP="$tmp" GITHUB_SHA="$head" \
+        QUEUE_BASE_SHA="${2-$base}" QUEUE_HEAD_SHA="${3-$head}" \
+        EXPECTED_RANGE="$base..$head" EXPECTED_COMMIT_COUNT="$(g rev-list --count "$base..$head")" sh -e -c "$route"
+)
+
+expect_result() {
+    checked_repo=$1 expected_status=$2 expected_output=$3
+    shift 3
+    status=0
+    replay "$checked_repo" "$@" > "$tmp/log" 2>&1 || status=$?
+    if [ "$status" -ne "$expected_status" ] || ! grep -Fq -- "$expected_output" "$tmp/log"; then
+        printf 'Expected exit %s with %s, got %s\n' "$expected_status" "$expected_output" "$status" >&2
+        cat "$tmp/log" >&2
+        exit 1
+    fi
+}
+
+check_case() {
+    base=$1 result=$2
+    candidate "$base" "$result"
+    expect_result "$repo" "$3" "$4"
+}
+
+check_case "$primary" reject 1 'queue fixture tier rejected the candidate data'
+check_case "$primary" ok 0 'PASS — 1 row(s) checked, 0 failed'
+[ "$(sh "$repo/scripts/check/trace-enforce-gate.shs" --github-event)" = 'fixture candidate trace is inert' ]
+expect_result "$repo" 2 'requires an exact event base SHA' '' "$head"
+expect_result "$repo" 2 'checkout does not match the exact event candidate' "$base" ''
+g tag -a -m 'annotation of an otherwise valid event base' fixture-base-tag "$base"
+base_tag=$(g rev-parse fixture-base-tag)
+expect_result "$repo" 2 'event base is not the exact commit SHA' "$base_tag" "$head"
+
+# The base is reachable through the nearer first parent, but the shallow topic
+# boundary still hides some commits from a range-sensitive BASE row.
+shallow=$tmp/shallow
+g branch hydration-fixture "$head"
+g config uploadpack.allowFilter true
+git clone -q --no-local --depth=3 --single-branch --branch hydration-fixture "$repo" "$shallow"
+[ "$(git -C "$shallow" rev-parse --is-shallow-repository)" = true ]
+git -C "$shallow" merge-base --is-ancestor "$base" "$head"
+[ "$(git -C "$shallow" rev-list --count "$base..$head")" -lt "$(g rev-list --count "$base..$head")" ]
+expect_result "$shallow" 0 'PASS — 1 row(s) checked, 0 failed'
+[ "$(git -C "$shallow" rev-parse --is-shallow-repository)" = false ]
+[ "$(git -C "$shallow" rev-parse HEAD)" = "$head" ]
+
+g checkout -q --detach "$primary"
+g rm -q scripts/check/run-trusted-base-gate.shs
+g commit -qm 'base missing its trusted launcher'
+check_case "$(g rev-parse HEAD)" ok 2 'has no trusted gate launcher'
+
+g checkout -q --detach "$primary"
+printf 'must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, description|\n' > "$tier_manifest"
+g add -- config/check/must_check_gates.sdn
+g commit -qm 'base without any required tier rows'
+check_case "$(g rev-parse HEAD)" ok 2 "tier 'local' selected 0 rows"
+echo 'PASS - merge-group workflow runs and requires the exact BASE-pinned tier'

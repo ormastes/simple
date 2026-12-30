@@ -1,0 +1,2633 @@
+# reason: WebAssembly values are raw IEEE/two's-complement bit slots, opcodes and
+# binary-format indices by specification; a domain newtype per slot would
+# box every value in the Cranelift lowering and invocation boundary.
+#![allow(primitive_api)]
+# Pure-Simple WebAssembly Tier-1 Native Cranelift JIT (todo #716, #22382).
+#
+# Compiles eligible WebAssembly functions in a WasmModule directly to native
+# machine code via the existing Cranelift SFFI bridge
+# (std.nogc_sync_mut.sffi.codegen).
+#
+# Supported in Tier-1 Native Cranelift:
+#   - Full i32/i64 arithmetic, bitwise, shifts, rotates (rotl/rotr), bit counts
+#     (clz/ctz/popcnt), comparisons, wrap/extend (extend8/16/32_s), and fused
+#     superinstructions (0x200..0x20B).
+#   - Full f32/f64 arithmetic (add/sub/mul/div/min/max/copysign), unary ops
+#     (abs/neg/ceil/floor/trunc/nearest/sqrt), comparisons (eq/ne/lt/gt/le/ge),
+#     and conversions (promote/demote, convert_i32/i64_s/u, trapping
+#     trunc_f32/f64_s/u, saturating trunc_sat_f32/f64_s/u, reinterpret).
+#   - Globals (global.get / global.set) synchronized with WasmInstance.globals.
+#   - Linear memory loads (0x28..0x35), stores (0x36..0x3E), and memory.size
+#     (0x3F) with 64-bit overflow-proof bounds checks and dirty-range writeback.
+#   - Structured control flow (block/loop/if/else/br/br_if/br_table/return),
+#     parametric (drop/select/nop), reference checks (ref.null/ref.is_null/
+#     ref.func), direct/recursive calls (0x10), and table dispatch via
+#     call_indirect (0x11) using cranelift_call_indirect.
+#   - One-branch native stack-byte + step-fuel sandbox guard on function entry
+#     and fuel guard on backward branches, plus cooperative non-aborting traps
+#     (unreachable, integer divide by zero, integer overflow, out of bounds
+#     memory access, invalid conversion to integer, undefined element,
+#     uninitialized element, indirect call type mismatch, call stack exhausted,
+#     step budget exceeded).
+#
+# Functions remaining on Tier-0 bytecode interpreter (via
+# `wasm_jit_invoke_or_interp`):
+#   - >8 parameters, multi-value (>1) returns, or >65536 stack slots.
+#   - Imported host calls (WASM_STATUS_HOST_CALL suspend/resume) or
+#     call_indirect over a signature shared by an import or uncompiled callee.
+#   - Dynamic memory.grow (0x40), table.get/table.set (0x25..0x26), and 0xFC
+#     bulk memory/table instructions (0x108..0x111). Mutations made by Tier-0
+#     are observed by subsequent Tier-1 invocations on the same WasmInstance.
+#
+# Cranelift SFFI ABI note:
+#   - `rt_cranelift_call_function_ptr(ptr, _, _)` invokes a 0-arg
+#     `extern "C" fn() -> i64`; each compiled function `li` therefore has
+#     `__wasm_fn_{li}(p0, ..., p_{n-1}) -> i64` plus a 0-arg `__wasm_entry_{li}`
+#     thunk reading arguments from `arg_buf` and establishing `stack_limit`.
+#   - `rt_cranelift_trap` emits a hardware illegal-instruction trap (SIGILL)
+#     with no signal recovery in `rt_cranelift_call_function_ptr`, so all WASM
+#     runtime traps write an exact trap code into `arg_buf` and unwind cleanly
+#     to the Simple caller.
+#   - `std.nogc_sync_mut.sffi.codegen` does not expose dedicated Cranelift IR
+#     wrappers for `fsqrt`/`fmin`/`fmax`/`ceil`/`floor`/`trunc`/`nearest` or
+#     `clz`/`ctz`/`popcnt`/`rotl`/`rotr`; `min`/`max`/`ceil`/`floor`/`trunc`/
+#     `nearest` and integer bit/rotate ops are lowered directly to exact IEEE /
+#     SWAR Cranelift IR, and `sqrt` binds C `libm` `sqrt(f64) -> f64` via
+#     `cranelift_declare_function(..., CL_LINKAGE_IMPORT)`.
+
+use std.nogc_sync_mut.js.wasm.wasm_module.*
+use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_invoke, WASM_STATUS_OK, WASM_STATUS_TRAP}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free, rt_ptr_read_i64, rt_ptr_write_i64}
+use std.nogc_sync_mut.sffi.codegen.*
+
+# Cranelift SFFI type & comparison codes (must match cranelift_sffi.rs).
+val CL_TYPE_I8: i64 = 1
+val CL_TYPE_I16: i64 = 2
+val CL_TYPE_I32: i64 = 3
+val CL_TYPE_I64: i64 = 4
+val CL_TYPE_F32: i64 = 5
+val CL_TYPE_F64: i64 = 6
+
+val CL_CMP_EQ: i64 = 0
+val CL_CMP_NE: i64 = 1
+val CL_CMP_SLT: i64 = 2
+val CL_CMP_SLE: i64 = 3
+val CL_CMP_SGT: i64 = 4
+val CL_CMP_SGE: i64 = 5
+val CL_CMP_ULT: i64 = 6
+val CL_CMP_ULE: i64 = 7
+val CL_CMP_UGT: i64 = 8
+val CL_CMP_UGE: i64 = 9
+
+val CL_FCMP_EQ: i64 = 0
+val CL_FCMP_NE: i64 = 1
+val CL_FCMP_LT: i64 = 2
+val CL_FCMP_LE: i64 = 3
+val CL_FCMP_GT: i64 = 4
+val CL_FCMP_GE: i64 = 5
+
+val CL_TARGET_HOST: i64 = -1
+val CL_CALL_CONV_C: i64 = -1
+val CL_LINKAGE_EXPORT: i64 = 0
+val CL_LINKAGE_IMPORT: i64 = 1
+
+val WASM_JIT_MAX_PARAMS: i64 = 8
+val WASM_JIT_ARG_BUF_BYTES: i64 = 64
+val WASM_JIT_MAX_STACK_SLOTS: i64 = 65536
+val WASM_JIT_MAX_STACK_BYTES: i64 = 1048576
+val WASM_JIT_DEFAULT_MAX_STEPS: i64 = 20000000
+
+val WASM_JIT_I64_MIN: i64 = -9223372036854775807 - 1
+val WASM_JIT_I64_MAX: i64 = 9223372036854775807
+val WASM_JIT_F32_CANON_NAN: i64 = 0x7FC00000
+val WASM_JIT_F64_CANON_NAN: i64 = 0x7FF8000000000000
+
+# Module-owned `arg_buf` / VM context layout (192 bytes, 8-byte aligned i64 slots):
+#   0..64 : args[0..7]
+val VMCTX_TRAP_OFF: i64 = 64
+val VMCTX_FUEL_OFF: i64 = 72
+val VMCTX_STACK_LIMIT_OFF: i64 = 80
+val VMCTX_MEM_PTR_OFF: i64 = 88
+val VMCTX_MEM_LEN_OFF: i64 = 96
+val VMCTX_DIRTY_LO_OFF: i64 = 104
+val VMCTX_DIRTY_HI_OFF: i64 = 112
+val VMCTX_GLOBALS_PTR_OFF: i64 = 120
+val VMCTX_TABLES_DIR_OFF: i64 = 128
+val VMCTX_OWNED_MEM_BUF_OFF: i64 = 136
+val VMCTX_OWNED_MEM_CAP_OFF: i64 = 144
+val VMCTX_MEM_NZ_LO_WI_OFF: i64 = 152
+val VMCTX_MEM_NZ_HI_WI_OFF: i64 = 160
+val VMCTX_OWNED_TAB_BUF_OFF: i64 = 168
+val VMCTX_OWNED_TAB_CAP_OFF: i64 = 176
+val WASM_JIT_VMCTX_BYTES: i64 = 192
+
+# Cooperative trap codes stored at [arg_buf + VMCTX_TRAP_OFF].
+val WASM_JIT_TRAP_NONE: i64 = 0
+val WASM_JIT_TRAP_UNREACHABLE: i64 = 1
+val WASM_JIT_TRAP_DIV_ZERO: i64 = 2
+val WASM_JIT_TRAP_INT_OVERFLOW: i64 = 3
+val WASM_JIT_TRAP_MEM_OOB: i64 = 4
+val WASM_JIT_TRAP_INVALID_CONV: i64 = 5
+val WASM_JIT_TRAP_UNDEFINED_ELEM: i64 = 6
+val WASM_JIT_TRAP_UNINIT_ELEM: i64 = 7
+val WASM_JIT_TRAP_INDIRECT_TYPE: i64 = 8
+val WASM_JIT_TRAP_CALL_STACK: i64 = 9
+val WASM_JIT_TRAP_STEP_BUDGET: i64 = 10
+
+# Superinstruction opcodes (must match wasm_decode.spl / wasm_exec.spl).
+val WASM_SOP_LGET2_IADD: i64 = 0x200
+val WASM_SOP_LGET2_ISUB: i64 = 0x201
+val WASM_SOP_LGET2_IMUL: i64 = 0x202
+val WASM_SOP_LGET2_IADD_LSET: i64 = 0x203
+val WASM_SOP_LGET2_ISUB_LSET: i64 = 0x204
+val WASM_SOP_LGET2_IMUL_LSET: i64 = 0x205
+val WASM_SOP_LGET_ICONST_IADD: i64 = 0x206
+val WASM_SOP_LGET_ICONST_ISUB: i64 = 0x207
+val WASM_SOP_LGET_ICONST_IADD_LSET: i64 = 0x208
+val WASM_SOP_LGET_ICONST_ISUB_LSET: i64 = 0x209
+val WASM_SOP_CMP2_BR_IF: i64 = 0x20A
+val WASM_SOP_CMP_CONST_BR_IF: i64 = 0x20B
+
+fn _jit_trap_message(code: i64) -> text:
+    if code == WASM_JIT_TRAP_NONE:
+        return ""
+    if code == WASM_JIT_TRAP_UNREACHABLE:
+        return "unreachable"
+    if code == WASM_JIT_TRAP_DIV_ZERO:
+        return "integer divide by zero"
+    if code == WASM_JIT_TRAP_INT_OVERFLOW:
+        return "integer overflow"
+    if code == WASM_JIT_TRAP_MEM_OOB:
+        return "out of bounds memory access"
+    if code == WASM_JIT_TRAP_INVALID_CONV:
+        return "invalid conversion to integer"
+    if code == WASM_JIT_TRAP_UNDEFINED_ELEM:
+        return "undefined element"
+    if code == WASM_JIT_TRAP_UNINIT_ELEM:
+        return "uninitialized element"
+    if code == WASM_JIT_TRAP_INDIRECT_TYPE:
+        return "indirect call type mismatch"
+    if code == WASM_JIT_TRAP_CALL_STACK:
+        return "call stack exhausted"
+    if code == WASM_JIT_TRAP_STEP_BUDGET:
+        return "step budget exceeded"
+    "trap"
+
+pub fn wasm_jit_available() -> bool:
+    cranelift_runtime_available_v1()
+
+class WasmJitModule:
+    module_handle: i64
+    arg_buf: i64
+    globals_buf: i64
+    tables_dir_buf: i64
+    zero_fn_ptr: i64
+    func_import_count: i64
+    entry_ptrs: [i64]
+    fn_ptrs: [i64]
+    compiled_count: i64
+    result_counts: [i64]
+    param_counts: [i64]
+    max_steps: i64
+    uses_mem: [bool]
+    uses_globals: [bool]
+    uses_tables: [bool]
+    global_mutable: [bool]
+    table_count: i64
+    func_canon_types: [i64]
+
+    static fn empty(nimp: i64, nfuncs: i64) -> WasmJitModule:
+        var ptrs: [i64] = []
+        var fptrs: [i64] = []
+        var rcounts: [i64] = []
+        var pcounts: [i64] = []
+        var umem: [bool] = []
+        var uglob: [bool] = []
+        var utab: [bool] = []
+        var i = 0
+        while i < nfuncs:
+            ptrs.push(0)
+            fptrs.push(0)
+            rcounts.push(0)
+            pcounts.push(0)
+            umem.push(false)
+            uglob.push(false)
+            utab.push(false)
+            i = i + 1
+        WasmJitModule(
+            module_handle: 0,
+            arg_buf: 0,
+            globals_buf: 0,
+            tables_dir_buf: 0,
+            zero_fn_ptr: 0,
+            func_import_count: nimp,
+            entry_ptrs: ptrs,
+            fn_ptrs: fptrs,
+            compiled_count: 0,
+            result_counts: rcounts,
+            param_counts: pcounts,
+            max_steps: WASM_JIT_DEFAULT_MAX_STEPS,
+            uses_mem: umem,
+            uses_globals: uglob,
+            uses_tables: utab,
+            global_mutable: [],
+            table_count: 0,
+            func_canon_types: []
+        )
+
+    fn is_compiled(func_index: i64) -> bool:
+        val li = func_index - self.func_import_count
+        if li < 0 or li >= self.entry_ptrs.len():
+            return false
+        self.entry_ptrs[li] != 0
+
+    fn needs_instance(func_index: i64) -> bool:
+        val li = func_index - self.func_import_count
+        if li < 0 or li >= self.entry_ptrs.len():
+            return true
+        self.uses_mem[li] or self.uses_globals[li] or self.uses_tables[li]
+
+fn _is_jit_valtype(t: i64) -> bool:
+    t == WASM_T_I32 or t == WASM_T_I64 or t == WASM_T_F32 or t == WASM_T_F64 or t == WASM_T_FUNCREF or t == WASM_T_EXTERNREF
+
+fn _jit_same_func_type(a: WasmFuncType, b: WasmFuncType) -> bool:
+    if a.params.len() != b.params.len() or a.results.len() != b.results.len():
+        return false
+    var i = 0
+    while i < a.params.len():
+        if a.params[i] != b.params[i]:
+            return false
+        i = i + 1
+    i = 0
+    while i < a.results.len():
+        if a.results[i] != b.results[i]:
+            return false
+        i = i + 1
+    true
+
+fn _jit_canon_types(m: WasmModule) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < m.types.len():
+        var canon = i
+        var j = 0
+        while j < i:
+            if _jit_same_func_type(m.types[i], m.types[j]):
+                canon = out[j]
+                break
+            j = j + 1
+        out.push(canon)
+        i = i + 1
+    out
+
+fn _op_width_at(code: [i64], pc: i64) -> i64:
+    val op = code[pc]
+    if op == 0x0E:
+        if pc + 1 >= code.len():
+            return -1
+        val cnt = code[pc + 1]
+        if cnt < 0 or cnt > 4096:
+            return -1
+        return 2 + (cnt + 1) * 3
+    if op == 0x11:
+        return 3
+    if op == 0x04 or op == 0x05 or op == 0x10 or (op >= 0x20 and op <= 0x24) or (op >= 0x28 and op <= 0x3E) or op == 0x41 or op == 0x42:
+        return 2
+    if op == 0x0C or op == 0x0D:
+        return 4
+    if op >= WASM_SOP_LGET2_IADD and op <= WASM_SOP_LGET2_IMUL:
+        return 3
+    if op >= WASM_SOP_LGET2_IADD_LSET and op <= WASM_SOP_LGET2_IMUL_LSET:
+        return 4
+    if op == WASM_SOP_LGET_ICONST_IADD or op == WASM_SOP_LGET_ICONST_ISUB:
+        return 3
+    if op == WASM_SOP_LGET_ICONST_IADD_LSET or op == WASM_SOP_LGET_ICONST_ISUB_LSET:
+        return 4
+    if op == WASM_SOP_CMP2_BR_IF or op == WASM_SOP_CMP_CONST_BR_IF:
+        return 7
+    if op == 0x00 or op == 0x01 or op == 0x0F or op == 0x1A or op == 0x1B or op == 0x3F or op == 0xD1:
+        return 1
+    if op >= 0x45 and op <= 0xC4:
+        return 1
+    if op >= 0x100 and op <= 0x107:
+        return 1
+    -1
+
+fn _is_unary_1_to_1(op: i64) -> bool:
+    if op == 0x45 or op == 0x50 or op == 0xD1:
+        return true
+    if op >= 0x67 and op <= 0x69:
+        return true
+    if op >= 0x79 and op <= 0x7B:
+        return true
+    if op >= 0x8B and op <= 0x91:
+        return true
+    if op >= 0x99 and op <= 0x9F:
+        return true
+    if op >= 0xA7 and op <= 0xC4:
+        return true
+    if op >= 0x100 and op <= 0x107:
+        return true
+    false
+
+fn _is_binary_2_to_1(op: i64) -> bool:
+    if op >= 0x46 and op <= 0x4F:
+        return true
+    if op >= 0x51 and op <= 0x66:
+        return true
+    if op >= 0x6A and op <= 0x78:
+        return true
+    if op >= 0x7C and op <= 0x8A:
+        return true
+    if op >= 0x92 and op <= 0x98:
+        return true
+    if op >= 0xA0 and op <= 0xA6:
+        return true
+    false
+
+fn _cmp_code(op: i64) -> i64:
+    if op == 0x46 or op == 0x51:
+        return CL_CMP_EQ
+    if op == 0x47 or op == 0x52:
+        return CL_CMP_NE
+    if op == 0x48 or op == 0x53:
+        return CL_CMP_SLT
+    if op == 0x49 or op == 0x54:
+        return CL_CMP_ULT
+    if op == 0x4A or op == 0x55:
+        return CL_CMP_SGT
+    if op == 0x4B or op == 0x56:
+        return CL_CMP_UGT
+    if op == 0x4C or op == 0x57:
+        return CL_CMP_SLE
+    if op == 0x4D or op == 0x58:
+        return CL_CMP_ULE
+    if op == 0x4E or op == 0x59:
+        return CL_CMP_SGE
+    if op == 0x4F or op == 0x5A:
+        return CL_CMP_UGE
+    -1
+
+fn _fcmp_code(op: i64) -> i64:
+    if op == 0x5B or op == 0x61:
+        return CL_FCMP_EQ
+    if op == 0x5C or op == 0x62:
+        return CL_FCMP_NE
+    if op == 0x5D or op == 0x63:
+        return CL_FCMP_LT
+    if op == 0x5E or op == 0x64:
+        return CL_FCMP_GT
+    if op == 0x5F or op == 0x65:
+        return CL_FCMP_LE
+    if op == 0x60 or op == 0x66:
+        return CL_FCMP_GE
+    -1
+
+fn _is_i32_unsigned_cmp(op: i64) -> bool:
+    op == 0x49 or op == 0x4B or op == 0x4D or op == 0x4F
+
+fn _mem_access_width(op: i64) -> i64:
+    if op == 0x29 or op == 0x2B or op == 0x37 or op == 0x39:
+        return 8
+    if op == 0x28 or op == 0x2A or op == 0x34 or op == 0x35 or op == 0x36 or op == 0x38 or op == 0x3E:
+        return 4
+    if op == 0x2E or op == 0x2F or op == 0x32 or op == 0x33 or op == 0x3B or op == 0x3D:
+        return 2
+    1
+
+fn _func_type_eligible(ft: WasmFuncType) -> bool:
+    if ft.params.len() > WASM_JIT_MAX_PARAMS or ft.results.len() > 1:
+        return false
+    var i = 0
+    while i < ft.params.len():
+        if not _is_jit_valtype(ft.params[i]):
+            return false
+        i = i + 1
+    i = 0
+    while i < ft.results.len():
+        if not _is_jit_valtype(ft.results[i]):
+            return false
+        i = i + 1
+    true
+
+# Returns true iff signature and stack-slot bounds are eligible for Tier-1.
+fn _sig_eligible(m: WasmModule, li: i64) -> bool:
+    if li < 0 or li >= m.funcs.len():
+        return false
+    val f = m.funcs[li]
+    if f.type_index < 0 or f.type_index >= m.types.len():
+        return false
+    if f.param_count < 0 or f.param_count > WASM_JIT_MAX_PARAMS:
+        return false
+    if f.result_count < 0 or f.result_count > 1:
+        return false
+    if f.local_count < f.param_count or f.local_count < 0 or f.max_height < 0 or f.code.len() <= 0:
+        return false
+    if f.local_count > WASM_JIT_MAX_STACK_SLOTS or f.max_height > WASM_JIT_MAX_STACK_SLOTS:
+        return false
+    if f.local_count + f.max_height + 2 > WASM_JIT_MAX_STACK_SLOTS:
+        return false
+    _func_type_eligible(m.types[f.type_index])
+
+# Static BFS analysis computing stack height at every reachable PC and
+# collecting basic-block leaders. Returns (ok, sp_at, is_leader).
+fn _analyze_func(m: WasmModule, li: i64) -> (bool, [i64], [bool]):
+    val f = m.funcs[li]
+    val code = f.code
+    val n = code.len()
+    val nimp = m.func_import_count
+    var sp_at: [i64] = []
+    var is_leader: [bool] = []
+    var i = 0
+    while i < n:
+        sp_at.push(-1)
+        is_leader.push(false)
+        i = i + 1
+    if n <= 0 or f.local_count < 0 or f.max_height < 0:
+        return (false, sp_at, is_leader)
+    if f.local_count > WASM_JIT_MAX_STACK_SLOTS or f.max_height > WASM_JIT_MAX_STACK_SLOTS:
+        return (false, sp_at, is_leader)
+    val max_slot = f.local_count + f.max_height + 2
+    if max_slot <= 0 or max_slot > WASM_JIT_MAX_STACK_SLOTS:
+        return (false, sp_at, is_leader)
+
+    var queue_pc: [i64] = [0]
+    var queue_sp: [i64] = [f.local_count]
+    sp_at[0] = f.local_count
+    is_leader[0] = true
+    var qh = 0
+    while qh < queue_pc.len():
+        val pc = queue_pc[qh]
+        val sp = queue_sp[qh]
+        qh = qh + 1
+        if pc < 0 or pc >= n:
+            return (false, sp_at, is_leader)
+        val op = code[pc]
+        val w = _op_width_at(code, pc)
+        if w <= 0 or pc + w > n:
+            return (false, sp_at, is_leader)
+
+        var fall = -1
+        var fall_sp = sp
+        var br_tgt = -1
+        var br_sp = -1
+
+        if op == 0x00:
+            fall = -1
+        elif op == 0x01:
+            fall = pc + 1
+        elif op == 0x20 or op == 0x41 or op == 0x42:
+            if op == 0x20:
+                val lidx = code[pc + 1]
+                if lidx < 0 or lidx >= f.local_count:
+                    return (false, sp_at, is_leader)
+            fall = pc + 2
+            fall_sp = sp + 1
+        elif op == 0x21:
+            val lidx = code[pc + 1]
+            if lidx < 0 or lidx >= f.local_count or sp - 1 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 2
+            fall_sp = sp - 1
+        elif op == 0x22:
+            val lidx = code[pc + 1]
+            if lidx < 0 or lidx >= f.local_count or sp - 1 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 2
+            fall_sp = sp
+        elif op == 0x23:
+            val gidx = code[pc + 1]
+            if gidx < 0 or gidx >= m.globals.len() or not _is_jit_valtype(m.globals[gidx].value_type):
+                return (false, sp_at, is_leader)
+            fall = pc + 2
+            fall_sp = sp + 1
+        elif op == 0x24:
+            val gidx = code[pc + 1]
+            if gidx < 0 or gidx >= m.globals.len() or not m.globals[gidx].mutable or not _is_jit_valtype(m.globals[gidx].value_type):
+                return (false, sp_at, is_leader)
+            if sp - 1 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 2
+            fall_sp = sp - 1
+        elif op >= 0x28 and op <= 0x35:
+            val off = code[pc + 1]
+            if not m.has_memory or off < 0 or off > 0xFFFFFFFF or sp - 1 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 2
+            fall_sp = sp
+        elif op >= 0x36 and op <= 0x3E:
+            val off = code[pc + 1]
+            if not m.has_memory or off < 0 or off > 0xFFFFFFFF or sp - 2 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 2
+            fall_sp = sp - 2
+        elif op == 0x3F:
+            if not m.has_memory:
+                return (false, sp_at, is_leader)
+            fall = pc + 1
+            fall_sp = sp + 1
+        elif op == 0x1A:
+            if sp - 1 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 1
+            fall_sp = sp - 1
+        elif op == 0x1B:
+            if sp - 3 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 1
+            fall_sp = sp - 2
+        elif _is_unary_1_to_1(op):
+            if sp - 1 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 1
+            fall_sp = sp
+        elif _is_binary_2_to_1(op):
+            if sp - 2 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 1
+            fall_sp = sp - 1
+        elif op >= WASM_SOP_LGET2_IADD and op <= WASM_SOP_LGET2_IMUL:
+            if code[pc + 1] < 0 or code[pc + 1] >= f.local_count or code[pc + 2] < 0 or code[pc + 2] >= f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 3
+            fall_sp = sp + 1
+        elif op >= WASM_SOP_LGET2_IADD_LSET and op <= WASM_SOP_LGET2_IMUL_LSET:
+            if code[pc + 1] < 0 or code[pc + 1] >= f.local_count or code[pc + 2] < 0 or code[pc + 2] >= f.local_count or code[pc + 3] < 0 or code[pc + 3] >= f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 4
+            fall_sp = sp
+        elif op == WASM_SOP_LGET_ICONST_IADD or op == WASM_SOP_LGET_ICONST_ISUB:
+            if code[pc + 1] < 0 or code[pc + 1] >= f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 3
+            fall_sp = sp + 1
+        elif op == WASM_SOP_LGET_ICONST_IADD_LSET or op == WASM_SOP_LGET_ICONST_ISUB_LSET:
+            if code[pc + 1] < 0 or code[pc + 1] >= f.local_count or code[pc + 3] < 0 or code[pc + 3] >= f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 4
+            fall_sp = sp
+        elif op == 0x04:
+            if sp - 1 < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 2
+            fall_sp = sp - 1
+            br_tgt = code[pc + 1]
+            br_sp = sp - 1
+            if fall >= n or br_tgt < 0 or br_tgt >= n:
+                return (false, sp_at, is_leader)
+            is_leader[fall] = true
+            is_leader[br_tgt] = true
+        elif op == 0x05:
+            br_tgt = code[pc + 1]
+            br_sp = sp
+            if br_tgt < 0 or br_tgt >= n:
+                return (false, sp_at, is_leader)
+            is_leader[br_tgt] = true
+        elif op == 0x0C:
+            val tgt = code[pc + 1]
+            val arity = code[pc + 2]
+            val dst = code[pc + 3]
+            if arity < 0 or sp - arity < f.local_count or dst < f.local_count or tgt < 0 or tgt >= n:
+                return (false, sp_at, is_leader)
+            br_tgt = tgt
+            br_sp = dst + arity
+            is_leader[br_tgt] = true
+        elif op == 0x0D:
+            val tgt = code[pc + 1]
+            val arity = code[pc + 2]
+            val dst = code[pc + 3]
+            if sp - 1 < f.local_count or arity < 0 or sp - 1 - arity < f.local_count or dst < f.local_count or tgt < 0 or tgt >= n:
+                return (false, sp_at, is_leader)
+            fall = pc + 4
+            fall_sp = sp - 1
+            br_tgt = tgt
+            br_sp = dst + arity
+            if fall >= n:
+                return (false, sp_at, is_leader)
+            is_leader[fall] = true
+            is_leader[br_tgt] = true
+        elif op == 0x0E:
+            val cnt = code[pc + 1]
+            if sp - 1 < f.local_count:
+                return (false, sp_at, is_leader)
+            var k = 0
+            while k <= cnt:
+                val base_idx = pc + 2 + k * 3
+                val tgt = code[base_idx]
+                val arity = code[base_idx + 1]
+                val dst = code[base_idx + 2]
+                val tsp = dst + arity
+                if arity < 0 or (sp - 1) - arity < f.local_count or dst < f.local_count or tgt < 0 or tgt >= n or tsp < f.local_count or tsp >= max_slot:
+                    return (false, sp_at, is_leader)
+                is_leader[tgt] = true
+                if sp_at[tgt] < 0:
+                    sp_at[tgt] = tsp
+                    queue_pc.push(tgt)
+                    queue_sp.push(tsp)
+                elif sp_at[tgt] != tsp:
+                    return (false, sp_at, is_leader)
+                k = k + 1
+        elif op == WASM_SOP_CMP2_BR_IF or op == WASM_SOP_CMP_CONST_BR_IF:
+            val cmp_op = code[pc + 1]
+            val la = code[pc + 2]
+            val lb = code[pc + 3]
+            val tgt = code[pc + 4]
+            val arity = code[pc + 5]
+            val dst = code[pc + 6]
+            if _cmp_code(cmp_op) < 0 or la < 0 or la >= f.local_count:
+                return (false, sp_at, is_leader)
+            if op == WASM_SOP_CMP2_BR_IF and (lb < 0 or lb >= f.local_count):
+                return (false, sp_at, is_leader)
+            if arity < 0 or sp - arity < f.local_count or dst < f.local_count or tgt < 0 or tgt >= n:
+                return (false, sp_at, is_leader)
+            fall = pc + 7
+            fall_sp = sp
+            br_tgt = tgt
+            br_sp = dst + arity
+            if fall >= n:
+                return (false, sp_at, is_leader)
+            is_leader[fall] = true
+            is_leader[br_tgt] = true
+        elif op == 0x0F:
+            if sp - f.result_count < f.local_count:
+                return (false, sp_at, is_leader)
+        elif op == 0x10:
+            val callee = code[pc + 1]
+            val ci = callee - nimp
+            if ci < 0 or ci >= m.funcs.len():
+                return (false, sp_at, is_leader)
+            val cf = m.funcs[ci]
+            if sp - cf.param_count < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 2
+            fall_sp = sp - cf.param_count + cf.result_count
+        elif op == 0x11:
+            val ti = code[pc + 1]
+            val tab = code[pc + 2]
+            if ti < 0 or ti >= m.types.len() or tab < 0 or tab >= m.tables.len():
+                return (false, sp_at, is_leader)
+            val ft = m.types[ti]
+            if not _func_type_eligible(ft):
+                return (false, sp_at, is_leader)
+            if sp - (1 + ft.params.len()) < f.local_count:
+                return (false, sp_at, is_leader)
+            fall = pc + 3
+            fall_sp = sp - 1 - ft.params.len() + ft.results.len()
+        else:
+            return (false, sp_at, is_leader)
+
+        if fall >= 0:
+            if fall >= n or fall_sp < f.local_count or fall_sp >= max_slot:
+                return (false, sp_at, is_leader)
+            if sp_at[fall] < 0:
+                sp_at[fall] = fall_sp
+                queue_pc.push(fall)
+                queue_sp.push(fall_sp)
+            elif sp_at[fall] != fall_sp:
+                return (false, sp_at, is_leader)
+        if br_tgt >= 0:
+            if br_tgt >= n or br_sp < f.local_count or br_sp >= max_slot:
+                return (false, sp_at, is_leader)
+            if sp_at[br_tgt] < 0:
+                sp_at[br_tgt] = br_sp
+                queue_pc.push(br_tgt)
+                queue_sp.push(br_sp)
+            elif sp_at[br_tgt] != br_sp:
+                return (false, sp_at, is_leader)
+
+    (true, sp_at, is_leader)
+
+# Computes fixpoint eligibility across direct calls (0x10) and table calls
+# (0x11) so callers of imported or ineligible targets remain on Tier-0.
+fn _compute_eligibility(m: WasmModule, canon_types: [i64]) -> ([bool], [[i64]], [[bool]]):
+    val nf = m.funcs.len()
+    val nimp = m.func_import_count
+    var eligible: [bool] = []
+    var all_sp: [[i64]] = []
+    var all_ldr: [[bool]] = []
+    var li = 0
+    while li < nf:
+        var ok = _sig_eligible(m, li)
+        var sp_at: [i64] = []
+        var is_ldr: [bool] = []
+        if ok:
+            val (ana_ok, s, l) = _analyze_func(m, li)
+            ok = ana_ok
+            sp_at = s
+            is_ldr = l
+        eligible.push(ok)
+        all_sp.push(sp_at)
+        all_ldr.push(is_ldr)
+        li = li + 1
+
+    var changed = true
+    while changed:
+        changed = false
+        li = 0
+        while li < nf:
+            if eligible[li]:
+                val code = m.funcs[li].code
+                val sp_at = all_sp[li]
+                var pc = 0
+                while pc < code.len():
+                    if sp_at[pc] >= 0:
+                        val op = code[pc]
+                        val w = _op_width_at(code, pc)
+                        if w <= 0 or pc + w > code.len():
+                            eligible[li] = false
+                            changed = true
+                            break
+                        if op == 0x10:
+                            val ci = code[pc + 1] - nimp
+                            if ci < 0 or ci >= nf or not eligible[ci]:
+                                eligible[li] = false
+                                changed = true
+                                break
+                        elif op == 0x11:
+                            val expected_ct = canon_types[code[pc + 1]]
+                            var ct_ok = true
+                            var imp_i = 0
+                            while imp_i < nimp:
+                                if canon_types[m.func_type_indices[imp_i]] == expected_ct:
+                                    ct_ok = false
+                                    break
+                                imp_i = imp_i + 1
+                            if ct_ok:
+                                var cj = 0
+                                while cj < nf:
+                                    if canon_types[m.func_type_indices[nimp + cj]] == expected_ct and not eligible[cj]:
+                                        ct_ok = false
+                                        break
+                                    cj = cj + 1
+                            if not ct_ok:
+                                eligible[li] = false
+                                changed = true
+                                break
+                    pc = pc + 1
+            li = li + 1
+    (eligible, all_sp, all_ldr)
+
+class WasmJitTraits:
+    uses_mem: [bool]
+    uses_globals: [bool]
+    uses_tables: [bool]
+    any_sqrt: bool
+    any_mem: bool
+
+fn _compute_traits(m: WasmModule, eligible: [bool], all_sp: [[i64]], canon_types: [i64]) -> WasmJitTraits:
+    val nf = m.funcs.len()
+    val nimp = m.func_import_count
+    var umem: [bool] = []
+    var uglob: [bool] = []
+    var utab: [bool] = []
+    var hcalls: [bool] = []
+    var any_sqrt = false
+    var any_mem = false
+
+    var li = 0
+    while li < nf:
+        var fm = false
+        var fg = false
+        var ft = false
+        var fc = false
+        if eligible[li]:
+            val code = m.funcs[li].code
+            val sp_at = all_sp[li]
+            var pc = 0
+            while pc < code.len():
+                if sp_at[pc] >= 0:
+                    val op = code[pc]
+                    if op >= 0x28 and op <= 0x3F:
+                        fm = true
+                        any_mem = true
+                    elif op == 0x23 or op == 0x24:
+                        fg = true
+                    elif op == 0x11:
+                        ft = true
+                        fc = true
+                    elif op == 0x10:
+                        fc = true
+                    elif op == 0x91 or op == 0x9F:
+                        any_sqrt = true
+                pc = pc + 1
+        umem.push(fm)
+        uglob.push(fg)
+        utab.push(ft)
+        hcalls.push(fc)
+        li = li + 1
+
+    var changed = true
+    while changed:
+        changed = false
+        li = 0
+        while li < nf:
+            if eligible[li] and hcalls[li]:
+                val code = m.funcs[li].code
+                val sp_at = all_sp[li]
+                var pc = 0
+                while pc < code.len():
+                    if sp_at[pc] >= 0:
+                        val op = code[pc]
+                        if op == 0x10:
+                            val ci = code[pc + 1] - nimp
+                            if ci >= 0 and ci < nf:
+                                if umem[ci] and not umem[li]:
+                                    umem[li] = true
+                                    changed = true
+                                if uglob[ci] and not uglob[li]:
+                                    uglob[li] = true
+                                    changed = true
+                                if utab[ci] and not utab[li]:
+                                    utab[li] = true
+                                    changed = true
+                        elif op == 0x11:
+                            val expected_ct = canon_types[code[pc + 1]]
+                            var cj = 0
+                            while cj < nf:
+                                if canon_types[m.func_type_indices[nimp + cj]] == expected_ct:
+                                    if umem[cj] and not umem[li]:
+                                        umem[li] = true
+                                        changed = true
+                                    if uglob[cj] and not uglob[li]:
+                                        uglob[li] = true
+                                        changed = true
+                                    if utab[cj] and not utab[li]:
+                                        utab[li] = true
+                                        changed = true
+                                cj = cj + 1
+                    pc = pc + 1
+            li = li + 1
+
+    WasmJitTraits(
+        uses_mem: umem,
+        uses_globals: uglob,
+        uses_tables: utab,
+        any_sqrt: any_sqrt,
+        any_mem: any_mem
+    )
+
+fn _slot_load(ctx: i64, base: i64, idx: i64) -> i64:
+    cranelift_load(ctx, CL_TYPE_I64, base, idx * 8)
+
+fn _slot_store(ctx: i64, base: i64, idx: i64, val_id: i64):
+    cranelift_store(ctx, val_id, base, idx * 8)
+
+fn _wrap32_ir(ctx: i64, v: i64) -> i64:
+    val r32 = cranelift_ireduce(ctx, CL_TYPE_I32, v)
+    cranelift_sextend(ctx, CL_TYPE_I64, r32)
+
+fn _u32_ir(ctx: i64, v: i64) -> i64:
+    val mask = cranelift_iconst(ctx, CL_TYPE_I64, 0xFFFFFFFF)
+    cranelift_band(ctx, v, mask)
+
+fn _slot_to_f32(ctx: i64, slot_v: i64) -> i64:
+    val r32 = cranelift_ireduce(ctx, CL_TYPE_I32, slot_v)
+    cranelift_bitcast(ctx, CL_TYPE_F32, r32)
+
+fn _f32_to_slot(ctx: i64, fv: i64) -> i64:
+    val b32 = cranelift_bitcast(ctx, CL_TYPE_I32, fv)
+    cranelift_uextend(ctx, CL_TYPE_I64, b32)
+
+fn _slot_to_f64(ctx: i64, slot_v: i64) -> i64:
+    cranelift_bitcast(ctx, CL_TYPE_F64, slot_v)
+
+fn _f64_to_slot(ctx: i64, fv: i64) -> i64:
+    cranelift_bitcast(ctx, CL_TYPE_I64, fv)
+
+fn _f64_const_bits(ctx: i64, bits: i64) -> i64:
+    cranelift_bitcast(ctx, CL_TYPE_F64, cranelift_iconst(ctx, CL_TYPE_I64, bits))
+
+fn _emit_popcnt64(ctx: i64, x: i64) -> i64:
+    val m1 = cranelift_iconst(ctx, CL_TYPE_I64, 0x5555555555555555)
+    val m2 = cranelift_iconst(ctx, CL_TYPE_I64, 0x3333333333333333)
+    val m4 = cranelift_iconst(ctx, CL_TYPE_I64, 0x0F0F0F0F0F0F0F0F)
+    val h01 = cranelift_iconst(ctx, CL_TYPE_I64, 0x0101010101010101)
+    val c1 = cranelift_iconst(ctx, CL_TYPE_I64, 1)
+    val c2 = cranelift_iconst(ctx, CL_TYPE_I64, 2)
+    val c4 = cranelift_iconst(ctx, CL_TYPE_I64, 4)
+    val c56 = cranelift_iconst(ctx, CL_TYPE_I64, 56)
+    val t1 = cranelift_isub(ctx, x, cranelift_band(ctx, cranelift_ushr(ctx, x, c1), m1))
+    val t2 = cranelift_iadd(ctx, cranelift_band(ctx, t1, m2), cranelift_band(ctx, cranelift_ushr(ctx, t1, c2), m2))
+    val t3 = cranelift_band(ctx, cranelift_iadd(ctx, t2, cranelift_ushr(ctx, t2, c4)), m4)
+    cranelift_ushr(ctx, cranelift_imul(ctx, t3, h01), c56)
+
+fn _emit_clz64(ctx: i64, x: i64) -> i64:
+    var v = x
+    v = cranelift_bor(ctx, v, cranelift_ushr(ctx, v, cranelift_iconst(ctx, CL_TYPE_I64, 1)))
+    v = cranelift_bor(ctx, v, cranelift_ushr(ctx, v, cranelift_iconst(ctx, CL_TYPE_I64, 2)))
+    v = cranelift_bor(ctx, v, cranelift_ushr(ctx, v, cranelift_iconst(ctx, CL_TYPE_I64, 4)))
+    v = cranelift_bor(ctx, v, cranelift_ushr(ctx, v, cranelift_iconst(ctx, CL_TYPE_I64, 8)))
+    v = cranelift_bor(ctx, v, cranelift_ushr(ctx, v, cranelift_iconst(ctx, CL_TYPE_I64, 16)))
+    v = cranelift_bor(ctx, v, cranelift_ushr(ctx, v, cranelift_iconst(ctx, CL_TYPE_I64, 32)))
+    cranelift_isub(ctx, cranelift_iconst(ctx, CL_TYPE_I64, 64), _emit_popcnt64(ctx, v))
+
+fn _emit_ctz64(ctx: i64, x: i64) -> i64:
+    val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    val one = cranelift_iconst(ctx, CL_TYPE_I64, 1)
+    val lsb = cranelift_band(ctx, x, cranelift_isub(ctx, zero, x))
+    _emit_popcnt64(ctx, cranelift_isub(ctx, lsb, one))
+
+# Emits WebAssembly f32/f64 min or max with canonical NaN propagation and
+# signed-zero ordering (-0.0 < +0.0).
+fn _emit_float_minmax(ctx: i64, is_f32: bool, is_min: bool, a_slot: i64, b_slot: i64) -> i64:
+    val tmp_slot = cranelift_stack_slot(ctx, 8, 8)
+    val tmp_addr = cranelift_stack_addr(ctx, tmp_slot, 0)
+    val fa = if is_f32: _slot_to_f32(ctx, a_slot) else: _slot_to_f64(ctx, a_slot)
+    val fb = if is_f32: _slot_to_f32(ctx, b_slot) else: _slot_to_f64(ctx, b_slot)
+    val a_clean = if is_f32: _u32_ir(ctx, a_slot) else: a_slot
+    val b_clean = if is_f32: _u32_ir(ctx, b_slot) else: b_slot
+
+    val nan_a = cranelift_fcmp(ctx, CL_FCMP_NE, fa, fa)
+    val nan_b = cranelift_fcmp(ctx, CL_FCMP_NE, fb, fb)
+    val any_nan = cranelift_bor(ctx, nan_a, nan_b)
+
+    val nan_blk = cranelift_create_block(ctx)
+    val ord_blk = cranelift_create_block(ctx)
+    val eq_blk = cranelift_create_block(ctx)
+    val cmp_blk = cranelift_create_block(ctx)
+    val pick_a_blk = cranelift_create_block(ctx)
+    val pick_b_blk = cranelift_create_block(ctx)
+    val done_blk = cranelift_create_block(ctx)
+
+    cranelift_brif(ctx, any_nan, nan_blk, ord_blk)
+
+    cranelift_switch_to_block(ctx, nan_blk)
+    val cnan = cranelift_iconst(ctx, CL_TYPE_I64, if is_f32: WASM_JIT_F32_CANON_NAN else: WASM_JIT_F64_CANON_NAN)
+    cranelift_store(ctx, cnan, tmp_addr, 0)
+    cranelift_jump(ctx, done_blk)
+
+    cranelift_switch_to_block(ctx, ord_blk)
+    val is_eq = cranelift_fcmp(ctx, CL_FCMP_EQ, fa, fb)
+    cranelift_brif(ctx, is_eq, eq_blk, cmp_blk)
+
+    cranelift_switch_to_block(ctx, eq_blk)
+    val zero_tie = if is_min: cranelift_bor(ctx, a_clean, b_clean) else: cranelift_band(ctx, a_clean, b_clean)
+    cranelift_store(ctx, zero_tie, tmp_addr, 0)
+    cranelift_jump(ctx, done_blk)
+
+    cranelift_switch_to_block(ctx, cmp_blk)
+    val take_a = cranelift_fcmp(ctx, if is_min: CL_FCMP_LT else: CL_FCMP_GT, fa, fb)
+    cranelift_brif(ctx, take_a, pick_a_blk, pick_b_blk)
+
+    cranelift_switch_to_block(ctx, pick_a_blk)
+    cranelift_store(ctx, a_clean, tmp_addr, 0)
+    cranelift_jump(ctx, done_blk)
+
+    cranelift_switch_to_block(ctx, pick_b_blk)
+    cranelift_store(ctx, b_clean, tmp_addr, 0)
+    cranelift_jump(ctx, done_blk)
+
+    cranelift_switch_to_block(ctx, done_blk)
+    cranelift_load(ctx, CL_TYPE_I64, tmp_addr, 0)
+
+# Emits IEEE-754 f64 round-to-integral: mode 0=trunc, 1=floor, 2=ceil, 3=nearest.
+fn _emit_f64_round(ctx: i64, fx: i64, mode: i64) -> i64:
+    val tmp_slot = cranelift_stack_slot(ctx, 8, 8)
+    val tmp_addr = cranelift_stack_addr(ctx, tmp_slot, 0)
+    val x_bits = _f64_to_slot(ctx, fx)
+    val sign_mask = cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_I64_MIN)
+    val mag_mask = cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_I64_MAX)
+    val x_sign = cranelift_band(ctx, x_bits, sign_mask)
+
+    val is_nan = cranelift_fcmp(ctx, CL_FCMP_NE, fx, fx)
+    val c_2p52 = _f64_const_bits(ctx, 0x4330000000000000)
+    val c_neg_2p52 = _f64_const_bits(ctx, WASM_JIT_I64_MIN | 0x4330000000000000)
+    val ge_hi = cranelift_fcmp(ctx, CL_FCMP_GE, fx, c_2p52)
+    val le_lo = cranelift_fcmp(ctx, CL_FCMP_LE, fx, c_neg_2p52)
+    val passthrough = cranelift_bor(ctx, is_nan, cranelift_bor(ctx, ge_hi, le_lo))
+
+    val pass_blk = cranelift_create_block(ctx)
+    val calc_blk = cranelift_create_block(ctx)
+    val done_blk = cranelift_create_block(ctx)
+    cranelift_brif(ctx, passthrough, pass_blk, calc_blk)
+
+    cranelift_switch_to_block(ctx, pass_blk)
+    cranelift_store(ctx, x_bits, tmp_addr, 0)
+    cranelift_jump(ctx, done_blk)
+
+    cranelift_switch_to_block(ctx, calc_blk)
+    val ix = cranelift_fcvt_to_sint(ctx, CL_TYPE_I64, fx)
+    val tf = cranelift_fcvt_from_sint(ctx, CL_TYPE_F64, ix)
+    val one_f = _f64_const_bits(ctx, 0x3FF0000000000000)
+
+    if mode == 0:
+        val r_bits = cranelift_bor(ctx, cranelift_band(ctx, _f64_to_slot(ctx, tf), mag_mask), x_sign)
+        cranelift_store(ctx, r_bits, tmp_addr, 0)
+        cranelift_jump(ctx, done_blk)
+    elif mode == 1:
+        val need_dec = cranelift_fcmp(ctx, CL_FCMP_GT, tf, fx)
+        val dec_blk = cranelift_create_block(ctx)
+        val keep_blk = cranelift_create_block(ctx)
+        cranelift_brif(ctx, need_dec, dec_blk, keep_blk)
+
+        cranelift_switch_to_block(ctx, dec_blk)
+        val f_dec = cranelift_fsub(ctx, tf, one_f)
+        val dec_bits = cranelift_bor(ctx, cranelift_band(ctx, _f64_to_slot(ctx, f_dec), mag_mask), x_sign)
+        cranelift_store(ctx, dec_bits, tmp_addr, 0)
+        cranelift_jump(ctx, done_blk)
+
+        cranelift_switch_to_block(ctx, keep_blk)
+        val keep_bits = cranelift_bor(ctx, cranelift_band(ctx, _f64_to_slot(ctx, tf), mag_mask), x_sign)
+        cranelift_store(ctx, keep_bits, tmp_addr, 0)
+        cranelift_jump(ctx, done_blk)
+    elif mode == 2:
+        val need_inc = cranelift_fcmp(ctx, CL_FCMP_LT, tf, fx)
+        val inc_blk = cranelift_create_block(ctx)
+        val keep_blk = cranelift_create_block(ctx)
+        cranelift_brif(ctx, need_inc, inc_blk, keep_blk)
+
+        cranelift_switch_to_block(ctx, inc_blk)
+        val f_inc = cranelift_fadd(ctx, tf, one_f)
+        val inc_bits = cranelift_bor(ctx, cranelift_band(ctx, _f64_to_slot(ctx, f_inc), mag_mask), x_sign)
+        cranelift_store(ctx, inc_bits, tmp_addr, 0)
+        cranelift_jump(ctx, done_blk)
+
+        cranelift_switch_to_block(ctx, keep_blk)
+        val keep_bits = cranelift_bor(ctx, cranelift_band(ctx, _f64_to_slot(ctx, tf), mag_mask), x_sign)
+        cranelift_store(ctx, keep_bits, tmp_addr, 0)
+        cranelift_jump(ctx, done_blk)
+    else:
+        val fl_slot = cranelift_stack_slot(ctx, 8, 8)
+        val fl_addr = cranelift_stack_addr(ctx, fl_slot, 0)
+        val need_dec = cranelift_fcmp(ctx, CL_FCMP_GT, tf, fx)
+        val f_dec_blk = cranelift_create_block(ctx)
+        val f_keep_blk = cranelift_create_block(ctx)
+        val f_ready_blk = cranelift_create_block(ctx)
+        cranelift_brif(ctx, need_dec, f_dec_blk, f_keep_blk)
+
+        cranelift_switch_to_block(ctx, f_dec_blk)
+        cranelift_store(ctx, _f64_to_slot(ctx, cranelift_fsub(ctx, tf, one_f)), fl_addr, 0)
+        cranelift_jump(ctx, f_ready_blk)
+
+        cranelift_switch_to_block(ctx, f_keep_blk)
+        cranelift_store(ctx, _f64_to_slot(ctx, tf), fl_addr, 0)
+        cranelift_jump(ctx, f_ready_blk)
+
+        cranelift_switch_to_block(ctx, f_ready_blk)
+        val fl_f = _slot_to_f64(ctx, cranelift_load(ctx, CL_TYPE_I64, fl_addr, 0))
+        val diff = cranelift_fsub(ctx, fx, fl_f)
+        val half_f = _f64_const_bits(ctx, 0x3FE0000000000000)
+        val gt_half = cranelift_fcmp(ctx, CL_FCMP_GT, diff, half_f)
+        val eq_half = cranelift_fcmp(ctx, CL_FCMP_EQ, diff, half_f)
+        val fl_int = cranelift_fcvt_to_sint(ctx, CL_TYPE_I64, fl_f)
+        val is_odd = cranelift_band(ctx, fl_int, cranelift_iconst(ctx, CL_TYPE_I64, 1))
+        val round_up = cranelift_bor(ctx, gt_half, cranelift_band(ctx, eq_half, is_odd))
+
+        val up_blk = cranelift_create_block(ctx)
+        val dn_blk = cranelift_create_block(ctx)
+        cranelift_brif(ctx, round_up, up_blk, dn_blk)
+
+        cranelift_switch_to_block(ctx, up_blk)
+        val r_up = cranelift_fadd(ctx, fl_f, one_f)
+        val up_bits = cranelift_bor(ctx, cranelift_band(ctx, _f64_to_slot(ctx, r_up), mag_mask), x_sign)
+        cranelift_store(ctx, up_bits, tmp_addr, 0)
+        cranelift_jump(ctx, done_blk)
+
+        cranelift_switch_to_block(ctx, dn_blk)
+        val dn_bits = cranelift_bor(ctx, cranelift_band(ctx, _f64_to_slot(ctx, fl_f), mag_mask), x_sign)
+        cranelift_store(ctx, dn_bits, tmp_addr, 0)
+        cranelift_jump(ctx, done_blk)
+
+    cranelift_switch_to_block(ctx, done_blk)
+    _slot_to_f64(ctx, cranelift_load(ctx, CL_TYPE_I64, tmp_addr, 0))
+
+class WasmJitEmitState:
+    ctx: i64
+    vmctx_addr: i64
+    base: i64
+    zero: i64
+    one: i64
+    trap_blks: [i64]
+    trap_steps_blk: i64
+    trap_ret_blk: i64
+    sqrt_decl: i64
+    sqrt_ref: i64
+    param_sigs: [i64]
+
+    me trap_block(code: i64) -> i64:
+        var b = self.trap_blks[code]
+        if b == 0:
+            b = cranelift_create_block(self.ctx)
+            var tb = self.trap_blks
+            tb[code] = b
+            self.trap_blks = tb
+        b
+
+    me get_sqrt_ref() -> i64:
+        if self.sqrt_ref == 0 and self.sqrt_decl != 0:
+            self.sqrt_ref = cranelift_import_function(self.ctx, self.sqrt_decl)
+        self.sqrt_ref
+
+    me emit_int_div_rem(op: i64, a_slot: i64, b_slot: i64) -> i64:
+        val ctx = self.ctx
+        val is32 = op >= 0x6D and op <= 0x70
+        val is_signed = op == 0x6D or op == 0x6F or op == 0x7F or op == 0x81
+        val is_div = op == 0x6D or op == 0x6E or op == 0x7F or op == 0x80
+
+        val a = if is32: cranelift_ireduce(ctx, CL_TYPE_I32, a_slot) else: a_slot
+        val b = if is32: cranelift_ireduce(ctx, CL_TYPE_I32, b_slot) else: b_slot
+        val z = if is32: cranelift_iconst(ctx, CL_TYPE_I32, 0) else: self.zero
+
+        val b_is_zero = cranelift_icmp(ctx, CL_CMP_EQ, b, z)
+        val nz_blk = cranelift_create_block(ctx)
+        val dz_blk = self.trap_block(WASM_JIT_TRAP_DIV_ZERO)
+        cranelift_brif(ctx, b_is_zero, dz_blk, nz_blk)
+        cranelift_switch_to_block(ctx, nz_blk)
+
+        if not is_signed:
+            val ures = if is_div: cranelift_udiv(ctx, a, b) else: cranelift_urem(ctx, a, b)
+            if is32:
+                return cranelift_sextend(ctx, CL_TYPE_I64, ures)
+            return ures
+
+        val neg1 = if is32: cranelift_iconst(ctx, CL_TYPE_I32, -1) else: cranelift_iconst(ctx, CL_TYPE_I64, -1)
+        if is_div:
+            val min_v = if is32: cranelift_iconst(ctx, CL_TYPE_I32, -2147483648) else: cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_I64_MIN)
+            val is_min = cranelift_icmp(ctx, CL_CMP_EQ, a, min_v)
+            val is_neg1 = cranelift_icmp(ctx, CL_CMP_EQ, b, neg1)
+            val is_ovf = cranelift_band(ctx, is_min, is_neg1)
+            val safe_div_blk = cranelift_create_block(ctx)
+            val ovf_blk = self.trap_block(WASM_JIT_TRAP_INT_OVERFLOW)
+            cranelift_brif(ctx, is_ovf, ovf_blk, safe_div_blk)
+            cranelift_switch_to_block(ctx, safe_div_blk)
+            val sres = cranelift_sdiv(ctx, a, b)
+            if is32:
+                return cranelift_sextend(ctx, CL_TYPE_I64, sres)
+            return sres
+
+        # Signed remainder: WebAssembly specifies INT_MIN % -1 == 0 (never traps).
+        val tmp_slot = cranelift_stack_slot(ctx, 8, 8)
+        val tmp_addr = cranelift_stack_addr(ctx, tmp_slot, 0)
+        val is_neg1 = cranelift_icmp(ctx, CL_CMP_EQ, b, neg1)
+        val neg1_blk = cranelift_create_block(ctx)
+        val rem_blk = cranelift_create_block(ctx)
+        val join_blk = cranelift_create_block(ctx)
+        cranelift_brif(ctx, is_neg1, neg1_blk, rem_blk)
+
+        cranelift_switch_to_block(ctx, neg1_blk)
+        cranelift_store(ctx, self.zero, tmp_addr, 0)
+        cranelift_jump(ctx, join_blk)
+
+        cranelift_switch_to_block(ctx, rem_blk)
+        val r_raw = cranelift_srem(ctx, a, b)
+        val r_i64 = if is32: cranelift_sextend(ctx, CL_TYPE_I64, r_raw) else: r_raw
+        cranelift_store(ctx, r_i64, tmp_addr, 0)
+        cranelift_jump(ctx, join_blk)
+
+        cranelift_switch_to_block(ctx, join_blk)
+        cranelift_load(ctx, CL_TYPE_I64, tmp_addr, 0)
+
+    me emit_trunc_f64_to_int(fx: i64, signed: bool, bits64: bool, saturating: bool) -> i64:
+        val ctx = self.ctx
+        val tmp_slot = cranelift_stack_slot(ctx, 8, 8)
+        val tmp_addr = cranelift_stack_addr(ctx, tmp_slot, 0)
+        val done_blk = cranelift_create_block(ctx)
+
+        val is_nan = cranelift_fcmp(ctx, CL_FCMP_NE, fx, fx)
+        val not_nan_blk = cranelift_create_block(ctx)
+        if saturating:
+            val nan_sat_blk = cranelift_create_block(ctx)
+            cranelift_brif(ctx, is_nan, nan_sat_blk, not_nan_blk)
+            cranelift_switch_to_block(ctx, nan_sat_blk)
+            cranelift_store(ctx, self.zero, tmp_addr, 0)
+            cranelift_jump(ctx, done_blk)
+        else:
+            val bad_conv_blk = self.trap_block(WASM_JIT_TRAP_INVALID_CONV)
+            cranelift_brif(ctx, is_nan, bad_conv_blk, not_nan_blk)
+
+        cranelift_switch_to_block(ctx, not_nan_blk)
+
+        var lo_ok = 0
+        var hi_ok = 0
+        var sat_min = 0
+        var sat_max = 0
+        if not bits64 and signed:
+            val lo_f = _f64_const_bits(ctx, WASM_JIT_I64_MIN | (0x41E << 52) | (1 << 21))
+            val hi_f = _f64_const_bits(ctx, 0x41E << 52)
+            lo_ok = cranelift_fcmp(ctx, CL_FCMP_GT, fx, lo_f)
+            hi_ok = cranelift_fcmp(ctx, CL_FCMP_LT, fx, hi_f)
+            sat_min = -2147483648
+            sat_max = 2147483647
+        elif not bits64 and not signed:
+            val lo_f = _f64_const_bits(ctx, WASM_JIT_I64_MIN | 0x3FF0000000000000)
+            val hi_f = _f64_const_bits(ctx, 0x41F << 52)
+            lo_ok = cranelift_fcmp(ctx, CL_FCMP_GT, fx, lo_f)
+            hi_ok = cranelift_fcmp(ctx, CL_FCMP_LT, fx, hi_f)
+            sat_min = 0
+            sat_max = -1
+        elif bits64 and signed:
+            val lo_f = _f64_const_bits(ctx, WASM_JIT_I64_MIN | (0x43E << 52))
+            val hi_f = _f64_const_bits(ctx, 0x43E << 52)
+            lo_ok = cranelift_fcmp(ctx, CL_FCMP_GE, fx, lo_f)
+            hi_ok = cranelift_fcmp(ctx, CL_FCMP_LT, fx, hi_f)
+            sat_min = WASM_JIT_I64_MIN
+            sat_max = WASM_JIT_I64_MAX
+        else:
+            val lo_f = _f64_const_bits(ctx, WASM_JIT_I64_MIN | 0x3FF0000000000000)
+            val hi_f = _f64_const_bits(ctx, 0x43F << 52)
+            lo_ok = cranelift_fcmp(ctx, CL_FCMP_GT, fx, lo_f)
+            hi_ok = cranelift_fcmp(ctx, CL_FCMP_LT, fx, hi_f)
+            sat_min = 0
+            sat_max = -1
+
+        val in_range_blk = cranelift_create_block(ctx)
+        if saturating:
+            val chk_hi_blk = cranelift_create_block(ctx)
+            val lo_sat_blk = cranelift_create_block(ctx)
+            val hi_sat_blk = cranelift_create_block(ctx)
+            cranelift_brif(ctx, lo_ok, chk_hi_blk, lo_sat_blk)
+
+            cranelift_switch_to_block(ctx, lo_sat_blk)
+            cranelift_store(ctx, cranelift_iconst(ctx, CL_TYPE_I64, sat_min), tmp_addr, 0)
+            cranelift_jump(ctx, done_blk)
+
+            cranelift_switch_to_block(ctx, chk_hi_blk)
+            cranelift_brif(ctx, hi_ok, in_range_blk, hi_sat_blk)
+
+            cranelift_switch_to_block(ctx, hi_sat_blk)
+            cranelift_store(ctx, cranelift_iconst(ctx, CL_TYPE_I64, sat_max), tmp_addr, 0)
+            cranelift_jump(ctx, done_blk)
+        else:
+            val both_ok = cranelift_band(ctx, lo_ok, hi_ok)
+            val ovf_blk = self.trap_block(WASM_JIT_TRAP_INT_OVERFLOW)
+            cranelift_brif(ctx, both_ok, in_range_blk, ovf_blk)
+
+        cranelift_switch_to_block(ctx, in_range_blk)
+        if not bits64:
+            val i64_v = cranelift_fcvt_to_sint(ctx, CL_TYPE_I64, fx)
+            cranelift_store(ctx, _wrap32_ir(ctx, i64_v), tmp_addr, 0)
+            cranelift_jump(ctx, done_blk)
+        elif signed:
+            val i64_v = cranelift_fcvt_to_sint(ctx, CL_TYPE_I64, fx)
+            cranelift_store(ctx, i64_v, tmp_addr, 0)
+            cranelift_jump(ctx, done_blk)
+        else:
+            val c_2p63 = _f64_const_bits(ctx, 0x43E << 52)
+            val ge_2p63 = cranelift_fcmp(ctx, CL_FCMP_GE, fx, c_2p63)
+            val hi_u64_blk = cranelift_create_block(ctx)
+            val lo_u64_blk = cranelift_create_block(ctx)
+            cranelift_brif(ctx, ge_2p63, hi_u64_blk, lo_u64_blk)
+
+            cranelift_switch_to_block(ctx, lo_u64_blk)
+            cranelift_store(ctx, cranelift_fcvt_to_sint(ctx, CL_TYPE_I64, fx), tmp_addr, 0)
+            cranelift_jump(ctx, done_blk)
+
+            cranelift_switch_to_block(ctx, hi_u64_blk)
+            val shifted = cranelift_fsub(ctx, fx, c_2p63)
+            val u_hi = cranelift_iadd(ctx, cranelift_fcvt_to_sint(ctx, CL_TYPE_I64, shifted), cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_I64_MIN))
+            cranelift_store(ctx, u_hi, tmp_addr, 0)
+            cranelift_jump(ctx, done_blk)
+
+        cranelift_switch_to_block(ctx, done_blk)
+        cranelift_load(ctx, CL_TYPE_I64, tmp_addr, 0)
+
+    me emit_unary_op(op: i64, a: i64) -> i64:
+        val ctx = self.ctx
+        if op == 0x45:
+            val a32 = cranelift_ireduce(ctx, CL_TYPE_I32, a)
+            return cranelift_icmp(ctx, CL_CMP_EQ, a32, cranelift_iconst(ctx, CL_TYPE_I32, 0))
+        if op == 0x50:
+            return cranelift_icmp(ctx, CL_CMP_EQ, a, self.zero)
+        if op == 0xD1:
+            return cranelift_icmp(ctx, CL_CMP_EQ, a, cranelift_iconst(ctx, CL_TYPE_I64, -1))
+        if op == 0x67:
+            return cranelift_isub(ctx, _emit_clz64(ctx, _u32_ir(ctx, a)), cranelift_iconst(ctx, CL_TYPE_I64, 32))
+        if op == 0x68:
+            return _emit_ctz64(ctx, cranelift_bor(ctx, _u32_ir(ctx, a), cranelift_iconst(ctx, CL_TYPE_I64, 0x100000000)))
+        if op == 0x69:
+            return _emit_popcnt64(ctx, _u32_ir(ctx, a))
+        if op == 0x79:
+            return _emit_clz64(ctx, a)
+        if op == 0x7A:
+            return _emit_ctz64(ctx, a)
+        if op == 0x7B:
+            return _emit_popcnt64(ctx, a)
+        if op == 0x8B:
+            return cranelift_band(ctx, a, cranelift_iconst(ctx, CL_TYPE_I64, 0x7FFFFFFF))
+        if op == 0x8C:
+            return _u32_ir(ctx, cranelift_bxor(ctx, a, cranelift_iconst(ctx, CL_TYPE_I64, 0x80000000)))
+        if op >= 0x8D and op <= 0x90:
+            val mode = if op == 0x8F: 0 elif op == 0x8E: 1 elif op == 0x8D: 2 else: 3
+            val fx = cranelift_fpromote(ctx, CL_TYPE_F64, _slot_to_f32(ctx, a))
+            val rf = _emit_f64_round(ctx, fx, mode)
+            return _f32_to_slot(ctx, cranelift_fdemote(ctx, CL_TYPE_F32, rf))
+        if op == 0x91:
+            val fx = cranelift_fpromote(ctx, CL_TYPE_F64, _slot_to_f32(ctx, a))
+            val sref = self.get_sqrt_ref()
+            val rf = cranelift_call(ctx, sref, [fx])
+            return _f32_to_slot(ctx, cranelift_fdemote(ctx, CL_TYPE_F32, rf))
+        if op == 0x99:
+            return cranelift_band(ctx, a, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_I64_MAX))
+        if op == 0x9A:
+            return cranelift_bxor(ctx, a, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_I64_MIN))
+        if op >= 0x9B and op <= 0x9E:
+            val mode = if op == 0x9D: 0 elif op == 0x9C: 1 elif op == 0x9B: 2 else: 3
+            return _f64_to_slot(ctx, _emit_f64_round(ctx, _slot_to_f64(ctx, a), mode))
+        if op == 0x9F:
+            val sref = self.get_sqrt_ref()
+            val rf = cranelift_call(ctx, sref, [_slot_to_f64(ctx, a)])
+            return _f64_to_slot(ctx, rf)
+        if op == 0xA7 or op == 0xAC or op == 0xBC or op == 0xC4:
+            return _wrap32_ir(ctx, a)
+        if op == 0xAD or op == 0xBE:
+            return _u32_ir(ctx, a)
+        if op == 0xBD or op == 0xBF:
+            return a
+        if op == 0xC0 or op == 0xC2:
+            return cranelift_sextend(ctx, CL_TYPE_I64, cranelift_ireduce(ctx, CL_TYPE_I8, a))
+        if op == 0xC1 or op == 0xC3:
+            return cranelift_sextend(ctx, CL_TYPE_I64, cranelift_ireduce(ctx, CL_TYPE_I16, a))
+        if op == 0xB6:
+            return _f32_to_slot(ctx, cranelift_fdemote(ctx, CL_TYPE_F32, _slot_to_f64(ctx, a)))
+        if op == 0xBB:
+            return _f64_to_slot(ctx, cranelift_fpromote(ctx, CL_TYPE_F64, _slot_to_f32(ctx, a)))
+        if op == 0xB2:
+            return _f32_to_slot(ctx, cranelift_fcvt_from_sint(ctx, CL_TYPE_F32, cranelift_ireduce(ctx, CL_TYPE_I32, a)))
+        if op == 0xB3:
+            return _f32_to_slot(ctx, cranelift_fcvt_from_uint(ctx, CL_TYPE_F32, cranelift_ireduce(ctx, CL_TYPE_I32, a)))
+        if op == 0xB4:
+            return _f32_to_slot(ctx, cranelift_fcvt_from_sint(ctx, CL_TYPE_F32, a))
+        if op == 0xB5:
+            return _f32_to_slot(ctx, cranelift_fcvt_from_uint(ctx, CL_TYPE_F32, a))
+        if op == 0xB7:
+            return _f64_to_slot(ctx, cranelift_fcvt_from_sint(ctx, CL_TYPE_F64, cranelift_ireduce(ctx, CL_TYPE_I32, a)))
+        if op == 0xB8:
+            return _f64_to_slot(ctx, cranelift_fcvt_from_uint(ctx, CL_TYPE_F64, cranelift_ireduce(ctx, CL_TYPE_I32, a)))
+        if op == 0xB9:
+            return _f64_to_slot(ctx, cranelift_fcvt_from_sint(ctx, CL_TYPE_F64, a))
+        if op == 0xBA:
+            return _f64_to_slot(ctx, cranelift_fcvt_from_uint(ctx, CL_TYPE_F64, a))
+        if op >= 0xA8 and op <= 0xAB:
+            val is_f32 = op == 0xA8 or op == 0xA9
+            val signed = op == 0xA8 or op == 0xAA
+            val fx = if is_f32: cranelift_fpromote(ctx, CL_TYPE_F64, _slot_to_f32(ctx, a)) else: _slot_to_f64(ctx, a)
+            return self.emit_trunc_f64_to_int(fx, signed, false, false)
+        if op >= 0xAE and op <= 0xB1:
+            val is_f32 = op == 0xAE or op == 0xAF
+            val signed = op == 0xAE or op == 0xB0
+            val fx = if is_f32: cranelift_fpromote(ctx, CL_TYPE_F64, _slot_to_f32(ctx, a)) else: _slot_to_f64(ctx, a)
+            return self.emit_trunc_f64_to_int(fx, signed, true, false)
+        if op >= 0x100 and op <= 0x107:
+            val sub = op - 0x100
+            val is_f32 = sub == 0 or sub == 1 or sub == 4 or sub == 5
+            val signed = (sub & 1) == 0
+            val bits64 = sub >= 4
+            val fx = if is_f32: cranelift_fpromote(ctx, CL_TYPE_F64, _slot_to_f32(ctx, a)) else: _slot_to_f64(ctx, a)
+            return self.emit_trunc_f64_to_int(fx, signed, bits64, true)
+        self.zero
+
+    me emit_binary_op(op: i64, a: i64, b: i64, mask31: i64, mask63: i64) -> i64:
+        val ctx = self.ctx
+        if (op >= 0x46 and op <= 0x4F) or (op >= 0x51 and op <= 0x5A):
+            var lhs = a
+            var rhs = b
+            if _is_i32_unsigned_cmp(op):
+                lhs = _u32_ir(ctx, lhs)
+                rhs = _u32_ir(ctx, rhs)
+            elif op >= 0x46 and op <= 0x4F:
+                lhs = _wrap32_ir(ctx, lhs)
+                rhs = _wrap32_ir(ctx, rhs)
+            return cranelift_icmp(ctx, _cmp_code(op), lhs, rhs)
+        if op >= 0x5B and op <= 0x60:
+            return cranelift_fcmp(ctx, _fcmp_code(op), _slot_to_f32(ctx, a), _slot_to_f32(ctx, b))
+        if op >= 0x61 and op <= 0x66:
+            return cranelift_fcmp(ctx, _fcmp_code(op), _slot_to_f64(ctx, a), _slot_to_f64(ctx, b))
+        if op == 0x6A or op == 0x6B or op == 0x6C:
+            val r = if op == 0x6A: cranelift_iadd(ctx, a, b) elif op == 0x6B: cranelift_isub(ctx, a, b) else: cranelift_imul(ctx, a, b)
+            return _wrap32_ir(ctx, r)
+        if (op >= 0x6D and op <= 0x70) or (op >= 0x7F and op <= 0x82):
+            return self.emit_int_div_rem(op, a, b)
+        if op == 0x71 or op == 0x72 or op == 0x73:
+            val r = if op == 0x71: cranelift_band(ctx, a, b) elif op == 0x72: cranelift_bor(ctx, a, b) else: cranelift_bxor(ctx, a, b)
+            return _wrap32_ir(ctx, r)
+        if op == 0x74:
+            val sh = cranelift_band(ctx, b, mask31)
+            return _wrap32_ir(ctx, cranelift_ishl(ctx, a, sh))
+        if op == 0x75:
+            val sh = cranelift_band(ctx, b, mask31)
+            return _wrap32_ir(ctx, cranelift_sshr(ctx, _wrap32_ir(ctx, a), sh))
+        if op == 0x76:
+            val sh = cranelift_band(ctx, b, mask31)
+            return _wrap32_ir(ctx, cranelift_ushr(ctx, _u32_ir(ctx, a), sh))
+        if op == 0x77 or op == 0x78:
+            val a32 = cranelift_ireduce(ctx, CL_TYPE_I32, a)
+            val k = cranelift_band(ctx, b, mask31)
+            val nk = cranelift_band(ctx, cranelift_isub(ctx, cranelift_iconst(ctx, CL_TYPE_I64, 32), k), mask31)
+            val r32 = if op == 0x77: cranelift_bor(ctx, cranelift_ishl(ctx, a32, k), cranelift_ushr(ctx, a32, nk)) else: cranelift_bor(ctx, cranelift_ushr(ctx, a32, k), cranelift_ishl(ctx, a32, nk))
+            return cranelift_sextend(ctx, CL_TYPE_I64, r32)
+        if op == 0x7C or op == 0x7D or op == 0x7E:
+            if op == 0x7C:
+                return cranelift_iadd(ctx, a, b)
+            if op == 0x7D:
+                return cranelift_isub(ctx, a, b)
+            return cranelift_imul(ctx, a, b)
+        if op == 0x83 or op == 0x84 or op == 0x85:
+            if op == 0x83:
+                return cranelift_band(ctx, a, b)
+            if op == 0x84:
+                return cranelift_bor(ctx, a, b)
+            return cranelift_bxor(ctx, a, b)
+        if op == 0x86:
+            return cranelift_ishl(ctx, a, cranelift_band(ctx, b, mask63))
+        if op == 0x87:
+            return cranelift_sshr(ctx, a, cranelift_band(ctx, b, mask63))
+        if op == 0x88:
+            return cranelift_ushr(ctx, a, cranelift_band(ctx, b, mask63))
+        if op == 0x89 or op == 0x8A:
+            val k = cranelift_band(ctx, b, mask63)
+            val nk = cranelift_band(ctx, cranelift_isub(ctx, cranelift_iconst(ctx, CL_TYPE_I64, 64), k), mask63)
+            if op == 0x89:
+                return cranelift_bor(ctx, cranelift_ishl(ctx, a, k), cranelift_ushr(ctx, a, nk))
+            return cranelift_bor(ctx, cranelift_ushr(ctx, a, k), cranelift_ishl(ctx, a, nk))
+        if op >= 0x92 and op <= 0x95:
+            val fa = _slot_to_f32(ctx, a)
+            val fb = _slot_to_f32(ctx, b)
+            val fr = if op == 0x92: cranelift_fadd(ctx, fa, fb) elif op == 0x93: cranelift_fsub(ctx, fa, fb) elif op == 0x94: cranelift_fmul(ctx, fa, fb) else: cranelift_fdiv(ctx, fa, fb)
+            return _f32_to_slot(ctx, fr)
+        if op == 0x96 or op == 0x97:
+            return _emit_float_minmax(ctx, true, op == 0x96, a, b)
+        if op == 0x98:
+            val mag = cranelift_band(ctx, a, cranelift_iconst(ctx, CL_TYPE_I64, 0x7FFFFFFF))
+            val sgn = cranelift_band(ctx, b, cranelift_iconst(ctx, CL_TYPE_I64, 0x80000000))
+            return cranelift_bor(ctx, mag, sgn)
+        if op >= 0xA0 and op <= 0xA3:
+            val fa = _slot_to_f64(ctx, a)
+            val fb = _slot_to_f64(ctx, b)
+            val fr = if op == 0xA0: cranelift_fadd(ctx, fa, fb) elif op == 0xA1: cranelift_fsub(ctx, fa, fb) elif op == 0xA2: cranelift_fmul(ctx, fa, fb) else: cranelift_fdiv(ctx, fa, fb)
+            return _f64_to_slot(ctx, fr)
+        if op == 0xA4 or op == 0xA5:
+            return _emit_float_minmax(ctx, false, op == 0xA4, a, b)
+        if op == 0xA6:
+            val mag = cranelift_band(ctx, a, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_I64_MAX))
+            val sgn = cranelift_band(ctx, b, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_I64_MIN))
+            return cranelift_bor(ctx, mag, sgn)
+        self.zero
+
+    me emit_mem_bounds_check(raw_addr: i64, offset: i64, width: i64) -> (i64, i64, i64):
+        val ctx = self.ctx
+        val u_base = _u32_ir(ctx, raw_addr)
+        val rel_a = if offset == 0: u_base else: cranelift_iadd(ctx, u_base, cranelift_iconst(ctx, CL_TYPE_I64, offset))
+        val end_a = cranelift_iadd(ctx, rel_a, cranelift_iconst(ctx, CL_TYPE_I64, width))
+        val mem_len = cranelift_load(ctx, CL_TYPE_I64, self.vmctx_addr, VMCTX_MEM_LEN_OFF)
+        val is_oob = cranelift_icmp(ctx, CL_CMP_UGT, end_a, mem_len)
+        val ok_blk = cranelift_create_block(ctx)
+        val oob_blk = self.trap_block(WASM_JIT_TRAP_MEM_OOB)
+        cranelift_brif(ctx, is_oob, oob_blk, ok_blk)
+        cranelift_switch_to_block(ctx, ok_blk)
+        val mem_ptr = cranelift_load(ctx, CL_TYPE_I64, self.vmctx_addr, VMCTX_MEM_PTR_OFF)
+        (cranelift_iadd(ctx, mem_ptr, rel_a), rel_a, end_a)
+
+    me emit_mem_load(op: i64, offset: i64, raw_addr: i64) -> i64:
+        val ctx = self.ctx
+        val width = _mem_access_width(op)
+        val (eff_addr, _rel_a, _end_a) = self.emit_mem_bounds_check(raw_addr, offset, width)
+        if op == 0x29 or op == 0x2B:
+            return cranelift_load(ctx, CL_TYPE_I64, eff_addr, 0)
+        if op == 0x28 or op == 0x2A or op == 0x34:
+            return cranelift_sextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I32, eff_addr, 0))
+        if op == 0x35:
+            return cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I32, eff_addr, 0))
+        if op == 0x2C or op == 0x30:
+            return cranelift_sextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, eff_addr, 0))
+        if op == 0x2D or op == 0x31:
+            return cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, eff_addr, 0))
+        if op == 0x2E or op == 0x32:
+            return cranelift_sextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I16, eff_addr, 0))
+        cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I16, eff_addr, 0))
+
+    me emit_mem_store(op: i64, offset: i64, raw_addr: i64, v: i64):
+        val ctx = self.ctx
+        val width = _mem_access_width(op)
+        val (eff_addr, rel_a, end_a) = self.emit_mem_bounds_check(raw_addr, offset, width)
+        if op == 0x37 or op == 0x39:
+            cranelift_store(ctx, v, eff_addr, 0)
+        elif op == 0x36 or op == 0x38 or op == 0x3E:
+            cranelift_store(ctx, cranelift_ireduce(ctx, CL_TYPE_I32, v), eff_addr, 0)
+        elif op == 0x3A or op == 0x3C:
+            cranelift_store(ctx, cranelift_ireduce(ctx, CL_TYPE_I8, v), eff_addr, 0)
+        else:
+            cranelift_store(ctx, cranelift_ireduce(ctx, CL_TYPE_I16, v), eff_addr, 0)
+
+        val cur_lo = cranelift_load(ctx, CL_TYPE_I64, self.vmctx_addr, VMCTX_DIRTY_LO_OFF)
+        val upd_lo = cranelift_icmp(ctx, CL_CMP_SLT, rel_a, cur_lo)
+        val lo_blk = cranelift_create_block(ctx)
+        val chk_hi_blk = cranelift_create_block(ctx)
+        cranelift_brif(ctx, upd_lo, lo_blk, chk_hi_blk)
+
+        cranelift_switch_to_block(ctx, lo_blk)
+        cranelift_store(ctx, rel_a, self.vmctx_addr, VMCTX_DIRTY_LO_OFF)
+        cranelift_jump(ctx, chk_hi_blk)
+
+        cranelift_switch_to_block(ctx, chk_hi_blk)
+        val cur_hi = cranelift_load(ctx, CL_TYPE_I64, self.vmctx_addr, VMCTX_DIRTY_HI_OFF)
+        val upd_hi = cranelift_icmp(ctx, CL_CMP_SGT, end_a, cur_hi)
+        val hi_blk = cranelift_create_block(ctx)
+        val after_dirty_blk = cranelift_create_block(ctx)
+        cranelift_brif(ctx, upd_hi, hi_blk, after_dirty_blk)
+
+        cranelift_switch_to_block(ctx, hi_blk)
+        cranelift_store(ctx, end_a, self.vmctx_addr, VMCTX_DIRTY_HI_OFF)
+        cranelift_jump(ctx, after_dirty_blk)
+
+        cranelift_switch_to_block(ctx, after_dirty_blk)
+
+fn _emit_branch_copy(ctx: i64, base: i64, sp: i64, arity: i64, dst: i64):
+    if arity <= 0 or dst + arity == sp:
+        return
+    var vals: [i64] = []
+    var k = 0
+    while k < arity:
+        vals.push(_slot_load(ctx, base, sp - arity + k))
+        k = k + 1
+    k = 0
+    while k < arity:
+        _slot_store(ctx, base, dst + k, vals[k])
+        k = k + 1
+
+fn _emit_backedge_guard(ctx: i64, vmctx_addr: i64, zero: i64, one: i64, trap_steps_blk: i64, cont_blk: i64):
+    val fuel = cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_FUEL_OFF)
+    val fuel_next = cranelift_isub(ctx, fuel, one)
+    cranelift_store(ctx, fuel_next, vmctx_addr, VMCTX_FUEL_OFF)
+    val fuel_ok = cranelift_icmp(ctx, CL_CMP_SGT, fuel_next, zero)
+    cranelift_brif(ctx, fuel_ok, cont_blk, trap_steps_blk)
+
+fn _emit_cond_branch(ctx: i64, base: i64, sp: i64, cond: i64, tgt: i64, fall_blk: i64, arity: i64, dst: i64, pc: i64, tgt_blk: i64, vmctx_addr: i64, zero: i64, one: i64, trap_steps_blk: i64):
+    val need_copy = arity > 0 and dst + arity != sp
+    val is_back = tgt <= pc
+    if need_copy or is_back:
+        val taken_blk = cranelift_create_block(ctx)
+        cranelift_brif(ctx, cond, taken_blk, fall_blk)
+        cranelift_switch_to_block(ctx, taken_blk)
+        if need_copy:
+            _emit_branch_copy(ctx, base, sp, arity, dst)
+        if is_back:
+            _emit_backedge_guard(ctx, vmctx_addr, zero, one, trap_steps_blk, tgt_blk)
+        else:
+            cranelift_jump(ctx, tgt_blk)
+    else:
+        cranelift_brif(ctx, cond, tgt_blk, fall_blk)
+
+fn _emit_func_body(
+    m: WasmModule,
+    mod_handle: i64,
+    li: i64,
+    sig: i64,
+    decl_handles: [i64],
+    param_sigs: [i64],
+    sqrt_decl: i64,
+    arg_buf: i64,
+    canon_types: [i64],
+    sp_at: [i64],
+    is_leader: [bool]
+) -> i64:
+    val f = m.funcs[li]
+    val code = f.code
+    val n = code.len()
+    val nimp = m.func_import_count
+    val slot_count = f.local_count + f.max_height + 2
+    if f.local_count < 0 or f.max_height < 0 or slot_count <= 0 or slot_count > WASM_JIT_MAX_STACK_SLOTS:
+        return 0
+
+    val name = "__wasm_fn_{li}"
+    val ctx = cranelift_begin_function(mod_handle, name, sig)
+    if ctx == 0:
+        return 0
+
+    val entry_blk = cranelift_create_block(ctx)
+    cranelift_append_func_params(ctx, entry_blk)
+    val trap_blk = cranelift_create_block(ctx)
+    val trap_new_blk = cranelift_create_block(ctx)
+    val enter_body_blk = cranelift_create_block(ctx)
+    val trap_depth_blk = cranelift_create_block(ctx)
+    val trap_steps_blk = cranelift_create_block(ctx)
+    val trap_steps_new_blk = cranelift_create_block(ctx)
+    val trap_ret_blk = cranelift_create_block(ctx)
+
+    var block_for_pc: [i64] = []
+    var i = 0
+    while i < n:
+        if is_leader[i] and sp_at[i] >= 0:
+            block_for_pc.push(cranelift_create_block(ctx))
+        else:
+            block_for_pc.push(0)
+        i = i + 1
+
+    cranelift_switch_to_block(ctx, entry_blk)
+    val slot = cranelift_stack_slot(ctx, slot_count * 8, 8)
+    val base = cranelift_stack_addr(ctx, slot, 0)
+    val vmctx_addr = cranelift_iconst(ctx, CL_TYPE_I64, arg_buf)
+    val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    val one = cranelift_iconst(ctx, CL_TYPE_I64, 1)
+    val mask31 = cranelift_iconst(ctx, CL_TYPE_I64, 31)
+    val mask63 = cranelift_iconst(ctx, CL_TYPE_I64, 63)
+
+    # One branch on the sign of both rests keeps small functions cheap to call
+    # while bounding both native stack bytes (1 MiB) and total entry+backedge fuel.
+    val stack_left = cranelift_isub(ctx, base, cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_STACK_LIMIT_OFF))
+    val fuel_left = cranelift_isub(ctx, cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_FUEL_OFF), one)
+    val both_ok = cranelift_icmp(ctx, CL_CMP_SGE, cranelift_bor(ctx, stack_left, fuel_left), zero)
+    cranelift_brif(ctx, both_ok, enter_body_blk, trap_blk)
+
+    # First trap preserves its code while callers unwind.
+    cranelift_switch_to_block(ctx, trap_blk)
+    cranelift_brif(ctx, cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_TRAP_OFF), trap_ret_blk, trap_new_blk)
+
+    cranelift_switch_to_block(ctx, trap_new_blk)
+    cranelift_brif(ctx, cranelift_icmp(ctx, CL_CMP_SGE, stack_left, zero), trap_steps_new_blk, trap_depth_blk)
+
+    cranelift_switch_to_block(ctx, trap_depth_blk)
+    cranelift_store(ctx, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_TRAP_CALL_STACK), vmctx_addr, VMCTX_TRAP_OFF)
+    cranelift_store(ctx, zero, vmctx_addr, VMCTX_FUEL_OFF)
+    cranelift_return(ctx, zero)
+
+    cranelift_switch_to_block(ctx, trap_steps_blk)
+    cranelift_brif(ctx, cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_TRAP_OFF), trap_ret_blk, trap_steps_new_blk)
+
+    cranelift_switch_to_block(ctx, trap_steps_new_blk)
+    cranelift_store(ctx, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_TRAP_STEP_BUDGET), vmctx_addr, VMCTX_TRAP_OFF)
+    cranelift_store(ctx, zero, vmctx_addr, VMCTX_FUEL_OFF)
+    cranelift_return(ctx, zero)
+
+    cranelift_switch_to_block(ctx, trap_ret_blk)
+    cranelift_return(ctx, zero)
+
+    cranelift_switch_to_block(ctx, enter_body_blk)
+    cranelift_store(ctx, fuel_left, vmctx_addr, VMCTX_FUEL_OFF)
+
+    var p = 0
+    while p < f.param_count:
+        _slot_store(ctx, base, p, cranelift_block_param(ctx, entry_blk, p))
+        p = p + 1
+    var l = f.param_count
+    while l < f.local_count:
+        _slot_store(ctx, base, l, zero)
+        l = l + 1
+    cranelift_jump(ctx, block_for_pc[0])
+
+    var trap_blks: [i64] = []
+    i = 0
+    while i <= 10:
+        trap_blks.push(0)
+        i = i + 1
+
+    var st = WasmJitEmitState(
+        ctx: ctx,
+        vmctx_addr: vmctx_addr,
+        base: base,
+        zero: zero,
+        one: one,
+        trap_blks: trap_blks,
+        trap_steps_blk: trap_steps_blk,
+        trap_ret_blk: trap_ret_blk,
+        sqrt_decl: sqrt_decl,
+        sqrt_ref: 0,
+        param_sigs: param_sigs
+    )
+
+    var imported_refs: [i64] = []
+    i = 0
+    while i < m.funcs.len():
+        imported_refs.push(0)
+        i = i + 1
+
+    var start_pc = 0
+    while start_pc < n:
+        if block_for_pc[start_pc] != 0:
+            cranelift_switch_to_block(ctx, block_for_pc[start_pc])
+            var pc = start_pc
+            var sp = sp_at[start_pc]
+            var terminated = false
+            while not terminated:
+                if pc >= n:
+                    cranelift_return(ctx, zero)
+                    terminated = true
+                    break
+                if pc != start_pc and block_for_pc[pc] != 0:
+                    cranelift_jump(ctx, block_for_pc[pc])
+                    terminated = true
+                    break
+                val op = code[pc]
+                if op == 0x00:
+                    val unr_blk = st.trap_block(WASM_JIT_TRAP_UNREACHABLE)
+                    cranelift_jump(ctx, unr_blk)
+                    terminated = true
+                elif op == 0x01:
+                    pc = pc + 1
+                elif op == 0x20:
+                    _slot_store(ctx, base, sp, _slot_load(ctx, base, code[pc + 1]))
+                    sp = sp + 1
+                    pc = pc + 2
+                elif op == 0x21:
+                    sp = sp - 1
+                    _slot_store(ctx, base, code[pc + 1], _slot_load(ctx, base, sp))
+                    pc = pc + 2
+                elif op == 0x22:
+                    _slot_store(ctx, base, code[pc + 1], _slot_load(ctx, base, sp - 1))
+                    pc = pc + 2
+                elif op == 0x23:
+                    val g_ptr = cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_GLOBALS_PTR_OFF)
+                    _slot_store(ctx, base, sp, cranelift_load(ctx, CL_TYPE_I64, g_ptr, code[pc + 1] * 8))
+                    sp = sp + 1
+                    pc = pc + 2
+                elif op == 0x24:
+                    sp = sp - 1
+                    val g_ptr = cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_GLOBALS_PTR_OFF)
+                    cranelift_store(ctx, _slot_load(ctx, base, sp), g_ptr, code[pc + 1] * 8)
+                    pc = pc + 2
+                elif op >= 0x28 and op <= 0x35:
+                    val loaded = st.emit_mem_load(op, code[pc + 1], _slot_load(ctx, base, sp - 1))
+                    _slot_store(ctx, base, sp - 1, loaded)
+                    pc = pc + 2
+                elif op >= 0x36 and op <= 0x3E:
+                    val addr_v = _slot_load(ctx, base, sp - 2)
+                    val val_v = _slot_load(ctx, base, sp - 1)
+                    st.emit_mem_store(op, code[pc + 1], addr_v, val_v)
+                    sp = sp - 2
+                    pc = pc + 2
+                elif op == 0x3F:
+                    val mlen = cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_MEM_LEN_OFF)
+                    val pages = cranelift_ushr(ctx, mlen, cranelift_iconst(ctx, CL_TYPE_I64, 16))
+                    _slot_store(ctx, base, sp, _wrap32_ir(ctx, pages))
+                    sp = sp + 1
+                    pc = pc + 1
+                elif op == 0x41 or op == 0x42:
+                    val cv = cranelift_iconst(ctx, CL_TYPE_I64, code[pc + 1])
+                    _slot_store(ctx, base, sp, cv)
+                    sp = sp + 1
+                    pc = pc + 2
+                elif op == 0x1A:
+                    sp = sp - 1
+                    pc = pc + 1
+                elif op == 0x1B:
+                    val v1 = _slot_load(ctx, base, sp - 3)
+                    val v2 = _slot_load(ctx, base, sp - 2)
+                    val cond = cranelift_ireduce(ctx, CL_TYPE_I32, _slot_load(ctx, base, sp - 1))
+                    val then_blk = cranelift_create_block(ctx)
+                    val else_blk = cranelift_create_block(ctx)
+                    val cont_blk = cranelift_create_block(ctx)
+                    cranelift_brif(ctx, cond, then_blk, else_blk)
+                    cranelift_switch_to_block(ctx, then_blk)
+                    _slot_store(ctx, base, sp - 3, v1)
+                    cranelift_jump(ctx, cont_blk)
+                    cranelift_switch_to_block(ctx, else_blk)
+                    _slot_store(ctx, base, sp - 3, v2)
+                    cranelift_jump(ctx, cont_blk)
+                    cranelift_switch_to_block(ctx, cont_blk)
+                    sp = sp - 2
+                    pc = pc + 1
+                elif _is_unary_1_to_1(op):
+                    val a = _slot_load(ctx, base, sp - 1)
+                    val ures = st.emit_unary_op(op, a)
+                    _slot_store(ctx, base, sp - 1, ures)
+                    pc = pc + 1
+                elif _is_binary_2_to_1(op):
+                    val a = _slot_load(ctx, base, sp - 2)
+                    val b = _slot_load(ctx, base, sp - 1)
+                    val bres = st.emit_binary_op(op, a, b, mask31, mask63)
+                    _slot_store(ctx, base, sp - 2, bres)
+                    sp = sp - 1
+                    pc = pc + 1
+                elif op >= WASM_SOP_LGET2_IADD and op <= WASM_SOP_LGET2_IMUL:
+                    val va = _slot_load(ctx, base, code[pc + 1])
+                    val vb = _slot_load(ctx, base, code[pc + 2])
+                    val r = if op == WASM_SOP_LGET2_IADD: cranelift_iadd(ctx, va, vb) elif op == WASM_SOP_LGET2_ISUB: cranelift_isub(ctx, va, vb) else: cranelift_imul(ctx, va, vb)
+                    _slot_store(ctx, base, sp, _wrap32_ir(ctx, r))
+                    sp = sp + 1
+                    pc = pc + 3
+                elif op >= WASM_SOP_LGET2_IADD_LSET and op <= WASM_SOP_LGET2_IMUL_LSET:
+                    val va = _slot_load(ctx, base, code[pc + 1])
+                    val vb = _slot_load(ctx, base, code[pc + 2])
+                    val r = if op == WASM_SOP_LGET2_IADD_LSET: cranelift_iadd(ctx, va, vb) elif op == WASM_SOP_LGET2_ISUB_LSET: cranelift_isub(ctx, va, vb) else: cranelift_imul(ctx, va, vb)
+                    _slot_store(ctx, base, code[pc + 3], _wrap32_ir(ctx, r))
+                    pc = pc + 4
+                elif op == WASM_SOP_LGET_ICONST_IADD or op == WASM_SOP_LGET_ICONST_ISUB:
+                    val va = _slot_load(ctx, base, code[pc + 1])
+                    val k = cranelift_iconst(ctx, CL_TYPE_I64, code[pc + 2])
+                    val r = if op == WASM_SOP_LGET_ICONST_IADD: cranelift_iadd(ctx, va, k) else: cranelift_isub(ctx, va, k)
+                    _slot_store(ctx, base, sp, _wrap32_ir(ctx, r))
+                    sp = sp + 1
+                    pc = pc + 3
+                elif op == WASM_SOP_LGET_ICONST_IADD_LSET or op == WASM_SOP_LGET_ICONST_ISUB_LSET:
+                    val va = _slot_load(ctx, base, code[pc + 1])
+                    val k = cranelift_iconst(ctx, CL_TYPE_I64, code[pc + 2])
+                    val r = if op == WASM_SOP_LGET_ICONST_IADD_LSET: cranelift_iadd(ctx, va, k) else: cranelift_isub(ctx, va, k)
+                    _slot_store(ctx, base, code[pc + 3], _wrap32_ir(ctx, r))
+                    pc = pc + 4
+                elif op == 0x10:
+                    val ci = code[pc + 1] - nimp
+                    val cf = m.funcs[ci]
+                    var fref = imported_refs[ci]
+                    if fref == 0:
+                        fref = cranelift_import_function(ctx, decl_handles[ci])
+                        imported_refs[ci] = fref
+                    var call_args: [i64] = []
+                    var a_idx = 0
+                    val arg_base = sp - cf.param_count
+                    while a_idx < cf.param_count:
+                        call_args.push(_slot_load(ctx, base, arg_base + a_idx))
+                        a_idx = a_idx + 1
+                    val ret_v = cranelift_call(ctx, fref, call_args)
+                    val trap_v = cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_TRAP_OFF)
+                    val cont_blk = cranelift_create_block(ctx)
+                    cranelift_brif(ctx, trap_v, trap_ret_blk, cont_blk)
+                    cranelift_switch_to_block(ctx, cont_blk)
+                    sp = arg_base
+                    if cf.result_count == 1:
+                        _slot_store(ctx, base, sp, ret_v)
+                        sp = sp + 1
+                    pc = pc + 2
+                elif op == 0x11:
+                    val ti = code[pc + 1]
+                    val tab = code[pc + 2]
+                    val ft = m.types[ti]
+                    val expected_ct = canon_types[ti]
+                    sp = sp - 1
+                    val u_idx = _u32_ir(ctx, _slot_load(ctx, base, sp))
+                    val dir_ptr = cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_TABLES_DIR_OFF)
+                    val tab_ptr = cranelift_load(ctx, CL_TYPE_I64, dir_ptr, tab * 16)
+                    val tab_len = cranelift_load(ctx, CL_TYPE_I64, dir_ptr, tab * 16 + 8)
+
+                    val is_oob = cranelift_icmp(ctx, CL_CMP_UGE, u_idx, tab_len)
+                    val inb_blk = cranelift_create_block(ctx)
+                    val undef_blk = st.trap_block(WASM_JIT_TRAP_UNDEFINED_ELEM)
+                    cranelift_brif(ctx, is_oob, undef_blk, inb_blk)
+                    cranelift_switch_to_block(ctx, inb_blk)
+
+                    val entry_addr = cranelift_iadd(ctx, tab_ptr, cranelift_ishl(ctx, u_idx, cranelift_iconst(ctx, CL_TYPE_I64, 4)))
+                    val canon_tag = cranelift_load(ctx, CL_TYPE_I64, entry_addr, 8)
+
+                    val is_null = cranelift_icmp(ctx, CL_CMP_EQ, canon_tag, cranelift_iconst(ctx, CL_TYPE_I64, -1))
+                    val non_null_blk = cranelift_create_block(ctx)
+                    val uninit_blk = st.trap_block(WASM_JIT_TRAP_UNINIT_ELEM)
+                    cranelift_brif(ctx, is_null, uninit_blk, non_null_blk)
+                    cranelift_switch_to_block(ctx, non_null_blk)
+
+                    val is_bad = cranelift_icmp(ctx, CL_CMP_SLT, canon_tag, zero)
+                    val valid_blk = cranelift_create_block(ctx)
+                    cranelift_brif(ctx, is_bad, undef_blk, valid_blk)
+                    cranelift_switch_to_block(ctx, valid_blk)
+
+                    val bad_sig = cranelift_icmp(ctx, CL_CMP_NE, canon_tag, cranelift_iconst(ctx, CL_TYPE_I64, expected_ct))
+                    val sig_ok_blk = cranelift_create_block(ctx)
+                    val mismatch_blk = st.trap_block(WASM_JIT_TRAP_INDIRECT_TYPE)
+                    cranelift_brif(ctx, bad_sig, mismatch_blk, sig_ok_blk)
+                    cranelift_switch_to_block(ctx, sig_ok_blk)
+
+                    val fn_ptr = cranelift_load(ctx, CL_TYPE_I64, entry_addr, 0)
+                    val ptr_zero = cranelift_icmp(ctx, CL_CMP_EQ, fn_ptr, zero)
+                    val call_blk = cranelift_create_block(ctx)
+                    cranelift_brif(ctx, ptr_zero, uninit_blk, call_blk)
+                    cranelift_switch_to_block(ctx, call_blk)
+
+                    val pcnt = ft.params.len()
+                    val arg_base = sp - pcnt
+                    var call_args: [i64] = []
+                    var a_idx = 0
+                    while a_idx < pcnt:
+                        call_args.push(_slot_load(ctx, base, arg_base + a_idx))
+                        a_idx = a_idx + 1
+                    val ret_v = cranelift_call_indirect(ctx, st.param_sigs[pcnt], fn_ptr, call_args)
+                    val trap_v = cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_TRAP_OFF)
+                    val cont_blk = cranelift_create_block(ctx)
+                    cranelift_brif(ctx, trap_v, trap_ret_blk, cont_blk)
+                    cranelift_switch_to_block(ctx, cont_blk)
+                    sp = arg_base
+                    if ft.results.len() == 1:
+                        _slot_store(ctx, base, sp, ret_v)
+                        sp = sp + 1
+                    pc = pc + 3
+                elif op == 0x04:
+                    sp = sp - 1
+                    val cond = cranelift_ireduce(ctx, CL_TYPE_I32, _slot_load(ctx, base, sp))
+                    val else_tgt = code[pc + 1]
+                    if else_tgt <= pc:
+                        val else_guard_blk = cranelift_create_block(ctx)
+                        cranelift_brif(ctx, cond, block_for_pc[pc + 2], else_guard_blk)
+                        cranelift_switch_to_block(ctx, else_guard_blk)
+                        _emit_backedge_guard(ctx, vmctx_addr, zero, one, trap_steps_blk, block_for_pc[else_tgt])
+                    else:
+                        cranelift_brif(ctx, cond, block_for_pc[pc + 2], block_for_pc[else_tgt])
+                    terminated = true
+                elif op == 0x05:
+                    val tgt = code[pc + 1]
+                    if tgt <= pc:
+                        _emit_backedge_guard(ctx, vmctx_addr, zero, one, trap_steps_blk, block_for_pc[tgt])
+                    else:
+                        cranelift_jump(ctx, block_for_pc[tgt])
+                    terminated = true
+                elif op == 0x0C:
+                    val tgt = code[pc + 1]
+                    _emit_branch_copy(ctx, base, sp, code[pc + 2], code[pc + 3])
+                    if tgt <= pc:
+                        _emit_backedge_guard(ctx, vmctx_addr, zero, one, trap_steps_blk, block_for_pc[tgt])
+                    else:
+                        cranelift_jump(ctx, block_for_pc[tgt])
+                    terminated = true
+                elif op == 0x0D:
+                    sp = sp - 1
+                    val cond = cranelift_ireduce(ctx, CL_TYPE_I32, _slot_load(ctx, base, sp))
+                    val tgt = code[pc + 1]
+                    val arity = code[pc + 2]
+                    val dst = code[pc + 3]
+                    _emit_cond_branch(ctx, base, sp, cond, tgt, block_for_pc[pc + 4], arity, dst, pc, block_for_pc[tgt], vmctx_addr, zero, one, trap_steps_blk)
+                    terminated = true
+                elif op == 0x0E:
+                    sp = sp - 1
+                    val u_idx = _u32_ir(ctx, _slot_load(ctx, base, sp))
+                    val cnt = code[pc + 1]
+                    var k = 0
+                    while k < cnt:
+                        val b_off = pc + 2 + k * 3
+                        val tgt = code[b_off]
+                        val arity = code[b_off + 1]
+                        val dst = code[b_off + 2]
+                        val is_match = cranelift_icmp(ctx, CL_CMP_EQ, u_idx, cranelift_iconst(ctx, CL_TYPE_I64, k))
+                        val hit_blk = cranelift_create_block(ctx)
+                        val nxt_blk = cranelift_create_block(ctx)
+                        cranelift_brif(ctx, is_match, hit_blk, nxt_blk)
+                        cranelift_switch_to_block(ctx, hit_blk)
+                        _emit_branch_copy(ctx, base, sp, arity, dst)
+                        if tgt <= pc:
+                            _emit_backedge_guard(ctx, vmctx_addr, zero, one, trap_steps_blk, block_for_pc[tgt])
+                        else:
+                            cranelift_jump(ctx, block_for_pc[tgt])
+                        cranelift_switch_to_block(ctx, nxt_blk)
+                        k = k + 1
+                    val def_off = pc + 2 + cnt * 3
+                    val def_tgt = code[def_off]
+                    _emit_branch_copy(ctx, base, sp, code[def_off + 1], code[def_off + 2])
+                    if def_tgt <= pc:
+                        _emit_backedge_guard(ctx, vmctx_addr, zero, one, trap_steps_blk, block_for_pc[def_tgt])
+                    else:
+                        cranelift_jump(ctx, block_for_pc[def_tgt])
+                    terminated = true
+                elif op == WASM_SOP_CMP2_BR_IF or op == WASM_SOP_CMP_CONST_BR_IF:
+                    val cmp_op = code[pc + 1]
+                    var va = _slot_load(ctx, base, code[pc + 2])
+                    var vb = if op == WASM_SOP_CMP2_BR_IF: _slot_load(ctx, base, code[pc + 3]) else: cranelift_iconst(ctx, CL_TYPE_I64, code[pc + 3])
+                    if _is_i32_unsigned_cmp(cmp_op):
+                        va = _u32_ir(ctx, va)
+                        vb = _u32_ir(ctx, vb)
+                    else:
+                        va = _wrap32_ir(ctx, va)
+                        vb = _wrap32_ir(ctx, vb)
+                    val cond = cranelift_icmp(ctx, _cmp_code(cmp_op), va, vb)
+                    val tgt = code[pc + 4]
+                    val arity = code[pc + 5]
+                    val dst = code[pc + 6]
+                    _emit_cond_branch(ctx, base, sp, cond, tgt, block_for_pc[pc + 7], arity, dst, pc, block_for_pc[tgt], vmctx_addr, zero, one, trap_steps_blk)
+                    terminated = true
+                elif op == 0x0F:
+                    val ret_val = if f.result_count == 1: _slot_load(ctx, base, sp - 1) else: zero
+                    cranelift_return(ctx, ret_val)
+                    terminated = true
+                else:
+                    cranelift_return(ctx, zero)
+                    terminated = true
+        start_pc = start_pc + 1
+
+    # Emit shared trap landing pads referenced by this function, preserving first trap.
+    var tc = 1
+    while tc <= 8:
+        val tblk = st.trap_blks[tc]
+        if tblk != 0:
+            val set_tc_blk = cranelift_create_block(ctx)
+            cranelift_switch_to_block(ctx, tblk)
+            cranelift_brif(ctx, cranelift_load(ctx, CL_TYPE_I64, vmctx_addr, VMCTX_TRAP_OFF), trap_ret_blk, set_tc_blk)
+            cranelift_switch_to_block(ctx, set_tc_blk)
+            cranelift_store(ctx, cranelift_iconst(ctx, CL_TYPE_I64, tc), vmctx_addr, VMCTX_TRAP_OFF)
+            cranelift_store(ctx, zero, vmctx_addr, VMCTX_FUEL_OFF)
+            cranelift_return(ctx, zero)
+        tc = tc + 1
+
+    cranelift_seal_all_blocks(ctx)
+    val func_id = cranelift_end_function(ctx)
+    if func_id == 0:
+        return 0
+    if not cranelift_define_function(mod_handle, func_id, ctx):
+        return 0
+    func_id
+
+fn _emit_entry_thunk(mod_handle: i64, li: i64, param_count: i64, decl_handle: i64, arg_buf: i64) -> bool:
+    val entry_sig = cranelift_new_signature(CL_CALL_CONV_C)
+    cranelift_sig_set_return(entry_sig, CL_TYPE_I64)
+    val entry_name = "__wasm_entry_{li}"
+    val ctx = cranelift_begin_function(mod_handle, entry_name, entry_sig)
+    if ctx == 0:
+        return false
+    val blk = cranelift_create_block(ctx)
+    cranelift_switch_to_block(ctx, blk)
+    val fref = cranelift_import_function(ctx, decl_handle)
+    val buf_addr = cranelift_iconst(ctx, CL_TYPE_I64, arg_buf)
+    val stack_top = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val stack_limit = cranelift_isub(ctx, stack_top, cranelift_iconst(ctx, CL_TYPE_I64, WASM_JIT_MAX_STACK_BYTES))
+    cranelift_store(ctx, stack_limit, buf_addr, VMCTX_STACK_LIMIT_OFF)
+    var call_args: [i64] = []
+    var i = 0
+    while i < param_count:
+        call_args.push(cranelift_load(ctx, CL_TYPE_I64, buf_addr, i * 8))
+        i = i + 1
+    val ret_v = cranelift_call(ctx, fref, call_args)
+    cranelift_return(ctx, ret_v)
+    cranelift_seal_all_blocks(ctx)
+    val func_id = cranelift_end_function(ctx)
+    if func_id == 0:
+        return false
+    cranelift_define_function(mod_handle, func_id, ctx)
+
+# Native 0-arg helper `__wasm_zero_buf` reading (dst_ptr, byte_len) from
+# arg_buf[0..16] and zeroing 8-byte words at native memory bandwidth.
+fn _emit_zero_buf_helper(mod_handle: i64, arg_buf: i64) -> bool:
+    val sig = cranelift_new_signature(CL_CALL_CONV_C)
+    cranelift_sig_set_return(sig, CL_TYPE_I64)
+    val ctx = cranelift_begin_function(mod_handle, "__wasm_zero_buf", sig)
+    if ctx == 0:
+        return false
+    val entry_blk = cranelift_create_block(ctx)
+    val hdr_blk = cranelift_create_block(ctx)
+    val body_blk = cranelift_create_block(ctx)
+    val exit_blk = cranelift_create_block(ctx)
+
+    cranelift_switch_to_block(ctx, entry_blk)
+    val slot = cranelift_stack_slot(ctx, 8, 8)
+    val off_addr = cranelift_stack_addr(ctx, slot, 0)
+    val vm_addr = cranelift_iconst(ctx, CL_TYPE_I64, arg_buf)
+    val dst_ptr = cranelift_load(ctx, CL_TYPE_I64, vm_addr, 0)
+    val byte_len = cranelift_load(ctx, CL_TYPE_I64, vm_addr, 8)
+    val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    val eight = cranelift_iconst(ctx, CL_TYPE_I64, 8)
+    cranelift_store(ctx, zero, off_addr, 0)
+    cranelift_jump(ctx, hdr_blk)
+
+    cranelift_switch_to_block(ctx, hdr_blk)
+    val cur_off = cranelift_load(ctx, CL_TYPE_I64, off_addr, 0)
+    val more = cranelift_icmp(ctx, CL_CMP_SLT, cur_off, byte_len)
+    cranelift_brif(ctx, more, body_blk, exit_blk)
+
+    cranelift_switch_to_block(ctx, body_blk)
+    val cur2 = cranelift_load(ctx, CL_TYPE_I64, off_addr, 0)
+    cranelift_store(ctx, zero, cranelift_iadd(ctx, dst_ptr, cur2), 0)
+    cranelift_store(ctx, cranelift_iadd(ctx, cur2, eight), off_addr, 0)
+    cranelift_jump(ctx, hdr_blk)
+
+    cranelift_switch_to_block(ctx, exit_blk)
+    cranelift_return(ctx, zero)
+
+    cranelift_seal_all_blocks(ctx)
+    val func_id = cranelift_end_function(ctx)
+    if func_id == 0:
+        return false
+    cranelift_define_function(mod_handle, func_id, ctx)
+
+fn _cleanup_raw(mod_handle: i64, arg_buf: i64, globals_buf: i64, tables_dir_buf: i64):
+    if arg_buf != 0:
+        rt_free(arg_buf)
+    if globals_buf != 0:
+        rt_free(globals_buf)
+    if tables_dir_buf != 0:
+        rt_free(tables_dir_buf)
+    if mod_handle != 0:
+        cranelift_free_module(mod_handle)
+
+# Compiles all eligible functions in `m` into a native Cranelift JIT module.
+# Never fails hard: if Cranelift is unavailable or the module has errors or no
+# eligible functions, returns an empty WasmJitModule that routes to Tier-0.
+pub fn wasm_jit_compile_module(m: WasmModule) -> WasmJitModule:
+    val nf = m.funcs.len()
+    val nimp = m.func_import_count
+    var empty = WasmJitModule.empty(nimp, nf)
+    if m.error != "" or nf == 0 or not wasm_jit_available():
+        return empty
+
+    val canon_types = _jit_canon_types(m)
+    val (eligible, all_sp, all_ldr) = _compute_eligibility(m, canon_types)
+    var elig_count = 0
+    var li = 0
+    while li < nf:
+        if eligible[li]:
+            elig_count = elig_count + 1
+        li = li + 1
+    if elig_count == 0:
+        return empty
+
+    val traits = _compute_traits(m, eligible, all_sp, canon_types)
+
+    val mod_handle = cranelift_new_module("wasm_tier1", CL_TARGET_HOST)
+    if mod_handle == 0:
+        return empty
+    val arg_buf = rt_alloc(WASM_JIT_VMCTX_BYTES)
+    if arg_buf == 0:
+        cranelift_free_module(mod_handle)
+        return empty
+
+    var k = 0
+    while k < WASM_JIT_VMCTX_BYTES:
+        rt_ptr_write_i64(arg_buf, k, 0)
+        k = k + 8
+    rt_ptr_write_i64(arg_buf, VMCTX_MEM_NZ_LO_WI_OFF, WASM_JIT_I64_MAX)
+    rt_ptr_write_i64(arg_buf, VMCTX_MEM_NZ_HI_WI_OFF, -1)
+
+    var globals_buf = 0
+    if m.globals.len() > 0:
+        globals_buf = rt_alloc(m.globals.len() * 8)
+        if globals_buf == 0:
+            _cleanup_raw(mod_handle, arg_buf, 0, 0)
+            return empty
+        rt_ptr_write_i64(arg_buf, VMCTX_GLOBALS_PTR_OFF, globals_buf)
+
+    var tables_dir_buf = 0
+    if m.tables.len() > 0:
+        tables_dir_buf = rt_alloc(m.tables.len() * 16)
+        if tables_dir_buf == 0:
+            _cleanup_raw(mod_handle, arg_buf, globals_buf, 0)
+            return empty
+        rt_ptr_write_i64(arg_buf, VMCTX_TABLES_DIR_OFF, tables_dir_buf)
+
+    # Pre-create shared Cranelift signatures for 0..WASM_JIT_MAX_PARAMS i64 args -> i64.
+    var param_sigs: [i64] = []
+    var ar = 0
+    while ar <= WASM_JIT_MAX_PARAMS:
+        val psig = cranelift_new_signature(CL_CALL_CONV_C)
+        var pi = 0
+        while pi < ar:
+            cranelift_sig_add_param(psig, CL_TYPE_I64)
+            pi = pi + 1
+        cranelift_sig_set_return(psig, CL_TYPE_I64)
+        param_sigs.push(psig)
+        ar = ar + 1
+
+    var sqrt_decl = 0
+    if traits.any_sqrt:
+        val sqrt_sig = cranelift_new_signature(CL_CALL_CONV_C)
+        cranelift_sig_add_param(sqrt_sig, CL_TYPE_F64)
+        cranelift_sig_set_return(sqrt_sig, CL_TYPE_F64)
+        sqrt_decl = cranelift_declare_function(mod_handle, "sqrt", sqrt_sig, CL_LINKAGE_IMPORT)
+        if sqrt_decl == 0:
+            _cleanup_raw(mod_handle, arg_buf, globals_buf, tables_dir_buf)
+            return empty
+
+    if traits.any_mem:
+        if not _emit_zero_buf_helper(mod_handle, arg_buf):
+            _cleanup_raw(mod_handle, arg_buf, globals_buf, tables_dir_buf)
+            return empty
+
+    # Pass 1: declare all eligible native functions for direct/recursive/table calls.
+    var decl_handles: [i64] = []
+    li = 0
+    while li < nf:
+        if eligible[li]:
+            val sig = param_sigs[m.funcs[li].param_count]
+            val decl = cranelift_declare_function(mod_handle, "__wasm_fn_{li}", sig, CL_LINKAGE_EXPORT)
+            if decl == 0:
+                _cleanup_raw(mod_handle, arg_buf, globals_buf, tables_dir_buf)
+                return empty
+            decl_handles.push(decl)
+        else:
+            decl_handles.push(0)
+        li = li + 1
+
+    # Pass 2: emit bodies for eligible functions.
+    li = 0
+    while li < nf:
+        if eligible[li]:
+            val sig = param_sigs[m.funcs[li].param_count]
+            val fid = _emit_func_body(
+                m,
+                mod_handle,
+                li,
+                sig,
+                decl_handles,
+                param_sigs,
+                sqrt_decl,
+                arg_buf,
+                canon_types,
+                all_sp[li],
+                all_ldr[li]
+            )
+            if fid == 0:
+                _cleanup_raw(mod_handle, arg_buf, globals_buf, tables_dir_buf)
+                return empty
+        li = li + 1
+
+    # Pass 3: emit 0-arg entry thunks reading parameters from `arg_buf`.
+    li = 0
+    while li < nf:
+        if eligible[li]:
+            if not _emit_entry_thunk(mod_handle, li, m.funcs[li].param_count, decl_handles[li], arg_buf):
+                _cleanup_raw(mod_handle, arg_buf, globals_buf, tables_dir_buf)
+                return empty
+        li = li + 1
+
+    val fin = cranelift_finalize_module(mod_handle)
+    if fin == 0:
+        _cleanup_raw(mod_handle, arg_buf, globals_buf, tables_dir_buf)
+        return empty
+
+    val zero_fn_ptr = if traits.any_mem: cranelift_get_function_ptr(mod_handle, "__wasm_zero_buf") else: 0
+
+    var entry_ptrs: [i64] = []
+    var fn_ptrs: [i64] = []
+    var rcounts: [i64] = []
+    var pcounts: [i64] = []
+    var compiled = 0
+    li = 0
+    while li < nf:
+        rcounts.push(m.funcs[li].result_count)
+        pcounts.push(m.funcs[li].param_count)
+        if eligible[li]:
+            val eptr = cranelift_get_function_ptr(mod_handle, "__wasm_entry_{li}")
+            val fptr = cranelift_get_function_ptr(mod_handle, "__wasm_fn_{li}")
+            entry_ptrs.push(eptr)
+            fn_ptrs.push(fptr)
+            if eptr != 0 and fptr != 0:
+                compiled = compiled + 1
+        else:
+            entry_ptrs.push(0)
+            fn_ptrs.push(0)
+        li = li + 1
+
+    if compiled == 0:
+        _cleanup_raw(mod_handle, arg_buf, globals_buf, tables_dir_buf)
+        return empty
+
+    var gmut: [bool] = []
+    var gi = 0
+    while gi < m.globals.len():
+        gmut.push(m.globals[gi].mutable)
+        gi = gi + 1
+
+    var func_cts: [i64] = []
+    var fi = 0
+    while fi < m.func_type_indices.len():
+        func_cts.push(canon_types[m.func_type_indices[fi]])
+        fi = fi + 1
+
+    WasmJitModule(
+        module_handle: mod_handle,
+        arg_buf: arg_buf,
+        globals_buf: globals_buf,
+        tables_dir_buf: tables_dir_buf,
+        zero_fn_ptr: zero_fn_ptr,
+        func_import_count: nimp,
+        entry_ptrs: entry_ptrs,
+        fn_ptrs: fn_ptrs,
+        compiled_count: compiled,
+        result_counts: rcounts,
+        param_counts: pcounts,
+        max_steps: WASM_JIT_DEFAULT_MAX_STEPS,
+        uses_mem: traits.uses_mem,
+        uses_globals: traits.uses_globals,
+        uses_tables: traits.uses_tables,
+        global_mutable: gmut,
+        table_count: m.tables.len(),
+        func_canon_types: func_cts
+    )
+
+fn _native_zero_range(jit: WasmJitModule, dst_ptr: i64, byte_len: i64):
+    if dst_ptr == 0 or byte_len <= 0:
+        return
+    if jit.zero_fn_ptr != 0:
+        rt_ptr_write_i64(jit.arg_buf, 0, dst_ptr)
+        rt_ptr_write_i64(jit.arg_buf, 8, byte_len)
+        val _ = cranelift_call_function_ptr(jit.zero_fn_ptr, 0, 0)
+        return
+    var off = 0
+    while off < byte_len:
+        rt_ptr_write_i64(dst_ptr, off, 0)
+        off = off + 8
+
+fn _sync_memory_in(inst: WasmInstance, jit: WasmJitModule) -> bool:
+    val vbuf = jit.arg_buf
+    val mem_len = inst.memory.len()
+    if mem_len <= 0:
+        rt_ptr_write_i64(vbuf, VMCTX_MEM_PTR_OFF, 0)
+        rt_ptr_write_i64(vbuf, VMCTX_MEM_LEN_OFF, 0)
+        rt_ptr_write_i64(vbuf, VMCTX_DIRTY_LO_OFF, WASM_JIT_I64_MAX)
+        rt_ptr_write_i64(vbuf, VMCTX_DIRTY_HI_OFF, -1)
+        return true
+
+    val word_count = inst.mem_words.len()
+    val need_bytes = word_count * 8
+    var mem_buf = rt_ptr_read_i64(vbuf, VMCTX_OWNED_MEM_BUF_OFF)
+    val mem_cap = rt_ptr_read_i64(vbuf, VMCTX_OWNED_MEM_CAP_OFF)
+
+    if mem_buf == 0 or mem_cap < need_bytes:
+        val new_buf = rt_alloc(need_bytes)
+        if new_buf == 0:
+            return false
+        if mem_buf != 0:
+            rt_free(mem_buf)
+        mem_buf = new_buf
+        rt_ptr_write_i64(vbuf, VMCTX_OWNED_MEM_BUF_OFF, mem_buf)
+        rt_ptr_write_i64(vbuf, VMCTX_OWNED_MEM_CAP_OFF, need_bytes)
+        _native_zero_range(jit, mem_buf, need_bytes)
+        rt_ptr_write_i64(vbuf, VMCTX_MEM_NZ_LO_WI_OFF, WASM_JIT_I64_MAX)
+        rt_ptr_write_i64(vbuf, VMCTX_MEM_NZ_HI_WI_OFF, -1)
+    else:
+        val prev_lo = rt_ptr_read_i64(vbuf, VMCTX_MEM_NZ_LO_WI_OFF)
+        val prev_hi = rt_ptr_read_i64(vbuf, VMCTX_MEM_NZ_HI_WI_OFF)
+        if prev_hi >= 0 and prev_lo <= prev_hi:
+            _native_zero_range(jit, mem_buf + prev_lo * 8, (prev_hi - prev_lo + 1) * 8)
+            rt_ptr_write_i64(vbuf, VMCTX_MEM_NZ_LO_WI_OFF, WASM_JIT_I64_MAX)
+            rt_ptr_write_i64(vbuf, VMCTX_MEM_NZ_HI_WI_OFF, -1)
+
+    val words = inst.mem_words
+    var nz_lo = WASM_JIT_I64_MAX
+    var nz_hi = -1
+    var wi = 0
+    while wi < word_count:
+        val w = words[wi]
+        if w != 0:
+            rt_ptr_write_i64(mem_buf, wi * 8, w)
+            if wi < nz_lo:
+                nz_lo = wi
+            if wi > nz_hi:
+                nz_hi = wi
+        wi = wi + 1
+
+    rt_ptr_write_i64(vbuf, VMCTX_MEM_NZ_LO_WI_OFF, nz_lo)
+    rt_ptr_write_i64(vbuf, VMCTX_MEM_NZ_HI_WI_OFF, nz_hi)
+    rt_ptr_write_i64(vbuf, VMCTX_MEM_PTR_OFF, mem_buf)
+    rt_ptr_write_i64(vbuf, VMCTX_MEM_LEN_OFF, mem_len)
+    rt_ptr_write_i64(vbuf, VMCTX_DIRTY_LO_OFF, WASM_JIT_I64_MAX)
+    rt_ptr_write_i64(vbuf, VMCTX_DIRTY_HI_OFF, -1)
+    true
+
+fn _sync_memory_out(mut inst: WasmInstance, jit: WasmJitModule):
+    val vbuf = jit.arg_buf
+    val dirty_hi = rt_ptr_read_i64(vbuf, VMCTX_DIRTY_HI_OFF)
+    if dirty_hi <= 0:
+        return
+    val dirty_lo = rt_ptr_read_i64(vbuf, VMCTX_DIRTY_LO_OFF)
+    if dirty_lo < 0 or dirty_lo >= dirty_hi:
+        return
+    val mem_buf = rt_ptr_read_i64(vbuf, VMCTX_OWNED_MEM_BUF_OFF)
+    if mem_buf == 0:
+        return
+
+    var mem = inst.memory
+    var words = inst.mem_words
+    val mem_len = mem.len()
+    val word_count = words.len()
+    val first_wi = dirty_lo >> 3
+    var last_wi = (dirty_hi - 1) >> 3
+    if last_wi >= word_count:
+        last_wi = word_count - 1
+
+    var nz_lo = rt_ptr_read_i64(vbuf, VMCTX_MEM_NZ_LO_WI_OFF)
+    var nz_hi = rt_ptr_read_i64(vbuf, VMCTX_MEM_NZ_HI_WI_OFF)
+    if first_wi < nz_lo:
+        nz_lo = first_wi
+    if last_wi > nz_hi:
+        nz_hi = last_wi
+    rt_ptr_write_i64(vbuf, VMCTX_MEM_NZ_LO_WI_OFF, nz_lo)
+    rt_ptr_write_i64(vbuf, VMCTX_MEM_NZ_HI_WI_OFF, nz_hi)
+
+    var wi = first_wi
+    while wi <= last_wi:
+        val w = rt_ptr_read_i64(mem_buf, wi * 8)
+        words[wi] = w
+        val b0 = wi * 8
+        if b0 + 7 < mem_len:
+            mem[b0] = (w & 0xFF).to_u8()
+            mem[b0 + 1] = ((w >> 8) & 0xFF).to_u8()
+            mem[b0 + 2] = ((w >> 16) & 0xFF).to_u8()
+            mem[b0 + 3] = ((w >> 24) & 0xFF).to_u8()
+            mem[b0 + 4] = ((w >> 32) & 0xFF).to_u8()
+            mem[b0 + 5] = ((w >> 40) & 0xFF).to_u8()
+            mem[b0 + 6] = ((w >> 48) & 0xFF).to_u8()
+            mem[b0 + 7] = ((w >> 56) & 0xFF).to_u8()
+        else:
+            var bi = 0
+            while bi < 8 and b0 + bi < mem_len:
+                mem[b0 + bi] = ((w >> (bi * 8)) & 0xFF).to_u8()
+                bi = bi + 1
+        wi = wi + 1
+
+    inst.memory = mem
+    inst.mem_words = words
+    inst.mark_dirty(dirty_lo, dirty_hi)
+
+fn _sync_tables_in(inst: WasmInstance, jit: WasmJitModule) -> bool:
+    if jit.tables_dir_buf == 0:
+        return true
+    val vbuf = jit.arg_buf
+    val ntabs = inst.tables.len()
+    var total_entries = 0
+    var t = 0
+    while t < ntabs:
+        total_entries = total_entries + inst.tables[t].len()
+        t = t + 1
+
+    var tab_buf = rt_ptr_read_i64(vbuf, VMCTX_OWNED_TAB_BUF_OFF)
+    val tab_cap = rt_ptr_read_i64(vbuf, VMCTX_OWNED_TAB_CAP_OFF)
+    val need_bytes = if total_entries > 0: total_entries * 16 else: 16
+    if tab_buf == 0 or tab_cap < need_bytes:
+        val new_buf = rt_alloc(need_bytes)
+        if new_buf == 0:
+            return false
+        if tab_buf != 0:
+            rt_free(tab_buf)
+        tab_buf = new_buf
+        rt_ptr_write_i64(vbuf, VMCTX_OWNED_TAB_BUF_OFF, tab_buf)
+        rt_ptr_write_i64(vbuf, VMCTX_OWNED_TAB_CAP_OFF, need_bytes)
+
+    var cur_off = 0
+    t = 0
+    while t < ntabs:
+        val table = inst.tables[t]
+        val tlen = table.len()
+        val base_ptr = tab_buf + cur_off
+        rt_ptr_write_i64(jit.tables_dir_buf, t * 16, base_ptr)
+        rt_ptr_write_i64(jit.tables_dir_buf, t * 16 + 8, tlen)
+        var k = 0
+        while k < tlen:
+            val callee = table[k]
+            if callee == -1:
+                rt_ptr_write_i64(base_ptr, k * 16, 0)
+                rt_ptr_write_i64(base_ptr, k * 16 + 8, -1)
+            elif callee < 0 or callee >= jit.func_canon_types.len():
+                rt_ptr_write_i64(base_ptr, k * 16, 0)
+                rt_ptr_write_i64(base_ptr, k * 16 + 8, -2)
+            else:
+                val ct = jit.func_canon_types[callee]
+                val cli = callee - jit.func_import_count
+                val fptr = if cli >= 0 and cli < jit.fn_ptrs.len(): jit.fn_ptrs[cli] else: 0
+                rt_ptr_write_i64(base_ptr, k * 16, fptr)
+                rt_ptr_write_i64(base_ptr, k * 16 + 8, ct)
+            k = k + 1
+        cur_off = cur_off + tlen * 16
+        t = t + 1
+    true
+
+# Returns the trap message from the most recent JIT invocation, or "" if none.
+pub fn wasm_jit_last_trap(jit: WasmJitModule) -> text:
+    if jit.arg_buf == 0:
+        return ""
+    _jit_trap_message(rt_ptr_read_i64(jit.arg_buf, VMCTX_TRAP_OFF))
+
+fn _wasm_jit_invoke_with_steps(jit: WasmJitModule, func_index: i64, args: [i64], max_steps: i64) -> (bool, i64):
+    if jit.arg_buf != 0:
+        rt_ptr_write_i64(jit.arg_buf, VMCTX_TRAP_OFF, WASM_JIT_TRAP_NONE)
+    val li = func_index - jit.func_import_count
+    if jit.module_handle == 0 or jit.arg_buf == 0 or li < 0 or li >= jit.entry_ptrs.len():
+        return (false, 0)
+    val ptr = jit.entry_ptrs[li]
+    if ptr == 0 or li >= jit.param_counts.len() or args.len() != jit.param_counts[li]:
+        return (false, 0)
+    if args.len() > WASM_JIT_MAX_PARAMS:
+        return (false, 0)
+    if jit.uses_mem[li] or jit.uses_globals[li] or jit.uses_tables[li]:
+        return (false, 0)
+
+    val vbuf = jit.arg_buf
+    var i = 0
+    while i < args.len():
+        rt_ptr_write_i64(vbuf, i * 8, args[i])
+        i = i + 1
+    while i < WASM_JIT_MAX_PARAMS:
+        rt_ptr_write_i64(vbuf, i * 8, 0)
+        i = i + 1
+    val budget = if max_steps > 0: max_steps else: WASM_JIT_DEFAULT_MAX_STEPS
+    rt_ptr_write_i64(vbuf, VMCTX_FUEL_OFF, budget)
+    rt_ptr_write_i64(vbuf, VMCTX_TRAP_OFF, WASM_JIT_TRAP_NONE)
+    val res = cranelift_call_function_ptr(ptr, 0, 0)
+    if rt_ptr_read_i64(vbuf, VMCTX_TRAP_OFF) != WASM_JIT_TRAP_NONE:
+        return (false, 0)
+    (true, res)
+
+# Invokes a pure (instance-free) JIT-compiled function directly. Returns
+# (true, result) if the function ran natively without trapping, or (false, 0)
+# on fallback, arity mismatch, or sandbox/runtime trap (check
+# `wasm_jit_last_trap(jit)`).
+pub fn wasm_jit_invoke(jit: WasmJitModule, func_index: i64, args: [i64]) -> (bool, i64):
+    _wasm_jit_invoke_with_steps(jit, func_index, args, jit.max_steps)
+
+# Invokes any JIT-compiled function natively against `inst` (synchronizing
+# globals, linear memory, tables, and trap state). Returns `(true, status)`
+# when handled by Tier-1 Cranelift (`status` is WASM_STATUS_OK or
+# WASM_STATUS_TRAP), or `(false, 0)` if ineligible for Tier-1.
+pub fn wasm_jit_invoke_on_instance(mut inst: WasmInstance, jit: WasmJitModule, func_index: i64, args: [i64]) -> (bool, i64):
+    if jit.arg_buf != 0:
+        rt_ptr_write_i64(jit.arg_buf, VMCTX_TRAP_OFF, WASM_JIT_TRAP_NONE)
+    val li = func_index - jit.func_import_count
+    if jit.module_handle == 0 or jit.arg_buf == 0 or li < 0 or li >= jit.entry_ptrs.len():
+        return (false, 0)
+    # The native buffers have the size of the compiled module: an instance of
+    # another module would be written past their end.
+    if inst.globals.len() != jit.global_mutable.len() or inst.tables.len() != jit.table_count:
+        return (false, 0)
+    if inst.running:
+        return (false, 0)
+    val ptr = jit.entry_ptrs[li]
+    if ptr == 0:
+        return (false, 0)
+    if li < jit.param_counts.len() and args.len() != jit.param_counts[li]:
+        inst.results = []
+        inst.trap = "wrong argument count: expected {jit.param_counts[li]}, got {args.len()}"
+        return (true, WASM_STATUS_TRAP)
+    if args.len() > WASM_JIT_MAX_PARAMS:
+        return (false, 0)
+
+    val vbuf = jit.arg_buf
+    if jit.uses_globals[li] and jit.globals_buf != 0:
+        var gi = 0
+        while gi < inst.globals.len():
+            rt_ptr_write_i64(jit.globals_buf, gi * 8, inst.globals[gi])
+            gi = gi + 1
+
+    if jit.uses_mem[li]:
+        if not _sync_memory_in(inst, jit):
+            return (false, 0)
+
+    if jit.uses_tables[li]:
+        if not _sync_tables_in(inst, jit):
+            return (false, 0)
+
+    # Write call arguments AFTER _sync_memory_in (which uses vbuf[0..16] if
+    # __wasm_zero_buf ran), zero-padding unused arg slots.
+    var i = 0
+    while i < args.len():
+        rt_ptr_write_i64(vbuf, i * 8, args[i])
+        i = i + 1
+    while i < WASM_JIT_MAX_PARAMS:
+        rt_ptr_write_i64(vbuf, i * 8, 0)
+        i = i + 1
+
+    val raw_steps = if inst.max_steps > 0 and inst.max_steps < jit.max_steps: inst.max_steps else: jit.max_steps
+    val budget = if raw_steps > 0: raw_steps else: WASM_JIT_DEFAULT_MAX_STEPS
+    rt_ptr_write_i64(vbuf, VMCTX_FUEL_OFF, budget)
+    rt_ptr_write_i64(vbuf, VMCTX_TRAP_OFF, WASM_JIT_TRAP_NONE)
+
+    val res = cranelift_call_function_ptr(ptr, 0, 0)
+    val trap_code = rt_ptr_read_i64(vbuf, VMCTX_TRAP_OFF)
+    val rem_fuel = rt_ptr_read_i64(vbuf, VMCTX_FUEL_OFF)
+    val used_steps = budget - rem_fuel
+    inst.steps = if used_steps > 0: used_steps else: 0
+
+    # WebAssembly spec: mutations to globals and linear memory prior to a trap
+    # remain committed on the instance.
+    if jit.uses_globals[li] and jit.globals_buf != 0:
+        var g = inst.globals
+        var gi = 0
+        while gi < g.len() and gi < jit.global_mutable.len():
+            if jit.global_mutable[gi]:
+                g[gi] = rt_ptr_read_i64(jit.globals_buf, gi * 8)
+            gi = gi + 1
+        inst.globals = g
+
+    if jit.uses_mem[li]:
+        _sync_memory_out(inst, jit)
+
+    if trap_code != WASM_JIT_TRAP_NONE:
+        inst.results = []
+        inst.trap = _jit_trap_message(trap_code)
+        return (true, WASM_STATUS_TRAP)
+
+    if jit.result_counts[li] == 1:
+        inst.results = [res]
+    else:
+        inst.results = []
+    inst.trap = ""
+    (true, WASM_STATUS_OK)
+
+# Runs a function on Tier-1 Cranelift JIT when eligible, falling back to
+# Tier-0 bytecode interpreter otherwise.
+pub fn wasm_jit_invoke_or_interp(mut inst: WasmInstance, jit: WasmJitModule, func_index: i64, args: [i64]) -> i64:
+    val (hit, status) = wasm_jit_invoke_on_instance(inst, jit, func_index, args)
+    if hit:
+        return status
+    wasm_invoke(inst, func_index, args)
+
+pub fn wasm_jit_free(mut jit: WasmJitModule):
+    if jit.arg_buf != 0:
+        val owned_mem = rt_ptr_read_i64(jit.arg_buf, VMCTX_OWNED_MEM_BUF_OFF)
+        if owned_mem != 0:
+            rt_free(owned_mem)
+            rt_ptr_write_i64(jit.arg_buf, VMCTX_OWNED_MEM_BUF_OFF, 0)
+        val owned_tab = rt_ptr_read_i64(jit.arg_buf, VMCTX_OWNED_TAB_BUF_OFF)
+        if owned_tab != 0:
+            rt_free(owned_tab)
+            rt_ptr_write_i64(jit.arg_buf, VMCTX_OWNED_TAB_BUF_OFF, 0)
+        rt_free(jit.arg_buf)
+        jit.arg_buf = 0
+    if jit.globals_buf != 0:
+        rt_free(jit.globals_buf)
+        jit.globals_buf = 0
+    if jit.tables_dir_buf != 0:
+        rt_free(jit.tables_dir_buf)
+        jit.tables_dir_buf = 0
+    if jit.module_handle != 0:
+        cranelift_free_module(jit.module_handle)
+        jit.module_handle = 0
+    jit.zero_fn_ptr = 0
+    var i = 0
+    while i < jit.entry_ptrs.len():
+        jit.entry_ptrs[i] = 0
+        jit.fn_ptrs[i] = 0
+        i = i + 1
+    jit.compiled_count = 0
+
+export WasmJitModule, wasm_jit_available, wasm_jit_compile_module
+export wasm_jit_invoke, wasm_jit_invoke_on_instance, wasm_jit_invoke_or_interp
+export wasm_jit_last_trap, wasm_jit_free

@@ -1,7 +1,7 @@
 # Shared use-path parser: module and lexical imports retain identical syntax.
 # This owner does not import statement/block parsing, avoiding a dependency cycle.
 use compiler.core.tokens.{tok_kind_name, keyword_lookup, TOK_DOT, TOK_DOTDOT, TOK_DOTDOTDOT, TOK_MINUS, TOK_SLASH, TOK_KW_AS, TOK_IDENT, TOK_INT_LIT, TOK_FLOAT_LIT, TOK_SUFFIXED_INT, TOK_SUFFIXED_FLOAT, TOK_ERROR}
-use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get, parser_advance, parser_expect, parser_note_use_import}
+use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get, parser_advance, parser_expect, parser_error, parser_note_use_import}
 use compiler.frontend.core.lexer.{lex_token_start_get, lex_token_end_get, lex_source_byte_offset, lex_source_slice}
 use compiler.core.lexer_chars.{is_digit, is_ident_char}
 use compiler.core.types.{flat_span_new}
@@ -116,6 +116,16 @@ fn consume_use_path_segment() -> text:
         parser_advance()
     seg
 
+# The parser cannot know whether an imported name is a value or a type, so
+# `new[0]` after such an import would silently stay an allocation.
+fn refuse_import_alias_new(alias: text) -> ():
+    if alias == "new":
+        parser_error("an import cannot be renamed to `new`; choose another alias")
+
+fn refuse_import_symbol_new(name: text) -> ():
+    if name == "new":
+        parser_error("an import cannot bind `new`; rename it with `as <alias>`")
+
 fn parse_use_decl() -> i64:
     _parser_last_use_was_wildcard = false
     # Keep original source provenance through every return route. Lexer
@@ -154,15 +164,18 @@ fn parse_use_decl() -> i64:
         module_path = "."
 
     # Parse module path: a.b.c
+    var last_seg: text = ""
     val first_seg = consume_use_path_segment()
     if first_seg != "":
         if module_path != "":
             module_path = module_path + first_seg
         else:
             module_path = first_seg
+        last_seg = first_seg
         import_end = _last_use_segment_end
     elif module_path == "":
         module_path = par_text_get()
+        last_seg = module_path
         import_end = lex_token_end_get()
         parser_expect(TOK_IDENT)
     while true:
@@ -197,9 +210,18 @@ fn parse_use_decl() -> i64:
         val next_seg = consume_use_path_segment()
         if next_seg != "":
             module_path = module_path + sep_text + next_seg
+            if sep_kind == TOK_MINUS:
+                last_seg = last_seg + "-" + next_seg
+            else:
+                last_seg = next_seg
             import_end = _last_use_segment_end
         else:
-            module_path = module_path + sep_text + par_text_get()
+            val fallback_seg = par_text_get()
+            module_path = module_path + sep_text + fallback_seg
+            if sep_kind == TOK_MINUS:
+                last_seg = last_seg + "-" + fallback_seg
+            else:
+                last_seg = fallback_seg
             import_end = lex_token_end_get()
             parser_expect(TOK_IDENT)
         # Check for trailing * without dot: use ffi.io*
@@ -245,10 +267,12 @@ fn parse_use_decl() -> i64:
                     import_end = lex_token_end_get()
                     parser_advance()  # consume "as"
                     val alias_name = par_text_get()
+                    refuse_import_alias_new(alias_name)
                     import_end = lex_token_end_get()
                     parser_advance()  # consume alias
                     imported_names.push(orig_name + ":" + alias_name)
                 else:
+                    refuse_import_symbol_new(orig_name)
                     imported_names.push(orig_name)
             if par_kind_get() == 160:
                 import_end = lex_token_end_get()
@@ -277,10 +301,13 @@ fn parse_use_decl() -> i64:
         import_end = lex_token_end_get()
         parser_advance()  # consume "as"
         val mod_alias = par_text_get()
+        refuse_import_alias_new(mod_alias)
         import_end = lex_token_end_get()
         parser_advance()  # consume alias name
         imported_names.push(module_path + ":" + mod_alias)
         module_path = module_path
+    elif not has_import_list and imported_names.len() == 0:
+        refuse_import_symbol_new(last_seg)
 
     parser_note_use_import(module_path, imported_names, false)
     val use_result = decl_use_import(module_path, imported_names, flat_span_new(lex_source_byte_offset(import_start), lex_source_byte_offset(import_end), import_line, import_column))

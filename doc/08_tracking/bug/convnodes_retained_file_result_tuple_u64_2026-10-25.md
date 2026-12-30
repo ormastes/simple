@@ -1,5 +1,7 @@
 # convnodes: nil payload in convert_flat_pattern; Result tuple slots u64/[u8]
 
+**Status:** CLOSED (2026-12-22; verified on linux_x86_64, see the last section)
+
 Run-27e Phase 3 failures (no object for the modules below).
 
 1. `compiler.frontend._FlatAstBridge.convert_nodes` (convert_nodes.spl:1672):
@@ -29,3 +31,9 @@ in convert_nodes.spl to `None`.
   `retained_file_identity_unchanged` -> `Ok(true)`: native-build rc=0, binary rc=0.
   This needed a second workaround, see
   `native_u8_array_ne_compares_reference_2026-10-25.md`.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Closed. b05_b3.spl PASS resulttuple: Result<(u64, [u8]), text> builds and runs, exit 0; result_tuple_slot_metadata_spec.spl 4/4, result_tuple_unwrap_spec.spl 25/25 PASS. No @workaround naming this bug remains in src.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

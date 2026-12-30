@@ -15,16 +15,44 @@ use app.test_daemon.{
     TRESP_COMPLETED, TRESP_FAILED
 }
 use app.test_daemon.session_adapter.{SessionAdapter, session_adapter_new}
-use app.test_daemon.types.{TestResult}
+use app.test_daemon.types.{TestResult, test_daemon_is_safe_test_path}
 use std.qemu.qmp_client.{QmpClient, qmp_connect, qmp_savevm, qmp_loadvm}
-use app.io.mod.{process_spawn_async, process_kill}
+use app.io.mod.{process_spawn_async, process_is_alive, process_kill}
 
-use std.io_runtime.{time_now_unix_micros}
-use std.io_runtime.{hash_text}
-use std.io_runtime.{shell_exec}
-extern fn rt_shell_exit_code() -> i64
-use std.io_runtime.{file_exists}
-use std.io_runtime.{thread_sleep}
+use std.io_runtime.{time_now_unix_micros, hash_text, process_run, file_exists, file_delete, thread_sleep}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+
+fn _is_safe_qemu_token(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > 128 or value.starts_with("-"):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46
+        if not ok:
+            return false
+        i = i + 1
+    not value.contains("..")
+
+fn _is_safe_socket_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n == 0 or path.contains(".."):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b < 32 or b == 127 or b == 58 or b == 44:
+            return false
+        i = i + 1
+    true
+
+fn _combine_output(stdout: text, stderr: text) -> text:
+    if stdout != "" and stderr != "":
+        return stdout + stderr
+    if stderr != "":
+        return stderr
+    stdout
 
 # ============================================================================
 # Constants
@@ -93,18 +121,22 @@ impl QemuAdapter:
         if lease.session_id == "":
             return lease
         val arch = desc.key.target
+        if not _is_safe_qemu_token(arch):
+            return lease
         val qemu_binary = qemu_binary_for_arch(arch)
 
         # Ensure QMP socket directory exists
-        shell_exec("mkdir -p {QMP_SOCKET_DIR}")
+        dir_create_all(QMP_SOCKET_DIR)
 
         # Build QMP socket path
         val session_id = session_descriptor_instance_id(desc)
+        if not _is_safe_qemu_token(session_id):
+            return lease
         val qmp_socket = "{QMP_SOCKET_DIR}/{session_id}.sock"
 
         # Determine machine and memory from config or defaults
-        val memory = if desc.config["memory"].? != nil: desc.config["memory"] else: self.default_memory
-        val machine = if desc.config["machine"].? != nil: desc.config["machine"] else: self.default_machine
+        val memory = desc.config.get("memory") ?? self.default_memory
+        val machine = desc.config.get("machine") ?? self.default_machine
 
         # Build QEMU arguments
         var args: [text] = [
@@ -115,15 +147,15 @@ impl QemuAdapter:
         ]
 
         # Add kernel/bios if specified in config
-        if desc.config["kernel"].? != nil:
+        if val kernel = desc.config.get("kernel"):
             args.push("-kernel")
-            args.push(desc.config["kernel"])
-        if desc.config["bios"].? != nil:
+            args.push(kernel)
+        if val bios = desc.config.get("bios"):
             args.push("-bios")
-            args.push(desc.config["bios"])
-        if desc.config["drive"].? != nil:
+            args.push(bios)
+        if val drive = desc.config.get("drive"):
             args.push("-drive")
-            args.push(desc.config["drive"])
+            args.push(drive)
 
         # Spawn QEMU process
         val pid = process_spawn_async(qemu_binary, args)
@@ -175,8 +207,7 @@ impl QemuAdapter:
         if lease.qmp_socket == "":
             return false
         # Check if process is still running
-        val check_output = shell_exec("kill -0 {lease.pid} 2>&1; echo $?")
-        if check_output.trim() != "0":
+        if not process_is_alive(lease.pid):
             return false
         # Verify QMP socket responds
         val client = qmp_connect(lease.qmp_socket)
@@ -220,13 +251,27 @@ impl QemuAdapter:
         Returns TestResult with pass/fail status and duration.
         """
         val start_time = time_now_unix_micros()
+        if not test_daemon_is_safe_test_path(test_path) or not _is_safe_socket_path(lease.qmp_socket):
+            return TestResult(
+                test_path: test_path,
+                status: TRESP_FAILED,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                duration_ms: 0,
+                output: "invalid test path or QMP socket path",
+                cached: false
+            )
 
         # Build the command to execute inside QEMU
         # Uses the session's QMP socket to identify which VM to target
-        val timeout_sec = timeout_ms / 1000
-        val cmd = "timeout {timeout_sec} bin/simple test {test_path} --qemu-socket {lease.qmp_socket} --no-session-daemon --sequential 2>&1"
-        val output = shell_exec(cmd)
-        val exit_code = rt_shell_exit_code()
+        val raw_timeout_sec = timeout_ms / 1000
+        val timeout_sec = if raw_timeout_sec > 0: raw_timeout_sec else: 1
+        val (stdout, stderr, exit_code) = process_run("timeout", [
+            "{timeout_sec}", "bin/simple", "test", test_path,
+            "--qemu-socket", lease.qmp_socket, "--no-session-daemon", "--sequential"
+        ])
+        val output = _combine_output(stdout, stderr)
 
         val end_time = time_now_unix_micros()
         val duration_ms = (end_time - start_time) / 1000
@@ -286,12 +331,12 @@ impl QemuAdapter:
         val killed = process_kill(lease.pid)
         if not killed:
             # Force kill
-            shell_exec("kill -9 {lease.pid} 2>/dev/null")
+            val (_k_out, _k_err, _k_code) = process_run("kill", ["-9", "{lease.pid}"])
             thread_sleep(200)
 
         # Clean up QMP socket file
-        if lease.qmp_socket != "":
-            shell_exec("rm -f {lease.qmp_socket}")
+        if lease.qmp_socket != "" and _is_safe_socket_path(lease.qmp_socket) and lease.qmp_socket.starts_with(QMP_SOCKET_DIR + "/"):
+            file_delete(lease.qmp_socket)
 
         true
 
@@ -335,10 +380,12 @@ fn qmp_query_status_text(client: QmpClient) -> text:
     Queries QEMU status via QMP. Returns status text or error string.
     Wraps the shell-based QMP query from qmp_client.
     """
+    if not _is_safe_socket_path(client.socket_path):
+        return "error: invalid socket path"
     val json = "{\"execute\": \"query-status\"}"
-    val cmd = "echo '{json}' | socat - UNIX-CONNECT:{client.socket_path}"
-    val output = shell_exec(cmd)
-    val exit_code = rt_shell_exit_code()
+    val (output, _stderr, exit_code) = process_run("/bin/sh", [
+        "-c", "printf '%s\\n' \"$1\" | socat - \"UNIX-CONNECT:$2\"", "_", json, client.socket_path
+    ])
     if exit_code != 0:
         return "error: exit_code {exit_code}"
     output

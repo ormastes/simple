@@ -1,0 +1,111 @@
+# @req: REQ-UNI-INST-007
+# Unit tests for SemVerCoreV1 parsing/ordering, UpdateCandidateV1, and UpdateNoticeStateV1.
+
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.update_contract_v1.{
+    semver_parse_v1, semver_compare_v1, semver_is_newer_v1,
+    semver_text_is_newer_v1,
+    update_strip_terminal_controls_v1, update_action_label_for_owner_v1,
+    UpdateCandidateV1, UpdateNoticeStateV1,
+    update_encode_candidate_sdn_v1, update_decode_candidate_sdn_v1,
+    update_encode_state_sdn_v1, update_decode_state_sdn_v1,
+    update_empty_candidate_v1
+}
+
+describe "common.install.update_contract_v1":
+    it "parses valid SemVer 2.0.0 versions and rejects invalid ones":
+        step("Test valid cores, prerelease, build metadata, and invalid leading zeros")
+        val sv = semver_parse_v1("1.10.2-rc.1+build.42").unwrap()
+        expect sv.major to_equal 1
+        expect sv.minor to_equal 10
+        expect sv.patch to_equal 2
+        expect sv.prerelease.len() to_equal 2
+        expect sv.build.len() to_equal 2
+        expect semver_parse_v1("01.2.3").is_err() to_be true
+        expect semver_parse_v1("1.2").is_err() to_be true
+        expect semver_parse_v1("v1.2.3").is_err() to_be true
+        expect semver_parse_v1("1.2.3-").is_err() to_be true
+
+    it "orders SemVer 2.0.0 numerically and handles prerelease precedence":
+        step("Confirm 1.10.0 > 1.2.0, 1.0.0 > 1.0.0-rc.1, and older is never newer")
+        expect semver_text_is_newer_v1("1.10.0", "1.2.0").unwrap() to_be true
+        expect semver_text_is_newer_v1("1.2.0", "1.10.0").unwrap() to_be false
+        expect semver_text_is_newer_v1("1.0.0", "1.0.0").unwrap() to_be false
+        expect semver_text_is_newer_v1("1.0.0", "1.0.0-rc.1").unwrap() to_be true
+        expect semver_text_is_newer_v1("1.0.0-rc.1", "1.0.0").unwrap() to_be false
+        expect semver_text_is_newer_v1("1.0.0-rc.10", "1.0.0-rc.2").unwrap() to_be true
+        expect semver_text_is_newer_v1("1.0.0-alpha.1", "1.0.0-alpha").unwrap() to_be true
+        expect semver_text_is_newer_v1("1.0.0-1", "1.0.0-alpha").unwrap() to_be false
+        val a = semver_parse_v1("1.0.0+build.1").unwrap()
+        val b = semver_parse_v1("1.0.0+build.2").unwrap()
+        expect semver_compare_v1(a, b) to_equal 0
+
+    it "strips ANSI escapes and control bytes from untrusted feed text":
+        step("Sanitize malicious terminal escape sequences")
+        val dirty = "Safe \u{001b}[31mRed\u{001b}[0m Text\r\nNext"
+        val clean = update_strip_terminal_controls_v1(dirty)
+        expect clean to_contain "Safe Red Text"
+        expect clean.contains("\u{001b}") to_be false
+
+    it "maps owner names to expected action labels":
+        step("Verify Plan 1 §6.1 owner action labels")
+        expect update_action_label_for_owner_v1("google_play") to_equal "Update with Google Play"
+        expect update_action_label_for_owner_v1("app_store") to_equal "View in App Store"
+        expect update_action_label_for_owner_v1("os_updater") to_equal "Open Software Update"
+        expect update_action_label_for_owner_v1("native_installer") to_equal "Open native installer"
+        expect update_action_label_for_owner_v1("admin") to_equal "Request administrator update"
+
+    it "round-trips UpdateCandidateV1 and UpdateNoticeStateV1 via strict SDN":
+        step("Encode and decode candidate and state")
+        val cand = UpdateCandidateV1(
+            installation_id: "inst-1",
+            package_id: "simple-notes",
+            display_name: "Simple Notes",
+            owner: "spm",
+            channel: "stable",
+            target: "aarch64-unknown-linux-gnu",
+            arch: "aarch64",
+            installed_version: "1.4.2",
+            candidate_version: "1.5.0",
+            candidate_build: "100",
+            artifact_digest: sha256_text("notes-1.5.0"),
+            metadata_ref: "release-1.5.0",
+            release_notes: "Faster startup",
+            mandatory: false,
+            observed_at_ms: 1000,
+            expires_at_ms: 999999,
+            producing_launch_id: "launch-A",
+            committed_revision: 1,
+            download_size_bytes: 1024
+        )
+        val dec_c = update_decode_candidate_sdn_v1(update_encode_candidate_sdn_v1(cand))
+        expect dec_c.is_ok() to_be true
+        expect dec_c.unwrap().candidate_version to_equal "1.5.0"
+
+        val st = UpdateNoticeStateV1(
+            installation_id: "inst-1",
+            user_id: "yoon",
+            owner: "spm",
+            package_id: "simple-notes",
+            channel: "stable",
+            target: "aarch64-unknown-linux-gnu",
+            arch: "aarch64",
+            last_check_at_ms: 1000,
+            next_check_at_ms: 86401000,
+            retry_count: 0,
+            snooze_until_ms: 0,
+            skip_version: "",
+            skip_build: "",
+            skip_channel: "",
+            claimed_launch_id: "",
+            claimed_at_ms: 0,
+            claim_expires_at_ms: 0,
+            state_revision: 1,
+            last_completed_version: "1.4.2",
+            has_candidate: true,
+            candidate: cand
+        )
+        val dec_s = update_decode_state_sdn_v1(update_encode_state_sdn_v1(st))
+        expect dec_s.is_ok() to_be true
+        expect dec_s.unwrap().candidate.producing_launch_id to_equal "launch-A"

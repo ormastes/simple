@@ -1,0 +1,151 @@
+"""
+Repairs after the first review of the library terminal screen.
+
+A cursor report outside the scroll region, a join mark that outlived its
+line, cell reads outside the screen, the reply hand-over, the alignment test
+and the scrollback limit. Red on 87b2db5c837, with three exceptions: the
+control case of the join mark, the cell reads outside the screen (the old code
+answered right by luck: the row store is wider than the row), and the
+mid_sequence case, which came with its function.
+"""
+use std.spec
+use std.common.text_bytes.{bytes_to_text}
+use std.common.term.cell.{CELL_BLANK, STYLE_DEFAULT, CELL_ATTR_UNDERLINE, style_attrs}
+use std.common.term.grid.{GRID_MAX_SCROLLBACK}
+use std.common.term.screen.{TerminalScreen}
+
+fn _screen(cols: i64, rows: i64, history: i64, input: text) -> TerminalScreen:
+    var made = TerminalScreen.sized(cols, rows, history)
+    made.feed_text(input)
+    made
+
+describe "Cursor restored into a scroll region":
+    it "reports a position inside the region when the saved row is outside":
+        var screen = _screen(80, 24, 0, "\x1b[?6h\x1b7\x1b[6;10r\x1b8\x1b[6n")
+        expect(screen.cursor_row).to_equal(5)
+        expect(bytes_to_text(screen.take_reply())).to_equal("\x1b[1;1R")
+
+    it "keeps a saved row below the region inside it as well":
+        var screen = _screen(80, 24, 0, "\x1b[?6h\x1b[20;1H\x1b7\x1b[6;10r\x1b8\x1b[6n")
+        expect(screen.cursor_row).to_equal(9)
+        expect(bytes_to_text(screen.take_reply())).to_equal("\x1b[5;1R")
+
+    it "restores any row of the screen when the saved cursor had no origin mode":
+        var screen = _screen(80, 24, 0, "\x1b7\x1b[6;10r\x1b8\x1b[6n")
+        expect(screen.cursor_row).to_equal(0)
+        expect(bytes_to_text(screen.take_reply())).to_equal("\x1b[1;1R")
+
+describe "Join mark of a row that changed":
+    it "forgets the mark when the end of the row is erased":
+        val screen = _screen(4, 3, 10, "abcdef\x1b[1;2H\x1b[J\r\nxy")
+        expect(screen.grid.row_text(0)).to_equal("a")
+        expect(screen.grid.row_text(1)).to_equal("xy")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "keeps the mark when a line feed only moves the cursor down inside the line":
+        val screen = _screen(4, 3, 10, "abcdef\x1b[1;1H\n")
+        expect(screen.grid.row_text(0)).to_equal("abcd")
+        expect(screen.cursor_row).to_equal(1)
+        expect(screen.grid.row_joined(0)).to_equal(true)
+
+    it "forgets the mark when the program writes the row to its end and ends it itself":
+        val screen = _screen(4, 3, 10, "abcdef\x1b[1;1Hwxyz\r\n")
+        expect(screen.grid.row_text(0)).to_equal("wxyz")
+        expect(screen.grid.row_text(1)).to_equal("ef")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "forgets the mark when a line feed scrolls the row away from its next row":
+        val screen = _screen(4, 4, 10, "\r\nabcdef\x1b[1;2r\x1b[2;1H\nXY")
+        expect(screen.grid.row_text(0)).to_equal("abcd")
+        expect(screen.grid.row_text(1)).to_equal("XY")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "marks the row again when the rewritten row runs on into the next":
+        val screen = _screen(4, 3, 10, "abcdef\x1b[1;1Hwxyz12")
+        expect(screen.grid.row_text(1)).to_equal("12")
+        expect(screen.grid.row_joined(0)).to_equal(true)
+
+    it "forgets the mark when cells at the end of the row are deleted":
+        val screen = _screen(4, 3, 10, "abcdef\x1b[1;1H\x1b[2P")
+        expect(screen.grid.row_text(0)).to_equal("cd")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "keeps the mark of a row that is only read or partly overwritten":
+        val screen = _screen(4, 3, 10, "abcdef\x1b[1;1HA")
+        expect(screen.grid.row_text(0)).to_equal("Abcd")
+        expect(screen.grid.row_joined(0)).to_equal(true)
+
+describe "Cells outside the screen":
+    it "reads a blank of the default style instead of another row's cell":
+        val screen = _screen(4, 3, 10, "abcdef")
+        expect(screen.grid.glyph_at(0, 3)).to_equal(100)
+        expect(screen.grid.glyph_at(0, 4)).to_equal(CELL_BLANK)
+        expect(screen.grid.glyph_at(0, -1)).to_equal(CELL_BLANK)
+        expect(screen.grid.glyph_at(3, 0)).to_equal(CELL_BLANK)
+        expect(screen.grid.glyph_at(-1, 0)).to_equal(CELL_BLANK)
+        expect(screen.grid.style_at(0, 4)).to_equal(STYLE_DEFAULT)
+        expect(screen.grid.style_at(3, 0)).to_equal(STYLE_DEFAULT)
+        expect(screen.grid.row_text(3)).to_equal("")
+        expect(screen.grid.row_text(-1)).to_equal("")
+
+describe "Replies":
+    it "hands a reply over once":
+        var screen = _screen(80, 24, 0, "\x1b[5n")
+        expect(bytes_to_text(screen.take_reply())).to_equal("\x1b[0n")
+        expect(screen.reply_len).to_equal(0)
+        expect(screen.take_reply().len()).to_equal(0)
+
+describe "Alignment test":
+    it "fills every row, leaves no join mark and homes the cursor":
+        var screen = _screen(4, 3, 10, "abcdef\x1b#8")
+        expect(screen.grid.row_text(0)).to_equal("EEEE")
+        expect(screen.grid.row_text(2)).to_equal("EEEE")
+        expect(screen.grid.style_at(0, 0)).to_equal(STYLE_DEFAULT)
+        expect(screen.grid.row_joined(0)).to_equal(false)
+        expect(screen.cursor_row).to_equal(0)
+        expect(screen.cursor_col).to_equal(0)
+        screen.feed_text("\x1b[2;1H\x1b[K")
+        expect(screen.grid.row_text(1)).to_equal("")
+        expect(screen.grid.row_text(2)).to_equal("EEEE")
+
+describe "Limits and names":
+    it "keeps at most 10,000 lines of scrollback, whatever is asked":
+        expect(GRID_MAX_SCROLLBACK).to_equal(10000)
+        val screen = TerminalScreen.sized(80, 24, 1000000)
+        expect(screen.grid.history_max).to_equal(10000)
+
+    it "names its attributes apart from those of the old emulator":
+        val screen = _screen(10, 2, 0, "\x1b[4mu")
+        expect(style_attrs(screen.grid.style_at(0, 0))).to_equal(CELL_ATTR_UNDERLINE)
+
+    it "says whether a sequence is still open, without the parser's own names":
+        var screen = _screen(10, 2, 0, "a")
+        expect(screen.mid_sequence()).to_equal(false)
+        screen.feed_text("\x1b[3")
+        expect(screen.mid_sequence()).to_equal(true)
+        screen.feed_text("1m")
+        expect(screen.mid_sequence()).to_equal(false)
+
+    # The lookup of a scrollback line took a modulo by the scrollback's length.
+    it "has no slot for a scrollback line that is not there":
+        var none = _screen(4, 2, 0, "a\r\nb\r\nc")
+        expect(none.grid._history_slot(0)).to_equal(-1)
+        var fresh = _screen(4, 2, 10, "a")
+        expect(fresh.grid._history_slot(0)).to_equal(-1)
+        var cleared = _screen(4, 2, 10, "a\r\nb\r\nc\r\nd")
+        expect(cleared.grid._history_slot(1)).to_be_greater_than(-1)
+        expect(cleared.grid._history_slot(2)).to_equal(-1)
+        expect(cleared.grid._history_slot(-1)).to_equal(-1)
+        cleared.grid.clear_history()
+        expect(cleared.grid._history_slot(0)).to_equal(-1)
+        cleared.resize(6, 3)
+        expect(cleared.grid._history_slot(0)).to_equal(-1)
+
+    it "has no slot for a shown row that is not there":
+        var screen = _screen(4, 2, 10, "a\r\nb\r\nc\r\nd")
+        expect(screen.grid.view_slot(2)).to_equal(-1)
+        expect(screen.grid.view_slot(-1)).to_equal(-1)
+        screen.grid.scroll_view(2)
+        expect(screen.grid.view_slot(-1)).to_equal(-1)
+        expect(screen.grid.view_slot(2)).to_equal(-1)
+        expect(screen.grid.view_slot(0)).to_equal(screen.grid._history_slot(0))

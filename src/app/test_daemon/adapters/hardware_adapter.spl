@@ -16,16 +16,53 @@ use app.test_daemon.{
     TRESP_COMPLETED, TRESP_FAILED
 }
 use app.test_daemon.session_adapter.{SessionAdapter, session_adapter_new}
-use app.test_daemon.types.{TestResult}
+use app.test_daemon.types.{TestResult, test_daemon_is_safe_test_path}
 use app.debug.nogc_async_mut.remote.protocol.trace32.{Trace32Client}
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig}
 use app.io.mod.{process_spawn_async_env, process_is_alive, process_kill}
 use app.test_daemon.adapters.hardware_tcp_probe.{hardware_tcp_probe}
 
-use std.io_runtime.{time_now_unix_micros}
-use std.io_runtime.{thread_sleep}
-use std.io_runtime.{shell_exec}
-extern fn rt_shell_exit_code() -> i64
+use std.io_runtime.{time_now_unix_micros, thread_sleep, process_run}
+
+fn _contains_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_safe_openocd_binary_path(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or _contains_control_bytes(value):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b == 34 or b == 39 or b == 59 or b == 92 or b == 124 or b == 38 or b == 36 or b == 96:
+            return false
+        i = i + 1
+    true
+
+fn _is_valid_port(port: i64) -> bool:
+    port >= 1 and port <= 65535
+
+fn _combine_output(stdout: text, stderr: text) -> text:
+    if stdout != "" and stderr != "":
+        return stdout + stderr
+    if stderr != "":
+        return stderr
+    stdout
+
+fn _openocd_telnet_send(port: i64, command: text) -> i64:
+    if not _is_valid_port(port) or _contains_control_bytes(command):
+        return -1
+    val (_out, _err, code) = process_run("/bin/sh", [
+        "-c", "printf '%s\\n' \"$1\" | nc localhost \"$2\"", "_", command, "{port}"
+    ])
+    code
 
 # ============================================================================
 # OpenOCD Adapter
@@ -154,23 +191,20 @@ impl OpenocdAdapter:
         RESET_RELOAD_BINARY: sends reset + reflash
         """
         if policy == RESET_HARD:
-            val cmd = "echo 'reset halt' | nc localhost {self.telnet_port}"
-            shell_exec(cmd)
-            val exit_code = rt_shell_exit_code()
+            val exit_code = _openocd_telnet_send(self.telnet_port, "reset halt")
             thread_sleep(500)
             return exit_code == 0
 
         if policy == RESET_RELOAD_BINARY:
             # Reset and reload the binary
             val binary = lease.key.artifact_hash
-            val reset_cmd = "echo 'reset halt' | nc localhost {self.telnet_port}"
-            shell_exec(reset_cmd)
+            val _reset_code = _openocd_telnet_send(self.telnet_port, "reset halt")
             thread_sleep(500)
 
             if binary != "":
-                val flash_cmd = "echo 'program {binary} verify reset' | nc localhost {self.telnet_port}"
-                shell_exec(flash_cmd)
-                val exit_code = rt_shell_exit_code()
+                if not _is_safe_openocd_binary_path(binary):
+                    return false
+                val exit_code = _openocd_telnet_send(self.telnet_port, "program {binary} verify reset")
                 thread_sleep(1000)
                 return exit_code == 0
             return true
@@ -183,11 +217,23 @@ impl OpenocdAdapter:
         Sets GDB_PORT env var for the test to connect.
         """
         val gdb_endpoint = lease.qmp_socket
-        val cmd = "GDB_PORT={gdb_endpoint} bin/simple test {test_path} --no-session-daemon --sequential 2>&1"
+        if not test_daemon_is_safe_test_path(test_path) or _contains_control_bytes(gdb_endpoint):
+            return TestResult(
+                test_path: test_path,
+                status: TRESP_FAILED,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                duration_ms: 0,
+                output: "invalid test path or GDB endpoint",
+                cached: false
+            )
 
         val start = time_now_unix_micros()
-        val output = shell_exec(cmd)
-        val exit_code = rt_shell_exit_code()
+        val (stdout, stderr, exit_code) = process_run("env", [
+            "GDB_PORT={gdb_endpoint}", "bin/simple", "test", test_path, "--no-session-daemon", "--sequential"
+        ])
+        val output = _combine_output(stdout, stderr)
         val duration_ms = (time_now_unix_micros() - start) / 1000
 
         val status = if exit_code == 0: TRESP_COMPLETED else: TRESP_FAILED
@@ -210,8 +256,7 @@ impl OpenocdAdapter:
         Shuts down OpenOCD cleanly via telnet, then kills the process.
         """
         # Try graceful shutdown via telnet
-        val shutdown_cmd = "echo 'shutdown' | nc localhost {self.telnet_port}"
-        shell_exec(shutdown_cmd)
+        val _shutdown_code = _openocd_telnet_send(self.telnet_port, "shutdown")
         thread_sleep(500)
 
         if lease.pid > 0:
@@ -469,6 +514,9 @@ impl Trace32Adapter:
 
                     val binary = lease.key.artifact_hash
                     if binary != "":
+                        if _contains_control_bytes(binary):
+                            c.disconnect()
+                            return false
                         val flash_r = c.run_command("Data.LOAD.Elf {binary}")
                         thread_sleep(self.cfg.flash_settle_ms)
                         match flash_r:
@@ -494,11 +542,23 @@ impl Trace32Adapter:
         Sets T32_RCL_PORT env var for the test to connect.
         """
         val rcl_endpoint = lease.qmp_socket
-        val cmd = "T32_RCL_PORT={rcl_endpoint} bin/simple test {test_path} --no-session-daemon --sequential 2>&1"
+        if not test_daemon_is_safe_test_path(test_path) or _contains_control_bytes(rcl_endpoint):
+            return TestResult(
+                test_path: test_path,
+                status: TRESP_FAILED,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                duration_ms: 0,
+                output: "invalid test path or T32 RCL endpoint",
+                cached: false
+            )
 
         val start = time_now_unix_micros()
-        val output = shell_exec(cmd)
-        val exit_code = rt_shell_exit_code()
+        val (stdout, stderr, exit_code) = process_run("env", [
+            "T32_RCL_PORT={rcl_endpoint}", "bin/simple", "test", test_path, "--no-session-daemon", "--sequential"
+        ])
+        val output = _combine_output(stdout, stderr)
         val duration_ms = (time_now_unix_micros() - start) / 1000
 
         val status = if exit_code == 0: TRESP_COMPLETED else: TRESP_FAILED

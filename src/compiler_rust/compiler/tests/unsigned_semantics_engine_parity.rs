@@ -74,6 +74,142 @@ fn unsigned_compare_div_shift_match_on_interpreter_and_jit() {
     assert_eq!(native, 0, "JIT failed at case {native}");
 }
 
+/// A signed value ordered against a u64 compares by value: a negative signed
+/// side is below every u64. The JIT used to compare the bit patterns unsigned,
+/// so `below(-1, 5u64)` was false. An integer literal beside a u64 still stands
+/// for a u64 (`big > 5`; the u64-maximum literal case is JIT-only below).
+/// Bug: doc/08_tracking/bug/selfhosted_u64_divide_and_order_signed_2026-12-23.md
+const MIXED_SIGN_ORDER_SOURCE: &str = r#"
+fn below(a: i64, b: u64) -> bool:
+    a < b
+
+fn below_eq(a: i64, b: u64) -> bool:
+    a <= b
+
+fn over(a: i64, b: u64) -> bool:
+    a > b
+
+fn over_eq(a: i64, b: u64) -> bool:
+    a >= b
+
+fn above(a: u64, b: i64) -> bool:
+    a > b
+
+fn above_eq(a: u64, b: i64) -> bool:
+    a >= b
+
+fn under(a: u64, b: i64) -> bool:
+    a < b
+
+fn under_eq(a: u64, b: i64) -> bool:
+    a <= b
+
+fn narrow_below(a: i32, b: u64) -> bool:
+    a < b
+
+fn tiny_below(a: i8, b: u64) -> bool:
+    a < b
+
+fn short_above(a: u64, b: i16) -> bool:
+    a > b
+
+fn byte_over(a: i64, b: u8) -> bool:
+    a > b
+
+fn word_below(a: i64, b: u32) -> bool:
+    a < b
+
+fn local_literal_below(b: u64) -> bool:
+    val a: i64 = -1
+    a < b
+
+fn loop_value_below(n: i64, b: u64) -> bool:
+    var a: i64 = 0
+    var i = 0
+    while i < n:
+        a = a - 1
+        i = i + 1
+    a < b
+
+fn main() -> i64:
+    val five: u64 = 5
+    val big: u64 = 0xFFFFFFFFFFFFFFFFu64
+    if not below(-1, five): return 1
+    if not below(-1, big): return 2
+    if not below(4, five): return 3
+    if below(5, five): return 4
+    if not below_eq(5, five): return 5
+    if not below_eq(-9, five): return 6
+    if over(-1, five): return 7
+    if not over(6, five): return 8
+    if over_eq(-1, big): return 9
+    if not over_eq(5, five): return 10
+    if not above(big, -1): return 11
+    if not above(five, -1): return 12
+    if above(five, 5): return 13
+    if not above_eq(five, -3): return 14
+    if under(big, -1): return 15
+    if not under(five, 7): return 16
+    if under(big, 7): return 17
+    if under_eq(five, -1): return 18
+    if not narrow_below(-1, five): return 19
+    if not (big > 5): return 20
+    if not tiny_below(-1, five): return 21
+    if short_above(five, -1) == false: return 22
+    if byte_over(-1, 200): return 23
+    if not word_below(-1, 4000000000): return 24
+    if not local_literal_below(five): return 25
+    if not loop_value_below(3, five): return 26
+    return 0
+"#;
+
+#[test]
+fn signed_against_u64_orders_by_value_on_interpreter_and_jit() {
+    let interpreted = run_interpreter(MIXED_SIGN_ORDER_SOURCE);
+    assert_eq!(interpreted, 0, "interpreter failed at case {interpreted}");
+    let native = run_jit(MIXED_SIGN_ORDER_SOURCE);
+    assert_eq!(native, 0, "JIT failed at case {native}");
+}
+
+/// `==` / `!=` of a signed value and a u64 compare by value on the JIT: a
+/// negative signed side equals no u64 even when the bit patterns match.
+/// JIT only: the seed interpreter still compares the bit patterns and reads an
+/// unsuffixed u64-maximum literal as -1 (both open in the bug shard).
+const MIXED_SIGN_EQUALITY_SOURCE: &str = r#"
+fn same(a: i64, b: u64) -> bool:
+    a == b
+
+fn differ(a: u64, b: i64) -> bool:
+    a != b
+
+fn narrow_same(a: i32, b: u32) -> bool:
+    a == b
+
+fn local_literal_same(b: u64) -> bool:
+    val a: i64 = -1
+    a == b
+
+fn main() -> i64:
+    val big: u64 = 0xFFFFFFFFFFFFFFFFu64
+    val five: u64 = 5
+    if same(-1, big): return 1
+    if not differ(big, -1): return 2
+    if not same(5, five): return 3
+    if differ(five, 5): return 4
+    if same(4, five): return 5
+    if not (big == 18446744073709551615): return 6
+    if not (five < 18446744073709551615): return 7
+    if narrow_same(-1, 4294967295): return 8
+    if local_literal_same(big): return 9
+    return 0
+"#;
+
+#[test]
+fn signed_against_u64_equality_by_value_on_jit() {
+    let native = run_jit(MIXED_SIGN_EQUALITY_SOURCE);
+    assert_eq!(native, 0, "JIT failed at case {native}");
+}
+
 /// Imported typed module values: the interpreter's module evaluator path.
 #[test]
 fn imported_typed_u64_module_values_stay_unsigned_in_interpreter() {

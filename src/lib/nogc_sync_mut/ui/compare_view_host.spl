@@ -26,7 +26,10 @@ use std.nogc_sync_mut.io.time_ops.{sleep_ms}
 use std.common.types.{Count, Length}
 
 val _CV_ROOT: text = "build/compare_view"
+val _CV_MAX_SIDE: i32 = 16384
+val _CV_MAX_PIXELS: i64 = 67108864
 var _cv_names: [text] = []
+var _cv_name_counts: Dict<text, i64> = {}
 
 fn _cv_first_existing(candidates: [text]) -> text:
     for c in candidates:
@@ -94,21 +97,26 @@ pub fn compare_view_inspect_with(mode: text, screen_w: i32, screen_h: i32, brows
         raw_name: text, label_a: text, a: [u32], aw: i32, ah: i32, label_b: text, b: [u32], bw: i32, bh: i32) -> text:
     if mode != "auto" and mode != "stay" and mode != "html":
         return "off"
-    if aw <= 0 or ah <= 0 or a.len() != (aw as i64) * (ah as i64):
+    if (aw <= 0 or ah <= 0 or aw > _CV_MAX_SIDE or ah > _CV_MAX_SIDE or
+        (aw as i64) > _CV_MAX_PIXELS / (ah as i64) or a.len() != (aw as i64) * (ah as i64)):
         return "bad-buffer:" + label_a
-    if bw <= 0 or bh <= 0 or b.len() != (bw as i64) * (bh as i64):
+    if (bw <= 0 or bh <= 0 or bw > _CV_MAX_SIDE or bh > _CV_MAX_SIDE or
+        (bw as i64) > _CV_MAX_PIXELS / (bh as i64) or b.len() != (bw as i64) * (bh as i64)):
         return "bad-buffer:" + label_b
     # A helper called once per pair passes the same name every time; number
     # the repeats so each pair keeps its own images, page and window.
-    var seen = 1
-    for n in _cv_names:
-        if n == raw_name:
-            seen = seen + 1
+    val prev_seen = if _cv_name_counts.has(raw_name): _cv_name_counts[raw_name] else: 0
+    val seen = prev_seen + 1
+    _cv_name_counts[raw_name] = seen
     _cv_names.push(raw_name)
     val name = if seen == 1: raw_name else: raw_name + " #" + seen.to_text()
-    val dir = _CV_ROOT + "/" + compare_view_slug(name)
+    val slug = compare_view_slug(name)
+    if slug == "" or slug.contains("..") or slug.contains("/") or slug.contains("\\") or slug.contains("\0"):
+        return "write-failed:" + _CV_ROOT
+    val dir = _CV_ROOT + "/" + slug
     val page = dir + "/index.html"
-    dir_create_all(dir)
+    if not dir_create_all(dir):
+        return "write-failed:" + dir
     if not file_write_bytes(dir + "/a.png", encode_argb_to_png(a, aw, ah)):
         return "write-failed:" + dir + "/a.png"
     if not file_write_bytes(dir + "/b.png", encode_argb_to_png(b, bw, bh)):
@@ -146,7 +154,8 @@ pub fn compare_view_inspect_with(mode: text, screen_w: i32, screen_h: i32, brows
         if pid <= 0:
             print("compare-view: could not start " + browser + "; open " + page)
             return "spawn-failed:" + page
-        sleep_ms(auto_ms)
+        if auto_ms > 0:
+            sleep_ms(auto_ms)
         process_kill(pid)
         return "closed:" + page
     if not _cv_launch_detached(browser, args):
@@ -160,10 +169,16 @@ pub fn compare_view_inspect_with(mode: text, screen_w: i32, screen_h: i32, brows
 # direct spawn and `cmd /c start` both pass the pipe on; Start-Process goes
 # through ShellExecute, which inherits no handles.
 fn _cv_launch_detached(browser: text, args: [text]) -> bool:
+    if browser == "" or browser.contains("\0") or browser.contains("\r") or browser.contains("\n"):
+        return false
     if host_os() == "windows":
-        var list = ""
+        var list_parts: [text] = []
         for a in args:
-            list = list + (if list == "": "" else: " ") + "\"" + a.replace("'", "''") + "\""
+            if a.contains("\0") or a.contains("\r") or a.contains("\n"):
+                return false
+            val escaped = a.replace("\\", "\\\\").replace("\"", "\\\"").replace("'", "''")
+            list_parts.push("\"" + escaped + "\"")
+        val list = list_parts.join(" ")
         val ps = "Start-Process -FilePath '" + browser.replace("'", "''") + "' -ArgumentList '" + list + "'"
         return process_spawn_async("powershell", ["-NoProfile", "-Command", ps]) > 0
     val r = process_run("sh", ["-c", "nohup \"$0\" \"$@\" >/dev/null 2>&1 &", browser] + args)

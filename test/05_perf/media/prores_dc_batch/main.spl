@@ -1,0 +1,56 @@
+use std.common.media.core.{CodecError}
+use std.nogc_sync_mut.video.aarch64.prores_dc_batch.{prores_reconstruct_weighted_dc_neon}
+
+@unsafe(reason: "Benchmark uses the native monotonic time provider.", capabilities: [ffi])
+extern fn rt_time_monotonic_ns() -> i64
+
+fn scalar(weighted: [i64]) -> Result<[i64], CodecError>:
+    var samples: [i64] = []
+    for dc in weighted:
+        if dc < -32768 or dc > 32767:
+            return Err(CodecError.UnsupportedProfile("ProRes weighted DC exceeds signed 16 bits"))
+        var sample = 512 + ((((dc + 1) >> 1) + 8) >> 4)
+        if sample < 4:
+            sample = 4
+        if sample > 1019:
+            sample = 1019
+        samples.push(sample)
+    Ok(samples)
+
+fn elapsed(neon: bool, input: [i64], expected: [i64]) -> i64:
+    val start = rt_time_monotonic_ns()
+    val output = if neon: prores_reconstruct_weighted_dc_neon(input).unwrap() else: scalar(input).unwrap()
+    val finish = rt_time_monotonic_ns()
+    if output.len() != expected.len() or start < 0 or finish <= start:
+        return -1
+    for i in 0..expected.len():
+        if output[i] != expected[i]:
+            return -1
+    finish - start
+
+fn bench(size: i64) -> bool:
+    var input: [i64] = []
+    var rng: i64 = 341127
+    for i in 0..size:
+        rng = (rng * 1664525 + 1013904223) & 4294967295
+        input.push((rng >> 16) - 32768)
+    val expected = scalar(input).unwrap()
+    if elapsed(true, input, expected) <= 0 or elapsed(false, input, expected) <= 0:
+        return false
+    var order = rt_time_monotonic_ns() & 4294967295
+    for pair in 0..12:
+        order = (order * 1664525 + 1013904223) & 4294967295
+        val neon_first = (order & 2147483648) != 0
+        val first = elapsed(neon_first, input, expected)
+        val second = elapsed(not neon_first, input, expected)
+        if first <= 0 or second <= 0:
+            return false
+        val scalar_ns = if neon_first: second else: first
+        val neon_ns = if neon_first: first else: second
+        print "pair, {size}, {pair}, {neon_first}, {scalar_ns}, {neon_ns}"
+    true
+
+fn main() -> i64:
+    if not bench(64) or not bench(4096) or not bench(4099):
+        return 1
+    0

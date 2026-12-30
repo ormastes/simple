@@ -1,0 +1,119 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+"""
+Array.any / Array.all / Array.filter / Array.count over `[(A, B)]` tuple arrays.
+
+Native tuple elements are 8-byte aligned raw `rt_alloc` pointers (low 3 bits == 0,
+matching `RT_VALUE_TAG_INT`). Passing a tuple array slot word through
+`decode_runtime_value(word, MirType.i64())` emits `rt_value_as_int_wide(word)`,
+which treats the aligned heap pointer as a tagged integer and shifts it right by 3
+(`tuple_ptr >> 3`), causing an immediate SIGSEGV when the predicate reads `pair.0`
+or `pair.1`.
+
+This spec pins both paths:
+1. Inline lambda literals (`\\pair: ...`) keep the `Tuple` element type via
+   `hof_elem_needs_type_v1` so `pair.0` / `pair.1` retain their field types and
+   never pass through `rt_value_as_int_wide`.
+2. Lifted callbacks (e.g. a lambda containing `return`) preserve the raw tuple
+   pointer in `hof_element_value_v1` without calling `rt_value_as_int_wide`.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_function(src: text, target_name: text) -> text:
+    val filename = "array_any_tuple_" + target_name + ".spl"
+    val module = parse_full_frontend(src, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var result = ""
+    for error in hir_lowering.errors:
+        result = result + "HIR_ERROR:" + error.message + "\n"
+    for error in mir_lowering.errors:
+        result = result + "MIR_ERROR:" + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target_name or function.name.ends_with("." + target_name):
+            result = result + serialize_mir_function(function)
+    result
+
+val TUPLE_ANY_INLINE_SRC = """
+val BOOTSTRAP_FIELDS: [text] = ["SIMPLE_BOOTSTRAP", "SIMPLE_BOOTSTRAP_DEBUG"]
+
+fn tuple_any_inline(snapshot: [(text, text)]) -> bool:
+    not snapshot.any(\pair: pair.1 == "1" and BOOTSTRAP_FIELDS.contains(pair.0))
+"""
+
+val TUPLE_ALL_INLINE_SRC = """
+fn tuple_all_inline(snapshot: [(text, text)]) -> bool:
+    snapshot.all(\pair: pair.0 != "" and pair.1 != "")
+"""
+
+val TUPLE_FILTER_INLINE_SRC = """
+fn tuple_filter_inline(snapshot: [(text, text)]) -> [(text, text)]:
+    snapshot.filter(\pair: pair.1 == "1")
+"""
+
+val TUPLE_COUNT_INLINE_SRC = """
+fn tuple_count_inline(snapshot: [(text, text)]) -> i64:
+    snapshot.count(\pair: pair.1 == "1")
+"""
+
+val TUPLE_ANY_RETURN_SRC = """
+fn tuple_any_with_return(snapshot: [(text, text)]) -> bool:
+    snapshot.any(fn(pair: (text, text)) -> bool:
+        if pair.1 == "1":
+            return true
+        false
+    )
+"""
+
+describe "Array HOF lowering over [(text, text)] tuple elements":
+    it "lowers [(text, text)].any(\\pair: ...) without rt_value_as_int_wide unboxing":
+        val mir = lower_function(TUPLE_ANY_INLINE_SRC, "tuple_any_inline")
+        expect(mir.contains("HIR_ERROR:")).to_be(false)
+        expect(mir.contains("MIR_ERROR:")).to_be(false)
+        expect(mir.contains("unresolved method call")).to_be(false)
+        expect(mir).to_contain("rt_array_get")
+        expect(mir).to_contain("any_all_decided")
+        expect(mir).to_contain("GetField")
+        expect(mir.contains("rt_value_as_int_wide")).to_be(false)
+
+    it "lowers [(text, text)].all(\\pair: ...) without rt_value_as_int_wide unboxing":
+        val mir = lower_function(TUPLE_ALL_INLINE_SRC, "tuple_all_inline")
+        expect(mir.contains("HIR_ERROR:")).to_be(false)
+        expect(mir.contains("MIR_ERROR:")).to_be(false)
+        expect(mir).to_contain("rt_array_get")
+        expect(mir).to_contain("any_all_decided")
+        expect(mir).to_contain("GetField")
+        expect(mir.contains("rt_value_as_int_wide")).to_be(false)
+
+    it "lowers [(text, text)].filter(\\pair: ...) without rt_value_as_int_wide unboxing":
+        val mir = lower_function(TUPLE_FILTER_INLINE_SRC, "tuple_filter_inline")
+        expect(mir.contains("HIR_ERROR:")).to_be(false)
+        expect(mir.contains("MIR_ERROR:")).to_be(false)
+        expect(mir).to_contain("rt_array_get")
+        expect(mir).to_contain("filter_push")
+        expect(mir.contains("rt_value_as_int_wide")).to_be(false)
+
+    it "lowers [(text, text)].count(\\pair: ...) without rt_value_as_int_wide unboxing":
+        val mir = lower_function(TUPLE_COUNT_INLINE_SRC, "tuple_count_inline")
+        expect(mir.contains("HIR_ERROR:")).to_be(false)
+        expect(mir.contains("MIR_ERROR:")).to_be(false)
+        expect(mir).to_contain("rt_array_get")
+        expect(mir).to_contain("count_hit")
+        expect(mir.contains("rt_value_as_int_wide")).to_be(false)
+
+    it "lowers [(text, text)].any with a return-bearing lifted callback without rt_value_as_int_wide":
+        val mir = lower_function(TUPLE_ANY_RETURN_SRC, "tuple_any_with_return")
+        expect(mir.contains("HIR_ERROR:")).to_be(false)
+        expect(mir.contains("MIR_ERROR:")).to_be(false)
+        expect(mir).to_contain("rt_array_get")
+        expect(mir).to_contain("any_all_decided")
+        expect(mir.contains("rt_value_as_int_wide")).to_be(false)

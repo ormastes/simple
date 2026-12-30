@@ -4,8 +4,8 @@
 
 use std.qemu.mod.{QemuArch, QemuConfig, QemuInstance, is_qemu_available, is_gdb_available, find_rv32_gcc, build_rv32_binary}
 
-# SFFI: shell() not available in bootstrap runtime, use rt_process_run directly
-extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+# Use canonical process_ops facade instead of raw rt_process_run
+use std.nogc_sync_mut.io.process_ops.{process_run}
 
 # Convenience wrapper for remote debugging QEMU instances
 class QemuRunner:
@@ -27,6 +27,8 @@ impl QemuRunner:
 
     # Start with custom QEMU arguments
     static fn start_custom(elf_path: text, port: i32, extra_args: text) -> Result<QemuRunner, text>:
+        if extra_args.contains("\0") or extra_args.contains("\r") or extra_args.contains("\n"):
+            return Err("QEMU extra_args must not contain control characters")
         var config = QemuConfig.for_remote_debug(QemuArch.RiscV32, elf_path, port)
 
         # Parse extra args and add to config
@@ -87,10 +89,16 @@ impl QemuRunner:
 # BUG-RT: Imported functions from lib.qemu may use shell() which isn't available.
 # Inline the logic using rt_process_run.
 fn build_rv32_test(asm_path: text, output_path: text) -> Result<text, text>:
+    if asm_path.trim() == "" or output_path.trim() == "":
+        return Err("RISC-V build requires non-empty input and output paths")
+    if asm_path.starts_with("-") or output_path.starts_with("-"):
+        return Err("RISC-V build paths must not start with '-'")
+    if asm_path.contains("\0") or asm_path.contains("\r") or asm_path.contains("\n") or output_path.contains("\0") or output_path.contains("\r") or output_path.contains("\n"):
+        return Err("RISC-V build paths must not contain control characters")
     val gcc = find_rv32_gcc_local()
     if gcc.len() == 0:
         return Err("RISC-V cross-compiler not found")
-    val (stdout, stderr, exit_code) = rt_process_run(gcc, ["-nostdlib", "-march=rv32imac", "-mabi=ilp32", "-o", output_path, asm_path])
+    val (stdout, stderr, exit_code) = process_run(gcc, ["-nostdlib", "-march=rv32imac", "-mabi=ilp32", "-o", output_path, "--", asm_path])
     if exit_code != 0:
         return Err("Build failed: {stderr}")
     Ok(output_path)
@@ -98,7 +106,7 @@ fn build_rv32_test(asm_path: text, output_path: text) -> Result<text, text>:
 fn find_rv32_gcc_local() -> text:
     val candidates = ["riscv32-unknown-elf-gcc", "riscv64-unknown-elf-gcc"]
     for candidate in candidates:
-        val (stdout, stderr, exit_code) = rt_process_run("which", [candidate])
+        val (stdout, stderr, exit_code) = process_run("which", [candidate])
         if exit_code == 0:
             return stdout.trim()
     ""
@@ -108,16 +116,14 @@ fn is_rv32_gcc_available() -> bool:
     gcc_path.len() > 0
 
 # Parameterless wrappers for RV32-specific checks
-# BUG-RT: Imported is_qemu_available/is_gdb_available from lib.qemu may not resolve.
-# BUG-RT: shell() not available in bootstrap runtime. Use rt_process_run directly.
 fn is_rv32_qemu_available() -> bool:
-    val (stdout, stderr, exit_code) = rt_process_run("which", ["qemu-system-riscv32"])
+    val (stdout, stderr, exit_code) = process_run("which", ["qemu-system-riscv32"])
     exit_code == 0
 
 fn is_rv32_gdb_available() -> bool:
     val candidates = ["riscv32-unknown-elf-gdb", "riscv64-unknown-elf-gdb", "gdb-multiarch", "gdb"]
     for candidate in candidates:
-        val (stdout, stderr, exit_code) = rt_process_run("which", [candidate])
+        val (stdout, stderr, exit_code) = process_run("which", [candidate])
         if exit_code == 0:
             return true
     false

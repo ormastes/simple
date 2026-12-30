@@ -18,8 +18,12 @@ use common.ui.widget_draw_ir.{WidgetTextMetrics}
 use common.ui.window_scene.{
     SharedWmScene,
     SharedWmWindow,
+    WM_CHROME_KIND_BORDERLESS,
     WM_CHROME_KIND_TITLED,
-    shared_wm_background_color
+    WM_CONTENT_ORIGIN_PIXEL_SURFACE,
+    WmContentFrame,
+    shared_wm_background_color,
+    wm_content_frame_checksum
 }
 use common.ui.window_scene_draw_ir.{
     shared_wm_scene_draw_ir_composition,
@@ -88,6 +92,22 @@ fn _custom_metrics_resolver(family: text, content: text, font_size: i32, languag
         shaping_required: false,
         glyph_run: draw_ir_empty_glyph_run_payload()
     )
+
+fn _content_frame(revision: i64, color: u32) -> WmContentFrame:
+    val pixels: [u32] = [color; 20 * 10]
+    WmContentFrame(
+        window_id: "win-1", scene_revision: 1, content_revision: revision,
+        origin_kind: WM_CONTENT_ORIGIN_PIXEL_SURFACE, width: 20, height: 10,
+        pixels: pixels, checksum: wm_content_frame_checksum(pixels),
+        parent_window_id: "", offset_x: 0, offset_y: 0)
+
+fn _content_place(scene: SharedWmScene, frame: WmContentFrame) -> text:
+    val comp = shared_wm_scene_draw_ir_composition_with_content_font(
+        scene, empty_taskbar_model(), [frame], DRAW_IR_BACKEND_CPU, 1000, "12:08", 0)
+    for batch in comp.batches:
+        if batch.batch_id == "content-win-1":
+            return "{batch.embedding.x} {batch.commands[0].image_uri} {batch.source.style_revision}"
+    "missing"
 
 describe "window_scene_draw_ir pure fallback and DI font adapter":
     it "emits fallback draw_ir_text with empty computed_style in pure core tier":
@@ -169,3 +189,42 @@ describe "window_scene_draw_ir pure fallback and DI font adapter":
         expect(clock_content.is_some()).to_equal(true)
         if val clock = clock_content:
             expect(_style_val(clock, "font-identity")).to_start_with("sha256=")
+
+    it "keeps the chrome of an unchanged scene and composes a changed one anew":
+        val taskbar = empty_taskbar_model()
+        var scene = _sample_scene()
+        val _first = shared_wm_scene_draw_ir_composition_with_content_font(
+            scene, taskbar, [], DRAW_IR_BACKEND_CPU, 1000, "12:06", 0)
+        val again = shared_wm_scene_draw_ir_composition_with_content_font(
+            scene, taskbar, [], DRAW_IR_BACKEND_CPU, 1000, "12:06", 0)
+        val fresh = shared_wm_scene_draw_ir_composition_font(
+            scene, taskbar, DRAW_IR_BACKEND_CPU, 1000, "12:06", 0)
+        expect(again.batches.len()).to_equal(fresh.batches.len())
+        expect(again.scene_key).to_equal(fresh.scene_key)
+        expect(_find_text_command(again, "Pure Title").is_some()).to_equal(true)
+
+        # The title is in neither the layout key nor the window geometry.
+        scene.windows[0].title = "Other Title"
+        val renamed = shared_wm_scene_draw_ir_composition_with_content_font(
+            scene, taskbar, [], DRAW_IR_BACKEND_CPU, 1000, "12:06", 0)
+        expect(_find_text_command(renamed, "Other Title").is_some()).to_equal(true)
+        expect(_find_text_command(renamed, "Pure Title").is_some()).to_equal(false)
+
+        val later = shared_wm_scene_draw_ir_composition_with_content_font(
+            scene, taskbar, [], DRAW_IR_BACKEND_CPU, 1000, "12:07", 0)
+        expect(_find_text_command(later, "12:07").is_some()).to_equal(true)
+        expect(_find_text_command(later, "12:06").is_some()).to_equal(false)
+
+    it "names the frame it is given in the content batch":
+        var scene = _sample_scene()
+        scene.windows[0].chrome_kind = WM_CHROME_KIND_BORDERLESS
+        scene.windows[0].width = 20
+        scene.windows[0].height = 10
+        val first = _content_place(scene, _content_frame(1, 0xFF112233u32))
+        expect(first).to_start_with("40 wm-content://win-1/1/1/")
+        expect(_content_place(scene, _content_frame(1, 0xFF112233u32))).to_equal(first)
+        # A new revision, new pixels under the old revision, a moved window.
+        expect(_content_place(scene, _content_frame(2, 0xFF112233u32))).to_start_with("40 wm-content://win-1/1/2/")
+        expect(_content_place(scene, _content_frame(2, 0xFF445566u32)) == _content_place(scene, _content_frame(2, 0xFF112233u32))).to_equal(false)
+        scene.windows[0].x = 41
+        expect(_content_place(scene, _content_frame(1, 0xFF112233u32))).to_start_with("41 wm-content://win-1/1/1/")

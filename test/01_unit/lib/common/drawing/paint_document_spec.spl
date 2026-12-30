@@ -1,0 +1,81 @@
+"""
+## Purpose and audience
+Contract of the layered paint document itself: allocation, value semantics,
+layer metadata and the pixel word layout. Audience: engineers building a paint
+frontend on `std.common.drawing.document`.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/paint_document_spec.spl
+## Compatibility and limitations
+Pixels are straight-alpha RGBA words, r*2^24 + g*2^16 + b*2^8 + a, the layout of
+`pack_rgba` and of the Engine2D bridge. The 800x600 scenario is a speed guard:
+the earlier allocator was quadratic and did not finish in 500 s.
+## Verification guidance and troubleshooting
+Expected pixel words are written as hand-computed decimal literals.
+"""
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{DrawingDocument, DrawingLayer, BlendMode}
+use std.nogc_sync_mut.drawing.brush.{BrushConfig}
+use std.nogc_sync_mut.drawing.compositor.{pack_rgba}
+use std.nogc_sync_mut.drawing.tool_app.{DrawingToolApp}
+
+describe "paint document: allocation":
+    it "allocates an 800x600 layer of fully transparent pixels":
+        step("Create the canvas size that used to time out")
+        val doc = DrawingDocument.create(800, 600)
+        val pixels = doc.layers[0].pixels
+        # oracle: 800 * 600 = 480000
+        expect(pixels.len()).to_equal(480000)
+        expect(pixels[0]).to_equal(0)
+        expect(pixels[479999]).to_equal(0)
+
+    it "constructs the paint tool on a blank document":
+        step("Open the tool the editor opens")
+        val app = DrawingToolApp.new(16, 12)
+        expect(app.document.width).to_equal(16)
+        expect(app.document.height).to_equal(12)
+        expect(app.document.layer_count()).to_equal(1)
+        expect(app.selection.is_empty).to_equal(true)
+        expect(app.is_dirty()).to_equal(false)
+
+describe "paint document: value semantics":
+    it "adding a layer leaves the earlier document value unchanged":
+        step("Derive a two-layer document and re-read the original")
+        val before = DrawingDocument.create(2, 2)
+        val after = before.add_layer("Ink")
+        expect(before.layer_count()).to_equal(1)
+        expect(after.layer_count()).to_equal(2)
+
+    it "layer metadata edits keep pixels, lock and mask":
+        step("Change one property at a time on a masked, locked layer")
+        val word = 3362009728  # oracle: 200*2^24 + 100*2^16 + 50*2^8 + 128
+        val layer = DrawingLayer.create(3, "Ink", 2, 1).with_pixels([word, 0]).with_mask(Some([255, 7])).with_locked(true)
+        val edited = layer.with_opacity(0.25).with_blend_mode(BlendMode.Multiply).with_visibility(false)
+        expect(edited.pixels[0]).to_equal(word)
+        expect(edited.pixels[1]).to_equal(0)
+        expect(edited.locked).to_equal(true)
+        expect(edited.visible).to_equal(false)
+        expect(edited.opacity).to_equal(0.25)
+        expect(edited.mask_alpha(1)).to_equal(7)
+        # A layer without a mask is fully revealed.
+        expect(edited.with_mask(None).mask_alpha(1)).to_equal(255)
+
+    it "replaces one layer by id and refuses an unknown id":
+        step("Swap the pixels of layer 1 only")
+        val doc = DrawingDocument.create(1, 1).add_layer("Ink")
+        val swapped = doc.with_layer(DrawingLayer.create(1, "Ink", 1, 1).with_pixels([77]))
+        expect(swapped.is_some()).to_equal(true)
+        if val next = swapped:
+            expect(next.layers[0].pixels[0]).to_equal(0)
+            expect(next.layers[1].pixels[0]).to_equal(77)
+        expect(doc.layers[1].pixels[0]).to_equal(0)
+        expect(doc.with_layer(DrawingLayer.create(9, "Lost", 1, 1)).is_none()).to_equal(true)
+
+describe "paint document: pixel layout":
+    it "pack_rgba and the brush defaults agree on alpha in the low byte":
+        step("Compare against hand-computed words")
+        expect(pack_rgba(200, 100, 50, 128)).to_equal(3362009728)
+        # oracle: opaque black = 0*2^24 + 0*2^16 + 0*2^8 + 255
+        expect(BrushConfig.default_brush().color).to_equal(255)
+        expect(BrushConfig.pencil().color).to_equal(255)

@@ -1,0 +1,102 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Interpreter match over optional-returning collection reads (`last`, `first`, `pop`, `get`)
+
+Parity check with `test/01_unit/compiler/mir/match_optional_read_native_spec.spl`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interp_run_text(source: text) -> text:
+    val module = parse_full_frontend(source, "match_opt_read.spl", "match_opt_read", Logger(level: 0))
+    var lowering = HirLowering.with_filename("match_opt_read.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        if not error.message.starts_with("[W-"):
+            return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter match over optional-returning builtin reads":
+    it "matches last() and pop() with literal, None, and wildcard arms":
+        val src =
+            "fn pick() -> text:\n" +
+            "    var xs: [text] = [\"b\", \"a\"]\n" +
+            "    val r = match xs.last():\n" +
+            "        case \"b\": \"bee\"\n" +
+            "        case None: \"none\"\n" +
+            "        case _: \"other\"\n" +
+            "    var zs: [text] = [\"a\", \"b\"]\n" +
+            "    val s = match zs.last():\n" +
+            "        case \"b\": \"bee\"\n" +
+            "        case None: \"none\"\n" +
+            "        case _: \"other\"\n" +
+            "    var ys: [text] = [\"a\", \"b\"]\n" +
+            "    val q = match ys.pop():\n" +
+            "        case \"b\": \"bee\"\n" +
+            "        case _: \"other\"\n" +
+            "    var es: [text] = []\n" +
+            "    val e = match es.last():\n" +
+            "        case \"b\": \"bee\"\n" +
+            "        case None: \"none\"\n" +
+            "        case _: \"other\"\n" +
+            "    \"\{r} \{s} \{q} \{e}\"\n" +
+            "fn main() -> text:\n" +
+            "    pick()\n"
+        expect(interp_run_text(src)).to_equal("other bee bee none")
+
+    it "matches first(), pop(), get(), and i64 last()":
+        val src =
+            "fn check_first(xs: [text]) -> text:\n" +
+            "    match xs.first():\n" +
+            "        case \"b\": \"bee\"\n" +
+            "        case None: \"none\"\n" +
+            "        case _: \"other\"\n" +
+            "fn check_get(d: Dict<text, text>, k: text) -> text:\n" +
+            "    match d.get(k):\n" +
+            "        case \"b\": \"bee\"\n" +
+            "        case None: \"none\"\n" +
+            "        case _: \"other\"\n" +
+            "fn check_int_last(xs: [i64]) -> text:\n" +
+            "    match xs.last():\n" +
+            "        case 0: \"zero\"\n" +
+            "        case 3: \"three\"\n" +
+            "        case -1: \"neg\"\n" +
+            "        case None: \"none\"\n" +
+            "        case _: \"other\"\n" +
+            "fn main() -> text:\n" +
+            "    val a: [text] = [\"b\", \"a\"]\n" +
+            "    val b: [text] = [\"a\", \"b\"]\n" +
+            "    val e: [text] = []\n" +
+            "    var d: Dict<text, text> = {}\n" +
+            "    d[\"hit\"] = \"b\"\n" +
+            "    d[\"miss\"] = \"a\"\n" +
+            "    val n0: [i64] = [0]\n" +
+            "    val n3: [i64] = [3]\n" +
+            "    val nn: [i64] = [-1]\n" +
+            "    val ne: [i64] = []\n" +
+            "    \"\{check_first(a)} \{check_first(b)} \{check_first(e)} | \{check_get(d, \"hit\")} \{check_get(d, \"miss\")} \{check_get(d, \"absent\")} | \{check_int_last(n0)} \{check_int_last(n3)} \{check_int_last(nn)} \{check_int_last(ne)}\"\n"
+        expect(interp_run_text(src)).to_equal("bee other none | bee other none | zero three neg none")
+
+    it "keeps declared text? parameter match working":
+        val src =
+            "fn pick(p: text?) -> text:\n" +
+            "    match p:\n" +
+            "        case \"b\": \"bee\"\n" +
+            "        case None: \"none\"\n" +
+            "        case _: \"other\"\n" +
+            "fn main() -> text:\n" +
+            "    \"\{pick(\"b\")} \{pick(\"a\")} \{pick(\"\")} \{pick(None)}\"\n"
+        expect(interp_run_text(src)).to_equal("bee other other none")

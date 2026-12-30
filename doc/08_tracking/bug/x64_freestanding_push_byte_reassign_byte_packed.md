@@ -1,6 +1,6 @@
 # ROOT CAUSE FOUND: `u8.to_i64()` mis-dispatches to `VfsFileSize.to_i64()` (method-name collision)
 
-**Status:** wait-verify (2026-12-17 ARM64: `u8_to_i64_vfs_collision_spec.spl` 2/2 PASS, `bf9_sshd_byte_pack_and_text_spec.spl` 3/3 PASS, Stage-2 LLVM `b4_probe` `RUN_RC=0`; awaiting x86_64 freestanding QEMU/baremetal `ssh_multi_cmd.shs` + `scp_retrieve_over_ssh_uefi.shs` and Stage3 disassembly verification)
+**Status:CLOSED — 2026-12-22 (Wave 3A verified on thor)
 **Reconciled:** 2026-11-09
 
 ## Corrective review of PR #8095

@@ -1,0 +1,142 @@
+#!/bin/sh
+# Audit entries against the answers they stand for, seen from the kernel.
+#
+#   net_service_audit_round.shs <pump_echo binary> <iodriver_defects binary> <audit_verify binary>
+#
+# strace records what the server writes, syncs and sends, and makes one fsync
+# fail or kills the server at it (between the write of an entry and its sync).
+#   1. every login entry is written and synced before its answer is sent, and
+#      64 logins that arrive together share few syncs;
+#   2. the entry of a file change is synced before the change, also when the
+#      login came in the same packet;
+#   3. logins that cannot be stored, by a full disk or a failed sync: they are
+#      closed without an answer; the server, an open session and later logins go
+#      on, and the log stays a whole chain;
+#   4. killed before the sync: nobody got an answer, no file was changed, and
+#      the log is still a whole chain.
+# Prints one ok/FAIL line per item; exit 0 only when every item passed.
+set -u
+echo_bin=$1; io_bin=$2; verify_bin=$3
+command -v strace >/dev/null && command -v perl >/dev/null || { echo "ERROR — nothing was checked (needs strace and perl)"; exit 2; }
+work=$(mktemp -d) || exit 2
+tracer=""; checked=0; failed=0; run=0
+cleanup() { [ -n "$tracer" ] && { kill $(pgrep -P $tracer) $tracer 2>/dev/null; }; rm -rf "$work"; }
+trap cleanup EXIT
+item() { checked=$((checked + 1)); if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; }
+start() { # start [strace options...]
+    run=$((run + 1)); dir="$work/$run"; mkdir "$dir"
+    { echo 'listen: ["127.0.0.1:0"]'; echo "audit:"; echo "  path: \"$dir/audit.log\""
+      echo "limits:"; echo "  max_connections: 200"; echo "  max_connections_per_peer: 200"; } >"$dir/c.sdn"
+    strace -f -y -s 1024 -o "$dir/trace" -e trace=write,fsync,sendto,openat "$@" "$echo_bin" "$dir/c.sdn" "$dir/stop" steady >"$dir/log" 2>&1 &
+    tracer=$!; n=0
+    until grep -q 'listening on .*:[0-9]' "$dir/log"; do
+        n=$((n + 1)); [ $n -gt 200 ] && { echo "ERROR — no server"; cat "$dir/log"; exit 2; }; sleep 0.1
+    done
+    port=$(sed -n 's/^echo listening on .*://p' "$dir/log")
+}
+# Without strace, and with a write over the size limit answered by an error.
+start_plain() {
+    run=$((run + 1)); dir="$work/$run"; mkdir "$dir"; sed "s#$work/1/#$dir/#" "$work/1/c.sdn" >"$dir/c.sdn"
+    (trap '' XFSZ; exec "$echo_bin" "$dir/c.sdn" "$dir/stop" steady) >"$dir/log" 2>&1 & tracer=$!
+    until grep -q 'listening on .*:[0-9]' "$dir/log"; do sleep 0.1; done; port=$(sed -n 's/^echo listening on .*://p' "$dir/log")
+}
+stop() { touch "$dir/stop"; wait $tracer; rc=$?; tracer=""; }
+
+# many.pl <port> <clients> <line>: all connect, then all send the line; prints
+# how many got an answer and how many were closed without one.
+cat >"$work/many.pl" <<'PERL'
+use strict; use Socket; my ($port, $count, $line) = @ARGV; $line =~ s/\\n/\n/g; my @s;
+for (1 .. $count) { socket(my $s, PF_INET, SOCK_STREAM, 0) or die; connect($s, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "connect: $!"; push @s, $s; }
+select(undef, undef, undef, 0.5);
+$SIG{PIPE} = 'IGNORE'; syswrite($_, $line) for @s;
+my ($ok, $closed, $silent) = (0, 0, 0);
+for my $s (@s) { my $r = ''; vec($r, fileno($s), 1) = 1; if (!select($r, undef, undef, 10)) { $silent++; next; }
+  my $n = sysread($s, my $b, 100); if ($n) { $ok++ } else { $closed++ } }
+print "$ok answered, $closed closed, $silent silent\n";
+PERL
+
+# order.pl <trace>: an OK on a socket needs a finished sync after the last
+# login entry written; a touched file needs one after its own entry.
+cat >"$work/order.pl" <<'PERL'
+use strict; my ($dirty, $touch, $bad, $answers, $syncs, $entries, $files) = (0) x 7;
+while (<>) {
+  if (/write\(\d+<[^>]*audit\.log>/) { $dirty = 1; $entries++ if /action=auth/; $touch = 1 if /action=touch/; }
+  elsif (/fsync\(\d+<[^>]*audit\.log>\)\s+= 0/) { $dirty = 0; $touch = 0; $syncs++; }
+  elsif (/sendto\(.*"OK\\n/) { $answers++; $bad++ if $dirty; }
+  elsif (/openat\(.*touched-.*O_CREAT/) { $files++; $bad++ if $touch or $dirty; }
+}
+print "answers=$answers bad=$bad syncs=$syncs entries=$entries files=$files\n";
+PERL
+
+# ---- 1 and 2: order and number of syncs ----
+start; cp "$dir/trace" "$dir/trace.start"
+got=$(perl "$work/many.pl" "$port" 64 'AUTH\n')
+seen=$(perl "$work/order.pl" "$dir/trace")
+echo "$seen" | grep -q '^answers=64 bad=0 .* entries=64 '; item $? "64 logins: every answer leaves after the sync of its entry" "$got; $seen"
+syncs=$(echo "$seen" | sed 's/.*syncs=\([0-9]*\).*/\1/')
+[ "$syncs" -ge 1 ] && [ "$syncs" -le 16 ]; item $? "they share their syncs" "$syncs syncs of 64 logins"
+got=$(perl "$work/many.pl" "$port" 8 "AUTH\\nTOUCH $dir/touched-\\n")
+seen=$(perl "$work/order.pl" "$dir/trace")
+echo "$seen" | grep -q ' bad=0 .*files=8$'; item $? "login and file change in one packet: the change comes after the sync of its entry" "$got; $seen"
+stop
+out=$("$verify_bin" "$dir/audit.log"); [ "$out" = "entries=80" ]; item $? "the log is one whole chain" "$out"
+
+# ---- 3: a sync fails ----
+# Syncs before the first client (the new log file): the fault comes after them.
+quiet=$(grep -c 'fsync(' "$work/1/trace.start")
+start -e "inject=fsync:error=EIO:when=$((quiet + 1))"
+got=$(perl "$work/many.pl" "$port" 1 "TOUCH $dir/touched-\\n")
+[ -z "$(ls "$dir" | grep touched-)" ]; item $? "a failed sync: the file is not changed" "$got"
+stop
+
+# talk.pl <port> <dir>: one client stays; others log in while the fault lasts
+# and after it. The caller starts and ends the fault when <dir>/<step> appears.
+cat >"$work/talk.pl" <<'PERL'
+use strict; use Socket; my ($port, $dir) = @ARGV; $SIG{PIPE} = 'IGNORE'; $SIG{ALRM} = sub { print "hangs\n"; exit 1 }; alarm 120;
+sub client { socket(my $s, PF_INET, SOCK_STREAM, 0) or die; connect($s, sockaddr_in($port, inet_aton("127.0.0.1"))) or return undef; $s }
+sub says { my ($s, $line) = @_; return "refused" if !$s; syswrite($s, $line); my $n = sysread($s, my $b, 100); $n ? $b : "closed\n" }
+sub step { my $name = shift; open(my $f, '>', "$dir/$name"); close $f; select(undef, undef, undef, 0.1) until -e "$dir/$name.done"; }
+my $stays = client(); print "stays: ", says($stays, "AUTH\n"), says($stays, "a\n"); step("fault");
+print "lost: ", says(client(), "AUTH\n"), says($stays, "b\n") for 1 .. 3; step("repair");
+print "stays: ", says($stays, "c\n"), "next: ", says(client(), "AUTH\n"), "next: ", says(client(), "AUTH\n");
+PERL
+# during <fault command> <repair command>: runs talk.pl beside them.
+during() {
+    perl "$work/talk.pl" "$port" "$dir" >"$dir/talk" 2>&1 & talk=$!
+    for s in fault repair; do
+        until [ -e "$dir/$s" ]; do kill -0 $talk 2>/dev/null || break 2; sleep 0.05; done
+        [ $s = fault ] && eval "$1" || eval "$2"; : >"$dir/$s.done"
+    done
+    wait $talk; tr '\n' ' ' <"$dir/talk"
+}
+want="stays: OK 1: a lost: closed 2: b lost: closed 3: b lost: closed 4: b stays: 5: c next: OK next: OK "
+# The disk takes a part of an entry, then nothing: a limit on the file size.
+start_plain
+server=$(pgrep -P $tracer -x "$(basename "$echo_bin" | cut -c1-15)" || echo $tracer)
+got=$(during 'prlimit --pid $server --fsize=$(($(stat -c %s "$dir/audit.log") + 100)):' 'prlimit --pid $server --fsize=unlimited:')
+[ "$got" = "$want" ]; item $? "a full disk: logins are closed without an answer, the open session goes on, the next login succeeds" "$got"
+kill -0 $server 2>/dev/null; item $? "the server is still there" "$(tail -1 "$dir/log")"
+n=$(grep -c 'the audit log cannot be written' "$dir/log"); [ "$n" -eq 1 ]; item $? "it told the fault once" "$n lines: $(grep 'cannot be written' "$dir/log" | head -1 | cut -c1-150)"
+stop; [ $rc -eq 0 ]; item $? "it stops in order" "rc=$rc"
+# AUTH of the one who stays, the entry the disk had cut, the one about the lost, the two at the end.
+out=$("$verify_bin" "$dir/audit.log"); [ "$out" = "entries=5" ]; item $? "the log is whole, also where the disk had cut an entry" "$out"
+n=$(grep -c 'reason=lost:3%20since:[0-9]' "$dir/audit.log"); [ "$n" -eq 1 ]; item $? "one entry tells how many were lost since when" "$n"
+# The same with failing syncs: the second to fourth login.
+start -e "inject=fsync:error=EIO:when=$((quiet + 2))..$((quiet + 4))"
+got=$(during : :)
+[ "$got" = "$want" ]; item $? "three syncs fail: the same" "$got"
+seen=$(perl "$work/order.pl" "$dir/trace"); echo "$seen" | grep -q '^answers=3 bad=0 '; item $? "every answer had its sync" "$seen"
+stop; [ $rc -eq 0 ]; item $? "it stops in order" "rc=$rc"
+
+# ---- 4: killed between write and sync ----
+for line in 'AUTH\n' 'AUTH\nTOUCH DIR/touched-\n'; do
+    start -e inject=fsync:signal=KILL:when=$((quiet + 1))
+    got=$(perl "$work/many.pl" "$port" 6 "$(printf '%s' "$line" | sed "s#DIR#$dir#")" 2>/dev/null)
+    wait $tracer; tracer=""
+    entries=$(grep -c 'action=' "$dir/audit.log"); out=$("$verify_bin" "$dir/audit.log")
+    [ "${got%% *}" = 0 ] && [ "$entries" -ge 1 ] && [ -z "$(ls "$dir" | grep touched-)" ] && [ "$out" = "entries=$entries" ]
+    item $? "killed before the sync of '$line': no answer, no file, a whole chain" "$got; $out"
+done
+
+[ $failed -eq 0 ] && { echo "PASS — $checked item(s) checked"; exit 0; }
+echo "FAIL — $checked item(s) checked, $failed failed"; exit 1

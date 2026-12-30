@@ -1,0 +1,133 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_verify_levels.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @tag: unit, compiler, mir, verify
+"""
+# Prevention: W-TEXT-CAST-INT advisory and Value.Char integer cast parity
+
+Prevention spec for `text_cast_to_int_differs_by_lane_2026-12-25`:
+- `W-TEXT-CAST-INT` is registered in `mir_lowering_advisory_ids()` and honors
+  `SIMPLE_MIR_VERIFY_LEVELS` (`warning` default, `error` promotion, `off`).
+- Provably invalid text literal casts (`"" as i64`, `"123" as i64`, `"ab" as u8`,
+  `"hello" as i32`) emit `W-TEXT-CAST-INT` during MIR lowering and become fatal
+  errors when `SIMPLE_MIR_VERIFY_LEVELS=W-TEXT-CAST-INT=error`.
+- Valid single-scalar literals (ASCII and multi-byte UTF-8), `s[i]`, `s.char_at`,
+  `char` variables, typed `text` variables (held for ADR-005 phase 3), and
+  explicit `i64("123")` parse conversions emit zero `W-TEXT-CAST-INT` advisories.
+- `InterpreterBackendImpl.eval_cast_value` handles `Value.Char` for integer targets.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.variables.{env_set}
+use std.io_runtime.{env_get_nullable}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_lowering_advisory_ids, mir_verify_rule_level_from_spec}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn collect_text_cast_advisories(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "tcast_adv.spl", "tcast_adv", Logger(level: 0))
+    var hl = HirLowering.with_filename("tcast_adv.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val _ = ml.lower_module(hir)
+    var out: [text] = []
+    for adv in ml.mir_advisories:
+        if adv.message.starts_with("W-TEXT-CAST-INT:"):
+            out.push(adv.message)
+    out
+
+fn collect_fatal_text_cast_errors(source: text) -> [text]:
+    val prev = env_get_nullable("SIMPLE_MIR_VERIFY_LEVELS") ?? ""
+    env_set("SIMPLE_MIR_VERIFY_LEVELS", "W-TEXT-CAST-INT=error")
+    val ast = parse_full_frontend(source, "tcast_err.spl", "tcast_err", Logger(level: 0))
+    var hl = HirLowering.with_filename("tcast_err.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val _ = ml.lower_module(hir)
+    env_set("SIMPLE_MIR_VERIFY_LEVELS", prev)
+    var out: [text] = []
+    for err in ml.errors:
+        if mir_error_is_fatal(err) and err.message.starts_with("W-TEXT-CAST-INT:"):
+            out.push(err.message)
+    out
+
+describe "Prevention: W-TEXT-CAST-INT advisory and Value.Char integer cast":
+    it "registers W-TEXT-CAST-INT in mir_lowering_advisory_ids and respects level overrides":
+        expect(mir_lowering_advisory_ids().contains("W-TEXT-CAST-INT")).to_equal(true)
+        expect(mir_verify_rule_level_from_spec("W-TEXT-CAST-INT", "")).to_equal("warning")
+        expect(mir_verify_rule_level_from_spec("W-TEXT-CAST-INT", "W-TEXT-CAST-INT=error")).to_equal("error")
+        expect(mir_verify_rule_level_from_spec("W-TEXT-CAST-INT", "W-TEXT-CAST-INT=off")).to_equal("off")
+
+    it "emits W-TEXT-CAST-INT for empty and multi-character text literal casts":
+        val empty_adv = collect_text_cast_advisories("fn f() -> i64:\n    \"\" as i64\n")
+        val digits_adv = collect_text_cast_advisories("fn f() -> i64:\n    \"123\" as i64\n")
+        val narrow_adv = collect_text_cast_advisories("fn f() -> u8:\n    \"ab\" as u8\n")
+        val multi_adv = collect_text_cast_advisories("fn f() -> i32:\n    \"hello\" as i32\n")
+        expect(empty_adv.len()).to_equal(1)
+        expect(empty_adv[0]).to_contain("cannot cast text literal to i64")
+        expect(digits_adv.len()).to_equal(1)
+        expect(digits_adv[0]).to_contain("cannot cast text literal to i64")
+        expect(narrow_adv.len()).to_equal(1)
+        expect(narrow_adv[0]).to_contain("cannot cast text literal to u8")
+        expect(multi_adv.len()).to_equal(1)
+        expect(multi_adv[0]).to_contain("cannot cast text literal to i32")
+
+    it "promotes W-TEXT-CAST-INT to a fatal MIR error under SIMPLE_MIR_VERIFY_LEVELS=W-TEXT-CAST-INT=error":
+        val empty_err = collect_fatal_text_cast_errors("fn f() -> i64:\n    \"\" as i64\n")
+        val digits_err = collect_fatal_text_cast_errors("fn f() -> i64:\n    \"123\" as i64\n")
+        expect(empty_err.len()).to_equal(1)
+        expect(empty_err[0]).to_contain("W-TEXT-CAST-INT:")
+        expect(digits_err.len()).to_equal(1)
+        expect(digits_err[0]).to_contain("W-TEXT-CAST-INT:")
+
+    it "stays silent for single-scalar literals, char casts, text variables, and parse calls":
+        val ok_src = """
+fn f(s: text, c: char) -> i64:
+    val a = "a" as i64
+    val d = "6" as i64
+    val e = "é" as i64
+    val w = "😀" as i32
+    val ch = 'a' as u8
+    val idx = s[0] as i64
+    val ca = s.char_at(0) as i64
+    val vc = c as i64
+    val vs = s as i64
+    val p = i64("123")
+    a + d + e + (w as i64) + (ch as i64) + idx + ca + vc + vs + p
+"""
+        expect(collect_text_cast_advisories(ok_src).len()).to_equal(0)
+
+    it "casts Value.Char to signed and unsigned integer targets in HIR interpreter":
+        val interp = InterpreterBackendImpl.new()
+        val sp = Span.empty()
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val u8_ty = HirType(kind: HirTypeKind.Int(8, false), span: sp)
+        val i32_ty = HirType(kind: HirTypeKind.Int(32, true), span: sp)
+        val r_a = interp.eval_cast_value(Value.Char('A'), i64_ty, sp)
+        val r_euro_u8 = interp.eval_cast_value(Value.Char('€'), u8_ty, sp)
+        val r_emoji = interp.eval_cast_value(Value.Char('😀'), i32_ty, sp)
+        expect(r_a.is_ok()).to_equal(true)
+        expect(r_euro_u8.is_ok()).to_equal(true)
+        expect(r_emoji.is_ok()).to_equal(true)
+        val n_a = match r_a.unwrap():
+            case Value.Int(n): n
+            case _: -1
+        val n_euro = match r_euro_u8.unwrap():
+            case Value.Int(n): n
+            case _: -1
+        val n_emoji = match r_emoji.unwrap():
+            case Value.Int(n): n
+            case _: -1
+        expect(n_a).to_equal(65)
+        expect(n_euro).to_equal(172)
+        expect(n_emoji).to_equal(128512)

@@ -27,10 +27,10 @@ pub fn rt_env_get_counter_reset(_args: &[Value]) -> Result<Value, CompileError> 
 
 /// Owned-process V3 exposes opaque native leases that the interpreter cannot
 /// safely manufacture or project. Keep every registered entry fail-closed.
-pub fn rt_process_owned_v3_adapter_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
-    Err(CompileError::Runtime(
-        "OwnedProcessV3 opaque adapter is unavailable in the interpreter; it requires the native runtime provider".to_string(),
-    ))
+pub fn rt_process_owned_v3_adapter_unavailable(name: &str) -> Result<Value, CompileError> {
+    Err(CompileError::Runtime(format!(
+        "{name}: OwnedProcessV3 opaque adapter is unavailable in the interpreter; it requires the native runtime provider"
+    )))
 }
 
 fn clear_simple_child_stack_env(command: &mut std::process::Command) {
@@ -328,6 +328,7 @@ use simple_runtime::value::{
     rt_lexer_source_set as sffi_lexer_source_set, rt_lexer_source_slice as sffi_lexer_source_slice,
     rt_env_remove as sffi_env_remove, rt_env_set as sffi_env_set, rt_env_temp as sffi_env_temp,
     rt_set_debug_mode as sffi_set_debug_mode, rt_set_macro_trace as sffi_set_macro_trace,
+    rt_package_host_evidence as sffi_package_host_evidence,
     rt_platform_name as sffi_platform_name, rt_term_enable_ansi as sffi_term_enable_ansi,
 };
 use simple_runtime::value::sffi::config::{
@@ -667,6 +668,138 @@ pub fn rt_is_jit_runtime(_args: &[Value]) -> Result<Value, CompileError> {
 /// Value::Tuple with Value::Str elements. The SFFI path via runtime_to_value
 /// converts heap objects (strings, tuples) to opaque Value::Int pointers,
 /// breaking tuple destructuring in interpreted code.
+const RT_PROCESS_RUN_OUTPUT_LIMIT: usize = 256 * 1024 * 1024;
+const RT_PROCESS_RUN_OUTPUT_LIMIT_MSG: &str = "process output is larger than the limit";
+
+fn spawn_limited_output_reader<R>(
+    reader: Option<R>,
+    max_bytes: usize,
+    overflow: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::mpsc::Receiver<Vec<u8>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        if let Some(mut pipe) = reader {
+            while !overflow.load(Ordering::Acquire) {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if buf.len().saturating_add(count) > max_bytes {
+                            overflow.store(true, Ordering::Release);
+                            buf.clear();
+                            drop(pipe);
+                            let _ = sender.send(Vec::new());
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..count]);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = sender.send(buf);
+    });
+    receiver
+}
+
+fn finish_child_output_with_limit(mut child: Child, max_output_bytes: usize) -> (Vec<u8>, Vec<u8>, i64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::TryRecvError;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    simple_runtime::child_peak_rss::reset();
+    let child_pid = child.id();
+    let overflow = Arc::new(AtomicBool::new(false));
+    let stdout = spawn_limited_output_reader(child.stdout.take(), max_output_bytes, Arc::clone(&overflow));
+    let stderr = spawn_limited_output_reader(child.stderr.take(), max_output_bytes, Arc::clone(&overflow));
+    let mut status = None;
+    let mut stdout_bytes = None;
+    let mut stderr_bytes = None;
+    let mut pause = Duration::from_micros(100);
+
+    loop {
+        if overflow.load(Ordering::Acquire) {
+            #[cfg(unix)]
+            {
+                if unsafe { libc::kill(-(child_pid as i32), libc::SIGKILL) } != 0 && status.is_none() {
+                    let _ = child.kill();
+                }
+            }
+            #[cfg(not(unix))]
+            if status.is_none() {
+                let _ = child.kill();
+            }
+            if status.is_none() {
+                let _ = simple_runtime::child_peak_rss::reap(&mut child, false);
+            }
+            if stdout_bytes.is_none() {
+                let _ = stdout.recv_timeout(Duration::from_millis(100));
+            }
+            if stderr_bytes.is_none() {
+                let _ = stderr.recv_timeout(Duration::from_millis(100));
+            }
+            return (
+                Vec::new(),
+                RT_PROCESS_RUN_OUTPUT_LIMIT_MSG.as_bytes().to_vec(),
+                -1,
+            );
+        }
+
+        if status.is_none() {
+            match simple_runtime::child_peak_rss::reap(&mut child, true) {
+                Ok(child_status) => status = child_status,
+                Err(_) => {
+                    #[cfg(unix)]
+                    {
+                        if unsafe { libc::kill(-(child_pid as i32), libc::SIGKILL) } != 0 {
+                            let _ = child.kill();
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (Vec::new(), Vec::new(), -1);
+                }
+            }
+        }
+        if stdout_bytes.is_none() {
+            match stdout.try_recv() {
+                Ok(bytes) => stdout_bytes = Some(bytes),
+                Err(TryRecvError::Disconnected) => stdout_bytes = Some(Vec::new()),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if stderr_bytes.is_none() {
+            match stderr.try_recv() {
+                Ok(bytes) => stderr_bytes = Some(bytes),
+                Err(TryRecvError::Disconnected) => stderr_bytes = Some(Vec::new()),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if status.is_some() && stdout_bytes.is_some() && stderr_bytes.is_some() {
+            if overflow.load(Ordering::Acquire) {
+                continue;
+            }
+            return (
+                stdout_bytes.take().unwrap_or_default(),
+                stderr_bytes.take().unwrap_or_default(),
+                status.take().and_then(|s| s.code()).unwrap_or(-1) as i64,
+            );
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(10));
+    }
+}
+
 ///
 /// # Returns
 /// * Tuple of (stdout: String, stderr: String, exit_code: Int)
@@ -700,25 +833,32 @@ pub fn rt_process_run(args: &[Value]) -> Result<Value, CompileError> {
 
     let mut command = std::process::Command::new(resolve_command_path(&*cmd));
     clear_simple_child_stack_env(&mut command);
-    let output = command.args(&cmd_args).stdin(std::process::Stdio::null()).output();
-
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let exit_code = out.status.code().unwrap_or(-1) as i64;
-            Ok(Value::Tuple(vec![
-                Value::text(stdout),
-                Value::text(stderr),
-                Value::Int(exit_code),
-            ]))
+    configure_timeout_child_process_group(&mut command);
+    let child = match command
+        .args(&cmd_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            return Ok(Value::Tuple(vec![
+                Value::text(String::new()),
+                Value::text(String::new()),
+                Value::Int(-1),
+            ]));
         }
-        Err(_) => Ok(Value::Tuple(vec![
-            Value::text(String::new()),
-            Value::text(String::new()),
-            Value::Int(-1),
-        ])),
-    }
+    };
+
+    let (stdout_bytes, stderr_bytes, exit_code) = finish_child_output_with_limit(child, RT_PROCESS_RUN_OUTPUT_LIMIT);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    Ok(Value::Tuple(vec![
+        Value::text(stdout),
+        Value::text(stderr),
+        Value::Int(exit_code),
+    ]))
 }
 
 /// Run a foreground command with inherited stdin/stdout/stderr.
@@ -2921,6 +3061,19 @@ pub fn rt_platform_name(_args: &[Value]) -> Result<Value, CompileError> {
     }
 }
 
+/// Get native package host evidence string
+///
+/// Callable from Simple as: `rt_package_host_evidence()`
+///
+/// # Returns
+/// * String: "<triple>|<arch>|<libc>|<libc_version>" or "" when unsupported
+pub fn rt_package_host_evidence(_args: &[Value]) -> Result<Value, CompileError> {
+    unsafe {
+        let result = sffi_package_host_evidence();
+        Ok(runtime_to_value(result))
+    }
+}
+
 /// Enable ANSI virtual terminal processing on Windows
 ///
 /// Callable from Simple as: `rt_term_enable_ansi()`
@@ -3644,7 +3797,9 @@ mod tests {
 
     #[test]
     fn owned_process_v3_adapter_fails_closed_in_interpreter() {
-        let error = rt_process_owned_v3_adapter_unavailable(&[]).expect_err("interpreter must not mint a lease");
+        let error = rt_process_owned_v3_adapter_unavailable("rt_process_owned_v3_observation_value")
+            .expect_err("interpreter must not mint a lease");
+        assert!(error.to_string().contains("rt_process_owned_v3_observation_value:"));
         assert!(error.to_string().contains("opaque adapter is unavailable"));
         assert!(error.to_string().contains("native runtime provider"));
     }
@@ -3659,8 +3814,9 @@ mod tests {
 
     #[test]
     fn owned_pinned_process_adapter_fails_closed_in_interpreter() {
-        let error =
-            rt_process_owned_v3_adapter_unavailable(&[]).expect_err("interpreter must not mint an executable pin");
+        let error = rt_process_owned_v3_adapter_unavailable("rt_process_pin_executable_owned_value")
+            .expect_err("interpreter must not mint an executable pin");
+        assert!(error.to_string().contains("rt_process_pin_executable_owned_value:"));
         assert!(error.to_string().contains("opaque adapter is unavailable"));
     }
 

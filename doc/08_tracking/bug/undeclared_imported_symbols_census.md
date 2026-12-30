@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN — enumerated, triaged, staged enforcement active (`[W-HIR-UNDECL-IMPORT-001/002]` default warning, `[E-HIR-UNDECL-IMPORT-001/002]` under `SIMPLE_STRICT_IMPORTS=1`; default-on hard error waits on ~1,226-site census burn-down)
+**Status:** OPEN, reopened 2026-12-25: `src` has no undeclared import left, `test` has 1768 names in 432 files, and the default is still a warning.
 **Filed:** 2026-08-05
 **Scope:** owned `src/**` + `test/**` `.spl` (39,984 files). Vendored excluded:
 `src/compiler_rust/vendor/**`, `src/runtime/vendor/**`,

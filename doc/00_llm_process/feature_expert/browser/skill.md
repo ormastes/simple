@@ -54,6 +54,17 @@ before touching any of them:
    app with its own event loop and host window (`app.spl`/`main.spl`), not
    an `app.ui.render`-contract app. Predates this feature; not touched by it.
 
+## Where to edit and land (2026-12-22)
+
+`src/app/browser/**` is owned by
+[ormastes/simple-browser](https://github.com/ormastes/simple-browser): make the
+change in a checkout of that repo and open the PR against its `main`. The copy
+here is frozen. The engine it calls (`src/lib/gc_async_mut/gpu/browser_engine/`,
+`src/lib/gc_async_mut/web/`) stays in this repo. Rules: [Which repo, which tip, which reviewer](../../../../.claude/skills/spipe.md#which-repo-which-tip-which-reviewer-owner-rules-2026-12-22).
+
+Top-100 site captures (WARC) stay outside git by owner decision. Only a
+manifest with digests belongs in the repo.
+
 ## Update Rule
 
 When the project process creates or changes research, requirements,
@@ -916,3 +927,24 @@ register-held receiver" (bare and `setup_globals` harnesses).
 - **Evaluator:** `_media_group_applies_vh` in `browser_engine/simple_web_html_layout_renderer_core_css_rules.spl` (shared with `matchMedia`) handles `width`, `min/max-width`, `height`, `min/max-height` and `orientation`. Height and orientation terms are evaluated only when `viewport_h >= 0`; a negative height makes them unknown (the group fails).
 - **Plumbing:** `extract_css_vw(html, w, trace, viewport_h = -1)` passes the height to `_media_prelude_applies`, to the `:root` custom-property pass and to the extract cache key (`_CssExtractCacheEntry.viewport_h`). Every render/geometry/hit-test entry that takes `height` now forwards it. Animation reconcile forwards `BrowserSession.viewport_height`, and `animation_end_ms` forwards `req.viewport_h`, so they share the render's cache entry. Reconcile re-runs when the width or `viewport_height` changes (`css_animation_viewport_height`). The retained render session already routes a height change through `viewport_changed` -> `"css"` re-extract.
 - Spec: `test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_renderer_media_height_orientation_spec.spl`.
+
+## Top-100 corpus and offline replay (2026-12-22, lane work/top100-corpus-replay-20261222)
+
+- **Storage:** captures of third-party sites live outside git in `$SIMPLE_BROWSER_CORPUS_DIR` (default `store_default` of `config/ui/browser_top100_corpus_manifest_v1.sdn`), one `<sha256>/site.warc` + `replay.sdn` per site. Never commit site content.
+- **Capture:** `scripts/tool/capture-browser-corpus.shs fetch <id> <url>`, `pack <id>`, `verify`. robots.txt is enforced. Discovery is static; URLs a script builds show up as replay misses and go into `$CORPUS_EXTRA_URLS`.
+- **Replay:** `net/replay_corpus.spl` `replay_corpus_open` yields the same `ReplayManifest` that `FetchEngine.new_with_replay` and `browser_session_replay_drain` take; v2 manifest rows are byte spans of the WARC. There is no second fetcher.
+- **Run one site:** `simple run src/app/browser_corpus/main.spl <id> <out.png>`. `RENDERED` means a non-uniform frame, not a match with Chrome.
+- Spec: `test/01_unit/lib/gc_async_mut/gpu/browser_engine/replay_corpus_spec.spl` (synthetic archive, no store or network).
+- Open defects: `doc/08_tracking/bug/browser_top100_first_five_replayed_sites_render_defects_2026-12-22.md`.
+
+## Merging main's browser work into the release (2026-12-30)
+
+- PR #22397 merged main's Waves 1-5 but left out part of Wave 5 (scoped properties, theme classes, `@layer`, `@container`) and broke scripts and transitions. The files loaded, and nine green specs hid it. Run the session, transition and web animation specs after any merge of these files.
+- PR #22460 repaired it with two rule readers. `css_sheet_stands_alone` picks one: a large sheet with no `@layer`, `@property` or `@container`, and with variables only on the root element or an id, is read once and kept by `style/kept_sheet.spl`. All other sheets use main's page reader (`Rules.page_cascade`).
+- Rules of the page reader depend on the markup, and its filter changes the nodes. Do not keep them under the key of `KeptPageRules`: one page would get the rules of another. So a large sheet that sets a variable on a class is read again for each page; four examples of `kept_sheet_isolation_spec` fail for this reason.
+- Create the script runtime only when `_admitted_blocks_have_js` holds. Without it, `text/simple` bodies keep their script text.
+- A layout published before hydration binds the elements reaches none of them. Hydration clears the two shim flags so that the layout is published again.
+- In the interpreter `2_i32` is not equal to `2`. `_parse_nth` uses casts, or the parsed path matches no `:nth-*` rule.
+- Compare fonts exactly in `_sfnt_memo_holds_font`. A sample of bytes gives one font the glyphs of another, and the exact scan of a 17.8 MB font takes about 1 ms.
+- Never write `val blob = font.blob`: it copies the whole font. Pinned by `sfnt_glyf_no_whole_font_copy_prevention_spec.spl`.
+- Specs that put `{` of a style sheet in a normal string read it as interpolation (`variable background not found`): use `{{` or a raw string. `css_interaction_host_style_spec` and `browser_session_host_style_spec` still fail for this reason.

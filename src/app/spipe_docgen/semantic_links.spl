@@ -1,11 +1,13 @@
 # Semantic authority adapter for the existing SPipe generator.
-use app.spipe_docgen.common.{SspecDoc, native_fs_create_dir, native_fs_write_string}
+use app.spipe_docgen.common.{SspecDoc, native_fs_create_dir}
 use app.spipe_docgen.spipe_docgen.generator.{render_feature_doc_markdown, output_relative_dir, output_path_for_doc, spec_path_is_safe}
 use app.doc.spec_gen.types.{SpecFile}
 use app.doc.spec_gen.parser.{extract_test_cases}
 use app.doc.spec_gen.semantic_links.{semantic_doc_symbol_map_v1}
-use app.doc.spec_gen.markdown.{publish_semantic_markdown_content_v1}
+use app.doc.spec_gen.markdown.{publish_semantic_markdown_content_v1, semantic_markdown_snapshot_content_v1}
 use compiler.semantics.symbol_id.semantic_link_source.{open_semantic_link_document_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable}
 
 pub struct SemanticDocgenOptionsV1:
     package: text
@@ -48,23 +50,42 @@ pub fn prepare_semantic_docgen_links_v1(doc: SspecDoc, options: SemanticDocgenOp
         return Ok("")
     Ok("\n## Verified Declarations\n\n" + rows.join(""))
 
+fn docgen_has_semantic_options_v1(options: SemanticDocgenOptionsV1) -> bool:
+    options.file != "" or options.package != "" or options.module_path != "" or options.revision != ""
+
 pub fn publish_semantic_docgen_v1(content: text, output: text, options: SemanticDocgenOptionsV1) -> Result<text, text>:
-    if options.file != "" or options.package != "" or options.module_path != "" or options.revision != "":
+    if docgen_has_semantic_options_v1(options):
         val written = match publish_semantic_markdown_content_v1(content, output, options.file, options.revision):
             case Ok(value): value
             case Err(error): return Err(error.message)
         if not written:
             return Err("Failed to atomically publish {output}")
-    elif not native_fs_write_string(output, content):
-        return Err("Failed to write {output}")
+    elif not file_atomic_write_bytes_durable(output, content.bytes()):
+        return Err("Failed to atomically publish {output}")
     Ok(output)
 
-pub fn generate_feature_doc_semantic_v1(doc: SspecDoc, output_dir: text, options: SemanticDocgenOptionsV1) -> Result<text, text>:
+fn render_semantic_docgen_v1(doc: SspecDoc, options: SemanticDocgenOptionsV1) -> Result<text, text>:
     if not spec_path_is_safe(doc.file_path):
         return Err("Spec path escapes the documentation root: {doc.file_path}")
     val links = prepare_semantic_docgen_links_v1(doc, options)?
     val markdown = render_feature_doc_markdown(doc)?
+    Ok(markdown + links)
+
+fn publish_semantic_docgen_page_v1(doc: SspecDoc, output_dir: text, options: SemanticDocgenOptionsV1, content: text) -> Result<text, text>:
     val rel_dir = output_relative_dir(doc)
     if rel_dir != "":
         native_fs_create_dir(output_dir + "/" + rel_dir)
-    publish_semantic_docgen_v1(markdown + links, output_path_for_doc(doc, output_dir), options)
+    publish_semantic_docgen_v1(content, output_path_for_doc(doc, output_dir), options)
+
+pub fn generate_feature_doc_semantic_v1(doc: SspecDoc, output_dir: text, options: SemanticDocgenOptionsV1) -> Result<text, text>:
+    val content = render_semantic_docgen_v1(doc, options)?
+    publish_semantic_docgen_page_v1(doc, output_dir, options, content)
+
+pub fn generate_feature_doc_with_hash_v1(doc: SspecDoc, output_dir: text, options: SemanticDocgenOptionsV1) -> Result<(text, text), text>:
+    val content = render_semantic_docgen_v1(doc, options)?
+    val output = publish_semantic_docgen_page_v1(doc, output_dir, options, content)?
+    val published = if docgen_has_semantic_options_v1(options):
+        semantic_markdown_snapshot_content_v1(content, options.revision)
+    else:
+        content
+    Ok((output, sha256_text(published)))

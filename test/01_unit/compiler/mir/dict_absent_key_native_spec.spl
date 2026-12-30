@@ -1,0 +1,398 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native absent dictionary key stops (Decision 32 — Steps 2a & 2b)
+
+Verifies that every absent dictionary key stops with "dictionary key is absent"
+across all key types (text, i64, bool, enum, word-struct, class, tuple, direct
+None/nil), all operations (index read, get, contains, has, in, remove, index
+store, set, +=, dict literal), presence-bit chaining (`d1[d2.get(k)]`), and
+Step 2b erased/generic paths (`fn f<T>`, `any` locals including reassignment,
+untyped `var d = {}`), while preserving raw `3`, `Some(3)`, `Some(0)`, and
+tagged `any`/`T` holding `3` without false-positive RT_NIL == 3 panics.
+Bug: dict_absent_key_differs_per_lane_2026-12-24
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case, native_program_output}
+
+val HARNESS_SOURCE: text = r"""
+extern fn native_program_case() -> i64
+
+enum Color:
+    Red
+    Green
+
+struct Sid:
+    id: i64
+
+class BoxKey:
+    id: i64
+
+fn pick_text(ok: bool) -> text?:
+    if ok: Some("k") else: None
+
+fn pick_int(v: i64, ok: bool) -> i64?:
+    if ok: Some(v) else: None
+
+fn pick_bool(v: bool, ok: bool) -> bool?:
+    if ok: Some(v) else: None
+
+fn pick_color(ok: bool) -> Color?:
+    if ok: Some(Color.Red) else: None
+
+fn pick_sid(v: i64, ok: bool) -> Sid?:
+    if ok: Some(Sid(id: v)) else: None
+
+fn pick_box(b: BoxKey, ok: bool) -> BoxKey?:
+    if ok: Some(b) else: None
+
+fn pick_tuple(ok: bool) -> (i64, i64)?:
+    if ok: Some((3, 0)) else: None
+
+fn glookup<T>(d: Dict<T, i64>, k: T) -> i64:
+    d[k] ?? -1
+
+fn gcontains<T>(d: Dict<T, i64>, k: T) -> bool:
+    d.contains(k)
+
+fn gput<T>(d: Dict<T, i64>, k: T, v: i64):
+    d[k] = v
+
+fn gset<T>(d: Dict<T, i64>, k: T, v: i64):
+    d.set(k, v)
+
+fn gremove<T>(d: Dict<T, i64>, k: T):
+    d.remove(k)
+
+class MapBox<K>:
+    d: Dict<K, i64>
+    fn get_val(k: K) -> i64:
+        self.d[k] ?? -1
+
+class OptBox<K>:
+    opt: K?
+    fn lookup(d: Dict<K, i64>) -> i64:
+        d[self.opt] ?? -1
+
+fn lookup_opt_tuple(dp: Dict<(i64, i64), i64>, kp: (i64, i64)?) -> i64:
+    dp[kp] ?? -1
+
+fn main() -> i64:
+    val c = native_program_case()
+    val bk = BoxKey(id: 3)
+    var dt: Dict<text, i64> = {"k": 10}
+    var di: Dict<i64, i64> = {3: 30, 5: 50, 0: 100}
+    var db: Dict<bool, i64> = {true: 1, false: 2}
+    var de: Dict<Color, i64> = {Color.Red: 7}
+    var ds: Dict<Sid, i64> = {Sid(id: 3): 33}
+    var dc: Dict<BoxKey, i64> = {bk: 44}
+    var dp: Dict<(i64, i64), i64> = {(3, 0): 55}
+    var du = {3: 30, 0: 100}
+    var da: Dict<any, i64> = {3: 30, 0: 100, "k": 10}
+
+    # Case 0: all present keys (including raw 3, Some(3), Some(0), any=3, T=3) succeed
+    if c == 0:
+        val kt = pick_text(true)
+        val ki3 = pick_int(3, true)
+        val ki0 = pick_int(0, true)
+        val kb = pick_bool(false, true)
+        val ke = pick_color(true)
+        val ks = pick_sid(3, true)
+        val kc = pick_box(bk, true)
+        val kp = pick_tuple(true)
+
+        # All operations on present i64? Some(3) & Some(0)
+        di[ki3] += 5
+        di.set(ki0, 101)
+        val lit_i = {ki3: 9}
+        val lit_t = {kt: 8}
+        val lit_e = {ke: 7}
+        val lit_s = {ks: 6}
+        val lit_c = {kc: 5}
+        val lit_p = {kp: 4}
+        print "i3={di[ki3]} i0={di.get(ki0) ?? -1} has={di.has(ki3)} in={ki3 in di} lit={lit_i[3]} raw3={di[3]}"
+        print "t={dt[kt]} b={db[kb]} e={de[ke]} s={ds[ks]} c={dc[kc]} p={dp[kp]}"
+        print "lits={lit_t["k"]},{lit_e[Color.Red]},{lit_s[Sid(id: 3)]},{lit_c[bk]},{lit_p[(3, 0)]}"
+
+        # Presence-bit chaining hits (including value == 3 and value == 0 and text!)
+        val idx_i: Dict<text, i64> = {"three": 3, "zero": 0}
+        val idx_t: Dict<text, text> = {"ok": "k"}
+        print "chain_i={di[idx_i.get("three")]} chain_0={di[idx_i.get("zero")]} chain_t={dt[idx_t.get("ok")]}"
+
+        # Step 2b present: generic T with 3, 0, Some(3)
+        val g1 = glookup(di, 3)
+        val g2 = glookup(di, 0)
+        val g3 = glookup(di, ki3)
+        val g4 = gcontains(di, 3)
+        print "gen={g1},{g2},{g3},{g4}"
+
+        # Step 2b present: any locals (initial, scalar reassignment, untaken conditional None)
+        val a1: any = 3
+        var a2: any = 1
+        a2 = 3
+        var a3: any = 3
+        if false:
+            a3 = None
+        print "any={da[a1]},{da[a2]},{da[a3]},{du[a2]},{du[3]},{du[0]}"
+
+        # Generic class MapBox<i64> with 3
+        val mb = MapBox<i64>(d: {3: 77})
+        print "mb={mb.get_val(3)}"
+
+        # P1-1: Class-erased container OptBox<K> with Some(3) and Some(5)
+        val ob3 = OptBox<i64>(opt: Some(3))
+        val ob5 = OptBox<i64>(opt: Some(5))
+        print "ob={ob3.lookup(di)},{ob5.lookup(di)}"
+
+        # P1-3: 3-level nested optional present key
+        val k3: Option<Option<Option<i64>>> = Some(Some(Some(3)))
+        print "k3={di[k3]}"
+
+        # P1-4: Explicitly typed (i64, i64)? local and function parameter
+        val kp_typed: (i64, i64)? = Some((3, 0))
+        print "kpt={dp[kp_typed]},{lookup_opt_tuple(dp, Some((3, 0)))}"
+        return 0
+
+    # --- text? absent across ALL operations ---
+    if c == 1:
+        val _ = dt[pick_text(false)]
+    if c == 2:
+        val _ = dt.get(pick_text(false))
+    if c == 3:
+        val _ = dt.contains(pick_text(false))
+    if c == 4:
+        val _ = dt.has(pick_text(false))
+    if c == 5:
+        val _ = pick_text(false) in dt
+    if c == 6:
+        dt.remove(pick_text(false))
+    if c == 7:
+        dt[pick_text(false)] = 1
+    if c == 8:
+        dt.set(pick_text(false), 1)
+    if c == 9:
+        dt[pick_text(false)] += 1
+    if c == 10:
+        val _ = {pick_text(false): 1}
+
+    # --- i64? absent across operations ---
+    if c == 11:
+        val _ = di[pick_int(3, false)]
+    if c == 12:
+        val _ = di.get(pick_int(3, false))
+    if c == 13:
+        val _ = di.contains(pick_int(3, false))
+    if c == 14:
+        val _ = pick_int(3, false) in di
+    if c == 15:
+        di.remove(pick_int(3, false))
+    if c == 16:
+        di[pick_int(3, false)] = 1
+    if c == 17:
+        di.set(pick_int(3, false), 1)
+    if c == 18:
+        di[pick_int(3, false)] += 1
+    if c == 19:
+        val _ = {pick_int(3, false): 1}
+
+    # --- bool?, enum?, struct?, class?, tuple? absent ---
+    if c == 20:
+        val _ = db[pick_bool(true, false)]
+    if c == 21:
+        val _ = de[pick_color(false)]
+    if c == 22:
+        de.set(pick_color(false), 1)
+    if c == 23:
+        val _ = {pick_color(false): 1}
+    if c == 24:
+        val _ = ds[pick_sid(3, false)]
+    if c == 25:
+        val _ = {pick_sid(3, false): 1}
+    if c == 26:
+        val _ = dc[pick_box(bk, false)]
+    if c == 27:
+        dc.set(pick_box(bk, false), 1)
+    if c == 28:
+        val _ = {pick_box(bk, false): 1}
+    if c == 29:
+        val _ = dp[pick_tuple(false)]
+    if c == 30:
+        dp.set(pick_tuple(false), 1)
+    if c == 31:
+        val _ = {pick_tuple(false): 1}
+
+    # --- direct None / nil literals on typed & untyped dicts ---
+    if c == 32:
+        dt[None] = 1
+    if c == 33:
+        du[None] = 1
+    if c == 34:
+        du[nil] = 1
+    if c == 35:
+        val _ = {None: 1}
+    if c == 36:
+        val _ = {nil: 1}
+    if c == 37:
+        du.set(None, 1)
+
+    # --- presence-bit chaining misses (int & text) ---
+    if c == 38:
+        val idx_i: Dict<text, i64> = {"three": 3}
+        val _ = di[idx_i.get("missing")]
+    if c == 39:
+        val idx_t: Dict<text, text> = {"ok": "k"}
+        val _ = dt[idx_t.get("missing")]
+
+    # --- Step 2b: generic fn<T> with None (via unsafe & via any) and optional None ---
+    if c == 40:
+        unsafe:
+            val _ = glookup(di, None)
+    if c == 41:
+        val _ = gcontains(di, pick_int(3, false))
+    if c == 42:
+        gput(dt, pick_text(false), 1)
+    if c == 43:
+        val a_none: any = None
+        gset(di, a_none, 1)
+    if c == 44:
+        gremove(di, pick_int(3, false))
+
+    # --- Step 2b: any local holding None / nil (including after reassignment) ---
+    if c == 45:
+        val a: any = None
+        val _ = da[a]
+    if c == 46:
+        var a: any = 3
+        a = None
+        val _ = da[a]
+    if c == 47:
+        var a: any = 3
+        a = nil
+        val _ = du[a]
+    if c == 48:
+        var a: any = 3
+        if true:
+            a = None
+        da[a] = 1
+    if c == 49:
+        val mb = MapBox<i64>(d: {3: 77})
+        unsafe:
+            val _ = mb.get_val(None)
+    if c == 50:
+        val a_none: any = None
+        val _ = glookup(di, a_none)
+
+    # --- P1-1: class-erased container OptBox<K> absent ---
+    if c == 51:
+        val ob_none = OptBox<i64>(opt: None)
+        val _ = ob_none.lookup(di)
+
+    # --- P1-2: any=None with untaken array/dict/interp-text assignment ---
+    if c == 52:
+        var a: any = None
+        if false:
+            a = [1, 2]
+        val _ = da[a]
+    if c == 53:
+        var a: any = None
+        if false:
+            a = {1: 2}
+        val _ = da[a]
+    if c == 54:
+        var a: any = None
+        val x = 1
+        if false:
+            a = "{x}"
+        val _ = da[a]
+
+    # --- P1-3: 3-level nested optional absent ---
+    if c == 55:
+        val k3_none: Option<Option<Option<i64>>> = Some(Some(None))
+        val _ = di[k3_none]
+    if c == 56:
+        val k3_mid: Option<Option<Option<i64>>> = Some(None)
+        val _ = di[k3_mid]
+
+    # --- P1-4: explicitly typed (i64, i64)? local and parameter absent ---
+    if c == 57:
+        val kp_none: (i64, i64)? = None
+        val _ = dp[kp_none]
+    if c == 58:
+        val _ = lookup_opt_tuple(dp, None)
+
+    print "UNREACHED"
+    0
+"""
+
+fn expect_absent_panic(name: text, case_id: i64):
+    val got = native_program_run_case(name, case_id)
+    expect(got).to_start_with("exit ")
+    expect(got).to_contain("dictionary key is absent")
+
+describe "native absent dictionary key stops (Decision 32 Steps 2a & 2b)":
+    if host_os() != "linux":
+        skip("native absent dict key harness", "the link line uses Linux linker flags")
+    else:
+        it "allows present keys (including raw 3, Some(3), Some(0), any=3, T=3) and stops on every absent key":
+            val build_err = native_program_build(HARNESS_SOURCE, "dict_absent_key_harness")
+            expect(build_err).to_equal("")
+
+            val ok_out = native_program_run_case("dict_absent_key_harness", 0)
+            val expected_ok = "i3=35 i0=101 has=true in=true lit=9 raw3=35\n" +
+                "t=10 b=2 e=7 s=33 c=44 p=55\n" +
+                "lits=8,7,6,5,4\n" +
+                "chain_i=35 chain_0=101 chain_t=10\n" +
+                "gen=35,101,35,true\n" +
+                "any=30,30,30,30,30,100\n" +
+                "mb=77\n" +
+                "ob=35,50\n" +
+                "k3=35\n" +
+                "kpt=55,55\n"
+            expect(ok_out).to_equal(expected_ok)
+
+            var case_id = 1
+            while case_id <= 58:
+                expect_absent_panic("dict_absent_key_harness", case_id)
+                case_id = case_id + 1
+
+        it "refuses instantiating a generic Dict-keyed class with an Optional key type while allowing Optional values":
+            val bad_bind_src = r"""
+class MapBox<K>:
+    d: Dict<K, i64>
+
+fn main() -> i64:
+    val m: MapBox<i64?> = MapBox<i64?>(d: {})
+    print "{m.d.len()}"
+    0
+"""
+            expect(native_program_build(bad_bind_src, "dict_absent_key_opt_generic_bad_bind")).to_contain("E-MIR-OPTIONAL-DICT-KEY")
+
+            val bad_param_src = r"""
+class MapBox<K>:
+    d: Dict<K, i64>
+
+fn use_box(m: MapBox<text?>) -> i64:
+    m.d.len()
+
+fn main() -> i64:
+    0
+"""
+            expect(native_program_build(bad_param_src, "dict_absent_key_opt_generic_bad_param")).to_contain("E-MIR-OPTIONAL-DICT-KEY")
+
+            val ok_src = r"""
+class MapKV<K, V>:
+    d: Dict<K, V>
+
+fn main() -> i64:
+    val m: MapKV<i64, i64?> = MapKV<i64, i64?>(d: {3: Some(9)})
+    print "{m.d.len()}"
+    0
+"""
+            expect(native_program_output(ok_src, "dict_absent_key_opt_generic_val_ok")).to_equal("1\n")

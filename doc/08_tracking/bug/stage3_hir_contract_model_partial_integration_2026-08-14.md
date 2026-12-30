@@ -114,3 +114,8 @@ verification still pending the admitted pure-Simple CLI.
 - **Why still `verification_pending`:**
   1. `src/compiler/20.hir/hir_definitions.spl` changed after `d4c266f36108` / `0e0d70012002` in commit `39bc3a140ae` (`-13` lines removing dead `Throw`/`TryCatch`/`HirCatchClause`).
   2. `$STAGE2 native-build --backend=llvm --threads=1` on a standalone `HirContractClauseKind`/`HirContractOutcome` probe (152-module closure) timed out at 300s (`hc_nb_rc=124`, `elapsed=301.72s`, `max_rss_kb=3345180`, 15/152 HIR modules at 120.55s).
+
+## 2026-12-24 (linux aarch64): probes pass on an ad-hoc Phase 3 compiler
+
+The Phase 3 build of 1784 modules has no unresolved contract name. The compiler it produced passes hello, the field-layout probe (84) and the contract probe on LLVM. Details: `doc/08_tracking/evidence/rel100_p3p4_phase3_2026-12-24.md`.
+The compiler has no admission receipt, so the row stays open until an admitted Stage 3 producer repeats the three probes.

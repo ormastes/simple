@@ -1,0 +1,95 @@
+# @cover src/compiler_rust/runtime/src/value/aes.rs
+# @cover src/runtime/test/mixed_link_packed_bytes_selfcheck.c
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: AES-GCM runtime rejects tampered ciphertext/tag/AAD/key and forbids raw as_int decoding
+
+Prevention spec for `aes_gcm_misreads_byte_arrays_of_the_c_runtime_2026-12-24`:
+- Exercises live AES-128-GCM and AES-256-GCM decryption failure on tampered tag, tampered AAD,
+  and wrong key (distinct high bits that would collide if bytes were shifted right by 3).
+- Verifies production `src/compiler_rust/runtime/src/value/aes.rs` routes byte arrays through
+  `runtime_byte_array_to_vec` with zero raw `rt_array_get` / `.as_int()` decoding.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+extern fn rt_tls13_aes128_gcm_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8]
+extern fn rt_tls13_aes128_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: [u8]) -> [u8]
+extern fn rt_tls13_aes256_gcm_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8]
+extern fn rt_tls13_aes256_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: [u8]) -> [u8]
+
+describe "mixed-link AES packed byte array prevention":
+    it "rejects tampered tag, tampered AAD, and low-3-bit key collisions in AES-128/256-GCM":
+        val key128: [u8] = [
+            0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+            0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08
+        ]
+        # Differs only in low 3 bits of byte 0 (0xfe vs 0xf9 -> identical after >> 3)
+        val key128_lowbits: [u8] = [
+            0xf9, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+            0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08
+        ]
+        val nonce: [u8] = [0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88]
+        val aad: [u8] = [0x01, 0x02, 0x03, 0x04]
+        val bad_aad: [u8] = [0x01, 0x02, 0x03, 0x05]
+        val msg: [u8] = [0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x21]
+
+        val sealed128 = rt_tls13_aes128_gcm_encrypt(key128, nonce, msg, aad)
+        expect(sealed128.len()).to_equal(22)
+        val ct128 = sealed128[0..6]
+        val tag128 = sealed128[6..22]
+
+        # Valid decrypt succeeds (outcome prefix byte 1 + 6 plaintext bytes)
+        val ok128 = rt_tls13_aes128_gcm_decrypt(key128, nonce, ct128, aad, tag128)
+        expect(ok128.len()).to_equal(7)
+        expect(ok128[0]).to_equal(1)
+
+        # Key differing only in low 3 bits must NOT decrypt (catches >> 3 truncation bug)
+        val bad_key = rt_tls13_aes128_gcm_decrypt(key128_lowbits, nonce, ct128, aad, tag128)
+        expect(bad_key[0]).to_equal(0)
+
+        # Tampered AAD must fail authentication
+        val bad_a = rt_tls13_aes128_gcm_decrypt(key128, nonce, ct128, bad_aad, tag128)
+        expect(bad_a[0]).to_equal(0)
+
+        # Tampered tag byte must fail authentication
+        var bad_tag: [u8] = []
+        var i = 0
+        while i < tag128.len():
+            if i == 0:
+                bad_tag.push(tag128[i] ^ 0x01)
+            else:
+                bad_tag.push(tag128[i])
+            i = i + 1
+        val bad_t = rt_tls13_aes128_gcm_decrypt(key128, nonce, ct128, aad, bad_tag)
+        expect(bad_t[0]).to_equal(0)
+
+        # Same low-3-bit sensitivity check for AES-256-GCM
+        val key256: [u8] = [
+            0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+            0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10
+        ]
+        val key256_lowbits: [u8] = [
+            0xf9, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+            0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10
+        ]
+        val sealed256 = rt_tls13_aes256_gcm_encrypt(key256, nonce, msg, aad)
+        expect(sealed256.len()).to_equal(22)
+        val ok256 = rt_tls13_aes256_gcm_decrypt(key256, nonce, sealed256[0..6], aad, sealed256[6..22])
+        expect(ok256[0]).to_equal(1)
+        val fail256 = rt_tls13_aes256_gcm_decrypt(key256_lowbits, nonce, sealed256[0..6], aad, sealed256[6..22])
+        expect(fail256[0]).to_equal(0)
+
+    it "forbids raw rt_array_get + as_int decoding in production aes.rs":
+        val aes_rs = file_read("src/compiler_rust/runtime/src/value/aes.rs")
+        val test_idx = aes_rs.index_of("#[cfg(test)]")
+        val prod_src = if test_idx >= 0: aes_rs.slice(0, test_idx) else: aes_rs
+        expect(prod_src).to_contain("runtime_byte_array_to_vec")
+        expect(prod_src).to_contain("rt_tls13_aes128_gcm_encrypt")
+        expect(prod_src).to_contain("rt_tls13_aes128_gcm_decrypt")
+        expect(prod_src.contains("rt_array_get(")).to_equal(false)
+        expect(prod_src.contains(".as_int()")).to_equal(false)

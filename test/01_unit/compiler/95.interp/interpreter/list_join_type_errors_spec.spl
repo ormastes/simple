@@ -1,0 +1,70 @@
+"""
+# Joining lists that do not fit
+
+A list of floats takes only floats, a list of bytes only integers, and `concat` only a
+list. A program that breaks this stops; it never goes on with a mixed list or with nil.
+Follow-up of the review of #20570.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, file_read, process_run_timeout}
+
+val FIXTURE = "test/fixtures/compiler/list_join/"
+val NOT_A_FLOAT = "only a float can be stored into a packed [f64] array"
+val NOT_AN_INTEGER = "a list of integers takes only integers"
+val NOT_A_LIST = "array concat expects an array argument"
+val CASES = [
+    ("floats + ints", NOT_A_FLOAT, "takes only floats"),
+    ("floats + texts", NOT_A_FLOAT, "takes only floats"),
+    ("empty floats + ints", NOT_A_FLOAT, "takes only floats"),
+    ("field floats + ints", NOT_A_FLOAT, "takes only floats"),
+    ("returned floats + ints", NOT_A_FLOAT, "takes only floats"),
+    ("floats + unknown ints", NOT_A_FLOAT, "takes only floats"),
+    ("ints + unknown text", NOT_A_LIST, "expects array argument"),
+    ("ints + unknown number", NOT_A_LIST, "expects array argument"),
+    ("bytes extended by floats", NOT_AN_INTEGER, NOT_AN_INTEGER),
+    ("bytes extended by texts", NOT_AN_INTEGER, NOT_AN_INTEGER),
+    ("field bytes extended by floats", NOT_AN_INTEGER, NOT_AN_INTEGER)
+]
+
+fn run_fixture(mode: text, name: text, chosen: text) -> (text, text, i64):
+    val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+    process_run_timeout("env", ["SIMPLE_EXECUTION_MODE=" + mode, "LIST_JOIN_CASE=" + chosen, compiler, "run", FIXTURE + name], 60000)
+
+fn wrong_cases(mode: text) -> [text]:
+    """The cases that did not stop with their message, each with what happened."""
+    var wrong: [text] = []
+    for (name, compiled, interpreted) in CASES:
+        val (out, err, code) = run_fixture(mode, "type_errors.spl", name)
+        val message = if mode == "jit": compiled else: interpreted
+        val stopped = code != 0 and out == "ready [1, 2, 3] [1.5, 2.5]\n" and err.contains(message)
+        if not stopped or err.contains("engine-demotion"):
+            wrong.push("{name}: rc={code} {out}{err}")
+    wrong
+
+fn accepted(mode: text) -> text:
+    val (out, err, code) = run_fixture(mode, "type_ok.spl", "")
+    if code != 0 or err.contains("engine-demotion"):
+        return "rc={code}: {err}"
+    out
+
+describe "joining lists that do not fit":
+    it "stops in the JIT":
+        expect(wrong_cases("jit")).to_equal([])
+
+    it "stops in the interpreter":
+        expect(wrong_cases("interpret")).to_equal([])
+
+    it "is refused before the run when the argument is known to be no list":
+        for name in ["concat_text.spl", "concat_number.spl"]:
+            val (out, err, code) = run_fixture("jit", name, "")
+            expect(code != 0).to_equal(true)
+            expect(out.contains("[")).to_equal(false)
+            expect(err).to_contain("concat")
+            expect(err).to_contain("expects a")
+
+describe "joining lists that fit":
+    it "keeps every element in the JIT":
+        expect(accepted("jit")).to_equal(file_read(FIXTURE + "type_ok_expected.txt"))
+
+    it "keeps every element in the interpreter":
+        expect(accepted("interpret")).to_equal(file_read(FIXTURE + "type_ok_expected.txt"))

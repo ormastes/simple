@@ -4,10 +4,11 @@
 # Shows active loops, schedules, remote-control sessions, and daemons.
 # Supports creating new loops/schedules and cancelling running tasks.
 
+use std.common.web.html_escape.{html_escape_core}
 use app.llm_dashboard.data.store.{AgentDashboardStore}
 use app.llm_dashboard.data.types.{
     ManagedTask, TaskKind, TaskState,
-    task_kind_name, task_state_name, format_tokens, format_timestamp
+    task_kind_name, task_state_name, format_tokens, format_timestamp, truncate_text
 }
 use app.llm_dashboard.collectors.schedule_collector.{collect_schedules, collect_daemons}
 use app.llm_dashboard.collectors.remote_collector.{collect_remote_sessions}
@@ -72,9 +73,9 @@ fn generate_tasks_panel_html(store: AgentDashboardStore) -> text:
     val task_list = _task_list_html(all_tasks)
 
     return """<div class="tasks-panel">
-{create_form}
+""" + create_form + """
 <h4 style="color:var(--panel-text);font-size:0.9rem;margin:0 0 12px">Active Tasks</h4>
-{task_list}
+""" + task_list + """
 </div>"""
 
 fn _create_form_html() -> text:
@@ -118,7 +119,7 @@ function createTask() {
   fetch('/api/tasks/create', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({kind: kind, prompt: prompt, interval_seconds: parseInt(interval)||0, cron_expr: cron})
+    body: JSON.stringify({kind: kind, prompt: prompt, interval_seconds: parseInt(interval, 10)||0, cron_expr: cron})
   }).then(r => r.json()).then(d => { if(d.ok) location.reload(); else alert('Error: ' + d.error); });
 }
 function cancelTask(id) {
@@ -135,7 +136,7 @@ fn _task_list_html(tasks: [ManagedTask]) -> text:
     if tasks.len() == 0:
         return panel_empty_html("No active tasks.<br>Create a loop or schedule above to get started.")
 
-    var cards = ""
+    var cards: [text] = []
     for task in tasks:
         val state_badge = _state_badge(task.state)
         val kind_badge = _kind_badge(task.kind)
@@ -144,19 +145,17 @@ fn _task_list_html(tasks: [ManagedTask]) -> text:
         val interval_info = if task.interval_seconds > 0: "Every {task.interval_seconds}s" elif task.cron_expr != "": task.cron_expr else: ""
         val tok_info = if task.total_tokens > 0: "Tokens: {format_tokens(task.total_tokens)}" else: ""
         val cancel_btn = if task.state == TaskState.Active:
-            """<button class="btn-cancel" onclick="cancelTask('{task.id}')">Cancel</button>"""
+            "<button class=\"btn-cancel\" data-task-id=\"{html_escape_core(task.id)}\" onclick=\"cancelTask(this.dataset.taskId)\">Cancel</button>"
         else:
             ""
-        val cmd_preview = if task.command.len() > 80:
-            "{task.command.slice(0, 77)}..."
-        else:
-            task.command
-        cards = "{cards}<div class=\"task-card\"><div class=\"task-card-left\"><div class=\"task-name\">{task.name}</div><div class=\"task-cmd\">{cmd_preview}</div><div class=\"task-meta\"><span>{run_info}</span><span>{next_info}</span><span>{interval_info}</span><span>{tok_info}</span></div></div><div class=\"task-card-right\">{state_badge}{kind_badge}{cancel_btn}</div></div>"
+        val cmd_preview = truncate_text(task.command, 80)
+        cards.push("<div class=\"task-card\"><div class=\"task-card-left\"><div class=\"task-name\">{html_escape_core(task.name)}</div><div class=\"task-cmd\">{html_escape_core(cmd_preview)}</div><div class=\"task-meta\"><span>{run_info}</span><span>{next_info}</span><span>{html_escape_core(interval_info)}</span><span>{tok_info}</span></div></div><div class=\"task-card-right\">{state_badge}{kind_badge}{cancel_btn}</div></div>")
 
-    return """<div class="task-cards">{cards}</div>"""
+    return """<div class="task-cards">""" + cards.join("") + """</div>"""
 
 fn _state_badge(state: TaskState) -> text:
     match state:
+        TaskState.Pending: """<span class="badge badge-paused">pending</span>"""
         TaskState.Active: """<span class="badge badge-active">active</span>"""
         TaskState.Paused: """<span class="badge badge-paused">paused</span>"""
         TaskState.Completed: """<span class="badge badge-done">done</span>"""

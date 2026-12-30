@@ -143,6 +143,23 @@ fn takes_value(arg: &str) -> bool {
     )
 }
 
+/// Sandbox restriction flags written in the single-argument `--opt=value` form.
+fn is_sandbox_equals_flag(arg: &str) -> bool {
+    matches!(
+        arg.split_once('=').map(|(k, _)| k),
+        Some(
+            "--time-limit"
+                | "--memory-limit"
+                | "--fd-limit"
+                | "--thread-limit"
+                | "--network-allow"
+                | "--network-block"
+                | "--read-only"
+                | "--read-write"
+        )
+    )
+}
+
 /// Filter out internal flags (GC, sandbox, etc.) from arguments
 pub fn filter_internal_flags(args: &[String]) -> Vec<String> {
     // Arguments after `run <script>` belong to the user program, not to the
@@ -172,6 +189,7 @@ pub fn filter_internal_flags(args: &[String]) -> Vec<String> {
             || (arg == "--debug" && !subcommand_owns_debug(&filtered_args))
             || arg == "--sandbox"
             || arg == "--no-network"
+            || is_sandbox_equals_flag(arg)
             || (!app_owns_fix_flags && (arg == "--fix"
             || arg == "--fix-all"
             || arg == "--fix-warnings"
@@ -285,6 +303,38 @@ mod tests {
             .collect();
         assert!(!GlobalFlags::parse(&valued).debug_mode, "a flag value is not the subcommand");
         assert_eq!(filter_internal_flags(&valued), vec!["native-build", "hello.spl", "--debug"]);
+    }
+
+    #[test]
+    fn test_filter_sandbox_equals_form_and_preserves_longer_names() {
+        let args: Vec<String> = [
+            "script.spl",
+            "--time-limit=30",
+            "--memory-limit=2G",
+            "--fd-limit=64",
+            "--thread-limit=4",
+            "--network-allow=example.com",
+            "--network-block=evil.com",
+            "--read-only=/tmp",
+            "--read-write=/var/tmp",
+            "--memory-limit-bytes",
+            "1048576",
+            "--memory-limit-bytes=2097152",
+            "user_arg",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            filter_internal_flags(&args),
+            vec![
+                "script.spl",
+                "--memory-limit-bytes",
+                "1048576",
+                "--memory-limit-bytes=2097152",
+                "user_arg",
+            ]
+        );
     }
 
     #[test]

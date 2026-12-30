@@ -45,6 +45,15 @@ connection path. TLS startup must fail closed when certificate/key material is
 missing or invalid. Until the TLS gaps named in `tls_server.spl` are repaired,
 the guide must not describe HTTPS as production-ready.
 
+**Check a length that a peer sent before you allocate with it.** An allocation
+that fails, or whose size is negative or absurd, ends the process with
+`panic: out of memory: ...` and exit code 1 (since #19739). It no longer gives a
+short array, an empty text or a null address, and `rt_realloc` no longer returns
+null with the old block kept. So a peer that chooses the size of an allocation
+can stop the whole server. Refuse a length above the limit of the protocol, or
+below zero, with a protocol error first. Inside the SimpleOS kernel the same
+mistake halts the machine.
+
 Plaintext requires both `SecureServerPolicy.plaintext_dev(capability)` and
 `start_plaintext(capability)`, where the capability is minted from a non-empty
 audit reason. `start()` never opens plaintext. Request lines are measured before
@@ -121,6 +130,93 @@ after accept and closes a just-completed transport before auth or dispatch; the
 adjacent fixture requires an empty response and zero accepted/session state. This is the
 required real-owner shape, but it remains uncredited until executed on the
 admitted Stage-4 CLI.
+
+## Password Logins beside Other Clients
+
+A password check (Argon2id, 64 MiB) must not run in the event loop of a
+server. `std.nogc_async_mut.net_service.password_pool` checks passwords in a
+few jailed child processes and answers through the service pump. The interface
+is the header of that file, the rules for a service are in section 4.1b of
+`doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md`.
+
+- Start it before the service listens and before it gives up root rights. A
+  service that starts as root names two things: `run_as`, the identity of the
+  workers, and `service_uid`, the user it will be itself. They must be the same
+  user, because only root can end a process of another user; otherwise the pool
+  does not start and says so. A worker that is started again later has the
+  service's own identity and the same jail (no file, no network, no new
+  process, no debugger).
+- There is no cost to set: the pool checks with `password_policy_login_v1` of
+  `std.common.crypto.purpose` (64 MiB, 3 passes, 4 lanes), which takes it from
+  `account_kdf_profile` of `std.common.account`. Pass `""` for an
+  unknown name and for an account without a password; that and a damaged record
+  take the same time as a real check. A record with a lower cost would take
+  less time and give the account away; ssod, ftpd and sshd have none, because
+  `std.common.account` refuses such an accounts file.
+- The service cannot leave a core dump and its own user cannot attach a
+  debugger or read `/proc/<pid>/fd`, from the start of the pool on: passwords
+  pass through it. To debug it, attach as root. `privdrop_self_v1` keeps this
+  for a process that has started a worker; services without a pool are not
+  changed.
+- systemd: `KillMode=mixed`. With the default every worker gets the stop signal
+  together with the service, and the drain cannot finish the open checks.
+  Workers have their own session, so Ctrl-C in a terminal reaches the service
+  only. If the program file has file capabilities (`setcap`), the kernel forgets
+  at the start of a worker that it ends with the service, so the worker asks for
+  it again before it enters its jail. If the service is killed, its workers end with it; they follow the
+  thread that started them, so the pump must stay on one thread.
+- `memory_mib` limits the number of workers: each needs 96 MiB. A worker gets
+  160 MiB of address space, twice what a check needs.
+- `deadline_ms` is elapsed time. A check needs about 0.2 s of processor time; at
+  a load of 55 on 20 processors it took up to 5 s, nearly all of it waiting for
+  a processor. A worker that is late is ended, and the address is charged one
+  failure (`record_cancelled`), the account none. That was seen at a load of 53
+  with the worker held on one core; the audit log then has
+  `action=password_worker` with "password worker <pid> stopped". Many of these
+  mean that the host is too busy for logins.
+- An answer that is there counts, however late the service looks at it. While the
+  service does not get to everything that is ready in one round (64 descriptors),
+  a late worker gets its deadline a second time; it ends at the latest
+  2 x `deadline_ms` (10 s) after it got the check, plus one round. That second end
+  answers Unavailable and charges nobody. Its place counts as taken until then.
+- An answer that arrives when the login time of its client is over may still log
+  this client in, once: finished answers are handed over before the login time is
+  looked at. While not everything was looked at, a client whose check a worker has
+  stays for that check, at most 2 x `deadline_ms` and one round. A client that has
+  gone, a check that still waits, and a stop of the service get no such time.
+- A killed worker can take seconds to vanish on a busy host. Its place gets a
+  new process at the usual restart time, so there are at most two processes for
+  one place, and up to workers x 96 MiB more than `memory_mib` can be in use. When
+  both linger (a process that hangs in the kernel), no third one starts. Other
+  workers go on, and a full queue answers Busy; without any worker each check is
+  answered with Unavailable after the second failed start. No client hangs.
+- A service that starts as root and gives its rights up must give the audit log
+  to its new user. It ends itself when it cannot write an entry.
+- A client that hangs up does not escape: its check is finished and the answer
+  goes to the service's `late` function, which must count a NoMatch.
+- A session must not ask for the next check when it gets Busy, Unavailable or
+  NoResult: the pump then ends its client (`password_check_repeated`).
+- One client address gets a quarter of the places, then Busy. An IPv6 network of
+  64 bits is one address, here, in `max_connections_per_peer` and in the
+  throttle (`peer_limit_key` of `std.common.net.peer_address`). The pump makes
+  the key itself; `AuthThrottle` takes the key it is given, so a service calls
+  `peer_limit_key` once, before `delay_ms`, `grant` and `record`. Clients behind
+  one address share them: raise `waiting_per_worker` for such a network.
+- What each answer means for the client and the throttle is in the table of
+  4.1b.
+- The memory budget of a pump covers the queues of `max_connections` places and
+  64 MB. A service whose sessions hold more says how much each one may hold
+  (`pump.sessions_hold(bytes)`, before `listen`). Over the budget the server goes
+  on: a free place is used again, no new one is made (`memory_budget` in the audit
+  log), one line tells it. A free place keeps its memory, so in practice this
+  lasts until a restart.
+- When logins stop with Unavailable, look for `action=password_worker` in the
+  audit log. "it made a system call that is not allowed (SIGSYS)" after an
+  update of the C library means that the list in
+  `src/runtime/runtime_privdrop_v1.c` (`rt_privdrop_jail_system`) needs the new
+  call. The list was run on aarch64 with glibc; x86_64 and riscv64 use the
+  same list and have not been run.
+- Linux only; elsewhere every check is Unavailable.
 
 ## Evidence Map
 
@@ -221,3 +317,32 @@ When server interfaces, policies, specs, evidence commands, or blockers change,
 update this guide, its TLDR, both expert skills, and the Phase-6 ledger in the
 same change. File every discovered unresolved implementation defect under
 `doc/08_tracking/bug/` with file/line and unblock condition.
+
+## Connecting out: `NetClient`
+
+A program that connects to others (FTP, SSH, a terminal) uses `NetClient` from
+`std.nogc_async_mut.net_service.client`, not sockets of its own. `begin_connect`,
+`begin_read` and `begin_write` return at once; `step(handle, budget_ms)` waits at
+most that long and moves every operation of the client. `net_connect_wait` and
+`NetConn` are for callers that may block. IPv4 only, no TLS yet.
+
+- `NetClient.standalone(limits)` makes a client with a driver of its own. One can
+  serve the whole program. One that is no longer needed is ended with
+  `shutdown()`; without it, the descriptor of its driver stays open.
+- `NetClient.new(driver, limits)` works on the driver of another owner, such as a
+  pump. `shutdown()` then ends only what the client began; the owner closes the
+  driver.
+- A name can lead to any address, also 127.0.0.1 or 10.0.0.0/8. Where the host
+  comes from somebody else and that is forbidden: `begin_resolve`, check every
+  address, then `begin_connect` to the checked address, not to the name.
+- The limits count for one client, not for the program: `net_connect_wait` makes a
+  client for each connection.
+- A program that runs for long puts each round of its loop into a memory scope
+  (`std.nogc_async_mut.service.event_reclaim`), or it grows with every operation.
+  The client hangs off the root of that scope. In a server on the service pump
+  the pump has this scope already.
+- The client copies what it is given and hands out copies. Host, data and result may
+  be made, used and dropped in any scope, and the caller may change or wipe its
+  own list as soon as `begin_write` returned.
+
+Example of both: `test/03_system/net_service/net_client_main.spl` (`LoopRoot`).

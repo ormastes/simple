@@ -33,7 +33,7 @@ Representative requested pass groups:
 
 ## Legacy Engine
 
-[`optimization_passes.spl`](./optimization_passes.spl) is a separate older optimization engine with its own `OptimizationLevel` and `OptimizationEngine`.
+[`optimization_passes.spl`](./optimization_passes.spl) is a separate older optimization engine with its own `MirOptimizationLevel` and `OptimizationEngine`.
 
 That file is still useful implementation history, but it is **not** the best source of truth for current level-to-pass mapping. The `mir_opt/mod.spl` pipeline should be treated as canonical for pass inventory and level grouping unless or until the duplication is removed.
 

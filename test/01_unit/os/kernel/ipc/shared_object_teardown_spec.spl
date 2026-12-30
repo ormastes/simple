@@ -1,0 +1,80 @@
+"""
+Reproducer & prevention spec for simpleos_shared_objects_of_ended_program_stay_2026-12-25.
+Verifies teardown_exited_task_authority closes SharedDataset and ProcessQueue
+objects when the last task holding a capability for them exits, and preserves
+objects still referenced by another live task.
+"""
+use std.spec.{describe, it, expect}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.shared_dataset.{
+    shared_dataset_init, shared_dataset_create, shared_dataset_size,
+    shared_dataset_handle_generation
+}
+use os.kernel.ipc.process_queue.{
+    process_queue_init, process_queue_create, process_queue_poll,
+    PROCESS_QUEUE_POLL_WRITE, PROCESS_QUEUE_POLL_ERR, PROCESS_QUEUE_POLL_HUP
+}
+use os.kernel.lifecycle.task_exit_teardown.{teardown_exited_task_authority}
+use os.kernel.types.task_types.{TaskId}
+use os.kernel.types.capability_types.{
+    CapabilityKind, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_DATASET_BUILD,
+    CAP_RIGHT_QUEUE_SUBMIT, CAP_RIGHT_QUEUE_RECV
+}
+
+describe "shared objects teardown on task exit":
+    it "closes unreferenced SharedDataset and ProcessQueue when last holder exits":
+        shared_dataset_init()
+        process_queue_init()
+        val ds = shared_dataset_create(16, 0)
+        expect(ds).to_be_greater_than(-1)
+        val ds_h = ds as u64
+        val ds_gen = shared_dataset_handle_generation(ds_h) as u64
+        val q = process_queue_create(4, 16, 0)
+        expect(q).to_be_greater_than(-1)
+        val q_h = q as u64
+
+        var ipc = IpcManager.new()
+        val owner = TaskId(id: 41u64)
+        ipc.cap_manager.init_task_record(owner, false)
+        expect(ipc.cap_manager.add_own_object(owner,
+            CapabilityKind.SharedDataset(object_id: ds_h, generation: ds_gen,
+                rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_DATASET_BUILD))).to_equal(true)
+        expect(ipc.cap_manager.add_own_object(owner,
+            CapabilityKind.ProcessQueue(queue_id: q_h, generation: 0u64,
+                rights: CAP_RIGHT_QUEUE_SUBMIT | CAP_RIGHT_QUEUE_RECV))).to_equal(true)
+
+        expect(shared_dataset_size(ds_h)).to_equal(16)
+        expect(process_queue_poll(q_h)).to_equal(PROCESS_QUEUE_POLL_WRITE)
+
+        ipc = teardown_exited_task_authority(owner, ipc)
+        expect(shared_dataset_size(ds_h)).to_be_less_than(0)
+        expect(process_queue_poll(q_h)).to_equal(PROCESS_QUEUE_POLL_ERR | PROCESS_QUEUE_POLL_HUP)
+
+    it "preserves SharedDataset and ProcessQueue while another live task holds a right":
+        shared_dataset_init()
+        process_queue_init()
+        val ds = shared_dataset_create(32, 0)
+        val ds_h = ds as u64
+        val ds_gen = shared_dataset_handle_generation(ds_h) as u64
+        val q = process_queue_create(4, 16, 0)
+        val q_h = q as u64
+
+        var ipc = IpcManager.new()
+        val t1 = TaskId(id: 51u64)
+        val t2 = TaskId(id: 52u64)
+        ipc.cap_manager.init_task_record(t1, false)
+        ipc.cap_manager.init_task_record(t2, false)
+        val ds_kind = CapabilityKind.SharedDataset(object_id: ds_h, generation: ds_gen, rights: CAP_RIGHT_READ)
+        val q_kind = CapabilityKind.ProcessQueue(queue_id: q_h, generation: 0u64, rights: CAP_RIGHT_QUEUE_RECV)
+        expect(ipc.cap_manager.add_own_object(t1, ds_kind)).to_equal(true)
+        expect(ipc.cap_manager.add_own_object(t2, ds_kind)).to_equal(true)
+        expect(ipc.cap_manager.add_own_object(t1, q_kind)).to_equal(true)
+        expect(ipc.cap_manager.add_own_object(t2, q_kind)).to_equal(true)
+
+        ipc = teardown_exited_task_authority(t1, ipc)
+        expect(shared_dataset_size(ds_h)).to_equal(32)
+        expect(process_queue_poll(q_h)).to_equal(PROCESS_QUEUE_POLL_WRITE)
+
+        ipc = teardown_exited_task_authority(t2, ipc)
+        expect(shared_dataset_size(ds_h)).to_be_less_than(0)
+        expect(process_queue_poll(q_h)).to_equal(PROCESS_QUEUE_POLL_ERR | PROCESS_QUEUE_POLL_HUP)

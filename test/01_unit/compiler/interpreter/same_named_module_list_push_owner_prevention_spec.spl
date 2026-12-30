@@ -1,0 +1,44 @@
+"""
+# Same-named module lists keep their owner across push, append, insert, and pop (prevention)
+
+Bug: doc/08_tracking/bug/db/seed_same_named_module_lists_share_a_push_2026-12-24.sdn
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, file_write, dir_create_all, dir_remove_all, getpid}
+
+fn resolve_compiler() -> text:
+    val spec_c = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_c != "":
+        return spec_c
+    val seed_c = env_get("SIMPLE_SEED_BINARY")
+    if seed_c != "":
+        return seed_c
+    val bin_c = env_get("SIMPLE_BINARY")
+    if bin_c != "":
+        return bin_c
+    "bin/simple"
+
+fn temp_dir(tag: text) -> text:
+    val tmp = env_get("TMPDIR")
+    val root = if tmp != "": tmp else: "/tmp"
+    val dir = "{root}/simple-same-named-list-{tag}-{getpid()}"
+    dir_create_all(dir)
+    dir
+
+describe "seed interpreter same-named module list owner isolation (prevention)":
+    it "keeps push, append, insert, and pop isolated between two modules":
+        val dir = temp_dir("ops")
+        val left = "var values: [i64] = []\npub fn l_push(v: i64):\n    values.push(v)\npub fn l_append(v: i64):\n    values.append(v)\npub fn l_insert(v: i64):\n    values.insert(0, v)\npub fn l_pop() -> i64:\n    values.pop()\npub fn l_show() -> text:\n    \"\{values}\"\n"
+        val right = "var values: [i64] = []\npub fn r_push(v: i64):\n    values.push(v)\npub fn r_append(v: i64):\n    values.append(v)\npub fn r_insert(v: i64):\n    values.insert(0, v)\npub fn r_pop() -> i64:\n    values.pop()\npub fn r_show() -> text:\n    \"\{values}\"\n"
+        val main_src = "use left.\{l_push, l_append, l_insert, l_pop, l_show}\nuse right.\{r_push, r_append, r_insert, r_pop, r_show}\nfn main():\n    l_push(11)\n    r_push(22)\n    l_append(12)\n    r_append(23)\n    l_insert(10)\n    r_insert(21)\n    val lp = l_pop()\n    val rp = r_pop()\n    print \"\{l_show()}|\{r_show()}|\{lp}|\{rp}\"\n"
+        val ok = file_write("{dir}/left.spl", left) and file_write("{dir}/right.spl", right) and file_write("{dir}/main.spl", main_src)
+        val compiler = resolve_compiler()
+        val (out, err, code) = process_run_timeout(
+            "env",
+            ["SIMPLE_EXECUTION_MODE=interpreter", compiler, "run", "{dir}/main.spl"],
+            60000
+        )
+        dir_remove_all(dir)
+        expect(ok).to_equal(true)
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal("[10, 11]|[21, 22]|12|23")

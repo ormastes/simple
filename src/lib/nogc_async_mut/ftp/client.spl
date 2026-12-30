@@ -1,0 +1,1318 @@
+#![allow(primitive_api)] # offsets, sizes and milliseconds as in std.io.tcp and fs_driver; -1 is unknown
+# FTP client (RFC 959, 2389, 2428, 2640, 3659, 4217): passive mode, stream mode,
+# binary transfers only, explicit FTPS (AUTH TLS -> PBSZ 0 -> PROT P). All
+# server text is treated as hostile.
+#
+# One operation at a time: begin_*() starts it, poll() does one piece of work
+# without waiting and is Done or an error when it is over. The functions
+# without begin_ are the same operations, waited for.
+
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.ftp.data_addr.{ftp_data_addr_admitted, ftp_epsv_parse, ftp_pasv_parse}
+use std.common.ftp.listing.{FtpEntryKind, FtpListEntry, ftp_mlsd_line_parse, ftp_time_parse}
+use std.common.ftp.path.{ftp_path_resolve, ftp_path_unquote}
+use std.common.ftp.reply.{FtpReply, ftp_reply_text}
+use std.common.ftp.wire_text.{ftp_decimal_text}
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_async_mut.ftp.client_channel.{
+    FTP_CANCEL_WAIT_MS, FTP_TLS_HANDSHAKE_MS, FtpControl, FtpDataChannel, FtpDataState, FtpDial, FtpTurn, ftp_is_done, ftp_release_chunk
+}
+use std.nogc_async_mut.ftp.client_errors.{ftp_error_is_timeout, ftp_reply_error, ftp_reset_error, ftp_timeout_error, ftp_wait_text}
+use std.nogc_async_mut.ftp.client_listing.{FTP_MAX_LISTING_BYTES, FTP_MAX_LISTING_LINES, FtpListingReader}
+use std.nogc_async_mut.net_service.client.{NetClient, net_client_limits_default}
+use std.nogc_async_mut.net_service.tls.{TlsEngineConfig}
+use std.nogc_async_mut.remote_fs.remote_steps.{remote_nap}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms, time_now_unix_micros}
+
+# Part of a listing that one poll reads.
+val _LISTING_PIECE: i64 = 16384
+val _MAX_SIZE: i64 = 9223372036854775807
+# A listing has to be complete within this many timeouts.
+val _LISTING_TIMEOUTS: i64 = 10
+# The connection and the login together have this many.
+val _LOGIN_TIMEOUTS: i64 = 3
+# What the systems on both sides may still hold when the last byte is written,
+# and the slowest peer that gets the time to take it (bytes per second).
+val _IN_FLIGHT_BYTES: i64 = 10485760
+val _DRAIN_RATE: i64 = 16384
+
+pub struct FtpListing:
+    """Entries of a directory without `.` and `..`. `skipped` counts lines that
+    could not be read or that named something outside the directory."""
+    entries: [FtpListEntry]
+    skipped: i64
+
+fn _split_addr_host_port(addr: text) -> (text, i64):
+    val colon = addr.last_index_of(":")
+    val host = if colon < 0: addr else: addr.substring(0, colon)
+    val port = if colon < 0: 21 else: ftp_decimal_text(addr.substring(colon + 1, addr.byte_len()), 65535)
+    if host == "" or port < 1:
+        return ("", -1)
+    (host, port)
+
+fn _is_positive(reply: FtpReply) -> bool:
+    reply.code / 100 == 2
+
+fn _entry(name: text, kind: FtpEntryKind, size: i64, mtime_us: i64) -> FtpListEntry:
+    FtpListEntry(name: name, kind: kind, size: size, mtime_us: mtime_us, mode: -1)
+
+pub fn ftp_wait(poll: fn() -> Result<FtpTurn, FsError>) -> Result<(), FsError>:
+    """Poll until it is over: the synchronous form of an operation, which
+    ends at a limit of its own."""
+    var idle = 0
+    while true:
+        match poll()?:
+            case FtpTurn.Done: return Ok(())
+            case FtpTurn.Working: idle = 0
+            case FtpTurn.Waiting:
+                remote_nap(idle)
+                idle = idle + 1
+    Ok(())
+
+enum FtpTransfer:
+    Idle
+    Reading
+    Writing
+
+# What the running operation waits for: the reply to a command, unless it says
+# something else.
+fn _default_sni(addr: text) -> text:
+    if addr.starts_with("["):
+        var end = -1
+        var i = 1
+        val b = addr.bytes()
+        while i < b.len():
+            if (b[i] as i64) == 93:
+                end = i
+                break
+            i = i + 1
+        if end > 1:
+            return addr.substring(1, end)
+    var colon = -1
+    var i = 0
+    val b = addr.bytes()
+    while i < b.len():
+        if (b[i] as i64) == 58:
+            colon = i
+        i = i + 1
+    if colon < 0: addr else: addr.substring(0, colon)
+
+enum FtpStage:
+    Rest                                      # no operation is running
+    DialControl                               # a connection
+    Greeting
+    AuthTls                                   # waiting for 234 to AUTH TLS
+    TlsControlHandshake                       # negotiating TLS on control channel
+    Pbsz                                      # waiting for 200 to PBSZ 0
+    Prot                                      # waiting for 200 to PROT P
+    User
+    Password
+    Features
+    Utf8
+    Binary
+    WorkingDir
+    ChangeDir                                 # then WorkingDir
+    Plain                                     # a command that is over with its reply
+    RenameFrom
+    RenameTo
+    RenameBack                                # onto the old name, so that the server leaves the middle of a rename
+    Size
+    SizeForStat
+    SizeForRetrieve
+    Time
+    TimeForStat
+    Facts
+    StatDir                                   # CWD, which tells a directory
+    ListDir                                   # CWD, then the listing
+    Epsv
+    Pasv
+    DialData                                  # a connection
+    Restart
+    Start
+    TlsDataHandshake                          # negotiating TLS on data channel (PROT P)
+    Listing                                   # data
+    Receiving                                 # data
+    TlsDataClose                              # sending close_notify on STOR data channel
+    Aborting                                  # ABOR is on its way
+    AbortSent                                 # the server has to see it
+    Aborted
+    Final                                     # the reply at the end of a transfer
+
+# What a data connection is opened for.
+enum FtpPurpose:
+    List
+    Retrieve
+    Store
+
+pub class FtpClient:
+    _net: NetClient
+    control: FtpControl
+    _data: FtpDataChannel
+    _dial: FtpDial
+    _dial_started: bool
+    _addr: text                                # as the caller gave it
+    _peer_addr: text
+    _greeting: text
+    _announced: bool                           # the server has sent its 120
+    _user: text
+    _password_bytes: [u8]                      # only until PASS is queued; wiped in-place
+    _password_wipes: i64                       # count of verified in-place password wipes
+    _feature_lines: [text]
+    _directory: text
+    _use_epsv: bool
+    _is_ready: bool                            # the whole login went well; nothing else makes a connection usable
+    _login_until: i64
+    _login_left_ms: i64                        # of that time, while nothing runs between connect and login
+    _stage: FtpStage
+    _stopping: bool                            # stop() was called on the running operation
+    _withdrawn: bool                           # and its next command is not sent any more
+    _too_late: bool                            # but the server had done it
+    _undecided: bool                           # the connection was lost before the answer to a command
+    _transfer: FtpTransfer
+    _purpose: FtpPurpose
+    _verb: text                                # that starts the transfer
+    _path: text
+    _way_back: text                            # the old name of a rename that was given up, or ""
+    _offset: i64
+    _rest_alive: bool                          # the server still holds an offset for the next transfer
+    _at_end: bool                              # the server confirmed the end of the download
+    _expected_bytes: i64                       # of the running download; -1 unknown
+    _moved_bytes: i64
+    _piece_at: i64                             # sent bytes of the piece that is being stored
+    _early: FsError?                           # why the server ended the upload before we did
+    _reader: FtpListingReader
+    _listing_until: i64
+    _found: FtpListEntry
+    _tls_config: TlsEngineConfig?
+    _tls_active: bool
+    _tls_protect_data: bool
+    _tls_required: bool
+    _store_extra_ms: i64
+    cancelled: fn() -> bool                   # asked while a whole-file transfer waits
+
+    static fn unconnected(addr: text, timeout_ms: i64) -> FtpClient:
+        """For begin_connect(). `addr` is `host[:port]`; `timeout_ms` bounds
+        every wait for the server."""
+        val net = NetClient.standalone(net_client_limits_default())
+        FtpClient(
+            _net: net,
+            control: FtpControl.on(net, 0, timeout_ms), _data: FtpDataChannel.on(net, 0, 0), _dial: FtpDial.on(net), _dial_started: false,
+            _addr: addr, _peer_addr: "", _greeting: "", _announced: false, _user: "", _password_bytes: [], _password_wipes: 0, _feature_lines: [], _directory: "/", _use_epsv: false,
+            _is_ready: false, _login_until: 0, _login_left_ms: 0, _stage: FtpStage.Rest, _stopping: false, _withdrawn: false,
+            _too_late: false, _undecided: false, _transfer: FtpTransfer.Idle, _purpose: FtpPurpose.List, _verb: "", _path: "", _way_back: "",
+            _offset: 0, _rest_alive: false, _at_end: false, _expected_bytes: -1, _moved_bytes: 0, _piece_at: 0, _early: None, _reader: FtpListingReader.new(true, 0),
+            _listing_until: 0, _found: _entry("", FtpEntryKind.File, -1, -1),
+            _tls_config: None, _tls_active: false, _tls_protect_data: false, _tls_required: false, _store_extra_ms: 0,
+            cancelled: \: false
+        )
+
+    static fn connect(addr: text, timeout_ms: i64) -> Result<FtpClient, FsError>:
+        """Connect to `host[:port]` and read the greeting. login() is next."""
+        val client = FtpClient.unconnected(addr, timeout_ms)
+        client.begin_connect()?
+        client._wait()?
+        Ok(client)
+
+    fn is_connected() -> bool:
+        self.control.is_open()
+
+    fn is_logged_in() -> bool:
+        """The connection is usable."""
+        self._is_ready and self.is_connected()
+
+    fn is_undecided() -> bool:
+        """The server may have seen the last command that changes something,
+        and has not answered."""
+        if self._undecided:
+            return true
+        val changes = match self._stage:
+            case FtpStage.Plain: true
+            case FtpStage.RenameTo: true
+            case _: self._is_store_start()
+        changes and self.control.has_sent()
+
+    fn was_too_late() -> bool:
+        """The operation was stopped when the server had done it."""
+        self._too_late
+
+    fn _is_store() -> bool:
+        match self._purpose:
+            case FtpPurpose.Store: true
+            case _: false
+
+    fn _is_store_start() -> bool:
+        match self._stage:
+            case FtpStage.Start: self._is_store()
+            case _: false
+
+    fn last_error() -> text:
+        """Printable reason of the last failure; server text included."""
+        self.control.detail
+
+    fn said_absent() -> bool:
+        """True when the last command was refused because there is no such file."""
+        self.control.absent
+
+    fn is_storing() -> bool:
+        """An upload is open and the server still takes it."""
+        match self._transfer:
+            case FtpTransfer.Writing: true
+            case _: false
+
+    fn is_running() -> bool:
+        match self._stage:
+            case FtpStage.Rest: false
+            case _: true
+
+    fn resolve(path: text) -> text:
+        ftp_path_resolve(self._directory, path)
+
+    fn welcome() -> text:
+        self._greeting
+
+    fn features() -> [text]:
+        self._feature_lines
+
+    fn has_feature(name: text) -> bool:
+        for line in self._feature_lines:
+            val upper = line.upper()
+            if upper == name or upper.starts_with("{name} "):
+                return true
+        false
+
+    fn working_directory() -> text:
+        self._directory
+
+    fn is_tls() -> bool:
+        self._tls_active and self.control.is_tls()
+
+    fn data_is_protected() -> bool:
+        self._tls_active and self._tls_protect_data
+
+    me _release_tls_config():
+        if val cfg = self._tls_config:
+            var held = cfg
+            held.release()
+        self._tls_config = None
+        self._tls_active = false
+        self._tls_protect_data = false
+        self._tls_required = false
+
+    me _wipe_password():
+        if self._password_bytes.len() > 0:
+            val report = secure_zero_u8_slots(self._password_bytes)
+            if report.verified():
+                self._password_wipes = self._password_wipes + 1
+        self._password_bytes = []
+
+    me _cancel_pending_dial():
+        self._dial_started = false
+        self._dial.close()
+
+    me close():
+        self._cancel_pending_dial()
+        self._data.close()
+        self.control.close()
+        self._net.shutdown()
+        self._release_tls_config()
+        self._transfer = FtpTransfer.Idle
+        self._stage = FtpStage.Rest
+        self._wipe_password()
+        self._stopping = false
+        self._withdrawn = false
+        self._is_ready = false
+        self._at_end = false
+        self._store_extra_ms = 0
+
+    me quit():
+        """Say goodbye, then close; never fails."""
+        if self.is_connected() and self._begin("QUIT", "", FtpStage.Plain).is_ok():
+            self._wait()
+        self.close()
+
+    me leave():
+        """quit() without waiting for the answer."""
+        if self.is_connected() and self._begin("QUIT", "", FtpStage.Plain).is_ok():
+            self.control.flush()
+        self.close()
+
+    # ------------------------------------------------------------ one operation
+
+    me poll() -> Result<FtpTurn, FsError>:
+        """One piece of the running operation. After Done or an error the next
+        one can begin."""
+        if not self.is_running():
+            return Ok(FtpTurn.Done)
+        val turn = if self._withdrawn: self._not_sent() elif self._is_login_late(): self._login_late() else: self._turn()
+        match turn:
+            case Err(_):
+                if self.is_undecided() and not self.is_connected():
+                    self._undecided = true
+                    if not self._is_store_start():
+                        self.control.detail = "{self.control.detail}; unknown whether it happened"
+                # Half a login is no connection: its transfers would be ASCII.
+                if not self._is_ready:
+                    self.control.close()
+                if not self.is_connected():
+                    self._transfer = FtpTransfer.Idle
+                # A data connection without a transfer is of no use any more.
+                match self._transfer:
+                    case FtpTransfer.Idle: self._data.close()
+                    case _: pass
+                self._rest()
+            case Ok(done):
+                if ftp_is_done(done):
+                    self._rest()
+        turn
+
+    fn _is_login_late() -> bool:
+        not self._is_ready and time_now_monotonic_ms() >= self._login_until
+
+    me _login_late() -> Result<FtpTurn, FsError>:
+        Err(self.control.fail("no connection and login within {ftp_wait_text(self.control.timeout_ms * _LOGIN_TIMEOUTS)}", ftp_timeout_error()))
+
+    # The operation was stopped before its next command went out.
+    me _not_sent() -> Result<FtpTurn, FsError>:
+        match self._stage:
+            case FtpStage.Restart: self._end_half_done()
+            case FtpStage.Start: self._end_half_done()
+            case FtpStage.RenameTo: self._end_rename()
+            case _: Err(FsError.Interrupted)
+
+    # The operation was stopped, and here is the reply to its last command.
+    me _stopped_after(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        if reply.code >= 400 or not self._is_half_done():
+            return self._not_sent()
+        match self._stage:
+            case FtpStage.RenameFrom: self._end_rename()
+            case _: self._end_half_done()
+
+    # The server has taken RNFR, and RNTO did not go out.
+    me _end_rename() -> Result<FtpTurn, FsError>:
+        self._withdrawn = false
+        if self._way_back == "" or not self.is_connected():
+            return self._end_half_done()
+        self._ask("RNTO", self._way_back, FtpStage.RenameBack)
+
+    fn _is_half_done() -> bool:
+        match self._stage:
+            case FtpStage.RenameFrom: true
+            case FtpStage.Epsv: true
+            case FtpStage.Pasv: true
+            case _: false
+
+    # The server is in the middle of the operation, and FTP has no way back:
+    # after RNFR it may take nothing but RNTO, after PASV it may answer nothing
+    # until somebody connects, and a data connection that no transfer uses
+    # could go to the next one. So the connection ends.
+    me _end_half_done() -> Result<FtpTurn, FsError>:
+        Err(self.control.fail(self.control.detail, FsError.Interrupted))
+
+    me _turn() -> Result<FtpTurn, FsError>:
+        match self._stage:
+            case FtpStage.DialControl: self._dial_control()
+            case FtpStage.TlsControlHandshake: self._poll_control_tls()
+            case FtpStage.DialData: self._dial_data()
+            case FtpStage.TlsDataHandshake: self._poll_data_tls()
+            case FtpStage.Listing: self._listing_piece()
+            case FtpStage.Receiving: self._receiving()
+            case FtpStage.TlsDataClose: self._poll_data_tls_close()
+            case FtpStage.Aborting: self._aborting()
+            case FtpStage.AbortSent: self._abort_sent()
+            case _: self._reply()
+
+    me _poll_control_tls() -> Result<FtpTurn, FsError>:
+        match self.control.poll_tls_handshake():
+            case Err(error):
+                self._release_tls_config()
+                Err(error)
+            case Ok(turn):
+                if not ftp_is_done(turn):
+                    return Ok(turn)
+                self._ask("PBSZ", "0", FtpStage.Pbsz)
+
+    me _poll_data_tls() -> Result<FtpTurn, FsError>:
+        match self._data.poll_tls_handshake():
+            case Err(error): Err(self._lost("TLS data handshake failed", error))
+            case Ok(turn):
+                if not ftp_is_done(turn):
+                    return Ok(turn)
+                self._finish_started()
+
+    me _poll_data_tls_close() -> Result<FtpTurn, FsError>:
+        match self._data.poll_tls_close():
+            case Err(error):
+                self._data.close()
+                Err(self._lost("TLS data close failed", error))
+            case Ok(turn):
+                if not ftp_is_done(turn):
+                    return Ok(turn)
+                self._finish(self._store_extra_ms)
+                Ok(FtpTurn.Working)
+
+    me begin_start_tls(trust_path: text, server_name: text, protect_data: bool) -> Result<(), FsError>:
+        """Start explicit FTPS (RFC 4217): AUTH TLS -> TLS handshake -> PBSZ 0
+        -> PROT P (when `protect_data`). Always verifies server certificate
+        against the PEM CA file `trust_path`."""
+        if not self.is_connected():
+            self.control.detail = "not connected"
+            return Err(FsError.StaleHandle)
+        if self.is_running():
+            return Err(FsError.Busy)
+        if self._is_ready or self._tls_active:
+            self.control.detail = "TLS must be negotiated before login"
+            return Err(FsError.InvalidArg)
+        if trust_path == "":
+            self.control.detail = "CA trust file path is required for TLS"
+            return Err(FsError.InvalidArg)
+        val sni = if server_name != "": server_name else: _default_sni(self._addr)
+        match TlsEngineConfig.client(trust_path, sni, ["ftp"]):
+            case Err(msg):
+                self.control.detail = "TLS configuration failed: {msg}"
+                return Err(ftp_reset_error())
+            case Ok(cfg):
+                self._release_tls_config()
+                self._tls_config = Some(cfg)
+                self._tls_protect_data = protect_data
+                self._tls_required = true
+                val begun = self._begin("AUTH", "TLS", FtpStage.AuthTls)
+                if begun.is_err():
+                    self._release_tls_config()
+                begun
+
+    me start_tls(trust_path: text, server_name: text, protect_data: bool) -> Result<(), FsError>:
+        """Synchronous form of begin_start_tls()."""
+        self.begin_start_tls(trust_path, server_name, protect_data)?
+        self._wait()
+
+    me _rest():
+        self._cancel_pending_dial()
+        self._stage = FtpStage.Rest
+        self._wipe_password()
+        self._way_back = ""
+        self._withdrawn = false
+        if self._stopping:
+            self._stopping = false
+            self.control.hurry(false)
+
+    me stop():
+        """End the running operation: it sends nothing more, and poll() gives
+        FsError.Interrupted as soon as the answer to what was sent is there, or
+        no longer waited for. last_error() then tells whether a change
+        happened, was refused or is unknown. Is the connection not usable after
+        that, it is closed."""
+        if self.is_running() and not self._stopping:
+            self._stopping = true
+            self.control.detail = "cancelled"
+            self.control.hurry(true)
+            match self._stage:
+                case FtpStage.DialControl | FtpStage.DialData: self._cancel_pending_dial()
+                case _: pass
+            self._withdrawn = match self._stage:
+                case FtpStage.Aborting: false     # puts things in order
+                case _: self.control.withdraw()
+
+    me stop_rename(from: text):
+        """stop() for the rename of an upload, whose temporary file `from` has
+        to be deleted after it: the connection stays."""
+        self._way_back = self.resolve(from)
+        self.stop()
+
+    # The synchronous form of whatever has begun.
+    me _wait() -> Result<(), FsError>:
+        ftp_wait(\: self._poll_unless_cancelled())
+
+    me _poll_unless_cancelled() -> Result<FtpTurn, FsError>:
+        val asked = self.cancelled
+        if asked() and not self._stopping:
+            self.stop()
+        self.poll()
+
+    me _reply() -> Result<FtpTurn, FsError>:
+        val turn = self.control.poll()?
+        if not ftp_is_done(turn):
+            return Ok(turn)
+        val reply = self.control.take_reply()?
+        self._advance(reply)
+
+    me _ask(verb: text, argument: text, stage: FtpStage) -> Result<FtpTurn, FsError>:
+        self._stage = stage
+        self.control.ask(verb, argument)?
+        Ok(FtpTurn.Working)
+
+    me _ask_secret(verb: text, argument: [u8], stage: FtpStage) -> Result<FtpTurn, FsError>:
+        self._stage = stage
+        self.control.ask_secret(verb, argument)?
+        Ok(FtpTurn.Working)
+
+    # Every command needs an idle data connection: an open download is given
+    # up, an open upload is the caller's to finish.
+    me _settle() -> Result<(), FsError>:
+        self._at_end = false
+        self._undecided = false
+        self._too_late = false
+        if self.is_running():
+            self.control.detail = "another operation is running"
+            return Err(FsError.Busy)
+        match self._transfer:
+            case FtpTransfer.Idle: Ok(())
+            case FtpTransfer.Reading:
+                self._give_download_up()
+                Ok(())
+            case FtpTransfer.Writing:
+                self.control.detail = "an upload is in progress"
+                Err(FsError.Busy)
+
+    # Closing the data connection ends it; the server then reports either
+    # outcome, which the next command waits for.
+    me _give_download_up():
+        self._data.close()
+        self._transfer = FtpTransfer.Idle
+        self.control.drop_reply()
+
+    me _begin(verb: text, argument: text, stage: FtpStage) -> Result<(), FsError>:
+        self._settle()?
+        if verb != "USER" and verb != "QUIT" and verb != "AUTH":
+            self._logged_in()?
+        val asked = self.control.ask(verb, argument)
+        if asked.is_ok():
+            self._stage = stage
+        asked
+
+    me _logged_in() -> Result<(), FsError>:
+        if self.is_logged_in():
+            return Ok(())
+        self.control.detail = if self.is_connected(): "not logged in" else: "not connected"
+        Err(FsError.StaleHandle)
+
+    # The operation goes on after `reply`, which answers the command of _stage.
+    me _advance(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        val good = _is_positive(reply)
+        # These know what to do with a refusal, and a stopped operation has
+        # something to put in order first.
+        match self._stage:
+            case FtpStage.Greeting: return self._greeted(reply)
+            case FtpStage.AuthTls:
+                if reply.code != 234:
+                    self._release_tls_config()
+                    return Err(self.control.fail("server refused AUTH TLS: {reply.code}", ftp_reply_error(reply)))
+                if val cfg = self._tls_config:
+                    match self.control.begin_tls(cfg, time_now_monotonic_ms() + FTP_TLS_HANDSHAKE_MS):
+                        case Err(error):
+                            self._release_tls_config()
+                            return Err(error)
+                        case Ok(_):
+                            self._stage = FtpStage.TlsControlHandshake
+                            return Ok(FtpTurn.Working)
+                self._release_tls_config()
+                return Err(self.control.fail("TLS configuration missing", FsError.Corrupt))
+            case FtpStage.Pbsz:
+                if reply.code != 200:
+                    self._release_tls_config()
+                    return Err(self.control.fail("server refused PBSZ 0: {reply.code}", ftp_reply_error(reply)))
+                if self._tls_protect_data:
+                    return self._ask("PROT", "P", FtpStage.Prot)
+                self._tls_active = true
+                return Ok(FtpTurn.Done)
+            case FtpStage.Prot:
+                if reply.code != 200:
+                    self._release_tls_config()
+                    return Err(self.control.fail("server refused PROT P: {reply.code}", ftp_reply_error(reply)))
+                self._tls_active = true
+                return Ok(FtpTurn.Done)
+            case FtpStage.Start: return self._started(reply)
+            case FtpStage.Final: return self._ended(reply)
+            case FtpStage.Aborted: return Ok(FtpTurn.Done)
+            case FtpStage.Plain: return self._answered(reply)
+            case FtpStage.RenameTo: return self._answered(reply)
+            case _: pass
+        if self._stopping:
+            return self._stopped_after(reply)
+        match self._stage:
+            case FtpStage.User:
+                if reply.code == 331:
+                    val asked = self._ask_secret("PASS", self._password_bytes, FtpStage.Password)
+                    self._wipe_password()
+                    return asked
+                self._wipe_password()
+                if reply.code == 230: self._ask("FEAT", "", FtpStage.Features) else: Err(self.control.refuse(reply))
+            case FtpStage.Features:
+                self._learn_features(reply)
+                if self.has_feature("UTF8"): self._ask("OPTS", "UTF8 ON", FtpStage.Utf8) else: self._ask("TYPE", "I", FtpStage.Binary)
+            case FtpStage.Utf8: self._ask("TYPE", "I", FtpStage.Binary)
+            case FtpStage.RenameFrom:
+                if reply.code / 100 == 3: self._ask("RNTO", self._path, FtpStage.RenameTo) else: Err(self.control.refuse(reply))
+            case FtpStage.Restart:
+                if reply.code / 100 == 3:
+                    self._rest_alive = self._offset > 0
+                    return self._ask(self._verb, self._path, FtpStage.Start)
+                if self._offset == 0:
+                    return Err(self.control.fail("server keeps the offset of an earlier transfer", FsError.Corrupt))
+                Err(self.control.refuse(reply))
+            case FtpStage.StatDir:
+                if good:
+                    self._found = _entry(self._path, FtpEntryKind.Dir, -1, -1)
+                    return Ok(FtpTurn.Done)
+                self._ask("SIZE", self._path, FtpStage.SizeForStat)
+            case FtpStage.SizeForRetrieve: self._retrieve_sized(if good: self._size_in(reply) else: -1)
+            case FtpStage.TimeForStat:
+                self._found.mtime_us = if good: ftp_time_parse(ftp_reply_text(reply).trim()) else: -1
+                Ok(FtpTurn.Done)
+            case FtpStage.Epsv: self._epsv_answered(reply)
+            case FtpStage.Pasv: self._pasv_answered(reply)
+            case _:
+                if not good:
+                    return Err(self.control.refuse(reply))
+                self._advance_good(reply)
+
+    # Stages that need a 2xx reply, which `reply` is.
+    me _advance_good(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        match self._stage:
+            case FtpStage.Password: self._ask("FEAT", "", FtpStage.Features)
+            case FtpStage.Binary: self._ask("PWD", "", FtpStage.WorkingDir)
+            case FtpStage.ChangeDir: self._ask("PWD", "", FtpStage.WorkingDir)
+            case FtpStage.WorkingDir:
+                val path = ftp_path_unquote(ftp_reply_text(reply))
+                self._directory = if path.starts_with("/"): path else: "/"
+                if not self._is_ready:
+                    self._is_ready = true
+                    self.control.show_replies()
+                Ok(FtpTurn.Done)
+            case FtpStage.ListDir: self._open_data(FtpPurpose.List, if self._lists_facts(): "MLSD" else: "LIST", "", 0)
+            case FtpStage.Facts: self._facts_answered(reply)
+            case FtpStage.Time:
+                self._found.mtime_us = ftp_time_parse(ftp_reply_text(reply).trim())
+                if self._found.mtime_us < 0: self._malformed("time") else: Ok(FtpTurn.Done)
+            case FtpStage.Size: self._sized(reply)
+            case FtpStage.SizeForStat: self._sized(reply)
+            case _: Err(self.control.fail("the client lost track of its own operation", FsError.Corrupt))
+
+    # The reply to a command that is over with it. A stopped one is never Done.
+    me _answered(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        val why = self.control.detail
+        val good = _is_positive(reply)
+        if not self._stopping:
+            return if good: Ok(FtpTurn.Done) else: Err(self.control.refuse(reply))
+        self._too_late = good
+        if not good:
+            self.control.refuse(reply)
+        self.control.detail = if good: "{why}, but too late: the server has done it" else: "{why}; the server refused it anyway: {self.control.detail}"
+        Err(FsError.Interrupted)
+
+    fn _size_in(reply: FtpReply) -> i64:
+        ftp_decimal_text(ftp_reply_text(reply).trim(), _MAX_SIZE)
+
+    me _malformed(what: text) -> Result<FtpTurn, FsError>:
+        self.control.detail = "server sent a malformed {what}"
+        Err(FsError.Corrupt)
+
+    # ------------------------------------------------------------ connecting
+
+    me begin_connect() -> Result<(), FsError>:
+        """Connect and read the greeting. The connection and the login after
+        it have one deadline; the time between the two does not count."""
+        if self.control.timeout_ms <= 0:
+            return Err(FsError.InvalidArg)
+        if self.is_running() or self.is_connected():
+            return Err(FsError.Busy)
+        self._cancel_pending_dial()
+        if self._net.ended:
+            self._net = NetClient.standalone(net_client_limits_default())
+            self._dial = FtpDial.on(self._net)
+        self._peer_addr = ""
+        self._greeting = ""
+        self._announced = false
+        self._is_ready = false
+        self._rest_alive = false
+        self._undecided = false
+        self._too_late = false
+        self.control.detail = ""
+        self._login_until = time_now_monotonic_ms() + self.control.timeout_ms * _LOGIN_TIMEOUTS
+        self._stage = FtpStage.DialControl
+        Ok(())
+
+    me _dial_control() -> Result<FtpTurn, FsError>:
+        if self._stopping:
+            self._cancel_pending_dial()
+            return Err(FsError.Interrupted)
+        if not self._dial_started:
+            val (host, port) = _split_addr_host_port(self._addr)
+            if host == "" or port < 1:
+                self.control.detail = "no address for the server"
+                return Err(FsError.NotFound)
+            self._dial.start("{host}:{port}", self.control.timeout_ms)
+            self._dial_started = true
+        match self._dial.poll():
+            case Err(error):
+                self._dial_started = false
+                if errno_of(error) == errno_of(FsError.NotFound):
+                    self.control.detail = "no address for the server"
+                elif ftp_error_is_timeout(error):
+                    self.control.detail = "no connection within {ftp_wait_text(self.control.timeout_ms)}"
+                else:
+                    self.control.detail = "connection refused"
+                return Err(error)
+            case Ok(turn):
+                if not ftp_is_done(turn):
+                    return Ok(turn)
+        self._dial_started = false
+        self._peer_addr = self._dial.peer_addr()
+        val ctrl_conn = self._dial.conn
+        self._dial.conn = 0
+        self.control = FtpControl.on(self._net, ctrl_conn, self.control.timeout_ms)
+        self.control.stream = TcpStream.from_accepted_fd(self._net._fd_of(ctrl_conn))
+        self.control.expect_replies(1, self.control.timeout_ms)
+        self._stage = FtpStage.Greeting
+        Ok(FtpTurn.Working)
+
+    me _greeted(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        if self._stopping:
+            return Err(FsError.Interrupted)
+        # 120 announces the real greeting, once.
+        if reply.code == 120 and not self._announced:
+            self._announced = true
+            self.control.expect_replies(1, self.control.timeout_ms)
+            return Ok(FtpTurn.Working)
+        if reply.code != 220:
+            return Err(self.control.refuse(reply))
+        self._greeting = ftp_reply_text(reply)
+        self._login_left_ms = self._login_until - time_now_monotonic_ms()
+        Ok(FtpTurn.Done)
+
+    me begin_login_bytes(user: text, mut password: [u8]) -> Result<(), FsError>:
+        """Log in with a wipeable password byte buffer. Copies the bytes for
+        the PASS command, wipes `password` in-place before returning (even on
+        error), and wipes its internal copy and the PASS wire buffer once sent
+        or aborted."""
+        var copied: [u8] = []
+        for b in password:
+            copied.push(b)
+        if password.len() > 0:
+            val _caller_wiped = secure_zero_u8_slots(password)
+        val begun = self._begin("USER", user, FtpStage.User)
+        if begun.is_err():
+            if copied.len() > 0:
+                val _copy_wiped = secure_zero_u8_slots(copied)
+            return begun
+        val left_ms = if self._is_ready: self.control.timeout_ms * _LOGIN_TIMEOUTS else: self._login_left_ms
+        self._login_until = time_now_monotonic_ms() + left_ms
+        self._is_ready = false
+        self._wipe_password()
+        self._password_bytes = copied
+        Ok(())
+
+    me login_bytes(user: text, mut password: [u8]) -> Result<(), FsError>:
+        self.begin_login_bytes(user, password)?
+        self._wait()
+
+    me begin_login(user: text, password: text) -> Result<(), FsError>:
+        """Log in, then read the features and switch to binary transfers. When
+        any of that fails or is stopped, the connection is closed."""
+        var pw_bytes = text_to_bytes(password)
+        self.begin_login_bytes(user, pw_bytes)
+
+    me login(user: text, password: text) -> Result<(), FsError>:
+        self.begin_login(user, password)?
+        self._wait()
+
+    me _learn_features(reply: FtpReply):
+        self._feature_lines = []
+        if reply.code == 211 and reply.lines.len() > 2:
+            for line in reply.lines[1:reply.lines.len() - 1]:
+                self._feature_lines.push(line.trim())
+        self._use_epsv = self.has_feature("EPSV")
+
+    # ------------------------------------------------------------ names
+
+    me begin_change_directory(path: text) -> Result<(), FsError>:
+        self._begin("CWD", self.resolve(path), FtpStage.ChangeDir)
+
+    me change_directory(path: text) -> Result<(), FsError>:
+        self.begin_change_directory(path)?
+        self._wait()
+
+    me begin_make_directory(path: text) -> Result<(), FsError>:
+        self._begin("MKD", self.resolve(path), FtpStage.Plain)
+
+    me make_directory(path: text) -> Result<(), FsError>:
+        self.begin_make_directory(path)?
+        self._wait()
+
+    me begin_remove_directory(path: text) -> Result<(), FsError>:
+        self._begin("RMD", self.resolve(path), FtpStage.Plain)
+
+    me remove_directory(path: text) -> Result<(), FsError>:
+        self.begin_remove_directory(path)?
+        self._wait()
+
+    me begin_delete_file(path: text) -> Result<(), FsError>:
+        self._begin("DELE", self.resolve(path), FtpStage.Plain)
+
+    me delete_file(path: text) -> Result<(), FsError>:
+        self.begin_delete_file(path)?
+        self._wait()
+
+    me begin_rename_path(from: text, to: text) -> Result<(), FsError>:
+        self._begin("RNFR", self.resolve(from), FtpStage.RenameFrom)?
+        self._path = self.resolve(to)
+        Ok(())
+
+    me rename_path(from: text, to: text) -> Result<(), FsError>:
+        self.begin_rename_path(from, to)?
+        self._wait()
+
+    me noop() -> Result<(), FsError>:
+        self._begin("NOOP", "", FtpStage.Plain)?
+        self._wait()
+
+    me begin_size(path: text) -> Result<(), FsError>:
+        """The answer is found().size."""
+        self._begin("SIZE", self.resolve(path), FtpStage.Size)
+
+    me size(path: text) -> Result<i64, FsError>:
+        self.begin_size(path)?
+        self._wait()?
+        Ok(self._found.size)
+
+    me _sized(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        val size = self._size_in(reply)
+        if size < 0:
+            return self._malformed("size")
+        self._found = _entry(self._path, FtpEntryKind.File, size, -1)
+        match self._stage:
+            case FtpStage.SizeForStat: self._ask("MDTM", self._path, FtpStage.TimeForStat)
+            case _: Ok(FtpTurn.Done)
+
+    me modified_us(path: text) -> Result<i64, FsError>:
+        """Modification time in Unix microseconds, UTC."""
+        self._begin("MDTM", self.resolve(path), FtpStage.Time)?
+        self._wait()?
+        Ok(self._found.mtime_us)
+
+    me begin_stat(path: text) -> Result<(), FsError>:
+        """The answer is found()."""
+        val full = self.resolve(path)
+        # Without MLST only CWD tells a directory: some servers answer SIZE
+        # for one. Later commands send absolute paths, so CWD has no effect.
+        if self.has_feature("MLST"):
+            self._begin("MLST", full, FtpStage.Facts)?
+        else:
+            self._begin("CWD", full, FtpStage.StatDir)?
+        self._path = full
+        Ok(())
+
+    me stat(path: text) -> Result<FtpListEntry, FsError>:
+        self.begin_stat(path)?
+        self._wait()?
+        Ok(self._found)
+
+    fn found() -> FtpListEntry:
+        """What the last begin_size() or begin_stat() found."""
+        self._found
+
+    me _facts_answered(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        if reply.lines.len() < 3:
+            return self._malformed("MLST reply")
+        match ftp_mlsd_line_parse(reply.lines[1].trim_start()):
+            case Ok(entry):
+                self._found = entry
+                Ok(FtpTurn.Done)
+            case Err(why):
+                self.control.detail = why
+                Err(FsError.Corrupt)
+
+    # ------------------------------------------------------------ transfers
+
+    # A data connection first, then `verb` on it.
+    me _open_data(purpose: FtpPurpose, verb: text, argument: text, offset: i64) -> Result<FtpTurn, FsError>:
+        self._purpose = purpose
+        self._verb = verb
+        self._path = argument
+        self._offset = offset
+        if self._use_epsv: self._ask("EPSV", "", FtpStage.Epsv) else: self._ask("PASV", "", FtpStage.Pasv)
+
+    me _epsv_answered(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        if reply.code == 229:
+            return match ftp_epsv_parse(ftp_reply_text(reply)):
+                case Ok(port): self._dial_port(port)
+                case Err(why): Err(self.control.fail(why, FsError.Corrupt))
+        if reply.code / 100 != 5:
+            return Err(self.control.refuse(reply))
+        self._use_epsv = false
+        self._ask("PASV", "", FtpStage.Pasv)
+
+    me _pasv_answered(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        if reply.code != 227:
+            return Err(self.control.refuse(reply))
+        match ftp_pasv_parse(ftp_reply_text(reply)):
+            case Ok(addr): self._dial_port(addr.port)
+            case Err(why): Err(self.control.fail(why, FsError.Corrupt))
+
+    # The server chooses only the port: a 227 address that is not the control
+    # peer's is ignored (bounce attack, NAT).
+    me _dial_port(port: i64) -> Result<FtpTurn, FsError>:
+        val colon = self._peer_addr.last_index_of(":")
+        val addr = self._peer_addr.substring(0, colon) + ":{port}"
+        if not ftp_data_addr_admitted(self._peer_addr, addr):
+            return Err(self.control.fail("server named a privileged data port", FsError.Corrupt))
+        self._dial.start(addr, self.control.timeout_ms)
+        self._stage = FtpStage.DialData
+        Ok(FtpTurn.Working)
+
+    me _dial_data() -> Result<FtpTurn, FsError>:
+        if self._stopping:
+            self._cancel_pending_dial()
+            return self._end_half_done()
+        match self._dial.poll():
+            case Err(error): Err(self.control.fail("data connection failed", error))
+            case Ok(turn):
+                if not ftp_is_done(turn):
+                    return Ok(turn)
+                val data_conn = self._dial.conn
+                self._dial.conn = 0
+                self._data = FtpDataChannel.on(self._net, data_conn, self.control.timeout_ms)
+                self._start_command()
+
+    # REST 0 takes back the offset of a transfer that did not begin: some
+    # servers would use it for this one.
+    me _start_command() -> Result<FtpTurn, FsError>:
+        if self._offset > 0 or self._rest_alive: self._ask("REST", "{self._offset}", FtpStage.Restart) else: self._ask(self._verb, self._path, FtpStage.Start)
+
+    # The answer to the command that starts the transfer: 1xx when it does.
+    me _started(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        if reply.code / 100 != 1:
+            return Err(self.control.refuse(reply))
+        self._rest_alive = false
+        self._moved_bytes = 0
+        self._piece_at = 0
+        self._early = None
+        match self._purpose:
+            case FtpPurpose.Store: self._transfer = FtpTransfer.Writing
+            case _: self._transfer = FtpTransfer.Reading
+        # An upload that began has to be aborted: its owner sees is_storing().
+        if self._stopping:
+            if not self.is_storing():
+                self._give_download_up()
+            return Err(FsError.Interrupted)
+        if self.data_is_protected():
+            if val cfg = self._tls_config:
+                match self._data.enable_tls(cfg, time_now_monotonic_ms() + FTP_TLS_HANDSHAKE_MS):
+                    case Err(error): return Err(self._lost("TLS data init failed", error))
+                    case Ok(_):
+                        self._stage = FtpStage.TlsDataHandshake
+                        return Ok(FtpTurn.Working)
+            return Err(self._lost("TLS configuration missing for data channel", FsError.Corrupt))
+        self._finish_started()
+
+    me _finish_started() -> Result<FtpTurn, FsError>:
+        match self._purpose:
+            case FtpPurpose.List:
+                self._listing_until = time_now_monotonic_ms() + self.control.timeout_ms * _LISTING_TIMEOUTS
+                self._reader = FtpListingReader.new(self._lists_facts(), time_now_unix_micros())
+                self._data.resume()
+                self._stage = FtpStage.Listing
+                Ok(FtpTurn.Working)
+            case _: Ok(FtpTurn.Done)
+
+    # The transfer broke off: neither side knows how much the other has.
+    me _lost(what: text, error: FsError) -> FsError:
+        self._data.close()
+        self._transfer = FtpTransfer.Idle
+        val why = if ftp_error_is_timeout(error): "stalled or too slow for {self.control.timeout_ms} ms" else: "connection lost"
+        self.control.fail("{what} after {self._moved_bytes} bytes: {why}", error)
+
+    # Data is over in our direction or theirs; the final reply decides.
+    me _finish(extra_ms: i64):
+        self._data.close()
+        self.control.expect_replies(1, self.control.timeout_ms + extra_ms)
+        self._stage = FtpStage.Final
+
+    me _ended(reply: FtpReply) -> Result<FtpTurn, FsError>:
+        self._transfer = FtpTransfer.Idle
+        if not _is_positive(reply):
+            return Err(self.control.refuse(reply))
+        if val error = self._early:
+            self.control.detail = "server ended the upload early"
+            return Err(error)
+        match self._purpose:
+            case FtpPurpose.List: self._listing_ended()
+            case FtpPurpose.Retrieve:
+                if self._moved_bytes < self._expected_bytes:
+                    self.control.detail = "download ended after {self._moved_bytes} of {self._expected_bytes} bytes"
+                    return Err(FsError.Corrupt)
+                self._at_end = true
+                Ok(FtpTurn.Done)
+            case _: Ok(FtpTurn.Done)
+
+    me begin_retrieve(path: text, offset: i64) -> Result<(), FsError>:
+        """Start a download at `offset`. An offset inside the file needs the
+        server's REST STREAM."""
+        self._settle()?
+        self._logged_in()?
+        if offset < 0:
+            return Err(FsError.InvalidArg)
+        self._expected_bytes = -1
+        self._moved_bytes = 0
+        val full = self.resolve(path)
+        self._path = full
+        self._offset = offset
+        if self.has_feature("SIZE") or offset > 0:
+            return self._begin("SIZE", full, FtpStage.SizeForRetrieve)
+        match self._open_data(FtpPurpose.Retrieve, "RETR", full, offset):
+            case Ok(_): Ok(())
+            case Err(error):
+                self._stage = FtpStage.Rest
+                Err(error)
+
+    # `total` is -1 when the server cannot size the file; RETR decides then.
+    me _retrieve_sized(total: i64) -> Result<FtpTurn, FsError>:
+        self._expected_bytes = if total >= self._offset: total - self._offset else: -1
+        if self._offset > 0:
+            if total >= 0 and self._offset >= total:
+                # Nothing left.
+                self._expected_bytes = 0
+                self._at_end = true
+                return Ok(FtpTurn.Done)
+            if not self.has_feature("REST STREAM"):
+                self.control.detail = "server cannot resume (no REST STREAM)"
+                return Err(FsError.Unsupported)
+        self._open_data(FtpPurpose.Retrieve, "RETR", self._path, self._offset)
+
+    me retrieve_open(path: text, offset: i64) -> Result<(), FsError>:
+        self.begin_retrieve(path, offset)?
+        self._wait()
+
+    me begin_receive() -> Result<(), FsError>:
+        """Wait for the next piece of the download or its confirmed end; then
+        retrieve_take() has it."""
+        if self.is_running():
+            return Err(FsError.Busy)
+        match self._transfer:
+            case FtpTransfer.Reading:
+                self._data.resume()
+                self._stage = FtpStage.Receiving
+                Ok(())
+            case _: if self._at_end: Ok(()) else: self._no_download()
+
+    me _no_download() -> Result<(), FsError>:
+        self.control.detail = "no download is open"
+        Err(FsError.StaleHandle)
+
+    me _receiving() -> Result<FtpTurn, FsError>:
+        if self._stopping:
+            self._give_download_up()
+            return Err(FsError.Interrupted)
+        match self._data.look():
+            case Err(error): Err(self._lost("download broke off", error))
+            case Ok(state):
+                match state:
+                    case FtpDataState.Quiet: Ok(FtpTurn.Waiting)
+                    case FtpDataState.Data: Ok(FtpTurn.Done)
+                    case FtpDataState.Over:
+                        self._finish(0)
+                        Ok(FtpTurn.Working)
+
+    me retrieve_take(max_bytes: i64) -> Result<[u8], FsError>:
+        """After begin_receive() is Done: 1..max_bytes bytes, or an empty array
+        when the file is complete: the data ended, the server confirmed it with
+        226, and exactly the announced number of bytes arrived. An error in
+        every other case, also when the download was given up meanwhile."""
+        if max_bytes <= 0:
+            return Err(FsError.InvalidArg)
+        match self._transfer:
+            case FtpTransfer.Reading: self._take_data(max_bytes)
+            case _:
+                if not self._at_end:
+                    self._no_download()?
+                Ok([])
+
+    me _take_data(max_bytes: i64) -> Result<[u8], FsError>:
+        # The caller may have come back late; the server did not make it wait.
+        self._data.resume()
+        match self._data.read(max_bytes):
+            case Err(error): Err(self._lost("download broke off", error))
+            case Ok(part):
+                self._moved_bytes = self._moved_bytes + part.len()
+                if self._expected_bytes >= 0 and self._moved_bytes > self._expected_bytes:
+                    self._give_download_up()
+                    self.control.detail = "server sent more than the {self._expected_bytes} bytes it announced"
+                    return Err(FsError.Corrupt)
+                Ok(part)
+
+    me retrieve_read(max_bytes: i64) -> Result<[u8], FsError>:
+        """begin_receive() and retrieve_take(), waited for."""
+        self.begin_receive()?
+        self._wait()?
+        self.retrieve_take(max_bytes)
+
+    me retrieve_abort():
+        """Give the download up."""
+        match self._transfer:
+            case FtpTransfer.Reading: self._give_download_up()
+            case _: pass
+
+    me begin_store(path: text, offset: i64) -> Result<(), FsError>:
+        """Start an upload that replaces the file from `offset` on; bytes
+        behind the uploaded range are the server's choice."""
+        self._begin_store("STOR", path, offset)
+
+    me begin_append(path: text) -> Result<(), FsError>:
+        self._begin_store("APPE", path, 0)
+
+    me _begin_store(verb: text, path: text, offset: i64) -> Result<(), FsError>:
+        self._settle()?
+        self._logged_in()?
+        if offset < 0:
+            return Err(FsError.InvalidArg)
+        if offset > 0 and not self.has_feature("REST STREAM"):
+            self.control.detail = "server cannot resume (no REST STREAM)"
+            return Err(FsError.Unsupported)
+        match self._open_data(FtpPurpose.Store, verb, self.resolve(path), offset):
+            case Ok(_): Ok(())
+            case Err(error):
+                self._stage = FtpStage.Rest
+                Err(error)
+
+    me store_resume():
+        """Before the first store_piece() of each part of the upload."""
+        self._piece_at = 0
+        self._data.resume()
+
+    me store_piece(data: [u8]) -> Result<FtpTurn, FsError>:
+        """Send some of `data`, the same array until the turn is Done."""
+        if not self.is_storing():
+            return Err(FsError.StaleHandle)
+        if self.is_running():
+            return self.poll()                # the reply that says why it ended
+        if self._piece_at >= data.len():
+            return Ok(FtpTurn.Done)
+        match self._data.write(data, self._piece_at):
+            case Ok(count):
+                self._piece_at = self._piece_at + count
+                self._moved_bytes = self._moved_bytes + count
+                if count == 0:
+                    return Ok(FtpTurn.Waiting)
+                Ok(if self._piece_at < data.len(): FtpTurn.Working else: FtpTurn.Done)
+            case Err(error):
+                if ftp_error_is_timeout(error):
+                    return Err(self._lost("upload broke off", error))
+                # The server closed the data connection; its reply says why.
+                self._early = Some(error)
+                self._finish(0)
+                Ok(FtpTurn.Working)
+
+    me begin_store_finish() -> Result<(), FsError>:
+        """End the upload; Done only when the server confirmed it. The server
+        may still be reading what is under way, so a large upload gets more
+        time than one timeout for that."""
+        if not self.is_storing():
+            return Err(FsError.StaleHandle)
+        val extra_ms = self.under_way_ms()
+        self._transfer = FtpTransfer.Idle
+        if self._data.is_tls():
+            self._store_extra_ms = extra_ms
+            self._stage = FtpStage.TlsDataClose
+            return Ok(())
+        self._finish(extra_ms)
+        Ok(())
+
+    fn under_way_ms() -> i64:
+        """How long a slow server may need for the sent bytes it has not read yet."""
+        val under_way = if self._moved_bytes < _IN_FLIGHT_BYTES: self._moved_bytes else: _IN_FLIGHT_BYTES
+        under_way * 1000 / _DRAIN_RATE
+
+    me begin_store_abort() -> Result<(), FsError>:
+        """Give the upload up. A closed data connection means a complete file
+        in FTP, so ABOR goes first and gets a moment to be seen. A server that
+        reads commands only after a transfer still takes the part for the
+        file: the caller has to delete it."""
+        if not self.is_storing():
+            return Err(FsError.StaleHandle)
+        match self.control.ask("ABOR", ""):
+            case Ok(_):
+                self._stage = FtpStage.Aborting
+                Ok(())
+            case Err(error):
+                self._data.close()
+                self._transfer = FtpTransfer.Idle
+                Err(error)
+
+    me _aborting() -> Result<FtpTurn, FsError>:
+        val turn = self.control.flush()?
+        if not ftp_is_done(turn):
+            return Ok(turn)
+        val timeout_ms = self.control.timeout_ms
+        self.control.expect_replies(1, if timeout_ms < FTP_CANCEL_WAIT_MS: timeout_ms else: FTP_CANCEL_WAIT_MS)
+        self._stage = FtpStage.AbortSent
+        Ok(FtpTurn.Working)
+
+    me _abort_sent() -> Result<FtpTurn, FsError>:
+        if not self.control.has_input() and not self.control.is_late():
+            return Ok(FtpTurn.Waiting)
+        self._data.close()
+        self._transfer = FtpTransfer.Idle
+        # One reply for the transfer, one for ABOR.
+        self.control.expect_replies(2, self.control.timeout_ms)
+        self._stage = FtpStage.Aborted
+        Ok(FtpTurn.Working)
+
+    # ------------------------------------------------------------ listing
+
+    fn _lists_facts() -> bool:
+        self.has_feature("MLST") or self.has_feature("MLSD")
+
+    me begin_list(path: text) -> Result<(), FsError>:
+        """Entries of a directory, from MLSD when the server has it. The path
+        goes through CWD, so it is neither globbed nor read as an option."""
+        self._begin("CWD", self.resolve(path), FtpStage.ListDir)
+
+    me list(path: text) -> Result<FtpListing, FsError>:
+        self.begin_list(path)?
+        self._wait()?
+        Ok(self.listing())
+
+    fn listing() -> FtpListing:
+        """What the last begin_list() found."""
+        FtpListing(entries: self._reader.entries, skipped: self._reader.skipped)
+
+    me _listing_piece() -> Result<FtpTurn, FsError>:
+        if self._stopping:
+            self._give_download_up()
+            return Err(FsError.Interrupted)
+        if time_now_monotonic_ms() > self._listing_until:
+            self.close()
+            return Err(self.control.fail(
+                "listing is not complete after {self.control.timeout_ms * _LISTING_TIMEOUTS} ms", ftp_timeout_error()
+            ))
+        match self._data.look():
+            case Err(error): Err(self._lost("listing broke off", error))
+            case Ok(state):
+                match state:
+                    case FtpDataState.Quiet: Ok(FtpTurn.Waiting)
+                    case FtpDataState.Data: self._read_listing()
+                    case FtpDataState.Over:
+                        self._finish(0)
+                        Ok(FtpTurn.Working)
+
+    me _read_listing() -> Result<FtpTurn, FsError>:
+        match self._data.read(_LISTING_PIECE):
+            case Err(error): Err(self._lost("listing broke off", error))
+            case Ok(part):
+                self._moved_bytes = self._moved_bytes + part.len()
+                if not self._reader.add(part):
+                    self.close()
+                    return Err(self.control.fail(
+                        "directory is over the limit of {FTP_MAX_LISTING_LINES} entries or {FTP_MAX_LISTING_BYTES} bytes",
+                        FsError.TooLarge
+                    ))
+                ftp_release_chunk(part)
+                Ok(FtpTurn.Working)
+
+    me _listing_ended() -> Result<FtpTurn, FsError>:
+        self._reader.finish()
+        if self._reader.entries.len() == 0 and self._reader.skipped > 0:
+            self.control.detail = "server sent a listing in an unknown format"
+            return Err(FsError.Corrupt)
+        Ok(FtpTurn.Done)

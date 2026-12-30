@@ -1,0 +1,27 @@
+# @tag: unit, runtime
+# @cover src/runtime/runtime_thread.c
+"""Prevention guard for isolated_thread_done_flag_data_race_2026-12-22.
+
+Ensures both the C owner (runtime_thread.c) and the Rust owner (executor.rs)
+keep atomic release/acquire synchronization on done, atomic swap/take on joined,
+and reference-counted handle-table ownership across concurrent join/free.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+describe "isolated thread done flag and handle lifetime guard":
+    it "keeps release/acquire done and atomic joined swap in runtime_thread.c":
+        val c_src = file_read("src/runtime/runtime_thread.c") ?? ""
+        expect(c_src).to_contain("spl_thread_flag_store_release(&td->done, 1)")
+        expect(c_src).to_contain("spl_thread_flag_load_acquire(&td->done)")
+        expect(c_src).to_contain("spl_thread_flag_swap(&td->joined, 1)")
+
+    it "keeps Acquire is_done and handle-table tests in the Rust owner":
+        val rs_src = file_read("src/compiler_rust/runtime/src/executor.rs") ?? ""
+        val rs_tests = file_read("src/compiler_rust/runtime/src/executor_handle_tests.rs") ?? ""
+        expect(rs_src).to_contain("self.done.load(Ordering::Acquire)")
+        expect(rs_src).to_contain("thread_of(handle)")
+        expect(rs_tests).to_contain("fn concurrent_join_then_free_has_one_winner()")
+        expect(rs_tests).to_contain("fn free_during_a_join_keeps_the_join_alive()")
+        expect(rs_tests).to_contain("fn a_freed_handle_names_nothing()")

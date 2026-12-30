@@ -1,0 +1,288 @@
+# Purpose and audience: executable specification evidence for the hardening of
+# src/lib/editor/extensions, src/lib/editor/services, and src/lib/editor/view.
+# @req REQ-SSPEC-UNIT
+
+use std.spec.{describe, it, expect}
+use std.editor.extensions.runtime.{path_contained_in, path_resolve_entry}
+use std.editor.extensions.contract.{extension_id_is_valid, semver_parse}
+use std.editor.extensions.event_backpressure.{
+    UiEventLane, CompactEventEnvelope, UiEventBackpressureRouter
+}
+use std.editor.extensions.worker_isolation.{WorkerIsolationController}
+use std.editor.extensions.di_aop_router.{
+    AopPhase, ServiceBinding, AopHookDecl, ScopedDiAopRouter
+}
+use std.editor.services.lsp_transport.{
+    lsp_build_initialize_params, lsp_build_did_open_params,
+    lsp_build_position_params, lsp_parse_content_length_header,
+    lsp_parse_response_result, lsp_parse_response_id,
+    lsp_build_did_change_params, StdioProcessTransport
+}
+use std.editor.services.lsp_client.{
+    LspClient, LspClientConfig, LspResponse, lsp_jsonrpc_request, lsp_jsonrpc_notification
+}
+use std.editor.services.debug_session_dap.{
+    EditorDebugDapClient, editor_debug_dap_poll_process_pid,
+    editor_debug_dap_client_inject_message
+}
+use std.editor.services.debug_session_registry.{
+    editor_debug_launch_configs_from_json
+}
+use std.editor.services.sdn_graph.{SdnGraph, SdnGraphNode, SdnGraphEdge, SdnGraphPoint}
+use std.editor.services.sdn_graph_svg.{sdn_graph_render_svg}
+use std.editor.services.search.{search_in_text, grep_in_file, grep_files}
+use std.editor.services.file_watcher.{FileWatcher, _fw_matches_glob}
+use std.editor.services.completion.{
+    CompletionItem, CompletionState, completion_handle_response
+}
+use std.editor.services.md_wiki_index.{md_wiki_heading_section}
+use std.editor.services.command_palette.{
+    PaletteEntry, palette_new, palette_update_query
+}
+use std.editor.view.lsp_result_panel.{
+    LspResultRow, LspResultPanel, lsp_result_panel_from_response,
+    lsp_result_panel_render
+}
+use std.editor.view.terminal_panel.{
+    terminal_panel_new, terminal_panel_append, terminal_panel_render
+}
+use std.editor.view.diagnostics_panel.{
+    DiagnosticsPanel, DiagnosticsPanelRow, diagnostics_panel_render
+}
+use std.editor.view.minimap.{minimap_from_content, minimap_render}
+use std.editor.view.dock_zone.{
+    DOCK_LEFT, DockPixelRect, dock_pixel_zone_rect, dock_pixel_tab_rect
+}
+use std.editor.view.layout.{layout_new, editor_layout_compute_rects}
+use std.editor.view.file_tree.{FileNodeKind, FileTreeNode, FileTree, FileTreeState}
+use std.editor.view.split_tree.{SplitDirection, split_tree_leaf, split_tree_split}
+use std.editor.view.markdown_state.{MarkdownState, markdown_preview_if_visible}
+use std.common.json.parser.{json_parse_strict_bounded_with_error, json_parse_limits_default}
+
+fn _ev(id: u64, lane: UiEventLane, topic: text, depth: i32) -> CompactEventEnvelope:
+    CompactEventEnvelope(
+        event_id: id, lane: lane, owner_id: "tab:1", focus_id: "ed",
+        surface_gen: 1u64, origin_id: "in", topic: topic, seq: id,
+        delta_x: 1, delta_y: 1, action_depth: depth, payload_tag: "p"
+    )
+
+fn _strict_json_err(s: text) -> text:
+    val (_v, err) = json_parse_strict_bounded_with_error(s, json_parse_limits_default())
+    err
+
+describe "editor extensions hardening":
+    it "rejects NUL bytes in path containment and entry resolution":
+        expect(path_contained_in("/root/a\0b", "/root")).to_equal(false)
+        expect(path_contained_in("/root/a", "/root\0")).to_equal(false)
+        expect(path_resolve_entry("/pkg", "main.spl\0.txt").is_err()).to_equal(true)
+        expect(path_resolve_entry("/pkg\0", "main.spl").is_err()).to_equal(true)
+        expect(path_resolve_entry("/pkg", "src/main.spl").is_ok()).to_equal(true)
+
+    it "bounds extension ids and rejects overflowing semver components":
+        expect(extension_id_is_valid("acme.notes")).to_equal(true)
+        expect(extension_id_is_valid("a".repeat(257))).to_equal(false)
+        expect(semver_parse("1.2.3").is_some()).to_equal(true)
+        expect(semver_parse("999999999999999999.0.0").is_none()).to_equal(true)
+
+    it "bounds backpressure followup, continuous, and mailbox queues and rejects negative depth":
+        var r = UiEventBackpressureRouter.new(2, 3)
+        expect(r.admit(_ev(1u64, UiEventLane.OrderedEdge, "k", -1)).reason).to_equal("invalid_action_depth")
+        expect(r.enqueue_followup(_ev(2u64, UiEventLane.BackgroundFeed, "k", -2)).reason).to_equal("invalid_action_depth")
+        expect(r.enqueue_followup(_ev(3u64, UiEventLane.BackgroundFeed, "k", 1)).accepted).to_equal(true)
+        expect(r.enqueue_followup(_ev(4u64, UiEventLane.BackgroundFeed, "k", 1)).accepted).to_equal(true)
+        expect(r.enqueue_followup(_ev(5u64, UiEventLane.BackgroundFeed, "k", 1)).reason).to_equal("followup_lane_full")
+        expect(r.admit(_ev(6u64, UiEventLane.ContinuousCoalesced, "t1", 0)).accepted).to_equal(true)
+        expect(r.admit(_ev(7u64, UiEventLane.ContinuousCoalesced, "t2", 0)).accepted).to_equal(true)
+        expect(r.admit(_ev(8u64, UiEventLane.ContinuousCoalesced, "t3", 0)).reason).to_equal("continuous_lane_full")
+        r.subscribe_topic("sub1", "diag", 4)
+        r.subscribe_topic("sub1", "diag", 4)
+        expect(r.mailboxes.len()).to_equal(1)
+
+    it "rejects empty worker id, deduplicates leases, and caps owned leases":
+        var ctrl = WorkerIsolationController.new()
+        ctrl.register_worker("", "worker", true, 2, 2, "")
+        expect(ctrl.workers.len()).to_equal(0)
+        ctrl.register_worker("ext.w", "worker", true, 2, 2, "")
+        expect(ctrl.execute_request("ext.w", "L1", "ok").ok).to_equal(true)
+        expect(ctrl.execute_request("ext.w", "L1", "ok").ok).to_equal(true)
+        expect(ctrl.active_lease_count("ext.w")).to_equal(1)
+        expect(ctrl.execute_request("ext.w", "L2", "ok").ok).to_equal(true)
+        val third = ctrl.execute_request("ext.w", "L3", "ok")
+        expect(third.ok).to_equal(false)
+        expect(third.reason).to_equal("worker_lease_limit_exceeded")
+
+    it "rejects empty hook owner and bounds DI recursion depth":
+        var router = ScopedDiAopRouter.new()
+        expect(router.register_hook(AopHookDecl(
+            hook_id: "h1", extension_id: "", command_id: "c1",
+            phase: AopPhase.Before, priority: 0, required_cap: "", disposed: false
+        )).is_err()).to_equal(true)
+        var i: i64 = 0
+        while i <= 66:
+            val deps = if i == 0: [] else: ["s" + (i - 1).to_text()]
+            router.register_service(ServiceBinding(
+                service_id: "s" + i.to_text(), provider_ext: "ext",
+                singleton: true, optional_dep: false, dependencies: deps, disposed: false
+            ))
+            i = i + 1
+        match router.resolve_dependencies("s66"):
+            case Ok(_):
+                expect("deep di").to_equal("should fail")
+            case Err(msg):
+                expect(msg).to_start_with("dependency_depth_exceeded:")
+
+describe "editor services hardening":
+    it "escapes JSON builders against injection and control bytes":
+        val tricky = "file:///a\"b\\c\n\r\t\b\f\x01"
+        expect(_strict_json_err(lsp_build_initialize_params(tricky, "cli\"1"))).to_equal("")
+        expect(_strict_json_err(lsp_build_did_open_params(tricky, "spl\"x", 1, tricky))).to_equal("")
+        expect(_strict_json_err(lsp_build_did_change_params(tricky, 2, tricky))).to_equal("")
+        expect(_strict_json_err(lsp_build_position_params(tricky, 0, 0))).to_equal("")
+        expect(lsp_build_did_open_params("u", "spl", 1, "\x01")).to_contain("\\u0001")
+
+    it "caps Content-Length and parses non-ASCII LSP responses cleanly":
+        expect(lsp_parse_content_length_header("Content-Length: 42")).to_equal(42)
+        expect(lsp_parse_content_length_header("Content-Length: 999999999999999999")).to_equal(0)
+        val resp = "{\"id\": 7, \"result\": {\"label\": \"café\"}}"
+        expect(lsp_parse_response_id(resp)).to_equal(7)
+        expect(lsp_parse_response_result(resp)).to_contain("café")
+        var dead = StdioProcessTransport(pid: 0, server_cmd: "", server_args: [], buffer: "", last_error: "")
+        expect(dead.is_connected()).to_equal(false)
+        expect(dead.send("{}")).to_equal(false)
+        expect(dead.receive_result().is_err()).to_equal(true)
+
+    it "escapes JSON-RPC method names in lsp_client":
+        expect(_strict_json_err(lsp_jsonrpc_request("1", "a\"b\n", "{}"))).to_equal("")
+        expect(_strict_json_err(lsp_jsonrpc_notification("a\"b\r\t", ""))).to_equal("")
+
+    it "rejects invalid DAP process pid and empty command":
+        var client = EditorDebugDapClient.new()
+        expect(client.start_process("", [])).to_equal(false)
+        expect(editor_debug_dap_poll_process_pid(0).is_err()).to_equal(true)
+        var c2 = editor_debug_dap_client_inject_message(client, "{}")
+        expect(c2.recv_buffer.len()).to_equal(1)
+
+    it "parses launch config JSON with escaped quotes and non-ASCII text":
+        val json = "{\"configurations\":[{\"name\":\"café\",\"type\":\"simple\",\"request\":\"launch\",\"program\":\"a\\\"b\",\"args\":[\"x\\\"y\",\"héllo\"],\"env\":{\"K\":\"v\\\"1\"}}]}"
+        val cfgs = editor_debug_launch_configs_from_json(json)
+        expect(cfgs.len()).to_equal(1)
+        expect(cfgs[0].name).to_equal("café")
+        expect(cfgs[0].args.len()).to_equal(2)
+        expect(cfgs[0].args[1]).to_equal("héllo")
+        expect(cfgs[0].env.len()).to_equal(1)
+        expect(cfgs[0].env[0].key).to_equal("K")
+
+    it "handles zero-sized node boxes in SVG export without division by zero":
+        val g = SdnGraph(
+            name: "z",
+            direction: "LR",
+            nodes: [
+                SdnGraphNode(id: "a", label: "A", css: "", role: "", shape: "rect", position: Some(SdnGraphPoint(x: 0, y: 0))),
+                SdnGraphNode(id: "b", label: "B", css: "", role: "", shape: "ellipse", position: Some(SdnGraphPoint(x: 200, y: 0)))
+            ],
+            edges: [SdnGraphEdge(from_id: "a", to_id: "b", label: "", css: "", kind: "normal", id: "e1")],
+            styles: []
+        )
+        val svg = sdn_graph_render_svg(g)
+        expect(svg).to_start_with("<svg ")
+        expect(svg).to_end_with("</svg>\n")
+
+    it "handles UTF-8 search and rejects invalid grep inputs":
+        val hits = search_in_text("café needle ok", "needle")
+        expect(hits.len()).to_equal(1)
+        expect(hits[0].col).to_equal(6)
+        expect(grep_in_file("/tmp/nonexistent", "").len()).to_equal(0)
+        expect(grep_in_file("/tmp/a\0b", "x").len()).to_equal(0)
+        expect(grep_files("", "x", []).len()).to_equal(0)
+        expect(grep_files("/tmp\0", "x", []).len()).to_equal(0)
+
+    it "handles repeated glob wildcards iteratively and ignores negative debounce":
+        val deep_glob = "**/".repeat(200) + "*.spl"
+        expect(_fw_matches_glob("src/main.spl", deep_glob)).to_equal(true)
+        var fw = FileWatcher.new()
+        fw.debounce_elapsed_ms = 500
+        val evs = fw.check_events_debounced(-100)
+        expect(evs.len()).to_equal(0)
+        expect(fw.debounce_elapsed_ms).to_equal(500)
+
+    it "clamps completion selected_index and parses non-ASCII completion items":
+        var st = CompletionState.new()
+        st.show([CompletionItem(label: "a", detail: "", insert_text: "a", kind: "text")], "")
+        st.selected_index = -5
+        expect(st.selected().label).to_equal("a")
+        st.selected_index = 99
+        expect(st.selected().label).to_equal("a")
+        completion_handle_response(st, "{\"items\":[{\"label\":\"café\",\"kind\":3},{\"label\":\"foo\",\"kind\":2}]}", "")
+        expect(st.items.len()).to_equal(2)
+        expect(st.items[1].label).to_equal("foo")
+
+    it "finds heading sections with non-ASCII titles without truncation":
+        val body = "## Café résumé\nhello\n## Next\nworld"
+        expect(md_wiki_heading_section(body, "Café résumé")).to_equal("## Café résumé\nhello")
+
+    it "filters command palette entries in a single scoring pass":
+        val entries = [
+            PaletteEntry(name: "Open File", description: "open", command_name: "file.open", command_payload: ""),
+            PaletteEntry(name: "Save File", description: "save", command_name: "file.save", command_payload: "")
+        ]
+        val st = palette_update_query(palette_new(entries), "sav")
+        expect(st.filtered.len()).to_equal(1)
+        expect(st.filtered[0].command_name).to_equal("file.save")
+
+describe "editor view hardening":
+    it "parses LSP result rows past UTF-8 char length and caps render depth":
+        val json = "[{{\"uri\":\"file:///café.spl\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}}}}}},{{\"uri\":\"file:///end.spl\",\"range\":{{\"start\":{{\"line\":2,\"character\":1}}}}}}]"
+        val panel = lsp_result_panel_from_response("references", LspResponse(id: 1, ok: true, result_json: json, error_text: ""))
+        expect(panel.rows.len()).to_equal(2)
+        expect(panel.rows[1].path).to_equal("/end.spl")
+        val bad_lens = "[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}}}},\"command\":{{\"title\":\"t\",\"command\":\"c\",\"arguments\":[{{unclosed}}]"
+        val lens_panel = lsp_result_panel_from_response("code-lens", LspResponse(id: 2, ok: true, result_json: bad_lens, error_text: ""))
+        expect(lens_panel.rows.len()).to_equal(1)
+        val deep_panel = LspResultPanel(
+            title: "T",
+            rows: [LspResultRow(icon: "r", label: "x", detail: "", path: "", line: 0, col: 0, command_name: "", command_payload: "", depth: 500, expanded: true)],
+            selected: 0, scroll_offset: 0, visible: true, pending: false, request_id: 0
+        )
+        val lines = lsp_result_panel_render(deep_panel, 5)
+        expect(lines.len()).to_equal(1)
+        expect(lines[0].byte_len()).to_be_less_than(200)
+
+    it "guards terminal_panel render height and bounds diagnostics_panel scroll":
+        var tp = terminal_panel_new("term")
+        tp = terminal_panel_append(tp, "hi", "out")
+        expect(terminal_panel_render(tp, 0).len()).to_equal(0)
+        expect(terminal_panel_render(tp, -3).len()).to_equal(0)
+        val dp = DiagnosticsPanel(
+            title: "P",
+            rows: [DiagnosticsPanelRow(icon: "E", label: "err", detail: "", path: "", line: 0, col: 0)],
+            selected: 0, scroll_offset: -5
+        )
+        expect(diagnostics_panel_render(dp, 3).len()).to_equal(1)
+        expect(diagnostics_panel_render(dp, 0).len()).to_equal(0)
+
+    it "clamps negative dimensions in minimap, dock_zone, and layout":
+        val mm = minimap_from_content("abcdef", -1, -2, -3)
+        expect(mm.width).to_equal(0)
+        expect(mm.viewport_start).to_equal(0)
+        expect(minimap_render(mm, 0).len()).to_equal(0)
+        val zr = dock_pixel_zone_rect(DOCK_LEFT, 100, -50, -50, 0)
+        expect(zr.width).to_equal(0)
+        expect(zr.height).to_equal(0)
+        val tr = dock_pixel_tab_rect(DockPixelRect(x: 0, y: 0, width: 100, height: 30), -1)
+        expect(tr.width).to_equal(0)
+        val rects = editor_layout_compute_rects(layout_new(), 0, 0, -10, -20)
+        expect(rects[0].w).to_equal(0)
+        expect(rects[0].h).to_equal(0)
+
+    it "caps file tree flattening depth, prevents duplicate split pane ids, and uses None":
+        var node = FileTreeNode(name: "leaf", path: "leaf", kind: FileNodeKind.File, expanded: true, children: [])
+        var d = 0
+        while d < 80:
+            node = FileTreeNode(name: "d", path: "d", kind: FileNodeKind.Directory, expanded: true, children: [node])
+            d = d + 1
+        val ft = FileTreeState(tree: FileTree(root: node, selected_path: "", scroll_offset: 0), selected_index: 0)
+        expect(ft.visible_nodes().len()).to_equal(65)
+        val t1 = split_tree_split(split_tree_leaf(1), 1, 2, SplitDirection.Vertical)
+        val t2 = split_tree_split(t1, 1, 2, SplitDirection.Horizontal)
+        expect(t2.leaf_count()).to_equal(2)
+        expect(markdown_preview_if_visible(None)).to_be_nil()

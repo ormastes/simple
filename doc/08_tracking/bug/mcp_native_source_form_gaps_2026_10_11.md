@@ -1,6 +1,6 @@
 # MCP native source-form lowering gaps
 
-Status: fix-implemented-verification-pending (2026-12-17; workarounds kept — `Result.map`/`map_err` added to `InterpreterBackendImpl` -> `result_map_record_payload_spec` `4/4 PASS`; Stage-2 `9320c88e` LLVM & Cranelift pass `StructLit` order, `f64.to_int`, `array.extend`, and lambda `Result.map`; non-lambda `Result.map(fn)` still unsupported in Stage-2 and `src/app/mcp/main.spl` native build remains blocked). Canonical ID: `mcp_native_source_form_gaps_2026_10_11`.
+Status: CLOSED (2026-12-29: all 3 `WORKAROUND(...)` tags in `src/app/mcp/` retired by `d514c3fa9384`; full `src/app/mcp/main.spl` native-built on admitted Stage-2 `7c03b4d0` LLVM with 957 modules / 877 objects, `--probe` ok (`version=4.0.0 tools=189`), JSON-RPC `initialize` + `tools/list` ok (`simple-mcp-full 4.0.0`), `mcp_stdio_integration_spec.spl` 16/16 PASS, and `mcp_native_source_forms_retired_spec.spl` 3/3 PASS via Stage-2 `run`; see `doc/08_tracking/evidence/rel100_close_mcp_2026-12-29.md`). Canonical ID: `mcp_native_source_form_gaps_2026_10_11`.
 
 ## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
 

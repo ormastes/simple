@@ -128,7 +128,7 @@ val src = file_read("src/compiler/80.driver/watcher/smf_manifest.spl")
 expect(src).to_contain("fn smf_manifest_path_for_smf(smf_path: text) -> text:")
 expect(src).to_contain("path_dir(smf_path)")
 expect(src).to_contain("/manifest.sdn")
-expect(src).to_contain("var manifest = load_smf_manifest(manifest_path)")
+expect(src).to_contain("var manifest = match load_smf_manifest_checked(manifest_path):")
 expect(src).to_contain("save_smf_manifest(manifest, manifest_path)")
 ```
 

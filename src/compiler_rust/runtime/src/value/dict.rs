@@ -99,10 +99,7 @@ unsafe fn dict_ordered_slots(data: *const RuntimeValue, capacity: u64, len: u64,
 unsafe fn dict_alloc_slots(capacity: u64) -> *mut RuntimeValue {
     let size = dict_slots_bytes(capacity);
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
-    let data = std::alloc::alloc(layout) as *mut RuntimeValue;
-    if data.is_null() {
-        return std::ptr::null_mut();
-    }
+    let data = crate::oom::alloc("dict", layout) as *mut RuntimeValue;
     // Aux-byte accounting (lane L3): slot storage is a separate allocation
     // not covered by header-byte counters.
     note_aux_alloc(HeapObjectType::Dict as u8, size as u64);
@@ -112,6 +109,21 @@ unsafe fn dict_alloc_slots(capacity: u64) -> *mut RuntimeValue {
     }
     std::ptr::write_bytes(dict_seq(data, capacity), 0, capacity as usize);
     data
+}
+
+pub(super) unsafe fn dict_free_slots_and_release(data: *mut RuntimeValue, capacity: u64) {
+    if data.is_null() {
+        return;
+    }
+    for i in 0..capacity as usize {
+        let k = *data.add(i * 2);
+        if !k.is_nil() {
+            let v = *data.add(i * 2 + 1);
+            super::rc_graph::rt_num_box_rc_release(k);
+            super::rc_graph::rt_num_box_rc_release(v);
+        }
+    }
+    dict_free_slots(data, capacity);
 }
 
 pub(super) unsafe fn dict_free_slots(data: *mut RuntimeValue, capacity: u64) {
@@ -132,9 +144,6 @@ unsafe fn dict_grow(d: *mut RuntimeDict) -> bool {
     let new_capacity = old_capacity.saturating_mul(2).max(8).next_power_of_two();
     let new_mask = new_capacity - 1;
     let new_data = dict_alloc_slots(new_capacity);
-    if new_data.is_null() {
-        return false;
-    }
     // Re-insert in insertion order and renumber stamps to 0..len, so a dict
     // that saw removes regains the O(n) ordered-view fast path.
     let order = dict_ordered_slots(old_data, old_capacity, (*d).len, (*d).next_seq);
@@ -166,22 +175,16 @@ unsafe fn dict_grow(d: *mut RuntimeDict) -> bool {
 
 /// Allocate a new dictionary with the given capacity
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dict_new(capacity: u64) -> RuntimeValue {
     let capacity = capacity.max(8).next_power_of_two(); // Power-of-2 capacity enables fast mask probing
     let size = std::mem::size_of::<RuntimeDict>();
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeDict;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("dict", layout) as *mut RuntimeDict;
 
         let data = dict_alloc_slots(capacity);
-        if data.is_null() {
-            std::alloc::dealloc(ptr as *mut u8, layout);
-            return RuntimeValue::NIL;
-        }
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Dict, size as u32);
         (*ptr).len = 0;
@@ -202,7 +205,7 @@ pub extern "C" fn rt_dict_free(dict: RuntimeValue) {
     // that removed membership may release storage, including aliased handles.
     if !unregister_heap_ptr_checked(ptr as *mut HeapHeader) { return; }
     unsafe {
-        dict_free_slots((*ptr).data, (*ptr).capacity);
+        dict_free_slots_and_release((*ptr).data, (*ptr).capacity);
         let layout = std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeDict>(), 8).unwrap();
         std::alloc::dealloc(ptr as *mut u8, layout);
     }
@@ -210,6 +213,7 @@ pub extern "C" fn rt_dict_free(dict: RuntimeValue) {
 
 /// Get the length of a dictionary
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dict_len(dict: RuntimeValue) -> i64 {
     let d = as_typed_ptr!(dict, HeapObjectType::Dict, RuntimeDict, -1);
     unsafe { (*d).len as i64 }
@@ -247,6 +251,7 @@ pub(super) fn keys_equal(a: RuntimeValue, b: RuntimeValue) -> bool {
 
 /// Get a value from a dictionary by key
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dict_get(dict: RuntimeValue, key: RuntimeValue) -> RuntimeValue {
     // A receiver that is not a Dict at all is an ABSENT lookup, so it takes the
     // same NIL exit as every other miss path in this function (and as
@@ -337,6 +342,7 @@ pub extern "C" fn rt_dict_contains(dict: RuntimeValue, key: RuntimeValue) -> boo
 
 /// Set a value in a dictionary (grows the table as needed)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dict_set(dict: RuntimeValue, key: RuntimeValue, value: RuntimeValue) -> bool {
     if key.is_nil() {
         return false;
@@ -370,14 +376,21 @@ pub extern "C" fn rt_dict_set(dict: RuntimeValue, key: RuntimeValue, value: Runt
             let k = *data_ptr.add(idx * 2);
             if k.is_nil() || (non_float_key && k.to_raw() == key.to_raw()) || keys_equal(k, key) {
                 if k.is_nil() {
-                    // New key: append to the insertion order. A replaced
-                    // key keeps its stamp, so it keeps its position.
+                    // New key: retain key + value and append to the insertion order.
+                    super::rc_graph::rt_num_box_rc_retain(key);
+                    super::rc_graph::rt_num_box_rc_retain(value);
                     (*d).len += 1;
                     *dict_seq(data_ptr, capacity).add(idx) = (*d).next_seq;
                     (*d).next_seq += 1;
+                    *data_ptr.add(idx * 2) = key;
+                    *data_ptr.add(idx * 2 + 1) = value;
+                } else {
+                    // Overwrite: retain NEW before releasing OLD (self-overwrite safe).
+                    let old_val = *data_ptr.add(idx * 2 + 1);
+                    super::rc_graph::rt_num_box_rc_retain(value);
+                    *data_ptr.add(idx * 2 + 1) = value;
+                    super::rc_graph::rt_num_box_rc_release(old_val);
                 }
-                *data_ptr.add(idx * 2) = key;
-                *data_ptr.add(idx * 2 + 1) = value;
                 return true;
             }
         }
@@ -392,6 +405,7 @@ pub extern "C" fn rt_dict_set_i64_raw(dict: RuntimeValue, key: i64, value: i64) 
 
 /// Clear all entries from a dictionary
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dict_clear(dict: RuntimeValue) -> bool {
     let d = as_typed_ptr!(mut dict, HeapObjectType::Dict, RuntimeDict, false);
     let _mutation = if super::dict_scope_read::dict_is_scope_watched(d) {
@@ -402,8 +416,15 @@ pub extern "C" fn rt_dict_clear(dict: RuntimeValue) -> bool {
     unsafe {
         let capacity = (*d).capacity;
         let data_ptr = (*d).data;
-        for i in 0..(capacity * 2) {
-            *data_ptr.add(i as usize) = RuntimeValue::NIL;
+        for i in 0..capacity as usize {
+            let k = *data_ptr.add(i * 2);
+            let v = *data_ptr.add(i * 2 + 1);
+            *data_ptr.add(i * 2) = RuntimeValue::NIL;
+            *data_ptr.add(i * 2 + 1) = RuntimeValue::NIL;
+            if !k.is_nil() {
+                super::rc_graph::rt_num_box_rc_release(k);
+                super::rc_graph::rt_num_box_rc_release(v);
+            }
         }
         (*d).len = 0;
         (*d).next_seq = 0;
@@ -440,12 +461,14 @@ where
 
 /// Get all keys from a dictionary as an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dict_keys(dict: RuntimeValue) -> RuntimeValue {
     dict_collect(dict, |data_ptr, i| unsafe { *data_ptr.add(i * 2) })
 }
 
 /// Get all values from a dictionary as an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dict_values(dict: RuntimeValue) -> RuntimeValue {
     dict_collect(dict, |data_ptr, i| unsafe { *data_ptr.add(i * 2 + 1) })
 }
@@ -454,6 +477,7 @@ pub extern "C" fn rt_dict_values(dict: RuntimeValue) -> RuntimeValue {
 /// Matches interpreter for-loop semantics: `for item in dict` binds each
 /// item to a 2-tuple of (key, value).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dict_entries(dict: RuntimeValue) -> RuntimeValue {
     use super::collections::{rt_tuple_new, rt_tuple_set};
     dict_collect(dict, |data_ptr, i| unsafe {
@@ -468,6 +492,7 @@ pub extern "C" fn rt_dict_entries(dict: RuntimeValue) -> RuntimeValue {
 
 /// Remove a key from a dictionary and return its value
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dict_remove(dict: RuntimeValue, key: RuntimeValue) -> RuntimeValue {
     if key.is_nil() {
         return RuntimeValue::NIL;
@@ -545,6 +570,8 @@ pub extern "C" fn rt_dict_remove(dict: RuntimeValue, key: RuntimeValue) -> Runti
                     }
                 }
 
+                // Release removed key; value is transferred live to the caller.
+                super::rc_graph::rt_num_box_rc_release(k);
                 return value;
             }
         }

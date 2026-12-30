@@ -4,7 +4,7 @@
 use std.nogc_async_mut.io.process_ops.{shell}
 use std.io_runtime.{read_file_text}
 use std.nogc_async_mut.io.file_ops.{file_exists}
-use std.nogc_sync_mut.env.variables.{env_get}
+use std.nogc_async_mut.env.variables.{env_get}
 
 # --- JSON helpers (inlined for zero-import startup) ---
 
@@ -23,28 +23,54 @@ fn SB_L() -> text:
 fn SB_R() -> text:
     "]"
 
+fn _lazy_json_ctrl_escape(b: i64) -> text:
+    if b == 10:
+        return "\\n"
+    if b == 13:
+        return "\\r"
+    if b == 9:
+        return "\\t"
+    val hex = "0123456789ABCDEF"
+    val hi = b / 16
+    val lo = b % 16
+    "\\u00" + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1)
+
 fn escape_json(s: text) -> text:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            break
+        i = i + 1
+    if i == n:
+        return s
     var parts: [text] = []
-    for ch in s:
-        if ch == "\"":
-            parts.push("\\\"")
-        elif ch == "\\":
-            parts.push("\\\\")
-        elif ch == "\n":
-            parts.push("\\n")
-        elif ch == "\r":
-            parts.push("\\r")
-        elif ch == "\t":
-            parts.push("\\t")
-        else:
-            parts.push(ch)
+    if i > 0:
+        parts.push(s.substring(0, i))
+    var span_start = i
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            if i > span_start:
+                parts.push(s.substring(span_start, i))
+            if b == 34:
+                parts.push("\\\"")
+            elif b == 92:
+                parts.push("\\\\")
+            else:
+                parts.push(_lazy_json_ctrl_escape(b))
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(s.substring(span_start, n))
     parts.join("")
 
 fn js(s: text) -> text:
     Q() + escape_json(s) + Q()
 
 fn jp(key: text, value: text) -> text:
-    Q() + key + Q() + ":" + value
+    Q() + escape_json(key) + Q() + ":" + value
 
 fn jo1(p1: text) -> text:
     LB() + p1 + RB()
@@ -55,6 +81,12 @@ fn jo2(p1: text, p2: text) -> text:
 fn jo3(p1: text, p2: text, p3: text) -> text:
     LB() + p1 + "," + p2 + "," + p3 + RB()
 
+fn jo4(p1: text, p2: text, p3: text, p4: text) -> text:
+    LB() + p1 + "," + p2 + "," + p3 + "," + p4 + RB()
+
+fn text_byte_len(s: text) -> i64:
+    s.byte_len()
+
 fn extract_field(json: text, key: text) -> text:
     val search = Q() + key + Q() + ":"
     val idx = json.index_of(search)
@@ -64,18 +96,28 @@ fn extract_field(json: text, key: text) -> text:
     val after = json.substring(start)
     val trimmed = after.trim()
     if trimmed.starts_with(Q()):
-        val after_quote = trimmed.substring(1)
-        val end_idx = after_quote.index_of(Q())
-        if end_idx < 0:
-            return ""
-        return trimmed.substring(1, end_idx + 1)
+        val tlen = trimmed.byte_len()
+        var escaped = false
+        var pos = 1
+        while pos < tlen:
+            val b = trimmed.byte_at(pos)
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                return trimmed.substring(1, pos)
+            pos = pos + 1
+        return ""
     else:
-        var parts: [text] = []
-        for ch in trimmed:
-            if ch == "," or ch == RB() or ch == SB_R() or ch == " " or ch == "\n":
+        val tlen = trimmed.byte_len()
+        var pos = 0
+        while pos < tlen:
+            val b = trimmed.byte_at(pos)
+            if b == 44 or b == 125 or b == 93 or b == 32 or b == 10 or b == 13 or b == 9:
                 break
-            parts.push(ch)
-        return parts.join("")
+            pos = pos + 1
+        return trimmed.substring(0, pos)
 
 fn extract_field_raw(json: text, key: text) -> text:
     val search = Q() + key + Q() + ":"

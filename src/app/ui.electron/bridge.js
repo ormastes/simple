@@ -7,6 +7,8 @@
 //   electron bridge.js [--port PORT]
 //   electron bridge.js [--simple-bin ../../bin/simple --entry examples/ui/hello.ui.sdn]
 //   electron bridge.js ../../bin/simple examples/ui/hello.ui.sdn
+//   electron bridge.js --simple-app build/ui_electron.exe --entry examples/ui/hello.ui.sdn
+//     (src/app/ui.electron/app.spl built with native-build; nothing is interpreted)
 
 let electron;
 try {
@@ -14,7 +16,7 @@ try {
 } catch (e) {
     electron = null;
 }
-const { app, BrowserWindow, ipcMain, dialog, Notification } = electron || {};
+const { app, BrowserWindow, ipcMain, dialog, Notification, nativeTheme } = electron || {};
 if (app && app.commandLine && typeof app.commandLine.appendSwitch === 'function') {
     app.commandLine.appendSwitch('force-color-profile', 'srgb');
 }
@@ -23,8 +25,12 @@ const { spawn } = require('child_process');
 const path = require('path');
 const {
     commonInputEnvelope,
+    cssColorToHex,
+    neutralColors,
+    parseRootAttrs,
     renderEnvelopeMetadata,
-    renderEnvelopeScript
+    renderEnvelopeScript,
+    simpleDomInstallScript
 } = require('./bridge_envelopes.js');
 
 let mainWindow = null;
@@ -32,6 +38,79 @@ let simpleProcess = null;
 let mdiProofInputFrames = [];
 let firstRenderShown = false;
 let captureQuitScheduled = false;
+let titleBarOverlayEnabled = false;
+
+function motionRuntimeScript() {
+    return fs.readFileSync(path.join(__dirname, 'motion_runtime.js'), 'utf8') + '\ntrue;';
+}
+
+// The font files the themes name (--font-main, --font-code), shipped in assets/.
+const BUNDLED_FONTS = [
+    { family: 'Nunito', file: 'nunito/Nunito[wght].ttf', weight: '200 1000', stretch: '100%' },
+    { family: 'Noto Sans Mono', file: 'notosansmono/NotoSansMono[wdth,wght].ttf', weight: '100 900', stretch: '62.5% 100%' }
+];
+
+// Folders that may hold assets/: the checkout, or the resources folder of a
+// packaged app (inside or next to app.asar; Electron's fs reads both).
+function assetRoots() {
+    const resources = process.resourcesPath || '';
+    return [repoRoot, resources && path.join(resources, 'app.asar'), resources].filter(Boolean);
+}
+
+function bundledFonts(roots = assetRoots()) {
+    const fonts = [];
+    const missing = [];
+    for (const font of BUNDLED_FONTS) {
+        const file = roots.map(dir => path.join(dir, 'assets/fonts/google-fonts/ofl', font.file)).find(name => fs.existsSync(name));
+        if (file) fonts.push(Object.assign({}, font, { data: fs.readFileSync(file).toString('base64') }));
+        else missing.push(font.family);
+    }
+    return { fonts, missing };
+}
+
+// The bytes are handed to the page as FontFace objects. A URL would not work
+// everywhere: the page's origin is opaque (data:) or a server whose policy allows
+// only its own sources.
+function bundledFontsScript() {
+    const { fonts, missing } = bundledFonts();
+    if (missing.length) process.stderr.write(`[simple-electron] bundled fonts not found: ${missing.join(', ')}\n`);
+    return `(${function (list) {
+        if (window.__simpleFonts) return window.__simpleFonts;
+        window.__simpleFonts = Promise.all(list.map(function (font) {
+            const bytes = Uint8Array.from(atob(font.data), function (c) { return c.charCodeAt(0); });
+            const face = new FontFace(font.family, bytes, { weight: font.weight, stretch: font.stretch });
+            document.fonts.add(face);
+            return face.load();
+        })).then(function () { return true; });
+        return window.__simpleFonts;
+    }})(${JSON.stringify(fonts)})`;
+}
+
+// Paint the native window with the colours the rendered theme resolved to.
+// Sits in the render chain, so a native failure must not stop what follows.
+function applyWindowColors(win, colors, overlay = titleBarOverlayEnabled) {
+    if (!win || !colors) return;
+    const neutral = neutralColors(isDarkTheme(colors));
+    const background = cssColorToHex(colors.background) || neutral.background;
+    const symbolColor = cssColorToHex(colors.foreground) || neutral.foreground;
+    try {
+        if (typeof win.setBackgroundColor === 'function') {
+            win.setBackgroundColor(background);
+        }
+        if (overlay && typeof win.setTitleBarOverlay === 'function') {
+            win.setTitleBarOverlay({ color: background, symbolColor, height: 28 });
+        }
+    } catch (err) {
+        process.stderr.write(`[simple-electron] window colours: ${err}\n`);
+    }
+}
+
+// Light text means a dark theme. The OS scheme is only the last resort.
+function isDarkTheme(colors) {
+    const channels = String(colors.foreground || '').match(/[\d.]+/g);
+    if (!channels || channels.length < 3) return !!colors.dark;
+    return 0.299 * channels[0] + 0.587 * channels[1] + 0.114 * channels[2] > 127;
+}
 
 function formatElectronWindowTitle(rawTitle) {
     const trimmed = typeof rawTitle === 'string' ? rawTitle.trim() : '';
@@ -62,6 +141,7 @@ function handleSimpleMessageLine(line, win = mainWindow) {
             }
             const rendered = win.webContents
                 .executeJavaScript(renderEnvelopeScript(msg))
+                .then(colors => applyWindowColors(win, colors))
                 .then(() => win.webContents.executeJavaScript(electronWmInitScript()));
             if (process.env.SIMPLE_ELECTRON_PROOF_PATH) {
                 Promise.resolve(rendered)
@@ -222,6 +302,7 @@ function parseCliArgs(argv) {
     const options = {
         port: 3000,
         simpleBin: process.env.SIMPLE_BIN || '',
+        simpleApp: process.env.SIMPLE_UI_APP || '',
         entry: process.env.SIMPLE_ENTRY || '',
         url: process.env.SIMPLE_ELECTRON_URL || ''
     };
@@ -232,6 +313,8 @@ function parseCliArgs(argv) {
             options.port = parseInt(argv[++i], 10);
         } else if (arg === '--simple-bin' && i + 1 < argv.length) {
             options.simpleBin = argv[++i];
+        } else if (arg === '--simple-app' && i + 1 < argv.length) {
+            options.simpleApp = argv[++i];
         } else if (arg === '--entry' && i + 1 < argv.length) {
             options.entry = argv[++i];
         } else if (arg === '--url' && i + 1 < argv.length) {
@@ -240,7 +323,7 @@ function parseCliArgs(argv) {
             positional.push(arg);
         }
     }
-    if (!options.simpleBin && positional.length > 0) {
+    if (!options.simpleBin && !options.simpleApp && positional.length > 0) {
         options.simpleBin = positional[0];
     }
     if (!options.entry && positional.length > 1) {
@@ -279,11 +362,13 @@ function simpleProcessArgs(entry) {
     return ['run', electronAppEntryPath(), resolvedEntry];
 }
 
-function startSimpleProcess(simpleBin, entry) {
-    if (!simpleBin || !entry) {
+function startSimpleProcess({ simpleBin, simpleApp, entry }) {
+    if (!(simpleBin || simpleApp) || !entry) {
         return null;
     }
-    const child = spawn(resolveInputPath(simpleBin), simpleProcessArgs(entry), {
+    // A native UI program takes only the page; `simple` runs app.spl for it.
+    const args = simpleApp ? [resolveInputPath(entry)] : simpleProcessArgs(entry);
+    const child = spawn(resolveInputPath(simpleApp || simpleBin), args, {
         cwd: repoRoot,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: {
@@ -310,7 +395,12 @@ function startSimpleProcess(simpleBin, entry) {
     child.stderr.on('data', chunk => {
         process.stderr.write(`[simple-electron] ${chunk}`);
     });
+    // Input can still be on its way when the program ends; an unhandled write
+    // error would stop the window behind Electron's error box.
+    child.stdin.on('error', () => {});
     child.on('exit', code => {
+        if (simpleProcess === child) simpleProcess = null;
+        if (code) process.stderr.write(`[simple-electron] the UI program ended with exit code ${code}\n`);
         if (mainWindow) {
             mainWindow.webContents.executeJavaScript(`
                 window.__SIMPLE_ELECTRON_EXIT_CODE__ = ${Number(code || 0)};
@@ -327,12 +417,12 @@ function initialShellHtml() {
 }
 
 function electronWmInitScript() {
-    return `
+    return simpleDomInstallScript() + `
         (function() {
             if (!document.getElementById('simple-electron-wm-style')) {
                 var style = document.createElement('style');
                 style.id = 'simple-electron-wm-style';
-                style.textContent = '#wm-desktop{position:fixed;inset:0;overflow:hidden;isolation:isolate;pointer-events:none}#wm-desktop .wm-window{position:absolute;display:flex;flex-direction:column;overflow:hidden;pointer-events:auto}#wm-desktop .wm-body{flex:1;min-height:0;overflow:auto}#wm-desktop .wm-titlebar{display:flex;align-items:center;gap:8px;height:46px;padding:0 18px;background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.04));border-bottom:1px solid rgba(255,255,255,.12);user-select:none;cursor:grab}#wm-desktop .wm-titlebar:active{cursor:grabbing}#wm-desktop .wm-title{font:600 13px/1 var(--ui-font-label,system-ui,sans-serif);color:var(--ui-text,#e5e7eb);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#wm-desktop .wm-titlebar-widgets{display:flex;align-items:center;gap:6px;margin-left:auto}#wm-desktop .wm-titlebar-widgets [data-simple-titlebar-widget]{min-height:24px}';
+                style.textContent = '#wm-desktop{position:fixed;inset:0;overflow:hidden;isolation:isolate;pointer-events:none}#wm-desktop .wm-window{position:absolute;display:flex;flex-direction:column;overflow:hidden;pointer-events:auto}#wm-desktop .wm-body{flex:1;min-height:0;overflow:auto}:where(#wm-desktop .wm-titlebar){height:var(--ui-titlebar-height,46px);color:var(--ui-titlebar-text,var(--wm-fg,var(--ui-fg,inherit)));background:var(--ui-titlebar-background,var(--wm-surface-hover,var(--app-surface-hover,rgba(127,127,127,.14))));border-bottom:1px solid var(--ui-titlebar-border,var(--app-border,rgba(127,127,127,.28)))}#wm-desktop .wm-titlebar{display:flex;align-items:center;gap:8px;padding:0 18px;user-select:none;cursor:grab}#wm-desktop .wm-titlebar:active{cursor:grabbing}#wm-desktop .wm-title{font:600 13px/1 var(--ui-font-label,system-ui,sans-serif);color:inherit;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#wm-desktop .wm-titlebar-widgets{display:flex;align-items:center;gap:6px;margin-left:auto}#wm-desktop .wm-titlebar-widgets [data-simple-titlebar-widget]{min-height:24px}';
                 document.head.appendChild(style);
             }
             var desktop = document.getElementById('wm-desktop');
@@ -394,18 +484,23 @@ function electronWmInitScript() {
                     },
                     mountTitlebarWidgets: function(existing) {
                         if (!existing || !existing.titlebar || !existing.body) return;
-                        var old = existing.titlebar.querySelector('.wm-titlebar-widgets');
-                        if (old) old.remove();
+                        var slot = existing.titlebar.querySelector('.wm-titlebar-widgets');
                         var source = Array.from(existing.body.querySelectorAll('[data-simple-titlebar-widget]'));
-                        if (!source.length) return;
-                        var slot = document.createElement('div');
-                        slot.className = 'wm-titlebar-widgets';
-                        source.forEach(function(widget) {
+                        if (!source.length) {
+                            if (slot) slot.remove();
+                            return;
+                        }
+                        if (!slot) {
+                            slot = document.createElement('div');
+                            slot.className = 'wm-titlebar-widgets';
+                            existing.titlebar.appendChild(slot);
+                        }
+                        // Patched like the body, so a focused title input survives.
+                        window.__simpleDom.morphHtml(slot, source.map(function(widget) {
                             var clone = widget.cloneNode(true);
                             clone.removeAttribute('id');
-                            slot.appendChild(clone);
-                        });
-                        existing.titlebar.appendChild(slot);
+                            return clone.outerHTML;
+                        }).join(''));
                     },
                     bindGlobalDragEvents: function() {
                         var self = this;
@@ -499,8 +594,29 @@ function electronWmInitScript() {
                     focus: function(id) {
                         var existing = this.windows[id];
                         if (!existing) return;
-                        existing.win.style.display = '';
                         existing.win.style.zIndex = String(++this.z);
+                        if (!existing.minimized) return;
+                        existing.minimized = false;
+                        window.__simpleLifecycle.mark(existing.win, 'restoring', { target: this.dockTarget(id) });
+                    },
+                    // The item of the window's program in the page's dock, or else the dock.
+                    dockTarget: function(id) {
+                        var dock = document.getElementById('dock');
+                        return dock && dock.querySelector('[data-action="app_' + CSS.escape(id) + '"]') || dock;
+                    },
+                    minimizeWindow: function(id) {
+                        var existing = this.windows[id];
+                        if (!existing || existing.minimized) return;
+                        existing.minimized = true;
+                        window.__simpleLifecycle.mark(existing.win, 'minimizing', { target: this.dockTarget(id) });
+                    },
+                    // Gone for every message at once; the element goes with the end of its exit.
+                    closeWindow: function(id) {
+                        var existing = this.windows[id];
+                        if (!existing) return;
+                        delete this.windows[id];
+                        if (this.drag && this.drag.win === existing.win) this.drag = null;
+                        window.__simpleLifecycle.mark(existing.win, 'closing');
                     },
                     notifyMove: function(id, win) {
                         var left = parseInt(win.style.left || '0', 10) || 0;
@@ -546,10 +662,9 @@ function electronWmInitScript() {
                             var action = actionEl.getAttribute('data-action') || '';
                             if (!action) return;
                             if (action === 'close') {
-                                win.remove();
-                                delete self.windows[id];
+                                self.closeWindow(id);
                             } else if (action === 'minimize') {
-                                win.style.display = 'none';
+                                self.minimizeWindow(id);
                             } else if (action === 'maximize') {
                                 win.style.left = '0px';
                                 win.style.top = '0px';
@@ -571,6 +686,34 @@ function electronWmInitScript() {
                             if (!editable) return;
                             self.sendWindowInput(id, self.elementId(target), target.isContentEditable ? target.textContent : target.value);
                         });
+                    },
+                    _applyElectronWindowEnvelope: function(msg, body) {
+                        if (typeof msg.root_attrs === 'string') {
+                            window.__simpleDom.applyRootAttrs(msg.rootAttrMap || {});
+                        }
+                        // renderWindow usually omits css: keep the window's style.
+                        if (typeof msg.css !== 'string') return;
+                        var css = msg.css.trim();
+                        var style = body.querySelector('style[data-simple-window-css]');
+                        if (!css) {
+                            if (style) style.remove();
+                            return;
+                        }
+                        if (!style) {
+                            style = document.createElement('style');
+                            style.setAttribute('data-simple-window-css', '1');
+                            style.setAttribute('data-simple-owned', '');
+                            body.prepend(style);
+                        }
+                        if (style.textContent !== css) style.textContent = css;
+                    },
+                    renderBody: function(id, msg) {
+                        var self = this;
+                        var existing = self.windows[id];
+                        self._applyElectronWindowEnvelope(msg, existing.body);
+                        window.__simpleDom.render(existing.body, msg.html || '', {
+                            target: 'electron', surface_id: id, width: Number(msg.width || 0), height: Number(msg.height || 0)
+                        }, function() { self.mountTitlebarWidgets(existing); });
                     },
                     receiveElectronMessage: function(msg) {
                         if (!msg || !msg.type) return;
@@ -600,7 +743,6 @@ function electronWmInitScript() {
                                 title.textContent = msg.title || id;
                                 var body = document.createElement('div');
                                 body.className = 'wm-body';
-                                body.innerHTML = msg.html || '';
                                 titlebar.appendChild(lights);
                                 titlebar.appendChild(title);
                                 win.appendChild(titlebar);
@@ -609,19 +751,16 @@ function electronWmInitScript() {
                                 existing = this.windows[id] = { win: win, body: body, title: title, titlebar: titlebar };
                                 this.bindDrag(id, win, titlebar);
                                 this.bindWindowEvents(id, win, body);
-                                this._applyElectronWindowEnvelope(msg, body);
                             } else {
-                                existing.body.innerHTML = msg.html || '';
                                 existing.title.textContent = msg.title || id;
                             }
-                            this.mountTitlebarWidgets(existing);
+                            // Shown first: pills and fades measure the laid-out window.
                             this.focus(id);
+                            this.renderBody(id, msg);
                         } else if (msg.type === 'renderWindow' && this.windows[msg.windowId]) {
-                            this.windows[msg.windowId].body.innerHTML = msg.html || '';
-                            this.mountTitlebarWidgets(this.windows[msg.windowId]);
+                            this.renderBody(String(msg.windowId), msg);
                         } else if (msg.type === 'closeWindow' && this.windows[msg.windowId]) {
-                            this.windows[msg.windowId].win.remove();
-                            delete this.windows[msg.windowId];
+                            this.closeWindow(String(msg.windowId));
                         }
                     }
                 };
@@ -631,8 +770,11 @@ function electronWmInitScript() {
 }
 
 function electronWmMessageScript(msg) {
+    const payload = typeof msg.root_attrs === 'string'
+        ? Object.assign({}, msg, { rootAttrMap: parseRootAttrs(msg.root_attrs) })
+        : msg;
     return electronWmInitScript() + `
-        window.__SIMPLE_ELECTRON_WM__.receiveElectronMessage(${JSON.stringify(msg)});
+        window.__SIMPLE_ELECTRON_WM__.receiveElectronMessage(${JSON.stringify(payload)});
         ({
             count: Object.keys(window.__SIMPLE_ELECTRON_WM__.windows || {}).length,
             text: document.body.innerText,
@@ -815,7 +957,7 @@ function shellUrl() {
     if (options.url) {
         return options.url;
     }
-    if (options.simpleBin && options.entry) {
+    if ((options.simpleBin || options.simpleApp) && options.entry) {
         return initialShellHtml();
     }
     return `http://localhost:${options.port}`;
@@ -826,16 +968,18 @@ if (app) app.whenReady().then(() => {
 
     const hideTitle = process.env.SIMPLE_ELECTRON_HIDE_TITLEBAR === '1';
     const lockedTitle = formatElectronWindowTitle(process.env.SIMPLE_ELECTRON_TITLE || 'Simple UI');
+    const initialColors = neutralColors(!!(nativeTheme && nativeTheme.shouldUseDarkColors));
+    titleBarOverlayEnabled = hideTitle && platform !== 'darwin';
     const winOptions = {
         width: Number(process.env.SIMPLE_ELECTRON_WIDTH) || 960,
         height: Number(process.env.SIMPLE_ELECTRON_HEIGHT) || 640,
         useContentSize: true,
         show: true,
         titleBarStyle: hideTitle ? (platform === 'darwin' ? 'hiddenInset' : 'hidden') : 'default',
-        titleBarOverlay: (hideTitle && platform !== 'darwin')
-            ? { color: '#0b0d10', symbolColor: '#ffffff', height: 28 }
+        titleBarOverlay: titleBarOverlayEnabled
+            ? { color: initialColors.background, symbolColor: initialColors.foreground, height: 28 }
             : undefined,
-        backgroundColor: '#0b0d10',
+        backgroundColor: initialColors.background,
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
@@ -873,9 +1017,19 @@ if (app) app.whenReady().then(() => {
         });
     }
 
+    // Once per loaded page; both ignore a second injection.
+    mainWindow.webContents.on('did-finish-load', () => {
+        mainWindow.webContents.executeJavaScript(bundledFontsScript()).catch(err => {
+            process.stderr.write(`[simple-electron] fonts: ${err}\n`);
+        });
+        mainWindow.webContents.executeJavaScript(motionRuntimeScript()).catch(err => {
+            process.stderr.write(`[simple-electron] motion runtime: ${err}\n`);
+        });
+    });
+
     mainWindow.loadURL(shellUrl());
     mainWindow.webContents.once('did-finish-load', () => {
-        startSimpleProcess(options.simpleBin, options.entry);
+        startSimpleProcess(options);
     });
 
     // Forward window events to Simple process
@@ -938,6 +1092,9 @@ if (app) app.on('window-all-closed', () => {
 });
 
 module.exports = {
+    applyWindowColors,
+    bundledFonts,
+    bundledFontsScript,
     commonInputEnvelope,
     electronWmInitScript,
     formatElectronWindowTitle,

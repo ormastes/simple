@@ -1,6 +1,17 @@
 # Sandboxing & Isolation
 *Source:* `test/03_system/feature/usage/sandboxing_spec.spl`
-**Feature IDs:** #916-923  |  **Status:** ✅ Implemented
+**Feature IDs:** #916-923  |  **Status:** Not enforced by the self-hosted CLI; refused with exit code 2
+
+> **State on 2026-12-24.** The self-hosted `simple` enforces none of the
+> options below. It refuses them with exit code 2 and starts nothing; use
+> operating system restrictions instead. Only the Rust bootstrap seed applies
+> them, and it goes on without them when their setup fails.
+> The scenarios below state the required behavior. Their examples check today
+> only that each option is refused.
+> Records in `doc/08_tracking/bug/db/`:
+> `cli_unenforced_restriction_options_2026-12-24`,
+> `seed_continues_unrestricted_after_sandbox_setup_error_2026-12-24`,
+> `seed_restriction_option_equals_form_value_not_parsed_2026-12-24`.
 
 ## Overview
 
@@ -25,6 +36,10 @@ Simple provides two complementary isolation models for secure code execution:
 - **Reproducible Builds** - Lock files for exact versions
 
 ## CLI Usage
+
+Required form, not available in the self-hosted CLI today: it refuses these
+options with exit code 2 and starts nothing. Use operating system restrictions
+instead. Only the Rust bootstrap seed applies them.
 
 ```bash
 # Basic sandboxing
@@ -79,22 +94,22 @@ if result.is_success():
 
 | # | Example | Status |
 |---|---------|--------|
-| 1 | limits CPU time for long-running scripts | pass |
-| 2 | limits memory allocation | pass |
-| 3 | limits file descriptors | pass |
-| 4 | limits thread creation | pass |
+| 1 | refuses --time-limit, which it does not enforce | pass |
+| 2 | refuses --memory-limit, which it does not enforce | pass |
+| 3 | refuses --fd-limit, which it does not enforce | pass |
+| 4 | refuses --thread-limit, which it does not enforce | pass |
 
-**Example:** limits CPU time for long-running scripts
-    Then  expect true  # Time limit enforced by runtime
+**Example:** refuses --time-limit, which it does not enforce
+    Then  expect(refused(["infinite_loop.spl", "--time-limit", "5"])).to_equal("--time-limit")
 
-**Example:** limits memory allocation
-    Then  expect true  # Memory limit enforced by runtime
+**Example:** refuses --memory-limit, which it does not enforce
+    Then  expect(refused(["memory_hog.spl", "--memory-limit", "100M"])).to_equal("--memory-limit")
 
-**Example:** limits file descriptors
-    Then  expect true  # FD limit enforced by runtime
+**Example:** refuses --fd-limit, which it does not enforce
+    Then  expect(refused(["many_files.spl", "--fd-limit", "10"])).to_equal("--fd-limit")
 
-**Example:** limits thread creation
-    Then  expect true  # Thread limit enforced by runtime
+**Example:** refuses --thread-limit, which it does not enforce
+    Then  expect(refused(["thread_spawn.spl", "--thread-limit", "4"])).to_equal("--thread-limit")
 
 ## Feature: Network Isolation
 
@@ -113,18 +128,18 @@ if result.is_success():
 
 | # | Example | Status |
 |---|---------|--------|
-| 1 | blocks all network access with --no-network | pass |
-| 2 | allows only specified domains with --network-allow | pass |
-| 3 | blocks specified domains with --network-block | pass |
+| 1 | refuses --no-network, which it does not enforce | pass |
+| 2 | refuses --network-allow, which it does not enforce | pass |
+| 3 | refuses --network-block, which it does not enforce | pass |
 
-**Example:** blocks all network access with --no-network
-    Then  expect true  # Network blocking enforced by sandbox
+**Example:** refuses --no-network, which it does not enforce
+    Then  expect(refused(["network_script.spl", "--no-network"])).to_equal("--no-network")
 
-**Example:** allows only specified domains with --network-allow
-    Then  expect true  # AllowList mode enforced
+**Example:** refuses --network-allow, which it does not enforce
+    Then  expect(refused(["fetch_data.spl", "--network-allow", "api.github.com"])).to_equal("--network-allow")
 
-**Example:** blocks specified domains with --network-block
-    Then  expect true  # BlockList mode enforced
+**Example:** refuses --network-block, which it does not enforce
+    Then  expect(refused(["web_client.spl", "--network-block", "malicious.com,evil.org"])).to_equal("--network-block")
 
 ## Feature: Filesystem Isolation
 
@@ -139,18 +154,19 @@ if result.is_success():
 
 | # | Example | Status |
 |---|---------|--------|
-| 1 | restricts to read-only paths | pass |
-| 2 | allows read-write to specific paths | pass |
-| 3 | uses overlay filesystem for isolation | pass |
+| 1 | refuses --read-only, which it does not enforce | pass |
+| 2 | refuses --read-write, which it does not enforce | pass |
+| 3 | has no option for an overlay filesystem and refuses --sandbox | pass |
 
-**Example:** restricts to read-only paths
-    Then  expect true  # Read-only mode enforced
+**Example:** refuses --read-only, which it does not enforce
+    Then  expect(refused(["read_write.spl", "--read-only", "/tmp,/usr/lib"])).to_equal("--read-only")
 
-**Example:** allows read-write to specific paths
-    Then  expect true  # Restricted write mode enforced
+**Example:** refuses --read-write, which it does not enforce
+    Then  expect(refused(["data_processor.spl", "--read-write", "/app/data"])).to_equal("--read-write")
 
-**Example:** uses overlay filesystem for isolation
-    Then  expect true  # Overlay mode provides isolation
+**Example:** has no option for an overlay filesystem and refuses --sandbox
+    Then  expect(cli_restriction_option_name_v1("--overlay")).to_equal("")
+    Then  expect(refused(["script.spl", "--sandbox"])).to_equal("--sandbox")
 
 ## Feature: Combined Sandbox Configuration
 
@@ -168,14 +184,15 @@ if result.is_success():
 
 | # | Example | Status |
 |---|---------|--------|
-| 1 | applies multiple restrictions simultaneously | pass |
-| 2 | provides secure defaults with --sandbox | pass |
+| 1 | refuses combined restrictions, whichever comes first | pass |
+| 2 | refuses --sandbox, whose defaults it does not enforce | pass |
 
-**Example:** applies multiple restrictions simultaneously
-    Then  expect true
+**Example:** refuses combined restrictions, whichever comes first
+    Then  expect(refused(["risky.spl", "--sandbox", "--time-limit", "60", "--memory-limit", "256M", "--no-network"])).to_equal("--sandbox")
+    Then  expect(refused(["risky.spl", "--no-network", "--sandbox"])).to_equal("--no-network")
 
-**Example:** provides secure defaults with --sandbox
-    Then  expect true
+**Example:** refuses --sandbox, whose defaults it does not enforce
+    Then  expect(refused(["script.spl", "--sandbox"])).to_equal("--sandbox")
 
 ## Feature: Environment Isolation
 

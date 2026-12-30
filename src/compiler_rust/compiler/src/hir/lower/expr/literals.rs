@@ -141,20 +141,13 @@ impl Lowerer {
             for part in parts {
                 match part {
                     ast::FStringPart::Literal(lit) => default_template.push_str(lit),
-                    ast::FStringPart::Expr(e) => {
+                    ast::FStringPart::Expr(e) | ast::FStringPart::DebugExpr(e) => {
                         // Convert expression to placeholder format
                         if let Expr::Identifier(id) = e {
                             default_template.push_str(&format!("{{{}}}", id));
                         } else {
                             // For complex expressions, just use a generic placeholder
                             default_template.push_str("{...}");
-                        }
-                    }
-                    ast::FStringPart::ExprWithFormat(e, spec) => {
-                        if let Expr::Identifier(id) = e {
-                            default_template.push_str(&format!("{{{}:{}}}", id, spec));
-                        } else {
-                            default_template.push_str(&format!("{{...:{}}}", spec));
                         }
                     }
                 }
@@ -200,7 +193,7 @@ impl Lowerer {
         // If so, convert it to a plain string
         let mut all_literal = true;
         for part in parts {
-            if matches!(part, ast::FStringPart::Expr(_) | ast::FStringPart::ExprWithFormat(_, _)) {
+            if matches!(part, ast::FStringPart::Expr(_) | ast::FStringPart::DebugExpr(_)) {
                 all_literal = false;
                 break;
             }
@@ -274,19 +267,42 @@ impl Lowerer {
                     };
                     string_parts.push(string_expr);
                 }
-                ast::FStringPart::ExprWithFormat(e, format_spec) => {
-                    // Lower the expression
-                    let expr_hir = self.lower_expr(e, ctx)?;
-
-                    // Always use format function (format spec applies to all types)
-                    let format_spec_expr = HirExpr {
-                        kind: HirExprKind::String(format_spec.clone()),
-                        ty: TypeId::STRING,
+                ast::FStringPart::DebugExpr(e) => {
+                    // `{x:?}` Option debug format (owner rule 2026-11-06 / 2026-12-22).
+                    // For `{x.?:?}` on a scalar/record optional, unwrap ExistsCheck
+                    // to `x` (matching Stage 2 `interp_presence_operand_v1`), while
+                    // text/container optionals keep `.?` so empty text/list renders
+                    // `Option::None`.
+                    let (expr_hir, force_opt_debug) = if let ast::Expr::ExistsCheck(base) = e {
+                        let base_hir = self.lower_expr(base, ctx)?;
+                        let unwrap_presence = match self.module.types.get(base_hir.ty) {
+                            Some(HirType::Pointer { inner, .. }) => {
+                                *inner != TypeId::STRING
+                                    && !matches!(
+                                        self.module.types.get(*inner),
+                                        Some(HirType::String | HirType::Array { .. } | HirType::Dict { .. })
+                                    )
+                            }
+                            Some(HirType::Enum { name, .. }) if name == "Option" => true,
+                            _ => false,
+                        };
+                        if unwrap_presence {
+                            (base_hir, true)
+                        } else {
+                            (self.lower_expr(e, ctx)?, true)
+                        }
+                    } else {
+                        (self.lower_expr(e, ctx)?, false)
+                    };
+                    let builtin = if force_opt_debug {
+                        "rt_opt_value_to_string_debug"
+                    } else {
+                        "rt_value_debug_to_string"
                     };
                     let string_expr = HirExpr {
                         kind: HirExprKind::BuiltinCall {
-                            name: "rt_value_format_string".to_string(),
-                            args: vec![expr_hir, format_spec_expr],
+                            name: builtin.to_string(),
+                            args: vec![expr_hir],
                         },
                         ty: TypeId::STRING,
                     };

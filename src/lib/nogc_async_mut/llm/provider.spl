@@ -110,10 +110,23 @@ fn _build_cli_args(prompt: text, model: text, system_prompt: text, session_id: t
         args.push(max_tokens.to_text())
     args
 
+fn _has_crlf_or_nul(s: text) -> bool:
+    for b in s.bytes():
+        if b == 0 or b == 10 or b == 13:
+            return true
+    false
+
+fn _is_valid_http_base_url(url: text) -> bool:
+    if url == "" or _has_crlf_or_nul(url):
+        return false
+    url.starts_with("https://") or url.starts_with("http://")
+
 fn _dispatch_claude_cli(cli_path: text, prompt: text, model: text, system_prompt: text, session_id: text, max_turns: i64, max_tokens: i64) -> LLMResponse:
     var path = cli_path
     if path == "":
         path = "claude"
+    if _has_crlf_or_nul(path):
+        return new_llm_error(provider: "claude_cli", error_msg: "invalid cli_path")
     val args = _build_cli_args(prompt: prompt, model: model, system_prompt: system_prompt, session_id: session_id, max_turns: max_turns, max_tokens: max_tokens)
     val result = process_run(path, args)
     val stdout = result.0 ?? ""
@@ -164,9 +177,13 @@ fn _dispatch_claude_cli(cli_path: text, prompt: text, model: text, system_prompt
 fn _dispatch_claude_api(api_key: text, base_url: text, model: text, messages_json: text, system_prompt: text, max_tokens: i64) -> LLMResponse:
     if api_key == "":
         return new_llm_error(provider: "claude_api", error_msg: "ANTHROPIC_API_KEY not set")
+    if _has_crlf_or_nul(api_key):
+        return new_llm_error(provider: "claude_api", error_msg: "invalid control character in API key")
     var url = base_url
     if url == "":
         url = "https://api.anthropic.com"
+    if not _is_valid_http_base_url(url):
+        return new_llm_error(provider: "claude_api", error_msg: "invalid base_url")
     url = url + "/v1/messages"
     var tokens = max_tokens
     if tokens <= 0:
@@ -176,7 +193,7 @@ fn _dispatch_claude_api(api_key: text, base_url: text, model: text, messages_jso
     var model_val = model
     if model_val == "":
         model_val = "claude-sonnet-5"
-    parts.push(Q() + "model" + Q() + ":" + Q() + model_val + Q())
+    parts.push(Q() + "model" + Q() + ":" + Q() + escape_json(model_val) + Q())
     parts.push(Q() + "max_tokens" + Q() + ":" + tokens.to_text())
     if system_prompt != "":
         parts.push(Q() + "system" + Q() + ":" + Q() + escape_json(system_prompt) + Q())
@@ -226,16 +243,20 @@ fn _dispatch_claude_api(api_key: text, base_url: text, model: text, messages_jso
 fn _dispatch_openai(api_key: text, base_url: text, model: text, messages_json: text, max_tokens: i64) -> LLMResponse:
     if api_key == "":
         return new_llm_error(provider: "openai", error_msg: "OPENAI_API_KEY not set")
+    if _has_crlf_or_nul(api_key):
+        return new_llm_error(provider: "openai", error_msg: "invalid control character in API key")
     var url = base_url
     if url == "":
         url = "https://api.openai.com"
+    if not _is_valid_http_base_url(url):
+        return new_llm_error(provider: "openai", error_msg: "invalid base_url")
     url = url + "/v1/chat/completions"
     # Build body
     var parts: [text] = []
     var model_val = model
     if model_val == "":
         model_val = "gpt-4o"
-    parts.push(Q() + "model" + Q() + ":" + Q() + model_val + Q())
+    parts.push(Q() + "model" + Q() + ":" + Q() + escape_json(model_val) + Q())
     parts.push(Q() + "messages" + Q() + ":" + messages_json)
     if max_tokens > 0:
         parts.push(Q() + "max_tokens" + Q() + ":" + max_tokens.to_text())
@@ -278,12 +299,16 @@ fn _dispatch_openai(api_key: text, base_url: text, model: text, messages_json: t
 # ============================================================================
 
 fn _dispatch_compat(base_url: text, api_key: text, model: text, messages_json: text, max_tokens: i64) -> LLMResponse:
+    if _has_crlf_or_nul(api_key):
+        return new_llm_error(provider: "openai_compat", error_msg: "invalid control character in API key")
     var url = base_url
     if url == "":
         url = "http://localhost:11434"
+    if not _is_valid_http_base_url(url):
+        return new_llm_error(provider: "openai_compat", error_msg: "invalid base_url")
     url = url + "/v1/chat/completions"
     var parts: [text] = []
-    parts.push(Q() + "model" + Q() + ":" + Q() + model + Q())
+    parts.push(Q() + "model" + Q() + ":" + Q() + escape_json(model) + Q())
     parts.push(Q() + "messages" + Q() + ":" + messages_json)
     if max_tokens > 0:
         parts.push(Q() + "max_tokens" + Q() + ":" + max_tokens.to_text())
@@ -370,10 +395,10 @@ fn _convert_standard_to_gemini(messages_json: text) -> text:
             # Build Gemini-format message: {"role":"...","parts":[{"text":"..."}]}
             var msg_parts: [text] = []
             msg_parts.append(LB())
-            msg_parts.append(Q() + "role" + Q() + ":" + Q() + role + Q() + ",")
+            msg_parts.append(Q() + "role" + Q() + ":" + Q() + escape_json(role) + Q() + ",")
             msg_parts.append(Q() + "parts" + Q() + ":[" + LB() + Q() + "text" + Q() + ":" + Q() + escape_json(content) + Q() + RB() + "]")
             msg_parts.append(RB())
-            result_items = result_items + [msg_parts.join("")]
+            result_items.push(msg_parts.join(""))
             pos = obj_end
         else:
             pos = pos + 1
@@ -392,12 +417,18 @@ fn _convert_standard_to_gemini(messages_json: text) -> text:
 fn _dispatch_gemini_api(api_key: text, base_url: text, model: text, messages_json: text, system_prompt: text, max_tokens: i64) -> LLMResponse:
     if api_key == "":
         return new_llm_error(provider: "gemini_api", error_msg: "GEMINI_API_KEY not set")
+    if _has_crlf_or_nul(api_key):
+        return new_llm_error(provider: "gemini_api", error_msg: "invalid control character in API key")
     var url = base_url
     if url == "":
         url = "https://generativelanguage.googleapis.com"
+    if not _is_valid_http_base_url(url):
+        return new_llm_error(provider: "gemini_api", error_msg: "invalid base_url")
     var model_val = model
     if model_val == "":
         model_val = "gemini-2.5-flash"
+    if _has_crlf_or_nul(model_val):
+        return new_llm_error(provider: "gemini_api", error_msg: "invalid control character in model")
     url = url + "/v1beta/models/" + model_val + ":generateContent?key=" + api_key
     # Convert messages_json from standard format to Gemini contents format
     # Standard: [{"role":"user","content":"..."},{"role":"assistant","content":"..."}]

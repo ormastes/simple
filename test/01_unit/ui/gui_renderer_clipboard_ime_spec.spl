@@ -1,0 +1,82 @@
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer,
+    GUI_IME_PURPOSE_NORMAL,
+    GUI_IME_PURPOSE_PASSWORD,
+    GUI_IME_PURPOSE_TERMINAL,
+    gui_ime_preedit_cp_range
+}
+
+describe "GuiRenderer clipboard and IME SFFI contract":
+    it "fails closed on empty renderer without a native provider":
+        var r = GuiRenderer.empty()
+        expect(r.fp_clipboard_write).to_equal(0)
+        expect(r.fp_clipboard_read).to_equal(0)
+        expect(r.fp_text_copy).to_equal(0)
+        expect(r.fp_set_ime_allowed).to_equal(0)
+        expect(r.fp_set_ime_cursor_area).to_equal(0)
+        expect(r.fp_set_ime_purpose).to_equal(0)
+
+        expect(r.clipboard_set_text("hello")).to_equal(false)
+        expect(r.clipboard_get_text()).to_equal("")
+        expect(r.set_ime_allowed(true)).to_equal(false)
+        expect(r.set_ime_allowed(false)).to_equal(false)
+        expect(r.set_ime_cursor_area(10, 20, 2, 18)).to_equal(false)
+        expect(r.set_ime_cursor_area(10, 20, -1, 18)).to_equal(false)
+        expect(r.set_ime_purpose(GUI_IME_PURPOSE_NORMAL)).to_equal(false)
+        expect(r.set_ime_purpose(GUI_IME_PURPOSE_PASSWORD)).to_equal(false)
+        expect(r.set_ime_purpose(GUI_IME_PURPOSE_TERMINAL)).to_equal(false)
+        expect(r.set_ime_purpose(99)).to_equal(false)
+
+    it "converts ASCII preedit byte offsets to codepoint offsets":
+        val r0 = gui_ime_preedit_cp_range("hello", 0, 5)
+        expect(r0.0).to_equal(0)
+        expect(r0.1).to_equal(5)
+        val r1 = gui_ime_preedit_cp_range("hello", 2, 4)
+        expect(r1.0).to_equal(2)
+        expect(r1.1).to_equal(4)
+        val r_empty = gui_ime_preedit_cp_range("", 0, 0)
+        expect(r_empty.0).to_equal(0)
+        expect(r_empty.1).to_equal(0)
+
+    it "preserves (-1, -1) sentinel when winit preedit cursor is absent":
+        val r_none = gui_ime_preedit_cp_range("한글", -1, -1)
+        expect(r_none.0).to_equal(-1)
+        expect(r_none.1).to_equal(-1)
+        val r_half = gui_ime_preedit_cp_range("한글", -1, 3)
+        expect(r_half.0).to_equal(-1)
+        expect(r_half.1).to_equal(-1)
+
+    it "converts 3-byte Hangul and CJK preedit byte offsets to exact codepoints":
+        # "한글" = 6 bytes (2 codepoints)
+        val kr_full = gui_ime_preedit_cp_range("한글", 0, 6)
+        expect(kr_full.0).to_equal(0)
+        expect(kr_full.1).to_equal(2)
+        val kr_second = gui_ime_preedit_cp_range("한글", 3, 6)
+        expect(kr_second.0).to_equal(1)
+        expect(kr_second.1).to_equal(2)
+        # "日本語の変換" = 18 bytes (6 codepoints); active bunsetsu "の変" = bytes 9..15 -> cp 3..5
+        val jp_clause = gui_ime_preedit_cp_range("日本語の変換", 9, 15)
+        expect(jp_clause.0).to_equal(3)
+        expect(jp_clause.1).to_equal(5)
+
+    it "converts 2-byte Arabic, 4-byte emoji, and mixed preedit byte offsets accurately":
+        # "مر" = 4 bytes (2 codepoints)
+        val ar = gui_ime_preedit_cp_range("مرحبا", 2, 6)
+        expect(ar.0).to_equal(1)
+        expect(ar.1).to_equal(3)
+        # "ab한😀c" -> bytes: a(1)+b(1)+한(3)+😀(4)+c(1) = 10 bytes, 5 codepoints
+        # range bytes [2, 9) covers "한😀" -> codepoints [2, 4)
+        val mixed = gui_ime_preedit_cp_range("ab한😀c", 2, 9)
+        expect(mixed.0).to_equal(2)
+        expect(mixed.1).to_equal(4)
+
+    it "clamps out-of-bounds and mid-codepoint byte offsets safely":
+        # Mid-codepoint byte 4 inside "한글" (second char starts at byte 3)
+        val mid = gui_ime_preedit_cp_range("한글", 1, 4)
+        expect(mid.0).to_equal(0)
+        expect(mid.1).to_equal(1)
+        # Out-of-bounds byte offset clamps to total codepoint count
+        val over = gui_ime_preedit_cp_range("한글", 0, 999)
+        expect(over.0).to_equal(0)
+        expect(over.1).to_equal(2)

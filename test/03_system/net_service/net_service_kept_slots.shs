@@ -1,0 +1,57 @@
+#!/bin/sh
+# What a client's session holds survives the arrival of others.
+#
+#   net_service_kept_slots.shs <pump_echo binary>
+#
+# The end of an event keeps the new slots only, not every slot. Freed memory is
+# overwritten (MALLOC_PERTURB_), so a part that was not kept shows as wrong data.
+# 300 clients arrive in groups of 30, which grows the list of slots several
+# times; in the same moments every older client replaces an object in its
+# session (SWAP). Then a third leaves, others take over their slots, and
+# everybody still has what he wrote last. The server also notes each session in
+# a list that only the function that makes sessions reaches.
+# Prints one ok/FAIL line per item; exit 0 only when every item passed.
+set -u
+echo_bin=$1
+command -v perl >/dev/null || { echo "ERROR — nothing was checked (no perl)"; exit 2; }
+work=$(mktemp -d) || exit 2
+server=""; checked=0; failed=0
+trap '[ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$work"' EXIT
+item() { checked=$((checked + 1)); if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; }
+{ echo 'listen: ["127.0.0.1:0"]'; echo "audit:"; echo "  path: \"$work/audit.log\""
+  echo "limits:"; echo "  max_connections: 400"; echo "  max_connections_per_peer: 400"; } >"$work/c.sdn"
+MALLOC_PERTURB_=165 "$echo_bin" "$work/c.sdn" "$work/stop" steady >"$work/log" 2>&1 &
+server=$!; n=0
+until grep -q 'listening on .*:[0-9]' "$work/log"; do
+    n=$((n + 1)); [ $n -gt 100 ] && { echo "ERROR — no server"; cat "$work/log"; exit 2; }; sleep 0.1
+done
+cat >"$work/slots.pl" <<'PERL'
+use strict; use Socket; use IO::Handle; my $port = shift; my (@s, @want, $number); $SIG{PIPE} = 'IGNORE'; $SIG{ALRM} = sub { print "no answer\n"; exit 1 }; alarm 240;
+sub join_in { my $i = shift; socket(my $s, PF_INET, SOCK_STREAM, 0) or die; connect($s, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "connect: $!"; $s[$i] = $s; $want[$i] = undef; }
+sub ask { my ($i, $line) = @_; syswrite($s[$i], "$line\n"); }
+sub hear { my $i = shift; my $r = ''; while ($r !~ /\n/) { sysread($s[$i], my $b, 100) or return "closed"; $r .= $b; } chomp $r; $r }
+sub swap_all { my @who = @_; for (@who) { $want[$_] = ++$number; ask($_, "SWAP $number"); } }
+sub check { my $bad = 0; ask($_, "TAG") for 0 .. $#s; for (0 .. $#s) { my $got = hear($_); $bad++ if $got ne "tag $want[$_]"; } $bad }
+sub drain { for (@_) { my $r = hear($_); die "swap: $r" if $r ne "SWAPPED"; } }
+for my $group (0 .. 9) {
+  my @old = 0 .. $group * 30 - 1; my $half = int(@old / 2);
+  swap_all(@old[0 .. $half - 1]) if $half; join_in($_) for $group * 30 .. $group * 30 + 29; swap_all(@old[$half .. $#old]) if @old;
+  drain(@old); my @new = $group * 30 .. $group * 30 + 29; swap_all(@new); drain(@new);
+}
+print "grown ", check(), " of ", scalar(@s), " wrong\n";
+my @gone = grep { $_ % 3 == 0 } 0 .. $#s; close($s[$_]) for @gone; select(undef, undef, undef, 1);
+for (@gone) { join_in($_) } swap_all(@gone); drain(@gone);
+print "reused ", check(), " of ", scalar(@s), " wrong\n";
+for (1 .. 3) { swap_all(0 .. $#s); drain(0 .. $#s); }
+print "replaced ", check(), " of ", scalar(@s), " wrong\n";
+PERL
+perl "$work/slots.pl" "$(sed -n 's/^echo listening on .*://p' "$work/log")" >"$work/out" 2>&1
+touch "$work/stop"; wait $server; rc=$?; server=""
+for step in "grown:the list of slots grew ten times" "reused:a third left and others took their slots" "replaced:every session replaced its object again"; do
+    got=$(grep "^${step%%:*} " "$work/out"); [ "$got" = "${step%%:*} 0 of 300 wrong" ]; item $? "nothing is lost: ${step#*:}" "${got:-$(tail -1 "$work/out")}"
+done
+got=$(grep '^made' "$work/log"); [ "$got" = "made 300 whole=true" ]; item $? "nor what only the maker of the sessions reaches" "$got"
+[ $rc -eq 0 ]; item $? "server drained cleanly" "rc=$rc $(tail -1 "$work/log")"
+
+[ $failed -eq 0 ] && { echo "PASS — $checked item(s) checked"; exit 0; }
+echo "FAIL — $checked item(s) checked, $failed failed"; exit 1

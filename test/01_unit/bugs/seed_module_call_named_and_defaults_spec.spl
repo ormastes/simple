@@ -1,0 +1,160 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/import_loader.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Module-qualified calls bind argument names and defaults in JIT and native code
+
+Regression for `seed_jit_module_call_ignores_argument_names_and_defaults_2026-12-25`:
+- Plain whole-module import (`use pkg.five`) in its own entry module
+- Aliased whole-module import (`use pkg.five as f`) in its own entry module
+- Facade re-export (`use pkg.facade` with `export use pkg.five.{pair, opt}`)
+- Cross-module namespace collision (`use a.pkg.one as first` alongside `use root.pkg` and `use other.one`)
+  must never poison another module's parameter names or defaults.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run, dir_create_all, dir_remove_all, file_write, getpid}
+
+fn seed_compiler() -> text:
+    val spec_c = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_c != "": return spec_c
+    val seed_c = env_get("SIMPLE_SEED_BINARY")
+    if seed_c != "": return seed_c
+    val bin_c = env_get("SIMPLE_BINARY")
+    if bin_c != "": return bin_c
+    "bin/simple"
+
+fn write_module_call_fixture(dir: text):
+    val pkg = dir + "/pkg"
+    dir_create_all(pkg)
+    val five_src =
+        "const DEFAULT_B: i64 = 7\n" +
+        "pub fn pair(a: i64, b: i64) -> i64:\n" +
+        "    a * 10 + b\n" +
+        "pub fn opt(a: i64, b: i64 = 7) -> i64:\n" +
+        "    a * 10 + b\n" +
+        "pub fn opt_const(a: i64, b: i64 = DEFAULT_B) -> i64:\n" +
+        "    a * 10 + b\n" +
+        "pub fn triple(a: i64, b: i64 = 2, c: i64 = 3) -> i64:\n" +
+        "    a * 100 + b * 10 + c\n"
+    val facade_src = "export use pkg.five.{{pair, opt}}\n"
+    val plain_main_src =
+        "use pkg.five\n" +
+        "fn main():\n" +
+        "    print \"{{five.pair(b: 2, a: 1)}} {{five.opt(1)}} {{five.opt(1, b: 9)}} {{five.opt_const(1)}} {{five.triple(c: 8, a: 4)}}\"\n"
+    val alias_main_src =
+        "use pkg.five as f\n" +
+        "fn main():\n" +
+        "    print \"{{f.pair(b: 2, a: 1)}} {{f.opt(1)}} {{f.opt(1, b: 9)}} {{f.opt_const(1)}} {{f.triple(c: 8, a: 4)}}\"\n"
+    val facade_main_src =
+        "use pkg.facade\n" +
+        "fn main():\n" +
+        "    print \"{{facade.pair(b: 2, a: 1)}} {{facade.opt(1)}}\"\n"
+    file_write(pkg + "/five.spl", five_src)
+    file_write(pkg + "/facade.spl", facade_src)
+    file_write(dir + "/main_plain.spl", plain_main_src)
+    file_write(dir + "/main_alias.spl", alias_main_src)
+    file_write(dir + "/main_facade.spl", facade_main_src)
+
+fn write_collision_fixture(dir: text):
+    dir_create_all(dir + "/a/pkg")
+    dir_create_all(dir + "/root")
+    dir_create_all(dir + "/other")
+    # Different parameter order AND different defaults across all three modules.
+    file_write(
+        dir + "/a/pkg/one.spl",
+        "pub fn calc(x: i64, y: i64 = 1) -> i64:\n    x * 10 + y\n"
+    )
+    file_write(
+        dir + "/root/pkg.spl",
+        "pub fn calc(y: i64, x: i64 = 2) -> i64:\n    y * 10 + x\n"
+    )
+    file_write(
+        dir + "/other/one.spl",
+        "pub fn calc(z: i64, w: i64 = 3) -> i64:\n    z * 10 + w\n"
+    )
+    file_write(
+        dir + "/main_collision.spl",
+        "use a.pkg.one as first\n" +
+        "use root.pkg\n" +
+        "use other.one\n" +
+        "fn main():\n" +
+        "    print \"{{first.calc(y: 4, x: 5)}} {{first.calc(5)}} {{pkg.calc(x: 6, y: 7)}} {{pkg.calc(7)}} {{one.calc(w: 8, z: 9)}} {{one.calc(9)}}\"\n"
+    )
+
+fn run_mode(mode: text, entry: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", seed_compiler(), "run", entry])
+    if code != 0: return "exit {code}: {err}"
+    out.trim()
+
+fn run_native(dir: text, entry: text, cache: text, bin: text) -> text:
+    val (built, berr, bcode) = process_run("env", [
+        "SIMPLE_NATIVE_BUILD_RUST=1",
+        seed_compiler(),
+        "native-build",
+        "--source", dir,
+        "--entry", entry,
+        "--entry-closure",
+        "--cache-dir", cache,
+        "-o", bin,
+    ])
+    if bcode != 0: return "build {bcode}: {built} {berr}"
+    val (out, err, code) = process_run(bin, [])
+    if code != 0: return "exit {code}: {err}"
+    out.trim()
+
+describe "module-qualified calls bind named args and defaults":
+    it "binds plain whole-module import without alias in interpreter, JIT, and native":
+        val dir = "build/test/w4_mod_call_plain_{getpid()}"
+        dir_create_all(dir)
+        write_module_call_fixture(dir)
+        val expected = "12 17 19 17 428"
+        val interp_out = run_mode("interpreter", dir + "/main_plain.spl")
+        val jit_out = run_mode("jit", dir + "/main_plain.spl")
+        val native_out = run_native(dir, dir + "/main_plain.spl", dir + "/cache_p", dir + "/prog_p")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+        expect(interp_out).to_equal(expected)
+        expect(jit_out).to_equal(expected)
+        expect(native_out).to_equal(expected)
+
+    it "binds aliased whole-module import in interpreter, JIT, and native":
+        val dir = "build/test/w4_mod_call_alias_{getpid()}"
+        dir_create_all(dir)
+        write_module_call_fixture(dir)
+        val expected = "12 17 19 17 428"
+        val interp_out = run_mode("interpreter", dir + "/main_alias.spl")
+        val jit_out = run_mode("jit", dir + "/main_alias.spl")
+        val native_out = run_native(dir, dir + "/main_alias.spl", dir + "/cache_a", dir + "/prog_a")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+        expect(interp_out).to_equal(expected)
+        expect(jit_out).to_equal(expected)
+        expect(native_out).to_equal(expected)
+
+    it "binds facade re-export calls in interpreter, JIT, and native":
+        val dir = "build/test/w4_mod_call_facade_{getpid()}"
+        dir_create_all(dir)
+        write_module_call_fixture(dir)
+        val expected = "12 17"
+        val interp_out = run_mode("interpreter", dir + "/main_facade.spl")
+        val jit_out = run_mode("jit", dir + "/main_facade.spl")
+        val native_out = run_native(dir, dir + "/main_facade.spl", dir + "/cache_f", dir + "/prog_f")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+        expect(interp_out).to_equal(expected)
+        expect(jit_out).to_equal(expected)
+        expect(native_out).to_equal(expected)
+
+    it "does not poison sibling module contracts on shared parent or short names":
+        val dir = "build/test/w4_mod_call_collide_{getpid()}"
+        dir_create_all(dir)
+        write_collision_fixture(dir)
+        val expected = "54 51 76 72 98 93"
+        val interp_out = run_mode("interpreter", dir + "/main_collision.spl")
+        val jit_out = run_mode("jit", dir + "/main_collision.spl")
+        val native_out = run_native(dir, dir + "/main_collision.spl", dir + "/cache_c", dir + "/prog_c")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+        expect(interp_out).to_equal(expected)
+        expect(jit_out).to_equal(expected)
+        expect(native_out).to_equal(expected)

@@ -1,0 +1,124 @@
+#!/bin/sh
+# usage: baremetal_rt_option_match_contract_test.shs [x86_64|x86_32|arm32|arm64]
+# Freestanding Option helpers used by the self-hosted compiler for
+# `match maybe: Some(v): v` and `??`. The x86_64 kernel link takes baremetal_stubs.c
+# and the weak nil stubs of auto_stubs.c, not rt_extras.c, so a helper that is
+# missing from baremetal_stubs.c reads every payload as nil.
+# bug=sfnt_fvar_option_match_nil_baremetal_2026-08-04
+#
+# The REAL bodies are extracted from the boot source: a hosted .spl spec links
+# the hosted runtime and cannot see this defect.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
+cd "$root"
+work=$(mktemp -d "${TMPDIR:-/tmp}/option-match.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+arch=${1:-x86_64}
+case $arch in
+    x86_64) abi=-DNUMBER_OPTIONS ;;
+    # Both compilers declare the constructors (i32, i32, i64). A 32-bit callee
+    # with 64-bit ids reads the payload as the tag; x86_64 registers hide it.
+    x86_32) abi=-DIDS_ARE_I32 ;;
+    arm32) abi="-DIDS_ARE_I32 -DSHIM_ENUM_ID" ;;
+    arm64) abi=-DPINS_PAYLOAD ;;
+    *) echo "unsupported arch: $arch" >&2; exit 2 ;;
+esac
+boot=examples/09_embedded/simple_os/arch/$arch/boot
+runtime=$boot/baremetal_stubs.c
+harness=test/01_unit/os/kernel/boot/baremetal_rt_option_match_contract_test.c
+out="$work/option_match_test.c"
+
+# fn NAME [FILE]: one top-level definition, signature line to closing brace.
+fn() {
+    awk -v n="$1" '
+        !on && $0 ~ ("^[A-Za-z_].*[ *]" n "\\(") && $0 !~ /;[ \t]*$/ { on = 1 }
+        on { print }
+        on && /^}/ { exit }
+    ' "${2:-$runtime}" > "$work/fn"
+    if ! [ -s "$work/fn" ]; then
+        echo "FAIL $1 has no definition in ${2:-$runtime}" >&2
+        exit 1
+    fi
+    cat "$work/fn"
+}
+
+# A second strong body would clash on the seed link, which takes both files; a
+# weak nil stub would hide the loss of the real one.
+for name in rt_unwrap_or_self rt_is_none_variant rt_enum_new_none; do
+    others=$(find "$boot" -name '*.c' ! -name baremetal_stubs.c)
+    if [ -n "$others" ] && grep -nE "(RuntimeValue|int64_t|int8_t) $name\(" $others; then
+        echo "FAIL $name must be defined only in $runtime" >&2
+        exit 1
+    fi
+done
+
+enum_id=rt_enum_id
+if [ "$arch" = arm32 ]; then
+    # The arm32 kernel exports it from Simple; a C twin is a duplicate symbol.
+    enum_id=
+    if grep -nE 'rt_enum_id\(' "$runtime"; then
+        echo "FAIL rt_enum_id is owned by runtime_value_shims.spl on arm32" >&2
+        exit 1
+    fi
+fi
+
+{
+    printf '#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n'
+    if [ "$arch" = x86_64 ]; then
+        printf '#include "x86_64_array_layout.h"\n'
+    fi
+    printf 'typedef int64_t RuntimeValue;\n'
+    printf 'static _Alignas(16) char _heap[1 << 20];\nstatic void *test_malloc(size_t n);\n#define malloc test_malloc\n'
+    # Types and tag macros, up to the allocator.
+    awk '/^#define TAG_MASK/ { on = 1 } /^void \*malloc\(size_t sz\)/ || /^static char +_heap\[/ { exit } on { print }' "$runtime" | tee "$work/prelude"
+    for type in RuntimeEnum NamedNoneEnum; do
+        if grep -q "^} $type;" "$work/prelude"; then continue; fi
+        awk -v t="$type" '/^typedef struct/ { buf = "" } { buf = buf $0 "\n" } $0 == "} " t ";" { printf "%s", buf; exit }' "$runtime"
+    done
+    grep -E '^#define (DISC_SOME|DISC_NONE|ENUM_IS_NONE)\b' "$runtime" | while IFS= read -r line; do
+        name=$(printf '%s\n' "$line" | awk '{print $2}')
+        grep -q "^#define $name " "$work/prelude" || printf '%s\n' "$line"
+    done
+    if [ "$arch" = arm64 ]; then
+        printf 'static RuntimeValue pinned;\nstatic RuntimeValue arm_string_pin(RuntimeValue v) { pinned = v; return v; }\n'
+        grep '^static RuntimeEnum g_arm64_option_none_' "$runtime"
+        fn _rt_enum_cast
+    fi
+    if [ "$arch" = x86_64 ]; then
+        awk '/^#define SHARED_ENUMS / { on = 1 } on { print } on && /^static int _shared_enums_full/ { exit }' "$runtime"
+        printf 'static int log_lines;\nstatic void serial_puts(const char *s) { (void)s; log_lines++; }\n'
+    else
+        printf '#include "baremetal_shared_enums.h"\n'
+        printf 'DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_enums, _shared_enums_full);\n'
+        printf 'DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_none_enums, _shared_none_enums_full);\n'
+        printf 'static int log_lines;\nstatic void serial_puts(const char *s) { (void)s; log_lines++; }\n'
+    fi
+    for name in rt_enum_new rt_enum_new_none rt_enum_discriminant $enum_id rt_enum_payload \
+        rt_is_none rt_is_some rt_is_none_variant rt_unwrap_or_self; do
+        fn "$name"
+    done
+    if [ "$arch" = x86_64 ]; then
+        # The colour and length parsers of the desktop read these.
+        for name in ENCODE_FLOAT DECODE_FLOAT rt_value_float rt_value_as_float; do fn "$name" "$boot/rt_extras.c"; done
+        printf 'static RuntimeString *decode_string(RuntimeValue v);\nRuntimeValue rt_value_int(RuntimeValue i);\n'
+        for name in _bm_as_string _bm_is_space rt_option_float_tag rt_option_float_bits rt_option_float_pack \
+            rt_string_parse_int; do fn "$name"; done
+        printf 'RuntimeValue rt_native_cmp(RuntimeValue a, RuntimeValue b) { return a - b; }\n'
+        printf 'RuntimeValue rt_value_as_int(RuntimeValue v) { return DECODE_INT(v); }\n'
+        printf '#define simpleos_is_wide_unsigned(v) ((void)(v), 0)\n#define simpleos_word_value(v) ENCODE_INT(v)\n'
+        printf '#define simpleos_int_result(a, b, n) ENCODE_INT(n)\n'
+        fn _number
+        grep -A1 '^#define FLOAT_RESULT' "$runtime"
+        for name in rt_sub rt_mul rt_div _order; do fn "$name"; done
+        grep -E '^int64_t rt_any_(sub|mul|div|lt|gt|le|ge)\(' "$runtime"
+        printf '#define floor kernel_floor\n'
+        fn floor "$boot/freestanding_optional_backends.c"
+    fi
+    cat "$harness"
+} > "$out"
+
+"${CC:-clang}" -std=gnu11 -Wall -Wextra -Wno-unused-function -Werror -Iexamples/09_embedded/simple_os/arch/common -Iexamples/09_embedded/simple_os/arch/common/boot -Iexamples/09_embedded/simple_os/arch/x86_64/boot -DSHARED_ENUMS_TEST $abi "$out" -o "$work/option_match_test"
+"$work/option_match_test"
+echo "PASS $arch freestanding Option match helpers"

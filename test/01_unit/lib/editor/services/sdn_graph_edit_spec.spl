@@ -1,0 +1,251 @@
+# Purpose and audience: command contract of the headless SDD diagram editor, for
+# authors of editors and tools that drive it.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/editor/services/sdn_graph_edit.spl
+
+"""Editing an SDD diagram through typed commands.
+
+Each command names the revision it was made for. It either succeeds as one undo
+step or returns a typed error and changes nothing.
+"""
+
+use std.spec
+use std.spec.step
+use std.editor.services.sdn_graph.{SdnGraphPoint}
+use std.editor.services.sdn_graph_edit.{SdnGraphSession, SdnGraphRevision, SdnGraphCommand, SdnGraphSide, SdnGraphEditError, sdn_session_open, sdn_session_save, sdn_session_apply, sdn_session_undo, sdn_session_redo, sdn_session_select, sdn_session_export_svg, sdn_session_new_edge_id}
+
+val BASE = "graph: g\n\nnodes |id, label, css, role, shape, x, y|\n    a, A, , , , 0, 0\n    b, B, , , , 300, 50\n    c, C, , , , 100, 200\n\nedges |from, to, label, css, kind, id|\n    a, b, , , normal, ab\n    b, c, , , async, bc\n\ncss |name, extends, target|\n\nstyles |css, key, value|\n"
+
+fn opened(source: text) -> SdnGraphSession:
+    sdn_session_open(source).unwrap()
+
+fn run(s: SdnGraphSession, command: SdnGraphCommand) -> SdnGraphSession:
+    sdn_session_apply(s, s.revision, command).unwrap()
+
+fn at(x: i64, y: i64) -> SdnGraphPoint:
+    SdnGraphPoint(x: x, y: y)
+
+# "a@0,0 b@auto | ab:a>b" - written from the fields, not by the serializer.
+fn shape_of(s: SdnGraphSession) -> text:
+    var out: [text] = []
+    for n in s.graph.nodes:
+        if val p = n.position:
+            out.push("{n.id}={n.label}@{p.x},{p.y}")
+        else:
+            out.push("{n.id}={n.label}@auto")
+    out.push("|")
+    for e in s.graph.edges:
+        out.push("{e.id}:{e.from_id}>{e.to_id}:{e.label}:{e.kind}")
+    out.join(" ")
+
+fn error_name(r: Result<SdnGraphSession, SdnGraphEditError>) -> text:
+    match r:
+        case Ok(_):
+            return "ok"
+        case Err(e):
+            match e:
+                case StaleRevision(expected, current):
+                    return "stale {expected.value} {current.value}"
+                case UnknownNode(id):
+                    return "unknown node {id}"
+                case UnknownEdge(id):
+                    return "unknown edge {id}"
+                case DuplicateNode(id):
+                    return "duplicate node {id}"
+                case DuplicateEdge(id):
+                    return "duplicate edge {id}"
+                case InvalidEndpoint(id):
+                    return "invalid endpoint {id}"
+                case InvalidId(id):
+                    return "invalid id {id}"
+                case InvalidText(value):
+                    return "invalid text"
+                case InvalidPosition(p):
+                    return "invalid position {p.x},{p.y}"
+                case NoTarget:
+                    return "no target"
+                case NothingToUndo:
+                    return "nothing to undo"
+                case NothingToRedo:
+                    return "nothing to redo"
+                case NotStorable:
+                    return "not storable"
+
+val START = "a=A@0,0 b=B@300,50 c=C@100,200 | ab:a>b::normal bc:b>c::async"
+
+describe "Diagram commands":
+
+    it "adds, moves, relabels, connects and disconnects":
+        # @req REQ-SSPEC-LIB
+        step("Run one command of each kind")
+        var s = run(opened(BASE), SdnGraphCommand.AddNode(id: "d", label: "D", at: None))
+        s = run(s, SdnGraphCommand.MoveNode(id: "d", at: at(-5, 7)))
+        s = run(s, SdnGraphCommand.RelabelNode(id: "a", label: "Start, here"))
+        s = run(s, SdnGraphCommand.Connect(id: "cd", from_id: "c", to_id: "d", label: "", kind: ""))
+        s = run(s, SdnGraphCommand.RelabelEdge(id: "cd", label: "next"))
+        s = run(s, SdnGraphCommand.Disconnect(id: "ab"))
+        expect(shape_of(s)).to_equal("a=Start, here@0,0 b=B@300,50 c=C@100,200 d=D@-5,7 | bc:b>c::async cd:c>d:next:normal")
+        expect(s.revision.value).to_equal(6)
+
+    it "deletes a node together with its edges, as one undo step":
+        # @req REQ-SSPEC-LIB
+        step("Delete the node both edges touch, then undo once")
+        val s = run(opened(BASE), SdnGraphCommand.DeleteNode(id: "b"))
+        expect(shape_of(s)).to_equal("a=A@0,0 c=C@100,200 |")
+        expect(shape_of(sdn_session_undo(s, s.revision).unwrap())).to_equal(START)
+
+    it "moves and aligns a group":
+        # @req REQ-SSPEC-LIB
+        step("Move two nodes by (10, -20), align all three left, then top")
+        var s = run(opened(BASE), SdnGraphCommand.MoveNodesBy(ids: ["a", "b"], distance: at(10, -20)))
+        expect(shape_of(s)).to_start_with("a=A@10,-20 b=B@310,30 c=C@100,200 |")
+        s = run(s, SdnGraphCommand.AlignNodes(ids: ["b", "c"], side: SdnGraphSide.Left))
+        expect(shape_of(s)).to_start_with("a=A@10,-20 b=B@100,30 c=C@100,200 |")
+        s = run(s, SdnGraphCommand.AlignNodes(ids: ["a", "b", "c"], side: SdnGraphSide.Top))
+        expect(shape_of(s)).to_start_with("a=A@10,-20 b=B@100,-20 c=C@100,-20 |")
+
+    it "forgets the oldest undo step after the limit":
+        step("Move a node 101 times, undo until refused")
+        var s = opened(BASE)
+        for x in 1..102:
+            s = run(s, SdnGraphCommand.MoveNode(id: "a", at: at(x, 0)))
+        var undone = 0
+        while s.undo_stack.len() > 0:
+            s = sdn_session_undo(s, s.revision).unwrap()
+            undone = undone + 1
+        expect(undone).to_equal(100)
+        expect(shape_of(s)).to_start_with("a=A@1,0 ")
+        expect(sdn_session_save(s)).to_contain("    a, A, , , , 1, 0\n")
+
+    it "refuses bad commands with a typed error and changes nothing":
+        # @req REQ-SSPEC-LIB
+        step("Send one command per error to an unchanged session")
+        val s = opened(BASE)
+        val now = s.revision
+        val p = at(0, 0)
+        expect(error_name(sdn_session_apply(s, SdnGraphRevision(value: 7), SdnGraphCommand.DeleteNode(id: "a")))).to_equal("stale 7 0")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.MoveNode(id: "zz", at: p)))).to_equal("unknown node zz")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.MoveNodesBy(ids: ["a", "zz"], distance: at(1, 1))))).to_equal("unknown node zz")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.RelabelNode(id: "zz", label: "")))).to_equal("unknown node zz")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.DeleteNode(id: "ab")))).to_equal("unknown node ab")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.Disconnect(id: "a")))).to_equal("unknown edge a")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.RelabelEdge(id: "a", label: "")))).to_equal("unknown edge a")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.AddNode(id: "a", label: "", at: None)))).to_equal("duplicate node a")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.Connect(id: "ab", from_id: "a", to_id: "c", label: "", kind: "")))).to_equal("duplicate edge ab")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.Connect(id: "n", from_id: "zz", to_id: "c", label: "", kind: "")))).to_equal("invalid endpoint zz")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.Connect(id: "n", from_id: "a", to_id: "yy", label: "", kind: "")))).to_equal("invalid endpoint yy")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.AddNode(id: "x,y", label: "", at: None)))).to_equal("invalid id x,y")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.AddNode(id: "", label: "", at: None)))).to_equal("invalid id ")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.RelabelNode(id: "a", label: "two\nlines")))).to_equal("invalid text")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.MoveNode(id: "a", at: at(100001, 0))))).to_equal("invalid position 100001,0")
+        expect(error_name(sdn_session_apply(s, now, SdnGraphCommand.AlignNodes(ids: [], side: SdnGraphSide.Top)))).to_equal("no target")
+        step("The session is still the one that was opened")
+        expect(shape_of(s)).to_equal(START)
+        expect(s.revision.value).to_equal(0)
+        expect(error_name(sdn_session_undo(s, now))).to_equal("nothing to undo")
+
+describe "Diagram history and selection":
+
+    it "restores exact values, one step per command":
+        # @req REQ-SSPEC-LIB
+        step("Relabel and move, then walk back and forward")
+        val s0 = opened(BASE)
+        val s1 = run(s0, SdnGraphCommand.RelabelNode(id: "c", label: "end"))
+        val s2 = run(s1, SdnGraphCommand.MoveNode(id: "c", at: at(1, 2)))
+        val u1 = sdn_session_undo(s2, s2.revision).unwrap()
+        expect(shape_of(u1)).to_equal("a=A@0,0 b=B@300,50 c=end@100,200 | ab:a>b::normal bc:b>c::async")
+        val u0 = sdn_session_undo(u1, u1.revision).unwrap()
+        expect(shape_of(u0)).to_equal(START)
+        val r1 = sdn_session_redo(u0, u0.revision).unwrap()
+        val r2 = sdn_session_redo(r1, r1.revision).unwrap()
+        expect(shape_of(r2)).to_equal("a=A@0,0 b=B@300,50 c=end@1,2 | ab:a>b::normal bc:b>c::async")
+        expect(error_name(sdn_session_redo(r2, r2.revision))).to_equal("nothing to redo")
+        step("Undo and redo count as changes, so an old revision is stale")
+        expect(r2.revision.value).to_equal(6)
+        expect(error_name(sdn_session_undo(r2, s2.revision))).to_equal("stale 2 6")
+        expect(error_name(sdn_session_redo(u0, s2.revision))).to_equal("stale 2 4")
+
+    it "forgets redo steps after a new command":
+        # @req REQ-SSPEC-LIB
+        step("Undo, edit, then try to redo")
+        val s1 = run(opened(BASE), SdnGraphCommand.DeleteNode(id: "a"))
+        val u = sdn_session_undo(s1, s1.revision).unwrap()
+        val s2 = run(u, SdnGraphCommand.RelabelNode(id: "a", label: "x"))
+        expect(error_name(sdn_session_redo(s2, s2.revision))).to_equal("nothing to redo")
+
+    it "drops selected IDs that disappear":
+        # @req REQ-SSPEC-LIB
+        step("Select two nodes and two edges, then delete one node")
+        val s = opened(BASE)
+        val picked = sdn_session_select(s, ["a", "b"], ["ab", "bc"]).unwrap()
+        expect(picked.revision.value).to_equal(0)
+        val cut = run(picked, SdnGraphCommand.DeleteNode(id: "a"))
+        expect(cut.selected_nodes).to_equal(["b"])
+        expect(cut.selected_edges).to_equal(["bc"])
+        expect(error_name(sdn_session_select(s, ["zz"], []))).to_equal("unknown node zz")
+        expect(error_name(sdn_session_select(s, [], ["zz"]))).to_equal("unknown edge zz")
+
+describe "Diagram files":
+
+    it "saves an unedited or fully undone session as it was read":
+        # @req REQ-SSPEC-LIB
+        step("Open a graph without edge IDs that names an undeclared node")
+        val source = "graph: g\n\nnodes |id, label, css, role, shape|\n    a, A, , , \n\nedges |from, to, label, css, kind|\n    a, log, , , normal\n\ncss |name, extends, target|\n\nstyles |css, key, value|\n"
+        val s = opened(source)
+        expect(shape_of(s)).to_equal("a=A@auto log=log@auto | e1:a>log::normal")
+        expect(sdn_session_save(s)).to_equal(source)
+        val edited = run(s, SdnGraphCommand.Connect(id: sdn_session_new_edge_id(s), from_id: "log", to_id: "a", label: "", kind: ""))
+        expect(sdn_session_save(sdn_session_undo(edited, edited.revision).unwrap())).to_equal(source)
+        step("The first edit writes the assigned IDs, so they stay the same")
+        val cut = run(edited, SdnGraphCommand.Disconnect(id: "e1"))
+        expect(shape_of(opened(sdn_session_save(cut)))).to_equal("a=A@auto log=log@auto | e2:log>a::normal")
+
+    it "keeps unknown text through an edit and reports what is lost":
+        # @req REQ-SSPEC-LIB
+        step("Edit a file that holds a table of another tool and a comment")
+        val s = opened("# mine\ngraph: g\na: A\n\nports |node, side|\n    a, left\n")
+        expect(s.graph.dropped).to_equal(["comment: # mine"])
+        val saved = sdn_session_save(run(s, SdnGraphCommand.RelabelNode(id: "a", label: "A2")))
+        expect(saved).to_end_with("\nports |node, side|\n    a, left\n")
+        expect(opened(saved).graph.nodes[0].label).to_equal("A2")
+
+    it "refuses files whose IDs are not unique or cannot be written":
+        # @req REQ-SSPEC-LIB
+        step("Open three broken files")
+        expect(error_name(sdn_session_open("a: A\na: B"))).to_equal("duplicate node a")
+        expect(error_name(sdn_session_open("edges |from, to, label, css, kind, id|\n    a, b, , , normal, e\n    b, a, , , normal, e"))).to_equal("duplicate edge e")
+        expect(error_name(sdn_session_open("a, b: label"))).to_equal("not storable")
+
+    it "opens and keeps stored edge IDs that a new edge could not have":
+        # @req REQ-SSPEC-LIB
+        # The reader keeps an ID cell as written, quotes included.
+        step("Open edge IDs with a comma, a bar and a leading mark, edit, save and reopen")
+        val s = opened("edges |from, to, label, css, kind, id|\n    a, b, , , normal, \"x,y\"\n    b, c, , , normal, \"p|q\"\n    c, a, , , normal, \"#z\"\n")
+        val moved = run(s, SdnGraphCommand.RelabelEdge(id: "\"x,y\"", label: "go"))
+        val cut = opened(sdn_session_save(run(moved, SdnGraphCommand.Disconnect(id: "\"p|q\""))))
+        expect(cut.graph.edges.len()).to_equal(2)
+        expect(cut.graph.edges[0].id).to_equal("\"x,y\"")
+        expect(cut.graph.edges[0].label).to_equal("go")
+        expect(cut.graph.edges[1].id).to_equal("\"#z\"")
+
+    it "creates, edits, saves, reopens and exports a diagram":
+        # @req REQ-SSPEC-LIB
+        step("Start from an empty diagram: create two nodes and connect them")
+        var s = opened("graph: demo")
+        s = run(s, SdnGraphCommand.AddNode(id: "in", label: "Read <x>", at: Some(at(0, 0))))
+        s = run(s, SdnGraphCommand.AddNode(id: "out", label: "Write", at: Some(at(300, 0))))
+        s = run(s, SdnGraphCommand.Connect(id: "flow", from_id: "in", to_id: "out", label: "R&D", kind: "async"))
+        step("Move one node, undo, redo")
+        s = run(s, SdnGraphCommand.MoveNode(id: "out", at: at(0, 200)))
+        s = sdn_session_undo(s, s.revision).unwrap()
+        expect(shape_of(s)).to_equal("in=Read <x>@0,0 out=Write@300,0 | flow:in>out:R&D:async")
+        s = sdn_session_redo(s, s.revision).unwrap()
+        step("Save and reopen: IDs, labels, positions and kind are the same")
+        val again = opened(sdn_session_save(s))
+        expect(shape_of(again)).to_equal("in=Read <x>@0,0 out=Write@0,200 | flow:in>out:R&D:async")
+        step("Export: the edge runs from (60, 48) to (60, 200)")
+        val svg = sdn_session_export_svg(again)
+        expect(svg).to_contain("data-edge=\"flow\"")
+        expect(svg).to_contain("x1=\"60\" y1=\"48\" x2=\"60\" y2=\"200\"")
+        expect(svg).to_contain(">Read &lt;x&gt;</text>")
+        expect(svg).to_contain(">R&amp;D</text>")

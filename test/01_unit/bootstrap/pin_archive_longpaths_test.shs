@@ -1,0 +1,95 @@
+#!/bin/sh
+# Acceptance test: bootstrap source pins must materialise paths longer than
+# Windows MAX_PATH.
+#
+# release/1.0.0 tracks test/fixtures/compiler/long_module_name/... (267-char
+# repo-relative path). On Windows (core.symlinks=false) the pin's
+# `git worktree add` ran without core.longpaths, failed "Filename too long",
+# and the bootstrap died with exit 70 ("could not materialise source
+# snapshot"). The fix passes `-c core.longpaths=true` on every git call that
+# writes or removes a pin/snapshot work tree, without touching the shared
+# repository config.
+#
+# Two parts:
+#   1. static: every work-tree-writing git call in bootstrap-pin-archive.shs and
+#      bootstrap-in-snapshot.shs carries core.longpaths (discriminating on any
+#      host);
+#   2. behavioural: a core.symlinks=false fixture repo whose commit holds a
+#      >250-char path is pinned by both scripts with system/global git config
+#      isolated (discriminating on Windows; core.longpaths is a no-op elsewhere).
+#
+# Usage: sh test/01_unit/bootstrap/pin_archive_longpaths_test.shs   (repo root)
+# Verdict (last line): PASS — <n> assertion(s) checked ... exit 0 / FAIL — ... exit 1
+set -u
+
+pin=scripts/bootstrap/bootstrap-pin-archive.shs
+snap=scripts/bootstrap/bootstrap-in-snapshot.shs
+repo=$(pwd -P)
+fail=0
+checks=0
+note() { echo "FAIL: $*"; fail=1; }
+
+# --- 1. static ------------------------------------------------------------
+for f in "$pin" "$snap"; do
+    [ -f "$f" ] || { echo "FAIL — $f not found (run from repo root)"; exit 1; }
+    lines=$(grep -nE 'git .*(worktree (add|remove)|sparse-checkout|submodule update|checkout -q --detach)' "$f" |
+        grep -vE '^[0-9]+:[[:space:]]*#|echo ' |
+        # $pw_child sets `config --local core.longpaths true` before its checkout;
+        # $st_repo is the snapshot script's own short-path selftest fixture.
+        grep -vE '"\$pw_child"|"\$st_repo"')
+    [ -n "$lines" ] || note "$f: no work-tree-writing git call found"
+    old_ifs=$IFS; IFS='
+'
+    for l in $lines; do
+        checks=$((checks + 1))
+        case "$l" in
+            *"-c core.longpaths=true"*) ;;
+            *) note "$f:${l%%:*} work-tree git call lacks -c core.longpaths=true" ;;
+        esac
+    done
+    IFS=$old_ifs
+done
+
+# --- 2. behavioural ---------------------------------------------------------
+root=$(mktemp -d) || { echo "FAIL — mktemp"; exit 1; }
+trap 'rm -rf "$root"' EXIT
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+seg=a_directory_name_that_makes_this_fixture_path_long_enough_for_max_path
+long="d/$seg/$seg/$seg/$seg/last.spl"
+host="$root/host"
+git init -q "$host" &&
+    git -C "$host" config user.email fixture@example.invalid &&
+    git -C "$host" config user.name Fixture &&
+    git -C "$host" config core.symlinks false &&
+    printf 'hi\n' > "$host/README.md" &&
+    git -C "$host" add README.md &&
+    blob=$(printf 'fn main():\n    pass\n' | git -C "$host" hash-object -w --stdin) &&
+    git -C "$host" update-index --add --cacheinfo "100644,$blob,$long" &&
+    git -C "$host" commit -qm fixture || { echo "FAIL — could not build fixture repo"; exit 1; }
+sha=$(git -C "$host" rev-parse HEAD)
+
+checks=$((checks + 2))
+out=$(sh "$pin" "$host" HEAD "$root/pins" 2>"$root/pin.err")
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    note "bootstrap-pin-archive.shs rc=$rc: $(tail -n 3 "$root/pin.err" | tr '\n' ' ')"
+else
+    [ -f "$out/$long" ] || note "pinned worktree lacks the long-path file"
+fi
+
+checks=$((checks + 2))
+wt="$root/snap-wt"
+( cd "$host" && SNAPSHOT_INNER_CMD="test -f '$long'" sh "$repo/$snap" --rev "$sha" --worktree "$wt" ) >"$root/snap.out" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    note "bootstrap-in-snapshot.shs rc=$rc: $(tail -n 3 "$root/snap.out" | tr '\n' ' ')"
+else
+    grep -q 'exited rc=0' "$root/snap.out" || note "snapshot inner check did not see the long-path file"
+fi
+
+if [ "$fail" -eq 0 ]; then
+    echo "PASS — $checks assertion(s) checked, pin/snapshot work trees materialise >MAX_PATH paths"
+    exit 0
+fi
+echo "FAIL — pin/snapshot long-path materialisation ($checks assertion(s) checked)"
+exit 1

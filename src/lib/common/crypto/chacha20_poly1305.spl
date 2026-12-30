@@ -10,7 +10,12 @@
 # Reference: RFC 7539 (ChaCha20 and Poly1305 for IETF Protocols)
 
 use std.common.crypto.chacha20.{chacha20_block, chacha20_encrypt}
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
 use std.common.crypto.poly1305.{poly1305_mac}
+
+# RFC 8439 §2.8: counter starts at 1, so at most (2^32 - 1) * 64 bytes fit
+# without wrapping the 32-bit block counter into block 0 (the Poly1305 key).
+val _CHACHA20_POLY1305_MAX_PAYLOAD_BYTES: u64 = 274877906880u64
 
 # ============================================================================
 # Result Type
@@ -24,7 +29,7 @@ enum Chacha20Poly1305Result:
 # Helpers
 # ============================================================================
 
-fn _put_le_u64(buf: [u8], val_: u64):
+fn _put_le_u64(mut buf: [u8], val_: u64):
     """Append u64 as 8 bytes little-endian."""
     buf.push((val_ & 0xFF).to_u8())
     buf.push(((val_ >> 8) & 0xFF).to_u8())
@@ -155,6 +160,8 @@ fn chacha20_poly1305_encrypt_checked(key: [u8], nonce: [u8], plaintext: [u8], aa
         return Chacha20Poly1305Result.Err("invalid key length")
     if nonce.len() != 12:
         return Chacha20Poly1305Result.Err("invalid nonce length")
+    if plaintext.len() > _CHACHA20_POLY1305_MAX_PAYLOAD_BYTES:
+        return Chacha20Poly1305Result.Err("plaintext too long")
     Chacha20Poly1305Result.Ok(data: chacha20_poly1305_encrypt(key, nonce, plaintext, aad))
 
 fn chacha20_poly1305_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8]:
@@ -168,6 +175,12 @@ fn chacha20_poly1305_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8])
 
     Returns: ciphertext || 16-byte Poly1305 tag.
     """
+    if key.len() != 32:
+        panic("invalid key length")
+    if nonce.len() != 12:
+        panic("invalid nonce length")
+    if plaintext.len() > _CHACHA20_POLY1305_MAX_PAYLOAD_BYTES:
+        panic("plaintext too long")
     # Generate Poly1305 one-time key from block 0
     val poly_key = _generate_poly1305_key(key, nonce)
 
@@ -215,6 +228,8 @@ fn chacha20_poly1305_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8]
         return Chacha20Poly1305Result.Err("invalid key length")
     if nonce.len() != 12:
         return Chacha20Poly1305Result.Err("invalid nonce length")
+    if ciphertext.len() > _CHACHA20_POLY1305_MAX_PAYLOAD_BYTES:
+        return Chacha20Poly1305Result.Err("ciphertext too long")
 
     # Generate Poly1305 one-time key from block 0
     val poly_key = _generate_poly1305_key(key, nonce)
@@ -223,14 +238,8 @@ fn chacha20_poly1305_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8]
     val mac_data = _build_mac_data(aad, ciphertext)
     val expected_tag = poly1305_mac(poly_key, mac_data)
 
-    # Constant-time tag comparison
-    var diff: u8 = 0
-    var i: u64 = 0
-    while i < 16:
-        diff = diff | (expected_tag[i] ^ tag[i])
-        i = i + 1
-
-    if diff != 0:
+    # Constant-time tag comparison via shared barrier helper
+    if not constant_time_compare_bytes(expected_tag, tag):
         return Chacha20Poly1305Result.Err("authentication tag mismatch")
 
     # Decrypt with ChaCha20 starting at counter=1

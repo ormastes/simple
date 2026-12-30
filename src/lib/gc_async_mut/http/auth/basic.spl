@@ -14,29 +14,7 @@
 mod crypto.types
 
 use std.crypto.types.{crypto_text_to_bytes as text_to_bytes, crypto_bytes_to_text as bytes_to_text}
-use std.common.crypto.constant_time.{black_box}
-
-# =============================================================================
-# Internal: constant-time compare of two byte lists
-# =============================================================================
-
-# Constant-time compare two byte lists.
-# Returns true iff both have identical length AND identical contents.
-# Uses XOR-accumulate so the loop cannot be short-circuited by the optimizer.
-# Wraps the accumulator through rt_black_box at the end.
-# reason: positional http auth basic API
-fn _ct_bytes_equal(a: [u8], b: [u8]) -> bool:
-    if a.len() != b.len():
-        return false
-    var diff = 0
-    var i = 0
-    while i < a.len():
-        diff = diff | ((a[i] as i64) ^ (b[i] as i64))
-        i = i + 1
-    # black_box (wraps rt_black_box) prevents the optimizer from turning the
-    # XOR loop into an early-exit branch. The cast via == 0 does the final
-    # boolean test.
-    black_box(diff) == 0
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
 
 # =============================================================================
 # Internal: Base64 encode a raw byte list (RFC 4648 standard, with padding)
@@ -56,7 +34,7 @@ fn _b64_char(idx: i64) -> text:
 
 # Encode raw bytes to Base64 text (RFC 4648, with '=' padding)
 fn _encode_base64_bytes(bytes: [u8]) -> text:
-    var result = ""
+    var parts: [text] = []
     val len = bytes.len()
     var i = 0
     while i < len:
@@ -74,41 +52,46 @@ fn _encode_base64_bytes(bytes: [u8]) -> text:
 
         val idx1 = (b1 >> 2) & 0x3f
         val idx2 = ((b1 & 0x03) << 4) | ((b2 >> 4) & 0x0f)
-        result = result + _b64_char(idx1)
-        result = result + _b64_char(idx2)
+        parts.push(_b64_char(idx1))
+        parts.push(_b64_char(idx2))
 
         if has_b2:
             val idx3 = ((b2 & 0x0f) << 2) | ((b3 >> 6) & 0x03)
-            result = result + _b64_char(idx3)
+            parts.push(_b64_char(idx3))
         else:
-            result = result + "="
+            parts.push("=")
 
         if has_b3:
             val idx4 = b3 & 0x3f
-            result = result + _b64_char(idx4)
+            parts.push(_b64_char(idx4))
         else:
-            result = result + "="
+            parts.push("=")
 
         i = i + 3
-    result
+    parts.join("")
 
 # =============================================================================
 # Internal: Base64 decode text to byte list
 # =============================================================================
 
-# Value of a Base64 character (returns -1 for padding/invalid)
-fn _b64_val(c: text) -> i64:
-    val alpha = _b64_alphabet()
-    var i = 0
-    while i < 64:
-        if _char_at(alpha, i) == c:
-            return i
-        i = i + 1
+# Value of a Base64 byte (returns -1 for padding/invalid)
+fn _b64_byte_val(code: i64) -> i64:
+    if code >= 65 and code <= 90:
+        return code - 65
+    if code >= 97 and code <= 122:
+        return code - 71
+    if code >= 48 and code <= 57:
+        return code + 4
+    if code == 43:  # '+'
+        return 62
+    if code == 47:  # '/'
+        return 63
     -1
 
-# Decode Base64 text to raw byte list. Returns nil on invalid input.
+# Decode Base64 text to raw byte list. Returns None on invalid input or bad padding.
 fn _decode_base64_bytes(encoded: text) -> [u8]?:
-    val len = encoded.length()
+    val raw = encoded.bytes()
+    val len = raw.len()
     if len == 0:
         return []
     # Length must be multiple of 4
@@ -117,27 +100,35 @@ fn _decode_base64_bytes(encoded: text) -> [u8]?:
     var result: [u8] = []
     var i = 0
     while i < len:
-        val c1 = encoded.substring(i, i + 1)
-        val c2 = encoded.substring(i + 1, i + 2)
-        val c3 = encoded.substring(i + 2, i + 3)
-        val c4 = encoded.substring(i + 3, i + 4)
+        val b1 = (raw[i] as i64) & 0xff
+        val b2 = (raw[i + 1] as i64) & 0xff
+        val b3 = (raw[i + 2] as i64) & 0xff
+        val b4 = (raw[i + 3] as i64) & 0xff
 
-        val v1 = _b64_val(c1)
-        val v2 = _b64_val(c2)
+        val v1 = _b64_byte_val(b1)
+        val v2 = _b64_byte_val(b2)
         if v1 < 0 or v2 < 0:
+            return None
+
+        val is_pad3 = b3 == 61
+        val is_pad4 = b4 == 61
+        # Padding '=' is only allowed in the final quantum, and b3=='=' requires b4=='='
+        if (is_pad3 or is_pad4) and i + 4 < len:
+            return None
+        if is_pad3 and not is_pad4:
             return None
 
         val byte1 = ((v1 << 2) | (v2 >> 4)) & 0xff
         result.push(byte1.to_u8())
 
-        if c3 != "=":
-            val v3 = _b64_val(c3)
+        if not is_pad3:
+            val v3 = _b64_byte_val(b3)
             if v3 < 0:
                 return None
             val byte2 = ((v2 << 4) | (v3 >> 2)) & 0xff
             result.push(byte2.to_u8())
-            if c4 != "=":
-                val v4 = _b64_val(c4)
+            if not is_pad4:
+                val v4 = _b64_byte_val(b4)
                 if v4 < 0:
                     return None
                 val byte3 = (((v3 & 0x03) << 6) | v4) & 0xff
@@ -218,7 +209,7 @@ fn _split_at(bytes: [u8], pos: i64) -> tuple:
 # Resistant to timing attacks on password equality.
 # reason: positional http auth basic API
 fn http_basic_ct_verify(user: [u8], password: [u8], expected_user: [u8], expected_pw: [u8]) -> bool:
-    val user_ok = _ct_bytes_equal(user, expected_user)
-    val pw_ok = _ct_bytes_equal(password, expected_pw)
+    val user_ok = constant_time_compare_bytes(user, expected_user)
+    val pw_ok = constant_time_compare_bytes(password, expected_pw)
     # Combine without short-circuit: both branches always execute
     user_ok and pw_ok

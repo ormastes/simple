@@ -208,9 +208,22 @@ pub(super) fn eval_literal_expr(
                             .unwrap_or_else(|| v.to_display_string());
                         out.push_str(&display);
                     }
-                    FStringPart::ExprWithFormat(e, spec) => {
+                    FStringPart::DebugExpr(e) => {
                         let v = evaluate_expr(e, env, functions, classes, enums, impl_methods)?;
-                        let display = format_value_with_spec_interp(&v, spec);
+                        let is_presence = matches!(e, Expr::ExistsCheck(_));
+                        let is_declared_opt = crate::interpreter::resolve_assign_slot_type(e, env, classes)
+                            .is_some_and(|ty| matches!(ty, simple_parser::ast::Type::Optional(_)));
+                        let display = match &v {
+                            Value::Enum { enum_name, .. } if enum_name == "Option" => v.to_display_string(),
+                            Value::Nil if is_presence || is_declared_opt => "Option::None".to_string(),
+                            _ if is_presence || is_declared_opt => {
+                                let inner = try_call_fmt_method(&v, env, functions, classes, enums, impl_methods)
+                                    .unwrap_or_else(|| v.to_display_string());
+                                format!("Option::Some({inner})")
+                            }
+                            _ => try_call_fmt_method(&v, env, functions, classes, enums, impl_methods)
+                                .unwrap_or_else(|| v.to_display_string()),
+                        };
                         out.push_str(&display);
                     }
                 }
@@ -238,7 +251,7 @@ pub(super) fn eval_literal_expr(
                 for part in parts {
                     match part {
                         FStringPart::Literal(lit) => default_template.push_str(lit),
-                        FStringPart::Expr(e) => {
+                        FStringPart::Expr(e) | FStringPart::DebugExpr(e) => {
                             // Record placeholder for substitution
                             if let Expr::Identifier(id) = e {
                                 default_template.push_str(&format!("{{{}}}", id));
@@ -246,15 +259,6 @@ pub(super) fn eval_literal_expr(
                                 // For complex expressions, evaluate inline
                                 let v = evaluate_expr(e, env, functions, classes, enums, impl_methods)?;
                                 default_template.push_str(&v.to_display_string());
-                            }
-                        }
-                        FStringPart::ExprWithFormat(e, spec) => {
-                            if let Expr::Identifier(id) = e {
-                                default_template.push_str(&format!("{{{}:{}}}", id, spec));
-                            } else {
-                                let v = evaluate_expr(e, env, functions, classes, enums, impl_methods)?;
-                                let formatted = format_value_with_spec_interp(&v, spec);
-                                default_template.push_str(&formatted);
                             }
                         }
                     }
@@ -334,6 +338,9 @@ pub(super) fn eval_literal_expr(
             if let Some(enum_name) = crate::interpreter::block_enum_uninitialized_named(env, name) {
                 return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
             }
+            if !env.is_local(name) {
+                crate::interpreter::check_unlisted_selective_global(name, env)?;
+            }
             // Imported globals can change during a nested call, so refresh only
             // bindings with exact owner provenance at the point of each read.
             if let Some(val) = env.get(name) {
@@ -395,6 +402,27 @@ pub(super) fn eval_literal_expr(
                             return Ok(Some(val.clone()));
                         }
                         return Ok(Some(live.unwrap_or_else(|| val.clone())));
+                    }
+                    // Top-level frames (entry script and spec `it` bodies) carry
+                    // no GlobalScope, so `live_owned_global` returns `None`.
+                    // Prefer the executing module's own store (CURRENT_EXEC_MODULE,
+                    // else `<entry>`) over the bare-name flat map, which may hold
+                    // a same-named global updated last by an imported module.
+                    // Bug: seed_example_body_reads_same_named_list_of_import_2026-12-26.
+                    if env.scope().is_none() {
+                        let owner = crate::interpreter::CURRENT_EXEC_MODULE
+                            .with(|cell| cell.borrow().clone())
+                            .unwrap_or_else(|| Arc::from("<entry>"));
+                        if let Some(live) = crate::interpreter::owned_global(&owner, name) {
+                            return Ok(Some(live));
+                        }
+                        if let Some((target_owner, target_name)) = crate::interpreter::owner_bindings(&owner)
+                            .and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))
+                        {
+                            if let Some(live) = crate::interpreter::owned_global(&target_owner, &target_name) {
+                                return Ok(Some(live));
+                            }
+                        }
                     }
                     let live = MODULE_GLOBALS.with(|cell| cell.borrow().get(name).cloned());
                     if let Some(live) = live {
@@ -488,6 +516,18 @@ pub(super) fn eval_literal_expr(
                 }));
             }
             // Check module-level globals (for functions accessing module-level let mut variables)
+            if env.scope().is_none() {
+                let owner = crate::interpreter::CURRENT_EXEC_MODULE
+                    .with(|cell| cell.borrow().clone())
+                    .unwrap_or_else(|| Arc::from("<entry>"));
+                if let Some((target_owner, target_name)) = crate::interpreter::owner_bindings(&owner)
+                    .and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))
+                {
+                    if let Some(live) = crate::interpreter::owned_global(&target_owner, &target_name) {
+                        return Ok(Some(live));
+                    }
+                }
+            }
             let global_val = MODULE_GLOBALS.with(|cell| cell.borrow().get(name).cloned());
             if let Some(val) = global_val {
                 return Ok(Some(val));
@@ -565,254 +605,6 @@ pub(super) fn eval_literal_expr(
             ))
         }
         _ => Ok(None),
-    }
-}
-
-/// Format a Value using a Python-style format specifier (interpreter mode).
-///
-/// Supports: `.Nf` (float precision), `0Nd` (zero-padded int), `>N`/`<N`/`^N` (alignment),
-/// `.N%` (percentage), `x`/`X` (hex), `o` (octal), `b` (binary), `e`/`E` (scientific).
-fn format_value_with_spec_interp(v: &Value, spec: &str) -> String {
-    let chars: Vec<char> = spec.chars().collect();
-    let len = chars.len();
-    if len == 0 {
-        return v.to_display_string();
-    }
-
-    // Parse format spec: [[fill]align][sign][#][0][width][grouping][.precision][type]
-    let mut pos = 0;
-    let mut fill = ' ';
-    let mut align = '\0';
-    let mut _sign = '\0';
-    let mut alt_form = false;
-    let mut zero_pad = false;
-    let mut width: Option<usize> = None;
-    let mut _grouping = '\0';
-    let mut precision: Option<usize> = None;
-    let mut type_code = '\0';
-
-    // [fill]align
-    if len >= 2 && matches!(chars[1], '<' | '>' | '^' | '=') {
-        fill = chars[0];
-        align = chars[1];
-        pos = 2;
-    } else if len >= 1 && matches!(chars[0], '<' | '>' | '^' | '=') {
-        align = chars[0];
-        pos = 1;
-    }
-
-    // Sign
-    if pos < len && matches!(chars[pos], '+' | '-' | ' ') {
-        _sign = chars[pos];
-        pos += 1;
-    }
-
-    // Alt form '#'
-    if pos < len && chars[pos] == '#' {
-        alt_form = true;
-        pos += 1;
-    }
-
-    // Zero pad
-    if pos < len && chars[pos] == '0' {
-        zero_pad = true;
-        pos += 1;
-    }
-
-    // Width
-    let width_start = pos;
-    while pos < len && chars[pos].is_ascii_digit() {
-        pos += 1;
-    }
-    if pos > width_start {
-        let w: String = chars[width_start..pos].iter().collect();
-        width = w.parse().ok();
-    }
-
-    // Grouping
-    if pos < len && matches!(chars[pos], ',' | '_') {
-        _grouping = chars[pos];
-        pos += 1;
-    }
-
-    // Precision
-    if pos < len && chars[pos] == '.' {
-        pos += 1;
-        let prec_start = pos;
-        while pos < len && chars[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        if pos > prec_start {
-            let p: String = chars[prec_start..pos].iter().collect();
-            precision = p.parse().ok();
-        } else {
-            precision = Some(0);
-        }
-    }
-
-    // Type code
-    if pos < len {
-        type_code = chars[pos];
-    }
-
-    // Format the raw value
-    let raw = match type_code {
-        'f' | 'F' => {
-            let f = match v {
-                Value::Float(f) => *f,
-                Value::Int(i) => *i as f64,
-                _ => v.to_display_string().parse::<f64>().unwrap_or(0.0),
-            };
-            let prec = precision.unwrap_or(6);
-            format!("{:.prec$}", f, prec = prec)
-        }
-        'e' | 'E' => {
-            let f = match v {
-                Value::Float(f) => *f,
-                Value::Int(i) => *i as f64,
-                _ => v.to_display_string().parse::<f64>().unwrap_or(0.0),
-            };
-            let prec = precision.unwrap_or(6);
-            if type_code == 'E' {
-                format!("{:.prec$E}", f, prec = prec)
-            } else {
-                format!("{:.prec$e}", f, prec = prec)
-            }
-        }
-        'd' => {
-            let i = match v {
-                Value::Int(i) => *i,
-                Value::Float(f) => *f as i64,
-                _ => v.to_display_string().parse::<i64>().unwrap_or(0),
-            };
-            format!("{}", i)
-        }
-        'x' | 'X' => {
-            let i = match v {
-                Value::Int(i) => *i,
-                _ => v.to_display_string().parse::<i64>().unwrap_or(0),
-            };
-            let result = if type_code == 'X' {
-                format!("{:X}", i)
-            } else {
-                format!("{:x}", i)
-            };
-            if alt_form {
-                let prefix = if type_code == 'X' { "0X" } else { "0x" };
-                format!("{}{}", prefix, result)
-            } else {
-                result
-            }
-        }
-        'o' => {
-            let i = match v {
-                Value::Int(i) => *i,
-                _ => v.to_display_string().parse::<i64>().unwrap_or(0),
-            };
-            let result = format!("{:o}", i);
-            if alt_form {
-                format!("0o{}", result)
-            } else {
-                result
-            }
-        }
-        'b' => {
-            let i = match v {
-                Value::Int(i) => *i,
-                _ => v.to_display_string().parse::<i64>().unwrap_or(0),
-            };
-            let result = format!("{:b}", i);
-            if alt_form {
-                format!("0b{}", result)
-            } else {
-                result
-            }
-        }
-        '%' => {
-            let f = match v {
-                Value::Float(f) => *f,
-                Value::Int(i) => *i as f64,
-                _ => v.to_display_string().parse::<f64>().unwrap_or(0.0),
-            };
-            let prec = precision.unwrap_or(6);
-            format!("{:.prec$}%", f * 100.0, prec = prec)
-        }
-        // A float with a precision and no type code is fixed point (`.2` ==
-        // `.2f`); truncating its display text printed `3.` for 3.14159. Same
-        // rule as the runtimes' `rt_value_format_string`.
-        '\0' if precision.is_some() && matches!(v, Value::Float(_) | Value::Float32(_)) => {
-            let f = match v {
-                Value::Float32(f) => *f as f64,
-                Value::Float(f) => *f,
-                _ => 0.0,
-            };
-            format!("{:.prec$}", f, prec = precision.unwrap_or(6))
-        }
-        _ => {
-            // Default: string representation, with precision as max length
-            let s = v.to_display_string();
-            if let Some(prec) = precision {
-                if s.len() > prec {
-                    s[..prec].to_string()
-                } else {
-                    s
-                }
-            } else {
-                s
-            }
-        }
-    };
-
-    // Apply width/alignment
-    if let Some(w) = width {
-        let current_len = raw.chars().count();
-        if current_len < w {
-            let padding = w - current_len;
-            let fill_char = if zero_pad && align == '\0' { '0' } else { fill };
-            let effective_align = if align != '\0' {
-                align
-            } else if zero_pad {
-                '>'
-            } else {
-                '<'
-            };
-            match effective_align {
-                '>' => {
-                    let pad: String = std::iter::repeat_n(fill_char, padding).collect();
-                    if fill_char == '0' && (raw.starts_with('+') || raw.starts_with('-')) {
-                        let (sign, rest) = raw.split_at(1);
-                        format!("{}{}{}", sign, pad, rest)
-                    } else {
-                        format!("{}{}", pad, raw)
-                    }
-                }
-                '<' => {
-                    let pad: String = std::iter::repeat_n(fill_char, padding).collect();
-                    format!("{}{}", raw, pad)
-                }
-                '^' => {
-                    let left_pad = padding / 2;
-                    let right_pad = padding - left_pad;
-                    let left: String = std::iter::repeat_n(fill_char, left_pad).collect();
-                    let right: String = std::iter::repeat_n(fill_char, right_pad).collect();
-                    format!("{}{}{}", left, raw, right)
-                }
-                '=' => {
-                    let pad: String = std::iter::repeat_n(fill_char, padding).collect();
-                    if raw.starts_with('+') || raw.starts_with('-') {
-                        let (sign, rest) = raw.split_at(1);
-                        format!("{}{}{}", sign, pad, rest)
-                    } else {
-                        format!("{}{}", pad, raw)
-                    }
-                }
-                _ => raw,
-            }
-        } else {
-            raw
-        }
-    } else {
-        raw
     }
 }
 

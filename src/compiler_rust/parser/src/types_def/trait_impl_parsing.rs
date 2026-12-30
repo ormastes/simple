@@ -7,7 +7,7 @@
 // - Associated type parsing (declarations and implementations)
 // - Trait method parsing (abstract and default implementations)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::error::ParseError;
@@ -140,8 +140,13 @@ impl<'a> Parser<'a> {
             (None, vec![], first_type)
         };
 
+        let owner_name = match &target_type {
+            Type::Simple(name) => Some(name.as_str()),
+            Type::Generic { name, .. } => Some(name.as_str()),
+            _ => None,
+        };
         let where_clause = self.parse_where_clause()?;
-        let (associated_types, methods) = self.parse_indented_impl_body()?;
+        let (associated_types, methods) = self.parse_indented_impl_body(owner_name)?;
 
         Ok(Node::Impl(ImplBlock {
             span: self.make_span(start_span),
@@ -188,6 +193,7 @@ impl<'a> Parser<'a> {
     /// Supports empty impl blocks: `impl Trait for Type:` with no body
     pub(crate) fn parse_indented_impl_body(
         &mut self,
+        owner_name: Option<&str>,
     ) -> Result<(Vec<AssociatedTypeImpl>, Vec<FunctionDef>), ParseError> {
         self.debug_enter("parse_indented_impl_body");
 
@@ -214,6 +220,7 @@ impl<'a> Parser<'a> {
 
         let mut associated_types = Vec::new();
         let mut methods = Vec::new();
+        let mut method_aliases = Vec::new();
         let mut iterations = 0usize;
         while !self.check(&TokenKind::Dedent) && !self.is_at_end() {
             self.check_loop_limit(iterations, "parse_indented_impl_body")?;
@@ -286,45 +293,54 @@ impl<'a> Parser<'a> {
                     // Handles both 'fn' and 'me' keywords
                     self.parse_function()?
                 };
-                if let Node::Function(mut f) = item {
-                    f.visibility = visibility;
-                    // Mark as mutable if using deprecated 'var fn' syntax
-                    if is_var_fn {
-                        f.is_me_method = true;
-                    }
-                    // Add parsed decorators to the function
-                    f.decorators.extend(decorators);
+                match item {
+                    Node::Function(mut f) => {
+                        f.visibility = visibility;
+                        // Mark as mutable if using deprecated 'var fn' syntax
+                        if is_var_fn {
+                            f.is_me_method = true;
+                        }
+                        // Add parsed decorators to the function
+                        f.decorators.extend(decorators);
 
-                    // Implicit static: constructor-like names are automatically static
-                    // unless explicitly marked with 'static' (which was already handled above)
-                    // BUT: `me` methods (mutable methods) are never static, even if they have constructor names
-                    if !is_static && !f.is_me_method && is_constructor_name(&f.name) {
-                        is_static = true;
-                    }
+                        // Implicit static: constructor-like names are automatically static
+                        // unless explicitly marked with 'static' (which was already handled above)
+                        // BUT: `me` methods (mutable methods) are never static, even if they have constructor names
+                        if !is_static && !f.is_me_method && is_constructor_name(&f.name) {
+                            is_static = true;
+                        }
 
-                    // Set the is_static flag on the function
-                    f.is_static = is_static;
+                        // Set the is_static flag on the function
+                        f.is_static = is_static;
 
-                    // Auto-inject 'self' parameter for instance methods (non-static) if not present
-                    if !is_static && (f.params.is_empty() || f.params[0].name != "self") {
-                        // Inject implicit self parameter at the beginning
-                        let self_param = Parameter {
-                            span: f.span,
-                            name: "self".to_string(),
-                            ty: None, // Type is implicit (will be inferred as the impl type)
-                            default: None,
-                            mutability: crate::ast::Mutability::Immutable,
-                            inject: false,
-                            variadic: false,
-                            call_site_label: None,
-                        };
-                        f.params.insert(0, self_param);
+                        // Auto-inject 'self' parameter for instance methods (non-static) if not present
+                        if !is_static && (f.params.is_empty() || f.params[0].name != "self") {
+                            // Inject implicit self parameter at the beginning
+                            let self_param = Parameter {
+                                span: f.span,
+                                name: "self".to_string(),
+                                ty: None, // Type is implicit (will be inferred as the impl type)
+                                default: None,
+                                mutability: crate::ast::Mutability::Immutable,
+                                inject: false,
+                                variadic: false,
+                                call_site_label: None,
+                            };
+                            f.params.insert(0, self_param);
+                        }
+                        methods.push(f);
                     }
-                    methods.push(f);
+                    Node::FunctionAlias(mut fa) => {
+                        fa.visibility = visibility;
+                        fa.decorators.extend(decorators);
+                        method_aliases.push(fa);
+                    }
+                    _ => {}
                 }
             }
         }
         self.consume_dedent();
+        resolve_method_aliases(&mut methods, method_aliases, owner_name)?;
         self.debug_exit("parse_indented_impl_body");
         Ok((associated_types, methods))
     }
@@ -536,11 +552,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_trait_method_after_fn(&mut self) -> Result<FunctionDef, ParseError> {
+        self.in_name_scope(Self::parse_trait_method_after_fn_inner)
+    }
+
+    fn parse_trait_method_after_fn_inner(&mut self) -> Result<FunctionDef, ParseError> {
         let start_span = self.current.span;
 
         let name = self.expect_identifier()?;
         let (generic_params, inline_where_bounds) = self.parse_generic_params_with_where_bounds()?;
         let params = self.parse_parameters()?;
+        self.skip_is_name |= params.iter().any(|p| p.name == "skip");
 
         let return_type = if self.check(&TokenKind::Arrow) {
             self.advance();
@@ -591,4 +612,117 @@ impl<'a> Parser<'a> {
             type_bindings: HashMap::new(),
         })
     }
+}
+
+/// Resolve method aliases (`fn alias_name = target_method`) inside a class, struct,
+/// or impl block into forwarding `FunctionDef`s after all concrete methods are parsed.
+pub(crate) fn resolve_method_aliases(
+    methods: &mut Vec<FunctionDef>,
+    method_aliases: Vec<FunctionAliasDef>,
+    owner_name: Option<&str>,
+) -> Result<(), ParseError> {
+    if method_aliases.is_empty() {
+        return Ok(());
+    }
+
+    let mut concrete_by_name: HashMap<String, usize> = HashMap::new();
+    for (idx, method) in methods.iter().enumerate() {
+        concrete_by_name.insert(method.name.clone(), idx);
+    }
+
+    let mut alias_by_name: HashMap<String, usize> = HashMap::new();
+    for (idx, fa) in method_aliases.iter().enumerate() {
+        if concrete_by_name.contains_key(&fa.name) {
+            return Err(ParseError::syntax_error_with_span(
+                format!("method alias '{}' conflicts with existing method", fa.name),
+                fa.span,
+            ));
+        }
+        if alias_by_name.contains_key(&fa.name) {
+            return Err(ParseError::syntax_error_with_span(
+                format!("duplicate method alias '{}'", fa.name),
+                fa.span,
+            ));
+        }
+        alias_by_name.insert(fa.name.clone(), idx);
+    }
+
+    let mut synthesized: Vec<FunctionDef> = Vec::with_capacity(method_aliases.len());
+    for fa in &method_aliases {
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(fa.name.as_str());
+        let mut cur = fa.target.as_str();
+        while let Some(&next_idx) = alias_by_name.get(cur) {
+            if !visited.insert(cur) {
+                return Err(ParseError::syntax_error_with_span(
+                    format!("cyclic method alias '{}'", fa.name),
+                    fa.span,
+                ));
+            }
+            cur = method_aliases[next_idx].target.as_str();
+        }
+        if visited.contains(cur) {
+            return Err(ParseError::syntax_error_with_span(
+                format!("cyclic method alias '{}'", fa.name),
+                fa.span,
+            ));
+        }
+
+        let Some(&target_idx) = concrete_by_name.get(cur) else {
+            return Err(ParseError::syntax_error_with_span(
+                format!("unresolved method alias target '{}' for '{}'", cur, fa.name),
+                fa.span,
+            ));
+        };
+
+        let target_fn = &methods[target_idx];
+        let mut synth = target_fn.clone();
+        synth.name = fa.name.clone();
+        synth.span = fa.span;
+        synth.visibility = fa.visibility;
+        synth.decorators = fa.decorators.clone();
+        synth.is_abstract = false;
+
+        let args: Vec<Argument> = target_fn
+            .params
+            .iter()
+            .filter(|p| p.name != "self" && p.name != "me")
+            .map(|p| Argument::with_span(None, Expr::Identifier(p.name.clone()), fa.span))
+            .collect();
+        let generic_args: Vec<Type> = target_fn
+            .generic_params
+            .iter()
+            .map(|tp| Type::Simple(tp.clone()))
+            .collect();
+
+        let receiver_name = if target_fn.is_static {
+            owner_name.unwrap_or("Self").to_string()
+        } else {
+            target_fn
+                .params
+                .first()
+                .map(|p| p.name.as_str())
+                .filter(|n| *n == "self" || *n == "me")
+                .unwrap_or("self")
+                .to_string()
+        };
+
+        let mut call_expr = Expr::MethodCall {
+            receiver: Box::new(Expr::Identifier(receiver_name)),
+            method: cur.to_string(),
+            args,
+            generic_args,
+        };
+        if target_fn.is_async() {
+            call_expr = Expr::Await(Box::new(call_expr));
+        }
+        synth.body = Block {
+            span: fa.span,
+            statements: vec![Node::Expression(call_expr)],
+        };
+        synthesized.push(synth);
+    }
+
+    methods.extend(synthesized);
+    Ok(())
 }

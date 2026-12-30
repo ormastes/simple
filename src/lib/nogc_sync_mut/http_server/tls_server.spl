@@ -104,15 +104,15 @@ fn tls_server_config_error(config: TlsServerConfig) -> text:
 # exposes typed DER key parsing and key-pair verification.
 fn _tls_der_hex_valid(material: text) -> bool:
     val value = material.trim()
-    if value.len() < 16 or value.len() % 2 != 0 or not value.starts_with("30"):
+    if value.byte_len() < 16 or value.byte_len() % 2 != 0 or not value.starts_with("30"):
         return false
-    val hex_digits = "0123456789abcdefABCDEF"
-    var idx = 0
-    while idx < value.len():
-        val ch = value[idx]
-        if not hex_digits.contains(ch):
+    for raw_b in value.bytes():
+        val b = raw_b as i64
+        val is_digit = b >= 48 and b <= 57
+        val is_upper = b >= 65 and b <= 70
+        val is_lower = b >= 97 and b <= 102
+        if not is_digit and not is_upper and not is_lower:
             return false
-        idx = idx + 1
     true
 
 # =============================================================================
@@ -136,22 +136,33 @@ fn alpn_negotiate(client_list: [text], server_prefs: [text]) -> text:
 fn alpn_from_extension_hex(data_hex: text) -> [text]:
     var protocols: [text] = []
     val data_len = data_hex.byte_len()
-    if data_len < 4:
+    if data_len < 4 or data_len % 2 != 0:
         return protocols
-    # bytes 0-1: ProtocolNameList total length (big-endian) — skip
+    val list_hi = _hex_char_val(data_hex.substring(0, 1))
+    val list_lo = _hex_char_val(data_hex.substring(1, 2))
+    val list_hi2 = _hex_char_val(data_hex.substring(2, 3))
+    val list_lo2 = _hex_char_val(data_hex.substring(3, 4))
+    if list_hi < 0 or list_lo < 0 or list_hi2 < 0 or list_lo2 < 0:
+        return protocols
+    val list_bytes = (list_hi * 16 + list_lo) * 256 + (list_hi2 * 16 + list_lo2)
+    val list_end = 4 + list_bytes * 2
+    if list_bytes == 0 or list_end > data_len:
+        return protocols
     var offset = 4  # 4 hex chars = 2 bytes
-    while offset + 2 <= data_len:
-        val name_len_hex = data_hex.substring(offset, offset + 2)
-        var name_len: i64 = 0
-        val hi_ch = name_len_hex.substring(0, 1)
-        val lo_ch = name_len_hex.substring(1, 2)
-        name_len = _hex_char_val(hi_ch) * 16 + _hex_char_val(lo_ch)
+    while offset + 2 <= list_end:
+        val hi = _hex_char_val(data_hex.substring(offset, offset + 1))
+        val lo = _hex_char_val(data_hex.substring(offset + 1, offset + 2))
+        if hi < 0 or lo < 0:
+            return []
+        val name_len = hi * 16 + lo
         offset = offset + 2
-        if name_len == 0:
-            break
+        if name_len == 0 or offset + name_len * 2 > list_end:
+            return []
         val name_hex = data_hex.substring(offset, offset + name_len * 2)
         offset = offset + name_len * 2
         protocols.push(_hex_to_ascii(name_hex))
+    if offset != list_end:
+        return []
     return protocols
 
 fn _hex_char_val(ch: text) -> i64:
@@ -171,21 +182,23 @@ fn _hex_char_val(ch: text) -> i64:
     if ch == "d" or ch == "D": return 13
     if ch == "e" or ch == "E": return 14
     if ch == "f" or ch == "F": return 15
-    return 0
+    return -1
 
 fn _hex_to_ascii(hex: text) -> text:
     val printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-    var result = ""
+    var parts: [text] = []
     var i: i64 = 0
     while i + 1 < hex.len():
-        val hi = _hex_char_val(hex[i])
-        val lo = _hex_char_val(hex[i + 1])
+        val hi = _hex_char_val(hex.char_at(i))
+        val lo = _hex_char_val(hex.char_at(i + 1))
+        if hi < 0 or lo < 0:
+            break
         val code = hi * 16 + lo
         # Only include printable ASCII (code 32..126, index 0..94 in printable)
         if code >= 32 and code <= 126:
-            result = "{result}{printable[code - 32]}"
+            parts.push(printable[code - 32])
         i = i + 2
-    return result
+    return parts.join("")
 
 # =============================================================================
 # TlsServerConn — wraps a TcpStream after (or without) TLS handshake
@@ -202,7 +215,7 @@ class TlsServerConn:
     error: text
 
 fn tls_conn_is_h2(conn: TlsServerConn) -> bool:
-    conn.negotiated_protocol == "h2"
+    conn.tls_active and conn.error == "" and conn.negotiated_protocol == "h2"
 
 fn tls_conn_is_http1(conn: TlsServerConn) -> bool:
     val p = conn.negotiated_protocol

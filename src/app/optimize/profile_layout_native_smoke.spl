@@ -9,9 +9,8 @@ use app.compile.native_profile_counter_runtime.{
     native_profile_counter_runtime_snapshot_from_text
 }
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
-use std.nogc_sync_mut.io.file_ops.{file_read_text, file_size, file_write}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_text, file_size, secure_temp_dir}
 use std.nogc_sync_mut.io.process_ops.{process_run}
-use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use app.optimize.profile_layout_cli.{
     ProfileLayoutNativeEvidence,
@@ -42,8 +41,16 @@ struct ProfileLayoutRepresentativeEvidence:
     diagnostic_count: i64
     diagnostics: [text]
 
-fn _profile_layout_shell(command: text) -> (text, text, i64):
-    process_run("/bin/sh", ["-c", command])
+fn _profile_layout_native_smoke_root(work_dir: text, prefix: text) -> text:
+    if work_dir != "":
+        if work_dir.contains("\0"):
+            return ""
+        val _created = dir_create_all(work_dir)
+        return work_dir
+    val made = secure_temp_dir("/tmp", prefix)
+    if made.is_err():
+        return ""
+    made.unwrap()
 
 pub fn profile_layout_native_smoke_source_text() -> text:
     [
@@ -81,7 +88,7 @@ fn _profile_layout_native_smoke_measure_ms(binary_path: text, iterations: i64) -
     val start = time_now_unix_micros()
     var i = 0
     while i < iterations:
-        val (_, _, exit_code) = _profile_layout_shell(binary_path + " >/dev/null 2>&1")
+        val (_, _, exit_code) = process_run(binary_path, [])
         if exit_code != 0:
             return 0
         i = i + 1
@@ -105,19 +112,38 @@ fn _profile_layout_native_smoke_mangled_symbol_order(symbol_order_text: text) ->
     lines.join("\n") + "\n"
 
 fn _profile_layout_native_smoke_compile_c(c_path: text, binary_path: text, symbol_order_path: text) -> i64:
-    var order_flags = ""
+    var args: [text] = ["-std=c++20", "-O2"]
     if symbol_order_path != "":
-        order_flags = "-fuse-ld=lld -Wl,--symbol-ordering-file=" + symbol_order_path + " "
-    val (_, _, exit_code) = _profile_layout_shell("clang++ -std=c++20 -O2 " + order_flags + c_path + " -o " + binary_path + " -lpthread -ldl -lm >/dev/null 2>&1")
+        args.push("-fuse-ld=lld")
+        args.push("-Wl,--symbol-ordering-file=" + symbol_order_path)
+    args.push(c_path)
+    args.push("-o")
+    args.push(binary_path)
+    args.push("-lpthread")
+    args.push("-ldl")
+    args.push("-lm")
+    val (_, _, exit_code) = process_run("clang++", args)
     exit_code
 
 fn _profile_layout_native_smoke_matching_symbols(binary_path: text) -> text:
-    val (out, _, _) = _profile_layout_shell("nm -an " + binary_path + " 2>/dev/null | grep -E '(_ZL8dispatchv|_ZL5parsev|_ZL4rarev)' || true")
-    out
+    val (out, _, code) = process_run("nm", ["-an", binary_path])
+    if code != 0:
+        return ""
+    var matched: [text] = []
+    for line in out.split("\n"):
+        if line.contains("_ZL8dispatchv") or line.contains("_ZL5parsev") or line.contains("_ZL4rarev"):
+            matched.push(line)
+    matched.join("\n")
 
 fn _profile_layout_native_smoke_profile_counter_symbol_count(binary_path: text) -> i64:
-    val (out, _, _) = _profile_layout_shell("nm -an " + binary_path + " 2>/dev/null | grep -c '__simple_profile' || true")
-    out.trim().to_int() ?? -1
+    val (out, _, code) = process_run("nm", ["-an", binary_path])
+    if code != 0:
+        return -1
+    var count: i64 = 0
+    for line in out.split("\n"):
+        if line.contains("__simple_profile"):
+            count = count + 1
+    count
 
 pub fn profile_layout_representative_c_source_text() -> text:
     [
@@ -157,8 +183,7 @@ pub fn profile_layout_representative_manifest_text() -> text:
     profile_layout_native_smoke_manifest_text()
 
 pub fn profile_layout_native_smoke_run(work_dir: text, iterations: i64) -> ProfileLayoutNativeEvidence:
-    val root = if work_dir == "": "/tmp/simple_profile_layout_native_smoke_" + getpid().to_string() else: work_dir
-    val _created = dir_create_all(root)
+    val root = _profile_layout_native_smoke_root(work_dir, "simple-layout-smoke-")
     val source_path = root + "/demo.spl"
     val baseline_c_path = root + "/baseline.cpp"
     val optimized_c_path = root + "/optimized.cpp"
@@ -170,14 +195,14 @@ pub fn profile_layout_native_smoke_run(work_dir: text, iterations: i64) -> Profi
     val source_text = profile_layout_native_smoke_source_text()
     val manifest_text = profile_layout_native_smoke_manifest_text()
     val profile_text = profile_layout_native_smoke_profile_text()
-    file_write(source_path, source_text)
+    val _wrote_src = if root != "": file_atomic_write(source_path, source_text) else: false
 
     val section_map = profile_layout_build_artifact(manifest_text, profile_text, "simple-c-section-map", 4096, 8192, 500, 2)
-    if section_map.status == "ok":
-        file_write(section_map_path, section_map.manifest_text)
+    if root != "" and section_map.status == "ok":
+        val _wrote_sec = file_atomic_write(section_map_path, section_map.manifest_text)
     val symbol_order = profile_layout_build_artifact(manifest_text, profile_text, "native-symbol-order", 4096, 8192, 500, 2)
-    if symbol_order.status == "ok":
-        file_write(symbol_order_path, _profile_layout_native_smoke_mangled_symbol_order(symbol_order.manifest_text))
+    if root != "" and symbol_order.status == "ok":
+        val _wrote_ord = file_atomic_write(symbol_order_path, _profile_layout_native_smoke_mangled_symbol_order(symbol_order.manifest_text))
 
     # Feed the same .sprof records into the JIT hotspot bridge so the smoke
     # exercises the production sprof -> JIT plan path alongside layout.
@@ -185,11 +210,11 @@ pub fn profile_layout_native_smoke_run(work_dir: text, iterations: i64) -> Profi
     print "[profile-layout-smoke] jit-hotspot-candidates: {jit_hotspots.len()}"
 
     val generated_c = llvm_direct_minimal_c_source_from_simple(source_path)
-    file_write(baseline_c_path, generated_c)
+    val _wrote_base = if root != "": file_atomic_write(baseline_c_path, generated_c) else: false
     val mapped = native_layout_apply_c_section_map(generated_c, section_map.manifest_text, section_map.status == "ok")
-    file_write(optimized_c_path, mapped.c_source)
-    val baseline_exit = _profile_layout_native_smoke_compile_c(baseline_c_path, baseline_path, "")
-    val optimized_exit = _profile_layout_native_smoke_compile_c(optimized_c_path, optimized_path, symbol_order_path)
+    val _wrote_opt = if root != "": file_atomic_write(optimized_c_path, mapped.c_source) else: false
+    val baseline_exit = if root != "" and _wrote_base: _profile_layout_native_smoke_compile_c(baseline_c_path, baseline_path, "") else: 1
+    val optimized_exit = if root != "" and _wrote_opt: _profile_layout_native_smoke_compile_c(optimized_c_path, optimized_path, symbol_order_path) else: 1
 
     val baseline_ms = if baseline_exit == 0: _profile_layout_native_smoke_measure_ms(baseline_path, iterations) else: 0
     val optimized_ms = if optimized_exit == 0: _profile_layout_native_smoke_measure_ms(optimized_path, iterations) else: 0
@@ -215,8 +240,7 @@ pub fn profile_layout_native_smoke_run(work_dir: text, iterations: i64) -> Profi
     )
 
 pub fn profile_layout_representative_full_flow_run(work_dir: text, iterations: i64) -> ProfileLayoutRepresentativeEvidence:
-    val root = if work_dir == "": "/tmp/simple_profile_layout_representative_" + getpid().to_string() else: work_dir
-    val _created = dir_create_all(root)
+    val root = _profile_layout_native_smoke_root(work_dir, "simple-layout-repr-")
     val manifest_text = profile_layout_representative_manifest_text()
     val generated_c = profile_layout_representative_c_source_text()
     val baseline_c_path = root + "/representative.baseline.cpp"
@@ -230,12 +254,12 @@ pub fn profile_layout_representative_full_flow_run(work_dir: text, iterations: i
     val section_map_path = root + "/representative.layout.h"
     val symbol_order_path = root + "/representative.symbol-order"
 
-    file_write(baseline_c_path, generated_c)
+    val _wrote_base = if root != "": file_atomic_write(baseline_c_path, generated_c) else: false
     val instrumented = native_profile_counter_instrument_c_source(generated_c, true)
-    file_write(profile_c_path, instrumented.c_source)
-    val profile_compile_exit = _profile_layout_native_smoke_compile_c(profile_c_path, profile_path, "")
+    val _wrote_prof = if root != "": file_atomic_write(profile_c_path, instrumented.c_source) else: false
+    val profile_compile_exit = if root != "" and _wrote_prof: _profile_layout_native_smoke_compile_c(profile_c_path, profile_path, "") else: 1
     val profile_run_exit = if profile_compile_exit == 0:
-        val (_, _, exit_code) = _profile_layout_shell("SIMPLE_PROFILE_COUNTER_SNAPSHOT=" + snapshot_path + " " + profile_path + " >/dev/null 2>&1")
+        val (_, _, exit_code) = process_run("env", ["SIMPLE_PROFILE_COUNTER_SNAPSHOT=" + snapshot_path, profile_path])
         exit_code
     else:
         1
@@ -256,16 +280,16 @@ pub fn profile_layout_representative_full_flow_run(work_dir: text, iterations: i
     val loaded_profile = sprof_load_profile_text(profile_text, "representative-native", "layout-full-flow")
 
     val section_map = profile_layout_build_artifact(manifest_text, profile_text, "simple-c-section-map", 4096, 8192, 500, 2)
-    if section_map.status == "ok":
-        file_write(section_map_path, section_map.manifest_text)
+    if root != "" and section_map.status == "ok":
+        val _wrote_sec = file_atomic_write(section_map_path, section_map.manifest_text)
     val symbol_order = profile_layout_build_artifact(manifest_text, profile_text, "native-symbol-order", 4096, 8192, 500, 2)
-    if symbol_order.status == "ok":
-        file_write(symbol_order_path, _profile_layout_native_smoke_mangled_symbol_order(symbol_order.manifest_text))
+    if root != "" and symbol_order.status == "ok":
+        val _wrote_ord = file_atomic_write(symbol_order_path, _profile_layout_native_smoke_mangled_symbol_order(symbol_order.manifest_text))
 
     val mapped = native_layout_apply_c_section_map(generated_c, section_map.manifest_text, section_map.status == "ok")
-    file_write(optimized_c_path, mapped.c_source)
-    val baseline_exit = _profile_layout_native_smoke_compile_c(baseline_c_path, baseline_path, "")
-    val optimized_exit = _profile_layout_native_smoke_compile_c(optimized_c_path, optimized_path, symbol_order_path)
+    val _wrote_opt = if root != "": file_atomic_write(optimized_c_path, mapped.c_source) else: false
+    val baseline_exit = if root != "" and _wrote_base: _profile_layout_native_smoke_compile_c(baseline_c_path, baseline_path, "") else: 1
+    val optimized_exit = if root != "" and _wrote_opt: _profile_layout_native_smoke_compile_c(optimized_c_path, optimized_path, symbol_order_path) else: 1
     val baseline_ms = if baseline_exit == 0: _profile_layout_native_smoke_measure_ms(baseline_path, iterations) else: 0
     val optimized_ms = if optimized_exit == 0: _profile_layout_native_smoke_measure_ms(optimized_path, iterations) else: 0
     val baseline_size = if baseline_exit == 0: file_size(baseline_path) else: 0

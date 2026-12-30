@@ -1,0 +1,72 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter invokes user-written __eq__ on a class for == and !=
+
+Reproducer for `interp_ignores_user_written_eq_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_class_eq(src: text) -> text:
+    val module = parse_full_frontend(src, "class_user_eq_repro.spl", "class_user_eq_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("class_user_eq_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "Reproducer: interp_ignores_user_written_eq_2026-12-24":
+    it "invokes inline class __eq__ for == and !=":
+        val src = """
+class Ev:
+    k: i64
+    n: i64
+    fn __eq__(o: Ev) -> bool:
+        self.k == o.k
+
+fn main() -> text:
+    val a = Ev(k: 1, n: 5)
+    val b = Ev(k: 1, n: 6)
+    val c = Ev(k: 2, n: 5)
+    val eq_same = a == b
+    val ne_same = a != b
+    val eq_diff = a == c
+    val ne_diff = a != c
+    "{eq_same} {ne_same} {eq_diff} {ne_diff}"
+"""
+        expect(run_hir_class_eq(src)).to_equal("str:true false false true")
+
+    it "invokes impl-block class __eq__ and Some(Class) == Some(Class)":
+        val src = """
+class EvImpl:
+    k: i64
+    n: i64
+
+impl EvImpl:
+    fn __eq__(o: EvImpl) -> bool:
+        self.k == o.k
+
+fn main() -> text:
+    val a = EvImpl(k: 7, n: 1)
+    val b = EvImpl(k: 7, n: 2)
+    val direct_eq = a == b
+    val direct_ne = a != b
+    val o1: EvImpl? = Some(a)
+    val o2: EvImpl? = Some(b)
+    val opt_eq = o1 == o2
+    val opt_ne = o1 != o2
+    "{direct_eq} {direct_ne} {opt_eq} {opt_ne}"
+"""
+        expect(run_hir_class_eq(src)).to_equal("str:true false true false")

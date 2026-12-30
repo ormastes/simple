@@ -1,0 +1,76 @@
+"""Prevention spec for http_failed_worker_message_has_no_error_text_2026-12-26.
+
+Verifies the non-blocking ThreadHandle.error() / rt_thread_error(handle) contract:
+- returns "" while a worker thread is still running without blocking
+- returns "" after a worker completes normally
+- returns the worker error text on panic, index-out-of-bounds, and divide-by-zero
+  without raising into the caller
+- returns "" after free() and for invalid handles
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.concurrent.thread.{ThreadHandle, thread_spawn, thread_sleep}
+use std.nogc_sync_mut.concurrent.channel.{channel_new}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+fn wait_done(h: ThreadHandle):
+    val limit = current_time_ms() + 3000
+    while not h.is_done() and current_time_ms() < limit:
+        thread_sleep(5)
+    expect(h.is_done()).to_equal(true)
+
+describe "ThreadHandle.error() non-blocking contract":
+    it "returns empty text while running and after clean completion":
+        val ch = channel_new()
+        var h = thread_spawn(\:
+            val _v = ch.recv()
+            42
+        )
+        # Non-blocking while worker waits on channel
+        expect(h.error()).to_equal("")
+        ch.send("go")
+        wait_done(h)
+        expect(h.error()).to_equal("")
+        val res = h.join()
+        expect(res ?? -1).to_equal(42)
+        expect(h.error()).to_equal("")
+        ch.close()
+
+    it "returns panic message without raising in the caller and clears after free":
+        var h = thread_spawn(\:
+            panic("thread_error_sentinel_panic")
+            0
+        )
+        wait_done(h)
+        val first = h.error()
+        val second = h.error()
+        expect(first.contains("thread_error_sentinel_panic")).to_equal(true)
+        expect(second).to_equal(first)
+        h.free()
+        expect(h.error()).to_equal("")
+
+    it "captures non-panic runtime errors (index out of bounds and divide by zero)":
+        var h_oob = thread_spawn(\:
+            val xs: [i64] = []
+            xs[5]
+        )
+        wait_done(h_oob)
+        val oob_err = h_oob.error()
+        expect(oob_err.len() > 0).to_equal(true)
+        h_oob.free()
+
+        var h_div = thread_spawn(\:
+            val xs: [i64] = []
+            val z = xs.len()
+            100 / z
+        )
+        wait_done(h_div)
+        val div_err = h_div.error()
+        expect(div_err.len() > 0).to_equal(true)
+        h_div.free()
+
+    it "returns empty text for invalid handles":
+        var invalid = ThreadHandle(handle: 0, joined: false, tagged_result: false)
+        expect(invalid.error()).to_equal("")
+        var negative = ThreadHandle(handle: -7, joined: false, tagged_result: false)
+        expect(negative.error()).to_equal("")

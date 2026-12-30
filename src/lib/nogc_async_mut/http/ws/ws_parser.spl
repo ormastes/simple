@@ -64,23 +64,9 @@ fn _slice_bytes(data: [u8], start: i64, count: i64) -> [u8]:
 # ============================================================================
 
 fn _xor_u8(a: i64, b: i64) -> i64:
-    var result: i64 = 0
-    var bit_value: i64 = 1
-    var va = a & 0xff
-    var vb = b & 0xff
-    var bit = 0
-    loop:
-        if bit >= 8:
-            break
-        val bit_a = va % 2
-        val bit_b = vb % 2
-        if bit_a != bit_b:
-            result = result + bit_value
-        va = va / 2
-        vb = vb / 2
-        bit_value = bit_value * 2
-        bit = bit + 1
-    return result
+    val va = a & 0xff
+    val vb = b & 0xff
+    return (va | vb) - (va & vb)
 
 # Unmask `len` bytes starting at `start` in `data` using the 4-byte `key`.
 # Returns a fresh [u8] holding the unmasked payload.
@@ -113,13 +99,13 @@ class WsFrameHeader:
     payload_len: i64
     mask_key: [u8]
 
-# Parse the WebSocket frame header starting at `offset`. Returns nil if
-# the buffer is truncated mid-header.
+# Parse the WebSocket frame header starting at `offset`. Returns None if
+# the buffer is truncated mid-header or violates RFC 6455 §5.2 length rules.
 fn ws_parse_frame_header(data: [u8], offset: i64) -> WsFrameHeader?:
-    if offset < 0:
+    if offset < 0 or offset > data.len():
         return None
     # Need at least 2 bytes for the fixed header.
-    if data.len() < offset + 2:
+    if data.len() - offset < 2:
         return None
     val b1 = data[offset]
     val b2 = data[offset + 1]
@@ -137,20 +123,24 @@ fn ws_parse_frame_header(data: [u8], offset: i64) -> WsFrameHeader?:
     if len7 < WS_LEN_EXT_16:
         payload_len = len7
     elif len7 == WS_LEN_EXT_16:
-        if data.len() < cursor + 2:
+        if data.len() - cursor < 2:
             return None
         payload_len = _read_u16_be(data, cursor)
         cursor = cursor + 2
     else:
         # len7 == WS_LEN_EXT_64
-        if data.len() < cursor + 8:
+        if data.len() - cursor < 8:
             return None
-        payload_len = _read_u64_be(data, cursor)
+        # RFC 6455 §5.2: high bit of 64-bit extended length MUST be 0.
+        if (data[cursor] & 0x80) != 0:
+            payload_len = -1
+        else:
+            payload_len = _read_u64_be(data, cursor)
         cursor = cursor + 8
 
     var mask_key: [u8] = []
     if masked:
-        if data.len() < cursor + WS_MASK_KEY_LEN:
+        if data.len() - cursor < WS_MASK_KEY_LEN:
             return None
         mask_key = _slice_bytes(data, cursor, WS_MASK_KEY_LEN)
         cursor = cursor + WS_MASK_KEY_LEN
@@ -237,7 +227,7 @@ fn ws_parse_frame(data: [u8], offset: i64) -> WsFrame?:
         opcode: 0, masked: false, payload_offset: 0, payload_len: 0, mask_key: []
     )
     # Bounds check payload.
-    if data.len() < header.payload_offset + header.payload_len:
+    if header.payload_len < 0 or header.payload_len > data.len() - header.payload_offset:
         return None
     # Decode payload (unmask if masked).
     var payload: [u8] = []

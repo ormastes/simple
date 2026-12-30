@@ -1,0 +1,38 @@
+# @cover src/compiler_rust/compiler/src/interpreter_extern/posix_abi.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: umask restricts newly created files to owner-only permissions and restores cleanly
+
+Bug: interpreter_missing_umask_extern_2026-12-23
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.linux_agent_bootstrap_environment_v1.{
+    linux_agent_bootstrap_umask_take_v1,
+    linux_agent_bootstrap_umask_restore_v1
+}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_delete, file_exists}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, getpid, time_now_unix_micros}
+
+extern fn rt_file_mode(path: text) -> i64
+
+describe "interpreter umask extern prevention":
+    it "creates an owner-only file while 0077 is active and restores the prior umask":
+        val dir = "build/test_tmp/umask_prev_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(dir)).to_equal(true)
+        val path = dir + "/private.txt"
+        val _pre = file_delete(path)
+
+        val original = linux_agent_bootstrap_umask_take_v1()
+        val wrote = file_write(path, "owner-only\n")
+        val mode = rt_file_mode(path)
+        linux_agent_bootstrap_umask_restore_v1(original)
+
+        val restored_check = linux_agent_bootstrap_umask_take_v1()
+        linux_agent_bootstrap_umask_restore_v1(original)
+
+        expect(wrote).to_equal(true)
+        expect(file_exists(path)).to_equal(true)
+        expect(mode >= 0).to_equal(true)
+        expect((mode & 63)).to_equal(0)
+        expect(restored_check).to_equal(original)
+        val _rm = file_delete(path)

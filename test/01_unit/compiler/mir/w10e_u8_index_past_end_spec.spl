@@ -1,0 +1,40 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""Regression spec for `native_u8_index_past_end_gives_zero_2026-12-24`.
+
+Confirms Decision 36 Step 2 (commit 1522163c970): after `xs.pop()` shrinks a
+`[u8]`, reading `xs[2]` traps via `__simple_intrinsic_bounds_check` (exit 97
+in `native_program_run`) instead of silently returning 0, while valid negative
+indexes wrap and direct `extern fn rt_bytes_u8_at` preserves its legacy 0
+contract.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val U8_POP_OOB_SRC =
+    "fn main() -> i64:\n" +
+    "    var xs: [u8] = [1, 2, 3]\n" +
+    "    xs.pop()\n" +
+    "    print(\"oob=\{xs[2] as i64}\")\n" +
+    "    3\n"
+
+val U8_WRAP_AND_DIRECT_SRC =
+    "extern fn rt_bytes_u8_at(bytes: [u8], i: i64) -> i64\n" +
+    "fn main() -> i64:\n" +
+    "    var xs: [u8] = [1, 2, 3]\n" +
+    "    xs.pop()\n" +
+    "    print(\"in=\{xs[0] as i64} \{xs[1] as i64} neg=\{xs[-1] as i64} \{xs[-2] as i64} direct=\{rt_bytes_u8_at(xs, 2)}\")\n" +
+    "    3\n"
+
+describe "u8 index past end after pop in native code":
+    if host_os() != "linux":
+        skip("traps when reading past end after pop", "the link line uses Linux linker flags")
+        skip("wraps negative indexes and keeps direct rt_bytes_u8_at returning 0", "the link line uses Linux linker flags")
+    else:
+        it "traps when reading past end after pop":
+            expect(native_program_output(U8_POP_OOB_SRC, "w10e_u8_pop_oob_repro")).to_equal("exit 97 after: ")
+
+        it "wraps negative indexes and keeps direct rt_bytes_u8_at returning 0":
+            expect(native_program_output(U8_WRAP_AND_DIRECT_SRC, "w10e_u8_wrap_direct_prev")).to_equal("exit 3 after: in=1 2 neg=2 1 direct=0\n")

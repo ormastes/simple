@@ -1,0 +1,41 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Struct or list bound from unwrapped place (`h.s!`, `h.xs!`) is copied
+
+Reproducer and prevention spec for
+`native_struct_or_list_bound_from_unwrapped_place_aliases_it_2026-12-24`:
+`mir_expr_kind_may_alias_place` checked `unwrap`/`unwrap_err`/`unwrap_or` but
+missed `HirExprKind.Unwrap` (`!`), so `var s = h.s!` and `var ys = h.xs!`
+aliased `h`'s storage in native code.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val source_b7 = """
+struct Small:
+    n: i64
+class Holder:
+    s: Small?
+    xs: [i64]?
+pub fn answer(k: i64) -> i64:
+    val h = Holder(s: Some(Small(n: k + 2)), xs: Some([k, 5]))
+    var s = h.s!
+    s.n = s.n + 100
+    var ys = h.xs!
+    ys[0] = 77
+    s.n * 10000 + h.s!.n * 100 + h.xs![0]
+fn main():
+    print "{answer(0)} {answer(1)} {answer(2)} {answer(3)}"
+"""
+
+describe "Unwrapped place local copy, native":
+    if host_os() != "linux":
+        skip("copies struct and list bound from h.s! and h.xs!", "the link line uses Linux linker flags")
+    else:
+        it "does not alias h.s or h.xs when mutating locals bound with !":
+            step("Compile and run answer(0..3) mutating s = h.s! and ys = h.xs!")
+            expect(native_program_output(source_b7, "unwrap_place_alias_copy")).to_equal("1020200 1030301 1040402 1050503\n")

@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN 2026-09-02 — gates re-measured 2026-11-11 (lane ne4) on release/1.0.0 tip: core-lib-purity FAIL (34 new, grown), seed-extern-registry FAIL (145 new/148 stale, grown), sffi-v2-authority FAIL (3 sub-guards, improved), bodyless-parity partially fixed (run path green, native-build B/D divergent); rules.sdl digest/floor defect fixed in this lane; two drifted context gates recorded. Details in addendum.
+**Status:** CLOSED 2026-12-22 (`fixed`) — all 6 required static check gates (including `check-sffi-v2-authority.shs` 40/40 and `check-seed-extern-registry.shs` 2850/2850) and `parser_bodyless_block_header_parity_spec.spl` (4/4) PASS on `66bb007949a00fe3fe0f319fdeaf0973cbd8485a`; `check_gates_remaining_red_prevention_spec.spl` (4/4) PASS on the PR working tree atop `66bb007949a00fe3fe0f319fdeaf0973cbd8485a`; `bodyless_live_cli_parity` (8/8) covered by existing `rcpt_p4b_bodyless_p4_20261218`. Evidence: [goal_easy_check_gates_close_2026-12-22.md](../evidence/goal_easy_check_gates_close_2026-12-22.md).
 **Severity:** Blocking promotion — none of these may be wired push-blocking yet.
 **Path:** `bug` track.
 
@@ -256,3 +256,7 @@ Core purity and the seed registry passed in the earlier release work recorded in
 ### 2026-12-14 — SFFI authority passed
 
 All 40 active guards passed on Linux with the existing inventory limits. [Audit evidence](../../10_metrics/tracking/sffi_authority_17063.md) records each child result. Live bodyless parity remains open under TODO 1284.
+
+### 2026-12-22 — Closed (`fixed`) — Lane 9 (`work/goal-easy-check-gates-close-20261222`)
+
+Re-measured on `66bb007949a00fe3fe0f319fdeaf0973cbd8485a` (`origin/release/1.0.0`): all 6 static check gates PASS (`check-rules-sdl.shs --group quick` 10 gates, `check-core-lib-purity.shs` 1842 files 0/0, `check-interpreter-extern-registry-gap.shs` 282 symbols 0/0, `check-type-walk-constructor-parity.shs` 14 constructors 0 unprojected, `check-seed-extern-registry.shs` 2850 externs 0/0, `check-sffi-v2-authority.shs` 40/40 guards). `test/01_unit/compiler/parser/parser_bodyless_block_header_parity_spec.spl` (4/4) PASS on `66bb007949a00fe3fe0f319fdeaf0973cbd8485a`, and new prevention contract `test/01_unit/check/check_gates_remaining_red_prevention_spec.spl` (4/4) PASS on the PR working tree atop `66bb007949a00fe3fe0f319fdeaf0973cbd8485a` (not on `66bb007949a00fe3fe0f319fdeaf0973cbd8485a` itself); `bodyless_live_cli_parity` (8/8) stays covered by `rcpt_p4b_bodyless_p4_20261218`. Full table and outputs: [goal_easy_check_gates_close_2026-12-22.md](../evidence/goal_easy_check_gates_close_2026-12-22.md).

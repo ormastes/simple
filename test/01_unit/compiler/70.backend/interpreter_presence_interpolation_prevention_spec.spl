@@ -1,0 +1,67 @@
+"""Prevention spec: `{x.?}` payload rendering on Stage-2 InterpreterBackendImpl.
+
+Covers:
+1. Real fixture `test/fixtures/compiler/presence_value/report_text.spl` lowered
+   and evaluated on `InterpreterBackendImpl` (without modifying the fixture).
+2. `Some("")` preserved as empty string (not `nil`), `Some(nil)` as `nil`,
+   plain non-optional `7.?` as `7`, and `Dict.get(k).?` present/absent.
+3. Struct, class, enum, and nested optional fields with `.?` in interpolation.
+
+Bug: presence_value_in_string_wrong_on_stage2_interpreter_and_seed_2026-12-23
+@req: REQ-SSPEC-COMPILER
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendError, BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val OB = "{"
+val CB = "}"
+
+fn interp_text(src: text) -> text:
+    val file = "testdata/presence_interp_prev.spl"
+    val parsed = parse_full_frontend(src, file, "presence_interp_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "interpreter presence interpolation prevention":
+    it "evaluates the real report_text.spl functions to PRESENT 5, ABSENT nil, TEXT nil":
+        val fx = file_read("test/fixtures/compiler/presence_value/report_text.spl")
+        expect(fx).to_contain("PRESENT " + OB + "a.?" + CB)
+        val src = "fn pick(have: bool) -> i64?:\n    if have: 5 else: nil\n" +
+            "fn word(have: bool) -> text?:\n    if have: \"abc\" else: nil\n" +
+            "fn main() -> text:\n    val a = pick(true)\n    val b = pick(false)\n    val c = word(false)\n    val d = word(true)\n    \"PRESENT " + OB + "a.?" + CB + " / ABSENT " + OB + "b.?" + CB + " / TEXT " + OB + "c.?" + CB + " / SOME " + OB + "d.?" + CB + "\"\n"
+        expect(interp_text(src)).to_equal("PRESENT 5 / ABSENT nil / TEXT nil / SOME abc")
+
+    it "preserves Some(\"\") as empty string while treating Some(nil), \"\", and missing dict key as nil":
+        val src = "fn main() -> text:\n" +
+            "    val se: text? = Some(\"\")\n" +
+            "    val sn: i64? = Some(nil)\n" +
+            "    val plain = 7\n" +
+            "    var m: Dict<text, i64> = " + OB + CB + "\n" +
+            "    m[\"k\"] = 3\n" +
+            "    \"[" + OB + "se.?" + CB + "] " + OB + "sn.?" + CB + " " + OB + "plain.?" + CB + " " + OB + "m.get(\"k\").?" + CB + " " + OB + "m.get(\"q\").?" + CB + "\"\n"
+        expect(interp_text(src)).to_equal("[] nil 7 3 nil")
+
+    it "renders struct field, class, and enum optional payloads with .?":
+        val src = "struct P:\n    x: i64\n" +
+            "class H:\n    slot: i64?\n    name: text?\n" +
+            "enum Color:\n    Red\n    Green\n" +
+            "fn main() -> text:\n" +
+            "    val o = H(slot: Some(0), name: nil)\n" +
+            "    val p: P? = Some(P(x: 1))\n" +
+            "    val p0: P? = None\n" +
+            "    val c: Color? = Some(Color.Green)\n" +
+            "    val c0: Color? = None\n" +
+            "    \"" + OB + "o.slot.?" + CB + " " + OB + "o.name.?" + CB + " " + OB + "p.?" + CB + " " + OB + "p0.?" + CB + " " + OB + "c.?" + CB + " " + OB + "c0.?" + CB + "\"\n"
+        expect(interp_text(src)).to_equal("0 nil <P> nil Color::Green nil")

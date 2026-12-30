@@ -1,0 +1,96 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/10.frontend/core/_ParserStmt/match_type_pattern.spl
+# Bug: interp_none_arm_first_nested_or_untyped_forms_wrong_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Reproducer for the six remaining `None`-arm-first match forms in the self-hosted
+HIR interpreter:
+1. `case None | nil:` over `Some(4)`
+2. `case (None, y):` over `(Some(1), 2)`
+3. untyped parameter `fn f(p)` given bare `5`
+4. `case Some(None):` before `case Some(Some(x)):` over `Some(Some(4))`
+5. `val q: i64? = 5` with `case None:` before `case Some(x):`
+6. `case None if g:` with `g = true` over `Some(4)`
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_none_first(src: text) -> text:
+    val module = parse_full_frontend(src, "naf_nested_repro.spl", "naf_nested_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("naf_nested_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: None arm first in nested, or-, untyped, bare-value and guarded forms":
+    it "takes the Some arm for case None | nil over Some(4)":
+        val src = """fn main() -> text:
+    val p = Some(4)
+    match p:
+        case None | nil: "none"
+        case Some(x): "some"
+"""
+        expect(run_none_first(src)).to_equal("str:some")
+
+    it "takes the Some arm for case (None, y) over (Some(1), 2)":
+        val src = """fn main() -> text:
+    val p = (Some(1), 2)
+    match p:
+        case (None, y): "none"
+        case (Some(x), y): "some"
+"""
+        expect(run_none_first(src)).to_equal("str:some")
+
+    it "takes the Some arm for an untyped parameter given a bare 5":
+        val src = """fn f(p) -> text:
+    match p:
+        case None: "none"
+        case Some(x): "some"
+fn main() -> text:
+    f(5)
+"""
+        expect(run_none_first(src)).to_equal("str:some")
+
+    it "takes the Some(Some(x)) arm when Some(None) is written first":
+        val src = """fn main() -> text:
+    val p = Some(Some(4))
+    match p:
+        case Some(None): "some-none"
+        case Some(Some(x)): "some-some"
+        case None: "none"
+"""
+        expect(run_none_first(src)).to_equal("str:some-some")
+
+    it "takes the Some arm for a bare value in a declared optional":
+        val src = """fn main() -> text:
+    val q: i64? = 5
+    match q:
+        case None: "none"
+        case Some(x): "some"
+"""
+        expect(run_none_first(src)).to_equal("str:some")
+
+    it "takes the Some arm for a guarded None arm over Some(4)":
+        val src = """fn main() -> text:
+    val p = Some(4)
+    val g = true
+    match p:
+        case None if g: "none"
+        case Some(x): "some"
+        case _: "other"
+"""
+        expect(run_none_first(src)).to_equal("str:some")

@@ -1,0 +1,54 @@
+# Startup-only file loader for protected machine server policy and optional
+# narrowing user policy. Absent machine policy defaults to all-denied; any
+# malformed, symlinked, or unreadable policy file fails closed.
+use std.common.config_core.server_policy_types_v1.*
+use std.common.contracts.orchestration.server_policy_codec_v1.*
+use std.nogc_sync_mut.io.file_ops.{
+    file_exists, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
+
+pub struct ServerPolicyLoadHooksV1:
+    exists_fn: fn(text) -> bool
+    is_regular_fn: fn(text) -> bool
+    read_fn: fn(text) -> Result<text, text>
+
+fn _server_policy_read_optional_v1(path: text, hooks: ServerPolicyLoadHooksV1,
+        err_tag: text) -> Result<ServerMachinePolicyV1, text>:
+    if path == "" or not host_path_is_absolute(path):
+        return Err("server-policy-absolute-path-required")
+    val exists_fn = hooks.exists_fn
+    val is_regular_fn = hooks.is_regular_fn
+    val read_fn = hooks.read_fn
+    if not exists_fn(path):
+        return Ok(default_server_machine_policy_v1())
+    if not is_regular_fn(path):
+        return Err("server-policy-regular-file-required")
+    val raw = read_fn(path)
+    if raw.is_err():
+        return Err("server-policy-unreadable:" + err_tag)
+    server_policy_decode_v1(raw.unwrap())
+
+pub fn server_policy_load_effective_with_hooks_v1(machine_policy_path: text,
+        user_policy_path: text, hooks: ServerPolicyLoadHooksV1) -> Result<ServerMachinePolicyV1, text>:
+    val machine = _server_policy_read_optional_v1(machine_policy_path, hooks, "machine")?
+    if user_policy_path == "":
+        return Ok(machine)
+    if not host_path_is_absolute(user_policy_path):
+        return Err("server-policy-absolute-path-required")
+    val exists_fn = hooks.exists_fn
+    if not exists_fn(user_policy_path):
+        return Ok(machine)
+    val user = _server_policy_read_optional_v1(user_policy_path, hooks, "user")?
+    Ok(server_policy_narrow_v1(machine, user))
+
+pub fn server_policy_load_effective_v1(machine_policy_path: text,
+        user_policy_path: text) -> Result<ServerMachinePolicyV1, text>:
+    val hooks = ServerPolicyLoadHooksV1(
+        exists_fn: file_exists,
+        is_regular_fn: file_is_regular_no_follow,
+        read_fn: \p: file_read_regular_no_follow_bounded(p, 16384)
+    )
+    server_policy_load_effective_with_hooks_v1(machine_policy_path, user_policy_path, hooks)
+
+export ServerPolicyLoadHooksV1
+export server_policy_load_effective_with_hooks_v1, server_policy_load_effective_v1

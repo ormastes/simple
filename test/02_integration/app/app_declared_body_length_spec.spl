@@ -1,0 +1,38 @@
+"""The application servers and clients declare the bytes of a body, not its
+characters, so a body with an umlaut is not cut.
+
+Record: content_length_counts_characters_2026-12-25."""
+# @req REQ-SSPEC-INTEGRATION
+
+use std.spec
+use std.common.string_core.{bytes_to_text}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use app.dap.nogc_sync_mut.adapter.lldb_dap.{dap_encode}
+use app.dap.simple_dap_main.{_dap_frame}
+use app.ui.live_access_main.{_live_http}
+use app.ui.test_api.mount.{format_http_response}
+use app.ui.tui_web.server.{http_response}
+
+val BODY = "Grüße"
+
+fn port_of(address: text) -> i32:
+    (address.split(":")[1].to_int() ?? 0).to_i32()
+
+describe "A body with an umlaut":
+    it "has its byte length in the answers of the terminal and test servers":
+        for wire in [http_response(200, "text/plain", BODY), format_http_response(200, "text/plain", BODY)]:
+            expect(wire).to_contain("\r\nContent-Length: 7\r\n")
+            expect(wire).to_end_with("\r\n\r\n" + BODY)
+
+    it "has its byte length in the frames of the debug adapters":
+        expect(_dap_frame(BODY)).to_equal("Content-Length: 7\r\n\r\n" + BODY)
+        expect(dap_encode(BODY)).to_equal("Content-Length: 7\r\n\r\n" + BODY)
+
+    it "has its byte length in a request of the live access client":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        # Nobody answers; the request waits in the listener meanwhile.
+        expect(_live_http("POST", "/", BODY, port_of(listener.local_addr().unwrap()), 200, "*/*")).to_equal(false)
+        val request = bytes_to_text(listener.accept().unwrap().read(4096).unwrap())
+        expect(request).to_contain("\r\nContent-Length: 7\r\n")
+        expect(request).to_end_with("\r\n\r\n" + BODY)
+        listener.close()

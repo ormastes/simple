@@ -1,0 +1,204 @@
+# Focused unit tests for src-tail hardening across hardware, tool/kernel_plugin_schema,
+# and tooling/dashboard modules.
+
+use std.spec.*
+use hardware.rv64gc.mem.rv64_ram.{Rv64Ram}
+use hardware.rv64gc.mem.rv64_bus.{Rv64Bus, DRAM_BASE}
+use hardware.rv64gc.mmu.rv64_sv39.{translate_sv39}
+use hardware.rv64gc.mmu.rv64_pmp.{Rv64Pmp, PMP_NAPOT, PMP_R, PMP_W, PMP_X, PMP_TOR}
+use hardware.rv64gc.pkg.rv64_types_pkg.{AccessType, PrivilegeMode}
+use hardware.rv64gc.core.rv64_regfile.{Rv64RegFile}
+use hardware.rv64gc.core.rv64_fpu_regfile.{Rv64FpuRegFile}
+use hardware.rv64gc.pkg.rv64_fp_types_pkg.{SP_QNAN}
+use hardware.rv64gc.periph.rv64_clint.{Rv64Clint}
+use hardware.rv64gc.periph.rv64_plic.{Rv64Plic}
+use hardware.rv64gc.smp.rv64_hart_manager.{Rv64HartManager}
+use hardware.rv64gc.top.rv64_soc.{Rv64Soc}
+use hardware.rv64gc.core.rv64_external_formal.{generate_rv64_external_formal_bundle}
+use hardware.riscv_common.core.riscv_external_formal.{
+    RiscvExternalFormalBundle,
+    generate_rv32_external_formal_bundle,
+    run_rv32_external_formal,
+    run_rv32_external_formal_packet
+}
+use hardware.profiles.profile_gen.{is_safe_profile_id, parse_num, out_dir}
+use tool.kernel_plugin_schema.compiler.{compile_kpf_schema}
+use tooling.dashboard.types.{SspecTest, TestExecution, Plan, Status}
+
+describe "hardware rv64gc memory and MMU hardening":
+    it "guards Rv64Ram against negative size, overflow bounds, and invalid load_bytes":
+        val empty = Rv64Ram.create(-16)
+        expect(empty.size).to_equal(0)
+        expect(empty.read8(0).fault).to_equal(true)
+
+        var ram = Rv64Ram.create(16)
+        expect(ram.read64(9223372036854775807).fault).to_equal(true)
+        expect(ram.write8(9223372036854775807, 1).fault).to_equal(true)
+        ram.load_bytes(-4, [0xAA, 0xBB])
+        expect(ram.read8(0).value).to_equal(0)
+        ram.load_bytes(14, [0x11, 0x22, 0x33, 0x44])
+        expect(ram.read8(14).value).to_equal(0x11)
+        expect(ram.read8(15).value).to_equal(0x22)
+        expect(ram.write32(4, 0x12345678).fault).to_equal(false)
+        expect(ram.read32(4).value).to_equal(0x12345678)
+
+    it "ignores Rv64Bus load_binary below DRAM base":
+        var bus = Rv64Bus.create(32, 1)
+        bus.load_binary(0x100, [0xAA, 0xBB])
+        expect(bus.read8(DRAM_BASE).value).to_equal(0)
+        bus.load_binary(DRAM_BASE, [0x42])
+        expect(bus.read8(DRAM_BASE).value).to_equal(0x42)
+
+    it "faults cleanly on truncated Sv39 page table lists":
+        val satp = 8 << 60
+        val res = translate_sv39(0x1000, AccessType.Read_, false, satp, [])
+        expect(res.fault).to_equal(true)
+        val res_short = translate_sv39(0x1000, AccessType.Read_, false, satp, [0x01])
+        expect(res_short.fault).to_equal(true)
+
+    it "bounds Rv64Pmp NAPOT scan, index updates, and access size overflow":
+        var pmp = Rv64Pmp.create()
+        pmp.set_cfg(-1, 0xFF)
+        pmp.set_cfg(16, 0xFF)
+        pmp.set_addr(-1, 0x1234)
+        pmp.set_addr(16, 0x1234)
+
+        pmp.set_addr(0, -1)
+        pmp.set_cfg(0, (PMP_NAPOT << 3) | PMP_R | PMP_W | PMP_X)
+        expect(pmp.check_access(0, -1, AccessType.Read_, PrivilegeMode.User)).to_equal(false)
+        expect(pmp.check_access(9223372036854775807, 8, AccessType.Read_, PrivilegeMode.User)).to_equal(false)
+
+        var tor_pmp = Rv64Pmp.create()
+        tor_pmp.set_addr(0, 0x100)
+        tor_pmp.set_cfg(0, (PMP_TOR << 3) | PMP_R)
+        expect(tor_pmp.check_access(0x0, 4, AccessType.Read_, PrivilegeMode.User)).to_equal(true)
+        expect(tor_pmp.check_access(0x3FE, 4, AccessType.Read_, PrivilegeMode.User)).to_equal(false)
+
+describe "hardware rv64gc register and peripheral hardening":
+    it "bounds-checks integer and FP register files":
+        var regs = Rv64RegFile.create()
+        regs.write(0, 99)
+        regs.write(-1, 99)
+        regs.write(32, 99)
+        expect(regs.read(0)).to_equal(0)
+        expect(regs.read(-1)).to_equal(0)
+        expect(regs.read(32)).to_equal(0)
+        regs.write(5, 123)
+        expect(regs.read(5)).to_equal(123)
+
+        var fpu = Rv64FpuRegFile.create()
+        fpu.write(-1, 42)
+        fpu.write(32, 42)
+        fpu.write_single(-1, 7)
+        fpu.write_single(32, 7)
+        expect(fpu.read(-1)).to_equal(0)
+        expect(fpu.read(32)).to_equal(0)
+        expect(fpu.read_single(-1)).to_equal(SP_QNAN)
+        expect(fpu.read_single(32)).to_equal(SP_QNAN)
+        fpu.write_single(3, 0x3F800000)
+        expect(fpu.read_single(3)).to_equal(0x3F800000)
+
+    it "guards CLINT, PLIC, hart manager, and SoC against negative indices":
+        var clint = Rv64Clint.create(-2)
+        expect(clint.num_harts).to_equal(0)
+        expect(clint.read(-8)).to_equal(0)
+        expect(clint.get_msip(-1)).to_equal(false)
+        expect(clint.get_mtip(-1)).to_equal(false)
+
+        var plic = Rv64Plic.create(-4, -2)
+        expect(plic.num_sources).to_equal(0)
+        expect(plic.num_contexts).to_equal(0)
+        expect(plic.claim(-1)).to_equal(0)
+        expect(plic.claim(0)).to_equal(0)
+        plic.write_reg(0, 5)
+        expect(plic.read(0)).to_equal(0)
+
+        val hm = Rv64HartManager.create(-1, 0x80000000)
+        expect(hm.num_harts).to_equal(0)
+        var hm2 = Rv64HartManager.create(1, 0x80000000)
+        hm2.wake_hart(-1)
+        hm2.halt_hart(-1)
+        hm2.send_ipi(-1)
+        hm2.clear_ipi(-1)
+        expect(hm2.active_hart_count()).to_equal(1)
+
+        val soc = Rv64Soc.create(-1, -16, 0x80000000)
+        expect(soc.num_harts).to_equal(0)
+
+describe "hardware external formal and profile_gen hardening":
+    it "rejects unsafe RV32 and RV64 bundle paths":
+        expect(generate_rv32_external_formal_bundle("").is_err()).to_equal(true)
+        expect(generate_rv32_external_formal_bundle("-bad").is_err()).to_equal(true)
+        expect(generate_rv32_external_formal_bundle("/tmp/bad\0dir").is_err()).to_equal(true)
+        expect(generate_rv32_external_formal_bundle("/tmp/bad\ndir").is_err()).to_equal(true)
+        expect(generate_rv32_external_formal_bundle("/tmp/bad\"dir").is_err()).to_equal(true)
+
+        val bad_bundle = RiscvExternalFormalBundle(
+            root_dir: "/tmp/bad\ndir",
+            manifest_path: "/tmp/m",
+            harness_path: "/tmp/h",
+            sby_path: "/tmp/s.sby",
+            top_module: "top"
+        )
+        expect(run_rv32_external_formal(bad_bundle).is_err()).to_equal(true)
+        expect(run_rv32_external_formal_packet(bad_bundle).success).to_equal(false)
+
+        expect(generate_rv64_external_formal_bundle("").is_err()).to_equal(true)
+        expect(generate_rv64_external_formal_bundle("/tmp/bad\0dir").is_err()).to_equal(true)
+        expect(generate_rv64_external_formal_bundle("/tmp/bad\rdir").is_err()).to_equal(true)
+        expect(generate_rv64_external_formal_bundle("/tmp/bad\"dir").is_err()).to_equal(true)
+
+    it "rejects traversal profile IDs and clamps overflowing numbers":
+        expect(is_safe_profile_id("SimpleFpgaRv32")).to_equal(true)
+        expect(is_safe_profile_id("board-1_a")).to_equal(true)
+        expect(is_safe_profile_id("")).to_equal(false)
+        expect(is_safe_profile_id(".")).to_equal(false)
+        expect(is_safe_profile_id("..")).to_equal(false)
+        expect(is_safe_profile_id("../etc/passwd")).to_equal(false)
+        expect(is_safe_profile_id("a/b")).to_equal(false)
+        expect(out_dir("../escape")).to_equal("")
+        expect(parse_num("0xFFFFFFFFFFFFFFFFFFFFFFFF")).to_equal(9223372036854775807)
+
+describe "kernel_plugin_schema compiler hardening":
+    it "rejects delimiter and quote injection in package and version":
+        val bad_pkg = compile_kpf_schema("""package: "a\nversion=1"
+version: 1.0
+interfaces:
+  - name: Echo
+    major: 1
+    operations:
+      - name: run
+        required: true
+""")
+        expect(bad_pkg.is_err()).to_equal(true)
+
+        val bad_ver = compile_kpf_schema("""package: example.echo
+version: "1.0\"+"
+interfaces:
+  - name: Echo
+    major: 1
+    operations:
+      - name: run
+        required: true
+""")
+        expect(bad_ver.is_err()).to_equal(true)
+
+        val good = compile_kpf_schema("""package: example.echo-v1
+version: 1.2.3-rc.1+build.4
+interfaces:
+  - name: Echo
+    major: 1
+    operations:
+      - name: run
+        required: true
+""")
+        expect(good.is_ok()).to_equal(true)
+
+describe "tooling dashboard types hardening":
+    it "returns 0.0 for negative denominators":
+        val st = SspecTest.new(1, "f", "t", "c", "d", Status.Planned, -5, 2, 0, 0, false, "")
+        expect(st.success_rate()).to_equal(0.0)
+        val te = TestExecution.new(1, "unit", "s", -3, 1, 0, 0, 0, "")
+        expect(te.success_rate()).to_equal(0.0)
+        val pl = Plan.new(1, "f", "t", "in_progress", "", "", -4, 1, false)
+        expect(pl.progress_percent()).to_equal(0.0)

@@ -1,0 +1,90 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/driver/src/exec_core.rs
+"""Prevention spec for simple_run_spec_with_own_main_exits_zero_2026-12-24.
+
+Verifies that forwarding `rt_bdd_*` results from JIT runs with their own
+`fn main`:
+1. emits an OK verdict and exits 0 for a passing own-main spec;
+2. preserves explicit non-zero exit codes from `fn main` even when a case fails;
+3. leaves ordinary non-BDD programs untouched (exact exit code, no verdict line);
+4. retains the driver forwarding helper and unit regression test in exec_core.rs.
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.spec.engine_probe.{simple_binary}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_write, file_delete}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.env.variables.{env_get}
+use std.io_runtime.{process_run, getpid, time_now_unix_micros}
+
+fn _probe_bin() -> text:
+    var b = env_get("SIMPLE_SEED_CLOSURE_BIN") ?? ""
+    if b == "": b = env_get("SIMPLE_TEST_BINARY") ?? ""
+    if b == "": b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "": b = env_get("SIMPLE_BIN") ?? ""
+    if b == "":
+        val default_seed = cwd().replace("\\", "/") + "/src/compiler_rust/target/bootstrap/simple" + (if is_windows(): ".exe" else: "")
+        if file_exists(default_seed):
+            b = default_seed
+    if b == "":
+        b = simple_binary()
+    b
+
+val PASSING_OWN_MAIN_SPEC: text = "use std.spec.*\n\nfn main() -> ():\n    describe(\"passing own main\", fn() -> ():\n        it(\"passes\", fn() -> ():\n            expect(2).to_equal(2)\n        )\n    )\n"
+
+val EXPLICIT_EXIT_OWN_MAIN_SPEC: text = "use std.spec.*\n\nfn main() -> i64:\n    describe(\"explicit exit own main\", fn() -> ():\n        it(\"fails\", fn() -> ():\n            expect(1).to_equal(2)\n        )\n    )\n    7\n"
+
+val ORDINARY_ZERO_PROG: text = "fn main() -> i64:\n    0\n"
+val ORDINARY_SEVEN_PROG: text = "fn main() -> i64:\n    7\n"
+
+describe "simple_run_spec_with_own_main_exits_zero_2026-12-24 (prevention)":
+    it "emits OK verdict for passing own-main specs and preserves explicit exit codes and non-BDD programs":
+        val bin = _probe_bin()
+        if not file_exists(bin):
+            skip("compiler binary not present at " + bin)
+            return
+        val dir = get_temp_dir().replace("\\", "/")
+        val pid = getpid()
+        val ts = time_now_unix_micros()
+        val pass_path = "{dir}/own_main_pass_{pid}_{ts}_spec.spl"
+        val explicit_path = "{dir}/own_main_exit7_{pid}_{ts}_spec.spl"
+        val ord0_path = "{dir}/ordinary_zero_{pid}_{ts}.spl"
+        val ord7_path = "{dir}/ordinary_seven_{pid}_{ts}.spl"
+
+        val _w1 = file_write(pass_path, PASSING_OWN_MAIN_SPEC)
+        val _w2 = file_write(explicit_path, EXPLICIT_EXIT_OWN_MAIN_SPEC)
+        val _w3 = file_write(ord0_path, ORDINARY_ZERO_PROG)
+        val _w4 = file_write(ord7_path, ORDINARY_SEVEN_PROG)
+
+        val (pass_out, _pe, pass_rc) = process_run(bin, ["run", pass_path])
+        val (exp_out, _ee, exp_rc) = process_run(bin, ["run", explicit_path])
+        val (ord0_out, _o0e, ord0_rc) = process_run(bin, ["run", ord0_path])
+        val (ord7_out, _o7e, ord7_rc) = process_run(bin, ["run", ord7_path])
+
+        val _d1 = file_delete(pass_path)
+        val _d2 = file_delete(explicit_path)
+        val _d3 = file_delete(ord0_path)
+        val _d4 = file_delete(ord7_path)
+
+        expect(pass_rc).to_equal(0)
+        expect(pass_out).to_contain("SPEC FILE VERDICT:")
+        expect(pass_out).to_contain("outcome=OK")
+        expect(pass_out).to_contain("passed=1")
+        expect(pass_out).to_contain("failed=0")
+
+        expect(exp_rc).to_equal(7)
+        expect(exp_out).to_contain("SPEC FILE VERDICT:")
+        expect(exp_out).to_contain("outcome=ERROR")
+        expect(exp_out).to_contain("failed=1")
+
+        expect(ord0_rc).to_equal(0)
+        expect(ord0_out.contains("SPEC FILE VERDICT:")).to_equal(false)
+
+        expect(ord7_rc).to_equal(7)
+        expect(ord7_out.contains("SPEC FILE VERDICT:")).to_equal(false)
+
+    it "keeps finish_jit_bdd_if_ran and its Rust regression test in exec_core.rs":
+        val src = file_read("src/compiler_rust/driver/src/exec_core.rs") ?? ""
+        expect(src).to_contain("fn finish_jit_bdd_if_ran(")
+        expect(src).to_contain("fn jit_spec_with_own_main_reports_bdd_results_and_preserves_ordinary_programs()")

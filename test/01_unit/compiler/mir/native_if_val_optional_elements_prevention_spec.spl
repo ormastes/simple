@@ -1,0 +1,54 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: `if val` / `elif val` over `[u64?]`, `Dict<text, u64?>`, `[u8?]`, and `Dict<text, u8?>`
+
+Prevention spec for `native_if_val_over_read_of_optional_elements_gives_zero_2026-12-24`:
+verifies unsigned comparison, formatting, `elif val` chains, `[u64?].first/last/get/index`,
+`Dict<text, u64?>` index & `get` (missing key, stored `None`, stored `Some(big)`), and
+narrow `Dict<text, u8?>`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: if val over optional u64 and u8 container reads, native":
+    if host_os() != "linux":
+        skip("unboxes u64? and u8? across array and dict if-val paths", "the link line uses Linux linker flags")
+    else:
+        it "preserves full unsigned u64 values and narrow u8 values across first, last, get, index, and elif":
+            step("Run native prevention cases for [u64?], Dict<text, u64?>, and Dict<text, u8?>")
+            val src = r"""fn main():
+    val big: u64 = 18000000000000000000u64
+    val small: u64 = 42u64
+    val arr: [u64?] = [Some(small), None, Some(big)]
+    var a1 = ""
+    if val x = arr.first():
+        a1 = "{x}"
+    var a2 = ""
+    if val x = arr.last():
+        a2 = "{x}:{x == big}:{x > small}"
+    var a3 = "none"
+    if val x = arr.get(1):
+        a3 = "some"
+    var a4 = ""
+    if val x = arr[2]:
+        a4 = "{x == big}"
+    val d: Dict<text, u64?> = {"b": None, "c": Some(big)}
+    var d1 = "miss"
+    if val x = d.get("missing"):
+        d1 = "hit"
+    elif val y = d.get("c"):
+        d1 = "elif:{y}:{y == big}"
+    val du8: Dict<text, u8?> = {"n": None, "v": Some(245u8)}
+    var u8v = -1
+    if val b = du8.get("v"):
+        u8v = b as i64
+    print "{a1}|{a2}|{a3}|{a4}|{d1}|{u8v}"
+"""
+            expect(native_program_output(src, "if_val_opt_elem_prev")).to_equal(
+                "42|18000000000000000000:true:true|none|true|elif:18000000000000000000:true|245\n"
+            )

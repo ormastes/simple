@@ -1,6 +1,6 @@
 # HIR item lowering - module, import, and bootstrap-flat lowering.
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_copy}
-use compiler.hir.hir_lowering.attr_access_sites.{hir_collect_attr_sites_v1}
+use compiler.hir.hir_lowering.attr_access_sites.{hir_collect_attr_sites_v1, HirImportedNodeClassV1}
 use compiler.hir.hir_lowering.required_field_init_v1.{hir_required_field_init_check_with_imports_v1, required_init_effective_mode_v1,
     hir_async_immutable_attr_v1, hir_requires_ready_attr_v1, RequiredInitReportV1}
 use compiler.hir.hir_lowering._Items.module_lowering.*
@@ -24,6 +24,7 @@ use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
 use compiler.hir.hir_lowering.expressions.*
+use compiler.hir.hir_lowering.lambda_variable_signature.*
 use compiler.hir.hir_lowering._Expressions.call_arity.*
 use compiler.hir.hir_lowering._Items.lowering_helpers.{
     bootstrap_hir_modules_add, bootstrap_hir_functions_reset,
@@ -57,6 +58,7 @@ use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_
 use compiler.core.types.{int_to_str}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.hir.hir_function_order.{hir_function_symbol_order}
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers, module_initializer_cycle, module_initializers_by_need, hir_module_initializers_in_order, initializer_is_statement}
 
 # A module `var` named in its owner's `export` list is public API (exported
 # symbols are Public by default). Lift only an undeclared (Private) mutable
@@ -89,6 +91,34 @@ fn hir_module_path_is_scv_snapshot_v1(path: text) -> bool:
     val normalized = path.replace("\\", "/")
     normalized.contains("/scv/") or normalized.contains("/scv_snapshots/") or normalized.contains("scv-revision-")
 
+fn _mb_sort_symbol_id_keys_v1(keys: [SymbolId]) -> [SymbolId]:
+    var indices: [i64] = []
+    var ids: [i64] = []
+    var k = 0
+    while k < keys.len():
+        val sym: SymbolId = keys[k]
+        indices = indices.push(k)
+        ids = ids.push(sym.id)
+        k = k + 1
+    var i = 1
+    while i < indices.len():
+        val cur_idx: i64 = indices[i]
+        var j = i - 1
+        while j >= 0:
+            val prev_idx: i64 = indices[j]
+            if ids[prev_idx] <= ids[cur_idx]:
+                break
+            indices[j + 1] = prev_idx
+            j = j - 1
+        indices[j + 1] = cur_idx
+        i = i + 1
+    var out: [SymbolId] = []
+    var m = 0
+    while m < indices.len():
+        out = out.push(keys[indices[m]])
+        m = m + 1
+    out
+
 impl HirLowering:
     fn owner_canonical_source_path_v1() -> text:
         if self.module_filename != "" and self.module_surfaces.index_by_name.contains_key(self.module_filename):
@@ -110,7 +140,20 @@ impl HirLowering:
                 self.bind_source_declaration_origin_v1(source_intents, hir_const.symbol, "constant", const_src.name)
             lowered = lowered.push(hir_const)
             idx = idx + 1
+        if val cycle = module_initializer_cycle(lowered):
+            if cycle.first.symbol.id == cycle.second.symbol.id:
+                self.error("the module value `{cycle.first.name}` needs itself for its first value", cycle.first.span)
+            else:
+                self.error("the module values `{cycle.first.name}` and `{cycle.second.name}` need each other for their first value", cycle.first.span)
         self.settle_const_decls_v1(lowered)
+
+    me report_initializer_conflict_v1(module: HirModule):
+        """A value that is needed above a statement, but reads what the
+        statement names: neither order is the written one."""
+        val items = hir_module_initializers_in_order(module)
+        if not items.any(\c: initializer_is_statement(c.name)): return
+        if val found = module_initializers_by_need(items, module.functions.values()).conflict:
+            self.error("the module value `{found.needed.name}` is needed above the statement in line {found.statement.span.line}, but both read or change `{found.shared.name}`: write the value above the statement, or what needs it below", found.needed.span)
 
     fn parser_constants_from_module_v1(module: ParserModule) -> [ParserConst]:
         var out: [ParserConst] = []
@@ -143,7 +186,15 @@ impl HirLowering:
             val canonical_parsed = hir_symbol_owner_module(parsed_name)
             return canonical_parsed == self.module_filename or canonical_parsed.ends_with("." + self.module_filename)
         val canonical_owner = hir_symbol_owner_module(self.module_filename)
-        canonical_owner == parsed_name or canonical_owner.ends_with("." + parsed_name)
+        if canonical_owner == parsed_name or canonical_owner.ends_with("." + parsed_name):
+            return true
+        # A path through a linked directory (src/app/t32_cli) spells another
+        # name than the module: the module's surface must then be this file.
+        if not self.module_surfaces.index_by_name.contains_key(parsed_name): return false
+        val named_idx = self.module_surfaces.index_by_name[parsed_name]
+        if named_idx < 0 or named_idx >= self.module_surfaces.surfaces.len(): return false
+        val named_path = self.module_surfaces.surfaces[named_idx].canonical_path
+        named_path != "" and module_surface_canonical_path(self.module_filename) == named_path
 
     me bind_source_declaration_origin_v1(intents: Dict<text, text>, id: SymbolId, category: text, source_name: text):
         val key = category + ":" + source_name
@@ -152,7 +203,7 @@ impl HirLowering:
         # Keep it Unknown; the driver always installs an authenticated owner.
         if self.module_filename == "": return
         val source_path = self.owner_canonical_source_path_v1()
-        if source_path == "" and hir_module_path_is_scv_snapshot_v1(self.module_filename):
+        if source_path == "" and hir_module_path_is_scv_snapshot_v1(self.module_source_path_v1()):
             return
         val owner = hir_symbol_owner_module(self.module_filename)
         val bound = self.symbols.bind_declaration_origin_v1(id, owner, source_name,
@@ -171,7 +222,7 @@ impl HirLowering:
             # skipped the bind by design). Mirror the escape predicates so the
             # sanity snapshot can skip; real module builds keep this fail-closed
             # error for unexpected skips.
-            if hir_module_path_is_scv_snapshot_v1(self.module_filename) or (hir_module_env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1":
+            if hir_module_path_is_scv_snapshot_v1(self.module_source_path_v1()) or (hir_module_env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1":
                 return
             # Diagnostic for native_hir_defining_module_empty_local_decls_2026-11-17:
             # Ok(false) has three causes (empty modifier, key/name mismatch,
@@ -200,6 +251,17 @@ impl HirLowering:
     # error (default), read once per process; a module raises it with
     # The stricter module or process setting governs ordinary classes.
     # Async-managed declarations and imports are checked in every mode.
+    # The imported classes that opted in with `@node_tree`, for access sites.
+    fn imported_node_classes_v1() -> [HirImportedNodeClassV1]:
+        var found: [HirImportedNodeClassV1] = []
+        for symbol_id in self.imported_required_init.keys():
+            val imported = self.imported_required_init[symbol_id]
+            if imported.tree != "":
+                val parts = imported.name.split(".")
+                found.push(HirImportedNodeClassV1(symbol: symbol_id, name: parts[parts.len() - 1],
+                    tree: imported.tree, fields: imported.fields.map(\f: f.name)))
+        found
+
     me hir_required_init_apply_v1(built: HirModule, parser_classes: Dict<text, ParserClass>, module_mode: text,
             parser_functions: Dict<text, ParserFunction> = {}, parser_impls: [Impl] = []):
         val mode = required_init_effective_mode_v1(module_mode)
@@ -226,12 +288,14 @@ impl HirLowering:
         for row in report.rows:
             val rendered = "{row.code}: {row.message}"
             val async_code = row.code.starts_with("E_ASYNC_INIT")
-            if row.async_managed or async_code or mode == "error":
+            val unknown_field_code = row.code == "E_CTOR_UNKNOWN_FIELD"
+            if row.async_managed or async_code or unknown_field_code or mode == "error":
                 self.error(rendered, row.span)
             elif mode == "warning":
                 self.record_recovered_diagnostic(rendered, row.span, "warning")
 
-    me lower_parser_module_unstub(module: ParserModule, is_entry: bool) -> HirModule:
+    me lower_parser_module_unstub(parsed: ParserModule, is_entry: bool) -> HirModule:
+        val module = if is_entry: parsed else: imported_module_statements_as_initializers(parsed)
         # Trap D (iteration 17): env-GATED eprint probes are mute in the
         # hir_lowering modules — `(hir_*_env_get("X") ?? "") == "1"` evaluates
         # false on stage4 even when X=1 — while UNGATED eprint works fine.
@@ -308,28 +372,28 @@ impl HirLowering:
                 flat_functions = flat_functions.push(flat_function_values[function_index])
             var flat_constants: [HirConst] = []
             var flat_constant_keys = lowered_module.constants.keys()
-            flat_constant_keys.sort()
+            flat_constant_keys = _mb_sort_symbol_id_keys_v1(flat_constant_keys)
             flat_idx = 0
             while flat_idx < flat_constant_keys.len():
                 flat_constants = flat_constants.push(lowered_module.constants[flat_constant_keys[flat_idx]])
                 flat_idx = flat_idx + 1
             var flat_enums: [HirEnum] = []
             var flat_enum_keys = lowered_module.enums.keys()
-            flat_enum_keys.sort()
+            flat_enum_keys = _mb_sort_symbol_id_keys_v1(flat_enum_keys)
             flat_idx = 0
             while flat_idx < flat_enum_keys.len():
                 flat_enums = flat_enums.push(lowered_module.enums[flat_enum_keys[flat_idx]])
                 flat_idx = flat_idx + 1
             var flat_structs: [HirStruct] = []
             var flat_struct_keys = lowered_module.structs.keys()
-            flat_struct_keys.sort()
+            flat_struct_keys = _mb_sort_symbol_id_keys_v1(flat_struct_keys)
             flat_idx = 0
             while flat_idx < flat_struct_keys.len():
                 flat_structs = flat_structs.push(lowered_module.structs[flat_struct_keys[flat_idx]])
                 flat_idx = flat_idx + 1
             var flat_classes: [HirClass] = []
             var flat_class_keys = lowered_module.classes.keys()
-            flat_class_keys.sort()
+            flat_class_keys = _mb_sort_symbol_id_keys_v1(flat_class_keys)
             flat_idx = 0
             while flat_idx < flat_class_keys.len():
                 flat_classes = flat_classes.push(lowered_module.classes[flat_class_keys[flat_idx]])
@@ -385,7 +449,10 @@ impl HirLowering:
         val trace_owner = (hir_module_env_get("SIMPLE_HIR_ENUM_OWNER_TRACE") ?? "") == "1"
         if trace_owner:
             eprint("[enum-owner-trace] ROWS-MISS name={local_name} raw={raw} rows={self.imported_enum_owner_rows.len()}")
-        if not rt_dict_contains(self.symbols.symbols, raw):
+        # Use `.has(...)` (native Dict lowering emits rt_dict_contains != 0);
+        # direct extern rt_dict_contains returns false for i64 keys on the
+        # Rust seed interpreter.
+        if not self.symbols.symbols.has(raw):
             if trace_owner:
                 eprint("[enum-owner-trace] MISSING-BY-CONTAINS name={local_name} raw={raw}")
             return ""
@@ -448,11 +515,18 @@ impl HirLowering:
 
     me lower_module(module: ParserModule) -> HirModule:
         self.projection_records = {}
+        self.initialization_imports = []
+        self.lexical_initialization_imports = []
+        self.lexical_initialization_positions = []
         self.local_annotation_provenance = {}
         self.contextual_integer_return_type = None
+        self.declared_return_type = None
+        self.placeholder_callback_symbols = {}
+        self.lambda_value_symbols = {}
         self.staged_lambda_integer_return_type = None
         # Keyed by module-local SymbolId, which restarts at zero per module.
         self.local_optional_call_init = {}
+        self.chain_result_locals = {}
         # Re-home Scope(0) into the active transient scope so promotion walks
         # starting from table.scopes or HirModule descend into Scope(0).binding_versions_v1
         # even when reset_module() ran before rt_transient_array_scope_begin().
@@ -544,6 +618,7 @@ impl HirLowering:
             self.resolve_package_sibling_symbols(module)
             self.registering_sibling_symbols = false
             self.registering_import_symbols = false
+            self.record_import_name_bindings_v1()
             hir_phase_profile_add(HIR_PROF_IMPORTS, prof_imports_started)
             if bootstrap_diag:
                 eprint("[hir-lower] resolve_import_symbols:done module={module.name}")
@@ -746,6 +821,9 @@ impl HirLowering:
                 if bootstrap_diag:
                     eprint("[hir-lower] function:start module={module.name} name={bootstrap_fn.name} idx={lower_idx}")
                 val hir_fn = self.lower_function(bootstrap_fn)
+                # As in the ordinary loop below: own-file callers need the row.
+                if hir_fn.type_params.len() == 0 and not hir_fn.is_extern:
+                    self.record_method_params_v1(hir_fn)
                 self.bind_source_declaration_origin_v1(source_intents, hir_fn.symbol, "function", bootstrap_fn.name)
                 if hir_fn.is_gpu_kernel:
                     gpu_function_targets[hir_fn.name] = hir_fn.gpu_target
@@ -774,6 +852,11 @@ impl HirLowering:
                 val fn_: ParserFunction = lower_module_functions[name]
                 val prof_fn_started = hir_phase_profile_now()
                 val hir_fn = self.lower_function(fn_)
+                # A function with an unannotated parameter publishes no
+                # callable type, so a caller in its own file passed the raw
+                # word into the `any` its body reads. Same record as a method.
+                if hir_fn.type_params.len() == 0 and not hir_fn.is_extern:
+                    self.record_method_params_v1(hir_fn)
                 self.bind_source_declaration_origin_v1(source_intents, hir_fn.symbol, "function", fn_.name)
                 hir_phase_profile_add(HIR_PROF_FUNCTIONS, prof_fn_started)
                 if hir_fn.is_gpu_kernel:
@@ -864,6 +947,9 @@ impl HirLowering:
                     val bootstrap_hir_bf = self.lower_bitfield(bootstrap_bf_)
                     bitfields[bootstrap_hir_bf.symbol] = bootstrap_hir_bf
                     bootstrap_bitfield_idx = bootstrap_bitfield_idx + 1
+                for imp_bf_sym in self.imported_bitfields.keys():
+                    if not bitfields.has(imp_bf_sym):
+                        bitfields[imp_bf_sym] = self.imported_bitfields[imp_bf_sym]
 
                 val bootstrap_module_traits = module.traits
                 val bootstrap_trait_keys = bootstrap_module_traits.keys()
@@ -930,7 +1016,7 @@ impl HirLowering:
             val built_bootstrap = HirModule(
                 local_annotation_provenance: hir_local_annotation_copy(self.local_annotation_provenance),
                 name: module.name,
-                path: self.module_filename,
+                path: self.module_source_path_v1(),
                 imports: bootstrap_imports,
                 exports: bootstrap_exports,
                 domain_blocks: bootstrap_domain_blocks,
@@ -941,6 +1027,7 @@ impl HirLowering:
                 classes: classes,
                 structs: structs,
                 imported_layouts: self.imported_layouts,
+                initialization_imports: self.initialization_imports + self.lexical_initialization_imports,
                 enums: enums,
                 bitfields: bitfields,
                 traits: traits,
@@ -955,9 +1042,11 @@ impl HirLowering:
                 representation_declarations: module.representation_declarations,
                 extend_enums: [],
                 nogc_strict: module.nogc_strict,
-                attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions)
+                attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions, self.imported_node_classes_v1())
             )
             self.hir_required_init_apply_v1(built_bootstrap, module.classes, module.required_init_mode, module.functions, module.impls)
+            self.report_initializer_conflict_v1(built_bootstrap)
+            self.report_import_name_conflicts_v1()
             return built_bootstrap
 
         val lower_module_classes = module.classes
@@ -996,6 +1085,9 @@ impl HirLowering:
             val hir_bf = self.lower_bitfield(bf)
             bitfields[hir_bf.symbol] = hir_bf
             lower_idx = lower_idx + 1
+        for imp_bf_sym in self.imported_bitfields.keys():
+            if not bitfields.has(imp_bf_sym):
+                bitfields[imp_bf_sym] = self.imported_bitfields[imp_bf_sym]
 
         val lower_module_traits = module.traits
         val lower_trait_keys = lower_module_traits.keys()
@@ -1023,8 +1115,9 @@ impl HirLowering:
 
         val lower_parser_constants = self.parser_constants_from_module_v1(module)
         val exported_names = hir_module_exported_names(module)
-        val settled_constants = self.lower_const_decls_with_settle_v1(
+        val raw_settled_constants = self.lower_const_decls_with_settle_v1(
             lower_parser_constants, exported_names, source_intents, true)
+        val settled_constants = self.settle_module_lambda_variables_v1(raw_settled_constants, functions)
         lower_idx = 0
         while lower_idx < settled_constants.len():
             constants[SymbolId(id: lower_idx)] = settled_constants[lower_idx]
@@ -1096,7 +1189,7 @@ impl HirLowering:
         val built = HirModule(
             local_annotation_provenance: hir_local_annotation_copy(self.local_annotation_provenance),
             name: module.name,
-            path: self.module_filename,
+            path: self.module_source_path_v1(),
             imports: imports,
             exports: exports,
             domain_blocks: domain_blocks,
@@ -1107,6 +1200,7 @@ impl HirLowering:
             classes: classes,
             structs: structs,
             imported_layouts: self.imported_layouts,
+            initialization_imports: self.initialization_imports + self.lexical_initialization_imports,
             enums: enums,
             bitfields: bitfields,
             traits: traits,
@@ -1121,7 +1215,279 @@ impl HirLowering:
             extend_enums: hir_extend_enums,
             representation_declarations: module.representation_declarations,
             nogc_strict: module.nogc_strict,
-            attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions)
+            attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions, self.imported_node_classes_v1())
         )
         self.hir_required_init_apply_v1(built, module.classes, module.required_init_mode, module.functions, module.impls)
+        self.report_initializer_conflict_v1(built)
+        self.report_import_name_conflicts_v1()
+        self.check_array_order_methods_v1(built)
         built
+
+    me hir_order_bare_name_v1(raw: text) -> text:
+        var out = raw
+        val c_parts = out.split("::")
+        if c_parts.len() > 0:
+            out = c_parts[c_parts.len() - 1]
+        val d_parts = out.split(".")
+        if d_parts.len() > 0:
+            out = d_parts[d_parts.len() - 1]
+        out
+
+    me hir_type_has_lt_v1(owner_id: i64) -> bool:
+        if owner_id < 0:
+            return false
+        if self.symbols.lookup_method_in_type_raw(owner_id, "__lt__").is_some():
+            return true
+        if val sym = self.symbols.get_symbol_raw(owner_id):
+            if sym.name != "":
+                val key = "{sym.name}::__lt__"
+                var ki = 0
+                while ki < self.impl_textual_method_keys.len():
+                    if self.impl_textual_method_keys[ki] == key:
+                        return true
+                    ki = ki + 1
+        false
+
+    me hir_unorderable_elem_name_v1(elem_ty: HirType, built: HirModule) -> text:
+        var unwrapped = elem_ty
+        match unwrapped.kind:
+            case HirTypeKind.Ref(inner, _): unwrapped = inner
+            case _: ()
+        match unwrapped.kind:
+            case HirTypeKind.Tuple(parts):
+                var pi = 0
+                while pi < parts.len():
+                    val bad = self.hir_unorderable_elem_name_v1(parts[pi], built)
+                    if bad != "":
+                        return bad
+                    pi = pi + 1
+                ""
+            case HirTypeKind.Named(sym, _):
+                val is_local_struct = built.structs.contains_key(sym)
+                val is_local_class = built.classes.contains_key(sym)
+                val is_local_enum = built.enums.contains_key(sym)
+                if not is_local_struct and not is_local_class and not is_local_enum:
+                    return ""
+                if self.hir_type_has_lt_v1(sym.id):
+                    return ""
+                if is_local_struct and self.hir_is_unit_type_symbol_raw_v1(sym.id):
+                    val st: HirStruct = built.structs[sym]
+                    if st.fields.len() == 1:
+                        val bad_f = self.hir_unorderable_elem_name_v1(st.fields[0].type_, built)
+                        if bad_f == "":
+                            return ""
+                    else:
+                        return ""
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    return self.hir_order_bare_name_v1(info.name)
+                "record"
+            case _: ""
+
+    me hir_infer_expr_type_for_order_v1(expr: HirExpr, local_types: Dict<i64, HirType>) -> HirType?:
+        if expr.has_type_:
+            match expr.type_.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                case HirTypeKind.Array(elem_t, _):
+                    match elem_t.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _: return Some(expr.type_)
+                case HirTypeKind.Slice(elem_t):
+                    match elem_t.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _: return Some(expr.type_)
+                case _: return Some(expr.type_)
+        match expr.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if local_types.contains_key(sym.id):
+                    return Some(local_types[sym.id])
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if val st = info.type_:
+                        return Some(st)
+                None
+            case HirExprKind.StructLit(sty, _):
+                Some(sty)
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
+                        if val cinfo = self.symbols.get_symbol_raw(csym.id):
+                            if cinfo.kind == SymbolKind.Struct or cinfo.kind == SymbolKind.Class or cinfo.kind == SymbolKind.Enum:
+                                return Some(HirType(kind: HirTypeKind.Named(csym, []), span: expr.span))
+                    case _: ()
+                None
+            case HirExprKind.TupleLit(elems):
+                var part_types: [HirType] = []
+                var ei = 0
+                while ei < elems.len():
+                    if val pt = self.hir_infer_expr_type_for_order_v1(elems[ei], local_types):
+                        part_types = part_types.push(pt)
+                    else:
+                        return None
+                    ei = ei + 1
+                Some(HirType(kind: HirTypeKind.Tuple(part_types), span: expr.span))
+            case HirExprKind.ArrayLit(elems, explicit_ty):
+                if val et = explicit_ty:
+                    match et.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _: return Some(HirType(kind: HirTypeKind.Array(et, None), span: expr.span))
+                if elems.len() > 0:
+                    if val first_t = self.hir_infer_expr_type_for_order_v1(elems[0], local_types):
+                        return Some(HirType(kind: HirTypeKind.Array(first_t, None), span: expr.span))
+                None
+            case HirExprKind.ArrayRepeat(val_expr, _, explicit_ty):
+                if val et = explicit_ty:
+                    match et.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _: return Some(HirType(kind: HirTypeKind.Array(et, None), span: expr.span))
+                if val vt = self.hir_infer_expr_type_for_order_v1(val_expr, local_types):
+                    return Some(HirType(kind: HirTypeKind.Array(vt, None), span: expr.span))
+                None
+            case _: None
+
+    me hir_check_order_expr_v1(expr: HirExpr, built: HirModule, local_types: Dict<i64, HirType>):
+        match expr.kind:
+            case HirExprKind.MethodCall(receiver, method, args, _):
+                self.hir_check_order_expr_v1(receiver, built, local_types)
+                var ai = 0
+                while ai < args.len():
+                    self.hir_check_order_expr_v1(args[ai].value, built, local_types)
+                    ai = ai + 1
+                if args.len() == 0 and (method == "sort" or method == "sorted" or method == "min" or method == "max"):
+                    if val recv_ty = self.hir_infer_expr_type_for_order_v1(receiver, local_types):
+                        var unwrapped = recv_ty
+                        match unwrapped.kind:
+                            case HirTypeKind.Ref(inner, _): unwrapped = inner
+                            case _: ()
+                        match unwrapped.kind:
+                            case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+                                val bad = self.hir_unorderable_elem_name_v1(elem_ty, built)
+                                if bad != "":
+                                    self.error("array.{method}() over element type '{bad}' without an order; declare < on '{bad}' or use sort_by", expr.span)
+                            case _: ()
+            case HirExprKind.Call(callee, args, _):
+                self.hir_check_order_expr_v1(callee, built, local_types)
+                var ai = 0
+                while ai < args.len():
+                    self.hir_check_order_expr_v1(args[ai].value, built, local_types)
+                    ai = ai + 1
+            case HirExprKind.StaticCall(_, _, args, _):
+                var ai = 0
+                while ai < args.len():
+                    self.hir_check_order_expr_v1(args[ai].value, built, local_types)
+                    ai = ai + 1
+            case HirExprKind.Binary(_, left, right) | HirExprKind.NullCoalesce(left, right):
+                self.hir_check_order_expr_v1(left, built, local_types)
+                self.hir_check_order_expr_v1(right, built, local_types)
+            case HirExprKind.Unary(_, inner) | HirExprKind.Field(inner, _, _) | HirExprKind.TupleIndex(inner, _) | HirExprKind.OptionalChain(inner, _) | HirExprKind.ExistsCheck(inner) | HirExprKind.Unwrap(inner) | HirExprKind.Try(inner) | HirExprKind.Await(inner) | HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _) | HirExprKind.ConvertCall(inner, _):
+                self.hir_check_order_expr_v1(inner, built, local_types)
+            case HirExprKind.Index(base, idx):
+                self.hir_check_order_expr_v1(base, built, local_types)
+                self.hir_check_order_expr_v1(idx, built, local_types)
+            case HirExprKind.ArrayLit(elems, _) | HirExprKind.TupleLit(elems) | HirExprKind.SetLit(elems, _):
+                var ei = 0
+                while ei < elems.len():
+                    self.hir_check_order_expr_v1(elems[ei], built, local_types)
+                    ei = ei + 1
+            case HirExprKind.ArrayRepeat(v, c, _):
+                self.hir_check_order_expr_v1(v, built, local_types)
+                self.hir_check_order_expr_v1(c, built, local_types)
+            case HirExprKind.DictLit(entries, _, _):
+                var di = 0
+                while di < entries.len():
+                    self.hir_check_order_expr_v1(entries[di].0, built, local_types)
+                    self.hir_check_order_expr_v1(entries[di].1, built, local_types)
+                    di = di + 1
+            case HirExprKind.StructLit(_, fields):
+                var fi = 0
+                while fi < fields.len():
+                    self.hir_check_order_expr_v1(fields[fi].1, built, local_types)
+                    fi = fi + 1
+            case HirExprKind.If(cond, then_b, else_opt):
+                self.hir_check_order_expr_v1(cond, built, local_types)
+                self.hir_check_order_block_v1(then_b, built, local_types)
+                if val eb = else_opt:
+                    self.hir_check_order_block_v1(eb, built, local_types)
+            case HirExprKind.IfChain(arms, else_opt):
+                var ii = 0
+                while ii < arms.len():
+                    self.hir_check_order_expr_v1(arms[ii].cond, built, local_types)
+                    self.hir_check_order_block_v1(arms[ii].then_, built, local_types)
+                    ii = ii + 1
+                if val eb = else_opt:
+                    self.hir_check_order_block_v1(eb, built, local_types)
+            case HirExprKind.MatchCase(scrutinee, arms):
+                self.hir_check_order_expr_v1(scrutinee, built, local_types)
+                var mi = 0
+                while mi < arms.len():
+                    if arms[mi].has_guard:
+                        self.hir_check_order_expr_v1(arms[mi].guard, built, local_types)
+                    self.hir_check_order_block_v1(arms[mi].body, built, local_types)
+                    mi = mi + 1
+            case HirExprKind.Loop(body, _) | HirExprKind.Block(body):
+                self.hir_check_order_block_v1(body, built, local_types)
+            case HirExprKind.While(cond, body, _):
+                self.hir_check_order_expr_v1(cond, built, local_types)
+                self.hir_check_order_block_v1(body, built, local_types)
+            case HirExprKind.For(_, iter, body, _):
+                self.hir_check_order_expr_v1(iter, built, local_types)
+                self.hir_check_order_block_v1(body, built, local_types)
+            case HirExprKind.Lambda(params, body, _):
+                var pi = 0
+                while pi < params.len():
+                    local_types[params[pi].symbol.id] = params[pi].type_
+                    pi = pi + 1
+                self.hir_check_order_expr_v1(body, built, local_types)
+            case HirExprKind.Return(val_opt) | HirExprKind.Yield(val_opt):
+                if val ve = val_opt:
+                    self.hir_check_order_expr_v1(ve, built, local_types)
+            case HirExprKind.Break(_, val_opt):
+                if val ve = val_opt:
+                    self.hir_check_order_expr_v1(ve, built, local_types)
+            case _: ()
+
+    me hir_check_order_block_v1(block: HirBlock, built: HirModule, local_types: Dict<i64, HirType>):
+        var si = 0
+        while si < block.stmts.len():
+            val stmt: HirStmt = block.stmts[si]
+            match stmt.kind:
+                case HirStmtKind.Expr(e):
+                    self.hir_check_order_expr_v1(e, built, local_types)
+                case HirStmtKind.Let(sym, ty, init):
+                    self.hir_check_order_expr_v1(init, built, local_types)
+                    var recorded = false
+                    match ty.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _:
+                            local_types[sym.id] = ty
+                            recorded = true
+                    if not recorded:
+                        if val inferred = self.hir_infer_expr_type_for_order_v1(init, local_types):
+                            local_types[sym.id] = inferred
+                case HirStmtKind.Assign(target, _, value):
+                    self.hir_check_order_expr_v1(target, built, local_types)
+                    self.hir_check_order_expr_v1(value, built, local_types)
+                case HirStmtKind.Block(inner):
+                    self.hir_check_order_block_v1(inner, built, local_types)
+                case _: ()
+            si = si + 1
+        if block.has:
+            self.hir_check_order_expr_v1(block.value, built, local_types)
+
+    me check_array_order_methods_v1(built: HirModule):
+        val fn_keys = built.functions.keys()
+        var fi = 0
+        while fi < fn_keys.len():
+            val func: HirFunction = built.functions[fn_keys[fi]]
+            var local_types: Dict<i64, HirType> = {}
+            var pi = 0
+            while pi < func.params.len():
+                local_types[func.params[pi].symbol.id] = func.params[pi].type_
+                pi = pi + 1
+            self.hir_check_order_block_v1(func.body, built, local_types)
+            fi = fi + 1
+        val const_keys = built.constants.keys()
+        var ci = 0
+        while ci < const_keys.len():
+            val c: HirConst = built.constants[const_keys[ci]]
+            var c_locals: Dict<i64, HirType> = {}
+            self.hir_check_order_expr_v1(c.value, built, c_locals)
+            ci = ci + 1

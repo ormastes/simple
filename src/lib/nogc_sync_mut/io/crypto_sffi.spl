@@ -8,8 +8,9 @@ use std.common.crypto.sha256.{sha256_text as pure_sha256_text}
 use std.common.crypto.sha512.{sha512_text as pure_sha512_text}
 use std.common.crypto.sha3.{sha3_256_bytes}
 use std.common.crypto.blake3.{blake3_text as pure_blake3_text}
-use std.common.crypto.hmac.{hmac_sha256 as pure_hmac_sha256, hmac_sha512 as pure_hmac_sha512}
+export use std.common.crypto.hmac.{hmac_sha256, hmac_sha512, hmac}
 use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
+use std.common.crypto.constant_time.{constant_time_compare}
 
 @unsafe(reason: "OS CSPRNG hex provider; checked for presence, exact length, encoding, and nonzero entropy", capabilities: [ffi])
 extern fn rt_random_hex(length: i64) -> text?
@@ -29,27 +30,15 @@ fn hash_blake3(data: text) -> text:
 fn hash(data: text) -> text:
     hash_sha256(data)
 
-# reason: positional io crypto_sffi API
-fn hmac_sha256(key: text, data: text) -> text:
-    pure_hmac_sha256(key, data)
-
-# reason: positional io crypto_sffi API
-fn hmac_sha512(key: text, data: text) -> text:
-    pure_hmac_sha512(key, data)
-
-# reason: positional io crypto_sffi API
-fn hmac(key: text, data: text) -> text:
-    hmac_sha256(key, data)
-
 fn entropy_hex_valid_for(value: text, length: i64) -> bool:
-    if length < 0:
+    if length < 0 or length > 4611686018427387903:
         return false
     if value.byte_len() != length * 2:
         return false
     if length == 0:
         return true
     var saw_nonzero = false
-    for i in 0..value.len():
+    for i in 0..value.byte_len():
         val byte = value.byte_at(i)
         if not ((byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102)):
             return false
@@ -86,12 +75,17 @@ fn secure_entropy_hex_valid(value: text) -> bool:
 fn random_salt() -> text?:
     random_hex(16)
 
+# Compares a 64-character hex digest in constant time. A failed hash is "", which
+# must not match an empty expected value.
+fn digest_text_matches(computed: text, expected: text) -> bool:
+    computed.byte_len() == 64 and constant_time_compare(computed, expected)
+
 # reason: positional io crypto_sffi API
 fn hash_verify(data: text, expected_hash: text) -> bool:
-    hash_sha256(data) == expected_hash
+    digest_text_matches(hash_sha256(data), expected_hash)
 
 # reason: positional io crypto_sffi API
 fn hmac_verify(key: text, data: text, expected_hmac: text) -> bool:
-    hmac_sha256(key, data) == expected_hmac
+    digest_text_matches(hmac_sha256(key, data), expected_hmac)
 
-export random_hex
+export random_hex, secure_entropy_hex_valid

@@ -38,7 +38,7 @@ use common.ui.embedded_runtime.{
 use common.ui.profile.{SizeClass, Orientation}
 use common.ui.viewport.{new_viewport}
 use common.ui.form_factor.{DeviceClass, FormFactorProfile, compute_form_factor, min_touch_target}
-use common.ui.adaptive_scaffold.{NavItem, adaptive_nav_scaffold}
+use common.ui.adaptive_scaffold.{NavItem, adaptive_nav_scaffold, choose_nav_pattern, resolve_adaptive_layout}
 use common.ui.widget.{WidgetNode, UITree}
 use common.ui.builder.{label}
 use common.ui.mobile_services.{
@@ -92,22 +92,9 @@ pub fn mobile_a2ui_backend_supported(backend: MobileGuiBackendKind) -> bool:
         case MobileGuiBackendKind.SoftwareCpu: true
 
 pub fn mobile_a2ui_select_nav_pattern(ff: FormFactorProfile) -> text:
-    """Select bottom / rail / sidebar from FormFactorProfile (600/840 width, 480/900 height).
-
-    - Expanded width (>= 840) unless Phone in Landscape -> sidebar
-    - Phone in Landscape or height Compact (< 480)       -> rail
-    - Regular width (600..839)                           -> rail
-    - Compact width (< 600) and height >= 480            -> bottom
-    """
-    if ff.device == DeviceClass.Phone and ff.layout.orientation == Orientation.Landscape:
-        return "rail"
-    if ff.layout.horizontal == SizeClass.Compact:
-        if ff.layout.vertical == SizeClass.Compact:
-            return "rail"
-        return "bottom"
-    if ff.layout.horizontal == SizeClass.Regular:
-        return "rail"
-    "sidebar"
+    """Delegate directly to the single unified adaptive_scaffold navigation decision.
+    Guarantees A2UI metadata and built scaffold structure can never disagree."""
+    choose_nav_pattern(ff)
 
 pub fn mobile_a2ui_adapt_form_factor(
     platform: MobilePlatformTarget,
@@ -117,21 +104,21 @@ pub fn mobile_a2ui_adapt_form_factor(
     scale_permille: i64
 ) -> MobileA2uiLayoutAdaptation:
     """Adapt viewport dimensions to FormFactorProfile identically regardless of GUI backend."""
-    val safe_w = if width > 0: width as i32 else: 1
-    val safe_h = if height > 0: height as i32 else: 1
-    val safe_scale = if scale_permille > 0: scale_permille as i32 else: 1000
+    val safe_w = if width > 2147483647: 2147483647 elif width > 0: width as i32 else: 1
+    val safe_h = if height > 2147483647: 2147483647 elif height > 0: height as i32 else: 1
+    val safe_scale = if scale_permille > 2147483647: 2147483647 elif scale_permille > 0: scale_permille as i32 else: 1000
     val vp = new_viewport(safe_w, safe_h, "gui")
     val ff = compute_form_factor(vp, _platform_hint_for_target(platform), _is_touch_target(platform), safe_scale)
-    val pattern = mobile_a2ui_select_nav_pattern(ff)
+    val decision = resolve_adaptive_layout(ff, true, false)
+    val pattern = choose_nav_pattern(ff)
     val touch_px = min_touch_target(ff.device, ff.platform)
-    val two_pane = ff.layout.horizontal == SizeClass.Expanded and not (ff.device == DeviceClass.Phone and ff.layout.orientation == Orientation.Landscape)
     MobileA2uiLayoutAdaptation(
         form_factor: ff,
         nav_pattern: pattern,
         horizontal_class: ff.layout.horizontal,
         vertical_class: ff.layout.vertical,
         min_touch_target_px: touch_px,
-        two_pane: two_pane,
+        two_pane: decision.two_pane,
         backend_kind: backend
     )
 
@@ -139,14 +126,21 @@ pub fn mobile_a2ui_adapt_form_factor(
 # Unified A2UI Mobile Host
 # ============================================================================
 
-fn _count_widget_nodes(node: WidgetNode) -> i64:
+val _MOBILE_A2UI_MAX_TREE_DEPTH: i32 = 128
+
+fn _count_widget_nodes_depth(node: WidgetNode, depth: i32) -> i64:
+    if depth > _MOBILE_A2UI_MAX_TREE_DEPTH:
+        return 0
     var total: i64 = 1
     var i = 0
     val children = node.children()
     while i < children.len():
-        total = total + _count_widget_nodes(children[i])
+        total = total + _count_widget_nodes_depth(children[i], depth + 1)
         i = i + 1
     total
+
+fn _count_widget_nodes(node: WidgetNode) -> i64:
+    _count_widget_nodes_depth(node, 0)
 
 pub class MobileA2uiHost:
     owner_id: text
@@ -275,7 +269,7 @@ pub class MobileA2uiHost:
             var wrapped = content_root
             wrapped = wrapped.set_prop("nav_pattern", self.adaptation.nav_pattern)
             wrapped
-        scaffold_root = scaffold_root.set_prop("nav_pattern", self.adaptation.nav_pattern)
+        # Preserve the scaffold's own resolved nav_pattern (derived from the same unified rule).
         scaffold_root = scaffold_root.set_prop("a2ui_surface", self.active_surface_id)
         scaffold_root = scaffold_root.set_prop("mobile_backend", mobile_gui_backend_label(self.config.gui_backend))
         scaffold_root = scaffold_root.set_prop("min_touch_target", "{self.adaptation.min_touch_target_px}")

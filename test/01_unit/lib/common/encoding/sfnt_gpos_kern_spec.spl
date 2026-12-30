@@ -1,0 +1,162 @@
+# @tag: unit, encoding, font
+# @cover src/lib/common/encoding/sfnt_gpos_kern.spl 80%
+#
+# Pair kerning from GPOS. Every expected value is HarfBuzz 15.0.0's change of
+# the first glyph's advance with `kern` on and off, for Latin, English: Nunito
+# at 1000 px in milli-px (one font unit is 1000), and three small fonts made
+# for this spec, glyphs A to E = 1 to 5.
+
+use std.spec.*
+use std.common.encoding.sfnt.{parse_offset_table}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_size_milli_px}
+use std.common.encoding.sfnt_gpos_kern.{sfnt_gpos_kern_subtables}
+use std.common.encoding.sfnt_instance.{sfnt_weight_instance}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+
+val KERN_NUNITO: text = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+
+# Two lookups; the first through extension subtables, with a placement value
+# and a pair set; the second with classes. A `kern` table says A B -111.
+val KERN_EXT_FONT: [text] = [
+    "00010000000900800003001047504f532dd3259c00000190000000e8636d6170000c00980000013c00000034676c796600000000000000",
+    "9c00000001686561642db6f30c000000d000000036686865610322012e0000011800000024686d747801f40000000001080000000e6b65",
+    "726e0026ffb3000001700000001e6c6f636100000000000000c00000000e6d61787000070002000000a000000020000000000001000000",
+    "0600000000000000000002000000000000000000000000000000000000000000000000000000000000000000010000000100005f53bc46",
+    "5f0f3cf5000303e800000000e750591600000000e7505916000000000000000000000003000200000000000001f4000000000000000000",
+    "0000000000000100000320ff38000001f40000000000000001000000000000000000000000000000010000000200000003000000140003",
+    "00010000001400040020000000040004000100000045ffff00000041ffffffc0000100000000000000010000001a00010002000c000100",
+    "0000010002ff9100010003001600000001000000180010000a0002001c002600016b65726e002a000244464c54002a6c61746e002a0009",
+    "0000000200200028000200000002002e003a0000000200010000001400000001000200000078000100020000005e0000ffff0001000000",
+    "01005a00040000000100280002002a0004000000220034000200030000ffce000000000000fff700010005000300010005000100010001",
+    "000300010002000500010001000400020000000100010001000c0005000000010020000100010001000100220004000000020016001c00",
+    "010002fff9ffe200010003000f00010001fffc0001000200010003"
+]
+
+# Only script DFLT.
+val KERN_DFLT_FONT: [text] = [
+    "00010000000900800003001047504f53b02cbedf0000019000000050636d6170000c00980000013c00000034676c796600000000000000",
+    "9c00000001686561642db6f30c000000d000000036686865610322012e0000011800000024686d747801f40000000001080000000e6b65",
+    "726e0026ffb3000001700000001e6c6f636100000000000000c00000000e6d61787000070002000000a000000020000000000001000000",
+    "0600000000000000000002000000000000000000000000000000000000000000000000000000000000000000010000000100005aa08a58",
+    "5f0f3cf5000303e800000000e750591600000000e7505916000000000000000000000003000200000000000001f4000000000000000000",
+    "0000000000000100000320ff38000001f40000000000000001000000000000000000000000000000010000000200000003000000140003",
+    "00010000001400040020000000040004000100000045ffff00000041ffffffc0000100000000000000010000001a00010002000c000100",
+    "0000010002ff91000100030016000000010000000e0016000a00010014000144464c54001800016b65726e0014000200000001001a000a",
+    "00000000000100000000ffff000100000001000c000400000001001200010001000100010002ffd8"
+]
+
+# GPOS without a `kern` feature, so the `kern` table counts.
+val KERN_TABLE_FONT: [text] = [
+    "00010000000900800003001047504f531cb32c7c000001900000004e636d6170000c00980000013c00000034676c796600000000000000",
+    "9c00000001686561642db6f30c000000d000000036686865610322012e0000011800000024686d747801f40000000001080000000e6b65",
+    "726e0026ffb3000001700000001e6c6f636100000000000000c00000000e6d61787000070002000000a000000020000000000001000000",
+    "0600000000000000000002000000000000000000000000000000000000000000000000000000000000000000010000000100008193af20",
+    "5f0f3cf5000303e800000000e750591600000000e7505916000000000000000000000003000200000000000001f4000000000000000000",
+    "0000000000000100000320ff38000001f40000000000000001000000000000000000000000000000010000000200000003000000140003",
+    "00010000001400040020000000040004000100000045ffff00000041ffffffc0000100000000000000010000001a00010002000c000100",
+    "0000010002ff910001000300160000000100000016000e000a0001001a000163707370001e000244464c54001c6c61746e001c00010000",
+    "00010012000000010000000e0000000100120005000100020000ffff000100000001000100010000"
+]
+
+fn kern_nibble(ch: i64) -> i64:
+    if ch >= 97: ch - 87 else: ch - 48
+
+fn kern_font(lines: [text]) -> [u8]:
+    var out: [u8] = []
+    for line in lines:
+        var i: i64 = 0
+        while i + 1 < line.byte_len():
+            val high = kern_nibble(line.byte_at(i) as i64)
+            val low = kern_nibble(line.byte_at(i + 1) as i64)
+            out.push((high * 16 + low) as u8)
+            i = i + 2
+    out
+
+# Kerning in font units of a pair of the small fonts.
+fn kern_units(blob: [u8], left: i64, right: i64) -> i64:
+    sfnt_kern_face_pair_size_milli_px(blob, sfnt_blob_kern_face_info(blob), left, right, 1000000) / 1000
+
+fn kern_pairs(blob: [u8], words: [text]) -> [i64]:
+    val info = sfnt_blob_kern_face_info(blob)
+    var out: [i64] = []
+    val font_opt = parse_offset_table(blob)
+    if val Some(font) = font_opt:
+        for word in words:
+            val left = sfnt_cmap_glyph_id(font, word.byte_at(0) as u32) as i64
+            val right = sfnt_cmap_glyph_id(font, word.byte_at(1) as u32) as i64
+            out.push(sfnt_kern_face_pair_size_milli_px(blob, info, left, right, 1000000))
+    out
+
+fn kern_same(a: [i64], b: [i64]) -> bool:
+    if a.len() != b.len(): return false
+    var i: i64 = 0
+    var equal = true
+    while i < a.len():
+        if a[i] != b[i]:
+            print("  pair " + i.to_text() + ": " + a[i].to_text() + ", expected " + b[i].to_text())
+            equal = false
+        i = i + 1
+    equal
+
+val KERN_WORDS: [text] = ["AV", "To", "We", "Yo", "VA", "LT", "P.", "r,", "Te", "fo", "ab", "LY", "T-", "yo", "F."]
+
+describe "GPOS pair kerning":
+    it "kerns the default Nunito as HarfBuzz does":
+        expect(kern_same(kern_pairs(file_read_bytes(KERN_NUNITO), KERN_WORDS),
+            [-50000, -75000, -55000, -75000, -50000, -125000, -50000, -20000, -75000, -15000, 0, -115000, -45000, -5000, -25000])).to_equal(true)
+
+    it "kerns a weight with its own, fractional values":
+        val blob = file_read_bytes(KERN_NUNITO)
+        expect(kern_same(kern_pairs(sfnt_weight_instance(blob, 400).bytes, KERN_WORDS),
+            [-54698, -76410, -58759, -78759, -54698, -127349, -51410, -21410, -76410, -14060, 0, -116410, -46410, -7349, -27349])).to_equal(true)
+        expect(kern_same(kern_pairs(sfnt_weight_instance(blob, 600).bytes, KERN_WORDS),
+            [-57108, -77132, -60687, -80687, -57108, -128554, -52132, -22132, -77132, -13578, 0, -117132, -47132, -8554, -28554])).to_equal(true)
+        expect(kern_same(kern_pairs(sfnt_weight_instance(blob, 700).bytes, KERN_WORDS),
+            [-60000, -78000, -63000, -83000, -60000, -130000, -53000, -23000, -78000, -13000, 0, -118000, -48000, -10000, -30000])).to_equal(true)
+
+    it "adds up lookups and reads extension, pair-set and class subtables":
+        val blob = kern_font(KERN_EXT_FONT)
+        expect(blob.len()).to_equal(632)
+        expect(kern_units(blob, 1, 2)).to_equal(-30)
+        expect(kern_units(blob, 1, 3)).to_equal(-35)
+        expect(kern_units(blob, 1, 4)).to_equal(-50)
+        expect(kern_units(blob, 1, 5)).to_equal(3)
+        expect(kern_units(blob, 2, 3)).to_equal(-50)
+        expect(kern_units(blob, 2, 4)).to_equal(-50)
+        expect(kern_units(blob, 3, 1)).to_equal(-4)
+        expect(kern_units(blob, 5, 1)).to_equal(-9)
+        expect(kern_units(blob, 2, 1)).to_equal(0)
+        expect(kern_units(blob, 4, 5)).to_equal(0)
+
+    it "uses script DFLT when the font has no latn":
+        val blob = kern_font(KERN_DFLT_FONT)
+        expect(kern_units(blob, 1, 2)).to_equal(-40)
+        # The `kern` table has 22 here; with a GPOS kern feature it is ignored.
+        expect(kern_units(blob, 1, 3)).to_equal(0)
+
+    it "reads the kern table when GPOS has no kern feature":
+        val blob = kern_font(KERN_TABLE_FONT)
+        expect(sfnt_gpos_kern_subtables(blob)[0]).to_equal(0)
+        expect(kern_units(blob, 1, 2)).to_equal(-111)
+        expect(kern_units(blob, 1, 3)).to_equal(22)
+
+    it "survives cut and damaged tables":
+        val whole = kern_font(KERN_EXT_FONT)
+        var cut: i64 = 12
+        while cut < whole.len():
+            var part: [u8] = []
+            var i: i64 = 0
+            while i < cut:
+                part.push(whole[i])
+                i = i + 1
+            val value = kern_units(part, 1, 2)
+            expect(value > -70000 and value < 70000).to_equal(true)
+            cut = cut + 13
+        var at: i64 = 12
+        while at < whole.len():
+            var bad = kern_font(KERN_EXT_FONT)
+            bad[at] = 255 as u8
+            val value = kern_units(bad, 1, 3)
+            expect(value > -70000 and value < 70000).to_equal(true)
+            at = at + 3

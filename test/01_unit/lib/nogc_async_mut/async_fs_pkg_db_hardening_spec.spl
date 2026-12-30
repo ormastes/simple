@@ -1,0 +1,197 @@
+# Hardening regression spec for src/lib/nogc_async_mut/{fs_driver,package,db}.
+# Exercises real runtime validation, bounds checks, overflow guards, and cleanup.
+
+use std.nogc_async_mut.package.lockfile.{
+    parse_lockfile_string, lockfile_to_string, validate_lockfile, validate_checksum
+}
+use std.nogc_async_mut.package.types.{Version, LockedPackage, Lockfile}
+use std.nogc_async_mut.package.manifest.{
+    PackageManifest, parse_manifest_string, is_valid_package_name, build_manifest_dependency
+}
+use std.nogc_async_mut.package.semver.{parse_version, parse_constraint, satisfies}
+use std.nogc_async_mut.package.installer.types.{InstallerPlatform, default_config}
+use std.nogc_async_mut.package.installer.backend_dpkg.{build_with_dpkg}
+use std.nogc_async_mut.package.installer.backend_fpm.{build_with_fpm}
+use std.nogc_async_mut.package.installer.backend_nsis.{build_with_nsis}
+use std.nogc_async_mut.package.installer.tool_detect.{detect_tool}
+use std.fs_driver.fat32_core.{Fat32Core, _fat32_path_valid}
+use std.fs_driver.fat32_stub.{RamBlockDevice}
+use std.fs_driver.fat32_dirent.{fat32_next_entry}
+use std.fs_driver.direct_io.{direct_io_nvme_filesystem_extension, direct_io_read_batch_request, direct_io_validate_batch}
+use std.fs_driver.ramfs.{RamFsDriver}
+use std.fs_driver.ops.{FsDriver}
+use std.fs_driver.types.{Path, OpenFlags, MountOptions}
+use std.io.dma.{SharedDmaBuffer}
+
+fn make_mounted_ramfs() -> RamFsDriver:
+    var d = RamFsDriver.new()
+    val _ = d.mount(MountOptions.default())
+    d
+
+fn valid_sha256_hex() -> text:
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+describe "nogc_async_mut package lockfile hardening":
+    it "accepts exact 64-hex sha256 checksums and rejects malformed ones":
+        expect(validate_checksum(valid_sha256_hex())).to_equal(true)
+        expect(validate_checksum("sha256:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")).to_equal(true)
+        expect(validate_checksum(valid_sha256_hex() + "0")).to_equal(false)
+        expect(validate_checksum("sha256:" + "z".repeat(64))).to_equal(false)
+        expect(validate_checksum("sha256:short")).to_equal(false)
+        expect(validate_checksum("md5:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")).to_equal(false)
+
+    it "rejects malformed, overflowing, and null-containing lockfiles":
+        val bad_ver = "lockfile_version: abc\ngenerated: 2026-01-01T00:00:00Z\n"
+        expect(parse_lockfile_string(bad_ver).is_err()).to_equal(true)
+
+        val huge_ver = "lockfile_version: 999999999999999999999999999\n"
+        expect(parse_lockfile_string(huge_ver).is_err()).to_equal(true)
+
+        val with_nul = "lockfile_version: 1\0\n"
+        expect(parse_lockfile_string(with_nul).is_err()).to_equal(true)
+
+        val empty_name = "lockfile_version: 1\npackages |name, version, source, checksum, deps|\n  , 1.0.0, registry, " + valid_sha256_hex() + ", []\n"
+        expect(parse_lockfile_string(empty_name).is_err()).to_equal(true)
+
+    it "sanitizes control characters during lockfile serialization":
+        val v = Version(major: 1, minor: 0, patch: 0, prerelease: None, build: None)
+        val pkg = LockedPackage(
+            name: "demo\ninjected: 1",
+            version: v,
+            source: "registry\r\nfoo",
+            checksum: valid_sha256_hex(),
+            dependencies: ["dep\nline"]
+        )
+        val lf = Lockfile(version: 1, generated: "2026-01-01\nbad", packages: [pkg])
+        val out = lockfile_to_string(lf)
+        expect(out.contains("demo\ninjected:")).to_equal(false)
+        expect(out.contains("2026-01-01\nbad")).to_equal(false)
+        expect(out.contains("dep\nline")).to_equal(false)
+
+    it "rejects duplicate package names in validate_lockfile":
+        val v = Version(major: 1, minor: 0, patch: 0, prerelease: None, build: None)
+        val p1 = LockedPackage(name: "dup", version: v, source: "registry", checksum: valid_sha256_hex(), dependencies: [])
+        val p2 = LockedPackage(name: "dup", version: v, source: "registry", checksum: valid_sha256_hex(), dependencies: [])
+        val lf = Lockfile(version: 1, generated: "2026-01-01T00:00:00Z", packages: [p1, p2])
+        expect(validate_lockfile(lf)).to_equal(false)
+
+describe "nogc_async_mut package manifest and semver hardening":
+    it "validates package names against flag prefixes and excessive length":
+        expect(is_valid_package_name("my-pkg_1")).to_equal(true)
+        expect(is_valid_package_name("")).to_equal(false)
+        expect(is_valid_package_name("-flag")).to_equal(false)
+        expect(is_valid_package_name("bad/name")).to_equal(false)
+        expect(is_valid_package_name("a".repeat(129))).to_equal(false)
+
+    it "rejects control bytes and unsafe git urls in manifest dependencies":
+        expect(build_manifest_dependency("dep", "", "ext::sh -c id", "", "", "", false).is_err()).to_equal(true)
+        expect(build_manifest_dependency("dep", "", "--upload-pack=x", "", "", "", false).is_err()).to_equal(true)
+        expect(build_manifest_dependency("dep", "", "https://example.com/repo.git", "", "branch", "--bad", false).is_err()).to_equal(true)
+        expect(build_manifest_dependency("dep", "", "https://example.com/repo.git\nfoo", "", "", "", false).is_err()).to_equal(true)
+        expect(build_manifest_dependency("dep", "", "", "../local-lib\0", "", "", false).is_err()).to_equal(true)
+        expect(build_manifest_dependency("dep", "", "https://example.com/repo.git", "", "tag", "v1.0.0", false).is_ok()).to_equal(true)
+        expect(build_manifest_dependency("dep", "", "", "../local-lib", "", "", false).is_ok()).to_equal(true)
+        expect(parse_manifest_string("package:\n  name: ok\0\n  version: 1.0.0\n").is_err()).to_equal(true)
+
+    it "sanitizes control characters in PackageManifest.to_sdn":
+        val pm = PackageManifest(
+            name: "pkg\ninjected: true",
+            version: "1.0.0\r\nfoo",
+            package_type: "full",
+            platform: "linux-x86_64",
+            build_timestamp: "t\0",
+            build_profile: "release",
+            build_commit: "abc",
+            runtime_binary: "simple",
+            runtime_size: 42,
+            runtime_checksum: "sum",
+            stdlib_files: ["core.spl\nbad"],
+            app_dirs: []
+        )
+        val sdn = pm.to_sdn()
+        expect(sdn.contains("pkg\ninjected:")).to_equal(false)
+        expect(sdn.contains("\0")).to_equal(false)
+        expect(sdn.contains("core.spl\nbad")).to_equal(false)
+
+    it "preserves full prerelease/build strings and rejects integer overflow in semver":
+        val (ok, v_opt, _) = parse_version("1.2.3-alpha-1-rc.2+build+42")
+        expect(ok).to_equal(true)
+        val v = v_opt.unwrap()
+        expect(v.prerelease ?? "").to_equal("alpha-1-rc.2")
+        expect(v.build ?? "").to_equal("build+42")
+
+        val (overflow_ok, _, _) = parse_version("999999999999999999999999999.0.0")
+        expect(overflow_ok).to_equal(false)
+
+        val (cok, c_opt, _) = parse_constraint(">=1.0.0")
+        expect(cok).to_equal(true)
+        expect(satisfies(v, c_opt.unwrap())).to_equal(true)
+
+describe "nogc_async_mut installer metadata and tool validation":
+    it "rejects unsafe package tokens across dpkg, fpm, and nsis backends":
+        var cfg = default_config()
+        cfg.package_name = "../escape"
+        expect(build_with_dpkg(cfg).success).to_equal(false)
+        expect(build_with_fpm(cfg, InstallerPlatform.Deb).success).to_equal(false)
+        expect(build_with_nsis(cfg).success).to_equal(false)
+
+        var cfg_shell = default_config()
+        cfg_shell.version = "1.0.0$(id)"
+        expect(build_with_dpkg(cfg_shell).success).to_equal(false)
+
+    it "rejects unsafe tool names in detect_tool":
+        val (f1, _) = detect_tool("-a")
+        val (f2, _) = detect_tool("bin/sh")
+        val (f3, _) = detect_tool("ls\nwhoami")
+        expect(f1).to_equal(false)
+        expect(f2).to_equal(false)
+        expect(f3).to_equal(false)
+
+describe "nogc_async_mut fs_driver hardening":
+    it "rejects relative dot traversal prefixes in _fat32_path_valid":
+        expect(_fat32_path_valid("./foo")).to_equal(false)
+        expect(_fat32_path_valid("../foo")).to_equal(false)
+        expect(_fat32_path_valid("/a/../b")).to_equal(false)
+        expect(_fat32_path_valid("/ok/file.txt")).to_equal(true)
+
+    it "computes cluster_to_sector in 64-bit arithmetic without u32 overflow":
+        var core = Fat32Core.new(RamBlockDevice.new_empty())
+        core.data_start_sector = 2048u32
+        core.sectors_per_cluster = 128u32
+        val big_cluster: u32 = 0x04000002u32
+        val expected: u64 = 2048u64 + 0x04000000u64 * 128u64
+        expect(core.cluster_to_sector(big_cluster)).to_equal(expected)
+
+    it "handles negative offset in fat32_next_entry safely":
+        val empty: [u8] = []
+        val rec = fat32_next_entry(empty, -32)
+        expect(rec.at_end).to_equal(true)
+
+    it "rejects overflowing batch byte calculation in direct_io_validate_batch":
+        val ext = direct_io_nvme_filesystem_extension("test", 512u32)
+        val buf = SharedDmaBuffer(
+            cpu_virt_addr: 4096u64,
+            device_addr: 4096u64,
+            byte_len: 8192u64,
+            allocation_id: 1u64
+        )
+        val req = direct_io_read_batch_request(1u64, [0, 4096], buf, 10u32)
+        val res = direct_io_validate_batch(ext, req, 0x8000000000000001u64)
+        expect(res.is_err()).to_equal(true)
+
+    it "rejects negative offsets/lengths and preserves files on failed rename in RamFsDriver":
+        var d = make_mounted_ramfs()
+        val fh = d.open(Path(raw: "/data.txt"), OpenFlags.read_write().with_create()).unwrap()
+        val payload: [u8] = [65, 66, 67]
+        expect(d.write(fh, 0, payload).is_ok()).to_equal(true)
+        var rbuf: [u8] = [0, 0, 0]
+        expect(d.read(fh, -1, rbuf).is_err()).to_equal(true)
+        expect(d.write(fh, -1, payload).is_err()).to_equal(true)
+        expect(d.write(fh, 1073741825, payload).is_err()).to_equal(true)
+        expect(d.ftruncate(fh, -5).is_err()).to_equal(true)
+        expect(d.truncate(Path(raw: "/data.txt"), -5).is_err()).to_equal(true)
+        expect(d.open(Path(raw: "/bad\0name"), OpenFlags.read_write().with_create()).is_err()).to_equal(true)
+        expect(d.mkdir(Path(raw: "/dir\0bad"), 0o755).is_err()).to_equal(true)
+        expect(d.rename(Path(raw: "/data.txt"), Path(raw: "/missing/dest.txt")).is_err()).to_equal(true)
+        expect(d.stat(Path(raw: "/data.txt")).is_ok()).to_equal(true)
+        expect(d.rename(Path(raw: "/data.txt"), Path(raw: "/data.txt")).is_ok()).to_equal(true)
